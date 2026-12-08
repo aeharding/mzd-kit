@@ -34,17 +34,23 @@
 
 ## How It Works (5-Minute Quickstart)
 
-1. **Write & test on your laptop** — boot a local virtual Mazda head unit (`mzd-vm`) with simulated Reverse gear, knob turns, volume, night dimming, and power cuts:
+### Start with an AI Agent *(Claude Code, Codex, Antigravity)*
+
+> "Clone `aeharding/mzd-kit` and read `docs/PROTOCOL_V1.md`, `docs/mazda-ux-invariants.md`, and `sdk/templates/hello-cmu/`. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume & FM tuner, and automatic backup camera safety. Test it locally in `mzd-vm`, verify it passes `mzd-check`, and pack a Live-USB folder I can copy onto a FAT32 thumb drive."
+
+### Or Run Manually from the CLI
+
+1. **Test on your laptop (`mzd-vm`):** Boot a local virtual Mazda head unit with simulated Reverse gear, knob turns, volume, night dimming, and power cuts:
    ```bash
    cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
      'cargo run --release --quiet --bin mzd-check -- live --test-sim-interlocks'
    ```
-2. **Pack onto a regular FAT32 USB stick** — combine your app with a prebuilt `mzd-kit-base` image in under a second (no Linux kernel build required):
+2. **Pack onto a regular FAT32 USB stick (`mzd-pack`):** Bundle your app with a prebuilt `mzd-kit-base` image in under a second (zero kernel build):
    ```bash
    cargo run --release --bin mzd-pack -- pack \
      --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb
    ```
-3. **Plug into your Mazda & drive** — boots cleanly alongside Stock; unplug the USB stick anytime to go back to 100% factory Mazda Connect.
+3. **Plug into your Mazda & drive** — boots cleanly alongside Stock; unplug anytime to go back to 100% factory Mazda Connect.
 
 ## Two Ways to Run in Your Car
 
