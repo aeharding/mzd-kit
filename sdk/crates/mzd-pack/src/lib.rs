@@ -357,6 +357,7 @@ pub fn validate_overlay_target_path(cpio_path: &str) -> Result<(), PackError> {
             | "usr/bin/mzd-vpu"
             | "usr/bin/mzd-persist"
             | "usr/bin/mzdctl"
+            | "usr/bin/mzd-check"
             | "usr/bin/greenlight-vpu"
             | "usr/bin/greenlight-h264-shm"
             | "usr/bin/greenlight-v4l2-cam"

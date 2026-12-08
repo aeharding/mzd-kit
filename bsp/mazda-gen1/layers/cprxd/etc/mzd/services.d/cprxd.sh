@@ -20,6 +20,8 @@ fi
 CPRXD_BIN=""
 if [ -x /usr/bin/cprxd ] && [ ! -L /usr/bin/cprxd ]; then
     CPRXD_BIN=/usr/bin/cprxd
+elif [ -x /bin/cprxd ] && [ ! -L /bin/cprxd ]; then
+    CPRXD_BIN=/bin/cprxd
 elif [ -x /usr/bin/greenlight-carplay-rx ] && [ ! -L /usr/bin/greenlight-carplay-rx ]; then
     CPRXD_BIN=/usr/bin/greenlight-carplay-rx
 else
@@ -101,12 +103,15 @@ export CPRX_PASS="$cp_psk"
 export CPRX_PRIMARY_INPUT=knob
 export CPRX_OEM_RETURN_TAKE_SCREEN=0
 
-if [ "$CPRXD_BIN" = "/usr/bin/cprxd" ]; then
-    exec "$INIT_DIR/supervise.sh" cprxd /tmp/cprxd.log 524288 -- \
-        "$CPRXD_BIN" \
-        --run-dir /run/cprxd \
-        --vpu-sock /run/mzd/vpu-stream.sock \
-        --bt-coex-path=none
-else
-    exec "$INIT_DIR/supervise.sh" cprxd /tmp/cprxd.log 524288 -- "$CPRXD_BIN"
-fi
+case "$CPRXD_BIN" in
+    /usr/bin/cprxd|/bin/cprxd)
+        exec "$INIT_DIR/supervise.sh" cprxd /tmp/cprxd.log 524288 -- \
+            "$CPRXD_BIN" \
+            --run-dir /run/cprxd \
+            --vpu-sock /run/mzd/vpu-stream.sock \
+            --bt-coex-path=none
+        ;;
+    *)
+        exec "$INIT_DIR/supervise.sh" cprxd /tmp/cprxd.log 524288 -- "$CPRXD_BIN"
+        ;;
+esac
