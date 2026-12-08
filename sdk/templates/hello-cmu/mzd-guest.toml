@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# mzd-kit Guest Application Manifest (v1)
+
+[guest]
+id = "hello-cmu"
+name = "Hello CMU"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+entrypoint = "/usr/bin/hello-cmu"
+
+[runtime]
+protocol_version = 1
+healthy_timeout_ms = 5000
+quiesce_budget_ms = 250
+
+[display]
+width = 800
+height = 480
+refresh_hz = 60
+drm_required = false
+
+[storage]
+quota_mib = 4
+
+[permissions]
+state_shm = true
+input_sock = true
+hal_sock = true
+camera_sock = false
+video_sock = false
+carplay_sock = false

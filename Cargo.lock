@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "hello-cmu"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mzd-protocol",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -64,6 +72,14 @@ name = "mzd-protocol"
 version = "0.2.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "mzdctl"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "mzd-protocol",
 ]
 
 [[package]]
