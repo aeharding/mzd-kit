@@ -969,6 +969,11 @@ elif [ -f mzdd/crates/mzdd/Cargo.toml ]; then
   cp -f target/armv7-unknown-linux-gnueabihf/release/mzdd /preview/mzdd
 fi
 
+if [ -f sdk/crates/mzdctl/Cargo.toml ]; then
+  cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p mzdctl --bin mzdctl
+  cp -f target/armv7-unknown-linux-gnueabihf/release/mzdctl /preview/mzdctl
+fi
+
 if [ "${MZD_BOOT_PREBUILT:-0}" = "1" ]; then
   echo "Using explicitly staged prebuilt /preview/mzd-boot (skipping source rebuild)"
 elif rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
@@ -1022,7 +1027,7 @@ arm-linux-gnueabihf-gcc -std=c11 -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
   -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra -Werror \
   bsp/daemons/mzd-cam/mzd_cam.c \
   -o /preview/mzd-cam
-ls -lh /preview/mzd-boot /preview/greenlight-boot /preview/mzd-persist /preview/mzd-vpu /preview/mzd-cam
+ls -lh /preview/mzd-boot /preview/greenlight-boot /preview/mzd-persist /preview/mzd-vpu /preview/mzd-cam $([ -f /preview/mzdd ] && echo /preview/mzdd) $([ -f /preview/mzdctl ] && echo /preview/mzdctl)
 '
 
 KEXEC_MOUNT_DIR="$REPO_DIR/bsp/mazda-gen1/kexec"
@@ -1315,7 +1320,7 @@ else
     [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
   done
 fi
-for tool in mzd-persist mzd-vpu mzd-cam greenlight-carplay-rx; do
+for tool in mzd-persist mzd-vpu mzd-cam mzdctl greenlight-carplay-rx; do
   [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
 done
 [ -f "$OVL/usr/bin/mzd-vpu" ] && ln -sf mzd-vpu "$OVL/usr/bin/greenlight-vpu" && ln -sf mzd-vpu "$OVL/usr/bin/greenlight-h264-shm"
@@ -1544,6 +1549,10 @@ else
 fi
 ln -sf aplay "$STAGE/usr/bin/arecord"
 ln -sf /usr/libexec/bluetooth/bluetoothd "$STAGE/usr/sbin/bluetoothd"
+if [ -f "$OVL/usr/bin/mzdctl" ]; then
+  cp -f "$OVL/usr/bin/mzdctl" "$STAGE/usr/bin/mzdctl"
+  chmod 755 "$STAGE/usr/bin/mzdctl"
+fi
 if [ -f "$OVL/usr/bin/greenlight-carplay-rx" ]; then
   cp -f "$OVL/usr/bin/greenlight-carplay-rx" "$STAGE/usr/bin/greenlight-carplay-rx"
   chmod 755 "$STAGE/usr/bin/greenlight-carplay-rx"

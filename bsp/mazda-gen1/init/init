@@ -356,6 +356,14 @@ fi
 if [ "$MZD_MODE" = "mzdd" ]; then
     "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 --crash-rescue-stock /lib/stock/ffx00-stock.bin -- /bin/mzdd --cmu &
     boot_stage "mzdd_spawned"
+    # Bounded <= 200 ms wait (5 ms poll; < 5 ms typical) for mzdd to publish state.shm + hal/input
+    # sockets so Guest binaries (hello-cmu, greenlightd) connect on Attempt #1 with zero restart jitter.
+    mzd_w=0
+    while [ "$mzd_w" -lt 40 ]; do
+        [ -f /run/mzd/state.shm ] && [ -S /run/mzd/hal.sock ] && [ -S /run/mzd/input.sock ] && break
+        usleep 5000
+        mzd_w=$((mzd_w + 1))
+    done
     if [ -x /etc/mzd/guest-start.sh ] && [ ! -L /etc/mzd/guest-start.sh ]; then
         "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 524288 -- /etc/mzd/guest-start.sh &
         boot_stage "mzd_guest_spawned"
