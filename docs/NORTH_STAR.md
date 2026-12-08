@@ -37,7 +37,9 @@ Your car already has a quad-core ARM Linux computer wired into the screen, amp, 
 
 | Interface | Transport | Purpose |
 | --- | --- | --- |
-| `/run/mzd/hal.sock` | `AF_UNIX` NDJSON (`mzd.hal.v1`) | Commander knob, steering keys, volume/TAU, Reverse state, backlight, ACC quiesce |
+| `/run/mzd/hal.sock` | `AF_UNIX` `SOCK_SEQPACKET` (`0x4D01` binary C-ABI + TLV) | Vehicle control RPC: volume/TAU, illumination/backlight, settings, ACC quiesce (zero JSON) |
+| `/run/mzd/state.shm` | `mmap` 64 B seqlock (`MZDS`) | Zero-allocation `<50 ns` vehicle state snapshot (Reverse gear, speed, lighting, audio, health) |
+| `/run/mzd/input.sock` | `AF_UNIX` `SOCK_SEQPACKET` (16 B binary) | Low-latency Commander knob, rotary detents, steering buttons, and touch input stream |
 | `/run/mzd/video.sock` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Zero-copy CODA960 decoded DMABUF frames (`mzd-vpu`) |
 | `/run/mzd/vpu-stream.sock` | `AF_UNIX` `SOCK_STREAM` | Raw H.264 Annex-B stream into `mzd-vpu` |
 | `/run/mzd/camera.sock` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Live 60p ADV7182/IPU2 backup camera DMABUF frames (`mzd-cam`) |

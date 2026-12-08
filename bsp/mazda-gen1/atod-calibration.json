@@ -1,0 +1,12 @@
+{
+  "msg_id": 129,
+  "byte_offset": 0,
+  "width": {
+    "U16": "LittleEndian"
+  },
+  "numerator_mv": 18367,
+  "denominator": 1000,
+  "offset_mv": 186,
+  "min_valid_mv": 5000,
+  "max_valid_mv": 20000
+}

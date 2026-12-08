@@ -1,27 +1,52 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mzd-kit — Fail-Closed Static Zero-Brick, Privacy & Clean-Room Safety Gate
+# mzd-kit — Unified 18-Check Fail-Closed Zero-Brick, BSP, HAL, Privacy & Build Safety Gate
 #
-# Enforces AGENTS.md non-negotiable invariants locally and in CI.
+# Combines all 7 boot/ zero-brick invariants with all 11 BSP/DTS/Kconfig/init/FMVSS111/DRM/
+# double-compression/spawn-reaping invariants locally and in CI.
 #
 # Usage:
-#   ./scripts/check-safety-invariants.sh [--root <repo_dir>] [--strict] [--skip-cargo]
+#   ./scripts/check-safety-invariants.sh [--root <repo_dir>] [--strict] [--fastboot-emmc-boot1]
+#                                        [--zimage <path>] [--initrd <path>] [--skip-cargo]
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ZIMAGE_PATH=""
+INITRD_PATH=""
+FASTBOOT_EMMC_BOOT1=0
 SKIP_CARGO=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --root)
       if [[ $# -lt 2 || -z "${2:-}" ]]; then
-        echo "Error: --root requires a directory path" >&2
+        echo "Error: --root requires a non-empty directory path" >&2
         exit 2
       fi
       ROOT_DIR="$2"
       shift 2
+      ;;
+    --zimage)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Error: --zimage requires a non-empty file path" >&2
+        exit 2
+      fi
+      ZIMAGE_PATH="$2"
+      shift 2
+      ;;
+    --initrd)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Error: --initrd requires a non-empty file path" >&2
+        exit 2
+      fi
+      INITRD_PATH="$2"
+      shift 2
+      ;;
+    --fastboot-emmc-boot1)
+      FASTBOOT_EMMC_BOOT1=1
+      shift
       ;;
     --strict)
       shift
@@ -31,7 +56,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '2,10p' "$0"
       exit 0
       ;;
     *)
@@ -52,18 +77,30 @@ for tool in awk grep find sort; do
   fi
 done
 
+if [[ ! -d "${ROOT_DIR}" ]]; then
+  echo "SAFETY GATE PREFLIGHT FAILED: root directory does not exist: ${ROOT_DIR}" >&2
+  exit 1
+fi
 ROOT_DIR="$(cd "${ROOT_DIR}" && pwd)"
-echo "=== mzd-kit Safety Invariants Gate (root: ${ROOT_DIR}) ==="
+
+PROFILE_LABEL="sd-only"
+[[ ${FASTBOOT_EMMC_BOOT1} -eq 1 ]] && PROFILE_LABEL="fastboot-emmc-boot1"
+echo "=== mzd-kit Unified 18-Check Safety Gate (root: ${ROOT_DIR}, profile: ${PROFILE_LABEL}) ==="
 
 CODE_DIRS=()
 for d in boot bsp mzdd sdk scripts; do
   [[ -d "${ROOT_DIR}/${d}" ]] && CODE_DIRS+=("${ROOT_DIR}/${d}")
 done
 
+SRC_SCAN_DIRS=()
+for d in boot bsp mzdd sdk; do
+  [[ -d "${ROOT_DIR}/${d}" ]] && SRC_SCAN_DIRS+=("${ROOT_DIR}/${d}")
+done
+
 # ---------------------------------------------------------------------------
-# 1. License (GPL-3.0-or-later), MIT-Kenatia Notice & Core Documentation
+# 1. License (GPL-3.0-or-later), MIT-Kenatia Notice, Clean-Room & SPDX Headers
 # ---------------------------------------------------------------------------
-echo "[1/7] License (GPL-3.0-or-later) & core documentation"
+echo "[1/18] License (GPL-3.0-or-later), clean-room deps & SPDX headers"
 for req in LICENSE LICENSES/MIT-Kenatia.txt NOTICE README.md AGENTS.md Cargo.toml \
            docs/NORTH_STAR.md \
            boot/docs/architecture.md boot/docs/safety-invariants.md boot/docs/os-bundle-contract.md \
@@ -91,11 +128,22 @@ else
   fail "Missing SPDX-License-Identifier header:"
   printf '%s\n' "${SPDX_MISSING}" >&2
 fi
+BAD_CARGO_DEPS=""
+while IFS= read -r mf; do
+  if grep -Eqi '(catplay|libmfi|mfi_auth)' "${mf}"; then
+    BAD_CARGO_DEPS+="${mf}"$'\n'
+  fi
+done < <(find "${ROOT_DIR}" -maxdepth 5 -path "${ROOT_DIR}/.git" -prune -o -path "${ROOT_DIR}/target" -prune -o -type f \( -name 'Cargo.toml' -o -name 'Cargo.lock' \) -print | sort)
+if [[ -z "${BAD_CARGO_DEPS}" ]]; then
+  pass "Zero unlicensed proprietary CarPlay/MFi crate dependencies across Cargo manifests"
+else
+  fail "Forbidden proprietary dependency reference in Cargo manifest(s): ${BAD_CARGO_DEPS}"
+fi
 
 # ---------------------------------------------------------------------------
 # 2. SPI-NOR / MTD / OCOTP / Protected eMMC Partition Write Ban
 # ---------------------------------------------------------------------------
-echo "[2/7] SPI-NOR (mtd0..mtd8), OCOTP & protected eMMC partition write ban"
+echo "[2/18] SPI-NOR (mtd0..mtd8), OCOTP & protected eMMC partition write ban"
 FORBIDDEN_STRICT_RE='flash_erase|flashcp|nandwrite|mtd_debug|/dev/spidev0|/dev/mtdblock|mmcblk0boot0|mmcblk0rpmb|ocotp|nvmem'
 FORBIDDEN_GLOBAL_RE='flash_erase|flashcp|nandwrite|mtd_debug|/dev/spidev0'
 CODE_HITS=""
@@ -124,7 +172,7 @@ while IFS= read -r f; do
   if [[ -n "${hits}" ]]; then
     GLOBAL_HITS+="${f}:${hits}"$'\n'
   fi
-done < <(find "${CODE_DIRS[@]}" -type f \( -name '*.rs' -o -name '*.sh' \) | sort)
+done < <(find "${CODE_DIRS[@]}" -type f \( -name '*.rs' -o -name '*.sh' -o -name '*.c' -o -name '*.cpp' \) | sort)
 if [[ -z "${GLOBAL_HITS}" ]]; then
   pass "Zero SPI-NOR/MTD flash write tools across boot/, bsp/, mzdd/, sdk/, and scripts/"
 else
@@ -134,18 +182,57 @@ fi
 
 PID1_RS="${ROOT_DIR}/boot/crates/mzd-option-a2-ffx00/src/pid1_helper.rs"
 if [[ -f "${PID1_RS}" ]]; then
-  PID1_HITS="$(awk '!/^[[:space:]]*\/\//' "${PID1_RS}" | grep -En 'spidev0|ecspi1|/dev/mtd' || true)"
-  if [[ -z "${PID1_HITS}" ]]; then
-    pass "PID-1 flash-helper (pid1_helper.rs) references zero SPI-NOR spidev0/ecspi1/mtd paths"
+  PID1_BAD="$(awk '
+    BEGIN { in_bc = 0; test_attr_pending = 0; in_test_block = 0; test_brace_depth = 0 }
+    {
+      line = $0; out = ""
+      while (length(line) > 0) {
+        if (in_bc) {
+          idx = index(line, "*/")
+          if (idx == 0) { line = "" } else { line = substr(line, idx + 2); in_bc = 0 }
+        } else {
+          idx_lc = index(line, "//"); idx_bc = index(line, "/*")
+          if (idx_lc > 0 && (idx_bc == 0 || idx_lc < idx_bc)) { out = out substr(line, 1, idx_lc - 1); line = "" }
+          else if (idx_bc > 0) { out = out substr(line, 1, idx_bc - 1); line = substr(line, idx_bc + 2); in_bc = 1 }
+          else { out = out line; line = "" }
+        }
+      }
+      if (!in_test_block && match(out, /^[[:space:]]*#\[cfg\(test\)\]/)) {
+        test_attr_pending = 1; out = substr(out, RSTART + RLENGTH)
+      }
+      if (test_attr_pending || in_test_block) {
+        n = length(out); in_q = 0
+        for (i = 1; i <= n; i++) {
+          ch = substr(out, i, 1)
+          if (in_q) { if (ch == "\\" && i < n) { i++; continue }; if (ch == "\"") in_q = 0; continue }
+          if (ch == "\"") { in_q = 1; continue }
+          if (test_attr_pending) {
+            if (ch == "{") { test_attr_pending = 0; in_test_block = 1; test_brace_depth = 1 }
+            else if (ch == ";") { test_attr_pending = 0 }
+          } else if (in_test_block) {
+            if (ch == "{") { test_brace_depth++ }
+            else if (ch == "}") { test_brace_depth--; if (test_brace_depth <= 0) { in_test_block = 0; test_brace_depth = 0 } }
+          }
+        }
+        next
+      }
+      low = tolower(out)
+      if (low ~ /(spidev0(\.[0-9]+)?|ecspi1|\/dev\/mtd|\/sys\/class\/mtd|(^|[^a-z0-9_])mtd([0-9]+|block)?([^a-z0-9_]|$))/) {
+        printf "%d:%s\n", NR, out
+      }
+    }
+  ' "${PID1_RS}")"
+  if [[ -z "${PID1_BAD}" ]]; then
+    pass "PID-1 flash-helper (pid1_helper.rs) references zero SPI-NOR spidev0.0 / ecspi1 / mtd paths (VIP spidev1.0 only)"
   else
-    fail "PID-1 flash-helper references forbidden SPI-NOR/MTD path: ${PID1_HITS}"
+    fail "PID-1 flash-helper references forbidden SPI-NOR/MTD path: ${PID1_BAD}"
   fi
 fi
 
 # ---------------------------------------------------------------------------
 # 3. Safe Rust, Immutable p2 & Dynamic RelFS Margin Invariants
 # ---------------------------------------------------------------------------
-echo "[3/7] Safe Rust (#![forbid(unsafe_code)]), p2 immutability & RelFS safety margins"
+echo "[3/18] Safe Rust (#![forbid(unsafe_code)]), p2 immutability & RelFS safety margins"
 LAYOUT_RS="${ROOT_DIR}/boot/crates/mzd-boot-layout/src/lib.rs"
 CLI_RS="${ROOT_DIR}/boot/crates/mzd-boot-cli/src/main.rs"
 if grep -Fq '#![forbid(unsafe_code)]' "${LAYOUT_RS}" && grep -Fq '#![forbid(unsafe_code)]' "${CLI_RS}"; then
@@ -162,11 +249,14 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Zero Proprietary Blobs or Firmware Dumps
+# 4. Zero Proprietary Blobs, Kernel Modules, or Firmware Dumps
 # ---------------------------------------------------------------------------
-echo "[4/7] Zero proprietary blobs, kernel modules, or firmware/eMMC dumps"
-BLOB_HITS="$(find "${ROOT_DIR}" -path "${ROOT_DIR}/.git" -prune -o -path "${ROOT_DIR}/target" -prune -o \
-  -type f \( -name '*.up' -o -name '*.ko' -o -name '*.mot' -o -name '*.bin' -o -name '*.img' -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.tar.zst' \) -print | sort)"
+echo "[4/18] Zero proprietary blobs, kernel modules, or firmware/eMMC dumps"
+BLOB_HITS="$(find "${ROOT_DIR}" \
+  \( -path "${ROOT_DIR}/.git" -o -path "${ROOT_DIR}/target" -o -path "*/target" \) -prune -o \
+  -type f \( -name '*.up' -o -name '*.ko' -o -name '*.mot' -o -name '*.bin' -o -name '*.img' \
+             -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.tar.zst' -o -name '*.bts' \
+             -o -name '*catplay*' -o -name '*libMFi*' -o -name '*MFi*' \) -print | sort)"
 if [[ -z "${BLOB_HITS}" ]]; then
   pass "Zero proprietary blob/dump files present in repository"
 else
@@ -177,31 +267,52 @@ fi
 # ---------------------------------------------------------------------------
 # 5. Public-Repo Privacy & Clean-Room Hygiene Guard
 # ---------------------------------------------------------------------------
-echo "[5/7] Public-repo privacy guard (RFC1918 IPs, RFC8375 hostnames, home paths, UDIDs & agent IDs)"
+echo "[5/18] Public-repo privacy guard (private IPs, RFC8375 hostnames, home paths, UDIDs & agent IDs)"
 # Purely generic POSIX ERE character classes (portable across macOS BSD & GNU grep);
-# scans EVERY workspace file including this script itself without self-tripping.
-PRIVACY_RE='10[.][0-9]{1,3}[.][0-9]{1,3}[.][0-9]{1,3}|172[.](1[6-9]|2[0-9]|3[01])[.][0-9]{1,3}[.][0-9]{1,3}|192[.]168[.][0-9]{1,3}[.][0-9]{1,3}|[a-z0-9-]+[.]home[.]arpa|/(Users|home)/[A-Za-z0-9._-]+|[0-9]{8}-[0-9A-F]{16}|(^|[^A-Za-z0-9_])t(54|6[a-z0-9]|7[0-9a-z])($|[^A-Za-z0-9_])'
+# allows only the documented on-car isolated CarPlay AP subnet 192.168.100.0/24 while blocking
+# all 10.* / 172.16-31.* / other 192.168.* IPs, .home.arpa, home paths, UDIDs & agent IDs.
+# Scans EVERY tracked + non-ignored file (including this script itself!) with zero exemptions.
+PRIVACY_RE='(^|[^0-9.])(10[.][0-9]{1,3}[.][0-9]{1,3}[.][0-9]{1,3}|172[.](1[6-9]|2[0-9]|3[01])[.][0-9]{1,3}[.][0-9]{1,3}|192[.]168[.]([0-9]|[1-9][0-9]|1[0-9][1-9]|1[1-9]0|2[0-4][0-9]|25[0-5])[.][0-9]{1,3})([^0-9.]|$)|[a-z0-9-]+[.]home[.]arpa|/(Users|home)/[A-Za-z0-9._-]+|[0-9]{8}-[0-9A-F]{16}|(^|[^A-Za-z0-9_])t(54|6[0-35-9a-z]|7[0-9a-z])($|[^A-Za-z0-9_])'
 PRIV_HITS=""
 SCANNED_COUNT=0
-while IFS= read -r f; do
-  SCANNED_COUNT=$((SCANNED_COUNT + 1))
-  hits="$(grep -En "${PRIVACY_RE}" "${f}" || true)"
-  if [[ -n "${hits}" ]]; then
-    PRIV_HITS+="${f}: ${hits}"$'\n'
-  fi
-done < <(find "${ROOT_DIR}" -path "${ROOT_DIR}/.git" -prune -o -path "${ROOT_DIR}/target" -prune -o -type f -print | sort)
-
-if [[ -z "${PRIV_HITS}" ]]; then
-  pass "Zero RFC1918 IPs, RFC8375 hostnames, personal paths, UDIDs, or agent IDs across ${SCANNED_COUNT} file(s)"
+PRIVACY_FILES=()
+if command -v git >/dev/null 2>&1 && git -C "${ROOT_DIR}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  while IFS= read -r -d '' rel_path; do
+    [[ -z "${rel_path}" ]] && continue
+    full_path="${ROOT_DIR}/${rel_path}"
+    [[ -f "${full_path}" && ! -L "${full_path}" ]] && PRIVACY_FILES+=("${full_path}")
+  done < <(git -C "${ROOT_DIR}" ls-files -z --cached --others --exclude-standard)
 else
-  fail "Privacy / hygiene violation(s) detected:"
-  printf '%s\n' "${PRIV_HITS}" >&2
+  while IFS= read -r -d '' full_path; do
+    [[ -z "${full_path}" ]] && continue
+    [[ -f "${full_path}" && ! -L "${full_path}" ]] && PRIVACY_FILES+=("${full_path}")
+  done < <(find "${ROOT_DIR}" \
+    \( -path "${ROOT_DIR}/.git" -o -path "${ROOT_DIR}/target" -o -path "*/target" \
+       -o -path "${ROOT_DIR}/dist" -o -path "${ROOT_DIR}/build" \) -prune -o \
+    -type f -print0)
+fi
+SCANNED_COUNT=${#PRIVACY_FILES[@]}
+if [[ ${SCANNED_COUNT} -eq 0 ]]; then
+  fail "Fail-closed: 0 repository files scanned in [5/18]"
+else
+  for f in "${PRIVACY_FILES[@]}"; do
+    hits="$(grep -En "${PRIVACY_RE}" "${f}" || true)"
+    if [[ -n "${hits}" ]]; then
+      PRIV_HITS+="${f#"${ROOT_DIR}/"}: ${hits}"$'\n'
+    fi
+  done
+  if [[ -z "${PRIV_HITS}" ]]; then
+    pass "Zero private IPs, RFC8375 hostnames, personal paths, UDIDs, or agent IDs across ${SCANNED_COUNT} file(s)"
+  else
+    fail "Privacy / hygiene violation(s) detected:"
+    printf '%s\n' "${PRIV_HITS}" >&2
+  fi
 fi
 
 # ---------------------------------------------------------------------------
-# 6. Shell Script Syntax & BusyBox POSIX Verification
+# 6. Shell Script Syntax & Stock BusyBox 1.20 Hook Verification
 # ---------------------------------------------------------------------------
-echo "[6/7] Shell script syntax & BusyBox 1.20 hook compatibility checks"
+echo "[6/18] Shell script syntax & BusyBox 1.20 hook compatibility checks"
 SH_COUNT=0
 while IFS= read -r s; do
   SH_COUNT=$((SH_COUNT + 1))
@@ -224,7 +335,7 @@ pass "All ${SH_COUNT} shell script(s) pass syntax check"
 # ---------------------------------------------------------------------------
 # 7. Rust Workspace Format, Clippy & Unit Tests
 # ---------------------------------------------------------------------------
-echo "[7/7] Rust workspace fmt, clippy & unit tests"
+echo "[7/18] Rust workspace fmt, clippy & unit tests"
 if [[ "${SKIP_CARGO}" -eq 1 ]]; then
   pass "Cargo checks skipped (--skip-cargo)"
 else
@@ -257,9 +368,1130 @@ else
   fi
 fi
 
+# ---------------------------------------------------------------------------
+# 8. Zero-Brick DTS Hardware Locks (ecspi1, gpmi, usdhc3, ocotp, gpu_vg)
+# ---------------------------------------------------------------------------
+echo "[8/18] Zero-Brick DTS hardware locks & Phase 2B hard-RO kernel patches (profile: ${PROFILE_LABEL})"
+BSP_BOARD_DIR="${ROOT_DIR}/bsp/mazda-gen1"
+DTS_FILE="${BSP_BOARD_DIR}/imx6q-mazda-cmu.dts"
+FASTBOOT_DTS_FILE="${BSP_BOARD_DIR}/imx6q-mazda-cmu-fastboot.dts"
+if [[ ! -d "${BSP_BOARD_DIR}" ]]; then
+  pass "No bsp/mazda-gen1 directory present (skipped)"
+elif [[ ! -f "${DTS_FILE}" ]]; then
+  fail "Missing DTS file: ${DTS_FILE}"
+else
+  DEFAULT_DTS_FILES=()
+  while IFS= read -r dtsf; do
+    [[ -z "${dtsf}" ]] && continue
+    [[ "${dtsf}" == "${FASTBOOT_DTS_FILE}" ]] && continue
+    DEFAULT_DTS_FILES+=("${dtsf}")
+  done < <(find "${BSP_BOARD_DIR}" -maxdepth 2 -type f \( -name "*.dts" -o -name "*.dtsi" \) | sort)
+  if [[ ${#DEFAULT_DTS_FILES[@]} -eq 0 ]]; then
+    fail "No default SD-only DTS files found under ${BSP_BOARD_DIR}"
+  else
+    DTS_REPORT=""
+    if ! DTS_REPORT="$(awk '
+      BEGIN {
+        in_block_comment = 0; cur_node = ""; brace_depth = 0; in_str = 0; stmt = ""
+        forbidden_addr_re = "(ecspi@0*2008000|gpmi(-nand)?@0*112000|usdhc@0*2198000|ocotp@0*21bc000)"
+      }
+      function handle_stmt(s, node, depth,    st) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+        if (s == "") return
+        if (s ~ forbidden_addr_re) printf "BAD:unit_addr:forbidden_unit_address_override_in_%s\n", FILENAME
+        if (node == "" || depth != 1) return
+        if (s ~ /^\/delete-property\/[[:space:]]+status$/) {
+          deleted_status[node] = 1; delete last_status[node]
+        } else if (match(s, /^status[[:space:]]*=[[:space:]]*"[^"]*"$/)) {
+          st = s; sub(/^status[[:space:]]*=[[:space:]]*"/, "", st); sub(/"$/, "", st)
+          last_status[node] = st
+          if (st != "disabled") ever_non_disabled[node] = st
+        }
+      }
+      {
+        line = $0; out = ""
+        while (length(line) > 0) {
+          if (in_block_comment) {
+            idx = index(line, "*/")
+            if (idx == 0) { line = "" } else { line = substr(line, idx + 2); in_block_comment = 0 }
+          } else {
+            idx = index(line, "/*")
+            if (idx == 0) { out = out line; line = "" }
+            else { out = out substr(line, 1, idx - 1); line = substr(line, idx + 2); in_block_comment = 1 }
+          }
+        }
+        sub(/\/\/.*/, "", out)
+        if (out ~ forbidden_addr_re) printf "BAD:unit_addr:forbidden_unit_address_or_path_override\n"
+        n = length(out)
+        for (i = 1; i <= n; i++) {
+          ch = substr(out, i, 1)
+          if (in_str) {
+            stmt = stmt ch
+            if (ch == "\\" && i < n) { i++; stmt = stmt substr(out, i, 1) }
+            else if (ch == "\"") in_str = 0
+            continue
+          }
+          if (ch == "\"") { in_str = 1; stmt = stmt ch }
+          else if (ch == "{") {
+            if (brace_depth == 0) {
+              tmp = stmt; gsub(/^[[:space:]]+|[[:space:]]+$/, "", tmp)
+              if (tmp ~ /^&[A-Za-z0-9_]+$/) cur_node = substr(tmp, 2)
+              else cur_node = ""
+            }
+            stmt = ""; brace_depth++
+          } else if (ch == "}") {
+            handle_stmt(stmt, cur_node, brace_depth); stmt = ""
+            if (brace_depth > 0) brace_depth--
+            if (brace_depth == 0) cur_node = ""
+          } else if (ch == ";") {
+            handle_stmt(stmt, cur_node, brace_depth); stmt = ""
+          } else { stmt = stmt ch }
+        }
+        stmt = stmt " "
+      }
+      END {
+        n_nodes = split("ecspi1 gpmi usdhc3 ocotp gpu_vg", nodes, " ")
+        for (i = 1; i <= n_nodes; i++) {
+          nd = nodes[i]
+          if (nd in deleted_status) printf "BAD:%s:status_deleted_via_delete_property\n", nd
+          else if (nd in ever_non_disabled) printf "BAD:%s:enabled_as_%s\n", nd, ever_non_disabled[nd]
+          else if (last_status[nd] != "disabled") printf "BAD:%s:missing_top_level_disabled_status\n", nd
+          else printf "OK:%s\n", nd
+        }
+      }
+    ' "${DEFAULT_DTS_FILES[@]}")"; then
+      fail "DTS parser failed unexpectedly"
+    else
+      VERDICT_COUNT=0
+      while IFS= read -r row; do
+        [[ -z "${row}" ]] && continue
+        case "${row}" in
+          OK:*)
+            node="${row#OK:}"
+            pass "Default SD-only DTS &${node} explicitly status = \"disabled\" (top-level, never re-enabled/deleted)"
+            VERDICT_COUNT=$((VERDICT_COUNT + 1))
+            ;;
+          BAD:unit_addr:*)
+            fail "Zero-Brick DTS violation: forbidden unit-address/path override targeting internal flash/eMMC/eFuse (${DTS_FILE})"
+            ;;
+          BAD:*)
+            rest="${row#BAD:}"; node="${rest%%:*}"; reason="${rest#*:}"
+            fail "Zero-Brick DTS violation on &${node}: ${reason} (${DTS_FILE})"
+            VERDICT_COUNT=$((VERDICT_COUNT + 1))
+            ;;
+        esac
+      done <<< "${DTS_REPORT}"
+      [[ ${VERDICT_COUNT} -lt 5 ]] && fail "DTS Zero-Brick check produced fewer than 5 node verdicts (${VERDICT_COUNT})"
+    fi
+  fi
+
+  if [[ ${FASTBOOT_EMMC_BOOT1} -eq 1 && ! -f "${FASTBOOT_DTS_FILE}" ]]; then
+    fail "Missing opt-in Phase 2B Fast-Boot DTS: ${FASTBOOT_DTS_FILE}"
+  elif [[ -f "${FASTBOOT_DTS_FILE}" ]]; then
+    FB_DTS_REPORT=""
+    if ! FB_DTS_REPORT="$(awk '
+      BEGIN {
+        in_block_comment = 0; cur_node = ""; cur_subnode = ""; brace_depth = 0; in_str = 0; stmt = ""
+        has_include_base = 0; usdhc3_boot1_guard = 0; usdhc3_boot1_deleted = 0
+        usdhc3_no_18v = 0; usdhc3_no_18v_deleted = 0; alias_mmc0_usdhc3 = 0; alias_mmc2_deleted = 0
+        forbidden_addr_re = "(ecspi@0*2008000|gpmi(-nand)?@0*112000|usdhc@0*2198000|ocotp@0*21bc000)"
+      }
+      function handle_stmt(s, node, subnode, depth,    st) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+        if (s == "") return
+        if (s ~ forbidden_addr_re) printf "BAD:unit_addr:forbidden_unit_address_override_in_%s\n", FILENAME
+        if (node == "/" && subnode == "aliases" && depth == 2) {
+          if (s ~ /^mmc0[[:space:]]*=[[:space:]]*&usdhc3$/) alias_mmc0_usdhc3 = 1
+          else if (s ~ /^\/delete-property\/[[:space:]]+mmc0$/ || s ~ /^mmc0[[:space:]]*=/) alias_mmc0_usdhc3 = 0
+          else if (s ~ /^\/delete-property\/[[:space:]]+mmc2$/) alias_mmc2_deleted = 1
+          else if (s ~ /^mmc2[[:space:]]*=/) alias_mmc2_deleted = 0
+          return
+        }
+        if (node == "" || depth != 1) return
+        if (s ~ /^\/delete-property\/[[:space:]]+status$/) { deleted_status[node] = 1; delete last_status[node] }
+        else if (node == "usdhc3" && s ~ /^\/delete-property\/[[:space:]]+mazda,boot1-only-rw$/) { usdhc3_boot1_deleted = 1; usdhc3_boot1_guard = 0 }
+        else if (node == "usdhc3" && s == "mazda,boot1-only-rw") { usdhc3_boot1_guard = 1 }
+        else if (node == "usdhc3" && s ~ /^\/delete-property\/[[:space:]]+no-1-8-v$/) { usdhc3_no_18v_deleted = 1; usdhc3_no_18v = 0 }
+        else if (node == "usdhc3" && s == "no-1-8-v") { usdhc3_no_18v = 1 }
+        else if (match(s, /^status[[:space:]]*=[[:space:]]*"[^"]*"$/)) {
+          st = s; sub(/^status[[:space:]]*=[[:space:]]*"/, "", st); sub(/"$/, "", st)
+          last_status[node] = st
+          if (st != "disabled") ever_non_disabled[node] = st
+        }
+      }
+      {
+        line = $0
+        if (line ~ /^[[:space:]]*#include[[:space:]]+"imx6q-mazda-cmu\.dts"[[:space:]]*$/) { has_include_base = 1; next }
+        if (line ~ /^[[:space:]]*#/) next
+        out = ""
+        while (length(line) > 0) {
+          if (in_block_comment) {
+            idx = index(line, "*/")
+            if (idx == 0) { line = "" } else { line = substr(line, idx + 2); in_block_comment = 0 }
+          } else {
+            idx = index(line, "/*")
+            if (idx == 0) { out = out line; line = "" } else { out = out substr(line, 1, idx - 1); line = substr(line, idx + 2); in_block_comment = 1 }
+          }
+        }
+        sub(/\/\/.*/, "", out)
+        if (out ~ forbidden_addr_re) printf "BAD:unit_addr:forbidden_unit_address_or_path_override\n"
+        n = length(out)
+        for (i = 1; i <= n; i++) {
+          ch = substr(out, i, 1)
+          if (in_str) {
+            stmt = stmt ch
+            if (ch == "\\" && i < n) { i++; stmt = stmt substr(out, i, 1) } else if (ch == "\"") in_str = 0
+            continue
+          }
+          if (ch == "\"") { in_str = 1; stmt = stmt ch }
+          else if (ch == "{") {
+            tmp = stmt; gsub(/^[[:space:]]+|[[:space:]]+$/, "", tmp)
+            if (brace_depth == 0) {
+              if (tmp ~ /^&[A-Za-z0-9_]+$/) cur_node = substr(tmp, 2)
+              else if (tmp == "/") cur_node = "/"
+              else cur_node = ""
+              cur_subnode = ""
+            } else if (brace_depth == 1 && cur_node == "/") cur_subnode = tmp
+            stmt = ""; brace_depth++
+          } else if (ch == "}") {
+            handle_stmt(stmt, cur_node, cur_subnode, brace_depth); stmt = ""
+            if (brace_depth > 0) brace_depth--
+            if (brace_depth == 1) cur_subnode = ""
+            if (brace_depth == 0) { cur_node = ""; cur_subnode = "" }
+          } else if (ch == ";") { handle_stmt(stmt, cur_node, cur_subnode, brace_depth); stmt = "" }
+          else { stmt = stmt ch }
+        }
+        stmt = stmt " "
+      }
+      END {
+        if (!has_include_base) printf "BAD:include:missing_base_imx6q_mazda_cmu_dts_include\n"
+        n_nodes = split("ecspi1 gpmi ocotp gpu_vg", nodes, " ")
+        for (i = 1; i <= n_nodes; i++) {
+          nd = nodes[i]
+          if (nd in deleted_status) printf "BAD:%s:status_deleted_via_delete_property\n", nd
+          else if (nd in ever_non_disabled) printf "BAD:%s:enabled_as_%s\n", nd, ever_non_disabled[nd]
+          else if (last_status[nd] != "disabled") printf "BAD:%s:missing_top_level_disabled_status\n", nd
+          else printf "OK_PERM:%s\n", nd
+        }
+        if ("usdhc3" in deleted_status) printf "BAD:usdhc3:status_deleted_via_delete_property\n"
+        else if (last_status["usdhc3"] == "okay") {
+          if (usdhc3_boot1_deleted || !usdhc3_boot1_guard) printf "BAD:usdhc3:enabled_without_mazda_boot1_only_rw_guard\n"
+          else if (usdhc3_no_18v_deleted || !usdhc3_no_18v) printf "BAD:usdhc3:enabled_without_no_1_8_v_3v3_rail_guard\n"
+          else if (!alias_mmc0_usdhc3 || !alias_mmc2_deleted) printf "BAD:usdhc3:missing_aliases_mmc0_usdhc3_or_delete_mmc2\n"
+          else printf "OK_USDHC3:guarded\n"
+        } else printf "BAD:usdhc3:expected_status_okay_in_fastboot_dts\n"
+      }
+    ' "${FASTBOOT_DTS_FILE}")"; then
+      fail "Fast-Boot DTS parser failed unexpectedly"
+    else
+      FB_PERM_OK=0; FB_USDHC3_OK=0
+      while IFS= read -r row; do
+        [[ -z "${row}" ]] && continue
+        case "${row}" in
+          OK_PERM:*) FB_PERM_OK=$((FB_PERM_OK + 1)) ;;
+          OK_USDHC3:guarded) FB_USDHC3_OK=1 ;;
+          BAD:unit_addr:*) fail "Zero-Brick Fast-Boot DTS violation: forbidden unit-address/path override (${FASTBOOT_DTS_FILE})" ;;
+          BAD:*) rest="${row#BAD:}"; fail "Zero-Brick Fast-Boot DTS violation on ${rest%%:*}: ${rest#*:} (${FASTBOOT_DTS_FILE})" ;;
+        esac
+      done <<< "${FB_DTS_REPORT}"
+      if [[ ${FB_PERM_OK} -eq 4 && ${FB_USDHC3_OK} -eq 1 ]]; then
+        pass "Opt-in Fast-Boot DTS keeps ecspi1/gpmi/ocotp/gpu_vg disabled and gates &usdhc3 with mazda,boot1-only-rw + no-1-8-v + aliases mmc0=&usdhc3"
+      else
+        fail "Opt-in Fast-Boot DTS incomplete verdict (perm=${FB_PERM_OK}/4, usdhc3_guarded=${FB_USDHC3_OK})"
+      fi
+    fi
+
+    P_RELOC="${BSP_BOARD_DIR}/patches/0009-arm-compressed-reloc-ibc-initrd-0x1c000000.patch"
+    P_HARDRO="${BSP_BOARD_DIR}/patches/0010-mmc-block-mazda-boot1-only-rw.patch"
+    if [[ ! -f "${P_HARDRO}" ]]; then
+      fail "Missing mandatory Phase 2B kernel hard-RO eMMC guard patch: ${P_HARDRO}"
+    else
+      HARDRO_OK=1
+      for pat_spec in \
+        '^\+.*of_machine_is_compatible\("mazda,cmu-gen1"\)|mazda,cmu-gen1 machine gate' \
+        '^\+.*of_property_read_bool\(.*"mazda,boot1-only-rw"\)|mazda,boot1-only-rw DT property gate' \
+        '^\+.*EXT_CSD_PART_CONFIG_ACC_BOOT0 \+ 1|boot1 partition selector' \
+        '^\+#define MAZDA_BOOT1_MIN_SECTORS|dynamic >= 512 KiB boot1 floor' \
+        '^\+.*md->read_only = 1;|un-bypassable md->read_only = 1 lock' \
+        '^\+.*\.set_read_only[[:space:]]*=[[:space:]]*mmc_blk_set_read_only|BLKROSET rejection hook' \
+        '^\+.*skipping RPMB partition|RPMB allocation skip' \
+        '^\+.*refusing write/erase op|mmc_blk_mq_issue_rq write/discard/erase rejection' \
+        '^\+.*rq_data_dir\(req\) == WRITE|mmc_blk_rw_rq_prep write rejection' \
+        '^\+.*mmc_blk_part_switch\(card, md->part_type\)|mmc_blk_shutdown PARTITION_ACCESS=0 restore' \
+        '^\+#include <linux/kexec\.h>|mmc.c kexec_in_progress header' \
+        '^\+.*kexec_in_progress|mmc_shutdown warm kexec_in_progress gate' \
+        '^\+.*_mmc_flush_cache\(host\)|mmc_shutdown kexec cache flush' \
+        '^\+.*mmc_deselect_cards\(host\)|mmc_shutdown kexec card deselect' \
+        '^\+.*mmc_go_idle\(host\)|mmc_shutdown kexec CMD0 GO_IDLE_STATE'; do
+        pat="${pat_spec%%|*}"; desc="${pat_spec#*|}"
+        if ! grep -Eq "${pat}" "${P_HARDRO}"; then
+          fail "Fast-Boot hard-RO patch 0010 missing required added-line guard (${desc}): ${P_HARDRO}"
+          HARDRO_OK=0
+        fi
+      done
+      if [[ "$(grep -cE '^\+.*return -EPERM;' "${P_HARDRO}" || true)" -lt 3 ]]; then
+        fail "Fast-Boot hard-RO patch 0010 must return -EPERM in power_ro_lock_store, MMC_IOC_CMD, and MMC_IOC_MULTI_CMD"
+        HARDRO_OK=0
+      fi
+      if [[ "$(grep -cE '^\+.*-EROFS;' "${P_HARDRO}" || true)" -lt 3 ]]; then
+        fail "Fast-Boot hard-RO patch 0010 must return -EROFS in force_ro_store, mmc_blk_set_read_only, and mmc_blk_rw_rq_prep"
+        HARDRO_OK=0
+      fi
+      [[ ${HARDRO_OK} -eq 1 ]] && pass "Kernel hard-RO + kexec idle patch 0010 verified (all 15 guards + EPERM/EROFS)"
+    fi
+
+    if [[ ${FASTBOOT_EMMC_BOOT1} -eq 1 ]]; then
+      if [[ ! -f "${P_RELOC}" ]]; then
+        fail "Missing mandatory Phase 2B head.S initrd relocation patch: ${P_RELOC}"
+      elif grep -Eq '^\+#ifdef CONFIG_ARM_ATAG_DTB_COMPAT' "${P_RELOC}" \
+        && grep -Eq '^\+.*0x10800000' "${P_RELOC}" \
+        && grep -Eq '^\+.*0x1C000000' "${P_RELOC}" \
+        && grep -Eq '^\+.*0x54420005' "${P_RELOC}"; then
+        pass "Split-TOOB head.S initrd relocation patch 0009 verified (0x10800000 -> 0x1C000000)"
+      else
+        fail "Split-TOOB head.S patch 0009 missing required ATAG_INITRD2 0x10800000 -> 0x1C000000 markers"
+      fi
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 9. Zero-Brick Kernel Config Locks (ALL 13 mandatory lock-offs)
+# ---------------------------------------------------------------------------
+echo "[9/18] Zero-Brick kernel.fragment locks (all 13 mandatory symbols)"
+KFRAG="${BSP_BOARD_DIR}/kernel.fragment"
+KFRAG_FB="${BSP_BOARD_DIR}/kernel-fastboot.fragment"
+if [[ ! -d "${BSP_BOARD_DIR}" ]]; then
+  pass "No bsp/mazda-gen1 directory present (skipped)"
+elif [[ ! -f "${KFRAG}" ]]; then
+  fail "Missing kernel fragment: ${KFRAG}"
+else
+  MANDATORY_KCONFIG_LOCKS=(
+    CONFIG_IMX_THERMAL CONFIG_MTD CONFIG_MTD_BLOCK CONFIG_MTD_SPI_NOR CONFIG_MTD_RAW_NAND
+    CONFIG_MTD_NAND_GPMI_NAND CONFIG_SPI_FSL_QUADSPI CONFIG_DRM_MSM CONFIG_RTC_NVMEM
+    CONFIG_NVMEM CONFIG_NVMEM_IMX_OCOTP CONFIG_NVMEM_IMX_IIM CONFIG_NVMEM_SNVS_LPGPR
+  )
+  KFRAG_OK=0
+  for sym in "${MANDATORY_KCONFIG_LOCKS[@]}"; do
+    if grep -Eq "^# ${sym} is not set$" "${KFRAG}"; then
+      KFRAG_OK=$((KFRAG_OK + 1))
+    else
+      fail "kernel.fragment missing required zero-brick lock: '# ${sym} is not set'"
+    fi
+  done
+  [[ ${KFRAG_OK} -eq ${#MANDATORY_KCONFIG_LOCKS[@]} ]] && pass "All ${#MANDATORY_KCONFIG_LOCKS[@]} mandatory zero-brick Kconfig symbols explicitly '# ... is not set'"
+
+  BAD_KCONFIG="$(grep -En '^(CONFIG_MTD(_[A-Z0-9_]+)?|CONFIG_NVMEM(_[A-Z0-9_]+)?|CONFIG_SPI_FSL_QUADSPI|CONFIG_DRM_MSM|CONFIG_RTC_NVMEM|CONFIG_IMX_THERMAL)=' "${KFRAG}" || true)"
+  if [[ -n "${BAD_KCONFIG}" ]]; then
+    fail "Forbidden internal-flash/fuse/transitive-NVMEM Kconfig enabled in kernel.fragment: ${BAD_KCONFIG}"
+  else
+    pass "Zero forbidden MTD/NVMEM/QuadSPI/DRM_MSM/RTC_NVMEM/IMX_THERMAL drivers enabled"
+  fi
+  if grep -Eq '^CONFIG_ARM_ATAG_DTB_COMPAT=' "${KFRAG}"; then
+    fail "Default SD-only kernel.fragment MUST NOT enable CONFIG_ARM_ATAG_DTB_COMPAT"
+  fi
+fi
+
+if [[ ${FASTBOOT_EMMC_BOOT1} -eq 1 && ! -f "${KFRAG_FB}" ]]; then
+  fail "Missing opt-in Phase 2B Fast-Boot Kconfig fragment: ${KFRAG_FB}"
+elif [[ -f "${KFRAG_FB}" ]]; then
+  FB_KFRAG_OK=0
+  for sym in "${MANDATORY_KCONFIG_LOCKS[@]}"; do
+    if grep -Eq "^# ${sym} is not set$" "${KFRAG_FB}"; then
+      FB_KFRAG_OK=$((FB_KFRAG_OK + 1))
+    else
+      fail "kernel-fastboot.fragment missing required zero-brick lock: '# ${sym} is not set'"
+    fi
+  done
+  BAD_FB_KCONFIG="$(grep -En '^(CONFIG_MTD(_[A-Z0-9_]+)?|CONFIG_NVMEM(_[A-Z0-9_]+)?|CONFIG_SPI_FSL_QUADSPI|CONFIG_DRM_MSM|CONFIG_RTC_NVMEM|CONFIG_IMX_THERMAL)=' "${KFRAG_FB}" || true)"
+  if [[ -n "${BAD_FB_KCONFIG}" ]]; then
+    fail "Forbidden internal-flash/fuse/transitive-NVMEM Kconfig enabled in kernel-fastboot.fragment: ${BAD_FB_KCONFIG}"
+  elif [[ ${FB_KFRAG_OK} -eq ${#MANDATORY_KCONFIG_LOCKS[@]} ]]; then
+    pass "Opt-in kernel-fastboot.fragment preserves all ${#MANDATORY_KCONFIG_LOCKS[@]} zero-brick Kconfig locks"
+  fi
+  if [[ ${FASTBOOT_EMMC_BOOT1} -eq 1 ]]; then
+    FB_CONTRACT_OK=1
+    for req_line in \
+      '^CONFIG_ARM_ATAG_DTB_COMPAT=y$' \
+      '^CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND=y$' \
+      '^# CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER is not set$' \
+      '^CONFIG_RD_ZSTD=y$' \
+      '^CONFIG_INITRAMFS_SOURCE=""$'; do
+      if ! grep -Eq "${req_line}" "${KFRAG_FB}"; then
+        fail "kernel-fastboot.fragment missing required Split-TOOB setting matching '${req_line}'"
+        FB_CONTRACT_OK=0
+      fi
+    done
+    if grep -Eq '^CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER=y' "${KFRAG_FB}"; then
+      fail "kernel-fastboot.fragment MUST NOT enable CMDLINE_FROM_BOOTLOADER"
+      FB_CONTRACT_OK=0
+    fi
+    [[ ${FB_CONTRACT_OK} -eq 1 ]] && pass "Opt-in kernel-fastboot.fragment Split-TOOB contract verified"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 10. GLSL ES 1.00 / Vivante GC2000 Static Shader Hygiene
+# ---------------------------------------------------------------------------
+echo "[10/18] GLSL ES 1.00 / Vivante GC2000 shader hygiene"
+SHADER_CANDIDATES=()
+RAW_SHADER_LIST="$(find "${SRC_SCAN_DIRS[@]}" -type f \
+  \( -name "*.rs" -o -name "*.glsl" -o -name "*.frag" -o -name "*.vert" \) \
+  ! -path "*/tests/*" ! -name "tests.rs" | sort)"
+if [[ -n "${RAW_SHADER_LIST}" ]]; then
+  while IFS= read -r f; do
+    [[ -z "${f}" ]] && continue
+    if grep -qE 'gl_FragColor|gl_Position' "${f}"; then
+      SHADER_CANDIDATES+=("${f}")
+    fi
+  done <<< "${RAW_SHADER_LIST}"
+fi
+if [[ ${#SHADER_CANDIDATES[@]} -eq 0 ]]; then
+  pass "0 GLSL shader files in current tree (GC2000 gate armed for mzdd/sdk shaders)"
+else
+  GLSL_ISSUES=0
+  GLSL_SHADERS_SCANNED=0
+  for sf in "${SHADER_CANDIDATES[@]}"; do
+    rel="${sf#"${ROOT_DIR}/"}"
+    IS_RS=0
+    [[ "${sf}" == *.rs ]] && IS_RS=1
+    REPORT="$(awk -v is_rs="${IS_RS}" '
+      BEGIN { in_rs_bc = 0; test_attr_pending = 0; in_test_block = 0; test_brace_depth = 0; in_raw = 0; raw_hashes = 0; in_norm_str = 0; cur_str = ""; cur_start_ln = 0; shader_count = 0 }
+      function strip_glsl_comments(src,    out, i, n, ch, nxt, in_bc, in_lc) {
+        out = ""; n = length(src); in_bc = 0; in_lc = 0
+        for (i = 1; i <= n; i++) {
+          ch = substr(src, i, 1); nxt = (i < n) ? substr(src, i + 1, 1) : ""
+          if (in_bc) { if (ch == "*" && nxt == "/") { in_bc = 0; i++ } else if (ch == "\n") out = out "\n" }
+          else if (in_lc) { if (ch == "\n") { in_lc = 0; out = out "\n" } }
+          else if (ch == "/" && nxt == "*") { in_bc = 1; i++ }
+          else if (ch == "/" && nxt == "/") { in_lc = 1; i++ }
+          else out = out ch
+        }
+        return out
+      }
+      function check_glsl_body(start_ln, raw_body,    clean, lines, n, i, l, ln, rest, m, args, a, b, num_re) {
+        clean = strip_glsl_comments(raw_body)
+        if (clean !~ /gl_FragColor|gl_Position/) return
+        shader_count++
+        if ((clean ~ /samplerExternalOES/) && (clean !~ /#extension[[:space:]]+GL_OES_EGL_image_external[[:space:]]*:[[:space:]]*(require|enable)/)) {
+          printf "ERR:%d:samplerExternalOES used without #extension GL_OES_EGL_image_external\n", start_ln
+        }
+        num_re = "-?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)"
+        n = split(clean, lines, "\n")
+        for (i = 1; i <= n; i++) {
+          l = lines[i]; ln = start_ln + i - 1
+          if (l ~ /OES_standard_derivatives/) printf "ERR:%d:forbidden OES_standard_derivatives (GC2000 unsupported)\n", ln
+          if (l ~ /(^|[^A-Za-z0-9_])(fwidth|dFdx|dFdy)[[:space:]]*\(/) printf "ERR:%d:forbidden derivative builtin\n", ln
+          if (l ~ /#version[[:space:]]+(300|310|320|130|140|150|330|4[0-9][0-9])/) printf "ERR:%d:non-GLSL-ES-1.00 #version\n", ln
+          if (l ~ /(^|[^A-Za-z0-9_])pow[[:space:]]*\(/) printf "ERR:%d:forbidden pow() in GLSL ES 1.00\n", ln
+          rest = l
+          while (match(rest, "smoothstep[[:space:]]*\\([[:space:]]*" num_re "[[:space:]]*,[[:space:]]*" num_re "[[:space:]]*,")) {
+            m = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH)
+            sub(/^smoothstep[[:space:]]*\([[:space:]]*/, "", m); sub(/,$/, "", m)
+            split(m, args, ","); gsub(/[[:space:]]/, "", args[1]); gsub(/[[:space:]]/, "", args[2])
+            a = args[1] + 0.0; b = args[2] + 0.0
+            if (a >= b) printf "ERR:%d:inverted smoothstep(%s, %s, ...)\n", ln, args[1], args[2]
+          }
+        }
+      }
+      {
+        if (is_rs == 0) { cur_str = cur_str $0 "\n"; next }
+        line = $0
+        if (!in_raw && !in_norm_str && !in_rs_bc && !in_test_block && match(line, /^[[:space:]]*#\[cfg\(test\)\]/)) {
+          test_attr_pending = 1; line = substr(line, RSTART + RLENGTH)
+        }
+        n = length(line); i = 1
+        while (i <= n) {
+          ch = substr(line, i, 1); nxt = (i < n) ? substr(line, i + 1, 1) : ""
+          if (in_raw) {
+            if (ch == "\"") {
+              ok_close = 1
+              for (h = 1; h <= raw_hashes; h++) { if (i + h > n || substr(line, i + h, 1) != "#") { ok_close = 0; break } }
+              if (ok_close) { if (!in_test_block) check_glsl_body(cur_start_ln, cur_str); cur_str = ""; in_raw = 0; i += 1 + raw_hashes; continue }
+            }
+            cur_str = cur_str ch; i++; continue
+          }
+          if (in_norm_str) {
+            if (ch == "\\" && i < n) { esc = substr(line, i + 1, 1); cur_str = cur_str (esc == "n" ? "\n" : esc); i += 2; continue }
+            if (ch == "\"") { if (!in_test_block) check_glsl_body(cur_start_ln, cur_str); cur_str = ""; in_norm_str = 0; i++; continue }
+            cur_str = cur_str ch; i++; continue
+          }
+          if (in_rs_bc) { if (ch == "*" && nxt == "/") { in_rs_bc = 0; i += 2 } else { i++ }; continue }
+          if (ch == "/" && nxt == "/") break
+          if (ch == "/" && nxt == "*") { in_rs_bc = 1; i += 2; continue }
+          if (test_attr_pending) {
+            if (ch == "{") { test_attr_pending = 0; in_test_block = 1; test_brace_depth = 1; i++; continue }
+            else if (ch == ";") { test_attr_pending = 0; i++; continue }
+          } else if (in_test_block) {
+            if (ch == "{") test_brace_depth++
+            else if (ch == "}") { test_brace_depth--; if (test_brace_depth <= 0) { in_test_block = 0; test_brace_depth = 0 } }
+          }
+          if (ch == "r") {
+            prev_ch = (i > 1) ? substr(line, i - 1, 1) : ""
+            if (prev_ch !~ /[A-Za-z0-9_]/) {
+              j = i + 1; while (j <= n && substr(line, j, 1) == "#") j++
+              if (j <= n && substr(line, j, 1) == "\"") {
+                in_raw = 1; raw_hashes = j - (i + 1); cur_str = ""; cur_start_ln = NR; i = j + 1; continue
+              }
+            }
+          }
+          if (ch == "\"") { in_norm_str = 1; cur_str = ""; cur_start_ln = NR; i++; continue }
+          i++
+        }
+        if (in_raw) cur_str = cur_str "\n"
+      }
+      END {
+        if (is_rs == 0 && length(cur_str) > 0) check_glsl_body(1, cur_str)
+        printf "COUNT:%d\n", shader_count
+      }
+    ' "${sf}")"
+    while IFS= read -r rline; do
+      [[ -z "${rline}" ]] && continue
+      case "${rline}" in
+        COUNT:*) GLSL_SHADERS_SCANNED=$((GLSL_SHADERS_SCANNED + ${rline#COUNT:})) ;;
+        ERR:*) fail "GLSL violation in ${rel}: ${rline#ERR:}"; GLSL_ISSUES=$((GLSL_ISSUES + 1)) ;;
+      esac
+    done <<< "${REPORT}"
+  done
+  if [[ ${GLSL_ISSUES} -eq 0 ]]; then
+    pass "All ${GLSL_SHADERS_SCANNED} production GLSL shader(s) across ${#SHADER_CANDIDATES[@]} file(s) obey GLSL ES 1.00 & GC2000 rules"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 11. Strict DRM Node Discovery, Zero Unauthorized /dev/mem & Zero RFC 8032 Prod Keys
+# ---------------------------------------------------------------------------
+echo "[11/18] Strict DRM node discovery (zero /dev/dri/card0), zero unauthorized /dev/mem & zero RFC 8032 prod keys"
+CARD0_HITS=0
+DEVMEM_HITS=0
+RFC8032_HITS=0
+SRC_SCANNED=0
+SRC_LIST="$(find "${SRC_SCAN_DIRS[@]}" -type f \
+  \( -name "*.rs" -o -name "*.c" -o -name "*.cpp" -o -name "*.h" \) \
+  ! -path "*/tests/*" ! -name "tests.rs" ! -name "*_tests.rs" ! -name "test_*.c" ! -name "test_*.cpp" | sort)"
+if [[ -z "${SRC_LIST}" ]]; then
+  fail "Fail-closed: 0 production source files found in [11/18]"
+else
+  while IFS= read -r src; do
+    [[ -z "${src}" ]] && continue
+    SRC_SCANNED=$((SRC_SCANNED + 1))
+    rel="${src#"${ROOT_DIR}/"}"
+    IS_RS=0
+    [[ "${src}" == *.rs ]] && IS_RS=1
+    HITS="$(awk -v is_rs="${IS_RS}" '
+      BEGIN { in_bc = 0; test_attr_pending = 0; in_test_block = 0; test_brace_depth = 0 }
+      {
+        line = $0; out = ""
+        while (length(line) > 0) {
+          if (in_bc) {
+            idx = index(line, "*/")
+            if (idx == 0) { line = "" } else { line = substr(line, idx + 2); in_bc = 0 }
+          } else {
+            idx_lc = index(line, "//"); idx_bc = index(line, "/*")
+            if (idx_lc > 0 && (idx_bc == 0 || idx_lc < idx_bc)) { out = out substr(line, 1, idx_lc - 1); line = "" }
+            else if (idx_bc > 0) { out = out substr(line, 1, idx_bc - 1); line = substr(line, idx_bc + 2); in_bc = 1 }
+            else { out = out line; line = "" }
+          }
+        }
+        if (is_rs == 1 && !in_test_block && match(out, /^[[:space:]]*#\[cfg\(test\)\]/)) {
+          test_attr_pending = 1; out = substr(out, RSTART + RLENGTH)
+        }
+        if (is_rs == 1 && (test_attr_pending || in_test_block)) {
+          n = length(out); in_q = 0
+          for (i = 1; i <= n; i++) {
+            ch = substr(out, i, 1)
+            if (in_q) { if (ch == "\\" && i < n) { i++; continue }; if (ch == "\"") in_q = 0; continue }
+            if (ch == "\"") { in_q = 1; continue }
+            if (test_attr_pending) {
+              if (ch == "{") { test_attr_pending = 0; in_test_block = 1; test_brace_depth = 1 }
+              else if (ch == ";") { test_attr_pending = 0 }
+            } else if (in_test_block) {
+              if (ch == "{") test_brace_depth++
+              else if (ch == "}") { test_brace_depth--; if (test_brace_depth <= 0) { in_test_block = 0; test_brace_depth = 0 } }
+            }
+          }
+          next
+        }
+        if (out ~ /"\/dev\/dri\/card0"/) printf "CARD0:%d:%s\n", NR, out
+        if (out ~ /"\/dev\/mem"/) printf "DEVMEM:%d:%s\n", NR, out
+        low = tolower(out)
+        if (low ~ /(9d61b19deffd5a60|d75a980182b10ab7|4ccd089b28ff96da|3d4017c3e843895a|c5aa8df43f9f837b|fc51cd8e6218a1a3)/) {
+          printf "RFC8032:%d:%s\n", NR, out
+        }
+      }
+    ' "${src}")"
+    if [[ -n "${HITS}" ]]; then
+      while IFS= read -r hit; do
+        case "${hit}" in
+          CARD0:*)
+            rest="${hit#CARD0:}"; fail "Forbidden hardcoded /dev/dri/card0 in ${rel}:${rest%%:*}"
+            CARD0_HITS=$((CARD0_HITS + 1)) ;;
+          DEVMEM:*)
+            rest="${hit#DEVMEM:}"; ln="${rest%%:*}"
+            case "${rel}" in
+              mzdd/crates/mzdd-sim/*)
+                fail "Forbidden /dev/mem access in simulator crate ${rel}:${ln}"
+                DEVMEM_HITS=$((DEVMEM_HITS + 1)) ;;
+              boot/crates/mzd-carrier/src/platform.rs|mzdd/crates/mzd-hal-*/*) ;;
+              *)
+                fail "Forbidden /dev/mem access outside Layer-0 carrier stager / Layer-1 board HAL in ${rel}:${ln}"
+                DEVMEM_HITS=$((DEVMEM_HITS + 1)) ;;
+            esac ;;
+          RFC8032:*)
+            rest="${hit#RFC8032:}"; fail "Forbidden RFC 8032 TV#1..#3 hex key in production source ${rel}:${rest%%:*}"
+            RFC8032_HITS=$((RFC8032_HITS + 1)) ;;
+        esac
+      done <<< "${HITS}"
+    fi
+  done <<< "${SRC_LIST}"
+  [[ ${CARD0_HITS} -eq 0 ]] && pass "Zero hardcoded /dev/dri/card0 call sites across ${SRC_SCANNED} production source file(s)"
+  [[ ${DEVMEM_HITS} -eq 0 ]] && pass "Zero unauthorized /dev/mem accesses across ${SRC_SCANNED} production source file(s)"
+  [[ ${RFC8032_HITS} -eq 0 ]] && pass "Zero RFC 8032 TV#1..#3 hex keys across ${SRC_SCANNED} production source file(s)"
+fi
+
+# ---------------------------------------------------------------------------
+# 12. Strict Layer-1 / Layer-2 HAL Decoupling Boundary
+# ---------------------------------------------------------------------------
+echo "[12/18] Strict Layer-1 / Layer-2 HAL decoupling boundary"
+HAL_BOUNDARY_BAD=0
+MANIFESTS_SCANNED=0
+while IFS= read -r manifest; do
+  [[ -z "${manifest}" ]] && continue
+  rel="${manifest#"${ROOT_DIR}/"}"
+  case "${rel}" in
+    mzdd/crates/mzdd/Cargo.toml|mzdd/crates/mzd-hal-*/Cargo.toml) continue ;;
+  esac
+  MANIFESTS_SCANNED=$((MANIFESTS_SCANNED + 1))
+  BAD_DEP="$(awk '
+    BEGIN { in_dev_deps = 0 }
+    {
+      line = $0; sub(/#.*/, "", line)
+      if (line ~ /^[[:space:]]*\[/) in_dev_deps = (line ~ /dev-dependencies/)
+      if (!in_dev_deps && match(line, /(mzd-hal-|greenlight-hal-)[A-Za-z0-9_-]+/)) {
+        matched = substr(line, RSTART, RLENGTH)
+        if (matched != "greenlight-hal-sim") printf "%d:%s\n", NR, matched
+      }
+    }
+  ' "${manifest}")"
+  if [[ -n "${BAD_DEP}" ]]; then
+    fail "Decoupled crate ${rel} depends on board-specific HAL (${BAD_DEP})"
+    HAL_BOUNDARY_BAD=$((HAL_BOUNDARY_BAD + 1))
+  fi
+done < <(find "${SRC_SCAN_DIRS[@]}" -maxdepth 4 -name "Cargo.toml" | sort)
+if [[ ${MANIFESTS_SCANNED} -eq 0 ]]; then
+  fail "Fail-closed: 0 crate manifests scanned in [12/18]"
+elif [[ ${HAL_BOUNDARY_BAD} -eq 0 ]]; then
+  pass "All ${MANIFESTS_SCANNED} decoupled crate manifest(s) stay cleanly isolated from board-specific HAL crates"
+fi
+
+# ---------------------------------------------------------------------------
+# 13. FMVSS 111 Reverse Interlock & Zero-Copy VPU/Camera ABI Locks
+# ---------------------------------------------------------------------------
+echo "[13/18] FMVSS 111 Reverse interlock & zero-copy VPU/Cam ABI locks"
+CAM_C="${ROOT_DIR}/bsp/daemons/mzd-cam/mzd_cam.c"
+VPU_CPP="${ROOT_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp"
+if [[ -f "${CAM_C}" ]]; then
+  if grep -Fq '_Static_assert(CAM_V4L2_CID_DEINTERLACING_MODE == V4L2_CID_DEINTERLACING_MODE' "${CAM_C}" \
+     && grep -Fq 'buf_setup_failed' "${CAM_C}" \
+     && ! grep -Eq 'adv7182_write_reg|i2c_smbus_write' "${CAM_C}"; then
+    pass "mzd-cam enforces V4L2 UAPI _Static_assert, VDIC buf_setup_failed weave fallback & zero raw I2C writes"
+  else
+    fail "mzd-cam missing V4L2 UAPI _Static_assert, buf_setup_failed fallback, or contains raw I2C writes"
+  fi
+fi
+if [[ -f "${VPU_CPP}" ]]; then
+  if grep -Fq 'static_assert(sizeof(RegisterBuffersMsg) == 36' "${VPU_CPP}" \
+     && grep -Fq 'static_assert(sizeof(PresentMsg) == 20' "${VPU_CPP}" \
+     && grep -Fq 'static_assert(sizeof(ReleaseMsg) == 8' "${VPU_CPP}"; then
+    pass "mzd-vpu enforces exact zero-copy DMABUF wire ABI static_asserts (36B/20B/8B)"
+  else
+    fail "mzd-vpu missing wire ABI static_asserts"
+  fi
+fi
+if grep -Fq 'EXIT_DEFERRED_ON_REVERSE' "${ROOT_DIR}/boot/crates/mzd-boot-cli/src/main.rs" \
+   && grep -Fq 'is_reverse_clear' "${ROOT_DIR}/boot/usb-bootstrapper/greenlight-bootstrap-hook.sh"; then
+  pass "FMVSS 111 Reverse interlock present in mzd-boot CLI and Stock bootstrap hook"
+else
+  fail "Missing FMVSS 111 Reverse interlock in mzd-boot CLI or bootstrap hook"
+fi
+
+# ---------------------------------------------------------------------------
+# 14. Target BusyBox / POSIX `sh -n` & GNU-Flag Lint
+# ---------------------------------------------------------------------------
+echo "[14/18] Target BusyBox POSIX sh -n & GNU-flag lint"
+TARGET_SH_FILES=()
+if [[ -d "${BSP_BOARD_DIR}/init" ]]; then
+  while IFS= read -r f; do
+    [[ -n "${f}" ]] && TARGET_SH_FILES+=("${f}")
+  done < <(find "${BSP_BOARD_DIR}/init" -maxdepth 1 -type f | sort)
+fi
+if [[ -d "${ROOT_DIR}/boot/usb-bootstrapper" ]]; then
+  while IFS= read -r f; do
+    [[ -n "${f}" ]] && TARGET_SH_FILES+=("${f}")
+  done < <(find "${ROOT_DIR}/boot/usb-bootstrapper" -maxdepth 1 -type f -name '*.sh' | sort)
+fi
+if [[ ${#TARGET_SH_FILES[@]} -eq 0 ]]; then
+  fail "Fail-closed: 0 target POSIX scripts found in [14/18]"
+else
+  SH_LINT_ISSUES=0
+  SH_PARSER_LABEL="sh"
+  if command -v busybox >/dev/null 2>&1 && busybox sh -c 'exit 0' >/dev/null 2>&1; then
+    SH_PARSER_LABEL="busybox sh"
+  fi
+  for tsf in "${TARGET_SH_FILES[@]}"; do
+    rel="${tsf#"${ROOT_DIR}/"}"
+    first_line="$(head -n 1 "${tsf}" 2>/dev/null || true)"
+    if [[ "${first_line}" != "#!/bin/sh" ]]; then
+      fail "Target BusyBox script ${rel}:1 must start with '#!/bin/sh' (found: '${first_line}')"
+      SH_LINT_ISSUES=$((SH_LINT_ISSUES + 1))
+    fi
+    if [[ "${SH_PARSER_LABEL}" == "busybox sh" ]]; then
+      busybox sh -n "${tsf}" 2>/dev/null || { fail "busybox sh -n failed: ${rel}"; SH_LINT_ISSUES=$((SH_LINT_ISSUES + 1)); }
+    else
+      sh -n "${tsf}" 2>/dev/null || { fail "sh -n failed: ${rel}"; SH_LINT_ISSUES=$((SH_LINT_ISSUES + 1)); }
+    fi
+    SH_HITS="$(awk '
+      BEGIN { sq = sprintf("%c", 39); in_sq = 0; in_dq = 0 }
+      {
+        line = $0; n = length(line); code = ""; no_comment = ""; started_in_sq = in_sq
+        for (i = 1; i <= n; i++) {
+          ch = substr(line, i, 1)
+          if (in_sq) { if (!started_in_sq) no_comment = no_comment ch; if (ch == sq) in_sq = 0; continue }
+          if (in_dq) {
+            no_comment = no_comment ch
+            if (ch == "\\" && i < n) { i++; no_comment = no_comment substr(line, i, 1); continue }
+            if (ch == "\"") in_dq = 0
+            continue
+          }
+          if (ch == "\\" && i < n) { nxt = substr(line, i + 1, 1); code = code ch nxt; no_comment = no_comment ch nxt; i++; continue }
+          if (ch == sq) { in_sq = 1; code = code " "; if (!started_in_sq) no_comment = no_comment ch; continue }
+          if (ch == "\"") { in_dq = 1; code = code " "; no_comment = no_comment ch; continue }
+          if (ch == "#") { prev = (i > 1) ? substr(line, i - 1, 1) : ""; if (i == 1 || prev ~ /[[:space:];|&()]/) break }
+          code = code ch; no_comment = no_comment ch
+        }
+        if (code ~ /(^|[[:space:];|&()!])\[\[([[:space:]]|$)/) printf "%d:Bashism [[ ... ]]\n", NR
+        if (code ~ /(^|[[:space:];|&()])(declare|typeset)[[:space:]]/) printf "%d:Bashism declare/typeset\n", NR
+        if (code ~ /(^|[[:space:];|&()])function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/) printf "%d:Bashism function keyword\n", NR
+        if (code ~ /<<</) printf "%d:Bashism here-string <<<\n", NR
+        if (code ~ /(^|[^0-9])&>/) printf "%d:Bashism &> redirection\n", NR
+        if (code ~ /(^|[[:space:];|&()\/])ps[[:space:]]+(aux|-ef|-eo)([[:space:]]|$)/) printf "%d:BusyBox-incompatible GNU ps flag\n", NR
+        if (no_comment ~ /(^|[[:space:];|&()\/])date[[:space:]]+[^;|&]*%N/) printf "%d:BusyBox-incompatible GNU date %%N\n", NR
+        if (code ~ /(^|[[:space:];|&()\/])grep[[:space:]]+-[A-Za-z]*P([[:space:]]|$)/) printf "%d:BusyBox-incompatible GNU grep -P\n", NR
+        if (code ~ /(^|[[:space:];|&()\/])sed[[:space:]]+-[A-Za-z]*r([[:space:]]|$)/) printf "%d:GNU sed -r flag\n", NR
+        if (code ~ /(^|[[:space:];|&()\/])find[[:space:]].*[[:space:]]-printf([[:space:]]|$)/) printf "%d:BusyBox-incompatible GNU find -printf\n", NR
+        if (code ~ /(^|[[:space:];|&()\/])sort[[:space:]]+-[A-Za-z]*V([[:space:]]|$)/) printf "%d:BusyBox-incompatible GNU sort -V\n", NR
+      }
+    ' "${tsf}")"
+    if [[ -n "${SH_HITS}" ]]; then
+      while IFS= read -r hit; do
+        [[ -z "${hit}" ]] && continue
+        fail "BusyBox/POSIX lint violation in ${rel}:${hit%%:*}: ${hit#*:}"
+        SH_LINT_ISSUES=$((SH_LINT_ISSUES + 1))
+      done <<< "${SH_HITS}"
+    fi
+  done
+  [[ ${SH_LINT_ISSUES} -eq 0 ]] && pass "All ${#TARGET_SH_FILES[@]} target POSIX script(s) pass ${SH_PARSER_LABEL} -n and BusyBox GNU-flag lint"
+fi
+
+# ---------------------------------------------------------------------------
+# 15. GL_* / GREENLIGHT_* / MZD_* Producer<->Consumer Env Cross-Check
+# ---------------------------------------------------------------------------
+echo "[15/18] GL_* / GREENLIGHT_* / MZD_* producer<->consumer env cross-check"
+INIT_DIR="${BSP_BOARD_DIR}/init"
+if [[ ! -d "${INIT_DIR}" ]]; then
+  pass "No bsp/mazda-gen1/init directory present (skipped)"
+else
+  INIT_SCRIPTS=()
+  while IFS= read -r isf; do
+    [[ -n "${isf}" ]] && INIT_SCRIPTS+=("${isf}")
+  done < <(find "${INIT_DIR}" -maxdepth 1 -type f | sort)
+  if [[ ${#INIT_SCRIPTS[@]} -eq 0 ]]; then
+    fail "Fail-closed: bsp/mazda-gen1/init exists with 0 scripts in [15/18]"
+  else
+    ENV_ISSUES=0
+    ENV_EXPORTS_CHECKED=0
+    EXTERNAL_CONTRACT_ENV_REGEX='^(GL_PRIMARY_INPUT|GL_IFACE|GL_SSID|GL_PASS|GL_DECODER|GL_OEM_ICON_DIR|GL_OEM_RETURN_TAKE_SCREEN|GL_CONTINUITY_SOCK|GL_HOMEKIT|GL_BSSID|GL_BT_CACHE|GL_CHANNEL|GL_GPS_MOCK|GL_VERBOSE|GREENLIGHT_BENCH_GPS|MZD_DRM_DEVICE)$'
+    CHILD_CONTRACT_ENV_REGEX='^(GL_PRIMARY_INPUT|GL_IFACE|GL_SSID|GL_PASS|GL_DECODER|GL_OEM_ICON_DIR|GL_OEM_RETURN_TAKE_SCREEN|GL_CONTINUITY_SOCK|GL_HOMEKIT|GL_BSSID|GL_BT_CACHE|GL_CHANNEL|GL_GPS_MOCK|GL_VPU_STREAM_SOCK|GL_VPU_VIDEO_SOCK|MZD_VPU_STREAM_SOCK|MZD_VPU_VIDEO_SOCK|MZD_DRM_DEVICE|GREENLIGHT_[A-Z0-9_]+)$'
+    for isf in "${INIT_SCRIPTS[@]}"; do
+      rel="${isf#"${ROOT_DIR}/"}"
+      ENV_REPORT="$(awk -v child_re="${CHILD_CONTRACT_ENV_REGEX}" '
+        BEGIN { sq = sprintf("%c", 39); sq_inline_re = "^" sq "[^" sq "]*" sq "[[:space:]]+[^#[:space:]]"; bare_inline_re = "^[^\"" sq "[:space:]]+[[:space:]]+[^#[:space:]]" }
+        {
+          line = $0; sub(/^[[:space:]]+/, "", line)
+          if (line == "" || substr(line, 1, 1) == "#") next
+          if (line ~ /^export[[:space:]]+/) {
+            rest = line; sub(/^export[[:space:]]+/, "", rest); sub(/[[:space:]]+#.*/, "", rest)
+            n = split(rest, toks, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) {
+              tok = toks[i]
+              if (tok ~ /^(GL_|GREENLIGHT_|MZD_)[A-Z0-9_]+(=.*)?$/) {
+                v = tok; sub(/=.*/, "", v); exported[v] = 1
+                if (!(v in export_ln)) export_ln[v] = NR
+              }
+            }
+            next
+          }
+          if (match(line, /^(GL_|GREENLIGHT_|MZD_)[A-Z0-9_]+=/)) {
+            v = substr(line, RSTART, RLENGTH - 1); rhs = substr(line, RSTART + RLENGTH)
+            inline_cmd = 0
+            if (rhs ~ /^"[^"]*"[[:space:]]+[^#[:space:]]/ || rhs ~ sq_inline_re || rhs ~ bare_inline_re) inline_cmd = 1
+            if (!inline_cmd && v ~ child_re && !(v in bare_ln)) bare_ln[v] = NR
+          }
+        }
+        END {
+          for (v in bare_ln) if (!(v in exported)) printf "UNEXPORTED:%d:%s\n", bare_ln[v], v
+          for (v in export_ln) printf "EXPORTED:%d:%s\n", export_ln[v], v
+        }
+      ' "${isf}")"
+      if [[ -n "${ENV_REPORT}" ]]; then
+        while IFS= read -r erow; do
+          [[ -z "${erow}" ]] && continue
+          case "${erow}" in
+            UNEXPORTED:*)
+              rest="${erow#UNEXPORTED:}"; fail "Unexported child env contract '${rest#*:}' in ${rel}:${rest%%:*}"
+              ENV_ISSUES=$((ENV_ISSUES + 1)) ;;
+            EXPORTED:*)
+              rest="${erow#EXPORTED:}"; ln="${rest%%:*}"; var="${rest#*:}"
+              ENV_EXPORTS_CHECKED=$((ENV_EXPORTS_CHECKED + 1))
+              [[ "${var}" =~ ${EXTERNAL_CONTRACT_ENV_REGEX} ]] && continue
+              if ! grep -rqE "(^|[^A-Za-z0-9_])${var}([^A-Za-z0-9_]|$)" "${SRC_SCAN_DIRS[@]}" 2>/dev/null; then
+                fail "Orphaned exported env '${var}' in ${rel}:${ln} (no consumer in boot/, bsp/, mzdd/, sdk/, or contract allowlist)"
+                ENV_ISSUES=$((ENV_ISSUES + 1))
+              fi ;;
+          esac
+        done <<< "${ENV_REPORT}"
+      fi
+    done
+    [[ ${ENV_ISSUES} -eq 0 ]] && pass "All ${ENV_EXPORTS_CHECKED} exported GL_*/GREENLIGHT_*/MZD_* contract(s) across ${#INIT_SCRIPTS[@]} init script(s) verified (0 unexported, 0 orphans)"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 16. No Double-Compressed zImage + Initramfs & Split-TOOB Initrd Validation
+# ---------------------------------------------------------------------------
+echo "[16/18] No double-compressed zImage + initramfs check"
+DBL_COMP_ISSUES=0
+if [[ -f "${KFRAG}" ]]; then
+  BAD_INITRAMFS_COMP="$(grep -En '^CONFIG_INITRAMFS_COMPRESSION_(GZIP|BZIP2|LZMA|XZ|LZO|LZ4|ZSTD)=y' "${KFRAG}" || true)"
+  if [[ -n "${BAD_INITRAMFS_COMP}" ]]; then
+    fail "Double-compressed initramfs config enabled in bsp/mazda-gen1/kernel.fragment: ${BAD_INITRAMFS_COMP}"
+    DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+  fi
+fi
+if [[ -f "${KFRAG_FB}" ]]; then
+  BAD_FB_INITRAMFS_COMP="$(grep -En '^CONFIG_INITRAMFS_COMPRESSION_(GZIP|BZIP2|LZMA|XZ|LZO|LZ4|ZSTD)=y' "${KFRAG_FB}" || true)"
+  if [[ -n "${BAD_FB_INITRAMFS_COMP}" ]]; then
+    fail "Double-compressed embedded initramfs enabled in bsp/mazda-gen1/kernel-fastboot.fragment: ${BAD_FB_INITRAMFS_COMP}"
+    DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+  fi
+fi
+if [[ -n "${ZIMAGE_PATH}" ]]; then
+  if [[ ! -f "${ZIMAGE_PATH}" || ! -s "${ZIMAGE_PATH}" ]]; then
+    fail "Missing or empty --zimage binary: ${ZIMAGE_PATH}"
+    DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+  elif ! command -v python3 >/dev/null 2>&1; then
+    fail "python3 is required for --zimage binary double-compression inspection"
+    DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+  else
+    ZIMG_OUT="" ; ZIMG_RC=0
+    ZIMG_OUT="$(python3 -B - "${ZIMAGE_PATH}" << 'PYEOF'
+import lzma, struct, subprocess, sys, zlib
+data = open(sys.argv[1], "rb").read()
+LZ4_LEGACY_MAGIC = b"\x02\x21\x4c\x18"
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+MAX_LZ4_LEGACY_BLOCK = 9 * 1024 * 1024
+def lz4_decompress_block(src, max_out=None):
+    out = bytearray(); i = 0; n = len(src)
+    while i < n:
+        token = src[i]; i += 1; lit_len = token >> 4
+        if lit_len == 15:
+            while True:
+                if i >= n: raise ValueError("truncated")
+                b = src[i]; i += 1; lit_len += b
+                if b != 255: break
+        if i + lit_len > n: raise ValueError("truncated")
+        out.extend(src[i:i + lit_len]); i += lit_len
+        if max_out is not None and len(out) >= max_out: return bytes(out[:max_out])
+        if i == n: break
+        if i + 2 > n: raise ValueError("truncated")
+        offset = src[i] | (src[i + 1] << 8); i += 2
+        if offset == 0 or offset > len(out): raise ValueError("offset")
+        match_len = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while True:
+                if i >= n: raise ValueError("truncated")
+                b = src[i]; i += 1; match_len += b
+                if b != 255: break
+        start = len(out) - offset
+        if offset >= match_len: out.extend(out[start:start + match_len])
+        else:
+            pat = bytes(out[start:]); reps, rem = divmod(match_len, len(pat))
+            out.extend(pat * reps)
+            if rem: out.extend(pat[:rem])
+        if max_out is not None and len(out) >= max_out: return bytes(out[:max_out])
+    return bytes(out)
+def decompress_lz4_legacy(blob, pos, max_out=None):
+    if blob[pos:pos + 4] != LZ4_LEGACY_MAGIC: return None
+    cur = pos + 4; n = len(blob); out = bytearray(); blocks = 0
+    while cur + 4 <= n:
+        if blocks > 0 and blob[cur:cur + 4] == LZ4_LEGACY_MAGIC: cur += 4; continue
+        blk_len = struct.unpack_from("<I", blob, cur)[0]
+        if blk_len == 0 or blk_len > MAX_LZ4_LEGACY_BLOCK or cur + 4 + blk_len > n: break
+        try:
+            rem = None if max_out is None else max(0, max_out - len(out))
+            dec = lz4_decompress_block(blob[cur + 4:cur + 4 + blk_len], max_out=rem)
+        except ValueError: break
+        out.extend(dec); cur += 4 + blk_len; blocks += 1
+        if max_out is not None and len(out) >= max_out: return (bytes(out[:max_out]), cur)
+    return None if blocks == 0 else (bytes(out), cur)
+cands = []
+def consider(kind, pos, end_pos, out):
+    if out is not None and len(out) >= 64 and end_pos > pos: cands.append((kind, pos, end_pos, out))
+for magic, kind in ((LZ4_LEGACY_MAGIC, "lz4"), (b"\x1f\x8b\x08", "gzip"), (b"\xfd7zXZ\x00", "xz"), (ZSTD_MAGIC, "zstd")):
+    idx = 0
+    while True:
+        pos = data.find(magic, idx)
+        if pos < 0: break
+        try:
+            if kind == "lz4":
+                r = decompress_lz4_legacy(data, pos)
+                if r: consider(kind, pos, r[1], r[0])
+            elif kind == "gzip":
+                d = zlib.decompressobj(16 + zlib.MAX_WBITS); out = d.decompress(data[pos:])
+                consider(kind, pos, len(data) - len(d.unused_data), out)
+            elif kind == "xz":
+                d = lzma.LZMADecompressor(); out = d.decompress(data[pos:])
+                consider(kind, pos, len(data) - len(d.unused_data), out)
+            elif kind == "zstd":
+                p = subprocess.run(["zstd", "-dc"], input=data[pos:], capture_output=True, timeout=5)
+                consider(kind, pos, len(data), p.stdout)
+        except Exception: pass
+        idx = pos + 1
+top = [c for c in cands if not any(o[1] < c[1] < o[2] for o in cands)]
+if not top: print("ERR:no_recognized_compressed_piggy_payload"); sys.exit(1)
+kind, off, _end, image = max(top, key=lambda c: len(c[3]))
+for magic, nkind in ((LZ4_LEGACY_MAGIC, "lz4"), (b"\x1f\x8b\x08", "gzip"), (b"\xfd7zXZ\x00", "xz"), (ZSTD_MAGIC, "zstd")):
+    idx = 0
+    while True:
+        pos = image.find(magic, idx)
+        if pos < 0: break
+        head = b""
+        try:
+            if nkind == "lz4":
+                r = decompress_lz4_legacy(image, pos, max_out=64); head = r[0] if r else b""
+            elif nkind == "gzip":
+                head = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(image[pos:pos + 262144], 64)
+            elif nkind == "xz":
+                head = lzma.LZMADecompressor().decompress(image[pos:pos + 262144], max_length=64)
+            elif nkind == "zstd":
+                head = subprocess.run(["zstd", "-dc"], input=image[pos:pos + 262144], capture_output=True, timeout=2).stdout
+        except Exception: pass
+        if head.startswith(b"070701") or head.startswith(b"070702"):
+            print(f"DOUBLE_COMPRESSED:piggy={kind}@{off},nested_initramfs={nkind}@{pos}"); sys.exit(2)
+        idx = pos + 1
+has_raw_cpio = (b"070701" in image) or (b"070702" in image)
+print(f"OK:piggy={kind}@{off},image_bytes={len(image)},raw_cpio={has_raw_cpio}")
+PYEOF
+    )" || ZIMG_RC=$?
+    if [[ ${ZIMG_RC} -ne 0 ]]; then
+      fail "Double-compressed or invalid zImage (${ZIMAGE_PATH}): ${ZIMG_OUT}"
+      DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+    else
+      pass "zImage binary verified single-stage compressed (${ZIMG_OUT#OK:})"
+    fi
+  fi
+fi
+if [[ -n "${INITRD_PATH}" ]]; then
+  if [[ ! -f "${INITRD_PATH}" || ! -s "${INITRD_PATH}" ]]; then
+    fail "Missing or empty --initrd binary: ${INITRD_PATH}"
+    DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+  elif ! command -v python3 >/dev/null 2>&1; then
+    fail "python3 is required for --initrd Split-TOOB inspection"
+    DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+  else
+    IRD_OUT="" ; IRD_RC=0
+    IRD_OUT="$(python3 -B - "${INITRD_PATH}" "${ZIMAGE_PATH}" << 'PYEOF'
+import os, subprocess, sys, zlib
+initrd_path = sys.argv[1]
+zimg_path = sys.argv[2] if len(sys.argv) > 2 else ""
+data = open(initrd_path, "rb").read()
+HEX = set(b"0123456789abcdefABCDEF")
+def is_cpio(buf, off=0):
+    return off + 110 <= len(buf) and buf[off:off + 6] in (b"070701", b"070702") and all(b in HEX for b in buf[off + 6:off + 110])
+def zstd_end(blob, start=0):
+    pos = start; n = len(blob)
+    if pos + 5 > n or blob[pos:pos + 4] != b"\x28\xb5\x2f\xfd": return None
+    pos += 4; fhd = blob[pos]; pos += 1
+    fcs = (fhd >> 6) & 3; ss = (fhd >> 5) & 1; ck = (fhd >> 2) & 1; df = fhd & 3
+    if not ss: pos += 1
+    pos += (0, 1, 2, 4)[df] + ((1 if ss else 0) if fcs == 0 else (0, 2, 4, 8)[fcs])
+    if pos > n: return None
+    while True:
+        if pos + 3 > n: return None
+        bh = blob[pos] | (blob[pos + 1] << 8) | (blob[pos + 2] << 16); pos += 3
+        btype = (bh >> 1) & 3
+        if btype == 3: return None
+        pos += 1 if btype == 1 else (bh >> 3)
+        if pos > n: return None
+        if bh & 1: break
+    if ck:
+        pos += 4
+        if pos > n: return None
+    return pos
+trailer = 0
+if data.startswith(b"\x28\xb5\x2f\xfd"):
+    kind = "zstd"; ze = 0
+    while ze < len(data) and data[ze:ze + 4] == b"\x28\xb5\x2f\xfd":
+        nxt = zstd_end(data, ze)
+        if nxt is None: print(f"ERR:malformed_zstd_frame_at_{ze}"); sys.exit(1)
+        ze = nxt
+    p = subprocess.run(["zstd", "-dc"], input=data[:ze], capture_output=True, timeout=30)
+    if p.returncode != 0 or not p.stdout: print("ERR:zstd_decompress_failed"); sys.exit(1)
+    raw = p.stdout
+    if ze < len(data):
+        t = ze
+        while t < len(data) and data[t] == 0: t += 1
+        if t < len(data):
+            if (t & 3) != 0 or not is_cpio(data, t): print(f"ERR:invalid_trailer_at_{t}"); sys.exit(2)
+            trailer = len(data) - t; kind = "zstd+raw_cpio"
+elif data.startswith(b"\x1f\x8b\x08"):
+    kind = "gzip"; d = zlib.decompressobj(16 + zlib.MAX_WBITS); raw = d.decompress(data)
+elif is_cpio(data, 0):
+    kind = "raw"; raw = data
+else:
+    print("ERR:unrecognized_initrd_magic"); sys.exit(1)
+if not is_cpio(raw, 0): print("ERR:initrd_payload_not_newc_cpio"); sys.exit(2)
+extra = f",trailer_cpio_bytes={trailer}" if trailer else ""
+if zimg_path and os.path.isfile(zimg_path):
+    tot = os.path.getsize(zimg_path) + len(data); cap = 36472 * 512
+    extra += f",split_total={tot}/{cap}"
+    if tot > cap: print(f"ERR:split_toob_exceeds_safe_ibc_cap({tot}>{cap})"); sys.exit(3)
+print(f"OK:initrd={kind},comp_bytes={len(data)},raw_cpio_bytes={len(raw)}{extra}")
+PYEOF
+    )" || IRD_RC=$?
+    if [[ ${IRD_RC} -ne 0 ]]; then
+      fail "Invalid Split-TOOB --initrd (${INITRD_PATH}): ${IRD_OUT}"
+      DBL_COMP_ISSUES=$((DBL_COMP_ISSUES + 1))
+    else
+      pass "Split-TOOB initrd verified (${IRD_OUT#OK:})"
+    fi
+  fi
+fi
+[[ ${DBL_COMP_ISSUES} -eq 0 ]] && pass "Zero double-compressed initramfs Kconfig locks across kernel fragments"
+
+# ---------------------------------------------------------------------------
+# 17. Unreaped Command::spawn() Guard Across Production Rust Crates
+# ---------------------------------------------------------------------------
+echo "[17/18] Unreaped Command::spawn() guard across production Rust crates"
+SPAWN_ISSUES=0
+SPAWN_FILES_CHECKED=0
+RS_PROD_LIST="$(find "${SRC_SCAN_DIRS[@]}" -type f -name "*.rs" \
+  ! -path "*/tests/*" ! -name "tests.rs" ! -name "*_tests.rs" | sort)"
+if [[ -z "${RS_PROD_LIST}" ]]; then
+  fail "Fail-closed: 0 production .rs files found in [17/18]"
+else
+  while IFS= read -r rsf; do
+    [[ -z "${rsf}" ]] && continue
+    rel="${rsf#"${ROOT_DIR}/"}"
+    SPAWN_VERDICT="$(awk '
+      BEGIN { in_bc = 0; test_attr_pending = 0; test_paren_depth = 0; in_test_block = 0; test_brace_depth = 0; has_cmd = 0; spawn_ln = 0; discarded_ln = 0; discard_stmt = 0; has_reaper = 0 }
+      {
+        line = $0; out = ""
+        while (length(line) > 0) {
+          if (in_bc) { idx = index(line, "*/"); if (idx == 0) line = ""; else { line = substr(line, idx + 2); in_bc = 0 } }
+          else {
+            idx_lc = index(line, "//"); idx_bc = index(line, "/*")
+            if (idx_lc > 0 && (idx_bc == 0 || idx_lc < idx_bc)) { out = out substr(line, 1, idx_lc - 1); line = "" }
+            else if (idx_bc > 0) { out = out substr(line, 1, idx_bc - 1); line = substr(line, idx_bc + 2); in_bc = 1 }
+            else { out = out line; line = "" }
+          }
+        }
+        if (!in_test_block && match(out, /^[[:space:]]*#\[cfg\(test\)\]/)) { test_attr_pending = 1; test_paren_depth = 0; out = substr(out, RSTART + RLENGTH) }
+        if (test_attr_pending || in_test_block) {
+          n = length(out); in_q = 0
+          for (i = 1; i <= n; i++) {
+            ch = substr(out, i, 1)
+            if (in_q) { if (ch == "\\" && i < n) { i++; continue }; if (ch == "\"") in_q = 0; continue }
+            if (ch == "\"") { in_q = 1; continue }
+            if (test_attr_pending) {
+              if (ch == "(" || ch == "[" || ch == "<") test_paren_depth++
+              else if ((ch == ")" || ch == "]" || ch == ">") && test_paren_depth > 0) test_paren_depth--
+              else if (ch == "{") { test_attr_pending = 0; test_paren_depth = 0; in_test_block = 1; test_brace_depth = 1 }
+              else if (ch == ";" || (ch == "," && test_paren_depth == 0)) { test_attr_pending = 0; test_paren_depth = 0 }
+            } else if (in_test_block) {
+              if (ch == "{") test_brace_depth++
+              else if (ch == "}") { test_brace_depth--; if (test_brace_depth <= 0) { in_test_block = 0; test_brace_depth = 0 } }
+            }
+          }
+          next
+        }
+        if (out ~ /Command::new[[:space:]]*\(/) has_cmd = 1
+        if (out ~ /(^|[^A-Za-z0-9_])let[[:space:]]+_[[:space:]]*=/) discard_stmt = 1
+        if (out ~ /\.spawn[[:space:]]*\([[:space:]]*\)/) {
+          if (spawn_ln == 0) spawn_ln = NR
+          if (discard_stmt || out ~ /let[[:space:]]+_[[:space:]]*=.*\.spawn[[:space:]]*\([[:space:]]*\)/) { if (discarded_ln == 0) discarded_ln = NR }
+        }
+        if (discard_stmt && out ~ /;/) discard_stmt = 0
+        if (out ~ /(\.wait[[:space:]]*\(|\.try_wait[[:space:]]*\(|\.wait_with_output[[:space:]]*\(|waitpid[[:space:]]*\()/) has_reaper = 1
+      }
+      END {
+        if (has_cmd && spawn_ln > 0) {
+          if (discarded_ln > 0) printf "DISCARD:%d\n", discarded_ln
+          else if (!has_reaper) printf "UNREAPED:%d\n", spawn_ln
+          else printf "OK:%d\n", spawn_ln
+        }
+      }
+    ' "${rsf}")"
+    case "${SPAWN_VERDICT}" in
+      OK:*) SPAWN_FILES_CHECKED=$((SPAWN_FILES_CHECKED + 1)) ;;
+      DISCARD:*) fail "Discarded Command::spawn() Child handle in ${rel}:${SPAWN_VERDICT#DISCARD:}"; SPAWN_ISSUES=$((SPAWN_ISSUES + 1)) ;;
+      UNREAPED:*) fail "Unreaped Command::spawn() in ${rel}:${SPAWN_VERDICT#UNREAPED:}"; SPAWN_ISSUES=$((SPAWN_ISSUES + 1)) ;;
+    esac
+  done <<< "${RS_PROD_LIST}"
+  [[ ${SPAWN_ISSUES} -eq 0 ]] && pass "All ${SPAWN_FILES_CHECKED} production file(s) using Command::spawn() explicitly reap children (0 unreaped/discarded)"
+fi
+
+# ---------------------------------------------------------------------------
+# 18. Clean-Room C/C++ Daemon Static Audit (Zero system()/popen() Shell Injection)
+# ---------------------------------------------------------------------------
+echo "[18/18] Clean-room C/C++ daemon static audit (zero system()/popen())"
+DAEMON_C_ISSUES=0
+DAEMON_C_COUNT=0
+if [[ -d "${ROOT_DIR}/bsp/daemons" ]]; then
+  while IFS= read -r cf; do
+    [[ -z "${cf}" ]] && continue
+    DAEMON_C_COUNT=$((DAEMON_C_COUNT + 1))
+    rel="${cf#"${ROOT_DIR}/"}"
+    C_BAD="$(awk '
+      BEGIN { in_bc = 0 }
+      {
+        line = $0; out = ""
+        while (length(line) > 0) {
+          if (in_bc) { idx = index(line, "*/"); if (idx == 0) line = ""; else { line = substr(line, idx + 2); in_bc = 0 } }
+          else {
+            idx_lc = index(line, "//"); idx_bc = index(line, "/*")
+            if (idx_lc > 0 && (idx_bc == 0 || idx_lc < idx_bc)) { out = out substr(line, 1, idx_lc - 1); line = "" }
+            else if (idx_bc > 0) { out = out substr(line, 1, idx_bc - 1); line = substr(line, idx_bc + 2); in_bc = 1 }
+            else { out = out line; line = "" }
+          }
+        }
+        if (out ~ /(^|[^A-Za-z0-9_])(system|popen)[[:space:]]*\(/) printf "%d:%s\n", NR, out
+      }
+    ' "${cf}")"
+    if [[ -n "${C_BAD}" ]]; then
+      fail "Forbidden system()/popen() call in ${rel}:${C_BAD%%:*} (use fixed-argv execv!)"
+      DAEMON_C_ISSUES=$((DAEMON_C_ISSUES + 1))
+    fi
+  done < <(find "${ROOT_DIR}/bsp/daemons" -type f \( -name "*.c" -o -name "*.cpp" -o -name "*.h" \) ! -name "test_*" | sort)
+  [[ ${DAEMON_C_ISSUES} -eq 0 ]] && pass "All ${DAEMON_C_COUNT} C/C++ daemon source/header file(s) contain zero system()/popen() calls"
+else
+  pass "No bsp/daemons directory present (skipped)"
+fi
+
 echo "-------------------------------------------------------------------"
 if [[ "${FAILURES}" -gt 0 ]]; then
   echo "SAFETY GATE FAILED: ${FAILURES} failure(s)." >&2
   exit 1
 fi
 echo "SAFETY GATE PASSED: 0 failures."
+exit 0

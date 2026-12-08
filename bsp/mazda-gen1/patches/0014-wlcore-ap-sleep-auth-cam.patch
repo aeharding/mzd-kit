@@ -1,0 +1,30 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] wifi: wlcore: keep AP mode in CAM (WL1271_PSM_CAM) on bring-up
+
+wl1271_init_vif_specific() hardcodes wl1271_acx_sleep_auth(wl, WL1271_PSM_ELP)
+(sleep_auth=2) whenever the first AP role initializes, racing userspace
+/sys/kernel/debug/ieee80211/phy0/wlcore/sleep_auth=0 writes during hostapd
+bring-up and re-enabling ELP chip sleep on every AP restart.
+
+Live A/B testing on Mazda Gen-1 WL1285Q with iPhone 17 Wireless CarPlay
+proved switching ELP (2) -> CAM (0) cuts VPU frame stall anomalies 10x
+(40 -> 4, fps 52.2 -> 57.8) by eliminating ELP wakeup latency jitter.
+
+Configure the first AP role directly to WL1271_PSM_CAM (0) while keeping
+STA-only sleep_auth behavior intact.
+---
+ drivers/net/wireless/ti/wlcore/init.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/ti/wlcore/init.c b/drivers/net/wireless/ti/wlcore/init.c
+--- a/drivers/net/wireless/ti/wlcore/init.c
++++ b/drivers/net/wireless/ti/wlcore/init.c
+@@ -563,7 +563,7 @@ int wl1271_init_vif_specific(struct wl1271 *wl, struct ieee80211_vif *vif)
+ 	/* consider all existing roles before configuring psm. */
+ 
+ 	if (wl->ap_count == 0 && is_ap) { /* first AP */
+-		ret = wl1271_acx_sleep_auth(wl, WL1271_PSM_ELP);
++		ret = wl1271_acx_sleep_auth(wl, WL1271_PSM_CAM);
+ 		if (ret < 0)
+ 			return ret;
+ 

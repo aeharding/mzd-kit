@@ -1,0 +1,148 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] media: i2c: adv7180: support Stock BT.656-4 timing and default input on ADV7182
+
+On non-V2 parallel ADV7182 decoders (ident 0x41) feeding an i.MX6Q IPU CSI
+routed to the Image Converter (`ipu2_csi1:1 -> ipu2_ic_prp:0 -> ipu2_ic_prpvf:0`
+`/dev/video6`, `CSI_DATA_DEST=IC`), mainline `adv7182_init()` skipped the
+`state->force_bt656_4` branch (gated behind `ADV7180_FLAG_V2`), leaving the
+chip in BT.656-3 (`0x04=0x07`, `0x31=0x02`, `0xE6=0x04`). Conversely, setting
+`0x31=0x12` (`NEWAVMODE=1`) with a custom `0xE6` offset causes free-run vs
+locked external NTSC V-bit divergence because ADV7182 measures `NVEND` from
+BT.656-4 in free-run but from BT.656-3 on locked external NTSC signals.
+
+Additionally, `adv7180_probe()` hardcoded `state->input = 0` (single-ended
+AIN1 CVBS) and `adv7180_reset_device()` never invoked `select_input()`,
+forcing userspace to write raw I2C sub-map registers behind the driver's back
+and desynchronizing `state->register_page` against `adv7180_irq()`.
+
+1. Honor `adi,force-bt656-4` on parallel ADV7182 with exact Stock Mazda
+   74.00.324A ITU-R BT.656-4 timing (bench-verified 8/8 zero-drift and 6/6
+   random-phase restarts at 33,368 us / 29.9692 fps on `/dev/video6`):
+   - `0x04=0xD5` (BT.656-4 enabled, TIM_OE enabled)
+   - `0x31=0x02` (`NEWAVMODE=0`, exact Stock BT.656-4 free-run & locked parity)
+   - `0xE5=0x25` (explicit default `NVBEG`)
+   - `0xE6=0x4F` (exact Stock `NVEND`)
+   - `0x0C=0x02`, `0x0D=0x88` (pure black auto free-run)
+   - `0xF4=0x00` (1x output drive strength)
+2. Parse optional DT property `adi,default-input` (validated against
+   `valid_input_mask`, e.g. `0x0e` for `ADV7182_INPUT_DIFF_CVBS_AIN1_AIN2`)
+   and invoke `select_input()` inside `adv7180_reset_device()` under
+   `state->mutex` so all ADI differential CVBS front-end trims (`0x00`,
+   `0x17`, `0x52..0x54`, `0x5A`, `0x5F`, `0x60=0xB0`, `0x80B6`, `0x80C0`)
+   are applied cleanly with coherent `state->register_page`.
+3. Return to Main Map (`page 0`) at the end of `adv7180_irq()` under
+   `state->mutex` so hardware `0x0E` and `state->register_page` stay clean.
+---
+--- a/drivers/media/i2c/adv7180.c
++++ b/drivers/media/i2c/adv7180.c
+@@ -48,6 +48,7 @@
+ #define ADV7180_REG_OUTPUT_CONTROL			0x0003
+ #define ADV7180_REG_EXTENDED_OUTPUT_CONTROL		0x0004
+ #define ADV7180_EXTENDED_OUTPUT_CONTROL_NTSCDIS		0xC5
++#define ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4		0xD5
+ 
+ #define ADV7180_REG_AUTODETECT_ENABLE			0x0007
+ #define ADV7180_AUTODETECT_DEFAULT			0x7f
+@@ -70,6 +71,7 @@
+ #define ADV7180_REG_DEF_VALUE_Y	0x000c
+ #define ADV7180_DEF_VAL_EN		0x1
+ #define ADV7180_DEF_VAL_AUTO_EN	0x2
++#define ADV7180_REG_DEF_VALUE_C	0x000d
+ #define ADV7180_REG_CTRL		0x000e
+ #define ADV7180_CTRL_IRQ_SPACE		0x20
+ 
+@@ -99,6 +101,7 @@
+ #define ADV7180_REG_CTRL_2		0x001d
+ #define ADV7180_REG_VSYNC_FIELD_CTL_1	0x0031
+ #define ADV7180_VSYNC_FIELD_CTL_1_NEWAV 0x12
++#define ADV7182_VSYNC_FIELD_CTL_1_BT656_4 0x02
+ #define ADV7180_REG_MANUAL_WIN_CTL_1	0x003d
+ #define ADV7180_REG_MANUAL_WIN_CTL_2	0x003e
+ #define ADV7180_REG_MANUAL_WIN_CTL_3	0x003f
+@@ -133,6 +136,9 @@
+ 
++#define ADV7182_REG_NTSC_V_BIT_BEGIN	0x00E5
++#define ADV7182_NTSC_V_BIT_BEGIN_DEFAULT	0x25
+ #define ADV7180_REG_NTSC_V_BIT_END	0x00E6
+ #define ADV7180_NTSC_V_BIT_END_MANUAL_NVEND	0x4F
++#define ADV7182_REG_DRIVE_STRENGTH	0x00F4
+ 
+ #define ADV7180_REG_VPP_SLAVE_ADDR	0xFD
+ #define ADV7180_REG_CSI_SLAVE_ADDR	0xFE
+@@ -887,6 +893,12 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (state->input && state->chip_info->select_input) {
++		ret = state->chip_info->select_input(state, state->input);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = init_device(state);
+ 	if (ret)
+ 		return ret;
+@@ -1061,6 +1073,7 @@
+ 
+ 		v4l2_subdev_notify_event(&state->sd, &src_ch);
+ 	}
++	adv7180_select_page(state, 0);
+ 	mutex_unlock(&state->mutex);
+ 
+ 	return IRQ_HANDLED;
+@@ -1142,6 +1155,32 @@
+ 					      ADV7180_REG_EXTENDED_OUTPUT_CONTROL,
+ 					      0x17);
+ 			}
++		} else if (state->force_bt656_4) {
++			/*
++			 * Exact Stock Mazda 74.00.324A ITU-R BT.656-4 timing for
++			 * IPU2 CSI1 -> IC_PRP -> IC_PRPVF (/dev/video6):
++			 *   0x04=0xD5 (BT.656-4, TIM_OE=1), 0x31=0x02 (NEWAVMODE=0,
++			 *   eliminates ADV7182 free-run vs locked-NTSC NVEND skew),
++			 *   0xE5=0x25 (default NVBEG), 0xE6=0x4F (Stock NVEND).
++			 */
++			adv7180_write(state,
++				      ADV7180_REG_EXTENDED_OUTPUT_CONTROL,
++				      ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4);
++			adv7180_write(state,
++				      ADV7180_REG_VSYNC_FIELD_CTL_1,
++				      ADV7182_VSYNC_FIELD_CTL_1_BT656_4);
++			adv7180_write(state,
++				      ADV7182_REG_NTSC_V_BIT_BEGIN,
++				      ADV7182_NTSC_V_BIT_BEGIN_DEFAULT);
++			adv7180_write(state,
++				      ADV7180_REG_NTSC_V_BIT_END,
++				      ADV7180_NTSC_V_BIT_END_MANUAL_NVEND);
++			/* Pure black free-run (DEF_Y=0, DEF_VAL_AUTO_EN=1, Cr/Cb=0x80) */
++			adv7180_write(state, ADV7180_REG_DEF_VALUE_Y,
++				      ADV7180_DEF_VAL_AUTO_EN);
++			adv7180_write(state, ADV7180_REG_DEF_VALUE_C, 0x88);
++			/* 1x digital output drive strength */
++			adv7180_write(state, ADV7182_REG_DRIVE_STRENGTH, 0x00);
+ 		} else {
+ 			adv7180_write(state,
+ 				      ADV7180_REG_EXTENDED_OUTPUT_CONTROL,
+@@ -1444,6 +1483,7 @@
+ 	struct device_node *np = client->dev.of_node;
+ 	struct adv7180_state *state;
+ 	struct v4l2_subdev *sd;
++	u32 default_input;
+ 	int ret;
+ 
+ 	/* Check if the adapter supports the needed features */
+@@ -1501,6 +1541,14 @@
+ 	state->curr_norm = V4L2_STD_NTSC;
+ 
+ 	state->input = 0;
++	if (!of_property_read_u32(np, "adi,default-input", &default_input)) {
++		if (default_input < 32 &&
++		    (BIT(default_input) & state->chip_info->valid_input_mask))
++			state->input = default_input;
++		else
++			v4l_warn(client, "invalid adi,default-input 0x%x, using 0\n",
++				 default_input);
++	}
+ 	sd = &state->sd;
+ 	v4l2_i2c_subdev_init(sd, client, &adv7180_ops);
+ 	sd->internal_ops = &adv7180_internal_ops;

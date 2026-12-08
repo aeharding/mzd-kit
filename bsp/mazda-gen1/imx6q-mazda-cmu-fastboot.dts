@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Greenlight OS — Opt-In Phase 2B Fast-Boot DTS (Issue #52)
+ *
+ * Inherits the complete Mazda Connect Gen-1 board tree while keeping SPI NOR
+ * (&ecspi1), raw GPMI NAND (&gpmi), i.MX6 eFuses (&ocotp), and Vivante OpenVG
+ * (&gpu_vg) PERMANENTLY disabled, and enables ONLY internal MMC04G eMMC
+ * (&usdhc3) under the kernel-enforced `mazda,boot1-only-rw` hard-RO guard
+ * (patch 0010-mmc-block-mazda-boot1-only-rw.patch):
+ *   - mmcblk0 user area (p1/p2), mmcblk0boot0, and GP parts: un-bypassable RO
+ *   - mmcblk0rpmb: omitted (never allocated)
+ *   - MMC_IOC_CMD / MMC_IOC_MULTI_CMD / BOOT_WP: rejected (-EPERM)
+ *   - /dev/mmcblk0boot1 (dynamic >= 512 KiB): sole writable persistence slot
+ *
+ * IBC 1.68.21 leaves all 11 SD3_* eMMC pads muxed ALT0 with LVE=0 (3.3V I/O,
+ * verified in factory IBC DCD), so omitting pinctrl-0 preserves Mazda's verified
+ * eMMC drive strength and `no-1-8-v` keeps 3.3V 8-bit 52 MHz DDR52 without
+ * asserting VSELECT=1 (1.8V).
+ *
+ * Default SD-only builds MUST continue compiling bsp/mazda-gen1/imx6q-mazda-cmu.dts
+ * where &usdhc3 remains strictly status = "disabled".
+ */
+#include "imx6q-mazda-cmu.dts"
+
+/*
+ * Pin internal eMMC (&usdhc3) to mmc0 (/dev/mmcblk0, /dev/mmcblk0boot1) instead
+ * of imx6qdl.dtsi's default mmc2 (&usdhc3 -> /dev/mmcblk2boot1), matching Stock
+ * 3.0.35, /init, greenlight-persist, and greenlight-boot kexec-stock. Keep TI
+ * WL1285Q SDIO Wi-Fi (&usdhc2) on mmc1 and delete stale mmc2 alias so
+ * of_alias_get_id(&usdhc3, "mmc") is unambiguously 0.
+ */
+/ {
+	aliases {
+		mmc0 = &usdhc3;
+		mmc1 = &usdhc2;
+		/delete-property/ mmc2;
+	};
+};
+
+/* Permanent Zero-Brick Hardware Locks (explicitly re-asserted) */
+&ecspi1 { status = "disabled"; };
+&gpmi { status = "disabled"; };
+&ocotp { status = "disabled"; };
+&gpu_vg { status = "disabled"; };
+
+/* Opt-in Phase 2B Fast-Boot: internal MMC04G eMMC under kernel-enforced boot1-only-rw guard */
+&usdhc3 {
+	bus-width = <8>;
+	non-removable;
+	no-1-8-v;
+	no-sd;
+	no-sdio;
+	keep-power-in-suspend;
+	mazda,boot1-only-rw;
+	status = "okay";
+};

@@ -1,0 +1,156 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] media: coda: zero-lag H.264 decode mode via disable_reorder=1
+
+Apple CarPlay and similar real-time automotive projection streams transmit
+H.264 High Profile (profile_idc=100) with zero B-frames. Mainline coda
+introduces three compounding frame-hold stages that add 80-400+ ms of
+latency (and permanently trap the final 2-5 frames of sparse Commander knob
+or touch animations until a later frame arrives):
+
+  1. Reorder queue (3-5 frames): enabled solely on profile_idc > BASELINE.
+  2. Input prefetch hold (1 frame): coda_job_ready requires >= 2 queued
+     buffers and >512 bytes past meta->end before starting PIC_RUN.
+  3. Deferred VDOA output hold (1 frame): coda_prepare_decode runs VDOA on
+     the *previous* frame (ctx->display_idx) in parallel with PIC_RUN.
+
+Add an opt-in `disable_reorder` module parameter (default 0, preserving
+upstream behavior). When enabled on H.264 streams:
+  - Disables CODA_REORDER_ENABLE (0 reorder frames held).
+  - Appends a 776-byte legal H.264 Filler Data NAL (NAL type 12) after
+    meta->end in coda_fill_bitstream and lowers coda_job_ready min_bufs to 1
+    so each arriving frame decodes immediately without waiting for frame N+1.
+  - Runs VDOA tiled->YUV420 conversion synchronously in coda_finish_decode
+    (~1.2 ms) and returns the decoded frame immediately on the same run
+    (lag=0, ~4.5 ms total VPU+VDOA decode latency).
+---
+ drivers/media/platform/chips-media/coda/coda-bit.c    | 36 +++++++++++++++++++
+ drivers/media/platform/chips-media/coda/coda-common.c | 14 ++++++--
+ drivers/media/platform/chips-media/coda/coda.h        |  1 +
+ 3 files changed, 48 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/chips-media/coda/coda-bit.c b/drivers/media/platform/chips-media/coda/coda-bit.c
+--- a/drivers/media/platform/chips-media/coda/coda-bit.c
++++ b/drivers/media/platform/chips-media/coda/coda-bit.c
+@@ -256,7 +256,8 @@ static bool coda_bitstream_try_queue(struct coda_ctx *ctx,
+ 	int ret;
+ 	int i;
+ 
+-	if (coda_get_bitstream_payload(ctx) + payload + 512 >=
++	if (coda_get_bitstream_payload(ctx) + payload + 512 +
++	    (coda_disable_reorder && ctx->codec->src_fourcc == V4L2_PIX_FMT_H264 ? 776 : 0) >=
+ 	    ctx->bitstream.size)
+ 		return false;
+ 
+@@ -404,6 +405,12 @@ void coda_fill_bitstream(struct coda_ctx *ctx, struct list_head *buffer_list)
+ 				meta->timestamp = src_buf->vb2_buf.timestamp;
+ 				meta->start = start;
+ 				meta->end = ctx->bitstream_fifo.kfifo.in;
++				if (coda_disable_reorder &&
++				    ctx->codec->src_fourcc == V4L2_PIX_FMT_H264) {
++					coda_h264_bitstream_pad(ctx, 776);
++					if (ctx == v4l2_m2m_get_curr_priv(ctx->dev->m2m_dev))
++						coda_kfifo_sync_to_device_write(ctx);
++				}
+ 				meta->last = src_buf->flags & V4L2_BUF_FLAG_LAST;
+ 				if (meta->last)
+ 					coda_dbg(1, ctx, "marking last meta");
+@@ -1841,6 +1848,9 @@ static bool coda_reorder_enable(struct coda_ctx *ctx)
+ 		v4l2_warn(&dev->v4l2_dev, "Unknown H264 Profile: %u\n",
+ 			  ctx->params.h264_profile_idc);
+ 
++	if (coda_disable_reorder)
++		return false;
++
+ 	/* Baseline profile does not support reordering */
+ 	return profile > V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE;
+ }
+@@ -2205,7 +2215,9 @@ static int coda_prepare_decode(struct coda_ctx *ctx)
+ 	if (dev->devtype->product == CODA_960)
+ 		coda_set_gdi_regs(ctx);
+ 
+-	if (ctx->use_vdoa &&
++	if (ctx->use_vdoa && coda_disable_reorder) {
++		/* Zero-lag mode: VDOA runs synchronously in coda_finish_decode on the same frame */
++	} else if (ctx->use_vdoa &&
+ 	    ctx->display_idx >= 0 &&
+ 	    ctx->display_idx < ctx->num_internal_frames) {
+ 		vdoa_device_run(ctx->vdoa,
+@@ -2501,6 +2513,20 @@ static void coda_finish_decode(struct coda_ctx *ctx)
+ 			 display_idx);
+ 	}
+ 
++	if (coda_disable_reorder && ctx->use_vdoa &&
++	    display_idx >= 0 && display_idx < ctx->num_internal_frames) {
++		dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++		if (dst_buf) {
++			vdoa_device_run(ctx->vdoa,
++					vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0),
++					ctx->internal_frames[display_idx].buf.paddr);
++			err_vdoa = vdoa_wait_for_completion(ctx->vdoa);
++			ctx->frm_dis_flg &= ~(1 << display_idx);
++			coda_write(dev, ctx->frm_dis_flg,
++				   CODA_REG_BIT_FRM_DIS_FLG(ctx->reg_idx));
++			ctx->display_idx = display_idx;
++		}
++	}
++
+ 	/* If a frame was copied out, return it */
+ 	if (ctx->display_idx >= 0 &&
+ 	    ctx->display_idx < ctx->num_internal_frames) {
+@@ -2554,7 +2580,7 @@ static void coda_finish_decode(struct coda_ctx *ctx)
+ 	}
+ 
+ 	/* The rotator will copy the current display frame next time */
+-	ctx->display_idx = display_idx;
++	ctx->display_idx = (coda_disable_reorder && ctx->use_vdoa) ? -1 : display_idx;
+ 
+ 	/*
+ 	 * The current decode run might have brought the bitstream fill level
+diff --git a/drivers/media/platform/chips-media/coda/coda-common.c b/drivers/media/platform/chips-media/coda/coda-common.c
+--- a/drivers/media/platform/chips-media/coda/coda-common.c
++++ b/drivers/media/platform/chips-media/coda/coda-common.c
+@@ -77,6 +77,10 @@ static int enable_bwb = 0;
+ module_param(enable_bwb, int, 0644);
+ MODULE_PARM_DESC(enable_bwb, "Enable BWB unit for decoding, may crash on certain streams");
+ 
++int coda_disable_reorder;
++module_param_named(disable_reorder, coda_disable_reorder, int, 0644);
++MODULE_PARM_DESC(disable_reorder, "Disable H.264 B-frame reordering for zero-lag I/P low-latency streams");
++
+ void coda_write(struct coda_dev *dev, u32 data, u32 reg)
+ {
+ 	v4l2_dbg(3, coda_debug, &dev->v4l2_dev,
+@@ -1612,15 +1616,15 @@ static int coda_job_ready(void *m2m_priv)
+ 			return 0;
+ 		}
+ 
+-		if (!stream_end && (num_metas + src_bufs) < 2) {
++		if (!stream_end && (num_metas + src_bufs) < (coda_disable_reorder ? 1 : 2)) {
+ 			coda_dbg(1, ctx,
+-				 "not ready: need 2 buffers available (queue:%d + bitstream:%d)\n",
+-				 num_metas, src_bufs);
++				 "not ready: need %d buffers available (queue:%d + bitstream:%d)\n",
++				 coda_disable_reorder ? 1 : 2, num_metas, src_bufs);
+ 			return 0;
+ 		}
+ 
+-		meta = list_first_entry(&ctx->buffer_meta_list,
+-					struct coda_buffer_meta, list);
+-		if (!coda_bitstream_can_fetch_past(ctx, meta->end) &&
++		meta = list_first_entry_or_null(&ctx->buffer_meta_list,
++						struct coda_buffer_meta, list);
++		if (meta && !coda_bitstream_can_fetch_past(ctx, meta->end) &&
+ 		    !stream_end) {
+ 			coda_dbg(1, ctx,
+ 				 "not ready: not enough bitstream data to read past %u (%u)\n",
+diff --git a/drivers/media/platform/chips-media/coda/coda.h b/drivers/media/platform/chips-media/coda/coda.h
+--- a/drivers/media/platform/chips-media/coda/coda.h
++++ b/drivers/media/platform/chips-media/coda/coda.h
+@@ -26,6 +26,7 @@
+ #define CODA_MAX_FRAMEBUFFERS	19
+ 
+ extern int coda_debug;
++extern int coda_disable_reorder;
+ 
+ enum {
+ 	V4L2_M2M_SRC = 0,

@@ -1,0 +1,24 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] lib/zstd: compile hot decompression loops with -O3 under CONFIG_CC_OPTIMIZE_FOR_SIZE
+
+Phase 2B Split-TOOB enables CONFIG_CC_OPTIMIZE_FOR_SIZE=y (-Os) to keep the
+compressed zImage compact, which also compiles lib/zstd/decompress/ at -Os
+(unlike lib/lz4/Makefile which explicitly sets -O3). Compiling the three hot
+ZSTD decompression translation units (Huffman decode, sequence/block decode,
+and FSE decode) with -O3 restores loop unrolling and hot-path inlining during
+early initramfs unpack on Cortex-A9 with zero impact on default SD-only builds
+(where CONFIG_ZSTD_DECOMPRESS is not enabled).
+---
+--- a/lib/zstd/Makefile
++++ b/lib/zstd/Makefile
+@@ -39,6 +39,10 @@
+ 		decompress/zstd_decompress.o \
+ 		decompress/zstd_decompress_block.o \
+ 
++CFLAGS_decompress/huf_decompress.o += -O3
++CFLAGS_decompress/zstd_decompress_block.o += -O3
++CFLAGS_common/fse_decompress.o += -O3
++
+ zstd_common-y := \
+ 		zstd_common_module.o \
+ 		common/debug.o \

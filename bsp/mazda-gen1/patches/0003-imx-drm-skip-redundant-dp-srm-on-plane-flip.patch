@@ -1,0 +1,66 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] drm/imx/ipuv3: skip redundant DP window_pos/global_alpha SRM writes on plane flips
+
+ipu_plane_atomic_update() unconditionally called ipu_dp_set_window_pos() and
+ipu_dp_set_global_alpha() on every overlay buffer flip, rewriting DP_FG_POS,
+DP_COM_CONF, DP_GRAPH_WIND_CTRL and triggering IPU_SRM_PRI2 shadow-register
+updates twice per frame (120x/sec) during active 60 Hz scanout.
+
+Skip those DP register writes when old_state->fb is already active and
+dst/zpos/has_alpha are unchanged so steady-state overlay flips only update
+the IDMAC double-buffer pointer (EBA + CUR_BUF).
+---
+ drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c | 34 ++++++++++++++++++-------
+ 1 file changed, 25 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+@@ -592,23 +592,30 @@ static void ipu_plane_atomic_update(struct drm_plane *plane,
+ 	u32 width, height;
+ 	int active;
+ 
+-	if (ipu_plane->dp_flow == IPU_DP_FLOW_SYNC_FG)
++	if (ipu_plane->dp_flow == IPU_DP_FLOW_SYNC_FG &&
++	    (!old_state->fb || drm_atomic_crtc_needs_modeset(crtc_state) ||
++	     old_state->dst.x1 != dst->x1 || old_state->dst.y1 != dst->y1))
+ 		ipu_dp_set_window_pos(ipu_plane->dp, dst->x1, dst->y1);
+ 
+-	switch (ipu_plane->dp_flow) {
+-	case IPU_DP_FLOW_SYNC_BG:
+-		if (new_state->normalized_zpos == 1) {
+-			ipu_dp_set_global_alpha(ipu_plane->dp,
+-						!fb->format->has_alpha, 0xff,
+-						true);
+-		} else {
+-			ipu_dp_set_global_alpha(ipu_plane->dp, true, 0, true);
+-		}
+-		break;
+-	case IPU_DP_FLOW_SYNC_FG:
+-		if (new_state->normalized_zpos == 1) {
+-			ipu_dp_set_global_alpha(ipu_plane->dp,
+-						!fb->format->has_alpha, 0xff,
+-						false);
++	if (!old_state->fb || drm_atomic_crtc_needs_modeset(crtc_state) ||
++	    old_state->normalized_zpos != new_state->normalized_zpos ||
++	    old_state->fb->format->has_alpha != fb->format->has_alpha) {
++		switch (ipu_plane->dp_flow) {
++		case IPU_DP_FLOW_SYNC_BG:
++			if (new_state->normalized_zpos == 1) {
++				ipu_dp_set_global_alpha(ipu_plane->dp,
++							!fb->format->has_alpha, 0xff,
++							true);
++			} else {
++				ipu_dp_set_global_alpha(ipu_plane->dp, true, 0, true);
++			}
++			break;
++		case IPU_DP_FLOW_SYNC_FG:
++			if (new_state->normalized_zpos == 1) {
++				ipu_dp_set_global_alpha(ipu_plane->dp,
++							!fb->format->has_alpha, 0xff,
++							false);
++			}
++			break;
+ 		}
+-		break;
+ 	}

@@ -1,0 +1,45 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] wifi: wl12xx/wlcore: trim ELP fuse-MAC wake and redundant power-on sleep
+
+wl12xx_get_fuse_mac() sleeps 500-700 ms (usleep_range(500000, 700000)) after
+writing WELP_ARM_COMMAND, whereas the identical ELP wake sequence in
+wl12xx_boot() and wl18xx_boot() waits only 500 us (udelay(500)). On i.MX6Q
+cold boot and kexec, wl12xx_set_power_on() has just cycled WLAN_EN before
+wl12xx_get_fuse_mac() runs, so waiting 5-10 ms already provides a 10-20x
+margin over the hardware ELP wake delay while saving ~600 ms per boot.
+
+In addition, wl12xx_set_power_on() unconditionally sleeps
+WL1271_POWER_ON_SLEEP (200 ms) on top of the fixed-regulator startup-delay-us
+(70 ms per TI WL128x t_ON specification) and WL1271_PRE_POWER_ON_SLEEP (20 ms).
+Reducing WL1271_POWER_ON_SLEEP from 200 ms to 80 ms preserves a 170 ms total
+power-on settle window (>2x datasheet spec) while saving 120 ms on every
+probe and AP open.
+---
+ drivers/net/wireless/ti/wl12xx/main.c   | 2 +-
+ drivers/net/wireless/ti/wlcore/wlcore_i.h | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/ti/wl12xx/main.c b/drivers/net/wireless/ti/wl12xx/main.c
+--- a/drivers/net/wireless/ti/wl12xx/main.c
++++ b/drivers/net/wireless/ti/wl12xx/main.c
+@@ -1507,7 +1507,7 @@ static int wl12xx_get_fuse_mac(struct wl1271 *wl)
+ 	if (ret < 0)
+ 		goto out;
+ 
+-	usleep_range(500000, 700000);
++	usleep_range(5000, 10000);
+ 
+ 	ret = wlcore_set_partition(wl, &wl->ptable[PART_DRPW]);
+ 	if (ret < 0)
+diff --git a/drivers/net/wireless/ti/wlcore/wlcore_i.h b/drivers/net/wireless/ti/wlcore/wlcore_i.h
+--- a/drivers/net/wireless/ti/wlcore/wlcore_i.h
++++ b/drivers/net/wireless/ti/wlcore/wlcore_i.h
+@@ -562,7 +562,7 @@
+ /* WL1271 needs a 200ms sleep after power on, and a 20ms sleep before power
+    on in case is has been shut down shortly before */
+ #define WL1271_PRE_POWER_ON_SLEEP 20 /* in milliseconds */
+-#define WL1271_POWER_ON_SLEEP 200 /* in milliseconds */
++#define WL1271_POWER_ON_SLEEP 80 /* in milliseconds */
+ 
+ /* Macros to handle wl1271.sta_rate_set */
+ #define HW_BG_RATES_MASK	0xffff

@@ -22,17 +22,19 @@ cargo build --release --target armv7-unknown-linux-musleabihf --bin mzd-boot
 | Directory | Status | What It Owns |
 | --- | --- | --- |
 | `boot/` | **Live (Wave A)** | Zero-SPI-NOR dual-boot & Fast Live-USB kexec (`mzd-boot-*`), Stock 3.0.35 carrier (`mzd-carrier`), atomic `/dev/ffx00` Split-TOOB tool (`mzd-option-a2-ffx00`), and zero-serial FAT32 `usb-bootstrapper/` |
-| `bsp/` | Wave B | Mainline Linux 7.3.7 i.MX6Q DTS/patches, `mzd-vpu` (CODA960), `mzd-cam` (60p VDIC), `mzd-persist`, and reproducible `mzd-kit-base` image builder |
+| `bsp/` | **Live (Wave B)** | Mainline Linux 7.3.7 i.MX6Q DTS/patches, `mzd-vpu` (CODA960), `mzd-cam` (60p VDIC), `mzd-persist`, and reproducible `mzd-kit-base` image builder |
 | `mzdd/` | Wave B | Vehicle HAL daemon (`mzdd`), Mazda Gen-1 VIP SPI / GPIO / TAU backend, crash-proof DRM-master Reverse failover, and desktop simulator (`mzdd-sim`) |
 | `sdk/` | Wave C | Versioned wire contract (`mzd-protocol`), local virtual CMU (`mzd-vm`), ABI/GLSL checker (`mzd-check`), 2-second Live-USB bundler (`mzd-pack`), and `hello-cmu` starter |
 
 ## Clean Vehicle API (`/run/mzd/*`)
 
-Apps talk to the car through versioned local sockets — never raw SPI, GPIO, or V4L2 registers:
+Apps talk to the car through versioned zero-JSON binary local sockets — never raw SPI, GPIO, or V4L2 registers:
 
 | Interface | Transport | Purpose |
 | --- | --- | --- |
-| `/run/mzd/hal.sock` | `AF_UNIX` NDJSON (`mzd.hal.v1`) | Commander knob, steering buttons, volume/TAU, Reverse gear, backlight, power quiesce |
+| `/run/mzd/hal.sock` | `AF_UNIX` `SOCK_SEQPACKET` (`0x4D01` binary C-ABI + TLV) | Vehicle control RPC: volume/TAU, illumination/backlight, settings, power quiesce, boot settle |
+| `/run/mzd/state.shm` | `mmap` 64 B seqlock (`MZDS`) | Zero-allocation `<50 ns` vehicle state snapshot (Reverse gear, speed, lighting, audio, health) |
+| `/run/mzd/input.sock` | `AF_UNIX` `SOCK_SEQPACKET` (16 B binary) | Low-latency Commander knob, rotary detents, steering buttons, and touch input stream |
 | `/run/mzd/video.sock` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Zero-copy CODA960 decoded H.264 DMABUF frames (`mzd-vpu`) |
 | `/run/mzd/vpu-stream.sock` | `AF_UNIX` `SOCK_STREAM` | Raw H.264 Annex-B input to `mzd-vpu` |
 | `/run/mzd/camera.sock` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Live 60p ADV7182/IPU2 backup camera DMABUF frames (`mzd-cam`) |
