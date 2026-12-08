@@ -1,0 +1,902 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Zero-dependency command-line parser for `mzdctl`.
+
+use mzd_protocol::{
+    AudioEqParam, AudioStream, CameraSignalState, CarKey, HalCommand, IgnitionState, InputPhase,
+    MzdInputEvent, NightModePolicy, RadioBand, ReverseSource, RotaryId, SimInject, VehicleGear,
+    VideoStandard, INPUT_FLAG_SIM, MAX_PLAUSIBLE_BATTERY_MV,
+};
+use std::path::PathBuf;
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 3_000;
+
+/// Parsed top-level CLI invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCli {
+    pub run_dir: Option<PathBuf>,
+    pub timeout_ms: u64,
+    pub json: bool,
+    pub action: Action,
+}
+
+/// Top-level `mzdctl` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Help,
+    Version,
+    Status,
+    Watch {
+        hal: bool,
+        input: bool,
+        count: Option<usize>,
+    },
+    /// One or more binary HAL commands executed sequentially with ACK verification.
+    Commands(Vec<HalCommand>),
+}
+
+/// Parse error with concise actionable message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError(pub String);
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+fn err(msg: impl Into<String>) -> ParseError {
+    ParseError(msg.into())
+}
+
+pub fn usage_text() -> &'static str {
+    "\
+mzdctl — zero-bloat CLI for mzd-kit (/run/mzd/*)
+
+USAGE:
+  mzdctl [GLOBAL OPTS] <COMMAND> [ARGS...]
+
+GLOBAL OPTIONS:
+  -r, --run-dir <DIR>       Override $MZD_RUN_DIR (default: /run/mzd)
+  -t, --timeout-ms <MS>     ACK wait timeout in ms (default: 3000)
+      --json                Emit machine-readable JSON (CLI-side only)
+  -h, --help                Show this help text
+  -V, --version             Show version
+
+COMMANDS:
+  status [--json]                     Read 64 B state.shm snapshot (< 50 ns)
+  watch [--json] [--hal-only|--input-only] [--count N]
+                                      Stream hal.sock and input.sock events
+  vol <0..100> [--stream media|nav|voice|call|chime]
+                                      Set volume (alias: set-volume)
+  mute <on|off>                       Set music mute (alias: set-mute)
+  brightness <0..100>                 Set backlight % (alias: set-brightness)
+  theme <day|night|auto>              Set night mode (alias: set-night-mode)
+  eq <param> <val>                    Set EQ (bass|treble|fade|balance|
+                                      speed_volume|centerpoint|audiopilot)
+  tune <fm|am> <khz>                  Tune radio frequency (kHz)
+  seek <up|down>                      Seek radio station
+  bt <pair|cancel|clear|connect <addr>|disconnect <addr>|forget <addr>>
+                                      Control Bluetooth pairing/devices
+  reboot-stock                        Request safe reboot to Stock OS
+  inject <target> [args...]           Simulator injection (0x0F00, mzdd-sim only):
+    inject reverse <on|off> [--source gpio|vip|sim]
+    inject acc <on|off> [off|acc|run|start]
+    inject speed <kph> [--gear park|reverse|neutral|drive|low] [--steer <deg>] [--brake on|off]
+    inject battery <mv>
+    inject bose <on|off>
+    inject dial <commander|volume> <delta>
+    inject key <name> [down|up|tap]
+    inject touch <down|move|up|cancel> <x> <y> [--slot 0..3]
+    inject wake
+    inject night <on|off> [dimmer_level]
+    inject camera <unknown|no-signal|locked> [ntsc|pal] [on|off]
+"
+}
+
+pub fn parse_args(args: &[String]) -> Result<ParsedCli, ParseError> {
+    let mut run_dir: Option<PathBuf> = None;
+    let mut timeout_ms: u64 = DEFAULT_TIMEOUT_MS;
+    let mut json = false;
+    let mut rest: Vec<&str> = Vec::with_capacity(args.len());
+
+    // First pass: extract global flags wherever they appear, preserving negative numbers as args.
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => {
+                return Ok(ParsedCli {
+                    run_dir,
+                    timeout_ms,
+                    json,
+                    action: Action::Help,
+                });
+            }
+            "-V" | "--version" => {
+                return Ok(ParsedCli {
+                    run_dir,
+                    timeout_ms,
+                    json,
+                    action: Action::Version,
+                });
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "-r" | "--run-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --run-dir"))?;
+                if val.is_empty() {
+                    return Err(err("--run-dir cannot be empty"));
+                }
+                run_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "-t" | "--timeout-ms" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --timeout-ms"))?;
+                let ms: u64 = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --timeout-ms: {val}")))?;
+                if ms == 0 || ms > 60_000 {
+                    return Err(err("--timeout-ms must be in 1..=60000"));
+                }
+                timeout_ms = ms;
+                i += 2;
+            }
+            _ => {
+                rest.push(a);
+                i += 1;
+            }
+        }
+    }
+
+    if rest.is_empty() {
+        return Err(err("missing command (run `mzdctl --help`)"));
+    }
+
+    let cmd = rest[0];
+    let sub = &rest[1..];
+    let action = match cmd {
+        "help" => Action::Help,
+        "status" => {
+            if !sub.is_empty() {
+                return Err(err(format!("unexpected argument for status: {}", sub[0])));
+            }
+            Action::Status
+        }
+        "watch" => parse_watch(sub)?,
+        "vol" | "set-volume" => Action::Commands(vec![parse_vol(sub)?]),
+        "mute" | "set-mute" => Action::Commands(vec![parse_mute(sub)?]),
+        "brightness" | "set-brightness" => Action::Commands(vec![parse_brightness(sub)?]),
+        "theme" | "set-night-mode" => Action::Commands(vec![parse_theme(sub)?]),
+        "eq" | "set-eq" => Action::Commands(vec![parse_eq(sub)?]),
+        "tune" | "tune-radio" => Action::Commands(vec![parse_tune(sub)?]),
+        "seek" | "seek-radio" => Action::Commands(vec![parse_seek(sub)?]),
+        "bt" => Action::Commands(vec![parse_bt(sub)?]),
+        "reboot-stock" => {
+            if !sub.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument for reboot-stock: {}",
+                    sub[0]
+                )));
+            }
+            Action::Commands(vec![HalCommand::RebootStock])
+        }
+        "inject" => Action::Commands(parse_inject(sub)?),
+        other => return Err(err(format!("unknown command '{other}' (see --help)"))),
+    };
+
+    Ok(ParsedCli {
+        run_dir,
+        timeout_ms,
+        json,
+        action,
+    })
+}
+
+fn parse_watch(args: &[&str]) -> Result<Action, ParseError> {
+    let mut hal = true;
+    let mut input = true;
+    let mut hal_only = false;
+    let mut input_only = false;
+    let mut count: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--hal-only" => {
+                hal_only = true;
+                i += 1;
+            }
+            "--input-only" => {
+                input_only = true;
+                i += 1;
+            }
+            "--count" | "-n" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --count"))?;
+                let n: usize = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --count: {val}")))?;
+                if n == 0 {
+                    return Err(err("--count must be >= 1"));
+                }
+                count = Some(n);
+                i += 2;
+            }
+            other => return Err(err(format!("unknown watch option: {other}"))),
+        }
+    }
+    if hal_only && input_only {
+        return Err(err("--hal-only and --input-only are mutually exclusive"));
+    }
+    if hal_only {
+        input = false;
+    } else if input_only {
+        hal = false;
+    }
+    Ok(Action::Watch { hal, input, count })
+}
+
+fn parse_vol(args: &[&str]) -> Result<HalCommand, ParseError> {
+    let mut level: Option<u8> = None;
+    let mut stream: Option<AudioStream> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--stream" | "-s" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --stream"))?;
+                stream = Some(parse_audio_stream(val)?);
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                return Err(err(format!("unknown vol option: {other}")));
+            }
+            val => {
+                if level.is_some() {
+                    return Err(err(format!("unexpected extra argument for vol: {val}")));
+                }
+                let n: u8 = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid volume '{val}' (expected 0..=100)")))?;
+                if n > 100 {
+                    return Err(err(format!("volume {n} out of range (0..=100)")));
+                }
+                level = Some(n);
+                i += 1;
+            }
+        }
+    }
+    let level = level.ok_or_else(|| err("usage: mzdctl vol <0..100> [--stream media|nav|call]"))?;
+    Ok(HalCommand::SetVolume { level, stream })
+}
+
+fn parse_mute(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.len() != 1 {
+        return Err(err("usage: mzdctl mute <on|off>"));
+    }
+    Ok(HalCommand::SetMute {
+        muted: parse_bool(args[0], "mute")?,
+    })
+}
+
+fn parse_brightness(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.len() != 1 {
+        return Err(err("usage: mzdctl brightness <0..100>"));
+    }
+    let percent: u8 = args[0].parse().map_err(|_| {
+        err(format!(
+            "invalid brightness '{}' (expected 0..=100)",
+            args[0]
+        ))
+    })?;
+    if percent > 100 {
+        return Err(err(format!("brightness {percent} out of range (0..=100)")));
+    }
+    Ok(HalCommand::SetBrightness { percent })
+}
+
+fn parse_theme(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.len() != 1 {
+        return Err(err("usage: mzdctl theme <day|night|auto>"));
+    }
+    let mode = match args[0].to_ascii_lowercase().as_str() {
+        "auto" => NightModePolicy::Auto,
+        "day" => NightModePolicy::Day,
+        "night" => NightModePolicy::Night,
+        other => {
+            return Err(err(format!(
+                "invalid theme '{other}' (expected day|night|auto)"
+            )));
+        }
+    };
+    Ok(HalCommand::SetNightMode { mode })
+}
+
+fn parse_eq(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.len() != 2 {
+        return Err(err("usage: mzdctl eq <param> <val>"));
+    }
+    let (param, min, max) = match args[0].to_ascii_lowercase().as_str() {
+        "bass" => (AudioEqParam::Bass, -6i8, 6i8),
+        "treble" => (AudioEqParam::Treble, -6, 6),
+        "fade" => (AudioEqParam::Fade, -8, 8),
+        "balance" | "bal" => (AudioEqParam::Balance, -8, 8),
+        "speed_volume" | "speed-volume" | "alc" => (AudioEqParam::SpeedVolume, 0, 7),
+        "centerpoint" => (AudioEqParam::Centerpoint, 0, 1),
+        "audiopilot" => (AudioEqParam::Audiopilot, 0, 1),
+        other => {
+            return Err(err(format!(
+                "unknown eq param '{other}' (expected bass|treble|fade|balance|speed_volume|centerpoint|audiopilot)"
+            )));
+        }
+    };
+    let value: i8 = args[1].parse().map_err(|_| {
+        err(format!(
+            "invalid eq value '{}' (expected integer {min}..={max})",
+            args[1]
+        ))
+    })?;
+    if value < min || value > max {
+        return Err(err(format!(
+            "eq {} value {value} out of range ({min}..={max})",
+            args[0]
+        )));
+    }
+    Ok(HalCommand::SetEq { param, value })
+}
+
+fn parse_tune(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.len() != 2 {
+        return Err(err("usage: mzdctl tune <fm|am> <khz>"));
+    }
+    let band = match args[0].to_ascii_lowercase().as_str() {
+        "fm" => RadioBand::Fm,
+        "am" => RadioBand::Am,
+        other => {
+            return Err(err(format!(
+                "invalid radio band '{other}' (expected fm|am)"
+            )))
+        }
+    };
+    let freq_khz: u32 = args[1]
+        .parse()
+        .map_err(|_| err(format!("invalid frequency '{}' (expected kHz)", args[1])))?;
+    if freq_khz == 0 {
+        return Err(err("frequency must be > 0 kHz"));
+    }
+    Ok(HalCommand::TuneRadio { band, freq_khz })
+}
+
+fn parse_seek(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.len() != 1 {
+        return Err(err("usage: mzdctl seek <up|down>"));
+    }
+    let up = match args[0].to_ascii_lowercase().as_str() {
+        "up" => true,
+        "down" => false,
+        other => {
+            return Err(err(format!(
+                "invalid seek direction '{other}' (expected up|down)"
+            )));
+        }
+    };
+    Ok(HalCommand::SeekRadio { up })
+}
+
+fn parse_bt(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.is_empty() {
+        return Err(err(
+            "usage: mzdctl bt <pair|cancel|clear|connect <addr>|disconnect <addr>|forget <addr>>",
+        ));
+    }
+    match args[0].to_ascii_lowercase().as_str() {
+        "pair" => {
+            if args.len() != 1 {
+                return Err(err("usage: mzdctl bt pair"));
+            }
+            Ok(HalCommand::BtStartPairing)
+        }
+        "cancel" => {
+            if args.len() != 1 {
+                return Err(err("usage: mzdctl bt cancel"));
+            }
+            Ok(HalCommand::BtCancelPairing)
+        }
+        "clear" => {
+            if args.len() != 1 {
+                return Err(err("usage: mzdctl bt clear"));
+            }
+            Ok(HalCommand::BtClearAll)
+        }
+        "connect" => Ok(HalCommand::BtConnect {
+            address: require_bt_addr(args, "connect")?,
+        }),
+        "disconnect" => Ok(HalCommand::BtDisconnect {
+            address: require_bt_addr(args, "disconnect")?,
+        }),
+        "forget" => Ok(HalCommand::BtForget {
+            address: require_bt_addr(args, "forget")?,
+        }),
+        other => Err(err(format!(
+            "unknown bt subcommand '{other}' (expected pair|cancel|clear|connect|disconnect|forget)"
+        ))),
+    }
+}
+
+fn require_bt_addr(args: &[&str], sub: &str) -> Result<String, ParseError> {
+    if args.len() != 2 || args[1].is_empty() {
+        return Err(err(format!("usage: mzdctl bt {sub} <AA:BB:CC:DD:EE:FF>")));
+    }
+    let addr = args[1];
+    let bytes = addr.as_bytes();
+    let valid = bytes.len() == 17
+        && bytes.iter().enumerate().all(|(idx, b)| {
+            if idx % 3 == 2 {
+                *b == b':'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        });
+    if !valid {
+        return Err(err(format!(
+            "invalid Bluetooth address '{addr}' (expected AA:BB:CC:DD:EE:FF)"
+        )));
+    }
+    Ok(addr.to_ascii_uppercase())
+}
+
+fn parse_inject(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    if args.is_empty() {
+        return Err(err(
+            "usage: mzdctl inject <reverse|acc|speed|battery|bose|dial|key|touch|wake|night|camera> ...",
+        ));
+    }
+    let sub = &args[1..];
+    match args[0].to_ascii_lowercase().as_str() {
+        "reverse" => parse_inject_reverse(sub),
+        "acc" => parse_inject_acc(sub),
+        "speed" => parse_inject_speed(sub),
+        "battery" => parse_inject_battery(sub),
+        "bose" => parse_inject_bose(sub),
+        "dial" => parse_inject_dial(sub),
+        "key" => parse_inject_key(sub),
+        "touch" => parse_inject_touch(sub),
+        "wake" => {
+            if !sub.is_empty() {
+                return Err(err("usage: mzdctl inject wake"));
+            }
+            Ok(vec![HalCommand::SimInject(SimInject::DoorUnlockWake)])
+        }
+        "night" => parse_inject_night(sub),
+        "camera" => parse_inject_camera(sub),
+        other => Err(err(format!("unknown inject target '{other}'"))),
+    }
+}
+
+fn parse_inject_reverse(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    let mut engaged: Option<bool> = None;
+    let mut source = ReverseSource::Sim;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--source" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --source"))?;
+                source = match val.to_ascii_lowercase().as_str() {
+                    "gpio" => ReverseSource::Gpio,
+                    "vip" => ReverseSource::Vip,
+                    "sim" => ReverseSource::Sim,
+                    other => {
+                        return Err(err(format!(
+                            "invalid reverse source '{other}' (expected gpio|vip|sim)"
+                        )));
+                    }
+                };
+                i += 2;
+            }
+            val => {
+                if engaged.is_some() {
+                    return Err(err(format!(
+                        "unexpected argument for inject reverse: {val}"
+                    )));
+                }
+                engaged = Some(parse_bool(val, "reverse")?);
+                i += 1;
+            }
+        }
+    }
+    let engaged = engaged
+        .ok_or_else(|| err("usage: mzdctl inject reverse <on|off> [--source gpio|vip|sim]"))?;
+    Ok(vec![HalCommand::SimInject(SimInject::Reverse {
+        engaged,
+        source,
+    })])
+}
+
+fn parse_inject_acc(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(err("usage: mzdctl inject acc <on|off> [off|acc|run|start]"));
+    }
+    let on = parse_bool(args[0], "acc")?;
+    let ignition = if let Some(ign) = args.get(1) {
+        match ign.to_ascii_lowercase().as_str() {
+            "off" => IgnitionState::Off,
+            "acc" => IgnitionState::Acc,
+            "run" => IgnitionState::Run,
+            "start" => IgnitionState::Start,
+            other => {
+                return Err(err(format!(
+                    "invalid ignition state '{other}' (expected off|acc|run|start)"
+                )));
+            }
+        }
+    } else if on {
+        IgnitionState::Run
+    } else {
+        IgnitionState::Off
+    };
+    Ok(vec![HalCommand::SimInject(SimInject::Acc { on, ignition })])
+}
+
+fn parse_inject_speed(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    let mut speed_kph_x10: Option<u16> = None;
+    let mut gear: Option<VehicleGear> = None;
+    let mut steering_deg_x10: i16 = 0;
+    let mut parking_brake: Option<bool> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--gear" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --gear"))?;
+                gear = Some(parse_gear(val)?);
+                i += 2;
+            }
+            "--steer" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --steer"))?;
+                steering_deg_x10 = parse_scaled_i16(val, "steer")?;
+                i += 2;
+            }
+            "--brake" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --brake"))?;
+                parking_brake = Some(parse_bool(val, "brake")?);
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                return Err(err(format!("unknown inject speed option: {other}")));
+            }
+            val => {
+                if speed_kph_x10.is_some() {
+                    return Err(err(format!(
+                        "unexpected extra argument for inject speed: {val}"
+                    )));
+                }
+                speed_kph_x10 = Some(parse_scaled_u16(val, "speed")?);
+                i += 1;
+            }
+        }
+    }
+
+    let speed_kph_x10 = speed_kph_x10.ok_or_else(|| {
+        err("usage: mzdctl inject speed <kph> [--gear park|reverse|neutral|drive|low] [--steer <deg>] [--brake on|off]")
+    })?;
+    let gear = gear.unwrap_or(if speed_kph_x10 > 0 {
+        VehicleGear::Drive
+    } else {
+        VehicleGear::Park
+    });
+    let parking_brake = parking_brake.unwrap_or(speed_kph_x10 == 0 && gear == VehicleGear::Park);
+
+    Ok(vec![HalCommand::SimInject(SimInject::Vehicle {
+        speed_kph_x10,
+        steering_deg_x10,
+        gear,
+        parking_brake,
+    })])
+}
+
+fn parse_inject_battery(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    if args.len() != 1 {
+        return Err(err("usage: mzdctl inject battery <mv>"));
+    }
+    let mv: u16 = args[0]
+        .parse()
+        .map_err(|_| err(format!("invalid battery mV '{}'", args[0])))?;
+    if mv > MAX_PLAUSIBLE_BATTERY_MV {
+        return Err(err(format!(
+            "battery {mv} mV exceeds max plausible ({MAX_PLAUSIBLE_BATTERY_MV} mV)"
+        )));
+    }
+    Ok(vec![HalCommand::SimInject(SimInject::BatteryMv { mv })])
+}
+
+fn parse_inject_bose(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    if args.len() != 1 {
+        return Err(err("usage: mzdctl inject bose <on|off>"));
+    }
+    Ok(vec![HalCommand::SimInject(SimInject::AmpProfile {
+        bose_amp: parse_bool(args[0], "bose")?,
+    })])
+}
+
+fn parse_inject_dial(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    if args.len() != 2 {
+        return Err(err("usage: mzdctl inject dial <commander|volume> <delta>"));
+    }
+    let id = match args[0].to_ascii_lowercase().as_str() {
+        "commander" | "cmd" => RotaryId::Commander,
+        "volume" | "vol" => RotaryId::Volume,
+        other => {
+            return Err(err(format!(
+                "invalid dial '{other}' (expected commander|volume)"
+            )));
+        }
+    };
+    let delta: i16 = args[1]
+        .parse()
+        .map_err(|_| err(format!("invalid dial delta '{}'", args[1])))?;
+    let mut ev = MzdInputEvent::rotary(0, id, delta, 0);
+    ev.flags |= INPUT_FLAG_SIM;
+    Ok(vec![HalCommand::SimInject(SimInject::Input(ev))])
+}
+
+fn parse_inject_key(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(err("usage: mzdctl inject key <name> [down|up|tap]"));
+    }
+    let key = parse_car_key(args[0])?;
+    let mode = args.get(1).copied().unwrap_or("tap").to_ascii_lowercase();
+    match mode.as_str() {
+        "down" => {
+            let mut ev = MzdInputEvent::button(0, key, true, 0);
+            ev.flags |= INPUT_FLAG_SIM;
+            Ok(vec![HalCommand::SimInject(SimInject::Input(ev))])
+        }
+        "up" => {
+            let mut ev = MzdInputEvent::button(0, key, false, 0);
+            ev.flags |= INPUT_FLAG_SIM;
+            Ok(vec![HalCommand::SimInject(SimInject::Input(ev))])
+        }
+        "tap" => {
+            let mut down = MzdInputEvent::button(0, key, true, 0);
+            down.flags |= INPUT_FLAG_SIM;
+            let mut up = MzdInputEvent::button(0, key, false, 0);
+            up.flags |= INPUT_FLAG_SIM;
+            Ok(vec![
+                HalCommand::SimInject(SimInject::Input(down)),
+                HalCommand::SimInject(SimInject::Input(up)),
+            ])
+        }
+        other => Err(err(format!(
+            "invalid key phase '{other}' (expected down|up|tap)"
+        ))),
+    }
+}
+
+fn parse_inject_touch(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    let mut pos: Vec<&str> = Vec::new();
+    let mut slot: u8 = 0;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--slot" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --slot"))?;
+                slot = parse_touch_slot(val)?;
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                return Err(err(format!("unknown inject touch option: {other}")));
+            }
+            val => {
+                pos.push(val);
+                i += 1;
+            }
+        }
+    }
+    if pos.len() < 3 || pos.len() > 4 {
+        return Err(err(
+            "usage: mzdctl inject touch <down|move|up|cancel> <x> <y> [--slot 0..3]",
+        ));
+    }
+    let phase = match pos[0].to_ascii_lowercase().as_str() {
+        "down" => InputPhase::Down,
+        "move" => InputPhase::Move,
+        "up" => InputPhase::Up,
+        "cancel" => InputPhase::Cancel,
+        other => {
+            return Err(err(format!(
+                "invalid touch phase '{other}' (expected down|move|up|cancel)"
+            )));
+        }
+    };
+    let x: i16 = pos[1]
+        .parse()
+        .map_err(|_| err(format!("invalid touch x '{}'", pos[1])))?;
+    let y: i16 = pos[2]
+        .parse()
+        .map_err(|_| err(format!("invalid touch y '{}'", pos[2])))?;
+    if !(0..=800).contains(&x) || !(0..=480).contains(&y) {
+        return Err(err(format!(
+            "touch ({x}, {y}) out of range (expected x in 0..=800, y in 0..=480)"
+        )));
+    }
+    if let Some(s) = pos.get(3) {
+        slot = parse_touch_slot(s)?;
+    }
+    let mut ev = MzdInputEvent::touch(0, slot, phase, x, y, 0);
+    ev.flags |= INPUT_FLAG_SIM;
+    Ok(vec![HalCommand::SimInject(SimInject::Input(ev))])
+}
+
+fn parse_inject_night(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(err("usage: mzdctl inject night <on|off> [dimmer_level]"));
+    }
+    let night_mode = parse_bool(args[0], "night")?;
+    let dimmer_level: u8 = if let Some(v) = args.get(1) {
+        v.parse()
+            .map_err(|_| err(format!("invalid dimmer level '{v}'")))?
+    } else if night_mode {
+        5
+    } else {
+        10
+    };
+    Ok(vec![HalCommand::SimInject(SimInject::Illumination {
+        night_mode,
+        dimmer_level,
+    })])
+}
+
+fn parse_inject_camera(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    if args.is_empty() || args.len() > 3 {
+        return Err(err(
+            "usage: mzdctl inject camera <unknown|no-signal|locked> [ntsc|pal] [on|off]",
+        ));
+    }
+    let signal = match args[0].to_ascii_lowercase().as_str() {
+        "unknown" => CameraSignalState::Unknown,
+        "no-signal" | "no_signal" | "none" => CameraSignalState::NoSignal,
+        "locked" | "lock" => CameraSignalState::Locked,
+        other => {
+            return Err(err(format!(
+                "invalid camera signal '{other}' (expected unknown|no-signal|locked)"
+            )));
+        }
+    };
+    let standard = if let Some(std_str) = args.get(1) {
+        match std_str.to_ascii_lowercase().as_str() {
+            "unknown" => VideoStandard::Unknown,
+            "ntsc" => VideoStandard::Ntsc,
+            "pal" => VideoStandard::Pal,
+            other => {
+                return Err(err(format!(
+                    "invalid video standard '{other}' (expected unknown|ntsc|pal)"
+                )));
+            }
+        }
+    } else {
+        VideoStandard::Ntsc
+    };
+    let power_good = if let Some(pg) = args.get(2) {
+        parse_bool(pg, "power_good")?
+    } else {
+        signal == CameraSignalState::Locked
+    };
+    Ok(vec![HalCommand::SimInject(SimInject::CameraSignal {
+        signal,
+        standard,
+        power_good,
+    })])
+}
+
+fn parse_touch_slot(s: &str) -> Result<u8, ParseError> {
+    let slot: u8 = s
+        .parse()
+        .map_err(|_| err(format!("invalid touch slot '{s}' (expected 0..=3)")))?;
+    if slot > 3 {
+        return Err(err(format!("touch slot {slot} out of range (0..=3)")));
+    }
+    Ok(slot)
+}
+
+fn parse_audio_stream(s: &str) -> Result<AudioStream, ParseError> {
+    match s.to_ascii_lowercase().as_str() {
+        "media" => Ok(AudioStream::Media),
+        "nav" => Ok(AudioStream::Nav),
+        "voice" => Ok(AudioStream::Voice),
+        "call" => Ok(AudioStream::Call),
+        "chime" => Ok(AudioStream::Chime),
+        other => Err(err(format!(
+            "invalid stream '{other}' (expected media|nav|voice|call|chime)"
+        ))),
+    }
+}
+
+fn parse_bool(s: &str, name: &str) -> Result<bool, ParseError> {
+    match s.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        other => Err(err(format!(
+            "invalid {name} value '{other}' (expected on|off)"
+        ))),
+    }
+}
+
+fn parse_gear(s: &str) -> Result<VehicleGear, ParseError> {
+    match s.to_ascii_lowercase().as_str() {
+        "unknown" => Ok(VehicleGear::Unknown),
+        "park" | "p" => Ok(VehicleGear::Park),
+        "reverse" | "r" => Ok(VehicleGear::Reverse),
+        "neutral" | "n" => Ok(VehicleGear::Neutral),
+        "drive" | "d" => Ok(VehicleGear::Drive),
+        "low" | "l" => Ok(VehicleGear::Low),
+        other => Err(err(format!(
+            "invalid gear '{other}' (expected unknown|park|reverse|neutral|drive|low)"
+        ))),
+    }
+}
+
+fn parse_car_key(s: &str) -> Result<CarKey, ParseError> {
+    let norm = s.to_ascii_lowercase().replace('_', "-");
+    match norm.as_str() {
+        "nav" => Ok(CarKey::Nav),
+        "home" => Ok(CarKey::Home),
+        "music" => Ok(CarKey::Music),
+        "back" => Ok(CarKey::Back),
+        "favorites" | "fav" => Ok(CarKey::Favorites),
+        "commander-push" | "push" | "enter" | "select" => Ok(CarKey::CommanderPush),
+        "commander-up" | "up" => Ok(CarKey::CommanderUp),
+        "commander-down" | "down" => Ok(CarKey::CommanderDown),
+        "commander-left" | "left" => Ok(CarKey::CommanderLeft),
+        "commander-right" | "right" => Ok(CarKey::CommanderRight),
+        "swc-vol-up" | "vol-up" => Ok(CarKey::SwcVolUp),
+        "swc-vol-down" | "vol-down" => Ok(CarKey::SwcVolDown),
+        "swc-mute" | "mute" => Ok(CarKey::SwcMute),
+        "swc-track-next" | "track-next" | "next" => Ok(CarKey::SwcTrackNext),
+        "swc-track-prev" | "track-prev" | "prev" => Ok(CarKey::SwcTrackPrev),
+        "swc-voice" | "voice" => Ok(CarKey::SwcVoice),
+        "swc-call-answer" | "call-answer" | "answer" => Ok(CarKey::SwcCallAnswer),
+        "swc-call-hangup" | "call-hangup" | "hangup" => Ok(CarKey::SwcCallHangup),
+        other => Err(err(format!("unknown CarKey '{other}'"))),
+    }
+}
+
+/// Parse non-negative decimal with 0.1 precision into `u16` tenths (e.g. `"54.5"` -> `545`).
+fn parse_scaled_u16(s: &str, name: &str) -> Result<u16, ParseError> {
+    let val: f64 = s
+        .parse()
+        .map_err(|_| err(format!("invalid {name} value '{s}'")))?;
+    if !val.is_finite() || val < 0.0 || val > 6553.5 {
+        return Err(err(format!("{name} '{s}' out of range (0.0..=6553.5)")));
+    }
+    Ok((val * 10.0).round() as u16)
+}
+
+/// Parse signed decimal with 0.1 precision into `i16` tenths (e.g. `"-14.5"` -> `-145`).
+fn parse_scaled_i16(s: &str, name: &str) -> Result<i16, ParseError> {
+    let val: f64 = s
+        .parse()
+        .map_err(|_| err(format!("invalid {name} value '{s}'")))?;
+    if !val.is_finite() || !(-3276.8..=3276.7).contains(&val) {
+        return Err(err(format!("{name} '{s}' out of range (-3276.8..=3276.7)")));
+    }
+    Ok((val * 10.0).round() as i16)
+}

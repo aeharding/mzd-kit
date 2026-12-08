@@ -6,6 +6,8 @@ members = [
     "boot/crates/mzd-carrier",
     "boot/crates/mzd-option-a2-ffx00",
     "sdk/crates/mzd-protocol",
+    "sdk/crates/mzdctl",
+    "sdk/templates/hello-cmu",
 ]
 resolver = "2"
 

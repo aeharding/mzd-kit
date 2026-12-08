@@ -1,0 +1,11 @@
+[package]
+name = "hello-cmu"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+rust-version = "1.75"
+description = "Minimal copy-pasteable mzd-kit Guest starter (Rust + C11)"
+
+[dependencies]
+libc = "0.2"
+mzd-protocol = { path = "../../crates/mzd-protocol" }

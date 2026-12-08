@@ -1,0 +1,898 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Zero-dependency human-readable and RFC-8259 JSON formatters for `mzdctl`.
+//!
+//! Note: JSON formatting exists strictly inside `mzdctl` for developer/agent ergonomics —
+//! `/run/mzd/*` wire sockets remain 100% pure binary C-ABI + TLV.
+
+use mzd_protocol::{
+    AckStatus, AudioEqParam, AudioStream, CarKey, GuestStorageBacking, HalAck, HalEvent, HalFrame,
+    HalHello, IgnitionState, InputKind, InputPhase, InterlockBlock, MzdFlags, MzdInputEvent,
+    RadioBand, ReverseSource, RotaryId, ShutdownReason, StateSnapshot, VehicleGear,
+    VehicleSettingValue, VideoStandard, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE,
+    INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+};
+use std::fmt::Write as _;
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn stream_name(v: u8) -> &'static str {
+    match AudioStream::try_from(v) {
+        Ok(AudioStream::Media) => "media",
+        Ok(AudioStream::Nav) => "nav",
+        Ok(AudioStream::Voice) => "voice",
+        Ok(AudioStream::Call) => "call",
+        Ok(AudioStream::Chime) => "chime",
+        Err(_) => "unknown",
+    }
+}
+
+pub fn gear_name(v: u8) -> &'static str {
+    match VehicleGear::try_from(v) {
+        Ok(VehicleGear::Park) => "park",
+        Ok(VehicleGear::Reverse) => "reverse",
+        Ok(VehicleGear::Neutral) => "neutral",
+        Ok(VehicleGear::Drive) => "drive",
+        Ok(VehicleGear::Low) => "low",
+        _ => "unknown",
+    }
+}
+
+pub fn ignition_name(v: u8) -> &'static str {
+    match IgnitionState::try_from(v) {
+        Ok(IgnitionState::Off) => "off",
+        Ok(IgnitionState::Acc) => "acc",
+        Ok(IgnitionState::Run) => "run",
+        Ok(IgnitionState::Start) => "start",
+        Err(_) => "unknown",
+    }
+}
+
+pub fn camera_sig_name(v: u8) -> &'static str {
+    match v {
+        1 => "no_signal",
+        2 => "locked",
+        _ => "unknown",
+    }
+}
+
+pub fn boot_phase_name(v: u8) -> &'static str {
+    match v {
+        0 => "early_sock",
+        1 => "vip_ready",
+        2 => "normal",
+        _ => "unknown",
+    }
+}
+
+pub fn ack_status_name(s: AckStatus) -> &'static str {
+    match s {
+        AckStatus::Ok => "ok",
+        AckStatus::Unsupported => "unsupported",
+        AckStatus::DisabledByPolicy => "disabled_by_policy",
+        AckStatus::InhibitedByReverse => "inhibited_by_reverse",
+        AckStatus::InhibitedByTbtOwner => "inhibited_by_tbt_owner",
+        AckStatus::BlockedByInterlock => "blocked_by_interlock",
+        AckStatus::InvalidValue => "invalid_value",
+        AckStatus::BadRequest => "bad_request",
+        AckStatus::UnknownOpcode => "unknown_opcode",
+    }
+}
+
+fn eq_param_name(p: AudioEqParam) -> &'static str {
+    match p {
+        AudioEqParam::Bass => "bass",
+        AudioEqParam::Treble => "treble",
+        AudioEqParam::Fade => "fade",
+        AudioEqParam::Balance => "balance",
+        AudioEqParam::SpeedVolume => "speed_volume",
+        AudioEqParam::Centerpoint => "centerpoint",
+        AudioEqParam::Audiopilot => "audiopilot",
+    }
+}
+
+fn reverse_src_name(s: ReverseSource) -> &'static str {
+    match s {
+        ReverseSource::Gpio => "gpio",
+        ReverseSource::Vip => "vip",
+        ReverseSource::Sim => "sim",
+    }
+}
+
+fn video_std_name(s: VideoStandard) -> &'static str {
+    match s {
+        VideoStandard::Unknown => "unknown",
+        VideoStandard::Ntsc => "ntsc",
+        VideoStandard::Pal => "pal",
+    }
+}
+
+fn shutdown_reason_name(r: ShutdownReason) -> &'static str {
+    match r {
+        ShutdownReason::AccOff => "acc_off",
+        ShutdownReason::LowVoltage => "low_voltage",
+        ShutdownReason::Thermal => "thermal",
+        ShutdownReason::User => "user",
+    }
+}
+
+fn band_name(b: RadioBand) -> &'static str {
+    match b {
+        RadioBand::Fm => "fm",
+        RadioBand::Am => "am",
+    }
+}
+
+fn storage_name(b: GuestStorageBacking) -> &'static str {
+    match b {
+        GuestStorageBacking::Memory => "memory",
+        GuestStorageBacking::Boot1 => "boot1",
+        GuestStorageBacking::Removable => "removable",
+    }
+}
+
+fn interlock_name(b: InterlockBlock) -> &'static str {
+    match b {
+        InterlockBlock::None => "none",
+        InterlockBlock::Reverse => "reverse",
+        InterlockBlock::NotParked => "not_parked",
+        InterlockBlock::AccOff => "acc_off",
+        InterlockBlock::LowBattery => "low_battery",
+        InterlockBlock::StaleVip => "stale_vip",
+        InterlockBlock::UnverifiedBackup => "unverified_backup",
+    }
+}
+
+fn car_key_name(code: u8) -> &'static str {
+    match CarKey::try_from(code) {
+        Ok(CarKey::Nav) => "nav",
+        Ok(CarKey::Home) => "home",
+        Ok(CarKey::Music) => "music",
+        Ok(CarKey::Back) => "back",
+        Ok(CarKey::Favorites) => "favorites",
+        Ok(CarKey::CommanderPush) => "commander_push",
+        Ok(CarKey::CommanderUp) => "commander_up",
+        Ok(CarKey::CommanderDown) => "commander_down",
+        Ok(CarKey::CommanderLeft) => "commander_left",
+        Ok(CarKey::CommanderRight) => "commander_right",
+        Ok(CarKey::SwcVolUp) => "swc_vol_up",
+        Ok(CarKey::SwcVolDown) => "swc_vol_down",
+        Ok(CarKey::SwcMute) => "swc_mute",
+        Ok(CarKey::SwcTrackNext) => "swc_track_next",
+        Ok(CarKey::SwcTrackPrev) => "swc_track_prev",
+        Ok(CarKey::SwcVoice) => "swc_voice",
+        Ok(CarKey::SwcCallAnswer) => "swc_call_answer",
+        Ok(CarKey::SwcCallHangup) => "swc_call_hangup",
+        Err(_) => "unknown",
+    }
+}
+
+fn phase_name(p: u8) -> &'static str {
+    match InputPhase::try_from(p) {
+        Ok(InputPhase::Up) => "up",
+        Ok(InputPhase::Down) => "down",
+        Ok(InputPhase::Move) => "move",
+        Ok(InputPhase::Cancel) => "cancel",
+        Err(_) => "unknown",
+    }
+}
+
+pub fn active_flag_names(flags: u32) -> Vec<&'static str> {
+    const TABLE: &[(u32, &str)] = &[
+        (MzdFlags::REVERSE_GPIO, "reverse_gpio"),
+        (MzdFlags::REVERSE_VIP, "reverse_vip"),
+        (MzdFlags::REVERSE_ACTIVE, "reverse_active"),
+        (MzdFlags::ACC_ON, "acc_on"),
+        (MzdFlags::STEALTH_DARK, "stealth_dark"),
+        (MzdFlags::NIGHT_MODE, "night_mode"),
+        (MzdFlags::SCREEN_OFF, "screen_off"),
+        (MzdFlags::MUTED, "muted"),
+        (MzdFlags::BOSE_AMP, "bose_amp"),
+        (MzdFlags::DRM_FAILOVER, "drm_failover"),
+        (MzdFlags::PREWAKE_ACTIVE, "prewake_active"),
+        (MzdFlags::QUIESCING, "quiescing"),
+        (MzdFlags::HAL_READY, "hal_ready"),
+        (MzdFlags::PARKING_BRAKE, "parking_brake"),
+        (MzdFlags::DUCKED, "ducked"),
+        (MzdFlags::CAMERA_LOCKED, "camera_locked"),
+    ];
+    TABLE
+        .iter()
+        .filter_map(|&(bit, name)| ((flags & bit) != 0).then_some(name))
+        .collect()
+}
+
+pub fn format_status_text(s: &StateSnapshot) -> String {
+    let mut out = String::with_capacity(384);
+    let batt = match s.battery_mv_opt() {
+        Some(mv) => format!("{}.{:03} V ({mv} mV)", mv / 1000, mv % 1000),
+        None => "unknown".to_string(),
+    };
+    let flags = active_flag_names(s.flags);
+    let flags_str = if flags.is_empty() {
+        "none".to_string()
+    } else {
+        flags.join(", ")
+    };
+
+    let _ = writeln!(
+        out,
+        "state.shm    MZDS v{} ({} B)  seq={}  mono_ms={}  phase={}",
+        s.version,
+        s.size_bytes,
+        s.seq,
+        s.mono_ms,
+        boot_phase_name(s.boot_phase)
+    );
+    let _ = writeln!(
+        out,
+        "vehicle      gear={}  speed={:.1} km/h  steer={:+.1} deg  reverse={}  park_brake={}",
+        gear_name(s.gear),
+        s.speed_kph(),
+        s.steering_deg(),
+        s.is_reverse(),
+        s.has_flag(MzdFlags::PARKING_BRAKE)
+    );
+    let _ = writeln!(
+        out,
+        "power        acc={}  ignition={}  battery={}  quiescing={}",
+        s.is_acc_on(),
+        ignition_name(s.ignition),
+        batt,
+        s.has_flag(MzdFlags::QUIESCING)
+    );
+    let _ = writeln!(
+        out,
+        "display      backlight={}%  scrim={}  night={}  screen_off={}  drm_failover={}",
+        s.backlight_pct,
+        s.scrim_alpha,
+        s.is_night_mode(),
+        s.has_flag(MzdFlags::SCREEN_OFF),
+        s.is_drm_failover()
+    );
+    let _ = writeln!(
+        out,
+        "audio        volume={}/{}  stream={}  muted={}  ducked={}  bose={}",
+        s.volume,
+        s.max_volume,
+        stream_name(s.active_stream),
+        s.has_flag(MzdFlags::MUTED),
+        s.has_flag(MzdFlags::DUCKED),
+        s.has_flag(MzdFlags::BOSE_AMP)
+    );
+    let _ = writeln!(
+        out,
+        "camera       signal={}  locked={}",
+        camera_sig_name(s.camera_sig_state),
+        s.has_flag(MzdFlags::CAMERA_LOCKED)
+    );
+    let _ = writeln!(out, "flags        0x{:08X} [{}]", s.flags, flags_str);
+    out
+}
+
+pub fn format_status_json(s: &StateSnapshot) -> String {
+    let mut out = String::with_capacity(512);
+    let batt = match s.battery_mv_opt() {
+        Some(mv) => mv.to_string(),
+        None => "null".to_string(),
+    };
+    let flags = active_flag_names(s.flags);
+    let _ = write!(
+        out,
+        "{{\"version\":{},\"size_bytes\":{},\"seq\":{},\"mono_ms\":{},\"boot_phase\":{},\"flags_raw\":{},\"flags\":[",
+        s.version,
+        s.size_bytes,
+        s.seq,
+        s.mono_ms,
+        json_escape(boot_phase_name(s.boot_phase)),
+        s.flags
+    );
+    for (idx, name) in flags.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_escape(name));
+    }
+    let _ = write!(
+        out,
+        "],\"reverse\":{},\"acc_on\":{},\"night_mode\":{},\"screen_off\":{},\"muted\":{},\"ducked\":{},\"bose_amp\":{},\"drm_failover\":{},\"hal_ready\":{},\"quiescing\":{},\"parking_brake\":{},\"camera_locked\":{},\"battery_mv\":{},\"speed_kph_x10\":{},\"steering_deg_x10\":{},\"backlight_pct\":{},\"scrim_alpha\":{},\"volume\":{},\"max_volume\":{},\"active_stream\":{},\"gear\":{},\"ignition\":{},\"camera_signal\":{}}}",
+        s.is_reverse(),
+        s.is_acc_on(),
+        s.is_night_mode(),
+        s.has_flag(MzdFlags::SCREEN_OFF),
+        s.has_flag(MzdFlags::MUTED),
+        s.has_flag(MzdFlags::DUCKED),
+        s.has_flag(MzdFlags::BOSE_AMP),
+        s.is_drm_failover(),
+        s.is_hal_ready(),
+        s.has_flag(MzdFlags::QUIESCING),
+        s.has_flag(MzdFlags::PARKING_BRAKE),
+        s.has_flag(MzdFlags::CAMERA_LOCKED),
+        batt,
+        s.speed_kph_x10,
+        s.steering_deg_x10,
+        s.backlight_pct,
+        s.scrim_alpha,
+        s.volume,
+        s.max_volume,
+        json_escape(stream_name(s.active_stream)),
+        json_escape(gear_name(s.gear)),
+        json_escape(ignition_name(s.ignition)),
+        json_escape(camera_sig_name(s.camera_sig_state)),
+    );
+    out
+}
+
+pub fn format_ack_text(id: u32, ack: &HalAck) -> String {
+    let status = ack_status_name(ack.status);
+    let persisted = if ack.persisted { " persisted" } else { "" };
+    if ack.detail.is_empty() {
+        format!("ack id={id} status={status}{persisted}")
+    } else {
+        format!(
+            "ack id={id} status={status}{persisted} detail={}",
+            ack.detail
+        )
+    }
+}
+
+pub fn format_ack_json(id: u32, ack: &HalAck) -> String {
+    format!(
+        "{{\"source\":\"hal\",\"type\":\"ack\",\"id\":{id},\"status\":{},\"persisted\":{},\"detail\":{}}}",
+        json_escape(ack_status_name(ack.status)),
+        ack.persisted,
+        json_escape(&ack.detail)
+    )
+}
+
+pub fn format_input_event_text(ev: &MzdInputEvent) -> String {
+    let mut flags = Vec::new();
+    if (ev.flags & INPUT_FLAG_SIM) != 0 {
+        flags.push("sim");
+    }
+    if (ev.flags & INPUT_FLAG_REPEAT) != 0 {
+        flags.push("repeat");
+    }
+    if (ev.flags & INPUT_FLAG_WAKE_CONSUMED) != 0 {
+        flags.push("wake");
+    }
+    if (ev.flags & INPUT_FLAG_REVERSE_ACTIVE) != 0 {
+        flags.push("rev");
+    }
+    if (ev.flags & INPUT_FLAG_STEALTH_DARK) != 0 {
+        flags.push("stealth");
+    }
+    let fstr = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" flags=[{}]", flags.join(","))
+    };
+
+    match InputKind::try_from(ev.kind) {
+        Ok(InputKind::Rotary) => {
+            let id = match RotaryId::try_from(ev.code) {
+                Ok(RotaryId::Commander) => "commander",
+                Ok(RotaryId::Volume) => "volume",
+                Err(_) => "unknown",
+            };
+            format!(
+                "[input] seq={} ts={}ms rotary id={} delta={:+}{}",
+                ev.seq, ev.ts_ms, id, ev.x, fstr
+            )
+        }
+        Ok(InputKind::Button) => format!(
+            "[input] seq={} ts={}ms button key={} phase={}{}",
+            ev.seq,
+            ev.ts_ms,
+            car_key_name(ev.code),
+            phase_name(ev.phase),
+            fstr
+        ),
+        Ok(InputKind::Touch) => format!(
+            "[input] seq={} ts={}ms touch slot={} phase={} x={} y={}{}",
+            ev.seq,
+            ev.ts_ms,
+            ev.code,
+            phase_name(ev.phase),
+            ev.x,
+            ev.y,
+            fstr
+        ),
+        Err(k) => format!(
+            "[input] seq={} ts={}ms unknown kind={} code={} phase={} x={} y={}{}",
+            ev.seq, ev.ts_ms, k, ev.code, ev.phase, ev.x, ev.y, fstr
+        ),
+    }
+}
+
+pub fn format_input_event_json(ev: &MzdInputEvent) -> String {
+    match InputKind::try_from(ev.kind) {
+        Ok(InputKind::Rotary) => {
+            let id = match RotaryId::try_from(ev.code) {
+                Ok(RotaryId::Commander) => "commander",
+                Ok(RotaryId::Volume) => "volume",
+                Err(_) => "unknown",
+            };
+            format!(
+                "{{\"source\":\"input\",\"kind\":\"rotary\",\"id\":{},\"delta\":{},\"ts_ms\":{},\"seq\":{},\"flags\":{}}}",
+                json_escape(id),
+                ev.x,
+                ev.ts_ms,
+                ev.seq,
+                ev.flags
+            )
+        }
+        Ok(InputKind::Button) => format!(
+            "{{\"source\":\"input\",\"kind\":\"button\",\"key\":{},\"phase\":{},\"ts_ms\":{},\"seq\":{},\"flags\":{}}}",
+            json_escape(car_key_name(ev.code)),
+            json_escape(phase_name(ev.phase)),
+            ev.ts_ms,
+            ev.seq,
+            ev.flags
+        ),
+        Ok(InputKind::Touch) => format!(
+            "{{\"source\":\"input\",\"kind\":\"touch\",\"slot\":{},\"phase\":{},\"x\":{},\"y\":{},\"ts_ms\":{},\"seq\":{},\"flags\":{}}}",
+            ev.code,
+            json_escape(phase_name(ev.phase)),
+            ev.x,
+            ev.y,
+            ev.ts_ms,
+            ev.seq,
+            ev.flags
+        ),
+        Err(k) => format!(
+            "{{\"source\":\"input\",\"kind\":\"unknown\",\"kind_raw\":{},\"code\":{},\"phase\":{},\"x\":{},\"y\":{},\"ts_ms\":{},\"seq\":{},\"flags\":{}}}",
+            k, ev.code, ev.phase, ev.x, ev.y, ev.ts_ms, ev.seq, ev.flags
+        ),
+    }
+}
+
+pub fn format_hal_frame_text(frame: &HalFrame) -> String {
+    match frame {
+        HalFrame::Hello(h) => format_hello_text(h),
+        HalFrame::Ack { id, ack } => format!("[hal]   {}", format_ack_text(*id, ack)),
+        HalFrame::Event(ev) => format_hal_event_text(ev),
+        HalFrame::Command { id, want_ack, cmd } => {
+            format!("[hal]   cmd id={id} want_ack={want_ack} {cmd:?}")
+        }
+    }
+}
+
+fn format_hello_text(h: &HalHello) -> String {
+    format!(
+        "[hal]   hello board={} display={}x{} max_vol={} bose={} cam={} carplay={} tuner={} storage={}:{} ({}B)",
+        h.board_id,
+        h.display[0],
+        h.display[1],
+        h.max_volume,
+        h.bose_amp,
+        h.has_backup_camera,
+        h.has_carplay,
+        h.has_tuner,
+        storage_name(h.guest_storage.backing),
+        h.guest_storage.path,
+        h.guest_storage.quota_bytes
+    )
+}
+
+fn format_hal_event_text(ev: &HalEvent) -> String {
+    match ev {
+        HalEvent::Reverse { engaged, source } => format!(
+            "[hal]   reverse engaged={} source={}",
+            engaged,
+            reverse_src_name(*source)
+        ),
+        HalEvent::Camera {
+            signal,
+            standard,
+            power_good,
+        } => format!(
+            "[hal]   camera signal={} std={} power_good={}",
+            camera_sig_name(*signal as u8),
+            video_std_name(*standard),
+            power_good
+        ),
+        HalEvent::Audio {
+            active_stream,
+            latched_stream,
+            volume,
+            media_volume,
+            nav_volume,
+            call_volume,
+            max_volume,
+            muted,
+            ducked,
+            mic_enabled,
+            bose_amp,
+            eq,
+        } => {
+            let mut s = format!(
+                "[hal]   audio vol={}/{} active={} latched={} media={} nav={} call={} muted={} ducked={} mic={} bose={}",
+                volume,
+                max_volume,
+                stream_name(*active_stream as u8),
+                stream_name(*latched_stream as u8),
+                media_volume,
+                nav_volume,
+                call_volume,
+                muted,
+                ducked,
+                mic_enabled,
+                bose_amp
+            );
+            if !eq.is_empty() {
+                s.push_str(" eq={");
+                for (i, (k, v)) in eq.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    let _ = write!(s, "{}={}", eq_param_name(*k), v);
+                }
+                s.push('}');
+            }
+            s
+        }
+        HalEvent::Display {
+            backlight_pct,
+            scrim_alpha,
+            night_mode,
+            screen_off,
+            drm_failover,
+            reverse_override,
+            last_wake,
+        } => format!(
+            "[hal]   display backlight={}% scrim={} night={} screen_off={} drm_failover={} rev_override={} wake={}",
+            backlight_pct,
+            scrim_alpha,
+            night_mode,
+            screen_off,
+            drm_failover,
+            reverse_override,
+            last_wake.as_deref().unwrap_or("-")
+        ),
+        HalEvent::Power {
+            acc_on,
+            ignition,
+            battery_mv,
+            prewake_active,
+            stealth_dark,
+            quiescing,
+        } => format!(
+            "[hal]   power acc={} ign={} batt_mv={} prewake={} stealth={} quiescing={}",
+            acc_on,
+            ignition_name(*ignition as u8),
+            battery_mv
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+            prewake_active,
+            stealth_dark,
+            quiescing
+        ),
+        HalEvent::DoorUnlockWake => "[hal]   door_unlock_wake".to_string(),
+        HalEvent::ShutdownRequested {
+            reason,
+            deadline_ms,
+        } => format!(
+            "[hal]   shutdown_requested reason={} deadline_ms={}",
+            shutdown_reason_name(*reason),
+            deadline_ms
+        ),
+        HalEvent::WatchdogHeartbeat { seq, uptime_ms } => {
+            format!("[hal]   watchdog_heartbeat seq={seq} uptime_ms={uptime_ms}")
+        }
+        HalEvent::Vehicle {
+            speed_kph_x10,
+            gear,
+            parking_brake,
+            steering_deg_x10,
+            night_mode,
+            dimmer_level,
+        } => format!(
+            "[hal]   vehicle speed={:.1}kph gear={} brake={} steer={:+.1}deg night={} dimmer={}",
+            f32::from(*speed_kph_x10) * 0.1,
+            gear_name(*gear as u8),
+            parking_brake,
+            f32::from(*steering_deg_x10) * 0.1,
+            night_mode,
+            dimmer_level
+        ),
+        HalEvent::Tuner {
+            band,
+            freq_khz,
+            station,
+            radio_text,
+            pty,
+            stereo,
+            signal,
+            hd_subchannel,
+        } => format!(
+            "[hal]   tuner band={} freq={}kHz sig={} stereo={} hd={} station={} text={} pty={}",
+            band_name(*band),
+            freq_khz,
+            signal,
+            stereo,
+            hd_subchannel
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| "-".into()),
+            station.as_deref().unwrap_or("-"),
+            radio_text.as_deref().unwrap_or("-"),
+            pty.as_deref().unwrap_or("-")
+        ),
+        HalEvent::Bluetooth {
+            adapter_name,
+            discoverable,
+            remaining_s,
+            pairable,
+            devices,
+            fault,
+        } => format!(
+            "[hal]   bluetooth adapter={} disc={}({}s) pair={} devices={} fault={}",
+            adapter_name,
+            discoverable,
+            remaining_s,
+            pairable,
+            devices.len(),
+            fault.as_deref().unwrap_or("-")
+        ),
+        HalEvent::BtSspRequest {
+            address,
+            name,
+            passkey,
+        } => format!(
+            "[hal]   bt_ssp_request addr={} name={} passkey={:06}",
+            address, name, passkey
+        ),
+        HalEvent::BtSspCleared => "[hal]   bt_ssp_cleared".to_string(),
+        HalEvent::VehicleSetting { key, value } => match value {
+            VehicleSettingValue::Bool(b) => format!("[hal]   vehicle_setting {key}={b}"),
+            VehicleSettingValue::Int(v) => format!("[hal]   vehicle_setting {key}={v}"),
+        },
+        HalEvent::Lifecycle {
+            storage,
+            can_reboot_stock,
+            can_uninstall,
+            usb_update_ready,
+            first_boot_notice,
+            interlock_block,
+        } => format!(
+            "[hal]   lifecycle storage={} reboot_stock={} uninstall={} usb_upd={} first_boot={} interlock={}",
+            storage_name(*storage),
+            can_reboot_stock,
+            can_uninstall,
+            usb_update_ready,
+            first_boot_notice,
+            interlock_name(*interlock_block)
+        ),
+    }
+}
+
+pub fn format_hal_frame_json(frame: &HalFrame) -> String {
+    match frame {
+        HalFrame::Hello(h) => format!(
+            "{{\"source\":\"hal\",\"type\":\"hello\",\"board_id\":{},\"display\":[{},{}],\"max_volume\":{},\"bose_amp\":{},\"has_backup_camera\":{},\"has_carplay\":{},\"has_tuner\":{},\"storage_backing\":{},\"storage_path\":{},\"storage_quota_bytes\":{}}}",
+            json_escape(&h.board_id),
+            h.display[0],
+            h.display[1],
+            h.max_volume,
+            h.bose_amp,
+            h.has_backup_camera,
+            h.has_carplay,
+            h.has_tuner,
+            json_escape(storage_name(h.guest_storage.backing)),
+            json_escape(&h.guest_storage.path),
+            h.guest_storage.quota_bytes
+        ),
+        HalFrame::Ack { id, ack } => format_ack_json(*id, ack),
+        HalFrame::Command { id, want_ack, cmd } => format!(
+            "{{\"source\":\"hal\",\"type\":\"command\",\"id\":{id},\"want_ack\":{want_ack},\"detail\":{}}}",
+            json_escape(&format!("{cmd:?}"))
+        ),
+        HalFrame::Event(ev) => format_hal_event_json(ev),
+    }
+}
+
+fn opt_json_str(s: &Option<String>) -> String {
+    match s {
+        Some(v) => json_escape(v),
+        None => "null".to_string(),
+    }
+}
+
+fn format_hal_event_json(ev: &HalEvent) -> String {
+    match ev {
+        HalEvent::Reverse { engaged, source } => format!(
+            "{{\"source\":\"hal\",\"type\":\"reverse\",\"engaged\":{engaged},\"reverse_source\":{}}}",
+            json_escape(reverse_src_name(*source))
+        ),
+        HalEvent::Camera {
+            signal,
+            standard,
+            power_good,
+        } => format!(
+            "{{\"source\":\"hal\",\"type\":\"camera\",\"signal\":{},\"standard\":{},\"power_good\":{power_good}}}",
+            json_escape(camera_sig_name(*signal as u8)),
+            json_escape(video_std_name(*standard))
+        ),
+        HalEvent::Audio {
+            active_stream,
+            latched_stream,
+            volume,
+            media_volume,
+            nav_volume,
+            call_volume,
+            max_volume,
+            muted,
+            ducked,
+            mic_enabled,
+            bose_amp,
+            eq,
+        } => {
+            let mut eq_json = String::from("{");
+            for (idx, (k, v)) in eq.iter().enumerate() {
+                if idx > 0 {
+                    eq_json.push(',');
+                }
+                let _ = write!(eq_json, "{}:{}", json_escape(eq_param_name(*k)), v);
+            }
+            eq_json.push('}');
+            format!(
+                "{{\"source\":\"hal\",\"type\":\"audio\",\"active_stream\":{},\"latched_stream\":{},\"volume\":{volume},\"media_volume\":{media_volume},\"nav_volume\":{nav_volume},\"call_volume\":{call_volume},\"max_volume\":{max_volume},\"muted\":{muted},\"ducked\":{ducked},\"mic_enabled\":{mic_enabled},\"bose_amp\":{bose_amp},\"eq\":{eq_json}}}",
+                json_escape(stream_name(*active_stream as u8)),
+                json_escape(stream_name(*latched_stream as u8))
+            )
+        }
+        HalEvent::Display {
+            backlight_pct,
+            scrim_alpha,
+            night_mode,
+            screen_off,
+            drm_failover,
+            reverse_override,
+            last_wake,
+        } => format!(
+            "{{\"source\":\"hal\",\"type\":\"display\",\"backlight_pct\":{backlight_pct},\"scrim_alpha\":{scrim_alpha},\"night_mode\":{night_mode},\"screen_off\":{screen_off},\"drm_failover\":{drm_failover},\"reverse_override\":{reverse_override},\"last_wake\":{}}}",
+            opt_json_str(last_wake)
+        ),
+        HalEvent::Power {
+            acc_on,
+            ignition,
+            battery_mv,
+            prewake_active,
+            stealth_dark,
+            quiescing,
+        } => {
+            let batt = battery_mv
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            format!(
+                "{{\"source\":\"hal\",\"type\":\"power\",\"acc_on\":{acc_on},\"ignition\":{},\"battery_mv\":{batt},\"prewake_active\":{prewake_active},\"stealth_dark\":{stealth_dark},\"quiescing\":{quiescing}}}",
+                json_escape(ignition_name(*ignition as u8))
+            )
+        }
+        HalEvent::DoorUnlockWake => {
+            "{\"source\":\"hal\",\"type\":\"door_unlock_wake\"}".to_string()
+        }
+        HalEvent::ShutdownRequested {
+            reason,
+            deadline_ms,
+        } => format!(
+            "{{\"source\":\"hal\",\"type\":\"shutdown_requested\",\"reason\":{},\"deadline_ms\":{deadline_ms}}}",
+            json_escape(shutdown_reason_name(*reason))
+        ),
+        HalEvent::WatchdogHeartbeat { seq, uptime_ms } => format!(
+            "{{\"source\":\"hal\",\"type\":\"watchdog_heartbeat\",\"seq\":{seq},\"uptime_ms\":{uptime_ms}}}"
+        ),
+        HalEvent::Vehicle {
+            speed_kph_x10,
+            gear,
+            parking_brake,
+            steering_deg_x10,
+            night_mode,
+            dimmer_level,
+        } => format!(
+            "{{\"source\":\"hal\",\"type\":\"vehicle\",\"speed_kph_x10\":{speed_kph_x10},\"gear\":{},\"parking_brake\":{parking_brake},\"steering_deg_x10\":{steering_deg_x10},\"night_mode\":{night_mode},\"dimmer_level\":{dimmer_level}}}",
+            json_escape(gear_name(*gear as u8))
+        ),
+        HalEvent::Tuner {
+            band,
+            freq_khz,
+            station,
+            radio_text,
+            pty,
+            stereo,
+            signal,
+            hd_subchannel,
+        } => {
+            let hd = hd_subchannel
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            format!(
+                "{{\"source\":\"hal\",\"type\":\"tuner\",\"band\":{},\"freq_khz\":{freq_khz},\"station\":{},\"radio_text\":{},\"pty\":{},\"stereo\":{stereo},\"signal\":{signal},\"hd_subchannel\":{hd}}}",
+                json_escape(band_name(*band)),
+                opt_json_str(station),
+                opt_json_str(radio_text),
+                opt_json_str(pty)
+            )
+        }
+        HalEvent::Bluetooth {
+            adapter_name,
+            discoverable,
+            remaining_s,
+            pairable,
+            devices,
+            fault,
+        } => {
+            let mut devs = String::from("[");
+            for (idx, d) in devices.iter().enumerate() {
+                if idx > 0 {
+                    devs.push(',');
+                }
+                let _ = write!(
+                    devs,
+                    "{{\"address\":{},\"name\":{},\"connected\":{},\"connecting\":{}}}",
+                    json_escape(&d.address),
+                    json_escape(&d.name),
+                    d.connected,
+                    d.connecting
+                );
+            }
+            devs.push(']');
+            format!(
+                "{{\"source\":\"hal\",\"type\":\"bluetooth\",\"adapter_name\":{},\"discoverable\":{discoverable},\"remaining_s\":{remaining_s},\"pairable\":{pairable},\"devices\":{devs},\"fault\":{}}}",
+                json_escape(adapter_name),
+                opt_json_str(fault)
+            )
+        }
+        HalEvent::BtSspRequest {
+            address,
+            name,
+            passkey,
+        } => format!(
+            "{{\"source\":\"hal\",\"type\":\"bt_ssp_request\",\"address\":{},\"name\":{},\"passkey\":{passkey}}}",
+            json_escape(address),
+            json_escape(name)
+        ),
+        HalEvent::BtSspCleared => "{\"source\":\"hal\",\"type\":\"bt_ssp_cleared\"}".to_string(),
+        HalEvent::VehicleSetting { key, value } => {
+            let v = match value {
+                VehicleSettingValue::Bool(b) => b.to_string(),
+                VehicleSettingValue::Int(i) => i.to_string(),
+            };
+            format!(
+                "{{\"source\":\"hal\",\"type\":\"vehicle_setting\",\"key\":{},\"value\":{v}}}",
+                json_escape(key)
+            )
+        }
+        HalEvent::Lifecycle {
+            storage,
+            can_reboot_stock,
+            can_uninstall,
+            usb_update_ready,
+            first_boot_notice,
+            interlock_block,
+        } => format!(
+            "{{\"source\":\"hal\",\"type\":\"lifecycle\",\"storage\":{},\"can_reboot_stock\":{can_reboot_stock},\"can_uninstall\":{can_uninstall},\"usb_update_ready\":{usb_update_ready},\"first_boot_notice\":{first_boot_notice},\"interlock_block\":{}}}",
+            json_escape(storage_name(*storage)),
+            json_escape(interlock_name(*interlock_block))
+        ),
+    }
+}
