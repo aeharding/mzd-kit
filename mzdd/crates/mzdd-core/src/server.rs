@@ -204,12 +204,13 @@ pub fn sync_healthy_sentinel(run_dir: &Path, healthy: bool) -> io::Result<()> {
                     ));
                 }
                 if let Err(e) = fs::remove_file(&target) {
-                    if e.kind() != io::ErrorKind::NotFound {
-                        return Err(e);
+                    if e.kind() == io::ErrorKind::NotFound {
+                        return Ok(());
                     }
+                    return Err(e);
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         }
     }
