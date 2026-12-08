@@ -1014,7 +1014,7 @@ ROOT=/scratch/arm-tools/rootfs
 # --- A. Intermediate ARMv7 userspace staging ($OVL -> copied into single-stage RAM initramfs) ---
 OVL=/tmp/ovl-stage
 rm -rf "$OVL"
-mkdir -p "$OVL"/{usr/bin,usr/sbin,usr/libexec/bluetooth,lib/arm-linux-gnueabihf,usr/lib/arm-linux-gnueabihf,etc/dbus-1/system.d}
+mkdir -p "$OVL"/{usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share,lib/arm-linux-gnueabihf,usr/lib/arm-linux-gnueabihf,etc/dbus-1/system.d}
 
 for b in usr/bin/amixer usr/bin/aplay usr/bin/bluetoothctl \
          usr/bin/media-ctl usr/bin/v4l2-ctl usr/bin/dbus-daemon usr/bin/iw \

@@ -1155,12 +1155,13 @@ else
     fail "Drive #3: /init missing Step 5a-2 MZD_DRIVE_DIAG -> /run/mzd-init/drive-diag-armed hook"
 fi
 
-# 14c: build-base-image.sh stages usr/share/alsa/ctl/default.conf (539 B) + fail-closed STAGE gate
+# 14c: build-base-image.sh stages usr/share/alsa/ctl/default.conf (539 B) + creates $OVL/usr/share + fail-closed STAGE gate
 ctl_hits="$(grep -Fc 'usr/share/alsa/ctl/default.conf' "$BUILD_SH" || true)"
-if [ "$ctl_hits" -ge 2 ]; then
-    pass "Drive #3: build-base-image.sh stages usr/share/alsa/ctl/default.conf and enforces fail-closed STAGE gate"
+if [ "$ctl_hits" -ge 2 ] \
+    && grep -Fq 'mkdir -p "$OVL"/{usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share,' "$BUILD_SH"; then
+    pass "Drive #3: build-base-image.sh creates \$OVL/usr/share, stages usr/share/alsa/ctl/default.conf & enforces fail-closed STAGE gate"
 else
-    fail "Drive #3: build-base-image.sh missing usr/share/alsa/ctl/default.conf staging or STAGE gate (hits=${ctl_hits})"
+    fail "Drive #3: build-base-image.sh missing \$OVL/usr/share, usr/share/alsa/ctl/default.conf staging, or STAGE gate (hits=${ctl_hits})"
 fi
 
 # 14d: drive-diag.sh copies full >512 KiB (900 KiB) mzdd.log unclipped + BT paired/info/dir listing with zero LinkKey leak
