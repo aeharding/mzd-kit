@@ -118,7 +118,14 @@ impl PowerSupervisor {
 
     pub fn on_ignition(&mut self, ign: IgnitionState, now_ms: u64) -> Vec<PowerAction> {
         self.ignition = ign;
-        self.on_acc_changed(ign != IgnitionState::Off, now_ms)
+        // Never synthesize AccOff from IgnitionState::Off: in Mazda3 ACC-only mode (push-button
+        // once: ACC ON, IGN OFF) and bench CMUs without CAN (VIP 0x00e2 = [0x00]), ACC stays ON.
+        // Only genuine VIP 0x0041/0x0044 [0x02] or GPIO106 may transition ACC OFF.
+        if ign != IgnitionState::Off {
+            self.on_acc_changed(true, now_ms)
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn on_acc_changed(&mut self, on: bool, now_ms: u64) -> Vec<PowerAction> {
@@ -530,5 +537,42 @@ mod tests {
         assert_eq!(cam.evaluate(46_000, false, false, true, 100), Some(true));
         assert_eq!(cam.evaluate(47_000, false, true, true, 0), Some(false));
         assert_eq!(cam.evaluate(47_100, true, true, false, 0), Some(true));
+    }
+
+    #[test]
+    fn acc_only_mode_stays_awake_on_ignition_off_and_genuine_acc_off_still_shuts_down() {
+        let mut p = PowerSupervisor::new(PowerConfig {
+            prewake_enabled: false,
+            prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
+            init_acc_on: true,
+        });
+        assert!(p.acc_on);
+
+        // ACC-only mode / bench CMU (VIP 0x00e2 = [0x00]): IgnitionState::Off MUST NOT start AccOff!
+        assert!(p.on_ignition(IgnitionState::Off, 1_000).is_empty());
+        assert!(p.acc_on);
+        assert_eq!(p.ignition, IgnitionState::Off);
+        assert!(!p.quiescing);
+        assert!(p.tick(15_000, false).is_empty());
+
+        // Genuine VIP 0x0041/0x0044 [0x02] AccChanged(false) MUST still trigger AccOff after 6 s debounce.
+        assert!(p.on_acc_changed(false, 20_000).is_empty());
+        assert!(!p.acc_on);
+        assert!(p.tick(25_999, false).is_empty());
+        assert_eq!(
+            p.tick(26_000, false),
+            vec![PowerAction::EmitShutdown {
+                reason: ShutdownReason::AccOff,
+                deadline_ms: GUEST_QUIESCE_BUDGET_MS,
+            }]
+        );
+        assert!(p.quiescing);
+
+        // Non-Off ignition cancels AccOff and wakes ACC back ON.
+        let wake = p.on_ignition(IgnitionState::Run, 26_100);
+        assert!(p.acc_on);
+        assert_eq!(p.ignition, IgnitionState::Run);
+        assert!(!p.quiescing);
+        assert!(wake.contains(&PowerAction::SetPowerHold(true)));
     }
 }

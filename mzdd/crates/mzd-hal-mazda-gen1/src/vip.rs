@@ -579,8 +579,9 @@ impl VipLinkState {
                         2 => IgnitionState::Run,
                         _ => IgnitionState::Start,
                     };
+                    // Emit IgnitionChanged ONLY — never synthesize AccChanged(false) from
+                    // 0x00e2 = [0x00] (ACC-only mode / bench CMU without CAN keeps ACC ON).
                     out.push(HwBusEvent::IgnitionChanged(ign));
-                    out.push(HwBusEvent::AccChanged(ign != IgnitionState::Off));
                 }
             }
             MSG_CAN_DAY_MODE => {
@@ -1058,5 +1059,13 @@ mod tests {
         let mut link = VipLinkState::new();
         let evs = link.handle_rx(rx_atod_msg, 5_000);
         assert_eq!(evs, vec![HwBusEvent::BatteryMv(13_796)]);
+
+        // VIP 0x00e2 = [0x00] (ACC-only / bench no-CAN) must emit IgnitionChanged(Off) ONLY,
+        // never a synthetic AccChanged(false)!
+        let ign_off = VipMessage::new(MSG_CAN_IGNITION, &[0x00]);
+        assert_eq!(
+            link.handle_rx(ign_off, 5_100),
+            vec![HwBusEvent::IgnitionChanged(IgnitionState::Off)]
+        );
     }
 }

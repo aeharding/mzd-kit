@@ -574,9 +574,13 @@ impl MzdCoreEngine {
                     need_lifecycle = true;
                 }
                 HwBusEvent::IgnitionChanged(ign) => {
+                    let prev_acc = self.power.acc_on;
                     let acts = self.power.on_ignition(*ign, now_ms);
                     self.apply_power_actions(acts, &mut out);
                     out.hal_events.push(self.power.to_hal_event());
+                    if self.power.acc_on != prev_acc {
+                        need_lifecycle = true;
+                    }
                 }
                 HwBusEvent::SafeShutdown => {
                     let acts = self.power.on_safe_shutdown(now_ms);
