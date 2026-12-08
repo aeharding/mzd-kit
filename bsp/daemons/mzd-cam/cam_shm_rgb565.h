@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * Lock-free 2-slot ping-pong native 720x480 RGB565 shared-memory contract
- * for `/dev/shm/greenlight-camera.bgra` (shared bit-for-bit with greenlightd).
+ * for `/run/mzd/camera.shm` (0640, L1-owned; shared bit-for-bit with mzdd failover & Guests).
  *
  * Layout:
  *   - [0 .. 64)               CamProjectionHeader ("GLPR")

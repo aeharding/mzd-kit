@@ -1284,18 +1284,24 @@ mod linux_sys {
                     let mut link = VipLinkMini::new();
                     link.enqueue_startup_handshake();
                     let mut last_hb = Instant::now();
-                    let mut last_wdi = Instant::now() - Duration::from_millis(500);
+                    let mut last_wdi: Option<Instant> = None;
                     let mut wdi_kicks: u64 = 0;
                     let mut initial_pending = is_irq_low(&mut irq_gpio);
                     let mut logged_cs_fallback = false;
 
                     while !stop_bg.load(Ordering::Acquire) {
                         let now = Instant::now();
-                        if now.saturating_duration_since(last_wdi) >= Duration::from_millis(400) {
+                        let wdi_due = match last_wdi {
+                            None => true,
+                            Some(prev) => {
+                                now.saturating_duration_since(prev) >= Duration::from_millis(400)
+                            }
+                        };
+                        if wdi_due {
                             if kick_hw_wdi(HW_WDI_GPIO).is_ok() {
                                 wdi_kicks = wdi_kicks.saturating_add(1);
                             }
-                            last_wdi = now;
+                            last_wdi = Some(now);
                         }
                         if now.saturating_duration_since(last_hb) >= Duration::from_millis(900) {
                             link.enqueue_heartbeat();

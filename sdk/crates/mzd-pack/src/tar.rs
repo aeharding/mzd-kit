@@ -74,11 +74,21 @@ fn normalize_tar_rel_path(raw: &str) -> Result<String, TarError> {
     Ok(trimmed.to_string())
 }
 
-/// Parse an uncompressed USTAR/PAX tar stream into a map of relative paths -> file bytes.
-pub fn read_tar_entries(tar_bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, TarError> {
+/// Regular file extracted from a USTAR/PAX tarball with its POSIX permission bits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TarFile {
+    pub mode: u32,
+    pub data: Vec<u8>,
+}
+
+/// Map of normalized tar entry paths to their regular-file payloads and permission bits.
+pub type TarFileEntries = BTreeMap<String, TarFile>;
+
+/// Parse an uncompressed USTAR/PAX tar stream into a map of relative paths -> file mode + bytes.
+pub fn read_tar_files(tar_bytes: &[u8]) -> Result<TarFileEntries, TarError> {
     if tar_bytes.len() > MAX_BASE_TAR_BYTES {
         return Err(TarError(format!(
-            "base tarball exceeds maximum {} bytes",
+            "tarball exceeds maximum {} bytes",
             MAX_BASE_TAR_BYTES
         )));
     }
@@ -93,6 +103,7 @@ pub fn read_tar_entries(tar_bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, T
             break;
         }
         let name = parse_str_field(&hdr[0..100])?;
+        let mode = (parse_octal(&hdr[100..108])? as u32) & 0o7777;
         let size = parse_octal(&hdr[124..136])?;
         let typeflag = hdr[156];
         let prefix = parse_str_field(&hdr[345..500])?;
@@ -137,10 +148,17 @@ pub fn read_tar_entries(tar_bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, T
                     name
                 };
                 let norm = normalize_tar_rel_path(&full_name)?;
-                if entries.insert(norm.clone(), payload.to_vec()).is_some() {
-                    return Err(TarError(format!(
-                        "duplicate entry `{norm}` in base tarball"
-                    )));
+                if entries
+                    .insert(
+                        norm.clone(),
+                        TarFile {
+                            mode,
+                            data: payload.to_vec(),
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(TarError(format!("duplicate entry `{norm}` in tarball")));
                 }
             }
             other => {
@@ -152,6 +170,14 @@ pub fn read_tar_entries(tar_bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, T
     }
 
     Ok(entries)
+}
+
+/// Parse an uncompressed USTAR/PAX tar stream into a map of relative paths -> file bytes.
+pub fn read_tar_entries(tar_bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, TarError> {
+    Ok(read_tar_files(tar_bytes)?
+        .into_iter()
+        .map(|(k, f)| (k, f.data))
+        .collect())
 }
 
 /// Map of normalized tar entry paths to their regular-file payloads.
@@ -223,8 +249,9 @@ fn run_decompressor(bin: &str, input: &[u8]) -> Result<Vec<u8>, TarError> {
     Ok(out_bytes)
 }
 
-/// Decompress `.tar.zst`, `.tar.gz`, or raw `.tar` bytes already verified by SHA-256 (zero TOCTOU).
-pub fn parse_base_tarball_bytes(raw: &[u8]) -> Result<TarEntries, TarError> {
+/// Decompress `.tar.zst`, `.tar.gz`, or raw `.tar` bytes already verified by SHA-256 (zero TOCTOU)
+/// and return normalized paths with POSIX permission bits.
+pub fn parse_tarball_files_bytes(raw: &[u8]) -> Result<TarFileEntries, TarError> {
     let tar_bytes;
     let slice: &[u8] = if raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
         tar_bytes = run_decompressor("zstd", raw)?;
@@ -235,5 +262,13 @@ pub fn parse_base_tarball_bytes(raw: &[u8]) -> Result<TarEntries, TarError> {
     } else {
         raw
     };
-    read_tar_entries(slice)
+    read_tar_files(slice)
+}
+
+/// Decompress `.tar.zst`, `.tar.gz`, or raw `.tar` bytes already verified by SHA-256 (zero TOCTOU).
+pub fn parse_base_tarball_bytes(raw: &[u8]) -> Result<TarEntries, TarError> {
+    Ok(parse_tarball_files_bytes(raw)?
+        .into_iter()
+        .map(|(k, f)| (k, f.data))
+        .collect())
 }

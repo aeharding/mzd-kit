@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mzd-kit — Unified 18-Check Fail-Closed Zero-Brick, BSP, HAL, Privacy & Build Safety Gate
+# mzd-kit — Unified 20-Check Fail-Closed Zero-Brick, BSP, HAL, Privacy & Build Safety Gate
 #
 # Combines all 7 boot/ zero-brick invariants with all 11 BSP/DTS/Kconfig/init/FMVSS111/DRM/
 # double-compression/spawn-reaping invariants locally and in CI.
@@ -85,7 +85,7 @@ ROOT_DIR="$(cd "${ROOT_DIR}" && pwd)"
 
 PROFILE_LABEL="sd-only"
 [[ ${FASTBOOT_EMMC_BOOT1} -eq 1 ]] && PROFILE_LABEL="fastboot-emmc-boot1"
-echo "=== mzd-kit Unified 18-Check Safety Gate (root: ${ROOT_DIR}, profile: ${PROFILE_LABEL}) ==="
+echo "=== mzd-kit Unified 20-Check Safety Gate (root: ${ROOT_DIR}, profile: ${PROFILE_LABEL}) ==="
 
 CODE_DIRS=()
 for d in boot bsp mzdd sdk scripts; do
@@ -100,7 +100,7 @@ done
 # ---------------------------------------------------------------------------
 # 1. License (GPL-3.0-or-later), MIT-Kenatia Notice, Clean-Room & SPDX Headers
 # ---------------------------------------------------------------------------
-echo "[1/18] License (GPL-3.0-or-later), clean-room deps & SPDX headers"
+echo "[1/20] License (GPL-3.0-or-later), clean-room deps & SPDX headers"
 for req in LICENSE LICENSES/MIT-Kenatia.txt NOTICE README.md AGENTS.md Cargo.toml \
            docs/NORTH_STAR.md \
            boot/docs/architecture.md boot/docs/safety-invariants.md boot/docs/os-bundle-contract.md \
@@ -143,7 +143,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. SPI-NOR / MTD / OCOTP / Protected eMMC Partition Write Ban
 # ---------------------------------------------------------------------------
-echo "[2/18] SPI-NOR (mtd0..mtd8), OCOTP & protected eMMC partition write ban"
+echo "[2/20] SPI-NOR (mtd0..mtd8), OCOTP & protected eMMC partition write ban"
 FORBIDDEN_STRICT_RE='flash_erase|flashcp|nandwrite|mtd_debug|/dev/spidev0|/dev/mtdblock|mmcblk0boot0|mmcblk0rpmb|ocotp|nvmem'
 FORBIDDEN_GLOBAL_RE='flash_erase|flashcp|nandwrite|mtd_debug|/dev/spidev0'
 CODE_HITS=""
@@ -232,7 +232,7 @@ fi
 # ---------------------------------------------------------------------------
 # 3. Safe Rust, Immutable p2 & Dynamic RelFS Margin Invariants
 # ---------------------------------------------------------------------------
-echo "[3/18] Safe Rust (#![forbid(unsafe_code)]), p2 immutability & RelFS safety margins"
+echo "[3/20] Safe Rust (#![forbid(unsafe_code)]), p2 immutability & RelFS safety margins"
 LAYOUT_RS="${ROOT_DIR}/boot/crates/mzd-boot-layout/src/lib.rs"
 CLI_RS="${ROOT_DIR}/boot/crates/mzd-boot-cli/src/main.rs"
 if grep -Fq '#![forbid(unsafe_code)]' "${LAYOUT_RS}" && grep -Fq '#![forbid(unsafe_code)]' "${CLI_RS}"; then
@@ -251,7 +251,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Zero Proprietary Blobs, Kernel Modules, or Firmware Dumps
 # ---------------------------------------------------------------------------
-echo "[4/18] Zero proprietary blobs, kernel modules, or firmware/eMMC dumps"
+echo "[4/20] Zero proprietary blobs, kernel modules, or firmware/eMMC dumps"
 BLOB_HITS="$(find "${ROOT_DIR}" \
   \( -path "${ROOT_DIR}/.git" -o -path "${ROOT_DIR}/target" -o -path "*/target" \) -prune -o \
   -type f \( -name '*.up' -o -name '*.ko' -o -name '*.mot' -o -name '*.bin' -o -name '*.img' \
@@ -267,7 +267,7 @@ fi
 # ---------------------------------------------------------------------------
 # 5. Public-Repo Privacy & Clean-Room Hygiene Guard
 # ---------------------------------------------------------------------------
-echo "[5/18] Public-repo privacy guard (private IPs, RFC8375 hostnames, home paths, UDIDs & agent IDs)"
+echo "[5/20] Public-repo privacy guard (private IPs, RFC8375 hostnames, home paths, UDIDs & agent IDs)"
 # Purely generic POSIX ERE character classes (portable across macOS BSD & GNU grep);
 # allows only the documented on-car isolated CarPlay AP subnet 192.168.100.0/24 while blocking
 # all 10.* / 172.16-31.* / other 192.168.* IPs, .home.arpa, home paths, UDIDs & agent IDs.
@@ -293,7 +293,7 @@ else
 fi
 SCANNED_COUNT=${#PRIVACY_FILES[@]}
 if [[ ${SCANNED_COUNT} -eq 0 ]]; then
-  fail "Fail-closed: 0 repository files scanned in [5/18]"
+  fail "Fail-closed: 0 repository files scanned in [5/20]"
 else
   for f in "${PRIVACY_FILES[@]}"; do
     hits="$(grep -En "${PRIVACY_RE}" "${f}" || true)"
@@ -312,7 +312,7 @@ fi
 # ---------------------------------------------------------------------------
 # 6. Shell Script Syntax & Stock BusyBox 1.20 Hook Verification
 # ---------------------------------------------------------------------------
-echo "[6/18] Shell script syntax & BusyBox 1.20 hook compatibility checks"
+echo "[6/20] Shell script syntax & BusyBox 1.20 hook compatibility checks"
 SH_COUNT=0
 while IFS= read -r s; do
   SH_COUNT=$((SH_COUNT + 1))
@@ -335,7 +335,7 @@ pass "All ${SH_COUNT} shell script(s) pass syntax check"
 # ---------------------------------------------------------------------------
 # 7. Rust Workspace Format, Clippy & Unit Tests
 # ---------------------------------------------------------------------------
-echo "[7/18] Rust workspace fmt, clippy & unit tests"
+echo "[7/20] Rust workspace fmt, clippy & unit tests"
 if [[ "${SKIP_CARGO}" -eq 1 ]]; then
   pass "Cargo checks skipped (--skip-cargo)"
 else
@@ -371,7 +371,7 @@ fi
 # ---------------------------------------------------------------------------
 # 8. Zero-Brick DTS Hardware Locks (ecspi1, gpmi, usdhc3, ocotp, gpu_vg)
 # ---------------------------------------------------------------------------
-echo "[8/18] Zero-Brick DTS hardware locks & Phase 2B hard-RO kernel patches (profile: ${PROFILE_LABEL})"
+echo "[8/20] Zero-Brick DTS hardware locks & Phase 2B hard-RO kernel patches (profile: ${PROFILE_LABEL})"
 BSP_BOARD_DIR="${ROOT_DIR}/bsp/mazda-gen1"
 DTS_FILE="${BSP_BOARD_DIR}/imx6q-mazda-cmu.dts"
 FASTBOOT_DTS_FILE="${BSP_BOARD_DIR}/imx6q-mazda-cmu-fastboot.dts"
@@ -658,7 +658,7 @@ fi
 # ---------------------------------------------------------------------------
 # 9. Zero-Brick Kernel Config Locks (ALL 13 mandatory lock-offs)
 # ---------------------------------------------------------------------------
-echo "[9/18] Zero-Brick kernel.fragment locks (all 13 mandatory symbols)"
+echo "[9/20] Zero-Brick kernel.fragment locks (all 13 mandatory symbols)"
 KFRAG="${BSP_BOARD_DIR}/kernel.fragment"
 KFRAG_FB="${BSP_BOARD_DIR}/kernel-fastboot.fragment"
 if [[ ! -d "${BSP_BOARD_DIR}" ]]; then
@@ -733,7 +733,7 @@ fi
 # ---------------------------------------------------------------------------
 # 10. GLSL ES 1.00 / Vivante GC2000 Static Shader Hygiene
 # ---------------------------------------------------------------------------
-echo "[10/18] GLSL ES 1.00 / Vivante GC2000 shader hygiene"
+echo "[10/20] GLSL ES 1.00 / Vivante GC2000 shader hygiene"
 SHADER_CANDIDATES=()
 RAW_SHADER_LIST="$(find "${SRC_SCAN_DIRS[@]}" -type f \
   \( -name "*.rs" -o -name "*.glsl" -o -name "*.frag" -o -name "*.vert" \) \
@@ -861,7 +861,7 @@ fi
 # ---------------------------------------------------------------------------
 # 11. Strict DRM Node Discovery, Zero Unauthorized /dev/mem & Zero RFC 8032 Prod Keys
 # ---------------------------------------------------------------------------
-echo "[11/18] Strict DRM node discovery (zero /dev/dri/card0), zero unauthorized /dev/mem & zero RFC 8032 prod keys"
+echo "[11/20] Strict DRM node discovery (zero /dev/dri/card0), zero unauthorized /dev/mem & zero RFC 8032 prod keys"
 CARD0_HITS=0
 DEVMEM_HITS=0
 RFC8032_HITS=0
@@ -870,7 +870,7 @@ SRC_LIST="$(find "${SRC_SCAN_DIRS[@]}" -type f \
   \( -name "*.rs" -o -name "*.c" -o -name "*.cpp" -o -name "*.h" \) \
   ! -path "*/tests/*" ! -name "tests.rs" ! -name "*_tests.rs" ! -name "test_*.c" ! -name "test_*.cpp" | sort)"
 if [[ -z "${SRC_LIST}" ]]; then
-  fail "Fail-closed: 0 production source files found in [11/18]"
+  fail "Fail-closed: 0 production source files found in [11/20]"
 else
   while IFS= read -r src; do
     [[ -z "${src}" ]] && continue
@@ -952,7 +952,7 @@ fi
 # ---------------------------------------------------------------------------
 # 12. Strict Layer-1 / Layer-2 HAL Decoupling Boundary
 # ---------------------------------------------------------------------------
-echo "[12/18] Strict Layer-1 / Layer-2 HAL decoupling boundary"
+echo "[12/20] Strict Layer-1 / Layer-2 HAL decoupling boundary"
 HAL_BOUNDARY_BAD=0
 MANIFESTS_SCANNED=0
 while IFS= read -r manifest; do
@@ -979,7 +979,7 @@ while IFS= read -r manifest; do
   fi
 done < <(find "${SRC_SCAN_DIRS[@]}" -maxdepth 4 -name "Cargo.toml" | sort)
 if [[ ${MANIFESTS_SCANNED} -eq 0 ]]; then
-  fail "Fail-closed: 0 crate manifests scanned in [12/18]"
+  fail "Fail-closed: 0 crate manifests scanned in [12/20]"
 elif [[ ${HAL_BOUNDARY_BAD} -eq 0 ]]; then
   pass "All ${MANIFESTS_SCANNED} decoupled crate manifest(s) stay cleanly isolated from board-specific HAL crates"
 fi
@@ -987,7 +987,7 @@ fi
 # ---------------------------------------------------------------------------
 # 13. FMVSS 111 Reverse Interlock & Zero-Copy VPU/Camera ABI Locks
 # ---------------------------------------------------------------------------
-echo "[13/18] FMVSS 111 Reverse interlock & zero-copy VPU/Cam ABI locks"
+echo "[13/20] FMVSS 111 Reverse interlock & zero-copy VPU/Cam ABI locks"
 CAM_C="${ROOT_DIR}/bsp/daemons/mzd-cam/mzd_cam.c"
 VPU_CPP="${ROOT_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp"
 if [[ -f "${CAM_C}" ]]; then
@@ -1018,12 +1018,17 @@ fi
 # ---------------------------------------------------------------------------
 # 14. Target BusyBox / POSIX `sh -n` & GNU-Flag Lint
 # ---------------------------------------------------------------------------
-echo "[14/18] Target BusyBox POSIX sh -n & GNU-flag lint"
+echo "[14/20] Target BusyBox POSIX sh -n & GNU-flag lint"
 TARGET_SH_FILES=()
 if [[ -d "${BSP_BOARD_DIR}/init" ]]; then
   while IFS= read -r f; do
     [[ -n "${f}" ]] && TARGET_SH_FILES+=("${f}")
   done < <(find "${BSP_BOARD_DIR}/init" -maxdepth 1 -type f | sort)
+fi
+if [[ -d "${BSP_BOARD_DIR}/layers" ]]; then
+  while IFS= read -r f; do
+    [[ -n "${f}" ]] && TARGET_SH_FILES+=("${f}")
+  done < <(find "${BSP_BOARD_DIR}/layers" -type f -name '*.sh' | sort)
 fi
 if [[ -d "${ROOT_DIR}/boot/usb-bootstrapper" ]]; then
   while IFS= read -r f; do
@@ -1031,7 +1036,7 @@ if [[ -d "${ROOT_DIR}/boot/usb-bootstrapper" ]]; then
   done < <(find "${ROOT_DIR}/boot/usb-bootstrapper" -maxdepth 1 -type f -name '*.sh' | sort)
 fi
 if [[ ${#TARGET_SH_FILES[@]} -eq 0 ]]; then
-  fail "Fail-closed: 0 target POSIX scripts found in [14/18]"
+  fail "Fail-closed: 0 target POSIX scripts found in [14/20]"
 else
   SH_LINT_ISSUES=0
   SH_PARSER_LABEL="sh"
@@ -1096,7 +1101,7 @@ fi
 # ---------------------------------------------------------------------------
 # 15. GL_* / GREENLIGHT_* / MZD_* Producer<->Consumer Env Cross-Check
 # ---------------------------------------------------------------------------
-echo "[15/18] GL_* / GREENLIGHT_* / MZD_* producer<->consumer env cross-check"
+echo "[15/20] GL_* / GREENLIGHT_* / MZD_* producer<->consumer env cross-check"
 INIT_DIR="${BSP_BOARD_DIR}/init"
 if [[ ! -d "${INIT_DIR}" ]]; then
   pass "No bsp/mazda-gen1/init directory present (skipped)"
@@ -1106,7 +1111,7 @@ else
     [[ -n "${isf}" ]] && INIT_SCRIPTS+=("${isf}")
   done < <(find "${INIT_DIR}" -maxdepth 1 -type f | sort)
   if [[ ${#INIT_SCRIPTS[@]} -eq 0 ]]; then
-    fail "Fail-closed: bsp/mazda-gen1/init exists with 0 scripts in [15/18]"
+    fail "Fail-closed: bsp/mazda-gen1/init exists with 0 scripts in [15/20]"
   else
     ENV_ISSUES=0
     ENV_EXPORTS_CHECKED=0
@@ -1169,7 +1174,7 @@ fi
 # ---------------------------------------------------------------------------
 # 16. No Double-Compressed zImage + Initramfs & Split-TOOB Initrd Validation
 # ---------------------------------------------------------------------------
-echo "[16/18] No double-compressed zImage + initramfs check"
+echo "[16/20] No double-compressed zImage + initramfs check"
 DBL_COMP_ISSUES=0
 if [[ -f "${KFRAG}" ]]; then
   BAD_INITRAMFS_COMP="$(grep -En '^CONFIG_INITRAMFS_COMPRESSION_(GZIP|BZIP2|LZMA|XZ|LZO|LZ4|ZSTD)=y' "${KFRAG}" || true)"
@@ -1382,13 +1387,13 @@ fi
 # ---------------------------------------------------------------------------
 # 17. Unreaped Command::spawn() Guard Across Production Rust Crates
 # ---------------------------------------------------------------------------
-echo "[17/18] Unreaped Command::spawn() guard across production Rust crates"
+echo "[17/20] Unreaped Command::spawn() guard across production Rust crates"
 SPAWN_ISSUES=0
 SPAWN_FILES_CHECKED=0
 RS_PROD_LIST="$(find "${SRC_SCAN_DIRS[@]}" -type f -name "*.rs" \
   ! -path "*/tests/*" ! -name "tests.rs" ! -name "*_tests.rs" | sort)"
 if [[ -z "${RS_PROD_LIST}" ]]; then
-  fail "Fail-closed: 0 production .rs files found in [17/18]"
+  fail "Fail-closed: 0 production .rs files found in [17/20]"
 else
   while IFS= read -r rsf; do
     [[ -z "${rsf}" ]] && continue
@@ -1454,7 +1459,7 @@ fi
 # ---------------------------------------------------------------------------
 # 18. Clean-Room C/C++ Daemon Static Audit (Zero system()/popen() Shell Injection)
 # ---------------------------------------------------------------------------
-echo "[18/18] Clean-room C/C++ daemon static audit (zero system()/popen())"
+echo "[18/20] Clean-room C/C++ daemon static audit (zero system()/popen())"
 DAEMON_C_ISSUES=0
 DAEMON_C_COUNT=0
 if [[ -d "${ROOT_DIR}/bsp/daemons" ]]; then
@@ -1487,6 +1492,172 @@ if [[ -d "${ROOT_DIR}/bsp/daemons" ]]; then
 else
   pass "No bsp/daemons directory present (skipped)"
 fi
+
+# ---------------------------------------------------------------------------
+# 19. Production Rust `Instant::now() -` Cold-Boot Underflow Panic Ban
+# ---------------------------------------------------------------------------
+echo "[19/20] Production Rust Instant::now() - subtraction panic ban"
+INSTANT_SUB_ISSUES=0
+INSTANT_FILES_SCANNED=0
+if [[ -z "${RS_PROD_LIST}" ]]; then
+  fail "Fail-closed: 0 production .rs files found in [19/20]"
+else
+  while IFS= read -r rsf; do
+    [[ -z "${rsf}" ]] && continue
+    INSTANT_FILES_SCANNED=$((INSTANT_FILES_SCANNED + 1))
+    rel="${rsf#"${ROOT_DIR}/"}"
+    INST_HITS="$(awk '
+      BEGIN { in_bc = 0; test_attr_pending = 0; test_paren_depth = 0; in_test_block = 0; test_brace_depth = 0; prev_ended_now = 0 }
+      {
+        line = $0; out = ""
+        while (length(line) > 0) {
+          if (in_bc) { idx = index(line, "*/"); if (idx == 0) line = ""; else { line = substr(line, idx + 2); in_bc = 0 } }
+          else {
+            idx_lc = index(line, "//"); idx_bc = index(line, "/*")
+            if (idx_lc > 0 && (idx_bc == 0 || idx_lc < idx_bc)) { out = out substr(line, 1, idx_lc - 1); line = "" }
+            else if (idx_bc > 0) { out = out substr(line, 1, idx_bc - 1); line = substr(line, idx_bc + 2); in_bc = 1 }
+            else { out = out line; line = "" }
+          }
+        }
+        if (!in_test_block && match(out, /^[[:space:]]*#\[cfg\(test\)\]/)) { test_attr_pending = 1; test_paren_depth = 0; out = substr(out, RSTART + RLENGTH) }
+        if (test_attr_pending || in_test_block) {
+          n = length(out); in_q = 0
+          for (i = 1; i <= n; i++) {
+            ch = substr(out, i, 1)
+            if (in_q) { if (ch == "\\" && i < n) { i++; continue }; if (ch == "\"") in_q = 0; continue }
+            if (ch == "\"") { in_q = 1; continue }
+            if (test_attr_pending) {
+              if (ch == "(" || ch == "[" || ch == "<") test_paren_depth++
+              else if ((ch == ")" || ch == "]" || ch == ">") && test_paren_depth > 0) test_paren_depth--
+              else if (ch == "{") { test_attr_pending = 0; test_paren_depth = 0; in_test_block = 1; test_brace_depth = 1 }
+              else if (ch == ";" || (ch == "," && test_paren_depth == 0)) { test_attr_pending = 0; test_paren_depth = 0 }
+            } else if (in_test_block) {
+              if (ch == "{") test_brace_depth++
+              else if (ch == "}") { test_brace_depth--; if (test_brace_depth <= 0) { in_test_block = 0; test_brace_depth = 0 } }
+            }
+          }
+          prev_ended_now = 0
+          next
+        }
+        # Strip double-quoted string literals so doc/error messages never false-positive
+        clean = ""; n = length(out); in_q = 0
+        for (i = 1; i <= n; i++) {
+          ch = substr(out, i, 1)
+          if (in_q) { if (ch == "\\" && i < n) { i++; continue }; if (ch == "\"") in_q = 0; continue }
+          if (ch == "\"") { in_q = 1; clean = clean " "; continue }
+          clean = clean ch
+        }
+        trimmed = clean; gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
+        if (clean ~ /Instant::now[[:space:]]*\([[:space:]]*\)[[:space:]]*-[^>]/ || clean ~ /Instant::now[[:space:]]*\([[:space:]]*\)[[:space:]]*-[[:space:]]*$/) {
+          printf "%d:%s\n", NR, trimmed
+        } else if (prev_ended_now && trimmed ~ /^-[^>]/) {
+          printf "%d:%s\n", NR, trimmed
+        }
+        if (trimmed != "") {
+          prev_ended_now = (trimmed ~ /Instant::now[[:space:]]*\([[:space:]]*\)$/) ? 1 : 0
+        }
+      }
+    ' "${rsf}")"
+    if [[ -n "${INST_HITS}" ]]; then
+      while IFS= read -r hit; do
+        [[ -z "${hit}" ]] && continue
+        fail "Forbidden panicking Instant::now() - subtraction in ${rel}:${hit%%:*} (use Option<Instant> or checked_sub)"
+        INSTANT_SUB_ISSUES=$((INSTANT_SUB_ISSUES + 1))
+      done <<< "${INST_HITS}"
+    fi
+  done <<< "${RS_PROD_LIST}"
+  [[ ${INSTANT_SUB_ISSUES} -eq 0 ]] && pass "Zero panicking Instant::now() - subtractions across ${INSTANT_FILES_SCANNED} production Rust file(s)"
+fi
+
+# ---------------------------------------------------------------------------
+# 20. ARMv7 Layer-1 Zero-serde / Zero-serde_json Dependency Guard
+# ---------------------------------------------------------------------------
+echo "[20/20] ARMv7 Layer-1 zero-serde / zero-serde_json dependency guard"
+L1_SERDE_ISSUES=0
+L1_MANIFESTS=(
+  "sdk/crates/mzd-protocol/Cargo.toml"
+  "mzdd/crates/mzdd-core/Cargo.toml"
+  "mzdd/crates/mzd-hal-mazda-gen1/Cargo.toml"
+  "mzdd/crates/mzdd/Cargo.toml"
+  "mzdd/crates/mzdd-sim/Cargo.toml"
+  "sdk/crates/mzdctl/Cargo.toml"
+)
+for rel_m in "${L1_MANIFESTS[@]}"; do
+  mpath="${ROOT_DIR}/${rel_m}"
+  if [[ ! -f "${mpath}" ]]; then
+    fail "Missing expected Layer-1 manifest in [20/20]: ${rel_m}"
+    L1_SERDE_ISSUES=$((L1_SERDE_ISSUES + 1))
+    continue
+  fi
+  DIRECT_SERDE="$(awk '
+    BEGIN { in_dev = 0 }
+    {
+      line = $0; sub(/#.*/, "", line)
+      if (line ~ /^[[:space:]]*\[/) in_dev = (line ~ /dev-dependencies/)
+      if (!in_dev && line ~ /(^|[^A-Za-z0-9_-])serde(_json|_core|_derive)?([[:space:]]*=|[[:space:]]|$)/) {
+        printf "%d:%s\n", NR, line
+      }
+    }
+  ' "${mpath}")"
+  if [[ -n "${DIRECT_SERDE}" ]]; then
+    fail "Layer-1 manifest ${rel_m} directly pulls serde/serde_json: ${DIRECT_SERDE}"
+    L1_SERDE_ISSUES=$((L1_SERDE_ISSUES + 1))
+  fi
+done
+if [[ ! -f "${ROOT_DIR}/Cargo.lock" ]]; then
+  fail "Missing workspace Cargo.lock for transitive Layer-1 zero-serde audit in [20/20]"
+  L1_SERDE_ISSUES=$((L1_SERDE_ISSUES + 1))
+elif ! command -v python3 >/dev/null 2>&1; then
+  fail "python3 is required for transitive Layer-1 zero-serde audit in [20/20]"
+  L1_SERDE_ISSUES=$((L1_SERDE_ISSUES + 1))
+else
+  SERDE_LOCK_OUT="" ; SERDE_LOCK_RC=0
+  SERDE_LOCK_OUT="$(python3 -B - "${ROOT_DIR}/Cargo.lock" << 'SERDE_PYEOF'
+import re, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+pkgs = {}
+for block in text.split("[[package]]")[1:]:
+    m_name = re.search(r'^name = "([^"]+)"', block, re.M)
+    if not m_name:
+        continue
+    name = m_name.group(1)
+    deps = []
+    m_deps = re.search(r'^dependencies = \[(.*?)\]', block, re.M | re.S)
+    if m_deps:
+        for d in re.findall(r'"([^"]+)"', m_deps.group(1)):
+            deps.append(d.split()[0])
+    pkgs.setdefault(name, set()).update(deps)
+l1_crates = ("mzd-protocol", "mzdd-core", "mzd-hal-mazda-gen1", "mzdd", "mzdd-sim", "mzdctl")
+banned = {"serde", "serde_json", "serde_core", "serde_derive"}
+bad_hits = []
+for root in l1_crates:
+    if root not in pkgs:
+        bad_hits.append(f"{root}:missing_from_cargo_lock")
+        continue
+    seen = set()
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for nxt in pkgs.get(cur, ()):
+            stack.append(nxt)
+    found = sorted(seen & banned)
+    if found:
+        bad_hits.append(f"{root}:{','.join(found)}")
+if bad_hits:
+    print("BAD:" + " ".join(bad_hits))
+    sys.exit(1)
+print(f"OK:{len(l1_crates)}")
+SERDE_PYEOF
+  )" || SERDE_LOCK_RC=$?
+  if [[ ${SERDE_LOCK_RC} -ne 0 ]]; then
+    fail "Layer-1 transitive Cargo.lock dependency closure pulls serde/serde_json: ${SERDE_LOCK_OUT}"
+    L1_SERDE_ISSUES=$((L1_SERDE_ISSUES + 1))
+  fi
+fi
+[[ ${L1_SERDE_ISSUES} -eq 0 ]] && pass "All 6 Layer-1 crates (mzd-protocol, mzdd-core, mzd-hal-mazda-gen1, mzdd, mzdd-sim, mzdctl) have zero direct or transitive serde/serde_json deps"
 
 echo "-------------------------------------------------------------------"
 if [[ "${FAILURES}" -gt 0 ]]; then

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * greenlight-v4l2-cam — ADV7182 -> IPU2 CSI1 -> [IPU2 VDIC 60p ->] IC_PRP -> IC_PRPVF -> Zero-Copy RG16 DMABUF
- * (/run/greenlight/camera.sock) with seamless 2-slot RGB565 SHM fallback (/dev/shm/greenlight-camera.bgra)
+ * mzd-cam — ADV7182 -> IPU2 CSI1 -> [IPU2 VDIC 60p ->] IC_PRP -> IC_PRPVF -> Zero-Copy RG16 DMABUF
+ * (/run/mzd/camera.sock L1 server) with seamless 2-slot RGB565 SHM fallback (/run/mzd/camera.shm)
  *
  * Zero-copy hardware pipeline (verified on live Mazda i.MX6Q + Mesa Etnaviv GC2000):
  *   - Inspects ipu2_ic_prpvf:0 active sink pad via VIDIOC_SUBDEV_G_FMT (NEVER modifies pad 0 sink,
@@ -53,6 +53,9 @@
  *
  * Copyright (C) 2026 Greenlight OS Contributors
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -102,7 +105,7 @@ _Static_assert(CAM_V4L2_CID_DEINTERLACING_MODE == V4L2_CID_DEINTERLACING_MODE, "
 #define MEDIA_BUS_FMT_AYUV8_1X32 0x2017u
 #endif
 
-#define SHM_PATH "/dev/shm/greenlight-camera.bgra"
+#define SHM_PATH "/run/mzd/camera.shm"
 #define DEFAULT_DEV "/dev/video6"
 #define V4L2_SYSFS_CLASS_DIR "/sys/class/video4linux"
 #define ADV7182_I2C_DEV "/dev/i2c-1"
@@ -558,8 +561,143 @@ static void cam_ipc_reset_for_stream_restart(
     (void)cam_dmabuf_ring_prepare_restart(ring, had_ipc, last_ipc_try_ms);
 }
 
-static int cam_ipc_try_connect_and_register(
-    const char *sock_path,
+static void cam_ensure_parent_dir(const char *path, mode_t mode) {
+    if (path == NULL) {
+        return;
+    }
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL || slash == path) {
+        return;
+    }
+    size_t dir_len = (size_t)(slash - path);
+    if (dir_len >= 256u) {
+        return;
+    }
+    char dir[256];
+    memcpy(dir, path, dir_len);
+    dir[dir_len] = '\0';
+    (void)mkdir(dir, mode);
+}
+
+static int cam_safe_unlink_socket(const char *sock_path) {
+    if (sock_path == NULL || sock_path[0] == '\0') {
+        return -1;
+    }
+    struct stat st;
+    if (lstat(sock_path, &st) != 0) {
+        return (errno == ENOENT) ? 0 : -1;
+    }
+    if (!S_ISSOCK(st.st_mode)) {
+        cam_log("V4L2_CAM_ERR: refusing to unlink non-socket path %s\n", sock_path);
+        return -1;
+    }
+    return unlink(sock_path);
+}
+
+static int cam_ipc_probe_existing_server(const char *sock_path) {
+    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (s < 0) {
+        return 0;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        close(s);
+        return 0;
+    }
+    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1u);
+    int alive = (connect(s, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
+    close(s);
+    return alive;
+}
+
+static int cam_ipc_bind_listener(const char *sock_path) {
+    if (sock_path == NULL || sock_path[0] == '\0') {
+        return -1;
+    }
+    struct sockaddr_un addr;
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        cam_log("V4L2_CAM_ERR: camera socket path too long: %s\n", sock_path);
+        return -1;
+    }
+    cam_ensure_parent_dir(sock_path, 0750);
+
+    struct stat st;
+    if (lstat(sock_path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            cam_log("V4L2_CAM_ERR: camera socket path exists and is not a socket: %s\n", sock_path);
+            return -1;
+        }
+        if (cam_ipc_probe_existing_server(sock_path)) {
+            cam_log("V4L2_CAM_ERR: camera socket already served by active instance: %s\n", sock_path);
+            return -1;
+        }
+        if (unlink(sock_path) != 0) {
+            cam_log("V4L2_CAM_ERR: unlink stale camera socket %s failed: %s\n",
+                    sock_path, strerror(errno));
+            return -1;
+        }
+    } else if (errno != ENOENT) {
+        cam_log("V4L2_CAM_ERR: lstat camera socket %s failed: %s\n", sock_path, strerror(errno));
+        return -1;
+    }
+
+    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (s < 0) {
+        cam_log("V4L2_CAM_ERR: socket(AF_UNIX, SOCK_SEQPACKET) failed: %s\n", strerror(errno));
+        return -1;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1u);
+    if (bind(s, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        cam_log("V4L2_CAM_ERR: bind(%s) failed: %s\n", sock_path, strerror(errno));
+        close(s);
+        return -1;
+    }
+    (void)chmod(sock_path, 0660);
+    if (listen(s, 4) != 0) {
+        cam_log("V4L2_CAM_ERR: listen(%s) failed: %s\n", sock_path, strerror(errno));
+        close(s);
+        (void)cam_safe_unlink_socket(sock_path);
+        return -1;
+    }
+    cam_log("V4L2_CAM_DMABUF_IPC: listening sock=%s mode=0660 single_consumer=1\n", sock_path);
+    return s;
+}
+
+static int cam_ipc_peer_is_dead(int fd) {
+    if (fd < 0) {
+        return 1;
+    }
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    pfd.revents = 0;
+    int pr;
+    do {
+        pr = poll(&pfd, 1, 0);
+    } while (pr < 0 && errno == EINTR);
+    if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        return 1;
+    }
+    uint8_t probe = 0u;
+    ssize_t r;
+    do {
+        r = recv(fd, &probe, sizeof(probe), MSG_PEEK | MSG_DONTWAIT);
+    } while (r < 0 && errno == EINTR);
+    if (r == 0) {
+        return 1;
+    }
+    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        return 1;
+    }
+    return 0;
+}
+
+static int cam_ipc_send_register_v2(
+    int client_fd,
     const int *dmabuf_fds,
     uint32_t nbufs,
     uint32_t width,
@@ -567,23 +705,7 @@ static int cam_ipc_try_connect_and_register(
     uint32_t stride,
     uint32_t buf_size)
 {
-    if (sock_path == NULL || nbufs == 0u || nbufs > CAM_DMABUF_MAX_BUFS) {
-        return -1;
-    }
-    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (s < 0) {
-        return -1;
-    }
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
-        close(s);
-        return -1;
-    }
-    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1u);
-    if (connect(s, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(s);
+    if (client_fd < 0 || nbufs == 0u || nbufs > CAM_DMABUF_MAX_BUFS) {
         return -1;
     }
 
@@ -615,25 +737,30 @@ static int cam_ipc_try_connect_and_register(
 
     ssize_t sent;
     do {
-        sent = sendmsg(s, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+        sent = sendmsg(client_fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
     } while (sent < 0 && errno == EINTR);
     if (sent != (ssize_t)sizeof(reg)) {
         cam_log("V4L2_CAM_WARN: REGISTER_BUFFERS_V2 sendmsg failed (%s)\n", strerror(errno));
-        close(s);
         return -1;
     }
-
-    cam_log("V4L2_CAM_DMABUF_IPC: connected sock=%s bufs=%u %ux%u stride=%u fourcc=RG16\n",
-            sock_path, nbufs, width, height, stride);
-    return s;
+    return 0;
 }
 
-/* Drain all pending non-blocking RELEASE(idx) packets from greenlightd and re-QBUF valid indices.
- * Returns 0 on normal drain, -1 on socket disconnect (already reclaimed), -2 on fatal QBUF error. */
+/* Drain all pending non-blocking RELEASE(idx) packets from the connected consumer and re-QBUF
+ * valid indices. Uses recvmsg(..., MSG_DONTWAIT | MSG_CMSG_CLOEXEC) so unexpected ancillary FDs
+ * can never leak across exec. Returns 0 on normal drain, -1 on disconnect (already reclaimed),
+ * -2 on fatal QBUF error. */
 static int cam_ipc_drain_releases(int *ipc_fd, int v4l2_fd, CamDmabufRingState *ring) {
     while (*ipc_fd >= 0) {
         CamReleaseMsg rel;
-        ssize_t r = recv(*ipc_fd, &rel, sizeof(rel), MSG_DONTWAIT);
+        struct iovec iov;
+        iov.iov_base = &rel;
+        iov.iov_len = sizeof(rel);
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        ssize_t r = recvmsg(*ipc_fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
         if (r < 0) {
             if (errno == EINTR) {
                 continue;
@@ -659,6 +786,67 @@ static int cam_ipc_drain_releases(int *ipc_fd, int v4l2_fd, CamDmabufRingState *
         }
     }
     return 0;
+}
+
+/* Accept pending connections on the L1 camera.sock server with fail-closed single-consumer
+ * enforcement: reject concurrent newcomers while the active consumer FD is alive; immediately
+ * evict & QBUF-reclaim if the prior consumer is dead, then push REGISTER_BUFFERS_V2 (<1 ms).
+ * Returns 0 on normal completion, -2 on fatal QBUF error. */
+static int cam_ipc_accept_pending(
+    int listen_fd,
+    int *ipc_fd,
+    int v4l2_fd,
+    CamDmabufRingState *ring,
+    const char *sock_path,
+    const int *dmabuf_fds,
+    uint32_t nbufs,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    uint32_t buf_size)
+{
+    if (listen_fd < 0) {
+        return 0;
+    }
+    for (;;) {
+        int cfd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return 0;
+            }
+            cam_log("V4L2_CAM_WARN: accept4(%s) failed: %s\n", sock_path, strerror(errno));
+            return 0;
+        }
+
+        if (*ipc_fd >= 0) {
+            int drain_rc = cam_ipc_drain_releases(ipc_fd, v4l2_fd, ring);
+            if (drain_rc == -2) {
+                close(cfd);
+                return -2;
+            }
+            if (*ipc_fd >= 0 && cam_ipc_peer_is_dead(*ipc_fd)) {
+                cam_ipc_disconnect(ipc_fd, v4l2_fd, ring, "peer_dead_on_accept");
+            }
+        }
+
+        if (*ipc_fd >= 0) {
+            /* Fail-closed single active consumer: never kick a live Guest mid-Reverse! */
+            close(cfd);
+            cam_log("V4L2_CAM_DMABUF_IPC: reject_busy sock=%s (active consumer alive)\n", sock_path);
+            continue;
+        }
+
+        if (cam_ipc_send_register_v2(cfd, dmabuf_fds, nbufs, width, height, stride, buf_size) == 0) {
+            *ipc_fd = cfd;
+            cam_log("V4L2_CAM_DMABUF_IPC: accepted sock=%s bufs=%u %ux%u stride=%u fourcc=RG16\n",
+                    sock_path, nbufs, width, height, stride);
+        } else {
+            close(cfd);
+        }
+    }
 }
 
 /* Send zero-copy PRESENT(buf_idx, seq, fps_x10, 0x200 | sig_state).
@@ -777,8 +965,11 @@ int main(int argc, char **argv) {
     CamPipelineConfig pipe_cfg = cam_pipeline_config_for_mode(pipe_mode);
     const char *vdic_fallback_reason = NULL;
 
+    const char *shm_env = getenv("MZD_CAM_SHM");
+    const char *shm_path = (shm_env != NULL && shm_env[0] != '\0') ? shm_env : SHM_PATH;
+
     cam_log("V4L2_CAM_START: dev=%s sock=%s shm=%s deint=%s bufs=%u target_fps_x10=%u fmt=rg16_dmabuf_or_rgb565_shm stride=%u\n",
-            dev, cam_sock_path, SHM_PATH, pipe_cfg.mode_name, pipe_cfg.num_mmap_bufs,
+            dev, cam_sock_path, shm_path, pipe_cfg.mode_name, pipe_cfg.num_mmap_bufs,
             pipe_cfg.nominal_fps_x10, CAM_SHM_SLOT_STRIDE);
     cam_log("V4L2_CAM_PIPE: deint=%s prpvf_sink=%s sink_ok=%d sink_field=%u no_vdic=%d\n",
             pipe_cfg.mode_name,
@@ -789,21 +980,23 @@ int main(int argc, char **argv) {
         assert_vdic_high_motion();
     }
 
-    int shm_fd = open(SHM_PATH, O_RDWR | O_CREAT, 0660);
+    cam_ensure_parent_dir(shm_path, 0750);
+    int shm_fd = open(shm_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0640);
     if (shm_fd < 0) {
-        cam_log("V4L2_CAM_ERR: open %s failed: %s\n", SHM_PATH, strerror(errno));
+        cam_log("V4L2_CAM_ERR: open %s failed: %s\n", shm_path, strerror(errno));
         return 1;
     }
+    (void)fchmod(shm_fd, 0640);
     struct stat shm_st;
     if (fstat(shm_fd, &shm_st) != 0) {
-        cam_log("V4L2_CAM_ERR: fstat %s failed: %s\n", SHM_PATH, strerror(errno));
+        cam_log("V4L2_CAM_ERR: fstat %s failed: %s\n", shm_path, strerror(errno));
         close(shm_fd);
         return 1;
     }
     /* Grow SHM if smaller than 2-slot RGB565 size; never shrink an already-mapped file (avoids SIGBUS). */
     if (shm_st.st_size < (off_t)CAM_SHM_TOTAL_BYTES) {
         if (ftruncate(shm_fd, (off_t)CAM_SHM_TOTAL_BYTES) != 0) {
-            cam_log("V4L2_CAM_ERR: ftruncate %s failed: %s\n", SHM_PATH, strerror(errno));
+            cam_log("V4L2_CAM_ERR: ftruncate %s failed: %s\n", shm_path, strerror(errno));
             close(shm_fd);
             return 1;
         }
@@ -1090,6 +1283,7 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < CAM_DMABUF_MAX_BUFS; i++) {
         dmabuf_fds[i] = -1;
     }
+    int ipc_listen_fd = -1;
     int ipc_fd = -1;
     int dmabuf_ready = 0;
     enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1192,10 +1386,7 @@ int main(int argc, char **argv) {
     cam_dmabuf_ring_init(&dmabuf_ring, nbufs);
     uint64_t last_ipc_try_ms = 0u;
     if (dmabuf_ready) {
-        last_ipc_try_ms = mono_ms();
-        ipc_fd = cam_ipc_try_connect_and_register(
-            cam_sock_path, dmabuf_fds, nbufs,
-            (uint32_t)src_w, (uint32_t)src_h, (uint32_t)bpl, (uint32_t)blens[0]);
+        ipc_listen_fd = cam_ipc_bind_listener(cam_sock_path);
     }
 
     uint32_t seq = 0u;
@@ -1215,28 +1406,36 @@ int main(int argc, char **argv) {
     uint32_t last_published_sig = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
 
     while (!g_stop) {
-        /* Non-blocking 250 ms reconnect to greenlightd /run/greenlight/camera.sock (immediate when reset to 0) */
-        if (dmabuf_ready && ipc_fd < 0) {
+        /* Bind listener lazily if initial bind failed transiently (e.g. /run/mzd race) */
+        if (dmabuf_ready && ipc_listen_fd < 0) {
             uint64_t now_try = mono_ms();
             if (cam_ipc_should_retry_connect(now_try, last_ipc_try_ms, CAM_IPC_RECONNECT_INTERVAL_MS)) {
                 last_ipc_try_ms = now_try;
-                ipc_fd = cam_ipc_try_connect_and_register(
-                    cam_sock_path, dmabuf_fds, nbufs,
-                    (uint32_t)src_w, (uint32_t)src_h, (uint32_t)bpl, (uint32_t)blens[0]);
+                ipc_listen_fd = cam_ipc_bind_listener(cam_sock_path);
             }
         }
 
         volatile uint32_t *demand_ptr = &hdr->reserved[0];
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         pfds[0].fd = fd;
         pfds[0].events = POLLIN | (fim_enabled ? POLLPRI : 0);
         pfds[0].revents = 0;
         nfds_t nfds = 1;
+        int listen_idx = -1;
+        int ipc_idx = -1;
+        if (ipc_listen_fd >= 0) {
+            listen_idx = (int)nfds;
+            pfds[nfds].fd = ipc_listen_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
         if (ipc_fd >= 0) {
-            pfds[1].fd = ipc_fd;
-            pfds[1].events = POLLIN;
-            pfds[1].revents = 0;
-            nfds = 2;
+            ipc_idx = (int)nfds;
+            pfds[nfds].fd = ipc_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
         }
 
         int pr = poll(pfds, nfds, 200);
@@ -1248,9 +1447,20 @@ int main(int argc, char **argv) {
             break;
         }
 
-        /* Always drain greenlightd RELEASE(idx) -> VIDIOC_QBUF BEFORE DQBUF so IDMAC never starves */
-        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+        /* Always drain consumer RELEASE(idx) -> VIDIOC_QBUF BEFORE accept/DQBUF so IDMAC never starves
+         * and dead consumer POLLHUP immediately frees the single-consumer slot for instant reconnect! */
+        if (ipc_idx >= 0 && (pfds[ipc_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             if (cam_ipc_drain_releases(&ipc_fd, fd, &dmabuf_ring) == -2) {
+                break;
+            }
+        }
+
+        /* Accept new Guest connections immediately (<1 ms) and push REGISTER_BUFFERS_V2 */
+        if (listen_idx >= 0 && (pfds[listen_idx].revents & POLLIN)) {
+            if (cam_ipc_accept_pending(
+                    ipc_listen_fd, &ipc_fd, fd, &dmabuf_ring, cam_sock_path,
+                    dmabuf_fds, nbufs, (uint32_t)src_w, (uint32_t)src_h,
+                    (uint32_t)bpl, (uint32_t)blens[0]) == -2) {
                 break;
             }
         }
@@ -1583,6 +1793,12 @@ cleanup:
     }
     if (ipc_fd >= 0) {
         close(ipc_fd);
+        ipc_fd = -1;
+    }
+    if (ipc_listen_fd >= 0) {
+        close(ipc_listen_fd);
+        ipc_listen_fd = -1;
+        (void)cam_safe_unlink_socket(cam_sock_path);
     }
     for (unsigned i = 0; i < nbufs; i++) {
         if (dmabuf_fds[i] >= 0) {

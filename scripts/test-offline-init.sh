@@ -109,15 +109,16 @@ else
     pass "#41: /init invokes greenlight-recorder directly without BusyBox nice"
 fi
 
-if grep -Fq 'GL_HOMEKIT=/var/lib/greenlight/carplay/homekit.bin' "${INIT_DIR}/init" \
-    && grep -Fq 'GL_BT_CACHE=/var/lib/greenlight/carplay/bt-last.txt' "${INIT_DIR}/init" \
-    && grep -Fq 'GL_BSSID=' "${INIT_DIR}/init" \
-    && grep -Fq 'GL_CHANNEL="$cp_channel"' "${INIT_DIR}/init" \
-    && grep -Fq 'export GL_OEM_RETURN_TAKE_SCREEN=0' "${INIT_DIR}/init" \
-    && grep -Fq 'vault-unpack --phys 0x37ff2000 --scrub' "${INIT_DIR}/init"; then
-    pass "#41 / Drive #7 / Drive #9: /init exports GL_HOMEKIT/GL_BT_CACHE/GL_BSSID/dynamic GL_CHANNEL/GL_OEM_RETURN_TAKE_SCREEN=0 and unpacks 0x37ff2000 vault"
+CPRXD_HOOK="${REPO_DIR}/bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh"
+if grep -Fq 'launch_mzd_services' "${INIT_DIR}/init" \
+    && grep -Fq 'vault-unpack --phys 0x37ff2000 --scrub' "${INIT_DIR}/init" \
+    && [ -f "$CPRXD_HOOK" ] \
+    && grep -Fq 'export CPRX_RUN_DIR=/run/cprxd' "$CPRXD_HOOK" \
+    && grep -Fq -- '--vpu-sock /run/mzd/vpu-stream.sock' "$CPRXD_HOOK" \
+    && grep -Fq -- '--bt-coex-path=none' "$CPRXD_HOOK"; then
+    pass "Fork B: /init delegates sidecars to /etc/mzd/services.d/*.sh, unpacks 0x37ff2000 vault, and cprxd layer uses /run/cprxd + --bt-coex-path=none"
 else
-    fail "#41 / Drive #7 / Drive #9: /init missing CarPlay env contract, dynamic GL_CHANNEL, GL_OEM_RETURN_TAKE_SCREEN=0, or 0x37ff2000 vault-unpack hook"
+    fail "Fork B: /init missing launch_mzd_services / vault-unpack or cprxd sidecar hook missing /run/cprxd / --bt-coex-path=none contract"
 fi
 
 if grep -Fq 'greenlight,inplace-zreladdr;' "${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts" \
@@ -842,21 +843,21 @@ if [ -f "$CAM_SRC" ] \
     && grep -Fq 'SPDX-License-Identifier: GPL-3.0-or-later' "$CAM_SRC" \
     && grep -Fq 'VIDIOC_S_FMT' "$CAM_SRC" \
     && grep -Fq '0x474C5052u' "$CAM_SHM_HDR" \
-    && grep -Fq '/dev/shm/greenlight-camera.bgra' "$CAM_SRC"; then
-    pass "Drive #2/#5: in-tree GPL-3.0 mzd_cam.c sets VIDIOC_S_FMT & publishes GLPR SHM"
+    && grep -Fq '/run/mzd/camera.shm' "$CAM_SRC" \
+    && grep -Fq 'accept4(' "$CAM_SRC"; then
+    pass "Drive #2/#5 + Fork A: in-tree GPL-3.0 mzd_cam.c binds L1 camera.sock server, sets VIDIOC_S_FMT & publishes /run/mzd/camera.shm"
 else
-    fail "Drive #2/#5: mzd_cam.c / cam_shm_rgb565.h missing required license, VIDIOC_S_FMT, or GLPR SHM contract"
+    fail "Drive #2/#5 + Fork A: mzd_cam.c / cam_shm_rgb565.h missing required license, L1 accept4 server, VIDIOC_S_FMT, or /run/mzd/camera.shm contract"
 fi
 
 if ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/init" \
     && grep -Fq 'CAMERA_INIT_PRE' "${INIT_DIR}/init" \
     && grep -Fq 'CAMERA_INIT_POST' "${INIT_DIR}/init" \
-    && grep -Fq 'GL_BT_ALIAS="Mazda Greenlight" GL_BT_MAC="$cp_bt_mac"' "${INIT_DIR}/init" \
     && grep -Fq 'EXP_BMAC=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0/address' "${INIT_DIR}/init" \
     && grep -Fq 'ensure_atomic_wifi_psk /run/greenlight/wifi-psk' "${INIT_DIR}/init" \
     && grep -Fq 'drive-diag.sh' "${INIT_DIR}/init" \
     && ! grep -Fq '/usr/bin/v4l2-ctl' "${INIT_DIR}/init"; then
-    pass "Drive #2/#5: /init uses driver-owned ADV7182 config (zero racing i2cset, read-only pre/post dump), LAA CARPLAY_IE + GL_BT_MAC/ALIAS, atomic PSK, drive-diag.sh & drops v4l2-ctl"
+    pass "Drive #2/#5: /init uses driver-owned ADV7182 config (zero racing i2cset, read-only pre/post dump), LAA BT MAC, atomic PSK, drive-diag.sh & drops v4l2-ctl"
 else
     fail "Drive #2/#5: /init still runs racing i2cset, lacks pre/post dump/BT/PSK/diag wiring, or still calls v4l2-ctl"
 fi
@@ -1571,7 +1572,7 @@ if grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
     && grep -Fq '/run/greenlight/wifi-auto-channel' "${INIT_DIR}/init" \
     && grep -Fq 'WIFI_AUTO_CHANNEL:' "${INIT_DIR}/init" \
     && grep -Fq 'WIFI_CH="6"' "${INIT_DIR}/init" \
-    && grep -Fq 'cp_channel="${GL_WIFI_CHANNEL:-6}"' "${INIT_DIR}/init" \
+    && grep -Fq 'WIFI_INIT_CH="${GL_WIFI_CHANNEL:-6}"' "${INIT_DIR}/init" \
     && grep -Fq 'if [ "$GL_WIFI_AUTO_CHANNEL" = "1" ]; then' "${INIT_DIR}/init" \
     && grep -Fq 'generate_udhcpd_conf /tmp/udhcpd.conf' "${INIT_DIR}/init" \
     && grep -Fq 'udhcpd_fast_args /bin/udhcpd' "${INIT_DIR}/init" \
@@ -2359,20 +2360,33 @@ fi
 # ---------------------------------------------------------------------------
 echo "[20/20] mzd-kit dual-mode /run/mzd init, DRM discovery, WDI/settle handoff & reproducible base bundle"
 
-# 20a: Static wiring in /init for /run/mzd 0770, /var/lib/mzd/guest 0700, mzdd T=0 launch & /run/mzd/* sockets
-if grep -Fq 'chmod 770 /run/mzd' "${INIT_DIR}/init" \
+# 20a: Static wiring in /init for /run/mzd 0750, /etc/mzd/services.d, /var/lib/mzd/guest 0700, mzdd T=0 launch & CarPlay-free base
+if grep -Fq 'chmod 750 /run/mzd' "${INIT_DIR}/init" \
+    && ! grep -Fq 'chmod 770 /run/mzd' "${INIT_DIR}/init" \
     && grep -Fq '/var/lib/mzd/guest' "${INIT_DIR}/init" \
     && grep -Fq 'boot_stage "mzdd_spawned"' "${INIT_DIR}/init" \
     && grep -Fq '[ -f /run/mzd/state.shm ] && [ -S /run/mzd/hal.sock ] && [ -S /run/mzd/input.sock ]' "${INIT_DIR}/init" \
     && grep -Fq -- '-p mzdctl --bin mzdctl' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && ! grep -Fq 'cp -f "$OVL/usr/bin/greenlight-carplay-rx"' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq '/etc/mzd/services.d/*.sh' "${INIT_DIR}/init" \
     && grep -Fq -- '--video-sock /run/mzd/video.sock --stream-sock /run/mzd/vpu-stream.sock' "${INIT_DIR}/init" \
-    && grep -Fq 'export GL_VPU_STREAM_SOCK="$MZD_VPU_STREAM_SOCK"' "${INIT_DIR}/init" \
-    && grep -Fq 'export GL_VPU_VIDEO_SOCK="$MZD_VPU_VIDEO_SOCK"' "${INIT_DIR}/init" \
-    && grep -Fq 'GL_CAM_MODE_FILE="$cam_mode_out"' "${INIT_DIR}/init" \
-    && grep -Fq -- '--camera-sock /run/mzd/camera.sock /dev/video6' "${INIT_DIR}/init"; then
-    pass "Wave B: /init creates /run/mzd (0770), /var/lib/mzd/guest (0700), early mzdd launch, GL_VPU_* & GL_CAM_MODE_FILE wiring"
+    && grep -Fq 'MZD_CAM_MODE_FILE="$cam_mode_out"' "${INIT_DIR}/init" \
+    && grep -Fq -- '--camera-sock /run/mzd/camera.sock /dev/video6' "${INIT_DIR}/init" \
+    && python3 - "${REPO_DIR}/bsp/mazda-gen1/mtd-allowlist.json" << 'MTD_CHECK_PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+assert doc["schema_version"] == 1
+b = doc["allowlisted_bootloaders"][0]
+assert b["mtd0_sha256"] == "0357368a245908440cdb509d4500bfaac4d3557a7df401ed35b0fbbe4a44304e"
+assert b["mtd2_sha256"] == "ff0bf2f3f58d23afbd4607bbd40f805a0894d47f764aea6cabddde45ffaf31fc"
+assert b["mtd3_sha256"] == "ff0bf2f3f58d23afbd4607bbd40f805a0894d47f764aea6cabddde45ffaf31fc"
+assert any(t["trim_id"] == "mazda3-bm-bn-na" and t["verified"] is True for t in doc["trims"])
+assert any(t["trim_id"] == "mx5-nd" and t["verified"] is False for t in doc["trims"])
+MTD_CHECK_PYEOF
+then
+    pass "Wave B + Fork A/B: /init locks /run/mzd (0750), runs /etc/mzd/services.d/*.sh, CarPlay-free base, L1 camera/video sockets & mtd-allowlist.json verified"
 else
-    fail "Wave B: /init missing /run/mzd 0770, /var/lib/mzd/guest, early mzdd launch, GL_VPU_* exports, or GL_CAM_MODE_FILE wiring"
+    fail "Wave B + Fork A/B: /init missing /run/mzd 0750, /etc/mzd/services.d/*.sh, CarPlay-free base, L1 sockets, or valid mtd-allowlist.json"
 fi
 
 # 20b: mzd_runtime_mode detects mzdd vs greenlight (rejects symlink /bin/mzdd)
