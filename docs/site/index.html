@@ -307,6 +307,90 @@
       line-height: 1.55;
     }
 
+    /* Overview Quickstart: AI Agent Prompt (Default) | Manual CLI */
+    .qs-head-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin: 24px 0 10px;
+    }
+    .qs-tabs {
+      display: inline-flex;
+      gap: 3px;
+      background: var(--bg-elev);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 999px;
+      padding: 3px;
+    }
+    .qs-tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 500;
+      padding: 5px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.14s, color 0.14s;
+    }
+    .qs-tab-btn:hover { color: var(--text); }
+    .qs-tab-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent-ice);
+      font-weight: 600;
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25) inset;
+    }
+    .qs-panel { display: none; }
+    .qs-panel.active { display: block; }
+    .prompt-box {
+      background: linear-gradient(180deg, rgba(56, 189, 248, 0.04), rgba(12, 16, 23, 0.96));
+      border: 1px solid rgba(125, 211, 252, 0.22);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    .prompt-box .code-head {
+      background: rgba(255, 255, 255, 0.025);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+      padding: 10px 16px;
+      font-family: var(--sans);
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .prompt-body {
+      margin: 0;
+      padding: 20px 22px;
+      font-family: var(--sans);
+      font-size: 15.5px;
+      line-height: 1.68;
+      color: #e6eef8;
+    }
+    .prompt-body code {
+      font-size: 0.88em;
+      color: var(--accent-ice);
+      background: rgba(56, 189, 248, 0.10);
+    }
+    .prompt-copy-btn {
+      background: #f1f5f9;
+      color: #090d14;
+      border: 1px solid transparent;
+      border-radius: 999px;
+      padding: 5px 14px;
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.14s, color 0.14s;
+    }
+    .prompt-copy-btn:hover { background: #ffffff; }
+    .prompt-copy-btn.copied {
+      background: var(--green-soft);
+      border-color: var(--green);
+      color: var(--green);
+    }
+
     /* 3-Repo Clean List */
     .repo-list {
       display: flex;
@@ -758,18 +842,54 @@
         </div>
       </div>
 
-      <div class="code-box">
-        <div class="code-head">
-          <span>5-minute quickstart (macOS or Linux)</span>
-          <button class="copy-btn" data-copy>Copy</button>
+      <div class="qs-head-bar">
+        <div class="qs-tabs" role="tablist" aria-label="Quickstart mode">
+          <button class="qs-tab-btn active" role="tab" aria-selected="true" data-qs-tab="qs-agent">Start with an AI Agent</button>
+          <button class="qs-tab-btn" role="tab" aria-selected="false" data-qs-tab="qs-cli">Manual CLI</button>
         </div>
-        <pre><span class="c-com"># 1. Boot a virtual Mazda on your laptop and verify your app against live interlocks</span>
+      </div>
+
+      <div id="qs-agent" class="qs-panel active">
+        <div class="prompt-box">
+          <div class="code-head">
+            <span>Paste into Claude Code, Codex, or Antigravity</span>
+            <button class="prompt-copy-btn" type="button" data-copy data-copy-text="Clone aeharding/mzd-kit and read docs/PROTOCOL_V1.md, docs/mazda-ux-invariants.md, and sdk/templates/hello-cmu/. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in mzd-vm, verify it passes mzd-check, and pack a Live-USB folder I can copy onto a FAT32 thumb drive.">Copy prompt</button>
+          </div>
+          <p class="prompt-body">
+            &ldquo;Clone <code>aeharding/mzd-kit</code> and read <code>docs/PROTOCOL_V1.md</code>, <code>docs/mazda-ux-invariants.md</code>, and <code>sdk/templates/hello-cmu/</code>. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in <code>mzd-vm</code>, verify it passes <code>mzd-check</code>, and pack a Live-USB folder I can copy onto a FAT32 thumb drive.&rdquo;
+          </p>
+        </div>
+      </div>
+
+      <div id="qs-cli" class="qs-panel">
+        <div class="code-box" style="margin-top:0;">
+          <div class="code-head">
+            <span>Manual CLI (macOS or Linux)</span>
+            <button class="copy-btn" data-copy>Copy</button>
+          </div>
+          <pre><span class="c-com"># 1. Boot a virtual Mazda on your laptop and verify your app against live interlocks</span>
 cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
   <span class="c-str">'cargo run --release --quiet --bin mzd-check -- live --test-sim-interlocks'</span>
 
 <span class="c-com"># 2. Pack your app onto a regular FAT32 USB stick (under a second, zero kernel build)</span>
 cargo run --release --bin mzd-pack -- pack \
   --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="ov-section" id="run-modes">
+      <h2>Two ways to run in your car</h2>
+      <p class="ov-lead">Start with a zero-install Live-USB stick, or install <code>mzd-boot</code> alongside Stock once you want an instant daily driver.</p>
+      <div class="benefit-grid">
+        <div class="benefit-card">
+          <h3>Live-USB (&ldquo;Live CD&rdquo;) &mdash; zero install</h3>
+          <p>Boot your OS straight from a regular FAT32 USB stick without modifying anything inside the head unit. Unplug the USB stick anytime to go right back to Stock &mdash; ideal for trying things out or rapid iteration.</p>
+        </div>
+        <div class="benefit-card">
+          <h3>Dual-Boot with <code>mzd-boot</code> &mdash; instant daily driver</h3>
+          <p>One-time zero-brick install alongside Stock (zero SPI-NOR writes, factory Stock OS untouched) for an instant ~3&nbsp;s cold boot with no USB stick required. Still supports ~12&nbsp;s Live-USB overrides for testing new builds, <code>Back + Nav</code> Stock escape, and 1-tap bit-exact uninstall anytime.</p>
+        </div>
       </div>
     </section>
 
@@ -1566,16 +1686,21 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
   document.addEventListener('DOMContentLoaded', applyHash);
   applyHash();
 
-  // Copy-to-clipboard buttons
+  // Copy-to-clipboard buttons (supports both data-copy-text and .code-box <pre>)
   document.querySelectorAll('[data-copy]').forEach(function (btn) {
+    var origLabel = btn.textContent;
     btn.addEventListener('click', function () {
-      var pre = btn.closest('.code-box').querySelector('pre');
-      var text = pre.innerText;
+      var text = btn.getAttribute('data-copy-text');
+      if (text == null) {
+        var box = btn.closest('.code-box');
+        var pre = box ? box.querySelector('pre') : null;
+        text = pre ? pre.innerText : '';
+      }
       var finish = function () {
         btn.textContent = 'Copied';
         btn.classList.add('copied');
         setTimeout(function () {
-          btn.textContent = 'Copy';
+          btn.textContent = origLabel;
           btn.classList.remove('copied');
         }, 1400);
       };
@@ -1590,6 +1715,21 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
         document.body.removeChild(ta);
         finish();
       }
+    });
+  });
+
+  // Overview quickstart toggle (Start with an AI Agent | Manual CLI)
+  document.querySelectorAll('[data-qs-tab]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var target = btn.getAttribute('data-qs-tab');
+      document.querySelectorAll('[data-qs-tab]').forEach(function (b) {
+        var isActive = (b === btn);
+        if (isActive) b.classList.add('active'); else b.classList.remove('active');
+        b.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      });
+      document.querySelectorAll('.qs-panel').forEach(function (p) {
+        if (p.id === target) p.classList.add('active'); else p.classList.remove('active');
+      });
     });
   });
 
