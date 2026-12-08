@@ -14,7 +14,11 @@
  *   4. Touching /run/mzd/healthy to settle the A/B slot and hand off early DO_WDI.
  */
 
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "mzd.h"
 
@@ -207,8 +211,8 @@ static int hal_wait_ack(int fd, uint32_t expected_id, uint16_t *status_out) {
             }
             return -1;
         }
-        if (prc == 0) {
-            return -1; /* timed out waiting for ACK */
+        if (prc == 0 || (pfd.revents & (POLLERR | POLLNVAL))) {
+            return -1; /* timed out or socket error waiting for ACK */
         }
         struct mzd_hal_hdr hdr;
         int rc = hal_recv_frame(fd, &hdr);
@@ -224,7 +228,7 @@ static int hal_wait_ack(int fd, uint32_t expected_id, uint16_t *status_out) {
 }
 
 static int touch_healthy_file(const char *path) {
-    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, 0644);
     if (fd < 0) {
         perror("open(healthy)");
         return -1;
@@ -255,10 +259,18 @@ int main(void) {
         return 1;
     }
 
-    /* 1. Map /run/mzd/state.shm RO and read the 64-byte MZDS snapshot (< 50 ns). */
-    int shm_fd = open(shm_path, O_RDONLY);
+    /* 1. Map /run/mzd/state.shm RO (O_NOFOLLOW + fstat size guard prevents SIGBUS). */
+    int shm_fd = open(shm_path, O_RDONLY | O_NOFOLLOW);
     if (shm_fd < 0) {
         fprintf(stderr, "error: open(%s): %s\n", shm_path, strerror(errno));
+        return 1;
+    }
+    struct stat st;
+    if (fstat(shm_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(struct mzd_state_shm)) {
+        fprintf(stderr, "error: %s is not a valid >= %zu-byte regular file\n",
+                shm_path, sizeof(struct mzd_state_shm));
+        close(shm_fd);
         return 1;
     }
     const struct mzd_state_shm *shm = (const struct mzd_state_shm *)mmap(
@@ -366,6 +378,10 @@ int main(void) {
         }
         if (prc == 0) {
             continue;
+        }
+        if ((pfds[0].revents & (POLLERR | POLLNVAL)) ||
+            (pfds[1].revents & (POLLERR | POLLNVAL))) {
+            break;
         }
 
         if (pfds[0].revents & (POLLIN | POLLHUP)) {

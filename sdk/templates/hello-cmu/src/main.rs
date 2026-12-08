@@ -15,6 +15,7 @@ use mzd_protocol::{
 };
 use std::fs::OpenOptions;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +46,7 @@ fn touch_healthy(run_dir: &Path) -> io::Result<()> {
         .create(true)
         .write(true)
         .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
     f.write_all(b"ready\n")?;
     f.sync_all()
@@ -608,6 +610,40 @@ mod tests {
         assert_eq!(cmds[2], HalCommand::GuestReady);
         assert_eq!(cmds[3], HalCommand::AdjustVolume { delta: -1 });
         assert_eq!(cmds[4], HalCommand::PowerdownReady);
+
+        // Regression [P1-1]: 0-byte state.shm and symlink state.shm must exit cleanly (code 1), never SIGBUS.
+        let bad_dir = temp_dir("c11-bad-shm");
+        std::fs::File::create(endpoint_path(&bad_dir, STATE_SHM_FILE)).unwrap();
+        let bad_run = Command::new(&bin_path)
+            .env("MZD_RUN_DIR", &bad_dir)
+            .output()
+            .expect("failed to execute hello_cmu_c against 0-byte state.shm");
+        assert_eq!(
+            bad_run.status.code(),
+            Some(1),
+            "0-byte state.shm must exit(1) without SIGBUS: status={:?} stderr={}",
+            bad_run.status,
+            String::from_utf8_lossy(&bad_run.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&bad_dir);
+
+        let sym_dir = temp_dir("c11-sym-shm");
+        std::os::unix::fs::symlink(
+            endpoint_path(&dir, STATE_SHM_FILE),
+            endpoint_path(&sym_dir, STATE_SHM_FILE),
+        )
+        .unwrap();
+        let sym_run = Command::new(&bin_path)
+            .env("MZD_RUN_DIR", &sym_dir)
+            .output()
+            .expect("failed to execute hello_cmu_c against symlink state.shm");
+        assert_eq!(
+            sym_run.status.code(),
+            Some(1),
+            "symlink state.shm must be rejected via O_NOFOLLOW: status={:?}",
+            sym_run.status
+        );
+        let _ = std::fs::remove_dir_all(&sym_dir);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

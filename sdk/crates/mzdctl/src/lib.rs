@@ -260,8 +260,9 @@ pub fn run_watch<W1: Write, W2: Write>(
         // Drain any already-buffered frames first before sleeping in poll().
         if let Some(hal) = hal_client.as_mut() {
             match drain_hal(hal, limit, &mut emitted, json, stdout) {
-                Ok(true) => {}
-                Ok(false) => hal_client = None,
+                Ok(DrainOutcome::Continue) => {}
+                Ok(DrainOutcome::Eof) => hal_client = None,
+                Ok(DrainOutcome::BrokenPipe) => return Ok(()),
                 Err(e) => return Err(e),
             }
         }
@@ -272,8 +273,9 @@ pub fn run_watch<W1: Write, W2: Write>(
         }
         if let Some(inp) = input_client.as_mut() {
             match drain_input(inp, limit, &mut emitted, json, stdout) {
-                Ok(true) => {}
-                Ok(false) => input_client = None,
+                Ok(DrainOutcome::Continue) => {}
+                Ok(DrainOutcome::Eof) => input_client = None,
+                Ok(DrainOutcome::BrokenPipe) => return Ok(()),
                 Err(e) => return Err(e),
             }
         }
@@ -316,10 +318,35 @@ pub fn run_watch<W1: Write, W2: Write>(
             }
             return Err(format!("poll() failed: {err}"));
         }
+        if pfds[..nfds]
+            .iter()
+            .any(|p| (p.revents & libc::POLLNVAL) != 0)
+        {
+            break;
+        }
     }
 
-    let _ = stdout.flush();
+    if let Err(e) = stdout.flush() {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            return Err(format!("stdout flush failed: {e}"));
+        }
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainOutcome {
+    Continue,
+    Eof,
+    BrokenPipe,
+}
+
+fn write_watch_line<W: Write>(stdout: &mut W, line: &str) -> Result<bool, String> {
+    match writeln!(stdout, "{line}").and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(format!("stdout write failed: {e}")),
+    }
 }
 
 fn make_pollfd(fd: RawFd) -> libc::pollfd {
@@ -330,18 +357,17 @@ fn make_pollfd(fd: RawFd) -> libc::pollfd {
     }
 }
 
-/// Returns `Ok(true)` if connection remains alive, `Ok(false)` on clean EOF.
 fn drain_hal<W: Write>(
     hal: &mut HalClient,
     limit: Option<usize>,
     emitted: &mut usize,
     json: bool,
     stdout: &mut W,
-) -> Result<bool, String> {
+) -> Result<DrainOutcome, String> {
     loop {
         if let Some(max) = limit {
             if *emitted >= max {
-                return Ok(true);
+                return Ok(DrainOutcome::Continue);
             }
         }
         match hal.try_recv() {
@@ -351,31 +377,31 @@ fn drain_hal<W: Write>(
                 } else {
                     format_hal_frame_text(&frame)
                 };
-                let _ = writeln!(stdout, "{line}");
-                let _ = stdout.flush();
+                if !write_watch_line(stdout, &line)? {
+                    return Ok(DrainOutcome::BrokenPipe);
+                }
                 *emitted += 1;
             }
-            Ok(None) => return Ok(true),
+            Ok(None) => return Ok(DrainOutcome::Continue),
             Err(ProtocolError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Ok(false);
+                return Ok(DrainOutcome::Eof);
             }
             Err(e) => return Err(format!("hal.sock decode error: {e}")),
         }
     }
 }
 
-/// Returns `Ok(true)` if connection remains alive, `Ok(false)` on clean EOF.
 fn drain_input<W: Write>(
     inp: &mut InputClient,
     limit: Option<usize>,
     emitted: &mut usize,
     json: bool,
     stdout: &mut W,
-) -> Result<bool, String> {
+) -> Result<DrainOutcome, String> {
     loop {
         if let Some(max) = limit {
             if *emitted >= max {
-                return Ok(true);
+                return Ok(DrainOutcome::Continue);
             }
         }
         match inp.try_recv() {
@@ -385,12 +411,13 @@ fn drain_input<W: Write>(
                 } else {
                     format_input_event_text(&ev)
                 };
-                let _ = writeln!(stdout, "{line}");
-                let _ = stdout.flush();
+                if !write_watch_line(stdout, &line)? {
+                    return Ok(DrainOutcome::BrokenPipe);
+                }
                 *emitted += 1;
             }
-            Ok(None) => return Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Ok(None) => return Ok(DrainOutcome::Continue),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(DrainOutcome::Eof),
             Err(e) => return Err(format!("input.sock read error: {e}")),
         }
     }
@@ -1027,6 +1054,84 @@ mod tests {
         assert_eq!(got[4], HalCommand::BtStartPairing);
         assert_eq!(got[5], HalCommand::RebootStock);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct BrokenPipeAfter {
+        remaining_writes: usize,
+        buf: Vec<u8>,
+    }
+
+    impl Write for BrokenPipeAfter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.remaining_writes == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "downstream pipe closed",
+                ));
+            }
+            self.remaining_writes -= 1;
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn e2e_watch_exits_cleanly_on_stdout_broken_pipe() {
+        let dir = temp_run_dir("broken-pipe");
+        let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
+        let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
+        let hal_srv = HalServer::bind(&hal_path).unwrap();
+        let mut inp_srv = InputServer::bind(&inp_path).unwrap();
+
+        let server_thread = thread::spawn(move || {
+            let hal_conn = loop {
+                if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
+                    break c;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            while inp_srv.accept_ready() == 0 {
+                thread::sleep(Duration::from_millis(2));
+            }
+            // Keep both sockets open while sending multiple events (simulating `mzdctl watch | head -n 1`).
+            hal_conn
+                .send_event(HalEvent::Reverse {
+                    engaged: true,
+                    source: ReverseSource::Sim,
+                })
+                .unwrap();
+            inp_srv.broadcast(&MzdInputEvent::rotary(100, RotaryId::Commander, 1, 1));
+            inp_srv.broadcast(&MzdInputEvent::rotary(110, RotaryId::Commander, 2, 2));
+            // Keep server alive briefly so exit must come from BrokenPipe, not EOF.
+            thread::sleep(Duration::from_millis(400));
+            drop(hal_conn);
+        });
+
+        let mut writer = BrokenPipeAfter {
+            remaining_writes: 1,
+            buf: Vec::new(),
+        };
+        let mut err = Vec::new();
+        let start = Instant::now();
+        let code = run_from_args(
+            &svec(&["--run-dir", dir.to_str().unwrap(), "watch"]),
+            &mut writer,
+            &mut err,
+        );
+        let elapsed = start.elapsed();
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "watch waited for server EOF instead of exiting promptly on BrokenPipe ({elapsed:?})"
+        );
+        assert!(!writer.buf.is_empty());
+
+        server_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

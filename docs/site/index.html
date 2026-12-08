@@ -760,13 +760,14 @@ cargo test -p hello-cmu</pre>
           <table>
             <thead><tr><th>Opcode</th><th>Commands (Guest &rarr; <code>mzdd</code>)</th></tr></thead>
             <tbody>
-              <tr><td class="num">0x0100..05</td><td><code>SetVolume</code>, <code>AdjustVolume</code>, <code>SetMute</code>, <code>AudioFocus</code>, <code>HudHold</code>, <code>SetEq</code></td></tr>
+              <tr><td class="num">0x0100..05</td><td><code>SetVolume</code>, <code>AdjustVolume</code>, <code>SetMute</code>, <code>AudioFocus</code>, <code>VolumeHudHold</code>, <code>SetEq</code></td></tr>
               <tr><td class="num">0x0110..15</td><td><code>SetBrightness</code>, <code>Step</code>, <code>NightMode</code>, <code>ScreenOff</code>, <code>Timeout</code>, <code>ClaimDrmMaster</code></td></tr>
               <tr><td class="num">0x0120..21</td><td><code>TuneRadio</code> (FM/AM kHz), <code>SeekRadio</code></td></tr>
               <tr><td class="num">0x0130..32</td><td><code>SetHudNav</code>, <code>SetHudBrightness</code>, <code>ClearHud</code> (fail-closed)</td></tr>
               <tr><td class="num">0x0140</td><td><code>SetVehicleSetting</code> (range &amp; Reverse-guarded)</td></tr>
               <tr><td class="num">0x0150..56</td><td><code>BtStartPairing</code>, <code>Cancel</code>, <code>RespondSsp</code>, <code>Connect</code>, <code>Disconnect</code>, <code>Forget</code>, <code>ClearAll</code></td></tr>
               <tr><td class="num">0x0160..67</td><td><code>PowerHold</code>, <code>GuestReady</code>, <code>PowerdownReady</code>, <code>Heartbeat</code>, <code>SyncStorage</code>, <code>RebootStock</code>, <code>Uninstall</code>, <code>UsbUpdate</code></td></tr>
+              <tr><td class="num">0x0170</td><td><code>CameraTestPattern</code> — bench diagnostic only (rejected moving/Reverse)</td></tr>
               <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code> — <code>mzdd-sim</code> only (real <code>mzdd</code> returns <code>Unsupported</code>)</td></tr>
             </tbody>
           </table>
