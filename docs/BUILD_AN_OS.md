@@ -18,7 +18,7 @@ Single entry point for humans and AI coding agents building a personalized, grou
 | --- | --- | --- |
 | **Display & 60 fps GPU** | Render directly via DRM/GBM/GLES2 on `$MZD_DRM_DEVICE` (`800×480 @ 60 Hz`) in Rust, C, C++, or any language | Never hardcode `/dev/dri/card0`. Send `CmdGuestReady(caps)` (`0x0161`) after Frame 0 so `mzdd` writes `/run/mzd/healthy`. |
 | **Input & State (`< 50 ns`)** | `mmap(RO)` `/run/mzd/state.shm` (`MZDS` seqlock) + connect to `/run/mzd/input.sock` (16 B binary) | Skip events carrying `MZD_INPUT_FLAG_L1_CONSUMED` (`1 << 5`) so you never double-step hardware volume. |
-| **Backup Camera (FMVSS 111)** | **Default (`CAP_REVERSE_RENDER = 0`):** Zero camera code needed — on Gear-R, `mzdd` sends `EvtYieldDrmMaster` (`0x0012`); drop DRM master and reply `CmdDrmYielded` (`0x0117`) within `150 ms` so `mzdd` renders `/run/mzd/camera.shm` directly. | **Opt-in (`CAP_REVERSE_RENDER = 1`):** Render `/run/mzd/camera.sock` `RG16` DMABUFs via [`mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md) ([`PROTOCOL_V1 §7`](PROTOCOL_V1.md#7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock)) and ack `CmdReversePresented` (`0x0118`) within `250 ms` (`500 ms` post-claim grace) or `mzdd` reclaims DRM master. |
+| **Backup Camera (FMVSS 111)** | **Default (`CAP_REVERSE_RENDER = 0`):** Zero camera code needed — on Gear-R, `mzdd` sends `EvtYieldDrmMaster` (`0x0012`); drop DRM master and reply `CmdDrmYielded` (`0x0117`) within `150 ms` so `mzdd` renders `/run/mzd/camera.shm` directly. | **Opt-in (`CAP_REVERSE_RENDER = 1`):** Render `/run/mzd/camera.sock` `RG16` DMABUFs via [`mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md) ([`PROTOCOL_V1 §7`](PROTOCOL_V1.md#7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock)) and ack `CmdReversePresented` (`0x0118`) within `250 ms` (`1,500 ms` post-claim grace) or `mzdd` reclaims DRM master. |
 | **FM/AM Radio & Bose Audio** | [`PROTOCOL_V1 §6.5`](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) (kHz units, NA/EU/JP bounds, seek, Guest presets) & [`§6.6`](PROTOCOL_V1.md#66-audio-bose-eq-evtvolumeui-and-night-trim-ranges) (volume `0..=63`/`0..=100`, EQ bounds, `CmdSetNightTrim` `-5..=+5`) | Music-only Mute never breaks an active Nav/Call latch. Show a Volume HUD **only** when `EvtVolumeUi` (`0x0011`) sets `show_overlay == 1`. Check `EvtHello.verified_eq_mask`. |
 | **Vehicle Settings & Maintenance** | [`PROTOCOL_V1 §6.7`](PROTOCOL_V1.md#67-vehicle-settings-schema-and-maintenance-reminders) (`VehicleSettingKey` `0..=10` schema + `EvtHello.verified_bcm_mask`), plus plain atomic files (`tmp -> fsync -> rename`) in `$MZD_GUEST_DIR` (`/var/lib/mzd/guest/<id>/`) for prefs & maintenance reminders | Render only BCM settings advertised in `EvtHello.verified_bcm_mask` (`Verified`). On `EvtShutdownRequested` (`0x0008`), flush `$MZD_GUEST_DIR` and send `CmdPowerdownReady` (`0x0162`) within **`250 ms`** (`410 ms` ACC-OFF power cut). |
 | **Optional Wireless CarPlay (`cprxd`)** | [`PROTOCOL_V1 §8.1`](PROTOCOL_V1.md#81-wireless-carplay-sidecar-wire-recipe): declare `[[layers]]` (`id = "cprxd"`) in `mzd-guest.toml`, connect `/run/cprxd/{control,hid}.sock`, and bind zero-copy `/run/mzd/video.sock` textures with [`mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md) | `cprxd` stays quarantined outside `/run/mzd/`. Forward `radio_priority` via `CmdSetRadioCoex` (`0x0157`) so `mzdd` stays sole writer of `wl12xx/bt_coex_state`. |
@@ -70,7 +70,18 @@ cargo run --release --bin mzd-pack -- verify --dir dist/live-usb
 
 ---
 
-## 5. Non-Negotiable Safety Guardrails
+## 5. Flight Recorder & Debugging on Real Hardware
+
+Drop an empty `MZD_DRIVE_DIAG` file on your FAT32 Live-USB / `CMUBOOT` thumb drive to arm the zero-secret USB Flight Recorder (`drive-diag.sh`):
+
+- **Automatic Guest stdout/stderr:** Your Guest's stdout/stderr is supervised and saved as `logs/mzd-guest.log` (alongside `mzdd.log`, `cprxd.log`, `v4l2_cam.log`, `vpu-daemon.log`, and `dmesg.txt`).
+- **Custom structured Guest logs:** Write `.log`, `.jsonl`, or `.txt` files into `$MZD_GUEST_LOG_DIR` (`/tmp/mzd-guest-logs`, up to 16 regular non-symlink files, 4 MiB each) — `drive-diag.sh` sweeps them into `logs/guest/`.
+- **Hardware / Reverse / VIP trace:** `mzdd`'s 64 KiB flight recorder is dumped via `mzdctl diag` into `logs/mzdd-flight-recorder.txt` on every flush (startup, Reverse edge, crash, periodic, and shutdown).
+- **Pull-USB-and-debug:** Unplug the thumb drive after any drive and hand `mzd-drive-logs/latest/` (or `mzd-drive-logs/boot-<NNN>/`) straight to an AI coding agent — zero SSH or serial cable required.
+
+---
+
+## 6. Non-Negotiable Safety Guardrails
 
 - **Never touch internal flash directly:** SPI-NOR (`mtd*`, `ecspi1`), OCOTP eFuses, and Stock `mmcblk0p2` are permanently off-limits (see [`AGENTS.md`](../AGENTS.md) and [`boot/docs/safety-invariants.md`](../boot/docs/safety-invariants.md)).
 - **Always pass the safety gate** before shipping or merging changes: `./scripts/check-safety-invariants.sh --strict`.

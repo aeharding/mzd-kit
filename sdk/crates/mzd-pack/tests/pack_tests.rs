@@ -523,6 +523,11 @@ fn pack_composable_sidecar_layer_and_multi_file_rootfs_under_500ms() {
         .unwrap();
     let start_text = std::str::from_utf8(start_sh.data).unwrap();
     assert!(
+        start_text
+            .contains("export MZD_GUEST_LOG_DIR=\"${MZD_GUEST_LOG_DIR:-/tmp/mzd-guest-logs}\""),
+        "expected MZD_GUEST_LOG_DIR export in guest-start.sh, got: {start_text}"
+    );
+    assert!(
         start_text.contains("exec '/usr/bin/demo-guest' '--cmu'"),
         "expected single-quoted direct rootfs entrypoint exec, got: {start_text}"
     );

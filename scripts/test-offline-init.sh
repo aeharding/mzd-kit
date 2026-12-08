@@ -2512,6 +2512,151 @@ else
     pass "Wave B: --pack-base-bundle rejects symlink input fail-closed"
 fi
 
+# 20g: USB Persistent Flight Recorder in mzdd mode (`mzd-drive-logs/`, allowlisted L1/sidecar/guest
+#      logs, `mzdctl diag` flight recorder, `$MZD_GUEST_LOG_DIR` sweep + symlink/secret/cap refusal)
+FR_ROOT="${TMP_ROOT}/mzd-fr"
+FR_USB="${FR_ROOT}/usb"
+FR_PREFIX="${FR_ROOT}/root"
+FR_LOGS="${FR_ROOT}/logs"
+FR_GUEST_LOGS="${FR_ROOT}/guest-logs"
+FR_RUN="${FR_ROOT}/run"
+FR_STAGE="${FR_ROOT}/stage"
+FR_SOCK_DIR="/tmp/mzd-fr-sock.$$"
+mkdir -p "$FR_USB" "$FR_PREFIX/bin" "$FR_LOGS" "$FR_GUEST_LOGS" "$FR_RUN" "$FR_SOCK_DIR"
+printf '#!/bin/sh\nexit 0\n' > "$FR_PREFIX/bin/mzdd"
+chmod 755 "$FR_PREFIX/bin/mzdd"
+: > "$FR_USB/MZD_DRIVE_DIAG"
+
+# Populate L1, sidecar, guest logs + forbidden secrets
+printf 'mzdd-line-1\n' > "$FR_LOGS/mzdd.log"
+printf 'mzdd-prev-1\n' > "$FR_LOGS/mzdd.log.prev"
+printf 'guest-stdout-1\n' > "$FR_LOGS/mzd-guest.log"
+printf 'guest-prev-1\n' > "$FR_LOGS/mzd-guest.log.prev"
+printf 'cprxd-line-1\n' > "$FR_LOGS/cprxd.log"
+printf 'cprxd-prev-1\n' > "$FR_LOGS/cprxd.log.prev"
+printf 'SUPER_SECRET_PSK\n' > "$FR_LOGS/wifi-psk"
+printf 'wpa_passphrase=SECRET\n' > "$FR_LOGS/hostapd.conf"
+printf 'HOMEKIT_SECRET\n' > "$FR_LOGS/homekit.bin"
+
+# Populate structured guest logs + forbidden symlink/dotfile/non-log/unsafe-name files
+printf '{"evt":"boot"}\n' > "$FR_GUEST_LOGS/app.jsonl"
+printf 'ui-frame-ok\n' > "$FR_GUEST_LOGS/ui.log"
+printf 'metric=60fps\n' > "$FR_GUEST_LOGS/metrics.txt"
+ln -sf "$FR_LOGS/wifi-psk" "$FR_GUEST_LOGS/evil-symlink.log"
+printf 'hidden\n' > "$FR_GUEST_LOGS/.hidden.log"
+printf 'secret-conf\n' > "$FR_GUEST_LOGS/hostapd.conf"
+printf 'bad-space\n' > "$FR_GUEST_LOGS/bad name.log"
+
+# Mock mzdctl + real AF_UNIX hal.sock so capture_mzdd_flight_recorder runs end-to-end
+FR_MOCK_MZDCTL="${FR_ROOT}/mock-mzdctl.sh"
+cat > "$FR_MOCK_MZDCTL" << 'FR_MZDCTL_EOF'
+#!/bin/sh
+[ "$1" = "diag" ] || exit 2
+printf '[1234ms] [reverse] engaged=true source=Gpio\n[1400ms] [coex] bt_coex_state=1\n'
+FR_MZDCTL_EOF
+chmod 755 "$FR_MOCK_MZDCTL"
+python3 -c 'import os, socket, sys; p = sys.argv[1]; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(p); s.close()' "$FR_SOCK_DIR/hal.sock"
+
+if MZD_DIAG_ROOT_PREFIX="$FR_PREFIX" \
+    MZD_GUEST_LOG_DIR="$FR_GUEST_LOGS" \
+    MZD_DIAG_MZDCTL_CMD="$FR_MOCK_MZDCTL" \
+    MZD_DIAG_HAL_SOCK="$FR_SOCK_DIR/hal.sock" \
+    GL_DIAG_LOG_SRC_DIR="$FR_LOGS" \
+    GL_DIAG_RUN_DIR="$FR_RUN" \
+    GL_DIAG_STAGE_DIR="$FR_STAGE" \
+    GL_DIAG_ADV_LOG="${FR_ROOT}/adv.log" \
+    GL_DIAG_HEAVY_CAM="${FR_ROOT}/cam.txt" \
+    GL_DIAG_HEAVY_HW="${FR_ROOT}/hw.txt" \
+    GL_DIAG_TELEM_LOG="${FR_ROOT}/telem.jsonl" \
+    GL_DIAG_REVERSE_FILE="${FR_RUN}/reverse-active" \
+    GL_DIAG_GPIO43_FILE="${FR_RUN}/gpio43" \
+    GL_CMUBOOT_LOCK_DIR="${FR_RUN}/cmuboot.lock" \
+    GL_USB_FAT32_LOCK="" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$FR_USB" --once >/dev/null 2>&1 \
+    && [ -d "$FR_USB/mzd-drive-logs/boot-001/logs/guest" ] \
+    && [ -d "$FR_USB/mzd-drive-logs/latest/logs/guest" ] \
+    && [ ! -d "$FR_USB/greenlight-drive-logs" ] \
+    && grep -Fq 'mzdd-line-1' "$FR_USB/mzd-drive-logs/latest/logs/mzdd.log" \
+    && grep -Fq 'mzdd-prev-1' "$FR_USB/mzd-drive-logs/latest/logs/mzdd.log.prev" \
+    && grep -Fq 'guest-stdout-1' "$FR_USB/mzd-drive-logs/latest/logs/mzd-guest.log" \
+    && grep -Fq 'guest-prev-1' "$FR_USB/mzd-drive-logs/latest/logs/mzd-guest.log.prev" \
+    && grep -Fq 'cprxd-line-1' "$FR_USB/mzd-drive-logs/latest/logs/cprxd.log" \
+    && grep -Fq 'cprxd-prev-1' "$FR_USB/mzd-drive-logs/latest/logs/cprxd.log.prev" \
+    && grep -Fq 'source=Gpio' "$FR_USB/mzd-drive-logs/latest/logs/mzdd-flight-recorder.txt" \
+    && grep -Fq '{"evt":"boot"}' "$FR_USB/mzd-drive-logs/latest/logs/guest/app.jsonl" \
+    && grep -Fq 'ui-frame-ok' "$FR_USB/mzd-drive-logs/latest/logs/guest/ui.log" \
+    && grep -Fq 'metric=60fps' "$FR_USB/mzd-drive-logs/latest/logs/guest/metrics.txt" \
+    && [ ! -e "$FR_USB/mzd-drive-logs/latest/logs/guest/evil-symlink.log" ] \
+    && [ ! -e "$FR_USB/mzd-drive-logs/latest/logs/guest/.hidden.log" ] \
+    && [ ! -e "$FR_USB/mzd-drive-logs/latest/logs/guest/hostapd.conf" ] \
+    && [ ! -e "$FR_USB/mzd-drive-logs/latest/logs/guest/bad name.log" ] \
+    && [ ! -e "$FR_USB/mzd-drive-logs/latest/logs/wifi-psk" ] \
+    && [ ! -e "$FR_USB/mzd-drive-logs/latest/logs/hostapd.conf" ] \
+    && [ ! -e "$FR_USB/mzd-drive-logs/latest/logs/homekit.bin" ]; then
+    pass "Flight Recorder (mzdd mode): mzd-drive-logs/boot-001 & latest capture mzdd/guest/cprxd logs, mzdctl diag & \$MZD_GUEST_LOG_DIR while blocking symlinks & secrets"
+else
+    fail "Flight Recorder (mzdd mode): missing expected logs or leaked symlink/secret in mzd-drive-logs/"
+fi
+rm -rf "$FR_SOCK_DIR"
+
+# 20h: Symlinked MZD_GUEST_LOG_DIR, symlinked MZD_DRIVE_DIAG marker, and 16-file cap fail closed
+FR_SYM_USB="${FR_ROOT}/usb-sym"
+FR_SYM_GDIR="${FR_ROOT}/guest-dir-sym"
+FR_CAP_USB="${FR_ROOT}/usb-cap"
+FR_CAP_GDIR="${FR_ROOT}/guest-dir-cap"
+mkdir -p "$FR_SYM_USB" "$FR_CAP_USB" "$FR_CAP_GDIR"
+ln -sf "$FR_USB/MZD_DRIVE_DIAG" "$FR_SYM_USB/MZD_DRIVE_DIAG"
+ln -sf "$FR_GUEST_LOGS" "$FR_SYM_GDIR"
+: > "$FR_CAP_USB/MZD_DRIVE_DIAG"
+for i in $(seq 1 20); do
+    printf 'f%02d\n' "$i" > "$FR_CAP_GDIR/g$(printf '%02d' "$i").log"
+done
+
+MZD_DIAG_ROOT_PREFIX="$FR_PREFIX" \
+    GL_DIAG_LOG_SRC_DIR="$FR_LOGS" \
+    GL_DIAG_RUN_DIR="$FR_RUN" \
+    GL_DIAG_STAGE_DIR="${FR_ROOT}/stage-sym" \
+    GL_CMUBOOT_LOCK_DIR="${FR_RUN}/cmuboot-sym.lock" \
+    GL_USB_FAT32_LOCK="" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$FR_SYM_USB" --once >/dev/null 2>&1 || true
+
+MZD_DIAG_ROOT_PREFIX="$FR_PREFIX" \
+    MZD_GUEST_LOG_DIR="$FR_SYM_GDIR" \
+    GL_DIAG_LOG_SRC_DIR="$FR_LOGS" \
+    GL_DIAG_RUN_DIR="$FR_RUN" \
+    GL_DIAG_STAGE_DIR="${FR_ROOT}/stage-gdir-sym" \
+    GL_CMUBOOT_LOCK_DIR="${FR_RUN}/cmuboot-gdir.lock" \
+    GL_USB_FAT32_LOCK="" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$FR_CAP_USB" --once >/dev/null 2>&1 || true
+SYM_GDIR_ABSENT=0
+[ ! -d "$FR_CAP_USB/mzd-drive-logs/latest/logs/guest" ] && SYM_GDIR_ABSENT=1
+
+rm -rf "$FR_CAP_USB/mzd-drive-logs"
+MZD_DIAG_ROOT_PREFIX="$FR_PREFIX" \
+    MZD_GUEST_LOG_DIR="$FR_CAP_GDIR" \
+    GL_DIAG_LOG_SRC_DIR="$FR_LOGS" \
+    GL_DIAG_RUN_DIR="$FR_RUN" \
+    GL_DIAG_STAGE_DIR="${FR_ROOT}/stage-cap" \
+    GL_CMUBOOT_LOCK_DIR="${FR_RUN}/cmuboot-cap.lock" \
+    GL_USB_FAT32_LOCK="" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$FR_CAP_USB" --once >/dev/null 2>&1 || true
+CAP_COUNT=$(find "$FR_CAP_USB/mzd-drive-logs/latest/logs/guest" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
+
+if [ ! -d "$FR_SYM_USB/mzd-drive-logs" ] && [ "$SYM_GDIR_ABSENT" -eq 1 ] && [ "$CAP_COUNT" -eq 16 ]; then
+    pass "Flight Recorder security: rejects symlinked MZD_DRIVE_DIAG & symlinked \$MZD_GUEST_LOG_DIR fail-closed and caps guest sweep at 16 files"
+else
+    fail "Flight Recorder security check failed (sym_usb_exists=$([ -d "$FR_SYM_USB/mzd-drive-logs" ] && echo 1 || echo 0), sym_gdir_absent=${SYM_GDIR_ABSENT}, cap_count=${CAP_COUNT})"
+fi
+
+# 20i: Zero legacy /dev/shm/greenlight-h264-ring in mzd-vpu & MZD_GUEST_LOG_DIR exported in /init
+if ! grep -Fq '/dev/shm/greenlight-h264-ring' "${REPO_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp" \
+    && grep -Fq '/dev/shm/mzd-vpu-h264.ring' "${REPO_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp" \
+    && grep -Fq 'export MZD_GUEST_LOG_DIR=/tmp/mzd-guest-logs' "${INIT_DIR}/init"; then
+    pass "Flight Recorder & P2-3 hygiene: mzd-vpu uses /dev/shm/mzd-vpu-h264.ring (zero greenlight-* SHM) and /init exports MZD_GUEST_LOG_DIR"
+else
+    fail "Flight Recorder & P2-3 hygiene check failed"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

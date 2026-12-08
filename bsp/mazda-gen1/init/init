@@ -22,6 +22,10 @@ mkdir -p /dev/pts /dev/shm /run/mzd /run/mzd-init /run/greenlight /run/dbus /var
 chmod 750 /run/mzd 2>/dev/null || true
 chmod 700 /run/mzd-init /var/lib/bluetooth /var/lib/mzd /var/lib/mzd/guest /var/cache/mesa-shader-cache 2>/dev/null || true
 chmod 755 /run/greenlight /mnt/cmuboot /mnt/liveusb /mnt/usb 2>/dev/null || true
+if [ ! -L /tmp/mzd-guest-logs ]; then
+    mkdir -p /tmp/mzd-guest-logs 2>/dev/null || true
+    chmod 755 /tmp/mzd-guest-logs 2>/dev/null || true
+fi
 touch /var/lib/misc/udhcpd.leases
 ln -sf /run/dbus /var/run/dbus 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
@@ -32,6 +36,7 @@ export LD_LIBRARY_PATH=/lib/arm-linux-gnueabihf:/usr/lib/arm-linux-gnueabihf
 export LIBGL_DRIVERS_PATH=/usr/lib/arm-linux-gnueabihf/dri
 export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache
 export MESA_SHADER_CACHE_MAX_SIZE=32M
+export MZD_GUEST_LOG_DIR=/tmp/mzd-guest-logs
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
 if [ -r /etc/mzd/init/lib-runtime.sh ]; then
@@ -661,7 +666,8 @@ HEOF
     #       unblock immediately!
     if [ "$GL_VAULT_PRESTAGED" -eq 0 ] && [ -n "$GL_BOOT_DEV" ] && [ -b "$GL_BOOT_DEV" ]; then
         if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$GL_BOOT_DEV" /mnt/cmuboot 2>/dev/null; then
-            if [ -f /mnt/cmuboot/GREENLIGHT_DRIVE_DIAG ] && [ ! -L /mnt/cmuboot/GREENLIGHT_DRIVE_DIAG ]; then
+            if { [ -f /mnt/cmuboot/MZD_DRIVE_DIAG ] && [ ! -L /mnt/cmuboot/MZD_DRIVE_DIAG ]; } \
+                || { [ -f /mnt/cmuboot/GREENLIGHT_DRIVE_DIAG ] && [ ! -L /mnt/cmuboot/GREENLIGHT_DRIVE_DIAG ]; }; then
                 : > /run/greenlight/drive-diag-armed 2>/dev/null || true
             fi
             if unpack_cmuboot_vault_file /mnt/cmuboot/greenlight-vault.bin /run/greenlight /var/lib/bluetooth /var/lib/greenlight/carplay; then

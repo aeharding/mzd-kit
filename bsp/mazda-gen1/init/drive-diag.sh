@@ -4,15 +4,16 @@
 #
 # Strictly opt-in & fail-closed:
 #   - Armed ONLY when the boot FAT32 USB partition (GL_BOOT_DEV) contains a regular
-#     non-symlink marker file named `GREENLIGHT_DRIVE_DIAG` at its root (probed ONCE
-#     read-only; exits 0 with ZERO writes on normal Phase 2B / production drives!).
+#     non-symlink marker file named `MZD_DRIVE_DIAG` or `GREENLIGHT_DRIVE_DIAG` at its root
+#     (probed ONCE read-only; exits 0 with ZERO writes on normal Phase 2B / production drives!).
 #   - Serializes ALL mounts of GL_BOOT_DEV against settle-boot.sh, greenlight-persist,
 #     and greenlightd via the shared kernel flock `${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}`.
 #   - Stages the complete zero-secret snapshot into RAM first so the actual FAT32 RW
 #     window is <100 ms (mount RW -> copy -> sync -> remount RO -> sync -> umount -> unlock),
 #     safe against sudden in-car ACC-OFF power drops!
-#   - Allocates ONE monotonic per-boot folder `greenlight-drive-logs/boot-<NNN>/` per CMU
-#     boot (persisted outside STAGE_DIR in `${RUN_DIR}/diag-boot-id`, retaining last 10
+#   - Allocates ONE monotonic per-boot folder `mzd-drive-logs/boot-<NNN>/` (or legacy
+#     `greenlight-drive-logs/boot-<NNN>/` when `/bin/mzdd` is absent) per CMU boot
+#     (persisted outside STAGE_DIR in `${RUN_DIR}/diag-boot-id`, retaining last 10
 #     boots with octal-safe decimal parsing) plus updates `latest/`.
 #   - Runs heavy hardware probes (bluetoothctl, TLV320 i2cdump, media-ctl, amixer, aplay,
 #     clk_summary) ONLY at startup, once on first CarPlay audio active, on Reverse exit,
@@ -83,6 +84,9 @@ TELEM_LOG="${GL_DIAG_TELEM_LOG:-/tmp/telemetry.jsonl}"
 REV_FILE="${GL_DIAG_REVERSE_FILE:-/run/greenlight/reverse-active}"
 GPIO43_FILE="${GL_DIAG_GPIO43_FILE:-/sys/class/gpio/gpio43/value}"
 LOG_SRC_DIR="${GL_DIAG_LOG_SRC_DIR:-/tmp}"
+GUEST_LOG_DIR="${MZD_GUEST_LOG_DIR:-/tmp/mzd-guest-logs}"
+MZDCTL_CMD="${MZD_DIAG_MZDCTL_CMD:-/usr/bin/mzdctl}"
+MZD_HAL_SOCK="${MZD_DIAG_HAL_SOCK:-/run/mzd/hal.sock}"
 RUN_DIR="${GL_DIAG_RUN_DIR:-/run/greenlight}"
 SHM_CAM="${MZD_DIAG_SHM_CAM:-${GL_DIAG_SHM_CAM:-/run/mzd/camera.shm}}"
 BTCTL_CMD="${GL_DIAG_BTCTL_CMD:-/usr/bin/bluetoothctl}"
@@ -138,6 +142,35 @@ ADV_LOG_MAX_BYTES=131072
 LOG_COPY_MAX_BYTES=4194304      # 4 MiB (fits full 3-hour drive without losing minute 30)
 VIP_LOG_COPY_MAX_BYTES=4194304  # 4 MiB
 TELEM_LOG_MAX_BYTES=2097152     # 2 MiB (~8000 samples = >22 hours @ 10s cadence)
+FLIGHT_REC_MAX_BYTES=262144     # 256 KiB rendered text cap for `mzdctl diag` 64 KiB ring
+GUEST_LOG_MAX_FILES=16
+
+# Clean USB log root name: `mzd-drive-logs` in mzdd mode (or explicit safe MZD_DIAG_ROOT_DIR),
+# preserving `greenlight-drive-logs` in legacy fallback mode.
+if [ -n "${MZD_DIAG_ROOT_DIR:-}" ]; then
+    case "$MZD_DIAG_ROOT_DIR" in
+        ''|.|..|*/*|*[!A-Za-z0-9._-]*)
+            DIAG_ROOT_NAME="mzd-drive-logs"
+            ;;
+        *)
+            DIAG_ROOT_NAME="$MZD_DIAG_ROOT_DIR"
+            ;;
+    esac
+elif [ "$(mzd_runtime_mode "${MZD_DIAG_ROOT_PREFIX:-}")" = "mzdd" ]; then
+    DIAG_ROOT_NAME="mzd-drive-logs"
+else
+    DIAG_ROOT_NAME="greenlight-drive-logs"
+fi
+
+has_diag_marker() {
+    dm_dir="$1"
+    for dm_name in MZD_DRIVE_DIAG GREENLIGHT_DRIVE_DIAG; do
+        if [ -f "$dm_dir/$dm_name" ] && [ ! -L "$dm_dir/$dm_name" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
 
 STOP_REQ=0
 LOCK_HELD=0
@@ -688,6 +721,50 @@ append_telemetry_sample() {
         >> "$TELEM_LOG" 2>/dev/null || true
 }
 
+capture_mzdd_flight_recorder() {
+    fr_dst="$1"
+    [ -x "$MZDCTL_CMD" ] && [ ! -L "$MZDCTL_CMD" ] || return 0
+    [ -S "$MZD_HAL_SOCK" ] && [ ! -L "$MZD_HAL_SOCK" ] || return 0
+    fr_run_dir=$(dirname "$MZD_HAL_SOCK")
+    fr_tmp="${fr_dst}.tmp.$$"
+    rm -f "$fr_tmp" 2>/dev/null || true
+    fr_ok=0
+    if command -v timeout >/dev/null 2>&1; then
+        if MZD_RUN_DIR="$fr_run_dir" timeout 2 "$MZDCTL_CMD" diag > "$fr_tmp" 2>/dev/null; then
+            fr_ok=1
+        fi
+    else
+        if MZD_RUN_DIR="$fr_run_dir" "$MZDCTL_CMD" diag > "$fr_tmp" 2>/dev/null; then
+            fr_ok=1
+        fi
+    fi
+    if [ "$fr_ok" -eq 1 ] && [ -s "$fr_tmp" ]; then
+        copy_bounded_log "$fr_tmp" "$fr_dst" "$FLIGHT_REC_MAX_BYTES"
+    fi
+    rm -f "$fr_tmp" 2>/dev/null || true
+    return 0
+}
+
+sweep_guest_logs() {
+    gl_dst_dir="$1"
+    [ -n "$GUEST_LOG_DIR" ] && [ -d "$GUEST_LOG_DIR" ] && [ ! -L "$GUEST_LOG_DIR" ] || return 0
+    gl_count=0
+    for gl_src in "$GUEST_LOG_DIR"/*.log "$GUEST_LOG_DIR"/*.jsonl "$GUEST_LOG_DIR"/*.txt; do
+        [ -f "$gl_src" ] && [ ! -L "$gl_src" ] && [ -r "$gl_src" ] || continue
+        gl_name=$(basename "$gl_src")
+        case "$gl_name" in
+            .*|''|*[!A-Za-z0-9._-]*) continue ;;
+        esac
+        if [ "$gl_count" -eq 0 ]; then
+            mkdir -p "$gl_dst_dir" 2>/dev/null || return 0
+        fi
+        copy_bounded_log "$gl_src" "$gl_dst_dir/$gl_name" "$LOG_COPY_MAX_BYTES"
+        gl_count=$((gl_count + 1))
+        [ "$gl_count" -ge "$GUEST_LOG_MAX_FILES" ] && break
+    done
+    return 0
+}
+
 stage_ram_snapshot() {
     case "$STAGE_DIR" in
         ''|'/') return 1 ;;
@@ -730,6 +807,12 @@ stage_ram_snapshot() {
     #    (NEVER hostapd.conf, wifi-psk, homekit.bin, or BlueZ LinkKeys!)
     for lf in \
         boot-stages.log \
+        mzdd.log \
+        mzdd.log.prev \
+        mzd-guest.log \
+        mzd-guest.log.prev \
+        cprxd.log \
+        cprxd.log.prev \
         greenlightd.log \
         greenlightd.log.prev \
         carplay-rx.log \
@@ -746,6 +829,10 @@ stage_ram_snapshot() {
         persist-init.log; do
         copy_bounded_log "$LOG_SRC_DIR/$lf" "$STAGE_DIR/logs/$lf" "$LOG_COPY_MAX_BYTES"
     done
+    # 6. Layer-1 `mzdd` 64 KiB Flight Recorder trace via `mzdctl diag` (bounded <= 2s, fail-safe)
+    capture_mzdd_flight_recorder "$STAGE_DIR/logs/mzdd-flight-recorder.txt"
+    # 7. Compatible User UI / Guest structured logs from `$MZD_GUEST_LOG_DIR` (non-symlink regular files only)
+    sweep_guest_logs "$STAGE_DIR/logs/guest"
     for vip_f in "$LOG_SRC_DIR"/greenlight-vip-frames.jsonl*; do
         [ -e "$vip_f" ] || continue
         copy_bounded_log "$vip_f" "$STAGE_DIR/logs/$(basename "$vip_f")" "$VIP_LOG_COPY_MAX_BYTES"
@@ -874,14 +961,22 @@ copy_stage_into_target() {
         [ -f "$STAGE_DIR/$f" ] && cp -f "$STAGE_DIR/$f" "$dst/$f" 2>/dev/null || true
     done
     for lf in "$STAGE_DIR"/logs/*; do
-        [ -f "$lf" ] && cp -f "$lf" "$dst/logs/$(basename "$lf")" 2>/dev/null || true
+        [ -f "$lf" ] && [ ! -L "$lf" ] && cp -f "$lf" "$dst/logs/$(basename "$lf")" 2>/dev/null || true
     done
+    if [ -d "$STAGE_DIR/logs/guest" ] && [ ! -L "$STAGE_DIR/logs/guest" ]; then
+        if [ ! -L "$dst/logs/guest" ]; then
+            mkdir -p "$dst/logs/guest" 2>/dev/null || true
+            for glf in "$STAGE_DIR"/logs/guest/*; do
+                [ -f "$glf" ] && [ ! -L "$glf" ] && cp -f "$glf" "$dst/logs/guest/$(basename "$glf")" 2>/dev/null || true
+            done
+        fi
+    fi
     return 0
 }
 
 flush_snapshot_to_dir() {
     dest_root="$1"
-    logs_root="$dest_root/greenlight-drive-logs"
+    logs_root="$dest_root/$DIAG_ROOT_NAME"
     ensure_boot_session_dir "$logs_root" || return 1
     copy_stage_into_target "$logs_root/$BOOT_SESSION_DIR"
     copy_stage_into_target "$logs_root/latest"
@@ -936,7 +1031,7 @@ if [ "$LOCKED_ACTION" = "probe" ]; then
     if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
         MOUNTED_BY_US=1
         MOUNTED_RW=0
-        if [ -f "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ] && [ ! -L "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
+        if has_diag_marker "$MNT_DIR"; then
             marker_ok=1
         fi
         cleanup_mount
@@ -958,7 +1053,7 @@ elif [ "$LOCKED_ACTION" = "flush" ]; then
         MOUNTED_BY_US=1
         MOUNTED_RW=1
         # Re-verify regular marker before writing (fail-closed if drive swapped!)
-        if [ -f "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ] && [ ! -L "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
+        if has_diag_marker "$MNT_DIR"; then
             if flush_snapshot_to_dir "$MNT_DIR"; then
                 save_boot_session_id || true
                 flush_rc=0
@@ -972,7 +1067,7 @@ elif [ "$LOCKED_ACTION" = "flush" ]; then
 elif [ "$LOCKED_ACTION" = "dir-flush" ]; then
     [ -n "$USB_DIR" ] && [ -d "$USB_DIR" ] || exit 1
     load_boot_session_id || true
-    if [ ! -f "$USB_DIR/GREENLIGHT_DRIVE_DIAG" ] || [ -L "$USB_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
+    if ! has_diag_marker "$USB_DIR"; then
         exit 1
     fi
     if flush_snapshot_to_dir "$USB_DIR"; then
@@ -983,10 +1078,10 @@ elif [ "$LOCKED_ACTION" = "dir-flush" ]; then
     exit 1
 fi
 
-# 1. Fail-closed marker check (strictly RO once; zero writes if GREENLIGHT_DRIVE_DIAG absent!)
+# 1. Fail-closed marker check (strictly RO once; zero writes if MZD_DRIVE_DIAG / GREENLIGHT_DRIVE_DIAG absent!)
 if [ "$DIR_MODE" -eq 1 ]; then
-    if [ ! -f "$USB_DIR/GREENLIGHT_DRIVE_DIAG" ] || [ -L "$USB_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
-        echo "DRIVE_DIAG_SKIPPED: marker GREENLIGHT_DRIVE_DIAG absent in $USB_DIR"
+    if ! has_diag_marker "$USB_DIR"; then
+        echo "DRIVE_DIAG_SKIPPED: marker MZD_DRIVE_DIAG/GREENLIGHT_DRIVE_DIAG absent in $USB_DIR"
         exit 0
     fi
 else

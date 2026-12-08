@@ -236,7 +236,9 @@ public:
     }
 };
 
-// Lock-free 16 MiB /dev/shm/greenlight-h264-ring writer (matches crates/greenlight-recorder/src/lib.rs)
+static bool ensure_parent_dir_no_symlink(const std::string& path, mode_t mode);
+
+// Lock-free 16 MiB /dev/shm/mzd-vpu-h264.ring writer (optional flight-recorder H.264 bitstream ring)
 class H264RingWriter {
 public:
     static constexpr uint32_t RING_MAGIC = 0x31524C47u;  // "GLR1"
@@ -253,8 +255,13 @@ public:
     uint64_t total_frames = 0;
 
     void open_ring() {
-        if (getenv("GL_DISABLE_H264_RING") != nullptr) return;
-        fd = open("/dev/shm/greenlight-h264-ring", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (getenv("MZD_DISABLE_H264_RING") != nullptr || getenv("GL_DISABLE_H264_RING") != nullptr) return;
+        const char* ring_env = getenv("MZD_VPU_H264_RING");
+        const char* ring_path = (ring_env != nullptr && ring_env[0] != '\0')
+            ? ring_env
+            : "/dev/shm/mzd-vpu-h264.ring";
+        if (!ensure_parent_dir_no_symlink(ring_path, 0750)) return;
+        fd = open(ring_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) return;
         if (ftruncate(fd, TOTAL_BYTES) < 0) { close(fd); fd = -1; return; }
         void* m = mmap(nullptr, TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
