@@ -19,12 +19,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later" /></a>
 </p>
 
-<p align="center">
-  <a href="https://aeharding.github.io/mzd-kit/">
-    <img src="docs/site/assets/greenlight-home.webp" width="600" alt="Greenlight OS running on mzd-kit" />
-  </a>
-</p>
-
 ---
 
 ## Quickstart (AI Agent Prompt)
