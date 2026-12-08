@@ -1,0 +1,11 @@
+[package]
+name = "mzd-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Zero-dependency binary C-ABI + TLV /run/mzd/* protocol crate for mzd-kit"
+
+[dependencies]
+libc.workspace = true

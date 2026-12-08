@@ -5,6 +5,7 @@ members = [
     "boot/crates/mzd-boot-cli",
     "boot/crates/mzd-carrier",
     "boot/crates/mzd-option-a2-ffx00",
+    "sdk/crates/mzd-protocol",
 ]
 resolver = "2"
 

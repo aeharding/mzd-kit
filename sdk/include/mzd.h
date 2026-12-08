@@ -1,0 +1,688 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * mzd.h — Zero-dependency C11/C++17 binary C-ABI + TLV header for mzd-kit (/run/mzd/).
+ *
+ * Pure zero-JSON binary protocol across every /run/mzd/ endpoint:
+ *   - /run/mzd/state.shm  : 64-byte MZDS atomic seqlock snapshot (< 50 ns)
+ *   - /run/mzd/input.sock : 16-byte binary touch / rotary / button events (< 5 us)
+ *   - /run/mzd/hal.sock   : 16-byte header + fixed LE payloads + 4-byte-aligned TLVs
+ *   - /run/mzd/camera.sock & /run/mzd/video.sock : zero-copy SCM_RIGHTS DMABUF IPC
+ *   - /run/mzd/vpu-stream.sock : length-prefixed H.264 Annex-B framing
+ *
+ * Byte-for-byte identical to Rust crate `mzd-protocol` on ARMv7, ARM64, and x86_64.
+ */
+
+#ifndef MZD_KIT_PROTOCOL_V1_H
+#define MZD_KIT_PROTOCOL_V1_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ── Compiler Portability Helpers (C11 & C++11/17) ───────────────────────── */
+
+#if defined(__cplusplus) && __cplusplus >= 201103L
+#define MZD_ALIGN64 alignas(64)
+#define MZD_ALIGNOF(T) alignof(T)
+#define MZD_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define MZD_ALIGN64 _Alignas(64)
+#define MZD_ALIGNOF(T) _Alignof(T)
+#define MZD_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#else
+#define MZD_ALIGN64 __attribute__((aligned(64)))
+#define MZD_ALIGNOF(T) __alignof__(T)
+#define MZD_STATIC_ASSERT(cond, msg)
+#endif
+
+#if defined(__cplusplus) && __cplusplus >= 201703L
+#define MZD_UNUSED [[maybe_unused]]
+#elif defined(__GNUC__) || defined(__clang__)
+#define MZD_UNUSED __attribute__((unused))
+#else
+#define MZD_UNUSED
+#endif
+
+MZD_UNUSED static inline size_t mzd_align4(size_t len) {
+    return (len + 3u) & ~(size_t)3u;
+}
+
+/* ── Runtime Paths & Hard Timing Ceilings ─────────────────────────────────── */
+
+#define MZD_DEFAULT_RUN_DIR       "/run/mzd"
+#define MZD_STATE_SHM_PATH        "/run/mzd/state.shm"
+#define MZD_INPUT_SOCK_PATH       "/run/mzd/input.sock"
+#define MZD_HAL_SOCK_PATH         "/run/mzd/hal.sock"
+#define MZD_CAMERA_SOCK_PATH      "/run/mzd/camera.sock"
+#define MZD_VIDEO_SOCK_PATH       "/run/mzd/video.sock"
+#define MZD_VPU_STREAM_SOCK_PATH  "/run/mzd/vpu-stream.sock"
+#define MZD_CARPLAY_SOCK_PATH     "/run/mzd/carplay.sock"
+#define MZD_CARPLAY_HID_SOCK_PATH "/run/mzd/carplay-hid.sock"
+#define MZD_HEALTHY_PATH          "/run/mzd/healthy"
+#define MZD_GUEST_ROOT_DIR        "/var/lib/mzd/guest"
+
+#define MZD_PROTOCOL_VERSION         1u
+#define MZD_MAX_HAL_PAYLOAD_BYTES    16384u
+#define MZD_MAX_VPU_FRAME_BYTES      4194304u /* 4 MiB */
+#define MZD_MAX_DMABUF_FDS           16u
+#define MZD_MAX_PLAUSIBLE_BATT_MV    20000u
+
+#define MZD_ACC_OFF_POWER_CUT_MS     410u
+#define MZD_GUEST_QUIESCE_BUDGET_MS  250u
+#define MZD_MAX_POWER_HOLD_MS        50000u
+#define MZD_VIP_POWER_CUT_CEILING_MS 53000u
+#define MZD_WDI_PERIOD_MS            400u
+#define MZD_NAV_SILENCE_HOLD_MS      180u
+#define MZD_ESCAPE_HATCH_HOLD_MS     5000u
+
+/* ── 1. /run/mzd/state.shm (64-byte MZDS Atomic Seqlock) ─────────────────── */
+
+#define MZD_STATE_MAGIC_LE   0x53445A4Du /* "MZDS" little-endian */
+#define MZD_STATE_VERSION    1u
+#define MZD_STATE_SIZE_BYTES 64u
+
+#define MZD_FLAG_REVERSE_GPIO   (1u << 0)
+#define MZD_FLAG_REVERSE_VIP    (1u << 1)
+#define MZD_FLAG_REVERSE_ACTIVE (1u << 2)
+#define MZD_FLAG_ACC_ON         (1u << 3)
+#define MZD_FLAG_STEALTH_DARK   (1u << 4)
+#define MZD_FLAG_NIGHT_MODE     (1u << 5)
+#define MZD_FLAG_SCREEN_OFF     (1u << 6)
+#define MZD_FLAG_MUTED          (1u << 7)
+#define MZD_FLAG_BOSE_AMP       (1u << 8)
+#define MZD_FLAG_DRM_FAILOVER   (1u << 9)
+#define MZD_FLAG_PREWAKE_ACTIVE (1u << 10)
+#define MZD_FLAG_QUIESCING      (1u << 11)
+#define MZD_FLAG_HAL_READY      (1u << 12)
+#define MZD_FLAG_PARKING_BRAKE  (1u << 13)
+#define MZD_FLAG_DUCKED         (1u << 14)
+#define MZD_FLAG_CAMERA_LOCKED  (1u << 15)
+
+#define MZD_STREAM_MEDIA     0u
+#define MZD_STREAM_NAV       1u
+#define MZD_STREAM_VOICE     2u
+#define MZD_STREAM_CALL      3u
+#define MZD_STREAM_CHIME     4u
+
+#define MZD_GEAR_UNKNOWN     0u
+#define MZD_GEAR_PARK        1u
+#define MZD_GEAR_REVERSE     2u
+#define MZD_GEAR_NEUTRAL     3u
+#define MZD_GEAR_DRIVE       4u
+#define MZD_GEAR_LOW         5u
+
+#define MZD_IGN_OFF          0u
+#define MZD_IGN_ACC          1u
+#define MZD_IGN_RUN          2u
+#define MZD_IGN_START        3u
+
+#define MZD_CAM_SIG_UNKNOWN   0u
+#define MZD_CAM_SIG_NO_SIGNAL 1u
+#define MZD_CAM_SIG_LOCKED    2u
+
+#define MZD_BOOT_EARLY_SOCK   0u
+#define MZD_BOOT_VIP_READY    1u
+#define MZD_BOOT_NORMAL_MODE  2u
+
+struct mzd_state_shm {
+    MZD_ALIGN64 uint8_t magic[4]; /* 0..4   "MZDS" (64-byte struct alignment) */
+    uint16_t version;             /* 4..6   1 */
+    uint16_t size_bytes;          /* 6..8   64 */
+    uint32_t seq;                 /* 8..12  seqlock: odd=writer active, even=stable */
+    uint32_t flags;               /* 12..16 MZD_FLAG_* bitmask */
+    uint64_t mono_ms;             /* 16..24 CLOCK_MONOTONIC ms */
+    uint16_t battery_mv;          /* 24..26 0=unknown/invalid, else <= 20000 */
+    uint16_t speed_kph_x10;       /* 26..28 0.1 km/h */
+    int16_t  steering_deg_x10;    /* 28..30 signed 0.1 deg */
+    uint8_t  backlight_pct;       /* 30     0..=100 normalized % */
+    uint8_t  scrim_alpha;         /* 31     0..=255 smooth 800 ms dim-to-black scrim */
+    uint8_t  volume;              /* 32     active stream hardware step */
+    uint8_t  max_volume;          /* 33     63 (TAU/Bose) or 100 (Standard) */
+    uint8_t  active_stream;       /* 34     MZD_STREAM_* */
+    uint8_t  gear;                /* 35     MZD_GEAR_* */
+    uint8_t  ignition;            /* 36     MZD_IGN_* */
+    uint8_t  camera_sig_state;    /* 37     MZD_CAM_SIG_* */
+    uint8_t  boot_phase;          /* 38     MZD_BOOT_* */
+    uint8_t  _pad;                /* 39     0 */
+    uint8_t  _reserved[24];       /* 40..64 zero-filled */
+};
+
+/* ── 2. /run/mzd/input.sock (16-byte Binary Input Event) ─────────────────── */
+
+#define MZD_INPUT_KIND_ROTARY 1u
+#define MZD_INPUT_KIND_BUTTON 2u
+#define MZD_INPUT_KIND_TOUCH  3u
+
+#define MZD_ROTARY_COMMANDER  0u
+#define MZD_ROTARY_VOLUME     1u
+
+#define MZD_KEY_NAV             0u
+#define MZD_KEY_HOME            1u
+#define MZD_KEY_MUSIC           2u
+#define MZD_KEY_BACK            3u
+#define MZD_KEY_FAVORITES       4u
+#define MZD_KEY_COMMANDER_PUSH  5u
+#define MZD_KEY_COMMANDER_UP    6u
+#define MZD_KEY_COMMANDER_DOWN  7u
+#define MZD_KEY_COMMANDER_LEFT  8u
+#define MZD_KEY_COMMANDER_RIGHT 9u
+#define MZD_KEY_SWC_VOL_UP      10u
+#define MZD_KEY_SWC_VOL_DOWN    11u
+#define MZD_KEY_SWC_MUTE        12u
+#define MZD_KEY_SWC_TRACK_NEXT  13u
+#define MZD_KEY_SWC_TRACK_PREV  14u
+#define MZD_KEY_SWC_VOICE       15u
+#define MZD_KEY_SWC_CALL_ANSWER 16u
+#define MZD_KEY_SWC_CALL_HANGUP 17u
+
+#define MZD_PHASE_UP     0u
+#define MZD_PHASE_DOWN   1u
+#define MZD_PHASE_MOVE   2u
+#define MZD_PHASE_CANCEL 3u
+
+#define MZD_INPUT_FLAG_SIM            (1u << 0)
+#define MZD_INPUT_FLAG_REPEAT         (1u << 1)
+#define MZD_INPUT_FLAG_WAKE_CONSUMED  (1u << 2)
+#define MZD_INPUT_FLAG_REVERSE_ACTIVE (1u << 3)
+#define MZD_INPUT_FLAG_STEALTH_DARK   (1u << 4)
+
+struct mzd_input_event {
+    uint32_t ts_ms;  /* 0..4   CLOCK_MONOTONIC ms (wrapping u32) */
+    uint8_t  kind;   /* 4      MZD_INPUT_KIND_* */
+    uint8_t  code;   /* 5      rotary 0..=1, button 0..=17, touch slot 0..=3 */
+    uint8_t  phase;  /* 6      MZD_PHASE_* */
+    uint8_t  flags;  /* 7      MZD_INPUT_FLAG_* */
+    int16_t  x;      /* 8..10  touch x (0..=800) or rotary delta */
+    int16_t  y;      /* 10..12 touch y (0..=480) or 0 */
+    uint32_t seq;    /* 12..16 monotonic per-event sequence number */
+};
+
+/* ── 3. /run/mzd/hal.sock (16-byte Binary C-ABI + 4-byte-Aligned TLVs) ───── */
+
+#define MZD_HAL_MAGIC_VER 0x4D01u /* 'M' (0x4D) << 8 | proto_ver (0x01) */
+#define MZD_HAL_HDR_SIZE  16u
+#define MZD_TLV_HDR_SIZE  4u
+
+#define MZD_HAL_FLAG_CMD       (1u << 0)
+#define MZD_HAL_FLAG_EVENT     (1u << 1)
+#define MZD_HAL_FLAG_ACK       (1u << 2)
+#define MZD_HAL_FLAG_WANT_ACK  (1u << 3)
+#define MZD_HAL_FLAG_PERSISTED (1u << 4)
+
+#define MZD_STATUS_OK                   0u
+#define MZD_STATUS_UNSUPPORTED          1u
+#define MZD_STATUS_DISABLED_BY_POLICY   2u
+#define MZD_STATUS_INHIBITED_BY_REVERSE 3u
+#define MZD_STATUS_INHIBITED_BY_TBT     4u
+#define MZD_STATUS_BLOCKED_BY_INTERLOCK 5u
+#define MZD_STATUS_INVALID_VALUE        6u
+#define MZD_STATUS_BAD_REQUEST          7u
+#define MZD_STATUS_UNKNOWN_OPCODE       8u
+
+/* Events (mzdd -> Guest) */
+#define MZD_OP_EVT_HELLO              0x0001u
+#define MZD_OP_EVT_REVERSE            0x0002u
+#define MZD_OP_EVT_CAMERA             0x0003u
+#define MZD_OP_EVT_AUDIO              0x0004u
+#define MZD_OP_EVT_DISPLAY            0x0005u
+#define MZD_OP_EVT_POWER              0x0006u
+#define MZD_OP_EVT_DOOR_UNLOCK_WAKE   0x0007u
+#define MZD_OP_EVT_SHUTDOWN_REQUESTED 0x0008u
+#define MZD_OP_EVT_WATCHDOG_HEARTBEAT 0x0009u
+#define MZD_OP_EVT_VEHICLE            0x000Au
+#define MZD_OP_EVT_TUNER              0x000Bu
+#define MZD_OP_EVT_BLUETOOTH          0x000Cu
+#define MZD_OP_EVT_BT_SSP_REQUEST     0x000Du
+#define MZD_OP_EVT_BT_SSP_CLEARED     0x000Eu
+#define MZD_OP_EVT_VEHICLE_SETTING    0x000Fu
+#define MZD_OP_EVT_LIFECYCLE          0x0010u
+#define MZD_OP_ACK                    0x00FFu
+
+/* Commands (Guest -> mzdd) */
+#define MZD_OP_CMD_SET_VOLUME         0x0100u
+#define MZD_OP_CMD_ADJUST_VOLUME      0x0101u
+#define MZD_OP_CMD_SET_MUTE           0x0102u
+#define MZD_OP_CMD_SET_AUDIO_FOCUS    0x0103u
+#define MZD_OP_CMD_SET_VOLUME_HOLD    0x0104u
+#define MZD_OP_CMD_SET_EQ             0x0105u
+#define MZD_OP_CMD_SET_BRIGHTNESS     0x0110u
+#define MZD_OP_CMD_SET_BRIGHT_STEP    0x0111u
+#define MZD_OP_CMD_SET_NIGHT_MODE     0x0112u
+#define MZD_OP_CMD_SET_SCREEN_OFF     0x0113u
+#define MZD_OP_CMD_SET_SCREEN_TIMEOUT 0x0114u
+#define MZD_OP_CMD_CLAIM_DRM_MASTER   0x0115u
+#define MZD_OP_CMD_TUNE_RADIO         0x0120u
+#define MZD_OP_CMD_SEEK_RADIO         0x0121u
+#define MZD_OP_CMD_SET_HUD_NAV        0x0130u
+#define MZD_OP_CMD_SET_HUD_BRIGHTNESS 0x0131u
+#define MZD_OP_CMD_CLEAR_HUD          0x0132u
+#define MZD_OP_CMD_SET_VEH_SETTING    0x0140u
+#define MZD_OP_CMD_BT_START_PAIRING   0x0150u
+#define MZD_OP_CMD_BT_CANCEL_PAIRING  0x0151u
+#define MZD_OP_CMD_BT_RESPOND_SSP     0x0152u
+#define MZD_OP_CMD_BT_CONNECT         0x0153u
+#define MZD_OP_CMD_BT_DISCONNECT      0x0154u
+#define MZD_OP_CMD_BT_FORGET          0x0155u
+#define MZD_OP_CMD_BT_CLEAR_ALL       0x0156u
+#define MZD_OP_CMD_POWER_HOLD         0x0160u
+#define MZD_OP_CMD_GUEST_READY        0x0161u
+#define MZD_OP_CMD_POWERDOWN_READY    0x0162u
+#define MZD_OP_CMD_GUEST_HEARTBEAT    0x0163u
+#define MZD_OP_CMD_SYNC_GUEST_STORAGE 0x0164u
+#define MZD_OP_CMD_REBOOT_STOCK       0x0165u
+#define MZD_OP_CMD_UNINSTALL          0x0166u
+#define MZD_OP_CMD_USB_UPDATE         0x0167u
+#define MZD_OP_CMD_CAM_TEST_PATTERN   0x0170u
+/* Simulator-only inject (real mzdd ALWAYS replies MZD_STATUS_UNSUPPORTED) */
+#define MZD_OP_CMD_SIM_INJECT         0x0F00u
+
+#define MZD_SIM_INJECT_REVERSE        1u
+#define MZD_SIM_INJECT_ACC            2u
+#define MZD_SIM_INJECT_DOOR_UNLOCK    3u
+#define MZD_SIM_INJECT_BATTERY_MV     4u
+#define MZD_SIM_INJECT_VEHICLE        5u
+#define MZD_SIM_INJECT_ILLUMINATION   6u
+#define MZD_SIM_INJECT_INPUT          7u
+#define MZD_SIM_INJECT_TUNER          8u
+#define MZD_SIM_INJECT_AMP_PROFILE    9u
+#define MZD_SIM_INJECT_CAMERA_SIGNAL  10u
+
+/* 4-byte-aligned Netlink-style TLV tags */
+#define MZD_TLV_DETAIL_TEXT        0x0001u
+#define MZD_TLV_BOARD_ID           0x0002u
+#define MZD_TLV_GUEST_STORAGE_PATH 0x0003u
+#define MZD_TLV_AUDIO_EQ_DESC      0x0004u
+#define MZD_TLV_VEH_SETTING_DESC   0x0005u
+#define MZD_TLV_LAST_WAKE          0x0006u
+#define MZD_TLV_STATION_NAME       0x0007u
+#define MZD_TLV_RADIO_TEXT         0x0008u
+#define MZD_TLV_PTY_TEXT           0x0009u
+#define MZD_TLV_BT_ADAPTER_NAME    0x000Au
+#define MZD_TLV_BT_DEVICE          0x000Bu
+#define MZD_TLV_BT_FAULT           0x000Cu
+#define MZD_TLV_BT_ADDRESS         0x000Du
+#define MZD_TLV_BT_NAME            0x000Eu
+#define MZD_TLV_SETTING_KEY        0x000Fu
+#define MZD_TLV_HUD_MANEUVER       0x0010u
+#define MZD_TLV_HUD_ROAD           0x0011u
+#define MZD_TLV_EQ_ENTRY           0x0012u
+
+/* HAL Enumeration Constants */
+#define MZD_CAP_UNSUPPORTED         0u
+#define MZD_CAP_VERIFIED            1u
+#define MZD_CAP_OPT_IN_EXPERIMENTAL 2u
+
+#define MZD_EQ_BASS         0u
+#define MZD_EQ_TREBLE       1u
+#define MZD_EQ_FADE         2u
+#define MZD_EQ_BALANCE      3u
+#define MZD_EQ_SPEED_VOLUME 4u
+#define MZD_EQ_CENTERPOINT  5u
+#define MZD_EQ_AUDIOPILOT   6u
+
+#define MZD_STORAGE_MEMORY    0u
+#define MZD_STORAGE_BOOT1     1u
+#define MZD_STORAGE_REMOVABLE 2u
+
+#define MZD_REV_SRC_GPIO 0u
+#define MZD_REV_SRC_VIP  1u
+#define MZD_REV_SRC_SIM  2u
+
+#define MZD_VID_STD_UNKNOWN 0u
+#define MZD_VID_STD_NTSC    1u
+#define MZD_VID_STD_PAL     2u
+
+#define MZD_SHUTDOWN_ACC_OFF     0u
+#define MZD_SHUTDOWN_LOW_VOLTAGE 1u
+#define MZD_SHUTDOWN_THERMAL     2u
+#define MZD_SHUTDOWN_USER        3u
+
+#define MZD_BAND_FM 0u
+#define MZD_BAND_AM 1u
+
+#define MZD_NIGHT_AUTO  0u
+#define MZD_NIGHT_DAY   1u
+#define MZD_NIGHT_NIGHT 2u
+
+#define MZD_HUD_SRC_CARPLAY     0u
+#define MZD_HUD_SRC_NATIVE_MAPS 1u
+#define MZD_HUD_SRC_GUEST       2u
+
+#define MZD_INTERLOCK_NONE              0u
+#define MZD_INTERLOCK_REVERSE           1u
+#define MZD_INTERLOCK_NOT_PARKED        2u
+#define MZD_INTERLOCK_ACC_OFF           3u
+#define MZD_INTERLOCK_LOW_BATTERY       4u
+#define MZD_INTERLOCK_STALE_VIP         5u
+#define MZD_INTERLOCK_UNVERIFIED_BACKUP 6u
+
+#define MZD_SETTING_KIND_BOOL 0u
+#define MZD_SETTING_KIND_INT  1u
+
+#define MZD_HELLO_CAP_BACKUP_CAMERA (1u << 0)
+#define MZD_HELLO_CAP_CARPLAY       (1u << 1)
+#define MZD_HELLO_CAP_TUNER         (1u << 2)
+#define MZD_HELLO_CAP_HUD_LIVE_TX   (1u << 3)
+#define MZD_HELLO_CAP_BOSE_AMP      (1u << 4)
+
+struct mzd_hal_hdr {
+    uint16_t magic_ver;   /* 0..2   MZD_HAL_MAGIC_VER (0x4D01) */
+    uint16_t op;          /* 2..4   MZD_OP_* */
+    uint16_t flags;       /* 4..6   MZD_HAL_FLAG_* */
+    uint16_t status;      /* 6..8   MZD_STATUS_* (on ACK frames; 0 otherwise) */
+    uint32_t id;          /* 8..12  correlation ID (0 = unsolicited) */
+    uint32_t payload_len; /* 12..16 payload length in bytes (<= 16384) */
+};
+
+struct mzd_tlv_hdr {
+    uint16_t tag;         /* 0..2   MZD_TLV_* */
+    uint16_t len;         /* 2..4   unpadded value length; next TLV at +align4(len) */
+};
+
+/* Fixed LE payloads matching Rust `mzd-protocol::hal` 1:1 (zero implicit padding) */
+
+struct mzd_evt_hello {
+    uint16_t display_w;       /* 0..2 */
+    uint16_t display_h;       /* 2..4 */
+    uint32_t caps_flags;      /* 4..8   MZD_HELLO_CAP_* */
+    uint8_t  hud_support;     /* 8      MZD_CAP_* */
+    uint8_t  max_volume;      /* 9      63 or 100 */
+    uint8_t  storage_backing; /* 10     MZD_STORAGE_* */
+    uint8_t  _pad0;           /* 11     0 */
+    uint32_t _pad1;           /* 12..16 0 */
+    uint64_t quota_bytes;     /* 16..24 Guest storage quota */
+};
+
+struct mzd_tlv_eq_desc {
+    uint8_t  param;   /* 0 MZD_EQ_* */
+    uint8_t  support; /* 1 MZD_CAP_* */
+    int8_t   min;     /* 2 */
+    int8_t   max;     /* 3 */
+    int8_t   def_val; /* 4 */
+    uint8_t  live_tx; /* 5 0 or 1 */
+    uint16_t _pad;    /* 6..8 0 */
+};
+
+struct mzd_evt_reverse {
+    uint8_t engaged; /* 0 0 or 1 */
+    uint8_t source;  /* 1 MZD_REV_SRC_* */
+    uint8_t _pad[2]; /* 2..4 0 */
+};
+
+struct mzd_evt_camera {
+    uint8_t signal;     /* 0 MZD_CAM_SIG_* */
+    uint8_t standard;   /* 1 MZD_VID_STD_* */
+    uint8_t power_good; /* 2 0 or 1 */
+    uint8_t _pad;       /* 3 0 */
+};
+
+struct mzd_evt_audio {
+    uint8_t active_stream;  /* 0 MZD_STREAM_* */
+    uint8_t latched_stream; /* 1 MZD_STREAM_* */
+    uint8_t volume;         /* 2 */
+    uint8_t media_volume;   /* 3 */
+    uint8_t nav_volume;     /* 4 */
+    uint8_t call_volume;    /* 5 */
+    uint8_t max_volume;     /* 6 */
+    uint8_t flags;          /* 7 bit0=muted, bit1=ducked, bit2=mic_en, bit3=bose */
+    uint8_t _reserved[4];   /* 8..12 0 */
+};
+
+struct mzd_evt_display {
+    uint8_t backlight_pct; /* 0 0..=100 */
+    uint8_t scrim_alpha;   /* 1 0..=255 */
+    uint8_t flags;         /* 2 bit0=night, bit1=screen_off, bit2=drm_failover, bit3=rev_ovr */
+    uint8_t _pad;          /* 3 0 */
+    uint8_t _reserved[4];  /* 4..8 0 */
+};
+
+struct mzd_evt_power {
+    uint8_t  ignition;     /* 0 MZD_IGN_* */
+    uint8_t  flags;        /* 1 bit0=acc_on, bit1=prewake, bit2=stealth_dark, bit3=quiescing */
+    uint16_t battery_mv;   /* 2..4 0=unknown/invalid, else <= 20000 */
+    uint8_t  _reserved[4]; /* 4..8 0 */
+};
+
+struct mzd_evt_shutdown {
+    uint8_t  reason;      /* 0 MZD_SHUTDOWN_* */
+    uint8_t  _pad[3];     /* 1..4 0 */
+    uint32_t deadline_ms; /* 4..8 Guest flush budget (250 ms) */
+};
+
+struct mzd_evt_watchdog {
+    uint32_t seq;       /* 0..4 */
+    uint32_t _pad;      /* 4..8 0 */
+    uint64_t uptime_ms; /* 8..16 */
+};
+
+struct mzd_evt_vehicle {
+    uint16_t speed_kph_x10;    /* 0..2 */
+    int16_t  steering_deg_x10; /* 2..4 */
+    uint8_t  gear;             /* 4 MZD_GEAR_* */
+    uint8_t  dimmer_level;     /* 5 */
+    uint8_t  flags;            /* 6 bit0=parking_brake, bit1=night_mode */
+    uint8_t  _pad;             /* 7 0 */
+    uint8_t  _reserved[4];     /* 8..12 0 */
+};
+
+struct mzd_evt_tuner {
+    uint32_t freq_khz;      /* 0..4 */
+    uint8_t  band;          /* 4 MZD_BAND_* */
+    uint8_t  signal;        /* 5 0..=100 */
+    uint8_t  hd_subchannel; /* 6 0xFF=none */
+    uint8_t  flags;         /* 7 bit0=stereo */
+    uint8_t  _reserved[4];  /* 8..12 0 */
+};
+
+struct mzd_evt_bluetooth {
+    uint16_t remaining_s;  /* 0..2 */
+    uint8_t  flags;        /* 2 bit0=discoverable, bit1=pairable */
+    uint8_t  _pad;         /* 3 0 */
+    uint8_t  _reserved[4]; /* 4..8 0 */
+};
+
+struct mzd_evt_bt_ssp {
+    uint32_t passkey; /* 0..4 0..=999999 */
+};
+
+struct mzd_setting_payload {
+    uint8_t value_kind; /* 0 MZD_SETTING_KIND_* */
+    uint8_t _pad[3];    /* 1..4 0 */
+    int32_t value_i32;  /* 4..8 bool: 0/1; int: signed i32 */
+};
+
+struct mzd_evt_lifecycle {
+    uint8_t storage;         /* 0 MZD_STORAGE_* */
+    uint8_t interlock_block; /* 1 MZD_INTERLOCK_* */
+    uint8_t flags;           /* 2 bit0=reboot_stock, bit1=uninstall, bit2=usb_upd, bit3=notice */
+    uint8_t _pad;            /* 3 0 */
+    uint8_t _reserved[4];    /* 4..8 0 */
+};
+
+struct mzd_cmd_set_volume {
+    uint8_t level;   /* 0   0..=max_volume */
+    uint8_t stream;  /* 1   MZD_STREAM_* or 0xFF for active latched stream */
+    uint8_t _pad[2]; /* 2..4 0 */
+};
+
+struct mzd_cmd_screen_off_timeout {
+    uint16_t seconds;      /* 0..2 0=off, 15|30|60|120 */
+    uint8_t  wake_for_nav; /* 2    0=false, 1=true, 0xFF=unchanged */
+    uint8_t  _pad;         /* 3    0 */
+};
+
+struct mzd_cmd_tune_radio {
+    uint32_t freq_khz; /* 0..4 */
+    uint8_t  band;     /* 4    MZD_BAND_* */
+    uint8_t  _pad[3];  /* 5..8 0 */
+};
+
+struct mzd_cmd_hud_nav {
+    uint32_t distance_m;      /* 0..4 */
+    uint16_t speed_limit_kph; /* 4..6 0=none */
+    uint8_t  source;          /* 6    MZD_HUD_SRC_* */
+    uint8_t  _pad;            /* 7    0 */
+};
+
+struct mzd_sim_inject_hdr {
+    uint8_t kind;    /* 0    MZD_SIM_INJECT_* */
+    uint8_t _pad[3]; /* 1..4 0 */
+};
+
+/* ── 4. /run/mzd/camera.sock & /run/mzd/video.sock (DMABUF C-ABI) ────────── */
+
+#define MZD_DMABUF_CMD_REGISTER_V1 1u
+#define MZD_DMABUF_CMD_PRESENT     2u
+#define MZD_DMABUF_CMD_STOP        3u
+#define MZD_DMABUF_CMD_REGISTER_V2 4u
+#define MZD_DMABUF_CMD_RELEASE     10u
+
+#define MZD_FOURCC_RG16 0x36314752u /* 'RG16' DRM_FORMAT_RGB565 */
+#define MZD_FOURCC_NV12 0x3231564Eu /* 'NV12' DRM_FORMAT_NV12 */
+#define MZD_FOURCC_YU12 0x32315559u /* 'YU12' DRM_FORMAT_YUV420 */
+
+#define MZD_PRESENT_FLAG_RIGHT_EDGE_LUMA 0x100u
+#define MZD_PRESENT_FLAG_CAM_SIGNAL      0x200u
+
+struct mzd_dmabuf_reg_v1 {
+    uint32_t cmd;       /* MZD_DMABUF_CMD_REGISTER_V1 (1) */
+    uint32_t count;     /* 1..=16 (matching SCM_RIGHTS FD count) */
+    uint32_t width;
+    uint32_t height;
+    uint32_t y_stride;
+    uint32_t u_offset;
+    uint32_t v_offset;
+    uint32_t uv_stride;
+    uint32_t buf_size;
+};
+
+struct mzd_dmabuf_reg_v2 {
+    uint32_t cmd;       /* MZD_DMABUF_CMD_REGISTER_V2 (4) */
+    uint32_t count;     /* 1..=16 (matching SCM_RIGHTS FD count) */
+    uint32_t width;
+    uint32_t height;
+    uint32_t y_stride;
+    uint32_t u_offset;
+    uint32_t v_offset;
+    uint32_t uv_stride;
+    uint32_t buf_size;
+    uint32_t fourcc;    /* MZD_FOURCC_* */
+};
+
+struct mzd_dmabuf_present {
+    uint32_t cmd;       /* MZD_DMABUF_CMD_PRESENT (2) */
+    uint32_t buf_idx;
+    uint32_t seq;
+    uint32_t fps_x10;
+    uint32_t meta_word; /* 0x100|avg_y or 0x200|sig_state or 0 */
+};
+
+struct mzd_dmabuf_stop {
+    uint32_t cmd;       /* MZD_DMABUF_CMD_STOP (3) */
+};
+
+struct mzd_dmabuf_release {
+    uint32_t cmd;       /* MZD_DMABUF_CMD_RELEASE (10) */
+    uint32_t buf_idx;
+};
+
+/* ── 5. Compile-Time ABI Layout Proofs (C11 + C++11/17) ──────────────────── */
+
+MZD_STATIC_ASSERT(sizeof(struct mzd_state_shm) == 64, "mzd_state_shm must be 64 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_state_shm) == 64, "mzd_state_shm must be 64-byte aligned");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, seq) == 8, "seq offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, flags) == 12, "flags offset must be 12");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, mono_ms) == 16, "mono_ms offset must be 16");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, battery_mv) == 24, "battery_mv offset must be 24");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, backlight_pct) == 30, "backlight_pct offset must be 30");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, scrim_alpha) == 31, "scrim_alpha offset must be 31");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, volume) == 32, "volume offset must be 32");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, boot_phase) == 38, "boot_phase offset must be 38");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, _reserved) == 40, "_reserved offset must be 40");
+
+MZD_STATIC_ASSERT(sizeof(struct mzd_input_event) == 16, "mzd_input_event must be 16 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_input_event, kind) == 4, "kind offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_input_event, x) == 8, "x offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_input_event, seq) == 12, "seq offset must be 12");
+
+MZD_STATIC_ASSERT(sizeof(struct mzd_hal_hdr) == 16, "mzd_hal_hdr must be 16 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_hal_hdr, op) == 2, "op offset must be 2");
+MZD_STATIC_ASSERT(offsetof(struct mzd_hal_hdr, flags) == 4, "flags offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_hal_hdr, status) == 6, "status offset must be 6");
+MZD_STATIC_ASSERT(offsetof(struct mzd_hal_hdr, id) == 8, "id offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_hal_hdr, payload_len) == 12, "payload_len offset must be 12");
+MZD_STATIC_ASSERT(sizeof(struct mzd_tlv_hdr) == 4, "mzd_tlv_hdr must be 4 bytes");
+
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_hello) == 24, "mzd_evt_hello must be 24 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_hello, quota_bytes) == 16, "quota_bytes offset must be 16");
+MZD_STATIC_ASSERT(sizeof(struct mzd_tlv_eq_desc) == 8, "mzd_tlv_eq_desc must be 8 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_reverse) == 4, "mzd_evt_reverse must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_camera) == 4, "mzd_evt_camera must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_audio) == 12, "mzd_evt_audio must be 12 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_display) == 8, "mzd_evt_display must be 8 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_power) == 8, "mzd_evt_power must be 8 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_shutdown) == 8, "mzd_evt_shutdown must be 8 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_watchdog) == 16, "mzd_evt_watchdog must be 16 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_watchdog, uptime_ms) == 8, "uptime_ms offset must be 8");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_vehicle) == 12, "mzd_evt_vehicle must be 12 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_tuner) == 12, "mzd_evt_tuner must be 12 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_bluetooth) == 8, "mzd_evt_bluetooth must be 8 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_bt_ssp) == 4, "mzd_evt_bt_ssp must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_setting_payload) == 8, "mzd_setting_payload must be 8 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_lifecycle) == 8, "mzd_evt_lifecycle must be 8 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_set_volume) == 4, "mzd_cmd_set_volume must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_screen_off_timeout) == 4, "mzd_cmd_screen_off_timeout must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_tune_radio) == 8, "mzd_cmd_tune_radio must be 8 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_hud_nav) == 8, "mzd_cmd_hud_nav must be 8 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_sim_inject_hdr) == 4, "mzd_sim_inject_hdr must be 4 bytes");
+
+MZD_STATIC_ASSERT(sizeof(struct mzd_dmabuf_reg_v1) == 36, "mzd_dmabuf_reg_v1 must be 36 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_dmabuf_reg_v2) == 40, "mzd_dmabuf_reg_v2 must be 40 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_dmabuf_present) == 20, "mzd_dmabuf_present must be 20 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_dmabuf_stop) == 4, "mzd_dmabuf_stop must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_dmabuf_release) == 8, "mzd_dmabuf_release must be 8 bytes");
+
+/* ── 6. Inline Lock-Free Seqlock Reader (C11, < 50 ns) ───────────────────── */
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+
+MZD_UNUSED static inline bool mzd_state_shm_read(const struct mzd_state_shm *shm,
+                                                 struct mzd_state_shm *out) {
+    const _Atomic uint32_t *words = (const _Atomic uint32_t *)(const void *)shm;
+    uint32_t dst[16];
+    for (unsigned attempt = 0; attempt < 64u; ++attempt) {
+        uint32_t s1 = atomic_load_explicit(&words[2], memory_order_acquire);
+        if (s1 & 1u) {
+            continue;
+        }
+        for (size_t i = 0; i < 16u; ++i) {
+            dst[i] = atomic_load_explicit(&words[i], memory_order_relaxed);
+        }
+        atomic_thread_fence(memory_order_acquire);
+        uint32_t s2 = atomic_load_explicit(&words[2], memory_order_relaxed);
+        if (s1 == s2) {
+            uint8_t *raw_out = (uint8_t *)(void *)out;
+            const uint8_t *raw_src = (const uint8_t *)(const void *)dst;
+            for (size_t b = 0; b < sizeof(*out); ++b) {
+                raw_out[b] = raw_src[b];
+            }
+            return (out->magic[0] == 'M' && out->magic[1] == 'Z' &&
+                    out->magic[2] == 'D' && out->magic[3] == 'S' &&
+                    out->version == MZD_STATE_VERSION &&
+                    out->size_bytes == MZD_STATE_SIZE_BYTES);
+        }
+    }
+    return false;
+}
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MZD_KIT_PROTOCOL_V1_H */

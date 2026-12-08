@@ -1,0 +1,3503 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `/run/mzd/hal.sock` — Zero-dependency binary C-ABI + TLV control & metadata protocol (`v1`).
+//!
+//! Wire format (`sdk/include/mzd.h` `struct mzd_hal_hdr`):
+//! - 16-byte fixed little-endian header: `[magic_ver: u16 = 0x4D01][op: u16][flags: u16][status: u16][id: u32][payload_len: u32]`
+//! - Fixed little-endian C-ABI payload (multiple of 4 bytes, zero implicit padding)
+//! - Optional 4-byte-aligned Netlink-style TLVs (`[tag: u16][len: u16][val][0..3 pad]`) for strings,
+//!   descriptor lists, and additive v1 fields (unknown TLV tags are skipped cleanly).
+//!
+//! Transport: `AF_UNIX` `SOCK_SEQPACKET` on Linux (CMU + `mzd-vm`) and length-framed `AF_UNIX`
+//! `SOCK_STREAM` on macOS dev/sim (`mzdd-sim`) carrying the exact same `[hdr(16) || payload]` bytes.
+//! 100 Hz touch / rotary / buttons NEVER travel over `hal.sock` — use [`crate::input`] instead.
+
+use crate::dmabuf::CameraSignalState;
+use crate::input::MzdInputEvent;
+use crate::tlv::{push_tlv, push_tlv_str, tlv_as_str, TlvError, TlvIter};
+use crate::MAX_HAL_PAYLOAD_BYTES;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::mem::{offset_of, size_of};
+use std::os::unix::io::RawFd;
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+/// Magic + protocol version word: `'M' (0x4D) << 8 | 0x01`.
+pub const MZD_HAL_MAGIC_VER: u16 = 0x4D01;
+/// Fixed header size in bytes (`struct mzd_hal_hdr`).
+pub const MZD_HAL_HDR_SIZE: usize = 16;
+
+/// Bitmask flags for [`MzdHalHdr::flags`].
+pub struct HalFlags;
+
+impl HalFlags {
+    pub const CMD: u16 = 1 << 0;
+    pub const EVENT: u16 = 1 << 1;
+    pub const ACK: u16 = 1 << 2;
+    pub const WANT_ACK: u16 = 1 << 3;
+    pub const PERSISTED: u16 = 1 << 4;
+}
+
+/// Netlink-style 4-byte-aligned TLV tags used inside `/run/mzd/hal.sock` payloads.
+pub mod tlv_tags {
+    pub const DETAIL_TEXT: u16 = 0x0001;
+    pub const BOARD_ID: u16 = 0x0002;
+    pub const GUEST_STORAGE_PATH: u16 = 0x0003;
+    pub const AUDIO_EQ_DESC: u16 = 0x0004;
+    pub const VEH_SETTING_DESC: u16 = 0x0005;
+    pub const LAST_WAKE: u16 = 0x0006;
+    pub const STATION_NAME: u16 = 0x0007;
+    pub const RADIO_TEXT: u16 = 0x0008;
+    pub const PTY_TEXT: u16 = 0x0009;
+    pub const BT_ADAPTER_NAME: u16 = 0x000A;
+    pub const BT_DEVICE: u16 = 0x000B;
+    pub const BT_FAULT: u16 = 0x000C;
+    pub const BT_ADDRESS: u16 = 0x000D;
+    pub const BT_NAME: u16 = 0x000E;
+    pub const SETTING_KEY: u16 = 0x000F;
+    pub const HUD_MANEUVER: u16 = 0x0010;
+    pub const HUD_ROAD: u16 = 0x0011;
+    pub const EQ_ENTRY: u16 = 0x0012;
+}
+
+/// Exact 16-byte binary frame header (`struct mzd_hal_hdr` in `sdk/include/mzd.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MzdHalHdr {
+    pub magic_ver: u16,
+    pub op: u16,
+    pub flags: u16,
+    pub status: u16,
+    pub id: u32,
+    pub payload_len: u32,
+}
+
+const _: () = {
+    assert!(size_of::<MzdHalHdr>() == MZD_HAL_HDR_SIZE);
+    assert!(offset_of!(MzdHalHdr, magic_ver) == 0);
+    assert!(offset_of!(MzdHalHdr, op) == 2);
+    assert!(offset_of!(MzdHalHdr, flags) == 4);
+    assert!(offset_of!(MzdHalHdr, status) == 6);
+    assert!(offset_of!(MzdHalHdr, id) == 8);
+    assert!(offset_of!(MzdHalHdr, payload_len) == 12);
+};
+
+impl MzdHalHdr {
+    #[inline]
+    pub const fn new(op: u16, flags: u16, status: u16, id: u32, payload_len: u32) -> Self {
+        Self {
+            magic_ver: MZD_HAL_MAGIC_VER,
+            op,
+            flags,
+            status,
+            id,
+            payload_len,
+        }
+    }
+
+    #[inline]
+    pub fn to_le_bytes(self) -> [u8; MZD_HAL_HDR_SIZE] {
+        let mut out = [0u8; MZD_HAL_HDR_SIZE];
+        out[0..2].copy_from_slice(&self.magic_ver.to_le_bytes());
+        out[2..4].copy_from_slice(&self.op.to_le_bytes());
+        out[4..6].copy_from_slice(&self.flags.to_le_bytes());
+        out[6..8].copy_from_slice(&self.status.to_le_bytes());
+        out[8..12].copy_from_slice(&self.id.to_le_bytes());
+        out[12..16].copy_from_slice(&self.payload_len.to_le_bytes());
+        out
+    }
+
+    #[inline]
+    pub fn from_le_bytes(raw: &[u8; MZD_HAL_HDR_SIZE]) -> Self {
+        Self {
+            magic_ver: u16::from_le_bytes([raw[0], raw[1]]),
+            op: u16::from_le_bytes([raw[2], raw[3]]),
+            flags: u16::from_le_bytes([raw[4], raw[5]]),
+            status: u16::from_le_bytes([raw[6], raw[7]]),
+            id: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            payload_len: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+        }
+    }
+}
+
+/// Wire opcodes for `/run/mzd/hal.sock` (`MZD_OP_*` in `sdk/include/mzd.h`).
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HalOpcode {
+    // Events (`mzdd` -> Guest)
+    EvtHello = 0x0001,
+    EvtReverse = 0x0002,
+    EvtCamera = 0x0003,
+    EvtAudio = 0x0004,
+    EvtDisplay = 0x0005,
+    EvtPower = 0x0006,
+    EvtDoorUnlockWake = 0x0007,
+    EvtShutdownRequested = 0x0008,
+    EvtWatchdogHeartbeat = 0x0009,
+    EvtVehicle = 0x000A,
+    EvtTuner = 0x000B,
+    EvtBluetooth = 0x000C,
+    EvtBtSspRequest = 0x000D,
+    EvtBtSspCleared = 0x000E,
+    EvtVehicleSetting = 0x000F,
+    EvtLifecycle = 0x0010,
+    Ack = 0x00FF,
+
+    // Commands (Guest -> `mzdd`)
+    CmdSetVolume = 0x0100,
+    CmdAdjustVolume = 0x0101,
+    CmdSetMute = 0x0102,
+    CmdSetAudioFocus = 0x0103,
+    CmdSetVolumeHudHold = 0x0104,
+    CmdSetEq = 0x0105,
+    CmdSetBrightness = 0x0110,
+    CmdSetBrightnessStep = 0x0111,
+    CmdSetNightMode = 0x0112,
+    CmdSetScreenOff = 0x0113,
+    CmdSetScreenOffTimeout = 0x0114,
+    CmdClaimDrmMaster = 0x0115,
+    CmdTuneRadio = 0x0120,
+    CmdSeekRadio = 0x0121,
+    CmdSetHudNav = 0x0130,
+    CmdSetHudBrightness = 0x0131,
+    CmdClearHud = 0x0132,
+    CmdSetVehicleSetting = 0x0140,
+    CmdBtStartPairing = 0x0150,
+    CmdBtCancelPairing = 0x0151,
+    CmdBtRespondSsp = 0x0152,
+    CmdBtConnect = 0x0153,
+    CmdBtDisconnect = 0x0154,
+    CmdBtForget = 0x0155,
+    CmdBtClearAll = 0x0156,
+    CmdPowerHold = 0x0160,
+    CmdGuestReady = 0x0161,
+    CmdPowerdownReady = 0x0162,
+    CmdGuestHeartbeat = 0x0163,
+    CmdSyncGuestStorage = 0x0164,
+    CmdRebootStock = 0x0165,
+    CmdUninstall = 0x0166,
+    CmdUsbUpdate = 0x0167,
+    CmdCameraTestPattern = 0x0170,
+
+    // Simulator-only injection (real `mzdd` ALWAYS returns `AckStatus::Unsupported`)
+    CmdSimInject = 0x0F00,
+}
+
+impl TryFrom<u16> for HalOpcode {
+    type Error = u16;
+    fn try_from(v: u16) -> Result<Self, u16> {
+        match v {
+            0x0001 => Ok(Self::EvtHello),
+            0x0002 => Ok(Self::EvtReverse),
+            0x0003 => Ok(Self::EvtCamera),
+            0x0004 => Ok(Self::EvtAudio),
+            0x0005 => Ok(Self::EvtDisplay),
+            0x0006 => Ok(Self::EvtPower),
+            0x0007 => Ok(Self::EvtDoorUnlockWake),
+            0x0008 => Ok(Self::EvtShutdownRequested),
+            0x0009 => Ok(Self::EvtWatchdogHeartbeat),
+            0x000A => Ok(Self::EvtVehicle),
+            0x000B => Ok(Self::EvtTuner),
+            0x000C => Ok(Self::EvtBluetooth),
+            0x000D => Ok(Self::EvtBtSspRequest),
+            0x000E => Ok(Self::EvtBtSspCleared),
+            0x000F => Ok(Self::EvtVehicleSetting),
+            0x0010 => Ok(Self::EvtLifecycle),
+            0x00FF => Ok(Self::Ack),
+            0x0100 => Ok(Self::CmdSetVolume),
+            0x0101 => Ok(Self::CmdAdjustVolume),
+            0x0102 => Ok(Self::CmdSetMute),
+            0x0103 => Ok(Self::CmdSetAudioFocus),
+            0x0104 => Ok(Self::CmdSetVolumeHudHold),
+            0x0105 => Ok(Self::CmdSetEq),
+            0x0110 => Ok(Self::CmdSetBrightness),
+            0x0111 => Ok(Self::CmdSetBrightnessStep),
+            0x0112 => Ok(Self::CmdSetNightMode),
+            0x0113 => Ok(Self::CmdSetScreenOff),
+            0x0114 => Ok(Self::CmdSetScreenOffTimeout),
+            0x0115 => Ok(Self::CmdClaimDrmMaster),
+            0x0120 => Ok(Self::CmdTuneRadio),
+            0x0121 => Ok(Self::CmdSeekRadio),
+            0x0130 => Ok(Self::CmdSetHudNav),
+            0x0131 => Ok(Self::CmdSetHudBrightness),
+            0x0132 => Ok(Self::CmdClearHud),
+            0x0140 => Ok(Self::CmdSetVehicleSetting),
+            0x0150 => Ok(Self::CmdBtStartPairing),
+            0x0151 => Ok(Self::CmdBtCancelPairing),
+            0x0152 => Ok(Self::CmdBtRespondSsp),
+            0x0153 => Ok(Self::CmdBtConnect),
+            0x0154 => Ok(Self::CmdBtDisconnect),
+            0x0155 => Ok(Self::CmdBtForget),
+            0x0156 => Ok(Self::CmdBtClearAll),
+            0x0160 => Ok(Self::CmdPowerHold),
+            0x0161 => Ok(Self::CmdGuestReady),
+            0x0162 => Ok(Self::CmdPowerdownReady),
+            0x0163 => Ok(Self::CmdGuestHeartbeat),
+            0x0164 => Ok(Self::CmdSyncGuestStorage),
+            0x0165 => Ok(Self::CmdRebootStock),
+            0x0166 => Ok(Self::CmdUninstall),
+            0x0167 => Ok(Self::CmdUsbUpdate),
+            0x0170 => Ok(Self::CmdCameraTestPattern),
+            0x0F00 => Ok(Self::CmdSimInject),
+            other => Err(other),
+        }
+    }
+}
+
+/// Fail-closed protocol errors returned by the binary codec and socket transport.
+#[derive(Debug)]
+pub enum ProtocolError {
+    Io(io::Error),
+    Tlv(TlvError),
+    BadMagic { expected: u16, actual: u16 },
+    PayloadTooLarge { max: usize, actual: usize },
+    Truncated,
+    UnknownOpcode(u16),
+    InvalidField(&'static str),
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Tlv(e) => write!(f, "TLV error: {e}"),
+            Self::BadMagic { expected, actual } => {
+                write!(
+                    f,
+                    "invalid HAL magic/version 0x{actual:04X} (expected 0x{expected:04X})"
+                )
+            }
+            Self::PayloadTooLarge { max, actual } => {
+                write!(f, "HAL payload too large ({actual} > {max} bytes)")
+            }
+            Self::Truncated => f.write_str("truncated HAL binary frame"),
+            Self::UnknownOpcode(op) => write!(f, "unknown HAL opcode 0x{op:04X}"),
+            Self::InvalidField(field) => write!(f, "invalid HAL field value: {field}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+impl From<io::Error> for ProtocolError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<TlvError> for ProtocolError {
+    fn from(e: TlvError) -> Self {
+        Self::Tlv(e)
+    }
+}
+
+/// Fail-closed capability readiness tier (`0 = Unsupported` by default).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CapabilitySupport {
+    #[default]
+    Unsupported = 0,
+    Verified = 1,
+    OptInExperimental = 2,
+}
+
+impl TryFrom<u8> for CapabilitySupport {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Unsupported),
+            1 => Ok(Self::Verified),
+            2 => Ok(Self::OptInExperimental),
+            other => Err(other),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioStream {
+    Media = 0,
+    Nav = 1,
+    Voice = 2,
+    Call = 3,
+    Chime = 4,
+}
+
+impl TryFrom<u8> for AudioStream {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Media),
+            1 => Ok(Self::Nav),
+            2 => Ok(Self::Voice),
+            3 => Ok(Self::Call),
+            4 => Ok(Self::Chime),
+            other => Err(other),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AudioEqParam {
+    Bass = 0,
+    Treble = 1,
+    Fade = 2,
+    Balance = 3,
+    SpeedVolume = 4,
+    Centerpoint = 5,
+    Audiopilot = 6,
+}
+
+impl TryFrom<u8> for AudioEqParam {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Bass),
+            1 => Ok(Self::Treble),
+            2 => Ok(Self::Fade),
+            3 => Ok(Self::Balance),
+            4 => Ok(Self::SpeedVolume),
+            5 => Ok(Self::Centerpoint),
+            6 => Ok(Self::Audiopilot),
+            other => Err(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioEqDescriptor {
+    pub param: AudioEqParam,
+    pub support: CapabilitySupport,
+    pub min: i8,
+    pub max: i8,
+    pub default: i8,
+    pub live_tx: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VehicleSettingDescriptor {
+    pub key: String,
+    pub support: CapabilitySupport,
+    /// `0` = boolean (`VehicleSettingValue::Bool`), `1` = signed 32-bit int (`VehicleSettingValue::Int`).
+    pub value_kind: u8,
+    pub live_tx: bool,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GuestStorageBacking {
+    Memory = 0,
+    Boot1 = 1,
+    Removable = 2,
+}
+
+impl TryFrom<u8> for GuestStorageBacking {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Memory),
+            1 => Ok(Self::Boot1),
+            2 => Ok(Self::Removable),
+            other => Err(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestStorageInfo {
+    pub path: String,
+    pub backing: GuestStorageBacking,
+    pub quota_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HalHello {
+    pub board_id: String,
+    pub display: [u16; 2],
+    pub has_backup_camera: bool,
+    pub has_carplay: bool,
+    pub has_tuner: bool,
+    pub hud_support: CapabilitySupport,
+    pub hud_live_tx_enabled: bool,
+    pub bose_amp: bool,
+    pub max_volume: u8,
+    pub audio_eq: Vec<AudioEqDescriptor>,
+    pub vehicle_settings: Vec<VehicleSettingDescriptor>,
+    pub guest_storage: GuestStorageInfo,
+}
+
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AckStatus {
+    Ok = 0,
+    Unsupported = 1,
+    DisabledByPolicy = 2,
+    InhibitedByReverse = 3,
+    InhibitedByTbtOwner = 4,
+    BlockedByInterlock = 5,
+    InvalidValue = 6,
+    BadRequest = 7,
+    UnknownOpcode = 8,
+}
+
+impl TryFrom<u16> for AckStatus {
+    type Error = u16;
+    fn try_from(v: u16) -> Result<Self, u16> {
+        match v {
+            0 => Ok(Self::Ok),
+            1 => Ok(Self::Unsupported),
+            2 => Ok(Self::DisabledByPolicy),
+            3 => Ok(Self::InhibitedByReverse),
+            4 => Ok(Self::InhibitedByTbtOwner),
+            5 => Ok(Self::BlockedByInterlock),
+            6 => Ok(Self::InvalidValue),
+            7 => Ok(Self::BadRequest),
+            8 => Ok(Self::UnknownOpcode),
+            other => Err(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HalAck {
+    pub status: AckStatus,
+    pub detail: String,
+    pub persisted: bool,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReverseSource {
+    Gpio = 0,
+    Vip = 1,
+    Sim = 2,
+}
+
+impl TryFrom<u8> for ReverseSource {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Gpio),
+            1 => Ok(Self::Vip),
+            2 => Ok(Self::Sim),
+            other => Err(other),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum VideoStandard {
+    #[default]
+    Unknown = 0,
+    Ntsc = 1,
+    Pal = 2,
+}
+
+impl TryFrom<u8> for VideoStandard {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Unknown),
+            1 => Ok(Self::Ntsc),
+            2 => Ok(Self::Pal),
+            other => Err(other),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IgnitionState {
+    Off = 0,
+    Acc = 1,
+    Run = 2,
+    Start = 3,
+}
+
+impl TryFrom<u8> for IgnitionState {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Off),
+            1 => Ok(Self::Acc),
+            2 => Ok(Self::Run),
+            3 => Ok(Self::Start),
+            other => Err(other),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShutdownReason {
+    AccOff = 0,
+    LowVoltage = 1,
+    Thermal = 2,
+    User = 3,
+}
+
+impl TryFrom<u8> for ShutdownReason {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::AccOff),
+            1 => Ok(Self::LowVoltage),
+            2 => Ok(Self::Thermal),
+            3 => Ok(Self::User),
+            other => Err(other),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum VehicleGear {
+    #[default]
+    Unknown = 0,
+    Park = 1,
+    Reverse = 2,
+    Neutral = 3,
+    Drive = 4,
+    Low = 5,
+}
+
+impl TryFrom<u8> for VehicleGear {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Unknown),
+            1 => Ok(Self::Park),
+            2 => Ok(Self::Reverse),
+            3 => Ok(Self::Neutral),
+            4 => Ok(Self::Drive),
+            5 => Ok(Self::Low),
+            other => Err(other),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RadioBand {
+    Fm = 0,
+    Am = 1,
+}
+
+impl TryFrom<u8> for RadioBand {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Fm),
+            1 => Ok(Self::Am),
+            other => Err(other),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NightModePolicy {
+    Auto = 0,
+    Day = 1,
+    Night = 2,
+}
+
+impl TryFrom<u8> for NightModePolicy {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Auto),
+            1 => Ok(Self::Day),
+            2 => Ok(Self::Night),
+            other => Err(other),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HudGuidanceSource {
+    Carplay = 0,
+    NativeMaps = 1,
+    Guest = 2,
+}
+
+impl TryFrom<u8> for HudGuidanceSource {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Carplay),
+            1 => Ok(Self::NativeMaps),
+            2 => Ok(Self::Guest),
+            other => Err(other),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum InterlockBlock {
+    #[default]
+    None = 0,
+    Reverse = 1,
+    NotParked = 2,
+    AccOff = 3,
+    LowBattery = 4,
+    StaleVip = 5,
+    UnverifiedBackup = 6,
+}
+
+impl TryFrom<u8> for InterlockBlock {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Reverse),
+            2 => Ok(Self::NotParked),
+            3 => Ok(Self::AccOff),
+            4 => Ok(Self::LowBattery),
+            5 => Ok(Self::StaleVip),
+            6 => Ok(Self::UnverifiedBackup),
+            other => Err(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VehicleSettingValue {
+    Bool(bool),
+    Int(i32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluetoothDevice {
+    pub address: String,
+    pub name: String,
+    pub connected: bool,
+    pub connecting: bool,
+}
+
+/// Low-rate events emitted by `mzdd` on `/run/mzd/hal.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HalEvent {
+    Reverse {
+        engaged: bool,
+        source: ReverseSource,
+    },
+    Camera {
+        signal: CameraSignalState,
+        standard: VideoStandard,
+        power_good: bool,
+    },
+    Audio {
+        active_stream: AudioStream,
+        latched_stream: AudioStream,
+        volume: u8,
+        media_volume: u8,
+        nav_volume: u8,
+        call_volume: u8,
+        max_volume: u8,
+        muted: bool,
+        ducked: bool,
+        mic_enabled: bool,
+        bose_amp: bool,
+        eq: BTreeMap<AudioEqParam, i8>,
+    },
+    Display {
+        backlight_pct: u8,
+        scrim_alpha: u8,
+        night_mode: bool,
+        screen_off: bool,
+        drm_failover: bool,
+        reverse_override: bool,
+        last_wake: Option<String>,
+    },
+    Power {
+        acc_on: bool,
+        ignition: IgnitionState,
+        battery_mv: Option<u16>,
+        prewake_active: bool,
+        stealth_dark: bool,
+        quiescing: bool,
+    },
+    DoorUnlockWake,
+    ShutdownRequested {
+        reason: ShutdownReason,
+        deadline_ms: u32,
+    },
+    WatchdogHeartbeat {
+        seq: u32,
+        uptime_ms: u64,
+    },
+    Vehicle {
+        speed_kph_x10: u16,
+        gear: VehicleGear,
+        parking_brake: bool,
+        steering_deg_x10: i16,
+        night_mode: bool,
+        dimmer_level: u8,
+    },
+    Tuner {
+        band: RadioBand,
+        freq_khz: u32,
+        station: Option<String>,
+        radio_text: Option<String>,
+        pty: Option<String>,
+        stereo: bool,
+        signal: u8,
+        hd_subchannel: Option<u8>,
+    },
+    Bluetooth {
+        adapter_name: String,
+        discoverable: bool,
+        remaining_s: u16,
+        pairable: bool,
+        devices: Vec<BluetoothDevice>,
+        fault: Option<String>,
+    },
+    BtSspRequest {
+        address: String,
+        name: String,
+        passkey: u32,
+    },
+    BtSspCleared,
+    VehicleSetting {
+        key: String,
+        value: VehicleSettingValue,
+    },
+    Lifecycle {
+        storage: GuestStorageBacking,
+        can_reboot_stock: bool,
+        can_uninstall: bool,
+        usb_update_ready: bool,
+        first_boot_notice: bool,
+        interlock_block: InterlockBlock,
+    },
+}
+
+/// Simulator-only hardware injection event (`0x0F00`, honored ONLY by `mzdd-sim`;
+/// real in-car `mzdd` ALWAYS fails closed with [`AckStatus::Unsupported`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimInject {
+    Reverse {
+        engaged: bool,
+        source: ReverseSource,
+    },
+    Acc {
+        on: bool,
+        ignition: IgnitionState,
+    },
+    DoorUnlockWake,
+    BatteryMv {
+        mv: u16,
+    },
+    Vehicle {
+        speed_kph_x10: u16,
+        steering_deg_x10: i16,
+        gear: VehicleGear,
+        parking_brake: bool,
+    },
+    Illumination {
+        night_mode: bool,
+        dimmer_level: u8,
+    },
+    Input(MzdInputEvent),
+    Tuner {
+        band: RadioBand,
+        freq_khz: u32,
+        signal: u8,
+        stereo: bool,
+        station: Option<String>,
+        radio_text: Option<String>,
+    },
+    AmpProfile {
+        bose_amp: bool,
+    },
+    CameraSignal {
+        signal: CameraSignalState,
+        standard: VideoStandard,
+        power_good: bool,
+    },
+}
+
+/// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HalCommand {
+    SetVolume {
+        level: u8,
+        /// `None` targets the active latched stream; `Some(s)` targets stream `s` directly.
+        stream: Option<AudioStream>,
+    },
+    AdjustVolume {
+        delta: i32,
+    },
+    SetMute {
+        muted: bool,
+    },
+    SetAudioFocus {
+        stream: AudioStream,
+        active: bool,
+    },
+    SetVolumeHudHold {
+        active: bool,
+    },
+    SetEq {
+        param: AudioEqParam,
+        value: i8,
+    },
+    SetBrightness {
+        percent: u8,
+    },
+    SetBrightnessStep {
+        step: i8,
+    },
+    SetNightMode {
+        mode: NightModePolicy,
+    },
+    SetScreenOff {
+        off: bool,
+    },
+    SetScreenOffTimeout {
+        seconds: u16,
+        wake_for_nav: Option<bool>,
+    },
+    ClaimDrmMaster,
+    TuneRadio {
+        band: RadioBand,
+        freq_khz: u32,
+    },
+    SeekRadio {
+        up: bool,
+    },
+    SetHudNav {
+        source: HudGuidanceSource,
+        maneuver: String,
+        distance_m: u32,
+        road: Option<String>,
+        speed_limit_kph: Option<u16>,
+    },
+    SetHudBrightness {
+        percent: u8,
+    },
+    ClearHud {
+        source: HudGuidanceSource,
+    },
+    SetVehicleSetting {
+        key: String,
+        value: VehicleSettingValue,
+    },
+    BtStartPairing,
+    BtCancelPairing,
+    BtRespondSsp {
+        address: String,
+        accepted: bool,
+    },
+    BtConnect {
+        address: String,
+    },
+    BtDisconnect {
+        address: String,
+    },
+    BtForget {
+        address: String,
+    },
+    BtClearAll,
+    PowerHold {
+        hold: bool,
+    },
+    GuestReady,
+    PowerdownReady,
+    GuestHeartbeat {
+        seq: u32,
+    },
+    SyncGuestStorage,
+    RebootStock,
+    Uninstall,
+    UsbUpdate,
+    CameraTestPattern {
+        enabled: bool,
+    },
+    /// Simulator-only signal injection (`0x0F00`); real `mzdd` ALWAYS replies `Unsupported`.
+    SimInject(SimInject),
+}
+
+/// Decoded binary frame exchanged over `/run/mzd/hal.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HalFrame {
+    Hello(Box<HalHello>),
+    Event(HalEvent),
+    Command {
+        id: u32,
+        want_ack: bool,
+        cmd: HalCommand,
+    },
+    Ack {
+        id: u32,
+        ack: HalAck,
+    },
+}
+
+// ── Binary Codec (pure safe Rust, little-endian C-ABI + 4-byte-aligned TLVs) ─
+
+fn read_u16_le(slice: &[u8], off: usize) -> Result<u16, ProtocolError> {
+    let b = slice.get(off..off + 2).ok_or(ProtocolError::Truncated)?;
+    Ok(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn read_i16_le(slice: &[u8], off: usize) -> Result<i16, ProtocolError> {
+    let b = slice.get(off..off + 2).ok_or(ProtocolError::Truncated)?;
+    Ok(i16::from_le_bytes([b[0], b[1]]))
+}
+
+fn read_u32_le(slice: &[u8], off: usize) -> Result<u32, ProtocolError> {
+    let b = slice.get(off..off + 4).ok_or(ProtocolError::Truncated)?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_i32_le(slice: &[u8], off: usize) -> Result<i32, ProtocolError> {
+    let b = slice.get(off..off + 4).ok_or(ProtocolError::Truncated)?;
+    Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_u64_le(slice: &[u8], off: usize) -> Result<u64, ProtocolError> {
+    let b = slice.get(off..off + 8).ok_or(ProtocolError::Truncated)?;
+    Ok(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+fn finish_frame(
+    op: HalOpcode,
+    flags: u16,
+    status: u16,
+    id: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, ProtocolError> {
+    if payload.len() > MAX_HAL_PAYLOAD_BYTES {
+        return Err(ProtocolError::PayloadTooLarge {
+            max: MAX_HAL_PAYLOAD_BYTES,
+            actual: payload.len(),
+        });
+    }
+    let hdr = MzdHalHdr::new(op as u16, flags, status, id, payload.len() as u32);
+    let mut out = Vec::with_capacity(MZD_HAL_HDR_SIZE + payload.len());
+    out.extend_from_slice(&hdr.to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn encode_setting_payload(key: &str, value: VehicleSettingValue) -> Result<Vec<u8>, ProtocolError> {
+    let mut p = Vec::with_capacity(16 + key.len());
+    let (kind, raw_val) = match value {
+        VehicleSettingValue::Bool(b) => (0u8, i32::from(b)),
+        VehicleSettingValue::Int(i) => (1u8, i),
+    };
+    p.extend_from_slice(&[kind, 0, 0, 0]);
+    p.extend_from_slice(&raw_val.to_le_bytes());
+    push_tlv_str(&mut p, tlv_tags::SETTING_KEY, key)?;
+    Ok(p)
+}
+
+fn decode_setting_payload(payload: &[u8]) -> Result<(String, VehicleSettingValue), ProtocolError> {
+    if payload.len() < 8 {
+        return Err(ProtocolError::Truncated);
+    }
+    let kind = payload[0];
+    let raw_val = read_i32_le(payload, 4)?;
+    let value = match kind {
+        0 => VehicleSettingValue::Bool(raw_val != 0),
+        1 => VehicleSettingValue::Int(raw_val),
+        _ => return Err(ProtocolError::InvalidField("setting_value_kind")),
+    };
+    let mut key = None;
+    for item in TlvIter::new(&payload[8..]) {
+        let (tag, val) = item?;
+        if tag == tlv_tags::SETTING_KEY {
+            key = Some(tlv_as_str(val)?.to_owned());
+        }
+    }
+    let key = key.ok_or(ProtocolError::InvalidField("setting_key"))?;
+    Ok((key, value))
+}
+
+impl HalFrame {
+    /// Encode this frame into exact wire bytes: `[MzdHalHdr (16 B) || payload]`.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        match self {
+            Self::Hello(h) => encode_hello(h),
+            Self::Event(ev) => encode_event(ev),
+            Self::Command { id, want_ack, cmd } => encode_command(*id, *want_ack, cmd),
+            Self::Ack { id, ack } => encode_ack(*id, ack),
+        }
+    }
+
+    /// Decode a complete binary wire frame (`[MzdHalHdr (16 B) || payload]`).
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() < MZD_HAL_HDR_SIZE {
+            return Err(ProtocolError::Truncated);
+        }
+        let raw_hdr: [u8; MZD_HAL_HDR_SIZE] = bytes[..MZD_HAL_HDR_SIZE]
+            .try_into()
+            .map_err(|_| ProtocolError::Truncated)?;
+        let hdr = MzdHalHdr::from_le_bytes(&raw_hdr);
+        if hdr.magic_ver != MZD_HAL_MAGIC_VER {
+            return Err(ProtocolError::BadMagic {
+                expected: MZD_HAL_MAGIC_VER,
+                actual: hdr.magic_ver,
+            });
+        }
+        let plen = hdr.payload_len as usize;
+        if plen > MAX_HAL_PAYLOAD_BYTES {
+            return Err(ProtocolError::PayloadTooLarge {
+                max: MAX_HAL_PAYLOAD_BYTES,
+                actual: plen,
+            });
+        }
+        if bytes.len() != MZD_HAL_HDR_SIZE + plen {
+            return Err(ProtocolError::Truncated);
+        }
+        Self::decode_parts(hdr, &bytes[MZD_HAL_HDR_SIZE..])
+    }
+
+    /// Decode using an already-validated header and exact payload slice.
+    pub fn decode_parts(hdr: MzdHalHdr, payload: &[u8]) -> Result<Self, ProtocolError> {
+        if hdr.magic_ver != MZD_HAL_MAGIC_VER {
+            return Err(ProtocolError::BadMagic {
+                expected: MZD_HAL_MAGIC_VER,
+                actual: hdr.magic_ver,
+            });
+        }
+        if payload.len() != hdr.payload_len as usize {
+            return Err(ProtocolError::Truncated);
+        }
+        if payload.len() > MAX_HAL_PAYLOAD_BYTES {
+            return Err(ProtocolError::PayloadTooLarge {
+                max: MAX_HAL_PAYLOAD_BYTES,
+                actual: payload.len(),
+            });
+        }
+        let op = HalOpcode::try_from(hdr.op).map_err(ProtocolError::UnknownOpcode)?;
+        match op {
+            HalOpcode::EvtHello => Ok(Self::Hello(Box::new(decode_hello(payload)?))),
+            HalOpcode::Ack => Ok(Self::Ack {
+                id: hdr.id,
+                ack: decode_ack(hdr, payload)?,
+            }),
+            HalOpcode::EvtReverse
+            | HalOpcode::EvtCamera
+            | HalOpcode::EvtAudio
+            | HalOpcode::EvtDisplay
+            | HalOpcode::EvtPower
+            | HalOpcode::EvtDoorUnlockWake
+            | HalOpcode::EvtShutdownRequested
+            | HalOpcode::EvtWatchdogHeartbeat
+            | HalOpcode::EvtVehicle
+            | HalOpcode::EvtTuner
+            | HalOpcode::EvtBluetooth
+            | HalOpcode::EvtBtSspRequest
+            | HalOpcode::EvtBtSspCleared
+            | HalOpcode::EvtVehicleSetting
+            | HalOpcode::EvtLifecycle => Ok(Self::Event(decode_event(op, payload)?)),
+            _ => Ok(Self::Command {
+                id: hdr.id,
+                want_ack: (hdr.flags & HalFlags::WANT_ACK) != 0,
+                cmd: decode_command(op, payload)?,
+            }),
+        }
+    }
+}
+
+fn encode_hello(h: &HalHello) -> Result<Vec<u8>, ProtocolError> {
+    let mut p = Vec::with_capacity(128);
+    p.extend_from_slice(&h.display[0].to_le_bytes());
+    p.extend_from_slice(&h.display[1].to_le_bytes());
+    let mut caps = 0u32;
+    if h.has_backup_camera {
+        caps |= 1 << 0;
+    }
+    if h.has_carplay {
+        caps |= 1 << 1;
+    }
+    if h.has_tuner {
+        caps |= 1 << 2;
+    }
+    if h.hud_live_tx_enabled {
+        caps |= 1 << 3;
+    }
+    if h.bose_amp {
+        caps |= 1 << 4;
+    }
+    p.extend_from_slice(&caps.to_le_bytes());
+    p.push(h.hud_support as u8);
+    p.push(h.max_volume);
+    p.push(h.guest_storage.backing as u8);
+    p.push(0); // _pad0
+    p.extend_from_slice(&0u32.to_le_bytes()); // _pad1 (aligns quota_bytes to offset 16)
+    p.extend_from_slice(&h.guest_storage.quota_bytes.to_le_bytes());
+
+    push_tlv_str(&mut p, tlv_tags::BOARD_ID, &h.board_id)?;
+    push_tlv_str(&mut p, tlv_tags::GUEST_STORAGE_PATH, &h.guest_storage.path)?;
+
+    for eq in &h.audio_eq {
+        let entry = [
+            eq.param as u8,
+            eq.support as u8,
+            eq.min as u8,
+            eq.max as u8,
+            eq.default as u8,
+            u8::from(eq.live_tx),
+            0,
+            0,
+        ];
+        push_tlv(&mut p, tlv_tags::AUDIO_EQ_DESC, &entry)?;
+    }
+
+    for vs in &h.vehicle_settings {
+        let mut entry = Vec::with_capacity(4 + vs.key.len());
+        entry.push(vs.support as u8);
+        entry.push(vs.value_kind);
+        entry.push(u8::from(vs.live_tx));
+        entry.push(0);
+        entry.extend_from_slice(vs.key.as_bytes());
+        push_tlv(&mut p, tlv_tags::VEH_SETTING_DESC, &entry)?;
+    }
+
+    finish_frame(HalOpcode::EvtHello, HalFlags::EVENT, 0, 0, &p)
+}
+
+fn decode_hello(payload: &[u8]) -> Result<HalHello, ProtocolError> {
+    if payload.len() < 24 {
+        return Err(ProtocolError::Truncated);
+    }
+    let display = [read_u16_le(payload, 0)?, read_u16_le(payload, 2)?];
+    let caps = read_u32_le(payload, 4)?;
+    let hud_support = CapabilitySupport::try_from(payload[8])
+        .map_err(|_| ProtocolError::InvalidField("hud_support"))?;
+    let max_volume = payload[9];
+    let backing = GuestStorageBacking::try_from(payload[10])
+        .map_err(|_| ProtocolError::InvalidField("storage_backing"))?;
+    let quota_bytes = read_u64_le(payload, 16)?;
+
+    let mut board_id = String::new();
+    let mut storage_path = String::new();
+    let mut audio_eq = Vec::new();
+    let mut vehicle_settings = Vec::new();
+
+    for item in TlvIter::new(&payload[24..]) {
+        let (tag, val) = item?;
+        match tag {
+            tlv_tags::BOARD_ID => board_id = tlv_as_str(val)?.to_owned(),
+            tlv_tags::GUEST_STORAGE_PATH => storage_path = tlv_as_str(val)?.to_owned(),
+            tlv_tags::AUDIO_EQ_DESC => {
+                if val.len() < 6 {
+                    return Err(ProtocolError::Truncated);
+                }
+                audio_eq.push(AudioEqDescriptor {
+                    param: AudioEqParam::try_from(val[0])
+                        .map_err(|_| ProtocolError::InvalidField("audio_eq.param"))?,
+                    support: CapabilitySupport::try_from(val[1])
+                        .map_err(|_| ProtocolError::InvalidField("audio_eq.support"))?,
+                    min: val[2] as i8,
+                    max: val[3] as i8,
+                    default: val[4] as i8,
+                    live_tx: val[5] != 0,
+                });
+            }
+            tlv_tags::VEH_SETTING_DESC => {
+                if val.len() < 4 {
+                    return Err(ProtocolError::Truncated);
+                }
+                vehicle_settings.push(VehicleSettingDescriptor {
+                    support: CapabilitySupport::try_from(val[0])
+                        .map_err(|_| ProtocolError::InvalidField("veh_setting.support"))?,
+                    value_kind: val[1],
+                    live_tx: val[2] != 0,
+                    key: tlv_as_str(&val[4..])?.to_owned(),
+                });
+            }
+            _ => {} // Unknown v1 additive TLV tag skipped cleanly.
+        }
+    }
+
+    Ok(HalHello {
+        board_id,
+        display,
+        has_backup_camera: (caps & (1 << 0)) != 0,
+        has_carplay: (caps & (1 << 1)) != 0,
+        has_tuner: (caps & (1 << 2)) != 0,
+        hud_support,
+        hud_live_tx_enabled: (caps & (1 << 3)) != 0,
+        bose_amp: (caps & (1 << 4)) != 0,
+        max_volume,
+        audio_eq,
+        vehicle_settings,
+        guest_storage: GuestStorageInfo {
+            path: storage_path,
+            backing,
+            quota_bytes,
+        },
+    })
+}
+
+fn encode_ack(id: u32, ack: &HalAck) -> Result<Vec<u8>, ProtocolError> {
+    let mut flags = HalFlags::ACK;
+    if ack.persisted {
+        flags |= HalFlags::PERSISTED;
+    }
+    let mut p = Vec::new();
+    if !ack.detail.is_empty() {
+        push_tlv_str(&mut p, tlv_tags::DETAIL_TEXT, &ack.detail)?;
+    }
+    finish_frame(HalOpcode::Ack, flags, ack.status as u16, id, &p)
+}
+
+fn decode_ack(hdr: MzdHalHdr, payload: &[u8]) -> Result<HalAck, ProtocolError> {
+    let status =
+        AckStatus::try_from(hdr.status).map_err(|_| ProtocolError::InvalidField("ack.status"))?;
+    let mut detail = String::new();
+    for item in TlvIter::new(payload) {
+        let (tag, val) = item?;
+        if tag == tlv_tags::DETAIL_TEXT {
+            detail = tlv_as_str(val)?.to_owned();
+        }
+    }
+    Ok(HalAck {
+        status,
+        detail,
+        persisted: (hdr.flags & HalFlags::PERSISTED) != 0,
+    })
+}
+
+fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
+    match ev {
+        HalEvent::Reverse { engaged, source } => {
+            let p = [u8::from(*engaged), *source as u8, 0, 0];
+            finish_frame(HalOpcode::EvtReverse, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::Camera {
+            signal,
+            standard,
+            power_good,
+        } => {
+            let p = [*signal as u8, *standard as u8, u8::from(*power_good), 0];
+            finish_frame(HalOpcode::EvtCamera, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::Audio {
+            active_stream,
+            latched_stream,
+            volume,
+            media_volume,
+            nav_volume,
+            call_volume,
+            max_volume,
+            muted,
+            ducked,
+            mic_enabled,
+            bose_amp,
+            eq,
+        } => {
+            let mut flags = 0u8;
+            if *muted {
+                flags |= 1 << 0;
+            }
+            if *ducked {
+                flags |= 1 << 1;
+            }
+            if *mic_enabled {
+                flags |= 1 << 2;
+            }
+            if *bose_amp {
+                flags |= 1 << 3;
+            }
+            let mut p = Vec::with_capacity(12 + eq.len() * 8);
+            p.extend_from_slice(&[
+                *active_stream as u8,
+                *latched_stream as u8,
+                *volume,
+                *media_volume,
+                *nav_volume,
+                *call_volume,
+                *max_volume,
+                flags,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            for (&param, &val) in eq {
+                push_tlv(&mut p, tlv_tags::EQ_ENTRY, &[param as u8, val as u8, 0, 0])?;
+            }
+            finish_frame(HalOpcode::EvtAudio, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::Display {
+            backlight_pct,
+            scrim_alpha,
+            night_mode,
+            screen_off,
+            drm_failover,
+            reverse_override,
+            last_wake,
+        } => {
+            let mut flags = 0u8;
+            if *night_mode {
+                flags |= 1 << 0;
+            }
+            if *screen_off {
+                flags |= 1 << 1;
+            }
+            if *drm_failover {
+                flags |= 1 << 2;
+            }
+            if *reverse_override {
+                flags |= 1 << 3;
+            }
+            let mut p = Vec::with_capacity(24);
+            p.extend_from_slice(&[*backlight_pct, *scrim_alpha, flags, 0, 0, 0, 0, 0]);
+            if let Some(wake) = last_wake {
+                push_tlv_str(&mut p, tlv_tags::LAST_WAKE, wake)?;
+            }
+            finish_frame(HalOpcode::EvtDisplay, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::Power {
+            acc_on,
+            ignition,
+            battery_mv,
+            prewake_active,
+            stealth_dark,
+            quiescing,
+        } => {
+            let mut flags = 0u8;
+            if *acc_on {
+                flags |= 1 << 0;
+            }
+            if *prewake_active {
+                flags |= 1 << 1;
+            }
+            if *stealth_dark {
+                flags |= 1 << 2;
+            }
+            if *quiescing {
+                flags |= 1 << 3;
+            }
+            let batt = battery_mv.unwrap_or(0).to_le_bytes();
+            let p = [*ignition as u8, flags, batt[0], batt[1], 0, 0, 0, 0];
+            finish_frame(HalOpcode::EvtPower, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::DoorUnlockWake => {
+            finish_frame(HalOpcode::EvtDoorUnlockWake, HalFlags::EVENT, 0, 0, &[])
+        }
+        HalEvent::ShutdownRequested {
+            reason,
+            deadline_ms,
+        } => {
+            let mut p = [0u8; 8];
+            p[0] = *reason as u8;
+            p[4..8].copy_from_slice(&deadline_ms.to_le_bytes());
+            finish_frame(HalOpcode::EvtShutdownRequested, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::WatchdogHeartbeat { seq, uptime_ms } => {
+            let mut p = [0u8; 16];
+            p[0..4].copy_from_slice(&seq.to_le_bytes());
+            p[8..16].copy_from_slice(&uptime_ms.to_le_bytes());
+            finish_frame(HalOpcode::EvtWatchdogHeartbeat, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::Vehicle {
+            speed_kph_x10,
+            gear,
+            parking_brake,
+            steering_deg_x10,
+            night_mode,
+            dimmer_level,
+        } => {
+            let mut flags = 0u8;
+            if *parking_brake {
+                flags |= 1 << 0;
+            }
+            if *night_mode {
+                flags |= 1 << 1;
+            }
+            let mut p = [0u8; 12];
+            p[0..2].copy_from_slice(&speed_kph_x10.to_le_bytes());
+            p[2..4].copy_from_slice(&steering_deg_x10.to_le_bytes());
+            p[4] = *gear as u8;
+            p[5] = *dimmer_level;
+            p[6] = flags;
+            finish_frame(HalOpcode::EvtVehicle, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::Tuner {
+            band,
+            freq_khz,
+            station,
+            radio_text,
+            pty,
+            stereo,
+            signal,
+            hd_subchannel,
+        } => {
+            let mut p = Vec::with_capacity(64);
+            p.extend_from_slice(&freq_khz.to_le_bytes());
+            p.push(*band as u8);
+            p.push(*signal);
+            p.push(hd_subchannel.unwrap_or(0xFF));
+            p.push(u8::from(*stereo));
+            p.extend_from_slice(&[0, 0, 0, 0]);
+            if let Some(s) = station {
+                push_tlv_str(&mut p, tlv_tags::STATION_NAME, s)?;
+            }
+            if let Some(s) = radio_text {
+                push_tlv_str(&mut p, tlv_tags::RADIO_TEXT, s)?;
+            }
+            if let Some(s) = pty {
+                push_tlv_str(&mut p, tlv_tags::PTY_TEXT, s)?;
+            }
+            finish_frame(HalOpcode::EvtTuner, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::Bluetooth {
+            adapter_name,
+            discoverable,
+            remaining_s,
+            pairable,
+            devices,
+            fault,
+        } => {
+            let mut flags = 0u8;
+            if *discoverable {
+                flags |= 1 << 0;
+            }
+            if *pairable {
+                flags |= 1 << 1;
+            }
+            let mut p = Vec::with_capacity(64);
+            p.extend_from_slice(&remaining_s.to_le_bytes());
+            p.push(flags);
+            p.push(0);
+            p.extend_from_slice(&[0, 0, 0, 0]);
+            push_tlv_str(&mut p, tlv_tags::BT_ADAPTER_NAME, adapter_name)?;
+            for dev in devices {
+                let addr_len = u8::try_from(dev.address.len())
+                    .map_err(|_| ProtocolError::InvalidField("bt_device.address"))?;
+                let name_len = u16::try_from(dev.name.len())
+                    .map_err(|_| ProtocolError::InvalidField("bt_device.name"))?;
+                let mut dflags = 0u8;
+                if dev.connected {
+                    dflags |= 1 << 0;
+                }
+                if dev.connecting {
+                    dflags |= 1 << 1;
+                }
+                let mut item = Vec::with_capacity(4 + dev.address.len() + dev.name.len());
+                item.push(dflags);
+                item.push(addr_len);
+                item.extend_from_slice(&name_len.to_le_bytes());
+                item.extend_from_slice(dev.address.as_bytes());
+                item.extend_from_slice(dev.name.as_bytes());
+                push_tlv(&mut p, tlv_tags::BT_DEVICE, &item)?;
+            }
+            if let Some(f) = fault {
+                push_tlv_str(&mut p, tlv_tags::BT_FAULT, f)?;
+            }
+            finish_frame(HalOpcode::EvtBluetooth, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::BtSspRequest {
+            address,
+            name,
+            passkey,
+        } => {
+            let mut p = Vec::with_capacity(48);
+            p.extend_from_slice(&passkey.to_le_bytes());
+            push_tlv_str(&mut p, tlv_tags::BT_ADDRESS, address)?;
+            push_tlv_str(&mut p, tlv_tags::BT_NAME, name)?;
+            finish_frame(HalOpcode::EvtBtSspRequest, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::BtSspCleared => {
+            finish_frame(HalOpcode::EvtBtSspCleared, HalFlags::EVENT, 0, 0, &[])
+        }
+        HalEvent::VehicleSetting { key, value } => {
+            let p = encode_setting_payload(key, *value)?;
+            finish_frame(HalOpcode::EvtVehicleSetting, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::Lifecycle {
+            storage,
+            can_reboot_stock,
+            can_uninstall,
+            usb_update_ready,
+            first_boot_notice,
+            interlock_block,
+        } => {
+            let mut flags = 0u8;
+            if *can_reboot_stock {
+                flags |= 1 << 0;
+            }
+            if *can_uninstall {
+                flags |= 1 << 1;
+            }
+            if *usb_update_ready {
+                flags |= 1 << 2;
+            }
+            if *first_boot_notice {
+                flags |= 1 << 3;
+            }
+            let p = [*storage as u8, *interlock_block as u8, flags, 0, 0, 0, 0, 0];
+            finish_frame(HalOpcode::EvtLifecycle, HalFlags::EVENT, 0, 0, &p)
+        }
+    }
+}
+
+fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError> {
+    match op {
+        HalOpcode::EvtReverse => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalEvent::Reverse {
+                engaged: payload[0] != 0,
+                source: ReverseSource::try_from(payload[1])
+                    .map_err(|_| ProtocolError::InvalidField("reverse.source"))?,
+            })
+        }
+        HalOpcode::EvtCamera => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalEvent::Camera {
+                signal: match payload[0] {
+                    0 => CameraSignalState::Unknown,
+                    1 => CameraSignalState::NoSignal,
+                    2 => CameraSignalState::Locked,
+                    _ => return Err(ProtocolError::InvalidField("camera.signal")),
+                },
+                standard: VideoStandard::try_from(payload[1])
+                    .map_err(|_| ProtocolError::InvalidField("camera.standard"))?,
+                power_good: payload[2] != 0,
+            })
+        }
+        HalOpcode::EvtAudio => {
+            if payload.len() < 12 {
+                return Err(ProtocolError::Truncated);
+            }
+            let flags = payload[7];
+            let mut eq = BTreeMap::new();
+            for item in TlvIter::new(&payload[12..]) {
+                let (tag, val) = item?;
+                if tag == tlv_tags::EQ_ENTRY {
+                    if val.len() < 2 {
+                        return Err(ProtocolError::Truncated);
+                    }
+                    let param = AudioEqParam::try_from(val[0])
+                        .map_err(|_| ProtocolError::InvalidField("audio.eq.param"))?;
+                    eq.insert(param, val[1] as i8);
+                }
+            }
+            Ok(HalEvent::Audio {
+                active_stream: AudioStream::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("audio.active_stream"))?,
+                latched_stream: AudioStream::try_from(payload[1])
+                    .map_err(|_| ProtocolError::InvalidField("audio.latched_stream"))?,
+                volume: payload[2],
+                media_volume: payload[3],
+                nav_volume: payload[4],
+                call_volume: payload[5],
+                max_volume: payload[6],
+                muted: (flags & (1 << 0)) != 0,
+                ducked: (flags & (1 << 1)) != 0,
+                mic_enabled: (flags & (1 << 2)) != 0,
+                bose_amp: (flags & (1 << 3)) != 0,
+                eq,
+            })
+        }
+        HalOpcode::EvtDisplay => {
+            if payload.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            let flags = payload[2];
+            let mut last_wake = None;
+            for item in TlvIter::new(&payload[8..]) {
+                let (tag, val) = item?;
+                if tag == tlv_tags::LAST_WAKE {
+                    last_wake = Some(tlv_as_str(val)?.to_owned());
+                }
+            }
+            Ok(HalEvent::Display {
+                backlight_pct: payload[0],
+                scrim_alpha: payload[1],
+                night_mode: (flags & (1 << 0)) != 0,
+                screen_off: (flags & (1 << 1)) != 0,
+                drm_failover: (flags & (1 << 2)) != 0,
+                reverse_override: (flags & (1 << 3)) != 0,
+                last_wake,
+            })
+        }
+        HalOpcode::EvtPower => {
+            if payload.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            let flags = payload[1];
+            let batt_raw = read_u16_le(payload, 2)?;
+            let battery_mv =
+                (batt_raw > 0 && batt_raw <= crate::MAX_PLAUSIBLE_BATTERY_MV).then_some(batt_raw);
+            Ok(HalEvent::Power {
+                ignition: IgnitionState::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("power.ignition"))?,
+                acc_on: (flags & (1 << 0)) != 0,
+                prewake_active: (flags & (1 << 1)) != 0,
+                stealth_dark: (flags & (1 << 2)) != 0,
+                quiescing: (flags & (1 << 3)) != 0,
+                battery_mv,
+            })
+        }
+        HalOpcode::EvtDoorUnlockWake => Ok(HalEvent::DoorUnlockWake),
+        HalOpcode::EvtShutdownRequested => {
+            if payload.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalEvent::ShutdownRequested {
+                reason: ShutdownReason::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("shutdown.reason"))?,
+                deadline_ms: read_u32_le(payload, 4)?,
+            })
+        }
+        HalOpcode::EvtWatchdogHeartbeat => {
+            if payload.len() < 16 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalEvent::WatchdogHeartbeat {
+                seq: read_u32_le(payload, 0)?,
+                uptime_ms: read_u64_le(payload, 8)?,
+            })
+        }
+        HalOpcode::EvtVehicle => {
+            if payload.len() < 12 {
+                return Err(ProtocolError::Truncated);
+            }
+            let flags = payload[6];
+            Ok(HalEvent::Vehicle {
+                speed_kph_x10: read_u16_le(payload, 0)?,
+                steering_deg_x10: read_i16_le(payload, 2)?,
+                gear: VehicleGear::try_from(payload[4])
+                    .map_err(|_| ProtocolError::InvalidField("vehicle.gear"))?,
+                dimmer_level: payload[5],
+                parking_brake: (flags & (1 << 0)) != 0,
+                night_mode: (flags & (1 << 1)) != 0,
+            })
+        }
+        HalOpcode::EvtTuner => {
+            if payload.len() < 12 {
+                return Err(ProtocolError::Truncated);
+            }
+            let freq_khz = read_u32_le(payload, 0)?;
+            let band = RadioBand::try_from(payload[4])
+                .map_err(|_| ProtocolError::InvalidField("tuner.band"))?;
+            let signal = payload[5];
+            let hd_subchannel = (payload[6] != 0xFF).then_some(payload[6]);
+            let stereo = (payload[7] & 1) != 0;
+
+            let mut station = None;
+            let mut radio_text = None;
+            let mut pty = None;
+            for item in TlvIter::new(&payload[12..]) {
+                let (tag, val) = item?;
+                match tag {
+                    tlv_tags::STATION_NAME => station = Some(tlv_as_str(val)?.to_owned()),
+                    tlv_tags::RADIO_TEXT => radio_text = Some(tlv_as_str(val)?.to_owned()),
+                    tlv_tags::PTY_TEXT => pty = Some(tlv_as_str(val)?.to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(HalEvent::Tuner {
+                band,
+                freq_khz,
+                station,
+                radio_text,
+                pty,
+                stereo,
+                signal,
+                hd_subchannel,
+            })
+        }
+        HalOpcode::EvtBluetooth => {
+            if payload.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            let remaining_s = read_u16_le(payload, 0)?;
+            let flags = payload[2];
+            let mut adapter_name = String::new();
+            let mut devices = Vec::new();
+            let mut fault = None;
+            for item in TlvIter::new(&payload[8..]) {
+                let (tag, val) = item?;
+                match tag {
+                    tlv_tags::BT_ADAPTER_NAME => adapter_name = tlv_as_str(val)?.to_owned(),
+                    tlv_tags::BT_DEVICE => {
+                        if val.len() < 4 {
+                            return Err(ProtocolError::Truncated);
+                        }
+                        let dflags = val[0];
+                        let addr_len = usize::from(val[1]);
+                        let name_len = usize::from(u16::from_le_bytes([val[2], val[3]]));
+                        let end_addr = 4usize.saturating_add(addr_len);
+                        let end_name = end_addr.saturating_add(name_len);
+                        if val.len() < end_name {
+                            return Err(ProtocolError::Truncated);
+                        }
+                        devices.push(BluetoothDevice {
+                            address: tlv_as_str(&val[4..end_addr])?.to_owned(),
+                            name: tlv_as_str(&val[end_addr..end_name])?.to_owned(),
+                            connected: (dflags & (1 << 0)) != 0,
+                            connecting: (dflags & (1 << 1)) != 0,
+                        });
+                    }
+                    tlv_tags::BT_FAULT => fault = Some(tlv_as_str(val)?.to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(HalEvent::Bluetooth {
+                adapter_name,
+                discoverable: (flags & (1 << 0)) != 0,
+                remaining_s,
+                pairable: (flags & (1 << 1)) != 0,
+                devices,
+                fault,
+            })
+        }
+        HalOpcode::EvtBtSspRequest => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            let passkey = read_u32_le(payload, 0)?;
+            let mut address = String::new();
+            let mut name = String::new();
+            for item in TlvIter::new(&payload[4..]) {
+                let (tag, val) = item?;
+                match tag {
+                    tlv_tags::BT_ADDRESS => address = tlv_as_str(val)?.to_owned(),
+                    tlv_tags::BT_NAME => name = tlv_as_str(val)?.to_owned(),
+                    _ => {}
+                }
+            }
+            Ok(HalEvent::BtSspRequest {
+                address,
+                name,
+                passkey,
+            })
+        }
+        HalOpcode::EvtBtSspCleared => Ok(HalEvent::BtSspCleared),
+        HalOpcode::EvtVehicleSetting => {
+            let (key, value) = decode_setting_payload(payload)?;
+            Ok(HalEvent::VehicleSetting { key, value })
+        }
+        HalOpcode::EvtLifecycle => {
+            if payload.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            let flags = payload[2];
+            Ok(HalEvent::Lifecycle {
+                storage: GuestStorageBacking::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("lifecycle.storage"))?,
+                interlock_block: InterlockBlock::try_from(payload[1])
+                    .map_err(|_| ProtocolError::InvalidField("lifecycle.interlock_block"))?,
+                can_reboot_stock: (flags & (1 << 0)) != 0,
+                can_uninstall: (flags & (1 << 1)) != 0,
+                usb_update_ready: (flags & (1 << 2)) != 0,
+                first_boot_notice: (flags & (1 << 3)) != 0,
+            })
+        }
+        other => Err(ProtocolError::UnknownOpcode(other as u16)),
+    }
+}
+
+fn encode_command(id: u32, want_ack: bool, cmd: &HalCommand) -> Result<Vec<u8>, ProtocolError> {
+    let flags = HalFlags::CMD | if want_ack { HalFlags::WANT_ACK } else { 0 };
+    match cmd {
+        HalCommand::SetVolume { level, stream } => {
+            let s = stream.map_or(0xFF, |v| v as u8);
+            finish_frame(HalOpcode::CmdSetVolume, flags, 0, id, &[*level, s, 0, 0])
+        }
+        HalCommand::AdjustVolume { delta } => finish_frame(
+            HalOpcode::CmdAdjustVolume,
+            flags,
+            0,
+            id,
+            &delta.to_le_bytes(),
+        ),
+        HalCommand::SetMute { muted } => finish_frame(
+            HalOpcode::CmdSetMute,
+            flags,
+            0,
+            id,
+            &[u8::from(*muted), 0, 0, 0],
+        ),
+        HalCommand::SetAudioFocus { stream, active } => finish_frame(
+            HalOpcode::CmdSetAudioFocus,
+            flags,
+            0,
+            id,
+            &[*stream as u8, u8::from(*active), 0, 0],
+        ),
+        HalCommand::SetVolumeHudHold { active } => finish_frame(
+            HalOpcode::CmdSetVolumeHudHold,
+            flags,
+            0,
+            id,
+            &[u8::from(*active), 0, 0, 0],
+        ),
+        HalCommand::SetEq { param, value } => finish_frame(
+            HalOpcode::CmdSetEq,
+            flags,
+            0,
+            id,
+            &[*param as u8, *value as u8, 0, 0],
+        ),
+        HalCommand::SetBrightness { percent } => finish_frame(
+            HalOpcode::CmdSetBrightness,
+            flags,
+            0,
+            id,
+            &[*percent, 0, 0, 0],
+        ),
+        HalCommand::SetBrightnessStep { step } => finish_frame(
+            HalOpcode::CmdSetBrightnessStep,
+            flags,
+            0,
+            id,
+            &[*step as u8, 0, 0, 0],
+        ),
+        HalCommand::SetNightMode { mode } => finish_frame(
+            HalOpcode::CmdSetNightMode,
+            flags,
+            0,
+            id,
+            &[*mode as u8, 0, 0, 0],
+        ),
+        HalCommand::SetScreenOff { off } => finish_frame(
+            HalOpcode::CmdSetScreenOff,
+            flags,
+            0,
+            id,
+            &[u8::from(*off), 0, 0, 0],
+        ),
+        HalCommand::SetScreenOffTimeout {
+            seconds,
+            wake_for_nav,
+        } => {
+            let s = seconds.to_le_bytes();
+            let w = match wake_for_nav {
+                None => 0xFF,
+                Some(false) => 0,
+                Some(true) => 1,
+            };
+            finish_frame(
+                HalOpcode::CmdSetScreenOffTimeout,
+                flags,
+                0,
+                id,
+                &[s[0], s[1], w, 0],
+            )
+        }
+        HalCommand::ClaimDrmMaster => finish_frame(HalOpcode::CmdClaimDrmMaster, flags, 0, id, &[]),
+        HalCommand::TuneRadio { band, freq_khz } => {
+            let mut p = [0u8; 8];
+            p[0..4].copy_from_slice(&freq_khz.to_le_bytes());
+            p[4] = *band as u8;
+            finish_frame(HalOpcode::CmdTuneRadio, flags, 0, id, &p)
+        }
+        HalCommand::SeekRadio { up } => finish_frame(
+            HalOpcode::CmdSeekRadio,
+            flags,
+            0,
+            id,
+            &[u8::from(*up), 0, 0, 0],
+        ),
+        HalCommand::SetHudNav {
+            source,
+            maneuver,
+            distance_m,
+            road,
+            speed_limit_kph,
+        } => {
+            let mut p = Vec::with_capacity(48);
+            p.extend_from_slice(&distance_m.to_le_bytes());
+            p.extend_from_slice(&speed_limit_kph.unwrap_or(0).to_le_bytes());
+            p.push(*source as u8);
+            p.push(0);
+            push_tlv_str(&mut p, tlv_tags::HUD_MANEUVER, maneuver)?;
+            if let Some(r) = road {
+                push_tlv_str(&mut p, tlv_tags::HUD_ROAD, r)?;
+            }
+            finish_frame(HalOpcode::CmdSetHudNav, flags, 0, id, &p)
+        }
+        HalCommand::SetHudBrightness { percent } => finish_frame(
+            HalOpcode::CmdSetHudBrightness,
+            flags,
+            0,
+            id,
+            &[*percent, 0, 0, 0],
+        ),
+        HalCommand::ClearHud { source } => finish_frame(
+            HalOpcode::CmdClearHud,
+            flags,
+            0,
+            id,
+            &[*source as u8, 0, 0, 0],
+        ),
+        HalCommand::SetVehicleSetting { key, value } => {
+            let p = encode_setting_payload(key, *value)?;
+            finish_frame(HalOpcode::CmdSetVehicleSetting, flags, 0, id, &p)
+        }
+        HalCommand::BtStartPairing => finish_frame(HalOpcode::CmdBtStartPairing, flags, 0, id, &[]),
+        HalCommand::BtCancelPairing => {
+            finish_frame(HalOpcode::CmdBtCancelPairing, flags, 0, id, &[])
+        }
+        HalCommand::BtRespondSsp { address, accepted } => {
+            let mut p = Vec::with_capacity(32);
+            p.extend_from_slice(&[u8::from(*accepted), 0, 0, 0]);
+            push_tlv_str(&mut p, tlv_tags::BT_ADDRESS, address)?;
+            finish_frame(HalOpcode::CmdBtRespondSsp, flags, 0, id, &p)
+        }
+        HalCommand::BtConnect { address } => {
+            let mut p = Vec::with_capacity(28);
+            push_tlv_str(&mut p, tlv_tags::BT_ADDRESS, address)?;
+            finish_frame(HalOpcode::CmdBtConnect, flags, 0, id, &p)
+        }
+        HalCommand::BtDisconnect { address } => {
+            let mut p = Vec::with_capacity(28);
+            push_tlv_str(&mut p, tlv_tags::BT_ADDRESS, address)?;
+            finish_frame(HalOpcode::CmdBtDisconnect, flags, 0, id, &p)
+        }
+        HalCommand::BtForget { address } => {
+            let mut p = Vec::with_capacity(28);
+            push_tlv_str(&mut p, tlv_tags::BT_ADDRESS, address)?;
+            finish_frame(HalOpcode::CmdBtForget, flags, 0, id, &p)
+        }
+        HalCommand::BtClearAll => finish_frame(HalOpcode::CmdBtClearAll, flags, 0, id, &[]),
+        HalCommand::PowerHold { hold } => finish_frame(
+            HalOpcode::CmdPowerHold,
+            flags,
+            0,
+            id,
+            &[u8::from(*hold), 0, 0, 0],
+        ),
+        HalCommand::GuestReady => finish_frame(HalOpcode::CmdGuestReady, flags, 0, id, &[]),
+        HalCommand::PowerdownReady => finish_frame(HalOpcode::CmdPowerdownReady, flags, 0, id, &[]),
+        HalCommand::GuestHeartbeat { seq } => finish_frame(
+            HalOpcode::CmdGuestHeartbeat,
+            flags,
+            0,
+            id,
+            &seq.to_le_bytes(),
+        ),
+        HalCommand::SyncGuestStorage => {
+            finish_frame(HalOpcode::CmdSyncGuestStorage, flags, 0, id, &[])
+        }
+        HalCommand::RebootStock => finish_frame(HalOpcode::CmdRebootStock, flags, 0, id, &[]),
+        HalCommand::Uninstall => finish_frame(HalOpcode::CmdUninstall, flags, 0, id, &[]),
+        HalCommand::UsbUpdate => finish_frame(HalOpcode::CmdUsbUpdate, flags, 0, id, &[]),
+        HalCommand::CameraTestPattern { enabled } => finish_frame(
+            HalOpcode::CmdCameraTestPattern,
+            flags,
+            0,
+            id,
+            &[u8::from(*enabled), 0, 0, 0],
+        ),
+        HalCommand::SimInject(sim) => {
+            let p = encode_sim_inject(sim)?;
+            finish_frame(HalOpcode::CmdSimInject, flags, 0, id, &p)
+        }
+    }
+}
+
+fn encode_sim_inject(sim: &SimInject) -> Result<Vec<u8>, ProtocolError> {
+    let mut p = Vec::with_capacity(32);
+    match sim {
+        SimInject::Reverse { engaged, source } => {
+            p.extend_from_slice(&[1, 0, 0, 0, u8::from(*engaged), *source as u8, 0, 0]);
+        }
+        SimInject::Acc { on, ignition } => {
+            p.extend_from_slice(&[2, 0, 0, 0, u8::from(*on), *ignition as u8, 0, 0]);
+        }
+        SimInject::DoorUnlockWake => {
+            p.extend_from_slice(&[3, 0, 0, 0]);
+        }
+        SimInject::BatteryMv { mv } => {
+            let b = mv.to_le_bytes();
+            p.extend_from_slice(&[4, 0, 0, 0, b[0], b[1], 0, 0]);
+        }
+        SimInject::Vehicle {
+            speed_kph_x10,
+            steering_deg_x10,
+            gear,
+            parking_brake,
+        } => {
+            p.extend_from_slice(&[5, 0, 0, 0]);
+            p.extend_from_slice(&speed_kph_x10.to_le_bytes());
+            p.extend_from_slice(&steering_deg_x10.to_le_bytes());
+            p.extend_from_slice(&[*gear as u8, u8::from(*parking_brake), 0, 0]);
+        }
+        SimInject::Illumination {
+            night_mode,
+            dimmer_level,
+        } => {
+            p.extend_from_slice(&[6, 0, 0, 0, u8::from(*night_mode), *dimmer_level, 0, 0]);
+        }
+        SimInject::Input(ev) => {
+            p.extend_from_slice(&[7, 0, 0, 0]);
+            p.extend_from_slice(&ev.to_le_bytes());
+        }
+        SimInject::Tuner {
+            band,
+            freq_khz,
+            signal,
+            stereo,
+            station,
+            radio_text,
+        } => {
+            p.extend_from_slice(&[8, 0, 0, 0]);
+            p.extend_from_slice(&freq_khz.to_le_bytes());
+            p.extend_from_slice(&[*band as u8, *signal, u8::from(*stereo), 0]);
+            if let Some(s) = station {
+                push_tlv_str(&mut p, tlv_tags::STATION_NAME, s)?;
+            }
+            if let Some(s) = radio_text {
+                push_tlv_str(&mut p, tlv_tags::RADIO_TEXT, s)?;
+            }
+        }
+        SimInject::AmpProfile { bose_amp } => {
+            p.extend_from_slice(&[9, 0, 0, 0, u8::from(*bose_amp), 0, 0, 0]);
+        }
+        SimInject::CameraSignal {
+            signal,
+            standard,
+            power_good,
+        } => {
+            p.extend_from_slice(&[
+                10,
+                0,
+                0,
+                0,
+                *signal as u8,
+                *standard as u8,
+                u8::from(*power_good),
+                0,
+            ]);
+        }
+    }
+    Ok(p)
+}
+
+fn decode_sim_inject(payload: &[u8]) -> Result<SimInject, ProtocolError> {
+    if payload.len() < 4 {
+        return Err(ProtocolError::Truncated);
+    }
+    let body = &payload[4..];
+    match payload[0] {
+        1 => {
+            if body.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(SimInject::Reverse {
+                engaged: body[0] != 0,
+                source: ReverseSource::try_from(body[1])
+                    .map_err(|_| ProtocolError::InvalidField("sim.reverse.source"))?,
+            })
+        }
+        2 => {
+            if body.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(SimInject::Acc {
+                on: body[0] != 0,
+                ignition: IgnitionState::try_from(body[1])
+                    .map_err(|_| ProtocolError::InvalidField("sim.acc.ignition"))?,
+            })
+        }
+        3 => Ok(SimInject::DoorUnlockWake),
+        4 => {
+            if body.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(SimInject::BatteryMv {
+                mv: read_u16_le(body, 0)?,
+            })
+        }
+        5 => {
+            if body.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(SimInject::Vehicle {
+                speed_kph_x10: read_u16_le(body, 0)?,
+                steering_deg_x10: read_i16_le(body, 2)?,
+                gear: VehicleGear::try_from(body[4])
+                    .map_err(|_| ProtocolError::InvalidField("sim.vehicle.gear"))?,
+                parking_brake: body[5] != 0,
+            })
+        }
+        6 => {
+            if body.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(SimInject::Illumination {
+                night_mode: body[0] != 0,
+                dimmer_level: body[1],
+            })
+        }
+        7 => {
+            if body.len() < MzdInputEvent::WIRE_LEN {
+                return Err(ProtocolError::Truncated);
+            }
+            let raw: [u8; 16] = body[..16]
+                .try_into()
+                .map_err(|_| ProtocolError::Truncated)?;
+            Ok(SimInject::Input(MzdInputEvent::from_le_bytes(&raw)))
+        }
+        8 => {
+            if body.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            let freq_khz = read_u32_le(body, 0)?;
+            let band = RadioBand::try_from(body[4])
+                .map_err(|_| ProtocolError::InvalidField("sim.tuner.band"))?;
+            let signal = body[5];
+            let stereo = body[6] != 0;
+            let mut station = None;
+            let mut radio_text = None;
+            for item in TlvIter::new(&body[8..]) {
+                let (tag, val) = item?;
+                match tag {
+                    tlv_tags::STATION_NAME => station = Some(tlv_as_str(val)?.to_owned()),
+                    tlv_tags::RADIO_TEXT => radio_text = Some(tlv_as_str(val)?.to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(SimInject::Tuner {
+                band,
+                freq_khz,
+                signal,
+                stereo,
+                station,
+                radio_text,
+            })
+        }
+        9 => {
+            if body.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(SimInject::AmpProfile {
+                bose_amp: body[0] != 0,
+            })
+        }
+        10 => {
+            if body.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(SimInject::CameraSignal {
+                signal: match body[0] {
+                    0 => CameraSignalState::Unknown,
+                    1 => CameraSignalState::NoSignal,
+                    2 => CameraSignalState::Locked,
+                    _ => return Err(ProtocolError::InvalidField("sim.camera.signal")),
+                },
+                standard: VideoStandard::try_from(body[1])
+                    .map_err(|_| ProtocolError::InvalidField("sim.camera.standard"))?,
+                power_good: body[2] != 0,
+            })
+        }
+        _ => Err(ProtocolError::InvalidField("sim.kind")),
+    }
+}
+
+fn extract_bt_address(tlvs: &[u8]) -> Result<String, ProtocolError> {
+    for item in TlvIter::new(tlvs) {
+        let (tag, val) = item?;
+        if tag == tlv_tags::BT_ADDRESS {
+            return Ok(tlv_as_str(val)?.to_owned());
+        }
+    }
+    Err(ProtocolError::InvalidField("bt_address"))
+}
+
+fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolError> {
+    match op {
+        HalOpcode::CmdSetVolume => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            let stream = match payload[1] {
+                0xFF => None,
+                other => Some(
+                    AudioStream::try_from(other)
+                        .map_err(|_| ProtocolError::InvalidField("set_volume.stream"))?,
+                ),
+            };
+            Ok(HalCommand::SetVolume {
+                level: payload[0],
+                stream,
+            })
+        }
+        HalOpcode::CmdAdjustVolume => Ok(HalCommand::AdjustVolume {
+            delta: read_i32_le(payload, 0)?,
+        }),
+        HalOpcode::CmdSetMute => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetMute {
+                muted: payload[0] != 0,
+            })
+        }
+        HalOpcode::CmdSetAudioFocus => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetAudioFocus {
+                stream: AudioStream::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("audio_focus.stream"))?,
+                active: payload[1] != 0,
+            })
+        }
+        HalOpcode::CmdSetVolumeHudHold => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetVolumeHudHold {
+                active: payload[0] != 0,
+            })
+        }
+        HalOpcode::CmdSetEq => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetEq {
+                param: AudioEqParam::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("set_eq.param"))?,
+                value: payload[1] as i8,
+            })
+        }
+        HalOpcode::CmdSetBrightness => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetBrightness {
+                percent: payload[0],
+            })
+        }
+        HalOpcode::CmdSetBrightnessStep => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetBrightnessStep {
+                step: payload[0] as i8,
+            })
+        }
+        HalOpcode::CmdSetNightMode => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetNightMode {
+                mode: NightModePolicy::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("night_mode"))?,
+            })
+        }
+        HalOpcode::CmdSetScreenOff => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetScreenOff {
+                off: payload[0] != 0,
+            })
+        }
+        HalOpcode::CmdSetScreenOffTimeout => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            let seconds = read_u16_le(payload, 0)?;
+            let wake_for_nav = match payload[2] {
+                0xFF => None,
+                0 => Some(false),
+                1 => Some(true),
+                _ => return Err(ProtocolError::InvalidField("wake_for_nav")),
+            };
+            Ok(HalCommand::SetScreenOffTimeout {
+                seconds,
+                wake_for_nav,
+            })
+        }
+        HalOpcode::CmdClaimDrmMaster => Ok(HalCommand::ClaimDrmMaster),
+        HalOpcode::CmdTuneRadio => {
+            if payload.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::TuneRadio {
+                freq_khz: read_u32_le(payload, 0)?,
+                band: RadioBand::try_from(payload[4])
+                    .map_err(|_| ProtocolError::InvalidField("tune_radio.band"))?,
+            })
+        }
+        HalOpcode::CmdSeekRadio => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SeekRadio {
+                up: payload[0] != 0,
+            })
+        }
+        HalOpcode::CmdSetHudNav => {
+            if payload.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            let distance_m = read_u32_le(payload, 0)?;
+            let limit_raw = read_u16_le(payload, 4)?;
+            let source = HudGuidanceSource::try_from(payload[6])
+                .map_err(|_| ProtocolError::InvalidField("hud_nav.source"))?;
+            let mut maneuver = String::new();
+            let mut road = None;
+            for item in TlvIter::new(&payload[8..]) {
+                let (tag, val) = item?;
+                match tag {
+                    tlv_tags::HUD_MANEUVER => maneuver = tlv_as_str(val)?.to_owned(),
+                    tlv_tags::HUD_ROAD => road = Some(tlv_as_str(val)?.to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(HalCommand::SetHudNav {
+                source,
+                maneuver,
+                distance_m,
+                road,
+                speed_limit_kph: (limit_raw != 0).then_some(limit_raw),
+            })
+        }
+        HalOpcode::CmdSetHudBrightness => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetHudBrightness {
+                percent: payload[0],
+            })
+        }
+        HalOpcode::CmdClearHud => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::ClearHud {
+                source: HudGuidanceSource::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("clear_hud.source"))?,
+            })
+        }
+        HalOpcode::CmdSetVehicleSetting => {
+            let (key, value) = decode_setting_payload(payload)?;
+            Ok(HalCommand::SetVehicleSetting { key, value })
+        }
+        HalOpcode::CmdBtStartPairing => Ok(HalCommand::BtStartPairing),
+        HalOpcode::CmdBtCancelPairing => Ok(HalCommand::BtCancelPairing),
+        HalOpcode::CmdBtRespondSsp => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::BtRespondSsp {
+                accepted: payload[0] != 0,
+                address: extract_bt_address(&payload[4..])?,
+            })
+        }
+        HalOpcode::CmdBtConnect => Ok(HalCommand::BtConnect {
+            address: extract_bt_address(payload)?,
+        }),
+        HalOpcode::CmdBtDisconnect => Ok(HalCommand::BtDisconnect {
+            address: extract_bt_address(payload)?,
+        }),
+        HalOpcode::CmdBtForget => Ok(HalCommand::BtForget {
+            address: extract_bt_address(payload)?,
+        }),
+        HalOpcode::CmdBtClearAll => Ok(HalCommand::BtClearAll),
+        HalOpcode::CmdPowerHold => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::PowerHold {
+                hold: payload[0] != 0,
+            })
+        }
+        HalOpcode::CmdGuestReady => Ok(HalCommand::GuestReady),
+        HalOpcode::CmdPowerdownReady => Ok(HalCommand::PowerdownReady),
+        HalOpcode::CmdGuestHeartbeat => Ok(HalCommand::GuestHeartbeat {
+            seq: read_u32_le(payload, 0)?,
+        }),
+        HalOpcode::CmdSyncGuestStorage => Ok(HalCommand::SyncGuestStorage),
+        HalOpcode::CmdRebootStock => Ok(HalCommand::RebootStock),
+        HalOpcode::CmdUninstall => Ok(HalCommand::Uninstall),
+        HalOpcode::CmdUsbUpdate => Ok(HalCommand::UsbUpdate),
+        HalOpcode::CmdCameraTestPattern => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::CameraTestPattern {
+                enabled: payload[0] != 0,
+            })
+        }
+        HalOpcode::CmdSimInject => Ok(HalCommand::SimInject(decode_sim_inject(payload)?)),
+        other => Err(ProtocolError::UnknownOpcode(other as u16)),
+    }
+}
+
+// ── POSIX AF_UNIX Transport (`SOCK_SEQPACKET` on Linux, framed `SOCK_STREAM` on macOS) ─
+
+#[cfg(target_os = "linux")]
+const HAL_SOCK_TYPE: libc::c_int = libc::SOCK_SEQPACKET;
+#[cfg(not(target_os = "linux"))]
+const HAL_SOCK_TYPE: libc::c_int = libc::SOCK_STREAM;
+
+fn make_sockaddr_un(path: &Path) -> io::Result<libc::sockaddr_un> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Unix socket path length",
+        ));
+    }
+    for (dst, &b) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = b as libc::c_char;
+    }
+    Ok(addr)
+}
+
+fn configure_fd(fd: RawFd, nonblocking: bool) -> io::Result<()> {
+    unsafe {
+        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+        if fd_flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+        }
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let new_fl = if nonblocking {
+            fl | libc::O_NONBLOCK
+        } else {
+            fl & !libc::O_NONBLOCK
+        };
+        if libc::fcntl(fd, libc::F_SETFL, new_fl) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let one: libc::c_int = 1;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                &one as *const _ as *const libc::c_void,
+                size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn create_hal_socket(nonblocking: bool) -> io::Result<RawFd> {
+    #[cfg(target_os = "linux")]
+    let fd = unsafe {
+        let extra = libc::SOCK_CLOEXEC | if nonblocking { libc::SOCK_NONBLOCK } else { 0 };
+        libc::socket(libc::AF_UNIX, HAL_SOCK_TYPE | extra, 0)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let fd = unsafe { libc::socket(libc::AF_UNIX, HAL_SOCK_TYPE, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Err(e) = configure_fd(fd, nonblocking) {
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    Ok(fd)
+}
+
+fn send_raw_frame(fd: RawFd, raw: &[u8]) -> Result<(), ProtocolError> {
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags = 0;
+
+    #[cfg(target_os = "linux")]
+    {
+        loop {
+            let n =
+                unsafe { libc::send(fd, raw.as_ptr() as *const libc::c_void, raw.len(), flags) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(ProtocolError::Io(err));
+            }
+            if n as usize != raw.len() {
+                return Err(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short SEQPACKET send on hal.sock",
+                )));
+            }
+            return Ok(());
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut off = 0;
+        while off < raw.len() {
+            let n = unsafe {
+                libc::send(
+                    fd,
+                    raw.as_ptr().add(off) as *const libc::c_void,
+                    raw.len() - off,
+                    flags,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(ProtocolError::Io(err));
+            }
+            if n == 0 {
+                return Err(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "hal.sock closed while writing",
+                )));
+            }
+            off += n as usize;
+        }
+        Ok(())
+    }
+}
+
+/// Shared non-blocking / blocking binary frame connection (used by both [`HalConn`] and [`HalClient`]).
+pub struct HalConn {
+    fd: RawFd,
+    rx_buf: Vec<u8>,
+}
+
+impl HalConn {
+    fn from_raw_fd(fd: RawFd) -> Self {
+        Self {
+            fd,
+            rx_buf: Vec::with_capacity(2048),
+        }
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd
+    }
+
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        configure_fd(self.fd, nonblocking)
+    }
+
+    pub fn send_frame(&self, frame: &HalFrame) -> Result<(), ProtocolError> {
+        let raw = frame.encode()?;
+        send_raw_frame(self.fd, &raw)
+    }
+
+    pub fn send_hello(&self, hello: HalHello) -> Result<(), ProtocolError> {
+        self.send_frame(&HalFrame::Hello(Box::new(hello)))
+    }
+
+    pub fn send_event(&self, event: HalEvent) -> Result<(), ProtocolError> {
+        self.send_frame(&HalFrame::Event(event))
+    }
+
+    pub fn send_ack(&self, id: u32, ack: HalAck) -> Result<(), ProtocolError> {
+        self.send_frame(&HalFrame::Ack { id, ack })
+    }
+
+    pub fn send_cmd(&self, id: u32, want_ack: bool, cmd: HalCommand) -> Result<(), ProtocolError> {
+        self.send_frame(&HalFrame::Command { id, want_ack, cmd })
+    }
+
+    /// Non-blocking receive of one binary [`HalFrame`]. Returns `Ok(None)` when no complete frame
+    /// is queued (`WouldBlock`), or `Err(ProtocolError::Io(UnexpectedEof))` on clean disconnect.
+    pub fn try_recv(&mut self) -> Result<Option<HalFrame>, ProtocolError> {
+        self.recv_inner(true)
+    }
+
+    /// Blocking receive of one binary [`HalFrame`] (convenient for CLI tools like `mzdctl`).
+    pub fn recv(&mut self) -> Result<HalFrame, ProtocolError> {
+        loop {
+            if let Some(frame) = self.recv_inner(false)? {
+                return Ok(frame);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recv_inner(&mut self, nonblocking: bool) -> Result<Option<HalFrame>, ProtocolError> {
+        let max_frame = MZD_HAL_HDR_SIZE + MAX_HAL_PAYLOAD_BYTES;
+        if self.rx_buf.len() < max_frame {
+            self.rx_buf.resize(max_frame, 0);
+        }
+        let flags = libc::MSG_TRUNC | if nonblocking { libc::MSG_DONTWAIT } else { 0 };
+        loop {
+            let n = unsafe {
+                libc::recv(
+                    self.fd,
+                    self.rx_buf.as_mut_ptr() as *mut libc::c_void,
+                    max_frame,
+                    flags,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if nonblocking && err.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(None);
+                }
+                return Err(ProtocolError::Io(err));
+            }
+            if n == 0 {
+                return Err(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "hal.sock peer closed",
+                )));
+            }
+            let actual = n as usize;
+            if actual > max_frame {
+                return Err(ProtocolError::PayloadTooLarge {
+                    max: MAX_HAL_PAYLOAD_BYTES,
+                    actual: actual.saturating_sub(MZD_HAL_HDR_SIZE),
+                });
+            }
+            return Ok(Some(HalFrame::decode(&self.rx_buf[..actual])?));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn recv_inner(&mut self, nonblocking: bool) -> Result<Option<HalFrame>, ProtocolError> {
+        let flags = if nonblocking { libc::MSG_DONTWAIT } else { 0 };
+        loop {
+            if self.rx_buf.len() >= MZD_HAL_HDR_SIZE {
+                let raw_hdr: [u8; MZD_HAL_HDR_SIZE] = self.rx_buf[..MZD_HAL_HDR_SIZE]
+                    .try_into()
+                    .map_err(|_| ProtocolError::Truncated)?;
+                let hdr = MzdHalHdr::from_le_bytes(&raw_hdr);
+                if hdr.magic_ver != MZD_HAL_MAGIC_VER {
+                    self.rx_buf.clear();
+                    return Err(ProtocolError::BadMagic {
+                        expected: MZD_HAL_MAGIC_VER,
+                        actual: hdr.magic_ver,
+                    });
+                }
+                let plen = hdr.payload_len as usize;
+                if plen > MAX_HAL_PAYLOAD_BYTES {
+                    self.rx_buf.clear();
+                    return Err(ProtocolError::PayloadTooLarge {
+                        max: MAX_HAL_PAYLOAD_BYTES,
+                        actual: plen,
+                    });
+                }
+                let total = MZD_HAL_HDR_SIZE + plen;
+                if self.rx_buf.len() >= total {
+                    let payload = self.rx_buf[MZD_HAL_HDR_SIZE..total].to_vec();
+                    self.rx_buf.drain(..total);
+                    return Ok(Some(HalFrame::decode_parts(hdr, &payload)?));
+                }
+            }
+
+            let mut tmp = [0u8; 2048];
+            let n = unsafe {
+                libc::recv(
+                    self.fd,
+                    tmp.as_mut_ptr() as *mut libc::c_void,
+                    tmp.len(),
+                    flags,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if nonblocking && err.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(None);
+                }
+                return Err(ProtocolError::Io(err));
+            }
+            if n == 0 {
+                return Err(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "hal.sock peer closed",
+                )));
+            }
+            self.rx_buf.extend_from_slice(&tmp[..n as usize]);
+        }
+    }
+}
+
+impl Drop for HalConn {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.fd) };
+    }
+}
+
+/// Guest / CLI binary client for `/run/mzd/hal.sock`.
+pub struct HalClient {
+    conn: HalConn,
+}
+
+/// Convenience alias matching `PROTOCOL_V1.md` quickstart examples.
+pub type MzdClient = HalClient;
+
+impl HalClient {
+    pub fn connect_default() -> io::Result<Self> {
+        Self::connect(&crate::default_hal_sock_path())
+    }
+
+    pub fn connect(path: &Path) -> io::Result<Self> {
+        let fd = create_hal_socket(false)?;
+        let addr = make_sockaddr_un(path)?;
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        Ok(Self {
+            conn: HalConn::from_raw_fd(fd),
+        })
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.conn.raw_fd()
+    }
+
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.conn.set_nonblocking(nonblocking)
+    }
+
+    pub fn send_cmd(&self, id: u32, want_ack: bool, cmd: HalCommand) -> Result<(), ProtocolError> {
+        self.conn.send_cmd(id, want_ack, cmd)
+    }
+
+    pub fn send_frame(&self, frame: &HalFrame) -> Result<(), ProtocolError> {
+        self.conn.send_frame(frame)
+    }
+
+    pub fn try_recv(&mut self) -> Result<Option<HalFrame>, ProtocolError> {
+        self.conn.try_recv()
+    }
+
+    pub fn recv(&mut self) -> Result<HalFrame, ProtocolError> {
+        self.conn.recv()
+    }
+}
+
+/// Non-blocking Layer-1 binary server for `/run/mzd/hal.sock` (`mzdd` / `mzdd-sim`).
+pub struct HalServer {
+    listen_fd: RawFd,
+    path: PathBuf,
+}
+
+impl HalServer {
+    pub fn bind(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let _ = std::fs::remove_file(path);
+        let fd = create_hal_socket(true)?;
+        let addr = make_sockaddr_un(path)?;
+        let rc = unsafe {
+            libc::bind(
+                fd,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        if unsafe { libc::listen(fd, 8) } != 0 {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+        Ok(Self {
+            listen_fd: fd,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.listen_fd
+    }
+
+    pub fn accept_nonblocking(&self) -> io::Result<Option<HalConn>> {
+        #[cfg(target_os = "linux")]
+        let cfd = unsafe {
+            libc::accept4(
+                self.listen_fd,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let cfd = unsafe { libc::accept(self.listen_fd, ptr::null_mut(), ptr::null_mut()) };
+        if cfd < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Err(e) = configure_fd(cfd, true) {
+            unsafe { libc::close(cfd) };
+            return Err(e);
+        }
+        Ok(Some(HalConn::from_raw_fd(cfd)))
+    }
+}
+
+impl Drop for HalServer {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.listen_fd) };
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(frame: HalFrame) {
+        let wire = frame.encode().expect("encode must succeed");
+        assert!(wire.len() >= MZD_HAL_HDR_SIZE);
+        let decoded = HalFrame::decode(&wire).expect("decode must succeed");
+        assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn roundtrip_hello_with_descriptors_and_unknown_tlv_skip() {
+        let hello = HalHello {
+            board_id: "mazda-gen1-cmu".into(),
+            display: [800, 480],
+            has_backup_camera: true,
+            has_carplay: true,
+            has_tuner: true,
+            hud_support: CapabilitySupport::Unsupported,
+            hud_live_tx_enabled: false,
+            bose_amp: true,
+            max_volume: 63,
+            audio_eq: vec![
+                AudioEqDescriptor {
+                    param: AudioEqParam::Bass,
+                    support: CapabilitySupport::Verified,
+                    min: -6,
+                    max: 6,
+                    default: 0,
+                    live_tx: true,
+                },
+                AudioEqDescriptor {
+                    param: AudioEqParam::Audiopilot,
+                    support: CapabilitySupport::OptInExperimental,
+                    min: 0,
+                    max: 1,
+                    default: 0,
+                    live_tx: false,
+                },
+            ],
+            vehicle_settings: vec![VehicleSettingDescriptor {
+                key: "walk_away_lock".into(),
+                support: CapabilitySupport::OptInExperimental,
+                value_kind: 0,
+                live_tx: false,
+            }],
+            guest_storage: GuestStorageInfo {
+                path: "/var/lib/mzd/guest/app".into(),
+                backing: GuestStorageBacking::Boot1,
+                quota_bytes: 16_777_216,
+            },
+        };
+
+        let frame = HalFrame::Hello(Box::new(hello.clone()));
+        let mut wire = frame.encode().unwrap();
+
+        // Append an unknown additive v1 TLV tag and bump payload_len -> must skip cleanly!
+        let mut extra = Vec::new();
+        push_tlv_str(&mut extra, 0x0999, "future-v1-field").unwrap();
+        let new_plen = (wire.len() - MZD_HAL_HDR_SIZE + extra.len()) as u32;
+        wire[12..16].copy_from_slice(&new_plen.to_le_bytes());
+        wire.extend_from_slice(&extra);
+
+        let decoded = HalFrame::decode(&wire).unwrap();
+        assert_eq!(decoded, HalFrame::Hello(Box::new(hello)));
+    }
+
+    #[test]
+    fn roundtrip_all_events_and_commands_and_acks() {
+        let mut eq = BTreeMap::new();
+        eq.insert(AudioEqParam::Bass, -2);
+        eq.insert(AudioEqParam::Treble, 3);
+        eq.insert(AudioEqParam::SpeedVolume, 4);
+
+        let frames = vec![
+            HalFrame::Event(HalEvent::Reverse {
+                engaged: true,
+                source: ReverseSource::Gpio,
+            }),
+            HalFrame::Event(HalEvent::Camera {
+                signal: CameraSignalState::Locked,
+                standard: VideoStandard::Ntsc,
+                power_good: true,
+            }),
+            HalFrame::Event(HalEvent::Audio {
+                active_stream: AudioStream::Nav,
+                latched_stream: AudioStream::Media,
+                volume: 24,
+                media_volume: 24,
+                nav_volume: 18,
+                call_volume: 20,
+                max_volume: 63,
+                muted: false,
+                ducked: true,
+                mic_enabled: true,
+                bose_amp: true,
+                eq,
+            }),
+            HalFrame::Event(HalEvent::Display {
+                backlight_pct: 70,
+                scrim_alpha: 12,
+                night_mode: true,
+                screen_off: false,
+                drm_failover: false,
+                reverse_override: false,
+                last_wake: Some("touch".into()),
+            }),
+            HalFrame::Event(HalEvent::Power {
+                acc_on: true,
+                ignition: IgnitionState::Run,
+                battery_mv: Some(13_850),
+                prewake_active: false,
+                stealth_dark: false,
+                quiescing: false,
+            }),
+            HalFrame::Event(HalEvent::Power {
+                acc_on: false,
+                ignition: IgnitionState::Off,
+                battery_mv: None,
+                prewake_active: true,
+                stealth_dark: true,
+                quiescing: true,
+            }),
+            HalFrame::Event(HalEvent::DoorUnlockWake),
+            HalFrame::Event(HalEvent::ShutdownRequested {
+                reason: ShutdownReason::AccOff,
+                deadline_ms: 250,
+            }),
+            HalFrame::Event(HalEvent::WatchdogHeartbeat {
+                seq: 99,
+                uptime_ms: 123_456_789,
+            }),
+            HalFrame::Event(HalEvent::Vehicle {
+                speed_kph_x10: 625,
+                gear: VehicleGear::Drive,
+                parking_brake: false,
+                steering_deg_x10: -142,
+                night_mode: true,
+                dimmer_level: 5,
+            }),
+            HalFrame::Event(HalEvent::Tuner {
+                band: RadioBand::Fm,
+                freq_khz: 89_900,
+                station: Some("WORT".into()),
+                radio_text: Some("Back Porch Radio".into()),
+                pty: Some("Public".into()),
+                stereo: true,
+                signal: 84,
+                hd_subchannel: Some(1),
+            }),
+            HalFrame::Event(HalEvent::Bluetooth {
+                adapter_name: "Mazda CMU".into(),
+                discoverable: true,
+                remaining_s: 118,
+                pairable: true,
+                devices: vec![BluetoothDevice {
+                    address: "AA:BB:CC:DD:EE:FF".into(),
+                    name: "Phone".into(),
+                    connected: true,
+                    connecting: false,
+                }],
+                fault: None,
+            }),
+            HalFrame::Event(HalEvent::BtSspRequest {
+                address: "11:22:33:44:55:66".into(),
+                name: "Driver Phone".into(),
+                passkey: 482_910,
+            }),
+            HalFrame::Event(HalEvent::BtSspCleared),
+            HalFrame::Event(HalEvent::VehicleSetting {
+                key: "auto_relock_s".into(),
+                value: VehicleSettingValue::Int(30),
+            }),
+            HalFrame::Event(HalEvent::Lifecycle {
+                storage: GuestStorageBacking::Boot1,
+                can_reboot_stock: true,
+                can_uninstall: false,
+                usb_update_ready: false,
+                first_boot_notice: true,
+                interlock_block: InterlockBlock::NotParked,
+            }),
+            HalFrame::Ack {
+                id: 7,
+                ack: HalAck {
+                    status: AckStatus::InhibitedByReverse,
+                    detail: "blocked while reverse engaged".into(),
+                    persisted: false,
+                },
+            },
+            HalFrame::Ack {
+                id: 8,
+                ack: HalAck {
+                    status: AckStatus::Ok,
+                    detail: String::new(),
+                    persisted: true,
+                },
+            },
+            // Every HalCommand variant
+            HalFrame::Command {
+                id: 1,
+                want_ack: true,
+                cmd: HalCommand::SetVolume {
+                    level: 24,
+                    stream: None,
+                },
+            },
+            HalFrame::Command {
+                id: 101,
+                want_ack: true,
+                cmd: HalCommand::SetVolume {
+                    level: 18,
+                    stream: Some(AudioStream::Nav),
+                },
+            },
+            HalFrame::Command {
+                id: 2,
+                want_ack: false,
+                cmd: HalCommand::AdjustVolume { delta: -2 },
+            },
+            HalFrame::Command {
+                id: 3,
+                want_ack: true,
+                cmd: HalCommand::SetMute { muted: true },
+            },
+            HalFrame::Command {
+                id: 4,
+                want_ack: true,
+                cmd: HalCommand::SetAudioFocus {
+                    stream: AudioStream::Voice,
+                    active: true,
+                },
+            },
+            HalFrame::Command {
+                id: 5,
+                want_ack: false,
+                cmd: HalCommand::SetVolumeHudHold { active: true },
+            },
+            HalFrame::Command {
+                id: 6,
+                want_ack: true,
+                cmd: HalCommand::SetEq {
+                    param: AudioEqParam::Bass,
+                    value: -4,
+                },
+            },
+            HalFrame::Command {
+                id: 7,
+                want_ack: true,
+                cmd: HalCommand::SetBrightness { percent: 80 },
+            },
+            HalFrame::Command {
+                id: 8,
+                want_ack: true,
+                cmd: HalCommand::SetBrightnessStep { step: -3 },
+            },
+            HalFrame::Command {
+                id: 9,
+                want_ack: true,
+                cmd: HalCommand::SetNightMode {
+                    mode: NightModePolicy::Night,
+                },
+            },
+            HalFrame::Command {
+                id: 10,
+                want_ack: true,
+                cmd: HalCommand::SetScreenOff { off: true },
+            },
+            HalFrame::Command {
+                id: 11,
+                want_ack: true,
+                cmd: HalCommand::SetScreenOffTimeout {
+                    seconds: 30,
+                    wake_for_nav: Some(true),
+                },
+            },
+            HalFrame::Command {
+                id: 12,
+                want_ack: true,
+                cmd: HalCommand::ClaimDrmMaster,
+            },
+            HalFrame::Command {
+                id: 13,
+                want_ack: true,
+                cmd: HalCommand::TuneRadio {
+                    band: RadioBand::Am,
+                    freq_khz: 1010,
+                },
+            },
+            HalFrame::Command {
+                id: 14,
+                want_ack: false,
+                cmd: HalCommand::SeekRadio { up: true },
+            },
+            HalFrame::Command {
+                id: 15,
+                want_ack: true,
+                cmd: HalCommand::SetHudNav {
+                    source: HudGuidanceSource::Carplay,
+                    maneuver: "turn_left".into(),
+                    distance_m: 350,
+                    road: Some("Main St".into()),
+                    speed_limit_kph: Some(50),
+                },
+            },
+            HalFrame::Command {
+                id: 16,
+                want_ack: true,
+                cmd: HalCommand::SetHudBrightness { percent: 60 },
+            },
+            HalFrame::Command {
+                id: 17,
+                want_ack: true,
+                cmd: HalCommand::ClearHud {
+                    source: HudGuidanceSource::Carplay,
+                },
+            },
+            HalFrame::Command {
+                id: 18,
+                want_ack: true,
+                cmd: HalCommand::SetVehicleSetting {
+                    key: "walk_away_lock".into(),
+                    value: VehicleSettingValue::Bool(true),
+                },
+            },
+            HalFrame::Command {
+                id: 19,
+                want_ack: true,
+                cmd: HalCommand::BtStartPairing,
+            },
+            HalFrame::Command {
+                id: 20,
+                want_ack: true,
+                cmd: HalCommand::BtCancelPairing,
+            },
+            HalFrame::Command {
+                id: 21,
+                want_ack: true,
+                cmd: HalCommand::BtRespondSsp {
+                    address: "11:22:33:44:55:66".into(),
+                    accepted: true,
+                },
+            },
+            HalFrame::Command {
+                id: 22,
+                want_ack: true,
+                cmd: HalCommand::BtConnect {
+                    address: "11:22:33:44:55:66".into(),
+                },
+            },
+            HalFrame::Command {
+                id: 23,
+                want_ack: true,
+                cmd: HalCommand::BtDisconnect {
+                    address: "11:22:33:44:55:66".into(),
+                },
+            },
+            HalFrame::Command {
+                id: 24,
+                want_ack: true,
+                cmd: HalCommand::BtForget {
+                    address: "11:22:33:44:55:66".into(),
+                },
+            },
+            HalFrame::Command {
+                id: 25,
+                want_ack: true,
+                cmd: HalCommand::BtClearAll,
+            },
+            HalFrame::Command {
+                id: 26,
+                want_ack: true,
+                cmd: HalCommand::PowerHold { hold: true },
+            },
+            HalFrame::Command {
+                id: 27,
+                want_ack: true,
+                cmd: HalCommand::GuestReady,
+            },
+            HalFrame::Command {
+                id: 28,
+                want_ack: true,
+                cmd: HalCommand::PowerdownReady,
+            },
+            HalFrame::Command {
+                id: 29,
+                want_ack: false,
+                cmd: HalCommand::GuestHeartbeat { seq: 42 },
+            },
+            HalFrame::Command {
+                id: 30,
+                want_ack: true,
+                cmd: HalCommand::SyncGuestStorage,
+            },
+            HalFrame::Command {
+                id: 31,
+                want_ack: true,
+                cmd: HalCommand::RebootStock,
+            },
+            HalFrame::Command {
+                id: 32,
+                want_ack: true,
+                cmd: HalCommand::Uninstall,
+            },
+            HalFrame::Command {
+                id: 33,
+                want_ack: true,
+                cmd: HalCommand::UsbUpdate,
+            },
+            HalFrame::Command {
+                id: 34,
+                want_ack: true,
+                cmd: HalCommand::CameraTestPattern { enabled: true },
+            },
+            // Every SimInject variant (0x0F00)
+            HalFrame::Command {
+                id: 35,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::Reverse {
+                    engaged: true,
+                    source: ReverseSource::Sim,
+                }),
+            },
+            HalFrame::Command {
+                id: 36,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::Acc {
+                    on: true,
+                    ignition: IgnitionState::Run,
+                }),
+            },
+            HalFrame::Command {
+                id: 37,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::DoorUnlockWake),
+            },
+            HalFrame::Command {
+                id: 38,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::BatteryMv { mv: 13_400 }),
+            },
+            HalFrame::Command {
+                id: 39,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::Vehicle {
+                    speed_kph_x10: 420,
+                    steering_deg_x10: 95,
+                    gear: VehicleGear::Drive,
+                    parking_brake: false,
+                }),
+            },
+            HalFrame::Command {
+                id: 40,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::Illumination {
+                    night_mode: true,
+                    dimmer_level: 3,
+                }),
+            },
+            HalFrame::Command {
+                id: 41,
+                want_ack: false,
+                cmd: HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+                    2500,
+                    crate::input::CarKey::Home,
+                    true,
+                    7,
+                ))),
+            },
+            HalFrame::Command {
+                id: 42,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::Tuner {
+                    band: RadioBand::Fm,
+                    freq_khz: 89_900,
+                    signal: 90,
+                    stereo: true,
+                    station: Some("WORT".into()),
+                    radio_text: Some("Sim Broadcast".into()),
+                }),
+            },
+            HalFrame::Command {
+                id: 43,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::AmpProfile { bose_amp: false }),
+            },
+            HalFrame::Command {
+                id: 44,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::CameraSignal {
+                    signal: CameraSignalState::Locked,
+                    standard: VideoStandard::Ntsc,
+                    power_good: true,
+                }),
+            },
+        ];
+
+        for frame in frames {
+            roundtrip(frame);
+        }
+    }
+
+    #[test]
+    fn fail_closed_on_bad_magic_oversized_truncated_and_unknown_opcode() {
+        // Bad magic/version (0x4D02 instead of 0x4D01)
+        let bad_magic = MzdHalHdr {
+            magic_ver: 0x4D02,
+            op: HalOpcode::CmdGuestReady as u16,
+            flags: HalFlags::CMD,
+            status: 0,
+            id: 1,
+            payload_len: 0,
+        }
+        .to_le_bytes();
+        assert!(matches!(
+            HalFrame::decode(&bad_magic),
+            Err(ProtocolError::BadMagic {
+                expected: 0x4D01,
+                actual: 0x4D02
+            })
+        ));
+
+        // Oversized payload_len (> 16 KiB)
+        let huge = MzdHalHdr::new(
+            HalOpcode::CmdGuestReady as u16,
+            HalFlags::CMD,
+            0,
+            1,
+            (MAX_HAL_PAYLOAD_BYTES + 4) as u32,
+        )
+        .to_le_bytes();
+        assert!(matches!(
+            HalFrame::decode(&huge),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+
+        // Truncated header
+        assert!(matches!(
+            HalFrame::decode(&[0x01, 0x4D, 0x00]),
+            Err(ProtocolError::Truncated)
+        ));
+
+        // Unknown opcode
+        let unknown_op = MzdHalHdr::new(0x0999, HalFlags::CMD, 0, 1, 0).to_le_bytes();
+        assert!(matches!(
+            HalFrame::decode(&unknown_op),
+            Err(ProtocolError::UnknownOpcode(0x0999))
+        ));
+    }
+
+    #[test]
+    fn hal_server_and_client_binary_socket_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("mzd-hal-bin-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("hal.sock");
+
+        let srv = HalServer::bind(&sock_path).unwrap();
+        let mut cli = HalClient::connect(&sock_path).unwrap();
+        cli.set_nonblocking(true).unwrap();
+
+        let mut peer = srv.accept_nonblocking().unwrap().expect("accepted client");
+
+        let ev = HalEvent::Display {
+            backlight_pct: 70,
+            scrim_alpha: 0,
+            night_mode: true,
+            screen_off: false,
+            drm_failover: false,
+            reverse_override: false,
+            last_wake: Some("manual".into()),
+        };
+        peer.send_event(ev.clone()).unwrap();
+        assert_eq!(cli.try_recv().unwrap(), Some(HalFrame::Event(ev)));
+
+        cli.send_cmd(7, true, HalCommand::ClaimDrmMaster).unwrap();
+        let rx = peer.try_recv().unwrap().expect("received cmd");
+        assert_eq!(
+            rx,
+            HalFrame::Command {
+                id: 7,
+                want_ack: true,
+                cmd: HalCommand::ClaimDrmMaster,
+            }
+        );
+
+        let ack = HalAck {
+            status: AckStatus::Ok,
+            detail: "drm master released".into(),
+            persisted: false,
+        };
+        peer.send_ack(7, ack.clone()).unwrap();
+        assert_eq!(cli.try_recv().unwrap(), Some(HalFrame::Ack { id: 7, ack }));
+        assert_eq!(cli.try_recv().unwrap(), None);
+
+        // Back-to-back pipelined frames must deframe cleanly without losing bytes.
+        let ev1 = HalEvent::Reverse {
+            engaged: true,
+            source: ReverseSource::Gpio,
+        };
+        let ev2 = HalEvent::DoorUnlockWake;
+        let ev3 = HalEvent::ShutdownRequested {
+            reason: ShutdownReason::AccOff,
+            deadline_ms: 250,
+        };
+        peer.send_event(ev1.clone()).unwrap();
+        peer.send_event(ev2.clone()).unwrap();
+        peer.send_event(ev3.clone()).unwrap();
+        assert_eq!(cli.try_recv().unwrap(), Some(HalFrame::Event(ev1)));
+        assert_eq!(cli.try_recv().unwrap(), Some(HalFrame::Event(ev2)));
+        assert_eq!(cli.try_recv().unwrap(), Some(HalFrame::Event(ev3)));
+        assert_eq!(cli.try_recv().unwrap(), None);
+
+        drop(cli);
+        drop(peer);
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

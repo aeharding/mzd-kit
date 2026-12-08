@@ -37,3 +37,10 @@ dependencies = [
 [[package]]
 name = "mzd-option-a2-ffx00"
 version = "0.2.0"
+
+[[package]]
+name = "mzd-protocol"
+version = "0.2.0"
+dependencies = [
+ "libc",
+]

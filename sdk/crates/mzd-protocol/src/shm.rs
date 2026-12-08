@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `/run/mzd/state.shm` — 64-byte `MZDS` atomic seqlock snapshot (`< 50 ns` zero-syscall read).
+//!
+//! Layout is byte-for-byte identical to `struct mzd_state_shm` in `sdk/include/mzd.h` with
+//! zero implicit padding on 32-bit ARMv7 AAPCS and 64-bit ARM64/x86_64.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::mem::{align_of, offset_of, size_of};
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{fence, AtomicU32, Ordering};
+
+pub const MZD_STATE_MAGIC: [u8; 4] = *b"MZDS";
+pub const MZD_STATE_VERSION: u16 = 1;
+pub const MZD_STATE_SIZE: u16 = 64;
+
+/// Bitmask constants for [`StateSnapshot::flags`].
+pub struct MzdFlags;
+
+impl MzdFlags {
+    pub const REVERSE_GPIO: u32 = 1 << 0;
+    pub const REVERSE_VIP: u32 = 1 << 1;
+    pub const REVERSE_ACTIVE: u32 = 1 << 2;
+    pub const ACC_ON: u32 = 1 << 3;
+    pub const STEALTH_DARK: u32 = 1 << 4;
+    pub const NIGHT_MODE: u32 = 1 << 5;
+    pub const SCREEN_OFF: u32 = 1 << 6;
+    pub const MUTED: u32 = 1 << 7;
+    pub const BOSE_AMP: u32 = 1 << 8;
+    pub const DRM_FAILOVER: u32 = 1 << 9;
+    pub const PREWAKE_ACTIVE: u32 = 1 << 10;
+    pub const QUIESCING: u32 = 1 << 11;
+    pub const HAL_READY: u32 = 1 << 12;
+    pub const PARKING_BRAKE: u32 = 1 << 13;
+    pub const DUCKED: u32 = 1 << 14;
+    pub const CAMERA_LOCKED: u32 = 1 << 15;
+}
+
+/// Exact 64-byte shared-memory C-ABI layout (`struct mzd_state_shm`).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MzdStateShm {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub size_bytes: u16,
+    pub seq: u32,
+    pub flags: u32,
+    pub mono_ms: u64,
+    pub battery_mv: u16,
+    pub speed_kph_x10: u16,
+    pub steering_deg_x10: i16,
+    pub backlight_pct: u8,
+    pub scrim_alpha: u8,
+    pub volume: u8,
+    pub max_volume: u8,
+    pub active_stream: u8,
+    pub gear: u8,
+    pub ignition: u8,
+    pub camera_sig_state: u8,
+    pub boot_phase: u8,
+    pub _pad: u8,
+    pub _reserved: [u8; 24],
+}
+
+// Compile-time ABI proofs matching `sdk/include/mzd.h` byte-for-byte.
+const _: () = {
+    assert!(size_of::<MzdStateShm>() == 64);
+    assert!(align_of::<MzdStateShm>() == 64);
+    assert!(offset_of!(MzdStateShm, magic) == 0);
+    assert!(offset_of!(MzdStateShm, version) == 4);
+    assert!(offset_of!(MzdStateShm, size_bytes) == 6);
+    assert!(offset_of!(MzdStateShm, seq) == 8);
+    assert!(offset_of!(MzdStateShm, flags) == 12);
+    assert!(offset_of!(MzdStateShm, mono_ms) == 16);
+    assert!(offset_of!(MzdStateShm, battery_mv) == 24);
+    assert!(offset_of!(MzdStateShm, speed_kph_x10) == 26);
+    assert!(offset_of!(MzdStateShm, steering_deg_x10) == 28);
+    assert!(offset_of!(MzdStateShm, backlight_pct) == 30);
+    assert!(offset_of!(MzdStateShm, scrim_alpha) == 31);
+    assert!(offset_of!(MzdStateShm, volume) == 32);
+    assert!(offset_of!(MzdStateShm, max_volume) == 33);
+    assert!(offset_of!(MzdStateShm, active_stream) == 34);
+    assert!(offset_of!(MzdStateShm, gear) == 35);
+    assert!(offset_of!(MzdStateShm, ignition) == 36);
+    assert!(offset_of!(MzdStateShm, camera_sig_state) == 37);
+    assert!(offset_of!(MzdStateShm, boot_phase) == 38);
+    assert!(offset_of!(MzdStateShm, _pad) == 39);
+    assert!(offset_of!(MzdStateShm, _reserved) == 40);
+};
+
+impl Default for MzdStateShm {
+    fn default() -> Self {
+        Self {
+            magic: MZD_STATE_MAGIC,
+            version: MZD_STATE_VERSION,
+            size_bytes: MZD_STATE_SIZE,
+            seq: 0,
+            flags: 0,
+            mono_ms: 0,
+            battery_mv: 0,
+            speed_kph_x10: 0,
+            steering_deg_x10: 0,
+            backlight_pct: 0,
+            scrim_alpha: 0,
+            volume: 0,
+            max_volume: 100,
+            active_stream: 0,
+            gear: 0,
+            ignition: 0,
+            camera_sig_state: 0,
+            boot_phase: 0,
+            _pad: 0,
+            _reserved: [0; 24],
+        }
+    }
+}
+
+/// Safe owned snapshot read atomically from `/run/mzd/state.shm`.
+pub type StateSnapshot = MzdStateShm;
+
+impl MzdStateShm {
+    #[inline]
+    pub fn is_valid_header(&self) -> bool {
+        self.magic == MZD_STATE_MAGIC
+            && self.version == MZD_STATE_VERSION
+            && self.size_bytes == MZD_STATE_SIZE
+    }
+
+    #[inline]
+    pub fn has_flag(&self, bit: u32) -> bool {
+        (self.flags & bit) != 0
+    }
+
+    #[inline]
+    pub fn is_reverse(&self) -> bool {
+        self.has_flag(MzdFlags::REVERSE_ACTIVE)
+    }
+
+    #[inline]
+    pub fn is_drm_failover(&self) -> bool {
+        self.has_flag(MzdFlags::DRM_FAILOVER)
+    }
+
+    #[inline]
+    pub fn is_hal_ready(&self) -> bool {
+        self.has_flag(MzdFlags::HAL_READY)
+    }
+
+    #[inline]
+    pub fn is_acc_on(&self) -> bool {
+        self.has_flag(MzdFlags::ACC_ON)
+    }
+
+    #[inline]
+    pub fn is_night_mode(&self) -> bool {
+        self.has_flag(MzdFlags::NIGHT_MODE)
+    }
+
+    #[inline]
+    pub fn speed_kph(&self) -> f32 {
+        f32::from(self.speed_kph_x10) * 0.1
+    }
+
+    #[inline]
+    pub fn steering_deg(&self) -> f32 {
+        f32::from(self.steering_deg_x10) * 0.1
+    }
+
+    #[inline]
+    pub fn battery_mv_opt(&self) -> Option<u16> {
+        (self.battery_mv > 0 && self.battery_mv <= crate::MAX_PLAUSIBLE_BATTERY_MV)
+            .then_some(self.battery_mv)
+    }
+
+    /// Encode this snapshot into 16 little-endian `u32` words for UB-free atomic transport.
+    #[inline]
+    pub fn to_words(&self) -> [u32; 16] {
+        let mut bytes = [0u8; 64];
+        bytes[0..4].copy_from_slice(&self.magic);
+        bytes[4..6].copy_from_slice(&self.version.to_le_bytes());
+        bytes[6..8].copy_from_slice(&self.size_bytes.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.seq.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.mono_ms.to_le_bytes());
+        bytes[24..26].copy_from_slice(&self.battery_mv.to_le_bytes());
+        bytes[26..28].copy_from_slice(&self.speed_kph_x10.to_le_bytes());
+        bytes[28..30].copy_from_slice(&self.steering_deg_x10.to_le_bytes());
+        bytes[30] = self.backlight_pct;
+        bytes[31] = self.scrim_alpha;
+        bytes[32] = self.volume;
+        bytes[33] = self.max_volume;
+        bytes[34] = self.active_stream;
+        bytes[35] = self.gear;
+        bytes[36] = self.ignition;
+        bytes[37] = self.camera_sig_state;
+        bytes[38] = self.boot_phase;
+        bytes[39] = self._pad;
+        bytes[40..64].copy_from_slice(&self._reserved);
+        let mut words = [0u32; 16];
+        for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+            words[i] = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        words
+    }
+
+    /// Decode 16 native-endian `u32` words copied from shared memory.
+    #[inline]
+    pub fn from_words(words: &[u32; 16]) -> Self {
+        let mut bytes = [0u8; 64];
+        for (i, w) in words.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        let mut reserved = [0u8; 24];
+        reserved.copy_from_slice(&bytes[40..64]);
+        Self {
+            magic: [bytes[0], bytes[1], bytes[2], bytes[3]],
+            version: u16::from_le_bytes([bytes[4], bytes[5]]),
+            size_bytes: u16::from_le_bytes([bytes[6], bytes[7]]),
+            seq: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            flags: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            mono_ms: u64::from_le_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+            battery_mv: u16::from_le_bytes([bytes[24], bytes[25]]),
+            speed_kph_x10: u16::from_le_bytes([bytes[26], bytes[27]]),
+            steering_deg_x10: i16::from_le_bytes([bytes[28], bytes[29]]),
+            backlight_pct: bytes[30],
+            scrim_alpha: bytes[31],
+            volume: bytes[32],
+            max_volume: bytes[33],
+            active_stream: bytes[34],
+            gear: bytes[35],
+            ignition: bytes[36],
+            camera_sig_state: bytes[37],
+            boot_phase: bytes[38],
+            _pad: bytes[39],
+            _reserved: reserved,
+        }
+    }
+}
+
+/// Lock-free read-only seqlock reader for `/run/mzd/state.shm` (`< 50 ns` per read).
+pub struct StateShmReader {
+    ptr: *const AtomicU32,
+    _file: File,
+}
+
+unsafe impl Send for StateShmReader {}
+unsafe impl Sync for StateShmReader {}
+
+impl StateShmReader {
+    /// Open `$MZD_RUN_DIR/state.shm` (default `/run/mzd/state.shm`) read-only.
+    pub fn open_default() -> io::Result<Self> {
+        Self::open(&crate::default_state_shm_path())
+    }
+
+    /// Open a specific `state.shm` path read-only and map the 64-byte seqlock page.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let len = file.metadata()?.len();
+        if len < usize::from(MZD_STATE_SIZE) as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("state.shm too small ({len} < {MZD_STATE_SIZE})"),
+            ));
+        }
+        let mapped = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                usize::from(MZD_STATE_SIZE),
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            ptr: mapped as *const AtomicU32,
+            _file: file,
+        })
+    }
+
+    /// Read a consistent 64-byte snapshot with zero syscalls (`< 50 ns` typical).
+    /// Returns `None` only if the header is invalid or the writer remained contended across 64 spins.
+    #[inline]
+    pub fn try_read(&self) -> Option<StateSnapshot> {
+        let words: &[AtomicU32; 16] = unsafe { &*(self.ptr as *const [AtomicU32; 16]) };
+        let mut dst = [0u32; 16];
+        for _ in 0..64 {
+            let s1 = words[2].load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            for (slot, src) in dst.iter_mut().zip(words.iter()) {
+                *slot = src.load(Ordering::Relaxed);
+            }
+            fence(Ordering::Acquire);
+            let s2 = words[2].load(Ordering::Relaxed);
+            if s1 == s2 {
+                let snap = MzdStateShm::from_words(&dst);
+                if snap.is_valid_header() {
+                    return Some(snap);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Read a consistent snapshot, falling back to `MzdStateShm::default()` if uninitialized.
+    #[inline]
+    pub fn read(&self) -> StateSnapshot {
+        self.try_read().unwrap_or_default()
+    }
+}
+
+impl Drop for StateShmReader {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::munmap(self.ptr as *mut libc::c_void, usize::from(MZD_STATE_SIZE));
+        }
+    }
+}
+
+/// Single-writer seqlock publisher used by `mzdd` and `mzdd-sim`.
+pub struct StateShmWriter {
+    ptr: *const AtomicU32,
+    seq: u32,
+    _file: File,
+}
+
+unsafe impl Send for StateShmWriter {}
+
+impl StateShmWriter {
+    /// Create or truncate `path` to 64 bytes, initialize the `MZDS` header, and map RW.
+    pub fn create(path: &Path, initial: &StateSnapshot) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.set_len(u64::from(MZD_STATE_SIZE))?;
+        let mapped = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                usize::from(MZD_STATE_SIZE),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let mut writer = Self {
+            ptr: mapped as *const AtomicU32,
+            seq: 0,
+            _file: file,
+        };
+        writer.publish(initial);
+        Ok(writer)
+    }
+
+    /// Atomically publish a new 64-byte snapshot via the seqlock protocol.
+    pub fn publish(&mut self, state: &StateSnapshot) {
+        let mut normalized = *state;
+        normalized.magic = MZD_STATE_MAGIC;
+        normalized.version = MZD_STATE_VERSION;
+        normalized.size_bytes = MZD_STATE_SIZE;
+        normalized._pad = 0;
+
+        let words: &[AtomicU32; 16] = unsafe { &*(self.ptr as *const [AtomicU32; 16]) };
+        let odd_seq = self.seq.wrapping_add(1) | 1;
+        let even_seq = odd_seq.wrapping_add(1);
+        normalized.seq = even_seq;
+        let payload = normalized.to_words();
+
+        // 1. Mark writer active (odd seq) with Release fence before mutating payload words.
+        words[2].store(odd_seq, Ordering::Relaxed);
+        fence(Ordering::Release);
+
+        // 2. Store all non-seq payload words.
+        for (i, &w) in payload.iter().enumerate() {
+            if i != 2 {
+                words[i].store(w, Ordering::Relaxed);
+            }
+        }
+
+        // 3. Publish consistent even seq with Release ordering.
+        words[2].store(even_seq, Ordering::Release);
+        self.seq = even_seq;
+    }
+}
+
+impl Drop for StateShmWriter {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::munmap(self.ptr as *mut libc::c_void, usize::from(MZD_STATE_SIZE));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn seqlock_roundtrip_and_concurrent_tear_free_reads() {
+        let dir = std::env::temp_dir().join(format!("mzd-shm-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.shm");
+
+        let init = StateSnapshot {
+            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::BOSE_AMP,
+            mono_ms: 1234,
+            battery_mv: 13_920,
+            speed_kph_x10: 540,
+            steering_deg_x10: -125,
+            backlight_pct: 70,
+            scrim_alpha: 16,
+            volume: 24,
+            max_volume: 63,
+            active_stream: 0,
+            gear: 4,
+            ignition: 2,
+            camera_sig_state: 2,
+            boot_phase: 2,
+            ..Default::default()
+        };
+        let mut writer = StateShmWriter::create(&path, &init).unwrap();
+        let reader = StateShmReader::open(&path).unwrap();
+
+        let snap = reader.try_read().expect("valid initial snapshot");
+        assert_eq!(snap.magic, *b"MZDS");
+        assert_eq!(snap.version, 1);
+        assert_eq!(snap.size_bytes, 64);
+        assert_eq!(snap.mono_ms, 1234);
+        assert_eq!(snap.battery_mv_opt(), Some(13_920));
+        assert!((snap.speed_kph() - 54.0).abs() < 0.01);
+        assert!((snap.steering_deg() - (-12.5)).abs() < 0.01);
+        assert_eq!(snap.backlight_pct, 70);
+        assert_eq!(snap.scrim_alpha, 16);
+        assert_eq!(snap.volume, 24);
+        assert_eq!(snap.max_volume, 63);
+        assert!(snap.is_acc_on());
+        assert!(snap.is_hal_ready());
+        assert!(!snap.is_reverse());
+
+        // Concurrent writer/reader stress test: every snapshot must stay internally consistent.
+        let done = Arc::new(AtomicBool::new(false));
+        let done_r = Arc::clone(&done);
+        let reader_thread = thread::spawn(move || {
+            let mut reads = 0u64;
+            while !done_r.load(Ordering::Relaxed) {
+                if let Some(s) = reader.try_read() {
+                    // Writer sets speed_kph_x10 == (mono_ms % 1000) and volume == (mono_ms % 64)
+                    assert_eq!(u64::from(s.speed_kph_x10), s.mono_ms % 1000);
+                    assert_eq!(u64::from(s.volume), s.mono_ms % 64);
+                    reads += 1;
+                }
+            }
+            reads
+        });
+
+        for i in 1u64..=10_000 {
+            let st = StateSnapshot {
+                flags: MzdFlags::ACC_ON
+                    | if i % 2 == 0 {
+                        MzdFlags::REVERSE_ACTIVE
+                    } else {
+                        0
+                    },
+                mono_ms: i,
+                speed_kph_x10: (i % 1000) as u16,
+                volume: (i % 64) as u8,
+                max_volume: 63,
+                ..Default::default()
+            };
+            writer.publish(&st);
+        }
+        done.store(true, Ordering::Relaxed);
+        let total_reads = reader_thread.join().unwrap();
+        assert!(total_reads > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
