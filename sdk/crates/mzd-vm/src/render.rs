@@ -489,7 +489,25 @@ fn glyph_5x7(ch: u8) -> [u8; 7] {
         b'#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
         b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
         b'>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        b'^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
         b'|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         _ => [0x00; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_gui_and_render_glyphs_are_defined() {
+        for ch in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,:/-+=%()[]$_@!?#<>^|" {
+            assert_ne!(
+                glyph_5x7(*ch),
+                [0u8; 7],
+                "missing 5x7 bitmap glyph for '{}'",
+                *ch as char
+            );
+        }
     }
 }

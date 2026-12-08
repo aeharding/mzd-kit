@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Hardware-faithful Mazda Connect Gen-1 (i.MX6DL Dual Cortex-A9 / 1 GiB RAM) cgroup envelope.
 pub const DEFAULT_MEMORY: &str = "1024m";
@@ -17,6 +17,7 @@ pub const DEFAULT_PIDS_LIMIT: &str = "256";
 #[derive(Debug, Clone)]
 pub struct DockerRunSpec {
     pub image: String,
+    pub container_name: Option<String>,
     pub platform: Option<String>,
     pub run_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -32,6 +33,7 @@ impl DockerRunSpec {
     pub fn new(image: String, run_dir: PathBuf, data_dir: PathBuf, guest_id: String) -> Self {
         Self {
             image,
+            container_name: None,
             platform: None,
             run_dir,
             data_dir,
@@ -43,6 +45,31 @@ impl DockerRunSpec {
             guest_cmd: Vec::new(),
         }
     }
+}
+
+/// Build a bounded, Docker-safe deterministic container name for `--gui --docker` sessions.
+pub fn gui_container_name(guest_id: &str) -> String {
+    let prefix: String = guest_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    let label = if prefix.is_empty() {
+        "guest"
+    } else {
+        prefix.as_str()
+    };
+    format!("mzd-vm-{label}-{}", std::process::id())
+}
+
+/// Force-stop and remove a named container (synchronously reaped via `.status()`) on GUI exit.
+pub fn stop_docker_container(container_name: &str) {
+    let _ = Command::new("docker")
+        .args(["rm", "-f", container_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Build the exact `docker` argument vector with Cortex-A9 cgroup limits.
@@ -67,6 +94,12 @@ pub fn build_docker_args(spec: &DockerRunSpec) -> Result<Vec<String>, String> {
         format!("--pids-limit={}", spec.pids_limit),
         "--security-opt=no-new-privileges".to_string(),
     ];
+
+    if let Some(ref cname) = spec.container_name {
+        validate_container_name(cname)?;
+        args.push("--name".to_string());
+        args.push(cname.clone());
+    }
 
     if let Some(ref plat) = spec.platform {
         args.push("--platform".to_string());
@@ -113,6 +146,24 @@ pub fn run_docker(spec: &DockerRunSpec, dry_run: bool) -> Result<i32, String> {
         .status()
         .map_err(|e| format!("failed to launch docker: {e}"))?;
     Ok(status.code().unwrap_or(1))
+}
+
+pub fn validate_container_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(format!(
+            "invalid docker container name '{name}' (must be 1..=64 chars)"
+        ));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        || !name.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        return Err(format!(
+            "invalid docker container name '{name}' ([A-Za-z0-9][A-Za-z0-9_.-]*)"
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_guest_id(id: &str) -> Result<(), String> {

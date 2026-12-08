@@ -317,6 +317,9 @@ fn glyph_5x7(ch: u8) -> [u8; 7] {
         b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
         b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
         b'#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        b'>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
         _ => [0x00; 7],
     }
 }
@@ -913,6 +916,14 @@ mod tests {
             "Rust hello-cmu dashboard must render multi-color UI (got {} unique colors)",
             unique.len()
         );
+        for ch in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,:/-+%()!#<>=" {
+            assert_ne!(
+                glyph_5x7(*ch),
+                [0u8; 7],
+                "missing Rust hello-cmu 5x7 glyph for '{}'",
+                *ch as char
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

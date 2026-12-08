@@ -13,7 +13,9 @@ pub mod png;
 pub mod render;
 pub mod sim_server;
 
-use docker::{DockerRunSpec, run_docker, validate_guest_id};
+#[cfg(feature = "gui")]
+use docker::stop_docker_container;
+use docker::{DockerRunSpec, build_docker_args, gui_container_name, run_docker, validate_guest_id};
 use inject::{parse_command, parse_script, run_actions, send_action};
 use mzd_protocol::{
     DISPLAY_SHM_FILE, DisplayShmHost, ENV_SIM_DISPLAY_SHM, MzdFlags, MzdStateShm, StateShmReader,
@@ -62,6 +64,54 @@ impl ChildGuard {
             .wait()
             .map_err(|e| format!("failed waiting on child process: {e}"))?;
         Ok(status.code().unwrap_or(1))
+    }
+
+    #[cfg(feature = "gui")]
+    fn try_exit_code(&mut self) -> Option<i32> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.child = None;
+                Some(status.code().unwrap_or(1))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Mode selection helper for `--gui`: never spawn native `<GUEST_CMD>` when `--docker` is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuiLaunchPlan {
+    /// Standalone simulator GUI (no guest process).
+    Standalone,
+    /// Native host guest process (`docker == None && !guest_cmd.is_empty()`).
+    NativeGuest(Vec<String>),
+    /// Containerized Cortex-A9 Docker guest (`docker == Some(_)`), with deterministic `--name`.
+    DockerContainer {
+        container_name: String,
+        docker_args: Vec<String>,
+    },
+}
+
+/// Resolve the exact guest launch plan for `--gui` mode (ensuring `--gui --docker -- <CMD>`
+/// strictly runs `<CMD>` inside Docker and never spawns it unconfined on the host).
+pub fn plan_gui_launch(cfg: &VmConfig) -> Result<GuiLaunchPlan, String> {
+    if let Some(ref dspec) = cfg.docker {
+        let mut gui_spec = dspec.clone();
+        let container_name = gui_spec
+            .container_name
+            .clone()
+            .unwrap_or_else(|| gui_container_name(&cfg.guest_id));
+        gui_spec.container_name = Some(container_name.clone());
+        let docker_args = build_docker_args(&gui_spec)?;
+        Ok(GuiLaunchPlan::DockerContainer {
+            container_name,
+            docker_args,
+        })
+    } else if !cfg.guest_cmd.is_empty() {
+        Ok(GuiLaunchPlan::NativeGuest(cfg.guest_cmd.clone()))
+    } else {
+        Ok(GuiLaunchPlan::Standalone)
     }
 }
 
@@ -162,26 +212,33 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
         }
         #[cfg(feature = "gui")]
         {
-            let mut guest_guard: Option<ChildGuard> = if !cfg.guest_cmd.is_empty() {
-                let mut cmd = Command::new(&cfg.guest_cmd[0]);
-                cmd.args(&cfg.guest_cmd[1..])
-                    .env("MZD_RUN_DIR", &cfg.run_dir)
-                    .env("MZD_GUEST_ID", &cfg.guest_id)
-                    .env("MZD_GUEST_DIR", &cfg.data_dir)
-                    .env("MZD_DRM_DEVICE", "virtual:800x480@60")
-                    .env(ENV_SIM_DISPLAY_SHM, &display_shm_path);
-                let child = cmd
-                    .spawn()
-                    .map_err(|e| format!("failed to launch guest '{}': {e}", cfg.guest_cmd[0]))?;
-                Some(ChildGuard::new(child))
-            } else {
-                None
-            };
-
-            let docker_thread = cfg
-                .docker
-                .clone()
-                .map(|dspec| thread::spawn(move || run_docker(&dspec, false)));
+            let (mut guest_guard, mut docker_guard, docker_container_name) =
+                match plan_gui_launch(cfg)? {
+                    GuiLaunchPlan::Standalone => (None, None, None),
+                    GuiLaunchPlan::NativeGuest(cmd_argv) => {
+                        let mut cmd = Command::new(&cmd_argv[0]);
+                        cmd.args(&cmd_argv[1..])
+                            .env("MZD_RUN_DIR", &cfg.run_dir)
+                            .env("MZD_GUEST_ID", &cfg.guest_id)
+                            .env("MZD_GUEST_DIR", &cfg.data_dir)
+                            .env("MZD_DRM_DEVICE", "virtual:800x480@60")
+                            .env(ENV_SIM_DISPLAY_SHM, &display_shm_path);
+                        let child = cmd.spawn().map_err(|e| {
+                            format!("failed to launch guest '{}': {e}", cmd_argv[0])
+                        })?;
+                        (Some(ChildGuard::new(child)), None, None)
+                    }
+                    GuiLaunchPlan::DockerContainer {
+                        container_name,
+                        docker_args,
+                    } => {
+                        let child = Command::new("docker")
+                            .args(&docker_args)
+                            .spawn()
+                            .map_err(|e| format!("failed to launch docker: {e}"))?;
+                        (None, Some(ChildGuard::new(child)), Some(container_name))
+                    }
+                };
 
             let script_thread = script_actions.map(|actions| {
                 let rd = cfg.run_dir.clone();
@@ -194,21 +251,31 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
                 guest_id: &cfg.guest_id,
             });
 
-            // Capture screenshot before tearing down guest/display.shm.
+            // Capture screenshot before tearing down guest/container/display.shm.
             let shot_res = capture_end_shot(&display_host);
 
-            // Reap guest cleanly on GUI exit.
-            drop(guest_guard.take());
+            // Reap native guest cleanly on GUI exit.
+            let mut exit_code = 0;
+            if let Some(mut gg) = guest_guard.take() {
+                if let Some(rc) = gg.try_exit_code() {
+                    exit_code = rc;
+                }
+                drop(gg);
+            }
+
+            // Stop & reap containerized guest cleanly on GUI exit so closing the window never hangs.
+            if let Some(mut dg) = docker_guard.take() {
+                if let Some(rc) = dg.try_exit_code() {
+                    exit_code = rc;
+                } else if let Some(ref cname) = docker_container_name {
+                    stop_docker_container(cname);
+                }
+                drop(dg);
+            }
+
             if let Some(handle) = script_thread {
                 let _ = handle.join();
             }
-            let exit_code = if let Some(handle) = docker_thread {
-                handle
-                    .join()
-                    .map_err(|_| "docker thread panicked".to_string())??
-            } else {
-                0
-            };
 
             gui_res?;
             shot_res?;

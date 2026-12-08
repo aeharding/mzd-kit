@@ -9,11 +9,11 @@ use mzd_protocol::{
     DisplayShmGuest, DisplayShmHost, INPUT_SOCK_FILE, InputClient, InputKind, InputPhase, MzdFlags,
     MzdInputEvent, STATE_SHM_FILE, StateShmReader, endpoint_path,
 };
-use mzd_vm::docker::{DockerRunSpec, build_docker_args};
+use mzd_vm::docker::{DockerRunSpec, build_docker_args, validate_container_name};
 use mzd_vm::inject::{parse_script, run_actions};
 use mzd_vm::render::{FrameSource, capture_screenshot};
 use mzd_vm::sim_server::SimServerHandle;
-use mzd_vm::{VmConfig, read_state_summary, run_vm};
+use mzd_vm::{GuiLaunchPlan, VmConfig, plan_gui_launch, read_state_summary, run_vm};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -517,4 +517,77 @@ fn mzd_vm_cli_runs_c11_hello_cmu_with_script_and_screenshot_on_end() {
     );
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn gui_launch_plan_never_spawns_native_guest_under_docker_and_sets_reapable_name() {
+    let long_guest_id = "a".repeat(64);
+    let mut dspec = DockerRunSpec::new(
+        "debian:trixie-slim".to_string(),
+        PathBuf::from("/tmp/mzd-run"),
+        PathBuf::from("/tmp/mzd-data"),
+        long_guest_id.clone(),
+    );
+    dspec.guest_cmd = vec!["/work/hello-cmu".to_string()];
+
+    // Regression [P1-1] & [P1-2]: `cmd_run` populates BOTH `docker` and `guest_cmd`;
+    // `--gui --docker` MUST route strictly to DockerContainer with a bounded `--name` so
+    // host native spawn never runs and GUI exit can deterministically stop/reap the container.
+    let cfg_docker = VmConfig {
+        run_dir: PathBuf::from("/tmp/mzd-run"),
+        data_dir: PathBuf::from("/tmp/mzd-data"),
+        guest_id: long_guest_id,
+        mzdd_sim_bin: None,
+        script: None,
+        interactive: false,
+        gui: true,
+        screenshot_on_end: None,
+        guest_cmd: vec!["/work/hello-cmu".to_string()],
+        docker: Some(dspec),
+        dry_run: false,
+    };
+    match plan_gui_launch(&cfg_docker).expect("plan_gui_launch docker") {
+        GuiLaunchPlan::DockerContainer {
+            container_name,
+            docker_args,
+        } => {
+            assert!(
+                container_name.len() <= 64,
+                "container_name must stay <= 64 chars: {container_name}"
+            );
+            assert!(validate_container_name(&container_name).is_ok());
+            let name_idx = docker_args
+                .iter()
+                .position(|a| a == "--name")
+                .expect("--name must be passed for reapable GUI Docker container");
+            assert_eq!(docker_args.get(name_idx + 1), Some(&container_name));
+            assert!(docker_args.contains(&"MZD_SIM_DISPLAY_SHM=/run/mzd/display.shm".to_string()));
+            assert_eq!(
+                docker_args.last().map(String::as_str),
+                Some("/work/hello-cmu")
+            );
+        }
+        other => panic!("expected DockerContainer plan, got {other:?}"),
+    }
+
+    // Native GUI mode (`docker == None && !guest_cmd.is_empty()`).
+    let mut cfg_native = cfg_docker.clone();
+    cfg_native.docker = None;
+    assert_eq!(
+        plan_gui_launch(&cfg_native).expect("plan_gui_launch native"),
+        GuiLaunchPlan::NativeGuest(vec!["/work/hello-cmu".to_string()])
+    );
+
+    // Standalone GUI mode (`docker == None && guest_cmd.is_empty()`).
+    let mut cfg_standalone = cfg_native;
+    cfg_standalone.guest_cmd.clear();
+    assert_eq!(
+        plan_gui_launch(&cfg_standalone).expect("plan_gui_launch standalone"),
+        GuiLaunchPlan::Standalone
+    );
+
+    // Fail-closed invalid container name checks.
+    assert!(validate_container_name("").is_err());
+    assert!(validate_container_name("-bad").is_err());
+    assert!(validate_container_name("bad name").is_err());
 }
