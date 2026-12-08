@@ -306,6 +306,24 @@
       color: var(--muted);
       line-height: 1.55;
     }
+    .run-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      margin-bottom: 14px;
+    }
+    .run-icon.usb {
+      background: rgba(56, 189, 248, 0.10);
+      border: 1px solid rgba(56, 189, 248, 0.26);
+      color: #7dd3fc;
+    }
+    .run-icon.dual {
+      background: rgba(52, 211, 153, 0.10);
+      border: 1px solid rgba(52, 211, 153, 0.26);
+      color: #6ee7b7;
+    }
 
     /* Overview Quickstart: AI Agent Prompt (Default) | Manual CLI */
     .qs-head-bar {
@@ -853,10 +871,10 @@
         <div class="prompt-box">
           <div class="code-head">
             <span>Paste into Claude Code, Codex, or Antigravity</span>
-            <button class="prompt-copy-btn" type="button" data-copy data-copy-text="Clone aeharding/mzd-kit and read docs/PROTOCOL_V1.md, docs/mazda-ux-invariants.md, and sdk/templates/hello-cmu/. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in mzd-vm, verify it passes mzd-check, and pack a Live-USB folder I can copy onto a FAT32 thumb drive.">Copy prompt</button>
+            <button class="prompt-copy-btn" type="button" data-copy data-copy-text="Clone aeharding/mzd-kit and read docs/BUILD_AN_OS.md. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in mzd-vm, verify it passes mzd-check, and pack a Live-USB folder I can copy onto a FAT32 thumb drive.">Copy prompt</button>
           </div>
           <p class="prompt-body">
-            &ldquo;Clone <code>aeharding/mzd-kit</code> and read <code>docs/PROTOCOL_V1.md</code>, <code>docs/mazda-ux-invariants.md</code>, and <code>sdk/templates/hello-cmu/</code>. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in <code>mzd-vm</code>, verify it passes <code>mzd-check</code>, and pack a Live-USB folder I can copy onto a FAT32 thumb drive.&rdquo;
+            &ldquo;Clone <code>aeharding/mzd-kit</code> and read <code>docs/BUILD_AN_OS.md</code>. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in <code>mzd-vm</code>, verify it passes <code>mzd-check</code>, and pack a Live-USB folder I can copy onto a FAT32 thumb drive.&rdquo;
           </p>
         </div>
       </div>
@@ -883,10 +901,28 @@ cargo run --release --bin mzd-pack -- pack \
       <p class="ov-lead">Start with a zero-install Live-USB stick, or install <code>mzd-boot</code> alongside Stock once you want an instant daily driver.</p>
       <div class="benefit-grid">
         <div class="benefit-card">
+          <div class="run-icon usb" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M8.5 8.5V3h7v5.5"/>
+              <line x1="10.7" y1="5" x2="10.7" y2="6.3"/>
+              <line x1="13.3" y1="5" x2="13.3" y2="6.3"/>
+              <rect x="5.75" y="8.5" width="12.5" height="12.5" rx="2.5" fill="currentColor" fill-opacity="0.12"/>
+              <line x1="9.5" y1="15.5" x2="14.5" y2="15.5" stroke-opacity="0.7"/>
+            </svg>
+          </div>
           <h3>Live-USB (&ldquo;Live CD&rdquo;) &mdash; zero install</h3>
           <p>Boot your OS straight from a regular FAT32 USB stick without modifying anything inside the head unit. Unplug the USB stick anytime to go right back to Stock &mdash; ideal for trying things out or rapid iteration.</p>
         </div>
         <div class="benefit-card">
+          <div class="run-icon dual" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="7" cy="6.5" r="2.25" stroke-opacity="0.5"/>
+              <circle cx="17" cy="6.5" r="2.25" fill="currentColor" fill-opacity="0.25"/>
+              <circle cx="12" cy="18" r="2"/>
+              <path d="M12 16v-3.2c0-1.6-5-1.2-5-4.05" stroke-opacity="0.5"/>
+              <path d="M12 16v-3.2c0-1.6 5-1.2 5-4.05"/>
+            </svg>
+          </div>
           <h3>Dual-Boot with <code>mzd-boot</code> &mdash; instant daily driver</h3>
           <p>One-time zero-brick install alongside Stock (zero SPI-NOR writes, factory Stock OS untouched) for an instant ~3&nbsp;s cold boot with no USB stick required. Still supports ~12&nbsp;s Live-USB overrides for testing new builds, <code>Back + Nav</code> Stock escape, and 1-tap bit-exact uninstall anytime.</p>
         </div>
