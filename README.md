@@ -46,6 +46,11 @@
    ```
 3. **Plug into your Mazda & drive** — boots cleanly alongside Stock; unplug the USB stick anytime to go back to 100% factory Mazda Connect.
 
+## Two Ways to Run in Your Car
+
+- **Live-USB ("Live CD") — zero install:** Boot your OS straight from a regular FAT32 USB stick without modifying anything inside the head unit. Unplug the USB stick anytime to go right back to Stock — ideal for trying things out or rapid iteration.
+- **Dual-Boot with `mzd-boot` — instant daily driver:** One-time zero-brick install alongside Stock (zero SPI-NOR writes, factory Stock OS untouched) for an instant ~3 s cold boot with no USB stick required. Still supports ~12 s Live-USB overrides for testing new builds, `Back + Nav` Stock escape, and 1-tap bit-exact uninstall anytime.
+
 ## How the 3 Repos Fit Together
 
 - **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)** *(this repo)* — The Mazda Gen-1 platform (`boot/`, `bsp/`, `mzdd/`, `sdk/`): dual-boot, Linux BSP, hardware daemon, local virtual CMU (`mzd-vm`), and USB packer (`mzd-pack`).
