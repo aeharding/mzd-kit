@@ -9,9 +9,11 @@
 
 use mzd_protocol::{InputPhase, MzdInputEvent};
 use mzdd_core::backlight::LVDS_BRIGHTNESS_MAX;
+use std::time::Duration;
 
 pub const LVDS_UART_DEV: &str = "/dev/ttymxc0";
 pub const LVDS_INT_GPIO: u32 = 164; // GPIO6_IO04 (DI_LVDS_INT)
+pub const LVDS_POLL_DEADLINE: Duration = Duration::from_micros(4_500);
 
 pub const LVDS_SER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x80, 0x95, 0x01, 0x00];
 pub const LVDS_DESER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x90, 0x95, 0x01, 0x00];
@@ -109,10 +111,92 @@ pub mod linux {
     use super::*;
     use mzdd_core::HalError;
     use std::fs::{File, OpenOptions};
-    use std::io::{Read, Write};
-    use std::os::unix::io::AsRawFd;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{AsRawFd, RawFd};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    /// Read an LVDS touch reply frame from a non-blocking Unix FD using event-driven `libc::poll()`
+    /// bounded strictly by `max_wait` (zero `250 us` busy-sleep loops!).
+    ///
+    /// Returns `(decoded_batch, poll_calls)` so callers and unit tests can verify bounded syscall rate.
+    pub fn read_touch_frame_polled(
+        fd: RawFd,
+        ts_ms: u32,
+        seq_counter: &mut u32,
+        max_wait: Duration,
+    ) -> (Option<TouchFrameBatch>, u32) {
+        let mut rx = [0u8; 64];
+        let mut got = 0usize;
+        let mut poll_calls = 0u32;
+        let deadline = Instant::now() + max_wait;
+
+        while got < rx.len() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            // Round up to whole milliseconds (min 1 ms, bounded by max_wait ceiling) for libc::poll().
+            let timeout_ms =
+                rem.as_micros().div_ceil(1000).clamp(1, i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            poll_calls = poll_calls.saturating_add(1);
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                break;
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                break;
+            }
+            if (pfd.revents & libc::POLLIN) == 0 {
+                // Peer hangup with no readable data -> exit cleanly without spinning.
+                break;
+            }
+
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    rx[got..].as_mut_ptr() as *mut libc::c_void,
+                    rx.len() - got,
+                )
+            };
+            if n > 0 {
+                got += n as usize;
+                if let Some(batch) = decode_touch_frame(&rx[..got], ts_ms, seq_counter) {
+                    return (Some(batch), poll_calls);
+                }
+            } else if n == 0 {
+                // Guard against spurious POLLIN + EOF spinning at 100% CPU.
+                break;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) {
+                    continue;
+                }
+                break;
+            }
+        }
+
+        (
+            decode_touch_frame(&rx[..got], ts_ms, seq_counter),
+            poll_calls,
+        )
+    }
 
     /// Linux `/dev/ttymxc0` 230400 8E1 Display MCU transport (100 Hz paced touch + brightness PWM).
     pub struct LvdsUart {
@@ -122,7 +206,11 @@ pub mod linux {
 
     impl LvdsUart {
         pub fn open(dev: &str) -> Result<Self, HalError> {
-            let file = OpenOptions::new().read(true).write(true).open(dev)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(dev)?;
             let fd = file.as_raw_fd();
             unsafe {
                 let mut tio: libc::termios = std::mem::zeroed();
@@ -183,28 +271,15 @@ pub mod linux {
             ts_ms: u32,
             seq_counter: &mut u32,
         ) -> Option<TouchFrameBatch> {
+            let fd = self.file.as_raw_fd();
             unsafe {
-                libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH);
+                libc::tcflush(fd, libc::TCIFLUSH);
             }
             if self.file.write_all(&LVDS_TOUCH_POLL_CMD).is_err() {
                 return None;
             }
-            let mut rx = [0u8; 64];
-            let mut got = 0usize;
-            let deadline = Instant::now() + Duration::from_micros(4_500);
-            while Instant::now() < deadline && got < rx.len() {
-                match self.file.read(&mut rx[got..]) {
-                    Ok(0) => thread::sleep(Duration::from_micros(250)),
-                    Ok(n) => {
-                        got += n;
-                        if let Some(batch) = decode_touch_frame(&rx[..got], ts_ms, seq_counter) {
-                            return Some(batch);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            decode_touch_frame(&rx[..got], ts_ms, seq_counter)
+            let (batch, _) = read_touch_frame_polled(fd, ts_ms, seq_counter, LVDS_POLL_DEADLINE);
+            batch
         }
     }
 }
@@ -245,5 +320,73 @@ mod tests {
         assert_eq!(batch.events[0].x, 400);
         assert_eq!(batch.events[0].y, 240);
         assert_eq!(seq, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poll_reader_uses_single_poll_on_idle_and_reassembles_split_touch_frame() {
+        use super::linux::read_touch_frame_polled;
+        let mut fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let rfd = fds[0];
+        let wfd = fds[1];
+        unsafe {
+            let flags = libc::fcntl(rfd, libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(libc::fcntl(rfd, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+        }
+
+        // 1. Idle timeout: must block cleanly in libc::poll() with <= 2 syscalls (zero 250 us spin!)
+        let mut seq = 0u32;
+        let (none, polls) = read_touch_frame_polled(rfd, 100, &mut seq, Duration::from_millis(5));
+        assert!(none.is_none());
+        assert!(
+            polls <= 2,
+            "idle LVDS wait spun {polls} poll calls (expected <= 2, zero busy spin)"
+        );
+
+        // 2. Split-write touch frame wakes immediately via poll() and decodes cleanly
+        let x: u16 = 600;
+        let y_inv: u16 = 100;
+        let mut pkt = [0u8; 13];
+        pkt[0..5].copy_from_slice(&[0x79, 0x02, 0x00, 0x08, 0x03]);
+        pkt[5] = 2; // slot 0
+        pkt[6] = 0x01; // Down
+        pkt[7] = (x >> 2) as u8;
+        pkt[8] = (y_inv >> 2) as u8;
+        pkt[9] = (((x & 0x03) << 6) | ((y_inv & 0x03) << 2)) as u8;
+        pkt[12] = pkt[..12].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+
+        let writer = std::thread::spawn(move || {
+            unsafe {
+                libc::write(wfd, pkt[..6].as_ptr() as *const libc::c_void, 6);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            unsafe {
+                libc::write(wfd, pkt[6..].as_ptr() as *const libc::c_void, 7);
+            }
+            wfd
+        });
+
+        let (batch, rx_polls) =
+            read_touch_frame_polled(rfd, 250, &mut seq, Duration::from_millis(50));
+        let wfd = writer.join().unwrap();
+        let batch = batch.expect("decoded split touch frame");
+        assert_eq!(batch.len, 1);
+        assert_eq!(batch.events[0].x, 600);
+        assert_eq!(batch.events[0].y, 379);
+        assert!(rx_polls <= 4, "unexpectedly high poll calls: {rx_polls}");
+
+        // 3. Peer EOF (POLLHUP) exits immediately with 1 poll call (no 100% CPU spin!)
+        unsafe {
+            libc::close(wfd);
+        }
+        let (eof_res, eof_polls) =
+            read_touch_frame_polled(rfd, 300, &mut seq, Duration::from_millis(20));
+        assert!(eof_res.is_none());
+        assert_eq!(eof_polls, 1);
+        unsafe {
+            libc::close(rfd);
+        }
     }
 }

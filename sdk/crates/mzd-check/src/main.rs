@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `mzd-check` CLI — Static ABI/GLSL/manifest checker & live `PROTOCOL_V1` conformance suite.
 
-use mzd_check::{GlibcVersion, LiveCheckOptions, check_elf_file, check_glsl_file, run_live_checks};
+use mzd_check::{
+    DEFAULT_MAX_SHM_NS, GlibcVersion, LiveCheckOptions, check_elf_file, check_glsl_file,
+    run_live_checks,
+};
 use mzd_pack::manifest::parse_guest_manifest;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,9 +20,10 @@ USAGE:
   mzd-check glsl     <FILE...>
   mzd-check manifest <mzd-guest.toml>
   mzd-check package  <mzd-guest.toml> [--max-glibc 2.34]
-  mzd-check live     [--run-dir <DIR>] [--max-shm-ns 250] [--require-healthy] [--test-sim-interlocks]
+  mzd-check live     [--run-dir <DIR>] [--max-shm-ns {:.0}] [--require-healthy] [--test-sim-interlocks]
 ",
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        DEFAULT_MAX_SHM_NS
     );
 }
 
@@ -255,7 +259,7 @@ fn cmd_live(args: &[String]) -> i32 {
                     return 2;
                 };
                 match v.parse::<f64>() {
-                    Ok(n) if n > 0.0 => opts.max_shm_ns = n,
+                    Ok(n) if n.is_finite() && n > 0.0 => opts.max_shm_ns = n,
                     _ => {
                         eprintln!("error: invalid --max-shm-ns `{v}`");
                         return 2;
@@ -286,7 +290,11 @@ fn cmd_live(args: &[String]) -> i32 {
         );
         0
     } else {
-        eprintln!("MZD_CHECK_LIVE_FAIL: failures={}", rep.failures.len());
+        eprintln!(
+            "MZD_CHECK_LIVE_FAIL: failures={} shm_ns={:.1}",
+            rep.failures.len(),
+            rep.shm_ns_per_read
+        );
         1
     }
 }

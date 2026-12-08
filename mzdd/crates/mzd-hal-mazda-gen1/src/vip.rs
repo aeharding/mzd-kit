@@ -116,9 +116,32 @@ impl VipMessage {
         frame
     }
 
+    pub const fn empty(msg_id: u16) -> Self {
+        Self::new(msg_id, &[])
+    }
+
     pub const fn ascii_bool(msg_id: u16, enabled: bool) -> Self {
         Self::new(msg_id, &[if enabled { b'1' } else { b'0' }])
     }
+}
+
+/// Exact ordered Mazda Gen-1 VIP SPI cold-boot / hot-kexec startup handshake frames
+/// (verified against stock `/jci/vim/vim_app` and live bench/vehicle captures):
+/// 1. `MSG_HB_RESP` (`0x0030`, empty) — feeds the VIP watchdog first on hot-kexec
+/// 2. `MSG_POWER_HOLD` (`0x0043`, `"1"`)
+/// 3. `MSG_MAP_NORMAL_MODE` (`0x0050`, `"1"`)
+/// 4. `MSG_MAP_POWERDOWN_READY` (`0x0051`, `"0"`)
+/// 5. `MSG_SYS_HELLO` (`0x0002`, empty)
+/// 6. `MSG_SPI_COMM_READY` (`0x0160`, empty)
+pub const fn startup_handshake_messages() -> [VipMessage; 6] {
+    [
+        VipMessage::empty(MSG_HB_RESP),
+        VipMessage::ascii_bool(MSG_POWER_HOLD, true),
+        VipMessage::ascii_bool(MSG_MAP_NORMAL_MODE, true),
+        VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, false),
+        VipMessage::empty(MSG_SYS_HELLO),
+        VipMessage::empty(MSG_SPI_COMM_READY),
+    ]
 }
 
 /// Translate a board-neutral [`HwBusCommand`] into its exact Mazda Gen-1 20-byte [`VipMessage`].
@@ -127,8 +150,8 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
         HwBusCommand::PowerHold(en) => VipMessage::ascii_bool(MSG_POWER_HOLD, en),
         HwBusCommand::MicPower(en) => VipMessage::ascii_bool(MSG_MIC_PWR_EN, en),
         HwBusCommand::CameraPower(en) => VipMessage::ascii_bool(MSG_CAM_PWR_EN, en),
-        HwBusCommand::NormalMode => VipMessage::new(MSG_MAP_NORMAL_MODE, &[]),
-        HwBusCommand::PowerdownReady => VipMessage::new(MSG_MAP_POWERDOWN_READY, &[]),
+        HwBusCommand::NormalMode => VipMessage::ascii_bool(MSG_MAP_NORMAL_MODE, true),
+        HwBusCommand::PowerdownReady => VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, true),
         HwBusCommand::TauMute { muted, mute_type } => VipMessage::new(
             MSG_AM_VOLUME_MUTE,
             &[
@@ -308,12 +331,14 @@ pub struct AtodCalibration {
 
 impl Default for AtodCalibration {
     fn default() -> Self {
+        // Two-point DPS-150 bench-verified Mazda Gen-1 CMU calibration
+        // (matching `bsp/mazda-gen1/atod-calibration.json`: 18.367 mV/LSB + 186 mV).
         Self {
             msg_id: MSG_ATOD_RESPONSE_1,
             byte_offset: 0,
-            scale_num: 24_220,
+            scale_num: 18_367,
             scale_den: 1_000,
-            offset_mv: 0,
+            offset_mv: 186,
         }
     }
 }
@@ -331,10 +356,10 @@ impl AtodCalibration {
         if raw == 0 || raw == 0xffff {
             return None;
         }
-        let scaled = ((u64::from(raw) * u64::from(self.scale_num)) / u64::from(self.scale_den))
-            as i64
+        let den = u64::from(self.scale_den);
+        let scaled = ((u64::from(raw) * u64::from(self.scale_num) + den / 2) / den) as i64
             + i64::from(self.offset_mv);
-        if scaled <= 0 || scaled > i64::from(MAX_PLAUSIBLE_BATTERY_MV) {
+        if scaled < 5_000 || scaled > i64::from(MAX_PLAUSIBLE_BATTERY_MV) {
             return None;
         }
         Some(scaled as u16)
@@ -356,6 +381,111 @@ impl DoorUnlockRule {
         msg.payload_slice()
             .get(usize::from(self.byte_offset))
             .is_some_and(|&b| (b & self.mask) != 0)
+    }
+}
+
+/// Per-IRQ Renesas VIP SPI wire framer replicating `IUC_SPI_ReTransmission`:
+/// - Exactly one 20-byte full-duplex transfer per `GPIO42` falling-edge IRQ
+/// - Sends `FRAME_ACK` / `FRAME_NACK` on the NEXT IRQ after RX `Data` / `InvalidChecksum`
+/// - Retries unacknowledged TX data once before advancing `in_flight`
+/// - Tracks `vip_link_ready` once VIP returns `Ack` or `Data`.
+#[derive(Debug, Default)]
+pub struct VipSpiFramer {
+    tx_ctrl_kind: u8, // 0=normal, 1=ACK, 2=NACK
+    awaiting_ack: bool,
+    in_flight: Option<VipMessage>,
+    send_count: u8,
+    tx_queue: VecDeque<VipMessage>,
+    vip_link_ready: bool,
+}
+
+impl VipSpiFramer {
+    pub fn new() -> Self {
+        Self {
+            tx_queue: VecDeque::with_capacity(64),
+            ..Self::default()
+        }
+    }
+
+    pub fn enqueue(&mut self, msg: VipMessage) {
+        if self.tx_queue.len() < 64 {
+            self.tx_queue.push_back(msg);
+        }
+    }
+
+    pub fn enqueue_startup_handshake(&mut self) {
+        for msg in startup_handshake_messages() {
+            self.enqueue(msg);
+        }
+    }
+
+    pub fn tx_queue_len(&self) -> usize {
+        self.tx_queue.len() + usize::from(self.in_flight.is_some())
+    }
+
+    pub const fn is_link_ready(&self) -> bool {
+        self.vip_link_ready
+    }
+
+    /// Build the 20-byte TX buffer for the next VIP `GPIO42` IRQ transfer.
+    pub fn next_tx_frame(&mut self) -> ([u8; VIP_FRAME_LEN], bool) {
+        if self.tx_ctrl_kind == 1 {
+            return (FRAME_ACK, false);
+        }
+        if self.tx_ctrl_kind == 2 {
+            return (FRAME_NACK, false);
+        }
+        if !self.awaiting_ack {
+            if self.in_flight.is_none() {
+                if let Some(msg) = self.tx_queue.pop_front() {
+                    self.in_flight = Some(msg);
+                    self.send_count = 0;
+                }
+            }
+            if let Some(ref msg) = self.in_flight {
+                return (msg.encode(), true);
+            }
+        }
+        (FRAME_IDLE, false)
+    }
+
+    /// Decode the 20-byte RX buffer from `SPI_IOC_MESSAGE(1)` and advance ACK/retry state.
+    pub fn on_rx_frame(&mut self, raw: &[u8; VIP_FRAME_LEN], sent_data: bool) -> VipFrame {
+        let decoded = VipFrame::decode(raw);
+        let pop_in_flight = self.awaiting_ack
+            && self.in_flight.is_some()
+            && (matches!(decoded, VipFrame::Ack) || self.send_count > 1);
+
+        match decoded {
+            VipFrame::Idle | VipFrame::Nack => {
+                self.tx_ctrl_kind = 0;
+            }
+            VipFrame::Ack => {
+                self.vip_link_ready = true;
+                self.tx_ctrl_kind = 0;
+            }
+            VipFrame::InvalidChecksum => {
+                self.tx_ctrl_kind = 2; // send NACK next IRQ
+            }
+            VipFrame::Data(_) => {
+                self.vip_link_ready = true;
+                self.tx_ctrl_kind = 1; // send ACK next IRQ
+            }
+        }
+
+        if sent_data {
+            self.awaiting_ack = true;
+            self.send_count = self.send_count.saturating_add(1);
+        } else {
+            self.awaiting_ack = false;
+        }
+
+        if pop_in_flight {
+            self.in_flight = None;
+            self.send_count = 0;
+        }
+
+        decoded
     }
 }
 
@@ -394,9 +524,9 @@ impl VipLinkState {
     }
 
     pub fn enqueue_startup_handshake(&mut self) {
-        self.enqueue(VipMessage::new(MSG_SPI_COMM_READY, &[]));
-        self.enqueue(VipMessage::ascii_bool(MSG_MIC_PWR_EN, false));
-        self.enqueue(VipMessage::new(MSG_VBS_READY, &[0x01]));
+        for msg in startup_handshake_messages() {
+            self.enqueue(msg);
+        }
     }
 
     pub fn next_tx_frame(&mut self) -> Option<VipMessage> {
@@ -422,7 +552,10 @@ impl VipLinkState {
         let p = msg.payload_slice();
         match msg.msg_id {
             MSG_SYS_HELLO => {
-                self.enqueue_startup_handshake();
+                // Mirror vim_app / GpioChip.ko: reply with SPI Comm Ready (0x0160) + Mic enable;
+                // never echo MSG_SYS_HELLO back or disturb active CameraPowerPolicy.
+                self.enqueue(VipMessage::empty(MSG_SPI_COMM_READY));
+                self.enqueue(VipMessage::ascii_bool(MSG_MIC_PWR_EN, true));
                 out.push(HwBusEvent::BusHello);
             }
             MSG_HB_REQ => {
@@ -464,8 +597,9 @@ impl VipLinkState {
                 }
             }
             MSG_GPIO_STATUS => {
-                if let Some(&b0) = p.first() {
-                    out.push(HwBusEvent::ReverseRaw((b0 & 0x01) != 0));
+                // Verified live Mazda Gen-1 `0x00c0` layout: byte[1]=cam_pg, byte[3]=reverse.
+                if let Some(&rev) = p.get(3) {
+                    out.push(HwBusEvent::ReverseRaw(rev == 1));
                 }
             }
             MSG_WHEEL_SPEED => {
@@ -669,6 +803,19 @@ pub mod linux {
         File::open(dir.join("value")).ok()
     }
 
+    pub fn open_gpio_falling_irq(gpio: u32) -> Option<File> {
+        let dir = PathBuf::from(format!("/sys/class/gpio/gpio{gpio}"));
+        if !dir.exists() {
+            let _ = fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
+        }
+        let _ = fs::write(dir.join("direction"), "in\n");
+        let _ = fs::write(dir.join("active_low"), "0\n");
+        let _ = fs::write(dir.join("edge"), "falling\n");
+        let file = File::open(dir.join("value")).ok()?;
+        let _ = pread_gpio_bool(file.as_raw_fd()); // clear initial pending edge
+        Some(file)
+    }
+
     pub fn probe_acc_on() -> bool {
         match open_gpio_input_file(HW_ACC_SENSE_GPIO).and_then(|f| pread_gpio_bool(f.as_raw_fd())) {
             Some(raw_high) => !raw_high,
@@ -722,8 +869,8 @@ pub mod linux {
         }
     }
 
-    /// Full-duplex 20-byte Linux `/dev/spidev1.0` VIP SPI bus with pre-opened `GPIO42` IRQ FD
-    /// (zero heap allocations, 1-syscall `pread` at 250 Hz!).
+    /// Full-duplex 20-byte Linux `/dev/spidev1.0` VIP SPI bus with interrupt-driven `GPIO42`
+    /// falling-edge `poll(POLLPRI)` + zero-alloc `pread` fallback (`cs_change = 0`).
     pub struct VipSpiBus {
         file: File,
         irq_file: Option<File>,
@@ -747,7 +894,8 @@ pub mod linux {
                     return Err(HalError::Io(std::io::Error::last_os_error()));
                 }
             }
-            let irq_file = open_gpio_input_file(irq_gpio);
+            let irq_file =
+                open_gpio_falling_irq(irq_gpio).or_else(|| open_gpio_input_file(irq_gpio));
             Ok(Self { file, irq_file })
         }
 
@@ -760,18 +908,42 @@ pub mod linux {
                 .unwrap_or(false)
         }
 
+        /// Wait for VIP falling-edge IRQ on `GPIO42` (`poll(POLLPRI | POLLERR)` up to `timeout_ms`).
+        /// On timeout, checks `is_irq_low()` so a cold-boot IRQ already low recovers immediately.
+        pub fn wait_irq(&self, timeout_ms: i32) -> bool {
+            let Some(ref f) = self.irq_file else {
+                thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
+                return false;
+            };
+            let mut pfd = libc::pollfd {
+                fd: f.as_raw_fd(),
+                events: libc::POLLPRI | libc::POLLERR,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 {
+                let _ = pread_gpio_bool(f.as_raw_fd());
+                return true;
+            }
+            if rc == 0 {
+                return self.is_irq_low();
+            }
+            false
+        }
+
         pub fn transfer(
             &mut self,
             tx: &[u8; VIP_FRAME_LEN],
         ) -> Result<[u8; VIP_FRAME_LEN], HalError> {
             let mut rx = [0u8; VIP_FRAME_LEN];
             let xfer = SpiIocTransfer {
-                tx_buf: tx.as_ptr() as u64,
-                rx_buf: rx.as_mut_ptr() as u64,
+                tx_buf: tx.as_ptr() as usize as u64,
+                rx_buf: rx.as_mut_ptr() as usize as u64,
                 len: VIP_FRAME_LEN as u32,
                 speed_hz: VIP_SPI_SPEED_HZ,
                 bits_per_word: 8,
-                cs_change: 1,
+                // Mainline Linux spidev: cs_change=0 deasserts CS cleanly after each 20-byte frame!
+                cs_change: 0,
                 ..Default::default()
             };
             let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), SPI_IOC_MESSAGE_1 as _, &xfer) };
@@ -808,5 +980,61 @@ mod tests {
         assert_eq!(map_vip_switch_msgid(0x00b3), Some(CarKey::Back));
         assert_eq!(map_vip_switch_msgid(0x00a8), Some(CarKey::Nav));
         assert_eq!(map_vip_switch_msgid(0x0095), None);
+    }
+
+    #[test]
+    fn vip_startup_handshake_atod_empty_poll_and_framer_ack_cycle() {
+        let mut framer = VipSpiFramer::new();
+        framer.enqueue_startup_handshake();
+        assert_eq!(framer.tx_queue_len(), 6);
+        assert!(!framer.is_link_ready());
+
+        // Exact cold-boot handshake order: HB_RESP, POWER_HOLD("1"), NORMAL_MODE("1"),
+        // POWERDOWN_READY("0"), SYS_HELLO, SPI_COMM_READY.
+        let expected: [(u16, &[u8]); 6] = [
+            (MSG_HB_RESP, &[]),
+            (MSG_POWER_HOLD, b"1"),
+            (MSG_MAP_NORMAL_MODE, b"1"),
+            (MSG_MAP_POWERDOWN_READY, b"0"),
+            (MSG_SYS_HELLO, &[]),
+            (MSG_SPI_COMM_READY, &[]),
+        ];
+        for (exp_id, exp_payload) in expected {
+            let (tx, sent_data) = framer.next_tx_frame();
+            assert!(sent_data);
+            assert_eq!(
+                VipFrame::decode(&tx),
+                VipFrame::Data(VipMessage::new(exp_id, exp_payload))
+            );
+            assert_eq!(framer.on_rx_frame(&FRAME_IDLE, sent_data), VipFrame::Idle);
+
+            let (tx2, sent2) = framer.next_tx_frame();
+            assert!(!sent2);
+            assert_eq!(tx2, FRAME_IDLE);
+            assert_eq!(framer.on_rx_frame(&FRAME_ACK, sent2), VipFrame::Ack);
+            assert!(framer.is_link_ready());
+        }
+        assert_eq!(framer.tx_queue_len(), 0);
+
+        // Empty MSG_ATOD_REQUEST_1 (0x0080) -> VIP responds with 0x0081 raw ADC count -> ~13.80 V
+        let atod_req = VipMessage::empty(MSG_ATOD_REQUEST_1);
+        assert_eq!(atod_req.payload_slice(), &[]);
+        framer.enqueue(atod_req);
+        let (tx_atod, sent_atod) = framer.next_tx_frame();
+        assert!(sent_atod);
+        assert_eq!(VipFrame::decode(&tx_atod), VipFrame::Data(atod_req));
+
+        // VIP sends 0x0081 with raw LE u16 = 741 (741 * 18367 / 1000 + 186 = 13796 mV)
+        let rx_atod_msg = VipMessage::new(MSG_ATOD_RESPONSE_1, &741u16.to_le_bytes());
+        let decoded = framer.on_rx_frame(&rx_atod_msg.encode(), sent_atod);
+        assert_eq!(decoded, VipFrame::Data(rx_atod_msg));
+        // Next IRQ must transmit FRAME_ACK!
+        let (ack_wire, ack_sent_data) = framer.next_tx_frame();
+        assert!(!ack_sent_data);
+        assert_eq!(ack_wire, FRAME_ACK);
+
+        let mut link = VipLinkState::new();
+        let evs = link.handle_rx(rx_atod_msg, 5_000);
+        assert_eq!(evs, vec![HwBusEvent::BatteryMv(13_796)]);
     }
 }

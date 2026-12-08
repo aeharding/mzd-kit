@@ -14,4 +14,4 @@ pub use glsl::{
     GC2000_MAX_VERT_UNIFORM_VECS, GlslCheckReport, check_glsl_file, check_glsl_shader,
 };
 pub use mzd_protocol;
-pub use runtime::{LiveCheckOptions, LiveCheckReport, run_live_checks};
+pub use runtime::{DEFAULT_MAX_SHM_NS, LiveCheckOptions, LiveCheckReport, run_live_checks};

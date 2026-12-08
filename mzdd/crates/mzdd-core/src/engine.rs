@@ -335,11 +335,15 @@ impl MzdCoreEngine {
         }
     }
 
-    fn interlock_inputs(&self, now_ms: u64) -> InterlockInputs {
-        let vip_alive = self.cfg.allow_sim_inject
+    fn is_vip_alive(&self, now_ms: u64) -> bool {
+        self.cfg.allow_sim_inject
             || self
                 .bus_last_rx_ms
-                .is_some_and(|t| now_ms.saturating_sub(t) <= VIP_ALIVE_MAX_AGE_MS);
+                .is_some_and(|t| now_ms.saturating_sub(t) <= VIP_ALIVE_MAX_AGE_MS)
+    }
+
+    fn interlock_inputs(&self, now_ms: u64) -> InterlockInputs {
+        let vip_alive = self.is_vip_alive(now_ms);
         let battery_safe = self.power.is_battery_fresh_and_safe(now_ms)
             || (self.cfg.allow_sim_inject
                 && self
@@ -527,10 +531,28 @@ impl MzdCoreEngine {
         out.input_events.push(ev);
     }
 
-    /// Process normalized hardware bus events emitted by a board HAL adapter.
-    pub fn on_bus_events(&mut self, events: &[HwBusEvent], now_ms: u64) -> EngineStepOutput {
+    /// Record a live VIP link heartbeat/ACK frame so `StaleVip` clears immediately even when VIP
+    /// only replies with `ACK` frames between data bursts.
+    pub fn on_bus_alive(&mut self, now_ms: u64) -> EngineStepOutput {
+        let was_alive = self.is_vip_alive(now_ms);
         self.bus_last_rx_ms = Some(now_ms);
         let mut out = EngineStepOutput::default();
+        if !was_alive {
+            out.hal_events.push(self.lifecycle_event(now_ms));
+        }
+        out
+    }
+
+    /// Process normalized hardware bus events emitted by a board HAL adapter.
+    pub fn on_bus_events(&mut self, events: &[HwBusEvent], now_ms: u64) -> EngineStepOutput {
+        let was_alive = self.is_vip_alive(now_ms);
+        self.bus_last_rx_ms = Some(now_ms);
+        let mut out = EngineStepOutput::default();
+        let mut emitted_lifecycle = false;
+        if !was_alive {
+            out.hal_events.push(self.lifecycle_event(now_ms));
+            emitted_lifecycle = true;
+        }
         for ev in events {
             match ev {
                 HwBusEvent::BusHello => {
@@ -593,6 +615,7 @@ impl MzdCoreEngine {
                     if self.power.on_battery_mv(*mv, now_ms).is_some() {
                         out.hal_events.push(self.power.to_hal_event());
                         out.hal_events.push(self.lifecycle_event(now_ms));
+                        emitted_lifecycle = true;
                     }
                 }
                 HwBusEvent::DoorUnlockWake => {
@@ -635,6 +658,7 @@ impl MzdCoreEngine {
                 }
             }
         }
+        let _ = emitted_lifecycle;
         out
     }
 
@@ -1178,5 +1202,51 @@ mod tests {
         assert_eq!(ack.status, AckStatus::Ok);
         assert_eq!(claim_out.drm_failover_changed, Some(false));
         assert!(!eng.snapshot(405).is_drm_failover());
+    }
+
+    #[test]
+    fn vip_alive_and_battery_mv_clear_stale_vip_and_low_battery_interlocks() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let cfg = EngineConfig {
+            allow_sim_inject: false,
+            stock_backup_verified: true,
+            ..Default::default()
+        };
+        let mut eng = MzdCoreEngine::new(cfg, rev);
+
+        // Before any VIP frame arrives, Lifecycle must fail-closed with StaleVip.
+        assert!(matches!(
+            eng.lifecycle_event(100),
+            HalEvent::Lifecycle {
+                can_reboot_stock: false,
+                interlock_block: InterlockBlock::StaleVip,
+                ..
+            }
+        ));
+
+        // First VIP ACK clears StaleVip immediately and transitions flash block to LowBattery.
+        let out_alive = eng.on_bus_alive(200);
+        assert!(out_alive.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Lifecycle {
+                can_reboot_stock: true,
+                can_uninstall: false,
+                interlock_block: InterlockBlock::LowBattery,
+                ..
+            }
+        )));
+
+        // Valid ATOD battery voltage clears LowBattery and updates state.shm.battery_mv.
+        let out_bat = eng.on_bus_events(&[HwBusEvent::BatteryMv(13_796)], 250);
+        assert_eq!(eng.snapshot(250).battery_mv, 13_796);
+        assert!(out_bat.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Lifecycle {
+                can_reboot_stock: true,
+                can_uninstall: true,
+                interlock_block: InterlockBlock::None,
+                ..
+            }
+        )));
     }
 }

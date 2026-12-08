@@ -15,6 +15,16 @@ use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// Architecture-calibrated default `state.shm` read-latency ceiling (`ns/read`).
+///
+/// 1 GHz 32-bit ARMv7 Cortex-A9 (with `opt-level = "z"` workspace release binaries) uses a
+/// realistic `1500.0 ns` ceiling while 64-bit developer hosts enforce `250.0 ns`; callers can
+/// always override via `--max-shm-ns <NS>` and exact measured `ns/read` is always reported.
+#[cfg(target_arch = "arm")]
+pub const DEFAULT_MAX_SHM_NS: f64 = 1500.0;
+#[cfg(not(target_arch = "arm"))]
+pub const DEFAULT_MAX_SHM_NS: f64 = 250.0;
+
 #[derive(Debug, Clone)]
 pub struct LiveCheckOptions {
     pub run_dir: std::path::PathBuf,
@@ -28,7 +38,7 @@ impl Default for LiveCheckOptions {
     fn default() -> Self {
         Self {
             run_dir: runtime_dir(),
-            max_shm_ns: 250.0,
+            max_shm_ns: DEFAULT_MAX_SHM_NS,
             require_healthy: false,
             test_sim_interlocks: false,
             timeout_ms: 2000,
@@ -435,4 +445,19 @@ fn is_regular_non_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| !m.file_type().is_symlink() && m.is_file())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_max_shm_ns_matches_target_architecture() {
+        let opts = LiveCheckOptions::default();
+        assert_eq!(opts.max_shm_ns, DEFAULT_MAX_SHM_NS);
+        #[cfg(target_arch = "arm")]
+        assert_eq!(DEFAULT_MAX_SHM_NS, 1500.0);
+        #[cfg(not(target_arch = "arm"))]
+        assert_eq!(DEFAULT_MAX_SHM_NS, 250.0);
+    }
 }

@@ -175,70 +175,91 @@ impl MzdStateShm {
             .then_some(self.battery_mv)
     }
 
-    /// Encode this snapshot into 16 little-endian `u32` words for UB-free atomic transport.
+    /// Encode this snapshot into 16 native-endian `u32` words for UB-free atomic transport.
     #[inline]
     pub fn to_words(&self) -> [u32; 16] {
-        let mut bytes = [0u8; 64];
-        bytes[0..4].copy_from_slice(&self.magic);
-        bytes[4..6].copy_from_slice(&self.version.to_le_bytes());
-        bytes[6..8].copy_from_slice(&self.size_bytes.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.seq.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.mono_ms.to_le_bytes());
-        bytes[24..26].copy_from_slice(&self.battery_mv.to_le_bytes());
-        bytes[26..28].copy_from_slice(&self.speed_kph_x10.to_le_bytes());
-        bytes[28..30].copy_from_slice(&self.steering_deg_x10.to_le_bytes());
-        bytes[30] = self.backlight_pct;
-        bytes[31] = self.scrim_alpha;
-        bytes[32] = self.volume;
-        bytes[33] = self.max_volume;
-        bytes[34] = self.active_stream;
-        bytes[35] = self.gear;
-        bytes[36] = self.ignition;
-        bytes[37] = self.camera_sig_state;
-        bytes[38] = self.boot_phase;
-        bytes[39] = self._pad;
-        bytes[40..64].copy_from_slice(&self._reserved);
-        let mut words = [0u32; 16];
-        for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-            words[i] = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `MzdStateShm` is `#[repr(C, align(64))]`, exactly 64 bytes with zero
+            // implicit padding (proven by compile-time `size_of` + `offset_of!` assertions above),
+            // and every field is a primitive integer/byte array valid for any bit pattern.
+            // On little-endian targets its in-memory representation equals `[u32; 16]` verbatim.
+            unsafe { std::mem::transmute::<Self, [u32; 16]>(*self) }
         }
-        words
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut bytes = [0u8; 64];
+            bytes[0..4].copy_from_slice(&self.magic);
+            bytes[4..6].copy_from_slice(&self.version.to_le_bytes());
+            bytes[6..8].copy_from_slice(&self.size_bytes.to_le_bytes());
+            bytes[8..12].copy_from_slice(&self.seq.to_le_bytes());
+            bytes[12..16].copy_from_slice(&self.flags.to_le_bytes());
+            bytes[16..24].copy_from_slice(&self.mono_ms.to_le_bytes());
+            bytes[24..26].copy_from_slice(&self.battery_mv.to_le_bytes());
+            bytes[26..28].copy_from_slice(&self.speed_kph_x10.to_le_bytes());
+            bytes[28..30].copy_from_slice(&self.steering_deg_x10.to_le_bytes());
+            bytes[30] = self.backlight_pct;
+            bytes[31] = self.scrim_alpha;
+            bytes[32] = self.volume;
+            bytes[33] = self.max_volume;
+            bytes[34] = self.active_stream;
+            bytes[35] = self.gear;
+            bytes[36] = self.ignition;
+            bytes[37] = self.camera_sig_state;
+            bytes[38] = self.boot_phase;
+            bytes[39] = self._pad;
+            bytes[40..64].copy_from_slice(&self._reserved);
+            let mut words = [0u32; 16];
+            for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+                words[i] = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            words
+        }
     }
 
-    /// Decode 16 native-endian `u32` words copied from shared memory.
+    /// Decode 16 native-endian `u32` words copied from shared memory with zero stack copies.
     #[inline]
     pub fn from_words(words: &[u32; 16]) -> Self {
-        let mut bytes = [0u8; 64];
-        for (i, w) in words.iter().enumerate() {
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `MzdStateShm` is `#[repr(C, align(64))]`, exactly 64 bytes with zero
+            // implicit padding (proven by compile-time `size_of` + `offset_of!` assertions above),
+            // and every field accepts all bit patterns.
+            unsafe { std::mem::transmute::<[u32; 16], Self>(*words) }
         }
-        let mut reserved = [0u8; 24];
-        reserved.copy_from_slice(&bytes[40..64]);
-        Self {
-            magic: [bytes[0], bytes[1], bytes[2], bytes[3]],
-            version: u16::from_le_bytes([bytes[4], bytes[5]]),
-            size_bytes: u16::from_le_bytes([bytes[6], bytes[7]]),
-            seq: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            flags: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            mono_ms: u64::from_le_bytes([
-                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
-                bytes[23],
-            ]),
-            battery_mv: u16::from_le_bytes([bytes[24], bytes[25]]),
-            speed_kph_x10: u16::from_le_bytes([bytes[26], bytes[27]]),
-            steering_deg_x10: i16::from_le_bytes([bytes[28], bytes[29]]),
-            backlight_pct: bytes[30],
-            scrim_alpha: bytes[31],
-            volume: bytes[32],
-            max_volume: bytes[33],
-            active_stream: bytes[34],
-            gear: bytes[35],
-            ignition: bytes[36],
-            camera_sig_state: bytes[37],
-            boot_phase: bytes[38],
-            _pad: bytes[39],
-            _reserved: reserved,
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut bytes = [0u8; 64];
+            for (i, w) in words.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+            }
+            let mut reserved = [0u8; 24];
+            reserved.copy_from_slice(&bytes[40..64]);
+            Self {
+                magic: [bytes[0], bytes[1], bytes[2], bytes[3]],
+                version: u16::from_le_bytes([bytes[4], bytes[5]]),
+                size_bytes: u16::from_le_bytes([bytes[6], bytes[7]]),
+                seq: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+                flags: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+                mono_ms: u64::from_le_bytes([
+                    bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                    bytes[23],
+                ]),
+                battery_mv: u16::from_le_bytes([bytes[24], bytes[25]]),
+                speed_kph_x10: u16::from_le_bytes([bytes[26], bytes[27]]),
+                steering_deg_x10: i16::from_le_bytes([bytes[28], bytes[29]]),
+                backlight_pct: bytes[30],
+                scrim_alpha: bytes[31],
+                volume: bytes[32],
+                max_volume: bytes[33],
+                active_stream: bytes[34],
+                gear: bytes[35],
+                ignition: bytes[36],
+                camera_sig_state: bytes[37],
+                boot_phase: bytes[38],
+                _pad: bytes[39],
+                _reserved: reserved,
+            }
         }
     }
 }
@@ -290,29 +311,51 @@ impl StateShmReader {
         })
     }
 
-    /// Read a consistent 64-byte snapshot with zero syscalls (`< 50 ns` typical).
+    /// Read a consistent 64-byte snapshot with zero syscalls (`< 50 ns` host / `< 200 ns` ARMv7).
     /// Returns `None` only if the header is invalid or the writer remained contended across 64 spins.
     #[inline]
     pub fn try_read(&self) -> Option<StateSnapshot> {
+        const EXPECTED_W0: u32 = u32::from_ne_bytes(MZD_STATE_MAGIC);
+        const EXPECTED_W1: u32 = u32::from_ne_bytes([
+            MZD_STATE_VERSION as u8,
+            (MZD_STATE_VERSION >> 8) as u8,
+            MZD_STATE_SIZE as u8,
+            (MZD_STATE_SIZE >> 8) as u8,
+        ]);
+
         let words: &[AtomicU32; 16] = unsafe { &*(self.ptr as *const [AtomicU32; 16]) };
-        let mut dst = [0u32; 16];
         for _ in 0..64 {
             let s1 = words[2].load(Ordering::Acquire);
             if (s1 & 1) != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            for (slot, src) in dst.iter_mut().zip(words.iter()) {
-                *slot = src.load(Ordering::Relaxed);
-            }
+            // Explicit unrolled word loads avoid loop + intermediate `[u8; 64]` stack-copy
+            // overhead under workspace `opt-level = "z"` (critical on 1 GHz ARMv7 Cortex-A9).
+            let w0 = words[0].load(Ordering::Relaxed);
+            let w1 = words[1].load(Ordering::Relaxed);
+            let w3 = words[3].load(Ordering::Relaxed);
+            let w4 = words[4].load(Ordering::Relaxed);
+            let w5 = words[5].load(Ordering::Relaxed);
+            let w6 = words[6].load(Ordering::Relaxed);
+            let w7 = words[7].load(Ordering::Relaxed);
+            let w8 = words[8].load(Ordering::Relaxed);
+            let w9 = words[9].load(Ordering::Relaxed);
+            let w10 = words[10].load(Ordering::Relaxed);
+            let w11 = words[11].load(Ordering::Relaxed);
+            let w12 = words[12].load(Ordering::Relaxed);
+            let w13 = words[13].load(Ordering::Relaxed);
+            let w14 = words[14].load(Ordering::Relaxed);
+            let w15 = words[15].load(Ordering::Relaxed);
             fence(Ordering::Acquire);
             let s2 = words[2].load(Ordering::Relaxed);
             if s1 == s2 {
-                let snap = MzdStateShm::from_words(&dst);
-                if snap.is_valid_header() {
-                    return Some(snap);
+                if w0 != EXPECTED_W0 || w1 != EXPECTED_W1 {
+                    return None;
                 }
-                return None;
+                return Some(MzdStateShm::from_words(&[
+                    w0, w1, s1, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15,
+                ]));
             }
         }
         None
@@ -583,5 +626,36 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn words_roundtrip_matches_exact_c_abi_byte_offsets() {
+        let mut snap = StateSnapshot {
+            seq: 0x0102_0304,
+            flags: 0xAABB_CCDD,
+            mono_ms: 0x1122_3344_5566_7788,
+            battery_mv: 13_796,
+            speed_kph_x10: 650,
+            steering_deg_x10: -450,
+            backlight_pct: 80,
+            scrim_alpha: 12,
+            volume: 33,
+            max_volume: 63,
+            active_stream: 2,
+            gear: 4,
+            ignition: 2,
+            camera_sig_state: 2,
+            boot_phase: 3,
+            ..Default::default()
+        };
+        snap._reserved[0] = 0x5A;
+        snap._reserved[23] = 0xA5;
+
+        let words = snap.to_words();
+        assert_eq!(words[0].to_ne_bytes(), *b"MZDS");
+        assert_eq!(words[1].to_ne_bytes(), [1, 0, 64, 0]);
+        assert_eq!(words[2].to_ne_bytes(), 0x0102_0304u32.to_le_bytes());
+        assert_eq!(words[3].to_ne_bytes(), 0xAABB_CCDDu32.to_le_bytes());
+        assert_eq!(MzdStateShm::from_words(&words), snap);
     }
 }

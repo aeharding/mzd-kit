@@ -7,9 +7,9 @@
 //!    `/run/mzd/input.sock` (`0660`, 16 B binary) + `/run/mzd/hal.sock` (`0660`, binary C-ABI + TLV)
 //!    BEFORE VIP SPI or LVDS UART1 settle.
 //! 3. Spawn background hardware threads (`mzd-rev-gpio` zero-alloc `pread`, `mzd-vip` SPI +
-//!    `400 ms DO_WDI` + `5 s` ATOD battery poll `0x0080 [0x03]`, `mzd-lvds` 100 Hz RT UART1,
-//!    `mzd-alsa` coalescing worker, `mzd-rds` UART5 RS-485, dormant `mzd-drm-failover`) waking
-//!    the persistent 1-syscall `epoll` reactor via `eventfd`.
+//!    `400 ms DO_WDI` + cold-boot handshake + `5 s` ATOD battery poll `0x0080`, `mzd-lvds`
+//!    100 Hz RT UART1, `mzd-alsa` coalescing worker, `mzd-rds` UART5 RS-485, dormant
+//!    `mzd-drm-failover`) waking the persistent 1-syscall `epoll` reactor via `eventfd`.
 //! 4. `0x0F00 CmdSimInject` ALWAYS fails closed with `AckStatus::Unsupported`.
 
 mod drm_failover;
@@ -41,6 +41,7 @@ extern "C" fn handle_term_signal(_sig: libc::c_int) {
 enum HwEvent {
     Gpio43Reverse(bool),
     VipRx(VipMessage),
+    VipAlive,
     VipBusReady,
     WdiTick(u32),
     LvdsTouch(MzdInputEvent),
@@ -253,6 +254,9 @@ fn main() {
                     }
                     merge_step(&mut agg, server.engine.on_bus_events(&bus_events, now_ms));
                 }
+                HwEvent::VipAlive => {
+                    merge_step(&mut agg, server.engine.on_bus_alive(now_ms));
+                }
                 HwEvent::VipBusReady => {
                     server.engine.set_hal_ready(true);
                 }
@@ -331,8 +335,7 @@ fn spawn_linux_workers(
     use mzd_hal_mazda_gen1::lvds_uart::{linux::LvdsUart, LVDS_UART_DEV};
     use mzd_hal_mazda_gen1::vip::{
         linux::{VipSpiBus, WdiKicker},
-        VipFrame, ATOD_BATTERY_CHANNEL, FRAME_ACK, FRAME_IDLE, MSG_ATOD_REQUEST_1, MSG_HB_RESP,
-        VIP_IRQ_GPIO, VIP_SPI_DEV,
+        VipFrame, VipSpiFramer, MSG_ATOD_REQUEST_1, MSG_HB_RESP, VIP_IRQ_GPIO, VIP_SPI_DEV,
     };
     use mzdd_core::reverse::GPIO43_POLL_INTERVAL_MS;
     use std::thread;
@@ -370,7 +373,7 @@ fn spawn_linux_workers(
             });
     }
 
-    // 2. Renesas VIP SPI + 400 ms DO_WDI watchdog + 5 s ATOD 12 V battery poll (`0x0080 [0x03]`)
+    // 2. Renesas VIP SPI + 400 ms DO_WDI watchdog + cold-boot handshake + 5 s empty `0x0080` ATOD poll
     {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
@@ -381,8 +384,15 @@ fn spawn_linux_workers(
                 let mut wdi = WdiKicker::open();
                 let mut bus = VipSpiBus::open(VIP_SPI_DEV, VIP_IRQ_GPIO).ok();
                 push_event(&inbox_bg, &wake_bg, HwEvent::VipBusReady);
+
+                let mut framer = VipSpiFramer::new();
+                framer.enqueue_startup_handshake();
+
+                let mut initial_pending = bus.as_ref().is_some_and(|s| s.is_irq_low());
                 let mut last_hb = Instant::now();
                 let mut last_atod: Option<Instant> = None;
+                let mut last_alive_push: Option<Instant> = None;
+
                 while !stop_bg.load(Ordering::Relaxed) {
                     if let Some(seq) = wdi.kick_if_due() {
                         push_event(&inbox_bg, &wake_bg, HwEvent::WdiTick(seq));
@@ -391,30 +401,53 @@ fn spawn_linux_workers(
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     };
-                    let mut tx_msg = if let Ok(mut q) = vip_tx_queue.lock() {
-                        q.pop_front()
-                    } else {
-                        None
-                    };
-                    if tx_msg.is_none() && last_hb.elapsed() >= Duration::from_millis(900) {
+
+                    if let Ok(mut q) = vip_tx_queue.lock() {
+                        while let Some(msg) = q.pop_front() {
+                            framer.enqueue(msg);
+                        }
+                    }
+
+                    if last_hb.elapsed() >= Duration::from_millis(900) && framer.tx_queue_len() < 8
+                    {
                         last_hb = Instant::now();
-                        tx_msg = Some(VipMessage::new(MSG_HB_RESP, &[]));
-                    } else if tx_msg.is_none()
+                        framer.enqueue(VipMessage::empty(MSG_HB_RESP));
+                    }
+                    if framer.is_link_ready()
+                        && framer.tx_queue_len() < 8
                         && last_atod.map_or(true, |t| t.elapsed() >= Duration::from_secs(5))
                     {
                         last_atod = Some(Instant::now());
-                        tx_msg = Some(VipMessage::new(MSG_ATOD_REQUEST_1, &[ATOD_BATTERY_CHANNEL]));
+                        // Exact Mazda Gen-1 ATOD poll: empty `0x0080` payload (`VipMessage::empty`)!
+                        framer.enqueue(VipMessage::empty(MSG_ATOD_REQUEST_1));
                     }
-                    if spi.is_irq_low() || tx_msg.is_some() {
-                        let wire = tx_msg.map_or(FRAME_IDLE, |m| m.encode());
+
+                    let got_irq = if initial_pending {
+                        initial_pending = false;
+                        true
+                    } else {
+                        spi.wait_irq(50)
+                    };
+
+                    if got_irq {
+                        let (wire, sent_data) = framer.next_tx_frame();
                         if let Ok(rx) = spi.transfer(&wire) {
-                            if let VipFrame::Data(msg) = VipFrame::decode(&rx) {
-                                let _ = spi.transfer(&FRAME_ACK);
-                                push_event(&inbox_bg, &wake_bg, HwEvent::VipRx(msg));
+                            match framer.on_rx_frame(&rx, sent_data) {
+                                VipFrame::Data(msg) => {
+                                    last_alive_push = Some(Instant::now());
+                                    push_event(&inbox_bg, &wake_bg, HwEvent::VipRx(msg));
+                                }
+                                VipFrame::Ack
+                                    if last_alive_push.map_or(true, |t| {
+                                        t.elapsed() >= Duration::from_secs(1)
+                                    }) =>
+                                {
+                                    last_alive_push = Some(Instant::now());
+                                    push_event(&inbox_bg, &wake_bg, HwEvent::VipAlive);
+                                }
+                                _ => {}
                             }
                         }
-                    } else {
-                        thread::sleep(Duration::from_millis(4));
                     }
                 }
             });
