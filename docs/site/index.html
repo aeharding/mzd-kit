@@ -5,6 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>mzd-kit — Build a Personalized, Ground-Up OS for Your Mazda</title>
+  <link rel="icon" type="image/svg+xml" href="assets/mzd-kit-mark.svg">
   <style>
     :root {
       --bg: #0a0d12;
@@ -77,20 +78,11 @@
       text-decoration: none;
       color: var(--text);
     }
-    .brand-mark {
+    .brand-icon {
       width: 30px;
       height: 30px;
-      border-radius: 8px;
-      background: linear-gradient(135deg, #1b2738, #0d1522);
-      border: 1px solid rgba(125, 211, 252, 0.45);
-      display: grid;
-      place-items: center;
-      font-family: var(--mono);
-      font-weight: 800;
-      font-size: 12px;
-      color: var(--accent-ice);
-      letter-spacing: -0.04em;
-      box-shadow: 0 0 12px rgba(56, 189, 248, 0.14) inset;
+      display: block;
+      flex-shrink: 0;
     }
     .brand-title { font-weight: 700; font-size: 15px; letter-spacing: -0.015em; }
 
@@ -1141,7 +1133,7 @@
 <header class="topbar">
   <div class="topbar-inner">
     <a class="brand" href="#overview" data-goto-view="overview">
-      <div class="brand-mark">MZD</div>
+      <img class="brand-icon" src="assets/mzd-kit-mark.svg" alt="" width="30" height="30" />
       <span class="brand-title">mzd-kit</span>
     </a>
 
