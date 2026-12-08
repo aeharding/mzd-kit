@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: mzd-kit CI & Safety Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN_VERSION: "1.100.1"
+
+jobs:
+  ci:
+    name: Safety Gate, Offline Init & Daemon Tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain (rustfmt, clippy, armv7-unknown-linux-gnueabihf)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          components: rustfmt, clippy
+          targets: armv7-unknown-linux-gnueabihf
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install BusyBox, zstd, and Host/ARMv7 C/C++ Toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            busybox-static \
+            zstd \
+            gcc \
+            g++ \
+            gcc-arm-linux-gnueabihf \
+            g++-arm-linux-gnueabihf
+
+      - name: Verify Target POSIX Scripts with BusyBox ash
+        run: |
+          for f in \
+            bsp/mazda-gen1/init/init \
+            bsp/mazda-gen1/init/*.sh \
+            bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh; do
+            [ -f "$f" ] || { echo "Expected target script missing: $f" >&2; exit 1; }
+            busybox sh -n "$f"
+          done
+
+      - name: Run 20-Check Safety Gate (SD-Only & Fast-Boot Profiles)
+        run: |
+          ./scripts/check-safety-invariants.sh --strict
+          ./scripts/check-safety-invariants.sh --strict --fastboot-emmc-boot1 --skip-cargo
+
+      - name: Run Offline Init, Settle, Supervisor & Base Bundle Harness
+        run: ./scripts/test-offline-init.sh
+
+      - name: Run Host C/C++ Daemon Unit Tests (mzd-cam & mzd-vpu)
+        run: |
+          TMP_BIN="$(mktemp -d /tmp/mzd-daemon-tests.XXXXXX)"
+          trap 'rm -rf "$TMP_BIN"' EXIT
+          for test_name in \
+            test_cam_dmabuf_ipc \
+            test_cam_pipeline_mode \
+            test_cam_resync_policy \
+            test_cam_shm_rgb565; do
+            gcc -std=c11 -O2 -Wall -Wextra -Werror \
+              -I bsp/daemons/mzd-cam \
+              "bsp/daemons/mzd-cam/${test_name}.c" \
+              -o "${TMP_BIN}/${test_name}"
+            "${TMP_BIN}/${test_name}"
+          done
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -I bsp/daemons/mzd-vpu \
+            bsp/daemons/mzd-vpu/test_sps_policy.cpp \
+            -o "${TMP_BIN}/test_sps_policy"
+          "${TMP_BIN}/test_sps_policy"
+
+      - name: Verify ARMv7 Clippy & Strict C/C++ Daemon Builds (-Werror)
+        run: |
+          cargo clippy --locked --workspace --all-targets --target armv7-unknown-linux-gnueabihf -- -D warnings
+          TMP_ARM="$(mktemp -d /tmp/mzd-armv7-daemons.XXXXXX)"
+          trap 'rm -rf "$TMP_ARM"' EXIT
+          arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -Werror -pthread \
+            bsp/daemons/mzd-cam/mzd_cam.c \
+            -o "${TMP_ARM}/mzd-cam" -lm
+          arm-linux-gnueabihf-g++ -O2 -std=c++17 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+            -Wall -Wextra -Werror -pthread \
+            bsp/daemons/mzd-vpu/mzd_vpu.cpp \
+            -o "${TMP_ARM}/mzd-vpu" -lm
