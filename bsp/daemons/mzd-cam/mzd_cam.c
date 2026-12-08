@@ -561,22 +561,43 @@ static void cam_ipc_reset_for_stream_restart(
     (void)cam_dmabuf_ring_prepare_restart(ring, had_ipc, last_ipc_try_ms);
 }
 
-static void cam_ensure_parent_dir(const char *path, mode_t mode) {
+static int cam_ensure_parent_dir(const char *path, mode_t mode) {
     if (path == NULL) {
-        return;
+        return -1;
     }
     const char *slash = strrchr(path, '/');
     if (slash == NULL || slash == path) {
-        return;
+        return 0;
     }
     size_t dir_len = (size_t)(slash - path);
     if (dir_len >= 256u) {
-        return;
+        cam_log("V4L2_CAM_ERR: parent dir path too long for %s\n", path);
+        return -1;
     }
     char dir[256];
     memcpy(dir, path, dir_len);
     dir[dir_len] = '\0';
-    (void)mkdir(dir, mode);
+
+    struct stat st;
+    if (lstat(dir, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) {
+            cam_log("V4L2_CAM_ERR: parent path %s is not a real directory\n", dir);
+            return -1;
+        }
+        return 0;
+    }
+    if (errno != ENOENT) {
+        cam_log("V4L2_CAM_ERR: lstat %s failed: %s\n", dir, strerror(errno));
+        return -1;
+    }
+    if (mkdir(dir, mode) == 0) {
+        return 0;
+    }
+    if (errno == EEXIST && lstat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+    cam_log("V4L2_CAM_ERR: parent dir %s invalid or mkdir failed: %s\n", dir, strerror(errno));
+    return -1;
 }
 
 static int cam_safe_unlink_socket(const char *sock_path) {
@@ -621,7 +642,9 @@ static int cam_ipc_bind_listener(const char *sock_path) {
         cam_log("V4L2_CAM_ERR: camera socket path too long: %s\n", sock_path);
         return -1;
     }
-    cam_ensure_parent_dir(sock_path, 0750);
+    if (cam_ensure_parent_dir(sock_path, 0750) != 0) {
+        return -1;
+    }
 
     struct stat st;
     if (lstat(sock_path, &st) == 0) {
@@ -980,7 +1003,9 @@ int main(int argc, char **argv) {
         assert_vdic_high_motion();
     }
 
-    cam_ensure_parent_dir(shm_path, 0750);
+    if (cam_ensure_parent_dir(shm_path, 0750) != 0) {
+        return 1;
+    }
     int shm_fd = open(shm_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0640);
     if (shm_fd < 0) {
         cam_log("V4L2_CAM_ERR: open %s failed: %s\n", shm_path, strerror(errno));

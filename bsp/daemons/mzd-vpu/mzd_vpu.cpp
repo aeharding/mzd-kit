@@ -510,6 +510,33 @@ static void nv12_to_bgra_neon(
 
 static bool safe_unlink_socket(const std::string& sock_path);
 
+static bool ensure_parent_dir_no_symlink(const std::string& path, mode_t mode) {
+    if (path.empty()) return false;
+    size_t slash = path.rfind('/');
+    if (slash == std::string::npos || slash == 0) return true;
+    std::string dir = path.substr(0, slash);
+    struct stat st{};
+    if (lstat(dir.c_str(), &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) {
+            vpu_log("vpu parent path is not a real directory: %s\n", dir.c_str());
+            return false;
+        }
+        return true;
+    }
+    if (errno != ENOENT) {
+        vpu_log("vpu lstat parent dir %s failed: %s\n", dir.c_str(), strerror(errno));
+        return false;
+    }
+    if (mkdir(dir.c_str(), mode) == 0) {
+        return true;
+    }
+    if (errno == EEXIST && lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        return true;
+    }
+    vpu_log("vpu parent dir %s invalid or mkdir failed: %s\n", dir.c_str(), strerror(errno));
+    return false;
+}
+
 // Hardened fail-closed single-consumer L1 `SOCK_SEQPACKET` server for `/run/mzd/video.sock`.
 struct VideoIpcServer {
     int listen_fd = -1;
@@ -535,10 +562,8 @@ struct VideoIpcServer {
     bool bind_listener() {
         if (listen_fd >= 0) return true;
         if (sock_path.empty()) return false;
-        size_t slash = sock_path.rfind('/');
-        if (slash != std::string::npos && slash > 0) {
-            std::string dir = sock_path.substr(0, slash);
-            mkdir(dir.c_str(), 0750);
+        if (!ensure_parent_dir_no_symlink(sock_path, 0750)) {
+            return false;
         }
 
         struct stat st{};
@@ -1673,10 +1698,8 @@ static bool safe_unlink_socket(const std::string& sock_path) {
 }
 
 static int bind_stream_listener(const std::string& sock_path) {
-    size_t slash = sock_path.rfind('/');
-    if (slash != std::string::npos && slash > 0) {
-        std::string dir = sock_path.substr(0, slash);
-        mkdir(dir.c_str(), 0750);
+    if (!ensure_parent_dir_no_symlink(sock_path, 0750)) {
+        return -1;
     }
 
     // Never clobber an existing non-socket file or hijack an already-running daemon (P0-3)!
@@ -1940,10 +1963,8 @@ int main(int argc, char** argv) {
     }
     setpriority(PRIO_PROCESS, 0, -15);
 
-    size_t shm_slash = shm_path.rfind('/');
-    if (shm_slash != std::string::npos && shm_slash > 0) {
-        std::string shm_dir = shm_path.substr(0, shm_slash);
-        mkdir(shm_dir.c_str(), 0750);
+    if (!ensure_parent_dir_no_symlink(shm_path, 0750)) {
+        return 1;
     }
     int fd = open(shm_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0640);
     if (fd < 0) { perror("open shm"); return 1; }

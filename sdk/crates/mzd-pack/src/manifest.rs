@@ -377,8 +377,18 @@ pub fn validate_cmdline_extra(raw: &str, allow_bench: bool) -> Result<(), PackMa
 }
 
 /// Validate `entrypoint`: either a clean relative path (`hello-cmu`, `bin/app`) or a canonical
-/// target install path under `/usr/bin/` or `/bin/` (still zero `..`, `\`, `\0`, or escapes).
+/// target install path under `/usr/bin/` or `/bin/` restricted strictly to POSIX-safe filename
+/// characters `[A-Za-z0-9._/-]` (zero whitespace, quotes, control chars, `..`, or shell metachars).
 pub fn validate_entrypoint_path(raw: &str) -> Result<PathBuf, PackManifestError> {
+    if raw.is_empty()
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return Err(PackManifestError(format!(
+            "entrypoint `{raw}` contains forbidden characters (allowed: [A-Za-z0-9._/-])"
+        )));
+    }
     if let Some(rest) = raw.strip_prefix("/usr/bin/") {
         let rel = validate_rel_path(rest, "entrypoint")?;
         return Ok(Path::new("/usr/bin").join(rel));

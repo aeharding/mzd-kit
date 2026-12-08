@@ -143,6 +143,25 @@ fn manifest_and_lock_validation_rejects_unsafe_inputs() {
         Some("greenlight.telnet=1")
     );
 
+    // Shell metacharacters, quotes, and whitespace in entrypoint must fail closed (P1-1)
+    for bad_ep in [
+        "/usr/bin/app;id",
+        "/usr/bin/my app",
+        "/usr/bin/app'x",
+        "/usr/bin/$(id)",
+        "/usr/bin/app`id`",
+        "app&bg",
+        "app|cat",
+    ] {
+        assert!(
+            parse_guest_manifest(&format!(
+                "schema = 1\nid = \"ok\"\nname = \"OK\"\nentrypoint = \"{bad_ep}\"\n"
+            ))
+            .is_err(),
+            "expected unsafe entrypoint `{bad_ep}` rejected"
+        );
+    }
+
     // Arbitrary absolute paths outside /usr/bin and /bin must still fail closed
     assert!(
         parse_guest_manifest(
@@ -504,8 +523,8 @@ fn pack_composable_sidecar_layer_and_multi_file_rootfs_under_500ms() {
         .unwrap();
     let start_text = std::str::from_utf8(start_sh.data).unwrap();
     assert!(
-        start_text.contains("exec /usr/bin/demo-guest '--cmu'"),
-        "expected direct rootfs entrypoint exec, got: {start_text}"
+        start_text.contains("exec '/usr/bin/demo-guest' '--cmu'"),
+        "expected single-quoted direct rootfs entrypoint exec, got: {start_text}"
     );
 }
 
@@ -559,7 +578,77 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         "expected Layer-1 overwrite rejection, got: {err}"
     );
 
-    // 2. Tampered layer SHA-256 MUST fail closed BEFORE parsing tar!
+    // 2. Layer attempting to overwrite /bin/sh or Layer-1 aliases MUST also fail closed (P1-2)!
+    for protected_target in [
+        "bin/sh",
+        "bin/ash",
+        "usr/bin/greenlight-vpu",
+        "etc/mzd-sysroot",
+    ] {
+        let sh_layer_bytes =
+            build_ustar_tar_with_modes(&[(protected_target, 0o755, &make_arm32_elf(128))]);
+        let sh_layer_path = tmp.path().join("prot.tar");
+        fs::write(&sh_layer_path, &sh_layer_bytes).unwrap();
+        let prot_lock = tmp.path().join("prot.lock");
+        write_lock_for_bundle_and_layers(
+            &base_tar,
+            "0.2.0",
+            "sd-only",
+            &[("evil".to_string(), sh_layer_path.clone())],
+            &prot_lock,
+        )
+        .unwrap();
+        let mut prot_ov = BTreeMap::new();
+        prot_ov.insert("evil".to_string(), sh_layer_path);
+        let prot_err = pack_guest(&PackOptions {
+            guest_dir: guest_dir.clone(),
+            guest_manifest_path: guest_toml.clone(),
+            lock_path: prot_lock,
+            base_bundle_override: Some(base_tar.clone()),
+            layer_overrides: prot_ov,
+            out_dir: tmp.path().join("out-prot"),
+            format: OutputFormat::LiveUsb,
+            allow_host_binary: false,
+            allow_bench_cmdline: false,
+        })
+        .unwrap_err();
+        assert!(
+            prot_err.to_string().contains("protected Layer-1"),
+            "expected `{protected_target}` rejected, got: {prot_err}"
+        );
+    }
+
+    // 3. Duplicate CPIO path (rootfs/bin/mzd-guest colliding with flat entrypoint) MUST fail closed!
+    let dup_guest = tmp.path().join("dup-guest");
+    fs::create_dir_all(dup_guest.join("rootfs/bin")).unwrap();
+    fs::write(dup_guest.join("app"), make_arm32_elf(256)).unwrap();
+    fs::write(dup_guest.join("rootfs/bin/mzd-guest"), make_arm32_elf(256)).unwrap();
+    let dup_toml = dup_guest.join("mzd-guest.toml");
+    fs::write(
+        &dup_toml,
+        "schema = 1\nid = \"dup\"\nname = \"Dup\"\nentrypoint = \"app\"\nrootfs = \"rootfs\"\n",
+    )
+    .unwrap();
+    let dup_lock = dup_guest.join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.2.0", "sd-only", &dup_lock).unwrap();
+    let dup_err = pack_guest(&PackOptions {
+        guest_dir: dup_guest,
+        guest_manifest_path: dup_toml,
+        lock_path: dup_lock,
+        base_bundle_override: Some(base_tar.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: tmp.path().join("out-dup"),
+        format: OutputFormat::LiveUsb,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .unwrap_err();
+    assert!(
+        dup_err.to_string().contains("duplicate CPIO entry path"),
+        "expected duplicate CPIO path rejection, got: {dup_err}"
+    );
+
+    // 4. Tampered layer SHA-256 MUST fail closed BEFORE parsing tar!
     let mut tampered = evil_layer_bytes;
     tampered[0] ^= 0xFF;
     fs::write(&evil_layer_path, tampered).unwrap();

@@ -74,11 +74,17 @@ if [ -f /run/greenlight/wifi-channel ] && [ ! -L /run/greenlight/wifi-channel ] 
 fi
 
 cp_psk=$(ensure_atomic_wifi_psk /run/greenlight/wifi-psk "" /run/greenlight/wifi-psk.lock 2>/dev/null || true)
-cp_ssid="MZD-AP"
-if [ -f /tmp/mzd-wifi-ssid ] && [ ! -L /tmp/mzd-wifi-ssid ] && [ -r /tmp/mzd-wifi-ssid ]; then
-    cand_ssid=$(head -n 1 /tmp/mzd-wifi-ssid 2>/dev/null | tr -d '\r\n')
-    [ -n "$cand_ssid" ] && cp_ssid="$cand_ssid"
-fi
+cp_ssid=""
+for ssid_file in /tmp/mzd-wifi-ssid /etc/mzd/wifi-ssid; do
+    if [ -f "$ssid_file" ] && [ ! -L "$ssid_file" ] && [ -r "$ssid_file" ]; then
+        cand_ssid=$(head -n 1 "$ssid_file" 2>/dev/null | tr -d '\r\n')
+        if [ -n "$cand_ssid" ]; then
+            cp_ssid="$cand_ssid"
+            break
+        fi
+    fi
+done
+[ -n "$cp_ssid" ] || cp_ssid="MZD-AP"
 
 export CPRX_RUN_DIR=/run/cprxd
 export CPRX_CONTROL_SOCK=/run/cprxd/control.sock
