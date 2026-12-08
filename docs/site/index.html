@@ -651,6 +651,7 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      white-space: nowrap;
       font-size: 12px;
       font-weight: 600;
       padding: 3px 9px;
@@ -1458,14 +1459,15 @@ cargo run --release --bin mzd-pack -- pack \
           <div class="dash-svg-wrap" aria-hidden="true">
             <svg width="240" height="78" viewBox="0 0 240 78" fill="none">
               <!-- Dash top contour -->
-              <path d="M18 62 Q120 53 222 62" stroke="#334155" stroke-width="1.6" stroke-linecap="round"/>
+              <path d="M16 62 Q120 53 224 62" stroke="#334155" stroke-width="1.6" stroke-linecap="round"/>
               <!-- Freestanding 7" 5:3 tablet rising cleanly above the dash -->
-              <rect x="78" y="8" width="84" height="52" rx="6.5" fill="#0d1522" stroke="#6ee7b7" stroke-width="1.75"/>
-              <rect x="84" y="12.5" width="72" height="43" rx="2.5" fill="rgba(110,231,183,0.10)" stroke="rgba(110,231,183,0.35)" stroke-width="1"/>
+              <rect x="79" y="8" width="82" height="52" rx="6.5" fill="#0d1522" stroke="#6ee7b7" stroke-width="1.75"/>
+              <!-- Exact 5:3 (70x42 = 1.67:1) active 800x480 display panel -->
+              <rect x="85" y="13" width="70" height="42" rx="2.5" fill="rgba(110,231,183,0.10)" stroke="rgba(110,231,183,0.35)" stroke-width="1"/>
               <!-- Subtle Kodo horizon arc inside the 7" display -->
-              <path d="M96 36 Q120 31.5 144 36" stroke="#6ee7b7" stroke-width="1.4" stroke-linecap="round"/>
+              <path d="M97 35 Q120 30.5 143 35" stroke="#6ee7b7" stroke-width="1.4" stroke-linecap="round"/>
               <!-- Pedestal stand foot -->
-              <path d="M106 60 L109 68 L131 68 L134 60" stroke="#475569" stroke-width="1.4" stroke-linejoin="round"/>
+              <path d="M107 60 L110 68 L130 68 L133 60" stroke="#475569" stroke-width="1.4" stroke-linejoin="round"/>
             </svg>
           </div>
           <h3>Freestanding 7&Prime; dash-top screen</h3>
@@ -1475,18 +1477,18 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="screen-check-card no">
           <div class="screen-check-head">
             <span class="screen-check-tag no">&#10005; Not supported &middot; Gen-2</span>
-            <span style="font-family:var(--mono);font-size:11.5px;color:#64748b;">8.8&Prime; / 10.25&Prime;</span>
+            <span style="font-family:var(--mono);font-size:11.5px;color:#64748b;white-space:nowrap;">8.8&Prime;&ndash;10.25&Prime; &middot; 8:3</span>
           </div>
           <div class="dash-svg-wrap" aria-hidden="true">
             <svg width="240" height="78" viewBox="0 0 240 78" fill="none">
-              <!-- Realistic ~2.4:1 Mazda 8.8" wide bezel nestled into the recessed dash cowl -->
-              <path d="M68 15 L172 15 Q176 15 176 19 L174 62 L66 62 L64 19 Q64 15 68 15 Z" fill="#0d121b" stroke="#64748b" stroke-width="1.6" stroke-linejoin="round"/>
-              <!-- Active 96x40 (2.4:1) widescreen display panel -->
-              <rect x="72" y="19.5" width="96" height="40" rx="2.5" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.24)" stroke-width="1"/>
+              <!-- Recessed Mazda Gen-2 8:3 widescreen bezel nestled into the dash cowl -->
+              <path d="M62 13 L178 13 Q182 13 182 17 L180 63 L60 63 L58 17 Q58 13 62 13 Z" fill="#0d121b" stroke="#64748b" stroke-width="1.6" stroke-linejoin="round"/>
+              <!-- Exact 8:3 (112x42 = 2.67:1) active 1280x480 / 1920x720 display panel -->
+              <rect x="64" y="18" width="112" height="42" rx="2.5" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.24)" stroke-width="1"/>
               <!-- Subtle Gen-2 split-panel hint inside display -->
-              <line x1="138" y1="25" x2="138" y2="54" stroke="rgba(148,163,184,0.22)" stroke-width="1" stroke-linecap="round"/>
+              <line x1="142" y1="23" x2="142" y2="55" stroke="rgba(148,163,184,0.22)" stroke-width="1" stroke-linecap="round"/>
               <!-- Single-stroke sculpted Mazda Gen-2 wave dash cowl cradling the recessed screen -->
-              <path d="M18 65 Q48 55 66 62 L174 62 Q192 55 222 65" stroke="#475569" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M16 66 Q42 56 60 63 L180 63 Q198 56 224 66" stroke="#475569" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </div>
           <h3>Wide panoramic dash screen</h3>
