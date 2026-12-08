@@ -3,25 +3,27 @@
 //!
 //! Startup order (`< 20 ms`, target `< 5 ms`):
 //! 1. Synchronously probe `GPIO43` (`DI_VIP_SHIFTR`) + `GPIO106` (`DI_ACC_SENSE`) + stock backup.
-//! 2. Immediately create & map `/run/mzd/state.shm` (`MZDS` 64 B seqlock) and bind
-//!    `/run/mzd/input.sock` (16 B binary) + `/run/mzd/hal.sock` (binary C-ABI + TLV) BEFORE
-//!    VIP SPI or LVDS UART1 settle.
-//! 3. Spawn background hardware threads (`mzd-rev-gpio`, `mzd-vip`, `mzd-lvds`, `mzd-alsa`,
-//!    `mzd-rds`, dormant `mzd-drm-failover`) waking the `epoll` reactor via `eventfd`.
+//! 2. Immediately create & map `/run/mzd/state.shm` (`MZDS` 64 B seqlock, `0640`) and bind
+//!    `/run/mzd/input.sock` (`0660`, 16 B binary) + `/run/mzd/hal.sock` (`0660`, binary C-ABI + TLV)
+//!    BEFORE VIP SPI or LVDS UART1 settle.
+//! 3. Spawn background hardware threads (`mzd-rev-gpio` zero-alloc `pread`, `mzd-vip` SPI +
+//!    `400 ms DO_WDI` + `5 s` ATOD battery poll `0x0080 [0x03]`, `mzd-lvds` 100 Hz RT UART1,
+//!    `mzd-alsa` coalescing worker, `mzd-rds` UART5 RS-485, dormant `mzd-drm-failover`) waking
+//!    the persistent 1-syscall `epoll` reactor via `eventfd`.
 //! 4. `0x0F00 CmdSimInject` ALWAYS fails closed with `AckStatus::Unsupported`.
 
 mod drm_failover;
 
 use drm_failover::DrmFailoverController;
-use mzd_hal_mazda_gen1::engine::{EngineConfig, MzdCoreEngine};
-use mzd_hal_mazda_gen1::power::{
+use mzd_hal_mazda_gen1::vip::{encode_hw_command, VipLinkState, VipMessage};
+use mzd_protocol::{runtime_dir, GuestStorageBacking, MzdInputEvent, ENV_GUEST_DIR};
+use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+use mzdd_core::power::{
     verify_stock_backup, PowerConfig, DEFAULT_STOCK_BACKUP_PATH, PREWAKE_DEFAULT_HOLD_MS,
 };
-use mzd_hal_mazda_gen1::reverse::DualSourceReverse;
-use mzd_hal_mazda_gen1::server::{merge_step, MzdRuntimeServer};
-use mzd_hal_mazda_gen1::tuner::OemBusTxPolicy;
-use mzd_hal_mazda_gen1::vip::VipMessage;
-use mzd_protocol::{runtime_dir, GuestStorageBacking, MzdInputEvent, ENV_GUEST_DIR};
+use mzdd_core::reverse::DualSourceReverse;
+use mzdd_core::server::{merge_step, MzdRuntimeServer};
+use mzdd_core::tuner::OemBusTxPolicy;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -178,7 +180,7 @@ fn main() {
         stock_backup_verified: stock_ok,
     };
 
-    // Step 2 (< 5 ms): map state.shm + bind input.sock + hal.sock BEFORE VIP/LVDS settle!
+    // Step 2 (< 5 ms): map state.shm (0640) + bind input.sock + hal.sock BEFORE VIP/LVDS settle!
     let engine = MzdCoreEngine::new(cfg, Arc::clone(&dual_rev));
     let desired_pwm = Arc::new(AtomicU16::new(engine.desired_backlight_pwm()));
     let mut server = match MzdRuntimeServer::bind(&cli.run_dir, cli.guest_dir.clone(), engine) {
@@ -197,7 +199,7 @@ fn main() {
 
     // Step 3: spawn lean Linux hardware worker threads
     #[cfg(target_os = "linux")]
-    let alsa_worker = mzd_hal_mazda_gen1::audio::linux::AsyncAlsaWorker::spawn();
+    let alsa_worker = mzd_hal_mazda_gen1::linux_hw::AsyncAlsaWorker::spawn();
 
     #[cfg(target_os = "linux")]
     spawn_linux_workers(
@@ -215,9 +217,10 @@ fn main() {
         server.publish_shm();
     }
 
+    let mut vip_link = VipLinkState::new();
     let mut drm_failover = DrmFailoverController::default();
 
-    // Step 4: zero-polling-sleep epoll/poll main reactor loop
+    // Step 4: zero-polling-sleep persistent epoll/poll main reactor loop
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
         let timeout_ms = if server.engine.backlight.is_ramping() {
             16
@@ -226,9 +229,9 @@ fn main() {
         };
         server.wait_readable(timeout_ms);
 
+        // `poll_sockets()` dispatches & drains IPC events once, returning only HW side effects.
         let mut agg = server.poll_sockets();
 
-        // Drain hardware thread inbox
         let mut batch = Vec::new();
         if let Ok(mut q) = hw_inbox.lock() {
             while let Some(ev) = q.pop_front() {
@@ -236,13 +239,18 @@ fn main() {
             }
         }
         let now_ms = server.monotonic_ms();
+        let mut vip_direct_tx = Vec::new();
         for ev in batch {
             match ev {
                 HwEvent::Gpio43Reverse(engaged) => {
                     merge_step(&mut agg, server.engine.on_gpio43_edge(engaged, now_ms));
                 }
                 HwEvent::VipRx(msg) => {
-                    merge_step(&mut agg, server.engine.on_vip_message(msg, now_ms));
+                    let bus_events = vip_link.handle_rx(msg, now_ms);
+                    while let Some(reply) = vip_link.next_tx_frame() {
+                        vip_direct_tx.push(reply);
+                    }
+                    merge_step(&mut agg, server.engine.on_bus_events(&bus_events, now_ms));
                 }
                 HwEvent::VipBusReady => {
                     server.engine.set_hal_ready(true);
@@ -268,11 +276,16 @@ fn main() {
         if let Some(pwm) = agg.desired_pwm {
             desired_pwm.store(pwm, Ordering::Release);
         }
-        if !agg.vip_tx.is_empty() {
+        if !agg.bus_tx.is_empty() || !vip_direct_tx.is_empty() {
             if let Ok(mut txq) = vip_tx_queue.lock() {
-                for m in agg.vip_tx.drain(..) {
+                for m in vip_direct_tx {
                     if txq.len() < 64 {
                         txq.push_back(m);
+                    }
+                }
+                for cmd in agg.bus_tx.drain(..) {
+                    if txq.len() < 64 {
+                        txq.push_back(encode_hw_command(cmd));
                     }
                 }
             }
@@ -281,11 +294,12 @@ fn main() {
         if let Some(hw) = agg.audio_hw {
             alsa_worker.submit(hw);
         }
-        if let Some(active) = agg.drm_failover_changed {
-            drm_failover.set_active(active);
-        }
 
-        server.dispatch_outputs(&agg);
+        // Dispatch HW/tick outputs once (dead clients evicted here also update DRM failover state).
+        server.dispatch_outputs(&mut agg);
+
+        // Level-triggered sync guarantees DRM failover can NEVER miss a Guest crash or recovery!
+        drm_failover.set_active(server.engine.is_drm_failover_active());
 
         if agg.request_reboot_stock {
             drm_failover.stop();
@@ -304,30 +318,30 @@ fn spawn_linux_workers(
     inbox: Arc<Mutex<VecDeque<HwEvent>>>,
     vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
     stop: Arc<AtomicBool>,
-    wake: mzd_hal_mazda_gen1::server::WakeupHandle,
+    wake: mzdd_core::server::WakeupHandle,
 ) {
+    use mzd_hal_mazda_gen1::linux_hw::{LinuxReverseGpio, Rs485RdsPort};
     use mzd_hal_mazda_gen1::lvds_uart::{linux::LvdsUart, LVDS_UART_DEV};
-    use mzd_hal_mazda_gen1::reverse::{linux::LinuxReverseGpio, GPIO43_POLL_INTERVAL_MS};
-    use mzd_hal_mazda_gen1::tuner::linux::Rs485RdsPort;
     use mzd_hal_mazda_gen1::vip::{
         linux::{VipSpiBus, WdiKicker},
-        VipFrame, FRAME_ACK, FRAME_IDLE, MSG_HB_RESP, VIP_IRQ_GPIO, VIP_SPI_DEV,
+        VipFrame, ATOD_BATTERY_CHANNEL, FRAME_ACK, FRAME_IDLE, MSG_ATOD_REQUEST_1, MSG_HB_RESP,
+        VIP_IRQ_GPIO, VIP_SPI_DEV,
     };
+    use mzdd_core::reverse::GPIO43_POLL_INTERVAL_MS;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    let push_event = |q: &Arc<Mutex<VecDeque<HwEvent>>>,
-                      w: &mzd_hal_mazda_gen1::server::WakeupHandle,
-                      ev: HwEvent| {
-        if let Ok(mut g) = q.lock() {
-            if g.len() < 256 {
-                g.push_back(ev);
+    let push_event =
+        |q: &Arc<Mutex<VecDeque<HwEvent>>>, w: &mzdd_core::server::WakeupHandle, ev: HwEvent| {
+            if let Ok(mut g) = q.lock() {
+                if g.len() < 256 {
+                    g.push_back(ev);
+                }
             }
-        }
-        w.wake();
-    };
+            w.wake();
+        };
 
-    // 1. GPIO43 Reverse 5 ms hardware poller (0 ms edge -> atomic OR + eventfd wake)
+    // 1. GPIO43 Reverse 5 ms pre-opened FD `pread` poller (0 heap allocs/tick!)
     {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
@@ -349,7 +363,7 @@ fn spawn_linux_workers(
             });
     }
 
-    // 2. Renesas VIP SPI + 400 ms DO_WDI watchdog thread
+    // 2. Renesas VIP SPI + 400 ms DO_WDI watchdog + 5 s ATOD 12 V battery poll (`0x0080 [0x03]`)
     {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
@@ -361,6 +375,7 @@ fn spawn_linux_workers(
                 let mut bus = VipSpiBus::open(VIP_SPI_DEV, VIP_IRQ_GPIO).ok();
                 push_event(&inbox_bg, &wake_bg, HwEvent::VipBusReady);
                 let mut last_hb = Instant::now();
+                let mut last_atod = Instant::now() - Duration::from_secs(5);
                 while !stop_bg.load(Ordering::Relaxed) {
                     if let Some(seq) = wdi.kick_if_due() {
                         push_event(&inbox_bg, &wake_bg, HwEvent::WdiTick(seq));
@@ -377,6 +392,9 @@ fn spawn_linux_workers(
                     if tx_msg.is_none() && last_hb.elapsed() >= Duration::from_millis(900) {
                         last_hb = Instant::now();
                         tx_msg = Some(VipMessage::new(MSG_HB_RESP, &[]));
+                    } else if tx_msg.is_none() && last_atod.elapsed() >= Duration::from_secs(5) {
+                        last_atod = Instant::now();
+                        tx_msg = Some(VipMessage::new(MSG_ATOD_REQUEST_1, &[ATOD_BATTERY_CHANNEL]));
                     }
                     if spi.is_irq_low() || tx_msg.is_some() {
                         let wire = tx_msg.map_or(FRAME_IDLE, |m| m.encode());
@@ -499,7 +517,6 @@ mod tests {
             assert!(matches!(cli.recv().expect("evt"), HalFrame::Event(_)));
         }
 
-        // Real mzdd MUST ALWAYS reject 0x0F00 CmdSimInject with AckStatus::Unsupported!
         cli.send_cmd(
             99,
             true,

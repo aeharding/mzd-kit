@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared zero-polling-sleep binary IPC server reactor for `mzdd` and `mzdd-sim`.
 //!
-//! Startup guarantee (`< 20 ms`, typical `< 3 ms`):
-//! 1. Immediately creates & maps `$MZD_RUN_DIR/state.shm` (`MZDS` 64 B seqlock, seeded with live
-//!    `GPIO43` Reverse & `GPIO106` ACC state) BEFORE any VIP SPI / LVDS UART1 settle.
-//! 2. Immediately binds `$MZD_RUN_DIR/input.sock` (16 B binary) and `$MZD_RUN_DIR/hal.sock`
-//!    (16 B binary C-ABI + TLV), chmod `0660`, non-blocking.
-//! 3. Uses `epoll` + `eventfd` on Linux (and `poll` + non-blocking self-pipe on macOS) so worker
-//!    threads wake the reactor in `< 30 us` with zero busy loops and zero polling sleeps!
+//! Safety & performance invariants:
+//! - Preserves exact `mzd-protocol` socket/SHM permissions (`state.shm` `0640` via `O_NOFOLLOW` +
+//!   `fchmod`, `input.sock`/`hal.sock` `0660`) with zero symlink-following `chmod`.
+//! - Persistent `epoll` + `eventfd` on Linux (1-syscall `epoll_wait`, zero allocs) and stack
+//!   `poll(2)` on macOS.
+//! - Linearizable `state.shm` publish BEFORE sending `hal.sock` `Ack`.
+//! - Single-dispatch guarantee: `poll_sockets()` drains and clears dispatched `hal_events`,
+//!   `input_events`, and `sync_guest_storage` so callers NEVER double-broadcast or double-fsync.
+//! - Dead clients evicted during `broadcast_event()` cleanly unregister from `epoll` and notify
+//!   `engine.on_guest_count_changed(...)` so FMVSS 111 DRM failover NEVER misses a crashed Guest!
 
 use crate::engine::{EngineStepOutput, MzdCoreEngine};
 use mzd_protocol::{
@@ -16,7 +19,6 @@ use mzd_protocol::{
 };
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +34,6 @@ pub struct WakeupSignal {
     write_fd: RawFd,
 }
 
-/// Cloneable wakeup handle handed to worker threads (`mzd-rev-gpio`, `mzd-vip`, `mzd-lvds`, `mzd-rds`).
 #[derive(Clone)]
 pub struct WakeupHandle {
     write_fd: RawFd,
@@ -142,20 +143,6 @@ impl WakeupHandle {
     }
 }
 
-/// Apply POSIX permissions to a created runtime socket or SHM file (best-effort).
-pub fn chmod_path(path: &Path, mode: libc::mode_t) {
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.contains(&0) {
-        return;
-    }
-    let mut cstr = Vec::with_capacity(bytes.len() + 1);
-    cstr.extend_from_slice(bytes);
-    cstr.push(0);
-    unsafe {
-        let _ = libc::chmod(cstr.as_ptr() as *const libc::c_char, mode);
-    }
-}
-
 /// Crash-safe flush of `$MZD_GUEST_DIR` (regular non-symlink files + parent directory fsync).
 pub fn sync_guest_directory(dir: &Path) -> io::Result<()> {
     if !dir.exists() {
@@ -181,21 +168,6 @@ pub fn sync_guest_directory(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Complete binary `/run/mzd/{state.shm,input.sock,hal.sock}` server wrapping [`MzdCoreEngine`].
-pub struct MzdRuntimeServer {
-    pub engine: MzdCoreEngine,
-    pub shm: StateShmWriter,
-    pub input_server: InputServer,
-    pub hal_server: HalServer,
-    pub clients: Vec<HalConn>,
-    pub wakeup: WakeupSignal,
-    wakeup_closed: Arc<AtomicBool>,
-    #[cfg(target_os = "linux")]
-    epfd: RawFd,
-    guest_dir: PathBuf,
-    started: Instant,
-}
-
 #[cfg(target_os = "linux")]
 fn epoll_add_fd(epfd: RawFd, fd: RawFd) {
     if epfd >= 0 {
@@ -218,8 +190,24 @@ fn epoll_del_fd(epfd: RawFd, fd: RawFd) {
     }
 }
 
+/// Complete binary `/run/mzd/{state.shm,input.sock,hal.sock}` server wrapping [`MzdCoreEngine`].
+pub struct MzdRuntimeServer {
+    pub engine: MzdCoreEngine,
+    pub shm: StateShmWriter,
+    pub input_server: InputServer,
+    pub hal_server: HalServer,
+    pub clients: Vec<HalConn>,
+    pub wakeup: WakeupSignal,
+    wakeup_closed: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    epfd: RawFd,
+    guest_dir: PathBuf,
+    started: Instant,
+}
+
 impl MzdRuntimeServer {
-    /// Bind all 3 runtime endpoints (`state.shm`, `input.sock`, `hal.sock`) immediately (`< 5 ms`).
+    /// Bind all 3 runtime endpoints (`state.shm` `0640`, `input.sock` `0660`, `hal.sock` `0660`)
+    /// immediately (`< 5 ms`, BEFORE any hardware bus settle).
     pub fn bind(run_dir: &Path, guest_dir: PathBuf, engine: MzdCoreEngine) -> io::Result<Self> {
         fs::create_dir_all(run_dir)?;
         let _ = fs::create_dir_all(&guest_dir);
@@ -230,13 +218,8 @@ impl MzdRuntimeServer {
 
         let initial_snap = engine.snapshot(0);
         let shm = StateShmWriter::create(&shm_path, &initial_snap)?;
-        chmod_path(&shm_path, 0o644);
-
         let input_server = InputServer::bind(&input_path)?;
-        chmod_path(&input_path, 0o660);
-
         let hal_server = HalServer::bind(&hal_path)?;
-        chmod_path(&hal_path, 0o660);
 
         let wakeup = WakeupSignal::new()?;
         #[cfg(target_os = "linux")]
@@ -274,9 +257,29 @@ impl MzdRuntimeServer {
         self.shm.publish(&snap);
     }
 
+    /// Broadcast one HAL event, cleanly evicting any dead peers (removing them from `epoll` and
+    /// immediately notifying `engine.on_guest_count_changed` so DRM failover NEVER misses a crash!).
     pub fn broadcast_event(&mut self, ev: &HalEvent) {
         let frame = HalFrame::Event(ev.clone());
-        self.clients.retain(|c| c.send_frame(&frame).is_ok());
+        let mut dead = Vec::new();
+        for (idx, c) in self.clients.iter().enumerate() {
+            if c.send_frame(&frame).is_err() {
+                dead.push(idx);
+            }
+        }
+        if !dead.is_empty() {
+            for idx in dead.into_iter().rev() {
+                let conn = self.clients.remove(idx);
+                #[cfg(target_os = "linux")]
+                epoll_del_fd(self.epfd, conn.raw_fd());
+                drop(conn);
+            }
+            let now_ms = self.monotonic_ms();
+            let _ = self
+                .engine
+                .on_guest_count_changed(self.clients.len(), now_ms);
+            self.publish_shm();
+        }
     }
 
     pub fn broadcast_input(&mut self, ev: &MzdInputEvent) {
@@ -284,22 +287,23 @@ impl MzdRuntimeServer {
         self.input_server.broadcast(ev);
     }
 
-    /// Apply engine outputs (`hal_events`, `input_events`, `state.shm` publish, guest storage sync).
-    pub fn dispatch_outputs(&mut self, out: &EngineStepOutput) {
-        for ev in &out.input_events {
-            self.broadcast_input(ev);
+    /// Dispatch and consume IPC-facing outputs (`input_events`, `hal_events`, `sync_guest_storage`)
+    /// exactly ONCE and publish updated `state.shm`.
+    pub fn dispatch_outputs(&mut self, out: &mut EngineStepOutput) {
+        for ev in out.input_events.drain(..) {
+            self.broadcast_input(&ev);
         }
-        for ev in &out.hal_events {
-            self.broadcast_event(ev);
+        for ev in out.hal_events.drain(..) {
+            self.broadcast_event(&ev);
         }
         if out.sync_guest_storage {
+            out.sync_guest_storage = false;
             let _ = sync_guest_directory(&self.guest_dir);
         }
         self.publish_shm();
     }
 
-    /// Wait efficiently via persistent `epoll` + `eventfd` on Linux (1 syscall, zero allocs) or
-    /// zero-alloc stack `poll(2)` on macOS/BSD.
+    /// Wait via persistent `epoll` + `eventfd` on Linux (1 syscall, zero allocs) or stack `poll(2)`.
     pub fn wait_readable(&self, timeout_ms: i32) {
         #[cfg(target_os = "linux")]
         if self.epfd >= 0 {
@@ -346,15 +350,14 @@ impl MzdRuntimeServer {
         self.wakeup.drain();
     }
 
-    /// Accept pending `input.sock` + `hal.sock` connections (sending `Hello` + full snapshot burst),
-    /// drain incoming `hal.sock` commands, and return aggregated hardware side effects.
+    /// Accept pending connections, drain incoming commands, dispatch their IPC outputs ONCE,
+    /// and return remaining hardware-worker side effects (`bus_tx`, `audio_hw`, `desired_pwm`, etc.).
     pub fn poll_sockets(&mut self) -> EngineStepOutput {
         let now_ms = self.monotonic_ms();
         let mut agg = EngineStepOutput::default();
 
         let _ = self.input_server.accept_ready();
 
-        // Accept new `hal.sock` clients up to MAX_HAL_CLIENTS
         let mut count_changed = false;
         while let Ok(Some(conn)) = self.hal_server.accept_nonblocking() {
             if self.clients.len() >= MAX_HAL_CLIENTS {
@@ -386,15 +389,12 @@ impl MzdRuntimeServer {
             merge_step(&mut agg, out);
         }
 
-        // Drain incoming commands from connected clients (bounded per iteration)
         let mut dead_indices = Vec::new();
         for idx in 0..self.clients.len() {
             for _ in 0..32 {
                 match self.clients[idx].try_recv() {
                     Ok(Some(HalFrame::Command { id, want_ack, cmd })) => {
                         let (ack, step) = self.engine.handle_command(cmd, now_ms);
-                        // Publish updated 64 B state.shm BEFORE sending Ack so clients see
-                        // guaranteed linearizable state.shm truth the instant Ack arrives!
                         self.publish_shm();
                         if want_ack && self.clients[idx].send_ack(id, ack).is_err() {
                             dead_indices.push(idx);
@@ -442,7 +442,8 @@ impl MzdRuntimeServer {
             merge_step(&mut agg, out);
         }
 
-        self.dispatch_outputs(&agg);
+        // Dispatch & consume hal_events / input_events / sync_guest_storage exactly ONCE!
+        self.dispatch_outputs(&mut agg);
         agg
     }
 }
@@ -460,7 +461,7 @@ impl Drop for MzdRuntimeServer {
 pub fn merge_step(dst: &mut EngineStepOutput, mut src: EngineStepOutput) {
     dst.hal_events.append(&mut src.hal_events);
     dst.input_events.append(&mut src.input_events);
-    dst.vip_tx.append(&mut src.vip_tx);
+    dst.bus_tx.append(&mut src.bus_tx);
     if src.audio_hw.is_some() {
         dst.audio_hw = src.audio_hw;
     }
@@ -485,6 +486,7 @@ mod tests {
         HalClient, HalCommand, InputClient, MzdFlags, ReverseSource, RotaryId, SimInject,
         StateShmReader,
     };
+    use std::os::unix::fs::PermissionsExt;
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -509,20 +511,23 @@ mod tests {
         let eng = MzdCoreEngine::new(cfg, rev);
 
         let mut srv = MzdRuntimeServer::bind(&dir, guest_dir, eng).expect("bind server");
+        // Verify P2-2: state.shm retains strict 0640 permissions from StateShmWriter::create()
+        let mode = fs::metadata(dir.join(STATE_SHM_FILE))
+            .expect("stat shm")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "state.shm must stay 0640 (never 0644)");
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 srv.wait_readable(10);
-                let _ = srv.poll_sockets();
+                let mut agg = srv.poll_sockets();
                 let now = srv.monotonic_ms();
-                let tick = srv.engine.tick(now);
-                if !tick.hal_events.is_empty()
-                    || !tick.input_events.is_empty()
-                    || tick.drm_failover_changed.is_some()
-                {
-                    srv.dispatch_outputs(&tick);
-                }
+                merge_step(&mut agg, srv.engine.tick(now));
+                srv.dispatch_outputs(&mut agg);
             }
         });
 
@@ -532,7 +537,6 @@ mod tests {
         let mut hal = HalClient::connect(&dir.join(HAL_SOCK_FILE)).expect("connect hal.sock");
         let mut inp = InputClient::connect(&dir.join(INPUT_SOCK_FILE)).expect("connect input.sock");
 
-        // Expect Hello + 9 initial state snapshot events
         match hal.recv().expect("hello") {
             HalFrame::Hello(h) => assert_eq!(h.display, [800, 480]),
             other => panic!("expected hello, got {other:?}"),
@@ -540,6 +544,35 @@ mod tests {
         for _ in 0..9 {
             assert!(matches!(hal.recv().expect("init evt"), HalFrame::Event(_)));
         }
+
+        // P1-1 regression check: 1 SetBrightness command must emit EXACTLY 1 Ack + 1 Display event!
+        hal.send_cmd(10, true, HalCommand::SetBrightness { percent: 75 })
+            .expect("send brightness");
+        hal.set_nonblocking(true).expect("nb");
+        let mut acks = 0usize;
+        let mut display_events = 0usize;
+        let deadline = Instant::now() + Duration::from_millis(80);
+        while Instant::now() < deadline {
+            match hal.try_recv() {
+                Ok(Some(HalFrame::Ack { id: 10, ack })) => {
+                    assert_eq!(ack.status, AckStatus::Ok);
+                    acks += 1;
+                }
+                Ok(Some(HalFrame::Event(HalEvent::Display { backlight_pct, .. }))) => {
+                    assert_eq!(backlight_pct, 75);
+                    display_events += 1;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("unexpected err: {e}"),
+            }
+        }
+        assert_eq!(acks, 1, "expected exactly 1 Ack");
+        assert_eq!(
+            display_events, 1,
+            "P1-1: must NOT double-broadcast Display event"
+        );
+        hal.set_nonblocking(false).expect("blocking");
 
         // Inject Reverse via SimInject -> verify < 50 ns state.shm updates!
         hal.send_cmd(
@@ -588,7 +621,6 @@ mod tests {
         assert_eq!(ev.x, 3);
         assert_eq!(ev.code, RotaryId::Commander as u8);
 
-        // Drop Guest while Reverse active -> verify crash-proof DRM failover flag flips ON!
         drop(hal);
         drop(inp);
         let mut failover_seen = false;
@@ -606,6 +638,43 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broadcast_eviction_of_crashed_guest_arms_drm_failover_immediately() {
+        // P1-2 regression test: Guest closes right before GPIO43 Reverse edge arrives, so the
+        // dead peer is discovered inside `broadcast_event()` rather than `poll_sockets()`.
+        let dir = unique_tmp_dir("p12");
+        let guest_dir = dir.join("guest");
+        let rev = Arc::new(DualSourceReverse::new());
+        let eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        let mut srv = MzdRuntimeServer::bind(&dir, guest_dir, eng).expect("bind");
+
+        let client = HalClient::connect(&dir.join(HAL_SOCK_FILE)).expect("connect");
+        let _ = srv.poll_sockets();
+        assert_eq!(srv.clients.len(), 1);
+        assert_eq!(srv.engine.guest_connected_count(), 1);
+
+        // Crash the Guest WITHOUT calling poll_sockets() afterwards!
+        drop(client);
+        thread::sleep(Duration::from_millis(10));
+
+        // Hardware GPIO43 Reverse engages and broadcasts EvtReverse -> dead client evicted inside
+        // broadcast_event() -> engine guest count drops to 0 -> DRM failover arms immediately!
+        let now = srv.monotonic_ms();
+        let mut out = srv.engine.on_gpio43_edge(true, now);
+        srv.dispatch_outputs(&mut out);
+
+        assert_eq!(srv.clients.len(), 0);
+        assert_eq!(srv.engine.guest_connected_count(), 0);
+        assert!(
+            srv.engine.is_drm_failover_active(),
+            "P1-2: DRM failover MUST arm when dead Guest is evicted during broadcast_event()"
+        );
+        let shm = StateShmReader::open(&dir.join(STATE_SHM_FILE)).expect("shm");
+        assert!(shm.read().is_drm_failover());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

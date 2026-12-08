@@ -1,22 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Mazda Gen-1 FM/AM Tuner (`VBS_RADIO` `0x0192`/`0x01a1`), UART5 RS-485 `jciTds` RDS
-//! (`/dev/ttymxc4`, 500 kbps, `GPIO102`), and Fail-Closed OEM ADD HUD / BCM Controls.
+//! Board-agnostic FM/AM Tuner State, Provisional RDS Line Parser, and Fail-Closed OEM HUD/BCM Policy.
 
-use crate::audio::VBS_CMD_PREFIX;
-use crate::vip::VipMessage;
+use crate::bus::HwBusCommand;
 use mzd_protocol::{
     AckStatus, CapabilitySupport, HalEvent, HudGuidanceSource, RadioBand, VehicleSettingDescriptor,
     VehicleSettingValue,
 };
 use std::collections::BTreeMap;
-
-pub const UART5_RDS_DEV: &str = "/dev/ttymxc4";
-pub const MSG_RADIO_TUNE_SEEK: u16 = 0x0192;
-pub const MSG_RADIO_DIRECT_CONTROL: u16 = 0x01a1;
-pub const SUBCMD_SEEK: u8 = 0x03;
-pub const SUBCMD_DIRECT_CONTROL: u8 = 0x09;
-pub const SEEK_DIR_UP: u8 = 0x01;
-pub const SEEK_DIR_DOWN: u8 = 0x02;
 
 pub const FM_MIN_KHZ: u32 = 87_700;
 pub const FM_MAX_KHZ: u32 = 107_900;
@@ -25,7 +15,6 @@ pub const AM_MIN_KHZ: u32 = 530;
 pub const AM_MAX_KHZ: u32 = 1_710;
 pub const AM_STEP_KHZ: u32 = 10;
 
-/// Validate North America FM (`87700..=107900`, 200 kHz odd) or AM (`530..=1710`, 10 kHz).
 pub const fn is_valid_frequency(band: RadioBand, freq_khz: u32) -> bool {
     match band {
         RadioBand::Fm => {
@@ -41,45 +30,6 @@ pub const fn is_valid_frequency(band: RadioBand, freq_khz: u32) -> bool {
     }
 }
 
-pub fn encode_direct_tune_cmd(band: RadioBand, freq_khz: u32) -> VipMessage {
-    let (step, sub_band) = match band {
-        RadioBand::Fm => (
-            ((freq_khz.saturating_sub(FM_MIN_KHZ)) / FM_STEP_KHZ) as u16,
-            0x01u8,
-        ),
-        RadioBand::Am => (
-            ((freq_khz.saturating_sub(AM_MIN_KHZ)) / AM_STEP_KHZ) as u16,
-            0x00u8,
-        ),
-    };
-    let [slo, shi] = step.to_le_bytes();
-    VipMessage::new(
-        MSG_RADIO_DIRECT_CONTROL,
-        &[
-            VBS_CMD_PREFIX,
-            SUBCMD_DIRECT_CONTROL,
-            slo,
-            shi,
-            0,
-            0,
-            0,
-            sub_band,
-        ],
-    )
-}
-
-pub fn encode_seek_cmd(up: bool) -> VipMessage {
-    VipMessage::new(
-        MSG_RADIO_TUNE_SEEK,
-        &[
-            VBS_CMD_PREFIX,
-            SUBCMD_SEEK,
-            if up { SEEK_DIR_UP } else { SEEK_DIR_DOWN },
-        ],
-    )
-}
-
-/// Stateful FM/AM Tuner + RDS metadata tracker.
 #[derive(Debug, Clone)]
 pub struct TunerController {
     pub band: RadioBand,
@@ -90,7 +40,7 @@ pub struct TunerController {
     pub stereo: bool,
     pub signal: u8,
     pub hd_subchannel: Option<u8>,
-    pub vip_tx_enabled: bool,
+    pub bus_tx_enabled: bool,
 }
 
 impl Default for TunerController {
@@ -104,7 +54,7 @@ impl Default for TunerController {
             stereo: true,
             signal: 75,
             hd_subchannel: None,
-            vip_tx_enabled: false,
+            bus_tx_enabled: false,
         }
     }
 }
@@ -114,7 +64,7 @@ impl TunerController {
         &mut self,
         band: RadioBand,
         freq_khz: u32,
-    ) -> Result<Option<VipMessage>, AckStatus> {
+    ) -> Result<Option<HwBusCommand>, AckStatus> {
         if !is_valid_frequency(band, freq_khz) {
             return Err(AckStatus::InvalidValue);
         }
@@ -124,11 +74,11 @@ impl TunerController {
         self.radio_text = None;
         self.pty = None;
         Ok(self
-            .vip_tx_enabled
-            .then(|| encode_direct_tune_cmd(band, freq_khz)))
+            .bus_tx_enabled
+            .then_some(HwBusCommand::RadioDirectTune { band, freq_khz }))
     }
 
-    pub fn seek(&mut self, up: bool) -> Option<VipMessage> {
+    pub fn seek(&mut self, up: bool) -> Option<HwBusCommand> {
         let (min, max, step) = match self.band {
             RadioBand::Fm => (FM_MIN_KHZ, FM_MAX_KHZ, FM_STEP_KHZ),
             RadioBand::Am => (AM_MIN_KHZ, AM_MAX_KHZ, AM_STEP_KHZ),
@@ -146,7 +96,8 @@ impl TunerController {
         };
         self.station = None;
         self.radio_text = None;
-        self.vip_tx_enabled.then(|| encode_seek_cmd(up))
+        self.bus_tx_enabled
+            .then_some(HwBusCommand::RadioSeek { up })
     }
 
     pub fn to_hal_event(&self) -> HalEvent {
@@ -163,7 +114,7 @@ impl TunerController {
     }
 }
 
-/// Decoded line-oriented provisional RS-485 `jciTds` RDS update (`PS=...`, `RT=...`, `PTY=...`).
+/// Decoded line-oriented RDS metadata parser (`PS=...`, `RT=...`, `PTY=...`).
 #[derive(Debug, Default)]
 pub struct RdsLineParser {
     buf: Vec<u8>,
@@ -203,7 +154,6 @@ pub struct OemBusTxPolicy {
     pub bcm_live_tx: bool,
 }
 
-/// Fail-closed OEM Active Driving Display (HUD) & BCM vehicle settings controller.
 #[derive(Debug, Clone, Default)]
 pub struct OemControls {
     pub policy: OemBusTxPolicy,
@@ -309,67 +259,6 @@ impl OemControls {
 
     pub fn setting_descriptors(&self) -> Vec<VehicleSettingDescriptor> {
         self.settings_specs.values().cloned().collect()
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub mod linux {
-    use super::*;
-    use crate::vip::HW_RS485_BUF_EN_GPIO;
-    use std::fs::{self, File, OpenOptions};
-    use std::io::Read;
-    use std::os::unix::io::AsRawFd;
-    use std::path::PathBuf;
-
-    /// Receive-only UART5 (`/dev/ttymxc4`, 500 kbps 8N1) RS-485 RDS port with `GPIO102` RX enable.
-    pub struct Rs485RdsPort {
-        file: File,
-        parser: RdsLineParser,
-    }
-
-    impl Rs485RdsPort {
-        pub fn open_default() -> Option<Self> {
-            let dir = PathBuf::from(format!("/sys/class/gpio/gpio{HW_RS485_BUF_EN_GPIO}"));
-            if !dir.exists() {
-                let _ = fs::write(
-                    "/sys/class/gpio/export",
-                    format!("{HW_RS485_BUF_EN_GPIO}\n"),
-                );
-            }
-            let _ = fs::write(dir.join("direction"), "out\n");
-            let _ = fs::write(dir.join("value"), "0\n");
-
-            let file = OpenOptions::new().read(true).open(UART5_RDS_DEV).ok()?;
-            let fd = file.as_raw_fd();
-            unsafe {
-                let mut tio: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(fd, &mut tio) != 0 {
-                    return None;
-                }
-                libc::cfmakeraw(&mut tio);
-                tio.c_cflag |= libc::CS8 | libc::CLOCAL | libc::CREAD;
-                tio.c_cflag &= !(libc::PARENB | libc::CSTOPB | libc::CRTSCTS);
-                libc::cfsetispeed(&mut tio, libc::B500000);
-                libc::cfsetospeed(&mut tio, libc::B500000);
-                tio.c_cc[libc::VMIN] = 0;
-                tio.c_cc[libc::VTIME] = 1;
-                if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
-                    return None;
-                }
-            }
-            Some(Self {
-                file,
-                parser: RdsLineParser::default(),
-            })
-        }
-
-        pub fn poll_pairs(&mut self) -> Vec<(String, String)> {
-            let mut buf = [0u8; 256];
-            match self.file.read(&mut buf) {
-                Ok(n) if n > 0 => self.parser.push_bytes(&buf[..n]),
-                _ => Vec::new(),
-            }
-        }
     }
 }
 

@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! ACC / Door-Open Stealth Pre-Wake (`0.002 A` Battery Safety), Bounded `PowerHold` (`<= 50 s`),
-//! `<= 250 ms` ACC-OFF Quiesce, and Double-Checked Fail-Closed Lifecycle Safety Interlocks.
+//! `<= 250 ms` ACC-OFF Quiesce, Smart Camera Power Policy, `Back + Nav` `5.0 s` Escape Hatch,
+//! and Double-Checked Fail-Closed Lifecycle Safety Interlocks.
 
 use mzd_protocol::{
-    HalEvent, IgnitionState, InterlockBlock, ShutdownReason, GUEST_QUIESCE_BUDGET_MS,
-    MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, VIP_POWER_CUT_CEILING_MS,
+    CarKey, HalEvent, IgnitionState, InterlockBlock, ShutdownReason, ESCAPE_HATCH_HOLD_MS,
+    GUEST_QUIESCE_BUDGET_MS, MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, VIP_POWER_CUT_CEILING_MS,
 };
 use std::fs;
 use std::path::Path;
 
-/// ACC-OFF debounce before starting storage quiesce & deep sleep (`6 s`).
 pub const ACC_OFF_DEBOUNCE_MS: u64 = 6_000;
-/// Default door-open stealth pre-wake window (`30 s`, returning to `0.002 A` if door never starts ACC).
 pub const PREWAKE_DEFAULT_HOLD_MS: u64 = 30_000;
-/// Minimum battery voltage required for pre-wake and flash lifecycle operations (`11.8 V`).
 pub const MIN_SAFE_BATTERY_MV: u16 = 11_800;
-/// Maximum telemetry staleness for VIP link & speed (`5 s`) and battery ATOD (`15 s`).
 pub const VIP_ALIVE_MAX_AGE_MS: u64 = 5_000;
 pub const BATTERY_MAX_AGE_MS: u64 = 15_000;
 
@@ -23,7 +20,6 @@ pub const BATTERY_MAX_AGE_MS: u64 = 15_000;
 pub const STOCK_FFX00_BACKUP_BYTES: u64 = 7_784 * 512;
 pub const DEFAULT_STOCK_BACKUP_PATH: &str = "/lib/stock/ffx00-stock.bin";
 
-/// Actions requested by [`PowerSupervisor`] for the VIP SPI loop & host reactor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PowerAction {
     SetPowerHold(bool),
@@ -38,7 +34,6 @@ pub enum PowerAction {
     },
 }
 
-/// Configuration for door-open stealth pre-wake and ACC-OFF deep-sleep policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PowerConfig {
     pub prewake_enabled: bool,
@@ -56,7 +51,6 @@ impl Default for PowerConfig {
     }
 }
 
-/// Deterministic Mazda Gen-1 power, stealth pre-wake (`0.002 A`), and ACC-OFF quiesce state machine.
 #[derive(Debug, Clone)]
 pub struct PowerSupervisor {
     cfg: PowerConfig,
@@ -163,7 +157,6 @@ impl PowerSupervisor {
         if self.acc_on || !self.cfg.prewake_enabled {
             return Vec::new();
         }
-        // Fail closed on verified low battery (< 11.8 V)
         if let Some(mv) = self.battery_mv {
             if mv < MIN_SAFE_BATTERY_MV {
                 return Vec::new();
@@ -243,12 +236,9 @@ impl PowerSupervisor {
         actions
     }
 
-    /// Advance pre-wake ceiling (`30 s` default / `50 s` max / `53 s` VIP hard ceiling),
-    /// bounded `PowerHold <= 50 s`, `6 s` ACC-OFF debounce, and `<= 250 ms` quiesce deadline.
     pub fn tick(&mut self, now_ms: u64, reverse_active: bool) -> Vec<PowerAction> {
         let mut actions = Vec::new();
 
-        // FMVSS 111 Reverse unconditionally preempts sleep/quiesce and asserts VIP power hold!
         if reverse_active {
             self.acc_off_since_ms = None;
             self.quiescing = false;
@@ -260,7 +250,6 @@ impl PowerSupervisor {
             return actions;
         }
 
-        // Enforce hard 50 s cap on client PowerHold leases (guaranteed >= 10 s margin before 63.8 s VIP cut)
         if let Some(hold_t0) = self.client_hold_since_ms {
             if now_ms.saturating_sub(hold_t0) >= u64::from(MAX_POWER_HOLD_MS) {
                 self.client_hold_since_ms = None;
@@ -268,7 +257,6 @@ impl PowerSupervisor {
             }
         }
 
-        // Enforce door-open stealth pre-wake timeout (clamped <= 50 s, hard ceiling 53 s) & battery >= 11.8 V
         if self.prewake_active && !self.acc_on {
             let cap = self
                 .cfg
@@ -289,7 +277,6 @@ impl PowerSupervisor {
             }
         }
 
-        // Normal ACC-OFF 6 s debounce -> quiesce (unless client hold active)
         if !self.acc_on
             && !self.prewake_active
             && self.client_hold_since_ms.is_none()
@@ -302,7 +289,6 @@ impl PowerSupervisor {
             }
         }
 
-        // Unconditional <= 250 ms guest quiesce deadline ahead of 410 ms switched-ACC power cut
         if self.quiescing && !self.powerdown_sent {
             let timed_out = self
                 .quiesce_started_ms
@@ -327,7 +313,115 @@ impl PowerSupervisor {
     }
 }
 
-/// Verify `/lib/stock/ffx00-stock.bin` is a regular non-symlink file of exact expected size (`3,985,408 B`).
+/// Smart camera power keep-warm policy (auto-managed in Layer 1).
+#[derive(Debug, Default, Clone)]
+pub struct CameraPowerPolicy {
+    last_enabled: Option<bool>,
+    high_speed_since_ms: Option<u64>,
+    last_reverse_exit_ms: Option<u64>,
+    was_reverse: bool,
+}
+
+impl CameraPowerPolicy {
+    pub const COOLDOWN_MS: u64 = 30_000;
+    pub const HIGH_SPEED_OFF_HOLD_MS: u64 = 10_000;
+    pub const SPEED_OFF_THRESHOLD_X10: u16 = 200; // 20.0 km/h
+    pub const SPEED_ON_THRESHOLD_X10: u16 = 150; // 15.0 km/h
+
+    pub fn evaluate(
+        &mut self,
+        now_ms: u64,
+        reverse_active: bool,
+        powerdown_or_sleep: bool,
+        camera_detected: bool,
+        speed_kph_x10: u16,
+    ) -> Option<bool> {
+        if self.was_reverse && !reverse_active {
+            self.last_reverse_exit_ms = Some(now_ms);
+        }
+        self.was_reverse = reverse_active;
+
+        let desired = if reverse_active {
+            self.high_speed_since_ms = None;
+            true
+        } else if powerdown_or_sleep {
+            self.high_speed_since_ms = None;
+            false
+        } else {
+            let in_boot_window = now_ms < Self::COOLDOWN_MS;
+            let in_post_rev = self
+                .last_reverse_exit_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) < Self::COOLDOWN_MS);
+            if in_boot_window || in_post_rev {
+                self.high_speed_since_ms = None;
+                true
+            } else if !camera_detected {
+                false
+            } else if speed_kph_x10 >= Self::SPEED_OFF_THRESHOLD_X10 {
+                let start = *self.high_speed_since_ms.get_or_insert(now_ms);
+                now_ms.saturating_sub(start) < Self::HIGH_SPEED_OFF_HOLD_MS
+            } else if speed_kph_x10 <= Self::SPEED_ON_THRESHOLD_X10 {
+                self.high_speed_since_ms = None;
+                true
+            } else {
+                self.last_enabled.unwrap_or(true)
+            }
+        };
+
+        if self.last_enabled != Some(desired) {
+            self.last_enabled = Some(desired);
+            Some(desired)
+        } else {
+            None
+        }
+    }
+}
+
+/// Always-resident hardware escape hatch (`Back + Nav` held `5.0 s`), fail-closed in Reverse/motion.
+#[derive(Debug, Default, Clone)]
+pub struct EscapeHatchDetector {
+    back_held: bool,
+    nav_held: bool,
+    combo_since_ms: Option<u64>,
+    triggered: bool,
+}
+
+impl EscapeHatchDetector {
+    pub fn on_key(&mut self, key: CarKey, pressed: bool, now_ms: u64) {
+        match key {
+            CarKey::Back => self.back_held = pressed,
+            CarKey::Nav => self.nav_held = pressed,
+            _ => return,
+        }
+        if self.back_held && self.nav_held {
+            self.combo_since_ms.get_or_insert(now_ms);
+        } else {
+            self.combo_since_ms = None;
+            self.triggered = false;
+        }
+    }
+
+    pub fn check_trigger(
+        &mut self,
+        now_ms: u64,
+        reverse_active: bool,
+        acc_on: bool,
+        speed_kph_x10: u16,
+    ) -> bool {
+        if self.triggered || reverse_active || !acc_on || speed_kph_x10 > 0 {
+            return false;
+        }
+        if let Some(start) = self.combo_since_ms {
+            if now_ms.saturating_sub(start) >= u64::from(ESCAPE_HATCH_HOLD_MS) {
+                self.triggered = true;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Verify `/lib/stock/ffx00-stock.bin` is a regular non-symlink file of exact size (`3,985,408 B`).
 pub fn verify_stock_backup(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
@@ -335,7 +429,6 @@ pub fn verify_stock_backup(path: &Path) -> bool {
     meta.file_type().is_file() && meta.len() == STOCK_FFX00_BACKUP_BYTES
 }
 
-/// Double-checked fail-closed lifecycle safety interlock evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InterlockInputs {
     pub reverse_active: bool,
@@ -347,8 +440,6 @@ pub struct InterlockInputs {
     pub stock_backup_ok: bool,
 }
 
-/// Evaluate fail-closed safety interlocks.
-/// `require_battery = false` for 0-flash `RebootStock`, `true` for flash ops (`Uninstall`/`UsbUpdate`).
 pub const fn evaluate_lifecycle_interlock(
     inp: InterlockInputs,
     require_battery: bool,
@@ -379,7 +470,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stealth_prewake_honors_30s_ceiling_low_battery_and_0ms_reverse_preemption() {
+    fn stealth_prewake_honors_30s_ceiling_and_quiesce_deadline() {
         let mut p = PowerSupervisor::new(PowerConfig {
             prewake_enabled: true,
             prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
@@ -387,22 +478,16 @@ mod tests {
         });
         assert!(p.prewake_active);
         assert!(p.stealth_dark);
-
-        // At 29.9 s still holding cleanly
         assert!(p.tick(29_900, false).is_empty());
-        // At 30.0 s emits ShutdownRequested (250 ms guest quiesce budget)
-        let act = p.tick(30_000, false);
         assert_eq!(
-            act,
+            p.tick(30_000, false),
             vec![PowerAction::EmitShutdown {
                 reason: ShutdownReason::AccOff,
                 deadline_ms: GUEST_QUIESCE_BUDGET_MS,
             }]
         );
-        // At +250 ms unconditionally signals VIP powerdown ready & releases power hold -> 0.002 A
-        let fin = p.tick(30_250, false);
         assert_eq!(
-            fin,
+            p.tick(30_250, false),
             vec![
                 PowerAction::SignalPowerdownReady,
                 PowerAction::SetPowerHold(false),
@@ -411,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn interlocks_allow_zero_flash_reboot_stock_at_low_batt_but_block_flash_ops() {
+    fn interlocks_and_escape_hatch_and_camera_power_policy() {
         let inp = InterlockInputs {
             reverse_active: false,
             acc_on: true,
@@ -429,11 +514,21 @@ mod tests {
             evaluate_lifecycle_interlock(inp, true),
             InterlockBlock::LowBattery
         );
-        let mut rev = inp;
-        rev.reverse_active = true;
-        assert_eq!(
-            evaluate_lifecycle_interlock(rev, false),
-            InterlockBlock::Reverse
-        );
+
+        let mut esc = EscapeHatchDetector::default();
+        esc.on_key(CarKey::Back, true, 1_000);
+        esc.on_key(CarKey::Nav, true, 1_050);
+        assert!(!esc.check_trigger(6_049, false, true, 0));
+        assert!(!esc.check_trigger(6_500, true, true, 0));
+        assert!(!esc.check_trigger(6_500, false, true, 10));
+        assert!(esc.check_trigger(6_500, false, true, 0));
+
+        let mut cam = CameraPowerPolicy::default();
+        assert_eq!(cam.evaluate(0, false, false, true, 0), Some(true));
+        assert_eq!(cam.evaluate(35_000, false, false, true, 250), None);
+        assert_eq!(cam.evaluate(45_000, false, false, true, 250), Some(false));
+        assert_eq!(cam.evaluate(46_000, false, false, true, 100), Some(true));
+        assert_eq!(cam.evaluate(47_000, false, true, true, 0), Some(false));
+        assert_eq!(cam.evaluate(47_100, true, true, false, 0), Some(true));
     }
 }

@@ -9,6 +9,7 @@ members = [
     "sdk/crates/mzd-protocol",
     "sdk/crates/mzdctl",
     "sdk/templates/hello-cmu",
+    "mzdd/crates/mzdd-core",
     "mzdd/crates/mzd-hal-mazda-gen1",
     "mzdd/crates/mzdd",
     "mzdd/crates/mzdd-sim",

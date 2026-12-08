@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Crash-Proof FMVSS 111 DRM-Master Reverse Camera Failover (Pure `libc`, Zero Mesa/EGL/libdrm).
 //!
-//! Dormant at `0% CPU` whenever a healthy Guest UI holds DRM Master. If the Guest disconnects or
-//! misses its heartbeat while `flags.REVERSE_ACTIVE == 1`, `mzdd` spawns this failsafe loop in
-//! `< 5 ms`, discovers the connected LVDS KMS node dynamically across `/dev/dri/card0..=card7`
-//! (never hardcoding card zero), scans out live camera SHM (`/dev/shm/greenlight-camera.bgra`,
-//! RGB565 -> XRGB8888, or pure `#000000` black when unlocked — never synthetic imagery), and
-//! cleanly drops DRM Master the moment a recovered Guest sends `CmdClaimDrmMaster` or Reverse exits.
+//! Safety invariants:
+//! - Dormant at `0% CPU` whenever a healthy Guest holds DRM Master.
+//! - Uses `libc::mmap64(..., offset as libc::off64_t)` on 32-bit ARMv7 glibc so 64-bit DRM GEM
+//!   fake offsets (`>= 4 GiB`) NEVER truncate to `0` / `EINVAL`!
+//! - Validates dumb-buffer `pitch >= SCREEN_W * 4`, `pitch % 4 == 0`, and `size >= pitch * SCREEN_H`.
+//! - Opens `/dev/shm/greenlight-camera.bgra` with `O_NOFOLLOW` + regular-file verification, retries
+//!   both KMS and SHM open cleanly while active (tracking `(dev, ino)` to follow `mzd-cam` restarts),
+//!   checks `magic == "GLPR"`, `active != 0`, `pixfmt == 1`, and `sig_state != 1` (painting pure
+//!   `#000000` black whenever unlocked/inactive — never stale frames or synthetic imagery!).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -66,8 +69,9 @@ impl Drop for DrmFailoverController {
 
 #[cfg(target_os = "linux")]
 mod linux_kms {
-    use std::fs::{File, OpenOptions};
+    use std::fs::{self, File, OpenOptions};
     use std::io;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::{AsRawFd, RawFd};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -243,6 +247,33 @@ mod linux_kms {
         }
     }
 
+    /// 64-bit-offset-safe `mmap` for DRM GEM dumb-buffer fake offsets (avoids 32-bit `off_t`
+    /// truncation on `armv7-unknown-linux-gnueabihf`!).
+    unsafe fn mmap_drm_offset(fd: RawFd, size: usize, offset: u64) -> *mut libc::c_void {
+        #[cfg(target_env = "gnu")]
+        {
+            libc::mmap64(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                offset as libc::off64_t,
+            )
+        }
+        #[cfg(not(target_env = "gnu"))]
+        {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                offset as libc::off_t,
+            )
+        }
+    }
+
     struct DumbBuf {
         handle: u32,
         fb_id: u32,
@@ -361,6 +392,17 @@ mod linux_kms {
                 ..Default::default()
             };
             drm_ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut create).ok()?;
+            let pitch = create.pitch as usize;
+            let size = usize::try_from(create.size).ok()?;
+            let min_size = pitch.checked_mul(SCREEN_H)?;
+            if pitch < SCREEN_W * 4 || (pitch % 4) != 0 || size < min_size {
+                let mut d = DrmModeDestroyDumb {
+                    handle: create.handle,
+                };
+                let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+                return None;
+            }
+
             let mut fb = DrmModeFbCmd2 {
                 width: SCREEN_W as u32,
                 height: SCREEN_H as u32,
@@ -389,16 +431,7 @@ mod linux_kms {
                 let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
                 return None;
             }
-            let ptr = unsafe {
-                libc::mmap(
-                    ptr::null_mut(),
-                    create.size as usize,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    fd,
-                    map_req.offset as libc::off_t,
-                )
-            };
+            let ptr = unsafe { mmap_drm_offset(fd, size, map_req.offset) };
             if ptr == libc::MAP_FAILED {
                 let mut rm = fb.fb_id;
                 let _ = drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &mut rm);
@@ -411,8 +444,8 @@ mod linux_kms {
             Some(DumbBuf {
                 handle: create.handle,
                 fb_id: fb.fb_id,
-                pitch: create.pitch as usize,
-                size: create.size as usize,
+                pitch,
+                size,
                 map: ptr as *mut u32,
             })
         }
@@ -427,7 +460,7 @@ mod linux_kms {
             let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
         }
 
-        fn present(&mut self, cam_shm: Option<&[u8]>) {
+        fn present(&mut self, cam_shm: Option<&[u8]>) -> bool {
             let back = 1 - self.front;
             let buf = &self.bufs[back];
             let stride_px = buf.pitch / 4;
@@ -437,11 +470,13 @@ mod linux_kms {
             if let Some(shm) = cam_shm {
                 if shm.len() >= CAM_SHM_TOTAL_BYTES {
                     let magic = u32::from_le_bytes([shm[0], shm[1], shm[2], shm[3]]);
+                    let active = u32::from_le_bytes([shm[4], shm[5], shm[6], shm[7]]);
                     let sig_state = u32::from_le_bytes([shm[36], shm[37], shm[38], shm[39]]);
                     let active_slot =
                         (u32::from_le_bytes([shm[40], shm[41], shm[42], shm[43]]) & 1) as usize;
                     let pixfmt = u32::from_le_bytes([shm[44], shm[45], shm[46], shm[47]]);
                     if magic == CAM_SHM_MAGIC
+                        && active != 0
                         && pixfmt == CAM_PIXFMT_RGB565_PINGPONG
                         && sig_state != 1
                     {
@@ -477,8 +512,9 @@ mod linux_kms {
                 mode: self.mode,
                 ..Default::default()
             };
-            let _ = drm_ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_SETCRTC, &mut crtc);
+            let ok = drm_ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_SETCRTC, &mut crtc).is_ok();
             self.front = back;
+            ok
         }
     }
 
@@ -493,52 +529,99 @@ mod linux_kms {
         }
     }
 
-    pub fn run_failover_loop(stop: &AtomicBool) {
-        let Some(mut kms) = FailoverKms::open() else {
-            while !stop.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(25));
+    struct CamShmMap {
+        _file: File,
+        ptr: *const u8,
+        dev: u64,
+        ino: u64,
+    }
+
+    impl CamShmMap {
+        /// Open `/dev/shm/greenlight-camera.bgra` strictly with `O_NOFOLLOW` + regular-file check.
+        fn open() -> Option<Self> {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(CAM_SHM_PATH)
+                .ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.file_type().is_file() || (meta.len() as usize) < CAM_SHM_TOTAL_BYTES {
+                return None;
             }
-            return;
-        };
-
-        let cam_map = OpenOptions::new()
-            .read(true)
-            .open(CAM_SHM_PATH)
-            .ok()
-            .and_then(|f| {
-                let len = f.metadata().ok()?.len() as usize;
-                if len < CAM_SHM_TOTAL_BYTES {
-                    return None;
-                }
-                let p = unsafe {
-                    libc::mmap(
-                        ptr::null_mut(),
-                        CAM_SHM_TOTAL_BYTES,
-                        libc::PROT_READ,
-                        libc::MAP_SHARED,
-                        f.as_raw_fd(),
-                        0,
-                    )
-                };
-                if p == libc::MAP_FAILED {
-                    None
-                } else {
-                    Some((f, p as *const u8))
-                }
-            });
-
-        while !stop.load(Ordering::Acquire) {
-            let slice = cam_map
-                .as_ref()
-                .map(|(_, p)| unsafe { std::slice::from_raw_parts(*p, CAM_SHM_TOTAL_BYTES) });
-            kms.present(slice);
-            thread::sleep(Duration::from_millis(33));
+            let ptr = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    CAM_SHM_TOTAL_BYTES,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return None;
+            }
+            Some(Self {
+                _file: file,
+                ptr: ptr as *const u8,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
         }
 
-        if let Some((_f, p)) = cam_map {
+        fn matches_current_inode(&self) -> bool {
+            let Ok(meta) = fs::symlink_metadata(CAM_SHM_PATH) else {
+                return false;
+            };
+            meta.file_type().is_file()
+                && (meta.len() as usize) >= CAM_SHM_TOTAL_BYTES
+                && meta.dev() == self.dev
+                && meta.ino() == self.ino
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, CAM_SHM_TOTAL_BYTES) }
+        }
+    }
+
+    impl Drop for CamShmMap {
+        fn drop(&mut self) {
             unsafe {
-                let _ = libc::munmap(p as *mut libc::c_void, CAM_SHM_TOTAL_BYTES);
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, CAM_SHM_TOTAL_BYTES);
             }
+        }
+    }
+
+    pub fn run_failover_loop(stop: &AtomicBool) {
+        let mut kms: Option<FailoverKms> = None;
+        let mut cam_map: Option<CamShmMap> = None;
+        let mut tick: u32 = 0;
+
+        while !stop.load(Ordering::Acquire) {
+            if kms.is_none() {
+                kms = FailoverKms::open();
+                if kms.is_none() {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+            }
+
+            // Re-open or refresh camera SHM on late `mzd-cam` start or restart (inode change).
+            if cam_map.is_none()
+                || (tick % 15 == 0 && !cam_map.as_ref().unwrap().matches_current_inode())
+            {
+                cam_map = CamShmMap::open();
+            }
+            tick = tick.wrapping_add(1);
+
+            let slice = cam_map.as_ref().map(CamShmMap::as_slice);
+            if let Some(ref mut k) = kms {
+                if !k.present(slice) {
+                    // Lost DRM master transiently -> release & retry cleanly next tick.
+                    kms = None;
+                }
+            }
+            thread::sleep(Duration::from_millis(33));
         }
     }
 }

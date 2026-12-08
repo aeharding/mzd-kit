@@ -9,15 +9,15 @@
 //! Unlike real `mzdd`, `mzdd-sim` honors `0x0F00 CmdSimInject` (`SimInject`) and optional
 //! deterministic driving scripts (`--script commute|reverse-test`).
 
-use mzd_hal_mazda_gen1::engine::{EngineConfig, MzdCoreEngine};
-use mzd_hal_mazda_gen1::power::{PowerConfig, PREWAKE_DEFAULT_HOLD_MS};
-use mzd_hal_mazda_gen1::reverse::DualSourceReverse;
-use mzd_hal_mazda_gen1::server::MzdRuntimeServer;
-use mzd_hal_mazda_gen1::tuner::OemBusTxPolicy;
 use mzd_protocol::{
     runtime_dir, CameraSignalState, CapabilitySupport, GuestStorageBacking, HalCommand,
     IgnitionState, RadioBand, ReverseSource, SimInject, VehicleGear, VideoStandard, ENV_GUEST_DIR,
 };
+use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+use mzdd_core::power::{PowerConfig, PREWAKE_DEFAULT_HOLD_MS};
+use mzdd_core::reverse::DualSourceReverse;
+use mzdd_core::server::MzdRuntimeServer;
+use mzdd_core::tuner::OemBusTxPolicy;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -156,10 +156,10 @@ fn run_script_step(server: &mut MzdRuntimeServer, script: DrivingScript, step: &
 
     if let Some(inj) = inject {
         *step += 1;
-        let (_ack, out) = server
+        let (_ack, mut out) = server
             .engine
             .handle_command(HalCommand::SimInject(inj), now_ms);
-        server.dispatch_outputs(&out);
+        server.dispatch_outputs(&mut out);
     }
 }
 
@@ -243,13 +243,13 @@ fn main() {
             let _ = server.engine.on_wdi_kick(wdi_seq, now_ms);
             server.publish_shm();
         }
-        let tick = server.engine.tick(now_ms);
+        let mut tick = server.engine.tick(now_ms);
         if !tick.hal_events.is_empty()
             || !tick.input_events.is_empty()
             || tick.drm_failover_changed.is_some()
             || tick.sync_guest_storage
         {
-            server.dispatch_outputs(&tick);
+            server.dispatch_outputs(&mut tick);
         }
     }
 }
@@ -302,12 +302,12 @@ mod tests {
                 srv.wait_readable(10);
                 let _ = srv.poll_sockets();
                 let now = srv.monotonic_ms();
-                let t = srv.engine.tick(now);
+                let mut t = srv.engine.tick(now);
                 if !t.hal_events.is_empty()
                     || !t.input_events.is_empty()
                     || t.drm_failover_changed.is_some()
                 {
-                    srv.dispatch_outputs(&t);
+                    srv.dispatch_outputs(&mut t);
                 }
             }
         });

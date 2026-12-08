@@ -7,8 +7,8 @@
 //! - Multi-touch poll frame (11 bytes) & checksummed 4-slot decoder emitting zero-alloc
 //!   16-byte `mzd_protocol::MzdInputEvent` packets directly!
 
-use crate::backlight::LVDS_BRIGHTNESS_MAX;
 use mzd_protocol::{InputPhase, MzdInputEvent};
+use mzdd_core::backlight::LVDS_BRIGHTNESS_MAX;
 
 pub const LVDS_UART_DEV: &str = "/dev/ttymxc0";
 pub const LVDS_INT_GPIO: u32 = 164; // GPIO6_IO04 (DI_LVDS_INT)
@@ -107,7 +107,7 @@ pub fn decode_touch_frame(
 #[cfg(target_os = "linux")]
 pub mod linux {
     use super::*;
-    use crate::HalError;
+    use mzdd_core::HalError;
     use std::fs::{File, OpenOptions};
     use std::io::{Read, Write};
     use std::os::unix::io::AsRawFd;

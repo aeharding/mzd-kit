@@ -1,26 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unified `MzdCoreEngine` — 100% deterministic Mazda Gen-1 state machine shared 1:1 by
-//! `mzdd` (real ARMv7 CMU daemon) and `mzdd-sim` (macOS/Linux `mzd-vm` simulator).
-//!
-//! Guarantees zero behavioral divergence between simulator and silicon across:
-//! - 64-byte `/run/mzd/state.shm` (`MzdStateShm` / `MzdFlags`)
-//! - 16-byte `/run/mzd/input.sock` (`MzdInputEvent`)
-//! - Binary C-ABI + TLV `/run/mzd/hal.sock` (`HalHello`, `HalEvent`, `HalCommand`, `HalAck`)
-//! - Crash-proof FMVSS 111 DRM-master Reverse failover & `CmdClaimDrmMaster` handoff
-//! - Always-resident `Back + Nav` `5.0 s` escape hatch -> stock reboot
+//! Unified board-agnostic `MzdCoreEngine` shared 1:1 by `mzdd` (hardware) and `mzdd-sim` (simulator).
 
-use crate::audio::{AudioController, AudioHwTarget};
+use crate::audio::{AudioController, AudioHwTarget, CachedLastMode};
 use crate::backlight::BacklightController;
+use crate::bus::{HwBusCommand, HwBusEvent};
 use crate::power::{
-    evaluate_lifecycle_interlock, InterlockInputs, PowerAction, PowerConfig, PowerSupervisor,
-    VIP_ALIVE_MAX_AGE_MS,
+    evaluate_lifecycle_interlock, CameraPowerPolicy, EscapeHatchDetector, InterlockInputs,
+    PowerAction, PowerConfig, PowerSupervisor, VIP_ALIVE_MAX_AGE_MS,
 };
 use crate::reverse::{DualSourceReverse, VipReverseDebouncer};
 use crate::tuner::{OemBusTxPolicy, OemControls, TunerController};
-use crate::vip::{
-    CameraPowerPolicy, EscapeHatchDetector, VipDecodedEvent, VipLinkState, VipMessage,
-    MSG_CAM_PWR_EN, MSG_MAP_NORMAL_MODE, MSG_MAP_POWERDOWN_READY, MSG_POWER_HOLD,
-};
 use mzd_protocol::{
     AckStatus, BluetoothDevice, CameraSignalState, CarKey, GuestStorageBacking, GuestStorageInfo,
     HalAck, HalCommand, HalEvent, HalHello, InputKind, InputPhase, InterlockBlock, MzdFlags,
@@ -32,12 +21,12 @@ use std::sync::Arc;
 /// Guest heartbeat liveness timeout (`3 s`) used to trigger crash-proof DRM failover in Reverse.
 pub const GUEST_HEARTBEAT_TIMEOUT_MS: u64 = 3_000;
 
-/// Hardware side effects requested by [`MzdCoreEngine`] for `mzdd`'s Linux I/O workers.
+/// Side effects requested by [`MzdCoreEngine`] for the host server & Linux I/O workers.
 #[derive(Debug, Default)]
 pub struct EngineStepOutput {
     pub hal_events: Vec<HalEvent>,
     pub input_events: Vec<MzdInputEvent>,
-    pub vip_tx: Vec<VipMessage>,
+    pub bus_tx: Vec<HwBusCommand>,
     pub audio_hw: Option<AudioHwTarget>,
     pub desired_pwm: Option<u16>,
     pub sync_guest_storage: bool,
@@ -77,12 +66,11 @@ impl Default for EngineConfig {
     }
 }
 
-/// Complete Mazda Gen-1 platform engine shared 1:1 between `mzdd` and `mzdd-sim`.
+/// Complete deterministic Layer-1 engine shared 1:1 between `mzdd` and `mzdd-sim`.
 pub struct MzdCoreEngine {
     cfg: EngineConfig,
     pub dual_rev: Arc<DualSourceReverse>,
     pub vip_debouncer: VipReverseDebouncer,
-    pub vip_state: VipLinkState,
     pub backlight: BacklightController,
     pub audio: AudioController,
     pub tuner: TunerController,
@@ -91,7 +79,7 @@ pub struct MzdCoreEngine {
     pub cam_pwr: CameraPowerPolicy,
     pub escape_hatch: EscapeHatchDetector,
 
-    // Live vehicle & camera state
+    bus_last_rx_ms: Option<u64>,
     speed_kph_x10: u16,
     steering_deg_x10: i16,
     gear: VehicleGear,
@@ -103,7 +91,6 @@ pub struct MzdCoreEngine {
     hal_ready: bool,
     wdi_seq: u32,
 
-    // Bluetooth platform state (owned by Layer 1)
     bt_adapter_name: String,
     bt_discoverable: bool,
     bt_pairable: bool,
@@ -112,7 +99,6 @@ pub struct MzdCoreEngine {
     bt_fault: Option<String>,
     bt_ssp_active: Option<(String, String, u32)>,
 
-    // Guest liveness & crash-proof DRM-master Reverse failover
     guest_connected_count: usize,
     guest_last_heartbeat_ms: Option<u64>,
     drm_failover_active: bool,
@@ -135,7 +121,6 @@ impl MzdCoreEngine {
             cfg,
             dual_rev,
             vip_debouncer: VipReverseDebouncer::new(),
-            vip_state: VipLinkState::new(),
             backlight,
             audio,
             tuner: TunerController::default(),
@@ -143,6 +128,7 @@ impl MzdCoreEngine {
             power,
             cam_pwr: CameraPowerPolicy::default(),
             escape_hatch: EscapeHatchDetector::default(),
+            bus_last_rx_ms: None,
             speed_kph_x10: 0,
             steering_deg_x10: 0,
             gear: VehicleGear::Park,
@@ -187,6 +173,10 @@ impl MzdCoreEngine {
         self.backlight.hardware_pwm()
     }
 
+    pub fn guest_connected_count(&self) -> usize {
+        self.guest_connected_count
+    }
+
     pub fn on_guest_count_changed(&mut self, count: usize, now_ms: u64) -> EngineStepOutput {
         self.guest_connected_count = count;
         if count == 0 {
@@ -202,7 +192,6 @@ impl MzdCoreEngine {
         HalEvent::WatchdogHeartbeat { seq, uptime_ms }
     }
 
-    /// Build the `HalHello` capability frame emitted immediately on every `hal.sock` `accept()`.
     pub fn build_hello(&self) -> HalHello {
         HalHello {
             board_id: self.cfg.board_id.clone(),
@@ -224,7 +213,6 @@ impl MzdCoreEngine {
         }
     }
 
-    /// Build the authoritative connect snapshot burst so new Guests have complete truth before Frame 0.
     pub fn initial_events(&self, now_ms: u64) -> Vec<HalEvent> {
         vec![
             self.power.to_hal_event(),
@@ -246,7 +234,6 @@ impl MzdCoreEngine {
         ]
     }
 
-    /// Build the exact 64-byte `/run/mzd/state.shm` (`MZDS`) snapshot.
     pub fn snapshot(&self, now_ms: u64) -> StateSnapshot {
         let rev_gpio = self.dual_rev.is_gpio_reverse();
         let rev_vip = self.dual_rev.is_vip_reverse();
@@ -349,8 +336,10 @@ impl MzdCoreEngine {
     }
 
     fn interlock_inputs(&self, now_ms: u64) -> InterlockInputs {
-        let vip_alive =
-            self.cfg.allow_sim_inject || self.vip_state.is_vip_alive(now_ms, VIP_ALIVE_MAX_AGE_MS);
+        let vip_alive = self.cfg.allow_sim_inject
+            || self
+                .bus_last_rx_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) <= VIP_ALIVE_MAX_AGE_MS);
         let battery_safe = self.power.is_battery_fresh_and_safe(now_ms)
             || (self.cfg.allow_sim_inject
                 && self
@@ -390,9 +379,7 @@ impl MzdCoreEngine {
     fn apply_power_actions(&mut self, actions: Vec<PowerAction>, out: &mut EngineStepOutput) {
         for a in actions {
             match a {
-                PowerAction::SetPowerHold(h) => {
-                    out.vip_tx.push(VipMessage::ascii_bool(MSG_POWER_HOLD, h));
-                }
+                PowerAction::SetPowerHold(h) => out.bus_tx.push(HwBusCommand::PowerHold(h)),
                 PowerAction::EmitShutdown {
                     reason,
                     deadline_ms,
@@ -405,8 +392,7 @@ impl MzdCoreEngine {
                 }
                 PowerAction::SignalPowerdownReady => {
                     out.sync_guest_storage = true;
-                    out.vip_tx
-                        .push(VipMessage::new(MSG_MAP_POWERDOWN_READY, &[]));
+                    out.bus_tx.push(HwBusCommand::PowerdownReady);
                 }
                 PowerAction::SyncStealth {
                     stealth_dark,
@@ -444,7 +430,7 @@ impl MzdCoreEngine {
                 self.cam_signal == CameraSignalState::Locked,
                 self.speed_kph_x10,
             ) {
-                out.vip_tx.push(VipMessage::ascii_bool(MSG_CAM_PWR_EN, en));
+                out.bus_tx.push(HwBusCommand::CameraPower(en));
             }
             self.evaluate_drm_failover(now_ms, out);
         }
@@ -470,8 +456,6 @@ impl MzdCoreEngine {
         }
     }
 
-    /// Process a physical input event (LVDS touch or VIP rotary/key): applies wake-consumption,
-    /// volume knob routing, `Back + Nav` `5.0 s` escape hatch, and annotates `MzdInputEvent::flags`.
     pub fn process_input(
         &mut self,
         mut ev: MzdInputEvent,
@@ -494,15 +478,15 @@ impl MzdCoreEngine {
                     if pressed {
                         if key == CarKey::SwcMute {
                             let next_mute = !self.audio.is_muted_for_state();
-                            out.vip_tx.extend(self.audio.set_mute(next_mute));
+                            out.bus_tx.extend(self.audio.set_mute(next_mute));
                             out.audio_hw = Some(self.audio.hw_target());
                             out.hal_events.push(self.audio.to_hal_event(now_ms));
                         } else if key == CarKey::SwcVolUp {
-                            out.vip_tx.extend(self.audio.adjust_volume(1, now_ms));
+                            out.bus_tx.extend(self.audio.adjust_volume(1, now_ms));
                             out.audio_hw = Some(self.audio.hw_target());
                             out.hal_events.push(self.audio.to_hal_event(now_ms));
                         } else if key == CarKey::SwcVolDown {
-                            out.vip_tx.extend(self.audio.adjust_volume(-1, now_ms));
+                            out.bus_tx.extend(self.audio.adjust_volume(-1, now_ms));
                             out.audio_hw = Some(self.audio.hw_target());
                             out.hal_events.push(self.audio.to_hal_event(now_ms));
                         } else if self.backlight.on_user_input("key", now_ms) {
@@ -516,7 +500,7 @@ impl MzdCoreEngine {
             }
             Ok(InputKind::Rotary) => {
                 if ev.code == RotaryId::Volume as u8 {
-                    out.vip_tx
+                    out.bus_tx
                         .extend(self.audio.adjust_volume(i32::from(ev.x), now_ms));
                     out.audio_hw = Some(self.audio.hw_target());
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
@@ -543,52 +527,51 @@ impl MzdCoreEngine {
         out.input_events.push(ev);
     }
 
-    /// Process a decoded Renesas VIP SPI message.
-    pub fn on_vip_message(&mut self, msg: VipMessage, now_ms: u64) -> EngineStepOutput {
+    /// Process normalized hardware bus events emitted by a board HAL adapter.
+    pub fn on_bus_events(&mut self, events: &[HwBusEvent], now_ms: u64) -> EngineStepOutput {
+        self.bus_last_rx_ms = Some(now_ms);
         let mut out = EngineStepOutput::default();
-        let decoded = self.vip_state.handle_rx(msg, now_ms);
-        for ev in decoded {
+        for ev in events {
             match ev {
-                VipDecodedEvent::Hello => {
+                HwBusEvent::BusHello => {
                     self.set_hal_ready(true);
-                    self.vip_state.enqueue_startup_handshake();
                 }
-                VipDecodedEvent::VbsReady => {
+                HwBusEvent::VbsReady => {
                     self.audio.tau_gate.on_vbs_ready(now_ms);
                 }
-                VipDecodedEvent::HeartbeatRequest => {}
-                VipDecodedEvent::Input(inp) => {
-                    self.process_input(inp, now_ms, &mut out);
+                HwBusEvent::HeartbeatRequest => {}
+                HwBusEvent::Input(inp) => {
+                    self.process_input(*inp, now_ms, &mut out);
                 }
-                VipDecodedEvent::ReverseRaw(raw) => {
-                    if let Some(latched) = self.vip_debouncer.update(raw, now_ms) {
+                HwBusEvent::ReverseRaw(raw) => {
+                    if let Some(latched) = self.vip_debouncer.update(*raw, now_ms) {
                         self.dual_rev.set_vip(latched);
                         self.sync_reverse_change(now_ms, &mut out);
                     }
                 }
-                VipDecodedEvent::AccChanged(on) => {
-                    let acts = self.power.on_acc_changed(on, now_ms);
+                HwBusEvent::AccChanged(on) => {
+                    let acts = self.power.on_acc_changed(*on, now_ms);
                     self.apply_power_actions(acts, &mut out);
                     out.hal_events.push(self.power.to_hal_event());
                     out.hal_events.push(self.lifecycle_event(now_ms));
                 }
-                VipDecodedEvent::IgnitionChanged(ign) => {
-                    let acts = self.power.on_ignition(ign, now_ms);
+                HwBusEvent::IgnitionChanged(ign) => {
+                    let acts = self.power.on_ignition(*ign, now_ms);
                     self.apply_power_actions(acts, &mut out);
                     out.hal_events.push(self.power.to_hal_event());
                 }
-                VipDecodedEvent::SafeShutdown => {
+                HwBusEvent::SafeShutdown => {
                     let acts = self.power.on_safe_shutdown(now_ms);
                     self.apply_power_actions(acts, &mut out);
                     out.hal_events.push(self.power.to_hal_event());
                 }
-                VipDecodedEvent::Illumination {
+                HwBusEvent::Illumination {
                     night_mode,
                     dimmer_level,
                 } => {
                     if self
                         .backlight
-                        .on_can_illumination(night_mode, dimmer_level, now_ms)
+                        .on_can_illumination(*night_mode, *dimmer_level, now_ms)
                     {
                         out.desired_pwm = Some(self.backlight.hardware_pwm());
                         out.hal_events
@@ -596,54 +579,65 @@ impl MzdCoreEngine {
                         out.hal_events.push(self.vehicle_event());
                     }
                 }
-                VipDecodedEvent::WheelSpeed {
+                HwBusEvent::WheelSpeed {
                     speed_kph_x10,
                     gear,
                 } => {
-                    self.speed_kph_x10 = speed_kph_x10;
-                    if gear != VehicleGear::Unknown {
-                        self.gear = gear;
+                    self.speed_kph_x10 = *speed_kph_x10;
+                    if *gear != VehicleGear::Unknown {
+                        self.gear = *gear;
                     }
                     out.hal_events.push(self.vehicle_event());
                 }
-                VipDecodedEvent::BatteryMv(mv) => {
-                    if self.power.on_battery_mv(mv, now_ms).is_some() {
+                HwBusEvent::BatteryMv(mv) => {
+                    if self.power.on_battery_mv(*mv, now_ms).is_some() {
                         out.hal_events.push(self.power.to_hal_event());
                         out.hal_events.push(self.lifecycle_event(now_ms));
                     }
                 }
-                VipDecodedEvent::DoorUnlockWake => {
+                HwBusEvent::DoorUnlockWake => {
                     let acts = self.power.on_door_unlock(now_ms);
                     self.apply_power_actions(acts, &mut out);
                     out.hal_events.push(HalEvent::DoorUnlockWake);
                     out.hal_events.push(self.power.to_hal_event());
                 }
-                VipDecodedEvent::AmpStatus2(st) => {
-                    self.audio.on_amp_status_2(st, now_ms);
+                HwBusEvent::AmpVolumeStatus {
+                    stream,
+                    volume,
+                    sw_mute,
+                } => {
+                    self.audio
+                        .on_amp_volume_status(*stream, *volume, *sw_mute, now_ms);
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
                 }
-                VipDecodedEvent::AmpStatus1(st) => {
-                    if let Some(bose) = st.bose_amp {
-                        self.audio.set_bose_amp(bose);
-                        out.hal_events.push(self.audio.to_hal_event(now_ms));
-                    }
-                }
-                VipDecodedEvent::EntertainmentMute(muted) => {
-                    let _ = self.audio.set_mute(muted);
+                HwBusEvent::AmpTrim { bose_amp } => {
+                    self.audio.set_bose_amp(*bose_amp);
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
                 }
-                VipDecodedEvent::LastMode(lm) => {
-                    self.audio.tau_gate.on_last_mode(lm);
+                HwBusEvent::EntertainmentMute(muted) => {
+                    let _ = self.audio.set_mute(*muted);
+                    out.hal_events.push(self.audio.to_hal_event(now_ms));
+                }
+                HwBusEvent::LastMode {
+                    ent_muted,
+                    active_src,
+                    prev_src,
+                    broadcast_src,
+                    current_src,
+                } => {
+                    self.audio.tau_gate.on_last_mode(CachedLastMode {
+                        ent_muted: *ent_muted,
+                        active_src: *active_src,
+                        prev_src: *prev_src,
+                        broadcast_src: *broadcast_src,
+                        current_src: *current_src,
+                    });
                 }
             }
-        }
-        while let Some(m) = self.vip_state.next_tx_frame() {
-            out.vip_tx.push(m);
         }
         out
     }
 
-    /// Notify engine of a `GPIO43` Reverse edge (from `mzd-rev-gpio`).
     pub fn on_gpio43_edge(&mut self, engaged: bool, now_ms: u64) -> EngineStepOutput {
         let mut out = EngineStepOutput::default();
         self.dual_rev.set_gpio(engaged);
@@ -651,7 +645,6 @@ impl MzdCoreEngine {
         out
     }
 
-    /// Apply RDS key/value pairs decoded from UART5 RS-485 `jciTds`.
     pub fn on_rds_pairs(&mut self, pairs: &[(String, String)]) -> Option<HalEvent> {
         let mut changed = false;
         for (k, v) in pairs {
@@ -674,9 +667,6 @@ impl MzdCoreEngine {
         changed.then(|| self.tuner.to_hal_event())
     }
 
-    /// Periodic deterministic tick: backlight smooth ramps, VIP Reverse debounce, pre-wake & power
-    /// ceilings, Bose TAU route fallback, `0x004b` camera keep-warm, `Back+Nav` 5 s escape hatch,
-    /// and DRM failover watchdog.
     pub fn tick(&mut self, now_ms: u64) -> EngineStepOutput {
         let mut out = EngineStepOutput::default();
 
@@ -699,8 +689,8 @@ impl MzdCoreEngine {
         }
 
         let audio_allowed = !self.power.stealth_dark && self.power.acc_on;
-        let tau_frames = self.audio.tau_gate.poll_route(now_ms, audio_allowed);
-        out.vip_tx.extend(tau_frames);
+        out.bus_tx
+            .extend(self.audio.tau_gate.poll_route(now_ms, audio_allowed));
 
         if let Some(en) = self.cam_pwr.evaluate(
             now_ms,
@@ -709,7 +699,7 @@ impl MzdCoreEngine {
             self.cam_signal == CameraSignalState::Locked,
             self.speed_kph_x10,
         ) {
-            out.vip_tx.push(VipMessage::ascii_bool(MSG_CAM_PWR_EN, en));
+            out.bus_tx.push(HwBusCommand::CameraPower(en));
         }
 
         if self
@@ -726,33 +716,32 @@ impl MzdCoreEngine {
         out
     }
 
-    /// Handle a single binary `HalCommand` received on `/run/mzd/hal.sock`.
     pub fn handle_command(&mut self, cmd: HalCommand, now_ms: u64) -> (HalAck, EngineStepOutput) {
         let mut out = EngineStepOutput::default();
         let rev = self.dual_rev.is_effective_reverse();
 
         let ack = match cmd {
             HalCommand::SetVolume { level, stream } => {
-                out.vip_tx
+                out.bus_tx
                     .extend(self.audio.set_volume(level, stream, now_ms));
                 out.audio_hw = Some(self.audio.hw_target());
                 out.hal_events.push(self.audio.to_hal_event(now_ms));
                 ok_ack("volume updated", true)
             }
             HalCommand::AdjustVolume { delta } => {
-                out.vip_tx.extend(self.audio.adjust_volume(delta, now_ms));
+                out.bus_tx.extend(self.audio.adjust_volume(delta, now_ms));
                 out.audio_hw = Some(self.audio.hw_target());
                 out.hal_events.push(self.audio.to_hal_event(now_ms));
                 ok_ack("volume adjusted", true)
             }
             HalCommand::SetMute { muted } => {
-                out.vip_tx.extend(self.audio.set_mute(muted));
+                out.bus_tx.extend(self.audio.set_mute(muted));
                 out.audio_hw = Some(self.audio.hw_target());
                 out.hal_events.push(self.audio.to_hal_event(now_ms));
                 ok_ack("mute updated", false)
             }
             HalCommand::SetAudioFocus { stream, active } => {
-                out.vip_tx
+                out.bus_tx
                     .extend(self.audio.set_focus(stream, active, now_ms));
                 out.audio_hw = Some(self.audio.hw_target());
                 out.hal_events.push(self.audio.to_hal_event(now_ms));
@@ -763,9 +752,9 @@ impl MzdCoreEngine {
                 ok_ack("volume hud hold updated", false)
             }
             HalCommand::SetEq { param, value } => match self.audio.set_eq(param, value, rev) {
-                Ok(vip) => {
-                    if let Some(m) = vip {
-                        out.vip_tx.push(m);
+                Ok(cmd_tx) => {
+                    if let Some(m) = cmd_tx {
+                        out.bus_tx.push(m);
                     }
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
                     ok_ack("eq updated", true)
@@ -831,9 +820,9 @@ impl MzdCoreEngine {
                 ok_ack("drm master yielded to guest", false)
             }
             HalCommand::TuneRadio { band, freq_khz } => match self.tuner.tune(band, freq_khz) {
-                Ok(vip) => {
-                    if let Some(m) = vip {
-                        out.vip_tx.push(m);
+                Ok(cmd_tx) => {
+                    if let Some(m) = cmd_tx {
+                        out.bus_tx.push(m);
                     }
                     out.hal_events.push(self.tuner.to_hal_event());
                     ok_ack("tuned", true)
@@ -842,7 +831,7 @@ impl MzdCoreEngine {
             },
             HalCommand::SeekRadio { up } => {
                 if let Some(m) = self.tuner.seek(up) {
-                    out.vip_tx.push(m);
+                    out.bus_tx.push(m);
                 }
                 out.hal_events.push(self.tuner.to_hal_event());
                 ok_ack("seek issued", false)
@@ -947,7 +936,7 @@ impl MzdCoreEngine {
             HalCommand::GuestReady => {
                 self.boot_phase = 2;
                 self.guest_last_heartbeat_ms = Some(now_ms);
-                out.vip_tx.push(VipMessage::new(MSG_MAP_NORMAL_MODE, &[]));
+                out.bus_tx.push(HwBusCommand::NormalMode);
                 ok_ack("normal mode signaled", false)
             }
             HalCommand::PowerdownReady => {
@@ -1168,7 +1157,6 @@ mod tests {
         };
         let mut eng = MzdCoreEngine::new(cfg, rev);
 
-        // Guest connected & healthy -> Reverse does NOT trigger failover
         eng.on_guest_count_changed(1, 100);
         let _ = eng.handle_command(HalCommand::GuestHeartbeat { seq: 1 }, 100);
         let _ = eng.handle_command(
@@ -1181,12 +1169,10 @@ mod tests {
         assert!(eng.snapshot(200).is_reverse());
         assert!(!eng.snapshot(200).is_drm_failover());
 
-        // Guest crashes (count -> 0) while Reverse active -> failover activates immediately!
         let out = eng.on_guest_count_changed(0, 250);
         assert_eq!(out.drm_failover_changed, Some(true));
         assert!(eng.snapshot(250).is_drm_failover());
 
-        // Restarted Guest reconnects and sends ClaimDrmMaster -> failover cleanly releases!
         eng.on_guest_count_changed(1, 400);
         let (ack, claim_out) = eng.handle_command(HalCommand::ClaimDrmMaster, 405);
         assert_eq!(ack.status, AckStatus::Ok);
