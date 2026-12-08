@@ -7,6 +7,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{align_of, offset_of, size_of};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::ptr;
@@ -257,9 +258,12 @@ impl StateShmReader {
         Self::open(&crate::default_state_shm_path())
     }
 
-    /// Open a specific `state.shm` path read-only and map the 64-byte seqlock page.
+    /// Open a specific `state.shm` path read-only (`O_NOFOLLOW`) and map the 64-byte seqlock page.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).open(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
         let len = file.metadata()?.len();
         if len < usize::from(MZD_STATE_SIZE) as u64 {
             return Err(io::Error::new(
@@ -339,7 +343,12 @@ pub struct StateShmWriter {
 unsafe impl Send for StateShmWriter {}
 
 impl StateShmWriter {
-    /// Create or truncate `path` to 64 bytes, initialize the `MZDS` header, and map RW.
+    /// Create or reuse `path` (64 bytes, `O_NOFOLLOW`, `0640`, never `O_TRUNC`), initialize the
+    /// `MZDS` header, and map RW.
+    ///
+    /// Reusing an existing file without `O_TRUNC` prevents `SIGBUS` in live `mmap`ed Guests when
+    /// `mzdd` restarts, and advances `seq` past the previous writer's counter so readers observe
+    /// updates seamlessly.
     pub fn create(path: &Path, initial: &StateSnapshot) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -350,9 +359,16 @@ impl StateShmWriter {
             .read(true)
             .write(true)
             .create(true)
-            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o640)
             .open(path)?;
-        file.set_len(u64::from(MZD_STATE_SIZE))?;
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o640) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let existing_len = file.metadata()?.len();
+        if existing_len < u64::from(MZD_STATE_SIZE) {
+            file.set_len(u64::from(MZD_STATE_SIZE))?;
+        }
         let mapped = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -366,9 +382,16 @@ impl StateShmWriter {
         if mapped == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
+        let seed_seq = if existing_len >= u64::from(MZD_STATE_SIZE) {
+            let words: &[AtomicU32; 16] = unsafe { &*(mapped as *const [AtomicU32; 16]) };
+            let existing_seq = words[2].load(Ordering::Acquire);
+            (existing_seq & !1).wrapping_add(2)
+        } else {
+            0
+        };
         let mut writer = Self {
             ptr: mapped as *const AtomicU32,
-            seq: 0,
+            seq: seed_seq,
             _file: file,
         };
         writer.publish(initial);
@@ -498,6 +521,67 @@ mod tests {
         done.store(true, Ordering::Relaxed);
         let total_reads = reader_thread.join().unwrap();
         assert!(total_reads > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_restart_is_sigbus_free_preserves_monotonic_seq_sets_0640_and_rejects_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("mzd-shm-restart-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.shm");
+
+        let init1 = StateSnapshot {
+            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY,
+            mono_ms: 100,
+            volume: 15,
+            max_volume: 63,
+            ..Default::default()
+        };
+        let writer1 = StateShmWriter::create(&path, &init1).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "state.shm must have explicit 0640 permissions");
+
+        // Keep live reader mapped across writer drop + recreate (simulated mzdd restart).
+        let reader = StateShmReader::open(&path).unwrap();
+        let snap1 = reader.try_read().expect("initial read");
+        assert_eq!(snap1.mono_ms, 100);
+        assert_eq!(snap1.volume, 15);
+        drop(writer1);
+
+        let init2 = StateSnapshot {
+            flags: MzdFlags::ACC_ON | MzdFlags::REVERSE_ACTIVE | MzdFlags::HAL_READY,
+            mono_ms: 250,
+            volume: 42,
+            max_volume: 63,
+            ..Default::default()
+        };
+        let _writer2 = StateShmWriter::create(&path, &init2).unwrap();
+        let snap2 = reader.try_read().expect("live read after writer restart");
+        assert_eq!(snap2.mono_ms, 250);
+        assert_eq!(snap2.volume, 42);
+        assert!(snap2.is_reverse());
+        assert!(
+            snap2.seq > snap1.seq,
+            "seq must advance past pre-restart value ({} > {})",
+            snap2.seq,
+            snap1.seq
+        );
+
+        // Symlink rejection (O_NOFOLLOW) on both open and create.
+        let link_path = dir.join("state-link.shm");
+        symlink(&path, &link_path).unwrap();
+        assert!(
+            StateShmReader::open(&link_path).is_err(),
+            "StateShmReader::open must reject symlinks"
+        );
+        assert!(
+            StateShmWriter::create(&link_path, &init2).is_err(),
+            "StateShmWriter::create must reject symlinks"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

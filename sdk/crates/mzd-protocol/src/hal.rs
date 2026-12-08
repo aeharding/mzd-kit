@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::mem::{offset_of, size_of};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -2546,6 +2547,7 @@ fn send_raw_frame(fd: RawFd, raw: &[u8]) -> Result<(), ProtocolError> {
     #[cfg(not(target_os = "linux"))]
     {
         let mut off = 0;
+        let mut partial_deadline: Option<std::time::Instant> = None;
         while off < raw.len() {
             let n = unsafe {
                 libc::send(
@@ -2559,6 +2561,37 @@ fn send_raw_frame(fd: RawFd, raw: &[u8]) -> Result<(), ProtocolError> {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock && off > 0 {
+                    // Never leave a half-written frame on SOCK_STREAM: wait briefly for POLLOUT
+                    // or fail closed with WriteZero so the caller tears down the desynced socket.
+                    let deadline = *partial_deadline.get_or_insert_with(|| {
+                        std::time::Instant::now() + std::time::Duration::from_millis(50)
+                    });
+                    let remaining_ms = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as libc::c_int;
+                    if remaining_ms <= 0 {
+                        return Err(ProtocolError::Io(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "partial frame write timed out on hal.sock",
+                        )));
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let prc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+                    if prc > 0
+                        && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) == 0
+                    {
+                        continue;
+                    }
+                    return Err(ProtocolError::Io(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "partial frame write aborted on hal.sock",
+                    )));
                 }
                 return Err(ProtocolError::Io(err));
             }
@@ -2827,6 +2860,11 @@ impl HalServer {
         if rc != 0 {
             let err = io::Error::last_os_error();
             unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)) {
+            unsafe { libc::close(fd) };
+            let _ = std::fs::remove_file(path);
             return Err(err);
         }
         if unsafe { libc::listen(fd, 8) } != 0 {

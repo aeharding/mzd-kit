@@ -6,6 +6,7 @@
 
 use std::io;
 use std::mem::{offset_of, size_of};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -305,6 +306,11 @@ impl InputServer {
             unsafe { libc::close(fd) };
             return Err(err);
         }
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)) {
+            unsafe { libc::close(fd) };
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
         if unsafe { libc::listen(fd, 8) } != 0 {
             let err = io::Error::last_os_error();
             unsafe { libc::close(fd) };
@@ -417,7 +423,9 @@ impl Drop for InputServer {
 /// Zero-allocation non-blocking Guest reader for `/run/mzd/input.sock`.
 pub struct InputClient {
     fd: RawFd,
+    #[cfg(not(target_os = "linux"))]
     partial: [u8; 16],
+    #[cfg(not(target_os = "linux"))]
     partial_len: usize,
 }
 
@@ -445,7 +453,9 @@ impl InputClient {
         }
         Ok(Self {
             fd,
+            #[cfg(not(target_os = "linux"))]
             partial: [0u8; 16],
+            #[cfg(not(target_os = "linux"))]
             partial_len: 0,
         })
     }
@@ -456,6 +466,49 @@ impl InputClient {
 
     /// Non-blocking read of one 16-byte [`MzdInputEvent`].
     /// Returns `Ok(None)` when no event is queued, or `Err(UnexpectedEof)` on server disconnect.
+    /// On Linux `SOCK_SEQPACKET`, fails closed with `InvalidData` on any packet != 16 bytes.
+    #[cfg(target_os = "linux")]
+    pub fn try_recv(&mut self) -> io::Result<Option<MzdInputEvent>> {
+        let mut buf = [0u8; MzdInputEvent::WIRE_LEN];
+        let n = unsafe {
+            libc::recv(
+                self.fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                libc::MSG_DONTWAIT | libc::MSG_TRUNC,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "input.sock peer closed",
+            ));
+        }
+        if n as usize != MzdInputEvent::WIRE_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "input.sock packet length mismatch: got {n}, expected {}",
+                    MzdInputEvent::WIRE_LEN
+                ),
+            ));
+        }
+        Ok(Some(MzdInputEvent::from_le_bytes(&buf)))
+    }
+
+    /// Non-blocking read of one 16-byte [`MzdInputEvent`].
+    /// Returns `Ok(None)` when no event is queued, or `Err(UnexpectedEof)` on server disconnect.
+    #[cfg(not(target_os = "linux"))]
     pub fn try_recv(&mut self) -> io::Result<Option<MzdInputEvent>> {
         let need = MzdInputEvent::WIRE_LEN - self.partial_len;
         let n = unsafe {
