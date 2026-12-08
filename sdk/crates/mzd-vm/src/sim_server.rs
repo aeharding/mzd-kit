@@ -141,10 +141,15 @@ impl SimState {
             has_backup_camera: true,
             has_carplay: true,
             has_tuner: true,
+            has_hud: false,
             hud_support: CapabilitySupport::OptInExperimental,
             hud_live_tx_enabled: false,
             bose_amp: bose,
             max_volume: self.snap.max_volume,
+            region: mzd_protocol::VehicleRegion::NorthAmerica,
+            boot1_bytes: 0,
+            verified_eq_mask: 0x1F,
+            verified_bcm_mask: 0,
             audio_eq: vec![
                 AudioEqDescriptor {
                     param: AudioEqParam::Bass,
@@ -536,11 +541,17 @@ fn handle_command(
             ok_ack()
         }
         HalCommand::SetScreenOffTimeout { .. }
+        | HalCommand::SetNightTrimStep { .. }
         | HalCommand::ClaimDrmMaster
+        | HalCommand::DrmYielded
+        | HalCommand::ReversePresented
+        | HalCommand::SetRadioCoex { .. }
         | HalCommand::SyncGuestStorage
+        | HalCommand::DumpFlightRecorder
         | HalCommand::CameraTestPattern { .. } => ok_ack(),
-        HalCommand::GuestReady => {
+        HalCommand::GuestReady { .. } => {
             st.snap.boot_phase = 2;
+            set_flag(&mut st.snap.flags, MzdFlags::GUEST_READY, true);
             dirty = true;
             ok_ack()
         }

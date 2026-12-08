@@ -11,11 +11,9 @@
 use mzd_protocol::{
     endpoint_path, runtime_dir, AckStatus, AudioStream, CarKey, HalClient, HalCommand, HalEvent,
     HalFrame, InputClient, InputKind, InputPhase, MzdInputEvent, ProtocolError, RotaryId,
-    StateShmReader, HAL_SOCK_FILE, HEALTHY_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
+    StateShmReader, HAL_SOCK_FILE, INPUT_FLAG_L1_CONSUMED, INPUT_SOCK_FILE, STATE_SHM_FILE,
 };
-use std::fs::OpenOptions;
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,19 +35,6 @@ fn install_signals() {
         let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
         let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
     }
-}
-
-/// Touch `$MZD_RUN_DIR/healthy` so Layer 1 settles the A/B boot slot and hands off early `DO_WDI`.
-fn touch_healthy(run_dir: &Path) -> io::Result<()> {
-    let path = endpoint_path(run_dir, HEALTHY_FILE);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
-    f.write_all(b"ready\n")?;
-    f.sync_all()
 }
 
 /// Send a HAL command (`want_ack = true`) and wait for the matching `Ack` within `timeout`,
@@ -113,15 +98,19 @@ fn handle_input(
     match InputKind::try_from(ev.kind) {
         Ok(InputKind::Rotary) => match RotaryId::try_from(ev.code) {
             Ok(RotaryId::Volume) => {
-                let id = *next_id;
-                *next_id = next_id.wrapping_add(1).max(1);
-                let _ = hal.send_cmd(
-                    id,
-                    false,
-                    HalCommand::AdjustVolume {
-                        delta: i32::from(ev.x),
-                    },
-                );
+                // Fork A/C v1 invariant: skip volume adjustment if Layer 1 (`mzdd`) already
+                // applied this hardware detent (`INPUT_FLAG_L1_CONSUMED`) to avoid double-stepping!
+                if (ev.flags & INPUT_FLAG_L1_CONSUMED) == 0 {
+                    let id = *next_id;
+                    *next_id = next_id.wrapping_add(1).max(1);
+                    let _ = hal.send_cmd(
+                        id,
+                        false,
+                        HalCommand::AdjustVolume {
+                            delta: i32::from(ev.x),
+                        },
+                    );
+                }
                 println!("[hello-cmu] volume dial delta={:+}", ev.x);
             }
             Ok(RotaryId::Commander) => {
@@ -185,7 +174,8 @@ fn run_guest(run_dir: &Path, max_input_events: Option<usize>) -> Result<(), Stri
     hal.set_nonblocking(true)
         .map_err(|e| format!("hal nonblocking failed: {e}"))?;
 
-    // 3. Configure initial brightness/volume, announce GuestReady, and touch /run/mzd/healthy.
+    // 3. Configure initial brightness/volume and announce GuestReady (`caps = 0`, fail-safe default;
+    //    `mzdd` atomically writes `/run/mzd/healthy` and keeps `/run/mzd` read-only to Guests).
     let mut next_id: u32 = 1;
     let ack_timeout = Duration::from_secs(2);
     let _ = send_cmd_checked(
@@ -205,16 +195,16 @@ fn run_guest(run_dir: &Path, max_input_events: Option<usize>) -> Result<(), Stri
         },
         ack_timeout,
     )?;
-    let ready_status =
-        send_cmd_checked(&mut hal, &mut next_id, HalCommand::GuestReady, ack_timeout)?;
+    let ready_status = send_cmd_checked(
+        &mut hal,
+        &mut next_id,
+        HalCommand::GuestReady { caps: 0 },
+        ack_timeout,
+    )?;
     if ready_status != AckStatus::Ok {
         return Err(format!("CmdGuestReady rejected: {ready_status:?}"));
     }
-    touch_healthy(run_dir).map_err(|e| format!("failed to write healthy sentinel: {e}"))?;
-    println!(
-        "[hello-cmu] ready (touched {})",
-        endpoint_path(run_dir, HEALTHY_FILE).display()
-    );
+    println!("[hello-cmu] ready (CmdGuestReady acked; mzdd manages healthy)");
 
     // 4. Zero-spin event loop polling input.sock + hal.sock while checking state.shm (< 50 ns).
     let mut handled_inputs: usize = 0;
@@ -259,6 +249,17 @@ fn run_guest(run_dir: &Path, max_input_events: Option<usize>) -> Result<(), Stri
                     let id = next_id;
                     let _ = hal.send_cmd(id, true, HalCommand::PowerdownReady);
                     return Ok(());
+                }
+                Ok(Some(HalFrame::Event(HalEvent::YieldDrmMaster {
+                    reason,
+                    deadline_ms,
+                }))) => {
+                    println!(
+                        "[hello-cmu] DRM yield requested ({reason:?}, budget={deadline_ms} ms)"
+                    );
+                    let id = next_id;
+                    next_id = next_id.wrapping_add(1).max(1);
+                    let _ = hal.send_cmd(id, false, HalCommand::DrmYielded);
                 }
                 Ok(Some(HalFrame::Event(ev))) => {
                     println!("[hello-cmu] hal event: {ev:?}");
@@ -456,7 +457,6 @@ mod tests {
         run_guest(&dir, None).expect("rust starter must exit cleanly on ShutdownRequested");
         let cmds = srv_handle.join().unwrap();
 
-        assert!(endpoint_path(&dir, HEALTHY_FILE).is_file());
         assert_eq!(cmds[0], HalCommand::SetBrightness { percent: 60 });
         assert_eq!(
             cmds[1],
@@ -465,7 +465,7 @@ mod tests {
                 stream: Some(AudioStream::Media),
             }
         );
-        assert_eq!(cmds[2], HalCommand::GuestReady);
+        assert_eq!(cmds[2], HalCommand::GuestReady { caps: 0 });
         assert_eq!(cmds[3], HalCommand::AdjustVolume { delta: 2 });
         assert_eq!(cmds[4], HalCommand::PowerdownReady);
 
@@ -598,7 +598,6 @@ mod tests {
         );
         assert!(stdout.contains("reverse=1"), "stdout:\n{stdout}");
         assert!(stdout.contains("commander"), "stdout:\n{stdout}");
-        assert!(endpoint_path(&dir, HEALTHY_FILE).is_file());
         assert_eq!(cmds[0], HalCommand::SetBrightness { percent: 70 });
         assert_eq!(
             cmds[1],
@@ -607,7 +606,7 @@ mod tests {
                 stream: Some(AudioStream::Media),
             }
         );
-        assert_eq!(cmds[2], HalCommand::GuestReady);
+        assert_eq!(cmds[2], HalCommand::GuestReady { caps: 0 });
         assert_eq!(cmds[3], HalCommand::AdjustVolume { delta: -1 });
         assert_eq!(cmds[4], HalCommand::PowerdownReady);
 

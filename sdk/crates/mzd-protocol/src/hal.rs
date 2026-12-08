@@ -29,6 +29,11 @@ pub const MZD_HAL_MAGIC_VER: u16 = 0x4D01;
 /// Fixed header size in bytes (`struct mzd_hal_hdr`).
 pub const MZD_HAL_HDR_SIZE: usize = 16;
 
+/// Guest capability flag (`CmdGuestReady::caps`): Guest natively renders 60 fps Reverse camera
+/// frames and acknowledges them via `CmdReversePresented` (`<= 250 ms` watchdog, `500 ms` grace
+/// right after `CmdClaimDrmMaster`). Fail-safe default is `0` (`mzdd` takes DRM master on Reverse).
+pub const GUEST_CAP_REVERSE_RENDER: u32 = 1 << 0;
+
 /// Bitmask flags for [`MzdHalHdr::flags`].
 pub struct HalFlags;
 
@@ -60,6 +65,7 @@ pub mod tlv_tags {
     pub const HUD_MANEUVER: u16 = 0x0010;
     pub const HUD_ROAD: u16 = 0x0011;
     pub const EQ_ENTRY: u16 = 0x0012;
+    pub const FLIGHT_LOG: u16 = 0x0013;
 }
 
 /// Exact 16-byte binary frame header (`struct mzd_hal_hdr` in `sdk/include/mzd.h`).
@@ -143,6 +149,9 @@ pub enum HalOpcode {
     EvtBtSspCleared = 0x000E,
     EvtVehicleSetting = 0x000F,
     EvtLifecycle = 0x0010,
+    EvtVolumeUi = 0x0011,
+    EvtYieldDrmMaster = 0x0012,
+    EvtFlightRecorder = 0x0013,
     Ack = 0x00FF,
 
     // Commands (Guest -> `mzdd`)
@@ -158,6 +167,9 @@ pub enum HalOpcode {
     CmdSetScreenOff = 0x0113,
     CmdSetScreenOffTimeout = 0x0114,
     CmdClaimDrmMaster = 0x0115,
+    CmdSetNightTrimStep = 0x0116,
+    CmdDrmYielded = 0x0117,
+    CmdReversePresented = 0x0118,
     CmdTuneRadio = 0x0120,
     CmdSeekRadio = 0x0121,
     CmdSetHudNav = 0x0130,
@@ -171,6 +183,7 @@ pub enum HalOpcode {
     CmdBtDisconnect = 0x0154,
     CmdBtForget = 0x0155,
     CmdBtClearAll = 0x0156,
+    CmdSetRadioCoex = 0x0157,
     CmdPowerHold = 0x0160,
     CmdGuestReady = 0x0161,
     CmdPowerdownReady = 0x0162,
@@ -179,6 +192,7 @@ pub enum HalOpcode {
     CmdRebootStock = 0x0165,
     CmdUninstall = 0x0166,
     CmdUsbUpdate = 0x0167,
+    CmdDumpFlightRecorder = 0x0168,
     CmdCameraTestPattern = 0x0170,
 
     // Simulator-only injection (real `mzdd` ALWAYS returns `AckStatus::Unsupported`)
@@ -205,6 +219,9 @@ impl TryFrom<u16> for HalOpcode {
             0x000E => Ok(Self::EvtBtSspCleared),
             0x000F => Ok(Self::EvtVehicleSetting),
             0x0010 => Ok(Self::EvtLifecycle),
+            0x0011 => Ok(Self::EvtVolumeUi),
+            0x0012 => Ok(Self::EvtYieldDrmMaster),
+            0x0013 => Ok(Self::EvtFlightRecorder),
             0x00FF => Ok(Self::Ack),
             0x0100 => Ok(Self::CmdSetVolume),
             0x0101 => Ok(Self::CmdAdjustVolume),
@@ -218,6 +235,9 @@ impl TryFrom<u16> for HalOpcode {
             0x0113 => Ok(Self::CmdSetScreenOff),
             0x0114 => Ok(Self::CmdSetScreenOffTimeout),
             0x0115 => Ok(Self::CmdClaimDrmMaster),
+            0x0116 => Ok(Self::CmdSetNightTrimStep),
+            0x0117 => Ok(Self::CmdDrmYielded),
+            0x0118 => Ok(Self::CmdReversePresented),
             0x0120 => Ok(Self::CmdTuneRadio),
             0x0121 => Ok(Self::CmdSeekRadio),
             0x0130 => Ok(Self::CmdSetHudNav),
@@ -231,6 +251,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0154 => Ok(Self::CmdBtDisconnect),
             0x0155 => Ok(Self::CmdBtForget),
             0x0156 => Ok(Self::CmdBtClearAll),
+            0x0157 => Ok(Self::CmdSetRadioCoex),
             0x0160 => Ok(Self::CmdPowerHold),
             0x0161 => Ok(Self::CmdGuestReady),
             0x0162 => Ok(Self::CmdPowerdownReady),
@@ -239,6 +260,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0165 => Ok(Self::CmdRebootStock),
             0x0166 => Ok(Self::CmdUninstall),
             0x0167 => Ok(Self::CmdUsbUpdate),
+            0x0168 => Ok(Self::CmdDumpFlightRecorder),
             0x0170 => Ok(Self::CmdCameraTestPattern),
             0x0F00 => Ok(Self::CmdSimInject),
             other => Err(other),
@@ -367,6 +389,173 @@ impl TryFrom<u8> for AudioEqParam {
     }
 }
 
+impl AudioEqParam {
+    #[inline]
+    pub const fn mask_bit(self) -> u32 {
+        1u32 << (self as u8)
+    }
+}
+
+/// Multi-Mazda vehicle market region (`MZD_REGION_*` in `sdk/include/mzd.h`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum VehicleRegion {
+    #[default]
+    Unknown = 0,
+    NorthAmerica = 1,
+    Europe = 2,
+    Japan = 3,
+}
+
+impl TryFrom<u8> for VehicleRegion {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Unknown),
+            1 => Ok(Self::NorthAmerica),
+            2 => Ok(Self::Europe),
+            3 => Ok(Self::Japan),
+            other => Err(other),
+        }
+    }
+}
+
+/// Typed `u16` vehicle/BCM setting key IDs (`MZD_VEH_SETTING_*` in `sdk/include/mzd.h`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum VehicleSettingKey {
+    #[default]
+    Custom = 0,
+    WalkAwayLock = 1,
+    ThreeBlinkTurnSignal = 2,
+    AutoHeadlightSensitivity = 3,
+    HudHeight = 4,
+    InteriorLightTimeoutSec = 5,
+    AutoRelockTimeSec = 6,
+    RainSensingWipers = 7,
+    DoorLockMode = 8,
+    HudBrightness = 9,
+    HudTilt = 10,
+}
+
+impl VehicleSettingKey {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Custom => "",
+            Self::WalkAwayLock => "walk_away_lock",
+            Self::ThreeBlinkTurnSignal => "three_blink_turn_signal",
+            Self::AutoHeadlightSensitivity => "auto_headlight_sensitivity",
+            Self::HudHeight => "hud_height",
+            Self::InteriorLightTimeoutSec => "interior_light_timeout_sec",
+            Self::AutoRelockTimeSec => "auto_relock_time_sec",
+            Self::RainSensingWipers => "rain_sensing_wipers",
+            Self::DoorLockMode => "door_lock_mode",
+            Self::HudBrightness => "hud_brightness",
+            Self::HudTilt => "hud_tilt",
+        }
+    }
+
+    pub fn from_key_str(s: &str) -> Self {
+        match s {
+            "walk_away_lock" => Self::WalkAwayLock,
+            "three_blink_turn_signal" => Self::ThreeBlinkTurnSignal,
+            "auto_headlight_sensitivity" => Self::AutoHeadlightSensitivity,
+            "hud_height" => Self::HudHeight,
+            "interior_light_timeout_sec" => Self::InteriorLightTimeoutSec,
+            "auto_relock_time_sec" | "auto_relock_s" => Self::AutoRelockTimeSec,
+            "rain_sensing_wipers" => Self::RainSensingWipers,
+            "door_lock_mode" => Self::DoorLockMode,
+            "hud_brightness" => Self::HudBrightness,
+            "hud_tilt" => Self::HudTilt,
+            _ => Self::Custom,
+        }
+    }
+
+    #[inline]
+    pub const fn mask_bit(self) -> u32 {
+        let id = self as u16;
+        if id == 0 || id >= 32 {
+            0
+        } else {
+            1u32 << id
+        }
+    }
+}
+
+impl TryFrom<u16> for VehicleSettingKey {
+    type Error = u16;
+    fn try_from(v: u16) -> Result<Self, u16> {
+        match v {
+            0 => Ok(Self::Custom),
+            1 => Ok(Self::WalkAwayLock),
+            2 => Ok(Self::ThreeBlinkTurnSignal),
+            3 => Ok(Self::AutoHeadlightSensitivity),
+            4 => Ok(Self::HudHeight),
+            5 => Ok(Self::InteriorLightTimeoutSec),
+            6 => Ok(Self::AutoRelockTimeSec),
+            7 => Ok(Self::RainSensingWipers),
+            8 => Ok(Self::DoorLockMode),
+            9 => Ok(Self::HudBrightness),
+            10 => Ok(Self::HudTilt),
+            other => Err(other),
+        }
+    }
+}
+
+/// Reason `mzdd` requests the active Guest to release DRM Master (`EvtYieldDrmMaster`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DrmYieldReason {
+    Reverse = 1,
+    Recovery = 2,
+}
+
+impl TryFrom<u8> for DrmYieldReason {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            1 => Ok(Self::Reverse),
+            2 => Ok(Self::Recovery),
+            other => Err(other),
+        }
+    }
+}
+
+/// Origin of a [`VolumeUiEvent`] (`MZD_VOL_ORIGIN_*` in `sdk/include/mzd.h`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VolumeEventOrigin {
+    UserKnob = 0,
+    UserSwc = 1,
+    UserMute = 2,
+    HardwareSync = 3,
+}
+
+impl TryFrom<u8> for VolumeEventOrigin {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::UserKnob),
+            1 => Ok(Self::UserSwc),
+            2 => Ok(Self::UserMute),
+            3 => Ok(Self::HardwareSync),
+            other => Err(other),
+        }
+    }
+}
+
+/// Deglitched volume HUD notification emitted by `mzdd` (`EvtVolumeUi`, `0x0011`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeUiEvent {
+    pub display_stream: AudioStream,
+    pub latched_stream: AudioStream,
+    pub level: u8,
+    pub max_level: u8,
+    pub music_muted: bool,
+    pub show_overlay: bool,
+    pub event_origin: VolumeEventOrigin,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioEqDescriptor {
     pub param: AudioEqParam,
@@ -379,6 +568,7 @@ pub struct AudioEqDescriptor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VehicleSettingDescriptor {
+    pub key_id: VehicleSettingKey,
     pub key: String,
     pub support: CapabilitySupport,
     /// `0` = boolean (`VehicleSettingValue::Bool`), `1` = signed 32-bit int (`VehicleSettingValue::Int`).
@@ -420,13 +610,30 @@ pub struct HalHello {
     pub has_backup_camera: bool,
     pub has_carplay: bool,
     pub has_tuner: bool,
+    pub has_hud: bool,
     pub hud_support: CapabilitySupport,
     pub hud_live_tx_enabled: bool,
     pub bose_amp: bool,
     pub max_volume: u8,
+    pub region: VehicleRegion,
+    pub boot1_bytes: u64,
+    pub verified_eq_mask: u32,
+    pub verified_bcm_mask: u32,
     pub audio_eq: Vec<AudioEqDescriptor>,
     pub vehicle_settings: Vec<VehicleSettingDescriptor>,
     pub guest_storage: GuestStorageInfo,
+}
+
+impl HalHello {
+    #[inline]
+    pub const fn has_bose(&self) -> bool {
+        self.bose_amp
+    }
+
+    #[inline]
+    pub const fn has_camera(&self) -> bool {
+        self.has_backup_camera
+    }
 }
 
 #[repr(u16)]
@@ -766,6 +973,7 @@ pub enum HalEvent {
     },
     BtSspCleared,
     VehicleSetting {
+        key_id: VehicleSettingKey,
         key: String,
         value: VehicleSettingValue,
     },
@@ -776,6 +984,18 @@ pub enum HalEvent {
         usb_update_ready: bool,
         first_boot_notice: bool,
         interlock_block: InterlockBlock,
+    },
+    VolumeUi(VolumeUiEvent),
+    YieldDrmMaster {
+        reason: DrmYieldReason,
+        deadline_ms: u16,
+    },
+    FlightRecorder {
+        chunk_index: u16,
+        total_chunks: u16,
+        total_entries: u32,
+        dropped_entries: u32,
+        text: String,
     },
 }
 
@@ -866,6 +1086,11 @@ pub enum HalCommand {
         wake_for_nav: Option<bool>,
     },
     ClaimDrmMaster,
+    SetNightTrimStep {
+        step: i8,
+    },
+    DrmYielded,
+    ReversePresented,
     TuneRadio {
         band: RadioBand,
         freq_khz: u32,
@@ -887,6 +1112,7 @@ pub enum HalCommand {
         source: HudGuidanceSource,
     },
     SetVehicleSetting {
+        key_id: VehicleSettingKey,
         key: String,
         value: VehicleSettingValue,
     },
@@ -906,10 +1132,15 @@ pub enum HalCommand {
         address: String,
     },
     BtClearAll,
+    SetRadioCoex {
+        wifi_priority: bool,
+    },
     PowerHold {
         hold: bool,
     },
-    GuestReady,
+    GuestReady {
+        caps: u32,
+    },
     PowerdownReady,
     GuestHeartbeat {
         seq: u32,
@@ -918,6 +1149,7 @@ pub enum HalCommand {
     RebootStock,
     Uninstall,
     UsbUpdate,
+    DumpFlightRecorder,
     CameraTestPattern {
         enabled: bool,
     },
@@ -990,23 +1222,45 @@ fn finish_frame(
     Ok(out)
 }
 
-fn encode_setting_payload(key: &str, value: VehicleSettingValue) -> Result<Vec<u8>, ProtocolError> {
-    let mut p = Vec::with_capacity(16 + key.len());
+fn encode_setting_payload(
+    key_id: VehicleSettingKey,
+    key: &str,
+    value: VehicleSettingValue,
+) -> Result<Vec<u8>, ProtocolError> {
+    let resolved_id = if key_id != VehicleSettingKey::Custom {
+        key_id
+    } else {
+        VehicleSettingKey::from_key_str(key)
+    };
+    let resolved_key = if !key.is_empty() {
+        key
+    } else {
+        resolved_id.as_str()
+    };
+    let mut p = Vec::with_capacity(16 + resolved_key.len());
     let (kind, raw_val) = match value {
         VehicleSettingValue::Bool(b) => (0u8, i32::from(b)),
         VehicleSettingValue::Int(i) => (1u8, i),
     };
-    p.extend_from_slice(&[kind, 0, 0, 0]);
+    let id_bytes = (resolved_id as u16).to_le_bytes();
+    p.extend_from_slice(&[kind, 0, id_bytes[0], id_bytes[1]]);
     p.extend_from_slice(&raw_val.to_le_bytes());
-    push_tlv_str(&mut p, tlv_tags::SETTING_KEY, key)?;
+    if !resolved_key.is_empty() {
+        push_tlv_str(&mut p, tlv_tags::SETTING_KEY, resolved_key)?;
+    }
     Ok(p)
 }
 
-fn decode_setting_payload(payload: &[u8]) -> Result<(String, VehicleSettingValue), ProtocolError> {
+fn decode_setting_payload(
+    payload: &[u8],
+) -> Result<(VehicleSettingKey, String, VehicleSettingValue), ProtocolError> {
     if payload.len() < 8 {
         return Err(ProtocolError::Truncated);
     }
     let kind = payload[0];
+    let raw_key_id = read_u16_le(payload, 2)?;
+    let mut key_id = VehicleSettingKey::try_from(raw_key_id)
+        .map_err(|_| ProtocolError::InvalidField("setting_key_id"))?;
     let raw_val = read_i32_le(payload, 4)?;
     let value = match kind {
         0 => VehicleSettingValue::Bool(raw_val != 0),
@@ -1020,8 +1274,17 @@ fn decode_setting_payload(payload: &[u8]) -> Result<(String, VehicleSettingValue
             key = Some(tlv_as_str(val)?.to_owned());
         }
     }
-    let key = key.ok_or(ProtocolError::InvalidField("setting_key"))?;
-    Ok((key, value))
+    let key = match key {
+        Some(k) => {
+            if key_id == VehicleSettingKey::Custom {
+                key_id = VehicleSettingKey::from_key_str(&k);
+            }
+            k
+        }
+        None if key_id != VehicleSettingKey::Custom => key_id.as_str().to_owned(),
+        None => return Err(ProtocolError::InvalidField("setting_key")),
+    };
+    Ok((key_id, key, value))
 }
 
 impl HalFrame {
@@ -1101,7 +1364,10 @@ impl HalFrame {
             | HalOpcode::EvtBtSspRequest
             | HalOpcode::EvtBtSspCleared
             | HalOpcode::EvtVehicleSetting
-            | HalOpcode::EvtLifecycle => Ok(Self::Event(decode_event(op, payload)?)),
+            | HalOpcode::EvtLifecycle
+            | HalOpcode::EvtVolumeUi
+            | HalOpcode::EvtYieldDrmMaster
+            | HalOpcode::EvtFlightRecorder => Ok(Self::Event(decode_event(op, payload)?)),
             _ => Ok(Self::Command {
                 id: hdr.id,
                 want_ack: (hdr.flags & HalFlags::WANT_ACK) != 0,
@@ -1112,7 +1378,7 @@ impl HalFrame {
 }
 
 fn encode_hello(h: &HalHello) -> Result<Vec<u8>, ProtocolError> {
-    let mut p = Vec::with_capacity(128);
+    let mut p = Vec::with_capacity(160);
     p.extend_from_slice(&h.display[0].to_le_bytes());
     p.extend_from_slice(&h.display[1].to_le_bytes());
     let mut caps = 0u32;
@@ -1131,13 +1397,19 @@ fn encode_hello(h: &HalHello) -> Result<Vec<u8>, ProtocolError> {
     if h.bose_amp {
         caps |= 1 << 4;
     }
+    if h.has_hud {
+        caps |= 1 << 5;
+    }
     p.extend_from_slice(&caps.to_le_bytes());
     p.push(h.hud_support as u8);
     p.push(h.max_volume);
     p.push(h.guest_storage.backing as u8);
-    p.push(0); // _pad0
-    p.extend_from_slice(&0u32.to_le_bytes()); // _pad1 (aligns quota_bytes to offset 16)
+    p.push(h.region as u8);
+    p.extend_from_slice(&h.verified_eq_mask.to_le_bytes());
     p.extend_from_slice(&h.guest_storage.quota_bytes.to_le_bytes());
+    p.extend_from_slice(&h.boot1_bytes.to_le_bytes());
+    p.extend_from_slice(&h.verified_bcm_mask.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // _reserved (aligns fixed header to 40 bytes)
 
     push_tlv_str(&mut p, tlv_tags::BOARD_ID, &h.board_id)?;
     push_tlv_str(&mut p, tlv_tags::GUEST_STORAGE_PATH, &h.guest_storage.path)?;
@@ -1157,12 +1429,25 @@ fn encode_hello(h: &HalHello) -> Result<Vec<u8>, ProtocolError> {
     }
 
     for vs in &h.vehicle_settings {
-        let mut entry = Vec::with_capacity(4 + vs.key.len());
+        let resolved_id = if vs.key_id != VehicleSettingKey::Custom {
+            vs.key_id
+        } else {
+            VehicleSettingKey::from_key_str(&vs.key)
+        };
+        let resolved_key = if !vs.key.is_empty() {
+            vs.key.as_str()
+        } else {
+            resolved_id.as_str()
+        };
+        let id_bytes = (resolved_id as u16).to_le_bytes();
+        let mut entry = Vec::with_capacity(8 + resolved_key.len());
         entry.push(vs.support as u8);
         entry.push(vs.value_kind);
         entry.push(u8::from(vs.live_tx));
         entry.push(0);
-        entry.extend_from_slice(vs.key.as_bytes());
+        entry.extend_from_slice(&id_bytes);
+        entry.extend_from_slice(&[0, 0]);
+        entry.extend_from_slice(resolved_key.as_bytes());
         push_tlv(&mut p, tlv_tags::VEH_SETTING_DESC, &entry)?;
     }
 
@@ -1170,7 +1455,7 @@ fn encode_hello(h: &HalHello) -> Result<Vec<u8>, ProtocolError> {
 }
 
 fn decode_hello(payload: &[u8]) -> Result<HalHello, ProtocolError> {
-    if payload.len() < 24 {
+    if payload.len() < 40 {
         return Err(ProtocolError::Truncated);
     }
     let display = [read_u16_le(payload, 0)?, read_u16_le(payload, 2)?];
@@ -1180,14 +1465,19 @@ fn decode_hello(payload: &[u8]) -> Result<HalHello, ProtocolError> {
     let max_volume = payload[9];
     let backing = GuestStorageBacking::try_from(payload[10])
         .map_err(|_| ProtocolError::InvalidField("storage_backing"))?;
+    let region =
+        VehicleRegion::try_from(payload[11]).map_err(|_| ProtocolError::InvalidField("region"))?;
+    let verified_eq_mask = read_u32_le(payload, 12)?;
     let quota_bytes = read_u64_le(payload, 16)?;
+    let boot1_bytes = read_u64_le(payload, 24)?;
+    let verified_bcm_mask = read_u32_le(payload, 32)?;
 
     let mut board_id = String::new();
     let mut storage_path = String::new();
     let mut audio_eq = Vec::new();
     let mut vehicle_settings = Vec::new();
 
-    for item in TlvIter::new(&payload[24..]) {
+    for item in TlvIter::new(&payload[40..]) {
         let (tag, val) = item?;
         match tag {
             tlv_tags::BOARD_ID => board_id = tlv_as_str(val)?.to_owned(),
@@ -1208,15 +1498,28 @@ fn decode_hello(payload: &[u8]) -> Result<HalHello, ProtocolError> {
                 });
             }
             tlv_tags::VEH_SETTING_DESC => {
-                if val.len() < 4 {
+                if val.len() < 8 {
                     return Err(ProtocolError::Truncated);
                 }
+                let raw_id = u16::from_le_bytes([val[4], val[5]]);
+                let mut key_id = VehicleSettingKey::try_from(raw_id)
+                    .map_err(|_| ProtocolError::InvalidField("veh_setting.key_id"))?;
+                let raw_key = tlv_as_str(&val[8..])?;
+                let key = if !raw_key.is_empty() {
+                    if key_id == VehicleSettingKey::Custom {
+                        key_id = VehicleSettingKey::from_key_str(raw_key);
+                    }
+                    raw_key.to_owned()
+                } else {
+                    key_id.as_str().to_owned()
+                };
                 vehicle_settings.push(VehicleSettingDescriptor {
+                    key_id,
                     support: CapabilitySupport::try_from(val[0])
                         .map_err(|_| ProtocolError::InvalidField("veh_setting.support"))?,
                     value_kind: val[1],
                     live_tx: val[2] != 0,
-                    key: tlv_as_str(&val[4..])?.to_owned(),
+                    key,
                 });
             }
             _ => {} // Unknown v1 additive TLV tag skipped cleanly.
@@ -1229,10 +1532,15 @@ fn decode_hello(payload: &[u8]) -> Result<HalHello, ProtocolError> {
         has_backup_camera: (caps & (1 << 0)) != 0,
         has_carplay: (caps & (1 << 1)) != 0,
         has_tuner: (caps & (1 << 2)) != 0,
+        has_hud: (caps & (1 << 5)) != 0,
         hud_support,
         hud_live_tx_enabled: (caps & (1 << 3)) != 0,
         bose_amp: (caps & (1 << 4)) != 0,
         max_volume,
+        region,
+        boot1_bytes,
+        verified_eq_mask,
+        verified_bcm_mask,
         audio_eq,
         vehicle_settings,
         guest_storage: GuestStorageInfo {
@@ -1516,8 +1824,8 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
         HalEvent::BtSspCleared => {
             finish_frame(HalOpcode::EvtBtSspCleared, HalFlags::EVENT, 0, 0, &[])
         }
-        HalEvent::VehicleSetting { key, value } => {
-            let p = encode_setting_payload(key, *value)?;
+        HalEvent::VehicleSetting { key_id, key, value } => {
+            let p = encode_setting_payload(*key_id, key, *value)?;
             finish_frame(HalOpcode::EvtVehicleSetting, HalFlags::EVENT, 0, 0, &p)
         }
         HalEvent::Lifecycle {
@@ -1543,6 +1851,44 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             }
             let p = [*storage as u8, *interlock_block as u8, flags, 0, 0, 0, 0, 0];
             finish_frame(HalOpcode::EvtLifecycle, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::VolumeUi(ui) => {
+            let p = [
+                ui.display_stream as u8,
+                ui.latched_stream as u8,
+                ui.level,
+                ui.max_level,
+                u8::from(ui.music_muted),
+                u8::from(ui.show_overlay),
+                ui.event_origin as u8,
+                0,
+            ];
+            finish_frame(HalOpcode::EvtVolumeUi, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::YieldDrmMaster {
+            reason,
+            deadline_ms,
+        } => {
+            let dl = deadline_ms.to_le_bytes();
+            let p = [*reason as u8, 0, dl[0], dl[1]];
+            finish_frame(HalOpcode::EvtYieldDrmMaster, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::FlightRecorder {
+            chunk_index,
+            total_chunks,
+            total_entries,
+            dropped_entries,
+            text,
+        } => {
+            let mut p = Vec::with_capacity(16 + text.len());
+            p.extend_from_slice(&chunk_index.to_le_bytes());
+            p.extend_from_slice(&total_chunks.to_le_bytes());
+            p.extend_from_slice(&total_entries.to_le_bytes());
+            p.extend_from_slice(&dropped_entries.to_le_bytes());
+            if !text.is_empty() {
+                push_tlv_str(&mut p, tlv_tags::FLIGHT_LOG, text)?;
+            }
+            finish_frame(HalOpcode::EvtFlightRecorder, HalFlags::EVENT, 0, 0, &p)
         }
     }
 }
@@ -1786,8 +2132,8 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
         }
         HalOpcode::EvtBtSspCleared => Ok(HalEvent::BtSspCleared),
         HalOpcode::EvtVehicleSetting => {
-            let (key, value) = decode_setting_payload(payload)?;
-            Ok(HalEvent::VehicleSetting { key, value })
+            let (key_id, key, value) = decode_setting_payload(payload)?;
+            Ok(HalEvent::VehicleSetting { key_id, key, value })
         }
         HalOpcode::EvtLifecycle => {
             if payload.len() < 8 {
@@ -1803,6 +2149,56 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
                 can_uninstall: (flags & (1 << 1)) != 0,
                 usb_update_ready: (flags & (1 << 2)) != 0,
                 first_boot_notice: (flags & (1 << 3)) != 0,
+            })
+        }
+        HalOpcode::EvtVolumeUi => {
+            if payload.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalEvent::VolumeUi(VolumeUiEvent {
+                display_stream: AudioStream::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("volume_ui.display_stream"))?,
+                latched_stream: AudioStream::try_from(payload[1])
+                    .map_err(|_| ProtocolError::InvalidField("volume_ui.latched_stream"))?,
+                level: payload[2],
+                max_level: payload[3],
+                music_muted: payload[4] != 0,
+                show_overlay: payload[5] != 0,
+                event_origin: VolumeEventOrigin::try_from(payload[6])
+                    .map_err(|_| ProtocolError::InvalidField("volume_ui.event_origin"))?,
+            }))
+        }
+        HalOpcode::EvtYieldDrmMaster => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalEvent::YieldDrmMaster {
+                reason: DrmYieldReason::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("yield_drm.reason"))?,
+                deadline_ms: read_u16_le(payload, 2)?,
+            })
+        }
+        HalOpcode::EvtFlightRecorder => {
+            if payload.len() < 12 {
+                return Err(ProtocolError::Truncated);
+            }
+            let chunk_index = read_u16_le(payload, 0)?;
+            let total_chunks = read_u16_le(payload, 2)?;
+            let total_entries = read_u32_le(payload, 4)?;
+            let dropped_entries = read_u32_le(payload, 8)?;
+            let mut text = String::new();
+            for item in TlvIter::new(&payload[12..]) {
+                let (tag, val) = item?;
+                if tag == tlv_tags::FLIGHT_LOG {
+                    text = tlv_as_str(val)?.to_owned();
+                }
+            }
+            Ok(HalEvent::FlightRecorder {
+                chunk_index,
+                total_chunks,
+                total_entries,
+                dropped_entries,
+                text,
             })
         }
         other => Err(ProtocolError::UnknownOpcode(other as u16)),
@@ -1898,6 +2294,17 @@ fn encode_command(id: u32, want_ack: bool, cmd: &HalCommand) -> Result<Vec<u8>, 
             )
         }
         HalCommand::ClaimDrmMaster => finish_frame(HalOpcode::CmdClaimDrmMaster, flags, 0, id, &[]),
+        HalCommand::SetNightTrimStep { step } => finish_frame(
+            HalOpcode::CmdSetNightTrimStep,
+            flags,
+            0,
+            id,
+            &[*step as u8, 0, 0, 0],
+        ),
+        HalCommand::DrmYielded => finish_frame(HalOpcode::CmdDrmYielded, flags, 0, id, &[]),
+        HalCommand::ReversePresented => {
+            finish_frame(HalOpcode::CmdReversePresented, flags, 0, id, &[])
+        }
         HalCommand::TuneRadio { band, freq_khz } => {
             let mut p = [0u8; 8];
             p[0..4].copy_from_slice(&freq_khz.to_le_bytes());
@@ -1943,8 +2350,8 @@ fn encode_command(id: u32, want_ack: bool, cmd: &HalCommand) -> Result<Vec<u8>, 
             id,
             &[*source as u8, 0, 0, 0],
         ),
-        HalCommand::SetVehicleSetting { key, value } => {
-            let p = encode_setting_payload(key, *value)?;
+        HalCommand::SetVehicleSetting { key_id, key, value } => {
+            let p = encode_setting_payload(*key_id, key, *value)?;
             finish_frame(HalOpcode::CmdSetVehicleSetting, flags, 0, id, &p)
         }
         HalCommand::BtStartPairing => finish_frame(HalOpcode::CmdBtStartPairing, flags, 0, id, &[]),
@@ -1973,6 +2380,13 @@ fn encode_command(id: u32, want_ack: bool, cmd: &HalCommand) -> Result<Vec<u8>, 
             finish_frame(HalOpcode::CmdBtForget, flags, 0, id, &p)
         }
         HalCommand::BtClearAll => finish_frame(HalOpcode::CmdBtClearAll, flags, 0, id, &[]),
+        HalCommand::SetRadioCoex { wifi_priority } => finish_frame(
+            HalOpcode::CmdSetRadioCoex,
+            flags,
+            0,
+            id,
+            &[u8::from(*wifi_priority), 0, 0, 0],
+        ),
         HalCommand::PowerHold { hold } => finish_frame(
             HalOpcode::CmdPowerHold,
             flags,
@@ -1980,7 +2394,9 @@ fn encode_command(id: u32, want_ack: bool, cmd: &HalCommand) -> Result<Vec<u8>, 
             id,
             &[u8::from(*hold), 0, 0, 0],
         ),
-        HalCommand::GuestReady => finish_frame(HalOpcode::CmdGuestReady, flags, 0, id, &[]),
+        HalCommand::GuestReady { caps } => {
+            finish_frame(HalOpcode::CmdGuestReady, flags, 0, id, &caps.to_le_bytes())
+        }
         HalCommand::PowerdownReady => finish_frame(HalOpcode::CmdPowerdownReady, flags, 0, id, &[]),
         HalCommand::GuestHeartbeat { seq } => finish_frame(
             HalOpcode::CmdGuestHeartbeat,
@@ -1995,6 +2411,9 @@ fn encode_command(id: u32, want_ack: bool, cmd: &HalCommand) -> Result<Vec<u8>, 
         HalCommand::RebootStock => finish_frame(HalOpcode::CmdRebootStock, flags, 0, id, &[]),
         HalCommand::Uninstall => finish_frame(HalOpcode::CmdUninstall, flags, 0, id, &[]),
         HalCommand::UsbUpdate => finish_frame(HalOpcode::CmdUsbUpdate, flags, 0, id, &[]),
+        HalCommand::DumpFlightRecorder => {
+            finish_frame(HalOpcode::CmdDumpFlightRecorder, flags, 0, id, &[])
+        }
         HalCommand::CameraTestPattern { enabled } => finish_frame(
             HalOpcode::CmdCameraTestPattern,
             flags,
@@ -2325,6 +2744,16 @@ fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolE
             })
         }
         HalOpcode::CmdClaimDrmMaster => Ok(HalCommand::ClaimDrmMaster),
+        HalOpcode::CmdSetNightTrimStep => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetNightTrimStep {
+                step: payload[0] as i8,
+            })
+        }
+        HalOpcode::CmdDrmYielded => Ok(HalCommand::DrmYielded),
+        HalOpcode::CmdReversePresented => Ok(HalCommand::ReversePresented),
         HalOpcode::CmdTuneRadio => {
             if payload.len() < 8 {
                 return Err(ProtocolError::Truncated);
@@ -2387,8 +2816,8 @@ fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolE
             })
         }
         HalOpcode::CmdSetVehicleSetting => {
-            let (key, value) = decode_setting_payload(payload)?;
-            Ok(HalCommand::SetVehicleSetting { key, value })
+            let (key_id, key, value) = decode_setting_payload(payload)?;
+            Ok(HalCommand::SetVehicleSetting { key_id, key, value })
         }
         HalOpcode::CmdBtStartPairing => Ok(HalCommand::BtStartPairing),
         HalOpcode::CmdBtCancelPairing => Ok(HalCommand::BtCancelPairing),
@@ -2411,6 +2840,14 @@ fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolE
             address: extract_bt_address(payload)?,
         }),
         HalOpcode::CmdBtClearAll => Ok(HalCommand::BtClearAll),
+        HalOpcode::CmdSetRadioCoex => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetRadioCoex {
+                wifi_priority: payload[0] != 0,
+            })
+        }
         HalOpcode::CmdPowerHold => {
             if payload.len() < 4 {
                 return Err(ProtocolError::Truncated);
@@ -2419,7 +2856,14 @@ fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolE
                 hold: payload[0] != 0,
             })
         }
-        HalOpcode::CmdGuestReady => Ok(HalCommand::GuestReady),
+        HalOpcode::CmdGuestReady => {
+            let caps = if payload.is_empty() {
+                0 // Fail-safe default: Guest does not claim CAP_REVERSE_RENDER
+            } else {
+                read_u32_le(payload, 0)?
+            };
+            Ok(HalCommand::GuestReady { caps })
+        }
         HalOpcode::CmdPowerdownReady => Ok(HalCommand::PowerdownReady),
         HalOpcode::CmdGuestHeartbeat => Ok(HalCommand::GuestHeartbeat {
             seq: read_u32_le(payload, 0)?,
@@ -2428,6 +2872,7 @@ fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolE
         HalOpcode::CmdRebootStock => Ok(HalCommand::RebootStock),
         HalOpcode::CmdUninstall => Ok(HalCommand::Uninstall),
         HalOpcode::CmdUsbUpdate => Ok(HalCommand::UsbUpdate),
+        HalOpcode::CmdDumpFlightRecorder => Ok(HalCommand::DumpFlightRecorder),
         HalOpcode::CmdCameraTestPattern => {
             if payload.len() < 4 {
                 return Err(ProtocolError::Truncated);
@@ -2623,6 +3068,52 @@ impl HalConn {
 
     pub fn raw_fd(&self) -> RawFd {
         self.fd
+    }
+
+    /// Query the connected peer's kernel-verified PID (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS).
+    pub fn peer_pid(&self) -> Option<libc::pid_t> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+            let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    self.fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    &mut cred as *mut libc::ucred as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            if rc == 0 && len == size_of::<libc::ucred>() as libc::socklen_t && cred.pid > 0 {
+                Some(cred.pid)
+            } else {
+                None
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut pid: libc::pid_t = 0;
+            let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    self.fd,
+                    libc::SOL_LOCAL,
+                    libc::LOCAL_PEERPID,
+                    &mut pid as *mut libc::pid_t as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            if rc == 0 && len == size_of::<libc::pid_t>() as libc::socklen_t && pid > 0 {
+                Some(pid)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
     }
 
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
@@ -2940,10 +3431,15 @@ mod tests {
             has_backup_camera: true,
             has_carplay: true,
             has_tuner: true,
-            hud_support: CapabilitySupport::Unsupported,
+            has_hud: true,
+            hud_support: CapabilitySupport::OptInExperimental,
             hud_live_tx_enabled: false,
             bose_amp: true,
             max_volume: 63,
+            region: VehicleRegion::NorthAmerica,
+            boot1_bytes: 16_777_216,
+            verified_eq_mask: AudioEqParam::Bass.mask_bit() | AudioEqParam::Treble.mask_bit(),
+            verified_bcm_mask: VehicleSettingKey::WalkAwayLock.mask_bit(),
             audio_eq: vec![
                 AudioEqDescriptor {
                     param: AudioEqParam::Bass,
@@ -2963,6 +3459,7 @@ mod tests {
                 },
             ],
             vehicle_settings: vec![VehicleSettingDescriptor {
+                key_id: VehicleSettingKey::WalkAwayLock,
                 key: "walk_away_lock".into(),
                 support: CapabilitySupport::OptInExperimental,
                 value_kind: 0,
@@ -3092,7 +3589,8 @@ mod tests {
             }),
             HalFrame::Event(HalEvent::BtSspCleared),
             HalFrame::Event(HalEvent::VehicleSetting {
-                key: "auto_relock_s".into(),
+                key_id: VehicleSettingKey::AutoRelockTimeSec,
+                key: "auto_relock_time_sec".into(),
                 value: VehicleSettingValue::Int(30),
             }),
             HalFrame::Event(HalEvent::Lifecycle {
@@ -3102,6 +3600,26 @@ mod tests {
                 usb_update_ready: false,
                 first_boot_notice: true,
                 interlock_block: InterlockBlock::NotParked,
+            }),
+            HalFrame::Event(HalEvent::VolumeUi(VolumeUiEvent {
+                display_stream: AudioStream::Media,
+                latched_stream: AudioStream::Nav,
+                level: 22,
+                max_level: 63,
+                music_muted: true,
+                show_overlay: true,
+                event_origin: VolumeEventOrigin::UserMute,
+            })),
+            HalFrame::Event(HalEvent::YieldDrmMaster {
+                reason: DrmYieldReason::Reverse,
+                deadline_ms: 150,
+            }),
+            HalFrame::Event(HalEvent::FlightRecorder {
+                chunk_index: 0,
+                total_chunks: 1,
+                total_entries: 42,
+                dropped_entries: 0,
+                text: "[     100ms] [boot] hal_ready\n".into(),
             }),
             HalFrame::Ack {
                 id: 7,
@@ -3203,6 +3721,21 @@ mod tests {
                 cmd: HalCommand::ClaimDrmMaster,
             },
             HalFrame::Command {
+                id: 112,
+                want_ack: true,
+                cmd: HalCommand::SetNightTrimStep { step: -4 },
+            },
+            HalFrame::Command {
+                id: 113,
+                want_ack: true,
+                cmd: HalCommand::DrmYielded,
+            },
+            HalFrame::Command {
+                id: 114,
+                want_ack: false,
+                cmd: HalCommand::ReversePresented,
+            },
+            HalFrame::Command {
                 id: 13,
                 want_ack: true,
                 cmd: HalCommand::TuneRadio {
@@ -3242,6 +3775,7 @@ mod tests {
                 id: 18,
                 want_ack: true,
                 cmd: HalCommand::SetVehicleSetting {
+                    key_id: VehicleSettingKey::WalkAwayLock,
                     key: "walk_away_lock".into(),
                     value: VehicleSettingValue::Bool(true),
                 },
@@ -3291,6 +3825,13 @@ mod tests {
                 cmd: HalCommand::BtClearAll,
             },
             HalFrame::Command {
+                id: 125,
+                want_ack: true,
+                cmd: HalCommand::SetRadioCoex {
+                    wifi_priority: true,
+                },
+            },
+            HalFrame::Command {
                 id: 26,
                 want_ack: true,
                 cmd: HalCommand::PowerHold { hold: true },
@@ -3298,7 +3839,14 @@ mod tests {
             HalFrame::Command {
                 id: 27,
                 want_ack: true,
-                cmd: HalCommand::GuestReady,
+                cmd: HalCommand::GuestReady {
+                    caps: GUEST_CAP_REVERSE_RENDER,
+                },
+            },
+            HalFrame::Command {
+                id: 127,
+                want_ack: true,
+                cmd: HalCommand::GuestReady { caps: 0 },
             },
             HalFrame::Command {
                 id: 28,
@@ -3329,6 +3877,11 @@ mod tests {
                 id: 33,
                 want_ack: true,
                 cmd: HalCommand::UsbUpdate,
+            },
+            HalFrame::Command {
+                id: 133,
+                want_ack: true,
+                cmd: HalCommand::DumpFlightRecorder,
             },
             HalFrame::Command {
                 id: 34,
@@ -3482,6 +4035,7 @@ mod tests {
         cli.set_nonblocking(true).unwrap();
 
         let mut peer = srv.accept_nonblocking().unwrap().expect("accepted client");
+        assert_eq!(peer.peer_pid(), Some(std::process::id() as libc::pid_t));
 
         let ev = HalEvent::Display {
             backlight_pct: 70,
@@ -3537,5 +4091,52 @@ mod tests {
         drop(peer);
         drop(srv);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_ready_empty_payload_defaults_fail_safe_zero_and_typed_vehicle_setting_works_without_tlv(
+    ) {
+        // Legacy / minimal 0-byte CmdGuestReady payload decodes fail-safe caps = 0
+        let empty_ready = MzdHalHdr::new(
+            HalOpcode::CmdGuestReady as u16,
+            HalFlags::CMD | HalFlags::WANT_ACK,
+            0,
+            55,
+            0,
+        )
+        .to_le_bytes();
+        assert_eq!(
+            HalFrame::decode(&empty_ready).unwrap(),
+            HalFrame::Command {
+                id: 55,
+                want_ack: true,
+                cmd: HalCommand::GuestReady { caps: 0 },
+            }
+        );
+
+        // Zero-TLV pure 8-byte typed VehicleSettingKey payload resolves canonical name cleanly
+        let mut wire = Vec::new();
+        let hdr = MzdHalHdr::new(
+            HalOpcode::CmdSetVehicleSetting as u16,
+            HalFlags::CMD | HalFlags::WANT_ACK,
+            0,
+            56,
+            8,
+        );
+        wire.extend_from_slice(&hdr.to_le_bytes());
+        wire.extend_from_slice(&[0, 0, (VehicleSettingKey::WalkAwayLock as u16) as u8, 0]);
+        wire.extend_from_slice(&1i32.to_le_bytes());
+        assert_eq!(
+            HalFrame::decode(&wire).unwrap(),
+            HalFrame::Command {
+                id: 56,
+                want_ack: true,
+                cmd: HalCommand::SetVehicleSetting {
+                    key_id: VehicleSettingKey::WalkAwayLock,
+                    key: "walk_away_lock".into(),
+                    value: VehicleSettingValue::Bool(true),
+                },
+            }
+        );
     }
 }

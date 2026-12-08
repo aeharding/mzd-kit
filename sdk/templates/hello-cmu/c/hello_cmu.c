@@ -10,8 +10,7 @@
  *   1. < 50 ns lock-free Reverse polling from /run/mzd/state.shm via mzd_state_shm_read().
  *   2. 16-byte binary input reading from /run/mzd/input.sock (rotary, buttons, touch).
  *   3. 16-byte binary HAL commands (SetBrightness, SetVolume, GuestReady, PowerdownReady)
- *      over /run/mzd/hal.sock with ACK verification.
- *   4. Touching /run/mzd/healthy to settle the A/B slot and hand off early DO_WDI.
+ *      over /run/mzd/hal.sock with ACK verification (Layer 1 mzdd owns /run/mzd/healthy).
  */
 
 #ifdef __APPLE__
@@ -227,19 +226,6 @@ static int hal_wait_ack(int fd, uint32_t expected_id, uint16_t *status_out) {
     return -1;
 }
 
-static int touch_healthy_file(const char *path) {
-    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, 0644);
-    if (fd < 0) {
-        perror("open(healthy)");
-        return -1;
-    }
-    const char msg[] = "ready\n";
-    ssize_t w = write(fd, msg, sizeof(msg) - 1u);
-    int sync_rc = fsync(fd);
-    close(fd);
-    return (w == (ssize_t)(sizeof(msg) - 1u) && sync_rc == 0) ? 0 : -1;
-}
-
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, handle_sig);
@@ -250,11 +236,10 @@ int main(void) {
         run_dir = MZD_DEFAULT_RUN_DIR;
     }
 
-    char shm_path[256], input_path[256], hal_path[256], healthy_path[256];
+    char shm_path[256], input_path[256], hal_path[256];
     if (join_path(shm_path, sizeof(shm_path), run_dir, "state.shm") != 0 ||
         join_path(input_path, sizeof(input_path), run_dir, "input.sock") != 0 ||
-        join_path(hal_path, sizeof(hal_path), run_dir, "hal.sock") != 0 ||
-        join_path(healthy_path, sizeof(healthy_path), run_dir, "healthy") != 0) {
+        join_path(hal_path, sizeof(hal_path), run_dir, "hal.sock") != 0) {
         fprintf(stderr, "error: MZD_RUN_DIR path too long\n");
         return 1;
     }
@@ -331,7 +316,9 @@ int main(void) {
         fprintf(stderr, "warn: SetVolume returned status=%u\n", status);
     }
 
-    if (hal_send_cmd(hal_fd, MZD_OP_CMD_GUEST_READY, 3u, true, NULL, 0u) != 0 ||
+    struct mzd_cmd_guest_ready ready_payload = { 0u }; /* fail-safe: L1 owns Reverse failover */
+    if (hal_send_cmd(hal_fd, MZD_OP_CMD_GUEST_READY, 3u, true, &ready_payload,
+                     (uint32_t)sizeof(ready_payload)) != 0 ||
         hal_wait_ack(hal_fd, 3u, &status) != 0 ||
         status != MZD_STATUS_OK) {
         fprintf(stderr, "error: CmdGuestReady rejected (status=%u)\n", status);
@@ -341,13 +328,7 @@ int main(void) {
         return 1;
     }
 
-    if (touch_healthy_file(healthy_path) != 0) {
-        close(input_fd);
-        close(hal_fd);
-        munmap((void *)(uintptr_t)shm, sizeof(struct mzd_state_shm));
-        return 1;
-    }
-    printf("[hello-cmu-c] ready (touched %s)\n", healthy_path);
+    printf("[hello-cmu-c] ready (CmdGuestReady acked; mzdd manages healthy)\n");
     fflush(stdout);
 
     /* 4. Poll input.sock + hal.sock while checking state.shm Reverse state (< 50 ns). */
@@ -393,7 +374,8 @@ int main(void) {
             if (ev.kind == MZD_INPUT_KIND_ROTARY) {
                 printf("[hello-cmu-c] rotary %s delta=%d\n",
                        ev.code == MZD_ROTARY_COMMANDER ? "commander" : "volume", (int)ev.x);
-                if (ev.code == MZD_ROTARY_VOLUME) {
+                if (ev.code == MZD_ROTARY_VOLUME &&
+                    (ev.flags & MZD_INPUT_FLAG_L1_CONSUMED) == 0u) {
                     int32_t delta = (int32_t)ev.x;
                     (void)hal_send_cmd(hal_fd, MZD_OP_CMD_ADJUST_VOLUME, 10u, false,
                                        &delta, (uint32_t)sizeof(delta));
@@ -413,7 +395,9 @@ int main(void) {
             if (hrc <= 0) {
                 break;
             }
-            if (hdr.op == MZD_OP_EVT_SHUTDOWN_REQUESTED) {
+            if (hdr.op == MZD_OP_EVT_YIELD_DRM_MASTER) {
+                (void)hal_send_cmd(hal_fd, MZD_OP_CMD_DRM_YIELDED, 5u, false, NULL, 0u);
+            } else if (hdr.op == MZD_OP_EVT_SHUTDOWN_REQUESTED) {
                 printf("[hello-cmu-c] shutdown requested -> PowerdownReady\n");
                 fflush(stdout);
                 (void)hal_send_cmd(hal_fd, MZD_OP_CMD_POWERDOWN_READY, 4u, true, NULL, 0u);

@@ -1,21 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Crash-Proof FMVSS 111 DRM-Master Reverse Camera Failover (Pure `libc`, Zero Mesa/EGL/libdrm).
+//! Crash-Proof FMVSS 111 DRM-Master Reverse Camera Failover & Crash-Loop Recovery Banner
+//! (Pure `libc`, Zero Mesa/EGL/libdrm).
 //!
 //! Safety invariants:
 //! - Dormant at `0% CPU` whenever a healthy Guest holds DRM Master.
 //! - Uses `libc::mmap64(..., offset as libc::off64_t)` on 32-bit ARMv7 glibc so 64-bit DRM GEM
 //!   fake offsets (`>= 4 GiB`) NEVER truncate to `0` / `EINVAL`!
 //! - Validates dumb-buffer `pitch >= SCREEN_W * 4`, `pitch % 4 == 0`, and `size >= pitch * SCREEN_H`.
-//! - Opens `/dev/shm/greenlight-camera.bgra` with `O_NOFOLLOW` + regular-file verification, retries
-//!   both KMS and SHM open cleanly while active (tracking `(dev, ino)` to follow `mzd-cam` restarts),
-//!   asserts `hdr->reserved[0] = 1` (`demand`) while failover owns the display (clearing it to `0`
-//!   on release so `mzd-cam` returns to 0% CPU warm-DMA standby), matches `cam_shm_rgb565.h`
-//!   byte-for-byte (`magic == "GLPR"`, `active != 0`, `frame_seq != 0`, `reserved[4] == 1` RGB565
-//!   ping-pong, `sig_state != 1`), and paints pure `#000000` black whenever unlocked/inactive —
-//!   never stale frames or synthetic imagery!
+//! - Opens `$MZD_RUN_DIR/camera.shm` (default `/run/mzd/camera.shm`, `0640`) with `O_NOFOLLOW` +
+//!   regular-file verification, retries both KMS and SHM open cleanly while active (tracking
+//!   `(dev, ino)` to follow `mzd-cam` restarts), reads pixel slots read-only while `mzdd`'s
+//!   [`CamDemandDriver`] acts as the sole writer of `CamShmHeader::demand` for all fused
+//!   `REVERSE_ACTIVE` transitions (both `CAP_REVERSE_RENDER=1` Guests and `DRM_FAILOVER`),
+//!   matches `mzd_protocol::CamShmHeader` byte-for-byte, and paints pure `#000000` black whenever
+//!   camera signal is unlocked/warming!
+//! - When a Guest crashes repeatedly without `CmdGuestReady` (outside Reverse), renders a calm,
+//!   zero-dependency crash-loop recovery banner so bad updates never leave a silent black screen,
+//!   switching seamlessly to live Reverse camera (`< 33 ms`) without tearing down KMS if Reverse
+//!   is engaged.
 
-use std::mem::{offset_of, size_of};
-use std::sync::atomic::AtomicU32;
+#[cfg(test)]
+use mzd_protocol::CAM_SHM_SLOT_STRIDE_BYTES;
+#[cfg(any(target_os = "linux", test))]
+use mzd_protocol::CAM_SHM_TOTAL_BYTES;
+use mzd_protocol::{
+    default_camera_shm_path, CamShmHeader, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE,
+    CAM_SHM_MAGIC, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
+};
+use mzdd_core::engine::DrmFailoverMode;
+use std::fs::{self, File, OpenOptions};
+use std::mem::offset_of;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -24,56 +43,333 @@ use std::time::Duration;
 const SCREEN_W: usize = 800;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const SCREEN_H: usize = 480;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const CAM_SHM_MAGIC: u32 = 0x474c_5052; // "GLPR"
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const CAM_SHM_SLOT0_OFFSET: usize = 4096;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const CAM_SHM_SLOT_STRIDE: usize = 692_224; // 0xA9000 (4096-aligned >= 720*480*2)
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const CAM_SHM_TOTAL_BYTES: usize = CAM_SHM_SLOT0_OFFSET + CAM_SHM_SLOT_STRIDE * 2;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const CAM_PIXFMT_RGB565_PINGPONG: u32 = 1;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const CAM_SIGNAL_WARMING: u32 = 1;
-#[cfg(target_os = "linux")]
-const CAM_SHM_DEMAND_BYTE_OFFSET: usize = offset_of!(CamProjectionHeader, reserved);
+const CAM_SHM_MAGIC_BYTE_OFFSET: usize = offset_of!(CamShmHeader, magic);
+const CAM_SHM_DEMAND_BYTE_OFFSET: usize = offset_of!(CamShmHeader, demand);
 
-/// Byte-exact mirror of `CamProjectionHeader` from `bsp/daemons/mzd-cam/cam_shm_rgb565.h`.
-///
-/// Field map (`reserved[i]` starts at byte offset `28`):
-/// - `provider_kind` (`24`): `3` for `mzd-cam`
-/// - `reserved[0]`   (`28`): `demand` (`daemon -> cam`: `1` while active, `0` when idle)
-/// - `reserved[1]`   (`32`): `direct_fb`
-/// - `reserved[2]`   (`36`): `camera_signal_state` (`0=legacy`, `1=warming`, `2=locked`)
-/// - `reserved[3]`   (`40`): `active_slot` (`0` or `1`)
-/// - `reserved[4]`   (`44`): `pixel_format` (`1 = CAM_PIXFMT_RGB565_PINGPONG`)
-/// - `reserved[5]`   (`48`): `slot_stride_bytes` (`692224 = 0xA9000`)
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CamProjectionHeader {
-    magic: u32,
-    active: u32,
-    frame_seq: u32,
-    width: u32,
-    height: u32,
-    fps_x10: u32,
-    provider_kind: u32,
-    reserved: [u32; 9],
+struct CamDemandMap {
+    _file: File,
+    ptr: *mut u8,
+    dev: u64,
+    ino: u64,
 }
 
-// Compile-time ABI proofs matching `bsp/daemons/mzd-cam/cam_shm_rgb565.h` byte-for-byte.
-const _: () = {
-    assert!(size_of::<CamProjectionHeader>() == 64);
-    assert!(offset_of!(CamProjectionHeader, magic) == 0);
-    assert!(offset_of!(CamProjectionHeader, active) == 4);
-    assert!(offset_of!(CamProjectionHeader, frame_seq) == 8);
-    assert!(offset_of!(CamProjectionHeader, width) == 12);
-    assert!(offset_of!(CamProjectionHeader, height) == 16);
-    assert!(offset_of!(CamProjectionHeader, fps_x10) == 20);
-    assert!(offset_of!(CamProjectionHeader, provider_kind) == 24);
-    assert!(offset_of!(CamProjectionHeader, reserved) == 28);
-};
+impl CamDemandMap {
+    fn open(path: &Path) -> Option<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() || (meta.len() as usize) < CAM_SHM_HEADER_SIZE {
+            return None;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                CAM_SHM_HEADER_SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let raw = ptr as *mut u8;
+        // SAFETY: `raw` is a page-aligned RW mmap >= CAM_SHM_HEADER_SIZE; magic at offset 0 is 4-byte aligned.
+        let magic = unsafe { &*(raw.add(CAM_SHM_MAGIC_BYTE_OFFSET) as *const AtomicU32) }
+            .load(Ordering::Acquire);
+        if magic != CAM_SHM_MAGIC {
+            unsafe {
+                let _ = libc::munmap(ptr, CAM_SHM_HEADER_SIZE);
+            }
+            return None;
+        }
+        Some(Self {
+            _file: file,
+            ptr: raw,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+
+    fn matches_current_inode(&self, path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        meta.file_type().is_file()
+            && (meta.len() as usize) >= CAM_SHM_HEADER_SIZE
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
+    }
+
+    fn set_demand(&self, on: bool) -> bool {
+        // SAFETY: `self.ptr` is a page-aligned RW mmap >= CAM_SHM_HEADER_SIZE; magic(0) and demand(28) are 4-byte aligned.
+        let magic = unsafe { &*(self.ptr.add(CAM_SHM_MAGIC_BYTE_OFFSET) as *const AtomicU32) }
+            .load(Ordering::Acquire);
+        if magic != CAM_SHM_MAGIC {
+            return false;
+        }
+        let demand = unsafe { &*(self.ptr.add(CAM_SHM_DEMAND_BYTE_OFFSET) as *const AtomicU32) };
+        demand.store(u32::from(on), Ordering::Release);
+        true
+    }
+}
+
+impl Drop for CamDemandMap {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::munmap(self.ptr as *mut libc::c_void, CAM_SHM_HEADER_SIZE);
+        }
+    }
+}
+
+/// Sole Layer-1 writer of `CamShmHeader::demand` in `$MZD_RUN_DIR/camera.shm`.
+///
+/// Under Fork A, `/run/mzd/camera.shm` is `0640` (read-only to Guests) while `mzd-cam` gates
+/// zero-copy DMABUF `PRESENT` frames on `demand != 0`. Driving `demand` directly from `mzdd`'s
+/// fused `REVERSE_ACTIVE` state guarantees BOTH `CAP_REVERSE_RENDER=1` Guests and `DRM_FAILOVER`
+/// receive live camera frames immediately without clobbering `demand` during DRM handoff.
+pub struct CamDemandDriver {
+    path: PathBuf,
+    map: Option<CamDemandMap>,
+    last_written: Option<bool>,
+}
+
+impl CamDemandDriver {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            map: None,
+            last_written: None,
+        }
+    }
+
+    /// True when `camera.shm` has been updated to match `want_demand` (or no demand is needed).
+    pub fn is_synced(&self, want_demand: bool) -> bool {
+        if want_demand {
+            self.map.is_some() && self.last_written == Some(true)
+        } else {
+            self.last_written != Some(true)
+        }
+    }
+
+    /// Synchronize `CamShmHeader::demand` to `want_demand`, validating `O_NOFOLLOW`, regular file,
+    /// size `>= 64 B`, `CAM_SHM_MAGIC`, and `(dev, ino)` continuity across `mzd-cam` restarts.
+    pub fn sync(&mut self, want_demand: bool) -> bool {
+        if self
+            .map
+            .as_ref()
+            .is_some_and(|m| !m.matches_current_inode(&self.path))
+        {
+            self.map = None;
+            self.last_written = None;
+        }
+        if self.map.is_none() {
+            self.map = CamDemandMap::open(&self.path);
+        }
+        if let Some(ref map) = self.map {
+            if self.last_written != Some(want_demand) {
+                if map.set_demand(want_demand) {
+                    self.last_written = Some(want_demand);
+                    true
+                } else {
+                    self.map = None;
+                    self.last_written = None;
+                    false
+                }
+            } else {
+                true
+            }
+        } else if !want_demand {
+            self.last_written = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for CamDemandDriver {
+    fn drop(&mut self) {
+        if self.last_written == Some(true) {
+            if let Some(ref map) = self.map {
+                if map.matches_current_inode(&self.path) {
+                    let _ = map.set_demand(false);
+                }
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MODE_OFF: u8 = 0;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MODE_REVERSE_CAMERA: u8 = 1;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MODE_CRASH_BANNER_BASE: u8 = 2;
+
+fn encode_mode_byte(mode: DrmFailoverMode) -> u8 {
+    match mode {
+        DrmFailoverMode::Off => MODE_OFF,
+        DrmFailoverMode::ReverseCamera => MODE_REVERSE_CAMERA,
+        DrmFailoverMode::CrashLoopBanner { crashes } => {
+            MODE_CRASH_BANNER_BASE.saturating_add(crashes.min(250))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn decode_mode_byte(raw: u8) -> DrmFailoverMode {
+    match raw {
+        MODE_OFF => DrmFailoverMode::Off,
+        MODE_REVERSE_CAMERA => DrmFailoverMode::ReverseCamera,
+        v => DrmFailoverMode::CrashLoopBanner {
+            crashes: v.saturating_sub(MODE_CRASH_BANNER_BASE),
+        },
+    }
+}
+
+/// Compact 5x7 pixel bitmap glyph lookup (uppercase ASCII + digits + minimal punctuation,
+/// ~240 bytes total — keeps stripped ARMv7 `mzdd` tiny with zero external font libraries).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const fn glyph_5x7(ch: u8) -> [u8; 7] {
+    match ch {
+        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        b'3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        b'6' => [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
+        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        b':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        _ => [0x00; 7],
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn draw_text_5x7(
+    dst: &mut [u32],
+    stride_px: usize,
+    x0: usize,
+    y0: usize,
+    scale: usize,
+    color: u32,
+    text: &str,
+) {
+    let mut cx = x0;
+    for b in text.bytes() {
+        let rows = glyph_5x7(b.to_ascii_uppercase());
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5usize {
+                if (bits & (1u8 << (4 - rx))) != 0 {
+                    for sy in 0..scale {
+                        let py = y0 + ry * scale + sy;
+                        if py >= SCREEN_H {
+                            continue;
+                        }
+                        let row_base = py * stride_px;
+                        for sx in 0..scale {
+                            let px = cx + rx * scale + sx;
+                            if px < SCREEN_W {
+                                dst[row_base + px] = color;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
+}
+
+/// Render a minimal, zero-dependency crash-loop recovery banner onto an `800x480` XRGB8888
+/// dumb buffer so bad Guest updates NEVER leave the driver staring at a silent black screen.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn render_crash_recovery_banner(dst: &mut [u32], stride_px: usize, crashes: u8) {
+    if stride_px < SCREEN_W || dst.len() < stride_px * SCREEN_H {
+        return;
+    }
+    const BG: u32 = 0x0010_141A;
+    const TOP_BAR: u32 = 0x00B8_3228;
+    const CARD: u32 = 0x001A_212B;
+    const WHITE: u32 = 0x00F2_F5F8;
+    const AMBER: u32 = 0x00F5_B942;
+    const MUTED: u32 = 0x00A8_B4C4;
+
+    for y in 0..SCREEN_H {
+        let base = y * stride_px;
+        let fill = if y < 68 { TOP_BAR } else { BG };
+        dst[base..base + SCREEN_W].fill(fill);
+        if (116..396).contains(&y) {
+            dst[base + 48..base + SCREEN_W - 48].fill(CARD);
+        }
+    }
+
+    draw_text_5x7(dst, stride_px, 48, 20, 4, WHITE, "MZD-KIT RECOVERY");
+    let count_line = format!("GUEST CRASH LOOP ({crashes} FAILURES)");
+    draw_text_5x7(dst, stride_px, 76, 150, 3, AMBER, &count_line);
+    draw_text_5x7(
+        dst,
+        stride_px,
+        76,
+        220,
+        2,
+        WHITE,
+        "REVERSE CAMERA SAFETY REMAINS ACTIVE",
+    );
+    draw_text_5x7(
+        dst,
+        stride_px,
+        76,
+        276,
+        2,
+        MUTED,
+        "HOLD BACK BUTTON 5S FOR STOCK MAZDA OS",
+    );
+    draw_text_5x7(
+        dst,
+        stride_px,
+        76,
+        326,
+        2,
+        MUTED,
+        "OR CHECK MZDCTL DIAG OVER USB",
+    );
+}
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[inline]
@@ -126,7 +422,7 @@ pub(crate) fn blit_cam_shm_to_xrgb8888(shm: &[u8], dst: &mut [u32], stride_px: u
 
     if magic != CAM_SHM_MAGIC
         || pixfmt != CAM_PIXFMT_RGB565_PINGPONG
-        || sig_state == CAM_SIGNAL_WARMING
+        || sig_state == CAM_SHM_SIGNAL_WARMING
         || src_w == 0
         || src_h == 0
         || src_w > SCREEN_W
@@ -210,52 +506,74 @@ pub(crate) fn wait_stop(signal: &StopSignal, dur: Duration) -> bool {
     *guard
 }
 
-/// Controller owning the dormant-until-needed DRM-master Reverse failover thread.
-#[derive(Default)]
+/// Controller owning the dormant-until-needed DRM-master Reverse / Recovery failover thread.
 pub struct DrmFailoverController {
     stop_signal: Option<Arc<StopSignal>>,
     handle: Option<JoinHandle<()>>,
     lvds_wake_gen: Arc<AtomicU32>,
+    mode_atomic: Arc<AtomicU8>,
+    cam_shm_path: PathBuf,
+}
+
+impl Default for DrmFailoverController {
+    fn default() -> Self {
+        Self::new(Arc::new(AtomicU32::new(0)), default_camera_shm_path())
+    }
 }
 
 impl DrmFailoverController {
-    /// Construct a failover controller sharing `lvds_wake_gen` so `mzd-lvds` sends cold wake +
-    /// backlight PWM strictly AFTER `FailoverKms::present()` locks the LVDS pixel clock via
-    /// `DRM_IOCTL_MODE_SETCRTC`.
-    pub fn with_lvds_wake_gen(lvds_wake_gen: Arc<AtomicU32>) -> Self {
+    /// Construct a failover controller sharing `lvds_wake_gen` (bumped strictly AFTER
+    /// `DRM_IOCTL_MODE_SETCRTC` locks the LVDS pixel clock) and opening `cam_shm_path`
+    /// (`$MZD_RUN_DIR/camera.shm`, default `/run/mzd/camera.shm`).
+    pub fn new(lvds_wake_gen: Arc<AtomicU32>, cam_shm_path: PathBuf) -> Self {
         Self {
             stop_signal: None,
             handle: None,
             lvds_wake_gen,
+            mode_atomic: Arc::new(AtomicU8::new(MODE_OFF)),
+            cam_shm_path,
         }
     }
 
-    pub fn set_active(&mut self, active: bool) {
-        if active {
-            if self.handle.is_some() {
-                return;
-            }
-            let signal = Arc::new((Mutex::new(false), Condvar::new()));
-            let bg = Arc::clone(&signal);
-            let wake_gen = Arc::clone(&self.lvds_wake_gen);
-            if let Ok(h) = thread::Builder::new()
-                .name("mzd-drm-failover".into())
-                .spawn(move || {
-                    #[cfg(target_os = "linux")]
-                    linux_kms::run_failover_loop(&bg, &wake_gen);
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        let _ = &wake_gen;
-                        while !wait_stop(&bg, Duration::from_millis(25)) {}
-                    }
-                })
-            {
-                self.stop_signal = Some(signal);
-                self.handle = Some(h);
-            }
-        } else {
+    pub fn set_mode(&mut self, mode: DrmFailoverMode) {
+        self.mode_atomic
+            .store(encode_mode_byte(mode), Ordering::Release);
+        if mode == DrmFailoverMode::Off {
             self.stop();
+            return;
         }
+        if self.handle.is_some() {
+            return;
+        }
+        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let bg = Arc::clone(&signal);
+        let wake_gen = Arc::clone(&self.lvds_wake_gen);
+        let mode_bg = Arc::clone(&self.mode_atomic);
+        let shm_path = self.cam_shm_path.clone();
+        if let Ok(h) = thread::Builder::new()
+            .name("mzd-drm-failover".into())
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                linux_kms::run_failover_loop(&bg, &wake_gen, &mode_bg, &shm_path);
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (&wake_gen, &mode_bg, &shm_path);
+                    while !wait_stop(&bg, Duration::from_millis(25)) {}
+                }
+            })
+        {
+            self.stop_signal = Some(signal);
+            self.handle = Some(h);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_active(&mut self, active: bool) {
+        self.set_mode(if active {
+            DrmFailoverMode::ReverseCamera
+        } else {
+            DrmFailoverMode::Off
+        });
     }
 
     /// Wake the failover thread immediately via `Condvar` and join it synchronously so
@@ -287,18 +605,18 @@ impl Drop for DrmFailoverController {
 #[cfg(target_os = "linux")]
 mod linux_kms {
     use super::{
-        blit_cam_shm_to_xrgb8888, CAM_SHM_DEMAND_BYTE_OFFSET, CAM_SHM_TOTAL_BYTES, SCREEN_H,
-        SCREEN_W,
+        blit_cam_shm_to_xrgb8888, decode_mode_byte, render_crash_recovery_banner,
+        CAM_SHM_TOTAL_BYTES, SCREEN_H, SCREEN_W,
     };
+    use mzdd_core::engine::DrmFailoverMode;
     use std::fs::{self, File, OpenOptions};
     use std::io;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::{AsRawFd, RawFd};
+    use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
     use std::time::Duration;
-
-    const CAM_SHM_PATH: &str = "/dev/shm/greenlight-camera.bgra";
 
     // Exact Linux UAPI DRM ioctl numbers (verified against mainline Linux 7 headers)
     const DRM_IOCTL_DROP_MASTER: libc::c_ulong = 0x0000_641f;
@@ -670,15 +988,26 @@ mod linux_kms {
             let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
         }
 
-        fn present(&mut self, cam_shm: Option<&[u8]>) -> bool {
+        fn present(&mut self, mode: DrmFailoverMode, cam_shm: Option<&[u8]>) -> bool {
             let back = 1 - self.front;
             let buf = &self.bufs[back];
             let stride_px = buf.pitch / 4;
             let dst = unsafe { std::slice::from_raw_parts_mut(buf.map, stride_px * SCREEN_H) };
 
-            let painted = cam_shm.is_some_and(|shm| blit_cam_shm_to_xrgb8888(shm, dst, stride_px));
-            if !painted {
-                dst.fill(0);
+            match mode {
+                DrmFailoverMode::ReverseCamera => {
+                    let painted =
+                        cam_shm.is_some_and(|shm| blit_cam_shm_to_xrgb8888(shm, dst, stride_px));
+                    if !painted {
+                        dst.fill(0);
+                    }
+                }
+                DrmFailoverMode::CrashLoopBanner { crashes } => {
+                    render_crash_recovery_banner(dst, stride_px, crashes);
+                }
+                DrmFailoverMode::Off => {
+                    dst.fill(0);
+                }
             }
 
             let conn = self.conn_id;
@@ -710,48 +1039,31 @@ mod linux_kms {
 
     struct CamShmMap {
         _file: File,
+        path: PathBuf,
         ptr: *mut u8,
-        writable: bool,
         dev: u64,
         ino: u64,
     }
 
     impl CamShmMap {
-        /// Open `/dev/shm/greenlight-camera.bgra` strictly with `O_NOFOLLOW` + regular-file check.
-        /// Maps RW when permitted so `drm_failover` can assert `hdr->reserved[0] = 1` (`demand`)
-        /// while active (causing `mzd-cam` to stream live RGB565 frames even when `camera.sock`
-        /// has `ipc == 0`), and clears `demand = 0` cleanly on drop.
-        fn open() -> Option<Self> {
-            let (file, writable) = match OpenOptions::new()
+        /// Open `$MZD_RUN_DIR/camera.shm` read-only with `O_NOFOLLOW` + regular-file check.
+        /// `CamShmHeader::demand` is driven solely by `mzdd`'s [`super::CamDemandDriver`] so
+        /// `drm_failover` never clobbers `demand = 1` when handing DRM master back to a Guest.
+        fn open(path: &Path) -> Option<Self> {
+            let file = OpenOptions::new()
                 .read(true)
-                .write(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(CAM_SHM_PATH)
-            {
-                Ok(f) => (f, true),
-                Err(_) => (
-                    OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                        .open(CAM_SHM_PATH)
-                        .ok()?,
-                    false,
-                ),
-            };
+                .open(path)
+                .ok()?;
             let meta = file.metadata().ok()?;
             if !meta.file_type().is_file() || (meta.len() as usize) < CAM_SHM_TOTAL_BYTES {
                 return None;
             }
-            let prot = if writable {
-                libc::PROT_READ | libc::PROT_WRITE
-            } else {
-                libc::PROT_READ
-            };
             let ptr = unsafe {
                 libc::mmap(
                     ptr::null_mut(),
                     CAM_SHM_TOTAL_BYTES,
-                    prot,
+                    libc::PROT_READ,
                     libc::MAP_SHARED,
                     file.as_raw_fd(),
                     0,
@@ -760,30 +1072,17 @@ mod linux_kms {
             if ptr == libc::MAP_FAILED {
                 return None;
             }
-            let map = Self {
+            Some(Self {
                 _file: file,
+                path: path.to_path_buf(),
                 ptr: ptr as *mut u8,
-                writable,
                 dev: meta.dev(),
                 ino: meta.ino(),
-            };
-            map.set_demand(true);
-            Some(map)
-        }
-
-        fn set_demand(&self, on: bool) {
-            if self.writable {
-                // SAFETY: `self.ptr` is page-aligned RW mmap >= CAM_SHM_TOTAL_BYTES; offset 28
-                // (`reserved[0]`) is 4-byte aligned and matches `volatile uint32_t *demand_ptr`
-                // in `bsp/daemons/mzd-cam/mzd_cam.c`.
-                let demand =
-                    unsafe { &*(self.ptr.add(CAM_SHM_DEMAND_BYTE_OFFSET) as *const AtomicU32) };
-                demand.store(u32::from(on), Ordering::Release);
-            }
+            })
         }
 
         fn matches_current_inode(&self) -> bool {
-            let Ok(meta) = fs::symlink_metadata(CAM_SHM_PATH) else {
+            let Ok(meta) = fs::symlink_metadata(&self.path) else {
                 return false;
             };
             meta.file_type().is_file()
@@ -799,20 +1098,28 @@ mod linux_kms {
 
     impl Drop for CamShmMap {
         fn drop(&mut self) {
-            self.set_demand(false);
             unsafe {
                 let _ = libc::munmap(self.ptr as *mut libc::c_void, CAM_SHM_TOTAL_BYTES);
             }
         }
     }
 
-    pub fn run_failover_loop(signal: &super::StopSignal, lvds_wake_gen: &AtomicU32) {
+    pub fn run_failover_loop(
+        signal: &super::StopSignal,
+        lvds_wake_gen: &AtomicU32,
+        mode_atomic: &AtomicU8,
+        cam_shm_path: &Path,
+    ) {
         let mut kms: Option<FailoverKms> = None;
         let mut cam_map: Option<CamShmMap> = None;
         let mut tick: u32 = 0;
         let mut woke_this_kms = false;
 
         while !super::is_stopped(signal) {
+            let mode = decode_mode_byte(mode_atomic.load(Ordering::Acquire));
+            if mode == DrmFailoverMode::Off {
+                break;
+            }
             if kms.is_none() {
                 kms = FailoverKms::open();
                 woke_this_kms = false;
@@ -824,23 +1131,24 @@ mod linux_kms {
                 }
             }
 
-            // Re-open or refresh camera SHM on late `mzd-cam` start or restart (inode change).
-            if cam_map.is_none()
-                || (tick % 15 == 0 && !cam_map.as_ref().unwrap().matches_current_inode())
-            {
-                cam_map = CamShmMap::open();
-            }
+            let slice = if mode == DrmFailoverMode::ReverseCamera {
+                // Re-open or refresh `/run/mzd/camera.shm` on late `mzd-cam` start or restart.
+                if cam_map.is_none()
+                    || (tick % 15 == 0 && !cam_map.as_ref().unwrap().matches_current_inode())
+                {
+                    cam_map = CamShmMap::open(cam_shm_path);
+                }
+                cam_map.as_ref().map(CamShmMap::as_slice)
+            } else {
+                None
+            };
             tick = tick.wrapping_add(1);
 
-            if let Some(ref map) = cam_map {
-                map.set_demand(true);
-            }
-            let slice = cam_map.as_ref().map(CamShmMap::as_slice);
             if let Some(ref mut k) = kms {
-                if k.present(slice) {
+                if k.present(mode, slice) {
                     if !woke_this_kms {
                         // First DRM_IOCTL_MODE_SETCRTC succeeded -> LVDS pixel clock is locked;
-                        // signal `mzd-lvds` to send cold-wake + Reverse-floor backlight PWM!
+                        // signal `mzd-lvds` to send cold-wake + backlight PWM!
                         woke_this_kms = true;
                         lvds_wake_gen.fetch_add(1, Ordering::Release);
                     }
@@ -850,7 +1158,11 @@ mod linux_kms {
                     woke_this_kms = false;
                 }
             }
-            if super::wait_stop(signal, Duration::from_millis(33)) {
+            let sleep_ms = match mode {
+                DrmFailoverMode::ReverseCamera => 33,
+                DrmFailoverMode::CrashLoopBanner { .. } | DrmFailoverMode::Off => 100,
+            };
+            if super::wait_stop(signal, Duration::from_millis(sleep_ms)) {
                 break;
             }
         }
@@ -902,12 +1214,12 @@ mod tests {
         write_u32(&mut shm, 36, 2); // reserved[2] = sig_state (2 = LOCKED)
         write_u32(&mut shm, 40, 1); // reserved[3] = active_slot (slot 1)
         write_u32(&mut shm, 44, CAM_PIXFMT_RGB565_PINGPONG); // reserved[4] = 1
-        write_u32(&mut shm, 48, CAM_SHM_SLOT_STRIDE as u32); // reserved[5] = 0xA9000
+        write_u32(&mut shm, 48, CAM_SHM_SLOT_STRIDE_BYTES as u32); // reserved[5] = 0xA9000
 
         // Paint slot 0 pure red (inactive) and slot 1 pure green at top-left, pure blue at bottom-right
         let slot0 = CAM_SHM_SLOT0_OFFSET;
         shm[slot0..slot0 + 2].copy_from_slice(&0xF800u16.to_le_bytes());
-        let slot1 = CAM_SHM_SLOT0_OFFSET + CAM_SHM_SLOT_STRIDE;
+        let slot1 = CAM_SHM_SLOT0_OFFSET + CAM_SHM_SLOT_STRIDE_BYTES;
         shm[slot1..slot1 + 2].copy_from_slice(&0x07E0u16.to_le_bytes());
         let last_px = slot1 + (720 * 480 - 1) * 2;
         shm[last_px..last_px + 2].copy_from_slice(&0x001Fu16.to_le_bytes());
@@ -926,7 +1238,7 @@ mod tests {
         );
 
         // Warming signal (`sig_state == 1`) MUST fail closed (paint black, never stale frames!)
-        write_u32(&mut shm, 36, CAM_SIGNAL_WARMING);
+        write_u32(&mut shm, 36, CAM_SHM_SIGNAL_WARMING);
         assert!(!blit_cam_shm_to_xrgb8888(&shm, &mut dst, stride_px));
 
         // Legacy/mock (`sig_state == 0`) with valid frame_seq > 0 blits cleanly
@@ -939,5 +1251,113 @@ mod tests {
         write_u32(&mut shm, 8, 42);
         write_u32(&mut shm, 44, 0);
         assert!(!blit_cam_shm_to_xrgb8888(&shm, &mut dst, stride_px));
+
+        // Crash-loop recovery banner paints top warning bar + crisp bitmap text without panic
+        render_crash_recovery_banner(&mut dst, stride_px, 3);
+        assert_eq!(dst[0], 0x00B8_3228);
+        assert!(dst.contains(&0x00F2_F5F8));
+        assert!(dst.contains(&0x00F5_B942));
+    }
+
+    #[test]
+    fn cam_demand_driver_tracks_reverse_independent_of_drm_failover_and_hardens_shm() {
+        use mzd_protocol::{HalCommand, GUEST_CAP_REVERSE_RENDER};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mzdd-cam-demand-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let shm_path = dir.join("camera.shm");
+
+        let read_demand = |p: &Path| -> u32 {
+            let data = fs::read(p).unwrap();
+            u32::from_le_bytes(data[28..32].try_into().unwrap())
+        };
+        let write_valid_hdr = |p: &Path| {
+            let mut hdr = vec![0u8; CAM_SHM_HEADER_SIZE];
+            hdr[0..4].copy_from_slice(&CAM_SHM_MAGIC.to_le_bytes());
+            hdr[24..28].copy_from_slice(&3u32.to_le_bytes());
+            let mut f = File::create(p).unwrap();
+            f.write_all(&hdr).unwrap();
+            f.sync_all().unwrap();
+        };
+
+        // 1. Rejects symlink, truncated file, and bad magic fail-closed.
+        let decoy = dir.join("decoy.shm");
+        write_valid_hdr(&decoy);
+        symlink(&decoy, &shm_path).unwrap();
+        let mut drv = CamDemandDriver::new(shm_path.clone());
+        assert!(!drv.sync(true), "must reject symlink camera.shm");
+        assert!(!drv.is_synced(true));
+        assert_eq!(read_demand(&decoy), 0);
+        fs::remove_file(&shm_path).unwrap();
+
+        fs::write(&shm_path, [0u8; 32]).unwrap();
+        assert!(!drv.sync(true), "must reject truncated < 64 B camera.shm");
+        fs::write(&shm_path, [0u8; CAM_SHM_HEADER_SIZE]).unwrap();
+        assert!(!drv.sync(true), "must reject bad CAM_SHM_MAGIC");
+        fs::remove_file(&shm_path).unwrap();
+
+        // 2. Late mzd-cam start while CAP_REVERSE_RENDER=1 Guest holds DRM (drm_failover == Off!):
+        //    demand MUST transition 0 -> 1 -> 0 strictly on fused REVERSE_ACTIVE!
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), Arc::clone(&rev));
+        eng.on_guest_count_changed(1, 50);
+        let (_, _) = eng.handle_command_from_peer(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER,
+            },
+            Some(unsafe { libc::getpid() } + 100),
+            1,
+            100,
+        );
+        let _ = eng.on_gpio43_edge(true, 200);
+        assert_eq!(
+            eng.drm_failover_mode(),
+            DrmFailoverMode::Off,
+            "CAP_REVERSE_RENDER=1 Guest owns DRM"
+        );
+        assert!(rev.is_effective_reverse());
+        // camera.shm doesn't exist yet -> sync returns false so main loop retries promptly
+        assert!(!drv.sync(rev.is_effective_reverse()));
+        assert!(!drv.is_synced(true));
+
+        // mzd-cam creates camera.shm -> next sync asserts demand = 1 even though drm_failover == Off!
+        write_valid_hdr(&shm_path);
+        assert!(drv.sync(rev.is_effective_reverse()));
+        assert!(drv.is_synced(true));
+        assert_eq!(read_demand(&shm_path), 1);
+
+        // mzd-cam restarts and replaces camera.shm with a fresh inode (demand = 0) -> re-opens & restores 1!
+        let tmp_new = dir.join("camera.shm.new");
+        write_valid_hdr(&tmp_new);
+        fs::rename(&tmp_new, &shm_path).unwrap();
+        assert_eq!(read_demand(&shm_path), 0);
+        assert!(drv.sync(rev.is_effective_reverse()));
+        assert_eq!(read_demand(&shm_path), 1);
+
+        // Reverse disengages (still drm_failover == Off) -> demand clears cleanly to 0!
+        let _ = eng.on_gpio43_edge(false, 400);
+        assert!(!rev.is_effective_reverse());
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+        assert!(drv.sync(rev.is_effective_reverse()));
+        assert_eq!(read_demand(&shm_path), 0);
+
+        // 3. Re-assert demand = 1 and verify Drop clears it back to 0 cleanly!
+        assert!(drv.sync(true));
+        assert_eq!(read_demand(&shm_path), 1);
+        drop(drv);
+        assert_eq!(read_demand(&shm_path), 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

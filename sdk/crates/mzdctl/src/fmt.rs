@@ -5,11 +5,12 @@
 //! `/run/mzd/*` wire sockets remain 100% pure binary C-ABI + TLV.
 
 use mzd_protocol::{
-    AckStatus, AudioEqParam, AudioStream, CarKey, GuestStorageBacking, HalAck, HalEvent, HalFrame,
-    HalHello, IgnitionState, InputKind, InputPhase, InterlockBlock, MzdFlags, MzdInputEvent,
-    RadioBand, ReverseSource, RotaryId, ShutdownReason, StateSnapshot, VehicleGear,
-    VehicleSettingValue, VideoStandard, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE,
-    INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    AckStatus, AudioEqParam, AudioStream, CarKey, DrmYieldReason, GuestStorageBacking, HalAck,
+    HalEvent, HalFrame, HalHello, IgnitionState, InputKind, InputPhase, InterlockBlock, MzdFlags,
+    MzdInputEvent, RadioBand, ReverseSource, RotaryId, ShutdownReason, StateSnapshot, VehicleGear,
+    VehicleRegion, VehicleSettingValue, VideoStandard, VolumeEventOrigin, INPUT_FLAG_L1_CONSUMED,
+    INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
+    INPUT_FLAG_WAKE_CONSUMED,
 };
 use std::fmt::Write as _;
 
@@ -196,6 +197,31 @@ fn phase_name(p: u8) -> &'static str {
     }
 }
 
+fn region_name(r: VehicleRegion) -> &'static str {
+    match r {
+        VehicleRegion::Unknown => "unknown",
+        VehicleRegion::NorthAmerica => "na",
+        VehicleRegion::Europe => "eu",
+        VehicleRegion::Japan => "jp",
+    }
+}
+
+fn yield_reason_name(r: DrmYieldReason) -> &'static str {
+    match r {
+        DrmYieldReason::Reverse => "reverse",
+        DrmYieldReason::Recovery => "recovery",
+    }
+}
+
+fn volume_origin_name(o: VolumeEventOrigin) -> &'static str {
+    match o {
+        VolumeEventOrigin::UserKnob => "user_knob",
+        VolumeEventOrigin::UserSwc => "user_swc",
+        VolumeEventOrigin::UserMute => "user_mute",
+        VolumeEventOrigin::HardwareSync => "hardware_sync",
+    }
+}
+
 pub fn active_flag_names(flags: u32) -> Vec<&'static str> {
     const TABLE: &[(u32, &str)] = &[
         (MzdFlags::REVERSE_GPIO, "reverse_gpio"),
@@ -214,6 +240,9 @@ pub fn active_flag_names(flags: u32) -> Vec<&'static str> {
         (MzdFlags::PARKING_BRAKE, "parking_brake"),
         (MzdFlags::DUCKED, "ducked"),
         (MzdFlags::CAMERA_LOCKED, "camera_locked"),
+        (MzdFlags::GUEST_READY, "guest_ready"),
+        (MzdFlags::BT_PAIRING_ACTIVE, "bt_pairing_active"),
+        (MzdFlags::CRASH_RECOVERY, "crash_recovery"),
     ];
     TABLE
         .iter()
@@ -381,6 +410,9 @@ pub fn format_input_event_text(ev: &MzdInputEvent) -> String {
     if (ev.flags & INPUT_FLAG_STEALTH_DARK) != 0 {
         flags.push("stealth");
     }
+    if (ev.flags & INPUT_FLAG_L1_CONSUMED) != 0 {
+        flags.push("l1_consumed");
+    }
     let fstr = if flags.is_empty() {
         String::new()
     } else {
@@ -479,15 +511,20 @@ pub fn format_hal_frame_text(frame: &HalFrame) -> String {
 
 fn format_hello_text(h: &HalHello) -> String {
     format!(
-        "[hal]   hello board={} display={}x{} max_vol={} bose={} cam={} carplay={} tuner={} storage={}:{} ({}B)",
+        "[hal]   hello board={} region={} display={}x{} max_vol={} bose={} hud={} cam={} carplay={} tuner={} boot1={}B eq_mask=0x{:X} bcm_mask=0x{:X} storage={}:{} ({}B)",
         h.board_id,
+        region_name(h.region),
         h.display[0],
         h.display[1],
         h.max_volume,
         h.bose_amp,
+        h.has_hud,
         h.has_backup_camera,
         h.has_carplay,
         h.has_tuner,
+        h.boot1_bytes,
+        h.verified_eq_mask,
+        h.verified_bcm_mask,
         storage_name(h.guest_storage.backing),
         h.guest_storage.path,
         h.guest_storage.quota_bytes
@@ -662,9 +699,13 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
             address, name, passkey
         ),
         HalEvent::BtSspCleared => "[hal]   bt_ssp_cleared".to_string(),
-        HalEvent::VehicleSetting { key, value } => match value {
-            VehicleSettingValue::Bool(b) => format!("[hal]   vehicle_setting {key}={b}"),
-            VehicleSettingValue::Int(v) => format!("[hal]   vehicle_setting {key}={v}"),
+        HalEvent::VehicleSetting { key_id, key, value } => match value {
+            VehicleSettingValue::Bool(b) => {
+                format!("[hal]   vehicle_setting id={} {key}={b}", *key_id as u16)
+            }
+            VehicleSettingValue::Int(v) => {
+                format!("[hal]   vehicle_setting id={} {key}={v}", *key_id as u16)
+            }
         },
         HalEvent::Lifecycle {
             storage,
@@ -682,21 +723,54 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
             first_boot_notice,
             interlock_name(*interlock_block)
         ),
+        HalEvent::VolumeUi(ui) => format!(
+            "[hal]   volume_ui display={} latched={} level={}/{} muted={} overlay={} origin={}",
+            stream_name(ui.display_stream as u8),
+            stream_name(ui.latched_stream as u8),
+            ui.level,
+            ui.max_level,
+            ui.music_muted,
+            ui.show_overlay,
+            volume_origin_name(ui.event_origin)
+        ),
+        HalEvent::YieldDrmMaster {
+            reason,
+            deadline_ms,
+        } => format!(
+            "[hal]   yield_drm_master reason={} deadline_ms={deadline_ms}",
+            yield_reason_name(*reason)
+        ),
+        HalEvent::FlightRecorder {
+            chunk_index,
+            total_chunks,
+            total_entries,
+            dropped_entries,
+            text,
+        } => format!(
+            "[hal]   flight_recorder chunk={}/{total_chunks} entries={total_entries} dropped={dropped_entries} bytes={}",
+            chunk_index + 1,
+            text.len()
+        ),
     }
 }
 
 pub fn format_hal_frame_json(frame: &HalFrame) -> String {
     match frame {
         HalFrame::Hello(h) => format!(
-            "{{\"source\":\"hal\",\"type\":\"hello\",\"board_id\":{},\"display\":[{},{}],\"max_volume\":{},\"bose_amp\":{},\"has_backup_camera\":{},\"has_carplay\":{},\"has_tuner\":{},\"storage_backing\":{},\"storage_path\":{},\"storage_quota_bytes\":{}}}",
+            "{{\"source\":\"hal\",\"type\":\"hello\",\"board_id\":{},\"region\":{},\"display\":[{},{}],\"max_volume\":{},\"bose_amp\":{},\"has_hud\":{},\"has_backup_camera\":{},\"has_carplay\":{},\"has_tuner\":{},\"boot1_bytes\":{},\"verified_eq_mask\":{},\"verified_bcm_mask\":{},\"storage_backing\":{},\"storage_path\":{},\"storage_quota_bytes\":{}}}",
             json_escape(&h.board_id),
+            json_escape(region_name(h.region)),
             h.display[0],
             h.display[1],
             h.max_volume,
             h.bose_amp,
+            h.has_hud,
             h.has_backup_camera,
             h.has_carplay,
             h.has_tuner,
+            h.boot1_bytes,
+            h.verified_eq_mask,
+            h.verified_bcm_mask,
             json_escape(storage_name(h.guest_storage.backing)),
             json_escape(&h.guest_storage.path),
             h.guest_storage.quota_bytes
@@ -872,13 +946,14 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             json_escape(name)
         ),
         HalEvent::BtSspCleared => "{\"source\":\"hal\",\"type\":\"bt_ssp_cleared\"}".to_string(),
-        HalEvent::VehicleSetting { key, value } => {
+        HalEvent::VehicleSetting { key_id, key, value } => {
             let v = match value {
                 VehicleSettingValue::Bool(b) => b.to_string(),
                 VehicleSettingValue::Int(i) => i.to_string(),
             };
             format!(
-                "{{\"source\":\"hal\",\"type\":\"vehicle_setting\",\"key\":{},\"value\":{v}}}",
+                "{{\"source\":\"hal\",\"type\":\"vehicle_setting\",\"key_id\":{},\"key\":{},\"value\":{v}}}",
+                *key_id as u16,
                 json_escape(key)
             )
         }
@@ -893,6 +968,33 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             "{{\"source\":\"hal\",\"type\":\"lifecycle\",\"storage\":{},\"can_reboot_stock\":{can_reboot_stock},\"can_uninstall\":{can_uninstall},\"usb_update_ready\":{usb_update_ready},\"first_boot_notice\":{first_boot_notice},\"interlock_block\":{}}}",
             json_escape(storage_name(*storage)),
             json_escape(interlock_name(*interlock_block))
+        ),
+        HalEvent::VolumeUi(ui) => format!(
+            "{{\"source\":\"hal\",\"type\":\"volume_ui\",\"display_stream\":{},\"latched_stream\":{},\"level\":{},\"max_level\":{},\"music_muted\":{},\"show_overlay\":{},\"event_origin\":{}}}",
+            json_escape(stream_name(ui.display_stream as u8)),
+            json_escape(stream_name(ui.latched_stream as u8)),
+            ui.level,
+            ui.max_level,
+            ui.music_muted,
+            ui.show_overlay,
+            json_escape(volume_origin_name(ui.event_origin))
+        ),
+        HalEvent::YieldDrmMaster {
+            reason,
+            deadline_ms,
+        } => format!(
+            "{{\"source\":\"hal\",\"type\":\"yield_drm_master\",\"reason\":{},\"deadline_ms\":{deadline_ms}}}",
+            json_escape(yield_reason_name(*reason))
+        ),
+        HalEvent::FlightRecorder {
+            chunk_index,
+            total_chunks,
+            total_entries,
+            dropped_entries,
+            text,
+        } => format!(
+            "{{\"source\":\"hal\",\"type\":\"flight_recorder\",\"chunk_index\":{chunk_index},\"total_chunks\":{total_chunks},\"total_entries\":{total_entries},\"dropped_entries\":{dropped_entries},\"text\":{}}}",
+            json_escape(text)
         ),
     }
 }

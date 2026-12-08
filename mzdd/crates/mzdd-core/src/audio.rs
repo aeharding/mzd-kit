@@ -2,8 +2,10 @@
 //! Board-agnostic Audio Normalizer (Bose/External TAU + Standard Line DSP, EQ, & Auto Mic Bias).
 
 use crate::bus::HwBusCommand;
+use crate::prefs::HwPrefs;
 use mzd_protocol::{
     AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, CapabilitySupport, HalEvent,
+    VolumeEventOrigin, VolumeUiEvent,
 };
 use std::collections::BTreeMap;
 
@@ -23,6 +25,9 @@ pub const TAU_LAST_MODE_WAIT_TIMEOUT_MS: u64 = 600;
 pub const STICKY_LATCH_MS: u64 = 2_500;
 /// Minimum audible step for Nav/Voice/Call prompts (`4`).
 pub const PROMPT_MIN_VOLUME: u8 = 4;
+/// Initial TAU `0x019b` boot-burst deglitching window (`500 ms`): swallows double-`0x019b`
+/// boot reports so the volume overlay NEVER pops up unsolicited at boot.
+pub const AMP_BOOT_SETTLE_MS: u64 = 500;
 
 pub const fn eq_param_bounds(param: AudioEqParam) -> (i8, i8, bool) {
     match param {
@@ -260,6 +265,8 @@ pub struct AudioController {
     sticky_stream: Option<(AudioStream, u64)>,
     mic_enabled: bool,
     eq: BTreeMap<AudioEqParam, i8>,
+    first_amp_rx_ms: Option<u64>,
+    last_external_amp_stream: Option<AudioStream>,
     pub tau_gate: TauRouteGate,
     pub tau_router: TauAudioStreamRouter,
 }
@@ -296,8 +303,75 @@ impl AudioController {
             sticky_stream: None,
             mic_enabled: false,
             eq,
+            first_amp_rx_ms: None,
+            last_external_amp_stream: None,
             tau_gate: TauRouteGate::default(),
             tau_router: TauAudioStreamRouter::default(),
+        }
+    }
+
+    pub fn is_music_muted(&self) -> bool {
+        self.music_muted
+    }
+
+    pub fn media_volume(&self) -> u8 {
+        self.media_vol
+    }
+
+    pub fn nav_volume(&self) -> u8 {
+        self.nav_vol
+    }
+
+    pub fn call_volume(&self) -> u8 {
+        self.call_vol
+    }
+
+    pub fn eq_values(&self) -> &BTreeMap<AudioEqParam, i8> {
+        &self.eq
+    }
+
+    pub fn verified_eq_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for desc in self.eq_descriptors() {
+            if desc.support == CapabilitySupport::Verified {
+                mask |= desc.param.mask_bit();
+            }
+        }
+        mask
+    }
+
+    /// Hydrate audio volumes, mute state, and EQ from persisted [`HwPrefs`].
+    pub fn apply_prefs(&mut self, prefs: &HwPrefs) {
+        let max = self.max_volume();
+        self.media_vol = prefs.media_vol.min(max);
+        self.nav_vol = prefs.nav_vol.clamp(PROMPT_MIN_VOLUME, max);
+        self.call_vol = prefs.call_vol.clamp(PROMPT_MIN_VOLUME, max);
+        self.music_muted = prefs.music_muted;
+        for (&param, &val) in &prefs.eq {
+            let (min, max_v, bose_only) = eq_param_bounds(param);
+            if bose_only && !self.bose_amp {
+                continue;
+            }
+            self.eq.insert(param, val.clamp(min, max_v));
+        }
+    }
+
+    /// Build a deglitched [`VolumeUiEvent`] for the Guest volume overlay.
+    pub fn volume_ui_event(
+        &self,
+        display_stream: AudioStream,
+        now_ms: u64,
+        show_overlay: bool,
+        event_origin: VolumeEventOrigin,
+    ) -> VolumeUiEvent {
+        VolumeUiEvent {
+            display_stream,
+            latched_stream: self.latched_stream(now_ms),
+            level: self.stream_volume(display_stream),
+            max_level: self.max_volume(),
+            music_muted: self.music_muted,
+            show_overlay,
+            event_origin,
         }
     }
 
@@ -401,6 +475,7 @@ impl AudioController {
             self.sticky_stream = Some((target, now_ms.saturating_add(STICKY_LATCH_MS)));
         }
         let applied = self.set_stream_vol_clamped(target, level);
+        self.last_external_amp_stream = Some(target);
         let mut tx = Vec::new();
         if self.bose_amp && !self.stealth_muted && target == self.active_stream() {
             tx.push(HwBusCommand::TauVolume(applied));
@@ -462,13 +537,24 @@ impl AudioController {
         tx
     }
 
+    /// Ingest a hardware TAU/Bose `0x019b` (`AmpStatus2`) status frame and return a deglitched
+    /// [`VolumeUiEvent`]:
+    /// - Swallows the initial `500 ms` double-`0x019b` boot burst (`show_overlay = false`).
+    /// - Silently syncs stream-switch echoes (`last_external_amp_stream != Some(stream)`) and
+    ///   unchanged echo frames (`show_overlay = false`) with zero timer blind spot!
     pub fn on_amp_volume_status(
         &mut self,
         stream: AudioStream,
         volume: Option<u8>,
         sw_mute: Option<bool>,
         now_ms: u64,
-    ) {
+    ) -> VolumeUiEvent {
+        let first_rx = *self.first_amp_rx_ms.get_or_insert(now_ms);
+        let in_boot_burst = now_ms.saturating_sub(first_rx) < AMP_BOOT_SETTLE_MS;
+        let stream_switched = self.last_external_amp_stream != Some(stream);
+        let prev_vol = self.stream_volume(stream);
+        let prev_mute = self.music_muted;
+
         if let Some(v) = volume {
             self.set_stream_vol_clamped(stream, v);
         }
@@ -480,6 +566,27 @@ impl AudioController {
         if stream != AudioStream::Media {
             self.sticky_stream = Some((stream, now_ms.saturating_add(STICKY_LATCH_MS)));
         }
+        self.last_external_amp_stream = Some(stream);
+
+        let changed = self.stream_volume(stream) != prev_vol
+            || (stream == AudioStream::Media && self.music_muted != prev_mute);
+        let show_overlay = !in_boot_burst && !stream_switched && changed;
+        // Drive #9a deglitching: a silent prompt-end Media frame arriving while Nav/Voice/Call is
+        // still latched updates Media state in the background without mutating the still-open
+        // Nav/Voice/Call slider (`display_stream` stays pinned to `latched`).
+        let latched = self.latched_stream(now_ms);
+        let display_stream =
+            if !show_overlay && stream == AudioStream::Media && latched != AudioStream::Media {
+                latched
+            } else {
+                stream
+            };
+        self.volume_ui_event(
+            display_stream,
+            now_ms,
+            show_overlay,
+            VolumeEventOrigin::HardwareSync,
+        )
     }
 
     pub fn set_eq(

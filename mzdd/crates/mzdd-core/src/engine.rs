@@ -4,37 +4,68 @@
 use crate::audio::{AudioController, AudioHwTarget, CachedLastMode};
 use crate::backlight::BacklightController;
 use crate::bus::{HwBusCommand, HwBusEvent};
+use crate::flight::{FlightRecorder, FLIGHT_RECORDER_CHUNK_BYTES};
 use crate::power::{
     evaluate_lifecycle_interlock, CameraPowerPolicy, EscapeHatchDetector, InterlockInputs,
     PowerAction, PowerConfig, PowerSupervisor, VIP_ALIVE_MAX_AGE_MS,
 };
+use crate::prefs::HwPrefs;
 use crate::reverse::{DualSourceReverse, VipReverseDebouncer};
 use crate::tuner::{OemBusTxPolicy, OemControls, TunerController};
 use mzd_protocol::{
-    AckStatus, BluetoothDevice, CameraSignalState, CarKey, GuestStorageBacking, GuestStorageInfo,
-    HalAck, HalCommand, HalEvent, HalHello, InputKind, InputPhase, InterlockBlock, MzdFlags,
-    MzdInputEvent, ReverseSource, RotaryId, SimInject, StateSnapshot, VehicleGear, VideoStandard,
-    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    AckStatus, AudioStream, BluetoothDevice, CameraSignalState, CarKey, DrmYieldReason,
+    GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand, HalEvent, HalHello, InputKind,
+    InputPhase, InterlockBlock, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, SimInject,
+    StateSnapshot, VehicleGear, VehicleRegion, VideoStandard, VolumeEventOrigin,
+    GUEST_CAP_REVERSE_RENDER, INPUT_FLAG_L1_CONSUMED, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
+    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
 };
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Guest heartbeat liveness timeout (`3 s`) used to trigger crash-proof DRM failover in Reverse.
 pub const GUEST_HEARTBEAT_TIMEOUT_MS: u64 = 3_000;
+/// Cooperative `EvtYieldDrmMaster` -> `CmdDrmYielded` deadline (`150 ms`) before `SIGKILL` eviction.
+pub const DRM_YIELD_TIMEOUT_MS: u64 = 150;
+/// Steady-state `CmdReversePresented` watchdog (`250 ms`) for `CAP_REVERSE_RENDER=1` Guests.
+pub const REVERSE_PRESENT_TIMEOUT_MS: u64 = 250;
+/// GC2000 EGL cold-init grace (`500 ms`) immediately following `CmdClaimDrmMaster`.
+pub const REVERSE_POST_CLAIM_GRACE_MS: u64 = 500;
+/// Consecutive crashes without `CmdGuestReady` (outside Reverse) before showing recovery banner.
+pub const CRASH_LOOP_BANNER_THRESHOLD: u8 = 3;
+
+/// Active rendering mode for `mzdd`'s zero-Mesa DRM-master failover worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DrmFailoverMode {
+    #[default]
+    Off,
+    ReverseCamera,
+    CrashLoopBanner {
+        crashes: u8,
+    },
+}
 
 /// Side effects requested by [`MzdCoreEngine`] for the host server & Linux I/O workers.
 #[derive(Debug, Default)]
 pub struct EngineStepOutput {
     pub hal_events: Vec<HalEvent>,
+    /// Unicast events sent strictly to the requesting client BEFORE `Ack` (e.g. `EvtFlightRecorder`).
+    pub unicast_events: Vec<HalEvent>,
     pub input_events: Vec<MzdInputEvent>,
     pub bus_tx: Vec<HwBusCommand>,
     pub audio_hw: Option<AudioHwTarget>,
     pub desired_pwm: Option<u16>,
     pub lvds_wake_requested: bool,
     pub sync_guest_storage: bool,
+    pub persist_hw_prefs: bool,
+    pub healthy_file_state: Option<bool>,
+    pub radio_coex_wifi_priority: Option<bool>,
+    pub evict_guest_pid: Option<libc::pid_t>,
     pub request_reboot_stock: bool,
     pub request_uninstall: bool,
     pub request_usb_update: bool,
     pub drm_failover_changed: Option<bool>,
+    pub drm_failover_mode: Option<DrmFailoverMode>,
 }
 
 /// Configuration for [`MzdCoreEngine`].
@@ -42,10 +73,15 @@ pub struct EngineStepOutput {
 pub struct EngineConfig {
     pub board_id: String,
     pub bose_amp: bool,
+    pub has_backup_camera: bool,
+    pub has_hud: bool,
+    pub region: VehicleRegion,
+    pub boot1_bytes: u64,
     pub allow_sim_inject: bool,
     pub guest_storage_path: String,
     pub guest_storage_backing: GuestStorageBacking,
     pub guest_storage_quota_bytes: u64,
+    pub hw_prefs_path: Option<PathBuf>,
     pub power: PowerConfig,
     pub oem_policy: OemBusTxPolicy,
     pub stock_backup_verified: bool,
@@ -56,10 +92,15 @@ impl Default for EngineConfig {
         Self {
             board_id: "mazda-gen1-cmu".to_string(),
             bose_amp: true,
+            has_backup_camera: true,
+            has_hud: false,
+            region: VehicleRegion::Unknown,
+            boot1_bytes: 0,
             allow_sim_inject: false,
             guest_storage_path: "/var/lib/mzd/guest/default".to_string(),
             guest_storage_backing: GuestStorageBacking::Memory,
             guest_storage_quota_bytes: 16 * 1024 * 1024,
+            hw_prefs_path: None,
             power: PowerConfig::default(),
             oem_policy: OemBusTxPolicy::default(),
             stock_backup_verified: false,
@@ -79,6 +120,7 @@ pub struct MzdCoreEngine {
     pub power: PowerSupervisor,
     pub cam_pwr: CameraPowerPolicy,
     pub escape_hatch: EscapeHatchDetector,
+    pub flight: FlightRecorder,
 
     bus_last_rx_ms: Option<u64>,
     speed_kph_x10: u16,
@@ -96,13 +138,28 @@ pub struct MzdCoreEngine {
     bt_discoverable: bool,
     bt_pairable: bool,
     bt_remaining_s: u16,
+    bt_pairing_deadline_ms: Option<u64>,
     bt_devices: Vec<BluetoothDevice>,
     bt_fault: Option<String>,
     bt_ssp_active: Option<(String, String, u32)>,
 
+    // Fork B: CarPlay-blind single-writer radio coex state (`wifi_priority=true` -> `bt_coex_state=0`)
+    requested_wifi_priority: bool,
+    effective_wifi_priority: bool,
+
+    // Fork A & Fork C: Guest readiness, SO_PEERCRED PID, DRM/Reverse watchdogs & crash recovery
     guest_connected_count: usize,
+    primary_guest_id: Option<u64>,
+    primary_guest_pid: Option<libc::pid_t>,
+    guest_ready: bool,
+    guest_caps: u32,
+    guest_drm_yielded: bool,
     guest_last_heartbeat_ms: Option<u64>,
-    drm_failover_active: bool,
+    last_drm_claim_ms: Option<u64>,
+    drm_yield_deadline_ms: Option<u64>,
+    reverse_ack_deadline_ms: Option<u64>,
+    consec_crashes_without_ready: u8,
+    drm_failover_mode: DrmFailoverMode,
     last_effective_reverse: bool,
     sim_input_seq: u32,
 }
@@ -112,10 +169,32 @@ impl MzdCoreEngine {
         let stealth_boot = cfg.power.prewake_enabled && !cfg.power.init_acc_on;
         let init_rev = dual_rev.is_effective_reverse();
         let mut backlight = BacklightController::new(stealth_boot);
+        let mut audio = AudioController::new(cfg.bose_amp, stealth_boot);
+        let mut flight = FlightRecorder::default();
+
+        if let Some(ref prefs_path) = cfg.hw_prefs_path {
+            if let Ok(prefs) = HwPrefs::load_file(prefs_path, audio.max_volume()) {
+                backlight.apply_prefs(&prefs);
+                audio.apply_prefs(&prefs);
+                flight.record(0, "prefs", "hydrated persisted hw-prefs");
+            }
+        }
         if init_rev {
             backlight.set_reverse(true, 0);
         }
-        let audio = AudioController::new(cfg.bose_amp, stealth_boot);
+        flight.record(
+            0,
+            "boot",
+            &format!(
+                "engine init board={} bose={} rev={} acc={} prewake={}",
+                cfg.board_id,
+                cfg.bose_amp,
+                init_rev,
+                cfg.power.init_acc_on,
+                cfg.power.prewake_enabled
+            ),
+        );
+
         let oem = OemControls::new(cfg.oem_policy);
         let power = PowerSupervisor::new(cfg.power);
         Self {
@@ -129,6 +208,7 @@ impl MzdCoreEngine {
             power,
             cam_pwr: CameraPowerPolicy::default(),
             escape_hatch: EscapeHatchDetector::default(),
+            flight,
             bus_last_rx_ms: None,
             speed_kph_x10: 0,
             steering_deg_x10: 0,
@@ -144,21 +224,57 @@ impl MzdCoreEngine {
             bt_discoverable: false,
             bt_pairable: false,
             bt_remaining_s: 0,
+            bt_pairing_deadline_ms: None,
             bt_devices: Vec::new(),
             bt_fault: None,
             bt_ssp_active: None,
+            requested_wifi_priority: false,
+            effective_wifi_priority: false,
             guest_connected_count: 0,
+            primary_guest_id: None,
+            primary_guest_pid: None,
+            guest_ready: false,
+            guest_caps: 0,
+            guest_drm_yielded: false,
             guest_last_heartbeat_ms: None,
-            drm_failover_active: false,
+            last_drm_claim_ms: None,
+            drm_yield_deadline_ms: None,
+            reverse_ack_deadline_ms: None,
+            consec_crashes_without_ready: 0,
+            drm_failover_mode: DrmFailoverMode::Off,
             last_effective_reverse: init_rev,
             sim_input_seq: 0,
         }
+    }
+
+    pub fn hw_prefs_path(&self) -> Option<&Path> {
+        self.cfg.hw_prefs_path.as_deref()
+    }
+
+    /// Snapshot current single-owner display & audio HW policies for atomic persistence.
+    pub fn export_hw_prefs(&self) -> HwPrefs {
+        let mut prefs = HwPrefs {
+            night_mode: self.backlight.night_policy(),
+            day_pct: self.backlight.day_percent(),
+            night_pct: self.backlight.night_percent(),
+            night_trim_step: self.backlight.night_trim_step(),
+            screen_off_timeout_s: self.backlight.auto_off_timeout_s(),
+            wake_for_nav: self.backlight.wake_for_nav(),
+            media_vol: self.audio.media_volume(),
+            nav_vol: self.audio.nav_volume(),
+            call_vol: self.audio.call_volume(),
+            music_muted: self.audio.is_music_muted(),
+            eq: self.audio.eq_values().clone(),
+        };
+        prefs.sanitize(self.audio.max_volume());
+        prefs
     }
 
     pub fn set_hal_ready(&mut self, ready: bool) {
         self.hal_ready = ready;
         if ready && self.boot_phase == 0 {
             self.boot_phase = 1;
+            self.flight.record(0, "boot", "hal_ready boot_phase=1");
         }
     }
 
@@ -166,8 +282,20 @@ impl MzdCoreEngine {
         self.cfg.stock_backup_verified = verified;
     }
 
+    pub fn drm_failover_mode(&self) -> DrmFailoverMode {
+        self.drm_failover_mode
+    }
+
     pub fn is_drm_failover_active(&self) -> bool {
-        self.drm_failover_active
+        self.drm_failover_mode != DrmFailoverMode::Off
+    }
+
+    pub fn is_guest_ready(&self) -> bool {
+        self.guest_ready
+    }
+
+    pub fn effective_wifi_priority(&self) -> bool {
+        self.effective_wifi_priority
     }
 
     pub fn desired_backlight_pwm(&self) -> u16 {
@@ -180,7 +308,7 @@ impl MzdCoreEngine {
     /// Keeping LVDS PWM at `0` until DRM pixel clock lock prevents pre-Frame-0 garbage flashes
     /// and ensures the Mazda3 Display MCU never ignores premature UART1 wake/PWM frames.
     pub fn is_display_modeset_ready(&self) -> bool {
-        self.boot_phase >= 2 || self.drm_failover_active
+        self.boot_phase >= 2 || self.is_drm_failover_active()
     }
 
     /// Effective hardware LVDS PWM gated strictly on post-DRM modeset (`0` until `CmdGuestReady`
@@ -193,16 +321,104 @@ impl MzdCoreEngine {
         }
     }
 
+    /// Recommended reactor `epoll`/`poll` sleep timeout (ms): `<= 16 ms` while ramping,
+    /// `<= 20 ms` while a Fork C DRM/Reverse watchdog is armed, `100 ms` when idle.
+    pub fn next_poll_timeout_ms(&self, now_ms: u64) -> i32 {
+        if self.backlight.is_ramping() {
+            return 16;
+        }
+        let next_deadline = match (self.drm_yield_deadline_ms, self.reverse_ack_deadline_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(dl) = next_deadline {
+            return dl.saturating_sub(now_ms).clamp(1, 20) as i32;
+        }
+        100
+    }
+
     pub fn guest_connected_count(&self) -> usize {
         self.guest_connected_count
     }
 
     pub fn on_guest_count_changed(&mut self, count: usize, now_ms: u64) -> EngineStepOutput {
+        let mut out = EngineStepOutput::default();
         self.guest_connected_count = count;
         if count == 0 {
+            if self.guest_ready {
+                self.guest_ready = false;
+                out.healthy_file_state = Some(false);
+            }
+            self.primary_guest_id = None;
+            self.primary_guest_pid = None;
+            self.guest_caps = 0;
+            self.guest_drm_yielded = false;
+            self.drm_yield_deadline_ms = None;
+            self.reverse_ack_deadline_ms = None;
             self.guest_last_heartbeat_ms = None;
         }
+        self.evaluate_drm_failover(now_ms, &mut out);
+        out
+    }
+
+    /// Track peer disconnect with crash-loop classification and Fork A `/run/mzd/healthy` cleanup.
+    pub fn on_peer_disconnected(
+        &mut self,
+        client_id: u64,
+        sent_guest_lifecycle: bool,
+        sent_utility_cmd: bool,
+        remaining_clients: usize,
+        now_ms: u64,
+    ) -> EngineStepOutput {
         let mut out = EngineStepOutput::default();
+        self.guest_connected_count = remaining_clients;
+
+        let is_primary = self.primary_guest_id == Some(client_id);
+        let crashed_unready_guest = if is_primary {
+            let was_ready = self.guest_ready;
+            self.primary_guest_id = None;
+            self.primary_guest_pid = None;
+            self.guest_ready = false;
+            self.guest_caps = 0;
+            self.guest_drm_yielded = false;
+            self.drm_yield_deadline_ms = None;
+            self.reverse_ack_deadline_ms = None;
+            self.guest_last_heartbeat_ms = None;
+            if was_ready {
+                out.healthy_file_state = Some(false);
+                self.flight.record(
+                    now_ms,
+                    "guest",
+                    "primary guest disconnected (cleared healthy)",
+                );
+                false
+            } else {
+                true
+            }
+        } else if self.primary_guest_id.is_none()
+            && remaining_clients == 0
+            && (sent_guest_lifecycle || !sent_utility_cmd)
+        {
+            self.guest_last_heartbeat_ms = None;
+            true
+        } else {
+            false
+        };
+
+        if crashed_unready_guest {
+            self.consec_crashes_without_ready = self.consec_crashes_without_ready.saturating_add(1);
+            self.flight.record(
+                now_ms,
+                "fault",
+                &format!(
+                    "guest exited before CmdGuestReady (consecutive={})",
+                    self.consec_crashes_without_ready
+                ),
+            );
+        }
+
         self.evaluate_drm_failover(now_ms, &mut out);
         out
     }
@@ -216,13 +432,19 @@ impl MzdCoreEngine {
         HalHello {
             board_id: self.cfg.board_id.clone(),
             display: [800, 480],
-            has_backup_camera: true,
+            has_backup_camera: self.cfg.has_backup_camera,
             has_carplay: true,
             has_tuner: true,
+            has_hud: self.cfg.has_hud
+                || self.oem.policy.hud_support != mzd_protocol::CapabilitySupport::Unsupported,
             hud_support: self.oem.policy.hud_support,
             hud_live_tx_enabled: self.oem.policy.hud_live_tx,
             bose_amp: self.audio.is_bose(),
             max_volume: self.audio.max_volume(),
+            region: self.cfg.region,
+            boot1_bytes: self.cfg.boot1_bytes,
+            verified_eq_mask: self.audio.verified_eq_mask(),
+            verified_bcm_mask: self.oem.verified_bcm_mask(),
             audio_eq: self.audio.eq_descriptors(),
             vehicle_settings: self.oem.setting_descriptors(),
             guest_storage: GuestStorageInfo {
@@ -236,7 +458,7 @@ impl MzdCoreEngine {
     pub fn initial_events(&self, now_ms: u64) -> Vec<HalEvent> {
         vec![
             self.power.to_hal_event(),
-            self.backlight.to_hal_event(self.drm_failover_active),
+            self.backlight.to_hal_event(self.is_drm_failover_active()),
             self.audio.to_hal_event(now_ms),
             HalEvent::Reverse {
                 engaged: self.dual_rev.is_effective_reverse(),
@@ -286,7 +508,7 @@ impl MzdCoreEngine {
         if self.audio.is_bose() {
             flags |= MzdFlags::BOSE_AMP;
         }
-        if self.drm_failover_active {
+        if self.is_drm_failover_active() {
             flags |= MzdFlags::DRM_FAILOVER;
         }
         if self.power.prewake_active {
@@ -306,6 +528,18 @@ impl MzdCoreEngine {
         }
         if self.cam_signal == CameraSignalState::Locked {
             flags |= MzdFlags::CAMERA_LOCKED;
+        }
+        if self.guest_ready {
+            flags |= MzdFlags::GUEST_READY;
+        }
+        if self.bt_discoverable || self.bt_pairable {
+            flags |= MzdFlags::BT_PAIRING_ACTIVE;
+        }
+        if matches!(
+            self.drm_failover_mode,
+            DrmFailoverMode::CrashLoopBanner { .. }
+        ) {
+            flags |= MzdFlags::CRASH_RECOVERY;
         }
 
         let latched = self.audio.latched_stream(now_ms);
@@ -427,9 +661,93 @@ impl MzdCoreEngine {
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.audio_hw = Some(self.audio.hw_target());
                     out.hal_events
-                        .push(self.backlight.to_hal_event(self.drm_failover_active));
+                        .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                 }
             }
+        }
+    }
+
+    fn set_failover_mode(
+        &mut self,
+        mode: DrmFailoverMode,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
+        if self.drm_failover_mode == mode {
+            return;
+        }
+        let was_active = self.is_drm_failover_active();
+        self.drm_failover_mode = mode;
+        let now_active = self.is_drm_failover_active();
+        if was_active != now_active {
+            out.drm_failover_changed = Some(now_active);
+        }
+        out.drm_failover_mode = Some(mode);
+        out.desired_pwm = Some(self.effective_lvds_pwm());
+        out.hal_events.push(self.backlight.to_hal_event(now_active));
+        self.flight.record(
+            now_ms,
+            "drm",
+            &format!("failover_mode={mode:?} active={now_active}"),
+        );
+    }
+
+    fn evict_primary_guest(&mut self, reason: &str, now_ms: u64, out: &mut EngineStepOutput) {
+        let own_pid = unsafe { libc::getpid() };
+        if let Some(pid) = self.primary_guest_pid {
+            if pid > 1 && pid != own_pid {
+                out.evict_guest_pid = Some(pid);
+                self.flight.record(
+                    now_ms,
+                    "watchdog",
+                    &format!("evicting guest pid={pid} reason={reason}"),
+                );
+            } else {
+                self.flight.record(
+                    now_ms,
+                    "watchdog",
+                    &format!("skip unsafe kill pid={pid} reason={reason}"),
+                );
+            }
+        } else {
+            self.flight.record(
+                now_ms,
+                "watchdog",
+                &format!("evicting guest (no SO_PEERCRED pid) reason={reason}"),
+            );
+        }
+        if self.guest_ready {
+            self.guest_ready = false;
+            out.healthy_file_state = Some(false);
+        }
+        self.primary_guest_id = None;
+        self.primary_guest_pid = None;
+        self.guest_caps = 0;
+        self.guest_drm_yielded = false;
+        self.drm_yield_deadline_ms = None;
+        self.reverse_ack_deadline_ms = None;
+    }
+
+    fn sync_radio_coex(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
+        let pairing = self.bt_discoverable || self.bt_pairable;
+        let want_wifi_prio = if pairing {
+            false
+        } else {
+            self.requested_wifi_priority
+        };
+        if want_wifi_prio != self.effective_wifi_priority {
+            self.effective_wifi_priority = want_wifi_prio;
+            out.radio_coex_wifi_priority = Some(want_wifi_prio);
+            self.flight.record(
+                now_ms,
+                "coex",
+                &format!(
+                    "wifi_priority={} (bt_coex_state={}, pairing_override={})",
+                    u8::from(want_wifi_prio),
+                    u8::from(!want_wifi_prio),
+                    u8::from(pairing)
+                ),
+            );
         }
     }
 
@@ -437,10 +755,18 @@ impl MzdCoreEngine {
         let rev_now = self.dual_rev.is_effective_reverse();
         if rev_now != self.last_effective_reverse {
             self.last_effective_reverse = rev_now;
+            self.flight.record(
+                now_ms,
+                "reverse",
+                &format!(
+                    "engaged={rev_now} source={:?}",
+                    self.dual_rev.primary_source()
+                ),
+            );
             if self.backlight.set_reverse(rev_now, now_ms) {
                 out.desired_pwm = Some(self.effective_lvds_pwm());
                 out.hal_events
-                    .push(self.backlight.to_hal_event(self.drm_failover_active));
+                    .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
             }
             out.hal_events.push(HalEvent::Reverse {
                 engaged: rev_now,
@@ -462,23 +788,112 @@ impl MzdCoreEngine {
 
     fn evaluate_drm_failover(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
         let rev = self.dual_rev.is_effective_reverse();
-        let guest_unhealthy = self.guest_connected_count == 0
-            || self
-                .guest_last_heartbeat_ms
-                .is_some_and(|hb| now_ms.saturating_sub(hb) >= GUEST_HEARTBEAT_TIMEOUT_MS);
-        let want_failover = rev && guest_unhealthy;
-        if want_failover && !self.drm_failover_active {
-            self.drm_failover_active = true;
-            out.drm_failover_changed = Some(true);
-            out.desired_pwm = Some(self.effective_lvds_pwm());
-            out.hal_events
-                .push(self.backlight.to_hal_event(self.drm_failover_active));
-        } else if !rev && self.drm_failover_active {
-            self.drm_failover_active = false;
-            out.drm_failover_changed = Some(false);
-            out.desired_pwm = Some(self.effective_lvds_pwm());
-            out.hal_events
-                .push(self.backlight.to_hal_event(self.drm_failover_active));
+        if !rev {
+            self.drm_yield_deadline_ms = None;
+            self.reverse_ack_deadline_ms = None;
+            self.guest_drm_yielded = false;
+            if self.consec_crashes_without_ready >= CRASH_LOOP_BANNER_THRESHOLD
+                && self.guest_connected_count == 0
+                && !self.guest_ready
+            {
+                self.set_failover_mode(
+                    DrmFailoverMode::CrashLoopBanner {
+                        crashes: self.consec_crashes_without_ready,
+                    },
+                    now_ms,
+                    out,
+                );
+            } else if self.drm_failover_mode == DrmFailoverMode::ReverseCamera {
+                self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
+            }
+            return;
+        }
+
+        // HW Reverse active (FMVSS 111 takes absolute priority over recovery banner or wedged Guests)
+        if self.guest_connected_count == 0 {
+            self.drm_yield_deadline_ms = None;
+            self.reverse_ack_deadline_ms = None;
+            self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, out);
+            return;
+        }
+
+        if self.guest_ready {
+            if (self.guest_caps & GUEST_CAP_REVERSE_RENDER) == 0 {
+                // Fail-safe default (CAP_REVERSE_RENDER=0): mzdd owns Reverse camera presentation.
+                if self.drm_failover_mode == DrmFailoverMode::ReverseCamera {
+                    return;
+                }
+                if self.guest_drm_yielded {
+                    self.drm_yield_deadline_ms = None;
+                    self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, out);
+                    return;
+                }
+                match self.drm_yield_deadline_ms {
+                    None => {
+                        self.drm_yield_deadline_ms =
+                            Some(now_ms.saturating_add(DRM_YIELD_TIMEOUT_MS));
+                        out.hal_events.push(HalEvent::YieldDrmMaster {
+                            reason: DrmYieldReason::Reverse,
+                            deadline_ms: DRM_YIELD_TIMEOUT_MS as u16,
+                        });
+                        self.flight.record(
+                            now_ms,
+                            "drm",
+                            "emitted EvtYieldDrmMaster(Reverse, 150ms)",
+                        );
+                    }
+                    Some(deadline) if now_ms >= deadline => {
+                        self.evict_primary_guest("drm_yield_timeout_150ms", now_ms, out);
+                        self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, out);
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                // Camera-capable Guest (CAP_REVERSE_RENDER=1): armed strictly post-CmdGuestReady!
+                if self.drm_failover_mode == DrmFailoverMode::ReverseCamera {
+                    return;
+                }
+                let hb_stale = self
+                    .guest_last_heartbeat_ms
+                    .is_some_and(|hb| now_ms.saturating_sub(hb) >= GUEST_HEARTBEAT_TIMEOUT_MS);
+                if hb_stale {
+                    self.evict_primary_guest("heartbeat_timeout_in_reverse", now_ms, out);
+                    self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, out);
+                    return;
+                }
+                match self.reverse_ack_deadline_ms {
+                    None => {
+                        let deadline = if let Some(claim_ms) = self.last_drm_claim_ms {
+                            if now_ms.saturating_sub(claim_ms) < REVERSE_POST_CLAIM_GRACE_MS {
+                                claim_ms
+                                    .saturating_add(REVERSE_POST_CLAIM_GRACE_MS)
+                                    .max(now_ms.saturating_add(REVERSE_PRESENT_TIMEOUT_MS))
+                            } else {
+                                now_ms.saturating_add(REVERSE_PRESENT_TIMEOUT_MS)
+                            }
+                        } else {
+                            now_ms.saturating_add(REVERSE_PRESENT_TIMEOUT_MS)
+                        };
+                        self.reverse_ack_deadline_ms = Some(deadline);
+                    }
+                    Some(deadline) if now_ms >= deadline => {
+                        self.evict_primary_guest("reverse_presented_watchdog_timeout", now_ms, out);
+                        self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, out);
+                    }
+                    Some(_) => {}
+                }
+            }
+            return;
+        }
+
+        // Guest is connected but has NOT yet sent `CmdGuestReady`:
+        // preserve existing failover if active (upgrading CrashLoopBanner -> ReverseCamera),
+        // or arm ReverseCamera if pre-ready heartbeat went stale.
+        let hb_stale = self
+            .guest_last_heartbeat_ms
+            .is_some_and(|hb| now_ms.saturating_sub(hb) >= GUEST_HEARTBEAT_TIMEOUT_MS);
+        if hb_stale || self.drm_failover_mode != DrmFailoverMode::Off {
+            self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, out);
         }
     }
 
@@ -501,40 +916,80 @@ impl MzdCoreEngine {
                 if let Ok(key) = CarKey::try_from(ev.code) {
                     let pressed = ev.phase == InputPhase::Down as u8;
                     self.escape_hatch.on_key(key, pressed, now_ms);
+                    if matches!(key, CarKey::SwcMute | CarKey::SwcVolUp | CarKey::SwcVolDown) {
+                        ev.flags |= INPUT_FLAG_L1_CONSUMED;
+                    }
                     if pressed {
                         if key == CarKey::SwcMute {
-                            let next_mute = !self.audio.is_muted_for_state();
+                            let next_mute = !self.audio.is_music_muted();
                             out.bus_tx.extend(self.audio.set_mute(next_mute));
                             out.audio_hw = Some(self.audio.hw_target());
+                            out.persist_hw_prefs = true;
                             out.hal_events.push(self.audio.to_hal_event(now_ms));
+                            // Mute is music-only: always display Media while preserving latched_stream!
+                            out.hal_events
+                                .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
+                                    AudioStream::Media,
+                                    now_ms,
+                                    true,
+                                    VolumeEventOrigin::UserMute,
+                                )));
                         } else if key == CarKey::SwcVolUp {
+                            let target = self.audio.latched_stream(now_ms);
                             out.bus_tx.extend(self.audio.adjust_volume(1, now_ms));
                             out.audio_hw = Some(self.audio.hw_target());
+                            out.persist_hw_prefs = true;
                             out.hal_events.push(self.audio.to_hal_event(now_ms));
+                            out.hal_events
+                                .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
+                                    target,
+                                    now_ms,
+                                    true,
+                                    VolumeEventOrigin::UserSwc,
+                                )));
                         } else if key == CarKey::SwcVolDown {
+                            let target = self.audio.latched_stream(now_ms);
                             out.bus_tx.extend(self.audio.adjust_volume(-1, now_ms));
                             out.audio_hw = Some(self.audio.hw_target());
+                            out.persist_hw_prefs = true;
                             out.hal_events.push(self.audio.to_hal_event(now_ms));
+                            out.hal_events
+                                .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
+                                    target,
+                                    now_ms,
+                                    true,
+                                    VolumeEventOrigin::UserSwc,
+                                )));
                         } else if self.backlight.on_user_input("key", now_ms) {
                             ev.flags |= INPUT_FLAG_WAKE_CONSUMED;
                             out.desired_pwm = Some(self.effective_lvds_pwm());
                             out.hal_events
-                                .push(self.backlight.to_hal_event(self.drm_failover_active));
+                                .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                         }
                     }
                 }
             }
             Ok(InputKind::Rotary) => {
                 if ev.code == RotaryId::Volume as u8 {
+                    ev.flags |= INPUT_FLAG_L1_CONSUMED;
+                    let target = self.audio.latched_stream(now_ms);
                     out.bus_tx
                         .extend(self.audio.adjust_volume(i32::from(ev.x), now_ms));
                     out.audio_hw = Some(self.audio.hw_target());
+                    out.persist_hw_prefs = true;
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
+                    out.hal_events
+                        .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
+                            target,
+                            now_ms,
+                            true,
+                            VolumeEventOrigin::UserKnob,
+                        )));
                 } else if self.backlight.on_user_input("commander", now_ms) {
                     ev.flags |= INPUT_FLAG_WAKE_CONSUMED;
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
-                        .push(self.backlight.to_hal_event(self.drm_failover_active));
+                        .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                 }
             }
             Ok(InputKind::Touch) => {
@@ -544,7 +999,7 @@ impl MzdCoreEngine {
                     ev.flags |= INPUT_FLAG_WAKE_CONSUMED;
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
-                        .push(self.backlight.to_hal_event(self.drm_failover_active));
+                        .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                 }
             }
             Err(_) => {}
@@ -575,9 +1030,11 @@ impl MzdCoreEngine {
             match ev {
                 HwBusEvent::BusHello => {
                     self.set_hal_ready(true);
+                    self.flight.record(now_ms, "vip", "MSG_SYS_HELLO");
                 }
                 HwBusEvent::VbsReady => {
                     self.audio.tau_gate.on_vbs_ready(now_ms);
+                    self.flight.record(now_ms, "vip", "MSG_VBS_READY");
                 }
                 HwBusEvent::HeartbeatRequest => {}
                 HwBusEvent::Input(inp) => {
@@ -590,6 +1047,8 @@ impl MzdCoreEngine {
                     }
                 }
                 HwBusEvent::AccChanged(on) => {
+                    self.flight
+                        .record(now_ms, "power", &format!("acc_changed={on}"));
                     let acts = self.power.on_acc_changed(*on, now_ms);
                     self.apply_power_actions(acts, &mut out);
                     out.hal_events.push(self.power.to_hal_event());
@@ -605,6 +1064,7 @@ impl MzdCoreEngine {
                     }
                 }
                 HwBusEvent::SafeShutdown => {
+                    self.flight.record(now_ms, "power", "safe_shutdown");
                     let acts = self.power.on_safe_shutdown(now_ms);
                     self.apply_power_actions(acts, &mut out);
                     out.hal_events.push(self.power.to_hal_event());
@@ -619,7 +1079,7 @@ impl MzdCoreEngine {
                     {
                         out.desired_pwm = Some(self.effective_lvds_pwm());
                         out.hal_events
-                            .push(self.backlight.to_hal_event(self.drm_failover_active));
+                            .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                         out.hal_events.push(self.vehicle_event());
                     }
                 }
@@ -650,17 +1110,28 @@ impl MzdCoreEngine {
                     volume,
                     sw_mute,
                 } => {
-                    self.audio
+                    let ui = self
+                        .audio
                         .on_amp_volume_status(*stream, *volume, *sw_mute, now_ms);
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
+                    out.hal_events.push(HalEvent::VolumeUi(ui));
                 }
                 HwBusEvent::AmpTrim { bose_amp } => {
                     self.audio.set_bose_amp(*bose_amp);
+                    self.flight
+                        .record(now_ms, "audio", &format!("amp_trim bose={bose_amp}"));
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
                 }
                 HwBusEvent::EntertainmentMute(muted) => {
                     let _ = self.audio.set_mute(*muted);
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
+                    out.hal_events
+                        .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
+                            AudioStream::Media,
+                            now_ms,
+                            false,
+                            VolumeEventOrigin::HardwareSync,
+                        )));
                 }
                 HwBusEvent::LastMode {
                     ent_muted,
@@ -725,7 +1196,24 @@ impl MzdCoreEngine {
         if self.backlight.tick(now_ms) {
             out.desired_pwm = Some(self.effective_lvds_pwm());
             out.hal_events
-                .push(self.backlight.to_hal_event(self.drm_failover_active));
+                .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
+        }
+
+        if let Some(deadline) = self.bt_pairing_deadline_ms {
+            if now_ms >= deadline {
+                self.bt_pairing_deadline_ms = None;
+                self.bt_discoverable = false;
+                self.bt_pairable = false;
+                self.bt_remaining_s = 0;
+                self.sync_radio_coex(now_ms, &mut out);
+                out.hal_events.push(self.bluetooth_event());
+            } else {
+                let rem_s = (deadline.saturating_sub(now_ms) / 1_000) as u16;
+                if rem_s != self.bt_remaining_s {
+                    self.bt_remaining_s = rem_s;
+                    out.hal_events.push(self.bluetooth_event());
+                }
+            }
         }
 
         let rev = self.dual_rev.is_effective_reverse();
@@ -755,6 +1243,8 @@ impl MzdCoreEngine {
         {
             let block = evaluate_lifecycle_interlock(self.interlock_inputs(now_ms), false);
             if block == InterlockBlock::None {
+                self.flight
+                    .record(now_ms, "escape", "BACK 5s hold -> reboot_stock");
                 out.request_reboot_stock = true;
             }
         }
@@ -763,29 +1253,79 @@ impl MzdCoreEngine {
         out
     }
 
+    fn is_authorized_primary_guest(&self, client_id: u64, peer_pid: Option<libc::pid_t>) -> bool {
+        if let Some(primary_id) = self.primary_guest_id {
+            if client_id != primary_id {
+                return false;
+            }
+        }
+        if let (Some(primary_pid), Some(caller_pid)) = (self.primary_guest_pid, peer_pid) {
+            if caller_pid != primary_pid {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn handle_command(&mut self, cmd: HalCommand, now_ms: u64) -> (HalAck, EngineStepOutput) {
+        self.handle_command_from_peer(cmd, None, 0, now_ms)
+    }
+
+    pub fn handle_command_from_peer(
+        &mut self,
+        cmd: HalCommand,
+        peer_pid: Option<libc::pid_t>,
+        client_id: u64,
+        now_ms: u64,
+    ) -> (HalAck, EngineStepOutput) {
         let mut out = EngineStepOutput::default();
         let rev = self.dual_rev.is_effective_reverse();
 
         let ack = match cmd {
             HalCommand::SetVolume { level, stream } => {
+                let target = stream.unwrap_or_else(|| self.audio.latched_stream(now_ms));
                 out.bus_tx
                     .extend(self.audio.set_volume(level, stream, now_ms));
                 out.audio_hw = Some(self.audio.hw_target());
+                out.persist_hw_prefs = true;
                 out.hal_events.push(self.audio.to_hal_event(now_ms));
+                out.hal_events
+                    .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
+                        target,
+                        now_ms,
+                        true,
+                        VolumeEventOrigin::UserKnob,
+                    )));
                 ok_ack("volume updated", true)
             }
             HalCommand::AdjustVolume { delta } => {
+                let target = self.audio.latched_stream(now_ms);
                 out.bus_tx.extend(self.audio.adjust_volume(delta, now_ms));
                 out.audio_hw = Some(self.audio.hw_target());
+                out.persist_hw_prefs = true;
                 out.hal_events.push(self.audio.to_hal_event(now_ms));
+                out.hal_events
+                    .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
+                        target,
+                        now_ms,
+                        true,
+                        VolumeEventOrigin::UserKnob,
+                    )));
                 ok_ack("volume adjusted", true)
             }
             HalCommand::SetMute { muted } => {
                 out.bus_tx.extend(self.audio.set_mute(muted));
                 out.audio_hw = Some(self.audio.hw_target());
+                out.persist_hw_prefs = true;
                 out.hal_events.push(self.audio.to_hal_event(now_ms));
-                ok_ack("mute updated", false)
+                out.hal_events
+                    .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
+                        AudioStream::Media,
+                        now_ms,
+                        true,
+                        VolumeEventOrigin::UserMute,
+                    )));
+                ok_ack("mute updated", true)
             }
             HalCommand::SetAudioFocus { stream, active } => {
                 out.bus_tx
@@ -803,6 +1343,7 @@ impl MzdCoreEngine {
                     if let Some(m) = cmd_tx {
                         out.bus_tx.push(m);
                     }
+                    out.persist_hw_prefs = true;
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
                     ok_ack("eq updated", true)
                 }
@@ -814,8 +1355,9 @@ impl MzdCoreEngine {
                 } else {
                     self.backlight.set_percent(percent, now_ms);
                     out.desired_pwm = Some(self.effective_lvds_pwm());
+                    out.persist_hw_prefs = true;
                     out.hal_events
-                        .push(self.backlight.to_hal_event(self.drm_failover_active));
+                        .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                     ok_ack("brightness updated", true)
                 }
             }
@@ -825,23 +1367,42 @@ impl MzdCoreEngine {
                 } else {
                     self.backlight.set_stock_step(step, now_ms);
                     out.desired_pwm = Some(self.effective_lvds_pwm());
+                    out.persist_hw_prefs = true;
                     out.hal_events
-                        .push(self.backlight.to_hal_event(self.drm_failover_active));
+                        .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                     ok_ack("brightness step updated", true)
+                }
+            }
+            HalCommand::SetNightTrimStep { step } => {
+                if !(-5..=5).contains(&step) {
+                    err_ack(AckStatus::InvalidValue, "night trim step must be -5..=5")
+                } else {
+                    self.backlight.set_night_trim_step(step, now_ms);
+                    out.desired_pwm = Some(self.effective_lvds_pwm());
+                    out.persist_hw_prefs = true;
+                    out.hal_events
+                        .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
+                    self.flight.record(
+                        now_ms,
+                        "display",
+                        &format!("night_trim_step={step} pwm={}", self.effective_lvds_pwm()),
+                    );
+                    ok_ack("night trim step updated", true)
                 }
             }
             HalCommand::SetNightMode { mode } => {
                 self.backlight.set_night_policy(mode, now_ms);
                 out.desired_pwm = Some(self.effective_lvds_pwm());
+                out.persist_hw_prefs = true;
                 out.hal_events
-                    .push(self.backlight.to_hal_event(self.drm_failover_active));
+                    .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                 ok_ack("night mode updated", true)
             }
             HalCommand::SetScreenOff { off } => {
                 self.backlight.set_screen_off(off, now_ms);
                 out.desired_pwm = Some(self.effective_lvds_pwm());
                 out.hal_events
-                    .push(self.backlight.to_hal_event(self.drm_failover_active));
+                    .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                 ok_ack("screen_off updated", false)
             }
             HalCommand::SetScreenOffTimeout {
@@ -853,18 +1414,75 @@ impl MzdCoreEngine {
                 } else {
                     self.backlight
                         .set_auto_screen_off(seconds, wake_for_nav, now_ms);
+                    out.persist_hw_prefs = true;
                     ok_ack("auto screen-off updated", true)
                 }
             }
             HalCommand::ClaimDrmMaster => {
-                self.guest_last_heartbeat_ms = Some(now_ms);
-                if self.drm_failover_active {
-                    self.drm_failover_active = false;
-                    out.drm_failover_changed = Some(false);
-                    out.hal_events
-                        .push(self.backlight.to_hal_event(self.drm_failover_active));
+                if client_id != 0 {
+                    self.primary_guest_id = Some(client_id);
                 }
+                if peer_pid.is_some() {
+                    self.primary_guest_pid = peer_pid;
+                }
+                if self.guest_last_heartbeat_ms.is_some() {
+                    self.guest_last_heartbeat_ms = Some(now_ms);
+                }
+                self.last_drm_claim_ms = Some(now_ms);
+                self.guest_drm_yielded = false;
+                self.drm_yield_deadline_ms = None;
+                if self.is_drm_failover_active() {
+                    self.set_failover_mode(DrmFailoverMode::Off, now_ms, &mut out);
+                }
+                if rev && self.guest_ready && (self.guest_caps & GUEST_CAP_REVERSE_RENDER) != 0 {
+                    // Full 500 ms GC2000 EGL cold-init grace immediately after CmdClaimDrmMaster!
+                    self.reverse_ack_deadline_ms =
+                        Some(now_ms.saturating_add(REVERSE_POST_CLAIM_GRACE_MS));
+                }
+                self.flight
+                    .record(now_ms, "drm", "guest claimed DRM master");
                 ok_ack("drm master yielded to guest", false)
+            }
+            HalCommand::DrmYielded => {
+                if !self.is_authorized_primary_guest(client_id, peer_pid) {
+                    err_ack(AckStatus::BadRequest, "drm yield requires primary guest")
+                } else {
+                    if client_id != 0 && self.primary_guest_id.is_none() {
+                        self.primary_guest_id = Some(client_id);
+                    }
+                    if peer_pid.is_some() && self.primary_guest_pid.is_none() {
+                        self.primary_guest_pid = peer_pid;
+                    }
+                    self.guest_drm_yielded = true;
+                    self.drm_yield_deadline_ms = None;
+                    self.flight
+                        .record(now_ms, "drm", "guest confirmed CmdDrmYielded");
+                    if rev {
+                        self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, &mut out);
+                    }
+                    ok_ack("drm yield acknowledged", false)
+                }
+            }
+            HalCommand::ReversePresented => {
+                if !self.is_authorized_primary_guest(client_id, peer_pid) {
+                    err_ack(
+                        AckStatus::BadRequest,
+                        "reverse presented requires primary guest",
+                    )
+                } else {
+                    if self.guest_last_heartbeat_ms.is_some() {
+                        self.guest_last_heartbeat_ms = Some(now_ms);
+                    }
+                    if rev
+                        && self.guest_ready
+                        && (self.guest_caps & GUEST_CAP_REVERSE_RENDER) != 0
+                        && !self.is_drm_failover_active()
+                    {
+                        self.reverse_ack_deadline_ms =
+                            Some(now_ms.saturating_add(REVERSE_PRESENT_TIMEOUT_MS));
+                    }
+                    ok_ack("reverse frame acknowledged", false)
+                }
             }
             HalCommand::TuneRadio { band, freq_khz } => match self.tuner.tune(band, freq_khz) {
                 Ok(cmd_tx) => {
@@ -887,7 +1505,7 @@ impl MzdCoreEngine {
                 if self.backlight.on_nav_maneuver(now_ms) {
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
-                        .push(self.backlight.to_hal_event(self.drm_failover_active));
+                        .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                 }
                 match self.oem.set_hud_nav(source, rev) {
                     Ok(()) => ok_ack("hud guidance updated", false),
@@ -904,10 +1522,14 @@ impl MzdCoreEngine {
                 Ok(()) => ok_ack("hud cleared", false),
                 Err(status) => err_ack(status, "hud clear rejected"),
             },
-            HalCommand::SetVehicleSetting { key, value } => {
-                match self.oem.set_vehicle_setting(&key, value, rev) {
-                    Ok(()) => {
-                        out.hal_events.push(HalEvent::VehicleSetting { key, value });
+            HalCommand::SetVehicleSetting { key_id, key, value } => {
+                match self.oem.set_vehicle_setting(key_id, &key, value, rev) {
+                    Ok((resolved_id, resolved_key)) => {
+                        out.hal_events.push(HalEvent::VehicleSetting {
+                            key_id: resolved_id,
+                            key: resolved_key,
+                            value,
+                        });
                         ok_ack("vehicle setting updated", true)
                     }
                     Err(status) => err_ack(status, "vehicle setting rejected"),
@@ -917,15 +1539,21 @@ impl MzdCoreEngine {
                 self.bt_discoverable = true;
                 self.bt_pairable = true;
                 self.bt_remaining_s = 120;
+                self.bt_pairing_deadline_ms = Some(now_ms.saturating_add(120_000));
                 self.bt_fault = None;
+                self.sync_radio_coex(now_ms, &mut out);
                 out.hal_events.push(self.bluetooth_event());
+                self.flight.record(now_ms, "bt", "pairing started (120s)");
                 ok_ack("bluetooth pairing started", false)
             }
             HalCommand::BtCancelPairing => {
                 self.bt_discoverable = false;
                 self.bt_pairable = false;
                 self.bt_remaining_s = 0;
+                self.bt_pairing_deadline_ms = None;
+                self.sync_radio_coex(now_ms, &mut out);
                 out.hal_events.push(self.bluetooth_event());
+                self.flight.record(now_ms, "bt", "pairing cancelled");
                 ok_ack("bluetooth pairing cancelled", false)
             }
             HalCommand::BtRespondSsp { accepted, .. } => {
@@ -971,8 +1599,19 @@ impl MzdCoreEngine {
                 self.bt_discoverable = false;
                 self.bt_pairable = false;
                 self.bt_remaining_s = 0;
+                self.bt_pairing_deadline_ms = None;
+                self.sync_radio_coex(now_ms, &mut out);
                 out.hal_events.push(self.bluetooth_event());
                 ok_ack("all bt pairings cleared", true)
+            }
+            HalCommand::SetRadioCoex { wifi_priority } => {
+                self.requested_wifi_priority = wifi_priority;
+                self.sync_radio_coex(now_ms, &mut out);
+                if wifi_priority && !self.effective_wifi_priority {
+                    ok_ack("radio coex deferred while bt pairing active", false)
+                } else {
+                    ok_ack("radio coex updated", false)
+                }
             }
             HalCommand::PowerHold { hold } => {
                 let acts = self.power.set_client_power_hold(hold, now_ms);
@@ -980,23 +1619,66 @@ impl MzdCoreEngine {
                 out.hal_events.push(self.power.to_hal_event());
                 ok_ack("power hold updated", false)
             }
-            HalCommand::GuestReady => {
+            HalCommand::GuestReady { caps } => {
+                if client_id != 0 {
+                    self.primary_guest_id = Some(client_id);
+                }
+                if peer_pid.is_some() {
+                    self.primary_guest_pid = peer_pid;
+                }
                 self.boot_phase = 2;
-                self.guest_last_heartbeat_ms = Some(now_ms);
+                self.guest_ready = true;
+                self.guest_caps = caps;
+                self.guest_drm_yielded = false;
+                self.consec_crashes_without_ready = 0;
+                if self.guest_last_heartbeat_ms.is_some() {
+                    self.guest_last_heartbeat_ms = Some(now_ms);
+                }
+                out.healthy_file_state = Some(true);
                 out.bus_tx.push(HwBusCommand::NormalMode);
+                if matches!(
+                    self.drm_failover_mode,
+                    DrmFailoverMode::CrashLoopBanner { .. }
+                ) {
+                    self.set_failover_mode(DrmFailoverMode::Off, now_ms, &mut out);
+                }
                 // Guest has completed DRM modeset + Frame 0 flip -> wake LVDS panel & apply PWM!
                 out.lvds_wake_requested = true;
                 out.desired_pwm = Some(self.effective_lvds_pwm());
+                self.flight.record(
+                    now_ms,
+                    "guest",
+                    &format!(
+                        "CmdGuestReady caps=0x{caps:08X} pid={:?}",
+                        self.primary_guest_pid
+                    ),
+                );
+                // If HW Reverse is already active, immediately enforce Fork C policy!
+                self.evaluate_drm_failover(now_ms, &mut out);
                 ok_ack("normal mode signaled", false)
             }
             HalCommand::PowerdownReady => {
                 let acts = self.power.on_guest_powerdown_ready();
                 self.apply_power_actions(acts, &mut out);
+                self.flight.record(now_ms, "power", "guest PowerdownReady");
                 ok_ack("powerdown ready recorded", false)
             }
             HalCommand::GuestHeartbeat { .. } => {
-                self.guest_last_heartbeat_ms = Some(now_ms);
-                ok_ack("heartbeat ok", false)
+                if !self.is_authorized_primary_guest(client_id, peer_pid) {
+                    err_ack(
+                        AckStatus::BadRequest,
+                        "guest heartbeat requires primary guest",
+                    )
+                } else {
+                    if client_id != 0 && self.primary_guest_id.is_none() {
+                        self.primary_guest_id = Some(client_id);
+                    }
+                    if peer_pid.is_some() && self.primary_guest_pid.is_none() {
+                        self.primary_guest_pid = peer_pid;
+                    }
+                    self.guest_last_heartbeat_ms = Some(now_ms);
+                    ok_ack("heartbeat ok", false)
+                }
             }
             HalCommand::SyncGuestStorage => {
                 out.sync_guest_storage = true;
@@ -1005,6 +1687,7 @@ impl MzdCoreEngine {
             HalCommand::RebootStock => {
                 let block = evaluate_lifecycle_interlock(self.interlock_inputs(now_ms), false);
                 if block == InterlockBlock::None {
+                    self.flight.record(now_ms, "lifecycle", "CmdRebootStock ok");
                     out.request_reboot_stock = true;
                     ok_ack("rebooting to stock", false)
                 } else {
@@ -1028,6 +1711,22 @@ impl MzdCoreEngine {
                 } else {
                     err_ack(AckStatus::BlockedByInterlock, "usb_update blocked")
                 }
+            }
+            HalCommand::DumpFlightRecorder => {
+                let chunks = self.flight.dump_chunks(FLIGHT_RECORDER_CHUNK_BYTES);
+                let total_chunks = chunks.len().min(u16::MAX as usize) as u16;
+                let total_entries = self.flight.total_entries();
+                let dropped_entries = self.flight.dropped_entries();
+                for (idx, text) in chunks.into_iter().take(u16::MAX as usize).enumerate() {
+                    out.unicast_events.push(HalEvent::FlightRecorder {
+                        chunk_index: idx as u16,
+                        total_chunks,
+                        total_entries,
+                        dropped_entries,
+                        text,
+                    });
+                }
+                ok_ack("flight recorder dumped", false)
             }
             HalCommand::CameraTestPattern { .. } => {
                 if rev {
@@ -1111,7 +1810,7 @@ impl MzdCoreEngine {
                 {
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
-                        .push(self.backlight.to_hal_event(self.drm_failover_active));
+                        .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                 }
                 out.hal_events.push(self.vehicle_event());
             }
@@ -1326,10 +2025,12 @@ mod tests {
 
         // On CmdGuestReady (after Guest drmModeSetCrtc + Frame 0 flip), LVDS unlocks to target PWM
         // and explicitly requests post-DRM cold wake!
-        let (ack_r, ready_out) = eng.handle_command(HalCommand::GuestReady, 100);
+        let (ack_r, ready_out) = eng.handle_command(HalCommand::GuestReady { caps: 0 }, 100);
         assert_eq!(ack_r.status, AckStatus::Ok);
         assert!(eng.is_display_modeset_ready());
         assert!(ready_out.lvds_wake_requested);
+        assert_eq!(ready_out.healthy_file_state, Some(true));
+        assert!(eng.snapshot(100).is_guest_ready());
         let target_pwm = eng.desired_backlight_pwm();
         assert!(target_pwm > 0);
         assert_eq!(eng.effective_lvds_pwm(), target_pwm);
@@ -1349,5 +2050,352 @@ mod tests {
         assert!(cold_rev.is_display_modeset_ready());
         assert!(cold_rev.effective_lvds_pwm() > 0);
         assert_eq!(rev_out.desired_pwm, Some(cold_rev.effective_lvds_pwm()));
+    }
+
+    #[test]
+    fn fork_b_radio_coex_single_writer_and_unconditional_bt_pairing_override() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        assert!(!eng.effective_wifi_priority());
+
+        // Guest requests Wi-Fi priority -> bt_coex_state = 0
+        let (ack1, out1) = eng.handle_command(
+            HalCommand::SetRadioCoex {
+                wifi_priority: true,
+            },
+            100,
+        );
+        assert_eq!(ack1.status, AckStatus::Ok);
+        assert_eq!(out1.radio_coex_wifi_priority, Some(true));
+        assert!(eng.effective_wifi_priority());
+
+        // BtStartPairing unconditionally overrides coex back to bt_coex_state = 1!
+        let (ack2, out2) = eng.handle_command(HalCommand::BtStartPairing, 200);
+        assert_eq!(ack2.status, AckStatus::Ok);
+        assert_eq!(out2.radio_coex_wifi_priority, Some(false));
+        assert!(!eng.effective_wifi_priority());
+        assert!(eng.snapshot(200).is_bt_pairing_active());
+
+        // Even if Guest re-requests wifi_priority=true during pairing, override holds!
+        let (ack3, out3) = eng.handle_command(
+            HalCommand::SetRadioCoex {
+                wifi_priority: true,
+            },
+            300,
+        );
+        assert_eq!(ack3.status, AckStatus::Ok);
+        assert_eq!(out3.radio_coex_wifi_priority, None);
+        assert!(!eng.effective_wifi_priority());
+
+        // Cancelling pairing cleanly restores requested wifi_priority=true!
+        let (ack4, out4) = eng.handle_command(HalCommand::BtCancelPairing, 400);
+        assert_eq!(ack4.status, AckStatus::Ok);
+        assert_eq!(out4.radio_coex_wifi_priority, Some(true));
+        assert!(eng.effective_wifi_priority());
+        assert!(!eng.snapshot(400).is_bt_pairing_active());
+    }
+
+    #[test]
+    fn fork_c_cap_reverse_render_zero_cooperative_yield_and_150ms_eviction() {
+        // A. Cooperative CAP_REVERSE_RENDER=0 Guest yields DRM master in < 5 ms and recovers on exit
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        eng.on_guest_count_changed(1, 50);
+        let peer_pid = unsafe { libc::getpid() } + 10_000;
+        let (ack, _) = eng.handle_command_from_peer(
+            HalCommand::GuestReady { caps: 0 },
+            Some(peer_pid),
+            1,
+            100,
+        );
+        assert_eq!(ack.status, AckStatus::Ok);
+
+        // Engage Reverse -> emits EvtYieldDrmMaster(Reverse, 150ms), does NOT evict immediately
+        let out_rev = eng.on_gpio43_edge(true, 1_000);
+        assert!(out_rev.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::YieldDrmMaster {
+                reason: DrmYieldReason::Reverse,
+                deadline_ms: 150
+            }
+        )));
+        assert_eq!(out_rev.evict_guest_pid, None);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        // Guest confirms CmdDrmYielded at +4 ms -> ReverseCamera failover arms cleanly!
+        let (yack, yout) =
+            eng.handle_command_from_peer(HalCommand::DrmYielded, Some(peer_pid), 1, 1_004);
+        assert_eq!(yack.status, AckStatus::Ok);
+        assert_eq!(yout.evict_guest_pid, None);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+        assert!(eng.snapshot(1_004).is_drm_failover());
+
+        // Reverse exits -> drm_failover disarms so Guest regains DRM master!
+        let out_exit = eng.on_gpio43_edge(false, 4_000);
+        assert_eq!(out_exit.drm_failover_changed, Some(false));
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        // B. Unresponsive CAP_REVERSE_RENDER=0 Guest evicted via SO_PEERCRED at 150 ms
+        let rev2 = Arc::new(DualSourceReverse::new());
+        let mut eng2 = MzdCoreEngine::new(EngineConfig::default(), rev2);
+        eng2.on_guest_count_changed(1, 50);
+        let _ = eng2.handle_command_from_peer(
+            HalCommand::GuestReady { caps: 0 },
+            Some(peer_pid),
+            1,
+            100,
+        );
+        let _ = eng2.on_gpio43_edge(true, 1_000);
+        assert_eq!(eng2.tick(1_149).evict_guest_pid, None);
+        let evict = eng2.tick(1_150);
+        assert_eq!(evict.evict_guest_pid, Some(peer_pid));
+        assert_eq!(evict.healthy_file_state, Some(false));
+        assert_eq!(eng2.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+
+        // C. Safety guard: PID <= 1 and own PID are NEVER populated in evict_guest_pid!
+        let own_pid = unsafe { libc::getpid() };
+        for unsafe_pid in [1, own_pid] {
+            let mut safe_eng =
+                MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+            safe_eng.on_guest_count_changed(1, 10);
+            let _ = safe_eng.handle_command_from_peer(
+                HalCommand::GuestReady { caps: 0 },
+                Some(unsafe_pid),
+                1,
+                20,
+            );
+            let _ = safe_eng.on_gpio43_edge(true, 100);
+            let t = safe_eng.tick(260);
+            assert_eq!(t.evict_guest_pid, None);
+            assert_eq!(safe_eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+        }
+    }
+
+    #[test]
+    fn fork_c_cap_reverse_render_one_250ms_steady_and_500ms_post_claim_grace() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        let peer1 = unsafe { libc::getpid() } + 20_001;
+        let peer2 = peer1 + 1;
+
+        eng.on_guest_count_changed(1, 50);
+        let _ = eng.handle_command_from_peer(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER,
+            },
+            Some(peer1),
+            1,
+            100,
+        );
+
+        // Reverse engages -> NO EvtYieldDrmMaster, arms 250 ms steady-state watchdog
+        let out_rev = eng.on_gpio43_edge(true, 1_000);
+        assert!(!out_rev
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::YieldDrmMaster { .. })));
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+        assert!(eng.next_poll_timeout_ms(1_000) <= 20);
+
+        // CmdReversePresented at t=1100 refreshes deadline to t=1350
+        let (pack, _) =
+            eng.handle_command_from_peer(HalCommand::ReversePresented, Some(peer1), 1, 1_100);
+        assert_eq!(pack.status, AckStatus::Ok);
+        assert_eq!(eng.tick(1_349).evict_guest_pid, None);
+
+        // Wedged at t=1350 -> SIGKILL eviction + ReverseCamera failover!
+        let evict = eng.tick(1_350);
+        assert_eq!(evict.evict_guest_pid, Some(peer1));
+        assert_eq!(evict.healthy_file_state, Some(false));
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+
+        // Recovered Guest connects in Reverse -> CmdClaimDrmMaster at t=1500 + CmdGuestReady at t=1520
+        // MUST receive full 500 ms GC2000 EGL cold-init grace (until t=2000)!
+        eng.on_guest_count_changed(1, 1_500);
+        let (_, claim_out) =
+            eng.handle_command_from_peer(HalCommand::ClaimDrmMaster, Some(peer2), 2, 1_500);
+        assert_eq!(claim_out.drm_failover_changed, Some(false));
+        let _ = eng.handle_command_from_peer(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER,
+            },
+            Some(peer2),
+            2,
+            1_520,
+        );
+        // At t=1850 (350 ms post-claim, exceeding 250 ms steady-state!), GC2000 grace still protects Guest!
+        assert_eq!(eng.tick(1_850).evict_guest_pid, None);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+        // At t=2000 (500 ms post-claim grace exhausted without CmdReversePresented) -> evict + failover!
+        let evict2 = eng.tick(2_000);
+        assert_eq!(evict2.evict_guest_pid, Some(peer2));
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+    }
+
+    #[test]
+    fn non_primary_peer_cannot_forge_drm_yield_reverse_ack_or_heartbeat() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        let peer1 = unsafe { libc::getpid() } + 10_200;
+        let peer2 = peer1 + 1;
+
+        eng.on_guest_count_changed(2, 50);
+        let (ack_ready, _) = eng.handle_command_from_peer(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER,
+            },
+            Some(peer1),
+            1,
+            100,
+        );
+        assert_eq!(ack_ready.status, AckStatus::Ok);
+        let (hb1, _) = eng.handle_command_from_peer(
+            HalCommand::GuestHeartbeat { seq: 1 },
+            Some(peer1),
+            1,
+            150,
+        );
+        assert_eq!(hb1.status, AckStatus::Ok);
+
+        // Engage Reverse -> arms 250 ms CmdReversePresented watchdog (deadline = 1_250)
+        let _ = eng.on_gpio43_edge(true, 1_000);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        // Second client (client_id=2, peer_pid=peer2) MUST NOT be able to forge DrmYielded,
+        // ReversePresented, or GuestHeartbeat!
+        let (yield_spoof, yield_out) =
+            eng.handle_command_from_peer(HalCommand::DrmYielded, Some(peer2), 2, 1_050);
+        assert_eq!(yield_spoof.status, AckStatus::BadRequest);
+        assert_eq!(yield_out.drm_failover_mode, None);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        let (rev_spoof, _) =
+            eng.handle_command_from_peer(HalCommand::ReversePresented, Some(peer2), 2, 1_100);
+        assert_eq!(rev_spoof.status, AckStatus::BadRequest);
+
+        // Even matching client_id with a different SO_PEERCRED PID MUST fail closed!
+        let (pid_spoof, _) =
+            eng.handle_command_from_peer(HalCommand::ReversePresented, Some(peer2), 1, 1_120);
+        assert_eq!(pid_spoof.status, AckStatus::BadRequest);
+
+        let (hb_spoof, _) = eng.handle_command_from_peer(
+            HalCommand::GuestHeartbeat { seq: 99 },
+            Some(peer2),
+            2,
+            1_150,
+        );
+        assert_eq!(hb_spoof.status, AckStatus::BadRequest);
+
+        // Because every spoofed ReversePresented was rejected, wedged primary Guest peer1 MUST
+        // still be evicted on exact 250 ms deadline (t = 1_250)!
+        let evict = eng.tick(1_250);
+        assert_eq!(evict.evict_guest_pid, Some(peer1));
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+    }
+
+    #[test]
+    fn crash_loop_recovery_banner_arms_after_three_unready_crashes_and_yields_to_reverse_and_ready()
+    {
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+
+        // 2 crashes without CmdGuestReady -> still Off
+        for cid in 1..=2u64 {
+            eng.on_guest_count_changed(1, cid * 100);
+            let out = eng.on_peer_disconnected(cid, true, false, 0, cid * 100 + 20);
+            assert_eq!(out.drm_failover_mode, None);
+            assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+        }
+
+        // 3rd crash without CmdGuestReady -> CrashLoopBanner(3) arms + unlocks LVDS PWM!
+        eng.on_guest_count_changed(1, 300);
+        let out3 = eng.on_peer_disconnected(3, false, false, 0, 320);
+        assert_eq!(
+            out3.drm_failover_mode,
+            Some(DrmFailoverMode::CrashLoopBanner { crashes: 3 })
+        );
+        assert!(eng.snapshot(320).is_crash_recovery());
+        assert!(eng.snapshot(320).is_drm_failover());
+        assert!(eng.effective_lvds_pwm() > 0);
+
+        // Shifting into Reverse immediately upgrades CrashLoopBanner -> ReverseCamera!
+        let out_rev = eng.on_gpio43_edge(true, 400);
+        assert_eq!(
+            out_rev.drm_failover_mode,
+            Some(DrmFailoverMode::ReverseCamera)
+        );
+        let out_exit = eng.on_gpio43_edge(false, 500);
+        assert_eq!(
+            out_exit.drm_failover_mode,
+            Some(DrmFailoverMode::CrashLoopBanner { crashes: 3 })
+        );
+
+        // Recovered Guest sends CmdGuestReady -> clears CrashLoopBanner and resets crash counter!
+        eng.on_guest_count_changed(1, 600);
+        let (_, ready_out) =
+            eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, None, 4, 620);
+        assert_eq!(ready_out.drm_failover_mode, Some(DrmFailoverMode::Off));
+        assert!(!eng.snapshot(620).is_crash_recovery());
+    }
+
+    #[test]
+    fn night_trim_step_stock_curve_and_hw_prefs_persistence_hydrate_on_reboot() {
+        let dir = std::env::temp_dir().join(format!("mzd-eng-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prefs_path = dir.join("hw-prefs.cfg");
+
+        let cfg = EngineConfig {
+            hw_prefs_path: Some(prefs_path.clone()),
+            ..EngineConfig::default()
+        };
+        let mut eng = MzdCoreEngine::new(cfg.clone(), Arc::new(DualSourceReverse::new()));
+        let _ = eng.handle_command(HalCommand::GuestReady { caps: 0 }, 10);
+
+        // Set Day brightness = 80%, then switch to Night mode and set NightTrimStep = -5 (exact 10 PWM)
+        let _ = eng.handle_command(HalCommand::SetBrightness { percent: 80 }, 20);
+        assert_eq!(eng.backlight.day_percent(), 80);
+
+        let (ack_nt, out_nt) = eng.handle_command(HalCommand::SetNightTrimStep { step: -5 }, 30);
+        assert_eq!(ack_nt.status, AckStatus::Ok);
+        assert!(out_nt.persist_hw_prefs);
+        // Day brightness must stay untouched!
+        assert_eq!(eng.backlight.day_percent(), 80);
+
+        let _ = eng.handle_command(
+            HalCommand::SetNightMode {
+                mode: mzd_protocol::NightModePolicy::Night,
+            },
+            40,
+        );
+        // Stock 74.00.324A Night step -5 == exact 10 PWM (lowest flicker-free LED duty, NOT 0 off!)
+        assert_eq!(
+            eng.effective_lvds_pwm(),
+            crate::backlight::STOCK_NIGHT_CURVE[0]
+        );
+        assert_eq!(eng.effective_lvds_pwm(), 10);
+
+        // Out-of-range night trim step rejected fail-closed!
+        let (bad_ack, _) = eng.handle_command(HalCommand::SetNightTrimStep { step: -6 }, 50);
+        assert_eq!(bad_ack.status, AckStatus::InvalidValue);
+
+        let _ = eng.handle_command(
+            HalCommand::SetVolume {
+                level: 33,
+                stream: Some(AudioStream::Media),
+            },
+            60,
+        );
+        eng.export_hw_prefs()
+            .save_file_atomic(&prefs_path)
+            .expect("save prefs");
+
+        // Fresh engine cold boot hydrates persisted night mode, night trim, day %, & volume!
+        let eng2 = MzdCoreEngine::new(cfg, Arc::new(DualSourceReverse::new()));
+        assert_eq!(eng2.backlight.day_percent(), 80);
+        assert_eq!(eng2.backlight.night_trim_step(), Some(-5));
+        assert!(eng2.backlight.effective_night_mode());
+        assert_eq!(eng2.audio.media_volume(), 33);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

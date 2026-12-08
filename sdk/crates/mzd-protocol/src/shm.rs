@@ -37,6 +37,12 @@ impl MzdFlags {
     pub const PARKING_BRAKE: u32 = 1 << 13;
     pub const DUCKED: u32 = 1 << 14;
     pub const CAMERA_LOCKED: u32 = 1 << 15;
+    /// Active Guest sent `CmdGuestReady` and `/run/mzd/healthy` is armed.
+    pub const GUEST_READY: u32 = 1 << 16;
+    /// Bluetooth pairing window is active (radio coex forced to `bt_coex_state=1`).
+    pub const BT_PAIRING_ACTIVE: u32 = 1 << 17;
+    /// Crash-loop recovery banner is displayed via `mzdd` DRM failover.
+    pub const CRASH_RECOVERY: u32 = 1 << 18;
 }
 
 /// Exact 64-byte shared-memory C-ABI layout (`struct mzd_state_shm`).
@@ -157,6 +163,21 @@ impl MzdStateShm {
     #[inline]
     pub fn is_night_mode(&self) -> bool {
         self.has_flag(MzdFlags::NIGHT_MODE)
+    }
+
+    #[inline]
+    pub fn is_guest_ready(&self) -> bool {
+        self.has_flag(MzdFlags::GUEST_READY)
+    }
+
+    #[inline]
+    pub fn is_bt_pairing_active(&self) -> bool {
+        self.has_flag(MzdFlags::BT_PAIRING_ACTIVE)
+    }
+
+    #[inline]
+    pub fn is_crash_recovery(&self) -> bool {
+        self.has_flag(MzdFlags::CRASH_RECOVERY)
     }
 
     #[inline]

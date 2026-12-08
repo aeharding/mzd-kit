@@ -14,9 +14,11 @@
 
 mod drm_failover;
 
-use drm_failover::DrmFailoverController;
+use drm_failover::{CamDemandDriver, DrmFailoverController};
 use mzd_hal_mazda_gen1::vip::{encode_hw_command, VipLinkState, VipMessage};
-use mzd_protocol::{runtime_dir, GuestStorageBacking, MzdInputEvent, ENV_GUEST_DIR};
+use mzd_protocol::{
+    runtime_dir, GuestStorageBacking, MzdInputEvent, VehicleRegion, CAM_SHM_FILE, ENV_GUEST_DIR,
+};
 use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
 use mzdd_core::power::{
     verify_stock_backup, PowerConfig, DEFAULT_STOCK_BACKUP_PATH, PREWAKE_DEFAULT_HOLD_MS,
@@ -102,9 +104,20 @@ enum HwEvent {
 struct CliArgs {
     run_dir: PathBuf,
     guest_dir: PathBuf,
+    prefs_file: PathBuf,
     bose_amp: bool,
     prewake: bool,
+    region: VehicleRegion,
     stock_backup: PathBuf,
+}
+
+fn parse_region_str(raw: &str) -> VehicleRegion {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "NA" | "US" | "NORTH_AMERICA" => VehicleRegion::NorthAmerica,
+        "EU" | "EUROPE" => VehicleRegion::Europe,
+        "JP" | "JAPAN" => VehicleRegion::Japan,
+        _ => VehicleRegion::Unknown,
+    }
 }
 
 fn parse_args() -> CliArgs {
@@ -113,12 +126,19 @@ fn parse_args() -> CliArgs {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/lib/mzd/guest/default"));
+    let mut prefs_file = std::env::var_os("MZD_STATE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|d| PathBuf::from(d).join("hw-prefs.cfg"))
+        .unwrap_or_else(|| PathBuf::from("/var/lib/mzd/system/hw-prefs.cfg"));
     let mut bose_amp = std::env::var("MZD_BOSE_AMP")
         .map(|v| v != "0")
         .unwrap_or(true);
     let mut prewake = std::env::var("MZD_ENABLE_PREWAKE")
         .map(|v| v == "1")
         .unwrap_or(false);
+    let mut region = std::env::var("MZD_REGION")
+        .map(|v| parse_region_str(&v))
+        .unwrap_or(VehicleRegion::Unknown);
     let mut stock_backup = PathBuf::from(DEFAULT_STOCK_BACKUP_PATH);
 
     let mut it = std::env::args().skip(1);
@@ -134,9 +154,19 @@ fn parse_args() -> CliArgs {
                     guest_dir = PathBuf::from(v);
                 }
             }
+            "--prefs-file" => {
+                if let Some(v) = it.next() {
+                    prefs_file = PathBuf::from(v);
+                }
+            }
             "--bose" => bose_amp = true,
             "--standard" => bose_amp = false,
             "--enable-prewake" => prewake = true,
+            "--region" => {
+                if let Some(v) = it.next() {
+                    region = parse_region_str(&v);
+                }
+            }
             "--stock-backup" => {
                 if let Some(v) = it.next() {
                     stock_backup = PathBuf::from(v);
@@ -149,8 +179,10 @@ fn parse_args() -> CliArgs {
     CliArgs {
         run_dir,
         guest_dir,
+        prefs_file,
         bose_amp,
         prewake,
+        region,
         stock_backup,
     }
 }
@@ -201,14 +233,18 @@ fn main() {
 
     let cli = parse_args();
 
-    // Step 1 (< 1 ms): synchronous hardware GPIO43 Reverse + GPIO106 ACC probe
+    // Step 1 (< 1 ms): synchronous hardware GPIO43 Reverse + GPIO106 ACC probe + boot1 size + coex reset
     #[cfg(target_os = "linux")]
-    let (init_rev, init_acc) = (
-        mzd_hal_mazda_gen1::vip::linux::probe_reverse_gpio(),
-        mzd_hal_mazda_gen1::vip::linux::probe_acc_on(),
-    );
+    let (init_rev, init_acc, boot1_bytes) = {
+        let _ = mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(false);
+        (
+            mzd_hal_mazda_gen1::vip::linux::probe_reverse_gpio(),
+            mzd_hal_mazda_gen1::vip::linux::probe_acc_on(),
+            mzd_hal_mazda_gen1::linux_hw::detect_boot1_bytes(),
+        )
+    };
     #[cfg(not(target_os = "linux"))]
-    let (init_rev, init_acc) = (false, true);
+    let (init_rev, init_acc, boot1_bytes) = (false, true, 0u64);
 
     let dual_rev = Arc::new(DualSourceReverse::new());
     if init_rev {
@@ -219,10 +255,19 @@ fn main() {
     let cfg = EngineConfig {
         board_id: "mazda-gen1-cmu".to_string(),
         bose_amp: cli.bose_amp,
+        has_backup_camera: true,
+        has_hud: false,
+        region: cli.region,
+        boot1_bytes,
         allow_sim_inject: false, // STRICT: 0x0F00 ALWAYS returns AckStatus::Unsupported on hardware!
         guest_storage_path: cli.guest_dir.to_string_lossy().into_owned(),
         guest_storage_backing: GuestStorageBacking::Boot1,
-        guest_storage_quota_bytes: 16 * 1024 * 1024,
+        guest_storage_quota_bytes: if boot1_bytes > 0 {
+            boot1_bytes
+        } else {
+            16 * 1024 * 1024
+        },
+        hw_prefs_path: Some(cli.prefs_file.clone()),
         power: PowerConfig {
             prewake_enabled: cli.prewake,
             prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
@@ -273,15 +318,19 @@ fn main() {
     }
 
     let mut vip_link = VipLinkState::new();
-    let mut drm_failover = DrmFailoverController::with_lvds_wake_gen(Arc::clone(&lvds_wake_gen));
+    let cam_shm_path = cli.run_dir.join(CAM_SHM_FILE);
+    let mut cam_demand = CamDemandDriver::new(cam_shm_path.clone());
+    let _ = cam_demand.sync(server.engine.dual_rev.is_effective_reverse());
+    let mut drm_failover = DrmFailoverController::new(Arc::clone(&lvds_wake_gen), cam_shm_path);
 
     // Step 4: zero-polling-sleep persistent epoll/poll main reactor loop
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
-        let timeout_ms = if server.engine.backlight.is_ramping() {
-            16
-        } else {
-            100
-        };
+        let rev_now = server.engine.dual_rev.is_effective_reverse();
+        let mut timeout_ms = server.engine.next_poll_timeout_ms(server.monotonic_ms());
+        if rev_now && !cam_demand.is_synced(true) {
+            // Retry promptly until `mzd-cam` creates `/run/mzd/camera.shm` after late boot.
+            timeout_ms = timeout_ms.min(25);
+        }
         server.wait_readable(timeout_ms);
 
         // `poll_sockets_with()` drops DRM master synchronously BEFORE clearing `DRM_FAILOVER`
@@ -332,6 +381,11 @@ fn main() {
         let tick_out = server.engine.tick(now_ms);
         merge_step(&mut agg, tick_out);
 
+        // Drive `/run/mzd/camera.shm` `demand` directly from fused `REVERSE_ACTIVE`, independent
+        // of `drm_failover` mode, so `CAP_REVERSE_RENDER=1` Guests receive zero-copy DMABUF frames
+        // immediately while `mzd-cam` stays at 0% idle outside Reverse.
+        let _ = cam_demand.sync(server.engine.dual_rev.is_effective_reverse());
+
         // Store post-DRM-gated PWM BEFORE bumping `lvds_wake_gen` so `mzd-lvds` observes the
         // target PWM via Release-Acquire ordering on the very same wake transition.
         desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
@@ -356,6 +410,19 @@ fn main() {
         if let Some(hw) = agg.audio_hw {
             alsa_worker.submit(hw);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(wifi_priority) = agg.radio_coex_wifi_priority.take() {
+            let _ = mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(wifi_priority);
+        }
+        if let Some(pid) = agg.evict_guest_pid.take() {
+            let own_pid = unsafe { libc::getpid() };
+            if pid > 1 && pid != own_pid {
+                unsafe {
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+                server.drop_clients_by_pid(pid);
+            }
+        }
 
         // If HW/tick transitions disarmed failover (e.g., Reverse exit), drop DRM master BEFORE
         // publishing `DRM_FAILOVER -> 0` in `state.shm` / broadcasting events.
@@ -367,11 +434,12 @@ fn main() {
         server.dispatch_outputs(&mut agg);
 
         // Re-sync post-DRM-gated PWM before spawning failover in case dead-client eviction above
-        // just armed `DRM_FAILOVER` on a cold-boot Reverse transition.
+        // just armed `DRM_FAILOVER` on a cold-boot Reverse transition or crash-loop banner.
         desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
 
-        // Level-triggered sync guarantees DRM failover can NEVER miss a Guest crash or recovery!
-        drm_failover.set_active(server.engine.is_drm_failover_active());
+        // Level-triggered sync guarantees DRM failover can NEVER miss a Guest crash, recovery,
+        // or CrashLoopBanner <-> ReverseCamera mode switch!
+        drm_failover.set_mode(server.engine.drm_failover_mode());
 
         if agg.request_reboot_stock {
             drm_failover.stop();
@@ -380,6 +448,7 @@ fn main() {
     }
 
     stop_workers.store(true, Ordering::Release);
+    let _ = cam_demand.sync(false);
     drm_failover.stop();
 }
 

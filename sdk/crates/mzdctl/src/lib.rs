@@ -8,11 +8,11 @@ use cli::{parse_args, usage_text, Action, ParsedCli};
 use fmt::{
     ack_status_name, format_ack_json, format_ack_text, format_hal_frame_json,
     format_hal_frame_text, format_input_event_json, format_input_event_text, format_status_json,
-    format_status_text,
+    format_status_text, json_escape,
 };
 use mzd_protocol::{
-    endpoint_path, runtime_dir, AckStatus, HalAck, HalClient, HalCommand, HalFrame, InputClient,
-    ProtocolError, StateShmReader, HAL_SOCK_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
+    endpoint_path, runtime_dir, AckStatus, HalAck, HalClient, HalCommand, HalEvent, HalFrame,
+    InputClient, ProtocolError, StateShmReader, HAL_SOCK_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
 };
 use std::io::{self, Write};
 use std::os::unix::io::RawFd;
@@ -82,6 +82,11 @@ pub fn execute<W1: Write, W2: Write>(
             let run_dir = resolve_run_dir(cli);
             run_status(&run_dir, cli.json, stdout)
         }
+        Action::Diag => {
+            let run_dir = resolve_run_dir(cli);
+            let timeout = Duration::from_millis(cli.timeout_ms);
+            run_diag(&run_dir, timeout, cli.json, stdout)
+        }
         Action::Watch { hal, input, count } => {
             let run_dir = resolve_run_dir(cli);
             install_signal_handlers();
@@ -109,6 +114,103 @@ pub fn run_status<W: Write>(run_dir: &Path, json: bool, stdout: &mut W) -> Resul
         let _ = write!(stdout, "{}", format_status_text(&snap));
     }
     Ok(())
+}
+
+/// Request and print `mzdd`'s bounded 64 KiB in-memory flight recorder (`CmdDumpFlightRecorder`).
+pub fn run_diag<W: Write>(
+    run_dir: &Path,
+    timeout: Duration,
+    json: bool,
+    stdout: &mut W,
+) -> Result<(), String> {
+    let path = endpoint_path(run_dir, HAL_SOCK_FILE);
+    let mut client = HalClient::connect(&path)
+        .map_err(|e| format!("failed to connect to {}: {e}", path.display()))?;
+    client
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed to set hal.sock non-blocking: {e}"))?;
+
+    let req_id: u32 = 1;
+    client
+        .send_cmd(req_id, true, HalCommand::DumpFlightRecorder)
+        .map_err(|e| format!("failed to send DumpFlightRecorder: {e}"))?;
+
+    let deadline = Instant::now() + timeout;
+    let mut chunks: Vec<(u16, String)> = Vec::new();
+    let mut total_entries = 0u32;
+    let mut dropped_entries = 0u32;
+
+    loop {
+        while let Some(frame) = client
+            .try_recv()
+            .map_err(|e| format!("hal.sock recv failed: {e}"))?
+        {
+            match frame {
+                HalFrame::Event(HalEvent::FlightRecorder {
+                    chunk_index,
+                    total_entries: tot,
+                    dropped_entries: drp,
+                    text,
+                    ..
+                }) => {
+                    total_entries = tot;
+                    dropped_entries = drp;
+                    chunks.push((chunk_index, text));
+                }
+                HalFrame::Ack { id, ack } if id == req_id => {
+                    if ack.status != AckStatus::Ok {
+                        return Err(format!(
+                            "diag rejected ({}: {})",
+                            ack_status_name(ack.status),
+                            ack.detail
+                        ));
+                    }
+                    chunks.sort_by_key(|(idx, _)| *idx);
+                    let mut full = String::new();
+                    for (_, t) in chunks {
+                        full.push_str(&t);
+                    }
+                    if json {
+                        let _ = writeln!(
+                            stdout,
+                            "{{\"total_entries\":{total_entries},\"dropped_entries\":{dropped_entries},\"log\":{}}}",
+                            json_escape(&full)
+                        );
+                    } else {
+                        let _ = writeln!(
+                            stdout,
+                            "# mzdd flight recorder (total_entries={total_entries} dropped_entries={dropped_entries})"
+                        );
+                        let _ = write!(stdout, "{full}");
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "timed out after {} ms waiting for flight recorder dump",
+                timeout.as_millis()
+            ));
+        }
+        let rem_ms = (deadline - now).as_millis().min(250) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: client.raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("poll(hal.sock) failed: {err}"));
+        }
+    }
 }
 
 /// Send one or more commands over `hal.sock` (`want_ack = true`) and wait for each matching `Ack`.
@@ -472,6 +574,23 @@ mod tests {
             Action::Commands(vec![HalCommand::SetBrightness { percent: 75 }])
         );
 
+        let p = parse_args(&svec(&["night-trim", "-4"])).unwrap();
+        assert_eq!(
+            p.action,
+            Action::Commands(vec![HalCommand::SetNightTrimStep { step: -4 }])
+        );
+
+        let p = parse_args(&svec(&["coex", "wifi"])).unwrap();
+        assert_eq!(
+            p.action,
+            Action::Commands(vec![HalCommand::SetRadioCoex {
+                wifi_priority: true,
+            }])
+        );
+
+        let p = parse_args(&svec(&["diag"])).unwrap();
+        assert_eq!(p.action, Action::Diag);
+
         let p = parse_args(&svec(&["theme", "night"])).unwrap();
         assert_eq!(
             p.action,
@@ -671,10 +790,15 @@ mod tests {
                     has_backup_camera: true,
                     has_carplay: true,
                     has_tuner: true,
+                    has_hud: false,
                     hud_support: mzd_protocol::CapabilitySupport::Unsupported,
                     hud_live_tx_enabled: false,
                     bose_amp: true,
                     max_volume: 63,
+                    region: mzd_protocol::VehicleRegion::NorthAmerica,
+                    boot1_bytes: 0,
+                    verified_eq_mask: 0x7F,
+                    verified_bcm_mask: 0,
                     audio_eq: vec![],
                     vehicle_settings: vec![],
                     guest_storage: GuestStorageInfo {
@@ -931,8 +1055,29 @@ mod tests {
             }),
             HalFrame::Event(HalEvent::BtSspCleared),
             HalFrame::Event(HalEvent::VehicleSetting {
+                key_id: mzd_protocol::VehicleSettingKey::WalkAwayLock,
                 key: "walk_away_lock".into(),
                 value: mzd_protocol::VehicleSettingValue::Bool(true),
+            }),
+            HalFrame::Event(HalEvent::VolumeUi(mzd_protocol::VolumeUiEvent {
+                display_stream: mzd_protocol::AudioStream::Media,
+                latched_stream: mzd_protocol::AudioStream::Nav,
+                level: 28,
+                max_level: 63,
+                music_muted: true,
+                show_overlay: true,
+                event_origin: mzd_protocol::VolumeEventOrigin::UserMute,
+            })),
+            HalFrame::Event(HalEvent::YieldDrmMaster {
+                reason: mzd_protocol::DrmYieldReason::Reverse,
+                deadline_ms: 150,
+            }),
+            HalFrame::Event(HalEvent::FlightRecorder {
+                chunk_index: 0,
+                total_chunks: 1,
+                total_entries: 1,
+                dropped_entries: 0,
+                text: "0000000001ms boot\n".into(),
             }),
             HalFrame::Event(HalEvent::Lifecycle {
                 storage: GuestStorageBacking::Boot1,
@@ -1130,6 +1275,117 @@ mod tests {
             "watch waited for server EOF instead of exiting promptly on BrokenPipe ({elapsed:?})"
         );
         assert!(!writer.buf.is_empty());
+
+        server_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e2e_diag_collects_chunked_flight_recorder_text_and_json() {
+        let dir = temp_run_dir("diag");
+        let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
+        let hal_srv = HalServer::bind(&hal_path).unwrap();
+
+        let server_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                let mut conn = loop {
+                    if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
+                        break c;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                };
+                conn.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let req_id = loop {
+                    if let Some(HalFrame::Command {
+                        id,
+                        cmd: HalCommand::DumpFlightRecorder,
+                        ..
+                    }) = conn.try_recv().unwrap()
+                    {
+                        break id;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for DumpFlightRecorder"
+                    );
+                    thread::sleep(Duration::from_millis(2));
+                };
+                // Emit chunks out of order to verify chunk_index reassembly.
+                conn.send_event(HalEvent::FlightRecorder {
+                    chunk_index: 1,
+                    total_chunks: 2,
+                    total_entries: 42,
+                    dropped_entries: 3,
+                    text: "0000010200ms coex wifi_priority=0\n".to_string(),
+                })
+                .unwrap();
+                conn.send_event(HalEvent::FlightRecorder {
+                    chunk_index: 0,
+                    total_chunks: 2,
+                    total_entries: 42,
+                    dropped_entries: 3,
+                    text: "0000010000ms boot ready\n".to_string(),
+                })
+                .unwrap();
+                conn.send_ack(
+                    req_id,
+                    HalAck {
+                        status: AckStatus::Ok,
+                        detail: "chunks=2".into(),
+                        persisted: false,
+                    },
+                )
+                .unwrap();
+            }
+        });
+
+        let mut out_text = Vec::new();
+        let mut err_text = Vec::new();
+        let code_text = run_from_args(
+            &svec(&["--run-dir", dir.to_str().unwrap(), "diag"]),
+            &mut out_text,
+            &mut err_text,
+        );
+        assert_eq!(
+            code_text,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&err_text)
+        );
+        let text = String::from_utf8(out_text).unwrap();
+        assert!(
+            text.contains("total_entries=42 dropped_entries=3"),
+            "{text}"
+        );
+        let idx0 = text
+            .find("0000010000ms boot ready\n")
+            .expect("chunk 0 missing");
+        let idx1 = text
+            .find("0000010200ms coex wifi_priority=0\n")
+            .expect("chunk 1 missing");
+        assert!(idx0 < idx1, "chunks must be sorted by chunk_index: {text}");
+
+        let mut out_json = Vec::new();
+        let mut err_json = Vec::new();
+        let code_json = run_from_args(
+            &svec(&["--run-dir", dir.to_str().unwrap(), "--json", "diag"]),
+            &mut out_json,
+            &mut err_json,
+        );
+        assert_eq!(
+            code_json,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&err_json)
+        );
+        let json = String::from_utf8(out_json).unwrap();
+        assert!(json.contains("\"total_entries\":42"), "{json}");
+        assert!(json.contains("\"dropped_entries\":3"), "{json}");
+        assert!(
+            json.contains("0000010000ms boot ready\\n0000010200ms coex wifi_priority=0\\n"),
+            "{json}"
+        );
 
         server_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
