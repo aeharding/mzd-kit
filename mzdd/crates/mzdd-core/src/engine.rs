@@ -1253,6 +1253,20 @@ impl MzdCoreEngine {
         out
     }
 
+    fn is_authorized_primary_guest(&self, client_id: u64, peer_pid: Option<libc::pid_t>) -> bool {
+        if let Some(primary_id) = self.primary_guest_id {
+            if client_id != primary_id {
+                return false;
+            }
+        }
+        if let (Some(primary_pid), Some(caller_pid)) = (self.primary_guest_pid, peer_pid) {
+            if caller_pid != primary_pid {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn handle_command(&mut self, cmd: HalCommand, now_ms: u64) -> (HalAck, EngineStepOutput) {
         self.handle_command_from_peer(cmd, None, 0, now_ms)
     }
@@ -1430,34 +1444,45 @@ impl MzdCoreEngine {
                 ok_ack("drm master yielded to guest", false)
             }
             HalCommand::DrmYielded => {
-                if client_id != 0 && self.primary_guest_id.is_none() {
-                    self.primary_guest_id = Some(client_id);
+                if !self.is_authorized_primary_guest(client_id, peer_pid) {
+                    err_ack(AckStatus::BadRequest, "drm yield requires primary guest")
+                } else {
+                    if client_id != 0 && self.primary_guest_id.is_none() {
+                        self.primary_guest_id = Some(client_id);
+                    }
+                    if peer_pid.is_some() && self.primary_guest_pid.is_none() {
+                        self.primary_guest_pid = peer_pid;
+                    }
+                    self.guest_drm_yielded = true;
+                    self.drm_yield_deadline_ms = None;
+                    self.flight
+                        .record(now_ms, "drm", "guest confirmed CmdDrmYielded");
+                    if rev {
+                        self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, &mut out);
+                    }
+                    ok_ack("drm yield acknowledged", false)
                 }
-                if peer_pid.is_some() && self.primary_guest_pid.is_none() {
-                    self.primary_guest_pid = peer_pid;
-                }
-                self.guest_drm_yielded = true;
-                self.drm_yield_deadline_ms = None;
-                self.flight
-                    .record(now_ms, "drm", "guest confirmed CmdDrmYielded");
-                if rev {
-                    self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, &mut out);
-                }
-                ok_ack("drm yield acknowledged", false)
             }
             HalCommand::ReversePresented => {
-                if self.guest_last_heartbeat_ms.is_some() {
-                    self.guest_last_heartbeat_ms = Some(now_ms);
+                if !self.is_authorized_primary_guest(client_id, peer_pid) {
+                    err_ack(
+                        AckStatus::BadRequest,
+                        "reverse presented requires primary guest",
+                    )
+                } else {
+                    if self.guest_last_heartbeat_ms.is_some() {
+                        self.guest_last_heartbeat_ms = Some(now_ms);
+                    }
+                    if rev
+                        && self.guest_ready
+                        && (self.guest_caps & GUEST_CAP_REVERSE_RENDER) != 0
+                        && !self.is_drm_failover_active()
+                    {
+                        self.reverse_ack_deadline_ms =
+                            Some(now_ms.saturating_add(REVERSE_PRESENT_TIMEOUT_MS));
+                    }
+                    ok_ack("reverse frame acknowledged", false)
                 }
-                if rev
-                    && self.guest_ready
-                    && (self.guest_caps & GUEST_CAP_REVERSE_RENDER) != 0
-                    && !self.is_drm_failover_active()
-                {
-                    self.reverse_ack_deadline_ms =
-                        Some(now_ms.saturating_add(REVERSE_PRESENT_TIMEOUT_MS));
-                }
-                ok_ack("reverse frame acknowledged", false)
             }
             HalCommand::TuneRadio { band, freq_khz } => match self.tuner.tune(band, freq_khz) {
                 Ok(cmd_tx) => {
@@ -1639,14 +1664,21 @@ impl MzdCoreEngine {
                 ok_ack("powerdown ready recorded", false)
             }
             HalCommand::GuestHeartbeat { .. } => {
-                if client_id != 0 && self.primary_guest_id.is_none() {
-                    self.primary_guest_id = Some(client_id);
+                if !self.is_authorized_primary_guest(client_id, peer_pid) {
+                    err_ack(
+                        AckStatus::BadRequest,
+                        "guest heartbeat requires primary guest",
+                    )
+                } else {
+                    if client_id != 0 && self.primary_guest_id.is_none() {
+                        self.primary_guest_id = Some(client_id);
+                    }
+                    if peer_pid.is_some() && self.primary_guest_pid.is_none() {
+                        self.primary_guest_pid = peer_pid;
+                    }
+                    self.guest_last_heartbeat_ms = Some(now_ms);
+                    ok_ack("heartbeat ok", false)
                 }
-                if peer_pid.is_some() && self.primary_guest_pid.is_none() {
-                    self.primary_guest_pid = peer_pid;
-                }
-                self.guest_last_heartbeat_ms = Some(now_ms);
-                ok_ack("heartbeat ok", false)
             }
             HalCommand::SyncGuestStorage => {
                 out.sync_guest_storage = true;
@@ -2197,6 +2229,67 @@ mod tests {
         // At t=2000 (500 ms post-claim grace exhausted without CmdReversePresented) -> evict + failover!
         let evict2 = eng.tick(2_000);
         assert_eq!(evict2.evict_guest_pid, Some(peer2));
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+    }
+
+    #[test]
+    fn non_primary_peer_cannot_forge_drm_yield_reverse_ack_or_heartbeat() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        let peer1 = unsafe { libc::getpid() } + 10_200;
+        let peer2 = peer1 + 1;
+
+        eng.on_guest_count_changed(2, 50);
+        let (ack_ready, _) = eng.handle_command_from_peer(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER,
+            },
+            Some(peer1),
+            1,
+            100,
+        );
+        assert_eq!(ack_ready.status, AckStatus::Ok);
+        let (hb1, _) = eng.handle_command_from_peer(
+            HalCommand::GuestHeartbeat { seq: 1 },
+            Some(peer1),
+            1,
+            150,
+        );
+        assert_eq!(hb1.status, AckStatus::Ok);
+
+        // Engage Reverse -> arms 250 ms CmdReversePresented watchdog (deadline = 1_250)
+        let _ = eng.on_gpio43_edge(true, 1_000);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        // Second client (client_id=2, peer_pid=peer2) MUST NOT be able to forge DrmYielded,
+        // ReversePresented, or GuestHeartbeat!
+        let (yield_spoof, yield_out) =
+            eng.handle_command_from_peer(HalCommand::DrmYielded, Some(peer2), 2, 1_050);
+        assert_eq!(yield_spoof.status, AckStatus::BadRequest);
+        assert_eq!(yield_out.drm_failover_mode, None);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        let (rev_spoof, _) =
+            eng.handle_command_from_peer(HalCommand::ReversePresented, Some(peer2), 2, 1_100);
+        assert_eq!(rev_spoof.status, AckStatus::BadRequest);
+
+        // Even matching client_id with a different SO_PEERCRED PID MUST fail closed!
+        let (pid_spoof, _) =
+            eng.handle_command_from_peer(HalCommand::ReversePresented, Some(peer2), 1, 1_120);
+        assert_eq!(pid_spoof.status, AckStatus::BadRequest);
+
+        let (hb_spoof, _) = eng.handle_command_from_peer(
+            HalCommand::GuestHeartbeat { seq: 99 },
+            Some(peer2),
+            2,
+            1_150,
+        );
+        assert_eq!(hb_spoof.status, AckStatus::BadRequest);
+
+        // Because every spoofed ReversePresented was rejected, wedged primary Guest peer1 MUST
+        // still be evicted on exact 250 ms deadline (t = 1_250)!
+        let evict = eng.tick(1_250);
+        assert_eq!(evict.evict_guest_pid, Some(peer1));
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
     }
 

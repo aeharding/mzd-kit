@@ -191,9 +191,26 @@ pub fn sync_healthy_sentinel(run_dir: &Path, healthy: bool) -> io::Result<()> {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-    } else if let Err(e) = fs::remove_file(&target) {
-        if e.kind() != io::ErrorKind::NotFound {
-            return Err(e);
+    } else {
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to unlink non-regular healthy path {}",
+                            target.display()
+                        ),
+                    ));
+                }
+                if let Err(e) = fs::remove_file(&target) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     if let Ok(d) = File::open(run_dir) {
@@ -266,7 +283,33 @@ impl MzdRuntimeServer {
     /// Bind all 3 runtime endpoints (`state.shm` `0640`, `input.sock` `0660`, `hal.sock` `0660`)
     /// immediately (`< 5 ms`, BEFORE any hardware bus settle).
     pub fn bind(run_dir: &Path, guest_dir: PathBuf, engine: MzdCoreEngine) -> io::Result<Self> {
-        fs::create_dir_all(run_dir)?;
+        match fs::symlink_metadata(run_dir) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "runtime directory {} must be a real directory (not a symlink or file)",
+                            run_dir.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(run_dir)?;
+                let meta = fs::symlink_metadata(run_dir)?;
+                if !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "runtime directory {} is not a real directory",
+                            run_dir.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
         let _ = fs::create_dir_all(&guest_dir);
         // Clear any stale `/run/mzd/healthy` from a previous boot/crash before a Guest is ready.
         let _ = sync_healthy_sentinel(run_dir, false);
@@ -452,67 +495,29 @@ impl MzdRuntimeServer {
     /// Poll all client sockets, invoking `on_yield_drm` synchronously when a command yields
     /// DRM failover (`drm_failover_changed == Some(false)`) STRICTLY BEFORE clearing
     /// `STATE_FLAG_DRM_FAILOVER` in `state.shm` or sending `Ack::Ok`.
-    pub fn poll_sockets_with(&mut self, mut on_yield_drm: impl FnMut()) -> EngineStepOutput {
-        let now_ms = self.monotonic_ms();
-        let mut agg = EngineStepOutput::default();
-
-        let _ = self.input_server.accept_ready();
-
-        let mut count_changed = false;
-        while let Ok(Some(conn)) = self.hal_server.accept_nonblocking() {
-            if self.clients.len() >= MAX_HAL_CLIENTS {
-                drop(conn);
-                continue;
-            }
-            let peer_pid = conn.peer_pid();
-            let hello = self.engine.build_hello();
-            if conn.send_hello(hello).is_err() {
-                continue;
-            }
-            let mut ok = true;
-            for ev in self.engine.initial_events(now_ms) {
-                if conn.send_event(ev).is_err() {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                let cid = self.next_client_id;
-                self.next_client_id = self.next_client_id.wrapping_add(1).max(1);
-                #[cfg(target_os = "linux")]
-                epoll_add_fd(self.epfd, conn.raw_fd());
-                self.clients.push(ClientSlot {
-                    id: cid,
-                    conn,
-                    peer_pid,
-                    sent_guest_lifecycle: false,
-                    sent_utility_cmd: false,
-                });
-                count_changed = true;
-            }
-        }
-        if count_changed {
-            let out = self
-                .engine
-                .on_guest_count_changed(self.clients.len(), now_ms);
-            merge_step(&mut agg, out);
-        }
-
+    fn drain_and_reap_clients(
+        &mut self,
+        start_idx: usize,
+        now_ms: u64,
+        agg: &mut EngineStepOutput,
+        on_yield_drm: &mut impl FnMut(),
+    ) {
         let mut dead_indices = Vec::new();
-        for idx in 0..self.clients.len() {
+        for idx in start_idx..self.clients.len() {
             for _ in 0..32 {
                 match self.clients[idx].conn.try_recv() {
                     Ok(Some(HalFrame::Command { id, want_ack, cmd })) => {
-                        if is_guest_lifecycle_command(&cmd) {
-                            self.clients[idx].sent_guest_lifecycle = true;
-                        } else if !self.clients[idx].sent_guest_lifecycle {
-                            self.clients[idx].sent_utility_cmd = true;
-                        }
+                        let is_lifecycle = is_guest_lifecycle_command(&cmd);
                         let cid = self.clients[idx].id;
                         let peer_pid = self.clients[idx].peer_pid;
                         let (ack, mut step) = self
                             .engine
                             .handle_command_from_peer(cmd, peer_pid, cid, now_ms);
+                        if is_lifecycle && ack.status == AckStatus::Ok {
+                            self.clients[idx].sent_guest_lifecycle = true;
+                        } else if !self.clients[idx].sent_guest_lifecycle {
+                            self.clients[idx].sent_utility_cmd = true;
+                        }
                         if step.drm_failover_changed == Some(false) {
                             on_yield_drm();
                         }
@@ -534,7 +539,7 @@ impl MzdRuntimeServer {
                         {
                             send_failed = true;
                         }
-                        merge_step(&mut agg, step);
+                        merge_step(agg, step);
                         if send_failed {
                             dead_indices.push(idx);
                             break;
@@ -581,8 +586,65 @@ impl MzdRuntimeServer {
                 let out = self
                     .engine
                     .on_peer_disconnected(cid, sent_lc, sent_util, remaining, now_ms);
-                merge_step(&mut agg, out);
+                merge_step(agg, out);
             }
+        }
+    }
+
+    pub fn poll_sockets_with(&mut self, mut on_yield_drm: impl FnMut()) -> EngineStepOutput {
+        let now_ms = self.monotonic_ms();
+        let mut agg = EngineStepOutput::default();
+
+        // 1. Poll & reap disconnected existing clients FIRST so freed slots at `MAX_HAL_CLIENTS`
+        //    are immediately available to newcomers connecting in the same wakeup tick!
+        self.drain_and_reap_clients(0, now_ms, &mut agg, &mut on_yield_drm);
+
+        // 2. Accept newly arriving input & HAL connections.
+        let _ = self.input_server.accept_ready();
+        let first_new_idx = self.clients.len();
+        let mut count_changed = false;
+        while let Ok(Some(conn)) = self.hal_server.accept_nonblocking() {
+            if self.clients.len() >= MAX_HAL_CLIENTS {
+                drop(conn);
+                continue;
+            }
+            let peer_pid = conn.peer_pid();
+            let hello = self.engine.build_hello();
+            if conn.send_hello(hello).is_err() {
+                continue;
+            }
+            let mut ok = true;
+            for ev in self.engine.initial_events(now_ms) {
+                if conn.send_event(ev).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let cid = self.next_client_id;
+                self.next_client_id = self.next_client_id.wrapping_add(1).max(1);
+                #[cfg(target_os = "linux")]
+                epoll_add_fd(self.epfd, conn.raw_fd());
+                self.clients.push(ClientSlot {
+                    id: cid,
+                    conn,
+                    peer_pid,
+                    sent_guest_lifecycle: false,
+                    sent_utility_cmd: false,
+                });
+                count_changed = true;
+            }
+        }
+        if count_changed {
+            let out = self
+                .engine
+                .on_guest_count_changed(self.clients.len(), now_ms);
+            merge_step(&mut agg, out);
+        }
+
+        // 3. Immediately service any commands already queued on newly accepted clients.
+        if self.clients.len() > first_new_idx {
+            self.drain_and_reap_clients(first_new_idx, now_ms, &mut agg, &mut on_yield_drm);
         }
 
         // Dispatch & consume hal_events / input_events / healthy / prefs / sync_guest_storage ONCE!
@@ -986,5 +1048,74 @@ mod tests {
         assert!(!shm.read().is_guest_ready());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_rejects_symlink_run_dir_healthy_unlink_checks_regular_and_reap_before_accept() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_tmp_dir("hardening");
+        let real_dir = base.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sym_run_dir = base.join("run-link");
+        symlink(&real_dir, &sym_run_dir).unwrap();
+
+        // 1. MzdRuntimeServer::bind MUST reject a symlink run_dir fail-closed!
+        let rev = Arc::new(DualSourceReverse::new());
+        let eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        let err = match MzdRuntimeServer::bind(&sym_run_dir, base.join("guest"), eng) {
+            Ok(_) => panic!("bind must reject symlink run_dir"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // 2. sync_healthy_sentinel(..., false) MUST refuse to unlink a symlink at `healthy`!
+        let decoy = base.join("decoy.txt");
+        fs::write(&decoy, b"keep").unwrap();
+        let healthy_link = real_dir.join(HEALTHY_FILE);
+        symlink(&decoy, &healthy_link).unwrap();
+        let err = sync_healthy_sentinel(&real_dir, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(decoy.exists());
+        fs::remove_file(&healthy_link).unwrap();
+
+        // 3. At MAX_HAL_CLIENTS (4), disconnecting one client and connecting a 5th in the SAME
+        //    poll tick MUST reap the dead slot BEFORE accepting the newcomer (zero transient drop)!
+        let rev2 = Arc::new(DualSourceReverse::new());
+        let eng2 = MzdCoreEngine::new(EngineConfig::default(), rev2);
+        let mut srv = MzdRuntimeServer::bind(&real_dir, base.join("guest2"), eng2).unwrap();
+        let hal_path = real_dir.join(HAL_SOCK_FILE);
+
+        let mut clients: Vec<HalClient> = (0..MAX_HAL_CLIENTS)
+            .map(|_| HalClient::connect(&hal_path).unwrap())
+            .collect();
+        let _ = srv.poll_sockets();
+        assert_eq!(srv.clients.len(), MAX_HAL_CLIENTS);
+        for c in &mut clients {
+            while matches!(c.try_recv(), Ok(Some(_))) {}
+        }
+
+        // Drop client #3 AND connect newcomer #5 BEFORE calling poll_sockets()!
+        drop(clients.pop());
+        let mut newcomer = HalClient::connect(&hal_path).unwrap();
+        thread::sleep(Duration::from_millis(5));
+        let _ = srv.poll_sockets();
+        assert_eq!(srv.clients.len(), MAX_HAL_CLIENTS);
+
+        // Verify newcomer received Hello cleanly (was NOT transiently dropped!)
+        let mut saw_hello = false;
+        while let Ok(Some(frame)) = newcomer.try_recv() {
+            if matches!(frame, HalFrame::Hello(_)) {
+                saw_hello = true;
+            }
+        }
+        assert!(
+            saw_hello,
+            "newcomer connecting in same wakeup tick as disconnect must receive Hello"
+        );
+
+        drop(newcomer);
+        drop(clients);
+        let _ = fs::remove_dir_all(&base);
     }
 }

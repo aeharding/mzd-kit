@@ -14,7 +14,7 @@
 
 mod drm_failover;
 
-use drm_failover::DrmFailoverController;
+use drm_failover::{CamDemandDriver, DrmFailoverController};
 use mzd_hal_mazda_gen1::vip::{encode_hw_command, VipLinkState, VipMessage};
 use mzd_protocol::{
     runtime_dir, GuestStorageBacking, MzdInputEvent, VehicleRegion, CAM_SHM_FILE, ENV_GUEST_DIR,
@@ -319,11 +319,18 @@ fn main() {
 
     let mut vip_link = VipLinkState::new();
     let cam_shm_path = cli.run_dir.join(CAM_SHM_FILE);
+    let mut cam_demand = CamDemandDriver::new(cam_shm_path.clone());
+    let _ = cam_demand.sync(server.engine.dual_rev.is_effective_reverse());
     let mut drm_failover = DrmFailoverController::new(Arc::clone(&lvds_wake_gen), cam_shm_path);
 
     // Step 4: zero-polling-sleep persistent epoll/poll main reactor loop
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
-        let timeout_ms = server.engine.next_poll_timeout_ms(server.monotonic_ms());
+        let rev_now = server.engine.dual_rev.is_effective_reverse();
+        let mut timeout_ms = server.engine.next_poll_timeout_ms(server.monotonic_ms());
+        if rev_now && !cam_demand.is_synced(true) {
+            // Retry promptly until `mzd-cam` creates `/run/mzd/camera.shm` after late boot.
+            timeout_ms = timeout_ms.min(25);
+        }
         server.wait_readable(timeout_ms);
 
         // `poll_sockets_with()` drops DRM master synchronously BEFORE clearing `DRM_FAILOVER`
@@ -373,6 +380,11 @@ fn main() {
 
         let tick_out = server.engine.tick(now_ms);
         merge_step(&mut agg, tick_out);
+
+        // Drive `/run/mzd/camera.shm` `demand` directly from fused `REVERSE_ACTIVE`, independent
+        // of `drm_failover` mode, so `CAP_REVERSE_RENDER=1` Guests receive zero-copy DMABUF frames
+        // immediately while `mzd-cam` stays at 0% idle outside Reverse.
+        let _ = cam_demand.sync(server.engine.dual_rev.is_effective_reverse());
 
         // Store post-DRM-gated PWM BEFORE bumping `lvds_wake_gen` so `mzd-lvds` observes the
         // target PWM via Release-Acquire ordering on the very same wake transition.
@@ -436,6 +448,7 @@ fn main() {
     }
 
     stop_workers.store(true, Ordering::Release);
+    let _ = cam_demand.sync(false);
     drm_failover.stop();
 }
 
