@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "mzd-hal-mazda-gen1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Zero-dependency deterministic Mazda Connect Gen-1 hardware codecs and state machines"
+
+[dependencies]
+mzd-protocol = { path = "../../../sdk/crates/mzd-protocol" }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
