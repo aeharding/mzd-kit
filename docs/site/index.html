@@ -4,19 +4,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>mzd-kit — Developer Reference &amp; Binary C-ABI (v1)</title>
+  <title>mzd-kit — Build a Personalized, Ground-Up OS for Your Mazda</title>
   <style>
     :root {
       --bg: #0a0d12;
-      --bg-elev: #11161f;
-      --bg-card: #151c27;
+      --bg-elev: #10151e;
+      --bg-card: #141b26;
       --bg-code: #0c1017;
-      --border: #232d3f;
-      --border-strong: #32415a;
-      --text: #e6edf5;
-      --muted: #93a3b8;
-      --dim: #64748b;
+      --border: #222c3d;
+      --border-strong: #314058;
+      --text: #edf2f7;
+      --muted: #9aa9be;
+      --dim: #66778f;
       --accent: #38bdf8;
+      --accent-ice: #7dd3fc;
       --accent-soft: rgba(56, 189, 248, 0.12);
       --red: #f43f5e;
       --red-soft: rgba(244, 63, 94, 0.12);
@@ -25,50 +26,52 @@
       --amber: #f59e0b;
       --amber-soft: rgba(245, 158, 11, 0.12);
       --purple: #a78bfa;
+      --purple-soft: rgba(167, 139, 250, 0.12);
       --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
-      --radius: 10px;
+      --radius: 12px;
+      --radius-sm: 8px;
+      --topbar-h: 60px;
     }
 
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
+    [id] { scroll-margin-top: 76px; }
     body {
       margin: 0;
       font-family: var(--sans);
-      background: var(--bg);
+      background:
+        radial-gradient(ellipse 900px 420px at 50% -80px, rgba(56, 189, 248, 0.055), transparent 70%),
+        var(--bg);
       color: var(--text);
-      line-height: 1.55;
+      line-height: 1.6;
       -webkit-font-smoothing: antialiased;
     }
 
-    /* Layout */
-    .shell {
-      display: grid;
-      grid-template-columns: 248px minmax(0, 1fr);
-      min-height: 100vh;
-    }
-    aside {
+    /* Sticky Top Header */
+    .topbar {
       position: sticky;
       top: 0;
-      height: 100vh;
-      overflow-y: auto;
-      padding: 24px 18px;
-      background: var(--bg-elev);
-      border-right: 1px solid var(--border);
-      display: flex;
-      flex-direction: column;
-      gap: 20px;
+      z-index: 40;
+      height: var(--topbar-h);
+      background: rgba(9, 13, 20, 0.94);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     }
-    main {
-      max-width: 1020px;
-      width: 100%;
+    .topbar-inner {
+      max-width: 1220px;
+      height: 100%;
       margin: 0 auto;
-      padding: 36px 40px 80px;
+      padding: 0 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
     }
 
-    /* Brand */
     .brand {
-      display: flex;
+      display: inline-flex;
       align-items: center;
       gap: 10px;
       text-decoration: none;
@@ -78,20 +81,302 @@
       width: 30px;
       height: 30px;
       border-radius: 8px;
-      background: linear-gradient(135deg, var(--red), #b91c1c);
+      background: linear-gradient(135deg, #1b2738, #0d1522);
+      border: 1px solid rgba(125, 211, 252, 0.45);
       display: grid;
       place-items: center;
       font-family: var(--mono);
       font-weight: 800;
-      font-size: 13px;
-      color: #fff;
+      font-size: 12px;
+      color: var(--accent-ice);
       letter-spacing: -0.04em;
-      box-shadow: 0 0 0 1px rgba(255,255,255,0.12) inset;
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.14) inset;
     }
-    .brand-title { font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
-    .brand-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+    .brand-title { font-weight: 700; font-size: 15px; letter-spacing: -0.015em; }
 
-    /* Sidebar nav */
+    /* Top-level View Switcher */
+    .mode-switch {
+      display: inline-flex;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 3px;
+      gap: 2px;
+    }
+    .mode-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--sans);
+      font-size: 13.5px;
+      font-weight: 500;
+      padding: 6px 16px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.16s, color 0.16s;
+    }
+    .mode-btn:hover { color: var(--text); }
+    .mode-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent-ice);
+      font-weight: 600;
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.28) inset;
+    }
+
+    .topbar-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 13px;
+      color: var(--dim);
+    }
+    .topbar-meta a {
+      color: var(--muted);
+      text-decoration: none;
+      transition: color 0.14s;
+    }
+    .topbar-meta a:hover { color: var(--text); }
+
+    /* Views */
+    .view { display: none; }
+    .view.active { display: block; }
+
+    /* ============================================================
+       VIEW 1: HUMAN-FIRST OVERVIEW (NO SIDEBAR, CALM EDITORIAL)
+       ============================================================ */
+    .overview-wrap {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 0 28px 96px;
+    }
+
+    .hero {
+      padding: 72px 0 52px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    }
+    .hero h1 {
+      margin: 0 0 18px;
+      font-size: clamp(34px, 5vw, 46px);
+      line-height: 1.08;
+      letter-spacing: -0.035em;
+      font-weight: 750;
+      color: #f8fafc;
+    }
+    .hero-sub {
+      margin: 0 0 28px;
+      font-size: 18px;
+      line-height: 1.62;
+      color: #9fb0c7;
+      max-width: 680px;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-family: var(--sans);
+      font-size: 14.5px;
+      font-weight: 600;
+      padding: 10px 20px;
+      border-radius: 999px;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.12s;
+    }
+    .btn-primary {
+      background: #f1f5f9;
+      color: #090d14;
+    }
+    .btn-primary:hover { background: #ffffff; }
+    .btn-secondary {
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--text);
+      border-color: rgba(255, 255, 255, 0.14);
+    }
+    .btn-secondary:hover {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: rgba(255, 255, 255, 0.28);
+      color: #ffffff;
+    }
+    .cta-link {
+      margin-left: 6px;
+      font-size: 14.5px;
+      font-weight: 500;
+      color: var(--muted);
+      text-decoration: none;
+    }
+    .cta-link:hover { color: var(--accent-ice); }
+    .hero-reassure {
+      margin: 22px 0 0;
+      font-size: 13.5px;
+      color: var(--dim);
+      letter-spacing: -0.005em;
+    }
+
+    .ov-section {
+      padding-top: 72px;
+    }
+    .ov-section h2 {
+      margin: 0 0 10px;
+      font-size: 25px;
+      letter-spacing: -0.025em;
+      color: #f1f5f9;
+      border-top: none;
+      padding-top: 0;
+    }
+    .ov-lead {
+      margin: 0 0 24px;
+      font-size: 15.5px;
+      color: var(--muted);
+      max-width: 700px;
+    }
+
+    .benefit-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .benefit-card {
+      background: var(--bg-elev);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 14px;
+      padding: 24px 26px;
+    }
+    .benefit-card.featured {
+      grid-column: 1 / -1;
+      border-color: rgba(125, 211, 252, 0.22);
+      background: linear-gradient(180deg, rgba(56, 189, 248, 0.05), rgba(16, 21, 30, 0.96));
+    }
+    .benefit-card h3 {
+      margin: 0 0 8px;
+      font-size: 16px;
+      font-weight: 650;
+      color: #f1f5f9;
+      letter-spacing: -0.015em;
+    }
+    .benefit-card p {
+      margin: 0;
+      font-size: 14.5px;
+      line-height: 1.62;
+      color: var(--muted);
+    }
+
+    /* 3-Step Flow */
+    .steps-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 22px;
+    }
+    .step-card {
+      background: var(--bg-elev);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 14px;
+      padding: 24px 22px;
+    }
+    .step-num {
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: var(--accent-ice);
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+      margin-bottom: 12px;
+    }
+    .step-card h3 {
+      margin: 0 0 6px;
+      font-size: 15.5px;
+      color: #f1f5f9;
+    }
+    .step-card p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--muted);
+      line-height: 1.55;
+    }
+
+    /* 3-Repo Clean List */
+    .repo-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .repo-row {
+      background: var(--bg-elev);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 12px;
+      padding: 16px 20px;
+      display: grid;
+      grid-template-columns: 210px minmax(0, 1fr);
+      gap: 14px;
+      align-items: baseline;
+    }
+    .repo-name {
+      font-family: var(--mono);
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--accent-ice);
+      text-decoration: none;
+    }
+    .repo-name:hover { text-decoration: underline; }
+    .repo-desc { font-size: 14px; color: var(--muted); }
+
+    .footer-cta {
+      margin-top: 52px;
+      padding: 26px 26px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .footer-cta h3 { margin: 0 0 4px; font-size: 17px; color: #f8fafc; }
+    .footer-cta p { margin: 0; font-size: 14px; color: var(--muted); }
+
+    /* ============================================================
+       VIEW 2: API REFERENCE (SIDEBAR + DEEP TECHNICAL DOCS)
+       ============================================================ */
+    .api-shell {
+      display: grid;
+      grid-template-columns: 242px minmax(0, 1fr);
+      max-width: 1260px;
+      margin: 0 auto;
+      min-height: calc(100vh - var(--topbar-h));
+    }
+    .api-sidebar {
+      position: sticky;
+      top: var(--topbar-h);
+      height: calc(100vh - var(--topbar-h));
+      overflow-y: auto;
+      padding: 24px 16px;
+      background: var(--bg-elev);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .api-main {
+      max-width: 960px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 36px 40px 80px;
+    }
+
     .nav-group { display: flex; flex-direction: column; gap: 3px; }
     .nav-label {
       font-size: 10.5px;
@@ -112,10 +397,9 @@
     .nav-link:hover { background: rgba(255,255,255,0.04); color: var(--text); }
     .nav-link.active {
       background: var(--accent-soft);
-      color: var(--accent);
+      color: var(--accent-ice);
       font-weight: 600;
     }
-
     .sidebar-foot {
       margin-top: auto;
       padding-top: 16px;
@@ -125,29 +409,28 @@
       font-family: var(--mono);
     }
 
-    /* Typography */
-    h1 {
+    /* Shared Typography & Technical Primitives */
+    .api-main h1 {
       margin: 0 0 10px;
-      font-size: 34px;
-      line-height: 1.15;
-      letter-spacing: -0.03em;
+      font-size: 30px;
+      line-height: 1.18;
+      letter-spacing: -0.025em;
     }
-    h2 {
-      margin: 48px 0 14px;
+    .api-main h2 {
+      margin: 44px 0 12px;
       padding-top: 14px;
       border-top: 1px solid var(--border);
-      font-size: 22px;
+      font-size: 21px;
       letter-spacing: -0.02em;
     }
-    h3 {
+    .api-main h3 {
       margin: 26px 0 10px;
       font-size: 15.5px;
       color: var(--text);
-      letter-spacing: -0.01em;
     }
     p { margin: 0 0 12px; color: var(--muted); }
     strong { color: var(--text); }
-    a { color: var(--accent); }
+    a { color: var(--accent-ice); }
     code {
       font-family: var(--mono);
       font-size: 0.87em;
@@ -157,42 +440,21 @@
       border-radius: 5px;
     }
 
-    /* Hero */
-    .eyebrow {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      font-family: var(--mono);
-      font-size: 11.5px;
-      color: var(--accent);
-      background: var(--accent-soft);
-      border: 1px solid rgba(56, 189, 248, 0.25);
-      padding: 4px 10px;
-      border-radius: 999px;
-      margin-bottom: 14px;
-    }
-    .lead {
-      font-size: 16px;
-      max-width: 740px;
-      color: #b7c4d6;
-    }
-
-    /* Metric strip */
     .metrics {
       display: grid;
       grid-template-columns: repeat(5, minmax(0, 1fr));
       gap: 10px;
-      margin: 22px 0 26px;
+      margin: 20px 0 22px;
     }
     .metric {
       background: var(--bg-card);
       border: 1px solid var(--border);
-      border-radius: var(--radius);
+      border-radius: 10px;
       padding: 12px 14px;
     }
     .metric-val {
       font-family: var(--mono);
-      font-size: 19px;
+      font-size: 18px;
       font-weight: 700;
       color: var(--text);
       letter-spacing: -0.02em;
@@ -200,16 +462,14 @@
     .metric-val.cyan { color: var(--accent); }
     .metric-val.green { color: var(--green); }
     .metric-val.red { color: var(--red); }
-    .metric-val.amber { color: var(--amber); }
     .metric-lbl { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
 
-    /* Cards & Grids */
     .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
     .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
     .card {
       background: var(--bg-card);
       border: 1px solid var(--border);
-      border-radius: var(--radius);
+      border-radius: 10px;
       padding: 16px 18px;
     }
     .card h4 {
@@ -218,6 +478,7 @@
       display: flex;
       align-items: center;
       gap: 8px;
+      flex-wrap: wrap;
     }
     .card p { font-size: 13.5px; margin: 0; }
     .badge {
@@ -233,30 +494,29 @@
     .b-green { background: var(--green-soft); color: var(--green); border: 1px solid rgba(34,197,94,0.28); }
     .b-red { background: var(--red-soft); color: var(--red); border: 1px solid rgba(244,63,94,0.28); }
     .b-amber { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(245,158,11,0.28); }
+    .b-purple { background: var(--purple-soft); color: var(--purple); border: 1px solid rgba(167,139,250,0.30); }
 
-    /* Diagram box */
     .diagram {
       background: var(--bg-elev);
       border: 1px solid var(--border);
-      border-radius: var(--radius);
+      border-radius: 10px;
       padding: 16px;
       margin: 18px 0;
       overflow-x: auto;
     }
     .diagram svg { display: block; width: 100%; height: auto; min-width: 640px; }
 
-    /* Tables */
     .table-wrap {
       overflow-x: auto;
       border: 1px solid var(--border);
-      border-radius: var(--radius);
+      border-radius: 10px;
       margin: 12px 0 18px;
       background: var(--bg-elev);
     }
     table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 13px;
+      font-size: 13.5px;
     }
     th {
       text-align: left;
@@ -265,26 +525,25 @@
       letter-spacing: 0.06em;
       color: var(--muted);
       background: rgba(255,255,255,0.025);
-      padding: 9px 12px;
+      padding: 10px 14px;
       border-bottom: 1px solid var(--border);
       white-space: nowrap;
     }
     td {
-      padding: 8px 12px;
-      border-bottom: 1px solid rgba(35, 45, 63, 0.65);
+      padding: 9px 14px;
+      border-bottom: 1px solid rgba(34, 44, 61, 0.65);
       color: #cbd5e1;
       vertical-align: top;
     }
     tr:last-child td { border-bottom: none; }
-    td.num { font-family: var(--mono); color: var(--accent); white-space: nowrap; }
+    td.num { font-family: var(--mono); color: var(--accent-ice); white-space: nowrap; }
     td.mono { font-family: var(--mono); white-space: nowrap; }
 
-    /* Byte-layout strip */
     .byte-strip {
       display: grid;
       grid-template-columns: repeat(16, minmax(0, 1fr));
       gap: 3px;
-      margin: 12px 0 16px;
+      margin: 12px 0 14px;
     }
     .byte-cell {
       background: var(--bg-card);
@@ -302,7 +561,6 @@
     .byte-cell.hi { border-color: rgba(56,189,248,0.45); background: rgba(56,189,248,0.08); }
     .byte-cell.warn { border-color: rgba(244,63,94,0.45); background: rgba(244,63,94,0.08); }
 
-    /* Flag pill list */
     .pills { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 16px; }
     .pill {
       font-family: var(--mono);
@@ -315,12 +573,11 @@
     }
     .pill b { color: var(--accent); font-weight: 600; margin-right: 4px; }
 
-    /* Code blocks + copy button */
     .code-box {
       position: relative;
       background: var(--bg-code);
       border: 1px solid var(--border);
-      border-radius: var(--radius);
+      border-radius: 10px;
       margin: 10px 0 16px;
       overflow: hidden;
     }
@@ -328,7 +585,7 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 7px 12px;
+      padding: 8px 14px;
       background: rgba(255,255,255,0.025);
       border-bottom: 1px solid var(--border);
       font-family: var(--mono);
@@ -362,9 +619,9 @@
     .c-str { color: #4ade80; }
     .c-num { color: #fbbf24; }
 
-    /* Tabs */
     .tabs {
       display: inline-flex;
+      flex-wrap: wrap;
       gap: 4px;
       background: var(--bg-elev);
       border: 1px solid var(--border);
@@ -388,473 +645,671 @@
     .tab-panel { display: none; }
     .tab-panel.active { display: block; }
 
-    /* Callout */
     .callout {
-      border-left: 3px solid var(--red);
-      background: var(--red-soft);
-      border-radius: 0 var(--radius) var(--radius) 0;
+      border-left: 3px solid var(--amber);
+      background: var(--amber-soft);
+      border-radius: 0 10px 10px 0;
       padding: 12px 16px;
       margin: 14px 0;
       font-size: 13.5px;
-      color: #fecdd3;
+      color: #fef3c7;
     }
-    .callout.green {
-      border-left-color: var(--green);
-      background: var(--green-soft);
-      color: #dcfce7;
-    }
+    .callout.green { border-left-color: var(--green); background: var(--green-soft); color: #dcfce7; }
+    .callout.purple { border-left-color: var(--purple); background: var(--purple-soft); color: #ede9fe; }
 
     @media (max-width: 920px) {
-      .shell { grid-template-columns: 1fr; }
-      aside { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
-      main { padding: 24px 18px 60px; }
+      .topbar-inner { padding: 0 16px; }
+      .topbar-meta { display: none; }
+      .overview-wrap { padding: 40px 18px 64px; }
+      .benefit-grid, .steps-grid, .grid-2, .grid-3 { grid-template-columns: 1fr; }
+      .repo-row { grid-template-columns: 1fr; gap: 4px; }
+      .api-shell { grid-template-columns: 1fr; }
+      .api-sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
+      .api-main { padding: 24px 18px 60px; }
       .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .grid-2, .grid-3 { grid-template-columns: 1fr; }
     }
   </style>
 </head>
 <body>
-<div class="shell">
-  <aside>
-    <a class="brand" href="#north-star">
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="#overview" data-goto-view="overview">
       <div class="brand-mark">MZD</div>
-      <div>
-        <div class="brand-title">mzd-kit</div>
-        <div class="brand-sub">ABI v1 · pure binary</div>
-      </div>
+      <span class="brand-title">mzd-kit</span>
     </a>
 
-    <nav class="nav-group">
-      <div class="nav-label">Start</div>
-      <a class="nav-link active" href="#north-star">North Star &amp; Architecture</a>
-      <a class="nav-link" href="#quickstart">3-Command Quickstart</a>
-      <a class="nav-link" href="#pillars">4-Pillar Platform &amp; SDK</a>
+    <nav class="mode-switch" role="tablist" aria-label="Documentation view">
+      <button id="mode-btn-overview" class="mode-btn active" role="tab" aria-selected="true" data-view="overview">Overview</button>
+      <button id="mode-btn-api" class="mode-btn" role="tab" aria-selected="false" data-view="api">API Reference</button>
     </nav>
 
-    <nav class="nav-group">
-      <div class="nav-label">/run/mzd/* Binary C-ABI</div>
-      <a class="nav-link" href="#endpoints">Endpoint Map</a>
-      <a class="nav-link" href="#state-shm">state.shm (64 B)</a>
-      <a class="nav-link" href="#input-sock">input.sock (16 B)</a>
-      <a class="nav-link" href="#hal-sock">hal.sock (C-ABI + TLV)</a>
-      <a class="nav-link" href="#dmabuf">camera &amp; video DMABUF</a>
-      <a class="nav-link" href="#timing">Hard Timing Ceilings</a>
-    </nav>
-
-    <nav class="nav-group">
-      <div class="nav-label">Developer SDK</div>
-      <a class="nav-link" href="#examples">mzdctl · C11 · Rust</a>
-      <a class="nav-link" href="#zero-brick">Zero-Brick Guarantees</a>
-    </nav>
-
-    <div class="sidebar-foot">
-      GPL-3.0-or-later<br>
-      i.MX6Q · GC2000 · 800×480<br>
-      Zero JSON · Zero serde
+    <div class="topbar-meta">
+      <span>Mazda Connect Gen-1</span>
+      <a href="https://github.com/aeharding/mzd-kit" target="_blank" rel="noopener">GitHub</a>
     </div>
-  </aside>
+  </div>
+</header>
 
-  <main>
-    <!-- 1. NORTH STAR -->
-    <section id="north-star">
-      <div class="eyebrow">PROTOCOL v1 · ZERO-JSON BINARY C-ABI + TLV</div>
-      <h1>Personal Software for Your Car</h1>
-      <p class="lead">
-        <strong>mzd-kit</strong> normalizes Mazda Connect Gen-1 hardware — Renesas VIP SPI, FlashFX TOOB boot,
-        400 ms <code>DO_WDI</code> watchdogs, Bose/Standard TAU audio, CODA960 H.264 VPU, and ADV7182 60p VDIC camera —
-        into a crash-proof, unbrickable <code>/run/mzd/*</code> binary runtime shared 1:1 between
-        <code>sdk/include/mzd.h</code> (C11/C++17) and <code>mzd-protocol</code> (Rust).
+<!-- ======================================================================
+     VIEW 1: HUMAN-FIRST OVERVIEW (DEFAULT)
+     ====================================================================== -->
+<div id="view-overview" class="view active">
+  <div class="overview-wrap">
+    <section class="hero" id="overview">
+      <h1>Build a personalized, ground-up OS for your Mazda.</h1>
+      <p class="hero-sub">
+        <code>mzd-kit</code> turns your Gen-1 Mazda Connect screen, Commander knob, steering buttons, speakers, and backup camera into a clean Linux platform — dual-booted alongside Stock with zero brick risk, and testable right on your laptop before you ever plug into your car. Write in Rust, C, C++, or any language you want with direct native 60&nbsp;fps GPU access — no webviews, no framework lock-in, and nothing sitting between your code and the glass.
       </p>
-
-      <div class="metrics">
-        <div class="metric">
-          <div class="metric-val cyan">&lt; 50 ns</div>
-          <div class="metric-lbl">64 B <code>state.shm</code> seqlock</div>
-        </div>
-        <div class="metric">
-          <div class="metric-val cyan">&lt; 5 µs</div>
-          <div class="metric-lbl">16 B 100 Hz <code>input.sock</code></div>
-        </div>
-        <div class="metric">
-          <div class="metric-val green">0 deps</div>
-          <div class="metric-lbl">Zero JSON / <code>serde</code> (only <code>libc</code>)</div>
-        </div>
-        <div class="metric">
-          <div class="metric-val red">&lt; 5 ms</div>
-          <div class="metric-lbl">FMVSS 111 Reverse failover</div>
-        </div>
-        <div class="metric">
-          <div class="metric-val green">0 writes</div>
-          <div class="metric-lbl">SPI-NOR permanently read-only</div>
-        </div>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="#how-it-works">Start in 5 Minutes</a>
+        <button class="btn btn-secondary" type="button" data-goto-view="api">API Reference &rarr;</button>
+        <a class="cta-link" href="https://github.com/aeharding/greenlight" target="_blank" rel="noopener">See Greenlight OS &rarr;</a>
       </div>
+      <p class="hero-reassure">Dual-boots alongside Stock &middot; Unplug USB to go back &middot; Backup camera always works</p>
+    </section>
 
-      <div class="diagram">
-        <svg viewBox="0 0 880 218" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="mzd-kit 3-repo layered architecture">
-          <defs>
-            <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
-            </marker>
-          </defs>
-          <!-- Layer 2 Guest -->
-          <rect x="16" y="14" width="540" height="58" rx="9" fill="#151c27" stroke="#38bdf8" stroke-width="1.4"/>
-          <text x="32" y="37" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="13" font-weight="700">Layer 2 — Your Guest App (Rust / C11 / Greenlight / hello-cmu)</text>
-          <text x="32" y="57" fill="#93a3b8" font-family="sans-serif" font-size="11.5">Connects only · crash-safe hot-swap · zero raw SPI / GPIO / V4L2 / eMMC writes</text>
-
-          <!-- cprxd sidecar -->
-          <rect x="576" y="14" width="288" height="58" rx="9" fill="#151c27" stroke="#a78bfa" stroke-width="1.4"/>
-          <text x="592" y="37" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="13" font-weight="700">cprxd (Upstream Sidecar)</text>
-          <text x="592" y="57" fill="#93a3b8" font-family="sans-serif" font-size="11.5">Wireless CarPlay · carplay.sock + vpu-stream</text>
-
-          <!-- /run/mzd/* contract bar -->
-          <rect x="16" y="96" width="848" height="36" rx="7" fill="rgba(56,189,248,0.10)" stroke="rgba(56,189,248,0.45)" stroke-dasharray="4 3"/>
-          <text x="32" y="119" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="12" font-weight="700">/run/mzd/*  →  state.shm (64B) · input.sock (16B) · hal.sock (16B+TLV) · camera.sock &amp; video.sock (DMABUF) · healthy</text>
-
-          <!-- Arrows -->
-          <line x1="200" y1="72" x2="200" y2="95" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
-          <line x1="720" y1="72" x2="720" y2="95" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
-          <line x1="440" y1="132" x2="440" y2="152" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
-
-          <!-- Layer 1 mzd-kit -->
-          <rect x="16" y="153" width="848" height="54" rx="9" fill="#11161f" stroke="#22c55e" stroke-width="1.4"/>
-          <text x="32" y="176" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="13" font-weight="700">Layer 1 — mzd-kit Platform (mzdd · mzd-cam · mzd-vpu · mzd-persist · mzd-boot)</text>
-          <text x="32" y="195" fill="#93a3b8" font-family="sans-serif" font-size="11.5">Owns DO_WDI (400 ms), FMVSS 111 Reverse failover (&lt; 5 ms), VIP SPI, Backlight PWM, Bose/TAU, CODA960, ADV7182 60p, &amp; 410 ms ACC-OFF sync</text>
-        </svg>
+    <section class="ov-section" id="why">
+      <h2>Why mzd-kit?</h2>
+      <p class="ov-lead">Mazda hardware plumbing handled once, so you can focus on designing and building your own dash experience.</p>
+      <div class="benefit-grid">
+        <div class="benefit-card featured">
+          <h3>Ground-up freedom, nothing in your way</h3>
+          <p>Your code owns the screen directly with native 60&nbsp;fps GPU rendering in Rust, C, C++, or whatever language you prefer — zero webviews, zero UI framework lock-in, and zero compositor tax.</p>
+        </div>
+        <div class="benefit-card">
+          <h3>Keep your factory Mazda OS (zero brick risk)</h3>
+          <p>Dual-boots alongside Stock without touching factory flash or resizing stock storage. Unplug the USB stick — or hold <code>Back + Nav</code> for 5 seconds — to return to factory Mazda Connect anytime.</p>
+        </div>
+        <div class="benefit-card">
+          <h3>Develop on your laptop, boot from USB</h3>
+          <p>Test knob turns, steering buttons, Reverse gear, and night dimming right on your Mac or Linux laptop with <code>mzd-vm</code> — no spare dashboard hardware or soldering needed. When it's ready, pack your app onto a regular USB stick in under a second.</p>
+        </div>
+        <div class="benefit-card">
+          <h3>Clean car APIs without hardware reverse-engineering</h3>
+          <p><code>mzd-kit</code> handles Mazda's proprietary buses, Bose and standard amps, display dimming curves, and hardware watchdog — exposing clean knob, button, touch, volume, and backup camera APIs to your app.</p>
+        </div>
+        <div class="benefit-card">
+          <h3>Your backup camera always works</h3>
+          <p>Even if your app freezes or crashes mid-drive, <code>mzd-kit</code> takes over the screen the instant you shift into Reverse.</p>
+        </div>
       </div>
     </section>
 
-    <!-- 2. QUICKSTART -->
-    <section id="quickstart">
-      <h2>3-Command Quickstart</h2>
-      <p>Verify the full 18-check zero-brick safety gate, spin up a local virtual CMU with 1:1 binary conformance, and pack a Guest binary onto a pinned <code>mzd-kit-base</code> Live-USB in under 2 seconds (zero kernel build).</p>
+    <section class="ov-section" id="how-it-works">
+      <h2>How it works</h2>
+      <p class="ov-lead">Go from your laptop to a live Mazda dashboard in three steps — zero Linux kernel builds, zero soldering.</p>
+
+      <div class="steps-grid">
+        <div class="step-card">
+          <div class="step-num">1</div>
+          <h3>Write &amp; test on your laptop</h3>
+          <p>Boot a local virtual Mazda head unit (<code>mzd-vm</code>) with simulated Reverse gear, knob turns, volume, night dimming, and power cuts.</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">2</div>
+          <h3>Pack onto a USB stick</h3>
+          <p>Combine your app with a prebuilt <code>mzd-kit-base</code> image onto a regular FAT32 USB drive in under a second.</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">3</div>
+          <h3>Plug into your Mazda &amp; drive</h3>
+          <p>Boots cleanly alongside Stock. Unplug the USB stick anytime to go back to 100% factory Mazda Connect.</p>
+        </div>
+      </div>
 
       <div class="code-box">
         <div class="code-head">
-          <span>bash — verify, simulate, and pack from repo root</span>
+          <span>5-minute quickstart (macOS or Linux)</span>
           <button class="copy-btn" data-copy>Copy</button>
         </div>
-        <pre><span class="c-com"># 1. Run workspace tests, clippy -D warnings, and strict 18/18 zero-brick safety gate</span>
-./scripts/check-safety-invariants.sh --strict
+        <pre><span class="c-com"># 1. Boot a virtual Mazda on your laptop and verify your app against live interlocks</span>
+cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
+  <span class="c-str">'cargo run --release --quiet --bin mzd-check -- live --test-sim-interlocks'</span>
 
-<span class="c-com"># 2. Spin up a local virtual CMU (PROTOCOL_V1) &amp; run live binary conformance</span>
-cargo run --release --bin mzd-vm -- run -- /bin/sh -c <span class="c-str">'cargo run --release --quiet --bin mzd-check -- live --test-sim-interlocks'</span>
-
-<span class="c-com"># 3. Pack a Guest binary onto pinned mzd-kit-base FAT32 Live-USB (&lt; 2 s, zero kernel compile)</span>
-cargo run --release --bin mzd-pack -- pack --guest sdk/templates/hello-cmu/mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb</pre>
+<span class="c-com"># 2. Pack your app onto a regular FAT32 USB stick (under a second, zero kernel build)</span>
+cargo run --release --bin mzd-pack -- pack \
+  --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb</pre>
       </div>
     </section>
 
-    <!-- 2B. FOUR PILLARS -->
-    <section id="pillars">
-      <h2>4-Pillar Platform &amp; SDK Toolchain</h2>
-      <p>All four <code>mzd-kit</code> pillars are live on <code>main</code> and verified end-to-end across macOS (<code>SOCK_STREAM</code>) and Linux/ARMv7 (<code>SOCK_SEQPACKET</code>).</p>
-
-      <div class="grid-2">
-        <div class="card">
-          <h4><span class="badge b-green">LIVE</span> <code>boot/</code> — Zero-SPI-NOR Dual-Boot &amp; Carrier</h4>
-          <p><code>mzd-boot-*</code> Live-USB &amp; Split-TOOB kexec, Stock 3.0.35 carrier (<code>mzd-carrier</code>), atomic <code>/dev/ffx00</code> tool (<code>mzd-option-a2-ffx00</code>), and zero-serial FAT32 <code>usb-bootstrapper/</code>.</p>
-        </div>
-        <div class="card">
-          <h4><span class="badge b-green">LIVE</span> <code>bsp/</code> — Mainline 7.3.7 i.MX6Q Base OS</h4>
-          <p>Hard-RO eMMC DTS &amp; kernel patches, <code>mzd-vpu</code> (CODA960 H.264), <code>mzd-cam</code> (ADV7182 60p VDIC), <code>mzd-persist</code> (CRC32 <code>boot1</code>/<code>GL_DATA</code>), and reproducible <code>mzd-kit-base</code> image builder.</p>
-        </div>
-        <div class="card">
-          <h4><span class="badge b-green">LIVE</span> <code>mzdd/</code> — Vehicle HAL Daemon (463 KiB ARMv7)</h4>
-          <p>Zero-<code>serde</code> Layer-1 daemon (<code>mzdd</code>) owning Mazda Gen-1 VIP SPI, GPIO, TAU/Bose audio, LVDS PWM, <code>DO_WDI</code>, and <code>&lt; 5 ms</code> DRM-master Reverse failover, plus 1:1 simulator <code>mzdd-sim</code>.</p>
-        </div>
-        <div class="card">
-          <h4><span class="badge b-cyan">LIVE</span> <code>sdk/</code> — Binary Contract &amp; Developer Tools</h4>
-          <p><code>mzd-protocol</code> + <code>mzd.h</code>, <code>mzdctl</code> (431 KiB), virtual CMU (<code>mzd-vm</code>), static ABI/GLSL &amp; live conformance checker (<code>mzd-check</code>), 2 s packer (<code>mzd-pack</code>), and <code>hello-cmu</code> (Rust 339 KiB / C11 <strong>9.5 KiB</strong>).</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- 3. ENDPOINT MAP -->
-    <section id="endpoints">
-      <h2><code>/run/mzd/*</code> Binary C-ABI Reference</h2>
-      <p>Layer 1 owns <code>/run/mzd/</code> (<code>0770</code>, overridden via <code>MZD_RUN_DIR</code> in simulator sessions) and binds core HAL &amp; ingress endpoints (<code>state.shm</code>, <code>input.sock</code>, <code>hal.sock</code>, <code>vpu-stream.sock</code>, <code>carplay-hid.sock</code>). Guests bind the zero-copy media &amp; CarPlay sink sockets (<code>camera.sock</code>, <code>video.sock</code>, <code>carplay.sock</code>) while Layer 1 producers auto-reconnect cleanly across Guest restarts. On macOS dev/sim hosts lacking <code>AF_UNIX SOCK_SEQPACKET</code>, <code>mzd-protocol</code> transparently carries the exact same binary records over <code>AF_UNIX SOCK_STREAM</code>.</p>
+    <section class="ov-section" id="supported-cars">
+      <h2>Will it work in my car?</h2>
+      <p class="ov-lead"><code>mzd-kit</code> targets <strong>Gen-1 Mazda Connect</strong> head units — the 7&Prime; dash screen with the center-console Commander knob.</p>
 
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Endpoint</th>
-              <th>Binder</th>
-              <th>Transport &amp; Wire Format</th>
-              <th>Rate / Latency</th>
-              <th>Purpose</th>
+              <th>Model</th>
+              <th>Model Years</th>
+              <th>Status</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <td class="mono">/run/mzd/state.shm</td>
-              <td><code>mzdd</code> (L1)</td>
-              <td><code>mmap RO</code> (64 B <code>MZDS</code> seqlock)</td>
-              <td class="num">60 Hz (&lt; 50 ns)</td>
-              <td>Zero-syscall live vehicle snapshot for render loops</td>
+              <td><strong>Mazda3</strong></td>
+              <td class="num">2014–2018</td>
+              <td><span class="badge b-green">Verified on real car</span> <em>(2016 Mazda3 NA)</em></td>
             </tr>
             <tr>
-              <td class="mono">/run/mzd/input.sock</td>
-              <td><code>mzdd</code> (L1)</td>
-              <td><code>SOCK_SEQPACKET</code> (16 B C-ABI)</td>
-              <td class="num">100 Hz (&lt; 5 µs)</td>
-              <td>LVDS touch, Commander/Volume dials, &amp; all 18 buttons</td>
+              <td><strong>Mazda6</strong></td>
+              <td class="num">2016–2021</td>
+              <td>Same Gen-1 head unit <em>(trim/firmware PRs welcome)</em></td>
             </tr>
             <tr>
-              <td class="mono">/run/mzd/hal.sock</td>
-              <td><code>mzdd</code> (L1)</td>
-              <td><code>SOCK_SEQPACKET</code> (16 B hdr + LE + TLV)</td>
-              <td class="num">0–5 msgs/s</td>
-              <td>Binary control, capabilities, RDS, BT, HUD, &amp; fail-closed <code>Ack</code></td>
+              <td><strong>CX-3</strong></td>
+              <td class="num">2016–2021</td>
+              <td>Same Gen-1 head unit</td>
             </tr>
             <tr>
-              <td class="mono">/run/mzd/camera.sock</td>
-              <td>Guest (<code>mzd-cam</code> connects)</td>
-              <td><code>SOCK_SEQPACKET</code> + <code>SCM_RIGHTS</code></td>
-              <td class="num">30i / 60p (0% CPU)</td>
-              <td>Zero-copy <code>RG16</code> (<code>800×480</code>) backup camera DMABUF frames</td>
+              <td><strong>CX-5</strong></td>
+              <td class="num">2016–2020</td>
+              <td>Same Gen-1 head unit</td>
             </tr>
             <tr>
-              <td class="mono">/run/mzd/video.sock</td>
-              <td>Guest (<code>mzd-vpu</code> connects)</td>
-              <td><code>SOCK_SEQPACKET</code> + <code>SCM_RIGHTS</code></td>
-              <td class="num">60 fps (0% CPU)</td>
-              <td>Zero-copy CODA960 <code>NV12</code>/<code>YU12</code> decoded video DMABUF frames</td>
+              <td><strong>CX-9</strong></td>
+              <td class="num">2016–2020</td>
+              <td>Same Gen-1 head unit</td>
             </tr>
             <tr>
-              <td class="mono">/run/mzd/vpu-stream.sock</td>
-              <td><code>mzd-vpu</code> (L1)</td>
-              <td><code>SOCK_STREAM</code> <code>[u32 LE len][Annex-B]</code></td>
-              <td class="num">60 fps (&le; 4 MiB)</td>
-              <td>Raw H.264 producer input (<code>cprxd</code> &rarr; <code>mzd-vpu</code>)</td>
+              <td><strong>MX-5 Miata</strong></td>
+              <td class="num">2016–2023</td>
+              <td>Same Gen-1 head unit</td>
             </tr>
             <tr>
-              <td class="mono">/run/mzd/carplay.sock</td>
-              <td>Guest (<code>cprxd</code> connects)</td>
-              <td><code>SOCK_STREAM</code> NDJSON (<code>v1</code>)</td>
-              <td class="num">0–5 msgs/s</td>
-              <td>Standalone upstream Wireless CarPlay session &amp; cues</td>
-            </tr>
-            <tr>
-              <td class="mono">/run/mzd/carplay-hid.sock</td>
-              <td><code>cprxd</code> (L1)</td>
-              <td><code>SOCK_DGRAM</code> ASCII (&le; 128 B)</td>
-              <td class="num">60–100 Hz</td>
-              <td>Low-latency CarPlay touch &amp; Commander HID bridge</td>
-            </tr>
-            <tr>
-              <td class="mono">/run/mzd/healthy</td>
-              <td>Guest</td>
-              <td>Regular file (<code>touch</code>)</td>
-              <td class="num">Once at boot</td>
-              <td>Guest readiness sentinel (settles A/B slot &amp; hands off early <code>DO_WDI</code>)</td>
+              <td><strong>Mazda2 / Scion iA / Toyota Yaris iA</strong></td>
+              <td class="num">2016–2020</td>
+              <td>Same Gen-1 head unit</td>
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <div class="callout">
+        <strong>Not for Gen-2 wide-screen Mazdas:</strong> Does not apply to newer 8.8&Prime;/10.25&Prime; Mazda Connect systems such as 2019+ Mazda3, CX-30, CX-50, 2021+ CX-5/CX-9, or 2024+ MX-5.
       </div>
     </section>
 
-    <!-- 4. STATE.SHM -->
-    <section id="state-shm">
-      <h3><code>/run/mzd/state.shm</code> — 64-Byte <code>MZDS</code> Atomic Seqlock (<code>&lt; 50 ns</code>)</h3>
-      <p>Single cache line (<code>align(64)</code>), zero implicit padding on ARMv7 AAPCS and 64-bit targets. Readers spin on <code>seq</code> (odd = writer active, even = stable) with relaxed atomic word loads and acquire fences.</p>
-
-      <div class="byte-strip" aria-label="64-byte state.shm layout bytes 0..32">
-        <div class="byte-cell hi" style="grid-column: span 2;">magic[4]<span>0..4 MZDS</span></div>
-        <div class="byte-cell" style="grid-column: span 1;">ver<span>4..6</span></div>
-        <div class="byte-cell" style="grid-column: span 1;">size<span>6..8</span></div>
-        <div class="byte-cell warn" style="grid-column: span 2;">seq (Atomic)<span>8..12</span></div>
-        <div class="byte-cell warn" style="grid-column: span 2;">flags (u32)<span>12..16</span></div>
-        <div class="byte-cell hi" style="grid-column: span 4;">mono_ms (u64)<span>16..24</span></div>
-        <div class="byte-cell" style="grid-column: span 2;">batt / spd<span>24..28</span></div>
-        <div class="byte-cell" style="grid-column: span 2;">steer / bl / scrim<span>28..32</span></div>
-      </div>
-      <div class="byte-strip" aria-label="64-byte state.shm layout bytes 32..64">
-        <div class="byte-cell" style="grid-column: span 2;">vol / max / strm / gear<span>32..36</span></div>
-        <div class="byte-cell" style="grid-column: span 2;">ign / cam / phase / pad<span>36..40</span></div>
-        <div class="byte-cell" style="grid-column: span 12; color: var(--dim);">_reserved[24] — zero-filled for additive v1 fields<span>40..64</span></div>
-      </div>
-
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Offset</th><th>Size</th><th>Field</th><th>Type</th><th>Meaning</th></tr></thead>
-          <tbody>
-            <tr><td class="num">0..8</td><td class="num">8 B</td><td class="mono">magic / version / size_bytes</td><td class="mono">[u8;4], u16, u16</td><td><code>"MZDS"</code> (<code>0x53445A4D</code> LE), <code>1</code>, <code>64</code></td></tr>
-            <tr><td class="num">8..12</td><td class="num">4 B</td><td class="mono">seq</td><td class="mono">AtomicU32</td><td>Seqlock counter: odd = updating, even = consistent</td></tr>
-            <tr><td class="num">12..16</td><td class="num">4 B</td><td class="mono">flags</td><td class="mono">u32</td><td><code>MZD_FLAG_*</code> bitmask (16 live status bits below)</td></tr>
-            <tr><td class="num">16..24</td><td class="num">8 B</td><td class="mono">mono_ms</td><td class="mono">u64</td><td><code>CLOCK_MONOTONIC</code> milliseconds of last write</td></tr>
-            <tr><td class="num">24..30</td><td class="num">6 B</td><td class="mono">battery_mv / speed_kph_x10 / steering_deg_x10</td><td class="mono">u16, u16, i16</td><td>12 V rail mV (&le; 20000), 0.1 km/h, signed 0.1&deg;</td></tr>
-            <tr><td class="num">30..34</td><td class="num">4 B</td><td class="mono">backlight_pct / scrim_alpha / volume / max_volume</td><td class="mono">u8 &times; 4</td><td>0..=100%, 0..=255 scrim, step, ceiling (63 Bose / 100 Std)</td></tr>
-            <tr><td class="num">34..39</td><td class="num">5 B</td><td class="mono">active_stream / gear / ignition / camera_sig / boot_phase</td><td class="mono">u8 &times; 5</td><td>Stream 0..4, Gear 0..5, Ign 0..3, Cam 0..2, Phase 0..2</td></tr>
-            <tr><td class="num">39..64</td><td class="num">25 B</td><td class="mono">_pad / _reserved[24]</td><td class="mono">u8, [u8;24]</td><td>Zero-filled for additive v1 fields</td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div class="pills">
-        <span class="pill"><b>0</b>REVERSE_GPIO</span>
-        <span class="pill"><b>1</b>REVERSE_VIP</span>
-        <span class="pill"><b>2</b>REVERSE_ACTIVE</span>
-        <span class="pill"><b>3</b>ACC_ON</span>
-        <span class="pill"><b>4</b>STEALTH_DARK</span>
-        <span class="pill"><b>5</b>NIGHT_MODE</span>
-        <span class="pill"><b>6</b>SCREEN_OFF</span>
-        <span class="pill"><b>7</b>MUTED</span>
-        <span class="pill"><b>8</b>BOSE_AMP</span>
-        <span class="pill"><b>9</b>DRM_FAILOVER</span>
-        <span class="pill"><b>10</b>PREWAKE_ACTIVE</span>
-        <span class="pill"><b>11</b>QUIESCING</span>
-        <span class="pill"><b>12</b>HAL_READY</span>
-        <span class="pill"><b>13</b>PARKING_BRAKE</span>
-        <span class="pill"><b>14</b>DUCKED</span>
-        <span class="pill"><b>15</b>CAMERA_LOCKED</span>
-      </div>
-    </section>
-
-    <!-- 5. INPUT.SOCK -->
-    <section id="input-sock">
-      <h3><code>/run/mzd/input.sock</code> — 16-Byte Binary Input Stream (<code>&lt; 5 µs</code>)</h3>
-      <p>100 Hz LVDS multi-touch, Commander/Volume rotary encoders, and all 18 console/steering buttons. Zero JSON, zero heap allocations.</p>
-
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Offset</th><th>Size</th><th>Field</th><th>Type</th><th>Values</th></tr></thead>
-          <tbody>
-            <tr><td class="num">0..4</td><td class="num">4 B</td><td class="mono">ts_ms</td><td class="mono">u32</td><td><code>CLOCK_MONOTONIC</code> ms (wrapping)</td></tr>
-            <tr><td class="num">4</td><td class="num">1 B</td><td class="mono">kind</td><td class="mono">u8</td><td><code>1</code>=Rotary · <code>2</code>=Button · <code>3</code>=Touch</td></tr>
-            <tr><td class="num">5</td><td class="num">1 B</td><td class="mono">code</td><td class="mono">u8</td><td>Rotary: <code>0</code>=Commander, <code>1</code>=Volume · Button: <code>CarKey 0..=17</code> · Touch: slot <code>0..=3</code></td></tr>
-            <tr><td class="num">6</td><td class="num">1 B</td><td class="mono">phase</td><td class="mono">u8</td><td><code>0</code>=Up · <code>1</code>=Down · <code>2</code>=Move · <code>3</code>=Cancel (Rotary: <code>0</code>)</td></tr>
-            <tr><td class="num">7</td><td class="num">1 B</td><td class="mono">flags</td><td class="mono">u8</td><td><code>bit0</code>=SIM · <code>bit1</code>=REPEAT · <code>bit2</code>=WAKE_CONSUMED · <code>bit3</code>=REVERSE · <code>bit4</code>=STEALTH</td></tr>
-            <tr><td class="num">8..12</td><td class="num">4 B</td><td class="mono">x / y</td><td class="mono">i16, i16</td><td>Touch: <code>x (0..=800)</code>, <code>y (0..=480)</code> · Rotary: signed detent delta in <code>x</code></td></tr>
-            <tr><td class="num">12..16</td><td class="num">4 B</td><td class="mono">seq</td><td class="mono">u32</td><td>Monotonic per-event sequence number</td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div class="pills">
-        <span class="pill"><b>0</b>Nav</span><span class="pill"><b>1</b>Home</span><span class="pill"><b>2</b>Music</span>
-        <span class="pill"><b>3</b>Back</span><span class="pill"><b>4</b>Favorites</span><span class="pill"><b>5</b>CommanderPush</span>
-        <span class="pill"><b>6</b>Up</span><span class="pill"><b>7</b>Down</span><span class="pill"><b>8</b>Left</span>
-        <span class="pill"><b>9</b>Right</span><span class="pill"><b>10</b>SwcVolUp</span><span class="pill"><b>11</b>SwcVolDown</span>
-        <span class="pill"><b>12</b>SwcMute</span><span class="pill"><b>13</b>SwcTrackNext</span><span class="pill"><b>14</b>SwcTrackPrev</span>
-        <span class="pill"><b>15</b>SwcVoice</span><span class="pill"><b>16</b>SwcCallAnswer</span><span class="pill"><b>17</b>SwcCallHangup</span>
-      </div>
-    </section>
-
-    <!-- 6. HAL.SOCK -->
-    <section id="hal-sock">
-      <h3><code>/run/mzd/hal.sock</code> — 16-Byte Header + Fixed LE + 4-Byte-Aligned TLVs</h3>
-      <p>
-        Every frame is <code>[struct mzd_hal_hdr (16 B)][fixed LE payload (4 B multiple)][0..N TLVs]</code>, max payload <code>16,384 B</code>.
-        TLV layout (<code>NLA_ALIGNTO = 4</code>): <code>[tag: u16 LE][len: u16 LE][val: len B][0..3 zero pad]</code>; unknown TLV tags skip in <code>O(1)</code> for forward-compatible v1 evolution.
-      </p>
-
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Offset</th><th>Field</th><th>Type</th><th>Meaning</th></tr></thead>
-          <tbody>
-            <tr><td class="num">0..2</td><td class="mono">magic_ver</td><td class="mono">u16</td><td><code>0x4D01</code> (<code>'M' &lt;&lt; 8 | 1</code>) — fail closed on mismatch</td></tr>
-            <tr><td class="num">2..4</td><td class="mono">op</td><td class="mono">u16</td><td><code>0x0001..=0x00FF</code> events/ack · <code>0x0100..=0x0170</code> commands · <code>0x0F00</code> sim inject</td></tr>
-            <tr><td class="num">4..6</td><td class="mono">flags</td><td class="mono">u16</td><td><code>bit0</code>=CMD · <code>bit1</code>=EVENT · <code>bit2</code>=ACK · <code>bit3</code>=WANT_ACK · <code>bit4</code>=PERSISTED</td></tr>
-            <tr><td class="num">6..8</td><td class="mono">status</td><td class="mono">u16</td><td><code>AckStatus</code>: <code>0</code>=Ok · <code>1</code>=Unsupported · <code>2</code>=Policy · <code>3</code>=Reverse · <code>4</code>=TBT · <code>5</code>=Interlock · <code>6</code>=Invalid · <code>7</code>=BadReq · <code>8</code>=UnknownOp</td></tr>
-            <tr><td class="num">8..12</td><td class="mono">id</td><td class="mono">u32</td><td>Client correlation ID (<code>0</code> = unsolicited event)</td></tr>
-            <tr><td class="num">12..16</td><td class="mono">payload_len</td><td class="mono">u32</td><td>Exact payload bytes following header (<code>&le; 16384</code>)</td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div class="grid-2">
-        <div class="table-wrap" style="margin:0;">
-          <table>
-            <thead><tr><th>Opcode</th><th>Events (<code>mzdd</code> &rarr; Guest)</th></tr></thead>
-            <tbody>
-              <tr><td class="num">0x0001</td><td><code>EvtHello</code> — capabilities, EQ/setting descriptors, storage quota</td></tr>
-              <tr><td class="num">0x0002..03</td><td><code>EvtReverse</code>, <code>EvtCamera</code> (NTSC/PAL + lock)</td></tr>
-              <tr><td class="num">0x0004..06</td><td><code>EvtAudio</code>, <code>EvtDisplay</code>, <code>EvtPower</code></td></tr>
-              <tr><td class="num">0x0007..09</td><td><code>EvtDoorUnlockWake</code>, <code>EvtShutdownRequested</code>, <code>EvtWatchdogHeartbeat</code></td></tr>
-              <tr><td class="num">0x000A..0B</td><td><code>EvtVehicle</code> (speed/steer/gear), <code>EvtTuner</code> (RDS/HD)</td></tr>
-              <tr><td class="num">0x000C..0E</td><td><code>EvtBluetooth</code>, <code>EvtBtSspRequest</code>, <code>EvtBtSspCleared</code></td></tr>
-              <tr><td class="num">0x000F..10</td><td><code>EvtVehicleSetting</code>, <code>EvtLifecycle</code> (interlocks)</td></tr>
-              <tr><td class="num">0x00FF</td><td><code>Ack</code> — status + <code>PERSISTED</code> + opt <code>DETAIL_TEXT</code></td></tr>
-            </tbody>
-          </table>
+    <section class="ov-section" id="what-you-can-build">
+      <h2>What can you build?</h2>
+      <p class="ov-lead">Bring your own language (Rust, C, C++) and design whatever belongs on your dash.</p>
+      <div class="grid-3">
+        <div class="benefit-card">
+          <h3>A full daily-driver OS</h3>
+          <p>See <a href="https://github.com/aeharding/greenlight" target="_blank" rel="noopener"><strong>Greenlight OS</strong></a> — a 60&nbsp;fps pure-Rust infotainment OS with wireless CarPlay (via <code>cprxd</code>), offline maps, and USB FLAC playback built on <code>mzd-kit</code>.</p>
         </div>
-
-        <div class="table-wrap" style="margin:0;">
-          <table>
-            <thead><tr><th>Opcode</th><th>Commands (Guest &rarr; <code>mzdd</code>)</th></tr></thead>
-            <tbody>
-              <tr><td class="num">0x0100..05</td><td><code>SetVolume</code>, <code>AdjustVolume</code>, <code>SetMute</code>, <code>AudioFocus</code>, <code>VolumeHudHold</code>, <code>SetEq</code></td></tr>
-              <tr><td class="num">0x0110..15</td><td><code>SetBrightness</code>, <code>Step</code>, <code>NightMode</code>, <code>ScreenOff</code>, <code>Timeout</code>, <code>ClaimDrmMaster</code></td></tr>
-              <tr><td class="num">0x0120..21</td><td><code>TuneRadio</code> (FM/AM kHz), <code>SeekRadio</code></td></tr>
-              <tr><td class="num">0x0130..32</td><td><code>SetHudNav</code>, <code>SetHudBrightness</code>, <code>ClearHud</code> (fail-closed)</td></tr>
-              <tr><td class="num">0x0140</td><td><code>SetVehicleSetting</code> (range &amp; Reverse-guarded)</td></tr>
-              <tr><td class="num">0x0150..56</td><td><code>BtStartPairing</code>, <code>Cancel</code>, <code>RespondSsp</code>, <code>Connect</code>, <code>Disconnect</code>, <code>Forget</code>, <code>ClearAll</code></td></tr>
-              <tr><td class="num">0x0160..67</td><td><code>PowerHold</code>, <code>GuestReady</code>, <code>PowerdownReady</code>, <code>Heartbeat</code>, <code>SyncStorage</code>, <code>RebootStock</code>, <code>Uninstall</code>, <code>UsbUpdate</code></td></tr>
-              <tr><td class="num">0x0170</td><td><code>CameraTestPattern</code> — bench diagnostic only (rejected moving/Reverse)</td></tr>
-              <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code> — <code>mzdd-sim</code> only (real <code>mzdd</code> returns <code>Unsupported</code>)</td></tr>
-            </tbody>
-          </table>
+        <div class="benefit-card">
+          <h3>A custom track or OBD cluster</h3>
+          <p>Live speed, steering angle, lap timers, or engine diagnostics controlled effortlessly with the physical Commander knob.</p>
+        </div>
+        <div class="benefit-card">
+          <h3>A calm, distraction-free dash</h3>
+          <p>Minimalist night-friendly clock, radio, or offline music player with zero clutter and instant Reverse camera safety.</p>
         </div>
       </div>
     </section>
 
-    <!-- 7. DMABUF -->
-    <section id="dmabuf">
-      <h3>Zero-Copy Media Sockets (<code>camera.sock</code> &amp; <code>video.sock</code>)</h3>
-      <p>Guests bind both <code>AF_UNIX SOCK_SEQPACKET</code> listeners while Layer 1 (<code>mzd-cam</code> / <code>mzd-vpu</code>) auto-connects and pushes packed LE <code>u32</code> frames with <code>SCM_RIGHTS</code> DMABUF FDs (&le; 16 buffers): <code>RG16</code> (<code>800×480</code>, <code>y_stride=1600</code>) for rear camera, <code>NV12</code>/<code>YU12</code> for CODA960 H.264 decode.</p>
+    <section class="ov-section" id="repos">
+      <h2>How the 3 repos fit together</h2>
+      <div class="repo-list">
+        <div class="repo-row">
+          <a class="repo-name" href="https://github.com/aeharding/mzd-kit" target="_blank" rel="noopener">aeharding/mzd-kit</a>
+          <div class="repo-desc">The Mazda Gen-1 platform (this repo): dual-boot, Linux BSP, hardware daemon, local virtual CMU (<code>mzd-vm</code>), and USB packer (<code>mzd-pack</code>).</div>
+        </div>
+        <div class="repo-row">
+          <a class="repo-name" href="https://github.com/aeharding/greenlight" target="_blank" rel="noopener">aeharding/greenlight</a>
+          <div class="repo-desc">Flagship daily-driver infotainment OS built on <code>mzd-kit</code>.</div>
+        </div>
+        <div class="repo-row">
+          <a class="repo-name" href="https://github.com/aeharding/cprxd" target="_blank" rel="noopener">aeharding/cprxd</a>
+          <div class="repo-desc">Standalone, head-unit-agnostic GPL-3.0 wireless CarPlay receiver (zero Mazda dependencies; optional sidecar layer for <code>mzd-kit</code> or any Linux car project).</div>
+        </div>
+      </div>
 
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Message</th><th><code>cmd</code></th><th>Dir</th><th>Size</th><th>Layout (<code>u32</code> words)</th></tr></thead>
-          <tbody>
-            <tr><td class="mono">REGISTER_BUFFERS_V2</td><td class="num">4</td><td>L1 &rarr; Guest</td><td class="num">40 B</td><td><code>[4, count, w, h, y_stride, u_off, v_off, uv_stride, buf_sz, fourcc]</code> + <code>count</code> FDs</td></tr>
-            <tr><td class="mono">REGISTER_BUFFERS (v1)</td><td class="num">1</td><td>L1 &rarr; Guest</td><td class="num">36 B</td><td>Same without <code>fourcc</code> (infers <code>NV12</code> if <code>v_off==0</code>, else <code>YU12</code>)</td></tr>
-            <tr><td class="mono">PRESENT</td><td class="num">2</td><td>L1 &rarr; Guest</td><td class="num">20 B</td><td><code>[2, buf_idx, seq, fps_x10, meta_word]</code> (<code>0x100|luma</code> or <code>0x200|cam_sig</code>)</td></tr>
-            <tr><td class="mono">STOP</td><td class="num">3</td><td>L1 &rarr; Guest</td><td class="num">4 B</td><td><code>[3]</code> — hide surface; socket &amp; VPU stay warm</td></tr>
-            <tr><td class="mono">RELEASE</td><td class="num">10</td><td>Guest &rarr; L1</td><td class="num">8 B</td><td><code>[10, buf_idx]</code> — return buffer post-VSYNC so producer can <code>QBUF</code></td></tr>
-          </tbody>
-        </table>
+      <div class="footer-cta">
+        <div>
+          <h3>Ready to build?</h3>
+          <p>Explore the binary <code>/run/mzd/*</code> C-ABI, <code>mzd.h</code>, <code>mzdctl</code>, and Mazda UX Invariants.</p>
+        </div>
+        <button class="btn btn-primary" type="button" data-goto-view="api">Explore the API Reference &rarr;</button>
       </div>
     </section>
+  </div>
+</div>
 
-    <!-- 8. TIMING -->
-    <section id="timing">
-      <h3>Hard Timing Ceilings Encapsulated by Layer 1</h3>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Invariant</th><th>Budget</th><th>Hardware / Safety Origin</th></tr></thead>
-          <tbody>
-            <tr><td>Early socket bind</td><td class="num">&lt; 20 ms</td><td><code>GPIO43+106</code> &rarr; <code>state.shm</code> &rarr; bind <code>input.sock</code> + <code>hal.sock</code> before VIP settle</td></tr>
-            <tr><td><code>DO_WDI</code> watchdog</td><td class="num">400 ms</td><td><code>mzdd</code> feeds <code>DO_WDI</code> + VIP <code>0x0030</code> unconditionally regardless of Guest state</td></tr>
-            <tr><td>FMVSS 111 Reverse failover</td><td class="num">&lt; 5 ms</td><td>If Guest crashes/stalls in Reverse, <code>mzdd</code> reclaims DRM master and renders <code>mzd-cam</code> directly</td></tr>
-            <tr><td>ACC-OFF Guest quiesce</td><td class="num">250 ms / 410 ms</td><td>USB/SD power drops ~410 ms after <code>ACC_OFF</code>; Guest flushes &amp; sends <code>PowerdownReady</code> in 250 ms</td></tr>
-            <tr><td><code>CmdPowerHold</code> ceiling</td><td class="num">50 s / 53 s</td><td>VIP enforces ~53 s hard ACC-OFF cut; <code>mzdd</code> bounds hold requests to &le; 50 s</td></tr>
-            <tr><td><code>Back + Nav</code> escape hatch</td><td class="num">5,000 ms</td><td>Always monitored inside <code>mzdd</code> &rarr; safe reboot to Stock OS even if Guest hangs</td></tr>
-          </tbody>
-        </table>
+<!-- ======================================================================
+     VIEW 2: TECHNICAL API REFERENCE (ENGINEERS & CODING AGENTS)
+     ====================================================================== -->
+<div id="view-api" class="view">
+  <div class="api-shell">
+    <aside class="api-sidebar">
+      <nav class="nav-group">
+        <div class="nav-label">Platform</div>
+        <a class="nav-link active" href="#api">Architecture &amp; 4 Pillars</a>
+        <a class="nav-link" href="#endpoints">Endpoint Map (0750 L1)</a>
+      </nav>
+
+      <nav class="nav-group">
+        <div class="nav-label">/run/mzd/* Binary C-ABI</div>
+        <a class="nav-link" href="#state-shm">state.shm (64 B)</a>
+        <a class="nav-link" href="#input-sock">input.sock (16 B)</a>
+        <a class="nav-link" href="#hal-sock">hal.sock (C-ABI + TLV)</a>
+        <a class="nav-link" href="#dmabuf">camera &amp; video DMABUF</a>
+        <a class="nav-link" href="#timing">Timing &amp; Chrome Model</a>
+      </nav>
+
+      <nav class="nav-group">
+        <div class="nav-label">SDK &amp; Invariants</div>
+        <a class="nav-link" href="#examples">mzdctl · SDK · C11 · Rust</a>
+        <a class="nav-link" href="#ux-invariants">Mazda UX Invariants</a>
+        <a class="nav-link" href="#zero-brick">Dual-Boot &amp; Zero-Brick</a>
+      </nav>
+
+      <div class="sidebar-foot">
+        GPL-3.0-or-later<br>
+        i.MX6Q · GC2000 · 800×480<br>
+        100% Zero-JSON /run/mzd/*
       </div>
-    </section>
+    </aside>
 
-    <!-- 9. EXAMPLES -->
-    <section id="examples">
-      <h2>Copy-Paste Examples (<code>mzdctl</code> · C11 · Rust)</h2>
-      <p>Use <code>mzdctl</code> for instant scripting &amp; simulator testing, <code>sdk/include/mzd.h</code> for pure C11/C++17 Guests, or <code>mzd-protocol</code> for zero-dependency Rust Guests.</p>
+    <main class="api-main">
+      <!-- 1. ARCHITECTURE & 4 PILLARS -->
+      <section id="api">
+        <h1><code>mzd-kit</code> Runtime &amp; Binary C-ABI Reference (v1)</h1>
+        <p>
+          Low-level, deterministic automotive runtime for Mazda Connect Gen-1 (<code>i.MX6Q</code> / Vivante GC2000 / <code>800×480 @ 60 Hz</code>).
+          Every <code>/run/mzd/*</code> endpoint is pure little-endian binary C-ABI + 4-byte-aligned Netlink-style TLV shared 1:1 between
+          <code>sdk/include/mzd.h</code> (C11/C++17) and <code>mzd-protocol</code> (Rust).
+        </p>
 
-      <div class="tabs" role="tablist">
-        <button class="tab-btn active" data-tab="tab-cli">mzdctl CLI</button>
-        <button class="tab-btn" data-tab="tab-sdk">mzd-check · mzd-vm · mzd-pack</button>
-        <button class="tab-btn" data-tab="tab-c">C11 (mzd.h)</button>
-        <button class="tab-btn" data-tab="tab-rust">Rust (mzd-protocol)</button>
-      </div>
-
-      <div id="tab-cli" class="tab-panel active">
-        <div class="code-box">
-          <div class="code-head">
-            <span>mzdctl — zero-bloat CLI (honors MZD_RUN_DIR or --run-dir)</span>
-            <button class="copy-btn" data-copy>Copy</button>
+        <div class="metrics">
+          <div class="metric">
+            <div class="metric-val cyan">&lt; 50 ns</div>
+            <div class="metric-lbl">64 B <code>state.shm</code> seqlock</div>
           </div>
-          <pre><span class="c-com"># Read 64 B state.shm directly (&lt; 50 ns); optional --json runs strictly in CLI</span>
+          <div class="metric">
+            <div class="metric-val cyan">~239 ms</div>
+            <div class="metric-lbl"><code>mzd-pack</code> Live-USB overlay</div>
+          </div>
+          <div class="metric">
+            <div class="metric-val green">0 JSON</div>
+            <div class="metric-lbl">Pure C-ABI across <code>/run/mzd/*</code></div>
+          </div>
+          <div class="metric">
+            <div class="metric-val red">&lt; 5 ms</div>
+            <div class="metric-lbl">FMVSS 111 Reverse failover</div>
+          </div>
+          <div class="metric">
+            <div class="metric-val green">0 writes</div>
+            <div class="metric-lbl">SPI-NOR &amp; eFuses strictly RO</div>
+          </div>
+        </div>
+
+        <div class="diagram">
+          <svg viewBox="0 0 880 232" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="mzd-kit 3-repo layered architecture">
+            <defs>
+              <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+              </marker>
+              <marker id="arr-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa"/>
+              </marker>
+            </defs>
+            <rect x="16" y="14" width="516" height="60" rx="9" fill="#151c27" stroke="#38bdf8" stroke-width="1.4"/>
+            <text x="32" y="37" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="13" font-weight="700">Layer 2 — Your Guest OS (aeharding/greenlight · hello-cmu)</text>
+            <text x="32" y="57" fill="#93a3b8" font-family="sans-serif" font-size="11.5">Connects only (/run/mzd is 0750 RO) · owns UI chrome · zero raw SPI / GPIO / V4L2</text>
+
+            <rect x="556" y="14" width="308" height="60" rx="9" fill="#151c27" stroke="#a78bfa" stroke-width="1.4"/>
+            <text x="572" y="37" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="12" font-weight="700">aeharding/cprxd (Optional Sidecar)</text>
+            <text x="572" y="57" fill="#c4b5fd" font-family="ui-monospace,monospace" font-size="10.5">/run/cprxd/{control,hid}.sock (0660)</text>
+
+            <line x1="532" y1="44" x2="554" y2="44" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#arr-p)"/>
+
+            <rect x="16" y="100" width="848" height="38" rx="7" fill="rgba(56,189,248,0.10)" stroke="rgba(56,189,248,0.45)" stroke-dasharray="4 3"/>
+            <text x="440" y="123" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="10.8" font-weight="700">/run/mzd/* (0750 L1 binary) → state.shm · input.sock · hal.sock · camera.{sock,shm} · video.sock · vpu-stream · healthy</text>
+
+            <line x1="220" y1="74" x2="220" y2="99" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
+            <line x1="710" y1="74" x2="710" y2="99" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
+            <line x1="440" y1="138" x2="440" y2="158" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="16" y="159" width="848" height="58" rx="9" fill="#11161f" stroke="#22c55e" stroke-width="1.4"/>
+            <text x="32" y="182" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="13" font-weight="700">Layer 1 — aeharding/mzd-kit (mzdd · mzd-cam · mzd-vpu · mzd-persist · mzd-boot)</text>
+            <text x="32" y="202" fill="#93a3b8" font-family="sans-serif" font-size="11.5">Owns DO_WDI (400 ms), FMVSS 111 Reverse failover (&lt; 5 ms), VIP SPI, Backlight PWM, Bose/TAU, CODA960, ADV7182 60p, &amp; 410 ms ACC-OFF sync</text>
+          </svg>
+        </div>
+
+        <div class="grid-2" id="pillars">
+          <div class="card">
+            <h4><span class="badge b-green">LIVE</span> <code>boot/</code> — Dual-Boot &amp; Carrier</h4>
+            <p>Zero-SPI-NOR Live-USB &amp; Split-TOOB kexec (<code>mzd-boot-*</code>), Stock 3.0.35 carrier (<code>mzd-carrier</code>), atomic <code>/dev/ffx00</code> tool, and zero-serial FAT32 <code>usb-bootstrapper/</code>.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-green">LIVE</span> <code>bsp/</code> — Mainline 7.3.7 Base OS</h4>
+            <p>Hard-RO eMMC DTS &amp; patches, <code>mzd-vpu</code> (CODA960 H.264), <code>mzd-cam</code> (ADV7182 60p VDIC), <code>mzd-persist</code> (CRC32 <code>boot1</code>/<code>GL_DATA</code>), and reproducible <code>mzd-kit-base</code> builder.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-green">LIVE</span> <code>mzdd/</code> — Vehicle HAL (463 KiB ARMv7)</h4>
+            <p>Zero-<code>serde</code> Layer-1 daemon owning Mazda Gen-1 VIP SPI, GPIO, TAU/Bose audio, LVDS PWM, <code>DO_WDI</code>, and <code>&lt; 5 ms</code> DRM Reverse failover, plus 1:1 simulator <code>mzdd-sim</code>.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-cyan">LIVE</span> <code>sdk/</code> — Binary Contract &amp; Tools</h4>
+            <p><code>mzd-protocol</code> + <code>mzd.h</code>, <code>mzdctl</code> (431 KiB), <code>mzd-vm</code>, <code>mzd-check</code> (static ELF/GLSL + live), ~239 ms <code>mzd-pack</code>, and <code>hello-cmu</code> (Rust 339 KiB / C11 <strong>9.5 KiB</strong>).</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. ENDPOINT MAP -->
+      <section id="endpoints">
+        <h2><code>/run/mzd/*</code> Endpoint Map (<code>0750</code> L1-Binds-All)</h2>
+        <p>
+          Layer 1 owns <code>/run/mzd/</code> (<code>0750</code>, read-only to Guests; overridden via <code>MZD_RUN_DIR</code> in simulator sessions) and <strong>binds every endpoint</strong>. Guests only <code>connect()</code>. On macOS dev/sim hosts lacking <code>AF_UNIX SOCK_SEQPACKET</code>, <code>mzd-protocol</code> transparently carries identical binary frames over <code>AF_UNIX SOCK_STREAM</code>.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Endpoint</th>
+                <th>Owner / Binder (L1)</th>
+                <th>Transport &amp; Wire Format</th>
+                <th>Rate / Latency</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono">/run/mzd/state.shm</td>
+                <td><code>mzdd</code></td>
+                <td><code>mmap RO</code> (64 B <code>MZDS</code> seqlock)</td>
+                <td class="num">60 Hz (&lt; 50 ns)</td>
+                <td>Zero-syscall live vehicle snapshot for render loops</td>
+              </tr>
+              <tr>
+                <td class="mono">/run/mzd/input.sock</td>
+                <td><code>mzdd</code></td>
+                <td><code>SOCK_SEQPACKET</code> (16 B C-ABI)</td>
+                <td class="num">100 Hz (&lt; 5 µs)</td>
+                <td>LVDS touch, Commander/Volume dials, &amp; all 18 buttons</td>
+              </tr>
+              <tr>
+                <td class="mono">/run/mzd/hal.sock</td>
+                <td><code>mzdd</code></td>
+                <td><code>SOCK_SEQPACKET</code> (16 B hdr + LE + TLV)</td>
+                <td class="num">0–5 msgs/s</td>
+                <td>Control RPC: audio/TAU, lighting, HUD, BT, coex, DRM yield, diag</td>
+              </tr>
+              <tr>
+                <td class="mono">/run/mzd/camera.sock</td>
+                <td><code>mzd-cam</code></td>
+                <td><code>SOCK_SEQPACKET</code> + <code>SCM_RIGHTS</code></td>
+                <td class="num">30i / 60p (0% CPU)</td>
+                <td>Zero-copy <code>RG16</code> (<code>800×480</code>) backup camera DMABUF frames</td>
+              </tr>
+              <tr>
+                <td class="mono">/run/mzd/camera.shm</td>
+                <td><code>mzd-cam</code></td>
+                <td><code>mmap RO</code> (<code>GLPR</code> 1,388,544 B RGB565 ring)</td>
+                <td class="num">30i / 60p</td>
+                <td>4 KiB hdr + 2&times;692,224 B ping-pong failover buffer for <code>mzdd</code> DRM takeover</td>
+              </tr>
+              <tr>
+                <td class="mono">/run/mzd/video.sock</td>
+                <td><code>mzd-vpu</code></td>
+                <td><code>SOCK_SEQPACKET</code> + <code>SCM_RIGHTS</code></td>
+                <td class="num">60 fps (0% CPU)</td>
+                <td>Zero-copy CODA960 <code>NV12</code>/<code>YU12</code> decoded video DMABUF frames</td>
+              </tr>
+              <tr>
+                <td class="mono">/run/mzd/vpu-stream.sock</td>
+                <td><code>mzd-vpu</code></td>
+                <td><code>SOCK_STREAM</code> <code>[u32 LE len][Annex-B]</code></td>
+                <td class="num">60 fps (&le; 4 MiB)</td>
+                <td>Raw H.264 producer ingress (e.g. <code>cprxd</code> &rarr; <code>mzd-vpu</code>)</td>
+              </tr>
+              <tr>
+                <td class="mono">/run/mzd/healthy</td>
+                <td><code>mzdd</code></td>
+                <td>Sentinel file (written on <code>CmdGuestReady</code>)</td>
+                <td class="num">Once at boot</td>
+                <td>Settles A/B boot slot &amp; hands off early <code>DO_WDI</code> kicker</td>
+              </tr>
+              <tr>
+                <td class="mono">/var/lib/mzd/guest/&lt;id&gt;/</td>
+                <td><code>mzd-persist</code></td>
+                <td>Crash-safe directory</td>
+                <td class="num">Sync &le; 250 ms</td>
+                <td>Isolated Guest state (<code>MZD_DRM_DEVICE</code> exposes KMS node)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout purple">
+          <strong>Optional CarPlay Sidecar (quarantined outside <code>/run/mzd/</code>):</strong>
+          <code>aeharding/cprxd</code> is an opt-in pinned <code>mzd-pack</code> layer with zero Mazda dependencies. It binds <code>/run/cprxd/control.sock</code> (<code>0660</code>, NDJSON low-rate session/cues) and <code>/run/cprxd/hid.sock</code> (<code>0660</code>, Unix <code>SOCK_DGRAM</code> ASCII HID — retiring default loopback UDP), and connects as a client to <code>/run/mzd/vpu-stream.sock</code>. <code>mzdd</code> stays 100% CarPlay-blind and owns WL1285Q radio coex as sole writer.
+        </div>
+      </section>
+
+      <!-- 3. STATE.SHM -->
+      <section id="state-shm">
+        <h3><code>/run/mzd/state.shm</code> — 64-Byte <code>MZDS</code> Atomic Seqlock (<code>&lt; 50 ns</code>)</h3>
+        <p>Single cache line (<code>align(64)</code>), zero implicit padding on ARMv7 AAPCS and 64-bit targets. Readers spin on <code>seq</code> (odd = writer active, even = stable) with relaxed atomic word loads and acquire fences.</p>
+
+        <div class="byte-strip" aria-label="64-byte state.shm layout bytes 0..32">
+          <div class="byte-cell hi" style="grid-column: span 2;">magic[4]<span>0..4 MZDS</span></div>
+          <div class="byte-cell" style="grid-column: span 1;">ver<span>4..6</span></div>
+          <div class="byte-cell" style="grid-column: span 1;">size<span>6..8</span></div>
+          <div class="byte-cell warn" style="grid-column: span 2;">seq (Atomic)<span>8..12</span></div>
+          <div class="byte-cell warn" style="grid-column: span 2;">flags (u32)<span>12..16</span></div>
+          <div class="byte-cell hi" style="grid-column: span 4;">mono_ms (u64)<span>16..24</span></div>
+          <div class="byte-cell" style="grid-column: span 2;">batt / spd<span>24..28</span></div>
+          <div class="byte-cell" style="grid-column: span 2;">steer / bl / scrim<span>28..32</span></div>
+        </div>
+        <div class="byte-strip" aria-label="64-byte state.shm layout bytes 32..64">
+          <div class="byte-cell" style="grid-column: span 2;">vol / max / strm / gear<span>32..36</span></div>
+          <div class="byte-cell" style="grid-column: span 2;">ign / cam / phase / pad<span>36..40</span></div>
+          <div class="byte-cell" style="grid-column: span 12; color: var(--dim);">_reserved[24] — zero-filled for additive v1 fields<span>40..64</span></div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Offset</th><th>Size</th><th>Field</th><th>Type</th><th>Meaning</th></tr></thead>
+            <tbody>
+              <tr><td class="num">0..8</td><td class="num">8 B</td><td class="mono">magic / version / size_bytes</td><td class="mono">[u8;4], u16, u16</td><td><code>"MZDS"</code> (<code>0x53445A4D</code> LE), <code>1</code>, <code>64</code></td></tr>
+              <tr><td class="num">8..12</td><td class="num">4 B</td><td class="mono">seq</td><td class="mono">AtomicU32</td><td>Seqlock counter: odd = updating, even = consistent</td></tr>
+              <tr><td class="num">12..16</td><td class="num">4 B</td><td class="mono">flags</td><td class="mono">u32</td><td><code>MZD_FLAG_*</code> bitmask (19 live status bits below)</td></tr>
+              <tr><td class="num">16..24</td><td class="num">8 B</td><td class="mono">mono_ms</td><td class="mono">u64</td><td><code>CLOCK_MONOTONIC</code> milliseconds of last write</td></tr>
+              <tr><td class="num">24..30</td><td class="num">6 B</td><td class="mono">battery_mv / speed_kph_x10 / steering_deg_x10</td><td class="mono">u16, u16, i16</td><td>12 V rail mV (&le; 20000), 0.1 km/h, signed 0.1&deg;</td></tr>
+              <tr><td class="num">30..34</td><td class="num">4 B</td><td class="mono">backlight_pct / scrim_alpha / volume / max_volume</td><td class="mono">u8 &times; 4</td><td>0..=100%, 0..=255 scrim, step, ceiling (63 Bose / 100 Std)</td></tr>
+              <tr><td class="num">34..39</td><td class="num">5 B</td><td class="mono">active_stream / gear / ignition / camera_sig / boot_phase</td><td class="mono">u8 &times; 5</td><td>Stream 0..4, Gear 0..5, Ign 0..3, Cam 0..2, Phase 0..2</td></tr>
+              <tr><td class="num">39..64</td><td class="num">25 B</td><td class="mono">_pad / _reserved[24]</td><td class="mono">u8, [u8;24]</td><td>Zero-filled for additive v1 fields</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="pills">
+          <span class="pill"><b>0</b>REVERSE_GPIO</span>
+          <span class="pill"><b>1</b>REVERSE_VIP</span>
+          <span class="pill"><b>2</b>REVERSE_ACTIVE</span>
+          <span class="pill"><b>3</b>ACC_ON</span>
+          <span class="pill"><b>4</b>STEALTH_DARK</span>
+          <span class="pill"><b>5</b>NIGHT_MODE</span>
+          <span class="pill"><b>6</b>SCREEN_OFF</span>
+          <span class="pill"><b>7</b>MUTED</span>
+          <span class="pill"><b>8</b>BOSE_AMP</span>
+          <span class="pill"><b>9</b>DRM_FAILOVER</span>
+          <span class="pill"><b>10</b>PREWAKE_ACTIVE</span>
+          <span class="pill"><b>11</b>QUIESCING</span>
+          <span class="pill"><b>12</b>HAL_READY</span>
+          <span class="pill"><b>13</b>PARKING_BRAKE</span>
+          <span class="pill"><b>14</b>DUCKED</span>
+          <span class="pill"><b>15</b>CAMERA_LOCKED</span>
+          <span class="pill"><b>16</b>GUEST_READY</span>
+          <span class="pill"><b>17</b>BT_PAIRING_ACTIVE</span>
+          <span class="pill"><b>18</b>CRASH_RECOVERY</span>
+        </div>
+      </section>
+
+      <!-- 4. INPUT.SOCK -->
+      <section id="input-sock">
+        <h3><code>/run/mzd/input.sock</code> — 16-Byte Binary Input Stream (<code>&lt; 5 µs</code>)</h3>
+        <p>100 Hz LVDS multi-touch, Commander/Volume rotary encoders, and all 18 console/steering buttons. Events already acted on by Layer 1 (such as <code>RotaryId::Volume</code> detents) carry <code>INPUT_FLAG_L1_CONSUMED</code> so Guests render HUD feedback without double-stepping hardware state.</p>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Offset</th><th>Size</th><th>Field</th><th>Type</th><th>Values</th></tr></thead>
+            <tbody>
+              <tr><td class="num">0..4</td><td class="num">4 B</td><td class="mono">ts_ms</td><td class="mono">u32</td><td><code>CLOCK_MONOTONIC</code> ms (wrapping)</td></tr>
+              <tr><td class="num">4</td><td class="num">1 B</td><td class="mono">kind</td><td class="mono">u8</td><td><code>1</code>=Rotary · <code>2</code>=Button · <code>3</code>=Touch</td></tr>
+              <tr><td class="num">5</td><td class="num">1 B</td><td class="mono">code</td><td class="mono">u8</td><td>Rotary: <code>0</code>=Commander, <code>1</code>=Volume · Button: <code>CarKey 0..=17</code> · Touch: slot <code>0..=3</code></td></tr>
+              <tr><td class="num">6</td><td class="num">1 B</td><td class="mono">phase</td><td class="mono">u8</td><td><code>0</code>=Up · <code>1</code>=Down · <code>2</code>=Move · <code>3</code>=Cancel (Rotary: <code>0</code>)</td></tr>
+              <tr><td class="num">7</td><td class="num">1 B</td><td class="mono">flags</td><td class="mono">u8</td><td><code>bit0</code>=SIM · <code>bit1</code>=REPEAT · <code>bit2</code>=WAKE_CONSUMED · <code>bit3</code>=REVERSE · <code>bit4</code>=STEALTH · <code>bit5</code>=<strong>L1_CONSUMED</strong></td></tr>
+              <tr><td class="num">8..12</td><td class="num">4 B</td><td class="mono">x / y</td><td class="mono">i16, i16</td><td>Touch: <code>x (0..=800)</code>, <code>y (0..=480)</code> · Rotary: signed detent delta in <code>x</code></td></tr>
+              <tr><td class="num">12..16</td><td class="num">4 B</td><td class="mono">seq</td><td class="mono">u32</td><td>Monotonic per-event sequence number</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="pills">
+          <span class="pill"><b>0</b>Nav</span><span class="pill"><b>1</b>Home</span><span class="pill"><b>2</b>Music</span>
+          <span class="pill"><b>3</b>Back</span><span class="pill"><b>4</b>Favorites</span><span class="pill"><b>5</b>CommanderPush</span>
+          <span class="pill"><b>6</b>Up</span><span class="pill"><b>7</b>Down</span><span class="pill"><b>8</b>Left</span>
+          <span class="pill"><b>9</b>Right</span><span class="pill"><b>10</b>SwcVolUp</span><span class="pill"><b>11</b>SwcVolDown</span>
+          <span class="pill"><b>12</b>SwcMute</span><span class="pill"><b>13</b>SwcTrackNext</span><span class="pill"><b>14</b>SwcTrackPrev</span>
+          <span class="pill"><b>15</b>SwcVoice</span><span class="pill"><b>16</b>SwcCallAnswer</span><span class="pill"><b>17</b>SwcCallHangup</span>
+        </div>
+      </section>
+
+      <!-- 5. HAL.SOCK -->
+      <section id="hal-sock">
+        <h3><code>/run/mzd/hal.sock</code> — 16-Byte Header + Fixed LE + 4-Byte-Aligned TLVs</h3>
+        <p>
+          Every frame is <code>[struct mzd_hal_hdr (16 B)][fixed LE payload (4 B multiple)][0..N TLVs]</code>, max payload <code>16,384 B</code>.
+          TLV layout (<code>NLA_ALIGNTO = 4</code>): <code>[tag: u16 LE][len: u16 LE][val: len B][0..3 zero pad]</code>; unknown TLV tags skip in <code>O(1)</code> for additive v1 evolution.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Offset</th><th>Field</th><th>Type</th><th>Meaning</th></tr></thead>
+            <tbody>
+              <tr><td class="num">0..2</td><td class="mono">magic_ver</td><td class="mono">u16</td><td><code>0x4D01</code> (<code>'M' &lt;&lt; 8 | 1</code>) — fail closed on mismatch</td></tr>
+              <tr><td class="num">2..4</td><td class="mono">op</td><td class="mono">u16</td><td><code>0x0001..=0x00FF</code> events/ack · <code>0x0100..=0x017F</code> commands · <code>0x0F00</code> sim inject</td></tr>
+              <tr><td class="num">4..6</td><td class="mono">flags</td><td class="mono">u16</td><td><code>bit0</code>=CMD · <code>bit1</code>=EVENT · <code>bit2</code>=ACK · <code>bit3</code>=WANT_ACK · <code>bit4</code>=PERSISTED</td></tr>
+              <tr><td class="num">6..8</td><td class="mono">status</td><td class="mono">u16</td><td><code>AckStatus</code>: <code>0</code>=Ok · <code>1</code>=Unsupported · <code>2</code>=Policy · <code>3</code>=Reverse · <code>4</code>=TBT · <code>5</code>=Interlock · <code>6</code>=Invalid · <code>7</code>=BadReq · <code>8</code>=UnknownOp</td></tr>
+              <tr><td class="num">8..12</td><td class="mono">id</td><td class="mono">u32</td><td>Client correlation ID (<code>0</code> = unsolicited event)</td></tr>
+              <tr><td class="num">12..16</td><td class="mono">payload_len</td><td class="mono">u32</td><td>Exact payload bytes following header (<code>&le; 16384</code>)</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="grid-2">
+          <div class="table-wrap" style="margin:0;">
+            <table>
+              <thead><tr><th>Opcode</th><th>Events (<code>mzdd</code> &rarr; Guest)</th></tr></thead>
+              <tbody>
+                <tr><td class="num">0x0001</td><td><code>EvtHello</code> (<code>40 B</code>) — caps (<code>+HUD</code>), <code>region</code>, <code>verified_eq_mask</code>, <code>boot1_bytes</code>, <code>verified_bcm_mask</code>, &amp; TLVs</td></tr>
+                <tr><td class="num">0x0002..03</td><td><code>EvtReverse</code>, <code>EvtCamera</code> (NTSC/PAL + lock)</td></tr>
+                <tr><td class="num">0x0004..06</td><td><code>EvtAudio</code>, <code>EvtDisplay</code>, <code>EvtPower</code></td></tr>
+                <tr><td class="num">0x0007..09</td><td><code>EvtDoorUnlockWake</code>, <code>EvtShutdownRequested</code>, <code>EvtWatchdogHeartbeat</code></td></tr>
+                <tr><td class="num">0x000A..0B</td><td><code>EvtVehicle</code> (speed/steer/gear), <code>EvtTuner</code> (RDS/HD)</td></tr>
+                <tr><td class="num">0x000C..0E</td><td><code>EvtBluetooth</code>, <code>EvtBtSspRequest</code>, <code>EvtBtSspCleared</code></td></tr>
+                <tr><td class="num">0x000F..10</td><td><code>EvtVehicleSetting</code> (typed <code>key_id</code> <code>0..=10</code>), <code>EvtLifecycle</code> (interlocks)</td></tr>
+                <tr><td class="num">0x0011</td><td><code>EvtVolumeUi</code> (<code>8 B</code>) — <code>display_stream</code>, <code>latched_stream</code>, <code>level</code>/<code>max_level</code>, <code>music_muted</code>, <code>show_overlay</code>, <code>event_origin</code> (<code>0..=3</code>)</td></tr>
+                <tr><td class="num">0x0012</td><td><code>EvtYieldDrmMaster</code> (<code>4 B</code>) — <code>reason</code> (<code>1</code>=Reverse, <code>2</code>=Recovery), <code>deadline_ms</code> (<code>150 ms</code>)</td></tr>
+                <tr><td class="num">0x0013</td><td><code>EvtFlightRecorder</code> (<code>12 B</code>) — chunked 64 KiB diagnostic ring + <code>FLIGHT_LOG</code> (<code>0x0013</code>) TLV</td></tr>
+                <tr><td class="num">0x00FF</td><td><code>Ack</code> — status + <code>PERSISTED</code> + opt <code>DETAIL_TEXT</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap" style="margin:0;">
+            <table>
+              <thead><tr><th>Opcode</th><th>Commands (Guest &rarr; <code>mzdd</code>)</th></tr></thead>
+              <tbody>
+                <tr><td class="num">0x0100..05</td><td><code>SetVolume</code>, <code>AdjustVolume</code>, <code>SetMute</code>, <code>AudioFocus</code>, <code>VolumeHudHold</code>, <code>SetEq</code></td></tr>
+                <tr><td class="num">0x0110..15</td><td><code>SetBrightness</code>, <code>Step</code>, <code>NightMode</code>, <code>ScreenOff</code>, <code>Timeout</code>, <code>ClaimDrmMaster</code></td></tr>
+                <tr><td class="num">0x0116..18</td><td><code>SetNightTrim</code> (<code>-5..=+5</code>), <code>DrmYielded</code> (<code>0 B</code>), <code>ReversePresented</code> (<code>0 B</code>)</td></tr>
+                <tr><td class="num">0x0120..21</td><td><code>TuneRadio</code> (FM/AM kHz), <code>SeekRadio</code></td></tr>
+                <tr><td class="num">0x0130..32</td><td><code>SetHudNav</code>, <code>SetHudBrightness</code>, <code>ClearHud</code> (fail-closed)</td></tr>
+                <tr><td class="num">0x0140</td><td><code>SetVehicleSetting</code> (typed <code>key_id</code> <code>0..=10</code>, range &amp; Reverse-guarded)</td></tr>
+                <tr><td class="num">0x0150..57</td><td><code>BtStartPairing</code>..<code>ClearAll</code> (<code>0x0150..56</code>), <code>SetRadioCoex</code> (<code>0x0157</code>, <code>wifi_priority</code>)</td></tr>
+                <tr><td class="num">0x0160..68</td><td><code>PowerHold</code>, <code>GuestReady</code> (<code>4 B</code> <code>caps</code>), <code>PowerdownReady</code>, <code>Heartbeat</code>, <code>SyncStorage</code>, <code>RebootStock</code>, <code>Uninstall</code>, <code>UsbUpdate</code>, <code>DumpFlightRec</code> (<code>0x0168</code>)</td></tr>
+                <tr><td class="num">0x0170</td><td><code>CameraTestPattern</code></td></tr>
+                <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code> — <code>mzdd-sim</code> only (real <code>mzdd</code> returns <code>Unsupported</code>)</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. DMABUF -->
+      <section id="dmabuf">
+        <h3>Zero-Copy Media Sockets (<code>camera.sock</code>, <code>camera.shm</code> &amp; <code>video.sock</code>)</h3>
+        <p>Layer 1 (<code>mzd-cam</code> / <code>mzd-vpu</code>) binds all media sockets under <code>/run/mzd/</code> (<code>0750</code>); Guests only <code>connect()</code>. <code>camera.sock</code> &amp; <code>video.sock</code> deliver packed LE <code>u32</code> frames with <code>SCM_RIGHTS</code> DMABUF FDs (&le; 16 buffers): <code>RG16</code> (<code>800×480</code>, <code>y_stride=1600</code>) for rear camera, <code>NV12</code>/<code>YU12</code> for CODA960 H.264 decode. <code>mzd-cam</code> also maintains <code>/run/mzd/camera.shm</code> so <code>mzdd</code> can render backup video directly during DRM failover.</p>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Message</th><th><code>cmd</code></th><th>Dir</th><th>Size</th><th>Layout (<code>u32</code> words)</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">REGISTER_BUFFERS_V2</td><td class="num">4</td><td>L1 &rarr; Guest</td><td class="num">40 B</td><td><code>[4, count, w, h, y_stride, u_off, v_off, uv_stride, buf_sz, fourcc]</code> + <code>count</code> FDs</td></tr>
+              <tr><td class="mono">REGISTER_BUFFERS (v1)</td><td class="num">1</td><td>L1 &rarr; Guest</td><td class="num">36 B</td><td>Same without <code>fourcc</code> (infers <code>NV12</code> if <code>v_off==0</code>, else <code>YU12</code>)</td></tr>
+              <tr><td class="mono">PRESENT</td><td class="num">2</td><td>L1 &rarr; Guest</td><td class="num">20 B</td><td><code>[2, buf_idx, seq, fps_x10, meta_word]</code> (<code>0x100|luma</code> or <code>0x200|cam_sig</code>)</td></tr>
+              <tr><td class="mono">STOP</td><td class="num">3</td><td>L1 &rarr; Guest</td><td class="num">4 B</td><td><code>[3]</code> — hide surface; socket &amp; VPU stay warm</td></tr>
+              <tr><td class="mono">RELEASE</td><td class="num">10</td><td>Guest &rarr; L1</td><td class="num">8 B</td><td><code>[10, buf_idx]</code> — return buffer post-VSYNC so producer can <code>QBUF</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 7. TIMING & CHROME MODEL -->
+      <section id="timing">
+        <h3>Hard Timing Ceilings &amp; Converged Chrome Boundary</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Invariant</th><th>Budget</th><th>Hardware / Safety Origin</th></tr></thead>
+            <tbody>
+              <tr><td>Early socket bind</td><td class="num">&lt; 20 ms</td><td><code>GPIO43+106</code> &rarr; <code>state.shm</code> &rarr; bind <code>input.sock</code> + <code>hal.sock</code> before VIP settle</td></tr>
+              <tr><td><code>DO_WDI</code> watchdog</td><td class="num">400 ms</td><td><code>mzdd</code> feeds <code>DO_WDI</code> + VIP <code>0x0030</code> unconditionally regardless of Guest state</td></tr>
+              <tr><td>FMVSS 111 Reverse failover</td><td class="num">&lt; 5 ms</td><td>Direct <code>mzdd</code> DRM takeover from <code>/run/mzd/camera.shm</code> if Guest crashes, stalls, or yields</td></tr>
+              <tr><td>ACC-OFF Guest quiesce</td><td class="num">250 ms / 410 ms</td><td>USB/SD power drops ~410 ms after <code>ACC_OFF</code>; Guest flushes &amp; sends <code>PowerdownReady</code> in 250 ms</td></tr>
+              <tr><td><code>CmdPowerHold</code> ceiling</td><td class="num">50 s / 53 s</td><td>VIP enforces ~53 s hard ACC-OFF cut; <code>mzdd</code> bounds hold requests to &le; 50 s</td></tr>
+              <tr><td><code>Back + Nav</code> escape hatch</td><td class="num">5,000 ms</td><td>Always monitored inside <code>mzdd</code> &rarr; safe reboot to Stock OS even if Guest hangs</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h4><span class="badge b-cyan">PURE HAL</span> Guests Own UI Chrome (Zero Double-Compositing)</h4>
+            <p><code>mzdd</code> stays pure HAL on Vivante GC2000 — emitting deglitched semantic events (<code>VolumeUiEvent</code> with <code>event_origin</code>, <code>INPUT_FLAG_L1_CONSUMED</code>, <code>SetNightTrim</code>) so Guests draw their own Volume HUD and overlays at a locked 60.0 fps.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-red">FMVSS 111</span> Cooperative &amp; Opt-In Reverse (<code>MZD_GUEST_CAP_REVERSE_RENDER</code>)</h4>
+            <p><strong>Default (<code>caps=0</code>):</strong> <code>mzdd</code> sends <code>EvtYieldDrmMaster</code> (<code>150 ms</code> cooperative drop budget for <code>CmdDrmYielded</code>) and renders <code>camera.shm</code> directly. <strong>Opt-in (<code>bit 0 = 1</code>):</strong> Guest renders zero-copy <code>camera.sock</code> DMABUFs and confirms <code>CmdReversePresented</code> within <code>250 ms</code> steady-state (<code>500 ms</code> post-claim grace) or <code>mzdd</code> forcibly reclaims DRM master.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 8. EXAMPLES -->
+      <section id="examples">
+        <h2>Copy-Paste Examples (<code>mzdctl</code> · SDK · C11 · Rust)</h2>
+        <p>Use <code>mzdctl</code> for live inspection &amp; diagnostics, <code>mzd-vm</code>/<code>mzd-check</code>/<code>mzd-pack</code> for laptop dev, <code>sdk/include/mzd.h</code> for pure C11/C++17 Guests, or <code>mzd-protocol</code> for zero-dependency Rust Guests.</p>
+
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" data-tab="tab-cli">mzdctl CLI</button>
+          <button class="tab-btn" data-tab="tab-sdk">mzd-vm · mzd-check · mzd-pack</button>
+          <button class="tab-btn" data-tab="tab-c">C11 (mzd.h)</button>
+          <button class="tab-btn" data-tab="tab-rust">Rust (mzd-protocol)</button>
+        </div>
+
+        <div id="tab-cli" class="tab-panel active">
+          <div class="code-box">
+            <div class="code-head">
+              <span>mzdctl — zero-bloat CLI (honors MZD_RUN_DIR or --run-dir)</span>
+              <button class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><span class="c-com"># Read 64 B state.shm directly (&lt; 50 ns); optional --json runs strictly in CLI</span>
 mzdctl status
 mzdctl status --json
 
@@ -862,15 +1317,18 @@ mzdctl status --json
 mzdctl watch
 mzdctl watch --json --count <span class="c-num">20</span>
 
-<span class="c-com"># Audio, display, tuner, Bluetooth, and safe Stock escape</span>
+<span class="c-com"># Audio, display, tuner, radio coex, diagnostics, and safe Stock escape</span>
 mzdctl vol <span class="c-num">24</span> --stream media
 mzdctl mute off
 mzdctl brightness <span class="c-num">75</span>
 mzdctl theme night
+mzdctl set-night-trim <span class="c-num">-2</span>
 mzdctl eq bass <span class="c-num">-2</span>
 mzdctl tune fm <span class="c-num">89900</span>
 mzdctl seek up
 mzdctl bt pair
+mzdctl set-radio-coex wifi
+mzdctl diag
 mzdctl reboot-stock
 
 <span class="c-com"># Simulator injection (0x0F00 — honored by mzdd-sim, rejected by in-car mzdd)</span>
@@ -882,16 +1340,19 @@ mzdctl inject bose on
 mzdctl inject dial commander <span class="c-num">-3</span>
 mzdctl inject key home tap
 mzdctl inject touch down <span class="c-num">400</span> <span class="c-num">240</span> --slot <span class="c-num">0</span></pre>
-        </div>
-      </div>
-
-      <div id="tab-sdk" class="tab-panel">
-        <div class="code-box">
-          <div class="code-head">
-            <span>SDK workflow — static ABI/GLSL checks, virtual CMU, &amp; Live-USB packing</span>
-            <button class="copy-btn" data-copy>Copy</button>
           </div>
-          <pre><span class="c-com"># Verify ARMv7 hard-float ELF ABI (glibc &lt;= 2.34, zero banned hardware paths)</span>
+        </div>
+
+        <div id="tab-sdk" class="tab-panel">
+          <div class="code-box">
+            <div class="code-head">
+              <span>SDK workflow — static ABI/GLSL checks, virtual CMU, &amp; ~239 ms Live-USB packing</span>
+              <button class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><span class="c-com"># Run workspace tests, clippy -D warnings, and strict 18-check zero-brick safety gate</span>
+./scripts/check-safety-invariants.sh --strict
+
+<span class="c-com"># Verify ARMv7 hard-float ELF ABI (glibc &lt;= 2.34, zero banned hardware paths)</span>
 mzd-check elf target/armv7-unknown-linux-gnueabihf/release/hello-cmu --max-glibc <span class="c-num">2.34</span>
 mzd-check manifest sdk/templates/hello-cmu/mzd-guest.toml
 
@@ -899,20 +1360,20 @@ mzd-check manifest sdk/templates/hello-cmu/mzd-guest.toml
 mzd-check live --run-dir /tmp/mzd-sim --test-sim-interlocks --require-healthy
 mzd-vm run -- mzd-check live --test-sim-interlocks
 
-<span class="c-com"># Pin mzd-kit-base &amp; pack a 2-second FAT32 Live-USB overlay</span>
+<span class="c-com"># Pin mzd-kit-base &amp; pack a ~239 ms FAT32 Live-USB overlay (zero kernel compile)</span>
 mzd-pack lock --base mzd-kit-base.tar.zst --kit-version <span class="c-num">0.2.0</span> --out mzd-kit.lock
 mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb
 mzd-pack verify --dir dist/live-usb</pre>
-        </div>
-      </div>
-
-      <div id="tab-c" class="tab-panel">
-        <div class="code-box">
-          <div class="code-head">
-            <span>sdk/templates/hello-cmu/c/hello_cmu.c — pure C11 using sdk/include/mzd.h</span>
-            <button class="copy-btn" data-copy>Copy</button>
           </div>
-          <pre><span class="c-kw">#include</span> <span class="c-str">"mzd.h"</span>
+        </div>
+
+        <div id="tab-c" class="tab-panel">
+          <div class="code-box">
+            <div class="code-head">
+              <span>sdk/templates/hello-cmu/c/hello_cmu.c — pure C11 using sdk/include/mzd.h (9.5 KiB ARMv7)</span>
+              <button class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><span class="c-kw">#include</span> <span class="c-str">"mzd.h"</span>
 <span class="c-com">/* cc -std=c11 -Wall -Wextra -Werror -Wpedantic -I sdk/include hello_cmu.c -o hello-cmu-c */</span>
 
 <span class="c-com">/* 1. &lt; 50 ns lock-free Reverse &amp; telemetry read from mmap'd /run/mzd/state.shm */</span>
@@ -931,16 +1392,16 @@ mzd-pack verify --dir dist/live-usb</pre>
     .payload_len = <span class="c-kw">sizeof</span>(<span class="c-kw">struct</span> mzd_cmd_set_volume),
 };
 <span class="c-kw">struct</span> mzd_cmd_set_volume body = { .level = <span class="c-num">24</span>, .stream = MZD_STREAM_MEDIA };</pre>
-        </div>
-      </div>
-
-      <div id="tab-rust" class="tab-panel">
-        <div class="code-box">
-          <div class="code-head">
-            <span>sdk/templates/hello-cmu/src/main.rs — zero-dep Rust Guest</span>
-            <button class="copy-btn" data-copy>Copy</button>
           </div>
-          <pre><span class="c-kw">use</span> mzd_protocol::{AudioStream, HalClient, HalCommand, InputClient, StateShmReader};
+        </div>
+
+        <div id="tab-rust" class="tab-panel">
+          <div class="code-box">
+            <div class="code-head">
+              <span>sdk/templates/hello-cmu/src/main.rs — zero-dep Rust Guest</span>
+              <button class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><span class="c-kw">use</span> mzd_protocol::{AudioStream, HalClient, HalCommand, InputClient, StateShmReader};
 
 <span class="c-kw">let</span> shm = StateShmReader::open_default()?;        <span class="c-com">// &lt; 50 ns zero-syscall 60 Hz read</span>
 <span class="c-kw">let mut</span> input = InputClient::connect_default()?;  <span class="c-com">// &lt; 5 us 16 B touch / dial / buttons</span>
@@ -948,47 +1409,163 @@ mzd-pack verify --dir dist/live-usb</pre>
 
 <span class="c-kw">let</span> live = shm.read();
 <span class="c-kw">if</span> live.is_reverse() { <span class="c-com">/* FMVSS 111 reverse active */</span> }
-<span class="c-kw">if let</span> Some(ev) = input.try_recv()? { <span class="c-com">/* MzdInputEvent (16 B) */</span> }
+<span class="c-kw">if let</span> Some(ev) = input.try_recv()? { <span class="c-com">/* honor INPUT_FLAG_L1_CONSUMED */</span> }
 
 hal.send_cmd(<span class="c-num">1</span>, <span class="c-kw">true</span>, HalCommand::SetBrightness { percent: <span class="c-num">70</span> })?;
 hal.send_cmd(<span class="c-num">2</span>, <span class="c-kw">true</span>, HalCommand::SetVolume { level: <span class="c-num">24</span>, stream: Some(AudioStream::Media) })?;
-hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCommand::GuestReady)?;</pre>
+hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCommand::GuestReady { caps: <span class="c-num">0</span> })?; <span class="c-com">// mzdd writes /run/mzd/healthy</span></pre>
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- 10. ZERO-BRICK -->
-    <section id="zero-brick">
-      <h2>Zero-Brick Guarantees</h2>
-      <p>Safety invariants are enforced structurally in Layer 1 and verified on every commit by <code>./scripts/check-safety-invariants.sh --strict</code>.</p>
+      <!-- 9. MAZDA UX INVARIANTS -->
+      <section id="ux-invariants">
+        <h2>Mazda Gen-1 UX Invariants (<code>docs/mazda-ux-invariants.md</code>)</h2>
+        <p>Guests own 100% of their visual style, while obeying hardware-verified ergonomic laws for the recessed 7.0&Prime; <code>133 PPI</code> TN-LVDS dash (~30&Prime; eye distance) and Vivante GC2000 GPU.</p>
 
-      <div class="grid-2">
-        <div class="card">
-          <h4><span class="badge b-green">PERMANENT</span> Zero SPI-NOR Writes</h4>
-          <p><code>mtd0..mtd8</code>, <code>ecspi1</code>, and OCOTP eFuses stay strictly read-only. Factory U-Boot and SPI flash are never touched, so recovery never requires JTAG or serial.</p>
+        <div class="grid-2">
+          <div class="card">
+            <h4><span class="badge b-cyan">AUDIO</span> Mute-Latch &amp; Zero Unsolicited HUDs</h4>
+            <p>Three independent Bose/TAU streams (<code>Media</code>, <code>Nav</code>, <code>Call</code>). Music-only mute never breaks an active Nav/Call latch; show Volume HUD strictly when <code>VolumeUiEvent.show_overlay == true</code> (<code>UserInput</code>).</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-cyan">TACTILE</span> Commander Spatial Grammar</h4>
+            <p>Design eyes-free first: rotary <code>&plusmn;1</code> steps active rail/list, push triggers primary action, <code>&darr;</code>/<code>&uarr;</code> bumps dive/lift layers, <code>Back</code> retreats. Zero nested CRUD modals.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-amber">ISO 15008</span> 7&Prime; 133-PPI TN-LVDS Legibility</h4>
+            <p>Hard <code>22 px</code> typography floor, <code>&ge; 48&times;48 px</code> touch targets, <code>&ge; 0.62</code> off-axis alpha on dark obsidian, and strict color discipline: <strong>red is reserved strictly for critical faults &amp; destructive actions</strong> (never benign Mute).</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-green">60.0 FPS</span> Vivante GC2000 Single-Pass Budget</h4>
+            <p>DMABUF CarPlay runs at <code>~16.0 ms / 16.67 ms</code>: enforce <code>fullscreen_passes &le; 1</code>, <code>fullscreen_blended_passes == 0</code>, scissor-clipped overlays, and zero fake telemetry.</p>
+          </div>
         </div>
-        <div class="card">
-          <h4><span class="badge b-green">UNTOUCHED</span> Stock <code>mmcblk0p2</code> Preserved</h4>
-          <p>Factory <code>data_persist</code> is never resized, moved, or formatted. Guest storage lives isolated in <code>$MZD_GUEST_DIR</code> and syncs via double-buffered CRC32 storage.</p>
-        </div>
-        <div class="card">
-          <h4><span class="badge b-cyan">INSTANT ESCAPE</span> 3-Way Return to Stock OS</h4>
-          <p>Drop a 0-byte <code>boot-stock</code> file on any FAT32 USB stick, hold Commander <code>Back + Nav</code> for 5 s, or run <code>mzdctl reboot-stock</code> (with Park + ACC + battery interlocks).</p>
-        </div>
-        <div class="card">
-          <h4><span class="badge b-red">FMVSS 111</span> Hardware Reverse Preemption</h4>
-          <p>Hardware Reverse unconditionally preempts kexec and reclaims DRM master in <code>&lt; 5 ms</code> to render <code>mzd-cam</code> directly to LVDS if any Guest app crashes or stalls.</p>
-        </div>
-      </div>
+      </section>
 
-      <div class="callout green" style="margin-top:16px;">
-        <strong>Fail-closed by default:</strong> Unverified vehicle features (ADD HUD, experimental EQ/settings) report <code>CapabilitySupport::Unsupported</code>, and <code>0x0F00 CmdSimInject</code> is unconditionally rejected with <code>AckStatus::Unsupported</code> on real in-car <code>mzdd</code>.
-      </div>
-    </section>
-  </main>
+      <!-- 10. DUAL-BOOT & ZERO-BRICK -->
+      <section id="zero-brick">
+        <h2>Dual-Boot &amp; Zero-Brick Guarantees</h2>
+        <p>Safety invariants are enforced structurally in Layer 1 and verified on every commit by <code>./scripts/check-safety-invariants.sh --strict</code> (18/18 checks).</p>
+
+        <div class="grid-2">
+          <div class="card">
+            <h4><span class="badge b-cyan">DUAL-BOOT</span> Live-USB or Fast Direct Boot</h4>
+            <p>Run from a 1-partition FAT32 Live-USB (zero internal flash writes — unplug USB to boot 100% Stock) or opt-in fast direct boot (<code>~1.7 s</code> kernel / <code>~3.3 s</code> IBC-to-glass, with <code>12.45 s</code> cold Live-USB dev override).</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-green">PERMANENT</span> Zero SPI-NOR, NAND &amp; eFuse Writes</h4>
+            <p><code>mtd0..mtd8</code>, <code>ecspi1</code>, raw <code>gpmi</code> NAND, and <code>ocotp</code> eFuses stay strictly read-only. Factory Stock <code>mmcblk0p2</code> (<code>/tmp/mnt/data_persist</code>) is never resized or formatted.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-green">INSTANT ESCAPE</span> 3-Way Return to Stock &amp; 1-Tap Uninstall</h4>
+            <p>Hold Commander <code>Back + Nav</code> (<code>5 s</code>), drop a 0-byte <code>boot-stock</code> file on any FAT32 USB stick, run <code>mzd-boot reboot-stock</code>, or restore byte-exact factory Stock in one tap.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-red">FMVSS 111</span> Reverse Always Wins</h4>
+            <p>Hardware Reverse (<code>GPIO43</code> + VIP SPI) unconditionally preempts kexec and reclaims DRM master in <code>&lt; 5 ms</code> to render <code>mzd-cam</code> directly if any Guest crashes, stalls, or declines <code>CAP_REVERSE_RENDER</code>.</p>
+          </div>
+        </div>
+
+        <div class="callout green" style="margin-top:16px;">
+          <strong>Fail-closed by default:</strong> Unverified vehicle features (ADD HUD, experimental EQ/settings) report <code>CapabilitySupport::Unsupported</code>, and <code>0x0F00 CmdSimInject</code> is unconditionally rejected with <code>AckStatus::Unsupported</code> on real in-car <code>mzdd</code>.
+        </div>
+      </section>
+    </main>
+  </div>
 </div>
 
 <script>
+  var API_HASHES = {
+    '#api': true, '#api-reference': true, '#pillars': true, '#endpoints': true,
+    '#state-shm': true, '#input-sock': true, '#hal-sock': true, '#dmabuf': true,
+    '#timing': true, '#examples': true, '#ux-invariants': true, '#zero-brick': true
+  };
+
+  function isApiHash(h) {
+    if (!h) return false;
+    var key = h.toLowerCase();
+    if (API_HASHES[key]) return true;
+    try {
+      var target = document.querySelector('#view-api ' + h);
+      return Boolean(target);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function setView(viewName, updateHash) {
+    var isApi = (viewName === 'api');
+    var ov = document.getElementById('view-overview');
+    var api = document.getElementById('view-api');
+    if (ov) {
+      if (isApi) ov.classList.remove('active'); else ov.classList.add('active');
+    }
+    if (api) {
+      if (isApi) api.classList.add('active'); else api.classList.remove('active');
+    }
+    var btns = document.querySelectorAll('.mode-btn');
+    for (var i = 0; i < btns.length; i++) {
+      var btn = btns[i];
+      var active = btn.getAttribute('data-view') === (isApi ? 'api' : 'overview');
+      if (active) {
+        btn.classList.add('active');
+      } else {
+        btn.classList.remove('active');
+      }
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    if (updateHash) {
+      var targetHash = isApi ? '#api' : '#overview';
+      if (window.location.hash !== targetHash) {
+        history.replaceState(null, '', targetHash);
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }
+
+  function applyHash() {
+    var h = window.location.hash || '';
+    if (isApiHash(h)) {
+      setView('api', false);
+      var targetId = (h.toLowerCase() === '#api-reference') ? '#api' : h;
+      try {
+        var el = document.querySelector(targetId);
+        if (el) {
+          setTimeout(function () { el.scrollIntoView({ behavior: 'auto' }); }, 10);
+        }
+      } catch (_) {}
+    } else {
+      setView('overview', false);
+      if (h && h.toLowerCase() !== '#overview') {
+        try {
+          var el2 = document.querySelector(h);
+          if (el2) {
+            setTimeout(function () { el2.scrollIntoView({ behavior: 'auto' }); }, 10);
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  document.querySelectorAll('.mode-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      setView(btn.getAttribute('data-view'), true);
+    });
+  });
+
+  document.querySelectorAll('[data-goto-view]').forEach(function (el) {
+    el.addEventListener('click', function (e) {
+      e.preventDefault();
+      setView(el.getAttribute('data-goto-view'), true);
+    });
+  });
+
+  window.addEventListener('hashchange', applyHash);
+  window.addEventListener('popstate', applyHash);
+  document.addEventListener('DOMContentLoaded', applyHash);
+  applyHash();
+
   // Copy-to-clipboard buttons
   document.querySelectorAll('[data-copy]').forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -1016,7 +1593,7 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
     });
   });
 
-  // Example language tabs
+  // API Reference example language tabs
   document.querySelectorAll('.tab-btn').forEach(function (btn) {
     btn.addEventListener('click', function () {
       var target = btn.getAttribute('data-tab');
@@ -1027,11 +1604,12 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
     });
   });
 
-  // Scroll-spy for sidebar links
-  var links = Array.prototype.slice.call(document.querySelectorAll('.nav-link'));
+  // Scroll-spy inside API Reference view
+  var links = Array.prototype.slice.call(document.querySelectorAll('.api-sidebar .nav-link'));
   var sections = links.map(function (a) { return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
   window.addEventListener('scroll', function () {
-    var pos = window.scrollY + 90;
+    if (!document.getElementById('view-api').classList.contains('active')) return;
+    var pos = window.scrollY + 110;
     var current = sections[0];
     for (var i = 0; i < sections.length; i++) {
       if (sections[i].offsetTop <= pos) current = sections[i];

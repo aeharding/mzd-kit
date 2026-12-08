@@ -1,54 +1,59 @@
 # mzd-kit
 
-**Personal Software for Your Car** — normalizes Mazda Connect Gen-1's messy hardware (SPI watchdogs, FlashFX TOOB boot, Renesas VIP bus, CODA960 VPU, IPU2 camera) into a clean, crash-proof, unbrickable developer platform.
+**Build a personalized, ground-up OS for your Mazda.**
 
-Build, test, and run custom dashboard apps without compiling a Linux kernel or risking a bricked head unit. See [`docs/NORTH_STAR.md`](docs/NORTH_STAR.md) for the product vision and 3-repo architecture (`cprxd` / `mzd-kit` / `greenlight`).
+`mzd-kit` turns your Gen-1 Mazda Connect screen, Commander knob, steering buttons, speakers, and backup camera into a clean Linux platform — dual-booted alongside Stock with zero brick risk, and testable right on your laptop before you ever plug into your car. Write in Rust, C, C++, or any language you want with direct native 60 fps GPU access — no webviews, no framework lock-in, and nothing sitting between your code and the glass.
 
-## 3-Command Quick Start
+## Why mzd-kit?
 
-```bash
-# 1. Run all Rust tests + strict 18-check zero-brick safety gate
-./scripts/check-safety-invariants.sh --strict
+- **Ground-up freedom, nothing in your way:** Your code owns the screen directly with native 60 fps GPU rendering in Rust, C, C++, or whatever language you prefer — zero webviews, zero UI framework lock-in, and zero compositor tax.
+- **Keep your factory Mazda OS (zero brick risk):** Dual-boots alongside Stock without touching factory flash or resizing stock storage. Unplug the USB stick — or hold `Back + Nav` for 5 seconds — to return to factory Mazda Connect anytime.
+- **Develop on your laptop, boot from USB:** Test knob turns, steering buttons, Reverse gear, and night dimming right on your Mac or Linux laptop with `mzd-vm` — no spare dashboard hardware or soldering needed. When it's ready, pack your app onto a regular USB stick in under a second.
+- **Clean car APIs without hardware reverse-engineering:** `mzd-kit` handles Mazda's proprietary buses, Bose and standard amps, display dimming curves, and hardware watchdog — exposing clean knob, button, touch, volume, and backup camera APIs to your app.
+- **Your backup camera always works:** Even if your app freezes or crashes mid-drive, `mzd-kit` takes over the screen the instant you shift into Reverse.
 
-# 2. Spin up a local virtual CMU (PROTOCOL_V1) & run 1:1 live conformance
-cargo run --release --bin mzd-vm -- run -- /bin/sh -c 'cargo run --release --quiet --bin mzd-check -- live --test-sim-interlocks'
+## Will It Work in My Car?
 
-# 3. Pack a guest binary onto a pinned mzd-kit-base FAT32 Live-USB (<2 s, zero kernel build)
-cargo run --release --bin mzd-pack -- pack --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb
-```
+`mzd-kit` targets **Gen-1 Mazda Connect** head units (the 7" dash screen with the center-console Commander knob — *not* Gen-2 wide-screen 8.8"/10.25" models like the 2019+ Mazda3, CX-30, CX-50, 2021+ CX-5/CX-9, or 2024+ MX-5):
 
-## Repository Layout
-
-| Directory | Status | What It Owns |
+| Model | Model Years | Status |
 | --- | --- | --- |
-| `boot/` | **Live (Wave A)** | Zero-SPI-NOR dual-boot & Fast Live-USB kexec (`mzd-boot-*`), Stock 3.0.35 carrier (`mzd-carrier`), atomic `/dev/ffx00` Split-TOOB tool (`mzd-option-a2-ffx00`), and zero-serial FAT32 `usb-bootstrapper/` |
-| `bsp/` | **Live (Wave B)** | Mainline Linux 7.3.7 i.MX6Q DTS/patches, `mzd-vpu` (CODA960), `mzd-cam` (60p VDIC), `mzd-persist`, and reproducible `mzd-kit-base` image builder |
-| `mzdd/` | **Live (Wave B)** | Vehicle HAL daemon (`mzdd`, 463 KiB ARMv7), Mazda Gen-1 VIP SPI / GPIO / TAU backend, crash-proof DRM-master Reverse failover, and desktop simulator (`mzdd-sim`) |
-| `sdk/` | **Live (Wave C)** | Binary wire contract (`mzd-protocol`), CLI (`mzdctl`), virtual CMU (`mzd-vm`), ABI/GLSL checker (`mzd-check`), 2 s packer (`mzd-pack`), and `hello-cmu` starters |
+| **Mazda3** | 2014–2018 | **Verified on real hardware** *(2016 Mazda3 NA)* |
+| **Mazda6** | 2016–2021 | Same Gen-1 head unit *(trim/firmware PRs welcome)* |
+| **CX-3** | 2016–2021 | Same Gen-1 head unit |
+| **CX-5** | 2016–2020 | Same Gen-1 head unit |
+| **CX-9** | 2016–2020 | Same Gen-1 head unit |
+| **MX-5 Miata** | 2016–2023 | Same Gen-1 head unit |
+| **Mazda2 / Scion iA / Toyota Yaris iA** | 2016–2020 | Same Gen-1 head unit |
 
-## Clean Vehicle API (`/run/mzd/*`)
+## What Can You Build?
 
-Apps talk to the car through versioned zero-JSON binary local sockets — never raw SPI, GPIO, or V4L2 registers:
+- **A full daily-driver OS:** See **[Greenlight OS](https://github.com/aeharding/greenlight)** — a 60 fps pure-Rust infotainment OS with wireless CarPlay ([`cprxd`](https://github.com/aeharding/cprxd)), offline maps, and USB FLAC playback built on `mzd-kit`.
+- **A custom track or OBD gauge cluster:** Live telemetry, lap timers, or engine diagnostics driven by the Commander knob.
+- **A calm, distraction-free dash:** Minimalist night-friendly clock, audio, or music player with zero clutter.
 
-| Interface | Binder | Transport | Purpose |
-| --- | --- | --- | --- |
-| `/run/mzd/hal.sock` | `mzdd` (L1) | `AF_UNIX` `SOCK_SEQPACKET` (`0x4D01` binary C-ABI + TLV) | Vehicle control RPC: volume/TAU, illumination/backlight, settings, power quiesce, boot settle |
-| `/run/mzd/state.shm` | `mzdd` (L1) | `mmap` 64 B seqlock (`MZDS`) | Zero-allocation `<50 ns` vehicle state snapshot (Reverse gear, speed, lighting, audio, health) |
-| `/run/mzd/input.sock` | `mzdd` (L1) | `AF_UNIX` `SOCK_SEQPACKET` (16 B binary) | Low-latency Commander knob, rotary detents, steering buttons, and touch input stream |
-| `/run/mzd/video.sock` | Guest (`mzd-vpu` connects) | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Zero-copy CODA960 decoded H.264 DMABUF frames (`mzd-vpu`) |
-| `/run/mzd/vpu-stream.sock` | `mzd-vpu` (L1) | `AF_UNIX` `SOCK_STREAM` | Raw H.264 Annex-B input to `mzd-vpu` |
-| `/run/mzd/camera.sock` | Guest (`mzd-cam` connects) | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Live 60p ADV7182/IPU2 backup camera DMABUF frames (`mzd-cam`) |
-| `/run/mzd/carplay.sock` | Guest (`cprxd` connects) | `AF_UNIX` `SOCK_STREAM` NDJSON (`v1`) | Wireless CarPlay session, modes, route guidance & audio cues (`cprxd`) |
-| `/run/mzd/healthy` | Guest | Sentinel file | Guest readiness signal (hands off early watchdog & settles A/B slot) |
-| `/var/lib/mzd/guest/<id>/` | `mzd-persist` (L1) | Directory | Crash-safe app state backed by `mzd-persist` (`MZD_DRM_DEVICE` exposes the KMS node) |
+## How It Works (5-Minute Quickstart)
 
-## Zero-Brick Guarantees
+1. **Write & test on your laptop** — boot a local virtual Mazda head unit (`mzd-vm`) with simulated Reverse gear, knob turns, volume, night dimming, and power cuts:
+   ```bash
+   cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
+     'cargo run --release --quiet --bin mzd-check -- live --test-sim-interlocks'
+   ```
+2. **Pack onto a regular FAT32 USB stick** — combine your app with a prebuilt `mzd-kit-base` image in under a second (no Linux kernel build required):
+   ```bash
+   cargo run --release --bin mzd-pack -- pack \
+     --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb
+   ```
+3. **Plug into your Mazda & drive** — boots cleanly alongside Stock; unplug the USB stick anytime to go back to 100% factory Mazda Connect.
 
-- **Zero SPI-NOR writes (permanent):** `mtd0..mtd8`, `ecspi1`, and OCOTP eFuses stay strictly read-only.
-- **Stock `mmcblk0p2` untouched:** Factory `/tmp/mnt/data_persist` is never resized, moved, or formatted.
-- **Instant Stock escape & bit-exact uninstall:** Drop a 0-byte `boot-stock` file on any FAT32 USB stick, hold Commander Back, or run `mzd-boot reboot-stock`.
-- **FMVSS 111 Reverse interlock:** Hardware Reverse unconditionally preempts kexec and reclaims DRM master if any guest app crashes or stalls.
+## How the 3 Repos Fit Together
 
-## License
+- **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)** *(this repo)* — The Mazda Gen-1 platform (`boot/`, `bsp/`, `mzdd/`, `sdk/`): dual-boot, Linux BSP, hardware daemon, local virtual CMU (`mzd-vm`), and USB packer (`mzd-pack`).
+- **[`aeharding/greenlight`](https://github.com/aeharding/greenlight)** — Flagship daily-driver infotainment OS built on `mzd-kit`.
+- **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)** — Standalone, head-unit-agnostic GPL-3.0 wireless CarPlay receiver (zero Mazda dependencies; optional sidecar layer for `mzd-kit` or any Linux car project).
 
-**GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+## Developer & API Reference
+
+- **[Runtime Protocol & Binary C-ABI (`PROTOCOL_V1.md`)](docs/PROTOCOL_V1.md)** — Full `/run/mzd/*` sockets, `mzd.h` C11/C++17 header, `mzd-protocol` Rust crate, and `mzdctl` CLI.
+- **[Mazda UX Invariants](docs/mazda-ux-invariants.md)** — Hardware-verified rules for Bose/TAU audio, Commander knob ergonomics, 7" sunlight legibility, and FMVSS 111 Reverse safety.
+- **[North Star & Architecture](docs/NORTH_STAR.md)** · **[Safety & Zero-Brick Guarantees](boot/docs/safety-invariants.md)** · **Run safety gate:** `./scripts/check-safety-invariants.sh --strict` · **License:** [`GPL-3.0-or-later`](LICENSE) ([`NOTICE`](NOTICE)).
