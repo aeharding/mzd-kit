@@ -1,3 +1,5 @@
+> **Building a custom Mazda OS on `mzd-kit`?** Start with [`docs/BUILD_AN_OS.md`](docs/BUILD_AN_OS.md).
+
 # mzd-kit — Engineering & Safety Invariants (`AGENTS.md`)
 
 All contributors and automated tools working in `mzd-kit` **must** obey every rule in this file without exception.

@@ -36,7 +36,7 @@
 
 ### Start with an AI Agent *(Claude Code, Codex, Antigravity)*
 
-> "Clone `aeharding/mzd-kit` and read `docs/PROTOCOL_V1.md`, `docs/mazda-ux-invariants.md`, and `sdk/templates/hello-cmu/`. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume & FM tuner, and automatic backup camera safety. Test it locally in `mzd-vm`, verify it passes `mzd-check`, and pack a Live-USB folder I can copy onto a FAT32 thumb drive."
+> "Clone `aeharding/mzd-kit` and read `docs/BUILD_AN_OS.md`. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume & FM tuner, and automatic backup camera safety. Test it locally in `mzd-vm`, verify it passes `mzd-check`, and pack a Live-USB folder I can copy onto a FAT32 thumb drive."
 
 ### Or Run Manually from the CLI
 
@@ -65,6 +65,7 @@
 
 ## Developer & API Reference
 
+- **[Build a Custom OS (`BUILD_AN_OS.md`)](docs/BUILD_AN_OS.md)** — Single entry point for humans & AI agents (starter template, capability map, `mzd-vm` → `mzd-check` → `mzd-pack` loop).
 - **[Runtime Protocol & Binary C-ABI (`PROTOCOL_V1.md`)](docs/PROTOCOL_V1.md)** — Full `/run/mzd/*` sockets, `mzd.h` C11/C++17 header, `mzd-protocol` Rust crate, and `mzdctl` CLI.
 - **[Mazda UX Invariants](docs/mazda-ux-invariants.md)** — Hardware-verified rules for Bose/TAU audio, Commander knob ergonomics, 7" sunlight legibility, and FMVSS 111 Reverse safety.
 - **[North Star & Architecture](docs/NORTH_STAR.md)** · **[Safety & Zero-Brick Guarantees](boot/docs/safety-invariants.md)** · **Run safety gate:** `./scripts/check-safety-invariants.sh --strict` · **License:** [`GPL-3.0-or-later`](LICENSE) ([`NOTICE`](NOTICE)).
