@@ -239,33 +239,84 @@ acquire_cmuboot_rw_lock() {
         ''|*[!0-9]*) lk_wait=50 ;;
     esac
     mkdir -p "$(dirname "$lk_dir")" 2>/dev/null || true
+    lk_reclaim="${lk_dir}.reclaim"
     lk_i=0
+    lk_dead_pid=""
+    lk_dead_ticks=0
+    lk_nopid_ticks=0
     while [ "$lk_i" -lt "$lk_wait" ]; do
         if mkdir "$lk_dir" 2>/dev/null; then
-            ( umask 077 && printf '%s\n' "$$" > "$lk_dir/pid" ) 2>/dev/null || true
+            # Publish PID atomically via temp file + rename so contenders never see a 0-byte pid file.
+            ( umask 077 && printf '%s\n' "$$" > "$lk_dir/.pid.$$" && mv -f "$lk_dir/.pid.$$" "$lk_dir/pid" ) 2>/dev/null || true
             return 0
         fi
-        # Stale lock check: reclaim if recorded PID is gone (after >=1 tick so writer can write pid)
-        if [ "$lk_i" -ge 2 ] && [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
+        # Stale lock check: require consecutive observations of the SAME dead PID (or prolonged missing
+        # pid) AND serialize reclamation via an atomic reclaim mutex so a contender can never destroy
+        # a freshly-acquired live holder's lock under multi-contender scheduling races.
+        lk_pid=""
+        if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
             lk_pid=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
-            case "$lk_pid" in
-                ''|*[!0-9]*)
-                    rm -rf "$lk_dir" 2>/dev/null || true
-                    continue
-                    ;;
-                *)
-                    if ! kill -0 "$lk_pid" 2>/dev/null; then
-                        rm -rf "$lk_dir" 2>/dev/null || true
+        fi
+        case "$lk_pid" in
+            ''|*[!0-9]*)
+                lk_dead_pid=""
+                lk_dead_ticks=0
+                if [ -d "$lk_dir" ]; then
+                    lk_nopid_ticks=$((lk_nopid_ticks + 1))
+                    if [ "$lk_nopid_ticks" -ge 15 ]; then
+                        # Orphaned empty/corrupt lock dir left by hard kill before pid file write
+                        if mkdir "$lk_reclaim" 2>/dev/null; then
+                            lk_pid_now=""
+                            if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
+                                lk_pid_now=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
+                            fi
+                            case "$lk_pid_now" in
+                                ''|*[!0-9]*) rm -rf "$lk_dir" 2>/dev/null || true ;;
+                            esac
+                            rmdir "$lk_reclaim" 2>/dev/null || true
+                        fi
+                        lk_nopid_ticks=0
+                        lk_i=$((lk_i + 1))
                         continue
                     fi
-                    ;;
-            esac
-        elif [ "$lk_i" -ge 15 ] && [ ! -f "$lk_dir/pid" ]; then
-            # Orphaned empty lock dir left by hard kill before pid file write
-            rm -rf "$lk_dir" 2>/dev/null || true
-            continue
-        fi
-        usleep 100000 2>/dev/null || sleep 1
+                else
+                    lk_nopid_ticks=0
+                    lk_i=$((lk_i + 1))
+                    continue
+                fi
+                ;;
+            *)
+                lk_nopid_ticks=0
+                if ! kill -0 "$lk_pid" 2>/dev/null; then
+                    if [ "$lk_pid" = "$lk_dead_pid" ]; then
+                        lk_dead_ticks=$((lk_dead_ticks + 1))
+                    else
+                        lk_dead_pid="$lk_pid"
+                        lk_dead_ticks=1
+                    fi
+                    if [ "$lk_dead_ticks" -ge 2 ]; then
+                        if mkdir "$lk_reclaim" 2>/dev/null; then
+                            lk_pid_now=""
+                            if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
+                                lk_pid_now=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
+                            fi
+                            if [ "$lk_pid_now" = "$lk_pid" ] && ! kill -0 "$lk_pid" 2>/dev/null; then
+                                rm -rf "$lk_dir" 2>/dev/null || true
+                            fi
+                            rmdir "$lk_reclaim" 2>/dev/null || true
+                        fi
+                        lk_dead_pid=""
+                        lk_dead_ticks=0
+                        lk_i=$((lk_i + 1))
+                        continue
+                    fi
+                else
+                    lk_dead_pid=""
+                    lk_dead_ticks=0
+                fi
+                ;;
+        esac
+        usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1
         lk_i=$((lk_i + 1))
     done
     return 1
@@ -281,7 +332,13 @@ release_cmuboot_rw_lock() {
             return 0
         fi
     fi
-    rm -rf "$lk_dir" 2>/dev/null || true
+    # Atomically move lock dir aside before recursive delete so contenders never observe a half-deleted dir.
+    lk_rel="${lk_dir}.rel.$$"
+    if mv "$lk_dir" "$lk_rel" 2>/dev/null; then
+        rm -rf "$lk_rel" 2>/dev/null || true
+    else
+        rm -rf "$lk_dir" 2>/dev/null || true
+    fi
     return 0
 }
 

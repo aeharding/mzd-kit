@@ -893,10 +893,12 @@ for idx in 1 2 3 4; do
         PSK_MATCH_OK=0
     fi
 done
-if [ "$PSK_MATCH_OK" -eq 1 ] && [ ! -d "$PSK_LOCK" ] && ! ls "${PSK_FILE}".tmp.* >/dev/null 2>&1; then
+if [ "$PSK_MATCH_OK" -eq 1 ] && [ ! -d "$PSK_LOCK" ] && [ ! -d "${PSK_LOCK}.reclaim" ] \
+    && ! ls "${PSK_LOCK}".rel.* >/dev/null 2>&1 \
+    && ! ls "${PSK_FILE}".tmp.* >/dev/null 2>&1; then
     pass "Drive #2 P0-C: 4 concurrent ensure_atomic_wifi_psk callers converged on identical CSPRNG PSK with clean lock/tmp"
 else
-    fail "Drive #2 P0-C: concurrent ensure_atomic_wifi_psk diverged or left stale lock/tmp"
+    fail "Drive #2 P0-C: concurrent ensure_atomic_wifi_psk diverged or left stale lock/tmp (disk='${PSK_DISK}' lock=$([ -d "$PSK_LOCK" ] && echo 1 || echo 0))"
 fi
 PSK_PERM="$(stat -c '%a' "$PSK_FILE" 2>/dev/null || stat -f '%Lp' "$PSK_FILE" 2>/dev/null || echo '')"
 assert_eq "$PSK_PERM" "600" "Drive #2 P0-C: ensure_atomic_wifi_psk writes wifi-psk with 0600 permissions"
