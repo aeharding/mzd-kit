@@ -1,37 +1,35 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Greenlight OS — Reproducible Single-Stage Mazda Connect Gen-1 CMU Image Builder
+# mzd-kit — Reproducible Single-Stage Mazda Connect Gen-1 CMU Base Image Builder
 #
 # Builds:
-#   1. `greenlightd` (ARMv7 hard-float Rust release binary — pure DRM/KMS + zero-copy YUV420 overlay)
-#   2. `greenlight-vpu` / `greenlight-h264-shm` (in-repo C++ CODA960 VPU -> DMABUF zero-copy decoder)
+#   1. `mzdd`, `mzdctl`, `mzd-check`, `mzd-persist`, `mzd-boot`, `greenlight-boot` (ARMv7 Rust release)
+#   2. `mzd-vpu` & `mzd-cam` (in-repo C/C++ CODA960 VPU + ADV7182/IPU2 VDIC zero-copy DMABUF daemons)
 #   3. Fast-boot single-stage RAM-resident `initramfs` (uncompressed `.cpio` compressed ONCE by
-#      `CONFIG_KERNEL_LZ4=y` — carries real glibc `greenlightd`, static `greenlight-boot` (with
-#      native `bt-addr`), slim `hostapd`/`dbus-daemon`/`bluetoothd`, `iw`, `amixer`, `aplay`,
-#      `mzd-vpu`, `mzd-cam`, `mzd-persist`, `mzdd`, `mzdctl` (100% CarPlay-free base; optional sidecars
-#      such as `cprxd` are composed via `mzd-pack` `[[layers]]` into `/etc/mzd/services.d/`).
+#      `CONFIG_KERNEL_LZ4=y` — carries static `greenlight-boot` (with native `bt-addr`), `mzd-boot`,
+#      slim `hostapd`/`dbus-daemon`/`bluetoothd`, `iw`, `amixer`, `aplay`, `mzd-vpu`, `mzd-cam`,
+#      `mzd-persist`, `mzdd`, `mzdctl`, `mzd-check` (100% CarPlay-free base; guest OSes and optional
+#      sidecars such as `cprxd` compose via `mzd-pack` into `/bin/mzd-guest` & `/etc/mzd/services.d/`).
 #      & offline `/init` for both 1-partition FAT32 Live USB and `mzd-boot` Phase 2B!)
 #   4. Mainline Linux 7.3.7 LZ4 `zImage + DTB` (imx-drm KMS + imx-ldb + panel-lvds + CODA960 + CAAM TRNG + PM/GPC)
 #      and RAM-only `oc_kexec_jump-hw11.ko` soft-kexec module (ZERO flash writes!).
 #
-# Runtime-only proprietary blobs (NXP VPU firmware, TI WL1285 firmware, Bookworm armhf sysroot,
-# optional out-of-repo greenlight-carplay-rx) are supplied from external host paths and NEVER committed to git.
+# Runtime-only proprietary blobs (NXP VPU firmware, TI WL1285 firmware, Bookworm/Trixie armhf sysroot)
+# are supplied from external host paths and NEVER committed to git.
 #
 # Usage:
-#   ./scripts/build-cmu-image.sh --check-deps            # Verify Docker images, volumes, and host blobs
-#   ./scripts/build-cmu-image.sh                         # Production 100% offline Live-USB build (ZERO telnetd/HTTP!)
-#   ./scripts/build-cmu-image.sh --fastboot-emmc-boot1   # Opt-in mzd-boot Phase 2B Split-TOOB build
-#   ./scripts/build-cmu-image.sh --bench                 # Opt-in bench/lab build (appends greenlight.bench=1 telnet=1)
-#   ./scripts/build-cmu-image.sh --carplay-rx-bin <BIN>  # Stage external CarPlay receiver into RAM initramfs
+#   ./bsp/scripts/build-base-image.sh --check-deps            # Verify Docker images, volumes, and host blobs
+#   ./bsp/scripts/build-base-image.sh                         # Production 100% offline Live-USB build (ZERO telnetd/HTTP!)
+#   ./bsp/scripts/build-base-image.sh --fastboot-emmc-boot1   # Opt-in mzd-boot Phase 2B Split-TOOB build
+#   ./bsp/scripts/build-base-image.sh --bench                 # Opt-in bench/lab build (appends bench/telnet cmdline)
 #
-# See docs/building.md for environment variables, 1-partition FAT32 Live USB packing, and mzd-boot.
+# See docs/BUILD_AN_OS.md for environment variables, 1-partition FAT32 Live USB packing, and mzd-boot.
 
 set -euo pipefail
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
 MZD_KIT_VERSION="${MZD_KIT_VERSION:-0.2.0}"
 MZD_MZDD_BIN="${MZD_MZDD_BIN:-}"
-MZD_GREENLIGHTD_BIN="${MZD_GREENLIGHTD_BIN:-}"
 MZD_GUEST_OVERLAY_DIR="${MZD_GUEST_OVERLAY_DIR:-}"
 MZD_EMIT_BASE_TARBALL="${MZD_EMIT_BASE_TARBALL:-}"
 PACK_BASE_BUNDLE_ONLY=0
@@ -123,14 +121,6 @@ while [ $# -gt 0 ]; do
         exit 2
       fi
       MZD_MZDD_BIN="$2"
-      shift
-      ;;
-    --greenlightd-bin)
-      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
-        echo "Error: --greenlightd-bin requires a file path" >&2
-        exit 2
-      fi
-      MZD_GREENLIGHTD_BIN="$2"
       shift
       ;;
     --guest-overlay)
@@ -232,7 +222,6 @@ Options:
                                /bin/option-a2-ffx00 for --fastboot-emmc-boot1 (else auto-built from boot/crates/mzd-option-a2-ffx00).
   --mzd-boot-bin <PATH>        Optional prebuilt ARMv7 mzd-boot binary staged into /bin/mzd-boot (else built from boot/crates/mzd-boot-cli).
   --mzdd-bin <PATH>            Optional prebuilt ARMv7 mzdd HAL daemon staged into /bin/mzdd (else built if mzdd/crates/mzdd exists).
-  --greenlightd-bin <PATH>     Optional legacy monolithic greenlightd binary staged into /bin/greenlightd.
   --guest-overlay <DIR>        Optional guest rootfs overlay directory staged into the base initramfs.
   --kit-version <VER>          mzd-kit base release version tag (default: 0.2.0).
   --emit-base-tarball <PATH>   Emit reproducible mzd-kit-base-<ver>.tar.zst (or .tar.gz) bundle at end of build.
@@ -833,7 +822,7 @@ else
   rm -f "$GREENLIGHT_OUT_DIR/mzd-boot"
 fi
 
-# Stage optional prebuilt ARMv7 mzdd HAL daemon / legacy greenlightd binary
+# Stage optional prebuilt ARMv7 mzdd HAL daemon binary
 MZD_MZDD_PREBUILT=0
 if [ -n "$MZD_MZDD_BIN" ]; then
   if [ ! -f "$MZD_MZDD_BIN" ] || [ -L "$MZD_MZDD_BIN" ]; then
@@ -851,21 +840,6 @@ else
   rm -f "$GREENLIGHT_OUT_DIR/mzdd"
 fi
 
-if [ -n "$MZD_GREENLIGHTD_BIN" ]; then
-  if [ ! -f "$MZD_GREENLIGHTD_BIN" ] || [ -L "$MZD_GREENLIGHTD_BIN" ]; then
-    echo "ERROR: --greenlightd-bin must be an existing regular non-symlink file: $MZD_GREENLIGHTD_BIN" >&2
-    exit 1
-  fi
-  dst_gld="$GREENLIGHT_OUT_DIR/greenlightd-live"
-  if ! [ "$MZD_GREENLIGHTD_BIN" -ef "$dst_gld" ]; then
-    cp -f "$MZD_GREENLIGHTD_BIN" "$dst_gld"
-  fi
-  chmod 755 "$dst_gld"
-  echo "Staged optional greenlightd binary: $MZD_GREENLIGHTD_BIN"
-else
-  rm -f "$GREENLIGHT_OUT_DIR/greenlightd-live"
-fi
-
 if [ -n "$MZD_GUEST_OVERLAY_DIR" ]; then
   if [ ! -d "$MZD_GUEST_OVERLAY_DIR" ] || [ -L "$MZD_GUEST_OVERLAY_DIR" ]; then
     echo "ERROR: --guest-overlay must be an existing non-symlink directory: $MZD_GUEST_OVERLAY_DIR" >&2
@@ -873,8 +847,7 @@ if [ -n "$MZD_GUEST_OVERLAY_DIR" ]; then
   fi
 fi
 
-# Fork B: mzd-kit-base never bundles cprxd / greenlight-carplay-rx; sidecars compose via mzd-pack [[layers]].
-rm -f "$GREENLIGHT_OUT_DIR/greenlight-carplay-rx" 2>/dev/null || true
+# Fork B: mzd-kit-base is 100% CarPlay-free; sidecars compose via mzd-pack [[layers]].
 
 DOCKER_EXTRA_ARGS=()
 if [ "$INCLUDE_ETNAVIV" = "1" ]; then
@@ -933,7 +906,6 @@ docker run --rm \
 set -euo pipefail
 cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p mzd-persist
 cp -f target/armv7-unknown-linux-gnueabihf/release/mzd-persist /preview/mzd-persist
-cp -f /preview/mzd-persist /preview/greenlight-persist
 
 if [ "${MZD_MZDD_PREBUILT:-0}" = "1" ]; then
   echo "Using explicitly staged prebuilt /preview/mzdd (skipping source rebuild)"
@@ -986,11 +958,10 @@ if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
   fi
 fi
 
-rm -f /preview/greenlight-h264-shm
 if [ "${GREENLIGHT_ENABLE_OPENH264:-0}" = "1" ]; then
   INC=$(dirname $(dirname $(find /scratch /usr -name codec_api.h 2>/dev/null | head -n 1)))
   arm-linux-gnueabihf-g++ -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
-    -fno-exceptions -fno-rtti -Wall -Wextra -Werror -DGL_ENABLE_OPENH264=1 -I"$INC" \
+    -fno-exceptions -fno-rtti -Wall -Wextra -Werror -DMZD_ENABLE_OPENH264=1 -I"$INC" \
     bsp/daemons/mzd-vpu/mzd_vpu.cpp \
     -o /preview/mzd-vpu \
     -L/preview -l:libopenh264.so.7 -lpthread
@@ -1043,7 +1014,7 @@ ROOT=/scratch/arm-tools/rootfs
 # --- A. Intermediate ARMv7 userspace staging ($OVL -> copied into single-stage RAM initramfs) ---
 OVL=/tmp/ovl-stage
 rm -rf "$OVL"
-mkdir -p "$OVL"/{usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,lib/arm-linux-gnueabihf,usr/lib/arm-linux-gnueabihf,etc/dbus-1/system.d}
+mkdir -p "$OVL"/{usr/bin,usr/sbin,usr/libexec/bluetooth,lib/arm-linux-gnueabihf,usr/lib/arm-linux-gnueabihf,etc/dbus-1/system.d}
 
 for b in usr/bin/amixer usr/bin/aplay usr/bin/bluetoothctl \
          usr/bin/media-ctl usr/bin/v4l2-ctl usr/bin/dbus-daemon usr/bin/iw \
@@ -1301,9 +1272,6 @@ fi
 for tool in mzd-persist mzd-vpu mzd-cam mzdctl mzd-check; do
   [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
 done
-[ -f "$OVL/usr/bin/mzd-vpu" ] && ln -sf mzd-vpu "$OVL/usr/bin/greenlight-vpu" && ln -sf mzd-vpu "$OVL/usr/bin/greenlight-h264-shm"
-[ -f "$OVL/usr/bin/mzd-cam" ] && ln -sf mzd-cam "$OVL/usr/bin/greenlight-v4l2-cam"
-[ -f "$OVL/usr/bin/mzd-persist" ] && ln -sf mzd-persist "$OVL/usr/bin/greenlight-persist"
 [ -f "$OVL/usr/bin/aplay" ] && ln -sf aplay "$OVL/usr/bin/arecord"
 if [ -f /preview/greenlight-boot ]; then
   cp -f /preview/greenlight-boot "$OVL/usr/bin/greenlight-boot" && chmod 755 "$OVL/usr/bin/greenlight-boot"
@@ -1426,7 +1394,7 @@ chmod -R a+rX "$OVL/usr/share" "$OVL/etc/dbus-1" "$OVL/etc/mzd-sysroot"
 # --- B. Single-stage RAM-resident initramfs (100% self-contained, CarPlay-free mzd-kit-base!) ---
 STAGE=/tmp/initramfs-stage
 rm -rf "$STAGE"
-mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,etc/dbus-1,etc/mzd/init,etc/mzd/services.d,etc/greenlight,lib/arm-linux-gnueabihf,lib/stock,usr/lib/arm-linux-gnueabihf,run/dbus,run/mzd,run/mzd-init,var/run/hostapd,var/lib/bluetooth,var/lib/mzd/guest,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/liveusb,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
+mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,etc/dbus-1,etc/mzd/init,etc/mzd/services.d,lib/arm-linux-gnueabihf,lib/stock,usr/lib/arm-linux-gnueabihf,run/dbus,run/mzd,run/mzd-init,var/run/hostapd,var/lib/bluetooth,var/lib/mzd/guest,var/lib/misc,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/liveusb,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
 chmod 750 "$STAGE/run/mzd"
 chmod 700 "$STAGE/run/mzd-init" "$STAGE/var/lib/mzd" "$STAGE/var/lib/mzd/guest"
 ln -sf /run/dbus "$STAGE/var/run/dbus"
@@ -1457,7 +1425,7 @@ elif [ "${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}" = "1" ] && [ ! -x "$OVL/usr/sbin/u
   exit 1
 fi
 
-# Minimal glibc runtime for single-stage /bin/greenlightd & /bin/greenlight-boot (UsrMerge-safe!)
+# Minimal glibc runtime for single-stage /bin/mzdd, /bin/mzd-guest, & /bin/greenlight-boot (UsrMerge-safe!)
 cp -L "$LD_LINUX" "$STAGE/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
 chmod 755 "$STAGE/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
 ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$STAGE/lib/ld-linux-armhf.so.3"
@@ -1474,10 +1442,6 @@ done
 if [ -f /preview/mzdd ] && [ ! -L /preview/mzdd ]; then
   cp -f /preview/mzdd "$STAGE/bin/mzdd"
   chmod 755 "$STAGE/bin/mzdd"
-fi
-if [ -f /preview/greenlightd-live ] && [ ! -L /preview/greenlightd-live ]; then
-  cp -f /preview/greenlightd-live "$STAGE/bin/greenlightd"
-  chmod 755 "$STAGE/bin/greenlightd"
 fi
 if [ -f /preview/greenlight-boot ]; then
   cp -f /preview/greenlight-boot "$STAGE/bin/greenlight-boot"
@@ -1508,10 +1472,6 @@ for ram_bin in \
   cp -f "$OVL/$ram_bin" "$STAGE/$ram_bin"
   chmod 755 "$STAGE/$ram_bin"
 done
-ln -sf mzd-vpu "$STAGE/usr/bin/greenlight-vpu"
-ln -sf mzd-vpu "$STAGE/usr/bin/greenlight-h264-shm"
-ln -sf mzd-cam "$STAGE/usr/bin/greenlight-v4l2-cam"
-ln -sf mzd-persist "$STAGE/usr/bin/greenlight-persist"
 if [ -f "$OVL/usr/bin/iw" ]; then
   cp -f "$OVL/usr/bin/iw" "$STAGE/usr/bin/iw"
   chmod 755 "$STAGE/usr/bin/iw"
@@ -1616,8 +1576,6 @@ for req_applet in \
   usr/bin/mzd-vpu \
   usr/bin/mzd-cam \
   usr/bin/mzd-persist \
-  usr/bin/greenlight-v4l2-cam \
-  usr/bin/greenlight-persist \
   etc/bluetooth/main.conf; do
   if [ ! -e "$STAGE/$req_applet" ]; then
     echo "ERROR: RAM initramfs STAGE missing required tool/config: $req_applet" >&2
@@ -1628,10 +1586,6 @@ if [ "$(readlink "$STAGE/usr/bin/arecord" 2>/dev/null || true)" != "aplay" ]; th
   echo "ERROR: RAM initramfs STAGE usr/bin/arecord must symlink to aplay!" >&2
   exit 1
 fi
-if [ -d "$OVL/usr/share/greenlight/assets" ] && [ -n "$(ls -A "$OVL/usr/share/greenlight/assets" 2>/dev/null || true)" ]; then
-  mkdir -p "$STAGE/usr/share/greenlight/assets"
-  cp -a "$OVL/usr/share/greenlight/assets/." "$STAGE/usr/share/greenlight/assets/"
-fi
 for nss_lib in libnss_files.so.2 libnss_dns.so.2; do
   if [ -f "$OVL/lib/arm-linux-gnueabihf/$nss_lib" ]; then
     cp -f "$OVL/lib/arm-linux-gnueabihf/$nss_lib" "$STAGE/lib/arm-linux-gnueabihf/$nss_lib"
@@ -1640,7 +1594,7 @@ for nss_lib in libnss_files.so.2 libnss_dns.so.2; do
 done
 
 # Lean Mesa etnaviv+kmsro GLES2 runtime (Bookworm Mesa 22.3.6 DRI OR Trixie Mesa 25/26 direct-Gallium!)
-# Packed straight into single-stage initramfs so greenlightd boots into 60 FPS Kodo GLES2 at T=0!
+# Packed straight into single-stage initramfs so mzd-guest boots into 60 FPS GLES2 at T=0!
 if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
   MESA_LAYOUT=""
   if [ -f /etnaviv/usr/lib/arm-linux-gnueabihf/gbm/dri_gbm.so ] && \
@@ -1656,9 +1610,12 @@ if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
   mkdir -p "$STAGE/usr/lib/arm-linux-gnueabihf"
   cp -a /etnaviv/lib/arm-linux-gnueabihf/. "$STAGE/lib/arm-linux-gnueabihf/" 2>/dev/null || true
   cp -a /etnaviv/usr/lib/arm-linux-gnueabihf/. "$STAGE/usr/lib/arm-linux-gnueabihf/"
-  if [ -f /etnaviv/usr/share/greenlight/mesa-profile.txt ]; then
-    mkdir -p "$STAGE/usr/share/greenlight"
-    cp -f /etnaviv/usr/share/greenlight/mesa-profile.txt "$STAGE/usr/share/greenlight/mesa-profile.txt"
+  if [ -f /etnaviv/usr/share/mzd/mesa-profile.txt ]; then
+    mkdir -p "$STAGE/usr/share/mzd"
+    cp -f /etnaviv/usr/share/mzd/mesa-profile.txt "$STAGE/usr/share/mzd/mesa-profile.txt"
+  elif [ -f /etnaviv/usr/share/greenlight/mesa-profile.txt ]; then
+    mkdir -p "$STAGE/usr/share/mzd"
+    cp -f /etnaviv/usr/share/greenlight/mesa-profile.txt "$STAGE/usr/share/mzd/mesa-profile.txt"
   fi
   if [ -d /etnaviv/usr/share/drirc.d ]; then
     mkdir -p "$STAGE/usr/share/drirc.d"
@@ -1975,7 +1932,7 @@ end 192.168.100.200
 opt subnet 255.255.255.0
 opt lease 86400
 auto_time 15
-pidfile /run/greenlight/udhcpd.pid
+pidfile /run/mzd-init/udhcpd.pid
 lease_file /var/lib/misc/udhcpd.leases
 EOF
 touch "$STAGE/var/lib/misc/udhcpd.leases"
@@ -1987,14 +1944,12 @@ for helper in lib-runtime.sh supervise.sh settle-boot.sh drive-diag.sh; do
   cp -f "/gl/bsp/mazda-gen1/init/$helper" "$STAGE/etc/mzd/init/$helper"
   chmod 755 "$STAGE/etc/mzd/init/$helper"
 done
-ln -sf /etc/mzd/init "$STAGE/etc/greenlight/init"
 if [ ! -f /gl/bsp/mazda-gen1/atod-calibration.json ]; then
   echo "ERROR: missing /gl/bsp/mazda-gen1/atod-calibration.json" >&2
   exit 1
 fi
 cp -f /gl/bsp/mazda-gen1/atod-calibration.json "$STAGE/etc/mzd/atod-calibration.json"
 chmod 644 "$STAGE/etc/mzd/atod-calibration.json"
-ln -sf /etc/mzd/atod-calibration.json "$STAGE/etc/greenlight/atod-calibration.json"
 if [ ! -f /gl/bsp/mazda-gen1/mtd-allowlist.json ]; then
   echo "ERROR: missing /gl/bsp/mazda-gen1/mtd-allowlist.json" >&2
   exit 1
@@ -2555,8 +2510,6 @@ for dp, _, files in os.walk(stage):
         top_files.append((sz, rel))
         if rel.startswith("usr/lib/arm-linux-gnueabihf/dri/") or any(k in fn for k in ("libEGL", "libGLES", "libgbm", "libglapi", "libgallium", "libdrm", "libexpat")):
             buckets["Mesa + DRM (etnaviv)"] += sz
-        elif fn == "greenlightd":
-            buckets["greenlightd (Kodo)"] += sz
         elif fn == "mzdd":
             buckets["mzdd"] += sz
         elif fn in ("libcrypto.so.3", "libssl.so.3"):
@@ -2569,8 +2522,8 @@ for dp, _, files in os.walk(stage):
             buckets["libstdc++"] += sz
         elif fn == "busybox":
             buckets["BusyBox"] += sz
-        elif fn in ("greenlight-boot", "greenlight-vpu"):
-            buckets["greenlight-boot + vpu"] += sz
+        elif fn in ("greenlight-boot", "mzd-boot", "mzd-vpu", "mzd-cam", "mzd-persist", "mzdctl", "mzd-check"):
+            buckets["mzd-kit tools + daemons"] += sz
         elif rel.startswith("lib/firmware/"):
             buckets["Firmware (WL1285/VPU/SDMA)"] += sz
         elif fn in ("amixer", "aplay", "arecord") or fn.startswith("libasound") or rel.startswith("usr/share/alsa"):

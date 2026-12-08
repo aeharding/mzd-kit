@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * Pure C11 pipeline mode detection, capture configuration, and startup fallback
- * watchdog for greenlight-v4l2-cam (#68 IPU2 VDIC 60p hardware deinterlacer).
+ * watchdog for mzd-cam (#68 IPU2 VDIC 60p hardware deinterlacer).
  *
  * Kernel graph invariants (verified against Linux 7.3.7 drivers/staging/media/imx/):
  *   - VDIC 60p direct path (`ipu2_csi1:1 -> ipu2_vdic:0 -> ipu2_vdic:2 -> ipu2_ic_prp:0
@@ -17,8 +17,8 @@
  *     negotiates `V4L2_FIELD_INTERLACED_BT (9)` (fallback `V4L2_FIELD_INTERLACED (4)`),
  *     and 4 CMA DMABUFs (`max_daemon_held = 2`) preserve exact Drive #9a behavior.
  */
-#ifndef GREENLIGHT_CAM_PIPELINE_MODE_H
-#define GREENLIGHT_CAM_PIPELINE_MODE_H
+#ifndef MZD_CAM_PIPELINE_MODE_H
+#define MZD_CAM_PIPELINE_MODE_H
 
 #include <stdint.h>
 
@@ -64,7 +64,7 @@ typedef struct {
 
 /* Auto-detect VDIC 60p progressive mode from `ipu2_ic_prpvf:0` active sink pad field.
  * Fails closed to CAM_PIPE_WEAVE_30I on any query error, interlaced/sequential field,
- * or explicit GREENLIGHT_CAM_NO_VDIC=1 override. */
+ * or explicit MZD_CAM_NO_VDIC=1 override. */
 static inline CamPipelineMode cam_pipeline_detect_from_prpvf_sink(
     int sink_query_ok, uint32_t sink_field, int force_no_vdic)
 {
@@ -135,4 +135,4 @@ static inline int cam_pipeline_should_vdic_fallback_on_err(
     return (mode == CAM_PIPE_VDIC_60P && dma_frames == 0u) ? 1 : 0;
 }
 
-#endif /* GREENLIGHT_CAM_PIPELINE_MODE_H */
+#endif /* MZD_CAM_PIPELINE_MODE_H */

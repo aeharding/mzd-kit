@@ -120,13 +120,13 @@ static void test_stream_restart_ignores_late_release(void) {
     assert(cam_dmabuf_ring_prepare_restart(&st, /*ipc_connected=*/0, &last_try_ms) == 0);
     assert(last_try_ms == 0u);
 
-    /* Late in-flight RELEASE(3) from greenlightd MUST be ignored (already re-QBUF'd!) */
+    /* Late in-flight RELEASE(3) from display consumer MUST be ignored (already re-QBUF'd!) */
     assert(cam_dmabuf_ring_on_release(&st, 3u) == 0);
     assert(cam_dmabuf_ring_in_v4l2_count(&st) == 4u);
 
     /* Post-restart fresh socket lifecycle: drop bufs 0 & 1, then PRESENT(2) and PRESENT(3).
      * Stale pre-restart RELEASE(3) was dropped when old socket closed, so post-restart buf 3
-     * remains safely held by greenlightd until post-restart RELEASE(2) / RELEASE(3) arrives! */
+     * remains safely held by display consumer until post-restart RELEASE(2) / RELEASE(3) arrives! */
     assert(cam_dmabuf_ring_on_dqbuf(&st, 0u) == 1);
     cam_dmabuf_ring_on_qbuf(&st, 0u);
     assert(cam_dmabuf_ring_on_dqbuf(&st, 1u) == 1);
@@ -178,7 +178,7 @@ static void test_six_buffer_vdic_60p_vsync_headroom(void) {
     assert(st.max_daemon_held == 4u);
     assert(cam_dmabuf_ring_in_v4l2_count(&st) == 6u);
 
-    /* At 59.94 fps vs 60.011 Hz LVDS VSYNC, greenlightd holds 3 simultaneous buffers during
+    /* At 59.94 fps vs 60.011 Hz LVDS VSYNC, display consumer holds 3 simultaneous buffers during
      * swap_buffers() (buf 0 retiring, buf 1 scanning out, buf 2 pending) while IDMAC keeps 3 queued! */
     for (uint32_t i = 0u; i < 3u; i++) {
         assert(cam_dmabuf_ring_on_dqbuf(&st, i) == 1);

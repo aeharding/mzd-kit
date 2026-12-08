@@ -3,21 +3,19 @@
 //
 // True Zero-Lag Event-Driven CODA960 VPU -> Linux imx-drm YUV420/NV12 Hardware Overlay:
 //   - Single non-blocking `poll({stream_listen, stream_fd, vpu_fd, video_listen, video_client})` event loop!
-//   - Eliminates the synchronous `read_exact(STDIN)` 1-frame CODA960 capture phase lock:
-//     every decoded frame is `DQBUF`'d and sent via 20-byte `PRESENT(buf_idx)` the exact
-//     millisecond CODA960 raises `POLLIN` (~3 ms), never trapped for the next inter-frame gap!
+//   - Eliminates synchronous 1-frame CODA960 capture phase lock: every decoded frame is `DQBUF`'d
+//     and sent via 20-byte `PRESENT(buf_idx)` the exact millisecond CODA960 raises `POLLIN` (~3 ms),
+//     never trapped for the next inter-frame gap!
 //   - Binds `/run/mzd/video.sock` (`AF_UNIX`, `SOCK_SEQPACKET`, `0660`, fail-closed single-consumer
 //     L1 server) and exports 8 CMA capture buffers ONCE via `VIDIOC_EXPBUF` + `SCM_RIGHTS` immediately
 //     on `accept4()` (`< 1 ms`) or CODA960 allocation.
-//   - Boot Pre-Warm Daemon Mode (`--daemon`):
+//   - Always runs as a persistent boot-pre-warmed daemon:
 //     * Pre-warms CODA960 (`SEQ_INIT` + DPB + 8x CAPTURE CMA alloc + `VIDIOC_EXPBUF`) at boot
 //       using an embedded 800x480 Constrained Baseline SPS+PPS+IDR black frame (silently
 //       discarded via sentinel timestamp — zero black flash on glass!).
-//     * Listens on `/run/mzd/vpu-stream.sock` (`AF_UNIX`, `SOCK_STREAM`, `0660`).
-//     * Standard stdin invocations auto-attach as a <1 ms zero-init relay when the daemon
-//       socket is live (falls back transparently to standalone decode if daemon is absent or
-//       `--standalone` is passed).
-//   - Expands stdin pipe to 1 MiB (`F_SETPIPE_SZ`) and output bitstream buffer to 512 KiB.
+//     * Listens on `/run/mzd/vpu-stream.sock` (`AF_UNIX`, `SOCK_STREAM`, `0660`) for length-prefixed
+//       H.264 Annex-B frames from sidecar producers (e.g. `cprxd`).
+//   - Expands stream socket receive buffer to 1 MiB and output bitstream buffer to 512 KiB.
 //   - Cleanly falls back to OpenH264 NEON + SHM (`/run/mzd/video.shm`, `0640`) if VPU
 //     or DRM overlay IPC is unavailable. Zero `/dev/mem` access anywhere!
 
@@ -44,16 +42,12 @@
 #include <time.h>
 #include <unistd.h>
 #include <vector>
-#ifdef GL_ENABLE_OPENH264
+#ifdef MZD_ENABLE_OPENH264
 #include <wels/codec_api.h>
 #endif
 
 #include "prewarm_h264.h"
 #include "sps_policy.h"
-
-#ifndef F_SETPIPE_SZ
-#define F_SETPIPE_SZ 1031
-#endif
 
 static constexpr uint32_t SHM_MAGIC = 0x474C5052u; // "GLPR"
 static constexpr int DST_W = 800;
@@ -73,7 +67,7 @@ static void handle_stop_signal(int) {
     g_stop_requested = 1;
 }
 
-// Binary IPC protocol matching `crates/greenlight-daemon/src/video_ipc.rs`
+// Binary IPC protocol matching Layer-1 `video.sock` ABI (`mzd-protocol`)
 static constexpr uint32_t CMD_REGISTER_BUFFERS = 1;
 static constexpr uint32_t CMD_PRESENT = 2;
 static constexpr uint32_t CMD_STOP = 3;
@@ -139,7 +133,7 @@ static inline double now_ms() {
 }
 
 // Unified CLOCK_MONOTONIC timestamped diagnostic logger (`[<mono_s>.<ms>] ...`),
-// matching dmesg, /proc/uptime, greenlightd, carplay-rx, and telemetry.jsonl 1:1.
+// matching dmesg, /proc/uptime, mzdd, cprxd, and telemetry.jsonl 1:1.
 // NOTE: `BOOT_STAGE` lines stay unprefixed at column 0 for `grep '^BOOT_STAGE '`.
 static void vpu_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void vpu_log(const char* fmt, ...) {
@@ -166,7 +160,6 @@ public:
             setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
         }
         const char* rec_sock = getenv("MZD_FLIGHTREC_SOCK");
-        if (!rec_sock || rec_sock[0] == '\0') rec_sock = getenv("GL_FLIGHTREC_SOCK");
         if (!rec_sock || rec_sock[0] == '\0') rec_sock = FLIGHTREC_SOCK_PATH;
         addr.sun_family = AF_UNIX;
         strncpy(addr.sun_path, rec_sock, sizeof(addr.sun_path) - 1);
@@ -255,7 +248,7 @@ public:
     uint64_t total_frames = 0;
 
     void open_ring() {
-        if (getenv("MZD_DISABLE_H264_RING") != nullptr || getenv("GL_DISABLE_H264_RING") != nullptr) return;
+        if (getenv("MZD_DISABLE_H264_RING") != nullptr) return;
         const char* ring_env = getenv("MZD_VPU_H264_RING");
         const char* ring_path = (ring_env != nullptr && ring_env[0] != '\0')
             ? ring_env
@@ -785,8 +778,8 @@ struct VideoIpcServer {
     }
 };
 
-// Non-blocking length-prefixed stdin frame accumulator (`[u32 len][len bytes H.264 Annex-B]`)
-struct StdinFrameReader {
+// Non-blocking length-prefixed stream frame accumulator (`[u32 len][len bytes H.264 Annex-B]`)
+struct StreamFrameReader {
     enum State { READ_LEN, READ_BODY };
     State state = READ_LEN;
     uint8_t len_buf[4] = {};
@@ -1578,7 +1571,7 @@ struct Coda960AsyncDecoder {
         return 1;
     }
 
-    // Drain EVERY ready decoded capture buffer immediately and hand off to greenlightd!
+    // Drain EVERY ready decoded capture buffer immediately and hand off to Layer-1 display!
     // When `allow_present == false` (daemon idle after client disconnect), any late in-flight
     // capture frames are silently recycled to CODA960 without presenting or touching SHM.
     int drain_captures(
@@ -1694,7 +1687,7 @@ struct Coda960AsyncDecoder {
             if (is_anomaly || is_summary) {
                 last_frame_log_seq = out_seq;
                 last_frame_log_us = t_done_us;
-                vpu_log("GREENLIGHT_VPU_FRAME: backend=CODA960 dmabuf=%d seq=%u in_seq=%u lag=%d src=%dx%d vpu_ms=%.2f present_ms=%.3f fps=%.1f%s\n",
+                vpu_log("MZD_VPU_FRAME: backend=CODA960 dmabuf=%d seq=%u in_seq=%u lag=%d src=%dx%d vpu_ms=%.2f present_ms=%.3f fps=%.1f%s\n",
                         dmabuf_registered ? 1 : 0, out_seq, in_seq, lag,
                         cap_w, cap_h, vpu_ms, present_ms, fps_x10 / 10.0,
                         is_anomaly ? " anomaly=1" : "");
@@ -1705,7 +1698,7 @@ struct Coda960AsyncDecoder {
     }
 };
 
-static int try_connect_stream_daemon(const std::string& sock_path);
+static int probe_existing_stream_listener(const std::string& sock_path);
 
 static bool safe_unlink_socket(const std::string& sock_path) {
     struct stat st{};
@@ -1731,7 +1724,7 @@ static int bind_stream_listener(const std::string& sock_path) {
             vpu_log("vpu stream path exists and is not a socket: %s\n", sock_path.c_str());
             return -1;
         }
-        int probe = try_connect_stream_daemon(sock_path);
+        int probe = probe_existing_stream_listener(sock_path);
         if (probe >= 0) {
             close(probe);
             vpu_log("vpu daemon already running on %s\n", sock_path.c_str());
@@ -1772,7 +1765,7 @@ static int bind_stream_listener(const std::string& sock_path) {
     return s;
 }
 
-static int try_connect_stream_daemon(const std::string& sock_path) {
+static int probe_existing_stream_listener(const std::string& sock_path) {
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (s < 0) return -1;
     struct sockaddr_un addr{};
@@ -1799,107 +1792,12 @@ static int try_connect_stream_daemon(const std::string& sock_path) {
     return -1;
 }
 
-// Zero-init stdin -> pre-warmed daemon byte relay (<1 ms startup, 100% backward-compatible with
-// legacy pipe-spawned `greenlight-vpu` callers!).
-static int run_stream_relay(int sock_fd, const std::string& sock_path) {
-    uint64_t t_attach = now_us();
-    fprintf(stderr, "BOOT_STAGE stage=vpu_client_attach ts_us=%llu mode=relay sock=%s\n",
-            static_cast<unsigned long long>(t_attach), sock_path.c_str());
-
-    fcntl(STDIN_FILENO, F_SETPIPE_SZ, 1024 * 1024);
-    int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
-    if (fl >= 0) fcntl(STDIN_FILENO, F_SETFL, fl | O_NONBLOCK);
-    int sndbuf = 1024 * 1024;
-    setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-    setpriority(PRIO_PROCESS, 0, -15);
-
-    std::vector<uint8_t> buf(65536);
-    size_t head = 0;
-    size_t tail = 0;
-    bool stdin_eof = false;
-    bool sock_err = false;
-
-    while (!g_stop_requested && !sock_err && (!stdin_eof || head < tail)) {
-        // Flush any buffered bytes first.
-        while (head < tail) {
-            ssize_t w = send(sock_fd, buf.data() + head, tail - head, MSG_DONTWAIT | MSG_NOSIGNAL);
-            if (w > 0) {
-                head += static_cast<size_t>(w);
-                if (head == tail) {
-                    head = 0;
-                    tail = 0;
-                }
-            } else if (w < 0 && (errno == EINTR)) {
-                continue;
-            } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                break;
-            } else {
-                sock_err = true;
-                break;
-            }
-        }
-        if (sock_err || (stdin_eof && head == tail)) break;
-
-        if (head > 0 && tail == buf.size()) {
-            size_t rem = tail - head;
-            memmove(buf.data(), buf.data() + head, rem);
-            head = 0;
-            tail = rem;
-        }
-
-        struct pollfd pfds[2];
-        int nfds = 0;
-        int stdin_idx = -1;
-        int sock_idx = -1;
-        if (!stdin_eof && tail < buf.size()) {
-            stdin_idx = nfds;
-            pfds[nfds++] = {STDIN_FILENO, POLLIN, 0};
-        }
-        sock_idx = nfds;
-        short sev = POLLERR | POLLHUP;
-        if (head < tail) sev |= POLLOUT;
-        pfds[nfds++] = {sock_fd, sev, 0};
-
-        int pr = poll(pfds, nfds, 100);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (sock_idx >= 0 && (pfds[sock_idx].revents & (POLLERR | POLLHUP))) {
-            sock_err = true;
-            break;
-        }
-        if (stdin_idx >= 0 && (pfds[stdin_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-            while (tail < buf.size()) {
-                ssize_t r = read(STDIN_FILENO, buf.data() + tail, buf.size() - tail);
-                if (r > 0) {
-                    tail += static_cast<size_t>(r);
-                } else if (r == 0) {
-                    stdin_eof = true;
-                    break;
-                } else if (errno == EINTR) {
-                    continue;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
-                } else {
-                    stdin_eof = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    close(sock_fd);
-    return sock_err ? 1 : 0;
-}
-
 static void print_usage(const char* argv0) {
     fprintf(stderr,
             "Usage: %s [options] [shm_path]\n"
-            "  --daemon               Run persistent pre-warmed CODA960 VPU daemon\n"
-            "  --standalone           Force standalone stdin decoder (do not relay to daemon)\n"
+            "  --daemon               Run persistent pre-warmed CODA960 VPU daemon (default)\n"
             "  --eager-drm-register   Send CMD_REGISTER_BUFFERS at boot pre-warm (requires Present-gated UI)\n"
-            "  --no-prewarm           Skip boot synthetic 800x480 IDR pre-warm in --daemon mode\n"
+            "  --no-prewarm           Skip boot synthetic 800x480 IDR pre-warm\n"
             "  --stream-sock <path>   Unix stream socket path (default: %s)\n"
             "  --video-sock <path>    DRM video IPC socket path (default: %s)\n"
             "  -h, --help             Show this help\n",
@@ -1919,25 +1817,17 @@ int main(int argc, char** argv) {
     std::string video_sock_path = VIDEO_SOCK_PATH;
     if (const char* env_ss = getenv("MZD_VPU_STREAM_SOCK")) {
         if (env_ss[0] != '\0') stream_sock_path = env_ss;
-    } else if (const char* env_ss = getenv("GL_VPU_STREAM_SOCK")) {
-        if (env_ss[0] != '\0') stream_sock_path = env_ss;
     }
     if (const char* env_vs = getenv("MZD_VPU_VIDEO_SOCK")) {
         if (env_vs[0] != '\0') video_sock_path = env_vs;
-    } else if (const char* env_vs = getenv("GL_VPU_VIDEO_SOCK")) {
-        if (env_vs[0] != '\0') video_sock_path = env_vs;
     }
 
-    bool daemon_mode = false;
-    bool standalone_mode = false;
     bool eager_drm_register = false;
     bool do_prewarm = true;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--daemon") == 0) {
-            daemon_mode = true;
-        } else if (strcmp(argv[i], "--standalone") == 0) {
-            standalone_mode = true;
+            // Daemon mode is unconditional; accept --daemon as a harmless no-op.
         } else if (strcmp(argv[i], "--eager-drm-register") == 0) {
             eager_drm_register = true;
         } else if (strcmp(argv[i], "--no-prewarm") == 0) {
@@ -1968,21 +1858,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Fast path: if invoked in legacy stdin-pipe mode and a pre-warmed `--daemon` is already
-    // listening on `/run/greenlight/vpu-stream.sock`, attach immediately as a <1 ms relay!
-    if (!daemon_mode && !standalone_mode) {
-        int relay_fd = try_connect_stream_daemon(stream_sock_path);
-        if (relay_fd >= 0) {
-            return run_stream_relay(relay_fd, stream_sock_path);
-        }
-    }
-
-    if (!daemon_mode) {
-        // Expand stdin pipe to 1 MiB and switch to non-blocking for zero-lag async event loop!
-        fcntl(STDIN_FILENO, F_SETPIPE_SZ, 1024 * 1024);
-        int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
-        if (fl >= 0) fcntl(STDIN_FILENO, F_SETFL, fl | O_NONBLOCK);
-    }
     setpriority(PRIO_PROCESS, 0, -15);
 
     if (!ensure_parent_dir_no_symlink(shm_path, 0750)) {
@@ -2014,7 +1889,7 @@ int main(int argc, char** argv) {
     FlightVpuEmitter flight_rec;
     H264RingWriter h264_ring;
     h264_ring.open_ring();
-    bool use_vpu = (getenv("MZD_DISABLE_VPU") == nullptr && getenv("GL_DISABLE_VPU") == nullptr);
+    bool use_vpu = (getenv("MZD_DISABLE_VPU") == nullptr);
     Coda960AsyncDecoder vpu;
     vpu.flight_rec = &flight_rec;
     vpu.h264_ring = &h264_ring;
@@ -2022,7 +1897,7 @@ int main(int argc, char** argv) {
         use_vpu = vpu.init();
     }
 
-#ifdef GL_ENABLE_OPENH264
+#ifdef MZD_ENABLE_OPENH264
     ISVCDecoder* sw_dec = nullptr;
     auto init_sw = [&]() -> bool {
         if (sw_dec) return true;
@@ -2045,50 +1920,39 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    int listen_fd = -1;
-    int stream_fd = daemon_mode ? -1 : STDIN_FILENO;
-    if (daemon_mode) {
-        if (use_vpu && do_prewarm) {
-            if (!vpu.prewarm(ipc, eager_drm_register, 250)) {
-                vpu_log("CODA960_VPU_PREWARM_WARN: falling back to lazy init\n");
-                vpu.close_dev();
-                use_vpu = vpu.init();
-                if (!use_vpu && !init_sw()) {
-                    vpu_log("Failed to recover VPU or init OpenH264 after pre-warm failure\n");
-                    ipc.close_listener();
-                    munmap(mem, TOTAL_BYTES);
-                    close(fd);
-                    return 2;
-                }
+    if (use_vpu && do_prewarm) {
+        if (!vpu.prewarm(ipc, eager_drm_register, 250)) {
+            vpu_log("CODA960_VPU_PREWARM_WARN: falling back to lazy init\n");
+            vpu.close_dev();
+            use_vpu = vpu.init();
+            if (!use_vpu && !init_sw()) {
+                vpu_log("Failed to recover VPU or init OpenH264 after pre-warm failure\n");
+                ipc.close_listener();
+                munmap(mem, TOTAL_BYTES);
+                close(fd);
+                return 2;
             }
         }
-        listen_fd = bind_stream_listener(stream_sock_path);
-        if (listen_fd < 0) {
-            ipc.close_listener();
-#ifdef GL_ENABLE_OPENH264
-            if (sw_dec) {
-                sw_dec->Uninitialize();
-                WelsDestroyDecoder(sw_dec);
-            }
-#endif
-            munmap(mem, TOTAL_BYTES);
-            close(fd);
-            return 3;
-        }
-        vpu_log("GREENLIGHT_VPU_DAEMON_READY: sock=%s shm=%s ipc=%s dst=%dx%d backend=%s prewarmed=%d\n",
-                stream_sock_path.c_str(), shm_path.c_str(), video_sock_path.c_str(), DST_W, DST_H,
-                use_vpu ? "CODA960_ASYNC_DMABUF" : "OpenH264_SW", vpu.prewarmed ? 1 : 0);
-    } else {
-        uint64_t t_attach = now_us();
-        fprintf(stderr, "BOOT_STAGE stage=vpu_client_attach ts_us=%llu mode=standalone\n",
-                static_cast<unsigned long long>(t_attach));
-        flight_rec.emit_boot_stage("vpu_client_attach", t_attach, -1.0, "standalone");
-        vpu_log("GREENLIGHT_VPU_READY: shm=%s ipc=%s dst=%dx%d backend=%s\n",
-                shm_path.c_str(), video_sock_path.c_str(), DST_W, DST_H,
-                use_vpu ? "CODA960_ASYNC_DMABUF" : "OpenH264_SW");
     }
+    int listen_fd = bind_stream_listener(stream_sock_path);
+    if (listen_fd < 0) {
+        ipc.close_listener();
+#ifdef MZD_ENABLE_OPENH264
+        if (sw_dec) {
+            sw_dec->Uninitialize();
+            WelsDestroyDecoder(sw_dec);
+        }
+#endif
+        munmap(mem, TOTAL_BYTES);
+        close(fd);
+        return 3;
+    }
+    vpu_log("MZD_VPU_DAEMON_READY: sock=%s shm=%s ipc=%s dst=%dx%d backend=%s prewarmed=%d\n",
+            stream_sock_path.c_str(), shm_path.c_str(), video_sock_path.c_str(), DST_W, DST_H,
+            use_vpu ? "CODA960_ASYNC_DMABUF" : "OpenH264_SW", vpu.prewarmed ? 1 : 0);
 
-    StdinFrameReader reader;
+    int stream_fd = -1;
+    StreamFrameReader reader;
     uint32_t seq = 0;
     uint32_t fps_frames = 0;
     uint32_t fps_x10 = 600;
@@ -2109,16 +1973,12 @@ int main(int argc, char** argv) {
         }
         hdr[1] = 0;
         __sync_synchronize();
-        vpu_log("GREENLIGHT_VPU_CLIENT_DISCONNECTED\n");
+        vpu_log("MZD_VPU_CLIENT_DISCONNECTED\n");
     };
 
     while (!g_stop_requested) {
-        if (!daemon_mode && reader.eof && reader.ready.empty()) {
-            break;
-        }
-
         // 1. Reclaim any display-released DMABUFs, V4L2 source-change events, and completed frames
-        bool allow_present = !daemon_mode || (stream_fd >= 0);
+        bool allow_present = (stream_fd >= 0);
         if (use_vpu) {
             vpu.poll_events();
             vpu.reclaim_released_buffers(ipc);
@@ -2139,7 +1999,7 @@ int main(int argc, char** argv) {
                     reader.ready.pop_front();
                     continue;
                 } else if (sr == -1) {
-                    if (daemon_mode && !session_vpu_retried) {
+                    if (!session_vpu_retried) {
                         // One clean CODA960 reset preserving cached SPS/PPS before falling back (P0-1).
                         session_vpu_retried = true;
                         vpu_log("CODA960_VPU_RESET_AND_RETRY\n");
@@ -2158,7 +2018,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 reader.ready.pop_front();
-#ifdef GL_ENABLE_OPENH264
+#ifdef MZD_ENABLE_OPENH264
             } else if (sw_dec) {
                 uint8_t* dst_planes[3] = {nullptr, nullptr, nullptr};
                 SBufferInfo info{};
@@ -2194,9 +2054,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        // In daemon mode, once an active client hits EOF and all buffered frames are fed, cleanly
-        // hide the overlay while keeping CODA960 + DMABUFs warm for the next CarPlay session!
-        if (daemon_mode && stream_fd >= 0 && reader.eof && reader.ready.empty()) {
+        // Once an active client hits EOF and all buffered frames are fed, cleanly hide
+        // the overlay while keeping CODA960 + DMABUFs warm for the next session!
+        if (stream_fd >= 0 && reader.eof && reader.ready.empty()) {
             disconnect_daemon_client();
         }
 
@@ -2205,7 +2065,7 @@ int main(int argc, char** argv) {
         int nfds = 0;
         int listen_idx = -1, stream_idx = -1, vpu_idx = -1, video_listen_idx = -1, ipc_idx = -1;
 
-        if (daemon_mode && listen_fd >= 0) {
+        if (listen_fd >= 0) {
             listen_idx = nfds;
             pfds[nfds++] = {listen_fd, POLLIN, 0};
         }
@@ -2229,7 +2089,7 @@ int main(int argc, char** argv) {
         }
 
         if (nfds == 0) break;
-        int timeout_ms = (daemon_mode && stream_fd < 0) ? 250 : 50;
+        int timeout_ms = (stream_fd < 0) ? 250 : 50;
         int pr = poll(pfds, nfds, timeout_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
@@ -2242,7 +2102,7 @@ int main(int argc, char** argv) {
                     disconnect_daemon_client();
                 }
                 // Recover hardware CODA960 on a fresh session if a prior session fell back to SW (P0-3).
-                if (!use_vpu && getenv("MZD_DISABLE_VPU") == nullptr && getenv("GL_DISABLE_VPU") == nullptr) {
+                if (!use_vpu && getenv("MZD_DISABLE_VPU") == nullptr) {
                     if (vpu.init()) {
                         use_vpu = true;
                         vpu_log("CODA960_VPU_RECOVERED_FOR_NEW_SESSION\n");
@@ -2256,7 +2116,7 @@ int main(int argc, char** argv) {
                 vpu.session_min_seq = vpu.in_seq + 1;
                 session_vpu_retried = false;
                 uint64_t t_attach = now_us();
-                vpu_log("GREENLIGHT_VPU_CLIENT_CONNECTED: prewarmed=%d fd=%d\n",
+                vpu_log("MZD_VPU_CLIENT_CONNECTED: prewarmed=%d fd=%d\n",
                         vpu.prewarmed ? 1 : 0, cfd);
                 fprintf(stderr,
                         "BOOT_STAGE stage=vpu_client_attach ts_us=%llu mode=daemon prewarmed=%d\n",
@@ -2291,19 +2151,17 @@ int main(int argc, char** argv) {
             }
             vpu.drain_output();
             vpu.drain_captures(ipc, pixels, hdr, seq, fps_frames, fps_t0_ms, fps_x10,
-                               !daemon_mode || (stream_fd >= 0));
+                               stream_fd >= 0);
         }
     }
 
-    if (daemon_mode) {
-        if (stream_fd >= 0) close(stream_fd);
-        if (listen_fd >= 0) close(listen_fd);
-        safe_unlink_socket(stream_sock_path);
-    }
+    if (stream_fd >= 0) close(stream_fd);
+    if (listen_fd >= 0) close(listen_fd);
+    safe_unlink_socket(stream_sock_path);
     ipc.close_listener();
     hdr[1] = 0;
     __sync_synchronize();
-#ifdef GL_ENABLE_OPENH264
+#ifdef MZD_ENABLE_OPENH264
     if (sw_dec) {
         sw_dec->Uninitialize();
         WelsDestroyDecoder(sw_dec);

@@ -358,26 +358,15 @@ pub fn validate_overlay_target_path(cpio_path: &str) -> Result<(), PackError> {
             | "usr/bin/mzd-persist"
             | "usr/bin/mzdctl"
             | "usr/bin/mzd-check"
-            | "usr/bin/greenlight-vpu"
-            | "usr/bin/greenlight-h264-shm"
-            | "usr/bin/greenlight-v4l2-cam"
-            | "usr/bin/greenlight-persist"
             | "usr/bin/arecord"
             | "usr/sbin/bluetoothd"
             | "etc/mzd-sysroot"
-            | "etc/greenlight-sysroot"
-            | "etc/greenlight/init"
-            | "etc/greenlight/atod-calibration.json"
             | "etc/mzd/atod-calibration.json"
             | "etc/mzd/mtd-allowlist.json"
             | "etc/mzd/guest-start.sh"
             | "etc/mzd/guest.toml"
     );
-    if protected_exact
-        || cpio_path == "etc/mzd/init"
-        || cpio_path.starts_with("etc/mzd/init/")
-        || cpio_path.starts_with("etc/greenlight/init/")
-    {
+    if protected_exact || cpio_path == "etc/mzd/init" || cpio_path.starts_with("etc/mzd/init/") {
         return Err(PackError::Safety(format!(
             "overlay/layer may not overwrite protected Layer-1 core path `{cpio_path}`"
         )));

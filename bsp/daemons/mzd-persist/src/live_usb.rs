@@ -15,7 +15,7 @@
 //!      `zImage`, `boot/`, `greenlight-boot`, `cmu-boot.toml`, and user media files are NEVER touched.
 //! 2. **99.99% Unmounted (ACC-OFF `+0.41 s` Power-Cut Safe):**
 //!    - Every read or coalesced write burst executes under a shared cross-process kernel
-//!      `flock(2)` lock (`/run/greenlight/usb-fat32.lock`) coordinated across `/init`,
+//!      `flock(2)` lock (`/run/mzd-init/usb-fat32.lock`) coordinated across `/init`,
 //!      `greenlight-persist`, `greenlight-daemon`, `settle-boot.sh`, and `drive-diag.sh`.
 //!    - Mounts (`ro` for boot restore; `rw,sync,noatime,nosuid,nodev,noexec,fmask=0177,dmask=0077`)
 //!      at dedicated mountpoint `/mnt/liveusb`, performs atomic `.tmp -> fsync -> rename` updates,
@@ -66,13 +66,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Runtime file written by `/init` with the verified removable FAT32 Live-USB device (e.g. `/dev/sda1`).
-pub const DEFAULT_LIVE_USB_DEV_FILE: &str = "/run/greenlight/live-usb-dev";
+pub const DEFAULT_LIVE_USB_DEV_FILE: &str = "/run/mzd-init/live-usb-dev";
 
 /// Dedicated transient mountpoint for on-demand FAT32 Live-USB persistence bursts.
 pub const DEFAULT_LIVE_USB_MOUNT: &str = "/mnt/liveusb";
 
 /// Shared cross-process `flock(2)` file serializing ALL mounts/unmounts of the FAT32 Live-USB.
-pub const DEFAULT_USB_FAT32_LOCK_FILE: &str = "/run/greenlight/usb-fat32.lock";
+pub const DEFAULT_USB_FAT32_LOCK_FILE: &str = "/run/mzd-init/usb-fat32.lock";
 
 /// Secondary Live-USB boot marker required alongside `cmu-boot.toml` (fail-closed against user media).
 pub const LIVE_USB_BOOT_BIN_MARKER: &str = "greenlight-boot";
@@ -186,7 +186,7 @@ impl From<VaultError> for LiveUsbError {
 
 // ── Shared Cross-Process Kernel `flock(2)` Lock ──────────────────────────────
 
-/// Exclusive cross-process kernel `flock(2)` guard on `/run/greenlight/usb-fat32.lock`.
+/// Exclusive cross-process kernel `flock(2)` guard on `/run/mzd-init/usb-fat32.lock`.
 ///
 /// Released automatically by the kernel on `Drop` or process crash (`SIGKILL`).
 pub struct UsbFat32Lock {
@@ -320,7 +320,7 @@ pub fn validate_live_usb_device_path(dev_path: &Path) -> Result<String, LiveUsbE
 }
 
 /// Safely read and validate the removable FAT32 Live-USB device path published by `/init`
-/// in `/run/greenlight/live-usb-dev` (rejects symlinks, FIFOs, oversized files, and internal flash).
+/// in `/run/mzd-init/live-usb-dev` (rejects symlinks, FIFOs, oversized files, and internal flash).
 pub fn read_live_usb_device_file(dev_file: &Path) -> Result<Option<PathBuf>, LiveUsbError> {
     let Some(raw) = read_regular_bounded(dev_file, 128)? else {
         return Ok(None);

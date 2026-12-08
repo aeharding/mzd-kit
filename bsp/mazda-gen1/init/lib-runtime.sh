@@ -1,28 +1,27 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Greenlight OS — Offline Runtime POSIX Shell Library (Issue #26)
+# mzd-kit — Offline Runtime POSIX Shell Library
 #
 # Strict POSIX sh (BusyBox ash / dash / macOS sh compatible) helpers for:
-# - Fail-closed kernel cmdline parsing (production defaults: ZERO bench HTTP, ZERO telnetd, ZERO mock GPS)
+# - Fail-closed kernel cmdline parsing (production defaults: ZERO bench HTTP, ZERO telnetd)
 # - Sector-aligned FAT32/ext4 volume discovery (1-partition FAT32 Live USB + external USB media; zero blkid/udev)
 # - Validated POSIX TZ resolution (never hardcoded to CST6CDT)
 # - Validated last-paired iPhone Bluetooth MAC extraction for Warm Fast-Connect
 
-GL_BENCH=0
-GL_TELNET=0
-GL_BENCH_GPS=0
-GL_VERBOSE=0
-GL_TZ_CMDLINE=""
-GL_BENCH_IP=""
-GL_BENCH_GW=""
-GL_WIFI_CHANNEL="6"
-GL_WIFI_AUTO_CHANNEL=0
-GL_CAM_VDIC=1
+MZD_BENCH=0
+MZD_TELNET=0
+MZD_VERBOSE=0
+MZD_TZ_CMDLINE=""
+MZD_BENCH_IP=""
+MZD_BENCH_GW=""
+MZD_WIFI_CHANNEL="6"
+MZD_WIFI_AUTO_CHANNEL=0
+MZD_CAM_VDIC=1
 
-GL_BOOT_DEV=""
-GL_BOOT_DISK=""
-GL_USB_MEDIA_DEV=""
-GL_USB_MEDIA_FSTYPE=""
+MZD_BOOT_DEV=""
+MZD_BOOT_DISK=""
+MZD_USB_MEDIA_DEV=""
+MZD_USB_MEDIA_FSTYPE=""
 
 # Emit CLOCK_MONOTONIC microsecond milestone aligned with greenlight-boot-prof (#3).
 boot_stage() {
@@ -115,65 +114,61 @@ validate_wifi_psk() {
 # Usage: parse_cmdline [/proc/cmdline]
 parse_cmdline() {
     cmdline_file="${1:-/proc/cmdline}"
-    GL_BENCH=0
-    GL_TELNET=0
-    GL_BENCH_GPS=0
-    GL_VERBOSE=0
-    GL_TZ_CMDLINE=""
-    GL_BENCH_IP=""
-    GL_BENCH_GW=""
-    GL_WIFI_CHANNEL="6"
-    GL_WIFI_AUTO_CHANNEL=0
-    GL_CAM_VDIC=1
+    MZD_BENCH=0
+    MZD_TELNET=0
+    MZD_VERBOSE=0
+    MZD_TZ_CMDLINE=""
+    MZD_BENCH_IP=""
+    MZD_BENCH_GW=""
+    MZD_WIFI_CHANNEL="6"
+    MZD_WIFI_AUTO_CHANNEL=0
+    MZD_CAM_VDIC=1
 
     [ -r "$cmdline_file" ] || return 0
     raw_cmd=$(cat "$cmdline_file" 2>/dev/null || true)
 
     for tok in $raw_cmd; do
         case "$tok" in
-            greenlight.bench=1)
-                GL_BENCH=1
+            mzd.bench=1|greenlight.bench=1)
+                MZD_BENCH=1
                 ;;
-            greenlight.telnet=1)
-                GL_TELNET=1
+            mzd.telnet=1|greenlight.telnet=1)
+                MZD_TELNET=1
                 ;;
-            greenlight.bench_gps=1)
-                GL_BENCH_GPS=1
+            mzd.verbose=1|greenlight.verbose=1)
+                MZD_VERBOSE=1
                 ;;
-            greenlight.verbose=1)
-                GL_VERBOSE=1
+            mzd.wifi_auto_channel=1|greenlight.wifi_auto_channel=1|MZD_WIFI_AUTO_CHANNEL=1)
+                MZD_WIFI_AUTO_CHANNEL=1
                 ;;
-            greenlight.wifi_auto_channel=1|GL_WIFI_AUTO_CHANNEL=1)
-                GL_WIFI_AUTO_CHANNEL=1
-                ;;
-            greenlight.wifi_channel=*|GL_WIFI_CHANNEL=*)
+            mzd.wifi_channel=*|greenlight.wifi_channel=*|MZD_WIFI_CHANNEL=*)
                 val="${tok#*=}"
                 case "$val" in
-                    1|6|11) GL_WIFI_CHANNEL="$val" ;;
+                    1|6|11) MZD_WIFI_CHANNEL="$val" ;;
                 esac
                 ;;
-            greenlight.cam_vdic=0|GL_CAM_VDIC=0)
-                GL_CAM_VDIC=0
+            mzd.cam_vdic=0|greenlight.cam_vdic=0|MZD_CAM_VDIC=0)
+                MZD_CAM_VDIC=0
                 ;;
-            greenlight.cam_vdic=1|GL_CAM_VDIC=1)
-                GL_CAM_VDIC=1
+            mzd.cam_vdic=1|greenlight.cam_vdic=1|MZD_CAM_VDIC=1)
+                MZD_CAM_VDIC=1
                 ;;
-            greenlight.tz=*)
-                val="${tok#greenlight.tz=}"
+            mzd.tz=*|greenlight.tz=*)
+                val="${tok#*=}"
                 if validate_posix_tz "$val"; then
-                    GL_TZ_CMDLINE="$val"
+                    MZD_TZ_CMDLINE="$val"
                 fi
                 ;;
-            greenlight.bench_ip=*)
-                val="${tok#greenlight.bench_ip=}"
+            mzd.bench_ip=*|greenlight.bench_ip=*)
+                val="${tok#*=}"
                 if validate_ipv4_cidr "$val"; then
-                    GL_BENCH_IP="$val"
+                    MZD_BENCH_IP="$val"
                 fi
                 ;;
-            greenlight.bench_gw=*)
-                val="${tok#greenlight.bench_gw=}"
+            mzd.bench_gw=*|greenlight.bench_gw=*)
+                val="${tok#*=}"
                 if validate_ipv4 "$val"; then
-                    GL_BENCH_GW="$val"
+                    MZD_BENCH_GW="$val"
                 fi
                 ;;
         esac
@@ -206,11 +201,11 @@ resolve_timezone() {
     printf 'UTC0\n'
 }
 
-# Read per-car CSPRNG WPA2 PSK from /run/greenlight/wifi-psk or optional data_dir (#27), falling back
+# Read per-car CSPRNG WPA2 PSK from /run/mzd-init/wifi-psk or optional data_dir, falling back
 # to a fresh BusyBox-universal CSPRNG passphrase (NEVER a hardcoded static passphrase!).
 read_wifi_psk() {
     data_dir="$1"
-    for cand in "/run/greenlight/wifi-psk" "/run/greenlight/wifi.psk" "$data_dir/greenlight-data/wifi_psk"; do
+    for cand in "/run/mzd-init/wifi-psk" "/run/mzd-init/wifi.psk" "$data_dir/greenlight-data/wifi_psk"; do
         if [ -f "$cand" ] && [ ! -L "$cand" ] && [ -r "$cand" ]; then
             val=$(head -n 1 "$cand" 2>/dev/null | tr -d '\r\n')
             if validate_wifi_psk "$val"; then
@@ -229,11 +224,11 @@ read_wifi_psk() {
 }
 
 # Atomically acquire a directory-based lock with PID tracking & stale-lock recovery.
-# Used to serialize all brief RW mounts of GL_BOOT_DEV (settle-boot.sh <-> drive-diag.sh)
+# Used to serialize all brief RW mounts of MZD_BOOT_DEV (settle-boot.sh <-> drive-diag.sh)
 # and concurrent PSK initialization across init subshells.
 # Usage: acquire_cmuboot_rw_lock <lock_dir> [max_wait_ds]
 acquire_cmuboot_rw_lock() {
-    lk_dir="${1:-${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}}"
+    lk_dir="${1:-${MZD_CMUBOOT_LOCK_DIR:-/run/mzd-init/cmuboot-rw.lock}}"
     lk_wait="${2:-50}"
     case "$lk_wait" in
         ''|*[!0-9]*) lk_wait=50 ;;
@@ -324,7 +319,7 @@ acquire_cmuboot_rw_lock() {
 
 # Release an acquired cmuboot RW lock directory (only if owned by current PID or pid missing).
 release_cmuboot_rw_lock() {
-    lk_dir="${1:-${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}}"
+    lk_dir="${1:-${MZD_CMUBOOT_LOCK_DIR:-/run/mzd-init/cmuboot-rw.lock}}"
     [ -d "$lk_dir" ] || return 0
     if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
         lk_pid=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
@@ -342,36 +337,19 @@ release_cmuboot_rw_lock() {
     return 0
 }
 
-# Locate executable non-symlink `mzd-persist` (or legacy `greenlight-persist`) binary (RAM-resident in initramfs).
+# Locate executable non-symlink `mzd-persist` binary (RAM-resident in initramfs).
 resolve_persist_bin() {
     if [ -n "${MZD_PERSIST_BIN:-}" ] && [ -f "$MZD_PERSIST_BIN" ] && [ -x "$MZD_PERSIST_BIN" ] && [ ! -L "$MZD_PERSIST_BIN" ]; then
         printf '%s\n' "$MZD_PERSIST_BIN"
         return 0
     fi
-    if [ -n "${GL_PERSIST_BIN:-}" ] && [ -f "$GL_PERSIST_BIN" ] && [ -x "$GL_PERSIST_BIN" ] && [ ! -L "$GL_PERSIST_BIN" ]; then
-        printf '%s\n' "$GL_PERSIST_BIN"
-        return 0
-    fi
-    for pbin in /bin/mzd-persist /usr/bin/mzd-persist /bin/greenlight-persist /usr/bin/greenlight-persist; do
+    for pbin in /bin/mzd-persist /usr/bin/mzd-persist; do
         if [ -f "$pbin" ] && [ -x "$pbin" ] && [ ! -L "$pbin" ]; then
             printf '%s\n' "$pbin"
             return 0
         fi
     done
     return 1
-}
-
-# Detect whether the initramfs carries the mzd-kit `mzdd` HAL daemon ("mzdd") or runs monolithic
-# legacy `greenlightd` mode ("greenlight"). Pure stat check (0 forks, 0 ms overhead).
-# Usage: mzd_runtime_mode [root_prefix]
-mzd_runtime_mode() {
-    mrm_root="${1:-}"
-    if [ -f "${mrm_root}/bin/mzdd" ] && [ -x "${mrm_root}/bin/mzdd" ] && [ ! -L "${mrm_root}/bin/mzdd" ]; then
-        printf 'mzdd\n'
-        return 0
-    fi
-    printf 'greenlight\n'
-    return 0
 }
 
 # Dynamically discover the authoritative `imx-drm` KMS device node via sysfs (never hardcodes
@@ -398,17 +376,16 @@ discover_imx_drm_node() {
 }
 
 # Execute a command while holding the shared cross-process FAT32 USB kernel `flock(2)` lock
-# (`/run/greenlight/usb-fat32.lock`), serializing `/init`, `greenlight-persist`, `greenlightd`,
-# `settle-boot.sh`, and `drive-diag.sh` so NO two processes ever mount/unmount the FAT32 USB concurrently!
+# (`/run/mzd-init/usb-fat32.lock`), serializing `/init`, `mzd-persist`, `settle-boot.sh`, and
+# `drive-diag.sh` so NO two processes ever mount/unmount the FAT32 USB concurrently!
 # Priority:
-#   1. `greenlight-persist usb-lock --lock-file <lock_file> --timeout-ms <ms> -- <cmd...>`
-#      (always RAM-resident in CMU initramfs; exact same Rust `libc::flock` as `greenlightd`,
-#      bounded timeout, returns 75 on lock busy — avoids BusyBox `flock` lacking `-w`!)
+#   1. `mzd-persist usb-lock --lock-file <lock_file> --timeout-ms <ms> -- <cmd...>`
+#      (always RAM-resident in CMU initramfs; bounded timeout, returns 75 on lock busy)
 #   2. util-linux `flock -w <timeout_s> [-E 75] <lock_file> <cmd...>` (when `-w` is supported)
 #   3. Atomic directory lock fallback (unprivileged macOS host unit tests only; returns 75 on busy)
 # Usage: run_with_usb_fat32_lock <lock_file> <timeout_s> <cmd> [args...]
 run_with_usb_fat32_lock() {
-    ul_file="${1:-${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}}"
+    ul_file="${1:-${MZD_USB_FAT32_LOCK:-/run/mzd-init/usb-fat32.lock}}"
     ul_timeout_s="${2:-10}"
     shift 2
     [ "$#" -gt 0 ] || return 2
@@ -451,28 +428,27 @@ run_with_usb_fat32_lock() {
     return "$ul_rc"
 }
 
-# Boot-time on-demand FAT32 Live-USB persistence bootstrap (1-partition FAT32 Live USB, no GL_DATA ext4):
-#   1. Acquires shared `/run/greenlight/usb-fat32.lock` inside `greenlight-persist` and mounts
+# Boot-time on-demand FAT32 Live-USB persistence bootstrap (1-partition FAT32 Live USB):
+#   1. Acquires shared `/run/mzd-init/usb-fat32.lock` inside `mzd-persist` and mounts
 #      `boot_dev` strictly RO (<20 ms) to verify removable USB + `cmu-boot.toml` + `greenlight-boot`
-#      and restore `greenlight-data/` (`wifi_psk`, `timezone`, `last_paired_iphone_mac`,
+#      and restore on-disk `greenlight-data/` (`wifi_psk`, `timezone`, `last_paired_iphone_mac`,
 #      `vaults/bluez.vault`, `vaults/carplay-homekit.vault`) when Stage-1 RAM vault did not already
 #      complete restore (`vault_complete == 0`).
 #   2. On first boot ever (when `<run_dir>/wifi-psk` is still absent), performs ONE brief `rw,sync`
-#      burst via `greenlight-persist wifi-psk --live-usb` to pin CSPRNG WPA2-PSK + `greenlight-vault.bin`
+#      burst via `mzd-persist wifi-psk --live-usb` to pin CSPRNG WPA2-PSK + `greenlight-vault.bin`
 #      across restarts and immediately unmounts!
 #   3. ONLY after verification & first-boot PSK pinning succeed, atomically publishes `boot_dev` to
-#      `<run_dir>/live-usb-dev` so `greenlightd` switches to `"Live USB · Persistent"` on-demand
-#      burst mode without triggering a redundant Boot #1 RW burst!
+#      `<run_dir>/live-usb-dev`.
 # Usage: init_live_usb_persistence <boot_dev_or_dir> [run_dir] [bluez_dir] [carplay_dir] [mnt_dir] [lock_file] [vault_complete]
 init_live_usb_persistence() {
     lu_target="$1"
-    lu_run="${2:-/run/greenlight}"
+    lu_run="${2:-/run/mzd-init}"
     lu_bluez="${3:-/var/lib/bluetooth}"
     lu_carplay="${4:-/var/lib/greenlight/carplay}"
     lu_mnt="${5:-/mnt/liveusb}"
-    lu_lock="${6:-${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}}"
+    lu_lock="${6:-${MZD_USB_FAT32_LOCK:-/run/mzd-init/usb-fat32.lock}}"
     lu_vault_complete="${7:-0}"
-    lu_log="${GL_PERSIST_INIT_LOG:-/tmp/persist-init.log}"
+    lu_log="${MZD_PERSIST_INIT_LOG:-/tmp/persist-init.log}"
 
     [ -n "$lu_target" ] || return 1
     lu_pbin=$(resolve_persist_bin 2>/dev/null || true)
@@ -509,7 +485,7 @@ init_live_usb_persistence() {
     fi
 
     # Step 2: First boot ever (no persisted Wi-Fi PSK yet) -> ONE brief rw,sync burst to pin
-    # CSPRNG PSK + GLV1 BEFORE publishing live-usb-dev so greenlightd skips a redundant RW burst!
+    # CSPRNG PSK + GLV1 BEFORE publishing live-usb-dev!
     if [ ! -s "$lu_run/wifi-psk" ] || [ -L "$lu_run/wifi-psk" ]; then
         "$lu_pbin" wifi-psk "$lu_flag" "$lu_target" \
             --live-usb-mount "$lu_mnt" \
@@ -517,7 +493,7 @@ init_live_usb_persistence() {
             --out "$lu_run/wifi-psk" >>"$lu_log" 2>&1 || true
     fi
 
-    # Step 3: Publish verified removable Live-USB device atomically for greenlightd ProbeLateMount!
+    # Step 3: Publish verified removable Live-USB device atomically for on-demand persistence!
     lu_dev_file="$lu_run/live-usb-dev"
     lu_dev_tmp="${lu_dev_file}.tmp.$$"
     rm -f "$lu_dev_tmp" 2>/dev/null || true
@@ -525,18 +501,18 @@ init_live_usb_persistence() {
         mv -f "$lu_dev_tmp" "$lu_dev_file" 2>/dev/null || rm -f "$lu_dev_tmp" 2>/dev/null || true
     fi
 
-    echo "GL_LIVE_USB_PERSIST_OK: target=$lu_target vault_complete=$lu_vault_complete"
+    echo "MZD_LIVE_USB_PERSIST_OK: target=$lu_target vault_complete=$lu_vault_complete"
     return 0
 }
 
-# Race-free single-writer WPA2-PSK initializer (P0-C fix):
-# Serializes concurrent hostapd / carplay-rx / persist callers via atomic lock + .tmp -> mv,
+# Race-free single-writer WPA2-PSK initializer:
+# Serializes concurrent hostapd / sidecar / persist callers via atomic lock + .tmp -> mv,
 # guaranteeing every consumer observes the exact same per-boot/per-car CSPRNG PSK!
 # Usage: ensure_atomic_wifi_psk [psk_file] [data_dir] [lock_dir]
 ensure_atomic_wifi_psk() {
-    ep_file="${1:-/run/greenlight/wifi-psk}"
+    ep_file="${1:-/run/mzd-init/wifi-psk}"
     ep_data="${2:-}"
-    ep_lock="${3:-/run/greenlight/wifi-psk.lock}"
+    ep_lock="${3:-/run/mzd-init/wifi-psk.lock}"
 
     if [ -f "$ep_file" ] && [ ! -L "$ep_file" ] && [ -r "$ep_file" ]; then
         ep_cur=$(head -n 1 "$ep_file" 2>/dev/null | tr -d '\r\n')
@@ -581,18 +557,18 @@ ensure_atomic_wifi_psk() {
 
 # Discover the most recently paired iPhone Bluetooth MAC for Warm Fast-Connect (#3 / #41).
 # Sources (highest priority first):
-#   1. ${GL_RUN_DIR:-/run/greenlight}/last-bt-mac (pre-staged RAM vault from greenlight-boot)
-#   2. ${GL_CARPLAY_STATE_DIR:-/var/lib/greenlight/carplay}/bt-last.txt (carplay-rx BT cache)
+#   1. ${MZD_INIT_RUN_DIR:-/run/mzd-init}/last-bt-mac (pre-staged RAM vault from greenlight-boot)
+#   2. ${CPRX_STATE_DIR:-/var/lib/mzd/cprxd}/bt-last.txt & /var/lib/greenlight/carplay/bt-last.txt
 #   3. <data_dir>/greenlight-data/last_paired_iphone_mac (plain single MAC)
 #   4. <data_dir>/greenlight-data/carplay_pairings.glp (highest last_seen_epoch_s with bt_mac)
 #   5. <bluez_dir>/*/*/info (restored BlueZ bonded device with [LinkKey] or Paired=true)
 find_last_paired_bt_mac() {
     data_dir="$1"
     bluez_dir="${2:-/var/lib/bluetooth}"
-    run_dir="${GL_RUN_DIR:-/run/greenlight}"
-    carplay_dir="${GL_CARPLAY_STATE_DIR:-/var/lib/greenlight/carplay}"
+    run_dir="${MZD_INIT_RUN_DIR:-/run/mzd-init}"
+    carplay_dir="${CPRX_STATE_DIR:-/var/lib/mzd/cprxd}"
 
-    for mac_file in "$run_dir/last-bt-mac" "$carplay_dir/bt-last.txt"; do
+    for mac_file in "$run_dir/last-bt-mac" "$carplay_dir/bt-last.txt" "/var/lib/greenlight/carplay/bt-last.txt"; do
         if [ -f "$mac_file" ] && [ ! -L "$mac_file" ] && [ -r "$mac_file" ]; then
             cand=$(head -n 1 "$mac_file" 2>/dev/null | tr -d '\r\n ')
             if validate_bt_mac "$cand"; then
@@ -614,7 +590,7 @@ find_last_paired_bt_mac() {
     if [ -n "$data_dir" ]; then
         for glp_file in "$data_dir/greenlight-data/carplay_pairings.glp" "$data_dir/greenlight-data/carplay_pairings.glp.bak"; do
             [ -f "$glp_file" ] && [ ! -L "$glp_file" ] && [ -r "$glp_file" ] || continue
-            # Strip binary GLP1 header bytes AND newlines (greenlight-persist writes pretty-printed
+            # Strip binary GLP1 header bytes AND newlines (mzd-persist writes pretty-printed
             # multi-line JSON via serde_json::to_vec_pretty) so bt_mac and last_seen_epoch_s stay
             # inside the same '{' object chunk.
             cand=$( (LC_ALL=C tr -cd '\040-\176' < "$glp_file" 2>/dev/null; printf '\n') | awk '
@@ -762,8 +738,8 @@ find_expected_bt_adapter_mac() {
 sync_bt_public_addr() {
     s_bluez_dir="${1:-/var/lib/bluetooth}"
     s_wlan_addr="${2:-/sys/class/net/wlan0/address}"
-    s_boot_bin="${GL_BOOT_BIN:-/bin/greenlight-boot}"
-    s_no_sleep="${GL_BT_TEST_NO_SLEEP:-0}"
+    s_boot_bin="${MZD_BOOT_BIN:-/bin/greenlight-boot}"
+    s_no_sleep="${MZD_BT_TEST_NO_SLEEP:-0}"
 
     [ -x "$s_boot_bin" ] || return 0
 
@@ -857,13 +833,13 @@ read_fat_label() {
 
 # Strictly read-only probe checking whether a FAT16/FAT32 removable partition holds a
 # valid Greenlight Live-CD / CMUBOOT root (regular non-symlink cmu-boot.toml AND greenlight-boot).
-# Overridable via GL_CMUBOOT_PROBE_CMD in offline unit tests (never mounts when non-block mock).
+# Overridable via MZD_CMUBOOT_PROBE_CMD in offline unit tests (never mounts when non-block mock).
 probe_fat_has_cmuboot() {
     pf_dev="$1"
     pf_mnt="${2:-/tmp/cmuboot-probe}"
 
-    if [ -n "${GL_CMUBOOT_PROBE_CMD:-}" ]; then
-        "$GL_CMUBOOT_PROBE_CMD" "$pf_dev"
+    if [ -n "${MZD_CMUBOOT_PROBE_CMD:-}" ]; then
+        "$MZD_CMUBOOT_PROBE_CMD" "$pf_dev"
         return $?
     fi
 
@@ -883,24 +859,24 @@ probe_fat_has_cmuboot() {
 
 # Discover the 1-partition FAT32 Greenlight Live USB (`CMUBOOT` label or unlabeled FAT16/FAT32
 # containing regular non-symlink `cmu-boot.toml` + `greenlight-boot`) AND any separate removable
-# USB media partition (strictly excluding GL_BOOT_DISK so Live USB never collides with /mnt/usb,
+# USB media partition (strictly excluding MZD_BOOT_DISK so Live USB never collides with /mnt/usb,
 # and strictly scanning USB /dev/sd* so internal eMMC /dev/mmcblk* is NEVER touched).
 # Usage: discover_storage_partitions [/dev] [probe_seen_file]
 discover_storage_partitions() {
     dev_dir="${1:-/dev}"
     probe_seen="${2:-}"
-    GL_BOOT_DEV=""
-    GL_BOOT_DISK=""
-    GL_USB_MEDIA_DEV=""
-    GL_USB_MEDIA_FSTYPE=""
+    MZD_BOOT_DEV=""
+    MZD_BOOT_DISK=""
+    MZD_USB_MEDIA_DEV=""
+    MZD_USB_MEDIA_FSTYPE=""
 
     # Pass 1a: Lock onto a labeled FAT32 CMUBOOT Live USB partition first.
     for dev in "$dev_dir"/sd[a-z][0-9]*; do
         [ -e "$dev" ] || continue
         disk=$(disk_name_of_part "$dev") || continue
         if lbl=$(read_fat_label "$dev") && [ "$lbl" = "CMUBOOT" ]; then
-            GL_BOOT_DEV="$dev"
-            GL_BOOT_DISK="$disk"
+            MZD_BOOT_DEV="$dev"
+            MZD_BOOT_DISK="$disk"
             break
         fi
     done
@@ -908,7 +884,7 @@ discover_storage_partitions() {
     # Pass 1b (unlabeled Live-USB stick, e.g. "NO NAME"): probe removable /dev/sd* FAT partitions
     # strictly RO once (with optional negative-cache seen file so music sticks are never re-mounted)
     # looking for regular non-symlink cmu-boot.toml + greenlight-boot at root.
-    if [ -z "$GL_BOOT_DEV" ]; then
+    if [ -z "$MZD_BOOT_DEV" ]; then
         for dev in "$dev_dir"/sd[a-z][0-9]* "$dev_dir"/sd[a-z]; do
             [ -e "$dev" ] || continue
             base=$(basename "$dev")
@@ -927,9 +903,9 @@ discover_storage_partitions() {
             if [ -n "$probe_seen" ] && [ -f "$probe_seen" ] && grep -Fxq "$dev" "$probe_seen" 2>/dev/null; then
                 continue
             fi
-            if probe_fat_has_cmuboot "$dev" "${GL_CMUBOOT_PROBE_MNT:-/tmp/cmuboot-probe}"; then
-                GL_BOOT_DEV="$dev"
-                GL_BOOT_DISK="$disk"
+            if probe_fat_has_cmuboot "$dev" "${MZD_CMUBOOT_PROBE_MNT:-/tmp/cmuboot-probe}"; then
+                MZD_BOOT_DEV="$dev"
+                MZD_BOOT_DISK="$disk"
                 break
             elif [ -n "$probe_seen" ]; then
                 printf '%s\n' "$dev" >> "$probe_seen" 2>/dev/null || true
@@ -937,13 +913,13 @@ discover_storage_partitions() {
         done
     fi
 
-    # Pass 2: Pick first non-boot removable USB media partition (NEVER on GL_BOOT_DISK!).
+    # Pass 2: Pick first non-boot removable USB media partition (NEVER on MZD_BOOT_DISK!).
     for dev in "$dev_dir"/sd[a-z][0-9]* "$dev_dir"/sd[a-z]; do
         [ -e "$dev" ] || continue
         disk=$(disk_name_of_part "$dev") || continue
 
-        # Skip the entire Greenlight OS Live USB disk
-        if [ -n "$GL_BOOT_DISK" ] && [ "$disk" = "$GL_BOOT_DISK" ]; then
+        # Skip the entire Live USB disk
+        if [ -n "$MZD_BOOT_DISK" ] && [ "$disk" = "$MZD_BOOT_DISK" ]; then
             continue
         fi
 
@@ -959,13 +935,13 @@ discover_storage_partitions() {
             case "$lbl" in
                 CMUBOOT) continue ;;
             esac
-            GL_USB_MEDIA_DEV="$dev"
-            GL_USB_MEDIA_FSTYPE="vfat"
+            MZD_USB_MEDIA_DEV="$dev"
+            MZD_USB_MEDIA_FSTYPE="vfat"
             break
         fi
         if read_ext4_label "$dev" >/dev/null 2>&1; then
-            GL_USB_MEDIA_DEV="$dev"
-            GL_USB_MEDIA_FSTYPE="ext4"
+            MZD_USB_MEDIA_DEV="$dev"
+            MZD_USB_MEDIA_FSTYPE="ext4"
             break
         fi
     done
@@ -998,7 +974,7 @@ pulse_hw_wdi() {
 
 # Cold Direct-IBC GPIO safety initialization (Issue #46):
 # - DI_ACC_SENSE (gpio-106 = GPIO4_IO10): IBC 1.68.21 leaves GDIR=1, DR=0 (OUTPUT-LOW!).
-#   Export via sysfs and switch to direction=in BEFORE greenlightd starts (NOT DTS gpio-hog,
+#   Export via sysfs and switch to direction=in BEFORE mzdd starts (NOT DTS gpio-hog,
 #   which would claim the line exclusively and return -EBUSY to sysfs/prewake.rs).
 # - MFi 2.0C Reset (gpio-16 = GPIO1_IO16): IBC 1.68.21 leaves GDIR=1, DR=0 (HELD IN RESET!)
 #   for ~700 ms from power-on; release to output-high at T=0 so MFi wakes before CarPlay auth.
@@ -1031,25 +1007,20 @@ init_cold_gpio_safety() {
     pulse_hw_wdi "$g_root" "$g_pulse_us" || true
 }
 
-# Early DO_WDI background safety kicker (Issue #46):
-# Keeps pulsing gpio-84 every ~1.0 s until `mzdd` or `greenlightd` publishes a regular non-symlink
-# healthy marker (/run/mzd/healthy or /run/greenlight/healthy), proving the daemon's own 400 ms
-# WDI + VIP loop is live. Keeps kicking indefinitely during UART2 recovery if startup fails.
-# Usage: run_early_wdi_kicker [gpio_root] [health_file] [interval_us] [max_ticks] [pulse_us] [alt_health_file]
+# Early DO_WDI background safety kicker:
+# Keeps pulsing gpio-84 every ~1.0 s until `mzdd` publishes a regular non-symlink
+# healthy marker (/run/mzd/healthy), proving the daemon's own 400 ms WDI + VIP loop is live.
+# Usage: run_early_wdi_kicker [gpio_root] [health_file] [interval_us] [max_ticks] [pulse_us]
 run_early_wdi_kicker() {
     k_gpio_root="${1:-/sys/class/gpio}"
-    k_health="${2:-/run/greenlight/healthy}"
+    k_health="${2:-/run/mzd/healthy}"
     k_interval_us="${3:-1000000}"
     k_max_ticks="${4:-0}"
     k_pulse_us="${5:-500}"
-    k_alt_health="${6:-}"
     k_tick=0
 
     while true; do
         if [ -f "$k_health" ] && [ ! -L "$k_health" ] && [ -s "$k_health" ]; then
-            return 0
-        fi
-        if [ -n "$k_alt_health" ] && [ -f "$k_alt_health" ] && [ ! -L "$k_alt_health" ] && [ -s "$k_alt_health" ]; then
             return 0
         fi
         pulse_hw_wdi "$k_gpio_root" "$k_pulse_us" || true
@@ -1062,16 +1033,14 @@ run_early_wdi_kicker() {
 }
 
 # Unpack a regular, non-symlink CMUBOOT/greenlight-vault.bin (<= 8192 B) under Direct-IBC
-# where Stage-1 RAM vault handoff (0x37ff2000) did not run (Issue #46).
-# Pads the file into a 0600 8192-byte tmpfs buffer (matching PHYS_VAULT slot geometry), invokes
-# `greenlight-boot vault-unpack --dev <tmp> --phys 0 --scrub`, and removes the temp file.
+# where Stage-1 RAM vault handoff (0x37ff2000) did not run.
 # Usage: unpack_cmuboot_vault_file <vault_file> [run_dir] [bluez_dir] [carplay_dir]
 unpack_cmuboot_vault_file() {
     u_src="$1"
-    u_run="${2:-/run/greenlight}"
+    u_run="${2:-/run/mzd-init}"
     u_bluez="${3:-/var/lib/bluetooth}"
     u_carplay="${4:-/var/lib/greenlight/carplay}"
-    u_boot_bin="${GL_BOOT_BIN:-/bin/greenlight-boot}"
+    u_boot_bin="${MZD_BOOT_BIN:-/bin/greenlight-boot}"
     u_tmp="${TMPDIR:-/tmp}/.cmuboot-vault.$$.bin"
 
     [ -x "$u_boot_bin" ] || return 1
@@ -1108,8 +1077,8 @@ unpack_cmuboot_vault_file() {
     return 1
 }
 
-# Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore (Issues #52, #54):
-# Invokes greenlight-persist in strict read-only restore mode against /dev/mmcblk0boot1
+# Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore:
+# Invokes mzd-persist in strict read-only restore mode against /dev/mmcblk0boot1
 # (GLC1/GLB1/GLM1 layout) at T~0.15 s so Frame 1 gets warm Mesa shaders and T=0 wireless
 # bring-up gets PSK/BlueZ/CarPlay/TZ with zero SD card wait.
 # Fail-closed: rejects any non-boot1 block device path (mmcblk0, mmcblk0p*, mmcblk0boot0,
@@ -1118,8 +1087,8 @@ unpack_cmuboot_vault_file() {
 restore_boot1_persistence() {
     b1_dev="${1:-/dev/mmcblk0boot1}"
     b1_shader_dir="${2:-/var/cache/mesa-shader-cache}"
-    b1_psk_out="${3:-/run/greenlight/wifi-psk}"
-    b1_tz_out="${4:-/run/greenlight/timezone}"
+    b1_psk_out="${3:-/run/mzd-init/wifi-psk}"
+    b1_tz_out="${4:-/run/mzd-init/timezone}"
     b1_bin="${5:-}"
     b1_flag="--boot1"
 
@@ -1144,12 +1113,7 @@ restore_boot1_persistence() {
     esac
 
     if [ -z "$b1_bin" ]; then
-        for cand_bin in /usr/bin/greenlight-persist /bin/greenlight-persist; do
-            if [ -x "$cand_bin" ]; then
-                b1_bin="$cand_bin"
-                break
-            fi
-        done
+        b1_bin=$(resolve_persist_bin 2>/dev/null || true)
     fi
     [ -n "$b1_bin" ] && [ -x "$b1_bin" ] || return 1
 
@@ -1176,7 +1140,7 @@ restore_boot1_persistence() {
 check_usb_dir_boot_stock() {
     u_dir="$1"
     u_stock="${2:-/lib/stock/ffx00-stock.bin}"
-    u_boot="${3:-${GL_BOOT_BIN:-/bin/greenlight-boot}}"
+    u_boot="${3:-${MZD_BOOT_BIN:-/bin/greenlight-boot}}"
     u_label="${4:-$u_dir}"
 
     [ -d "$u_dir" ] && [ ! -L "$u_dir" ] || return 1
@@ -1203,7 +1167,7 @@ scan_usb_boot_stock_escape() {
     e_dev_dir="${1:-/dev}"
     e_mnt="${2:-/tmp/usb-escape}"
     e_stock="${3:-/lib/stock/ffx00-stock.bin}"
-    e_boot="${4:-${GL_BOOT_BIN:-/bin/greenlight-boot}}"
+    e_boot="${4:-${MZD_BOOT_BIN:-/bin/greenlight-boot}}"
     e_seen="${5:-}"
 
     [ -f "$e_stock" ] && [ ! -L "$e_stock" ] || return 1
@@ -1446,7 +1410,7 @@ generate_udhcpd_conf() {
         if [ -f "$gu_base" ] && [ ! -L "$gu_base" ] && [ -r "$gu_base" ]; then
             # Copy base config excluding stale static_lease/auto_time/pidfile so runtime config is authoritative.
             grep -Ev '^[[:space:]]*(static_lease|auto_time|pidfile)[[:space:]]+' "$gu_base" > "$gu_tmp" 2>/dev/null || true
-            printf 'auto_time 15\npidfile /run/greenlight/udhcpd.pid\n' >> "$gu_tmp"
+            printf 'auto_time 15\npidfile /run/mzd-init/udhcpd.pid\n' >> "$gu_tmp"
         else
             cat > "$gu_tmp" << 'UEOF'
 interface wlan0
@@ -1455,7 +1419,7 @@ end 192.168.100.200
 opt subnet 255.255.255.0
 opt lease 86400
 auto_time 15
-pidfile /run/greenlight/udhcpd.pid
+pidfile /run/mzd-init/udhcpd.pid
 lease_file /var/lib/misc/udhcpd.leases
 UEOF
         fi
@@ -1542,7 +1506,7 @@ verify_vdic_camera_topology() {
 
 # Atomically publish the active backup camera pipeline mode ("vdic_60p" or "weave_30i").
 write_camera_pipeline_mode() {
-    cm_file="${1:-/run/greenlight/camera-pipeline-mode}"
+    cm_file="${1:-/run/mzd-init/camera-pipeline-mode}"
     cm_val="$2"
     [ -n "$cm_file" ] || return 0
     [ ! -L "$cm_file" ] || return 0
@@ -1563,15 +1527,15 @@ write_camera_pipeline_mode() {
 #   zero motion combing, zero CPU/GPU cost, 59.94 fps progressive field:none):
 #     adv7182/adv7180:0 -> ipu2_csi1_mux -> ipu2_csi1:1 -> ipu2_vdic:0 -> ipu2_vdic:2
 #       -> ipu2_ic_prp:0 -> ipu2_ic_prp:2 -> ipu2_ic_prpvf:0 -> ipu2_ic_prpvf:1 -> /dev/video6
-# Fail-safe fallback (automatic on GL_CAM_VDIC=0, absent ipu2_vdic, or ANY link/format/verify error):
-#   resets links (`media-ctl -r`) and wires the proven Drive #6..#9a weave 30i pipeline:
+# Fail-safe fallback (automatic on MZD_CAM_VDIC=0, absent ipu2_vdic, or ANY link/format/verify error):
+#   resets links (`media-ctl -r`) and wires the proven weave 30i pipeline:
 #     adv7182/adv7180:0 -> ipu2_csi1_mux -> ipu2_csi1:1 -> ipu2_ic_prp:0 -> ipu2_ic_prpvf:0 -> /dev/video6
 # Always keeps /dev/video7 (`ipu2_csi1`:2 -> `ipu2_csi1 capture`:0) explicitly disabled!
 # Usage: configure_camera_media_pipeline [auto|vdic|weave] [media_ctl_bin] [mode_out_file]
 configure_camera_media_pipeline() {
     cmp_req="${1:-auto}"
-    cmp_mctl="${2:-${GL_MEDIA_CTL_BIN:-/usr/bin/media-ctl}}"
-    cmp_mode_file="${3:-${GL_CAM_MODE_FILE:-/run/greenlight/camera-pipeline-mode}}"
+    cmp_mctl="${2:-${MZD_MEDIA_CTL_BIN:-/usr/bin/media-ctl}}"
+    cmp_mode_file="${3:-${MZD_CAM_MODE_FILE:-/run/mzd-init/camera-pipeline-mode}}"
 
     [ -x "$cmp_mctl" ] || return 1
 
@@ -1592,7 +1556,7 @@ configure_camera_media_pipeline() {
     if [ "$cmp_req" = "weave" ]; then
         cmp_try_vdic=0
         cmp_fallback_reason="requested_weave"
-    elif [ "$cmp_req" = "auto" ] && [ "${GL_CAM_VDIC:-1}" = "0" ]; then
+    elif [ "$cmp_req" = "auto" ] && [ "${MZD_CAM_VDIC:-1}" = "0" ]; then
         cmp_try_vdic=0
         cmp_fallback_reason="disabled_cmdline"
     elif [ "$cmp_has_vdic" -ne 1 ]; then

@@ -87,7 +87,7 @@ OPTIONS:
   --build-id <STR>       Mesa build ID for GLM1 cache validation (default: {DEFAULT_MESA_BUILD_ID})
 
 ENVIRONMENT:
-  MZD_DATA_DIR           Default for --data-dir if set (fallback: GREENLIGHT_DATA_DIR)",
+  MZD_DATA_DIR           Default for --data-dir if set",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -119,11 +119,6 @@ fn parse_common(
     let mut data_dir = std::env::var("MZD_DATA_DIR")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::env::var("GREENLIGHT_DATA_DIR")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
         .map(PathBuf::from);
     let mut explicit_dir = false;
     let mut bluez_dir = PathBuf::from(DEFAULT_BLUEZ_RUNTIME_DIR);

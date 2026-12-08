@@ -1,11 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Greenlight OS — Atomic Healthy-Boot Settle Worker (Issue #26 AC #2)
+# mzd-kit — Atomic Healthy-Boot Settle Worker
 #
-# Runs asynchronously in the background (NEVER blocking greenlightd, DO_WDI, or FMVSS 111
+# Runs asynchronously in the background (NEVER blocking mzdd, DO_WDI, or FMVSS 111
 # Reverse preemption):
-# 1. Waits (bounded timeout) for /run/greenlight/healthy (atomically written by greenlightd
-#    ONLY after DRM/KMS scanout + Renesas VIP SPI ACK + DO_WDI watchdog kicks are all live).
+# 1. Waits (bounded timeout) for /run/mzd/healthy (atomically written by mzdd ONLY after
+#    DRM/KMS scanout + Renesas VIP SPI ACK + DO_WDI watchdog kicks + Guest ready are live).
 # 2. Briefly mounts CMUBOOT (p1 FAT32) RW with noatime,sync,nosuid,nodev,noexec.
 # 3. Invokes `greenlight-boot settle --boot-dir <MNT>` to atomically reset cmu-boot.state
 #    back to `status=settled` and restore `remaining_attempts = max_unsettled_boots`.
@@ -21,13 +21,11 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=bsp/mazda-gen1/init/lib-runtime.sh
 . "$SCRIPT_DIR/lib-runtime.sh"
 
-HEALTH_FILE="${GL_HEALTH_FILE:-/run/greenlight/healthy}"
-ALT_HEALTH_FILE=""
-[ -z "${GL_HEALTH_FILE:-}" ] && ALT_HEALTH_FILE="/run/mzd/healthy"
-SETTLED_STAMP="${GL_SETTLED_STAMP:-/run/greenlight/settled}"
-MNT_DIR="${GL_CMUBOOT_MNT:-/mnt/cmuboot}"
-TIMEOUT_S="${GL_SETTLE_TIMEOUT_S:-60}"
-BOOT_BIN_OVERRIDE="${GL_BOOT_BIN:-}"
+HEALTH_FILE="${MZD_HEALTH_FILE:-/run/mzd/healthy}"
+SETTLED_STAMP="${MZD_SETTLED_STAMP:-/run/mzd-init/settled}"
+MNT_DIR="${MZD_CMUBOOT_MNT:-/mnt/cmuboot}"
+TIMEOUT_S="${MZD_SETTLE_TIMEOUT_S:-60}"
+BOOT_BIN_OVERRIDE="${MZD_BOOT_BIN:-}"
 
 DIR_MODE=0
 LOCKED_MOUNT_MODE=0
@@ -48,14 +46,10 @@ else
     BOOT_DEV="${1:-}"
 fi
 
-# 1. Fail-closed wait for mzdd/greenlightd healthy marker (must be regular non-symlink file with status=healthy)
+# 1. Fail-closed wait for mzdd healthy marker (must be regular non-symlink file with status=healthy)
 is_daemon_healthy() {
     if [ -f "$HEALTH_FILE" ] && [ ! -L "$HEALTH_FILE" ] && [ -r "$HEALTH_FILE" ] \
         && grep -Fx "status=healthy" "$HEALTH_FILE" >/dev/null 2>&1; then
-        return 0
-    fi
-    if [ -n "$ALT_HEALTH_FILE" ] && [ -f "$ALT_HEALTH_FILE" ] && [ ! -L "$ALT_HEALTH_FILE" ] && [ -r "$ALT_HEALTH_FILE" ] \
-        && grep -Fx "status=healthy" "$ALT_HEALTH_FILE" >/dev/null 2>&1; then
         return 0
     fi
     return 1
@@ -123,11 +117,11 @@ if [ "$DIR_MODE" -eq 1 ]; then
 fi
 
 # 3. Real CMU mode: discover CMUBOOT if not passed, serialize RW mount via shared
-#    `/run/greenlight/usb-fat32.lock` kernel flock (coordinating with greenlight-persist,
-#    greenlightd, drive-diag.sh & /init), settle, sync, remount RO & unmount cleanly.
+#    `/run/mzd-init/usb-fat32.lock` kernel flock (coordinating with mzd-persist,
+#    drive-diag.sh & /init), settle, sync, remount RO & unmount cleanly.
 if [ -z "$BOOT_DEV" ]; then
-    discover_storage_partitions "${GL_DEV_DIR:-/dev}" "${GL_CMUBOOT_PROBE_SEEN:-/tmp/cmuboot-probe.seen}"
-    BOOT_DEV="$GL_BOOT_DEV"
+    discover_storage_partitions "${MZD_DEV_DIR:-/dev}" "${MZD_CMUBOOT_PROBE_SEEN:-/tmp/cmuboot-probe.seen}"
+    BOOT_DEV="$MZD_BOOT_DEV"
 fi
 
 if [ -z "$BOOT_DEV" ] || [ ! -b "$BOOT_DEV" ]; then
@@ -135,7 +129,7 @@ if [ -z "$BOOT_DEV" ] || [ ! -b "$BOOT_DEV" ]; then
     exit 1
 fi
 
-USB_FAT32_LOCK="${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}"
+USB_FAT32_LOCK="${MZD_USB_FAT32_LOCK:-/run/mzd-init/usb-fat32.lock}"
 if [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
     run_with_usb_fat32_lock "$USB_FAT32_LOCK" 10 sh "$0" --locked-mount "$BOOT_DEV"
     rc=$?

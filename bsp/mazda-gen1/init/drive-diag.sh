@@ -1,18 +1,17 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Greenlight OS — Opt-In Single-USB Flight-Recorder & Auto-Diagnostic Collector (Drive #2..#9)
+# mzd-kit — Opt-In Single-USB Flight-Recorder & Auto-Diagnostic Collector
 #
 # Strictly opt-in & fail-closed:
-#   - Armed ONLY when the boot FAT32 USB partition (GL_BOOT_DEV) contains a regular
-#     non-symlink marker file named `MZD_DRIVE_DIAG` or `GREENLIGHT_DRIVE_DIAG` at its root
-#     (probed ONCE read-only; exits 0 with ZERO writes on normal Phase 2B / production drives!).
-#   - Serializes ALL mounts of GL_BOOT_DEV against settle-boot.sh, greenlight-persist,
-#     and greenlightd via the shared kernel flock `${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}`.
+#   - Armed ONLY when the boot FAT32 USB partition (MZD_BOOT_DEV) contains a regular
+#     non-symlink marker file named `MZD_DRIVE_DIAG` at its root (probed ONCE read-only;
+#     exits 0 with ZERO writes on normal Phase 2B / production drives!).
+#   - Serializes ALL mounts of MZD_BOOT_DEV against settle-boot.sh and mzd-persist via
+#     the shared kernel flock `${MZD_USB_FAT32_LOCK:-/run/mzd-init/usb-fat32.lock}`.
 #   - Stages the complete zero-secret snapshot into RAM first so the actual FAT32 RW
 #     window is <100 ms (mount RW -> copy -> sync -> remount RO -> sync -> umount -> unlock),
 #     safe against sudden in-car ACC-OFF power drops!
-#   - Allocates ONE monotonic per-boot folder `mzd-drive-logs/boot-<NNN>/` (or legacy
-#     `greenlight-drive-logs/boot-<NNN>/` when `/bin/mzdd` is absent) per CMU boot
+#   - Allocates ONE monotonic per-boot folder `mzd-drive-logs/boot-<NNN>/` per CMU boot
 #     (persisted outside STAGE_DIR in `${RUN_DIR}/diag-boot-id`, retaining last 10
 #     boots with octal-safe decimal parsing) plus updates `latest/`.
 #   - Runs heavy hardware probes (bluetoothctl, TLV320 i2cdump, media-ctl, amixer, aplay,
@@ -39,7 +38,7 @@ BOOT_DEV=""
 DIR_MODE=0
 LOCKED_ACTION=""
 USB_DIR=""
-RUN_ONCE="${GL_DIAG_ONCE:-0}"
+RUN_ONCE="${MZD_DIAG_ONCE:-0}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -75,60 +74,60 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-MNT_DIR="${GL_DIAG_MNT_DIR:-/tmp/cmuboot-diag}"
-STAGE_DIR="${GL_DIAG_STAGE_DIR:-/tmp/drive-diag-stage}"
-ADV_LOG="${GL_DIAG_ADV_LOG:-/tmp/drive-diag-adv7180.log}"
-HEAVY_CAM_CACHE="${GL_DIAG_HEAVY_CAM:-/tmp/drive-diag-heavy-cam.txt}"
-HEAVY_HW_CACHE="${GL_DIAG_HEAVY_HW:-/tmp/drive-diag-heavy-hw.txt}"
-TELEM_LOG="${GL_DIAG_TELEM_LOG:-/tmp/telemetry.jsonl}"
-REV_FILE="${GL_DIAG_REVERSE_FILE:-/run/greenlight/reverse-active}"
-GPIO43_FILE="${GL_DIAG_GPIO43_FILE:-/sys/class/gpio/gpio43/value}"
-LOG_SRC_DIR="${GL_DIAG_LOG_SRC_DIR:-/tmp}"
+MNT_DIR="${MZD_DIAG_MNT_DIR:-/tmp/cmuboot-diag}"
+STAGE_DIR="${MZD_DIAG_STAGE_DIR:-/tmp/drive-diag-stage}"
+ADV_LOG="${MZD_DIAG_ADV_LOG:-/tmp/drive-diag-adv7180.log}"
+HEAVY_CAM_CACHE="${MZD_DIAG_HEAVY_CAM:-/tmp/drive-diag-heavy-cam.txt}"
+HEAVY_HW_CACHE="${MZD_DIAG_HEAVY_HW:-/tmp/drive-diag-heavy-hw.txt}"
+TELEM_LOG="${MZD_DIAG_TELEM_LOG:-/tmp/telemetry.jsonl}"
+REV_FILE="${MZD_DIAG_REVERSE_FILE:-/run/mzd-init/reverse-active}"
+GPIO43_FILE="${MZD_DIAG_GPIO43_FILE:-/sys/class/gpio/gpio43/value}"
+LOG_SRC_DIR="${MZD_DIAG_LOG_SRC_DIR:-/tmp}"
 GUEST_LOG_DIR="${MZD_GUEST_LOG_DIR:-/tmp/mzd-guest-logs}"
 MZDCTL_CMD="${MZD_DIAG_MZDCTL_CMD:-/usr/bin/mzdctl}"
 MZD_HAL_SOCK="${MZD_DIAG_HAL_SOCK:-/run/mzd/hal.sock}"
-RUN_DIR="${GL_DIAG_RUN_DIR:-/run/greenlight}"
-SHM_CAM="${MZD_DIAG_SHM_CAM:-${GL_DIAG_SHM_CAM:-/run/mzd/camera.shm}}"
-BTCTL_CMD="${GL_DIAG_BTCTL_CMD:-/usr/bin/bluetoothctl}"
-BLUEZ_DIR="${GL_DIAG_BLUEZ_DIR:-/var/lib/bluetooth}"
-CLK_SUMMARY_FILE="${GL_DIAG_CLK_SUMMARY:-/sys/kernel/debug/clk/clk_summary}"
-IW_CMD="${GL_DIAG_IW_CMD:-/usr/bin/iw}"
-WLCORE_DEBUG_ROOT="${GL_DIAG_WLCORE_ROOT:-/sys/kernel/debug/ieee80211}"
-WIFI_AUTO_CH_LOG="${GL_DIAG_WIFI_AUTO_CH_LOG:-/run/greenlight/wifi-auto-channel}"
-WIFI_CH_FILE="${GL_DIAG_WIFI_CH_FILE:-/run/greenlight/wifi-channel}"
-SSI1_REGMAP_FILE="${GL_DIAG_SSI1_REGMAP:-/sys/kernel/debug/regmap/2028000.ssi/registers}"
-THERMAL_FILE="${GL_DIAG_THERMAL_FILE:-/sys/class/thermal/thermal_zone0/temp}"
-PCM_STATUS_FILE="${GL_DIAG_PCM_STATUS_FILE:-/proc/asound/card0/pcm0p/sub0/status}"
-LOCK_DIR="${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}"
-USB_FAT32_LOCK="${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}"
-LOCK_TIMEOUT_S="${GL_DIAG_LOCK_TIMEOUT_S:-8}"
+RUN_DIR="${MZD_DIAG_RUN_DIR:-/run/mzd-init}"
+SHM_CAM="${MZD_DIAG_SHM_CAM:-/run/mzd/camera.shm}"
+BTCTL_CMD="${MZD_DIAG_BTCTL_CMD:-/usr/bin/bluetoothctl}"
+BLUEZ_DIR="${MZD_DIAG_BLUEZ_DIR:-/var/lib/bluetooth}"
+CLK_SUMMARY_FILE="${MZD_DIAG_CLK_SUMMARY:-/sys/kernel/debug/clk/clk_summary}"
+IW_CMD="${MZD_DIAG_IW_CMD:-/usr/bin/iw}"
+WLCORE_DEBUG_ROOT="${MZD_DIAG_WLCORE_ROOT:-/sys/kernel/debug/ieee80211}"
+WIFI_AUTO_CH_LOG="${MZD_DIAG_WIFI_AUTO_CH_LOG:-/run/mzd-init/wifi-auto-channel}"
+WIFI_CH_FILE="${MZD_DIAG_WIFI_CH_FILE:-/run/mzd-init/wifi-channel}"
+SSI1_REGMAP_FILE="${MZD_DIAG_SSI1_REGMAP:-/sys/kernel/debug/regmap/2028000.ssi/registers}"
+THERMAL_FILE="${MZD_DIAG_THERMAL_FILE:-/sys/class/thermal/thermal_zone0/temp}"
+PCM_STATUS_FILE="${MZD_DIAG_PCM_STATUS_FILE:-/proc/asound/card0/pcm0p/sub0/status}"
+LOCK_DIR="${MZD_CMUBOOT_LOCK_DIR:-/run/mzd-init/cmuboot-rw.lock}"
+USB_FAT32_LOCK="${MZD_USB_FAT32_LOCK:-/run/mzd-init/usb-fat32.lock}"
+LOCK_TIMEOUT_S="${MZD_DIAG_LOCK_TIMEOUT_S:-8}"
 case "$LOCK_TIMEOUT_S" in
     ''|*[!0-9]*) LOCK_TIMEOUT_S=8 ;;
 esac
 
 # Persist chosen boot-NNN strictly OUTSIDE STAGE_DIR (stage_ram_snapshot wipes STAGE_DIR!).
-# Real CMU mode persists in tmpfs /run/greenlight/diag-boot-id for the entire CMU boot;
-# offline --dir mode uses GL_DIAG_SESSION_FILE when given or an ephemeral per-process file.
+# Real CMU mode persists in tmpfs /run/mzd-init/diag-boot-id for the entire CMU boot;
+# offline --dir mode uses MZD_DIAG_SESSION_FILE when given or an ephemeral per-process file.
 EPHEMERAL_SESSION_FILE=0
 if [ "$DIR_MODE" -eq 1 ]; then
-    if [ -n "${GL_DIAG_SESSION_FILE:-}" ]; then
-        SESSION_FILE="$GL_DIAG_SESSION_FILE"
+    if [ -n "${MZD_DIAG_SESSION_FILE:-}" ]; then
+        SESSION_FILE="$MZD_DIAG_SESSION_FILE"
     else
         SESSION_FILE="${STAGE_DIR}.session.$$"
         EPHEMERAL_SESSION_FILE=1
     fi
 else
-    SESSION_FILE="${GL_DIAG_SESSION_FILE:-${RUN_DIR}/diag-boot-id}"
+    SESSION_FILE="${MZD_DIAG_SESSION_FILE:-${RUN_DIR}/diag-boot-id}"
 fi
 
-POLL_INTERVAL_US="${GL_DIAG_POLL_US:-250000}"
-TELEM_TICKS="${GL_DIAG_TELEM_TICKS:-40}"   # 40 * 250ms = 10s
-if [ -n "${GL_DIAG_FLUSH_TICKS:-}" ]; then
-    FLUSH_TICKS="$GL_DIAG_FLUSH_TICKS"
-    ACTIVE_FLUSH_TICKS="${GL_DIAG_ACTIVE_FLUSH_TICKS:-$FLUSH_TICKS}"
+POLL_INTERVAL_US="${MZD_DIAG_POLL_US:-250000}"
+TELEM_TICKS="${MZD_DIAG_TELEM_TICKS:-40}"   # 40 * 250ms = 10s
+if [ -n "${MZD_DIAG_FLUSH_TICKS:-}" ]; then
+    FLUSH_TICKS="$MZD_DIAG_FLUSH_TICKS"
+    ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-$FLUSH_TICKS}"
 else
     FLUSH_TICKS=480                                           # 480 * 250ms = 120s (idle)
-    ACTIVE_FLUSH_TICKS="${GL_DIAG_ACTIVE_FLUSH_TICKS:-720}"   # 720 * 250ms = 180s (active audio)
+    ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-720}"  # 720 * 250ms = 180s (active audio)
 fi
 case "$TELEM_TICKS" in ''|*[!0-9]*) TELEM_TICKS=40 ;; esac
 case "$FLUSH_TICKS" in ''|*[!0-9]*) FLUSH_TICKS=480 ;; esac
@@ -137,16 +136,14 @@ case "$ACTIVE_FLUSH_TICKS" in ''|*[!0-9]*) ACTIVE_FLUSH_TICKS="$FLUSH_TICKS" ;; 
 [ "$FLUSH_TICKS" -lt 1 ] && FLUSH_TICKS=1
 [ "$ACTIVE_FLUSH_TICKS" -lt 1 ] && ACTIVE_FLUSH_TICKS=1
 
-MAX_BOOT_DIRS="${GL_DIAG_MAX_BOOTS:-10}"
+MAX_BOOT_DIRS="${MZD_DIAG_MAX_BOOTS:-10}"
 ADV_LOG_MAX_BYTES=131072
 LOG_COPY_MAX_BYTES=4194304      # 4 MiB (fits full 3-hour drive without losing minute 30)
-VIP_LOG_COPY_MAX_BYTES=4194304  # 4 MiB
 TELEM_LOG_MAX_BYTES=2097152     # 2 MiB (~8000 samples = >22 hours @ 10s cadence)
 FLIGHT_REC_MAX_BYTES=262144     # 256 KiB rendered text cap for `mzdctl diag` 64 KiB ring
 GUEST_LOG_MAX_FILES=16
 
-# Clean USB log root name: `mzd-drive-logs` in mzdd mode (or explicit safe MZD_DIAG_ROOT_DIR),
-# preserving `greenlight-drive-logs` in legacy fallback mode.
+# USB log root directory (defaults strictly to `mzd-drive-logs`, optional safe MZD_DIAG_ROOT_DIR override).
 if [ -n "${MZD_DIAG_ROOT_DIR:-}" ]; then
     case "$MZD_DIAG_ROOT_DIR" in
         ''|.|..|*/*|*[!A-Za-z0-9._-]*)
@@ -156,20 +153,13 @@ if [ -n "${MZD_DIAG_ROOT_DIR:-}" ]; then
             DIAG_ROOT_NAME="$MZD_DIAG_ROOT_DIR"
             ;;
     esac
-elif [ "$(mzd_runtime_mode "${MZD_DIAG_ROOT_PREFIX:-}")" = "mzdd" ]; then
-    DIAG_ROOT_NAME="mzd-drive-logs"
 else
-    DIAG_ROOT_NAME="greenlight-drive-logs"
+    DIAG_ROOT_NAME="mzd-drive-logs"
 fi
 
 has_diag_marker() {
     dm_dir="$1"
-    for dm_name in MZD_DRIVE_DIAG GREENLIGHT_DRIVE_DIAG; do
-        if [ -f "$dm_dir/$dm_name" ] && [ ! -L "$dm_dir/$dm_name" ]; then
-            return 0
-        fi
-    done
-    return 1
+    [ -f "$dm_dir/MZD_DRIVE_DIAG" ] && [ ! -L "$dm_dir/MZD_DRIVE_DIAG" ]
 }
 
 STOP_REQ=0
@@ -247,8 +237,8 @@ read_reverse_state() {
             *) echo "0"; return 0 ;;
         esac
     fi
-    # Secondary Reverse signal: greenlightd sets ProjectionHeader.reserved[0] (offset 28) = 1
-    # whenever BackupCamera is visible (covers GPIO43, VIP Reverse, AND glctl reverse override).
+    # Secondary Reverse signal: mzdd sets CamShmHeader demand word (offset 28) = 1
+    # whenever BackupCamera is active (covers GPIO43, VIP Reverse, AND mzdctl reverse override).
     if [ "$(read_shm_demand)" = "1" ]; then
         echo "1"
         return 0
@@ -284,8 +274,8 @@ read_ssi1_regs_triple() {
     r_scr="null"
     r_stcr="null"
     r_srcr="null"
-    if [ -n "${GL_DIAG_SSI1_REGS_CMD:-}" ]; then
-        raw_s=$("$GL_DIAG_SSI1_REGS_CMD" 2>/dev/null || true)
+    if [ -n "${MZD_DIAG_SSI1_REGS_CMD:-}" ]; then
+        raw_s=$("$MZD_DIAG_SSI1_REGS_CMD" 2>/dev/null || true)
         eval "$(printf '%s\n' "$raw_s" | awk '
             {
                 for (i = 1; i <= NF; i++) {
@@ -349,8 +339,8 @@ capture_adv7180() {
 
     {
         echo "=== ADV7180 [${tag}] uptime=${up}s reverse_active=${rev_v:-absent} shm_demand=${shm_v:-absent} gpio43=${g43_v:-absent} ==="
-        if [ -n "${GL_DIAG_I2CDUMP_CMD:-}" ]; then
-            "$GL_DIAG_I2CDUMP_CMD" 2>&1 || true
+        if [ -n "${MZD_DIAG_I2CDUMP_CMD:-}" ]; then
+            "$MZD_DIAG_I2CDUMP_CMD" 2>&1 || true
         elif command -v i2cdump >/dev/null 2>&1 && [ -c /dev/i2c-1 ]; then
             i2cdump -y -f 1 0x20 b 2>&1 || true
         else
@@ -514,24 +504,24 @@ capture_heavy_snapshot() {
             echo "(aplay not present)"
         fi
         echo "=== TLV320AIC310x I2C dump (i2cdump -y -f 0 0x18 b) ==="
-        if [ -n "${GL_DIAG_CODEC_I2CDUMP_CMD:-}" ]; then
-            "$GL_DIAG_CODEC_I2CDUMP_CMD" 2>&1 || true
+        if [ -n "${MZD_DIAG_CODEC_I2CDUMP_CMD:-}" ]; then
+            "$MZD_DIAG_CODEC_I2CDUMP_CMD" 2>&1 || true
         elif command -v i2cdump >/dev/null 2>&1 && [ -c /dev/i2c-0 ]; then
             i2cdump -y -f 0 0x18 b 2>&1 || true
         else
             echo "(i2cdump or /dev/i2c-0 unavailable)"
         fi
         echo "=== CCM_CCOSR (devmem 0x020c4060) ==="
-        if [ -n "${GL_DIAG_CCOSR_CMD:-}" ]; then
-            "$GL_DIAG_CCOSR_CMD" 2>&1 || true
+        if [ -n "${MZD_DIAG_CCOSR_CMD:-}" ]; then
+            "$MZD_DIAG_CCOSR_CMD" 2>&1 || true
         elif command -v devmem >/dev/null 2>&1 && [ -c /dev/mem ]; then
             devmem 0x020c4060 2>&1 || true
         else
             echo "(devmem or /dev/mem unavailable)"
         fi
         echo "=== SSI1 registers (SCR=0x02028010 STCR=0x0202801c SRCR=0x02028020) ==="
-        if [ -n "${GL_DIAG_SSI1_REGS_CMD:-}" ]; then
-            "$GL_DIAG_SSI1_REGS_CMD" 2>&1 || true
+        if [ -n "${MZD_DIAG_SSI1_REGS_CMD:-}" ]; then
+            "$MZD_DIAG_SSI1_REGS_CMD" 2>&1 || true
         elif command -v devmem >/dev/null 2>&1 && [ -c /dev/mem ]; then
             ccgr5=$(devmem 0x020c407c 2>/dev/null | head -n 1 | tr -d '\r\n ')
             ssi1_clk_on=0
@@ -686,7 +676,7 @@ append_telemetry_sample() {
     [ "$s_stcr" != "null" ] && s_stcr="\"$s_stcr\""
     [ "$s_srcr" != "null" ] && s_srcr="\"$s_srcr\""
 
-    # Lightweight service PID map from /run/greenlight/*.pid (zero `ps` fork!)
+    # Lightweight service PID map from /run/mzd-init/*.pid (zero `ps` fork!)
     t_pids="{"
     p_first=1
     for pf in "$RUN_DIR"/*.pid; do
@@ -813,10 +803,6 @@ stage_ram_snapshot() {
         mzd-guest.log.prev \
         cprxd.log \
         cprxd.log.prev \
-        greenlightd.log \
-        greenlightd.log.prev \
-        carplay-rx.log \
-        carplay-rx.log.prev \
         bluetoothd.log \
         hostapd.log \
         udhcpd.log \
@@ -833,10 +819,6 @@ stage_ram_snapshot() {
     capture_mzdd_flight_recorder "$STAGE_DIR/logs/mzdd-flight-recorder.txt"
     # 7. Compatible User UI / Guest structured logs from `$MZD_GUEST_LOG_DIR` (non-symlink regular files only)
     sweep_guest_logs "$STAGE_DIR/logs/guest"
-    for vip_f in "$LOG_SRC_DIR"/greenlight-vip-frames.jsonl*; do
-        [ -e "$vip_f" ] || continue
-        copy_bounded_log "$vip_f" "$STAGE_DIR/logs/$(basename "$vip_f")" "$VIP_LOG_COPY_MAX_BYTES"
-    done
     for cr_f in "$LOG_SRC_DIR"/crash-*.txt; do
         [ -f "$cr_f" ] && [ ! -L "$cr_f" ] || continue
         copy_bounded_log "$cr_f" "$STAGE_DIR/logs/$(basename "$cr_f")" "$LOG_COPY_MAX_BYTES"
@@ -908,7 +890,7 @@ list_boot_dirs_sorted() {
     done | sort -n | awk '{ print $2 }'
 }
 
-# Allocate monotonic per-boot directory greenlight-drive-logs/boot-<NNN>/ ONCE per CMU boot
+# Allocate monotonic per-boot directory mzd-drive-logs/boot-<NNN>/ ONCE per CMU boot
 # (persisted in SESSION_FILE outside STAGE_DIR) and prune oldest dirs beyond MAX_BOOT_DIRS.
 ensure_boot_session_dir() {
     logs_root="$1"
@@ -987,8 +969,8 @@ flush_snapshot() {
     stage_ram_snapshot || return 1
 
     if [ "$DIR_MODE" -eq 1 ]; then
-        if [ -n "${GL_USB_FAT32_LOCK:-}" ]; then
-            if ! GL_DIAG_SESSION_FILE="$SESSION_FILE" \
+        if [ -n "${MZD_USB_FAT32_LOCK:-}" ]; then
+            if ! MZD_DIAG_SESSION_FILE="$SESSION_FILE" \
                 run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-dir-flush "$USB_DIR"; then
                 echo "DRIVE_DIAG_WARN: locked dir flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
                 return 1
@@ -1000,7 +982,7 @@ flush_snapshot() {
             fi
             LOCK_HELD=1
             dir_rc=0
-            GL_DIAG_SESSION_FILE="$SESSION_FILE" sh "$0" --locked-dir-flush "$USB_DIR" || dir_rc=$?
+            MZD_DIAG_SESSION_FILE="$SESSION_FILE" sh "$0" --locked-dir-flush "$USB_DIR" || dir_rc=$?
             release_cmuboot_rw_lock "$LOCK_DIR"
             LOCK_HELD=0
             [ "$dir_rc" -eq 0 ] || return "$dir_rc"
@@ -1010,7 +992,7 @@ flush_snapshot() {
     fi
 
     [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || return 1
-    if ! GL_DIAG_SESSION_FILE="$SESSION_FILE" \
+    if ! MZD_DIAG_SESSION_FILE="$SESSION_FILE" \
         run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-flush "$BOOT_DEV"; then
         echo "DRIVE_DIAG_WARN: locked flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
         return 1
@@ -1019,7 +1001,7 @@ flush_snapshot() {
     return 0
 }
 
-# Internal child dispatch executed strictly while parent holds shared `/run/greenlight/usb-fat32.lock` flock!
+# Internal child dispatch executed strictly while parent holds shared `/run/mzd-init/usb-fat32.lock` flock!
 if [ "$LOCKED_ACTION" = "probe" ]; then
     [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || exit 1
     mkdir -p "$MNT_DIR" 2>/dev/null || true
@@ -1078,10 +1060,10 @@ elif [ "$LOCKED_ACTION" = "dir-flush" ]; then
     exit 1
 fi
 
-# 1. Fail-closed marker check (strictly RO once; zero writes if MZD_DRIVE_DIAG / GREENLIGHT_DRIVE_DIAG absent!)
+# 1. Fail-closed marker check (strictly RO once; zero writes if MZD_DRIVE_DIAG absent!)
 if [ "$DIR_MODE" -eq 1 ]; then
     if ! has_diag_marker "$USB_DIR"; then
-        echo "DRIVE_DIAG_SKIPPED: marker MZD_DRIVE_DIAG/GREENLIGHT_DRIVE_DIAG absent in $USB_DIR"
+        echo "DRIVE_DIAG_SKIPPED: marker MZD_DRIVE_DIAG absent in $USB_DIR"
         exit 0
     fi
 else
@@ -1090,7 +1072,7 @@ else
         exit 0
     fi
     if ! run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-probe "$BOOT_DEV"; then
-        echo "DRIVE_DIAG_SKIPPED: marker GREENLIGHT_DRIVE_DIAG absent or lock busy on $BOOT_DEV"
+        echo "DRIVE_DIAG_SKIPPED: marker MZD_DRIVE_DIAG absent or lock busy on $BOOT_DEV"
         exit 0
     fi
 fi

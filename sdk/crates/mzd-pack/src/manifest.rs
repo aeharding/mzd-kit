@@ -362,10 +362,11 @@ pub fn validate_cmdline_extra(raw: &str, allow_bench: bool) -> Result<(), PackMa
         for tok in raw.split_whitespace() {
             if matches!(
                 tok,
-                "greenlight.bench=1"
+                "mzd.bench=1"
+                    | "mzd.telnet=1"
+                    | "greenlight.bench=1"
                     | "greenlight.bench_overlay=1"
                     | "greenlight.telnet=1"
-                    | "greenlight.bench_gps=1"
             ) {
                 return Err(PackManifestError(format!(
                     "production cmdline_extra forbids bench/telnet token `{tok}`"

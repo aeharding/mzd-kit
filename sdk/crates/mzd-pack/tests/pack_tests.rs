@@ -128,6 +128,12 @@ fn manifest_and_lock_validation_rejects_unsafe_inputs() {
     );
     assert!(
         parse_guest_manifest(
+            "schema = 1\nid = \"ok\"\nname = \"OK\"\nentrypoint = \"app\"\ncmdline_extra = \"mzd.telnet=1\"\n"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_guest_manifest(
             "schema = 1\nid = \"ok\"\nname = \"OK\"\nentrypoint = \"app\"\ncmdline_extra = \"greenlight.telnet=1\"\n"
         )
         .is_err()
@@ -583,11 +589,12 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         "expected Layer-1 overwrite rejection, got: {err}"
     );
 
-    // 2. Layer attempting to overwrite /bin/sh or Layer-1 aliases MUST also fail closed (P1-2)!
+    // 2. Layer attempting to overwrite /bin/sh or Layer-1 binaries MUST also fail closed (P1-2)!
     for protected_target in [
         "bin/sh",
         "bin/ash",
-        "usr/bin/greenlight-vpu",
+        "usr/bin/mzd-vpu",
+        "usr/bin/mzd-check",
         "etc/mzd-sysroot",
     ] {
         let sh_layer_bytes =
