@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "mzd-hal-mazda-gen1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Mazda Connect Gen-1 hardware codecs and zero-alloc Linux bus drivers (VIP SPI, LVDS UART1, GPIO43, ALSA, RS-485 RDS)"
+
+[dependencies]
+mzd-protocol = { path = "../../../sdk/crates/mzd-protocol" }
+mzdd-core = { path = "../mzdd-core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

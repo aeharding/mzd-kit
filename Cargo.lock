@@ -64,6 +64,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mzd-hal-mazda-gen1"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "mzd-protocol",
+ "mzdd-core",
+]
+
+[[package]]
 name = "mzd-option-a2-ffx00"
 version = "0.2.0"
 
@@ -107,6 +116,33 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "mzd-protocol",
+]
+
+[[package]]
+name = "mzdd"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "mzd-hal-mazda-gen1",
+ "mzd-protocol",
+ "mzdd-core",
+]
+
+[[package]]
+name = "mzdd-core"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "mzd-protocol",
+]
+
+[[package]]
+name = "mzdd-sim"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "mzd-protocol",
+ "mzdd-core",
 ]
 
 [[package]]

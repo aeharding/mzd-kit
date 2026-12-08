@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "mzdd-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "1:1 wire-identical Mazda Connect Gen-1 HAL simulator for mzd-vm and desktop dev"
+
+[[bin]]
+name = "mzdd-sim"
+path = "src/main.rs"
+
+[dependencies]
+mzd-protocol = { path = "../../../sdk/crates/mzd-protocol" }
+mzdd-core = { path = "../mzdd-core" }
+libc.workspace = true

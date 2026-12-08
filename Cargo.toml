@@ -12,6 +12,10 @@ members = [
     "sdk/crates/mzd-check",
     "sdk/crates/mzd-vm",
     "sdk/templates/hello-cmu",
+    "mzdd/crates/mzdd-core",
+    "mzdd/crates/mzd-hal-mazda-gen1",
+    "mzdd/crates/mzdd",
+    "mzdd/crates/mzdd-sim",
 ]
 resolver = "2"
 
@@ -31,4 +35,5 @@ serde_json = "1"
 opt-level = "z"
 lto = true
 codegen-units = 1
+panic = "abort"
 strip = true

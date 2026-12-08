@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "mzdd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Lean Mazda Connect Gen-1 hardware & safety daemon (/run/mzd/* binary C-ABI server)"
+
+[[bin]]
+name = "mzdd"
+path = "src/main.rs"
+
+[dependencies]
+mzd-protocol = { path = "../../../sdk/crates/mzd-protocol" }
+mzdd-core = { path = "../mzdd-core" }
+mzd-hal-mazda-gen1 = { path = "../mzd-hal-mazda-gen1" }
+libc.workspace = true
