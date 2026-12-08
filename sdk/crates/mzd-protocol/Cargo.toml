@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Zero-dependency binary C-ABI + TLV /run/mzd/* protocol crate for mzd-kit"
+homepage = "https://github.com/aeharding/mzd-kit"
+readme = "README.md"
+description = "Zero-dependency binary C-ABI + TLV /run/mzd/* protocol crate for Gen-1 Mazda Connect (mzd-kit)"
+keywords = ["mazda", "automotive", "embedded", "ipc", "linux"]
+categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [dependencies]
 libc.workspace = true
