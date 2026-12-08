@@ -897,18 +897,22 @@ done
 wait
 PSK_DISK="$(cat "$PSK_FILE" 2>/dev/null || true)"
 PSK_MATCH_OK=1
+PSK_OUTS=""
 for idx in 1 2 3 4; do
     got="$(cat "${PSK_DIR}/out-${idx}" 2>/dev/null || true)"
+    PSK_OUTS="${PSK_OUTS}${PSK_OUTS:+ }${idx}='${got}'"
     if [ -z "$PSK_DISK" ] || [ "$got" != "$PSK_DISK" ]; then
         PSK_MATCH_OK=0
     fi
 done
-if [ "$PSK_MATCH_OK" -eq 1 ] && [ ! -d "$PSK_LOCK" ] && [ ! -d "${PSK_LOCK}.reclaim" ] \
+if [ "$PSK_MATCH_OK" -eq 1 ] && [ ! -d "$PSK_LOCK" ] && [ ! -e "${PSK_LOCK}.reclaim" ] \
     && ! ls "${PSK_LOCK}".rel.* >/dev/null 2>&1 \
+    && ! ls "${PSK_LOCK}".stale.* >/dev/null 2>&1 \
     && ! ls "${PSK_FILE}".tmp.* >/dev/null 2>&1; then
     pass "Drive #2 P0-C: 4 concurrent ensure_atomic_wifi_psk callers converged on identical CSPRNG PSK with clean lock/tmp"
 else
-    fail "Drive #2 P0-C: concurrent ensure_atomic_wifi_psk diverged or left stale lock/tmp (disk='${PSK_DISK}' lock=$([ -d "$PSK_LOCK" ] && echo 1 || echo 0))"
+    PSK_FILES="$(ls -A "$PSK_DIR" 2>/dev/null | tr '\n' ' ')"
+    fail "Drive #2 P0-C: concurrent ensure_atomic_wifi_psk diverged or left stale lock/tmp (disk='${PSK_DISK}' outs=(${PSK_OUTS}) lock=$([ -d "$PSK_LOCK" ] && echo 1 || echo 0) files='${PSK_FILES}')"
 fi
 PSK_PERM="$(stat -c '%a' "$PSK_FILE" 2>/dev/null || stat -f '%Lp' "$PSK_FILE" 2>/dev/null || echo '')"
 assert_eq "$PSK_PERM" "600" "Drive #2 P0-C: ensure_atomic_wifi_psk writes wifi-psk with 0600 permissions"

@@ -241,13 +241,19 @@ acquire_cmuboot_rw_lock() {
     lk_nopid_ticks=0
     while [ "$lk_i" -lt "$lk_wait" ]; do
         if mkdir "$lk_dir" 2>/dev/null; then
-            # Publish PID atomically via temp file + rename so contenders never see a 0-byte pid file.
-            ( umask 077 && printf '%s\n' "$$" > "$lk_dir/.pid.$$" && mv -f "$lk_dir/.pid.$$" "$lk_dir/pid" ) 2>/dev/null || true
-            return 0
+            # Double-guard with POSIX shell noclobber (kernel O_CREAT|O_EXCL in builtin) so
+            # non-atomic external `mkdir` implementations (e.g. uutils-coreutils 0.10.0 on
+            # Ubuntu 26.04, which can return 0 to multiple racing callers) can NEVER grant
+            # the lock to two concurrent processes!
+            if ( set -C; umask 077; printf '%s\n' "$$" > "$lk_dir/.owner" ) 2>/dev/null; then
+                # Publish PID atomically via temp file + rename so contenders never see a 0-byte pid file.
+                ( umask 077 && printf '%s\n' "$$" > "$lk_dir/.pid.$$" && mv -f "$lk_dir/.pid.$$" "$lk_dir/pid" ) 2>/dev/null || true
+                return 0
+            fi
         fi
         # Stale lock check: require consecutive observations of the SAME dead PID (or prolonged missing
-        # pid) AND serialize reclamation via an atomic reclaim mutex so a contender can never destroy
-        # a freshly-acquired live holder's lock under multi-contender scheduling races.
+        # pid) AND serialize reclamation via an atomic O_CREAT|O_EXCL reclaim token so a contender can
+        # never destroy a freshly-acquired live holder's lock under multi-contender scheduling races.
         lk_pid=""
         if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
             lk_pid=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
@@ -260,15 +266,21 @@ acquire_cmuboot_rw_lock() {
                     lk_nopid_ticks=$((lk_nopid_ticks + 1))
                     if [ "$lk_nopid_ticks" -ge 15 ]; then
                         # Orphaned empty/corrupt lock dir left by hard kill before pid file write
-                        if mkdir "$lk_reclaim" 2>/dev/null; then
+                        if ( set -C; umask 077; printf '%s\n' "$$" > "$lk_reclaim" ) 2>/dev/null; then
                             lk_pid_now=""
                             if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
                                 lk_pid_now=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
                             fi
                             case "$lk_pid_now" in
-                                ''|*[!0-9]*) rm -rf "$lk_dir" 2>/dev/null || true ;;
+                                ''|*[!0-9]*)
+                                    lk_stale="${lk_dir}.stale.$$"
+                                    rm -rf "$lk_stale" 2>/dev/null || true
+                                    if mv "$lk_dir" "$lk_stale" 2>/dev/null; then
+                                        rm -rf "$lk_stale" 2>/dev/null || true
+                                    fi
+                                    ;;
                             esac
-                            rmdir "$lk_reclaim" 2>/dev/null || true
+                            rm -f "$lk_reclaim" 2>/dev/null || true
                         fi
                         lk_nopid_ticks=0
                         lk_i=$((lk_i + 1))
@@ -290,15 +302,19 @@ acquire_cmuboot_rw_lock() {
                         lk_dead_ticks=1
                     fi
                     if [ "$lk_dead_ticks" -ge 2 ]; then
-                        if mkdir "$lk_reclaim" 2>/dev/null; then
+                        if ( set -C; umask 077; printf '%s\n' "$$" > "$lk_reclaim" ) 2>/dev/null; then
                             lk_pid_now=""
                             if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
                                 lk_pid_now=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
                             fi
                             if [ "$lk_pid_now" = "$lk_pid" ] && ! kill -0 "$lk_pid" 2>/dev/null; then
-                                rm -rf "$lk_dir" 2>/dev/null || true
+                                lk_stale="${lk_dir}.stale.$$"
+                                rm -rf "$lk_stale" 2>/dev/null || true
+                                if mv "$lk_dir" "$lk_stale" 2>/dev/null; then
+                                    rm -rf "$lk_stale" 2>/dev/null || true
+                                fi
                             fi
-                            rmdir "$lk_reclaim" 2>/dev/null || true
+                            rm -f "$lk_reclaim" 2>/dev/null || true
                         fi
                         lk_dead_pid=""
                         lk_dead_ticks=0
@@ -317,22 +333,28 @@ acquire_cmuboot_rw_lock() {
     return 1
 }
 
-# Release an acquired cmuboot RW lock directory (only if owned by current PID or pid missing).
+# Release an acquired cmuboot RW lock directory (only if proven owned by current PID).
 release_cmuboot_rw_lock() {
     lk_dir="${1:-${MZD_CMUBOOT_LOCK_DIR:-/run/mzd-init/cmuboot-rw.lock}}"
     [ -d "$lk_dir" ] || return 0
+    lk_owned=0
+    if [ -f "$lk_dir/.owner" ] && [ ! -L "$lk_dir/.owner" ]; then
+        lk_owner=$(head -n 1 "$lk_dir/.owner" 2>/dev/null | tr -d '\r\n ')
+        [ "$lk_owner" = "$$" ] || return 0
+        lk_owned=1
+    fi
     if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
         lk_pid=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
-        if [ -n "$lk_pid" ] && [ "$lk_pid" != "$$" ]; then
-            return 0
-        fi
+        [ "$lk_pid" = "$$" ] || return 0
+        lk_owned=1
     fi
+    [ "$lk_owned" -eq 1 ] || return 0
     # Atomically move lock dir aside before recursive delete so contenders never observe a half-deleted dir.
+    # Never fall back to a blind `rm -rf "$lk_dir"` if `mv` loses a race against another remover/acquirer!
     lk_rel="${lk_dir}.rel.$$"
+    rm -rf "$lk_rel" 2>/dev/null || true
     if mv "$lk_dir" "$lk_rel" 2>/dev/null; then
         rm -rf "$lk_rel" 2>/dev/null || true
-    else
-        rm -rf "$lk_dir" 2>/dev/null || true
     fi
     return 0
 }
@@ -522,16 +544,24 @@ ensure_atomic_wifi_psk() {
         fi
     fi
 
-    ep_locked=0
-    if acquire_cmuboot_rw_lock "$ep_lock" 30; then
-        ep_locked=1
+    if ! acquire_cmuboot_rw_lock "$ep_lock" 30; then
+        # Fail closed if lock acquisition timed out: return already-published PSK if present,
+        # otherwise refuse to write unlocked so two callers can never diverge.
+        if [ -f "$ep_file" ] && [ ! -L "$ep_file" ] && [ -r "$ep_file" ]; then
+            ep_cur=$(head -n 1 "$ep_file" 2>/dev/null | tr -d '\r\n')
+            if validate_wifi_psk "$ep_cur"; then
+                printf '%s\n' "$ep_cur"
+                return 0
+            fi
+        fi
+        return 1
     fi
 
     # Re-check inside lock in case a concurrent caller just published the PSK
     if [ -f "$ep_file" ] && [ ! -L "$ep_file" ] && [ -r "$ep_file" ]; then
         ep_cur=$(head -n 1 "$ep_file" 2>/dev/null | tr -d '\r\n')
         if validate_wifi_psk "$ep_cur"; then
-            [ "$ep_locked" -eq 1 ] && release_cmuboot_rw_lock "$ep_lock"
+            release_cmuboot_rw_lock "$ep_lock"
             printf '%s\n' "$ep_cur"
             return 0
         fi
@@ -546,12 +576,12 @@ ensure_atomic_wifi_psk() {
         if ( umask 077 && printf '%s\n' "$ep_val" > "$ep_tmp" ) 2>/dev/null; then
             mv -f "$ep_tmp" "$ep_file" 2>/dev/null || rm -f "$ep_tmp" 2>/dev/null || true
         fi
-        [ "$ep_locked" -eq 1 ] && release_cmuboot_rw_lock "$ep_lock"
+        release_cmuboot_rw_lock "$ep_lock"
         printf '%s\n' "$ep_val"
         return 0
     fi
 
-    [ "$ep_locked" -eq 1 ] && release_cmuboot_rw_lock "$ep_lock"
+    release_cmuboot_rw_lock "$ep_lock"
     return 1
 }
 
