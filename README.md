@@ -7,14 +7,14 @@ Build, test, and run custom dashboard apps without compiling a Linux kernel or r
 ## 3-Command Quick Start
 
 ```bash
-# 1. Run all Rust tests + strict zero-brick safety gate
+# 1. Run all Rust tests + strict 18-check zero-brick safety gate
 ./scripts/check-safety-invariants.sh --strict
 
-# 2. Run offline FAT32 USB bootstrapper regression suites
-./boot/usb-bootstrapper/tests/test-greenlight-bootstrap.sh
+# 2. Spin up a local virtual CMU (PROTOCOL_V1) & run 1:1 live conformance
+cargo run --release --bin mzd-vm -- run -- /bin/sh -c 'cargo run --release --quiet --bin mzd-check -- live --test-sim-interlocks'
 
-# 3. Cross-compile static ARMv7 mzd-boot for Mazda Connect Gen-1
-cargo build --release --target armv7-unknown-linux-musleabihf --bin mzd-boot
+# 3. Pack a guest binary onto a pinned mzd-kit-base FAT32 Live-USB (<2 s, zero kernel build)
+cargo run --release --bin mzd-pack -- pack --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb
 ```
 
 ## Repository Layout
@@ -24,7 +24,7 @@ cargo build --release --target armv7-unknown-linux-musleabihf --bin mzd-boot
 | `boot/` | **Live (Wave A)** | Zero-SPI-NOR dual-boot & Fast Live-USB kexec (`mzd-boot-*`), Stock 3.0.35 carrier (`mzd-carrier`), atomic `/dev/ffx00` Split-TOOB tool (`mzd-option-a2-ffx00`), and zero-serial FAT32 `usb-bootstrapper/` |
 | `bsp/` | **Live (Wave B)** | Mainline Linux 7.3.7 i.MX6Q DTS/patches, `mzd-vpu` (CODA960), `mzd-cam` (60p VDIC), `mzd-persist`, and reproducible `mzd-kit-base` image builder |
 | `mzdd/` | Wave B | Vehicle HAL daemon (`mzdd`), Mazda Gen-1 VIP SPI / GPIO / TAU backend, crash-proof DRM-master Reverse failover, and desktop simulator (`mzdd-sim`) |
-| `sdk/` | Wave C | Versioned wire contract (`mzd-protocol`), local virtual CMU (`mzd-vm`), ABI/GLSL checker (`mzd-check`), 2-second Live-USB bundler (`mzd-pack`), and `hello-cmu` starter |
+| `sdk/` | **Live (Wave C)** | Binary wire contract (`mzd-protocol`), CLI (`mzdctl`), virtual CMU (`mzd-vm`), ABI/GLSL checker (`mzd-check`), 2 s packer (`mzd-pack`), and `hello-cmu` starters |
 
 ## Clean Vehicle API (`/run/mzd/*`)
 

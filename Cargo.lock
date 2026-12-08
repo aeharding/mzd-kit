@@ -55,8 +55,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mzd-check"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "mzd-pack",
+ "mzd-protocol",
+]
+
+[[package]]
 name = "mzd-option-a2-ffx00"
 version = "0.2.0"
+
+[[package]]
+name = "mzd-pack"
+version = "0.2.0"
+dependencies = [
+ "mzd-boot-kexec",
+ "mzd-option-a2-ffx00",
+]
 
 [[package]]
 name = "mzd-persist"
@@ -72,6 +89,16 @@ name = "mzd-protocol"
 version = "0.2.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "mzd-vm"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "mzd-check",
+ "mzd-protocol",
+ "mzdctl",
 ]
 
 [[package]]

@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `mzd-check` CLI — Static ABI/GLSL/manifest checker & live `PROTOCOL_V1` conformance suite.
+
+use mzd_check::{GlibcVersion, LiveCheckOptions, check_elf_file, check_glsl_file, run_live_checks};
+use mzd_pack::manifest::parse_guest_manifest;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn print_usage() {
+    println!(
+        "\
+mzd-check {} — ABI, GLSL ES 1.00 & Live PROTOCOL_V1 Conformance Checker
+
+USAGE:
+  mzd-check elf      <BINARY> [--max-glibc 2.34]
+  mzd-check glsl     <FILE...>
+  mzd-check manifest <mzd-guest.toml>
+  mzd-check package  <mzd-guest.toml> [--max-glibc 2.34]
+  mzd-check live     [--run-dir <DIR>] [--max-shm-ns 250] [--require-healthy] [--test-sim-interlocks]
+",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn parse_glibc_arg(raw: &str) -> Result<GlibcVersion, String> {
+    let mut parts = raw.split('.');
+    let major = parts
+        .next()
+        .ok_or_else(|| format!("invalid glibc version `{raw}`"))?
+        .parse::<u32>()
+        .map_err(|_| format!("invalid glibc version `{raw}`"))?;
+    let minor = parts
+        .next()
+        .ok_or_else(|| format!("invalid glibc version `{raw}`"))?
+        .parse::<u32>()
+        .map_err(|_| format!("invalid glibc version `{raw}`"))?;
+    let patch = match parts.next() {
+        Some(p) => p
+            .parse::<u32>()
+            .map_err(|_| format!("invalid glibc version `{raw}`"))?,
+        None => 0,
+    };
+    Ok(GlibcVersion(major, minor, patch))
+}
+
+fn cmd_elf(args: &[String]) -> i32 {
+    let mut bin: Option<PathBuf> = None;
+    let mut max_glibc = GlibcVersion(2, 34, 0);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max-glibc" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing value for --max-glibc");
+                    return 2;
+                };
+                match parse_glibc_arg(v) {
+                    Ok(g) => max_glibc = g,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 2;
+                    }
+                }
+            }
+            p if !p.starts_with('-') => bin = Some(PathBuf::from(p)),
+            other => {
+                eprintln!("error: unknown argument `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(bin) = bin else {
+        eprintln!("error: missing ELF binary path");
+        return 2;
+    };
+    match check_elf_file(&bin, max_glibc) {
+        Ok(rep) => {
+            if rep.is_ok() {
+                println!(
+                    "MZD_CHECK_ELF_OK: {} cpu={:?} max_glibc={:?} needed={}",
+                    bin.display(),
+                    rep.cpu_name,
+                    rep.max_glibc_found.map(|g| g.to_string()),
+                    rep.needed_libs.len()
+                );
+                0
+            } else {
+                for v in &rep.violations {
+                    eprintln!("MZD_CHECK_ELF_FAIL: {v}");
+                }
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("MZD_CHECK_ELF_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_glsl(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("error: provide one or more shader/source paths");
+        return 2;
+    }
+    let mut total_shaders = 0usize;
+    let mut failures = 0usize;
+    for p in args {
+        match check_glsl_file(Path::new(p)) {
+            Ok(rep) => {
+                total_shaders += rep.shaders_checked;
+                for v in &rep.violations {
+                    eprintln!("MZD_CHECK_GLSL_FAIL: {v}");
+                    failures += 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("MZD_CHECK_GLSL_FAIL: {e}");
+                failures += 1;
+            }
+        }
+    }
+    if failures == 0 {
+        println!(
+            "MZD_CHECK_GLSL_OK: shaders={total_shaders} files={}",
+            args.len()
+        );
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_manifest(args: &[String]) -> i32 {
+    let Some(path) = args.first() else {
+        eprintln!("error: missing mzd-guest.toml path");
+        return 2;
+    };
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("MZD_CHECK_MANIFEST_FAIL: {e}");
+            return 1;
+        }
+    };
+    match parse_guest_manifest(&text) {
+        Ok(m) => {
+            println!(
+                "MZD_CHECK_MANIFEST_OK: id={} name=\"{}\" board={} entrypoint={}",
+                m.id,
+                m.name,
+                m.board,
+                m.entrypoint.display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("MZD_CHECK_MANIFEST_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_package(args: &[String]) -> i32 {
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut max_glibc = GlibcVersion(2, 34, 0);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max-glibc" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing value for --max-glibc");
+                    return 2;
+                };
+                match parse_glibc_arg(v) {
+                    Ok(g) => max_glibc = g,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 2;
+                    }
+                }
+            }
+            p if !p.starts_with('-') => manifest_path = Some(PathBuf::from(p)),
+            other => {
+                eprintln!("error: unknown argument `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(mpath) = manifest_path else {
+        eprintln!("error: missing mzd-guest.toml path");
+        return 2;
+    };
+    let text = match fs::read_to_string(&mpath) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("MZD_CHECK_PKG_FAIL: {e}");
+            return 1;
+        }
+    };
+    let guest = match parse_guest_manifest(&text) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("MZD_CHECK_PKG_FAIL: {e}");
+            return 1;
+        }
+    };
+    let base_dir = mpath.parent().unwrap_or_else(|| Path::new("."));
+    let bin_path = guest.host_entrypoint_path(base_dir);
+    match check_elf_file(&bin_path, max_glibc) {
+        Ok(rep) if rep.is_ok() => {
+            println!(
+                "MZD_CHECK_PKG_OK: id={} bin={} max_glibc={:?}",
+                guest.id,
+                bin_path.display(),
+                rep.max_glibc_found.map(|g| g.to_string())
+            );
+            0
+        }
+        Ok(rep) => {
+            for v in rep.violations {
+                eprintln!("MZD_CHECK_PKG_FAIL: {v}");
+            }
+            1
+        }
+        Err(e) => {
+            eprintln!("MZD_CHECK_PKG_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_live(args: &[String]) -> i32 {
+    let mut opts = LiveCheckOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--run-dir" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing value for --run-dir");
+                    return 2;
+                };
+                opts.run_dir = PathBuf::from(v);
+            }
+            "--max-shm-ns" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: missing value for --max-shm-ns");
+                    return 2;
+                };
+                match v.parse::<f64>() {
+                    Ok(n) if n > 0.0 => opts.max_shm_ns = n,
+                    _ => {
+                        eprintln!("error: invalid --max-shm-ns `{v}`");
+                        return 2;
+                    }
+                }
+            }
+            "--require-healthy" => opts.require_healthy = true,
+            "--test-sim-interlocks" | "--interlocks" => opts.test_sim_interlocks = true,
+            other => {
+                eprintln!("error: unknown argument `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let rep = run_live_checks(&opts);
+    for p in &rep.passed {
+        println!("  [PASS] {p}");
+    }
+    for f in &rep.failures {
+        eprintln!("  [FAIL] {f}");
+    }
+    if rep.is_ok() {
+        println!(
+            "MZD_CHECK_LIVE_OK: passed={} shm_ns={:.1}",
+            rep.passed.len(),
+            rep.shm_ns_per_read
+        );
+        0
+    } else {
+        eprintln!("MZD_CHECK_LIVE_FAIL: failures={}", rep.failures.len());
+        1
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!("mzd-check {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let code = match args[0].as_str() {
+        "elf" => cmd_elf(&args[1..]),
+        "glsl" => cmd_glsl(&args[1..]),
+        "manifest" => cmd_manifest(&args[1..]),
+        "package" => cmd_package(&args[1..]),
+        "live" => cmd_live(&args[1..]),
+        other => {
+            eprintln!("error: unknown subcommand `{other}`");
+            print_usage();
+            2
+        }
+    };
+    ExitCode::from(code as u8)
+}

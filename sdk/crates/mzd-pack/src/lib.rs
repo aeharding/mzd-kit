@@ -1,0 +1,641 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `mzd-pack` — Zero-kernel-compile ~2-second guest overlay packer for `mzd-kit`.
+//!
+//! Combines a pinned `mzd-kit-base-<ver>.tar.zst` (verified against `mzd-kit.lock`) with a
+//! compiled guest binary + assets described in `mzd-guest.toml`, producing a 4-byte-aligned
+//! Linux `newc` CPIO guest overlay appended directly onto the base initramfs (`0x1C00_0000`).
+//!
+//! Emits BOTH:
+//! - A ready-to-drop plain FAT32 Live-USB directory (`cmu-boot.toml` validated through
+//!   `mzd_boot_kexec::manifest::parse_manifest`, `zImage`, DTB, separate guest `initramfs`,
+//!   and `SHA256SUMS`)
+//! - A Split-TOOB / update bundle (`zImage-dtb` + separate guest `initramfs` verified under the
+//!   `17.808 MiB` safe IBC `/dev/ffx00` ceiling, `update-manifest.toml`, and `SHA256SUMS`).
+
+#![forbid(unsafe_code)]
+
+pub mod manifest;
+pub mod tar;
+
+use crate::manifest::{
+    GuestManifest, KitLock, PackManifestError, format_kit_lock, parse_guest_manifest_with_options,
+    parse_kit_lock,
+};
+use crate::tar::{TarError, parse_base_tarball_bytes};
+use mzd_boot_kexec::manifest::{LiveUsbManifest, parse_manifest};
+use mzd_boot_kexec::sha256::{Digest, Sha256};
+use option_a2_ffx00::cpio::{
+    CPIO_MODE_REG_EXEC, CPIO_MODE_REG_RO, CpioEntry, build_newc_archive, concat_pad_len,
+};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Safe IBC `/dev/ffx00` Split-TOOB combined ceiling (`36,472 * 512 = 18,673,664 B` = 17.808 MiB).
+pub const SPLIT_TOOB_SAFE_IBC_CAP_BYTES: usize = 36_472 * 512;
+/// Maximum type=0 `zImage+dtb` ceiling (`0x1080_0000 - 0x1000_8000 = 8,355,840 B`).
+pub const SPLIT_TOOB_TYPE0_MAX_BYTES: usize = 8_355_840;
+/// Maximum total guest overlay raw payload cap (32 MiB).
+pub const MAX_GUEST_OVERLAY_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of asset files inside a single guest overlay.
+pub const MAX_GUEST_ASSET_FILES: usize = 1024;
+
+/// Output artifact format emitted by `mzd-pack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    LiveUsb,
+    SplitToob,
+    Both,
+}
+
+/// Packing options.
+#[derive(Debug, Clone)]
+pub struct PackOptions {
+    pub guest_dir: PathBuf,
+    pub guest_manifest_path: PathBuf,
+    pub lock_path: PathBuf,
+    pub base_bundle_override: Option<PathBuf>,
+    pub out_dir: PathBuf,
+    pub format: OutputFormat,
+    pub allow_host_binary: bool,
+    pub allow_bench_cmdline: bool,
+}
+
+/// Summary returned after a successful pack run.
+#[derive(Debug, Clone)]
+pub struct PackReport {
+    pub guest_id: String,
+    pub kit_version: String,
+    pub profile: String,
+    pub format: OutputFormat,
+    pub guest_overlay_cpio_bytes: usize,
+    pub final_initramfs_bytes: usize,
+    pub zimage_bytes: usize,
+    pub dtb_bytes: usize,
+    pub elapsed: Duration,
+    pub live_usb_dir: Option<PathBuf>,
+    pub split_toob_dir: Option<PathBuf>,
+    pub verified_manifest: Option<LiveUsbManifest>,
+}
+
+/// Unified fail-closed error type for `mzd-pack`.
+#[derive(Debug)]
+pub enum PackError {
+    Io(String),
+    Manifest(PackManifestError),
+    Tar(TarError),
+    Integrity(String),
+    Safety(String),
+}
+
+impl fmt::Display for PackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(s) => write!(f, "I/O error: {s}"),
+            Self::Manifest(e) => write!(f, "manifest error: {e}"),
+            Self::Tar(e) => write!(f, "base bundle tar error: {e}"),
+            Self::Integrity(s) => write!(f, "integrity error: {s}"),
+            Self::Safety(s) => write!(f, "safety violation: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for PackError {}
+
+impl From<PackManifestError> for PackError {
+    fn from(e: PackManifestError) -> Self {
+        Self::Manifest(e)
+    }
+}
+
+impl From<TarError> for PackError {
+    fn from(e: TarError) -> Self {
+        Self::Tar(e)
+    }
+}
+
+fn read_regular_no_symlink(path: &Path, max_bytes: usize) -> Result<Vec<u8>, PackError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| PackError::Io(format!("stat {}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(PackError::Safety(format!(
+            "refusing non-regular or symlink path: {}",
+            path.display()
+        )));
+    }
+    if meta.len() as usize > max_bytes {
+        return Err(PackError::Safety(format!(
+            "file {} exceeds cap {} bytes ({} bytes)",
+            path.display(),
+            max_bytes,
+            meta.len()
+        )));
+    }
+    fs::read(path).map_err(|e| PackError::Io(format!("read {}: {e}", path.display())))
+}
+
+/// Verify that `bytes` is a 32-bit little-endian ARM ELF (`ELFCLASS32`, `ELFDATA2LSB`, `EM_ARM = 40`).
+pub fn is_valid_arm32_elf(bytes: &[u8]) -> bool {
+    if bytes.len() < 52 {
+        return false;
+    }
+    if &bytes[0..4] != b"\x7fELF" || bytes[4] != 1 || bytes[5] != 1 {
+        return false;
+    }
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    e_machine == 40
+}
+
+fn sha256_bytes(data: &[u8]) -> Digest {
+    Sha256::hash_bytes(data)
+}
+
+struct ExtractedBase {
+    zimage: Vec<u8>,
+    dtb_name: String,
+    dtb: Vec<u8>,
+    initramfs_name: String,
+    initramfs: Vec<u8>,
+}
+
+fn extract_and_verify_base(bundle_path: &Path, lock: &KitLock) -> Result<ExtractedBase, PackError> {
+    // Verify lock SHA-256 BEFORE decompressing or parsing a single untrusted byte (zero TOCTOU).
+    let raw_bundle = read_regular_no_symlink(bundle_path, 128 * 1024 * 1024)?;
+    let actual_sha = sha256_bytes(&raw_bundle);
+    if actual_sha != lock.base_sha256 {
+        return Err(PackError::Integrity(format!(
+            "base bundle SHA-256 mismatch for {}: expected {}, got {}",
+            bundle_path.display(),
+            lock.base_sha256.to_hex(),
+            actual_sha.to_hex()
+        )));
+    }
+    let entries = parse_base_tarball_bytes(&raw_bundle)?;
+
+    // Strip leading single root folder `mzd-kit-base-<ver>/` consistently.
+    let mut normalized: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (k, v) in entries {
+        let stripped = match k.split_once('/') {
+            Some((_root, rest)) if !rest.is_empty() => rest.to_string(),
+            _ => k,
+        };
+        if normalized.insert(stripped.clone(), v).is_some() {
+            return Err(PackError::Integrity(format!(
+                "duplicate normalized base entry `{stripped}`"
+            )));
+        }
+    }
+
+    // Fail-closed verification of SHA256SUMS inside the base bundle.
+    let sums_bytes = normalized
+        .get("SHA256SUMS")
+        .ok_or_else(|| PackError::Integrity("base bundle missing SHA256SUMS".to_string()))?;
+    let sums_text = std::str::from_utf8(sums_bytes)
+        .map_err(|_| PackError::Integrity("base bundle SHA256SUMS is not UTF-8".to_string()))?;
+    let mut checked_entries = 0usize;
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (hex, rel) = line
+            .split_once("  ")
+            .ok_or_else(|| PackError::Integrity(format!("malformed SHA256SUMS line `{line}`")))?;
+        let expected = Digest::from_hex(hex).map_err(|_| {
+            PackError::Integrity(format!("invalid SHA-256 hex in SHA256SUMS: `{hex}`"))
+        })?;
+        let payload = normalized.get(rel).ok_or_else(|| {
+            PackError::Integrity(format!("SHA256SUMS entry `{rel}` missing from base bundle"))
+        })?;
+        let got = sha256_bytes(payload);
+        if got != expected {
+            return Err(PackError::Integrity(format!(
+                "base bundle component `{rel}` SHA-256 mismatch"
+            )));
+        }
+        checked_entries += 1;
+    }
+    if checked_entries < 3 {
+        return Err(PackError::Integrity(
+            "base bundle SHA256SUMS verified fewer than 3 components".to_string(),
+        ));
+    }
+
+    let zimage = normalized
+        .remove("zImage")
+        .ok_or_else(|| PackError::Integrity("base bundle missing zImage".to_string()))?;
+
+    let dtb_key = normalized
+        .keys()
+        .find(|k| k.starts_with("dtb/") && k.ends_with(".dtb"))
+        .cloned()
+        .ok_or_else(|| PackError::Integrity("base bundle missing dtb/*.dtb".to_string()))?;
+    let dtb_name = dtb_key
+        .rsplit('/')
+        .next()
+        .unwrap_or("imx6q-mazda-cmu.dtb")
+        .to_string();
+    let dtb = normalized
+        .remove(&dtb_key)
+        .ok_or_else(|| PackError::Integrity("failed to extract dtb".to_string()))?;
+
+    let initramfs_key = normalized
+        .keys()
+        .find(|k| k.starts_with("initramfs/"))
+        .cloned()
+        .ok_or_else(|| PackError::Integrity("base bundle missing initramfs/*".to_string()))?;
+    let initramfs_name = initramfs_key
+        .rsplit('/')
+        .next()
+        .unwrap_or("initramfs.cpio")
+        .to_string();
+    let initramfs = normalized
+        .remove(&initramfs_key)
+        .ok_or_else(|| PackError::Integrity("failed to extract initramfs".to_string()))?;
+
+    Ok(ExtractedBase {
+        zimage,
+        dtb_name,
+        dtb,
+        initramfs_name,
+        initramfs,
+    })
+}
+
+fn collect_asset_files(
+    guest_root: &Path,
+    rel: &Path,
+    guest_id: &str,
+    out: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut usize,
+) -> Result<(), PackError> {
+    let full = guest_root.join(rel);
+    let meta = fs::symlink_metadata(&full)
+        .map_err(|e| PackError::Io(format!("stat asset {}: {e}", full.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(PackError::Safety(format!(
+            "refusing symlink in guest assets: {}",
+            full.display()
+        )));
+    }
+    if meta.is_file() {
+        if out.len() >= MAX_GUEST_ASSET_FILES {
+            return Err(PackError::Safety(format!(
+                "guest assets exceed cap of {MAX_GUEST_ASSET_FILES} files"
+            )));
+        }
+        let data = read_regular_no_symlink(&full, MAX_GUEST_OVERLAY_BYTES)?;
+        *total_bytes = total_bytes.saturating_add(data.len());
+        if *total_bytes > MAX_GUEST_OVERLAY_BYTES {
+            return Err(PackError::Safety(format!(
+                "guest overlay exceeds {} bytes cap",
+                MAX_GUEST_OVERLAY_BYTES
+            )));
+        }
+        let rel_str = rel
+            .to_str()
+            .ok_or_else(|| PackError::Safety("non-UTF-8 asset path".to_string()))?;
+        let cpio_path = format!("usr/share/mzd/guest/{guest_id}/{rel_str}");
+        out.insert(cpio_path, data);
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut children: Vec<PathBuf> = fs::read_dir(&full)
+            .map_err(|e| PackError::Io(format!("read_dir {}: {e}", full.display())))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| PackError::Io(format!("read_dir entry {}: {e}", full.display())))?
+            .into_iter()
+            .map(|e| e.file_name().into())
+            .collect();
+        children.sort();
+        for name in children {
+            let child_rel = rel.join(&name);
+            collect_asset_files(guest_root, &child_rel, guest_id, out, total_bytes)?;
+        }
+        return Ok(());
+    }
+    Err(PackError::Safety(format!(
+        "unsupported special file in guest assets: {}",
+        full.display()
+    )))
+}
+
+fn build_guest_launcher_script(guest: &GuestManifest) -> Vec<u8> {
+    let mut script = format!(
+        "#!/bin/sh\n# Auto-generated by mzd-pack for guest `{}`\nexport MZD_GUEST_ID='{}'\nexport MZD_GUEST_DIR='/var/lib/mzd/guest/{}'\nexport MZD_RUN_DIR='/run/mzd'\nmkdir -p \"$MZD_GUEST_DIR\" 2>/dev/null || true\nexec /bin/mzd-guest",
+        guest.id, guest.id, guest.id
+    );
+    for arg in &guest.args {
+        script.push_str(" '");
+        script.push_str(arg);
+        script.push('\'');
+    }
+    script.push('\n');
+    script.into_bytes()
+}
+
+/// Build the deterministic SVR4 `newc` CPIO overlay for a guest binary + manifest + launcher + assets.
+pub fn build_guest_overlay_cpio(
+    guest_root: &Path,
+    guest: &GuestManifest,
+    guest_toml_raw: &[u8],
+    allow_host_binary: bool,
+) -> Result<Vec<u8>, PackError> {
+    let entry_path = guest.host_entrypoint_path(guest_root);
+    let bin_bytes = read_regular_no_symlink(&entry_path, MAX_GUEST_OVERLAY_BYTES)?;
+    if bin_bytes.is_empty() {
+        return Err(PackError::Safety(format!(
+            "guest entrypoint binary is empty: {}",
+            entry_path.display()
+        )));
+    }
+    if !allow_host_binary && !is_valid_arm32_elf(&bin_bytes) {
+        return Err(PackError::Safety(format!(
+            "guest entrypoint {} is not a 32-bit little-endian ARM ELF (pass --allow-host-binary only for host tests)",
+            entry_path.display()
+        )));
+    }
+
+    let mut total_bytes = bin_bytes.len() + guest_toml_raw.len();
+    let mut assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for rel in &guest.assets {
+        collect_asset_files(guest_root, rel, &guest.id, &mut assets, &mut total_bytes)?;
+    }
+
+    let launcher_bytes = build_guest_launcher_script(guest);
+
+    let mut entries: Vec<CpioEntry<'_>> = Vec::with_capacity(3 + assets.len());
+    entries.push(CpioEntry {
+        name: "bin/mzd-guest",
+        mode: CPIO_MODE_REG_EXEC,
+        data: &bin_bytes,
+    });
+    entries.push(CpioEntry {
+        name: "etc/mzd/guest-start.sh",
+        mode: CPIO_MODE_REG_EXEC,
+        data: &launcher_bytes,
+    });
+    entries.push(CpioEntry {
+        name: "etc/mzd/guest.toml",
+        mode: CPIO_MODE_REG_RO,
+        data: guest_toml_raw,
+    });
+    for (cpio_path, data) in &assets {
+        entries.push(CpioEntry {
+            name: cpio_path.as_str(),
+            mode: CPIO_MODE_REG_RO,
+            data: data.as_slice(),
+        });
+    }
+
+    build_newc_archive(&entries).map_err(|e| PackError::Safety(format!("CPIO build failed: {e}")))
+}
+
+/// Concatenate a 4-byte-aligned Linux `newc` CPIO guest overlay directly behind `base_initramfs`.
+pub fn append_overlay_to_initramfs(base_initramfs: &[u8], overlay_cpio: &[u8]) -> Vec<u8> {
+    let pad = concat_pad_len(base_initramfs.len());
+    let mut combined = Vec::with_capacity(base_initramfs.len() + pad + overlay_cpio.len());
+    combined.extend_from_slice(base_initramfs);
+    combined.resize(base_initramfs.len() + pad, 0u8);
+    combined.extend_from_slice(overlay_cpio);
+    combined
+}
+
+fn write_file_strict(path: &Path, bytes: &[u8]) -> Result<(), PackError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| PackError::Io(format!("mkdir {}: {e}", parent.display())))?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(PackError::Safety(format!(
+            "refusing to overwrite symlink: {}",
+            path.display()
+        )));
+    }
+    fs::write(path, bytes).map_err(|e| PackError::Io(format!("write {}: {e}", path.display())))
+}
+
+fn write_sha256sums(dir: &Path, files: &[(&str, Digest)]) -> Result<(), PackError> {
+    let mut lines = String::new();
+    let mut sorted: Vec<(&str, Digest)> = files.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, digest) in sorted {
+        lines.push_str(&format!("{}  {}\n", digest.to_hex(), name));
+    }
+    write_file_strict(&dir.join("SHA256SUMS"), lines.as_bytes())
+}
+
+/// Execute the full zero-kernel-compile guest pack pipeline.
+pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
+    let t0 = Instant::now();
+    let guest_raw = read_regular_no_symlink(&opts.guest_manifest_path, 64 * 1024)?;
+    let guest_text = std::str::from_utf8(&guest_raw)
+        .map_err(|_| PackError::Integrity("mzd-guest.toml is not valid UTF-8".to_string()))?;
+    let guest = parse_guest_manifest_with_options(guest_text, opts.allow_bench_cmdline)?;
+
+    let lock_raw = read_regular_no_symlink(&opts.lock_path, 64 * 1024)?;
+    let lock_text = std::str::from_utf8(&lock_raw)
+        .map_err(|_| PackError::Integrity("mzd-kit.lock is not valid UTF-8".to_string()))?;
+    let lock = parse_kit_lock(lock_text)?;
+
+    let bundle_path = match &opts.base_bundle_override {
+        Some(p) => p.clone(),
+        None => opts
+            .lock_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(&lock.base_bundle),
+    };
+    let base = extract_and_verify_base(&bundle_path, &lock)?;
+    let overlay_cpio =
+        build_guest_overlay_cpio(&opts.guest_dir, &guest, &guest_raw, opts.allow_host_binary)?;
+    let final_initramfs = append_overlay_to_initramfs(&base.initramfs, &overlay_cpio);
+
+    let zimage_sha = sha256_bytes(&base.zimage);
+    let dtb_sha = sha256_bytes(&base.dtb);
+    let initramfs_sha = sha256_bytes(&final_initramfs);
+
+    let mut live_usb_dir = None;
+    let mut split_toob_dir = None;
+    let mut verified_manifest = None;
+
+    if matches!(opts.format, OutputFormat::LiveUsb | OutputFormat::Both) {
+        let usb_dir = if opts.format == OutputFormat::Both {
+            opts.out_dir.join("live-usb")
+        } else {
+            opts.out_dir.clone()
+        };
+        fs::create_dir_all(&usb_dir)
+            .map_err(|e| PackError::Io(format!("mkdir {}: {e}", usb_dir.display())))?;
+
+        let initramfs_out_name = format!("guest-{}", base.initramfs_name);
+        write_file_strict(&usb_dir.join("zImage"), &base.zimage)?;
+        write_file_strict(&usb_dir.join(&base.dtb_name), &base.dtb)?;
+        write_file_strict(&usb_dir.join(&initramfs_out_name), &final_initramfs)?;
+
+        let mut toml = format!(
+            "schema = 1\nname = \"{}\"\nboard = \"{}\"\nkernel = \"zImage\"\ndtb = \"{}\"\ninitramfs = \"{}\"\n",
+            guest.name, guest.board, base.dtb_name, initramfs_out_name
+        );
+        if let Some(ref extra) = guest.cmdline_extra {
+            toml.push_str(&format!("cmdline = \"{}\"\n", extra));
+        }
+        toml.push_str(&format!(
+            "\n[sha256]\nkernel = \"{}\"\ndtb = \"{}\"\ninitramfs = \"{}\"\n\n[safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n",
+            zimage_sha.to_hex(),
+            dtb_sha.to_hex(),
+            initramfs_sha.to_hex()
+        ));
+
+        // Fail-closed round-trip verification via `mzd-boot-kexec`'s exact manifest parser!
+        let parsed = parse_manifest(&toml).map_err(|e| {
+            PackError::Integrity(format!(
+                "generated cmu-boot.toml failed mzd-boot-kexec manifest verification: {e}"
+            ))
+        })?;
+        let toml_sha = sha256_bytes(toml.as_bytes());
+        write_file_strict(&usb_dir.join("cmu-boot.toml"), toml.as_bytes())?;
+        write_sha256sums(
+            &usb_dir,
+            &[
+                ("zImage", zimage_sha),
+                (base.dtb_name.as_str(), dtb_sha),
+                (initramfs_out_name.as_str(), initramfs_sha),
+                ("cmu-boot.toml", toml_sha),
+            ],
+        )?;
+        live_usb_dir = Some(usb_dir);
+        verified_manifest = Some(parsed);
+    }
+
+    if matches!(opts.format, OutputFormat::SplitToob | OutputFormat::Both) {
+        let toob_dir = if opts.format == OutputFormat::Both {
+            opts.out_dir.join("split-toob")
+        } else {
+            opts.out_dir.clone()
+        };
+        fs::create_dir_all(&toob_dir)
+            .map_err(|e| PackError::Io(format!("mkdir {}: {e}", toob_dir.display())))?;
+
+        let mut zimage_dtb = Vec::with_capacity(base.zimage.len() + base.dtb.len());
+        zimage_dtb.extend_from_slice(&base.zimage);
+        zimage_dtb.extend_from_slice(&base.dtb);
+
+        if zimage_dtb.len() > SPLIT_TOOB_TYPE0_MAX_BYTES {
+            return Err(PackError::Safety(format!(
+                "Split-TOOB type=0 zImage+dtb ({} bytes) exceeds 0x10800000 boundary ({} bytes)",
+                zimage_dtb.len(),
+                SPLIT_TOOB_TYPE0_MAX_BYTES
+            )));
+        }
+        let combined = zimage_dtb.len() + final_initramfs.len();
+        if combined > SPLIT_TOOB_SAFE_IBC_CAP_BYTES {
+            return Err(PackError::Safety(format!(
+                "Split-TOOB combined image ({combined} bytes) exceeds safe IBC /dev/ffx00 cap ({SPLIT_TOOB_SAFE_IBC_CAP_BYTES} bytes)"
+            )));
+        }
+
+        let zimg_dtb_sha = sha256_bytes(&zimage_dtb);
+        let initrd_name = format!("guest-{}", base.initramfs_name);
+        write_file_strict(&toob_dir.join("zImage-dtb"), &zimage_dtb)?;
+        write_file_strict(&toob_dir.join(&initrd_name), &final_initramfs)?;
+
+        let update_toml = format!(
+            "schema = 1\nlayout = \"split-toob\"\nguest_id = \"{}\"\nkit_version = \"{}\"\nprofile = \"{}\"\ntype0_kernel_dtb = \"zImage-dtb\"\ntype1_initrd = \"{}\"\ninitrd_load_addr = \"0x1C000000\"\ntype0_bytes = {}\ntype1_bytes = {}\n\n[sha256]\ntype0_kernel_dtb = \"{}\"\ntype1_initrd = \"{}\"\n",
+            guest.id,
+            lock.kit_version,
+            lock.profile,
+            initrd_name,
+            zimage_dtb.len(),
+            final_initramfs.len(),
+            zimg_dtb_sha.to_hex(),
+            initramfs_sha.to_hex()
+        );
+        let update_sha = sha256_bytes(update_toml.as_bytes());
+        write_file_strict(
+            &toob_dir.join("update-manifest.toml"),
+            update_toml.as_bytes(),
+        )?;
+        write_sha256sums(
+            &toob_dir,
+            &[
+                ("zImage-dtb", zimg_dtb_sha),
+                (initrd_name.as_str(), initramfs_sha),
+                ("update-manifest.toml", update_sha),
+            ],
+        )?;
+        split_toob_dir = Some(toob_dir);
+    }
+
+    Ok(PackReport {
+        guest_id: guest.id,
+        kit_version: lock.kit_version,
+        profile: lock.profile,
+        format: opts.format,
+        guest_overlay_cpio_bytes: overlay_cpio.len(),
+        final_initramfs_bytes: final_initramfs.len(),
+        zimage_bytes: base.zimage.len(),
+        dtb_bytes: base.dtb.len(),
+        elapsed: t0.elapsed(),
+        live_usb_dir,
+        split_toob_dir,
+        verified_manifest,
+    })
+}
+
+/// Generate a pinned `mzd-kit.lock` for a `mzd-kit-base` tarball.
+pub fn write_lock_for_bundle(
+    bundle_path: &Path,
+    kit_version: &str,
+    profile: &str,
+    out_lock: &Path,
+) -> Result<KitLock, PackError> {
+    let raw = read_regular_no_symlink(bundle_path, tar::MAX_BASE_TAR_BYTES)?;
+    let digest = sha256_bytes(&raw);
+    let fname = bundle_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| PackError::Safety("invalid bundle filename".to_string()))?;
+    let lock = KitLock {
+        schema: 1,
+        kit_version: kit_version.to_string(),
+        profile: profile.to_string(),
+        base_bundle: PathBuf::from(fname),
+        base_sha256: digest,
+    };
+    let text = format_kit_lock(&lock);
+    let parsed = parse_kit_lock(&text)?;
+    write_file_strict(out_lock, text.as_bytes())?;
+    Ok(parsed)
+}
+
+/// Verify an already-packed FAT32 Live-USB directory against `cmu-boot.toml` via `mzd-boot-kexec`.
+pub fn verify_live_usb_dir(dir: &Path) -> Result<LiveUsbManifest, PackError> {
+    let raw = read_regular_no_symlink(&dir.join("cmu-boot.toml"), 64 * 1024)?;
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| PackError::Integrity("cmu-boot.toml is not UTF-8".to_string()))?;
+    let manifest = parse_manifest(text)
+        .map_err(|e| PackError::Integrity(format!("cmu-boot.toml parse failed: {e}")))?;
+
+    let k_bytes = read_regular_no_symlink(&dir.join(&manifest.kernel), 64 * 1024 * 1024)?;
+    if sha256_bytes(&k_bytes) != manifest.kernel_sha256 {
+        return Err(PackError::Integrity("kernel SHA-256 mismatch".to_string()));
+    }
+    let d_bytes = read_regular_no_symlink(&dir.join(&manifest.dtb), 2 * 1024 * 1024)?;
+    if sha256_bytes(&d_bytes) != manifest.dtb_sha256 {
+        return Err(PackError::Integrity("dtb SHA-256 mismatch".to_string()));
+    }
+    if let (Some(ir_path), Some(expected)) = (&manifest.initramfs, manifest.initramfs_sha256) {
+        let ir_bytes = read_regular_no_symlink(&dir.join(ir_path), 64 * 1024 * 1024)?;
+        if sha256_bytes(&ir_bytes) != expected {
+            return Err(PackError::Integrity(
+                "initramfs SHA-256 mismatch".to_string(),
+            ));
+        }
+    }
+    Ok(manifest)
+}

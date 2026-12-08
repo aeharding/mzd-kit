@@ -1,0 +1,21 @@
+[package]
+name = "mzd-check"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+rust-version = "1.88"
+description = "1:1 ABI, GLSL ES 1.00 & live PROTOCOL_V1 conformance checker for mzd-kit (identical on mzd-vm and real CMU)"
+
+[lib]
+name = "mzd_check"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mzd-check"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+mzd-pack = { path = "../mzd-pack" }
+mzd-protocol = { path = "../mzd-protocol" }

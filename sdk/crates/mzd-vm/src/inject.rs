@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Human-ergonomic virtual CMU event injection (`0x0F00` `CmdSimInject` binary C-ABI).
+//!
+//! Uses canonical `mzd-protocol` types (`CarKey`, `InputPhase`, `RotaryId`, `SimInject`,
+//! `HalClient`) so every injected frame matches `sdk/include/mzd.h` and `mzdd-sim` bit-for-bit.
+#![forbid(unsafe_code)]
+
+use mzd_protocol::{
+    AckStatus, CameraSignalState, CarKey, HAL_SOCK_FILE, HalAck, HalClient, HalCommand, HalFrame,
+    IgnitionState, InputPhase, MzdInputEvent, ReverseSource, RotaryId, SimInject, VehicleGear,
+    VideoStandard, endpoint_path,
+};
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimAction {
+    Inject(SimInject),
+    ButtonTap(CarKey),
+    SleepMs(u64),
+}
+
+impl SimAction {
+    /// Expand this action into one or more canonical [`HalCommand::SimInject`] commands.
+    pub fn to_commands(&self) -> Vec<HalCommand> {
+        match self {
+            SimAction::Inject(inj) => vec![HalCommand::SimInject(inj.clone())],
+            SimAction::ButtonTap(key) => vec![
+                HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(0, *key, true, 0))),
+                HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(0, *key, false, 0))),
+            ],
+            SimAction::SleepMs(_) => Vec::new(),
+        }
+    }
+}
+
+/// Parse one command tokenized by whitespace (from CLI args, REPL line, or scenario script).
+pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
+    let Some(&cmd) = tokens.first() else {
+        return Err("empty inject command".to_string());
+    };
+    match cmd {
+        "reverse" => {
+            let engaged = parse_on_off(tokens.get(1).copied(), "reverse")?;
+            let source = match tokens.get(2).copied().unwrap_or("sim") {
+                "gpio" => ReverseSource::Gpio,
+                "vip" => ReverseSource::Vip,
+                "sim" | "both" => ReverseSource::Sim,
+                other => return Err(format!("invalid reverse source '{other}' (gpio|vip|sim)")),
+            };
+            Ok(SimAction::Inject(SimInject::Reverse { engaged, source }))
+        }
+        "acc" => {
+            let on = parse_on_off(tokens.get(1).copied(), "acc")?;
+            let ignition = match tokens.get(2).copied() {
+                Some("off") => IgnitionState::Off,
+                Some("acc") => IgnitionState::Acc,
+                Some("on" | "run") => IgnitionState::Run,
+                Some("start") => IgnitionState::Start,
+                Some(other) => {
+                    return Err(format!(
+                        "invalid ignition state '{other}' (off|acc|run|start)"
+                    ));
+                }
+                None => {
+                    if on {
+                        IgnitionState::Run
+                    } else {
+                        IgnitionState::Off
+                    }
+                }
+            };
+            Ok(SimAction::Inject(SimInject::Acc { on, ignition }))
+        }
+        "door-wake" | "door_wake" => Ok(SimAction::Inject(SimInject::DoorUnlockWake)),
+        "battery" => {
+            let raw = tokens
+                .get(1)
+                .ok_or_else(|| "usage: battery <millivolts>".to_string())?;
+            let mv: u16 = raw
+                .parse()
+                .map_err(|_| format!("invalid battery_mv '{raw}'"))?;
+            Ok(SimAction::Inject(SimInject::BatteryMv { mv }))
+        }
+        "vehicle" => {
+            if tokens.len() < 4 {
+                return Err(
+                    "usage: vehicle <kph> <steer_deg> <park|reverse|neutral|drive|low> [brake_on|brake_off]"
+                        .to_string(),
+                );
+            }
+            let kph: f32 = tokens[1]
+                .parse()
+                .map_err(|_| format!("invalid kph '{}'", tokens[1]))?;
+            if !(0.0..=300.0).contains(&kph) {
+                return Err(format!("speed out of range (0..300 kph): {kph}"));
+            }
+            let steer: f32 = tokens[2]
+                .parse()
+                .map_err(|_| format!("invalid steer_deg '{}'", tokens[2]))?;
+            if !(-720.0..=720.0).contains(&steer) {
+                return Err(format!("steering out of range (-720..720 deg): {steer}"));
+            }
+            let gear = match tokens[3] {
+                "unknown" => VehicleGear::Unknown,
+                "park" | "p" | "P" => VehicleGear::Park,
+                "reverse" | "r" | "R" => VehicleGear::Reverse,
+                "neutral" | "n" | "N" => VehicleGear::Neutral,
+                "drive" | "d" | "D" => VehicleGear::Drive,
+                "low" | "l" | "L" => VehicleGear::Low,
+                other => return Err(format!("invalid gear '{other}'")),
+            };
+            let parking_brake = match tokens.get(4).copied().unwrap_or("brake_off") {
+                "brake_on" | "on" | "1" => true,
+                "brake_off" | "off" | "0" => false,
+                other => return Err(format!("invalid parking brake '{other}'")),
+            };
+            Ok(SimAction::Inject(SimInject::Vehicle {
+                speed_kph_x10: (kph * 10.0).round() as u16,
+                steering_deg_x10: (steer * 10.0).round() as i16,
+                gear,
+                parking_brake,
+            }))
+        }
+        "night" => {
+            let night_mode = parse_on_off(tokens.get(1).copied(), "night")?;
+            let dimmer_level = match tokens.get(2) {
+                Some(s) => s
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid dimmer level '{s}' (0..100)"))?
+                    .min(100),
+                None => {
+                    if night_mode {
+                        35
+                    } else {
+                        85
+                    }
+                }
+            };
+            Ok(SimAction::Inject(SimInject::Illumination {
+                night_mode,
+                dimmer_level,
+            }))
+        }
+        "dial" => {
+            if tokens.len() < 3 {
+                return Err("usage: dial <commander|volume> <delta>".to_string());
+            }
+            let id = match tokens[1] {
+                "commander" | "cmd" => RotaryId::Commander,
+                "volume" | "vol" => RotaryId::Volume,
+                other => return Err(format!("invalid dial '{other}' (commander|volume)")),
+            };
+            let delta: i16 = tokens[2]
+                .parse()
+                .map_err(|_| format!("invalid dial delta '{}'", tokens[2]))?;
+            Ok(SimAction::Inject(SimInject::Input(MzdInputEvent::rotary(
+                0, id, delta, 0,
+            ))))
+        }
+        "button" => {
+            if tokens.len() < 2 {
+                return Err("usage: button <key> [down|up|tap]".to_string());
+            }
+            let key = parse_car_key(tokens[1])?;
+            match tokens.get(2).copied().unwrap_or("tap") {
+                "tap" => Ok(SimAction::ButtonTap(key)),
+                "down" => Ok(SimAction::Inject(SimInject::Input(MzdInputEvent::button(
+                    0, key, true, 0,
+                )))),
+                "up" => Ok(SimAction::Inject(SimInject::Input(MzdInputEvent::button(
+                    0, key, false, 0,
+                )))),
+                other => Err(format!("invalid button phase '{other}' (down|up|tap)")),
+            }
+        }
+        "touch" => {
+            if tokens.len() < 4 {
+                return Err("usage: touch <down|move|up|cancel> <x> <y> [slot]".to_string());
+            }
+            let phase = match tokens[1] {
+                "up" => InputPhase::Up,
+                "down" => InputPhase::Down,
+                "move" => InputPhase::Move,
+                "cancel" => InputPhase::Cancel,
+                other => return Err(format!("invalid touch phase '{other}'")),
+            };
+            let x: i16 = tokens[2]
+                .parse()
+                .map_err(|_| format!("invalid touch x '{}'", tokens[2]))?;
+            let y: i16 = tokens[3]
+                .parse()
+                .map_err(|_| format!("invalid touch y '{}'", tokens[3]))?;
+            let slot: u8 = match tokens.get(4) {
+                Some(s) => s.parse().map_err(|_| format!("invalid touch slot '{s}'"))?,
+                None => 0,
+            };
+            Ok(SimAction::Inject(SimInject::Input(MzdInputEvent::touch(
+                0, slot, phase, x, y, 0,
+            ))))
+        }
+        "bose" => {
+            let bose_amp = parse_on_off(tokens.get(1).copied(), "bose")?;
+            Ok(SimAction::Inject(SimInject::AmpProfile { bose_amp }))
+        }
+        "camera" => {
+            let signal = match tokens.get(1).copied() {
+                Some("unknown") => CameraSignalState::Unknown,
+                Some("no-signal" | "nosignal" | "none") => CameraSignalState::NoSignal,
+                Some("locked" | "lock" | "ok") => CameraSignalState::Locked,
+                Some(other) => {
+                    return Err(format!(
+                        "invalid camera signal '{other}' (unknown|no-signal|locked)"
+                    ));
+                }
+                None => {
+                    return Err("usage: camera <unknown|no-signal|locked> [ntsc|pal]".to_string());
+                }
+            };
+            let standard = match tokens.get(2).copied().unwrap_or("ntsc") {
+                "ntsc" => VideoStandard::Ntsc,
+                "pal" => VideoStandard::Pal,
+                "unknown" => VideoStandard::Unknown,
+                other => return Err(format!("invalid video standard '{other}' (ntsc|pal)")),
+            };
+            Ok(SimAction::Inject(SimInject::CameraSignal {
+                signal,
+                standard,
+                power_good: signal == CameraSignalState::Locked,
+            }))
+        }
+        "sleep" => {
+            let raw = tokens
+                .get(1)
+                .ok_or_else(|| "usage: sleep <ms>".to_string())?;
+            let ms: u64 = raw
+                .parse()
+                .map_err(|_| format!("invalid sleep ms '{raw}'"))?;
+            Ok(SimAction::SleepMs(ms))
+        }
+        other => Err(format!(
+            "unknown inject command '{other}' (try: reverse, acc, door-wake, battery, vehicle, night, dial, button, touch, bose, camera, sleep)"
+        )),
+    }
+}
+
+/// Parse a multi-line scenario script (ignoring blank lines and `#` comments).
+pub fn parse_script(text: &str) -> Result<Vec<SimAction>, String> {
+    let mut actions = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let action = parse_command(&tokens).map_err(|e| format!("script line {}: {e}", idx + 1))?;
+        actions.push(action);
+    }
+    Ok(actions)
+}
+
+/// Send a single `SimAction` to a running virtual CMU (`run_dir/hal.sock`).
+pub fn send_action(run_dir: &Path, action: &SimAction, timeout_ms: i32) -> Result<(), String> {
+    if let SimAction::SleepMs(ms) = *action {
+        thread::sleep(Duration::from_millis(ms));
+        return Ok(());
+    }
+    let _ = run_actions(run_dir, std::slice::from_ref(action), timeout_ms)?;
+    Ok(())
+}
+
+/// Execute a sequence of actions over a single persistent `hal.sock` connection.
+pub fn run_actions(
+    run_dir: &Path,
+    actions: &[SimAction],
+    timeout_ms: i32,
+) -> Result<usize, String> {
+    if actions.is_empty() {
+        return Ok(0);
+    }
+    let hal_path = endpoint_path(run_dir, HAL_SOCK_FILE);
+    let mut client = HalClient::connect(&hal_path)
+        .map_err(|e| format!("connect {}: {e}", hal_path.display()))?;
+    client
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking {}: {e}", hal_path.display()))?;
+
+    let timeout = Duration::from_millis(timeout_ms.max(100) as u64);
+    let mut req_id = 1000u32;
+    let mut executed = 0usize;
+    for action in actions {
+        if let SimAction::SleepMs(ms) = *action {
+            thread::sleep(Duration::from_millis(ms));
+        } else {
+            for cmd in action.to_commands() {
+                client
+                    .send_cmd(req_id, true, cmd)
+                    .map_err(|e| format!("send CmdSimInject: {e}"))?;
+                let ack = recv_ack_with_timeout(&mut client, req_id, timeout)?;
+                if ack.status != AckStatus::Ok {
+                    return Err(format!(
+                        "CmdSimInject rejected by virtual CMU ({:?}: {})",
+                        ack.status, ack.detail
+                    ));
+                }
+                req_id = req_id.wrapping_add(1);
+            }
+        }
+        executed += 1;
+    }
+    Ok(executed)
+}
+
+fn recv_ack_with_timeout(
+    client: &mut HalClient,
+    req_id: u32,
+    timeout: Duration,
+) -> Result<HalAck, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match client.try_recv() {
+            Ok(Some(HalFrame::Ack { id, ack })) if id == req_id => return Ok(ack),
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return Err(format!("timed out waiting for Ack id={req_id}"));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(format!("recv Ack frame: {e}")),
+        }
+    }
+}
+
+fn parse_on_off(raw: Option<&str>, name: &str) -> Result<bool, String> {
+    match raw {
+        Some("on" | "1" | "true") => Ok(true),
+        Some("off" | "0" | "false") => Ok(false),
+        Some(other) => Err(format!("invalid {name} value '{other}' (expected on|off)")),
+        None => Err(format!("usage: {name} <on|off>")),
+    }
+}
+
+/// Parse canonical `PROTOCOL_V1` [`CarKey`] names (`0=Nav, 1=Home, 2=Music, 3=Back, 4=Favorites,
+/// 5=CommanderPush, 6..=9=Up/Down/Left/Right, 10..=17=SWC`).
+pub fn parse_car_key(raw: &str) -> Result<CarKey, String> {
+    match raw {
+        "nav" => Ok(CarKey::Nav),
+        "home" => Ok(CarKey::Home),
+        "music" | "audio" => Ok(CarKey::Music),
+        "back" => Ok(CarKey::Back),
+        "fav" | "favorites" | "star" => Ok(CarKey::Favorites),
+        "select" | "enter" | "push" | "commander-push" => Ok(CarKey::CommanderPush),
+        "up" | "commander-up" => Ok(CarKey::CommanderUp),
+        "down" | "commander-down" => Ok(CarKey::CommanderDown),
+        "left" | "commander-left" => Ok(CarKey::CommanderLeft),
+        "right" | "commander-right" => Ok(CarKey::CommanderRight),
+        "swc-vol-up" | "vol-up" => Ok(CarKey::SwcVolUp),
+        "swc-vol-down" | "vol-down" => Ok(CarKey::SwcVolDown),
+        "swc-mute" | "vol-mute" | "mute" => Ok(CarKey::SwcMute),
+        "swc-next" | "track-next" => Ok(CarKey::SwcTrackNext),
+        "swc-prev" | "track-prev" => Ok(CarKey::SwcTrackPrev),
+        "swc-voice" | "voice" => Ok(CarKey::SwcVoice),
+        "swc-answer" | "call-answer" => Ok(CarKey::SwcCallAnswer),
+        "swc-hangup" | "call-hangup" => Ok(CarKey::SwcCallHangup),
+        other => other
+            .parse::<u8>()
+            .ok()
+            .and_then(|v| CarKey::try_from(v).ok())
+            .ok_or_else(|| format!("unknown CarKey '{other}'")),
+    }
+}

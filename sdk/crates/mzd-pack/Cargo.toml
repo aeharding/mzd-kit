@@ -1,0 +1,20 @@
+[package]
+name = "mzd-pack"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+rust-version = "1.88"
+description = "Zero-kernel-compile ~2-second guest overlay packer for mzd-kit FAT32 Live-USB & Split-TOOB images"
+
+[lib]
+name = "mzd_pack"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mzd-pack"
+path = "src/main.rs"
+
+[dependencies]
+mzd-boot-kexec = { path = "../../../boot/crates/mzd-boot-kexec" }
+mzd-option-a2-ffx00 = { path = "../../../boot/crates/mzd-option-a2-ffx00" }

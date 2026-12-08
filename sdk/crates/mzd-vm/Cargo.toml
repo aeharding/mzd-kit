@@ -1,0 +1,24 @@
+[package]
+name = "mzd-vm"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+rust-version = "1.88"
+description = "1-command virtual Mazda Connect Gen-1 CMU runner with built-in PROTOCOL_V1 simulator, Cortex-A9 Docker cgroups & live event injection"
+
+[lib]
+name = "mzd_vm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mzd-vm"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+mzd-protocol = { path = "../mzd-protocol" }
+
+[dev-dependencies]
+mzd-check = { path = "../mzd-check" }
+mzdctl = { path = "../mzdctl" }

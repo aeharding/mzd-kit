@@ -8,6 +8,9 @@ members = [
     "bsp/daemons/mzd-persist",
     "sdk/crates/mzd-protocol",
     "sdk/crates/mzdctl",
+    "sdk/crates/mzd-pack",
+    "sdk/crates/mzd-check",
+    "sdk/crates/mzd-vm",
     "sdk/templates/hello-cmu",
 ]
 resolver = "2"

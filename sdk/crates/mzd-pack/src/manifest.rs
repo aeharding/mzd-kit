@@ -1,0 +1,760 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Strict fail-closed parsers for `mzd-guest.toml` and `mzd-kit.lock`.
+
+#![forbid(unsafe_code)]
+
+use mzd_boot_kexec::sha256::Digest;
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+
+/// Supported schema version for `mzd-guest.toml` and `mzd-kit.lock`.
+pub const SUPPORTED_SCHEMA: u32 = 1;
+/// Maximum allowed TOML manifest file size (64 KiB).
+pub const MAX_TOML_BYTES: u64 = 64 * 1024;
+/// Maximum guest identifier length (`guest-<id>` fits in 48-byte `mzd-persist` vault limit).
+pub const MAX_GUEST_ID_LEN: usize = 42;
+
+/// Manifest parsing or validation error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackManifestError(pub String);
+
+impl fmt::Display for PackManifestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PackManifestError {}
+
+/// Optional `[permissions]` flags from `mzd-guest.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuestPermissions {
+    pub state_shm: bool,
+    pub input_sock: bool,
+    pub hal_sock: bool,
+    pub camera_sock: bool,
+    pub video_sock: bool,
+    pub carplay_sock: bool,
+}
+
+/// Declarative `mzd-guest.toml` guest application manifest (supports both canonical sectioned
+/// `[guest]`/`[runtime]`/`[display]`/`[storage]`/`[permissions]` v1 manifests and flat v1 manifests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestManifest {
+    pub schema: u32,
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub board: String,
+    pub entrypoint: PathBuf,
+    pub args: Vec<String>,
+    pub assets: Vec<PathBuf>,
+    pub cmdline_extra: Option<String>,
+    pub healthy_timeout_ms: Option<u32>,
+    pub quiesce_budget_ms: Option<u32>,
+    pub display_width: Option<u16>,
+    pub display_height: Option<u16>,
+    pub display_refresh_hz: Option<u16>,
+    pub drm_required: Option<bool>,
+    pub storage_quota_mib: Option<u32>,
+    pub permissions: GuestPermissions,
+}
+
+impl GuestManifest {
+    /// Resolve `entrypoint` strictly inside `guest_root` (stripping target `/usr/bin/` or `/bin/`
+    /// install prefix so host paths never escape `guest_root`).
+    pub fn host_entrypoint_path(&self, guest_root: &Path) -> PathBuf {
+        let rel = self
+            .entrypoint
+            .strip_prefix("/usr/bin")
+            .or_else(|_| self.entrypoint.strip_prefix("/bin"))
+            .unwrap_or(&self.entrypoint);
+        guest_root.join(rel)
+    }
+}
+
+/// Pinned `mzd-kit.lock` base-image lockfile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KitLock {
+    pub schema: u32,
+    pub kit_version: String,
+    pub profile: String,
+    pub base_bundle: PathBuf,
+    pub base_sha256: Digest,
+}
+
+fn is_fat32_reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// Validate a guest application identifier (`[a-z0-9][a-z0-9_-]{0,41}`, non-reserved).
+pub fn validate_guest_id(id: &str) -> Result<(), PackManifestError> {
+    let bytes = id.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_GUEST_ID_LEN
+        || !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(PackManifestError(format!(
+            "invalid guest id `{id}` (expected 1..={MAX_GUEST_ID_LEN} lowercase [a-z0-9][a-z0-9_-]*)"
+        )));
+    }
+    if is_fat32_reserved_name(id) {
+        return Err(PackManifestError(format!(
+            "invalid guest id `{id}` (reserved FAT32 device name)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a clean relative POSIX path (no leading `/`, no `..`, no `\`, no control chars).
+pub fn validate_rel_path(raw: &str, key: &str) -> Result<PathBuf, PackManifestError> {
+    if raw.is_empty() || raw.len() > 256 {
+        return Err(PackManifestError(format!(
+            "invalid relative path length for `{key}`"
+        )));
+    }
+    if raw.starts_with('/') || raw.contains('\\') || raw.contains('\0') {
+        return Err(PackManifestError(format!(
+            "`{key}` must be a clean relative POSIX path: `{raw}`"
+        )));
+    }
+    let path = Path::new(raw);
+    let mut comps = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    PackManifestError(format!("non-UTF-8 path segment in `{key}`"))
+                })?;
+                if s.is_empty() || s == "." || s == ".." {
+                    return Err(PackManifestError(format!(
+                        "traversal segment forbidden in `{key}`"
+                    )));
+                }
+                comps += 1;
+            }
+            _ => {
+                return Err(PackManifestError(format!(
+                    "traversal or root component forbidden in `{key}`"
+                )));
+            }
+        }
+    }
+    if comps == 0 {
+        return Err(PackManifestError(format!("empty path for `{key}`")));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_quoted(val: &str, line_no: usize, key: &str) -> Result<String, PackManifestError> {
+    let t = val.trim();
+    if t.len() < 2 || !t.starts_with('"') || !t.ends_with('"') {
+        return Err(PackManifestError(format!(
+            "line {line_no}: expected quoted string for `{key}`"
+        )));
+    }
+    let inner = &t[1..t.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: unsupported escape '\\{other}' in `{key}`"
+                    )));
+                }
+                None => {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: trailing backslash in `{key}`"
+                    )));
+                }
+            }
+        } else if (c as u32) < 0x20 || c as u32 == 0x7f {
+            return Err(PackManifestError(format!(
+                "line {line_no}: control character forbidden in `{key}`"
+            )));
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_string_array(
+    val: &str,
+    line_no: usize,
+    key: &str,
+) -> Result<Vec<String>, PackManifestError> {
+    let t = val.trim();
+    if !t.starts_with('[') || !t.ends_with(']') {
+        return Err(PackManifestError(format!(
+            "line {line_no}: expected array `[...]` for `{key}`"
+        )));
+    }
+    let inner = t[1..t.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => {
+                cur.push(ch);
+                escaped = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+            }
+            ',' if !in_quotes => {
+                let s = cur.trim();
+                if !s.is_empty() {
+                    items.push(parse_quoted(s, line_no, key)?);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if in_quotes {
+        return Err(PackManifestError(format!(
+            "line {line_no}: unterminated string in `{key}`"
+        )));
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        items.push(parse_quoted(tail, line_no, key)?);
+    }
+    Ok(items)
+}
+
+fn validate_arg_token(arg: &str) -> Result<(), PackManifestError> {
+    if arg.is_empty() || arg.len() > 256 {
+        return Err(PackManifestError(
+            "guest arg must be 1..=256 bytes".to_string(),
+        ));
+    }
+    if arg
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'\'' || b == b'\n' || b == b'\r')
+    {
+        return Err(PackManifestError(format!(
+            "guest arg contains forbidden control or quote byte: `{arg}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate extra kernel cmdline tokens (rejects production bench/telnet/mock-GPS flags by default).
+pub fn validate_cmdline_extra(raw: &str, allow_bench: bool) -> Result<(), PackManifestError> {
+    if raw.len() > 512 {
+        return Err(PackManifestError(
+            "cmdline_extra exceeds 512 bytes".to_string(),
+        ));
+    }
+    if raw
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\'')
+    {
+        return Err(PackManifestError(
+            "cmdline_extra contains forbidden control or quote characters".to_string(),
+        ));
+    }
+    if !allow_bench {
+        for tok in raw.split_whitespace() {
+            if matches!(
+                tok,
+                "greenlight.bench=1"
+                    | "greenlight.bench_overlay=1"
+                    | "greenlight.telnet=1"
+                    | "greenlight.bench_gps=1"
+            ) {
+                return Err(PackManifestError(format!(
+                    "production cmdline_extra forbids bench/telnet token `{tok}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate `entrypoint`: either a clean relative path (`hello-cmu`, `bin/app`) or a canonical
+/// target install path under `/usr/bin/` or `/bin/` (still zero `..`, `\`, `\0`, or escapes).
+pub fn validate_entrypoint_path(raw: &str) -> Result<PathBuf, PackManifestError> {
+    if let Some(rest) = raw.strip_prefix("/usr/bin/") {
+        let rel = validate_rel_path(rest, "entrypoint")?;
+        return Ok(Path::new("/usr/bin").join(rel));
+    }
+    if let Some(rest) = raw.strip_prefix("/bin/") {
+        let rel = validate_rel_path(rest, "entrypoint")?;
+        return Ok(Path::new("/bin").join(rel));
+    }
+    validate_rel_path(raw, "entrypoint")
+}
+
+fn parse_bool(val: &str, line_no: usize, key: &str) -> Result<bool, PackManifestError> {
+    match val.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(PackManifestError(format!(
+            "line {line_no}: expected boolean `true`/`false` for `{key}`"
+        ))),
+    }
+}
+
+/// Parse and strictly validate `mzd-guest.toml` (production defaults: `allow_bench_cmdline = false`).
+pub fn parse_guest_manifest(text: &str) -> Result<GuestManifest, PackManifestError> {
+    parse_guest_manifest_with_options(text, false)
+}
+
+/// Parse and strictly validate `mzd-guest.toml` with explicit bench-cmdline policy.
+pub fn parse_guest_manifest_with_options(
+    text: &str,
+    allow_bench_cmdline: bool,
+) -> Result<GuestManifest, PackManifestError> {
+    if text.len() as u64 > MAX_TOML_BYTES {
+        return Err(PackManifestError(format!(
+            "mzd-guest.toml exceeds maximum {MAX_TOML_BYTES} bytes"
+        )));
+    }
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut section = String::from("guest");
+    let mut schema: Option<u32> = None;
+    let mut protocol_version: Option<u32> = None;
+    let mut id: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut license: Option<String> = None;
+    let mut board: Option<String> = None;
+    let mut entrypoint: Option<PathBuf> = None;
+    let mut args: Vec<String> = Vec::new();
+    let mut assets: Vec<PathBuf> = Vec::new();
+    let mut cmdline_extra: Option<String> = None;
+    let mut healthy_timeout_ms: Option<u32> = None;
+    let mut quiesce_budget_ms: Option<u32> = None;
+    let mut display_width: Option<u16> = None;
+    let mut display_height: Option<u16> = None;
+    let mut display_refresh_hz: Option<u16> = None;
+    let mut drm_required: Option<bool> = None;
+    let mut storage_quota_mib: Option<u32> = None;
+    let mut permissions = GuestPermissions::default();
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim();
+            if !matches!(
+                sec,
+                "guest" | "runtime" | "display" | "storage" | "permissions"
+            ) {
+                return Err(PackManifestError(format!(
+                    "line {line_no}: unknown section [{sec}] in mzd-guest.toml"
+                )));
+            }
+            section = sec.to_string();
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| PackManifestError(format!("line {line_no}: expected `key = value`")))?;
+        let key = k.trim();
+        if !seen.insert((section.clone(), key.to_string())) {
+            return Err(PackManifestError(format!(
+                "line {line_no}: duplicate key `[{section}].{key}` in mzd-guest.toml"
+            )));
+        }
+        match (section.as_str(), key) {
+            ("guest", "schema") => {
+                let n = v.trim().parse::<u32>().map_err(|_| {
+                    PackManifestError(format!("line {line_no}: invalid integer for `schema`"))
+                })?;
+                if n != SUPPORTED_SCHEMA {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: unsupported schema {n} (expected {SUPPORTED_SCHEMA})"
+                    )));
+                }
+                schema = Some(n);
+            }
+            ("guest", "id") => {
+                let s = parse_quoted(v, line_no, key)?;
+                validate_guest_id(&s)?;
+                id = Some(s);
+            }
+            ("guest", "name") => {
+                let s = parse_quoted(v, line_no, key)?;
+                if s.is_empty() || s.len() > 80 {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: `name` must be 1..=80 characters"
+                    )));
+                }
+                name = Some(s);
+            }
+            ("guest", "version") => {
+                let s = parse_quoted(v, line_no, key)?;
+                if s.is_empty()
+                    || s.len() > 32
+                    || s.bytes()
+                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: invalid `version` string `{s}`"
+                    )));
+                }
+                version = Some(s);
+            }
+            ("guest", "license") => {
+                let s = parse_quoted(v, line_no, key)?;
+                if s.is_empty() || s.len() > 64 || s.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: invalid `license` string `{s}`"
+                    )));
+                }
+                license = Some(s);
+            }
+            ("guest", "board") => {
+                let s = parse_quoted(v, line_no, key)?;
+                if s != "mazda-gen1" {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: unsupported board `{s}` (expected `mazda-gen1`)"
+                    )));
+                }
+                board = Some(s);
+            }
+            ("guest", "entrypoint") => {
+                let s = parse_quoted(v, line_no, key)?;
+                entrypoint = Some(validate_entrypoint_path(&s)?);
+            }
+            ("guest", "args") => {
+                let arr = parse_string_array(v, line_no, key)?;
+                for a in &arr {
+                    validate_arg_token(a)?;
+                }
+                args = arr;
+            }
+            ("guest", "assets") => {
+                let arr = parse_string_array(v, line_no, key)?;
+                let mut parsed = Vec::with_capacity(arr.len());
+                for item in arr {
+                    parsed.push(validate_rel_path(&item, key)?);
+                }
+                assets = parsed;
+            }
+            ("guest", "cmdline_extra") => {
+                let s = parse_quoted(v, line_no, key)?;
+                if !s.is_empty() {
+                    validate_cmdline_extra(&s, allow_bench_cmdline)?;
+                    cmdline_extra = Some(s);
+                }
+            }
+            ("runtime", "protocol_version") => {
+                let n = v.trim().parse::<u32>().map_err(|_| {
+                    PackManifestError(format!(
+                        "line {line_no}: invalid integer for `protocol_version`"
+                    ))
+                })?;
+                if n != SUPPORTED_SCHEMA {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: unsupported protocol_version {n} (expected {SUPPORTED_SCHEMA})"
+                    )));
+                }
+                protocol_version = Some(n);
+            }
+            ("runtime", "healthy_timeout_ms") => {
+                let n = v.trim().parse::<u32>().map_err(|_| {
+                    PackManifestError(format!(
+                        "line {line_no}: invalid integer for `healthy_timeout_ms`"
+                    ))
+                })?;
+                if !(100..=60_000).contains(&n) {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: `healthy_timeout_ms` out of range (100..=60000)"
+                    )));
+                }
+                healthy_timeout_ms = Some(n);
+            }
+            ("runtime", "quiesce_budget_ms") => {
+                let n = v.trim().parse::<u32>().map_err(|_| {
+                    PackManifestError(format!(
+                        "line {line_no}: invalid integer for `quiesce_budget_ms`"
+                    ))
+                })?;
+                if !(1..=410).contains(&n) {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: `quiesce_budget_ms` out of range (1..=410 ms ACC cut window)"
+                    )));
+                }
+                quiesce_budget_ms = Some(n);
+            }
+            ("display", "width") => {
+                let n = v.trim().parse::<u16>().map_err(|_| {
+                    PackManifestError(format!("line {line_no}: invalid integer for `width`"))
+                })?;
+                if !(1..=4096).contains(&n) {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: display `width` out of range"
+                    )));
+                }
+                display_width = Some(n);
+            }
+            ("display", "height") => {
+                let n = v.trim().parse::<u16>().map_err(|_| {
+                    PackManifestError(format!("line {line_no}: invalid integer for `height`"))
+                })?;
+                if !(1..=4096).contains(&n) {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: display `height` out of range"
+                    )));
+                }
+                display_height = Some(n);
+            }
+            ("display", "refresh_hz") => {
+                let n = v.trim().parse::<u16>().map_err(|_| {
+                    PackManifestError(format!("line {line_no}: invalid integer for `refresh_hz`"))
+                })?;
+                if !(1..=120).contains(&n) {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: display `refresh_hz` out of range"
+                    )));
+                }
+                display_refresh_hz = Some(n);
+            }
+            ("display", "drm_required") => {
+                drm_required = Some(parse_bool(v, line_no, key)?);
+            }
+            ("storage", "quota_mib") => {
+                let n = v.trim().parse::<u32>().map_err(|_| {
+                    PackManifestError(format!("line {line_no}: invalid integer for `quota_mib`"))
+                })?;
+                if !(1..=512).contains(&n) {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: storage `quota_mib` out of range (1..=512 MiB)"
+                    )));
+                }
+                storage_quota_mib = Some(n);
+            }
+            ("permissions", "state_shm") => permissions.state_shm = parse_bool(v, line_no, key)?,
+            ("permissions", "input_sock") => permissions.input_sock = parse_bool(v, line_no, key)?,
+            ("permissions", "hal_sock") => permissions.hal_sock = parse_bool(v, line_no, key)?,
+            ("permissions", "camera_sock") => {
+                permissions.camera_sock = parse_bool(v, line_no, key)?
+            }
+            ("permissions", "video_sock") => permissions.video_sock = parse_bool(v, line_no, key)?,
+            ("permissions", "carplay_sock") => {
+                permissions.carplay_sock = parse_bool(v, line_no, key)?
+            }
+            (sec, other) => {
+                return Err(PackManifestError(format!(
+                    "line {line_no}: unknown key `[{sec}].{other}` in mzd-guest.toml"
+                )));
+            }
+        }
+    }
+
+    let resolved_schema = schema.or(protocol_version).ok_or_else(|| {
+        PackManifestError(
+            "missing `schema = 1` or `[runtime] protocol_version = 1` in mzd-guest.toml"
+                .to_string(),
+        )
+    })?;
+
+    Ok(GuestManifest {
+        schema: resolved_schema,
+        id: id.ok_or_else(|| PackManifestError("missing `id`".to_string()))?,
+        name: name.ok_or_else(|| PackManifestError("missing `name`".to_string()))?,
+        version,
+        license,
+        board: board.unwrap_or_else(|| "mazda-gen1".to_string()),
+        entrypoint: entrypoint
+            .ok_or_else(|| PackManifestError("missing `entrypoint`".to_string()))?,
+        args,
+        assets,
+        cmdline_extra,
+        healthy_timeout_ms,
+        quiesce_budget_ms,
+        display_width,
+        display_height,
+        display_refresh_hz,
+        drm_required,
+        storage_quota_mib,
+        permissions,
+    })
+}
+
+/// Parse and strictly validate `mzd-kit.lock`.
+pub fn parse_kit_lock(text: &str) -> Result<KitLock, PackManifestError> {
+    if text.len() as u64 > MAX_TOML_BYTES {
+        return Err(PackManifestError(format!(
+            "mzd-kit.lock exceeds maximum {MAX_TOML_BYTES} bytes"
+        )));
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut schema: Option<u32> = None;
+    let mut kit_version: Option<String> = None;
+    let mut profile: Option<String> = None;
+    let mut base_bundle: Option<PathBuf> = None;
+    let mut base_sha256: Option<Digest> = None;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim();
+            if sec != "base" {
+                return Err(PackManifestError(format!(
+                    "line {line_no}: unknown section [{sec}] in mzd-kit.lock"
+                )));
+            }
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| PackManifestError(format!("line {line_no}: expected `key = value`")))?;
+        let key = k.trim();
+        if !seen.insert(key.to_string()) {
+            return Err(PackManifestError(format!(
+                "line {line_no}: duplicate key `{key}` in mzd-kit.lock"
+            )));
+        }
+        match key {
+            "schema" => {
+                let n = v.trim().parse::<u32>().map_err(|_| {
+                    PackManifestError(format!("line {line_no}: invalid integer for `schema`"))
+                })?;
+                if n != SUPPORTED_SCHEMA {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: unsupported schema {n}"
+                    )));
+                }
+                schema = Some(n);
+            }
+            "kit_version" => {
+                let s = parse_quoted(v, line_no, key)?;
+                if s.is_empty()
+                    || !s.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+                    })
+                {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: invalid `kit_version`: `{s}`"
+                    )));
+                }
+                kit_version = Some(s);
+            }
+            "profile" => {
+                let s = parse_quoted(v, line_no, key)?;
+                if s != "sd-only" && s != "fastboot-emmc-boot1" {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: unsupported profile `{s}`"
+                    )));
+                }
+                profile = Some(s);
+            }
+            "base_bundle" => {
+                let s = parse_quoted(v, line_no, key)?;
+                base_bundle = Some(validate_rel_path(&s, key)?);
+            }
+            "base_sha256" => {
+                let s = parse_quoted(v, line_no, key)?;
+                let d = Digest::from_hex(&s).map_err(|_| {
+                    PackManifestError(format!(
+                        "line {line_no}: invalid 64-hex SHA-256 for `base_sha256`"
+                    ))
+                })?;
+                base_sha256 = Some(d);
+            }
+            other => {
+                return Err(PackManifestError(format!(
+                    "line {line_no}: unknown key `{other}` in mzd-kit.lock"
+                )));
+            }
+        }
+    }
+
+    Ok(KitLock {
+        schema: schema.ok_or_else(|| PackManifestError("missing `schema = 1`".to_string()))?,
+        kit_version: kit_version
+            .ok_or_else(|| PackManifestError("missing `kit_version`".to_string()))?,
+        profile: profile.unwrap_or_else(|| "fastboot-emmc-boot1".to_string()),
+        base_bundle: base_bundle
+            .ok_or_else(|| PackManifestError("missing `base_bundle`".to_string()))?,
+        base_sha256: base_sha256
+            .ok_or_else(|| PackManifestError("missing `base_sha256`".to_string()))?,
+    })
+}
+
+/// Format a deterministic `mzd-kit.lock` document.
+pub fn format_kit_lock(lock: &KitLock) -> String {
+    format!(
+        "schema = {}\nkit_version = \"{}\"\nprofile = \"{}\"\nbase_bundle = \"{}\"\nbase_sha256 = \"{}\"\n",
+        lock.schema,
+        lock.kit_version,
+        lock.profile,
+        lock.base_bundle.display(),
+        lock.base_sha256.to_hex()
+    )
+}

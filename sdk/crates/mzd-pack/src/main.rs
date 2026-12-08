@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `mzd-pack` CLI — Zero-kernel-compile guest overlay packer for `mzd-kit`.
+
+#![forbid(unsafe_code)]
+
+use mzd_pack::{OutputFormat, PackOptions, pack_guest, verify_live_usb_dir, write_lock_for_bundle};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn print_usage() {
+    println!(
+        "\
+mzd-pack {} — Zero-Kernel-Compile Guest Packer for Mazda Connect Gen-1
+
+USAGE:
+  mzd-pack pack   --guest <mzd-guest.toml> --lock <mzd-kit.lock> --out <DIR>
+                  [--base <mzd-kit-base.tar.zst>] [--format live-usb|split-toob|both]
+                  [--allow-host-binary] [--allow-bench-cmdline]
+  mzd-pack lock   --base <mzd-kit-base.tar.zst> --kit-version <VER>
+                  [--profile sd-only|fastboot-emmc-boot1] --out <mzd-kit.lock>
+  mzd-pack verify --dir <LIVE_USB_DIR>
+",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn next_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value for `{flag}`"))
+}
+
+fn cmd_pack(args: &[String]) -> i32 {
+    let mut guest_manifest_path = PathBuf::from("mzd-guest.toml");
+    let mut lock_path = PathBuf::from("mzd-kit.lock");
+    let mut base_bundle_override: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut format = OutputFormat::LiveUsb;
+    let mut allow_host_binary = false;
+    let mut allow_bench_cmdline = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--guest" => match next_val(args, &mut i, "--guest") {
+                Ok(v) => guest_manifest_path = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--lock" => match next_val(args, &mut i, "--lock") {
+                Ok(v) => lock_path = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--base" => match next_val(args, &mut i, "--base") {
+                Ok(v) => base_bundle_override = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--out" => match next_val(args, &mut i, "--out") {
+                Ok(v) => out_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--format" => match next_val(args, &mut i, "--format") {
+                Ok(v) => match v.as_str() {
+                    "live-usb" => format = OutputFormat::LiveUsb,
+                    "split-toob" => format = OutputFormat::SplitToob,
+                    "both" => format = OutputFormat::Both,
+                    other => {
+                        eprintln!("error: invalid --format `{other}`");
+                        return 2;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--allow-host-binary" => allow_host_binary = true,
+            "--allow-bench-cmdline" => allow_bench_cmdline = true,
+            other => {
+                eprintln!("error: unknown argument `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(out_dir) = out_dir else {
+        eprintln!("error: --out <DIR> is required");
+        return 2;
+    };
+    let guest_dir = guest_manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+
+    let opts = PackOptions {
+        guest_dir,
+        guest_manifest_path,
+        lock_path,
+        base_bundle_override,
+        out_dir,
+        format,
+        allow_host_binary,
+        allow_bench_cmdline,
+    };
+
+    match pack_guest(&opts) {
+        Ok(rep) => {
+            println!(
+                "MZD_PACK_OK: guest={} kit={} profile={} format={:?} overlay_cpio={}B initramfs={}B elapsed_ms={}",
+                rep.guest_id,
+                rep.kit_version,
+                rep.profile,
+                rep.format,
+                rep.guest_overlay_cpio_bytes,
+                rep.final_initramfs_bytes,
+                rep.elapsed.as_millis()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("MZD_PACK_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_lock(args: &[String]) -> i32 {
+    let mut base: Option<PathBuf> = None;
+    let mut kit_version = "0.2.0".to_string();
+    let mut profile = "fastboot-emmc-boot1".to_string();
+    let mut out = PathBuf::from("mzd-kit.lock");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" => match next_val(args, &mut i, "--base") {
+                Ok(v) => base = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--kit-version" => match next_val(args, &mut i, "--kit-version") {
+                Ok(v) => kit_version = v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--profile" => match next_val(args, &mut i, "--profile") {
+                Ok(v) => profile = v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--out" => match next_val(args, &mut i, "--out") {
+                Ok(v) => out = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            other => {
+                eprintln!("error: unknown argument `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(base) = base else {
+        eprintln!("error: --base <BUNDLE> is required");
+        return 2;
+    };
+    match write_lock_for_bundle(&base, &kit_version, &profile, &out) {
+        Ok(lock) => {
+            println!(
+                "MZD_LOCK_OK: out={} sha256={}",
+                out.display(),
+                lock.base_sha256.to_hex()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("MZD_LOCK_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_verify(args: &[String]) -> i32 {
+    let mut dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => match next_val(args, &mut i, "--dir") {
+                Ok(v) => dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            other => {
+                eprintln!("error: unknown argument `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(dir) = dir else {
+        eprintln!("error: --dir <LIVE_USB_DIR> is required");
+        return 2;
+    };
+    match verify_live_usb_dir(&dir) {
+        Ok(m) => {
+            println!(
+                "MZD_VERIFY_OK: name={} board={} kernel={} dtb={} initramfs={}",
+                m.name,
+                m.board,
+                m.kernel.display(),
+                m.dtb.display(),
+                m.initramfs
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<none>".to_string())
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("MZD_VERIFY_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!("mzd-pack {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let code = match args[0].as_str() {
+        "pack" => cmd_pack(&args[1..]),
+        "lock" => cmd_lock(&args[1..]),
+        "verify" => cmd_verify(&args[1..]),
+        other => {
+            eprintln!("error: unknown subcommand `{other}`");
+            print_usage();
+            2
+        }
+    };
+    ExitCode::from(code as u8)
+}

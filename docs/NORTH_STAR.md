@@ -50,7 +50,7 @@ Your car already has a quad-core ARM Linux computer wired into the screen, amp, 
 
 | Wave | Scope |
 | --- | --- |
-| **Wave A (Current)** | Repo root, `docs/NORTH_STAR.md`, `boot/` (`mzd-boot-*`, `mzd-carrier`, `mzd-option-a2-ffx00`, `usb-bootstrapper`), unified zero-brick safety gate |
-| **Wave B** | `bsp/` (Linux 7.3.7 DTS/patches, `mzd-vpu`, `mzd-cam` 60p VDIC, `mzd-persist`, base image builder) + `mzdd/` (`mzd-hal-mazda-gen1`, `mzdd`, `mzdd-sim`) |
-| **Wave C** | `sdk/` (`mzd-protocol`, `mzd-vm`, `mzd-check`, 2-second `mzd-pack`, `hello-cmu`) + migrate `greenlight` onto pinned `mzd-kit-base` |
+| **Wave A (Done)** | Repo root, `docs/NORTH_STAR.md`, `boot/` (`mzd-boot-*`, `mzd-carrier`, `mzd-option-a2-ffx00`, `usb-bootstrapper`), unified zero-brick safety gate |
+| **Wave B (Done)** | `bsp/` (Linux 7.3.7 DTS/patches, `mzd-vpu`, `mzd-cam` 60p VDIC, `mzd-persist`, base image builder) + `mzdd/` (`mzd-hal-mazda-gen1`, `mzdd`, `mzdd-sim`) |
+| **Wave C (Current)** | `sdk/` (`mzd-protocol`, `mzdctl`, `mzd-vm`, `mzd-check`, 2-second `mzd-pack`, `hello-cmu`) + migrate `greenlight` onto pinned `mzd-kit-base` |
 | **Phase 4** | Debian Trixie `armhf` lean Mesa `etnaviv` overlay with disk shader cache + opt-in direct-scanout Wayland shim |
