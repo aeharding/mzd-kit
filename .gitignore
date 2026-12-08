@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target
+**/target
+
+# Local build/pack outputs & staging
+/build
+/dist
+/work
+*.cpio
+*.cpio.gz
+*.cpio.xz
+*.cpio.zst
+
+# Proprietary OEM blobs / firmware dumps (NEVER commit)
+*.up
+*.ko
+*.mot
+*.bin
+*.img
+*.zip
+*.tar.gz
+*.tar.zst
+
+# OS / Editor files
+.DS_Store
+*.swp
+*~

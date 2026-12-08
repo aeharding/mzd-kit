@@ -1,0 +1,11 @@
+[package]
+name = "mzd-boot-kexec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Zero-dependency ARMv7 kexec handoff, FDT patcher, cmu-boot.toml verifier, and read-only preflight for mzd-boot"
+
+[dependencies]
+mzd-boot-layout = { path = "../mzd-boot-layout" }

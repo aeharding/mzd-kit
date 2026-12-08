@@ -1,0 +1,16 @@
+[package]
+name = "mzd-boot-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Mazda Connect Gen-1 preflight, layout planner, Fast USB Live-CD booter, and Stock escape CLI"
+
+[[bin]]
+name = "mzd-boot"
+path = "src/main.rs"
+
+[dependencies]
+mzd-boot-kexec = { path = "../mzd-boot-kexec" }
+mzd-boot-layout = { path = "../mzd-boot-layout" }

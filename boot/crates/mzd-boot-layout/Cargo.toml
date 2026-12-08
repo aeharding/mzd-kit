@@ -1,0 +1,10 @@
+[package]
+name = "mzd-boot-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure safe Rust dynamic eMMC RelFS shrink, ext4 A/B slot planner, and factory revert verifier for Mazda Connect Gen-1"
+
+[dependencies]

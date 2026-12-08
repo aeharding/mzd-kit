@@ -1,0 +1,5555 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Exhaustive unit & end-to-end integration tests for `greenlight-boot` v1.
+//!
+//! Covers:
+//! - FIPS 180-4 / RFC 6234 SHA-256 test vectors & arbitrary chunk-boundary streaming
+//! - Schema v1 TOML parsing, strict validation, path traversal & unknown-key rejection
+//! - Streaming integrity verification (bad hash on each payload, missing file, symlink escape, directory)
+//! - Anti-bootloop state machine (decrement-before-kexec ordering, exhaustion -> stock, corrupt state -> fail-closed, settle reset, manifest update reset)
+//! - Safety interlocks (FMVSS 111 defer_on_reverse, Reverse probe error fail-closed, hold-back escape hatch, storage quiesce error, kexec error, zero-TOCTOU kexec bytes)
+//! - End-to-end `pack` + `verify` + `dry-run` + `boot` + `settle` + CLI binary execution
+
+use greenlight_boot::manifest::{
+    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, MAX_UNSETTLED_BOOTS_LIMIT,
+    ManifestError, PayloadKind, SafeRelPath, SafetyPolicy,
+};
+use greenlight_boot::pack::{PackOptions, discover_artifacts, pack_boot_dir};
+use greenlight_boot::platform::{
+    MockPlatform, MountState, PlatformError, PlatformEvent, parse_gpio_value,
+    parse_proc_mounts_state,
+};
+use greenlight_boot::sha256::{Digest, Sha256};
+use greenlight_boot::stager::{
+    GLK2_MAGIC, MAX_STAGED_JUMP_MODULE_BYTES, ZIMAGE_MAGIC, align_up_32,
+};
+use greenlight_boot::state::{
+    BootState, BootStatus, StateError, load_state, plan_next_attempt, save_state_atomic,
+    settle_boot, state_file_path,
+};
+use greenlight_boot::verify::{
+    ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, ELF_MAGIC, FDT_MAGIC, MAX_DTB_BYTES,
+    UIMAGE_MAGIC_BE, VerifyError, verify_all_streaming,
+};
+use greenlight_boot::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("greenlight-boot-test-{prefix}-{pid}-{id}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn synthetic_kexec_bytes(tag: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&ELF_MAGIC);
+    v.extend_from_slice(&[1, 1, 1, 0]); // ELF32 LE v1 SYSV
+    v.extend_from_slice(&tag.repeat(256));
+    v
+}
+
+fn synthetic_zimage_bytes(tag: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x00; ARM_ZIMAGE_MAGIC_OFFSET];
+    v.extend_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+    v.extend_from_slice(&tag.repeat(512));
+    v
+}
+
+fn synthetic_dtb_bytes(tag: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&FDT_MAGIC);
+    v.extend_from_slice(&tag.repeat(128));
+    v
+}
+
+fn synthetic_initramfs_bytes(tag: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x1f, 0x8b, 0x08, 0x00];
+    v.extend_from_slice(&tag.repeat(384));
+    v
+}
+
+struct Fixture {
+    dir: TempDir,
+    manifest_path: PathBuf,
+    kexec_bytes: Vec<u8>,
+}
+
+impl Fixture {
+    fn create(prefix: &str, safety: SafetyPolicy) -> Self {
+        let dir = TempDir::new(prefix);
+        let src = TempDir::new(&format!("{prefix}-src"));
+
+        // Synthetic payloads large enough to span multiple SHA-256 blocks with valid binary headers
+        let kexec_bytes = synthetic_kexec_bytes(b"OC-KEXEC-TRAMPOLINE-PAYLOAD");
+        let kernel_bytes = synthetic_zimage_bytes(b"ARM-ZIMAGE-7.3.7-GREENLIGHT");
+        let dtb_bytes = synthetic_dtb_bytes(b"IMX6Q-MAZDA-CMU-DTB");
+        let initramfs_bytes = synthetic_initramfs_bytes(b"INITRAMFS-CPIO-GZ");
+
+        let kexec_src = src.path().join("oc_kexec_greenlight-hw11.ko");
+        let kernel_src = src.path().join("zImage-7.3.7-greenlight");
+        let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+        let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
+
+        fs::write(&kexec_src, &kexec_bytes).unwrap();
+        fs::write(&kernel_src, &kernel_bytes).unwrap();
+        fs::write(&dtb_src, &dtb_bytes).unwrap();
+        fs::write(&initramfs_src, &initramfs_bytes).unwrap();
+
+        let packed = pack_boot_dir(&PackOptions {
+            out_dir: dir.path().to_path_buf(),
+            name: "Greenlight OS 0.1.0".to_string(),
+            board: "mazda-gen1-imx6q".to_string(),
+            cmdline: Some("console=ttymxc1,115200 quiet loglevel=4 root=/dev/sda2 ro".to_string()),
+            kexec_mode: None,
+            safety,
+            kexec_module_src: kexec_src,
+            kernel_src,
+            dtb_src,
+            initramfs_src,
+            boot_subdir: "boot".to_string(),
+            in_place: false,
+        })
+        .expect("pack valid fixture");
+
+        // Remove initial settled state when testing fresh boot behavior unless caller wants it
+        let _ = fs::remove_file(state_file_path(dir.path()));
+
+        Self {
+            dir,
+            manifest_path: packed.manifest_path,
+            kexec_bytes,
+        }
+    }
+
+    fn boot_dir(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+// ── 1. SHA-256 FIPS 180-4 / RFC 6234 & Streaming Tests ───────────────────────
+
+#[test]
+fn sha256_nist_fips_180_4_vectors() {
+    assert_eq!(
+        Sha256::hash_bytes(b"").to_hex(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        Sha256::hash_bytes(b"abc").to_hex(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        Sha256::hash_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").to_hex(),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    assert_eq!(
+        Sha256::hash_bytes(
+            b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+        )
+        .to_hex(),
+        "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+    );
+    // 1,000,000 repetitions of 'a' (NIST vector)
+    let mut h = Sha256::new();
+    let chunk = [b'a'; 1000];
+    for _ in 0..1000 {
+        h.update(&chunk);
+    }
+    assert_eq!(
+        h.finalize().to_hex(),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+}
+
+#[test]
+fn sha256_streaming_matches_across_arbitrary_chunk_boundaries() {
+    // Exercise 55/56/63/64/65-byte block padding edges plus multi-buffer 150 KiB stream.
+    let data: Vec<u8> = (0..150_000u32)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xff) as u8)
+        .collect();
+    let expected = Sha256::hash_bytes(&data);
+
+    for chunk_size in [1usize, 7, 55, 56, 63, 64, 65, 127, 4096] {
+        let mut h = Sha256::new();
+        for c in data.chunks(chunk_size) {
+            h.update(c);
+        }
+        assert_eq!(
+            h.finalize(),
+            expected,
+            "mismatch at chunk_size={chunk_size}"
+        );
+    }
+
+    let mut cur = Cursor::new(&data);
+    let (stream_digest, len) = Sha256::hash_reader(&mut cur).unwrap();
+    assert_eq!(len, data.len() as u64);
+    assert_eq!(stream_digest, expected);
+}
+
+#[test]
+fn digest_hex_validation() {
+    let upper = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+    let d = Digest::from_hex(upper).unwrap();
+    assert_eq!(d.to_hex(), upper.to_ascii_lowercase());
+    assert!(d.ct_eq(&Sha256::hash_bytes(b"abc")));
+    assert!(!d.ct_eq(&Sha256::hash_bytes(b"abd")));
+
+    assert!(Digest::from_hex("short").is_err());
+    assert!(Digest::from_hex(&"g".repeat(64)).is_err());
+    assert!(Digest::from_hex(&format!(" {} ", "a".repeat(62))).is_err());
+}
+
+// ── 2. cmu-boot.toml Schema v1 Parser & Strict Validator Tests ───────────────
+
+#[test]
+fn manifest_parses_boot_spec_example_and_round_trips() {
+    let h1 = "1".repeat(64);
+    let h2 = "2".repeat(64);
+    let h3 = "3".repeat(64);
+    let h4 = "4".repeat(64);
+    let doc = format!(
+        "\
+schema = 1 # schema v1
+name = \"Greenlight OS 0.1.0\"
+board = 'mazda-gen1-imx6q'
+
+# Files relative to the boot partition root
+kexec_module = \"boot/oc_kexec.ko\"
+kernel = \"boot/zImage-7.3.7-greenlight\"
+dtb = \"boot/imx6q-mazda-cmu.dtb\"
+initramfs = \"boot/initramfs.cpio.gz\"
+
+cmdline = \"console=ttymxc1,115200 quiet loglevel=4 root=/dev/sda2 ro # not a comment\"
+
+[sha256]
+kexec_module = \"{h1}\"
+kernel = \"{h2}\"
+dtb = \"{h3}\"
+initramfs = \"{h4}\"
+
+[safety]
+max_unsettled_boots = 2
+defer_on_reverse = true
+escape_hatch = \"hold-back\"
+"
+    );
+
+    // Also test CRLF line endings + UTF-8 BOM (Windows-edited FAT32 SD card!)
+    let crlf_bom = format!("\u{feff}{}", doc.replace('\n', "\r\n"));
+    let parsed = BootManifest::parse(&crlf_bom).expect("parse spec example");
+    assert_eq!(parsed.schema, 1);
+    assert_eq!(parsed.name, "Greenlight OS 0.1.0");
+    assert_eq!(parsed.board, "mazda-gen1-imx6q");
+    assert_eq!(
+        parsed.cmdline.as_deref(),
+        Some("console=ttymxc1,115200 quiet loglevel=4 root=/dev/sda2 ro # not a comment")
+    );
+    assert_eq!(parsed.safety.max_unsettled_boots, 2);
+    assert!(parsed.safety.defer_on_reverse);
+    assert_eq!(parsed.safety.escape_hatch, EscapeHatch::HoldBack);
+
+    let serialized = parsed.to_toml_string();
+    let reparsed = BootManifest::parse(&serialized).expect("round-trip parse");
+    assert_eq!(parsed, reparsed);
+}
+
+#[test]
+fn manifest_rejects_path_traversal_and_absolute_paths() {
+    let bad_paths = [
+        "",
+        "/boot/zImage",
+        "/etc/passwd",
+        "../evil.ko",
+        "boot/../evil.ko",
+        "boot/../../etc/passwd",
+        "./boot/zImage",
+        "boot/./zImage",
+        "boot//zImage",
+        "boot/zImage/",
+        "boot\\zImage",
+        "C:boot/zImage",
+        "boot/z\0Image",
+    ];
+    for p in bad_paths {
+        assert!(
+            matches!(
+                SafeRelPath::parse(p),
+                Err(ManifestError::InvalidPath { .. })
+            ),
+            "expected InvalidPath for {p:?}"
+        );
+    }
+
+    assert!(SafeRelPath::parse("oc_kexec.ko").is_ok());
+    assert!(SafeRelPath::parse("boot/zImage-7.3.7-greenlight").is_ok());
+    assert!(SafeRelPath::parse("a/b/c/initramfs.cpio.gz").is_ok());
+}
+
+#[test]
+fn manifest_rejects_bad_schema_missing_sha256_unknown_keys_and_invalid_safety() {
+    let h = "a".repeat(64);
+    let base = format!(
+        "\
+schema = 1
+name = \"Greenlight\"
+board = \"mazda-gen1-imx6q\"
+kexec_module = \"boot/oc_kexec.ko\"
+kernel = \"boot/zImage\"
+dtb = \"boot/cmu.dtb\"
+initramfs = \"boot/initramfs.cpio.gz\"
+[sha256]
+kexec_module = \"{h}\"
+kernel = \"{h}\"
+dtb = \"{h}\"
+initramfs = \"{h}\"
+"
+    );
+    assert!(BootManifest::parse(&base).is_ok());
+
+    // Wrong schema version
+    let bad_schema = base.replace("schema = 1", "schema = 2");
+    assert!(matches!(
+        BootManifest::parse(&bad_schema),
+        Err(ManifestError::UnsupportedSchema {
+            got: 2,
+            expected: 1
+        })
+    ));
+
+    // Missing one of the 4 required SHA-256 entries
+    let missing_dtb_sha = base.replace(&format!("dtb = \"{h}\"\n"), "");
+    assert!(matches!(
+        BootManifest::parse(&missing_dtb_sha),
+        Err(ManifestError::MissingField("sha256.dtb"))
+    ));
+
+    // Unknown table
+    let unknown_table = format!("{base}\n[extra]\nfoo = \"bar\"\n");
+    assert!(matches!(
+        BootManifest::parse(&unknown_table),
+        Err(ManifestError::UnknownTable { .. })
+    ));
+
+    // Unknown key
+    let unknown_key = format!("{base}\nextra_key = \"nope\"\n");
+    assert!(matches!(
+        BootManifest::parse(&unknown_key),
+        Err(ManifestError::UnknownKey { .. })
+    ));
+
+    // Duplicate key
+    let dup_key = format!("schema = 1\n{base}");
+    assert!(matches!(
+        BootManifest::parse(&dup_key),
+        Err(ManifestError::DuplicateKey { .. })
+    ));
+
+    // Path traversal inside manifest
+    let trav = base.replace("boot/oc_kexec.ko", "boot/../../tmp/evil.ko");
+    assert!(matches!(
+        BootManifest::parse(&trav),
+        Err(ManifestError::InvalidPath { .. })
+    ));
+
+    // Zero max_unsettled_boots rejected
+    let zero_attempts = format!("{base}\n[safety]\nmax_unsettled_boots = 0\n");
+    assert!(matches!(
+        BootManifest::parse(&zero_attempts),
+        Err(ManifestError::InvalidValue { .. })
+    ));
+
+    // Unknown escape_hatch rejected
+    let bad_hatch = format!("{base}\n[safety]\nescape_hatch = \"magic-button\"\n");
+    assert!(matches!(
+        BootManifest::parse(&bad_hatch),
+        Err(ManifestError::InvalidValue { .. })
+    ));
+}
+
+// ── 3. Streaming Integrity Verifier Failure Modes ────────────────────────────
+
+#[test]
+fn verifier_detects_bad_hash_on_every_payload() {
+    for kind in PayloadKind::ALL {
+        let fix = Fixture::create(
+            &format!("bad-hash-{}", kind.as_key()),
+            SafetyPolicy::default(),
+        );
+        let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+        let rel = match kind {
+            PayloadKind::KexecModule => &manifest.kexec_module,
+            PayloadKind::Kernel => &manifest.kernel,
+            PayloadKind::Dtb => &manifest.dtb,
+            PayloadKind::Initramfs => manifest
+                .initramfs
+                .as_ref()
+                .expect("embedded fixture includes initramfs"),
+        };
+        let target = rel.join_under(fix.boot_dir());
+        let mut bytes = fs::read(&target).unwrap();
+        bytes[0] ^= 0xff; // flip 1 byte
+        fs::write(&target, bytes).unwrap();
+
+        let err = verify_all_streaming(fix.boot_dir(), &manifest).unwrap_err();
+        assert!(
+            matches!(err, VerifyError::HashMismatch { kind: k, .. } if k == kind),
+            "expected HashMismatch for {kind}, got {err:?}"
+        );
+
+        // And `dry_run` MUST fail closed on every payload (all 4), while `execute_boot`
+        // fails closed on the 3 active GLK2 payloads (skipping redundant standalone initramfs hash)!
+        let mut mock = MockPlatform::with_state_inspection(fix.boot_dir());
+        let dry = dry_run(fix.boot_dir(), &fix.manifest_path, &mut mock);
+        assert!(matches!(
+            dry,
+            DryRunOutcome::WouldFallthrough {
+                reason: FallthroughReason::Integrity(VerifyError::HashMismatch { kind: k, .. }),
+                ..
+            } if k == kind
+        ));
+
+        if kind != PayloadKind::Initramfs {
+            let mut mock_boot = MockPlatform::with_state_inspection(fix.boot_dir());
+            let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_boot);
+            assert!(matches!(
+                out,
+                BootOutcome::FallthroughToStock {
+                    reason: FallthroughReason::Integrity(VerifyError::HashMismatch { kind: k, .. })
+                } if k == kind
+            ));
+            assert!(
+                !state_file_path(fix.boot_dir()).exists(),
+                "bad hash must NOT burn an anti-bootloop attempt"
+            );
+            assert!(!mock_boot.events.iter().any(|e| matches!(
+                e,
+                PlatformEvent::QuiesceStorage | PlatformEvent::KexecLoadModule { .. }
+            )));
+        }
+    }
+}
+
+#[test]
+fn verifier_rejects_missing_file_symlink_and_directory() {
+    // Missing file
+    let fix = Fixture::create("missing-file", SafetyPolicy::default());
+    let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+    fs::remove_file(manifest.kernel.join_under(fix.boot_dir())).unwrap();
+    assert!(matches!(
+        verify_all_streaming(fix.boot_dir(), &manifest),
+        Err(VerifyError::Missing {
+            kind: PayloadKind::Kernel,
+            ..
+        })
+    ));
+
+    // Directory masquerading as payload
+    fs::create_dir(manifest.kernel.join_under(fix.boot_dir())).unwrap();
+    assert!(matches!(
+        verify_all_streaming(fix.boot_dir(), &manifest),
+        Err(VerifyError::NotRegularFile {
+            kind: PayloadKind::Kernel,
+            ..
+        })
+    ));
+
+    // Symlink escaping boot_dir
+    #[cfg(unix)]
+    {
+        let fix_sym = Fixture::create("symlink-escape", SafetyPolicy::default());
+        let outside = TempDir::new("outside-secret");
+        let outside_file = outside.path().join("fake.dtb");
+        let manifest_sym = BootManifest::from_file(&fix_sym.manifest_path).unwrap();
+        let dtb_path = manifest_sym.dtb.join_under(fix_sym.boot_dir());
+        fs::copy(&dtb_path, &outside_file).unwrap();
+        fs::remove_file(&dtb_path).unwrap();
+        std::os::unix::fs::symlink(&outside_file, &dtb_path).unwrap();
+
+        assert!(matches!(
+            verify_all_streaming(fix_sym.boot_dir(), &manifest_sym),
+            Err(VerifyError::SymlinkRejected {
+                kind: PayloadKind::Dtb,
+                ..
+            })
+        ));
+    }
+}
+
+// ── 4. Anti-Bootloop State Machine & Ordering Guarantees ─────────────────────
+
+#[test]
+fn anti_bootloop_decrements_before_quiesce_and_kexec_and_exhausts_safely() {
+    let fix = Fixture::create(
+        "bootloop",
+        SafetyPolicy {
+            max_unsettled_boots: 2,
+            defer_on_reverse: true,
+            escape_hatch: EscapeHatch::HoldBack,
+        },
+    );
+
+    // --- Boot #1: fresh -> decrements 2 -> 1 BEFORE quiesce & kexec ---
+    let mut mock1 = MockPlatform::with_state_inspection(fix.boot_dir());
+    let out1 = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock1);
+    assert!(matches!(
+        out1,
+        BootOutcome::Chainloaded {
+            ref persisted_state,
+            ..
+        } if persisted_state.status == BootStatus::Unsettled
+            && persisted_state.remaining_attempts == 1
+            && persisted_state.boot_count == 1
+    ));
+
+    // Assert exact platform event ordering (including post-hash, GLK2 staging & pre-kexec FMVSS 111 Reverse re-checks)!
+    let expected_kexec_sha = Sha256::hash_bytes(&fix.kexec_bytes);
+    assert_eq!(mock1.events.len(), 8);
+    assert_eq!(mock1.events[0], PlatformEvent::CheckReverse);
+    assert_eq!(
+        mock1.events[1],
+        PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack)
+    );
+    assert_eq!(mock1.events[2], PlatformEvent::CheckReverse);
+    assert_eq!(
+        mock1.events[3],
+        PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack)
+    );
+    assert_eq!(mock1.events[4], PlatformEvent::QuiesceStorage);
+    assert!(matches!(
+        mock1.events[5],
+        PlatformEvent::StageKernelCachedV2 { .. }
+    ));
+    assert_eq!(mock1.events[6], PlatformEvent::CheckReverse);
+    assert_eq!(
+        mock1.events[7],
+        PlatformEvent::KexecLoadModule {
+            module_len: fix.kexec_bytes.len(),
+            module_sha256: expected_kexec_sha,
+        }
+    );
+
+    // Assert zero-TOCTOU exact module bytes delivered to SYS_init_module!
+    assert_eq!(
+        mock1.last_kexec_bytes.as_deref(),
+        Some(fix.kexec_bytes.as_slice())
+    );
+
+    // Assert decremented state was ALREADY persisted & fsync'd on disk BEFORE quiesce AND BEFORE kexec!
+    let snap_q = BootState::parse(
+        mock1
+            .state_snapshot_at_quiesce
+            .as_deref()
+            .expect("state must exist on disk before quiesce_storage"),
+    )
+    .unwrap();
+    assert_eq!(snap_q.status, BootStatus::Unsettled);
+    assert_eq!(snap_q.remaining_attempts, 1);
+
+    let snap_k = BootState::parse(
+        mock1
+            .state_snapshot_at_kexec
+            .as_deref()
+            .expect("state must exist on disk before kexec_load_module"),
+    )
+    .unwrap();
+    assert_eq!(snap_k.status, BootStatus::Unsettled);
+    assert_eq!(snap_k.remaining_attempts, 1);
+
+    // --- Simulate Boot #1 crashing before settle -> Boot #2: decrements 1 -> 0 ---
+    let mut mock2 = MockPlatform::with_state_inspection(fix.boot_dir());
+    let out2 = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock2);
+    assert!(matches!(
+        out2,
+        BootOutcome::Chainloaded {
+            ref persisted_state,
+            ..
+        } if persisted_state.remaining_attempts == 0 && persisted_state.boot_count == 2
+    ));
+    let snap_k2 = BootState::parse(mock2.state_snapshot_at_kexec.as_deref().unwrap()).unwrap();
+    assert_eq!(snap_k2.remaining_attempts, 0);
+
+    // --- Simulate Boot #2 crashing before settle -> Boot #3: EXHAUSTED! Must fall through! ---
+    let mut mock3 = MockPlatform::with_state_inspection(fix.boot_dir());
+    let out3 = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock3);
+    assert!(matches!(
+        out3,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::AttemptsExhausted {
+                max_attempts: 2,
+                boot_count: 2
+            }
+        }
+    ));
+    assert_eq!(
+        mock3.events,
+        vec![
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+        ],
+        "exhausted boot must NEVER call quiesce_storage or kexec_load_module"
+    );
+
+    // --- Now settle resets the counter -> next boot succeeds again with remaining = 1 ---
+    let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+    let settled = settle_boot(fix.boot_dir(), &manifest).unwrap();
+    assert_eq!(settled.status, BootStatus::Settled);
+    assert_eq!(settled.remaining_attempts, 2);
+    assert_eq!(settled.boot_count, 2);
+
+    let mut mock4 = MockPlatform::with_state_inspection(fix.boot_dir());
+    let out4 = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock4);
+    assert!(matches!(
+        out4,
+        BootOutcome::Chainloaded {
+            ref persisted_state,
+            ..
+        } if persisted_state.remaining_attempts == 1 && persisted_state.boot_count == 3
+    ));
+}
+
+#[test]
+fn corrupt_state_file_fails_closed_never_kexecs() {
+    let fix = Fixture::create("corrupt-state", SafetyPolicy::default());
+    fs::write(state_file_path(fix.boot_dir()), "garbage=corrupt\n!!!").unwrap();
+
+    let mut mock = MockPlatform::default();
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::CorruptState(_)
+        }
+    ));
+    assert!(!mock.events.iter().any(|e| matches!(
+        e,
+        PlatformEvent::QuiesceStorage | PlatformEvent::KexecLoadModule { .. }
+    )));
+}
+
+#[test]
+fn newly_packed_manifest_resets_exhausted_counter_from_prior_broken_build() {
+    let fix = Fixture::create("new-manifest-reset", SafetyPolicy::default());
+    let old_manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+
+    // Exhaust old manifest (remaining = 0)
+    save_state_atomic(
+        fix.boot_dir(),
+        &BootState {
+            schema: 1,
+            status: BootStatus::Unsettled,
+            remaining_attempts: 0,
+            max_attempts: 2,
+            boot_count: 2,
+            manifest_sha256: Some(old_manifest.fingerprint()),
+            skip_next_boot: false,
+        },
+    )
+    .unwrap();
+
+    // Verify old manifest is indeed blocked
+    let mut m_old = MockPlatform::default();
+    assert!(matches!(
+        execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut m_old),
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::AttemptsExhausted { .. }
+        }
+    ));
+
+    // User updates kernel + cmu-boot.toml with a fixed kernel (without deleting state file)
+    let mut new_manifest = old_manifest;
+    let kernel_path = new_manifest.kernel.join_under(fix.boot_dir());
+    let new_kernel_bytes = synthetic_zimage_bytes(b"FIXED-ZIMAGE-7.3.7-GREENLIGHT");
+    fs::write(&kernel_path, &new_kernel_bytes).unwrap();
+    new_manifest.sha256.kernel = Sha256::hash_bytes(&new_kernel_bytes);
+    fs::write(&fix.manifest_path, new_manifest.to_toml_string()).unwrap();
+
+    let mut m_new = MockPlatform::with_state_inspection(fix.boot_dir());
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut m_new);
+    assert!(matches!(
+        out,
+        BootOutcome::Chainloaded {
+            ref persisted_state,
+            ..
+        } if persisted_state.remaining_attempts == 1 && persisted_state.boot_count == 3
+    ));
+}
+
+// ── 5. Safety Interlock Tests (FMVSS 111 Reverse, Hold-Back, Quiesce, Kexec) ─
+
+#[test]
+fn reverse_engaged_defers_kexec_without_burning_attempt() {
+    let fix = Fixture::create("reverse-engaged", SafetyPolicy::default());
+    let mut mock = MockPlatform {
+        reverse_result: Ok(true),
+        ..MockPlatform::default()
+    };
+
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::ReverseEngaged
+        }
+    ));
+    assert_eq!(mock.events, vec![PlatformEvent::CheckReverse]);
+    assert!(
+        load_state(fix.boot_dir()).unwrap().is_none(),
+        "deferring on Reverse must NOT decrement attempt counter"
+    );
+}
+
+#[test]
+fn reverse_probe_error_fails_closed_for_fmvss_111() {
+    let fix = Fixture::create("reverse-probe-err", SafetyPolicy::default());
+    let mut mock = MockPlatform {
+        reverse_result: Err(PlatformError::ReverseProbe("sysfs missing".into())),
+        ..MockPlatform::default()
+    };
+
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::ReverseProbeFailed(_)
+        }
+    ));
+    assert!(load_state(fix.boot_dir()).unwrap().is_none());
+}
+
+#[test]
+fn defer_on_reverse_false_allows_boot_even_when_reverse_is_high() {
+    let fix = Fixture::create(
+        "reverse-disabled",
+        SafetyPolicy {
+            max_unsettled_boots: 2,
+            defer_on_reverse: false,
+            escape_hatch: EscapeHatch::HoldBack,
+        },
+    );
+    let mut mock = MockPlatform {
+        reverse_result: Ok(true),
+        ..MockPlatform::default()
+    };
+
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(out, BootOutcome::Chainloaded { .. }));
+    assert!(!mock.events.contains(&PlatformEvent::CheckReverse));
+}
+
+#[test]
+fn hold_back_escape_hatch_skips_kexec_without_burning_attempt() {
+    let fix = Fixture::create("hold-back", SafetyPolicy::default());
+    let mut mock = MockPlatform {
+        escape_result: Ok(true),
+        ..MockPlatform::default()
+    };
+
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::EscapeHatchTriggered(EscapeHatch::HoldBack)
+        }
+    ));
+    assert_eq!(
+        mock.events,
+        vec![
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+        ]
+    );
+    assert!(
+        load_state(fix.boot_dir()).unwrap().is_none(),
+        "hold-back escape hatch must NOT burn an anti-bootloop attempt"
+    );
+}
+
+#[test]
+fn escape_hatch_none_skips_hold_back_check() {
+    let fix = Fixture::create(
+        "escape-none",
+        SafetyPolicy {
+            max_unsettled_boots: 2,
+            defer_on_reverse: true,
+            escape_hatch: EscapeHatch::None,
+        },
+    );
+    let mut mock = MockPlatform {
+        escape_result: Ok(true),
+        ..MockPlatform::default()
+    };
+
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(out, BootOutcome::Chainloaded { .. }));
+    assert!(
+        !mock
+            .events
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::CheckEscapeHatch(_)))
+    );
+}
+
+#[test]
+fn storage_quiesce_failure_aborts_before_kexec() {
+    let fix = Fixture::create("quiesce-fail", SafetyPolicy::default());
+    let mut mock = MockPlatform {
+        quiesce_result: Err(PlatformError::StorageQuiesce("EBUSY".into())),
+        ..MockPlatform::with_state_inspection(fix.boot_dir())
+    };
+
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::StorageQuiesceFailed(_)
+        }
+    ));
+    assert_eq!(
+        mock.events,
+        vec![
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::QuiesceStorage,
+        ]
+    );
+    assert!(mock.last_kexec_bytes.is_none());
+}
+
+#[test]
+fn kexec_failure_returns_fallthrough_restores_storage_and_keeps_decremented_counter() {
+    let fix = Fixture::create("kexec-fail", SafetyPolicy::default());
+    let mut mock = MockPlatform {
+        kexec_result: Err(PlatformError::KexecFailed("EINVAL".into())),
+        ..MockPlatform::with_state_inspection(fix.boot_dir())
+    };
+
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KexecFailed(_)
+        }
+    ));
+    let expected_kexec_sha = Sha256::hash_bytes(&fix.kexec_bytes);
+    assert_eq!(mock.events.len(), 10);
+    assert_eq!(mock.events[4], PlatformEvent::QuiesceStorage);
+    assert!(matches!(
+        mock.events[5],
+        PlatformEvent::StageKernelCachedV2 { .. }
+    ));
+    assert_eq!(mock.events[6], PlatformEvent::CheckReverse);
+    assert_eq!(
+        mock.events[7],
+        PlatformEvent::KexecLoadModule {
+            module_len: fix.kexec_bytes.len(),
+            module_sha256: expected_kexec_sha,
+        }
+    );
+    assert_eq!(mock.events[8], PlatformEvent::ClearStagedKernel);
+    assert_eq!(mock.events[9], PlatformEvent::RestoreStorage);
+    let persisted = load_state(fix.boot_dir()).unwrap().unwrap();
+    assert_eq!(persisted.status, BootStatus::Unsettled);
+    assert_eq!(persisted.remaining_attempts, 1);
+}
+
+#[test]
+fn gpio_polarity_and_proc_mounts_parsers() {
+    // Active-low (Mazda Gen-1 default: 1 = idle, 0 = Reverse asserted)
+    assert_eq!(parse_gpio_value("1\n", true), Ok(false));
+    assert_eq!(parse_gpio_value("0\n", true), Ok(true));
+    // Active-high
+    assert_eq!(parse_gpio_value("1\n", false), Ok(true));
+    assert_eq!(parse_gpio_value("0\n", false), Ok(false));
+    assert!(parse_gpio_value("2\n", true).is_err());
+
+    let mounts = "\
+rootfs / rootfs rw 0 0
+/dev/mmcblk0p5 /tmp/mnt/data_persist ext4 rw,relatime,data=ordered 0 0
+/dev/sda1 /tmp/mnt/sd_nav vfat rw,noatime 0 0
+";
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/tmp/mnt/data_persist"),
+        MountState::MountedReadWrite
+    );
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/tmp/mnt/missing"),
+        MountState::NotMounted
+    );
+
+    let mounts_ro = format!("{mounts}/dev/mmcblk0p5 /tmp/mnt/data_persist ext4 ro,relatime 0 0\n");
+    assert_eq!(
+        parse_proc_mounts_state(&mounts_ro, "/tmp/mnt/data_persist"),
+        MountState::MountedReadOnly
+    );
+}
+
+// ── 6. End-to-End Pack + Verify + Dry-Run + CLI Tests ────────────────────────
+
+#[test]
+fn dry_run_has_zero_side_effects_on_disk() {
+    let fix = Fixture::create("dry-run", SafetyPolicy::default());
+    let mut mock = MockPlatform::default();
+
+    let outcome = dry_run(fix.boot_dir(), &fix.manifest_path, &mut mock);
+    assert!(matches!(
+        outcome,
+        DryRunOutcome::WouldChainload {
+            ref planned_state,
+            ..
+        } if planned_state.remaining_attempts == 1 && planned_state.boot_count == 1
+    ));
+    assert!(
+        !state_file_path(fix.boot_dir()).exists(),
+        "dry-run must NOT create or mutate cmu-boot.state"
+    );
+    assert_eq!(
+        mock.events,
+        vec![
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+        ],
+        "dry-run must NEVER call quiesce_storage or kexec_load_module"
+    );
+}
+
+#[test]
+fn end_to_end_cli_pack_verify_dry_run_settle_and_tamper_detection() {
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let artifacts = TempDir::new("cli-artifacts");
+    let sd_card = TempDir::new("cli-cmuboot");
+
+    fs::write(
+        artifacts.path().join("oc_kexec_greenlight-hw11.ko"),
+        synthetic_kexec_bytes(b"KEXEC-BINARY-CONTENT"),
+    )
+    .unwrap();
+    fs::write(
+        artifacts.path().join("zImage-7.3.7-greenlight-hw11"),
+        synthetic_zimage_bytes(b"ZIMAGE-CONTENT"),
+    )
+    .unwrap();
+    fs::write(
+        artifacts.path().join("imx6q-mazda-cmu.dtb"),
+        synthetic_dtb_bytes(b"DTB-CONTENT"),
+    )
+    .unwrap();
+    fs::write(
+        artifacts.path().join("initramfs-hw11.cpio.gz"),
+        synthetic_initramfs_bytes(b"INITRAMFS-CONTENT"),
+    )
+    .unwrap();
+
+    // Auto-discovery helper picks all 4 cleanly
+    let discovered = discover_artifacts(artifacts.path(), None, None, None, None).unwrap();
+    assert!(
+        discovered
+            .kexec_module
+            .ends_with("oc_kexec_greenlight-hw11.ko")
+    );
+    assert!(discovered.kernel.ends_with("zImage-7.3.7-greenlight-hw11"));
+    assert!(discovered.dtb.ends_with("imx6q-mazda-cmu.dtb"));
+    assert!(discovered.initramfs.ends_with("initramfs-hw11.cpio.gz"));
+
+    // 1. CLI `pack`
+    let pack_out = Command::new(bin)
+        .args([
+            "pack",
+            "--artifact-dir",
+            artifacts.path().to_str().unwrap(),
+            "--out-dir",
+            sd_card.path().to_str().unwrap(),
+            "--name",
+            "Greenlight OS 0.1.0 Test",
+            "--max-unsettled-boots",
+            "3",
+        ])
+        .output()
+        .expect("run greenlight-boot pack");
+    assert!(
+        pack_out.status.success(),
+        "pack failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    assert!(sd_card.path().join(DEFAULT_MANIFEST_FILENAME).is_file());
+
+    // 2. CLI `verify`
+    let verify_out = Command::new(bin)
+        .args(["verify", "--boot-dir", sd_card.path().to_str().unwrap()])
+        .output()
+        .expect("run greenlight-boot verify");
+    assert!(
+        verify_out.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&verify_out.stdout).contains("VERIFY_OK"));
+
+    // 3. CLI `dry-run` with explicit idle Reverse GPIO file (active-low: '1' = idle)
+    let rev_gpio = sd_card.path().join("sim-reverse-gpio");
+    fs::write(&rev_gpio, "1\n").unwrap();
+    let dry_ok = Command::new(bin)
+        .args([
+            "dry-run",
+            "--boot-dir",
+            sd_card.path().to_str().unwrap(),
+            "--reverse-gpio",
+            rev_gpio.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run greenlight-boot dry-run");
+    assert!(
+        dry_ok.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&dry_ok.stdout).contains("WOULD_CHAINLOAD"));
+
+    // 4. CLI `dry-run` with Reverse asserted ('0' = engaged) -> exit code 13!
+    fs::write(&rev_gpio, "0\n").unwrap();
+    let dry_rev = Command::new(bin)
+        .args([
+            "dry-run",
+            "--boot-dir",
+            sd_card.path().to_str().unwrap(),
+            "--reverse-gpio",
+            rev_gpio.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run dry-run reverse");
+    assert_eq!(dry_rev.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&dry_rev.stderr).contains("REVERSE_ENGAGED"));
+
+    // 5. CLI `dry-run` with escape flag present -> exit code 14!
+    fs::write(&rev_gpio, "1\n").unwrap();
+    let esc_flag = sd_card.path().join("sim-escape-flag");
+    fs::write(&esc_flag, "1").unwrap();
+    let dry_esc = Command::new(bin)
+        .args([
+            "dry-run",
+            "--boot-dir",
+            sd_card.path().to_str().unwrap(),
+            "--reverse-gpio",
+            rev_gpio.to_str().unwrap(),
+            "--escape-flag",
+            esc_flag.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run dry-run escape");
+    assert_eq!(dry_esc.status.code(), Some(14));
+    assert!(String::from_utf8_lossy(&dry_esc.stderr).contains("ESCAPE_HATCH_TRIGGERED"));
+    fs::remove_file(&esc_flag).unwrap();
+
+    // 6. CLI `settle`
+    let settle_out = Command::new(bin)
+        .args(["settle", "--boot-dir", sd_card.path().to_str().unwrap()])
+        .output()
+        .expect("run greenlight-boot settle");
+    assert!(settle_out.status.success());
+    assert!(String::from_utf8_lossy(&settle_out.stdout).contains("SETTLE_OK"));
+
+    // 7. Tamper with packed initramfs -> `verify` returns exit code 11!
+    let initramfs_packed = sd_card.path().join("boot/initramfs-hw11.cpio.gz");
+    let mut raw = fs::read(&initramfs_packed).unwrap();
+    raw[10] ^= 0x01;
+    fs::write(&initramfs_packed, raw).unwrap();
+
+    let verify_bad = Command::new(bin)
+        .args(["verify", "--boot-dir", sd_card.path().to_str().unwrap()])
+        .output()
+        .expect("run verify after tamper");
+    assert_eq!(verify_bad.status.code(), Some(11));
+    assert!(String::from_utf8_lossy(&verify_bad.stderr).contains("INTEGRITY_FAILED"));
+}
+
+#[test]
+fn pack_in_place_and_missing_manifest_fallthrough() {
+    let dir = TempDir::new("in-place");
+    let boot = dir.path().join("boot");
+    fs::create_dir_all(&boot).unwrap();
+
+    let kexec = boot.join("oc_kexec.ko");
+    let kernel = boot.join("zImage-7.3.7");
+    let dtb = boot.join("imx6q-mazda-cmu.dtb");
+    let initramfs = boot.join("initramfs.cpio.gz");
+
+    fs::write(&kexec, synthetic_kexec_bytes(b"in-place-kexec")).unwrap();
+    fs::write(&kernel, synthetic_zimage_bytes(b"in-place-kernel")).unwrap();
+    fs::write(&dtb, synthetic_dtb_bytes(b"in-place-dtb")).unwrap();
+    fs::write(&initramfs, synthetic_initramfs_bytes(b"in-place-initramfs")).unwrap();
+
+    // Before packing, missing manifest must cleanly fall through with code 10.
+    let mut mock = MockPlatform::default();
+    let missing_out = execute_boot(
+        dir.path(),
+        &dir.path().join(DEFAULT_MANIFEST_FILENAME),
+        "",
+        &mut mock,
+    );
+    assert!(matches!(
+        missing_out,
+        BootOutcome::FallthroughToStock { ref reason } if reason.exit_code() == 10
+    ));
+    assert!(mock.events.is_empty());
+
+    // Pack in place
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: dir.path().to_path_buf(),
+        name: "Greenlight In-Place".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: None,
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec,
+        kernel_src: kernel,
+        dtb_src: dtb,
+        initramfs_src: initramfs,
+        boot_subdir: "boot".to_string(),
+        in_place: true,
+    })
+    .unwrap();
+    assert_eq!(packed.manifest.kexec_module.as_str(), "boot/oc_kexec.ko");
+    assert_eq!(packed.state.status, BootStatus::Settled);
+
+    // Boot succeeds after in-place pack
+    let mut mock2 = MockPlatform::with_state_inspection(dir.path());
+    let ok = execute_boot(dir.path(), &packed.manifest_path, "debug=0", &mut mock2);
+    assert!(matches!(ok, BootOutcome::Chainloaded { .. }));
+    assert_eq!(mock2.last_kexec_params.as_deref(), Some("debug=0"));
+}
+
+#[test]
+fn manifest_symlink_is_rejected() {
+    #[cfg(unix)]
+    {
+        let fix = Fixture::create("manifest-symlink", SafetyPolicy::default());
+        let dir2 = TempDir::new("manifest-symlink-link");
+        let link = dir2.path().join(DEFAULT_MANIFEST_FILENAME);
+        std::os::unix::fs::symlink(&fix.manifest_path, &link).unwrap();
+        assert!(BootManifest::from_file(&link).is_err());
+    }
+}
+
+#[test]
+fn lowering_max_unsettled_boots_clamps_remaining_attempts() {
+    let fix = Fixture::create(
+        "clamp-max",
+        SafetyPolicy {
+            max_unsettled_boots: 5,
+            defer_on_reverse: false,
+            escape_hatch: EscapeHatch::None,
+        },
+    );
+    let mut manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+    // Simulate prior unsettled state with 4 remaining out of 5
+    save_state_atomic(
+        fix.boot_dir(),
+        &BootState {
+            schema: 1,
+            status: BootStatus::Unsettled,
+            remaining_attempts: 4,
+            max_attempts: 5,
+            boot_count: 1,
+            manifest_sha256: Some(manifest.fingerprint()),
+            skip_next_boot: false,
+        },
+    )
+    .unwrap();
+
+    // Operator lowers max_unsettled_boots to 2 (same payloads -> same fingerprint)
+    manifest.safety.max_unsettled_boots = 2;
+    fs::write(&fix.manifest_path, manifest.to_toml_string()).unwrap();
+
+    let mut mock = MockPlatform::default();
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::Chainloaded {
+            ref persisted_state,
+            ..
+        } if persisted_state.remaining_attempts == 1 && persisted_state.max_attempts == 2
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_platform_reads_reverse_gpio_escape_flag_and_quiesce_mounts() {
+    use greenlight_boot::platform::{ChainloadPlatform, LinuxPlatform, PlatformConfig};
+
+    let dir = TempDir::new("linux-platform");
+    let gpio = dir.path().join("reverse_val");
+    let esc = dir.path().join("escape_flag");
+    let mounts = dir.path().join("proc_mounts");
+
+    fs::write(&gpio, "1\n").unwrap(); // active-low idle -> false
+    fs::write(
+        &mounts,
+        "rootfs / rootfs rw 0 0\n/dev/mmcblk0p5 /tmp/mnt/data_persist ext4 ro,relatime 0 0\n",
+    )
+    .unwrap();
+
+    let mut plat = LinuxPlatform::new(PlatformConfig {
+        reverse_gpio_paths: vec![gpio.clone()],
+        explicit_reverse_gpio: true,
+        reverse_gpio_export_num: None,
+        reverse_active_low: true,
+        escape_flag_paths: vec![esc.clone()],
+        input_dev_dir: dir.path().join("no-input"),
+        escape_keycodes: vec![158, 14, 1],
+        quiesce_mount_path: PathBuf::from("/tmp/mnt/data_persist/"),
+        proc_mounts_path: mounts.clone(),
+        ..PlatformConfig::default()
+    });
+
+    assert_eq!(plat.is_reverse_engaged(), Ok(false));
+    fs::write(&gpio, "0\n").unwrap(); // active-low asserted -> true
+    assert_eq!(plat.is_reverse_engaged(), Ok(true));
+
+    assert_eq!(
+        plat.is_escape_hatch_triggered(EscapeHatch::HoldBack),
+        Ok(false)
+    );
+    fs::write(&esc, "1").unwrap();
+    assert_eq!(
+        plat.is_escape_hatch_triggered(EscapeHatch::HoldBack),
+        Ok(true)
+    );
+    assert_eq!(plat.is_escape_hatch_triggered(EscapeHatch::None), Ok(false));
+
+    // Already mounted RO in proc_mounts (even with trailing slash!) -> quiesce_storage succeeds without EPERM
+    assert_eq!(plat.quiesce_storage(), Ok(()));
+    // restore_storage is a clean no-op because quiesce_storage didn't flip RW -> RO
+    assert_eq!(plat.restore_storage(), Ok(()));
+
+    // Missing Reverse GPIO -> fail-closed ReverseProbe error
+    fs::remove_file(&gpio).unwrap();
+    assert!(matches!(
+        plat.is_reverse_engaged(),
+        Err(PlatformError::ReverseProbe(_))
+    ));
+}
+
+// ── 7. Security & Audit Remediation Regression Tests (P0-2..P0-4, P1, P2) ────
+
+#[test]
+fn mid_hash_reverse_aborts_before_burning_attempt_or_quiesce() {
+    let fix = Fixture::create("mid-hash-reverse", SafetyPolicy::default());
+    let mut mock = MockPlatform {
+        reverse_sequence: VecDeque::from([Ok(false), Ok(true)]),
+        ..MockPlatform::with_state_inspection(fix.boot_dir())
+    };
+
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::ReverseEngaged
+        }
+    ));
+    assert_eq!(
+        mock.events,
+        vec![
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::CheckReverse,
+        ]
+    );
+    assert!(
+        load_state(fix.boot_dir()).unwrap().is_none(),
+        "mid-hash Reverse must abort BEFORE burning an anti-bootloop attempt"
+    );
+    assert!(mock.last_kexec_bytes.is_none());
+}
+
+#[test]
+fn late_reverse_after_quiesce_restores_storage_and_skips_kexec() {
+    let fix = Fixture::create("late-reverse", SafetyPolicy::default());
+    let mut mock = MockPlatform {
+        reverse_sequence: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
+        ..MockPlatform::with_state_inspection(fix.boot_dir())
+    };
+
+    let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock);
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::ReverseEngaged
+        }
+    ));
+    assert_eq!(mock.events.len(), 9);
+    assert_eq!(mock.events[4], PlatformEvent::QuiesceStorage);
+    assert!(matches!(
+        mock.events[5],
+        PlatformEvent::StageKernelCachedV2 { .. }
+    ));
+    assert_eq!(mock.events[6], PlatformEvent::CheckReverse);
+    assert_eq!(mock.events[7], PlatformEvent::ClearStagedKernel);
+    assert_eq!(mock.events[8], PlatformEvent::RestoreStorage);
+    assert!(mock.last_kexec_bytes.is_none());
+}
+
+#[test]
+fn plan_next_attempt_rejects_zero_or_excessive_max_unsettled_boots() {
+    let fix = Fixture::create("zero-max-policy", SafetyPolicy::default());
+    let mut manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+
+    // Direct API caller constructing max_unsettled_boots = 0 must NEVER wrap 0u32 - 1 -> u32::MAX!
+    manifest.safety.max_unsettled_boots = 0;
+    assert!(matches!(
+        plan_next_attempt(None, &manifest),
+        Err(StateError::InvalidPolicy { .. })
+    ));
+
+    // Also guard > MAX_UNSETTLED_BOOTS_LIMIT
+    manifest.safety.max_unsettled_boots = MAX_UNSETTLED_BOOTS_LIMIT + 1;
+    assert!(matches!(
+        plan_next_attempt(None, &manifest),
+        Err(StateError::InvalidPolicy { .. })
+    ));
+}
+
+#[test]
+fn boot_state_rejects_duplicate_keys() {
+    let dup = "\
+schema = 1
+status = \"unsettled\"
+remaining_attempts = 1
+remaining_attempts = 99
+max_attempts = 2
+boot_count = 1
+";
+    assert!(
+        BootState::parse(dup).is_err(),
+        "duplicate keys in cmu-boot.state must fail closed"
+    );
+}
+
+#[test]
+fn proc_mounts_normalizes_trailing_slashes_and_octal_escapes() {
+    let mounts = "\
+/dev/mmcblk0p5 /tmp/mnt/data_persist ext4 rw,relatime 0 0
+/dev/sda1 /mnt/my\\040sd\\011card vfat ro,noatime 0 0
+rootfs / rootfs rw 0 0
+";
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/tmp/mnt/data_persist/"),
+        MountState::MountedReadWrite
+    );
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/tmp/mnt/data_persist///"),
+        MountState::MountedReadWrite
+    );
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/mnt/my sd\tcard"),
+        MountState::MountedReadOnly
+    );
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/mnt/my sd\tcard/"),
+        MountState::MountedReadOnly
+    );
+    assert_eq!(
+        parse_proc_mounts_state(mounts, "/"),
+        MountState::MountedReadWrite
+    );
+}
+
+#[test]
+fn verifier_rejects_empty_payload_oversized_dtb_and_invalid_magic_before_step_5() {
+    // 1. 0-byte kexec_module (even with matching SHA-256 of empty bytes) must fail closed before Step 5!
+    let fix_empty = Fixture::create("empty-kexec", SafetyPolicy::default());
+    let mut m_empty = BootManifest::from_file(&fix_empty.manifest_path).unwrap();
+    let kexec_path = m_empty.kexec_module.join_under(fix_empty.boot_dir());
+    fs::write(&kexec_path, b"").unwrap();
+    m_empty.sha256.kexec_module = Sha256::hash_bytes(b"");
+    fs::write(&fix_empty.manifest_path, m_empty.to_toml_string()).unwrap();
+
+    let mut mock = MockPlatform::with_state_inspection(fix_empty.boot_dir());
+    let out = execute_boot(
+        fix_empty.boot_dir(),
+        &fix_empty.manifest_path,
+        "",
+        &mut mock,
+    );
+    assert!(matches!(
+        out,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::Integrity(VerifyError::EmptyPayload {
+                kind: PayloadKind::KexecModule,
+                ..
+            })
+        }
+    ));
+    assert!(load_state(fix_empty.boot_dir()).unwrap().is_none());
+    assert!(!mock.events.contains(&PlatformEvent::QuiesceStorage));
+
+    // 2. Bad ELF magic on kexec_module (with matching SHA-256)
+    let fix_magic = Fixture::create("bad-magic", SafetyPolicy::default());
+    let mut m_magic = BootManifest::from_file(&fix_magic.manifest_path).unwrap();
+    let bad_ko = b"NOT-AN-ELF-MODULE".repeat(16);
+    fs::write(
+        m_magic.kexec_module.join_under(fix_magic.boot_dir()),
+        &bad_ko,
+    )
+    .unwrap();
+    m_magic.sha256.kexec_module = Sha256::hash_bytes(&bad_ko);
+    assert!(matches!(
+        verify_all_streaming(fix_magic.boot_dir(), &m_magic),
+        Err(VerifyError::InvalidMagic {
+            kind: PayloadKind::KexecModule,
+            ..
+        })
+    ));
+
+    // 3. Bad FDT magic on DTB (with matching SHA-256)
+    let fix_dtb = Fixture::create("bad-dtb-magic", SafetyPolicy::default());
+    let mut m_dtb = BootManifest::from_file(&fix_dtb.manifest_path).unwrap();
+    let bad_dtb = b"NOT-A-DTB-HEADER".repeat(16);
+    fs::write(m_dtb.dtb.join_under(fix_dtb.boot_dir()), &bad_dtb).unwrap();
+    m_dtb.sha256.dtb = Sha256::hash_bytes(&bad_dtb);
+    assert!(matches!(
+        verify_all_streaming(fix_dtb.boot_dir(), &m_dtb),
+        Err(VerifyError::InvalidMagic {
+            kind: PayloadKind::Dtb,
+            ..
+        })
+    ));
+
+    // 4. Bad ARM zImage magic and U-Boot uImage are both rejected (GLK2 requires ARM zImage!)
+    let fix_kern = Fixture::create("bad-kernel-magic", SafetyPolicy::default());
+    let mut m_kern = BootManifest::from_file(&fix_kern.manifest_path).unwrap();
+    let bad_kern = b"NOT-A-KERNEL-IMAGE".repeat(16);
+    fs::write(m_kern.kernel.join_under(fix_kern.boot_dir()), &bad_kern).unwrap();
+    m_kern.sha256.kernel = Sha256::hash_bytes(&bad_kern);
+    assert!(matches!(
+        verify_all_streaming(fix_kern.boot_dir(), &m_kern),
+        Err(VerifyError::InvalidMagic {
+            kind: PayloadKind::Kernel,
+            ..
+        })
+    ));
+
+    let mut uimage = UIMAGE_MAGIC_BE.to_vec();
+    uimage.extend_from_slice(&[0u8; 4096]);
+    fs::write(m_kern.kernel.join_under(fix_kern.boot_dir()), &uimage).unwrap();
+    m_kern.sha256.kernel = Sha256::hash_bytes(&uimage);
+    assert!(matches!(
+        verify_all_streaming(fix_kern.boot_dir(), &m_kern),
+        Err(VerifyError::InvalidMagic {
+            kind: PayloadKind::Kernel,
+            ..
+        })
+    ));
+
+    // 5. DTB exceeding MAX_DTB_BYTES (4 MiB) is rejected
+    let fix_big = Fixture::create("big-dtb", SafetyPolicy::default());
+    let m_big = BootManifest::from_file(&fix_big.manifest_path).unwrap();
+    let dtb_p = m_big.dtb.join_under(fix_big.boot_dir());
+    let f = fs::File::create(&dtb_p).unwrap();
+    f.set_len(MAX_DTB_BYTES + 1).unwrap();
+    assert!(matches!(
+        verify_all_streaming(fix_big.boot_dir(), &m_big),
+        Err(VerifyError::TooLarge {
+            kind: PayloadKind::Dtb,
+            ..
+        })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_state_stale_tmp_symlink_and_intermediate_dir_symlink_are_handled_safely() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlink at cmu-boot.state is rejected by load_state (O_NOFOLLOW)
+    let dir = TempDir::new("symlink-state");
+    let outside = TempDir::new("symlink-state-outside");
+    let outside_target = outside.path().join("secret.txt");
+    fs::write(&outside_target, "UNTOUCHED").unwrap();
+
+    symlink(&outside_target, state_file_path(dir.path())).unwrap();
+    assert!(load_state(dir.path()).is_err());
+    fs::remove_file(state_file_path(dir.path())).unwrap();
+
+    // 2. Pre-existing symlink at cmu-boot.state.tmp is unlinked safely without overwriting target!
+    let tmp_path = dir.path().join("cmu-boot.state.tmp");
+    symlink(&outside_target, &tmp_path).unwrap();
+    let sample_state = BootState {
+        schema: 1,
+        status: BootStatus::Settled,
+        remaining_attempts: 2,
+        max_attempts: 2,
+        boot_count: 0,
+        manifest_sha256: None,
+        skip_next_boot: false,
+    };
+    save_state_atomic(dir.path(), &sample_state).unwrap();
+    assert_eq!(
+        fs::read_to_string(&outside_target).unwrap(),
+        "UNTOUCHED",
+        "stale .tmp symlink target must NEVER be overwritten"
+    );
+    assert!(load_state(dir.path()).unwrap().is_some());
+
+    // 3. Intermediate directory symlink inside boot_dir (`boot -> outside_dir`) rejected by openat(O_NOFOLLOW)
+    let fix = Fixture::create("intermediate-dir-symlink", SafetyPolicy::default());
+    let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+    let relocated = TempDir::new("relocated-boot-dir");
+    let real_boot = fix.boot_dir().join("boot");
+    let dst_boot = relocated.path().join("boot");
+    fs::rename(&real_boot, &dst_boot).unwrap();
+    symlink(&dst_boot, &real_boot).unwrap();
+
+    assert!(matches!(
+        verify_all_streaming(fix.boot_dir(), &manifest),
+        Err(VerifyError::SymlinkRejected { .. })
+    ));
+}
+
+#[test]
+fn manifest_rejects_control_chars_in_cmdline_and_pack_accepts_root_boot_subdir() {
+    let h = "b".repeat(64);
+    let bad_cmdline_esc = format!(
+        "\
+schema = 1
+name = \"Greenlight\"
+board = \"mazda-gen1-imx6q\"
+kexec_module = \"oc_kexec.ko\"
+kernel = \"zImage\"
+dtb = \"cmu.dtb\"
+initramfs = \"initramfs.cpio.gz\"
+cmdline = \"console=ttymxc1\\u0007quiet\"
+[sha256]
+kexec_module = \"{h}\"
+kernel = \"{h}\"
+dtb = \"{h}\"
+initramfs = \"{h}\"
+"
+    );
+    assert!(matches!(
+        BootManifest::parse(&bad_cmdline_esc),
+        Err(ManifestError::InvalidValue { .. })
+    ));
+
+    let bad_cmdline_raw = bad_cmdline_esc.replace("\\u0007", "\x07");
+    assert!(matches!(
+        BootManifest::parse(&bad_cmdline_raw),
+        Err(ManifestError::Syntax { .. })
+    ));
+
+    // Pack with --boot-subdir "/" normalizes cleanly to root of out_dir
+    let src = TempDir::new("root-subdir-src");
+    let out = TempDir::new("root-subdir-out");
+    let kexec = src.path().join("oc_kexec.ko");
+    let kernel = src.path().join("zImage-7.3.7");
+    let dtb = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs = src.path().join("initramfs.cpio.gz");
+    fs::write(&kexec, synthetic_kexec_bytes(b"root-k")).unwrap();
+    fs::write(&kernel, synthetic_zimage_bytes(b"root-zimage-pad!")).unwrap();
+    fs::write(&dtb, synthetic_dtb_bytes(b"root-d")).unwrap();
+    fs::write(&initramfs, synthetic_initramfs_bytes(b"root-i")).unwrap();
+
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Greenlight Root".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: None,
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec,
+        kernel_src: kernel,
+        dtb_src: dtb,
+        initramfs_src: initramfs,
+        boot_subdir: "/".to_string(),
+        in_place: false,
+    })
+    .expect("pack with boot_subdir '/' should succeed");
+    assert_eq!(packed.manifest.kexec_module.as_str(), "oc_kexec.ko");
+
+    // CLI dry-run with explicit nonexistent --reverse-gpio MUST fail closed with exit code 13
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let missing_gpio = out.path().join("does-not-exist-gpio");
+    let dry_missing = Command::new(bin)
+        .args([
+            "dry-run",
+            "--boot-dir",
+            out.path().to_str().unwrap(),
+            "--reverse-gpio",
+            missing_gpio.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run dry-run missing explicit reverse-gpio");
+    assert_eq!(dry_missing.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&dry_missing.stderr).contains("REVERSE_PROBE_FAILED"));
+}
+
+// ── 8. Issue #18 Decoupled oc_kexec_jump.ko + DDR3 Stager & 11.86 MiB Ceiling ─
+
+/// Reference implementation of `oc_kexec_jump.c`'s exact word-wise FNV-1a checksum.
+fn reference_c_fnv1a_words(payload: &[u8]) -> u32 {
+    let aligned = align_up_32(payload.len()).unwrap();
+    let mut padded = payload.to_vec();
+    padded.resize(aligned, 0u8);
+    let mut hash: u32 = 2_166_136_261;
+    for chunk in padded.as_chunks::<4>().0 {
+        let w = u32::from_le_bytes(*chunk);
+        hash ^= w;
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    hash
+}
+
+fn synthetic_zimage_with_end_header(body_len: usize, extra_tail: &[u8]) -> Vec<u8> {
+    assert!(body_len >= 48);
+    let mut v = vec![0u8; body_len];
+    v[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+    // ARM zImage header: 0x28 = _start (0), 0x2c = _end (body_len)
+    v[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+    v[0x2c..0x30].copy_from_slice(&(body_len as u32).to_le_bytes());
+    for (i, b) in v[0x30..].iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(37) ^ 0xa5) & 0xff) as u8;
+    }
+    v.extend_from_slice(extra_tail);
+    v
+}
+
+#[test]
+fn staged_kexec_end_to_end_verifies_glkx_header_fnv1a_and_appended_dtb() {
+    let src = TempDir::new("staged-e2e-src");
+    let out = TempDir::new("staged-e2e-out");
+
+    // Deliberately use non-4-byte-aligned zImage (len % 4 == 3) and dtb (len % 4 == 1)
+    // to exercise word-packer boundary stitching across kernel -> dtb -> 32B zero-pad!
+    let kexec_bytes = synthetic_kexec_bytes(b"JUMP5K");
+    let kernel_bytes = synthetic_zimage_with_end_header(8195, b"");
+    let mut dtb_bytes = FDT_MAGIC.to_vec();
+    dtb_bytes.extend_from_slice(&[0x5a; 1025]); // 1029 bytes (len % 4 == 1)
+    let initramfs_bytes = b"\xfd7zXZ\x00SYNTHETIC-XZ-INITRAMFS".repeat(128);
+
+    let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
+    let kernel_src = src.path().join("zImage-7.3.7-greenlight-hw11");
+    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs_src = src.path().join("initramfs-hw11.cpio.xz");
+    fs::write(&kexec_src, &kexec_bytes).unwrap();
+    fs::write(&kernel_src, &kernel_bytes).unwrap();
+    fs::write(&dtb_src, &dtb_bytes).unwrap();
+    fs::write(&initramfs_src, &initramfs_bytes).unwrap();
+
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Greenlight Staged Kodo".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: None, // auto -> Staged because filename contains "jump"!
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec_src,
+        kernel_src,
+        dtb_src,
+        initramfs_src,
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .expect("pack staged fixture");
+
+    assert_eq!(packed.manifest.kexec_mode, KexecMode::Staged);
+    let raw_toml = fs::read_to_string(&packed.manifest_path).unwrap();
+    assert!(raw_toml.contains("kexec_mode = \"staged\""));
+
+    let mut expected_combined = Vec::new();
+    expected_combined.extend_from_slice(&kernel_bytes);
+    expected_combined.extend_from_slice(&dtb_bytes);
+    let expected_fnv = reference_c_fnv1a_words(&expected_combined);
+
+    let mut mock = MockPlatform::with_state_inspection(out.path());
+    let outcome = execute_boot(out.path(), &packed.manifest_path, "", &mut mock);
+    match outcome {
+        BootOutcome::Chainloaded {
+            staged_summary: Some(st),
+            ..
+        } => {
+            assert_eq!(st.payload_bytes, expected_combined.len());
+            assert_eq!(st.fnv1a, expected_fnv);
+            assert!(!st.replaced_embedded_dtb);
+        }
+        other => panic!("expected Chainloaded with staged_summary, got {other:?}"),
+    }
+
+    let expected_kexec_sha = Sha256::hash_bytes(&kexec_bytes);
+    assert_eq!(
+        mock.events,
+        vec![
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::CheckReverse,
+            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
+            PlatformEvent::QuiesceStorage,
+            PlatformEvent::StageKernelCachedV2 {
+                payload_bytes: expected_combined.len(),
+                fnv1a: expected_fnv,
+                in_place_boot: false,
+            },
+            PlatformEvent::CheckReverse,
+            PlatformEvent::KexecLoadModule {
+                module_len: kexec_bytes.len(),
+                module_sha256: expected_kexec_sha,
+            },
+        ]
+    );
+
+    // Inspect exact 32-byte GLK2 descriptor layout matching oc_kexec_jump.c!
+    let ddr3 = mock.mock_ddr3.as_ref().expect("mock DDR3 populated");
+    let hdr = ddr3.header_v2();
+    assert_eq!(
+        [hdr[0], hdr[1], hdr[2], hdr[3]],
+        [
+            GLK2_MAGIC,
+            expected_combined.len() as u32,
+            expected_fnv,
+            ZIMAGE_MAGIC,
+        ]
+    );
+    let mut padded = expected_combined.clone();
+    padded.resize(align_up_32(padded.len()).unwrap(), 0);
+    assert_eq!(
+        mock.mock_pinned_v2_payload.as_ref().unwrap().as_bytes(),
+        padded.as_slice()
+    );
+}
+
+#[test]
+fn staged_kexec_splices_authoritative_dtb_when_kernel_has_old_appended_dtb() {
+    let src = TempDir::new("staged-splice-src");
+    let out = TempDir::new("staged-splice-out");
+
+    let mut old_dtb = FDT_MAGIC.to_vec();
+    old_dtb.extend_from_slice(b"STALE-OLD-DTB-PAYLOAD".repeat(32).as_slice());
+    let mut new_dtb = FDT_MAGIC.to_vec();
+    new_dtb.extend_from_slice(b"FRESH-MANIFEST-DTB-PAYLOAD".repeat(48).as_slice());
+
+    let pure_zimage_len = 8192;
+    let kernel_with_old_dtb = synthetic_zimage_with_end_header(pure_zimage_len, &old_dtb);
+
+    let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
+    let kernel_src = src.path().join("zImage-7.3.7-greenlight-hw11-dtb");
+    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
+    fs::write(&kexec_src, synthetic_glk2_jump_module_bytes(b"JUMP")).unwrap();
+    fs::write(&kernel_src, &kernel_with_old_dtb).unwrap();
+    fs::write(&dtb_src, &new_dtb).unwrap();
+    fs::write(&initramfs_src, synthetic_initramfs_bytes(b"INIT")).unwrap();
+
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Splice Test".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: Some(KexecMode::Staged),
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec_src,
+        kernel_src,
+        dtb_src,
+        initramfs_src,
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .unwrap();
+
+    let mut mock = MockPlatform::default();
+    let out_boot = execute_boot(out.path(), &packed.manifest_path, "", &mut mock);
+    let st = match out_boot {
+        BootOutcome::Chainloaded {
+            staged_summary: Some(st),
+            ..
+        } => st,
+        other => panic!("expected staged chainload, got {other:?}"),
+    };
+    assert!(st.replaced_embedded_dtb);
+    assert!(st.cached_v2);
+    assert_eq!(st.payload_bytes, pure_zimage_len + new_dtb.len());
+
+    let mut expected = kernel_with_old_dtb[..pure_zimage_len].to_vec();
+    expected.extend_from_slice(&new_dtb);
+    let expected_fnv = reference_c_fnv1a_words(&expected);
+    let mut padded = expected.clone();
+    padded.resize(align_up_32(padded.len()).unwrap(), 0);
+    assert_eq!(
+        mock.mock_pinned_v2_payload.as_ref().unwrap().as_bytes(),
+        padded.as_slice()
+    );
+    assert_eq!(
+        mock.mock_ddr3.as_ref().unwrap().header_v2()[2],
+        expected_fnv
+    );
+}
+
+#[test]
+fn staged_kexec_staging_err_late_reverse_and_kexec_err_clear_glk2_and_restore_storage() {
+    let make_staged = |tag: &str| {
+        let src = TempDir::new(&format!("{tag}-src"));
+        let out = TempDir::new(&format!("{tag}-out"));
+        let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
+        let kernel_src = src.path().join("zImage-7.3.7-hw11");
+        let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+        let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
+        fs::write(&kexec_src, synthetic_glk2_jump_module_bytes(b"JUMP")).unwrap();
+        fs::write(&kernel_src, synthetic_zimage_with_end_header(8192, b"")).unwrap();
+        fs::write(&dtb_src, synthetic_dtb_bytes(b"DTB")).unwrap();
+        fs::write(&initramfs_src, synthetic_initramfs_bytes(b"INIT")).unwrap();
+        let packed = pack_boot_dir(&PackOptions {
+            out_dir: out.path().to_path_buf(),
+            name: "Staged Fault Test".to_string(),
+            board: "mazda-gen1-imx6q".to_string(),
+            cmdline: None,
+            kexec_mode: Some(KexecMode::Staged),
+            safety: SafetyPolicy::default(),
+            kexec_module_src: kexec_src,
+            kernel_src,
+            dtb_src,
+            initramfs_src,
+            boot_subdir: "boot".to_string(),
+            in_place: false,
+        })
+        .unwrap();
+        (out, packed.manifest_path)
+    };
+
+    // 1. GLK2 staging error -> KernelStagingFailed (exit 15), GLK2 cleared, storage restored, no kexec!
+    let (out1, m1) = make_staged("stage-err");
+    let mut mock1 = MockPlatform {
+        stage_result: Some(Err(PlatformError::KernelStaging("mmap failed".into()))),
+        ..MockPlatform::default()
+    };
+    let r1 = execute_boot(out1.path(), &m1, "", &mut mock1);
+    assert!(matches!(
+        r1,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KernelStagingFailed(_)
+        }
+    ));
+    assert!(mock1.events.contains(&PlatformEvent::ClearStagedKernel));
+    assert!(mock1.events.contains(&PlatformEvent::RestoreStorage));
+    assert!(mock1.last_kexec_bytes.is_none());
+
+    // 2. Late Reverse immediately AFTER staging -> GLK2 wiped, payload unpinned, storage restored, no kexec!
+    let (out2, m2) = make_staged("staged-late-rev");
+    let mut mock2 = MockPlatform {
+        reverse_sequence: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
+        ..MockPlatform::default()
+    };
+    let r2 = execute_boot(out2.path(), &m2, "", &mut mock2);
+    assert!(matches!(
+        r2,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::ReverseEngaged
+        }
+    ));
+    assert_eq!(mock2.mock_ddr3.as_ref().unwrap().header_v2(), [0; 8]);
+    assert!(mock2.mock_pinned_v2_payload.is_none());
+    assert_eq!(
+        mock2
+            .events
+            .iter()
+            .rev()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            PlatformEvent::RestoreStorage,
+            PlatformEvent::ClearStagedKernel,
+            PlatformEvent::CheckReverse,
+        ]
+    );
+    assert!(mock2.last_kexec_bytes.is_none());
+
+    // 3. SYS_init_module failure after staging -> GLK2 wiped, payload unpinned, and storage restored!
+    let (out3, m3) = make_staged("staged-kexec-err");
+    let mut mock3 = MockPlatform {
+        kexec_result: Err(PlatformError::KexecFailed("EIO".into())),
+        ..MockPlatform::default()
+    };
+    let r3 = execute_boot(out3.path(), &m3, "", &mut mock3);
+    assert!(matches!(
+        r3,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KexecFailed(_)
+        }
+    ));
+    assert_eq!(mock3.mock_ddr3.as_ref().unwrap().header_v2(), [0; 8]);
+    assert!(mock3.mock_pinned_v2_payload.is_none());
+    assert_eq!(
+        mock3
+            .events
+            .iter()
+            .rev()
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            PlatformEvent::RestoreStorage,
+            PlatformEvent::ClearStagedKernel,
+        ]
+    );
+}
+
+#[test]
+fn staged_jump_module_cap_and_arm_zimage_requirement_enforced() {
+    // 1. Staged mode jump .ko exceeding 512 KiB is rejected BEFORE Step 5!
+    let fix = Fixture::create("staged-jump-cap", SafetyPolicy::default());
+    let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+    let ko_path = manifest.kexec_module.join_under(fix.boot_dir());
+    let f = fs::File::create(&ko_path).unwrap();
+    f.set_len(MAX_STAGED_JUMP_MODULE_BYTES + 1).unwrap();
+    assert!(matches!(
+        verify_all_streaming(fix.boot_dir(), &manifest),
+        Err(VerifyError::TooLarge {
+            kind: PayloadKind::KexecModule,
+            limit,
+            ..
+        }) if limit == MAX_STAGED_JUMP_MODULE_BYTES
+    ));
+
+    // 2. Staged mode rejects U-Boot uImage (oc_kexec_jump.ko requires ARM zImage magic 0x016f2818)
+    let fix_uimg = Fixture::create("staged-uimage", SafetyPolicy::default());
+    let mut m_uimg = BootManifest::from_file(&fix_uimg.manifest_path).unwrap();
+    let mut uimage = UIMAGE_MAGIC_BE.to_vec();
+    uimage.extend_from_slice(&[0u8; 8192]);
+    fs::write(m_uimg.kernel.join_under(fix_uimg.boot_dir()), &uimage).unwrap();
+    m_uimg.sha256.kernel = Sha256::hash_bytes(&uimage);
+    assert!(matches!(
+        verify_all_streaming(fix_uimg.boot_dir(), &m_uimg),
+        Err(VerifyError::InvalidMagic {
+            kind: PayloadKind::Kernel,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn discover_artifacts_prefers_oc_kexec_jump_and_accepts_xz_initramfs() {
+    let dir = TempDir::new("discover-jump-xz");
+    fs::write(dir.path().join("oc_kexec_greenlight-hw11.ko"), b"old").unwrap();
+    fs::write(dir.path().join("oc_kexec_jump-hw11.ko"), b"jump").unwrap();
+    fs::write(dir.path().join("zImage-7.3.7-greenlight-hw11"), b"z").unwrap();
+    fs::write(dir.path().join("zImage-7.3.7-greenlight-hw11-dtb"), b"zd").unwrap();
+    fs::write(dir.path().join("imx6q-mazda-cmu.dtb"), b"dtb").unwrap();
+    fs::write(dir.path().join("initramfs-hw11.cpio.xz"), b"xz").unwrap();
+
+    let d = discover_artifacts(dir.path(), None, None, None, None).unwrap();
+    assert!(d.kexec_module.ends_with("oc_kexec_jump-hw11.ko"));
+    assert!(d.kernel.ends_with("zImage-7.3.7-greenlight-hw11"));
+    assert!(d.dtb.ends_with("imx6q-mazda-cmu.dtb"));
+    assert!(d.initramfs.ends_with("initramfs-hw11.cpio.xz"));
+}
+
+#[test]
+fn gpio43_reverse_polarity_handles_both_stock_inverted_and_raw_active_high() {
+    use greenlight_boot::platform::{PlatformConfig, native_platform, resolve_gpio_active_low};
+
+    let dir = TempDir::new("gpio43-polarity");
+    let stock_rev = dir.path().join("Reverse");
+    let raw_gpio43 = dir.path().join("gpio43");
+    let raw_gpio43_no_al = dir.path().join("no-al").join("gpio43");
+    let corrupt_dir = dir.path().join("corrupt-rev");
+    fs::create_dir_all(&stock_rev).unwrap();
+    fs::create_dir_all(&raw_gpio43).unwrap();
+    fs::create_dir_all(&raw_gpio43_no_al).unwrap();
+    fs::create_dir_all(&corrupt_dir).unwrap();
+
+    // Case 1: Stock Mazda 3.0.35 /sys/class/gpio/Reverse (active_low=1 -> 1=Park, 0=Reverse)
+    fs::write(stock_rev.join("active_low"), "1\n").unwrap();
+    fs::write(stock_rev.join("value"), "1\n").unwrap();
+    assert_eq!(
+        resolve_gpio_active_low(&stock_rev.join("value"), true, None),
+        Ok(true)
+    );
+    let mut p_stock = native_platform(PlatformConfig {
+        reverse_gpio_paths: vec![stock_rev.join("value")],
+        reverse_gpio_export_num: None,
+        ..PlatformConfig::default()
+    });
+    assert_eq!(p_stock.is_reverse_engaged(), Ok(false));
+    fs::write(stock_rev.join("value"), "0\n").unwrap();
+    assert_eq!(p_stock.is_reverse_engaged(), Ok(true));
+
+    // Case 2: Raw GPIO43 (DI_VIP_SHIFTR active_low=0 -> 0=Park, 1=Reverse)
+    fs::write(raw_gpio43.join("active_low"), "0\n").unwrap();
+    fs::write(raw_gpio43.join("value"), "0\n").unwrap();
+    assert_eq!(
+        resolve_gpio_active_low(&raw_gpio43.join("value"), true, None),
+        Ok(false)
+    );
+    let mut p_raw = native_platform(PlatformConfig {
+        reverse_gpio_paths: vec![raw_gpio43.join("value")],
+        reverse_gpio_export_num: None,
+        ..PlatformConfig::default()
+    });
+    assert_eq!(p_raw.is_reverse_engaged(), Ok(false));
+    fs::write(raw_gpio43.join("value"), "1\n").unwrap();
+    assert_eq!(p_raw.is_reverse_engaged(), Ok(true));
+
+    // Case 3 (P0-1): Pre-existing raw gpio43/value WITHOUT sibling active_low MUST default
+    // to active-HIGH (1=Reverse, 0=Park) — never silently inverted to active-low!
+    fs::write(raw_gpio43_no_al.join("value"), "0\n").unwrap();
+    assert_eq!(
+        resolve_gpio_active_low(&raw_gpio43_no_al.join("value"), true, None),
+        Ok(false)
+    );
+    let mut p_raw_no_al = native_platform(PlatformConfig {
+        reverse_gpio_paths: vec![raw_gpio43_no_al.join("value")],
+        reverse_gpio_export_num: None,
+        reverse_active_low: true,
+        explicit_reverse_polarity: false,
+        ..PlatformConfig::default()
+    });
+    assert_eq!(p_raw_no_al.is_reverse_engaged(), Ok(false));
+    fs::write(raw_gpio43_no_al.join("value"), "1\n").unwrap();
+    assert_eq!(p_raw_no_al.is_reverse_engaged(), Ok(true));
+
+    // Case 4 (P0-1): Explicit CLI override (--reverse-active-low / --reverse-active-high)
+    // wins unconditionally on BOTH raw gpio43 fallback AND stock Reverse!
+    assert_eq!(
+        resolve_gpio_active_low(&raw_gpio43.join("value"), false, Some(true)),
+        Ok(true)
+    );
+    assert_eq!(
+        resolve_gpio_active_low(&stock_rev.join("value"), true, Some(false)),
+        Ok(false)
+    );
+    let mut p_explicit = native_platform(PlatformConfig {
+        reverse_gpio_paths: vec![raw_gpio43.join("value")],
+        reverse_gpio_export_num: None,
+        reverse_active_low: true,
+        explicit_reverse_polarity: true,
+        ..PlatformConfig::default()
+    });
+    // raw_gpio43/value currently holds "1\n"; explicit --reverse-active-low treats "1" as idle
+    assert_eq!(p_explicit.is_reverse_engaged(), Ok(false));
+
+    // Case 5 (P0-1): Corrupt sibling active_low MUST fail closed (ReverseProbe -> exit 13)!
+    fs::write(corrupt_dir.join("active_low"), "2\n").unwrap();
+    fs::write(corrupt_dir.join("value"), "1\n").unwrap();
+    assert!(resolve_gpio_active_low(&corrupt_dir.join("value"), true, None).is_err());
+    let mut p_corrupt = native_platform(PlatformConfig {
+        reverse_gpio_paths: vec![corrupt_dir.join("value")],
+        reverse_gpio_export_num: None,
+        ..PlatformConfig::default()
+    });
+    assert!(matches!(
+        p_corrupt.is_reverse_engaged(),
+        Err(PlatformError::ReverseProbe(_))
+    ));
+}
+
+#[test]
+fn plan_staged_payload_rejects_bad_dtb_magic_and_oversized_dtb() {
+    use greenlight_boot::stager::{StageError, plan_staged_payload};
+
+    let dir = TempDir::new("stage-plan-bounds");
+    let kp = dir.path().join("zImage");
+    let dp = dir.path().join("bad.dtb");
+    fs::write(&kp, synthetic_zimage_with_end_header(8192, b"")).unwrap();
+    fs::write(&dp, b"NOT-FDT-BYTES-123456").unwrap();
+
+    let mut kf = fs::File::open(&kp).unwrap();
+    let mut df = fs::File::open(&dp).unwrap();
+    assert!(matches!(
+        plan_staged_payload(&mut kf, &mut df),
+        Err(StageError::InvalidZimageHeader(_))
+    ));
+
+    // Oversized DTB (> MAX_DTB_BYTES) rejected inside plan_staged_payload directly
+    let dp_big = dir.path().join("big.dtb");
+    let f = fs::File::create(&dp_big).unwrap();
+    f.set_len(MAX_DTB_BYTES + 1).unwrap();
+    drop(f);
+    let mut df_big = fs::File::open(&dp_big).unwrap();
+    assert!(matches!(
+        plan_staged_payload(&mut kf, &mut df_big),
+        Err(StageError::InvalidSize { .. })
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_platform_glk2_rejects_high_64bit_vaddr_without_v1_fallback() {
+    use greenlight_boot::platform::{ChainloadPlatform, LinuxPlatform, PlatformConfig};
+    use greenlight_boot::stager::{
+        HDR_MAP_BYTES, plan_staged_payload_from_slices, prepare_cached_stage_payload,
+    };
+
+    let out = TempDir::new("linux-glk2-bounds");
+    let kernel_bytes = synthetic_zimage_with_end_header(8192, b"");
+    let dtb_bytes = synthetic_dtb_bytes(b"LINUX-GLK2-DTB");
+    let plan = plan_staged_payload_from_slices(&kernel_bytes, &dtb_bytes).unwrap();
+    let prepared = prepare_cached_stage_payload(kernel_bytes, &dtb_bytes, &plan).unwrap();
+
+    // Undersized regular backing file (< HDR_MAP_BYTES) or 64-bit host pointer fails cleanly!
+    let tiny_backing = out.path().join("too-small-dev-mem.bin");
+    fs::write(&tiny_backing, [0u8; 4096]).unwrap();
+    let mut plat_tiny = LinuxPlatform::new(PlatformConfig {
+        dev_mem_path: tiny_backing,
+        dev_mem_phys_offset: 0,
+        ..PlatformConfig::default()
+    });
+    let res = plat_tiny.stage_kernel_cached_v2(prepared, &plan);
+    assert!(
+        matches!(
+            res,
+            Err(PlatformError::UnsupportedHost(_)) | Err(PlatformError::KernelStaging(_))
+        ),
+        "expected fail-closed GLK2 rejection on undersized backing or 64-bit host, got {res:?}"
+    );
+    assert_eq!(HDR_MAP_BYTES, 8192);
+}
+
+#[test]
+fn skip_once_arms_clears_on_next_boot_with_exit_14_and_never_burns_attempts() {
+    use greenlight_boot::request_skip_once;
+
+    let fix = Fixture::create("skip-once-flow", SafetyPolicy::default());
+    let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
+
+    // Start from a settled state with 1 prior boot and 2/2 remaining attempts
+    let settled = settle_boot(fix.boot_dir(), &manifest).unwrap();
+    assert_eq!(settled.remaining_attempts, 2);
+    assert!(!settled.skip_next_boot);
+
+    // 1. Arm skip-once (Settings -> System -> Reboot to Stock Mazda, #29)
+    let armed = request_skip_once(fix.boot_dir(), &manifest).unwrap();
+    assert!(armed.skip_next_boot);
+    assert_eq!(armed.remaining_attempts, 2);
+    assert_eq!(armed.status, BootStatus::Settled);
+
+    // 2. dry-run observes skip_next_boot -> WouldFallthrough(SkipOnceRequested, exit 14) with ZERO disk writes!
+    let mut mock_dry = MockPlatform::default();
+    let dry = dry_run(fix.boot_dir(), &fix.manifest_path, &mut mock_dry);
+    assert!(matches!(
+        dry,
+        DryRunOutcome::WouldFallthrough {
+            reason: FallthroughReason::SkipOnceRequested,
+            ..
+        }
+    ));
+    assert_eq!(FallthroughReason::SkipOnceRequested.exit_code(), 14);
+    assert!(
+        load_state(fix.boot_dir()).unwrap().unwrap().skip_next_boot,
+        "dry-run must NEVER mutate skip_next_boot on disk"
+    );
+
+    // 3. Real boot consumes skip_next_boot, clears it atomically, exits 14, burns ZERO attempts, never kexecs!
+    let mut mock_skip = MockPlatform::default();
+    let out1 = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_skip);
+    assert!(matches!(
+        out1,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::SkipOnceRequested
+        }
+    ));
+    assert!(
+        !mock_skip.events.iter().any(|e| matches!(
+            e,
+            PlatformEvent::QuiesceStorage | PlatformEvent::KexecLoadModule { .. }
+        )),
+        "skip-once must fall through cleanly without quiesce or kexec"
+    );
+    let after_skip = load_state(fix.boot_dir()).unwrap().unwrap();
+    assert!(!after_skip.skip_next_boot, "skip_next_boot must auto-clear");
+    assert_eq!(
+        after_skip.remaining_attempts, 2,
+        "skip-once must NOT burn remaining_attempts"
+    );
+    assert_eq!(after_skip.status, BootStatus::Settled);
+
+    // 4. Next ignition boots Greenlight OS automatically!
+    let mut mock_next = MockPlatform::default();
+    let out2 = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_next);
+    assert!(matches!(out2, BootOutcome::Chainloaded { .. }));
+
+    // 5. CLI `greenlight-boot skip-once --boot-dir <DIR>` end-to-end check
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let skip_cmd = std::process::Command::new(bin)
+        .args(["skip-once", "--boot-dir", fix.boot_dir().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        skip_cmd.status.success(),
+        "skip-once CLI failed: {}",
+        String::from_utf8_lossy(&skip_cmd.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&skip_cmd.stdout).contains("SKIP_ONCE_OK: skip_next_boot=true")
+    );
+
+    // CLI dry-run exits 14 while skip-once is armed
+    let gpio = TempDir::new("skip-once-gpio");
+    let rev_gpio = gpio.path().join("reverse");
+    fs::write(&rev_gpio, "1\n").unwrap();
+    let dry_cmd = std::process::Command::new(bin)
+        .args([
+            "dry-run",
+            "--boot-dir",
+            fix.boot_dir().to_str().unwrap(),
+            "--reverse-gpio",
+            rev_gpio.to_str().unwrap(),
+            "--reverse-active-low",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dry_cmd.status.code(), Some(14));
+    assert!(String::from_utf8_lossy(&dry_cmd.stderr).contains("SKIP_ONCE_REQUESTED"));
+
+    // Invalid skip_next_boot value in cmu-boot.state fails closed as Corrupt
+    assert!(BootState::parse("schema=1\nstatus=settled\nremaining_attempts=2\nmax_attempts=2\nboot_count=0\nskip_next_boot=maybe\n").is_err());
+    // Legacy state file without skip_next_boot still parses with skip_next_boot == false
+    let legacy = BootState::parse(
+        "schema=1\nstatus=settled\nremaining_attempts=2\nmax_attempts=2\nboot_count=3\n",
+    )
+    .unwrap();
+    assert!(!legacy.skip_next_boot);
+}
+
+// ── 10. Real-Silicon Stock Mazda 74.00.324A Cold-Boot Regressions (#25/#32) ──
+
+#[test]
+fn pack_auto_kexec_mode_detects_jump_case_insensitively() {
+    let src = TempDir::new("auto-jump-case-src");
+    let out = TempDir::new("auto-jump-case-out");
+    let kexec_src = src.path().join("OC_KEXEC_JUMP-HW11.KO");
+    let kernel_src = src.path().join("zImage-7.3.7-greenlight-hw11");
+    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs_src = src.path().join("initramfs-hw11.cpio.xz");
+    fs::write(&kexec_src, synthetic_kexec_bytes(b"JUMP-UPPER")).unwrap();
+    fs::write(&kernel_src, synthetic_zimage_with_end_header(8192, b"")).unwrap();
+    fs::write(&dtb_src, synthetic_dtb_bytes(b"DTB")).unwrap();
+    fs::write(&initramfs_src, b"\xfd7zXZ\x00XZ").unwrap();
+
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Greenlight Case Test".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: None,
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec_src,
+        kernel_src,
+        dtb_src,
+        initramfs_src,
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .expect("pack uppercase jump module");
+
+    assert_eq!(packed.manifest.kexec_mode, KexecMode::Staged);
+    let raw_toml = fs::read_to_string(&packed.manifest_path).unwrap();
+    assert!(raw_toml.contains("kexec_mode = \"staged\""));
+}
+
+#[test]
+fn storage_quiesce_locks_cmuboot_strictly_and_tolerates_stock_data_persist_ebusy() {
+    use greenlight_boot::platform::{
+        MountState, QuiesceOps, QuiesceRollbackState, find_containing_mount, plan_quiesce_targets,
+        quiesce_mounts_with_ops, restore_mounts_with_ops,
+    };
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct MockQuiesceOps {
+        ro_results: BTreeMap<String, Result<(), i32>>,
+        freeze_results: BTreeMap<String, Result<(), i32>>,
+        log: Vec<String>,
+    }
+
+    impl QuiesceOps for MockQuiesceOps {
+        fn sync(&mut self) {
+            self.log.push("sync".to_string());
+        }
+        fn remount_ro(&mut self, mp: &str) -> Result<(), i32> {
+            self.log.push(format!("remount_ro:{mp}"));
+            self.ro_results.get(mp).copied().unwrap_or(Ok(()))
+        }
+        fn remount_rw(&mut self, mp: &str) -> Result<(), i32> {
+            self.log.push(format!("remount_rw:{mp}"));
+            Ok(())
+        }
+        fn freeze_fs(&mut self, mp: &str) -> Result<(), i32> {
+            self.log.push(format!("freeze:{mp}"));
+            self.freeze_results
+                .get(mp)
+                .copied()
+                .unwrap_or(Err(libc::EOPNOTSUPP))
+        }
+        fn thaw_fs(&mut self, mp: &str) -> Result<(), i32> {
+            self.log.push(format!("thaw:{mp}"));
+            Ok(())
+        }
+    }
+
+    let proc_mounts = "\
+rootfs / rootfs rw 0 0
+/dev/mmcblk0p5 /tmp/mnt/data_persist relfs rw,noatime 0 0
+/dev/sda1 /tmp/mnt/cmuboot vfat rw,sync,noatime 0 0
+";
+
+    assert_eq!(
+        find_containing_mount(proc_mounts, "/tmp/mnt/cmuboot/boot"),
+        Some(("/tmp/mnt/cmuboot".to_string(), MountState::MountedReadWrite))
+    );
+    assert_eq!(
+        find_containing_mount(proc_mounts, "/tmp/unrelated"),
+        Some(("/".to_string(), MountState::MountedReadWrite))
+    );
+
+    // Case A: Real Stock Mazda 74.00.324A — CMUBOOT locks RO strictly, while /tmp/mnt/data_persist
+    // returns EBUSY (sm_svclauncher reflash.log fd) & relfs returns EOPNOTSUPP on FIFREEZE!
+    let targets = plan_quiesce_targets(
+        Some(proc_mounts),
+        Some("/tmp/mnt/cmuboot"),
+        "/tmp/mnt/data_persist",
+        true,
+    );
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].mount_point, "/tmp/mnt/cmuboot");
+    assert!(!targets[0].allow_ebusy);
+    assert_eq!(targets[1].mount_point, "/tmp/mnt/data_persist");
+    assert!(targets[1].allow_ebusy);
+
+    let mut ops_a = MockQuiesceOps::default();
+    ops_a
+        .ro_results
+        .insert("/tmp/mnt/data_persist".to_string(), Err(libc::EBUSY));
+    ops_a
+        .freeze_results
+        .insert("/tmp/mnt/data_persist".to_string(), Err(libc::EOPNOTSUPP));
+    let mut rb_a = QuiesceRollbackState::default();
+    quiesce_mounts_with_ops(&targets, &mut ops_a, &mut rb_a)
+        .expect("stock /tmp/mnt/data_persist EBUSY must succeed after double sync");
+    assert_eq!(rb_a.remounted_ro, vec!["/tmp/mnt/cmuboot"]);
+    assert!(rb_a.frozen.is_empty());
+    assert_eq!(
+        ops_a.log,
+        vec![
+            "sync",
+            "remount_ro:/tmp/mnt/cmuboot",
+            "remount_ro:/tmp/mnt/data_persist",
+            "freeze:/tmp/mnt/data_persist",
+            "sync",
+            "sync",
+        ]
+    );
+    restore_mounts_with_ops(&mut ops_a, &mut rb_a).unwrap();
+    assert_eq!(
+        ops_a.log.last().map(String::as_str),
+        Some("remount_rw:/tmp/mnt/cmuboot")
+    );
+
+    // Case B: FIFREEZE succeeds on busy /tmp/mnt/data_persist -> restore_mounts_with_ops MUST call FITHAW!
+    let mut ops_b = MockQuiesceOps::default();
+    ops_b
+        .ro_results
+        .insert("/tmp/mnt/data_persist".to_string(), Err(libc::EBUSY));
+    ops_b
+        .freeze_results
+        .insert("/tmp/mnt/data_persist".to_string(), Ok(()));
+    let mut rb_b = QuiesceRollbackState::default();
+    quiesce_mounts_with_ops(&targets, &mut ops_b, &mut rb_b).unwrap();
+    assert_eq!(rb_b.frozen, vec!["/tmp/mnt/data_persist"]);
+    restore_mounts_with_ops(&mut ops_b, &mut rb_b).unwrap();
+    assert!(
+        ops_b
+            .log
+            .contains(&"thaw:/tmp/mnt/data_persist".to_string())
+    );
+    assert!(
+        ops_b
+            .log
+            .contains(&"remount_rw:/tmp/mnt/cmuboot".to_string())
+    );
+    assert!(rb_b.frozen.is_empty() && rb_b.remounted_ro.is_empty());
+
+    // Case C: CMUBOOT itself returning EBUSY MUST FAIL CLOSED (strict)!
+    let mut ops_c = MockQuiesceOps::default();
+    ops_c
+        .ro_results
+        .insert("/tmp/mnt/cmuboot".to_string(), Err(libc::EBUSY));
+    let mut rb_c = QuiesceRollbackState::default();
+    assert!(matches!(
+        quiesce_mounts_with_ops(&targets, &mut ops_c, &mut rb_c),
+        Err(PlatformError::StorageQuiesce(_))
+    ));
+
+    // Case D: Non-EBUSY error (EPERM) on /tmp/mnt/data_persist MUST FAIL CLOSED AND roll back CMUBOOT RW!
+    let mut ops_d = MockQuiesceOps::default();
+    ops_d
+        .ro_results
+        .insert("/tmp/mnt/data_persist".to_string(), Err(libc::EPERM));
+    let mut rb_d = QuiesceRollbackState::default();
+    assert!(matches!(
+        quiesce_mounts_with_ops(&targets, &mut ops_d, &mut rb_d),
+        Err(PlatformError::StorageQuiesce(_))
+    ));
+    assert!(
+        ops_d
+            .log
+            .contains(&"remount_rw:/tmp/mnt/cmuboot".to_string()),
+        "failed secondary quiesce must roll back already-RO CMUBOOT"
+    );
+    assert!(rb_d.remounted_ro.is_empty());
+
+    // Case E: Explicit `--quiesce-mount "$BOOT_DIR"` deduplicates into a single strict CMUBOOT entry!
+    let dedup = plan_quiesce_targets(
+        Some(proc_mounts),
+        Some("/tmp/mnt/cmuboot"),
+        "/tmp/mnt/cmuboot",
+        true,
+    );
+    assert_eq!(dedup.len(), 1);
+    assert_eq!(dedup[0].mount_point, "/tmp/mnt/cmuboot");
+    assert!(!dedup[0].allow_ebusy);
+
+    // Case F: boot_dir residing directly on rootfs `/` must never queue `/` for remount RO!
+    let root_only = plan_quiesce_targets(
+        Some("rootfs / rootfs rw 0 0\n"),
+        Some("/tmp/non-mount-boot-dir"),
+        "/tmp/mnt/data_persist",
+        true,
+    );
+    assert!(root_only.is_empty());
+}
+
+#[test]
+fn sha256_unrolled_matches_fips_180_4_million_a_and_arbitrary_chunks() {
+    // Official NIST FIPS 180-4 vector: 1,000,000 repetitions of 'a'
+    let million_a = vec![b'a'; 1_000_000];
+    let one_shot = Sha256::hash_bytes(&million_a);
+    assert_eq!(
+        one_shot.to_hex(),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+
+    // Prime and unaligned chunk boundaries must match single-shot bit-for-bit.
+    for step in [1usize, 7, 63, 64, 65, 1021, 65_537] {
+        let mut h = Sha256::new();
+        for chunk in million_a.chunks(step) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finalize(), one_shot, "mismatch for chunk size {step}");
+    }
+}
+
+#[test]
+fn staged_execute_boot_skips_unused_initramfs_hash_while_verify_and_dry_run_still_check_all_4() {
+    let src = TempDir::new("staged-skip-init-src");
+    let out = TempDir::new("staged-skip-init-out");
+
+    let kexec_bytes = synthetic_kexec_bytes(b"JUMP-MOD-5KB");
+    let kernel_bytes = synthetic_zimage_with_end_header(8192, b"");
+    let dtb_bytes = synthetic_dtb_bytes(b"DTB-STAGE-SKIP");
+    let initramfs_bytes = synthetic_initramfs_bytes(b"INITRAMFS-UNUSED-IN-STAGED");
+
+    let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
+    let kernel_src = src.path().join("zImage-hw11");
+    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
+    fs::write(&kexec_src, &kexec_bytes).unwrap();
+    fs::write(&kernel_src, &kernel_bytes).unwrap();
+    fs::write(&dtb_src, &dtb_bytes).unwrap();
+    fs::write(&initramfs_src, &initramfs_bytes).unwrap();
+
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Staged Fast Boot".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: Some(KexecMode::Staged),
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec_src,
+        kernel_src,
+        dtb_src,
+        initramfs_src,
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .unwrap();
+
+    // Tamper with initramfs bytes (same non-empty length)
+    let packed_initramfs = out.path().join(
+        packed
+            .manifest
+            .initramfs
+            .as_ref()
+            .expect("initramfs packed")
+            .as_str(),
+    );
+    let mut tampered = fs::read(&packed_initramfs).unwrap();
+    tampered[0] ^= 0xff;
+    fs::write(&packed_initramfs, &tampered).unwrap();
+
+    // 1. `verify_all_streaming` & `dry_run` MUST STILL catch initramfs SHA-256 mismatch!
+    assert!(matches!(
+        verify_all_streaming(out.path(), &packed.manifest),
+        Err(VerifyError::HashMismatch {
+            kind: PayloadKind::Initramfs,
+            ..
+        })
+    ));
+    let mut dry_mock = MockPlatform::default();
+    assert!(matches!(
+        dry_run(out.path(), &packed.manifest_path, &mut dry_mock),
+        DryRunOutcome::WouldFallthrough {
+            reason: FallthroughReason::Integrity(VerifyError::HashMismatch {
+                kind: PayloadKind::Initramfs,
+                ..
+            }),
+            ..
+        }
+    ));
+
+    // 2. Live `execute_boot` in KexecMode::Staged skips hashing unused initramfs, honestly
+    //    records ONLY the 3 verified payloads in report.payloads, and stages verified zImage||dtb!
+    let mut mock = MockPlatform::with_state_inspection(out.path());
+    match execute_boot(out.path(), &packed.manifest_path, "", &mut mock) {
+        BootOutcome::Chainloaded {
+            report,
+            staged_summary: Some(st),
+            ..
+        } => {
+            assert_eq!(report.payloads.len(), 3);
+            assert!(
+                !report
+                    .payloads
+                    .iter()
+                    .any(|p| p.kind == PayloadKind::Initramfs),
+                "VerificationReport must never fabricate an uncomputed Initramfs SHA-256"
+            );
+            assert_eq!(
+                report.total_bytes,
+                (kexec_bytes.len() + kernel_bytes.len() + dtb_bytes.len()) as u64
+            );
+            assert_eq!(st.payload_bytes, kernel_bytes.len() + dtb_bytes.len());
+        }
+        other => panic!("expected Staged Chainloaded, got {other:?}"),
+    }
+
+    // 3. Empty (0-byte), symlinked, or missing initramfs MUST STILL fail closed even in Staged!
+    fs::write(&packed_initramfs, b"").unwrap();
+    let mut mock_empty = MockPlatform::default();
+    assert!(matches!(
+        execute_boot(out.path(), &packed.manifest_path, "", &mut mock_empty),
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::Integrity(VerifyError::EmptyPayload {
+                kind: PayloadKind::Initramfs,
+                ..
+            })
+        }
+    ));
+
+    fs::remove_file(&packed_initramfs).unwrap();
+    let mut mock_missing = MockPlatform::default();
+    assert!(matches!(
+        execute_boot(out.path(), &packed.manifest_path, "", &mut mock_missing),
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::Integrity(VerifyError::Missing {
+                kind: PayloadKind::Initramfs,
+                ..
+            })
+        }
+    ));
+}
+
+#[test]
+fn glk2_prepare_cached_payload_handles_all_unaligned_seams_and_splices_dtb() {
+    use greenlight_boot::{
+        MockStagingRegion, plan_staged_payload_from_slices, prepare_cached_stage_payload,
+        write_glk2_handoff_header,
+    };
+
+    // Exercise every (kernel_staged_len % 4, dtb_len % 4) seam combination + appended DTB splice!
+    for k_mod in 0usize..4 {
+        for d_mod in 0usize..4 {
+            let pure_z_len = 4096 + k_mod;
+            let mut old_dtb = FDT_MAGIC.to_vec();
+            old_dtb.extend_from_slice(&[0xaa; 37]);
+            let kernel = synthetic_zimage_with_end_header(pure_z_len, &old_dtb);
+
+            let mut dtb = FDT_MAGIC.to_vec();
+            let extra = 200 + d_mod;
+            for i in 0..extra {
+                dtb.push((i.wrapping_mul(31) ^ 0x5a) as u8);
+            }
+
+            let plan = plan_staged_payload_from_slices(&kernel, &dtb).unwrap();
+            assert!(plan.replaced_embedded_dtb);
+            assert_eq!(plan.kernel_staged_len, pure_z_len);
+            assert_eq!(plan.payload_bytes, pure_z_len + dtb.len());
+
+            let prepared = prepare_cached_stage_payload(kernel.clone(), &dtb, &plan)
+                .expect("unaligned seam GLK2 preparation must succeed");
+            let mut region = MockStagingRegion::for_header();
+            let summary = write_glk2_handoff_header(
+                &mut region,
+                &plan,
+                prepared.fnv1a,
+                0x1000_4000,
+                prepared.in_place_boot,
+                1234,
+            )
+            .expect("write GLK2 header");
+
+            let mut expected = kernel[..pure_z_len].to_vec();
+            expected.extend_from_slice(&dtb);
+            let expected_fnv = reference_c_fnv1a_words(&expected);
+            assert_eq!(summary.fnv1a, expected_fnv);
+            assert_eq!(
+                &prepared.buffer.as_bytes()[..expected.len()],
+                expected.as_slice()
+            );
+            let hdr = region.header_v2();
+            assert_eq!(
+                [hdr[0], hdr[1], hdr[2], hdr[3]],
+                [
+                    GLK2_MAGIC,
+                    expected.len() as u32,
+                    expected_fnv,
+                    ZIMAGE_MAGIC
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn secondary_cpu_offline_guard_offlines_and_rolls_back_cleanly() {
+    use greenlight_boot::platform::{
+        SecondaryCpuOfflineGuard, discover_secondary_cpu_online_paths, parse_secondary_cpu_id,
+    };
+
+    // 1. CPU directory parser strictly excludes cpu0 and non-numeric sysfs entries.
+    assert_eq!(parse_secondary_cpu_id("cpu0"), None);
+    assert_eq!(parse_secondary_cpu_id("cpu"), None);
+    assert_eq!(parse_secondary_cpu_id("cpufreq"), None);
+    assert_eq!(parse_secondary_cpu_id("cpuidle"), None);
+    assert_eq!(parse_secondary_cpu_id("cpu1a"), None);
+    assert_eq!(parse_secondary_cpu_id("cpu1"), Some(1));
+    assert_eq!(parse_secondary_cpu_id("cpu2"), Some(2));
+    assert_eq!(parse_secondary_cpu_id("cpu10"), Some(10));
+
+    // 2. Missing sysfs dir (single-core / non-hotplug kernel) is a clean no-op.
+    let missing = TempDir::new("cpu-sysfs-missing");
+    let guard_missing =
+        SecondaryCpuOfflineGuard::offline_all(&missing.path().join("nope")).unwrap();
+    assert!(guard_missing.offlined_paths().is_empty());
+
+    // 3. Multi-core sysfs: cpu0 untouched, already-offline cpu2 untouched, cpu1 & cpu3
+    //    offlined ascending and restored cleanly to "1\n" on Drop!
+    let sysfs = TempDir::new("cpu-sysfs-multi");
+    for (dir, val) in [
+        ("cpu0", Some("1\n")),
+        ("cpu1", Some("1\n")),
+        ("cpu2", Some("0\n")),
+        ("cpu3", Some("1\n")),
+        ("cpufreq", None),
+    ] {
+        let d = sysfs.path().join(dir);
+        fs::create_dir_all(&d).unwrap();
+        if let Some(v) = val {
+            fs::write(d.join("online"), v).unwrap();
+        }
+    }
+
+    let discovered = discover_secondary_cpu_online_paths(sysfs.path());
+    assert_eq!(
+        discovered.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    {
+        let guard = SecondaryCpuOfflineGuard::offline_all(sysfs.path())
+            .expect("offlining cpu1 and cpu3 must succeed");
+        assert_eq!(guard.offlined_paths().len(), 2);
+        assert_eq!(
+            fs::read_to_string(sysfs.path().join("cpu0/online")).unwrap(),
+            "1\n",
+            "boot cpu0 must NEVER be offlined"
+        );
+        assert_eq!(
+            fs::read_to_string(sysfs.path().join("cpu1/online")).unwrap(),
+            "0\n"
+        );
+        assert_eq!(
+            fs::read_to_string(sysfs.path().join("cpu2/online")).unwrap(),
+            "0\n"
+        );
+        assert_eq!(
+            fs::read_to_string(sysfs.path().join("cpu3/online")).unwrap(),
+            "0\n"
+        );
+    }
+
+    // After Drop: cpu1 & cpu3 restored to "1\n", pre-offline cpu2 remains "0\n"!
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu0/online")).unwrap(),
+        "1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu1/online")).unwrap(),
+        "1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu2/online")).unwrap(),
+        "0\n",
+        "already-offline cpu2 must NOT be spuriously brought online on rollback"
+    );
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu3/online")).unwrap(),
+        "1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn secondary_cpu_offline_guard_fails_closed_and_rolls_back_on_symlink_or_corrupt_node() {
+    use greenlight_boot::platform::SecondaryCpuOfflineGuard;
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlink at cpu2/online -> fails closed (O_NOFOLLOW), preserves symlink target,
+    //    AND automatically restores earlier-offlined cpu1/online back to "1\n"!
+    let sysfs = TempDir::new("cpu-sysfs-symlink");
+    let outside = TempDir::new("cpu-sysfs-outside");
+    let secret = outside.path().join("secret");
+    fs::write(&secret, "1\n").unwrap();
+
+    fs::create_dir_all(sysfs.path().join("cpu1")).unwrap();
+    fs::create_dir_all(sysfs.path().join("cpu2")).unwrap();
+    fs::write(sysfs.path().join("cpu1/online"), "1\n").unwrap();
+    symlink(&secret, sysfs.path().join("cpu2/online")).unwrap();
+
+    let err = SecondaryCpuOfflineGuard::offline_all(sysfs.path())
+        .expect_err("symlinked cpu2/online MUST fail closed");
+    assert!(matches!(err, PlatformError::KexecFailed(_)));
+    assert_eq!(
+        fs::read_to_string(&secret).unwrap(),
+        "1\n",
+        "symlink target must never be modified"
+    );
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu1/online")).unwrap(),
+        "1\n",
+        "cpu1 MUST be rolled back online when cpu2 fails"
+    );
+
+    // 2. Corrupt cpu2/online value -> fails closed AND rolls back cpu1 online!
+    fs::remove_file(sysfs.path().join("cpu2/online")).unwrap();
+    fs::write(sysfs.path().join("cpu2/online"), "maybe\n").unwrap();
+    let err2 = SecondaryCpuOfflineGuard::offline_all(sysfs.path())
+        .expect_err("corrupt cpu2/online MUST fail closed");
+    assert!(matches!(err2, PlatformError::KexecFailed(_)));
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu1/online")).unwrap(),
+        "1\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_kexec_load_module_pins_cpu0_offlines_secondary_and_rolls_back_on_error() {
+    use greenlight_boot::{
+        ChainloadPlatform, KexecRequest, PlatformConfig, PlatformError, platform::LinuxPlatform,
+    };
+
+    let sysfs = TempDir::new("linux-kexec-cpu-rollback");
+    fs::create_dir_all(sysfs.path().join("cpu0")).unwrap();
+    fs::create_dir_all(sysfs.path().join("cpu1")).unwrap();
+    fs::write(sysfs.path().join("cpu0/online"), "1\n").unwrap();
+    fs::write(sysfs.path().join("cpu1/online"), "1\n").unwrap();
+
+    let mut before_set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let have_before = unsafe {
+        libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut before_set) == 0
+    };
+    assert!(have_before, "sched_getaffinity should succeed on Linux");
+
+    let mut plat = LinuxPlatform::new(PlatformConfig {
+        cpu_sysfs_dir: sysfs.path().to_path_buf(),
+        proc_dir: sysfs.path().join("empty-proc"),
+        ..PlatformConfig::default()
+    });
+    let dummy_path = sysfs.path().join("dummy.ko");
+    let res = plat.kexec_load_module(&KexecRequest {
+        module_bytes: b"\x7fELFnot-a-real-ko",
+        module_path: &dummy_path,
+        kernel_path: &dummy_path,
+        dtb_path: &dummy_path,
+        initramfs_path: Some(&dummy_path),
+        cmdline: None,
+        module_params: "",
+    });
+    assert!(
+        matches!(res, Err(PlatformError::KexecFailed(_))),
+        "invalid ELF module must return KexecFailed, got {res:?}"
+    );
+
+    // Rollback invariants: cpu1/online restored to "1\n" AND CPU affinity restored!
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu1/online")).unwrap(),
+        "1\n",
+        "cpu1/online MUST be restored to 1 after SYS_init_module fails"
+    );
+    let mut after_set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut after_set)
+        },
+        0
+    );
+    for cpu in 0..64 {
+        let b = unsafe { libc::CPU_ISSET(cpu, &before_set) };
+        let a = unsafe { libc::CPU_ISSET(cpu, &after_set) };
+        assert_eq!(
+            a, b,
+            "CPU {cpu} affinity bit must be restored after kexec failure"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pu_client_quiesce_guard_stops_galcore_and_vpu_clients_and_resumes_on_drop() {
+    use greenlight_boot::platform::{
+        ProcessQuiesceOps, PuClientQuiesceGuard, discover_pu_client_pids,
+        is_pid_fully_stopped_or_gone, is_pu_device_path, parse_proc_stat_state,
+    };
+    use std::cell::RefCell;
+    use std::os::unix::fs::symlink;
+    use std::rc::Rc;
+
+    // 1. Device path matcher accepts ONLY i.MX6 PU-domain devices (never fb0/spi/vim_app).
+    assert!(is_pu_device_path("/dev/galcore"));
+    assert!(is_pu_device_path("/dev/galcore0"));
+    assert!(is_pu_device_path("/dev/graphics/galcore"));
+    assert!(is_pu_device_path("/dev/mxc_vpu"));
+    assert!(is_pu_device_path("/dev/mxc_vpu (deleted)"));
+    assert!(!is_pu_device_path("/dev/galcore_fake"));
+    assert!(!is_pu_device_path("/dev/fb0"));
+    assert!(!is_pu_device_path("/dev/mxc_ipu"));
+    assert!(!is_pu_device_path("/dev/spidev0.0"));
+    assert!(!is_pu_device_path("/usr/lib/libGAL.so"));
+
+    // 2. /proc/<pid>/stat parser handles spaces and nested parentheses inside comm safely.
+    assert_eq!(
+        parse_proc_stat_state("304 (jciNativegui) S 1 304 304 0 -1"),
+        Some('S')
+    );
+    assert_eq!(
+        parse_proc_stat_state("713 (opera (render) proc) R 1 713 713"),
+        Some('R')
+    );
+    assert_eq!(parse_proc_stat_state("900 (tranlogo) T 1 900"), Some('T'));
+    assert_eq!(parse_proc_stat_state("malformed"), None);
+
+    // 3. Mock /proc tree with diverse processes:
+    //    - pid 1 (init) holding /dev/galcore -> MUST NEVER be stopped!
+    //    - pid 50 (self) holding /dev/galcore -> excluded!
+    //    - pid 114 (vim_app) holding /dev/spidev0.0 -> MUST NEVER be stopped (DO_WDI)!
+    //    - pid 304 (jciNativegui) holding /dev/galcore -> MUST be stopped & resumed!
+    //    - pid 410 (already_stopped) in 'T' state holding /dev/galcore -> skipped!
+    //    - pid 520 (vpu_client) with /dev/mxc_vpu only in maps -> MUST be stopped & resumed!
+    //    - pid 600 (exiting_race) returns ESRCH on sigstop -> ignored, not in rollback!
+    let proc = TempDir::new("mock-proc-pu-quiesce");
+    let make_proc =
+        |pid: u32, name: &str, state: char, fd_target: Option<&str>, maps: Option<&str>| {
+            let pdir = proc.path().join(pid.to_string());
+            fs::create_dir_all(pdir.join("fd")).unwrap();
+            fs::create_dir_all(pdir.join("task").join(pid.to_string())).unwrap();
+            let stat_line = format!("{pid} ({name}) {state} 1 {pid} {pid} 0 -1\n");
+            fs::write(pdir.join("stat"), &stat_line).unwrap();
+            fs::write(
+                pdir.join("task").join(pid.to_string()).join("stat"),
+                &stat_line,
+            )
+            .unwrap();
+            if let Some(target) = fd_target {
+                symlink(target, pdir.join("fd/3")).unwrap();
+            }
+            if let Some(m) = maps {
+                fs::write(pdir.join("maps"), m).unwrap();
+            }
+        };
+
+    make_proc(1, "init_cmu", 'S', Some("/dev/galcore"), None);
+    make_proc(50, "greenlight-boot", 'R', Some("/dev/galcore"), None);
+    make_proc(114, "vim_app", 'S', Some("/dev/spidev0.0"), None);
+    make_proc(304, "jciNativegui", 'R', Some("/dev/galcore"), None);
+    make_proc(410, "paused_ui", 'T', Some("/dev/galcore"), None);
+    make_proc(
+        520,
+        "vpu_dec",
+        'S',
+        Some("/dev/null"),
+        Some("70000000-70010000 rw-s 00000000 00:05 42                  /dev/mxc_vpu (deleted)\n"),
+    );
+    make_proc(600, "racy_logo", 'R', Some("/dev/graphics/galcore"), None);
+
+    assert_eq!(
+        discover_pu_client_pids(proc.path(), &[50]),
+        vec![304, 520, 600]
+    );
+    assert!(!is_pid_fully_stopped_or_gone(proc.path(), 304));
+    assert!(is_pid_fully_stopped_or_gone(proc.path(), 410));
+
+    #[derive(Default)]
+    struct MockProcState {
+        stopped: Vec<u32>,
+        continued: Vec<u32>,
+        slept_ms: Vec<u64>,
+    }
+    struct MockProcOps {
+        proc_dir: PathBuf,
+        state: Rc<RefCell<MockProcState>>,
+    }
+    impl ProcessQuiesceOps for MockProcOps {
+        fn sigstop(&mut self, pid: u32) -> std::io::Result<bool> {
+            if pid == 600 {
+                // Simulate process exiting (ESRCH) right before SIGSTOP delivery.
+                return Ok(false);
+            }
+            self.state.borrow_mut().stopped.push(pid);
+            // Transition mock /proc/<pid>/stat + task/<pid>/stat into 'T' state.
+            let pdir = self.proc_dir.join(pid.to_string());
+            let stat_line = format!("{pid} (stopped) T 1 {pid} {pid} 0 -1\n");
+            let _ = fs::write(pdir.join("stat"), &stat_line);
+            let _ = fs::write(
+                pdir.join("task").join(pid.to_string()).join("stat"),
+                &stat_line,
+            );
+            Ok(true)
+        }
+        fn sigcont(&mut self, pid: u32) {
+            self.state.borrow_mut().continued.push(pid);
+        }
+        fn sleep_ms(&mut self, ms: u64) {
+            self.state.borrow_mut().slept_ms.push(ms);
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MockProcState::default()));
+    {
+        let guard = PuClientQuiesceGuard::quiesce(
+            proc.path(),
+            &[50],
+            MockProcOps {
+                proc_dir: proc.path().to_path_buf(),
+                state: Rc::clone(&state),
+            },
+        );
+        assert_eq!(guard.stopped_pids(), &[304, 520]);
+        assert!(is_pid_fully_stopped_or_gone(proc.path(), 304));
+        assert!(is_pid_fully_stopped_or_gone(proc.path(), 520));
+        // Confirm drain sleep occurred once when PU clients were stopped.
+        assert_eq!(state.borrow().slept_ms, vec![150]);
+        assert!(state.borrow().continued.is_empty());
+    }
+    // On Drop: resumed in reverse order, never touched pid 1, 50, 114, 410, or 600!
+    assert_eq!(state.borrow().stopped, vec![304, 520]);
+    assert_eq!(state.borrow().continued, vec![520, 304]);
+
+    // 4. Fast path when NO PU clients exist: 0 signals, 0 ms sleep!
+    let empty_proc = TempDir::new("mock-proc-empty");
+    let empty_state = Rc::new(RefCell::new(MockProcState::default()));
+    {
+        let guard = PuClientQuiesceGuard::quiesce(
+            empty_proc.path(),
+            &[50],
+            MockProcOps {
+                proc_dir: empty_proc.path().to_path_buf(),
+                state: Rc::clone(&empty_state),
+            },
+        );
+        assert!(guard.stopped_pids().is_empty());
+    }
+    assert!(empty_state.borrow().stopped.is_empty());
+    assert!(empty_state.borrow().continued.is_empty());
+    assert!(empty_state.borrow().slept_ms.is_empty());
+}
+
+// ── Milestone #2 Phase 1 (#45): GLK2 Cached Staging, FDT In-Place, & GLV1 Vault ──
+
+/// Build a spec-compliant FDT v17 binary for testing `dtb_has_chosen_property` and `GLK2`.
+fn build_synthetic_fdt_v17(
+    include_inplace_in_chosen: bool,
+    include_inplace_in_other_node: bool,
+    include_inplace_in_chosen_subnode: bool,
+) -> Vec<u8> {
+    const FDT_BEGIN_NODE: u32 = 1;
+    const FDT_END_NODE: u32 = 2;
+    const FDT_PROP: u32 = 3;
+    const FDT_END: u32 = 9;
+
+    let mut strings = Vec::<u8>::new();
+    let mut add_str = |s: &str| -> u32 {
+        let off = strings.len() as u32;
+        strings.extend_from_slice(s.as_bytes());
+        strings.push(0);
+        off
+    };
+    let bootargs_off = add_str("bootargs");
+    let inplace_off = add_str("greenlight,inplace-zreladdr");
+
+    let mut st = Vec::<u8>::new();
+    let push_be32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_be_bytes());
+    let push_begin = |v: &mut Vec<u8>, name: &str| {
+        push_be32(v, FDT_BEGIN_NODE);
+        v.extend_from_slice(name.as_bytes());
+        v.push(0);
+        while !v.len().is_multiple_of(4) {
+            v.push(0);
+        }
+    };
+    let push_prop = |v: &mut Vec<u8>, nameoff: u32, data: &[u8]| {
+        push_be32(v, FDT_PROP);
+        push_be32(v, data.len() as u32);
+        push_be32(v, nameoff);
+        v.extend_from_slice(data);
+        while !v.len().is_multiple_of(4) {
+            v.push(0);
+        }
+    };
+
+    // Root node "/"
+    push_begin(&mut st, "");
+    // Sibling node "/other"
+    push_begin(&mut st, "other");
+    if include_inplace_in_other_node {
+        push_prop(&mut st, inplace_off, &[]);
+    }
+    push_be32(&mut st, FDT_END_NODE);
+
+    // "/chosen"
+    push_begin(&mut st, "chosen");
+    push_prop(&mut st, bootargs_off, b"console=ttymxc1,115200\0");
+    if include_inplace_in_chosen {
+        push_prop(&mut st, inplace_off, &[]);
+    }
+    if include_inplace_in_chosen_subnode {
+        push_begin(&mut st, "sub");
+        push_prop(&mut st, inplace_off, &[]);
+        push_be32(&mut st, FDT_END_NODE);
+    }
+    push_be32(&mut st, FDT_END_NODE);
+
+    // End root + FDT_END
+    push_be32(&mut st, FDT_END_NODE);
+    push_be32(&mut st, FDT_END);
+
+    // Empty memreserve terminator (16 bytes of 0) right after 40-byte header
+    let off_mem_rsvmap: u32 = 40;
+    let off_struct: u32 = 40 + 16;
+    let size_struct: u32 = st.len() as u32;
+    let off_strings: u32 = off_struct + size_struct;
+    let size_strings: u32 = strings.len() as u32;
+    let totalsize: u32 = off_strings + size_strings;
+
+    let mut fdt = Vec::with_capacity(totalsize as usize);
+    fdt.extend_from_slice(&FDT_MAGIC);
+    push_be32(&mut fdt, totalsize);
+    push_be32(&mut fdt, off_struct);
+    push_be32(&mut fdt, off_strings);
+    push_be32(&mut fdt, off_mem_rsvmap);
+    push_be32(&mut fdt, 17); // version
+    push_be32(&mut fdt, 16); // last_comp_version
+    push_be32(&mut fdt, 0); // boot_cpuid_phys
+    push_be32(&mut fdt, size_strings);
+    push_be32(&mut fdt, size_struct);
+    fdt.extend_from_slice(&[0u8; 16]); // memreserve terminator
+    fdt.extend_from_slice(&st);
+    fdt.extend_from_slice(&strings);
+    fdt
+}
+
+fn synthetic_glk2_jump_module_bytes(tag: &[u8]) -> Vec<u8> {
+    let mut v = synthetic_kexec_bytes(tag);
+    v.extend_from_slice(greenlight_boot::GLKX_V2_ABI_MARKER);
+    v
+}
+
+fn encode_glp1_frame(json: &str, schema: u32, gen_num: u64, ts: u64) -> Vec<u8> {
+    let body = json.as_bytes();
+    let canonical = format!(
+        "GLP1 schema={schema} gen={gen_num} ts={ts} len={}\n",
+        body.len()
+    );
+    let mut crc_buf = Vec::with_capacity(canonical.len() + body.len());
+    crc_buf.extend_from_slice(canonical.as_bytes());
+    crc_buf.extend_from_slice(body);
+    let crc = greenlight_boot::crc32_ieee(&crc_buf);
+    let mut out = format!(
+        "GLP1 crc32={crc:08x} schema={schema} gen={gen_num} ts={ts} len={}\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn b64_encode_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+#[test]
+fn dtb_chosen_property_walker_handles_valid_missing_wrong_node_and_malformed_fdt() {
+    use greenlight_boot::{DTB_INPLACE_ZRELADDR_PROP, dtb_has_chosen_property};
+
+    let with_chosen = build_synthetic_fdt_v17(true, false, false);
+    assert!(dtb_has_chosen_property(
+        &with_chosen,
+        DTB_INPLACE_ZRELADDR_PROP
+    ));
+    assert!(dtb_has_chosen_property(&with_chosen, "bootargs"));
+    assert!(!dtb_has_chosen_property(&with_chosen, "nonexistent,prop"));
+
+    let missing = build_synthetic_fdt_v17(false, false, false);
+    assert!(!dtb_has_chosen_property(
+        &missing,
+        DTB_INPLACE_ZRELADDR_PROP
+    ));
+
+    // Must NOT match property placed on a sibling node (/other) or deeper subnode (/chosen/sub)!
+    let wrong_node = build_synthetic_fdt_v17(false, true, false);
+    assert!(!dtb_has_chosen_property(
+        &wrong_node,
+        DTB_INPLACE_ZRELADDR_PROP
+    ));
+
+    let subnode_only = build_synthetic_fdt_v17(false, false, true);
+    assert!(!dtb_has_chosen_property(
+        &subnode_only,
+        DTB_INPLACE_ZRELADDR_PROP
+    ));
+
+    // Malformed / truncated / garbage DTBs must fail closed (false, never panic).
+    assert!(!dtb_has_chosen_property(&[], DTB_INPLACE_ZRELADDR_PROP));
+    assert!(!dtb_has_chosen_property(
+        &with_chosen[..20],
+        DTB_INPLACE_ZRELADDR_PROP
+    ));
+    assert!(!dtb_has_chosen_property(
+        &with_chosen[..with_chosen.len() - 5],
+        DTB_INPLACE_ZRELADDR_PROP
+    ));
+    let mut bad_magic = with_chosen.clone();
+    bad_magic[0] = 0x00;
+    assert!(!dtb_has_chosen_property(
+        &bad_magic,
+        DTB_INPLACE_ZRELADDR_PROP
+    ));
+}
+
+#[test]
+fn glk2_cached_staging_end_to_end_inplace_and_legacy_v1_fallback() {
+    use greenlight_boot::{
+        Fnv1a32Words, GLK2_MAGIC, GLKX_FLAG_INPLACE_BOOT, compute_glk2_header_check,
+        module_supports_glk2_cached,
+    };
+
+    // Build a realistic zImage with a stale appended DTB that MUST be spliced out!
+    let mut pure_zimage = synthetic_zimage_bytes(b"GLK2-ZIMAGE-7.3.7-");
+    let zsz = pure_zimage.len() as u32;
+    pure_zimage[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+    pure_zimage[0x2c..0x30].copy_from_slice(&zsz.to_le_bytes());
+    let mut kernel_with_stale_dtb = pure_zimage.clone();
+    kernel_with_stale_dtb.extend_from_slice(&synthetic_dtb_bytes(b"STALE-OLD-DTB"));
+
+    let dtb_inplace = build_synthetic_fdt_v17(true, false, false);
+    let dtb_legacy = build_synthetic_fdt_v17(false, false, false);
+    let initramfs = synthetic_initramfs_bytes(b"GLK2-INITRAMFS");
+
+    let ko_v2 = synthetic_glk2_jump_module_bytes(b"OC-KEXEC-JUMP-V2-");
+    let ko_v1 = synthetic_kexec_bytes(b"OC-KEXEC-JUMP-V1-LEGACY");
+    assert!(module_supports_glk2_cached(&ko_v2));
+    assert!(!module_supports_glk2_cached(&ko_v1));
+
+    // Compute independent expected FNV-1a over pure_zimage || dtb_inplace || zero_pad(32B)
+    let mut expected_buf = pure_zimage.clone();
+    expected_buf.extend_from_slice(&dtb_inplace);
+    let aligned_len = align_up_32(expected_buf.len()).unwrap();
+    expected_buf.resize(aligned_len, 0);
+    let mut expected_fnv = Fnv1a32Words::new();
+    for chunk in expected_buf.as_chunks::<4>().0 {
+        expected_fnv.update_word(u32::from_le_bytes(*chunk));
+    }
+    let expected_fnv = expected_fnv.finalize();
+
+    // Case 1: v2 GLK2 module + FDT with /chosen/greenlight,inplace-zreladdr -> cached_v2=true, inplace=true!
+    let run_case = |prefix: &str, ko: &[u8], dtb: &[u8]| -> (BootOutcome, MockPlatform) {
+        let out_dir = TempDir::new(prefix);
+        let src_dir = TempDir::new(&format!("{prefix}-src"));
+        let ko_path = src_dir.path().join("oc_kexec_jump.ko");
+        let k_path = src_dir.path().join("zImage-7.3.7-greenlight");
+        let d_path = src_dir.path().join("imx6q-mazda-cmu.dtb");
+        let i_path = src_dir.path().join("initramfs.cpio");
+        fs::write(&ko_path, ko).unwrap();
+        fs::write(&k_path, &kernel_with_stale_dtb).unwrap();
+        fs::write(&d_path, dtb).unwrap();
+        fs::write(&i_path, &initramfs).unwrap();
+
+        let packed = pack_boot_dir(&PackOptions {
+            out_dir: out_dir.path().to_path_buf(),
+            name: "Greenlight OS v1.1".to_string(),
+            board: "mazda-gen1-imx6q".to_string(),
+            cmdline: None,
+            kexec_mode: Some(KexecMode::Staged),
+            safety: SafetyPolicy::default(),
+            kexec_module_src: ko_path,
+            kernel_src: k_path,
+            dtb_src: d_path,
+            initramfs_src: i_path,
+            boot_subdir: "boot".to_string(),
+            in_place: false,
+        })
+        .unwrap();
+
+        let mut plat = MockPlatform::default();
+        let outcome = execute_boot(out_dir.path(), &packed.manifest_path, "", &mut plat);
+        (outcome, plat)
+    };
+
+    let (out1, plat1) = run_case("glk2-inplace", &ko_v2, &dtb_inplace);
+    let summary1 = match out1 {
+        BootOutcome::Chainloaded {
+            staged_summary: Some(s),
+            ..
+        } => s,
+        other => panic!("expected Chainloaded with StagedSummary, got {other:?}"),
+    };
+    assert!(summary1.cached_v2);
+    assert!(summary1.in_place_boot);
+    assert!(summary1.replaced_embedded_dtb);
+    assert_eq!(summary1.fnv1a, expected_fnv);
+    assert_eq!(
+        summary1.payload_bytes,
+        pure_zimage.len() + dtb_inplace.len()
+    );
+    assert!(
+        plat1.v2_payload_live_at_kexec,
+        "pinned GLK2 userspace payload MUST remain alive across SYS_init_module!"
+    );
+    assert!(plat1.events.iter().any(|e| matches!(
+        e,
+        PlatformEvent::StageKernelCachedV2 {
+            in_place_boot: true,
+            ..
+        }
+    )));
+    let hdr1 = plat1.mock_ddr3.as_ref().unwrap().header_v2();
+    assert_eq!(hdr1[0], GLK2_MAGIC);
+    assert_eq!(hdr1[1], summary1.payload_bytes as u32);
+    assert_eq!(hdr1[2], expected_fnv);
+    assert_eq!(hdr1[3], ZIMAGE_MAGIC);
+    assert_ne!(hdr1[4], 0);
+    assert_eq!(hdr1[5], GLKX_FLAG_INPLACE_BOOT);
+    assert_eq!(hdr1[6], std::process::id());
+    assert_eq!(
+        hdr1[7],
+        compute_glk2_header_check([
+            hdr1[0], hdr1[1], hdr1[2], hdr1[3], hdr1[4], hdr1[5], hdr1[6]
+        ])
+    );
+    // Exact spliced payload bytes live in pinned userspace buffer!
+    assert_eq!(
+        plat1.mock_pinned_v2_payload.as_ref().unwrap().as_bytes(),
+        expected_buf.as_slice()
+    );
+
+    // Case 2: v2 GLK2 module + older DTB without greenlight,inplace-zreladdr -> cached_v2=true, inplace=false!
+    let (out2, plat2) = run_case("glk2-no-inplace", &ko_v2, &dtb_legacy);
+    let summary2 = match out2 {
+        BootOutcome::Chainloaded {
+            staged_summary: Some(s),
+            ..
+        } => s,
+        other => panic!("expected Chainloaded, got {other:?}"),
+    };
+    assert!(summary2.cached_v2);
+    assert!(!summary2.in_place_boot);
+    let hdr2 = plat2.mock_ddr3.as_ref().unwrap().header_v2();
+    assert_eq!(hdr2[0], GLK2_MAGIC);
+    assert_eq!(
+        hdr2[5], 0,
+        "GLKX_FLAG_INPLACE_BOOT must NOT be set on legacy DTB"
+    );
+
+    // Case 3: GLK2 is now the ONLY staging path even if a synthetic test .ko omits glkx_abi=v2_cached\0
+    // (real silicon v1 .ko safely rejects GLK2_MAGIC with -EINVAL and falls through to Stock Mazda).
+    let (out3, plat3) = run_case("glk2-unmarked-ko", &ko_v1, &dtb_inplace);
+    let summary3 = match out3 {
+        BootOutcome::Chainloaded {
+            staged_summary: Some(s),
+            ..
+        } => s,
+        other => panic!("expected Chainloaded, got {other:?}"),
+    };
+    assert!(summary3.cached_v2);
+    assert!(summary3.in_place_boot);
+    assert_eq!(plat3.mock_ddr3.as_ref().unwrap().header_v2()[0], GLK2_MAGIC);
+    assert!(
+        plat3
+            .events
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::StageKernelCachedV2 { .. }))
+    );
+}
+
+#[test]
+fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() {
+    use greenlight_boot::{DEFAULT_VAULT_CACHE_FILENAME, VaultBundle, VaultEntry, VaultEntryKind};
+
+    let make_boot_dir = |prefix: &str| -> (TempDir, PathBuf) {
+        let out_dir = TempDir::new(prefix);
+        let src_dir = TempDir::new(&format!("{prefix}-src"));
+        let ko_path = src_dir.path().join("oc_kexec_jump.ko");
+        let k_path = src_dir.path().join("zImage-7.3.7-greenlight");
+        let d_path = src_dir.path().join("imx6q-mazda-cmu.dtb");
+        let i_path = src_dir.path().join("initramfs.cpio");
+        fs::write(&ko_path, synthetic_glk2_jump_module_bytes(b"GLK2-ROLLBACK")).unwrap();
+        fs::write(&k_path, synthetic_zimage_bytes(b"GLK2-ROLLBACK-K")).unwrap();
+        fs::write(&d_path, build_synthetic_fdt_v17(true, false, false)).unwrap();
+        fs::write(&i_path, synthetic_initramfs_bytes(b"GLK2-ROLLBACK-I")).unwrap();
+
+        let packed = pack_boot_dir(&PackOptions {
+            out_dir: out_dir.path().to_path_buf(),
+            name: "Greenlight Rollback".to_string(),
+            board: "mazda-gen1-imx6q".to_string(),
+            cmdline: None,
+            kexec_mode: Some(KexecMode::Staged),
+            safety: SafetyPolicy::default(),
+            kexec_module_src: ko_path,
+            kernel_src: k_path,
+            dtb_src: d_path,
+            initramfs_src: i_path,
+            boot_subdir: "boot".to_string(),
+            in_place: false,
+        })
+        .unwrap();
+
+        let vault = VaultBundle {
+            entries: vec![VaultEntry {
+                kind: VaultEntryKind::WiFiPsk,
+                mode: 0o600,
+                rel_path: String::new(),
+                data: b"GreenlightSecret1234!".to_vec(),
+            }],
+        };
+        fs::write(
+            out_dir.path().join(DEFAULT_VAULT_CACHE_FILENAME),
+            vault.encode().unwrap(),
+        )
+        .unwrap();
+        (out_dir, packed.manifest_path)
+    };
+
+    // 1. Late Reverse right after GLK2 staging & vault staging (Step 6b)
+    let (dir1, man1) = make_boot_dir("glk2-late-rev");
+    let mut plat1 = MockPlatform {
+        reverse_sequence: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
+        ..MockPlatform::default()
+    };
+    let res1 = execute_boot(dir1.path(), &man1, "", &mut plat1);
+    assert!(matches!(
+        res1,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::ReverseEngaged
+        }
+    ));
+    assert_eq!(plat1.mock_ddr3.as_ref().unwrap().header_v2(), [0u32; 8]);
+    assert!(plat1.mock_pinned_v2_payload.is_none());
+    assert!(plat1.mock_vault_blob.is_none());
+    assert!(plat1.events.contains(&PlatformEvent::ClearStagedVault));
+    assert!(plat1.events.contains(&PlatformEvent::ClearStagedKernel));
+    assert!(plat1.events.contains(&PlatformEvent::RestoreStorage));
+
+    // 2. SYS_init_module failure at Step 7
+    let (dir2, man2) = make_boot_dir("glk2-kexec-err");
+    let mut plat2 = MockPlatform {
+        kexec_result: Err(PlatformError::KexecFailed("simulated EFAULT".to_string())),
+        ..MockPlatform::default()
+    };
+    let res2 = execute_boot(dir2.path(), &man2, "", &mut plat2);
+    assert!(matches!(
+        res2,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KexecFailed(_)
+        }
+    ));
+    assert!(plat2.v2_payload_live_at_kexec);
+    assert_eq!(plat2.mock_ddr3.as_ref().unwrap().header_v2(), [0u32; 8]);
+    assert!(plat2.mock_pinned_v2_payload.is_none());
+    assert!(plat2.mock_vault_blob.is_none());
+    assert!(plat2.events.contains(&PlatformEvent::ClearStagedVault));
+    assert!(plat2.events.contains(&PlatformEvent::ClearStagedKernel));
+    assert!(plat2.events.contains(&PlatformEvent::RestoreStorage));
+}
+
+#[test]
+fn vault_glv1_roundtrip_crc_tamper_overflow_and_path_traversal() {
+    use greenlight_boot::{
+        MAX_VAULT_HANDOFF_BYTES, VaultBundle, VaultEntry, VaultEntryKind, VaultHandoffError,
+    };
+
+    let bundle = VaultBundle {
+        entries: vec![
+            VaultEntry {
+                kind: VaultEntryKind::WiFiPsk,
+                mode: 0o600,
+                rel_path: String::new(),
+                data: b"MazdaCarPlayPSK2026!".to_vec(),
+            },
+            VaultEntry {
+                kind: VaultEntryKind::Timezone,
+                mode: 0o644,
+                rel_path: String::new(),
+                data: b"CST6CDT,M3.2.0,M11.1.0".to_vec(),
+            },
+            VaultEntry {
+                kind: VaultEntryKind::LastBtMac,
+                mode: 0o644,
+                rel_path: String::new(),
+                data: b"AA:BB:CC:DD:EE:FF".to_vec(),
+            },
+            VaultEntry {
+                kind: VaultEntryKind::BluezFile,
+                mode: 0o600,
+                rel_path: "11:22:33:44:55:66/AA:BB:CC:DD:EE:FF/info".to_string(),
+                data: b"[LinkKey]\nKey=0123456789ABCDEF0123456789ABCDEF\n".to_vec(),
+            },
+            VaultEntry {
+                kind: VaultEntryKind::CarPlayHomeKitFile,
+                mode: 0o600,
+                rel_path: "pairings/controller-1.bin".to_string(),
+                data: vec![0x42; 64],
+            },
+        ],
+    };
+
+    let wire = bundle.encode().expect("valid bundle encodes within 8 KiB");
+    assert!(wire.len() <= MAX_VAULT_HANDOFF_BYTES);
+
+    // Padded 8 KiB RAM slot round-trips identically
+    let mut slot = vec![0u8; MAX_VAULT_HANDOFF_BYTES];
+    slot[..wire.len()].copy_from_slice(&wire);
+    let decoded = VaultBundle::decode(&slot).expect("decode valid GLV1 slot");
+    assert_eq!(decoded.entries.len(), 5);
+    assert_eq!(decoded.entries[0].data, b"MazdaCarPlayPSK2026!");
+    assert_eq!(
+        decoded.entries[3].rel_path,
+        "11:22:33:44:55:66/AA:BB:CC:DD:EE:FF/info"
+    );
+
+    // Empty all-zero slot -> EmptySlot
+    assert!(matches!(
+        VaultBundle::decode(&[0u8; MAX_VAULT_HANDOFF_BYTES]),
+        Err(VaultHandoffError::EmptySlot)
+    ));
+
+    // Single-bit flip in payload -> CrcMismatch
+    let mut flipped = wire.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0x01;
+    assert!(matches!(
+        VaultBundle::decode(&flipped),
+        Err(VaultHandoffError::CrcMismatch { .. })
+    ));
+
+    // Bad magic -> InvalidMagic
+    let mut bad_magic = wire.clone();
+    bad_magic[0] = b'X';
+    assert!(matches!(
+        VaultBundle::decode(&bad_magic),
+        Err(VaultHandoffError::InvalidMagic(_))
+    ));
+
+    // Bad version -> UnsupportedVersion
+    let mut bad_ver = wire.clone();
+    bad_ver[4] = 99;
+    assert!(matches!(
+        VaultBundle::decode(&bad_ver),
+        Err(VaultHandoffError::UnsupportedVersion(99))
+    ));
+
+    // >8 KiB overflow rejected cleanly
+    let huge = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::CarPlayHomeKitFile,
+            mode: 0o600,
+            rel_path: "huge.bin".to_string(),
+            data: vec![0xaa; MAX_VAULT_HANDOFF_BYTES],
+        }],
+    };
+    assert!(matches!(
+        huge.encode(),
+        Err(VaultHandoffError::Overflow { .. })
+    ));
+
+    // Path traversal & invalid PSK/MAC rejected
+    for bad_path in ["../escape", "/etc/passwd", "a/../b", ""] {
+        let bad = VaultBundle {
+            entries: vec![VaultEntry {
+                kind: VaultEntryKind::BluezFile,
+                mode: 0o600,
+                rel_path: bad_path.to_string(),
+                data: b"x".to_vec(),
+            }],
+        };
+        assert!(
+            matches!(bad.encode(), Err(VaultHandoffError::InvalidEntry(_))),
+            "bad path {bad_path:?} MUST be rejected"
+        );
+    }
+    let bad_psk = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::WiFiPsk,
+            mode: 0o600,
+            rel_path: String::new(),
+            data: b"short".to_vec(),
+        }],
+    };
+    assert!(matches!(
+        bad_psk.encode(),
+        Err(VaultHandoffError::InvalidEntry(_))
+    ));
+    let bad_mac = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::LastBtMac,
+            mode: 0o644,
+            rel_path: String::new(),
+            data: b"not-a-mac".to_vec(),
+        }],
+    };
+    assert!(matches!(
+        bad_mac.encode(),
+        Err(VaultHandoffError::InvalidEntry(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn vault_collect_from_gl_data_glp1_with_bak_fallback_and_cli_pack_unpack_scrub_e2e() {
+    use greenlight_boot::{MAX_VAULT_HANDOFF_BYTES, crc32_ieee, write_vault_handoff_mem};
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = TempDir::new("vault-cli-e2e");
+    let data_dir = work.path().join("gl-data/greenlight-data");
+    let vaults_dir = data_dir.join("vaults");
+    fs::create_dir_all(&vaults_dir).unwrap();
+
+    // 1. settings.glp with timezone
+    let settings_json =
+        r#"{"schema_version":1,"timezone":"CST6CDT,M3.2.0,M11.1.0","theme":"dark"}"#;
+    fs::write(
+        data_dir.join("settings.glp"),
+        encode_glp1_frame(settings_json, 1, 2, 1765000000),
+    )
+    .unwrap();
+
+    // 2. carplay_pairings.glp with wifi_wpa2_passphrase & bt_mac
+    let pairings_json = r#"{"wifi_wpa2_passphrase":"GreenlightFastBoot2026!","devices":[{"bt_mac":"aa:bb:cc:dd:ee:ff"}]}"#;
+    fs::write(
+        data_dir.join("carplay_pairings.glp"),
+        encode_glp1_frame(pairings_json, 1, 3, 1765000001),
+    )
+    .unwrap();
+
+    // 3. vaults/bluez.vault CORRUPTED primary -> MUST recover seamlessly from bluez.vault.bak!
+    let bz_bytes = b"[General]\nName=iPhone 17\n[LinkKey]\nKey=AABBCCDDEEFF00112233445566778899\n";
+    let bz_crc = crc32_ieee(bz_bytes);
+    let bz_json = format!(
+        r#"{{"vault_name":"bluez","content_crc32":0,"total_raw_bytes":{},"files":[{{"rel_path":"11:22:33:44:55:66/AA:BB:CC:DD:EE:FF/info","mode":384,"size_bytes":{},"crc32":{},"data_b64":"{}"}}]}}"#,
+        bz_bytes.len(),
+        bz_bytes.len(),
+        bz_crc,
+        b64_encode_test(bz_bytes)
+    );
+    fs::write(
+        vaults_dir.join("bluez.vault"),
+        b"CORRUPT-PRIMARY-TORN-WRITE",
+    )
+    .unwrap();
+    fs::write(
+        vaults_dir.join("bluez.vault.bak"),
+        encode_glp1_frame(&bz_json, 1, 4, 1765000002),
+    )
+    .unwrap();
+
+    // 4. vaults/carplay-homekit.vault
+    let hk_bytes = b"homekit-ltpk-ed25519-secret-material";
+    let hk_crc = crc32_ieee(hk_bytes);
+    let hk_json = format!(
+        r#"{{"vault_name":"carplay-homekit","content_crc32":0,"total_raw_bytes":{},"files":[{{"rel_path":"accessory.key","mode":384,"size_bytes":{},"crc32":{},"data_b64":"{}"}}]}}"#,
+        hk_bytes.len(),
+        hk_bytes.len(),
+        hk_crc,
+        b64_encode_test(hk_bytes)
+    );
+    fs::write(
+        vaults_dir.join("carplay-homekit.vault"),
+        encode_glp1_frame(&hk_json, 1, 5, 1765000003),
+    )
+    .unwrap();
+
+    // 5. Run real CLI `greenlight-boot vault-pack --data-dir ... --out ...`
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let vault_out = work.path().join("cmuboot/greenlight-vault.bin");
+    fs::create_dir_all(vault_out.parent().unwrap()).unwrap();
+    let pack_out = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            work.path().join("gl-data").to_str().unwrap(),
+            "--out",
+            vault_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run vault-pack");
+    assert!(
+        pack_out.status.success(),
+        "vault-pack failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pack_out.stdout),
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let pack_stdout = String::from_utf8_lossy(&pack_out.stdout);
+    assert!(pack_stdout.contains("VAULT_PACK_OK:"));
+    assert!(pack_stdout.contains("entries=5"));
+    let blob = fs::read(&vault_out).unwrap();
+    assert!(blob.len() <= MAX_VAULT_HANDOFF_BYTES);
+    assert_eq!(
+        fs::metadata(&vault_out).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 6. Stage blob into 8 KiB backing file (simulating physical DDR3 0x37ff2000)
+    let backing = work.path().join("ddr3-vault.bin");
+    fs::write(&backing, vec![0u8; MAX_VAULT_HANDOFF_BYTES]).unwrap();
+    write_vault_handoff_mem(&backing, 0, Some(&blob)).unwrap();
+
+    // 7. Run real CLI `greenlight-boot vault-unpack --dev <backing> --phys 0 --scrub ...`
+    let run_dir = work.path().join("run-greenlight");
+    let bluez_dir = work.path().join("var-lib-bluetooth");
+    let carplay_dir = work.path().join("var-lib-carplay");
+    let unpack_out = Command::new(bin)
+        .args([
+            "vault-unpack",
+            "--dev",
+            backing.to_str().unwrap(),
+            "--phys",
+            "0x0",
+            "--scrub",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--bluez-dir",
+            bluez_dir.to_str().unwrap(),
+            "--carplay-dir",
+            carplay_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run vault-unpack");
+    assert!(
+        unpack_out.status.success(),
+        "vault-unpack failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&unpack_out.stdout),
+        String::from_utf8_lossy(&unpack_out.stderr)
+    );
+    let unpack_stdout = String::from_utf8_lossy(&unpack_out.stdout);
+    assert!(unpack_stdout.contains("VAULT_UNPACKED: entries=5 wifi_psk=1 bluez_files=1 carplay_files=1 timezone=1 last_bt_mac=1 scrubbed=1"));
+
+    // Verify all unpacked files, permissions, marker, and dual last-bt-mac paths!
+    assert_eq!(
+        fs::read_to_string(run_dir.join("wifi-psk")).unwrap(),
+        "GreenlightFastBoot2026!\n"
+    );
+    assert_eq!(
+        fs::metadata(run_dir.join("wifi-psk"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_to_string(run_dir.join("timezone")).unwrap(),
+        "CST6CDT,M3.2.0,M11.1.0\n"
+    );
+    assert_eq!(
+        fs::read_to_string(run_dir.join("last-bt-mac")).unwrap(),
+        "AA:BB:CC:DD:EE:FF\n"
+    );
+    assert_eq!(
+        fs::read_to_string(carplay_dir.join("bt-last.txt")).unwrap(),
+        "AA:BB:CC:DD:EE:FF\n"
+    );
+    assert!(run_dir.join("vault-unpacked").exists());
+    let bz_restored = bluez_dir.join("11:22:33:44:55:66/AA:BB:CC:DD:EE:FF/info");
+    assert_eq!(fs::read(&bz_restored).unwrap(), bz_bytes);
+    assert_eq!(
+        fs::metadata(&bz_restored).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let hk_restored = carplay_dir.join("accessory.key");
+    assert_eq!(fs::read(&hk_restored).unwrap(), hk_bytes);
+    assert_eq!(
+        fs::metadata(&hk_restored).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Backing RAM slot MUST be 100% zero-scrubbed!
+    assert!(
+        fs::read(&backing).unwrap().iter().all(|&b| b == 0),
+        "vault RAM slot MUST be zero-scrubbed after --scrub!"
+    );
+
+    // 8. Re-running vault-unpack on now-empty slot MUST print VAULT_EMPTY and exit 0!
+    let empty_out = Command::new(bin)
+        .args([
+            "vault-unpack",
+            "--dev",
+            backing.to_str().unwrap(),
+            "--phys",
+            "0",
+            "--scrub",
+            "--run-dir",
+            work.path().join("run-empty").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run vault-unpack on empty slot");
+    assert!(empty_out.status.success());
+    assert!(String::from_utf8_lossy(&empty_out.stdout).contains("VAULT_EMPTY:"));
+
+    // 9. Corrupt slot -> VAULT_EMPTY + exit 0 + slot scrubbed to zeros!
+    let mut corrupt = vec![0xdeu8; MAX_VAULT_HANDOFF_BYTES];
+    corrupt[0..4].copy_from_slice(b"GLV1");
+    fs::write(&backing, &corrupt).unwrap();
+    let corrupt_out = Command::new(bin)
+        .args([
+            "vault-unpack",
+            "--dev",
+            backing.to_str().unwrap(),
+            "--phys",
+            "0",
+            "--scrub",
+            "--run-dir",
+            work.path().join("run-corrupt").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run vault-unpack on corrupt slot");
+    assert!(corrupt_out.status.success());
+    assert!(String::from_utf8_lossy(&corrupt_out.stdout).contains("VAULT_EMPTY:"));
+    assert!(fs::read(&backing).unwrap().iter().all(|&b| b == 0));
+}
+
+#[test]
+fn discover_artifacts_supports_uncompressed_cpio_and_lz4_initramfs() {
+    // 1. Raw uncompressed `.cpio` preferred even when legacy `.cpio.gz` is present alongside it
+    let d1 = TempDir::new("discover-raw-cpio");
+    fs::write(d1.path().join("oc_kexec_jump.ko"), b"ko").unwrap();
+    fs::write(d1.path().join("zImage-7.3.7-greenlight"), b"z").unwrap();
+    fs::write(d1.path().join("imx6q-mazda-cmu.dtb"), b"dtb").unwrap();
+    fs::write(d1.path().join("initramfs-mazda.cpio"), b"cpio").unwrap();
+    fs::write(d1.path().join("initramfs-mazda.cpio.gz"), b"gz").unwrap();
+
+    let found1 = discover_artifacts(d1.path(), None, None, None, None).unwrap();
+    assert_eq!(
+        found1.initramfs.file_name().and_then(|n| n.to_str()),
+        Some("initramfs-mazda.cpio")
+    );
+
+    // 2. `.cpio.lz4` auto-discovered cleanly when it's the sole initramfs
+    let d2 = TempDir::new("discover-lz4-cpio");
+    fs::write(d2.path().join("oc_kexec_jump.ko"), b"ko").unwrap();
+    fs::write(d2.path().join("zImage-7.3.7-greenlight"), b"z").unwrap();
+    fs::write(d2.path().join("imx6q-mazda-cmu.dtb"), b"dtb").unwrap();
+    fs::write(d2.path().join("initramfs-mazda.cpio.lz4"), b"lz4").unwrap();
+
+    let found2 = discover_artifacts(d2.path(), None, None, None, None).unwrap();
+    assert_eq!(
+        found2.initramfs.file_name().and_then(|n| n.to_str()),
+        Some("initramfs-mazda.cpio.lz4")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn vault_handoff_mem_rejects_unaligned_symlink_and_oversized_inputs() {
+    use greenlight_boot::{
+        MAX_VAULT_HANDOFF_BYTES, read_vault_handoff_mem, write_vault_handoff_mem,
+    };
+    use std::os::unix::fs::symlink;
+
+    let d = TempDir::new("vault-mem-safety");
+    let backing = d.path().join("mem.bin");
+    fs::write(&backing, vec![0u8; MAX_VAULT_HANDOFF_BYTES]).unwrap();
+
+    // Unaligned offset rejected
+    assert!(write_vault_handoff_mem(&backing, 128, None).is_err());
+    assert!(read_vault_handoff_mem(Some(&backing), 128, false).is_err());
+
+    // Oversized blob rejected
+    let too_big = vec![0u8; MAX_VAULT_HANDOFF_BYTES + 1];
+    assert!(write_vault_handoff_mem(&backing, 0, Some(&too_big)).is_err());
+
+    // Symlink target rejected (O_NOFOLLOW)
+    let link = d.path().join("mem-link");
+    symlink(&backing, &link).unwrap();
+    assert!(write_vault_handoff_mem(&link, 0, None).is_err());
+    assert!(read_vault_handoff_mem(Some(&link), 0, false).is_err());
+}
+
+#[test]
+fn vault_collect_selects_highest_last_seen_bt_mac_and_honors_last_paired_file() {
+    use greenlight_boot::{VaultEntryKind, VaultPackSources, collect_vault_bundle};
+
+    let work = TempDir::new("vault-multi-phone-mac");
+    let base = work.path().join("greenlight-data");
+    fs::create_dir_all(&base).unwrap();
+
+    // Multi-phone carplay_pairings.glp: second phone has higher last_seen_epoch_s -> MUST win!
+    let pairings_json = r#"{
+  "wifi_wpa2_passphrase": "GreenlightMultiPhone26!",
+  "controllers": [
+    {"controller_id": "old", "bt_mac": "11:11:11:11:11:11", "last_seen_epoch_s": 1700000100},
+    {"controller_id": "newest", "bt_mac": "de:ad:be:ef:00:02", "last_seen_epoch_s": 1765009999},
+    {"controller_id": "mid", "bt_mac": "22:22:22:22:22:22", "last_seen_epoch_s": 1750000500}
+  ]
+}"#;
+    fs::write(
+        base.join("carplay_pairings.glp"),
+        encode_glp1_frame(pairings_json, 1, 1, 1765010000),
+    )
+    .unwrap();
+
+    let bundle1 = collect_vault_bundle(&VaultPackSources {
+        data_dir: Some(work.path().to_path_buf()),
+        ..VaultPackSources::default()
+    })
+    .expect("collect multi-phone bundle");
+    let mac1 = bundle1
+        .entries
+        .iter()
+        .find(|e| e.kind == VaultEntryKind::LastBtMac)
+        .expect("LastBtMac present");
+    assert_eq!(
+        mac1.data, b"DE:AD:BE:EF:00:02",
+        "must pick controller with highest last_seen_epoch_s"
+    );
+
+    // Explicit plain-text `last_paired_iphone_mac` takes priority 1 (matches lib-runtime.sh:256-270)!
+    fs::write(base.join("last_paired_iphone_mac"), "aa:11:bb:22:cc:33\n").unwrap();
+    let bundle2 = collect_vault_bundle(&VaultPackSources {
+        data_dir: Some(work.path().to_path_buf()),
+        ..VaultPackSources::default()
+    })
+    .expect("collect bundle with explicit last_paired_iphone_mac");
+    let mac2 = bundle2
+        .entries
+        .iter()
+        .find(|e| e.kind == VaultEntryKind::LastBtMac)
+        .expect("LastBtMac present");
+    assert_eq!(mac2.data, b"AA:11:BB:22:CC:33");
+}
+
+#[cfg(unix)]
+#[test]
+fn p0_2_vault_pack_refuses_empty_and_populated_clobber_with_zero_wear_skip() {
+    use greenlight_boot::{
+        VaultBundle, VaultEntry, VaultEntryKind, VaultHandoffError, VaultPackWriteOutcome,
+        crc32_ieee, write_vault_cache_guarded,
+    };
+    use std::os::unix::fs::symlink;
+
+    let work = TempDir::new("vault-pack-p0-2-guard");
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let out_file = work.path().join("greenlight-vault.bin");
+    let empty_data = work.path().join("empty-data");
+    fs::create_dir_all(&empty_data).unwrap();
+
+    // 1. Empty --data-dir on non-existent --out MUST refuse (exit 2) and NOT create the file!
+    let empty_res = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            empty_data.to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run vault-pack on empty dir");
+    assert_eq!(
+        empty_res.status.code(),
+        Some(2),
+        "empty vault-pack must exit 2, got {:?} stderr={}",
+        empty_res.status.code(),
+        String::from_utf8_lossy(&empty_res.stderr)
+    );
+    assert!(String::from_utf8_lossy(&empty_res.stderr).contains("VAULT_PACK_REFUSED:"));
+    assert!(
+        !out_file.exists(),
+        "refused empty vault-pack must never create --out"
+    );
+
+    // 2. Populate a realistic paired GL_DATA tree and pack it cleanly
+    let good_data = work.path().join("good-data/greenlight-data");
+    fs::create_dir_all(good_data.join("vaults")).unwrap();
+    fs::write(
+        good_data.join("settings.glp"),
+        encode_glp1_frame(r#"{"timezone":"America/Chicago"}"#, 1, 1, 1765000000),
+    )
+    .unwrap();
+    fs::write(
+        good_data.join("carplay_pairings.glp"),
+        encode_glp1_frame(
+            r#"{"wifi_wpa2_passphrase":"MazdaPopulatedVault2026!","controllers":[{"bt_mac":"AA:BB:CC:DD:EE:FF","last_seen_epoch_s":1765000100}]}"#,
+            1,
+            1,
+            1765000001,
+        ),
+    )
+    .unwrap();
+    let bz = b"[LinkKey]\nKey=00112233445566778899AABBCCDDEEFF\n";
+    let bz_json = format!(
+        r#"{{"vault_name":"bluez","content_crc32":0,"total_raw_bytes":{},"files":[{{"rel_path":"11:22:33:44:55:66/AA:BB:CC:DD:EE:FF/info","mode":384,"size_bytes":{},"crc32":{},"data_b64":"{}"}}]}}"#,
+        bz.len(),
+        bz.len(),
+        crc32_ieee(bz),
+        b64_encode_test(bz)
+    );
+    fs::write(
+        good_data.join("vaults/bluez.vault"),
+        encode_glp1_frame(&bz_json, 1, 1, 1765000002),
+    )
+    .unwrap();
+
+    let ok_res = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            work.path().join("good-data").to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run populated vault-pack");
+    assert!(ok_res.status.success());
+    assert!(String::from_utf8_lossy(&ok_res.stdout).contains("VAULT_PACK_OK:"));
+    let populated_bytes = fs::read(&out_file).unwrap();
+    assert!(populated_bytes.len() > 100);
+
+    // 3. Re-running vault-pack with identical data hits zero-wear VAULT_PACK_UNCHANGED!
+    let same_res = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            work.path().join("good-data").to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run unchanged vault-pack");
+    assert!(same_res.status.success());
+    assert!(String::from_utf8_lossy(&same_res.stdout).contains("VAULT_PACK_UNCHANGED:"));
+    assert_eq!(fs::read(&out_file).unwrap(), populated_bytes);
+
+    // 4. Empty --data-dir against existing populated vault MUST refuse and keep populated bytes!
+    let clobber_empty = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            empty_data.to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run empty clobber attempt");
+    assert_eq!(clobber_empty.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&clobber_empty.stderr).contains("VAULT_PACK_REFUSED:"));
+    assert_eq!(
+        fs::read(&out_file).unwrap(),
+        populated_bytes,
+        "existing populated vault MUST remain bit-for-bit intact on refused empty clobber!"
+    );
+
+    // 5. Simulated Trial-2 USB hijack (44 B timezone/PSK-only dir with 0 BlueZ & 0 CarPlay files)
+    //    MUST refuse to clobber the populated vault!
+    let hijack_data = work.path().join("usb-hijack/greenlight-data");
+    fs::create_dir_all(&hijack_data).unwrap();
+    fs::write(hijack_data.join("timezone"), "America/Chicago\n").unwrap();
+    let clobber_44b = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            work.path().join("usb-hijack").to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run 44B clobber attempt");
+    assert_eq!(clobber_44b.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&clobber_44b.stderr).contains("VAULT_PACK_REFUSED:"));
+    assert_eq!(
+        fs::read(&out_file).unwrap(),
+        populated_bytes,
+        "existing populated vault MUST remain bit-for-bit intact on 44B USB-hijack clobber!"
+    );
+
+    // 6. Explicit `--allow-empty` permits intentional reset/overwrite
+    let override_res = Command::new(bin)
+        .args([
+            "vault-pack",
+            "--data-dir",
+            work.path().join("usb-hijack").to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+            "--allow-empty",
+        ])
+        .output()
+        .expect("run --allow-empty override");
+    assert!(override_res.status.success());
+    assert!(String::from_utf8_lossy(&override_res.stdout).contains("VAULT_PACK_OK:"));
+    assert_ne!(fs::read(&out_file).unwrap(), populated_bytes);
+
+    // 7. Library-level guard checks: symlink rejected, PSK-only downgraded to TZ-only rejected
+    let psk_vault = work.path().join("psk-only.bin");
+    let b_psk = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::WiFiPsk,
+            mode: 0o600,
+            rel_path: String::new(),
+            data: b"OnlyWifiPsk2026!".to_vec(),
+        }],
+    };
+    assert!(matches!(
+        write_vault_cache_guarded(&psk_vault, &b_psk, false),
+        Ok(VaultPackWriteOutcome::Written { .. })
+    ));
+    let b_tz_only = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::Timezone,
+            mode: 0o644,
+            rel_path: String::new(),
+            data: b"UTC0".to_vec(),
+        }],
+    };
+    assert!(matches!(
+        write_vault_cache_guarded(&psk_vault, &b_tz_only, false),
+        Err(VaultHandoffError::RefusedClobber(_))
+    ));
+    let sym = work.path().join("vault-symlink.bin");
+    symlink(&psk_vault, &sym).unwrap();
+    assert!(matches!(
+        write_vault_cache_guarded(&sym, &b_psk, true),
+        Err(VaultHandoffError::Io(_))
+    ));
+}
+
+#[test]
+fn p1_2_staged_mode_allows_omitted_initramfs_while_embedded_and_partial_fail_closed() {
+    let work = TempDir::new("staged-no-initramfs");
+    let src = work.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let ko_jump = src.join("oc_kexec_jump-hw11.ko");
+    let ko_emb = src.join("oc_kexec_legacy.ko");
+    let kernel = src.join("zImage-7.3.7-greenlight");
+    let dtb = src.join("imx6q-mazda-cmu.dtb");
+    fs::write(
+        &ko_jump,
+        synthetic_glk2_jump_module_bytes(b"P1-2-STAGED-JUMP"),
+    )
+    .unwrap();
+    fs::write(&ko_emb, synthetic_kexec_bytes(b"P1-2-EMBEDDED-KO")).unwrap();
+    fs::write(&kernel, synthetic_zimage_bytes(b"P1-2-ZIMAGE-7.3.7")).unwrap();
+    fs::write(&dtb, build_synthetic_fdt_v17(true, false, false)).unwrap();
+
+    // 1. Staged mode with empty initramfs_src -> clean 3-payload CMUBOOT + verify + dry_run + GLK2 boot!
+    let out_staged = work.path().join("cmuboot-staged");
+    let packed = pack_boot_dir(&PackOptions {
+        out_dir: out_staged.clone(),
+        name: "Greenlight OS v1.1".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: Some(KexecMode::Staged),
+        safety: SafetyPolicy::default(),
+        kexec_module_src: ko_jump.clone(),
+        kernel_src: kernel.clone(),
+        dtb_src: dtb.clone(),
+        initramfs_src: PathBuf::new(),
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .expect("staged mode must allow omitting standalone initramfs");
+
+    assert!(packed.manifest.initramfs.is_none());
+    assert!(packed.manifest.sha256.initramfs.is_none());
+    assert_eq!(packed.report.payloads.len(), 3);
+    let toml_text = fs::read_to_string(&packed.manifest_path).unwrap();
+    assert!(!toml_text.contains("initramfs"));
+
+    let mut mock = MockPlatform::default();
+    assert!(matches!(
+        dry_run(&out_staged, &packed.manifest_path, &mut mock),
+        DryRunOutcome::WouldChainload { .. }
+    ));
+    let boot_out = execute_boot(&out_staged, &packed.manifest_path, "", &mut mock);
+    let summary = match boot_out {
+        BootOutcome::Chainloaded {
+            staged_summary: Some(s),
+            ..
+        } => s,
+        other => panic!("expected GLK2 Chainloaded without standalone initramfs, got {other:?}"),
+    };
+    assert!(summary.cached_v2);
+    assert!(summary.in_place_boot);
+
+    // 2. CLI `greenlight-boot pack --no-initramfs` works end-to-end with --artifact-dir!
+    fs::write(src.join("initramfs-hw11.cpio"), b"070701dummy-raw-cpio").unwrap();
+    let cli_out_dir = work.path().join("cmuboot-cli-no-initrd");
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let cli_pack = Command::new(bin)
+        .args([
+            "pack",
+            "--artifact-dir",
+            src.to_str().unwrap(),
+            "--kexec-module",
+            ko_jump.to_str().unwrap(),
+            "--no-initramfs",
+            "--out-dir",
+            cli_out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run CLI pack --no-initramfs");
+    assert!(
+        cli_pack.status.success(),
+        "CLI pack --no-initramfs failed: {}",
+        String::from_utf8_lossy(&cli_pack.stderr)
+    );
+    assert!(!cli_out_dir.join("boot/initramfs-hw11.cpio").exists());
+    let cli_verify = Command::new(bin)
+        .args(["verify", "--boot-dir", cli_out_dir.to_str().unwrap()])
+        .output()
+        .expect("run CLI verify");
+    assert!(cli_verify.status.success());
+
+    // 3. Removed `kexec_mode = "embedded"` MUST be rejected fail-closed by manifest parser AND CLI pack!
+    let cli_emb = Command::new(bin)
+        .args([
+            "pack",
+            "--artifact-dir",
+            src.to_str().unwrap(),
+            "--kexec-mode",
+            "embedded",
+            "--out-dir",
+            work.path().join("cmuboot-emb-fail").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run CLI pack --kexec-mode embedded");
+    assert!(
+        !cli_emb.status.success(),
+        "CLI pack --kexec-mode embedded must fail closed"
+    );
+    let _ = ko_emb;
+
+    // 4. Manifest parser rejects partial initramfs (path without sha256 or sha256 without path)
+    //    AND rejects removed `kexec_mode = "embedded"`!
+    let dummy_hex = "a".repeat(64);
+    let partial_path_only = format!(
+        "schema = 1\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"staged\"\n\
+         kexec_module = \"boot/k.ko\"\nkernel = \"boot/z\"\ndtb = \"boot/d.dtb\"\ninitramfs = \"boot/i.cpio\"\n\
+         [sha256]\nkexec_module = \"{dummy_hex}\"\nkernel = \"{dummy_hex}\"\ndtb = \"{dummy_hex}\"\n"
+    );
+    assert!(matches!(
+        BootManifest::parse(&partial_path_only),
+        Err(ManifestError::MissingField("sha256.initramfs"))
+    ));
+
+    let partial_sha_only = format!(
+        "schema = 1\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"staged\"\n\
+         kexec_module = \"boot/k.ko\"\nkernel = \"boot/z\"\ndtb = \"boot/d.dtb\"\n\
+         [sha256]\nkexec_module = \"{dummy_hex}\"\nkernel = \"{dummy_hex}\"\ndtb = \"{dummy_hex}\"\ninitramfs = \"{dummy_hex}\"\n"
+    );
+    assert!(matches!(
+        BootManifest::parse(&partial_sha_only),
+        Err(ManifestError::MissingField("initramfs"))
+    ));
+
+    let embedded_rejected = format!(
+        "schema = 1\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"embedded\"\n\
+         kexec_module = \"boot/k.ko\"\nkernel = \"boot/z\"\ndtb = \"boot/d.dtb\"\n\
+         [sha256]\nkexec_module = \"{dummy_hex}\"\nkernel = \"{dummy_hex}\"\ndtb = \"{dummy_hex}\"\n"
+    );
+    assert!(matches!(
+        BootManifest::parse(&embedded_rejected),
+        Err(ManifestError::InvalidValue { ref field, .. }) if field == "kexec_mode"
+    ));
+}
+
+#[test]
+fn bt_mgmt_bdaddr_parsing_wire_order_and_framing() {
+    use greenlight_boot::bt_mgmt::{
+        BdAddr, BtMgmtError, MGMT_EV_CMD_COMPLETE, MGMT_OP_SET_PUBLIC_ADDRESS, decode_mgmt_frame,
+        encode_mgmt_cmd, validate_mgmt_write_len,
+    };
+
+    let addr = BdAddr::parse("70:77:81:aa:bb:cc").expect("valid MAC");
+    assert_eq!(addr.to_string(), "70:77:81:AA:BB:CC");
+    assert_eq!(addr.to_wire_le(), [0xCC, 0xBB, 0xAA, 0x81, 0x77, 0x70]);
+    assert_eq!(BdAddr::from_wire_le(addr.to_wire_le()), addr);
+
+    for bad in [
+        "00:00:00:00:00:00",
+        "70:77:81:AA:BB",
+        "70:77:81:AA:BB:CC:DD",
+        "70-77-81-AA-BB-CC",
+        "ZZ:77:81:AA:BB:CC",
+        "",
+    ] {
+        assert!(
+            matches!(BdAddr::parse(bad), Err(BtMgmtError::InvalidAddress(_))),
+            "expected InvalidAddress for {bad:?}"
+        );
+    }
+
+    let pkt = encode_mgmt_cmd(MGMT_OP_SET_PUBLIC_ADDRESS, 0, &addr.to_wire_le()).unwrap();
+    assert_eq!(pkt.len(), 12);
+    assert_eq!(&pkt[0..6], &[0x39, 0x00, 0x00, 0x00, 0x06, 0x00]);
+    assert_eq!(&pkt[6..12], &[0xCC, 0xBB, 0xAA, 0x81, 0x77, 0x70]);
+
+    let raw_ev = [0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x39, 0x00, 0x00];
+    let frame = decode_mgmt_frame(&raw_ev).unwrap();
+    assert_eq!(frame.event, MGMT_EV_CMD_COMPLETE);
+    assert_eq!(frame.index, 0);
+    assert_eq!(frame.params, vec![0x39, 0x00, 0x00]);
+    assert!(matches!(
+        decode_mgmt_frame(&raw_ev[..5]),
+        Err(BtMgmtError::Protocol(_))
+    ));
+
+    // Linux hci_sock.c:hci_mgmt_cmd() returns 0 on early mgmt_cmd_status() (e.g. READ_INFO on
+    // HCI_UNCONFIGURED / HCI_SETUP / HCI_CONFIG / absent hci0) and skb->len on normal dispatch!
+    assert_eq!(validate_mgmt_write_len(0, 6), Ok(()));
+    assert_eq!(validate_mgmt_write_len(6, 6), Ok(()));
+    assert_eq!(validate_mgmt_write_len(12, 12), Ok(()));
+    assert!(matches!(
+        validate_mgmt_write_len(3, 6),
+        Err(BtMgmtError::Io(_))
+    ));
+    assert!(matches!(
+        validate_mgmt_write_len(7, 6),
+        Err(BtMgmtError::Io(_))
+    ));
+    assert!(matches!(
+        validate_mgmt_write_len(-1, 6),
+        Err(BtMgmtError::Io(_))
+    ));
+
+    // CLI argument validation smoke checks (`bt-addr` fails closed with BT_ADDR_FAIL + exit 1).
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    for bad_args in [
+        &["bt-addr", "00:00:00:00:00:00"][..],
+        &["bt-addr", "--set", "not-a-mac"][..],
+        &["bt-addr", "--mac", "00:00:00:00:00:00"][..],
+        &["bt-addr", "--index", "65535", "--info"][..],
+        &["bt-addr", "--timeout-ms", "0", "--info"][..],
+        &["bt-addr", "--info", "--power", "on"][..],
+        &["bt-addr", "--power", "maybe"][..],
+    ] {
+        let out = Command::new(bin)
+            .args(bad_args)
+            .output()
+            .expect("run greenlight-boot bt-addr");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for {bad_args:?}, got {:?}",
+            out.status.code()
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("BT_ADDR_FAIL:"),
+            "expected BT_ADDR_FAIL stderr for {bad_args:?}, got {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn bt_mgmt_unconfigured_auto_off_settings_and_timeout_state_machine() {
+    use greenlight_boot::bt_mgmt::{
+        BdAddr, BtMgmtError, ControllerProbe, ControllerSettingsUpdate, MGMT_EV_INDEX_ADDED,
+        MGMT_EV_UNCONF_INDEX_ADDED, MGMT_OP_READ_CONFIG_INFO, MGMT_OP_READ_INFO,
+        MGMT_OP_SET_CONNECTABLE, MGMT_OP_SET_FAST_CONNECTABLE, MGMT_OP_SET_POWERED,
+        MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_OPTION_PUBLIC_ADDRESS, MGMT_SETTING_CONNECTABLE,
+        MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED, MGMT_STATUS_INVALID_INDEX,
+        MGMT_STATUS_REJECTED, MGMT_STATUS_SUCCESS, MockMgmtTransport, apply_controller_settings,
+        ensure_public_address, wait_for_controller,
+    };
+    use std::time::Duration;
+
+    let target = BdAddr::parse("70:77:81:12:34:56").unwrap();
+    let other = BdAddr::parse("00:11:22:33:44:55").unwrap();
+    let timeout = Duration::from_millis(500);
+
+    // 1. Already configured with target BD_ADDR -> changed=false in a single READ_INFO!
+    let mut t1 = MockMgmtTransport::default();
+    t1.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(target, 0x07, MGMT_SETTING_POWERED),
+    );
+    let r1 = ensure_public_address(&mut t1, 0, target, timeout).unwrap();
+    assert!(!r1.changed);
+    assert_eq!(r1.addr, target);
+    assert_eq!(t1.sent.len(), 1);
+    assert_eq!(t1.sent[0].0, MGMT_OP_READ_INFO);
+
+    // 2. HCI_UNCONFIGURED WL1285Q flow -> READ_INFO(INVALID_INDEX) -> READ_CONFIG_INFO(missing=0x2)
+    //    -> SET_PUBLIC_ADDRESS(0x0039) -> READ_INFO(INVALID_INDEX while power_on runs 0xFC06)
+    //    -> MGMT_EV_INDEX_ADDED(0x0004) -> READ_INFO(target) => changed=true!
+    let mut t2 = MockMgmtTransport::default();
+    t2.push_cmd_status(0, MGMT_OP_READ_INFO, MGMT_STATUS_INVALID_INDEX);
+    t2.push_cmd_complete(
+        0,
+        MGMT_OP_READ_CONFIG_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_config_info_payload(
+            MGMT_OPTION_PUBLIC_ADDRESS,
+            MGMT_OPTION_PUBLIC_ADDRESS,
+        ),
+    );
+    t2.push_cmd_complete(
+        0,
+        MGMT_OP_SET_PUBLIC_ADDRESS,
+        MGMT_STATUS_SUCCESS,
+        &0u32.to_le_bytes(),
+    );
+    t2.push_cmd_status(0, MGMT_OP_READ_INFO, MGMT_STATUS_INVALID_INDEX);
+    t2.push_event(MGMT_EV_INDEX_ADDED, 0, &[]);
+    t2.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(target, 0x07, 0),
+    );
+    let r2 = ensure_public_address(&mut t2, 0, target, timeout).unwrap();
+    assert!(r2.changed);
+    assert_eq!(r2.addr, target);
+    assert_eq!(
+        t2.sent.iter().map(|c| c.0).collect::<Vec<_>>(),
+        vec![
+            MGMT_OP_READ_INFO,
+            MGMT_OP_READ_CONFIG_INFO,
+            MGMT_OP_SET_PUBLIC_ADDRESS,
+            MGMT_OP_READ_INFO,
+            MGMT_OP_READ_INFO,
+        ]
+    );
+    assert_eq!(t2.sent[2].2, target.to_wire_le());
+
+    // 3a. Configured + !info.powered() + mismatched addr (Linux 7.3.7 2 s HCI_AUTO_OFF trap):
+    //     MUST proactively send SET_POWERED(1) -> SET_POWERED(0) BEFORE SET_PUBLIC_ADDRESS!
+    let mut t3 = MockMgmtTransport::default();
+    t3.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(other, 0x07, 0),
+    );
+    t3.push_cmd_complete(
+        0,
+        MGMT_OP_SET_POWERED,
+        MGMT_STATUS_SUCCESS,
+        &MGMT_SETTING_POWERED.to_le_bytes(),
+    );
+    t3.push_cmd_complete(
+        0,
+        MGMT_OP_SET_POWERED,
+        MGMT_STATUS_SUCCESS,
+        &0u32.to_le_bytes(),
+    );
+    t3.push_cmd_complete(
+        0,
+        MGMT_OP_SET_PUBLIC_ADDRESS,
+        MGMT_STATUS_SUCCESS,
+        &0u32.to_le_bytes(),
+    );
+    t3.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(target, 0x07, 0),
+    );
+    let r3 = ensure_public_address(&mut t3, 0, target, timeout).unwrap();
+    assert!(r3.changed);
+    assert_eq!(
+        t3.sent
+            .iter()
+            .map(|c| (c.0, c.2.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (MGMT_OP_READ_INFO, vec![]),
+            (MGMT_OP_SET_POWERED, vec![1]),
+            (MGMT_OP_SET_POWERED, vec![0]),
+            (MGMT_OP_SET_PUBLIC_ADDRESS, target.to_wire_le().to_vec()),
+            (MGMT_OP_READ_INFO, vec![]),
+        ]
+    );
+
+    // 3b. Configured + powered + mismatched addr -> single SET_POWERED(0); also test defense-in-depth
+    //     REJECTED retry if another process concurrently powered hci0 back on before SET_PUBLIC_ADDRESS!
+    let mut t3b = MockMgmtTransport::default();
+    t3b.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(other, 0x07, MGMT_SETTING_POWERED),
+    );
+    t3b.push_cmd_complete(
+        0,
+        MGMT_OP_SET_POWERED,
+        MGMT_STATUS_SUCCESS,
+        &0u32.to_le_bytes(),
+    );
+    t3b.push_cmd_status(0, MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_STATUS_REJECTED);
+    t3b.push_cmd_complete(
+        0,
+        MGMT_OP_SET_POWERED,
+        MGMT_STATUS_SUCCESS,
+        &MGMT_SETTING_POWERED.to_le_bytes(),
+    );
+    t3b.push_cmd_complete(
+        0,
+        MGMT_OP_SET_POWERED,
+        MGMT_STATUS_SUCCESS,
+        &0u32.to_le_bytes(),
+    );
+    t3b.push_cmd_complete(
+        0,
+        MGMT_OP_SET_PUBLIC_ADDRESS,
+        MGMT_STATUS_SUCCESS,
+        &0u32.to_le_bytes(),
+    );
+    t3b.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(target, 0x07, 0),
+    );
+    let r3b = ensure_public_address(&mut t3b, 0, target, timeout).unwrap();
+    assert!(r3b.changed);
+    assert_eq!(
+        t3b.sent.iter().map(|c| c.0).collect::<Vec<_>>(),
+        vec![
+            MGMT_OP_READ_INFO,
+            MGMT_OP_SET_POWERED,
+            MGMT_OP_SET_PUBLIC_ADDRESS,
+            MGMT_OP_SET_POWERED,
+            MGMT_OP_SET_POWERED,
+            MGMT_OP_SET_PUBLIC_ADDRESS,
+            MGMT_OP_READ_INFO,
+        ]
+    );
+
+    // 4. Settings update applies connectable (0x0007) -> fast_conn (0x0008) -> power (0x0005)!
+    let mut t4 = MockMgmtTransport::default();
+    t4.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(target, 0x07, 0),
+    );
+    let s_conn = MGMT_SETTING_CONNECTABLE;
+    let s_fast = MGMT_SETTING_CONNECTABLE | MGMT_SETTING_FAST_CONNECTABLE;
+    let s_all = s_fast | MGMT_SETTING_POWERED;
+    t4.push_cmd_complete(
+        0,
+        MGMT_OP_SET_CONNECTABLE,
+        MGMT_STATUS_SUCCESS,
+        &s_conn.to_le_bytes(),
+    );
+    t4.push_cmd_complete(
+        0,
+        MGMT_OP_SET_FAST_CONNECTABLE,
+        MGMT_STATUS_SUCCESS,
+        &s_fast.to_le_bytes(),
+    );
+    t4.push_cmd_complete(
+        0,
+        MGMT_OP_SET_POWERED,
+        MGMT_STATUS_SUCCESS,
+        &s_all.to_le_bytes(),
+    );
+    let final_s = apply_controller_settings(
+        &mut t4,
+        0,
+        ControllerSettingsUpdate {
+            power: Some(true),
+            connectable: Some(true),
+            fast_conn: Some(true),
+        },
+        timeout,
+    )
+    .unwrap();
+    assert_eq!(final_s, s_all);
+    assert_eq!(
+        t4.sent.iter().map(|c| c.0).collect::<Vec<_>>(),
+        vec![
+            MGMT_OP_READ_INFO,
+            MGMT_OP_SET_CONNECTABLE,
+            MGMT_OP_SET_FAST_CONNECTABLE,
+            MGMT_OP_SET_POWERED,
+        ]
+    );
+
+    // 5. Initially absent hci0 wakes up on MGMT_EV_UNCONF_INDEX_ADDED (0x001d)!
+    let mut t5 = MockMgmtTransport::default();
+    t5.push_cmd_status(0, MGMT_OP_READ_INFO, MGMT_STATUS_INVALID_INDEX);
+    t5.push_cmd_status(0, MGMT_OP_READ_CONFIG_INFO, MGMT_STATUS_INVALID_INDEX);
+    t5.push_event(MGMT_EV_UNCONF_INDEX_ADDED, 0, &[]);
+    t5.push_cmd_status(0, MGMT_OP_READ_INFO, MGMT_STATUS_INVALID_INDEX);
+    t5.push_cmd_complete(
+        0,
+        MGMT_OP_READ_CONFIG_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_config_info_payload(
+            MGMT_OPTION_PUBLIC_ADDRESS,
+            MGMT_OPTION_PUBLIC_ADDRESS,
+        ),
+    );
+    assert_eq!(
+        wait_for_controller(&mut t5, 0, timeout).unwrap(),
+        ControllerProbe::Unconfigured {
+            supported_options: MGMT_OPTION_PUBLIC_ADDRESS,
+            missing_options: MGMT_OPTION_PUBLIC_ADDRESS,
+        }
+    );
+
+    // 6. Readback mismatch fails closed with AddressMismatch; timeout fails closed with Timeout!
+    let mut t6 = MockMgmtTransport::default();
+    t6.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(other, 0x07, 0),
+    );
+    t6.push_cmd_complete(
+        0,
+        MGMT_OP_SET_POWERED,
+        MGMT_STATUS_SUCCESS,
+        &MGMT_SETTING_POWERED.to_le_bytes(),
+    );
+    t6.push_cmd_complete(
+        0,
+        MGMT_OP_SET_POWERED,
+        MGMT_STATUS_SUCCESS,
+        &0u32.to_le_bytes(),
+    );
+    t6.push_cmd_complete(
+        0,
+        MGMT_OP_SET_PUBLIC_ADDRESS,
+        MGMT_STATUS_SUCCESS,
+        &0u32.to_le_bytes(),
+    );
+    t6.push_cmd_complete(
+        0,
+        MGMT_OP_READ_INFO,
+        MGMT_STATUS_SUCCESS,
+        &MockMgmtTransport::read_info_payload(other, 0x07, 0),
+    );
+    assert!(matches!(
+        ensure_public_address(&mut t6, 0, target, timeout),
+        Err(BtMgmtError::AddressMismatch { expected, actual }) if expected == target && actual == other
+    ));
+
+    let mut t7 = MockMgmtTransport::default();
+    t7.push_timeout();
+    assert!(matches!(
+        ensure_public_address(&mut t7, 0, target, Duration::from_millis(50)),
+        Err(BtMgmtError::Timeout(_))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_platform_stage_vault_and_clear_scrubs_backing_mem_cleanly() {
+    use greenlight_boot::{
+        ChainloadPlatform, DEFAULT_VAULT_CACHE_FILENAME, MAX_VAULT_HANDOFF_BYTES, PlatformConfig,
+        VaultBundle, VaultEntry, VaultEntryKind, platform::LinuxPlatform, read_vault_handoff_mem,
+    };
+
+    let d = TempDir::new("linux-plat-vault");
+    let backing = d.path().join("ddr3-vault.bin");
+    fs::write(&backing, vec![0u8; MAX_VAULT_HANDOFF_BYTES]).unwrap();
+
+    let bundle = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::WiFiPsk,
+            mode: 0o600,
+            rel_path: String::new(),
+            data: b"LinuxPlatformVaultTest2026".to_vec(),
+        }],
+    };
+    let wire = bundle.encode().unwrap();
+    fs::write(d.path().join(DEFAULT_VAULT_CACHE_FILENAME), &wire).unwrap();
+
+    let mut plat = LinuxPlatform::new(PlatformConfig {
+        dev_mem_path: backing.clone(),
+        vault_phys_offset: 0,
+        ..PlatformConfig::default()
+    });
+
+    let staged_len = plat.stage_vault_for_boot(d.path()).expect("stage vault");
+    assert_eq!(staged_len, wire.len());
+    let raw = read_vault_handoff_mem(Some(&backing), 0, false).unwrap();
+    let decoded = VaultBundle::decode(&raw).expect("decode staged vault");
+    assert_eq!(decoded.entries.len(), 1);
+    assert_eq!(decoded.entries[0].data, b"LinuxPlatformVaultTest2026");
+
+    plat.clear_staged_vault().expect("scrub vault");
+    assert!(fs::read(&backing).unwrap().iter().all(|&b| b == 0));
+}
+
+#[test]
+fn ibc_emu_glk2_flags_validation_and_module_capability_gate() {
+    use greenlight_boot::{
+        BootOutcome, FallthroughReason, GLK2_MAGIC, GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU,
+        GLKX_FLAG_INPLACE_BOOT, GLKX_IBC_EMU_ABI_MARKER, GLKX_V2_ABI_MARKER, IbcEmuMode,
+        MAX_IBC_EMU_PAYLOAD_BYTES, MockPlatform, MockStagingRegion, StageError, StagedPayloadPlan,
+        compute_glk2_header_check, execute_boot, module_supports_ibc_emu, resolve_glk2_flags,
+        validate_glk2_flags, write_glk2_handoff_header_with_flags,
+    };
+
+    // 1. Flag resolution & validation fail-closed checks
+    assert_eq!(
+        resolve_glk2_flags(true, IbcEmuMode::Disabled),
+        GLKX_FLAG_INPLACE_BOOT
+    );
+    assert_eq!(resolve_glk2_flags(false, IbcEmuMode::Disabled), 0);
+    // IBC emulation strictly clears INPLACE_BOOT even when DTB supports in-place!
+    assert_eq!(
+        resolve_glk2_flags(true, IbcEmuMode::Standard),
+        GLKX_FLAG_IBC_EMU
+    );
+    assert_eq!(
+        resolve_glk2_flags(true, IbcEmuMode::ColdGpio),
+        GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO
+    );
+
+    assert!(validate_glk2_flags(GLKX_FLAG_IBC_EMU, 17 * 1024 * 1024).is_ok());
+    assert!(
+        validate_glk2_flags(
+            GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO,
+            17 * 1024 * 1024
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        validate_glk2_flags(GLKX_FLAG_INPLACE_BOOT | GLKX_FLAG_IBC_EMU, 4096),
+        Err(StageError::IntegrityMismatch(_))
+    ));
+    assert!(matches!(
+        validate_glk2_flags(GLKX_FLAG_IBC_COLD_GPIO, 4096),
+        Err(StageError::IntegrityMismatch(_))
+    ));
+    assert!(matches!(
+        validate_glk2_flags(0x80, 4096),
+        Err(StageError::IntegrityMismatch(_))
+    ));
+    assert!(matches!(
+        validate_glk2_flags(GLKX_FLAG_IBC_EMU, MAX_IBC_EMU_PAYLOAD_BYTES + 32),
+        Err(StageError::InvalidSize { .. })
+    ));
+
+    // Direct descriptor write with IBC_EMU | IBC_COLD_GPIO
+    let mut region = MockStagingRegion::for_header();
+    let plan = StagedPayloadPlan {
+        kernel_staged_len: 4096,
+        kernel_file_len: 4096,
+        replaced_embedded_dtb: false,
+        dtb_len: 64,
+        payload_bytes: 4160,
+        payload_aligned_bytes: 4160,
+    };
+    let summary = write_glk2_handoff_header_with_flags(
+        &mut region,
+        &plan,
+        0x1234_5678,
+        0x1000_4000,
+        GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO,
+        4242,
+    )
+    .expect("write IBC_EMU descriptor");
+    assert!(!summary.in_place_boot);
+    assert_eq!(summary.flags, GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
+    let hdr = region.header_v2();
+    assert_eq!(hdr[0], GLK2_MAGIC);
+    assert_eq!(hdr[5], GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
+    assert_eq!(
+        hdr[7],
+        compute_glk2_header_check([hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]])
+    );
+
+    // 2. End-to-end execute_boot fail-closed when module lacks glkx_ibc_emu=1
+    let mut old_ko = b"\x7fELF\x01\x01\x01\x00".to_vec();
+    old_ko.extend_from_slice(GLKX_V2_ABI_MARKER);
+    assert!(!module_supports_ibc_emu(&old_ko));
+
+    let zimg = synthetic_zimage_with_end_header(4096, &[]);
+    let dtb = build_synthetic_fdt_v17(true, false, false);
+    let old_dir = TempDir::new("ibc-emu-old-ko");
+    let old_boot = old_dir.path().join("boot");
+    fs::create_dir_all(&old_boot).unwrap();
+    fs::write(old_boot.join("oc_kexec_jump.ko"), &old_ko).unwrap();
+    fs::write(old_boot.join("zImage"), &zimg).unwrap();
+    fs::write(old_boot.join("board.dtb"), &dtb).unwrap();
+    let old_manifest = old_dir.path().join("cmu-boot.toml");
+    let mut old_toml = format!(
+        "schema = 1\nname = \"IBC Emu Old KO\"\nboard = \"mazda-gen1-imx6q\"\nkexec_mode = \"staged\"\nkexec_module = \"boot/oc_kexec_jump.ko\"\nkernel = \"boot/zImage\"\ndtb = \"boot/board.dtb\"\n\n[sha256]\nkexec_module = \"{}\"\nkernel = \"{}\"\ndtb = \"{}\"\n",
+        Sha256::hash_bytes(&old_ko),
+        Sha256::hash_bytes(&zimg),
+        Sha256::hash_bytes(&dtb),
+    );
+    fs::write(&old_manifest, &old_toml).unwrap();
+
+    let mut plat_old = MockPlatform {
+        ibc_emu_mode: IbcEmuMode::Standard,
+        ..MockPlatform::default()
+    };
+    let out_old = execute_boot(old_dir.path(), &old_manifest, "", &mut plat_old);
+    assert!(matches!(
+        out_old,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KernelStagingFailed(ref msg)
+        } if msg.contains("glkx_ibc_emu=1")
+    ));
+    // Must fail BEFORE burning an attempt or quiescing storage!
+    assert!(!old_dir.path().join("cmu-boot.state").exists());
+    assert!(plat_old.last_kexec_bytes.is_none());
+
+    // 3. End-to-end execute_boot succeeds with glkx_ibc_emu=1 & clears INPLACE_BOOT
+    let mut new_ko = old_ko;
+    new_ko.extend_from_slice(GLKX_IBC_EMU_ABI_MARKER);
+    assert!(module_supports_ibc_emu(&new_ko));
+    fs::write(old_boot.join("oc_kexec_jump.ko"), &new_ko).unwrap();
+    old_toml = format!(
+        "schema = 1\nname = \"IBC Emu New KO\"\nboard = \"mazda-gen1-imx6q\"\nkexec_mode = \"staged\"\nkexec_module = \"boot/oc_kexec_jump.ko\"\nkernel = \"boot/zImage\"\ndtb = \"boot/board.dtb\"\n\n[sha256]\nkexec_module = \"{}\"\nkernel = \"{}\"\ndtb = \"{}\"\n",
+        Sha256::hash_bytes(&new_ko),
+        Sha256::hash_bytes(&zimg),
+        Sha256::hash_bytes(&dtb),
+    );
+    fs::write(&old_manifest, &old_toml).unwrap();
+
+    let mut plat_new = MockPlatform {
+        ibc_emu_mode: IbcEmuMode::ColdGpio,
+        ..MockPlatform::default()
+    };
+    let out_new = execute_boot(old_dir.path(), &old_manifest, "", &mut plat_new);
+    match out_new {
+        BootOutcome::Chainloaded {
+            staged_summary: Some(st),
+            ..
+        } => {
+            assert!(!st.in_place_boot, "IBC_EMU must override INPLACE_BOOT");
+            assert_eq!(st.flags, GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
+        }
+        other => panic!("expected Chainloaded with IBC_EMU summary, got {other:?}"),
+    }
+    let ddr_hdr = plat_new.mock_ddr3.as_ref().unwrap().header_v2();
+    assert_eq!(ddr_hdr[5], GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
+
+    // 4. CLI rejects --ibc-cold-gpio without --ibc-emu
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let bad_cli = Command::new(bin)
+        .args([
+            "dry-run",
+            "--boot-dir",
+            old_dir.path().to_str().unwrap(),
+            "--ibc-cold-gpio",
+        ])
+        .output()
+        .expect("run cli");
+    assert_eq!(bad_cli.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_cli.stderr).contains("--ibc-emu"));
+}
+
+#[test]
+fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
+    use greenlight_boot::{
+        ARM_SHIM_BYTES, ATAG_CMDLINE, ATAG_CORE, ATAG_INITRD2, ATAG_MEM, ATAG_NONE, ATAG_RAMDISK,
+        ATAG_REVISION, ATAGS_PAGE_OFFSET, DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE,
+        DEFAULT_STOCK_MEM_SIZE_BYTES, KEXEC_ARCH_ARM, KEXEC_PAGE_SIZE, KexecSegmentSpec,
+        KexecStockError, MockKexecTransport, PHYS_ATAGS_ADDR, PHYS_ATAGS_PAGE, PHYS_DRAM_BASE,
+        PHYS_SHIM_PAGE, PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, StockKexecInputs,
+        build_arm_kexec_shim, build_ibc_atags_page, execute_stock_kexec,
+        extract_stock_from_toob_bytes, plan_stock_kexec, validate_kexec_segments,
+    };
+
+    // 1. Verify exact 1128-byte ARMv7 hardware-quiesce + register-fixup shim assembled from
+    //    board/mazda-gen1/kexec/kexec_stock_shim.S (fits easily in 4 KiB page @ 0x10003000)
+    let shim = build_arm_kexec_shim(DEFAULT_STOCK_MACH_TYPE, PHYS_ATAGS_ADDR, PHYS_STOCK_ZIMAGE);
+    assert_eq!(shim.len(), ARM_SHIM_BYTES);
+    assert_eq!(shim.len(), 1128);
+    assert!(shim.len() <= KEXEC_PAGE_SIZE);
+    let shim_words: Vec<u32> = shim
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(shim_words[0], 0xf10c_00c0, "must start with cpsid if");
+    // Final jump sequence before uart_tag/literal pool (words 247..255)
+    assert_eq!(
+        &shim_words[247..255],
+        &[
+            0xe3a0_0000, // mov r0, #0
+            0xee07_0f15, // mcr p15, 0, r0, cr7, cr5, {0} (ICIALLU)
+            0xee07_0fd5, // mcr p15, 0, r0, cr7, cr5, {6} (BPIALL)
+            0xf57f_f04f, // dsb sy
+            0xf57f_f06f, // isb sy
+            0xe59f_1064, // ldr r1, [pc, #100] -> lit_mach
+            0xe59f_2064, // ldr r2, [pc, #100] -> lit_atags
+            0xe59f_f064, // ldr pc, [pc, #100] -> lit_entry
+        ]
+    );
+    // All critical i.MX6Q quiesce MMIO bases & masks present in literal pool
+    for expected_lit in [
+        0x020a_4000u32, // GPIO3 (DO_WDI_DISABLE=1, DO_HOST1_PWR=0)
+        0x020a_8000,    // GPIO4 (DO_OTG_PWR=0)
+        0x020c_4000,    // CCM (CCGR1/3/5/6 incl. usdhc3)
+        0x0218_4000,    // USB OTG/H1 (PORTSC1.PHCD=0, USBCMD, USBNC)
+        0x020c_8000,    // ANATOP (PLL_USB1/PLL_USB2 lock = 0x3040 -> 0x80003040)
+        0x020c_9000,    // USBPHY1 (+0x1000 = USBPHY2)
+        0x020e_c000,    // SDMA
+        0x0219_8000,    // uSDHC3 (internal eMMC RSTA reset for Stock data_persist)
+        0x020d_8000,    // SRC_SCR (IPU1/2 + GPU/VPU reset)
+        0x0000_1008,    // SW_IPU1_RST | SW_IPU2_RST
+        0x020c_8140,    // ANATOP_REG_CORE (VDDPU check)
+        0x020a_c000,    // GPIO5 (DO_LVDS_PWRDWN = 0)
+        0x0202_0000,    // UART1 (MAX9259 LVDS control UART)
+        0x020e_0000,    // IOMUXC (CSI0_DAT11=ALT3 UART1_RX + daisy-chain)
+        0x00a0_1000,    // GIC_DIST
+        0x00a0_0100,    // GIC_CPU
+        0x020d_c000,    // GPC (GPC_IMR1..4 = 0 for Stock WAIT-mode wakeups)
+        0x021e_8000,    // UART2
+    ] {
+        assert!(
+            shim_words.contains(&expected_lit),
+            "missing MMIO literal 0x{expected_lit:08x} in quiesce shim"
+        );
+    }
+    // Parameterized 3-word tail matches inputs exactly (verify custom params too!)
+    assert_eq!(
+        &shim_words[shim_words.len() - 3..],
+        &[0x0000_0efd, 0x1000_0100, 0x1000_8000]
+    );
+    let custom_shim = build_arm_kexec_shim(0x1234, 0x2000_0100, 0x2000_8000);
+    let custom_words: Vec<u32> = custom_shim
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(
+        &custom_words[custom_words.len() - 3..],
+        &[0x1234, 0x2000_0100, 0x2000_8000]
+    );
+
+    // 2. Verify exact IBC 1.68.21 ATAGS page layout (zeroed 0..0x100, exact tags @ 0x100)
+    let page = build_ibc_atags_page(
+        DEFAULT_STOCK_ATAG_REVISION,
+        DEFAULT_STOCK_MEM_SIZE_BYTES,
+        Some((PHYS_STOCK_INITRD, 1_579_277)),
+        "console=ttymxc1,115200",
+    )
+    .expect("build ATAGS page");
+    assert_eq!(page.len(), KEXEC_PAGE_SIZE);
+    assert!(page[..ATAGS_PAGE_OFFSET].iter().all(|&b| b == 0));
+
+    let rd = |off: usize| u32::from_le_bytes(page[off..off + 4].try_into().unwrap());
+    let mut off = ATAGS_PAGE_OFFSET;
+    // ATAG_CORE
+    assert_eq!((rd(off), rd(off + 4), rd(off + 12)), (5, ATAG_CORE, 4096));
+    off += 5 * 4;
+    // ATAG_REVISION
+    assert_eq!(
+        (rd(off), rd(off + 4), rd(off + 8)),
+        (3, ATAG_REVISION, 0x0006_3000)
+    );
+    off += 3 * 4;
+    // ATAG_MEM
+    assert_eq!(
+        (rd(off), rd(off + 4), rd(off + 8), rd(off + 12)),
+        (4, ATAG_MEM, DEFAULT_STOCK_MEM_SIZE_BYTES, PHYS_DRAM_BASE)
+    );
+    off += 4 * 4;
+    // ATAG_RAMDISK
+    assert_eq!(
+        (rd(off), rd(off + 4), rd(off + 12)),
+        (5, ATAG_RAMDISK, 4096)
+    );
+    off += 5 * 4;
+    // ATAG_INITRD2
+    assert_eq!(
+        (rd(off), rd(off + 4), rd(off + 8), rd(off + 12)),
+        (4, ATAG_INITRD2, PHYS_STOCK_INITRD, 1_579_277)
+    );
+    off += 4 * 4;
+    // ATAG_CMDLINE
+    let cmd_words = rd(off) as usize;
+    assert_eq!(rd(off + 4), ATAG_CMDLINE);
+    let cmd_slice = &page[off + 8..off + cmd_words * 4];
+    assert!(cmd_slice.starts_with(b"console=ttymxc1,115200\0"));
+    off += cmd_words * 4;
+    // ATAG_NONE
+    assert_eq!((rd(off), rd(off + 4)), (0, ATAG_NONE));
+
+    // 3. Build a synthetic factory TOOB image (sector 0 + Stock zImage + cmdline + initrd)
+    let stock_z = synthetic_zimage_with_end_header(8192, &[]);
+    let stock_cmd = b"console=ttymxc1,115200 mem=768M\0";
+    let stock_initrd = vec![0x1fu8, 0x8b, 0x08, 0x00, 0xaa, 0xbb, 0xcc, 0xdd];
+    let z_secs = stock_z.len().div_ceil(512);
+    let c_sec = 1 + z_secs;
+    let i_sec = c_sec + 1;
+    let i_secs = stock_initrd.len().div_ceil(512);
+    let total_secs = i_sec + i_secs + 4;
+    let mut toob_img = vec![0xfeu8; total_secs * 512];
+    toob_img[0..512].fill(0);
+    toob_img[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+    toob_img[4..8].copy_from_slice(&3u32.to_le_bytes());
+    let write_entry =
+        |buf: &mut [u8], idx: usize, kind: u32, pbytes: u32, start: u32, nsec: u32| {
+            let e = 0x40 + idx * 20;
+            buf[e..e + 4].copy_from_slice(&kind.to_le_bytes());
+            buf[e + 4..e + 8].copy_from_slice(&20u32.to_le_bytes());
+            buf[e + 8..e + 12].copy_from_slice(&pbytes.to_le_bytes());
+            buf[e + 12..e + 16].copy_from_slice(&start.to_le_bytes());
+            buf[e + 16..e + 20].copy_from_slice(&nsec.to_le_bytes());
+        };
+    write_entry(&mut toob_img, 0, 0, stock_z.len() as u32, 1, z_secs as u32);
+    write_entry(&mut toob_img, 1, 2, stock_cmd.len() as u32, c_sec as u32, 1);
+    write_entry(
+        &mut toob_img,
+        2,
+        1,
+        stock_initrd.len() as u32,
+        i_sec as u32,
+        i_secs as u32,
+    );
+    toob_img[512..512 + stock_z.len()].copy_from_slice(&stock_z);
+    toob_img[c_sec * 512..c_sec * 512 + stock_cmd.len()].copy_from_slice(stock_cmd);
+    toob_img[i_sec * 512..i_sec * 512 + stock_initrd.len()].copy_from_slice(&stock_initrd);
+
+    let extracted = extract_stock_from_toob_bytes(&toob_img).expect("extract TOOB stock");
+    assert_eq!(extracted.zimage, stock_z);
+    assert_eq!(extracted.initrd.as_deref(), Some(stock_initrd.as_slice()));
+    assert_eq!(extracted.cmdline, "console=ttymxc1,115200 mem=768M");
+
+    // 4. Plan + MockKexecTransport verification
+    let z_sha = Sha256::hash_bytes(&stock_z);
+    let i_sha = Sha256::hash_bytes(&stock_initrd);
+    let plan = plan_stock_kexec(StockKexecInputs {
+        zimage: extracted.zimage.clone(),
+        initrd: extracted.initrd.clone(),
+        cmdline: extracted.cmdline.clone(),
+        mach_type: DEFAULT_STOCK_MACH_TYPE,
+        revision: DEFAULT_STOCK_ATAG_REVISION,
+        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+        expected_zimage_sha256: Some(z_sha),
+        expected_initrd_sha256: Some(i_sha),
+    })
+    .expect("plan stock kexec");
+    assert_eq!(plan.entry_phys, PHYS_SHIM_PAGE);
+    assert_eq!(plan.arch_flags, KEXEC_ARCH_ARM);
+    assert_eq!(plan.segments.len(), 4);
+    assert_eq!(plan.segments[0].phys_addr, PHYS_ATAGS_PAGE);
+    assert_eq!(plan.segments[1].phys_addr, PHYS_SHIM_PAGE);
+    assert_eq!(plan.segments[2].phys_addr, PHYS_STOCK_ZIMAGE);
+    assert_eq!(plan.segments[3].phys_addr, PHYS_STOCK_INITRD);
+
+    let mut mock = MockKexecTransport::default();
+    execute_stock_kexec(&plan, &mut mock, false).expect("execute kexec");
+    assert_eq!(
+        mock.calls,
+        vec![
+            "sync",
+            "kexec_load",
+            "sync",
+            "prepare_emmc_user_area",
+            "reboot_kexec"
+        ]
+    );
+    assert_eq!(mock.last_entry, Some(PHYS_SHIM_PAGE));
+    assert_eq!(mock.last_flags, Some(KEXEC_ARCH_ARM));
+
+    // Verify eMMC PARTITION_ACCESS=0 helper: missing -> Ok(false), regular 512B -> Ok(true),
+    // truncated -> Err, symlink -> Err.
+    let emmc_dir = TempDir::new("kexec-emmc-switch");
+    assert!(!greenlight_boot::switch_emmc_to_user_area(&emmc_dir.path().join("absent")).unwrap());
+    let emmc_mock = emmc_dir.path().join("mmcblk0");
+    fs::write(&emmc_mock, vec![0x5au8; 4096]).unwrap();
+    assert!(greenlight_boot::switch_emmc_to_user_area(&emmc_mock).unwrap());
+    let emmc_short = emmc_dir.path().join("short");
+    fs::write(&emmc_short, vec![0u8; 64]).unwrap();
+    assert!(greenlight_boot::switch_emmc_to_user_area(&emmc_short).is_err());
+    let emmc_link = emmc_dir.path().join("link");
+    std::os::unix::fs::symlink(&emmc_mock, &emmc_link).unwrap();
+    assert!(greenlight_boot::switch_emmc_to_user_area(&emmc_link).is_err());
+
+    let mut mock_load_only = MockKexecTransport::default();
+    execute_stock_kexec(&plan, &mut mock_load_only, true).expect("load only");
+    assert_eq!(mock_load_only.calls, vec!["sync", "kexec_load"]);
+
+    // 5. Reject bad SHA-256 and segment misalignment / overlap
+    let wrong_sha = Sha256::hash_bytes(b"tampered");
+    assert!(matches!(
+        plan_stock_kexec(StockKexecInputs {
+            zimage: extracted.zimage,
+            initrd: extracted.initrd,
+            cmdline: extracted.cmdline,
+            mach_type: DEFAULT_STOCK_MACH_TYPE,
+            revision: DEFAULT_STOCK_ATAG_REVISION,
+            mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+            expected_zimage_sha256: Some(wrong_sha),
+            expected_initrd_sha256: None,
+        }),
+        Err(KexecStockError::IntegrityMismatch(_))
+    ));
+    assert!(
+        validate_kexec_segments(&[KexecSegmentSpec {
+            name: "unaligned",
+            phys_addr: 0x1000_0100,
+            mem_size: 4096,
+            data: vec![0; 16],
+        }])
+        .is_err()
+    );
+    assert!(
+        validate_kexec_segments(&[
+            KexecSegmentSpec {
+                name: "a",
+                phys_addr: 0x1000_0000,
+                mem_size: 8192,
+                data: vec![0; 4096],
+            },
+            KexecSegmentSpec {
+                name: "b",
+                phys_addr: 0x1000_1000,
+                mem_size: 4096,
+                data: vec![0; 16],
+            },
+        ])
+        .is_err()
+    );
+
+    // 6. CLI E2E: `--ffx00-image --dry-run` and FMVSS 111 Reverse deferral (exit 13)
+    let work = TempDir::new("kexec-stock-cli");
+    let img_path = work.path().join("ffx00-factory.bin");
+    fs::write(&img_path, &toob_img).unwrap();
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let dry = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            img_path.to_str().unwrap(),
+            "--zimage-sha256",
+            &z_sha.to_string(),
+            "--initrd-sha256",
+            &i_sha.to_string(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run kexec-stock --dry-run");
+    assert!(
+        dry.status.success(),
+        "kexec-stock dry-run failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("KEXEC_STOCK_DRY_RUN: entry=0x10003000 mach_type=0x0efd"));
+    assert!(dry_out.contains("segments=4"));
+
+    // Reverse engaged (raw active-high gpio43 = '1') -> exit 13!
+    let rev_dir = work.path().join("gpio43");
+    fs::create_dir_all(&rev_dir).unwrap();
+    let rev_val = rev_dir.join("value");
+    fs::write(&rev_val, "1\n").unwrap();
+    let rev_out = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            img_path.to_str().unwrap(),
+            "--reverse-gpio",
+            rev_val.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run kexec-stock with Reverse");
+    assert_eq!(rev_out.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&rev_out.stderr).contains("REVERSE_ENGAGED"));
+}
+
+#[test]
+fn stock_linux_3_0_35_128kib_stack_safety_for_verify_and_vault() {
+    use greenlight_boot::{
+        MAX_VAULT_HANDOFF_BYTES, read_vault_handoff_mem, write_vault_handoff_mem,
+    };
+
+    // Stock Mazda Linux 3.0.35 defaults to `ulimit -s 128` (128 KiB RLIMIT_STACK).
+    // Verify streaming payload hashing (`verify_all_streaming`) and 8 KiB vault handoff I/O
+    // (`write_vault_handoff_mem` / `read_vault_handoff_mem`) stay safely within a 128 KiB stack.
+    let fix = Fixture::create("stock-128kib-stack", SafetyPolicy::default());
+    let manifest_raw = fs::read_to_string(&fix.manifest_path).unwrap();
+    let manifest = BootManifest::parse(&manifest_raw).unwrap();
+    let boot_dir = fix.boot_dir().to_path_buf();
+    let vault_backing = fix.boot_dir().join("vault-backing.bin");
+    fs::write(&vault_backing, vec![0u8; MAX_VAULT_HANDOFF_BYTES]).unwrap();
+
+    let boot_dir_t = boot_dir.clone();
+    let vault_t = vault_backing.clone();
+    let handle = std::thread::Builder::new()
+        .name("gl-boot-128k-stack".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let verified = verify_all_streaming(&boot_dir_t, &manifest)
+                .expect("verify_all_streaming under 128 KiB stack");
+            assert!(verified.total_bytes > 0);
+
+            let blob = vec![0xA5u8; 512];
+            write_vault_handoff_mem(&vault_t, 0, Some(&blob))
+                .expect("write_vault_handoff_mem under 128 KiB stack");
+            let read = read_vault_handoff_mem(Some(&vault_t), 0, true)
+                .expect("read_vault_handoff_mem scrub under 128 KiB stack");
+            assert_eq!(&read[..blob.len()], blob.as_slice());
+            let after_scrub = read_vault_handoff_mem(Some(&vault_t), 0, false).unwrap();
+            assert!(after_scrub.iter().all(|&b| b == 0));
+        })
+        .expect("spawn 128 KiB stack thread");
+    handle.join().expect("128 KiB stack thread panicked");
+
+    #[cfg(target_os = "linux")]
+    {
+        let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ulimit -s 128 && exec \"$@\"")
+            .arg("--")
+            .arg(bin)
+            .args([
+                "verify",
+                "--boot-dir",
+                boot_dir.to_str().unwrap(),
+                "--manifest",
+                fix.manifest_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run greenlight-boot verify under ulimit -s 128");
+        assert!(
+            out.status.success(),
+            "greenlight-boot verify under ulimit -s 128 failed ({:?}): stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn phase2b_kexec_stock_emmc_user_area_switch_and_missing_dev_fallback() {
+    use greenlight_boot::{
+        DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES,
+        KexecStockError, MockKexecTransport, StockKexecInputs, execute_stock_kexec,
+        plan_stock_kexec, switch_emmc_to_user_area,
+    };
+
+    let work = TempDir::new("kexec-stock-emmc-switch");
+
+    // 1. Missing eMMC device node (e.g., Phase 2A SD-only build) returns Ok(false).
+    assert!(!switch_emmc_to_user_area(&work.path().join("nonexistent-mmcblk0")).unwrap());
+
+    // 2. Present 512+ B mock eMMC returns Ok(true).
+    let good_emmc = work.path().join("mock-mmcblk0");
+    fs::write(&good_emmc, vec![0x5Au8; 4096]).unwrap();
+    assert!(switch_emmc_to_user_area(&good_emmc).unwrap());
+
+    // 3. Truncated < 512 B node fails closed.
+    let short_emmc = work.path().join("short-mmcblk0");
+    fs::write(&short_emmc, vec![0u8; 128]).unwrap();
+    assert!(matches!(
+        switch_emmc_to_user_area(&short_emmc),
+        Err(KexecStockError::Io(_))
+    ));
+
+    // 4. Symlink fails closed.
+    let sym_emmc = work.path().join("sym-mmcblk0");
+    std::os::unix::fs::symlink(&good_emmc, &sym_emmc).unwrap();
+    assert!(matches!(
+        switch_emmc_to_user_area(&sym_emmc),
+        Err(KexecStockError::InvalidInput(_))
+    ));
+
+    // 5. execute_stock_kexec invokes prepare_emmc_user_area right after final sync and before reboot!
+    let zimg = synthetic_zimage_bytes(b"STOCK-EMMC-HANDOFF");
+    let plan = plan_stock_kexec(StockKexecInputs {
+        zimage: zimg,
+        initrd: None,
+        cmdline: "console=ttymxc1,115200".to_string(),
+        mach_type: DEFAULT_STOCK_MACH_TYPE,
+        revision: DEFAULT_STOCK_ATAG_REVISION,
+        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+        expected_zimage_sha256: None,
+        expected_initrd_sha256: None,
+    })
+    .unwrap();
+    let mut mock = MockKexecTransport::default();
+    execute_stock_kexec(&plan, &mut mock, false).unwrap();
+    assert_eq!(
+        mock.calls,
+        vec![
+            "sync",
+            "kexec_load",
+            "sync",
+            "prepare_emmc_user_area",
+            "reboot_kexec",
+        ]
+    );
+}
+
+#[test]
+fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
+    use greenlight_boot::{
+        FlashHelperAction, FlashHelperBuildInputs, KexecStockError, Sha256,
+        build_flash_helper_initrd, extract_stock_from_toob_bytes, patch_cmdline_for_flash_helper,
+        validate_factory_sector0_for_helper,
+    };
+
+    // Helper: parse SVR4 newc CPIO entries up to TRAILER!!! and return (entries, end_offset).
+    fn parse_newc(buf: &[u8]) -> (Vec<(String, u32, Vec<u8>)>, usize) {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + 110 <= buf.len() {
+            assert_eq!(&buf[pos..pos + 6], b"070701", "bad newc magic at {pos}");
+            let mode =
+                u32::from_str_radix(std::str::from_utf8(&buf[pos + 14..pos + 22]).unwrap(), 16)
+                    .unwrap();
+            let fsize =
+                usize::from_str_radix(std::str::from_utf8(&buf[pos + 54..pos + 62]).unwrap(), 16)
+                    .unwrap();
+            let nsize =
+                usize::from_str_radix(std::str::from_utf8(&buf[pos + 94..pos + 102]).unwrap(), 16)
+                    .unwrap();
+            let name = std::str::from_utf8(&buf[pos + 110..pos + 110 + nsize - 1])
+                .unwrap()
+                .to_string();
+            let data_start = (pos + 110 + nsize + 3) & !3;
+            let data = buf[data_start..data_start + fsize].to_vec();
+            pos = (data_start + fsize + 3) & !3;
+            if name == "TRAILER!!!" {
+                return (out, pos);
+            }
+            out.push((name, mode, data));
+        }
+        panic!("missing TRAILER!!! in newc CPIO");
+    }
+
+    // Build synthetic Stock 3.0.35 TOOB image (sector 0 + zImage + cmdline + gzip-magic initrd).
+    let stock_zimg = synthetic_zimage_bytes(b"STOCK-3.0.35-ZIMAGE-FH");
+    let stock_cmd = b"console=ttymxc1,115200 lpj=8495104 ldb=sin0 init=/old rdinit=/legacy";
+    let mut stock_initrd = vec![0x1f, 0x8b, 0x08, 0x00]; // gzip magic
+    stock_initrd.extend((0..2048).map(|i| (i as u8).wrapping_mul(31)));
+
+    let z_secs = stock_zimg.len().div_ceil(512);
+    let c_start = 1 + z_secs;
+    let i_start = c_start + 1;
+    let i_secs = stock_initrd.len().div_ceil(512);
+    let total_secs = i_start + i_secs;
+    let mut toob_img = vec![0u8; total_secs * 512];
+    toob_img[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+    toob_img[4..8].copy_from_slice(&3u32.to_le_bytes());
+    let mut put_entry = |idx: usize, kind: u32, pbytes: usize, start: usize, nsec: usize| {
+        let off = 0x40 + idx * 20;
+        toob_img[off..off + 4].copy_from_slice(&kind.to_le_bytes());
+        toob_img[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
+        toob_img[off + 8..off + 12].copy_from_slice(&(pbytes as u32).to_le_bytes());
+        toob_img[off + 12..off + 16].copy_from_slice(&(start as u32).to_le_bytes());
+        toob_img[off + 16..off + 20].copy_from_slice(&(nsec as u32).to_le_bytes());
+    };
+    put_entry(0, 0, stock_zimg.len(), 1, z_secs);
+    put_entry(1, 2, stock_cmd.len(), c_start, 1);
+    put_entry(2, 1, stock_initrd.len(), i_start, i_secs);
+    toob_img[512..512 + stock_zimg.len()].copy_from_slice(&stock_zimg);
+    toob_img[c_start * 512..c_start * 512 + stock_cmd.len()].copy_from_slice(stock_cmd);
+    toob_img[i_start * 512..i_start * 512 + stock_initrd.len()].copy_from_slice(&stock_initrd);
+
+    let extracted = extract_stock_from_toob_bytes(&toob_img).expect("extract TOOB");
+    validate_factory_sector0_for_helper(&extracted.factory_sector0).expect("valid Stock s0");
+    assert_eq!(extracted.initrd.as_deref(), Some(stock_initrd.as_slice()));
+
+    // Cmdline patcher strips old rdinit=/init= and appends rdinit=/gl-flash-helper.
+    let patched = patch_cmdline_for_flash_helper(&extracted.cmdline);
+    assert_eq!(
+        patched,
+        "console=ttymxc1,115200 lpj=8495104 ldb=sin0 rdinit=/gl-flash-helper"
+    );
+    assert_eq!(
+        patch_cmdline_for_flash_helper("quiet"),
+        "quiet console=ttymxc1,115200 rdinit=/gl-flash-helper"
+    );
+
+    // Fake static ARMv7 ELF for option-a2-ffx00
+    let mut fake_elf = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0];
+    fake_elf.resize(1024, 0xCC);
+    let stock_sha = Sha256::hash_bytes(&toob_img[512..]);
+
+    // 1. Uninstall flash-helper initrd: overlay_cpio || stock_initrd
+    let un_res = build_flash_helper_initrd(&FlashHelperBuildInputs {
+        stock_initrd: &stock_initrd,
+        factory_sector0: &extracted.factory_sector0,
+        option_a2_bin: &fake_elf,
+        action: FlashHelperAction::Uninstall {
+            restore_erased_fill: true,
+        },
+        expected_stock_sha256: Some(stock_sha),
+    })
+    .expect("build uninstall initrd");
+    let (entries, end_off) = parse_newc(&un_res.initrd);
+    assert_eq!(end_off, un_res.overlay_bytes);
+    assert_eq!(
+        &un_res.initrd[end_off..],
+        stock_initrd.as_slice(),
+        "Stock gzip initrd must follow overlay cleanly with zero trailing bytes"
+    );
+    let map: std::collections::HashMap<_, _> =
+        entries.into_iter().map(|(k, m, d)| (k, (m, d))).collect();
+    assert_eq!(map["gl-flash-helper"].0, 0o100_755);
+    assert_eq!(map["gl-flash-helper"].1, fake_elf);
+    assert_eq!(
+        map["gl-fh/factory-sector0.bin"].1,
+        extracted.factory_sector0
+    );
+    let env_txt = std::str::from_utf8(&map["gl-fh/action.env"].1).unwrap();
+    assert!(env_txt.contains("GL_FH_ACTION=uninstall\n"));
+    assert!(env_txt.contains("GL_FH_RESTORE_ERASED_FILL=1\n"));
+    assert!(env_txt.contains(&format!("GL_FH_EXPECTED_STOCK_SHA256={stock_sha}\n")));
+
+    // 2. Update (Split-TOOB) flash-helper initrd
+    let upd_kern = synthetic_zimage_bytes(b"LINUX7-UPDATE-V2");
+    let upd_ir = vec![0x28u8, 0xb5, 0x2f, 0xfd, 1, 2, 3, 4, 5, 6, 7, 8];
+    let upd_k_sha = Sha256::hash_bytes(&upd_kern);
+    let upd_i_sha = Sha256::hash_bytes(&upd_ir);
+
+    let upd_res = build_flash_helper_initrd(&FlashHelperBuildInputs {
+        stock_initrd: &stock_initrd,
+        factory_sector0: &extracted.factory_sector0,
+        option_a2_bin: &fake_elf,
+        action: FlashHelperAction::Update {
+            kernel: upd_kern.clone(),
+            initramfs: Some(upd_ir.clone()),
+            target_cmdline: "greenlight.direct_ibc=1 ver=2".to_string(),
+            expected_kernel_sha256: upd_k_sha,
+            expected_initramfs_sha256: Some(upd_i_sha),
+            embed_stock_cpio: true,
+        },
+        expected_stock_sha256: Some(stock_sha),
+    })
+    .expect("build update initrd");
+    let (u_entries, u_end) = parse_newc(&upd_res.initrd);
+    assert_eq!(&upd_res.initrd[u_end..], stock_initrd.as_slice());
+    let umap: std::collections::HashMap<_, _> =
+        u_entries.into_iter().map(|(k, m, d)| (k, (m, d))).collect();
+    assert_eq!(umap["gl-fh/kernel.dtb"].1, upd_kern);
+    assert_eq!(umap["gl-fh/initramfs.bin"].1, upd_ir);
+    let uenv = std::str::from_utf8(&umap["gl-fh/action.env"].1).unwrap();
+    assert!(uenv.contains("GL_FH_ACTION=update\n"));
+    assert!(uenv.contains("GL_FH_CMDLINE=greenlight.direct_ibc=1 ver=2\n"));
+    assert!(uenv.contains(&format!("GL_FH_KERNEL_SHA256={upd_k_sha}\n")));
+    assert!(uenv.contains(&format!("GL_FH_INITRAMFS_SHA256={upd_i_sha}\n")));
+
+    // 3. Fail-closed rejections: non-ELF binary, bad sector 0, tampered SHA, unsafe cmdline
+    assert!(matches!(
+        build_flash_helper_initrd(&FlashHelperBuildInputs {
+            stock_initrd: &stock_initrd,
+            factory_sector0: &extracted.factory_sector0,
+            option_a2_bin:
+                b"not-an-elf-binary-at-all-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad",
+            action: FlashHelperAction::Uninstall {
+                restore_erased_fill: false
+            },
+            expected_stock_sha256: None,
+        }),
+        Err(KexecStockError::InvalidInput(_))
+    ));
+    let mut bad_s0 = extracted.factory_sector0;
+    bad_s0[0x40 + 12..0x40 + 16].copy_from_slice(&8208u32.to_le_bytes()); // Option A2, not Stock!
+    assert!(matches!(
+        validate_factory_sector0_for_helper(&bad_s0),
+        Err(KexecStockError::InvalidInput(_))
+    ));
+    let wrong_sha = Sha256::hash_bytes(b"wrong");
+    assert!(matches!(
+        build_flash_helper_initrd(&FlashHelperBuildInputs {
+            stock_initrd: &stock_initrd,
+            factory_sector0: &extracted.factory_sector0,
+            option_a2_bin: &fake_elf,
+            action: FlashHelperAction::Update {
+                kernel: upd_kern.clone(),
+                initramfs: None,
+                target_cmdline: "greenlight.direct_ibc=1".to_string(),
+                expected_kernel_sha256: wrong_sha,
+                expected_initramfs_sha256: None,
+                embed_stock_cpio: true,
+            },
+            expected_stock_sha256: None,
+        }),
+        Err(KexecStockError::IntegrityMismatch(_))
+    ));
+    assert!(matches!(
+        build_flash_helper_initrd(&FlashHelperBuildInputs {
+            stock_initrd: &stock_initrd,
+            factory_sector0: &extracted.factory_sector0,
+            option_a2_bin: &fake_elf,
+            action: FlashHelperAction::Update {
+                kernel: upd_kern.clone(),
+                initramfs: None,
+                target_cmdline: "greenlight.direct_ibc=1;rm -rf /".to_string(),
+                expected_kernel_sha256: upd_k_sha,
+                expected_initramfs_sha256: None,
+                embed_stock_cpio: true,
+            },
+            expected_stock_sha256: None,
+        }),
+        Err(KexecStockError::InvalidInput(_))
+    ));
+
+    // 4. CLI E2E `--dry-run` for locked Uninstall & Split-TOOB Update invocations!
+    let work = TempDir::new("kexec-stock-fh-cli");
+    let toob_path = work.path().join("ffx00-stock.bin");
+    let a2_path = work.path().join("option-a2-ffx00");
+    let k_path = work.path().join("zImage-v2-dtb");
+    let ir_path = work.path().join("initramfs-v2.cpio.zst");
+    fs::write(&toob_path, &toob_img).unwrap();
+    fs::write(&a2_path, &fake_elf).unwrap();
+    fs::write(&k_path, &upd_kern).unwrap();
+    fs::write(&ir_path, &upd_ir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let out_un = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            toob_path.to_str().unwrap(),
+            "--flash-helper-action",
+            "uninstall",
+            "--restore-erased-fill",
+            "--option-a2-bin",
+            a2_path.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run kexec-stock uninstall dry-run");
+    assert!(
+        out_un.status.success(),
+        "uninstall dry-run failed: {}",
+        String::from_utf8_lossy(&out_un.stderr)
+    );
+    let stdout_un = String::from_utf8_lossy(&out_un.stdout);
+    assert!(stdout_un.contains("flash_helper_action=uninstall"));
+    assert!(stdout_un.contains("segments=4"));
+
+    let out_up = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            toob_path.to_str().unwrap(),
+            "--flash-helper-action",
+            "update",
+            "--kernel",
+            k_path.to_str().unwrap(),
+            "--initramfs",
+            ir_path.to_str().unwrap(),
+            "--cmdline",
+            "greenlight.direct_ibc=1 ver=2",
+            "--expected-kernel-sha256",
+            &upd_k_sha.to_string(),
+            "--expected-initramfs-sha256",
+            &upd_i_sha.to_string(),
+            "--option-a2-bin",
+            a2_path.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run kexec-stock update dry-run");
+    assert!(
+        out_up.status.success(),
+        "update dry-run failed: {}",
+        String::from_utf8_lossy(&out_up.stderr)
+    );
+    let stdout_up = String::from_utf8_lossy(&out_up.stdout);
+    assert!(stdout_up.contains("flash_helper_action=update"));
+    assert!(stdout_up.contains("segments=4"));
+
+    // Fail-closed: update missing --expected-kernel-sha256 rejected with exit 1.
+    let bad_cli = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            toob_path.to_str().unwrap(),
+            "--flash-helper-action",
+            "update",
+            "--kernel",
+            k_path.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run bad update CLI");
+    assert_eq!(bad_cli.status.code(), Some(1));
+}

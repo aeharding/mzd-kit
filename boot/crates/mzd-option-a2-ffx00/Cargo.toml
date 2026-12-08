@@ -1,0 +1,19 @@
+[package]
+name = "mzd-option-a2-ffx00"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+rust-version = "1.88"
+description = "Zero-dependency fail-closed /dev/ffx00 Split-TOOB installer, verifier, 1-command bit-exact reverter, and PID-1 VIP keepalive flash-helper"
+
+[lib]
+name = "option_a2_ffx00"
+path = "src/lib.rs"
+
+[[bin]]
+name = "option-a2-ffx00"
+path = "src/main.rs"
+
+[dependencies]
+# Zero external dependencies: builds & tests offline on macOS, Linux, ARMv7 glibc, and static ARMv7 musl.

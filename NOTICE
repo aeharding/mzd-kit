@@ -1,0 +1,11 @@
+mzd-kit — Third-Party Attribution & Notices
+
+Original source code and documentation in this repository are licensed under
+the GNU General Public License v3.0 or later (GPL-3.0-or-later). See LICENSE.
+
+Third-Party Components
+----------------------
+
+1. Zero-Serial 74.00.324A+ USB Bootstrap Mechanism (boot/usb-bootstrapper/)
+   Adapted from mazda-cmu150-wcp-mod (Kenatia) by Loc Le Van.
+   Licensed under the MIT License; full text in LICENSES/MIT-Kenatia.txt.

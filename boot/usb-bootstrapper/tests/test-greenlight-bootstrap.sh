@@ -1,0 +1,1262 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Offline verification test suite for Issue #32 Track A:
+#   First-Party Standalone `greenlight-bootstrap` (Side-by-Side Compatible with Open Connect)
+#
+# Runs 100% unprivileged on macOS and Linux (zero sudo, zero CMU hardware).
+# Verifies:
+#   1. POSIX `sh -n` syntax + static zero-brick / zero-internal-flash audit
+#   2. Runtime hook: Pull-SD-to-Stock fall-through, exit codes 10..15 (Reverse 13, hold-back /
+#      skip-once 14, exhausted 12, SHA mismatch 11), noexec/non-+x 0700 /tmp staging & cleanup,
+#      RO CMUBOOT remount RW -> restore RO, `/tmp/mnt/data_persist` RO -> RW fall-through recovery,
+#      symlink & >8 MiB binary rejection, and `/tmp/.greenlight-boot-state=ran` single-invocation guard
+#   3. Installer & Uninstaller: bone-stock install, verify, status, idempotent re-install, trailing
+#      `exit 0` insertion ordering, symlink refusal, unbalanced-marker protection, and byte-identical
+#      stock restore with zero residual files
+#   4. Side-by-side Open Connect Co-Residency Matrix (#32 mandatory invariant):
+#      - Case A: Open Connect already dispatches `greenlight-boot` -> defers cleanly, zero clobber
+#      - Case B: Open Connect installed WITHOUT `greenlight-boot` -> isolated co-resident install &
+#                clean uninstall leaving Open Connect 100% untouched
+#      - Case C: `greenlight-bootstrap` installed FIRST, Open Connect edits `stage_1.sh` LATER ->
+#                `uninstall` strips ONLY Greenlight's marker block (never clobbers Open Connect!)
+#      - Case D: Legacy `# BEGIN GREENLIGHT CARRIER HOOK` detected cleanly + `--upgrade-legacy`
+#   5. Pre-59.00.502 FAT32 USB bootstrapper (`build-usb-bootstrapper.sh` + `tweaks.sh` install,
+#      SHA-256 verification, `UNINSTALL_GREENLIGHT_BOOTSTRAP`, non-CMU refusal, space-in-path safety)
+#   6. Guided v70/v74 serial installer (`serial-install.sh` `--stage-usb` + `--print-only` + path guards)
+
+set -euo pipefail
+
+BS_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_DIR="$(cd "$BS_DIR/../.." && pwd)"
+HOOK="$BS_DIR/greenlight-bootstrap-hook.sh"
+CLI="$BS_DIR/greenlight-bootstrap.sh"
+USB_BUILDER="$BS_DIR/build-usb-bootstrapper.sh"
+SERIAL_TOOL="$BS_DIR/serial-install.sh"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    echo "  [PASS] $1"
+}
+
+fail() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    echo "  [FAIL] $1" >&2
+}
+
+assert_eq() {
+    if [ "$1" = "$2" ]; then
+        pass "$3"
+    else
+        fail "$3 (expected '$2', got '$1')"
+    fi
+}
+
+assert_contains() {
+    if printf '%s\n' "$1" | grep -Fq -- "$2"; then
+        pass "$3"
+    else
+        fail "$3 (missing '$2' in output)"
+    fi
+}
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/gl-bootstrap-test.XXXXXX")"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+echo "=== Greenlight OS Standalone Bootstrap Verification (#32 Track A) ==="
+
+# ---------------------------------------------------------------------------
+# 1. POSIX sh syntax & static Zero-Brick hygiene
+# ---------------------------------------------------------------------------
+echo "[1/6] POSIX sh syntax & static zero-brick audit"
+for s in "$HOOK" "$CLI" "$USB_BUILDER" "$SERIAL_TOOL"; do
+    if sh -n "$s"; then
+        pass "sh -n $(basename "$s")"
+    else
+        fail "sh -n $(basename "$s")"
+    fi
+done
+
+if ! awk '!/^[[:space:]]*#/' "$HOOK" "$CLI" "$USB_BUILDER" "$SERIAL_TOOL" | grep -Eq '/dev/mmcblk|/dev/mtd|/dev/ubi|flash_erase|nandwrite|fw_setenv'; then
+    pass "Zero internal flash / MTD / eMMC / U-Boot env writes across bootstrap scripts"
+else
+    fail "Forbidden internal flash reference found in bootstrap scripts"
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Runtime bootstrap hook safety, fall-through, RO data_persist & co-residency guard
+# ---------------------------------------------------------------------------
+echo "[2/6] greenlight-bootstrap-hook.sh runtime behavior & clean fall-through"
+
+# 2a. SD card absent -> Pull-SD-to-Stock exit 0
+EMPTY_CAND="$TMP_ROOT/empty-sd"
+mkdir -p "$EMPTY_CAND"
+STATE_A="$TMP_ROOT/state-absent"
+if GL_HOOK_SKIP_DEV_SCAN=1 GL_HOOK_MOUNT_CANDIDATES="$EMPTY_CAND" GL_BOOT_STATE_FILE="$STATE_A" sh "$HOOK"; then
+    pass "Pull-SD-to-Stock: missing SD falls through cleanly (exit 0)"
+else
+    fail "Hook failed when SD absent"
+fi
+if [ ! -e "$STATE_A" ]; then
+    pass "Missing SD does not write 'ran' state stamp"
+else
+    fail "Missing SD unexpectedly wrote state stamp"
+fi
+
+# 2b. Mock CMUBOOT with noexec/non-+x binary + exit codes 10..15 + data_persist RO -> RW recovery
+MOCK_SD="$TMP_ROOT/mock-cmuboot"
+MOCK_BIN_DIR="$TMP_ROOT/mock-bin"
+MOCK_TMP="$TMP_ROOT/mock-tmp"
+MOCK_MOUNTS="$TMP_ROOT/mock-proc-mounts"
+MOUNT_LOG="$TMP_ROOT/mount-calls.log"
+BOOT_CALLS="$TMP_ROOT/boot-calls.log"
+mkdir -p "$MOCK_SD" "$MOCK_BIN_DIR" "$MOCK_TMP"
+
+cat > "$MOCK_BIN_DIR/mount" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$MOUNT_LOG"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN_DIR/mount"
+
+printf 'schema = 1\n' > "$MOCK_SD/cmu-boot.toml"
+
+for code in 10 11 12 13 14 15; do
+    : > "$MOUNT_LOG"
+    : > "$BOOT_CALLS"
+    STATE_C="$TMP_ROOT/state-rc-${code}"
+    cat > "$MOCK_SD/greenlight-boot" << EOF
+#!/bin/sh
+printf 'CALL rc=${code} args=%s\n' "\$*" >> "$BOOT_CALLS"
+exit ${code}
+EOF
+    # Deliberately non-+x (simulating FAT32 fmask=0133) + pre-mounted ro + noexec + data_persist ro!
+    chmod 644 "$MOCK_SD/greenlight-boot"
+    cat > "$MOCK_MOUNTS" << EOF
+/dev/sda1 $MOCK_SD vfat ro,noexec,fmask=0133 0 0
+/dev/mmcblk0p5 /tmp/mnt/data_persist ext4 ro,relatime 0 0
+EOF
+    PATH="$MOCK_BIN_DIR:$PATH" \
+        GL_HOOK_SKIP_DEV_SCAN=1 \
+        GL_HOOK_MOUNT_CANDIDATES="$MOCK_SD" \
+        GL_HOOK_TMP_DIR="$MOCK_TMP" \
+        GL_HOOK_PROC_MOUNTS="$MOCK_MOUNTS" \
+        GL_HOOK_LOCK_DIR="$TMP_ROOT/lock-rc-${code}" \
+        GL_BOOT_STATE_FILE="$STATE_C" \
+        sh "$HOOK"
+    if grep -Fq "CALL rc=${code} args=boot --boot-dir $MOCK_SD --quiesce-mount $MOCK_SD" "$BOOT_CALLS"; then
+        pass "Exit code ${code} invoked non-+x binary via 0700 /tmp with --quiesce-mount & fell through cleanly (exit 0)"
+    else
+        fail "Hook did not invoke carrier with --quiesce-mount for exit code ${code} (got: $(cat "$BOOT_CALLS"))"
+    fi
+    if [ ! -e "$TMP_ROOT/lock-rc-${code}" ]; then
+        pass "Single-instance lock cleaned up on fall-through (rc=${code})"
+    else
+        fail "Stale single-instance lock left behind (rc=${code})"
+    fi
+done
+
+# Verify cleanup removed all staged tmp binaries, restored CMUBOOT RO, AND remounted data_persist RW!
+if [ -z "$(ls -A "$MOCK_TMP")" ]; then
+    pass "Staged 0700 /tmp carrier copy cleaned up completely on fall-through"
+else
+    fail "Stale staged carrier copy left behind in $MOCK_TMP"
+fi
+if grep -Fq -- "-o remount,rw $MOCK_SD" "$MOUNT_LOG" && grep -Fq -- "-o remount,ro $MOCK_SD" "$MOUNT_LOG"; then
+    pass "Pre-mounted RO CMUBOOT remounted RW during handoff and restored RO on fall-through"
+else
+    fail "Expected RW then RO remount for pre-mounted RO CMUBOOT (log: $(cat "$MOUNT_LOG"))"
+fi
+if grep -Fq -- "-o remount,rw /tmp/mnt/data_persist" "$MOUNT_LOG"; then
+    pass "Clean fall-through invariant: /tmp/mnt/data_persist restored RW when left RO"
+else
+    fail "Hook failed to restore /tmp/mnt/data_persist RW on fall-through (log: $(cat "$MOUNT_LOG"))"
+fi
+
+# 2c. Shared `/tmp/.greenlight-boot-state=ran` co-residency guard skips double-invocation!
+: > "$BOOT_CALLS"
+STATE_RAN="$TMP_ROOT/state-ran"
+printf 'ran\n' > "$STATE_RAN"
+PATH="$MOCK_BIN_DIR:$PATH" \
+    GL_HOOK_SKIP_DEV_SCAN=1 \
+    GL_HOOK_MOUNT_CANDIDATES="$MOCK_SD" \
+    GL_HOOK_TMP_DIR="$MOCK_TMP" \
+    GL_HOOK_PROC_MOUNTS="$MOCK_MOUNTS" \
+    GL_BOOT_STATE_FILE="$STATE_RAN" \
+    sh "$HOOK"
+if [ ! -s "$BOOT_CALLS" ]; then
+    pass "Co-residency guard: /tmp/.greenlight-boot-state=ran prevents double-invocation"
+else
+    fail "Hook double-invoked greenlight-boot despite state=ran"
+fi
+
+# 2d. Symlinked greenlight-boot & oversized (>8 MiB) binary rejected cleanly
+SYM_SD="$TMP_ROOT/sym-sd"
+mkdir -p "$SYM_SD"
+printf 'schema = 1\n' > "$SYM_SD/cmu-boot.toml"
+ln -s /bin/sh "$SYM_SD/greenlight-boot"
+: > "$BOOT_CALLS"
+GL_HOOK_SKIP_DEV_SCAN=1 GL_HOOK_MOUNT_CANDIDATES="$SYM_SD" GL_BOOT_STATE_FILE="$TMP_ROOT/state-sym" sh "$HOOK"
+if [ ! -s "$BOOT_CALLS" ]; then
+    pass "Symlinked greenlight-boot rejected cleanly"
+else
+    fail "Hook executed symlinked greenlight-boot!"
+fi
+
+BIG_SD="$TMP_ROOT/big-sd"
+mkdir -p "$BIG_SD"
+printf 'schema = 1\n' > "$BIG_SD/cmu-boot.toml"
+dd if=/dev/zero of="$BIG_SD/greenlight-boot" bs=1024 count=8200 >/dev/null 2>&1
+chmod 755 "$BIG_SD/greenlight-boot"
+if GL_HOOK_SKIP_DEV_SCAN=1 GL_HOOK_MOUNT_CANDIDATES="$BIG_SD" GL_BOOT_STATE_FILE="$TMP_ROOT/state-big" sh "$HOOK"; then
+    pass "Oversized (>8 MiB) carrier binary rejected cleanly"
+else
+    fail "Oversized carrier binary did not fail closed"
+fi
+
+# P2-2: Malformed non-numeric GL_HOOK_WAIT_S sanitized safely (never aborts dash arithmetic)
+if GL_HOOK_SKIP_DEV_SCAN=1 GL_HOOK_WAIT_S="not-a-number" GL_HOOK_MOUNT_CANDIDATES="$EMPTY_CAND" GL_BOOT_STATE_FILE="$TMP_ROOT/state-badwait" sh "$HOOK"; then
+    pass "P2-2: malformed GL_HOOK_WAIT_S sanitized safely"
+else
+    fail "P2-2: malformed GL_HOOK_WAIT_S crashed hook"
+fi
+if grep -Fq 'mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$dev" "$MOUNT_DIR"' "$HOOK"; then
+    pass "P2-2: device scan probes unknown /dev/sd[a-d]1 RO first before CMUBOOT remount RW"
+else
+    fail "P2-2: device scan must probe RO first"
+fi
+
+# Real-silicon Catch #2: default WAIT_S=25 + single-instance lock guard prevents concurrent race
+if grep -Fq 'WAIT_S="${GL_HOOK_WAIT_S:-25}"' "$HOOK"; then
+    pass "Catch #2: default GL_HOOK_WAIT_S raised to 25s (catches 0424:4040 SD enumeration at T=17.9-23.4s)"
+else
+    fail "Catch #2: expected default GL_HOOK_WAIT_S=25 in hook"
+fi
+HELD_LOCK="$TMP_ROOT/lock-already-held"
+mkdir -p "$HELD_LOCK"
+: > "$BOOT_CALLS"
+PATH="$MOCK_BIN_DIR:$PATH" \
+    GL_HOOK_SKIP_DEV_SCAN=1 \
+    GL_HOOK_MOUNT_CANDIDATES="$MOCK_SD" \
+    GL_HOOK_TMP_DIR="$MOCK_TMP" \
+    GL_HOOK_PROC_MOUNTS="$MOCK_MOUNTS" \
+    GL_HOOK_LOCK_DIR="$HELD_LOCK" \
+    GL_BOOT_STATE_FILE="$TMP_ROOT/state-locked" \
+    sh "$HOOK"
+if [ ! -s "$BOOT_CALLS" ] && [ -d "$HELD_LOCK" ]; then
+    pass "Catch #2: pre-held single-instance lock prevents concurrent execution without removing holder lock"
+else
+    fail "Catch #2: concurrent lock guard failed"
+fi
+rmdir "$HELD_LOCK" 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+# 3. Standalone install / verify / status / uninstall (byte-identical restore!)
+# ---------------------------------------------------------------------------
+echo "[3/6] Bone-stock install, verify, trailing exit 0, symlink guard & byte-identical uninstall"
+ROOT_STOCK="$TMP_ROOT/root-stock"
+mkdir -p "$ROOT_STOCK/jci/scripts"
+cat > "$ROOT_STOCK/jci/scripts/stage_1.sh" << 'EOF'
+#!/bin/sh
+# Stock Mazda Connect v74 stage_1.sh
+echo "STOCK_STAGE_1_BODY"
+exit 0
+EOF
+chmod 755 "$ROOT_STOCK/jci/scripts/stage_1.sh"
+cp -p "$ROOT_STOCK/jci/scripts/stage_1.sh" "$TMP_ROOT/stock-orig-ref"
+
+OUT_INST="$(sh "$CLI" install --root "$ROOT_STOCK")"
+assert_contains "$OUT_INST" "GREENLIGHT_BOOTSTRAP_INSTALLED" "Fresh install succeeds on stock root"
+
+# Hook must appear strictly BEFORE trailing `exit 0` AND launch asynchronously (0 ms stock delay!)
+HOOK_LINE=$(grep -n 'greenlight-bootstrap-hook.sh' "$ROOT_STOCK/jci/scripts/stage_1.sh" | head -n 1 | cut -d: -f1)
+EXIT_LINE=$(grep -n '^exit 0$' "$ROOT_STOCK/jci/scripts/stage_1.sh" | head -n 1 | cut -d: -f1)
+if [ "$HOOK_LINE" -lt "$EXIT_LINE" ]; then
+    pass "Hook inserted before trailing exit 0 (line $HOOK_LINE < $EXIT_LINE)"
+else
+    fail "Hook placed after exit 0 ($HOOK_LINE >= $EXIT_LINE)"
+fi
+if grep -Fq 'setsid /jci/scripts/greenlight-bootstrap-hook.sh </dev/null >/dev/null 2>&1 &' "$ROOT_STOCK/jci/scripts/stage_1.sh"; then
+    pass "Catch #2: stage_1.sh launches bootstrap hook detached via setsid & (0 ms stock delay)"
+else
+    fail "Catch #2: stage_1.sh hook is not detached async!"
+fi
+
+# Catch #4: zero BusyBox-incompatible `grep -Fxq` / `grep -Eqi` / `head -c` in greenlight-bootstrap.sh!
+if ! awk '!/^[[:space:]]*#/' "$CLI" | grep -Eq 'grep[[:space:]]+-[a-zA-Z]*[FxE]|head[[:space:]]+-c'; then
+    pass "Catch #4: zero BusyBox-incompatible grep -F/-x/-E or head -c calls in greenlight-bootstrap.sh"
+else
+    fail "Catch #4: BusyBox-incompatible grep/head flag still present in greenlight-bootstrap.sh!"
+fi
+
+# Catch #2 upgrade test: older synchronous `# BEGIN GREENLIGHT BOOTSTRAP` block upgrades cleanly to async!
+ROOT_SYNC_UP="$TMP_ROOT/root-sync-upgrade"
+mkdir -p "$ROOT_SYNC_UP/jci/scripts"
+cat > "$ROOT_SYNC_UP/jci/scripts/stage_1.sh" << 'EOF'
+#!/bin/sh
+# BEGIN GREENLIGHT BOOTSTRAP
+if [ -x /jci/scripts/greenlight-bootstrap-hook.sh ]; then /jci/scripts/greenlight-bootstrap-hook.sh || true; fi
+# END GREENLIGHT BOOTSTRAP
+echo "STOCK_STAGE_1_BODY"
+exit 0
+EOF
+cp -p "$TMP_ROOT/stock-orig-ref" "$ROOT_SYNC_UP/jci/scripts/stage_1.sh.greenlight-bootstrap-orig"
+cp -f "$HOOK" "$ROOT_SYNC_UP/jci/scripts/greenlight-bootstrap-hook.sh"
+chmod 755 "$ROOT_SYNC_UP/jci/scripts/stage_1.sh" "$ROOT_SYNC_UP/jci/scripts/greenlight-bootstrap-hook.sh"
+OUT_UP="$(sh "$CLI" install --root "$ROOT_SYNC_UP")"
+assert_contains "$OUT_UP" "GREENLIGHT_BOOTSTRAP_UPGRADED" "Catch #2: older synchronous bootstrap block upgrades cleanly to async"
+if grep -Fq 'setsid /jci/scripts/greenlight-bootstrap-hook.sh </dev/null >/dev/null 2>&1 &' "$ROOT_SYNC_UP/jci/scripts/stage_1.sh" \
+    && [ "$(grep -Fc '# BEGIN GREENLIGHT BOOTSTRAP' "$ROOT_SYNC_UP/jci/scripts/stage_1.sh")" -eq 1 ]; then
+    pass "Catch #2: upgraded stage_1.sh has single async detached block"
+else
+    fail "Catch #2: sync->async upgrade failed"
+fi
+OUT_UP_VER="$(sh "$CLI" verify --root "$ROOT_SYNC_UP")"
+assert_contains "$OUT_UP_VER" "VERIFY_OK" "Catch #2: verify passes after sync->async upgrade"
+
+OUT_IDEM="$(sh "$CLI" install --root "$ROOT_STOCK")"
+assert_contains "$OUT_IDEM" "ALREADY_INSTALLED" "Re-running install is idempotent"
+
+# P2-1: Outdated/modified hook content with async marker already present refreshes HOOK_DST via cmp -s!
+printf '#!/bin/sh\n# older hook\nexit 0\n' > "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh"
+chmod 755 "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh"
+OUT_HUP="$(sh "$CLI" install --root "$ROOT_STOCK")"
+assert_contains "$OUT_HUP" "GREENLIGHT_BOOTSTRAP_HOOK_UPDATED" "P2-1: modified HOOK_DST refreshes cleanly when async marker already present"
+if cmp -s "$HOOK" "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh" \
+    && [ "$(grep -Fc '# BEGIN GREENLIGHT BOOTSTRAP' "$ROOT_STOCK/jci/scripts/stage_1.sh")" -eq 1 ]; then
+    pass "P2-1: hook refresh matched HOOK_SRC without duplicating marker block"
+else
+    fail "P2-1: hook refresh failed or duplicated marker block"
+fi
+
+# P2-3: Removing HOOK_DST while marker exists triggers self-heal repair instead of false ALREADY_INSTALLED
+rm -f "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh"
+OUT_HEAL="$(sh "$CLI" install --root "$ROOT_STOCK")"
+assert_contains "$OUT_HEAL" "GREENLIGHT_BOOTSTRAP_REPAIRED" "P2-3: missing HOOK_DST self-heals instead of false ALREADY_INSTALLED"
+if [ -x "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh" ] \
+    && [ "$(grep -Fc '# BEGIN GREENLIGHT BOOTSTRAP' "$ROOT_STOCK/jci/scripts/stage_1.sh")" -eq 1 ]; then
+    pass "P2-3: self-heal restored +x hook without duplicating marker block"
+else
+    fail "P2-3: self-heal failed or duplicated marker block"
+fi
+
+OUT_VER="$(sh "$CLI" verify --root "$ROOT_STOCK")"
+assert_contains "$OUT_VER" "VERIFY_OK" "verify passes after install"
+
+OUT_STAT="$(sh "$CLI" status --root "$ROOT_STOCK")"
+assert_contains "$OUT_STAT" "installed:                yes" "status reports installed=yes"
+assert_contains "$OUT_STAT" "open_connect_detected:    no" "status reports open_connect_detected=no"
+
+OUT_UN="$(sh "$CLI" uninstall --root "$ROOT_STOCK")"
+assert_contains "$OUT_UN" "RESTORED_STAGE1_EXACT_BACKUP" "uninstall restores exact factory backup"
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$ROOT_STOCK/jci/scripts/stage_1.sh"; then
+    pass "Uninstalled stage_1.sh is byte-identical to factory stock"
+else
+    fail "Uninstalled stage_1.sh differs from factory stock"
+fi
+if [ ! -e "$ROOT_STOCK/jci/scripts/greenlight-bootstrap-hook.sh" ] \
+    && [ ! -e "$ROOT_STOCK/jci/scripts/stage_1.sh.greenlight-bootstrap-orig" ]; then
+    pass "Zero residual files left behind after uninstall"
+else
+    fail "Residual bootstrap files remain after uninstall"
+fi
+
+# Symlink refusal test on stage_1.sh
+ROOT_SYM="$TMP_ROOT/root-sym"
+mkdir -p "$ROOT_SYM/jci/scripts"
+ln -s /etc/hosts "$ROOT_SYM/jci/scripts/stage_1.sh"
+if sh "$CLI" install --root "$ROOT_SYM" >/dev/null 2>&1; then
+    fail "Installer must refuse symlinked stage_1.sh"
+else
+    pass "Installer refuses symlinked stage_1.sh"
+fi
+
+# Unbalanced marker protection on uninstall (restores from backup instead of truncating!)
+ROOT_UNBAL="$TMP_ROOT/root-unbal"
+mkdir -p "$ROOT_UNBAL/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$ROOT_UNBAL/jci/scripts/stage_1.sh"
+sh "$CLI" install --root "$ROOT_UNBAL" >/dev/null
+# Corrupt stage_1.sh by removing END marker
+grep -v '^# END GREENLIGHT BOOTSTRAP$' "$ROOT_UNBAL/jci/scripts/stage_1.sh" > "$ROOT_UNBAL/jci/scripts/stage_1.sh.corrupt"
+mv -f "$ROOT_UNBAL/jci/scripts/stage_1.sh.corrupt" "$ROOT_UNBAL/jci/scripts/stage_1.sh"
+OUT_UNBAL="$(sh "$CLI" uninstall --root "$ROOT_UNBAL")"
+assert_contains "$OUT_UNBAL" "RESTORED_STAGE1_FROM_BACKUP_AFTER_UNBALANCED_MARKERS" "Unbalanced markers safely restore from backup"
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$ROOT_UNBAL/jci/scripts/stage_1.sh"; then
+    pass "stage_1.sh intact after unbalanced-marker recovery"
+else
+    fail "stage_1.sh damaged after unbalanced-marker recovery"
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Mandatory Invariant: Side-by-Side Open Connect Co-Residency Matrix (#32)
+# ---------------------------------------------------------------------------
+echo "[4/6] Open Connect side-by-side co-residency matrix"
+
+# Case A: Open Connect already dispatches `greenlight-boot` -> install defers cleanly!
+ROOT_OC_A="$TMP_ROOT/root-oc-a"
+mkdir -p "$ROOT_OC_A/jci/scripts" "$ROOT_OC_A/tmp/mnt/data_persist/dev/openconnect"
+cp -p "$TMP_ROOT/stock-orig-ref" "$ROOT_OC_A/jci/scripts/stage_1.sh"
+cat > "$ROOT_OC_A/jci/scripts/boot-select.sh" << 'EOF'
+#!/bin/sh
+# Open Connect boot-select carrier
+/mnt/cmuboot/greenlight-boot boot --boot-dir /mnt/cmuboot
+EOF
+chmod 755 "$ROOT_OC_A/jci/scripts/boot-select.sh"
+cp -p "$ROOT_OC_A/jci/scripts/boot-select.sh" "$TMP_ROOT/oc-boot-select-ref"
+
+OUT_OC_A="$(sh "$CLI" install --root "$ROOT_OC_A")"
+assert_contains "$OUT_OC_A" "OPEN_CONNECT_COEXIST_DEFER" "Case A: defers cleanly when Open Connect already dispatches greenlight-boot"
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$ROOT_OC_A/jci/scripts/stage_1.sh" \
+    && cmp -s "$TMP_ROOT/oc-boot-select-ref" "$ROOT_OC_A/jci/scripts/boot-select.sh" \
+    && [ ! -e "$ROOT_OC_A/jci/scripts/greenlight-bootstrap-hook.sh" ]; then
+    pass "Case A: zero modifications to stock or Open Connect files"
+else
+    fail "Case A: unexpectedly modified files during defer"
+fi
+OUT_VER_A="$(sh "$CLI" verify --root "$ROOT_OC_A")"
+assert_contains "$OUT_VER_A" "VERIFY_OK: deferred cleanly" "Case A: verify passes in deferred co-residency mode"
+
+# Case B: Open Connect installed WITHOUT greenlight-boot dispatch -> non-destructive co-resident install & uninstall
+ROOT_OC_B="$TMP_ROOT/root-oc-b"
+mkdir -p "$ROOT_OC_B/jci/scripts" "$ROOT_OC_B/usr/bin"
+cat > "$ROOT_OC_B/jci/scripts/startup-hook.sh" << 'EOF'
+#!/bin/sh
+# Open Connect startup-hook (no greenlight-boot module)
+echo "OPEN_CONNECT_ALIVE"
+EOF
+cat > "$ROOT_OC_B/jci/scripts/stage_1.sh" << 'EOF'
+#!/bin/sh
+# Open Connect stage_1 customization
+/jci/scripts/startup-hook.sh || true
+exit 0
+EOF
+chmod 755 "$ROOT_OC_B/jci/scripts/startup-hook.sh" "$ROOT_OC_B/jci/scripts/stage_1.sh"
+cp -p "$ROOT_OC_B/jci/scripts/stage_1.sh" "$TMP_ROOT/oc-b-stage1-ref"
+cp -p "$ROOT_OC_B/jci/scripts/startup-hook.sh" "$TMP_ROOT/oc-b-startup-ref"
+
+OUT_OC_B="$(sh "$CLI" install --root "$ROOT_OC_B")"
+assert_contains "$OUT_OC_B" "co-resident with Open Connect" "Case B: installs co-resident hook when Open Connect lacks greenlight-boot"
+if grep -Fq '/jci/scripts/startup-hook.sh' "$ROOT_OC_B/jci/scripts/stage_1.sh" \
+    && cmp -s "$TMP_ROOT/oc-b-startup-ref" "$ROOT_OC_B/jci/scripts/startup-hook.sh"; then
+    pass "Case B: Open Connect hook & files 100% preserved after install"
+else
+    fail "Case B: Open Connect damaged by install"
+fi
+sh "$CLI" uninstall --root "$ROOT_OC_B" >/dev/null
+if cmp -s "$TMP_ROOT/oc-b-stage1-ref" "$ROOT_OC_B/jci/scripts/stage_1.sh" \
+    && cmp -s "$TMP_ROOT/oc-b-startup-ref" "$ROOT_OC_B/jci/scripts/startup-hook.sh"; then
+    pass "Case B: uninstall removes ONLY greenlight-bootstrap, leaving Open Connect intact"
+else
+    fail "Case B: uninstall broke Open Connect!"
+fi
+
+# Case C: greenlight-bootstrap installed FIRST, then Open Connect edits stage_1.sh LATER!
+ROOT_OC_C="$TMP_ROOT/root-oc-c"
+mkdir -p "$ROOT_OC_C/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$ROOT_OC_C/jci/scripts/stage_1.sh"
+sh "$CLI" install --root "$ROOT_OC_C" >/dev/null
+# Simulate Open Connect appending a custom hook line AFTER greenlight-bootstrap was installed
+printf '# OPEN_CONNECT_ADDED_LATER\n/jci/scripts/oc-custom.sh || true\n' >> "$ROOT_OC_C/jci/scripts/stage_1.sh"
+OUT_OC_C="$(sh "$CLI" uninstall --root "$ROOT_OC_C")"
+assert_contains "$OUT_OC_C" "REMOVED_GREENLIGHT_BOOTSTRAP_BLOCK_ONLY" "Case C: detects later third-party edits and strips ONLY Greenlight block"
+if grep -Fq '# OPEN_CONNECT_ADDED_LATER' "$ROOT_OC_C/jci/scripts/stage_1.sh" \
+    && grep -Fq '/jci/scripts/oc-custom.sh' "$ROOT_OC_C/jci/scripts/stage_1.sh" \
+    && ! grep -Fq 'GREENLIGHT BOOTSTRAP' "$ROOT_OC_C/jci/scripts/stage_1.sh"; then
+    pass "Case C: Open Connect edits added AFTER install survive greenlight-bootstrap uninstall!"
+else
+    fail "Case C: uninstall clobbered Open Connect edits added after install!"
+fi
+
+# Case D: Legacy `# BEGIN GREENLIGHT CARRIER HOOK` detected cleanly & migrated with --upgrade-legacy
+ROOT_LEG="$TMP_ROOT/root-legacy"
+mkdir -p "$ROOT_LEG/jci/scripts"
+cat > "$ROOT_LEG/jci/scripts/stage_1.sh" << 'EOF'
+#!/bin/sh
+# BEGIN GREENLIGHT CARRIER HOOK
+if [ -x /jci/scripts/greenlight-carrier-hook.sh ]; then /jci/scripts/greenlight-carrier-hook.sh || true; fi
+# END GREENLIGHT CARRIER HOOK
+# Stock Mazda Connect v74 stage_1.sh
+echo "STOCK_STAGE_1_BODY"
+exit 0
+EOF
+cp -p "$TMP_ROOT/stock-orig-ref" "$ROOT_LEG/jci/scripts/stage_1.sh.greenlight-orig"
+printf '#!/bin/sh\nexit 0\n' > "$ROOT_LEG/jci/scripts/greenlight-carrier-hook.sh"
+chmod 755 "$ROOT_LEG/jci/scripts/stage_1.sh" "$ROOT_LEG/jci/scripts/greenlight-carrier-hook.sh"
+
+OUT_LEG1="$(sh "$CLI" install --root "$ROOT_LEG")"
+assert_contains "$OUT_LEG1" "LEGACY_HOOK_PRESENT" "Case D: refuses double-hooking legacy carrier hook without --upgrade-legacy"
+OUT_LEG2="$(sh "$CLI" install --root "$ROOT_LEG" --upgrade-legacy)"
+assert_contains "$OUT_LEG2" "GREENLIGHT_BOOTSTRAP_INSTALLED" "Case D: --upgrade-legacy migrates cleanly"
+if ! grep -Fq 'GREENLIGHT CARRIER HOOK' "$ROOT_LEG/jci/scripts/stage_1.sh" \
+    && grep -Fq 'GREENLIGHT BOOTSTRAP' "$ROOT_LEG/jci/scripts/stage_1.sh" \
+    && [ ! -e "$ROOT_LEG/jci/scripts/greenlight-carrier-hook.sh" ]; then
+    pass "Case D: legacy hook replaced cleanly without duplication"
+else
+    fail "Case D: legacy migration left duplicates"
+fi
+sh "$CLI" uninstall --root "$ROOT_LEG" >/dev/null
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$ROOT_LEG/jci/scripts/stage_1.sh"; then
+    pass "Case D: uninstall after legacy upgrade still restores true factory original"
+else
+    fail "Case D: uninstall after legacy upgrade lost factory original"
+fi
+
+# Case E (P1-1): Real Mazda Gen-1 Open Connect paths (`/usr/bin/open-connect-boot-select` &
+# `/tmp/mnt/data_persist/open-connect/*`) detected & deferred cleanly!
+ROOT_OC_REAL="$TMP_ROOT/root-oc-real"
+mkdir -p "$ROOT_OC_REAL/jci/scripts" "$ROOT_OC_REAL/usr/bin" "$ROOT_OC_REAL/tmp/mnt/data_persist/open-connect"
+cp -p "$TMP_ROOT/stock-orig-ref" "$ROOT_OC_REAL/jci/scripts/stage_1.sh"
+# Simulate ELF binary containing `greenlight-boot` string at /usr/bin/open-connect-boot-select
+printf '\177ELF\001\001\001\000greenlight-boot\000' > "$ROOT_OC_REAL/usr/bin/open-connect-boot-select"
+chmod 755 "$ROOT_OC_REAL/usr/bin/open-connect-boot-select"
+cat > "$ROOT_OC_REAL/tmp/mnt/data_persist/open-connect/startup-hook.sh" << 'EOF'
+#!/bin/sh
+/usr/bin/open-connect-boot-select
+EOF
+chmod 755 "$ROOT_OC_REAL/tmp/mnt/data_persist/open-connect/startup-hook.sh"
+OUT_REAL_STAT="$(sh "$CLI" status --root "$ROOT_OC_REAL")"
+assert_contains "$OUT_REAL_STAT" "open_connect_detected:    yes" "P1-1: detects /usr/bin/open-connect-boot-select & /tmp/mnt/data_persist/open-connect"
+assert_contains "$OUT_REAL_STAT" "open_connect_dispatches:  yes" "P1-1: detects greenlight-boot dispatch inside non-.sh open-connect-boot-select binary"
+OUT_REAL_INST="$(sh "$CLI" install --root "$ROOT_OC_REAL")"
+assert_contains "$OUT_REAL_INST" "OPEN_CONNECT_COEXIST_DEFER" "P1-1: defers cleanly on real Open Connect paths"
+
+# Case F (P2-1): `--upgrade-legacy` refuses destructive strip when legacy END marker is missing
+ROOT_LEG_UNBAL="$TMP_ROOT/root-leg-unbal"
+mkdir -p "$ROOT_LEG_UNBAL/jci/scripts"
+cat > "$ROOT_LEG_UNBAL/jci/scripts/stage_1.sh" << 'EOF'
+#!/bin/sh
+# BEGIN GREENLIGHT CARRIER HOOK
+echo "STOCK_BODY_MUST_SURVIVE"
+EOF
+chmod 755 "$ROOT_LEG_UNBAL/jci/scripts/stage_1.sh"
+if sh "$CLI" install --root "$ROOT_LEG_UNBAL" --upgrade-legacy >/dev/null 2>&1; then
+    fail "P2-1: --upgrade-legacy must fail closed on unbalanced legacy marker"
+else
+    pass "P2-1: --upgrade-legacy refuses unbalanced legacy marker without truncating stage_1.sh"
+fi
+if grep -Fq 'STOCK_BODY_MUST_SURVIVE' "$ROOT_LEG_UNBAL/jci/scripts/stage_1.sh"; then
+    pass "P2-1: stage_1.sh untouched after unbalanced legacy rejection"
+else
+    fail "P2-1: stage_1.sh damaged!"
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Pre-59.00.502 Plug-and-Play FAT32 USB Bootstrapper (build-usb-bootstrapper.sh)
+# ---------------------------------------------------------------------------
+echo "[5/6] Pre-59.00.502 FAT32 USB bootstrapper build & offline execution"
+USB_STAGE="$TMP_ROOT/usb drive with spaces"
+OUT_USB_BUILD="$(sh "$USB_BUILDER" --out-dir "$USB_STAGE")"
+assert_contains "$OUT_USB_BUILD" "USB_BOOTSTRAPPER_BUILT" "build-usb-bootstrapper.sh packages USB folder"
+sh -n "$USB_STAGE/tweaks.sh" && pass "Generated tweaks.sh passes sh -n"
+
+# Test non-CMU refusal guard (missing /jci/version.ini)
+NON_CMU="$TMP_ROOT/non-cmu"
+mkdir -p "$NON_CMU/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$NON_CMU/jci/scripts/stage_1.sh"
+if sh "$USB_STAGE/tweaks.sh" --root "$NON_CMU" >/dev/null 2>&1; then
+    fail "tweaks.sh must refuse rootfs missing /jci/version.ini"
+else
+    pass "tweaks.sh refuses non-CMU rootfs missing /jci/version.ini"
+fi
+
+# Test real mock pre-59.00.502 CMU rootfs (with spaces in path!) -> install + uninstall
+PRE59_ROOT="$TMP_ROOT/pre59 cmu root"
+mkdir -p "$PRE59_ROOT/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$PRE59_ROOT/jci/scripts/stage_1.sh"
+printf 'JCI_SWI_VERSION=59.00.449A-NA\n' > "$PRE59_ROOT/jci/version.ini"
+
+OUT_TW_INST="$(sh "$USB_STAGE/tweaks.sh" --root "$PRE59_ROOT")"
+assert_contains "$OUT_TW_INST" "USB_BOOTSTRAP_DONE: action=install status=ok" "tweaks.sh installs cleanly on mock pre-59.00.502 CMU (with spaces in paths)"
+assert_contains "$OUT_TW_INST" "VERIFY_OK" "tweaks.sh runs post-install verify"
+if [ -f "$USB_STAGE/greenlight-bootstrap-install.log" ]; then
+    pass "tweaks.sh writes audit log to USB root"
+else
+    fail "Missing USB install log"
+fi
+
+# Test plug-and-play uninstall toggle (UNINSTALL_GREENLIGHT_BOOTSTRAP)
+: > "$USB_STAGE/UNINSTALL_GREENLIGHT_BOOTSTRAP"
+OUT_TW_UN="$(sh "$USB_STAGE/tweaks.sh" --root "$PRE59_ROOT")"
+assert_contains "$OUT_TW_UN" "USB_BOOTSTRAP_DONE: action=uninstall status=ok" "tweaks.sh UNINSTALL_GREENLIGHT_BOOTSTRAP cleanly uninstalls"
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$PRE59_ROOT/jci/scripts/stage_1.sh"; then
+    pass "USB plug-and-play uninstall restores exact factory stage_1.sh"
+else
+    fail "USB plug-and-play uninstall did not restore stock stage_1.sh"
+fi
+
+# Protected directory & symlink guards on build-usb-bootstrapper.sh (P1-3: trailing '/', deep ancestor, dest files)
+if sh "$USB_BUILDER" --out-dir /etc >/dev/null 2>&1; then
+    fail "build-usb-bootstrapper.sh must refuse /etc"
+else
+    pass "build-usb-bootstrapper.sh refuses protected /etc directory"
+fi
+SYM_OUT="$TMP_ROOT/sym-etc"
+ln -s /etc "$SYM_OUT"
+if sh "$USB_BUILDER" --out-dir "$SYM_OUT/sub" >/dev/null 2>&1; then
+    fail "build-usb-bootstrapper.sh must refuse symlinked ancestor pointing to /etc"
+else
+    pass "build-usb-bootstrapper.sh refuses symlinked ancestor pointing to /etc"
+fi
+
+# P1-3(1): Trailing '/' on symlinked target directory MUST NOT bypass symlink check!
+VICTIM_DIR="$TMP_ROOT/victim-dir"
+mkdir -p "$VICTIM_DIR"
+SYM_DIR="$TMP_ROOT/sym-dir"
+ln -s "$VICTIM_DIR" "$SYM_DIR"
+if sh "$USB_BUILDER" --out-dir "$SYM_DIR/" >/dev/null 2>&1; then
+    fail "P1-3: trailing slash bypassed symlink guard on --out-dir!"
+else
+    pass "P1-3: trailing slash on symlinked --out-dir rejected cleanly"
+fi
+if [ -z "$(ls -A "$VICTIM_DIR")" ]; then
+    pass "P1-3: victim directory completely untouched"
+else
+    fail "P1-3: files leaked into victim directory via trailing slash!"
+fi
+
+# P1-3(2): Pre-existing symlink at destination file (tweaks.sh -> precious.txt) MUST NOT overwrite target!
+DEST_SYM_DIR="$TMP_ROOT/dest-sym-dir"
+mkdir -p "$DEST_SYM_DIR"
+PRECIOUS="$TMP_ROOT/precious.txt"
+printf 'DO_NOT_OVERWRITE\n' > "$PRECIOUS"
+ln -s "$PRECIOUS" "$DEST_SYM_DIR/tweaks.sh"
+if sh "$USB_BUILDER" --out-dir "$DEST_SYM_DIR" >/dev/null 2>&1; then
+    fail "P1-3: pre-existing tweaks.sh symlink must be rejected"
+else
+    pass "P1-3: pre-existing destination file symlink rejected cleanly"
+fi
+assert_eq "$(cat "$PRECIOUS")" "DO_NOT_OVERWRITE" "P1-3: precious target file untouched"
+
+# P1-3(3): tweaks.sh fails closed if post-install verify fails (never swallows error as status=ok)
+if grep -Fq 'status=verify_failed' "$USB_STAGE/tweaks.sh" && ! grep -Fq 'run_bootstrap verify || true' "$USB_STAGE/tweaks.sh"; then
+    pass "P1-3: tweaks.sh fails closed when post-install verify returns non-zero"
+else
+    fail "P1-3: tweaks.sh still swallows verify failure!"
+fi
+
+# ---------------------------------------------------------------------------
+# 5b. Zero-Serial 74.00.324A+ jci-autoupdate + .up Trigger, run.sh & --zip
+# ---------------------------------------------------------------------------
+echo "[5b/6] Zero-serial 74.00.324A+ jci-autoupdate + .up trigger, run.sh, openssl fallback & --zip"
+V74_UP_TRIGGER='$(S=${HOME%root}; N=0; for D in sda1 sdb1 sdc1 sdd1; do P=${S}tmp${S}mnt${S}$D; I=$P${S}greenlight-bootstrap${S}run.sh; [ -f $I ] && { N=$((N+1)); F=$I; }; done; [ $N = 1 ] && sh $F).up'
+
+if [ -f "$USB_STAGE/jci-autoupdate" ] && [ ! -s "$USB_STAGE/jci-autoupdate" ] \
+    && [ -f "$USB_STAGE/$V74_UP_TRIGGER" ] && [ ! -s "$USB_STAGE/$V74_UP_TRIGGER" ] \
+    && [ -x "$USB_STAGE/greenlight-bootstrap/run.sh" ] \
+    && [ -f "$USB_STAGE/LICENSE-MIT-Kenatia.txt" ]; then
+    pass "build-usb-bootstrapper.sh emits 0-byte jci-autoupdate, 0-byte .up trigger, run.sh & LICENSE-MIT-Kenatia.txt"
+else
+    fail "Missing v74 zero-serial USB artifacts in $USB_STAGE"
+fi
+
+sh -n "$USB_STAGE/greenlight-bootstrap/run.sh" && pass "Generated greenlight-bootstrap/run.sh passes sh -n" || fail "run.sh failed sh -n"
+
+# Verify .up trigger filename is FAT32/Windows/Linux-safe (<= 255 chars, zero /\:*?"<>|) and valid sh!
+UP_LEN=${#V74_UP_TRIGGER}
+if [ "$UP_LEN" -le 255 ] && ! printf '%s' "$V74_UP_TRIGGER" | grep -Eq '[/\\:*?"<>|]'; then
+    pass ".up trigger filename is FAT32/Windows/Linux safe ($UP_LEN chars, zero illegal chars)"
+else
+    fail ".up trigger filename invalid for FAT32/Windows ($UP_LEN chars)"
+fi
+UP_BODY="${V74_UP_TRIGGER%.up}"
+UP_BODY="${UP_BODY#\$(}"
+UP_BODY="${UP_BODY%)}"
+if printf '%s\n' "$UP_BODY" | sh -n; then
+    pass ".up trigger payload passes POSIX sh -n syntax check"
+else
+    fail ".up trigger payload failed sh -n"
+fi
+
+# Test run.sh on mock 74.00.324A CMU (install -> verify -> double-run stamp suppression -> uninstall)
+V74_USB="$TMP_ROOT/usb-v74"
+sh "$USB_BUILDER" --out-dir "$V74_USB" >/dev/null
+V74_ROOT="$TMP_ROOT/root-v74"
+mkdir -p "$V74_ROOT/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$V74_ROOT/jci/scripts/stage_1.sh"
+cat > "$V74_ROOT/jci/version.ini" << 'EOF'
+JCI_SW_FLAVOR="cmu150_NA"
+JCI_SW_VER="MAZ_CMU-150_74.00.324"
+JCI_SW_VER_PATCH="A"
+EOF
+
+# Non-CMU refusal on run.sh
+if GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-noncmu" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$NON_CMU" >/dev/null 2>&1; then
+    fail "run.sh must refuse rootfs missing /jci/version.ini"
+else
+    pass "run.sh refuses non-CMU rootfs missing /jci/version.ini"
+fi
+
+# Live-CMU location refusal (running without --root from non-/tmp/mnt/sd[a-d]1 must fail closed!)
+if GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-loc" sh "$V74_USB/greenlight-bootstrap/run.sh" >/dev/null 2>&1; then
+    fail "run.sh must refuse execution without --root outside /tmp/mnt/sd[a-d]1"
+else
+    pass "run.sh refuses execution without --root outside /tmp/mnt/sd[a-d]1"
+fi
+
+# Install via run.sh + stamp suppression
+V74_STAMP="$TMP_ROOT/v74-run-stamp"
+OUT_V74_INST="$(GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-1" GL_USB_RUN_STAMP="$V74_STAMP" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$V74_ROOT")"
+assert_contains "$OUT_V74_INST" "SHA256_VERIFY: PASS" "run.sh verifies SHA256SUMS fail-closed"
+assert_contains "$OUT_V74_INST" "VERIFY_OK" "run.sh runs post-install verify cleanly on 74.00.324A"
+assert_contains "$OUT_V74_INST" "USB_BOOTSTRAP_DONE: action=install status=ok" "run.sh completes install cleanly"
+if [ -f "$V74_STAMP" ]; then
+    OUT_V74_DUP="$(GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-dup" GL_USB_RUN_STAMP="$V74_STAMP" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$V74_ROOT")"
+    if [ -z "$OUT_V74_DUP" ]; then
+        pass "run.sh suppresses duplicate jci-autoupdate re-trigger in the same boot"
+    else
+        fail "run.sh unexpectedly re-ran despite per-boot stamp ($OUT_V74_DUP)"
+    fi
+else
+    fail "run.sh did not write per-boot completion stamp"
+fi
+
+# Open Connect co-residency via run.sh: defers cleanly without modifying Open Connect!
+V74_OC_ROOT="$TMP_ROOT/root-v74-oc"
+mkdir -p "$V74_OC_ROOT/jci/scripts" "$V74_OC_ROOT/usr/bin"
+cp -p "$TMP_ROOT/stock-orig-ref" "$V74_OC_ROOT/jci/scripts/stage_1.sh"
+cp -p "$V74_ROOT/jci/version.ini" "$V74_OC_ROOT/jci/version.ini"
+printf '\177ELF\001\001\001\000greenlight-boot\000' > "$V74_OC_ROOT/usr/bin/open-connect-boot-select"
+chmod 755 "$V74_OC_ROOT/usr/bin/open-connect-boot-select"
+OUT_V74_OC="$(GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-oc" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$V74_OC_ROOT")"
+assert_contains "$OUT_V74_OC" "OPEN_CONNECT_COEXIST_DEFER" "run.sh defers cleanly when Open Connect already dispatches greenlight-boot"
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$V74_OC_ROOT/jci/scripts/stage_1.sh"; then
+    pass "run.sh leaves stock & Open Connect files 100% untouched on defer"
+else
+    fail "run.sh modified stage_1.sh during Open Connect defer!"
+fi
+
+# OpenSSL fallback test (simulates Stock Mazda 74.00.324A without sha256sum in PATH!)
+if command -v openssl >/dev/null 2>&1; then
+    NO_SHA_BIN="$TMP_ROOT/no-sha256sum-bin"
+    mkdir -p "$NO_SHA_BIN"
+    for tool in sh awk cp rm mkdir rmdir chmod wc tr cat dirname sync cmp openssl head dd mv grep; do
+        tpath="$(command -v "$tool" 2>/dev/null || true)"
+        [ -n "$tpath" ] && ln -s "$tpath" "$NO_SHA_BIN/$tool"
+    done
+    V74_SSL_ROOT="$TMP_ROOT/root-v74-ssl"
+    mkdir -p "$V74_SSL_ROOT/jci/scripts"
+    cp -p "$TMP_ROOT/stock-orig-ref" "$V74_SSL_ROOT/jci/scripts/stage_1.sh"
+    cp -p "$V74_ROOT/jci/version.ini" "$V74_SSL_ROOT/jci/version.ini"
+    OUT_SSL="$(PATH="$NO_SHA_BIN" GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-ssl" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$V74_SSL_ROOT")"
+    assert_contains "$OUT_SSL" "SHA256_VERIFY: PASS" "run.sh verifies SHA256SUMS via openssl dgst -sha256 when sha256sum is absent"
+    assert_contains "$OUT_SSL" "USB_BOOTSTRAP_DONE: action=install status=ok" "run.sh installs cleanly with openssl SHA-256 fallback"
+fi
+
+# Tampered payload fails closed on SHA-256 mismatch (never modifies stage_1.sh!)
+V74_TAMP_USB="$TMP_ROOT/usb-v74-tampered"
+sh "$USB_BUILDER" --out-dir "$V74_TAMP_USB" >/dev/null
+printf '# TAMPERED\n' >> "$V74_TAMP_USB/greenlight-bootstrap/greenlight-bootstrap.sh"
+V74_TAMP_ROOT="$TMP_ROOT/root-v74-tampered"
+mkdir -p "$V74_TAMP_ROOT/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$V74_TAMP_ROOT/jci/scripts/stage_1.sh"
+cp -p "$V74_ROOT/jci/version.ini" "$V74_TAMP_ROOT/jci/version.ini"
+if GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-tamp" sh "$V74_TAMP_USB/greenlight-bootstrap/run.sh" --root "$V74_TAMP_ROOT" >/dev/null 2>&1; then
+    fail "run.sh must fail closed on tampered greenlight-bootstrap.sh!"
+else
+    pass "run.sh fails closed on SHA-256 tamper"
+fi
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$V74_TAMP_ROOT/jci/scripts/stage_1.sh"; then
+    pass "Tampered USB leaves target stage_1.sh 100% untouched"
+else
+    fail "Tampered USB modified stage_1.sh!"
+fi
+
+# Plug-and-play uninstall via UNINSTALL_GREENLIGHT_BOOTSTRAP on run.sh
+: > "$V74_USB/UNINSTALL_GREENLIGHT_BOOTSTRAP"
+OUT_V74_UN="$(GL_USB_LOCK_DIR="$TMP_ROOT/run-lock-un" sh "$V74_USB/greenlight-bootstrap/run.sh" --root "$V74_ROOT")"
+assert_contains "$OUT_V74_UN" "USB_BOOTSTRAP_DONE: action=uninstall status=ok" "run.sh UNINSTALL_GREENLIGHT_BOOTSTRAP cleanly uninstalls"
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$V74_ROOT/jci/scripts/stage_1.sh"; then
+    pass "run.sh uninstall restores byte-identical stock stage_1.sh"
+else
+    fail "run.sh uninstall did not restore factory stock stage_1.sh"
+fi
+
+# Optional --zip output (reproducible extract-to-USB-root archive + path/symlink guards)
+if command -v python3 >/dev/null 2>&1; then
+    ZIP_1="$TMP_ROOT/gl-usb-1.zip"
+    ZIP_2="$TMP_ROOT/gl-usb-2.zip"
+    sh "$USB_BUILDER" --zip "$ZIP_1" >/dev/null
+    sh "$USB_BUILDER" --zip "$ZIP_2" >/dev/null
+    if cmp -s "$ZIP_1" "$ZIP_2"; then
+        pass "build-usb-bootstrapper.sh --zip produces byte-for-byte reproducible archive"
+    else
+        fail "--zip archive was not byte-for-byte reproducible!"
+    fi
+    if python3 -B - "$ZIP_1" "$V74_UP_TRIGGER" <<'PY'
+import sys, zipfile
+zf = zipfile.ZipFile(sys.argv[1], "r")
+names = set(zf.namelist())
+required = {
+    "jci-autoupdate",
+    sys.argv[2],
+    "tweaks.sh",
+    "greenlight-bootstrap/run.sh",
+    "greenlight-bootstrap/greenlight-bootstrap.sh",
+    "greenlight-bootstrap/greenlight-bootstrap-hook.sh",
+    "greenlight-bootstrap/SHA256SUMS",
+    "LICENSE-MIT-Kenatia.txt",
+    "README.txt",
+}
+missing = required - names
+assert not missing, f"missing zip members: {missing}"
+assert zf.getinfo("jci-autoupdate").file_size == 0
+assert zf.getinfo(sys.argv[2]).file_size == 0
+PY
+    then
+        pass "--zip contains jci-autoupdate, 0-byte .up trigger, run.sh, tweaks.sh & LICENSE-MIT-Kenatia.txt"
+    else
+        fail "--zip missing required v74 zero-serial members!"
+    fi
+    if sh "$USB_BUILDER" --zip /etc/evil.zip >/dev/null 2>&1 || sh "$USB_BUILDER" --zip "$SYM_DIR/out.zip" >/dev/null 2>&1; then
+        fail "build-usb-bootstrapper.sh --zip must reject /etc and symlinked ancestors"
+    else
+        pass "build-usb-bootstrapper.sh --zip rejects protected paths & symlinked ancestors"
+    fi
+fi
+
+# Real /tmp/mnt/sd[a-d]1 live .up trigger evaluation (when running inside isolated container with GL_TEST_REAL_MNT=1!)
+if [ "${GL_TEST_REAL_MNT:-0}" = "1" ]; then
+    echo "  [INFO] Running live Stock 74.00.324A jci-autoupdate .up filename evaluation under real BusyBox..."
+    rm -rf /tmp/mnt/sda1 /tmp/mnt/sdb1 /tmp/mnt/sdc1 /tmp/mnt/sdd1
+    mkdir -p /tmp/mnt/sda1
+    sh "$USB_BUILDER" --out-dir /tmp/mnt/sda1 >/dev/null
+    LIVE_ROOT="$TMP_ROOT/root-live-up"
+    mkdir -p "$LIVE_ROOT/jci/scripts"
+    cp -p "$TMP_ROOT/stock-orig-ref" "$LIVE_ROOT/jci/scripts/stage_1.sh"
+    cp -p "$V74_ROOT/jci/version.ini" "$LIVE_ROOT/jci/version.ini"
+
+    # Case 1: N=1 single USB -> literal .up filename triggers run.sh and installs cleanly!
+    UP_FILE_ON_USB="$(cd /tmp/mnt/sda1 && ls *.up)"
+    OUT_UP1="$(HOME=/root GL_USB_ROOT_DIR="$LIVE_ROOT" GL_USB_LOCK_DIR="$TMP_ROOT/live-up-lock-1" sh -c "eval \"printf '%s\\n' \\\"${UP_FILE_ON_USB%.up}\\\"\"")"
+    assert_contains "$OUT_UP1" "USB_BOOTSTRAP_DONE: action=install status=ok" "Live BusyBox .up trigger (N=1) executed run.sh & installed cleanly"
+    if sh "$CLI" verify --root "$LIVE_ROOT" >/dev/null; then
+        pass "Live BusyBox .up trigger (N=1) passed post-install verify"
+    else
+        fail "Live BusyBox .up trigger (N=1) failed verify!"
+    fi
+
+    # Case 2: N=2 two USB sticks -> strict [ $N = 1 ] MUST refuse execution!
+    mkdir -p /tmp/mnt/sdb1
+    sh "$USB_BUILDER" --out-dir /tmp/mnt/sdb1 >/dev/null
+    LIVE_ROOT_N2="$TMP_ROOT/root-live-n2"
+    mkdir -p "$LIVE_ROOT_N2/jci/scripts"
+    cp -p "$TMP_ROOT/stock-orig-ref" "$LIVE_ROOT_N2/jci/scripts/stage_1.sh"
+    cp -p "$V74_ROOT/jci/version.ini" "$LIVE_ROOT_N2/jci/version.ini"
+    HOME=/root GL_USB_ROOT_DIR="$LIVE_ROOT_N2" GL_USB_LOCK_DIR="$TMP_ROOT/live-up-lock-2" sh -c "eval \"printf '%s\\n' \\\"${UP_FILE_ON_USB%.up}\\\"\" >/dev/null 2>&1 || true"
+    if cmp -s "$TMP_ROOT/stock-orig-ref" "$LIVE_ROOT_N2/jci/scripts/stage_1.sh"; then
+        pass "Live BusyBox .up trigger (N=2 ambiguous USBs) cleanly refused execution"
+    else
+        fail "Live BusyBox .up trigger executed despite N=2!"
+    fi
+
+    # Case 3: N=1 with UNINSTALL_GREENLIGHT_BOOTSTRAP -> cleanly restores byte-identical stock!
+    rm -rf /tmp/mnt/sdb1
+    : > /tmp/mnt/sda1/UNINSTALL_GREENLIGHT_BOOTSTRAP
+    OUT_UP_UN="$(HOME=/root GL_USB_ROOT_DIR="$LIVE_ROOT" GL_USB_LOCK_DIR="$TMP_ROOT/live-up-lock-3" sh -c "eval \"printf '%s\\n' \\\"${UP_FILE_ON_USB%.up}\\\"\"")"
+    assert_contains "$OUT_UP_UN" "USB_BOOTSTRAP_DONE: action=uninstall status=ok" "Live BusyBox .up trigger (N=1 uninstall) ran cleanly"
+    if cmp -s "$TMP_ROOT/stock-orig-ref" "$LIVE_ROOT/jci/scripts/stage_1.sh"; then
+        pass "Live BusyBox .up trigger (N=1 uninstall) restored exact stock stage_1.sh"
+    else
+        fail "Live BusyBox .up trigger uninstall did not restore stock!"
+    fi
+    rm -rf /tmp/mnt/sda1 /tmp/mnt/sdb1
+fi
+
+# ---------------------------------------------------------------------------
+# 6. Guided v70/v74 serial installer (serial-install.sh)
+# ---------------------------------------------------------------------------
+echo "[6/6] Guided v70/v74 serial installer & USB stager"
+SER_USB="$TMP_ROOT/serial-usb"
+OUT_SER="$(sh "$SERIAL_TOOL" --stage-usb "$SER_USB" --print-only)"
+assert_contains "$OUT_SER" "SERIAL_USB_STAGED" "serial-install.sh stages greenlight-bootstrap onto USB"
+assert_contains "$OUT_SER" "115200 baud, 8N1" "serial-install.sh prints 3.3V UART 115200 8N1 guide"
+assert_contains "$OUT_SER" "74.00.324A" "serial-install.sh includes honest 74.00.324A credential note"
+assert_contains "$OUT_SER" 'BS_DIR=$(dirname' "P1-2: serial guide computes BS_DIR cleanly"
+if [ -f "$SER_USB/greenlight-bootstrap/SHA256SUMS" ] \
+    && [ -x "$SER_USB/greenlight-bootstrap/greenlight-bootstrap.sh" ] \
+    && [ -x "$SER_USB/greenlight-bootstrap/greenlight-bootstrap-hook.sh" ]; then
+    pass "serial-install.sh stages executable scripts + SHA256SUMS"
+else
+    fail "serial-install.sh missing staged files"
+fi
+
+# P1-2: Empirically execute the printed Step 1 + Step 2 lookup against a mock /mnt/sda1 tree!
+SER_MOCK_MNT="$TMP_ROOT/ser-mnt"
+mkdir -p "$SER_MOCK_MNT/sda1"
+cp -R "$SER_USB/greenlight-bootstrap" "$SER_MOCK_MNT/sda1/"
+RESOLVED_BS_DIR=$(dirname "$(ls "$SER_MOCK_MNT"/sd*/greenlight-bootstrap/greenlight-bootstrap.sh 2>/dev/null | head -n 1)")
+if [ -f "$RESOLVED_BS_DIR/SHA256SUMS" ] && [ -f "$RESOLVED_BS_DIR/greenlight-bootstrap.sh" ]; then
+    pass "P1-2: printed Step 1 BS_DIR resolves directly to SHA256SUMS & scripts (no double path)"
+else
+    fail "P1-2: resolved BS_DIR ($RESOLVED_BS_DIR) missing SHA256SUMS"
+fi
+
+if sh "$SERIAL_TOOL" --stage-usb /etc --print-only >/dev/null 2>&1; then
+    fail "serial-install.sh must refuse /etc"
+else
+    pass "serial-install.sh refuses protected /etc directory"
+fi
+if sh "$SERIAL_TOOL" --stage-usb "$SYM_DIR/" --print-only >/dev/null 2>&1; then
+    fail "P1-3: serial-install.sh must reject trailing-slash symlinked --stage-usb"
+else
+    pass "P1-3: serial-install.sh rejects trailing-slash symlinked --stage-usb"
+fi
+
+# ---------------------------------------------------------------------------
+# 7. Real-silicon 74.00.324A polish catches (rootfs filter & ro-USB log flush)
+# ---------------------------------------------------------------------------
+echo "[7/7] Real-silicon 74.00.324A polish (rootfs status filter & ro-USB buffered log)"
+
+# Catch 2: /proc/mounts has `rootfs / rootfs rw 0 0` before `/dev/ffx01p1 / relfs ro,noatime 0 0`
+MOCK_PROC_MOUNTS="$TMP_ROOT/stock-74-proc-mounts"
+cat > "$MOCK_PROC_MOUNTS" << 'EOF'
+rootfs / rootfs rw 0 0
+/dev/ffx01p1 / relfs ro,noatime 0 0
+proc /proc proc rw,relatime 0 0
+/dev/sdb1 /tmp/mnt/sdb1 vfat ro,noatime,fmask=0022,dmask=0022 0 0
+EOF
+STATUS_REAL_MOUNTS="$(GL_BOOTSTRAP_TEST_PROC_MOUNTS="$MOCK_PROC_MOUNTS" sh "$CLI" status --root "$V74_ROOT")"
+assert_contains "$STATUS_REAL_MOUNTS" "root_mount_opts:          ro,noatime" "Catch 2: status ignores rootfs and reports /dev/ffx01p1 ro,noatime"
+STATUS_MOCK_DEFAULT="$(sh "$CLI" status --root "$V74_ROOT")"
+assert_contains "$STATUS_MOCK_DEFAULT" "root_mount_opts:          mock-root" "Catch 2: status still reports mock-root when test fixture unset"
+
+# Catch 1: buffered RAM log flush, ro-USB remount logic, symlink guard, RO-dir resilience & zero-write stamp skip
+POLISH_USB="$TMP_ROOT/polish-usb"
+POLISH_ROOT="$TMP_ROOT/polish-root"
+mkdir -p "$POLISH_ROOT/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$POLISH_ROOT/jci/scripts/stage_1.sh"
+cp -p "$V74_ROOT/jci/version.ini" "$POLISH_ROOT/jci/version.ini"
+sh "$USB_BUILDER" --out-dir "$POLISH_USB" >/dev/null
+
+RUN_SCRIPT="$POLISH_USB/greenlight-bootstrap/run.sh"
+if grep -Fq 'mount -o remount,rw "$USB_DIR"' "$RUN_SCRIPT" \
+    && grep -Fq 'mount -o remount,ro "$USB_DIR"' "$RUN_SCRIPT" \
+    && grep -Fq '/tmp/mnt/sd[a-d]1)' "$RUN_SCRIPT"; then
+    pass "Catch 1: run.sh buffers RAM log & scopes ro->rw->sync->ro log flush strictly to /tmp/mnt/sd[a-d]1"
+else
+    fail "Catch 1: run.sh missing scoped ro->rw->sync->ro USB log flush!"
+fi
+
+# Test exact awk ro-detection parser on Stock 74.00.324A /proc/mounts
+USB_RO_OPTS="$(awk -v mp="/tmp/mnt/sdb1" '$2 == mp { opts = $4 } END { print opts }' "$MOCK_PROC_MOUNTS")"
+case ",$USB_RO_OPTS," in
+    *,ro,*) pass "Catch 1: /proc/mounts parser detects ro-automounted /tmp/mnt/sdb1" ;;
+    *) fail "Catch 1: failed to detect ro on /tmp/mnt/sdb1 ($USB_RO_OPTS)" ;;
+esac
+
+# Writable USB: install flushes full RAM log cleanly & cleans lock dir
+POLISH_LOCK="$TMP_ROOT/polish-lock"
+POLISH_STAMP="$TMP_ROOT/polish-install.done"
+rm -f "$POLISH_STAMP"
+GL_USB_LOCK_DIR="$POLISH_LOCK" GL_USB_RUN_STAMP="$POLISH_STAMP" sh "$RUN_SCRIPT" --root "$POLISH_ROOT" >/dev/null
+if [ -f "$POLISH_USB/greenlight-bootstrap-install.log" ] \
+    && grep -Fq "SHA256_VERIFY: PASS" "$POLISH_USB/greenlight-bootstrap-install.log" \
+    && grep -Fq "USB_BOOTSTRAP_DONE: action=install status=ok" "$POLISH_USB/greenlight-bootstrap-install.log" \
+    && [ ! -d "$POLISH_LOCK" ]; then
+    pass "Catch 1: buffered RAM log flushed complete install log & cleaned lock dir"
+else
+    fail "Catch 1: buffered install log incomplete or lock dir leaked!"
+fi
+
+# Double-trigger suppression: stamp present -> ZERO writes to greenlight-bootstrap-install.log!
+SZ_BEFORE="$(wc -c < "$POLISH_USB/greenlight-bootstrap-install.log" | tr -d ' \t\r\n')"
+GL_USB_LOCK_DIR="$POLISH_LOCK" GL_USB_RUN_STAMP="$POLISH_STAMP" sh "$RUN_SCRIPT" --root "$POLISH_ROOT" >/dev/null
+SZ_AFTER="$(wc -c < "$POLISH_USB/greenlight-bootstrap-install.log" | tr -d ' \t\r\n')"
+if [ "$SZ_BEFORE" = "$SZ_AFTER" ] && [ ! -d "$POLISH_LOCK" ]; then
+    pass "Catch 1: suppressed double-trigger leaves USB log completely untouched ($SZ_BEFORE bytes)"
+else
+    fail "Catch 1: suppressed double-trigger mutated USB log ($SZ_BEFORE -> $SZ_AFTER)!"
+fi
+
+# Symlinked greenlight-bootstrap-install.log MUST NOT be followed!
+POLISH_VICTIM="$TMP_ROOT/polish-victim.txt"
+printf 'UNTOUCHED\n' > "$POLISH_VICTIM"
+rm -f "$POLISH_USB/greenlight-bootstrap-install.log" "$POLISH_STAMP"
+ln -s "$POLISH_VICTIM" "$POLISH_USB/greenlight-bootstrap-install.log"
+GL_USB_LOCK_DIR="$POLISH_LOCK" GL_USB_RUN_STAMP="$POLISH_STAMP" sh "$RUN_SCRIPT" --root "$POLISH_ROOT" >/dev/null
+if [ "$(cat "$POLISH_VICTIM")" = "UNTOUCHED" ]; then
+    pass "Catch 1: flush_usb_log refuses pre-existing symlink at greenlight-bootstrap-install.log"
+else
+    fail "Catch 1: flush_usb_log wrote through symlink!"
+fi
+rm -f "$POLISH_USB/greenlight-bootstrap-install.log"
+
+# Read-only USB dir (chmod 555 when non-root / simulated write failure): install still succeeds rc=0!
+POLISH_RO_ROOT="$TMP_ROOT/polish-ro-root"
+mkdir -p "$POLISH_RO_ROOT/jci/scripts"
+cp -p "$TMP_ROOT/stock-orig-ref" "$POLISH_RO_ROOT/jci/scripts/stage_1.sh"
+cp -p "$V74_ROOT/jci/version.ini" "$POLISH_RO_ROOT/jci/version.ini"
+rm -f "$POLISH_STAMP"
+chmod 555 "$POLISH_USB"
+if GL_USB_LOCK_DIR="$POLISH_LOCK" GL_USB_RUN_STAMP="$POLISH_STAMP" sh "$RUN_SCRIPT" --root "$POLISH_RO_ROOT" >/dev/null; then
+    pass "Catch 1: run.sh still completes rc=0 when USB dir is read-only"
+else
+    fail "Catch 1: run.sh failed when USB dir was read-only!"
+fi
+chmod 755 "$POLISH_USB"
+
+# Abort path MUST preserve non-zero rc AND still flush diagnostic ABORT line to USB log!
+rm -f "$POLISH_USB/greenlight-bootstrap-install.log" "$POLISH_STAMP"
+POLISH_BAD_ROOT="$TMP_ROOT/polish-bad-root"
+mkdir -p "$POLISH_BAD_ROOT"
+if GL_USB_LOCK_DIR="$POLISH_LOCK" GL_USB_RUN_STAMP="$POLISH_STAMP" sh "$RUN_SCRIPT" --root "$POLISH_BAD_ROOT" >/dev/null 2>&1; then
+    fail "Catch 1: run.sh must return non-zero on non-CMU rootfs!"
+else
+    if grep -Fq "ABORT: Not a Mazda Connect CMU rootfs" "$POLISH_USB/greenlight-bootstrap-install.log"; then
+        pass "Catch 1: abort path preserves non-zero rc and flushes ABORT diagnostic to USB log"
+    else
+        fail "Catch 1: abort path failed to flush diagnostic to USB log!"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 8. Drive #2 1-Plug Bootstrap UX: jci-dialog + Boot-Loop-Proof Gated Reboot
+# ---------------------------------------------------------------------------
+echo "[8/8] Drive #2 1-plug UX (jci-dialog, fresh-install gated reboot, ALREADY_INSTALLED zero-loop & --no-reboot)"
+
+# 8a. Static verification: zero broken com.jci.aapa.Notify, real /jci/tools/jci-dialog + live lockdown
+if ! grep -Fq 'com.jci.aapa' "$RUN_SCRIPT" && ! grep -Fq 'com.jci.aapa' "$POLISH_USB/tweaks.sh"; then
+    pass "Drive #2: removed broken com.jci.aapa.Notify from both run.sh and tweaks.sh"
+else
+    fail "Drive #2: stale com.jci.aapa.Notify still present!"
+fi
+if grep -Fq 'JCI_DIALOG_BIN="/jci/tools/jci-dialog"' "$RUN_SCRIPT" \
+    && grep -Fq 'killall jci-dialog' "$RUN_SCRIPT" \
+    && grep -Fq 'XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"' "$RUN_SCRIPT" \
+    && grep -Fq '/jci/tools/jci-dialog' "$POLISH_USB/tweaks.sh"; then
+    pass "Drive #2: run.sh and tweaks.sh use Stock /jci/tools/jci-dialog with XDG_RUNTIME_DIR=/tmp & killall"
+else
+    fail "Drive #2: missing /jci/tools/jci-dialog integration!"
+fi
+
+# Build mock jci-dialog & mock reboot (asserting USB log + stamp were flushed BEFORE reboot!)
+D2_USB="$TMP_ROOT/drive2-livecd-usb"
+sh "$USB_BUILDER" --out-dir "$D2_USB" >/dev/null
+printf 'schema = 1\n' > "$D2_USB/cmu-boot.toml"
+printf '#!/bin/sh\nexit 0\n' > "$D2_USB/greenlight-boot"
+chmod 644 "$D2_USB/cmu-boot.toml" "$D2_USB/greenlight-boot"
+D2_RUN="$D2_USB/greenlight-bootstrap/run.sh"
+
+D2_DIALOG_LOG="$TMP_ROOT/d2-dialog.log"
+D2_REBOOT_LOG="$TMP_ROOT/d2-reboot.log"
+D2_MOCK_DIALOG="$TMP_ROOT/mock-jci-dialog"
+D2_MOCK_REBOOT="$TMP_ROOT/mock-reboot"
+
+cat > "$D2_MOCK_DIALOG" << EOF
+#!/bin/sh
+printf 'DIALOG: %s\n' "\$*" >> "$D2_DIALOG_LOG"
+exit 0
+EOF
+cat > "$D2_MOCK_REBOOT" << EOF
+#!/bin/sh
+log_has_done=0
+if [ -f "$D2_USB/greenlight-bootstrap-install.log" ] && grep -Fq "USB_BOOTSTRAP_DONE: action=install status=ok" "$D2_USB/greenlight-bootstrap-install.log"; then
+    log_has_done=1
+fi
+printf 'REBOOT: log_flushed=%s\n' "\$log_has_done" >> "$D2_REBOOT_LOG"
+exit 0
+EOF
+chmod 755 "$D2_MOCK_DIALOG" "$D2_MOCK_REBOOT"
+
+mk_d2_root() {
+    rdir="$1"
+    rm -rf "$rdir"
+    mkdir -p "$rdir/jci/scripts" "$rdir/tmp"
+    cp -p "$TMP_ROOT/stock-orig-ref" "$rdir/jci/scripts/stage_1.sh"
+    cp -p "$V74_ROOT/jci/version.ini" "$rdir/jci/version.ini"
+}
+
+# 8b. Fresh install + Live-CD -> jci-dialog + log flushed BEFORE single auto-reboot!
+D2_ROOT_1="$TMP_ROOT/d2-root-fresh"
+mk_d2_root "$D2_ROOT_1"
+: > "$D2_DIALOG_LOG"
+: > "$D2_REBOOT_LOG"
+rm -f "$D2_USB/greenlight-bootstrap-install.log" "$TMP_ROOT/d2-stamp-1"
+OUT_D2_FRESH="$(
+    GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-1" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-1" \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$D2_ROOT_1"
+)"
+assert_contains "$OUT_D2_FRESH" "AUTO_REBOOT: fresh_install=1 live_cd=1" "Drive #2: fresh Live-CD install triggers gated auto-reboot"
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Drive #2: fresh Live-CD install calls reboot exactly once"
+assert_contains "$(cat "$D2_REBOOT_LOG")" "REBOOT: log_flushed=1" "Drive #2: USB install log flushed & synced BEFORE reboot"
+assert_contains "$(cat "$D2_DIALOG_LOG")" "--info --title=Greenlight OS --text=Greenlight OS installed! Rebooting into Greenlight OS... --no-cancel" "Drive #2: fresh Live-CD install displays jci-dialog reboot notice"
+assert_eq "$(grep -Fc 'USB_BOOTSTRAP_DONE: action=install status=ok' "$D2_USB/greenlight-bootstrap-install.log")" "1" "Drive #2: flush-before-reboot does not double-write USB log on exit"
+
+# 8c. ALREADY_INSTALLED + Live-CD + NO boot-state -> ZERO reboot + visible ready jci-dialog!
+: > "$D2_DIALOG_LOG"
+: > "$D2_REBOOT_LOG"
+rm -f "$TMP_ROOT/d2-stamp-2"
+OUT_D2_HOTPLUG="$(
+    GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-2" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-2" \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$D2_ROOT_1"
+)"
+assert_contains "$OUT_D2_HOTPLUG" "ALREADY_INSTALLED" "Drive #2: second run on installed root reports ALREADY_INSTALLED"
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Drive #2: ALREADY_INSTALLED NEVER auto-reboots (boot-loop-proof)"
+assert_contains "$(cat "$D2_DIALOG_LOG")" "Greenlight is ready. Hold Back+Nav+Mute for 10s, or restart after 60s off, to boot Greenlight OS." "Drive #2: ALREADY_INSTALLED hot-plug (no boot-state) shows ready jci-dialog"
+
+# 8d. ALREADY_INSTALLED + Live-CD + /tmp/.greenlight-boot-state PRESENT -> silent (0 reboot, 0 dialog)!
+: > "$D2_DIALOG_LOG"
+: > "$D2_REBOOT_LOG"
+rm -f "$TMP_ROOT/d2-stamp-3"
+printf 'ran\n' > "$D2_ROOT_1/tmp/.greenlight-boot-state"
+OUT_D2_SILENT="$(
+    GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-3" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-3" \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$D2_ROOT_1"
+)"
+assert_contains "$OUT_D2_SILENT" "NOTIFY_SKIPPED: already_installed and boot_state_present" "Drive #2: ALREADY_INSTALLED with boot-state logs silent skip"
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Drive #2: ALREADY_INSTALLED with boot-state never reboots"
+assert_eq "$(wc -l < "$D2_DIALOG_LOG" | tr -d ' \t\r\n')" "0" "Drive #2: ALREADY_INSTALLED with boot-state stays silent (zero nag)"
+
+# 8e. Fresh install + Live-CD + --no-reboot CLI flag -> 0 reboot!
+D2_ROOT_NORB1="$TMP_ROOT/d2-root-noreboot-cli"
+mk_d2_root "$D2_ROOT_NORB1"
+: > "$D2_DIALOG_LOG"
+: > "$D2_REBOOT_LOG"
+OUT_D2_NORB1="$(
+    GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-nr1" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-nr1" \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$D2_ROOT_NORB1" --no-reboot
+)"
+assert_contains "$OUT_D2_NORB1" "AUTO_REBOOT_SKIPPED: no_reboot_flag" "Drive #2: --no-reboot suppresses fresh-install auto-reboot"
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Drive #2: --no-reboot calls reboot 0 times"
+
+# 8f. Fresh install + Live-CD + GL_USB_NO_REBOOT=1 env var -> 0 reboot!
+D2_ROOT_NORB2="$TMP_ROOT/d2-root-noreboot-env"
+mk_d2_root "$D2_ROOT_NORB2"
+: > "$D2_REBOOT_LOG"
+OUT_D2_NORB2="$(
+    GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-nr2" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-nr2" \
+    GL_USB_NO_REBOOT=1 \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$D2_ROOT_NORB2"
+)"
+assert_contains "$OUT_D2_NORB2" "AUTO_REBOOT_SKIPPED: no_reboot_flag" "Drive #2: GL_USB_NO_REBOOT=1 suppresses fresh-install auto-reboot"
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Drive #2: GL_USB_NO_REBOOT=1 calls reboot 0 times"
+
+# 8g. Fresh install + Live-CD + /tmp/.greenlight-boot-state ALREADY present -> 0 reboot!
+D2_ROOT_BS="$TMP_ROOT/d2-root-bootstate"
+mk_d2_root "$D2_ROOT_BS"
+printf 'ran\n' > "$D2_ROOT_BS/tmp/.greenlight-boot-state"
+: > "$D2_REBOOT_LOG"
+OUT_D2_BS="$(
+    GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-bs" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-bs" \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$D2_ROOT_BS"
+)"
+assert_contains "$OUT_D2_BS" "AUTO_REBOOT_SKIPPED: boot_state_present" "Drive #2: existing .greenlight-boot-state blocks auto-reboot even on fresh install"
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Drive #2: boot-state guard calls reboot 0 times"
+
+# 8h. GREENLIGHT_BOOTSTRAP_UPGRADED & GREENLIGHT_BOOTSTRAP_REPAIRED + Live-CD -> gated auto-reboot!
+D2_ROOT_UP="$TMP_ROOT/d2-root-upgrade"
+mk_d2_root "$D2_ROOT_UP"
+cat > "$D2_ROOT_UP/jci/scripts/stage_1.sh" << 'EOF'
+#!/bin/sh
+# BEGIN GREENLIGHT BOOTSTRAP
+if [ -x /jci/scripts/greenlight-bootstrap-hook.sh ]; then /jci/scripts/greenlight-bootstrap-hook.sh || true; fi
+# END GREENLIGHT BOOTSTRAP
+echo "STOCK_STAGE_1_BODY"
+exit 0
+EOF
+cp -p "$HOOK" "$D2_ROOT_UP/jci/scripts/greenlight-bootstrap-hook.sh"
+chmod 755 "$D2_ROOT_UP/jci/scripts/stage_1.sh" "$D2_ROOT_UP/jci/scripts/greenlight-bootstrap-hook.sh"
+: > "$D2_REBOOT_LOG"
+OUT_D2_UP="$(
+    GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-up" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-up" \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$D2_ROOT_UP"
+)"
+assert_contains "$OUT_D2_UP" "GREENLIGHT_BOOTSTRAP_UPGRADED" "Drive #2: sync->async upgrade detected"
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Drive #2: UPGRADED + Live-CD triggers single auto-reboot"
+
+# Remove hook script on upgraded root -> REPAIRED triggers auto-reboot!
+rm -f "$D2_ROOT_UP/jci/scripts/greenlight-bootstrap-hook.sh"
+: > "$D2_REBOOT_LOG"
+OUT_D2_REP="$(
+    GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-rep" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-rep" \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$D2_ROOT_UP"
+)"
+assert_contains "$OUT_D2_REP" "GREENLIGHT_BOOTSTRAP_REPAIRED" "Drive #2: missing hook triggers self-heal repair"
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Drive #2: REPAIRED + Live-CD triggers single auto-reboot"
+
+# 8i. OPEN_CONNECT_COEXIST_DEFER + Live-CD -> NEVER auto-reboots!
+D2_ROOT_OC="$TMP_ROOT/d2-root-oc"
+mk_d2_root "$D2_ROOT_OC"
+mkdir -p "$D2_ROOT_OC/usr/bin"
+printf '\177ELF\001\001\001\000greenlight-boot\000' > "$D2_ROOT_OC/usr/bin/open-connect-boot-select"
+chmod 755 "$D2_ROOT_OC/usr/bin/open-connect-boot-select"
+: > "$D2_REBOOT_LOG"
+OUT_D2_OC="$(
+    GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-oc" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-oc" \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$D2_ROOT_OC"
+)"
+assert_contains "$OUT_D2_OC" "OPEN_CONNECT_COEXIST_DEFER" "Drive #2: Open Connect defer detected on Live-CD USB"
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Drive #2: OPEN_CONNECT_COEXIST_DEFER NEVER auto-reboots"
+
+# 8j. Bootstrap-only USB (no Live-CD) & symlinked Live-CD payloads -> NEVER auto-reboots!
+D2_USB_NO_LIVE="$TMP_ROOT/drive2-bs-only-usb"
+sh "$USB_BUILDER" --out-dir "$D2_USB_NO_LIVE" >/dev/null
+D2_ROOT_BSO="$TMP_ROOT/d2-root-bso"
+mk_d2_root "$D2_ROOT_BSO"
+: > "$D2_DIALOG_LOG"
+: > "$D2_REBOOT_LOG"
+GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-bso" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-bso" \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_USB_NO_LIVE/greenlight-bootstrap/run.sh" --root "$D2_ROOT_BSO" >/dev/null
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Drive #2: bootstrap-only USB (no Live-CD) does not auto-reboot"
+assert_contains "$(cat "$D2_DIALOG_LOG")" "Greenlight bootstrap installed! Unplug USB, insert Greenlight SD card" "Drive #2: bootstrap-only USB shows SD-insert jci-dialog"
+
+# Symlinked greenlight-boot on USB must NOT count as valid Live-CD!
+printf 'schema = 1\n' > "$D2_USB_NO_LIVE/cmu-boot.toml"
+ln -s /bin/sh "$D2_USB_NO_LIVE/greenlight-boot"
+D2_ROOT_SYM="$TMP_ROOT/d2-root-sym"
+mk_d2_root "$D2_ROOT_SYM"
+: > "$D2_REBOOT_LOG"
+GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-sym" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-sym" \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_USB_NO_LIVE/greenlight-bootstrap/run.sh" --root "$D2_ROOT_SYM" >/dev/null
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Drive #2: symlinked Live-CD payloads rejected (no auto-reboot)"
+
+# 8k. Uninstall on Live-CD USB -> 0 reboot + uninstall jci-dialog!
+: > "$D2_USB/UNINSTALL_GREENLIGHT_BOOTSTRAP"
+: > "$D2_DIALOG_LOG"
+: > "$D2_REBOOT_LOG"
+GL_USB_LOCK_DIR="$TMP_ROOT/d2-lock-un" \
+    GL_USB_RUN_STAMP="$TMP_ROOT/d2-stamp-un" \
+    GL_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    GL_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$D2_ROOT_1" >/dev/null
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Drive #2: uninstall on Live-CD USB never auto-reboots"
+assert_contains "$(cat "$D2_DIALOG_LOG")" "Greenlight bootstrap uninstalled. Stock Mazda Connect restored." "Drive #2: uninstall displays jci-dialog notice"
+
+echo ""
+echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
+[ "$FAIL_COUNT" -eq 0 ]

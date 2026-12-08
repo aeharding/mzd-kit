@@ -1,0 +1,19 @@
+[package]
+name = "mzd-carrier"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+rust-version = "1.88"
+description = "Zero-brick Stock Linux 3.0.35 carrier chainloader (greenlight-boot v1), GLK2 stager, kexec-stock, bt-addr & RAM vault for Mazda Connect Gen-1"
+
+[lib]
+name = "greenlight_boot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "greenlight-boot"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true

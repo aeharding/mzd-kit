@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Strict fail-closed parser for `cmu-boot.toml` (schema = 1) USB Live-CD manifests.
+//!
+//! 100% compatible with plain 1-partition FAT32 Live-CD USB sticks (including Greenlight OS
+//! and third-party Mazda Connect Gen-1 OS images). Rejects unknown/duplicate keys, path
+//! traversal (`..`), absolute paths, control characters, and missing SHA-256 digests.
+
+#![forbid(unsafe_code)]
+
+use crate::sha256::Digest;
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+
+/// Supported `cmu-boot.toml` schema version.
+pub const SUPPORTED_SCHEMA: u32 = 1;
+
+/// Maximum permitted `cmu-boot.toml` size (`64 KiB`).
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// Parsed safety policy from `[safety]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestSafety {
+    pub max_unsettled_boots: u32,
+    pub defer_on_reverse: bool,
+    pub escape_hatch: String,
+}
+
+impl Default for ManifestSafety {
+    fn default() -> Self {
+        Self {
+            max_unsettled_boots: 2,
+            defer_on_reverse: true,
+            escape_hatch: "hold-back".to_string(),
+        }
+    }
+}
+
+/// Parsed and validated `cmu-boot.toml` manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveUsbManifest {
+    pub schema: u32,
+    pub name: String,
+    pub board: String,
+    pub kernel: PathBuf,
+    pub dtb: PathBuf,
+    pub initramfs: Option<PathBuf>,
+    pub cmdline: Option<String>,
+    pub kernel_sha256: Digest,
+    pub dtb_sha256: Digest,
+    pub initramfs_sha256: Option<Digest>,
+    pub safety: ManifestSafety,
+}
+
+/// Manifest parsing or validation error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestError(pub String);
+
+impl fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ManifestError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Root,
+    Sha256,
+    Safety,
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_quoted_string(val: &str, line_no: usize, key: &str) -> Result<String, ManifestError> {
+    let t = val.trim();
+    if t.len() < 2 || !t.starts_with('"') || !t.ends_with('"') {
+        return Err(ManifestError(format!(
+            "line {line_no}: expected quoted string for `{key}`"
+        )));
+    }
+    let inner = &t[1..t.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    return Err(ManifestError(format!(
+                        "line {line_no}: unsupported escape '\\{other}' in `{key}`"
+                    )));
+                }
+                None => {
+                    return Err(ManifestError(format!(
+                        "line {line_no}: trailing backslash in `{key}`"
+                    )));
+                }
+            }
+        } else if (c as u32) < 0x20 || c as u32 == 0x7f {
+            return Err(ManifestError(format!(
+                "line {line_no}: control character forbidden in `{key}`"
+            )));
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_bool(val: &str, line_no: usize, key: &str) -> Result<bool, ManifestError> {
+    match val.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(ManifestError(format!(
+            "line {line_no}: invalid boolean '{other}' for `{key}`"
+        ))),
+    }
+}
+
+fn validate_relative_artifact_path(
+    raw: &str,
+    line_no: usize,
+    key: &str,
+) -> Result<PathBuf, ManifestError> {
+    if raw.is_empty() || raw.len() > 256 {
+        return Err(ManifestError(format!(
+            "line {line_no}: invalid path length for `{key}`"
+        )));
+    }
+    if raw.starts_with('/') || raw.contains('\\') || raw.contains('\0') {
+        return Err(ManifestError(format!(
+            "line {line_no}: `{key}` must be a clean relative POSIX path"
+        )));
+    }
+    let path = Path::new(raw);
+    let mut comp_count = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    ManifestError(format!("line {line_no}: non-UTF-8 segment in `{key}`"))
+                })?;
+                if s.is_empty() || s == "." || s == ".." {
+                    return Err(ManifestError(format!(
+                        "line {line_no}: traversal segment forbidden in `{key}`"
+                    )));
+                }
+                comp_count += 1;
+            }
+            _ => {
+                return Err(ManifestError(format!(
+                    "line {line_no}: path traversal or root component forbidden in `{key}`"
+                )));
+            }
+        }
+    }
+    if comp_count == 0 {
+        return Err(ManifestError(format!("line {line_no}: empty path `{key}`")));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Parse and strictly validate a `cmu-boot.toml` document.
+pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
+    if text.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(ManifestError(format!(
+            "manifest exceeds maximum {MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
+
+    let mut section = Section::Root;
+    let mut seen_keys: HashSet<(u8, String)> = HashSet::new();
+
+    let mut schema: Option<u32> = None;
+    let mut name: Option<String> = None;
+    let mut board: Option<String> = None;
+    let mut kernel: Option<PathBuf> = None;
+    let mut dtb: Option<PathBuf> = None;
+    let mut initramfs: Option<PathBuf> = None;
+    let mut cmdline: Option<String> = None;
+    let mut kernel_sha256: Option<Digest> = None;
+    let mut dtb_sha256: Option<Digest> = None;
+    let mut initramfs_sha256: Option<Digest> = None;
+    let mut safety = ManifestSafety::default();
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec_name = line[1..line.len() - 1].trim();
+            section = match sec_name {
+                "sha256" => Section::Sha256,
+                "safety" => Section::Safety,
+                other => {
+                    return Err(ManifestError(format!(
+                        "line {line_no}: unknown section [{other}]"
+                    )));
+                }
+            };
+            continue;
+        }
+
+        let (key_raw, val_raw) = line.split_once('=').ok_or_else(|| {
+            ManifestError(format!("line {line_no}: expected `key = value` assignment"))
+        })?;
+        let key = key_raw.trim();
+        let val = val_raw.trim();
+        let sec_id = match section {
+            Section::Root => 0u8,
+            Section::Sha256 => 1u8,
+            Section::Safety => 2u8,
+        };
+        if !seen_keys.insert((sec_id, key.to_string())) {
+            return Err(ManifestError(format!(
+                "line {line_no}: duplicate key `{key}`"
+            )));
+        }
+
+        match (section, key) {
+            (Section::Root, "schema") => {
+                let n = val.parse::<u32>().map_err(|_| {
+                    ManifestError(format!("line {line_no}: invalid integer for schema"))
+                })?;
+                if n != SUPPORTED_SCHEMA {
+                    return Err(ManifestError(format!(
+                        "line {line_no}: unsupported schema {n} (expected {SUPPORTED_SCHEMA})"
+                    )));
+                }
+                schema = Some(n);
+            }
+            (Section::Root, "name") => name = Some(parse_quoted_string(val, line_no, key)?),
+            (Section::Root, "board") => board = Some(parse_quoted_string(val, line_no, key)?),
+            (Section::Root, "kexec_mode") => {
+                // Validated for compatibility with Stock carrier manifests (`staged` or `direct`).
+                let mode = parse_quoted_string(val, line_no, key)?;
+                if mode != "staged" && mode != "direct" {
+                    return Err(ManifestError(format!(
+                        "line {line_no}: unsupported kexec_mode '{mode}'"
+                    )));
+                }
+            }
+            (Section::Root, "kexec_module") => {
+                // Unused during Linux 7 native `SYS_kexec_load`, still path-validated.
+                let s = parse_quoted_string(val, line_no, key)?;
+                let _ = validate_relative_artifact_path(&s, line_no, key)?;
+            }
+            (Section::Root, "kernel") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                kernel = Some(validate_relative_artifact_path(&s, line_no, key)?);
+            }
+            (Section::Root, "dtb") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                dtb = Some(validate_relative_artifact_path(&s, line_no, key)?);
+            }
+            (Section::Root, "initramfs") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                initramfs = Some(validate_relative_artifact_path(&s, line_no, key)?);
+            }
+            (Section::Root, "cmdline") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                if s.len() > 512 {
+                    return Err(ManifestError(format!(
+                        "line {line_no}: cmdline exceeds 512 bytes"
+                    )));
+                }
+                cmdline = Some(s);
+            }
+            (Section::Sha256, "kexec_module") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                Digest::from_hex(&s)
+                    .map_err(|e| ManifestError(format!("line {line_no}: sha256.{key}: {e}")))?;
+            }
+            (Section::Sha256, "kernel") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                kernel_sha256 =
+                    Some(Digest::from_hex(&s).map_err(|e| {
+                        ManifestError(format!("line {line_no}: sha256.{key}: {e}"))
+                    })?);
+            }
+            (Section::Sha256, "dtb") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                dtb_sha256 =
+                    Some(Digest::from_hex(&s).map_err(|e| {
+                        ManifestError(format!("line {line_no}: sha256.{key}: {e}"))
+                    })?);
+            }
+            (Section::Sha256, "initramfs") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                initramfs_sha256 =
+                    Some(Digest::from_hex(&s).map_err(|e| {
+                        ManifestError(format!("line {line_no}: sha256.{key}: {e}"))
+                    })?);
+            }
+            (Section::Safety, "max_unsettled_boots") => {
+                let n = val.parse::<u32>().map_err(|_| {
+                    ManifestError(format!(
+                        "line {line_no}: invalid integer for max_unsettled_boots"
+                    ))
+                })?;
+                if n == 0 || n > 10 {
+                    return Err(ManifestError(format!(
+                        "line {line_no}: max_unsettled_boots {n} outside [1, 10]"
+                    )));
+                }
+                safety.max_unsettled_boots = n;
+            }
+            (Section::Safety, "defer_on_reverse") => {
+                safety.defer_on_reverse = parse_bool(val, line_no, key)?;
+            }
+            (Section::Safety, "escape_hatch") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                if s != "hold-back" && s != "none" {
+                    return Err(ManifestError(format!(
+                        "line {line_no}: unsupported escape_hatch '{s}'"
+                    )));
+                }
+                safety.escape_hatch = s;
+            }
+            (_, other) => {
+                return Err(ManifestError(format!(
+                    "line {line_no}: unknown key `{other}`"
+                )));
+            }
+        }
+    }
+
+    let schema =
+        schema.ok_or_else(|| ManifestError("missing required `schema = 1`".to_string()))?;
+    let name = name.ok_or_else(|| ManifestError("missing required `name`".to_string()))?;
+    let board = board.ok_or_else(|| ManifestError("missing required `board`".to_string()))?;
+    let kernel = kernel.ok_or_else(|| ManifestError("missing required `kernel`".to_string()))?;
+    let dtb = dtb.ok_or_else(|| ManifestError("missing required `dtb`".to_string()))?;
+    let kernel_sha256 = kernel_sha256
+        .ok_or_else(|| ManifestError("missing required `[sha256].kernel`".to_string()))?;
+    let dtb_sha256 =
+        dtb_sha256.ok_or_else(|| ManifestError("missing required `[sha256].dtb`".to_string()))?;
+
+    if initramfs.is_some() != initramfs_sha256.is_some() {
+        return Err(ManifestError(
+            "`initramfs` and `[sha256].initramfs` must either both be set or both omitted"
+                .to_string(),
+        ));
+    }
+
+    Ok(LiveUsbManifest {
+        schema,
+        name,
+        board,
+        kernel,
+        dtb,
+        initramfs,
+        cmdline,
+        kernel_sha256,
+        dtb_sha256,
+        initramfs_sha256,
+        safety,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID_DRIVE10_TOML: &str = r#"
+schema = 1
+name = "Greenlight OS 2.0.0"
+board = "mazda-gen1-imx6q"
+kexec_mode = "staged"
+
+kexec_module = "boot/oc_kexec_jump-hw11.ko"
+kernel = "boot/zImage-7.3.7-greenlight-hw11"
+dtb = "boot/imx6q-mazda-cmu.dtb"
+
+[sha256]
+kexec_module = "1abb7d6890cfb5256a696251937d4bcd2101c4c5f4cd6d1faaa4c4556b2d5d09"
+kernel = "1306a070708e79042672ea4bf7cae30bc03d9edf9390582bedadf57f8ded33d8"
+dtb = "fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a"
+
+[safety]
+max_unsettled_boots = 2
+defer_on_reverse = true
+escape_hatch = "hold-back"
+"#;
+
+    #[test]
+    fn parses_real_drive10_live_usb_manifest() {
+        let m = parse_manifest(VALID_DRIVE10_TOML).expect("valid manifest");
+        assert_eq!(m.schema, 1);
+        assert_eq!(m.kernel, PathBuf::from("boot/zImage-7.3.7-greenlight-hw11"));
+        assert_eq!(m.dtb, PathBuf::from("boot/imx6q-mazda-cmu.dtb"));
+        assert!(m.initramfs.is_none());
+        assert!(m.safety.defer_on_reverse);
+    }
+
+    #[test]
+    fn rejects_traversal_absolute_and_unknown_keys() {
+        assert!(parse_manifest(&VALID_DRIVE10_TOML.replace("boot/zImage", "../zImage")).is_err());
+        assert!(
+            parse_manifest(&VALID_DRIVE10_TOML.replace("boot/zImage", "/boot/zImage")).is_err()
+        );
+        assert!(parse_manifest(&format!("{VALID_DRIVE10_TOML}\nevil = \"1\"\n")).is_err());
+        assert!(parse_manifest(&VALID_DRIVE10_TOML.replace("schema = 1", "schema = 2")).is_err());
+    }
+}

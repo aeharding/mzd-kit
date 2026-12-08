@@ -1,0 +1,25 @@
+[workspace]
+members = [
+    "boot/crates/mzd-boot-layout",
+    "boot/crates/mzd-boot-kexec",
+    "boot/crates/mzd-boot-cli",
+    "boot/crates/mzd-carrier",
+    "boot/crates/mzd-option-a2-ffx00",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/aeharding/mzd-kit"
+rust-version = "1.75"
+
+[workspace.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
