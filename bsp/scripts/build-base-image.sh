@@ -947,6 +947,11 @@ if [ -f sdk/crates/mzdctl/Cargo.toml ]; then
   cp -f target/armv7-unknown-linux-gnueabihf/release/mzdctl /preview/mzdctl
 fi
 
+if [ -f sdk/crates/mzd-check/Cargo.toml ]; then
+  cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p mzd-check --bin mzd-check
+  cp -f target/armv7-unknown-linux-gnueabihf/release/mzd-check /preview/mzd-check
+fi
+
 if [ "${MZD_BOOT_PREBUILT:-0}" = "1" ]; then
   echo "Using explicitly staged prebuilt /preview/mzd-boot (skipping source rebuild)"
 elif rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
@@ -1000,7 +1005,7 @@ arm-linux-gnueabihf-gcc -std=c11 -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
   -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra -Werror \
   bsp/daemons/mzd-cam/mzd_cam.c \
   -o /preview/mzd-cam
-ls -lh /preview/mzd-boot /preview/greenlight-boot /preview/mzd-persist /preview/mzd-vpu /preview/mzd-cam $([ -f /preview/mzdd ] && echo /preview/mzdd) $([ -f /preview/mzdctl ] && echo /preview/mzdctl)
+ls -lh /preview/mzd-boot /preview/greenlight-boot /preview/mzd-persist /preview/mzd-vpu /preview/mzd-cam $([ -f /preview/mzdd ] && echo /preview/mzdd) $([ -f /preview/mzdctl ] && echo /preview/mzdctl) $([ -f /preview/mzd-check ] && echo /preview/mzd-check)
 '
 
 KEXEC_MOUNT_DIR="$REPO_DIR/bsp/mazda-gen1/kexec"
@@ -1293,7 +1298,7 @@ else
     [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
   done
 fi
-for tool in mzd-persist mzd-vpu mzd-cam mzdctl; do
+for tool in mzd-persist mzd-vpu mzd-cam mzdctl mzd-check; do
   [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
 done
 [ -f "$OVL/usr/bin/mzd-vpu" ] && ln -sf mzd-vpu "$OVL/usr/bin/greenlight-vpu" && ln -sf mzd-vpu "$OVL/usr/bin/greenlight-h264-shm"
@@ -1523,6 +1528,10 @@ if [ -f "$OVL/usr/bin/mzdctl" ]; then
   cp -f "$OVL/usr/bin/mzdctl" "$STAGE/usr/bin/mzdctl"
   chmod 755 "$STAGE/usr/bin/mzdctl"
 fi
+if [ -f "$OVL/usr/bin/mzd-check" ]; then
+  cp -f "$OVL/usr/bin/mzd-check" "$STAGE/usr/bin/mzd-check"
+  chmod 755 "$STAGE/usr/bin/mzd-check"
+fi
 # BlueZ AutoEnable + automotive BR/EDR profile config (without main.conf, BlueZ 5.66 boots Powered=false!)
 mkdir -p "$STAGE/etc/bluetooth"
 cat > "$STAGE/etc/bluetooth/main.conf" << "BTEOF"
@@ -1619,7 +1628,8 @@ if [ "$(readlink "$STAGE/usr/bin/arecord" 2>/dev/null || true)" != "aplay" ]; th
   echo "ERROR: RAM initramfs STAGE usr/bin/arecord must symlink to aplay!" >&2
   exit 1
 fi
-if [ -d "$OVL/usr/share/greenlight/assets" ]; then
+if [ -d "$OVL/usr/share/greenlight/assets" ] && [ -n "$(ls -A "$OVL/usr/share/greenlight/assets" 2>/dev/null || true)" ]; then
+  mkdir -p "$STAGE/usr/share/greenlight/assets"
   cp -a "$OVL/usr/share/greenlight/assets/." "$STAGE/usr/share/greenlight/assets/"
 fi
 for nss_lib in libnss_files.so.2 libnss_dns.so.2; do

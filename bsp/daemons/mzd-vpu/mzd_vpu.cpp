@@ -803,7 +803,12 @@ struct StdinFrameReader {
     void poll_read(int fd) {
         while (!eof && ready.size() < 16) {
             if (state == READ_LEN) {
-                ssize_t r = read(fd, len_buf + len_got, 4 - len_got);
+                if (len_got >= sizeof(len_buf)) {
+                    eof = true;
+                    break;
+                }
+                const size_t rem = sizeof(len_buf) - len_got;
+                ssize_t r = read(fd, len_buf + len_got, rem);
                 if (r < 0) {
                     if (errno == EINTR) continue;
                     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -811,9 +816,11 @@ struct StdinFrameReader {
                     break;
                 }
                 if (r == 0) { eof = true; break; }
-                len_got += static_cast<size_t>(r);
-                if (len_got == 4) {
-                    memcpy(&body_len, len_buf, 4);
+                const size_t got = static_cast<size_t>(r);
+                if (got > rem) { eof = true; break; }
+                len_got += got;
+                if (len_got == sizeof(len_buf)) {
+                    memcpy(&body_len, len_buf, sizeof(body_len));
                     len_got = 0;
                     if (body_len == 0) continue;
                     if (body_len > 4 * 1024 * 1024) { eof = true; break; }
@@ -822,7 +829,12 @@ struct StdinFrameReader {
                     state = READ_BODY;
                 }
             } else {
-                ssize_t r = read(fd, cur.data() + body_got, body_len - body_got);
+                if (body_got >= cur.size()) {
+                    eof = true;
+                    break;
+                }
+                const size_t rem = cur.size() - body_got;
+                ssize_t r = read(fd, cur.data() + body_got, rem);
                 if (r < 0) {
                     if (errno == EINTR) continue;
                     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -830,10 +842,13 @@ struct StdinFrameReader {
                     break;
                 }
                 if (r == 0) { eof = true; break; }
-                body_got += static_cast<size_t>(r);
-                if (body_got == body_len) {
+                const size_t got = static_cast<size_t>(r);
+                if (got > rem) { eof = true; break; }
+                body_got += got;
+                if (body_got == cur.size()) {
                     ready.push_back(std::move(cur));
                     cur.clear();
+                    body_got = 0;
                     state = READ_LEN;
                 }
             }
