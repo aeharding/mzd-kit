@@ -808,9 +808,9 @@ pub mod linux {
         if !dir.exists() {
             let _ = fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
         }
-        let _ = fs::write(dir.join("direction"), "in\n");
+        fs::write(dir.join("direction"), "in\n").ok()?;
         let _ = fs::write(dir.join("active_low"), "0\n");
-        let _ = fs::write(dir.join("edge"), "falling\n");
+        fs::write(dir.join("edge"), "falling\n").ok()?;
         let file = File::open(dir.join("value")).ok()?;
         let _ = pread_gpio_bool(file.as_raw_fd()); // clear initial pending edge
         Some(file)
@@ -874,6 +874,7 @@ pub mod linux {
     pub struct VipSpiBus {
         file: File,
         irq_file: Option<File>,
+        has_edge_irq: bool,
     }
 
     impl VipSpiBus {
@@ -894,9 +895,15 @@ pub mod linux {
                     return Err(HalError::Io(std::io::Error::last_os_error()));
                 }
             }
-            let irq_file =
-                open_gpio_falling_irq(irq_gpio).or_else(|| open_gpio_input_file(irq_gpio));
-            Ok(Self { file, irq_file })
+            let (irq_file, has_edge_irq) = match open_gpio_falling_irq(irq_gpio) {
+                Some(f) => (Some(f), true),
+                None => (open_gpio_input_file(irq_gpio), false),
+            };
+            Ok(Self {
+                file,
+                irq_file,
+                has_edge_irq,
+            })
         }
 
         #[inline]
@@ -909,12 +916,20 @@ pub mod linux {
         }
 
         /// Wait for VIP falling-edge IRQ on `GPIO42` (`poll(POLLPRI | POLLERR)` up to `timeout_ms`).
-        /// On timeout, checks `is_irq_low()` so a cold-boot IRQ already low recovers immediately.
+        ///
+        /// Falls back to bounded 4 ms `is_irq_low()` polling if sysfs edge interrupts are
+        /// unavailable (`!has_edge_irq`), and requires `POLLPRI` when `poll()` returns `> 0` so
+        /// `POLLERR`/`POLLNVAL` without `POLLPRI` can never spin at 100% CPU.
         pub fn wait_irq(&self, timeout_ms: i32) -> bool {
             let Some(ref f) = self.irq_file else {
                 thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
                 return false;
             };
+            if !self.has_edge_irq {
+                let wait_ms = (timeout_ms.max(1) as u64).min(4);
+                thread::sleep(Duration::from_millis(wait_ms));
+                return self.is_irq_low();
+            }
             let mut pfd = libc::pollfd {
                 fd: f.as_raw_fd(),
                 events: libc::POLLPRI | libc::POLLERR,
@@ -923,11 +938,17 @@ pub mod linux {
             let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             if rc > 0 {
                 let _ = pread_gpio_bool(f.as_raw_fd());
-                return true;
+                if (pfd.revents & libc::POLLPRI) != 0 {
+                    return true;
+                }
+                // Unexpected POLLERR/POLLNVAL without POLLPRI: avoid 100% CPU busy-spin.
+                thread::sleep(Duration::from_millis(4));
+                return self.is_irq_low();
             }
             if rc == 0 {
                 return self.is_irq_low();
             }
+            thread::sleep(Duration::from_millis(1));
             false
         }
 
@@ -983,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn vip_startup_handshake_atod_empty_poll_and_framer_ack_cycle() {
+    fn vip_startup_handshake_atod_channel3_poll_and_framer_ack_cycle() {
         let mut framer = VipSpiFramer::new();
         framer.enqueue_startup_handshake();
         assert_eq!(framer.tx_queue_len(), 6);
@@ -1016,9 +1037,10 @@ mod tests {
         }
         assert_eq!(framer.tx_queue_len(), 0);
 
-        // Empty MSG_ATOD_REQUEST_1 (0x0080) -> VIP responds with 0x0081 raw ADC count -> ~13.80 V
-        let atod_req = VipMessage::empty(MSG_ATOD_REQUEST_1);
-        assert_eq!(atod_req.payload_slice(), &[]);
+        // Bench-verified 12 V battery ADC channel poll: MSG_ATOD_REQUEST_1 (0x0080) with [0x03]
+        // -> VIP responds with 0x0081 raw ADC count -> ~13.80 V
+        let atod_req = VipMessage::new(MSG_ATOD_REQUEST_1, &[ATOD_BATTERY_CHANNEL]);
+        assert_eq!(atod_req.payload_slice(), &[ATOD_BATTERY_CHANNEL]);
         framer.enqueue(atod_req);
         let (tx_atod, sent_atod) = framer.next_tx_frame();
         assert!(sent_atod);

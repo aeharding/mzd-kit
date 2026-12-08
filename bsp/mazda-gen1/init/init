@@ -20,7 +20,7 @@ mount -t sysfs sysfs /sys
 mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /dev/pts /dev/shm /run/mzd /run/greenlight /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/mzd/guest /var/lib/greenlight/carplay /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/liveusb /mnt/usb
-chmod 750 /run/mzd 2>/dev/null || true
+chmod 770 /run/mzd 2>/dev/null || true
 chmod 755 /run/greenlight /mnt/cmuboot /mnt/liveusb /mnt/usb 2>/dev/null || true
 chmod 700 /var/lib/bluetooth /var/lib/mzd /var/lib/mzd/guest /var/lib/greenlight /var/lib/greenlight/carplay /var/cache/mesa-shader-cache 2>/dev/null || true
 touch /var/lib/misc/udhcpd.leases

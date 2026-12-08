@@ -529,7 +529,17 @@ mod tests {
         assert!(snap.is_hal_ready());
         assert!(!snap.is_reverse());
 
-        // Concurrent writer/reader stress test: every snapshot must stay internally consistent.
+        // Concurrent writer/reader stress test: publish an invariant-satisfying seed (0, 0, 0)
+        // BEFORE spawning the reader so the reader never observes the non-stress `init` snapshot
+        // (`mono_ms = 1234`, `speed_kph_x10 = 540`) if scheduled ahead of `i = 1`.
+        writer.publish(&StateSnapshot {
+            flags: MzdFlags::ACC_ON,
+            mono_ms: 0,
+            speed_kph_x10: 0,
+            volume: 0,
+            max_volume: 63,
+            ..Default::default()
+        });
         let done = Arc::new(AtomicBool::new(false));
         let done_r = Arc::clone(&done);
         let reader_thread = thread::spawn(move || {

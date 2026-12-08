@@ -100,12 +100,22 @@ pub(crate) fn rgb565_to_xrgb8888(p565: u16) -> u32 {
 /// locked/legacy frame was blitted or `false` if the destination should be painted pure `#000000`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn blit_cam_shm_to_xrgb8888(shm: &[u8], dst: &mut [u32], stride_px: usize) -> bool {
+    use std::sync::atomic::{fence, Ordering};
+
     if shm.len() < 64 || stride_px < SCREEN_W || dst.len() < stride_px * SCREEN_H {
         return false;
     }
-    let magic = read_le_u32(shm, 0);
+    // Pair with `cam_shm_publish_slot_with_fps()` (`pixels -> __sync_synchronize() -> metadata ->
+    // __sync_synchronize() -> frame_seq/active`): acquire after reading `active`/`frame_seq`, and
+    // again after reading `active_slot`/metadata before loading slot pixels on weakly-ordered ARMv7.
     let active = read_le_u32(shm, 4);
     let frame_seq = read_le_u32(shm, 8);
+    if active == 0 || frame_seq == 0 {
+        return false;
+    }
+    fence(Ordering::Acquire);
+
+    let magic = read_le_u32(shm, 0);
     let src_w = read_le_u32(shm, 12) as usize;
     let src_h = read_le_u32(shm, 16) as usize;
     let sig_state = read_le_u32(shm, 36);
@@ -114,8 +124,6 @@ pub(crate) fn blit_cam_shm_to_xrgb8888(shm: &[u8], dst: &mut [u32], stride_px: u
     let slot_stride = read_le_u32(shm, 48) as usize;
 
     if magic != CAM_SHM_MAGIC
-        || active == 0
-        || frame_seq == 0
         || pixfmt != CAM_PIXFMT_RGB565_PINGPONG
         || sig_state == CAM_SIGNAL_WARMING
         || src_w == 0
@@ -147,6 +155,7 @@ pub(crate) fn blit_cam_shm_to_xrgb8888(shm: &[u8], dst: &mut [u32], stride_px: u
     if end > shm.len() {
         return false;
     }
+    fence(Ordering::Acquire);
 
     let src = &shm[base..end];
     let mut sy = 0usize;

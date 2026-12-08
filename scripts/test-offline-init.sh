@@ -2359,8 +2359,8 @@ fi
 # ---------------------------------------------------------------------------
 echo "[20/20] mzd-kit dual-mode /run/mzd init, DRM discovery, WDI/settle handoff & reproducible base bundle"
 
-# 20a: Static wiring in /init for /run/mzd 0750, /var/lib/mzd/guest 0700, mzdd T=0 launch & /run/mzd/* sockets
-if grep -Fq 'chmod 750 /run/mzd' "${INIT_DIR}/init" \
+# 20a: Static wiring in /init for /run/mzd 0770, /var/lib/mzd/guest 0700, mzdd T=0 launch & /run/mzd/* sockets
+if grep -Fq 'chmod 770 /run/mzd' "${INIT_DIR}/init" \
     && grep -Fq '/var/lib/mzd/guest' "${INIT_DIR}/init" \
     && grep -Fq 'boot_stage "mzdd_spawned"' "${INIT_DIR}/init" \
     && grep -Fq '[ -f /run/mzd/state.shm ] && [ -S /run/mzd/hal.sock ] && [ -S /run/mzd/input.sock ]' "${INIT_DIR}/init" \
@@ -2370,9 +2370,9 @@ if grep -Fq 'chmod 750 /run/mzd' "${INIT_DIR}/init" \
     && grep -Fq 'export GL_VPU_VIDEO_SOCK="$MZD_VPU_VIDEO_SOCK"' "${INIT_DIR}/init" \
     && grep -Fq 'GL_CAM_MODE_FILE="$cam_mode_out"' "${INIT_DIR}/init" \
     && grep -Fq -- '--camera-sock /run/mzd/camera.sock /dev/video6' "${INIT_DIR}/init"; then
-    pass "Wave B: /init creates /run/mzd (0750), /var/lib/mzd/guest (0700), early mzdd launch, GL_VPU_* & GL_CAM_MODE_FILE wiring"
+    pass "Wave B: /init creates /run/mzd (0770), /var/lib/mzd/guest (0700), early mzdd launch, GL_VPU_* & GL_CAM_MODE_FILE wiring"
 else
-    fail "Wave B: /init missing /run/mzd 0750, /var/lib/mzd/guest, early mzdd launch, GL_VPU_* exports, or GL_CAM_MODE_FILE wiring"
+    fail "Wave B: /init missing /run/mzd 0770, /var/lib/mzd/guest, early mzdd launch, GL_VPU_* exports, or GL_CAM_MODE_FILE wiring"
 fi
 
 # 20b: mzd_runtime_mode detects mzdd vs greenlight (rejects symlink /bin/mzdd)

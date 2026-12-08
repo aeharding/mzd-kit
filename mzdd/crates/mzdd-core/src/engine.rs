@@ -548,11 +548,7 @@ impl MzdCoreEngine {
         let was_alive = self.is_vip_alive(now_ms);
         self.bus_last_rx_ms = Some(now_ms);
         let mut out = EngineStepOutput::default();
-        let mut emitted_lifecycle = false;
-        if !was_alive {
-            out.hal_events.push(self.lifecycle_event(now_ms));
-            emitted_lifecycle = true;
-        }
+        let mut need_lifecycle = !was_alive;
         for ev in events {
             match ev {
                 HwBusEvent::BusHello => {
@@ -575,7 +571,7 @@ impl MzdCoreEngine {
                     let acts = self.power.on_acc_changed(*on, now_ms);
                     self.apply_power_actions(acts, &mut out);
                     out.hal_events.push(self.power.to_hal_event());
-                    out.hal_events.push(self.lifecycle_event(now_ms));
+                    need_lifecycle = true;
                 }
                 HwBusEvent::IgnitionChanged(ign) => {
                     let acts = self.power.on_ignition(*ign, now_ms);
@@ -614,8 +610,7 @@ impl MzdCoreEngine {
                 HwBusEvent::BatteryMv(mv) => {
                     if self.power.on_battery_mv(*mv, now_ms).is_some() {
                         out.hal_events.push(self.power.to_hal_event());
-                        out.hal_events.push(self.lifecycle_event(now_ms));
-                        emitted_lifecycle = true;
+                        need_lifecycle = true;
                     }
                 }
                 HwBusEvent::DoorUnlockWake => {
@@ -658,7 +653,9 @@ impl MzdCoreEngine {
                 }
             }
         }
-        let _ = emitted_lifecycle;
+        if need_lifecycle {
+            out.hal_events.push(self.lifecycle_event(now_ms));
+        }
         out
     }
 
@@ -1248,5 +1245,32 @@ mod tests {
                 ..
             }
         )));
+
+        // When BatteryMv arrives as the very first VIP event on a stale engine, emit ONE
+        // deduplicated HalEvent::Lifecycle (InterlockBlock::None) — never a stale LowBattery first!
+        let mut fresh = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                stock_backup_verified: true,
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let first_bat = fresh.on_bus_events(&[HwBusEvent::BatteryMv(13_796)], 300);
+        let lc_events: Vec<&HalEvent> = first_bat
+            .hal_events
+            .iter()
+            .filter(|e| matches!(e, HalEvent::Lifecycle { .. }))
+            .collect();
+        assert_eq!(lc_events.len(), 1);
+        assert!(matches!(
+            lc_events[0],
+            HalEvent::Lifecycle {
+                can_reboot_stock: true,
+                can_uninstall: true,
+                interlock_block: InterlockBlock::None,
+                ..
+            }
+        ));
     }
 }

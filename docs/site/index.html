@@ -572,14 +572,14 @@ cargo run --release --bin mzd-pack -- pack --guest sdk/templates/hello-cmu/mzd-g
     <!-- 3. ENDPOINT MAP -->
     <section id="endpoints">
       <h2><code>/run/mzd/*</code> Binary C-ABI Reference</h2>
-      <p>Layer 1 always binds and owns <code>/run/mzd/</code> (overridden via <code>MZD_RUN_DIR</code> in simulator sessions). Guests only connect. On macOS dev/sim hosts lacking <code>AF_UNIX SOCK_SEQPACKET</code>, <code>mzd-protocol</code> transparently carries the exact same binary records over <code>AF_UNIX SOCK_STREAM</code>.</p>
+      <p>Layer 1 owns <code>/run/mzd/</code> (<code>0770</code>, overridden via <code>MZD_RUN_DIR</code> in simulator sessions) and binds core HAL &amp; ingress endpoints (<code>state.shm</code>, <code>input.sock</code>, <code>hal.sock</code>, <code>vpu-stream.sock</code>, <code>carplay-hid.sock</code>). Guests bind the zero-copy media &amp; CarPlay sink sockets (<code>camera.sock</code>, <code>video.sock</code>, <code>carplay.sock</code>) while Layer 1 producers auto-reconnect cleanly across Guest restarts. On macOS dev/sim hosts lacking <code>AF_UNIX SOCK_SEQPACKET</code>, <code>mzd-protocol</code> transparently carries the exact same binary records over <code>AF_UNIX SOCK_STREAM</code>.</p>
 
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>Endpoint</th>
-              <th>Owner</th>
+              <th>Binder</th>
               <th>Transport &amp; Wire Format</th>
               <th>Rate / Latency</th>
               <th>Purpose</th>
@@ -588,56 +588,56 @@ cargo run --release --bin mzd-pack -- pack --guest sdk/templates/hello-cmu/mzd-g
           <tbody>
             <tr>
               <td class="mono">/run/mzd/state.shm</td>
-              <td><code>mzdd</code></td>
+              <td><code>mzdd</code> (L1)</td>
               <td><code>mmap RO</code> (64 B <code>MZDS</code> seqlock)</td>
               <td class="num">60 Hz (&lt; 50 ns)</td>
               <td>Zero-syscall live vehicle snapshot for render loops</td>
             </tr>
             <tr>
               <td class="mono">/run/mzd/input.sock</td>
-              <td><code>mzdd</code></td>
+              <td><code>mzdd</code> (L1)</td>
               <td><code>SOCK_SEQPACKET</code> (16 B C-ABI)</td>
               <td class="num">100 Hz (&lt; 5 µs)</td>
               <td>LVDS touch, Commander/Volume dials, &amp; all 18 buttons</td>
             </tr>
             <tr>
               <td class="mono">/run/mzd/hal.sock</td>
-              <td><code>mzdd</code></td>
+              <td><code>mzdd</code> (L1)</td>
               <td><code>SOCK_SEQPACKET</code> (16 B hdr + LE + TLV)</td>
               <td class="num">0–5 msgs/s</td>
               <td>Binary control, capabilities, RDS, BT, HUD, &amp; fail-closed <code>Ack</code></td>
             </tr>
             <tr>
               <td class="mono">/run/mzd/camera.sock</td>
-              <td><code>mzd-cam</code></td>
+              <td>Guest (<code>mzd-cam</code> connects)</td>
               <td><code>SOCK_SEQPACKET</code> + <code>SCM_RIGHTS</code></td>
               <td class="num">30i / 60p (0% CPU)</td>
               <td>Zero-copy <code>RG16</code> (<code>800×480</code>) backup camera DMABUF frames</td>
             </tr>
             <tr>
               <td class="mono">/run/mzd/video.sock</td>
-              <td><code>mzd-vpu</code></td>
+              <td>Guest (<code>mzd-vpu</code> connects)</td>
               <td><code>SOCK_SEQPACKET</code> + <code>SCM_RIGHTS</code></td>
               <td class="num">60 fps (0% CPU)</td>
               <td>Zero-copy CODA960 <code>NV12</code>/<code>YU12</code> decoded video DMABUF frames</td>
             </tr>
             <tr>
               <td class="mono">/run/mzd/vpu-stream.sock</td>
-              <td><code>mzd-vpu</code></td>
+              <td><code>mzd-vpu</code> (L1)</td>
               <td><code>SOCK_STREAM</code> <code>[u32 LE len][Annex-B]</code></td>
               <td class="num">60 fps (&le; 4 MiB)</td>
               <td>Raw H.264 producer input (<code>cprxd</code> &rarr; <code>mzd-vpu</code>)</td>
             </tr>
             <tr>
               <td class="mono">/run/mzd/carplay.sock</td>
-              <td><code>cprxd</code></td>
+              <td>Guest (<code>cprxd</code> connects)</td>
               <td><code>SOCK_STREAM</code> NDJSON (<code>v1</code>)</td>
               <td class="num">0–5 msgs/s</td>
               <td>Standalone upstream Wireless CarPlay session &amp; cues</td>
             </tr>
             <tr>
               <td class="mono">/run/mzd/carplay-hid.sock</td>
-              <td><code>cprxd</code></td>
+              <td><code>cprxd</code> (L1)</td>
               <td><code>SOCK_DGRAM</code> ASCII (&le; 128 B)</td>
               <td class="num">60–100 Hz</td>
               <td>Low-latency CarPlay touch &amp; Commander HID bridge</td>
@@ -802,7 +802,7 @@ cargo run --release --bin mzd-pack -- pack --guest sdk/templates/hello-cmu/mzd-g
     <!-- 7. DMABUF -->
     <section id="dmabuf">
       <h3>Zero-Copy Media Sockets (<code>camera.sock</code> &amp; <code>video.sock</code>)</h3>
-      <p>Both sockets speak packed LE <code>u32</code> words over <code>AF_UNIX SOCK_SEQPACKET</code> with <code>SCM_RIGHTS</code> DMABUF FDs (&le; 16 buffers): <code>RG16</code> (<code>800×480</code>, <code>y_stride=1600</code>) for rear camera, <code>NV12</code>/<code>YU12</code> for CODA960 H.264 decode.</p>
+      <p>Guests bind both <code>AF_UNIX SOCK_SEQPACKET</code> listeners while Layer 1 (<code>mzd-cam</code> / <code>mzd-vpu</code>) auto-connects and pushes packed LE <code>u32</code> frames with <code>SCM_RIGHTS</code> DMABUF FDs (&le; 16 buffers): <code>RG16</code> (<code>800×480</code>, <code>y_stride=1600</code>) for rear camera, <code>NV12</code>/<code>YU12</code> for CODA960 H.264 decode.</p>
 
       <div class="table-wrap">
         <table>

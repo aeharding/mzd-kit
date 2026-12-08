@@ -7,7 +7,7 @@
 //!    `/run/mzd/input.sock` (`0660`, 16 B binary) + `/run/mzd/hal.sock` (`0660`, binary C-ABI + TLV)
 //!    BEFORE VIP SPI or LVDS UART1 settle.
 //! 3. Spawn background hardware threads (`mzd-rev-gpio` zero-alloc `pread`, `mzd-vip` SPI +
-//!    `400 ms DO_WDI` + cold-boot handshake + `5 s` ATOD battery poll `0x0080`, `mzd-lvds`
+//!    `400 ms DO_WDI` + cold-boot handshake + `5 s` ATOD battery poll `0x0080 [0x03]`, `mzd-lvds`
 //!    100 Hz RT UART1, `mzd-alsa` coalescing worker, `mzd-rds` UART5 RS-485, dormant
 //!    `mzd-drm-failover`) waking the persistent 1-syscall `epoll` reactor via `eventfd`.
 //! 4. `0x0F00 CmdSimInject` ALWAYS fails closed with `AckStatus::Unsupported`.
@@ -335,7 +335,8 @@ fn spawn_linux_workers(
     use mzd_hal_mazda_gen1::lvds_uart::{linux::LvdsUart, LVDS_UART_DEV};
     use mzd_hal_mazda_gen1::vip::{
         linux::{VipSpiBus, WdiKicker},
-        VipFrame, VipSpiFramer, MSG_ATOD_REQUEST_1, MSG_HB_RESP, VIP_IRQ_GPIO, VIP_SPI_DEV,
+        VipFrame, VipSpiFramer, ATOD_BATTERY_CHANNEL, MSG_ATOD_REQUEST_1, MSG_HB_RESP,
+        VIP_IRQ_GPIO, VIP_SPI_DEV,
     };
     use mzdd_core::reverse::GPIO43_POLL_INTERVAL_MS;
     use std::thread;
@@ -373,7 +374,7 @@ fn spawn_linux_workers(
             });
     }
 
-    // 2. Renesas VIP SPI + 400 ms DO_WDI watchdog + cold-boot handshake + 5 s empty `0x0080` ATOD poll
+    // 2. Renesas VIP SPI + 400 ms DO_WDI watchdog + cold-boot handshake + 5 s `0x0080 [0x03]` ATOD poll
     {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
@@ -418,8 +419,9 @@ fn spawn_linux_workers(
                         && last_atod.map_or(true, |t| t.elapsed() >= Duration::from_secs(5))
                     {
                         last_atod = Some(Instant::now());
-                        // Exact Mazda Gen-1 ATOD poll: empty `0x0080` payload (`VipMessage::empty`)!
-                        framer.enqueue(VipMessage::empty(MSG_ATOD_REQUEST_1));
+                        // Bench-verified Mazda Gen-1 12 V battery ADC channel poll: `0x0080 [0x03]`.
+                        framer
+                            .enqueue(VipMessage::new(MSG_ATOD_REQUEST_1, &[ATOD_BATTERY_CHANNEL]));
                     }
 
                     let got_irq = if initial_pending {

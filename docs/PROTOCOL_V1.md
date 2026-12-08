@@ -10,18 +10,18 @@
 
 ## 1. What Lives in `/run/mzd/`
 
-Layer 1 (`mzd-kit`) **always** binds and owns `/run/mzd/` (`0750`, sockets `0660`). Layer 2 (Guest) **only connects** — allowing crash-proof Guest restarts and hot-swaps without losing CODA960 pre-warm, ADV7182 lock, live CarPlay, or `DO_WDI`.
+Layer 1 (`mzd-kit`) owns `/run/mzd/` (`0770`, sockets `0660`) and binds the core HAL & ingress endpoints (`state.shm`, `input.sock`, `hal.sock`, `vpu-stream.sock`, `carplay-hid.sock`). Layer 2 (Guest) binds the zero-copy media sink and CarPlay continuity endpoints (`camera.sock`, `video.sock`, `carplay.sock`) plus `/run/mzd/healthy`, while Layer 1 producers (`mzd-cam`, `mzd-vpu`, `cprxd`) automatically reconnect cleanly across Guest restarts and hot-swaps without losing CODA960 pre-warm, ADV7182 lock, live CarPlay, or `DO_WDI`.
 
-| Path | Server (L1) | Transport & Wire Format | Rate / Latency | Purpose |
+| Path | Binder | Transport & Wire Format | Rate / Latency | Purpose |
 |---|---|---|---|---|
-| `/run/mzd/state.shm` | `mzdd` | `mmap` `RO` (64 B `MZDS` seqlock) | 60 Hz (`< 50 ns`) | Zero-syscall live vehicle snapshot for render loops |
-| `/run/mzd/input.sock` | `mzdd` | `AF_UNIX` `SOCK_SEQPACKET` (16 B C-ABI) | 100 Hz (`< 5 µs`) | Binary 100 Hz LVDS touch, Commander/Volume dials, & all 18 buttons |
-| `/run/mzd/hal.sock` | `mzdd` | `AF_UNIX` `SOCK_SEQPACKET` (16 B hdr + LE + TLV) | `~0–5 msgs/s` | Binary control, capabilities, RDS, HUD, BT, lifecycle, & fail-closed `Ack` |
-| `/run/mzd/camera.sock` | `mzd-cam` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | 30i / 60p (0% CPU) | Zero-copy `RG16` (`800×480`) rear camera DMABUF frames (4 weave / 6 VDIC 60p) |
-| `/run/mzd/video.sock` | `mzd-vpu` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | 60 fps (0% CPU) | Zero-copy CODA960 `NV12`/`YU12` (`800×480`) decoded video DMABUF frames |
-| `/run/mzd/vpu-stream.sock` | `mzd-vpu` | `AF_UNIX` `SOCK_STREAM` | 60 fps | Raw `[u32 LE len][H.264 Annex-B]` producer input (`cprxd` → `mzd-vpu`) |
-| `/run/mzd/carplay.sock` | `cprxd` | `AF_UNIX` `SOCK_STREAM` NDJSON (`v1`) | `~0–5 msgs/s` | Standalone upstream `cprxd` CarPlay session, modes, route guidance, & audio cues |
-| `/run/mzd/carplay-hid.sock` | `cprxd` | `AF_UNIX` `SOCK_DGRAM` ASCII (`<= 128 B`) | 60–100 Hz | Low-latency CarPlay touch & Commander knob HID bridge |
+| `/run/mzd/state.shm` | `mzdd` (L1) | `mmap` `RO` (64 B `MZDS` seqlock) | 60 Hz (`< 50 ns`) | Zero-syscall live vehicle snapshot for render loops |
+| `/run/mzd/input.sock` | `mzdd` (L1) | `AF_UNIX` `SOCK_SEQPACKET` (16 B C-ABI) | 100 Hz (`< 5 µs`) | Binary 100 Hz LVDS touch, Commander/Volume dials, & all 18 buttons |
+| `/run/mzd/hal.sock` | `mzdd` (L1) | `AF_UNIX` `SOCK_SEQPACKET` (16 B hdr + LE + TLV) | `~0–5 msgs/s` | Binary control, capabilities, RDS, HUD, BT, lifecycle, & fail-closed `Ack` |
+| `/run/mzd/camera.sock` | Guest (`mzd-cam` connects) | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | 30i / 60p (0% CPU) | Zero-copy `RG16` (`800×480`) rear camera DMABUF frames (4 weave / 6 VDIC 60p) |
+| `/run/mzd/video.sock` | Guest (`mzd-vpu` connects) | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | 60 fps (0% CPU) | Zero-copy CODA960 `NV12`/`YU12` (`800×480`) decoded video DMABUF frames |
+| `/run/mzd/vpu-stream.sock` | `mzd-vpu` (L1) | `AF_UNIX` `SOCK_STREAM` | 60 fps | Raw `[u32 LE len][H.264 Annex-B]` producer input (`cprxd` → `mzd-vpu`) |
+| `/run/mzd/carplay.sock` | Guest (`cprxd` connects) | `AF_UNIX` `SOCK_STREAM` NDJSON (`v1`) | `~0–5 msgs/s` | Standalone upstream `cprxd` CarPlay session, modes, route guidance, & audio cues |
+| `/run/mzd/carplay-hid.sock` | `cprxd` (L1) | `AF_UNIX` `SOCK_DGRAM` ASCII (`<= 128 B`) | 60–100 Hz | Low-latency CarPlay touch & Commander knob HID bridge |
 | `/run/mzd/healthy` | Guest | Regular file (`touch`) | Once at boot | Guest readiness sentinel (stops early `DO_WDI` kicker & settles A/B slot) |
 
 **macOS dev/sim parity (`mzdd-sim`):** Where Darwin lacks `AF_UNIX` `SOCK_SEQPACKET`, `mzd-protocol` transparently carries the exact same 16-byte `input.sock` records and `[MzdHalHdr(16) || payload]` `hal.sock` frames over `AF_UNIX` `SOCK_STREAM`.
@@ -217,9 +217,9 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 
 ## 7. Zero-Copy Media Sockets (`camera.sock`, `video.sock`, `vpu-stream.sock`)
 
-### 7.1 `camera.sock` (`mzd-cam`) & `video.sock` (`mzd-vpu`)
+### 7.1 `camera.sock` (`mzd-cam` → Guest) & `video.sock` (`mzd-vpu` → Guest)
 
-Both speak the identical `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` C-ABI (`sdk/include/mzd.h`, packed LE `u32` words; `<= 16` DMABUF FDs):
+The Guest binds `/run/mzd/camera.sock` and `/run/mzd/video.sock` as `AF_UNIX` `SOCK_SEQPACKET` listeners; Layer 1 (`mzd-cam`, `mzd-vpu`) auto-connects (retrying seamlessly across Guest restarts) and pushes `SCM_RIGHTS` DMABUF FDs (`<= 16` buffers, packed LE `u32` words from `sdk/include/mzd.h`):
 
 | Message | `cmd` | Dir | Size | Layout (`u32` words) + Ancillary |
 |---|---:|---|---:|---|
@@ -241,7 +241,7 @@ Both speak the identical `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` C-ABI (`sdk/i
 
 ## 8. Wireless CarPlay Sidecar (`carplay.sock` & `carplay-hid.sock`)
 
-- **`/run/mzd/carplay.sock`** (`AF_UNIX` `SOCK_STREAM`, NDJSON `v: 1`, `<= 16 KiB` / line): Bound by standalone upstream `cprxd`. Emits `hello` + current `session_state` on connect.
+- **`/run/mzd/carplay.sock`** (`AF_UNIX` `SOCK_STREAM`, NDJSON `v: 1`, `<= 16 KiB` / line): Bound by the Guest; standalone upstream `cprxd` auto-connects and emits `hello` + current `session_state` on connect.
   - **Commands (`Guest → cprxd`):** `set_night_mode`, `change_modes`, `request_ui`, `request_keyframe`, `send_hid`, `set_oem_icons`, `send_location`, `set_nav_gain` (`-24..=+12 dB`), `disconnect_session` (restores `bt_coex_state=1` & pauses mDNS re-invite).
   - **Events (`cprxd → Guest`):** `hello`, `session_state`, `modes_changed`, `route_guidance`, `call_state`, `oem_icon_requested`, `location_control`, `night_mode_ack`, `hid_set_input_mode`, `disable_bluetooth`, `alt_audio_state`.
 - **`/run/mzd/carplay-hid.sock`** (`AF_UNIX` `SOCK_DGRAM`, `<= 128 B` ASCII; optional UDP `127.0.0.1:49876` alias):
@@ -254,6 +254,6 @@ Both speak the identical `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` C-ABI (`sdk/i
 - **Isolated Crash-Safe Storage:** Write plain files under `$MZD_GUEST_DIR` (`write .tmp -> fsync -> rename`, within `hello.guest_storage.quota_bytes`, zero symlinks escaping the dir). `mzd-persist` transparently syncs to removable `GL_DATA` or double-buffered CRC32 `mmcblk0boot1` inside Mazda's `410 ms` ACC-OFF window. Layer-1 secrets (`/var/lib/mzd/system/`, `0700`) are never exposed to Guests.
 - **Migration Map (`greenlight` → `mzd-kit` v1):**
   - Embedded HAL + `/run/greenlight/vehicle-hal.sock` → `/run/mzd/state.shm` + `/run/mzd/input.sock` + `/run/mzd/hal.sock` (`mzdd` binds)
-  - `/run/greenlight/{camera,video,vpu-stream}.sock` → `/run/mzd/{camera,video,vpu-stream}.sock` (Layer 1 binds)
-  - `/run/greenlight/carplay-continuity.sock` + UDP `:49876` → `/run/mzd/carplay.sock` + `/run/mzd/carplay-hid.sock` (`cprxd` binds)
+  - `/run/greenlight/{camera,video,vpu-stream}.sock` → `/run/mzd/{camera,video,vpu-stream}.sock` (Guest binds `camera.sock` & `video.sock`, Layer 1 connects; `mzd-vpu` binds `vpu-stream.sock`)
+  - `/run/greenlight/carplay-continuity.sock` + UDP `:49876` → `/run/mzd/carplay.sock` (Guest binds, `cprxd` connects) + `/run/mzd/carplay-hid.sock` (`cprxd` binds)
   - `/mnt/data/greenlight-data` → `/var/lib/mzd/guest/<id>/` (`mzd-persist` managed)

@@ -30,16 +30,17 @@ cargo run --release --bin mzd-pack -- pack --guest mzd-guest.toml --lock mzd-kit
 
 Apps talk to the car through versioned zero-JSON binary local sockets — never raw SPI, GPIO, or V4L2 registers:
 
-| Interface | Transport | Purpose |
-| --- | --- | --- |
-| `/run/mzd/hal.sock` | `AF_UNIX` `SOCK_SEQPACKET` (`0x4D01` binary C-ABI + TLV) | Vehicle control RPC: volume/TAU, illumination/backlight, settings, power quiesce, boot settle |
-| `/run/mzd/state.shm` | `mmap` 64 B seqlock (`MZDS`) | Zero-allocation `<50 ns` vehicle state snapshot (Reverse gear, speed, lighting, audio, health) |
-| `/run/mzd/input.sock` | `AF_UNIX` `SOCK_SEQPACKET` (16 B binary) | Low-latency Commander knob, rotary detents, steering buttons, and touch input stream |
-| `/run/mzd/video.sock` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Zero-copy CODA960 decoded H.264 DMABUF frames (`mzd-vpu`) |
-| `/run/mzd/vpu-stream.sock` | `AF_UNIX` `SOCK_STREAM` | Raw H.264 Annex-B input to `mzd-vpu` |
-| `/run/mzd/camera.sock` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Live 60p ADV7182/IPU2 backup camera DMABUF frames (`mzd-cam`) |
-| `/run/mzd/healthy` | Sentinel file | Guest readiness signal (hands off early watchdog & settles A/B slot) |
-| `/var/lib/mzd/guest/<id>/` | Directory | Crash-safe app state backed by `mzd-persist` (`MZD_DRM_DEVICE` exposes the KMS node) |
+| Interface | Binder | Transport | Purpose |
+| --- | --- | --- | --- |
+| `/run/mzd/hal.sock` | `mzdd` (L1) | `AF_UNIX` `SOCK_SEQPACKET` (`0x4D01` binary C-ABI + TLV) | Vehicle control RPC: volume/TAU, illumination/backlight, settings, power quiesce, boot settle |
+| `/run/mzd/state.shm` | `mzdd` (L1) | `mmap` 64 B seqlock (`MZDS`) | Zero-allocation `<50 ns` vehicle state snapshot (Reverse gear, speed, lighting, audio, health) |
+| `/run/mzd/input.sock` | `mzdd` (L1) | `AF_UNIX` `SOCK_SEQPACKET` (16 B binary) | Low-latency Commander knob, rotary detents, steering buttons, and touch input stream |
+| `/run/mzd/video.sock` | Guest (`mzd-vpu` connects) | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Zero-copy CODA960 decoded H.264 DMABUF frames (`mzd-vpu`) |
+| `/run/mzd/vpu-stream.sock` | `mzd-vpu` (L1) | `AF_UNIX` `SOCK_STREAM` | Raw H.264 Annex-B input to `mzd-vpu` |
+| `/run/mzd/camera.sock` | Guest (`mzd-cam` connects) | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Live 60p ADV7182/IPU2 backup camera DMABUF frames (`mzd-cam`) |
+| `/run/mzd/carplay.sock` | Guest (`cprxd` connects) | `AF_UNIX` `SOCK_STREAM` NDJSON (`v1`) | Wireless CarPlay session, modes, route guidance & audio cues (`cprxd`) |
+| `/run/mzd/healthy` | Guest | Sentinel file | Guest readiness signal (hands off early watchdog & settles A/B slot) |
+| `/var/lib/mzd/guest/<id>/` | `mzd-persist` (L1) | Directory | Crash-safe app state backed by `mzd-persist` (`MZD_DRM_DEVICE` exposes the KMS node) |
 
 ## Zero-Brick Guarantees
 
