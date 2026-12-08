@@ -12,14 +12,70 @@ use mzdd_core::audio::{volume_to_tlv320_pcm, AudioHwTarget};
 use mzdd_core::reverse::GpioFaultFilter;
 use mzdd_core::tuner::RdsLineParser;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 pub const UART5_RDS_DEV: &str = "/dev/ttymxc4";
+/// Primary Mazda Connect Gen-1 TI WL1285Q SoftGemini BT/Wi-Fi coex sysfs control node.
+pub const WL12XX_BT_COEX_DEFAULT_PATH: &str =
+    "/sys/bus/platform/devices/wl12xx.0.auto/bt_coex_state";
+
+/// Write WL1285Q `bt_coex_state` to a specific sysfs/debugfs path (`O_NOFOLLOW | O_CLOEXEC`):
+/// - `wifi_priority == true`  -> `"0\n"` (silence BT coex arbitration for uncontested 2.4 GHz Wi-Fi)
+/// - `wifi_priority == false` -> `"1\n"` (enable BT/Wi-Fi coex — default & mandatory during BT pairing)
+pub fn write_bt_coex_to_path(path: &Path, wifi_priority: bool) -> io::Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let val: &[u8] = if wifi_priority { b"0\n" } else { b"1\n" };
+    f.write_all(val)
+}
+
+/// Single-writer Layer-1 `wl12xx/bt_coex_state` updater (Fork B).
+/// Probes the canonical Mazda platform node first, then falls back to wl12xx platform / wlcore debugfs.
+pub fn write_wl12xx_bt_coex(wifi_priority: bool) -> bool {
+    let default = Path::new(WL12XX_BT_COEX_DEFAULT_PATH);
+    if write_bt_coex_to_path(default, wifi_priority).is_ok() {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir("/sys/bus/platform/devices") {
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            if name.to_string_lossy().starts_with("wl12xx") {
+                let candidate = ent.path().join("bt_coex_state");
+                if write_bt_coex_to_path(&candidate, wifi_priority).is_ok() {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir("/sys/kernel/debug/ieee80211") {
+        for ent in entries.flatten() {
+            let candidate = ent.path().join("wlcore/bt_coex_state");
+            if write_bt_coex_to_path(&candidate, wifi_priority).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Best-effort read of Mazda Gen-1 eMMC `boot1` capacity (`/sys/block/mmcblk0boot1/size` in 512 B sectors).
+pub fn detect_boot1_bytes() -> u64 {
+    let Ok(raw) = fs::read_to_string("/sys/block/mmcblk0boot1/size") else {
+        return 0;
+    };
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .map_or(0, |sectors| sectors.saturating_mul(512))
+}
 
 /// Pre-opened FD `GPIO43` (`DI_VIP_SHIFTR`) poller using 1-syscall `pread` (0 heap allocs at 200 Hz).
 pub struct LinuxReverseGpio {
@@ -212,5 +268,34 @@ impl Rs485RdsPort {
             Ok(n) if n > 0 => self.parser.push_bytes(&buf[..n]),
             _ => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bt_coex_writer_writes_exact_polarity_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("mzd-coex-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let node = dir.join("bt_coex_state");
+        fs::write(&node, b"1\n").unwrap();
+
+        write_bt_coex_to_path(&node, true).expect("wifi_priority=true");
+        assert_eq!(fs::read_to_string(&node).unwrap(), "0\n");
+
+        write_bt_coex_to_path(&node, false).expect("wifi_priority=false");
+        assert_eq!(fs::read_to_string(&node).unwrap(), "1\n");
+
+        let link = dir.join("bt_coex_symlink");
+        std::os::unix::fs::symlink(&node, &link).unwrap();
+        assert!(
+            write_bt_coex_to_path(&link, true).is_err(),
+            "O_NOFOLLOW must reject symlinked bt_coex_state node"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

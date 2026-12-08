@@ -25,6 +25,7 @@ pub enum Action {
     Help,
     Version,
     Status,
+    Diag,
     Watch {
         hal: bool,
         input: bool,
@@ -66,12 +67,14 @@ GLOBAL OPTIONS:
 
 COMMANDS:
   status [--json]                     Read 64 B state.shm snapshot (< 50 ns)
+  diag [--json]                       Dump mzdd 64 KiB in-memory flight recorder
   watch [--json] [--hal-only|--input-only] [--count N]
                                       Stream hal.sock and input.sock events
   vol <0..100> [--stream media|nav|voice|call|chime]
                                       Set volume (alias: set-volume)
   mute <on|off>                       Set music mute (alias: set-mute)
   brightness <0..100>                 Set backlight % (alias: set-brightness)
+  night-trim <-5..=5>                 Set Stock 74.00.324A night trim step
   theme <day|night|auto>              Set night mode (alias: set-night-mode)
   eq <param> <val>                    Set EQ (bass|treble|fade|balance|
                                       speed_volume|centerpoint|audiopilot)
@@ -79,6 +82,7 @@ COMMANDS:
   seek <up|down>                      Seek radio station
   bt <pair|cancel|clear|connect <addr>|disconnect <addr>|forget <addr>>
                                       Control Bluetooth pairing/devices
+  coex <wifi|bt>                      Set WL1285Q radio coex priority
   reboot-stock                        Request safe reboot to Stock OS
   inject <target> [args...]           Simulator injection (0x0F00, mzdd-sim only):
     inject reverse <on|off> [--source gpio|vip|sim]
@@ -170,15 +174,23 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, ParseError> {
             }
             Action::Status
         }
+        "diag" => {
+            if !sub.is_empty() {
+                return Err(err(format!("unexpected argument for diag: {}", sub[0])));
+            }
+            Action::Diag
+        }
         "watch" => parse_watch(sub)?,
         "vol" | "set-volume" => Action::Commands(vec![parse_vol(sub)?]),
         "mute" | "set-mute" => Action::Commands(vec![parse_mute(sub)?]),
         "brightness" | "set-brightness" => Action::Commands(vec![parse_brightness(sub)?]),
+        "night-trim" | "set-night-trim" => Action::Commands(vec![parse_night_trim(sub)?]),
         "theme" | "set-night-mode" => Action::Commands(vec![parse_theme(sub)?]),
         "eq" | "set-eq" => Action::Commands(vec![parse_eq(sub)?]),
         "tune" | "tune-radio" => Action::Commands(vec![parse_tune(sub)?]),
         "seek" | "seek-radio" => Action::Commands(vec![parse_seek(sub)?]),
         "bt" => Action::Commands(vec![parse_bt(sub)?]),
+        "coex" | "radio-coex" => Action::Commands(vec![parse_coex(sub)?]),
         "reboot-stock" => {
             if !sub.is_empty() {
                 return Err(err(format!(
@@ -302,6 +314,38 @@ fn parse_brightness(args: &[&str]) -> Result<HalCommand, ParseError> {
         return Err(err(format!("brightness {percent} out of range (0..=100)")));
     }
     Ok(HalCommand::SetBrightness { percent })
+}
+
+fn parse_night_trim(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.len() != 1 {
+        return Err(err("usage: mzdctl night-trim <-5..=5>"));
+    }
+    let step: i8 = args[0].parse().map_err(|_| {
+        err(format!(
+            "invalid night-trim step '{}' (expected -5..=5)",
+            args[0]
+        ))
+    })?;
+    if !(-5..=5).contains(&step) {
+        return Err(err(format!("night-trim step {step} out of range (-5..=5)")));
+    }
+    Ok(HalCommand::SetNightTrimStep { step })
+}
+
+fn parse_coex(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.len() != 1 {
+        return Err(err("usage: mzdctl coex <wifi|bt>"));
+    }
+    let wifi_priority = match args[0].to_ascii_lowercase().as_str() {
+        "wifi" | "0" => true,
+        "bt" | "coex" | "1" => false,
+        other => {
+            return Err(err(format!(
+                "invalid coex mode '{other}' (expected wifi|bt)"
+            )));
+        }
+    };
+    Ok(HalCommand::SetRadioCoex { wifi_priority })
 }
 
 fn parse_theme(args: &[&str]) -> Result<HalCommand, ParseError> {

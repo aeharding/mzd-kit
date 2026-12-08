@@ -16,6 +16,10 @@ pub const INPUT_FLAG_REPEAT: u8 = 1 << 1;
 pub const INPUT_FLAG_WAKE_CONSUMED: u8 = 1 << 2;
 pub const INPUT_FLAG_REVERSE_ACTIVE: u8 = 1 << 3;
 pub const INPUT_FLAG_STEALTH_DARK: u8 = 1 << 4;
+/// Layer 1 (`mzdd`) already applied this input directly to hardware (e.g., `RotaryId::Volume`,
+/// `CarKey::SwcVolUp`, `CarKey::SwcVolDown`, `CarKey::SwcMute`). Guests MUST NOT re-send
+/// `CmdAdjustVolume`/`CmdSetMute` when this bit is set.
+pub const INPUT_FLAG_L1_CONSUMED: u8 = 1 << 5;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

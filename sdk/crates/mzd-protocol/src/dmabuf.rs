@@ -1,10 +1,75 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Zero-copy `camera.sock` (`mzd-cam`) & `video.sock` (`mzd-vpu`) DMABUF C-ABI (`sdk/include/mzd.h`).
 
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::os::unix::io::RawFd;
 
 pub const MAX_DMABUF_FDS: usize = 16;
+
+/// Magic word for `/run/mzd/camera.shm` (`"GLPR"` little-endian).
+pub const CAM_SHM_MAGIC: u32 = 0x474C_5052;
+/// Fixed header size of `/run/mzd/camera.shm` in bytes (`struct mzd_cam_shm_hdr`).
+pub const CAM_SHM_HEADER_SIZE: usize = 64;
+/// `CamShmHeader::provider_kind` identifying `mzd-cam`.
+pub const CAM_SHM_PROVIDER_MZD_CAM: u32 = 3;
+/// `CamShmHeader::pixel_format` identifying 2-slot RGB565 ping-pong buffers.
+pub const CAM_PIXFMT_RGB565_PINGPONG: u32 = 1;
+/// `CamShmHeader::camera_signal_state` values (`0 = legacy/mock`, `1 = warming`, `2 = locked`).
+pub const CAM_SHM_SIGNAL_LEGACY: u32 = 0;
+pub const CAM_SHM_SIGNAL_WARMING: u32 = 1;
+pub const CAM_SHM_SIGNAL_LOCKED: u32 = 2;
+/// Byte offset of ping-pong slot 0 in `/run/mzd/camera.shm` (4 KiB page-aligned).
+pub const CAM_SHM_SLOT0_OFFSET: usize = 4_096;
+/// Byte stride between ping-pong slot 0 and slot 1 (`0xA9000`, 4 KiB-aligned `>= 720*480*2`).
+pub const CAM_SHM_SLOT_STRIDE_BYTES: usize = 692_224;
+/// Total size of `/run/mzd/camera.shm` (`4096 + 2 * 692224 = 1_388_544` bytes).
+pub const CAM_SHM_TOTAL_BYTES: usize = CAM_SHM_SLOT0_OFFSET + CAM_SHM_SLOT_STRIDE_BYTES * 2;
+
+/// Exact 64-byte header of `/run/mzd/camera.shm` (`struct mzd_cam_shm_hdr` in `sdk/include/mzd.h`).
+///
+/// Byte-for-byte compatible with `CamProjectionHeader` (`bsp/daemons/mzd-cam/cam_shm_rgb565.h`):
+/// - `provider_kind` @ offset `24` (`== 3` for `mzd-cam`)
+/// - `demand` @ offset `28` (`1` while failover/consumer requires SHM frames, `0` when idle)
+/// - `camera_signal_state` @ offset `36` (`0=legacy`, `1=warming`, `2=locked`)
+/// - `active_slot` @ offset `40` (`0` or `1`)
+/// - `pixel_format` @ offset `44` (`== 1` `CAM_PIXFMT_RGB565_PINGPONG`)
+/// - `slot_stride_bytes` @ offset `48` (`== 692224` `0xA9000`)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CamShmHeader {
+    pub magic: u32,
+    pub active: u32,
+    pub frame_seq: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps_x10: u32,
+    pub provider_kind: u32,
+    pub demand: u32,
+    pub direct_fb: u32,
+    pub camera_signal_state: u32,
+    pub active_slot: u32,
+    pub pixel_format: u32,
+    pub slot_stride_bytes: u32,
+    pub reserved_tail: [u32; 3],
+}
+
+const _: () = {
+    assert!(size_of::<CamShmHeader>() == CAM_SHM_HEADER_SIZE);
+    assert!(offset_of!(CamShmHeader, magic) == 0);
+    assert!(offset_of!(CamShmHeader, active) == 4);
+    assert!(offset_of!(CamShmHeader, frame_seq) == 8);
+    assert!(offset_of!(CamShmHeader, width) == 12);
+    assert!(offset_of!(CamShmHeader, height) == 16);
+    assert!(offset_of!(CamShmHeader, fps_x10) == 20);
+    assert!(offset_of!(CamShmHeader, provider_kind) == 24);
+    assert!(offset_of!(CamShmHeader, demand) == 28);
+    assert!(offset_of!(CamShmHeader, direct_fb) == 32);
+    assert!(offset_of!(CamShmHeader, camera_signal_state) == 36);
+    assert!(offset_of!(CamShmHeader, active_slot) == 40);
+    assert!(offset_of!(CamShmHeader, pixel_format) == 44);
+    assert!(offset_of!(CamShmHeader, slot_stride_bytes) == 48);
+    assert!(offset_of!(CamShmHeader, reserved_tail) == 52);
+};
 
 pub const DMABUF_CMD_REGISTER_V1: u32 = 1;
 pub const DMABUF_CMD_PRESENT: u32 = 2;

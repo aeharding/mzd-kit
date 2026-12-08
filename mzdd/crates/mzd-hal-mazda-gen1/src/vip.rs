@@ -1068,4 +1068,545 @@ mod tests {
             vec![HwBusEvent::IgnitionChanged(IgnitionState::Off)]
         );
     }
+
+    #[test]
+    fn replay_cold_boot_handshake_acc_only_0x00e2_and_bose_0x019b_boot_burst_deglitching() {
+        use mzd_protocol::{HalEvent, InterlockBlock, VolumeEventOrigin, INPUT_FLAG_L1_CONSUMED};
+        use mzdd_core::engine::{DrmFailoverMode, EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        // 1. Cold-boot VIP SPI handshake + ATOD battery + ACC-only 0x00e2=[0x00]
+        let mut framer = VipSpiFramer::new();
+        framer.enqueue_startup_handshake();
+        let mut link = VipLinkState::new();
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                stock_backup_verified: true,
+                ..EngineConfig::default()
+            },
+            rev,
+        );
+
+        // Drain 6-frame startup handshake with VIP ACKs
+        for _ in 0..6 {
+            let (_tx, sent) = framer.next_tx_frame();
+            assert!(sent);
+            let _ = framer.on_rx_frame(&FRAME_IDLE, true);
+            let (_tx2, sent2) = framer.next_tx_frame();
+            assert!(!sent2);
+            assert_eq!(framer.on_rx_frame(&FRAME_ACK, false), VipFrame::Ack);
+        }
+        assert!(framer.is_link_ready());
+
+        // Replay raw 20-byte wire frames from real Mazda3 CMU captures:
+        // t=50ms: MSG_SYS_HELLO (0x0002), MSG_VBS_READY (0x0144), MSG_ATOD_RESPONSE_1 (0x0081, 13.8V)
+        let trace_boot = [
+            (50u64, VipMessage::empty(MSG_SYS_HELLO).encode()),
+            (60u64, VipMessage::empty(MSG_VBS_READY).encode()),
+            (
+                80u64,
+                VipMessage::new(MSG_ATOD_RESPONSE_1, &741u16.to_le_bytes()).encode(),
+            ),
+            // ACC-only mode / bench CMU without CAN: 0x00e2 = [0x00] MUST NOT trigger AccOff!
+            (90u64, VipMessage::new(MSG_CAN_IGNITION, &[0x00]).encode()),
+        ];
+        let mut last_lc = None;
+        for (ts, wire) in trace_boot {
+            let VipFrame::Data(msg) = VipFrame::decode(&wire) else {
+                panic!("expected valid VIP wire frame");
+            };
+            let evs = link.handle_rx(msg, ts);
+            let out = eng.on_bus_events(&evs, ts);
+            for e in out.hal_events {
+                if matches!(e, HalEvent::Lifecycle { .. }) {
+                    last_lc = Some(e);
+                }
+            }
+        }
+        assert!(eng.snapshot(95).is_hal_ready());
+        assert!(eng.snapshot(95).is_acc_on());
+        assert!(!eng.power.quiescing);
+        assert!(matches!(
+            last_lc,
+            Some(HalEvent::Lifecycle {
+                can_reboot_stock: true,
+                can_uninstall: true,
+                interlock_block: InterlockBlock::None,
+                ..
+            })
+        ));
+
+        // 2. Bose 0x019c (AmpTypes=1) + double-0x019b boot burst (< 500 ms) -> ZERO unsolicited HUD!
+        // AmpStatus1: bit 2 = 1 (mask 0x04, val 0x01 -> Bose)
+        let amp1 = VipMessage::new(MSG_AMP_STATUS_1, &[0x04, 0x01]);
+        let _ = eng.on_bus_events(&link.handle_rx(amp1, 95), 95);
+        assert!(eng.audio.is_bose());
+
+        // AmpStatus2 continuation PID mask: bit 11 (volume) = (0x80 | 0x00, 0x10)
+        // bit 7 (navi_vol_active) + bit 11 (volume) = (0x80 | 0x00, 0x11)
+        let burst1 = VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x10, 24]);
+        let burst2 = VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x10, 26]);
+        let out_b1 = eng.on_bus_events(&link.handle_rx(burst1, 100), 100);
+        let out_b2 = eng.on_bus_events(&link.handle_rx(burst2, 240), 240);
+        for out in [&out_b1, &out_b2] {
+            let ui = out
+                .hal_events
+                .iter()
+                .find_map(|e| match e {
+                    HalEvent::VolumeUi(u) => Some(*u),
+                    _ => None,
+                })
+                .expect("VolumeUiEvent emitted");
+            assert!(
+                !ui.show_overlay,
+                "Bose 0x019b boot burst MUST NOT pop up volume HUD"
+            );
+            assert_eq!(ui.event_origin, VolumeEventOrigin::HardwareSync);
+        }
+        assert_eq!(eng.audio.media_volume(), 26);
+
+        // Stream switch echo to Nav (t=2000ms) stays silent (`show_overlay == false`)
+        let nav_echo = VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x11, 1, 28]);
+        let out_nav = eng.on_bus_events(&link.handle_rx(nav_echo, 2_000), 2_000);
+        let nav_ui = out_nav
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .expect("nav echo VolumeUi");
+        assert!(!nav_ui.show_overlay);
+        assert_eq!(nav_ui.display_stream, AudioStream::Nav);
+
+        // Real volume knob turn 55 ms later (t=2055ms) opens HUD immediately & sets L1_CONSUMED!
+        let knob_cw = VipMessage::new(MSG_VOLUME_ROTARY_CW, &[2]);
+        let out_knob = eng.on_bus_events(&link.handle_rx(knob_cw, 2_055), 2_055);
+        assert_ne!(
+            out_knob.input_events[0].flags & INPUT_FLAG_L1_CONSUMED,
+            0,
+            "Volume knob MUST carry INPUT_FLAG_L1_CONSUMED"
+        );
+        let knob_ui = out_knob
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .expect("knob VolumeUi");
+        assert!(knob_ui.show_overlay);
+        assert_eq!(knob_ui.event_origin, VolumeEventOrigin::UserKnob);
+        assert_eq!(knob_ui.display_stream, AudioStream::Nav);
+        assert_eq!(knob_ui.latched_stream, AudioStream::Nav);
+        assert_eq!(knob_ui.level, 30);
+
+        // Pressing SWC Mute while latched to Nav: music-only mute displays Media while keeping Nav latch!
+        let swc_mute = VipMessage::new(0x0090, &[1]);
+        let out_mute = eng.on_bus_events(&link.handle_rx(swc_mute, 2_100), 2_100);
+        assert_ne!(out_mute.input_events[0].flags & INPUT_FLAG_L1_CONSUMED, 0);
+        let mute_ui = out_mute
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .expect("mute VolumeUi");
+        assert!(mute_ui.show_overlay);
+        assert_eq!(mute_ui.event_origin, VolumeEventOrigin::UserMute);
+        assert_eq!(mute_ui.display_stream, AudioStream::Media);
+        assert_eq!(mute_ui.latched_stream, AudioStream::Nav);
+        assert!(mute_ui.music_muted);
+
+        // 3. Reverse via VIP 0x00c0 (byte[3]=1) debounces 180 ms and arms ReverseCamera failover,
+        //    then exits immediately when byte[3]=0.
+        let gpio_rev = VipMessage::new(MSG_GPIO_STATUS, &[0, 1, 0, 1]);
+        let _ = eng.on_bus_events(&link.handle_rx(gpio_rev, 3_000), 3_000);
+        assert!(!eng.snapshot(3_100).is_reverse());
+        let out_rev = eng.tick(3_180);
+        assert!(eng.snapshot(3_180).is_reverse());
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+        assert!(out_rev.bus_tx.contains(&HwBusCommand::CameraPower(true)));
+
+        let gpio_fwd = VipMessage::new(MSG_GPIO_STATUS, &[0, 1, 0, 0]);
+        let _ = eng.on_bus_events(&link.handle_rx(gpio_fwd, 3_500), 3_500);
+        assert!(!eng.snapshot(3_500).is_reverse());
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        // 4. Genuine ACC OFF via 0x0041 = [0x02] debounces 6 s crank-sag tolerance, then quiesces!
+        let acc_off = VipMessage::new(MSG_SYS_POWER_STATE, &[0x02]);
+        let _ = eng.on_bus_events(&link.handle_rx(acc_off, 4_000), 4_000);
+        assert!(!eng.snapshot(4_000).is_acc_on());
+        assert!(
+            !eng.power.quiescing,
+            "crank-sag debounce must hold before 6s"
+        );
+        let _ = eng.tick(9_999);
+        assert!(!eng.power.quiescing);
+        let out_acc = eng.tick(10_000);
+        assert!(eng.power.quiescing);
+        assert!(out_acc
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::ShutdownRequested { .. })));
+    }
+
+    #[test]
+    fn replay_sanitized_mazda3_gen1_golden_silicon_trace() {
+        use crate::lvds_uart::{encode_brightness_cmd, LVDS_COLD_WAKE_FRAMES};
+        use mzd_protocol::{
+            HalCommand, HalEvent, IgnitionState, InterlockBlock, VolumeEventOrigin,
+            GUEST_CAP_REVERSE_RENDER,
+        };
+        use mzdd_core::engine::{DrmFailoverMode, EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        fn decode_hex_frame(hex: &str) -> [u8; VIP_FRAME_LEN] {
+            assert_eq!(hex.len(), VIP_FRAME_LEN * 2);
+            let mut out = [0u8; VIP_FRAME_LEN];
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            out
+        }
+        fn parse_vip_hex(hex: &str) -> VipMessage {
+            match VipFrame::decode(&decode_hex_frame(hex)) {
+                VipFrame::Data(m) => m,
+                other => panic!("expected VipFrame::Data for {hex}, got {other:?}"),
+            }
+        }
+        fn encode_hex(bytes: &[u8]) -> String {
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            s
+        }
+
+        let mut link = VipLinkState::new();
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                bose_amp: true,
+                stock_backup_verified: true,
+                ..EngineConfig::default()
+            },
+            rev,
+        );
+
+        // 1. Cold-boot 6-frame VIP TX handshake matches exact golden wire hex
+        link.enqueue_startup_handshake();
+        let expected_tx = [
+            "3000000000000000000000000000000000000030",
+            "4300013100000000000000000000000000000075",
+            "5000013100000000000000000000000000000082",
+            "5100013000000000000000000000000000000082",
+            "0200000000000000000000000000000000000002",
+            "6001000000000000000000000000000000000061",
+        ];
+        for exp in expected_tx {
+            let msg = link.next_tx_frame().expect("handshake frame");
+            assert_eq!(encode_hex(&msg.encode()), exp);
+        }
+
+        // 2. Real bench VIP RX burst: 0x0002, 0x00c0, 0x00e2=[0x00] (ACC-only!), 0x0175
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("0200000000000000000000000000000000000002"),
+                930,
+            ),
+            930,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("c0000801000100010001000000000000000000cc"),
+                940,
+            ),
+            940,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("e2000100000000000000000000000000000000e3"),
+                945,
+            ),
+            945,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("750104020fffff00000000000000000000000089"),
+                1_010,
+            ),
+            1_010,
+        );
+        assert!(eng.snapshot(1_010).is_acc_on());
+        assert_eq!(eng.power.ignition, IgnitionState::Off);
+        assert!(!eng.power.quiescing);
+
+        // 3. Pre-DRM dark invariant (t=1250ms) -> CmdGuestReady (t=1605ms) -> exact 4-frame LVDS wake + PWM
+        assert_eq!(eng.effective_lvds_pwm(), 0);
+        assert!(!eng.is_display_modeset_ready());
+        let _ = eng.on_guest_count_changed(1, 1_600);
+        let (_, ready_out) = eng.handle_command_from_peer(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER,
+            },
+            Some(1001),
+            1,
+            1_605,
+        );
+        assert!(eng.is_guest_ready());
+        assert!(eng.is_display_modeset_ready());
+        assert_eq!(ready_out.healthy_file_state, Some(true));
+        assert!(ready_out.lvds_wake_requested);
+        assert_eq!(encode_hex(LVDS_COLD_WAKE_FRAMES[0]), "7980950100");
+        assert_eq!(encode_hex(LVDS_COLD_WAKE_FRAMES[1]), "7990950100");
+        assert_eq!(encode_hex(LVDS_COLD_WAKE_FRAMES[2]), "799006014f");
+        assert_eq!(
+            encode_hex(LVDS_COLD_WAKE_FRAMES[3]),
+            "7904000601010102000088"
+        );
+        assert_eq!(
+            encode_hex(&encode_brightness_cmd(5000)),
+            "7904000601010200881322"
+        );
+
+        // 4. Drive #8 Bose 0x019b boot double-burst (t=1728, 1776ms) -> BOTH suppressed
+        let b1 = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("9b0104821000090000000000000000000000003b"),
+                1_728,
+            ),
+            1_728,
+        );
+        let ui1 = b1
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!ui1.show_overlay);
+        assert_eq!(ui1.event_origin, VolumeEventOrigin::HardwareSync);
+        assert_eq!(ui1.level, 9);
+        assert!(!ui1.music_muted);
+
+        let b2 = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("9b0104821001090000000000000000000000003c"),
+                1_776,
+            ),
+            1_776,
+        );
+        let ui2 = b2
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!ui2.show_overlay);
+        assert_eq!(ui2.event_origin, VolumeEventOrigin::HardwareSync);
+        assert_eq!(ui2.level, 9);
+        assert!(ui2.music_muted);
+
+        // 5. Real ATOD 12V battery request & response (raw=643 -> 11,996 mV exact, clears StaleVip)
+        let atod_req = VipMessage::new(MSG_ATOD_REQUEST_1, &[ATOD_BATTERY_CHANNEL]);
+        assert_eq!(
+            encode_hex(&atod_req.encode()),
+            "8000010300000000000000000000000000000084"
+        );
+        let atod_out = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("8100028302000000000000000000000000000008"),
+                2_015,
+            ),
+            2_015,
+        );
+        assert_eq!(eng.snapshot(2_015).battery_mv, 11_996);
+        assert!(atod_out.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Lifecycle {
+                interlock_block: InterlockBlock::None,
+                ..
+            }
+        )));
+
+        // Still awake in ACC-only mode past t=10s (after periodic 0x0039 noise)
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("39000475e5000000000000000000000000000097"),
+                3_530,
+            ),
+            3_530,
+        );
+        let t10 = eng.tick(10_000);
+        assert!(eng.snapshot(10_000).is_acc_on());
+        assert!(!eng.power.quiescing);
+        assert!(t10.bus_tx.contains(&HwBusCommand::CameraPower(true)));
+
+        // 6. Drive #9a Nav-latch + Nav knob turn + prompt-end silent Media + 0x01aa music mute
+        let n1 = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("9b0105821100011600000000000000000000004b"),
+                11_000,
+            ),
+            11_000,
+        );
+        let n1_ui = n1
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!n1_ui.show_overlay);
+        assert_eq!(n1_ui.latched_stream, AudioStream::Nav);
+
+        let n2 = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("9b0105821100011900000000000000000000004e"),
+                11_060,
+            ),
+            11_060,
+        );
+        let n2_ui = n2
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(n2_ui.show_overlay);
+        assert_eq!(n2_ui.display_stream, AudioStream::Nav);
+        assert_eq!(n2_ui.latched_stream, AudioStream::Nav);
+        assert_eq!(n2_ui.level, 25);
+
+        let pe = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("9b01048210000e00000000000000000000000040"),
+                12_240,
+            ),
+            12_240,
+        );
+        let pe_ui = pe
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!pe_ui.show_overlay);
+        assert_eq!(
+            pe_ui.display_stream,
+            AudioStream::Nav,
+            "prompt-end silent Media must not mutate still-open Nav slider"
+        );
+        assert_eq!(pe_ui.latched_stream, AudioStream::Nav);
+        assert_eq!(eng.audio.media_volume(), 14);
+
+        let mu = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("aa010102000000000000000000000000000000ae"),
+                12_400,
+            ),
+            12_400,
+        );
+        let mu_ui = mu
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert!(mu_ui.music_muted);
+        assert_eq!(mu_ui.latched_stream, AudioStream::Nav);
+        assert_eq!(mu_ui.display_stream, AudioStream::Media);
+
+        // 7. FMVSS 111 GPIO43 Reverse -> CmdReversePresented -> SIGKILL failover -> CmdClaimDrmMaster 500ms grace -> Respawn -> Clear
+        let rev_in = eng.on_gpio43_edge(true, 15_000);
+        assert!(eng.snapshot(15_000).is_reverse());
+        assert!(rev_in.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Reverse {
+                engaged: true,
+                source: mzd_protocol::ReverseSource::Gpio
+            }
+        )));
+        let (_, _) =
+            eng.handle_command_from_peer(HalCommand::ReversePresented, Some(1001), 1, 15_010);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        let crash_out = eng.on_peer_disconnected(1, true, false, 0, 16_000);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+        assert_eq!(crash_out.healthy_file_state, Some(false));
+
+        let _ = eng.on_guest_count_changed(1, 17_490);
+        let (_, claim_out) =
+            eng.handle_command_from_peer(HalCommand::ClaimDrmMaster, Some(1002), 2, 17_500);
+        assert_eq!(claim_out.drm_failover_mode, Some(DrmFailoverMode::Off));
+        // 260ms after ClaimDrmMaster (< 500ms GC2000 cold-EGL grace): respawned Guest must NOT be evicted!
+        let _ = eng.tick(17_755);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+        let (_, respawn_out) = eng.handle_command_from_peer(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER,
+            },
+            Some(1002),
+            2,
+            17_760,
+        );
+        assert_eq!(respawn_out.healthy_file_state, Some(true));
+        assert!(eng.snapshot(17_760).is_reverse());
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        let _ = eng.on_gpio43_edge(false, 19_000);
+        assert!(!eng.snapshot(19_000).is_reverse());
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        // 8. Genuine ACC-OFF (0x0044 [02,00] + 0x0041 [02,00]) -> 6s crank-sag debounce -> quiesce -> ACC-ON return (0x0041 [01,00])
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("4400020200000000000000000000000000000048"),
+                20_000,
+            ),
+            20_000,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("4100020200000000000000000000000000000045"),
+                20_020,
+            ),
+            20_020,
+        );
+        assert!(!eng.snapshot(20_020).is_acc_on());
+        let q_out = eng.tick(26_000);
+        assert!(eng.power.quiescing);
+        assert!(q_out
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::ShutdownRequested { .. })));
+
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                parse_vip_hex("4100020100000000000000000000000000000044"),
+                26_100,
+            ),
+            26_100,
+        );
+        assert!(eng.snapshot(26_100).is_acc_on());
+        assert!(!eng.power.quiescing);
+    }
 }

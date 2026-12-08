@@ -11,7 +11,8 @@
 
 use mzd_protocol::{
     runtime_dir, CameraSignalState, CapabilitySupport, GuestStorageBacking, HalCommand,
-    IgnitionState, RadioBand, ReverseSource, SimInject, VehicleGear, VideoStandard, ENV_GUEST_DIR,
+    IgnitionState, RadioBand, ReverseSource, SimInject, VehicleGear, VehicleRegion, VideoStandard,
+    ENV_GUEST_DIR,
 };
 use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
 use mzdd_core::power::{PowerConfig, PREWAKE_DEFAULT_HOLD_MS};
@@ -181,10 +182,15 @@ fn main() {
     let cfg = EngineConfig {
         board_id: "mazda-gen1-sim".to_string(),
         bose_amp: args.bose_amp,
+        has_backup_camera: true,
+        has_hud: args.hud_verified,
+        region: VehicleRegion::NorthAmerica,
+        boot1_bytes: 16 * 1024 * 1024,
         allow_sim_inject: true,
         guest_storage_path: args.guest_dir.to_string_lossy().into_owned(),
         guest_storage_backing: GuestStorageBacking::Removable,
         guest_storage_quota_bytes: 256 * 1024 * 1024,
+        hw_prefs_path: Some(args.run_dir.join("hw-prefs.cfg")),
         power: PowerConfig {
             prewake_enabled: args.prewake,
             prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
@@ -226,12 +232,12 @@ fn main() {
     let mut last_wdi_ms = 0u64;
 
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
-        let timeout_ms =
-            if server.engine.backlight.is_ramping() || args.script != DrivingScript::Idle {
-                16
-            } else {
-                50
-            };
+        let now_before = server.monotonic_ms();
+        let timeout_ms = if args.script != DrivingScript::Idle {
+            server.engine.next_poll_timeout_ms(now_before).min(16)
+        } else {
+            server.engine.next_poll_timeout_ms(now_before).min(50)
+        };
         server.wait_readable(timeout_ms);
         let _ = server.poll_sockets();
         run_script_step(&mut server, args.script, &mut script_step);
@@ -244,9 +250,15 @@ fn main() {
             server.publish_shm();
         }
         let mut tick = server.engine.tick(now_ms);
+        if let Some(pid) = tick.evict_guest_pid.take() {
+            server.drop_clients_by_pid(pid);
+        }
         if !tick.hal_events.is_empty()
             || !tick.input_events.is_empty()
             || tick.drm_failover_changed.is_some()
+            || tick.drm_failover_mode.is_some()
+            || tick.healthy_file_state.is_some()
+            || tick.persist_hw_prefs
             || tick.sync_guest_storage
         {
             server.dispatch_outputs(&mut tick);
@@ -289,6 +301,7 @@ mod tests {
             power: PowerConfig::default(),
             oem_policy: OemBusTxPolicy::default(),
             stock_backup_verified: true,
+            ..EngineConfig::default()
         };
         let mut engine = MzdCoreEngine::new(cfg, rev);
         engine.set_hal_ready(true);

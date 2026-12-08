@@ -9,6 +9,7 @@
 //! - 25 ms smooth wake on Commander/Touch/Nav/Call/Daylight with first-blip wake consumption.
 //! - Unconditional `0 ms` FMVSS 111 Reverse override (never consumed, never dark).
 
+use crate::prefs::HwPrefs;
 use mzd_protocol::{HalEvent, NightModePolicy};
 
 /// Maximum Mazda Gen-1 LVDS UART1 backlight PWM value (`0..=10000`, `0.01%` duty units).
@@ -113,6 +114,7 @@ enum RampKind {
 pub struct BacklightController {
     day_percent: u8,
     night_percent: u8,
+    night_trim_step: Option<i8>,
     policy: NightModePolicy,
     can_night_mode: bool,
     dimmer_level: u8,
@@ -140,6 +142,7 @@ impl BacklightController {
         let mut s = Self {
             day_percent: 50,   // Stock DP0 = 5000 PWM
             night_percent: 50, // Stock NP0 = 150 PWM
+            night_trim_step: Some(0),
             policy: NightModePolicy::Auto,
             can_night_mode: false,
             dimmer_level: 0,
@@ -177,9 +180,59 @@ impl BacklightController {
         }
     }
 
+    pub fn night_policy(&self) -> NightModePolicy {
+        self.policy
+    }
+
+    pub fn day_percent(&self) -> u8 {
+        self.day_percent
+    }
+
+    pub fn night_percent(&self) -> u8 {
+        self.night_percent
+    }
+
+    pub fn night_trim_step(&self) -> Option<i8> {
+        self.night_trim_step
+    }
+
+    pub fn auto_off_timeout_s(&self) -> u16 {
+        self.auto_off_timeout_s
+    }
+
+    pub fn wake_for_nav(&self) -> bool {
+        self.wake_for_nav
+    }
+
+    /// Hydrate display preferences from persisted [`HwPrefs`].
+    pub fn apply_prefs(&mut self, prefs: &HwPrefs) {
+        self.policy = prefs.night_mode;
+        self.day_percent = prefs.day_pct.min(100);
+        self.night_percent = prefs.night_pct.min(100);
+        self.night_trim_step = prefs.night_trim_step.map(|s| s.clamp(-5, 5));
+        self.auto_off_timeout_s = prefs.screen_off_timeout_s;
+        self.wake_for_nav = prefs.wake_for_nav;
+        if !self.screen_off && (!self.stealth_dark || self.reverse_active) {
+            self.snap_awake();
+        }
+    }
+
     fn target_awake_pwm(&self) -> u16 {
-        let pct = self.active_percent_setting();
-        let pwm = percent_to_stock_pwm(pct, self.effective_night_mode(), self.reverse_active);
+        let is_night = self.effective_night_mode();
+        let pwm = if is_night {
+            if let Some(step) = self.night_trim_step {
+                let idx = (step.clamp(-5, 5) + 5) as usize;
+                if self.reverse_active {
+                    STOCK_NIGHT_CAMERA_CURVE[idx].max(REVERSE_MIN_NIGHT_PWM)
+                } else {
+                    STOCK_NIGHT_CURVE[idx]
+                }
+            } else {
+                percent_to_stock_pwm(self.night_percent, true, self.reverse_active)
+            }
+        } else {
+            percent_to_stock_pwm(self.day_percent, false, self.reverse_active)
+        };
         if self.reverse_active && self.stealth_dark {
             pwm.max(PREWAKE_REVERSE_MIN_PWM)
         } else {
@@ -267,6 +320,7 @@ impl BacklightController {
         let clamped = percent.min(100);
         if self.effective_night_mode() {
             self.night_percent = clamped;
+            self.night_trim_step = None;
         } else {
             self.day_percent = clamped;
         }
@@ -276,9 +330,29 @@ impl BacklightController {
         }
     }
 
-    /// Set brightness using Stock Mazda `-5..=+5` step index.
+    /// Set brightness using Stock Mazda `-5..=+5` step index for the active Day/Night regime.
     pub fn set_stock_step(&mut self, step: i8, now_ms: u64) {
-        self.set_percent(stock_step_to_percent(step), now_ms);
+        let clamped = step.clamp(-5, 5);
+        if self.effective_night_mode() {
+            self.set_night_trim_step(clamped, now_ms);
+        } else {
+            self.set_percent(stock_step_to_percent(clamped), now_ms);
+        }
+    }
+
+    /// Set dedicated Stock `74.00.324A` Night brightness trim step (`-5..=+5`, `STOCK_NIGHT_CURVE`)
+    /// without altering the Day brightness setting.
+    pub fn set_night_trim_step(&mut self, step: i8, now_ms: u64) {
+        let clamped = step.clamp(-5, 5);
+        self.night_trim_step = Some(clamped);
+        self.night_percent = stock_step_to_percent(clamped);
+        self.last_activity_ms = now_ms;
+        if self.effective_night_mode()
+            && !self.screen_off
+            && (!self.stealth_dark || self.reverse_active)
+        {
+            self.snap_awake();
+        }
     }
 
     pub fn set_night_policy(&mut self, policy: NightModePolicy, now_ms: u64) {

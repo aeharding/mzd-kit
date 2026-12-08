@@ -32,13 +32,12 @@ pub const ENV_GUEST_ID: &str = "MZD_GUEST_ID";
 pub const ENV_GUEST_DIR: &str = "MZD_GUEST_DIR";
 
 pub const STATE_SHM_FILE: &str = "state.shm";
+pub const CAM_SHM_FILE: &str = "camera.shm";
 pub const INPUT_SOCK_FILE: &str = "input.sock";
 pub const HAL_SOCK_FILE: &str = "hal.sock";
 pub const CAMERA_SOCK_FILE: &str = "camera.sock";
 pub const VIDEO_SOCK_FILE: &str = "video.sock";
 pub const VPU_STREAM_SOCK_FILE: &str = "vpu-stream.sock";
-pub const CARPLAY_SOCK_FILE: &str = "carplay.sock";
-pub const CARPLAY_HID_SOCK_FILE: &str = "carplay-hid.sock";
 pub const HEALTHY_FILE: &str = "healthy";
 
 /// Hard upper bound on a single `hal.sock` frame payload (`16 KiB`).
@@ -73,6 +72,10 @@ pub fn default_state_shm_path() -> PathBuf {
     runtime_dir().join(STATE_SHM_FILE)
 }
 
+pub fn default_camera_shm_path() -> PathBuf {
+    runtime_dir().join(CAM_SHM_FILE)
+}
+
 pub fn default_input_sock_path() -> PathBuf {
     runtime_dir().join(INPUT_SOCK_FILE)
 }
@@ -89,27 +92,31 @@ pub fn default_video_sock_path() -> PathBuf {
     runtime_dir().join(VIDEO_SOCK_FILE)
 }
 
-pub fn default_carplay_sock_path() -> PathBuf {
-    runtime_dir().join(CARPLAY_SOCK_FILE)
+pub fn default_vpu_stream_sock_path() -> PathBuf {
+    runtime_dir().join(VPU_STREAM_SOCK_FILE)
 }
 
 pub use dmabuf::{
-    CameraSignalState, DmabufEvent, DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease,
-    DmabufStop, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, MAX_DMABUF_FDS, PRESENT_FLAG_CAM_SIGNAL,
-    PRESENT_FLAG_RIGHT_EDGE_LUMA,
+    CamShmHeader, CameraSignalState, DmabufEvent, DmabufPresent, DmabufRegV1, DmabufRegV2,
+    DmabufRelease, DmabufStop, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC,
+    CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LEGACY, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_WARMING,
+    CAM_SHM_SLOT0_OFFSET, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, FOURCC_NV12, FOURCC_RG16,
+    FOURCC_YU12, MAX_DMABUF_FDS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA,
 };
 pub use hal::{
     tlv_tags, AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, BluetoothDevice,
-    CapabilitySupport, GuestStorageBacking, GuestStorageInfo, HalAck, HalClient, HalCommand,
-    HalConn, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, HalServer, HudGuidanceSource,
-    IgnitionState, InterlockBlock, MzdClient, MzdHalHdr, NightModePolicy, ProtocolError, RadioBand,
-    ReverseSource, ShutdownReason, SimInject, VehicleGear, VehicleSettingDescriptor,
-    VehicleSettingValue, VideoStandard, MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER,
+    CapabilitySupport, DrmYieldReason, GuestStorageBacking, GuestStorageInfo, HalAck, HalClient,
+    HalCommand, HalConn, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, HalServer,
+    HudGuidanceSource, IgnitionState, InterlockBlock, MzdClient, MzdHalHdr, NightModePolicy,
+    ProtocolError, RadioBand, ReverseSource, ShutdownReason, SimInject, VehicleGear, VehicleRegion,
+    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
+    VolumeEventOrigin, VolumeUiEvent, GUEST_CAP_REVERSE_RENDER, MZD_HAL_HDR_SIZE,
+    MZD_HAL_MAGIC_VER,
 };
 pub use input::{
     CarKey, InputClient, InputKind, InputPhase, InputServer, MzdInputEvent, RotaryId,
-    INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
-    INPUT_FLAG_WAKE_CONSUMED,
+    INPUT_FLAG_L1_CONSUMED, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
+    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
 };
 pub use shm::{
     MzdFlags, MzdStateShm, StateShmReader, StateShmWriter, StateSnapshot, MZD_STATE_MAGIC,

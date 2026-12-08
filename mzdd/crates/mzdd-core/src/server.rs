@@ -14,11 +14,13 @@
 
 use crate::engine::{EngineStepOutput, MzdCoreEngine};
 use mzd_protocol::{
-    AckStatus, HalAck, HalConn, HalEvent, HalFrame, HalServer, InputServer, MzdInputEvent,
-    ProtocolError, StateShmWriter, HAL_SOCK_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
+    AckStatus, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalServer, InputServer,
+    MzdInputEvent, ProtocolError, StateShmWriter, HAL_SOCK_FILE, HEALTHY_FILE, INPUT_SOCK_FILE,
+    STATE_SHM_FILE,
 };
-use std::fs;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,6 +170,59 @@ pub fn sync_guest_directory(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Atomically create or unlink `$MZD_RUN_DIR/healthy` (Fork A: Layer-1-only writer;
+/// uses `O_CREAT | O_EXCL | O_NOFOLLOW` `0644` + `fsync` + `rename` + dir `fsync`).
+pub fn sync_healthy_sentinel(run_dir: &Path, healthy: bool) -> io::Result<()> {
+    let target = run_dir.join(HEALTHY_FILE);
+    if healthy {
+        let tmp = run_dir.join(format!(".{HEALTHY_FILE}.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o644)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&tmp)?;
+            f.write_all(b"ready\n")?;
+            f.sync_all()?;
+        }
+        if let Err(e) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    } else if let Err(e) = fs::remove_file(&target) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
+        }
+    }
+    if let Ok(d) = File::open(run_dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Per-connection metadata tracked by [`MzdRuntimeServer`] for Fork A/C Guest ownership.
+pub struct ClientSlot {
+    pub id: u64,
+    pub conn: HalConn,
+    pub peer_pid: Option<libc::pid_t>,
+    pub sent_guest_lifecycle: bool,
+    pub sent_utility_cmd: bool,
+}
+
+#[inline]
+fn is_guest_lifecycle_command(cmd: &HalCommand) -> bool {
+    matches!(
+        cmd,
+        HalCommand::GuestReady { .. }
+            | HalCommand::ClaimDrmMaster
+            | HalCommand::GuestHeartbeat { .. }
+            | HalCommand::ReversePresented
+            | HalCommand::DrmYielded
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn epoll_add_fd(epfd: RawFd, fd: RawFd) {
     if epfd >= 0 {
@@ -196,11 +251,13 @@ pub struct MzdRuntimeServer {
     pub shm: StateShmWriter,
     pub input_server: InputServer,
     pub hal_server: HalServer,
-    pub clients: Vec<HalConn>,
+    pub clients: Vec<ClientSlot>,
+    next_client_id: u64,
     pub wakeup: WakeupSignal,
     wakeup_closed: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     epfd: RawFd,
+    run_dir: PathBuf,
     guest_dir: PathBuf,
     started: Instant,
 }
@@ -211,6 +268,8 @@ impl MzdRuntimeServer {
     pub fn bind(run_dir: &Path, guest_dir: PathBuf, engine: MzdCoreEngine) -> io::Result<Self> {
         fs::create_dir_all(run_dir)?;
         let _ = fs::create_dir_all(&guest_dir);
+        // Clear any stale `/run/mzd/healthy` from a previous boot/crash before a Guest is ready.
+        let _ = sync_healthy_sentinel(run_dir, false);
 
         let shm_path = run_dir.join(STATE_SHM_FILE);
         let input_path = run_dir.join(INPUT_SOCK_FILE);
@@ -235,10 +294,12 @@ impl MzdRuntimeServer {
             input_server,
             hal_server,
             clients: Vec::with_capacity(MAX_HAL_CLIENTS),
+            next_client_id: 1,
             wakeup,
             wakeup_closed: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             epfd,
+            run_dir: run_dir.to_path_buf(),
             guest_dir,
             started: Instant::now(),
         })
@@ -257,27 +318,49 @@ impl MzdRuntimeServer {
         self.shm.publish(&snap);
     }
 
+    /// Drop any open `hal.sock` connections belonging to an evicted PID (`SO_PEERCRED`).
+    pub fn drop_clients_by_pid(&mut self, pid: libc::pid_t) {
+        let mut idx = self.clients.len();
+        while idx > 0 {
+            idx -= 1;
+            if self.clients[idx].peer_pid == Some(pid) {
+                let slot = self.clients.remove(idx);
+                #[cfg(target_os = "linux")]
+                epoll_del_fd(self.epfd, slot.conn.raw_fd());
+                drop(slot);
+            }
+        }
+    }
+
     /// Broadcast one HAL event, cleanly evicting any dead peers (removing them from `epoll` and
-    /// immediately notifying `engine.on_guest_count_changed` so DRM failover NEVER misses a crash!).
+    /// immediately notifying `engine.on_peer_disconnected` so DRM failover NEVER misses a crash!).
     pub fn broadcast_event(&mut self, ev: &HalEvent) {
         let frame = HalFrame::Event(ev.clone());
         let mut dead = Vec::new();
         for (idx, c) in self.clients.iter().enumerate() {
-            if c.send_frame(&frame).is_err() {
+            if c.conn.send_frame(&frame).is_err() {
                 dead.push(idx);
             }
         }
         if !dead.is_empty() {
-            for idx in dead.into_iter().rev() {
-                let conn = self.clients.remove(idx);
-                #[cfg(target_os = "linux")]
-                epoll_del_fd(self.epfd, conn.raw_fd());
-                drop(conn);
-            }
             let now_ms = self.monotonic_ms();
-            let _ = self
-                .engine
-                .on_guest_count_changed(self.clients.len(), now_ms);
+            let mut removed = Vec::with_capacity(dead.len());
+            for idx in dead.into_iter().rev() {
+                let slot = self.clients.remove(idx);
+                #[cfg(target_os = "linux")]
+                epoll_del_fd(self.epfd, slot.conn.raw_fd());
+                removed.push((slot.id, slot.sent_guest_lifecycle, slot.sent_utility_cmd));
+                drop(slot);
+            }
+            let remaining = self.clients.len();
+            for (cid, sent_lc, sent_util) in removed {
+                let step = self
+                    .engine
+                    .on_peer_disconnected(cid, sent_lc, sent_util, remaining, now_ms);
+                if let Some(healthy) = step.healthy_file_state {
+                    let _ = sync_healthy_sentinel(&self.run_dir, healthy);
+                }
+            }
             self.publish_shm();
         }
     }
@@ -287,9 +370,19 @@ impl MzdRuntimeServer {
         self.input_server.broadcast(ev);
     }
 
-    /// Dispatch and consume IPC-facing outputs (`input_events`, `hal_events`, `sync_guest_storage`)
-    /// exactly ONCE and publish updated `state.shm`.
+    /// Dispatch and consume IPC-facing outputs (`input_events`, `hal_events`, `healthy_file_state`,
+    /// `persist_hw_prefs`, `sync_guest_storage`) exactly ONCE and publish updated `state.shm`.
     pub fn dispatch_outputs(&mut self, out: &mut EngineStepOutput) {
+        if let Some(healthy) = out.healthy_file_state.take() {
+            let _ = sync_healthy_sentinel(&self.run_dir, healthy);
+        }
+        if out.persist_hw_prefs {
+            out.persist_hw_prefs = false;
+            if let Some(path) = self.engine.hw_prefs_path().map(Path::to_path_buf) {
+                let prefs = self.engine.export_hw_prefs();
+                let _ = prefs.save_file_atomic(&path);
+            }
+        }
         for ev in out.input_events.drain(..) {
             self.broadcast_input(&ev);
         }
@@ -338,7 +431,7 @@ impl MzdRuntimeServer {
         let mut n = 2usize;
         for c in self.clients.iter().take(MAX_HAL_CLIENTS) {
             fds[n] = libc::pollfd {
-                fd: c.raw_fd(),
+                fd: c.conn.raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
@@ -371,6 +464,7 @@ impl MzdRuntimeServer {
                 drop(conn);
                 continue;
             }
+            let peer_pid = conn.peer_pid();
             let hello = self.engine.build_hello();
             if conn.send_hello(hello).is_err() {
                 continue;
@@ -383,9 +477,17 @@ impl MzdRuntimeServer {
                 }
             }
             if ok {
+                let cid = self.next_client_id;
+                self.next_client_id = self.next_client_id.wrapping_add(1).max(1);
                 #[cfg(target_os = "linux")]
                 epoll_add_fd(self.epfd, conn.raw_fd());
-                self.clients.push(conn);
+                self.clients.push(ClientSlot {
+                    id: cid,
+                    conn,
+                    peer_pid,
+                    sent_guest_lifecycle: false,
+                    sent_utility_cmd: false,
+                });
                 count_changed = true;
             }
         }
@@ -399,18 +501,44 @@ impl MzdRuntimeServer {
         let mut dead_indices = Vec::new();
         for idx in 0..self.clients.len() {
             for _ in 0..32 {
-                match self.clients[idx].try_recv() {
+                match self.clients[idx].conn.try_recv() {
                     Ok(Some(HalFrame::Command { id, want_ack, cmd })) => {
-                        let (ack, step) = self.engine.handle_command(cmd, now_ms);
+                        if is_guest_lifecycle_command(&cmd) {
+                            self.clients[idx].sent_guest_lifecycle = true;
+                        } else if !self.clients[idx].sent_guest_lifecycle {
+                            self.clients[idx].sent_utility_cmd = true;
+                        }
+                        let cid = self.clients[idx].id;
+                        let peer_pid = self.clients[idx].peer_pid;
+                        let (ack, mut step) = self
+                            .engine
+                            .handle_command_from_peer(cmd, peer_pid, cid, now_ms);
                         if step.drm_failover_changed == Some(false) {
                             on_yield_drm();
                         }
+                        // Sync `/run/mzd/healthy` & `state.shm` strictly BEFORE sending `Ack::Ok`!
+                        if let Some(healthy) = step.healthy_file_state.take() {
+                            let _ = sync_healthy_sentinel(&self.run_dir, healthy);
+                        }
                         self.publish_shm();
-                        if want_ack && self.clients[idx].send_ack(id, ack).is_err() {
+                        let mut send_failed = false;
+                        for ev in step.unicast_events.drain(..) {
+                            if self.clients[idx].conn.send_event(ev).is_err() {
+                                send_failed = true;
+                                break;
+                            }
+                        }
+                        if !send_failed
+                            && want_ack
+                            && self.clients[idx].conn.send_ack(id, ack).is_err()
+                        {
+                            send_failed = true;
+                        }
+                        merge_step(&mut agg, step);
+                        if send_failed {
                             dead_indices.push(idx);
                             break;
                         }
-                        merge_step(&mut agg, step);
                     }
                     Ok(Some(_other)) => {
                         let bad = HalAck {
@@ -418,7 +546,7 @@ impl MzdRuntimeServer {
                             detail: "expected command frame".to_string(),
                             persisted: false,
                         };
-                        let _ = self.clients[idx].send_ack(0, bad);
+                        let _ = self.clients[idx].conn.send_ack(0, bad);
                     }
                     Ok(None) => break,
                     Err(ProtocolError::UnknownOpcode(_)) => {
@@ -427,7 +555,7 @@ impl MzdRuntimeServer {
                             detail: "unknown opcode".to_string(),
                             persisted: false,
                         };
-                        let _ = self.clients[idx].send_ack(0, ack);
+                        let _ = self.clients[idx].conn.send_ack(0, ack);
                     }
                     Err(_) => {
                         dead_indices.push(idx);
@@ -440,19 +568,24 @@ impl MzdRuntimeServer {
         if !dead_indices.is_empty() {
             dead_indices.sort_unstable();
             dead_indices.dedup();
+            let mut removed = Vec::with_capacity(dead_indices.len());
             for idx in dead_indices.into_iter().rev() {
-                let conn = self.clients.remove(idx);
+                let slot = self.clients.remove(idx);
                 #[cfg(target_os = "linux")]
-                epoll_del_fd(self.epfd, conn.raw_fd());
-                drop(conn);
+                epoll_del_fd(self.epfd, slot.conn.raw_fd());
+                removed.push((slot.id, slot.sent_guest_lifecycle, slot.sent_utility_cmd));
+                drop(slot);
             }
-            let out = self
-                .engine
-                .on_guest_count_changed(self.clients.len(), now_ms);
-            merge_step(&mut agg, out);
+            let remaining = self.clients.len();
+            for (cid, sent_lc, sent_util) in removed {
+                let out = self
+                    .engine
+                    .on_peer_disconnected(cid, sent_lc, sent_util, remaining, now_ms);
+                merge_step(&mut agg, out);
+            }
         }
 
-        // Dispatch & consume hal_events / input_events / sync_guest_storage exactly ONCE!
+        // Dispatch & consume hal_events / input_events / healthy / prefs / sync_guest_storage ONCE!
         self.dispatch_outputs(&mut agg);
         agg
     }
@@ -461,6 +594,7 @@ impl MzdRuntimeServer {
 impl Drop for MzdRuntimeServer {
     fn drop(&mut self) {
         self.wakeup_closed.store(true, Ordering::Release);
+        let _ = sync_healthy_sentinel(&self.run_dir, false);
         #[cfg(target_os = "linux")]
         if self.epfd >= 0 {
             unsafe { libc::close(self.epfd) };
@@ -470,6 +604,7 @@ impl Drop for MzdRuntimeServer {
 
 pub fn merge_step(dst: &mut EngineStepOutput, mut src: EngineStepOutput) {
     dst.hal_events.append(&mut src.hal_events);
+    dst.unicast_events.append(&mut src.unicast_events);
     dst.input_events.append(&mut src.input_events);
     dst.bus_tx.append(&mut src.bus_tx);
     if src.audio_hw.is_some() {
@@ -480,11 +615,24 @@ pub fn merge_step(dst: &mut EngineStepOutput, mut src: EngineStepOutput) {
     }
     dst.lvds_wake_requested |= src.lvds_wake_requested;
     dst.sync_guest_storage |= src.sync_guest_storage;
+    dst.persist_hw_prefs |= src.persist_hw_prefs;
+    if src.healthy_file_state.is_some() {
+        dst.healthy_file_state = src.healthy_file_state;
+    }
+    if src.radio_coex_wifi_priority.is_some() {
+        dst.radio_coex_wifi_priority = src.radio_coex_wifi_priority;
+    }
+    if src.evict_guest_pid.is_some() {
+        dst.evict_guest_pid = src.evict_guest_pid;
+    }
     dst.request_reboot_stock |= src.request_reboot_stock;
     dst.request_uninstall |= src.request_uninstall;
     dst.request_usb_update |= src.request_usb_update;
     if src.drm_failover_changed.is_some() {
         dst.drm_failover_changed = src.drm_failover_changed;
+    }
+    if src.drm_failover_mode.is_some() {
+        dst.drm_failover_mode = src.drm_failover_mode;
     }
 }
 
@@ -747,6 +895,95 @@ mod tests {
             }
         }
         assert!(got_ack, "Guest must receive Ack::Ok after DRM drop");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fork_a_mzdd_owns_healthy_sentinel_and_flight_recorder_dumps_unicast() {
+        let dir = unique_tmp_dir("forka");
+        let guest_dir = dir.join("guest");
+        let rev = Arc::new(DualSourceReverse::new());
+        let eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        let mut srv = MzdRuntimeServer::bind(&dir, guest_dir, eng).expect("bind");
+
+        let healthy_path = dir.join(HEALTHY_FILE);
+        assert!(
+            !healthy_path.exists(),
+            "healthy sentinel must NOT exist before CmdGuestReady"
+        );
+        let shm = StateShmReader::open(&dir.join(STATE_SHM_FILE)).expect("shm");
+        assert!(!shm.read().is_guest_ready());
+
+        // Primary Guest connects & sends CmdGuestReady
+        let mut guest = HalClient::connect(&dir.join(HAL_SOCK_FILE)).expect("connect guest");
+        let _ = srv.poll_sockets();
+        while matches!(guest.try_recv(), Ok(Some(_))) {}
+
+        guest
+            .send_cmd(1, true, HalCommand::GuestReady { caps: 0 })
+            .expect("send GuestReady");
+        let _ = srv.poll_sockets();
+        assert!(
+            healthy_path.is_file(),
+            "mzdd must create healthy atomically"
+        );
+        let mode = fs::metadata(&healthy_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        assert!(shm.read().is_guest_ready());
+        while matches!(guest.try_recv(), Ok(Some(_))) {}
+
+        // Second transient `mzdctl diag` client connects, pulls flight recorder unicast, & exits:
+        // 1. diag client gets EvtFlightRecorder BEFORE Ack::Ok
+        // 2. Primary Guest receives ZERO unsolicited EvtFlightRecorder frames
+        // 3. Disconnecting diag client MUST NOT remove /run/mzd/healthy or clear GUEST_READY!
+        let mut diag = HalClient::connect(&dir.join(HAL_SOCK_FILE)).expect("connect diag");
+        let _ = srv.poll_sockets();
+        while matches!(diag.try_recv(), Ok(Some(_))) {}
+
+        diag.send_cmd(9, true, HalCommand::DumpFlightRecorder)
+            .expect("send diag");
+        let _ = srv.poll_sockets();
+
+        let mut got_log = String::new();
+        let mut got_ack = false;
+        while let Ok(Some(frame)) = diag.try_recv() {
+            match frame {
+                HalFrame::Event(HalEvent::FlightRecorder { text, .. }) => {
+                    assert!(!got_ack, "EvtFlightRecorder must arrive BEFORE Ack::Ok");
+                    got_log.push_str(&text);
+                }
+                HalFrame::Ack { id: 9, ack } => {
+                    assert_eq!(ack.status, AckStatus::Ok);
+                    got_ack = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(got_ack);
+        assert!(got_log.contains("CmdGuestReady"), "flight log:\n{got_log}");
+
+        // Primary Guest must NOT have received diag client's unicast EvtFlightRecorder!
+        assert_eq!(guest.try_recv().unwrap(), None);
+
+        drop(diag);
+        thread::sleep(Duration::from_millis(5));
+        let _ = srv.poll_sockets();
+        assert!(
+            healthy_path.is_file(),
+            "transient CLI disconnect must NOT remove /run/mzd/healthy"
+        );
+        assert!(shm.read().is_guest_ready());
+
+        // Primary Guest crashes/disconnects -> /run/mzd/healthy unlinked & GUEST_READY cleared!
+        drop(guest);
+        thread::sleep(Duration::from_millis(5));
+        let _ = srv.poll_sockets();
+        assert!(
+            !healthy_path.exists(),
+            "primary Guest disconnect must unlink /run/mzd/healthy"
+        );
+        assert!(!shm.read().is_guest_ready());
 
         let _ = fs::remove_dir_all(&dir);
     }

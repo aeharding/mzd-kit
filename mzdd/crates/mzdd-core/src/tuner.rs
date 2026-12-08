@@ -4,7 +4,7 @@
 use crate::bus::HwBusCommand;
 use mzd_protocol::{
     AckStatus, CapabilitySupport, HalEvent, HudGuidanceSource, RadioBand, VehicleSettingDescriptor,
-    VehicleSettingValue,
+    VehicleSettingKey, VehicleSettingValue,
 };
 use std::collections::BTreeMap;
 
@@ -230,14 +230,33 @@ impl OemControls {
 
     pub fn set_vehicle_setting(
         &mut self,
+        key_id: VehicleSettingKey,
         key: &str,
         value: VehicleSettingValue,
         reverse_active: bool,
-    ) -> Result<(), AckStatus> {
+    ) -> Result<(VehicleSettingKey, String), AckStatus> {
         if reverse_active {
             return Err(AckStatus::InhibitedByReverse);
         }
-        let Some(spec) = self.settings_specs.get(key) else {
+        let resolved_id = if key_id != VehicleSettingKey::Custom {
+            key_id
+        } else {
+            VehicleSettingKey::from_key_str(key)
+        };
+        let lookup_key = if !key.is_empty() {
+            key
+        } else {
+            resolved_id.as_str()
+        };
+        let Some(spec) = self.settings_specs.get(lookup_key).or_else(|| {
+            if resolved_id != VehicleSettingKey::Custom {
+                self.settings_specs
+                    .values()
+                    .find(|d| d.key_id == resolved_id)
+            } else {
+                None
+            }
+        }) else {
             return Err(AckStatus::Unsupported);
         };
         if spec.support == CapabilitySupport::Unsupported {
@@ -253,12 +272,24 @@ impl OemControls {
         if !type_ok {
             return Err(AckStatus::InvalidValue);
         }
-        self.settings_values.insert(key.to_string(), value);
-        Ok(())
+        let canonical_key = spec.key.clone();
+        let canonical_id = spec.key_id;
+        self.settings_values.insert(canonical_key.clone(), value);
+        Ok((canonical_id, canonical_key))
     }
 
     pub fn setting_descriptors(&self) -> Vec<VehicleSettingDescriptor> {
         self.settings_specs.values().cloned().collect()
+    }
+
+    pub fn verified_bcm_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for spec in self.settings_specs.values() {
+            if spec.support == CapabilitySupport::Verified {
+                mask |= spec.key_id.mask_bit();
+            }
+        }
+        mask
     }
 }
 
