@@ -325,6 +325,368 @@
       color: #6ee7b7;
     }
 
+    /* Visual 1: 2x2 Diverse Ground-Up Car OS Showcase Grid + Full 800x480 Lightbox */
+    .dash-showcase {
+      margin: 6px 0 68px;
+    }
+    .os-grid-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px 16px;
+      margin-bottom: 18px;
+    }
+    .os-grid-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      color: #cbd5e1;
+      letter-spacing: -0.01em;
+    }
+    .os-grid-hint {
+      font-size: 12.5px;
+      color: var(--dim);
+    }
+    .os-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .os-card {
+      text-align: left;
+      font: inherit;
+      color: inherit;
+      background: var(--bg-elev);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 16px;
+      padding: 14px 14px 16px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: border-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+    }
+    .os-card:hover {
+      border-color: rgba(125, 211, 252, 0.34);
+      transform: translateY(-2px);
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+    }
+    .os-card:focus { outline: none; }
+    .os-card:focus-visible { box-shadow: 0 0 0 2px rgba(125, 211, 252, 0.6); }
+    .os-card.real-card {
+      border-color: rgba(52, 211, 153, 0.24);
+    }
+    .os-card.real-card:hover {
+      border-color: rgba(52, 211, 153, 0.50);
+    }
+    .mini-bezel {
+      position: relative;
+      width: 100%;
+      padding: 7px 8px 9px;
+      border-radius: 11px 11px 8px 8px;
+      background: linear-gradient(180deg, #252d3b 0%, #131822 24%, #0b0f16 90%, #1c222e 100%);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+    }
+    .mini-screen {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 800 / 480;
+      border-radius: 4px;
+      overflow: hidden;
+      background: #020408;
+      box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06);
+    }
+    .mini-screen::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(125deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0) 40%);
+      pointer-events: none;
+    }
+    .mini-screen img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .os-meta {
+      padding: 0 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .os-meta-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .os-name {
+      font-size: 15.5px;
+      font-weight: 650;
+      color: #f8fafc;
+      letter-spacing: -0.015em;
+    }
+    .os-pill {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2.5px 8px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.10);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      color: #94a3b8;
+    }
+    .os-pill.real {
+      background: rgba(52, 211, 153, 0.12);
+      border-color: rgba(52, 211, 153, 0.30);
+      color: #6ee7b7;
+    }
+    .os-pill.amber {
+      background: rgba(245, 158, 11, 0.10);
+      border-color: rgba(245, 158, 11, 0.26);
+      color: #fcd34d;
+    }
+    .os-prompt {
+      margin: 0;
+      font-size: 12.8px;
+      line-height: 1.48;
+      color: var(--muted);
+    }
+    .os-prompt em {
+      font-style: normal;
+      color: #64748b;
+      margin-right: 4px;
+    }
+    .os-grid-foot {
+      margin-top: 14px;
+      font-size: 12.5px;
+      color: var(--dim);
+      text-align: center;
+    }
+
+    /* Full 800x480 Mazda Bezel Lightbox */
+    .os-lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 200;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: rgba(5, 8, 13, 0.94);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+    }
+    .os-lightbox.open { display: flex; }
+    .os-lb-dialog {
+      width: 100%;
+      max-width: 840px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .os-lb-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .os-lb-bezel {
+      width: 100%;
+      padding: 13px 14px 16px;
+      border-radius: 18px 18px 12px 12px;
+      background: linear-gradient(180deg, #242b38 0%, #141923 20%, #0d1118 88%, #1e2430 100%);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 32px 72px rgba(0, 0, 0, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    }
+    .os-lb-bezel img {
+      width: 100%;
+      aspect-ratio: 800 / 480;
+      object-fit: cover;
+      border-radius: 6px;
+      display: block;
+      background: #000;
+    }
+    .os-lb-close {
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(16, 21, 30, 0.9);
+      color: #e2e8f0;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 6px 13px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .os-lb-close:hover { border-color: rgba(125, 211, 252, 0.45); color: #fff; }
+    .os-lb-caption {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    /* Visual 2: "Nothing In Your Way" 2-Layer Editorial Stack Strip */
+    .stack-strip {
+      margin-top: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+    }
+    .stack-slab {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 18px;
+      padding: 15px 18px;
+      border-radius: 11px;
+    }
+    .stack-slab.top {
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(125, 211, 252, 0.24);
+    }
+    .stack-slab.bot {
+      background: rgba(8, 11, 16, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .stack-name {
+      font-size: 14px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      color: #f8fafc;
+    }
+    .stack-slab.bot .stack-name { color: #cbd5e1; }
+    .stack-detail {
+      font-size: 13px;
+      color: #cbd5e1;
+    }
+    .stack-slab.bot .stack-detail { color: var(--muted); }
+    .stack-bridge {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px 0;
+    }
+    .stack-bridge::before {
+      content: "";
+      position: absolute;
+      left: 16px;
+      right: 16px;
+      top: 50%;
+      height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(125, 211, 252, 0.25) 20%, rgba(125, 211, 252, 0.25) 80%, transparent);
+    }
+    .stack-bridge-pill {
+      position: relative;
+      z-index: 1;
+      padding: 3px 14px;
+      border-radius: 999px;
+      background: #0d121b;
+      border: 1px solid rgba(125, 211, 252, 0.22);
+      font-size: 12px;
+      color: #7dd3fc;
+      letter-spacing: 0.01em;
+    }
+
+    /* Visual 3: 3-Step Icon Header Row */
+    .step-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+    .step-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, 0.10);
+      border: 1px solid rgba(56, 189, 248, 0.26);
+      color: #7dd3fc;
+      display: grid;
+      place-items: center;
+    }
+    .step-idx {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      color: var(--dim);
+    }
+
+    /* Visual 4: Gen-1 vs Gen-2 Dash Silhouette Self-Check */
+    .screen-check-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 22px;
+    }
+    .screen-check-card {
+      background: var(--bg-elev);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 14px;
+      padding: 18px 20px;
+    }
+    .screen-check-card.ok {
+      border-color: rgba(52, 211, 153, 0.24);
+      background: linear-gradient(180deg, rgba(52, 211, 153, 0.045), rgba(16, 21, 30, 0.96));
+    }
+    .screen-check-card.no {
+      opacity: 0.82;
+    }
+    .screen-check-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .screen-check-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+    }
+    .screen-check-tag.ok {
+      background: rgba(52, 211, 153, 0.12);
+      color: #6ee7b7;
+      border: 1px solid rgba(52, 211, 153, 0.28);
+    }
+    .screen-check-tag.no {
+      background: rgba(148, 163, 184, 0.10);
+      color: #94a3b8;
+      border: 1px solid rgba(148, 163, 184, 0.22);
+    }
+    .dash-svg-wrap {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 92px;
+      margin-bottom: 10px;
+      border-radius: 10px;
+      background: rgba(6, 9, 14, 0.6);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+    }
+    .screen-check-card h3 {
+      margin: 0 0 3px;
+      font-size: 14.5px;
+      color: #f1f5f9;
+    }
+    .screen-check-card p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
     /* Overview Quickstart: AI Agent Prompt (Default) | Manual CLI */
     .qs-head-bar {
       display: flex;
@@ -763,7 +1125,8 @@
       .topbar-inner { padding: 0 16px; }
       .topbar-meta { display: none; }
       .overview-wrap { padding: 40px 18px 64px; }
-      .benefit-grid, .steps-grid, .grid-2, .grid-3 { grid-template-columns: 1fr; }
+      .benefit-grid, .steps-grid, .screen-check-grid, .os-grid, .grid-2, .grid-3 { grid-template-columns: 1fr; }
+      .os-lb-bezel { padding: 8px 9px 10px; border-radius: 12px; }
       .repo-row { grid-template-columns: 1fr; gap: 4px; }
       .api-shell { grid-template-columns: 1fr; }
       .api-sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
@@ -811,6 +1174,115 @@
       <p class="hero-reassure">Dual-boots alongside Stock &middot; Unplug USB to go back &middot; Backup camera always works</p>
     </section>
 
+    <!-- Visual 1: 2x2 Diverse Ground-Up Car OS Showcase Grid -->
+    <section class="dash-showcase" aria-label="Four radically different ground-up car OS designs on the same 7-inch Mazda Connect display">
+      <div class="os-grid-head">
+        <p class="os-grid-title">Same 7&Prime; Mazda screen. Four completely different OSes.</p>
+        <span class="os-grid-hint">Click any screen for full 800&times;480</span>
+      </div>
+
+      <div class="os-grid">
+        <button class="os-card real-card" type="button"
+          data-lb-img="assets/greenlight-home.webp"
+          data-lb-title="Greenlight OS"
+          data-lb-pill="Real · GPU Capture"
+          data-lb-pill-cls="real"
+          data-lb-desc="Ships today on real 2016 Mazda3 hardware: pure Rust + GLES2 60 fps Kodo UI, wireless CarPlay, Bose EQ &amp; 0 ms backup camera safety.">
+          <div class="mini-bezel">
+            <div class="mini-screen">
+              <img src="assets/greenlight-home.webp" alt="Greenlight OS — Real 800x480 GPU capture on mzd-kit" width="800" height="480" />
+            </div>
+          </div>
+          <div class="os-meta">
+            <div class="os-meta-top">
+              <span class="os-name">Greenlight OS</span>
+              <span class="os-pill real">Real &middot; GPU Capture</span>
+            </div>
+            <p class="os-prompt"><em>Live today:</em>Flagship daily-driver OS built in Rust + GLES2 with Kodo minimalism &amp; wireless CarPlay.</p>
+          </div>
+        </button>
+
+        <button class="os-card" type="button"
+          data-lb-img="assets/os-apex.webp"
+          data-lb-title="Apex"
+          data-lb-pill="Concept · Track / Miata OS"
+          data-lb-pill-cls=""
+          data-lb-desc="Prompt: &ldquo;Build a motorsport track OS with a top shift-light RPM bar, giant gear display, live lap delta, oil/coolant temps, steering bar &amp; Commander track modes.&rdquo;">
+          <div class="mini-bezel">
+            <div class="mini-screen">
+              <img src="assets/os-apex.webp" alt="Apex — Track and Miata telemetry Car OS concept at 800x480" width="800" height="480" />
+            </div>
+          </div>
+          <div class="os-meta">
+            <div class="os-meta-top">
+              <span class="os-name">Apex</span>
+              <span class="os-pill">Concept &middot; Track / Miata OS</span>
+            </div>
+            <p class="os-prompt"><em>Prompt:</em>&ldquo;Motorsport track OS with top shift lights, giant gear, lap delta &amp; steering bar.&rdquo;</p>
+          </div>
+        </button>
+
+        <button class="os-card" type="button"
+          data-lb-img="assets/os-amber86.webp"
+          data-lb-title="86 Amber"
+          data-lb-pill="Concept · Retro JDM VFD"
+          data-lb-pill-cls="amber"
+          data-lb-desc="Prompt: &ldquo;Build a 1980s JDM vacuum-fluorescent amber &amp; mint digital dash with 7-segment FM frequency, glowing tuner scale, 12-band spectrum analyzer &amp; Commander presets.&rdquo;">
+          <div class="mini-bezel">
+            <div class="mini-screen">
+              <img src="assets/os-amber86.webp" alt="86 Amber — Retro 1980s JDM vacuum-fluorescent Car OS concept at 800x480" width="800" height="480" />
+            </div>
+          </div>
+          <div class="os-meta">
+            <div class="os-meta-top">
+              <span class="os-name">86 Amber</span>
+              <span class="os-pill amber">Concept &middot; Retro JDM VFD</span>
+            </div>
+            <p class="os-prompt"><em>Prompt:</em>&ldquo;1980s JDM amber vacuum-fluorescent dash with 7-segment FM dial &amp; spectrum bars.&rdquo;</p>
+          </div>
+        </button>
+
+        <button class="os-card" type="button"
+          data-lb-img="assets/os-still.webp"
+          data-lb-title="Still"
+          data-lb-pill="Concept · Swiss Midnight OS"
+          data-lb-pill-cls=""
+          data-lb-desc="Prompt: &ldquo;Build a calm Swiss midnight driving OS in matte obsidian — oversized grotesque clock, quiet Now Playing strip, compass heading &amp; subtle Commander bar.&rdquo;">
+          <div class="mini-bezel">
+            <div class="mini-screen">
+              <img src="assets/os-still.webp" alt="Still — Calm Swiss Midnight Car OS concept at 800x480" width="800" height="480" />
+            </div>
+          </div>
+          <div class="os-meta">
+            <div class="os-meta-top">
+              <span class="os-name">Still</span>
+              <span class="os-pill">Concept &middot; Swiss Midnight OS</span>
+            </div>
+            <p class="os-prompt"><em>Prompt:</em>&ldquo;Zero-glare Swiss midnight dash — giant clock, quiet Now Playing &amp; Commander bar.&rdquo;</p>
+          </div>
+        </button>
+      </div>
+
+      <p class="os-grid-foot">Concept tiles preview how real one-shot clean-room AI prompt captures (<code>aeharding/mzd-kit#1</code>) will showcase alongside Greenlight OS.</p>
+    </section>
+
+    <!-- Full 800x480 Mazda Bezel Lightbox -->
+    <div class="os-lightbox" id="osLightbox" role="dialog" aria-modal="true" aria-label="Full 800x480 Mazda display preview">
+      <div class="os-lb-dialog">
+        <div class="os-lb-top">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <strong id="lbTitle" style="font-size:18px;color:#f8fafc;">Greenlight OS</strong>
+            <span id="lbPill" class="os-pill real">Real &middot; GPU Capture</span>
+          </div>
+          <button class="os-lb-close" id="lbClose" type="button">Close (Esc)</button>
+        </div>
+        <div class="os-lb-bezel">
+          <img id="lbImg" src="assets/greenlight-home.webp" alt="Full 800x480 preview" width="800" height="480" />
+        </div>
+        <p class="os-lb-caption" id="lbDesc"></p>
+      </div>
+    </div>
+
     <section class="ov-section" id="why">
       <h2>Why mzd-kit?</h2>
       <p class="ov-lead">Mazda hardware plumbing handled once, so you can focus on designing and building your own dash experience.</p>
@@ -818,6 +1290,20 @@
         <div class="benefit-card featured">
           <h3>Ground-up freedom, nothing in your way</h3>
           <p>Your code owns the screen directly with native 60&nbsp;fps GPU rendering in Rust, C, C++, or whatever language you prefer — zero webviews, zero UI framework lock-in, and zero compositor tax.</p>
+          <!-- Visual 2: "Nothing In Your Way" 2-Layer Editorial Stack Strip -->
+          <div class="stack-strip" aria-label="Two-layer separation between Your OS and mzd-kit">
+            <div class="stack-slab top">
+              <span class="stack-name">Your OS</span>
+              <span class="stack-detail">Direct 60&nbsp;fps GPU &middot; Rust, C, C++ &middot; Your own pixels, zero framework lock-in</span>
+            </div>
+            <div class="stack-bridge">
+              <span class="stack-bridge-pill">Knob &middot; Buttons &middot; Audio &middot; Backup Camera &middot; Power</span>
+            </div>
+            <div class="stack-slab bot">
+              <span class="stack-name">mzd-kit</span>
+              <span class="stack-detail">Dual-boot &middot; Stock escape &middot; Always-on backup camera safety</span>
+            </div>
+          </div>
         </div>
         <div class="benefit-card">
           <h3>Keep your factory Mazda OS (zero brick risk)</h3>
@@ -844,17 +1330,46 @@
 
       <div class="steps-grid">
         <div class="step-card">
-          <div class="step-num">1</div>
+          <div class="step-head">
+            <div class="step-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="4.5" width="16" height="11" rx="2" fill="currentColor" fill-opacity="0.10"/>
+                <path d="M2.5 19h19"/>
+                <line x1="8" y1="10" x2="16" y2="10" stroke-opacity="0.65"/>
+              </svg>
+            </div>
+            <span class="step-idx">STEP 01</span>
+          </div>
           <h3>Write &amp; test on your laptop</h3>
           <p>Boot a local virtual Mazda head unit (<code>mzd-vm</code>) with simulated Reverse gear, knob turns, volume, night dimming, and power cuts.</p>
         </div>
         <div class="step-card">
-          <div class="step-num">2</div>
+          <div class="step-head">
+            <div class="step-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8.5 8.5V3h7v5.5"/>
+                <line x1="10.7" y1="5" x2="10.7" y2="6.3"/>
+                <line x1="13.3" y1="5" x2="13.3" y2="6.3"/>
+                <rect x="5.75" y="8.5" width="12.5" height="12.5" rx="2.5" fill="currentColor" fill-opacity="0.12"/>
+                <line x1="9.5" y1="15.5" x2="14.5" y2="15.5" stroke-opacity="0.7"/>
+              </svg>
+            </div>
+            <span class="step-idx">STEP 02</span>
+          </div>
           <h3>Pack onto a USB stick</h3>
           <p>Combine your app with a prebuilt <code>mzd-kit-base</code> image onto a regular FAT32 USB drive in under a second.</p>
         </div>
         <div class="step-card">
-          <div class="step-num">3</div>
+          <div class="step-head">
+            <div class="step-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3.5" y="4" width="17" height="10.2" rx="2.2" fill="currentColor" fill-opacity="0.10"/>
+                <path d="M9.5 14.2v2.1h5v-2.1" stroke-opacity="0.65"/>
+                <circle cx="12" cy="19.3" r="2.2"/>
+              </svg>
+            </div>
+            <span class="step-idx">STEP 03</span>
+          </div>
           <h3>Plug into your Mazda &amp; drive</h3>
           <p>Boots cleanly alongside Stock. Unplug the USB stick anytime to go back to 100% factory Mazda Connect.</p>
         </div>
@@ -932,6 +1447,52 @@ cargo run --release --bin mzd-pack -- pack \
     <section class="ov-section" id="supported-cars">
       <h2>Will it work in my car?</h2>
       <p class="ov-lead"><code>mzd-kit</code> targets <strong>Gen-1 Mazda Connect</strong> head units — the 7&Prime; dash screen with the center-console Commander knob.</p>
+
+      <!-- Visual 4: Gen-1 vs Gen-2 Dash Silhouette Self-Check -->
+      <div class="screen-check-grid" aria-label="Visual comparison of Gen-1 vs Gen-2 Mazda Connect displays">
+        <div class="screen-check-card ok">
+          <div class="screen-check-head">
+            <span class="screen-check-tag ok">&#10003; Supported &middot; Gen-1</span>
+            <span style="font-family:var(--mono);font-size:11.5px;color:#94a3b8;">7&Prime; &middot; 5:3</span>
+          </div>
+          <div class="dash-svg-wrap" aria-hidden="true">
+            <svg width="240" height="78" viewBox="0 0 240 78" fill="none">
+              <!-- Dash top contour -->
+              <path d="M18 62 Q120 53 222 62" stroke="#334155" stroke-width="1.6" stroke-linecap="round"/>
+              <!-- Freestanding 7" 5:3 tablet rising cleanly above the dash -->
+              <rect x="78" y="8" width="84" height="52" rx="6.5" fill="#0d1522" stroke="#6ee7b7" stroke-width="1.75"/>
+              <rect x="84" y="12.5" width="72" height="43" rx="2.5" fill="rgba(110,231,183,0.10)" stroke="rgba(110,231,183,0.35)" stroke-width="1"/>
+              <!-- Subtle Kodo horizon arc inside the 7" display -->
+              <path d="M96 36 Q120 31.5 144 36" stroke="#6ee7b7" stroke-width="1.4" stroke-linecap="round"/>
+              <!-- Pedestal stand foot -->
+              <path d="M106 60 L109 68 L131 68 L134 60" stroke="#475569" stroke-width="1.4" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <h3>Freestanding 7&Prime; dash-top screen</h3>
+          <p>Upright tablet-style display perched on top of the dash (2014&ndash;2023 Gen-1 models).</p>
+        </div>
+
+        <div class="screen-check-card no">
+          <div class="screen-check-head">
+            <span class="screen-check-tag no">&#10005; Not supported &middot; Gen-2</span>
+            <span style="font-family:var(--mono);font-size:11.5px;color:#64748b;">8.8&Prime; / 10.25&Prime;</span>
+          </div>
+          <div class="dash-svg-wrap" aria-hidden="true">
+            <svg width="240" height="78" viewBox="0 0 240 78" fill="none">
+              <!-- Realistic ~2.4:1 Mazda 8.8" wide bezel nestled into the recessed dash cowl -->
+              <path d="M68 15 L172 15 Q176 15 176 19 L174 62 L66 62 L64 19 Q64 15 68 15 Z" fill="#0d121b" stroke="#64748b" stroke-width="1.6" stroke-linejoin="round"/>
+              <!-- Active 96x40 (2.4:1) widescreen display panel -->
+              <rect x="72" y="19.5" width="96" height="40" rx="2.5" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.24)" stroke-width="1"/>
+              <!-- Subtle Gen-2 split-panel hint inside display -->
+              <line x1="138" y1="25" x2="138" y2="54" stroke="rgba(148,163,184,0.22)" stroke-width="1" stroke-linecap="round"/>
+              <!-- Single-stroke sculpted Mazda Gen-2 wave dash cowl cradling the recessed screen -->
+              <path d="M18 65 Q48 55 66 62 L174 62 Q192 55 222 65" stroke="#475569" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <h3>Wide panoramic dash screen</h3>
+          <p>Widescreen 8.8&Prime;/10.25&Prime; Gen-2 units (2019+ Mazda3, CX-30, CX-50, 2021+ CX-5/CX-9).</p>
+        </div>
+      </div>
 
       <div class="table-wrap">
         <table>
@@ -1753,6 +2314,30 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
       }
     });
   });
+
+  // Visual 1: 2x2 Car OS Showcase Lightbox (click any card for full 800x480 inspection!)
+  var lb = document.getElementById('osLightbox');
+  var lbImg = document.getElementById('lbImg');
+  var lbTitle = document.getElementById('lbTitle');
+  var lbPill = document.getElementById('lbPill');
+  var lbDesc = document.getElementById('lbDesc');
+  function closeLb() { if (lb) lb.classList.remove('open'); }
+  document.querySelectorAll('[data-lb-img]').forEach(function (card) {
+    card.addEventListener('click', function () {
+      if (!lb) return;
+      lbImg.src = card.getAttribute('data-lb-img');
+      lbImg.alt = card.getAttribute('data-lb-title') + ' at 800x480';
+      lbTitle.textContent = card.getAttribute('data-lb-title');
+      lbPill.textContent = card.getAttribute('data-lb-pill');
+      lbPill.className = 'os-pill ' + (card.getAttribute('data-lb-pill-cls') || '');
+      lbDesc.innerHTML = card.getAttribute('data-lb-desc');
+      lb.classList.add('open');
+    });
+  });
+  var lbCloseBtn = document.getElementById('lbClose');
+  if (lbCloseBtn) lbCloseBtn.addEventListener('click', closeLb);
+  if (lb) lb.addEventListener('click', function (e) { if (e.target === lb) closeLb(); });
+  window.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeLb(); });
 
   // Overview quickstart toggle (Start with an AI Agent | Manual CLI)
   document.querySelectorAll('[data-qs-tab]').forEach(function (btn) {
