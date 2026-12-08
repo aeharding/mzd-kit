@@ -1,0 +1,15 @@
+[package]
+name = "mzd-dmabuf-egl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Zero-opinion, zero-copy Vivante GC2000 DMABUF EGLImage importer and SEQPACKET client for mzd-kit (/run/mzd/video.sock & camera.sock)"
+keywords = ["mzd-kit", "dmabuf", "egl", "gles2", "embedded"]
+categories = ["embedded", "graphics", "multimedia::video", "os::linux-apis"]
+readme = "README.md"
+
+[dependencies]
+libc.workspace = true
+mzd-protocol = { path = "../mzd-protocol", version = "0.2.0" }

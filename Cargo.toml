@@ -7,6 +7,7 @@ members = [
     "boot/crates/mzd-option-a2-ffx00",
     "bsp/daemons/mzd-persist",
     "sdk/crates/mzd-protocol",
+    "sdk/crates/mzd-dmabuf-egl",
     "sdk/crates/mzdctl",
     "sdk/crates/mzd-pack",
     "sdk/crates/mzd-check",
