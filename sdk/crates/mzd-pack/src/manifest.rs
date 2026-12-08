@@ -38,8 +38,16 @@ pub struct GuestPermissions {
     pub carplay_sock: bool,
 }
 
+/// Declarative sidecar layer requested in `mzd-guest.toml` (`[[layers]]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestLayerSpec {
+    pub id: String,
+    pub path: Option<PathBuf>,
+    pub optional: bool,
+}
+
 /// Declarative `mzd-guest.toml` guest application manifest (supports both canonical sectioned
-/// `[guest]`/`[runtime]`/`[display]`/`[storage]`/`[permissions]` v1 manifests and flat v1 manifests).
+/// `[guest]`/`[runtime]`/`[display]`/`[storage]`/`[permissions]`/`[[layers]]` v1 manifests and flat v1 manifests).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestManifest {
     pub schema: u32,
@@ -49,8 +57,10 @@ pub struct GuestManifest {
     pub license: Option<String>,
     pub board: String,
     pub entrypoint: PathBuf,
+    pub rootfs: Option<PathBuf>,
     pub args: Vec<String>,
     pub assets: Vec<PathBuf>,
+    pub layers: Vec<GuestLayerSpec>,
     pub cmdline_extra: Option<String>,
     pub healthy_timeout_ms: Option<u32>,
     pub quiesce_budget_ms: Option<u32>,
@@ -73,9 +83,38 @@ impl GuestManifest {
             .unwrap_or(&self.entrypoint);
         guest_root.join(rel)
     }
+
+    /// Resolve the host binary path and optional target rootfs path when `[guest] rootfs` is set.
+    ///
+    /// If `rootfs` is declared and `<guest_root>/<rootfs>/<target_rel>` exists, returns
+    /// `(host_rootfs_binary, Some(target_abs_path))` so `guest-start.sh` executes the entrypoint
+    /// directly in-place; otherwise falls back to `(host_entrypoint_path(guest_root), None)` for
+    /// flat single-binary guests staged to `/bin/mzd-guest`.
+    pub fn resolve_entrypoint_source(&self, guest_root: &Path) -> (PathBuf, Option<String>) {
+        if let Some(ref rf) = self.rootfs {
+            let target_rel = self
+                .entrypoint
+                .strip_prefix("/")
+                .unwrap_or(&self.entrypoint);
+            let in_rootfs = guest_root.join(rf).join(target_rel);
+            if in_rootfs.exists() {
+                let abs = format!("/{}", target_rel.to_string_lossy());
+                return (in_rootfs, Some(abs));
+            }
+        }
+        (self.host_entrypoint_path(guest_root), None)
+    }
 }
 
-/// Pinned `mzd-kit.lock` base-image lockfile.
+/// Pinned optional sidecar layer entry inside `mzd-kit.lock` (`[[layers]]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedLayer {
+    pub id: String,
+    pub bundle: PathBuf,
+    pub sha256: Digest,
+}
+
+/// Pinned `mzd-kit.lock` base-image and sidecar-layer lockfile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KitLock {
     pub schema: u32,
@@ -83,6 +122,7 @@ pub struct KitLock {
     pub profile: String,
     pub base_bundle: PathBuf,
     pub base_sha256: Digest,
+    pub layers: Vec<LockedLayer>,
 }
 
 fn is_fat32_reserved_name(name: &str) -> bool {
@@ -337,8 +377,18 @@ pub fn validate_cmdline_extra(raw: &str, allow_bench: bool) -> Result<(), PackMa
 }
 
 /// Validate `entrypoint`: either a clean relative path (`hello-cmu`, `bin/app`) or a canonical
-/// target install path under `/usr/bin/` or `/bin/` (still zero `..`, `\`, `\0`, or escapes).
+/// target install path under `/usr/bin/` or `/bin/` restricted strictly to POSIX-safe filename
+/// characters `[A-Za-z0-9._/-]` (zero whitespace, quotes, control chars, `..`, or shell metachars).
 pub fn validate_entrypoint_path(raw: &str) -> Result<PathBuf, PackManifestError> {
+    if raw.is_empty()
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return Err(PackManifestError(format!(
+            "entrypoint `{raw}` contains forbidden characters (allowed: [A-Za-z0-9._/-])"
+        )));
+    }
     if let Some(rest) = raw.strip_prefix("/usr/bin/") {
         let rel = validate_rel_path(rest, "entrypoint")?;
         return Ok(Path::new("/usr/bin").join(rel));
@@ -365,6 +415,22 @@ pub fn parse_guest_manifest(text: &str) -> Result<GuestManifest, PackManifestErr
     parse_guest_manifest_with_options(text, false)
 }
 
+#[derive(Default)]
+struct PendingGuestLayer {
+    id: Option<String>,
+    path: Option<PathBuf>,
+    optional: bool,
+    seen: HashSet<String>,
+}
+
+#[derive(Default)]
+struct PendingLockedLayer {
+    id: Option<String>,
+    bundle: Option<PathBuf>,
+    sha256: Option<Digest>,
+    seen: HashSet<String>,
+}
+
 /// Parse and strictly validate `mzd-guest.toml` with explicit bench-cmdline policy.
 pub fn parse_guest_manifest_with_options(
     text: &str,
@@ -385,8 +451,12 @@ pub fn parse_guest_manifest_with_options(
     let mut license: Option<String> = None;
     let mut board: Option<String> = None;
     let mut entrypoint: Option<PathBuf> = None;
+    let mut rootfs: Option<PathBuf> = None;
     let mut args: Vec<String> = Vec::new();
     let mut assets: Vec<PathBuf> = Vec::new();
+    let mut layers: Vec<GuestLayerSpec> = Vec::new();
+    let mut cur_layer: Option<PendingGuestLayer> = None;
+    let mut seen_layer_ids: HashSet<String> = HashSet::new();
     let mut cmdline_extra: Option<String> = None;
     let mut healthy_timeout_ms: Option<u32> = None;
     let mut quiesce_budget_ms: Option<u32> = None;
@@ -397,13 +467,48 @@ pub fn parse_guest_manifest_with_options(
     let mut storage_quota_mib: Option<u32> = None;
     let mut permissions = GuestPermissions::default();
 
+    let flush_layer = |cur: &mut Option<PendingGuestLayer>,
+                       out: &mut Vec<GuestLayerSpec>,
+                       ids: &mut HashSet<String>|
+     -> Result<(), PackManifestError> {
+        if let Some(pending) = cur.take() {
+            let id_val = pending.id.ok_or_else(|| {
+                PackManifestError("[[layers]] block missing required `id`".to_string())
+            })?;
+            if !ids.insert(id_val.clone()) {
+                return Err(PackManifestError(format!(
+                    "duplicate [[layers]] id `{id_val}` in mzd-guest.toml"
+                )));
+            }
+            out.push(GuestLayerSpec {
+                id: id_val,
+                path: pending.path,
+                optional: pending.optional,
+            });
+        }
+        Ok(())
+    };
+
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let line = strip_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
+        if line.starts_with("[[") && line.ends_with("]]") {
+            let sec = line[2..line.len() - 2].trim();
+            if sec != "layers" {
+                return Err(PackManifestError(format!(
+                    "line {line_no}: unknown array section [[{sec}]] in mzd-guest.toml"
+                )));
+            }
+            flush_layer(&mut cur_layer, &mut layers, &mut seen_layer_ids)?;
+            cur_layer = Some(PendingGuestLayer::default());
+            section = "layers".to_string();
+            continue;
+        }
         if line.starts_with('[') && line.ends_with(']') {
+            flush_layer(&mut cur_layer, &mut layers, &mut seen_layer_ids)?;
             let sec = line[1..line.len() - 1].trim();
             if !matches!(
                 sec,
@@ -420,6 +525,38 @@ pub fn parse_guest_manifest_with_options(
             .split_once('=')
             .ok_or_else(|| PackManifestError(format!("line {line_no}: expected `key = value`")))?;
         let key = k.trim();
+        if section == "layers" {
+            let Some(ref mut pending) = cur_layer else {
+                return Err(PackManifestError(format!(
+                    "line {line_no}: internal layer parser state error"
+                )));
+            };
+            if !pending.seen.insert(key.to_string()) {
+                return Err(PackManifestError(format!(
+                    "line {line_no}: duplicate key `{key}` in [[layers]]"
+                )));
+            }
+            match key {
+                "id" => {
+                    let s = parse_quoted(v, line_no, key)?;
+                    validate_guest_id(&s)?;
+                    pending.id = Some(s);
+                }
+                "path" => {
+                    let s = parse_quoted(v, line_no, key)?;
+                    pending.path = Some(validate_rel_path(&s, "layers.path")?);
+                }
+                "optional" => {
+                    pending.optional = parse_bool(v, line_no, key)?;
+                }
+                other => {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: unknown key `[[layers]].{other}` in mzd-guest.toml"
+                    )));
+                }
+            }
+            continue;
+        }
         if !seen.insert((section.clone(), key.to_string())) {
             return Err(PackManifestError(format!(
                 "line {line_no}: duplicate key `[{section}].{key}` in mzd-guest.toml"
@@ -485,6 +622,10 @@ pub fn parse_guest_manifest_with_options(
             ("guest", "entrypoint") => {
                 let s = parse_quoted(v, line_no, key)?;
                 entrypoint = Some(validate_entrypoint_path(&s)?);
+            }
+            ("guest", "rootfs") => {
+                let s = parse_quoted(v, line_no, key)?;
+                rootfs = Some(validate_rel_path(&s, "rootfs")?);
             }
             ("guest", "args") => {
                 let arr = parse_string_array(v, line_no, key)?;
@@ -612,6 +753,8 @@ pub fn parse_guest_manifest_with_options(
         }
     }
 
+    flush_layer(&mut cur_layer, &mut layers, &mut seen_layer_ids)?;
+
     let resolved_schema = schema.or(protocol_version).ok_or_else(|| {
         PackManifestError(
             "missing `schema = 1` or `[runtime] protocol_version = 1` in mzd-guest.toml"
@@ -628,8 +771,10 @@ pub fn parse_guest_manifest_with_options(
         board: board.unwrap_or_else(|| "mazda-gen1".to_string()),
         entrypoint: entrypoint
             .ok_or_else(|| PackManifestError("missing `entrypoint`".to_string()))?,
+        rootfs,
         args,
         assets,
+        layers,
         cmdline_extra,
         healthy_timeout_ms,
         quiesce_budget_ms,
@@ -650,11 +795,47 @@ pub fn parse_kit_lock(text: &str) -> Result<KitLock, PackManifestError> {
         )));
     }
     let mut seen: HashSet<String> = HashSet::new();
+    let mut in_layers = false;
     let mut schema: Option<u32> = None;
     let mut kit_version: Option<String> = None;
     let mut profile: Option<String> = None;
     let mut base_bundle: Option<PathBuf> = None;
     let mut base_sha256: Option<Digest> = None;
+    let mut layers: Vec<LockedLayer> = Vec::new();
+    let mut seen_layer_ids: HashSet<String> = HashSet::new();
+    let mut cur_layer: Option<PendingLockedLayer> = None;
+
+    let flush_lock_layer = |cur: &mut Option<PendingLockedLayer>,
+                            out: &mut Vec<LockedLayer>,
+                            ids: &mut HashSet<String>|
+     -> Result<(), PackManifestError> {
+        if let Some(pending) = cur.take() {
+            let id_val = pending.id.ok_or_else(|| {
+                PackManifestError("[[layers]] block missing `id` in mzd-kit.lock".to_string())
+            })?;
+            if !ids.insert(id_val.clone()) {
+                return Err(PackManifestError(format!(
+                    "duplicate [[layers]] id `{id_val}` in mzd-kit.lock"
+                )));
+            }
+            let bundle_val = pending.bundle.ok_or_else(|| {
+                PackManifestError(format!(
+                    "[[layers]] `{id_val}` missing `bundle` in mzd-kit.lock"
+                ))
+            })?;
+            let sha_val = pending.sha256.ok_or_else(|| {
+                PackManifestError(format!(
+                    "[[layers]] `{id_val}` missing `sha256` in mzd-kit.lock"
+                ))
+            })?;
+            out.push(LockedLayer {
+                id: id_val,
+                bundle: bundle_val,
+                sha256: sha_val,
+            });
+        }
+        Ok(())
+    };
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -662,19 +843,71 @@ pub fn parse_kit_lock(text: &str) -> Result<KitLock, PackManifestError> {
         if line.is_empty() {
             continue;
         }
+        if line.starts_with("[[") && line.ends_with("]]") {
+            let sec = line[2..line.len() - 2].trim();
+            if sec != "layers" {
+                return Err(PackManifestError(format!(
+                    "line {line_no}: unknown array section [[{sec}]] in mzd-kit.lock"
+                )));
+            }
+            flush_lock_layer(&mut cur_layer, &mut layers, &mut seen_layer_ids)?;
+            cur_layer = Some(PendingLockedLayer::default());
+            in_layers = true;
+            continue;
+        }
         if line.starts_with('[') && line.ends_with(']') {
+            flush_lock_layer(&mut cur_layer, &mut layers, &mut seen_layer_ids)?;
             let sec = line[1..line.len() - 1].trim();
             if sec != "base" {
                 return Err(PackManifestError(format!(
                     "line {line_no}: unknown section [{sec}] in mzd-kit.lock"
                 )));
             }
+            in_layers = false;
             continue;
         }
         let (k, v) = line
             .split_once('=')
             .ok_or_else(|| PackManifestError(format!("line {line_no}: expected `key = value`")))?;
         let key = k.trim();
+        if in_layers {
+            let Some(ref mut pending) = cur_layer else {
+                return Err(PackManifestError(format!(
+                    "line {line_no}: internal layer lock state error"
+                )));
+            };
+            if !pending.seen.insert(key.to_string()) {
+                return Err(PackManifestError(format!(
+                    "line {line_no}: duplicate key `{key}` in [[layers]] of mzd-kit.lock"
+                )));
+            }
+            match key {
+                "id" => {
+                    let s = parse_quoted(v, line_no, key)?;
+                    validate_guest_id(&s)?;
+                    pending.id = Some(s);
+                }
+                "bundle" => {
+                    let s = parse_quoted(v, line_no, key)?;
+                    pending.bundle = Some(validate_rel_path(&s, "layers.bundle")?);
+                }
+                "sha256" => {
+                    let s = parse_quoted(v, line_no, key)?;
+                    let d = Digest::from_hex(&s).map_err(|_| {
+                        PackManifestError(format!(
+                            "line {line_no}: invalid 64-hex SHA-256 for `layers.sha256`"
+                        ))
+                    })?;
+                    pending.sha256 = Some(d);
+                }
+                other => {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: unknown key `[[layers]].{other}` in mzd-kit.lock"
+                    )));
+                }
+            }
+            continue;
+        }
         if !seen.insert(key.to_string()) {
             return Err(PackManifestError(format!(
                 "line {line_no}: duplicate key `{key}` in mzd-kit.lock"
@@ -735,6 +968,8 @@ pub fn parse_kit_lock(text: &str) -> Result<KitLock, PackManifestError> {
         }
     }
 
+    flush_lock_layer(&mut cur_layer, &mut layers, &mut seen_layer_ids)?;
+
     Ok(KitLock {
         schema: schema.ok_or_else(|| PackManifestError("missing `schema = 1`".to_string()))?,
         kit_version: kit_version
@@ -744,17 +979,29 @@ pub fn parse_kit_lock(text: &str) -> Result<KitLock, PackManifestError> {
             .ok_or_else(|| PackManifestError("missing `base_bundle`".to_string()))?,
         base_sha256: base_sha256
             .ok_or_else(|| PackManifestError("missing `base_sha256`".to_string()))?,
+        layers,
     })
 }
 
 /// Format a deterministic `mzd-kit.lock` document.
 pub fn format_kit_lock(lock: &KitLock) -> String {
-    format!(
+    let mut out = format!(
         "schema = {}\nkit_version = \"{}\"\nprofile = \"{}\"\nbase_bundle = \"{}\"\nbase_sha256 = \"{}\"\n",
         lock.schema,
         lock.kit_version,
         lock.profile,
         lock.base_bundle.display(),
         lock.base_sha256.to_hex()
-    )
+    );
+    let mut sorted_layers: Vec<&LockedLayer> = lock.layers.iter().collect();
+    sorted_layers.sort_by(|a, b| a.id.cmp(&b.id));
+    for layer in sorted_layers {
+        out.push_str(&format!(
+            "\n[[layers]]\nid = \"{}\"\nbundle = \"{}\"\nsha256 = \"{}\"\n",
+            layer.id,
+            layer.bundle.display(),
+            layer.sha256.to_hex()
+        ));
+    }
+    out
 }

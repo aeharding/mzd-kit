@@ -8,7 +8,8 @@
 #   3. Fast-boot single-stage RAM-resident `initramfs` (uncompressed `.cpio` compressed ONCE by
 #      `CONFIG_KERNEL_LZ4=y` — carries real glibc `greenlightd`, static `greenlight-boot` (with
 #      native `bt-addr`), slim `hostapd`/`dbus-daemon`/`bluetoothd`, `iw`, `amixer`, `aplay`,
-#      `greenlight-vpu`, `greenlight-v4l2-cam`, `greenlight-persist`, optional `greenlight-carplay-rx`,
+#      `mzd-vpu`, `mzd-cam`, `mzd-persist`, `mzdd`, `mzdctl` (100% CarPlay-free base; optional sidecars
+#      such as `cprxd` are composed via `mzd-pack` `[[layers]]` into `/etc/mzd/services.d/`).
 #      & offline `/init` for both 1-partition FAT32 Live USB and `mzd-boot` Phase 2B!)
 #   4. Mainline Linux 7.3.7 LZ4 `zImage + DTB` (imx-drm KMS + imx-ldb + panel-lvds + CODA960 + CAAM TRNG + PM/GPC)
 #      and RAM-only `oc_kexec_jump-hw11.ko` soft-kexec module (ZERO flash writes!).
@@ -47,7 +48,6 @@ GREENLIGHT_BLOBS_DIR="${GREENLIGHT_BLOBS_DIR:-}"
 GREENLIGHT_BOOT_BIN="${GREENLIGHT_BOOT_BIN:-}"
 GREENLIGHT_OPTION_A2_BIN="${GREENLIGHT_OPTION_A2_BIN:-}"
 GREENLIGHT_MZD_BOOT_BIN="${GREENLIGHT_MZD_BOOT_BIN:-}"
-GREENLIGHT_CARPLAY_RX_BIN="${GREENLIGHT_CARPLAY_RX_BIN:-}"
 GREENLIGHT_BENCH_MODE="${GREENLIGHT_BENCH_MODE:-0}"
 GREENLIGHT_BENCH_ETH0_IP="${GREENLIGHT_BENCH_ETH0_IP:-}"
 GREENLIGHT_BENCH_ETH0_GW="${GREENLIGHT_BENCH_ETH0_GW:-}"
@@ -79,12 +79,9 @@ while [ $# -gt 0 ]; do
     --check-deps) CHECK_DEPS_ONLY=1 ;;
     --bench) GREENLIGHT_BENCH_MODE=1 ;;
     --carplay-rx-bin)
-      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
-        echo "Error: --carplay-rx-bin requires a file path" >&2
-        exit 2
-      fi
-      GREENLIGHT_CARPLAY_RX_BIN="$2"
-      shift
+      echo "Error: --carplay-rx-bin was removed from mzd-kit-base (Fork B: mzd-kit-base is 100% CarPlay-free)." >&2
+      echo "       Compose cprxd as an optional [[layers]] sidecar in mzd-pack instead." >&2
+      exit 2
       ;;
     --boot-cmdline-extra)
       if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
@@ -221,7 +218,7 @@ while [ $# -gt 0 ]; do
       ;;
     -h|--help)
       cat <<EOF
-Usage: $(basename "$0") [--check-deps] [--bench] [--fastboot-emmc-boot1] [--kernel-comp lz4|gzip] [--sysroot-profile bookworm|trixie] [--with-postdrive-sta] [--carplay-rx-bin <PATH>] [--boot-cmdline-extra <STR>]
+Usage: $(basename "$0") [--check-deps] [--bench] [--fastboot-emmc-boot1] [--kernel-comp lz4|gzip] [--sysroot-profile bookworm|trixie] [--with-postdrive-sta] [--boot-cmdline-extra <STR>]
 
 Options:
   --check-deps                 Verify all required Docker images, volumes, and host blobs without building.
@@ -248,8 +245,6 @@ Options:
   --with-postdrive-sta         Opt-in Post-1.0 (#4) STA/OTA overlay staging: stages wpa_supplicant,
                                iptables (+ xtables conntrack/state plugins), curl, ca-certificates.crt,
                                greenlight-sync, and greenlight-mazda-atod (default OFF for v1.0 baseline).
-  --carplay-rx-bin <PATH>      Stage an external ARMv7 greenlight-carplay-rx binary into RAM initramfs
-                               (out-of-repo only; never vendored in git).
   --boot-cmdline-extra <STR>   Append extra validated tokens to built DTB /chosen/bootargs (e.g. greenlight.tz=...).
   -h, --help                   Show this help message.
 
@@ -261,9 +256,8 @@ Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_INITRAMFS_COMPRESS  none | gzip | xz                (default: none -> single-pass CONFIG_KERNEL_LZ4=y with zero double-compression)
   GREENLIGHT_KEXEC_MAX_BYTES     Monolithic .ko hard ceiling     (default: 12435456 = 11.86 MiB stock Linux 3.0.35 MODULES_VADDR)
   GREENLIGHT_OUT_DIR       Build artifact output dir             (default: \$REPO_DIR/dist)
-  GREENLIGHT_BLOBS_DIR     Optional dir holding vpu_fw_imx6q_311.bin, optional libopenh264.so.7, & optional greenlight-carplay-rx
+  GREENLIGHT_BLOBS_DIR     Optional dir holding vpu_fw_imx6q_311.bin & optional libopenh264.so.7
   GREENLIGHT_BOOT_BIN      Optional prebuilt static ARMv7 musl greenlight-boot binary (else built fresh from source)
-  GREENLIGHT_CARPLAY_RX_BIN  Optional path to external ARMv7 greenlight-carplay-rx binary
   GREENLIGHT_BENCH_MODE    0 (production offline, default) | 1 (opt-in bench eth0 + telnetd:2323)
   GREENLIGHT_BENCH_ETH0_IP Optional opt-in bench eth0 CIDR       (e.g. 192.0.2.12/24; only used when BENCH_MODE=1)
   GREENLIGHT_BENCH_ETH0_GW Optional opt-in bench eth0 gateway    (e.g. 192.0.2.1; only used when BENCH_MODE=1)
@@ -479,7 +473,6 @@ check_deps() {
   echo "  GREENLIGHT_KERNEL_COMP        = $GREENLIGHT_KERNEL_COMP"
   echo "  GREENLIGHT_SYSROOT_PROFILE    = $GREENLIGHT_SYSROOT_PROFILE"
   echo "  GREENLIGHT_BOOT_BIN           = ${GREENLIGHT_BOOT_BIN:-<build from source>}"
-  echo "  GREENLIGHT_CARPLAY_RX_BIN     = ${GREENLIGHT_CARPLAY_RX_BIN:-<optional; auto-probe BLOBS_DIR/OUT_DIR>}"
   echo "  GREENLIGHT_ENABLE_OPENH264    = $GREENLIGHT_ENABLE_OPENH264"
   echo "  INCLUDE_ETNAVIV               = $INCLUDE_ETNAVIV"
   echo "  ETNAVIV_OVERLAY_DIR           = $ETNAVIV_OVERLAY_DIR"
@@ -602,13 +595,7 @@ A2_ELF_PYEOF
       report_miss "option-a2-ffx00: --fastboot-emmc-boot1 requires static ARMv7 musl option-a2-ffx00 (pass --option-a2-bin <MUSL_BIN>; $GREENLIGHT_RUST_IMAGE lacks armv7-unknown-linux-musleabihf)"
     fi
   fi
-  if [ -n "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
-    if [ -f "$GREENLIGHT_CARPLAY_RX_BIN" ] && [ ! -L "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
-      report_ok "carplay-rx: $GREENLIGHT_CARPLAY_RX_BIN"
-    else
-      report_miss "carplay-rx: $GREENLIGHT_CARPLAY_RX_BIN (must be an existing regular file)"
-    fi
-  fi
+  # Fork B: mzd-kit-base is 100% CarPlay-free; optional sidecars compose via mzd-pack [[layers]].
 
   case "$GREENLIGHT_KEXEC_MODE" in
     staged|embedded|both) ;;
@@ -654,6 +641,7 @@ A2_ELF_PYEOF
     "bsp/mazda-gen1/imx6q-mazda-cmu.dts" \
     "bsp/mazda-gen1/kernel.fragment" \
     "bsp/mazda-gen1/atod-calibration.json" \
+    "bsp/mazda-gen1/mtd-allowlist.json" \
     "bsp/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch" \
     "bsp/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch" \
     "bsp/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch" \
@@ -885,23 +873,8 @@ if [ -n "$MZD_GUEST_OVERLAY_DIR" ]; then
   fi
 fi
 
-# Stage optional external out-of-repo CarPlay receiver binary (never committed to git)
-RESOLVED_CARPLAY_RX=""
-if [ -n "$GREENLIGHT_CARPLAY_RX_BIN" ]; then
-  RESOLVED_CARPLAY_RX="$GREENLIGHT_CARPLAY_RX_BIN"
-elif [ -n "$GREENLIGHT_BLOBS_DIR" ] && [ -f "$GREENLIGHT_BLOBS_DIR/greenlight-carplay-rx" ]; then
-  RESOLVED_CARPLAY_RX="$GREENLIGHT_BLOBS_DIR/greenlight-carplay-rx"
-elif [ -f "$GREENLIGHT_OUT_DIR/greenlight-carplay-rx" ]; then
-  RESOLVED_CARPLAY_RX="$GREENLIGHT_OUT_DIR/greenlight-carplay-rx"
-fi
-if [ -n "$RESOLVED_CARPLAY_RX" ]; then
-  dst_rx="$GREENLIGHT_OUT_DIR/greenlight-carplay-rx"
-  if ! [ "$RESOLVED_CARPLAY_RX" -ef "$dst_rx" ]; then
-    cp -f "$RESOLVED_CARPLAY_RX" "$dst_rx"
-  fi
-  chmod 755 "$dst_rx"
-  echo "Staged external CarPlay receiver binary: $RESOLVED_CARPLAY_RX"
-fi
+# Fork B: mzd-kit-base never bundles cprxd / greenlight-carplay-rx; sidecars compose via mzd-pack [[layers]].
+rm -f "$GREENLIGHT_OUT_DIR/greenlight-carplay-rx" 2>/dev/null || true
 
 DOCKER_EXTRA_ARGS=()
 if [ "$INCLUDE_ETNAVIV" = "1" ]; then
@@ -1320,7 +1293,7 @@ else
     [ -f "/preview/$lib" ] && cp -f "/preview/$lib" "$OVL/lib/arm-linux-gnueabihf/$lib" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/$lib"
   done
 fi
-for tool in mzd-persist mzd-vpu mzd-cam mzdctl greenlight-carplay-rx; do
+for tool in mzd-persist mzd-vpu mzd-cam mzdctl; do
   [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
 done
 [ -f "$OVL/usr/bin/mzd-vpu" ] && ln -sf mzd-vpu "$OVL/usr/bin/greenlight-vpu" && ln -sf mzd-vpu "$OVL/usr/bin/greenlight-h264-shm"
@@ -1442,18 +1415,15 @@ PYEOF
 cp -a "$ROOT/usr/share/alsa" "$OVL/usr/share/" 2>/dev/null || true
 cp -a "$ROOT/usr/share/dbus-1" "$OVL/usr/share/" 2>/dev/null || true
 cp -a "$ROOT/etc/dbus-1" "$OVL/etc/" 2>/dev/null || true
-if [ -d /gl/crates/greenlight-kodo/assets ]; then
-  cp -f /gl/crates/greenlight-kodo/assets/carplay-mazda-oem-*.png "$OVL/usr/share/greenlight/assets/" 2>/dev/null || true
-fi
-printf "schema=1\nimage_tag=%s\n" "$IMAGE_TAG" > "$OVL/etc/greenlight-sysroot"
-chmod -R a+rX "$OVL/usr/share" "$OVL/etc/dbus-1" "$OVL/etc/greenlight-sysroot"
+printf "schema=1\nimage_tag=%s\n" "$IMAGE_TAG" > "$OVL/etc/mzd-sysroot"
+chmod -R a+rX "$OVL/usr/share" "$OVL/etc/dbus-1" "$OVL/etc/mzd-sysroot"
 
-# --- B. Single-stage RAM-resident initramfs (100% self-contained for Live USB & mzd-boot!) ---
+# --- B. Single-stage RAM-resident initramfs (100% self-contained, CarPlay-free mzd-kit-base!) ---
 STAGE=/tmp/initramfs-stage
 rm -rf "$STAGE"
-mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,etc/dbus-1,etc/mzd/init,etc/greenlight,lib/arm-linux-gnueabihf,lib/stock,usr/lib/arm-linux-gnueabihf,run/dbus,run/mzd,var/run/hostapd,var/lib/bluetooth,var/lib/mzd/guest,var/lib/greenlight/carplay,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/liveusb,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
+mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,etc/dbus-1,etc/mzd/init,etc/mzd/services.d,etc/greenlight,lib/arm-linux-gnueabihf,lib/stock,usr/lib/arm-linux-gnueabihf,run/dbus,run/mzd,run/mzd-init,var/run/hostapd,var/lib/bluetooth,var/lib/mzd/guest,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/liveusb,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
 chmod 750 "$STAGE/run/mzd"
-chmod 700 "$STAGE/var/lib/mzd" "$STAGE/var/lib/mzd/guest"
+chmod 700 "$STAGE/run/mzd-init" "$STAGE/var/lib/mzd" "$STAGE/var/lib/mzd/guest"
 ln -sf /run/dbus "$STAGE/var/run/dbus"
 
 mkdir -p /tmp/base-ir
@@ -1553,15 +1523,11 @@ if [ -f "$OVL/usr/bin/mzdctl" ]; then
   cp -f "$OVL/usr/bin/mzdctl" "$STAGE/usr/bin/mzdctl"
   chmod 755 "$STAGE/usr/bin/mzdctl"
 fi
-if [ -f "$OVL/usr/bin/greenlight-carplay-rx" ]; then
-  cp -f "$OVL/usr/bin/greenlight-carplay-rx" "$STAGE/usr/bin/greenlight-carplay-rx"
-  chmod 755 "$STAGE/usr/bin/greenlight-carplay-rx"
-fi
 # BlueZ AutoEnable + automotive BR/EDR profile config (without main.conf, BlueZ 5.66 boots Powered=false!)
 mkdir -p "$STAGE/etc/bluetooth"
 cat > "$STAGE/etc/bluetooth/main.conf" << "BTEOF"
 [General]
-Name = Mazda Greenlight
+Name = Mazda Connect
 Class = 0x200408
 ControllerMode = bredr
 DiscoverableTimeout = 120
@@ -2019,6 +1985,12 @@ fi
 cp -f /gl/bsp/mazda-gen1/atod-calibration.json "$STAGE/etc/mzd/atod-calibration.json"
 chmod 644 "$STAGE/etc/mzd/atod-calibration.json"
 ln -sf /etc/mzd/atod-calibration.json "$STAGE/etc/greenlight/atod-calibration.json"
+if [ ! -f /gl/bsp/mazda-gen1/mtd-allowlist.json ]; then
+  echo "ERROR: missing /gl/bsp/mazda-gen1/mtd-allowlist.json" >&2
+  exit 1
+fi
+cp -f /gl/bsp/mazda-gen1/mtd-allowlist.json "$STAGE/etc/mzd/mtd-allowlist.json"
+chmod 644 "$STAGE/etc/mzd/mtd-allowlist.json"
 if [ -d /guest-overlay ]; then
   cp -a /guest-overlay/. "$STAGE/"
 fi
@@ -2575,8 +2547,8 @@ for dp, _, files in os.walk(stage):
             buckets["Mesa + DRM (etnaviv)"] += sz
         elif fn == "greenlightd":
             buckets["greenlightd (Kodo)"] += sz
-        elif fn == "greenlight-carplay-rx":
-            buckets["greenlight-carplay-rx"] += sz
+        elif fn == "mzdd":
+            buckets["mzdd"] += sz
         elif fn in ("libcrypto.so.3", "libssl.so.3"):
             buckets["OpenSSL (crypto+ssl)"] += sz
         elif fn in ("hostapd", "iw") or fn.startswith("libnl-"):

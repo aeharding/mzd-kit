@@ -5,12 +5,14 @@
 //! Speaks canonical `mzd-protocol` binary C-ABI + TLV codecs (`state.shm`, `hal.sock`, `input.sock`).
 
 use mzd_protocol::{
-    AckStatus, AudioEqParam, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient, HalCommand, HalFlags,
-    HalFrame, INPUT_SOCK_FILE, InputClient, InputKind, MAX_PLAUSIBLE_BATTERY_MV, MzdFlags,
-    MzdHalHdr, MzdInputEvent, ProtocolError, ReverseSource, RotaryId, STATE_SHM_FILE, SimInject,
-    StateShmReader, endpoint_path, runtime_dir,
+    AckStatus, AudioEqParam, CAMERA_SOCK_FILE, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient,
+    HalCommand, HalFlags, HalFrame, INPUT_SOCK_FILE, InputClient, InputKind,
+    MAX_PLAUSIBLE_BATTERY_MV, MzdFlags, MzdHalHdr, MzdInputEvent, ProtocolError, ReverseSource,
+    RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, VIDEO_SOCK_FILE, endpoint_path,
+    runtime_dir,
 };
 use std::io;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -54,6 +56,7 @@ pub struct LiveCheckReport {
     pub input_rtt_us: Option<u64>,
     pub healthy_present: bool,
     pub passed: Vec<String>,
+    pub warnings: Vec<String>,
     pub failures: Vec<String>,
 }
 
@@ -205,6 +208,235 @@ fn probe_unknown_opcode_fail_closed(hal_path: &Path, timeout: Duration) -> Resul
     }
 }
 
+#[cfg(target_os = "linux")]
+const DMABUF_CMD_REGISTER_V1: u32 = 1;
+#[cfg(target_os = "linux")]
+const DMABUF_CMD_REGISTER_V2: u32 = 4;
+
+fn is_unix_socket_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_socket())
+        .unwrap_or(false)
+}
+
+/// Probe a Layer-1 `SOCK_SEQPACKET` DMABUF server (`/run/mzd/camera.sock` or `/run/mzd/video.sock`)
+/// when present:
+/// - If unheld and buffers are exported, validates `REGISTER_BUFFERS` (36 B) /
+///   `REGISTER_BUFFERS_V2` (40 B) + `SCM_RIGHTS` FD count (immediately closing all received FDs).
+/// - If held by a live Guest, verifies fail-closed single-consumer rejection (immediate EOF/HUP).
+/// - If connected pre-stream (e.g. `mzd-vpu --no-prewarm`), passes as connected standby.
+#[cfg(target_os = "linux")]
+fn probe_dmabuf_seqpacket_server(
+    label: &str,
+    sock_path: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_c = CString::new(sock_path.as_os_str().as_bytes())
+        .map_err(|_| format!("{label}: socket path contains NUL"))?;
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path_c.as_bytes_with_nul();
+    if bytes.len() > addr.sun_path.len() {
+        return Err(format!("{label}: socket path exceeds sun_path limit"));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            addr.sun_path.as_mut_ptr().cast(),
+            bytes.len(),
+        );
+    }
+
+    let s = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if s < 0 {
+        return Err(format!(
+            "{label}: socket(SOCK_SEQPACKET) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    struct FdGuard(RawFd);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
+    let _guard = FdGuard(s);
+
+    let t0 = Instant::now();
+    let rc = unsafe {
+        libc::connect(
+            s,
+            (&addr as *const libc::sockaddr_un).cast(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(format!(
+                "{label}: connect({}) failed: {e}",
+                sock_path.display()
+            ));
+        }
+    }
+
+    let probe_wait_ms = timeout.min(Duration::from_millis(250)).as_millis().max(1) as libc::c_int;
+    let mut pfd = libc::pollfd {
+        fd: s,
+        events: libc::POLLIN | libc::POLLHUP,
+        revents: 0,
+    };
+    let pr = loop {
+        let r = unsafe { libc::poll(&mut pfd, 1, probe_wait_ms) };
+        if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break r;
+    };
+    if pr < 0 {
+        return Err(format!(
+            "{label}: poll failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    if pr == 0 {
+        return Ok(format!(
+            "{label} L1 DMABUF server connected (standby pre-stream)"
+        ));
+    }
+
+    #[repr(C)]
+    struct AlignedCbuf([u64; 32]);
+    let mut buf = [0u8; 64];
+    let mut cbuf = AlignedCbuf([0u64; 32]);
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1 as _;
+    msg.msg_control = cbuf.0.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&cbuf.0) as _;
+
+    let n = unsafe { libc::recvmsg(s, &mut msg, libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC) };
+    let mut rx_fds: Vec<RawFd> = Vec::new();
+    if n > 0 {
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            let hdr_len = libc::CMSG_LEN(0) as usize;
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let cmsg_len = (*cmsg).cmsg_len as usize;
+                    if cmsg_len >= hdr_len {
+                        let data_len = cmsg_len - hdr_len;
+                        let fd_count = data_len / std::mem::size_of::<libc::c_int>();
+                        let data_ptr = libc::CMSG_DATA(cmsg);
+                        for i in 0..fd_count {
+                            let fd = std::ptr::read_unaligned(
+                                data_ptr.add(i * std::mem::size_of::<libc::c_int>())
+                                    as *const libc::c_int,
+                            );
+                            rx_fds.push(fd);
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+    }
+    let rx_fd_count = rx_fds.len();
+    for fd in rx_fds {
+        if fd >= 0 {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+
+    if n == 0 {
+        return Ok(format!(
+            "{label} L1 DMABUF server active (held by live Guest, fail-closed single-consumer verified)"
+        ));
+    }
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        if matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+        ) {
+            return Ok(format!(
+                "{label} L1 DMABUF server active (held by live Guest, fail-closed single-consumer verified)"
+            ));
+        }
+        if e.kind() == io::ErrorKind::WouldBlock {
+            return Ok(format!(
+                "{label} L1 DMABUF server connected (standby pre-stream)"
+            ));
+        }
+        return Err(format!("{label}: recvmsg failed: {e}"));
+    }
+
+    let n_usize = n as usize;
+    if n_usize < 16 {
+        return Err(format!(
+            "{label}: short DMABUF handshake frame ({n_usize} B)"
+        ));
+    }
+    let cmd = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let count = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let width = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let height = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+
+    let valid_cmd = (cmd == DMABUF_CMD_REGISTER_V1 && n_usize == 36)
+        || (cmd == DMABUF_CMD_REGISTER_V2 && n_usize == 40);
+    if !valid_cmd
+        || count == 0
+        || count > 16
+        || width == 0
+        || height == 0
+        || rx_fd_count != count as usize
+    {
+        return Err(format!(
+            "{label}: invalid DMABUF register handshake (len={n_usize} cmd={cmd} count={count} fds={rx_fd_count} {width}x{height})"
+        ));
+    }
+    let elapsed_us = t0.elapsed().as_micros();
+    let kind = if cmd == DMABUF_CMD_REGISTER_V2 {
+        "REGISTER_BUFFERS_V2"
+    } else {
+        "REGISTER_BUFFERS"
+    };
+    Ok(format!(
+        "{label} L1 DMABUF server verified (unheld, {kind} bufs={count} {width}x{height} in {elapsed_us} us)"
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_dmabuf_seqpacket_server(
+    label: &str,
+    _sock_path: &Path,
+    _timeout: Duration,
+) -> Result<String, String> {
+    Ok(format!(
+        "{label} socket present (SOCK_SEQPACKET DMABUF probe runs on Linux targets)"
+    ))
+}
+
 /// Run the live 1:1 `PROTOCOL_V1` runtime conformance suite against `opts.run_dir`.
 pub fn run_live_checks(opts: &LiveCheckOptions) -> LiveCheckReport {
     let mut rep = LiveCheckReport {
@@ -214,8 +446,14 @@ pub fn run_live_checks(opts: &LiveCheckOptions) -> LiveCheckReport {
         input_rtt_us: None,
         healthy_present: false,
         passed: Vec::new(),
+        warnings: Vec::new(),
         failures: Vec::new(),
     };
+    #[cfg(debug_assertions)]
+    rep.warnings.push(
+        "mzd-check was compiled in --debug mode; state.shm ns/read measurements are unoptimized (rebuild with --release for accurate latency benchmarks)"
+            .to_string(),
+    );
     let timeout = Duration::from_millis(opts.timeout_ms.max(100) as u64);
 
     // 1. state.shm 64 B MZDS seqlock sanity + < 50 ns read microbenchmark
@@ -423,7 +661,21 @@ pub fn run_live_checks(opts: &LiveCheckOptions) -> LiveCheckReport {
         }
     }
 
-    // 4. /run/mzd/healthy readiness check
+    // 4. Probe L1 DMABUF SEQPACKET servers (`/run/mzd/camera.sock`, `/run/mzd/video.sock`) when present
+    for (label, file_name) in [
+        ("camera.sock", CAMERA_SOCK_FILE),
+        ("video.sock", VIDEO_SOCK_FILE),
+    ] {
+        let sp = endpoint_path(&opts.run_dir, file_name);
+        if is_unix_socket_non_symlink(&sp) {
+            match probe_dmabuf_seqpacket_server(label, &sp, timeout) {
+                Ok(msg) => rep.passed.push(msg),
+                Err(msg) => rep.failures.push(msg),
+            }
+        }
+    }
+
+    // 5. /run/mzd/healthy readiness check
     let healthy_path = endpoint_path(&opts.run_dir, HEALTHY_FILE);
     if is_regular_non_symlink(&healthy_path) {
         rep.healthy_present = true;
@@ -459,5 +711,109 @@ mod tests {
         assert_eq!(DEFAULT_MAX_SHM_NS, 1500.0);
         #[cfg(not(target_arch = "arm"))]
         assert_eq!(DEFAULT_MAX_SHM_NS, 250.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_seqpacket_probe_verifies_unheld_register_v2_and_busy_single_consumer() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::thread;
+
+        let dir =
+            std::env::temp_dir().join(format!("mzd-check-dmabuf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("camera.sock");
+
+        let path_c = CString::new(sock_path.as_os_str().as_bytes()).unwrap();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path_c.as_bytes_with_nul();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                addr.sun_path.as_mut_ptr().cast(),
+                bytes.len(),
+            );
+        }
+
+        let lfd =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+        assert!(lfd >= 0);
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    lfd,
+                    (&addr as *const libc::sockaddr_un).cast(),
+                    std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { libc::listen(lfd, 4) }, 0);
+
+        let srv = thread::spawn(move || {
+            // Connection 1 (unheld): send 40 B REGISTER_BUFFERS_V2 + 1 SCM_RIGHTS fd
+            let c1 = unsafe { libc::accept(lfd, std::ptr::null_mut(), std::ptr::null_mut()) };
+            assert!(c1 >= 0);
+            let mut pipe_fds = [-1 as libc::c_int; 2];
+            assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+
+            let mut payload = [0u8; 40];
+            payload[0..4].copy_from_slice(&DMABUF_CMD_REGISTER_V2.to_le_bytes());
+            payload[4..8].copy_from_slice(&1u32.to_le_bytes());
+            payload[8..12].copy_from_slice(&800u32.to_le_bytes());
+            payload[12..16].copy_from_slice(&480u32.to_le_bytes());
+
+            let mut iov = libc::iovec {
+                iov_base: payload.as_mut_ptr().cast(),
+                iov_len: payload.len(),
+            };
+            #[repr(C)]
+            struct Cbuf([u64; 8]);
+            let mut cbuf = Cbuf([0u64; 8]);
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1 as _;
+            msg.msg_control = cbuf.0.as_mut_ptr().cast();
+            msg.msg_controllen =
+                unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as _;
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+                std::ptr::write_unaligned(libc::CMSG_DATA(cmsg) as *mut libc::c_int, pipe_fds[0]);
+                assert_eq!(libc::sendmsg(c1, &msg, libc::MSG_NOSIGNAL), 40);
+                libc::close(pipe_fds[0]);
+                libc::close(pipe_fds[1]);
+                libc::close(c1);
+            }
+
+            // Connection 2 (busy): immediately close newcomer (fail-closed single consumer)
+            let c2 = unsafe { libc::accept(lfd, std::ptr::null_mut(), std::ptr::null_mut()) };
+            assert!(c2 >= 0);
+            unsafe {
+                libc::close(c2);
+                libc::close(lfd);
+            }
+        });
+
+        let msg1 =
+            probe_dmabuf_seqpacket_server("camera.sock", &sock_path, Duration::from_millis(500))
+                .expect("unheld REGISTER_BUFFERS_V2 probe should pass");
+        assert!(
+            msg1.contains("REGISTER_BUFFERS_V2 bufs=1 800x480"),
+            "got: {msg1}"
+        );
+
+        let msg2 =
+            probe_dmabuf_seqpacket_server("camera.sock", &sock_path, Duration::from_millis(500))
+                .expect("busy single-consumer probe should pass");
+        assert!(msg2.contains("held by live Guest"), "got: {msg2}");
+
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

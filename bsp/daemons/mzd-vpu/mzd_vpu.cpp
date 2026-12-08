@@ -1,23 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Greenlight OS Hardware Video Decoder Daemon (`greenlight-vpu` / `greenlight-h264-shm`)
+// mzd-vpu — Hardware Video Decoder Daemon (CODA960 VPU -> Linux imx-drm DMABUF L1 Server)
 //
-// True Zero-Lag Event-Driven CODA960 VPU -> Linux imx-drm YUV420 Hardware Overlay:
-//   - Single non-blocking `poll({stream_fd, vpu.fd, ipc.fd})` event loop!
+// True Zero-Lag Event-Driven CODA960 VPU -> Linux imx-drm YUV420/NV12 Hardware Overlay:
+//   - Single non-blocking `poll({stream_listen, stream_fd, vpu_fd, video_listen, video_client})` event loop!
 //   - Eliminates the synchronous `read_exact(STDIN)` 1-frame CODA960 capture phase lock:
-//     every decoded frame is `DQBUF`'d and sent via 16-byte `PRESENT(buf_idx)` the exact
+//     every decoded frame is `DQBUF`'d and sent via 20-byte `PRESENT(buf_idx)` the exact
 //     millisecond CODA960 raises `POLLIN` (~3 ms), never trapped for the next inter-frame gap!
-//   - Exports 8 CMA YUV420 capture buffers ONCE via `VIDIOC_EXPBUF` + `SCM_RIGHTS` over
-//     `/run/greenlight/video.sock` (`AF_UNIX`, `SOCK_SEQPACKET`).
+//   - Binds `/run/mzd/video.sock` (`AF_UNIX`, `SOCK_SEQPACKET`, `0660`, fail-closed single-consumer
+//     L1 server) and exports 8 CMA capture buffers ONCE via `VIDIOC_EXPBUF` + `SCM_RIGHTS` immediately
+//     on `accept4()` (`< 1 ms`) or CODA960 allocation.
 //   - Boot Pre-Warm Daemon Mode (`--daemon`):
 //     * Pre-warms CODA960 (`SEQ_INIT` + DPB + 8x CAPTURE CMA alloc + `VIDIOC_EXPBUF`) at boot
 //       using an embedded 800x480 Constrained Baseline SPS+PPS+IDR black frame (silently
 //       discarded via sentinel timestamp — zero black flash on glass!).
-//     * Listens on `/run/greenlight/vpu-stream.sock` (`AF_UNIX`, `SOCK_STREAM`).
+//     * Listens on `/run/mzd/vpu-stream.sock` (`AF_UNIX`, `SOCK_STREAM`, `0660`).
 //     * Standard stdin invocations auto-attach as a <1 ms zero-init relay when the daemon
-//       socket is live (100% backward-compatible with `catplay` pipe spawning; falls back
-//       transparently to standalone decode if daemon is absent or `--standalone` is passed).
+//       socket is live (falls back transparently to standalone decode if daemon is absent or
+//       `--standalone` is passed).
 //   - Expands stdin pipe to 1 MiB (`F_SETPIPE_SZ`) and output bitstream buffer to 512 KiB.
-//   - Cleanly falls back to OpenH264 NEON + SHM (`/dev/shm/greenlight-projection.bgra`) if VPU
+//   - Cleanly falls back to OpenH264 NEON + SHM (`/run/mzd/video.shm`, `0640`) if VPU
 //     or DRM overlay IPC is unavailable. Zero `/dev/mem` access anywhere!
 
 #include <arm_neon.h>
@@ -507,30 +508,165 @@ static void nv12_to_bgra_neon(
     }
 }
 
-struct VideoIpcClient {
+static bool safe_unlink_socket(const std::string& sock_path);
+
+static bool ensure_parent_dir_no_symlink(const std::string& path, mode_t mode) {
+    if (path.empty()) return false;
+    size_t slash = path.rfind('/');
+    if (slash == std::string::npos || slash == 0) return true;
+    std::string dir = path.substr(0, slash);
+    struct stat st{};
+    if (lstat(dir.c_str(), &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) {
+            vpu_log("vpu parent path is not a real directory: %s\n", dir.c_str());
+            return false;
+        }
+        return true;
+    }
+    if (errno != ENOENT) {
+        vpu_log("vpu lstat parent dir %s failed: %s\n", dir.c_str(), strerror(errno));
+        return false;
+    }
+    if (mkdir(dir.c_str(), mode) == 0) {
+        return true;
+    }
+    if (errno == EEXIST && lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        return true;
+    }
+    vpu_log("vpu parent dir %s invalid or mkdir failed: %s\n", dir.c_str(), strerror(errno));
+    return false;
+}
+
+// Hardened fail-closed single-consumer L1 `SOCK_SEQPACKET` server for `/run/mzd/video.sock`.
+struct VideoIpcServer {
+    int listen_fd = -1;
     int fd = -1;
     std::string sock_path = VIDEO_SOCK_PATH;
+    bool bound_listener = false;
 
-    bool connect_sock(int max_wait_ms = 0) {
-        if (fd >= 0) return true;
-        uint64_t deadline_us = now_us() + static_cast<uint64_t>(max_wait_ms > 0 ? max_wait_ms : 0) * 1000ULL;
-        while (true) {
-            int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-            if (s < 0) return false;
-            struct sockaddr_un addr{};
-            addr.sun_family = AF_UNIX;
-            strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
-            if (connect(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
-                fd = s;
-                return true;
-            }
+    static bool probe_existing_seqpacket(const std::string& path) {
+        int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (s < 0) return false;
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        if (path.size() >= sizeof(addr.sun_path)) {
             close(s);
-            if (max_wait_ms <= 0 || g_stop_requested || now_us() >= deadline_us) {
+            return false;
+        }
+        strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+        bool alive = (connect(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+        close(s);
+        return alive;
+    }
+
+    bool bind_listener() {
+        if (listen_fd >= 0) return true;
+        if (sock_path.empty()) return false;
+        if (!ensure_parent_dir_no_symlink(sock_path, 0750)) {
+            return false;
+        }
+
+        struct stat st{};
+        if (lstat(sock_path.c_str(), &st) == 0) {
+            if (!S_ISSOCK(st.st_mode)) {
+                vpu_log("vpu video path exists and is not a socket: %s\n", sock_path.c_str());
                 return false;
             }
-            struct timespec ts{0, 20 * 1000 * 1000}; // 20 ms bounded retry during boot race
-            nanosleep(&ts, nullptr);
+            if (probe_existing_seqpacket(sock_path)) {
+                vpu_log("vpu video socket already served by active instance: %s\n", sock_path.c_str());
+                return false;
+            }
+            if (unlink(sock_path.c_str()) != 0) {
+                perror("vpu unlink stale video socket");
+                return false;
+            }
+        } else if (errno != ENOENT) {
+            perror("vpu lstat video socket");
+            return false;
         }
+
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        if (sock_path.size() >= sizeof(addr.sun_path)) {
+            vpu_log("vpu video socket path too long: %s\n", sock_path.c_str());
+            return false;
+        }
+        int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (s < 0) {
+            perror("vpu video socket");
+            return false;
+        }
+        strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+        if (bind(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+            perror("vpu video bind");
+            close(s);
+            return false;
+        }
+        chmod(sock_path.c_str(), 0660);
+        if (listen(s, 4) != 0) {
+            perror("vpu video listen");
+            close(s);
+            safe_unlink_socket(sock_path);
+            return false;
+        }
+        listen_fd = s;
+        bound_listener = true;
+        vpu_log("CODA960_VPU_IPC: listening sock=%s mode=0660 single_consumer=1\n", sock_path.c_str());
+        return true;
+    }
+
+    bool peer_is_dead() const {
+        if (fd < 0) return true;
+        struct pollfd pfd{fd, POLLIN | POLLHUP | POLLERR, 0};
+        int pr;
+        do {
+            pr = poll(&pfd, 1, 0);
+        } while (pr < 0 && errno == EINTR);
+        if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+            return true;
+        }
+        uint8_t probe = 0;
+        ssize_t r;
+        do {
+            r = recv(fd, &probe, sizeof(probe), MSG_PEEK | MSG_DONTWAIT);
+        } while (r < 0 && errno == EINTR);
+        if (r == 0) return true;
+        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return true;
+        return false;
+    }
+
+    // Accept pending Guest connections on `/run/mzd/video.sock` with fail-closed single-consumer
+    // enforcement: rejects concurrent newcomers while active consumer is alive, immediately evicts
+    // dead peers on POLLHUP/EOF and invokes `on_reclaim()` so display buffers return to CODA960.
+    // Returns true iff a new consumer was accepted.
+    template <typename ReclaimFn>
+    bool accept_pending(ReclaimFn&& on_reclaim) {
+        if (listen_fd < 0) return false;
+        bool accepted_new = false;
+        while (true) {
+            int cfd = accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (cfd < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (fd >= 0) {
+                on_reclaim();
+                if (fd >= 0 && peer_is_dead()) {
+                    close_client();
+                    on_reclaim();
+                }
+            }
+            if (fd >= 0) {
+                // Fail-closed single active consumer: never kick a live Guest mid-projection!
+                close(cfd);
+                vpu_log("CODA960_VPU_IPC: reject_busy sock=%s (active consumer alive)\n", sock_path.c_str());
+                continue;
+            }
+            fd = cfd;
+            accepted_new = true;
+            vpu_log("CODA960_VPU_IPC: accepted consumer sock=%s fd=%d\n", sock_path.c_str(), cfd);
+        }
+        return accepted_new;
     }
 
     bool send_stop() {
@@ -541,8 +677,8 @@ struct VideoIpcClient {
             r = send(fd, &stop_cmd, sizeof(stop_cmd), MSG_DONTWAIT | MSG_NOSIGNAL);
         } while (r < 0 && errno == EINTR);
         if (r != static_cast<ssize_t>(sizeof(stop_cmd))) {
-            // Even on EAGAIN, close the socket so greenlightd unconditionally receives EOF ->
-            // VideoEvent::Stopped instead of staying stranded with a frozen overlay (P0-2)!
+            // Even on EAGAIN, close client fd so the Guest unconditionally receives EOF ->
+            // VideoEvent::Stopped instead of staying stranded with a frozen overlay!
             close(fd);
             fd = -1;
             return false;
@@ -550,7 +686,7 @@ struct VideoIpcClient {
         return true;
     }
 
-    void close_sock() {
+    void close_client() {
         if (fd >= 0) {
             uint32_t stop_cmd = CMD_STOP;
             ssize_t r;
@@ -559,6 +695,18 @@ struct VideoIpcClient {
             } while (r < 0 && errno == EINTR);
             close(fd);
             fd = -1;
+        }
+    }
+
+    void close_listener() {
+        close_client();
+        if (listen_fd >= 0) {
+            close(listen_fd);
+            listen_fd = -1;
+        }
+        if (bound_listener) {
+            safe_unlink_socket(sock_path);
+            bound_listener = false;
         }
     }
 
@@ -584,11 +732,11 @@ struct VideoIpcClient {
 
         ssize_t r;
         do {
-            r = sendmsg(fd, &msg, MSG_NOSIGNAL);
+            r = sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
         } while (r < 0 && errno == EINTR);
         if (r != static_cast<ssize_t>(sizeof(info))) {
             perror("video_ipc send_register_buffers");
-            close_sock();
+            close_client();
             return false;
         }
         return true;
@@ -600,7 +748,7 @@ struct VideoIpcClient {
         ssize_t r = send(fd, &m, sizeof(m), MSG_DONTWAIT | MSG_NOSIGNAL);
         if (r != static_cast<ssize_t>(sizeof(m))) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
-            close_sock();
+            close_client();
             return false;
         }
         return true;
@@ -609,13 +757,19 @@ struct VideoIpcClient {
     template <typename Fn>
     void drain_releases(Fn&& on_release) {
         if (fd < 0) return;
-        while (true) {
+        while (fd >= 0) {
             ReleaseMsg m{};
-            ssize_t r = recv(fd, &m, sizeof(m), MSG_DONTWAIT);
+            struct iovec iov{};
+            iov.iov_base = &m;
+            iov.iov_len = sizeof(m);
+            struct msghdr msg{};
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            ssize_t r = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
             if (r == static_cast<ssize_t>(sizeof(m)) && m.cmd == CMD_RELEASE) {
                 on_release(m.buf_idx);
             } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                close_sock();
+                close_client();
                 break;
             } else {
                 break;
@@ -909,11 +1063,13 @@ struct Coda960AsyncDecoder {
     // Cleanly reset CODA960 when incoming SPS/profile/geometry differs from active SEQ_INIT or
     // V4L2_EVENT_SOURCE_CHANGE fires, preserving `last_sps_pps` + `pending_hdr` so the first IDR
     // of the new stream initializes cleanly without falling back to SW decode (P0-1)!
-    bool reconfigure_preserve_headers(VideoIpcClient& ipc) {
+    bool reconfigure_preserve_headers(VideoIpcServer& ipc) {
         std::vector<uint8_t> saved_hdr = pending_hdr;
         std::vector<uint8_t> saved_sps_pps = last_sps_pps;
-        // Close ipc.fd cleanly so greenlightd disables overlay before we free CMA DMABUFs.
-        ipc.close_sock();
+        // Signal CMD_STOP so the Guest releases CMA DMABUFs before we free them (keeps listener alive).
+        if (!ipc.send_stop()) {
+            ipc.close_client();
+        }
         dmabuf_registered = false;
         // Brief 2-VSYNC settle if any buffer was actively on scanout.
         bool any_display = false;
@@ -931,9 +1087,8 @@ struct Coda960AsyncDecoder {
         return true;
     }
 
-    bool register_dmabufs_with_ipc(VideoIpcClient& ipc, int max_wait_ms = 0) {
-        if (!cap_expbuf_ok || cap_count <= 0) return false;
-        if (!ipc.connect_sock(max_wait_ms)) return false;
+    bool register_dmabufs_with_ipc(VideoIpcServer& ipc) {
+        if (!cap_expbuf_ok || cap_count <= 0 || ipc.fd < 0) return false;
 
         uint32_t y_size = static_cast<uint32_t>(cap_stride * cap_h);
         RegisterBuffersMsg msg{};
@@ -958,7 +1113,7 @@ struct Coda960AsyncDecoder {
         return dmabuf_registered;
     }
 
-    bool start_capture(VideoIpcClient& ipc, bool register_ipc = true, int ipc_wait_ms = 0) {
+    bool start_capture(VideoIpcServer& ipc, bool register_ipc = true) {
         struct v4l2_format cap_fmt{};
         cap_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         if (xioctl(fd, VIDIOC_G_FMT, &cap_fmt) == 0) {
@@ -1009,7 +1164,7 @@ struct Coda960AsyncDecoder {
         cap_streaming = true;
 
         if (register_ipc && cap_expbuf_ok) {
-            register_dmabufs_with_ipc(ipc, ipc_wait_ms);
+            register_dmabufs_with_ipc(ipc);
         }
 
         vpu_log("CODA960_CAPTURE_STREAMON_OK: %dx%d stride=%d bufs=%d expbuf=%d zero_copy_dmabuf=%d\n",
@@ -1021,7 +1176,7 @@ struct Coda960AsyncDecoder {
     // completes firmware load, SEQ_INIT, internal DPB allocation, 8x CAPTURE CMA alloc, and
     // VIDIOC_EXPBUF BEFORE any CarPlay RTSP SETUP arrives. The synthetic frame is tagged with
     // PREWARM_TAG_SEQ and silently re-queued on DQBUF so nothing ever flashes onto the display!
-    bool prewarm(VideoIpcClient& ipc, bool eager_drm_register, int wait_ms = 250) {
+    bool prewarm(VideoIpcServer& ipc, bool eager_drm_register, int wait_ms = 250) {
         if (fd < 0 || out_streaming) return false;
         uint64_t t0_us = now_us();
         fprintf(stderr, "BOOT_STAGE stage=vpu_prewarm_start ts_us=%llu\n",
@@ -1076,7 +1231,7 @@ struct Coda960AsyncDecoder {
 
         // Default defers CMD_REGISTER_BUFFERS until first real VCL frame (compatible with
         // current supervisor.rs which sets dmabuf_stream_live=true on VideoEvent::Registered).
-        if (!start_capture(ipc, eager_drm_register, eager_drm_register ? 1500 : 0)) {
+        if (!start_capture(ipc, eager_drm_register)) {
             return false;
         }
 
@@ -1127,13 +1282,13 @@ struct Coda960AsyncDecoder {
         return true;
     }
 
-    // Called in `--daemon` mode when a CarPlay stream client disconnects (P0-2):
-    // 1. Closes `ipc.fd` cleanly (sending CMD_STOP + EOF) so `greenlightd` unconditionally disables
-    //    the IPU1 overlay AND any delayed Session 1 `CMD_RELEASE` is discarded by the kernel.
-    // 2. Waits up to 40 ms (~2 VSYNCs) while draining late CODA960 frames so `cap_in_display`
-    //    buffers are NEVER `QBUF`'d over live IPU1 scanout memory.
+    // Called in `--daemon` mode when a stream client disconnects:
+    // 1. Sends CMD_STOP over the L1 video.sock server (keeping the persistent Guest connection open
+    //    unless send fails, so Session 2 re-registers DMABUFs in <1 ms with zero reconnect stall!).
+    // 2. Waits up to 40 ms (~2 VSYNCs) while draining late CODA960 frames AND Guest CMD_RELEASE
+    //    packets so `cap_in_display` buffers are NEVER `QBUF`'d over live scanout memory.
     // 3. Keeps CODA960, CMA capture buffers, and exported DMABUF fds 100% warm for Session 2!
-    void on_stream_disconnect(VideoIpcClient& ipc) {
+    void on_stream_disconnect(VideoIpcServer& ipc) {
         pending_hdr.clear();
         last_sps_pps.clear();
         session_first_presented = false;
@@ -1146,16 +1301,15 @@ struct Coda960AsyncDecoder {
             if (cap_in_display[i]) { had_display_bufs = true; break; }
         }
         if (ipc.fd >= 0) {
-            // Always close ipc.fd across sessions: guarantees EOF -> VideoEvent::Stopped even
-            // if CMD_STOP hits EAGAIN, and prevents stale Session 1 CMD_RELEASE from hitting Session 2!
-            ipc.close_sock();
+            (void)ipc.send_stop();
         }
         dmabuf_registered = false;
 
-        // Wait up to 40 ms (~2 VSYNCs at 60 Hz) for greenlightd to flip off overlay + in-flight
-        // CODA960 decodes to finish before re-queuing previously displayed capture buffers!
+        // Wait up to 40 ms (~2 VSYNCs at 60 Hz) for Guest to flip off overlay + return CMD_RELEASE
+        // and for in-flight CODA960 decodes to finish before re-queuing capture buffers!
         uint64_t settle_deadline = now_us() + (had_display_bufs ? 40000ULL : 10000ULL);
         while (!g_stop_requested) {
+            reclaim_released_buffers(ipc);
             drain_output();
             while (cap_streaming) {
                 struct v4l2_buffer cb{};
@@ -1168,12 +1322,18 @@ struct Coda960AsyncDecoder {
             }
             uint64_t now = now_us();
             if (now >= settle_deadline) break;
-            struct pollfd pfd{fd, POLLIN | POLLPRI, 0};
+            struct pollfd pfds[2];
+            int nfds = 0;
+            pfds[nfds++] = {fd, POLLIN | POLLPRI, 0};
+            if (ipc.fd >= 0) {
+                pfds[nfds++] = {ipc.fd, POLLIN, 0};
+            }
             int remain_ms = static_cast<int>((settle_deadline - now) / 1000ULL);
             if (remain_ms < 1) remain_ms = 1;
-            if (poll(&pfd, 1, remain_ms > 10 ? 10 : remain_ms) < 0 && errno != EINTR) break;
-            if (pfd.revents & POLLPRI) poll_events();
+            if (poll(pfds, nfds, remain_ms > 10 ? 10 : remain_ms) < 0 && errno != EINTR) break;
+            if (pfds[0].revents & POLLPRI) poll_events();
         }
+        reclaim_released_buffers(ipc);
         for (int i = 0; i < cap_count; ++i) {
             if (cap_in_display[i]) {
                 qbuf_capture(static_cast<uint32_t>(i));
@@ -1194,7 +1354,7 @@ struct Coda960AsyncDecoder {
         }
     }
 
-    void reclaim_released_buffers(VideoIpcClient& ipc) {
+    void reclaim_released_buffers(VideoIpcServer& ipc) {
         ipc.drain_releases([this](uint32_t idx) {
             if (idx < static_cast<uint32_t>(cap_count) && cap_in_display[idx]) {
                 qbuf_capture(idx);
@@ -1232,7 +1392,7 @@ struct Coda960AsyncDecoder {
     // Non-blocking submit of one H.264 Annex-B unit.
     // Returns: 1 queued, 0 header buffered, -2 temporarily full (retry POLLOUT),
     //          -3 oversized frame dropped (VPU stays healthy!), -1 VPU hardware error.
-    int try_submit(const uint8_t* data, size_t len, VideoIpcClient& ipc) {
+    int try_submit(const uint8_t* data, size_t len, VideoIpcServer& ipc) {
         if (!has_vcl_slice(data, len)) {
             if (len > MAX_PENDING_HDR_BYTES) {
                 if (flight_rec) flight_rec->emit_err("hdr_exceeds_64k_cap");
@@ -1356,8 +1516,8 @@ struct Coda960AsyncDecoder {
 
         // If pre-warmed with deferred DRM registration, register our already-exported DMABUF fds
         // right before submitting the first real CarPlay VCL frame (<1 ms, zero VPU/CMA work!).
-        if (cap_streaming && cap_expbuf_ok && !dmabuf_registered) {
-            register_dmabufs_with_ipc(ipc, 0);
+        if (cap_streaming && cap_expbuf_ok && !dmabuf_registered && ipc.fd >= 0) {
+            register_dmabufs_with_ipc(ipc);
         }
 
         struct v4l2_buffer ob{};
@@ -1382,7 +1542,7 @@ struct Coda960AsyncDecoder {
                 extract_nal_payload(last_sps_pps.data(), last_sps_pps.size(), 7, active_sps);
             }
             active_sps_is_synthetic = false;
-            if (!start_capture(ipc, true, 0)) return -1;
+            if (!start_capture(ipc, true)) return -1;
         } else {
             if (!active_sps_is_synthetic && !incoming_sps.empty() && incoming_sps != active_sps) {
                 vpu_log("CODA960_VPU_INBAND_SPS_PASSTHROUGH: incoming_sps=%zu prev_sps=%zu (keeping live stream)\n",
@@ -1400,7 +1560,7 @@ struct Coda960AsyncDecoder {
     // When `allow_present == false` (daemon idle after client disconnect), any late in-flight
     // capture frames are silently recycled to CODA960 without presenting or touching SHM.
     int drain_captures(
-        VideoIpcClient& ipc, uint32_t* shm_pixels, volatile uint32_t* hdr,
+        VideoIpcServer& ipc, uint32_t* shm_pixels, volatile uint32_t* hdr,
         uint32_t& out_seq, uint32_t& fps_frames, double& fps_t0_ms, uint32_t& fps_x10,
         bool allow_present = true)
     {
@@ -1538,10 +1698,8 @@ static bool safe_unlink_socket(const std::string& sock_path) {
 }
 
 static int bind_stream_listener(const std::string& sock_path) {
-    size_t slash = sock_path.rfind('/');
-    if (slash != std::string::npos && slash > 0) {
-        std::string dir = sock_path.substr(0, slash);
-        mkdir(dir.c_str(), 0750);
+    if (!ensure_parent_dir_no_symlink(sock_path, 0750)) {
+        return -1;
     }
 
     // Never clobber an existing non-socket file or hijack an already-running daemon (P0-3)!
@@ -1581,8 +1739,8 @@ static int bind_stream_listener(const std::string& sock_path) {
         close(s);
         return -1;
     }
-    // Restrict stream socket to owner-only (0600) so unprivileged local processes cannot hijack (P0-3).
-    chmod(sock_path.c_str(), 0600);
+    // Restrict stream socket to root:mzd (0660) so sidecar producers (e.g. cprxd) can feed H.264.
+    chmod(sock_path.c_str(), 0660);
     if (listen(s, 4) != 0) {
         perror("vpu stream listen");
         close(s);
@@ -1734,7 +1892,7 @@ int main(int argc, char** argv) {
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
 
-    std::string shm_path = "/dev/shm/greenlight-projection.bgra";
+    std::string shm_path = "/run/mzd/video.shm";
     std::string stream_sock_path = STREAM_SOCK_PATH;
     std::string video_sock_path = VIDEO_SOCK_PATH;
     if (const char* env_ss = getenv("MZD_VPU_STREAM_SOCK")) {
@@ -1805,8 +1963,12 @@ int main(int argc, char** argv) {
     }
     setpriority(PRIO_PROCESS, 0, -15);
 
-    int fd = open(shm_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (!ensure_parent_dir_no_symlink(shm_path, 0750)) {
+        return 1;
+    }
+    int fd = open(shm_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0640);
     if (fd < 0) { perror("open shm"); return 1; }
+    (void)fchmod(fd, 0640);
     if (ftruncate(fd, TOTAL_BYTES) < 0) { perror("ftruncate shm"); close(fd); return 1; }
     void* mem = mmap(nullptr, TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mem == MAP_FAILED) { perror("mmap shm"); close(fd); return 1; }
@@ -1821,8 +1983,12 @@ int main(int argc, char** argv) {
     hdr[5] = 600;
     hdr[6] = 1;
 
-    VideoIpcClient ipc;
+    VideoIpcServer ipc;
     ipc.sock_path = video_sock_path;
+    if (!ipc.bind_listener()) {
+        vpu_log("CODA960_VPU_IPC_WARN: failed to bind %s; SHM fallback only\n",
+                video_sock_path.c_str());
+    }
     FlightVpuEmitter flight_rec;
     H264RingWriter h264_ring;
     h264_ring.open_ring();
@@ -1851,6 +2017,7 @@ int main(int argc, char** argv) {
 
     if (!use_vpu && !init_sw()) {
         vpu_log("Failed to initialize both CODA960 VPU and OpenH264\n");
+        ipc.close_listener();
         munmap(mem, TOTAL_BYTES);
         close(fd);
         return 2;
@@ -1866,6 +2033,7 @@ int main(int argc, char** argv) {
                 use_vpu = vpu.init();
                 if (!use_vpu && !init_sw()) {
                     vpu_log("Failed to recover VPU or init OpenH264 after pre-warm failure\n");
+                    ipc.close_listener();
                     munmap(mem, TOTAL_BYTES);
                     close(fd);
                     return 2;
@@ -1874,7 +2042,7 @@ int main(int argc, char** argv) {
         }
         listen_fd = bind_stream_listener(stream_sock_path);
         if (listen_fd < 0) {
-            ipc.close_sock();
+            ipc.close_listener();
 #ifdef GL_ENABLE_OPENH264
             if (sw_dec) {
                 sw_dec->Uninitialize();
@@ -1915,7 +2083,7 @@ int main(int argc, char** argv) {
         if (use_vpu) {
             vpu.on_stream_disconnect(ipc);
         } else {
-            ipc.close_sock();
+            (void)ipc.send_stop();
         }
         hdr[1] = 0;
         __sync_synchronize();
@@ -1959,7 +2127,7 @@ int main(int argc, char** argv) {
                     }
                     vpu_log("CODA960_VPU_ERR_FALLBACK_TO_SW\n");
                     use_vpu = false;
-                    ipc.close_sock();
+                    ipc.close_client();
                     vpu.close_dev();
                     if (!init_sw()) {
                         vpu_log("SW_FALLBACK_INIT_FAILED: dropping frame\n");
@@ -2010,10 +2178,10 @@ int main(int argc, char** argv) {
             disconnect_daemon_client();
         }
 
-        // 3. Single unified poll over {LISTEN, STREAM, VPU, IPC} — wakes immediately on ANY event!
-        struct pollfd pfds[4];
+        // 3. Single unified poll over {STREAM_LISTEN, STREAM, VPU, VIDEO_LISTEN, VIDEO_CLIENT}
+        struct pollfd pfds[5];
         int nfds = 0;
-        int listen_idx = -1, stream_idx = -1, vpu_idx = -1, ipc_idx = -1;
+        int listen_idx = -1, stream_idx = -1, vpu_idx = -1, video_listen_idx = -1, ipc_idx = -1;
 
         if (daemon_mode && listen_fd >= 0) {
             listen_idx = nfds;
@@ -2028,6 +2196,10 @@ int main(int argc, char** argv) {
             short ev = POLLIN | POLLPRI;
             if (!reader.ready.empty()) ev |= POLLOUT;
             pfds[nfds++] = {vpu.fd, ev, 0};
+        }
+        if (ipc.listen_fd >= 0) {
+            video_listen_idx = nfds;
+            pfds[nfds++] = {ipc.listen_fd, POLLIN, 0};
         }
         if (use_vpu && ipc.fd >= 0) {
             ipc_idx = nfds;
@@ -2075,8 +2247,21 @@ int main(int argc, char** argv) {
         if (stream_idx >= 0 && (pfds[stream_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             reader.poll_read(stream_fd);
         }
+        // Drain releases / POLLHUP BEFORE accept_pending so a restarted Guest immediately gets the slot!
         if (ipc_idx >= 0 && (pfds[ipc_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             vpu.reclaim_released_buffers(ipc);
+        }
+        if (video_listen_idx >= 0 && (pfds[video_listen_idx].revents & POLLIN)) {
+            bool accepted = ipc.accept_pending([&]() {
+                if (use_vpu) vpu.reclaim_released_buffers(ipc);
+            });
+            if (accepted && use_vpu) {
+                vpu.dmabuf_registered = false;
+                if (vpu.cap_streaming && vpu.cap_expbuf_ok) {
+                    // Push REGISTER_BUFFERS immediately on accept() (<1 ms) once CODA960 buffers exist!
+                    vpu.register_dmabufs_with_ipc(ipc);
+                }
+            }
         }
         if (vpu_idx >= 0 && (pfds[vpu_idx].revents & (POLLIN | POLLOUT | POLLPRI))) {
             if (pfds[vpu_idx].revents & POLLPRI) {
@@ -2093,7 +2278,7 @@ int main(int argc, char** argv) {
         if (listen_fd >= 0) close(listen_fd);
         safe_unlink_socket(stream_sock_path);
     }
-    ipc.close_sock();
+    ipc.close_listener();
     hdr[1] = 0;
     __sync_synchronize();
 #ifdef GL_ENABLE_OPENH264

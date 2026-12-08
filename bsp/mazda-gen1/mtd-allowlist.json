@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "board_family": "mazda-gen1-imx6q",
+  "policy": "read_only_preflight_allowlist",
+  "notes": "Verified read-only SHA-256 digests of 0xFF-padded SPI-NOR partitions (mtd0 bootstrap 64 KiB, mtd2/mtd3 IBC 128 KiB). Unverified trims fail closed until hardware dumps are verified.",
+  "partitions": {
+    "mtd0_bootstrap_bytes": 65536,
+    "mtd2_ibc1_bytes": 131072,
+    "mtd3_ibc2_bytes": 131072
+  },
+  "allowlisted_bootloaders": [
+    {
+      "id": "ibs-1.68.10-ibc-1.68.21",
+      "ibs_version": "1.68.10",
+      "ibc_version": "1.68.21",
+      "mtd0_sha256": "0357368a245908440cdb509d4500bfaac4d3557a7df401ed35b0fbbe4a44304e",
+      "mtd2_sha256": "ff0bf2f3f58d23afbd4607bbd40f805a0894d47f764aea6cabddde45ffaf31fc",
+      "mtd3_sha256": "ff0bf2f3f58d23afbd4607bbd40f805a0894d47f764aea6cabddde45ffaf31fc",
+      "verified_regions": ["NA", "4A-ADR"],
+      "verified_firmware": ["74.00.324A", "74.00.333A"]
+    }
+  ],
+  "trims": [
+    {
+      "trim_id": "mazda3-bm-bn-na",
+      "model": "Mazda3 (BM/BN, 2014-2018)",
+      "region": "NA",
+      "cmu_soc": "imx6q-dual-lite-or-quad",
+      "bootloader_ref": "ibs-1.68.10-ibc-1.68.21",
+      "verified": true
+    },
+    {
+      "trim_id": "mazda3-bm-bn-4a",
+      "model": "Mazda3 (BM/BN, 2014-2018)",
+      "region": "4A-ADR",
+      "cmu_soc": "imx6q",
+      "bootloader_ref": "ibs-1.68.10-ibc-1.68.21",
+      "verified": true
+    },
+    {
+      "trim_id": "mazda3-bm-bn-eu",
+      "model": "Mazda3 (BM/BN, 2014-2018)",
+      "region": "EU",
+      "cmu_soc": "imx6q",
+      "bootloader_ref": null,
+      "verified": false
+    },
+    {
+      "trim_id": "mazda6-gj-gl",
+      "model": "Mazda6 (GJ/GL, 2016-2021)",
+      "region": "multi",
+      "cmu_soc": "imx6q",
+      "bootloader_ref": null,
+      "verified": false
+    },
+    {
+      "trim_id": "mx5-nd",
+      "model": "MX-5 Miata (ND, 2016-2023)",
+      "region": "multi",
+      "cmu_soc": "imx6q",
+      "bootloader_ref": null,
+      "verified": false
+    },
+    {
+      "trim_id": "cx3-dk",
+      "model": "CX-3 (DK, 2016-2021)",
+      "region": "multi",
+      "cmu_soc": "imx6q",
+      "bootloader_ref": null,
+      "verified": false
+    },
+    {
+      "trim_id": "cx5-ke-kf",
+      "model": "CX-5 (KE/KF, 2016-2020)",
+      "region": "multi",
+      "cmu_soc": "imx6q",
+      "bootloader_ref": null,
+      "verified": false
+    },
+    {
+      "trim_id": "cx9-tc",
+      "model": "CX-9 (TC, 2016-2020)",
+      "region": "multi",
+      "cmu_soc": "imx6q",
+      "bootloader_ref": null,
+      "verified": false
+    },
+    {
+      "trim_id": "mazda2-dj",
+      "model": "Mazda2 (DJ, 2015-2022)",
+      "region": "multi",
+      "cmu_soc": "imx6q",
+      "bootloader_ref": null,
+      "verified": false
+    }
+  ]
+}

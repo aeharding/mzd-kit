@@ -215,7 +215,7 @@ fn cmd_package(args: &[String]) -> i32 {
         }
     };
     let base_dir = mpath.parent().unwrap_or_else(|| Path::new("."));
-    let bin_path = guest.host_entrypoint_path(base_dir);
+    let (bin_path, _) = guest.resolve_entrypoint_source(base_dir);
     match check_elf_file(&bin_path, max_glibc) {
         Ok(rep) if rep.is_ok() => {
             println!(
@@ -276,6 +276,9 @@ fn cmd_live(args: &[String]) -> i32 {
         i += 1;
     }
     let rep = run_live_checks(&opts);
+    for w in &rep.warnings {
+        eprintln!("  [WARN] {w}");
+    }
     for p in &rep.passed {
         println!("  [PASS] {p}");
     }

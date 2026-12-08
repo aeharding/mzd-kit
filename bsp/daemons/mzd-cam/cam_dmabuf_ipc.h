@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * Zero-copy RG16 (DRM_FORMAT_RGB565 800x480) DMABUF IPC protocol & V4L2 ring
- * ownership state machine for greenlight-v4l2-cam <-> greenlightd (/run/greenlight/camera.sock).
+ * ownership state machine for `mzd-cam` L1 server (`/run/mzd/camera.sock`).
  *
  * Wire structures match crates/greenlight-daemon/src/video_ipc.rs bit-for-bit:
  *   - REGISTER_BUFFERS_V2 (cmd=4, 40 bytes + SCM_RIGHTS DMABUF fds, explicit DRM fourcc)

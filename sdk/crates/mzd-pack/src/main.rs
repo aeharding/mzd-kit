@@ -3,25 +3,42 @@
 
 #![forbid(unsafe_code)]
 
-use mzd_pack::{OutputFormat, PackOptions, pack_guest, verify_live_usb_dir, write_lock_for_bundle};
+use mzd_pack::{
+    OutputFormat, PackOptions, pack_guest, verify_live_usb_dir, write_lock_for_bundle_and_layers,
+};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn print_usage() {
     println!(
         "\
-mzd-pack {} — Zero-Kernel-Compile Guest Packer for Mazda Connect Gen-1
+mzd-pack {} — Zero-Kernel-Compile Guest & Composable Sidecar Packer for Mazda Connect Gen-1
 
 USAGE:
   mzd-pack pack   --guest <mzd-guest.toml> --lock <mzd-kit.lock> --out <DIR>
-                  [--base <mzd-kit-base.tar.zst>] [--format live-usb|split-toob|both]
+                  [--base <mzd-kit-base.tar.zst>] [--layer <id>=<PATH>]...
+                  [--format live-usb|split-toob|both]
                   [--allow-host-binary] [--allow-bench-cmdline]
   mzd-pack lock   --base <mzd-kit-base.tar.zst> --kit-version <VER>
-                  [--profile sd-only|fastboot-emmc-boot1] --out <mzd-kit.lock>
+                  [--profile sd-only|fastboot-emmc-boot1]
+                  [--layer <id>=<PATH>]... --out <mzd-kit.lock>
   mzd-pack verify --dir <LIVE_USB_DIR>
 ",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn parse_layer_kv(raw: &str) -> Result<(String, PathBuf), String> {
+    let Some((id, path)) = raw.split_once('=') else {
+        return Err(format!("invalid --layer `{raw}` (expected `<id>=<path>`)"));
+    };
+    if id.is_empty() || path.is_empty() {
+        return Err(format!(
+            "invalid --layer `{raw}` (expected non-empty `<id>=<path>`)"
+        ));
+    }
+    Ok((id.to_string(), PathBuf::from(path)))
 }
 
 fn next_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
@@ -35,6 +52,7 @@ fn cmd_pack(args: &[String]) -> i32 {
     let mut guest_manifest_path = PathBuf::from("mzd-guest.toml");
     let mut lock_path = PathBuf::from("mzd-kit.lock");
     let mut base_bundle_override: Option<PathBuf> = None;
+    let mut layer_overrides: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut out_dir: Option<PathBuf> = None;
     let mut format = OutputFormat::LiveUsb;
     let mut allow_host_binary = false;
@@ -59,6 +77,21 @@ fn cmd_pack(args: &[String]) -> i32 {
             },
             "--base" => match next_val(args, &mut i, "--base") {
                 Ok(v) => base_bundle_override = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--layer" => match next_val(args, &mut i, "--layer") {
+                Ok(v) => match parse_layer_kv(&v) {
+                    Ok((id, path)) => {
+                        layer_overrides.insert(id, path);
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 2;
+                    }
+                },
                 Err(e) => {
                     eprintln!("error: {e}");
                     return 2;
@@ -111,6 +144,7 @@ fn cmd_pack(args: &[String]) -> i32 {
         guest_manifest_path,
         lock_path,
         base_bundle_override,
+        layer_overrides,
         out_dir,
         format,
         allow_host_binary,
@@ -120,11 +154,13 @@ fn cmd_pack(args: &[String]) -> i32 {
     match pack_guest(&opts) {
         Ok(rep) => {
             println!(
-                "MZD_PACK_OK: guest={} kit={} profile={} format={:?} overlay_cpio={}B initramfs={}B elapsed_ms={}",
+                "MZD_PACK_OK: guest={} kit={} profile={} format={:?} layers={} layer_cpio={}B overlay_cpio={}B initramfs={}B elapsed_ms={}",
                 rep.guest_id,
                 rep.kit_version,
                 rep.profile,
                 rep.format,
+                rep.layers_applied.len(),
+                rep.layer_overlay_cpio_bytes,
                 rep.guest_overlay_cpio_bytes,
                 rep.final_initramfs_bytes,
                 rep.elapsed.as_millis()
@@ -142,6 +178,7 @@ fn cmd_lock(args: &[String]) -> i32 {
     let mut base: Option<PathBuf> = None;
     let mut kit_version = "0.2.0".to_string();
     let mut profile = "fastboot-emmc-boot1".to_string();
+    let mut layer_specs: Vec<(String, PathBuf)> = Vec::new();
     let mut out = PathBuf::from("mzd-kit.lock");
 
     let mut i = 0;
@@ -168,6 +205,19 @@ fn cmd_lock(args: &[String]) -> i32 {
                     return 2;
                 }
             },
+            "--layer" => match next_val(args, &mut i, "--layer") {
+                Ok(v) => match parse_layer_kv(&v) {
+                    Ok(pair) => layer_specs.push(pair),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 2;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
             "--out" => match next_val(args, &mut i, "--out") {
                 Ok(v) => out = PathBuf::from(v),
                 Err(e) => {
@@ -187,12 +237,13 @@ fn cmd_lock(args: &[String]) -> i32 {
         eprintln!("error: --base <BUNDLE> is required");
         return 2;
     };
-    match write_lock_for_bundle(&base, &kit_version, &profile, &out) {
+    match write_lock_for_bundle_and_layers(&base, &kit_version, &profile, &layer_specs, &out) {
         Ok(lock) => {
             println!(
-                "MZD_LOCK_OK: out={} sha256={}",
+                "MZD_LOCK_OK: out={} sha256={} layers={}",
                 out.display(),
-                lock.base_sha256.to_hex()
+                lock.base_sha256.to_hex(),
+                lock.layers.len()
             );
             0
         }

@@ -18,18 +18,20 @@ pub mod manifest;
 pub mod tar;
 
 use crate::manifest::{
-    GuestManifest, KitLock, PackManifestError, format_kit_lock, parse_guest_manifest_with_options,
-    parse_kit_lock,
+    GuestManifest, KitLock, LockedLayer, PackManifestError, format_kit_lock,
+    parse_guest_manifest_with_options, parse_kit_lock, validate_guest_id,
 };
-use crate::tar::{TarError, parse_base_tarball_bytes};
+use crate::tar::{TarError, TarFile, parse_base_tarball_bytes, parse_tarball_files_bytes};
 use mzd_boot_kexec::manifest::{LiveUsbManifest, parse_manifest};
 use mzd_boot_kexec::sha256::{Digest, Sha256};
 use option_a2_ffx00::cpio::{
     CPIO_MODE_REG_EXEC, CPIO_MODE_REG_RO, CpioEntry, build_newc_archive, concat_pad_len,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -57,6 +59,7 @@ pub struct PackOptions {
     pub guest_manifest_path: PathBuf,
     pub lock_path: PathBuf,
     pub base_bundle_override: Option<PathBuf>,
+    pub layer_overrides: BTreeMap<String, PathBuf>,
     pub out_dir: PathBuf,
     pub format: OutputFormat,
     pub allow_host_binary: bool,
@@ -70,6 +73,8 @@ pub struct PackReport {
     pub kit_version: String,
     pub profile: String,
     pub format: OutputFormat,
+    pub layers_applied: Vec<String>,
+    pub layer_overlay_cpio_bytes: usize,
     pub guest_overlay_cpio_bytes: usize,
     pub final_initramfs_bytes: usize,
     pub zimage_bytes: usize,
@@ -322,10 +327,313 @@ fn collect_asset_files(
     )))
 }
 
-fn build_guest_launcher_script(guest: &GuestManifest) -> Vec<u8> {
+/// Enforce Layer-1 zero-brick / init integrity: neither `[[layers]]` sidecars nor Guest `rootfs/`
+/// overlays may overwrite Layer-1 core binaries, `/init`, init helpers, or hardware allowlists.
+pub fn validate_overlay_target_path(cpio_path: &str) -> Result<(), PackError> {
+    if cpio_path.is_empty()
+        || cpio_path.starts_with('/')
+        || cpio_path.contains('\\')
+        || cpio_path.contains('\0')
+        || cpio_path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(PackError::Safety(format!(
+            "unsafe overlay target path rejected fail-closed: `{cpio_path}`"
+        )));
+    }
+    let protected_exact = matches!(
+        cpio_path,
+        "init"
+            | "bin/busybox"
+            | "bin/sh"
+            | "bin/ash"
+            | "bin/["
+            | "bin/mzdd"
+            | "bin/mzd-boot"
+            | "bin/greenlight-boot"
+            | "bin/option-a2-ffx00"
+            | "usr/bin/mzd-cam"
+            | "usr/bin/mzd-vpu"
+            | "usr/bin/mzd-persist"
+            | "usr/bin/mzdctl"
+            | "usr/bin/greenlight-vpu"
+            | "usr/bin/greenlight-h264-shm"
+            | "usr/bin/greenlight-v4l2-cam"
+            | "usr/bin/greenlight-persist"
+            | "usr/bin/arecord"
+            | "usr/sbin/bluetoothd"
+            | "etc/mzd-sysroot"
+            | "etc/greenlight-sysroot"
+            | "etc/greenlight/init"
+            | "etc/greenlight/atod-calibration.json"
+            | "etc/mzd/atod-calibration.json"
+            | "etc/mzd/mtd-allowlist.json"
+            | "etc/mzd/guest-start.sh"
+            | "etc/mzd/guest.toml"
+    );
+    if protected_exact
+        || cpio_path == "etc/mzd/init"
+        || cpio_path.starts_with("etc/mzd/init/")
+        || cpio_path.starts_with("etc/greenlight/init/")
+    {
+        return Err(PackError::Safety(format!(
+            "overlay/layer may not overwrite protected Layer-1 core path `{cpio_path}`"
+        )));
+    }
+    Ok(())
+}
+
+fn is_fhs_root_segment(seg: &str) -> bool {
+    matches!(
+        seg,
+        "bin" | "sbin" | "usr" | "etc" | "lib" | "var" | "opt" | "run"
+    )
+}
+
+fn normalize_layer_entries(
+    raw: BTreeMap<String, TarFile>,
+) -> Result<BTreeMap<String, TarFile>, PackError> {
+    // If every entry shares a single non-FHS top-level wrapper folder (e.g. `cprxd-0.2.0/usr/...`),
+    // strip that wrapper prefix cleanly; otherwise preserve exact FHS target paths.
+    let mut single_prefix: Option<String> = None;
+    let mut can_strip = !raw.is_empty();
+    for k in raw.keys() {
+        match k.split_once('/') {
+            Some((first, rest)) if !rest.is_empty() && !is_fhs_root_segment(first) => {
+                if let Some(ref existing) = single_prefix {
+                    if existing != first {
+                        can_strip = false;
+                        break;
+                    }
+                } else {
+                    single_prefix = Some(first.to_string());
+                }
+            }
+            _ => {
+                can_strip = false;
+                break;
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (k, tf) in raw {
+        let target = if can_strip {
+            k.split_once('/')
+                .map(|(_, rest)| rest.to_string())
+                .unwrap_or(k)
+        } else {
+            k
+        };
+        if target == "SHA256SUMS" || target == "layer.toml" || target == "manifest.json" {
+            continue;
+        }
+        validate_overlay_target_path(&target)?;
+        if out.insert(target.clone(), tf).is_some() {
+            return Err(PackError::Integrity(format!(
+                "duplicate normalized layer entry `{target}`"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn file_cpio_mode(meta: &fs::Metadata, cpio_path: &str) -> u32 {
+    #[cfg(unix)]
+    let host_exec = (meta.permissions().mode() & 0o111) != 0;
+    #[cfg(not(unix))]
+    let host_exec = false;
+
+    if host_exec
+        || cpio_path.starts_with("bin/")
+        || cpio_path.starts_with("sbin/")
+        || cpio_path.starts_with("usr/bin/")
+        || cpio_path.starts_with("usr/sbin/")
+        || cpio_path.starts_with("etc/mzd/services.d/")
+    {
+        CPIO_MODE_REG_EXEC
+    } else {
+        CPIO_MODE_REG_RO
+    }
+}
+
+fn collect_rootfs_files(
+    rootfs_root: &Path,
+    rel: &Path,
+    out: &mut BTreeMap<String, (u32, Vec<u8>)>,
+    total_bytes: &mut usize,
+) -> Result<(), PackError> {
+    let full = if rel.as_os_str().is_empty() {
+        rootfs_root.to_path_buf()
+    } else {
+        rootfs_root.join(rel)
+    };
+    let meta = fs::symlink_metadata(&full)
+        .map_err(|e| PackError::Io(format!("stat rootfs {}: {e}", full.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(PackError::Safety(format!(
+            "refusing symlink in guest rootfs: {}",
+            full.display()
+        )));
+    }
+    if meta.is_file() {
+        if out.len() >= MAX_GUEST_ASSET_FILES {
+            return Err(PackError::Safety(format!(
+                "guest rootfs exceeds cap of {MAX_GUEST_ASSET_FILES} files"
+            )));
+        }
+        let rel_str = rel
+            .to_str()
+            .ok_or_else(|| PackError::Safety("non-UTF-8 rootfs path".to_string()))?;
+        validate_overlay_target_path(rel_str)?;
+        let data = read_regular_no_symlink(&full, MAX_GUEST_OVERLAY_BYTES)?;
+        *total_bytes = total_bytes.saturating_add(data.len());
+        if *total_bytes > MAX_GUEST_OVERLAY_BYTES {
+            return Err(PackError::Safety(format!(
+                "guest overlay exceeds {} bytes cap",
+                MAX_GUEST_OVERLAY_BYTES
+            )));
+        }
+        let mode = file_cpio_mode(&meta, rel_str);
+        out.insert(rel_str.to_string(), (mode, data));
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut children: Vec<PathBuf> = fs::read_dir(&full)
+            .map_err(|e| PackError::Io(format!("read_dir {}: {e}", full.display())))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| PackError::Io(format!("read_dir entry {}: {e}", full.display())))?
+            .into_iter()
+            .map(|e| e.file_name().into())
+            .collect();
+        children.sort();
+        for name in children {
+            let child_rel = if rel.as_os_str().is_empty() {
+                name
+            } else {
+                rel.join(&name)
+            };
+            collect_rootfs_files(rootfs_root, &child_rel, out, total_bytes)?;
+        }
+        return Ok(());
+    }
+    Err(PackError::Safety(format!(
+        "unsupported special file in guest rootfs: {}",
+        full.display()
+    )))
+}
+
+/// Extract, SHA-256-verify, and pack all declared `[[layers]]` sidecars into one deterministic CPIO.
+pub fn build_layers_overlay_cpio(
+    opts: &PackOptions,
+    guest: &GuestManifest,
+    lock: &KitLock,
+) -> Result<(Vec<String>, Vec<u8>), PackError> {
+    if guest.layers.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let lock_dir = opts.lock_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut merged: BTreeMap<String, (u32, Vec<u8>)> = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    let mut applied = Vec::new();
+
+    for spec in &guest.layers {
+        let locked = lock.layers.iter().find(|l| l.id == spec.id);
+        let Some(locked) = locked else {
+            if spec.optional && !opts.layer_overrides.contains_key(&spec.id) {
+                continue;
+            }
+            return Err(PackError::Integrity(format!(
+                "layer `{}` declared in mzd-guest.toml is missing from mzd-kit.lock",
+                spec.id
+            )));
+        };
+
+        let archive_path = if let Some(ov) = opts.layer_overrides.get(&spec.id) {
+            ov.clone()
+        } else if let Some(ref p) = spec.path {
+            opts.guest_dir.join(p)
+        } else {
+            lock_dir.join(&locked.bundle)
+        };
+
+        // Fail-closed SHA-256 verification BEFORE decompressing or parsing any untrusted byte!
+        let raw = read_regular_no_symlink(&archive_path, tar::MAX_BASE_TAR_BYTES)?;
+        let actual_sha = sha256_bytes(&raw);
+        if actual_sha != locked.sha256 {
+            return Err(PackError::Integrity(format!(
+                "layer `{}` SHA-256 mismatch for {}: expected {}, got {}",
+                spec.id,
+                archive_path.display(),
+                locked.sha256.to_hex(),
+                actual_sha.to_hex()
+            )));
+        }
+
+        let files = normalize_layer_entries(parse_tarball_files_bytes(&raw)?)?;
+        if files.is_empty() {
+            return Err(PackError::Integrity(format!(
+                "layer `{}` archive {} contains zero installable files",
+                spec.id,
+                archive_path.display()
+            )));
+        }
+
+        for (target, tf) in files {
+            if !opts.allow_host_binary
+                && tf.data.starts_with(b"\x7fELF")
+                && !is_valid_arm32_elf(&tf.data)
+            {
+                return Err(PackError::Safety(format!(
+                    "layer `{}` binary `{target}` is not a 32-bit little-endian ARM ELF",
+                    spec.id
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(tf.data.len());
+            if total_bytes > MAX_GUEST_OVERLAY_BYTES {
+                return Err(PackError::Safety(format!(
+                    "composed layers exceed {} bytes cap",
+                    MAX_GUEST_OVERLAY_BYTES
+                )));
+            }
+            let mode = if (tf.mode & 0o111) != 0
+                || target.starts_with("etc/mzd/services.d/")
+                || target.starts_with("usr/bin/")
+                || target.starts_with("bin/")
+            {
+                CPIO_MODE_REG_EXEC
+            } else {
+                CPIO_MODE_REG_RO
+            };
+            merged.insert(target, (mode, tf.data));
+        }
+        applied.push(spec.id.clone());
+    }
+
+    if merged.is_empty() {
+        return Ok((applied, Vec::new()));
+    }
+
+    let entries: Vec<CpioEntry<'_>> = merged
+        .iter()
+        .map(|(path, (mode, data))| CpioEntry {
+            name: path.as_str(),
+            mode: *mode,
+            data: data.as_slice(),
+        })
+        .collect();
+
+    let cpio = build_newc_archive(&entries)
+        .map_err(|e| PackError::Safety(format!("layer CPIO build failed: {e}")))?;
+    Ok((applied, cpio))
+}
+
+fn build_guest_launcher_script(guest: &GuestManifest, exec_target: &str) -> Vec<u8> {
     let mut script = format!(
-        "#!/bin/sh\n# Auto-generated by mzd-pack for guest `{}`\nexport MZD_GUEST_ID='{}'\nexport MZD_GUEST_DIR='/var/lib/mzd/guest/{}'\nexport MZD_RUN_DIR='/run/mzd'\nmkdir -p \"$MZD_GUEST_DIR\" 2>/dev/null || true\nexec /bin/mzd-guest",
-        guest.id, guest.id, guest.id
+        "#!/bin/sh\n# Auto-generated by mzd-pack for guest `{}`\nexport MZD_GUEST_ID='{}'\nexport MZD_GUEST_DIR='/var/lib/mzd/guest/{}'\nexport MZD_RUN_DIR='/run/mzd'\nmkdir -p \"$MZD_GUEST_DIR\" 2>/dev/null || true\nexec '{}'",
+        guest.id, guest.id, guest.id, exec_target
     );
     for arg in &guest.args {
         script.push_str(" '");
@@ -336,14 +644,15 @@ fn build_guest_launcher_script(guest: &GuestManifest) -> Vec<u8> {
     script.into_bytes()
 }
 
-/// Build the deterministic SVR4 `newc` CPIO overlay for a guest binary + manifest + launcher + assets.
+/// Build the deterministic SVR4 `newc` CPIO overlay for a guest binary, optional `rootfs/`
+/// overlay directory, manifest, launcher, and assets.
 pub fn build_guest_overlay_cpio(
     guest_root: &Path,
     guest: &GuestManifest,
     guest_toml_raw: &[u8],
     allow_host_binary: bool,
 ) -> Result<Vec<u8>, PackError> {
-    let entry_path = guest.host_entrypoint_path(guest_root);
+    let (entry_path, rootfs_exec_target) = guest.resolve_entrypoint_source(guest_root);
     let bin_bytes = read_regular_no_symlink(&entry_path, MAX_GUEST_OVERLAY_BYTES)?;
     if bin_bytes.is_empty() {
         return Err(PackError::Safety(format!(
@@ -358,20 +667,50 @@ pub fn build_guest_overlay_cpio(
         )));
     }
 
-    let mut total_bytes = bin_bytes.len() + guest_toml_raw.len();
+    let mut total_bytes = guest_toml_raw.len();
+    if rootfs_exec_target.is_none() {
+        total_bytes = total_bytes.saturating_add(bin_bytes.len());
+    }
+
+    let mut rootfs_files: BTreeMap<String, (u32, Vec<u8>)> = BTreeMap::new();
+    if let Some(ref rf_rel) = guest.rootfs {
+        let rf_dir = guest_root.join(rf_rel);
+        let rf_meta = fs::symlink_metadata(&rf_dir)
+            .map_err(|e| PackError::Io(format!("stat guest rootfs {}: {e}", rf_dir.display())))?;
+        if rf_meta.file_type().is_symlink() || !rf_meta.is_dir() {
+            return Err(PackError::Safety(format!(
+                "guest rootfs must be a non-symlink directory: {}",
+                rf_dir.display()
+            )));
+        }
+        collect_rootfs_files(&rf_dir, Path::new(""), &mut rootfs_files, &mut total_bytes)?;
+        if !allow_host_binary {
+            for (target, (_, data)) in &rootfs_files {
+                if data.starts_with(b"\x7fELF") && !is_valid_arm32_elf(data) {
+                    return Err(PackError::Safety(format!(
+                        "guest rootfs binary `{target}` is not a 32-bit little-endian ARM ELF"
+                    )));
+                }
+            }
+        }
+    }
+
     let mut assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for rel in &guest.assets {
         collect_asset_files(guest_root, rel, &guest.id, &mut assets, &mut total_bytes)?;
     }
 
-    let launcher_bytes = build_guest_launcher_script(guest);
+    let exec_target = rootfs_exec_target.as_deref().unwrap_or("/bin/mzd-guest");
+    let launcher_bytes = build_guest_launcher_script(guest, exec_target);
 
-    let mut entries: Vec<CpioEntry<'_>> = Vec::with_capacity(3 + assets.len());
-    entries.push(CpioEntry {
-        name: "bin/mzd-guest",
-        mode: CPIO_MODE_REG_EXEC,
-        data: &bin_bytes,
-    });
+    let mut entries: Vec<CpioEntry<'_>> = Vec::with_capacity(3 + rootfs_files.len() + assets.len());
+    if rootfs_exec_target.is_none() {
+        entries.push(CpioEntry {
+            name: "bin/mzd-guest",
+            mode: CPIO_MODE_REG_EXEC,
+            data: &bin_bytes,
+        });
+    }
     entries.push(CpioEntry {
         name: "etc/mzd/guest-start.sh",
         mode: CPIO_MODE_REG_EXEC,
@@ -382,12 +721,29 @@ pub fn build_guest_overlay_cpio(
         mode: CPIO_MODE_REG_RO,
         data: guest_toml_raw,
     });
+    for (cpio_path, (mode, data)) in &rootfs_files {
+        entries.push(CpioEntry {
+            name: cpio_path.as_str(),
+            mode: *mode,
+            data: data.as_slice(),
+        });
+    }
     for (cpio_path, data) in &assets {
         entries.push(CpioEntry {
             name: cpio_path.as_str(),
             mode: CPIO_MODE_REG_RO,
             data: data.as_slice(),
         });
+    }
+
+    let mut seen_cpio: HashSet<&str> = HashSet::with_capacity(entries.len());
+    for e in &entries {
+        if !seen_cpio.insert(e.name) {
+            return Err(PackError::Safety(format!(
+                "duplicate CPIO entry path `{}` in guest overlay",
+                e.name
+            )));
+        }
     }
 
     build_newc_archive(&entries).map_err(|e| PackError::Safety(format!("CPIO build failed: {e}")))
@@ -451,9 +807,15 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
             .join(&lock.base_bundle),
     };
     let base = extract_and_verify_base(&bundle_path, &lock)?;
+    let (layers_applied, layers_cpio) = build_layers_overlay_cpio(opts, &guest, &lock)?;
     let overlay_cpio =
         build_guest_overlay_cpio(&opts.guest_dir, &guest, &guest_raw, opts.allow_host_binary)?;
-    let final_initramfs = append_overlay_to_initramfs(&base.initramfs, &overlay_cpio);
+    let with_layers = if layers_cpio.is_empty() {
+        base.initramfs
+    } else {
+        append_overlay_to_initramfs(&base.initramfs, &layers_cpio)
+    };
+    let final_initramfs = append_overlay_to_initramfs(&with_layers, &overlay_cpio);
 
     let zimage_sha = sha256_bytes(&base.zimage);
     let dtb_sha = sha256_bytes(&base.dtb);
@@ -576,6 +938,8 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         kit_version: lock.kit_version,
         profile: lock.profile,
         format: opts.format,
+        layers_applied,
+        layer_overlay_cpio_bytes: layers_cpio.len(),
         guest_overlay_cpio_bytes: overlay_cpio.len(),
         final_initramfs_bytes: final_initramfs.len(),
         zimage_bytes: base.zimage.len(),
@@ -587,11 +951,22 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
     })
 }
 
-/// Generate a pinned `mzd-kit.lock` for a `mzd-kit-base` tarball.
+/// Generate a pinned `mzd-kit.lock` for a `mzd-kit-base` tarball (zero sidecar layers).
 pub fn write_lock_for_bundle(
     bundle_path: &Path,
     kit_version: &str,
     profile: &str,
+    out_lock: &Path,
+) -> Result<KitLock, PackError> {
+    write_lock_for_bundle_and_layers(bundle_path, kit_version, profile, &[], out_lock)
+}
+
+/// Generate a pinned `mzd-kit.lock` for a `mzd-kit-base` tarball plus zero or more sidecar layers.
+pub fn write_lock_for_bundle_and_layers(
+    bundle_path: &Path,
+    kit_version: &str,
+    profile: &str,
+    layer_specs: &[(String, PathBuf)],
     out_lock: &Path,
 ) -> Result<KitLock, PackError> {
     let raw = read_regular_no_symlink(bundle_path, tar::MAX_BASE_TAR_BYTES)?;
@@ -600,12 +975,30 @@ pub fn write_lock_for_bundle(
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| PackError::Safety("invalid bundle filename".to_string()))?;
+
+    let mut locked_layers = Vec::with_capacity(layer_specs.len());
+    for (id, path) in layer_specs {
+        validate_guest_id(id)?;
+        let lraw = read_regular_no_symlink(path, tar::MAX_BASE_TAR_BYTES)?;
+        let lsha = sha256_bytes(&lraw);
+        let lfname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| PackError::Safety(format!("invalid layer filename for `{id}`")))?;
+        locked_layers.push(LockedLayer {
+            id: id.clone(),
+            bundle: PathBuf::from(lfname),
+            sha256: lsha,
+        });
+    }
+
     let lock = KitLock {
         schema: 1,
         kit_version: kit_version.to_string(),
         profile: profile.to_string(),
         base_bundle: PathBuf::from(fname),
         base_sha256: digest,
+        layers: locked_layers,
     };
     let text = format_kit_lock(&lock);
     let parsed = parse_kit_lock(&text)?;
