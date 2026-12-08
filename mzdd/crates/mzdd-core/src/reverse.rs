@@ -16,16 +16,24 @@ const BIT_VIP: u8 = 1 << 1;
 const BIT_SIM: u8 = 1 << 2;
 
 /// Lock-free dual-source Reverse state with OR-redundancy across GPIO, bus, and simulator.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DualSourceReverse {
     bits: AtomicU8,
+    last_source: AtomicU8,
     gpio_edges: AtomicU64,
+}
+
+impl Default for DualSourceReverse {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DualSourceReverse {
     pub const fn new() -> Self {
         Self {
             bits: AtomicU8::new(0),
+            last_source: AtomicU8::new(ReverseSource::Gpio as u8),
             gpio_edges: AtomicU64::new(0),
         }
     }
@@ -38,6 +46,8 @@ impl DualSourceReverse {
             self.bits.fetch_and(!BIT_GPIO, Ordering::AcqRel)
         };
         if ((prev & BIT_GPIO) != 0) != engaged {
+            self.last_source
+                .store(ReverseSource::Gpio as u8, Ordering::Release);
             self.gpio_edges.fetch_add(1, Ordering::Relaxed);
         }
         let now = if engaged {
@@ -55,6 +65,10 @@ impl DualSourceReverse {
         } else {
             self.bits.fetch_and(!BIT_VIP, Ordering::AcqRel)
         };
+        if ((prev & BIT_VIP) != 0) != engaged {
+            self.last_source
+                .store(ReverseSource::Vip as u8, Ordering::Release);
+        }
         let now = if engaged {
             prev | BIT_VIP
         } else {
@@ -70,6 +84,10 @@ impl DualSourceReverse {
         } else {
             self.bits.fetch_and(!BIT_SIM, Ordering::AcqRel)
         };
+        if ((prev & BIT_SIM) != 0) != engaged {
+            self.last_source
+                .store(ReverseSource::Sim as u8, Ordering::Release);
+        }
         let now = if engaged {
             prev | BIT_SIM
         } else {
@@ -105,8 +123,14 @@ impl DualSourceReverse {
             ReverseSource::Gpio
         } else if (b & BIT_VIP) != 0 {
             ReverseSource::Vip
-        } else {
+        } else if (b & BIT_SIM) != 0 {
             ReverseSource::Sim
+        } else {
+            match self.last_source.load(Ordering::Acquire) {
+                0 => ReverseSource::Gpio,
+                1 => ReverseSource::Vip,
+                _ => ReverseSource::Sim,
+            }
         }
     }
 
@@ -219,6 +243,19 @@ mod tests {
         assert_eq!(rev.primary_source(), ReverseSource::Vip);
         assert!(rev.set_vip(false));
         assert!(!rev.is_effective_reverse());
+        assert_eq!(rev.primary_source(), ReverseSource::Vip);
+        assert!(rev.set_gpio(true));
+        assert_eq!(rev.primary_source(), ReverseSource::Gpio);
+        assert!(rev.set_gpio(false));
+        assert_eq!(
+            rev.primary_source(),
+            ReverseSource::Gpio,
+            "GPIO43 release must preserve Gpio source instead of falling back to Sim"
+        );
+        assert!(rev.set_sim(true));
+        assert_eq!(rev.primary_source(), ReverseSource::Sim);
+        assert!(rev.set_sim(false));
+        assert_eq!(rev.primary_source(), ReverseSource::Sim);
     }
 
     #[test]
