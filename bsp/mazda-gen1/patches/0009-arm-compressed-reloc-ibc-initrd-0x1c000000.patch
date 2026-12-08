@@ -1,0 +1,91 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] ARM: compressed: relocate IBC 1.68.21 type=1 initrd 0x10800000 -> 0x1C000000
+
+Mazda Connect Gen-1 IBC 1.68.21 loads a Split-TOOB type=1 initrd at fixed
+physical address 0x10800000 and passes its geometry in ATAG_INITRD2 inside
+the ATAG list at 0x10000100 (r8). Mainline Linux 7.3.7 decompresses Image
+to 0x10008000..~0x108e0000 and relocates the compressed stub right above
+it, which would overwrite an initrd left at 0x10800000.
+
+Right after blcs cache_on (before restart:, atags_to_fdt, self-relocation,
+and decompression), walk the ATAG list at r8 (bounded <= 64 tags, validated
+ATAG_CORE) when CONFIG_ARM_ATAG_DTB_COMPAT is enabled:
+- If ATAG_INITRD2 has start == 0x10800000 and 0 < size <= 32 MiB, copy it
+  32 bytes/iter with L1 D-cache enabled to 0x1C000000 — strictly inside
+  __setup_mmu's L1-cached 0x10000000..0x1FFFFFFF window, 61 MiB above
+  lvds_fb0 (0x18000000..0x18300000), and inside ARM32 lowmem.
+- Patch ATAG_INITRD2.start = 0x1C000000 in place so atags_to_fdt() writes
+  /chosen/linux,initrd-start = <0x1C000000> and linux,initrd-end cleanly.
+- No-op on SD-only builds (CONFIG_ARM_ATAG_DTB_COMPAT=n) and on non-Split-TOOB
+  boots (start != 0x10800000 or size == 0).
+---
+--- a/arch/arm/boot/compressed/head.S
++++ b/arch/arm/boot/compressed/head.S
+@@ -334,6 +334,67 @@
+ 		orrcc	r4, r4, #1		@ remember we skipped cache_on
+ 		blcs	cache_on
+ 
++#ifdef CONFIG_ARM_ATAG_DTB_COMPAT
++		/*
++		 * Mazda Gen-1 Split-TOOB fast-boot: IBC 1.68.21 loads type=1
++		 * initrd at 0x10800000, overlapping the decompressed kernel
++		 * Image (0x10008000..~0x108e0000). Copy it with L1 D-cache ON
++		 * to 0x1C000000 (inside __setup_mmu's 0x10000000..0x1FFFFFFF
++		 * cacheable window, 61 MiB above lvds_fb0 @ 0x18000000) and
++		 * update ATAG_INITRD2.start before atags_to_fdt() runs.
++		 */
++		tst	r8, #3
++		bne	.Libc_initrd_done
++		cmp	r8, #0x10000000
++		blo	.Libc_initrd_done
++		cmp	r8, #0x1f000000
++		bhs	.Libc_initrd_done
++		ldmia	r8, {r1, r2}		@ r1 = hdr.size, r2 = hdr.tag
++		ldr	r3, =0x54410001		@ ATAG_CORE
++		cmp	r2, r3
++		bne	.Libc_initrd_done
++		cmp	r1, #2			@ tag_core size is 2 or 5 words
++		cmpne	r1, #5
++		bne	.Libc_initrd_done
++		mov	r0, r8
++		mov	r5, #64			@ bounded tag walk
++.Libc_atag_loop:
++		ldmia	r0, {r1, r2}
++		cmp	r1, #2			@ ATAG_NONE or malformed
++		blo	.Libc_initrd_done
++		cmp	r1, #0x400		@ sanity bound (<= 4 KiB/tag)
++		bhi	.Libc_initrd_done
++		ldr	r3, =0x54420005		@ ATAG_INITRD2
++		cmp	r2, r3
++		beq	.Libc_found_initrd
++		add	r0, r0, r1, lsl #2
++		subs	r5, r5, #1
++		bne	.Libc_atag_loop
++		b	.Libc_initrd_done
++.Libc_found_initrd:
++		cmp	r1, #4
++		blo	.Libc_initrd_done
++		ldr	r1, [r0, #8]		@ initrd.start
++		ldr	r2, [r0, #12]		@ initrd.size
++		mov	r3, #0x10800000		@ IBC type=1 fixed load addr
++		cmp	r1, r3
++		bne	.Libc_initrd_done
++		cmp	r2, #0
++		beq	.Libc_initrd_done
++		cmp	r2, #0x02000000		@ max 32 MiB (0x1C000000..0x1E000000)
++		bhi	.Libc_initrd_done
++		mov	r3, #0x1C000000		@ L1-cached dst (61 MiB > lvds_fb0)
++		str	r3, [r0, #8]		@ patch ATAG_INITRD2.start
++		add	r0, r1, r2		@ src_end = src + size
++		mov	r2, r3			@ dst = 0x1C000000
++.Libc_copy_loop:
++		ldmia	r1!, {r3, r5, r6, r9, r10, r11, r12, lr}
++		stmia	r2!, {r3, r5, r6, r9, r10, r11, r12, lr}
++		cmp	r1, r0
++		blo	.Libc_copy_loop
++.Libc_initrd_done:
++#endif
++
+ restart:	adr	r0, LC1
+ 		ldr	sp, [r0]
+ 		ldr	r6, [r0, #4]

@@ -1,0 +1,1088 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Greenlight OS — Opt-In Single-USB Flight-Recorder & Auto-Diagnostic Collector (Drive #2..#9)
+#
+# Strictly opt-in & fail-closed:
+#   - Armed ONLY when the boot FAT32 USB partition (GL_BOOT_DEV) contains a regular
+#     non-symlink marker file named `GREENLIGHT_DRIVE_DIAG` at its root (probed ONCE
+#     read-only; exits 0 with ZERO writes on normal Phase 2B / production drives!).
+#   - Serializes ALL mounts of GL_BOOT_DEV against settle-boot.sh, greenlight-persist,
+#     and greenlightd via the shared kernel flock `${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}`.
+#   - Stages the complete zero-secret snapshot into RAM first so the actual FAT32 RW
+#     window is <100 ms (mount RW -> copy -> sync -> remount RO -> sync -> umount -> unlock),
+#     safe against sudden in-car ACC-OFF power drops!
+#   - Allocates ONE monotonic per-boot folder `greenlight-drive-logs/boot-<NNN>/` per CMU
+#     boot (persisted outside STAGE_DIR in `${RUN_DIR}/diag-boot-id`, retaining last 10
+#     boots with octal-safe decimal parsing) plus updates `latest/`.
+#   - Runs heavy hardware probes (bluetoothctl, TLV320 i2cdump, media-ctl, amixer, aplay,
+#     clk_summary) ONLY at startup, once on first CarPlay audio active, on Reverse exit,
+#     and on shutdown — NEVER hammering I2C-0 or BT every 10 seconds!
+#   - Appends one lightweight zero-secret JSONL flight-recorder row every 10 s to
+#     `/tmp/telemetry.jsonl` (pure /proc, /sys, iw station dump, clock-guarded SSI1 regs)
+#     and flushes to USB every 120 s idle / 180 s during active CarPlay audio (deferred while
+#     Reverse is active) + immediately on Reverse edge, first audio, crash archive, or shutdown.
+#   - Strictly excludes all secrets (NEVER copies hostapd.conf, wifi-psk, homekit.bin,
+#     or BlueZ LinkKey files).
+#
+# Usage:
+#   drive-diag.sh <BOOT_DEV>
+#   drive-diag.sh --dir <MOCK_USB_DIR> [--once]   # offline unit-test mode (no mount)
+
+set -u
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib-runtime.sh
+. "$SCRIPT_DIR/lib-runtime.sh"
+
+BOOT_DEV=""
+DIR_MODE=0
+LOCKED_ACTION=""
+USB_DIR=""
+RUN_ONCE="${GL_DIAG_ONCE:-0}"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --dir)
+            DIR_MODE=1
+            USB_DIR="$2"
+            shift 2
+            ;;
+        --once)
+            RUN_ONCE=1
+            shift
+            ;;
+        --locked-probe)
+            LOCKED_ACTION="probe"
+            BOOT_DEV="$2"
+            shift 2
+            ;;
+        --locked-flush)
+            LOCKED_ACTION="flush"
+            BOOT_DEV="$2"
+            shift 2
+            ;;
+        --locked-dir-flush)
+            DIR_MODE=1
+            LOCKED_ACTION="dir-flush"
+            USB_DIR="$2"
+            shift 2
+            ;;
+        *)
+            BOOT_DEV="$1"
+            shift
+            ;;
+    esac
+done
+
+MNT_DIR="${GL_DIAG_MNT_DIR:-/tmp/cmuboot-diag}"
+STAGE_DIR="${GL_DIAG_STAGE_DIR:-/tmp/drive-diag-stage}"
+ADV_LOG="${GL_DIAG_ADV_LOG:-/tmp/drive-diag-adv7180.log}"
+HEAVY_CAM_CACHE="${GL_DIAG_HEAVY_CAM:-/tmp/drive-diag-heavy-cam.txt}"
+HEAVY_HW_CACHE="${GL_DIAG_HEAVY_HW:-/tmp/drive-diag-heavy-hw.txt}"
+TELEM_LOG="${GL_DIAG_TELEM_LOG:-/tmp/telemetry.jsonl}"
+REV_FILE="${GL_DIAG_REVERSE_FILE:-/run/greenlight/reverse-active}"
+GPIO43_FILE="${GL_DIAG_GPIO43_FILE:-/sys/class/gpio/gpio43/value}"
+LOG_SRC_DIR="${GL_DIAG_LOG_SRC_DIR:-/tmp}"
+RUN_DIR="${GL_DIAG_RUN_DIR:-/run/greenlight}"
+SHM_CAM="${GL_DIAG_SHM_CAM:-/dev/shm/greenlight-camera.bgra}"
+BTCTL_CMD="${GL_DIAG_BTCTL_CMD:-/usr/bin/bluetoothctl}"
+BLUEZ_DIR="${GL_DIAG_BLUEZ_DIR:-/var/lib/bluetooth}"
+CLK_SUMMARY_FILE="${GL_DIAG_CLK_SUMMARY:-/sys/kernel/debug/clk/clk_summary}"
+IW_CMD="${GL_DIAG_IW_CMD:-/usr/bin/iw}"
+WLCORE_DEBUG_ROOT="${GL_DIAG_WLCORE_ROOT:-/sys/kernel/debug/ieee80211}"
+WIFI_AUTO_CH_LOG="${GL_DIAG_WIFI_AUTO_CH_LOG:-/run/greenlight/wifi-auto-channel}"
+WIFI_CH_FILE="${GL_DIAG_WIFI_CH_FILE:-/run/greenlight/wifi-channel}"
+SSI1_REGMAP_FILE="${GL_DIAG_SSI1_REGMAP:-/sys/kernel/debug/regmap/2028000.ssi/registers}"
+THERMAL_FILE="${GL_DIAG_THERMAL_FILE:-/sys/class/thermal/thermal_zone0/temp}"
+PCM_STATUS_FILE="${GL_DIAG_PCM_STATUS_FILE:-/proc/asound/card0/pcm0p/sub0/status}"
+LOCK_DIR="${GL_CMUBOOT_LOCK_DIR:-/run/greenlight/cmuboot-rw.lock}"
+USB_FAT32_LOCK="${GL_USB_FAT32_LOCK:-/run/greenlight/usb-fat32.lock}"
+LOCK_TIMEOUT_S="${GL_DIAG_LOCK_TIMEOUT_S:-8}"
+case "$LOCK_TIMEOUT_S" in
+    ''|*[!0-9]*) LOCK_TIMEOUT_S=8 ;;
+esac
+
+# Persist chosen boot-NNN strictly OUTSIDE STAGE_DIR (stage_ram_snapshot wipes STAGE_DIR!).
+# Real CMU mode persists in tmpfs /run/greenlight/diag-boot-id for the entire CMU boot;
+# offline --dir mode uses GL_DIAG_SESSION_FILE when given or an ephemeral per-process file.
+EPHEMERAL_SESSION_FILE=0
+if [ "$DIR_MODE" -eq 1 ]; then
+    if [ -n "${GL_DIAG_SESSION_FILE:-}" ]; then
+        SESSION_FILE="$GL_DIAG_SESSION_FILE"
+    else
+        SESSION_FILE="${STAGE_DIR}.session.$$"
+        EPHEMERAL_SESSION_FILE=1
+    fi
+else
+    SESSION_FILE="${GL_DIAG_SESSION_FILE:-${RUN_DIR}/diag-boot-id}"
+fi
+
+POLL_INTERVAL_US="${GL_DIAG_POLL_US:-250000}"
+TELEM_TICKS="${GL_DIAG_TELEM_TICKS:-40}"   # 40 * 250ms = 10s
+if [ -n "${GL_DIAG_FLUSH_TICKS:-}" ]; then
+    FLUSH_TICKS="$GL_DIAG_FLUSH_TICKS"
+    ACTIVE_FLUSH_TICKS="${GL_DIAG_ACTIVE_FLUSH_TICKS:-$FLUSH_TICKS}"
+else
+    FLUSH_TICKS=480                                           # 480 * 250ms = 120s (idle)
+    ACTIVE_FLUSH_TICKS="${GL_DIAG_ACTIVE_FLUSH_TICKS:-720}"   # 720 * 250ms = 180s (active audio)
+fi
+case "$TELEM_TICKS" in ''|*[!0-9]*) TELEM_TICKS=40 ;; esac
+case "$FLUSH_TICKS" in ''|*[!0-9]*) FLUSH_TICKS=480 ;; esac
+case "$ACTIVE_FLUSH_TICKS" in ''|*[!0-9]*) ACTIVE_FLUSH_TICKS="$FLUSH_TICKS" ;; esac
+[ "$TELEM_TICKS" -lt 1 ] && TELEM_TICKS=1
+[ "$FLUSH_TICKS" -lt 1 ] && FLUSH_TICKS=1
+[ "$ACTIVE_FLUSH_TICKS" -lt 1 ] && ACTIVE_FLUSH_TICKS=1
+
+MAX_BOOT_DIRS="${GL_DIAG_MAX_BOOTS:-10}"
+ADV_LOG_MAX_BYTES=131072
+LOG_COPY_MAX_BYTES=4194304      # 4 MiB (fits full 3-hour drive without losing minute 30)
+VIP_LOG_COPY_MAX_BYTES=4194304  # 4 MiB
+TELEM_LOG_MAX_BYTES=2097152     # 2 MiB (~8000 samples = >22 hours @ 10s cadence)
+
+STOP_REQ=0
+LOCK_HELD=0
+MOUNTED_BY_US=0
+MOUNTED_RW=0
+BOOT_SESSION_DIR=""
+
+is_mountpoint_active() {
+    mp="$1"
+    [ -r /proc/mounts ] || return 1
+    awk -v tgt="$mp" '$2 == tgt { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/mounts 2>/dev/null
+}
+
+cleanup_mount() {
+    if [ "$MOUNTED_BY_US" -eq 1 ]; then
+        if [ "$MOUNTED_RW" -eq 1 ]; then
+            sync
+            mount -o remount,ro "$MNT_DIR" 2>/dev/null || true
+            sync
+        fi
+        umount_ok=0
+        for _u in 1 2 3; do
+            if umount "$MNT_DIR" 2>/dev/null; then
+                umount_ok=1
+                break
+            fi
+            usleep 50000 2>/dev/null || sleep 1
+        done
+        if [ "$umount_ok" -ne 1 ]; then
+            echo "DRIVE_DIAG_WARN: umount failed for $MNT_DIR after 3 retries" >&2
+        fi
+        MOUNTED_BY_US=0
+        MOUNTED_RW=0
+    fi
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        release_cmuboot_rw_lock "$LOCK_DIR"
+        LOCK_HELD=0
+    fi
+    if [ -z "$LOCKED_ACTION" ] && [ "$EPHEMERAL_SESSION_FILE" -eq 1 ] && [ -n "$SESSION_FILE" ]; then
+        rm -f "$SESSION_FILE" 2>/dev/null || true
+    fi
+}
+
+on_term() {
+    STOP_REQ=1
+}
+trap on_term TERM INT HUP
+trap cleanup_mount EXIT
+
+read_uptime() {
+    if [ -r /proc/uptime ]; then
+        awk '{ print $1 }' /proc/uptime 2>/dev/null || echo "0"
+    else
+        echo "0"
+    fi
+}
+
+read_shm_demand() {
+    if [ -f "$SHM_CAM" ] && [ ! -L "$SHM_CAM" ] && [ -r "$SHM_CAM" ]; then
+        w=$(dd if="$SHM_CAM" bs=4 skip=7 count=1 2>/dev/null | od -tx4 2>/dev/null | awk 'NR==1 { print $2 }')
+        case "$w" in
+            ""|00000000) echo "0"; return 0 ;;
+            *) echo "1"; return 0 ;;
+        esac
+    fi
+    echo "absent"
+}
+
+read_reverse_state() {
+    if [ -f "$REV_FILE" ] && [ ! -L "$REV_FILE" ] && [ -r "$REV_FILE" ]; then
+        v=$(head -n 1 "$REV_FILE" 2>/dev/null | tr -d '\r\n ')
+        case "$v" in
+            1|true|TRUE|on|ON) echo "1"; return 0 ;;
+            *) echo "0"; return 0 ;;
+        esac
+    fi
+    # Secondary Reverse signal: greenlightd sets ProjectionHeader.reserved[0] (offset 28) = 1
+    # whenever BackupCamera is visible (covers GPIO43, VIP Reverse, AND glctl reverse override).
+    if [ "$(read_shm_demand)" = "1" ]; then
+        echo "1"
+        return 0
+    fi
+    # Tertiary Reverse signal: Mainline Linux 7 raw GPIO43 (DI_VIP_SHIFTR, raw active-HIGH: 1=Reverse)
+    if [ -f "$GPIO43_FILE" ] && [ ! -L "$GPIO43_FILE" ] && [ -r "$GPIO43_FILE" ]; then
+        v=$(head -n 1 "$GPIO43_FILE" 2>/dev/null | tr -d '\r\n ')
+        [ "$v" = "1" ] && { echo "1"; return 0; }
+    fi
+    echo "0"
+}
+
+is_pcm_audio_running() {
+    if [ -f "$PCM_STATUS_FILE" ] && [ ! -L "$PCM_STATUS_FILE" ] && [ -r "$PCM_STATUS_FILE" ]; then
+        grep -Fq "RUNNING" "$PCM_STATUS_FILE" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+count_crash_files() {
+    c_n=0
+    for cf in "$LOG_SRC_DIR"/crash-*.txt; do
+        [ -f "$cf" ] && [ ! -L "$cf" ] || continue
+        c_n=$((c_n + 1))
+    done
+    echo "$c_n"
+}
+
+# Read SSI1 SCR(0x02028010), STCR(0x0202801c), SRCR(0x02028020) safely without bus-aborting
+# when SSI1 ipg clock is gated off in CCM_CCGR5[19:18]. Prints 3 tokens: "<scr> <stcr> <srcr>"
+# where each token is "0x..." or "null".
+read_ssi1_regs_triple() {
+    r_scr="null"
+    r_stcr="null"
+    r_srcr="null"
+    if [ -n "${GL_DIAG_SSI1_REGS_CMD:-}" ]; then
+        raw_s=$("$GL_DIAG_SSI1_REGS_CMD" 2>/dev/null || true)
+        eval "$(printf '%s\n' "$raw_s" | awk '
+            {
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /SCR\(0x02028010\)=0[xX][0-9A-Fa-f]+/) {
+                        v = $i; sub(/^.*=/, "", v); scr = v
+                    } else if ($i ~ /STCR\(0x0202801c\)=0[xX][0-9A-Fa-f]+/) {
+                        v = $i; sub(/^.*=/, "", v); stcr = v
+                    } else if ($i ~ /SRCR\(0x02028020\)=0[xX][0-9A-Fa-f]+/) {
+                        v = $i; sub(/^.*=/, "", v); srcr = v
+                    }
+                }
+            }
+            END {
+                if (scr != "") printf "r_scr=%s\n", scr
+                if (stcr != "") printf "r_stcr=%s\n", stcr
+                if (srcr != "") printf "r_srcr=%s\n", srcr
+            }
+        ')"
+    elif command -v devmem >/dev/null 2>&1 && [ -c /dev/mem ]; then
+        ccgr5=$(devmem 0x020c407c 2>/dev/null | head -n 1 | tr -d '\r\n ')
+        case "$ccgr5" in
+            0x[0-9A-Fa-f]*|0X[0-9A-Fa-f]*)
+                if [ "$(( ccgr5 & 0x000c0000 ))" -ne 0 ] 2>/dev/null; then
+                    v_scr=$(devmem 0x02028010 2>/dev/null | head -n 1 | tr -d '\r\n ')
+                    v_stcr=$(devmem 0x0202801c 2>/dev/null | head -n 1 | tr -d '\r\n ')
+                    v_srcr=$(devmem 0x02028020 2>/dev/null | head -n 1 | tr -d '\r\n ')
+                    case "$v_scr" in 0x[0-9A-Fa-f]*|0X[0-9A-Fa-f]*) r_scr="$v_scr" ;; esac
+                    case "$v_stcr" in 0x[0-9A-Fa-f]*|0X[0-9A-Fa-f]*) r_stcr="$v_stcr" ;; esac
+                    case "$v_srcr" in 0x[0-9A-Fa-f]*|0X[0-9A-Fa-f]*) r_srcr="$v_srcr" ;; esac
+                fi
+                ;;
+        esac
+    fi
+    if [ "$r_scr" = "null" ] && [ -f "$SSI1_REGMAP_FILE" ] && [ ! -L "$SSI1_REGMAP_FILE" ] && [ -r "$SSI1_REGMAP_FILE" ]; then
+        eval "$(awk '
+            /^010:[[:space:]]*[0-9A-Fa-f]+/ { printf "r_scr=0x%s\n", $2 }
+            /^01c:[[:space:]]*[0-9A-Fa-f]+/ { printf "r_stcr=0x%s\n", $2 }
+            /^020:[[:space:]]*[0-9A-Fa-f]+/ { printf "r_srcr=0x%s\n", $2 }
+        ' "$SSI1_REGMAP_FILE" 2>/dev/null)"
+    fi
+    printf '%s %s %s\n' "$r_scr" "$r_stcr" "$r_srcr"
+}
+
+capture_adv7180() {
+    tag="$1"
+    up=$(read_uptime)
+    rev_v=$(cat "$REV_FILE" 2>/dev/null | head -n 1 | tr -d '\r\n ' || echo "absent")
+    shm_v=$(read_shm_demand)
+    g43_v=$(cat "$GPIO43_FILE" 2>/dev/null | head -n 1 | tr -d '\r\n ' || echo "absent")
+
+    # Bound ADV7180 register log so tmpfs never grows unbounded over long drives
+    if [ -f "$ADV_LOG" ]; then
+        adv_sz=$(wc -c < "$ADV_LOG" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        case "$adv_sz" in
+            ''|*[!0-9]*) adv_sz=0 ;;
+        esac
+        if [ "$adv_sz" -ge "$ADV_LOG_MAX_BYTES" ]; then
+            tail -c 65536 "$ADV_LOG" > "${ADV_LOG}.trim" 2>/dev/null && mv -f "${ADV_LOG}.trim" "$ADV_LOG" 2>/dev/null || true
+        fi
+    fi
+
+    {
+        echo "=== ADV7180 [${tag}] uptime=${up}s reverse_active=${rev_v:-absent} shm_demand=${shm_v:-absent} gpio43=${g43_v:-absent} ==="
+        if [ -n "${GL_DIAG_I2CDUMP_CMD:-}" ]; then
+            "$GL_DIAG_I2CDUMP_CMD" 2>&1 || true
+        elif command -v i2cdump >/dev/null 2>&1 && [ -c /dev/i2c-1 ]; then
+            i2cdump -y -f 1 0x20 b 2>&1 || true
+        else
+            echo "(i2cdump or /dev/i2c-1 unavailable)"
+        fi
+        echo ""
+    } >> "$ADV_LOG" 2>/dev/null
+}
+
+# Copy bounded tail of a regular non-symlink log file into destination
+copy_bounded_log() {
+    src="$1"
+    dst="$2"
+    max_b="${3:-$LOG_COPY_MAX_BYTES}"
+    [ -f "$src" ] && [ ! -L "$src" ] && [ -r "$src" ] || return 0
+    sz=$(wc -c < "$src" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+    case "$sz" in
+        ''|*[!0-9]*) sz=0 ;;
+    esac
+    if [ "$sz" -gt "$max_b" ]; then
+        tail -c "$max_b" "$src" > "$dst" 2>/dev/null || true
+    else
+        cp -f "$src" "$dst" 2>/dev/null || true
+    fi
+}
+
+run_btctl() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 3 "$BTCTL_CMD" 2>&1 || true
+    else
+        "$BTCTL_CMD" 2>&1 || true
+    fi
+}
+
+# Heavy hardware probe (bluetoothctl, TLV320 i2cdump, media-ctl, amixer, aplay, clk_summary).
+# Runs ONLY at startup, once on first CarPlay audio active, on Reverse exit, and on shutdown
+# so we NEVER hammer I2C-0 or BlueZ every 10 seconds during a 3-hour drive!
+capture_heavy_snapshot() {
+    reason="${1:-startup}"
+    up=$(read_uptime)
+    cam_tmp="${HEAVY_CAM_CACHE}.tmp.$$"
+    hw_tmp="${HEAVY_HW_CACHE}.tmp.$$"
+    bt_devs_tmp="${HEAVY_HW_CACHE}.bt.$$"
+    rm -f "$cam_tmp" "$hw_tmp" "$bt_devs_tmp" 2>/dev/null || true
+
+    {
+        echo "=== heavy_probe reason=${reason} uptime=${up}s ==="
+        echo "=== media-ctl -p ==="
+        if [ -x /usr/bin/media-ctl ]; then
+            /usr/bin/media-ctl -p 2>&1 || true
+        else
+            echo "(media-ctl not present)"
+        fi
+        echo "=== camera pipeline mode ==="
+        if [ -f "${RUN_DIR}/camera-pipeline-mode" ] && [ ! -L "${RUN_DIR}/camera-pipeline-mode" ] && [ -r "${RUN_DIR}/camera-pipeline-mode" ]; then
+            cat "${RUN_DIR}/camera-pipeline-mode" 2>&1 || true
+        else
+            echo "(camera-pipeline-mode absent)"
+        fi
+        echo "=== active camera node (/dev/video6: ipu2_csi1 -> [ipu2_vdic ->] ipu2_ic_prp -> ipu2_ic_prpvf) ==="
+        ls -la /dev/video6 2>&1 || true
+        echo "=== /dev/video* & /dev/shm ==="
+        ls -la /dev/video* /dev/shm 2>&1 || true
+        echo "=== GLPR 64B header ($SHM_CAM) ==="
+        if [ -f "$SHM_CAM" ] && [ ! -L "$SHM_CAM" ]; then
+            od -tx4 -N 64 "$SHM_CAM" 2>&1 || true
+        else
+            echo "(camera SHM absent)"
+        fi
+    } > "$cam_tmp" 2>/dev/null && mv -f "$cam_tmp" "$HEAVY_CAM_CACHE" 2>/dev/null || rm -f "$cam_tmp" 2>/dev/null || true
+
+    {
+        echo "=== heavy_probe reason=${reason} uptime=${up}s ==="
+        echo "=== bluetoothctl show ==="
+        if [ -x "$BTCTL_CMD" ]; then
+            printf 'show\ndevices\nquit\n' | run_btctl > "$bt_devs_tmp"
+            cat "$bt_devs_tmp"
+            echo "=== bluetoothctl devices Paired ==="
+            printf 'devices Paired\nquit\n' | run_btctl > "${bt_devs_tmp}.p"
+            cat "${bt_devs_tmp}.p"
+            cat "${bt_devs_tmp}.p" >> "$bt_devs_tmp"
+            rm -f "${bt_devs_tmp}.p" 2>/dev/null || true
+            # Dump bluetoothctl info <MAC> for each discovered/paired device (strictly zero LinkKeys!)
+            bt_macs=$(awk '
+                {
+                    for (i = 1; i <= NF; i++) {
+                        if ($i ~ /^[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]$/) {
+                            m = toupper($i)
+                            if (i > 1 && $(i-1) == "Device" && !seen[m]) {
+                                seen[m] = 1
+                                count++
+                                if (count <= 16) print m
+                            }
+                        }
+                    }
+                }
+            ' "$bt_devs_tmp" 2>/dev/null || true)
+            for mac in $bt_macs; do
+                validate_bt_mac "$mac" || continue
+                echo "=== bluetoothctl info ${mac} ==="
+                printf 'info %s\nquit\n' "$mac" | run_btctl
+            done
+        else
+            echo "(bluetoothctl not present)"
+        fi
+        echo "=== /var/lib/bluetooth listing (names/perms only; ZERO LinkKeys) ==="
+        if [ -d "$BLUEZ_DIR" ]; then
+            ls -la "$BLUEZ_DIR" "$BLUEZ_DIR"/* "$BLUEZ_DIR"/*/* 2>&1 || true
+        else
+            echo "($BLUEZ_DIR absent)"
+        fi
+        echo "=== WIFI_AUTO_CHANNEL ==="
+        if [ -f "$WIFI_AUTO_CH_LOG" ] && [ ! -L "$WIFI_AUTO_CH_LOG" ] && [ -r "$WIFI_AUTO_CH_LOG" ]; then
+            cat "$WIFI_AUTO_CH_LOG" 2>&1 || true
+        else
+            echo "($WIFI_AUTO_CH_LOG unavailable)"
+        fi
+        echo "=== iw dev wlan0 info ==="
+        if [ -x "$IW_CMD" ]; then
+            "$IW_CMD" dev wlan0 info 2>&1 || true
+        else
+            echo "(iw not present)"
+        fi
+        echo "=== iw dev wlan0 station dump ==="
+        if [ -x "$IW_CMD" ]; then
+            "$IW_CMD" dev wlan0 station dump 2>&1 || true
+        else
+            echo "(iw not present)"
+        fi
+        echo "=== wlcore/driver_state & retry_count ==="
+        wlcore_found=0
+        for wl_dir in "$WLCORE_DEBUG_ROOT"/phy*/wlcore; do
+            [ -d "$wl_dir" ] || continue
+            wlcore_found=1
+            echo "--- $wl_dir ---"
+            if [ -f "$wl_dir/retry_count" ] && [ ! -L "$wl_dir/retry_count" ] && [ -r "$wl_dir/retry_count" ]; then
+                printf 'retry_count = %s\n' "$(head -n 1 "$wl_dir/retry_count" 2>/dev/null | tr -d '\r\n ')"
+            fi
+            if [ -f "$wl_dir/excessive_retries" ] && [ ! -L "$wl_dir/excessive_retries" ] && [ -r "$wl_dir/excessive_retries" ]; then
+                printf 'excessive_retries = %s\n' "$(head -n 1 "$wl_dir/excessive_retries" 2>/dev/null | tr -d '\r\n ')"
+            fi
+            if [ -f "$wl_dir/driver_state" ] && [ ! -L "$wl_dir/driver_state" ] && [ -r "$wl_dir/driver_state" ]; then
+                cat "$wl_dir/driver_state" 2>&1 || true
+            fi
+        done
+        if [ "$wlcore_found" -eq 0 ]; then
+            echo "($WLCORE_DEBUG_ROOT/phy*/wlcore unavailable)"
+        fi
+        echo "=== ip addr ==="
+        ip addr 2>&1 || true
+        echo "=== amixer -c 0 contents ==="
+        if [ -x /usr/bin/amixer ]; then
+            /usr/bin/amixer -c 0 contents 2>&1 || true
+        else
+            echo "(amixer not present)"
+        fi
+        echo "=== aplay -l ==="
+        if [ -x /usr/bin/aplay ]; then
+            /usr/bin/aplay -l 2>&1 || true
+        else
+            echo "(aplay not present)"
+        fi
+        echo "=== TLV320AIC310x I2C dump (i2cdump -y -f 0 0x18 b) ==="
+        if [ -n "${GL_DIAG_CODEC_I2CDUMP_CMD:-}" ]; then
+            "$GL_DIAG_CODEC_I2CDUMP_CMD" 2>&1 || true
+        elif command -v i2cdump >/dev/null 2>&1 && [ -c /dev/i2c-0 ]; then
+            i2cdump -y -f 0 0x18 b 2>&1 || true
+        else
+            echo "(i2cdump or /dev/i2c-0 unavailable)"
+        fi
+        echo "=== CCM_CCOSR (devmem 0x020c4060) ==="
+        if [ -n "${GL_DIAG_CCOSR_CMD:-}" ]; then
+            "$GL_DIAG_CCOSR_CMD" 2>&1 || true
+        elif command -v devmem >/dev/null 2>&1 && [ -c /dev/mem ]; then
+            devmem 0x020c4060 2>&1 || true
+        else
+            echo "(devmem or /dev/mem unavailable)"
+        fi
+        echo "=== SSI1 registers (SCR=0x02028010 STCR=0x0202801c SRCR=0x02028020) ==="
+        if [ -n "${GL_DIAG_SSI1_REGS_CMD:-}" ]; then
+            "$GL_DIAG_SSI1_REGS_CMD" 2>&1 || true
+        elif command -v devmem >/dev/null 2>&1 && [ -c /dev/mem ]; then
+            ccgr5=$(devmem 0x020c407c 2>/dev/null | head -n 1 | tr -d '\r\n ')
+            ssi1_clk_on=0
+            case "$ccgr5" in
+                0x[0-9A-Fa-f]*|0X[0-9A-Fa-f]*)
+                    if [ "$(( ccgr5 & 0x000c0000 ))" -ne 0 ] 2>/dev/null; then
+                        ssi1_clk_on=1
+                    fi
+                    ;;
+            esac
+            if [ "$ssi1_clk_on" -eq 1 ]; then
+                printf 'SCR(0x02028010)=%s STCR(0x0202801c)=%s SRCR(0x02028020)=%s CCM_CCGR5=%s\n' \
+                    "$(devmem 0x02028010 2>/dev/null | head -n 1 | tr -d '\r\n ')" \
+                    "$(devmem 0x0202801c 2>/dev/null | head -n 1 | tr -d '\r\n ')" \
+                    "$(devmem 0x02028020 2>/dev/null | head -n 1 | tr -d '\r\n ')" \
+                    "$ccgr5"
+            else
+                echo "SSI1_CLK_GATED (CCM_CCGR5=${ccgr5:-unknown}; skipping raw devmem to avoid bus abort)"
+            fi
+        else
+            echo "(devmem or /dev/mem unavailable)"
+        fi
+        if [ -f "$SSI1_REGMAP_FILE" ] && [ ! -L "$SSI1_REGMAP_FILE" ] && [ -r "$SSI1_REGMAP_FILE" ]; then
+            echo "--- regmap 2028000.ssi (010=SCR, 01c=STCR, 020=SRCR) ---"
+            grep -E '^(010|01c|020):' "$SSI1_REGMAP_FILE" 2>&1 || true
+        fi
+        echo "=== clk_summary (cko|ssi1|pll4) ==="
+        if [ -f "$CLK_SUMMARY_FILE" ] && [ ! -L "$CLK_SUMMARY_FILE" ] && [ -r "$CLK_SUMMARY_FILE" ]; then
+            grep -iE 'cko|ssi1|pll4' "$CLK_SUMMARY_FILE" 2>&1 || true
+        else
+            echo "($CLK_SUMMARY_FILE unavailable)"
+        fi
+        echo "=== ps ==="
+        ps 2>&1 || true
+        echo "=== /proc/mounts ==="
+        cat /proc/mounts 2>&1 || true
+        echo "=== /proc/cmdline ==="
+        cat /proc/cmdline 2>&1 || true
+    } > "$hw_tmp" 2>/dev/null && mv -f "$hw_tmp" "$HEAVY_HW_CACHE" 2>/dev/null || rm -f "$hw_tmp" 2>/dev/null || true
+    rm -f "$bt_devs_tmp" 2>/dev/null || true
+}
+
+# Lightweight 10s flight-recorder JSONL sample (pure /proc, /sys, iw station dump,
+# clock-gate-guarded SSI1 regs; ZERO bluetoothctl, ZERO i2cdump, ZERO media-ctl, ZERO secrets!).
+append_telemetry_sample() {
+    t_up=$(read_uptime)
+    case "$t_up" in ''|*[!0-9.]*) t_up="0" ;; esac
+
+    t_ch="null"
+    t_txpower="null"
+    t_rssi="null"
+    t_rxbr="null"
+    t_tx_pkts="null"
+    t_tx_ret="null"
+    t_tx_fail="null"
+    t_rx_pkts="null"
+    t_rx_drop="null"
+    t_inact="null"
+
+    if [ -x "$IW_CMD" ]; then
+        iw_info=$("$IW_CMD" dev wlan0 info 2>/dev/null || true)
+        eval "$(printf '%s\n' "$iw_info" | awk '
+            /^[[:space:]]*channel[[:space:]]+[0-9]+/ {
+                c = $2; gsub(/[^0-9]/, "", c)
+                if (c != "") printf "t_ch=%s\n", c
+            }
+            /^[[:space:]]*txpower[[:space:]]+-?[0-9]+/ {
+                p = $2; gsub(/[^0-9.-]/, "", p)
+                if (p != "") printf "t_txpower=%s\n", p
+            }
+        ')"
+        iw_sta=$("$IW_CMD" dev wlan0 station dump 2>/dev/null || true)
+        eval "$(printf '%s\n' "$iw_sta" | awk '
+            /^[[:space:]]*inactive time:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "t_inact=%s\n", v }
+            /^[[:space:]]*rx packets:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "t_rx_pkts=%s\n", v }
+            /^[[:space:]]*tx packets:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "t_tx_pkts=%s\n", v }
+            /^[[:space:]]*tx retries:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "t_tx_ret=%s\n", v }
+            /^[[:space:]]*tx failed:/ { v=$3; gsub(/[^0-9]/, "", v); if (v != "") printf "t_tx_fail=%s\n", v }
+            /^[[:space:]]*rx drop misc:/ { v=$4; gsub(/[^0-9]/, "", v); if (v != "") printf "t_rx_drop=%s\n", v }
+            /^[[:space:]]*signal avg:/ { v=$3; gsub(/[^0-9-]/, "", v); if (v != "") printf "t_rssi=%s\n", v }
+            /^[[:space:]]*rx bitrate:/ {
+                s = $0
+                sub(/^[[:space:]]*rx bitrate:[[:space:]]*/, "", s)
+                gsub(/[^A-Za-z0-9.\/ -]/, "", s)
+                if (s != "") printf "t_rxbr=\"\\\"%s\\\"\"\n", s
+            }
+        ')"
+    fi
+    if [ "$t_ch" = "null" ] && [ -f "$WIFI_CH_FILE" ] && [ ! -L "$WIFI_CH_FILE" ] && [ -r "$WIFI_CH_FILE" ]; then
+        c_f=$(head -n 1 "$WIFI_CH_FILE" 2>/dev/null | tr -d '\r\n ')
+        case "$c_f" in 1|6|11) t_ch="$c_f" ;; esac
+    fi
+
+    t_wl_ret="null"
+    t_wl_exc="null"
+    t_ap_ps="null"
+    t_sg="null"
+    t_wl_rec="null"
+    t_tx_blk="null"
+    for wl_dir in "$WLCORE_DEBUG_ROOT"/phy*/wlcore; do
+        [ -d "$wl_dir" ] || continue
+        if [ -f "$wl_dir/retry_count" ] && [ ! -L "$wl_dir/retry_count" ] && [ -r "$wl_dir/retry_count" ]; then
+            v=$(head -n 1 "$wl_dir/retry_count" 2>/dev/null | tr -d '\r\n ')
+            case "$v" in ''|*[!0-9]*) ;; *) t_wl_ret="$v" ;; esac
+        fi
+        if [ -f "$wl_dir/excessive_retries" ] && [ ! -L "$wl_dir/excessive_retries" ] && [ -r "$wl_dir/excessive_retries" ]; then
+            v=$(head -n 1 "$wl_dir/excessive_retries" 2>/dev/null | tr -d '\r\n ')
+            case "$v" in ''|*[!0-9]*) ;; *) t_wl_exc="$v" ;; esac
+        fi
+        if [ -f "$wl_dir/driver_state" ] && [ ! -L "$wl_dir/driver_state" ] && [ -r "$wl_dir/driver_state" ]; then
+            eval "$(awk '
+                /^ap_fw_ps_map[[:space:]]*=/ { v=$3; gsub(/[^0-9A-Fa-fxX]/, "", v); if (v != "") printf "t_ap_ps=\"\\\"%s\\\"\"\n", v }
+                /^sg_enabled[[:space:]]*=/ { v=$3; gsub(/[^0-9-]/, "", v); if (v != "") printf "t_sg=%s\n", v }
+                /^recovery_count[[:space:]]*=/ { v=$3; gsub(/[^0-9-]/, "", v); if (v != "") printf "t_wl_rec=%s\n", v }
+                /^tx_blocks_available[[:space:]]*=/ { v=$3; gsub(/[^0-9-]/, "", v); if (v != "") printf "t_tx_blk=%s\n", v }
+            ' "$wl_dir/driver_state" 2>/dev/null)"
+        fi
+        break
+    done
+
+    t_load1="null"
+    if [ -r /proc/loadavg ]; then
+        v=$(awk '{ print $1 }' /proc/loadavg 2>/dev/null || true)
+        case "$v" in ''|*[!0-9.]*) ;; *) t_load1="$v" ;; esac
+    fi
+
+    t_mem_mb="null"
+    if [ -r /proc/meminfo ]; then
+        v=$(awk '
+            /^MemAvailable:/ { avail = $2 }
+            /^MemFree:/ { free = $2 }
+            END {
+                kb = (avail > 0) ? avail : free
+                if (kb > 0) printf "%d\n", int(kb / 1024)
+            }
+        ' /proc/meminfo 2>/dev/null || true)
+        case "$v" in ''|*[!0-9]*) ;; *) t_mem_mb="$v" ;; esac
+    fi
+
+    t_temp_mc="null"
+    if [ -f "$THERMAL_FILE" ] && [ ! -L "$THERMAL_FILE" ] && [ -r "$THERMAL_FILE" ]; then
+        v=$(head -n 1 "$THERMAL_FILE" 2>/dev/null | tr -d '\r\n ')
+        case "$v" in ''|*[!0-9-]*) ;; *) t_temp_mc="$v" ;; esac
+    fi
+
+    # shellcheck disable=SC2046
+    set -- $(read_ssi1_regs_triple)
+    s_scr="${1:-null}"
+    s_stcr="${2:-null}"
+    s_srcr="${3:-null}"
+    [ "$s_scr" != "null" ] && s_scr="\"$s_scr\""
+    [ "$s_stcr" != "null" ] && s_stcr="\"$s_stcr\""
+    [ "$s_srcr" != "null" ] && s_srcr="\"$s_srcr\""
+
+    # Lightweight service PID map from /run/greenlight/*.pid (zero `ps` fork!)
+    t_pids="{"
+    p_first=1
+    for pf in "$RUN_DIR"/*.pid; do
+        [ -f "$pf" ] && [ ! -L "$pf" ] && [ -r "$pf" ] || continue
+        p_base=$(basename "$pf" .pid)
+        case "$p_base" in
+            supervise-*|*[!A-Za-z0-9._-]*) continue ;;
+        esac
+        p_val=$(head -n 1 "$pf" 2>/dev/null | tr -d '\r\n ')
+        case "$p_val" in ''|*[!0-9]*) continue ;; esac
+        if [ "$p_first" -eq 0 ]; then
+            t_pids="${t_pids},"
+        fi
+        t_pids="${t_pids}\"${p_base}\":${p_val}"
+        p_first=0
+    done
+    t_pids="${t_pids}}"
+
+    # Bound telemetry.jsonl cleanly in RAM
+    if [ -f "$TELEM_LOG" ]; then
+        t_sz=$(wc -c < "$TELEM_LOG" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        case "$t_sz" in ''|*[!0-9]*) t_sz=0 ;; esac
+        if [ "$t_sz" -ge "$TELEM_LOG_MAX_BYTES" ]; then
+            tail -c 1048576 "$TELEM_LOG" > "${TELEM_LOG}.trim" 2>/dev/null && mv -f "${TELEM_LOG}.trim" "$TELEM_LOG" 2>/dev/null || true
+        fi
+    fi
+
+    printf '{"uptime_s":%s,"ch":%s,"txpower":%s,"rssi_avg":%s,"rx_bitrate":%s,"tx_pkts":%s,"tx_retries":%s,"tx_failed":%s,"rx_pkts":%s,"rx_drop":%s,"inactive_ms":%s,"wl_retries":%s,"wl_exc":%s,"ap_fw_ps":%s,"sg_coex":%s,"wl_recovery":%s,"tx_blocks":%s,"load1":%s,"mem_free_mb":%s,"soc_temp_mc":%s,"ssi1_scr":%s,"ssi1_stcr":%s,"ssi1_srcr":%s,"service_pids":%s}\n' \
+        "$t_up" "$t_ch" "$t_txpower" "$t_rssi" "$t_rxbr" "$t_tx_pkts" "$t_tx_ret" "$t_tx_fail" \
+        "$t_rx_pkts" "$t_rx_drop" "$t_inact" "$t_wl_ret" "$t_wl_exc" "$t_ap_ps" "$t_sg" \
+        "$t_wl_rec" "$t_tx_blk" "$t_load1" "$t_mem_mb" "$t_temp_mc" "$s_scr" "$s_stcr" "$s_srcr" "$t_pids" \
+        >> "$TELEM_LOG" 2>/dev/null || true
+}
+
+stage_ram_snapshot() {
+    case "$STAGE_DIR" in
+        ''|'/') return 1 ;;
+    esac
+    rm -rf "$STAGE_DIR" 2>/dev/null || true
+    mkdir -p "$STAGE_DIR/logs" 2>/dev/null || return 1
+
+    # 1. Full kernel dmesg (bounded to 4 MiB)
+    if command -v dmesg >/dev/null 2>&1; then
+        dmesg 2>&1 | tail -c "$LOG_COPY_MAX_BYTES" > "$STAGE_DIR/dmesg.txt" 2>/dev/null || true
+    else
+        echo "(dmesg unavailable)" > "$STAGE_DIR/dmesg.txt"
+    fi
+
+    # 2. All timestamped ADV7180 I2C register dumps (startup + pre/during/post-Reverse)
+    if [ -f "$ADV_LOG" ] && [ ! -L "$ADV_LOG" ]; then
+        cp -f "$ADV_LOG" "$STAGE_DIR/adv7180-regs.txt" 2>/dev/null || true
+    else
+        echo "(no ADV7180 dumps recorded yet)" > "$STAGE_DIR/adv7180-regs.txt"
+    fi
+
+    # 3. Cached heavy hardware probes (captured at boot, first audio active, Reverse exit & shutdown)
+    if [ -f "$HEAVY_CAM_CACHE" ] && [ ! -L "$HEAVY_CAM_CACHE" ]; then
+        cp -f "$HEAVY_CAM_CACHE" "$STAGE_DIR/camera-pipe.txt" 2>/dev/null || true
+    else
+        echo "(camera-pipe probe not captured yet)" > "$STAGE_DIR/camera-pipe.txt"
+    fi
+    if [ -f "$HEAVY_HW_CACHE" ] && [ ! -L "$HEAVY_HW_CACHE" ]; then
+        cp -f "$HEAVY_HW_CACHE" "$STAGE_DIR/bt-wifi-alsa.txt" 2>/dev/null || true
+    else
+        echo "(bt-wifi-alsa probe not captured yet)" > "$STAGE_DIR/bt-wifi-alsa.txt"
+    fi
+
+    # 4. Continuous 10s flight-recorder telemetry time-series (zero secrets)
+    if [ -f "$TELEM_LOG" ] && [ ! -L "$TELEM_LOG" ]; then
+        copy_bounded_log "$TELEM_LOG" "$STAGE_DIR/telemetry.jsonl" "$TELEM_LOG_MAX_BYTES"
+    fi
+
+    # 5. Strictly allowlisted non-secret service logs & crash archives
+    #    (NEVER hostapd.conf, wifi-psk, homekit.bin, or BlueZ LinkKeys!)
+    for lf in \
+        boot-stages.log \
+        greenlightd.log \
+        greenlightd.log.prev \
+        carplay-rx.log \
+        carplay-rx.log.prev \
+        bluetoothd.log \
+        hostapd.log \
+        udhcpd.log \
+        v4l2_cam.log \
+        v4l2_cam.log.prev \
+        bt-addr.log \
+        boot-settle.log \
+        dbus.log \
+        vpu-daemon.log \
+        persist-init.log; do
+        copy_bounded_log "$LOG_SRC_DIR/$lf" "$STAGE_DIR/logs/$lf" "$LOG_COPY_MAX_BYTES"
+    done
+    for vip_f in "$LOG_SRC_DIR"/greenlight-vip-frames.jsonl*; do
+        [ -e "$vip_f" ] || continue
+        copy_bounded_log "$vip_f" "$STAGE_DIR/logs/$(basename "$vip_f")" "$VIP_LOG_COPY_MAX_BYTES"
+    done
+    for cr_f in "$LOG_SRC_DIR"/crash-*.txt; do
+        [ -f "$cr_f" ] && [ ! -L "$cr_f" ] || continue
+        copy_bounded_log "$cr_f" "$STAGE_DIR/logs/$(basename "$cr_f")" "$LOG_COPY_MAX_BYTES"
+    done
+    return 0
+}
+
+# Strip leading zeros purely in POSIX sh so neither BusyBox 1.35.0 awk ("010" + 0 == 8!)
+# nor POSIX $((...)) arithmetic ever misparses 008/009/010/011 as octal.
+strip_leading_zeros() {
+    z_in="$1"
+    while [ "${z_in#0}" != "$z_in" ] && [ "${#z_in}" -gt 1 ]; do
+        z_in="${z_in#0}"
+    done
+    printf '%s\n' "$z_in"
+}
+
+is_valid_boot_session_id() {
+    case "$1" in
+        boot-[0-9]*)
+            s_tail="${1#boot-}"
+            case "$s_tail" in
+                ''|*[!0-9]*) return 1 ;;
+                *) return 0 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+load_boot_session_id() {
+    [ -n "$SESSION_FILE" ] || return 1
+    [ -f "$SESSION_FILE" ] && [ ! -L "$SESSION_FILE" ] && [ -r "$SESSION_FILE" ] || return 1
+    s_cand=$(head -n 1 "$SESSION_FILE" 2>/dev/null | tr -d '\r\n ')
+    if is_valid_boot_session_id "$s_cand"; then
+        BOOT_SESSION_DIR="$s_cand"
+        return 0
+    fi
+    return 1
+}
+
+save_boot_session_id() {
+    [ -n "$SESSION_FILE" ] || return 0
+    is_valid_boot_session_id "$BOOT_SESSION_DIR" || return 1
+    [ ! -L "$SESSION_FILE" ] || return 1
+    s_dir=$(dirname "$SESSION_FILE")
+    mkdir -p "$s_dir" 2>/dev/null || return 1
+    s_tmp="${SESSION_FILE}.tmp.$$"
+    rm -f "$s_tmp" 2>/dev/null || true
+    if printf '%s\n' "$BOOT_SESSION_DIR" > "$s_tmp" 2>/dev/null; then
+        mv -f "$s_tmp" "$SESSION_FILE" 2>/dev/null || rm -f "$s_tmp" 2>/dev/null || true
+    else
+        rm -f "$s_tmp" 2>/dev/null || true
+    fi
+    return 0
+}
+
+list_boot_dirs_sorted() {
+    lb_root="$1"
+    for bd in "$lb_root"/boot-[0-9]*; do
+        [ -d "$bd" ] && [ ! -L "$bd" ] || continue
+        bname=$(basename "$bd")
+        num=${bname#boot-}
+        case "$num" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        num_dec=$(strip_leading_zeros "$num")
+        printf '%09d %s\n' "$num_dec" "$bname"
+    done | sort -n | awk '{ print $2 }'
+}
+
+# Allocate monotonic per-boot directory greenlight-drive-logs/boot-<NNN>/ ONCE per CMU boot
+# (persisted in SESSION_FILE outside STAGE_DIR) and prune oldest dirs beyond MAX_BOOT_DIRS.
+ensure_boot_session_dir() {
+    logs_root="$1"
+    mkdir -p "$logs_root" 2>/dev/null || return 1
+
+    if [ -z "$BOOT_SESSION_DIR" ]; then
+        max_n=0
+        for bd in "$logs_root"/boot-[0-9]*; do
+            [ -d "$bd" ] && [ ! -L "$bd" ] || continue
+            bname=$(basename "$bd")
+            num=${bname#boot-}
+            case "$num" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            num_clean=$(strip_leading_zeros "$num")
+            if [ "$num_clean" -gt "$max_n" ]; then
+                max_n="$num_clean"
+            fi
+        done
+        next_n=$((max_n + 1))
+        BOOT_SESSION_DIR=$(printf 'boot-%03d' "$next_n")
+        mkdir -p "$logs_root/$BOOT_SESSION_DIR/logs" 2>/dev/null || return 1
+        # Reset latest/ once per new boot so stale crash/log files from prior boots never linger in latest/
+        rm -rf "${logs_root:?}/latest" 2>/dev/null || true
+
+        # Keep at most MAX_BOOT_DIRS boot-* directories (prune oldest numerically)
+        case "$MAX_BOOT_DIRS" in
+            ''|*[!0-9]*) MAX_BOOT_DIRS=10 ;;
+        esac
+        if [ "$MAX_BOOT_DIRS" -gt 0 ]; then
+            boot_list=$(list_boot_dirs_sorted "$logs_root")
+            b_cnt=$(printf '%s\n' "$boot_list" | awk 'NF { c++ } END { print c + 0 }')
+            if [ "$b_cnt" -gt "$MAX_BOOT_DIRS" ]; then
+                drop_n=$((b_cnt - MAX_BOOT_DIRS))
+                printf '%s\n' "$boot_list" | head -n "$drop_n" | while IFS= read -r old_b; do
+                    [ -n "$old_b" ] && [ "$old_b" != "$BOOT_SESSION_DIR" ] || continue
+                    rm -rf "${logs_root:?}/${old_b}" 2>/dev/null || true
+                done
+            fi
+        fi
+        save_boot_session_id || true
+    fi
+    return 0
+}
+
+copy_stage_into_target() {
+    dst="$1"
+    mkdir -p "$dst/logs" 2>/dev/null || return 1
+    for f in dmesg.txt adv7180-regs.txt camera-pipe.txt bt-wifi-alsa.txt telemetry.jsonl; do
+        [ -f "$STAGE_DIR/$f" ] && cp -f "$STAGE_DIR/$f" "$dst/$f" 2>/dev/null || true
+    done
+    for lf in "$STAGE_DIR"/logs/*; do
+        [ -f "$lf" ] && cp -f "$lf" "$dst/logs/$(basename "$lf")" 2>/dev/null || true
+    done
+    return 0
+}
+
+flush_snapshot_to_dir() {
+    dest_root="$1"
+    logs_root="$dest_root/greenlight-drive-logs"
+    ensure_boot_session_dir "$logs_root" || return 1
+    copy_stage_into_target "$logs_root/$BOOT_SESSION_DIR"
+    copy_stage_into_target "$logs_root/latest"
+    return 0
+}
+
+flush_snapshot() {
+    stage_ram_snapshot || return 1
+
+    if [ "$DIR_MODE" -eq 1 ]; then
+        if [ -n "${GL_USB_FAT32_LOCK:-}" ]; then
+            if ! GL_DIAG_SESSION_FILE="$SESSION_FILE" \
+                run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-dir-flush "$USB_DIR"; then
+                echo "DRIVE_DIAG_WARN: locked dir flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
+                return 1
+            fi
+        else
+            if ! acquire_cmuboot_rw_lock "$LOCK_DIR" 50; then
+                echo "DRIVE_DIAG_WARN: lock busy ($LOCK_DIR), skipping flush" >&2
+                return 1
+            fi
+            LOCK_HELD=1
+            dir_rc=0
+            GL_DIAG_SESSION_FILE="$SESSION_FILE" sh "$0" --locked-dir-flush "$USB_DIR" || dir_rc=$?
+            release_cmuboot_rw_lock "$LOCK_DIR"
+            LOCK_HELD=0
+            [ "$dir_rc" -eq 0 ] || return "$dir_rc"
+        fi
+        load_boot_session_id || true
+        return 0
+    fi
+
+    [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || return 1
+    if ! GL_DIAG_SESSION_FILE="$SESSION_FILE" \
+        run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-flush "$BOOT_DEV"; then
+        echo "DRIVE_DIAG_WARN: locked flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
+        return 1
+    fi
+    load_boot_session_id || true
+    return 0
+}
+
+# Internal child dispatch executed strictly while parent holds shared `/run/greenlight/usb-fat32.lock` flock!
+if [ "$LOCKED_ACTION" = "probe" ]; then
+    [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || exit 1
+    mkdir -p "$MNT_DIR" 2>/dev/null || true
+    if is_mountpoint_active "$MNT_DIR"; then
+        mount -o remount,ro "$MNT_DIR" 2>/dev/null || true
+        umount "$MNT_DIR" 2>/dev/null || exit 1
+    fi
+    marker_ok=0
+    if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
+        MOUNTED_BY_US=1
+        MOUNTED_RW=0
+        if [ -f "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ] && [ ! -L "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
+            marker_ok=1
+        fi
+        cleanup_mount
+    else
+        cleanup_mount
+    fi
+    [ "$marker_ok" -eq 1 ] && exit 0
+    exit 1
+elif [ "$LOCKED_ACTION" = "flush" ]; then
+    [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || exit 1
+    load_boot_session_id || true
+    mkdir -p "$MNT_DIR" 2>/dev/null || true
+    if is_mountpoint_active "$MNT_DIR"; then
+        mount -o remount,ro "$MNT_DIR" 2>/dev/null || true
+        umount "$MNT_DIR" 2>/dev/null || exit 1
+    fi
+    flush_rc=1
+    if mount -t vfat -o rw,noatime,sync,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
+        MOUNTED_BY_US=1
+        MOUNTED_RW=1
+        # Re-verify regular marker before writing (fail-closed if drive swapped!)
+        if [ -f "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ] && [ ! -L "$MNT_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
+            if flush_snapshot_to_dir "$MNT_DIR"; then
+                save_boot_session_id || true
+                flush_rc=0
+            fi
+        fi
+        cleanup_mount
+        exit "$flush_rc"
+    fi
+    cleanup_mount
+    exit 1
+elif [ "$LOCKED_ACTION" = "dir-flush" ]; then
+    [ -n "$USB_DIR" ] && [ -d "$USB_DIR" ] || exit 1
+    load_boot_session_id || true
+    if [ ! -f "$USB_DIR/GREENLIGHT_DRIVE_DIAG" ] || [ -L "$USB_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
+        exit 1
+    fi
+    if flush_snapshot_to_dir "$USB_DIR"; then
+        save_boot_session_id || true
+        sync
+        exit 0
+    fi
+    exit 1
+fi
+
+# 1. Fail-closed marker check (strictly RO once; zero writes if GREENLIGHT_DRIVE_DIAG absent!)
+if [ "$DIR_MODE" -eq 1 ]; then
+    if [ ! -f "$USB_DIR/GREENLIGHT_DRIVE_DIAG" ] || [ -L "$USB_DIR/GREENLIGHT_DRIVE_DIAG" ]; then
+        echo "DRIVE_DIAG_SKIPPED: marker GREENLIGHT_DRIVE_DIAG absent in $USB_DIR"
+        exit 0
+    fi
+else
+    if [ -z "$BOOT_DEV" ] || [ ! -b "$BOOT_DEV" ]; then
+        echo "DRIVE_DIAG_SKIPPED: no boot block device"
+        exit 0
+    fi
+    if ! run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-probe "$BOOT_DEV"; then
+        echo "DRIVE_DIAG_SKIPPED: marker GREENLIGHT_DRIVE_DIAG absent or lock busy on $BOOT_DEV"
+        exit 0
+    fi
+fi
+
+echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS max_boots=$MAX_BOOT_DIRS"
+
+# 2. Startup ADV7180 + heavy hardware snapshot + initial telemetry row + initial USB flush
+prev_rev=$(read_reverse_state)
+audio_heavy_done=0
+last_crash_cnt=$(count_crash_files)
+capture_adv7180 "startup"
+capture_heavy_snapshot "startup"
+append_telemetry_sample
+flush_snapshot || true
+
+if [ "$RUN_ONCE" = "1" ]; then
+    echo "DRIVE_DIAG_ONCE_DONE"
+    exit 0
+fi
+
+# 3. Continuous 250ms Reverse-edge + crash + first-audio watcher, 10s RAM telemetry,
+#    120s idle / 180s active-audio USB flush (periodic flushes deferred while Reverse active).
+telem_ticks=0
+flush_ticks=0
+while [ "$STOP_REQ" -eq 0 ]; do
+    usleep "$POLL_INTERVAL_US" 2>/dev/null || sleep 1
+    force_flush=0
+
+    cur_rev=$(read_reverse_state)
+    if [ "$cur_rev" != "$prev_rev" ]; then
+        if [ "$cur_rev" = "1" ]; then
+            capture_adv7180 "reverse_enter"
+            usleep 250000 2>/dev/null || true
+            capture_adv7180 "reverse_settled"
+        else
+            capture_adv7180 "reverse_exit"
+            capture_heavy_snapshot "reverse_exit"
+        fi
+        prev_rev="$cur_rev"
+        force_flush=1
+    fi
+
+    # Capture heavy hardware state ONCE when CarPlay/ALSA audio first transitions to RUNNING
+    audio_running=0
+    if is_pcm_audio_running; then
+        audio_running=1
+        if [ "$audio_heavy_done" -eq 0 ]; then
+            audio_heavy_done=1
+            capture_heavy_snapshot "first_audio_active"
+            force_flush=1
+        fi
+    fi
+
+    # Immediate USB flush if any new supervise.sh crash archive appeared in LOG_SRC_DIR
+    cur_crash_cnt=$(count_crash_files)
+    if [ "$cur_crash_cnt" -gt "$last_crash_cnt" ]; then
+        last_crash_cnt="$cur_crash_cnt"
+        force_flush=1
+    fi
+
+    if [ "$force_flush" -eq 1 ]; then
+        append_telemetry_sample
+        flush_snapshot || true
+        telem_ticks=0
+        flush_ticks=0
+        continue
+    fi
+
+    telem_ticks=$((telem_ticks + 1))
+    flush_ticks=$((flush_ticks + 1))
+    if [ "$telem_ticks" -ge "$TELEM_TICKS" ]; then
+        append_telemetry_sample
+        telem_ticks=0
+    fi
+
+    eff_flush_ticks="$FLUSH_TICKS"
+    if [ "$audio_running" -eq 1 ] && [ "$ACTIVE_FLUSH_TICKS" -gt "$eff_flush_ticks" ]; then
+        eff_flush_ticks="$ACTIVE_FLUSH_TICKS"
+    fi
+    if [ "$cur_rev" -eq 0 ] && [ "$flush_ticks" -ge "$eff_flush_ticks" ]; then
+        flush_snapshot || true
+        flush_ticks=0
+    fi
+done
+
+capture_adv7180 "shutdown"
+capture_heavy_snapshot "shutdown"
+append_telemetry_sample
+flush_snapshot || true
+exit 0

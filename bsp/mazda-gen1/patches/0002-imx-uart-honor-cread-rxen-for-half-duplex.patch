@@ -1,0 +1,77 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] serial: imx: honor termios CREAD in UCR2_RXEN/UCR1_RRDYEN for half-duplex RX gating
+
+Mainline imx.c only sets URXD_DUMMY_READ when CREAD=0, leaving UCR2_RXEN and
+UCR1_RRDYEN enabled in hardware. On half-duplex reverse-channel UARTs (such as
+Mazda MAX9259 GMSL touch UART1), keeping RX enabled across pinmux gating and
+periodic display sync pulses exposes UART1 to short glitches, triggering the
+i.MX6 UART 0xFF-flood erratum and causing imx_uart_soft_reset().
+
+When CREAD=0: mask UCR1_RRDYEN, drain any queued RX bytes while UCR2_RXEN is
+still enabled (reading URXD0 with UCR2_RXEN==0 triggers an i.MX6 AXI abort),
+clear UCR2_RXEN/UCR2_ATEN, and clear USR2_WAKE/BRCD/ORE + idle_counter.
+When CREAD=1 transitions from CREAD=0: enable UCR2_RXEN/UCR2_ATEN first via
+UCR2 write, then drain any stale RX bytes, clear USR2 error/wake flags and
+idle_counter, and re-enable UCR1_RRDYEN. Normal ports with CREAD always set
+are completely unaffected.
+---
+--- a/drivers/tty/serial/imx.c
++++ b/drivers/tty/serial/imx.c
+@@ -1745,6 +1745,7 @@
+ 	struct imx_port *sport = to_imx_port(port);
+ 	unsigned long flags;
+ 	u32 ucr2, old_ucr2, ufcr;
++	bool reenable_rx = false;
+ 	unsigned int baud, quot;
+ 	unsigned int old_csize = old ? old->c_cflag & CSIZE : CS8;
+ 	unsigned long div;
+@@ -1837,8 +1838,29 @@
+ 			sport->port.ignore_status_mask |= URXD_OVRRUN;
+ 	}
+ 
+-	if ((termios->c_cflag & CREAD) == 0)
++	if ((termios->c_cflag & CREAD) == 0) {
+ 		sport->port.ignore_status_mask |= URXD_DUMMY_READ;
++		if (old && sport->port.state && sport->port.state->port.tty) {
++			if (!sport->dma_is_enabled) {
++				u32 ucr1 = imx_uart_readl(sport, UCR1);
++				imx_uart_writel(sport, ucr1 & ~UCR1_RRDYEN, UCR1);
++			}
++			if (old_ucr2 & UCR2_RXEN) {
++				while (imx_uart_readl(sport, URXD0) & URXD_CHARRDY)
++					;
++			}
++			ucr2 &= ~(UCR2_RXEN | UCR2_ATEN);
++			imx_uart_writel(sport, USR2_WAKE | USR2_BRCD | USR2_ORE, USR2);
++			sport->idle_counter = 0;
++		}
++	} else if (old && ((old->c_cflag & CREAD) == 0) &&
++		   sport->port.state && sport->port.state->port.tty &&
++		   !(port->rs485.flags & SER_RS485_ENABLED)) {
++		ucr2 |= UCR2_RXEN;
++		if (!sport->dma_is_enabled)
++			ucr2 |= UCR2_ATEN;
++		reenable_rx = true;
++	}
+ 
+ 	/*
+ 	 * Update the per-port timeout.
+@@ -1894,6 +1916,18 @@
+ 
+ 	imx_uart_writel(sport, ucr2, UCR2);
+ 
++	if (reenable_rx) {
++		/* UCR2_RXEN is now enabled in silicon, so draining URXD0 is safe */
++		while (imx_uart_readl(sport, URXD0) & URXD_CHARRDY)
++			;
++		imx_uart_writel(sport, USR2_WAKE | USR2_BRCD | USR2_ORE, USR2);
++		sport->idle_counter = 0;
++		if (!sport->dma_is_enabled) {
++			u32 ucr1 = imx_uart_readl(sport, UCR1);
++			imx_uart_writel(sport, ucr1 | UCR1_RRDYEN, UCR1);
++		}
++	}
++
+ 	if (UART_ENABLE_MS(&sport->port, termios->c_cflag))
+ 		imx_uart_enable_ms(&sport->port);
+ 

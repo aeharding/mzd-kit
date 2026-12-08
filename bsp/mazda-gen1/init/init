@@ -1,0 +1,872 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Greenlight OS — Fast-Boot RAM-Resident Offline /init (Issues #26, #41)
+#
+# Production guarantees:
+# - 100% RAM-resident offline boot in TWO clean modes: (1) 1-partition FAT32 Live USB and (2) mzd-boot
+#   (Phase 2B Split-TOOB + eMMC boot1 persistence) — ZERO HTTP or eth0 dependency.
+# - Radio/BT/VPU/Audio/CarPlay bring-up starts at T=0 strictly from RAM initramfs.
+# - Pre-staged Stage-1 RAM vault (0x37ff2000) or Phase 2B boot1 vault unpacked & scrubbed at T=0,
+#   with seamless on-demand FAT32 Live-USB persistence fallback (shared /run/greenlight/usb-fat32.lock).
+# - Bench eth0 + telnetd:2323 strictly opt-in via `greenlight.bench=1` / `greenlight.telnet=1` (NEVER on wlan0).
+# - Bench mock GNSS (Madison, WI) strictly opt-in via `greenlight.bench_gps=1` (always OFF in-car).
+# - Verbose diagnostics (`hostapd -t`, `RUST_LOG=info`) strictly opt-in via `greenlight.verbose=1`.
+# - Automatic `greenlight-boot settle` once greenlightd verifies live DRM/KMS + VIP heartbeat + DO_WDI.
+# - Mainline serdev WL1285Q BT (`ti,wl1285-st`) + single-owner hci0 (greenlight-carplay-rx).
+# - Clean separation of Live USB boot stick (/mnt/cmuboot, /mnt/liveusb) vs external USB music drives (/mnt/usb RO).
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /run/mzd /run/greenlight /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/mzd/guest /var/lib/greenlight/carplay /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/liveusb /mnt/usb
+chmod 750 /run/mzd 2>/dev/null || true
+chmod 755 /run/greenlight /mnt/cmuboot /mnt/liveusb /mnt/usb 2>/dev/null || true
+chmod 700 /var/lib/bluetooth /var/lib/mzd /var/lib/mzd/guest /var/lib/greenlight /var/lib/greenlight/carplay /var/cache/mesa-shader-cache 2>/dev/null || true
+touch /var/lib/misc/udhcpd.leases
+ln -sf /run/dbus /var/run/dbus 2>/dev/null || true
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+ip link set lo up 2>/dev/null || true
+
+export LD_LIBRARY_PATH=/lib/arm-linux-gnueabihf:/usr/lib/arm-linux-gnueabihf
+export LIBGL_DRIVERS_PATH=/usr/lib/arm-linux-gnueabihf/dri
+export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache
+export MESA_SHADER_CACHE_MAX_SIZE=32M
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+if [ -r /etc/mzd/init/lib-runtime.sh ]; then
+    INIT_DIR=/etc/mzd/init
+else
+    INIT_DIR=/etc/greenlight/init
+fi
+# shellcheck source=bsp/mazda-gen1/init/lib-runtime.sh
+. "$INIT_DIR/lib-runtime.sh"
+
+MZD_MODE=$(mzd_runtime_mode "")
+
+# Guarded sysfs/sysctl writer: checks `[ -w ]` BEFORE redirecting so BusyBox sh
+# never prints `can't create ...: nonexistent directory` on absent kernel knobs.
+write_sysctl() {
+    [ -w "$1" ] && printf '%s\n' "$2" > "$1" 2>/dev/null || true
+}
+
+# Dual-core IRQ affinity: CPU0 (mask 1) = Wi-Fi/UART1, CPU1 (mask 2) = CODA960 VPU/GPU.
+# Pure /proc/interrupts pass (zero per-IRQ `ls` subprocess forks at T=0!).
+apply_irq_affinity() {
+    if [ -r /proc/interrupts ]; then
+        while read -r irq_col rest; do
+            irq_num="${irq_col%:}"
+            case "$irq_num" in [0-9]*)
+                case "$rest" in
+                    *coda*|*vdoa*|*2040000*|*etnaviv*|*gpu*) echo 2 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
+                    *wl12*|*mmc1*|*2020000*) echo 1 > "/proc/irq/$irq_num/smp_affinity" 2>/dev/null || true ;;
+                esac
+            ;; esac
+        done < /proc/interrupts
+    fi
+}
+
+# Idempotent RAM-first VPU daemon + Black-Box Flight Recorder launch.
+launch_vpu_and_recorder() {
+    vpu_bin=""
+    if [ -x /usr/bin/mzd-vpu ] && [ ! -L /usr/bin/mzd-vpu ]; then
+        vpu_bin=/usr/bin/mzd-vpu
+    elif [ -x /usr/bin/greenlight-vpu ] && [ ! -L /usr/bin/greenlight-vpu ]; then
+        vpu_bin=/usr/bin/greenlight-vpu
+    fi
+    if [ -n "$vpu_bin" ] && mkdir /run/greenlight/vpu.lock 2>/dev/null; then
+        if [ "$MZD_MODE" = "mzdd" ]; then
+            "$INIT_DIR/supervise.sh" mzd-vpu /tmp/vpu-daemon.log 262144 -- \
+                "$vpu_bin" --daemon --video-sock /run/mzd/video.sock --stream-sock /run/mzd/vpu-stream.sock &
+        else
+            "$INIT_DIR/supervise.sh" greenlight-vpu /tmp/vpu-daemon.log 262144 -- \
+                "$vpu_bin" --daemon --video-sock /run/greenlight/video.sock --stream-sock /run/greenlight/vpu-stream.sock &
+        fi
+        boot_stage "vpu_daemon_spawned"
+    fi
+    if [ -x /usr/bin/greenlight-recorder ] && mkdir /run/greenlight/recorder.lock 2>/dev/null; then
+        # Launch directly (never wrap in BusyBox `nice` which may lack the applet).
+        "$INIT_DIR/supervise.sh" greenlight-recorder /tmp/recorder.log 262144 -- /usr/bin/greenlight-recorder &
+    fi
+}
+
+# Idempotent system D-Bus launch (RAM-resident at T=0; serdev ti,wl1285-st owns uart4 BT).
+launch_dbus() {
+    if [ -x /usr/bin/dbus-daemon ] && mkdir /run/greenlight/dbus.lock 2>/dev/null; then
+        /usr/bin/dbus-daemon --system --nofork >/tmp/dbus.log 2>&1 &
+    fi
+}
+
+# Idempotent ALSA unmute + backup camera pipeline (runs async, NEVER blocks Wi-Fi/CarPlay!).
+launch_alsa_and_camera() {
+    if [ -e /dev/snd/controlC0 ] && [ -x /usr/bin/amixer ] && mkdir /run/greenlight/alsa.lock 2>/dev/null; then
+        /usr/bin/amixer -D hw:0 sset "PCM" 127 >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Left DAC Mux" "DAC_L1" >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Right DAC Mux" "DAC_R1" >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Left Line Mixer DACL1" on >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Right Line Mixer DACR1" on >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Line DAC" 118 unmute >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 sset "Line" 4 unmute >/dev/null 2>&1 || true
+        # Stock Mazda 74.00.324A mic capture gain: 0 dB PGA (reg 0x0f/0x10=0x00, vs Linux default +16 dB)
+        # with LINE1L/LINE1R capture path explicitly unmuted & routed for CarPlay Siri / voice calls.
+        /usr/bin/amixer -D hw:0 cset "name='PGA Capture Volume'" 0,0 >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 cset "name='PGA Capture Switch'" on,on >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 cset "name='Left PGA Mixer Line1L Switch'" on >/dev/null 2>&1 || true
+        /usr/bin/amixer -D hw:0 cset "name='Right PGA Mixer Line1R Switch'" on >/dev/null 2>&1 || true
+    fi
+
+    cam_bin=""
+    if [ -x /usr/bin/mzd-cam ] && [ ! -L /usr/bin/mzd-cam ]; then
+        cam_bin=/usr/bin/mzd-cam
+    elif [ -x /usr/bin/greenlight-v4l2-cam ] && [ ! -L /usr/bin/greenlight-v4l2-cam ]; then
+        cam_bin=/usr/bin/greenlight-v4l2-cam
+    fi
+    if [ -x /usr/bin/media-ctl ] && [ -n "$cam_bin" ] && [ -c /dev/video6 ] \
+        && mkdir /run/greenlight/cam.lock 2>/dev/null; then
+        # Configure IPU2 VDIC 60p hardware deinterlacer (CSI1 -> VDIC -> IC_PRP -> IC_PRPVF -> /dev/video6)
+        # with 100% automatic fail-safe fallback to proven zero-roll CSI1 -> IC_PRP -> IC_PRPVF weave 30i
+        # if GL_CAM_VDIC=0, ipu2_vdic is absent, or any link/format/verification step fails (#68).
+        cam_mode_out=/run/greenlight/camera-pipeline-mode
+        [ "$MZD_MODE" = "mzdd" ] && cam_mode_out=/run/mzd/camera-pipeline-mode
+        cam_pipe_line=$(configure_camera_media_pipeline auto /usr/bin/media-ctl "$cam_mode_out" 2>&1 || true)
+        [ -n "$cam_pipe_line" ] && echo "$cam_pipe_line"
+        # ADV7182 diff-CVBS (0x00=0x0E, 0x52..0x60=0xB0), exact Stock Mazda BT.656-4 (0x04=0xD5, 0x31=0x02, 0xE5=0x25, 0xE6=0x4F),
+        # pure black free-run (0x0C=0x02, 0x0D=0x88), and 0xF4=0x00 are owned exclusively by the
+        # kernel adv7180 driver (patch 0012 + DTS adi,force-bt656-4 & adi,default-input=<0x0e>);
+        # ZERO raw userspace i2cset writes so state->register_page and BT.656 sync never race.
+        {
+            [ -n "$cam_pipe_line" ] && echo "$cam_pipe_line"
+            echo "=== CAMERA_INIT_PRE: media-ctl -p ==="
+            /usr/bin/media-ctl -p 2>&1 || true
+            echo "=== CAMERA_INIT_PRE: i2cdump -y -f 1 0x20 b ==="
+            i2cdump -y -f 1 0x20 b 2>&1 || true
+        } >> /tmp/v4l2_cam.log 2>&1
+        if [ "$MZD_MODE" = "mzdd" ]; then
+            "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 131072 -- \
+                "$cam_bin" --camera-sock /run/mzd/camera.sock /dev/video6 &
+        elif [ "$cam_bin" = "/usr/bin/mzd-cam" ]; then
+            "$INIT_DIR/supervise.sh" greenlight-v4l2-cam /tmp/v4l2_cam.log 131072 -- \
+                "$cam_bin" --camera-sock /run/greenlight/camera.sock /dev/video6 &
+        else
+            "$INIT_DIR/supervise.sh" greenlight-v4l2-cam /tmp/v4l2_cam.log 131072 -- \
+                "$cam_bin" /dev/video6 &
+        fi
+        usleep 1000000
+        {
+            echo "=== CAMERA_INIT_POST: i2cdump -y -f 1 0x20 b ==="
+            i2cdump -y -f 1 0x20 b 2>&1 || true
+        } >> /tmp/v4l2_cam.log 2>&1
+    fi
+}
+
+# Resolve and persist shared CarPlay Wi-Fi WPA2-PSK atomically ONCE (zero hostapd <-> carplay-rx race!).
+ensure_shared_wifi_psk() {
+    ensure_atomic_wifi_psk /run/greenlight/wifi-psk "" /run/greenlight/wifi-psk.lock
+}
+
+# Idempotent CarPlay receiver launch (exact env contract, single-owner hci0, zero PID_CAM/VPU wait).
+launch_carplay_rx() {
+    [ -x /usr/bin/greenlight-carplay-rx ] || return 1
+    mkdir /run/greenlight/carplay-rx.lock 2>/dev/null || return 0
+
+    # Seed BT fast-reconnect cache if absent (vault / BlueZ bonded info)
+    if [ ! -s /var/lib/greenlight/carplay/bt-last.txt ]; then
+        last_bt=$(find_last_paired_bt_mac "" /var/lib/bluetooth 2>/dev/null || true)
+        if [ -n "$last_bt" ] && validate_bt_mac "$last_bt"; then
+            (
+                umask 077
+                printf '%s\n' "$last_bt" > /var/lib/greenlight/carplay/bt-last.txt
+            ) 2>/dev/null || true
+        fi
+    fi
+
+    # Bounded wait for wlan0 MAC (<= 3.0 s, 10 ms poll) so GL_VAULT_PRESTAGED=1 cold boots never
+    # beat SDIO wl12xx probe and launch greenlight-carplay-rx without GL_BSSID (#41 P1-2).
+    cp_bssid=""
+    b_i=0
+    while [ "$b_i" -lt 300 ]; do
+        if [ -r /sys/class/net/wlan0/address ]; then
+            cand_bssid=$(tr -d '\r\n ' < /sys/class/net/wlan0/address 2>/dev/null || true)
+            if [ -n "$cand_bssid" ] && validate_bt_mac "$cand_bssid"; then
+                cp_bssid="$cand_bssid"
+                break
+            fi
+        fi
+        usleep 10000
+        b_i=$((b_i + 1))
+    done
+
+    cp_bt_mac=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0/address 2>/dev/null || true)
+    validate_bt_mac "$cp_bt_mac" || cp_bt_mac=""
+
+    # Default fast path (GL_WIFI_AUTO_CHANNEL=0) publishes /run/greenlight/wifi-channel at T=0
+    # (0 ms wait!). When opt-in auto-channel scan is enabled, wait <= 2.5 s so GL_CHANNEL matches hostapd.
+    cp_channel="${GL_WIFI_CHANNEL:-6}"
+    if [ -f /run/greenlight/wifi-channel ] && [ ! -L /run/greenlight/wifi-channel ] && [ -r /run/greenlight/wifi-channel ]; then
+        cand_ch=$(head -n 1 /run/greenlight/wifi-channel 2>/dev/null | tr -d '\r\n ')
+        case "$cand_ch" in
+            1|6|11) cp_channel="$cand_ch" ;;
+        esac
+    elif [ "$GL_WIFI_AUTO_CHANNEL" = "1" ] && [ -d /sys/class/net/wlan0 ]; then
+        ch_i=0
+        while [ "$ch_i" -lt 250 ]; do
+            if [ -f /run/greenlight/wifi-channel ] && [ ! -L /run/greenlight/wifi-channel ] && [ -r /run/greenlight/wifi-channel ]; then
+                cand_ch=$(head -n 1 /run/greenlight/wifi-channel 2>/dev/null | tr -d '\r\n ')
+                case "$cand_ch" in
+                    1|6|11)
+                        cp_channel="$cand_ch"
+                        break
+                        ;;
+                esac
+            fi
+            usleep 10000
+            ch_i=$((ch_i + 1))
+        done
+    fi
+
+    cp_psk=$(ensure_shared_wifi_psk || true)
+    (
+        export GL_HOMEKIT=/var/lib/greenlight/carplay/homekit.bin
+        export GL_BT_CACHE=/var/lib/greenlight/carplay/bt-last.txt
+        [ -n "$cp_bssid" ] && export GL_BSSID="$cp_bssid"
+        export GL_CHANNEL="$cp_channel"
+        export GL_PRIMARY_INPUT=knob
+        export GL_IFACE=wlan0
+        export GL_SSID="Greenlight-CarPlay"
+        export GL_PASS="$cp_psk"
+        if [ -x /usr/bin/mzd-vpu ] && [ ! -L /usr/bin/mzd-vpu ]; then
+            export GL_DECODER=/usr/bin/mzd-vpu
+        else
+            export GL_DECODER=/usr/bin/greenlight-vpu
+        fi
+        if [ "$MZD_MODE" = "mzdd" ]; then
+            export MZD_VPU_STREAM_SOCK=/run/mzd/vpu-stream.sock
+            export MZD_VPU_VIDEO_SOCK=/run/mzd/video.sock
+        else
+            export MZD_VPU_STREAM_SOCK=/run/greenlight/vpu-stream.sock
+            export MZD_VPU_VIDEO_SOCK=/run/greenlight/video.sock
+        fi
+        export GL_OEM_ICON_DIR=/usr/share/greenlight/assets
+        export GL_OEM_RETURN_TAKE_SCREEN=0
+        export GL_CONTINUITY_SOCK=/run/greenlight/carplay-continuity.sock
+        if [ "$GL_VERBOSE" = "1" ] || { [ -f /run/greenlight/drive-diag-armed ] && [ ! -L /run/greenlight/drive-diag-armed ]; }; then
+            export GL_VERBOSE=1
+            export RUST_LOG=info
+        else
+            export GL_VERBOSE="$GL_VERBOSE"
+            export RUST_LOG=error
+        fi
+        if [ -n "$cp_bt_mac" ]; then
+            GL_BT_ALIAS="Mazda Greenlight" GL_BT_MAC="$cp_bt_mac" "$INIT_DIR/supervise.sh" greenlight-carplay-rx /tmp/carplay-rx.log 524288 -- /usr/bin/greenlight-carplay-rx &
+        else
+            GL_BT_ALIAS="Mazda Greenlight" "$INIT_DIR/supervise.sh" greenlight-carplay-rx /tmp/carplay-rx.log 524288 -- /usr/bin/greenlight-carplay-rx &
+        fi
+    )
+    boot_stage "carplay_rx_spawned"
+    return 0
+}
+
+boot_stage "init_start"
+parse_cmdline /proc/cmdline
+
+# Default fast boot (GL_WIFI_AUTO_CHANNEL=0): pin Ch 6 (or explicit GL_WIFI_CHANNEL) at T=0 so
+# launch_carplay_rx() never blocks on a 1.16 s Wi-Fi scan and iOS hits its cached Ch 6 fast join!
+if [ "$GL_WIFI_AUTO_CHANNEL" != "1" ]; then
+    WIFI_INIT_CH="${GL_WIFI_CHANNEL:-6}"
+    printf '%s\n' "$WIFI_INIT_CH" > /run/greenlight/wifi-channel.tmp 2>/dev/null \
+        && mv -f /run/greenlight/wifi-channel.tmp /run/greenlight/wifi-channel 2>/dev/null || true
+    printf 'WIFI_AUTO_CHANNEL: selected=%s mode=fixed_default elapsed_ms=0\n' "$WIFI_INIT_CH" \
+        > /run/greenlight/wifi-auto-channel.tmp 2>/dev/null \
+        && mv -f /run/greenlight/wifi-auto-channel.tmp /run/greenlight/wifi-auto-channel 2>/dev/null || true
+fi
+
+# Cold Direct-IBC GPIO safety net (#46): fix DI_ACC_SENSE (gpio106) direction=in BEFORE
+# mzdd/greenlightd reads it, and kick DO_WDI (gpio84) immediately while the HAL daemon starts up.
+# Background kicker yields cleanly once /run/mzd/healthy or /run/greenlight/healthy is published.
+init_cold_gpio_safety /sys/class/gpio 500
+run_early_wdi_kicker /sys/class/gpio /run/greenlight/healthy 1000000 0 500 /run/mzd/healthy &
+
+# Sync system clock from hardware RTC if present and valid (>= 2020-01-01)
+if [ -c /dev/rtc0 ] && command -v hwclock >/dev/null 2>&1; then
+    hwclock -s -u 2>/dev/null || hwclock -s 2>/dev/null || true
+    now_epoch=$(date +%s 2>/dev/null || echo 0)
+    case "$now_epoch" in
+        [0-9]*)
+            if [ "$now_epoch" -ge 1577836800 ]; then
+                echo "RTC_SYNC_OK: epoch=$now_epoch"
+            fi
+            ;;
+    esac
+fi
+
+# Initial POSIX TZ (cmdline -> UTC0; updated from boot1/vault/Live-USB if persisted, NEVER hardcoded CST6CDT)
+TZ=$(resolve_timezone "$GL_TZ_CMDLINE" "")
+export TZ
+printf '%s\n' "$TZ" > /run/greenlight/timezone 2>/dev/null || true
+
+# Fail-closed GNSS guard (#11 / #26 AC #5): bench Madison GPS strictly opt-in!
+if [ "$GL_BENCH_GPS" = "1" ]; then
+    export GREENLIGHT_BENCH_GPS=1
+    export GL_GPS_MOCK=1
+else
+    unset GREENLIGHT_BENCH_GPS
+    export GL_GPS_MOCK=0
+fi
+
+echo "=== GREENLIGHT OS OFFLINE INIT (Linux $(uname -r), bench=${GL_BENCH}, telnet=${GL_TELNET}, verbose=${GL_VERBOSE}, tz=${TZ}) ==="
+
+# 0b. Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore (#52 / #54):
+#     Strictly no-op on default SD-only builds (where usdhc3 is disabled and /dev/mmcblk0boot1
+#     does not exist). When present, restores GLC1/GLB1 vault + GLM1 Mesa 24.0.9 shader cache
+#     in ~5-15 ms BEFORE greenlightd starts so Frame 1 gets warm shaders and zero SD wait!
+GL_VAULT_PRESTAGED=0
+if [ -b /dev/mmcblk0boot1 ] && restore_boot1_persistence /dev/mmcblk0boot1 /var/cache/mesa-shader-cache /run/greenlight/wifi-psk /run/greenlight/timezone; then
+    boot_stage "boot1_restored"
+    echo "GL_BOOT1_RESTORED_OK: dev=/dev/mmcblk0boot1"
+    if [ -z "$GL_TZ_CMDLINE" ] && [ -f /run/greenlight/timezone ] && [ ! -L /run/greenlight/timezone ] && [ -r /run/greenlight/timezone ]; then
+        boot1_tz=$(head -n 1 /run/greenlight/timezone 2>/dev/null | tr -d '\r\n ')
+        if validate_posix_tz "$boot1_tz" && [ "$boot1_tz" != "$TZ" ]; then
+            TZ="$boot1_tz"
+            export TZ
+            printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+            echo "TZ_UPDATED_FROM_BOOT1: tz=$TZ"
+        fi
+    fi
+    if [ -s /run/greenlight/wifi-psk ] && [ -s /var/lib/greenlight/carplay/homekit.bin ] \
+        && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
+        GL_VAULT_PRESTAGED=1
+        : > /run/greenlight/persist-ready 2>/dev/null || true
+    fi
+fi
+
+# 1. Start REAL DRM/KMS + Renesas VIP HAL IMMEDIATELY at T=0 (<20 ms, zero storage delay!)
+#    Dual-mode mzd-kit support:
+#      - When /bin/mzdd is present: launch `mzdd --cmu` (Layer-1 HAL + crash-proof Reverse failover)
+#        and any staged guest entrypoint (/etc/mzd/guest-start.sh, /bin/mzd-guest, or /bin/greenlightd).
+#      - Legacy monolithic mode: launch /bin/greenlightd --cmu identically (0 ms overhead).
+#    Armed with real-car crash-loop auto-rescue lifeline (#52): 3 exits in 30 s -> kexec-stock
+#    into factory Mazda Connect whenever /lib/stock/ffx00-stock.bin is present (0-ns no-op on SD-only).
+MZD_DRM_NODE=$(discover_imx_drm_node /sys/class/drm /dev/dri 2>/dev/null || true)
+if [ -n "$MZD_DRM_NODE" ]; then
+    export MZD_DRM_DEVICE="$MZD_DRM_NODE"
+fi
+if [ "$MZD_MODE" = "mzdd" ]; then
+    "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 --crash-rescue-stock /lib/stock/ffx00-stock.bin -- /bin/mzdd --cmu &
+    boot_stage "mzdd_spawned"
+    if [ -x /etc/mzd/guest-start.sh ] && [ ! -L /etc/mzd/guest-start.sh ]; then
+        "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 524288 -- /etc/mzd/guest-start.sh &
+        boot_stage "mzd_guest_spawned"
+    elif [ -x /bin/mzd-guest ] && [ ! -L /bin/mzd-guest ]; then
+        "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 524288 -- /bin/mzd-guest &
+        boot_stage "mzd_guest_spawned"
+    elif [ -x /bin/greenlightd ] && [ ! -L /bin/greenlightd ]; then
+        "$INIT_DIR/supervise.sh" greenlightd /tmp/greenlightd.log 524288 -- /bin/greenlightd --cmu &
+        boot_stage "greenlightd_spawned"
+    fi
+else
+    "$INIT_DIR/supervise.sh" greenlightd /tmp/greenlightd.log 524288 --crash-rescue-stock /lib/stock/ffx00-stock.bin -- /bin/greenlightd --cmu &
+    boot_stage "greenlightd_spawned"
+fi
+
+# 2. Unpack & scrub pre-staged Stage-1 RAM vault (0x37ff2000) if handed off by greenlight-boot (#41)
+if [ "$GL_VAULT_PRESTAGED" -eq 0 ] && [ -x /bin/greenlight-boot ] && [ -c /dev/mem ]; then
+    vault_out=$(/bin/greenlight-boot vault-unpack --phys 0x37ff2000 --scrub 2>/tmp/vault-unpack.log || true)
+    case "$vault_out" in
+        *VAULT_UNPACKED*) GL_VAULT_PRESTAGED=1 ;;
+    esac
+    if [ -f /run/greenlight/vault-unpacked ] && [ ! -L /run/greenlight/vault-unpacked ]; then
+        GL_VAULT_PRESTAGED=1
+    fi
+    if [ "$GL_VAULT_PRESTAGED" -eq 1 ]; then
+        boot_stage "vault_unpacked"
+        echo "GL_VAULT_PRESTAGED_OK: phys=0x37ff2000"
+        # Apply unpacked vault timezone immediately at T=0 unless cmdline explicitly overrode TZ (#41 P2-2)
+        if [ -z "$GL_TZ_CMDLINE" ] && [ -f /run/greenlight/timezone ] && [ ! -L /run/greenlight/timezone ] && [ -r /run/greenlight/timezone ]; then
+            vault_tz=$(head -n 1 /run/greenlight/timezone 2>/dev/null | tr -d '\r\n ')
+            if validate_posix_tz "$vault_tz" && [ "$vault_tz" != "$TZ" ]; then
+                TZ="$vault_tz"
+                export TZ
+                printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+                echo "TZ_UPDATED_FROM_VAULT: tz=$TZ"
+            fi
+        fi
+    fi
+fi
+
+# 3. Early kernel tuning, IRQ affinity, VPU daemon, Recorder, BT HCI attach, D-Bus & ALSA at T=0!
+#    All binaries are RAM-resident in initramfs — ZERO /dev/sda2 wait!
+write_sysctl /proc/sys/kernel/printk "2 4 1 3"
+write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1
+apply_irq_affinity &
+
+launch_vpu_and_recorder
+launch_dbus
+launch_alsa_and_camera &
+
+# 4. Parallel Wireless AP + BlueZ + CarPlay Bring-Up (ZERO /dev/sda2 wait!)
+#    Default fast path starts hostapd IMMEDIATELY on Ch 6 (single WL1285Q firmware boot, zero
+#    1.16 s blocking scan, preserves iOS cached Ch 6 fast association). Opt-in quiet-channel scan
+#    remains available via `greenlight.wifi_auto_channel=1` / `GL_WIFI_AUTO_CHANNEL=1`.
+# 4a. Wi-Fi AP bring-up (Ch 6 default, or opt-in Ch 1 / 6 / 11 quiet-channel scan) + udhcpd
+(
+    i=0
+    while [ "$i" -lt 500 ]; do
+        [ -d /sys/class/net/wlan0 ] && break
+        usleep 10000
+        i=$((i + 1))
+    done
+    if [ -d /sys/class/net/wlan0 ]; then
+        # Warm Fast-Connect (#3 / #26 AC #4): disable IPv6 DAD strictly on isolated local CarPlay AP
+        # wlan0 BEFORE bringing the link UP so fe80:: is non-tentative in <1 ms (saves 1.0-1.5 s!).
+        configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
+
+        WIFI_CH="6"
+        case "${GL_WIFI_CHANNEL:-6}" in
+            1|6|11) WIFI_CH="$GL_WIFI_CHANNEL" ;;
+        esac
+        WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=${WIFI_CH} mode=fixed_default elapsed_ms=0"
+        if [ "$GL_WIFI_AUTO_CHANNEL" = "1" ]; then
+            # Opt-in 2.4 GHz pre-hostapd quiet-channel scan (runs before persist-ready wait).
+            scan_t0=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0)
+            if [ -x /usr/bin/iw ]; then
+                /usr/bin/iw dev wlan0 set type managed 2>/dev/null || true
+                configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
+                ip link set wlan0 up 2>/dev/null || true
+                scan_out=/tmp/wifi-scan.tmp
+                rm -f "$scan_out" 2>/dev/null || true
+                scan_rc=1
+                if command -v timeout >/dev/null 2>&1; then
+                    timeout 3 /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                else
+                    /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                fi
+                if [ "$scan_rc" -ne 0 ]; then
+                    usleep 100000 2>/dev/null || true
+                    if command -v timeout >/dev/null 2>&1; then
+                        timeout 3 /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                    else
+                        /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                    fi
+                fi
+                ip link set wlan0 down 2>/dev/null || true
+                scan_t1=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo "$scan_t0")
+                scan_ms=$((scan_t1 - scan_t0))
+                [ "$scan_ms" -lt 0 ] && scan_ms=0
+                if [ "$scan_rc" -eq 0 ]; then
+                    sel_summary=$(select_quiet_wifi_channel "$scan_out")
+                    cand_ch=$(printf '%s\n' "$sel_summary" | awk '{ for (k = 1; k <= NF; k++) if ($k ~ /^selected=/) { sub(/^selected=/, "", $k); print $k; exit } }')
+                    case "$cand_ch" in
+                        1|6|11) WIFI_CH="$cand_ch" ;;
+                        *) WIFI_CH="6" ;;
+                    esac
+                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: ${sel_summary} elapsed_ms=${scan_ms}"
+                else
+                    WIFI_CH="6"
+                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=6 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=${scan_ms} fallback=scan_rc_${scan_rc}"
+                fi
+                rm -f "$scan_out" 2>/dev/null || true
+            else
+                WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=6 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=0 fallback=no_iw"
+            fi
+            printf '%s\n' "$WIFI_CH" > /run/greenlight/wifi-channel.tmp 2>/dev/null \
+                && mv -f /run/greenlight/wifi-channel.tmp /run/greenlight/wifi-channel 2>/dev/null || true
+            printf '%s\n' "$WIFI_AUTO_LINE" > /run/greenlight/wifi-auto-channel.tmp 2>/dev/null \
+                && mv -f /run/greenlight/wifi-auto-channel.tmp /run/greenlight/wifi-auto-channel 2>/dev/null || true
+        fi
+        echo "$WIFI_AUTO_LINE"
+
+        # Switch to AP interface type, re-assert IPv6 nodad & assign IPv4 while DOWN before hostapd
+        [ -x /usr/bin/iw ] && /usr/bin/iw dev wlan0 set type __ap 2>/dev/null || true
+        configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
+        ip addr replace 192.168.100.1/24 dev wlan0 2>/dev/null || ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
+
+        # Wait for persistent Wi-Fi PSK, BlueZ MAC & DHCP static_lease cache before starting hostapd.
+        if [ "$GL_VAULT_PRESTAGED" -eq 0 ]; then
+            # Bounded 8.0 s wait (> 5.0 s USB discovery window) so boots never race persist-ready.
+            i=0
+            while [ "$i" -lt 800 ]; do
+                [ -f /run/greenlight/persist-ready ] && break
+                usleep 10000
+                i=$((i + 1))
+            done
+        fi
+
+        if [ -x /usr/sbin/hostapd ]; then
+            WIFI_SSID="Greenlight-CarPlay"
+            WIFI_PSK=$(ensure_shared_wifi_psk || true)
+
+            # Prepare runtime udhcpd.conf with persisted static_lease entries BEFORE hostapd starts
+            # so udhcpd listens on wlan0:67 immediately (iOS INIT-REBOOT -> <5 ms DHCP ACK!).
+            UDHCPD_CONF="/etc/udhcpd.conf"
+            if generate_udhcpd_conf /tmp/udhcpd.conf /var/lib/greenlight/carplay/dhcp-leases.txt /etc/udhcpd.conf; then
+                UDHCPD_CONF="/tmp/udhcpd.conf"
+            fi
+
+            WMAC=$(cat /sys/class/net/wlan0/address 2>/dev/null | tr -d ":" | tr "A-F" "a-f")
+            OUI=$(printf '%s' "$WMAC" | cut -c1-6)
+            EXP_BMAC=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0/address 2>/dev/null || true)
+            if [ -n "$EXP_BMAC" ] && validate_bt_mac "$EXP_BMAC"; then
+                BMAC=$(printf '%s' "$EXP_BMAC" | tr -d ":" | tr "A-F" "a-f")
+            else
+                LAST_HEX=$(printf '%s' "$WMAC" | cut -c11-12)
+                BT_LAST=$(printf "%02x" $(( (0x$LAST_HEX - 1) & 0xff )) 2>/dev/null || echo "$LAST_HEX")
+                BMAC="$(printf '%s' "$WMAC" | cut -c1-10)$BT_LAST"
+            fi
+            CARPLAY_IE="dd4400a0400000020022010b477265656e6c6967687400020b477265656e6c6967687400030b477265656e6c69676874000403${OUI}0606${BMAC}0706${WMAC}"
+            if validate_wifi_psk "$WIFI_PSK"; then
+                rm -f /tmp/hostapd.conf 2>/dev/null || true
+                (
+                    umask 077
+                    cat > /tmp/hostapd.conf << HEOF
+interface=wlan0
+driver=nl80211
+ssid=${WIFI_SSID}
+country_code=US
+ieee80211d=1
+auth_algs=3
+ignore_broadcast_ssid=0
+hw_mode=g
+channel=${WIFI_CH}
+wpa=2
+wpa_passphrase=${WIFI_PSK}
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_pairwise=CCMP
+wpa_group_rekey=86400
+max_num_sta=7
+dtim_period=1
+beacon_int=40
+uapsd_advertisement_enabled=0
+rts_threshold=2347
+fragm_threshold=2346
+supported_rates=60 90 120 180 240 360 480 540
+basic_rates=60 120 240
+tx_queue_data3_aifs=7
+tx_queue_data3_cwmin=15
+tx_queue_data3_cwmax=1023
+tx_queue_data3_burst=0
+tx_queue_data2_aifs=3
+tx_queue_data2_cwmin=15
+tx_queue_data2_cwmax=63
+tx_queue_data2_burst=0
+tx_queue_data1_aifs=1
+tx_queue_data1_cwmin=7
+tx_queue_data1_cwmax=15
+tx_queue_data1_burst=3.0
+tx_queue_data0_aifs=1
+tx_queue_data0_cwmin=3
+tx_queue_data0_cwmax=7
+tx_queue_data0_burst=1.5
+wmm_enabled=1
+wmm_ac_bk_cwmin=4
+wmm_ac_bk_cwmax=10
+wmm_ac_bk_aifs=7
+wmm_ac_bk_txop_limit=0
+wmm_ac_be_cwmin=4
+wmm_ac_be_cwmax=10
+wmm_ac_be_aifs=3
+wmm_ac_be_txop_limit=0
+wmm_ac_vi_cwmin=3
+wmm_ac_vi_cwmax=4
+wmm_ac_vi_aifs=2
+wmm_ac_vi_txop_limit=94
+wmm_ac_vo_cwmin=2
+wmm_ac_vo_cwmax=3
+wmm_ac_vo_aifs=2
+wmm_ac_vo_txop_limit=47
+ieee80211n=1
+ht_capab=[SHORT-GI-20][RX-STBC1]
+vendor_elements=${CARPLAY_IE}
+assocresp_elements=${CARPLAY_IE}
+ctrl_interface=/var/run/hostapd
+HEOF
+                )
+                printf '%s\n' "$WIFI_SSID" > /tmp/greenlight-ssid
+                for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
+                    [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
+                done
+                # Re-assert wlan0 IPv6 nodad strictly before hostapd raises wlan0 IFF_UP!
+                configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
+                if [ "$GL_VERBOSE" = "1" ]; then
+                    /usr/sbin/hostapd -B -t /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+                else
+                    /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+                fi
+            fi
+            ip addr replace 192.168.100.1/24 dev wlan0 2>/dev/null || ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
+            UDHCPD_ARP_OPT=$(udhcpd_fast_args /bin/udhcpd 2>/dev/null || true)
+            if [ -n "$UDHCPD_ARP_OPT" ]; then
+                # shellcheck disable=SC2086
+                /bin/udhcpd $UDHCPD_ARP_OPT "$UDHCPD_CONF" >/tmp/udhcpd.log 2>&1 || true
+            else
+                /bin/udhcpd "$UDHCPD_CONF" >/tmp/udhcpd.log 2>&1 || true
+            fi
+            [ -x /usr/bin/iw ] && /usr/bin/iw dev wlan0 set power_save off 2>/dev/null || true
+            for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
+                [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
+            done
+            write_sysctl /proc/sys/net/ipv4/tcp_ecn 0
+            write_sysctl /proc/sys/net/ipv4/tcp_slow_start_after_idle 0
+            write_sysctl /proc/sys/net/ipv4/tcp_autocorking 0
+            write_sysctl /proc/sys/net/ipv4/tcp_thin_linear_timeouts 1
+            write_sysctl /proc/sys/net/ipv4/tcp_no_metrics_save 1
+            # Open Connect TCP buffer bounds over 2.4 GHz half-duplex wl1285q (prevent 4 MiB wireless
+            # bufferbloat while keeping net.core.{r,w}mem_max=4 MiB for local Unix VPU/recorder IPC).
+            write_sysctl /proc/sys/net/ipv4/tcp_rmem "4096 262144 1048576"
+            write_sysctl /proc/sys/net/ipv4/tcp_wmem "4096 65536 770048"
+            write_sysctl /proc/sys/net/core/rmem_max 4194304
+            write_sysctl /proc/sys/net/core/wmem_max 4194304
+            boot_stage "wifi_ap_ready"
+            apply_irq_affinity
+        fi
+    fi
+) &
+
+# 4b. Deterministic cold-boot WL1285Q BD_ADDR + BlueZ daemon + immediate CarPlay launch (ZERO PID_CAM / VPU wait!)
+(
+    if [ "$GL_VAULT_PRESTAGED" -eq 0 ]; then
+        i=0
+        while [ "$i" -lt 800 ]; do
+            [ -f /run/greenlight/persist-ready ] && break
+            usleep 10000
+            i=$((i + 1))
+        done
+    fi
+
+    launch_dbus
+
+    # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / #47 / #50):
+    # Native greenlight-boot bt-addr handles absent hci0, HCI_UNCONFIGURED serdev,
+    # and HCI_AUTO_OFF so WL1285Q adopts Mazda's paired BD_ADDR BEFORE bluetoothd starts.
+    sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
+
+    if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
+        if [ ! -S /run/dbus/system_bus_socket ] && [ -x /usr/bin/dbus-daemon ]; then
+            i=0
+            while [ "$i" -lt 300 ]; do
+                [ -S /run/dbus/system_bus_socket ] && break
+                usleep 10000
+                i=$((i + 1))
+            done
+        fi
+        /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
+        boot_stage "bt_ready"
+    fi
+
+    # Launch greenlight-carplay-rx immediately if RAM-resident (single-owner hci0!)
+    if [ -x /usr/bin/greenlight-carplay-rx ]; then
+        launch_carplay_rx
+    fi
+) &
+
+# 5. Background Live-USB Storage, Persistent Data, Settle, Auto-Diag & Opt-In Bench
+(
+    # 5a-0. mzd-boot Fast USB Live-CD Dev Boot override (#65): on internal Direct-IBC
+    #       boots (greenlight.direct_ibc=1, without mzd_boot.live_usb=1), scan removable
+    #       FAT32 USB sticks in parallel so a plain Drive #10 Live-CD stick kexecs directly
+    #       in ~3.5-4s with 0 ms overhead when no USB stick is plugged in.
+    if [ -x /bin/mzd-boot ] && [ ! -L /bin/mzd-boot ]; then
+        mzd_cmdline=$(cat /proc/cmdline 2>/dev/null || true)
+        case " $mzd_cmdline " in
+            *" greenlight.direct_ibc=1 "*)
+                case " $mzd_cmdline " in
+                    *" mzd_boot.live_usb=1 "*) ;;
+                    *)
+                        if [ ! -L /tmp/mzd-boot-liveusb.log ] && [ ! -d /tmp/mzd-boot-liveusb.log ]; then
+                            /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
+                                --stock-toob /lib/stock/ffx00-stock.bin >/tmp/mzd-boot-liveusb.log 2>&1 &
+                        else
+                            /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
+                                --stock-toob /lib/stock/ffx00-stock.bin >/dev/null 2>&1 &
+                        fi
+                        ;;
+                esac
+                ;;
+        esac
+    fi
+
+    # 5a. Discover removable 1-partition FAT32 Live USB + external USB media (20 ms poll, max 5 s)
+    #     Incrementally check newly-enumerated FAT32 USB drives across all ports using a
+    #     dedicated /tmp/usb-escape mountpoint and seen-device cache (never colliding with
+    #     /mnt/usb or cutting short Live-USB discovery for normal USB music sticks).
+    boot_usb_ready=0
+    usb_escape_seen=/tmp/usb-escape.seen
+    cmuboot_probe_seen=/tmp/cmuboot-probe.seen
+    : > "$usb_escape_seen" 2>/dev/null || true
+    : > "$cmuboot_probe_seen" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 250 ]; do
+        discover_storage_partitions /dev "$cmuboot_probe_seen"
+        if [ -f /lib/stock/ffx00-stock.bin ] && [ ! -L /lib/stock/ffx00-stock.bin ]; then
+            scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/greenlight-boot "$usb_escape_seen" || true
+        fi
+        if [ -n "$GL_BOOT_DEV" ]; then
+            boot_usb_ready=1
+            break
+        fi
+        usleep 20000
+        i=$((i + 1))
+    done
+
+    if [ "$boot_usb_ready" -eq 1 ]; then
+        echo "USB_BOOT_DISCOVERED: boot=${GL_BOOT_DEV:-none} usb_media=${GL_USB_MEDIA_DEV:-none}"
+        # If Live USB enumerated early while /lib/stock/ffx00-stock.bin exists, continue
+        # non-blocking background USB escape-hatch scanning (~4s) for slower USB Port 2 drives!
+        if [ -f /lib/stock/ffx00-stock.bin ] && [ ! -L /lib/stock/ffx00-stock.bin ]; then
+            (
+                esc_i=0
+                while [ "$esc_i" -lt 40 ]; do
+                    scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/greenlight-boot "$usb_escape_seen" && exit 0
+                    usleep 100000
+                    esc_i=$((esc_i + 1))
+                done
+            ) &
+        fi
+    else
+        echo "USB_BOOT_DISCOVERED: none (elapsed 5s, usb_media=${GL_USB_MEDIA_DEV:-none})"
+    fi
+
+    # 5a-2. Fast vault restore + GREENLIGHT_DRIVE_DIAG marker probe: when Stage-1 RAM vault
+    #       (0x37ff2000) and Phase 2B boot1 were absent, mount Live USB strictly RO for <20 ms
+    #       and unpack greenlight-vault.bin via greenlight-boot so Wi-Fi AP + BlueZ + CarPlay
+    #       unblock immediately!
+    if [ "$GL_VAULT_PRESTAGED" -eq 0 ] && [ -n "$GL_BOOT_DEV" ] && [ -b "$GL_BOOT_DEV" ]; then
+        if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$GL_BOOT_DEV" /mnt/cmuboot 2>/dev/null; then
+            if [ -f /mnt/cmuboot/GREENLIGHT_DRIVE_DIAG ] && [ ! -L /mnt/cmuboot/GREENLIGHT_DRIVE_DIAG ]; then
+                : > /run/greenlight/drive-diag-armed 2>/dev/null || true
+            fi
+            if unpack_cmuboot_vault_file /mnt/cmuboot/greenlight-vault.bin /run/greenlight /var/lib/bluetooth /var/lib/greenlight/carplay; then
+                GL_VAULT_PRESTAGED=1
+                boot_stage "vault_unpacked_cmuboot"
+                echo "GL_VAULT_CMUBOOT_OK: dev=$GL_BOOT_DEV"
+                if [ -z "$GL_TZ_CMDLINE" ] && [ -f /run/greenlight/timezone ] && [ ! -L /run/greenlight/timezone ] && [ -r /run/greenlight/timezone ]; then
+                    vault_tz=$(head -n 1 /run/greenlight/timezone 2>/dev/null | tr -d '\r\n ')
+                    if validate_posix_tz "$vault_tz" && [ "$vault_tz" != "$TZ" ]; then
+                        TZ="$vault_tz"
+                        export TZ
+                        printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+                        echo "TZ_UPDATED_FROM_VAULT: tz=$TZ"
+                    fi
+                fi
+                # Unblock Step 4 wireless bring-up immediately ONLY when vault is complete
+                # (partial vaults fall through to Step 5b init_live_usb_persistence restore).
+                if [ -s /run/greenlight/wifi-psk ] && [ -s /var/lib/greenlight/carplay/homekit.bin ] \
+                    && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
+                    : > /run/greenlight/persist-ready 2>/dev/null || true
+                fi
+            fi
+            umount /mnt/cmuboot 2>/dev/null || umount -l /mnt/cmuboot 2>/dev/null || true
+        fi
+    fi
+
+    # 5b. On-demand 1-partition FAT32 Live-USB persistence bootstrap (strictly skipped on Phase 2B
+    #     fastboot-emmc-boot1 where /dev/mmcblk0boot1 owns persistence).
+    vault_complete=0
+    if [ "$GL_VAULT_PRESTAGED" -eq 1 ] && [ -s /var/lib/greenlight/carplay/homekit.bin ] \
+        && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
+        vault_complete=1
+    fi
+    if [ ! -b /dev/mmcblk0boot1 ] && [ -n "$GL_BOOT_DEV" ] && [ -b "$GL_BOOT_DEV" ]; then
+        if init_live_usb_persistence "$GL_BOOT_DEV" /run/greenlight /var/lib/bluetooth /var/lib/greenlight/carplay /mnt/liveusb /run/greenlight/usb-fat32.lock "$vault_complete"; then
+            if [ -z "$GL_TZ_CMDLINE" ] && [ -f /run/greenlight/timezone ] && [ ! -L /run/greenlight/timezone ] && [ -r /run/greenlight/timezone ]; then
+                lu_tz=$(head -n 1 /run/greenlight/timezone 2>/dev/null | tr -d '\r\n ')
+                if validate_posix_tz "$lu_tz" && [ "$lu_tz" != "$TZ" ]; then
+                    TZ="$lu_tz"
+                    export TZ
+                    printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+                    echo "TZ_UPDATED_FROM_LIVE_USB: tz=$TZ"
+                fi
+            fi
+        fi
+    fi
+    # Guarantee /run/greenlight/wifi-psk exists atomically BEFORE unblocking wireless bring-up (P0-C fix!)
+    ensure_shared_wifi_psk >/dev/null 2>&1 || true
+    # Always signal persist-ready so non-vault wireless bring-up unblocks immediately!
+    : > /run/greenlight/persist-ready 2>/dev/null || true
+
+    # 5d. Mount separate removable USB music stick RO at /mnt/usb (NEVER collides with CMUBOOT!)
+    if [ -n "$GL_USB_MEDIA_DEV" ] && [ -b "$GL_USB_MEDIA_DEV" ]; then
+        mount_ok=0
+        if [ -n "$GL_USB_MEDIA_FSTYPE" ]; then
+            mount -t "$GL_USB_MEDIA_FSTYPE" -o ro,noatime,nosuid,nodev,noexec "$GL_USB_MEDIA_DEV" /mnt/usb 2>/dev/null && mount_ok=1
+        else
+            mount -o ro,noatime,nosuid,nodev,noexec "$GL_USB_MEDIA_DEV" /mnt/usb 2>/dev/null && mount_ok=1
+        fi
+        if [ "$mount_ok" -eq 1 ]; then
+            echo "USB_MEDIA_MOUNTED_RO: dev=$GL_USB_MEDIA_DEV fstype=${GL_USB_MEDIA_FSTYPE:-auto}"
+        fi
+    fi
+
+    # 5e. Strictly opt-in Bench/Dev Mode (ONLY when kernel cmdline passes greenlight.bench=1 / greenlight.telnet=1!)
+    if [ "$GL_BENCH" = "1" ] || [ "$GL_TELNET" = "1" ]; then
+        for i in 1 2 3 4 5 6; do
+            [ -d /sys/class/net/eth0 ] && break
+            usleep 500000
+        done
+        if [ -d /sys/class/net/eth0 ] && [ -n "$GL_BENCH_IP" ]; then
+            ip addr add "$GL_BENCH_IP" dev eth0 2>/dev/null || true
+            ip link set eth0 up 2>/dev/null || true
+            if [ -n "$GL_BENCH_GW" ]; then
+                ip route add default via "$GL_BENCH_GW" 2>/dev/null || true
+            fi
+            echo "BENCH_ETH0_ONLINE: ip=$GL_BENCH_IP"
+        fi
+    fi
+
+    if [ "$GL_TELNET" = "1" ] && [ -x /bin/telnetd ]; then
+        # Fail-closed: bind telnetd strictly to bench eth0 IP ONLY (NEVER fall back to 0.0.0.0 / wlan0)
+        BENCH_IP_ONLY="${GL_BENCH_IP%%/*}"
+        if [ -d /sys/class/net/eth0 ] && [ -n "$BENCH_IP_ONLY" ] && validate_ipv4_cidr "$GL_BENCH_IP" \
+            && /bin/telnetd --help 2>&1 | grep -Fq -- "-b"; then
+            /bin/telnetd -b "$BENCH_IP_ONLY" -l /bin/sh -p 2323 2>/dev/null &
+            echo "BENCH_TELNETD_ONLINE: bind=${BENCH_IP_ONLY}:2323"
+        else
+            echo "BENCH_TELNETD_SKIPPED: refusing wildcard bind (eth0, valid bench_ip, or telnetd -b unavailable)"
+        fi
+    fi
+
+    # Legacy convenience symlinks for bench scripts if binaries exist
+    [ -x /usr/bin/greenlight-h264-shm ] && ln -sf /usr/bin/greenlight-h264-shm /tmp/greenlight-h264-shm 2>/dev/null || true
+    [ -x /usr/bin/greenlight-v4l2-cam ] && ln -sf /usr/bin/greenlight-v4l2-cam /tmp/greenlight-v4l2-cam 2>/dev/null || true
+    [ -x /usr/bin/glctl ] && ln -sf /usr/bin/glctl /tmp/glctl 2>/dev/null || true
+
+    # 5f. Automatic healthy-boot settle (runs async; waits for DRM+VIP+WDI healthy before brief CMUBOOT RW settle)
+    "$INIT_DIR/settle-boot.sh" "$GL_BOOT_DEV" >/tmp/boot-settle.log 2>&1 &
+
+    # 5f-2. Opt-in Single-USB Auto-Diag Collector (strictly armed ONLY when GL_BOOT_DEV has regular
+    #       0-byte GREENLIGHT_DRIVE_DIAG marker; zero writes on normal Phase 2B / production drives!)
+    if [ -n "$GL_BOOT_DEV" ] && [ -x "$INIT_DIR/drive-diag.sh" ]; then
+        "$INIT_DIR/drive-diag.sh" "$GL_BOOT_DEV" >/tmp/drive-diag.log 2>&1 &
+    fi
+
+    # 5g. Start secondary/fallback services not already started at T=0 (idempotent locks)
+    launch_vpu_and_recorder
+    launch_alsa_and_camera &
+    if [ -x /usr/bin/greenlight-carplay-rx ]; then
+        launch_carplay_rx
+    fi
+
+    # 5h. Re-apply dual-core IRQ affinity AFTER wl12xx/mmc1/coda/vdoa/cam IRQs are allocated
+    apply_irq_affinity
+) &
+
+# PID 1 must NEVER exit (exiting PID 1 causes a kernel panic if /dev/console returns EOF in-car).
+# Run the always-alive physical UART2 (/dev/console, ttymxc1) recovery shell in a background
+# subshell so Direct-IBC boots always retain local serial recovery & `greenlight-boot kexec-stock`
+# undo access while PID 1 periodically wakes and reaps exited one-shot boot subshells (ZOMBIES=0;
+# network eth0 & telnetd:2323 remain strictly fail-closed behind greenlight.bench/telnet=1).
+(
+    while true; do
+        if [ -c /dev/console ]; then
+            /bin/sh </dev/console >/dev/console 2>&1
+        else
+            sleep 60
+        fi
+        sleep 1
+    done
+) &
+
+while true; do
+    sleep 15
+done

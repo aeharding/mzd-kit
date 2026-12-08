@@ -1,0 +1,328 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] mmc: block/core: add opt-in mazda,boot1-only-rw hard-RO guard & kexec idle shutdown
+
+For opt-in Mazda Connect Gen-1 Phase 2B Fast-Boot builds where internal eMMC
+(usdhc3) is explicitly enabled with DT property `mazda,boot1-only-rw` on a
+`mazda,cmu-gen1` machine, enforce kernel-level un-bypassable read-only
+protection over factory stock eMMC partitions while exposing only
+`/dev/mmcblk0boot1` (dynamic size >= 512 KiB) writable:
+
+1. Lock `mmcblk0` user area (`p1`/`p2`), `mmcblk0boot0`, and any GP partition
+   hard-RO via `md->read_only = 1` + `set_disk_ro(md->disk, 1)`.
+2. Reject sysfs `force_ro` clear (`-EROFS`), block `BLKROSET` RW clear via
+   `mmc_bdops.set_read_only` (`-EROFS`), reject `open(..., O_RDWR)` (`-EROFS`),
+   and reject `ro_lock_until_next_power_on` writes (`-EPERM`, zero EXT_CSD[173]
+   BOOT_WP mutation).
+3. Skip `mmc_blk_alloc_rpmb_part()` so `/dev/mmcblk0rpmb` is never exposed.
+4. Reject `MMC_IOC_CMD` and `MMC_IOC_MULTI_CMD` ioctls on the guarded host
+   (`-EPERM`, zero raw EXT_CSD/OTP/write command bypass).
+5. Defense-in-depth: reject write/discard/secure-erase/write-zeroes requests
+   on any `md->read_only` partition in both `mmc_blk_mq_issue_rq()` and
+   `mmc_blk_rw_rq_prep()`.
+6. Restore `EXT_CSD[179]` `PARTITION_ACCESS = 0` (user area) in
+   `mmc_blk_shutdown()`, and during warm `kexec_in_progress` in
+   `drivers/mmc/core/mmc.c:mmc_shutdown()`, flush cache, deselect, and issue
+   `mmc_go_idle(host)` (CMD0) instead of CMD5 SLEEP / EXT_CSD[34] POWER_OFF_LONG
+   so always-powered eMMC without RST_n re-initializes cleanly in Stock 3.0.35.
+
+Zero effect on default SD-only builds (where `&usdhc3` remains disabled) or
+on any MMC host lacking `mazda,boot1-only-rw`.
+---
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -42,6 +42,7 @@
+ #include <linux/idr.h>
+ #include <linux/debugfs.h>
+ #include <linux/rpmb.h>
++#include <linux/of.h>
+ 
+ #include <linux/mmc/ioctl.h>
+ #include <linux/mmc/card.h>
+@@ -182,14 +183,39 @@
+ 
+ static inline int mmc_blk_part_switch(struct mmc_card *card,
+ 				      unsigned int part_type);
+-static void mmc_blk_rw_rq_prep(struct mmc_queue_req *mqrq,
+-			       struct mmc_card *card,
+-			       int recovery_mode,
+-			       struct mmc_queue *mq);
++static int mmc_blk_rw_rq_prep(struct mmc_queue_req *mqrq,
++			      struct mmc_card *card,
++			      int recovery_mode,
++			      struct mmc_queue *mq);
+ static void mmc_blk_hsq_req_done(struct mmc_request *mrq);
+ static int mmc_spi_err_check(struct mmc_card *card);
+ static int mmc_blk_busy_cb(void *cb_data, bool *busy);
+ 
++#define MAZDA_BOOT1_MIN_SECTORS	(512 * 1024 / 512)
++
++static bool mmc_blk_mazda_boot1_only_rw(struct mmc_card *card)
++{
++	struct device *host_dev;
++
++	if (!card || !card->host)
++		return false;
++	if (!of_machine_is_compatible("mazda,cmu-gen1"))
++		return false;
++	host_dev = mmc_dev(card->host);
++	if (!host_dev || !host_dev->of_node)
++		return false;
++	return of_property_read_bool(host_dev->of_node, "mazda,boot1-only-rw");
++}
++
++static bool mmc_blk_mazda_is_boot1_rw(struct mmc_card *card, int area_type,
++				      unsigned int part_type, sector_t size)
++{
++	return mmc_card_mmc(card) &&
++	       area_type == MMC_BLK_DATA_AREA_BOOT &&
++	       part_type == (EXT_CSD_PART_CONFIG_ACC_BOOT0 + 1) &&
++	       size >= MAZDA_BOOT1_MIN_SECTORS;
++}
++
+ static struct mmc_blk_data *mmc_blk_get(struct gendisk *disk)
+ {
+ 	struct mmc_blk_data *md;
+@@ -267,6 +293,10 @@
+ 
+ 	md = mmc_blk_get(dev_to_disk(dev));
+ 	mq = &md->queue;
++	if (mmc_blk_mazda_boot1_only_rw(md->queue.card)) {
++		mmc_blk_put(md);
++		return -EPERM;
++	}
+ 
+ 	/* Dispatch locking to the block layer */
+ 	req = blk_mq_alloc_request(mq->queue, REQ_OP_DRV_OUT, 0);
+@@ -324,6 +354,11 @@
+ 		goto out;
+ 	}
+ 
++	if (!set && md->read_only && mmc_blk_mazda_boot1_only_rw(md->queue.card)) {
++		ret = -EROFS;
++		goto out;
++	}
++
+ 	set_disk_ro(dev_to_disk(dev), set || md->read_only);
+ 	ret = count;
+ out:
+@@ -351,7 +386,8 @@
+ 	    md->queue.card->ext_csd.boot_ro_lockable) {
+ 		mode = 0444;
+ 		if (!(md->queue.card->ext_csd.boot_ro_lock &
+-				EXT_CSD_BOOT_WP_B_PWR_WP_DIS))
++				EXT_CSD_BOOT_WP_B_PWR_WP_DIS) &&
++		    !mmc_blk_mazda_boot1_only_rw(md->queue.card))
+ 			mode |= 0200;
+ 	}
+ 
+@@ -405,6 +441,19 @@
+ 	return 0;
+ }
+ 
++static int mmc_blk_set_read_only(struct block_device *bdev, bool ro)
++{
++	struct mmc_blk_data *md = mmc_blk_get(bdev->bd_disk);
++	int ret = 0;
++
++	if (!md)
++		return -ENXIO;
++	if (!ro && md->read_only && mmc_blk_mazda_boot1_only_rw(md->queue.card))
++		ret = -EROFS;
++	mmc_blk_put(md);
++	return ret;
++}
++
+ struct mmc_blk_ioc_data {
+ 	struct mmc_ioc_cmd ic;
+ 	unsigned char *buf;
+@@ -818,6 +867,10 @@
+ 		md = mmc_blk_get(bdev->bd_disk);
+ 		if (!md)
+ 			return -EINVAL;
++		if (mmc_blk_mazda_boot1_only_rw(md->queue.card)) {
++			mmc_blk_put(md);
++			return -EPERM;
++		}
+ 		ret = mmc_blk_ioctl_cmd(md,
+ 					(struct mmc_ioc_cmd __user *)arg,
+ 					NULL);
+@@ -830,6 +883,10 @@
+ 		md = mmc_blk_get(bdev->bd_disk);
+ 		if (!md)
+ 			return -EINVAL;
++		if (mmc_blk_mazda_boot1_only_rw(md->queue.card)) {
++			mmc_blk_put(md);
++			return -EPERM;
++		}
+ 		ret = mmc_blk_ioctl_multi_cmd(md,
+ 					(struct mmc_ioc_multi_cmd __user *)arg,
+ 					NULL);
+@@ -872,6 +929,7 @@
+ 	.open			= mmc_blk_open,
+ 	.release		= mmc_blk_release,
+ 	.getgeo			= mmc_blk_getgeo,
++	.set_read_only		= mmc_blk_set_read_only,
+ 	.owner			= THIS_MODULE,
+ 	.ioctl			= mmc_blk_ioctl,
+ #ifdef CONFIG_COMPAT
+@@ -1653,7 +1711,9 @@
+ 	struct mmc_host *host = mq->card->host;
+ 	int err;
+ 
+-	mmc_blk_rw_rq_prep(mqrq, mq->card, 0, mq);
++	err = mmc_blk_rw_rq_prep(mqrq, mq->card, 0, mq);
++	if (err)
++		return err;
+ 	mqrq->brq.mrq.done = mmc_blk_hsq_req_done;
+ 	mmc_pre_req(host, &mqrq->brq.mrq);
+ 
+@@ -1677,10 +1737,10 @@
+ 	return mmc_blk_cqe_start_req(mq->card->host, &mqrq->brq.mrq);
+ }
+ 
+-static void mmc_blk_rw_rq_prep(struct mmc_queue_req *mqrq,
+-			       struct mmc_card *card,
+-			       int recovery_mode,
+-			       struct mmc_queue *mq)
++static int mmc_blk_rw_rq_prep(struct mmc_queue_req *mqrq,
++			      struct mmc_card *card,
++			      int recovery_mode,
++			      struct mmc_queue *mq)
+ {
+ 	u32 readcmd, writecmd;
+ 	struct mmc_blk_request *brq = &mqrq->brq;
+@@ -1688,6 +1748,11 @@
+ 	struct mmc_blk_data *md = mq->blkdata;
+ 	bool do_rel_wr, do_data_tag;
+ 
++	if (unlikely(md->read_only && rq_data_dir(req) == WRITE)) {
++		WARN_ON_ONCE(1);
++		return -EROFS;
++	}
++
+ 	mmc_blk_data_prep(mq, mqrq, recovery_mode, &do_rel_wr, &do_data_tag);
+ 
+ 	brq->mrq.cmd = &brq->cmd;
+@@ -1745,6 +1810,7 @@
+ 		brq->cmd.ext_addr = blk_rq_pos(req) >> 32;
+ 		brq->cmd.has_ext_addr = true;
+ 	}
++	return 0;
+ }
+ 
+ #define MMC_MAX_RETRIES		5
+@@ -2309,7 +2375,9 @@
+ 	struct request *prev_req = NULL;
+ 	int err = 0;
+ 
+-	mmc_blk_rw_rq_prep(mqrq, mq->card, 0, mq);
++	err = mmc_blk_rw_rq_prep(mqrq, mq->card, 0, mq);
++	if (err)
++		return err;
+ 
+ 	mqrq->brq.mrq.done = mmc_blk_mq_req_done;
+ 
+@@ -2355,6 +2423,17 @@
+ 	struct mmc_host *host = card->host;
+ 	int ret;
+ 
++	if (unlikely(md->read_only &&
++		     (op_is_write(req_op(req)) ||
++		      req_op(req) == REQ_OP_DISCARD ||
++		      req_op(req) == REQ_OP_SECURE_ERASE ||
++		      req_op(req) == REQ_OP_WRITE_ZEROES))) {
++		pr_warn_ratelimited("%s: refusing write/erase op %u on read-only eMMC partition\n",
++				    md->disk->disk_name, req_op(req));
++		blk_mq_end_request(req, BLK_STS_IOERR);
++		return MMC_REQ_FINISHED;
++	}
++
+ 	ret = mmc_blk_part_switch(card, md->part_type);
+ 	if (ret)
+ 		return MMC_REQ_FAILED_TO_START;
+@@ -2518,6 +2597,15 @@
+ 	 */
+ 	md->read_only = mmc_blk_readonly(card);
+ 
++	if (mmc_blk_mazda_boot1_only_rw(card)) {
++		if (mmc_blk_mazda_is_boot1_rw(card, area_type, part_type, size)) {
++			default_ro = false;
++		} else {
++			md->read_only = 1;
++			default_ro = true;
++		}
++	}
++
+ 	if (mmc_host_can_cmd23(card->host) && mmc_card_can_cmd23(card))
+ 		md->flags |= MMC_BLK_CMD23;
+ 
+@@ -2950,6 +3038,11 @@
+ 
+ 	for (idx = 0; idx < card->nr_parts; idx++) {
+ 		if (card->part[idx].area_type & MMC_BLK_DATA_AREA_RPMB) {
++			if (mmc_blk_mazda_boot1_only_rw(card)) {
++				dev_info(mmc_dev(card->host),
++					 "mazda,boot1-only-rw: skipping RPMB partition\n");
++				continue;
++			}
+ 			/*
+ 			 * RPMB partitions does not provide block access, they
+ 			 * are only accessed using ioctl():s. Thus create
+@@ -3292,7 +3385,17 @@
+ 
+ static void mmc_blk_shutdown(struct mmc_card *card)
+ {
++	struct mmc_blk_data *md = dev_get_drvdata(&card->dev);
++
+ 	_mmc_blk_suspend(card);
++	if (md && mmc_blk_mazda_boot1_only_rw(card) &&
++	    md->part_curr != md->part_type) {
++		pm_runtime_get_sync(&card->dev);
++		mmc_claim_host(card->host);
++		mmc_blk_part_switch(card, md->part_type);
++		mmc_release_host(card->host);
++		pm_runtime_put_sync(&card->dev);
++	}
+ }
+ 
+ static int mmc_blk_suspend(struct device *dev)
+--- a/drivers/mmc/core/mmc.c
++++ b/drivers/mmc/core/mmc.c
+@@ -15,6 +15,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/random.h>
+ #include <linux/sysfs.h>
++#include <linux/kexec.h>
+ 
+ #include <linux/mmc/host.h>
+ #include <linux/mmc/card.h>
+@@ -2241,6 +2242,29 @@
+ 		return 0;
+ 
+ 	/*
++	 * On Mazda Connect Gen-1 warm kexec-stock, internal eMMC VCC stays
++	 * powered with no RST_n GPIO. Avoid CMD5 SLEEP / POWER_OFF_LONG (which
++	 * can make eMMC ignore CMD0 on warm re-init in Stock 3.0.35); instead
++	 * flush cache, deselect, and issue CMD0 GO_IDLE_STATE into clean idle
++	 * (1-bit SDR, PARTITION_ACCESS=0).
++	 */
++	if (kexec_in_progress &&
++	    of_machine_is_compatible("mazda,cmu-gen1") &&
++	    mmc_dev(host) && mmc_dev(host)->of_node &&
++	    of_property_read_bool(mmc_dev(host)->of_node, "mazda,boot1-only-rw")) {
++		if (mmc_card_suspended(host->card))
++			err = _mmc_resume(host);
++		mmc_claim_host(host);
++		if (!err)
++			_mmc_flush_cache(host);
++		mmc_deselect_cards(host);
++		mmc_go_idle(host);
++		mmc_card_set_suspended(host->card);
++		mmc_release_host(host);
++		return 0;
++	}
++
++	/*
+ 	 * If the card remains suspended at this point and it was done by using
+ 	 * the sleep-cmd (CMD5), we may need to re-initialize it first, to allow
+ 	 * us to send the preferred poweroff-notification cmd at shutdown.

@@ -1,0 +1,21 @@
+[package]
+name = "mzd-persist"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+rust-version = "1.88"
+description = "Crash-safe removable SD/USB, Boot1 A/B & guest state persistence daemon for mzd-kit (zero SPI-NOR writes)"
+
+[lib]
+name = "mzd_persist"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mzd-persist"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

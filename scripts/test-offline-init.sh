@@ -1,0 +1,2498 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Greenlight OS — Offline Live-USB / mzd-boot Init, Settle, Supervisor & Fast-Connect Test Suite (#26)
+#
+# Runs 100% unprivileged on macOS and Linux (zero root, zero loop devices, zero bench hardware).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+INIT_DIR="${REPO_DIR}/bsp/mazda-gen1/init"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass() { printf '  [PASS] %s\n' "$1"; PASS_COUNT=$((PASS_COUNT + 1)); }
+fail() { printf '  [FAIL] %s\n' "$1" >&2; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+
+assert_eq() {
+    local actual="$1" expected="$2" label="$3"
+    if [ "$actual" = "$expected" ]; then
+        pass "$label"
+    else
+        fail "$label (expected='$expected', actual='$actual')"
+    fi
+}
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/gl-offline-test.XXXXXX")"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+echo "=== Greenlight OS Offline Runtime Verification (#26) ==="
+
+# ---------------------------------------------------------------------------
+# 1. Syntax & Static Production-Security Audit
+# ---------------------------------------------------------------------------
+echo "[1/18] POSIX sh / bash syntax & static security audit"
+for f in "${INIT_DIR}/init" "${INIT_DIR}/lib-runtime.sh" "${INIT_DIR}/supervise.sh" \
+         "${INIT_DIR}/settle-boot.sh" "${INIT_DIR}/drive-diag.sh"; do
+    if sh -n "$f"; then
+        pass "sh -n $(basename "$f")"
+    else
+        fail "sh -n $(basename "$f")"
+    fi
+done
+
+if bash -n "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && bash -n "${REPO_DIR}/bsp/scripts/build-slim-radio-userspace.sh"; then
+    pass "bash -n build-base-image.sh & build-slim-radio-userspace.sh"
+else
+    fail "bash -n build-base-image.sh or build-slim-radio-userspace.sh"
+fi
+
+if grep -Eq 'greenlight\.(bench|telnet|bench_gps)=1' "${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts"; then
+    fail "tracked DTS must NOT enable bench/telnet/bench_gps flags"
+else
+    pass "tracked DTS contains zero bench/telnet/bench_gps bootargs"
+fi
+
+if grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'CST6CDT'; then
+    fail "/init must NOT hardcode CST6CDT"
+else
+    pass "/init does not hardcode Madison CST6CDT timezone"
+fi
+
+# P0-3 static guard: /init must NEVER invoke telnetd without -b (no 0.0.0.0/wlan0 wildcard bind)
+if grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -E '/bin/telnetd[[:space:]]+-' | grep -Fv -- '--help' | grep -Fv -- ' -b ' >/dev/null; then
+    fail "/init invokes telnetd without explicit -b bind flag"
+else
+    pass "P0-3: /init never invokes telnetd without explicit -b eth0 bind"
+fi
+
+# P2-4 static guard: build-cmu-image.sh production DTB gate blocks greenlight.bench_overlay=1
+if grep -Fq 'greenlight.bench_overlay=1' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
+    pass "P2-4: production DTB security gate forbids greenlight.bench_overlay=1"
+else
+    fail "P2-4: production DTB security gate missing greenlight.bench_overlay=1"
+fi
+
+# Real-silicon HIL polish guards: no obsolete Linux 6.x tcp_thin_dupack & bench-e2e.sh VPU/UI_FPS checks
+if grep -Fq 'tcp_thin_dupack' "${INIT_DIR}/init"; then
+    fail "/init must not write obsolete Linux 6.x-removed tcp_thin_dupack sysctl"
+else
+    pass "/init omits obsolete tcp_thin_dupack sysctl and guards sysctl writes"
+fi
+
+# Milestone #2 Phase 1 (#41) + Drive #7 quiet-channel scan & CarPlay contract static guards
+# Avoid `grep -Fq` after pipe under `set -o pipefail` (GNU grep SIGPIPE when match appears early in init).
+INIT_NONCOMMENT=$(grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" || true)
+if printf '%s\n' "$INIT_NONCOMMENT" | grep -F 'iw dev wlan0 scan' >/dev/null \
+    && ! printf '%s\n' "$INIT_NONCOMMENT" | grep -F 'iw dev wlan0 scan freq' >/dev/null \
+    && printf '%s\n' "$INIT_NONCOMMENT" | grep -F 'ip link set wlan0 down' >/dev/null \
+    && printf '%s\n' "$INIT_NONCOMMENT" | grep -F 'iw dev wlan0 set type __ap' >/dev/null; then
+    pass "Drive #7: /init runs full 2.4 GHz pre-hostapd scan then cleanly brings wlan0 down before __ap"
+else
+    fail "Drive #7: /init must run full 'iw dev wlan0 scan' (not freq-filtered) and bring wlan0 down before set type __ap"
+fi
+
+if grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq 'nice -n'; then
+    fail "/init must NOT wrap greenlight-recorder in BusyBox 'nice -n' (missing applet crash-loop)"
+else
+    pass "#41: /init invokes greenlight-recorder directly without BusyBox nice"
+fi
+
+if grep -Fq 'GL_HOMEKIT=/var/lib/greenlight/carplay/homekit.bin' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_BT_CACHE=/var/lib/greenlight/carplay/bt-last.txt' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_BSSID=' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_CHANNEL="$cp_channel"' "${INIT_DIR}/init" \
+    && grep -Fq 'export GL_OEM_RETURN_TAKE_SCREEN=0' "${INIT_DIR}/init" \
+    && grep -Fq 'vault-unpack --phys 0x37ff2000 --scrub' "${INIT_DIR}/init"; then
+    pass "#41 / Drive #7 / Drive #9: /init exports GL_HOMEKIT/GL_BT_CACHE/GL_BSSID/dynamic GL_CHANNEL/GL_OEM_RETURN_TAKE_SCREEN=0 and unpacks 0x37ff2000 vault"
+else
+    fail "#41 / Drive #7 / Drive #9: /init missing CarPlay env contract, dynamic GL_CHANNEL, GL_OEM_RETURN_TAKE_SCREEN=0, or 0x37ff2000 vault-unpack hook"
+fi
+
+if grep -Fq 'greenlight,inplace-zreladdr;' "${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'greenlight-vault@37ff2000' "${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'startup-delay-us = <70000>;' "${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'quiet clk_ignore_unused rdinit=/init' "${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts"; then
+    pass "#41: DTS has quiet bootargs, inplace-zreladdr, vault@37ff2000, and 70 ms reg_wl12xx delay"
+else
+    fail "#41: DTS missing fast-boot/vault/inplace-zreladdr properties"
+fi
+
+if grep -Fq 'CONFIG_KERNEL_LZ4=y' "${REPO_DIR}/bsp/mazda-gen1/kernel.fragment" \
+    && grep -Fq 'CONFIG_INITRAMFS_COMPRESSION_NONE=y' "${REPO_DIR}/bsp/mazda-gen1/kernel.fragment" \
+    && grep -Fq 'CONFIG_CRYPTO_DEV_FSL_CAAM_RNG_API=y' "${REPO_DIR}/bsp/mazda-gen1/kernel.fragment" \
+    && grep -Fq '# CONFIG_CRYPTO_DEV_FSL_CAAM_RNG_TEST is not set' "${REPO_DIR}/bsp/mazda-gen1/kernel.fragment"; then
+    pass "#41: kernel.fragment enables single-pass LZ4 + CAAM TRNG (with RNG_TEST disabled)"
+else
+    fail "#41: kernel.fragment missing LZ4 or CAAM TRNG settings"
+fi
+
+if grep -Fq 'compatible = "ti,wl1285-st";' "${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'IMX6QDL_CLK_CKO1_SEL' "${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'IMX6QDL_CLK_CKO1' "${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && grep -Fq 'IMX6QDL_CLK_CKIL' "${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts" \
+    && ! grep -Ev '^[[:space:]]*(\*|/\*)' "${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts" | grep -Fq '"ext_clock"'; then
+    pass "#41 P0-1: DTS configures ti,wl1285-st serdev BT (without shared ext_clock) and 32.768 kHz CKO1->CKIL SLOW_CLK"
+else
+    fail "#41 P0-1: DTS missing ti,wl1285-st serdev node or 32.768 kHz CKO1->CKIL clock assignment"
+fi
+
+if grep -Fq 'CONFIG_SERIAL_DEV_BUS=y' "${REPO_DIR}/bsp/mazda-gen1/kernel.fragment" \
+    && grep -Fq 'CONFIG_SERIAL_DEV_CTRL_TTYPORT=y' "${REPO_DIR}/bsp/mazda-gen1/kernel.fragment" \
+    && grep -Fq 'CONFIG_BT_HCIUART_SERDEV=y' "${REPO_DIR}/bsp/mazda-gen1/kernel.fragment" \
+    && grep -Fq 'CONFIG_BT_HCIUART_LL=y' "${REPO_DIR}/bsp/mazda-gen1/kernel.fragment"; then
+    pass "#41 P0-1: kernel.fragment enables SERIAL_DEV_BUS + BT_HCIUART_SERDEV + BT_HCIUART_LL"
+else
+    fail "#41 P0-1: kernel.fragment missing BT serdev HCILL config options"
+fi
+
+if grep -Fq 'release/mzd-persist /preview/mzd-persist' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq 'bt-addr --index 0' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq '0008-bluetooth-hci-ll-fast-baud-fw-download.patch' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
+    pass "#41/#47/#50: build-base-image.sh stages mzd-persist + 0008 hci_ll patch and lib-runtime.sh uses native greenlight-boot bt-addr"
+else
+    fail "#41/#47/#50: missing mzd-persist, 0008 patch, or native greenlight-boot bt-addr wiring"
+fi
+
+if [ ! -e "${REPO_DIR}/bsp/mazda-gen1/patches/0007-bluetooth-hci-ldisc-ti-set-bdaddr.patch" ] \
+    && [ ! -e "${INIT_DIR}/bt-fast-connect.sh" ] \
+    && ! grep -Fq 'catplay_mfi' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq 'wl128x-fw-5-sr.bin' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && ! grep -Fq 'wl128x-fw-5-mr.bin' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && ! grep -Fq 'mkfifo' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && ! grep -Fq 'run_btmgmt' "${INIT_DIR}/lib-runtime.sh" \
+    && ! grep -Fq 'btattach' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_ENABLE_OPENH264' "${REPO_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp"; then
+    pass "Phase 1.5 cuts (#50): 0007/bt-fast-connect/btattach/catplay_mfi/wl128x-mr/run_btmgmt/mkfifo removed, wl128x-sr kept, and OpenH264 optional"
+else
+    fail "Phase 1.5 cuts (#50): legacy dead code still present, wl128x-sr missing, or OpenH264 not optional"
+fi
+
+if grep -Fq 'bsp/daemons/mzd-vpu/mzd_vpu.cpp' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq 'bsp/daemons/mzd-cam/mzd_cam.c' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq 'pack_mzd_kit_base_tarball' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
+    pass "build-base-image.sh compiles in-tree mzd-vpu/mzd-cam and emits reproducible mzd-kit-base tarballs"
+else
+    fail "build-base-image.sh missing in-tree mzd-vpu/mzd-cam build or mzd-kit-base tarball emitter"
+fi
+
+# ---------------------------------------------------------------------------
+# 2. parse_cmdline Fail-Closed Production Defaults & Injection Rejection
+# ---------------------------------------------------------------------------
+echo "[2/18] parse_cmdline fail-closed security & tz/ip parsing"
+run_parse() {
+    local line="$1"
+    local f="${TMP_ROOT}/cmdline"
+    printf '%s\n' "$line" > "$f"
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${f}'; printf '%s|%s|%s|%s|%s|%s\n' \"\$GL_BENCH\" \"\$GL_TELNET\" \"\$GL_BENCH_GPS\" \"\$GL_TZ_CMDLINE\" \"\$GL_BENCH_IP\" \"\$GL_BENCH_GW\""
+}
+
+out="$(run_parse "console=ttymxc1,115200 cma=128M loglevel=3 clk_ignore_unused rdinit=/init")"
+assert_eq "$out" "0|0|0|||" "production default cmdline disables bench, telnet, bench_gps and leaves lab endpoints empty"
+
+out="$(run_parse "console=ttymxc1,115200 greenlight.bench=1")"
+assert_eq "$out" "1|0|0|||" "greenlight.bench=1 does NOT auto-enable telnet or bench_gps"
+
+out="$(run_parse "greenlight.bench=true greenlight.telnet=yes greenlight.bench_gps=true")"
+assert_eq "$out" "0|0|0|||" "non-'1' values fail closed"
+
+out="$(run_parse "greenlight.bench=1 greenlight.telnet=1 greenlight.bench_gps=1 greenlight.tz=EST5EDT,M3.2.0,M11.1.0 greenlight.bench_ip=192.0.2.22/24 greenlight.bench_gw=192.0.2.1")"
+assert_eq "$out" "1|1|1|EST5EDT,M3.2.0,M11.1.0|192.0.2.22/24|192.0.2.1" "explicit opt-in tokens parsed accurately"
+
+out="$(run_parse "greenlight.tz=../../etc/passwd greenlight.bench_ip=999.0.0.1/24 greenlight.bench_gw=999.0.0.1")"
+assert_eq "$out" "0|0|0|||" "malicious tz/ip/gw tokens rejected"
+
+# #41: greenlight.verbose=1 fail-closed opt-in check
+printf 'console=ttymxc1,115200 quiet\n' > "${TMP_ROOT}/cmdline_v0"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${TMP_ROOT}/cmdline_v0'; printf '%s' \"\$GL_VERBOSE\"")" "0" "#41: GL_VERBOSE defaults to 0 under quiet production cmdline"
+printf 'console=ttymxc1,115200 greenlight.verbose=yes\n' > "${TMP_ROOT}/cmdline_vbad"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${TMP_ROOT}/cmdline_vbad'; printf '%s' \"\$GL_VERBOSE\"")" "0" "#41: non-'1' greenlight.verbose fails closed to 0"
+printf 'console=ttymxc1,115200 greenlight.verbose=1\n' > "${TMP_ROOT}/cmdline_v1"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${TMP_ROOT}/cmdline_v1'; printf '%s' \"\$GL_VERBOSE\"")" "1" "#41: explicit greenlight.verbose=1 sets GL_VERBOSE=1"
+
+# ---------------------------------------------------------------------------
+# 3. resolve_timezone & read_wifi_psk (including symlink rejection)
+# ---------------------------------------------------------------------------
+echo "[3/18] resolve_timezone & read_wifi_psk validation"
+DATA_MOCK="${TMP_ROOT}/data"
+mkdir -p "${DATA_MOCK}/greenlight-data"
+
+tz_default="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_timezone '' '${DATA_MOCK}'")"
+assert_eq "$tz_default" "UTC0" "empty data dir falls back to UTC0"
+
+printf 'PST8PDT,M3.2.0,M11.1.0\n' > "${DATA_MOCK}/greenlight-data/timezone"
+tz_data="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_timezone '' '${DATA_MOCK}'")"
+assert_eq "$tz_data" "PST8PDT,M3.2.0,M11.1.0" "persisted GL_DATA timezone loaded"
+
+tz_cmd="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_timezone 'UTC+5' '${DATA_MOCK}'")"
+assert_eq "$tz_cmd" "UTC+5" "cmdline TZ overrides GL_DATA timezone"
+
+rm -f "${DATA_MOCK}/greenlight-data/timezone"
+printf 'EST5EDT\n' > "${TMP_ROOT}/real-tz"
+ln -s "${TMP_ROOT}/real-tz" "${DATA_MOCK}/greenlight-data/timezone"
+tz_sym="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_timezone '' '${DATA_MOCK}'")"
+assert_eq "$tz_sym" "UTC0" "symlinked timezone file rejected"
+
+printf 'MyCarSecretKey2026!\n' > "${DATA_MOCK}/greenlight-data/wifi_psk"
+psk_ok="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; read_wifi_psk '${DATA_MOCK}'")"
+assert_eq "$psk_ok" "MyCarSecretKey2026!" "valid persisted WPA2 PSK loaded"
+
+printf 'short\n' > "${DATA_MOCK}/greenlight-data/wifi_psk"
+psk_bad="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; read_wifi_psk '${DATA_MOCK}'")"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; validate_wifi_psk \"\$1\"" -- "$psk_bad" \
+    && [ "$psk_bad" != "short" ] && [ "$psk_bad" != "greenlight2026" ]; then
+    pass "too-short WPA2 PSK rejected and replaced by CSPRNG fallback (${#psk_bad} chars)"
+else
+    fail "invalid fallback WPA2 PSK: '$psk_bad'"
+fi
+psk_bad_2="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; read_wifi_psk '${DATA_MOCK}'")"
+if [ "$psk_bad" != "$psk_bad_2" ]; then
+    pass "fallback CSPRNG WPA2 PSKs are unique per invocation"
+else
+    fail "fallback WPA2 PSK must not be static"
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Bluetooth MAC validation & GL_DATA / BlueZ paired-device extraction
+# ---------------------------------------------------------------------------
+echo "[4/18] validate_bt_mac & find_last_paired_bt_mac"
+for bad_mac in "" "00:00:00:00:00:00" "ff:ff:ff:ff:ff:ff" "AA:BB:CC:DD:EE" "AA:BB:CC:DD:EE:GG" "AA:BB:CC:DD:EE:FF;id"; do
+    if sh -c ". '${INIT_DIR}/lib-runtime.sh'; validate_bt_mac \"\$1\"" -- "$bad_mac"; then
+        fail "validate_bt_mac should reject '$bad_mac'"
+    else
+        pass "validate_bt_mac rejects '$bad_mac'"
+    fi
+done
+
+# P1-1 regression: pretty-printed multi-line GLP1 (serde_json::to_vec_pretty) with NEWEST listed FIRST!
+python3 - "${DATA_MOCK}/greenlight-data/carplay_pairings.glp" << 'PYEOF'
+import json, struct, sys
+payload = json.dumps({
+    "schema_version": 1,
+    "controllers": [
+        {"controller_id": "alpha-newest-iphone", "bt_mac": "11:22:33:44:55:66", "last_seen_epoch_s": 1799999999},
+        {"controller_id": "zeta-old-iphone", "bt_mac": "aa:bb:cc:dd:ee:ff", "last_seen_epoch_s": 100},
+        {"controller_id": "z-no-mac", "bt_mac": None, "last_seen_epoch_s": 1800000000},
+    ]
+}, indent=2).encode("utf-8")
+header = b"GLP1" + struct.pack("<II", len(payload), 0x12345678)
+with open(sys.argv[1], "wb") as f:
+    f.write(header + payload)
+PYEOF
+
+found_mac="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${TMP_ROOT}/empty-bluez'")"
+assert_eq "$found_mac" "11:22:33:44:55:66" "P1-1: extracts newest last_seen_epoch_s bt_mac from multi-line pretty GLP1 (newest-first)"
+
+# P1-1: fallback to carplay_pairings.glp.bak when primary is missing
+mv "${DATA_MOCK}/greenlight-data/carplay_pairings.glp" "${DATA_MOCK}/greenlight-data/carplay_pairings.glp.bak"
+found_bak="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${TMP_ROOT}/empty-bluez'")"
+assert_eq "$found_bak" "11:22:33:44:55:66" "P1-1: falls back to carplay_pairings.glp.bak when primary absent"
+rm -f "${DATA_MOCK}/greenlight-data/carplay_pairings.glp.bak"
+BLUEZ_MOCK="${TMP_ROOT}/bluez"
+mkdir -p "${BLUEZ_MOCK}/11:22:33:44:55:66/AA:BB:CC:11:22:33" "${BLUEZ_MOCK}/11:22:33:44:55:66/DE:AD:BE:EF:00:01"
+printf '[General]\nPaired=false\n' > "${BLUEZ_MOCK}/11:22:33:44:55:66/AA:BB:CC:11:22:33/info"
+printf '[General]\nPaired=true\n[LinkKey]\nKey=0123456789ABCDEF\n' > "${BLUEZ_MOCK}/11:22:33:44:55:66/DE:AD:BE:EF:00:01/info"
+found_bz="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${BLUEZ_MOCK}'")"
+assert_eq "$found_bz" "DE:AD:BE:EF:00:01" "falls back to bonded BlueZ /var/lib/bluetooth info file"
+
+# #41: Pre-staged RAM vault /run/greenlight/last-bt-mac & carplay bt-last.txt priority + symlink rejection
+RUN_MOCK="${TMP_ROOT}/run_gl"
+CP_MOCK="${TMP_ROOT}/carplay_state"
+mkdir -p "$RUN_MOCK" "$CP_MOCK"
+printf 'aa:11:22:33:44:55\n' > "${CP_MOCK}/bt-last.txt"
+found_cp="$(GL_RUN_DIR="$RUN_MOCK" GL_CARPLAY_STATE_DIR="$CP_MOCK" sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${BLUEZ_MOCK}'")"
+assert_eq "$found_cp" "AA:11:22:33:44:55" "#41: carplay bt-last.txt overrides BlueZ fallback"
+printf 'bb:66:77:88:99:aa\n' > "${RUN_MOCK}/last-bt-mac"
+found_vault="$(GL_RUN_DIR="$RUN_MOCK" GL_CARPLAY_STATE_DIR="$CP_MOCK" sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${BLUEZ_MOCK}'")"
+assert_eq "$found_vault" "BB:66:77:88:99:AA" "#41: pre-staged vault last-bt-mac takes highest priority"
+rm -f "${RUN_MOCK}/last-bt-mac"
+ln -s "${CP_MOCK}/bt-last.txt" "${RUN_MOCK}/last-bt-mac"
+printf 'cc:dd:ee:ff:00:11\n' > "${TMP_ROOT}/sym-target-mac"
+rm -f "${RUN_MOCK}/last-bt-mac" "${CP_MOCK}/bt-last.txt"
+ln -s "${TMP_ROOT}/sym-target-mac" "${RUN_MOCK}/last-bt-mac"
+found_sym_reject="$(GL_RUN_DIR="$RUN_MOCK" GL_CARPLAY_STATE_DIR="$CP_MOCK" sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${BLUEZ_MOCK}'")"
+assert_eq "$found_sym_reject" "DE:AD:BE:EF:00:01" "#41: symlinked last-bt-mac rejected fail-closed"
+
+# #41/#42 P0 + Drive #2 dual-boot BT MAC isolation: wlan0 - 1 w/ borrow + IEEE LAA bit (0x02) + bonded dir
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '0c:d9:c1:8d:89:38'")" "0E:D9:C1:8D:89:37" "#41/#42/Drive #2: compute_bt_mac_from_wlan_mac subtracts 1 + sets IEEE LAA bit (isolated from Stock Mazda)"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '0c:d9:c1:8d:89:00'")" "0E:D9:C1:8D:88:FF" "#41/#42/Drive #2: compute_bt_mac_from_wlan_mac handles 0x00 octet borrow with IEEE LAA bit"
+WLAN_ADDR_MOCK="${TMP_ROOT}/wlan0_address"
+printf '0c:d9:c1:8d:89:38\n' > "$WLAN_ADDR_MOCK"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'")" "11:22:33:44:55:66" "#41/#42: find_expected_bt_adapter_mac prefers bonded BlueZ adapter dir"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'")" "0E:D9:C1:8D:89:37" "#41/#42/Drive #2: find_expected_bt_adapter_mac falls back to LAA wlan0 MAC - 1"
+
+# ---------------------------------------------------------------------------
+# 5. Sector-Aligned Live-USB Discovery & CMUBOOT vs /mnt/usb Deconfliction
+# ---------------------------------------------------------------------------
+echo "[5/18] Sector-aligned FAT32/ext4 Live-USB discovery & CMUBOOT vs /mnt/usb separation"
+python3 - "${TMP_ROOT}" << 'PYEOF'
+import os, struct, sys
+
+def make_fat32(path, label):
+    buf = bytearray(4096)
+    buf[71:82] = label.encode("ascii").ljust(11, b" ")[:11]
+    buf[82:87] = b"FAT32"
+    buf[510:512] = b"\x55\xaa"
+    with open(path, "wb") as f:
+        f.write(buf)
+
+def make_ext4(path, label, trailing_garbage=b""):
+    buf = bytearray(4096)
+    struct.pack_into("<H", buf, 1024 + 56, 0xEF53)
+    raw = label.encode("ascii") + b"\x00" + trailing_garbage
+    buf[1024 + 120:1024 + 136] = raw.ljust(16, b"\x00")[:16]
+    with open(path, "wb") as f:
+        f.write(buf)
+
+root = sys.argv[1]
+# Case A: 1-partition FAT32 Live USB on sda1, Music USB on sdb1,
+# plus forbidden internal flash decoys mmcblk0p1 (eMMC usdhc3!), mmcblk1p1, mtdblock0
+dev_a = os.path.join(root, "dev_a")
+os.makedirs(dev_a)
+make_fat32(os.path.join(dev_a, "sda1"), "CMUBOOT")
+make_fat32(os.path.join(dev_a, "sdb1"), "MY_MUSIC")
+make_fat32(os.path.join(dev_a, "mmcblk0p1"), "CMUBOOT")  # internal eMMC usdhc3 decoy!
+make_fat32(os.path.join(dev_a, "mmcblk1p1"), "CMUBOOT")  # internal eMMC decoy!
+make_ext4(os.path.join(dev_a, "mtdblock0"), "MTD_DECOY")  # internal MTD decoy!
+
+# Case B: Music USB enumerates FIRST on sda1, Live USB on sdb1
+dev_b = os.path.join(root, "dev_b")
+os.makedirs(dev_b)
+make_fat32(os.path.join(dev_b, "sda1"), "CAR_MP3")
+make_fat32(os.path.join(dev_b, "sdb1"), "CMUBOOT")
+
+# Case C: ONLY Greenlight Live USB on sda1, NO external USB music drive
+dev_c = os.path.join(root, "dev_c")
+os.makedirs(dev_c)
+make_fat32(os.path.join(dev_c, "sda1"), "CMUBOOT")
+
+# Case D (P2-3): Two Greenlight Live USBs attached (sda1 + sdb1) plus ext4 USB music on sdc1
+dev_d = os.path.join(root, "dev_d")
+os.makedirs(dev_d)
+make_fat32(os.path.join(dev_d, "sda1"), "CMUBOOT")
+make_fat32(os.path.join(dev_d, "sdb1"), "CMUBOOT")
+make_ext4(os.path.join(dev_d, "sdc1"), "FLAC_LIB", b"STALE")
+
+# Case E (P0-2): ONLY internal mmcblk0* present -> MUST discover NOTHING!
+dev_e = os.path.join(root, "dev_e")
+os.makedirs(dev_e)
+make_fat32(os.path.join(dev_e, "mmcblk0p1"), "CMUBOOT")
+make_ext4(os.path.join(dev_e, "mmcblk0p2"), "EMMC_DEC")
+PYEOF
+
+run_disc() {
+    local d="$1"
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; discover_storage_partitions '${d}'; printf '%s|%s|%s|%s\n' \"\$(basename \"\${GL_BOOT_DEV:-none}\")\" \"\${GL_BOOT_DISK:-none}\" \"\$(basename \"\${GL_USB_MEDIA_DEV:-none}\")\" \"\${GL_USB_MEDIA_FSTYPE:-none}\""
+}
+
+assert_eq "$(run_disc "${TMP_ROOT}/dev_a")" "sda1|sda|sdb1|vfat" "Case A: Live USB=sda1, Music USB=sdb1 (vfat), mmcblk0/1/mtd ignored"
+assert_eq "$(run_disc "${TMP_ROOT}/dev_b")" "sdb1|sdb|sda1|vfat" "Case B: Music USB=sda1 first, Live USB=sdb1 second"
+assert_eq "$(run_disc "${TMP_ROOT}/dev_c")" "sda1|sda|none|none" "Case C: No USB music stick -> CMUBOOT never mounted on /mnt/usb"
+assert_eq "$(run_disc "${TMP_ROOT}/dev_d")" "sda1|sda|sdc1|ext4" "Case D (P2-3): Two Live USBs skip both CMUBOOTs for media; USB music=sdc1 (ext4)"
+assert_eq "$(run_disc "${TMP_ROOT}/dev_e")" "none|none|none|none" "Case E (P0-2): Internal mmcblk0* strictly ignored even when labeled CMUBOOT"
+
+for bad_dev in /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk1p1 /dev/mtdblock0; do
+    if sh -c ". '${INIT_DIR}/lib-runtime.sh'; disk_name_of_part \"\$1\" >/dev/null" -- "$bad_dev"; then
+        fail "P0-2: disk_name_of_part must reject $bad_dev"
+    else
+        pass "P0-2: disk_name_of_part rejects $bad_dev"
+    fi
+done
+
+# ---------------------------------------------------------------------------
+# 6. Real End-to-End settle-boot.sh + Real greenlight-boot Integration
+# ---------------------------------------------------------------------------
+echo "[6/18] Real greenlight-boot settle gating & atomic state reset"
+BOOT_BIN="${CARGO_TARGET_DIR:-${REPO_DIR}/target}/debug/greenlight-boot"
+if [ ! -x "$BOOT_BIN" ]; then
+    if ! command -v cargo >/dev/null 2>&1; then
+        for cargo_dir in "${HOME}/.cargo/bin" /opt/homebrew/opt/rustup/bin /usr/local/opt/rustup/bin; do
+            if [ -x "${cargo_dir}/cargo" ]; then
+                export PATH="${cargo_dir}:${PATH}"
+                break
+            fi
+        done
+    fi
+    cargo build --manifest-path "${REPO_DIR}/Cargo.toml" -p mzd-carrier --bin greenlight-boot --quiet
+fi
+
+ART_MOCK="${TMP_ROOT}/artifacts"
+CMUBOOT_MOCK="${TMP_ROOT}/cmuboot"
+mkdir -p "$ART_MOCK" "$CMUBOOT_MOCK"
+python3 - "$ART_MOCK" << 'PYEOF'
+import gzip, os, struct, sys
+d = sys.argv[1]
+# Valid ELF32 ARM header for oc_kexec_jump-hw11.ko
+elf = bytearray(64)
+elf[0:4] = b"\x7fELF"
+elf[4] = 1  # ELFCLASS32
+elf[5] = 1  # ELFDATA2LSB
+struct.pack_into("<HH", elf, 16, 1, 40)  # ET_REL, EM_ARM
+with open(os.path.join(d, "oc_kexec_jump-hw11.ko"), "wb") as f:
+    f.write(elf)
+# Valid ARM zImage magic (0x016f2818 at offset 36, >= 4096 bytes)
+zimg = bytearray(4096)
+struct.pack_into("<III", zimg, 36, 0x016F2818, 0, len(zimg))
+with open(os.path.join(d, "zImage-7.3.7-greenlight-hw11"), "wb") as f:
+    f.write(zimg)
+# Valid FDT header (0xd00dfeed + totalsize)
+dtb = bytearray(64)
+struct.pack_into(">II", dtb, 0, 0xD00DFEED, len(dtb))
+with open(os.path.join(d, "imx6q-mazda-cmu.dtb"), "wb") as f:
+    f.write(dtb)
+# Valid gzip initramfs
+with gzip.open(os.path.join(d, "initramfs-hw11.cpio.gz"), "wb") as f:
+    f.write(b"070701" + b"0" * 104 + b"TRAILER!!!\x00")
+PYEOF
+
+"$BOOT_BIN" pack --artifact-dir "$ART_MOCK" --out-dir "$CMUBOOT_MOCK" --max-unsettled-boots 2 >/dev/null
+# Simulate an unsettled boot (boot 1 decremented 2 -> 1 before kexec)
+MANIFEST_SHA="$(grep '^manifest_sha256=' "${CMUBOOT_MOCK}/cmu-boot.state" | cut -d= -f2)"
+cat > "${CMUBOOT_MOCK}/cmu-boot.state" << EOF
+schema=1
+status=unsettled
+remaining_attempts=1
+max_attempts=2
+boot_count=1
+manifest_sha256=${MANIFEST_SHA}
+EOF
+
+HEALTH_MOCK="${TMP_ROOT}/run/healthy"
+SETTLED_MOCK="${TMP_ROOT}/run/settled"
+mkdir -p "${TMP_ROOT}/run"
+
+# 7a: Unhealthy (missing stamp) MUST refuse settle and leave remaining_attempts=1
+if GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=1 GL_BOOT_BIN="$BOOT_BIN" \
+    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null 2>&1; then
+    fail "settle-boot.sh must fail when health marker is missing"
+else
+    pass "settle-boot.sh refuses settle when daemon is unhealthy"
+fi
+assert_eq "$(grep '^remaining_attempts=' "${CMUBOOT_MOCK}/cmu-boot.state")" "remaining_attempts=1" "unhealthy boot leaves remaining_attempts=1"
+
+# 7b: Symlink health stamp MUST fail closed
+printf 'status=healthy\n' > "${TMP_ROOT}/decoy-healthy"
+ln -s "${TMP_ROOT}/decoy-healthy" "$HEALTH_MOCK"
+if GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=1 GL_BOOT_BIN="$BOOT_BIN" \
+    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null 2>&1; then
+    fail "settle-boot.sh must reject symlinked health marker"
+else
+    pass "settle-boot.sh rejects symlinked health marker"
+fi
+rm -f "$HEALTH_MOCK"
+
+# 7c: Legitimate regular health file -> real greenlight-boot settle succeeds & resets attempts to 2!
+printf 'status=healthy\nmode=kodo_gles2\nvip_acks=3\nwdi_kicks=2\n' > "$HEALTH_MOCK"
+if GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 GL_BOOT_BIN="$BOOT_BIN" \
+    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
+    pass "settle-boot.sh invokes real greenlight-boot settle when healthy"
+else
+    fail "settle-boot.sh failed on healthy daemon"
+fi
+assert_eq "$(grep '^status=' "${CMUBOOT_MOCK}/cmu-boot.state")" "status=settled" "cmu-boot.state status reset to settled"
+assert_eq "$(grep '^remaining_attempts=' "${CMUBOOT_MOCK}/cmu-boot.state")" "remaining_attempts=2" "cmu-boot.state remaining_attempts restored to 2"
+assert_eq "$(grep '^boot_count=' "${CMUBOOT_MOCK}/cmu-boot.state")" "boot_count=1" "cmu-boot.state preserves boot_count=1"
+
+# ---------------------------------------------------------------------------
+# 7. supervise.sh Crash-Restart, Log Rotation & Clean SIGTERM
+# ---------------------------------------------------------------------------
+echo "[7/18] supervise.sh crash-restart, bounded log rotation & SIGTERM"
+SUP_RUN="${TMP_ROOT}/sup-run"
+SUP_LOG="${TMP_ROOT}/sup.log"
+CRASH_COUNT="${TMP_ROOT}/crash-count"
+cat > "${TMP_ROOT}/crasher.sh" << 'EOF'
+#!/bin/sh
+c=0
+[ -f "$1" ] && c=$(cat "$1")
+c=$((c + 1))
+echo "$c" > "$1"
+echo "012345678901234567890123456789012345678901234567890123456789-run-$c"
+exit 42
+EOF
+chmod +x "${TMP_ROOT}/crasher.sh"
+
+GL_SUPERVISE_RUN_DIR="$SUP_RUN" GL_SUPERVISE_MAX_RESTARTS=2 GL_SUPERVISE_BACKOFF_MAX=1 \
+    sh "${INIT_DIR}/supervise.sh" test-crash "$SUP_LOG" 64 -- "${TMP_ROOT}/crasher.sh" "$CRASH_COUNT"
+assert_eq "$(cat "$CRASH_COUNT")" "2" "supervise.sh restarted crashing child twice"
+if [ -f "${SUP_LOG}.prev" ]; then
+    pass "supervise.sh rotated oversized log to .prev"
+else
+    fail "supervise.sh did not rotate log above max_log_bytes"
+fi
+if [ ! -e "${SUP_RUN}/test-crash.pid" ] && [ ! -e "${SUP_RUN}/supervise-test-crash.pid" ]; then
+    pass "supervise.sh cleaned up PID files on exit"
+else
+    fail "supervise.sh left stale PID files"
+fi
+
+GL_SUPERVISE_RUN_DIR="$SUP_RUN" sh "${INIT_DIR}/supervise.sh" test-term "${TMP_ROOT}/term.log" 4096 -- sleep 30 &
+SUP_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -f "${SUP_RUN}/test-term.pid" ] && break
+    sleep 0.1
+done
+CHILD_PID="$(cat "${SUP_RUN}/test-term.pid" 2>/dev/null || echo "")"
+kill -TERM "$SUP_PID"
+wait "$SUP_PID" || true
+if [ -n "$CHILD_PID" ] && ! kill -0 "$CHILD_PID" 2>/dev/null; then
+    pass "supervise.sh forwarded SIGTERM and terminated child cleanly"
+else
+    fail "supervise.sh did not terminate child PID '$CHILD_PID'"
+fi
+
+# ---------------------------------------------------------------------------
+# 9. Cold-Boot WL1285Q BD_ADDR Programming via Native `greenlight-boot bt-addr` (#47/#50)
+# ---------------------------------------------------------------------------
+echo "[8/18] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
+
+if "$BOOT_BIN" --help 2>&1 | grep -Fq "greenlight-boot bt-addr"; then
+    pass "#47/#50: real greenlight-boot supports native bt-addr subcommand"
+else
+    fail "#47/#50: real greenlight-boot missing bt-addr subcommand"
+fi
+
+BT_ADDR_LOG="${TMP_ROOT}/bt-pubaddr-calls.log"
+cat > "${TMP_ROOT}/mock-boot-btaddr.sh" << EOF
+#!/bin/sh
+echo "greenlight-boot \$*" >> "$BT_ADDR_LOG"
+changed="\${MOCK_BT_CHANGED:-1}"
+mac=""
+for a in "\$@"; do mac="\$a"; done
+echo "BT_ADDR_OK: index=0 addr=\$mac changed=\$changed"
+exit 0
+EOF
+chmod +x "${TMP_ROOT}/mock-boot-btaddr.sh"
+
+# Cold boot (changed=1, bonded BlueZ adapter dir): emits BT_ADDR_OK + BT_BDADDR_PROGRAMMED under </dev/null
+: > "$BT_ADDR_LOG"
+sync_out="$(MOCK_BT_CHANGED=1 GL_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" GL_BT_TEST_NO_SLEEP=1 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'" </dev/null)"
+if printf '%s\n' "$sync_out" | grep -Fq "BT_ADDR_OK: index=0 addr=11:22:33:44:55:66 changed=1" \
+    && printf '%s\n' "$sync_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=11:22:33:44:55:66 target=11:22:33:44:55:66" \
+    && grep -Fq "greenlight-boot bt-addr --index 0 --timeout-ms 3000 11:22:33:44:55:66" "$BT_ADDR_LOG"; then
+    pass "#47/#50: cold boot invokes greenlight-boot bt-addr with bonded adapter MAC and emits BT_BDADDR_PROGRAMMED"
+else
+    fail "#47/#50: unexpected cold bt-addr output='$sync_out' log='$(cat "$BT_ADDR_LOG")'"
+fi
+
+# Warm boot (changed=0): single call, emits BT_ADDR_OK only (no redundant BT_BDADDR_PROGRAMMED)
+: > "$BT_ADDR_LOG"
+warm_out="$(MOCK_BT_CHANGED=0 GL_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" GL_BT_TEST_NO_SLEEP=1 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'" </dev/null)"
+if printf '%s\n' "$warm_out" | grep -Fq "BT_ADDR_OK: index=0 addr=11:22:33:44:55:66 changed=0" \
+    && ! printf '%s\n' "$warm_out" | grep -Fq "BT_BDADDR_PROGRAMMED"; then
+    pass "#47/#50: warm boot matching BD_ADDR completes in single bt-addr call (changed=0)"
+else
+    fail "#47/#50: unexpected warm bt-addr output='$warm_out' log='$(cat "$BT_ADDR_LOG")'"
+fi
+
+# Empty BlueZ dir fallback: derives LAA wlan0 MAC - 1 (0E:D9:C1:8D:89:37) and passes to bt-addr
+: > "$BT_ADDR_LOG"
+fb_out="$(MOCK_BT_CHANGED=1 GL_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" GL_BT_TEST_NO_SLEEP=1 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'" </dev/null)"
+if grep -Fq "greenlight-boot bt-addr --index 0 --timeout-ms 3000 0E:D9:C1:8D:89:37" "$BT_ADDR_LOG" \
+    && printf '%s\n' "$fb_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=0E:D9:C1:8D:89:37 target=0E:D9:C1:8D:89:37"; then
+    pass "#47/#50/Drive #2: empty BlueZ fallback passes dual-boot-isolated LAA wlan0 MAC - 1 to native greenlight-boot bt-addr"
+else
+    fail "#47/#50/Drive #2: unexpected LAA wlan0-1 fallback output='$fb_out' log='$(cat "$BT_ADDR_LOG")'"
+fi
+
+# ---------------------------------------------------------------------------
+# 9. Phase 2 Gate 2A Cold Direct-IBC DTS, CONFIG_KEXEC=y & /init Safety Net (#46)
+# ---------------------------------------------------------------------------
+echo "[9/18] Direct-IBC cold DTS/Kconfig, gpio106/DO_WDI safety net & CMUBOOT vault (#46)"
+DTS_FILE="${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts"
+KFRAG_FILE="${REPO_DIR}/bsp/mazda-gen1/kernel.fragment"
+
+if grep -Fq 'MX6QDL_PAD_EIM_D31__GPIO3_IO31' "$DTS_FILE" \
+    && grep -Fq 'MX6QDL_PAD_KEY_ROW4__GPIO4_IO15' "$DTS_FILE" \
+    && grep -Fq 'MX6QDL_PAD_CSI0_DATA_EN__GPIO5_IO20' "$DTS_FILE" \
+    && grep -Fq 'MX6QDL_PAD_CSI0_DAT14__GPIO6_IO00' "$DTS_FILE" \
+    && grep -Fq 'MX6QDL_PAD_DISP0_DAT12__GPIO5_IO06' "$DTS_FILE" \
+    && grep -Fq 'power-supply = <&reg_lvds_ser>;' "$DTS_FILE" \
+    && grep -Fq 'reset-gpios = <&gpio5 6 GPIO_ACTIVE_LOW>;' "$DTS_FILE" \
+    && grep -Fq 'line-name = "DO_LVDS_MS";' "$DTS_FILE" \
+    && ! grep -Eq '^[[:space:]]*&gpio4[[:space:]]*\{' "$DTS_FILE"; then
+    pass "#46: DTS has cold-IBC USB VBUS ALT5, MAX9259 LVDS PWDNB/MS, AIC310x reset-gpios & zero &gpio4 hog"
+else
+    fail "#46: DTS missing cold-IBC pinmux/regulator/reset-gpios or unexpectedly hogged &gpio4"
+fi
+
+if grep -Fq 'CONFIG_HOTPLUG_CPU=y' "$KFRAG_FILE" \
+    && grep -Fq 'CONFIG_PM_SLEEP=y' "$KFRAG_FILE" \
+    && grep -Fq 'CONFIG_SUSPEND=y' "$KFRAG_FILE" \
+    && grep -Fq 'CONFIG_KEXEC=y' "$KFRAG_FILE" \
+    && grep -Fq '# CONFIG_CRASH_DUMP is not set' "$KFRAG_FILE" \
+    && grep -Fq '# CONFIG_PROC_VMCORE is not set' "$KFRAG_FILE"; then
+    pass "#46: kernel.fragment enables CONFIG_KEXEC=y (+PM_SLEEP/SUSPEND/HOTPLUG_CPU) with CRASH_DUMP disabled"
+else
+    fail "#46: kernel.fragment missing CONFIG_KEXEC=y or CRASH_DUMP lock-off"
+fi
+
+if grep -Fq 'export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache' "${INIT_DIR}/init" \
+    && grep -Fq 'export MESA_SHADER_CACHE_MAX_SIZE=32M' "${INIT_DIR}/init" \
+    && grep -Fq 'init_cold_gpio_safety /sys/class/gpio' "${INIT_DIR}/init" \
+    && grep -Fq 'run_early_wdi_kicker /sys/class/gpio /run/greenlight/healthy' "${INIT_DIR}/init" \
+    && grep -Fq 'while [ "$i" -lt 800 ]; do' "${INIT_DIR}/init" \
+    && grep -Fq 'unpack_cmuboot_vault_file /mnt/cmuboot/greenlight-vault.bin' "${INIT_DIR}/init" \
+    && grep -Fq '/bin/sh </dev/console >/dev/console 2>&1' "${INIT_DIR}/init"; then
+    pass "#46: /init wires cold GPIO safety, early WDI kicker, 8s persist-ready, CMUBOOT vault, Mesa cache & UART2 shell"
+else
+    fail "#46: /init missing one or more Direct-IBC safety-net hooks"
+fi
+
+# 11a: init_cold_gpio_safety sets gpio106 (DI_ACC_SENSE) -> in, gpio16 (MFi reset) -> high, and gpio84 (DO_WDI) -> low + initial pulse
+GPIO_MOCK="${TMP_ROOT}/mock-gpio"
+mkdir -p "${GPIO_MOCK}/gpio106" "${GPIO_MOCK}/gpio16" "${GPIO_MOCK}/gpio84"
+printf 'out\n' > "${GPIO_MOCK}/gpio106/direction"
+printf 'low\n' > "${GPIO_MOCK}/gpio16/direction"
+printf 'in\n' > "${GPIO_MOCK}/gpio84/direction"
+printf '0\n' > "${GPIO_MOCK}/gpio84/value"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_cold_gpio_safety '${GPIO_MOCK}' 0"
+assert_eq "$(cat "${GPIO_MOCK}/gpio106/direction")" "in" "#46: init_cold_gpio_safety forces gpio106 (DI_ACC_SENSE) direction=in"
+assert_eq "$(cat "${GPIO_MOCK}/gpio16/direction")" "high" "#46: init_cold_gpio_safety releases gpio16 (MFi 2.0C reset) direction=high"
+assert_eq "$(cat "${GPIO_MOCK}/gpio84/direction")" "low" "#46: init_cold_gpio_safety configures gpio84 (DO_WDI) direction=low"
+assert_eq "$(cat "${GPIO_MOCK}/gpio84/value")" "0" "#46: init_cold_gpio_safety completes DO_WDI pulse back to 0"
+
+# 11b: run_early_wdi_kicker kicks while unhealthy/symlinked-healthy and yields on regular healthy marker
+WDI_HEALTH="${TMP_ROOT}/wdi-healthy"
+printf 'x\n' > "${GPIO_MOCK}/gpio84/value"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_early_wdi_kicker '${GPIO_MOCK}' '${WDI_HEALTH}' 0 2 0"
+assert_eq "$(cat "${GPIO_MOCK}/gpio84/value")" "0" "#46: run_early_wdi_kicker pulses DO_WDI when healthy marker is absent"
+
+printf 'status=healthy\n' > "${TMP_ROOT}/real-wdi-healthy"
+ln -s "${TMP_ROOT}/real-wdi-healthy" "$WDI_HEALTH"
+printf 'x\n' > "${GPIO_MOCK}/gpio84/value"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_early_wdi_kicker '${GPIO_MOCK}' '${WDI_HEALTH}' 0 1 0"
+assert_eq "$(cat "${GPIO_MOCK}/gpio84/value")" "0" "#46: run_early_wdi_kicker ignores symlinked healthy marker (fail-closed)"
+
+rm -f "$WDI_HEALTH"
+printf 'status=healthy\n' > "$WDI_HEALTH"
+printf 'untouched\n' > "${GPIO_MOCK}/gpio84/value"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_early_wdi_kicker '${GPIO_MOCK}' '${WDI_HEALTH}' 0 5 0"
+assert_eq "$(cat "${GPIO_MOCK}/gpio84/value")" "untouched" "#46: run_early_wdi_kicker yields cleanly once regular healthy marker exists"
+
+# 11c: unpack_cmuboot_vault_file unpacks a real <8192 B greenlight-vault.bin via real greenlight-boot!
+VDATA_REAL="${TMP_ROOT}/cmuboot-vdata"
+VOUT_BIN="${TMP_ROOT}/cmuboot-greenlight-vault.bin"
+VRUN_DST="${TMP_ROOT}/cmuboot-run"
+VBT_DST="${TMP_ROOT}/cmuboot-bt"
+VCP_DST="${TMP_ROOT}/cmuboot-cp"
+mkdir -p "${VDATA_REAL}" "$VRUN_DST" "$VBT_DST" "$VCP_DST"
+printf 'DirectIbcSecretKey2026!\n' > "${VDATA_REAL}/wifi_psk"
+printf 'CST6CDT,M3.2.0,M11.1.0\n' > "${VDATA_REAL}/timezone"
+printf 'AA:BB:CC:DD:EE:11\n' > "${VDATA_REAL}/last_paired_iphone_mac"
+"$BOOT_BIN" vault-pack --data-dir "$VDATA_REAL" --out "$VOUT_BIN" >/dev/null
+VOUT_SZ="$(wc -c < "$VOUT_BIN" | tr -d ' \t\r\n')"
+if [ "$VOUT_SZ" -gt 16 ] && [ "$VOUT_SZ" -lt 8192 ] \
+    && GL_BOOT_BIN="$BOOT_BIN" TMPDIR="$TMP_ROOT" sh -c ". '${INIT_DIR}/lib-runtime.sh'; unpack_cmuboot_vault_file '${VOUT_BIN}' '${VRUN_DST}' '${VBT_DST}' '${VCP_DST}'"; then
+    pass "#46: unpack_cmuboot_vault_file unpacked real ${VOUT_SZ} B (<8192 B) CMUBOOT vault via greenlight-boot"
+else
+    fail "#46: unpack_cmuboot_vault_file failed on real ${VOUT_SZ} B CMUBOOT vault"
+fi
+assert_eq "$(cat "${VRUN_DST}/wifi-psk")" "DirectIbcSecretKey2026!" "#46: CMUBOOT vault restored wifi-psk"
+assert_eq "$(cat "${VRUN_DST}/timezone")" "CST6CDT,M3.2.0,M11.1.0" "#46: CMUBOOT vault restored timezone"
+assert_eq "$(cat "${VRUN_DST}/last-bt-mac")" "AA:BB:CC:DD:EE:11" "#46: CMUBOOT vault restored last-bt-mac"
+if ! ls "${TMP_ROOT}"/.cmuboot-vault.*.bin >/dev/null 2>&1; then
+    pass "#46: unpack_cmuboot_vault_file scrubbed and removed temporary 8 KiB pad file"
+else
+    fail "#46: unpack_cmuboot_vault_file left temporary pad file behind"
+fi
+ln -s "$VOUT_BIN" "${TMP_ROOT}/sym-vault.bin"
+if GL_BOOT_BIN="$BOOT_BIN" TMPDIR="$TMP_ROOT" sh -c ". '${INIT_DIR}/lib-runtime.sh'; unpack_cmuboot_vault_file '${TMP_ROOT}/sym-vault.bin' '${VRUN_DST}' '${VBT_DST}' '${VCP_DST}'"; then
+    fail "#46: unpack_cmuboot_vault_file must reject symlinked vault file"
+else
+    pass "#46: unpack_cmuboot_vault_file rejects symlinked vault file fail-closed"
+fi
+
+# ---------------------------------------------------------------------------
+# 10. Phase 2B Split-TOOB boot1 Restore, Crash-Loop Rescue & USB Escape Hatch (#52)
+# ---------------------------------------------------------------------------
+echo "[10/18] Phase 2B boot1 persistence restore, crash-loop auto-rescue & headless USB escape hatch (#52)"
+
+# 12a: restore_boot1_persistence rejects non-boot1 & symlinked devices fail-closed, accepts valid boot1 image
+B1_MOCK_P="${TMP_ROOT}/mock-boot1-persist"
+B1_MOCK_LOG="${TMP_ROOT}/mock-boot1-persist.args"
+cat > "$B1_MOCK_P" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "$B1_MOCK_LOG"
+echo "BOOT1_RESTORE_OK: bytes=524288"
+exit 0
+EOF
+chmod 755 "$B1_MOCK_P"
+
+for bad_b1 in mmcblk0 mmcblk0p1 mmcblk0p2 mmcblk0boot0 mmcblk0rpmb mtd0 ffx00; do
+    : > "${TMP_ROOT}/${bad_b1}"
+    rm -f "$B1_MOCK_LOG"
+    if sh -c ". '${INIT_DIR}/lib-runtime.sh'; restore_boot1_persistence '${TMP_ROOT}/${bad_b1}' '${TMP_ROOT}/b1-shaders' '${TMP_ROOT}/b1-psk' '${TMP_ROOT}/b1-tz' '${B1_MOCK_P}'" >/dev/null 2>&1; then
+        fail "#52: restore_boot1_persistence must reject ${bad_b1}"
+    elif [ ! -e "$B1_MOCK_LOG" ]; then
+        pass "#52: restore_boot1_persistence rejects ${bad_b1} fail-closed"
+    else
+        fail "#52: restore_boot1_persistence invoked persist on forbidden ${bad_b1}"
+    fi
+done
+
+: > "${TMP_ROOT}/mmcblk0boot1.img"
+ln -s "${TMP_ROOT}/mmcblk0boot1.img" "${TMP_ROOT}/mmcblk0boot1.sym"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; restore_boot1_persistence '${TMP_ROOT}/mmcblk0boot1.sym' '${TMP_ROOT}/b1-shaders' '${TMP_ROOT}/b1-psk' '${TMP_ROOT}/b1-tz' '${B1_MOCK_P}'" >/dev/null 2>&1; then
+    fail "#52: restore_boot1_persistence must reject symlinked boot1 target"
+else
+    pass "#52: restore_boot1_persistence rejects symlinked boot1 target fail-closed"
+fi
+
+rm -f "$B1_MOCK_LOG"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; restore_boot1_persistence '${TMP_ROOT}/mmcblk0boot1.img' '${TMP_ROOT}/b1-shaders' '${TMP_ROOT}/b1-psk' '${TMP_ROOT}/b1-tz' '${B1_MOCK_P}'" >/dev/null 2>&1; then
+    assert_eq "$(cat "$B1_MOCK_LOG")" "restore --boot1-image ${TMP_ROOT}/mmcblk0boot1.img --shader-dir ${TMP_ROOT}/b1-shaders --wifi-psk-out ${TMP_ROOT}/b1-psk --timezone-out ${TMP_ROOT}/b1-tz" \
+        "#52: restore_boot1_persistence passes exact locked #54 CLI flags"
+else
+    fail "#52: restore_boot1_persistence failed on valid mmcblk0boot1.img"
+fi
+
+# 12b: supervise.sh --crash-rescue-stock validates numeric window, ignores 2 crashes, triggers on 3rd within 30s, rejects symlinks
+RESCUE_MOCK_BOOT="${TMP_ROOT}/mock-rescue-boot"
+RESCUE_BOOT_LOG="${TMP_ROOT}/mock-rescue-boot.args"
+cat > "$RESCUE_MOCK_BOOT" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "$RESCUE_BOOT_LOG"
+exit 0
+EOF
+chmod 755 "$RESCUE_MOCK_BOOT"
+printf 'TOOB' > "${TMP_ROOT}/p2b-ffx00-stock.bin"
+
+if sh "${INIT_DIR}/supervise.sh" greenlightd "${TMP_ROOT}/sup-badwin.log" 65536 --crash-rescue-stock "${TMP_ROOT}/p2b-ffx00-stock.bin" 30s -- /bin/sh -c 'exit 0' >/dev/null 2>&1; then
+    fail "#52: supervise.sh must reject non-numeric crash-rescue window '30s'"
+else
+    pass "#52: supervise.sh rejects non-numeric crash-rescue window '30s' fail-closed"
+fi
+
+rm -f "$RESCUE_BOOT_LOG"
+GL_SUPERVISE_RUN_DIR="${TMP_ROOT}/sup-r2" GL_SUPERVISE_MAX_RESTARTS=2 GL_SUPERVISE_BACKOFF_MAX=0 GL_BOOT_BIN="$RESCUE_MOCK_BOOT" \
+    sh "${INIT_DIR}/supervise.sh" greenlightd "${TMP_ROOT}/sup-r2.log" 65536 --crash-rescue-stock "${TMP_ROOT}/p2b-ffx00-stock.bin" 30 -- /bin/sh -c 'exit 1' >/dev/null 2>&1
+if [ ! -e "$RESCUE_BOOT_LOG" ]; then
+    pass "#52: supervise.sh 2 crashes do NOT prematurely invoke kexec-stock"
+else
+    fail "#52: supervise.sh 2 crashes prematurely invoked kexec-stock"
+fi
+
+rm -f "$RESCUE_BOOT_LOG"
+GL_SUPERVISE_RUN_DIR="${TMP_ROOT}/sup-r3" GL_SUPERVISE_MAX_RESTARTS=3 GL_SUPERVISE_BACKOFF_MAX=0 GL_BOOT_BIN="$RESCUE_MOCK_BOOT" \
+    sh "${INIT_DIR}/supervise.sh" greenlightd "${TMP_ROOT}/sup-r3.log" 65536 --crash-rescue-stock "${TMP_ROOT}/p2b-ffx00-stock.bin" 30 -- /bin/sh -c 'exit 1' >/dev/null 2>&1
+assert_eq "$(cat "$RESCUE_BOOT_LOG" 2>/dev/null || echo none)" "kexec-stock --ffx00-image ${TMP_ROOT}/p2b-ffx00-stock.bin" \
+    "#52: supervise.sh 3 crashes in <=30s invokes exact kexec-stock --ffx00-image rescue"
+
+ln -s "${TMP_ROOT}/p2b-ffx00-stock.bin" "${TMP_ROOT}/p2b-sym-stock.bin"
+rm -f "$RESCUE_BOOT_LOG"
+GL_SUPERVISE_RUN_DIR="${TMP_ROOT}/sup-rsym" GL_SUPERVISE_MAX_RESTARTS=3 GL_SUPERVISE_BACKOFF_MAX=0 GL_BOOT_BIN="$RESCUE_MOCK_BOOT" \
+    sh "${INIT_DIR}/supervise.sh" greenlightd "${TMP_ROOT}/sup-rsym.log" 65536 --crash-rescue-stock "${TMP_ROOT}/p2b-sym-stock.bin" 30 -- /bin/sh -c 'exit 1' >/dev/null 2>&1
+if [ ! -e "$RESCUE_BOOT_LOG" ]; then
+    pass "#52: supervise.sh rejects symlinked stock rescue image fail-closed"
+else
+    fail "#52: supervise.sh invoked kexec-stock on symlinked stock image"
+fi
+
+# 12c: check_usb_dir_boot_stock triggers on regular boot-stock/greenlight-boot-stock, rejects symlinks & absent stock image
+mkdir -p "${TMP_ROOT}/esc-u1" "${TMP_ROOT}/esc-u2" "${TMP_ROOT}/esc-u3"
+: > "${TMP_ROOT}/esc-u1/boot-stock"
+: > "${TMP_ROOT}/esc-u2/greenlight-boot-stock"
+ln -s "${TMP_ROOT}/esc-u1/boot-stock" "${TMP_ROOT}/esc-u3/boot-stock"
+
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; check_usb_dir_boot_stock '${TMP_ROOT}/esc-u1' '${TMP_ROOT}/p2b-ffx00-stock.bin' '${RESCUE_MOCK_BOOT}' /dev/sdb1" >/dev/null 2>&1; then
+    pass "#52: check_usb_dir_boot_stock triggers on regular boot-stock"
+else
+    fail "#52: check_usb_dir_boot_stock missed regular boot-stock"
+fi
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; check_usb_dir_boot_stock '${TMP_ROOT}/esc-u2' '${TMP_ROOT}/p2b-ffx00-stock.bin' '${RESCUE_MOCK_BOOT}' /dev/sdb1" >/dev/null 2>&1; then
+    pass "#52: check_usb_dir_boot_stock triggers on regular greenlight-boot-stock"
+else
+    fail "#52: check_usb_dir_boot_stock missed regular greenlight-boot-stock"
+fi
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; check_usb_dir_boot_stock '${TMP_ROOT}/esc-u3' '${TMP_ROOT}/p2b-ffx00-stock.bin' '${RESCUE_MOCK_BOOT}' /dev/sdb1" >/dev/null 2>&1; then
+    fail "#52: check_usb_dir_boot_stock must reject symlinked boot-stock"
+else
+    pass "#52: check_usb_dir_boot_stock rejects symlinked boot-stock fail-closed"
+fi
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; check_usb_dir_boot_stock '${TMP_ROOT}/esc-u1' '${TMP_ROOT}/nonexistent-stock.bin' '${RESCUE_MOCK_BOOT}' /dev/sdb1" >/dev/null 2>&1; then
+    fail "#52: check_usb_dir_boot_stock must no-op when stock image absent"
+else
+    pass "#52: check_usb_dir_boot_stock no-ops cleanly when stock image absent (SD-only safe)"
+fi
+
+# ---------------------------------------------------------------------------
+# 13. Drive #2 Initramfs Camera+BT, Atomic PSK Race Fix, Unlabeled USB Settle & Opt-In Auto-Diag
+# ---------------------------------------------------------------------------
+echo "[11/18] Drive #2 camera+BT staging, atomic PSK race fix, unlabeled Live-CD USB & opt-in auto-diag"
+
+# 13a: Static wiring checks for in-tree mzd_cam.c, /init, and build-cmu-image.sh
+CAM_SRC="${REPO_DIR}/bsp/daemons/mzd-cam/mzd_cam.c"
+CAM_SHM_HDR="${REPO_DIR}/bsp/daemons/mzd-cam/cam_shm_rgb565.h"
+if [ -f "$CAM_SRC" ] \
+    && [ -f "$CAM_SHM_HDR" ] \
+    && grep -Fq 'SPDX-License-Identifier: GPL-3.0-or-later' "$CAM_SRC" \
+    && grep -Fq 'VIDIOC_S_FMT' "$CAM_SRC" \
+    && grep -Fq '0x474C5052u' "$CAM_SHM_HDR" \
+    && grep -Fq '/dev/shm/greenlight-camera.bgra' "$CAM_SRC"; then
+    pass "Drive #2/#5: in-tree GPL-3.0 mzd_cam.c sets VIDIOC_S_FMT & publishes GLPR SHM"
+else
+    fail "Drive #2/#5: mzd_cam.c / cam_shm_rgb565.h missing required license, VIDIOC_S_FMT, or GLPR SHM contract"
+fi
+
+if ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/init" \
+    && grep -Fq 'CAMERA_INIT_PRE' "${INIT_DIR}/init" \
+    && grep -Fq 'CAMERA_INIT_POST' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_BT_ALIAS="Mazda Greenlight" GL_BT_MAC="$cp_bt_mac"' "${INIT_DIR}/init" \
+    && grep -Fq 'EXP_BMAC=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0/address' "${INIT_DIR}/init" \
+    && grep -Fq 'ensure_atomic_wifi_psk /run/greenlight/wifi-psk' "${INIT_DIR}/init" \
+    && grep -Fq 'drive-diag.sh' "${INIT_DIR}/init" \
+    && ! grep -Fq '/usr/bin/v4l2-ctl' "${INIT_DIR}/init"; then
+    pass "Drive #2/#5: /init uses driver-owned ADV7182 config (zero racing i2cset, read-only pre/post dump), LAA CARPLAY_IE + GL_BT_MAC/ALIAS, atomic PSK, drive-diag.sh & drops v4l2-ctl"
+else
+    fail "Drive #2/#5: /init still runs racing i2cset, lacks pre/post dump/BT/PSK/diag wiring, or still calls v4l2-ctl"
+fi
+
+BUILD_SH="${REPO_DIR}/bsp/scripts/build-base-image.sh"
+if grep -Fq 'usr/bin/bluetoothctl' "$BUILD_SH" \
+    && grep -Fq 'usr/bin/media-ctl' "$BUILD_SH" \
+    && grep -Fq 'usr/bin/greenlight-v4l2-cam' "$BUILD_SH" \
+    && grep -Fq 'usr/bin/greenlight-persist' "$BUILD_SH" \
+    && grep -Fq 'etc/bluetooth/main.conf' "$BUILD_SH" \
+    && grep -Fq 'AutoEnable = true' "$BUILD_SH" \
+    && grep -Fq 'drive-diag.sh' "$BUILD_SH"; then
+    pass "Drive #2: build-cmu-image.sh stages bluetoothctl, main.conf (AutoEnable), media-ctl, greenlight-v4l2-cam, persist & drive-diag.sh"
+else
+    fail "Drive #2: build-cmu-image.sh missing required RAM initramfs staging or BlueZ main.conf"
+fi
+
+# 13b: P0-C race fix — concurrent ensure_atomic_wifi_psk callers observe the EXACT same PSK & 0600 mode
+PSK_DIR="${TMP_ROOT}/psk-race"
+PSK_FILE="${PSK_DIR}/wifi-psk"
+PSK_LOCK="${PSK_DIR}/wifi-psk.lock"
+PSK_EMPTY_DATA="${PSK_DIR}/empty-data"
+mkdir -p "$PSK_DIR" "$PSK_EMPTY_DATA"
+for idx in 1 2 3 4; do
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; ensure_atomic_wifi_psk '${PSK_FILE}' '${PSK_EMPTY_DATA}' '${PSK_LOCK}'" > "${PSK_DIR}/out-${idx}" &
+done
+wait
+PSK_DISK="$(cat "$PSK_FILE" 2>/dev/null || true)"
+PSK_MATCH_OK=1
+for idx in 1 2 3 4; do
+    got="$(cat "${PSK_DIR}/out-${idx}" 2>/dev/null || true)"
+    if [ -z "$PSK_DISK" ] || [ "$got" != "$PSK_DISK" ]; then
+        PSK_MATCH_OK=0
+    fi
+done
+if [ "$PSK_MATCH_OK" -eq 1 ] && [ ! -d "$PSK_LOCK" ] && ! ls "${PSK_FILE}".tmp.* >/dev/null 2>&1; then
+    pass "Drive #2 P0-C: 4 concurrent ensure_atomic_wifi_psk callers converged on identical CSPRNG PSK with clean lock/tmp"
+else
+    fail "Drive #2 P0-C: concurrent ensure_atomic_wifi_psk diverged or left stale lock/tmp"
+fi
+PSK_PERM="$(stat -c '%a' "$PSK_FILE" 2>/dev/null || stat -f '%Lp' "$PSK_FILE" 2>/dev/null || echo '')"
+assert_eq "$PSK_PERM" "600" "Drive #2 P0-C: ensure_atomic_wifi_psk writes wifi-psk with 0600 permissions"
+
+# 13c: Shared cmuboot-rw.lock mutual exclusion & dead-PID stale lock recovery
+RW_LOCK="${TMP_ROOT}/cmuboot-rw.lock"
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; acquire_cmuboot_rw_lock '${RW_LOCK}' 10 && sleep 1 && release_cmuboot_rw_lock '${RW_LOCK}'" &
+HOLDER_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -f "${RW_LOCK}/pid" ] && break
+    sleep 0.05
+done
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; acquire_cmuboot_rw_lock '${RW_LOCK}' 1" >/dev/null 2>&1; then
+    fail "Drive #2: acquire_cmuboot_rw_lock must block/fail while live holder holds lock"
+else
+    pass "Drive #2: acquire_cmuboot_rw_lock blocks concurrent contender while live holder holds lock"
+fi
+wait "$HOLDER_PID" || true
+if [ ! -d "$RW_LOCK" ]; then
+    pass "Drive #2: release_cmuboot_rw_lock cleaned up lock dir cleanly"
+else
+    fail "Drive #2: lock dir remained after holder exited"
+fi
+mkdir -p "$RW_LOCK"
+printf '999999\n' > "${RW_LOCK}/pid"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; acquire_cmuboot_rw_lock '${RW_LOCK}' 10 && release_cmuboot_rw_lock '${RW_LOCK}'"; then
+    pass "Drive #2: acquire_cmuboot_rw_lock reclaimed stale lock owned by dead PID 999999"
+else
+    fail "Drive #2: acquire_cmuboot_rw_lock failed to reclaim stale lock"
+fi
+
+# 13d: Unlabeled NO NAME single-FAT32 Live-CD USB discovery (Pass 1c) + negative-cached music USB
+D2_DEV="${TMP_ROOT}/d2-dev"
+D2_SEEN="${TMP_ROOT}/d2-probe.seen"
+D2_PROBE_LOG="${TMP_ROOT}/d2-probe.log"
+mkdir -p "$D2_DEV"
+python3 - "$D2_DEV" << 'PYEOF'
+import os, sys
+d = sys.argv[1]
+def make_fat32(path, label):
+    b = bytearray(1024)
+    b[82:87] = b"FAT32"
+    b[71:82] = label.encode("ascii").ljust(11, b" ")[:11]
+    b[510:512] = b"\x55\xaa"
+    with open(path, "wb") as f:
+        f.write(b)
+make_fat32(os.path.join(d, "sda1"), "NO NAME")
+make_fat32(os.path.join(d, "sdb1"), "MUSIC")
+PYEOF
+cat > "${TMP_ROOT}/mock-cmuboot-probe.sh" << EOF
+#!/bin/sh
+echo "\$1" >> "$D2_PROBE_LOG"
+case "\$1" in
+    */sda1) exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "${TMP_ROOT}/mock-cmuboot-probe.sh"
+: > "$D2_SEEN"
+: > "$D2_PROBE_LOG"
+d2_res="$(GL_CMUBOOT_PROBE_CMD="${TMP_ROOT}/mock-cmuboot-probe.sh" sh -c ". '${INIT_DIR}/lib-runtime.sh'; discover_storage_partitions '${D2_DEV}' '${D2_SEEN}'; printf '%s|%s|%s\n' \"\$GL_BOOT_DEV\" \"\$GL_BOOT_DISK\" \"\$GL_USB_MEDIA_DEV\"")"
+assert_eq "$d2_res" "${D2_DEV}/sda1|sda|${D2_DEV}/sdb1" "Drive #2: Pass 1c discovers unlabeled NO NAME Live-CD USB as GL_BOOT_DEV & keeps MUSIC on GL_USB_MEDIA_DEV"
+
+# Negative cache: ordinary music-only stick (no cmu-boot.toml) is probed strictly ONCE across repeated polls
+D2_MUSIC_ONLY="${TMP_ROOT}/d2-music-only"
+D2_SEEN2="${TMP_ROOT}/d2-probe2.seen"
+D2_PROBE_LOG2="${TMP_ROOT}/d2-probe2.log"
+mkdir -p "$D2_MUSIC_ONLY"
+cp "${D2_DEV}/sdb1" "${D2_MUSIC_ONLY}/sdb1"
+cat > "${TMP_ROOT}/mock-cmuboot-probe-neg.sh" << EOF
+#!/bin/sh
+echo "\$1" >> "$D2_PROBE_LOG2"
+exit 1
+EOF
+chmod +x "${TMP_ROOT}/mock-cmuboot-probe-neg.sh"
+: > "$D2_SEEN2"
+: > "$D2_PROBE_LOG2"
+GL_CMUBOOT_PROBE_CMD="${TMP_ROOT}/mock-cmuboot-probe-neg.sh" sh -c ". '${INIT_DIR}/lib-runtime.sh'; discover_storage_partitions '${D2_MUSIC_ONLY}' '${D2_SEEN2}'; discover_storage_partitions '${D2_MUSIC_ONLY}' '${D2_SEEN2}'"
+probe_hits="$(wc -l < "$D2_PROBE_LOG2" | tr -d ' \t\r\n')"
+assert_eq "$probe_hits" "1" "Drive #2: non-boot FAT32 music stick is negatively cached and probed strictly once"
+
+# 13e: drive-diag.sh opt-in marker gating, Reverse-edge ADV7180 dumps & zero-secret snapshot
+DIAG_USB_NO="${TMP_ROOT}/diag-usb-nomarker"
+DIAG_USB_SYM="${TMP_ROOT}/diag-usb-symmarker"
+DIAG_USB_OK="${TMP_ROOT}/diag-usb-armed"
+DIAG_LOGS="${TMP_ROOT}/diag-src-logs"
+DIAG_SHM="${TMP_ROOT}/diag-camera.bgra"
+DIAG_LOCK="${TMP_ROOT}/diag-cmuboot.lock"
+mkdir -p "$DIAG_USB_NO" "$DIAG_USB_SYM" "$DIAG_USB_OK" "$DIAG_LOGS"
+: > "${TMP_ROOT}/decoy-diag-marker"
+ln -s "${TMP_ROOT}/decoy-diag-marker" "${DIAG_USB_SYM}/GREENLIGHT_DRIVE_DIAG"
+: > "${DIAG_USB_OK}/GREENLIGHT_DRIVE_DIAG"
+
+if GL_CMUBOOT_LOCK_DIR="$DIAG_LOCK" sh "${INIT_DIR}/drive-diag.sh" --dir "$DIAG_USB_NO" --once >/dev/null 2>&1 \
+    && [ ! -e "${DIAG_USB_NO}/greenlight-drive-logs" ]; then
+    pass "Drive #2: drive-diag.sh exits 0 with zero writes when GREENLIGHT_DRIVE_DIAG marker is absent"
+else
+    fail "Drive #2: drive-diag.sh failed or wrote logs without GREENLIGHT_DRIVE_DIAG marker"
+fi
+
+if GL_CMUBOOT_LOCK_DIR="$DIAG_LOCK" sh "${INIT_DIR}/drive-diag.sh" --dir "$DIAG_USB_SYM" --once >/dev/null 2>&1 \
+    && [ ! -e "${DIAG_USB_SYM}/greenlight-drive-logs" ]; then
+    pass "Drive #2: drive-diag.sh rejects symlinked GREENLIGHT_DRIVE_DIAG marker fail-closed"
+else
+    fail "Drive #2: drive-diag.sh followed symlinked GREENLIGHT_DRIVE_DIAG marker"
+fi
+
+# Populate mock logs + secret decoys + 64B GLPR camera SHM header (demand=0 initially)
+printf 'daemon boot ok\n' > "${DIAG_LOGS}/greenlightd.log"
+printf '{"dir":"rx","msg_id":"0x01b4","data":"00"}\n' > "${DIAG_LOGS}/greenlight-vip-frames.jsonl"
+printf 'V4L2_CAM_START: dev=/dev/video7\n' > "${DIAG_LOGS}/v4l2_cam.log"
+printf 'wpa_passphrase=SUPER_SECRET_PSK_DO_NOT_COPY\n' > "${DIAG_LOGS}/hostapd.conf"
+printf 'SUPER_SECRET_PSK_DO_NOT_COPY\n' > "${DIAG_LOGS}/wifi-psk"
+printf 'SUPER_SECRET_HOMEKIT_DO_NOT_COPY\n' > "${DIAG_LOGS}/homekit.bin"
+python3 -c 'import struct,sys; open(sys.argv[1],"wb").write(struct.pack("<8I8I", 0x474c5052, 1, 7, 800, 480, 300, 3, 0, 0,0,0,0,0,0,0,0))' "$DIAG_SHM"
+
+cat > "${TMP_ROOT}/mock-i2cdump.sh" << 'EOF'
+#!/bin/sh
+echo "     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f"
+echo "00: 00 c8 04 0c 57 00 02 7f 80 80 00 00 36 7c c0 00"
+echo "10: 0d 2c 00 6d 12 00 00 01 93 f1 00 00 00 40 00 00"
+EOF
+chmod +x "${TMP_ROOT}/mock-i2cdump.sh"
+
+DIAG_STAGE="${TMP_ROOT}/diag-stage"
+DIAG_ADV="${TMP_ROOT}/diag-adv.log"
+GL_CMUBOOT_LOCK_DIR="$DIAG_LOCK" \
+GL_DIAG_STAGE_DIR="$DIAG_STAGE" \
+GL_DIAG_ADV_LOG="$DIAG_ADV" \
+GL_DIAG_REVERSE_FILE="${TMP_ROOT}/no-rev-file" \
+GL_DIAG_GPIO43_FILE="${TMP_ROOT}/no-gpio43-file" \
+GL_DIAG_SHM_CAM="$DIAG_SHM" \
+GL_DIAG_LOG_SRC_DIR="$DIAG_LOGS" \
+GL_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+GL_DIAG_POLL_US=50000 \
+GL_DIAG_FLUSH_TICKS=200 \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$DIAG_USB_OK" >/dev/null 2>&1 &
+DIAG_PID=$!
+
+# Wait for initial startup flush
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -f "${DIAG_USB_OK}/greenlight-drive-logs/latest/adv7180-regs.txt" ] && break
+    sleep 0.1
+done
+# Flip SHM ProjectionHeader.reserved[0] (camera demand) 0 -> 1 (Reverse enter!)
+python3 -c 'import struct,sys; open(sys.argv[1],"wb").write(struct.pack("<8I8I", 0x474c5052, 1, 8, 800, 480, 300, 3, 1, 0,0,0,0,0,0,0,0))' "$DIAG_SHM"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+    grep -Fq '[reverse_settled]' "${DIAG_USB_OK}/greenlight-drive-logs/latest/adv7180-regs.txt" 2>/dev/null && break
+    sleep 0.1
+done
+# Flip SHM demand 1 -> 0 (Reverse exit!)
+python3 -c 'import struct,sys; open(sys.argv[1],"wb").write(struct.pack("<8I8I", 0x474c5052, 1, 9, 800, 480, 300, 3, 0, 0,0,0,0,0,0,0,0))' "$DIAG_SHM"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+    grep -Fq '[reverse_exit]' "${DIAG_USB_OK}/greenlight-drive-logs/latest/adv7180-regs.txt" 2>/dev/null && break
+    sleep 0.1
+done
+kill -TERM "$DIAG_PID" 2>/dev/null || true
+wait "$DIAG_PID" || true
+
+DIAG_OUT="${DIAG_USB_OK}/greenlight-drive-logs/latest"
+if [ -f "${DIAG_OUT}/dmesg.txt" ] \
+    && [ -f "${DIAG_OUT}/camera-pipe.txt" ] \
+    && [ -f "${DIAG_OUT}/bt-wifi-alsa.txt" ] \
+    && [ -f "${DIAG_OUT}/logs/greenlightd.log" ] \
+    && [ -f "${DIAG_OUT}/logs/greenlight-vip-frames.jsonl" ] \
+    && [ -f "${DIAG_OUT}/logs/v4l2_cam.log" ]; then
+    pass "Drive #2: drive-diag.sh writes complete snapshot (dmesg, camera-pipe, bt-wifi-alsa, service logs & VIP JSONL)"
+else
+    fail "Drive #2: drive-diag.sh missing expected snapshot output files in ${DIAG_OUT}"
+fi
+
+if grep -Fq '[startup]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq '[reverse_enter]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq '[reverse_settled]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq '[reverse_exit]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq '[shutdown]' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null \
+    && grep -Fq '00: 00 c8 04 0c 57' "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null; then
+    pass "Drive #2: drive-diag.sh captures startup, reverse_enter, reverse_settled, reverse_exit & shutdown ADV7180 dumps via SHM demand edge"
+else
+    fail "Drive #2: drive-diag.sh missed ADV7180 Reverse transition snapshots: $(cat "${DIAG_OUT}/adv7180-regs.txt" 2>/dev/null || true)"
+fi
+
+if [ ! -e "${DIAG_OUT}/logs/hostapd.conf" ] \
+    && [ ! -e "${DIAG_OUT}/logs/wifi-psk" ] \
+    && [ ! -e "${DIAG_OUT}/logs/homekit.bin" ] \
+    && ! grep -rn 'SUPER_SECRET' "${DIAG_USB_OK}/greenlight-drive-logs" >/dev/null 2>&1; then
+    pass "Drive #2: drive-diag.sh strictly excludes hostapd.conf, wifi-psk & homekit.bin (zero secrets leaked)"
+else
+    fail "Drive #2: drive-diag.sh leaked secret file or credential content!"
+fi
+
+# ---------------------------------------------------------------------------
+# 14. Drive #3 Camera FIM + IN_LOCK Snap, Black Free-Run, ALSA ctl/default.conf & Diag Polish
+# ---------------------------------------------------------------------------
+echo "[12/18] Drive #3 camera FIM + IN_LOCK V-sync snap, black free-run, ALSA ctl/default.conf & diag polish"
+
+# 14a: mzd_cam.c FIM + ADV7182 IN_LOCK snap + cached row RGB565 ping-pong + NTSC std + reserved[2] signal_state
+if grep -Fq '0x009819b0' "$CAM_SRC" \
+    && grep -Fq '0x08000001' "$CAM_SRC" \
+    && grep -Fq 'VIDIOC_SUBSCRIBE_EVENT' "$CAM_SRC" \
+    && grep -Fq 'VIDIOC_DQEVENT' "$CAM_SRC" \
+    && grep -Fq 'V4L2_BUF_FLAG_ERROR' "$CAM_SRC" \
+    && grep -Fq 'V4L2_CAM_RESYNC' "$CAM_SRC" \
+    && grep -Fq 'V4L2_CAM_LOCKED' "$CAM_SRC" \
+    && grep -Fq 'I2C_SLAVE_FORCE' "$CAM_SRC" \
+    && grep -Fq '/dev/i2c-1' "$CAM_SRC" \
+    && grep -Fq 'reserved[2]' "$CAM_SRC" \
+    && grep -Fq 'line_rgb565' "$CAM_SRC" \
+    && grep -Fq 'line_buf' "$CAM_SRC" \
+    && grep -Fq 'V4L2_FIELD_SEQ_BT' "$CAM_SRC" \
+    && grep -Fq 'VIDIOC_S_STD' "$CAM_SRC" \
+    && grep -Fq 'V4L2_STD_NTSC' "$CAM_SRC" \
+    && grep -Fq 'poll(' "$CAM_SRC"; then
+    pass "Drive #3/#5: mzd_cam.c wires cached row RGB565 ping-pong, NTSC-M std, SEQ_BT/TB, FIM, IN_LOCK snap & reserved[2] state"
+else
+    fail "Drive #3/#5: mzd_cam.c missing cached line_rgb565/line_buf, NTSC std, FIM, IN_LOCK I2C poll, or reserved[2] telemetry"
+fi
+
+# 14b: Kernel patch 0012 owns Stock pure black free-run (0x0c=0x02, 0x0d=0x88; zero blue 0x0c=0x36 & zero /init i2cset!)
+ADV_PATCH="${REPO_DIR}/bsp/mazda-gen1/patches/0012-media-adv7180-adv7182-bt656-4-diff-cvbs.patch"
+if [ -f "$ADV_PATCH" ] \
+    && grep -Fq 'ADV7180_DEF_VAL_AUTO_EN' "$ADV_PATCH" \
+    && grep -Fq 'ADV7180_REG_DEF_VALUE_C, 0x88' "$ADV_PATCH" \
+    && ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/init"; then
+    pass "Drive #3/#5: kernel patch 0012 owns Stock black free-run (0x0c=0x02, 0x0d=0x88) with zero racing /init i2cset"
+else
+    fail "Drive #3/#5: missing patch 0012 black free-run registers or /init still runs raw i2cset"
+fi
+
+if grep -Fq '/mnt/cmuboot/GREENLIGHT_DRIVE_DIAG' "${INIT_DIR}/init" \
+    && grep -Fq '/run/greenlight/drive-diag-armed' "${INIT_DIR}/init"; then
+    pass "Drive #3: /init detects regular GREENLIGHT_DRIVE_DIAG in Step 5a-2 and arms verbose CarPlay logging"
+else
+    fail "Drive #3: /init missing Step 5a-2 GREENLIGHT_DRIVE_DIAG -> /run/greenlight/drive-diag-armed auto-verbose hook"
+fi
+
+# 14c: build-cmu-image.sh stages usr/share/alsa/ctl/default.conf (539 B) + fail-closed STAGE gate
+ctl_hits="$(grep -Fc 'usr/share/alsa/ctl/default.conf' "$BUILD_SH" || true)"
+if [ "$ctl_hits" -ge 2 ]; then
+    pass "Drive #3: build-cmu-image.sh stages usr/share/alsa/ctl/default.conf and enforces fail-closed STAGE gate"
+else
+    fail "Drive #3: build-cmu-image.sh missing usr/share/alsa/ctl/default.conf staging or STAGE gate (hits=${ctl_hits})"
+fi
+
+# 14d: drive-diag.sh copies full >512 KiB (900 KiB) VIP JSONL unclipped + BT paired/info/dir listing with zero LinkKey leak
+D3_USB="${TMP_ROOT}/d3-diag-usb"
+D3_LOGS="${TMP_ROOT}/d3-diag-logs"
+D3_BLUEZ="${TMP_ROOT}/d3-diag-bluez"
+D3_STAGE="${TMP_ROOT}/d3-diag-stage"
+D3_ADV="${TMP_ROOT}/d3-diag-adv.log"
+D3_LOCK="${TMP_ROOT}/d3-diag.lock"
+mkdir -p "$D3_USB" "$D3_LOGS" "${D3_BLUEZ}/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05"
+: > "${D3_USB}/GREENLIGHT_DRIVE_DIAG"
+cat > "${D3_BLUEZ}/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05/info" << 'EOF'
+[General]
+Name=Test iPhone
+[LinkKey]
+Key=DEADBEEFCAFEBABE0123456789ABCDEF
+EOF
+python3 - "${D3_LOGS}/greenlight-vip-frames.jsonl" << 'PYEOF'
+import sys
+with open(sys.argv[1], "w") as f:
+    f.write('{"ts_ms":100,"marker":"T0_START"}\n')
+    pad = '{"ts_ms":50000,"dir":"RX","msg_id":"0x011e","data":"' + ("00" * 30) + '"}\n'
+    for _ in range(8500):
+        f.write(pad)
+    f.write('{"ts_ms":90000,"marker":"T90_END"}\n')
+PYEOF
+cat > "${TMP_ROOT}/mock-btctl-d3.sh" << 'EOF'
+#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+        show)
+            echo "Controller 0E:D9:C1:8D:89:37 (public)"
+            echo "	Name: Mazda Greenlight"
+            ;;
+        devices)
+            echo "Device E4:53:41:B8:C2:05 Test iPhone"
+            ;;
+        "devices Paired")
+            echo "Device E4:53:41:B8:C2:05 Test iPhone"
+            ;;
+        info\ *)
+            mac="${line#info }"
+            echo "Device ${mac} (public)"
+            echo "	Name: Test iPhone"
+            echo "	Paired: yes"
+            echo "	Bonded: yes"
+            ;;
+        quit)
+            break
+            ;;
+    esac
+done
+EOF
+chmod +x "${TMP_ROOT}/mock-btctl-d3.sh"
+
+GL_CMUBOOT_LOCK_DIR="$D3_LOCK" \
+GL_DIAG_STAGE_DIR="$D3_STAGE" \
+GL_DIAG_ADV_LOG="$D3_ADV" \
+GL_DIAG_REVERSE_FILE="${TMP_ROOT}/no-rev-d3" \
+GL_DIAG_GPIO43_FILE="${TMP_ROOT}/no-g43-d3" \
+GL_DIAG_SHM_CAM="${TMP_ROOT}/no-shm-d3" \
+GL_DIAG_LOG_SRC_DIR="$D3_LOGS" \
+GL_DIAG_BTCTL_CMD="${TMP_ROOT}/mock-btctl-d3.sh" \
+GL_DIAG_BLUEZ_DIR="$D3_BLUEZ" \
+GL_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$D3_USB" --once >/dev/null 2>&1
+
+D3_VIP_OUT="${D3_USB}/greenlight-drive-logs/latest/logs/greenlight-vip-frames.jsonl"
+D3_VIP_SZ="$(wc -c < "$D3_VIP_OUT" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
+if [ "$D3_VIP_SZ" -gt 700000 ] && grep -Fq 'T0_START' "$D3_VIP_OUT" && grep -Fq 'T90_END' "$D3_VIP_OUT"; then
+    pass "Drive #3: drive-diag.sh preserves full >512 KiB (${D3_VIP_SZ} B) VIP JSONL from T0_START through T90_END"
+else
+    fail "Drive #3: drive-diag.sh clipped VIP JSONL (size=${D3_VIP_SZ} B; missing T0_START or T90_END)"
+fi
+
+D3_BT_OUT="${D3_USB}/greenlight-drive-logs/latest/bt-wifi-alsa.txt"
+if grep -Fq '=== bluetoothctl devices Paired ===' "$D3_BT_OUT" 2>/dev/null \
+    && grep -Fq '=== bluetoothctl info E4:53:41:B8:C2:05 ===' "$D3_BT_OUT" 2>/dev/null \
+    && grep -Fq 'Paired: yes' "$D3_BT_OUT" 2>/dev/null \
+    && grep -Fq '=== /var/lib/bluetooth listing' "$D3_BT_OUT" 2>/dev/null \
+    && grep -Fq 'E4:53:41:B8:C2:05' "$D3_BT_OUT" 2>/dev/null \
+    && ! grep -rn 'DEADBEEFCAFEBABE' "${D3_USB}/greenlight-drive-logs" >/dev/null 2>&1; then
+    pass "Drive #3: drive-diag.sh logs bluetoothctl devices Paired, info <MAC> & BlueZ dir listing with ZERO LinkKey leak"
+else
+    fail "Drive #3: drive-diag.sh missing BT paired/info/listing diagnostics or leaked LinkKey!"
+fi
+
+# ---------------------------------------------------------------------------
+# 15. Drive #4 Camera Zero-Roll / No-1s-Reset, VPU Prewarm SPS Compatibility & Retro Gates
+# ---------------------------------------------------------------------------
+echo "[13/18] Drive #4 camera adi,adv7182 + FIM/0x60 fixes, VPU prewarm SPS compatibility & AGENTS.md retro gates"
+
+DTS_FILE="${REPO_DIR}/bsp/mazda-gen1/imx6q-mazda-cmu.dts"
+if grep -Fq 'compatible = "adi,adv7182";' "$DTS_FILE" \
+    && ! grep -Fq 'compatible = "adi,adv7180";' "$DTS_FILE"; then
+    pass "Drive #4: imx6q-mazda-cmu.dts declares compatible = \"adi,adv7182\" (stops adv7180_set_std 0x00=0x50 clobber)"
+else
+    fail "Drive #4: imx6q-mazda-cmu.dts still declares adi,adv7180 instead of adi,adv7182"
+fi
+
+if grep -Fq 'configure_camera_media_pipeline' "${INIT_DIR}/init" \
+    && grep -Fq 'adv7182 1-0020' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq 'adv7180 1-0020' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]" "${INIT_DIR}/lib-runtime.sh" \
+    && ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/init" \
+    && ! grep -Fq 'i2cset -y -f 1 0x20' "${INIT_DIR}/lib-runtime.sh"; then
+    pass "Drive #4/#5: /init + lib-runtime.sh auto-detect adv7182/adv7180 entity, set ipu2_csi1:0 @1001/30000 NTSC-M nominal, & execute zero raw i2cset writes"
+else
+    fail "Drive #4/#5: /init + lib-runtime.sh missing adv7182 entity detect, @1001/30000 CSI nominal, or still runs raw i2cset"
+fi
+
+if grep -Fq '0x00981970' "$CAM_SRC" \
+    && grep -Fq '0x009819b1' "$CAM_SRC" \
+    && grep -Fq '0x009819b2' "$CAM_SRC" \
+    && grep -Fq '0x009819b3' "$CAM_SRC" \
+    && grep -Fq '0x009819b4' "$CAM_SRC" \
+    && ! grep -Fq 'adv7182_reapply_regs' "$CAM_SRC" \
+    && ! grep -Fq 'adv7182_write_reg' "$CAM_SRC" \
+    && grep -Fq 'cam_resync_policy.h' "$CAM_SRC" \
+    && grep -Fq 'V4L2_CAM_FIM_CAP_REACHED' "$CAM_SRC"; then
+    pass "Drive #4/#5: mzd_cam.c enables V4L2 Fast Switch (0x00981970), tunes FIM controls, drops ALL raw I2C writes & enforces bounded resync policy"
+else
+    fail "Drive #4/#5: mzd_cam.c missing Fast Switch/FIM/bounded policy or still contains raw I2C writes"
+fi
+
+if command -v cc >/dev/null 2>&1; then
+    if cc -std=c11 -Wall -Wextra -Werror -O2 \
+        "${REPO_DIR}/bsp/daemons/mzd-cam/test_cam_resync_policy.c" \
+        -o "${TMP_ROOT}/test_cam_resync_policy" >/dev/null 2>&1 \
+        && "${TMP_ROOT}/test_cam_resync_policy" >/dev/null 2>&1; then
+        pass "Drive #4: bsp/daemons/mzd-cam/test_cam_resync_policy.c host unit tests PASS"
+    else
+        fail "Drive #4: bsp/daemons/mzd-cam/test_cam_resync_policy.c failed to compile or pass"
+    fi
+fi
+
+if command -v c++ >/dev/null 2>&1; then
+    if c++ -std=c++17 -Wall -Wextra -Werror -O2 \
+        "${REPO_DIR}/bsp/daemons/mzd-vpu/test_sps_policy.cpp" \
+        -o "${TMP_ROOT}/test_sps_policy" >/dev/null 2>&1 \
+        && "${TMP_ROOT}/test_sps_policy" >/dev/null 2>&1; then
+        pass "Drive #4: bsp/daemons/mzd-vpu/test_sps_policy.cpp host unit tests PASS (warm prewarmed=1 on compatible 800x480 SPS)"
+    else
+        fail "Drive #4: bsp/daemons/mzd-vpu/test_sps_policy.cpp failed to compile or pass"
+    fi
+fi
+
+AGENTS_MD="${REPO_DIR}/AGENTS.md"
+if grep -Fq 'Zero-Brick Hardware Invariants' "$AGENTS_MD" \
+    && grep -Fq 'mmcblk0p2' "$AGENTS_MD" \
+    && grep -Fq 'FMVSS 111' "$AGENTS_MD" \
+    && grep -Fq 'DRM/GBM/GLES2' "$AGENTS_MD"; then
+    pass "mzd-kit: AGENTS.md encodes all mandatory Zero-Brick, mmcblk0p2, FMVSS 111 Reverse & Direct DRM invariants"
+else
+    fail "mzd-kit: AGENTS.md missing Zero-Brick, mmcblk0p2, FMVSS 111 Reverse, or Direct DRM invariant"
+fi
+
+if grep -Fq 'ln -sf aplay "$STAGE/usr/bin/arecord"' "$BUILD_SH" \
+    && grep -Fq 'ln -sf aplay "$OVL/usr/bin/arecord"' "$BUILD_SH" \
+    && grep -Fq 'usr/bin/arecord' "$BUILD_SH" \
+    && grep -Fq 'readlink "$STAGE/usr/bin/arecord"' "$BUILD_SH"; then
+    pass "Drive #4: build-cmu-image.sh stages 0-byte usr/bin/arecord -> aplay symlink in OVL + RAM initramfs with fail-closed STAGE gate"
+else
+    fail "Drive #4: build-cmu-image.sh missing usr/bin/arecord -> aplay symlink or fail-closed STAGE gate"
+fi
+
+if grep -Fq 'open(dev, O_RDWR | O_NONBLOCK)' "$CAM_SRC" \
+    && grep -Fq 'cam_drain_events_nonblocking' "$CAM_SRC" \
+    && grep -Fq 'poll(&pfd, 1, 0)' "$CAM_SRC" \
+    && grep -Fq 'POLLPRI' "$CAM_SRC"; then
+    pass "Drive #4/#6: mzd_cam.c opens capture device O_NONBLOCK & guards VIDIOC_DQEVENT behind non-blocking poll(POLLPRI, 0)"
+else
+    fail "Drive #4/#6: mzd_cam.c missing O_NONBLOCK open or non-blocking poll(POLLPRI, 0) guard in drain_fim_events"
+fi
+
+if grep -Fq '/usr/bin/amixer -D hw:0 sset "PCM" 127' "${INIT_DIR}/init" \
+    && grep -Fq '/usr/bin/amixer -D hw:0 sset "Line" 4 unmute' "${INIT_DIR}/init" \
+    && ! grep -Fq 'sset "Line" 127' "${INIT_DIR}/init" \
+    && ! grep -Fq 'sset "PCM" 127 unmute' "${INIT_DIR}/init"; then
+    pass "Drive #4 benchfix: /init configures TLV320 via -D hw:0 with PCM 127 (no invalid unmute) & Stock Line 4 (+4 dB, never Line 127)"
+else
+    fail "Drive #4 benchfix: /init still uses -c 0 / PCM unmute / Line 127 (+9 dB) instead of -D hw:0 PCM 127 + Line 4 unmute"
+fi
+
+# ---------------------------------------------------------------------------
+# 16. Drive #5/#6 Camera Stock BT.656-4 Kernel Patch 0012, Zero Racing I2C & 2-Slot RGB565 Ping-Pong SHM
+# ---------------------------------------------------------------------------
+echo "[14/18] Drive #5/#6 ADV7182 kernel patch 0012 (Stock BT.656-4 + diff-CVBS), zero post-STREAMON I2C & 2-slot RGB565 ping-pong SHM"
+
+if [ -f "$ADV_PATCH" ] \
+    && grep -Fq 'ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4' "$ADV_PATCH" \
+    && grep -Fq '0xD5' "$ADV_PATCH" \
+    && grep -Fq 'ADV7182_VSYNC_FIELD_CTL_1_BT656_4' "$ADV_PATCH" \
+    && grep -Fq '0x02' "$ADV_PATCH" \
+    && grep -Fq 'ADV7182_REG_NTSC_V_BIT_BEGIN' "$ADV_PATCH" \
+    && grep -Fq 'ADV7182_NTSC_V_BIT_BEGIN_DEFAULT' "$ADV_PATCH" \
+    && grep -Fq '0x25' "$ADV_PATCH" \
+    && grep -Fq 'ADV7180_NTSC_V_BIT_END_MANUAL_NVEND' "$ADV_PATCH" \
+    && grep -Fq '0x4F' "$ADV_PATCH" \
+    && ! grep -Fq 'ADV7182_NTSC_V_BIT_END_IMX_VSC2' "$ADV_PATCH" \
+    && ! grep -Fq '0x85' "$ADV_PATCH" \
+    && grep -Fq 'ADV7182_REG_DRIVE_STRENGTH' "$ADV_PATCH" \
+    && grep -Fq 'adi,default-input' "$ADV_PATCH" \
+    && grep -Fq 'select_input(state, state->input)' "$ADV_PATCH" \
+    && grep -Fq 'adv7180_select_page(state, 0)' "$ADV_PATCH"; then
+    pass "Drive #6: kernel patch 0012 sets exact Stock Mazda BT.656-4 (0x04=0xD5, 0x31=0x02 NEWAVMODE=0, 0xE5=0x25, 0xE6=0x4F), black free-run, 0xF4=0x00, adi,default-input diff-CVBS & IRQ page-0 restore"
+else
+    fail "Drive #6: kernel patch 0012 missing Stock BT.656-4 (0x04=0xD5, 0x31=0x02, 0xE5=0x25, 0xE6=0x4F) / diff-CVBS / page-0 restore hunks or still contains 0x85 NEWAVMODE"
+fi
+
+if grep -Fq 'adi,force-bt656-4;' "$DTS_FILE" \
+    && grep -Fq 'adi,default-input = <0x0e>;' "$DTS_FILE"; then
+    pass "Drive #5/#6: imx6q-mazda-cmu.dts declares adi,force-bt656-4 & adi,default-input = <0x0e> (diff CVBS AIN1/AIN2)"
+else
+    fail "Drive #5/#6: imx6q-mazda-cmu.dts missing adi,force-bt656-4 or adi,default-input = <0x0e>"
+fi
+
+p12_hits="$(grep -Fc '0012-media-adv7180-adv7182-bt656-4-diff-cvbs.patch' "$BUILD_SH" || true)"
+if [ "$p12_hits" -ge 2 ] \
+    && grep -Fq 'ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4' "$BUILD_SH" \
+    && grep -Fq 'ADV7182_VSYNC_FIELD_CTL_1_BT656_4' "$BUILD_SH" \
+    && grep -Fq 'ADV7182_NTSC_V_BIT_BEGIN_DEFAULT' "$BUILD_SH" \
+    && grep -Fq '! grep -Fq "ADV7182_NTSC_V_BIT_END_IMX_VSC2"' "$BUILD_SH"; then
+    pass "Drive #6: build-cmu-image.sh preflights, applies (--fuzz=0), and fail-closed gates Stock BT.656-4 kernel patch 0012"
+else
+    fail "Drive #6: build-cmu-image.sh missing Stock BT.656-4 patch 0012 wiring or PATCH_GATE_VIOLATION markers (hits=${p12_hits})"
+fi
+
+if grep -Fq 'cam_shm_rgb565.h' "$CAM_SRC" \
+    && grep -Fq 'cam_shm_publish_slot' "$CAM_SRC" \
+    && grep -Fq 'cam_convert_yuv422_row_to_rgb565' "$CAM_SRC" \
+    && grep -Fq 'CAM_SHM_TOTAL_BYTES' "$CAM_SRC" \
+    && grep -Fq 'GL_V4L2_CID_IMX_FIM_TOL_MAX, 2500' "$CAM_SRC" \
+    && grep -Fq 'fps_x10=%u' "$CAM_SRC" \
+    && ! grep -Fq 'adv7182_reapply_regs' "$CAM_SRC" \
+    && ! grep -Fq 'adv7182_write_reg' "$CAM_SRC"; then
+    pass "Drive #5/#6: mzd_cam.c publishes 2-slot 720x480 RGB565 ping-pong SHM with FIM TOL_MAX=2500, fps_x10 telemetry & ZERO raw I2C writes"
+else
+    fail "Drive #5/#6: mzd_cam.c missing RGB565 ping-pong SHM, FIM TOL_MAX=2500, fps_x10 telemetry, or still performs raw I2C writes"
+fi
+
+if command -v cc >/dev/null 2>&1; then
+    if cc -std=c11 -Wall -Wextra -Werror -O2 \
+        "${REPO_DIR}/bsp/daemons/mzd-cam/test_cam_shm_rgb565.c" \
+        -o "${TMP_ROOT}/test_cam_shm_rgb565" >/dev/null 2>&1 \
+        && "${TMP_ROOT}/test_cam_shm_rgb565" >/dev/null 2>&1; then
+        pass "Drive #5/#6: bsp/daemons/mzd-cam/test_cam_shm_rgb565.c host unit tests PASS (RGB565 LUT, 64B header, 2-slot ping-pong isolation)"
+    else
+        fail "Drive #5/#6: bsp/daemons/mzd-cam/test_cam_shm_rgb565.c failed to compile or pass"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 17. Drive #6 /dev/video6 (CSI1->IC_PRP->IC_PRPVF), CKO2 12MHz Pin, Stock Mic Gain & Audio/Clock Diag
+# ---------------------------------------------------------------------------
+echo "[15/18] Drive #6 /dev/video6 unconditional zero-roll pipeline, CKO2 12MHz pin, Stock mic gain & audio/clock diag"
+
+if grep -Fq '[ -c /dev/video6 ]' "${INIT_DIR}/init" \
+    && grep -Fq 'configure_camera_media_pipeline auto /usr/bin/media-ctl "$cam_mode_out"' "${INIT_DIR}/init" \
+    && grep -Fq "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_vdic':0[1]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_vdic':2->'ipu2_ic_prp':0[1]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq "'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq '"$cam_bin" --camera-sock /run/mzd/camera.sock /dev/video6' "${INIT_DIR}/init" \
+    && ! grep -Fq '/dev/video7' "${INIT_DIR}/init"; then
+    pass "Drive #6/#68: /init wires /dev/video6 via configure_camera_media_pipeline (VDIC 60p + weave 30i fallback), explicitly disables /dev/video7 & launches mzd-cam/greenlight-v4l2-cam /dev/video6"
+else
+    fail "Drive #6/#68: /init or lib-runtime.sh missing /dev/video6 VDIC/weave media-ctl pipeline, /dev/video7 disable, or /dev/video6 launch"
+fi
+
+if grep -Fq '#define DEFAULT_DEV "/dev/video6"' "$CAM_SRC" \
+    && grep -Fq 'V4L2_FIELD_INTERLACED_BT' "$CAM_SRC" \
+    && grep -Fq 'open_v4l_subdev_by_names' "$CAM_SRC" \
+    && grep -Fq 'is_v4l_subdev_entry' "$CAM_SRC" \
+    && grep -Fq '"ipu2_csi1"' "$CAM_SRC" \
+    && grep -Fq '"adv7182 1-0020"' "$CAM_SRC" \
+    && grep -Fq 'V4L2_CAM_FIM: standby via=csi_ic' "$CAM_SRC"; then
+    pass "Drive #6: mzd_cam.c defaults to /dev/video6 (INTERLACED_BT) with quiet subdev FIM/Fast-Switch fallback & zero warning spam"
+else
+    fail "Drive #6: mzd_cam.c missing /dev/video6 default, INTERLACED_BT, or subdev FIM/Fast-Switch fallback"
+fi
+
+if grep -Fq 'IMX6QDL_CLK_CKO1_SEL' "$DTS_FILE" \
+    && grep -Fq 'IMX6QDL_CLK_CKO>,' "$DTS_FILE" \
+    && grep -Fq 'IMX6QDL_CLK_CKO1>,' "$DTS_FILE" \
+    && grep -Fq 'IMX6QDL_CLK_CKO2_SEL' "$DTS_FILE" \
+    && grep -Fq 'IMX6QDL_CLK_CKO2>;' "$DTS_FILE" \
+    && grep -Fq 'IMX6QDL_CLK_OSC>;' "$DTS_FILE" \
+    && grep -Fq '<12000000>;' "$DTS_FILE" \
+    && grep -Fq 'clocks = <&clks IMX6QDL_CLK_CKO2>;' "$DTS_FILE" \
+    && grep -Fq 'system-clock-fixed;' "$DTS_FILE" \
+    && grep -Fq '*" 57 "*" 201 "*" 198 "*" 200 "*' "$BUILD_SH" \
+    && grep -Fq 'must NEVER reparent CKO to CKO2(200)' "$BUILD_SH"; then
+    pass "Drive #6: DTS pins CKO2_SEL->OSC @ 12 MHz + binds sound_codec CKO2 (keeping CKO->CKO1->CKIL 32.768 kHz untouched) with DTB gate"
+else
+    fail "Drive #6: DTS or build-cmu-image.sh missing CKO2 12 MHz pin, sound_codec CKO2 binding, or CKO->CKO1->CKIL safety guard"
+fi
+
+if grep -Fq "cset \"name='PGA Capture Volume'\" 0,0" "${INIT_DIR}/init" \
+    && grep -Fq "cset \"name='PGA Capture Switch'\" on,on" "${INIT_DIR}/init" \
+    && grep -Fq "cset \"name='Left PGA Mixer Line1L Switch'\" on" "${INIT_DIR}/init" \
+    && grep -Fq "cset \"name='Right PGA Mixer Line1R Switch'\" on" "${INIT_DIR}/init"; then
+    pass "Drive #6: /init sets exact Stock Mazda mic capture gain (PGA 0,0 = 0 dB, PGA Switch on,on, Line1L/1R on)"
+else
+    fail "Drive #6: /init missing exact Stock Mazda mic capture amixer cset controls"
+fi
+
+D6_USB="${TMP_ROOT}/d6-diag-usb"
+D6_LOGS="${TMP_ROOT}/d6-diag-logs"
+D6_STAGE="${TMP_ROOT}/d6-diag-stage"
+D6_ADV="${TMP_ROOT}/d6-diag-adv.log"
+D6_LOCK="${TMP_ROOT}/d6-diag.lock"
+D6_CLK="${TMP_ROOT}/d6-clk-summary"
+mkdir -p "$D6_USB" "$D6_LOGS"
+: > "${D6_USB}/GREENLIGHT_DRIVE_DIAG"
+cat > "${TMP_ROOT}/mock-codec-i2cdump.sh" << 'EOF'
+#!/bin/sh
+echo "     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f"
+echo "00: 00 00 00 10 04 00 00 00 00 00 00 01 00 00 00 00"
+EOF
+cat > "${TMP_ROOT}/mock-ccosr.sh" << 'EOF'
+#!/bin/sh
+echo "0x012E008E"
+EOF
+cat > "$D6_CLK" << 'EOF'
+   clock                          enable_cnt  prepare_cnt        rate
+   osc                                     5            5    24000000
+      cko2_sel                             1            1    24000000
+         cko2_podf                         1            1    12000000
+            cko2                           1            1    12000000
+   ckil                                    1            1       32768
+      cko1_sel                             1            1       32768
+         cko1                              1            1       32768
+            cko                            1            1       32768
+   pll4_audio                              1            1   663552000
+      ssi1                                 1            1    60322909
+   unrelated_gpu_clk                       0            0   528000000
+EOF
+chmod +x "${TMP_ROOT}/mock-codec-i2cdump.sh" "${TMP_ROOT}/mock-ccosr.sh"
+
+GL_CMUBOOT_LOCK_DIR="$D6_LOCK" \
+GL_DIAG_STAGE_DIR="$D6_STAGE" \
+GL_DIAG_ADV_LOG="$D6_ADV" \
+GL_DIAG_REVERSE_FILE="${TMP_ROOT}/no-rev-d6" \
+GL_DIAG_GPIO43_FILE="${TMP_ROOT}/no-g43-d6" \
+GL_DIAG_SHM_CAM="${TMP_ROOT}/no-shm-d6" \
+GL_DIAG_LOG_SRC_DIR="$D6_LOGS" \
+GL_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+GL_DIAG_CODEC_I2CDUMP_CMD="${TMP_ROOT}/mock-codec-i2cdump.sh" \
+GL_DIAG_CCOSR_CMD="${TMP_ROOT}/mock-ccosr.sh" \
+GL_DIAG_CLK_SUMMARY="$D6_CLK" \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$D6_USB" --once >/dev/null 2>&1
+
+D6_OUT="${D6_USB}/greenlight-drive-logs/latest"
+if grep -Fq '=== TLV320AIC310x I2C dump (i2cdump -y -f 0 0x18 b) ===' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq '00: 00 00 00 10 04' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq '=== CCM_CCOSR (devmem 0x020c4060) ===' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq '0x012E008E' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq '=== clk_summary (cko|ssi1|pll4) ===' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'cko2' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'pll4_audio' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'ssi1' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && ! grep -Fq 'unrelated_gpu_clk' "${D6_OUT}/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'active camera node (/dev/video6:' "${D6_OUT}/camera-pipe.txt" 2>/dev/null; then
+    pass "Drive #6: drive-diag.sh logs TLV320 0x18 dump, CCM_CCOSR, filtered cko|ssi1|pll4 clk_summary & /dev/video6 camera pipe"
+else
+    fail "Drive #6: drive-diag.sh missing TLV320 0x18, CCM_CCOSR, clk_summary, or /dev/video6 camera-pipe diagnostics"
+fi
+
+# ---------------------------------------------------------------------------
+# 18. Drive #7: Patch 0013 SSI1 Reset, Full-Scan Quiet Wi-Fi Channel,
+#     3-Hour Flight-Recorder Logging, Crash Archives & v4l2-cam Timestamps
+# ---------------------------------------------------------------------------
+echo "[16/18] Drive #7 SSI1 reset, Wi-Fi auto-channel, flight-recorder telemetry & crash archives"
+
+# 18a: Patch 0013 + build-cmu-image.sh fail-closed gate
+P0013="${REPO_DIR}/bsp/mazda-gen1/patches/0013-asoc-fsl-ssi-reset-stale-registers-on-probe.patch"
+if [ -f "$P0013" ] \
+    && grep -Fq 'fsl_ssi_imx_reset_stale_regs' "$P0013" \
+    && grep -Fq 'writel(0, iomem + REG_SSI_SCR);' "$P0013" \
+    && grep -Fq 'writel(0, iomem + REG_SSI_STCR);' "$P0013" \
+    && grep -Fq 'writel(0, iomem + REG_SSI_SRCR);' "$P0013" \
+    && grep -Fq '0013-asoc-fsl-ssi-reset-stale-registers-on-probe.patch' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq 'PATCH_GATE_VIOLATION: 0013' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
+    pass "Drive #7: Patch 0013 resets stale i.MX SSI1 Dual-FIFO regs pre-regmap & wired into build-cmu-image.sh gate"
+else
+    fail "Drive #7: Patch 0013 or build-cmu-image.sh fail-closed gate missing!"
+fi
+
+# 18b: select_quiet_wifi_channel() ±20 MHz overlap scoring + tie-break 6 -> 11 -> 1 (center Ch 6 preferred)
+# shellcheck source=../bsp/mazda-gen1/init/lib-runtime.sh
+. "${INIT_DIR}/lib-runtime.sh"
+D7_GARAGE=$(printf 'BSS f4:1e:57:60:d0:b8(on wlan0)\n\tfreq: 2422\n\tsignal: -55.00 dBm\n\tSSID: Home1\nBSS f6:1e:57:60:e0:b8(on wlan0)\n\tfreq: 2422\n\tsignal: -56.00 dBm\n\tSSID: Home2\n' | select_quiet_wifi_channel)
+assert_eq "$D7_GARAGE" "selected=11 ch1=2/-55 ch6=2/-55 ch11=0/none" \
+    "Drive #7: Ch 3 (2422 MHz @ -55 dBm) overlaps Ch 1 & Ch 6 (±20 MHz) and selects clean Ch 11"
+
+D7_EMPTY=$(printf '' | select_quiet_wifi_channel)
+assert_eq "$D7_EMPTY" "selected=6 ch1=0/none ch6=0/none ch11=0/none" \
+    "Drive #9: empty Wi-Fi scan tie-breaks deterministically 6 -> 11 -> 1 to center Ch 6"
+
+D7_TIE16=$(printf 'BSS aa:11:22:33:44:55(on wlan0)\n\tfreq: 2462\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
+assert_eq "$D7_TIE16" "selected=6 ch1=0/none ch6=0/none ch11=1/-50" \
+    "Drive #9: Ch 11 congested with Ch 1 & Ch 6 empty tie-breaks 6 -> 11 -> 1 to center Ch 6 (not edge Ch 1)"
+
+D9_TIE111=$(printf 'BSS aa:11:22:33:44:66(on wlan0)\n\tfreq: 2437\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
+assert_eq "$D9_TIE111" "selected=11 ch1=0/none ch6=1/-50 ch11=0/none" \
+    "Drive #9: Ch 6 congested with Ch 1 & Ch 11 empty tie-breaks 6 -> 11 -> 1 to Ch 11"
+
+D9_ONLY1=$(printf 'BSS aa:11:22:33:44:66(on wlan0)\n\tfreq: 2437\n\tsignal: -50.00 dBm\nBSS aa:11:22:33:44:77(on wlan0)\n\tfreq: 2462\n\tsignal: -50.00 dBm\n' | select_quiet_wifi_channel)
+assert_eq "$D9_ONLY1" "selected=1 ch1=0/none ch6=1/-50 ch11=1/-50" \
+    "Drive #9: Ch 6 & Ch 11 congested with Ch 1 clean selects Ch 1"
+
+D7_PICK6=$(printf 'BSS aa:01:02:03:04:05(on wlan0)\n\tfreq: 2462\n\tsignal: -52.00 dBm\nBSS aa:01:02:03:04:06(on wlan0)\n\tfreq: 2412\n\tsignal: -58.00 dBm\nBSS aa:01:02:03:04:07(on wlan0)\n\tfreq: 2437\n\tsignal: -85.00 dBm\n' | select_quiet_wifi_channel)
+assert_eq "$D7_PICK6" "selected=6 ch1=1/-58 ch6=1/-85 ch11=1/-52" \
+    "Drive #7: Ch 11 & Ch 1 strong vs Ch 6 weak selects Ch 6"
+
+# 18c: /init fast-boot Ch 6 default (opt-in scan), zero-DAD wlan0, and persisted static_lease udhcpd wiring
+SCAN_LINE=$(grep -n 'iw dev wlan0 scan' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+PERSIST_WAIT_LINE=$(grep -n '\[ -f /run/greenlight/persist-ready \]' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+NODAD_LINE=$(grep -n 'configure_wlan0_ipv6_nodad' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+WLAN_UP_LINE=$(grep -n 'ip link set wlan0 up' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+HOSTAPD_LINE=$(grep -n '/usr/sbin/hostapd -B' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+if grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
+    && grep -Fq '/run/greenlight/wifi-channel' "${INIT_DIR}/init" \
+    && grep -Fq '/run/greenlight/wifi-auto-channel' "${INIT_DIR}/init" \
+    && grep -Fq 'WIFI_AUTO_CHANNEL:' "${INIT_DIR}/init" \
+    && grep -Fq 'WIFI_CH="6"' "${INIT_DIR}/init" \
+    && grep -Fq 'cp_channel="${GL_WIFI_CHANNEL:-6}"' "${INIT_DIR}/init" \
+    && grep -Fq 'if [ "$GL_WIFI_AUTO_CHANNEL" = "1" ]; then' "${INIT_DIR}/init" \
+    && grep -Fq 'generate_udhcpd_conf /tmp/udhcpd.conf' "${INIT_DIR}/init" \
+    && grep -Fq 'udhcpd_fast_args /bin/udhcpd' "${INIT_DIR}/init" \
+    && [ -n "$SCAN_LINE" ] && [ -n "$PERSIST_WAIT_LINE" ] && [ "$SCAN_LINE" -lt "$PERSIST_WAIT_LINE" ] \
+    && [ -n "$NODAD_LINE" ] && [ -n "$WLAN_UP_LINE" ] && [ "$NODAD_LINE" -lt "$WLAN_UP_LINE" ] \
+    && [ -n "$HOSTAPD_LINE" ] && [ "$NODAD_LINE" -lt "$HOSTAPD_LINE" ]; then
+    pass "Wave2 Fast-Boot: /init defaults to instant Ch 6 (opt-in scan before persist-ready), sets wlan0 IPv6 nodad before UP/hostapd & builds static_lease udhcpd.conf"
+else
+    fail "Wave2 Fast-Boot: /init missing fast Ch 6 default, opt-in scan guard, nodad ordering, or static_lease udhcpd wiring (scan=${SCAN_LINE}, persist=${PERSIST_WAIT_LINE}, nodad=${NODAD_LINE}, up=${WLAN_UP_LINE}, hostapd=${HOSTAPD_LINE})"
+fi
+
+# 18c-2: parse_cmdline defaults fast Ch 6 with auto-channel OFF, and validates overrides fail-closed
+W2_CMD_DEF="${TMP_ROOT}/w2-cmdline-default"
+printf 'console=ttymxc1,115200 root=/dev/ram0\n' > "$W2_CMD_DEF"
+parse_cmdline "$W2_CMD_DEF"
+assert_eq "$GL_WIFI_CHANNEL" "6" "Wave2 Fast-Boot: default GL_WIFI_CHANNEL is 6"
+assert_eq "$GL_WIFI_AUTO_CHANNEL" "0" "Wave2 Fast-Boot: default GL_WIFI_AUTO_CHANNEL is 0 (zero blocking scan)"
+
+W2_CMD_OPT="${TMP_ROOT}/w2-cmdline-opt"
+printf 'console=ttymxc1 greenlight.wifi_channel=11 greenlight.wifi_auto_channel=1\n' > "$W2_CMD_OPT"
+parse_cmdline "$W2_CMD_OPT"
+assert_eq "$GL_WIFI_CHANNEL" "11" "Wave2 Fast-Boot: greenlight.wifi_channel=11 override accepted"
+assert_eq "$GL_WIFI_AUTO_CHANNEL" "1" "Wave2 Fast-Boot: greenlight.wifi_auto_channel=1 opt-in accepted"
+
+W2_CMD_ENV="${TMP_ROOT}/w2-cmdline-env"
+printf 'GL_WIFI_CHANNEL=1 GL_WIFI_AUTO_CHANNEL=1\n' > "$W2_CMD_ENV"
+parse_cmdline "$W2_CMD_ENV"
+assert_eq "$GL_WIFI_CHANNEL" "1" "Wave2 Fast-Boot: GL_WIFI_CHANNEL=1 token accepted"
+assert_eq "$GL_WIFI_AUTO_CHANNEL" "1" "Wave2 Fast-Boot: GL_WIFI_AUTO_CHANNEL=1 token accepted"
+
+W2_CMD_BAD="${TMP_ROOT}/w2-cmdline-bad"
+printf 'greenlight.wifi_channel=3 greenlight.wifi_auto_channel=yes\n' > "$W2_CMD_BAD"
+parse_cmdline "$W2_CMD_BAD"
+assert_eq "$GL_WIFI_CHANNEL" "6" "Wave2 Fast-Boot: invalid non-1/6/11 channel fails closed to Ch 6"
+assert_eq "$GL_WIFI_AUTO_CHANNEL" "0" "Wave2 Fast-Boot: non-1 wifi_auto_channel fails closed to 0"
+
+# 18c-3: configure_wlan0_ipv6_nodad writes 0 strictly to all 5 wlan0 IPv6 DAD knobs
+W2_IPV6_DIR="${TMP_ROOT}/w2-ipv6-wlan0"
+mkdir -p "$W2_IPV6_DIR"
+for k in disable_ipv6 accept_dad dad_transmits enhanced_dad autoconf; do
+    printf '1\n' > "${W2_IPV6_DIR}/${k}"
+done
+configure_wlan0_ipv6_nodad "$W2_IPV6_DIR"
+W2_NODAD_OK=1
+for k in disable_ipv6 accept_dad dad_transmits enhanced_dad autoconf; do
+    v=$(cat "${W2_IPV6_DIR}/${k}" 2>/dev/null || echo "err")
+    [ "$v" = "0" ] || W2_NODAD_OK=0
+done
+assert_eq "$W2_NODAD_OK" "1" "Wave2 Fast-Boot: configure_wlan0_ipv6_nodad sets disable_ipv6/accept_dad/dad_transmits/enhanced_dad/autoconf=0"
+
+# 18c-4: generate_udhcpd_conf validates, deduplicates, caps static_lease entries & rejects symlinks
+W2_BASE_CONF="${TMP_ROOT}/w2-base-udhcpd.conf"
+cat > "$W2_BASE_CONF" << 'EOF'
+interface wlan0
+start 192.168.100.100
+end 192.168.100.200
+opt subnet 255.255.255.0
+opt lease 86400
+lease_file /var/lib/misc/udhcpd.leases
+static_lease 00:11:22:33:44:55 192.168.100.199
+EOF
+W2_LEASES="${TMP_ROOT}/w2-dhcp-leases.txt"
+cat > "$W2_LEASES" << 'EOF'
+# comment line
+6A:0D:1B:DE:67:F8 192.168.100.103
+6a:0d:1b:de:67:f8 192.168.100.104
+02:aa:bb:cc:dd:01 192.168.100.103
+02:aa:bb:cc:dd:02 192.168.100.105
+01:00:5e:00:00:fb 192.168.100.106
+00:00:00:00:00:00 192.168.100.107
+02:aa:bb:cc:dd:03 192.168.100.1
+02:aa:bb:cc:dd:04 192.168.100.201
+02:aa:bb:cc:dd:05 198.51.100.5
+EOF
+W2_OUT_CONF="${TMP_ROOT}/w2-runtime-udhcpd.conf"
+generate_udhcpd_conf "$W2_OUT_CONF" "$W2_LEASES" "$W2_BASE_CONF" 8
+W2_STATIC_LINES=$(grep -E '^static_lease ' "$W2_OUT_CONF" || true)
+W2_EXPECTED_STATIC=$(printf 'static_lease 6a:0d:1b:de:67:f8 192.168.100.103\nstatic_lease 02:aa:bb:cc:dd:02 192.168.100.105')
+assert_eq "$W2_STATIC_LINES" "$W2_EXPECTED_STATIC" \
+    "Wave2 Fast-Boot: generate_udhcpd_conf normalizes MACs, deduplicates MAC+IP, and drops multicast/zero/out-of-pool entries"
+if grep -Fq 'auto_time 15' "$W2_OUT_CONF" && grep -Fq 'pidfile /run/greenlight/udhcpd.pid' "$W2_OUT_CONF"; then
+    pass "Wave2 Fast-Boot: generate_udhcpd_conf injects auto_time 15 & pidfile /run/greenlight/udhcpd.pid"
+else
+    fail "Wave2 Fast-Boot: generate_udhcpd_conf missing auto_time 15 or pidfile"
+fi
+
+W2_SYM_LEASES="${TMP_ROOT}/w2-dhcp-leases-sym.txt"
+ln -sf "$W2_LEASES" "$W2_SYM_LEASES"
+W2_OUT_SYM="${TMP_ROOT}/w2-runtime-udhcpd-sym.conf"
+generate_udhcpd_conf "$W2_OUT_SYM" "$W2_SYM_LEASES" "$W2_BASE_CONF" 8
+W2_SYM_STATIC=$(grep -E '^static_lease ' "$W2_OUT_SYM" || true)
+assert_eq "$W2_SYM_STATIC" "" "Wave2 Fast-Boot: generate_udhcpd_conf refuses symlinked dhcp-leases.txt fail-closed"
+
+# 18c-5: udhcpd_fast_args detects BusyBox `-a MSEC` capability cleanly
+W2_MOCK_UDHCPD_NEW="${TMP_ROOT}/w2-udhcpd-new"
+cat > "$W2_MOCK_UDHCPD_NEW" << 'EOF'
+#!/bin/sh
+echo "Usage: udhcpd [-fS] [-I ADDR] [-a MSEC] [CONFFILE]" >&2
+EOF
+chmod +x "$W2_MOCK_UDHCPD_NEW"
+assert_eq "$(udhcpd_fast_args "$W2_MOCK_UDHCPD_NEW")" "-a 0" \
+    "Wave2 Fast-Boot: udhcpd_fast_args emits '-a 0' when BusyBox udhcpd advertises -a"
+
+W2_MOCK_UDHCPD_OLD="${TMP_ROOT}/w2-udhcpd-old"
+cat > "$W2_MOCK_UDHCPD_OLD" << 'EOF'
+#!/bin/sh
+echo "Usage: udhcpd [-fS] [-I ADDR] [CONFFILE]" >&2
+EOF
+chmod +x "$W2_MOCK_UDHCPD_OLD"
+assert_eq "$(udhcpd_fast_args "$W2_MOCK_UDHCPD_OLD")" "" \
+    "Wave2 Fast-Boot: udhcpd_fast_args returns empty cleanly when BusyBox udhcpd lacks -a"
+
+# 18d: supervise.sh crash archives on non-zero exit (never overwritten across rapid restarts)
+D7_CRASH_DIR="${TMP_ROOT}/d7-crashes"
+D7_SUP_RUN="${TMP_ROOT}/d7-sup-run"
+D7_SUP_LOG="${TMP_ROOT}/d7-sup.log"
+mkdir -p "$D7_CRASH_DIR" "$D7_SUP_RUN"
+cat > "${TMP_ROOT}/d7-mock-dmesg.sh" << 'EOF'
+#!/bin/sh
+echo "[   12.345] MOCK_DMESG_LINE_FOR_CRASH_ARCHIVE"
+EOF
+chmod +x "${TMP_ROOT}/d7-mock-dmesg.sh"
+GL_SUPERVISE_RUN_DIR="$D7_SUP_RUN" \
+GL_SUPERVISE_CRASH_DIR="$D7_CRASH_DIR" \
+GL_SUPERVISE_DMESG_CMD="${TMP_ROOT}/d7-mock-dmesg.sh" \
+GL_SUPERVISE_MAX_RESTARTS=2 \
+GL_SUPERVISE_BACKOFF_MAX=1 \
+    sh "${INIT_DIR}/supervise.sh" d7-vpu "$D7_SUP_LOG" 65536 -- /bin/sh -c 'echo "VPU_FATAL_BOOM"; exit 42' >/dev/null 2>&1
+D7_CR_COUNT=$(ls -1 "${D7_CRASH_DIR}"/crash-d7-vpu-*.txt 2>/dev/null | wc -l | tr -d ' \t\r\n')
+D7_CR_FIRST=$(ls -1 "${D7_CRASH_DIR}"/crash-d7-vpu-*.txt 2>/dev/null | head -n 1 || true)
+if [ "$D7_CR_COUNT" -eq 2 ] \
+    && [ -n "$D7_CR_FIRST" ] \
+    && grep -Fq 'CRASH_ARCHIVE: service=d7-vpu' "$D7_CR_FIRST" \
+    && grep -Fq 'exit_code=42' "$D7_CR_FIRST" \
+    && grep -Fq 'VPU_FATAL_BOOM' "$D7_CR_FIRST" \
+    && grep -Fq 'MOCK_DMESG_LINE_FOR_CRASH_ARCHIVE' "$D7_CR_FIRST"; then
+    pass "Drive #7: supervise.sh preserves distinct crash archives (rc + log tail + dmesg tail) on repeated non-zero exits"
+else
+    fail "Drive #7: supervise.sh crash archive failed (count=${D7_CR_COUNT}, first=${D7_CR_FIRST})"
+fi
+
+# Clean rc=0 exit must NOT create a crash archive
+D7_CLEAN_CR="${TMP_ROOT}/d7-clean-crashes"
+mkdir -p "$D7_CLEAN_CR"
+GL_SUPERVISE_RUN_DIR="$D7_SUP_RUN" \
+GL_SUPERVISE_CRASH_DIR="$D7_CLEAN_CR" \
+GL_SUPERVISE_MAX_RESTARTS=1 \
+    sh "${INIT_DIR}/supervise.sh" d7-ok "${TMP_ROOT}/d7-ok.log" 65536 -- /bin/sh -c 'exit 0' >/dev/null 2>&1
+if [ -z "$(ls -1 "${D7_CLEAN_CR}"/crash-*.txt 2>/dev/null || true)" ]; then
+    pass "Drive #7: supervise.sh does NOT emit crash archive on clean rc=0 exit"
+else
+    fail "Drive #7: supervise.sh unexpectedly emitted crash archive on rc=0 exit"
+fi
+
+# 18e: drive-diag.sh per-boot rotation (boot-001..boot-004 keeping max 3), 4 MiB retention,
+#      telemetry.jsonl JSON validity (all 24 fields), zero I2C/BT hammering on periodic ticks,
+#      first-audio heavy probe, and immediate crash archive flush!
+D7_USB="${TMP_ROOT}/d7-usb"
+D7_LOGS="${TMP_ROOT}/d7-logs"
+D7_RUN="${TMP_ROOT}/d7-run"
+D7_WLCORE="${TMP_ROOT}/d7-wlcore"
+D7_THERM="${TMP_ROOT}/d7-thermal"
+D7_PCM="${TMP_ROOT}/d7-pcm-status"
+D7_AUTOCH="${TMP_ROOT}/d7-wifi-auto-channel"
+D7_WIFICH="${TMP_ROOT}/d7-wifi-channel"
+D7_CODEC_CNT="${TMP_ROOT}/d7-codec-count"
+mkdir -p "$D7_USB" "$D7_LOGS" "$D7_RUN" "${D7_WLCORE}/phy0/wlcore"
+: > "${D7_USB}/GREENLIGHT_DRIVE_DIAG"
+echo "WIFI_AUTO_CHANNEL: selected=11 ch1=2/-55 ch6=2/-55 ch11=0/none elapsed_ms=185" > "$D7_AUTOCH"
+echo "11" > "$D7_WIFICH"
+echo "54321" > "$D7_THERM"
+echo "state: PREPARED" > "$D7_PCM"
+echo "1234" > "${D7_RUN}/greenlightd.pid"
+echo "5678" > "${D7_RUN}/greenlight-vpu.pid"
+echo "9999" > "${D7_RUN}/supervise-greenlightd.pid"
+echo "17" > "${D7_WLCORE}/phy0/wlcore/retry_count"
+echo "2" > "${D7_WLCORE}/phy0/wlcore/excessive_retries"
+cat > "${D7_WLCORE}/phy0/wlcore/driver_state" << 'EOF'
+tx_blocks_available = 40
+sg_enabled = 1
+ap_fw_ps_map = 0x0
+recovery_count = 0
+EOF
+cat > "${TMP_ROOT}/d7-mock-iw.sh" << 'EOF'
+#!/bin/sh
+if [ "$3" = "info" ]; then
+    echo "Interface wlan0"
+    echo "	channel 11 (2462 MHz), width: 20 MHz, center1: 2462 MHz"
+    echo "	txpower 20.00 dBm"
+elif [ "$3" = "station" ]; then
+    echo "Station 96:47:2c:7f:06:71 (on wlan0)"
+    echo "	inactive time:	30 ms"
+    echo "	rx packets:	21815"
+    echo "	tx packets:	8712"
+    echo "	tx retries:	26"
+    echo "	tx failed:	1"
+    echo "	rx drop misc:	0"
+    echo "	signal avg:	-50 dBm"
+    echo "	rx bitrate:	52.0 MBit/s MCS 5"
+fi
+EOF
+cat > "${TMP_ROOT}/d7-mock-ssi1.sh" << 'EOF'
+#!/bin/sh
+echo "SCR(0x02028010)=0x0000105b STCR(0x0202801c)=0x0000028d SRCR(0x02028020)=0x0000020d CCM_CCGR5=0x000c0000"
+EOF
+cat > "${TMP_ROOT}/d7-mock-codec-cnt.sh" << EOF
+#!/bin/sh
+echo x >> "${D7_CODEC_CNT}"
+echo "00: 00 00 00 10 04"
+EOF
+chmod +x "${TMP_ROOT}/d7-mock-iw.sh" "${TMP_ROOT}/d7-mock-ssi1.sh" "${TMP_ROOT}/d7-mock-codec-cnt.sh"
+
+# Write a >512 KiB (700 KiB) carplay-rx.log to verify 4 MiB unclipped copy (start & end markers preserved!)
+python3 - "${D7_LOGS}/carplay-rx.log" << 'PYEOF'
+import sys
+with open(sys.argv[1], "w") as f:
+    f.write("D7_START_MINUTE_ZERO\n")
+    f.write(("A" * 1023 + "\n") * 700)
+    f.write("D7_END_HOUR_THREE\n")
+PYEOF
+
+# Run 4 simulated boots with MAX_BOOTS=3 -> boot-001 must be pruned, boot-002..004 kept!
+for b_i in 1 2 3 4; do
+    rm -f "${TMP_ROOT}/d7-telem-${b_i}.jsonl"
+    GL_CMUBOOT_LOCK_DIR="${TMP_ROOT}/d7.lock" \
+    GL_DIAG_STAGE_DIR="${TMP_ROOT}/d7-stage" \
+    GL_DIAG_ADV_LOG="${TMP_ROOT}/d7-adv-${b_i}.log" \
+    GL_DIAG_HEAVY_CAM="${TMP_ROOT}/d7-hcam-${b_i}.txt" \
+    GL_DIAG_HEAVY_HW="${TMP_ROOT}/d7-hhw-${b_i}.txt" \
+    GL_DIAG_TELEM_LOG="${TMP_ROOT}/d7-telem-${b_i}.jsonl" \
+    GL_DIAG_REVERSE_FILE="${TMP_ROOT}/d7-no-rev" \
+    GL_DIAG_GPIO43_FILE="${TMP_ROOT}/d7-no-g43" \
+    GL_DIAG_SHM_CAM="${TMP_ROOT}/d7-no-shm" \
+    GL_DIAG_LOG_SRC_DIR="$D7_LOGS" \
+    GL_DIAG_RUN_DIR="$D7_RUN" \
+    GL_DIAG_IW_CMD="${TMP_ROOT}/d7-mock-iw.sh" \
+    GL_DIAG_WLCORE_ROOT="$D7_WLCORE" \
+    GL_DIAG_WIFI_AUTO_CH_LOG="$D7_AUTOCH" \
+    GL_DIAG_WIFI_CH_FILE="$D7_WIFICH" \
+    GL_DIAG_SSI1_REGS_CMD="${TMP_ROOT}/d7-mock-ssi1.sh" \
+    GL_DIAG_THERMAL_FILE="$D7_THERM" \
+    GL_DIAG_PCM_STATUS_FILE="$D7_PCM" \
+    GL_DIAG_CODEC_I2CDUMP_CMD="${TMP_ROOT}/d7-mock-codec-cnt.sh" \
+    GL_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+    GL_DIAG_MAX_BOOTS=3 \
+        sh "${INIT_DIR}/drive-diag.sh" --dir "$D7_USB" --once >/dev/null 2>&1
+done
+
+D7_LOGS_ROOT="${D7_USB}/greenlight-drive-logs"
+if [ ! -d "${D7_LOGS_ROOT}/boot-001" ] \
+    && [ -d "${D7_LOGS_ROOT}/boot-002" ] \
+    && [ -d "${D7_LOGS_ROOT}/boot-003" ] \
+    && [ -d "${D7_LOGS_ROOT}/boot-004" ] \
+    && [ -f "${D7_LOGS_ROOT}/latest/telemetry.jsonl" ]; then
+    pass "Drive #7: drive-diag.sh creates monotonic boot-<NNN>/ folders, prunes oldest beyond max_boots & updates latest/"
+else
+    fail "Drive #7: per-boot rotation failed: $(ls -1 "$D7_LOGS_ROOT" 2>/dev/null || true)"
+fi
+
+if grep -Fq 'D7_START_MINUTE_ZERO' "${D7_LOGS_ROOT}/boot-004/logs/carplay-rx.log" 2>/dev/null \
+    && grep -Fq 'D7_END_HOUR_THREE' "${D7_LOGS_ROOT}/boot-004/logs/carplay-rx.log" 2>/dev/null \
+    && grep -Fq 'WIFI_AUTO_CHANNEL: selected=11' "${D7_LOGS_ROOT}/boot-004/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'SCR(0x02028010)=0x0000105b' "${D7_LOGS_ROOT}/boot-004/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'excessive_retries = 2' "${D7_LOGS_ROOT}/boot-004/bt-wifi-alsa.txt" 2>/dev/null; then
+    pass "Drive #7: drive-diag.sh preserves >512 KiB (4 MiB cap) service logs + WIFI_AUTO_CHANNEL + SSI1 regs + wlcore stats"
+else
+    fail "Drive #7: drive-diag.sh clipped 700 KiB log or missed Drive #7 bt-wifi-alsa.txt sections"
+fi
+
+if python3 - "${D7_LOGS_ROOT}/boot-004/telemetry.jsonl" << 'PYEOF'
+import json, sys
+lines = [l.strip() for l in open(sys.argv[1]) if l.strip()]
+assert len(lines) >= 1, "empty telemetry.jsonl"
+row = json.loads(lines[-1])
+expected_keys = {
+    "uptime_s", "ch", "txpower", "rssi_avg", "rx_bitrate", "tx_pkts", "tx_retries",
+    "tx_failed", "rx_pkts", "rx_drop", "inactive_ms", "wl_retries", "wl_exc",
+    "ap_fw_ps", "sg_coex", "wl_recovery", "tx_blocks", "load1", "mem_free_mb",
+    "soc_temp_mc", "ssi1_scr", "ssi1_stcr", "ssi1_srcr", "service_pids",
+}
+missing = expected_keys - set(row.keys())
+assert not missing, f"missing keys: {missing}"
+assert row["ch"] == 11, row["ch"]
+assert row["txpower"] == 20.0, row["txpower"]
+assert row["rssi_avg"] == -50, row["rssi_avg"]
+assert row["rx_bitrate"] == "52.0 MBit/s MCS 5", row["rx_bitrate"]
+assert row["tx_pkts"] == 8712 and row["tx_retries"] == 26 and row["tx_failed"] == 1
+assert row["rx_pkts"] == 21815 and row["rx_drop"] == 0 and row["inactive_ms"] == 30
+assert row["wl_retries"] == 17 and row["wl_exc"] == 2
+assert row["ap_fw_ps"] == "0x0" and row["sg_coex"] == 1 and row["wl_recovery"] == 0 and row["tx_blocks"] == 40
+assert row["soc_temp_mc"] == 54321
+assert row["ssi1_scr"] == "0x0000105b" and row["ssi1_stcr"] == "0x0000028d" and row["ssi1_srcr"] == "0x0000020d"
+assert row["service_pids"].get("greenlightd") == 1234
+assert row["service_pids"].get("greenlight-vpu") == 5678
+assert "supervise-greenlightd" not in row["service_pids"]
+PYEOF
+then
+    pass "Drive #7: telemetry.jsonl parses as strict JSON with all 24 flight-recorder fields accurate"
+else
+    fail "Drive #7: telemetry.jsonl validation failed: $(cat "${D7_LOGS_ROOT}/boot-004/telemetry.jsonl" 2>/dev/null || true)"
+fi
+
+# Verify daemon mode: ZERO periodic I2C hammering across multiple telemetry/flush ticks,
+# ONCE-only heavy probe on first PCM RUNNING, and immediate crash archive flush!
+mkdir -p "${TMP_ROOT}/d7-bin"
+cat > "${TMP_ROOT}/d7-bin/usleep" << 'EOF'
+#!/bin/sh
+sleep 0.05
+EOF
+chmod +x "${TMP_ROOT}/d7-bin/usleep"
+rm -f "$D7_CODEC_CNT" "${TMP_ROOT}/d7-daemon-telem.jsonl"
+echo "state: PREPARED" > "$D7_PCM"
+PATH="${TMP_ROOT}/d7-bin:${PATH}" \
+GL_CMUBOOT_LOCK_DIR="${TMP_ROOT}/d7.lock" \
+GL_DIAG_STAGE_DIR="${TMP_ROOT}/d7-dstage" \
+GL_DIAG_ADV_LOG="${TMP_ROOT}/d7-dadv.log" \
+GL_DIAG_HEAVY_CAM="${TMP_ROOT}/d7-dhcam.txt" \
+GL_DIAG_HEAVY_HW="${TMP_ROOT}/d7-dhhw.txt" \
+GL_DIAG_TELEM_LOG="${TMP_ROOT}/d7-daemon-telem.jsonl" \
+GL_DIAG_REVERSE_FILE="${TMP_ROOT}/d7-no-rev" \
+GL_DIAG_GPIO43_FILE="${TMP_ROOT}/d7-no-g43" \
+GL_DIAG_SHM_CAM="${TMP_ROOT}/d7-no-shm" \
+GL_DIAG_LOG_SRC_DIR="$D7_LOGS" \
+GL_DIAG_RUN_DIR="$D7_RUN" \
+GL_DIAG_IW_CMD="${TMP_ROOT}/d7-mock-iw.sh" \
+GL_DIAG_WLCORE_ROOT="$D7_WLCORE" \
+GL_DIAG_WIFI_AUTO_CH_LOG="$D7_AUTOCH" \
+GL_DIAG_WIFI_CH_FILE="$D7_WIFICH" \
+GL_DIAG_SSI1_REGS_CMD="${TMP_ROOT}/d7-mock-ssi1.sh" \
+GL_DIAG_THERMAL_FILE="$D7_THERM" \
+GL_DIAG_PCM_STATUS_FILE="$D7_PCM" \
+GL_DIAG_CODEC_I2CDUMP_CMD="${TMP_ROOT}/d7-mock-codec-cnt.sh" \
+GL_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+GL_DIAG_POLL_US=50000 \
+GL_DIAG_TELEM_TICKS=2 \
+GL_DIAG_FLUSH_TICKS=4 \
+GL_DIAG_MAX_BOOTS=5 \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$D7_USB" >/dev/null 2>&1 &
+D7_PID=$!
+for _w in $(seq 1 30); do
+    TELEM_ROWS_MID=$(wc -l < "${TMP_ROOT}/d7-daemon-telem.jsonl" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+    [ "${TELEM_ROWS_MID:-0}" -ge 2 ] && break
+    sleep 0.1
+done
+CODEC_AFTER_TICKS=$(wc -l < "$D7_CODEC_CNT" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+TELEM_ROWS_MID=$(wc -l < "${TMP_ROOT}/d7-daemon-telem.jsonl" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+# Trigger first CarPlay audio active + new crash archive!
+echo "state: RUNNING" > "$D7_PCM"
+echo "CRASH_ARCHIVE: service=greenlight-vpu exit_code=139" > "${D7_LOGS}/crash-greenlight-vpu-99.txt"
+for _w in $(seq 1 20); do
+    CODEC_AFTER_AUDIO=$(wc -l < "$D7_CODEC_CNT" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+    [ "${CODEC_AFTER_AUDIO:-0}" -ge 2 ] && break
+    sleep 0.1
+done
+CODEC_AFTER_AUDIO=$(wc -l < "$D7_CODEC_CNT" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+kill -TERM "$D7_PID" 2>/dev/null || true
+wait "$D7_PID" 2>/dev/null || true
+
+if [ "$CODEC_AFTER_TICKS" -eq 1 ] \
+    && [ "$TELEM_ROWS_MID" -ge 2 ] \
+    && [ "$CODEC_AFTER_AUDIO" -eq 2 ] \
+    && [ -f "${D7_LOGS_ROOT}/boot-005/logs/crash-greenlight-vpu-99.txt" ] \
+    && [ -f "${D7_LOGS_ROOT}/latest/logs/crash-greenlight-vpu-99.txt" ]; then
+    pass "Drive #7: zero periodic I2C hammering (1x boot, 1x first-audio), continuous telemetry rows & immediate crash flush"
+else
+    fail "Drive #7: daemon telemetry/heavy-probe gating failed (codec_ticks=${CODEC_AFTER_TICKS}, telem_mid=${TELEM_ROWS_MID}, codec_audio=${CODEC_AFTER_AUDIO})"
+fi
+
+# 18f: greenlight-v4l2-cam unified monotonic timestamps + untouched restart_stream() on adv7182_in_lock
+if grep -Fq 'static void cam_log(' "${REPO_DIR}/bsp/daemons/mzd-cam/mzd_cam.c" \
+    && grep -Fq '[%llu.%03llu] %s' "${REPO_DIR}/bsp/daemons/mzd-cam/mzd_cam.c" \
+    && grep -Fq 'restart_stream(fd, nbufs, "adv7182_in_lock")' "${REPO_DIR}/bsp/daemons/mzd-cam/mzd_cam.c"; then
+    pass "Drive #7: greenlight-v4l2-cam uses unified CLOCK_MONOTONIC cam_log() and preserves adv7182_in_lock resync"
+else
+    fail "Drive #7: greenlight-v4l2-cam missing monotonic cam_log() or adv7182_in_lock resync"
+fi
+
+# ---------------------------------------------------------------------------
+# 19. Drive #9: Patch 0014 wlcore AP CAM + Open Connect hostapd & TCP Parity
+# ---------------------------------------------------------------------------
+echo "[17/18] Drive #9 Patch 0014 wlcore AP CAM & Open Connect Wi-Fi/TCP Parity"
+
+P0014="${REPO_DIR}/bsp/mazda-gen1/patches/0014-wlcore-ap-sleep-auth-cam.patch"
+if [ -f "$P0014" ] \
+    && grep -Fq 'wl1271_acx_sleep_auth(wl, WL1271_PSM_CAM);' "$P0014" \
+    && grep -Fq '0014-wlcore-ap-sleep-auth-cam.patch' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq 'PATCH_GATE_VIOLATION: 0014' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
+    pass "Drive #9: Patch 0014 forces AP WL1271_PSM_CAM (sleep_auth=0) & wired into build-cmu-image.sh fail-closed gate"
+else
+    fail "Drive #9: Patch 0014 or build-cmu-image.sh fail-closed gate missing!"
+fi
+
+if grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
+    && ! grep -Fq 'beacon_int=20' "${INIT_DIR}/init" \
+    && grep -Fq 'uapsd_advertisement_enabled=0' "${INIT_DIR}/init" \
+    && ! grep -Fq 'uapsd_advertisement_enabled=1' "${INIT_DIR}/init" \
+    && grep -Fq 'wpa_group_rekey=86400' "${INIT_DIR}/init" \
+    && grep -Fq 'tx_queue_data0_aifs=1' "${INIT_DIR}/init" \
+    && grep -Fq 'tx_queue_data1_aifs=1' "${INIT_DIR}/init" \
+    && grep -Fq 'tx_queue_data2_cwmax=63' "${INIT_DIR}/init" \
+    && grep -Fq 'wmm_enabled=1' "${INIT_DIR}/init" \
+    && grep -Fq 'ieee80211n=1' "${INIT_DIR}/init" \
+    && grep -Fq 'dtim_period=1' "${INIT_DIR}/init" \
+    && grep -Fq 'channel=${WIFI_CH}' "${INIT_DIR}/init" \
+    && grep -Fq 'tcp_rmem "4096 262144 1048576"' "${INIT_DIR}/init" \
+    && grep -Fq 'tcp_wmem "4096 65536 770048"' "${INIT_DIR}/init" \
+    && ! grep -Fq 'interworking=' "${INIT_DIR}/init" \
+    && ! grep -Fq 'venue_group=' "${INIT_DIR}/init" \
+    && ! grep -Fq 'venue_type=' "${INIT_DIR}/init"; then
+    pass "Drive #9: /init uses Open Connect parity (beacon_int=40, uapsd=0, AP EDCA tx_queue_data*, wpa_group_rekey=86400, bounded tcp_rmem/wmem)"
+else
+    fail "Drive #9: /init hostapd/sysctl template failed Open Connect parity check!"
+fi
+
+if grep -Fq 'beacon_int=40' "${INIT_DIR}/init" \
+    && ! grep -Fq 'beacon_int=20' "${INIT_DIR}/init"; then
+    pass "Drive #9: /init Wi-Fi AP beacon_int stays locked at 40 TU (never regressed to 20)"
+else
+    fail "Drive #9: /init Wi-Fi AP beacon_int regressed from 40 TU!"
+fi
+
+# 20: Drive #8 Track 4 — On-Demand FAT32 Live-USB Persistence & Shared Lock Helpers
+echo "[18/18] Drive #8 On-Demand FAT32 Live-USB Persistence Helpers"
+D8_ROOT="${TMP_ROOT}/d8-liveusb"
+D8_USB="${D8_ROOT}/usb"
+D8_RUN="${D8_ROOT}/run"
+D8_BZ="${D8_ROOT}/bluez"
+D8_CP="${D8_ROOT}/carplay"
+D8_MNT="${D8_ROOT}/mnt"
+D8_LOCK="${D8_ROOT}/usb-fat32.lock"
+D8_CALLS="${D8_ROOT}/persist-calls.log"
+D8_LOG="${D8_ROOT}/persist-init.log"
+mkdir -p "$D8_USB" "$D8_RUN" "$D8_BZ" "$D8_CP" "$D8_MNT"
+touch "${D8_USB}/cmu-boot.toml" "${D8_USB}/greenlight-boot"
+
+# 20a: run_with_usb_fat32_lock mutual exclusion (holder blocks contender -> returns 75!)
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_with_usb_fat32_lock '${D8_LOCK}' 2 sleep 1" &
+D8_HOLD_PID=$!
+sleep 0.15
+D8_CONTEND_RC=0
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_with_usb_fat32_lock '${D8_LOCK}' 0 true" >/dev/null 2>&1 || D8_CONTEND_RC=$?
+wait "$D8_HOLD_PID" || true
+if [ "$D8_CONTEND_RC" -eq 75 ]; then
+    pass "Drive #8: run_with_usb_fat32_lock blocks concurrent contender while live holder runs (rc=75)"
+else
+    fail "Drive #8: run_with_usb_fat32_lock expected rc=75 on contention, got rc=${D8_CONTEND_RC}"
+fi
+
+# 20b: init_live_usb_persistence first-boot path (vault_complete=0 -> restore -> wifi-psk -> publish live-usb-dev)
+cat > "${D8_ROOT}/mock-persist.sh" << EOF
+#!/bin/sh
+echo "\$*" >> "${D8_CALLS}"
+sub="\$1"
+shift
+out=""
+while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+        --out|--wifi-psk-out) out="\$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+case "\$sub" in
+    restore)
+        exit 0
+        ;;
+    status)
+        exit 0
+        ;;
+    wifi-psk)
+        if [ -e "${D8_RUN}/live-usb-dev" ]; then
+            echo "LIVE_USB_DEV_PUBLISHED_TOO_EARLY" >> "${D8_CALLS}"
+        fi
+        if [ -n "\$out" ]; then
+            printf 'LiveUsbPersistedPsk88\n' > "\$out"
+        fi
+        exit 0
+        ;;
+esac
+exit 1
+EOF
+chmod +x "${D8_ROOT}/mock-persist.sh"
+: > "$D8_CALLS"
+if GL_PERSIST_BIN="${D8_ROOT}/mock-persist.sh" GL_PERSIST_INIT_LOG="$D8_LOG" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_live_usb_persistence '${D8_USB}' '${D8_RUN}' '${D8_BZ}' '${D8_CP}' '${D8_MNT}' '${D8_LOCK}' 0" >/dev/null 2>&1; then
+    D8_PUB="$(cat "${D8_RUN}/live-usb-dev" 2>/dev/null || true)"
+    D8_PSK="$(cat "${D8_RUN}/wifi-psk" 2>/dev/null || true)"
+    if [ "$D8_PUB" = "$D8_USB" ] && [ "$D8_PSK" = "LiveUsbPersistedPsk88" ] \
+        && grep -Fq "restore --live-usb-dir ${D8_USB}" "$D8_CALLS" \
+        && grep -Fq "wifi-psk --live-usb-dir ${D8_USB}" "$D8_CALLS" \
+        && ! grep -Fq "LIVE_USB_DEV_PUBLISHED_TOO_EARLY" "$D8_CALLS"; then
+        pass "Drive #8: init_live_usb_persistence (first boot) runs RO restore, pins Wi-Fi PSK, then publishes live-usb-dev"
+    else
+        fail "Drive #8: init_live_usb_persistence first-boot mismatch (pub=${D8_PUB}, psk=${D8_PSK})"
+    fi
+else
+    fail "Drive #8: init_live_usb_persistence returned non-zero on valid mock Live-USB"
+fi
+
+# 20c: init_live_usb_persistence warm-boot path (vault_complete=1 + existing PSK -> RO status only, ZERO RW wifi-psk burst!)
+: > "$D8_CALLS"
+rm -f "${D8_RUN}/live-usb-dev"
+if GL_PERSIST_BIN="${D8_ROOT}/mock-persist.sh" GL_PERSIST_INIT_LOG="$D8_LOG" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_live_usb_persistence '${D8_USB}' '${D8_RUN}' '${D8_BZ}' '${D8_CP}' '${D8_MNT}' '${D8_LOCK}' 1" >/dev/null 2>&1; then
+    D8_PUB2="$(cat "${D8_RUN}/live-usb-dev" 2>/dev/null || true)"
+    if [ "$D8_PUB2" = "$D8_USB" ] \
+        && grep -Fq "status --live-usb-dir ${D8_USB}" "$D8_CALLS" \
+        && ! grep -Fq "restore " "$D8_CALLS" \
+        && ! grep -Fq "wifi-psk " "$D8_CALLS"; then
+        pass "Drive #8: init_live_usb_persistence (vault_complete=1) runs strictly RO status and avoids overwriting live BlueZ/FAT32"
+    else
+        fail "Drive #8: init_live_usb_persistence warm-boot calls unexpected: $(cat "$D8_CALLS")"
+    fi
+else
+    fail "Drive #8: init_live_usb_persistence warm-boot returned non-zero"
+fi
+
+# 20d: init_live_usb_persistence fail-closed path (rejected stick must NOT publish live-usb-dev!)
+cat > "${D8_ROOT}/mock-persist-fail.sh" << 'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "${D8_ROOT}/mock-persist-fail.sh"
+D8_RUN_FAIL="${D8_ROOT}/run-fail"
+mkdir -p "$D8_RUN_FAIL"
+if GL_PERSIST_BIN="${D8_ROOT}/mock-persist-fail.sh" GL_PERSIST_INIT_LOG="$D8_LOG" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_live_usb_persistence '${D8_USB}' '${D8_RUN_FAIL}' '${D8_BZ}' '${D8_CP}' '${D8_MNT}' '${D8_LOCK}' 0" >/dev/null 2>&1; then
+    fail "Drive #8: init_live_usb_persistence must fail closed when greenlight-persist rejects device"
+elif [ ! -e "${D8_RUN_FAIL}/live-usb-dev" ]; then
+    pass "Drive #8: init_live_usb_persistence fails closed and never publishes live-usb-dev for rejected drives"
+else
+    fail "Drive #8: init_live_usb_persistence leaked live-usb-dev after rejection"
+fi
+
+# ---------------------------------------------------------------------------
+# 21. Track 4 (#68): IPU2 VDIC 60p Hardware Deinterlacer & Fail-Safe Fallback
+# ---------------------------------------------------------------------------
+echo "[19/19] #68 IPU2 VDIC 60p hardware deinterlacer, topology verifier, fallback & C unit tests"
+
+VDIC_TMP="${TMP_ROOT}/vdic-60p"
+mkdir -p "$VDIC_TMP"
+
+# 21a: parse_cmdline GL_CAM_VDIC default=1 and A/B greenlight.cam_vdic=0 override
+printf 'console=ttymxc1,115200 quiet\n' > "${VDIC_TMP}/cmd-def"
+printf 'console=ttymxc1,115200 greenlight.cam_vdic=0 quiet\n' > "${VDIC_TMP}/cmd-off"
+printf 'console=ttymxc1,115200 greenlight.cam_vdic=0 greenlight.cam_vdic=1\n' > "${VDIC_TMP}/cmd-on"
+VDIC_DEF="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${VDIC_TMP}/cmd-def'; echo \"\$GL_CAM_VDIC\"")"
+VDIC_OFF="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${VDIC_TMP}/cmd-off'; echo \"\$GL_CAM_VDIC\"")"
+VDIC_ON="$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${VDIC_TMP}/cmd-on'; echo \"\$GL_CAM_VDIC\"")"
+if [ "$VDIC_DEF" = "1" ] && [ "$VDIC_OFF" = "0" ] && [ "$VDIC_ON" = "1" ]; then
+    pass "#68: parse_cmdline defaults GL_CAM_VDIC=1 and honors greenlight.cam_vdic=0/1 A/B toggle"
+else
+    fail "#68: parse_cmdline GL_CAM_VDIC mismatch (def=${VDIC_DEF}, off=${VDIC_OFF}, on=${VDIC_ON})"
+fi
+
+# 21b: verify_vdic_camera_topology() against real Mazda3 CMU media-ctl -p format
+cat > "${VDIC_TMP}/topo-vdic-ok.txt" << 'EOF'
+- entity 71: ipu2_vdic (3 pads, 3 links)
+             type V4L2 subdev subtype Unknown flags 0
+             device node name /dev/v4l-subdev7
+	pad0: Sink
+		[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+		<- "ipu2_csi0":1 []
+		<- "ipu2_csi1":1 [ENABLED]
+	pad1: Sink
+		[fmt:UYVY8_2X8/640x480@1/30 field:none colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+	pad2: Source
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+		-> "ipu2_ic_prp":0 [ENABLED]
+
+- entity 75: ipu2_ic_prp (3 pads, 5 links)
+             type V4L2 subdev subtype Unknown flags 0
+             device node name /dev/v4l-subdev8
+	pad0: Sink
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+		<- "ipu2_vdic":2 [ENABLED]
+		<- "ipu2_csi1":1 []
+	pad1: Source
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none]
+		-> "ipu2_ic_prpenc":0 []
+	pad2: Source
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none]
+		-> "ipu2_ic_prpvf":0 [ENABLED]
+
+- entity 88: ipu2_ic_prpvf (2 pads, 2 links)
+             type V4L2 subdev subtype Unknown flags 0
+             device node name /dev/v4l-subdev10
+	pad0: Sink
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+		<- "ipu2_ic_prp":2 [ENABLED]
+	pad1: Source
+		[fmt:AYUV8_1X32/720x480@1001/60000 field:none colorspace:srgb xfer:srgb ycbcr:601 quantization:lim-range]
+		-> "ipu2_ic_prpvf capture":0 [ENABLED]
+
+- entity 107: ipu2_csi1 (3 pads, 4 links)
+              type V4L2 subdev subtype Unknown flags 0
+              device node name /dev/v4l-subdev11
+	pad0: Sink
+		[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]
+		<- "ipu2_csi1_mux":2 [ENABLED]
+	pad1: Source
+		[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]
+		-> "ipu2_ic_prp":0 []
+		-> "ipu2_vdic":0 [ENABLED]
+	pad2: Source
+		[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]
+		-> "ipu2_csi1 capture":0 []
+
+- entity 133: adv7180 1-0020 (1 pad, 1 link)
+              type V4L2 subdev subtype Decoder flags 0
+              device node name /dev/v4l-subdev14
+	pad0: Source
+		[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate colorspace:smpte170m]
+		-> "ipu2_csi1_mux":1 [ENABLED]
+EOF
+
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; verify_vdic_camera_topology" < "${VDIC_TMP}/topo-vdic-ok.txt"; then
+    pass "#68: verify_vdic_camera_topology accepts valid Mazda3 IPU2 VDIC 60p graph"
+else
+    fail "#68: verify_vdic_camera_topology rejected valid VDIC 60p graph"
+fi
+
+# Negative topology mutations: /dev/video7 enabled, prpvf:0 still seq-bt, or prpenc enabled
+sed 's/-> "ipu2_csi1 capture":0 \[\]/-> "ipu2_csi1 capture":0 [ENABLED]/' "${VDIC_TMP}/topo-vdic-ok.txt" > "${VDIC_TMP}/topo-bad-vid7.txt"
+sed 's/-> "ipu2_ic_prpenc":0 \[\]/-> "ipu2_ic_prpenc":0 [ENABLED]/' "${VDIC_TMP}/topo-vdic-ok.txt" > "${VDIC_TMP}/topo-bad-prpenc.txt"
+awk '
+    /entity 88: ipu2_ic_prpvf/ { in_vf = 1 }
+    /entity 107:/ { in_vf = 0 }
+    in_vf { gsub(/field:none/, "field:seq-bt") }
+    { print }
+' "${VDIC_TMP}/topo-vdic-ok.txt" > "${VDIC_TMP}/topo-bad-field.txt"
+
+if ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; verify_vdic_camera_topology" < "${VDIC_TMP}/topo-bad-vid7.txt" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; verify_vdic_camera_topology" < "${VDIC_TMP}/topo-bad-prpenc.txt" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; verify_vdic_camera_topology" < "${VDIC_TMP}/topo-bad-field.txt"; then
+    pass "#68: verify_vdic_camera_topology rejects /dev/video7 active, VDIC->PRPENC, and non-progressive prpvf:0"
+else
+    fail "#68: verify_vdic_camera_topology failed to reject invalid VDIC topology mutation"
+fi
+
+# 21c: configure_camera_media_pipeline() full mock behavioral suite (happy VDIC, link err fallback,
+#      verify err fallback, absent VDIC entity fallback, and GL_CAM_VDIC=0 / weave A/B mode)
+cat > "${VDIC_TMP}/mock-media-ctl.sh" << 'EOF'
+#!/bin/sh
+echo "CALL: $*" >> "${MOCK_MCTL_LOG}"
+case "$1" in
+    -p)
+        if [ "${MOCK_MCTL_HAS_VDIC:-1}" = "0" ]; then
+            echo "- entity 133: adv7180 1-0020 (1 pad, 1 link)"
+            exit 0
+        fi
+        if [ "${MOCK_MCTL_BAD_VERIFY:-0}" = "1" ] && grep -Fq "ipu2_vdic" "${MOCK_MCTL_LOG}" 2>/dev/null; then
+            cat "${MOCK_MCTL_BAD_TOPO}"
+            exit 0
+        fi
+        cat "${MOCK_MCTL_OK_TOPO}"
+        exit 0
+        ;;
+    -l|-V)
+        if [ "${MOCK_MCTL_FAIL_VDIC:-0}" = "1" ]; then
+            case "$2" in
+                *ipu2_vdic*) exit 1 ;;
+            esac
+        fi
+        exit 0
+        ;;
+    -r)
+        exit 0
+        ;;
+esac
+exit 0
+EOF
+chmod +x "${VDIC_TMP}/mock-media-ctl.sh"
+
+# Scenario 1: Happy VDIC 60p path
+: > "${VDIC_TMP}/calls-ok.log"
+rm -f "${VDIC_TMP}/mode-ok"
+V_OUT1="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-ok.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-ok'")"
+if [ "$(cat "${VDIC_TMP}/mode-ok" 2>/dev/null)" = "vdic_60p" ] \
+    && printf '%s\n' "$V_OUT1" | grep -Fq 'CAMERA_PIPELINE_MODE: mode=vdic_60p field=none fps=59.94' \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_vdic':0[1]" "${VDIC_TMP}/calls-ok.log" \
+    && grep -Fq "'ipu2_vdic':2->'ipu2_ic_prp':0[1]" "${VDIC_TMP}/calls-ok.log" \
+    && grep -Fq "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" "${VDIC_TMP}/calls-ok.log" \
+    && grep -Fq "'ipu2_vdic':0[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]" "${VDIC_TMP}/calls-ok.log" \
+    && grep -Fq "'ipu2_vdic':2[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" "${VDIC_TMP}/calls-ok.log" \
+    && grep -Fq "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480@1001/60000 field:none]" "${VDIC_TMP}/calls-ok.log" \
+    && ! grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${VDIC_TMP}/calls-ok.log"; then
+    pass "#68: configure_camera_media_pipeline wires VDIC 60p primary path & records vdic_60p"
+else
+    fail "#68: configure_camera_media_pipeline VDIC 60p primary mismatch (out=${V_OUT1})"
+fi
+
+# Scenario 2: Automatic fail-safe fallback when VDIC link/format fails
+: > "${VDIC_TMP}/calls-fail.log"
+rm -f "${VDIC_TMP}/mode-fail"
+V_OUT2="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-fail.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" MOCK_MCTL_FAIL_VDIC=1 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-fail'")"
+R_COUNT2="$(grep -c '^CALL: -r$' "${VDIC_TMP}/calls-fail.log" 2>/dev/null || echo 0)"
+if [ "$(cat "${VDIC_TMP}/mode-fail" 2>/dev/null)" = "weave_30i" ] \
+    && [ "$R_COUNT2" -eq 2 ] \
+    && printf '%s\n' "$V_OUT2" | grep -Fq 'CAMERA_PIPELINE_MODE: mode=weave_30i field=seq-bt fps=29.97 reason=vdic_setup_failed' \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${VDIC_TMP}/calls-fail.log" \
+    && grep -Fq "'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]" "${VDIC_TMP}/calls-fail.log"; then
+    pass "#68: configure_camera_media_pipeline auto-resets (-r) & falls back to weave_30i on VDIC error"
+else
+    fail "#68: configure_camera_media_pipeline VDIC error fallback failed (r_count=${R_COUNT2}, out=${V_OUT2})"
+fi
+
+# Scenario 3: Automatic fallback when post-verify detects mismatched topology
+: > "${VDIC_TMP}/calls-vfail.log"
+rm -f "${VDIC_TMP}/mode-vfail"
+V_OUT3="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-vfail.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" \
+    MOCK_MCTL_BAD_VERIFY=1 MOCK_MCTL_BAD_TOPO="${VDIC_TMP}/topo-bad-field.txt" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-vfail'")"
+if [ "$(cat "${VDIC_TMP}/mode-vfail" 2>/dev/null)" = "weave_30i" ] \
+    && printf '%s\n' "$V_OUT3" | grep -Fq 'reason=vdic_verify_failed' \
+    && grep -Fq "'ipu2_csi1':1->'ipu2_ic_prp':0[1]" "${VDIC_TMP}/calls-vfail.log"; then
+    pass "#68: configure_camera_media_pipeline falls back to weave_30i on topology post-verify failure"
+else
+    fail "#68: configure_camera_media_pipeline verify fallback failed (out=${V_OUT3})"
+fi
+
+# Scenario 4: Absent ipu2_vdic entity -> clean weave_30i fallback without touching VDIC
+: > "${VDIC_TMP}/calls-novdic.log"
+rm -f "${VDIC_TMP}/mode-novdic"
+V_OUT4="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-novdic.log" MOCK_MCTL_HAS_VDIC=0 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-novdic'")"
+if [ "$(cat "${VDIC_TMP}/mode-novdic" 2>/dev/null)" = "weave_30i" ] \
+    && printf '%s\n' "$V_OUT4" | grep -Fq 'reason=no_vdic_entity' \
+    && ! grep -Fq "ipu2_vdic" "${VDIC_TMP}/calls-novdic.log"; then
+    pass "#68: configure_camera_media_pipeline falls back cleanly when ipu2_vdic entity is absent"
+else
+    fail "#68: configure_camera_media_pipeline absent-VDIC fallback failed (out=${V_OUT4})"
+fi
+
+# Scenario 5: Explicit cmdline A/B toggle (GL_CAM_VDIC=0) and runtime fallback (`weave`)
+: > "${VDIC_TMP}/calls-ab.log"
+rm -f "${VDIC_TMP}/mode-ab"
+V_OUT5="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-ab.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; GL_CAM_VDIC=0; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-ab'")"
+if [ "$(cat "${VDIC_TMP}/mode-ab" 2>/dev/null)" = "weave_30i" ] \
+    && printf '%s\n' "$V_OUT5" | grep -Fq 'reason=disabled_cmdline' \
+    && ! grep -Fq "ipu2_vdic" "${VDIC_TMP}/calls-ab.log"; then
+    pass "#68: GL_CAM_VDIC=0 cleanly bypasses VDIC and wires weave_30i for bench A/B comparison"
+else
+    fail "#68: GL_CAM_VDIC=0 A/B toggle failed (out=${V_OUT5})"
+fi
+
+# 21d: Compile & execute all 4 host C11 unit test suites for greenlight-v4l2-cam
+if command -v cc >/dev/null 2>&1; then
+    CAM_TEST_OK=1
+    for ctest in test_cam_pipeline_mode test_cam_dmabuf_ipc test_cam_resync_policy test_cam_shm_rgb565; do
+        if cc -std=c11 -O2 -Wall -Wextra -Werror \
+            -I"${REPO_DIR}/bsp/daemons/mzd-cam" \
+            "${REPO_DIR}/bsp/daemons/mzd-cam/${ctest}.c" \
+            -o "${VDIC_TMP}/${ctest}" 2>"${VDIC_TMP}/${ctest}.err" \
+            && "${VDIC_TMP}/${ctest}" >/dev/null 2>&1; then
+            :
+        else
+            CAM_TEST_OK=0
+            echo "  [detail] ${ctest} failed: $(cat "${VDIC_TMP}/${ctest}.err" 2>/dev/null)"
+        fi
+    done
+    if [ "$CAM_TEST_OK" -eq 1 ]; then
+        pass "#68: all 4 C11 host unit tests (pipeline_mode, dmabuf_ipc, resync_policy, shm_rgb565) pass with -Wall -Wextra -Werror"
+    else
+        fail "#68: one or more greenlight-v4l2-cam C11 host unit tests failed"
+    fi
+fi
+
+# 21e: Static wiring checks for VDIC auto-detect, 6-buf 60p ring, runtime fallback, and drive-diag
+if grep -Fq 'get_prpvf_sink_pad_field' "$CAM_SRC" \
+    && grep -Fq 'assert_vdic_high_motion' "$CAM_SRC" \
+    && grep -Fq 'trigger_vdic_weave_fallback' "$CAM_SRC" \
+    && grep -Fq 'cam_pipeline_detect_from_prpvf_sink' "$CAM_SRC" \
+    && grep -Fq 'cam_pipeline_vdic_startup_timed_out' "$CAM_SRC" \
+    && grep -Fq 'camera-pipeline-mode' "${INIT_DIR}/drive-diag.sh"; then
+    pass "#68: mzd_cam.c & drive-diag.sh wire VDIC auto-detect, HIGH_MOTION, runtime weave fallback & mode telemetry"
+else
+    fail "#68: mzd_cam.c or drive-diag.sh missing VDIC auto-detect, runtime fallback, or telemetry wiring"
+fi
+
+# ---------------------------------------------------------------------------
+# 20. mzd-kit Wave B Dual-Mode Init, /run/mzd/* Socket Wiring & Base Bundle
+# ---------------------------------------------------------------------------
+echo "[20/20] mzd-kit dual-mode /run/mzd init, DRM discovery, WDI/settle handoff & reproducible base bundle"
+
+# 20a: Static wiring in /init for /run/mzd 0750, /var/lib/mzd/guest 0700, mzdd T=0 launch & /run/mzd/* sockets
+if grep -Fq 'chmod 750 /run/mzd' "${INIT_DIR}/init" \
+    && grep -Fq '/var/lib/mzd/guest' "${INIT_DIR}/init" \
+    && grep -Fq 'boot_stage "mzdd_spawned"' "${INIT_DIR}/init" \
+    && grep -Fq -- '--video-sock /run/mzd/video.sock --stream-sock /run/mzd/vpu-stream.sock' "${INIT_DIR}/init" \
+    && grep -Fq -- '--camera-sock /run/mzd/camera.sock /dev/video6' "${INIT_DIR}/init"; then
+    pass "Wave B: /init creates /run/mzd (0750), /var/lib/mzd/guest (0700), early mzdd launch & /run/mzd/* daemon sockets"
+else
+    fail "Wave B: /init missing /run/mzd 0750, /var/lib/mzd/guest, early mzdd launch, or /run/mzd/* daemon socket args"
+fi
+
+# 20b: mzd_runtime_mode detects mzdd vs greenlight (rejects symlink /bin/mzdd)
+MZD_ROOT_A="${TMP_ROOT}/mzd-mode-a"
+MZD_ROOT_B="${TMP_ROOT}/mzd-mode-b"
+mkdir -p "${MZD_ROOT_A}/bin" "${MZD_ROOT_B}/bin"
+printf '#!/bin/sh\n' > "${MZD_ROOT_A}/bin/mzdd"
+chmod 755 "${MZD_ROOT_A}/bin/mzdd"
+ln -sf "${MZD_ROOT_A}/bin/mzdd" "${MZD_ROOT_B}/bin/mzdd"
+MODE_A=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; mzd_runtime_mode '${MZD_ROOT_A}'")
+MODE_B=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; mzd_runtime_mode '${MZD_ROOT_B}'")
+MODE_EMPTY=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; mzd_runtime_mode '${TMP_ROOT}/missing-root'")
+assert_eq "$MODE_A" "mzdd" "Wave B: mzd_runtime_mode returns 'mzdd' when regular executable /bin/mzdd exists"
+assert_eq "$MODE_B" "greenlight" "Wave B: mzd_runtime_mode refuses symlink /bin/mzdd (fail-closed)"
+assert_eq "$MODE_EMPTY" "greenlight" "Wave B: mzd_runtime_mode falls back to 'greenlight' when /bin/mzdd is absent"
+
+# 20c: discover_imx_drm_node skips etnaviv/renderD* and selects exact fsl,imx-drm card node dynamically
+MOCK_DRM_SYS="${TMP_ROOT}/mock-sys-drm"
+mkdir -p "${MOCK_DRM_SYS}/card0/device" "${MOCK_DRM_SYS}/card1/device" "${MOCK_DRM_SYS}/renderD128/device" "${MOCK_DRM_SYS}/card1-LVDS-1/device"
+printf 'DRIVER=etnaviv\nOF_COMPATIBLE_0=fsl,imx-gpu-subsystem\n' > "${MOCK_DRM_SYS}/card0/device/uevent"
+printf 'DRIVER=imx-drm\nOF_COMPATIBLE_0=fsl,imx-drm\n' > "${MOCK_DRM_SYS}/card1/device/uevent"
+printf 'DRIVER=etnaviv\n' > "${MOCK_DRM_SYS}/renderD128/device/uevent"
+printf 'DRIVER=imx-drm\n' > "${MOCK_DRM_SYS}/card1-LVDS-1/device/uevent"
+DISCOVERED_DRM=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; discover_imx_drm_node '${MOCK_DRM_SYS}' '/dev/dri'")
+assert_eq "$DISCOVERED_DRM" "/dev/dri/card1" "Wave B: discover_imx_drm_node dynamically selects imx-drm card1 over etnaviv card0"
+
+# 20d: run_early_wdi_kicker yields immediately when secondary /run/mzd/healthy sentinel appears
+WDI_MOCK_GPIO="${TMP_ROOT}/wdi-mzd-gpio"
+WDI_MZD_HEALTH="${TMP_ROOT}/wdi-mzd-healthy"
+mkdir -p "${WDI_MOCK_GPIO}/gpio84"
+printf '0\n' > "${WDI_MOCK_GPIO}/gpio84/value"
+printf 'status=healthy\n' > "${WDI_MZD_HEALTH}"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_early_wdi_kicker '${WDI_MOCK_GPIO}' '${TMP_ROOT}/absent-gl-healthy' 10000 5 100 '${WDI_MZD_HEALTH}'"; then
+    pass "Wave B: run_early_wdi_kicker yields immediately when /run/mzd/healthy is present"
+else
+    fail "Wave B: run_early_wdi_kicker failed to yield on /run/mzd/healthy"
+fi
+
+# 20e: Reproducible build-base-image.sh --pack-base-bundle emits byte-identical mzd-kit-base tarball with manifest.json & SHA256SUMS
+BUNDLE_SRC="${TMP_ROOT}/bundle-src"
+BUNDLE_OUT_1="${TMP_ROOT}/mzd-kit-base-0.2.0-a.tar.gz"
+BUNDLE_OUT_2="${TMP_ROOT}/mzd-kit-base-0.2.0-b.tar.gz"
+BUNDLE_UNPACK="${TMP_ROOT}/bundle-unpack"
+mkdir -p "$BUNDLE_SRC" "$BUNDLE_UNPACK"
+printf 'MOCK_ZIMAGE_737_PAYLOAD' > "${BUNDLE_SRC}/zImage"
+printf 'MOCK_DTB_FASTBOOT_PAYLOAD' > "${BUNDLE_SRC}/imx6q-mazda-cmu-fastboot.dtb"
+printf 'MOCK_INITRAMFS_CPIO_ZST' > "${BUNDLE_SRC}/initramfs-hw11-fastboot.cpio.zst"
+printf 'MOCK_OC_KEXEC_JUMP_KO' > "${BUNDLE_SRC}/oc_kexec_jump-hw11.ko"
+
+if "${REPO_DIR}/bsp/scripts/build-base-image.sh" --pack-base-bundle \
+    --kit-version 0.2.0 --profile fastboot-emmc-boot1 \
+    --zimage "${BUNDLE_SRC}/zImage" \
+    --dtb "${BUNDLE_SRC}/imx6q-mazda-cmu-fastboot.dtb" \
+    --initramfs "${BUNDLE_SRC}/initramfs-hw11-fastboot.cpio.zst" \
+    --kexec-ko "${BUNDLE_SRC}/oc_kexec_jump-hw11.ko" \
+    --out-bundle "$BUNDLE_OUT_1" >/dev/null \
+    && "${REPO_DIR}/bsp/scripts/build-base-image.sh" --pack-base-bundle \
+    --kit-version 0.2.0 --profile fastboot-emmc-boot1 \
+    --zimage "${BUNDLE_SRC}/zImage" \
+    --dtb "${BUNDLE_SRC}/imx6q-mazda-cmu-fastboot.dtb" \
+    --initramfs "${BUNDLE_SRC}/initramfs-hw11-fastboot.cpio.zst" \
+    --kexec-ko "${BUNDLE_SRC}/oc_kexec_jump-hw11.ko" \
+    --out-bundle "$BUNDLE_OUT_2" >/dev/null; then
+    H1=$(sha256_file "$BUNDLE_OUT_1")
+    H2=$(sha256_file "$BUNDLE_OUT_2")
+    assert_eq "$H1" "$H2" "Wave B: build-base-image.sh --pack-base-bundle produces byte-identical reproducible bundles"
+    tar -xzf "$BUNDLE_OUT_1" -C "$BUNDLE_UNPACK"
+    if python3 - "${BUNDLE_UNPACK}/mzd-kit-base-0.2.0" << 'BUNDLE_CHECK_PYEOF'
+import hashlib, json, os, sys
+root = sys.argv[1]
+manifest = json.load(open(os.path.join(root, "manifest.json"), "r", encoding="utf-8"))
+assert manifest["schema_version"] == 1
+assert manifest["kit_version"] == "0.2.0"
+assert manifest["profile"] == "fastboot-emmc-boot1"
+assert manifest["kexec_initrd_addr"] == "0x1C000000"
+assert manifest["runtime_dir"] == "/run/mzd"
+assert manifest["guest_persist_root"] == "/var/lib/mzd/guest"
+for key in ("zimage", "dtb", "initramfs", "kexec_ko"):
+    entry = manifest["components"][key]
+    data = open(os.path.join(root, entry["path"]), "rb").read()
+    assert len(data) == entry["bytes"]
+    assert hashlib.sha256(data).hexdigest() == entry["sha256"]
+for line in open(os.path.join(root, "SHA256SUMS"), "r", encoding="utf-8"):
+    digest, rel = line.strip().split("  ", 1)
+    assert hashlib.sha256(open(os.path.join(root, rel), "rb").read()).hexdigest() == digest
+BUNDLE_CHECK_PYEOF
+    then
+        pass "Wave B: mzd-kit-base bundle manifest.json (0x1C000000, /run/mzd) & SHA256SUMS verified"
+    else
+        fail "Wave B: mzd-kit-base bundle manifest.json or SHA256SUMS verification failed"
+    fi
+else
+    fail "Wave B: build-base-image.sh --pack-base-bundle failed"
+fi
+
+if command -v zstd >/dev/null 2>&1; then
+    BUNDLE_ZST="${TMP_ROOT}/mzd-kit-base-0.2.0.tar.zst"
+    if "${REPO_DIR}/bsp/scripts/build-base-image.sh" --pack-base-bundle \
+        --kit-version 0.2.0 --profile sd-only \
+        --zimage "${BUNDLE_SRC}/zImage" \
+        --dtb "${BUNDLE_SRC}/imx6q-mazda-cmu-fastboot.dtb" \
+        --initramfs "${BUNDLE_SRC}/initramfs-hw11-fastboot.cpio.zst" \
+        --out-bundle "$BUNDLE_ZST" >/dev/null \
+        && zstd -t -q "$BUNDLE_ZST"; then
+        pass "Wave B: build-base-image.sh --pack-base-bundle emits valid .tar.zst archive"
+    else
+        fail "Wave B: build-base-image.sh --pack-base-bundle failed .tar.zst emission"
+    fi
+fi
+
+# 20f: Fail-closed rejection of symlink input to --pack-base-bundle
+ln -sf "${BUNDLE_SRC}/zImage" "${BUNDLE_SRC}/zImage.symlink"
+if "${REPO_DIR}/bsp/scripts/build-base-image.sh" --pack-base-bundle \
+    --kit-version 0.2.0 --profile sd-only \
+    --zimage "${BUNDLE_SRC}/zImage.symlink" \
+    --dtb "${BUNDLE_SRC}/imx6q-mazda-cmu-fastboot.dtb" \
+    --initramfs "${BUNDLE_SRC}/initramfs-hw11-fastboot.cpio.zst" \
+    --out-bundle "${TMP_ROOT}/bad.tar.gz" >/dev/null 2>&1; then
+    fail "Wave B: --pack-base-bundle must reject symlink input fail-closed"
+else
+    pass "Wave B: --pack-base-bundle rejects symlink input fail-closed"
+fi
+
+echo ""
+echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
+if [ "$FAIL_COUNT" -ne 0 ]; then
+    exit 1
+fi

@@ -1,0 +1,101 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] ASoC: fsl_ssi: reset stale i.MX SSI registers before regmap cache init
+
+When booting mainline Linux on i.MX6Q via soft-kexec from a prior kernel
+(e.g. Stock Mazda 3.0.35), SSI1 can still have Dual-FIFO mode enabled in
+hardware (`SCR.TCH_EN=1`, `STCR.TFEN1=1`, `SRCR.RFEN1=1`) along with stale
+enable/DMA bits.
+
+`fsl_ssi_regconfig` sets `.num_reg_defaults_raw` with `.reg_defaults_raw = NULL`
+and `.cache_type = REGCACHE_FLAT`, so `devm_regmap_init_mmio_clk()` snapshots
+live MMIO registers into both `reg_defaults` and the regcache during probe.
+When mainline DT configures single-FIFO SDMA (`use_dual_fifo == false`,
+`use_dyna_fifo == false`), `fsl_ssi.c` never includes `SSI_SCR_TCH_EN`,
+`SSI_STCR_TFEN1`, or `SSI_SRCR_RFEN1` in any `regmap_update_bits()` mask.
+Those stale bit-8 flags stay stuck at 1 in both hardware and regcache,
+causing SSI1 to alternate between FIFO0 and empty FIFO1 and clocking both
+playback and capture at half sample rate (24 kHz instead of 48 kHz).
+
+Reset stale i.MX SSI hardware registers (`SIER`, `SCR`, `STCR`, `SRCR`,
+`STMSK`, `SRMSK`, `SACNT`, FIFO flush via `SOR`, and W1C `SISR` flags)
+under the `ipg` clock immediately BEFORE `devm_regmap_init_mmio*()` so both
+hardware and regmap defaults/cache start from clean power-on-reset state.
+---
+--- a/sound/soc/fsl/fsl_ssi.c
++++ b/sound/soc/fsl/fsl_ssi.c
+@@ -1499,6 +1499,62 @@
+ 	return 0;
+ }
+ 
++/*
++ * Reset stale i.MX SSI hardware registers (e.g. Dual-FIFO TCH_EN/TFEN1/RFEN1
++ * left enabled by a prior kernel across kexec) BEFORE devm_regmap_init_mmio*()
++ * snapshots live MMIO into reg_defaults_raw / REGCACHE_FLAT.
++ */
++static int fsl_ssi_imx_reset_stale_regs(struct device *dev,
++					struct fsl_ssi *ssi,
++					void __iomem *iomem)
++{
++	struct clk *ipg_clk;
++	u32 old_scr, old_stcr, old_srcr;
++	int ret;
++
++	ipg_clk = clk_get(dev, ssi->has_ipg_clk_name ? "ipg" : NULL);
++	if (IS_ERR(ipg_clk))
++		return dev_err_probe(dev, PTR_ERR(ipg_clk),
++				     "failed to get ipg clock for reset\n");
++
++	ret = clk_prepare_enable(ipg_clk);
++	if (ret) {
++		clk_put(ipg_clk);
++		return ret;
++	}
++
++	old_scr = readl(iomem + REG_SSI_SCR);
++	old_stcr = readl(iomem + REG_SSI_STCR);
++	old_srcr = readl(iomem + REG_SSI_SRCR);
++
++	/* Quiesce interrupts/DMA first, then soft-reset SSI & clear Dual-FIFO bits */
++	writel(0, iomem + REG_SSI_SIER);
++	writel(0, iomem + REG_SSI_SCR);
++	writel(0, iomem + REG_SSI_STCR);
++	writel(0, iomem + REG_SSI_SRCR);
++	writel(0, iomem + REG_SSI_STMSK);
++	writel(0, iomem + REG_SSI_SRMSK);
++	writel(0, iomem + REG_SSI_SACNT);
++	writel(SSI_SOR_TX_CLR | SSI_SOR_RX_CLR, iomem + REG_SSI_SOR);
++	writel(0, iomem + REG_SSI_SOR);
++	if (ssi->soc->sisr_write_mask)
++		writel(ssi->soc->sisr_write_mask, iomem + REG_SSI_SISR);
++	/* Ensure posted MMIO writes complete before gating ipg clock */
++	(void)readl(iomem + REG_SSI_SCR);
++
++	clk_disable_unprepare(ipg_clk);
++	clk_put(ipg_clk);
++
++	if ((old_scr & SSI_SCR_TCH_EN) ||
++	    (old_stcr & SSI_STCR_TFEN1) ||
++	    (old_srcr & SSI_SRCR_RFEN1))
++		dev_info(dev,
++			 "cleared stale dual-FIFO SSI state (SCR=0x%08x STCR=0x%08x SRCR=0x%08x)\n",
++			 old_scr, old_stcr, old_srcr);
++
++	return 0;
++}
++
+ static int fsl_ssi_probe(struct platform_device *pdev)
+ {
+ 	struct regmap_config regconfig = fsl_ssi_regconfig;
+@@ -1540,6 +1596,12 @@
+ 		regconfig.max_register = REG_SSI_SRMSK;
+ 		regconfig.num_reg_defaults_raw =
+ 			REG_SSI_SRMSK / sizeof(uint32_t) + 1;
++	}
++
++	if (ssi->soc->imx && !fsl_ssi_is_ac97(ssi)) {
++		ret = fsl_ssi_imx_reset_stale_regs(dev, ssi, iomem);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	if (ssi->has_ipg_clk_name)

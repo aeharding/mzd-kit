@@ -1,0 +1,76 @@
+# Greenlight OS — Opt-In Phase 2B Split-TOOB Fast-Boot Kconfig Fragment (Issue #52)
+#
+# Merged ON TOP OF bsp/mazda-gen1/kernel.fragment strictly for opt-in
+# `--fastboot-emmc-boot1` Split-TOOB builds. Default Phase 1/2A SD-only builds
+# MUST NOT merge this fragment (keeping CONFIG_ARM_ATAG_DTB_COMPAT disabled so
+# Stock 3.0.35 soft-kexec never ingests stale Stock ATAGs at 0x10000100).
+
+# Split-TOOB IBC 1.68.21 ATAG_INITRD2 -> FDT handoff + Zstd external type=1 initrd
+# CRITICAL: CMDLINE_EXTEND preserves DTB /chosen/bootargs (cma=128M rdinit=/init)
+# and appends IBC's type=2 cmdline (greenlight.direct_ibc=1 ...); NEVER use FROM_BOOTLOADER!
+CONFIG_ARM_ATAG_DTB_COMPAT=y
+CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND=y
+# CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER is not set
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_INITRAMFS_SOURCE=""
+CONFIG_RD_ZSTD=y
+CONFIG_DECOMPRESS_ZSTD=y
+CONFIG_RD_GZIP=y
+# CONFIG_RD_BZIP2 is not set
+# CONFIG_RD_LZMA is not set
+# CONFIG_RD_XZ is not set
+# CONFIG_RD_LZO is not set
+# CONFIG_RD_LZ4 is not set
+
+# Permanent Zero-Brick Kconfig Locks (explicitly re-asserted across ALL profiles!)
+# CONFIG_IMX_THERMAL is not set
+# CONFIG_MTD is not set
+# CONFIG_MTD_BLOCK is not set
+# CONFIG_MTD_SPI_NOR is not set
+# CONFIG_MTD_RAW_NAND is not set
+# CONFIG_MTD_NAND_GPMI_NAND is not set
+# CONFIG_SPI_FSL_QUADSPI is not set
+# CONFIG_DRM_MSM is not set
+# CONFIG_RTC_NVMEM is not set
+# CONFIG_NVMEM is not set
+# CONFIG_NVMEM_IMX_OCOTP is not set
+# CONFIG_NVMEM_IMX_IIM is not set
+# CONFIG_NVMEM_SNVS_LPGPR is not set
+
+# Phase 2B Dead-Kconfig Trim (+200-300+ KiB Split-TOOB headroom in /dev/ffx00 tail)
+# Preserves all Mazda Gen-1 drivers: imx-drm/ldb/panel-lvds, etnaviv, CODA960,
+# ADV7180/ipu2-csi1, WL1285Q SDIO+serdev BT, AIC310x SSI/I2C, VIP SPI, MFi I2C,
+# USB OTG/Host1/AX8817X/storage, usdhc3 eMMC, CAAM RNG, Netfilter/iptables/nft,
+# IPv6/mDNS, KEXEC, and debugfs (wlcore sleep_auth).
+# CONFIG_KALLSYMS is not set
+# CONFIG_KALLSYMS_ALL is not set
+# CONFIG_COREDUMP is not set
+# CONFIG_ELF_CORE is not set
+# CONFIG_ALLOW_DEV_COREDUMP is not set
+# CONFIG_SLUB_DEBUG is not set
+# CONFIG_DEBUG_MEMORY_INIT is not set
+# CONFIG_DEBUG_MISC is not set
+# CONFIG_I2C_SLAVE is not set
+# CONFIG_I2C_MUX is not set
+# CONFIG_NF_CT_PROTO_SCTP is not set
+# CONFIG_IP6_NF_IPTABLES_LEGACY is not set
+# CONFIG_IP_NF_MANGLE is not set
+# CONFIG_INET_DIAG is not set
+# CONFIG_INET_TCP_DIAG is not set
+# CONFIG_NET_RX_BUSY_POLL is not set
+# CONFIG_NET_FLOW_LIMIT is not set
+# CONFIG_NET_SELFTESTS is not set
+# CONFIG_CRYPTO_USER_API is not set
+# CONFIG_CRYPTO_USER_API_HASH is not set
+# CONFIG_CRYPTO_USER_API_SKCIPHER is not set
+# CONFIG_NOP_USB_XCEIV is not set
+# CONFIG_USB_ULPI_BUS is not set
+# CONFIG_FIXED_PHY is not set
+# CONFIG_SWPHY is not set
+# CONFIG_DRM_DISPLAY_HDMI_HELPER is not set
+# CONFIG_DRM_DISPLAY_HDMI_AUDIO_HELPER is not set
+# CONFIG_DRM_DISPLAY_HDMI_CEC_HELPER is not set
+# CONFIG_DRM_DISPLAY_HDMI_STATE_HELPER is not set
+# CONFIG_POSIX_MQUEUE is not set
+# CONFIG_CGROUPS is not set
+# CONFIG_PM_OPP is not set

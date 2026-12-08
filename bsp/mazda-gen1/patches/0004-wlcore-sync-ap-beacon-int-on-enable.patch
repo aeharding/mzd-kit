@@ -1,0 +1,29 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] wifi: wlcore: always sync AP beacon_int from bss_conf when mismatched
+
+wl1271_op_add_interface() resets wlvif->beacon_int to WL1271_DEFAULT_BEACON_INT
+(100) on interface add/restart, while wl1271_bss_beacon_info_changed() only
+copied bss_conf->beacon_int when BSS_CHANGED_BEACON_INT was set. If hostapd
+restarts with beacon_int=40, mac80211 skips BSS_CHANGED_BEACON_INT and the
+WL128x firmware transmits beacons every 102.4 ms while advertising 40.96 ms,
+triggering 160 ms Apple N1 (iPhone 17) off-channel blackout loops.
+
+Always sync wlvif->beacon_int from bss_conf->beacon_int on AP beacon updates
+whenever they differ.
+---
+ drivers/net/wireless/ti/wlcore/main.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/ti/wlcore/main.c b/drivers/net/wireless/ti/wlcore/main.c
+--- a/drivers/net/wireless/ti/wlcore/main.c
++++ b/drivers/net/wireless/ti/wlcore/main.c
+@@ -4207,7 +4207,8 @@ static int wl1271_bss_beacon_info_changed(struct wl1271 *wl,
+ 	bool is_ap = (wlvif->bss_type == BSS_TYPE_AP_BSS);
+ 	int ret = 0;
+ 
+-	if (changed & BSS_CHANGED_BEACON_INT) {
++	if ((changed & BSS_CHANGED_BEACON_INT) ||
++	    (is_ap && bss_conf->beacon_int && wlvif->beacon_int != bss_conf->beacon_int)) {
+ 		wl1271_debug(DEBUG_MASTER, "beacon interval updated: %d",
+ 			bss_conf->beacon_int);
+ 

@@ -1,0 +1,63 @@
+From: Greenlight OS <greenlight@local>
+Subject: [PATCH] ARM: compressed: support zero-copy in-place staging at 0x38000000
+
+With CONFIG_ARCH_MULTIPLATFORM=y and CONFIG_ARM_APPENDED_DTB=y,
+CONFIG_AUTO_ZRELADDR computes PHYS_OFFSET from (pc & 0xf8000000) and skips
+fdt_check_mem_start(). That works when zImage is loaded in the first 128 MiB
+of i.MX6Q DDR (0x10000000..0x17ffffff), but a zero-copy kexec loader staging
+zImage+DTB directly at 0x38000000 (above the decompressed Image footprint)
+would otherwise compute zreladdr = 0x38008000 instead of 0x10008000.
+
+1. Map a masked pc base of 0x38000000 back to i.MX6Q DDR base 0x10000000 so
+   zImage at 0x10008000 (IBC), 0x12000000 (legacy kexec), and 0x38000000
+   (zero-copy kexec) all decompress directly to 0x10008000 without relocating
+   themselves.
+2. Extend __setup_mmu's pc execution-window cacheable mapping from 2 MiB to
+   up to 64 MiB (clamped to the L1 page-table end) so the full LZ4-compressed
+   zImage + appended DTB + decompressor stack/malloc at 0x38000000 executes
+   and reads with L1 caches enabled.
+
+Paired with the DTB capability property /chosen/greenlight,inplace-zreladdr
+so the kexec handoff loader can safely detect support at runtime.
+---
+ arch/arm/boot/compressed/head.S | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/boot/compressed/head.S b/arch/arm/boot/compressed/head.S
+--- a/arch/arm/boot/compressed/head.S
++++ b/arch/arm/boot/compressed/head.S
+@@ -278,6 +278,12 @@
+ 		 */
+ 		mov	r0, pc
+ 		and	r0, r0, #0xf8000000
++		/*
++		 * Allow zero-copy kexec staging in 0x38000000..0x3fffffff on
++		 * i.MX6Q while still decompressing Image to 0x10008000.
++		 */
++		cmp	r0, #0x38000000
++		moveq	r0, #0x10000000
+ #ifdef CONFIG_USE_OF
+ 		adr	r1, LC1
+ #ifdef CONFIG_ARM_APPENDED_DTB
+@@ -825,10 +831,19 @@
+ 		mov	r2, r2, lsr #20
+ 		orr	r1, r1, r2, lsl #20
+ 		add	r0, r3, r2, lsl #2
++		/*
++		 * Map up to 64 MiB from pc (clamped to page-table end) so
++		 * zero-copy LZ4 zImage+DTB staged at 0x38000000 runs L1-cached.
++		 */
++		add	r9, r3, #16384
++		mov	r2, #64
++2:		cmp	r0, r9
++		bhs	3f
+ 		str	r1, [r0], #4
+ 		add	r1, r1, #1048576
+-		str	r1, [r0]
+-		mov	pc, lr
++		subs	r2, r2, #1
++		bne	2b
++3:		mov	pc, lr
+ ENDPROC(__setup_mmu)
+ 
+ @ Enable unaligned access on v6, to allow better code generation
