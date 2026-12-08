@@ -12,8 +12,8 @@
  *      infinite ~1 s reset loop.
  *   4. Hardware V4L2_BUF_FLAG_ERROR (IPU NFB4EOF) recovery stays active across cooldowns.
  */
-#ifndef GREENLIGHT_CAM_RESYNC_POLICY_H
-#define GREENLIGHT_CAM_RESYNC_POLICY_H
+#ifndef MZD_CAM_RESYNC_POLICY_H
+#define MZD_CAM_RESYNC_POLICY_H
 
 #include <stdint.h>
 
@@ -199,4 +199,4 @@ static inline int cam_resync_on_demand_preserve_bg_lock(
     return edge;
 }
 
-#endif /* GREENLIGHT_CAM_RESYNC_POLICY_H */
+#endif /* MZD_CAM_RESYNC_POLICY_H */

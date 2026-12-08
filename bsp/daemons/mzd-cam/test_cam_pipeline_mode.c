@@ -17,7 +17,7 @@ static void test_detect_from_prpvf_sink_field(void) {
     assert(cam_pipeline_detect_from_prpvf_sink(/*ok=*/1, CAM_V4L2_FIELD_NONE, /*no_vdic=*/0)
            == CAM_PIPE_VDIC_60P);
 
-    /* Explicit A/B override (GREENLIGHT_CAM_NO_VDIC=1) forces weave 30i */
+    /* Explicit A/B override (MZD_CAM_NO_VDIC=1) forces weave 30i */
     assert(cam_pipeline_detect_from_prpvf_sink(/*ok=*/1, CAM_V4L2_FIELD_NONE, /*no_vdic=*/1)
            == CAM_PIPE_WEAVE_30I);
 

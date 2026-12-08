@@ -3,21 +3,21 @@
  * Zero-copy RG16 (DRM_FORMAT_RGB565 800x480) DMABUF IPC protocol & V4L2 ring
  * ownership state machine for `mzd-cam` L1 server (`/run/mzd/camera.sock`).
  *
- * Wire structures match crates/greenlight-daemon/src/video_ipc.rs bit-for-bit:
+ * Wire structures match Layer-1 camera.sock ABI (mzd-protocol) bit-for-bit:
  *   - REGISTER_BUFFERS_V2 (cmd=4, 40 bytes + SCM_RIGHTS DMABUF fds, explicit DRM fourcc)
  *   - PRESENT             (cmd=2, 20 bytes; word 4 carries 0x200 | sig_state)
  *   - STOP                (cmd=3,  4 bytes)
- *   - RELEASE             (cmd=10, 8 bytes, greenlightd -> greenlight-v4l2-cam)
+ *   - RELEASE             (cmd=10, 8 bytes, mzdd -> mzd-cam)
  *
  * V4L2 Ring Safety Invariant (i.MX6Q IPUv3 IDMAC):
  *   IDMAC requires >= 2 buffers queued in V4L2 to stream continuously without stalling.
  *   With 4 MMAP buffers, max_daemon_held = nbufs - 2 = 2:
- *   - At most 2 buffers are ever held by greenlightd simultaneously (1 displayed + 1 pending).
+ *   - At most 2 buffers are ever held by the display consumer simultaneously (1 displayed + 1 pending).
  *   - Stale, duplicate, or post-restart RELEASE frames are ignored safely (zero double-QBUF).
  *   - Socket disconnect immediately reclaims every daemon-held buffer back to V4L2.
  */
-#ifndef GREENLIGHT_CAM_DMABUF_IPC_H
-#define GREENLIGHT_CAM_DMABUF_IPC_H
+#ifndef MZD_CAM_DMABUF_IPC_H
+#define MZD_CAM_DMABUF_IPC_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -171,7 +171,7 @@ static inline void cam_dmabuf_ring_on_qbuf(CamDmabufRingState *st, uint32_t idx)
     st->state[idx] = (uint8_t)CAM_BUF_IN_V4L2;
 }
 
-/* Returns 1 iff `idx` was held by greenlightd and MUST now be re-queued via VIDIOC_QBUF.
+/* Returns 1 iff `idx` was held by the display consumer and MUST now be re-queued via VIDIOC_QBUF.
  * Returns 0 for stale, duplicate, out-of-range, or post-restart RELEASE messages. */
 static inline int cam_dmabuf_ring_on_release(CamDmabufRingState *st, uint32_t idx) {
     if (idx >= st->nbufs || st->state[idx] != (uint8_t)CAM_BUF_HELD_BY_DAEMON) {
@@ -213,7 +213,7 @@ static inline void cam_dmabuf_ring_on_stream_restart(CamDmabufRingState *st) {
 /* Pure restart-isolation transition executed right before STREAMOFF -> QBUF all -> STREAMON:
  * resets local buffer ownership and clears `last_ipc_try_ms` to 0 so the main loop reconnects
  * immediately on a fresh SOCK_SEQPACKET socket (dropping all pre-restart in-flight RELEASE
- * frames at the kernel boundary and forcing greenlightd to detach any pre-restart EGLImage).
+ * frames at the kernel boundary and forcing the display consumer to detach any pre-restart EGLImage).
  * Returns 1 iff an active IPC socket must be sent CAM_IPC_CMD_STOP and closed before restart. */
 static inline int cam_dmabuf_ring_prepare_restart(
     CamDmabufRingState *st, int ipc_connected, uint64_t *last_ipc_try_ms)
@@ -265,4 +265,4 @@ static inline void cam_downsample_rgb565_row(
     }
 }
 
-#endif /* GREENLIGHT_CAM_DMABUF_IPC_H */
+#endif /* MZD_CAM_DMABUF_IPC_H */

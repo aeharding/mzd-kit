@@ -9,8 +9,8 @@
  *   - [696320 .. 1388544)     Slot 1 (720x480 RGB565 little-endian = 691,200 B; stride 692,224 B)
  *   Total SHM size = 4096 + 2 * 692224 = 1,388,544 B (0x153000).
  */
-#ifndef GREENLIGHT_CAM_SHM_RGB565_H
-#define GREENLIGHT_CAM_SHM_RGB565_H
+#ifndef MZD_CAM_SHM_RGB565_H
+#define MZD_CAM_SHM_RGB565_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -184,4 +184,4 @@ static inline void cam_shm_publish_slot(
     cam_shm_publish_slot_with_fps(shm, slot, width, height, 300u, sig_state, seq_io);
 }
 
-#endif /* GREENLIGHT_CAM_SHM_RGB565_H */
+#endif /* MZD_CAM_SHM_RGB565_H */

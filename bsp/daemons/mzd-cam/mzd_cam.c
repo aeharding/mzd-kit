@@ -18,8 +18,8 @@
  *     bilinear upscale in hardware for free (1:1 vertical so zero field bleed).
  *   - Captures 800x480 V4L2_PIX_FMT_RGB565 (DRM 'RG16', bpl=1600, 768,000 B) on /dev/video6,
  *     exports CMA buffers ONCE via VIDIOC_EXPBUF(O_RDWR | O_CLOEXEC), and sends them via
- *     SCM_RIGHTS (REGISTER_BUFFERS_V2) over /run/greenlight/camera.sock for 0% CPU pixel copy
- *     into greenlightd's GL_TEXTURE_2D reverse backdrop!
+ *     SCM_RIGHTS (REGISTER_BUFFERS_V2) over /run/mzd/camera.sock for 0% CPU pixel copy
+ *     into the Layer-1 display consumer's GL_TEXTURE_2D reverse backdrop!
  *   - Fail-safe runtime recovery: if VDIC 60p fails VIDIOC_STREAMON or fails to deliver its first
  *     frame within 2500 ms, closes /dev/video6, re-wires the media graph to weave_30i via
  *     lib-runtime.sh, and exits 1 so supervise.sh immediately recovers proven 30i Reverse video.
@@ -115,15 +115,15 @@ _Static_assert(CAM_V4L2_CID_DEINTERLACING_MODE == V4L2_CID_DEINTERLACING_MODE, "
 #define MAX_ROW_BYTES 4096u
 
 /* Linux ADV718x & i.MX6Q Frame Interval Monitor UAPI (v4l2-controls.h / imx-media.h) */
-#define GL_V4L2_CID_ADV_FAST_SWITCH 0x00981970u /* V4L2_CID_USER_ADV7180_BASE + 0x00 */
-#define GL_V4L2_CID_IMX_FIM_ENABLE  0x009819b0u /* V4L2_CID_USER_IMX_BASE + 0 */
-#define GL_V4L2_CID_IMX_FIM_NUM     0x009819b1u /* V4L2_CID_USER_IMX_BASE + 1 */
-#define GL_V4L2_CID_IMX_FIM_TOL_MIN 0x009819b2u /* V4L2_CID_USER_IMX_BASE + 2 */
-#define GL_V4L2_CID_IMX_FIM_TOL_MAX 0x009819b3u /* V4L2_CID_USER_IMX_BASE + 3 */
-#define GL_V4L2_CID_IMX_FIM_SKIP    0x009819b4u /* V4L2_CID_USER_IMX_BASE + 4 */
-#define GL_V4L2_EVENT_IMX_FIM_ERR   0x08000001u /* V4L2_EVENT_PRIVATE_START + 1 */
+#define MZD_V4L2_CID_ADV_FAST_SWITCH 0x00981970u /* V4L2_CID_USER_ADV7180_BASE + 0x00 */
+#define MZD_V4L2_CID_IMX_FIM_ENABLE  0x009819b0u /* V4L2_CID_USER_IMX_BASE + 0 */
+#define MZD_V4L2_CID_IMX_FIM_NUM     0x009819b1u /* V4L2_CID_USER_IMX_BASE + 1 */
+#define MZD_V4L2_CID_IMX_FIM_TOL_MIN 0x009819b2u /* V4L2_CID_USER_IMX_BASE + 2 */
+#define MZD_V4L2_CID_IMX_FIM_TOL_MAX 0x009819b3u /* V4L2_CID_USER_IMX_BASE + 3 */
+#define MZD_V4L2_CID_IMX_FIM_SKIP    0x009819b4u /* V4L2_CID_USER_IMX_BASE + 4 */
+#define MZD_V4L2_EVENT_IMX_FIM_ERR   0x08000001u /* V4L2_EVENT_PRIVATE_START + 1 */
 
-/* ProjectionHeader.reserved[2] camera_signal_state contract (cam -> greenlightd) */
+/* ProjectionHeader.reserved[2] camera_signal_state contract (mzd-cam -> mzdd) */
 #define CAM_SIGNAL_LEGACY  0u
 #define CAM_SIGNAL_WARMING 1u
 #define CAM_SIGNAL_LOCKED  2u
@@ -336,7 +336,7 @@ static int v4l2_dqevent_once(void *ctx, uint32_t *out_type, uint32_t *out_pendin
 
 static int drain_fim_events(int fd) {
     return cam_drain_events_nonblocking(
-        v4l2_poll_pri_ready, v4l2_dqevent_once, &fd, GL_V4L2_EVENT_IMX_FIM_ERR);
+        v4l2_poll_pri_ready, v4l2_dqevent_once, &fd, MZD_V4L2_EVENT_IMX_FIM_ERR);
 }
 
 /* Returns 1 if ADV7182 has live locked video (IN_LOCK=1 && FREE_RUN_ACT=0), 0 if unlocked/free-run, -1 on I2C err */
@@ -427,31 +427,19 @@ static void assert_vdic_high_motion(void) {
 /* Runtime fail-safe fallback: switch the media-controller graph back to the proven Drive #6..#9a
  * weave_30i pipeline via fixed-argv execv("/bin/sh", ...) (zero user input, zero system()).
  * Caller MUST close /dev/video6 BEFORE calling so media-ctl never hits -EBUSY. */
-static void trigger_vdic_weave_fallback(const char *reason, const char *cam_sock_path) {
+static void trigger_vdic_weave_fallback(const char *reason) {
     cam_log("V4L2_CAM_VDIC_FALLBACK: reason=%s -> switching media graph to weave_30i\n",
             (reason != NULL) ? reason : "unknown");
     const char *no_auto = getenv("MZD_CAM_NO_AUTO_FALLBACK");
-    if (no_auto == NULL || no_auto[0] == '\0') {
-        no_auto = getenv("GREENLIGHT_CAM_NO_AUTO_FALLBACK");
-    }
     if (no_auto != NULL && strcmp(no_auto, "1") == 0) {
         return;
     }
-    int is_mzd_mode = (cam_sock_path != NULL && strncmp(cam_sock_path, "/run/mzd/", 9u) == 0);
-    char cmd_mzd_run[] =
-        ". /etc/mzd/init/lib-runtime.sh && configure_camera_media_pipeline weave /usr/bin/media-ctl /run/mzd/camera-pipeline-mode";
-    char cmd_gl_mzd_run[] =
-        ". /etc/greenlight/init/lib-runtime.sh && configure_camera_media_pipeline weave /usr/bin/media-ctl /run/mzd/camera-pipeline-mode";
-    char cmd_mzd[] = ". /etc/mzd/init/lib-runtime.sh && configure_camera_media_pipeline weave";
-    char cmd_gl[] = ". /etc/greenlight/init/lib-runtime.sh && configure_camera_media_pipeline weave";
-    char *fallback_cmd = NULL;
-    if (access("/etc/mzd/init/lib-runtime.sh", R_OK) == 0) {
-        fallback_cmd = is_mzd_mode ? cmd_mzd_run : cmd_mzd;
-    } else if (access("/etc/greenlight/init/lib-runtime.sh", R_OK) == 0) {
-        fallback_cmd = is_mzd_mode ? cmd_gl_mzd_run : cmd_gl;
-    } else {
+    char cmd_mzd[] =
+        ". /etc/mzd/init/lib-runtime.sh && configure_camera_media_pipeline weave /usr/bin/media-ctl /run/mzd-init/camera-pipeline-mode";
+    if (access("/etc/mzd/init/lib-runtime.sh", R_OK) != 0) {
         return;
     }
+    char *fallback_cmd = cmd_mzd;
     pid_t pid = fork();
     if (pid == 0) {
         char sh_path[] = "/bin/sh";
@@ -541,7 +529,7 @@ static void cam_ipc_disconnect(
 /* Reset camera.sock RIGHT BEFORE restart_stream() (STREAMOFF -> QBUF 0..nbufs -> STREAMON):
  * sends CAM_IPC_CMD_STOP + closes ipc_fd (no per-buf reclaim QBUF because restart_stream QBUFs
  * every buffer). Closing the socket drops all pre-restart in-flight RELEASE frames at the kernel
- * boundary, forces greenlightd to clear_camera_dmabufs() + last_cam_ipc_signal_state so SHM
+ * boundary, forces the Layer-1 consumer to clear its camera DMABUFs + signal state so SHM
  * CAM_SIGNAL_WARMING masks the 2 drop frames, and sets last_ipc_try_ms=0 for immediate reconnect. */
 static void cam_ipc_reset_for_stream_restart(
     int *ipc_fd, CamDmabufRingState *ring, uint64_t *last_ipc_try_ms, const char *reason)
@@ -956,21 +944,12 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     const char *cam_sock_env = getenv("MZD_CAM_SOCK");
-    if (cam_sock_env == NULL || cam_sock_env[0] == '\0') {
-        cam_sock_env = getenv("GREENLIGHT_CAM_SOCK");
-    }
     const char *cam_sock_path = (cam_sock_cli != NULL)
         ? cam_sock_cli
         : ((cam_sock_env != NULL && cam_sock_env[0] != '\0') ? cam_sock_env : CAM_IPC_SOCK_PATH);
     const char *no_dmabuf_env = getenv("MZD_CAM_NO_DMABUF");
-    if (no_dmabuf_env == NULL || no_dmabuf_env[0] == '\0') {
-        no_dmabuf_env = getenv("GREENLIGHT_CAM_NO_DMABUF");
-    }
     int allow_rg16_dmabuf = !(no_dmabuf_env != NULL && strcmp(no_dmabuf_env, "1") == 0);
     const char *no_vdic_env = getenv("MZD_CAM_NO_VDIC");
-    if (no_vdic_env == NULL || no_vdic_env[0] == '\0') {
-        no_vdic_env = getenv("GREENLIGHT_CAM_NO_VDIC");
-    }
     int force_no_vdic = (no_vdic_env != NULL && strcmp(no_vdic_env, "1") == 0);
 
     uint32_t prpvf_sink_field = V4L2_FIELD_ANY;
@@ -979,7 +958,7 @@ int main(int argc, char **argv) {
         &prpvf_sink_field, prpvf_sink_dev, sizeof(prpvf_sink_dev)) == 0);
     if (force_no_vdic && prpvf_sink_ok && prpvf_sink_field == V4L2_FIELD_NONE) {
         /* Explicit bench A/B override before opening /dev/video6: re-wire graph to weave_30i. */
-        trigger_vdic_weave_fallback("env_no_vdic", cam_sock_path);
+        trigger_vdic_weave_fallback("env_no_vdic");
         prpvf_sink_ok = (get_prpvf_sink_pad_field(
             &prpvf_sink_field, prpvf_sink_dev, sizeof(prpvf_sink_dev)) == 0);
     }
@@ -1057,7 +1036,7 @@ int main(int argc, char **argv) {
      *      VIDIOC_SUBDEV_S_FMT so IPU2 IC does BT.601 YUV->RGB CSC + 720->800 horizontal upscale in hardware.
      *   3. Set /dev/video6 to 800x480 V4L2_PIX_FMT_RGB565 (DRM 'RG16') with pipe_cfg.capture_field_primary
      *      (V4L2_FIELD_NONE for VDIC 60p progressive, V4L2_FIELD_INTERLACED_BT for weave 30i).
-     * If any step fails (or GREENLIGHT_CAM_NO_DMABUF=1), restore pad 1 to AYUV8_1X32/720x480 and
+     * If any step fails (or MZD_CAM_NO_DMABUF=1), restore pad 1 to AYUV8_1X32/720x480 and
      * fall back seamlessly to the proven 720x480 UYVY -> RGB565 ping-pong SHM path! */
     struct v4l2_format fmt;
     int rg16_capture = 0;
@@ -1109,7 +1088,7 @@ int main(int argc, char **argv) {
             cam_log("V4L2_CAM_WARN: ipu2_ic_prpvf:1 ARGB8888_1X32/800x480 unavailable; using 720x480 UYVY SHM\n");
         }
     } else {
-        /* Explicit A/B fallback (GREENLIGHT_CAM_NO_DMABUF=1): ensure prpvf:1 is restored to AYUV 720x480. */
+        /* Explicit A/B fallback (MZD_CAM_NO_DMABUF=1): ensure prpvf:1 is restored to AYUV 720x480. */
         (void)set_prpvf_source_pad_fmt(MEDIA_BUS_FMT_AYUV8_1X32,
                                        REQ_SRC_W,
                                        REQ_SRC_H,
@@ -1149,7 +1128,7 @@ int main(int argc, char **argv) {
                     close(fd);
                     munmap(shm, CAM_SHM_TOTAL_BYTES);
                     if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
-                        trigger_vdic_weave_fallback("g_fmt_failed", cam_sock_path);
+                        trigger_vdic_weave_fallback("g_fmt_failed");
                     }
                     return 1;
                 }
@@ -1184,7 +1163,7 @@ int main(int argc, char **argv) {
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
-            trigger_vdic_weave_fallback("invalid_geometry", cam_sock_path);
+            trigger_vdic_weave_fallback("invalid_geometry");
         }
         return 1;
     }
@@ -1194,7 +1173,7 @@ int main(int argc, char **argv) {
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
-            trigger_vdic_weave_fallback("unsupported_pixfmt", cam_sock_path);
+            trigger_vdic_weave_fallback("unsupported_pixfmt");
         }
         return 1;
     }
@@ -1203,21 +1182,21 @@ int main(int argc, char **argv) {
     /* Keep ADV7182 Fast Switching enabled across kernel adv7180_s_stream() -> ctrl_handler_setup().
      * On MC-centric /dev/video6 (V4L2_CAP_IO_MC), subdev controls are not inherited on the video node,
      * so transparently fall back to the adv7182/adv7180 V4L2 subdev with zero spurious warnings. */
-    if (set_v4l2_ctrl_quiet(fd, GL_V4L2_CID_ADV_FAST_SWITCH, 1) == 0) {
+    if (set_v4l2_ctrl_quiet(fd, MZD_V4L2_CID_ADV_FAST_SWITCH, 1) == 0) {
         cam_log("V4L2_CAM_CTRL: ADV_FAST_SWITCH=1 via=video\n");
     } else if (errno == EINVAL || errno == ENOTTY) {
         static const char *const adv_names[] = { "adv7182 1-0020", "adv7180 1-0020" };
         char adv_sd_path[64] = "";
         int adv_sd_fd = open_v4l_subdev_by_names(adv_names, 2u, adv_sd_path, sizeof(adv_sd_path));
         if (adv_sd_fd >= 0) {
-            if (set_v4l2_ctrl(adv_sd_fd, GL_V4L2_CID_ADV_FAST_SWITCH, 1, "ADV_FAST_SWITCH") == 0) {
+            if (set_v4l2_ctrl(adv_sd_fd, MZD_V4L2_CID_ADV_FAST_SWITCH, 1, "ADV_FAST_SWITCH") == 0) {
                 cam_log("V4L2_CAM_CTRL: ADV_FAST_SWITCH=1 via=subdev(%s)\n", adv_sd_path);
             }
             close(adv_sd_fd);
         }
     } else {
         cam_log("V4L2_CAM_WARN: VIDIOC_S_CTRL ADV_FAST_SWITCH (0x%08x=1) unavailable (%s)\n",
-                GL_V4L2_CID_ADV_FAST_SWITCH, strerror(errno));
+                MZD_V4L2_CID_ADV_FAST_SWITCH, strerror(errno));
     }
 
     /* Tune & enable i.MX6Q Frame Interval Monitor (FIM) + subscribe to rolling/sync-error events:
@@ -1234,14 +1213,14 @@ int main(int argc, char **argv) {
     char csi_sd_path[64] = "";
     const char *fim_via = "none";
 
-    if (set_v4l2_ctrl_quiet(fd, GL_V4L2_CID_IMX_FIM_NUM, 16) == 0) {
+    if (set_v4l2_ctrl_quiet(fd, MZD_V4L2_CID_IMX_FIM_NUM, 16) == 0) {
         fim_ctrl_fd = fd;
         fim_via = "video";
     } else if (errno == EINVAL || errno == ENOTTY) {
         static const char *const csi_names[] = { "ipu2_csi1" };
         csi_sd_fd = open_v4l_subdev_by_names(csi_names, 1u, csi_sd_path, sizeof(csi_sd_path));
         if (csi_sd_fd >= 0) {
-            if (set_v4l2_ctrl_quiet(csi_sd_fd, GL_V4L2_CID_IMX_FIM_NUM, 16) == 0) {
+            if (set_v4l2_ctrl_quiet(csi_sd_fd, MZD_V4L2_CID_IMX_FIM_NUM, 16) == 0) {
                 fim_ctrl_fd = csi_sd_fd;
                 fim_via = csi_sd_path;
             } else {
@@ -1253,10 +1232,10 @@ int main(int argc, char **argv) {
 
     int fim_enabled = 0;
     if (fim_ctrl_fd >= 0) {
-        (void)set_v4l2_ctrl(fim_ctrl_fd, GL_V4L2_CID_IMX_FIM_TOL_MIN, 55, "IMX_FIM_TOL_MIN");
-        (void)set_v4l2_ctrl(fim_ctrl_fd, GL_V4L2_CID_IMX_FIM_TOL_MAX, 2500, "IMX_FIM_TOL_MAX");
-        (void)set_v4l2_ctrl(fim_ctrl_fd, GL_V4L2_CID_IMX_FIM_SKIP, 8, "IMX_FIM_SKIP");
-        int fim_en_ok = (set_v4l2_ctrl(fim_ctrl_fd, GL_V4L2_CID_IMX_FIM_ENABLE, 1, "IMX_FIM_ENABLE") == 0);
+        (void)set_v4l2_ctrl(fim_ctrl_fd, MZD_V4L2_CID_IMX_FIM_TOL_MIN, 55, "IMX_FIM_TOL_MIN");
+        (void)set_v4l2_ctrl(fim_ctrl_fd, MZD_V4L2_CID_IMX_FIM_TOL_MAX, 2500, "IMX_FIM_TOL_MAX");
+        (void)set_v4l2_ctrl(fim_ctrl_fd, MZD_V4L2_CID_IMX_FIM_SKIP, 8, "IMX_FIM_SKIP");
+        int fim_en_ok = (set_v4l2_ctrl(fim_ctrl_fd, MZD_V4L2_CID_IMX_FIM_ENABLE, 1, "IMX_FIM_ENABLE") == 0);
         if (csi_sd_fd >= 0) {
             close(csi_sd_fd);
             csi_sd_fd = -1;
@@ -1264,11 +1243,11 @@ int main(int argc, char **argv) {
         if (fim_en_ok) {
             struct v4l2_event_subscription sub;
             memset(&sub, 0, sizeof(sub));
-            sub.type = GL_V4L2_EVENT_IMX_FIM_ERR;
+            sub.type = MZD_V4L2_EVENT_IMX_FIM_ERR;
             if (xioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) == 0) {
                 fim_enabled = 1;
                 cam_log("V4L2_CAM_FIM: enabled via=%s cid=0x%08x ev=0x%08x num=16 tol=55..2500 skip=8 cap=%u\n",
-                        fim_via, GL_V4L2_CID_IMX_FIM_ENABLE, GL_V4L2_EVENT_IMX_FIM_ERR,
+                        fim_via, MZD_V4L2_CID_IMX_FIM_ENABLE, MZD_V4L2_EVENT_IMX_FIM_ERR,
                         MAX_FIM_RESYNCS_PER_REVERSE);
             } else {
                 cam_log("V4L2_CAM_WARN: VIDIOC_SUBSCRIBE_EVENT FIM failed (%s)\n", strerror(errno));
@@ -1277,7 +1256,7 @@ int main(int argc, char **argv) {
     } else {
         struct v4l2_event_subscription sub;
         memset(&sub, 0, sizeof(sub));
-        sub.type = GL_V4L2_EVENT_IMX_FIM_ERR;
+        sub.type = MZD_V4L2_EVENT_IMX_FIM_ERR;
         int ev_sub_ok = (xioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) == 0);
         if (ev_sub_ok) {
             fim_enabled = 1;
@@ -1297,7 +1276,7 @@ int main(int argc, char **argv) {
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
-            trigger_vdic_weave_fallback("reqbufs_failed", cam_sock_path);
+            trigger_vdic_weave_fallback("reqbufs_failed");
         }
         return 1;
     }
@@ -1685,7 +1664,7 @@ int main(int argc, char **argv) {
 
         int presented_zero_copy = 0;
 
-        /* Path A: True 0% CPU zero-copy RG16 DMABUF PRESENT over /run/greenlight/camera.sock */
+        /* Path A: True 0% CPU zero-copy RG16 DMABUF PRESENT over /run/mzd/camera.sock */
         if (ipc_fd >= 0 && demand) {
             hdr->reserved[2] = sig_state;
             __sync_synchronize();
@@ -1842,7 +1821,7 @@ cleanup:
     }
     munmap(shm, CAM_SHM_TOTAL_BYTES);
     if (vdic_fallback_reason != NULL && !g_stop) {
-        trigger_vdic_weave_fallback(vdic_fallback_reason, cam_sock_path);
+        trigger_vdic_weave_fallback(vdic_fallback_reason);
         return 1;
     }
     return g_stop ? 0 : 1;

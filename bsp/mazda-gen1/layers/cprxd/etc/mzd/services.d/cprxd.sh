@@ -22,8 +22,6 @@ if [ -x /usr/bin/cprxd ] && [ ! -L /usr/bin/cprxd ]; then
     CPRXD_BIN=/usr/bin/cprxd
 elif [ -x /bin/cprxd ] && [ ! -L /bin/cprxd ]; then
     CPRXD_BIN=/bin/cprxd
-elif [ -x /usr/bin/greenlight-carplay-rx ] && [ ! -L /usr/bin/greenlight-carplay-rx ]; then
-    CPRXD_BIN=/usr/bin/greenlight-carplay-rx
 else
     exit 0
 fi
@@ -68,14 +66,14 @@ cp_bt_mac=$(find_expected_bt_adapter_mac /var/lib/bluetooth /sys/class/net/wlan0
 validate_bt_mac "$cp_bt_mac" || cp_bt_mac=""
 
 cp_channel="6"
-if [ -f /run/greenlight/wifi-channel ] && [ ! -L /run/greenlight/wifi-channel ] && [ -r /run/greenlight/wifi-channel ]; then
-    cand_ch=$(head -n 1 /run/greenlight/wifi-channel 2>/dev/null | tr -d '\r\n ')
+if [ -f /run/mzd-init/wifi-channel ] && [ ! -L /run/mzd-init/wifi-channel ] && [ -r /run/mzd-init/wifi-channel ]; then
+    cand_ch=$(head -n 1 /run/mzd-init/wifi-channel 2>/dev/null | tr -d '\r\n ')
     case "$cand_ch" in
         1|6|11) cp_channel="$cand_ch" ;;
     esac
 fi
 
-cp_psk=$(ensure_atomic_wifi_psk /run/greenlight/wifi-psk "" /run/greenlight/wifi-psk.lock 2>/dev/null || true)
+cp_psk=$(ensure_atomic_wifi_psk /run/mzd-init/wifi-psk "" /run/mzd-init/wifi-psk.lock 2>/dev/null || true)
 cp_ssid=""
 for ssid_file in /tmp/mzd-wifi-ssid /etc/mzd/wifi-ssid; do
     if [ -f "$ssid_file" ] && [ ! -L "$ssid_file" ] && [ -r "$ssid_file" ]; then
@@ -103,15 +101,8 @@ export CPRX_PASS="$cp_psk"
 export CPRX_PRIMARY_INPUT=knob
 export CPRX_OEM_RETURN_TAKE_SCREEN=0
 
-case "$CPRXD_BIN" in
-    /usr/bin/cprxd|/bin/cprxd)
-        exec "$INIT_DIR/supervise.sh" cprxd /tmp/cprxd.log 524288 -- \
-            "$CPRXD_BIN" \
-            --run-dir /run/cprxd \
-            --vpu-sock /run/mzd/vpu-stream.sock \
-            --bt-coex-path=none
-        ;;
-    *)
-        exec "$INIT_DIR/supervise.sh" cprxd /tmp/cprxd.log 524288 -- "$CPRXD_BIN"
-        ;;
-esac
+exec "$INIT_DIR/supervise.sh" cprxd /tmp/cprxd.log 524288 -- \
+    "$CPRXD_BIN" \
+    --run-dir /run/cprxd \
+    --vpu-sock /run/mzd/vpu-stream.sock \
+    --bt-coex-path=none

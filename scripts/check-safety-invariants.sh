@@ -1099,9 +1099,9 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 15. GL_* / GREENLIGHT_* / MZD_* Producer<->Consumer Env Cross-Check
+# 15. MZD_* Producer<->Consumer Env Cross-Check & Legacy Monolith Purge Guard
 # ---------------------------------------------------------------------------
-echo "[15/20] GL_* / GREENLIGHT_* / MZD_* producer<->consumer env cross-check"
+echo "[15/20] MZD_* producer<->consumer env cross-check & legacy monolith purge guard"
 INIT_DIR="${BSP_BOARD_DIR}/init"
 if [[ ! -d "${INIT_DIR}" ]]; then
   pass "No bsp/mazda-gen1/init directory present (skipped)"
@@ -1115,8 +1115,8 @@ else
   else
     ENV_ISSUES=0
     ENV_EXPORTS_CHECKED=0
-    EXTERNAL_CONTRACT_ENV_REGEX='^(GL_PRIMARY_INPUT|GL_IFACE|GL_SSID|GL_PASS|GL_DECODER|GL_OEM_ICON_DIR|GL_OEM_RETURN_TAKE_SCREEN|GL_CONTINUITY_SOCK|GL_HOMEKIT|GL_BSSID|GL_BT_CACHE|GL_CHANNEL|GL_GPS_MOCK|GL_VERBOSE|GREENLIGHT_BENCH_GPS|MZD_DRM_DEVICE|MZD_GUEST_LOG_DIR)$'
-    CHILD_CONTRACT_ENV_REGEX='^(GL_PRIMARY_INPUT|GL_IFACE|GL_SSID|GL_PASS|GL_DECODER|GL_OEM_ICON_DIR|GL_OEM_RETURN_TAKE_SCREEN|GL_CONTINUITY_SOCK|GL_HOMEKIT|GL_BSSID|GL_BT_CACHE|GL_CHANNEL|GL_GPS_MOCK|GL_VPU_STREAM_SOCK|GL_VPU_VIDEO_SOCK|MZD_VPU_STREAM_SOCK|MZD_VPU_VIDEO_SOCK|MZD_DRM_DEVICE|MZD_GUEST_LOG_DIR|GREENLIGHT_[A-Z0-9_]+)$'
+    EXTERNAL_CONTRACT_ENV_REGEX='^(MZD_DRM_DEVICE|MZD_GUEST_LOG_DIR)$'
+    CHILD_CONTRACT_ENV_REGEX='^(MZD_VPU_STREAM_SOCK|MZD_VPU_VIDEO_SOCK|MZD_DRM_DEVICE|MZD_GUEST_LOG_DIR)$'
     for isf in "${INIT_SCRIPTS[@]}"; do
       rel="${isf#"${ROOT_DIR}/"}"
       ENV_REPORT="$(awk -v child_re="${CHILD_CONTRACT_ENV_REGEX}" '
@@ -1129,14 +1129,20 @@ else
             n = split(rest, toks, /[[:space:]]+/)
             for (i = 1; i <= n; i++) {
               tok = toks[i]
-              if (tok ~ /^(GL_|GREENLIGHT_|MZD_)[A-Z0-9_]+(=.*)?$/) {
+              if (tok ~ /^(GL_|GREENLIGHT_)[A-Z0-9_]+(=.*)?$/) {
+                v = tok; sub(/=.*/, "", v)
+                printf "LEGACY_ENV:%d:%s\n", NR, v
+              } else if (tok ~ /^MZD_[A-Z0-9_]+(=.*)?$/) {
                 v = tok; sub(/=.*/, "", v); exported[v] = 1
                 if (!(v in export_ln)) export_ln[v] = NR
               }
             }
             next
           }
-          if (match(line, /^(GL_|GREENLIGHT_|MZD_)[A-Z0-9_]+=/)) {
+          if (match(line, /^(GL_|GREENLIGHT_)[A-Z0-9_]+=/)) {
+            v = substr(line, RSTART, RLENGTH - 1)
+            printf "LEGACY_ENV:%d:%s\n", NR, v
+          } else if (match(line, /^MZD_[A-Z0-9_]+=/)) {
             v = substr(line, RSTART, RLENGTH - 1); rhs = substr(line, RSTART + RLENGTH)
             inline_cmd = 0
             if (rhs ~ /^"[^"]*"[[:space:]]+[^#[:space:]]/ || rhs ~ sq_inline_re || rhs ~ bare_inline_re) inline_cmd = 1
@@ -1152,6 +1158,9 @@ else
         while IFS= read -r erow; do
           [[ -z "${erow}" ]] && continue
           case "${erow}" in
+            LEGACY_ENV:*)
+              rest="${erow#LEGACY_ENV:}"; fail "Forbidden legacy GL_*/GREENLIGHT_* env var '${rest#*:}' in ${rel}:${rest%%:*}"
+              ENV_ISSUES=$((ENV_ISSUES + 1)) ;;
             UNEXPORTED:*)
               rest="${erow#UNEXPORTED:}"; fail "Unexported child env contract '${rest#*:}' in ${rel}:${rest%%:*}"
               ENV_ISSUES=$((ENV_ISSUES + 1)) ;;
@@ -1167,7 +1176,19 @@ else
         done <<< "${ENV_REPORT}"
       fi
     done
-    [[ ${ENV_ISSUES} -eq 0 ]] && pass "All ${ENV_EXPORTS_CHECKED} exported GL_*/GREENLIGHT_*/MZD_* contract(s) across ${#INIT_SCRIPTS[@]} init script(s) verified (0 unexported, 0 orphans)"
+    if grep -rqE '(/run/greenlight|run/greenlight(/|[^A-Za-z0-9_-]|$)|/etc/greenlight(/|[^A-Za-z0-9_-]|$)|etc/greenlight/)' "${ROOT_DIR}/bsp/" 2>/dev/null; then
+      fail "Forbidden legacy /run/greenlight or /etc/greenlight path found under bsp/"
+      ENV_ISSUES=$((ENV_ISSUES + 1))
+    fi
+    if grep -rqE 'mzd_runtime_mode|greenlight-vpu|greenlight-h264-shm|greenlight-v4l2-cam|greenlight-carplay-rx|GREENLIGHT_DRIVE_DIAG|greenlight-drive-logs|GREENLIGHT_BENCH_GPS' "${ROOT_DIR}/bsp/" 2>/dev/null; then
+      fail "Forbidden legacy monolith alias/fallback found under bsp/"
+      ENV_ISSUES=$((ENV_ISSUES + 1))
+    fi
+    if [[ -f "${VPU_CPP}" ]] && grep -qE 'StdinFrameReader|STDIN_FILENO|run_stream_relay|standalone_mode' "${VPU_CPP}" 2>/dev/null; then
+      fail "Forbidden legacy stdin/standalone mode found in bsp/daemons/mzd-vpu/mzd_vpu.cpp"
+      ENV_ISSUES=$((ENV_ISSUES + 1))
+    fi
+    [[ ${ENV_ISSUES} -eq 0 ]] && pass "All ${ENV_EXPORTS_CHECKED} exported MZD_* contract(s) across ${#INIT_SCRIPTS[@]} init script(s) verified (0 unexported, 0 orphans, 0 legacy /run/greenlight or monolith aliases)"
   fi
 fi
 

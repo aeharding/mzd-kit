@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Greenlight OS — Lightweight POSIX Crash-Restart Supervisor (Issue #26)
+# mzd-kit — Lightweight POSIX Crash-Restart Supervisor
 #
-# Supervises long-running userspace services (greenlight-vpu --daemon, greenlight-v4l2-cam,
-# greenlight-carplay-rx, greenlight-recorder) with:
+# Supervises long-running Layer-1, sidecar, and Guest services (mzdd, mzd-guest, mzd-vpu,
+# mzd-cam, cprxd) with:
 # - Immediate initial spawn (0 s startup penalty)
 # - Bounded exponential backoff on rapid crashes (1 -> 2 -> 4 -> 8 -> 15 s; resets after 30 s uptime)
 # - Bounded tmpfs log rotation (keeps at most 1 .prev backup; protects 1 GiB CMU RAM)
@@ -76,14 +76,14 @@ case "$MAX_LOG_BYTES" in
     ""|*[!0-9]*) MAX_LOG_BYTES=262144 ;;
 esac
 
-RUN_DIR="${GL_SUPERVISE_RUN_DIR:-/run/greenlight}"
-CRASH_DIR="${GL_SUPERVISE_CRASH_DIR:-/tmp}"
-CRASH_MAX_FILES="${GL_SUPERVISE_CRASH_MAX:-20}"
-DMESG_CMD="${GL_SUPERVISE_DMESG_CMD:-}"
-MAX_RESTARTS="${GL_SUPERVISE_MAX_RESTARTS:-0}"
-BACKOFF_MAX="${GL_SUPERVISE_BACKOFF_MAX:-15}"
-HEALTHY_UPTIME_S="${GL_SUPERVISE_HEALTHY_S:-30}"
-RESCUE_BOOT_BIN="${GL_BOOT_BIN:-/bin/greenlight-boot}"
+RUN_DIR="${MZD_SUPERVISE_RUN_DIR:-/run/mzd-init}"
+CRASH_DIR="${MZD_SUPERVISE_CRASH_DIR:-/tmp}"
+CRASH_MAX_FILES="${MZD_SUPERVISE_CRASH_MAX:-20}"
+DMESG_CMD="${MZD_SUPERVISE_DMESG_CMD:-}"
+MAX_RESTARTS="${MZD_SUPERVISE_MAX_RESTARTS:-0}"
+BACKOFF_MAX="${MZD_SUPERVISE_BACKOFF_MAX:-15}"
+HEALTHY_UPTIME_S="${MZD_SUPERVISE_HEALTHY_S:-30}"
+RESCUE_BOOT_BIN="${MZD_BOOT_BIN:-/bin/greenlight-boot}"
 
 mkdir -p "$RUN_DIR" "$(dirname "$LOG_FILE")" 2>/dev/null || true
 SUP_PID_FILE="$RUN_DIR/supervise-${SVC_NAME}.pid"

@@ -559,7 +559,7 @@ pub fn classify_device(device: &str, fstype: &str, sys: &SysBlockInfo) -> Device
 pub struct DiscoveryConfig {
     pub policy: StoragePolicy,
     pub access_mode: AccessMode,
-    /// Optional explicit directory (e.g. from `--data-dir` or `GREENLIGHT_DATA_DIR`).
+    /// Optional explicit directory (e.g. from `--data-dir` or `MZD_DATA_DIR`).
     pub explicit_dir: Option<PathBuf>,
     /// Existing mountpoints checked in priority order under `RemovableOnly`.
     pub candidate_mounts: Vec<PathBuf>,
