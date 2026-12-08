@@ -11,14 +11,40 @@
 //!   checks `magic == "GLPR"`, `active != 0`, `pixfmt == 1`, and `sig_state != 1` (painting pure
 //!   `#000000` black whenever unlocked/inactive — never stale frames or synthetic imagery!).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+type StopSignal = (Mutex<bool>, Condvar);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_stopped(signal: &StopSignal) -> bool {
+    match signal.0.lock() {
+        Ok(g) => *g,
+        Err(e) => *e.into_inner(),
+    }
+}
+
+pub(crate) fn wait_stop(signal: &StopSignal, dur: Duration) -> bool {
+    let (lock, cvar) = signal;
+    let guard = match lock.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if *guard {
+        return true;
+    }
+    let (guard, _) = match cvar.wait_timeout(guard, dur) {
+        Ok(res) => res,
+        Err(e) => e.into_inner(),
+    };
+    *guard
+}
 
 /// Controller owning the dormant-until-needed DRM-master Reverse failover thread.
 #[derive(Default)]
 pub struct DrmFailoverController {
-    stop_flag: Option<Arc<AtomicBool>>,
+    stop_signal: Option<Arc<StopSignal>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -28,8 +54,8 @@ impl DrmFailoverController {
             if self.handle.is_some() {
                 return;
             }
-            let stop = Arc::new(AtomicBool::new(false));
-            let bg = Arc::clone(&stop);
+            let signal = Arc::new((Mutex::new(false), Condvar::new()));
+            let bg = Arc::clone(&signal);
             if let Ok(h) = thread::Builder::new()
                 .name("mzd-drm-failover".into())
                 .spawn(move || {
@@ -37,13 +63,11 @@ impl DrmFailoverController {
                     linux_kms::run_failover_loop(&bg);
                     #[cfg(not(target_os = "linux"))]
                     {
-                        while !bg.load(Ordering::Acquire) {
-                            thread::sleep(std::time::Duration::from_millis(25));
-                        }
+                        while !wait_stop(&bg, Duration::from_millis(25)) {}
                     }
                 })
             {
-                self.stop_flag = Some(stop);
+                self.stop_signal = Some(signal);
                 self.handle = Some(h);
             }
         } else {
@@ -51,9 +75,19 @@ impl DrmFailoverController {
         }
     }
 
+    /// Wake the failover thread immediately via `Condvar` and join it synchronously so
+    /// `DRM_IOCTL_DROP_MASTER` completes BEFORE returning (`< 1 ms` typical).
     pub fn stop(&mut self) {
-        if let Some(flag) = self.stop_flag.take() {
-            flag.store(true, Ordering::Release);
+        if let Some(signal) = self.stop_signal.take() {
+            let (lock, cvar) = &*signal;
+            {
+                let mut stopped = match lock.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                *stopped = true;
+            }
+            cvar.notify_all();
         }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -74,8 +108,6 @@ mod linux_kms {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::{AsRawFd, RawFd};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
     use std::time::Duration;
 
     const SCREEN_W: usize = 800;
@@ -592,16 +624,18 @@ mod linux_kms {
         }
     }
 
-    pub fn run_failover_loop(stop: &AtomicBool) {
+    pub fn run_failover_loop(signal: &super::StopSignal) {
         let mut kms: Option<FailoverKms> = None;
         let mut cam_map: Option<CamShmMap> = None;
         let mut tick: u32 = 0;
 
-        while !stop.load(Ordering::Acquire) {
+        while !super::is_stopped(signal) {
             if kms.is_none() {
                 kms = FailoverKms::open();
                 if kms.is_none() {
-                    thread::sleep(Duration::from_millis(25));
+                    if super::wait_stop(signal, Duration::from_millis(25)) {
+                        break;
+                    }
                     continue;
                 }
             }
@@ -621,7 +655,30 @@ mod linux_kms {
                     kms = None;
                 }
             }
-            thread::sleep(Duration::from_millis(33));
+            if super::wait_stop(signal, Duration::from_millis(33)) {
+                break;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn condvar_stop_wakes_and_joins_promptly() {
+        let mut ctrl = DrmFailoverController::default();
+        ctrl.set_active(true);
+        // Let the failover worker enter its Condvar wait cleanly.
+        thread::sleep(Duration::from_millis(5));
+        let t0 = Instant::now();
+        ctrl.stop();
+        assert!(
+            t0.elapsed() < Duration::from_millis(20),
+            "stop() took {:?}, expected prompt Condvar wake (< 20 ms)",
+            t0.elapsed()
+        );
     }
 }

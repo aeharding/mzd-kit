@@ -353,6 +353,13 @@ impl MzdRuntimeServer {
     /// Accept pending connections, drain incoming commands, dispatch their IPC outputs ONCE,
     /// and return remaining hardware-worker side effects (`bus_tx`, `audio_hw`, `desired_pwm`, etc.).
     pub fn poll_sockets(&mut self) -> EngineStepOutput {
+        self.poll_sockets_with(|| {})
+    }
+
+    /// Poll all client sockets, invoking `on_yield_drm` synchronously when a command yields
+    /// DRM failover (`drm_failover_changed == Some(false)`) STRICTLY BEFORE clearing
+    /// `STATE_FLAG_DRM_FAILOVER` in `state.shm` or sending `Ack::Ok`.
+    pub fn poll_sockets_with(&mut self, mut on_yield_drm: impl FnMut()) -> EngineStepOutput {
         let now_ms = self.monotonic_ms();
         let mut agg = EngineStepOutput::default();
 
@@ -395,6 +402,9 @@ impl MzdRuntimeServer {
                 match self.clients[idx].try_recv() {
                     Ok(Some(HalFrame::Command { id, want_ack, cmd })) => {
                         let (ack, step) = self.engine.handle_command(cmd, now_ms);
+                        if step.drm_failover_changed == Some(false) {
+                            on_yield_drm();
+                        }
                         self.publish_shm();
                         if want_ack && self.clients[idx].send_ack(id, ack).is_err() {
                             dead_indices.push(idx);
@@ -674,6 +684,68 @@ mod tests {
         );
         let shm = StateShmReader::open(&dir.join(STATE_SHM_FILE)).expect("shm");
         assert!(shm.read().is_drm_failover());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_drm_master_yields_drm_strictly_before_shm_clear_and_ack() {
+        // P1-1 regression test: `CmdClaimDrmMaster` MUST execute `on_yield_drm`
+        // (`DRM_IOCTL_DROP_MASTER`) STRICTLY BEFORE clearing `DRM_FAILOVER` in `state.shm`
+        // and STRICTLY BEFORE sending `Ack::Ok` to the recovered Guest!
+        let dir = unique_tmp_dir("drmy");
+        let guest_dir = dir.join("guest");
+        let rev = Arc::new(DualSourceReverse::new());
+        let eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        let mut srv = MzdRuntimeServer::bind(&dir, guest_dir, eng).expect("bind");
+
+        // Enter Reverse with 0 Guests -> DRM failover arms in state.shm.
+        let now = srv.monotonic_ms();
+        let mut out = srv.engine.on_gpio43_edge(true, now);
+        srv.dispatch_outputs(&mut out);
+        let shm = StateShmReader::open(&dir.join(STATE_SHM_FILE)).expect("shm");
+        assert!(shm.read().is_drm_failover());
+
+        // Recovered Guest connects and drains Hello + initial events.
+        let mut client = HalClient::connect(&dir.join(HAL_SOCK_FILE)).expect("connect");
+        let _ = srv.poll_sockets();
+        while matches!(client.try_recv(), Ok(Some(_))) {}
+        assert!(shm.read().is_drm_failover());
+
+        // Guest sends CmdClaimDrmMaster (id = 77).
+        client
+            .send_cmd(77, true, HalCommand::ClaimDrmMaster)
+            .expect("send ClaimDrmMaster");
+
+        let mut yield_calls = 0usize;
+        let _ = srv.poll_sockets_with(|| {
+            yield_calls += 1;
+            // Inside the synchronous DRM drop callback:
+            // 1. state.shm MUST still report drm_failover == true!
+            assert!(
+                shm.read().is_drm_failover(),
+                "DRM_FAILOVER cleared in state.shm BEFORE DRM_IOCTL_DROP_MASTER!"
+            );
+            // 2. Client MUST NOT have received Ack::Ok yet!
+            assert!(
+                matches!(client.try_recv(), Ok(None)),
+                "Ack::Ok sent to Guest BEFORE DRM_IOCTL_DROP_MASTER!"
+            );
+        });
+
+        assert_eq!(yield_calls, 1, "on_yield_drm must run exactly once");
+        assert!(
+            !shm.read().is_drm_failover(),
+            "state.shm must clear DRM_FAILOVER immediately after DRM drop"
+        );
+        let mut got_ack = false;
+        while let Ok(Some(frame)) = client.try_recv() {
+            if let HalFrame::Ack { id: 77, ack } = frame {
+                assert_eq!(ack.status, AckStatus::Ok);
+                got_ack = true;
+            }
+        }
+        assert!(got_ack, "Guest must receive Ack::Ok after DRM drop");
 
         let _ = fs::remove_dir_all(&dir);
     }

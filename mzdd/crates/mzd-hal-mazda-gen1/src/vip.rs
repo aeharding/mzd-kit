@@ -685,7 +685,7 @@ pub mod linux {
     /// Hardware `DO_WDI` (`GPIO84`) watchdog kicker (`300 us` high pulse every `400 ms`).
     pub struct WdiKicker {
         value_path: PathBuf,
-        last_kick: Instant,
+        last_kick: Option<Instant>,
         seq: u32,
     }
 
@@ -699,7 +699,7 @@ pub mod linux {
             let value_path = dir.join("value");
             let mut k = Self {
                 value_path,
-                last_kick: Instant::now() - Duration::from_secs(1),
+                last_kick: None,
                 seq: 0,
             };
             let _ = k.kick_if_due();
@@ -707,15 +707,16 @@ pub mod linux {
         }
 
         pub fn kick_if_due(&mut self) -> Option<u32> {
-            if self.last_kick.elapsed()
-                < Duration::from_millis(u64::from(mzd_protocol::WDI_PERIOD_MS))
-            {
+            let due = self.last_kick.map_or(true, |t| {
+                t.elapsed() >= Duration::from_millis(u64::from(mzd_protocol::WDI_PERIOD_MS))
+            });
+            if !due {
                 return None;
             }
             let _ = fs::write(&self.value_path, "1\n");
             thread::sleep(Duration::from_micros(300));
             let _ = fs::write(&self.value_path, "0\n");
-            self.last_kick = Instant::now();
+            self.last_kick = Some(Instant::now());
             self.seq = self.seq.wrapping_add(1);
             Some(self.seq)
         }

@@ -229,8 +229,9 @@ fn main() {
         };
         server.wait_readable(timeout_ms);
 
-        // `poll_sockets()` dispatches & drains IPC events once, returning only HW side effects.
-        let mut agg = server.poll_sockets();
+        // `poll_sockets_with()` drops DRM master synchronously BEFORE clearing `DRM_FAILOVER`
+        // in `state.shm` or sending `Ack::Ok` to `CmdClaimDrmMaster`, and drains IPC events once.
+        let mut agg = server.poll_sockets_with(|| drm_failover.stop());
 
         let mut batch = Vec::new();
         if let Ok(mut q) = hw_inbox.lock() {
@@ -293,6 +294,12 @@ fn main() {
         #[cfg(target_os = "linux")]
         if let Some(hw) = agg.audio_hw {
             alsa_worker.submit(hw);
+        }
+
+        // If HW/tick transitions disarmed failover (e.g., Reverse exit), drop DRM master BEFORE
+        // publishing `DRM_FAILOVER -> 0` in `state.shm` / broadcasting events.
+        if !server.engine.is_drm_failover_active() {
+            drm_failover.stop();
         }
 
         // Dispatch HW/tick outputs once (dead clients evicted here also update DRM failover state).
@@ -375,7 +382,7 @@ fn spawn_linux_workers(
                 let mut bus = VipSpiBus::open(VIP_SPI_DEV, VIP_IRQ_GPIO).ok();
                 push_event(&inbox_bg, &wake_bg, HwEvent::VipBusReady);
                 let mut last_hb = Instant::now();
-                let mut last_atod = Instant::now() - Duration::from_secs(5);
+                let mut last_atod: Option<Instant> = None;
                 while !stop_bg.load(Ordering::Relaxed) {
                     if let Some(seq) = wdi.kick_if_due() {
                         push_event(&inbox_bg, &wake_bg, HwEvent::WdiTick(seq));
@@ -392,8 +399,10 @@ fn spawn_linux_workers(
                     if tx_msg.is_none() && last_hb.elapsed() >= Duration::from_millis(900) {
                         last_hb = Instant::now();
                         tx_msg = Some(VipMessage::new(MSG_HB_RESP, &[]));
-                    } else if tx_msg.is_none() && last_atod.elapsed() >= Duration::from_secs(5) {
-                        last_atod = Instant::now();
+                    } else if tx_msg.is_none()
+                        && last_atod.map_or(true, |t| t.elapsed() >= Duration::from_secs(5))
+                    {
+                        last_atod = Some(Instant::now());
                         tx_msg = Some(VipMessage::new(MSG_ATOD_REQUEST_1, &[ATOD_BATTERY_CHANNEL]));
                     }
                     if spi.is_irq_low() || tx_msg.is_some() {
