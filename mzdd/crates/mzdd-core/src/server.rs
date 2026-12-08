@@ -478,6 +478,7 @@ pub fn merge_step(dst: &mut EngineStepOutput, mut src: EngineStepOutput) {
     if src.desired_pwm.is_some() {
         dst.desired_pwm = src.desired_pwm;
     }
+    dst.lvds_wake_requested |= src.lvds_wake_requested;
     dst.sync_guest_storage |= src.sync_guest_storage;
     dst.request_reboot_stock |= src.request_reboot_stock;
     dst.request_uninstall |= src.request_uninstall;

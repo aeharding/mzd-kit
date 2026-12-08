@@ -29,6 +29,7 @@ pub struct EngineStepOutput {
     pub bus_tx: Vec<HwBusCommand>,
     pub audio_hw: Option<AudioHwTarget>,
     pub desired_pwm: Option<u16>,
+    pub lvds_wake_requested: bool,
     pub sync_guest_storage: bool,
     pub request_reboot_stock: bool,
     pub request_uninstall: bool,
@@ -171,6 +172,25 @@ impl MzdCoreEngine {
 
     pub fn desired_backlight_pwm(&self) -> u16 {
         self.backlight.hardware_pwm()
+    }
+
+    /// True once DRM modeset is active (either Guest flipped Frame 0 via `CmdGuestReady`
+    /// (`boot_phase >= 2`) or `mzdd` itself owns KMS via `DRM_FAILOVER`).
+    ///
+    /// Keeping LVDS PWM at `0` until DRM pixel clock lock prevents pre-Frame-0 garbage flashes
+    /// and ensures the Mazda3 Display MCU never ignores premature UART1 wake/PWM frames.
+    pub fn is_display_modeset_ready(&self) -> bool {
+        self.boot_phase >= 2 || self.drm_failover_active
+    }
+
+    /// Effective hardware LVDS PWM gated strictly on post-DRM modeset (`0` until `CmdGuestReady`
+    /// or `DRM_FAILOVER`).
+    pub fn effective_lvds_pwm(&self) -> u16 {
+        if self.is_display_modeset_ready() {
+            self.backlight.hardware_pwm()
+        } else {
+            0
+        }
     }
 
     pub fn guest_connected_count(&self) -> usize {
@@ -404,7 +424,7 @@ impl MzdCoreEngine {
                 } => {
                     self.backlight.set_stealth_dark(stealth_dark);
                     self.audio.set_stealth_muted(stealth_muted);
-                    out.desired_pwm = Some(self.backlight.hardware_pwm());
+                    out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.audio_hw = Some(self.audio.hw_target());
                     out.hal_events
                         .push(self.backlight.to_hal_event(self.drm_failover_active));
@@ -418,7 +438,7 @@ impl MzdCoreEngine {
         if rev_now != self.last_effective_reverse {
             self.last_effective_reverse = rev_now;
             if self.backlight.set_reverse(rev_now, now_ms) {
-                out.desired_pwm = Some(self.backlight.hardware_pwm());
+                out.desired_pwm = Some(self.effective_lvds_pwm());
                 out.hal_events
                     .push(self.backlight.to_hal_event(self.drm_failover_active));
             }
@@ -450,11 +470,13 @@ impl MzdCoreEngine {
         if want_failover && !self.drm_failover_active {
             self.drm_failover_active = true;
             out.drm_failover_changed = Some(true);
+            out.desired_pwm = Some(self.effective_lvds_pwm());
             out.hal_events
                 .push(self.backlight.to_hal_event(self.drm_failover_active));
         } else if !rev && self.drm_failover_active {
             self.drm_failover_active = false;
             out.drm_failover_changed = Some(false);
+            out.desired_pwm = Some(self.effective_lvds_pwm());
             out.hal_events
                 .push(self.backlight.to_hal_event(self.drm_failover_active));
         }
@@ -495,7 +517,7 @@ impl MzdCoreEngine {
                             out.hal_events.push(self.audio.to_hal_event(now_ms));
                         } else if self.backlight.on_user_input("key", now_ms) {
                             ev.flags |= INPUT_FLAG_WAKE_CONSUMED;
-                            out.desired_pwm = Some(self.backlight.hardware_pwm());
+                            out.desired_pwm = Some(self.effective_lvds_pwm());
                             out.hal_events
                                 .push(self.backlight.to_hal_event(self.drm_failover_active));
                         }
@@ -510,7 +532,7 @@ impl MzdCoreEngine {
                     out.hal_events.push(self.audio.to_hal_event(now_ms));
                 } else if self.backlight.on_user_input("commander", now_ms) {
                     ev.flags |= INPUT_FLAG_WAKE_CONSUMED;
-                    out.desired_pwm = Some(self.backlight.hardware_pwm());
+                    out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
                         .push(self.backlight.to_hal_event(self.drm_failover_active));
                 }
@@ -520,7 +542,7 @@ impl MzdCoreEngine {
                     && self.backlight.on_user_input("touch", now_ms)
                 {
                     ev.flags |= INPUT_FLAG_WAKE_CONSUMED;
-                    out.desired_pwm = Some(self.backlight.hardware_pwm());
+                    out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
                         .push(self.backlight.to_hal_event(self.drm_failover_active));
                 }
@@ -595,7 +617,7 @@ impl MzdCoreEngine {
                         .backlight
                         .on_can_illumination(*night_mode, *dimmer_level, now_ms)
                     {
-                        out.desired_pwm = Some(self.backlight.hardware_pwm());
+                        out.desired_pwm = Some(self.effective_lvds_pwm());
                         out.hal_events
                             .push(self.backlight.to_hal_event(self.drm_failover_active));
                         out.hal_events.push(self.vehicle_event());
@@ -701,7 +723,7 @@ impl MzdCoreEngine {
         }
 
         if self.backlight.tick(now_ms) {
-            out.desired_pwm = Some(self.backlight.hardware_pwm());
+            out.desired_pwm = Some(self.effective_lvds_pwm());
             out.hal_events
                 .push(self.backlight.to_hal_event(self.drm_failover_active));
         }
@@ -791,7 +813,7 @@ impl MzdCoreEngine {
                     err_ack(AckStatus::InvalidValue, "percent must be 0..=100")
                 } else {
                     self.backlight.set_percent(percent, now_ms);
-                    out.desired_pwm = Some(self.backlight.hardware_pwm());
+                    out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
                         .push(self.backlight.to_hal_event(self.drm_failover_active));
                     ok_ack("brightness updated", true)
@@ -802,7 +824,7 @@ impl MzdCoreEngine {
                     err_ack(AckStatus::InvalidValue, "step must be -5..=5")
                 } else {
                     self.backlight.set_stock_step(step, now_ms);
-                    out.desired_pwm = Some(self.backlight.hardware_pwm());
+                    out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
                         .push(self.backlight.to_hal_event(self.drm_failover_active));
                     ok_ack("brightness step updated", true)
@@ -810,14 +832,14 @@ impl MzdCoreEngine {
             }
             HalCommand::SetNightMode { mode } => {
                 self.backlight.set_night_policy(mode, now_ms);
-                out.desired_pwm = Some(self.backlight.hardware_pwm());
+                out.desired_pwm = Some(self.effective_lvds_pwm());
                 out.hal_events
                     .push(self.backlight.to_hal_event(self.drm_failover_active));
                 ok_ack("night mode updated", true)
             }
             HalCommand::SetScreenOff { off } => {
                 self.backlight.set_screen_off(off, now_ms);
-                out.desired_pwm = Some(self.backlight.hardware_pwm());
+                out.desired_pwm = Some(self.effective_lvds_pwm());
                 out.hal_events
                     .push(self.backlight.to_hal_event(self.drm_failover_active));
                 ok_ack("screen_off updated", false)
@@ -863,7 +885,7 @@ impl MzdCoreEngine {
             }
             HalCommand::SetHudNav { source, .. } => {
                 if self.backlight.on_nav_maneuver(now_ms) {
-                    out.desired_pwm = Some(self.backlight.hardware_pwm());
+                    out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
                         .push(self.backlight.to_hal_event(self.drm_failover_active));
                 }
@@ -962,6 +984,9 @@ impl MzdCoreEngine {
                 self.boot_phase = 2;
                 self.guest_last_heartbeat_ms = Some(now_ms);
                 out.bus_tx.push(HwBusCommand::NormalMode);
+                // Guest has completed DRM modeset + Frame 0 flip -> wake LVDS panel & apply PWM!
+                out.lvds_wake_requested = true;
+                out.desired_pwm = Some(self.effective_lvds_pwm());
                 ok_ack("normal mode signaled", false)
             }
             HalCommand::PowerdownReady => {
@@ -1084,7 +1109,7 @@ impl MzdCoreEngine {
                     .backlight
                     .on_can_illumination(night_mode, dimmer_level, now_ms)
                 {
-                    out.desired_pwm = Some(self.backlight.hardware_pwm());
+                    out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
                         .push(self.backlight.to_hal_event(self.drm_failover_active));
                 }
@@ -1276,5 +1301,53 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn lvds_pwm_stays_dark_until_guest_ready_or_drm_failover_and_requests_post_drm_wake() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let cfg = EngineConfig {
+            allow_sim_inject: true,
+            ..Default::default()
+        };
+        let mut eng = MzdCoreEngine::new(cfg, rev);
+
+        // Before CmdGuestReady (and !drm_failover): LVDS stays dark (0) even though backlight
+        // target is non-zero -> prevents pre-Frame-0 flash and premature Display MCU wake!
+        assert!(eng.desired_backlight_pwm() > 0);
+        assert!(!eng.is_display_modeset_ready());
+        assert_eq!(eng.effective_lvds_pwm(), 0);
+
+        // Brightness commands before GuestReady update backlight policy but keep LVDS dark (0).
+        let (ack_b, b_out) = eng.handle_command(HalCommand::SetBrightness { percent: 80 }, 50);
+        assert_eq!(ack_b.status, AckStatus::Ok);
+        assert_eq!(eng.effective_lvds_pwm(), 0);
+        assert_eq!(b_out.desired_pwm, Some(0));
+
+        // On CmdGuestReady (after Guest drmModeSetCrtc + Frame 0 flip), LVDS unlocks to target PWM
+        // and explicitly requests post-DRM cold wake!
+        let (ack_r, ready_out) = eng.handle_command(HalCommand::GuestReady, 100);
+        assert_eq!(ack_r.status, AckStatus::Ok);
+        assert!(eng.is_display_modeset_ready());
+        assert!(ready_out.lvds_wake_requested);
+        let target_pwm = eng.desired_backlight_pwm();
+        assert!(target_pwm > 0);
+        assert_eq!(eng.effective_lvds_pwm(), target_pwm);
+        assert_eq!(ready_out.desired_pwm, Some(target_pwm));
+
+        // Cold-boot Reverse failover with no Guest ALSO unlocks LVDS PWM for FMVSS 111!
+        let mut cold_rev = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        assert_eq!(cold_rev.effective_lvds_pwm(), 0);
+        let rev_out = cold_rev.on_gpio43_edge(true, 10);
+        assert_eq!(rev_out.drm_failover_changed, Some(true));
+        assert!(cold_rev.is_display_modeset_ready());
+        assert!(cold_rev.effective_lvds_pwm() > 0);
+        assert_eq!(rev_out.desired_pwm, Some(cold_rev.effective_lvds_pwm()));
     }
 }

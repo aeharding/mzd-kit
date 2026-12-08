@@ -15,6 +15,7 @@
 //!   never stale frames or synthetic imagery!
 
 use std::mem::{offset_of, size_of};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -214,9 +215,21 @@ pub(crate) fn wait_stop(signal: &StopSignal, dur: Duration) -> bool {
 pub struct DrmFailoverController {
     stop_signal: Option<Arc<StopSignal>>,
     handle: Option<JoinHandle<()>>,
+    lvds_wake_gen: Arc<AtomicU32>,
 }
 
 impl DrmFailoverController {
+    /// Construct a failover controller sharing `lvds_wake_gen` so `mzd-lvds` sends cold wake +
+    /// backlight PWM strictly AFTER `FailoverKms::present()` locks the LVDS pixel clock via
+    /// `DRM_IOCTL_MODE_SETCRTC`.
+    pub fn with_lvds_wake_gen(lvds_wake_gen: Arc<AtomicU32>) -> Self {
+        Self {
+            stop_signal: None,
+            handle: None,
+            lvds_wake_gen,
+        }
+    }
+
     pub fn set_active(&mut self, active: bool) {
         if active {
             if self.handle.is_some() {
@@ -224,13 +237,15 @@ impl DrmFailoverController {
             }
             let signal = Arc::new((Mutex::new(false), Condvar::new()));
             let bg = Arc::clone(&signal);
+            let wake_gen = Arc::clone(&self.lvds_wake_gen);
             if let Ok(h) = thread::Builder::new()
                 .name("mzd-drm-failover".into())
                 .spawn(move || {
                     #[cfg(target_os = "linux")]
-                    linux_kms::run_failover_loop(&bg);
+                    linux_kms::run_failover_loop(&bg, &wake_gen);
                     #[cfg(not(target_os = "linux"))]
                     {
+                        let _ = &wake_gen;
                         while !wait_stop(&bg, Duration::from_millis(25)) {}
                     }
                 })
@@ -791,14 +806,16 @@ mod linux_kms {
         }
     }
 
-    pub fn run_failover_loop(signal: &super::StopSignal) {
+    pub fn run_failover_loop(signal: &super::StopSignal, lvds_wake_gen: &AtomicU32) {
         let mut kms: Option<FailoverKms> = None;
         let mut cam_map: Option<CamShmMap> = None;
         let mut tick: u32 = 0;
+        let mut woke_this_kms = false;
 
         while !super::is_stopped(signal) {
             if kms.is_none() {
                 kms = FailoverKms::open();
+                woke_this_kms = false;
                 if kms.is_none() {
                     if super::wait_stop(signal, Duration::from_millis(25)) {
                         break;
@@ -820,9 +837,17 @@ mod linux_kms {
             }
             let slice = cam_map.as_ref().map(CamShmMap::as_slice);
             if let Some(ref mut k) = kms {
-                if !k.present(slice) {
+                if k.present(slice) {
+                    if !woke_this_kms {
+                        // First DRM_IOCTL_MODE_SETCRTC succeeded -> LVDS pixel clock is locked;
+                        // signal `mzd-lvds` to send cold-wake + Reverse-floor backlight PWM!
+                        woke_this_kms = true;
+                        lvds_wake_gen.fetch_add(1, Ordering::Release);
+                    }
+                } else {
                     // Lost DRM master transiently -> release & retry cleanly next tick.
                     kms = None;
+                    woke_this_kms = false;
                 }
             }
             if super::wait_stop(signal, Duration::from_millis(33)) {

@@ -27,8 +27,59 @@ use mzdd_core::tuner::OemBusTxPolicy;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Post-DRM LVDS cold-wake & brightness synchronization state used by `mzd-lvds`.
+///
+/// The Mazda3 7" LVDS Display MCU ignores UART1 wake & PWM commands received before the i.MX6Q
+/// LDB pixel clock is locked by `drmModeSetCrtc`. Gating `send_cold_wake()` + initial PWM on
+/// `wake_gen` bumps (emitted strictly after `CmdGuestReady` or `DRM_FAILOVER` `SETCRTC`)
+/// guarantees zero pre-Frame-0 flashes and deterministic bright-from-cold-boot illumination!
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LvdsSyncState {
+    seen_wake_gen: u32,
+    has_modeset: bool,
+    pending_wake: bool,
+    last_pwm: Option<u16>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LvdsSyncAction {
+    None,
+    ColdWakeAndSetBrightness(u16),
+    SetBrightness(u16),
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl LvdsSyncState {
+    fn next_action(&mut self, target_pwm: u16, wake_gen: u32) -> LvdsSyncAction {
+        if wake_gen != self.seen_wake_gen {
+            self.seen_wake_gen = wake_gen;
+            self.has_modeset = true;
+            self.pending_wake = true;
+        }
+        if !self.has_modeset {
+            return LvdsSyncAction::None;
+        }
+        if target_pwm > 0 && (self.pending_wake || self.last_pwm.unwrap_or(0) == 0) {
+            return LvdsSyncAction::ColdWakeAndSetBrightness(target_pwm);
+        }
+        if self.last_pwm != Some(target_pwm) && (target_pwm > 0 || self.last_pwm.is_some()) {
+            return LvdsSyncAction::SetBrightness(target_pwm);
+        }
+        LvdsSyncAction::None
+    }
+
+    fn record_brightness_applied(&mut self, pwm: u16) {
+        self.last_pwm = Some(pwm);
+        if pwm > 0 {
+            self.pending_wake = false;
+        }
+    }
+}
 
 static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -183,7 +234,9 @@ fn main() {
 
     // Step 2 (< 5 ms): map state.shm (0640) + bind input.sock + hal.sock BEFORE VIP/LVDS settle!
     let engine = MzdCoreEngine::new(cfg, Arc::clone(&dual_rev));
-    let desired_pwm = Arc::new(AtomicU16::new(engine.desired_backlight_pwm()));
+    // Keep LVDS dark (0) at boot until DRM modeset completes (`CmdGuestReady` or `DRM_FAILOVER`).
+    let desired_pwm = Arc::new(AtomicU16::new(engine.effective_lvds_pwm()));
+    let lvds_wake_gen = Arc::new(AtomicU32::new(0));
     let mut server = match MzdRuntimeServer::bind(&cli.run_dir, cli.guest_dir.clone(), engine) {
         Ok(s) => s,
         Err(e) => {
@@ -206,6 +259,7 @@ fn main() {
     spawn_linux_workers(
         Arc::clone(&dual_rev),
         Arc::clone(&desired_pwm),
+        Arc::clone(&lvds_wake_gen),
         Arc::clone(&hw_inbox),
         Arc::clone(&vip_tx_queue),
         Arc::clone(&stop_workers),
@@ -219,7 +273,7 @@ fn main() {
     }
 
     let mut vip_link = VipLinkState::new();
-    let mut drm_failover = DrmFailoverController::default();
+    let mut drm_failover = DrmFailoverController::with_lvds_wake_gen(Arc::clone(&lvds_wake_gen));
 
     // Step 4: zero-polling-sleep persistent epoll/poll main reactor loop
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
@@ -278,8 +332,11 @@ fn main() {
         let tick_out = server.engine.tick(now_ms);
         merge_step(&mut agg, tick_out);
 
-        if let Some(pwm) = agg.desired_pwm {
-            desired_pwm.store(pwm, Ordering::Release);
+        // Store post-DRM-gated PWM BEFORE bumping `lvds_wake_gen` so `mzd-lvds` observes the
+        // target PWM via Release-Acquire ordering on the very same wake transition.
+        desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
+        if agg.lvds_wake_requested {
+            lvds_wake_gen.fetch_add(1, Ordering::Release);
         }
         if !agg.bus_tx.is_empty() || !vip_direct_tx.is_empty() {
             if let Ok(mut txq) = vip_tx_queue.lock() {
@@ -309,6 +366,10 @@ fn main() {
         // Dispatch HW/tick outputs once (dead clients evicted here also update DRM failover state).
         server.dispatch_outputs(&mut agg);
 
+        // Re-sync post-DRM-gated PWM before spawning failover in case dead-client eviction above
+        // just armed `DRM_FAILOVER` on a cold-boot Reverse transition.
+        desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
+
         // Level-triggered sync guarantees DRM failover can NEVER miss a Guest crash or recovery!
         drm_failover.set_active(server.engine.is_drm_failover_active());
 
@@ -326,6 +387,7 @@ fn main() {
 fn spawn_linux_workers(
     dual_rev: Arc<DualSourceReverse>,
     desired_pwm: Arc<AtomicU16>,
+    lvds_wake_gen: Arc<AtomicU32>,
     inbox: Arc<Mutex<VecDeque<HwEvent>>>,
     vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
     stop: Arc<AtomicBool>,
@@ -467,15 +529,32 @@ fn spawn_linux_workers(
                     return;
                 };
                 lvds.enable_realtime_priority();
-                lvds.send_cold_wake();
-                let mut last_pwm: Option<u16> = None;
+                // Do NOT call `send_cold_wake()` before DRM modeset (`drmModeSetCrtc`): the
+                // Mazda3 Display MCU ignores wake/PWM frames received prior to LVDS pixel-clock
+                // lock. `LvdsSyncState` waits for `lvds_wake_gen` (bumped on `CmdGuestReady` or
+                // `DRM_FAILOVER` first `SETCRTC`) before running `send_cold_wake()` + PWM.
+                let mut sync = LvdsSyncState::default();
                 let mut seq = 0u32;
                 let started = Instant::now();
                 while !stop_bg.load(Ordering::Relaxed) {
                     lvds.wait_next_poll_slot();
+                    // Load `lvds_wake_gen` FIRST (Acquire) then `desired_pwm` (Acquire) to pair
+                    // with reactor `desired_pwm.store(Release)` -> `lvds_wake_gen.fetch_add(Release)`.
+                    let gen = lvds_wake_gen.load(Ordering::Acquire);
                     let cur = desired_pwm.load(Ordering::Acquire);
-                    if last_pwm != Some(cur) && lvds.set_brightness(cur).is_ok() {
-                        last_pwm = Some(cur);
+                    match sync.next_action(cur, gen) {
+                        LvdsSyncAction::None => {}
+                        LvdsSyncAction::ColdWakeAndSetBrightness(pwm) => {
+                            lvds.send_cold_wake();
+                            if lvds.set_brightness(pwm).is_ok() {
+                                sync.record_brightness_applied(pwm);
+                            }
+                        }
+                        LvdsSyncAction::SetBrightness(pwm) => {
+                            if lvds.set_brightness(pwm).is_ok() {
+                                sync.record_brightness_applied(pwm);
+                            }
+                        }
                     }
                     let ts_ms = started.elapsed().as_millis() as u32;
                     if let Some(batch) = lvds.poll_touch_frame(ts_ms, &mut seq) {
@@ -580,5 +659,57 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = h.join();
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn lvds_sync_state_waits_for_post_drm_wake_gen_and_forces_cold_wake() {
+        let mut sync = LvdsSyncState::default();
+
+        // Pre-modeset (wake_gen == 0): stay silent even if target_pwm is non-zero.
+        assert_eq!(sync.next_action(0, 0), LvdsSyncAction::None);
+        assert_eq!(sync.next_action(5_000, 0), LvdsSyncAction::None);
+
+        // Post-DRM modeset (CmdGuestReady or DRM_FAILOVER SETCRTC bumps wake_gen 0 -> 1):
+        // must trigger ColdWakeAndSetBrightness(5000)!
+        assert_eq!(
+            sync.next_action(5_000, 1),
+            LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
+        );
+        sync.record_brightness_applied(5_000);
+
+        // Steady state sends nothing; subsequent brightness change sends SetBrightness only.
+        assert_eq!(sync.next_action(5_000, 1), LvdsSyncAction::None);
+        assert_eq!(
+            sync.next_action(7_500, 1),
+            LvdsSyncAction::SetBrightness(7_500)
+        );
+        sync.record_brightness_applied(7_500);
+
+        // Screen off -> back on forces ColdWakeAndSetBrightness again.
+        assert_eq!(sync.next_action(0, 1), LvdsSyncAction::SetBrightness(0));
+        sync.record_brightness_applied(0);
+        assert_eq!(
+            sync.next_action(5_000, 1),
+            LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
+        );
+        sync.record_brightness_applied(5_000);
+
+        // Guest restart / DRM failover bumping wake_gen 1 -> 2 forces ColdWakeAndSetBrightness
+        // even when target_pwm is unchanged (5000 == last_pwm)!
+        assert_eq!(
+            sync.next_action(5_000, 2),
+            LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
+        );
+        sync.record_brightness_applied(5_000);
+        assert_eq!(sync.next_action(5_000, 2), LvdsSyncAction::None);
+
+        // Stealth pre-wake: wake_gen bumps while target_pwm == 0 -> stays dark, then wakes
+        // with ColdWakeAndSetBrightness the moment ACC turns ON (target_pwm > 0)!
+        let mut stealth = LvdsSyncState::default();
+        assert_eq!(stealth.next_action(0, 1), LvdsSyncAction::None);
+        assert_eq!(
+            stealth.next_action(5_000, 1),
+            LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
+        );
     }
 }
