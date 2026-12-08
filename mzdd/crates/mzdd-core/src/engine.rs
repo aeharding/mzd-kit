@@ -29,8 +29,8 @@ pub const GUEST_HEARTBEAT_TIMEOUT_MS: u64 = 3_000;
 pub const DRM_YIELD_TIMEOUT_MS: u64 = 150;
 /// Steady-state `CmdReversePresented` watchdog (`250 ms`) for `CAP_REVERSE_RENDER=1` Guests.
 pub const REVERSE_PRESENT_TIMEOUT_MS: u64 = 250;
-/// GC2000 EGL cold-init grace (`500 ms`) immediately following `CmdClaimDrmMaster`.
-pub const REVERSE_POST_CLAIM_GRACE_MS: u64 = 500;
+/// GC2000 EGL + cold Frame-1 shader/atlas init grace (`1,500 ms`) following `CmdClaimDrmMaster`.
+pub const REVERSE_POST_CLAIM_GRACE_MS: u64 = 1_500;
 /// Consecutive crashes without `CmdGuestReady` (outside Reverse) before showing recovery banner.
 pub const CRASH_LOOP_BANNER_THRESHOLD: u8 = 3;
 
@@ -1435,9 +1435,12 @@ impl MzdCoreEngine {
                     self.set_failover_mode(DrmFailoverMode::Off, now_ms, &mut out);
                 }
                 if rev && self.guest_ready && (self.guest_caps & GUEST_CAP_REVERSE_RENDER) != 0 {
-                    // Full 500 ms GC2000 EGL cold-init grace immediately after CmdClaimDrmMaster!
-                    self.reverse_ack_deadline_ms =
-                        Some(now_ms.saturating_add(REVERSE_POST_CLAIM_GRACE_MS));
+                    // Full 1,500 ms GC2000 EGL/shader cold-init grace immediately after CmdClaimDrmMaster!
+                    let grace_deadline = now_ms.saturating_add(REVERSE_POST_CLAIM_GRACE_MS);
+                    self.reverse_ack_deadline_ms = Some(
+                        self.reverse_ack_deadline_ms
+                            .map_or(grace_deadline, |cur| cur.max(grace_deadline)),
+                    );
                 }
                 self.flight
                     .record(now_ms, "drm", "guest claimed DRM master");
@@ -1478,8 +1481,13 @@ impl MzdCoreEngine {
                         && (self.guest_caps & GUEST_CAP_REVERSE_RENDER) != 0
                         && !self.is_drm_failover_active()
                     {
-                        self.reverse_ack_deadline_ms =
-                            Some(now_ms.saturating_add(REVERSE_PRESENT_TIMEOUT_MS));
+                        let next_deadline = now_ms.saturating_add(REVERSE_PRESENT_TIMEOUT_MS);
+                        // Never let an early Frame-0 CmdReversePresented shorten an active
+                        // post-claim GC2000 cold-init grace window!
+                        self.reverse_ack_deadline_ms = Some(
+                            self.reverse_ack_deadline_ms
+                                .map_or(next_deadline, |cur| cur.max(next_deadline)),
+                        );
                     }
                     ok_ack("reverse frame acknowledged", false)
                 }
@@ -2172,7 +2180,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_c_cap_reverse_render_one_250ms_steady_and_500ms_post_claim_grace() {
+    fn fork_c_cap_reverse_render_one_250ms_steady_and_1500ms_post_claim_grace() {
         let rev = Arc::new(DualSourceReverse::new());
         let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
         let peer1 = unsafe { libc::getpid() } + 20_001;
@@ -2210,7 +2218,7 @@ mod tests {
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
 
         // Recovered Guest connects in Reverse -> CmdClaimDrmMaster at t=1500 + CmdGuestReady at t=1520
-        // MUST receive full 500 ms GC2000 EGL cold-init grace (until t=2000)!
+        // MUST receive full 1,500 ms GC2000 EGL/shader cold-init grace (until t=3000)!
         eng.on_guest_count_changed(1, 1_500);
         let (_, claim_out) =
             eng.handle_command_from_peer(HalCommand::ClaimDrmMaster, Some(peer2), 2, 1_500);
@@ -2223,13 +2231,114 @@ mod tests {
             2,
             1_520,
         );
-        // At t=1850 (350 ms post-claim, exceeding 250 ms steady-state!), GC2000 grace still protects Guest!
-        assert_eq!(eng.tick(1_850).evict_guest_pid, None);
+        // At t=2999 (1,499 ms post-claim), GC2000 grace still protects Guest!
+        assert_eq!(eng.tick(2_999).evict_guest_pid, None);
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
-        // At t=2000 (500 ms post-claim grace exhausted without CmdReversePresented) -> evict + failover!
-        let evict2 = eng.tick(2_000);
+        // At t=3000 (1,500 ms post-claim grace exhausted without CmdReversePresented) -> evict + failover!
+        let evict2 = eng.tick(3_000);
         assert_eq!(evict2.evict_guest_pid, Some(peer2));
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+    }
+
+    #[test]
+    fn frame0_reverse_presented_never_shortens_post_claim_grace_and_steady_state_stays_250ms() {
+        // Exact millisecond reproduction of live i.MX6Q Vivante GC2000 respawn mid-Reverse:
+        // ClaimDrmMaster @ 88_312ms -> DisplayBackend::open (+374ms) -> CmdGuestReady + Frame-0
+        // CmdReversePresented @ 88_686ms -> cold GC2000 Frame-1 completes at +650ms (89_336ms)!
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        let peer = unsafe { libc::getpid() } + 20_300;
+
+        // Active Reverse failover prior to respawn
+        let _ = eng.on_gpio43_edge(true, 88_000);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+
+        eng.on_guest_count_changed(1, 88_310);
+        let (ack_claim, claim_out) =
+            eng.handle_command_from_peer(HalCommand::ClaimDrmMaster, Some(peer), 1, 88_312);
+        assert_eq!(ack_claim.status, AckStatus::Ok);
+        assert_eq!(claim_out.drm_failover_changed, Some(false));
+
+        // +374 ms later: CmdGuestReady + immediate Frame-0 CmdReversePresented (+0 ms)
+        let (ack_ready, _) = eng.handle_command_from_peer(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER,
+            },
+            Some(peer),
+            1,
+            88_686,
+        );
+        assert_eq!(ack_ready.status, AckStatus::Ok);
+        let (ack_f0, _) =
+            eng.handle_command_from_peer(HalCommand::ReversePresented, Some(peer), 1, 88_686);
+        assert_eq!(ack_f0.status, AckStatus::Ok);
+
+        // At +251 ms (88_937 ms, where old bug SIGKILLed greenlightd!) and +649 ms (89_335 ms):
+        // post-claim grace (88_312 + 1_500 = 89_812 ms) MUST NOT be shortened!
+        assert_eq!(eng.tick(88_937).evict_guest_pid, None);
+        assert_eq!(eng.tick(89_335).evict_guest_pid, None);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        // Cold Frame-1 completes at +650 ms (89_336 ms) -> Guest survives cleanly!
+        let (ack_f1, _) =
+            eng.handle_command_from_peer(HalCommand::ReversePresented, Some(peer), 1, 89_336);
+        assert_eq!(ack_f1.status, AckStatus::Ok);
+
+        // Once steady state passes the 1_500 ms post-claim window (t = 89_700 -> deadline 89_950),
+        // steady-state silence > 250 ms MUST evict strictly at +250 ms!
+        let (ack_ss, _) =
+            eng.handle_command_from_peer(HalCommand::ReversePresented, Some(peer), 1, 89_700);
+        assert_eq!(ack_ss.status, AckStatus::Ok);
+        assert_eq!(eng.tick(89_949).evict_guest_pid, None);
+        let evict = eng.tick(89_950);
+        assert_eq!(evict.evict_guest_pid, Some(peer));
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+    }
+
+    #[test]
+    fn gpio43_reverse_release_logs_source_gpio_in_flight_recorder_and_hal_event() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+
+        let enter = eng.on_gpio43_edge(true, 1_000);
+        assert!(enter.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Reverse {
+                engaged: true,
+                source: ReverseSource::Gpio
+            }
+        )));
+
+        let exit = eng.on_gpio43_edge(false, 2_000);
+        assert!(exit.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Reverse {
+                engaged: false,
+                source: ReverseSource::Gpio
+            }
+        )));
+
+        let (_, dump) = eng.handle_command(HalCommand::DumpFlightRecorder, 2_001);
+        let log: String = dump
+            .unicast_events
+            .into_iter()
+            .filter_map(|e| match e {
+                HalEvent::FlightRecorder { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            log.contains("[reverse] engaged=true source=Gpio"),
+            "flight log:\n{log}"
+        );
+        assert!(
+            log.contains("[reverse] engaged=false source=Gpio"),
+            "GPIO43 release must log source=Gpio (not source=Sim):\n{log}"
+        );
+        assert!(
+            !log.contains("engaged=false source=Sim"),
+            "flight log:\n{log}"
+        );
     }
 
     #[test]

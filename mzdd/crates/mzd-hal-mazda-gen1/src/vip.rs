@@ -1535,7 +1535,7 @@ mod tests {
         assert_eq!(mu_ui.latched_stream, AudioStream::Nav);
         assert_eq!(mu_ui.display_stream, AudioStream::Media);
 
-        // 7. FMVSS 111 GPIO43 Reverse -> CmdReversePresented -> SIGKILL failover -> CmdClaimDrmMaster 500ms grace -> Respawn -> Clear
+        // 7. FMVSS 111 GPIO43 Reverse -> CmdReversePresented -> SIGKILL failover -> CmdClaimDrmMaster 1500ms grace -> Respawn -> Clear
         let rev_in = eng.on_gpio43_edge(true, 15_000);
         assert!(eng.snapshot(15_000).is_reverse());
         assert!(rev_in.hal_events.iter().any(|e| matches!(
@@ -1557,7 +1557,7 @@ mod tests {
         let (_, claim_out) =
             eng.handle_command_from_peer(HalCommand::ClaimDrmMaster, Some(1002), 2, 17_500);
         assert_eq!(claim_out.drm_failover_mode, Some(DrmFailoverMode::Off));
-        // 260ms after ClaimDrmMaster (< 500ms GC2000 cold-EGL grace): respawned Guest must NOT be evicted!
+        // 260ms after ClaimDrmMaster (< 1500ms GC2000 cold-EGL grace): respawned Guest must NOT be evicted!
         let _ = eng.tick(17_755);
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
         let (_, respawn_out) = eng.handle_command_from_peer(
