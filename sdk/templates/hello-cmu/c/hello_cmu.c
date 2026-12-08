@@ -32,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -42,6 +43,287 @@
 
 static volatile sig_atomic_t g_stop = 0;
 static uint8_t g_hal_rx[MZD_HAL_HDR_SIZE + MZD_MAX_HAL_PAYLOAD_BYTES];
+
+struct hello_ui_state {
+    time_t started_at;
+    uint32_t freq_khz;
+    uint8_t band;
+    uint32_t frame_count;
+    char last_input[64];
+    int has_touch;
+    int16_t touch_x;
+    int16_t touch_y;
+};
+
+static const uint8_t *c_glyph_5x7(char raw_ch) {
+    static const uint8_t G_SPACE[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t G_A[7] = {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11};
+    static const uint8_t G_B[7] = {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E};
+    static const uint8_t G_C[7] = {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E};
+    static const uint8_t G_D[7] = {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C};
+    static const uint8_t G_E[7] = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F};
+    static const uint8_t G_F[7] = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10};
+    static const uint8_t G_G[7] = {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F};
+    static const uint8_t G_H[7] = {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11};
+    static const uint8_t G_I[7] = {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E};
+    static const uint8_t G_J[7] = {0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C};
+    static const uint8_t G_K[7] = {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11};
+    static const uint8_t G_L[7] = {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F};
+    static const uint8_t G_M[7] = {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11};
+    static const uint8_t G_N[7] = {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11};
+    static const uint8_t G_O[7] = {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E};
+    static const uint8_t G_P[7] = {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10};
+    static const uint8_t G_Q[7] = {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D};
+    static const uint8_t G_R[7] = {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11};
+    static const uint8_t G_S[7] = {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E};
+    static const uint8_t G_T[7] = {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04};
+    static const uint8_t G_U[7] = {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E};
+    static const uint8_t G_V[7] = {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04};
+    static const uint8_t G_W[7] = {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11};
+    static const uint8_t G_X[7] = {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11};
+    static const uint8_t G_Y[7] = {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04};
+    static const uint8_t G_Z[7] = {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F};
+    static const uint8_t G_0[7] = {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E};
+    static const uint8_t G_1[7] = {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E};
+    static const uint8_t G_2[7] = {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F};
+    static const uint8_t G_3[7] = {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E};
+    static const uint8_t G_4[7] = {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02};
+    static const uint8_t G_5[7] = {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E};
+    static const uint8_t G_6[7] = {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E};
+    static const uint8_t G_7[7] = {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08};
+    static const uint8_t G_8[7] = {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E};
+    static const uint8_t G_9[7] = {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C};
+    static const uint8_t G_DOT[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C};
+    static const uint8_t G_COL[7] = {0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00};
+    static const uint8_t G_SL[7] = {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10};
+    static const uint8_t G_DASH[7] = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
+    static const uint8_t G_PLUS[7] = {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00};
+    static const uint8_t G_PCT[7] = {0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13};
+    static const uint8_t G_EXCL[7] = {0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04};
+    static const uint8_t G_LP[7] = {0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02};
+    static const uint8_t G_RP[7] = {0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08};
+    static const uint8_t G_COMMA[7] = {0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08};
+    static const uint8_t G_GT[7] = {0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08};
+    static const uint8_t G_HASH[7] = {0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00};
+
+    char ch = raw_ch;
+    if (ch >= 'a' && ch <= 'z') {
+        ch = (char)(ch - ('a' - 'A'));
+    }
+    switch (ch) {
+        case 'A': return G_A;
+        case 'B': return G_B;
+        case 'C': return G_C;
+        case 'D': return G_D;
+        case 'E': return G_E;
+        case 'F': return G_F;
+        case 'G': return G_G;
+        case 'H': return G_H;
+        case 'I': return G_I;
+        case 'J': return G_J;
+        case 'K': return G_K;
+        case 'L': return G_L;
+        case 'M': return G_M;
+        case 'N': return G_N;
+        case 'O': return G_O;
+        case 'P': return G_P;
+        case 'Q': return G_Q;
+        case 'R': return G_R;
+        case 'S': return G_S;
+        case 'T': return G_T;
+        case 'U': return G_U;
+        case 'V': return G_V;
+        case 'W': return G_W;
+        case 'X': return G_X;
+        case 'Y': return G_Y;
+        case 'Z': return G_Z;
+        case '0': return G_0;
+        case '1': return G_1;
+        case '2': return G_2;
+        case '3': return G_3;
+        case '4': return G_4;
+        case '5': return G_5;
+        case '6': return G_6;
+        case '7': return G_7;
+        case '8': return G_8;
+        case '9': return G_9;
+        case '.': return G_DOT;
+        case ':': return G_COL;
+        case '/': return G_SL;
+        case '-': return G_DASH;
+        case '+': return G_PLUS;
+        case '%': return G_PCT;
+        case '!': return G_EXCL;
+        case '(': return G_LP;
+        case ')': return G_RP;
+        case ',': return G_COMMA;
+        case '>': return G_GT;
+        case '#': return G_HASH;
+        default:  return G_SPACE;
+    }
+}
+
+static void fb_fill_rect(uint32_t *fb, size_t x, size_t y, size_t rw, size_t rh, uint32_t col) {
+    size_t x0 = (x < MZD_DISPLAY_SHM_WIDTH) ? x : MZD_DISPLAY_SHM_WIDTH;
+    size_t y0 = (y < MZD_DISPLAY_SHM_HEIGHT) ? y : MZD_DISPLAY_SHM_HEIGHT;
+    size_t x1 = (x + rw < MZD_DISPLAY_SHM_WIDTH) ? (x + rw) : MZD_DISPLAY_SHM_WIDTH;
+    size_t y1 = (y + rh < MZD_DISPLAY_SHM_HEIGHT) ? (y + rh) : MZD_DISPLAY_SHM_HEIGHT;
+    for (size_t row = y0; row < y1; ++row) {
+        uint32_t *line = fb + row * MZD_DISPLAY_SHM_WIDTH;
+        for (size_t col_i = x0; col_i < x1; ++col_i) {
+            line[col_i] = col;
+        }
+    }
+}
+
+static void fb_draw_rect(uint32_t *fb, size_t x, size_t y, size_t rw, size_t rh, uint32_t col) {
+    fb_fill_rect(fb, x, y, rw, 2u, col);
+    fb_fill_rect(fb, x, (rh > 2u) ? (y + rh - 2u) : y, rw, 2u, col);
+    fb_fill_rect(fb, x, y, 2u, rh, col);
+    fb_fill_rect(fb, (rw > 2u) ? (x + rw - 2u) : x, y, 2u, rh, col);
+}
+
+static void fb_draw_text(uint32_t *fb, size_t x, size_t y, const char *s, size_t scale, uint32_t col) {
+    size_t cx = x;
+    for (size_t i = 0u; s[i] != '\0'; ++i) {
+        const uint8_t *g = c_glyph_5x7(s[i]);
+        for (size_t row = 0u; row < 7u; ++row) {
+            for (size_t c = 0u; c < 5u; ++c) {
+                if ((g[row] & (1u << (4u - c))) != 0u) {
+                    fb_fill_rect(fb, cx + c * scale, y + row * scale, scale, scale, col);
+                }
+            }
+        }
+        cx += 6u * scale;
+    }
+}
+
+static struct mzd_display_shm_hdr *open_sim_display_from_env(void) {
+    const char *path = getenv(MZD_ENV_SIM_DISPLAY_SHM);
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
+    }
+    int fd = open(path, O_RDWR | O_NOFOLLOW);
+    if (fd < 0) {
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)MZD_DISPLAY_SHM_TOTAL_BYTES) {
+        close(fd);
+        return NULL;
+    }
+    struct mzd_display_shm_hdr *hdr = (struct mzd_display_shm_hdr *)mmap(
+        NULL, MZD_DISPLAY_SHM_TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (hdr == MAP_FAILED) {
+        return NULL;
+    }
+    if (hdr->magic != MZD_DISPLAY_SHM_MAGIC ||
+        hdr->version != MZD_DISPLAY_SHM_VERSION ||
+        hdr->width != MZD_DISPLAY_SHM_WIDTH ||
+        hdr->height != MZD_DISPLAY_SHM_HEIGHT) {
+        munmap(hdr, MZD_DISPLAY_SHM_TOTAL_BYTES);
+        return NULL;
+    }
+    return hdr;
+}
+
+static void render_sim_display(struct mzd_display_shm_hdr *disp,
+                               const struct mzd_state_shm *snap,
+                               struct hello_ui_state *ui) {
+    if (disp == NULL) {
+        return;
+    }
+    uint32_t slot = mzd_display_shm_back_slot(disp);
+    uint32_t *fb = (uint32_t *)mzd_display_shm_slot_ptr(disp, slot);
+
+    int night = (snap->flags & MZD_FLAG_NIGHT_MODE) != 0u;
+    int rev = (snap->flags & MZD_FLAG_REVERSE_ACTIVE) != 0u;
+    int muted = (snap->flags & MZD_FLAG_MUTED) != 0u;
+
+    uint32_t bg = night ? 0x0A0D14u : 0x131B29u;
+    uint32_t bar = night ? 0x151A26u : 0x1E2A3Du;
+    uint32_t card = night ? 0x131824u : 0x1B2638u;
+    uint32_t border = rev ? 0xE53935u : (night ? 0xB83A3Au : 0x2F9E6Fu);
+    uint32_t accent = night ? 0xE05A4Fu : 0x4CE09Du;
+    uint32_t fg = 0xF2F6FCu;
+    uint32_t sub = 0x95A5BDu;
+
+    fb_fill_rect(fb, 0u, 0u, MZD_DISPLAY_SHM_WIDTH, MZD_DISPLAY_SHM_HEIGHT, bg);
+    fb_fill_rect(fb, 0u, 0u, MZD_DISPLAY_SHM_WIDTH, 56u, bar);
+    fb_fill_rect(fb, 0u, 56u, MZD_DISPLAY_SHM_WIDTH, 3u, border);
+
+    fb_draw_text(fb, 20u, 18u, "HELLO-CMU C11", 2u, fg);
+    time_t now = time(NULL);
+    unsigned long elapsed = (now >= ui->started_at) ? (unsigned long)(now - ui->started_at) : 0ul;
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%02lu:%02lu", (elapsed / 60ul) % 100ul, elapsed % 60ul);
+    fb_draw_text(fb, 360u, 16u, buf, 3u, accent);
+
+    snprintf(buf, sizeof(buf), "%u.%uV", (unsigned)(snap->battery_mv / 1000u),
+             (unsigned)((snap->battery_mv % 1000u) / 100u));
+    fb_draw_text(fb, 540u, 20u, buf, 2u, fg);
+
+    fb_fill_rect(fb, 638u, 14u, 70u, 28u, night ? 0x3A2E6Eu : 0x264D7Eu);
+    fb_draw_text(fb, 647u, 22u, night ? "NIGHT" : "DAY", 1u, fg);
+    fb_fill_rect(fb, 716u, 14u, 68u, 28u, rev ? 0xC62828u : 0x1D5C38u);
+    fb_draw_text(fb, 726u, 22u, rev ? "REV!" : "SAFE", 1u, fg);
+
+    /* Left card: FM/AM Radio & Reverse Status */
+    fb_fill_rect(fb, 24u, 78u, 366u, 286u, card);
+    fb_draw_rect(fb, 24u, 78u, 366u, 286u, border);
+    fb_draw_text(fb, 42u, 96u, "TUNER / RADIO", 2u, sub);
+    if (ui->band == MZD_BAND_FM) {
+        snprintf(buf, sizeof(buf), "%u.%u MHZ", (unsigned)(ui->freq_khz / 1000u),
+                 (unsigned)((ui->freq_khz % 1000u) / 100u));
+    } else {
+        snprintf(buf, sizeof(buf), "%u KHZ", (unsigned)ui->freq_khz);
+    }
+    fb_draw_text(fb, 42u, 148u, buf, 4u, fg);
+    fb_draw_text(fb, 42u, 212u, (ui->band == MZD_BAND_FM) ? "FM STEREO" : "AM MONO", 2u, accent);
+    fb_draw_text(fb, 42u, 282u,
+                 rev ? "REVERSE: ACTIVE (FMVSS 111)" : "REVERSE: OFF (NORMAL)",
+                 1u, rev ? 0xFF7B7Bu : 0x7CE38Bu);
+
+    /* Right card: Audio Volume & Display Backlight */
+    fb_fill_rect(fb, 410u, 78u, 366u, 286u, card);
+    fb_draw_rect(fb, 410u, 78u, 366u, 286u, border);
+    snprintf(buf, sizeof(buf), "VOLUME: %02u/%u%s", (unsigned)snap->volume,
+             (unsigned)snap->max_volume, muted ? " MUTE" : "");
+    fb_draw_text(fb, 428u, 96u, buf, 2u, fg);
+    fb_fill_rect(fb, 428u, 134u, 330u, 26u, 0x0D1118u);
+    unsigned max_v = snap->max_volume ? (unsigned)snap->max_volume : 1u;
+    size_t vol_w = ((size_t)snap->volume * 330u) / max_v;
+    if (vol_w > 330u) vol_w = 330u;
+    fb_fill_rect(fb, 428u, 134u, vol_w, 26u, muted ? 0x9C3636u : accent);
+
+    snprintf(buf, sizeof(buf), "BACKLIGHT: %u%%", (unsigned)snap->backlight_pct);
+    fb_draw_text(fb, 428u, 194u, buf, 2u, fg);
+    fb_fill_rect(fb, 428u, 232u, 330u, 26u, 0x0D1118u);
+    size_t bl_w = ((size_t)(snap->backlight_pct > 100u ? 100u : snap->backlight_pct) * 330u) / 100u;
+    fb_fill_rect(fb, 428u, 232u, bl_w, 26u, 0xF5B942u);
+
+    ui->frame_count += 1u;
+    snprintf(buf, sizeof(buf), "SHM SEQ:%u  FRAME:%u", (unsigned)snap->seq,
+             (unsigned)ui->frame_count);
+    fb_draw_text(fb, 428u, 320u, buf, 1u, sub);
+
+    /* Bottom status banner */
+    fb_fill_rect(fb, 24u, 384u, 752u, 72u, card);
+    fb_draw_rect(fb, 24u, 384u, 752u, 72u, border);
+    fb_draw_text(fb, 42u, 398u, "LAST INPUT:", 1u, sub);
+    fb_draw_text(fb, 42u, 420u, ui->last_input, 2u, fg);
+
+    if (ui->has_touch) {
+        size_t cx = (ui->touch_x < 8) ? 8u : ((ui->touch_x > 791) ? 791u : (size_t)ui->touch_x);
+        size_t cy = (ui->touch_y < 8) ? 8u : ((ui->touch_y > 471) ? 471u : (size_t)ui->touch_y);
+        fb_fill_rect(fb, cx - 8u, cy - 1u, 17u, 3u, 0x5CC8FFu);
+        fb_fill_rect(fb, cx - 1u, cy - 8u, 3u, 17u, 0x5CC8FFu);
+    }
+
+    (void)mzd_display_shm_present(disp, slot, MZD_DISPLAY_PIXFMT_XRGB8888);
+}
 
 static void handle_sig(int sig) {
     (void)sig;
@@ -197,7 +479,8 @@ static int input_recv_event(int fd, struct mzd_input_event *ev_out) {
 #endif
 }
 
-static int hal_wait_ack(int fd, uint32_t expected_id, uint16_t *status_out) {
+static int hal_wait_ack(int fd, uint32_t expected_id, uint16_t *status_out,
+                        struct hello_ui_state *ui) {
     for (unsigned attempt = 0; attempt < 64u; ++attempt) {
         struct pollfd pfd;
         pfd.fd = fd;
@@ -217,6 +500,13 @@ static int hal_wait_ack(int fd, uint32_t expected_id, uint16_t *status_out) {
         int rc = hal_recv_frame(fd, &hdr);
         if (rc <= 0) {
             return -1;
+        }
+        if (hdr.op == MZD_OP_EVT_TUNER && hdr.payload_len >= sizeof(struct mzd_evt_tuner) &&
+            ui != NULL) {
+            struct mzd_evt_tuner tuner;
+            memcpy(&tuner, g_hal_rx + MZD_HAL_HDR_SIZE, sizeof(tuner));
+            ui->freq_khz = tuner.freq_khz;
+            ui->band = tuner.band;
         }
         if (hdr.op == MZD_OP_ACK && hdr.id == expected_id) {
             *status_out = hdr.status;
@@ -286,14 +576,23 @@ int main(void) {
         return 1;
     }
 
-    /* 3. Send SetBrightness, SetVolume, GuestReady, verify ACKs, and touch healthy. */
+    /* 3. Send SetBrightness, SetVolume, GuestReady, verify ACKs, and open optional display.shm. */
+    struct hello_ui_state ui;
+    memset(&ui, 0, sizeof(ui));
+    ui.started_at = time(NULL);
+    ui.freq_khz = 89900u;
+    ui.band = MZD_BAND_FM;
+    snprintf(ui.last_input, sizeof(ui.last_input), "%s", "READY - WAITING FOR INPUT");
+    struct mzd_display_shm_hdr *disp = open_sim_display_from_env();
+
     uint8_t bright_payload[4] = { snap.backlight_pct ? snap.backlight_pct : 70u, 0u, 0u, 0u };
     struct mzd_cmd_set_volume vol_payload = { snap.volume, MZD_STREAM_MEDIA, { 0u, 0u } };
     uint16_t status = MZD_STATUS_OK;
 
     if (hal_send_cmd(hal_fd, MZD_OP_CMD_SET_BRIGHTNESS, 1u, true, bright_payload, 4u) != 0 ||
-        hal_wait_ack(hal_fd, 1u, &status) != 0) {
+        hal_wait_ack(hal_fd, 1u, &status, &ui) != 0) {
         fprintf(stderr, "error: SetBrightness handshake failed\n");
+        if (disp != NULL) munmap(disp, MZD_DISPLAY_SHM_TOTAL_BYTES);
         close(input_fd);
         close(hal_fd);
         munmap((void *)(uintptr_t)shm, sizeof(struct mzd_state_shm));
@@ -305,8 +604,9 @@ int main(void) {
 
     if (hal_send_cmd(hal_fd, MZD_OP_CMD_SET_VOLUME, 2u, true, &vol_payload,
                      (uint32_t)sizeof(vol_payload)) != 0 ||
-        hal_wait_ack(hal_fd, 2u, &status) != 0) {
+        hal_wait_ack(hal_fd, 2u, &status, &ui) != 0) {
         fprintf(stderr, "error: SetVolume handshake failed\n");
+        if (disp != NULL) munmap(disp, MZD_DISPLAY_SHM_TOTAL_BYTES);
         close(input_fd);
         close(hal_fd);
         munmap((void *)(uintptr_t)shm, sizeof(struct mzd_state_shm));
@@ -319,9 +619,10 @@ int main(void) {
     struct mzd_cmd_guest_ready ready_payload = { 0u }; /* fail-safe: L1 owns Reverse failover */
     if (hal_send_cmd(hal_fd, MZD_OP_CMD_GUEST_READY, 3u, true, &ready_payload,
                      (uint32_t)sizeof(ready_payload)) != 0 ||
-        hal_wait_ack(hal_fd, 3u, &status) != 0 ||
+        hal_wait_ack(hal_fd, 3u, &status, &ui) != 0 ||
         status != MZD_STATUS_OK) {
         fprintf(stderr, "error: CmdGuestReady rejected (status=%u)\n", status);
+        if (disp != NULL) munmap(disp, MZD_DISPLAY_SHM_TOTAL_BYTES);
         close(input_fd);
         close(hal_fd);
         munmap((void *)(uintptr_t)shm, sizeof(struct mzd_state_shm));
@@ -330,6 +631,8 @@ int main(void) {
 
     printf("[hello-cmu-c] ready (CmdGuestReady acked; mzdd manages healthy)\n");
     fflush(stdout);
+    (void)mzd_state_shm_read(shm, &snap);
+    render_sim_display(disp, &snap, &ui);
 
     /* 4. Poll input.sock + hal.sock while checking state.shm Reverse state (< 50 ns). */
     while (!g_stop) {
@@ -340,6 +643,7 @@ int main(void) {
                 printf("[hello-cmu-c] reverse=%d\n", rev);
             }
         }
+        render_sim_display(disp, &snap, &ui);
 
         struct pollfd pfds[2];
         pfds[0].fd = input_fd;
@@ -374,6 +678,8 @@ int main(void) {
             if (ev.kind == MZD_INPUT_KIND_ROTARY) {
                 printf("[hello-cmu-c] rotary %s delta=%d\n",
                        ev.code == MZD_ROTARY_COMMANDER ? "commander" : "volume", (int)ev.x);
+                snprintf(ui.last_input, sizeof(ui.last_input), "DIAL %s %+d",
+                         ev.code == MZD_ROTARY_COMMANDER ? "CMD" : "VOL", (int)ev.x);
                 if (ev.code == MZD_ROTARY_VOLUME &&
                     (ev.flags & MZD_INPUT_FLAG_L1_CONSUMED) == 0u) {
                     int32_t delta = (int32_t)ev.x;
@@ -382,9 +688,16 @@ int main(void) {
                 }
             } else if (ev.kind == MZD_INPUT_KIND_BUTTON) {
                 printf("[hello-cmu-c] button code=%u phase=%u\n", ev.code, ev.phase);
+                snprintf(ui.last_input, sizeof(ui.last_input), "BUTTON CODE %u PHASE %u",
+                         (unsigned)ev.code, (unsigned)ev.phase);
             } else if (ev.kind == MZD_INPUT_KIND_TOUCH) {
                 printf("[hello-cmu-c] touch slot=%u phase=%u (%d,%d)\n",
                        ev.code, ev.phase, (int)ev.x, (int)ev.y);
+                ui.has_touch = 1;
+                ui.touch_x = ev.x;
+                ui.touch_y = ev.y;
+                snprintf(ui.last_input, sizeof(ui.last_input), "TOUCH %d %d PHASE %u",
+                         (int)ev.x, (int)ev.y, (unsigned)ev.phase);
             }
             fflush(stdout);
         }
@@ -395,9 +708,16 @@ int main(void) {
             if (hrc <= 0) {
                 break;
             }
-            if (hdr.op == MZD_OP_EVT_YIELD_DRM_MASTER) {
+            if (hdr.op == MZD_OP_EVT_TUNER && hdr.payload_len >= sizeof(struct mzd_evt_tuner)) {
+                struct mzd_evt_tuner tuner;
+                memcpy(&tuner, g_hal_rx + MZD_HAL_HDR_SIZE, sizeof(tuner));
+                ui.freq_khz = tuner.freq_khz;
+                ui.band = tuner.band;
+            } else if (hdr.op == MZD_OP_EVT_YIELD_DRM_MASTER) {
                 (void)hal_send_cmd(hal_fd, MZD_OP_CMD_DRM_YIELDED, 5u, false, NULL, 0u);
             } else if (hdr.op == MZD_OP_EVT_SHUTDOWN_REQUESTED) {
+                (void)mzd_state_shm_read(shm, &snap);
+                render_sim_display(disp, &snap, &ui);
                 printf("[hello-cmu-c] shutdown requested -> PowerdownReady\n");
                 fflush(stdout);
                 (void)hal_send_cmd(hal_fd, MZD_OP_CMD_POWERDOWN_READY, 4u, true, NULL, 0u);
@@ -406,6 +726,9 @@ int main(void) {
         }
     }
 
+    if (disp != NULL) {
+        munmap(disp, MZD_DISPLAY_SHM_TOTAL_BYTES);
+    }
     close(input_fd);
     close(hal_fd);
     munmap((void *)(uintptr_t)shm, sizeof(struct mzd_state_shm));

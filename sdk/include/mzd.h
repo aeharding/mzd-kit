@@ -63,6 +63,7 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_VPU_STREAM_SOCK_PATH  "/run/mzd/vpu-stream.sock"
 #define MZD_HEALTHY_PATH          "/run/mzd/healthy" /* owned & written by mzdd on CmdGuestReady */
 #define MZD_GUEST_ROOT_DIR        "/var/lib/mzd/guest"
+#define MZD_ENV_SIM_DISPLAY_SHM   "MZD_SIM_DISPLAY_SHM" /* simulator-only (mzd-vm), never on car */
 
 #define MZD_PROTOCOL_VERSION         1u
 #define MZD_MAX_HAL_PAYLOAD_BYTES    16384u
@@ -714,6 +715,35 @@ struct mzd_dmabuf_release {
     uint32_t buf_idx;
 };
 
+/* ── 4b. Simulator-Only Display Shared Memory ($MZD_SIM_DISPLAY_SHM) ─────── */
+
+#define MZD_DISPLAY_SHM_MAGIC             0x46445A4Du /* "MZDF" little-endian */
+#define MZD_DISPLAY_SHM_VERSION           1u
+#define MZD_DISPLAY_SHM_HEADER_SIZE       64u
+#define MZD_DISPLAY_SHM_WIDTH             800u
+#define MZD_DISPLAY_SHM_HEIGHT            480u
+#define MZD_DISPLAY_SHM_STRIDE_BYTES      3200u
+#define MZD_DISPLAY_PIXFMT_XRGB8888       1u          /* 0x00RRGGBB LE */
+#define MZD_DISPLAY_PIXFMT_RGBA8888       2u          /* [R, G, B, A] bytes */
+#define MZD_DISPLAY_SHM_SLOT0_OFFSET      4096u
+#define MZD_DISPLAY_SHM_SLOT_STRIDE_BYTES 1536000u    /* 800 * 480 * 4 */
+#define MZD_DISPLAY_SHM_TOTAL_BYTES       3076096u    /* 4096 + 2 * 1536000 */
+
+struct mzd_display_shm_hdr {
+    MZD_ALIGN64 uint32_t magic;   /*  0..4  MZD_DISPLAY_SHM_MAGIC (0x46445A4D) */
+    uint16_t version;             /*  4..6  1 */
+    uint16_t size_bytes;          /*  6..8  64 */
+    uint32_t seq;                 /*  8..12 seqlock: 0=none, odd=flipping, even>=2=published */
+    uint32_t flags;               /* 12..16 reserved (0) */
+    uint32_t width;               /* 16..20 800 */
+    uint32_t height;              /* 20..24 480 */
+    uint32_t stride_bytes;        /* 24..28 3200 */
+    uint32_t pixel_format;        /* 28..32 MZD_DISPLAY_PIXFMT_* */
+    uint32_t active_slot;         /* 32..36 ping-pong slot index (0 or 1) */
+    uint32_t slot_stride_bytes;   /* 36..40 1536000 */
+    uint8_t  _reserved[24];       /* 40..64 zero-filled */
+};
+
 /* ── 5. Compile-Time ABI Layout Proofs (C11 + C++11/17) ──────────────────── */
 
 MZD_STATIC_ASSERT(sizeof(struct mzd_state_shm) == 64, "mzd_state_shm must be 64 bytes");
@@ -791,6 +821,17 @@ MZD_STATIC_ASSERT(sizeof(struct mzd_dmabuf_present) == 20, "mzd_dmabuf_present m
 MZD_STATIC_ASSERT(sizeof(struct mzd_dmabuf_stop) == 4, "mzd_dmabuf_stop must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_dmabuf_release) == 8, "mzd_dmabuf_release must be 8 bytes");
 
+MZD_STATIC_ASSERT(sizeof(struct mzd_display_shm_hdr) == 64, "mzd_display_shm_hdr must be 64 bytes");
+MZD_STATIC_ASSERT(MZD_ALIGNOF(struct mzd_display_shm_hdr) == 64, "mzd_display_shm_hdr must be 64-byte aligned");
+MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, seq) == 8, "display_shm seq offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, width) == 16, "display_shm width offset must be 16");
+MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, height) == 20, "display_shm height offset must be 20");
+MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, stride_bytes) == 24, "display_shm stride_bytes offset must be 24");
+MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, pixel_format) == 28, "display_shm pixel_format offset must be 28");
+MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, active_slot) == 32, "display_shm active_slot offset must be 32");
+MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, slot_stride_bytes) == 36, "display_shm slot_stride_bytes offset must be 36");
+MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, _reserved) == 40, "display_shm _reserved offset must be 40");
+
 /* ── 6. Inline Lock-Free Seqlock Reader (C11, < 50 ns) ───────────────────── */
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
@@ -823,6 +864,39 @@ MZD_UNUSED static inline bool mzd_state_shm_read(const struct mzd_state_shm *shm
         }
     }
     return false;
+}
+
+/* Simulator-only ($MZD_SIM_DISPLAY_SHM) ping-pong back-buffer pointer & atomic flip helpers. */
+MZD_UNUSED static inline uint32_t mzd_display_shm_back_slot(const struct mzd_display_shm_hdr *hdr) {
+    const _Atomic uint32_t *words = (const _Atomic uint32_t *)(const void *)hdr;
+    return (atomic_load_explicit(&words[8], memory_order_acquire) & 1u) ^ 1u;
+}
+
+MZD_UNUSED static inline void *mzd_display_shm_slot_ptr(struct mzd_display_shm_hdr *hdr,
+                                                        uint32_t slot) {
+    uint8_t *base = (uint8_t *)(void *)hdr;
+    size_t off = (size_t)MZD_DISPLAY_SHM_SLOT0_OFFSET
+               + (size_t)(slot & 1u) * (size_t)MZD_DISPLAY_SHM_SLOT_STRIDE_BYTES;
+    return (void *)(base + off);
+}
+
+MZD_UNUSED static inline uint32_t mzd_display_shm_present(struct mzd_display_shm_hdr *hdr,
+                                                          uint32_t next_slot,
+                                                          uint32_t pixel_format) {
+    _Atomic uint32_t *words = (_Atomic uint32_t *)(void *)hdr;
+    uint32_t cur = atomic_load_explicit(&words[2], memory_order_relaxed);
+    uint32_t odd = (cur + 1u) | 1u;
+    uint32_t even = odd + 1u;
+    if (even == 0u) {
+        even = 2u;
+    }
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&words[2], odd, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&words[7], pixel_format, memory_order_relaxed);
+    atomic_store_explicit(&words[8], next_slot & 1u, memory_order_relaxed);
+    atomic_store_explicit(&words[2], even, memory_order_release);
+    return even;
 }
 #endif
 

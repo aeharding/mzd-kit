@@ -7,11 +7,12 @@
 
 use mzd_protocol::{
     AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, CameraSignalState, CapabilitySupport,
-    GUEST_QUIESCE_BUDGET_MS, GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HalAck,
-    HalCommand, HalConn, HalEvent, HalFrame, HalHello, HalServer, INPUT_FLAG_SIM, INPUT_SOCK_FILE,
-    IgnitionState, InputServer, MAX_PLAUSIBLE_BATTERY_MV, MzdFlags, NightModePolicy, ProtocolError,
-    ReverseSource, STATE_SHM_FILE, ShutdownReason, SimInject, StateShmWriter, StateSnapshot,
-    VehicleGear, VideoStandard, endpoint_path,
+    DrmYieldReason, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GuestStorageBacking,
+    GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame,
+    HalHello, HalServer, INPUT_FLAG_SIM, INPUT_SOCK_FILE, IgnitionState, InputServer,
+    MAX_PLAUSIBLE_BATTERY_MV, MzdFlags, NightModePolicy, ProtocolError, RadioBand, ReverseSource,
+    STATE_SHM_FILE, ShutdownReason, SimInject, StateShmWriter, StateSnapshot, VehicleGear,
+    VideoStandard, endpoint_path,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -62,11 +63,19 @@ impl SimServerHandle {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let run_dir_bg = run_dir.to_path_buf();
 
         let join = thread::Builder::new()
             .name("mzd-vm-sim".to_string())
             .spawn(move || {
-                run_sim_loop(shm_writer, initial, hal_server, input_server, stop_bg);
+                run_sim_loop(
+                    run_dir_bg,
+                    shm_writer,
+                    initial,
+                    hal_server,
+                    input_server,
+                    stop_bg,
+                );
             })?;
 
         Ok(Self {
@@ -95,6 +104,7 @@ impl Drop for SimServerHandle {
 }
 
 struct SimState {
+    run_dir: PathBuf,
     snap: StateSnapshot,
     dimmer_level: u8,
     video_standard: VideoStandard,
@@ -104,10 +114,14 @@ struct SimState {
     nav_vol: u8,
     call_vol: u8,
     reverse_source: ReverseSource,
+    guest_caps: u32,
+    tuner_band: RadioBand,
+    tuner_freq_khz: u32,
+    tuner_station: Option<String>,
 }
 
 impl SimState {
-    fn new(snap: StateSnapshot) -> Self {
+    fn new(run_dir: PathBuf, snap: StateSnapshot) -> Self {
         let mut eq = BTreeMap::new();
         for p in [
             AudioEqParam::Bass,
@@ -121,6 +135,7 @@ impl SimState {
             eq.insert(p, 0);
         }
         Self {
+            run_dir,
             media_vol: snap.volume,
             nav_vol: snap.volume,
             call_vol: snap.volume,
@@ -130,6 +145,10 @@ impl SimState {
             cam_power_good: false,
             eq,
             reverse_source: ReverseSource::Sim,
+            guest_caps: 0,
+            tuner_band: RadioBand::Fm,
+            tuner_freq_khz: 89_900,
+            tuner_station: Some("MZD-FM".to_string()),
         }
     }
 
@@ -264,6 +283,19 @@ impl SimState {
             source: self.reverse_source,
         }
     }
+
+    fn tuner_event(&self) -> HalEvent {
+        HalEvent::Tuner {
+            band: self.tuner_band,
+            freq_khz: self.tuner_freq_khz,
+            station: self.tuner_station.clone(),
+            radio_text: None,
+            pty: None,
+            stereo: self.tuner_band == RadioBand::Fm,
+            signal: 85,
+            hd_subchannel: None,
+        }
+    }
 }
 
 fn send_initial_burst(client: &HalConn, st: &SimState) -> Result<(), ProtocolError> {
@@ -272,6 +304,7 @@ fn send_initial_burst(client: &HalConn, st: &SimState) -> Result<(), ProtocolErr
     client.send_event(st.display_event())?;
     client.send_event(st.audio_event())?;
     client.send_event(st.reverse_event())?;
+    client.send_event(st.tuner_event())?;
     Ok(())
 }
 
@@ -281,6 +314,7 @@ fn broadcast_event(clients: &mut Vec<HalConn>, ev: HalEvent) {
 }
 
 fn run_sim_loop(
+    run_dir: PathBuf,
     mut shm: StateShmWriter,
     initial: StateSnapshot,
     hal_server: HalServer,
@@ -288,7 +322,7 @@ fn run_sim_loop(
     stop: Arc<AtomicBool>,
 ) {
     let start = Instant::now();
-    let mut st = SimState::new(initial);
+    let mut st = SimState::new(run_dir, initial);
     let mut hal_clients: Vec<HalConn> = Vec::new();
     let mut input_seq: u32 = 1;
 
@@ -542,16 +576,70 @@ fn handle_command(
         }
         HalCommand::SetScreenOffTimeout { .. }
         | HalCommand::SetNightTrimStep { .. }
-        | HalCommand::ClaimDrmMaster
-        | HalCommand::DrmYielded
         | HalCommand::ReversePresented
         | HalCommand::SetRadioCoex { .. }
         | HalCommand::SyncGuestStorage
         | HalCommand::DumpFlightRecorder
         | HalCommand::CameraTestPattern { .. } => ok_ack(),
-        HalCommand::GuestReady { .. } => {
+        HalCommand::ClaimDrmMaster => {
+            set_flag(&mut st.snap.flags, MzdFlags::DRM_FAILOVER, false);
+            dirty = true;
+            events.push(st.display_event());
+            ok_ack()
+        }
+        HalCommand::DrmYielded => {
+            if st.snap.has_flag(MzdFlags::REVERSE_ACTIVE) {
+                set_flag(&mut st.snap.flags, MzdFlags::DRM_FAILOVER, true);
+                dirty = true;
+                events.push(st.display_event());
+            }
+            ok_ack()
+        }
+        HalCommand::TuneRadio { freq_khz, band } => {
+            let valid = match band {
+                RadioBand::Fm => {
+                    (87_700..=107_900).contains(&freq_khz) && (freq_khz - 87_700) % 200 == 0
+                }
+                RadioBand::Am => (530..=1_710).contains(&freq_khz) && (freq_khz - 530) % 10 == 0,
+            };
+            if !valid {
+                err_ack(
+                    AckStatus::InvalidValue,
+                    "radio frequency out of NA band grid",
+                )
+            } else {
+                st.tuner_band = band;
+                st.tuner_freq_khz = freq_khz;
+                st.tuner_station = None;
+                events.push(st.tuner_event());
+                ok_ack()
+            }
+        }
+        HalCommand::SeekRadio { up } => {
+            let (min_f, max_f, step) = match st.tuner_band {
+                RadioBand::Fm => (87_700u32, 107_900u32, 200u32),
+                RadioBand::Am => (530u32, 1_710u32, 10u32),
+            };
+            st.tuner_freq_khz = if up {
+                if st.tuner_freq_khz + step > max_f {
+                    min_f
+                } else {
+                    st.tuner_freq_khz + step
+                }
+            } else if st.tuner_freq_khz < min_f + step {
+                max_f
+            } else {
+                st.tuner_freq_khz - step
+            };
+            st.tuner_station = None;
+            events.push(st.tuner_event());
+            ok_ack()
+        }
+        HalCommand::GuestReady { caps } => {
+            st.guest_caps = caps;
             st.snap.boot_phase = 2;
             set_flag(&mut st.snap.flags, MzdFlags::GUEST_READY, true);
+            let _ = fs::write(endpoint_path(&st.run_dir, HEALTHY_FILE), b"ready\n");
             dirty = true;
             ok_ack()
         }
@@ -594,7 +682,11 @@ fn handle_sim_inject(
                 | MzdFlags::REVERSE_ACTIVE
                 | MzdFlags::DRM_FAILOVER);
             if engaged {
-                st.snap.flags |= MzdFlags::REVERSE_ACTIVE | MzdFlags::DRM_FAILOVER;
+                st.snap.flags |= MzdFlags::REVERSE_ACTIVE;
+                let guest_renders_reverse = (st.guest_caps & GUEST_CAP_REVERSE_RENDER) != 0;
+                if !guest_renders_reverse {
+                    st.snap.flags |= MzdFlags::DRM_FAILOVER;
+                }
                 match source {
                     ReverseSource::Gpio => st.snap.flags |= MzdFlags::REVERSE_GPIO,
                     ReverseSource::Vip => st.snap.flags |= MzdFlags::REVERSE_VIP,
@@ -603,6 +695,16 @@ fn handle_sim_inject(
                     }
                 }
                 st.snap.gear = VehicleGear::Reverse as u8;
+                *dirty = true;
+                events.push(st.reverse_event());
+                if !guest_renders_reverse {
+                    events.push(HalEvent::YieldDrmMaster {
+                        reason: DrmYieldReason::Reverse,
+                        deadline_ms: 150,
+                    });
+                }
+                events.push(st.display_event());
+                return ok_ack();
             } else if st.snap.gear == VehicleGear::Reverse as u8 {
                 st.snap.gear = VehicleGear::Park as u8;
             }
@@ -701,6 +803,9 @@ fn handle_sim_inject(
             station,
             radio_text,
         } => {
+            st.tuner_band = band;
+            st.tuner_freq_khz = freq_khz;
+            st.tuner_station = station.clone();
             events.push(HalEvent::Tuner {
                 band,
                 freq_khz,

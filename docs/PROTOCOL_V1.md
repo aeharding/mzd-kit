@@ -27,7 +27,7 @@ Layer 1 (`mzd-kit`) exclusively owns `/run/mzd/` (`0750`, sockets `0660`, read-o
 
 **macOS dev/sim parity (`mzdd-sim`):** Where Darwin lacks `AF_UNIX` `SOCK_SEQPACKET`, `mzd-protocol` transparently carries the exact same 16-byte `input.sock` records and `[MzdHalHdr(16) || payload]` `hal.sock` frames over `AF_UNIX` `SOCK_STREAM`.
 
-**Environment exported to every Guest:** `MZD_DRM_DEVICE` (discovered `imx-drm` KMS node — **never** hardcode `/dev/dri/card0`), `MZD_RUN_DIR` (default `/run/mzd`, overridden by `mzdd-sim` / `mzd-vm`), `MZD_GUEST_ID`, and `MZD_GUEST_DIR` (default `/var/lib/mzd/guest/$MZD_GUEST_ID`).
+**Environment exported to every Guest:** `MZD_DRM_DEVICE` (discovered `imx-drm` KMS node — **never** hardcode `/dev/dri/card0`), `MZD_RUN_DIR` (default `/run/mzd`, overridden by `mzdd-sim` / `mzd-vm`), `MZD_GUEST_ID`, and `MZD_GUEST_DIR` (default `/var/lib/mzd/guest/$MZD_GUEST_ID`). Inside `mzd-vm` only (never on car hardware), `MZD_SIM_DISPLAY_SHM` is also exported (see §7.4).
 
 ---
 
@@ -301,6 +301,19 @@ Created and owned by `mzd-cam` (`1,388,544 B`: 64-byte `struct mzd_cam_shm_hdr` 
 ### 7.3 `/run/mzd/vpu-stream.sock` (`mzd-vpu` binds)
 
 `AF_UNIX` `SOCK_STREAM` (`SO_SNDBUF`/`SO_RCVBUF = 1 MiB`): `[body_len: u32 LE][H.264 Annex-B bytes]`. `0` = keepalive; `> 4 MiB` fails closed; prepend `SPS+PPS` before every `IDR`; EOF emits `STOP` on `video.sock`.
+
+### 7.4 Simulator-Only Display Shared Memory (`$MZD_SIM_DISPLAY_SHM`)
+
+Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`) — **never created by `mzdd` on real car hardware**. Allows any simulated Guest (Rust, C11, C++, Zig) to present tear-free `800×480` frames to both `mzd-vm run --gui` (native Cocoa / Linux Wayland-only / Win32) and headless `mzd-vm screenshot` / `--screenshot-on-end` with zero GUI dependencies:
+
+- **Header (`0..64`, `struct mzd_display_shm_hdr` / `DisplayShmHeader`, `#[repr(C, align(64))]`):**
+  - `0..4` `magic: u32` (`0x4644_5A4D`, `"MZDF"` LE) · `4..6` `version: u16` (`1`) · `6..8` `size_bytes: u16` (`64`)
+  - `8..12` `seq: u32` (seqlock: `0` = no frame yet; **odd** = header/slot flip in progress; **even >= 2** = published)
+  - `12..16` `flags: u32` (`0`) · `16..20` `width: u32` (`800`) · `20..24` `height: u32` (`480`) · `24..28` `stride_bytes: u32` (`3200`)
+  - `28..32` `pixel_format: u32` (`1` = `XRGB8888` `0x00RRGGBB` LE, `2` = `RGBA8888` `[R,G,B,A]`)
+  - `32..36` `active_slot: u32` (`0` or `1`) · `36..40` `slot_stride_bytes: u32` (`1,536,000`) · `40..64` `_reserved: [u8; 24]`
+- **Ping-pong slots:** Slot `0` at offset `4096` (`1,536,000 B`), Slot `1` at offset `1,540,096` (`1,536,000 B`). Guests draw into `1 - (active_slot & 1)` and atomically flip `seq` (`odd -> update pixel_format & active_slot -> even`, `Release`) via `DisplayShmGuest` (Rust) or `mzd_display_shm_present()` (`sdk/include/mzd.h`).
+- **DRM Failover Override:** Whenever `state.shm` sets `MZD_FLAG_DRM_FAILOVER`, `mzd-vm` (both `--gui` and headless `screenshot`) overrides Guest pixels with a live simulated Reverse camera test card driven by `steering_deg_x10` and `camera_sig_state`.
 
 ---
 

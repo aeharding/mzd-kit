@@ -9,6 +9,7 @@
 //! - [`dmabuf`]: `/run/mzd/camera.sock` & `/run/mzd/video.sock` — zero-copy `SCM_RIGHTS` DMABUF C-ABI.
 //! - [`tlv`]: Netlink-style 4-byte-aligned binary TLV helpers (`#![forbid(unsafe_code)]`).
 
+pub mod display_shm;
 pub mod dmabuf;
 pub mod hal;
 pub mod input;
@@ -30,9 +31,13 @@ pub const ENV_DRM_DEVICE: &str = "MZD_DRM_DEVICE";
 pub const ENV_GUEST_ID: &str = "MZD_GUEST_ID";
 /// Environment variable specifying the Guest's crash-safe persistent directory.
 pub const ENV_GUEST_DIR: &str = "MZD_GUEST_DIR";
+/// Simulator-only display framebuffer SHM path exported exclusively by `mzd-vm`
+/// (NEVER set on real car hardware).
+pub const ENV_SIM_DISPLAY_SHM: &str = "MZD_SIM_DISPLAY_SHM";
 
 pub const STATE_SHM_FILE: &str = "state.shm";
 pub const CAM_SHM_FILE: &str = "camera.shm";
+pub const DISPLAY_SHM_FILE: &str = "display.shm";
 pub const INPUT_SOCK_FILE: &str = "input.sock";
 pub const HAL_SOCK_FILE: &str = "hal.sock";
 pub const CAMERA_SOCK_FILE: &str = "camera.sock";
@@ -96,6 +101,12 @@ pub fn default_vpu_stream_sock_path() -> PathBuf {
     runtime_dir().join(VPU_STREAM_SOCK_FILE)
 }
 
+pub use display_shm::{
+    DisplayShmGuest, DisplayShmHeader, DisplayShmHost, DISPLAY_PIXFMT_RGBA8888,
+    DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
+    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES,
+    DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH,
+};
 pub use dmabuf::{
     CamShmHeader, CameraSignalState, DmabufEvent, DmabufPresent, DmabufRegV1, DmabufRegV2,
     DmabufRelease, DmabufStop, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC,
