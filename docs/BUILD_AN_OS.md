@@ -59,7 +59,7 @@ cargo run --release --bin mzd-vm -- screenshot --run-dir "$MZD_RUN_DIR" --out fr
 
 ## 4. Packaging Loop (Live-USB & Dual-Boot)
 
-Zero Linux kernel compiles required — pack in under a second:
+Zero Linux kernel compiles required — download the latest prebuilt `mzd-kit-base-*.tar.zst` from [GitHub Releases](https://github.com/aeharding/mzd-kit/releases/latest) (and optional `cprxd-layer-*.tar.zst` from [`aeharding/cprxd` Releases](https://github.com/aeharding/cprxd/releases/latest)) and pack in under a second:
 
 ```bash
 # 1. (First time or when updating base/sidecars) Pin mzd-kit-base & optional layers in mzd-kit.lock

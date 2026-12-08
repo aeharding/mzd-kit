@@ -12,4 +12,4 @@ readme = "README.md"
 
 [dependencies]
 libc.workspace = true
-mzd-protocol = { path = "../mzd-protocol", version = "0.2.0" }
+mzd-protocol = { path = "../mzd-protocol", version = "0.3.0" }
