@@ -324,13 +324,13 @@ ln -s "${TMP_ROOT}/sym-target-mac" "${RUN_MOCK}/last-bt-mac"
 found_sym_reject="$(GL_RUN_DIR="$RUN_MOCK" GL_CARPLAY_STATE_DIR="$CP_MOCK" sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_last_paired_bt_mac '${DATA_MOCK}' '${BLUEZ_MOCK}'")"
 assert_eq "$found_sym_reject" "DE:AD:BE:EF:00:01" "#41: symlinked last-bt-mac rejected fail-closed"
 
-# #41/#42 P0 + Drive #2 dual-boot BT MAC isolation: wlan0 - 1 w/ borrow + IEEE LAA bit (0x02) + bonded dir
-assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '0c:d9:c1:8d:89:38'")" "0E:D9:C1:8D:89:37" "#41/#42/Drive #2: compute_bt_mac_from_wlan_mac subtracts 1 + sets IEEE LAA bit (isolated from Stock Mazda)"
-assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '0c:d9:c1:8d:89:00'")" "0E:D9:C1:8D:88:FF" "#41/#42/Drive #2: compute_bt_mac_from_wlan_mac handles 0x00 octet borrow with IEEE LAA bit"
+# #41/#42 P0 + Drive #2 dual-boot BT MAC isolation: wlan0 - 1 w/ borrow + IEEE LAA bit (0x02) + bonded dir (RFC 7042 doc MACs)
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '00:00:5e:00:53:38'")" "02:00:5E:00:53:37" "#41/#42/Drive #2: compute_bt_mac_from_wlan_mac subtracts 1 + sets IEEE LAA bit (isolated from Stock Mazda)"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; compute_bt_mac_from_wlan_mac '00:00:5e:00:53:00'")" "02:00:5E:00:52:FF" "#41/#42/Drive #2: compute_bt_mac_from_wlan_mac handles 0x00 octet borrow with IEEE LAA bit"
 WLAN_ADDR_MOCK="${TMP_ROOT}/wlan0_address"
-printf '0c:d9:c1:8d:89:38\n' > "$WLAN_ADDR_MOCK"
+printf '00:00:5e:00:53:38\n' > "$WLAN_ADDR_MOCK"
 assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'")" "11:22:33:44:55:66" "#41/#42: find_expected_bt_adapter_mac prefers bonded BlueZ adapter dir"
-assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'")" "0E:D9:C1:8D:89:37" "#41/#42/Drive #2: find_expected_bt_adapter_mac falls back to LAA wlan0 MAC - 1"
+assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'")" "02:00:5E:00:53:37" "#41/#42/Drive #2: find_expected_bt_adapter_mac falls back to LAA wlan0 MAC - 1"
 
 # ---------------------------------------------------------------------------
 # 5. Sector-Aligned Live-USB Discovery & CMUBOOT vs /mnt/usb Deconfliction
@@ -597,12 +597,12 @@ else
     fail "#47/#50: unexpected warm bt-addr output='$warm_out' log='$(cat "$BT_ADDR_LOG")'"
 fi
 
-# Empty BlueZ dir fallback: derives LAA wlan0 MAC - 1 (0E:D9:C1:8D:89:37) and passes to bt-addr
+# Empty BlueZ dir fallback: derives LAA wlan0 MAC - 1 (02:00:5E:00:53:37) and passes to bt-addr
 : > "$BT_ADDR_LOG"
 fb_out="$(MOCK_BT_CHANGED=1 GL_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" GL_BT_TEST_NO_SLEEP=1 \
     sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'" </dev/null)"
-if grep -Fq "greenlight-boot bt-addr --index 0 --timeout-ms 3000 0E:D9:C1:8D:89:37" "$BT_ADDR_LOG" \
-    && printf '%s\n' "$fb_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=0E:D9:C1:8D:89:37 target=0E:D9:C1:8D:89:37"; then
+if grep -Fq "greenlight-boot bt-addr --index 0 --timeout-ms 3000 02:00:5E:00:53:37" "$BT_ADDR_LOG" \
+    && printf '%s\n' "$fb_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=02:00:5E:00:53:37 target=02:00:5E:00:53:37"; then
     pass "#47/#50/Drive #2: empty BlueZ fallback passes dual-boot-isolated LAA wlan0 MAC - 1 to native greenlight-boot bt-addr"
 else
     fail "#47/#50/Drive #2: unexpected LAA wlan0-1 fallback output='$fb_out' log='$(cat "$BT_ADDR_LOG")'"
@@ -1147,9 +1147,9 @@ D3_BLUEZ="${TMP_ROOT}/d3-diag-bluez"
 D3_STAGE="${TMP_ROOT}/d3-diag-stage"
 D3_ADV="${TMP_ROOT}/d3-diag-adv.log"
 D3_LOCK="${TMP_ROOT}/d3-diag.lock"
-mkdir -p "$D3_USB" "$D3_LOGS" "${D3_BLUEZ}/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05"
+mkdir -p "$D3_USB" "$D3_LOGS" "${D3_BLUEZ}/02:00:5E:00:53:37/02:00:5E:00:53:15"
 : > "${D3_USB}/GREENLIGHT_DRIVE_DIAG"
-cat > "${D3_BLUEZ}/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05/info" << 'EOF'
+cat > "${D3_BLUEZ}/02:00:5E:00:53:37/02:00:5E:00:53:15/info" << 'EOF'
 [General]
 Name=Test iPhone
 [LinkKey]
@@ -1169,14 +1169,14 @@ cat > "${TMP_ROOT}/mock-btctl-d3.sh" << 'EOF'
 while IFS= read -r line; do
     case "$line" in
         show)
-            echo "Controller 0E:D9:C1:8D:89:37 (public)"
+            echo "Controller 02:00:5E:00:53:37 (public)"
             echo "	Name: Mazda Greenlight"
             ;;
         devices)
-            echo "Device E4:53:41:B8:C2:05 Test iPhone"
+            echo "Device 02:00:5E:00:53:15 Test iPhone"
             ;;
         "devices Paired")
-            echo "Device E4:53:41:B8:C2:05 Test iPhone"
+            echo "Device 02:00:5E:00:53:15 Test iPhone"
             ;;
         info\ *)
             mac="${line#info }"
@@ -1215,10 +1215,10 @@ fi
 
 D3_BT_OUT="${D3_USB}/greenlight-drive-logs/latest/bt-wifi-alsa.txt"
 if grep -Fq '=== bluetoothctl devices Paired ===' "$D3_BT_OUT" 2>/dev/null \
-    && grep -Fq '=== bluetoothctl info E4:53:41:B8:C2:05 ===' "$D3_BT_OUT" 2>/dev/null \
+    && grep -Fq '=== bluetoothctl info 02:00:5E:00:53:15 ===' "$D3_BT_OUT" 2>/dev/null \
     && grep -Fq 'Paired: yes' "$D3_BT_OUT" 2>/dev/null \
     && grep -Fq '=== /var/lib/bluetooth listing' "$D3_BT_OUT" 2>/dev/null \
-    && grep -Fq 'E4:53:41:B8:C2:05' "$D3_BT_OUT" 2>/dev/null \
+    && grep -Fq '02:00:5E:00:53:15' "$D3_BT_OUT" 2>/dev/null \
     && ! grep -rn 'DEADBEEFCAFEBABE' "${D3_USB}/greenlight-drive-logs" >/dev/null 2>&1; then
     pass "Drive #3: drive-diag.sh logs bluetoothctl devices Paired, info <MAC> & BlueZ dir listing with ZERO LinkKey leak"
 else
@@ -1536,7 +1536,7 @@ fi
 # 18b: select_quiet_wifi_channel() ±20 MHz overlap scoring + tie-break 6 -> 11 -> 1 (center Ch 6 preferred)
 # shellcheck source=../bsp/mazda-gen1/init/lib-runtime.sh
 . "${INIT_DIR}/lib-runtime.sh"
-D7_GARAGE=$(printf 'BSS f4:1e:57:60:d0:b8(on wlan0)\n\tfreq: 2422\n\tsignal: -55.00 dBm\n\tSSID: Home1\nBSS f6:1e:57:60:e0:b8(on wlan0)\n\tfreq: 2422\n\tsignal: -56.00 dBm\n\tSSID: Home2\n' | select_quiet_wifi_channel)
+D7_GARAGE=$(printf 'BSS 02:00:5e:00:53:a1(on wlan0)\n\tfreq: 2422\n\tsignal: -55.00 dBm\n\tSSID: Home1\nBSS 02:00:5e:00:53:a2(on wlan0)\n\tfreq: 2422\n\tsignal: -56.00 dBm\n\tSSID: Home2\n' | select_quiet_wifi_channel)
 assert_eq "$D7_GARAGE" "selected=11 ch1=2/-55 ch6=2/-55 ch11=0/none" \
     "Drive #7: Ch 3 (2422 MHz @ -55 dBm) overlaps Ch 1 & Ch 6 (±20 MHz) and selects clean Ch 11"
 
@@ -1636,8 +1636,8 @@ EOF
 W2_LEASES="${TMP_ROOT}/w2-dhcp-leases.txt"
 cat > "$W2_LEASES" << 'EOF'
 # comment line
-6A:0D:1B:DE:67:F8 192.168.100.103
-6a:0d:1b:de:67:f8 192.168.100.104
+02:00:5E:00:53:F8 192.168.100.103
+02:00:5e:00:53:f8 192.168.100.104
 02:aa:bb:cc:dd:01 192.168.100.103
 02:aa:bb:cc:dd:02 192.168.100.105
 01:00:5e:00:00:fb 192.168.100.106
@@ -1649,7 +1649,7 @@ EOF
 W2_OUT_CONF="${TMP_ROOT}/w2-runtime-udhcpd.conf"
 generate_udhcpd_conf "$W2_OUT_CONF" "$W2_LEASES" "$W2_BASE_CONF" 8
 W2_STATIC_LINES=$(grep -E '^static_lease ' "$W2_OUT_CONF" || true)
-W2_EXPECTED_STATIC=$(printf 'static_lease 6a:0d:1b:de:67:f8 192.168.100.103\nstatic_lease 02:aa:bb:cc:dd:02 192.168.100.105')
+W2_EXPECTED_STATIC=$(printf 'static_lease 02:00:5e:00:53:f8 192.168.100.103\nstatic_lease 02:aa:bb:cc:dd:02 192.168.100.105')
 assert_eq "$W2_STATIC_LINES" "$W2_EXPECTED_STATIC" \
     "Wave2 Fast-Boot: generate_udhcpd_conf normalizes MACs, deduplicates MAC+IP, and drops multicast/zero/out-of-pool entries"
 if grep -Fq 'auto_time 15' "$W2_OUT_CONF" && grep -Fq 'pidfile /run/greenlight/udhcpd.pid' "$W2_OUT_CONF"; then
@@ -1762,7 +1762,7 @@ if [ "$3" = "info" ]; then
     echo "	channel 11 (2462 MHz), width: 20 MHz, center1: 2462 MHz"
     echo "	txpower 20.00 dBm"
 elif [ "$3" = "station" ]; then
-    echo "Station 96:47:2c:7f:06:71 (on wlan0)"
+    echo "Station 02:00:5e:00:53:71 (on wlan0)"
     echo "	inactive time:	30 ms"
     echo "	rx packets:	21815"
     echo "	tx packets:	8712"
@@ -2364,10 +2364,13 @@ if grep -Fq 'chmod 750 /run/mzd' "${INIT_DIR}/init" \
     && grep -Fq '/var/lib/mzd/guest' "${INIT_DIR}/init" \
     && grep -Fq 'boot_stage "mzdd_spawned"' "${INIT_DIR}/init" \
     && grep -Fq -- '--video-sock /run/mzd/video.sock --stream-sock /run/mzd/vpu-stream.sock' "${INIT_DIR}/init" \
+    && grep -Fq 'export GL_VPU_STREAM_SOCK="$MZD_VPU_STREAM_SOCK"' "${INIT_DIR}/init" \
+    && grep -Fq 'export GL_VPU_VIDEO_SOCK="$MZD_VPU_VIDEO_SOCK"' "${INIT_DIR}/init" \
+    && grep -Fq 'GL_CAM_MODE_FILE="$cam_mode_out"' "${INIT_DIR}/init" \
     && grep -Fq -- '--camera-sock /run/mzd/camera.sock /dev/video6' "${INIT_DIR}/init"; then
-    pass "Wave B: /init creates /run/mzd (0750), /var/lib/mzd/guest (0700), early mzdd launch & /run/mzd/* daemon sockets"
+    pass "Wave B: /init creates /run/mzd (0750), /var/lib/mzd/guest (0700), early mzdd launch, GL_VPU_* & GL_CAM_MODE_FILE wiring"
 else
-    fail "Wave B: /init missing /run/mzd 0750, /var/lib/mzd/guest, early mzdd launch, or /run/mzd/* daemon socket args"
+    fail "Wave B: /init missing /run/mzd 0750, /var/lib/mzd/guest, early mzdd launch, GL_VPU_* exports, or GL_CAM_MODE_FILE wiring"
 fi
 
 # 20b: mzd_runtime_mode detects mzdd vs greenlight (rejects symlink /bin/mzdd)

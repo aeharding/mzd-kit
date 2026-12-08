@@ -28,13 +28,13 @@ cargo build --release --target armv7-unknown-linux-musleabihf --bin mzd-boot
 
 ## Clean Vehicle API (`/run/mzd/*`)
 
-Apps talk to the car through versioned local sockets — never raw SPI, GPIO, or V4L2 registers:
+Apps talk to the car through versioned zero-JSON binary local sockets — never raw SPI, GPIO, or V4L2 registers:
 
 | Interface | Transport | Purpose |
 | --- | --- | --- |
-| `/run/mzd/hal.sock` | `AF_UNIX` NDJSON (`mzd.hal.v1`) | Vehicle control RPC: volume/TAU, illumination/backlight, settings, power quiesce, boot settle |
-| `/run/mzd/state.shm` | `mmap` seqlock (`MZD1`) | Zero-allocation live vehicle state snapshot (Reverse gear, speed, lighting, audio, health) |
-| `/run/mzd/input.sock` | `AF_UNIX` `SOCK_SEQPACKET` | Low-latency Commander knob, rotary detents, steering buttons, and touch input stream |
+| `/run/mzd/hal.sock` | `AF_UNIX` `SOCK_SEQPACKET` (`0x4D01` binary C-ABI + TLV) | Vehicle control RPC: volume/TAU, illumination/backlight, settings, power quiesce, boot settle |
+| `/run/mzd/state.shm` | `mmap` 64 B seqlock (`MZDS`) | Zero-allocation `<50 ns` vehicle state snapshot (Reverse gear, speed, lighting, audio, health) |
+| `/run/mzd/input.sock` | `AF_UNIX` `SOCK_SEQPACKET` (16 B binary) | Low-latency Commander knob, rotary detents, steering buttons, and touch input stream |
 | `/run/mzd/video.sock` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Zero-copy CODA960 decoded H.264 DMABUF frames (`mzd-vpu`) |
 | `/run/mzd/vpu-stream.sock` | `AF_UNIX` `SOCK_STREAM` | Raw H.264 Annex-B input to `mzd-vpu` |
 | `/run/mzd/camera.sock` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | Live 60p ADV7182/IPU2 backup camera DMABUF frames (`mzd-cam`) |

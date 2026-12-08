@@ -424,7 +424,7 @@ static void assert_vdic_high_motion(void) {
 /* Runtime fail-safe fallback: switch the media-controller graph back to the proven Drive #6..#9a
  * weave_30i pipeline via fixed-argv execv("/bin/sh", ...) (zero user input, zero system()).
  * Caller MUST close /dev/video6 BEFORE calling so media-ctl never hits -EBUSY. */
-static void trigger_vdic_weave_fallback(const char *reason) {
+static void trigger_vdic_weave_fallback(const char *reason, const char *cam_sock_path) {
     cam_log("V4L2_CAM_VDIC_FALLBACK: reason=%s -> switching media graph to weave_30i\n",
             (reason != NULL) ? reason : "unknown");
     const char *no_auto = getenv("MZD_CAM_NO_AUTO_FALLBACK");
@@ -434,13 +434,18 @@ static void trigger_vdic_weave_fallback(const char *reason) {
     if (no_auto != NULL && strcmp(no_auto, "1") == 0) {
         return;
     }
+    int is_mzd_mode = (cam_sock_path != NULL && strncmp(cam_sock_path, "/run/mzd/", 9u) == 0);
+    char cmd_mzd_run[] =
+        ". /etc/mzd/init/lib-runtime.sh && configure_camera_media_pipeline weave /usr/bin/media-ctl /run/mzd/camera-pipeline-mode";
+    char cmd_gl_mzd_run[] =
+        ". /etc/greenlight/init/lib-runtime.sh && configure_camera_media_pipeline weave /usr/bin/media-ctl /run/mzd/camera-pipeline-mode";
     char cmd_mzd[] = ". /etc/mzd/init/lib-runtime.sh && configure_camera_media_pipeline weave";
     char cmd_gl[] = ". /etc/greenlight/init/lib-runtime.sh && configure_camera_media_pipeline weave";
     char *fallback_cmd = NULL;
     if (access("/etc/mzd/init/lib-runtime.sh", R_OK) == 0) {
-        fallback_cmd = cmd_mzd;
+        fallback_cmd = is_mzd_mode ? cmd_mzd_run : cmd_mzd;
     } else if (access("/etc/greenlight/init/lib-runtime.sh", R_OK) == 0) {
-        fallback_cmd = cmd_gl;
+        fallback_cmd = is_mzd_mode ? cmd_gl_mzd_run : cmd_gl;
     } else {
         return;
     }
@@ -763,7 +768,7 @@ int main(int argc, char **argv) {
         &prpvf_sink_field, prpvf_sink_dev, sizeof(prpvf_sink_dev)) == 0);
     if (force_no_vdic && prpvf_sink_ok && prpvf_sink_field == V4L2_FIELD_NONE) {
         /* Explicit bench A/B override before opening /dev/video6: re-wire graph to weave_30i. */
-        trigger_vdic_weave_fallback("env_no_vdic");
+        trigger_vdic_weave_fallback("env_no_vdic", cam_sock_path);
         prpvf_sink_ok = (get_prpvf_sink_pad_field(
             &prpvf_sink_field, prpvf_sink_dev, sizeof(prpvf_sink_dev)) == 0);
     }
@@ -926,7 +931,7 @@ int main(int argc, char **argv) {
                     close(fd);
                     munmap(shm, CAM_SHM_TOTAL_BYTES);
                     if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
-                        trigger_vdic_weave_fallback("g_fmt_failed");
+                        trigger_vdic_weave_fallback("g_fmt_failed", cam_sock_path);
                     }
                     return 1;
                 }
@@ -961,7 +966,7 @@ int main(int argc, char **argv) {
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
-            trigger_vdic_weave_fallback("invalid_geometry");
+            trigger_vdic_weave_fallback("invalid_geometry", cam_sock_path);
         }
         return 1;
     }
@@ -971,7 +976,7 @@ int main(int argc, char **argv) {
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
-            trigger_vdic_weave_fallback("unsupported_pixfmt");
+            trigger_vdic_weave_fallback("unsupported_pixfmt", cam_sock_path);
         }
         return 1;
     }
@@ -1074,7 +1079,7 @@ int main(int argc, char **argv) {
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, 0u)) {
-            trigger_vdic_weave_fallback("reqbufs_failed");
+            trigger_vdic_weave_fallback("reqbufs_failed", cam_sock_path);
         }
         return 1;
     }
@@ -1596,7 +1601,7 @@ cleanup:
     }
     munmap(shm, CAM_SHM_TOTAL_BYTES);
     if (vdic_fallback_reason != NULL && !g_stop) {
-        trigger_vdic_weave_fallback(vdic_fallback_reason);
+        trigger_vdic_weave_fallback(vdic_fallback_reason, cam_sock_path);
         return 1;
     }
     return g_stop ? 0 : 1;

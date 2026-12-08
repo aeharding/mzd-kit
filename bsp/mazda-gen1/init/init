@@ -143,13 +143,13 @@ launch_alsa_and_camera() {
             i2cdump -y -f 1 0x20 b 2>&1 || true
         } >> /tmp/v4l2_cam.log 2>&1
         if [ "$MZD_MODE" = "mzdd" ]; then
-            "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 131072 -- \
+            GL_CAM_MODE_FILE="$cam_mode_out" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 131072 -- \
                 "$cam_bin" --camera-sock /run/mzd/camera.sock /dev/video6 &
         elif [ "$cam_bin" = "/usr/bin/mzd-cam" ]; then
-            "$INIT_DIR/supervise.sh" greenlight-v4l2-cam /tmp/v4l2_cam.log 131072 -- \
+            GL_CAM_MODE_FILE="$cam_mode_out" "$INIT_DIR/supervise.sh" greenlight-v4l2-cam /tmp/v4l2_cam.log 131072 -- \
                 "$cam_bin" --camera-sock /run/greenlight/camera.sock /dev/video6 &
         else
-            "$INIT_DIR/supervise.sh" greenlight-v4l2-cam /tmp/v4l2_cam.log 131072 -- \
+            GL_CAM_MODE_FILE="$cam_mode_out" "$INIT_DIR/supervise.sh" greenlight-v4l2-cam /tmp/v4l2_cam.log 131072 -- \
                 "$cam_bin" /dev/video6 &
         fi
         usleep 1000000
@@ -247,6 +247,8 @@ launch_carplay_rx() {
             export MZD_VPU_STREAM_SOCK=/run/greenlight/vpu-stream.sock
             export MZD_VPU_VIDEO_SOCK=/run/greenlight/video.sock
         fi
+        export GL_VPU_STREAM_SOCK="$MZD_VPU_STREAM_SOCK"
+        export GL_VPU_VIDEO_SOCK="$MZD_VPU_VIDEO_SOCK"
         export GL_OEM_ICON_DIR=/usr/share/greenlight/assets
         export GL_OEM_RETURN_TAKE_SCREEN=0
         export GL_CONTINUITY_SOCK=/run/greenlight/carplay-continuity.sock

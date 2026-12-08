@@ -2640,12 +2640,30 @@ if [ -n "$BASE_BUNDLE_OUT" ]; then
   if [ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ]; then
     BUNDLE_ZIMG="$GREENLIGHT_OUT_DIR/zImage-7.3.7-greenlight-${IMAGE_TAG}-fastboot-${GREENLIGHT_KERNEL_COMP}"
     BUNDLE_DTB="$GREENLIGHT_OUT_DIR/imx6q-mazda-cmu-fastboot.dtb"
-    BUNDLE_INITRD="$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}-fastboot.cpio.zst"
+    if [ -f "$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}-fastboot.cpio.zst" ]; then
+      BUNDLE_INITRD="$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}-fastboot.cpio.zst"
+    else
+      BUNDLE_INITRD="$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}-fastboot.cpio"
+    fi
     BUNDLE_PROF="fastboot-emmc-boot1"
   else
     BUNDLE_ZIMG="$GREENLIGHT_OUT_DIR/zImage-7.3.7-greenlight-${IMAGE_TAG}"
     BUNDLE_DTB="$GREENLIGHT_OUT_DIR/imx6q-mazda-cmu.dtb"
-    BUNDLE_INITRD="$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}.cpio.gz"
+    case "${GREENLIGHT_INITRAMFS_COMPRESS}" in
+      xz) BUNDLE_INITRD="$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}.cpio.xz" ;;
+      *)  BUNDLE_INITRD="$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}.cpio.gz" ;;
+    esac
+    if [ ! -f "$BUNDLE_INITRD" ]; then
+      for cand in \
+        "$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}.cpio.gz" \
+        "$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}.cpio.xz" \
+        "$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}.cpio"; do
+        if [ -f "$cand" ]; then
+          BUNDLE_INITRD="$cand"
+          break
+        fi
+      done
+    fi
     BUNDLE_PROF="sd-only"
   fi
   BUNDLE_KEXEC=""
