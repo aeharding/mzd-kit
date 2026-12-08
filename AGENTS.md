@@ -38,8 +38,8 @@ All contributors and automated tools working in `mzd-kit` **must** obey every ru
    - Never commit private RFC1918 LAN/VPN IP addresses, local lab hostnames, personal home directory paths, hardware MACs/UDIDs/PSKs, or internal session/agent identifiers.
 4. **Pure Safe Rust Where Feasible:**
    - `boot/crates/mzd-boot-layout` and `boot/crates/mzd-boot-cli` must remain `#![forbid(unsafe_code)]` with zero external crate dependencies.
-5. **Greenfield Dependencies & Protocols Only (Zero Legacy Cruft):**
-   - `mzd-kit` is a greenfield project — choose modern, minimal, actively maintained dependencies and protocols, and reject legacy compatibility baggage unless physically mandated by the Mazda Connect Gen-1 hardware/factory bootloader.
+5. **Greenfield Dependencies & Protocols Only — Delete Legacy With Prejudice:**
+   - `mzd-kit` is a greenfield project — choose modern, minimal, actively maintained dependencies and protocols, and **delete legacy compatibility baggage with prejudice** unless physically mandated by the Mazda Connect Gen-1 hardware/factory bootloader (e.g. Stock BusyBox `1.20` bootstrap hook, GC2000 GLSL ES 1.00, VIP SPI, existing `mmcblk0boot1` vault format).
    - Desktop host tooling (e.g., `mzd-vm`) targets modern native platforms only: **Linux Wayland-only (zero X11 / XWayland deps or backends)**, native macOS (Cocoa), and native Windows (Win32).
    - Layer-1 ARMv7 binaries (`mzd-protocol`, `mzdd-core`, `mzd-hal-mazda-gen1`, `mzdd`, `mzdd-sim`, `mzdctl`) remain strictly `libc`-only with zero `serde`/`serde_json` or framework bloat.
 
