@@ -18,32 +18,50 @@ Single entry point for humans and AI coding agents building a personalized, grou
 | --- | --- | --- |
 | **Display & 60 fps GPU** | Render directly via DRM/GBM/GLES2 on `$MZD_DRM_DEVICE` (`800×480 @ 60 Hz`) in Rust, C, C++, or any language | Never hardcode `/dev/dri/card0`. Send `CmdGuestReady(caps)` (`0x0161`) after Frame 0 so `mzdd` writes `/run/mzd/healthy`. |
 | **Input & State (`< 50 ns`)** | `mmap(RO)` `/run/mzd/state.shm` (`MZDS` seqlock) + connect to `/run/mzd/input.sock` (16 B binary) | Skip events carrying `MZD_INPUT_FLAG_L1_CONSUMED` (`1 << 5`) so you never double-step hardware volume. |
-| **Backup Camera (FMVSS 111)** | **Default (`CAP_REVERSE_RENDER = 0`):** Zero camera code needed — on Gear-R, `mzdd` sends `EvtYieldDrmMaster` (`0x0012`); drop DRM master and reply `CmdDrmYielded` (`0x0117`) within `150 ms` so `mzdd` renders `/run/mzd/camera.shm` directly. | **Opt-in (`CAP_REVERSE_RENDER = 1`):** Render `/run/mzd/camera.sock` `RG16` DMABUFs directly and ack `CmdReversePresented` (`0x0118`) within `250 ms` (`500 ms` post-claim grace) or `mzdd` reclaims DRM master. |
-| **FM/AM Radio & Bose Audio** | `CmdTuneRadio` (`0x0120`), `CmdSeekRadio` (`0x0121`), `EvtTuner` (`0x000B`), `CmdSetVolume` (`0x0100`), `CmdSetMute` (`0x0102`), `CmdSetEq` (`0x0105`) | Music-only Mute never breaks an active Nav/Call volume latch. Show a Volume HUD **only** when `EvtVolumeUi` (`0x0011`) sets `show_overlay == 1`. Check `EvtHello.verified_eq_mask`. |
-| **Vehicle & Maintenance Settings + Local State** | Typed `u16` `MZD_VEH_SETTING_*` (`0x000F` / `0x0140`), plus plain atomic files (`tmp -> fsync -> rename`) in `$MZD_GUEST_DIR` (`/var/lib/mzd/guest/<id>/`) for prefs, odometer logs, or maintenance intervals | Render only BCM settings advertised in `EvtHello.verified_bcm_mask` (`Verified`). On `EvtShutdownRequested` (`0x0008`), flush `$MZD_GUEST_DIR` and send `CmdPowerdownReady` (`0x0162`) within **`250 ms`** (`410 ms` ACC-OFF power cut). |
-| **Optional Wireless CarPlay (`cprxd`)** | Declare `[[layers]]` (`id = "cprxd"`) in `mzd-guest.toml`, pin in `mzd-kit.lock`, connect to `/run/cprxd/{control,hid}.sock`, and display zero-copy `NV12` DMABUFs from `/run/mzd/video.sock` | `cprxd` stays quarantined outside `/run/mzd/`. Use `CmdSetRadioCoex` (`0x0157`) so `mzdd` stays sole writer of `wl12xx/bt_coex_state`. |
+| **Backup Camera (FMVSS 111)** | **Default (`CAP_REVERSE_RENDER = 0`):** Zero camera code needed — on Gear-R, `mzdd` sends `EvtYieldDrmMaster` (`0x0012`); drop DRM master and reply `CmdDrmYielded` (`0x0117`) within `150 ms` so `mzdd` renders `/run/mzd/camera.shm` directly. | **Opt-in (`CAP_REVERSE_RENDER = 1`):** Render `/run/mzd/camera.sock` `RG16` DMABUFs via [`mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md) ([`PROTOCOL_V1 §7`](PROTOCOL_V1.md#7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock)) and ack `CmdReversePresented` (`0x0118`) within `250 ms` (`500 ms` post-claim grace) or `mzdd` reclaims DRM master. |
+| **FM/AM Radio & Bose Audio** | [`PROTOCOL_V1 §6.5`](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) (kHz units, NA/EU/JP bounds, seek, Guest presets) & [`§6.6`](PROTOCOL_V1.md#66-audio-bose-eq-evtvolumeui-and-night-trim-ranges) (volume `0..=63`/`0..=100`, EQ bounds, `CmdSetNightTrim` `-5..=+5`) | Music-only Mute never breaks an active Nav/Call latch. Show a Volume HUD **only** when `EvtVolumeUi` (`0x0011`) sets `show_overlay == 1`. Check `EvtHello.verified_eq_mask`. |
+| **Vehicle Settings & Maintenance** | [`PROTOCOL_V1 §6.7`](PROTOCOL_V1.md#67-vehicle-settings-schema-and-maintenance-reminders) (`VehicleSettingKey` `0..=10` schema + `EvtHello.verified_bcm_mask`), plus plain atomic files (`tmp -> fsync -> rename`) in `$MZD_GUEST_DIR` (`/var/lib/mzd/guest/<id>/`) for prefs & maintenance reminders | Render only BCM settings advertised in `EvtHello.verified_bcm_mask` (`Verified`). On `EvtShutdownRequested` (`0x0008`), flush `$MZD_GUEST_DIR` and send `CmdPowerdownReady` (`0x0162`) within **`250 ms`** (`410 ms` ACC-OFF power cut). |
+| **Optional Wireless CarPlay (`cprxd`)** | [`PROTOCOL_V1 §8.1`](PROTOCOL_V1.md#81-wireless-carplay-sidecar-wire-recipe): declare `[[layers]]` (`id = "cprxd"`) in `mzd-guest.toml`, connect `/run/cprxd/{control,hid}.sock`, and bind zero-copy `/run/mzd/video.sock` textures with [`mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md) | `cprxd` stays quarantined outside `/run/mzd/`. Forward `radio_priority` via `CmdSetRadioCoex` (`0x0157`) so `mzdd` stays sole writer of `wl12xx/bt_coex_state`. |
 
 ---
 
-## 3. Laptop Build, Verification & Packaging Loop
+## 3. Cross-Compiling for ARMv7 & Running Locally in `mzd-vm`
 
-Zero Linux kernel compiles required — iterate on macOS or Linux in seconds:
+Target hardware is **32-bit ARMv7-A hard-float** (`i.MX6Q` Cortex-A9 / VFPv3-D16 / NEON) running glibc `<= 2.34`:
 
 ```bash
-# 1. Boot a local virtual Mazda CMU (mzd-vm) and run live ABI & safety interlock checks (mzd-check)
+# 1. Cross-compile your Guest for ARMv7 hard-float (Linux cross-toolchain or Docker armhf image)
+cargo build --release --target armv7-unknown-linux-gnueabihf
+
+# 2. Enforce dynamic ELF ABI (ARMv7-A hard-float, max GLIBC <= 2.34, zero libatomic, zero banned paths)
+cargo run --release --bin mzd-check -- elf \
+  target/armv7-unknown-linux-gnueabihf/release/<your-guest> --max-glibc 2.34
+cargo run --release --bin mzd-check -- package mzd-guest.toml --max-glibc 2.34
+
+# 3. Run & test locally on macOS or Linux inside mzd-vm (boots mzdd-sim + sets $MZD_RUN_DIR)
 cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
   'cargo run --release --quiet --bin mzd-check -- live --test-sim-interlocks'
+# Or launch your native host build inside mzd-vm and drive Reverse/knob/audio/night via `mzdctl inject`:
+cargo run --release --bin mzd-vm -- run -- cargo run --bin <your-guest>
+```
 
-# 2. (First time or when updating base/sidecars) Pin your mzd-kit-base & optional layers in mzd-kit.lock
+---
+
+## 4. Packaging Loop (Live-USB & Dual-Boot)
+
+Zero Linux kernel compiles required — pack in under a second:
+
+```bash
+# 1. (First time or when updating base/sidecars) Pin mzd-kit-base & optional layers in mzd-kit.lock
 cargo run --release --bin mzd-pack -- lock \
   --base mzd-kit-base.tar.zst --kit-version 0.2.0 --out mzd-kit.lock
 
-# 3. Pack your ARMv7 Guest binary onto a FAT32 Live-USB folder (< 1 s) — or --format split-toob|both for mzd-boot
+# 2. Pack your ARMv7 Guest binary onto a FAT32 Live-USB folder (< 1 s) — or --format split-toob|both for mzd-boot
 cargo run --release --bin mzd-pack -- pack \
   --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst \
   --format live-usb --out dist/live-usb
 
-# 4. Verify the packed output before copying to your FAT32 thumb drive
+# 3. Verify the packed output before copying to your FAT32 thumb drive
 cargo run --release --bin mzd-pack -- verify --dir dist/live-usb
 ```
 
@@ -52,7 +70,7 @@ cargo run --release --bin mzd-pack -- verify --dir dist/live-usb
 
 ---
 
-## 4. Non-Negotiable Safety Guardrails
+## 5. Non-Negotiable Safety Guardrails
 
 - **Never touch internal flash directly:** SPI-NOR (`mtd*`, `ecspi1`), OCOTP eFuses, and Stock `mmcblk0p2` are permanently off-limits (see [`AGENTS.md`](../AGENTS.md) and [`boot/docs/safety-invariants.md`](../boot/docs/safety-invariants.md)).
 - **Always pass the safety gate** before shipping or merging changes: `./scripts/check-safety-invariants.sh --strict`.

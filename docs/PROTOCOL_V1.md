@@ -221,6 +221,59 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 
 `0x0001` `DETAIL_TEXT` · `0x0002` `BOARD_ID` · `0x0003` `GUEST_STORAGE_PATH` · `0x0004` `AUDIO_EQ_DESC` (`8 B`) · `0x0005` `VEH_SETTING_DESC` (`8 B` hdr + opt key) · `0x0006` `LAST_WAKE` · `0x0007` `STATION_NAME` · `0x0008` `RADIO_TEXT` · `0x0009` `PTY_TEXT` · `0x000A` `BT_ADAPTER_NAME` · `0x000B` `BT_DEVICE` (`4 B + addr + name`) · `0x000C` `BT_FAULT` · `0x000D` `BT_ADDRESS` · `0x000E` `BT_NAME` · `0x000F` `SETTING_KEY` · `0x0010` `HUD_MANEUVER` · `0x0011` `HUD_ROAD` · `0x0012` `EQ_ENTRY` (`4 B`) · `0x0013` `FLIGHT_LOG`.
 
+### 6.5 FM/AM Radio Units, Band Bounds, and Commands
+
+- **Wire unit:** `freq_khz: u32` in kilohertz (e.g., `89_900` = `89.9 MHz` FM; `1_000` = `1000 kHz` AM). `band: u8` is `0`=`RadioBand::Fm` or `1`=`RadioBand::Am`.
+
+| `EvtHello.region` (`VehicleRegion`) | FM Range & Step (`kHz`) | AM Range & Step (`kHz`) | Enforcement Status |
+|---|---|---|---|
+| `1` `NorthAmerica` *(default)* | `87_700..=107_900`, step `200` *(default `89_900`)* | `530..=1_710`, step `10` | **Silicon-verified & enforced** by `mzdd-core` (`is_valid_frequency`) |
+| `2` `Europe` | `87_500..=108_000`, step `100` *(or `50`)* | `531..=1_602`, step `9` | Regional reference grid *(read `EvtHello.region`; handle `InvalidValue`)* |
+| `3` `Japan` | `76_000..=95_000`, step `100` | `522..=1_629`, step `9` | Regional reference grid *(read `EvtHello.region`; handle `InvalidValue`)* |
+| `0` `Unknown` | Falls back to NA grid | Falls back to NA grid | Current `mzdd-core` validates `(freq_khz - min) % step == 0` against NA bounds |
+
+- **Direct tune (`CmdTuneRadio` `0x0120`):** Rejects out-of-range or off-grid frequencies with `AckStatus::InvalidValue`. On success, clears stale RDS strings (`station`, `radio_text`, `pty`), emits VIP `0x01A1` (`sub_band`: `0x01` FM / `0x00` AM, step index `(freq_khz - min) / step`), and broadcasts `EvtTuner` (`0x000B`).
+- **Seek (`CmdSeekRadio` `0x0121`):** `up: true` (`0x01`) / `false` (`0x02`) steps/wraps within band bounds, transmits VIP `0x0192`, and broadcasts `EvtTuner`.
+- **Presets:** Guest-owned (no hardware TAU preset opcode). Persist `{band, freq_khz, label}` in `$MZD_GUEST_DIR` and recall via `CmdTuneRadio`.
+
+### 6.6 Audio, Bose EQ, EvtVolumeUi, and Night Trim Ranges
+
+- **Volume ceilings & per-stream bounds:** Read `EvtHello.max_volume` / `state.shm.max_volume` (`0..=63` on Bose/TAU `MZD_FLAG_BOSE_AMP`; `0..=100` on standard amp). Defaults: `Media` = `24` (`0..=max_volume`), `Nav`/`Chime` = `28` (`4..=max_volume`, `PROMPT_MIN_VOLUME = 4`), `Call`/`Voice` = `30` (`4..=max_volume`).
+- **Focus priority & latch:** `Call > Voice > Nav|Chime > Media`. Active `Call`/`Voice` automatically enables `MSG_MIC_PWR_EN`. After a prompt/call ends, `latched_stream` holds for `2,500 ms` (`STICKY_LATCH_MS`) or while `CmdSetVolumeHudHold { active: true }` (`0x0104`) is held. `CmdSetMute` (`0x0102`) mutes `Media` only and never clears an active prompt latch.
+
+| `AudioEqParam` (`u8`) | Range (`i8`) | Default | Hardware Scope | VIP PID (`0x0189`) |
+|---|---|---|---|---|
+| `0` `Bass` | `-6..=+6` | `0` | Bose & Standard (`Verified`) | `0x2C` (`0..=12`) |
+| `1` `Treble` | `-6..=+6` | `0` | Bose & Standard (`Verified`) | `0x2E` (`0..=12`) |
+| `2` `Fade` | `-8..=+8` | `0` | Bose & Standard (`Verified`) | `0x30` (`0..=16`) |
+| `3` `Balance` | `-8..=+8` | `0` | Bose & Standard (`Verified`) | `0x32` (`0..=16`) |
+| `4` `SpeedVolume` (ALC) | `0..=7` | `0` | Bose & Standard (`Verified`) | `0x34` (`0..=7`) |
+| `5` `Centerpoint` | `0..=1` *(bool)* | `0` | **Bose only** (`Unsupported` if `!bose_amp`) | `0x83` (`0\|1`) |
+| `6` `Audiopilot` | `0..=1` *(bool)* | `0` | **Bose only** (`Unsupported` if `!bose_amp`) | `0x84` (`0\|1`) |
+
+- **EQ guards:** `CmdSetEq` (`0x0105`) returns `AckStatus::InhibitedByReverse` in Reverse, `Unsupported` for Bose-only params on non-Bose trims, and `InvalidValue` out of range. Inspect `EvtHello.verified_eq_mask` (`1 << param`) and `EvtHello.audio_eq`.
+- **`EvtVolumeUi` (`0x0011`) semantics:** Layer 1 handles `RotaryId::Volume`, `CarKey::SwcVolUp`, `SwcVolDown`, and `SwcMute` directly (setting `MZD_INPUT_FLAG_L1_CONSUMED`) and emits `EvtVolumeUi`. Display a volume indicator **only** when `show_overlay == 1` (`event_origin`: `0`=`UserKnob`, `1`=`UserSwc`, `2`=`UserMute`, `3`=`HardwareSync`). Initial `500 ms` TAU `0x019b` boot bursts, stream-switch echoes, and unchanged echoes emit `show_overlay == 0`. `SwcMute` sets `display_stream = Media` while keeping `latched_stream` intact.
+- **Night brightness trim (`CmdSetNightTrim` `0x0116`):** Signed `step: i8` in **`-5..=+5`** (default `0`, `InvalidValue` outside range; persisted in Layer-1 `hw-prefs.cfg`). Maps directly onto the Stock `74.00.324A` 11-step Night PWM table `[10, 20, 30, 50, 90, 150, 250, 390, 620, 940, 1500]` (step `-5` = PWM `10`, never `0`; Reverse enforces Night floor `>= 233`) without modifying Day brightness (`CmdSetBrightness` `0x0110` / `CmdSetBrightnessStep` `0x0111`, Day table `[100, 230, 500, 1140, 2430, 5000, 5890, 6670, 7440, 8450, 9800]`, Reverse Day floor `>= 1500`).
+
+### 6.7 Vehicle Settings Schema and Maintenance Reminders
+
+| `key_id` (`u16`) | Enum / Canonical Key | `value_kind` | Wire Type & Meaning |
+|---:|---|---|---|
+| `0` | `Custom` (`""`) | `0` or `1` | Custom string key carried in `MZD_TLV_SETTING_KEY` (`0x000F`); `mask_bit() == 0` |
+| `1` | `WalkAwayLock` (`walk_away_lock`) | `0` (`Bool`) | `0`=off, `1`=on — Auto-lock doors when walking away with key fob |
+| `2` | `ThreeBlinkTurnSignal` (`three_blink_turn_signal`) | `0` (`Bool`) | `0`=off, `1`=on — 3-flash one-touch lane-change turn signal |
+| `3` | `AutoHeadlightSensitivity` (`auto_headlight_sensitivity`) | `1` (`Int`) | Trim-defined integer sensitivity step for auto headlamps |
+| `4` | `HudHeight` (`hud_height`) | `1` (`Int`) | Active Driving Display (ADD) vertical projection height step |
+| `5` | `InteriorLightTimeoutSec` (`interior_light_timeout_sec`) | `1` (`Int`) | Interior cabin light fade-out timeout in seconds |
+| `6` | `AutoRelockTimeSec` (`auto_relock_time_sec`, alias `auto_relock_s`) | `1` (`Int`) | Auto-relock delay in seconds if no door is opened after unlock |
+| `7` | `RainSensingWipers` (`rain_sensing_wipers`) | `0` (`Bool`) | `0`=off, `1`=on — Automatic rain-sensing front wipers |
+| `8` | `DoorLockMode` (`door_lock_mode`) | `1` (`Int`) | Trim-defined integer auto door-lock mode enum |
+| `9` | `HudBrightness` (`hud_brightness`) | `1` (`Int`) | Active Driving Display brightness offset step |
+| `10` | `HudTilt` (`hud_tilt`) | `1` (`Int`) | Active Driving Display horizon tilt adjustment step |
+
+- **Trim gating (`EvtHello.verified_bcm_mask`):** Bit `(1u32 << (key_id as u16))` is set **only** when a trim profile registers that setting with `CapabilitySupport::Verified`. `mzdd-core` starts fail-closed (`verified_bcm_mask = 0`, `bcm_live_tx = false`); `CmdSetVehicleSetting` (`0x0140`) rejects with `InhibitedByReverse` in Reverse, `Unsupported` when unregistered, `DisabledByPolicy` when `live_tx == false`, and `InvalidValue` on `Bool`/`Int` kind mismatch. Render only settings present in `EvtHello.verified_bcm_mask` / `EvtHello.vehicle_settings`.
+- **Maintenance Reminders:** `mzd-kit` exposes no Mazda CAN maintenance-reset opcode; `state.shm` / `EvtVehicle` expose live `speed_kph_x10` (and odometer only if supplied by a future additive `mzdd` field). Persist oil, tire-rotation, and service intervals (date or locally tracked mileage) as plain atomic files in `$MZD_GUEST_DIR` (`/var/lib/mzd/guest/<id>/`).
+
 ---
 
 ## 7. Zero-Copy Media Endpoints (`camera.sock`, `camera.shm`, `video.sock`, `vpu-stream.sock`)
@@ -255,9 +308,33 @@ Created and owned by `mzd-cam` (`1,388,544 B`: 64-byte `struct mzd_cam_shm_hdr` 
 
 [`aeharding/cprxd`](https://github.com/aeharding/cprxd) is a standalone, head-unit-agnostic GPL-3.0 Wireless CarPlay receiver packaged as an optional pinned `mzd-pack` layer (`[[layers]]` / `/etc/mzd/services.d/`). It stays strictly outside `/run/mzd/` and binds its own namespace (`CPRX_RUN_DIR=/run/cprxd`, `0750`):
 
-- **`/run/cprxd/control.sock`** (`AF_UNIX` `SOCK_STREAM`, `0660`, NDJSON `v: 1`, `<= 16 KiB` / line): Bound by `cprxd`; CarPlay-aware Guests `connect()` to exchange session state, modes, route guidance, call state, `alt_audio_state`, `set_pairing_mode`, and `disconnect_session`.
+- **`/run/cprxd/control.sock`** (`AF_UNIX` `SOCK_STREAM`, `0660`, NDJSON `v: 1`, `<= 16 KiB` / line): Bound by `cprxd`; CarPlay-aware Guests `connect()` to exchange `hello`, `session_state`, `modes_changed`, `route_guidance`, `call_state`, `alt_audio_state`, `radio_priority`, `set_night_mode`, `set_pairing_mode`, `disconnect_session`, `forget_device`, and `clear_pairings`.
 - **`/run/cprxd/hid.sock`** (`AF_UNIX` `SOCK_DGRAM`, `0660`, `<= 128 B` ASCII; loopback UDP `:49876` retired except opt-in `--debug-udp`): Bound by `cprxd`; receives `T`/`MT` touch, `K` Commander knob, and `M` mode/keyframe datagrams.
 - **Video & Radio Coex:** `cprxd` connects as a client to `/run/mzd/vpu-stream.sock` for zero-copy CODA960 decode. On `mzd-kit`, `cprxd` runs with `--bt-coex-path=none` so `mzdd` remains the sole writer of `wl12xx/bt_coex_state` via `CmdSetRadioCoex` (while `cprxd` also watches BlueZ `Adapter1.Discoverable` for headless `mzdctl bt pair` defense-in-depth).
+
+### 8.1 Wireless CarPlay Sidecar Wire Recipe
+
+1. **Declare the optional layer in `mzd-guest.toml`** (and set `video_sock = true`, `carplay_sock = true` under `[permissions]`; pin with `mzd-pack lock ... --layer cprxd=<path>`):
+   ```toml
+   [[layers]]
+   id = "cprxd"
+   optional = false
+   ```
+2. **Bridge `/run/cprxd/control.sock` to `mzdd`:** Connect `AF_UNIX` `SOCK_STREAM` `/run/cprxd/control.sock` (`{"v":1,"ts_ms":...,"event":{"type":...}}`). Forward `radio_priority { wifi_priority }` straight to `HalCommand::SetRadioCoex { wifi_priority }` (`0x0157`), and `alt_audio_state { active }` to `HalCommand::SetAudioFocus { stream: AudioStream::Nav, active }` (`0x0103`).
+3. **Forward touch & Commander knob to `/run/cprxd/hid.sock` (`AF_UNIX` `SOCK_DGRAM`, `<= 128 B` ASCII):**
+   - Touch: `T <down:0|1> <x:0..=800> <y:0..=480>` (or `MT <count:1..=4> <slot0> <down0> <x0> <y0> ...`)
+   - Commander knob: `K <sel:0|1> <back:0|1> <home:0|1> <dx:i8> <dy:i8> <wheel:i8>` (neutral release `K 0 0 0 0 0 0`)
+   - Mode / IDR keyframe: `M take` · `M untake` · `M keyframe`
+4. **Bind zero-copy decoded frames from `/run/mzd/video.sock` with [`sdk/crates/mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md):**
+   ```rust
+   let importer = unsafe { mzd_dmabuf_egl::EglDmabufImporter::from_current_egl()? };
+   let mut stream = mzd_dmabuf_egl::DmabufTextureStream::connect_video(importer, tex_id)?;
+   if let Some(frame) = stream.poll_and_bind()? {
+       // Sample tex_id with frame.texture_target (ExternalOes -> shaders::EXTERNAL_OES_FRAG)
+       // using UV bounds frame.crop.normalized_uv(frame.width, frame.height)
+   }
+   stream.on_post_vsync_swap(); // release previous buffer after eglSwapBuffers / VSYNC
+   ```
 
 ---
 
