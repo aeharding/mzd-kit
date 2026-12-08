@@ -6,12 +6,20 @@
 //! exporting the exact `MZD_RUN_DIR` / `MZD_GUEST_ID` / `MZD_GUEST_DIR` / `MZD_DRM_DEVICE`
 //! environment contract that guests receive on real car hardware.
 pub mod docker;
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod inject;
+pub mod png;
+pub mod render;
 pub mod sim_server;
 
 use docker::{DockerRunSpec, run_docker, validate_guest_id};
 use inject::{parse_command, parse_script, run_actions, send_action};
-use mzd_protocol::{MzdFlags, MzdStateShm, StateShmReader};
+use mzd_protocol::{
+    DISPLAY_SHM_FILE, DisplayShmHost, ENV_SIM_DISPLAY_SHM, MzdFlags, MzdStateShm, StateShmReader,
+    endpoint_path,
+};
+use render::capture_screenshot;
 use sim_server::SimServerHandle;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -29,6 +37,8 @@ pub struct VmConfig {
     pub mzdd_sim_bin: Option<PathBuf>,
     pub script: Option<String>,
     pub interactive: bool,
+    pub gui: bool,
+    pub screenshot_on_end: Option<PathBuf>,
     pub guest_cmd: Vec<String>,
     pub docker: Option<DockerRunSpec>,
     pub dry_run: bool,
@@ -123,7 +133,90 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
         None => None,
     };
 
-    // Docker mode
+    // Simulator-only language-agnostic 800x480 framebuffer contract ($MZD_SIM_DISPLAY_SHM).
+    // Created exclusively by `mzd-vm`, NEVER by `mzdd` on real car hardware.
+    let display_shm_path = endpoint_path(&cfg.run_dir, DISPLAY_SHM_FILE);
+    let display_host = DisplayShmHost::create(&display_shm_path)
+        .map_err(|e| format!("create {}: {e}", display_shm_path.display()))?;
+
+    let capture_end_shot = |host: &DisplayShmHost| -> Result<(), String> {
+        if let Some(ref shot_path) = cfg.screenshot_on_end {
+            let src = capture_screenshot(&cfg.run_dir, Some(host), shot_path)?;
+            eprintln!(
+                "mzd-vm: wrote 800x480 PNG -> {} (source={})",
+                shot_path.display(),
+                src.label()
+            );
+        }
+        Ok(())
+    };
+
+    // Native cross-platform zero-X11 GUI mode (event loop runs on main thread as required by Cocoa/Wayland).
+    if cfg.gui {
+        #[cfg(not(feature = "gui"))]
+        {
+            return Err(
+                "mzd-vm was compiled without the 'gui' feature (rebuild without --no-default-features)"
+                    .to_string(),
+            );
+        }
+        #[cfg(feature = "gui")]
+        {
+            let mut guest_guard: Option<ChildGuard> = if !cfg.guest_cmd.is_empty() {
+                let mut cmd = Command::new(&cfg.guest_cmd[0]);
+                cmd.args(&cfg.guest_cmd[1..])
+                    .env("MZD_RUN_DIR", &cfg.run_dir)
+                    .env("MZD_GUEST_ID", &cfg.guest_id)
+                    .env("MZD_GUEST_DIR", &cfg.data_dir)
+                    .env("MZD_DRM_DEVICE", "virtual:800x480@60")
+                    .env(ENV_SIM_DISPLAY_SHM, &display_shm_path);
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| format!("failed to launch guest '{}': {e}", cfg.guest_cmd[0]))?;
+                Some(ChildGuard::new(child))
+            } else {
+                None
+            };
+
+            let docker_thread = cfg
+                .docker
+                .clone()
+                .map(|dspec| thread::spawn(move || run_docker(&dspec, false)));
+
+            let script_thread = script_actions.map(|actions| {
+                let rd = cfg.run_dir.clone();
+                thread::spawn(move || run_actions(&rd, &actions, 2000))
+            });
+
+            let gui_res = gui::run_gui(gui::GuiOptions {
+                run_dir: &cfg.run_dir,
+                display_host: &display_host,
+                guest_id: &cfg.guest_id,
+            });
+
+            // Capture screenshot before tearing down guest/display.shm.
+            let shot_res = capture_end_shot(&display_host);
+
+            // Reap guest cleanly on GUI exit.
+            drop(guest_guard.take());
+            if let Some(handle) = script_thread {
+                let _ = handle.join();
+            }
+            let exit_code = if let Some(handle) = docker_thread {
+                handle
+                    .join()
+                    .map_err(|_| "docker thread panicked".to_string())??
+            } else {
+                0
+            };
+
+            gui_res?;
+            shot_res?;
+            return Ok(exit_code);
+        }
+    }
+
+    // Docker mode (headless)
     if let Some(ref dspec) = cfg.docker {
         let script_thread = script_actions.map(|actions| {
             let rd = cfg.run_dir.clone();
@@ -136,17 +229,19 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
                 .map_err(|_| "script injector thread panicked".to_string())?;
             res?;
         }
+        capture_end_shot(&display_host)?;
         return Ok(rc);
     }
 
-    // Native guest command mode
+    // Native guest command mode (headless)
     if !cfg.guest_cmd.is_empty() {
         let mut cmd = Command::new(&cfg.guest_cmd[0]);
         cmd.args(&cfg.guest_cmd[1..])
             .env("MZD_RUN_DIR", &cfg.run_dir)
             .env("MZD_GUEST_ID", &cfg.guest_id)
             .env("MZD_GUEST_DIR", &cfg.data_dir)
-            .env("MZD_DRM_DEVICE", "virtual:800x480@60");
+            .env("MZD_DRM_DEVICE", "virtual:800x480@60")
+            .env(ENV_SIM_DISPLAY_SHM, &display_shm_path);
 
         let child = cmd
             .spawn()
@@ -171,6 +266,7 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
                 .map_err(|_| "script injector thread panicked".to_string())?;
             res?;
         }
+        capture_end_shot(&display_host)?;
         return Ok(exit_code);
     }
 
@@ -185,6 +281,7 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
     if cfg.interactive {
         run_repl(&cfg.run_dir)?;
     }
+    capture_end_shot(&display_host)?;
     Ok(0)
 }
 

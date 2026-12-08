@@ -5,12 +5,13 @@
 //! `HalClient`) so every injected frame matches `sdk/include/mzd.h` and `mzdd-sim` bit-for-bit.
 #![forbid(unsafe_code)]
 
+use crate::render::capture_screenshot;
 use mzd_protocol::{
     AckStatus, CameraSignalState, CarKey, HAL_SOCK_FILE, HalAck, HalClient, HalCommand, HalFrame,
-    IgnitionState, InputPhase, MzdInputEvent, ReverseSource, RotaryId, SimInject, VehicleGear,
-    VideoStandard, endpoint_path,
+    IgnitionState, InputPhase, MzdInputEvent, RadioBand, ReverseSource, RotaryId, SimInject,
+    VehicleGear, VideoStandard, endpoint_path,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ pub enum SimAction {
     Inject(SimInject),
     ButtonTap(CarKey),
     SleepMs(u64),
+    Screenshot(PathBuf),
 }
 
 impl SimAction {
@@ -30,7 +32,7 @@ impl SimAction {
                 HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(0, *key, true, 0))),
                 HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(0, *key, false, 0))),
             ],
-            SimAction::SleepMs(_) => Vec::new(),
+            SimAction::SleepMs(_) | SimAction::Screenshot(_) => Vec::new(),
         }
     }
 }
@@ -230,6 +232,35 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                 power_good: signal == CameraSignalState::Locked,
             }))
         }
+        "tuner" => {
+            let band = match tokens.get(1).copied() {
+                Some("fm" | "FM") => RadioBand::Fm,
+                Some("am" | "AM") => RadioBand::Am,
+                Some(other) => return Err(format!("invalid tuner band '{other}' (fm|am)")),
+                None => return Err("usage: tuner <fm|am> <freq_khz> [station]".to_string()),
+            };
+            let raw_freq = tokens
+                .get(2)
+                .ok_or_else(|| "usage: tuner <fm|am> <freq_khz> [station]".to_string())?;
+            let freq_khz: u32 = raw_freq
+                .parse()
+                .map_err(|_| format!("invalid tuner freq_khz '{raw_freq}'"))?;
+            let station = tokens.get(3).map(|s| (*s).to_string());
+            Ok(SimAction::Inject(SimInject::Tuner {
+                band,
+                freq_khz,
+                signal: 85,
+                stereo: band == RadioBand::Fm,
+                station,
+                radio_text: None,
+            }))
+        }
+        "screenshot" => {
+            let raw = tokens
+                .get(1)
+                .ok_or_else(|| "usage: screenshot <FILE.png>".to_string())?;
+            Ok(SimAction::Screenshot(PathBuf::from(raw)))
+        }
         "sleep" => {
             let raw = tokens
                 .get(1)
@@ -240,7 +271,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
             Ok(SimAction::SleepMs(ms))
         }
         other => Err(format!(
-            "unknown inject command '{other}' (try: reverse, acc, door-wake, battery, vehicle, night, dial, button, touch, bose, camera, sleep)"
+            "unknown inject command '{other}' (try: reverse, acc, door-wake, battery, vehicle, night, dial, button, touch, bose, camera, tuner, screenshot, sleep)"
         )),
     }
 }
@@ -262,9 +293,16 @@ pub fn parse_script(text: &str) -> Result<Vec<SimAction>, String> {
 
 /// Send a single `SimAction` to a running virtual CMU (`run_dir/hal.sock`).
 pub fn send_action(run_dir: &Path, action: &SimAction, timeout_ms: i32) -> Result<(), String> {
-    if let SimAction::SleepMs(ms) = *action {
-        thread::sleep(Duration::from_millis(ms));
-        return Ok(());
+    match action {
+        SimAction::SleepMs(ms) => {
+            thread::sleep(Duration::from_millis(*ms));
+            return Ok(());
+        }
+        SimAction::Screenshot(out_path) => {
+            let _ = capture_screenshot(run_dir, None, out_path)?;
+            return Ok(());
+        }
+        _ => {}
     }
     let _ = run_actions(run_dir, std::slice::from_ref(action), timeout_ms)?;
     Ok(())
@@ -290,21 +328,27 @@ pub fn run_actions(
     let mut req_id = 1000u32;
     let mut executed = 0usize;
     for action in actions {
-        if let SimAction::SleepMs(ms) = *action {
-            thread::sleep(Duration::from_millis(ms));
-        } else {
-            for cmd in action.to_commands() {
-                client
-                    .send_cmd(req_id, true, cmd)
-                    .map_err(|e| format!("send CmdSimInject: {e}"))?;
-                let ack = recv_ack_with_timeout(&mut client, req_id, timeout)?;
-                if ack.status != AckStatus::Ok {
-                    return Err(format!(
-                        "CmdSimInject rejected by virtual CMU ({:?}: {})",
-                        ack.status, ack.detail
-                    ));
+        match action {
+            SimAction::SleepMs(ms) => {
+                thread::sleep(Duration::from_millis(*ms));
+            }
+            SimAction::Screenshot(out_path) => {
+                let _ = capture_screenshot(run_dir, None, out_path)?;
+            }
+            _ => {
+                for cmd in action.to_commands() {
+                    client
+                        .send_cmd(req_id, true, cmd)
+                        .map_err(|e| format!("send CmdSimInject: {e}"))?;
+                    let ack = recv_ack_with_timeout(&mut client, req_id, timeout)?;
+                    if ack.status != AckStatus::Ok {
+                        return Err(format!(
+                            "CmdSimInject rejected by virtual CMU ({:?}: {})",
+                            ack.status, ack.detail
+                        ));
+                    }
+                    req_id = req_id.wrapping_add(1);
                 }
-                req_id = req_id.wrapping_add(1);
             }
         }
         executed += 1;

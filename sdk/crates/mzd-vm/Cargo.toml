@@ -15,9 +15,16 @@ path = "src/lib.rs"
 name = "mzd-vm"
 path = "src/main.rs"
 
+[features]
+default = ["gui"]
+gui = ["dep:winit", "dep:softbuffer"]
+
 [dependencies]
 libc.workspace = true
 mzd-protocol = { path = "../mzd-protocol" }
+# Strictly greenfield zero-X11 native windowing: Cocoa (macOS), Wayland-only (Linux), Win32 (Windows).
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"], optional = true }
+softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen"], optional = true }
 
 [dev-dependencies]
 mzd-check = { path = "../mzd-check" }

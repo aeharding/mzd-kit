@@ -38,12 +38,22 @@ cargo run --release --bin mzd-check -- elf \
   target/armv7-unknown-linux-gnueabihf/release/<your-guest> --max-glibc 2.34
 cargo run --release --bin mzd-check -- package mzd-guest.toml --max-glibc 2.34
 
-# 3. Run & test locally on macOS or Linux inside mzd-vm (boots mzdd-sim + sets $MZD_RUN_DIR)
+# 3. Run & test locally on macOS or Linux inside mzd-vm (boots built-in PROTOCOL_V1 sim + sets $MZD_RUN_DIR & $MZD_SIM_DISPLAY_SHM)
 cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
   'cargo run --release --quiet --bin mzd-check -- live --test-sim-interlocks'
-# Or launch your native host build inside mzd-vm and drive Reverse/knob/audio/night via `mzdctl inject`:
-cargo run --release --bin mzd-vm -- run -- cargo run --bin <your-guest>
+
+# 4. Launch the native graphical 800x480 simulator (Cocoa / Linux Wayland-only / Win32 — zero X11!)
+#    Click/drag on the 800x480 canvas for touch, scroll Commander/Volume knobs, toggle Reverse/Night/ACC, press S for PNG!
+cargo run --release --bin mzd-vm -- run --gui -- cargo run --bin hello-cmu
+
+# 5. Headless AI / CI visual verification (zero display server required — works on macOS, Linux CI & SSH)
+cargo run --release --bin mzd-vm -- run \
+  --script my-scenario.txt --screenshot-on-end out.png -- cargo run --bin <your-guest>
+# Or snapshot any running simulator session on demand (renders simulated Reverse camera test card during DRM failover!):
+cargo run --release --bin mzd-vm -- screenshot --run-dir "$MZD_RUN_DIR" --out frame.png
 ```
+
+**Simulator-only display framebuffer (`$MZD_SIM_DISPLAY_SHM`):** Inside `mzd-vm`, Guests also receive `$MZD_SIM_DISPLAY_SHM` pointing to a language-agnostic `800×480` 2-slot ping-pong shared-memory framebuffer (`DisplayShmHeader` / `struct mzd_display_shm_hdr`, supporting `XRGB8888` and `RGBA8888` — see [`PROTOCOL_V1 §7.4`](PROTOCOL_V1.md#74-simulator-only-display-shared-memory-mzd_sim_display_shm)). Present frames in ~15 lines from Rust (`DisplayShmGuest::open_from_env()`), C11 (`mzd_display_shm_present()`), C++, or Zig — see [`hello-cmu`](../sdk/templates/hello-cmu/) for working Rust and C11 examples. `$MZD_SIM_DISPLAY_SHM` is **never** created on real car hardware (`$MZD_DRM_DEVICE` is used there).
 
 ---
 

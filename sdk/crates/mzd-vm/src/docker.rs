@@ -93,6 +93,8 @@ pub fn build_docker_args(spec: &DockerRunSpec) -> Result<Vec<String>, String> {
     args.push(format!("MZD_GUEST_DIR={guest_container_dir}"));
     args.push("-e".to_string());
     args.push("MZD_DRM_DEVICE=virtual:800x480@60".to_string());
+    args.push("-e".to_string());
+    args.push("MZD_SIM_DISPLAY_SHM=/run/mzd/display.shm".to_string());
 
     args.push(spec.image.clone());
     args.extend(spec.guest_cmd.iter().cloned());

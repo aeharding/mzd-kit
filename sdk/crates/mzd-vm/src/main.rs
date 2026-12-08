@@ -4,6 +4,7 @@
 
 use mzd_vm::docker::DockerRunSpec;
 use mzd_vm::inject::{parse_command, parse_script, run_actions, send_action};
+use mzd_vm::render::capture_screenshot;
 use mzd_vm::{VmConfig, read_state_summary, run_vm};
 use std::env;
 use std::fs;
@@ -16,26 +17,30 @@ fn usage() {
          USAGE:\n\
          \x20 mzd-vm run [OPTIONS] [-- <GUEST_CMD> [ARGS...]]\n\
          \x20 mzd-vm inject [--run-dir <DIR>] [--script <FILE> | <CMD> [ARGS...]]\n\
+         \x20 mzd-vm screenshot [--run-dir <DIR>] --out <FILE.png>\n\
          \x20 mzd-vm status [--run-dir <DIR>]\n\n\
          RUN OPTIONS:\n\
-         \x20 --run-dir <DIR>      Runtime IPC dir (default: $MZD_RUN_DIR or temp dir)\n\
-         \x20 --data-dir <DIR>     Persistent guest dir (default: <run-dir>/guest-data)\n\
-         \x20 --guest-id <ID>      Guest ID (default: demo-guest)\n\
-         \x20 --mzdd-sim <BIN>     Use external mzdd-sim binary instead of built-in simulator\n\
-         \x20 --script <FILE>      Scenario file with inject commands (reverse, dial, acc, ...)\n\
-         \x20 --interactive        Read live inject commands from stdin\n\
-         \x20 --docker             Run guest in Cortex-A9 Docker cgroup container (--memory=1024m --cpus=2)\n\
-         \x20 --image <IMAGE>      Docker image (required with --docker)\n\
-         \x20 --platform <PLAT>    Optional Docker platform (e.g. linux/arm/v7)\n\
-         \x20 --work-dir <DIR>     Optional host dir mounted read-only at /work in Docker\n\
-         \x20 --dry-run            Print Docker invocation without executing\n\n\
+         \x20 --run-dir <DIR>             Runtime IPC dir (default: $MZD_RUN_DIR or temp dir)\n\
+         \x20 --data-dir <DIR>            Persistent guest dir (default: <run-dir>/guest-data)\n\
+         \x20 --guest-id <ID>             Guest ID (default: demo-guest)\n\
+         \x20 --mzdd-sim <BIN>            Use external mzdd-sim binary instead of built-in simulator\n\
+         \x20 --script <FILE>             Scenario file with inject commands (reverse, dial, acc, ...)\n\
+         \x20 --interactive               Read live inject commands from stdin\n\
+         \x20 --gui                       Open native 800x480 graphical CMU simulator (Cocoa / Wayland / Win32)\n\
+         \x20 --screenshot-on-end <PNG>   Save 800x480 PNG screenshot before simulator exits (headless-safe)\n\
+         \x20 --docker                    Run guest in Cortex-A9 Docker cgroup container (--memory=1024m --cpus=2)\n\
+         \x20 --image <IMAGE>             Docker image (required with --docker)\n\
+         \x20 --platform <PLAT>           Optional Docker platform (e.g. linux/arm/v7)\n\
+         \x20 --work-dir <DIR>            Optional host dir mounted read-only at /work in Docker\n\
+         \x20 --dry-run                   Print Docker invocation without executing\n\n\
          INJECT COMMANDS:\n\
          \x20 reverse <on|off> [gpio|vip|both]    acc <on|off> [off|acc|on|start]\n\
          \x20 door-wake                           battery <millivolts>\n\
          \x20 vehicle <kph> <steer> <gear> [brake] night <on|off> [dimmer_0_100]\n\
          \x20 dial <commander|volume> <delta>     button <key> [down|up|tap]\n\
          \x20 touch <down|move|up> <x> <y> [slot] bose <on|off>\n\
-         \x20 camera <unknown|no-signal|locked>   sleep <ms>"
+         \x20 camera <unknown|no-signal|locked>   tuner <fm|am> <freq_khz> [station]\n\
+         \x20 screenshot <FILE.png>               sleep <ms>"
     );
 }
 
@@ -55,6 +60,8 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     let mut mzdd_sim_bin: Option<PathBuf> = None;
     let mut script_path: Option<PathBuf> = None;
     let mut interactive = false;
+    let mut gui = false;
+    let mut screenshot_on_end: Option<PathBuf> = None;
     let mut use_docker = false;
     let mut image: Option<String> = None;
     let mut platform: Option<String> = None;
@@ -94,6 +101,13 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
                 script_path = Some(PathBuf::from(args.get(i).ok_or("--script requires path")?));
             }
             "--interactive" | "-i" => interactive = true,
+            "--gui" => gui = true,
+            "--screenshot-on-end" => {
+                i += 1;
+                screenshot_on_end = Some(PathBuf::from(
+                    args.get(i).ok_or("--screenshot-on-end requires PNG path")?,
+                ));
+            }
             "--docker" => use_docker = true,
             "--image" => {
                 i += 1;
@@ -140,7 +154,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         None
     };
 
-    if guest_cmd.is_empty() && script.is_none() && !use_docker {
+    if guest_cmd.is_empty() && script.is_none() && !use_docker && !gui {
         interactive = true;
     }
 
@@ -151,6 +165,8 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         mzdd_sim_bin,
         script,
         interactive,
+        gui,
+        screenshot_on_end,
         guest_cmd,
         docker,
         dry_run,
@@ -216,6 +232,42 @@ fn cmd_inject(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn cmd_screenshot(args: &[String]) -> Result<i32, String> {
+    let mut run_dir = env::var("MZD_RUN_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/run/mzd"));
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--run-dir" => {
+                i += 1;
+                run_dir = PathBuf::from(args.get(i).ok_or("--run-dir requires path")?);
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires PNG path")?));
+            }
+            "-h" | "--help" => {
+                usage();
+                return Ok(0);
+            }
+            other => return Err(format!("unknown screenshot option: {other}")),
+        }
+        i += 1;
+    }
+    let out = out_path.ok_or("screenshot requires --out <FILE.png>")?;
+    let src = capture_screenshot(&run_dir, None, &out)?;
+    println!(
+        "ok: wrote 800x480 PNG to {} (source={})",
+        out.display(),
+        src.label()
+    );
+    Ok(0)
+}
+
 fn cmd_status(args: &[String]) -> Result<i32, String> {
     let mut run_dir = env::var("MZD_RUN_DIR")
         .ok()
@@ -251,6 +303,7 @@ fn main() -> ExitCode {
     let res = match sub {
         "run" => cmd_run(&args[1..]),
         "inject" => cmd_inject(&args[1..]),
+        "screenshot" => cmd_screenshot(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "-h" | "--help" => {
             usage();

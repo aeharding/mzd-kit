@@ -13,23 +13,27 @@
 
 use mzd_protocol::{
     tlv_tags, AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, BluetoothDevice,
-    CamShmHeader, CameraSignalState, CapabilitySupport, DmabufPresent, DmabufRegV1, DmabufRegV2,
-    DmabufRelease, DmabufStop, DrmYieldReason, GuestStorageBacking, GuestStorageInfo, HalAck,
-    HalCommand, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, HudGuidanceSource,
-    IgnitionState, InputKind, InputPhase, InterlockBlock, MzdFlags, MzdHalHdr, MzdInputEvent,
-    MzdStateShm, NightModePolicy, RadioBand, ReverseSource, RotaryId, ShutdownReason, SimInject,
-    StateShmWriter, VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
-    VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS,
-    CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM,
-    CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
-    CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, ESCAPE_HATCH_HOLD_MS, FOURCC_NV12, FOURCC_RG16,
-    FOURCC_YU12, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_L1_CONSUMED,
-    INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
-    INPUT_FLAG_WAKE_CONSUMED, MAX_DMABUF_FDS, MAX_HAL_PAYLOAD_BYTES, MAX_PLAUSIBLE_BATTERY_MV,
-    MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC,
-    MZD_STATE_SIZE, MZD_STATE_VERSION, NAV_SILENCE_HOLD_MS, PRESENT_FLAG_CAM_SIGNAL,
-    PRESENT_FLAG_RIGHT_EDGE_LUMA, PROTOCOL_VERSION, TLV_HDR_LEN, VIP_POWER_CUT_CEILING_MS,
-    WDI_PERIOD_MS,
+    CamShmHeader, CameraSignalState, CapabilitySupport, DisplayShmHeader, DisplayShmHost,
+    DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease, DmabufStop, DrmYieldReason,
+    GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand, HalEvent, HalFlags, HalFrame,
+    HalHello, HalOpcode, HudGuidanceSource, IgnitionState, InputKind, InputPhase, InterlockBlock,
+    MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy, RadioBand, ReverseSource,
+    RotaryId, ShutdownReason, SimInject, StateShmWriter, VehicleGear, VehicleRegion,
+    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
+    VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, CAM_PIXFMT_RGB565_PINGPONG,
+    CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED,
+    CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
+    CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, DISPLAY_PIXFMT_RGBA8888,
+    DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
+    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES,
+    DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH,
+    ESCAPE_HATCH_HOLD_MS, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, GUEST_CAP_REVERSE_RENDER,
+    GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_L1_CONSUMED, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE,
+    INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, MAX_DMABUF_FDS,
+    MAX_HAL_PAYLOAD_BYTES, MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES,
+    MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION,
+    NAV_SILENCE_HOLD_MS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROTOCOL_VERSION,
+    TLV_HDR_LEN, VIP_POWER_CUT_CEILING_MS, WDI_PERIOD_MS,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -498,6 +502,19 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_PRESENT_FLAG_RIGHT_EDGE_LUMA", MZD_PRESENT_FLAG_RIGHT_EDGE_LUMA);
     ADD_U64("MZD_PRESENT_FLAG_CAM_SIGNAL", MZD_PRESENT_FLAG_CAM_SIGNAL);
 
+    /* simulator-only display.shm constants */
+    ADD_U64("MZD_DISPLAY_SHM_MAGIC", MZD_DISPLAY_SHM_MAGIC);
+    ADD_U64("MZD_DISPLAY_SHM_VERSION", MZD_DISPLAY_SHM_VERSION);
+    ADD_U64("MZD_DISPLAY_SHM_HEADER_SIZE", MZD_DISPLAY_SHM_HEADER_SIZE);
+    ADD_U64("MZD_DISPLAY_SHM_WIDTH", MZD_DISPLAY_SHM_WIDTH);
+    ADD_U64("MZD_DISPLAY_SHM_HEIGHT", MZD_DISPLAY_SHM_HEIGHT);
+    ADD_U64("MZD_DISPLAY_SHM_STRIDE_BYTES", MZD_DISPLAY_SHM_STRIDE_BYTES);
+    ADD_U64("MZD_DISPLAY_PIXFMT_XRGB8888", MZD_DISPLAY_PIXFMT_XRGB8888);
+    ADD_U64("MZD_DISPLAY_PIXFMT_RGBA8888", MZD_DISPLAY_PIXFMT_RGBA8888);
+    ADD_U64("MZD_DISPLAY_SHM_SLOT0_OFFSET", MZD_DISPLAY_SHM_SLOT0_OFFSET);
+    ADD_U64("MZD_DISPLAY_SHM_SLOT_STRIDE_BYTES", MZD_DISPLAY_SHM_SLOT_STRIDE_BYTES);
+    ADD_U64("MZD_DISPLAY_SHM_TOTAL_BYTES", MZD_DISPLAY_SHM_TOTAL_BYTES);
+
     /* Struct sizes, alignments & key offsets */
     ADD_U64("sizeof_state_shm", sizeof(struct mzd_state_shm));
     ADD_U64("alignof_state_shm", MZD_ALIGNOF(struct mzd_state_shm));
@@ -545,11 +562,22 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("sizeof_dmabuf_stop", sizeof(struct mzd_dmabuf_stop));
     ADD_U64("sizeof_dmabuf_release", sizeof(struct mzd_dmabuf_release));
 
+    ADD_U64("sizeof_display_shm_hdr", sizeof(struct mzd_display_shm_hdr));
+    ADD_U64("alignof_display_shm_hdr", MZD_ALIGNOF(struct mzd_display_shm_hdr));
+    ADD_U64("off_display_seq", offsetof(struct mzd_display_shm_hdr, seq));
+    ADD_U64("off_display_width", offsetof(struct mzd_display_shm_hdr, width));
+    ADD_U64("off_display_height", offsetof(struct mzd_display_shm_hdr, height));
+    ADD_U64("off_display_stride", offsetof(struct mzd_display_shm_hdr, stride_bytes));
+    ADD_U64("off_display_pixfmt", offsetof(struct mzd_display_shm_hdr, pixel_format));
+    ADD_U64("off_display_active_slot", offsetof(struct mzd_display_shm_hdr, active_slot));
+    ADD_U64("off_display_slot_stride", offsetof(struct mzd_display_shm_hdr, slot_stride_bytes));
+    ADD_U64("off_display_reserved", offsetof(struct mzd_display_shm_hdr, _reserved));
+
 #undef ADD_U64
     emit_record("constants", text, pos);
 }
 
-static void emit_raw_structs(const char *live_shm_path) {
+static void emit_raw_structs(const char *live_shm_path, const char *live_disp_path) {
     /* 1. struct mzd_state_shm + C11 inline mzd_state_shm_read() seqlock verification */
     struct mzd_state_shm shm;
     memset(&shm, 0, sizeof(shm));
@@ -669,6 +697,45 @@ static void emit_raw_structs(const char *live_shm_path) {
     emit_record("dmabuf_present", &pres, sizeof(pres));
     emit_record("dmabuf_stop", &stop, sizeof(stop));
     emit_record("dmabuf_release", &rel, sizeof(rel));
+
+    /* 5. struct mzd_display_shm_hdr + live C11 present -> Rust read_latest_xrgb verification */
+    struct mzd_display_shm_hdr disp;
+    memset(&disp, 0, sizeof(disp));
+    disp.magic = MZD_DISPLAY_SHM_MAGIC;
+    disp.version = MZD_DISPLAY_SHM_VERSION;
+    disp.size_bytes = MZD_DISPLAY_SHM_HEADER_SIZE;
+    disp.seq = 6u;
+    disp.flags = 0u;
+    disp.width = MZD_DISPLAY_SHM_WIDTH;
+    disp.height = MZD_DISPLAY_SHM_HEIGHT;
+    disp.stride_bytes = MZD_DISPLAY_SHM_STRIDE_BYTES;
+    disp.pixel_format = MZD_DISPLAY_PIXFMT_RGBA8888;
+    disp.active_slot = 1u;
+    disp.slot_stride_bytes = MZD_DISPLAY_SHM_SLOT_STRIDE_BYTES;
+    emit_record("display_shm_hdr", &disp, sizeof(disp));
+
+    if (live_disp_path != NULL && live_disp_path[0] != '\0') {
+        int dfd = open(live_disp_path, O_RDWR | O_NOFOLLOW);
+        if (dfd < 0) {
+            perror("open(live_disp_path)");
+            exit(9);
+        }
+        struct mzd_display_shm_hdr *dh = (struct mzd_display_shm_hdr *)mmap(
+            NULL, MZD_DISPLAY_SHM_TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, 0);
+        close(dfd);
+        if (dh == MAP_FAILED) {
+            perror("mmap(live_disp_path)");
+            exit(10);
+        }
+        uint32_t slot = mzd_display_shm_back_slot(dh);
+        uint8_t *px = (uint8_t *)mzd_display_shm_slot_ptr(dh, slot);
+        /* Write RGBA8888 pixels: pixel 0 = (0x11, 0x22, 0x33, 0xFF), last = (0xCA, 0xFE, 0x42, 0xFF) */
+        px[0] = 0x11u; px[1] = 0x22u; px[2] = 0x33u; px[3] = 0xFFu;
+        size_t last = (size_t)MZD_DISPLAY_SHM_SLOT_STRIDE_BYTES - 4u;
+        px[last + 0u] = 0xCAu; px[last + 1u] = 0xFEu; px[last + 2u] = 0x42u; px[last + 3u] = 0xFFu;
+        (void)mzd_display_shm_present(dh, slot, MZD_DISPLAY_PIXFMT_RGBA8888);
+        munmap(dh, MZD_DISPLAY_SHM_TOTAL_BYTES);
+    }
 }
 
 static void emit_hal_events(void) {
@@ -1066,8 +1133,9 @@ static void emit_hal_commands(void) {
 
 int main(int argc, char **argv) {
     const char *live_shm = (argc > 1) ? argv[1] : NULL;
+    const char *live_disp = (argc > 2) ? argv[2] : NULL;
     emit_constants_and_layouts();
-    emit_raw_structs(live_shm);
+    emit_raw_structs(live_shm, live_disp);
     emit_hal_events();
     emit_hal_commands();
     return 0;
@@ -1080,14 +1148,15 @@ const CPP17_CHECK_SRC: &str = r#"
 int main() {
     mzd_state_shm s{};
     mzd_cam_shm_hdr c{};
+    mzd_display_shm_hdr d{};
     mzd_evt_hello h{};
     mzd_evt_volume_ui v{};
     mzd_evt_yield_drm y{};
     mzd_evt_flight_recorder f{};
     mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER};
-    return (sizeof(s) == 64 && sizeof(c) == 64 && sizeof(h) == 40 &&
-            sizeof(v) == 8 && sizeof(y) == 4 && sizeof(f) == 12 &&
-            g.caps == 1u) ? 0 : 1;
+    return (sizeof(s) == 64 && sizeof(c) == 64 && sizeof(d) == 64 &&
+            sizeof(h) == 40 && sizeof(v) == 8 && sizeof(y) == 4 &&
+            sizeof(f) == 12 && g.caps == 1u) ? 0 : 1;
 }
 "#;
 
@@ -1199,9 +1268,14 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     let _writer = StateShmWriter::create(&live_shm_path, &expected_live_shm)
         .expect("create live StateShmWriter");
 
+    // 3b. Create a live simulator display.shm via Rust DisplayShmHost so C11 presents into it.
+    let live_disp_path = tmp.path().join("live_display.shm");
+    let live_disp_host = DisplayShmHost::create(&live_disp_path).expect("create DisplayShmHost");
+
     // 4. Run compiled C11 binary and parse binary golden records.
     let run = Command::new(&c_bin)
         .arg(&live_shm_path)
+        .arg(&live_disp_path)
         .output()
         .expect("execute C11 golden harness");
     assert!(
@@ -1661,6 +1735,38 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_PRESENT_FLAG_CAM_SIGNAL",
             u64::from(PRESENT_FLAG_CAM_SIGNAL),
         ),
+        ("MZD_DISPLAY_SHM_MAGIC", u64::from(DISPLAY_SHM_MAGIC)),
+        ("MZD_DISPLAY_SHM_VERSION", u64::from(DISPLAY_SHM_VERSION)),
+        (
+            "MZD_DISPLAY_SHM_HEADER_SIZE",
+            u64::from(DISPLAY_SHM_HEADER_SIZE),
+        ),
+        ("MZD_DISPLAY_SHM_WIDTH", u64::from(DISPLAY_SHM_WIDTH)),
+        ("MZD_DISPLAY_SHM_HEIGHT", u64::from(DISPLAY_SHM_HEIGHT)),
+        (
+            "MZD_DISPLAY_SHM_STRIDE_BYTES",
+            u64::from(DISPLAY_SHM_STRIDE_BYTES),
+        ),
+        (
+            "MZD_DISPLAY_PIXFMT_XRGB8888",
+            u64::from(DISPLAY_PIXFMT_XRGB8888),
+        ),
+        (
+            "MZD_DISPLAY_PIXFMT_RGBA8888",
+            u64::from(DISPLAY_PIXFMT_RGBA8888),
+        ),
+        (
+            "MZD_DISPLAY_SHM_SLOT0_OFFSET",
+            DISPLAY_SHM_SLOT0_OFFSET as u64,
+        ),
+        (
+            "MZD_DISPLAY_SHM_SLOT_STRIDE_BYTES",
+            DISPLAY_SHM_SLOT_STRIDE_BYTES as u64,
+        ),
+        (
+            "MZD_DISPLAY_SHM_TOTAL_BYTES",
+            DISPLAY_SHM_TOTAL_BYTES as u64,
+        ),
         ("sizeof_state_shm", size_of::<MzdStateShm>() as u64),
         ("alignof_state_shm", align_of::<MzdStateShm>() as u64),
         ("off_state_seq", offset_of!(MzdStateShm, seq) as u64),
@@ -1732,6 +1838,43 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("sizeof_dmabuf_present", size_of::<DmabufPresent>() as u64),
         ("sizeof_dmabuf_stop", size_of::<DmabufStop>() as u64),
         ("sizeof_dmabuf_release", size_of::<DmabufRelease>() as u64),
+        (
+            "sizeof_display_shm_hdr",
+            size_of::<DisplayShmHeader>() as u64,
+        ),
+        (
+            "alignof_display_shm_hdr",
+            align_of::<DisplayShmHeader>() as u64,
+        ),
+        ("off_display_seq", offset_of!(DisplayShmHeader, seq) as u64),
+        (
+            "off_display_width",
+            offset_of!(DisplayShmHeader, width) as u64,
+        ),
+        (
+            "off_display_height",
+            offset_of!(DisplayShmHeader, height) as u64,
+        ),
+        (
+            "off_display_stride",
+            offset_of!(DisplayShmHeader, stride_bytes) as u64,
+        ),
+        (
+            "off_display_pixfmt",
+            offset_of!(DisplayShmHeader, pixel_format) as u64,
+        ),
+        (
+            "off_display_active_slot",
+            offset_of!(DisplayShmHeader, active_slot) as u64,
+        ),
+        (
+            "off_display_slot_stride",
+            offset_of!(DisplayShmHeader, slot_stride_bytes) as u64,
+        ),
+        (
+            "off_display_reserved",
+            offset_of!(DisplayShmHeader, _reserved) as u64,
+        ),
     ];
     for &(key, expected_val) in expected_constants {
         let actual = *c
@@ -1857,6 +2000,37 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         raw_bytes_of(&expected_cam_shm),
         "mzd_cam_shm_hdr raw 64-byte mismatch"
     );
+
+    let expected_disp_shm = DisplayShmHeader {
+        magic: DISPLAY_SHM_MAGIC,
+        version: DISPLAY_SHM_VERSION,
+        size_bytes: DISPLAY_SHM_HEADER_SIZE,
+        seq: 6,
+        flags: 0,
+        width: DISPLAY_SHM_WIDTH,
+        height: DISPLAY_SHM_HEIGHT,
+        stride_bytes: DISPLAY_SHM_STRIDE_BYTES,
+        pixel_format: DISPLAY_PIXFMT_RGBA8888,
+        active_slot: 1,
+        slot_stride_bytes: DISPLAY_SHM_SLOT_STRIDE_BYTES as u32,
+        _reserved: [0; 24],
+    };
+    assert_eq!(
+        records
+            .remove("display_shm_hdr")
+            .expect("display_shm_hdr")
+            .as_slice(),
+        raw_bytes_of(&expected_disp_shm),
+        "mzd_display_shm_hdr raw 64-byte mismatch"
+    );
+    let mut disp_px = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+    assert_eq!(
+        live_disp_host.read_latest_xrgb(&mut disp_px),
+        Some(2),
+        "Rust DisplayShmHost must read C11 mzd_display_shm_present() frame cleanly"
+    );
+    assert_eq!(disp_px[0], 0x0011_2233);
+    assert_eq!(disp_px[DISPLAY_SHM_PIXEL_COUNT - 1], 0x00CA_FE42);
 
     let expected_reg1 = DmabufRegV1 {
         cmd: 1,
