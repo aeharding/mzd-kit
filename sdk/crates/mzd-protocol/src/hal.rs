@@ -2856,14 +2856,9 @@ fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolE
                 hold: payload[0] != 0,
             })
         }
-        HalOpcode::CmdGuestReady => {
-            let caps = if payload.is_empty() {
-                0 // Fail-safe default: Guest does not claim CAP_REVERSE_RENDER
-            } else {
-                read_u32_le(payload, 0)?
-            };
-            Ok(HalCommand::GuestReady { caps })
-        }
+        HalOpcode::CmdGuestReady => Ok(HalCommand::GuestReady {
+            caps: read_u32_le(payload, 0)?,
+        }),
         HalOpcode::CmdPowerdownReady => Ok(HalCommand::PowerdownReady),
         HalOpcode::CmdGuestHeartbeat => Ok(HalCommand::GuestHeartbeat {
             seq: read_u32_le(payload, 0)?,
@@ -3271,9 +3266,6 @@ impl Drop for HalConn {
 pub struct HalClient {
     conn: HalConn,
 }
-
-/// Convenience alias matching `PROTOCOL_V1.md` quickstart examples.
-pub type MzdClient = HalClient;
 
 impl HalClient {
     pub fn connect_default() -> io::Result<Self> {
@@ -4094,9 +4086,9 @@ mod tests {
     }
 
     #[test]
-    fn guest_ready_empty_payload_defaults_fail_safe_zero_and_typed_vehicle_setting_works_without_tlv(
-    ) {
-        // Legacy / minimal 0-byte CmdGuestReady payload decodes fail-safe caps = 0
+    fn guest_ready_rejects_truncated_payload_and_typed_vehicle_setting_works_without_tlv() {
+        // Canonical v1 CmdGuestReady strictly requires 4-byte { caps: u32 }; 0-byte or short
+        // payloads MUST be rejected fail-closed!
         let empty_ready = MzdHalHdr::new(
             HalOpcode::CmdGuestReady as u16,
             HalFlags::CMD | HalFlags::WANT_ACK,
@@ -4105,14 +4097,47 @@ mod tests {
             0,
         )
         .to_le_bytes();
-        assert_eq!(
-            HalFrame::decode(&empty_ready).unwrap(),
-            HalFrame::Command {
+        assert!(matches!(
+            HalFrame::decode(&empty_ready),
+            Err(ProtocolError::Truncated)
+        ));
+
+        let mut short_ready = Vec::new();
+        short_ready.extend_from_slice(
+            &MzdHalHdr::new(
+                HalOpcode::CmdGuestReady as u16,
+                HalFlags::CMD | HalFlags::WANT_ACK,
+                0,
+                55,
+                2,
+            )
+            .to_le_bytes(),
+        );
+        short_ready.extend_from_slice(&[0u8; 2]);
+        assert!(matches!(
+            HalFrame::decode(&short_ready),
+            Err(ProtocolError::Truncated)
+        ));
+
+        // Canonical 4-byte CmdGuestReady { caps } round-trips cleanly.
+        for caps in [0u32, GUEST_CAP_REVERSE_RENDER] {
+            let encoded = HalFrame::Command {
                 id: 55,
                 want_ack: true,
-                cmd: HalCommand::GuestReady { caps: 0 },
+                cmd: HalCommand::GuestReady { caps },
             }
-        );
+            .encode()
+            .unwrap();
+            assert_eq!(encoded.len(), MZD_HAL_HDR_SIZE + 4);
+            assert_eq!(
+                HalFrame::decode(&encoded).unwrap(),
+                HalFrame::Command {
+                    id: 55,
+                    want_ack: true,
+                    cmd: HalCommand::GuestReady { caps },
+                }
+            );
+        }
 
         // Zero-TLV pure 8-byte typed VehicleSettingKey payload resolves canonical name cleanly
         let mut wire = Vec::new();

@@ -14,8 +14,8 @@ pub const CAM_SHM_HEADER_SIZE: usize = 64;
 pub const CAM_SHM_PROVIDER_MZD_CAM: u32 = 3;
 /// `CamShmHeader::pixel_format` identifying 2-slot RGB565 ping-pong buffers.
 pub const CAM_PIXFMT_RGB565_PINGPONG: u32 = 1;
-/// `CamShmHeader::camera_signal_state` values (`0 = legacy/mock`, `1 = warming`, `2 = locked`).
-pub const CAM_SHM_SIGNAL_LEGACY: u32 = 0;
+/// `CamShmHeader::camera_signal_state` values (`0 = unknown`, `1 = warming`, `2 = locked`).
+pub const CAM_SHM_SIGNAL_UNKNOWN: u32 = 0;
 pub const CAM_SHM_SIGNAL_WARMING: u32 = 1;
 pub const CAM_SHM_SIGNAL_LOCKED: u32 = 2;
 /// Byte offset of ping-pong slot 0 in `/run/mzd/camera.shm` (4 KiB page-aligned).
@@ -30,7 +30,7 @@ pub const CAM_SHM_TOTAL_BYTES: usize = CAM_SHM_SLOT0_OFFSET + CAM_SHM_SLOT_STRID
 /// Byte-for-byte compatible with `CamProjectionHeader` (`bsp/daemons/mzd-cam/cam_shm_rgb565.h`):
 /// - `provider_kind` @ offset `24` (`== 3` for `mzd-cam`)
 /// - `demand` @ offset `28` (`1` while failover/consumer requires SHM frames, `0` when idle)
-/// - `camera_signal_state` @ offset `36` (`0=legacy`, `1=warming`, `2=locked`)
+/// - `camera_signal_state` @ offset `36` (`0=unknown`, `1=warming`, `2=locked`)
 /// - `active_slot` @ offset `40` (`0` or `1`)
 /// - `pixel_format` @ offset `44` (`== 1` `CAM_PIXFMT_RGB565_PINGPONG`)
 /// - `slot_stride_bytes` @ offset `48` (`== 692224` `0xA9000`)

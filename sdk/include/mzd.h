@@ -635,7 +635,7 @@ struct mzd_sim_inject_hdr {
 #define MZD_CAM_SHM_HEADER_SIZE       64u
 #define MZD_CAM_SHM_PROVIDER_MZD_CAM  3u
 #define MZD_CAM_PIXFMT_RGB565_PINGPONG 1u
-#define MZD_CAM_SHM_SIG_LEGACY        0u
+#define MZD_CAM_SHM_SIG_UNKNOWN       0u
 #define MZD_CAM_SHM_SIG_WARMING       1u
 #define MZD_CAM_SHM_SIG_LOCKED        2u
 #define MZD_CAM_SHM_SLOT0_OFFSET      4096u
@@ -651,7 +651,7 @@ struct mzd_cam_shm_hdr {
     uint32_t fps_x10;             /* 20..24 measured fps * 10 (e.g. 600) */
     uint32_t provider_kind;       /* 24..28 3 = MZD_CAM_SHM_PROVIDER_MZD_CAM */
     uint32_t demand;              /* 28..32 1 while failover/consumer needs SHM frames */
-    uint32_t direct_fb;           /* 32..36 legacy direct-fb flag (0) */
+    uint32_t direct_fb;           /* 32..36 reserved (0) */
     uint32_t camera_signal_state; /* 36..40 MZD_CAM_SHM_SIG_* */
     uint32_t active_slot;         /* 40..44 ping-pong slot index (0 or 1) */
     uint32_t pixel_format;        /* 44..48 1 = MZD_CAM_PIXFMT_RGB565_PINGPONG */

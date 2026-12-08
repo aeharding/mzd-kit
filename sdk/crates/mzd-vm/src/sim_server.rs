@@ -10,8 +10,8 @@ use mzd_protocol::{
     GUEST_QUIESCE_BUDGET_MS, GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HalAck,
     HalCommand, HalConn, HalEvent, HalFrame, HalHello, HalServer, INPUT_FLAG_SIM, INPUT_SOCK_FILE,
     IgnitionState, InputServer, MAX_PLAUSIBLE_BATTERY_MV, MzdFlags, NightModePolicy, ProtocolError,
-    RadioBand, ReverseSource, STATE_SHM_FILE, ShutdownReason, SimInject, StateShmWriter,
-    StateSnapshot, VehicleGear, VideoStandard, endpoint_path,
+    ReverseSource, STATE_SHM_FILE, ShutdownReason, SimInject, StateShmWriter, StateSnapshot,
+    VehicleGear, VideoStandard, endpoint_path,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -755,6 +755,3 @@ fn set_flag(flags: &mut u32, mask: u32, on: bool) {
         *flags &= !mask;
     }
 }
-
-#[allow(dead_code)]
-fn _keep_radio_band_in_scope(_: RadioBand) {}

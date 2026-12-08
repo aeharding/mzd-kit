@@ -99,16 +99,17 @@ pub fn default_vpu_stream_sock_path() -> PathBuf {
 pub use dmabuf::{
     CamShmHeader, CameraSignalState, DmabufEvent, DmabufPresent, DmabufRegV1, DmabufRegV2,
     DmabufRelease, DmabufStop, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC,
-    CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LEGACY, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_WARMING,
-    CAM_SHM_SLOT0_OFFSET, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, FOURCC_NV12, FOURCC_RG16,
-    FOURCC_YU12, MAX_DMABUF_FDS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA,
+    CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
+    CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES,
+    FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, MAX_DMABUF_FDS, PRESENT_FLAG_CAM_SIGNAL,
+    PRESENT_FLAG_RIGHT_EDGE_LUMA,
 };
 pub use hal::{
     tlv_tags, AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, BluetoothDevice,
     CapabilitySupport, DrmYieldReason, GuestStorageBacking, GuestStorageInfo, HalAck, HalClient,
     HalCommand, HalConn, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, HalServer,
-    HudGuidanceSource, IgnitionState, InterlockBlock, MzdClient, MzdHalHdr, NightModePolicy,
-    ProtocolError, RadioBand, ReverseSource, ShutdownReason, SimInject, VehicleGear, VehicleRegion,
+    HudGuidanceSource, IgnitionState, InterlockBlock, MzdHalHdr, NightModePolicy, ProtocolError,
+    RadioBand, ReverseSource, ShutdownReason, SimInject, VehicleGear, VehicleRegion,
     VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
     VolumeEventOrigin, VolumeUiEvent, GUEST_CAP_REVERSE_RENDER, MZD_HAL_HDR_SIZE,
     MZD_HAL_MAGIC_VER,

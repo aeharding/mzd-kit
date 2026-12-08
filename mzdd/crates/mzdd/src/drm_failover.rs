@@ -394,7 +394,7 @@ pub(crate) fn rgb565_to_xrgb8888(p565: u16) -> u32 {
 
 /// Validate a `cam_shm_rgb565.h` SHM buffer and blit its active ping-pong RGB565 slot into an
 /// `800x480` XRGB8888 destination framebuffer (`stride_px >= 800`), returning `true` if a live
-/// locked/legacy frame was blitted or `false` if the destination should be painted pure `#000000`.
+/// locked/unreported frame was blitted or `false` if the destination should be painted pure `#000000`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn blit_cam_shm_to_xrgb8888(shm: &[u8], dst: &mut [u32], stride_px: usize) -> bool {
     use std::sync::atomic::{fence, Ordering};
@@ -1241,7 +1241,7 @@ mod tests {
         write_u32(&mut shm, 36, CAM_SHM_SIGNAL_WARMING);
         assert!(!blit_cam_shm_to_xrgb8888(&shm, &mut dst, stride_px));
 
-        // Legacy/mock (`sig_state == 0`) with valid frame_seq > 0 blits cleanly
+        // Unreported/mock (`sig_state == 0`) with valid frame_seq > 0 blits cleanly
         write_u32(&mut shm, 36, 0);
         assert!(blit_cam_shm_to_xrgb8888(&shm, &mut dst, stride_px));
 

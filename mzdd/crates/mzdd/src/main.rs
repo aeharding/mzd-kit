@@ -192,28 +192,16 @@ fn invoke_reboot_stock(stock_backup: &Path) {
         return;
     }
     let backup_str = stock_backup.to_string_lossy().into_owned();
-    let candidates: [(&str, [&str; 3]); 2] = [
-        (
-            "/bin/mzd-boot",
-            ["reboot-stock", "--stock-toob", &backup_str],
-        ),
-        (
-            "/bin/greenlight-boot",
-            ["kexec-stock", "--ffx00-image", &backup_str],
-        ),
-    ];
-    for (bin, args) in candidates {
-        if Path::new(bin).is_file() {
-            if let Ok(mut child) = Command::new(bin)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                let _ = child.wait();
-                return;
-            }
+    let bin = "/bin/mzd-boot";
+    if Path::new(bin).is_file() {
+        if let Ok(mut child) = Command::new(bin)
+            .args(["reboot-stock", "--stock-toob", &backup_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let _ = child.wait();
         }
     }
 }

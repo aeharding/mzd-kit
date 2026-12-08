@@ -2273,7 +2273,7 @@ mod tests {
             eng.handle_command_from_peer(HalCommand::ReversePresented, Some(peer), 1, 88_686);
         assert_eq!(ack_f0.status, AckStatus::Ok);
 
-        // At +251 ms (88_937 ms, where old bug SIGKILLed greenlightd!) and +649 ms (89_335 ms):
+        // At +251 ms (88_937 ms, where old bug evicted the primary Guest!) and +649 ms (89_335 ms):
         // post-claim grace (88_312 + 1_500 = 89_812 ms) MUST NOT be shortened!
         assert_eq!(eng.tick(88_937).evict_guest_pid, None);
         assert_eq!(eng.tick(89_335).evict_guest_pid, None);

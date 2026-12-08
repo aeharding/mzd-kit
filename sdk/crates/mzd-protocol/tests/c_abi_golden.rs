@@ -21,7 +21,7 @@ use mzd_protocol::{
     StateShmWriter, VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
     VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS,
     CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM,
-    CAM_SHM_SIGNAL_LEGACY, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
+    CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
     CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, ESCAPE_HATCH_HOLD_MS, FOURCC_NV12, FOURCC_RG16,
     FOURCC_YU12, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_L1_CONSUMED,
     INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
@@ -486,7 +486,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_CAM_SHM_HEADER_SIZE", MZD_CAM_SHM_HEADER_SIZE);
     ADD_U64("MZD_CAM_SHM_PROVIDER_MZD_CAM", MZD_CAM_SHM_PROVIDER_MZD_CAM);
     ADD_U64("MZD_CAM_PIXFMT_RGB565_PINGPONG", MZD_CAM_PIXFMT_RGB565_PINGPONG);
-    ADD_U64("MZD_CAM_SHM_SIG_LEGACY", MZD_CAM_SHM_SIG_LEGACY);
+    ADD_U64("MZD_CAM_SHM_SIG_UNKNOWN", MZD_CAM_SHM_SIG_UNKNOWN);
     ADD_U64("MZD_CAM_SHM_SIG_WARMING", MZD_CAM_SHM_SIG_WARMING);
     ADD_U64("MZD_CAM_SHM_SIG_LOCKED", MZD_CAM_SHM_SIG_LOCKED);
     ADD_U64("MZD_CAM_SHM_SLOT0_OFFSET", MZD_CAM_SHM_SLOT0_OFFSET);
@@ -1029,6 +1029,9 @@ static void emit_hal_commands(void) {
     struct mzd_cmd_guest_ready gr_rev = { MZD_GUEST_CAP_REVERSE_RENDER };
     emit_hal_frame("cmd_guest_ready_rev", MZD_OP_CMD_GUEST_READY, cack, 0u, 32u,
                    (const uint8_t *)&gr_rev, sizeof(gr_rev));
+
+    /* Truncated 0-byte CmdGuestReady MUST be rejected fail-closed by Rust decoder! */
+    emit_hal_frame("cmd_guest_ready_truncated_0b", MZD_OP_CMD_GUEST_READY, cack, 0u, 32u, NULL, 0u);
 
     emit_hal_frame("cmd_powerdown_ready", MZD_OP_CMD_POWERDOWN_READY, cack, 0u, 33u, NULL, 0u);
 
@@ -1638,7 +1641,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_CAM_PIXFMT_RGB565_PINGPONG",
             u64::from(CAM_PIXFMT_RGB565_PINGPONG),
         ),
-        ("MZD_CAM_SHM_SIG_LEGACY", u64::from(CAM_SHM_SIGNAL_LEGACY)),
+        ("MZD_CAM_SHM_SIG_UNKNOWN", u64::from(CAM_SHM_SIGNAL_UNKNOWN)),
         ("MZD_CAM_SHM_SIG_WARMING", u64::from(CAM_SHM_SIGNAL_WARMING)),
         ("MZD_CAM_SHM_SIG_LOCKED", u64::from(CAM_SHM_SIGNAL_LOCKED)),
         ("MZD_CAM_SHM_SLOT0_OFFSET", CAM_SHM_SLOT0_OFFSET as u64),
@@ -2420,6 +2423,19 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     for (name, id, want_ack, cmd) in cmd_cases {
         assert_frame_parity(&mut records, name, HalFrame::Command { id, want_ack, cmd });
     }
+
+    // 9. Canonical v1 CmdGuestReady is strictly 4 bytes: 0-byte frame emitted by C MUST fail closed!
+    let trunc_guest_ready = records
+        .remove("cmd_guest_ready_truncated_0b")
+        .expect("missing C11 golden record: cmd_guest_ready_truncated_0b");
+    assert_eq!(trunc_guest_ready.len(), MZD_HAL_HDR_SIZE);
+    assert!(
+        matches!(
+            HalFrame::decode(&trunc_guest_ready),
+            Err(mzd_protocol::ProtocolError::Truncated)
+        ),
+        "0-byte CmdGuestReady must be rejected fail-closed"
+    );
 
     assert!(
         records.is_empty(),
