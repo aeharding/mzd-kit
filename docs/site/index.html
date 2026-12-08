@@ -428,6 +428,7 @@
       <div class="nav-label">Start</div>
       <a class="nav-link active" href="#north-star">North Star &amp; Architecture</a>
       <a class="nav-link" href="#quickstart">3-Command Quickstart</a>
+      <a class="nav-link" href="#pillars">4-Pillar Platform &amp; SDK</a>
     </nav>
 
     <nav class="nav-group">
@@ -525,23 +526,46 @@
     <!-- 2. QUICKSTART -->
     <section id="quickstart">
       <h2>3-Command Quickstart</h2>
-      <p>Run the full zero-brick safety gate, inspect live vehicle telemetry with <code>mzdctl</code>, and verify both Rust and C11 starter Guests against an in-process mock <code>mzdd</code>.</p>
+      <p>Verify the full 18-check zero-brick safety gate, spin up a local virtual CMU with 1:1 binary conformance, and pack a Guest binary onto a pinned <code>mzd-kit-base</code> Live-USB in under 2 seconds (zero kernel build).</p>
 
       <div class="code-box">
         <div class="code-head">
-          <span>bash — test, inspect, and build from repo root</span>
+          <span>bash — verify, simulate, and pack from repo root</span>
           <button class="copy-btn" data-copy>Copy</button>
         </div>
-        <pre><span class="c-com"># 1. Run workspace tests, clippy -D warnings, and strict 7/7 zero-brick safety gate</span>
+        <pre><span class="c-com"># 1. Run workspace tests, clippy -D warnings, and strict 18/18 zero-brick safety gate</span>
 ./scripts/check-safety-invariants.sh --strict
 
-<span class="c-com"># 2. Inspect live state.shm (&lt; 50 ns), stream events, or inject simulated Reverse/input</span>
-cargo run -p mzdctl -- status --json
-cargo run -p mzdctl -- watch
-cargo run -p mzdctl -- inject reverse on
+<span class="c-com"># 2. Spin up a local virtual CMU (PROTOCOL_V1) &amp; run live binary conformance</span>
+cargo run --release --bin mzd-vm -- run -- /bin/sh -c <span class="c-str">'cargo run --release --quiet --bin mzd-check -- live --test-sim-interlocks'</span>
 
-<span class="c-com"># 3. Build &amp; verify both Rust and C11 hello-cmu Guests (end-to-end mock mzdd)</span>
-cargo test -p hello-cmu</pre>
+<span class="c-com"># 3. Pack a Guest binary onto pinned mzd-kit-base FAT32 Live-USB (&lt; 2 s, zero kernel compile)</span>
+cargo run --release --bin mzd-pack -- pack --guest sdk/templates/hello-cmu/mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb</pre>
+      </div>
+    </section>
+
+    <!-- 2B. FOUR PILLARS -->
+    <section id="pillars">
+      <h2>4-Pillar Platform &amp; SDK Toolchain</h2>
+      <p>All four <code>mzd-kit</code> pillars are live on <code>main</code> and verified end-to-end across macOS (<code>SOCK_STREAM</code>) and Linux/ARMv7 (<code>SOCK_SEQPACKET</code>).</p>
+
+      <div class="grid-2">
+        <div class="card">
+          <h4><span class="badge b-green">LIVE</span> <code>boot/</code> — Zero-SPI-NOR Dual-Boot &amp; Carrier</h4>
+          <p><code>mzd-boot-*</code> Live-USB &amp; Split-TOOB kexec, Stock 3.0.35 carrier (<code>mzd-carrier</code>), atomic <code>/dev/ffx00</code> tool (<code>mzd-option-a2-ffx00</code>), and zero-serial FAT32 <code>usb-bootstrapper/</code>.</p>
+        </div>
+        <div class="card">
+          <h4><span class="badge b-green">LIVE</span> <code>bsp/</code> — Mainline 7.3.7 i.MX6Q Base OS</h4>
+          <p>Hard-RO eMMC DTS &amp; kernel patches, <code>mzd-vpu</code> (CODA960 H.264), <code>mzd-cam</code> (ADV7182 60p VDIC), <code>mzd-persist</code> (CRC32 <code>boot1</code>/<code>GL_DATA</code>), and reproducible <code>mzd-kit-base</code> image builder.</p>
+        </div>
+        <div class="card">
+          <h4><span class="badge b-green">LIVE</span> <code>mzdd/</code> — Vehicle HAL Daemon (463 KiB ARMv7)</h4>
+          <p>Zero-<code>serde</code> Layer-1 daemon (<code>mzdd</code>) owning Mazda Gen-1 VIP SPI, GPIO, TAU/Bose audio, LVDS PWM, <code>DO_WDI</code>, and <code>&lt; 5 ms</code> DRM-master Reverse failover, plus 1:1 simulator <code>mzdd-sim</code>.</p>
+        </div>
+        <div class="card">
+          <h4><span class="badge b-cyan">LIVE</span> <code>sdk/</code> — Binary Contract &amp; Developer Tools</h4>
+          <p><code>mzd-protocol</code> + <code>mzd.h</code>, <code>mzdctl</code> (431 KiB), virtual CMU (<code>mzd-vm</code>), static ABI/GLSL &amp; live conformance checker (<code>mzd-check</code>), 2 s packer (<code>mzd-pack</code>), and <code>hello-cmu</code> (Rust 339 KiB / C11 <strong>9.5 KiB</strong>).</p>
+        </div>
       </div>
     </section>
 
@@ -819,6 +843,7 @@ cargo test -p hello-cmu</pre>
 
       <div class="tabs" role="tablist">
         <button class="tab-btn active" data-tab="tab-cli">mzdctl CLI</button>
+        <button class="tab-btn" data-tab="tab-sdk">mzd-check · mzd-vm · mzd-pack</button>
         <button class="tab-btn" data-tab="tab-c">C11 (mzd.h)</button>
         <button class="tab-btn" data-tab="tab-rust">Rust (mzd-protocol)</button>
       </div>
@@ -857,6 +882,27 @@ mzdctl inject bose on
 mzdctl inject dial commander <span class="c-num">-3</span>
 mzdctl inject key home tap
 mzdctl inject touch down <span class="c-num">400</span> <span class="c-num">240</span> --slot <span class="c-num">0</span></pre>
+        </div>
+      </div>
+
+      <div id="tab-sdk" class="tab-panel">
+        <div class="code-box">
+          <div class="code-head">
+            <span>SDK workflow — static ABI/GLSL checks, virtual CMU, &amp; Live-USB packing</span>
+            <button class="copy-btn" data-copy>Copy</button>
+          </div>
+          <pre><span class="c-com"># Verify ARMv7 hard-float ELF ABI (glibc &lt;= 2.34, zero banned hardware paths)</span>
+mzd-check elf target/armv7-unknown-linux-gnueabihf/release/hello-cmu --max-glibc <span class="c-num">2.34</span>
+mzd-check manifest sdk/templates/hello-cmu/mzd-guest.toml
+
+<span class="c-com"># Run live PROTOCOL_V1 conformance against mzdd-sim or mzd-vm</span>
+mzd-check live --run-dir /tmp/mzd-sim --test-sim-interlocks --require-healthy
+mzd-vm run -- mzd-check live --test-sim-interlocks
+
+<span class="c-com"># Pin mzd-kit-base &amp; pack a 2-second FAT32 Live-USB overlay</span>
+mzd-pack lock --base mzd-kit-base.tar.zst --kit-version <span class="c-num">0.2.0</span> --out mzd-kit.lock
+mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb
+mzd-pack verify --dir dist/live-usb</pre>
         </div>
       </div>
 

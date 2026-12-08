@@ -23,7 +23,7 @@ cargo run --release --bin mzd-pack -- pack --guest mzd-guest.toml --lock mzd-kit
 | --- | --- | --- |
 | `boot/` | **Live (Wave A)** | Zero-SPI-NOR dual-boot & Fast Live-USB kexec (`mzd-boot-*`), Stock 3.0.35 carrier (`mzd-carrier`), atomic `/dev/ffx00` Split-TOOB tool (`mzd-option-a2-ffx00`), and zero-serial FAT32 `usb-bootstrapper/` |
 | `bsp/` | **Live (Wave B)** | Mainline Linux 7.3.7 i.MX6Q DTS/patches, `mzd-vpu` (CODA960), `mzd-cam` (60p VDIC), `mzd-persist`, and reproducible `mzd-kit-base` image builder |
-| `mzdd/` | Wave B | Vehicle HAL daemon (`mzdd`), Mazda Gen-1 VIP SPI / GPIO / TAU backend, crash-proof DRM-master Reverse failover, and desktop simulator (`mzdd-sim`) |
+| `mzdd/` | **Live (Wave B)** | Vehicle HAL daemon (`mzdd`, 463 KiB ARMv7), Mazda Gen-1 VIP SPI / GPIO / TAU backend, crash-proof DRM-master Reverse failover, and desktop simulator (`mzdd-sim`) |
 | `sdk/` | **Live (Wave C)** | Binary wire contract (`mzd-protocol`), CLI (`mzdctl`), virtual CMU (`mzd-vm`), ABI/GLSL checker (`mzd-check`), 2 s packer (`mzd-pack`), and `hello-cmu` starters |
 
 ## Clean Vehicle API (`/run/mzd/*`)
