@@ -67,7 +67,7 @@ if (mzd_state_shm_read(shm, &snap) && (snap.flags & MZD_FLAG_REVERSE_ACTIVE)) { 
 | `mzdd` early socket ready | **`< 20 ms`** | Sync `GPIO43`+`GPIO106` read (`~0.5 ms`) → `state.shm` → bind `input.sock` + `hal.sock` before VIP/LVDS settle (`boot_phase=0→1→2`) |
 | `DO_WDI` hardware watchdog | **`400 ms`** | `mzdd` owns `DO_WDI` + VIP `0x0030` keepalive unconditionally |
 | Cooperative DRM yield (`CAP_REVERSE_RENDER=0`) | **`<= 150 ms`** | On Gear-R, `mzdd` sends `EvtYieldDrmMaster(deadline_ms=150)`; Guest drops DRM master & replies `CmdDrmYielded` (`SO_PEERCRED` verified); `mzdd` renders `camera.shm` directly without killing Guest |
-| Reverse ACK watchdog (`CAP_REVERSE_RENDER=1`) | **`250 ms` / `500 ms`** | Opt-in camera-rendering Guests must send `CmdReversePresented` within `250 ms` steady-state (`500 ms` grace during post-claim EGL init); otherwise `mzdd` enforces `SO_PEERCRED` `SIGKILL` DRM failover |
+| Reverse ACK watchdog (`CAP_REVERSE_RENDER=1`) | **`250 ms` / `1,500 ms`** | Opt-in camera-rendering Guests must send `CmdReversePresented` within `250 ms` steady-state (`1,500 ms` grace during post-claim EGL init); otherwise `mzdd` enforces `SO_PEERCRED` `SIGKILL` DRM failover |
 | `Back + Nav` escape hatch | **`5,000 ms`** | Always monitored inside `mzdd` regardless of Guest state → safe reboot to Stock OS |
 | ACC-OFF USB power cut | **`410 ms`** | Switched-ACC power drops `~410 ms` after `ACC_OFF`; Guest MUST flush `$MZD_GUEST_DIR` & send `CmdPowerdownReady` within **`250 ms`** |
 | `power_hold` / VIP ceiling | **`50 s` / `53 s`** | VIP enforces `~53 s` absolute ACC-OFF power-cut ceiling; `mzdd` bounds `CmdPowerHold` to `<= 50 s` |
@@ -194,7 +194,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0115` | `CmdClaimDrmMaster` | `0 B` | Atomically yields `mzdd` DRM Reverse failover (`DRM_FAILOVER -> 0`) before Guest `drmSetMaster` |
 | `0x0116` | `CmdSetNightTrim` | `4 B`: `[step:i8]` | Direct Stock `74.00.324A` Night curve trim step (`-5..=+5`) |
 | `0x0117` | `CmdDrmYielded` | `0 B` | Guest confirms DRM master dropped after `EvtYieldDrmMaster` (`SO_PEERCRED` verified) |
-| `0x0118` | `CmdReversePresented` | `0 B` | Opt-in `CAP_REVERSE_RENDER` Guest confirms live Reverse camera presented (`250 ms` / `500 ms` watchdog) |
+| `0x0118` | `CmdReversePresented` | `0 B` | Opt-in `CAP_REVERSE_RENDER` Guest confirms live Reverse camera presented (`250 ms` / `1,500 ms` watchdog) |
 | `0x0120` | `CmdTuneRadio` | `8 B`: `[freq_khz:u32, band:u8]` | NA FM `87700..=107900` (200 kHz), AM `530..=1710` (10 kHz) |
 | `0x0121` | `CmdSeekRadio` | `4 B`: `[up:u8]` | Hardware TAU seek up/down |
 | `0x0130` | `CmdSetHudNav` | `8 B` + TLVs | `[dist_m:u32, speed_lim:u16, src:u8]` + `HUD_MANEUVER`, opt `HUD_ROAD`; enforces TBT exclusivity & verified-HUD gate |
