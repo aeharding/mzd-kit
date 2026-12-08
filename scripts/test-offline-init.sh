@@ -2363,6 +2363,8 @@ echo "[20/20] mzd-kit dual-mode /run/mzd init, DRM discovery, WDI/settle handoff
 if grep -Fq 'chmod 750 /run/mzd' "${INIT_DIR}/init" \
     && grep -Fq '/var/lib/mzd/guest' "${INIT_DIR}/init" \
     && grep -Fq 'boot_stage "mzdd_spawned"' "${INIT_DIR}/init" \
+    && grep -Fq '[ -f /run/mzd/state.shm ] && [ -S /run/mzd/hal.sock ] && [ -S /run/mzd/input.sock ]' "${INIT_DIR}/init" \
+    && grep -Fq -- '-p mzdctl --bin mzdctl' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
     && grep -Fq -- '--video-sock /run/mzd/video.sock --stream-sock /run/mzd/vpu-stream.sock' "${INIT_DIR}/init" \
     && grep -Fq 'export GL_VPU_STREAM_SOCK="$MZD_VPU_STREAM_SOCK"' "${INIT_DIR}/init" \
     && grep -Fq 'export GL_VPU_VIDEO_SOCK="$MZD_VPU_VIDEO_SOCK"' "${INIT_DIR}/init" \
