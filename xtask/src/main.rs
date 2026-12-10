@@ -543,24 +543,33 @@ fn render_capabilities_summary_md() -> String {
 
 fn render_capabilities_catalog_md() -> String {
     let mut out = String::new();
-    for (idx, &domain) in CapabilityDomain::ALL.iter().enumerate() {
-        if idx > 0 {
+    let mut first = true;
+    for &domain in CapabilityDomain::ALL {
+        if domain == CapabilityDomain::StillDecodingAndLimits {
+            continue;
+        }
+        if !first {
             out.push('\n');
         }
-        let _ = writeln!(out, "### {}", domain.title());
+        first = false;
+        let _ = writeln!(out, "### {}. {}", domain.chapter_num(), domain.title());
         let _ = writeln!(out);
         let _ = writeln!(out, "{}", domain.summary());
         let _ = writeln!(out);
-        out.push_str("| Capability | Direction | Status | Notes | Wire details |\n");
+        out.push_str(
+            "| Capability | Direction | Status | Plain-English Summary | Wire details |\n",
+        );
         out.push_str("| --- | --- | --- | --- | --- |\n");
-        for &id in ALL_CAPABILITIES {
-            let e = capability_entry(id);
-            if e.domain != domain {
-                continue;
-            }
+        let mut entries: Vec<CapabilityEntry> = ALL_CAPABILITIES
+            .iter()
+            .map(|&id| capability_entry(id))
+            .filter(|e| e.domain == domain)
+            .collect();
+        entries.sort_by_key(|e| status_sort_rank(e.status));
+        for e in entries {
             let _ = writeln!(
                 out,
-                "| {} | {} | {} | {} | {} |",
+                "| **{}** | {} | {} | {} | {} |",
                 escape_md_cell(e.title),
                 e.direction.markdown_label(),
                 format_status_md(e.status),
@@ -570,6 +579,16 @@ fn render_capabilities_catalog_md() -> String {
         }
     }
     out
+}
+
+fn status_sort_rank(status: VerificationStatus) -> u8 {
+    match status {
+        VerificationStatus::VerifiedOnCar => 0,
+        VerificationStatus::VerifiedOnBench => 1,
+        VerificationStatus::SimulatorOnly => 2,
+        VerificationStatus::KnownInStockNotDecoded => 3,
+        VerificationStatus::NotPossibleOnGen1 => 4,
+    }
 }
 
 fn render_capabilities_gaps_md() -> String {
@@ -823,24 +842,24 @@ fn render_inline_html(s: &str) -> String {
     out
 }
 
-fn status_badge_class(status: VerificationStatus) -> &'static str {
+fn status_dot_class(status: VerificationStatus) -> &'static str {
     match status {
-        VerificationStatus::VerifiedOnCar => "cap-status cap-car",
-        VerificationStatus::VerifiedOnBench => "cap-status cap-bench",
-        VerificationStatus::SimulatorOnly => "cap-status cap-sim",
-        VerificationStatus::KnownInStockNotDecoded => "cap-status cap-gap",
-        VerificationStatus::NotPossibleOnGen1 => "cap-status cap-no",
+        VerificationStatus::VerifiedOnCar => "dot-car",
+        VerificationStatus::VerifiedOnBench => "dot-bench",
+        VerificationStatus::SimulatorOnly => "dot-sim",
+        VerificationStatus::KnownInStockNotDecoded => "dot-gap",
+        VerificationStatus::NotPossibleOnGen1 => "dot-no",
     }
 }
 
-fn format_wire_ref_html(w: WireRef) -> String {
+fn format_card_action_html(w: WireRef) -> String {
     match w {
         WireRef::Protocol {
             label, site_anchor, ..
         } => format!(
-            "<a class=\"cap-wire-link\" href=\"#{anchor}\" data-api-anchor=\"#{anchor}\">{lbl}</a>",
+            "<a class=\"cap-spec-link\" href=\"#{anchor}\" data-api-anchor=\"#{anchor}\" title=\"{title}\">API spec &rarr;</a>",
             anchor = html_escape(site_anchor),
-            lbl = html_escape(label),
+            title = html_escape(&format!("Open {label} in API Reference")),
         ),
         WireRef::Doc {
             label,
@@ -849,9 +868,9 @@ fn format_wire_ref_html(w: WireRef) -> String {
         } => {
             if let Some(anchor) = site_anchor {
                 format!(
-                    "<a class=\"cap-wire-link\" href=\"#{anchor}\" data-api-anchor=\"#{anchor}\">{lbl}</a>",
+                    "<a class=\"cap-spec-link\" href=\"#{anchor}\" data-api-anchor=\"#{anchor}\" title=\"{title}\">Read guide &rarr;</a>",
                     anchor = html_escape(anchor),
-                    lbl = html_escape(label),
+                    title = html_escape(label),
                 )
             } else {
                 let clean = doc_rel_path.trim_start_matches("../");
@@ -861,52 +880,117 @@ fn format_wire_ref_html(w: WireRef) -> String {
                     format!("docs/{clean}")
                 };
                 format!(
-                    "<a class=\"cap-wire-link\" href=\"{REPO_GITHUB_BASE}/blob/main/{path}\" target=\"_blank\" rel=\"noopener\">{lbl}</a>",
-                    lbl = html_escape(label),
+                    "<a class=\"cap-spec-link\" href=\"{REPO_GITHUB_BASE}/blob/main/{path}\" target=\"_blank\" rel=\"noopener\" title=\"{title}\">Read guide &rarr;</a>",
+                    title = html_escape(label),
                 )
             }
         }
         WireRef::Issue { label, number } => format!(
-            "<a class=\"cap-wire-link\" href=\"{REPO_GITHUB_BASE}/issues/{number}\" target=\"_blank\" rel=\"noopener\">{lbl}</a>",
-            lbl = html_escape(label),
+            "<a class=\"cap-spec-link\" href=\"{REPO_GITHUB_BASE}/issues/{number}\" target=\"_blank\" rel=\"noopener\" title=\"{title}\">Track #{number} &rarr;</a>",
+            title = html_escape(label),
         ),
     }
 }
 
-fn render_cap_row_html(e: &CapabilityEntry) -> String {
+fn render_cap_card_html(e: &CapabilityEntry) -> String {
     let search_blob = html_escape(&format!(
-        "{} {} {} {} {}",
+        "{} {} {} {} {} {} {}",
         e.domain.title(),
         e.title,
         e.status.label(),
+        e.status.short_label(),
         e.notes,
-        e.direction.site_chip(),
+        e.tech_note,
+        e.direction.human_arrow(),
     ))
     .to_ascii_lowercase();
 
     format!(
-        "                <tr class=\"cap-row\" data-status=\"{status_key}\" data-search=\"{search}\">\n\
-         \x20                 <td class=\"cap-name\">{title}</td>\n\
-         \x20                 <td><span class=\"cap-dir\">{dir}</span></td>\n\
-         \x20                 <td><span class=\"{scls}\">{slbl}</span></td>\n\
-         \x20                 <td>{notes}</td>\n\
-         \x20                 <td class=\"cap-wire\">{wire}</td>\n\
-         \x20               </tr>\n",
+        "            <article class=\"cap-card\" data-status=\"{status_key}\" data-search=\"{search}\">\n\
+         \x20             <div class=\"cap-card-meta\">\n\
+         \x20               <span class=\"cap-badge {dot_cls}\" title=\"{full_status}\"><span class=\"cap-dot\" aria-hidden=\"true\"></span>{short_status}</span>\n\
+         \x20               <span class=\"cap-dir-chip\" title=\"{dir_tip}\">{dir_arrow}</span>\n\
+         \x20             </div>\n\
+         \x20             <h3 class=\"cap-card-title\">{title}</h3>\n\
+         \x20             <p class=\"cap-card-desc\">{desc}</p>\n\
+         \x20             <div class=\"cap-card-foot\">\n\
+         \x20               <details class=\"cap-tech\">\n\
+         \x20                 <summary>Technical details</summary>\n\
+         \x20                 <p class=\"cap-tech-body\">{tech}</p>\n\
+         \x20               </details>\n\
+         \x20               {action}\n\
+         \x20             </div>\n\
+         \x20           </article>\n",
         status_key = e.status.filter_key(),
         search = search_blob,
-        title = render_inline_html(e.title),
-        dir = html_escape(e.direction.site_chip()),
-        scls = status_badge_class(e.status),
-        slbl = html_escape(e.status.label()),
-        notes = render_inline_html(e.notes),
-        wire = format_wire_ref_html(e.wire_ref),
+        dot_cls = status_dot_class(e.status),
+        full_status = html_escape(e.status.label()),
+        short_status = html_escape(e.status.short_label()),
+        dir_tip = html_escape(e.direction.direction_tooltip()),
+        dir_arrow = html_escape(e.direction.human_arrow()),
+        title = html_escape(e.title),
+        desc = html_escape(e.notes),
+        tech = render_inline_html(e.tech_note),
+        action = format_card_action_html(e.wire_ref),
     )
 }
 
 fn render_site_capabilities_html() -> String {
     let mut out = String::new();
 
-    // Filter bar with live tier counts
+    out.push_str("  <div class=\"cap-shell\">\n");
+
+    // Sticky Left Chapter Navigation Sidebar
+    out.push_str("    <aside class=\"cap-sidebar\" aria-label=\"Capability chapters\">\n");
+    out.push_str("      <div class=\"nav-group\">\n");
+    out.push_str("        <div class=\"nav-label\">Chapters</div>\n");
+    for (idx, &domain) in CapabilityDomain::ALL.iter().enumerate() {
+        let count = ALL_CAPABILITIES
+            .iter()
+            .filter(|&&id| capability_entry(id).domain == domain)
+            .count();
+        let active_cls = if idx == 0 { " active" } else { "" };
+        let _ = writeln!(
+            out,
+            "        <a class=\"cap-nav-link{active_cls}\" href=\"#cap-{slug}\" data-cap-nav=\"{slug}\"><span class=\"cap-nav-num\">{num}</span><span class=\"cap-nav-text\">{title}</span><span class=\"cap-nav-count\" data-cap-nav-count=\"{slug}\">{count}</span></a>",
+            slug = domain.slug(),
+            num = domain.chapter_num(),
+            title = html_escape(domain.title()),
+        );
+    }
+    out.push_str("      </div>\n");
+
+    out.push_str("      <div class=\"cap-legend\">\n");
+    out.push_str("        <div class=\"nav-label\">Verification</div>\n");
+    for &tier in VerificationStatus::ALL {
+        let _ = writeln!(
+            out,
+            "        <div class=\"cap-legend-item\"><span class=\"cap-dot {dot}\" aria-hidden=\"true\"></span><span>{lbl}</span></div>",
+            dot = status_dot_class(tier),
+            lbl = html_escape(tier.short_label()),
+        );
+    }
+    out.push_str("      </div>\n");
+
+    out.push_str("      <div class=\"nav-group cap-side-links\">\n");
+    out.push_str("        <div class=\"nav-label\">Go Deeper</div>\n");
+    out.push_str("        <a class=\"nav-link\" href=\"#api\" data-goto-view=\"api\">API Reference &rarr;</a>\n");
+    out.push_str("        <a class=\"nav-link\" href=\"https://github.com/aeharding/mzd-kit/blob/main/docs/HARDWARE_GUIDANCE.md\" target=\"_blank\" rel=\"noopener\">Hardware Guide &rarr;</a>\n");
+    out.push_str("        <a class=\"nav-link\" href=\"https://github.com/aeharding/mzd-kit/blob/main/docs/CAPABILITIES.md\" target=\"_blank\" rel=\"noopener\">Markdown Catalog &rarr;</a>\n");
+    out.push_str("      </div>\n");
+    out.push_str("    </aside>\n\n");
+
+    // Main Generous Content Column
+    out.push_str("    <div class=\"cap-main\">\n");
+    out.push_str("      <header class=\"cap-hero\" id=\"capabilities\">\n");
+    out.push_str(
+        "        <p class=\"cap-eyebrow\">Mazda Connect Gen-1 &middot; Capability Catalog</p>\n",
+    );
+    out.push_str("        <h1>What your OS and your Mazda can exchange.</h1>\n");
+    out.push_str("        <p class=\"cap-hero-sub\">A plain-English tour of everything your car shares with a custom OS&mdash;from the 7-inch screen and backup camera to Bose audio, steering controls, and battery safety. Every verified claim is backed by a real trace or test, and wire-level details sit cleanly one click away.</p>\n");
+    out.push_str("      </header>\n\n");
+
+    // Compact Filter + Search Toolbar
     out.push_str(
         "      <div class=\"cap-toolbar\" role=\"region\" aria-label=\"Filter capabilities\">\n",
     );
@@ -923,102 +1007,95 @@ fn render_site_capabilities_html() -> String {
             .count();
         let _ = writeln!(
             out,
-            "          <button class=\"cap-filter-btn\" type=\"button\" data-cap-filter=\"{}\" aria-pressed=\"false\">{} <span class=\"cap-count\">{}</span></button>",
-            tier.filter_key(),
-            html_escape(tier.label()),
-            count
+            "          <button class=\"cap-filter-btn\" type=\"button\" data-cap-filter=\"{key}\" aria-pressed=\"false\"><span class=\"cap-dot {dot}\" aria-hidden=\"true\"></span>{lbl} <span class=\"cap-count\">{count}</span></button>",
+            key = tier.filter_key(),
+            dot = status_dot_class(tier),
+            lbl = html_escape(tier.short_label()),
         );
     }
     out.push_str("        </div>\n");
     out.push_str("        <label class=\"cap-search-wrap\">\n");
     out.push_str("          <span class=\"sr-only\">Search capabilities</span>\n");
-    out.push_str("          <input id=\"capSearch\" class=\"cap-search\" type=\"search\" placeholder=\"Search capabilities (e.g. Bose, Reverse, GPS, steering)...\" autocomplete=\"off\" />\n");
+    out.push_str("          <input id=\"capSearch\" class=\"cap-search\" type=\"search\" placeholder=\"Search (e.g. Bose, camera, GPS, CarPlay)...\" autocomplete=\"off\" />\n");
     out.push_str("        </label>\n");
     out.push_str("      </div>\n");
-    out.push_str("      <p id=\"capEmpty\" class=\"cap-empty\" hidden>No capabilities match the current filter.</p>\n\n");
+    out.push_str("      <p id=\"capEmpty\" class=\"cap-empty\" hidden>No capabilities match that filter. Try clearing the search or choosing <strong>All</strong>.</p>\n\n");
 
+    // 7 Generous Themed Chapters
     for &domain in CapabilityDomain::ALL {
-        let entries: Vec<CapabilityEntry> = ALL_CAPABILITIES
+        let mut entries: Vec<CapabilityEntry> = ALL_CAPABILITIES
             .iter()
             .map(|&id| capability_entry(id))
             .filter(|e| e.domain == domain)
             .collect();
+        entries.sort_by_key(|e| status_sort_rank(e.status));
+
+        let extra_cls = if domain == CapabilityDomain::StillDecodingAndLimits {
+            " cap-chapter-limits"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "      <section class=\"cap-domain\" id=\"cap-{}\" data-cap-domain=\"{}\">",
-            domain.slug(),
-            domain.slug()
+            "      <section class=\"cap-chapter{extra_cls}\" id=\"cap-{slug}\" data-cap-domain=\"{slug}\">",
+            slug = domain.slug(),
         );
         let _ = writeln!(
             out,
-            "        <div class=\"cap-domain-head\">\n\
-             \x20         <h2>{} <span class=\"cap-domain-count\">{}</span></h2>\n\
-             \x20         <p>{}</p>\n\
-             \x20       </div>",
-            html_escape(domain.title()),
-            entries.len(),
-            render_inline_html(domain.summary()),
+            "        <header class=\"cap-chapter-head\">\n\
+             \x20         <span class=\"cap-chapter-num\">Chapter {num}</span>\n\
+             \x20         <div class=\"cap-chapter-title-row\">\n\
+             \x20           <h2>{title}</h2>\n\
+             \x20           <span class=\"cap-domain-count\">{count}</span>\n\
+             \x20         </div>\n\
+             \x20         <p>{summary}</p>\n\
+             \x20       </header>",
+            num = domain.chapter_num(),
+            title = html_escape(domain.title()),
+            count = entries.len(),
+            summary = html_escape(domain.summary()),
         );
-        out.push_str("        <div class=\"table-wrap\">\n");
-        out.push_str("          <table class=\"cap-table\">\n");
-        out.push_str("            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>\n");
-        out.push_str("            <tbody>\n");
-        for e in &entries {
-            out.push_str(&render_cap_row_html(e));
+
+        if domain == CapabilityDomain::StillDecodingAndLimits {
+            out.push_str("        <div class=\"cap-subgroup\" data-cap-subgroup=\"stock-gap\">\n");
+            out.push_str("          <h3 class=\"cap-subhead\">Known in Mazda&rsquo;s factory software &mdash; still decoding</h3>\n");
+            out.push_str("          <div class=\"cap-grid\">\n");
+            for e in entries
+                .iter()
+                .filter(|e| e.status == VerificationStatus::KnownInStockNotDecoded)
+            {
+                out.push_str(&render_cap_card_html(e));
+            }
+            out.push_str("          </div>\n");
+            out.push_str("        </div>\n");
+
+            out.push_str(
+                "        <div class=\"cap-subgroup\" data-cap-subgroup=\"not-possible\">\n",
+            );
+            out.push_str("          <h3 class=\"cap-subhead\">Permanent Gen-1 hardware &amp; zero-brick limits</h3>\n");
+            out.push_str("          <div class=\"cap-grid\">\n");
+            for e in entries
+                .iter()
+                .filter(|e| e.status == VerificationStatus::NotPossibleOnGen1)
+            {
+                out.push_str(&render_cap_card_html(e));
+            }
+            out.push_str("          </div>\n");
+            out.push_str("        </div>\n");
+
+            out.push_str("        <p class=\"cap-sim-callout\">Items marked <strong>Simulator only</strong> in earlier chapters (steering wheel angle, gear/parking brake, car customization settings, windshield HUD, live Bluetooth pairing, and door-unlock pre-wake) already work in the laptop simulator while awaiting live in-car verification.</p>\n");
+        } else {
+            out.push_str("        <div class=\"cap-grid\">\n");
+            for e in &entries {
+                out.push_str(&render_cap_card_html(e));
+            }
+            out.push_str("        </div>\n");
         }
-        out.push_str("            </tbody>\n");
-        out.push_str("          </table>\n");
-        out.push_str("        </div>\n");
-        out.push_str("      </section>\n");
+        out.push_str("      </section>\n\n");
     }
 
-    // "What's Not Possible (Yet)" summary cards
-    out.push_str("\n      <section class=\"cap-gaps\" id=\"cap-not-possible\">\n");
-    out.push_str("        <h2>What&rsquo;s Not Possible (Yet)</h2>\n");
-    out.push_str("        <p>Honest boundaries on Mazda Connect Gen-1 hardware &mdash; so you know what is waiting on reverse-engineering versus what is permanently blocked for zero-brick safety. Note that the <strong>Simulator only</strong> rows above (steering angle, PRNDL/parking brake, BCM vehicle settings, ADD HUD, live BlueZ D-Bus pairing, and door-unlock pre-wake <a class=\"cap-wire-link\" href=\"https://github.com/aeharding/mzd-kit/issues/10\" target=\"_blank\" rel=\"noopener\">#10</a>) also have wire schemas but are not yet verified on real car hardware.</p>\n");
-    out.push_str("        <div class=\"grid-2\">\n");
-
-    out.push_str("          <div class=\"card\">\n");
-    out.push_str("            <h4><span class=\"cap-status cap-gap\">Known in stock, not yet decoded</span></h4>\n");
-    out.push_str("            <ul class=\"cap-gap-list\">\n");
-    for &id in ALL_CAPABILITIES {
-        let e = capability_entry(id);
-        if e.status != VerificationStatus::KnownInStockNotDecoded {
-            continue;
-        }
-        let _ = writeln!(
-            out,
-            "              <li><strong>{}</strong> &mdash; {} ({})</li>",
-            render_inline_html(e.title),
-            render_inline_html(e.notes),
-            format_wire_ref_html(e.wire_ref),
-        );
-    }
-    out.push_str("            </ul>\n");
-    out.push_str("          </div>\n");
-
-    out.push_str("          <div class=\"card\">\n");
-    out.push_str(
-        "            <h4><span class=\"cap-status cap-no\">Not possible on Gen-1</span></h4>\n",
-    );
-    out.push_str("            <ul class=\"cap-gap-list\">\n");
-    for &id in ALL_CAPABILITIES {
-        let e = capability_entry(id);
-        if e.status != VerificationStatus::NotPossibleOnGen1 {
-            continue;
-        }
-        let _ = writeln!(
-            out,
-            "              <li><strong>{}</strong> &mdash; {} ({})</li>",
-            render_inline_html(e.title),
-            render_inline_html(e.notes),
-            format_wire_ref_html(e.wire_ref),
-        );
-    }
-    out.push_str("            </ul>\n");
-    out.push_str("          </div>\n");
-    out.push_str("        </div>\n");
-    out.push_str("      </section>\n");
+    out.push_str("    </div>\n");
+    out.push_str("  </div>\n");
     out
 }
 

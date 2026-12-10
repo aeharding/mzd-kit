@@ -65,8 +65,8 @@ Laptop Retina pixels at 18″ lie brutally about a 7.0″ `133 PPI` (`0.191 mm/p
 
 ## 6. Vivante GC2000 60.0 FPS Hardware Ceiling
 
-Live silicon runs DMABUF CarPlay at **`~15.95–16.26 ms / 16.67 ms` (`97.5%` of VSync)**:
+Optimized single-pass DMABUF CarPlay runs at **`~5 ms` GPU work (`~11 ms` headroom inside the `16.67 ms` VSync budget)** on live Gen-1 silicon — leaving comfortable margin for crisp single-pass UI, while multi-pass full-screen blended blur or a double-compositing desktop compositor quickly erodes that margin on the 2012-era GC2000:
 
-- **Strict single-pass budget:** `fullscreen_passes <= 1`, `fullscreen_blended_passes == 0`. Never stack fullscreen translucent scrims over live video.
+- **Strict single-pass budget:** `fullscreen_passes <= 1`, `fullscreen_blended_passes == 0`. Never stack fullscreen translucent scrims over live video (opt-in direct-scanout Wayland / `IPU1 DP-FG` hardware overlay is feasible future Phase 4 work).
 - **Cap blended overlay overdraw:** Keep active HUD/inline-glow blended area tiny (`<= 95k–125k px`); use scissor-clipped 1-pass quarter-res Kawase frost only over bright external video, and zero-texture solid/gradient cushions over native dark screens.
 - **Zero fake telemetry:** Never synthesize states, bars, or labels the hardware isn't genuinely reporting.

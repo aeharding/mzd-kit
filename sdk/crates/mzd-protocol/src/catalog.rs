@@ -17,103 +17,87 @@ use crate::input::{CarKey, InputKind, RotaryId};
 use crate::shm::{MzdFlags, MzdStateShm};
 use std::mem::{offset_of, size_of};
 
-/// Human-facing capability domain (organized by what an OS author cares about, not socket/opcode).
+/// Human-facing capability chapter (organized by what a Mazda owner or OS builder cares about).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CapabilityDomain {
-    DisplayAndBacklight,
-    DriverInput,
-    AudioAndBoseEq,
-    FmAmRadio,
-    BackupCamera,
-    VehicleTelemetry,
-    VehicleSettingsAndHud,
-    PowerIgnitionAndBattery,
-    BluetoothAndWifiCoex,
-    OptionalCarPlaySidecar,
-    StorageAndDiagnostics,
+    ScreenAndCamera,
+    ControlsAndTouch,
+    AudioAndRadio,
+    CarDataAndSettings,
+    PowerAndStorage,
+    WirelessAndCarPlay,
+    StillDecodingAndLimits,
 }
 
 impl CapabilityDomain {
     pub const ALL: &'static [Self] = &[
-        Self::DisplayAndBacklight,
-        Self::DriverInput,
-        Self::AudioAndBoseEq,
-        Self::FmAmRadio,
-        Self::BackupCamera,
-        Self::VehicleTelemetry,
-        Self::VehicleSettingsAndHud,
-        Self::PowerIgnitionAndBattery,
-        Self::BluetoothAndWifiCoex,
-        Self::OptionalCarPlaySidecar,
-        Self::StorageAndDiagnostics,
+        Self::ScreenAndCamera,
+        Self::ControlsAndTouch,
+        Self::AudioAndRadio,
+        Self::CarDataAndSettings,
+        Self::PowerAndStorage,
+        Self::WirelessAndCarPlay,
+        Self::StillDecodingAndLimits,
     ];
+
+    pub const fn chapter_num(self) -> &'static str {
+        match self {
+            Self::ScreenAndCamera => "01",
+            Self::ControlsAndTouch => "02",
+            Self::AudioAndRadio => "03",
+            Self::CarDataAndSettings => "04",
+            Self::PowerAndStorage => "05",
+            Self::WirelessAndCarPlay => "06",
+            Self::StillDecodingAndLimits => "07",
+        }
+    }
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::DisplayAndBacklight => "Display & Backlight",
-            Self::DriverInput => "Driver Input (Commander, Touch & SWC)",
-            Self::AudioAndBoseEq => "Audio & Bose EQ",
-            Self::FmAmRadio => "FM/AM Radio",
-            Self::BackupCamera => "Backup Camera (FMVSS 111)",
-            Self::VehicleTelemetry => "Vehicle Telemetry",
-            Self::VehicleSettingsAndHud => "Vehicle Settings (BCM) & ADD HUD",
-            Self::PowerIgnitionAndBattery => "Power, Ignition & Battery",
-            Self::BluetoothAndWifiCoex => "Bluetooth & Wi-Fi Coex",
-            Self::OptionalCarPlaySidecar => "Optional CarPlay Sidecar (cprxd)",
-            Self::StorageAndDiagnostics => "Storage & Diagnostics",
+            Self::ScreenAndCamera => "Screen & Camera",
+            Self::ControlsAndTouch => "Controls & Touch",
+            Self::AudioAndRadio => "Audio & Radio",
+            Self::CarDataAndSettings => "Car Data & Settings",
+            Self::PowerAndStorage => "Power & Storage",
+            Self::WirelessAndCarPlay => "Wireless & CarPlay",
+            Self::StillDecodingAndLimits => "Still Decoding & Limits",
         }
     }
 
     pub const fn slug(self) -> &'static str {
         match self {
-            Self::DisplayAndBacklight => "display-and-backlight",
-            Self::DriverInput => "driver-input",
-            Self::AudioAndBoseEq => "audio-and-bose-eq",
-            Self::FmAmRadio => "fm-am-radio",
-            Self::BackupCamera => "backup-camera",
-            Self::VehicleTelemetry => "vehicle-telemetry",
-            Self::VehicleSettingsAndHud => "vehicle-settings-and-hud",
-            Self::PowerIgnitionAndBattery => "power-ignition-and-battery",
-            Self::BluetoothAndWifiCoex => "bluetooth-and-wifi-coex",
-            Self::OptionalCarPlaySidecar => "optional-carplay-sidecar",
-            Self::StorageAndDiagnostics => "storage-and-diagnostics",
+            Self::ScreenAndCamera => "screen-and-camera",
+            Self::ControlsAndTouch => "controls-and-touch",
+            Self::AudioAndRadio => "audio-and-radio",
+            Self::CarDataAndSettings => "car-data-and-settings",
+            Self::PowerAndStorage => "power-and-storage",
+            Self::WirelessAndCarPlay => "wireless-and-carplay",
+            Self::StillDecodingAndLimits => "still-decoding-and-limits",
         }
     }
 
     pub const fn summary(self) -> &'static str {
         match self {
-            Self::DisplayAndBacklight => {
-                "Direct 800x480 @ 60 Hz DRM/GBM/GLES2 output, Stock 74.00.324A LVDS PWM curves, night trim, and DRM handover."
+            Self::ScreenAndCamera => {
+                "The 7-inch dashboard display, automatic backup camera, and day/night screen brightness."
             }
-            Self::DriverInput => {
-                "100 Hz LVDS capacitive multi-touch, center-console Commander dial, and steering-wheel controls."
+            Self::ControlsAndTouch => {
+                "Everything the driver touches, turns, or presses in the cabin."
             }
-            Self::AudioAndBoseEq => {
-                "Multi-stream Bose/TAU volume, music-only mute, mic bias, and 7-parameter DSP EQ."
+            Self::AudioAndRadio => {
+                "Bose and standard speakers, independent volume streams, and the built-in FM/AM tuner."
             }
-            Self::FmAmRadio => {
-                "Direct FM/AM tuning in kHz, hardware TAU seek, and RS-485 UART5 RDS metadata."
+            Self::CarDataAndSettings => {
+                "Live vehicle telemetry, headlights, customizable car preferences, and the windshield head-up display."
             }
-            Self::BackupCamera => {
-                "Dual-source GPIO43 + VIP Reverse detection, ADV7182/IPU2 60p zero-copy DMABUF video, and crash-proof DRM failover."
+            Self::PowerAndStorage => {
+                "Ignition awareness, 12 V battery protection, crash-safe settings, and safe Stock recovery."
             }
-            Self::VehicleTelemetry => {
-                "Live vehicle bus observations, honest unverified-signal caveats, and unmapped VIP frame gaps."
+            Self::WirelessAndCarPlay => {
+                "Hardware video acceleration, optional open-source Wireless CarPlay, and Wi-Fi / Bluetooth harmony."
             }
-            Self::VehicleSettingsAndHud => {
-                "Fail-closed BCM vehicle customization schema and Active Driving Display (ADD) turn-by-turn HUD."
-            }
-            Self::PowerIgnitionAndBattery => {
-                "12 V battery rail telemetry, ACC-OFF quiesce window, hardware watchdog, and boot readiness."
-            }
-            Self::BluetoothAndWifiCoex => {
-                "Single-writer TI WL1285Q SoftGemini BT/Wi-Fi coexistence and Bluetooth pairing/device management."
-            }
-            Self::OptionalCarPlaySidecar => {
-                "Zero-copy CODA960 H.264 hardware decode and the quarantined aeharding/cprxd wireless CarPlay sidecar."
-            }
-            Self::StorageAndDiagnostics => {
-                "Crash-safe Guest storage, safe Stock revert/update interlocks, flight recorder, and zero-brick boundaries."
+            Self::StillDecodingAndLimits => {
+                "Honest boundaries: features Mazda's factory software has that we haven't decoded yet, plus permanent Gen-1 hardware and safety limits."
             }
         }
     }
@@ -142,13 +126,25 @@ impl CapabilityDirection {
         }
     }
 
-    pub const fn site_chip(self) -> &'static str {
+    pub const fn human_arrow(self) -> &'static str {
         match self {
-            Self::CarToOsRead => "L1 → Guest (read)",
-            Self::CarToOsEvent => "L1 → Guest (event)",
-            Self::OsToCarWrite => "Guest → L1 (write)",
-            Self::Bidirectional => "Bidirectional",
+            Self::CarToOsRead | Self::CarToOsEvent => "Car → OS",
+            Self::OsToCarWrite => "OS → Car",
+            Self::Bidirectional => "Car ↔ OS",
         }
+    }
+
+    pub const fn direction_tooltip(self) -> &'static str {
+        match self {
+            Self::CarToOsRead => "Read live from the car",
+            Self::CarToOsEvent => "Event sent from the car to your OS",
+            Self::OsToCarWrite => "Control or output sent from your OS to the car",
+            Self::Bidirectional => "Two-way: read state and send controls",
+        }
+    }
+
+    pub const fn site_chip(self) -> &'static str {
+        self.human_arrow()
     }
 }
 
@@ -183,6 +179,16 @@ impl VerificationStatus {
             Self::SimulatorOnly => "Simulator only",
             Self::KnownInStockNotDecoded => "Known in stock, not yet decoded",
             Self::NotPossibleOnGen1 => "Not possible on Gen-1",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::VerifiedOnCar => "Verified on car",
+            Self::VerifiedOnBench => "Verified on bench",
+            Self::SimulatorOnly => "Simulator only",
+            Self::KnownInStockNotDecoded => "Still decoding",
+            Self::NotPossibleOnGen1 => "Gen-1 limit",
         }
     }
 
@@ -299,10 +305,15 @@ pub enum CapabilityId {
 pub struct CapabilityEntry {
     pub id: CapabilityId,
     pub domain: CapabilityDomain,
+    /// Crisp 2–4 word plain-English title (zero raw hex opcodes or env-var jargon).
     pub title: &'static str,
     pub direction: CapabilityDirection,
     pub status: VerificationStatus,
+    /// 1–2 short plain-English sentences understandable by any curious Mazda owner.
     pub notes: &'static str,
+    /// Concise wire/hardware note for developers & AI agents (collapsed by default on the web card,
+    /// indexed for search, and paired with `wire_ref`).
+    pub tech_note: &'static str,
     pub wire_ref: WireRef,
     pub evidence: Option<VerificationEvidence>,
     /// Optional executable `/run/mzd/*` scenario symbol in
@@ -459,14 +470,15 @@ const EV_CAM_TEST_PATTERN: VerificationEvidence = VerificationEvidence {
 /// Return the canonical [`CapabilityEntry`] for any [`CapabilityId`] (exhaustive match).
 pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
     match id {
-        // 1. Display & Backlight
+        // 01. Screen & Camera
         CapabilityId::DisplayDirectDrm => CapabilityEntry {
             id,
-            domain: CapabilityDomain::DisplayAndBacklight,
-            title: "Direct 800x480 @ 60 Hz DRM/GBM/GLES2 display",
+            domain: CapabilityDomain::ScreenAndCamera,
+            title: "Full-screen 60 fps display",
             direction: CapabilityDirection::OsToCarWrite,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Open `$MZD_DRM_DEVICE` (or use `mzd-display`); never hardcode `/dev/dri/card0` (`etnaviv` probes `card0` before `imx-drm` claims `card1`).",
+            notes: "Draw your own interface directly onto the 7-inch dashboard screen at a smooth 60 frames per second, in Rust, C, C++, or any language.",
+            tech_note: "Direct 800x480 @ 60 Hz DRM/GBM/GLES2 via `$MZD_DRM_DEVICE` or `mzd-display`; never hardcode `/dev/dri/card0` (`etnaviv` probes `card0` before `imx-drm` claims `card1`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §1",
                 protocol_anchor: "1-what-lives-in-runmzd-layer-1-only-0750-l1-binds-all",
@@ -477,11 +489,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::DisplayBacklightControl => CapabilityEntry {
             id,
-            domain: CapabilityDomain::DisplayAndBacklight,
-            title: "LVDS backlight, Day/Night curves, night trim & screen-off",
+            domain: CapabilityDomain::ScreenAndCamera,
+            title: "Day & night brightness",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Normalized `0..=100%`, Stock `74.00.324A` 11-step Day/Night curves, night trim `-5..=+5`, smooth `800 ms` screen-off dim, unbounded `u16` auto-dim timeout, and Reverse brightness floors.",
+            notes: "Set screen brightness from 0 to 100%, match Mazda's factory day and night curves, fine-tune night dimness, or smoothly fade the screen off while keeping the backup camera bright.",
+            tech_note: "Maps `0..=100%` and night trim `-5..=+5` onto Stock `74.00.324A` 11-step LVDS PWM curves (`0x0110..0x0116`), `800 ms` screen-off fade, unbounded `u16` auto-dim timeout, and Reverse brightness floors.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.3 (0x0110..0x0116)",
                 protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
@@ -494,11 +507,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::DisplayDrmFailoverHandover => CapabilityEntry {
             id,
-            domain: CapabilityDomain::DisplayAndBacklight,
-            title: "Cooperative DRM yield & crash-proof Reverse failover",
+            domain: CapabilityDomain::ScreenAndCamera,
+            title: "Automatic backup camera",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Default Guests (`caps=0`) yield DRM within `150 ms` on Reverse so `mzdd` renders `camera.shm` directly; `CmdClaimDrmMaster` atomically hands DRM back to the Guest.",
+            notes: "Even a minimal OS with zero camera code gets a working backup camera automatically in Reverse, and smoothly gets the screen back the moment you shift out.",
+            tech_note: "Default Guests (`caps=0`) yield DRM within `150 ms` on `EvtYieldDrmMaster` (`0x0012`) so `mzdd` renders `camera.shm` directly; `CmdClaimDrmMaster` (`0x0115`) returns DRM ownership cleanly.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §3 & §6.2 (0x0012, 0x0115/17)",
                 protocol_anchor: "3-hard-timing-ceilings--safe-by-default-fmvss-111-model",
@@ -511,11 +525,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::DisplaySimFramebuffer => CapabilityEntry {
             id,
-            domain: CapabilityDomain::DisplayAndBacklight,
-            title: "Simulator display framebuffer (`$MZD_SIM_DISPLAY_SHM`)",
+            domain: CapabilityDomain::ScreenAndCamera,
+            title: "Laptop simulator screen",
             direction: CapabilityDirection::OsToCarWrite,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Language-agnostic `800x480` 2-slot `XRGB8888`/`RGBA8888` SHM created only by `mzd-vm` for GUI & headless PNG screenshots; never exists on car hardware.",
+            notes: "Render your OS directly into the laptop simulator window and capture pixel-exact screenshots without spare dashboard hardware. Exists only in the simulator.",
+            tech_note: "Simulator-only `$MZD_SIM_DISPLAY_SHM` (`800x480` 2-slot `XRGB8888`/`RGBA8888` seqlock ring); never created on real car hardware.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §7.4",
                 protocol_anchor: "74-simulator-only-display-shared-memory-mzd_sim_display_shm",
@@ -526,11 +541,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::DisplayHeavyMultiPassCompositing => CapabilityEntry {
             id,
-            domain: CapabilityDomain::DisplayAndBacklight,
-            title: "Heavy multi-pass / double-composited Wayland over 60 fps video",
+            domain: CapabilityDomain::StillDecodingAndLimits,
+            title: "Heavy desktop compositing",
             direction: CapabilityDirection::OsToCarWrite,
             status: VerificationStatus::NotPossibleOnGen1,
-            notes: "Vivante GC2000 uses ~97.5% of the `16.67 ms` VSync budget on live DMABUF video; keep rendering single-pass (`fullscreen_passes <= 1`, `fullscreen_blended_passes == 0`).",
+            notes: "Direct 60 fps apps run fast with plenty of headroom, but heavy multi-pass full-screen blur or a double-compositing desktop server will strain the 2012-era graphics chip. An opt-in direct-scanout Wayland shim is planned for Phase 4.",
+            tech_note: "Single-pass DRM/GBM/GLES2 locks 60.0 fps at ~5 ms GPU (~11 ms headroom inside `16.67 ms`); avoid multi-pass full-screen blended blur (`fullscreen_passes <= 1`, `fullscreen_blended_passes == 0`). Opt-in direct-scanout Wayland / `IPU1 DP-FG` hardware overlay is feasible Phase 4 work.",
             wire_ref: WireRef::Doc {
                 label: "HARDWARE_GUIDANCE §3",
                 doc_rel_path: "HARDWARE_GUIDANCE.md#3-enclosed-dashboard-thermal-cpu--1-gib-ram-discipline",
@@ -540,14 +556,15 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             conformance_scenario: None,
         },
 
-        // 2. Driver Input
+        // 02. Controls & Touch
         CapabilityId::InputLvdsTouch => CapabilityEntry {
             id,
-            domain: CapabilityDomain::DriverInput,
-            title: "100 Hz LVDS capacitive multi-touch (4 slots, 800x480)",
+            domain: CapabilityDomain::ControlsAndTouch,
+            title: "Multi-touch screen",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "16-byte binary `input.sock` packets decoded from `/dev/ttymxc0` checksummed touch frames (`Down`, `Move`, `Up`, `Cancel`).",
+            notes: "Responsive 100 Hz capacitive multi-touch across the full 7-inch display, supporting up to four simultaneous fingers for taps, drags, and gestures.",
+            tech_note: "16-byte binary `/run/mzd/input.sock` packets decoded from `/dev/ttymxc0` checksummed touch frames (`Down`, `Move`, `Up`, `Cancel`, 4 slots at `800x480`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §5",
                 protocol_anchor: "5-runmzdinputsock--16-byte-binary-input-stream--5-µs",
@@ -558,11 +575,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::InputCommanderAndButtons => CapabilityEntry {
             id,
-            domain: CapabilityDomain::DriverInput,
-            title: "Commander rotary dial, 4-way bump/push & console keys",
+            domain: CapabilityDomain::ControlsAndTouch,
+            title: "Commander knob & buttons",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Center-console Commander rotary (`delta`), Push/Up/Down/Left/Right, plus `Nav`, `Home`, `Music`, `Back`, and `Favorites` keys.",
+            notes: "Receive every click of the center-console rotary dial, 4-way nudge and press, plus the Nav, Home, Music, Back, and Favorites console buttons.",
+            tech_note: "Decoded from Renesas VIP switch/rotary frames into 16-byte `/run/mzd/input.sock` events (`RotaryId::Commander` detent `delta` + `CarKey` console buttons).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §5",
                 protocol_anchor: "5-runmzdinputsock--16-byte-binary-input-stream--5-µs",
@@ -573,11 +591,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::InputVolumeKnobAndSwc => CapabilityEntry {
             id,
-            domain: CapabilityDomain::DriverInput,
-            title: "Volume knob & steering-wheel controls (SWC)",
+            domain: CapabilityDomain::ControlsAndTouch,
+            title: "Volume & steering buttons",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Volume knob & SWC Vol±/Mute are consumed strictly below the API by L1 into `state.shm` + `EvtAudio` + `EvtVolumeUi` (never emitted raw on `input.sock`); Track/Voice/Call keys stream on `input.sock`.",
+            notes: "Receive steering-wheel Track, Voice, and Call buttons directly, while hardware volume twists and Mute presses are handled smoothly below the API so volume never double-steps.",
+            tech_note: "Volume knob & SWC Vol±/Mute are consumed strictly below the API into `state.shm` + `EvtAudio` + `EvtVolumeUi` (never emitted raw on `input.sock`); Track/Voice/Call stream on `input.sock`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §5 & §6.6",
                 protocol_anchor: "5-runmzdinputsock--16-byte-binary-input-stream--5-µs",
@@ -590,11 +609,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::InputEscapeHatchChord => CapabilityEntry {
             id,
-            domain: CapabilityDomain::DriverInput,
-            title: "Hardware `Back + Nav` (5 s) Stock Mazda escape chord",
+            domain: CapabilityDomain::ControlsAndTouch,
+            title: "Emergency Stock escape",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "Monitored inside `mzdd` regardless of Guest state; safely reboots back into Stock Mazda Connect if a Guest hangs.",
+            notes: "Holding Back + Nav for 5 seconds always reboots safely back into factory Mazda Connect—monitored below your OS so it works even if an app freezes.",
+            tech_note: "Monitored unconditionally inside `mzdd` (`5,000 ms` hold on `Back + Nav`), independent of Guest liveness.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §3",
                 protocol_anchor: "3-hard-timing-ceilings--safe-by-default-fmvss-111-model",
@@ -604,14 +624,15 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             conformance_scenario: None,
         },
 
-        // 3. Audio & Bose EQ
+        // 03. Audio & Radio
         CapabilityId::AudioVolumeAndMute => CapabilityEntry {
             id,
-            domain: CapabilityDomain::AudioAndBoseEq,
-            title: "Multi-stream Bose/TAU volume, music-only mute & `EvtVolumeUi`",
+            domain: CapabilityDomain::AudioAndRadio,
+            title: "Volume & music-only mute",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Independent `Media`/`Nav`/`Voice`/`Call`/`Chime` volumes (`0..=63` Bose, `0..=100` Std); `mzdd` suppresses `500 ms` `0x019b` boot bursts & echoes (`EvtVolumeUi.user_initiated == false`).",
+            notes: "Control music, navigation, voice, and phone call volumes independently, and mute music without silencing directions or calls. Noisy amp startup bursts are filtered out automatically.",
+            tech_note: "`0..=63` (Bose/TAU) or `0..=100` (Standard); `mzdd` filters `500 ms` `0x019b` boot bursts & stream-switch echoes (`EvtVolumeUi.user_initiated == false`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.6",
                 protocol_anchor: "66-audio-bose-eq-evtvolumeui-and-night-trim-ranges",
@@ -624,11 +645,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::AudioFocusAndMicBias => CapabilityEntry {
             id,
-            domain: CapabilityDomain::AudioAndBoseEq,
-            title: "Audio focus priority, ducking & hands-free mic bias",
+            domain: CapabilityDomain::AudioAndRadio,
+            title: "Nav, voice & call audio",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Priority `Call > Voice > Nav|Chime > Media`; `Call`/`Voice` automatically enables `MSG_MIC_PWR_EN` (`0x004a`); `180 ms` post-nav silence hold.",
+            notes: "Switch cleanly between music, navigation prompts, voice assistants, and phone calls, automatically powering the cabin microphone whenever a call or voice session starts.",
+            tech_note: "`CmdSetAudioFocus` (`0x0103`), priority `Call > Voice > Nav|Chime > Media`; `Call`/`Voice` enables `MSG_MIC_PWR_EN` (`0x004a`) automatically with a `180 ms` post-nav silence hold.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.3 (0x0103) & §6.6",
                 protocol_anchor: "66-audio-bose-eq-evtvolumeui-and-night-trim-ranges",
@@ -639,11 +661,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::AudioBoseEq => CapabilityEntry {
             id,
-            domain: CapabilityDomain::AudioAndBoseEq,
-            title: "Bose & Standard 7-parameter DSP EQ (`CmdSetEq`)",
+            domain: CapabilityDomain::AudioAndRadio,
+            title: "Bose & tone equalizer",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Canonical bounds in `mzd-protocol`: Bass/Treble (`-6..=+6`), Fade/Balance (`-8..=+8`), SpeedVolume (`0..=7`), plus Bose-only Centerpoint & AudioPilot (`0..=1`); inspect `EvtHello.verified_eq_mask`.",
+            notes: "Adjust Bass, Treble, Fade, Balance, and speed-compensated volume—plus Bose Centerpoint and AudioPilot on Bose-equipped cars. Unsupported controls hide automatically on standard trims.",
+            tech_note: "Canonical bounds in `mzd-protocol` (`CmdSetEq` `0x0105`): Bass/Treble `-6..=+6`, Fade/Balance `-8..=+8`, SpeedVolume `0..=7`, Bose-only Centerpoint/AudioPilot `0..=1`; inspect `EvtHello.verified_eq_mask`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.6",
                 protocol_anchor: "66-audio-bose-eq-evtvolumeui-and-night-trim-ranges",
@@ -654,15 +677,14 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
                 "fn scenario_audio_eq_canonical_ranges_bose_gating_and_reverse_inhibit",
             ),
         },
-
-        // 4. FM/AM Radio
         CapabilityId::RadioTuneAndSeek => CapabilityEntry {
             id,
-            domain: CapabilityDomain::FmAmRadio,
-            title: "Direct FM/AM tune (kHz) & hardware TAU seek",
+            domain: CapabilityDomain::AudioAndRadio,
+            title: "FM & AM radio tuning",
             direction: CapabilityDirection::OsToCarWrite,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "VIP `0x01A1`/`0x0192` wire encoding + canonical regional grids (`RadioBand::region_grid`: NA silicon-verified, EU/JP enforced by `EvtHello.region`); live bus TX currently opt-in (`bus_tx_enabled`).",
+            notes: "Tune the car's built-in FM and AM tuner directly to any station frequency or seek to the next strong station, with automatic North America, Europe, and Japan channel spacing.",
+            tech_note: "VIP `0x01A1`/`0x0192` (`CmdTuneRadio`/`CmdSeekRadio`) using `RadioBand::region_grid` keyed by `EvtHello.region`; live bus TX currently opt-in (`bus_tx_enabled`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.5",
                 protocol_anchor: "65-fmam-radio-units-band-bounds-and-commands",
@@ -673,11 +695,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::RadioTunerAndRdsStatus => CapabilityEntry {
             id,
-            domain: CapabilityDomain::FmAmRadio,
-            title: "Tuner state & RS-485 UART5 RDS metadata (`PS`/`RT`/`PTY`)",
+            domain: CapabilityDomain::AudioAndRadio,
+            title: "Station name & song info",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "`EvtTuner` reports band, kHz, signal, stereo, and provisional `/dev/ttymxc4` RS-485 RDS strings; HD subchannel currently simulator-only.",
+            notes: "Read the current FM/AM frequency, signal strength, stereo lock, and live radio station and song text as it arrives over the air.",
+            tech_note: "`EvtTuner` (`0x000B`) reports band, kHz, signal, stereo, and provisional `/dev/ttymxc4` RS-485 RDS (`PS`/`RT`/`PTY`); full Stock `jciTds`/SDLP framing tracked in `#26`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 (0x000B) & §6.5",
                 protocol_anchor: "65-fmam-radio-units-band-bounds-and-commands",
@@ -687,14 +710,15 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             conformance_scenario: None,
         },
 
-        // 5. Backup Camera
+        // 01. Screen & Camera (Backup Camera items)
         CapabilityId::CameraReverseInterlock => CapabilityEntry {
             id,
-            domain: CapabilityDomain::BackupCamera,
-            title: "Dual-source Reverse detection (`GPIO43` + VIP) & camera keep-warm",
+            domain: CapabilityDomain::ScreenAndCamera,
+            title: "Reverse gear detection",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "`< 50 ns` `state.shm` `REVERSE_ACTIVE` + `EvtReverse`, `0x004b` camera power keep-warm; opt-in `CAP_REVERSE_RENDER=1` Guests are trusted while connected with immediate `0 ms` crash failover.",
+            notes: "Know the instant the car shifts into Reverse, with dual-sensor reliability and automatic camera warm-up. Apps that opt in to drawing their own Reverse screen get full control, with instant fallback if they crash.",
+            tech_note: "Fuses `GPIO43` (`0 ms`) + VIP Reverse (`180 ms` debounce) into `< 50 ns` `state.shm` `REVERSE_ACTIVE`, manages `0x004b` camera keep-warm, and trusts live `CAP_REVERSE_RENDER=1` Guests with crash failover.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §3 & §4",
                 protocol_anchor: "3-hard-timing-ceilings--safe-by-default-fmvss-111-model",
@@ -707,11 +731,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::CameraLiveVideoStreams => CapabilityEntry {
             id,
-            domain: CapabilityDomain::BackupCamera,
-            title: "Zero-copy 60p VDIC camera DMABUFs (`camera.sock`) & failover ring (`camera.shm`)",
+            domain: CapabilityDomain::ScreenAndCamera,
+            title: "Live backup camera feed",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "ADV7182/IPU2 `800x480` `RG16` DMABUF frames (4 weave / 6 VDIC 60p), `EvtCamera` NTSC/PAL lock status, plus `camera.shm` RGB565 crash-failover ring.",
+            notes: "Stream live 60 fps video straight from the rear bumper camera into your own UI if you want custom guidelines or overlays, plus live signal-lock status so you never display static.",
+            tech_note: "Zero-copy ADV7182/IPU2 `800x480` `RG16` DMABUF frames on `/run/mzd/camera.sock` (4 weave / 6 VDIC 60p), `EvtCamera` NTSC/PAL lock status, and `/run/mzd/camera.shm` failover ring.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §7.1 & §7.2",
                 protocol_anchor: "7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock",
@@ -722,11 +747,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::CameraBenchTestPattern => CapabilityEntry {
             id,
-            domain: CapabilityDomain::BackupCamera,
-            title: "Diagnostic camera test pattern (`CmdCameraTestPattern`)",
+            domain: CapabilityDomain::ScreenAndCamera,
+            title: "Camera test pattern",
             direction: CapabilityDirection::OsToCarWrite,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "Bench diagnostic helper only; `mzdd` rejects with `InhibitedByReverse` / `BlockedByInterlock` in Reverse or while moving.",
+            notes: "Turn on a built-in diagnostic test card on the workbench when no physical camera is plugged in. Automatically blocked while driving or in Reverse.",
+            tech_note: "`CmdCameraTestPattern` (`0x0170`); rejected with `InhibitedByReverse` or `BlockedByInterlock` in Reverse or while moving.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.3 (0x0170)",
                 protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
@@ -736,14 +762,15 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             conformance_scenario: None,
         },
 
-        // 6. Vehicle Telemetry
+        // 04. Car Data & Settings
         CapabilityId::TelemetryVehicleSpeed => CapabilityEntry {
             id,
-            domain: CapabilityDomain::VehicleTelemetry,
-            title: "Vehicle speed (`0.1 km/h`, VIP `0x0100`)",
+            domain: CapabilityDomain::CarDataAndSettings,
+            title: "Vehicle speed",
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "Decoded from VIP `0x0100` into `state.shm.speed_kph_x10` and `EvtVehicle`; treat `0` as stationary only alongside ACC/battery checks.",
+            notes: "Read live driving speed from the car at 0.1 km/h precision for speed-aware displays, trip meters, or parked-only safety checks.",
+            tech_note: "Decoded from VIP `0x0100` into `state.shm.speed_kph_x10` and `EvtVehicle`; treat `0` as stationary only alongside ACC and battery checks.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §4 (26..28) & §6.2 (0x000A)",
                 protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
@@ -754,11 +781,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::TelemetryIlluminationDimmer => CapabilityEntry {
             id,
-            domain: CapabilityDomain::VehicleTelemetry,
-            title: "Headlight day/night illumination & cluster dimmer (VIP `0x00e0`)",
+            domain: CapabilityDomain::CarDataAndSettings,
+            title: "Headlights & dash dimmer",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "Decoded from VIP `0x00e0` into `EvtVehicle.night_mode` / `dimmer_level` and `state.shm` `NIGHT_MODE` when policy is `Auto`.",
+            notes: "Know when the car's headlights switch to night mode and read the dashboard dimmer dial so your OS switches cleanly between day and night themes automatically.",
+            tech_note: "Decoded from VIP `0x00e0` into `EvtVehicle.night_mode` / `dimmer_level` and `state.shm` `NIGHT_MODE` when night policy is `Auto`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 (0x000A)",
                 protocol_anchor: "62-events-mzdd--guest-0x00010x0013--0x00ff",
@@ -769,11 +797,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::TelemetrySteeringAngle => CapabilityEntry {
             id,
-            domain: CapabilityDomain::VehicleTelemetry,
-            title: "Steering wheel angle (`0.1 deg`, `steering_deg_x10`)",
+            domain: CapabilityDomain::CarDataAndSettings,
+            title: "Steering wheel angle",
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Wire field exists in `state.shm` (`28..30`) and `EvtVehicle`, populated in `mzd-vm` for Reverse-guide testing; real-car VIP MsgID not yet decoded (#8).",
+            notes: "Read how far the steering wheel is turned for curved backup camera guidelines. Works in the laptop simulator today; the live car signal is still being decoded.",
+            tech_note: "`state.shm.steering_deg_x10` (`0.1°`) + `EvtVehicle` works in `mzd-vm`; real-car VIP MsgID decoding tracked in `#8`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §4 (28..30)",
                 protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
@@ -784,11 +813,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::TelemetryGearAndParkingBrake => CapabilityEntry {
             id,
-            domain: CapabilityDomain::VehicleTelemetry,
-            title: "PRNDL gear & parking brake (`gear`, `PARKING_BRAKE`)",
+            domain: CapabilityDomain::CarDataAndSettings,
+            title: "Gear & parking brake",
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Not reliably confirmed emitted on Gen-1 (6MT & trim variance); never gate safety interlocks on them — use `REVERSE_ACTIVE` for Reverse and keep `ign_run` separate from `acc_on`.",
+            notes: "Read automatic gear position (P/R/N/D) and parking brake state in the simulator. Not yet confirmed reliably across all Gen-1 trims (especially manual cars), so never rely on it for safety locks.",
+            tech_note: "`state.shm.gear` and `PARKING_BRAKE` (bit 13) are simulator-only; always use `REVERSE_ACTIVE` for Reverse and keep `ign_run` separate from `acc_on`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §4 (35, bit 13)",
                 protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
@@ -799,11 +829,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::TelemetryDriverKeyIdentity => CapabilityEntry {
             id,
-            domain: CapabilityDomain::VehicleTelemetry,
-            title: "Driver / key-fob identity (stock i-DM)",
+            domain: CapabilityDomain::StillDecodingAndLimits,
+            title: "Driver & key-fob identity",
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::KnownInStockNotDecoded,
-            notes: "Static RE points to VIP `0x0176` (`Eng_StartKey`) as best candidate; awaiting live in-car confirmation whether Gen-1 broadcasts per-key ID.",
+            notes: "Detect which key fob started the car so your OS can switch driver profiles automatically. Seen in Mazda's factory software, awaiting live in-car confirmation.",
+            tech_note: "Static RE points to VIP `0x0176` (`Eng_StartKey`) as best candidate; awaiting live in-car capture (`#7`).",
             wire_ref: WireRef::Issue {
                 label: "Issue #7",
                 number: 7,
@@ -813,11 +844,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::TelemetryUnmappedVipFrames => CapabilityEntry {
             id,
-            domain: CapabilityDomain::VehicleTelemetry,
-            title: "~100 unmapped VIP SPI car frames (doors, lights, wipers, fuel, temps, TPMS, odometer)",
+            domain: CapabilityDomain::StillDecodingAndLimits,
+            title: "~100 more car signals",
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::KnownInStockNotDecoded,
-            notes: "Real-car captures contain ~115 distinct VIP RX MsgIDs (`0x0100..0x01ff`); ~12 are decoded today. Systematic stock VBS RE & promotion tracked in #8.",
+            notes: "Doors ajar, exterior lights, wipers, seatbelts, fuel level, engine and outside temperature, tire pressure, and odometer all travel on the car bus and are being decoded systematically.",
+            tech_note: "Real-car captures contain ~115 distinct VIP RX MsgIDs (`0x0100..0x01ff`) with ~12 decoded today; systematic Stock VBS RE tracked in `#8`.",
             wire_ref: WireRef::Issue {
                 label: "Issue #8",
                 number: 8,
@@ -827,11 +859,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::TelemetryWallClockAndGpsUtc => CapabilityEntry {
             id,
-            domain: CapabilityDomain::VehicleTelemetry,
-            title: "Time source observations (`EvtTimeObservation`) & `CAP_SYS_TIME` permission",
+            domain: CapabilityDomain::CarDataAndSettings,
+            title: "Clock & GPS time",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Normalized independent observations (`Gnss`, `Rtc`, `VehicleBus`, `Sim`) with `valid`, `observed_mono_ms`, signed `utc_ms` (zero year bounds), offsets & uncertainty, plus `CONFIG_RTC_DRV_SNVS=y` and `[permissions] system_time` -> plain Linux `CAP_SYS_TIME` (`clock_settime()`). Live `/dev/rtc0` retention & `&uart3` GNSS UART await bench/in-car verification (#22).",
+            notes: "Receive separate, normalized time readings from GPS, the hardware clock, and the car—plus permission for your OS to set Linux system time directly. Works in the simulator while live RTC retention and GPS wiring await bench verification.",
+            tech_note: "Normalized `EvtTimeObservation` (`0x0014`: `Gnss`, `Rtc`, `VehicleBus`, `Sim`, signed `utc_ms` with zero year bounds, freshness & uncertainty) + `CONFIG_RTC_DRV_SNVS=y` and `[permissions] system_time` -> plain Linux `CAP_SYS_TIME` (`clock_settime()`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 & §6.8 (0x0014)",
                 protocol_anchor: "68-time-sources--plain-linux-cap_sys_time-permission",
@@ -844,11 +877,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::TelemetryCanMaintenanceReset => CapabilityEntry {
             id,
-            domain: CapabilityDomain::VehicleTelemetry,
-            title: "Vehicle maintenance intervals, dash wrench reset & i-ELOOP telemetry",
+            domain: CapabilityDomain::StillDecodingAndLimits,
+            title: "Maintenance & i-ELOOP",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::KnownInStockNotDecoded,
-            notes: "Stock Mazda Connect (`schedmaint` VBS) tracks Scheduled/Tire/Oil intervals, cluster wrench reset, and i-ELOOP over VehicleBus/BCM; not yet decoded (#25). Until car-verified, track intervals locally in `$MZD_GUEST_DIR`.",
+            notes: "View oil change, tire rotation, scheduled service reminders, and i-ELOOP energy data—and clear the dashboard maintenance wrench light. Until decoded, apps can track reminders locally.",
+            tech_note: "Stock `schedmaint` VBS module handles maintenance intervals, cluster wrench reset, and i-ELOOP over VehicleBus/BCM (`#25`); track intervals locally in `$MZD_GUEST_DIR` meanwhile.",
             wire_ref: WireRef::Issue {
                 label: "Issue #25",
                 number: 25,
@@ -856,15 +890,14 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             evidence: None,
             conformance_scenario: None,
         },
-
-        // 7. Vehicle Settings & ADD HUD
         CapabilityId::VehicleSettingsBcm => CapabilityEntry {
             id,
-            domain: CapabilityDomain::VehicleSettingsAndHud,
-            title: "BCM vehicle customization settings (`key_id 1..=10`)",
+            domain: CapabilityDomain::CarDataAndSettings,
+            title: "Car customization settings",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Typed schema covers walk-away lock, 3-blink turn signal, auto headlights, rain wipers, door locks, and HUD offsets; `mzdd` fails closed (`Unsupported`, `verified_bcm_mask = 0`) until trim-verified.",
+            notes: "Toggle factory Mazda convenience features like walk-away door locks, 3-blink turn signals, auto headlights, and rain-sensing wipers once verified on your car's trim.",
+            tech_note: "Typed schema `VehicleSettingKey` (`key_id 1..=10`); `mzdd` fails closed (`Unsupported`, `verified_bcm_mask = 0`) until trim-verified on live hardware.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.7",
                 protocol_anchor: "67-vehicle-settings-schema-and-maintenance-reminders",
@@ -875,11 +908,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::ActiveDrivingDisplayHud => CapabilityEntry {
             id,
-            domain: CapabilityDomain::VehicleSettingsAndHud,
-            title: "Active Driving Display (ADD) turn-by-turn HUD & brightness",
+            domain: CapabilityDomain::CarDataAndSettings,
+            title: "Windshield HUD (ADD)",
             direction: CapabilityDirection::OsToCarWrite,
             status: VerificationStatus::SimulatorOnly,
-            notes: "`CmdSetHudNav`, `CmdSetHudBrightness`, and `CmdClearHud` enforce TBT exclusivity and fail closed (`Unsupported`) until verified on an ADD-equipped trim.",
+            notes: "Send turn-by-turn navigation arrows, distance, speed limits, and brightness adjustments to Mazda's pop-up windshield display on equipped trims.",
+            tech_note: "`CmdSetHudNav`, `CmdSetHudBrightness`, `CmdClearHud` (`0x0130..0x0132`); enforces TBT exclusivity and fails closed (`Unsupported`) until verified on an ADD-equipped trim.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.3 (0x0130..0x0132)",
                 protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
@@ -889,14 +923,15 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             conformance_scenario: None,
         },
 
-        // 8. Power, Ignition & Battery
+        // 05. Power & Storage
         CapabilityId::PowerBatteryVoltage => CapabilityEntry {
             id,
-            domain: CapabilityDomain::PowerIgnitionAndBattery,
-            title: "12 V battery rail voltage (`battery_mv`, ATOD `0x0080`/`0x0081`)",
+            domain: CapabilityDomain::PowerAndStorage,
+            title: "12 V battery health",
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Plausibility-checked (`5.0..=20.0 V`, `0` = unknown) with `BATTERY_FRESH` (`15 s` TTL), polled every `5 s` on VIP ATOD channel 3; guards flash/revert interlocks.",
+            notes: "Monitor the car's live 12 V battery voltage with built-in freshness checks so your OS can guard updates and never drain the battery while parked.",
+            tech_note: "Polled every `5 s` on VIP ATOD ch 3 (`0x0080`/`0x0081`), plausibility-checked `5.0..=20.0 V` with `BATTERY_FRESH` (`15 s` TTL) in `state.shm.battery_mv`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §4 (24..26) & §6.2 (0x0006)",
                 protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
@@ -907,11 +942,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::PowerAccIgnitionAndQuiesce => CapabilityEntry {
             id,
-            domain: CapabilityDomain::PowerIgnitionAndBattery,
-            title: "ACC/ignition state, `power_phase`, crank-sag debounce & ACC-OFF quiesce",
+            domain: CapabilityDomain::PowerAndStorage,
+            title: "Ignition & clean shutdown",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Distinguishes ACC-only (`0x00e2 = [0x00]`) from genuine ACC-OFF (`0x0041 = [0x02]` + 6 s debounce), reports `power_phase` (`0..=5`) & `POWER_HOLD_ACTIVE`; `250 ms` flush budget inside `410 ms` USB cut; `CmdPowerHold <= 50 s`.",
+            notes: "Track accessory power, engine-run, and shutdown states without false drops during engine cranking, get warned to save before USB power cuts on key-off, or hold power up to 50 seconds after parking.",
+            tech_note: "Distinguishes ACC-only (`0x00e2=[0x00]`) from ACC-OFF (`0x0041=[0x02]` + 6 s debounce), reports `power_phase` (`0..=5`) & `POWER_HOLD_ACTIVE`, enforces `250 ms` flush inside `410 ms` USB cut and `CmdPowerHold <= 50 s`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §3 & §6.2 (0x0006, 0x0008)",
                 protocol_anchor: "3-hard-timing-ceilings--safe-by-default-fmvss-111-model",
@@ -924,11 +960,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::PowerWatchdogAndReadiness => CapabilityEntry {
             id,
-            domain: CapabilityDomain::PowerIgnitionAndBattery,
-            title: "Hardware watchdog (`DO_WDI` + VIP `0x0030`) & `CmdGuestReady`",
+            domain: CapabilityDomain::PowerAndStorage,
+            title: "Watchdog & boot health",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "`mzdd` feeds `400 ms` `DO_WDI` + VIP heartbeat unconditionally, writes `/run/mzd/healthy` on `CmdGuestReady` (keeping `/run/mzd` read-only to Guests), and tracks optional `CmdGuestHeartbeat`.",
+            notes: "Keeps the dashboard's hardware watchdog fed automatically so the car never randomly resets your OS, and records when your OS finishes booting cleanly.",
+            tech_note: "`mzdd` feeds `400 ms` `DO_WDI` + VIP `0x0030` heartbeat unconditionally, writes `/run/mzd/healthy` on `CmdGuestReady` (`0x0161`), and tracks optional `CmdGuestHeartbeat` (`0x0163`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §3 & §6.3 (0x0161, 0x0163)",
                 protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
@@ -939,11 +976,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::PowerDoorUnlockPrewake => CapabilityEntry {
             id,
-            domain: CapabilityDomain::PowerIgnitionAndBattery,
-            title: "Door-unlock / key-fob stealth pre-wake (`EvtDoorUnlockWake`)",
+            domain: CapabilityDomain::PowerAndStorage,
+            title: "Door-unlock pre-wake",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::SimulatorOnly,
-            notes: "State machine (`PREWAKE_ACTIVE`, `STEALTH_DARK`) implemented in `mzdd-core`, but real-car VIP unlock trigger is unverified (#10; bench CMU has no BCM/CAN).",
+            notes: "Wake the OS silently in the background when you unlock the doors so it's ready the instant you start the car. Works in the simulator; awaiting an in-car test to confirm if Gen-1 hardware wakes on unlock.",
+            tech_note: "`EvtDoorUnlockWake` (`0x0007`) + `PREWAKE_ACTIVE`/`STEALTH_DARK` state machine in `mzdd-core`; live in-car feasibility triage tracked in `#10`.",
             wire_ref: WireRef::Issue {
                 label: "Issue #10",
                 number: 10,
@@ -952,14 +990,15 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             conformance_scenario: None,
         },
 
-        // 9. Bluetooth & Wi-Fi Coex
+        // 06. Wireless & CarPlay
         CapabilityId::RadioCoexSingleWriter => CapabilityEntry {
             id,
-            domain: CapabilityDomain::BluetoothAndWifiCoex,
-            title: "WL1285Q single-writer BT/Wi-Fi coex (`CmdSetRadioCoex`)",
+            domain: CapabilityDomain::WirelessAndCarPlay,
+            title: "Wi-Fi & Bluetooth harmony",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "`mzdd` is the sole writer of `wl12xx/bt_coex_state`; `CmdBtStartPairing` unconditionally forces `bt_coex_state = 1` and sets `BT_PAIRING_ACTIVE`.",
+            notes: "Coordinates the shared Wi-Fi and Bluetooth antenna chip automatically so pairing a new phone never fights with active Wi-Fi streaming.",
+            tech_note: "`mzdd` is sole writer of `wl12xx/bt_coex_state` via `CmdSetRadioCoex` (`0x0157`); `CmdBtStartPairing` forces `bt_coex_state = 1` and sets `BT_PAIRING_ACTIVE`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.3 (0x0157) & §8",
                 protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
@@ -972,11 +1011,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::BluetoothPairingAndDevices => CapabilityEntry {
             id,
-            domain: CapabilityDomain::BluetoothAndWifiCoex,
-            title: "BlueZ pairing, 6-digit SSP & bonded device control",
+            domain: CapabilityDomain::WirelessAndCarPlay,
+            title: "Bluetooth phone pairing",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Protocol opcodes (`0x000C..0x000E`, `0x0150..0x0156`) and `mzdd-core` state machine work in simulator; live BlueZ D-Bus adapter wiring in `mzdd` is still pending.",
+            notes: "Open pairing windows, confirm 6-digit passkeys, and switch or forget paired phones. Works in the simulator today; live car Bluetooth adapter wiring is still in progress.",
+            tech_note: "Protocol opcodes `0x000C..0x000E` and `0x0150..0x0156` work in `mzdd-core`/`mzd-vm`; live BlueZ D-Bus adapter hookup in `mzdd` pending.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 (0x000C..0E) & §6.3 (0x0150..56)",
                 protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
@@ -985,15 +1025,14 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             evidence: None,
             conformance_scenario: None,
         },
-
-        // 10. Optional CarPlay Sidecar
         CapabilityId::VideoCoda960Decode => CapabilityEntry {
             id,
-            domain: CapabilityDomain::OptionalCarPlaySidecar,
-            title: "Zero-copy CODA960 H.264 hardware decode (`video.sock`)",
+            domain: CapabilityDomain::WirelessAndCarPlay,
+            title: "Hardware H.264 video decode",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Feed H.264 Annex-B into `/run/mzd/vpu-stream.sock` and bind zero-copy `NV12`/`YU12` DMABUF textures from `/run/mzd/video.sock` at 60 fps via `mzd-dmabuf-egl`.",
+            notes: "Decode 60 fps H.264 video streams (like Wireless CarPlay) directly in dedicated hardware so the CPU stays cool and your interface stays silky smooth.",
+            tech_note: "Write `[u32 len][H.264 Annex-B]` to `/run/mzd/vpu-stream.sock` and bind zero-copy CODA960 `NV12`/`YU12` DMABUF frames from `/run/mzd/video.sock` via `mzd-dmabuf-egl`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §7.1 & §7.3",
                 protocol_anchor: "7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock",
@@ -1004,11 +1043,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::CarPlaySidecarCprxd => CapabilityEntry {
             id,
-            domain: CapabilityDomain::OptionalCarPlaySidecar,
-            title: "Wireless CarPlay receiver sidecar (`aeharding/cprxd`)",
+            domain: CapabilityDomain::WirelessAndCarPlay,
+            title: "Wireless CarPlay receiver",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Optional pinned `mzd-pack` layer quarantined in `/run/cprxd/{control,hid}.sock` (zero JSON in `/run/mzd/*`); streams H.264 to `vpu-stream.sock`.",
+            notes: "Add open-source Wireless CarPlay as an optional plug-in layer alongside your OS—with touch, Commander knob, night mode, phone calls, and audio routing.",
+            tech_note: "Optional pinned `aeharding/cprxd` sidecar quarantined in `/run/cprxd/{control,hid}.sock` (zero JSON in `/run/mzd/*`); streams H.264 to `/run/mzd/vpu-stream.sock`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §8",
                 protocol_anchor: "8-optional-external-carplay-sidecar-runcprxd--quarantined-outside-mzd-kit",
@@ -1018,14 +1058,15 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             conformance_scenario: None,
         },
 
-        // 11. Storage & Diagnostics
+        // 05. Power & Storage (Storage & Diagnostics items)
         CapabilityId::ProtocolHandshakeAndAcks => CapabilityEntry {
             id,
-            domain: CapabilityDomain::StorageAndDiagnostics,
-            title: "Capability handshake (`EvtHello`), `Ack` & `state.shm` seqlock",
+            domain: CapabilityDomain::PowerAndStorage,
+            title: "Startup capability discovery",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "`EvtHello` advertises board ID, display size, region, verified EQ/BCM masks, and Guest storage quota; `< 50 ns` lock-free `MZDS` seqlock mirrors hot state.",
+            notes: "On startup, your OS learns exactly what the car supports—screen size, region, Bose amp, verified controls, and storage limit—and reads live car state with practically zero delay.",
+            tech_note: "`EvtHello` (`0x0001`) + fail-closed `Ack` (`0x00FF`) on `/run/mzd/hal.sock`, paired with `< 50 ns` lock-free 64-byte `MZDS` seqlock `/run/mzd/state.shm`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §4 & §6.1",
                 protocol_anchor: "61-frame-header-mzdhalhdr--struct-mzd_hal_hdr-16-b-le--tlv-framing",
@@ -1038,11 +1079,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::StorageGuestPersistence => CapabilityEntry {
             id,
-            domain: CapabilityDomain::StorageAndDiagnostics,
-            title: "Isolated crash-safe Guest storage (`$MZD_GUEST_DIR`)",
+            domain: CapabilityDomain::PowerAndStorage,
+            title: "Crash-safe user settings",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "`mzd-persist` syncs small atomic user preferences to Live-USB or double-buffered CRC32 `mmcblk0boot1` (`CmdSyncGuestStorage`); keep logs/bulk caches off eMMC (see `HARDWARE_GUIDANCE.md`).",
+            notes: "Save small preferences like themes and radio presets into a dedicated folder that survives sudden key-offs cleanly. Keep bulky logs, maps, and caches on a removable SD card or USB drive to protect internal flash.",
+            tech_note: "`mzd-persist` syncs `$MZD_GUEST_DIR` atomically to Live-USB or double-buffered CRC32 `mmcblk0boot1` (`CmdSyncGuestStorage` `0x0164`); see `docs/HARDWARE_GUIDANCE.md`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §9",
                 protocol_anchor: "9-guest-storage-varlibmzdguestid--migration-map",
@@ -1053,11 +1095,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::LifecycleStockRevertAndUpdate => CapabilityEntry {
             id,
-            domain: CapabilityDomain::StorageAndDiagnostics,
-            title: "Interlock-guarded Stock reboot, bit-exact uninstall & USB update",
+            domain: CapabilityDomain::PowerAndStorage,
+            title: "Safe Stock revert & updates",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "`EvtLifecycle` + `CmdRebootStock` / `CmdUninstall` / `CmdUsbUpdate` enforce stationary, `ACC_ON`, `>= 11.8 V`, non-Reverse, and verified-backup interlocks.",
+            notes: "Reboot back to Stock Mazda Connect, run a USB update, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up.",
+            tech_note: "`EvtLifecycle` (`0x0010`) + `CmdRebootStock`/`CmdUninstall`/`CmdUsbUpdate` (`0x0165..0x0167`) enforce stationary, `ACC_ON`, `>= 11.8 V`, non-Reverse, and verified-backup interlocks.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 (0x0010) & §6.3 (0x0165..67)",
                 protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
@@ -1068,11 +1111,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::DiagnosticsFlightRecorder => CapabilityEntry {
             id,
-            domain: CapabilityDomain::StorageAndDiagnostics,
-            title: "64 KiB diagnostic flight recorder (`CmdDumpFlightRecorder`)",
+            domain: CapabilityDomain::PowerAndStorage,
+            title: "Drive flight recorder",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "Streams bounded `64 KiB` Layer-1 ring via chunked `EvtFlightRecorder` frames (`mzdctl diag`) and sweeps Guest logs via `MZD_DRIVE_DIAG`.",
+            notes: "Capture compact drive diagnostics and hardware logs onto a plain FAT32 USB stick so you can debug issues after a drive without cables or laptops in the car.",
+            tech_note: "Streams bounded `64 KiB` Layer-1 ring via chunked `EvtFlightRecorder` (`CmdDumpFlightRecorder` `0x0168` / `mzdctl diag`) and sweeps `$MZD_GUEST_LOG_DIR` when `MZD_DRIVE_DIAG` is present.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 (0x0013) & §6.3 (0x0168)",
                 protocol_anchor: "62-events-mzdd--guest-0x00010x0013--0x00ff",
@@ -1085,11 +1129,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::DiagnosticsSimInject => CapabilityEntry {
             id,
-            domain: CapabilityDomain::StorageAndDiagnostics,
-            title: "Simulator hardware signal injection (`CmdSimInject` `0x0F00`)",
+            domain: CapabilityDomain::PowerAndStorage,
+            title: "Simulator test triggers",
             direction: CapabilityDirection::OsToCarWrite,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Drives Reverse, ACC, battery, vehicle, tuner, camera, and input in `mzd-vm` / `mzdd-sim`; real hardware `mzdd` always fails closed with `AckStatus::Unsupported`.",
+            notes: "Script fake Reverse shifts, knob twists, low-battery events, and radio stations inside the laptop simulator for automated testing. Permanently disabled on real cars.",
+            tech_note: "`CmdSimInject` (`0x0F00`) works only in `mzd-vm`/`mzdd-sim`; real hardware `mzdd` always fails closed with `AckStatus::Unsupported`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.3 (0x0F00)",
                 protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
@@ -1100,11 +1145,12 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         },
         CapabilityId::StorageProtectedInternalFlash => CapabilityEntry {
             id,
-            domain: CapabilityDomain::StorageAndDiagnostics,
-            title: "Direct writes to SPI-NOR, OCOTP eFuses, eMMC `boot0`/`rpmb`, or Stock `mmcblk0p2`",
+            domain: CapabilityDomain::StillDecodingAndLimits,
+            title: "Protected factory flash",
             direction: CapabilityDirection::OsToCarWrite,
             status: VerificationStatus::NotPossibleOnGen1,
-            notes: "Permanently locked off in Linux DTS and Kconfig (`&ecspi1`, `&ocotp`, `CONFIG_MTD`, `CONFIG_NVMEM` disabled) to enforce zero-brick safety.",
+            notes: "The factory bootloader, hardware security fuses, and stock Mazda data partitions are permanently locked read-only so a software bug can never brick your dashboard.",
+            tech_note: "`&ecspi1` (SPI-NOR `mtd0..mtd8`), `&ocotp` (eFuses), `mmcblk0boot0`/`rpmb`, and Stock `mmcblk0p2` are permanently disabled in DTS, Kconfig (`CONFIG_MTD`/`CONFIG_NVMEM` off), and CI safety gates.",
             wire_ref: WireRef::Doc {
                 label: "AGENTS.md §1",
                 doc_rel_path: "../AGENTS.md#1-zero-brick-hardware-invariants-non-negotiable",
@@ -2670,6 +2716,20 @@ mod tests {
             assert_eq!(e.id, id);
             assert!(!e.title.is_empty());
             assert!(!e.notes.is_empty());
+            assert!(!e.tech_note.is_empty());
+            // Keep human-facing titles & summaries free of raw hex opcodes, env vars, and inline code jargon.
+            assert!(
+                !e.title.contains("0x") && !e.title.contains('$') && !e.title.contains('`'),
+                "human title for {:?} should stay plain English (move wire jargon to tech_note): {:?}",
+                id,
+                e.title
+            );
+            assert!(
+                !e.notes.contains("0x") && !e.notes.contains('$') && !e.notes.contains('`'),
+                "human notes for {:?} should stay plain English (move wire jargon to tech_note): {:?}",
+                id,
+                e.notes
+            );
             if e.status.requires_evidence() {
                 let ev = e.evidence.unwrap_or_else(|| {
                     panic!(
