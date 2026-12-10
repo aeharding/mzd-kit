@@ -1,0 +1,86 @@
+# Hardware Stewardship & Footguns (`mzd-kit` Cannot Enforce These For You)
+
+`mzd-kit` enforces hard zero-brick hardware locks (zero writes to SPI-NOR, OCOTP eFuses, or Stock `mmcblk0p2`) and ships safe-by-default baselines (automatic Reverse camera takeover, clean ACC-OFF power-down, and backlight floors). Everything else—flash wear, RAM and thermal budgets, wall-clock sanity, and any safety default you explicitly override—is intentionally left to **your Guest OS** (see [`docs/NORTH_STAR.md` § Design Principles](NORTH_STAR.md#design-principles)).
+
+This guide documents the real-world physical limits and sharp edges of a Gen-1 Mazda Connect CMU so you don't rediscover them on a dashboard computer that's soldered into your car.
+
+---
+
+## 1. Protect the Soldered Internal eMMC (Use RAM + Removable SD/USB)
+
+**Do not thrash the internal eMMC.** A Gen-1 Mazda Connect CMU has a **soldered, limited-endurance eMMC** that is already years old and cannot be swapped like a Raspberry Pi SD card. Meanwhile, every Gen-1 Mazda gives you cheap, replaceable external storage right in the center console: **one factory SD card slot and two USB ports**.
+
+Keep writes strictly in the right tier:
+
+| Storage Tier | Use It For | Do NOT Put Here |
+| --- | --- | --- |
+| **`$MZD_GUEST_DIR`** *(backed by `mmcblk0boot1` A/B vault in dual-boot, or Live-USB)* | Tiny, infrequent user preferences and settings (theme, radio presets, audio/UI preferences) written **only when the user changes them** via atomic `.tmp → fsync → rename`. | Continuous logs, flight recorders, SQLite WAL churn, caches, media, offline map tiles, or timer-driven periodic writes. |
+| **`tmpfs` (RAM — `/tmp`, `/dev/shm`)** | Ephemeral caches, scratch files, short bounded ring buffers, and transient session state (strictly capped inside the 1 GiB RAM budget). | Data that must survive ACC-OFF without an explicit flush. |
+| **Removable SD Card or USB Drive** | Any frequent writes or bulk storage: flight recorders, diagnostic logs, SQLite/databases, offline vector map tiles, album art/media caches, and downloaded updates. | Demand-paged binaries or un-flushed write bursts expected to stay powered after ACC-OFF. |
+
+### Practical Storage Rules
+- **Debounce user settings:** When the driver spins the Commander knob across a brightness or EQ slider, coalesce writes—persist once after the value settles, never on every detent.
+- **Respect the `~410 ms` ACC-OFF USB/SD power-cut window:** Switched ACC drops power to external USB ports and the SD slot roughly **`410 ms` after `ACC_OFF`** (observed as early as `~130–486 ms` across hardware).
+  - When `mzdd` sends `EvtShutdownRequested`, flush `$MZD_GUEST_DIR` and any open removable-media files immediately and reply `CmdPowerdownReady` within **`250 ms`**.
+  - Never demand-page executables or shared libraries from USB/SD after ACC-OFF—when the rail drops, demand-paging triggers `SIGBUS`. Keep anything that must run during post-ACC power-hold staged in RAM (`tmpfs`/`initramfs`).
+- **Avoid unnecessary metadata writes:** Mount bulk removable storage with `noatime` where applicable, cap log rotation size, and avoid fsync-per-line logging.
+
+---
+
+## 2. Wall-Clock Time & TLS (`1970-01-01` Cold-Boot Trap)
+
+Gen-1 Mazda CMUs frequently cold-boot to **`1970-01-01`** (`CLOCK_REALTIME`) when no GPS fix is available or after a 12 V battery disconnect. Because `mzd-kit` bridges car observations without imposing opinionated wall-clock policy, a Guest granted `CAP_SYS_TIME` owns `CLOCK_REALTIME`—and Linux will let you set any representable date (even 1975).
+
+### What Breaks If the Wall Clock Is Wrong
+- **TLS certificate validation fails:** HTTPS APIs, signed OTA fetches, and protocols that rely on TLS (such as Android Auto) reject valid certificates when `CLOCK_REALTIME` is outside the certificate validity window.
+- **Token expiry & chronological logs drift:** OAuth/JWT checks and timestamped log filenames behave unpredictably across boots.
+
+### Safe Patterns
+- **Use `CLOCK_MONOTONIC` for all runtime logic:** Every animation, debounce, timeout, and watchdog should run on monotonic clocks—never wall-clock time (100% of `mzd-kit` Layer-1 safety timers are strictly monotonic).
+- **Guard TLS handshakes:** Check clock plausibility (or sync from GPS, phone time, `/dev/rtc0`, or a saved-time floor) before initiating TLS connections, and surface a clear status rather than looping silently on cert errors.
+
+---
+
+## 3. Enclosed-Dashboard Thermal, CPU & `1 GiB` RAM Discipline
+
+Your OS runs on a **quad-core i.MX6Q Cortex-A9** with a **Vivante GC2000** GLES 2.0 GPU and **`1 GiB` of shared RAM** (shared with kernel CMA allocations for the ADV7182 backup camera and CODA960 H.264 VPU, plus `tmpfs` / initramfs) inside a sealed automotive dashboard that sees hot summer cabin soak temperatures with limited cooling.
+
+- **Never busy-spin:** A tight 100% polling loop turns directly into dashboard heat, thermal throttling, and sluggish input. Block cleanly in `poll()` / `epoll()` over your DRM page-flip FD, `/run/mzd/input.sock`, and `/run/mzd/hal.sock`, and idle when nothing is animating.
+- **Stay inside the Vivante GC2000 60 Hz budget:** Live zero-copy DMABUF video consumes up to `~97.5%` of the `16.67 ms` VSync frame budget. Keep rendering strictly single-pass (`fullscreen_passes <= 1`, `fullscreen_blended_passes == 0`), pre-compile shaders at startup, avoid hot-loop heap allocations, and follow strict GLSL ES 1.00 (zero `fwidth()`, never `smoothstep(hi, lo, x)`, never pass negative bases to `pow()`).
+- **Bound every buffer and cache:** Explicitly cap in-memory caches, texture atlases, `tmpfs` scratch files, and every IPC/file read (`<= 16 KiB` control frames, bounded file reads). An unbounded read or runaway `tmpfs` log can trigger the Linux OOM killer mid-drive and starve CMA video buffers.
+- **Reap child processes:** Every `spawn()`ed helper must be waited/reaped so background tasks never accumulate zombies across multi-hour drives.
+
+---
+
+## 4. Owning Explicit Safety Opt-Outs (`CAP_REVERSE_RENDER = 1` & Brightness)
+
+Per **"Safe by default, overridable on purpose"**, a blank Guest gets automatic Reverse camera takeover, clean ACC-OFF power-down, and safe backlight floors out of the box (`CAP_REVERSE_RENDER = 0`). If your Guest explicitly opts out or claims direct control, **your OS owns the ramifications**:
+
+- **Opting into `CAP_REVERSE_RENDER = 1` (custom Reverse rendering):**
+  - `mzd-kit` trusts an explicitly opted-in live Guest with Reverse presentation (stepping back in automatically if your Guest crashes or disconnects).
+  - **You own FMVSS 111 compliance:** Preempt every UI, projection, and screen-off state at `0 ms` when `MZD_FLAG_REVERSE_ACTIVE` is set, display real live `/run/mzd/camera.sock` DMABUF frames within the `2.0 s` federal ceiling, clear to black immediately on `no_signal` (never show stale frozen video or demo/synthetic imagery on a real car), and never let unrelated inputs overwrite steering-angle guides.
+- **Brightness & screen-off overrides:**
+  - Never blank the 7″ TN-LVDS backlight to `0` while Reverse is active, and respect off-axis daytime glare / night contrast floors (see [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md)).
+- **Keep the Stock escape chord reachable:** Never fight `mzdd`'s hardware `Back + Nav` (`5 s`) escape hatch to Stock Mazda Connect.
+
+---
+
+## 5. Quick Footgun & Hardware-Limit Cheat Sheet
+
+| Trap / Hardware Reality | What Actually Happens on Gen-1 Silicon | What Your OS Should Do |
+| --- | --- | --- |
+| **`/dev/dri/card0` is NOT the display** | `etnaviv` probes first as `card0` (0 connectors); `imx-drm` claims `card1`. | Always open `$MZD_DRM_DEVICE` (or use `mzd-display`), never hardcode `/dev/dri/card0`. |
+| **`53 s` VIP ACC-OFF hard ceiling** | Renesas VIP hard-cuts power `60.0 s` after `0x0041` (`~63.8 s` post-ACC-OFF) with no software override. | Stay within `mzdd`'s `<= 50 s` `CmdPowerHold` ceiling and finish clean shutdown with margin. |
+| **`ign_run` ≠ `acc_on` & unemitted signals** | ACC-only driveways and 6MT cars have `acc_on = true` with `ign_run = false`; PRNDL gear and parking brake are not reliably emitted across all Gen-1 trims. | Never lock out ACC-ON driveways or gate safety interlocks on unverified/unemitted signals; check `EvtHello` verified masks. |
+| **Amp boot storms & echo bursts** | Mazda's Bose/TAU amp emits `~500 ms` `0x019b` boot bursts and stream-switch volume echoes. | Let `mzdd` filter them—drive volume overlays from `EvtVolumeUi` (never pop up a HUD on non-user hardware syncs). |
+| **Unverified vehicle features** | Some Gen-1 trims lack ADD HUD, Bose EQ params, or verified BCM write opcodes. | Render only capabilities reported as `Verified` in `EvtHello` (`verified_eq_mask`, `verified_bcm_mask`, `hud_support`). |
+
+---
+
+## Related Guides
+
+- [`docs/NORTH_STAR.md`](NORTH_STAR.md) — Mission, three-repo architecture, and the 7 Design Principles
+- [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) — Quickstart, simulator loop, and packaging guide
+- [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md) — 7″ TN-LVDS legibility, Commander ergonomics, and audio UX laws
+- [`docs/PROTOCOL_V1.md`](PROTOCOL_V1.md) — Exact binary `/run/mzd/*` wire contract
+- [`AGENTS.md`](../AGENTS.md) & [`boot/docs/safety-invariants.md`](../boot/docs/safety-invariants.md) — Enforced zero-brick hardware invariants

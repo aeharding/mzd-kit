@@ -4,11 +4,12 @@ Single entry point for humans and AI coding agents building a personalized, grou
 
 ---
 
-## 1. Read These 3 Core References First
+## 1. Read These 4 Core References First
 
 1. **Exact Wire Contract:** [`docs/PROTOCOL_V1.md`](PROTOCOL_V1.md) and [`sdk/include/mzd.h`](../sdk/include/mzd.h) — zero-JSON binary `/run/mzd/*` C-ABI (`0750`, Layer 1 binds every socket; Guests only `connect()` / `mmap(RO)`).
-2. **Non-Negotiable UX Laws:** [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md) — Commander spatial grammar, Bose/TAU mute-latch, zero unsolicited Volume HUD popups, ISO 15008 `>= 22 px` sunlight legibility, GC2000 `60 fps` single-pass budget, and FMVSS 111 Reverse safety.
-3. **Working Starter Template:** [`sdk/templates/hello-cmu/`](../sdk/templates/hello-cmu/) — minimal working Guest in Rust (`src/main.rs`) or C11 (`c/hello_cmu.c`) plus `mzd-guest.toml`.
+2. **Hardware Stewardship & Footguns:** [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) — protecting the soldered internal eMMC (use `tmpfs` + removable SD/USB!), the `410 ms` ACC-OFF rail drop, `1970-01-01` cold-boot clock / TLS traps, thermal / `1 GiB` RAM discipline, and owning explicit safety opt-outs.
+3. **Non-Negotiable UX Laws:** [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md) — Commander spatial grammar, Bose/TAU mute-latch, zero unsolicited Volume HUD popups, ISO 15008 `>= 22 px` sunlight legibility, GC2000 `60 fps` single-pass budget, and FMVSS 111 Reverse safety.
+4. **Working Starter Template:** [`sdk/templates/hello-cmu/`](../sdk/templates/hello-cmu/) — minimal working Guest in Rust (`src/main.rs`) or C11 (`c/hello_cmu.c`) plus `mzd-guest.toml`.
 
 ---
 
@@ -91,8 +92,9 @@ Drop an empty `MZD_DRIVE_DIAG` file on your FAT32 Live-USB / `CMUBOOT` thumb dri
 
 ---
 
-## 6. Non-Negotiable Safety Guardrails
+## 6. Non-Negotiable Safety & Hardware Stewardship
 
 - **Never touch internal flash directly:** SPI-NOR (`mtd*`, `ecspi1`), OCOTP eFuses, and Stock `mmcblk0p2` are permanently off-limits (see [`AGENTS.md`](../AGENTS.md) and [`boot/docs/safety-invariants.md`](../boot/docs/safety-invariants.md)).
+- **Don't thrash the soldered internal eMMC:** Keep `$MZD_GUEST_DIR` strictly for tiny, infrequent settings; put ephemeral scratch/caches in `tmpfs` (RAM) and frequent writes or bulk data (logs, flight recorders, SQLite, maps, media caches) on a removable **SD card or USB drive** — see [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) for all hardware footguns `mzd-kit` leaves to your OS.
 - **Always pass the safety gate** before shipping or merging changes: `./scripts/check-safety-invariants.sh --strict`.
 - **Keep emergency Stock escape intact:** Never fight `mzdd`'s hardware `Back + Nav` (`5 s`) escape chord or Reverse camera takeover.

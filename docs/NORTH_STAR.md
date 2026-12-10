@@ -40,7 +40,7 @@ These seven principles govern every `mzd-kit` API, HAL, and simulator decision:
 4. **Bridge the car; leave Linux alone.** `mzd-kit` only defines interfaces for Mazda hardware. Anything Linux already handles well (system clock, DRM, ALSA) stays plain Linux behind standard capability grants.
 5. **Keep the simulator dumb.** If `mzd-vm` has to replicate Mazda hardware quirks, the contract is leaking. Put car complexity below the boundary and verify it against real-car traces.
 6. **Be explicit about what's proven.** Mark every capability by where it has actually been verified—real car, bench, simulator, or unknown—so speculative code doesn't masquerade as supported hardware.
-7. **Document footguns, stock behavior, and unfixable bugs.** Record the original intent, what stock Mazda Connect does by default, sharp edges (like a 1975 clock breaking TLS, which is used for AA connections), and any hardware quirks `mzd-kit` cannot work around—so guest authors don't have to rediscover them.
+7. **Document footguns, stock behavior, and unfixable bugs.** Record the original intent, what stock Mazda Connect does by default, sharp edges (like a 1975 clock breaking TLS, which is used for AA connections), and any hardware quirks `mzd-kit` cannot work around—so guest authors don't have to rediscover them. *(See [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) for flash-wear, thermal/RAM, clock/TLS, and safety-override stewardship.)*
 
 ## Display, Safety & Chrome Boundary (Converged v1)
 
