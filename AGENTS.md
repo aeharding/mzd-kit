@@ -23,13 +23,29 @@ All contributors and automated tools working in `mzd-kit` **must** obey every ru
 6. **eMMC Hardware Partitions (`boot0` / `boot1` / `rpmb`):**
    - Never write to `mmcblk0boot0` or `mmcblk0rpmb`.
    - Whenever `mmcblk0boot1` is accessed, restore `EXT_CSD[179] PARTITION_ACCESS = 0` before jumping back to Stock Linux `3.0.35`.
-7. **FMVSS 111 Backup Camera Priority & Direct Display Rule:**
-   - Reverse gear (`GPIO43` / VIP Reverse) takes unconditional priority over kexec and guest apps.
-   - Guest apps render directly via DRM/GBM/GLES2 (`imx-drm` + `etnaviv`) with zero double-compositing Wayland server in front of the Vivante GC2000; `mzdd` retains crash-proof DRM-master Reverse failover.
+7. **FMVSS 111 Backup Camera Default & Direct Display Rule:**
+   - Reverse gear (`GPIO43` / VIP Reverse) takeover is **on by default, explicit opt-out**: `mzdd` preempts kexec and guest apps by default (`CAP_REVERSE_RENDER = 0`), and a guest may only override or opt out of Reverse takeover explicitly (never by omission).
+   - Guest apps render directly via DRM/GBM/GLES2 (`imx-drm` + `etnaviv`) with zero double-compositing Wayland server in front of the Vivante GC2000; `mzdd` retains crash-proof DRM-master Reverse failover by default.
 
 ---
 
-## 2. Clean-Room, Licensing & Public-Repo Hygiene
+## 2. Design Principles (Governing Every API Decision)
+
+1. **Absorb Mazda's quirks below the API.** Decoding, debouncing, and filtering hardware noise (like amp boot storms) happen once in `mzdd` so guests see clean, predictable signals.
+2. **Report observations; leave policy to the guest.** Expose each normalized source with its validity and freshness instead of picking winners or encoding taste. Hard bounds exist only for integrity/protection/system stability.
+3. **Safe by default, overridable on purpose.** An empty OS installed on the car still gets working baseline safety—reverse camera takeover, clean power-down, and backlight floors. A guest can opt out explicitly, not by omission.
+4. **Bridge the car; leave Linux alone.** `mzd-kit` only defines interfaces for Mazda hardware. Anything Linux already handles well (system clock, DRM, ALSA) stays plain Linux behind standard capability grants.
+5. **Keep the simulator dumb.** If `mzd-vm` has to replicate Mazda hardware quirks, the contract is leaking. Put car complexity below the boundary and verify it against real-car traces.
+6. **Be explicit about what's proven.** Mark every capability by where it has actually been verified—real car, bench, simulator, or unknown—so speculative code doesn't masquerade as supported hardware.
+7. **Document footguns, stock behavior, and unfixable bugs.** Record the original intent, what stock Mazda Connect does by default, sharp edges (like a 1975 clock breaking TLS, which is used for AA connections), and any hardware quirks `mzd-kit` cannot work around—so guest authors don't have to rediscover them.
+
+**Operational guardrails:**
+- **Monotonic clocks only for safety:** All Layer-1 safety logic (Reverse watchdogs, `DO_WDI`, ACC-OFF quiesce, power hold) must depend strictly on `CLOCK_MONOTONIC` — never wall-clock time — so guest-controlled clock values can never affect car safety.
+- **Convenience defaults live outside Layer 1:** Optional opinionated policies belong in optional SDK helpers guests can use, copy, or ignore — never baked into `mzdd`. Simulators (`mzd-vm`) must contain no hardware-normalization logic and must pass the `/run/mzd/*` conformance suite.
+
+---
+
+## 3. Clean-Room, Licensing & Public-Repo Hygiene
 
 1. **License:** All original code and documentation in `mzd-kit` is licensed under **`GPL-3.0-or-later`** (MIT-licensed third-party portions are explicitly attributed in `NOTICE` and `LICENSES/`). Every `.rs` and `.sh` file in `boot/`, `bsp/`, `mzdd/`, `sdk/`, and `scripts/` must carry `SPDX-License-Identifier: GPL-3.0-or-later` in lines 1–3.
 2. **Zero Proprietary Blobs or OEM Branding:**
@@ -45,7 +61,7 @@ All contributors and automated tools working in `mzd-kit` **must** obey every ru
 
 ---
 
-## 3. Mandatory Verification Gate
+## 4. Mandatory Verification Gate
 
 Before committing or opening a PR, all of the following **must** exit `0`:
 

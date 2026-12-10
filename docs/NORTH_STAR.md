@@ -30,13 +30,25 @@ Your Mazda Connect Gen-1 car (2014–2018 Mazda3, 2016–2021 Mazda6/CX-3, 2016�
   aeharding/cprxd        Standalone head-unit-agnostic GPL-3.0 CarPlay receiver (zero Mazda deps)
 ```
 
+## Design Principles
+
+These seven principles govern every `mzd-kit` API, HAL, and simulator decision:
+
+1. **Absorb Mazda's quirks below the API.** Decoding, debouncing, and filtering hardware noise (like amp boot storms) happen once in `mzdd` so guests see clean, predictable signals.
+2. **Report observations; leave policy to the guest.** Expose each normalized source with its validity and freshness instead of picking winners or encoding taste. Hard bounds exist only for integrity/protection/system stability.
+3. **Safe by default, overridable on purpose.** An empty OS installed on the car still gets working baseline safety—reverse camera takeover, clean power-down, and backlight floors. A guest can opt out explicitly, not by omission.
+4. **Bridge the car; leave Linux alone.** `mzd-kit` only defines interfaces for Mazda hardware. Anything Linux already handles well (system clock, DRM, ALSA) stays plain Linux behind standard capability grants.
+5. **Keep the simulator dumb.** If `mzd-vm` has to replicate Mazda hardware quirks, the contract is leaking. Put car complexity below the boundary and verify it against real-car traces.
+6. **Be explicit about what's proven.** Mark every capability by where it has actually been verified—real car, bench, simulator, or unknown—so speculative code doesn't masquerade as supported hardware.
+7. **Document footguns, stock behavior, and unfixable bugs.** Record the original intent, what stock Mazda Connect does by default, sharp edges (like a 1975 clock breaking TLS, which is used for AA connections), and any hardware quirks `mzd-kit` cannot work around—so guest authors don't have to rediscover them.
+
 ## Display, Safety & Chrome Boundary (Converged v1)
 
 1. **Direct DRM/GBM/GLES2 (zero double-compositing on Vivante GC2000):** Guests render directly to `imx-drm` KMS via GBM/EGL/GLES2 with zero-copy DMABUF overlays for CarPlay video and backup camera (`60.0 fps`, `< 1.7 s` kernel-to-glass).
 2. **Pure HAL + Semantic Events (Guests Own Chrome):** `mzdd` stays pure HAL — emitting deglitched semantic events (`EvtVolumeUi` with `event_origin`, `MZD_INPUT_FLAG_L1_CONSUMED`, `CmdSetNightTrim`) while Guests draw their own Volume HUD, Reverse overlays/guides, and UI without fighting an L1 compositor.
-3. **FMVSS 111 Crash-Proof DRM Failover (`CAP_REVERSE_RENDER`):** `mzdd` owns hardware Reverse (`GPIO43` + VIP SPI), `DO_WDI` + VIP `0x0030` watchdog, audio/TAU, and backlight.
-   - **Default Guests (`CAP_REVERSE_RENDER = 0`):** On Reverse, `mzdd` sends `EvtYieldDrmMaster`, waits up to `150 ms` for `CmdDrmYielded` (verifying `SO_PEERCRED`), and unconditionally renders `mzd-cam` directly via `/run/mzd/camera.shm` without killing the Guest.
-   - **Opt-In Reverse-Rendering Guests (`CAP_REVERSE_RENDER = 1`):** Guest renders zero-copy `camera.sock` DMABUFs directly (e.g. with steering trajectory guides) and must confirm `CmdReversePresented` within `250 ms` steady-state (`500 ms` grace during post-claim EGL init) — otherwise `mzdd` forcibly reclaims DRM master (`SO_PEERCRED` `SIGKILL` failover) and takes over.
+3. **FMVSS 111 Crash-Proof DRM Failover (`CAP_REVERSE_RENDER`, on by default, explicit opt-out):** `mzdd` owns hardware Reverse (`GPIO43` + VIP SPI), `DO_WDI` + VIP `0x0030` watchdog, audio/TAU, and backlight, providing baseline Reverse camera takeover by default unless a Guest explicitly opts out or claims Reverse rendering.
+   - **Default Guests (`CAP_REVERSE_RENDER = 0`):** On Reverse, `mzdd` sends `EvtYieldDrmMaster`, waits up to `150 ms` for `CmdDrmYielded` (verifying `SO_PEERCRED`), and takes over DRM to render `mzd-cam` directly via `/run/mzd/camera.shm` without killing the Guest.
+   - **Opt-In Reverse-Rendering Guests (`CAP_REVERSE_RENDER = 1`):** Guest renders zero-copy `camera.sock` DMABUFs directly (e.g. with steering trajectory guides) and must confirm `CmdReversePresented` within `250 ms` steady-state (`1,500 ms` grace during post-claim EGL init) — otherwise `mzdd` forcibly reclaims DRM master (`SO_PEERCRED` `SIGKILL` failover) and takes over.
 4. **Layer-1-Only `/run/mzd/` (`0750`):** Layer 1 binds every `/run/mzd/*` socket (including `camera.sock`, `video.sock`, `camera.shm`, and `mzdd`-owned `/run/mzd/healthy`); Guests only `connect()` and never need write access to `/run/mzd/`. Optional sidecars like `cprxd` live strictly in their own namespace (`/run/cprxd/*`).
 
 ## Roadmap
