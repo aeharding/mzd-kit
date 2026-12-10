@@ -20,9 +20,9 @@ env:
 
 jobs:
   ci:
-    name: Safety Gate, Offline Init & Daemon Tests (Linux)
+    name: Safety Gate, Offline Init, Docs, Wayland GUI & Daemon Tests (Linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,7 +39,7 @@ jobs:
       - name: Cache Cargo Build Artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install BusyBox, zstd, and Host/ARMv7 C/C++ Toolchains
+      - name: Install BusyBox, zstd, Host/ARMv7 Toolchains & Zero-X11 Headless Wayland Stack
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -48,7 +48,13 @@ jobs:
             gcc \
             g++ \
             gcc-arm-linux-gnueabihf \
-            g++-arm-linux-gnueabihf
+            g++-arm-linux-gnueabihf \
+            sway \
+            grim \
+            libwayland-client0 \
+            libxkbcommon0 \
+            fonts-dejavu-core \
+            fontconfig
 
       - name: Verify Target POSIX Scripts with BusyBox ash
         run: |
@@ -65,8 +71,10 @@ jobs:
           ./scripts/check-safety-invariants.sh --strict
           ./scripts/check-safety-invariants.sh --strict --fastboot-emmc-boot1 --skip-cargo
 
-      - name: Verify Generated Docs & Evidence Stay in Sync (cargo xtask docs --check)
-        run: cargo xtask docs --check
+      - name: Verify Generated Docs, Evidence & docs/site/ Integrity (Pages Pre-Flight)
+        run: |
+          cargo xtask docs --check
+          ./scripts/check-docs-site.sh
 
       - name: Run Offline Init, Settle, Supervisor & Base Bundle Harness
         run: ./scripts/test-offline-init.sh
@@ -95,6 +103,11 @@ jobs:
             -o "${TMP_BIN}/test_sps_policy"
           "${TMP_BIN}/test_sps_policy"
 
+      - name: Headless Wayland mzd-vm --gui Smoke Check (1x + 2x HiDPI, Zero X11)
+        run: |
+          cargo build --locked --bin mzd-vm --bin hello-cmu
+          ./scripts/test-wayland-gui-smoke.sh
+
       - name: Verify ARMv7 Clippy & Strict C/C++ Daemon Builds (-Werror)
         run: |
           cargo clippy --locked --workspace --all-targets --target armv7-unknown-linux-gnueabihf -- -D warnings
@@ -107,3 +120,81 @@ jobs:
             -Wall -Wextra -Werror -pthread \
             bsp/daemons/mzd-vpu/mzd_vpu.cpp \
             -o "${TMP_ARM}/mzd-vpu" -lm
+
+  macos:
+    name: macOS Cocoa / CGL & mzd-vm CI
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain (clippy)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          components: clippy
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Clippy & Feature-Gate Check (mzd-display, mzd-vm, hello-cmu, mzd-conformance)
+        run: |
+          cargo clippy --locked -p mzd-display -p mzd-vm -p hello-cmu -p mzd-conformance --all-targets -- -D warnings
+          cargo check --locked -p mzd-display --no-default-features
+
+      - name: Run macOS Cocoa / CGL, Simulator & Conformance Tests
+        run: |
+          cargo test --locked -p mzd-display -p mzd-vm -p hello-cmu -p mzd-conformance
+
+      - name: Smoke Test Scripted mzd-vm + hello-cmu Screenshot on macOS
+        run: |
+          cargo build --locked --bin mzd-vm --bin hello-cmu
+          TMP_MAC="$(mktemp -d /tmp/mzd-macos-smoke.XXXXXX)"
+          trap 'rm -rf "${TMP_MAC}"' EXIT
+          cat > "${TMP_MAC}/scenario.txt" <<'EOF'
+          wait-ready 10000
+          tuner fm 107900 KEXP
+          dial volume 4
+          night on 40
+          sleep 100
+          EOF
+          ./target/debug/mzd-vm run \
+            --run-dir "${TMP_MAC}/run" \
+            --data-dir "${TMP_MAC}/data" \
+            --guest-id hello-cmu \
+            --script "${TMP_MAC}/scenario.txt" \
+            --exit-after-script \
+            --screenshot-on-end "${TMP_MAC}/out.png" \
+            -- ./target/debug/hello-cmu
+          test -s "${TMP_MAC}/out.png"
+
+  armv7-abi:
+    name: ARMv7 Release ELF Link & ABI Gate (glibc <= 2.34)
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1-bullseye
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain & ARMv7 Cross-Toolchain (Debian 11 / glibc 2.31)
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            gcc-arm-linux-gnueabihf \
+            g++-arm-linux-gnueabihf \
+            libc6-dev-armhf-cross
+          rustup toolchain install "${RUST_TOOLCHAIN_VERSION}" --profile minimal --target armv7-unknown-linux-gnueabihf
+          rustup default "${RUST_TOOLCHAIN_VERSION}"
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Cross-Compile ARMv7 Release ELFs & Enforce mzd-check elf (--max-glibc 2.34)
+        run: ./scripts/check-armv7-release-abi.sh --max-glibc 2.34

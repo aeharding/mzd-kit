@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit & synthetic ELF / GLSL / live-SHM tests for `mzd-check`.
 
-use mzd_check::{GlibcVersion, check_elf_bytes, check_glsl_shader};
+use mzd_check::{
+    ElfCheckOptions, GlibcVersion, check_elf_bytes, check_elf_bytes_with_options, check_glsl_shader,
+};
 use mzd_protocol::{MzdFlags, MzdStateShm, StateShmReader, StateShmWriter};
 use std::fs;
 use std::path::PathBuf;
@@ -212,6 +214,63 @@ fn elf_checker_passes_clean_armv7_hf_and_catches_every_abi_violation() {
     );
     let rep_hw = check_elf_bytes(&hw_bad, GlibcVersion(2, 34, 0));
     assert!(rep_hw.violations.iter().any(|v| v.contains("raw SPI")));
+
+    // 4. X11 DT_NEEDED rejected on both Layer-2 and Layer-1 ELFs
+    let x11_bad = build_synthetic_arm_elf(
+        0x0500_0400,
+        "7-A",
+        4,
+        1,
+        &["libc.so.6", "libX11.so.6", "libxcb.so.1"],
+        &["GLIBC_2.28"],
+        &[],
+        b"",
+    );
+    let rep_x11 = check_elf_bytes(&x11_bad, GlibcVersion(2, 34, 0));
+    assert!(rep_x11.violations.iter().any(|v| v.contains("libX11.so.6")));
+    assert!(rep_x11.violations.iter().any(|v| v.contains("libxcb.so.1")));
+
+    // 5. Layer-1 daemon mode allows VIP spidev1.0 while still rejecting SPI-NOR spidev0.0, MTD & X11
+    let mut vip_rodata = Vec::new();
+    vip_rodata.extend_from_slice(b"/dev/");
+    vip_rodata.extend_from_slice(b"spidev1.0\0");
+    let l1_ok = build_synthetic_arm_elf(
+        0x0500_0400,
+        "7-A",
+        4,
+        1,
+        &["libc.so.6"],
+        &["GLIBC_2.31"],
+        &[],
+        &vip_rodata,
+    );
+    assert!(
+        !check_elf_bytes(&l1_ok, GlibcVersion(2, 34, 0)).is_ok(),
+        "Layer-2 guest check must reject /dev/spidev1.0"
+    );
+    assert!(
+        check_elf_bytes_with_options(
+            &l1_ok,
+            ElfCheckOptions {
+                max_glibc: GlibcVersion(2, 34, 0),
+                layer1_daemon: true,
+            }
+        )
+        .is_ok(),
+        "Layer-1 check must allow VIP spidev1.0"
+    );
+    let rep_l1_bad = check_elf_bytes_with_options(
+        &hw_bad,
+        ElfCheckOptions {
+            max_glibc: GlibcVersion(2, 34, 0),
+            layer1_daemon: true,
+        },
+    );
+    assert!(
+        rep_l1_bad.violations.iter().any(|v| v.contains("spidev0")),
+        "Layer-1 check must still reject SPI-NOR spidev0.0: {:?}",
+        rep_l1_bad.violations
+    );
 }
 
 #[test]

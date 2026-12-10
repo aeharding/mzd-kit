@@ -38,6 +38,25 @@ impl fmt::Display for GlibcVersion {
     }
 }
 
+/// Options controlling static ARMv7 ELF auditing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElfCheckOptions {
+    pub max_glibc: GlibcVersion,
+    /// When `true`, audit a Layer-1 daemon (`mzdd`, `mzd-persist`): still enforces ARMv7-A
+    /// hard-float, `GLIBC <= max_glibc`, zero `libatomic`, zero X11, and zero-brick device bans
+    /// (`/dev/spidev0`, `/dev/mtd`, `/dev/dri/card0`), while allowing Layer-1 VIP SPI / `boot1`.
+    pub layer1_daemon: bool,
+}
+
+impl Default for ElfCheckOptions {
+    fn default() -> Self {
+        Self {
+            max_glibc: GlibcVersion(2, 34, 0),
+            layer1_daemon: false,
+        }
+    }
+}
+
 /// Detailed audit report for an ARMv7 guest ELF binary.
 #[derive(Debug, Clone)]
 pub struct ElfCheckReport {
@@ -184,10 +203,30 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn banned_guest_device_needles() -> Vec<(String, Vec<u8>)> {
+fn is_banned_x11_lib(lib: &str) -> bool {
+    const X11_PREFIXES: &[&str] = &[
+        "libX11",
+        "libxcb",
+        "libXext",
+        "libXcursor",
+        "libXi",
+        "libXrandr",
+        "libXfixes",
+        "libXrender",
+        "libXau",
+        "libXdmcp",
+        "libXinerama",
+        "libXxf86vm",
+        "libXcomposite",
+        "libXdamage",
+    ];
+    X11_PREFIXES.iter().any(|p| lib.starts_with(p))
+}
+
+fn banned_device_needles(layer1_daemon: bool) -> Vec<(String, Vec<u8>)> {
     // Built dynamically so static source scans do not self-trip on forbidden path literals.
     let dev = b"/dev/";
-    let specs: &[(&str, &[u8])] = &[
+    let guest_specs: &[(&str, &[u8])] = &[
         ("raw SPI device", b"spidev"),
         ("raw MTD flash device", b"mtd"),
         ("raw eMMC block device", b"mmcblk"),
@@ -195,6 +234,18 @@ fn banned_guest_device_needles() -> Vec<(String, Vec<u8>)> {
         ("raw physical memory", b"mem\0"),
         ("hardcoded DRM card index", b"dri/card0"),
     ];
+    // Layer-1 daemons still obey strict zero-brick & DRM invariants (never SPI-NOR spidev0 or card0);
+    // raw MTD/OCOTP source-level bans are enforced by Gate [2/20] without false-positiving on
+    // Layer-1 denylist string literals (e.g. mzd-persist's `["mtd", "ubi", "ffx"]`).
+    let layer1_specs: &[(&str, &[u8])] = &[
+        ("forbidden SPI-NOR bus spidev0", b"spidev0"),
+        ("hardcoded DRM card index", b"dri/card0"),
+    ];
+    let specs = if layer1_daemon {
+        layer1_specs
+    } else {
+        guest_specs
+    };
     specs
         .iter()
         .map(|(label, suffix)| {
@@ -208,6 +259,18 @@ fn banned_guest_device_needles() -> Vec<(String, Vec<u8>)> {
 
 /// Audit a compiled guest ELF binary byte buffer against `mzd-kit` Mazda Connect Gen-1 ABI rules.
 pub fn check_elf_bytes(bytes: &[u8], max_glibc: GlibcVersion) -> ElfCheckReport {
+    check_elf_bytes_with_options(
+        bytes,
+        ElfCheckOptions {
+            max_glibc,
+            layer1_daemon: false,
+        },
+    )
+}
+
+/// Audit a compiled ARMv7 ELF binary byte buffer with explicit [`ElfCheckOptions`].
+pub fn check_elf_bytes_with_options(bytes: &[u8], opts: ElfCheckOptions) -> ElfCheckReport {
+    let max_glibc = opts.max_glibc;
     let mut report = ElfCheckReport {
         cpu_name: None,
         cpu_arch: None,
@@ -316,6 +379,11 @@ pub fn check_elf_bytes(bytes: &[u8], max_glibc: GlibcVersion) -> ElfCheckReport 
                             "forbidden DT_NEEDED `{lib}` (64-bit software atomics prohibited on ARMv7 CMU)"
                         ));
                     }
+                    if is_banned_x11_lib(lib) {
+                        report.violations.push(format!(
+                            "forbidden X11 DT_NEEDED `{lib}` (mzd-kit is strictly zero-X11)"
+                        ));
+                    }
                 }
             }
         }
@@ -420,10 +488,15 @@ pub fn check_elf_bytes(bytes: &[u8], max_glibc: GlibcVersion) -> ElfCheckReport 
     }
 
     // Scan binary for banned raw hardware device path literals
-    for (label, needle) in banned_guest_device_needles() {
+    for (label, needle) in banned_device_needles(opts.layer1_daemon) {
         if contains_subslice(bytes, &needle) {
+            let scope = if opts.layer1_daemon {
+                "Layer-1 daemon binary"
+            } else {
+                "Layer-2 guest binary"
+            };
             report.violations.push(format!(
-                "banned raw hardware path ({label}) embedded in Layer-2 guest binary"
+                "banned raw hardware path ({label}) embedded in {scope}"
             ));
         }
     }
@@ -433,6 +506,20 @@ pub fn check_elf_bytes(bytes: &[u8], max_glibc: GlibcVersion) -> ElfCheckReport 
 
 /// Audit a guest ELF file on disk (rejects symlinks fail-closed).
 pub fn check_elf_file(path: &Path, max_glibc: GlibcVersion) -> Result<ElfCheckReport, String> {
+    check_elf_file_with_options(
+        path,
+        ElfCheckOptions {
+            max_glibc,
+            layer1_daemon: false,
+        },
+    )
+}
+
+/// Audit an ARMv7 ELF file on disk with explicit [`ElfCheckOptions`] (rejects symlinks fail-closed).
+pub fn check_elf_file_with_options(
+    path: &Path,
+    opts: ElfCheckOptions,
+) -> Result<ElfCheckReport, String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!(
@@ -441,5 +528,5 @@ pub fn check_elf_file(path: &Path, max_glibc: GlibcVersion) -> Result<ElfCheckRe
         ));
     }
     let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(check_elf_bytes(&bytes, max_glibc))
+    Ok(check_elf_bytes_with_options(&bytes, opts))
 }

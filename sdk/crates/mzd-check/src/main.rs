@@ -2,8 +2,8 @@
 //! `mzd-check` CLI — Static ABI/GLSL/manifest checker & live `PROTOCOL_V1` conformance suite.
 
 use mzd_check::{
-    DEFAULT_MAX_SHM_NS, GlibcVersion, LiveCheckOptions, check_elf_file, check_glsl_file,
-    run_live_checks,
+    DEFAULT_MAX_SHM_NS, ElfCheckOptions, GlibcVersion, LiveCheckOptions, check_elf_file,
+    check_elf_file_with_options, check_glsl_file, run_live_checks,
 };
 use mzd_pack::compat::{
     CompatCheckInput, check_compatibility, discover_cargo_sdk_deps, tool_semver,
@@ -19,7 +19,7 @@ fn print_usage() {
 mzd-check {} — ABI, GLSL ES 1.00 & Live PROTOCOL_V1 Conformance Checker
 
 USAGE:
-  mzd-check elf      <BINARY> [--max-glibc 2.34]
+  mzd-check elf      <BINARY> [--max-glibc 2.34] [--layer1]
   mzd-check glsl     <FILE...>
   mzd-check manifest <mzd-guest.toml>
   mzd-check package  <mzd-guest.toml> [--binary <PATH>] [--lock <mzd-kit.lock>] [--max-glibc 2.34]
@@ -54,6 +54,7 @@ fn parse_glibc_arg(raw: &str) -> Result<GlibcVersion, String> {
 fn cmd_elf(args: &[String]) -> i32 {
     let mut bin: Option<PathBuf> = None;
     let mut max_glibc = GlibcVersion(2, 34, 0);
+    let mut layer1_daemon = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -71,6 +72,9 @@ fn cmd_elf(args: &[String]) -> i32 {
                     }
                 }
             }
+            "--layer1" => {
+                layer1_daemon = true;
+            }
             p if !p.starts_with('-') => bin = Some(PathBuf::from(p)),
             other => {
                 eprintln!("error: unknown argument `{other}`");
@@ -83,7 +87,13 @@ fn cmd_elf(args: &[String]) -> i32 {
         eprintln!("error: missing ELF binary path");
         return 2;
     };
-    match check_elf_file(&bin, max_glibc) {
+    match check_elf_file_with_options(
+        &bin,
+        ElfCheckOptions {
+            max_glibc,
+            layer1_daemon,
+        },
+    ) {
         Ok(rep) => {
             if rep.is_ok() {
                 println!(
