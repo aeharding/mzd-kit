@@ -8,8 +8,10 @@ use crate::vip::{
     linux::{open_gpio_input_file, pread_gpio_bool},
     HW_REVERSE_GPIO, HW_RS485_BUF_EN_GPIO,
 };
+use mzd_protocol::{TimeObservation, TimeSource};
 use mzdd_core::audio::{volume_to_tlv320_pcm, AudioHwTarget};
 use mzdd_core::reverse::GpioFaultFilter;
+use mzdd_core::time::civil_to_utc_ms;
 use mzdd_core::tuner::RdsLineParser;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -269,6 +271,76 @@ impl Rs485RdsPort {
             _ => Vec::new(),
         }
     }
+}
+
+/// Linux UAPI `struct rtc_time` (`<linux/rtc.h>`, 36 bytes on ARMv7/ARM64/x86_64).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LinuxRtcTime {
+    tm_sec: libc::c_int,
+    tm_min: libc::c_int,
+    tm_hour: libc::c_int,
+    tm_mday: libc::c_int,
+    tm_mon: libc::c_int,
+    tm_year: libc::c_int,
+    tm_wday: libc::c_int,
+    tm_yday: libc::c_int,
+    tm_isdst: libc::c_int,
+}
+
+/// `_IOR('p', 0x09, struct rtc_time)` (`0x80247009` on ARM/ARM64/x86_64 Linux).
+const RTC_RD_TIME: libc::Ioctl = 0x8024_7009u32 as libc::Ioctl;
+pub const RTC0_DEV_PATH: &str = "/dev/rtc0";
+
+/// Strictly read-only probe of Linux hardware RTC (`/dev/rtc0`, i.MX6Q SNVS RTC) via `RTC_RD_TIME`.
+///
+/// Reports the raw hardware observation honestly with zero opinionated date filtering (even `1970-01-01`
+/// is reported as-is so Guests decide policy). Returns `None` when the device node is absent.
+/// Layer 1 NEVER calls `RTC_SET_TIME` or `clock_settime()`.
+pub fn read_rtc_observation(path: &Path, observed_mono_ms: u64) -> Option<TimeObservation> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(TimeObservation::invalid(TimeSource::Rtc, observed_mono_ms)),
+    };
+    let mut rt = LinuxRtcTime::default();
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), RTC_RD_TIME, &mut rt) };
+    if rc != 0 {
+        return Some(TimeObservation::invalid(TimeSource::Rtc, observed_mono_ms));
+    }
+    let year = 1900i32.checked_add(rt.tm_year);
+    let month = u32::try_from(rt.tm_mon + 1).ok();
+    let day = u32::try_from(rt.tm_mday).ok();
+    let hour = u32::try_from(rt.tm_hour).ok();
+    let min = u32::try_from(rt.tm_min).ok();
+    let sec = u32::try_from(rt.tm_sec).ok();
+    let utc_ms = match (year, month, day, hour, min, sec) {
+        (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s)) => {
+            civil_to_utc_ms(y, mo, d, h, mi, s, 0)
+        }
+        _ => None,
+    };
+    match utc_ms {
+        Some(ms) => Some(TimeObservation {
+            source: TimeSource::Rtc,
+            valid: true,
+            observed_mono_ms,
+            utc_ms: Some(ms),
+            utc_offset_min: None,
+            dst_offset_min: None,
+            uncertainty_ms: Some(1_000),
+        }),
+        None => Some(TimeObservation::invalid(TimeSource::Rtc, observed_mono_ms)),
+    }
+}
+
+/// Read-only boot observation from `/dev/rtc0` (returns `None` when `/dev/rtc0` is absent).
+pub fn read_rtc0_observation(observed_mono_ms: u64) -> Option<TimeObservation> {
+    read_rtc_observation(Path::new(RTC0_DEV_PATH), observed_mono_ms)
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 //! and board-specific HAL adapters (such as `mzd-hal-mazda-gen1`).
 
 use mzd_protocol::{
-    AudioEqParam, AudioStream, IgnitionState, MzdInputEvent, RadioBand, VehicleGear,
+    AudioEqParam, AudioStream, IgnitionState, MzdInputEvent, RadioBand, TimeObservation,
+    VehicleGear,
 };
 
 /// Normalized hardware event emitted upward by a board HAL into [`crate::engine::MzdCoreEngine`].
@@ -43,6 +44,8 @@ pub enum HwBusEvent {
         broadcast_src: u8,
         current_src: u8,
     },
+    /// Independent normalized time observation (RTC, GNSS, or vehicle bus).
+    TimeObservation(TimeObservation),
 }
 
 /// Board-neutral outbound hardware bus command translated by the board HAL into wire frames.

@@ -198,6 +198,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0011` | `EvtVolumeUi` | `8 B` | `display_stream`, `latched_stream`, `level`, `max_level`, `music_muted`, `user_initiated` (`1`=driver action, `0`=silent HW sync), `event_origin` (`0`=UserKnob, `1`=UserSwc, `2`=UserMute, `3`=HwSync) |
 | `0x0012` | `EvtYieldDrmMaster` | `4 B` | `reason:u8` (`1`=Reverse, `2`=Recovery), `deadline_ms:u16` (cooperative drop budget, e.g. `150 ms`) |
 | `0x0013` | `EvtFlightRecorder` | `12 B` | `chunk_index:u16`, `total_chunks:u16`, `total_entries:u32`, `dropped_entries:u32` + `FLIGHT_LOG` TLV |
+| `0x0014` | `EvtTimeObservation` | `32 B` | `utc_ms:i64`, `observed_mono_ms:u64`, `uncertainty_ms:u32`, `utc_offset_min:i16`, `dst_offset_min:i16`, `source:u8` (`0..=4`), `flags:u8` (`valid/has_offset/has_dst/has_uncertainty`) |
 | `0x00FF` | `Ack` | `0 B` | Header carries `status`, `id`, and `PERSISTED` flag + opt `DETAIL_TEXT` TLV |
 <!-- generated:protocol-hal-events:end -->
 
@@ -307,6 +308,20 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 
 - **Trim gating (`EvtHello.verified_bcm_mask`):** Bit `(1u32 << (key_id as u16))` is set **only** when a trim profile registers that setting with `CapabilitySupport::Verified`. `mzdd-core` starts fail-closed (`verified_bcm_mask = 0`, `bcm_live_tx = false`); `CmdSetVehicleSetting` (`0x0140`) rejects with `InhibitedByReverse` in Reverse, `Unsupported` when unregistered, `DisabledByPolicy` when `live_tx == false`, and `InvalidValue` on `Bool`/`Int` kind mismatch. Render only settings present in `EvtHello.verified_bcm_mask` / `EvtHello.vehicle_settings`.
 - **Maintenance Reminders & i-ELOOP:** Mazda's Stock `schedmaint` VBS / BCM maintenance intervals, cluster wrench reset, and i-ELOOP frames are not yet decoded in `PROTOCOL_V1` (tracked in `#25`). Until verified, persist oil, tire-rotation, and service intervals (date or locally tracked mileage) as plain atomic files in `$MZD_GUEST_DIR` (`/var/lib/mzd/guest/<id>/`).
+
+### 6.8 Time Sources & Plain-Linux `CAP_SYS_TIME` Permission
+
+`mzd-kit` separates **time observations** (car/hardware facts) from **system clock policy** (plain Linux):
+
+- **No custom set-clock HAL opcode:** Guests that want to set `CLOCK_REALTIME` or `/dev/rtc0` declare `[permissions] system_time = true` in `mzd-guest.toml`.
+  - **Default (`system_time = false`):** Layer 1 launches the Guest via `mzdctl exec-guest` (permanently dropping `CAP_SYS_TIME` from `CapBnd`/`CapEff`/`CapPrm`; `mzd-vm --docker` passes `--cap-drop=SYS_TIME`), so `clock_settime(CLOCK_REALTIME, ...)` fails with `EPERM`.
+  - **Opt-in (`system_time = true`):** Layer 1 preserves Linux `CAP_SYS_TIME` (`mzd-vm --docker --allow-sys-time` passes `--cap-add=SYS_TIME`), and the Guest calls standard Linux `clock_settime(CLOCK_REALTIME, ...)` / `settimeofday()` / `/dev/rtc0` ioctls directly (any representable date is allowed — including `1975` — while all Layer-1 safety timers remain strictly on `CLOCK_MONOTONIC`).
+- **Independent observations (`EvtTimeObservation`, `0x0014`, 32 B):** Layer 1 reports each source independently without choosing a winner, replaying the latest observation per active source on `hal.sock` connect:
+  - `source` (`TimeSource` / `MZD_TIME_SRC_*`): `0`=`Unknown`, `1`=`Gnss` (NMEA-0183 UTC with 1024-week GPS rollover normalized below the API; live Mazda Gen-1 UART remains unverified until hardware confirmation), `2`=`Rtc` (read-only `/dev/rtc0` i.MX6Q SNVS RTC probe), `3`=`VehicleBus`, `4`=`Sim`. Phone/CarPlay time originates independently from `cprxd` (`/run/cprxd/control.sock` `time_observation` with identical field semantics).
+  - `utc_ms: i64`: signed Unix epoch ms (`1970-01-01T00:00:00Z`, negative pre-1970 and 1975 allowed; zero opinionated year bounds).
+  - `observed_mono_ms: u64`: `CLOCK_MONOTONIC` ms at RX (immune to `CLOCK_REALTIME` steps; compute age & forward projection via `now_mono_ms - observed_mono_ms`).
+  - `flags`: `bit 0`=`VALID` (`0` = source lost / unavailable), `bit 1`=`HAS_UTC_OFFSET` (total local-minus-UTC minutes including DST), `bit 2`=`HAS_DST_OFFSET` (DST component minutes), `bit 3`=`HAS_UNCERTAINTY` (`±uncertainty_ms`).
+- **Optional Guest-side helper (outside Layer 1):** `mzd_protocol::time_helper` (`TimePolicyTracker`, `set_system_clock_utc_ms`) is an optional convenience helper Guests may use, customize, copy, or ignore.
 
 ---
 

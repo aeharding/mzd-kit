@@ -375,7 +375,30 @@ CONFIG_CRYPTO_DEV_FSL_CAAM_RNG_API=y
 # CONFIG_HWMON is not set
 # CONFIG_NEW_LEDS is not set
 # CONFIG_PWM is not set
-# CONFIG_RTC_CLASS is not set
+# Hardware i.MX6Q SNVS RTC (/dev/rtc0) — zero NVMEM/OCOTP pull-in (CONFIG_RTC_NVMEM stays off)
+# Note: CONFIG_RTC_SYSTOHC stays disabled so Guests own clock/RTC write policy explicitly (#22).
+CONFIG_RTC_CLASS=y
+CONFIG_RTC_HCTOSYS=y
+CONFIG_RTC_HCTOSYS_DEVICE="rtc0"
+# CONFIG_RTC_SYSTOHC is not set
+CONFIG_RTC_INTF_SYSFS=y
+CONFIG_RTC_INTF_DEV=y
+# CONFIG_RTC_INTF_PROC is not set
+# CONFIG_RTC_INTF_DEV_UIE_EMUL is not set
+CONFIG_RTC_DRV_SNVS=y
+# Disable unused imx_v6_v7_defconfig I2C/PMIC/MXC RTC drivers to preserve Split-TOOB zImage headroom
+# CONFIG_RTC_DRV_DS1307 is not set
+# CONFIG_RTC_DRV_ISL1208 is not set
+# CONFIG_RTC_DRV_PCF8523 is not set
+# CONFIG_RTC_DRV_PCF8563 is not set
+# CONFIG_RTC_DRV_M41T80 is not set
+# CONFIG_RTC_DRV_BD70528 is not set
+# CONFIG_RTC_DRV_RC5T619 is not set
+# CONFIG_RTC_DRV_RV3029C2 is not set
+# CONFIG_RTC_DRV_DA9063 is not set
+# CONFIG_RTC_DRV_MC13XXX is not set
+# CONFIG_RTC_DRV_MXC is not set
+# CONFIG_RTC_DRV_MXC_V2 is not set
 # CONFIG_EXTCON is not set
 # CONFIG_EXTCON_USB_GPIO is not set
 CONFIG_MULTIPLEXER=y

@@ -11,6 +11,7 @@ use crate::power::{
 };
 use crate::prefs::HwPrefs;
 use crate::reverse::{DualSourceReverse, VipReverseDebouncer};
+use crate::time::TimeSourceRegistry;
 use crate::tuner::{OemBusTxPolicy, OemControls, TunerController};
 use mzd_protocol::{
     AckStatus, AudioStream, BluetoothDevice, CameraSignalState, CarKey, DrmYieldReason,
@@ -117,6 +118,7 @@ pub struct MzdCoreEngine {
     pub cam_pwr: CameraPowerPolicy,
     pub escape_hatch: EscapeHatchDetector,
     pub flight: FlightRecorder,
+    pub time_sources: TimeSourceRegistry,
 
     bus_last_rx_ms: Option<u64>,
     speed_kph_x10: u16,
@@ -204,6 +206,7 @@ impl MzdCoreEngine {
             cam_pwr: CameraPowerPolicy::default(),
             escape_hatch: EscapeHatchDetector::default(),
             flight,
+            time_sources: TimeSourceRegistry::default(),
             bus_last_rx_ms: None,
             speed_kph_x10: 0,
             steering_deg_x10: 0,
@@ -441,7 +444,7 @@ impl MzdCoreEngine {
     }
 
     pub fn initial_events(&self, now_ms: u64) -> Vec<HalEvent> {
-        vec![
+        let mut events = vec![
             self.power.to_hal_event(now_ms),
             self.backlight.to_hal_event(self.is_drm_failover_active()),
             self.audio.to_hal_event(now_ms),
@@ -458,7 +461,9 @@ impl MzdCoreEngine {
             self.tuner.to_hal_event(),
             self.bluetooth_event(),
             self.lifecycle_event(now_ms),
-        ]
+        ];
+        events.extend(self.time_sources.replay_events());
+        events
     }
 
     pub fn snapshot(&self, now_ms: u64) -> StateSnapshot {
@@ -1108,6 +1113,13 @@ impl MzdCoreEngine {
                         broadcast_src: *broadcast_src,
                         current_src: *current_src,
                     });
+                }
+                HwBusEvent::TimeObservation(obs) => {
+                    let mut normalized = *obs;
+                    if normalized.observed_mono_ms == 0 {
+                        normalized.observed_mono_ms = now_ms;
+                    }
+                    out.hal_events.push(self.time_sources.record(normalized));
                 }
             }
         }
@@ -1801,6 +1813,12 @@ impl MzdCoreEngine {
                     standard,
                     power_good,
                 });
+            }
+            SimInject::TimeObservation(mut obs) => {
+                if obs.observed_mono_ms == 0 {
+                    obs.observed_mono_ms = now_ms;
+                }
+                out.hal_events.push(self.time_sources.record(obs));
             }
         }
     }

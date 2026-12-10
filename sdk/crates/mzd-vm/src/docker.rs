@@ -26,6 +26,9 @@ pub struct DockerRunSpec {
     pub memory: String,
     pub cpus: String,
     pub pids_limit: String,
+    /// When `true` (`[permissions] system_time = true`), pass `--cap-add=SYS_TIME`; otherwise
+    /// explicitly pass `--cap-drop=SYS_TIME` so Guests without the permission cannot set time.
+    pub allow_sys_time: bool,
     pub guest_cmd: Vec<String>,
 }
 
@@ -42,6 +45,7 @@ impl DockerRunSpec {
             memory: DEFAULT_MEMORY.to_string(),
             cpus: DEFAULT_CPUS.to_string(),
             pids_limit: DEFAULT_PIDS_LIMIT.to_string(),
+            allow_sys_time: false,
             guest_cmd: Vec::new(),
         }
     }
@@ -93,6 +97,11 @@ pub fn build_docker_args(spec: &DockerRunSpec) -> Result<Vec<String>, String> {
         format!("--cpus={}", spec.cpus),
         format!("--pids-limit={}", spec.pids_limit),
         "--security-opt=no-new-privileges".to_string(),
+        if spec.allow_sys_time {
+            "--cap-add=SYS_TIME".to_string()
+        } else {
+            "--cap-drop=SYS_TIME".to_string()
+        },
     ];
 
     if let Some(ref cname) = spec.container_name {

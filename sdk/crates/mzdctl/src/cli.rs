@@ -3,8 +3,8 @@
 
 use mzd_protocol::{
     AudioEqParam, AudioStream, CameraSignalState, CarKey, HalCommand, IgnitionState, InputPhase,
-    MzdInputEvent, NightModePolicy, RadioBand, ReverseSource, RotaryId, SimInject, VehicleGear,
-    VideoStandard, INPUT_FLAG_SIM, MAX_PLAUSIBLE_BATTERY_MV,
+    MzdInputEvent, NightModePolicy, RadioBand, ReverseSource, RotaryId, SimInject, TimeObservation,
+    TimeSource, VehicleGear, VideoStandard, INPUT_FLAG_SIM, MAX_PLAUSIBLE_BATTERY_MV,
 };
 use std::path::PathBuf;
 
@@ -33,6 +33,11 @@ pub enum Action {
     },
     /// One or more binary HAL commands executed sequentially with ACK verification.
     Commands(Vec<HalCommand>),
+    /// Layer-1 Guest launcher enforcing `[permissions] system_time` (`CAP_SYS_TIME`) before `execvp`.
+    ExecGuest {
+        allow_sys_time: bool,
+        argv: Vec<String>,
+    },
 }
 
 /// Parse error with concise actionable message.
@@ -84,6 +89,8 @@ COMMANDS:
                                       Control Bluetooth pairing/devices
   coex <wifi|bt>                      Set WL1285Q radio coex priority
   reboot-stock                        Request safe reboot to Stock OS
+  exec-guest [--allow-sys-time] -- <CMD> [ARGS...]
+                                      Exec guest with Linux CAP_SYS_TIME stripped unless opted in
   inject <target> [args...]           Simulator injection (0x0F00, mzd-vm / simulator only):
     inject reverse <on|off> [--source gpio|vip|sim]
     inject acc <on|off> [off|acc|run|start]
@@ -96,6 +103,7 @@ COMMANDS:
     inject wake
     inject night <on|off> [dimmer_level]
     inject camera <unknown|no-signal|locked> [ntsc|pal] [on|off]
+    inject time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [--offset-min N] [--dst-min N] [--uncertainty-ms N]
 "
 }
 
@@ -104,6 +112,18 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, ParseError> {
     let mut timeout_ms: u64 = DEFAULT_TIMEOUT_MS;
     let mut json = false;
     let mut rest: Vec<&str> = Vec::with_capacity(args.len());
+
+    // Special-case `exec-guest` immediately so `-- <GUEST_CMD> [ARGS...]` passes flags like
+    // `--help`, `--json`, `-r`, `-t` verbatim to the Guest without global CLI interception.
+    if args.first().map(String::as_str) == Some("exec-guest") {
+        let action = parse_exec_guest(&args[1..])?;
+        return Ok(ParsedCli {
+            run_dir,
+            timeout_ms,
+            json,
+            action,
+        });
+    }
 
     // First pass: extract global flags wherever they appear, preserving negative numbers as args.
     let mut i = 0;
@@ -522,6 +542,7 @@ fn parse_inject(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
         }
         "night" => parse_inject_night(sub),
         "camera" => parse_inject_camera(sub),
+        "time" => parse_inject_time(sub),
         other => Err(err(format!("unknown inject target '{other}'"))),
     }
 }
@@ -849,6 +870,133 @@ fn parse_inject_camera(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
         standard,
         power_good,
     })])
+}
+
+fn parse_exec_guest(args: &[String]) -> Result<Action, ParseError> {
+    let mut allow_sys_time = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--allow-sys-time" => {
+                allow_sys_time = true;
+                i += 1;
+            }
+            "--" => {
+                let argv = args[i + 1..].to_vec();
+                if argv.is_empty() {
+                    return Err(err(
+                        "usage: mzdctl exec-guest [--allow-sys-time] -- <CMD> [ARGS...]",
+                    ));
+                }
+                return Ok(Action::ExecGuest {
+                    allow_sys_time,
+                    argv,
+                });
+            }
+            other if other.starts_with('-') => {
+                return Err(err(format!("unknown exec-guest option: {other}")));
+            }
+            _ => {
+                let argv = args[i..].to_vec();
+                return Ok(Action::ExecGuest {
+                    allow_sys_time,
+                    argv,
+                });
+            }
+        }
+    }
+    Err(err(
+        "usage: mzdctl exec-guest [--allow-sys-time] -- <CMD> [ARGS...]",
+    ))
+}
+
+fn parse_inject_time(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    if args.len() < 2 {
+        return Err(err(
+            "usage: mzdctl inject time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [--offset-min N] [--dst-min N] [--uncertainty-ms N]",
+        ));
+    }
+    let source = match args[0].to_ascii_lowercase().as_str() {
+        "gnss" | "gps" => TimeSource::Gnss,
+        "rtc" => TimeSource::Rtc,
+        "vehicle-bus" | "vehicle_bus" | "bus" => TimeSource::VehicleBus,
+        "sim" => TimeSource::Sim,
+        "unknown" => TimeSource::Unknown,
+        other => {
+            return Err(err(format!(
+                "invalid time source '{other}' (expected gnss|rtc|vehicle-bus|sim)"
+            )));
+        }
+    };
+    let raw_utc = args[1];
+    let (valid, utc_ms) =
+        if raw_utc.eq_ignore_ascii_case("invalid") || raw_utc.eq_ignore_ascii_case("none") {
+            (false, None)
+        } else {
+            let ms: i64 = raw_utc.parse().map_err(|_| {
+                err(format!(
+                    "invalid utc_ms '{raw_utc}' (expected i64 or 'invalid')"
+                ))
+            })?;
+            (true, Some(ms))
+        };
+
+    let mut utc_offset_min: Option<i16> = None;
+    let mut dst_offset_min: Option<i16> = None;
+    let mut uncertainty_ms: Option<u32> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i] {
+            "--offset-min" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --offset-min"))?;
+                let m: i16 = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --offset-min '{val}'")))?;
+                utc_offset_min = Some(m);
+                i += 2;
+            }
+            "--dst-min" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --dst-min"))?;
+                let m: i16 = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --dst-min '{val}'")))?;
+                dst_offset_min = Some(m);
+                i += 2;
+            }
+            "--uncertainty-ms" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing value for --uncertainty-ms"))?;
+                let u: u32 = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --uncertainty-ms '{val}'")))?;
+                uncertainty_ms = Some(u);
+                i += 2;
+            }
+            other => {
+                return Err(err(format!("unknown inject time option: {other}")));
+            }
+        }
+    }
+
+    let obs = if valid {
+        TimeObservation {
+            source,
+            valid: true,
+            observed_mono_ms: 0,
+            utc_ms,
+            utc_offset_min,
+            dst_offset_min,
+            uncertainty_ms,
+        }
+    } else {
+        TimeObservation::invalid(source, 0)
+    };
+    Ok(vec![HalCommand::SimInject(SimInject::TimeObservation(obs))])
 }
 
 fn parse_touch_slot(s: &str) -> Result<u8, ParseError> {

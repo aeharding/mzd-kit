@@ -14,6 +14,7 @@ pub mod power;
 pub mod prefs;
 pub mod reverse;
 pub mod server;
+pub mod time;
 pub mod tuner;
 
 use std::fmt;

@@ -291,6 +291,7 @@ struct mzd_input_event {
 #define MZD_OP_EVT_VOLUME_UI          0x0011u
 #define MZD_OP_EVT_YIELD_DRM_MASTER   0x0012u
 #define MZD_OP_EVT_FLIGHT_RECORDER    0x0013u
+#define MZD_OP_EVT_TIME_OBSERVATION   0x0014u
 #define MZD_OP_ACK                    0x00FFu
 
 /* Commands (Guest -> mzdd) */
@@ -346,6 +347,7 @@ struct mzd_input_event {
 #define MZD_SIM_INJECT_TUNER          8u
 #define MZD_SIM_INJECT_AMP_PROFILE    9u
 #define MZD_SIM_INJECT_CAMERA_SIGNAL  10u
+#define MZD_SIM_INJECT_TIME_OBSERVATION 11u
 
 /* 4-byte-aligned Netlink-style TLV tags */
 #define MZD_TLV_DETAIL_TEXT        0x0001u
@@ -467,6 +469,18 @@ struct mzd_input_event {
 #define MZD_VOL_ORIGIN_USER_SWC  1u
 #define MZD_VOL_ORIGIN_USER_MUTE 2u
 #define MZD_VOL_ORIGIN_HW_SYNC   3u
+
+/* EvtTimeObservation sources & flags */
+#define MZD_TIME_SRC_UNKNOWN     0u
+#define MZD_TIME_SRC_GNSS        1u
+#define MZD_TIME_SRC_RTC         2u
+#define MZD_TIME_SRC_VEHICLE_BUS 3u
+#define MZD_TIME_SRC_SIM         4u
+
+#define MZD_TIME_FLAG_VALID           (1u << 0)
+#define MZD_TIME_FLAG_HAS_UTC_OFFSET  (1u << 1)
+#define MZD_TIME_FLAG_HAS_DST_OFFSET  (1u << 2)
+#define MZD_TIME_FLAG_HAS_UNCERTAINTY (1u << 3)
 
 #define MZD_HELLO_CAP_BACKUP_CAMERA (1u << 0)
 #define MZD_HELLO_CAP_CARPLAY       (1u << 1)
@@ -645,6 +659,17 @@ struct mzd_evt_flight_recorder {
     uint16_t total_chunks;    /* 2..4  total chunks (>= 1) */
     uint32_t total_entries;   /* 4..8  total recorded events */
     uint32_t dropped_entries; /* 8..12 dropped due to 64 KiB cap */
+};
+
+struct mzd_evt_time_observation {
+    int64_t  utc_ms;           /*  0..8  signed Unix epoch ms (valid iff MZD_TIME_FLAG_VALID) */
+    uint64_t observed_mono_ms; /*  8..16 CLOCK_MONOTONIC ms at RX */
+    uint32_t uncertainty_ms;   /* 16..20 +/- half-width ms (valid iff MZD_TIME_FLAG_HAS_UNCERTAINTY) */
+    int16_t  utc_offset_min;   /* 20..22 total local-UTC offset min incl. DST (valid iff HAS_UTC_OFFSET) */
+    int16_t  dst_offset_min;   /* 22..24 DST offset component min (valid iff HAS_DST_OFFSET) */
+    uint8_t  source;           /* 24     MZD_TIME_SRC_* */
+    uint8_t  flags;            /* 25     MZD_TIME_FLAG_* */
+    uint8_t  _reserved[6];     /* 26..32 0 */
 };
 
 struct mzd_cmd_set_volume {
@@ -861,6 +886,13 @@ MZD_STATIC_ASSERT(sizeof(struct mzd_evt_lifecycle) == 8, "mzd_evt_lifecycle must
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_volume_ui) == 8, "mzd_evt_volume_ui must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_yield_drm) == 4, "mzd_evt_yield_drm must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_flight_recorder) == 12, "mzd_evt_flight_recorder must be 12 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_time_observation) == 32, "mzd_evt_time_observation must be 32 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_time_observation, observed_mono_ms) == 8, "time_obs observed_mono_ms offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_time_observation, uncertainty_ms) == 16, "time_obs uncertainty_ms offset must be 16");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_time_observation, utc_offset_min) == 20, "time_obs utc_offset_min offset must be 20");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_time_observation, dst_offset_min) == 22, "time_obs dst_offset_min offset must be 22");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_time_observation, source) == 24, "time_obs source offset must be 24");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_time_observation, flags) == 25, "time_obs flags offset must be 25");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_set_volume) == 4, "mzd_cmd_set_volume must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_screen_off_timeout) == 4, "mzd_cmd_screen_off_timeout must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_night_trim) == 4, "mzd_cmd_night_trim must be 4 bytes");

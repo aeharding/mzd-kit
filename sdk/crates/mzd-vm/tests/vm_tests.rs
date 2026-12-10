@@ -246,12 +246,20 @@ fn docker_args_enforce_cortex_a9_cgroups_and_guest_contract() {
     assert!(args.contains(&"--cpus=2".to_string()));
     assert!(args.contains(&"--pids-limit=256".to_string()));
     assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
+    assert!(args.contains(&"--cap-drop=SYS_TIME".to_string()));
+    assert!(!args.contains(&"--cap-add=SYS_TIME".to_string()));
     assert!(args.contains(&"MZD_RUN_DIR=/run/mzd".to_string()));
     assert!(args.contains(&"MZD_GUEST_ID=hello-cmu".to_string()));
     assert!(args.contains(&"MZD_GUEST_DIR=/var/lib/mzd/guest/hello-cmu".to_string()));
     assert!(args.contains(&"MZD_DRM_DEVICE=virtual:800x480@60".to_string()));
     assert!(args.contains(&"MZD_SIM_DISPLAY_SHM=/run/mzd/display.shm".to_string()));
     assert!(args.contains(&"linux/arm/v7".to_string()));
+
+    // Explicit opt-in (`allow_sys_time = true`) grants CAP_SYS_TIME inside Docker.
+    spec.allow_sys_time = true;
+    let optin_args = build_docker_args(&spec).expect("build docker args optin");
+    assert!(optin_args.contains(&"--cap-add=SYS_TIME".to_string()));
+    assert!(!optin_args.contains(&"--cap-drop=SYS_TIME".to_string()));
 }
 
 #[test]

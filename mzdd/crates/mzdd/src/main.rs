@@ -266,7 +266,12 @@ fn main() {
     };
 
     // Step 2 (< 5 ms): map state.shm (0640) + bind input.sock + hal.sock BEFORE VIP/LVDS settle!
-    let engine = MzdCoreEngine::new(cfg, Arc::clone(&dual_rev));
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut engine = MzdCoreEngine::new(cfg, Arc::clone(&dual_rev));
+    #[cfg(target_os = "linux")]
+    if let Some(rtc_obs) = mzd_hal_mazda_gen1::linux_hw::read_rtc0_observation(0) {
+        let _ = engine.time_sources.record(rtc_obs);
+    }
     // Keep LVDS dark (0) at boot until DRM modeset completes (`CmdGuestReady` or `DRM_FAILOVER`).
     let desired_pwm = Arc::new(AtomicU16::new(engine.effective_lvds_pwm()));
     let lvds_wake_gen = Arc::new(AtomicU32::new(0));

@@ -21,16 +21,18 @@ use mzd_protocol::{
     endpoint_path, AckStatus, AudioEqParam, AudioStream, CarKey, DrmYieldReason, HalAck, HalClient,
     HalCommand, HalEvent, HalFlags, HalFrame, HalHello, IgnitionState, InputClient, InputKind,
     InputPhase, MzdFlags, MzdHalHdr, MzdInputEvent, NightModePolicy, PowerPhase, RadioBand,
-    ReverseSource, RotaryId, ShutdownReason, SimInject, StateShmReader, VehicleRegion,
-    VolumeEventOrigin, VolumeUiEvent, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD,
-    DRM_YIELD_TIMEOUT_MS, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, HAL_SOCK_FILE,
-    HEALTHY_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
+    ReverseSource, RotaryId, ShutdownReason, SimInject, StateShmReader, TimeObservation,
+    TimeSource, VehicleRegion, VolumeEventOrigin, VolumeUiEvent, AMP_MAX_VOLUME_BOSE,
+    AMP_MAX_VOLUME_STANDARD, DRM_YIELD_TIMEOUT_MS, GUEST_CAP_REVERSE_RENDER,
+    GUEST_QUIESCE_BUDGET_MS, HAL_SOCK_FILE, HEALTHY_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
 };
 use mzd_vm::sim_server::SimServerHandle;
+use mzdd_core::bus::HwBusEvent;
 use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
 use mzdd_core::power::{PowerConfig, ACC_OFF_DEBOUNCE_MS};
 use mzdd_core::reverse::DualSourceReverse;
 use mzdd_core::server::{merge_step, MzdRuntimeServer};
+use mzdd_core::time::{civil_to_utc_ms, NmeaTimeParser};
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
@@ -65,6 +67,7 @@ enum CarStimulus {
     AccOn,
     AmpProfile { bose_amp: bool },
     Illumination { night_mode: bool, dimmer_level: u8 },
+    TimeObservation(TimeObservation),
 }
 
 trait ConformanceBackend {
@@ -79,6 +82,7 @@ trait ConformanceBackend {
 enum TraceHwStim {
     VipWire([u8; VIP_FRAME_LEN]),
     GpioReverse(bool),
+    TimeObs(TimeObservation),
     AdvanceAndTick(u64),
 }
 
@@ -169,6 +173,15 @@ impl RealMzddBackend {
                             TraceHwStim::GpioReverse(engaged) => {
                                 let now_ms = server.monotonic_ms();
                                 merge_step(&mut agg, server.engine.on_gpio43_edge(engaged, now_ms));
+                            }
+                            TraceHwStim::TimeObs(obs) => {
+                                let now_ms = server.monotonic_ms();
+                                merge_step(
+                                    &mut agg,
+                                    server
+                                        .engine
+                                        .on_bus_events(&[HwBusEvent::TimeObservation(obs)], now_ms),
+                                );
                             }
                             TraceHwStim::AdvanceAndTick(delta_ms) => {
                                 clock_offset.fetch_add(delta_ms, Ordering::AcqRel);
@@ -339,6 +352,9 @@ impl ConformanceBackend for RealMzddBackend {
                         .encode(),
                 ));
             }
+            CarStimulus::TimeObservation(obs) => {
+                self.push_stim(TraceHwStim::TimeObs(obs));
+            }
         }
     }
 
@@ -498,6 +514,9 @@ impl ConformanceBackend for MzdVmBackend {
                     night_mode,
                     dimmer_level,
                 });
+            }
+            CarStimulus::TimeObservation(obs) => {
+                self.send_inject(SimInject::TimeObservation(obs));
             }
         }
     }
@@ -1469,6 +1488,75 @@ fn scenario_bluetooth_pairing_coex_override_and_unicast_flight_recorder(
     );
 }
 
+fn scenario_time_observations_multi_source_replay_invalidation_and_1975_bounds(
+    b: &mut dyn ConformanceBackend,
+) {
+    let ctx = b.name();
+    let (mut hal, _, _) = connect_hal(b.run_dir());
+
+    // 1. Report GNSS (2026) and RTC (1975-06-15 — proves ZERO opinionated year bounds!)
+    //    independently without picking a winner in Layer 1.
+    let gnss_in = TimeObservation {
+        source: TimeSource::Gnss,
+        valid: true,
+        observed_mono_ms: 1_234,
+        utc_ms: Some(1_765_315_200_000),
+        utc_offset_min: None,
+        dst_offset_min: None,
+        uncertainty_ms: Some(100),
+    };
+    let rtc_1975 = TimeObservation {
+        source: TimeSource::Rtc,
+        valid: true,
+        observed_mono_ms: 1_250,
+        utc_ms: Some(172_065_600_000), // 1975-06-15T12:00:00Z
+        utc_offset_min: Some(-360),
+        dst_offset_min: Some(60),
+        uncertainty_ms: Some(1_000),
+    };
+
+    b.stimulate(CarStimulus::TimeObservation(gnss_in));
+    let got_gnss = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::TimeObservation(o) if o.source == TimeSource::Gnss => Some(*o),
+        _ => None,
+    });
+    assert_eq!(got_gnss, gnss_in, "[{ctx}]");
+
+    b.stimulate(CarStimulus::TimeObservation(rtc_1975));
+    let got_rtc = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::TimeObservation(o) if o.source == TimeSource::Rtc => Some(*o),
+        _ => None,
+    });
+    assert_eq!(got_rtc, rtc_1975, "[{ctx}]");
+
+    // 2. Newly connecting Guest immediately receives replay of BOTH independent sources
+    //    preserving original observed_mono_ms!
+    let (mut late_cli, _, _) = connect_hal(b.run_dir());
+    let mut replayed = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline && replayed.len() < 2 {
+        match late_cli.try_recv() {
+            Ok(Some(HalFrame::Event(HalEvent::TimeObservation(o)))) => replayed.push(o),
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("[{ctx}] late client replay failed: {e}"),
+        }
+    }
+    assert!(
+        replayed.contains(&gnss_in) && replayed.contains(&rtc_1975),
+        "[{ctx}] late client must replay both GNSS and RTC observations (got: {replayed:?})"
+    );
+
+    // 3. Explicit invalidation on GNSS emits valid=false while leaving RTC intact!
+    let gnss_lost = TimeObservation::invalid(TimeSource::Gnss, 2_500);
+    b.stimulate(CarStimulus::TimeObservation(gnss_lost));
+    let got_inv = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::TimeObservation(o) if o.source == TimeSource::Gnss && !o.valid => Some(*o),
+        _ => None,
+    });
+    assert_eq!(got_inv, gnss_lost, "[{ctx}]");
+}
+
 // ── Test Macro: Run Every Conformance Scenario Against BOTH Real `mzdd` & `mzd-vm` ───────────
 
 macro_rules! conformance_test {
@@ -1527,6 +1615,10 @@ conformance_test!(tuner_na_bounds_and_seek, scenario_tuner_na_bounds_and_seek);
 conformance_test!(
     bluetooth_pairing_coex_override_and_unicast_flight_recorder,
     scenario_bluetooth_pairing_coex_override_and_unicast_flight_recorder
+);
+conformance_test!(
+    time_observations_multi_source_replay_invalidation_and_1975_bounds,
+    scenario_time_observations_multi_source_replay_invalidation_and_1975_bounds
 );
 
 // ── Hardware-Specific Trace Proof: Mazda Quirks Are Absorbed Below `/run/mzd/*` ──────────────
@@ -1592,4 +1684,22 @@ fn mzdd_absorbs_mazda_hardware_quirks_below_api() {
             "crank-sag ACC dropout (< 6 s) must NEVER emit EvtShutdownRequested"
         );
     }
+
+    // 5. GNSS NMEA-0183 1024-week GPS rollover (2006 -> unfolded to 2026) absorbed below API!
+    let mut nmea = NmeaTimeParser::default();
+    let body = "GPRMC,153045.250,A,4304.38,N,08924.07,W,0.0,0.0,250806,,,A";
+    let csum = body.bytes().fold(0u8, |acc, c| acc ^ c);
+    let sentence = format!("${body}*{csum:02X}\r\n");
+    let parsed = nmea.push_bytes(sentence.as_bytes(), 9_000);
+    assert_eq!(parsed.len(), 1);
+    b.push_stim(TraceHwStim::TimeObs(parsed[0]));
+    let got_gnss = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::TimeObservation(o) if o.source == TimeSource::Gnss => Some(*o),
+        _ => None,
+    });
+    assert!(got_gnss.valid);
+    assert_eq!(
+        got_gnss.utc_ms,
+        civil_to_utc_ms(2026, 4, 10, 15, 30, 45, 250)
+    );
 }

@@ -1150,3 +1150,58 @@ fn version_compatibility_matrix_and_mismatch_warnings() {
         String::from_utf8_lossy(&pack_out.stderr)
     );
 }
+
+#[test]
+fn system_time_permission_controls_cap_sys_time_enforcement_in_guest_launcher() {
+    let tmp = TempDir::new("sys-time-perm");
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(&guest_dir).unwrap();
+    fs::write(guest_dir.join("app"), make_arm32_elf(256)).unwrap();
+
+    // 1. Default (`system_time` omitted or false): launcher drops CAP_SYS_TIME via `mzdctl exec-guest`.
+    let raw_default = "[guest]\nid = \"app\"\nname = \"App\"\nentrypoint = \"app\"\n\n[runtime]\nprotocol_version = 1\n";
+    let parsed_default = parse_guest_manifest(raw_default).unwrap();
+    assert!(!parsed_default.permissions.system_time);
+    let cpio_default = mzd_pack::build_guest_overlay_cpio(
+        &guest_dir,
+        &parsed_default,
+        raw_default.as_bytes(),
+        false,
+    )
+    .unwrap();
+    let entries_default = parse_newc_entries(&cpio_default).unwrap();
+    let sh_default = std::str::from_utf8(
+        entries_default
+            .iter()
+            .find(|e| e.name == "etc/mzd/guest-start.sh")
+            .unwrap()
+            .data,
+    )
+    .unwrap();
+    assert!(
+        sh_default.contains("exec /usr/bin/mzdctl exec-guest -- '/bin/mzd-guest'"),
+        "default guest-start.sh must strip CAP_SYS_TIME via mzdctl exec-guest: {sh_default}"
+    );
+
+    // 2. Explicit opt-in (`[permissions] system_time = true`): launcher preserves CAP_SYS_TIME.
+    let raw_optin = "[guest]\nid = \"app\"\nname = \"App\"\nentrypoint = \"app\"\n\n[runtime]\nprotocol_version = 1\n\n[permissions]\nsystem_time = true\n";
+    let parsed_optin = parse_guest_manifest(raw_optin).unwrap();
+    assert!(parsed_optin.permissions.system_time);
+    let cpio_optin =
+        mzd_pack::build_guest_overlay_cpio(&guest_dir, &parsed_optin, raw_optin.as_bytes(), false)
+            .unwrap();
+    let entries_optin = parse_newc_entries(&cpio_optin).unwrap();
+    let sh_optin = std::str::from_utf8(
+        entries_optin
+            .iter()
+            .find(|e| e.name == "etc/mzd/guest-start.sh")
+            .unwrap()
+            .data,
+    )
+    .unwrap();
+    assert!(
+        sh_optin.contains("system_time = true -> CAP_SYS_TIME granted")
+            && !sh_optin.contains("mzdctl exec-guest"),
+        "system_time=true guest-start.sh must preserve CAP_SYS_TIME: {sh_optin}"
+    );
+}

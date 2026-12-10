@@ -38,6 +38,9 @@ pub struct GuestPermissions {
     pub camera_sock: bool,
     pub video_sock: bool,
     pub carplay_sock: bool,
+    /// Opt-in Linux `CAP_SYS_TIME` grant so the Guest may set `CLOCK_REALTIME` via standard
+    /// `clock_settime(2)` / `/dev/rtc0` (default `false`: Layer 1 strips `CAP_SYS_TIME`).
+    pub system_time: bool,
 }
 
 /// Declarative sidecar layer requested in `mzd-guest.toml` (`[[layers]]`).
@@ -973,6 +976,9 @@ pub fn parse_guest_manifest_with_options(
             ("permissions", "video_sock") => permissions.video_sock = parse_bool(v, line_no, key)?,
             ("permissions", "carplay_sock") => {
                 permissions.carplay_sock = parse_bool(v, line_no, key)?
+            }
+            ("permissions", "system_time") => {
+                permissions.system_time = parse_bool(v, line_no, key)?
             }
             (sec, other) => {
                 return Err(PackManifestError(format!(

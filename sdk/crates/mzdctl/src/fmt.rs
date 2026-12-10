@@ -8,7 +8,7 @@ use mzd_protocol::{
     AckStatus, AudioEqParam, AudioStream, CarKey, DrmYieldReason, GuestStorageBacking, HalAck,
     HalEvent, HalFrame, HalHello, IgnitionState, InputKind, InputPhase, InterlockBlock, MzdFlags,
     MzdInputEvent, PowerPhase, RadioBand, ReverseSource, RotaryId, ShutdownReason, StateSnapshot,
-    VehicleGear, VehicleRegion, VehicleSettingValue, VideoStandard, VolumeEventOrigin,
+    TimeSource, VehicleGear, VehicleRegion, VehicleSettingValue, VideoStandard, VolumeEventOrigin,
     INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
     INPUT_FLAG_WAKE_CONSUMED,
 };
@@ -44,6 +44,16 @@ pub fn power_phase_name(p: PowerPhase) -> &'static str {
         PowerPhase::PowerHold => "power_hold",
         PowerPhase::Quiescing => "quiescing",
         PowerPhase::PoweringDown => "powering_down",
+    }
+}
+
+pub fn time_source_name(src: TimeSource) -> &'static str {
+    match src {
+        TimeSource::Unknown => "unknown",
+        TimeSource::Gnss => "gnss",
+        TimeSource::Rtc => "rtc",
+        TimeSource::VehicleBus => "vehicle_bus",
+        TimeSource::Sim => "sim",
     }
 }
 
@@ -779,6 +789,24 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
             chunk_index + 1,
             text.len()
         ),
+        HalEvent::TimeObservation(obs) => format!(
+            "[hal]   time_observation source={} valid={} mono_ms={} utc_ms={} utc_offset_min={} dst_offset_min={} uncertainty_ms={}",
+            time_source_name(obs.source),
+            obs.valid,
+            obs.observed_mono_ms,
+            obs.utc_ms
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".into()),
+            obs.utc_offset_min
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".into()),
+            obs.dst_offset_min
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".into()),
+            obs.uncertainty_ms
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".into()),
+        ),
     }
 }
 
@@ -1028,5 +1056,29 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             "{{\"source\":\"hal\",\"type\":\"flight_recorder\",\"chunk_index\":{chunk_index},\"total_chunks\":{total_chunks},\"total_entries\":{total_entries},\"dropped_entries\":{dropped_entries},\"text\":{}}}",
             json_escape(text)
         ),
+        HalEvent::TimeObservation(obs) => {
+            let utc = obs
+                .utc_ms
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into());
+            let off = obs
+                .utc_offset_min
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into());
+            let dst = obs
+                .dst_offset_min
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into());
+            let unc = obs
+                .uncertainty_ms
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into());
+            format!(
+                "{{\"source\":\"hal\",\"type\":\"time_observation\",\"time_source\":{},\"valid\":{},\"observed_mono_ms\":{},\"utc_ms\":{utc},\"utc_offset_min\":{off},\"dst_offset_min\":{dst},\"uncertainty_ms\":{unc}}}",
+                json_escape(time_source_name(obs.source)),
+                obs.valid,
+                obs.observed_mono_ms,
+            )
+        }
     }
 }

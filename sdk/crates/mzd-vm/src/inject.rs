@@ -9,7 +9,8 @@ use crate::render::capture_screenshot;
 use mzd_protocol::{
     AckStatus, CameraSignalState, CarKey, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient,
     HalCommand, HalFrame, IgnitionState, InputPhase, MzdInputEvent, RadioBand, ReverseSource,
-    RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, VehicleGear, VideoStandard, endpoint_path,
+    RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, TimeObservation, TimeSource, VehicleGear,
+    VideoStandard, endpoint_path,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -263,6 +264,64 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                 radio_text: None,
             }))
         }
+        "time" => {
+            if tokens.len() < 3 {
+                return Err(
+                    "usage: time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [utc_offset_min] [dst_offset_min] [uncertainty_ms]"
+                        .to_string(),
+                );
+            }
+            let source = match tokens[1] {
+                "gnss" | "gps" => TimeSource::Gnss,
+                "rtc" => TimeSource::Rtc,
+                "vehicle-bus" | "vehicle_bus" | "bus" => TimeSource::VehicleBus,
+                "sim" => TimeSource::Sim,
+                "unknown" => TimeSource::Unknown,
+                other => {
+                    return Err(format!(
+                        "invalid time source '{other}' (gnss|rtc|vehicle-bus|sim)"
+                    ));
+                }
+            };
+            let obs = if tokens[2].eq_ignore_ascii_case("invalid")
+                || tokens[2].eq_ignore_ascii_case("none")
+            {
+                TimeObservation::invalid(source, 0)
+            } else {
+                let utc_ms: i64 = tokens[2]
+                    .parse()
+                    .map_err(|_| format!("invalid utc_ms '{}' (i64 or 'invalid')", tokens[2]))?;
+                let parse_opt_i16 =
+                    |tok: Option<&&str>, name: &str| -> Result<Option<i16>, String> {
+                        match tok.copied() {
+                            None | Some("-" | "none") => Ok(None),
+                            Some(s) => s
+                                .parse::<i16>()
+                                .map(Some)
+                                .map_err(|_| format!("invalid {name} '{s}'")),
+                        }
+                    };
+                let utc_offset_min = parse_opt_i16(tokens.get(3), "utc_offset_min")?;
+                let dst_offset_min = parse_opt_i16(tokens.get(4), "dst_offset_min")?;
+                let uncertainty_ms = match tokens.get(5).copied() {
+                    None | Some("-" | "none") => None,
+                    Some(s) => Some(
+                        s.parse::<u32>()
+                            .map_err(|_| format!("invalid uncertainty_ms '{s}'"))?,
+                    ),
+                };
+                TimeObservation {
+                    source,
+                    valid: true,
+                    observed_mono_ms: 0,
+                    utc_ms: Some(utc_ms),
+                    utc_offset_min,
+                    dst_offset_min,
+                    uncertainty_ms,
+                }
+            };
+            Ok(SimAction::Inject(SimInject::TimeObservation(obs)))
+        }
         "screenshot" => {
             let raw = tokens
                 .get(1)
@@ -294,7 +353,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
             Ok(SimAction::WaitReady { timeout_ms })
         }
         other => Err(format!(
-            "unknown inject command '{other}' (try: wait-ready, reverse, acc, door-wake, battery, vehicle, night, dial, button, touch, bose, camera, tuner, screenshot, sleep)"
+            "unknown inject command '{other}' (try: wait-ready, reverse, acc, door-wake, battery, vehicle, night, dial, button, touch, bose, camera, tuner, time, screenshot, sleep)"
         )),
     }
 }

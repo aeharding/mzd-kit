@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `mzdctl` — Zero-bloat CLI for `/run/mzd/{state.shm,input.sock,hal.sock}`.
 
+pub mod caps;
 pub mod cli;
 pub mod fmt;
 
@@ -97,6 +98,10 @@ pub fn execute<W1: Write, W2: Write>(
             let timeout = Duration::from_millis(cli.timeout_ms);
             run_commands(&run_dir, cmds, timeout, cli.json, stdout)
         }
+        Action::ExecGuest {
+            allow_sys_time,
+            argv,
+        } => caps::exec_guest(*allow_sys_time, argv),
     }
 }
 
@@ -624,6 +629,80 @@ mod tests {
             Action::Commands(vec![HalCommand::SeekRadio { up: false }])
         );
 
+        // `exec-guest` MUST forward Guest flags like `--help`, `--json`, `-r` verbatim!
+        let p = parse_args(&svec(&[
+            "exec-guest",
+            "--",
+            "/bin/mzd-guest",
+            "--help",
+            "--json",
+            "-r",
+            "/tmp/x",
+        ]))
+        .unwrap();
+        assert_eq!(
+            p.action,
+            Action::ExecGuest {
+                allow_sys_time: false,
+                argv: svec(&["/bin/mzd-guest", "--help", "--json", "-r", "/tmp/x"]),
+            }
+        );
+
+        let p = parse_args(&svec(&[
+            "exec-guest",
+            "--allow-sys-time",
+            "--",
+            "/bin/mzd-guest",
+        ]))
+        .unwrap();
+        assert_eq!(
+            p.action,
+            Action::ExecGuest {
+                allow_sys_time: true,
+                argv: svec(&["/bin/mzd-guest"]),
+            }
+        );
+
+        // `inject time` parses valid (including 1975 + negative offset) and `invalid`.
+        let p = parse_args(&svec(&[
+            "inject",
+            "time",
+            "gnss",
+            "172065600000",
+            "--offset-min",
+            "-360",
+            "--dst-min",
+            "60",
+            "--uncertainty-ms",
+            "250",
+        ]))
+        .unwrap();
+        assert_eq!(
+            p.action,
+            Action::Commands(vec![HalCommand::SimInject(
+                mzd_protocol::SimInject::TimeObservation(mzd_protocol::TimeObservation {
+                    source: mzd_protocol::TimeSource::Gnss,
+                    valid: true,
+                    observed_mono_ms: 0,
+                    utc_ms: Some(172_065_600_000),
+                    utc_offset_min: Some(-360),
+                    dst_offset_min: Some(60),
+                    uncertainty_ms: Some(250),
+                })
+            )])
+        );
+
+        let p = parse_args(&svec(&["inject", "time", "rtc", "invalid"])).unwrap();
+        assert_eq!(
+            p.action,
+            Action::Commands(vec![HalCommand::SimInject(
+                mzd_protocol::SimInject::TimeObservation(mzd_protocol::TimeObservation::invalid(
+                    mzd_protocol::TimeSource::Rtc,
+                    0,
+                ))
+            )])
+        );
+
         assert_eq!(
             parse_args(&svec(&["bt", "pair"])).unwrap().action,
             Action::Commands(vec![HalCommand::BtStartPairing])
@@ -1082,6 +1161,15 @@ mod tests {
                 dropped_entries: 0,
                 text: "0000000001ms boot\n".into(),
             }),
+            HalFrame::Event(HalEvent::TimeObservation(mzd_protocol::TimeObservation {
+                source: mzd_protocol::TimeSource::Gnss,
+                valid: true,
+                observed_mono_ms: 4_200,
+                utc_ms: Some(1_765_315_200_000),
+                utc_offset_min: Some(-360),
+                dst_offset_min: Some(0),
+                uncertainty_ms: Some(100),
+            })),
             HalFrame::Event(HalEvent::Lifecycle {
                 storage: GuestStorageBacking::Boot1,
                 can_reboot_stock: true,

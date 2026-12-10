@@ -1822,8 +1822,8 @@ cargo run --release --bin mzd-pack -- pack \
           <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">41</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="car" aria-pressed="false">Verified on car <span class="cap-count">18</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false">Verified on bench <span class="cap-count">9</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false">Simulator only <span class="cap-count">8</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false">Known in stock, not yet decoded <span class="cap-count">4</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false">Simulator only <span class="cap-count">9</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false">Known in stock, not yet decoded <span class="cap-count">3</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="not-possible" aria-pressed="false">Not possible on Gen-1 <span class="cap-count">2</span></button>
         </div>
         <label class="cap-search-wrap">
@@ -2068,12 +2068,12 @@ cargo run --release --bin mzd-pack -- pack \
                   <td>Real-car captures contain ~115 distinct VIP RX MsgIDs (<code>0x0100..0x01ff</code>); ~12 are decoded today. Systematic stock VBS RE &amp; promotion tracked in #8.</td>
                   <td class="cap-wire"><a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/8" target="_blank" rel="noopener">Issue #8</a></td>
                 </tr>
-                <tr class="cap-row" data-status="stock-gap" data-search="vehicle telemetry wall-clock time (snvs rtc) &amp; gnss/gps utc known in stock, not yet decoded linux 7.3.7 currently omits `config_rtc_drv_snvs` and `&amp;uart3` gnss is disabled in dts; bench cold-boots to `1970-01-01` (breaks tls until synced — see `hardware_guidance.md`). l1 → guest (read)">
-                  <td class="cap-name">Wall-clock time (SNVS RTC) &amp; GNSS/GPS UTC</td>
-                  <td><span class="cap-dir">L1 → Guest (read)</span></td>
-                  <td><span class="cap-status cap-gap">Known in stock, not yet decoded</span></td>
-                  <td>Linux 7.3.7 currently omits <code>CONFIG_RTC_DRV_SNVS</code> and <code>&amp;uart3</code> GNSS is disabled in DTS; bench cold-boots to <code>1970-01-01</code> (breaks TLS until synced — see <code>HARDWARE_GUIDANCE.md</code>).</td>
-                  <td class="cap-wire"><a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/22" target="_blank" rel="noopener">Issue #22</a></td>
+                <tr class="cap-row" data-status="sim" data-search="vehicle telemetry time source observations (`evttimeobservation`) &amp; `cap_sys_time` permission simulator only normalized independent observations (`gnss`, `rtc`, `vehiclebus`, `sim`) with `valid`, `observed_mono_ms`, signed `utc_ms` (zero year bounds), offsets &amp; uncertainty, plus `config_rtc_drv_snvs=y` and `[permissions] system_time` -&gt; plain linux `cap_sys_time` (`clock_settime()`). live `/dev/rtc0` retention &amp; `&amp;uart3` gnss uart await bench/in-car verification (#22). l1 → guest (event)">
+                  <td class="cap-name">Time source observations (<code>EvtTimeObservation</code>) &amp; <code>CAP_SYS_TIME</code> permission</td>
+                  <td><span class="cap-dir">L1 → Guest (event)</span></td>
+                  <td><span class="cap-status cap-sim">Simulator only</span></td>
+                  <td>Normalized independent observations (<code>Gnss</code>, <code>Rtc</code>, <code>VehicleBus</code>, <code>Sim</code>) with <code>valid</code>, <code>observed_mono_ms</code>, signed <code>utc_ms</code> (zero year bounds), offsets &amp; uncertainty, plus <code>CONFIG_RTC_DRV_SNVS=y</code> and <code>[permissions] system_time</code> -&gt; plain Linux <code>CAP_SYS_TIME</code> (<code>clock_settime()</code>). Live <code>/dev/rtc0</code> retention &amp; <code>&amp;uart3</code> GNSS UART await bench/in-car verification (#22).</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.2 &amp; §6.8 (0x0014)</a></td>
                 </tr>
                 <tr class="cap-row" data-status="stock-gap" data-search="vehicle telemetry vehicle maintenance intervals, dash wrench reset &amp; i-eloop telemetry known in stock, not yet decoded stock mazda connect (`schedmaint` vbs) tracks scheduled/tire/oil intervals, cluster wrench reset, and i-eloop over vehiclebus/bcm; not yet decoded (#25). until car-verified, track intervals locally in `$mzd_guest_dir`. bidirectional">
                   <td class="cap-name">Vehicle maintenance intervals, dash wrench reset &amp; i-ELOOP telemetry</td>
@@ -2273,7 +2273,6 @@ cargo run --release --bin mzd-pack -- pack \
             <ul class="cap-gap-list">
               <li><strong>Driver / key-fob identity (stock i-DM)</strong> &mdash; Static RE points to VIP <code>0x0176</code> (<code>Eng_StartKey</code>) as best candidate; awaiting live in-car confirmation whether Gen-1 broadcasts per-key ID. (<a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/7" target="_blank" rel="noopener">Issue #7</a>)</li>
               <li><strong>~100 unmapped VIP SPI car frames (doors, lights, wipers, fuel, temps, TPMS, odometer)</strong> &mdash; Real-car captures contain ~115 distinct VIP RX MsgIDs (<code>0x0100..0x01ff</code>); ~12 are decoded today. Systematic stock VBS RE &amp; promotion tracked in #8. (<a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/8" target="_blank" rel="noopener">Issue #8</a>)</li>
-              <li><strong>Wall-clock time (SNVS RTC) &amp; GNSS/GPS UTC</strong> &mdash; Linux 7.3.7 currently omits <code>CONFIG_RTC_DRV_SNVS</code> and <code>&amp;uart3</code> GNSS is disabled in DTS; bench cold-boots to <code>1970-01-01</code> (breaks TLS until synced — see <code>HARDWARE_GUIDANCE.md</code>). (<a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/22" target="_blank" rel="noopener">Issue #22</a>)</li>
               <li><strong>Vehicle maintenance intervals, dash wrench reset &amp; i-ELOOP telemetry</strong> &mdash; Stock Mazda Connect (<code>schedmaint</code> VBS) tracks Scheduled/Tire/Oil intervals, cluster wrench reset, and i-ELOOP over VehicleBus/BCM; not yet decoded (#25). Until car-verified, track intervals locally in <code>$MZD_GUEST_DIR</code>. (<a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/25" target="_blank" rel="noopener">Issue #25</a>)</li>
             </ul>
           </div>
@@ -2658,6 +2657,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0011</td><td><code>EvtVolumeUi</code> (<code>8 B</code>) &mdash; normalized volume event (origin 0..=3, user_initiated)</td></tr>
                 <tr><td class="num">0x0012</td><td><code>EvtYieldDrmMaster</code> (<code>4 B</code>) &mdash; cooperative DRM drop request (150 ms budget)</td></tr>
                 <tr><td class="num">0x0013</td><td><code>EvtFlightRecorder</code> (<code>12 B</code>) &mdash; chunked 64 KiB diagnostic ring + FLIGHT_LOG TLV</td></tr>
+                <tr><td class="num">0x0014</td><td><code>EvtTimeObservation</code> (<code>32 B</code>) &mdash; normalized per-source time observation (GNSS/RTC/bus/sim)</td></tr>
                 <tr><td class="num">0x00FF</td><td><code>Ack</code> (<code>0 B</code>) &mdash; status, correlation id, PERSISTED &amp; opt DETAIL_TEXT</td></tr>
                 <!-- generated:site-hal-events:end -->
               </tbody>

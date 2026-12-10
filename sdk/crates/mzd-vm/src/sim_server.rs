@@ -18,9 +18,9 @@ use mzd_protocol::{
     INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, IgnitionState, InputKind, InputPhase, InputServer,
     InterlockBlock, MAX_PLAUSIBLE_BATTERY_MV, MzdFlags, MzdInputEvent, NightModePolicy,
     PROMPT_MIN_VOLUME, PowerPhase, ProtocolError, RadioBand, ReverseSource, STATE_SHM_FILE,
-    STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter, StateSnapshot, VehicleGear,
-    VehicleRegion, VideoStandard, VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent,
-    endpoint_path,
+    STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter, StateSnapshot, TimeObservation,
+    TimeSource, VehicleGear, VehicleRegion, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
+    brightness_step_to_percent, endpoint_path,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -215,8 +215,9 @@ struct ApiMockState {
     drm_yield_deadline_ms: Option<u64>,
     drm_failover: bool,
 
-    // Flight log & input sequence
+    // Flight log, normalized time observations, & input sequence
     flight_entries: Vec<String>,
+    time_observations: BTreeMap<TimeSource, TimeObservation>,
     input_seq: u32,
 }
 
@@ -296,6 +297,7 @@ impl ApiMockState {
             drm_yield_deadline_ms: None,
             drm_failover: false,
             flight_entries: vec!["[       0ms] [boot] mzd-vm API mock ready".to_string()],
+            time_observations: BTreeMap::new(),
             input_seq: 0,
         }
     }
@@ -558,7 +560,7 @@ impl ApiMockState {
     }
 
     fn initial_events(&self, now_ms: u64) -> Vec<HalEvent> {
-        vec![
+        let mut events = vec![
             self.power_event(now_ms),
             self.display_event(),
             self.audio_event(now_ms),
@@ -568,7 +570,14 @@ impl ApiMockState {
             self.tuner_event(),
             self.bluetooth_event(),
             self.lifecycle_event(),
-        ]
+        ];
+        events.extend(
+            self.time_observations
+                .values()
+                .copied()
+                .map(HalEvent::TimeObservation),
+        );
+        events
     }
 
     fn power_event(&self, now_ms: u64) -> HalEvent {
@@ -1526,6 +1535,14 @@ impl ApiMockState {
                 self.cam_standard = standard;
                 self.cam_power_good = power_good;
                 out.broadcast.push(self.camera_event());
+                ok_ack("sim injected", false)
+            }
+            SimInject::TimeObservation(mut obs) => {
+                if obs.observed_mono_ms == 0 {
+                    obs.observed_mono_ms = now_ms;
+                }
+                self.time_observations.insert(obs.source, obs);
+                out.broadcast.push(HalEvent::TimeObservation(obs));
                 ok_ack("sim injected", false)
             }
         }

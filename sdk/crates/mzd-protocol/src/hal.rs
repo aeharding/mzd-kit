@@ -154,6 +154,7 @@ pub enum HalOpcode {
     EvtVolumeUi = 0x0011,
     EvtYieldDrmMaster = 0x0012,
     EvtFlightRecorder = 0x0013,
+    EvtTimeObservation = 0x0014,
     Ack = 0x00FF,
 
     // Commands (Guest -> `mzdd`)
@@ -224,6 +225,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0011 => Ok(Self::EvtVolumeUi),
             0x0012 => Ok(Self::EvtYieldDrmMaster),
             0x0013 => Ok(Self::EvtFlightRecorder),
+            0x0014 => Ok(Self::EvtTimeObservation),
             0x00FF => Ok(Self::Ack),
             0x0100 => Ok(Self::CmdSetVolume),
             0x0101 => Ok(Self::CmdAdjustVolume),
@@ -1068,6 +1070,90 @@ pub enum VehicleSettingValue {
     Int(i32),
 }
 
+/// Flag bits for [`TimeObservation`] (`MZD_TIME_FLAG_*` in `sdk/include/mzd.h`).
+pub const TIME_FLAG_VALID: u8 = 1 << 0;
+pub const TIME_FLAG_HAS_UTC_OFFSET: u8 = 1 << 1;
+pub const TIME_FLAG_HAS_DST_OFFSET: u8 = 1 << 2;
+pub const TIME_FLAG_HAS_UNCERTAINTY: u8 = 1 << 3;
+
+/// Independent hardware/car time source (`MZD_TIME_SRC_*` in `sdk/include/mzd.h`).
+///
+/// Layer 1 exposes each source independently (never picking a winner); phone/CarPlay time
+/// originates in `cprxd` (`/run/cprxd/control.sock` `time_observation`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TimeSource {
+    #[default]
+    Unknown = 0,
+    Gnss = 1,
+    Rtc = 2,
+    VehicleBus = 3,
+    Sim = 4,
+}
+
+impl TryFrom<u8> for TimeSource {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Unknown),
+            1 => Ok(Self::Gnss),
+            2 => Ok(Self::Rtc),
+            3 => Ok(Self::VehicleBus),
+            4 => Ok(Self::Sim),
+            other => Err(other),
+        }
+    }
+}
+
+/// Normalized time observation (`EvtTimeObservation`, `0x0014`, 32 B C-ABI).
+///
+/// Carries no opinionated year bounds (any representable `i64` Unix ms including pre-1970 or 1975
+/// is valid). `observed_mono_ms` uses `CLOCK_MONOTONIC` so freshness and forward projection stay
+/// immune to `CLOCK_REALTIME` steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeObservation {
+    pub source: TimeSource,
+    pub valid: bool,
+    pub observed_mono_ms: u64,
+    pub utc_ms: Option<i64>,
+    pub utc_offset_min: Option<i16>,
+    pub dst_offset_min: Option<i16>,
+    pub uncertainty_ms: Option<u32>,
+}
+
+impl TimeObservation {
+    /// Construct an explicit invalidation observation (e.g. GNSS fix lost or RTC absent).
+    #[inline]
+    pub const fn invalid(source: TimeSource, observed_mono_ms: u64) -> Self {
+        Self {
+            source,
+            valid: false,
+            observed_mono_ms,
+            utc_ms: None,
+            utc_offset_min: None,
+            dst_offset_min: None,
+            uncertainty_ms: None,
+        }
+    }
+
+    /// Monotonic age in milliseconds relative to `now_mono_ms`.
+    #[inline]
+    pub const fn age_ms(&self, now_mono_ms: u64) -> u64 {
+        now_mono_ms.saturating_sub(self.observed_mono_ms)
+    }
+
+    /// Project `utc_ms` forward to `now_mono_ms` via monotonic elapsed time (`None` if invalid).
+    #[inline]
+    pub fn projected_utc_ms(&self, now_mono_ms: u64) -> Option<i64> {
+        if !self.valid {
+            return None;
+        }
+        let base = self.utc_ms?;
+        let dt = i64::try_from(self.age_ms(now_mono_ms)).ok()?;
+        base.checked_add(dt)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothDevice {
     pub address: String,
@@ -1188,6 +1274,7 @@ pub enum HalEvent {
         dropped_entries: u32,
         text: String,
     },
+    TimeObservation(TimeObservation),
 }
 
 /// Simulator-only hardware injection event (`0x0F00`, honored ONLY by `mzdd-sim`;
@@ -1233,6 +1320,7 @@ pub enum SimInject {
         standard: VideoStandard,
         power_good: bool,
     },
+    TimeObservation(TimeObservation),
 }
 
 /// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
@@ -1390,6 +1478,72 @@ fn read_u64_le(slice: &[u8], off: usize) -> Result<u64, ProtocolError> {
     Ok(u64::from_le_bytes([
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
     ]))
+}
+
+fn read_i64_le(slice: &[u8], off: usize) -> Result<i64, ProtocolError> {
+    let b = slice.get(off..off + 8).ok_or(ProtocolError::Truncated)?;
+    Ok(i64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+fn encode_time_observation(obs: &TimeObservation) -> [u8; 32] {
+    let mut p = [0u8; 32];
+    let mut flags = 0u8;
+    let valid = obs.valid && obs.utc_ms.is_some();
+    if valid {
+        flags |= TIME_FLAG_VALID;
+        p[0..8].copy_from_slice(&obs.utc_ms.unwrap_or(0).to_le_bytes());
+        if let Some(u) = obs.uncertainty_ms {
+            flags |= TIME_FLAG_HAS_UNCERTAINTY;
+            p[16..20].copy_from_slice(&u.to_le_bytes());
+        }
+        if let Some(off) = obs.utc_offset_min {
+            flags |= TIME_FLAG_HAS_UTC_OFFSET;
+            p[20..22].copy_from_slice(&off.to_le_bytes());
+        }
+        if let Some(dst) = obs.dst_offset_min {
+            flags |= TIME_FLAG_HAS_DST_OFFSET;
+            p[22..24].copy_from_slice(&dst.to_le_bytes());
+        }
+    }
+    p[8..16].copy_from_slice(&obs.observed_mono_ms.to_le_bytes());
+    p[24] = obs.source as u8;
+    p[25] = flags;
+    p
+}
+
+fn decode_time_observation(payload: &[u8]) -> Result<TimeObservation, ProtocolError> {
+    if payload.len() < 32 {
+        return Err(ProtocolError::Truncated);
+    }
+    let source = TimeSource::try_from(payload[24])
+        .map_err(|_| ProtocolError::InvalidField("time_observation.source"))?;
+    let flags = payload[25];
+    let observed_mono_ms = read_u64_le(payload, 8)?;
+    let valid = (flags & TIME_FLAG_VALID) != 0;
+    if !valid {
+        return Ok(TimeObservation::invalid(source, observed_mono_ms));
+    }
+    let utc_ms = Some(read_i64_le(payload, 0)?);
+    let uncertainty_ms = ((flags & TIME_FLAG_HAS_UNCERTAINTY) != 0)
+        .then(|| read_u32_le(payload, 16))
+        .transpose()?;
+    let utc_offset_min = ((flags & TIME_FLAG_HAS_UTC_OFFSET) != 0)
+        .then(|| read_i16_le(payload, 20))
+        .transpose()?;
+    let dst_offset_min = ((flags & TIME_FLAG_HAS_DST_OFFSET) != 0)
+        .then(|| read_i16_le(payload, 22))
+        .transpose()?;
+    Ok(TimeObservation {
+        source,
+        valid: true,
+        observed_mono_ms,
+        utc_ms,
+        utc_offset_min,
+        dst_offset_min,
+        uncertainty_ms,
+    })
 }
 
 fn finish_frame(
@@ -1557,7 +1711,8 @@ impl HalFrame {
             | HalOpcode::EvtLifecycle
             | HalOpcode::EvtVolumeUi
             | HalOpcode::EvtYieldDrmMaster
-            | HalOpcode::EvtFlightRecorder => Ok(Self::Event(decode_event(op, payload)?)),
+            | HalOpcode::EvtFlightRecorder
+            | HalOpcode::EvtTimeObservation => Ok(Self::Event(decode_event(op, payload)?)),
             _ => Ok(Self::Command {
                 id: hdr.id,
                 want_ack: (hdr.flags & HalFlags::WANT_ACK) != 0,
@@ -2098,6 +2253,10 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             }
             finish_frame(HalOpcode::EvtFlightRecorder, HalFlags::EVENT, 0, 0, &p)
         }
+        HalEvent::TimeObservation(obs) => {
+            let p = encode_time_observation(obs);
+            finish_frame(HalOpcode::EvtTimeObservation, HalFlags::EVENT, 0, 0, &p)
+        }
     }
 }
 
@@ -2414,6 +2573,9 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
                 text,
             })
         }
+        HalOpcode::EvtTimeObservation => {
+            Ok(HalEvent::TimeObservation(decode_time_observation(payload)?))
+        }
         other => Err(ProtocolError::UnknownOpcode(other as u16)),
     }
 }
@@ -2712,6 +2874,10 @@ fn encode_sim_inject(sim: &SimInject) -> Result<Vec<u8>, ProtocolError> {
                 0,
             ]);
         }
+        SimInject::TimeObservation(obs) => {
+            p.extend_from_slice(&[11, 0, 0, 0]);
+            p.extend_from_slice(&encode_time_observation(obs));
+        }
     }
     Ok(p)
 }
@@ -2833,6 +2999,7 @@ fn decode_sim_inject(payload: &[u8]) -> Result<SimInject, ProtocolError> {
                 power_good: body[2] != 0,
             })
         }
+        11 => Ok(SimInject::TimeObservation(decode_time_observation(body)?)),
         _ => Err(ProtocolError::InvalidField("sim.kind")),
     }
 }
@@ -3828,6 +3995,19 @@ mod tests {
                 dropped_entries: 0,
                 text: "[     100ms] [boot] hal_ready\n".into(),
             }),
+            HalFrame::Event(HalEvent::TimeObservation(TimeObservation {
+                source: TimeSource::Gnss,
+                valid: true,
+                observed_mono_ms: 12_340,
+                utc_ms: Some(1_765_315_200_000),
+                utc_offset_min: Some(-360),
+                dst_offset_min: Some(0),
+                uncertainty_ms: Some(250),
+            })),
+            HalFrame::Event(HalEvent::TimeObservation(TimeObservation::invalid(
+                TimeSource::Rtc,
+                42_000,
+            ))),
             HalFrame::Ack {
                 id: 7,
                 ack: HalAck {
@@ -4170,6 +4350,19 @@ mod tests {
                     standard: VideoStandard::Ntsc,
                     power_good: true,
                 }),
+            },
+            HalFrame::Command {
+                id: 45,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::TimeObservation(TimeObservation {
+                    source: TimeSource::Rtc,
+                    valid: true,
+                    observed_mono_ms: 9_876,
+                    utc_ms: Some(172_065_600_000), // 1975-06-15T12:00:00Z
+                    utc_offset_min: None,
+                    dst_offset_min: None,
+                    uncertainty_ms: Some(1_000),
+                })),
             },
         ];
 

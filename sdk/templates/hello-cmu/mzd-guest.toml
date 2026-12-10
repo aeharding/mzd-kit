@@ -30,3 +30,4 @@ hal_sock = true
 camera_sock = false
 video_sock = false
 carplay_sock = false
+system_time = false

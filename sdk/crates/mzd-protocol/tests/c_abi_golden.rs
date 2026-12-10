@@ -18,11 +18,11 @@ use mzd_protocol::{
     GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand, HalEvent, HalFlags, HalFrame,
     HalHello, HalOpcode, HudGuidanceSource, IgnitionState, InputKind, InputPhase, InterlockBlock,
     MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy, PowerPhase, RadioBand,
-    ReverseSource, RotaryId, ShutdownReason, SimInject, StateShmWriter, VehicleGear, VehicleRegion,
-    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
-    VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, AMP_MAX_VOLUME_BOSE,
-    AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ, AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ,
-    AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ, AM_NA_STEP_KHZ,
+    ReverseSource, RotaryId, ShutdownReason, SimInject, StateShmWriter, TimeObservation,
+    TimeSource, VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
+    VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS,
+    AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ, AM_EU_MIN_KHZ, AM_EU_STEP_KHZ,
+    AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ, AM_NA_STEP_KHZ,
     BATTERY_FRESH_TTL_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CAM_PIXFMT_RGB565_PINGPONG,
     CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED,
     CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
@@ -39,7 +39,8 @@ use mzd_protocol::{
     MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV,
     MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION,
     NAV_SILENCE_HOLD_MS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME,
-    PROTOCOL_VERSION, STICKY_LATCH_MS, TLV_HDR_LEN, UNCALIBRATED_POWER_HOLD_MS,
+    PROTOCOL_VERSION, STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY,
+    TIME_FLAG_HAS_UTC_OFFSET, TIME_FLAG_VALID, TLV_HDR_LEN, UNCALIBRATED_POWER_HOLD_MS,
     VIP_POWER_CUT_CEILING_MS, WDI_PERIOD_MS,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -447,6 +448,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_VOLUME_UI", MZD_OP_EVT_VOLUME_UI);
     ADD_U64("MZD_OP_EVT_YIELD_DRM_MASTER", MZD_OP_EVT_YIELD_DRM_MASTER);
     ADD_U64("MZD_OP_EVT_FLIGHT_RECORDER", MZD_OP_EVT_FLIGHT_RECORDER);
+    ADD_U64("MZD_OP_EVT_TIME_OBSERVATION", MZD_OP_EVT_TIME_OBSERVATION);
     ADD_U64("MZD_OP_ACK", MZD_OP_ACK);
 
     /* All 39 Command opcodes */
@@ -536,6 +538,16 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_VOL_ORIGIN_USER_SWC", MZD_VOL_ORIGIN_USER_SWC);
     ADD_U64("MZD_VOL_ORIGIN_USER_MUTE", MZD_VOL_ORIGIN_USER_MUTE);
     ADD_U64("MZD_VOL_ORIGIN_HW_SYNC", MZD_VOL_ORIGIN_HW_SYNC);
+    ADD_U64("MZD_TIME_SRC_UNKNOWN", MZD_TIME_SRC_UNKNOWN);
+    ADD_U64("MZD_TIME_SRC_GNSS", MZD_TIME_SRC_GNSS);
+    ADD_U64("MZD_TIME_SRC_RTC", MZD_TIME_SRC_RTC);
+    ADD_U64("MZD_TIME_SRC_VEHICLE_BUS", MZD_TIME_SRC_VEHICLE_BUS);
+    ADD_U64("MZD_TIME_SRC_SIM", MZD_TIME_SRC_SIM);
+    ADD_U64("MZD_TIME_FLAG_VALID", MZD_TIME_FLAG_VALID);
+    ADD_U64("MZD_TIME_FLAG_HAS_UTC_OFFSET", MZD_TIME_FLAG_HAS_UTC_OFFSET);
+    ADD_U64("MZD_TIME_FLAG_HAS_DST_OFFSET", MZD_TIME_FLAG_HAS_DST_OFFSET);
+    ADD_U64("MZD_TIME_FLAG_HAS_UNCERTAINTY", MZD_TIME_FLAG_HAS_UNCERTAINTY);
+    ADD_U64("MZD_SIM_INJECT_TIME_OBSERVATION", MZD_SIM_INJECT_TIME_OBSERVATION);
 
     ADD_U64("MZD_HELLO_CAP_BACKUP_CAMERA", MZD_HELLO_CAP_BACKUP_CAMERA);
     ADD_U64("MZD_HELLO_CAP_CARPLAY", MZD_HELLO_CAP_CARPLAY);
@@ -612,6 +624,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("sizeof_evt_volume_ui", sizeof(struct mzd_evt_volume_ui));
     ADD_U64("sizeof_evt_yield_drm", sizeof(struct mzd_evt_yield_drm));
     ADD_U64("sizeof_evt_flight_recorder", sizeof(struct mzd_evt_flight_recorder));
+    ADD_U64("sizeof_evt_time_observation", sizeof(struct mzd_evt_time_observation));
     ADD_U64("sizeof_cmd_night_trim", sizeof(struct mzd_cmd_night_trim));
     ADD_U64("sizeof_cmd_radio_coex", sizeof(struct mzd_cmd_radio_coex));
     ADD_U64("sizeof_cmd_guest_ready", sizeof(struct mzd_cmd_guest_ready));
@@ -1034,6 +1047,20 @@ static void emit_hal_events(void) {
     emit_hal_frame("evt_flight_recorder", MZD_OP_EVT_FLIGHT_RECORDER, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    p, pos);
 
+    /* 0x0014 EvtTimeObservation (32 B, valid with offset + DST + uncertainty) */
+    struct mzd_evt_time_observation tobs;
+    memset(&tobs, 0, sizeof(tobs));
+    tobs.utc_ms = INT64_C(1765315200000);
+    tobs.observed_mono_ms = UINT64_C(12340);
+    tobs.uncertainty_ms = 250u;
+    tobs.utc_offset_min = (int16_t)-360;
+    tobs.dst_offset_min = (int16_t)60;
+    tobs.source = MZD_TIME_SRC_GNSS;
+    tobs.flags = MZD_TIME_FLAG_VALID | MZD_TIME_FLAG_HAS_UTC_OFFSET
+               | MZD_TIME_FLAG_HAS_DST_OFFSET | MZD_TIME_FLAG_HAS_UNCERTAINTY;
+    emit_hal_frame("evt_time_observation", MZD_OP_EVT_TIME_OBSERVATION, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&tobs, sizeof(tobs));
+
     /* 0x00FF Ack (PERSISTED + DETAIL_TEXT TLV) */
     pos = 0u;
     buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_DETAIL_TEXT, "reverse active");
@@ -1188,6 +1215,20 @@ static void emit_hal_commands(void) {
     buf_append(p, sizeof(p), &pos, &sh, sizeof(sh));
     buf_append(p, sizeof(p), &pos, &sev, sizeof(sev));
     emit_hal_frame("cmd_sim_inject_input", MZD_OP_CMD_SIM_INJECT, cack, 0u, 41u, p, pos);
+
+    /* 0x0F00 CmdSimInject (TimeObservation variant, 1975-06-15 UTC) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr sht = { MZD_SIM_INJECT_TIME_OBSERVATION, { 0u, 0u, 0u } };
+    struct mzd_evt_time_observation stobs;
+    memset(&stobs, 0, sizeof(stobs));
+    stobs.utc_ms = INT64_C(172065600000);
+    stobs.observed_mono_ms = UINT64_C(5500);
+    stobs.uncertainty_ms = 1000u;
+    stobs.source = MZD_TIME_SRC_RTC;
+    stobs.flags = MZD_TIME_FLAG_VALID | MZD_TIME_FLAG_HAS_UNCERTAINTY;
+    buf_append(p, sizeof(p), &pos, &sht, sizeof(sht));
+    buf_append(p, sizeof(p), &pos, &stobs, sizeof(stobs));
+    emit_hal_frame("cmd_sim_inject_time", MZD_OP_CMD_SIM_INJECT, cack, 0u, 42u, p, pos);
 }
 
 int main(int argc, char **argv) {
@@ -1212,10 +1253,11 @@ int main() {
     mzd_evt_volume_ui v{};
     mzd_evt_yield_drm y{};
     mzd_evt_flight_recorder f{};
+    mzd_evt_time_observation t{};
     mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER};
     return (sizeof(s) == 64 && sizeof(c) == 64 && sizeof(d) == 64 &&
             sizeof(h) == 40 && sizeof(v) == 8 && sizeof(y) == 4 &&
-            sizeof(f) == 12 && g.caps == 1u) ? 0 : 1;
+            sizeof(f) == 12 && sizeof(t) == 32 && g.caps == 1u) ? 0 : 1;
 }
 "#;
 
@@ -1678,6 +1720,10 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_OP_EVT_FLIGHT_RECORDER",
             HalOpcode::EvtFlightRecorder as u64,
         ),
+        (
+            "MZD_OP_EVT_TIME_OBSERVATION",
+            HalOpcode::EvtTimeObservation as u64,
+        ),
         ("MZD_OP_ACK", HalOpcode::Ack as u64),
         ("MZD_OP_CMD_SET_VOLUME", HalOpcode::CmdSetVolume as u64),
         (
@@ -1879,6 +1925,25 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_VOL_ORIGIN_HW_SYNC",
             VolumeEventOrigin::HardwareSync as u64,
         ),
+        ("MZD_TIME_SRC_UNKNOWN", TimeSource::Unknown as u64),
+        ("MZD_TIME_SRC_GNSS", TimeSource::Gnss as u64),
+        ("MZD_TIME_SRC_RTC", TimeSource::Rtc as u64),
+        ("MZD_TIME_SRC_VEHICLE_BUS", TimeSource::VehicleBus as u64),
+        ("MZD_TIME_SRC_SIM", TimeSource::Sim as u64),
+        ("MZD_TIME_FLAG_VALID", u64::from(TIME_FLAG_VALID)),
+        (
+            "MZD_TIME_FLAG_HAS_UTC_OFFSET",
+            u64::from(TIME_FLAG_HAS_UTC_OFFSET),
+        ),
+        (
+            "MZD_TIME_FLAG_HAS_DST_OFFSET",
+            u64::from(TIME_FLAG_HAS_DST_OFFSET),
+        ),
+        (
+            "MZD_TIME_FLAG_HAS_UNCERTAINTY",
+            u64::from(TIME_FLAG_HAS_UNCERTAINTY),
+        ),
+        ("MZD_SIM_INJECT_TIME_OBSERVATION", 11),
         ("MZD_HELLO_CAP_BACKUP_CAMERA", 1 << 0),
         ("MZD_HELLO_CAP_CARPLAY", 1 << 1),
         ("MZD_HELLO_CAP_TUNER", 1 << 2),
@@ -2013,6 +2078,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("sizeof_evt_volume_ui", 8),
         ("sizeof_evt_yield_drm", 4),
         ("sizeof_evt_flight_recorder", 12),
+        ("sizeof_evt_time_observation", 32),
         ("sizeof_cmd_night_trim", 4),
         ("sizeof_cmd_radio_coex", 4),
         ("sizeof_cmd_guest_ready", 4),
@@ -2526,6 +2592,19 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     );
     assert_frame_parity(
         &mut records,
+        "evt_time_observation",
+        HalFrame::Event(HalEvent::TimeObservation(TimeObservation {
+            source: TimeSource::Gnss,
+            valid: true,
+            observed_mono_ms: 12_340,
+            utc_ms: Some(1_765_315_200_000),
+            utc_offset_min: Some(-360),
+            dst_offset_min: Some(60),
+            uncertainty_ms: Some(250),
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
         "evt_ack",
         HalFrame::Ack {
             id: 77,
@@ -2773,6 +2852,20 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 x: 0,
                 y: 0,
                 seq: 9,
+            })),
+        ),
+        (
+            "cmd_sim_inject_time",
+            42,
+            true,
+            HalCommand::SimInject(SimInject::TimeObservation(TimeObservation {
+                source: TimeSource::Rtc,
+                valid: true,
+                observed_mono_ms: 5_500,
+                utc_ms: Some(172_065_600_000),
+                utc_offset_min: None,
+                dst_offset_min: None,
+                uncertainty_ms: Some(1_000),
             })),
         ),
     ];

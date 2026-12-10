@@ -17,10 +17,10 @@ Every `Verified on car` and `Verified on bench` row is backed by a real trace re
 | --- | ---: | --- |
 | **Verified on car** | `18` | Proven on real Mazda Connect Gen-1 vehicle hardware with an in-repo trace or test receipt |
 | Verified on bench | `9` | Proven on real Gen-1 bench CMU silicon (no vehicle CAN/BCM) with an in-repo receipt |
-| Simulator only | `8` | Implemented in `mzd-vm` / `mzdd-sim`; not yet confirmed on car or bench hardware |
-| **Known in stock, not yet decoded** | `4` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
+| Simulator only | `9` | Implemented in `mzd-vm` / `mzdd-sim`; not yet confirmed on car or bench hardware |
+| **Known in stock, not yet decoded** | `3` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
 | Not possible on Gen-1 | `2` | Physically limited or permanently blocked by Gen-1 zero-brick safety invariants |
-| **Total cataloged capabilities** | **`41`** | Covers 100% of `PROTOCOL_V1` (59 HAL opcodes, 20 `state.shm` fields, 21 status flags) plus documented Gen-1 gaps |
+| **Total cataloged capabilities** | **`41`** | Covers 100% of `PROTOCOL_V1` (60 HAL opcodes, 20 `state.shm` fields, 21 status flags) plus documented Gen-1 gaps |
 <!-- generated:capabilities-summary:end -->
 
 > **Hardware stewardship, eMMC wear, `1970-01-01` cold-boot TLS traps, thermal/1 GiB RAM budgets, and explicit safety opt-outs** are documented in [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md).
@@ -95,7 +95,7 @@ Live vehicle bus observations, honest unverified-signal caveats, and unmapped VI
 | PRNDL gear & parking brake (`gear`, `PARKING_BRAKE`) | Car → OS (read) | Simulator only | Not reliably confirmed emitted on Gen-1 (6MT & trim variance); never gate safety interlocks on them — use `REVERSE_ACTIVE` for Reverse and keep `ign_run` separate from `acc_on`. | [PROTOCOL_V1 §4 (35, bit 13)](PROTOCOL_V1.md#4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns) |
 | Driver / key-fob identity (stock i-DM) | Car → OS (read) | **Known in stock, not yet decoded** | Static RE points to VIP `0x0176` (`Eng_StartKey`) as best candidate; awaiting live in-car confirmation whether Gen-1 broadcasts per-key ID. | [Issue #7](https://github.com/aeharding/mzd-kit/issues/7) |
 | ~100 unmapped VIP SPI car frames (doors, lights, wipers, fuel, temps, TPMS, odometer) | Car → OS (read) | **Known in stock, not yet decoded** | Real-car captures contain ~115 distinct VIP RX MsgIDs (`0x0100..0x01ff`); ~12 are decoded today. Systematic stock VBS RE & promotion tracked in #8. | [Issue #8](https://github.com/aeharding/mzd-kit/issues/8) |
-| Wall-clock time (SNVS RTC) & GNSS/GPS UTC | Car → OS (read) | **Known in stock, not yet decoded** | Linux 7.3.7 currently omits `CONFIG_RTC_DRV_SNVS` and `&uart3` GNSS is disabled in DTS; bench cold-boots to `1970-01-01` (breaks TLS until synced — see `HARDWARE_GUIDANCE.md`). | [Issue #22](https://github.com/aeharding/mzd-kit/issues/22) |
+| Time source observations (`EvtTimeObservation`) & `CAP_SYS_TIME` permission | Car → OS (event) | Simulator only | Normalized independent observations (`Gnss`, `Rtc`, `VehicleBus`, `Sim`) with `valid`, `observed_mono_ms`, signed `utc_ms` (zero year bounds), offsets & uncertainty, plus `CONFIG_RTC_DRV_SNVS=y` and `[permissions] system_time` -> plain Linux `CAP_SYS_TIME` (`clock_settime()`). Live `/dev/rtc0` retention & `&uart3` GNSS UART await bench/in-car verification (#22). | [PROTOCOL_V1 §6.2 & §6.8 (0x0014)](PROTOCOL_V1.md#68-time-sources--plain-linux-cap_sys_time-permission) |
 | Vehicle maintenance intervals, dash wrench reset & i-ELOOP telemetry | Bidirectional | **Known in stock, not yet decoded** | Stock Mazda Connect (`schedmaint` VBS) tracks Scheduled/Tire/Oil intervals, cluster wrench reset, and i-ELOOP over VehicleBus/BCM; not yet decoded (#25). Until car-verified, track intervals locally in `$MZD_GUEST_DIR`. | [Issue #25](https://github.com/aeharding/mzd-kit/issues/25) |
 
 ### Vehicle Settings (BCM) & ADD HUD
@@ -165,7 +165,6 @@ Some signals exist in Stock Mazda Connect firmware but haven't been decoded and 
 | --- | --- | --- | --- |
 | Driver / key-fob identity (stock i-DM) | Car → OS (read) | Static RE points to VIP `0x0176` (`Eng_StartKey`) as best candidate; awaiting live in-car confirmation whether Gen-1 broadcasts per-key ID. | [Issue #7](https://github.com/aeharding/mzd-kit/issues/7) |
 | ~100 unmapped VIP SPI car frames (doors, lights, wipers, fuel, temps, TPMS, odometer) | Car → OS (read) | Real-car captures contain ~115 distinct VIP RX MsgIDs (`0x0100..0x01ff`); ~12 are decoded today. Systematic stock VBS RE & promotion tracked in #8. | [Issue #8](https://github.com/aeharding/mzd-kit/issues/8) |
-| Wall-clock time (SNVS RTC) & GNSS/GPS UTC | Car → OS (read) | Linux 7.3.7 currently omits `CONFIG_RTC_DRV_SNVS` and `&uart3` GNSS is disabled in DTS; bench cold-boots to `1970-01-01` (breaks TLS until synced — see `HARDWARE_GUIDANCE.md`). | [Issue #22](https://github.com/aeharding/mzd-kit/issues/22) |
 | Vehicle maintenance intervals, dash wrench reset & i-ELOOP telemetry | Bidirectional | Stock Mazda Connect (`schedmaint` VBS) tracks Scheduled/Tire/Oil intervals, cluster wrench reset, and i-ELOOP over VehicleBus/BCM; not yet decoded (#25). Until car-verified, track intervals locally in `$MZD_GUEST_DIR`. | [Issue #25](https://github.com/aeharding/mzd-kit/issues/25) |
 
 ### Not Possible / Hardware-Limited on Gen-1

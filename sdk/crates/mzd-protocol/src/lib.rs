@@ -15,6 +15,7 @@ pub mod dmabuf;
 pub mod hal;
 pub mod input;
 pub mod shm;
+pub mod time_helper;
 pub mod tlv;
 
 use std::path::{Path, PathBuf};
@@ -188,10 +189,11 @@ pub use hal::{
     CapabilitySupport, DrmYieldReason, GuestStorageBacking, GuestStorageInfo, HalAck, HalClient,
     HalCommand, HalConn, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, HalServer,
     HudGuidanceSource, IgnitionState, InterlockBlock, MzdHalHdr, NightModePolicy, PowerPhase,
-    ProtocolError, RadioBand, ReverseSource, ShutdownReason, SimInject, VehicleGear, VehicleRegion,
-    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
-    VolumeEventOrigin, VolumeUiEvent, GUEST_CAP_REVERSE_RENDER, MZD_HAL_HDR_SIZE,
-    MZD_HAL_MAGIC_VER,
+    ProtocolError, RadioBand, ReverseSource, ShutdownReason, SimInject, TimeObservation,
+    TimeSource, VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
+    VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent, GUEST_CAP_REVERSE_RENDER,
+    MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY,
+    TIME_FLAG_HAS_UTC_OFFSET, TIME_FLAG_VALID,
 };
 pub use input::{
     CarKey, InputClient, InputKind, InputPhase, InputServer, MzdInputEvent, RotaryId,

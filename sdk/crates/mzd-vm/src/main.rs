@@ -30,6 +30,7 @@ fn usage() {
          \x20 --gui                       Open native 800x480 graphical CMU simulator (Cocoa / Wayland / Win32)\n\
          \x20 --screenshot-on-end <PNG>   Save 800x480 PNG before exit (pre-teardown with --exit-after-script; use in-script `screenshot` for mid-run frames)\n\
          \x20 --docker                    Run guest in Cortex-A9 Docker cgroup container (--memory=1024m --cpus=2)\n\
+         \x20 --allow-sys-time            Grant CAP_SYS_TIME inside --docker (mirrors [permissions] system_time = true)\n\
          \x20 --image <IMAGE>             Docker image (required with --docker)\n\
          \x20 --platform <PLAT>           Optional Docker platform (e.g. linux/arm/v7)\n\
          \x20 --work-dir <DIR>            Optional host dir mounted read-only at /work in Docker\n\
@@ -42,6 +43,7 @@ fn usage() {
          \x20 dial <commander|volume> <delta>     button <key> [down|up|tap]\n\
          \x20 touch <down|move|up> <x> <y> [slot] bose <on|off>\n\
          \x20 camera <unknown|no-signal|locked>   tuner <fm|am> <freq_khz> [station]\n\
+         \x20 time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [off_min] [dst_min] [unc_ms]\n\
          \x20 screenshot <FILE.png>               sleep <ms>"
     );
 }
@@ -66,6 +68,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     let mut gui = false;
     let mut screenshot_on_end: Option<PathBuf> = None;
     let mut use_docker = false;
+    let mut allow_sys_time = false;
     let mut image: Option<String> = None;
     let mut platform: Option<String> = None;
     let mut work_dir: Option<PathBuf> = None;
@@ -113,6 +116,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
                 ));
             }
             "--docker" => use_docker = true,
+            "--allow-sys-time" => allow_sys_time = true,
             "--image" => {
                 i += 1;
                 image = Some(args.get(i).ok_or("--image requires name")?.clone());
@@ -156,6 +160,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         let mut spec = DockerRunSpec::new(img, run_dir.clone(), data_dir.clone(), guest_id.clone());
         spec.platform = platform;
         spec.work_dir = work_dir;
+        spec.allow_sys_time = allow_sys_time;
         spec.guest_cmd = guest_cmd.clone();
         Some(spec)
     } else {

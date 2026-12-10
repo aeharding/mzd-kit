@@ -828,16 +828,19 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         CapabilityId::TelemetryWallClockAndGpsUtc => CapabilityEntry {
             id,
             domain: CapabilityDomain::VehicleTelemetry,
-            title: "Wall-clock time (SNVS RTC) & GNSS/GPS UTC",
-            direction: CapabilityDirection::CarToOsRead,
-            status: VerificationStatus::KnownInStockNotDecoded,
-            notes: "Linux 7.3.7 currently omits `CONFIG_RTC_DRV_SNVS` and `&uart3` GNSS is disabled in DTS; bench cold-boots to `1970-01-01` (breaks TLS until synced — see `HARDWARE_GUIDANCE.md`).",
-            wire_ref: WireRef::Issue {
-                label: "Issue #22",
-                number: 22,
+            title: "Time source observations (`EvtTimeObservation`) & `CAP_SYS_TIME` permission",
+            direction: CapabilityDirection::CarToOsEvent,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Normalized independent observations (`Gnss`, `Rtc`, `VehicleBus`, `Sim`) with `valid`, `observed_mono_ms`, signed `utc_ms` (zero year bounds), offsets & uncertainty, plus `CONFIG_RTC_DRV_SNVS=y` and `[permissions] system_time` -> plain Linux `CAP_SYS_TIME` (`clock_settime()`). Live `/dev/rtc0` retention & `&uart3` GNSS UART await bench/in-car verification (#22).",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.2 & §6.8 (0x0014)",
+                protocol_anchor: "68-time-sources--plain-linux-cap_sys_time-permission",
+                site_anchor: "hal-sock",
             },
             evidence: None,
-            conformance_scenario: None,
+            conformance_scenario: Some(
+                "fn scenario_time_observations_multi_source_replay_invalidation_and_1975_bounds",
+            ),
         },
         CapabilityId::TelemetryCanMaintenanceReset => CapabilityEntry {
             id,
@@ -1708,6 +1711,7 @@ pub const fn hal_event_opcode(ev: &HalEvent) -> HalOpcode {
         HalEvent::VolumeUi(_) => HalOpcode::EvtVolumeUi,
         HalEvent::YieldDrmMaster { .. } => HalOpcode::EvtYieldDrmMaster,
         HalEvent::FlightRecorder { .. } => HalOpcode::EvtFlightRecorder,
+        HalEvent::TimeObservation(_) => HalOpcode::EvtTimeObservation,
     }
 }
 
@@ -1793,6 +1797,7 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::EvtVolumeUi,
     HalOpcode::EvtYieldDrmMaster,
     HalOpcode::EvtFlightRecorder,
+    HalOpcode::EvtTimeObservation,
     HalOpcode::Ack,
     // Commands (Guest -> `mzdd`)
     HalOpcode::CmdSetVolume,
@@ -2010,6 +2015,15 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_details: "`chunk_index:u16`, `total_chunks:u16`, `total_entries:u32`, `dropped_entries:u32` + `FLIGHT_LOG` TLV",
             site_brief: "chunked 64 KiB diagnostic ring + FLIGHT_LOG TLV",
             capability: CapabilityId::DiagnosticsFlightRecorder,
+        },
+        HalOpcode::EvtTimeObservation => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtTimeObservation",
+            is_command: false,
+            payload_spec: "`32 B`",
+            wire_details: "`utc_ms:i64`, `observed_mono_ms:u64`, `uncertainty_ms:u32`, `utc_offset_min:i16`, `dst_offset_min:i16`, `source:u8` (`0..=4`), `flags:u8` (`valid/has_offset/has_dst/has_uncertainty`)",
+            site_brief: "normalized per-source time observation (GNSS/RTC/bus/sim)",
+            capability: CapabilityId::TelemetryWallClockAndGpsUtc,
         },
         HalOpcode::Ack => HalOpcodeMeta {
             opcode: op,
