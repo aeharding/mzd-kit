@@ -1,32 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cross-platform native HiDPI zero-X11 `mzd-vm` graphical simulator (`mzd-vm run --gui`).
 //!
-//! Built on `iced 0.14` (`tiny-skia` CPU vector renderer + `cosmic-text` HiDPI shaping,
-//! strictly ZERO X11/XCB/XWayland and ZERO `wgpu` runtime overhead):
-//! - macOS (Cocoa / Retina)
-//! - Linux Wayland-only (COSMIC, GNOME, KDE, WSL2+WSLg — zero X11)
-//!
-//! Features an automotive dark-obsidian bezel around the live `800×480` 5:3 CMU framebuffer
-//! (`image-without-codecs` RGBA handle + 1:1 mouse touch `Down`/`Move`/`Up` forwarding),
-//! tactile anti-aliased vector `canvas` Commander & Volume rotary knobs, native signal toggles
-//! (`REV`, `NIGHT`, `ACC`, `CAM`), smooth steering slider, live `state.shm` telemetry bar, and
-//! `[S]` / Save PNG screenshot capture.
+//! Styled with authentic GNOME Adwaita / COSMIC visual language (warm neutral surfaces,
+//! Adwaita Blue `#3584E4` accent, `12 px` preference-group cards with internal hairline
+//! dividers, `8 px` buttons, clean proportional sans-serif typography — zero monospace,
+//! zero quad shadows) and automatic OS Light/Dark detection (`iced 0.14`, `tiny-skia`,
+//! `cosmic-text`, strictly ZERO X11/XCB/XWayland and ZERO `wgpu`):
+//! - macOS (Cocoa / Retina, follows macOS Light/Dark appearance)
+//! - Linux Wayland-only (COSMIC, GNOME, KDE, WSL2+WSLg, follows XDG Desktop Portal theme)
 #![forbid(unsafe_code)]
-
-mod theme;
-mod widgets;
 
 use crate::render::{
     CMU_H, CMU_W, FrameSource, capture_screenshot, compose_from_snapshot, read_state_or_default,
 };
-use iced::alignment::Vertical;
+use iced::border::{self, Radius};
+use iced::font::{Family, Weight};
 use iced::futures::Stream;
 use iced::keyboard::{self, key};
+use iced::mouse::{self, ScrollDelta};
+use iced::theme::{Mode, Palette};
 use iced::widget::{
-    button, canvas, column, container, image, row, slider, space, stack, text, toggler,
+    button, canvas, column, container, image, mouse_area, progress_bar, row, rule, slider, space,
+    stack, text, toggler,
 };
 use iced::{
-    Alignment, Color, ContentFit, Element, Length, Padding, Size, Subscription, Task, Theme, window,
+    Alignment, Background, Border, Color, ContentFit, Element, Font, Length, Padding, Point,
+    Rectangle, Renderer, Shadow, Size, Subscription, Task, Theme, window,
 };
 use mzd_protocol::{
     AudioStream, CameraSignalState, CarKey, DISPLAY_SHM_FILE, DisplayShmHost, HAL_SOCK_FILE,
@@ -39,27 +38,386 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use theme::{
-    AMBER, AMBER_DEEP, BG_SURFACE, BG_WELL, BORDER_KEY, EMERALD, EMERALD_DEEP, FONT_BOLD,
-    FONT_MEDIUM, FONT_MONO, FONT_MONO_BOLD, FONT_SEMIBOLD, INDIGO_NIGHT, INDIGO_NIGHT_BG, RED_DEEP,
-    RED_FAULT, SAPPHIRE, SLATE_QUIESCENT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
-use widgets::{
-    CommanderKnob, CommanderZone, ScreenTouchOverlay, VolumeKnob, perceptual_volume_fill,
-};
 
-const WIN_W: f32 = 1166.0;
-const WIN_H: f32 = 628.0;
-const MIN_WIN_W: f32 = 960.0;
-const MIN_WIN_H: f32 = 540.0;
+const HEADER_H: f32 = 48.0;
+const WIN_W: f32 = 1160.0;
+const WIN_H: f32 = 648.0;
+const MIN_WIN_W: f32 = 980.0;
+const MIN_WIN_H: f32 = 560.0;
 
 const DISPLAY_W: f32 = CMU_W as f32;
 const DISPLAY_H: f32 = CMU_H as f32;
-const LEFT_COL_W: f32 = 820.0;
-const RIGHT_DECK_W: f32 = 304.0;
+const DISPLAY_BEZEL_PAD: f32 = 4.0;
+const LEFT_COL_W: f32 = DISPLAY_W + DISPLAY_BEZEL_PAD * 2.0;
+const SIDEBAR_W: f32 = 304.0;
+const BODY_H: f32 = DISPLAY_H + DISPLAY_BEZEL_PAD * 2.0 + 12.0 + 62.0;
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
 const TOUCH_RIPPLE_DURATION: Duration = Duration::from_millis(320);
+
+const FONT_REGULAR: Font = Font::DEFAULT;
+
+const FONT_MEDIUM: Font = Font {
+    family: Family::SansSerif,
+    weight: Weight::Medium,
+    ..Font::DEFAULT
+};
+
+const FONT_SEMIBOLD: Font = Font {
+    family: Family::SansSerif,
+    weight: Weight::Semibold,
+    ..Font::DEFAULT
+};
+
+// ---------------------------------------------------------------------------
+// GNOME Adwaita / COSMIC Adaptive Light & Dark Surface Tokens (Zero Shadows)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct NativeTokens {
+    window_bg: Color,
+    header_bg: Color,
+    card_bg: Color,
+    border: Color,
+    divider: Color,
+    btn_bg: Color,
+    btn_hover: Color,
+    btn_press: Color,
+    btn_border: Color,
+    accent: Color,
+    accent_hover: Color,
+    accent_press: Color,
+    text: Color,
+    text_muted: Color,
+    pill_neutral_bg: Color,
+    success_fg: Color,
+    success_bg: Color,
+    warning_fg: Color,
+    warning_bg: Color,
+    danger_fg: Color,
+    danger_bg: Color,
+    danger_btn_bg: Color,
+    danger_btn_hover: Color,
+    success_btn_bg: Color,
+    success_btn_hover: Color,
+    switch_off: Color,
+    track_bg: Color,
+    thumb_border: Color,
+}
+
+impl NativeTokens {
+    const fn dark() -> Self {
+        Self {
+            window_bg: Color::from_rgb(0.141, 0.141, 0.141), // #242424 Adwaita Dark
+            header_bg: Color::from_rgb(0.173, 0.173, 0.173), // #2C2C2C HeaderBar
+            card_bg: Color::from_rgb(0.188, 0.188, 0.188),   // #303030 AdwPreferencesGroup
+            border: Color::from_rgb(0.247, 0.247, 0.247),    // #3F3F3F
+            divider: Color::from_rgb(0.243, 0.243, 0.243),   // #3E3E3E
+            btn_bg: Color::from_rgb(0.235, 0.235, 0.235),    // #3C3C3C
+            btn_hover: Color::from_rgb(0.278, 0.278, 0.278), // #474747
+            btn_press: Color::from_rgb(0.200, 0.200, 0.200), // #333333
+            btn_border: Color::from_rgb(0.286, 0.286, 0.286), // #494949
+            accent: Color::from_rgb(0.208, 0.518, 0.894),    // #3584E4 Adwaita Blue
+            accent_hover: Color::from_rgb(0.286, 0.576, 0.918), // #4993EA
+            accent_press: Color::from_rgb(0.165, 0.447, 0.788), // #2A72C9
+            text: Color::from_rgb(0.949, 0.949, 0.949),      // #F2F2F2
+            text_muted: Color::from_rgb(0.651, 0.651, 0.651), // #A6A6A6
+            pill_neutral_bg: Color::from_rgb(0.235, 0.235, 0.235), // #3C3C3C
+            success_fg: Color::from_rgb(0.341, 0.890, 0.537), // #57E389
+            success_bg: Color::from_rgb(0.125, 0.235, 0.173), // #203C2C
+            warning_fg: Color::from_rgb(0.973, 0.894, 0.361), // #F8E45C
+            warning_bg: Color::from_rgb(0.247, 0.208, 0.102), // #3F351A
+            danger_fg: Color::from_rgb(1.000, 0.482, 0.388), // #FF7B63
+            danger_bg: Color::from_rgb(0.282, 0.122, 0.133), // #481F22
+            danger_btn_bg: Color::from_rgb(0.753, 0.110, 0.157), // #C01C28
+            danger_btn_hover: Color::from_rgb(0.878, 0.106, 0.141), // #E01B24
+            success_btn_bg: Color::from_rgb(0.149, 0.635, 0.412), // #26A269
+            success_btn_hover: Color::from_rgb(0.180, 0.761, 0.494), // #2EC27E
+            switch_off: Color::from_rgb(0.302, 0.302, 0.302), // #4D4D4D
+            track_bg: Color::from_rgb(0.275, 0.275, 0.275),  // #464646
+            thumb_border: Color::from_rgb(0.188, 0.188, 0.188),
+        }
+    }
+
+    const fn light() -> Self {
+        Self {
+            window_bg: Color::from_rgb(0.980, 0.980, 0.980), // #FAFAFA Adwaita Light
+            header_bg: Color::from_rgb(1.000, 1.000, 1.000), // #FFFFFF HeaderBar
+            card_bg: Color::from_rgb(1.000, 1.000, 1.000),   // #FFFFFF AdwPreferencesGroup
+            border: Color::from_rgb(0.878, 0.878, 0.878),    // #E0E0E0
+            divider: Color::from_rgb(0.914, 0.914, 0.914),   // #E9E9E9
+            btn_bg: Color::from_rgb(0.922, 0.922, 0.922),    // #EBEBEB
+            btn_hover: Color::from_rgb(0.878, 0.878, 0.878), // #E0E0E0
+            btn_press: Color::from_rgb(0.824, 0.824, 0.824), // #D2D2D2
+            btn_border: Color::from_rgb(0.843, 0.843, 0.843), // #D7D7D7
+            accent: Color::from_rgb(0.208, 0.518, 0.894),    // #3584E4 Adwaita Blue
+            accent_hover: Color::from_rgb(0.110, 0.443, 0.847), // #1C71D8
+            accent_press: Color::from_rgb(0.102, 0.373, 0.706), // #1A5FB4
+            text: Color::from_rgb(0.141, 0.141, 0.141),      // #242424
+            text_muted: Color::from_rgb(0.369, 0.369, 0.369), // #5E5E5E
+            pill_neutral_bg: Color::from_rgb(0.922, 0.922, 0.922), // #EBEBEB
+            success_fg: Color::from_rgb(0.118, 0.525, 0.337), // #1E8656
+            success_bg: Color::from_rgb(0.890, 0.965, 0.925), // #E3F6EC
+            warning_fg: Color::from_rgb(0.659, 0.349, 0.000), // #A85900
+            warning_bg: Color::from_rgb(0.996, 0.953, 0.863), // #FEF3DC
+            danger_fg: Color::from_rgb(0.753, 0.110, 0.157), // #C01C28
+            danger_bg: Color::from_rgb(0.992, 0.910, 0.918), // #FDE8EA
+            danger_btn_bg: Color::from_rgb(0.753, 0.110, 0.157), // #C01C28
+            danger_btn_hover: Color::from_rgb(0.647, 0.114, 0.176), // #A51D2D
+            success_btn_bg: Color::from_rgb(0.149, 0.635, 0.412), // #26A269
+            success_btn_hover: Color::from_rgb(0.118, 0.525, 0.337), // #1E8656
+            switch_off: Color::from_rgb(0.808, 0.808, 0.808), // #CECECE
+            track_bg: Color::from_rgb(0.867, 0.867, 0.867),  // #DDDDDD
+            thumb_border: Color::from_rgb(0.745, 0.745, 0.745),
+        }
+    }
+
+    const fn for_mode(light: bool) -> Self {
+        if light { Self::light() } else { Self::dark() }
+    }
+}
+
+fn adwaita_theme(light: bool) -> Theme {
+    let tok = NativeTokens::for_mode(light);
+    Theme::custom(
+        if light {
+            "AdwaitaLight".to_string()
+        } else {
+            "AdwaitaDark".to_string()
+        },
+        Palette {
+            background: tok.window_bg,
+            text: tok.text,
+            primary: tok.accent,
+            success: tok.success_fg,
+            warning: tok.warning_fg,
+            danger: tok.danger_fg,
+        },
+    )
+}
+
+fn resolve_env_theme_override() -> Option<bool> {
+    let v = std::env::var("ICED_THEME").ok()?;
+    if v.eq_ignore_ascii_case("light") {
+        Some(true)
+    } else if v.eq_ignore_ascii_case("dark") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Shadow Adwaita / COSMIC Widget Styles (Wayland `iced_tiny_skia` Safe)
+// ---------------------------------------------------------------------------
+
+fn window_canvas_style(tok: NativeTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(tok.window_bg)),
+        text_color: Some(tok.text),
+        shadow: Shadow::default(),
+        snap: true,
+        ..container::Style::default()
+    }
+}
+
+fn headerbar_style(tok: NativeTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(tok.header_bg)),
+        text_color: Some(tok.text),
+        shadow: Shadow::default(),
+        snap: true,
+        ..container::Style::default()
+    }
+}
+
+fn group_card_style(tok: NativeTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(tok.card_bg)),
+        text_color: Some(tok.text),
+        border: Border {
+            color: tok.border,
+            width: 1.0,
+            radius: Radius::from(12.0),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+fn screen_frame_style(tok: NativeTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.055, 0.055, 0.063))),
+        border: Border {
+            color: tok.border,
+            width: 1.0,
+            radius: Radius::from(8.0),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+        ..container::Style::default()
+    }
+}
+
+fn status_pill_style(bg: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            radius: Radius::from(999.0),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+        ..container::Style::default()
+    }
+}
+
+fn hairline_rule_style(color: Color) -> impl Fn(&Theme) -> rule::Style {
+    move |_| rule::Style {
+        color,
+        radius: Radius::from(0.0),
+        fill_mode: rule::FillMode::Full,
+        snap: true,
+    }
+}
+
+fn adw_button_style(tok: NativeTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Active => tok.btn_bg,
+            button::Status::Hovered => tok.btn_hover,
+            button::Status::Pressed => tok.btn_press,
+            button::Status::Disabled => tok.card_bg,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if matches!(status, button::Status::Disabled) {
+                tok.text_muted
+            } else {
+                tok.text
+            },
+            border: Border {
+                color: tok.btn_border,
+                width: 1.0,
+                radius: Radius::from(8.0),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+fn adw_suggested_button_style(
+    tok: NativeTokens,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Active => tok.accent,
+            button::Status::Hovered => tok.accent_hover,
+            button::Status::Pressed => tok.accent_press,
+            button::Status::Disabled => tok.switch_off,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::from(8.0),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+fn adw_tinted_button_style(
+    base: Color,
+    hover: Color,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Active | button::Status::Disabled => base,
+            button::Status::Hovered | button::Status::Pressed => hover,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::from(8.0),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+fn adw_switch_style(
+    tok: NativeTokens,
+    on_color: Color,
+) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
+    move |_, status| {
+        let is_on = match status {
+            toggler::Status::Active { is_toggled }
+            | toggler::Status::Hovered { is_toggled }
+            | toggler::Status::Disabled { is_toggled } => is_toggled,
+        };
+        let bg = if is_on { on_color } else { tok.switch_off };
+        toggler::Style {
+            background: Background::Color(bg),
+            background_border_width: 0.0,
+            background_border_color: Color::TRANSPARENT,
+            foreground: Background::Color(Color::WHITE),
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
+            text_color: Some(tok.text),
+            border_radius: None,
+            padding_ratio: 0.14,
+        }
+    }
+}
+
+fn adw_progress_style(track: Color, fill: Color) -> impl Fn(&Theme) -> progress_bar::Style {
+    move |_| progress_bar::Style {
+        background: Background::Color(track),
+        bar: Background::Color(fill),
+        border: border::rounded(999.0),
+    }
+}
+
+fn adw_slider_style(tok: NativeTokens) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+    move |_, status| {
+        let radius = match status {
+            slider::Status::Active => 8.0,
+            slider::Status::Hovered | slider::Status::Dragged => 9.0,
+        };
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (
+                    Background::Color(tok.accent),
+                    Background::Color(tok.track_bg),
+                ),
+                width: 4.0,
+                border: border::rounded(999.0),
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle { radius },
+                background: Background::Color(Color::WHITE),
+                border_width: 1.5,
+                border_color: match status {
+                    slider::Status::Active => tok.thumb_border,
+                    slider::Status::Hovered | slider::Status::Dragged => tok.accent,
+                },
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry & IPC / Pixel Helpers
+// ---------------------------------------------------------------------------
 
 /// Options controlling the native `mzd-vm` GUI session.
 pub struct GuiOptions<'a> {
@@ -126,7 +484,7 @@ impl FastInjector {
     }
 }
 
-/// Fingerprint of the last composed `800×480` display frame so idle ticks allocate zero buffers.
+/// Fingerprint of the last composed `800×480` display frame so idle updates allocate zero buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FrameCacheKey {
     display_seq: u32,
@@ -180,16 +538,178 @@ pub(crate) fn rgba_to_xrgb(src_rgba: &[u8]) -> Vec<u32> {
     out
 }
 
+/// Map a point inside a display widget rectangle to clamped `0..799 × 0..479` CMU touch coordinates.
+pub(crate) fn map_point_to_cmu(local: Point, size: Size) -> (i16, i16) {
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return (0, 0);
+    }
+    let nx = (local.x / size.width).clamp(0.0, 1.0);
+    let ny = (local.y / size.height).clamp(0.0, 1.0);
+    let sx = (nx * (CMU_W as f32)).floor().clamp(0.0, (CMU_W - 1) as f32) as i16;
+    let sy = (ny * (CMU_H as f32)).floor().clamp(0.0, (CMU_H - 1) as f32) as i16;
+    (sx, sy)
+}
+
+/// Accumulate smooth line/pixel scroll deltas into integer rotary detents.
+pub(crate) fn accumulate_scroll_steps(accum: &mut f32, delta: ScrollDelta) -> i16 {
+    let lines = match delta {
+        ScrollDelta::Lines { y, .. } => y,
+        ScrollDelta::Pixels { y, .. } => y / 24.0,
+    };
+    *accum += lines;
+    let steps = accum.trunc() as i16;
+    if steps != 0 {
+        *accum -= f32::from(steps);
+    }
+    steps
+}
+
+/// Perceptual volume bar fill (`docs/mazda-ux-invariants.md` Section 1):
+/// `vis = norm.powf(0.68)`, preserving exact `0.0 -> 0.0` and `1.0 -> 1.0`.
+pub(crate) fn perceptual_volume_fill(volume: u8, max_volume: u8) -> f32 {
+    let max_v = f32::from(max_volume.max(1));
+    let norm = (f32::from(volume) / max_v).clamp(0.0, 1.0);
+    if norm <= 0.0 {
+        0.0
+    } else if norm >= 1.0 {
+        1.0
+    } else {
+        norm.powf(0.68)
+    }
+}
+
+/// Minimal transparent touch/scroll overlay stacked over the `800×480` CMU display image.
+/// Emits zero primitives when idle so Wayland partial-damage updates stay zero-overhead.
+struct ScreenTouchOverlay {
+    last_touch: Option<(i16, i16, Instant)>,
+    touch_active: bool,
+}
+
+#[derive(Default)]
+struct ScreenOverlayState {
+    dragging: bool,
+    scroll_accum: f32,
+}
+
+impl canvas::Program<Message> for ScreenTouchOverlay {
+    type State = ScreenOverlayState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let canvas::Event::Mouse(mouse_event) = event else {
+            return None;
+        };
+        match *mouse_event {
+            mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                let local = cursor.position_in(bounds)?;
+                state.dragging = true;
+                let (x, y) = map_point_to_cmu(local, bounds.size());
+                Some(canvas::Action::publish(Message::ScreenTouchDown(x, y)).and_capture())
+            }
+            mouse::Event::CursorMoved { .. } if state.dragging => {
+                let pos = cursor.position()?;
+                let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+                let (x, y) = map_point_to_cmu(local, bounds.size());
+                Some(canvas::Action::publish(Message::ScreenTouchMove(x, y)).and_capture())
+            }
+            mouse::Event::ButtonReleased(mouse::Button::Left) if state.dragging => {
+                state.dragging = false;
+                let local = cursor.position().map_or(Point::ORIGIN, |pos| {
+                    Point::new(pos.x - bounds.x, pos.y - bounds.y)
+                });
+                let (x, y) = map_point_to_cmu(local, bounds.size());
+                Some(canvas::Action::publish(Message::ScreenTouchUp(x, y)).and_capture())
+            }
+            mouse::Event::WheelScrolled { delta } if cursor.is_over(bounds) => {
+                let steps = accumulate_scroll_steps(&mut state.scroll_accum, delta);
+                if steps != 0 {
+                    Some(canvas::Action::publish(Message::CommanderRotary(steps)).and_capture())
+                } else {
+                    Some(canvas::Action::capture())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let Some((tx, ty, at)) = self.last_touch else {
+            return Vec::new();
+        };
+        let elapsed = at.elapsed();
+        if !self.touch_active && elapsed >= TOUCH_RIPPLE_DURATION {
+            return Vec::new();
+        }
+
+        let accent = theme.palette().primary;
+        let progress = if self.touch_active {
+            0.22
+        } else {
+            (elapsed.as_secs_f32() / TOUCH_RIPPLE_DURATION.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        let fade = (1.0 - progress).clamp(0.0, 1.0);
+        let cx = (f32::from(tx) + 0.5) * bounds.width / (CMU_W as f32);
+        let cy = (f32::from(ty) + 0.5) * bounds.height / (CMU_H as f32);
+        let center = Point::new(cx, cy);
+
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let halo_r = 10.0 + progress * 14.0;
+        frame.fill(
+            &canvas::Path::circle(center, halo_r),
+            Color::from_rgba(accent.r, accent.g, accent.b, 0.16 * fade),
+        );
+        frame.stroke(
+            &canvas::Path::circle(center, halo_r),
+            canvas::Stroke::default()
+                .with_width(2.0)
+                .with_color(Color::from_rgba(accent.r, accent.g, accent.b, 0.85 * fade)),
+        );
+        frame.fill(
+            &canvas::Path::circle(center, 3.5),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.92 * fade),
+        );
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.dragging {
+            mouse::Interaction::Grabbing
+        } else if cursor.is_over(bounds) {
+            mouse::Interaction::Crosshair
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-pub(crate) enum Message {
+enum Message {
     Tick,
     FrameDrawn,
+    SystemTheme(Mode),
     KeyEvent(keyboard::Event),
-    SystemThemeChanged(iced::theme::Mode),
     ScreenTouchDown(i16, i16),
     ScreenTouchMove(i16, i16),
     ScreenTouchUp(i16, i16),
-    CommanderZoneTap(CommanderZone),
+    CommanderScroll(ScrollDelta),
+    VolumeScroll(ScrollDelta),
     CommanderRotary(i16),
     VolumeRotary(i16),
     ButtonTap(CarKey, &'static str),
@@ -229,8 +749,8 @@ struct MzdVmGui {
     snap: MzdStateShm,
     healthy: bool,
     healthy_poll_counter: u8,
-    cmd_angle_steps: i32,
-    vol_angle_steps: i32,
+    cmd_scroll_accum: f32,
+    vol_scroll_accum: f32,
     last_touch: Option<(i16, i16, Instant)>,
     touch_active: bool,
     shot_counter: u32,
@@ -238,7 +758,8 @@ struct MzdVmGui {
     pending_bench_shot: bool,
     toast: Option<(String, ToastTone, Instant)>,
     transient_active: Arc<AtomicBool>,
-    _host_theme_mode: iced::theme::Mode,
+    env_light_override: Option<bool>,
+    is_light: bool,
 }
 
 impl MzdVmGui {
@@ -261,6 +782,8 @@ impl MzdVmGui {
         let display_handle =
             image::Handle::from_rgba(CMU_W as u32, CMU_H as u32, xrgb_to_rgba(&screen_xrgb));
         let last_frame_key = Some(FrameCacheKey::from_state(disp_seq, &snap));
+        let env_light_override = resolve_env_theme_override();
+        let is_light = env_light_override.unwrap_or(false);
 
         let app = Self {
             injector: FastInjector::new(&run_dir),
@@ -275,8 +798,8 @@ impl MzdVmGui {
             snap,
             healthy,
             healthy_poll_counter: 0,
-            cmd_angle_steps: 0,
-            vol_angle_steps: 0,
+            cmd_scroll_accum: 0.0,
+            vol_scroll_accum: 0.0,
             last_touch: None,
             touch_active: false,
             shot_counter: 0,
@@ -284,9 +807,23 @@ impl MzdVmGui {
             pending_bench_shot: false,
             toast: None,
             transient_active: Arc::new(AtomicBool::new(false)),
-            _host_theme_mode: iced::theme::Mode::Dark,
+            env_light_override,
+            is_light,
         };
-        (app, Task::none())
+        let init_theme = if env_light_override.is_some() {
+            Task::none()
+        } else {
+            iced::system::theme().map(Message::SystemTheme)
+        };
+        (app, init_theme)
+    }
+
+    fn tokens(&self) -> NativeTokens {
+        NativeTokens::for_mode(self.is_light)
+    }
+
+    fn theme(&self) -> Theme {
+        adwaita_theme(self.is_light)
     }
 
     fn sync_transient_flag(&self) {
@@ -295,11 +832,7 @@ impl MzdVmGui {
     }
 
     fn title(&self) -> String {
-        format!("mzd-vm — Mazda Connect Gen-1 Simulator ({})", self.guest_id)
-    }
-
-    fn theme(&self) -> Theme {
-        theme::obsidian_theme()
+        format!("Mazda Connect Gen-1 Simulator — {}", self.guest_id)
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, tone: ToastTone) {
@@ -326,14 +859,12 @@ impl MzdVmGui {
             .unwrap_or_else(|| read_state_or_default(&self.run_dir));
         self.snap = snap;
 
-        // Check `healthy` marker roughly every ~240 ms (or immediately while booting).
         self.healthy_poll_counter = self.healthy_poll_counter.wrapping_add(1);
         if !self.healthy || self.healthy_poll_counter.is_multiple_of(15) {
             self.healthy =
                 snap.has_flag(MzdFlags::GUEST_READY) || check_healthy_file(&self.run_dir);
         }
 
-        // Expire transient toast / touch ripple cleanly.
         if let Some((_, _, at)) = self.toast
             && at.elapsed() >= TOAST_DURATION
         {
@@ -400,9 +931,9 @@ impl MzdVmGui {
         });
         self.set_toast(
             if engaged {
-                "Reverse: Engaged (FMVSS 111)"
+                "Reverse engaged (FMVSS 111)"
             } else {
-                "Reverse: Off"
+                "Reverse disengaged"
             },
             if engaged {
                 ToastTone::Alert
@@ -419,9 +950,9 @@ impl MzdVmGui {
         });
         self.set_toast(
             if night_mode {
-                "Illumination: Night (30%)"
+                "Illumination set to Night (30%)"
             } else {
-                "Illumination: Day (80%)"
+                "Illumination set to Day (80%)"
             },
             ToastTone::Info,
         );
@@ -438,9 +969,9 @@ impl MzdVmGui {
         });
         self.set_toast(
             if on {
-                "ACC: On (Run)"
+                "ACC ignition on"
             } else {
-                "ACC: Off (Quiesce)"
+                "ACC ignition off (quiescing)"
             },
             if on {
                 ToastTone::Success
@@ -462,13 +993,11 @@ impl MzdVmGui {
             power_good: next == CameraSignalState::Locked,
         });
         match next {
-            CameraSignalState::Locked => {
-                self.set_toast("Camera: Locked (NTSC)", ToastTone::Success)
+            CameraSignalState::Locked => self.set_toast("Camera signal locked", ToastTone::Success),
+            CameraSignalState::NoSignal => self.set_toast("Camera signal lost", ToastTone::Alert),
+            CameraSignalState::Unknown => {
+                self.set_toast("Camera signal set to Auto", ToastTone::Info)
             }
-            CameraSignalState::NoSignal => {
-                self.set_toast("Camera: No Video Signal", ToastTone::Alert)
-            }
-            CameraSignalState::Unknown => self.set_toast("Camera: Auto", ToastTone::Info),
         }
     }
 
@@ -488,7 +1017,6 @@ impl MzdVmGui {
         if delta == 0 {
             return;
         }
-        self.cmd_angle_steps = self.cmd_angle_steps.wrapping_add(i32::from(delta));
         self.injector
             .send_inject(SimInject::Input(MzdInputEvent::rotary(
                 0,
@@ -502,7 +1030,6 @@ impl MzdVmGui {
         if delta == 0 {
             return;
         }
-        self.vol_angle_steps = self.vol_angle_steps.wrapping_add(i32::from(delta));
         self.injector
             .send_inject(SimInject::Input(MzdInputEvent::rotary(
                 0,
@@ -527,8 +1054,10 @@ impl MzdVmGui {
                         .map(Message::BenchScreenshotCaptured);
                 }
             }
-            Message::SystemThemeChanged(mode) => {
-                self._host_theme_mode = mode;
+            Message::SystemTheme(mode) => {
+                if self.env_light_override.is_none() {
+                    self.is_light = matches!(mode, Mode::Light);
+                }
             }
             Message::KeyEvent(ev) => {
                 if let Some(mapped) = map_keyboard_shortcut(&ev) {
@@ -578,23 +1107,23 @@ impl MzdVmGui {
                         0,
                     )));
             }
-            Message::CommanderZoneTap(zone) => {
-                self.injector.tap_button(zone.car_key());
-                self.set_toast(zone.toast_label(), ToastTone::Info);
+            Message::CommanderScroll(delta) => {
+                let steps = accumulate_scroll_steps(&mut self.cmd_scroll_accum, delta);
+                self.send_commander_rotary(steps);
             }
-            Message::CommanderRotary(delta) => {
-                self.send_commander_rotary(delta);
+            Message::VolumeScroll(delta) => {
+                let steps = accumulate_scroll_steps(&mut self.vol_scroll_accum, delta);
+                self.send_volume_rotary(steps);
             }
-            Message::VolumeRotary(delta) => {
-                self.send_volume_rotary(delta);
-            }
+            Message::CommanderRotary(delta) => self.send_commander_rotary(delta),
+            Message::VolumeRotary(delta) => self.send_volume_rotary(delta),
             Message::ButtonTap(key, label) => {
                 self.injector.tap_button(key);
                 self.set_toast(label, ToastTone::Info);
             }
             Message::MuteTap => {
                 self.injector.tap_button(CarKey::SwcMute);
-                self.set_toast("Audio: Mute Toggle", ToastTone::Info);
+                self.set_toast("Toggled audio mute", ToastTone::Info);
             }
             Message::SetReverse(engaged) => self.apply_reverse(engaged),
             Message::ToggleReverse => self.apply_reverse(!self.snap.is_reverse()),
@@ -606,7 +1135,7 @@ impl MzdVmGui {
             Message::SetSteering(deg) => self.set_steering_deg(deg),
             Message::ResetSteering => {
                 self.set_steering_deg(0);
-                self.set_toast("Steering: Centered (0°)", ToastTone::Info);
+                self.set_toast("Steering centered (0°)", ToastTone::Info);
             }
             Message::SaveScreenshot => self.save_hotkey_screenshot(),
             Message::SaveBenchScreenshot => {
@@ -651,7 +1180,7 @@ impl MzdVmGui {
         let mut subs = vec![
             shm_watch_subscription(self.run_dir.clone(), Arc::clone(&self.transient_active)),
             keyboard::listen().map(Message::KeyEvent),
-            iced::system::theme_changes().map(Message::SystemThemeChanged),
+            iced::system::theme_changes().map(Message::SystemTheme),
         ];
         if self.pending_bench_shot {
             subs.push(window::frames().map(|_| Message::FrameDrawn));
@@ -660,119 +1189,108 @@ impl MzdVmGui {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let left_column = column![self.view_display_bezel(), self.view_telemetry_bar()]
-            .spacing(10)
-            .width(Length::Fixed(LEFT_COL_W));
+        let tok = self.tokens();
 
-        let right_deck = column![
-            self.view_commander_card(),
-            self.view_volume_card(),
-            self.view_vehicle_card(),
-            self.view_screenshot_button(),
+        let left_col = column![
+            self.view_display_viewport(tok),
+            self.view_telemetry_card(tok)
         ]
-        .spacing(10)
-        .width(Length::Fixed(RIGHT_DECK_W));
+        .spacing(12)
+        .width(Length::Fixed(LEFT_COL_W))
+        .height(Length::Fixed(BODY_H));
 
-        let bench = row![left_column, right_deck]
-            .spacing(14)
-            .align_y(Alignment::Start);
+        let sidebar = column![
+            self.view_commander_group(tok),
+            self.view_audio_group(tok),
+            self.view_vehicle_group(tok),
+        ]
+        .spacing(12)
+        .width(Length::Fixed(SIDEBAR_W))
+        .height(Length::Fixed(BODY_H));
 
-        container(bench)
+        let body = container(
+            row![left_col, sidebar]
+                .spacing(16)
+                .align_y(Alignment::Start),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .padding(16);
+
+        let root = column![
+            self.view_headerbar(tok),
+            rule::horizontal(1).style(hairline_rule_style(tok.divider)),
+            body,
+        ];
+
+        container(root)
             .width(Length::Fill)
             .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .padding(14)
-            .style(theme::chassis_style)
+            .style(window_canvas_style(tok))
             .into()
     }
 
-    fn view_display_bezel(&self) -> Element<'_, Message> {
-        let (src_label, src_bg, src_border, src_text) = match self.last_source {
-            FrameSource::Guest(seq) => (
-                format!("SHM #{seq}"),
-                Color::from_rgba(0.08, 0.25, 0.42, 0.55),
-                SAPPHIRE,
-                SAPPHIRE,
-            ),
-            FrameSource::ReverseFailover => (
-                "DRM FAILOVER".to_string(),
-                Color::from_rgba(0.55, 0.11, 0.14, 0.65),
-                RED_FAULT,
-                Color::WHITE,
-            ),
-            FrameSource::Waiting => (
-                "STANDBY".to_string(),
-                BG_SURFACE,
-                BORDER_KEY,
-                TEXT_SECONDARY,
-            ),
+    fn view_headerbar(&self, tok: NativeTokens) -> Element<'_, Message> {
+        let (src_label, src_fg, src_bg) = match self.last_source {
+            FrameSource::Guest(seq) => {
+                (format!("Frame #{seq}"), tok.text_muted, tok.pill_neutral_bg)
+            }
+            FrameSource::ReverseFailover => {
+                ("DRM Failover".to_string(), tok.danger_fg, tok.danger_bg)
+            }
+            FrameSource::Waiting => ("Standby".to_string(), tok.text_muted, tok.pill_neutral_bg),
         };
 
-        let (health_label, health_dot, health_bg, health_border, health_text) = if self.healthy {
-            (
-                "HEALTHY",
-                EMERALD,
-                Color::from_rgba(0.07, 0.33, 0.23, 0.50),
-                EMERALD,
-                EMERALD,
-            )
+        let (health_label, health_fg, health_bg) = if self.healthy {
+            ("Healthy", tok.success_fg, tok.success_bg)
         } else {
-            (
-                "BOOTING",
-                AMBER,
-                Color::from_rgba(0.45, 0.28, 0.05, 0.50),
-                AMBER,
-                AMBER,
-            )
+            ("Booting", tok.warning_fg, tok.warning_bg)
         };
 
-        let bezel_header = row![
-            row![
-                container(space())
-                    .width(Length::Fixed(7.0))
-                    .height(Length::Fixed(7.0))
-                    .style(theme::dot_style(if self.snap.is_reverse() {
-                        RED_FAULT
-                    } else if self.snap.is_acc_on() {
-                        EMERALD
-                    } else {
-                        AMBER
-                    })),
-                text("MAZDA CONNECT GEN-1")
-                    .size(11.0)
-                    .font(FONT_SEMIBOLD)
-                    .color(TEXT_PRIMARY),
-                text("·").size(11.0).color(TEXT_MUTED),
-                text("800×480 5:3")
-                    .size(10.5)
-                    .font(FONT_MONO)
-                    .color(TEXT_MUTED),
-                text("·").size(11.0).color(TEXT_MUTED),
-                text(&self.guest_id)
-                    .size(11.0)
-                    .font(FONT_MEDIUM)
-                    .color(TEXT_SECONDARY),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            space::horizontal(),
-            row![
-                badge_pill(src_label, None, src_bg, src_border, src_text),
-                badge_pill(
-                    health_label.to_string(),
-                    Some(health_dot),
-                    health_bg,
-                    health_border,
-                    health_text,
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        ]
-        .height(Length::Fixed(22.0))
-        .align_y(Alignment::Center);
+        let save_btn = button(
+            text("Save PNG")
+                .size(12.5)
+                .font(FONT_SEMIBOLD)
+                .wrapping(text::Wrapping::None)
+                .height(Length::Fill)
+                .center(),
+        )
+        .height(Length::Fixed(30.0))
+        .padding(Padding::from([0.0, 14.0]))
+        .style(adw_suggested_button_style(tok))
+        .on_press(Message::SaveScreenshot);
 
+        container(
+            row![
+                text("Mazda Connect Gen-1")
+                    .size(14.0)
+                    .font(FONT_SEMIBOLD)
+                    .wrapping(text::Wrapping::None)
+                    .color(tok.text),
+                text(format!("800×480  ·  {}", self.guest_id))
+                    .size(12.5)
+                    .font(FONT_REGULAR)
+                    .wrapping(text::Wrapping::None)
+                    .color(tok.text_muted),
+                space::horizontal(),
+                status_pill(src_label, src_fg, src_bg),
+                status_pill(health_label.to_string(), health_fg, health_bg),
+                save_btn,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(HEADER_H))
+        .padding(Padding::from([0.0, 16.0]))
+        .align_y(iced::alignment::Vertical::Center)
+        .style(headerbar_style(tok))
+        .into()
+    }
+
+    fn view_display_viewport(&self, tok: NativeTokens) -> Element<'_, Message> {
         let screen_img = image(&self.display_handle)
             .width(Length::Fixed(DISPLAY_W))
             .height(Length::Fixed(DISPLAY_H))
@@ -786,471 +1304,375 @@ impl MzdVmGui {
         .width(Length::Fixed(DISPLAY_W))
         .height(Length::Fixed(DISPLAY_H));
 
-        let screen_well = container(stack![screen_img, touch_overlay])
-            .padding(1)
-            .style(theme::screen_well_style);
-
-        container(column![bezel_header, screen_well].spacing(8))
-            .width(Length::Fixed(LEFT_COL_W))
-            .padding(Padding {
-                top: 8.0,
-                right: 9.0,
-                bottom: 9.0,
-                left: 9.0,
-            })
-            .style(theme::bezel_style)
+        container(stack![screen_img, touch_overlay])
+            .padding(DISPLAY_BEZEL_PAD)
+            .style(screen_frame_style(tok))
             .into()
     }
 
-    fn view_telemetry_bar(&self) -> Element<'_, Message> {
+    fn view_telemetry_card(&self, tok: NativeTokens) -> Element<'_, Message> {
         let gear_str = match self.snap.gear {
-            1 => "P",
-            2 => "R",
-            3 => "N",
-            4 => "D",
-            5 => "L",
-            _ => "?",
+            1 => "Park",
+            2 => "Reverse",
+            3 => "Neutral",
+            4 => "Drive",
+            5 => "Low",
+            _ => "Unknown",
         };
-        let gear_accent = match self.snap.gear {
-            2 => Some(RED_FAULT),
-            4 => Some(EMERALD),
-            _ => None,
+        let gear_col = match self.snap.gear {
+            2 => tok.danger_fg,
+            4 => tok.success_fg,
+            _ => tok.text,
         };
+
         let muted = self.snap.has_flag(MzdFlags::MUTED);
         let vol_str = if muted {
-            format!("MUTE ({:02})", self.snap.volume)
+            format!("Muted ({})", self.snap.volume)
         } else {
-            format!("{:02}/{}", self.snap.volume, self.snap.max_volume)
+            format!("{}/{}", self.snap.volume, self.snap.max_volume)
         };
-        let vol_color = if muted { SLATE_QUIESCENT } else { SAPPHIRE };
+        let vol_col = if muted { tok.text_muted } else { tok.text };
+
+        let batt_col = if self.snap.battery_mv > 0 && self.snap.battery_mv < 11_500 {
+            tok.warning_fg
+        } else {
+            tok.text
+        };
 
         let telemetry_row = row![
-            telemetry_chip(
-                "GEAR",
-                gear_str.to_string(),
-                gear_accent.unwrap_or(TEXT_PRIMARY),
-                gear_accent,
-            ),
-            telemetry_chip(
-                "SPEED",
+            stat_item("Gear", gear_str.to_string(), gear_col, tok.text_muted),
+            text("·").size(12.0).color(tok.text_muted),
+            stat_item(
+                "Speed",
                 format!("{:.1} km/h", self.snap.speed_kph()),
-                TEXT_PRIMARY,
-                None,
+                tok.text,
+                tok.text_muted,
             ),
-            telemetry_chip("VOL", vol_str, vol_color, None),
-            telemetry_chip(
-                "BL",
+            text("·").size(12.0).color(tok.text_muted),
+            stat_item("Volume", vol_str, vol_col, tok.text_muted),
+            text("·").size(12.0).color(tok.text_muted),
+            stat_item(
+                "Backlight",
                 format!("{}%", self.snap.backlight_pct),
-                TEXT_PRIMARY,
-                None,
+                tok.text,
+                tok.text_muted,
             ),
-            telemetry_chip(
-                "BATT",
-                format!("{:.1}V", f32::from(self.snap.battery_mv) / 1000.0),
-                if self.snap.battery_mv > 0 && self.snap.battery_mv < 11_500 {
-                    AMBER
-                } else {
-                    EMERALD
-                },
-                None,
+            text("·").size(12.0).color(tok.text_muted),
+            stat_item(
+                "Battery",
+                format!("{:.1} V", f32::from(self.snap.battery_mv) / 1000.0),
+                batt_col,
+                tok.text_muted,
             ),
-            telemetry_chip(
-                "AMP",
-                if self.snap.has_flag(MzdFlags::BOSE_AMP) {
-                    "BOSE"
-                } else {
-                    "STD"
-                }
-                .to_string(),
-                TEXT_SECONDARY,
-                None,
-            ),
+            text("·").size(12.0).color(tok.text_muted),
+            text(if self.snap.has_flag(MzdFlags::BOSE_AMP) {
+                "Bose"
+            } else {
+                "Standard"
+            })
+            .size(12.0)
+            .font(FONT_MEDIUM)
+            .color(tok.text_muted),
             space::horizontal(),
-            telemetry_chip("SHM", format!("#{}", self.snap.seq), TEXT_SECONDARY, None,),
+            text(format!("State #{}", self.snap.seq))
+                .size(12.0)
+                .font(FONT_REGULAR)
+                .color(tok.text_muted),
         ]
-        .spacing(6)
+        .spacing(7)
         .align_y(Alignment::Center);
 
         let footer_row: Element<'_, Message> = if let Some((ref msg, tone, _at)) = self.toast {
             let col = match tone {
-                ToastTone::Success => EMERALD,
-                ToastTone::Info => SAPPHIRE,
-                ToastTone::Alert => RED_FAULT,
+                ToastTone::Success => tok.success_fg,
+                ToastTone::Info => tok.accent,
+                ToastTone::Alert => tok.danger_fg,
             };
-            row![
-                container(space())
-                    .width(Length::Fixed(6.0))
-                    .height(Length::Fixed(6.0))
-                    .style(theme::dot_style(col)),
-                text(msg)
-                    .size(11.0)
-                    .font(FONT_SEMIBOLD)
-                    .wrapping(text::Wrapping::None)
-                    .color(col),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            text("[S] Shot · [R] Rev · [N] Night · [A] ACC · [M] Mute · [Arrows/Enter] Cmd · [ [ / ] ] Dial · [-/+] Vol · [Esc] Quit")
-                .size(10.5)
-                .font(FONT_MONO)
+            text(msg)
+                .size(12.0)
+                .font(FONT_SEMIBOLD)
                 .wrapping(text::Wrapping::None)
-                .color(TEXT_MUTED)
+                .color(col)
+                .into()
+        } else {
+            text("Shortcuts: S Screenshot · R Reverse · N Night · A ACC · M Mute · Arrows/Enter Commander · [ ] Dial · -/+ Volume · Esc Quit")
+                .size(11.5)
+                .font(FONT_REGULAR)
+                .wrapping(text::Wrapping::None)
+                .color(tok.text_muted)
                 .into()
         };
 
         container(column![telemetry_row, footer_row].spacing(6))
             .width(Length::Fixed(LEFT_COL_W))
-            .height(Length::Fixed(60.0))
-            .padding(Padding::from([7.0, 10.0]))
-            .style(theme::card_style)
+            .height(Length::Fixed(62.0))
+            .padding(Padding::from([9.0, 14.0]))
+            .style(group_card_style(tok))
             .into()
     }
 
-    fn view_commander_card(&self) -> Element<'_, Message> {
-        let header = row![
-            text("COMMANDER")
-                .size(11.0)
+    fn view_commander_group(&self, tok: NativeTokens) -> Element<'_, Message> {
+        let heading = row![
+            text("Commander")
+                .size(12.5)
                 .font(FONT_SEMIBOLD)
-                .color(TEXT_SECONDARY),
+                .wrapping(text::Wrapping::None)
+                .color(tok.text),
             space::horizontal(),
-            text("SCROLL · TILT · PUSH")
-                .size(9.5)
-                .font(FONT_MONO)
-                .color(TEXT_MUTED),
+            text("Scroll or Arrows")
+                .size(11.5)
+                .wrapping(text::Wrapping::None)
+                .color(tok.text_muted),
         ]
+        .padding(Padding::from([0.0, 4.0]))
         .align_y(Alignment::Center);
 
-        let ccw_btn = button(
-            text("CCW")
-                .size(10.5)
-                .font(FONT_SEMIBOLD)
-                .wrapping(text::Wrapping::None)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center(),
-        )
-        .width(Length::Fixed(46.0))
-        .height(Length::Fixed(32.0))
-        .padding(0)
-        .style(theme::console_key_style)
-        .on_press(Message::CommanderRotary(-1));
-
-        let cw_btn = button(
-            text("CW")
-                .size(10.5)
-                .font(FONT_SEMIBOLD)
-                .wrapping(text::Wrapping::None)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center(),
-        )
-        .width(Length::Fixed(46.0))
-        .height(Length::Fixed(32.0))
-        .padding(0)
-        .style(theme::console_key_style)
-        .on_press(Message::CommanderRotary(1));
-
-        let knob = canvas(CommanderKnob {
-            angle_steps: self.cmd_angle_steps,
-        })
-        .width(Length::Fixed(130.0))
-        .height(Length::Fixed(130.0));
-
-        let knob_row = row![ccw_btn, knob, cw_btn]
-            .spacing(12)
-            .align_y(Alignment::Center);
-
-        let keys_row1 = row![
-            console_key("NAV", CarKey::Nav, "BTN: NAV"),
-            console_key("HOME", CarKey::Home, "BTN: HOME"),
-            console_key("MUSIC", CarKey::Music, "BTN: MUSIC"),
+        let dpad_row1 = row![
+            adw_btn("CCW", Message::CommanderRotary(-1), tok),
+            adw_btn(
+                "↑",
+                Message::ButtonTap(CarKey::CommanderUp, "Commander Up"),
+                tok,
+            ),
+            adw_btn("CW", Message::CommanderRotary(1), tok),
         ]
         .spacing(6);
 
-        let keys_row2 = row![
-            console_key("BACK", CarKey::Back, "BTN: BACK"),
-            console_key("FAV", CarKey::Favorites, "BTN: FAVORITES"),
-        ]
-        .spacing(6);
-
-        container(
-            column![
-                header,
-                container(knob_row)
+        let dpad_row2 = row![
+            adw_btn(
+                "←",
+                Message::ButtonTap(CarKey::CommanderLeft, "Commander Left"),
+                tok,
+            ),
+            button(
+                text("OK")
+                    .size(12.5)
+                    .font(FONT_SEMIBOLD)
+                    .wrapping(text::Wrapping::None)
                     .width(Length::Fill)
-                    .center_x(Length::Fill),
-                column![keys_row1, keys_row2].spacing(6),
-            ]
-            .spacing(9),
-        )
-        .width(Length::Fixed(RIGHT_DECK_W))
-        .height(Length::Fixed(256.0))
-        .padding(12)
-        .style(theme::card_style)
-        .into()
-    }
-
-    fn view_volume_card(&self) -> Element<'_, Message> {
-        let muted = self.snap.has_flag(MzdFlags::MUTED);
-        let stream_label = match AudioStream::try_from(self.snap.active_stream) {
-            Ok(AudioStream::Media) => "MEDIA",
-            Ok(AudioStream::Nav) => "NAV",
-            Ok(AudioStream::Voice) => "VOICE",
-            Ok(AudioStream::Call) => "CALL",
-            Ok(AudioStream::Chime) => "CHIME",
-            Err(_) => "MEDIA",
-        };
-        let (badge_txt, badge_bg, badge_border, badge_col) = if muted {
-            (
-                "MUTED",
-                theme::SLATE_QUIESCENT_BG,
-                SLATE_QUIESCENT,
-                TEXT_PRIMARY,
-            )
-        } else {
-            match AudioStream::try_from(self.snap.active_stream) {
-                Ok(AudioStream::Call) => (
-                    stream_label,
-                    Color::from_rgba(0.07, 0.35, 0.24, 0.55),
-                    EMERALD,
-                    EMERALD,
-                ),
-                _ => (
-                    stream_label,
-                    Color::from_rgba(0.09, 0.25, 0.42, 0.55),
-                    SAPPHIRE,
-                    SAPPHIRE,
-                ),
-            }
-        };
-
-        let knob = canvas(VolumeKnob {
-            volume: self.snap.volume,
-            max_volume: self.snap.max_volume,
-            muted,
-            angle_steps: self.vol_angle_steps,
-        })
-        .width(Length::Fixed(76.0))
-        .height(Length::Fixed(76.0));
-
-        let fill_pct =
-            (perceptual_volume_fill(self.snap.volume, self.snap.max_volume) * 100.0).round() as u16;
-        let fill_pct = fill_pct.min(100);
-        let bar_color = if muted { SLATE_QUIESCENT } else { SAPPHIRE };
-
-        let bar_inner: Element<'_, Message> = if fill_pct == 0 {
-            space().into()
-        } else if fill_pct >= 100 {
-            container(space())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(theme::volume_fill_style(bar_color))
-                .into()
-        } else {
-            row![
-                container(space())
-                    .width(Length::FillPortion(fill_pct))
                     .height(Length::Fill)
-                    .style(theme::volume_fill_style(bar_color)),
-                space().width(Length::FillPortion(100 - fill_pct)),
-            ]
-            .into()
-        };
-
-        let vol_bar = container(bar_inner)
+                    .center(),
+            )
             .width(Length::Fill)
-            .height(Length::Fixed(6.0))
-            .style(theme::volume_track_style);
-
-        let vol_buttons = row![
-            button(
-                text("−")
-                    .size(14.0)
-                    .font(FONT_BOLD)
-                    .wrapping(text::Wrapping::None)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center()
-            )
-            .width(Length::FillPortion(2))
-            .height(Length::Fixed(26.0))
+            .height(Length::Fixed(31.0))
             .padding(0)
-            .style(theme::console_key_style)
-            .on_press(Message::VolumeRotary(-1)),
-            button(
-                text(if muted { "UNMUTE" } else { "MUTE" })
-                    .size(10.0)
-                    .font(FONT_SEMIBOLD)
-                    .wrapping(text::Wrapping::None)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center()
-            )
-            .width(Length::FillPortion(3))
-            .height(Length::Fixed(26.0))
-            .padding(0)
-            .style(theme::mute_button_style(muted))
-            .on_press(Message::MuteTap),
-            button(
-                text("+")
-                    .size(14.0)
-                    .font(FONT_BOLD)
-                    .wrapping(text::Wrapping::None)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center()
-            )
-            .width(Length::FillPortion(2))
-            .height(Length::Fixed(26.0))
-            .padding(0)
-            .style(theme::console_key_style)
-            .on_press(Message::VolumeRotary(1)),
+            .style(adw_suggested_button_style(tok))
+            .on_press(Message::ButtonTap(CarKey::CommanderPush, "Commander Push")),
+            adw_btn(
+                "→",
+                Message::ButtonTap(CarKey::CommanderRight, "Commander Right"),
+                tok,
+            ),
         ]
-        .spacing(5);
+        .spacing(6);
 
-        let vol_readout = row![
-            text(format!("{:02}", self.snap.volume))
-                .size(15.0)
-                .font(FONT_MONO_BOLD)
-                .wrapping(text::Wrapping::None)
-                .color(if muted { SLATE_QUIESCENT } else { TEXT_PRIMARY }),
-            text(format!("/{}", self.snap.max_volume))
-                .size(11.0)
-                .font(FONT_MONO)
-                .wrapping(text::Wrapping::None)
-                .color(TEXT_MUTED),
+        let dpad_row3 = row![
+            adw_btn(
+                "Back",
+                Message::ButtonTap(CarKey::Back, "Back pressed"),
+                tok,
+            ),
+            adw_btn(
+                "↓",
+                Message::ButtonTap(CarKey::CommanderDown, "Commander Down"),
+                tok,
+            ),
+            adw_btn(
+                "Home",
+                Message::ButtonTap(CarKey::Home, "Home pressed"),
+                tok,
+            ),
         ]
-        .spacing(1)
-        .align_y(Alignment::Center);
+        .spacing(6);
 
-        let right_info = column![
-            row![
-                text("VOLUME")
-                    .size(10.5)
-                    .font(FONT_SEMIBOLD)
-                    .wrapping(text::Wrapping::None)
-                    .color(TEXT_SECONDARY),
-                space::horizontal(),
-                vol_readout,
-                badge_pill(
-                    badge_txt.to_string(),
-                    None,
-                    badge_bg,
-                    badge_border,
-                    badge_col,
-                ),
+        let shortcuts = row![
+            adw_btn("Nav", Message::ButtonTap(CarKey::Nav, "Nav pressed"), tok),
+            adw_btn(
+                "Music",
+                Message::ButtonTap(CarKey::Music, "Music pressed"),
+                tok,
+            ),
+            adw_btn(
+                "Favorites",
+                Message::ButtonTap(CarKey::Favorites, "Favorites pressed"),
+                tok,
+            ),
+        ]
+        .spacing(6);
+
+        let card = container(
+            column![
+                dpad_row1,
+                dpad_row2,
+                dpad_row3,
+                rule::horizontal(1).style(hairline_rule_style(tok.divider)),
+                shortcuts,
             ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            vol_bar,
-            vol_buttons,
-        ]
-        .spacing(8)
-        .width(Length::Fill);
-
-        container(
-            row![knob, right_info]
-                .spacing(12)
-                .align_y(Alignment::Center),
+            .spacing(7),
         )
-        .width(Length::Fixed(RIGHT_DECK_W))
-        .height(Length::Fixed(102.0))
-        .padding(Padding::from([10.0, 12.0]))
-        .style(theme::card_style)
-        .into()
+        .width(Length::Fixed(SIDEBAR_W))
+        .padding(10)
+        .style(group_card_style(tok));
+
+        mouse_area(column![heading, card].spacing(6))
+            .on_scroll(Message::CommanderScroll)
+            .into()
     }
 
-    fn view_vehicle_card(&self) -> Element<'_, Message> {
+    fn view_audio_group(&self, tok: NativeTokens) -> Element<'_, Message> {
+        let muted = self.snap.has_flag(MzdFlags::MUTED);
+        let stream_name = match AudioStream::try_from(self.snap.active_stream) {
+            Ok(AudioStream::Media) => "Media",
+            Ok(AudioStream::Nav) => "Navigation",
+            Ok(AudioStream::Voice) => "Voice",
+            Ok(AudioStream::Call) => "Call",
+            Ok(AudioStream::Chime) => "Chime",
+            Err(_) => "Media",
+        };
+        let status_label = if muted {
+            format!("{}/{} · Muted", self.snap.volume, self.snap.max_volume)
+        } else {
+            format!(
+                "{}/{} · {stream_name}",
+                self.snap.volume, self.snap.max_volume
+            )
+        };
+
+        let heading = row![
+            text("Audio")
+                .size(12.5)
+                .font(FONT_SEMIBOLD)
+                .wrapping(text::Wrapping::None)
+                .color(tok.text),
+            space::horizontal(),
+            text(status_label)
+                .size(12.0)
+                .font(FONT_REGULAR)
+                .wrapping(text::Wrapping::None)
+                .color(tok.text_muted),
+        ]
+        .padding(Padding::from([0.0, 4.0]))
+        .align_y(Alignment::Center);
+
+        // Mazda UX Invariant #5: Mute uses calm neutral styling — never red.
+        let bar_fill = if muted { tok.text_muted } else { tok.accent };
+        let bar = progress_bar(
+            0.0..=1.0,
+            perceptual_volume_fill(self.snap.volume, self.snap.max_volume),
+        )
+        .girth(6.0)
+        .style(adw_progress_style(tok.track_bg, bar_fill));
+
+        let controls = row![
+            adw_btn("−", Message::VolumeRotary(-1), tok),
+            adw_btn(if muted { "Unmute" } else { "Mute" }, Message::MuteTap, tok),
+            adw_btn("+", Message::VolumeRotary(1), tok),
+        ]
+        .spacing(6);
+
+        let card = container(column![bar, controls].spacing(9))
+            .width(Length::Fixed(SIDEBAR_W))
+            .padding(10)
+            .style(group_card_style(tok));
+
+        mouse_area(column![heading, card].spacing(6))
+            .on_scroll(Message::VolumeScroll)
+            .into()
+    }
+
+    fn view_vehicle_group(&self, tok: NativeTokens) -> Element<'_, Message> {
         let rev_on = self.snap.is_reverse();
         let night_on = self.snap.is_night_mode();
         let acc_on = self.snap.is_acc_on();
 
-        let header = row![
-            text("VEHICLE SIGNALS")
-                .size(11.0)
+        let heading = row![
+            text("Vehicle")
+                .size(12.5)
                 .font(FONT_SEMIBOLD)
-                .color(TEXT_SECONDARY),
+                .wrapping(text::Wrapping::None)
+                .color(tok.text),
             space::horizontal(),
-            text(if rev_on { "GEAR R" } else { "READY" })
-                .size(9.5)
-                .font(FONT_MONO_BOLD)
-                .color(if rev_on { RED_FAULT } else { TEXT_MUTED }),
+            text(if rev_on { "Reverse Active" } else { "Ready" })
+                .size(11.5)
+                .font(if rev_on { FONT_SEMIBOLD } else { FONT_REGULAR })
+                .wrapping(text::Wrapping::None)
+                .color(if rev_on {
+                    tok.danger_fg
+                } else {
+                    tok.text_muted
+                }),
         ]
+        .padding(Padding::from([0.0, 4.0]))
         .align_y(Alignment::Center);
 
-        let rev_cell = signal_toggle_cell(
-            "REV",
+        let rev_row = pref_switch_row(
+            "Reverse (Gear R)",
             rev_on,
-            if rev_on { Some(RED_FAULT) } else { None },
-            RED_DEEP,
-            RED_FAULT,
-            BG_WELL,
-            BORDER_KEY,
+            tok.danger_btn_bg,
+            tok,
             Message::SetReverse,
         );
-
-        let night_cell = signal_toggle_cell(
-            "NIGHT",
-            night_on,
-            if night_on { Some(INDIGO_NIGHT) } else { None },
-            INDIGO_NIGHT_BG,
-            INDIGO_NIGHT,
-            BG_WELL,
-            BORDER_KEY,
-            Message::SetNight,
-        );
-
-        let acc_cell = signal_toggle_cell(
-            "ACC",
+        let night_row = pref_switch_row("Night Mode", night_on, tok.accent, tok, Message::SetNight);
+        let acc_row = pref_switch_row(
+            "ACC Ignition",
             acc_on,
-            if acc_on { Some(EMERALD) } else { Some(AMBER) },
-            EMERALD_DEEP,
-            EMERALD,
-            AMBER_DEEP,
-            AMBER,
+            tok.success_btn_bg,
+            tok,
             Message::SetAcc,
         );
 
-        let (cam_lbl, cam_accent, cam_tinted) = match self.snap.camera_sig_state {
-            2 => ("LOCK", EMERALD, true),
-            1 => ("NO SIG", RED_FAULT, true),
-            _ => ("AUTO", SLATE_QUIESCENT, false),
-        };
-        let cam_btn = button(
-            row![
-                text("CAM")
-                    .size(11.0)
+        let cam_btn: Element<'_, Message> = match self.snap.camera_sig_state {
+            2 => button(
+                text("Locked")
+                    .size(12.0)
                     .font(FONT_SEMIBOLD)
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding(Padding::from([4.0, 12.0]))
+            .style(adw_tinted_button_style(
+                tok.success_btn_bg,
+                tok.success_btn_hover,
+            ))
+            .on_press(Message::CycleCamera)
+            .into(),
+            1 => button(
+                text("No Signal")
+                    .size(12.0)
+                    .font(FONT_SEMIBOLD)
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding(Padding::from([4.0, 12.0]))
+            .style(adw_tinted_button_style(
+                tok.danger_btn_bg,
+                tok.danger_btn_hover,
+            ))
+            .on_press(Message::CycleCamera)
+            .into(),
+            _ => button(
+                text("Auto")
+                    .size(12.0)
+                    .font(FONT_MEDIUM)
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding(Padding::from([4.0, 12.0]))
+            .style(adw_button_style(tok))
+            .on_press(Message::CycleCamera)
+            .into(),
+        };
+
+        let cam_row = container(
+            row![
+                text("Camera Signal")
+                    .size(13.0)
+                    .font(FONT_REGULAR)
                     .wrapping(text::Wrapping::None)
-                    .color(TEXT_PRIMARY),
+                    .color(tok.text),
                 space::horizontal(),
-                container(space())
-                    .width(Length::Fixed(6.0))
-                    .height(Length::Fixed(6.0))
-                    .style(theme::dot_style(cam_accent)),
-                text(cam_lbl)
-                    .size(10.0)
-                    .font(FONT_MONO_BOLD)
-                    .wrapping(text::Wrapping::None)
-                    .color(cam_accent),
+                cam_btn,
             ]
-            .spacing(5)
-            .height(Length::Fill)
             .align_y(Alignment::Center),
         )
-        .width(Length::Fill)
-        .height(Length::Fixed(32.0))
-        .padding(Padding::from([0.0, 9.0]))
-        .style(theme::cam_cycle_button_style(cam_accent, cam_tinted))
-        .on_press(Message::CycleCamera);
-
-        let grid = column![
-            row![rev_cell, night_cell].spacing(8),
-            row![acc_cell, cam_btn].spacing(8),
-        ]
-        .spacing(7);
+        .padding(Padding::from([7.0, 12.0]));
 
         let steer_deg = (f32::from(self.snap.steering_deg_x10) * 0.1).round() as i32;
         let steer_deg = steer_deg.clamp(-45, 45);
@@ -1259,36 +1681,33 @@ impl MzdVmGui {
         } else {
             format!("{steer_deg:+}°")
         };
+
         let mut steer_header = row![
-            text("STEERING")
-                .size(10.5)
-                .font(FONT_SEMIBOLD)
+            text("Steering")
+                .size(13.0)
+                .font(FONT_REGULAR)
                 .wrapping(text::Wrapping::None)
-                .color(TEXT_SECONDARY),
+                .color(tok.text),
             space::horizontal(),
             text(steer_txt)
-                .size(12.0)
-                .font(FONT_MONO_BOLD)
+                .size(12.5)
+                .font(FONT_SEMIBOLD)
                 .wrapping(text::Wrapping::None)
-                .color(if steer_deg == 0 {
-                    TEXT_PRIMARY
-                } else {
-                    SAPPHIRE
-                }),
+                .color(if steer_deg == 0 { tok.text } else { tok.accent }),
         ]
-        .spacing(6)
+        .spacing(8)
         .align_y(Alignment::Center);
 
         if steer_deg != 0 {
             steer_header = steer_header.push(
                 button(
-                    text("0°")
-                        .size(9.5)
-                        .font(FONT_MONO_BOLD)
+                    text("Center")
+                        .size(11.0)
+                        .font(FONT_MEDIUM)
                         .wrapping(text::Wrapping::None),
                 )
-                .padding(Padding::from([2.0, 6.0]))
-                .style(theme::ghost_chip_button_style)
+                .padding(Padding::from([2.0, 8.0]))
+                .style(adw_button_style(tok))
                 .on_press(Message::ResetSteering),
             );
         }
@@ -1296,174 +1715,106 @@ impl MzdVmGui {
         let steer_slider = slider(-45..=45, steer_deg, Message::SetSteering)
             .step(1)
             .width(Length::Fill)
-            .style(theme::steering_slider_style);
+            .style(adw_slider_style(tok));
 
-        let steer_ticks = row![
-            text("-45°").size(9.5).font(FONT_MONO).color(TEXT_MUTED),
-            space::horizontal(),
-            text("0°").size(9.5).font(FONT_MONO).color(TEXT_MUTED),
-            space::horizontal(),
-            text("+45°").size(9.5).font(FONT_MONO).color(TEXT_MUTED),
-        ];
+        let steer_row = container(column![steer_header, steer_slider].spacing(6))
+            .padding(Padding::from([8.0, 12.0]));
 
-        container(
-            column![
-                header,
-                grid,
-                column![steer_header, steer_slider, steer_ticks].spacing(3),
-            ]
-            .spacing(8),
-        )
-        .width(Length::Fixed(RIGHT_DECK_W))
-        .height(Length::Fixed(176.0))
-        .padding(Padding::from([10.0, 12.0]))
-        .style(theme::card_style)
-        .into()
-    }
+        let card = container(column![
+            rev_row,
+            rule::horizontal(1).style(hairline_rule_style(tok.divider)),
+            night_row,
+            rule::horizontal(1).style(hairline_rule_style(tok.divider)),
+            acc_row,
+            rule::horizontal(1).style(hairline_rule_style(tok.divider)),
+            cam_row,
+            rule::horizontal(1).style(hairline_rule_style(tok.divider)),
+            steer_row,
+        ])
+        .width(Length::Fixed(SIDEBAR_W))
+        .style(group_card_style(tok));
 
-    fn view_screenshot_button(&self) -> Element<'_, Message> {
-        let keycap = container(
-            text("S")
-                .size(10.5)
-                .font(FONT_MONO_BOLD)
-                .wrapping(text::Wrapping::None)
-                .color(Color::WHITE),
-        )
-        .padding(Padding::from([2.0, 6.0]))
-        .style(theme::keycap_style);
-
-        button(
-            row![
-                text("Save 800×480 PNG")
-                    .size(12.5)
-                    .font(FONT_SEMIBOLD)
-                    .wrapping(text::Wrapping::None)
-                    .color(Color::WHITE),
-                space::horizontal(),
-                keycap,
-            ]
-            .height(Length::Fill)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fixed(RIGHT_DECK_W))
-        .height(Length::Fixed(38.0))
-        .padding(Padding::from([0.0, 14.0]))
-        .style(theme::primary_action_style)
-        .on_press(Message::SaveScreenshot)
-        .into()
+        column![heading, card].spacing(6).into()
     }
 }
 
-fn console_key<'a>(label: &'static str, key: CarKey, toast: &'static str) -> Element<'a, Message> {
+fn status_pill<'a>(label: String, fg: Color, bg: Color) -> Element<'a, Message> {
+    container(
+        text(label)
+            .size(11.5)
+            .font(FONT_SEMIBOLD)
+            .wrapping(text::Wrapping::None)
+            .color(fg),
+    )
+    .padding(Padding::from([4.0, 10.0]))
+    .style(status_pill_style(bg))
+    .into()
+}
+
+fn adw_btn<'a>(label: &'static str, msg: Message, tok: NativeTokens) -> Element<'a, Message> {
     button(
         text(label)
-            .size(11.0)
-            .font(FONT_SEMIBOLD)
+            .size(12.5)
+            .font(FONT_MEDIUM)
             .wrapping(text::Wrapping::None)
             .width(Length::Fill)
             .height(Length::Fill)
             .center(),
     )
     .width(Length::Fill)
-    .height(Length::Fixed(30.0))
+    .height(Length::Fixed(31.0))
     .padding(0)
-    .style(theme::console_key_style)
-    .on_press(Message::ButtonTap(key, toast))
+    .style(adw_button_style(tok))
+    .on_press(msg)
     .into()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn signal_toggle_cell<'a>(
+fn pref_switch_row<'a>(
     label: &'static str,
     is_on: bool,
-    cell_accent: Option<Color>,
-    on_bg: Color,
-    on_border: Color,
-    off_bg: Color,
-    off_border: Color,
+    on_color: Color,
+    tok: NativeTokens,
     on_toggle: fn(bool) -> Message,
 ) -> Element<'a, Message> {
-    let sw = toggler(is_on)
-        .on_toggle(on_toggle)
-        .size(17.0)
-        .style(theme::signal_toggler_style(
-            on_bg, on_border, off_bg, off_border,
-        ));
-
     container(
         row![
             text(label)
-                .size(11.0)
-                .font(FONT_SEMIBOLD)
+                .size(13.0)
+                .font(FONT_REGULAR)
                 .wrapping(text::Wrapping::None)
-                .color(TEXT_PRIMARY),
+                .color(tok.text),
             space::horizontal(),
-            sw,
+            toggler(is_on)
+                .on_toggle(on_toggle)
+                .size(20.0)
+                .style(adw_switch_style(tok, on_color)),
         ]
-        .height(Length::Fill)
         .align_y(Alignment::Center),
     )
-    .width(Length::Fill)
-    .height(Length::Fixed(32.0))
-    .align_y(Vertical::Center)
-    .padding(Padding::from([0.0, 9.0]))
-    .style(theme::signal_cell_style(cell_accent))
+    .padding(Padding::from([8.0, 12.0]))
     .into()
 }
 
-fn badge_pill<'a>(
-    label: String,
-    dot_color: Option<Color>,
-    bg: Color,
-    border_col: Color,
-    text_col: Color,
-) -> Element<'a, Message> {
-    let mut content = row![].spacing(5).align_y(Alignment::Center);
-    if let Some(dc) = dot_color {
-        content = content.push(
-            container(space())
-                .width(Length::Fixed(6.0))
-                .height(Length::Fixed(6.0))
-                .style(theme::dot_style(dc)),
-        );
-    }
-    content = content.push(
-        text(label)
-            .size(9.5)
-            .font(FONT_MONO_BOLD)
-            .wrapping(text::Wrapping::None)
-            .color(text_col),
-    );
-    container(content)
-        .padding(Padding::from([2.0, 7.0]))
-        .style(theme::badge_pill_style(bg, border_col))
-        .into()
-}
-
-fn telemetry_chip<'a>(
+fn stat_item<'a>(
     label: &'static str,
     value: String,
-    val_color: Color,
-    border_accent: Option<Color>,
+    val_col: Color,
+    muted_col: Color,
 ) -> Element<'a, Message> {
-    container(
-        row![
-            text(label)
-                .size(9.5)
-                .font(FONT_SEMIBOLD)
-                .wrapping(text::Wrapping::None)
-                .color(TEXT_MUTED),
-            text(value)
-                .size(11.0)
-                .font(FONT_MONO_BOLD)
-                .wrapping(text::Wrapping::None)
-                .color(val_color),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    )
-    .padding(Padding::from([3.0, 7.0]))
-    .style(theme::telemetry_chip_style(border_accent))
+    row![
+        text(label)
+            .size(12.0)
+            .font(FONT_REGULAR)
+            .wrapping(text::Wrapping::None)
+            .color(muted_col),
+        text(value)
+            .size(12.0)
+            .font(FONT_SEMIBOLD)
+            .wrapping(text::Wrapping::None)
+            .color(val_col),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center)
     .into()
 }
 
@@ -1493,16 +1844,19 @@ fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> {
         key::Code::KeyR => Some(Message::ToggleReverse),
         key::Code::KeyN => Some(Message::ToggleNight),
         key::Code::KeyA => Some(Message::ToggleAcc),
-        key::Code::KeyH => Some(Message::ButtonTap(CarKey::Home, "BTN: HOME")),
+        key::Code::KeyH => Some(Message::ButtonTap(CarKey::Home, "Home pressed")),
         key::Code::KeyM => Some(Message::MuteTap),
-        key::Code::Backspace => Some(Message::ButtonTap(CarKey::Back, "BTN: BACK")),
+        key::Code::Backspace => Some(Message::ButtonTap(CarKey::Back, "Back pressed")),
         key::Code::Enter | key::Code::Space => {
-            Some(Message::ButtonTap(CarKey::CommanderPush, "CMD: PUSH"))
+            Some(Message::ButtonTap(CarKey::CommanderPush, "Commander Push"))
         }
-        key::Code::ArrowUp => Some(Message::ButtonTap(CarKey::CommanderUp, "CMD: UP")),
-        key::Code::ArrowDown => Some(Message::ButtonTap(CarKey::CommanderDown, "CMD: DOWN")),
-        key::Code::ArrowLeft => Some(Message::ButtonTap(CarKey::CommanderLeft, "CMD: LEFT")),
-        key::Code::ArrowRight => Some(Message::ButtonTap(CarKey::CommanderRight, "CMD: RIGHT")),
+        key::Code::ArrowUp => Some(Message::ButtonTap(CarKey::CommanderUp, "Commander Up")),
+        key::Code::ArrowDown => Some(Message::ButtonTap(CarKey::CommanderDown, "Commander Down")),
+        key::Code::ArrowLeft => Some(Message::ButtonTap(CarKey::CommanderLeft, "Commander Left")),
+        key::Code::ArrowRight => Some(Message::ButtonTap(
+            CarKey::CommanderRight,
+            "Commander Right",
+        )),
         key::Code::BracketLeft => Some(Message::CommanderRotary(-1)),
         key::Code::BracketRight => Some(Message::CommanderRotary(1)),
         key::Code::Minus => Some(Message::VolumeRotary(-1)),
@@ -1605,6 +1959,9 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
 }
 
 /// Launch the native HiDPI `iced 0.14` GUI event loop on the current (main) thread.
+///
+/// Automatically follows the host OS Light/Dark system theme (`linux-theme-detection` on
+/// COSMIC/GNOME/KDE Wayland and native macOS appearance; overrideable via `ICED_THEME`).
 pub fn run_gui(opts: GuiOptions<'_>) -> Result<(), String> {
     let run_dir = opts.run_dir.to_path_buf();
     let guest_id = opts.guest_id.to_string();
@@ -1634,12 +1991,6 @@ pub fn run_gui(opts: GuiOptions<'_>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::widgets::{
-        CommanderZone, accumulate_scroll_steps, commander_hit_zone, map_point_to_cmu,
-        perceptual_volume_fill,
-    };
-    use iced::Point;
-    use iced::mouse::ScrollDelta;
 
     #[test]
     fn xrgb_to_rgba_converts_channels_with_opaque_alpha() {
@@ -1664,39 +2015,11 @@ mod tests {
         assert_eq!(map_point_to_cmu(Point::new(800.0, 480.0), size), (799, 479));
         assert_eq!(map_point_to_cmu(Point::new(-50.0, 999.0), size), (0, 479));
 
-        // Scaled viewport preserves exact 800x480 coordinate space
         let scaled = Size::new(400.0, 240.0);
         assert_eq!(
             map_point_to_cmu(Point::new(200.0, 120.0), scaled),
             (400, 240)
         );
-    }
-
-    #[test]
-    fn commander_hit_test_distinguishes_center_four_directions_and_outside() {
-        let c = Point::new(65.0, 65.0);
-        let r = 60.0;
-        assert_eq!(
-            commander_hit_zone(Point::new(65.0, 65.0), c, r),
-            Some(CommanderZone::CenterPush)
-        );
-        assert_eq!(
-            commander_hit_zone(Point::new(65.0, 20.0), c, r),
-            Some(CommanderZone::Up)
-        );
-        assert_eq!(
-            commander_hit_zone(Point::new(65.0, 110.0), c, r),
-            Some(CommanderZone::Down)
-        );
-        assert_eq!(
-            commander_hit_zone(Point::new(20.0, 65.0), c, r),
-            Some(CommanderZone::Left)
-        );
-        assert_eq!(
-            commander_hit_zone(Point::new(110.0, 65.0), c, r),
-            Some(CommanderZone::Right)
-        );
-        assert_eq!(commander_hit_zone(Point::new(0.0, 0.0), c, r), None);
     }
 
     #[test]
@@ -1771,7 +2094,6 @@ mod tests {
             map_keyboard_shortcut(&key_press(key::Code::Minus, keyboard::Modifiers::empty())),
             Some(Message::VolumeRotary(-1))
         ));
-        // Native OS shortcuts (Cmd+Q / Cmd+H / Ctrl+C) must never be intercepted.
         assert!(
             map_keyboard_shortcut(&key_press(key::Code::KeyH, keyboard::Modifiers::COMMAND))
                 .is_none()
@@ -1782,47 +2104,43 @@ mod tests {
     }
 
     #[test]
-    fn all_theme_styles_have_zero_shadow_for_tiny_skia_wayland_damage_safety() {
-        let t = theme::obsidian_theme();
-        let container_styles = [
-            theme::chassis_style(&t),
-            theme::bezel_style(&t),
-            theme::screen_well_style(&t),
-            theme::card_style(&t),
-            theme::signal_cell_style(Some(SAPPHIRE))(&t),
-            theme::badge_pill_style(BG_SURFACE, BORDER_KEY)(&t),
-            theme::dot_style(EMERALD)(&t),
-            theme::telemetry_chip_style(Some(RED_FAULT))(&t),
-            theme::keycap_style(&t),
-            theme::volume_track_style(&t),
-            theme::volume_fill_style(SAPPHIRE)(&t),
-        ];
-        for st in container_styles {
-            assert_eq!(
-                st.shadow.color.a, 0.0,
-                "iced_tiny_skia 0.14 quad shadows draw unclipped on Wayland partial damage"
-            );
-        }
-
-        let statuses = [
-            button::Status::Active,
-            button::Status::Hovered,
-            button::Status::Pressed,
-            button::Status::Disabled,
-        ];
-        for s in statuses {
-            assert_eq!(theme::console_key_style(&t, s).shadow.color.a, 0.0);
-            assert_eq!(theme::mute_button_style(false)(&t, s).shadow.color.a, 0.0);
-            assert_eq!(theme::mute_button_style(true)(&t, s).shadow.color.a, 0.0);
-            assert_eq!(
-                theme::cam_cycle_button_style(EMERALD, true)(&t, s)
+    fn all_adwaita_light_and_dark_styles_have_zero_shadow_for_wayland_damage_safety() {
+        for light in [false, true] {
+            let theme = adwaita_theme(light);
+            let tok = NativeTokens::for_mode(light);
+            for st in [
+                window_canvas_style(tok)(&theme),
+                headerbar_style(tok)(&theme),
+                group_card_style(tok)(&theme),
+                screen_frame_style(tok)(&theme),
+                status_pill_style(tok.pill_neutral_bg)(&theme),
+            ] {
+                assert_eq!(st.shadow.color.a, 0.0);
+            }
+            for status in [
+                button::Status::Active,
+                button::Status::Hovered,
+                button::Status::Pressed,
+                button::Status::Disabled,
+            ] {
+                assert_eq!(adw_button_style(tok)(&theme, status).shadow.color.a, 0.0);
+                assert_eq!(
+                    adw_suggested_button_style(tok)(&theme, status)
+                        .shadow
+                        .color
+                        .a,
+                    0.0
+                );
+                assert_eq!(
+                    adw_tinted_button_style(tok.danger_btn_bg, tok.danger_btn_hover)(
+                        &theme, status
+                    )
                     .shadow
                     .color
                     .a,
-                0.0
-            );
-            assert_eq!(theme::ghost_chip_button_style(&t, s).shadow.color.a, 0.0);
-            assert_eq!(theme::primary_action_style(&t, s).shadow.color.a, 0.0);
+                    0.0
+                );
+            }
         }
     }
 }
