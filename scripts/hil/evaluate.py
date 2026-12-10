@@ -212,11 +212,15 @@ def evaluate_image_run(
         shm_ns = float(m_ok.group(2)) if m_ok else None
         sim_rejected = (sim_rc is not None and sim_rc != "0") and ("SimInject" in sim_sec and "[FAIL]" in sim_sec)
         st = parse_json_scalar(p1, "STATUS_JSON")
+        flags = st.get("flags") if isinstance(st, dict) else None
+        guest_ready_ok = (isinstance(flags, list) and "guest_ready" in flags) or (
+            isinstance(st, dict) and st.get("guest_ready") is True
+        )
         status_ok = bool(
             st
             and st.get("version") == 1
             and st.get("hal_ready") is True
-            and st.get("guest_ready") is True
+            and guest_ready_ok
             and st.get("acc_on") is True
         )
         ok_g2 = (

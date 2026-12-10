@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hil.evaluate import assemble_report, evaluate_image_run
 from hil.report import render_html_report
-from hil.runner import execute_acc_off_sleep_sequence
+from hil.runner import execute_acc_off_sleep_sequence, run_live_image
 from hil.safety import (
     BenchHardwareAdapters,
     HilError,
@@ -37,6 +37,7 @@ from hil.target import (
     build_http_stage_commands,
     build_phase_scripts,
     build_uart_b64_stage_commands,
+    start_ephemeral_http,
     verify_stage_output,
 )
 
@@ -72,7 +73,7 @@ def synthetic_base_phases(*, cvbs_locked: bool = False) -> Dict[str, str]:
                 "CPRXD_PID=",
                 "MZDD_PID=132",
                 "GUEST_PID=155",
-                'STATUS_JSON={"version":1,"hal_ready":true,"guest_ready":true,"acc_on":true,"reverse":false,"drm_failover":false,"camera_locked":' + cam_lock_j + "}",
+                'STATUS_JSON={"version":1,"size_bytes":64,"flags":["acc_on","bose_amp","hal_ready","parking_brake","guest_ready"],"hal_ready":true,"acc_on":true,"reverse":false,"drm_failover":false,"camera_locked":' + cam_lock_j + "}",
                 "--- MZD_CHECK_LIVE_START ---",
                 "MZD_CHECK_LIVE_OK: passed=7 shm_ns=162.8",
                 "MZD_CHECK_RC=0",
@@ -170,7 +171,7 @@ def synthetic_composed_phases(*, cvbs_locked: bool = True) -> Dict[str, str]:
                 "CPRXD_PID=326",
                 "MZDD_PID=137",
                 "GUEST_PID=156",
-                'STATUS_JSON={"version":1,"hal_ready":true,"guest_ready":true,"acc_on":true,"reverse":false,"drm_failover":false,"camera_locked":' + cam_lock_j + "}",
+                'STATUS_JSON={"version":1,"size_bytes":64,"flags":["acc_on","bose_amp","hal_ready","parking_brake","guest_ready"],"hal_ready":true,"acc_on":true,"reverse":false,"drm_failover":false,"camera_locked":' + cam_lock_j + "}",
                 "--- MZD_CHECK_LIVE_START ---",
                 "MZD_CHECK_LIVE_OK: passed=7 shm_ns=162.9",
                 "MZD_CHECK_RC=0",
@@ -333,15 +334,34 @@ def run_selftest() -> int:
     )
     for prof in ("base-only", "composed"):
         sc_map = build_phase_scripts(prof, cfg_ok)
-        for cmd in build_http_stage_commands("192.0.2.99/24", "http://192.0.2.10:8080", sorted(sc_map.keys())):
+        http_cmds = build_http_stage_commands("192.0.2.99/24", "http://192.0.2.10:8080", sorted(sc_map.keys()))
+        for cmd in http_cmds:
             assert len(cmd.encode("utf-8")) <= MAX_UART_LINE_BYTES, cmd
+        # P1-2: ETH0_COLD must be snapshotted BEFORE bringing eth0 UP
+        idx_cold = next(i for i, c in enumerate(http_cmds) if "/tmp/hil/eth0_cold" in c)
+        idx_up = next(i for i, c in enumerate(http_cmds) if "ip link set eth0 up" in c)
+        assert idx_cold < idx_up, http_cmds
+        assert "/tmp/hil/eth0_cold" in sc_map["phase1_preflight.sh"]
+        if prof == "composed":
+            # P2-1: phase4_pair_coex.sh must scan only lines appended AFTER CP_L0
+            assert "CP_L0=" in sc_map["phase4_pair_coex.sh"]
+            assert "tail -n +$((CP_L0 + 1))" in sc_map["phase4_pair_coex.sh"]
         for fn, body in sc_map.items():
             for cmd in build_uart_b64_stage_commands(fn, body):
                 assert len(cmd.encode("utf-8")) <= MAX_UART_LINE_BYTES, cmd
     assert verify_stage_output("ETH0_CARRIER=1\nSTAGE_RC_a_sh=0\n", ["a.sh"])[0] is True
     assert verify_stage_output("ETH0_CARRIER=1\nSTAGE_RC_a_sh=1\n", ["a.sh"])[0] is False
 
-    # 5. Mock-adapter ACC-OFF deep-sleep + power-off sequence test
+    # 4b. P2-2: Ephemeral HTTP binds strictly to explicit address (not wildcard 0.0.0.0)
+    with tempfile.TemporaryDirectory(prefix="mzd-hil-httpbind-") as td:
+        httpd, _port = start_ephemeral_http(Path(td), bind_addr="127.0.0.1")
+        try:
+            assert httpd.server_address[0] == "127.0.0.1", httpd.server_address
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    # 5. Mock-adapter ACC-OFF deep-sleep + immediate overvoltage fault cut (P1-3)
     with tempfile.TemporaryDirectory(prefix="mzd-hil-mock-") as td:
         calls: List[List[str]] = []
         status_seq = iter(
@@ -369,6 +389,32 @@ def run_selftest() -> int:
         tr = execute_acc_off_sleep_sequence(mock_ad, MockUart(), cfg_ok, Path(td) / "acc.json", sleep_fn=lambda _s: None)
         assert tr["acc_on_observed_false"] is True and tr["sleep_current_a"] == 0.002 and tr["final_output_on"] is False
         assert ["mock-acc", "off"] in calls and ["mock-power", "off"] in calls
+
+        # P1-3: Overvoltage fault on power_set("on") BEFORE acc_set("on") MUST cut B+ immediately (0 ACC calls, 0 sleep-poll status calls)!
+        ovp_calls: List[List[str]] = []
+
+        def ovp_runner(argv: List[str], *, timeout_s: float) -> Tuple[int, str, str]:
+            ovp_calls.append(list(argv))
+            if argv == ["mock-power", "on"]:
+                return 0, json.dumps({"voltage_v": 15.2, "current_a": 0.5, "output_on": True, "protection": "NONE"}), ""
+            if argv == ["mock-power", "off"]:
+                return 0, json.dumps({"voltage_v": 0.0, "current_a": 0.0, "output_on": False, "protection": "NONE"}), ""
+            raise AssertionError(f"unexpected call during overvoltage fault cut: {argv}")
+
+        ovp_ad = BenchHardwareAdapters(
+            power_cmd=["mock-power"], acc_cmd=["mock-acc"], cam_cmd=["mock-cam"], deploy_cmd=[], runner=ovp_runner
+        )
+        ovp_cfg = dataclasses.replace(cfg_ok, forbid_idevicesyslog=False, power_off_on_exit=False)
+        _expect_error(
+            HilError,
+            run_live_image,
+            image_id="hello-cmu-v1",
+            image_profile="base-only",
+            cfg=ovp_cfg,
+            adapters=ovp_ad,
+            out_dir=Path(td) / "ovp-out",
+        )
+        assert ovp_calls == [["mock-power", "on"], ["mock-power", "off"]], ovp_calls
 
     # 6. Positive RC evaluation + HTML escaping
     base_snaps = {
@@ -464,6 +510,7 @@ def run_selftest() -> int:
     assert "g1_zero_legacy_runtime" in comp_fails({"phase1": ph0["phase1"].replace("RUN_MZD_MODE=750", "RUN_MZD_MODE=777")})
     assert "g2_mzd_check_live" in comp_fails({"phase1": ph0["phase1"].replace("MZD_CHECK_RC=0", "MZD_CHECK_RC=1")})
     assert "g2_mzd_check_live" in comp_fails({"phase1": ph0["phase1"].replace("MZD_CHECK_SIM_RC=1", "MZD_CHECK_SIM_RC=0")})
+    assert "g2_mzd_check_live" in comp_fails({"phase1": ph0["phase1"].replace(',"guest_ready"', "")})
     assert "g3_webcam_luma" in comp_fails(mut_snaps={"cold_boot_home": {"filename": "k.jpg", "mean_luma": 12.0, "frame_dark": False}})
     assert "g3_webcam_luma" in comp_fails(mut_snaps={"carplay_live": {"filename": "c.jpg", "mean_luma": 40.0, "frame_dark": False}})
     assert "g5_reverse_cap1_kill9_reclaim" in comp_fails({"phase5a": ph0["phase5a"].replace("KILL9_HEALTHY_PRESENT=0", "KILL9_HEALTHY_PRESENT=1")})
@@ -482,5 +529,5 @@ def run_selftest() -> int:
         with ResourceLock("bench-cmu", directory=ldir):
             _expect_error(LockError, lambda: ResourceLock("bench-cmu", directory=ldir).__enter__())
 
-    print("MZD_HIL_SUITE_SELFTEST_OK (11 validators + 3 voltage + mock ACC-OFF + privacy + UART2 sizing + 20 fail-closed negatives + lock passed)")
+    print("MZD_HIL_SUITE_SELFTEST_OK (11 validators + 3 voltage + overvoltage cut + mock ACC-OFF + HTTP bind/eth0_cold + privacy + UART2 sizing + 21 fail-closed negatives + lock passed)")
     return 0

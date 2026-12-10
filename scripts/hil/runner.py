@@ -135,13 +135,22 @@ def run_live_image(
     acc_trace: Dict[str, Any] = {}
     cold_boot_s: Optional[float] = None
     gpio43_touched = False
+    power_turned_on = False
+    acc_turned_on = False
+    power_fault = False
 
     try:
         boot_t0 = time.monotonic()
         if not cfg.allow_no_power:
+            power_turned_on = True
             rd_on = adapters.power_set("on")
-            verify_active_voltage_safe(rd_on)
+            try:
+                verify_active_voltage_safe(rd_on)
+            except BaseException:
+                power_fault = True
+                raise
             boot_t0 = time.monotonic()
+            acc_turned_on = True
             adapters.acc_set("on")
 
         uart = UartSession(cfg.uart)
@@ -168,7 +177,7 @@ def run_live_image(
                         if src_b.is_file():
                             shutil.copy2(src_b, tmp_serve / probe_bin)
                             stage_names.append(probe_bin)
-                httpd, port = start_ephemeral_http(tmp_serve)
+                httpd, port = start_ephemeral_http(tmp_serve, bind_addr=cfg.host_ip)
                 stage_url = validate_probe_url(f"http://{cfg.host_ip}:{port}")
             stage_cmds = build_http_stage_commands(cfg.cmu_ip, stage_url, stage_names)
             _ok, stage_out = uart.run_commands(stage_cmds, "HIL_STAGE_DONE", timeout_s=40.0)
@@ -259,21 +268,28 @@ def run_live_image(
         if uart is not None:
             uart.close()
         if not cfg.allow_no_power and not acc_trace:
-            try:
-                adapters.acc_set("off")
-            except Exception:
-                pass
-            if cfg.power_off_on_exit:
+            if acc_turned_on:
                 try:
-                    dl = time.monotonic() + 20.0
-                    while time.monotonic() < dl:
-                        rd = adapters.power_status()
-                        cur_a = rd.get("current_a")
-                        if isinstance(cur_a, (int, float)) and cur_a <= 0.05:
-                            break
-                        time.sleep(1.0)
+                    adapters.acc_set("off")
                 except Exception:
-                    time.sleep(8.0)
+                    pass
+                if cfg.power_off_on_exit or power_fault:
+                    try:
+                        dl = time.monotonic() + 20.0
+                        while time.monotonic() < dl:
+                            rd = adapters.power_status()
+                            cur_a = rd.get("current_a")
+                            if isinstance(cur_a, (int, float)) and cur_a <= 0.05:
+                                break
+                            time.sleep(1.0)
+                    except Exception:
+                        time.sleep(8.0)
+                    try:
+                        adapters.power_set("off")
+                    except Exception:
+                        pass
+            elif power_turned_on and (cfg.power_off_on_exit or power_fault):
+                # Overvoltage / DPS-150 protection fault (or abort before ACC ON): cut B+ immediately!
                 try:
                     adapters.power_set("off")
                 except Exception:

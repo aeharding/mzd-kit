@@ -131,14 +131,14 @@ class ReusableTCPServer(socketserver.TCPServer):
 
 
 def start_ephemeral_http(
-    serve_dir: Path, bind_addr: str = "0.0.0.0", port: int = 0
+    serve_dir: Path, bind_addr: str = "127.0.0.1", port: int = 0
 ) -> Tuple[socketserver.TCPServer, int]:
     class QuietHandler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             pass
 
     handler = functools.partial(QuietHandler, directory=str(serve_dir))
-    httpd = ReusableTCPServer((bind_addr, port), handler)
+    httpd = ReusableTCPServer((bind_addr or "127.0.0.1", port), handler)
     actual_port = int(httpd.server_address[1])
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -146,8 +146,15 @@ def start_ephemeral_http(
 
 
 def build_http_stage_commands(cmu_ip: str, probe_url: str, files: Sequence[str]) -> List[str]:
-    """Generate UART2-safe (<220 B) temporary eth0 + HTTP staging commands."""
-    cmds = ["mkdir -p /tmp/hil"]
+    """Generate UART2-safe (<220 B) temporary eth0 + HTTP staging commands.
+
+    Snapshots `/sys/class/net/eth0/operstate` into `/tmp/hil/eth0_cold` BEFORE bringing
+    `eth0` up so `phase1_preflight.sh` evaluates the genuine cold-boot state.
+    """
+    cmds = [
+        "mkdir -p /tmp/hil",
+        "cat /sys/class/net/eth0/operstate 2>/dev/null > /tmp/hil/eth0_cold || echo missing > /tmp/hil/eth0_cold",
+    ]
     if cmu_ip:
         cmu_ip_v = validate_cmu_ip(cmu_ip)
         cmds.append(f"ip addr add {shlex.quote(cmu_ip_v)} dev eth0 2>/dev/null; ip link set eth0 up")
@@ -362,7 +369,11 @@ echo "=== HIL_PHASE1_START profile={image_profile} ==="
 echo "UNAME=$(uname -a)"
 echo "CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)"
 echo "UPTIME=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)"
-echo "ETH0_COLD=$(cat /sys/class/net/eth0/operstate 2>/dev/null || echo missing)"
+if [ -r /tmp/hil/eth0_cold ]; then
+  echo "ETH0_COLD=$(head -n 1 /tmp/hil/eth0_cold 2>/dev/null | tr -d '\\r\\n ')"
+else
+  echo "ETH0_COLD=$(cat /sys/class/net/eth0/operstate 2>/dev/null || echo missing)"
+fi
 echo "MTD_COUNT=$(ls /dev/mtd* 2>/dev/null | wc -l | awk '{{print $1+0}}')"
 echo "MMCBLK_LIST=$(ls /dev/mmcblk* 2>/dev/null | tr '\\n' ' ')"
 echo "MMCBLK_RPMB_COUNT=$(ls /dev/mmcblk*rpmb* 2>/dev/null | wc -l | awk '{{print $1+0}}')"
@@ -477,13 +488,14 @@ while [ "$i" -lt {pair_samples_v} ]; do
 done
 echo "PAIR_COEX_HITS=$hits"
 echo "PAIR_COEX_TOTAL={pair_samples_v}"
+CP_L0=$(wc -l < /tmp/cprxd.log 2>/dev/null | awk '{{print $1+0}}')
 /usr/bin/mzdctl bt cancel >/dev/null 2>&1 || true
 sleep 1
 echo "POST_PAIR_COEX=$(read_bt_coex)"
 reconn=0
 j=0
 while [ "$j" -lt 15 ]; do
-  if tail -n 15 /tmp/cprxd.log 2>/dev/null | grep -q 'SESSION_CONNECTED'; then
+  if tail -n +$((CP_L0 + 1)) /tmp/cprxd.log 2>/dev/null | grep -q 'SESSION_CONNECTED'; then
     reconn=1
     break
   fi
