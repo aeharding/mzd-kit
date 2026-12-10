@@ -15,7 +15,7 @@ Layer 1 (`mzd-kit`) exclusively owns `/run/mzd/` (`0750`, sockets `0660`, read-o
 | Path | Owner (L1) | Transport & Wire Format | Rate / Latency | Purpose |
 |---|---|---|---|---|
 | `/run/mzd/state.shm` | `mzdd` | `mmap` `RO` (64 B `MZDS` seqlock) | 60 Hz (`< 50 ns`) | Zero-syscall live vehicle snapshot for render loops |
-| `/run/mzd/input.sock` | `mzdd` | `AF_UNIX` `SOCK_SEQPACKET` (16 B C-ABI) | 100 Hz (`< 5 µs`) | Binary 100 Hz LVDS touch, Commander/Volume dials, & all 18 buttons |
+| `/run/mzd/input.sock` | `mzdd` | `AF_UNIX` `SOCK_SEQPACKET` (16 B C-ABI) | 100 Hz (`< 5 µs`) | Binary 100 Hz LVDS touch, Commander dial, & non-volume buttons (volume/mute consumed in L1) |
 | `/run/mzd/hal.sock` | `mzdd` | `AF_UNIX` `SOCK_SEQPACKET` (16 B hdr + LE + TLV) | `~0–5 msgs/s` | Binary control, capabilities, RDS, HUD, BT, coex, DRM yield, flight log, & `Ack` |
 | `/run/mzd/camera.sock` | `mzd-cam` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | 30i / 60p (0% CPU) | Zero-copy `RG16` (`800×480`) rear camera DMABUF frames (4 weave / 6 VDIC 60p) |
 | `/run/mzd/camera.shm` | `mzd-cam` | `mmap` `RO` (`1,388,544 B` `GLPR` RGB565 ring) | 30i / 60p | Crash-failover 2-slot ping-pong RGB565 backing buffer for `mzdd` DRM takeover |
@@ -25,9 +25,9 @@ Layer 1 (`mzd-kit`) exclusively owns `/run/mzd/` (`0750`, sockets `0660`, read-o
 
 **Optional external CarPlay sidecar (strictly outside `/run/mzd/`):** `aeharding/cprxd` is quarantined in `/run/cprxd/` (`0750`), where `cprxd` binds `/run/cprxd/control.sock` and `/run/cprxd/hid.sock` (`0660`, see §8). Core `mzd-kit` has zero JSON and zero `cprxd` coupling.
 
-**macOS dev/sim parity (`mzdd-sim`):** Where Darwin lacks `AF_UNIX` `SOCK_SEQPACKET`, `mzd-protocol` transparently carries the exact same 16-byte `input.sock` records and `[MzdHalHdr(16) || payload]` `hal.sock` frames over `AF_UNIX` `SOCK_STREAM`.
+**macOS dev/sim parity (`mzd-vm`):** `mzd-vm` is the single user-facing virtual CMU simulator (implementing a pure API-level `/run/mzd/*` mock verified against real trace-driven `mzdd-core` by `mzd-conformance`; `mzdd-sim` remains as an internal/legacy binary until downstream repos migrate). Where Darwin lacks `AF_UNIX` `SOCK_SEQPACKET`, `mzd-protocol` transparently carries the exact same 16-byte `input.sock` records and `[MzdHalHdr(16) || payload]` `hal.sock` frames over `AF_UNIX` `SOCK_STREAM`.
 
-**Environment exported to every Guest:** `MZD_DRM_DEVICE` (discovered `imx-drm` KMS node — **never** hardcode `/dev/dri/card0`), `MZD_RUN_DIR` (default `/run/mzd`, overridden by `mzdd-sim` / `mzd-vm`), `MZD_GUEST_ID`, and `MZD_GUEST_DIR` (default `/var/lib/mzd/guest/$MZD_GUEST_ID`). Inside `mzd-vm` only (never on car hardware), `MZD_SIM_DISPLAY_SHM` is also exported (see §7.4).
+**Environment exported to every Guest:** `MZD_DRM_DEVICE` (discovered `imx-drm` KMS node — **never** hardcode `/dev/dri/card0`), `MZD_RUN_DIR` (default `/run/mzd`, overridden by `mzd-vm`), `MZD_GUEST_ID`, and `MZD_GUEST_DIR` (default `/var/lib/mzd/guest/$MZD_GUEST_ID`). Inside `mzd-vm` only (never on car hardware), `MZD_SIM_DISPLAY_SHM` is also exported (see §7.4).
 
 ---
 
@@ -60,19 +60,34 @@ if (mzd_state_shm_read(shm, &snap) && (snap.flags & MZD_FLAG_REVERSE_ACTIVE)) { 
 
 ---
 
-## 3. Hard Timing Ceilings & FMVSS 111 Safety Model
+## 3. Hard Timing Ceilings & Safe-by-Default FMVSS 111 Model
+
+All Layer-1 safety timers use **`CLOCK_MONOTONIC`** exclusively — never wall-clock `CLOCK_REALTIME`. Safety defaults are active on every boot (`CmdGuestReady { caps: 0 }`) and overridable only by explicit Guest capability opt-in (never by omission).
 
 | Constant | Value | Hardware / Safety Origin |
 |---|---:|---|
 | `mzdd` early socket ready | **`< 20 ms`** | Sync `GPIO43`+`GPIO106` read (`~0.5 ms`) → `state.shm` → bind `input.sock` + `hal.sock` before VIP/LVDS settle (`boot_phase=0→1→2`) |
 | `DO_WDI` hardware watchdog | **`400 ms`** | `mzdd` owns `DO_WDI` + VIP `0x0030` keepalive unconditionally |
-| Cooperative DRM yield (`CAP_REVERSE_RENDER=0`) | **`<= 150 ms`** | On Gear-R, `mzdd` sends `EvtYieldDrmMaster(deadline_ms=150)`; Guest drops DRM master & replies `CmdDrmYielded` (`SO_PEERCRED` verified); `mzdd` renders `camera.shm` directly without killing Guest |
-| Reverse ACK watchdog (`CAP_REVERSE_RENDER=1`) | **`250 ms` / `1,500 ms`** | Opt-in camera-rendering Guests must send `CmdReversePresented` within `250 ms` steady-state (`1,500 ms` grace during post-claim EGL init); otherwise `mzdd` enforces `SO_PEERCRED` `SIGKILL` DRM failover |
+| Cooperative DRM yield (`CAP_REVERSE_RENDER=0`) | **`<= 150 ms`** | Default safe mode: on Gear-R, `mzdd` sends `EvtYieldDrmMaster(deadline_ms=150)`; Guest drops DRM master & replies `CmdDrmYielded` (`SO_PEERCRED` verified); `mzdd` renders `camera.shm` directly without killing Guest (evicts only if Guest hangs past `150 ms`) |
+| Trusted opt-in Reverse (`CAP_REVERSE_RENDER=1`) | **Trusted / `0 ms` crash failover** | Guest explicitly owns Reverse camera rendering while connected (zero live watchdog/SIGKILL policing); if the Guest crashes or disconnects during Reverse, `mzdd` immediately arms `DRM_FAILOVER=1` as safe baseline |
 | `Back + Nav` escape hatch | **`5,000 ms`** | Always monitored inside `mzdd` regardless of Guest state → safe reboot to Stock OS |
 | ACC-OFF USB power cut | **`410 ms`** | Switched-ACC power drops `~410 ms` after `ACC_OFF`; Guest MUST flush `$MZD_GUEST_DIR` & send `CmdPowerdownReady` within **`250 ms`** |
 | `power_hold` / VIP ceiling | **`50 s` / `53 s`** | VIP enforces `~53 s` absolute ACC-OFF power-cut ceiling; `mzdd` bounds `CmdPowerHold` to `<= 50 s` |
 | Nav silence hold | **`180 ms`** | Audio mixer / Bose L-R split silence hold after last spoken nav frame |
 | LVDS backlight PWM curves | **`0..=100%`** | Mapped internally by `mzdd` onto Stock `74.00.324A` 11-step Day (`100..=9800`), Night (`10..=1500`), & Reverse floors (`>= 233` Night / `>= 1500` Day / `>= 2500` pre-wake) |
+
+### 3.1 Reverse & DRM Master Handover State Machine
+
+| Current State | Trigger | Layer-1 Action & Wire Contract | Next State |
+|---|---|---|---|
+| **Normal** (`REV=0`, `DRM_FAILOVER=0`) | Gear-R (`REVERSE_ACTIVE=1`), no ready Guest | Immediately claim DRM master (`DRM_FAILOVER=1`), render `/run/mzd/camera.shm`, emit `EvtReverse(true)` + `EvtDisplay` | **L1 Failover** (`DRM_FAILOVER=1`) |
+| **Normal** (`REV=0`, `caps=0` ready Guest) | Gear-R (`REVERSE_ACTIVE=1`) | Emit `EvtReverse(true)` + `EvtYieldDrmMaster(Reverse, 150 ms)`; start `150 ms` monotonic timer | **Yield Pending** (`DRM_FAILOVER=0`) |
+| **Yield Pending** (`caps=0`) | Primary Guest sends `CmdDrmYielded` (`0x0117`, `SO_PEERCRED` verified) | Cancel timer, claim DRM master (`DRM_FAILOVER=1`), render `camera.shm`, emit `EvtDisplay` (Guest stays alive & `GUEST_READY=1`) | **L1 Failover** (`DRM_FAILOVER=1`) |
+| **Yield Pending** (`caps=0`) | `150 ms` deadline expires without `CmdDrmYielded` | Evict wedged primary Guest (`SO_PEERCRED` `SIGKILL`), unlink `/run/mzd/healthy`, clear `GUEST_READY`, claim DRM master (`DRM_FAILOVER=1`) | **L1 Failover** (`DRM_FAILOVER=1`) |
+| **Normal** (`REV=0`, `CAP_REVERSE_RENDER=1`) | Gear-R (`REVERSE_ACTIVE=1`) | Emit `EvtReverse(true)`, drive `camera.shm` `demand=1`, enforce Reverse backlight/power floors; **trust live Guest** (no `EvtYieldDrmMaster`, no SIGKILL watchdog) | **Guest Reverse** (`DRM_FAILOVER=0`) |
+| **Guest Reverse** (`CAP_REVERSE_RENDER=1`) | Primary Guest crashes / closes `hal.sock` | Unlink `/run/mzd/healthy`, clear `GUEST_READY`, immediately claim DRM master (`DRM_FAILOVER=1`), render `camera.shm` | **L1 Failover** (`DRM_FAILOVER=1`) |
+| **L1 Failover** (`REV=1`, `DRM_FAILOVER=1`) | Respawned Guest sends `CmdClaimDrmMaster` (`0x0115`) | Synchronously drop DRM master **strictly BEFORE** clearing `DRM_FAILOVER=0` in `state.shm` and sending `Ack::Ok`; Guest then binds KMS & sends `CmdGuestReady` | **Claimed / Guest Reverse** (`DRM_FAILOVER=0`) |
+| **L1 Failover** (`REV=1`, `DRM_FAILOVER=1`) | Gear-R exits (`REVERSE_ACTIVE=0`) | Drop DRM master, clear `DRM_FAILOVER=0`, emit `EvtReverse(false)` + `EvtDisplay`; cooperative `caps=0` Guest re-acquires display | **Normal** (`DRM_FAILOVER=0`) |
 
 ---
 
@@ -99,12 +114,12 @@ Open `O_RDONLY`, `mmap(64, PROT_READ, MAP_SHARED)` (`struct mzd_state_shm`, `#[r
 | `35` | 1 | `gear` | `u8` | `0`=unknown, `1`=park, `2`=reverse, `3`=neutral, `4`=drive, `5`=low |
 | `36` | 1 | `ignition` | `u8` | `0`=off, `1`=acc, `2`=run, `3`=start |
 | `37` | 1 | `camera_sig_state` | `u8` | `0`=unknown, `1`=no_signal, `2`=locked |
-| `38` | 1 | `boot_phase` | `u8` | `0`=early_sock (`< 20 ms`), `1`=vip_ready, `2`=normal_mode |
-| `39` | 1 | `_pad` | `u8` | `0` |
+| `38` | 1 | `boot_phase` | `u8` | `0`=early_sock (`< 20 ms`), `1`=hal_ready, `2`=normal_mode |
+| `39` | 1 | `power_phase` | `u8` | `0`=running, `1`=prewake, `2`=acc_off_debounce, `3`=power_hold, `4`=quiescing, `5`=powering_down |
 | `40` | 24 | `_reserved` | `[u8; 24]` | Zero-filled for additive v1 fields |
 
 **`flags` (`12..16`):**
-`0` `REVERSE_GPIO` · `1` `REVERSE_VIP` · `2` `REVERSE_ACTIVE` (fused FMVSS 111) · `3` `ACC_ON` · `4` `STEALTH_DARK` · `5` `NIGHT_MODE` · `6` `SCREEN_OFF` · `7` `MUTED` · `8` `BOSE_AMP` · `9` `DRM_FAILOVER` · `10` `PREWAKE_ACTIVE` · `11` `QUIESCING` · `12` `HAL_READY` · `13` `PARKING_BRAKE` · `14` `DUCKED` · `15` `CAMERA_LOCKED` · `16` `GUEST_READY` · `17` `BT_PAIRING_ACTIVE` · `18` `CRASH_RECOVERY`.
+`0` `REVERSE_GPIO` · `1` `REVERSE_VIP` · `2` `REVERSE_ACTIVE` (fused FMVSS 111) · `3` `ACC_ON` · `4` `STEALTH_DARK` · `5` `NIGHT_MODE` · `6` `SCREEN_OFF` · `7` `MUTED` · `8` `BOSE_AMP` · `9` `DRM_FAILOVER` · `10` `PREWAKE_ACTIVE` · `11` `QUIESCING` · `12` `HAL_READY` · `13` `PARKING_BRAKE` · `14` `DUCKED` · `15` `CAMERA_LOCKED` · `16` `GUEST_READY` · `17` `BT_PAIRING_ACTIVE` · `18` `CRASH_RECOVERY` · `19` `POWER_HOLD_ACTIVE` · `20` `BATTERY_FRESH`.
 
 **UB-free seqlock reader (`< 50 ns`):** Loop: `s1 = seq.load(Acquire)`; if `s1 & 1 != 0` retry; copy 16 × `u32` words via relaxed atomic loads (`[AtomicU32; 16]`); `fence(Acquire)`; `s2 = seq.load(Relaxed)`; accept when `s1 == s2`.
 
@@ -112,21 +127,23 @@ Open `O_RDONLY`, `mmap(64, PROT_READ, MAP_SHARED)` (`struct mzd_state_shm`, `#[r
 
 ## 5. `/run/mzd/input.sock` — 16-Byte Binary Input Stream (`< 5 µs`)
 
-100 Hz phase-locked dual-slot LVDS touch + Commander/Volume rotary + all 18 console/steering buttons. Zero JSON, zero heap allocations.
+100 Hz phase-locked dual-slot LVDS touch + Commander rotary + non-volume console/steering buttons. Zero JSON, zero heap allocations.
+
+**Normalized volume/mute boundary:** Hardware volume and mute controls (`RotaryId::Volume`, `CarKey::SwcVolUp`, `CarKey::SwcVolDown`, `CarKey::SwcMute`) are consumed strictly below the API by Layer 1 — updating `state.shm` (`volume`, `MUTED`, `active_stream`) and broadcasting `EvtAudio` + `EvtVolumeUi` — and are **NEVER emitted on `/run/mzd/input.sock`** (the enum codes remain defined solely for internal HAL ingestion and `CmdSimInject`).
 
 | Offset | Size | Field | Type | Meaning |
 |---:|---:|---|---|---|
 | `0` | 4 | `ts_ms` | `u32` | `CLOCK_MONOTONIC` ms (wrapping `u32`) |
 | `4` | 1 | `kind` | `u8` | `1`=`Rotary`, `2`=`Button`, `3`=`Touch` |
-| `5` | 1 | `code` | `u8` | `Rotary`: `0`=commander, `1`=volume · `Button`: `CarKey` (`0..=17`) · `Touch`: slot (`0..=3`) |
+| `5` | 1 | `code` | `u8` | `Rotary`: `0`=commander (`1`=volume, L1-only) · `Button`: `CarKey` (`0..=17`) · `Touch`: slot (`0..=3`) |
 | `6` | 1 | `phase` | `u8` | `Button`: `0`=up, `1`=down · `Touch`: `0`=up, `1`=down, `2`=move, `3`=cancel · `Rotary`: `0` |
-| `7` | 1 | `flags` | `u8` | `bit 0`=`SIM` · `bit 1`=`REPEAT` · `bit 2`=`WAKE_CONSUMED` · `bit 3`=`REVERSE_ACTIVE` · `bit 4`=`STEALTH_DARK` · `bit 5`=`L1_CONSUMED` |
+| `7` | 1 | `flags` | `u8` | `bit 0`=`SIM` · `bit 1`=`REPEAT` · `bit 2`=`WAKE_CONSUMED` *(factual: L1 woke dimmed/off display on this input)* · `bit 3`=`REVERSE_ACTIVE` · `bit 4`=`STEALTH_DARK` *(bit 5 reserved)* |
 | `8` | 2 | `x` | `i16` | `Touch`: `x` (`0..=800`) · `Rotary`: signed detent `delta` · `Button`: `0` |
 | `10` | 2 | `y` | `i16` | `Touch`: `y` (`0..=480`) · otherwise `0` |
 | `12` | 4 | `seq` | `u32` | Monotonic per-event sequence number |
 
 **`CarKey` codes (`kind == 2`, `0..=17`):**
-`0` `Nav` · `1` `Home` · `2` `Music` · `3` `Back` · `4` `Favorites` · `5` `CommanderPush` · `6` `CommanderUp` · `7` `CommanderDown` · `8` `CommanderLeft` · `9` `CommanderRight` · `10` `SwcVolUp` · `11` `SwcVolDown` · `12` `SwcMute` · `13` `SwcTrackNext` · `14` `SwcTrackPrev` · `15` `SwcVoice` · `16` `SwcCallAnswer` · `17` `SwcCallHangup`.
+`0` `Nav` · `1` `Home` · `2` `Music` · `3` `Back` · `4` `Favorites` · `5` `CommanderPush` · `6` `CommanderUp` · `7` `CommanderDown` · `8` `CommanderLeft` · `9` `CommanderRight` · `10` `SwcVolUp` *(L1-consumed)* · `11` `SwcVolDown` *(L1-consumed)* · `12` `SwcMute` *(L1-consumed)* · `13` `SwcTrackNext` · `14` `SwcTrackPrev` · `15` `SwcVoice` · `16` `SwcCallAnswer` · `17` `SwcCallHangup`.
 
 ---
 
@@ -160,7 +177,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0003` | `EvtCamera` | `4 B` | `signal:u8`, `standard:u8` (`0`=unk, `1`=ntsc, `2`=pal), `power_good:u8` (`0x004b` keep-warm owned by `mzdd`) |
 | `0x0004` | `EvtAudio` | `12 B` | `active_stream`, `latched_stream`, `volume`, `media/nav/call_volume`, `max_volume`, `flags` (`muted/ducked/mic/bose`) + `EQ_ENTRY`* (`[param, val, 0, 0]`) |
 | `0x0005` | `EvtDisplay` | `8 B` | `backlight_pct`, `scrim_alpha`, `flags` (`night/screen_off/drm_failover/reverse_override`) + opt `LAST_WAKE` |
-| `0x0006` | `EvtPower` | `8 B` | `ignition`, `flags` (`acc_on/prewake/stealth_dark/quiescing`), `battery_mv:u16` (`0`=unknown, `<= 20000`) |
+| `0x0006` | `EvtPower` | `8 B` | `ignition`, `flags` (`acc_on/prewake/stealth_dark/quiescing/power_hold_active/battery_fresh`), `battery_mv:u16` (`0`=unknown, `<= 20000`), `power_phase:u8` (`0..=5`) |
 | `0x0007` | `EvtDoorUnlockWake` | `0 B` | BCM key-fob pre-wake trigger |
 | `0x0008` | `EvtShutdownRequested` | `8 B` | `reason:u8` (`0`=acc_off, `1`=low_v, `2`=thermal, `3`=user), `deadline_ms:u32` (`250 ms`) |
 | `0x0009` | `EvtWatchdogHeartbeat` | `16 B` | `seq:u32`, `uptime_ms:u64` (offset 8) |
@@ -171,7 +188,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x000E` | `EvtBtSspCleared` | `0 B` | Dismiss SSP confirmation |
 | `0x000F` | `EvtVehicleSetting` | `8 B` | `value_kind:u8` (`0`=bool, `1`=i32), `key_id:u16` (`MZD_VEH_SETTING_*`, `0`=custom TLV), `value_i32:i32` + opt `SETTING_KEY` |
 | `0x0010` | `EvtLifecycle` | `8 B` | `storage`, `interlock_block` (`0`=none, `1`=rev, `2`=not_parked, `3`=acc_off, `4`=low_batt, `5`=stale_vip, `6`=unverified_backup), `flags` |
-| `0x0011` | `EvtVolumeUi` | `8 B` | `display_stream`, `latched_stream`, `level`, `max_level`, `music_muted`, `show_overlay`, `event_origin` (`0`=UserKnob, `1`=UserSwc, `2`=UserMute, `3`=HwSync) |
+| `0x0011` | `EvtVolumeUi` | `8 B` | `display_stream`, `latched_stream`, `level`, `max_level`, `music_muted`, `user_initiated` (`1`=driver action, `0`=silent HW sync), `event_origin` (`0`=UserKnob, `1`=UserSwc, `2`=UserMute, `3`=HwSync) |
 | `0x0012` | `EvtYieldDrmMaster` | `4 B` | `reason:u8` (`1`=Reverse, `2`=Recovery), `deadline_ms:u16` (cooperative drop budget, e.g. `150 ms`) |
 | `0x0013` | `EvtFlightRecorder` | `12 B` | `chunk_index:u16`, `total_chunks:u16`, `total_entries:u32`, `dropped_entries:u32` + `FLIGHT_LOG` TLV |
 | `0x00FF` | `Ack` | `0 B` | Header carries `status`, `id`, and `PERSISTED` flag + opt `DETAIL_TEXT` TLV |
@@ -190,11 +207,11 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0111` | `CmdSetBrightnessStep` | `4 B`: `[step:i8]` | Direct Stock 11-step Day trim index (`-5..=5`) |
 | `0x0112` | `CmdSetNightMode` | `4 B`: `[mode:u8]` | `0`=auto, `1`=day, `2`=night |
 | `0x0113` | `CmdSetScreenOff` | `4 B`: `[off:u8]` | Smooth 800 ms dim-to-black; Layer 1 auto-wakes on Reverse/input |
-| `0x0114` | `CmdSetScreenOffTimeout` | `4 B`: `[secs:u16, wake_nav:u8]` | `0`=off, `15\|30\|60\|120` s night auto-dim; `wake_nav`: `0`/`1`/`0xFF`=unchanged |
+| `0x0114` | `CmdSetScreenOffTimeout` | `4 B`: `[secs:u16, wake_nav:u8]` | Any `u16` (`0`=off, `1..=65535` s night auto-dim); `wake_nav`: `0`/`1`/`0xFF`=unchanged |
 | `0x0115` | `CmdClaimDrmMaster` | `0 B` | Atomically yields `mzdd` DRM Reverse failover (`DRM_FAILOVER -> 0`) before Guest `drmSetMaster` |
 | `0x0116` | `CmdSetNightTrim` | `4 B`: `[step:i8]` | Direct Stock `74.00.324A` Night curve trim step (`-5..=+5`) |
-| `0x0117` | `CmdDrmYielded` | `0 B` | Guest confirms DRM master dropped after `EvtYieldDrmMaster` (`SO_PEERCRED` verified) |
-| `0x0118` | `CmdReversePresented` | `0 B` | Opt-in `CAP_REVERSE_RENDER` Guest confirms live Reverse camera presented (`250 ms` / `1,500 ms` watchdog) |
+| `0x0117` | `CmdDrmYielded` | `0 B` | Default (`caps=0`) Guest confirms DRM master dropped after `EvtYieldDrmMaster` (`SO_PEERCRED` verified) |
+| `0x0118` | *(reserved)* | — | Retired `CmdReversePresented` in `0.4.0` (`CAP_REVERSE_RENDER=1` Guests are trusted while connected) |
 | `0x0120` | `CmdTuneRadio` | `8 B`: `[freq_khz:u32, band:u8]` | NA FM `87700..=107900` (200 kHz), AM `530..=1710` (10 kHz) |
 | `0x0121` | `CmdSeekRadio` | `4 B`: `[up:u8]` | Hardware TAU seek up/down |
 | `0x0130` | `CmdSetHudNav` | `8 B` + TLVs | `[dist_m:u32, speed_lim:u16, src:u8]` + `HUD_MANEUVER`, opt `HUD_ROAD`; enforces TBT exclusivity & verified-HUD gate |
@@ -207,15 +224,15 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0153..0x0155` | `CmdBtConnect` / `Disconnect` / `Forget` | `0 B` + `BT_ADDRESS` | 1-step phone switch / non-destructive disconnect / remove bond |
 | `0x0156` | `CmdBtClearAll` | `0 B` | Clears all BT bonds on `hci0` |
 | `0x0157` | `CmdSetRadioCoex` | `4 B`: `[wifi_priority:u8]` | Sole-writer `wl12xx/bt_coex_state` (`1`=`coex=0`, `0`=`coex=1`); unconditionally forced to `coex=1` while `CmdBtStartPairing` is active |
-| `0x0160` | `CmdPowerHold` | `4 B`: `[hold:u8]` | Bounded `<= 50 s` inside `mzdd` (`53 s` VIP ceiling) |
+| `0x0160` | `CmdPowerHold` | `4 B`: `[hold:u8]` | Bounded `<= 50 s` inside `mzdd` (`53 s` VIP ceiling); `hold=0` returns `InhibitedByReverse` in Reverse |
 | `0x0161` | `CmdGuestReady` | `4 B`: `[caps:u32]` | `MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0`, fail-safe default `0`); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2` |
-| `0x0162` | `CmdPowerdownReady` | `0 B` | Guest finished flushing `$MZD_GUEST_DIR` after `EvtShutdownRequested` |
+| `0x0162` | `CmdPowerdownReady` | `0 B` | Guest finished flushing `$MZD_GUEST_DIR` after `EvtShutdownRequested`; returns `InhibitedByReverse` in Reverse |
 | `0x0163` | `CmdGuestHeartbeat` | `4 B`: `[seq:u32]` | Optional 1 Hz Guest liveness signal |
 | `0x0164` | `CmdSyncGuestStorage` | `0 B` | Requests immediate crash-safe flush of `$MZD_GUEST_DIR` |
 | `0x0165..0x0167` | `CmdRebootStock` / `Uninstall` / `UsbUpdate` | `0 B` | Double-checked interlocks (stationary `0 km/h`, `ACC ON`, `>= 11.8 V`, not Reverse) |
 | `0x0168` | `CmdDumpFlightRec` | `0 B` | Streams bounded `64 KiB` flight-recorder ring via `EvtFlightRecorder` (`0x0013`) |
 | `0x0170` | `CmdCameraTestPattern` | `4 B`: `[enabled:u8]` | Bench diagnostic only; rejected while moving or in Reverse |
-| `0x0F00` | `CmdSimInject` | `4 B` `[sim_kind:u8]` + body | **Simulator only (`mzdd-sim`)**; real `mzdd` ALWAYS fails closed with `Unsupported` |
+| `0x0F00` | `CmdSimInject` | `4 B` `[sim_kind:u8]` + body | **Simulator only (`mzd-vm` / `mzdd-sim`)**; real `mzdd` ALWAYS fails closed with `Unsupported` |
 
 ### 6.4 TLV Tag Registry (`u16`)
 
@@ -227,10 +244,10 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 
 | `EvtHello.region` (`VehicleRegion`) | FM Range & Step (`kHz`) | AM Range & Step (`kHz`) | Enforcement Status |
 |---|---|---|---|
-| `1` `NorthAmerica` *(default)* | `87_700..=107_900`, step `200` *(default `89_900`)* | `530..=1_710`, step `10` | **Silicon-verified & enforced** by `mzdd-core` (`is_valid_frequency`) |
-| `2` `Europe` | `87_500..=108_000`, step `100` *(or `50`)* | `531..=1_602`, step `9` | Regional reference grid *(read `EvtHello.region`; handle `InvalidValue`)* |
-| `3` `Japan` | `76_000..=95_000`, step `100` | `522..=1_629`, step `9` | Regional reference grid *(read `EvtHello.region`; handle `InvalidValue`)* |
-| `0` `Unknown` | Falls back to NA grid | Falls back to NA grid | Current `mzdd-core` validates `(freq_khz - min) % step == 0` against NA bounds |
+| `1` `NorthAmerica` *(default)* | `87_700..=107_900`, step `200` *(default `89_900`)* | `530..=1_710`, step `10` | **Silicon-verified & enforced** via `RadioBand::region_grid` |
+| `2` `Europe` | `87_500..=108_000`, step `100` | `531..=1_602`, step `9` | Enforced when `EvtHello.region == Europe` (`mzd-protocol` single source of truth) |
+| `3` `Japan` | `76_000..=95_000`, step `100` | `522..=1_629`, step `9` | Enforced when `EvtHello.region == Japan` (`mzd-protocol` single source of truth) |
+| `0` `Unknown` | Falls back to NA grid | Falls back to NA grid | Validates `(freq_khz - min) % step == 0` against NA fallback grid |
 
 - **Direct tune (`CmdTuneRadio` `0x0120`):** Rejects out-of-range or off-grid frequencies with `AckStatus::InvalidValue`. On success, clears stale RDS strings (`station`, `radio_text`, `pty`), emits VIP `0x01A1` (`sub_band`: `0x01` FM / `0x00` AM, step index `(freq_khz - min) / step`), and broadcasts `EvtTuner` (`0x000B`).
 - **Seek (`CmdSeekRadio` `0x0121`):** `up: true` (`0x01`) / `false` (`0x02`) steps/wraps within band bounds, transmits VIP `0x0192`, and broadcasts `EvtTuner`.
@@ -251,8 +268,8 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `5` `Centerpoint` | `0..=1` *(bool)* | `0` | **Bose only** (`Unsupported` if `!bose_amp`) | `0x83` (`0\|1`) |
 | `6` `Audiopilot` | `0..=1` *(bool)* | `0` | **Bose only** (`Unsupported` if `!bose_amp`) | `0x84` (`0\|1`) |
 
-- **EQ guards:** `CmdSetEq` (`0x0105`) returns `AckStatus::InhibitedByReverse` in Reverse, `Unsupported` for Bose-only params on non-Bose trims, and `InvalidValue` out of range. Inspect `EvtHello.verified_eq_mask` (`1 << param`) and `EvtHello.audio_eq`.
-- **`EvtVolumeUi` (`0x0011`) semantics:** Layer 1 handles `RotaryId::Volume`, `CarKey::SwcVolUp`, `SwcVolDown`, and `SwcMute` directly (setting `MZD_INPUT_FLAG_L1_CONSUMED`) and emits `EvtVolumeUi`. Display a volume indicator **only** when `show_overlay == 1` (`event_origin`: `0`=`UserKnob`, `1`=`UserSwc`, `2`=`UserMute`, `3`=`HardwareSync`). Initial `500 ms` TAU `0x019b` boot bursts, stream-switch echoes, and unchanged echoes emit `show_overlay == 0`. `SwcMute` sets `display_stream = Media` while keeping `latched_stream` intact.
+- **EQ guards & single source of truth:** Canonical bounds live in `mzd-protocol` (`AudioEqParam::bounds()` / `canonical_descriptors()`) and `sdk/include/mzd.h` (`MZD_EQ_*_MIN`/`MAX`). `CmdSetEq` (`0x0105`) returns `AckStatus::InhibitedByReverse` in Reverse, `Unsupported` for Bose-only params on non-Bose trims, and `InvalidValue` out of range. Inspect `EvtHello.verified_eq_mask` (`1 << param`) and `EvtHello.audio_eq`.
+- **`EvtVolumeUi` (`0x0011`) semantics:** Layer 1 consumes `RotaryId::Volume`, `CarKey::SwcVolUp`, `SwcVolDown`, and `SwcMute` completely below the API (never emitting them raw on `input.sock`) and publishes normalized volume state via `state.shm`, `EvtAudio`, and `EvtVolumeUi`. `user_initiated == 1` reports a genuine driver-initiated volume/mute change (`event_origin`: `0`=`UserKnob`, `1`=`UserSwc`, `2`=`UserMute`, `3`=`HardwareSync`); initial `500 ms` TAU `0x019b` boot bursts, stream-switch echoes, and unchanged resyncs emit `user_initiated == 0`. Guests choose how to present volume feedback. `SwcMute` sets `display_stream = Media` while keeping `latched_stream` intact.
 - **Night brightness trim (`CmdSetNightTrim` `0x0116`):** Signed `step: i8` in **`-5..=+5`** (default `0`, `InvalidValue` outside range; persisted in Layer-1 `hw-prefs.cfg`). Maps directly onto the Stock `74.00.324A` 11-step Night PWM table `[10, 20, 30, 50, 90, 150, 250, 390, 620, 940, 1500]` (step `-5` = PWM `10`, never `0`; Reverse enforces Night floor `>= 233`) without modifying Day brightness (`CmdSetBrightness` `0x0110` / `CmdSetBrightnessStep` `0x0111`, Day table `[100, 230, 500, 1140, 2430, 5000, 5890, 6670, 7440, 8450, 9800]`, Reverse Day floor `>= 1500`).
 
 ### 6.7 Vehicle Settings Schema and Maintenance Reminders
@@ -360,3 +377,14 @@ Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`)
   - `/run/greenlight/carplay-continuity.sock` + UDP `:49876` → `/run/cprxd/{control,hid}.sock` (`cprxd` binds both; quarantined external sidecar)
   - Guest readiness file → `CmdGuestReady(caps)` (`mzdd` writes `/run/mzd/healthy`)
   - `<USB>/greenlight-data` → `/var/lib/mzd/guest/<id>/` (`mzd-persist` managed)
+
+---
+
+## 10. Footguns, Stock Behavior & Hardware Limits
+
+- **Cold-boot wall clock (`1970-01-01`):** Mazda Connect Gen-1 cold-boots without a trusted wall clock until GNSS/phone/manual sync runs, which breaks TLS certificate validation (including Android Auto / HTTPS). Layer-1 safety timers strictly use `CLOCK_MONOTONIC`; Guests setting system time should use standard Linux `clock_settime()`.
+- **410 ms ACC-OFF USB power cut & 53 s VIP ceiling:** Switched USB/SD power drops ~410 ms after `ACC_OFF`, and the Renesas VIP MCU enforces an absolute ~53 s ceiling even with `CmdPowerHold`. Flush `$MZD_GUEST_DIR` and reply `CmdPowerdownReady` within `250 ms` of `EvtShutdownRequested`.
+- **Never hardcode `/dev/dri/card0`:** On i.MX6Q with `etnaviv`, `etnaviv` probes `card0` (0 connectors) while `imx-drm` KMS probes `card1`. Always open `$MZD_DRM_DEVICE` or scan `/dev/dri/card0..7` for a KMS connector.
+- **Mazda Bose/TAU `0x019b` boot storms & echoes:** Stock Bose amps emit duplicate `0x019b` volume frames during the first `500 ms` after boot and echo frames on stream switches; Layer 1 filters these below the API (`EvtVolumeUi.user_initiated == 0`).
+- **Unverified / trim-dependent signals on Gen-1:** PRNDL `gear`, `parking_brake`, and `EvtDoorUnlockWake` (`0x0007`) are not universally emitted across all Mazda Connect Gen-1 trims; never gate critical drive behavior on unverified signals.
+- **Executable conformance guarantee:** Both real trace-driven `mzdd-core` and `mzd-vm`'s pure API-level mock are continuously verified against the same `/run/mzd/*` scenario suite (`sdk/crates/mzd-conformance`).

@@ -29,9 +29,11 @@ pub const MZD_HAL_MAGIC_VER: u16 = 0x4D01;
 /// Fixed header size in bytes (`struct mzd_hal_hdr`).
 pub const MZD_HAL_HDR_SIZE: usize = 16;
 
-/// Guest capability flag (`CmdGuestReady::caps`): Guest natively renders 60 fps Reverse camera
-/// frames and acknowledges them via `CmdReversePresented` (`<= 250 ms` watchdog, `500 ms` grace
-/// right after `CmdClaimDrmMaster`). Fail-safe default is `0` (`mzdd` takes DRM master on Reverse).
+/// Guest capability flag (`CmdGuestReady::caps`): Guest explicitly opts in to owning Reverse
+/// camera rendering itself (trusted while connected — Layer 1 does NOT send `EvtYieldDrmMaster`
+/// or police the live Guest, while still exposing `REVERSE_ACTIVE` + `EvtReverse`, holding power
+/// and backlight floors, and falling back to Layer-1 DRM Reverse failover if the Guest crashes or
+/// disconnects). Fail-safe default is `0` (`mzdd` takes DRM master on Reverse and returns it on exit).
 pub const GUEST_CAP_REVERSE_RENDER: u32 = 1 << 0;
 
 /// Bitmask flags for [`MzdHalHdr::flags`].
@@ -169,7 +171,7 @@ pub enum HalOpcode {
     CmdClaimDrmMaster = 0x0115,
     CmdSetNightTrimStep = 0x0116,
     CmdDrmYielded = 0x0117,
-    CmdReversePresented = 0x0118,
+    // 0x0118 reserved (retired CmdReversePresented in v0.4.0: CAP_REVERSE_RENDER=1 Guests are trusted)
     CmdTuneRadio = 0x0120,
     CmdSeekRadio = 0x0121,
     CmdSetHudNav = 0x0130,
@@ -237,7 +239,6 @@ impl TryFrom<u16> for HalOpcode {
             0x0115 => Ok(Self::CmdClaimDrmMaster),
             0x0116 => Ok(Self::CmdSetNightTrimStep),
             0x0117 => Ok(Self::CmdDrmYielded),
-            0x0118 => Ok(Self::CmdReversePresented),
             0x0120 => Ok(Self::CmdTuneRadio),
             0x0121 => Ok(Self::CmdSeekRadio),
             0x0130 => Ok(Self::CmdSetHudNav),
@@ -390,9 +391,99 @@ impl TryFrom<u8> for AudioEqParam {
 }
 
 impl AudioEqParam {
+    /// All 7 canonical Mazda Connect Gen-1 EQ parameters in wire-ID order (`0..=6`).
+    pub const ALL: [Self; 7] = [
+        Self::Bass,
+        Self::Treble,
+        Self::Fade,
+        Self::Balance,
+        Self::SpeedVolume,
+        Self::Centerpoint,
+        Self::Audiopilot,
+    ];
+
     #[inline]
     pub const fn mask_bit(self) -> u32 {
         1u32 << (self as u8)
+    }
+
+    /// Canonical `(min, max)` inclusive wire range for this EQ parameter (single source of truth).
+    #[inline]
+    pub const fn bounds(self) -> (i8, i8) {
+        match self {
+            Self::Bass | Self::Treble => (-6, 6),
+            Self::Fade | Self::Balance => (-8, 8),
+            Self::SpeedVolume => (0, 7),
+            Self::Centerpoint | Self::Audiopilot => (0, 1),
+        }
+    }
+
+    /// Canonical neutral/default value (`0` for all parameters).
+    #[inline]
+    pub const fn default_value(self) -> i8 {
+        0
+    }
+
+    /// Returns `true` for Bose-only parameters (`Centerpoint`, `Audiopilot`).
+    #[inline]
+    pub const fn is_bose_only(self) -> bool {
+        matches!(self, Self::Centerpoint | Self::Audiopilot)
+    }
+
+    /// Returns `true` if `value` lies within [`Self::bounds()`].
+    #[inline]
+    pub const fn is_valid(self, value: i8) -> bool {
+        let (min, max) = self.bounds();
+        value >= min && value <= max
+    }
+
+    /// Clamp `value` into [`Self::bounds()`].
+    #[inline]
+    pub const fn clamp(self, value: i8) -> i8 {
+        let (min, max) = self.bounds();
+        if value < min {
+            min
+        } else if value > max {
+            max
+        } else {
+            value
+        }
+    }
+
+    /// Canonical [`AudioEqDescriptor`] list advertised in `EvtHello` for the given amp trim.
+    pub fn canonical_descriptors(bose_amp: bool, live_tx: bool) -> Vec<AudioEqDescriptor> {
+        let mut out = Vec::with_capacity(Self::ALL.len());
+        for param in Self::ALL {
+            let (min, max) = param.bounds();
+            let support = if param.is_bose_only() && !bose_amp {
+                CapabilitySupport::Unsupported
+            } else {
+                CapabilitySupport::Verified
+            };
+            out.push(AudioEqDescriptor {
+                param,
+                support,
+                min,
+                max,
+                default: param.default_value(),
+                live_tx: live_tx && support == CapabilitySupport::Verified,
+            });
+        }
+        out
+    }
+
+    /// Canonical `EvtHello::verified_eq_mask` bitmask for the given amp trim.
+    #[inline]
+    pub const fn verified_mask(bose_amp: bool) -> u32 {
+        let mut mask = Self::Bass.mask_bit()
+            | Self::Treble.mask_bit()
+            | Self::Fade.mask_bit()
+            | Self::Balance.mask_bit()
+            | Self::SpeedVolume.mask_bit();
+        if bose_amp {
+            mask |= Self::Centerpoint.mask_bit() | Self::Audiopilot.mask_bit();
+        }
+        mask
     }
 }
 
@@ -544,7 +635,12 @@ impl TryFrom<u8> for VolumeEventOrigin {
     }
 }
 
-/// Deglitched volume HUD notification emitted by `mzdd` (`EvtVolumeUi`, `0x0011`).
+/// Normalized volume-change notification emitted by Layer 1 (`EvtVolumeUi`, `0x0011`).
+///
+/// `user_initiated == true` indicates a genuine driver-initiated volume/mute change (after Layer 1
+/// filters Mazda's 500 ms TAU `0x019b` boot bursts, stream-switch echoes, and unchanged resyncs);
+/// `user_initiated == false` indicates a silent hardware/amp state sync. Guests decide how to
+/// present volume feedback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VolumeUiEvent {
     pub display_stream: AudioStream,
@@ -552,7 +648,7 @@ pub struct VolumeUiEvent {
     pub level: u8,
     pub max_level: u8,
     pub music_muted: bool,
-    pub show_overlay: bool,
+    pub user_initiated: bool,
     pub event_origin: VolumeEventOrigin,
 }
 
@@ -738,6 +834,34 @@ impl TryFrom<u8> for IgnitionState {
     }
 }
 
+/// Normalized Layer-1 vehicle power-management phase (`MZD_POWER_PHASE_*` in `sdk/include/mzd.h`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PowerPhase {
+    #[default]
+    Running = 0,
+    PreWake = 1,
+    AccOffDebounce = 2,
+    PowerHold = 3,
+    Quiescing = 4,
+    PoweringDown = 5,
+}
+
+impl TryFrom<u8> for PowerPhase {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Running),
+            1 => Ok(Self::PreWake),
+            2 => Ok(Self::AccOffDebounce),
+            3 => Ok(Self::PowerHold),
+            4 => Ok(Self::Quiescing),
+            5 => Ok(Self::PoweringDown),
+            other => Err(other),
+        }
+    }
+}
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShutdownReason {
@@ -801,6 +925,70 @@ impl TryFrom<u8> for RadioBand {
             0 => Ok(Self::Fm),
             1 => Ok(Self::Am),
             other => Err(other),
+        }
+    }
+}
+
+impl RadioBand {
+    /// Canonical `(min_khz, max_khz, step_khz)` grid for this band and market region
+    /// (`VehicleRegion::Unknown` falls back to `NorthAmerica`).
+    #[inline]
+    pub const fn region_grid(self, region: VehicleRegion) -> (u32, u32, u32) {
+        match (self, region) {
+            (Self::Fm, VehicleRegion::NorthAmerica | VehicleRegion::Unknown) => (
+                crate::FM_NA_MIN_KHZ,
+                crate::FM_NA_MAX_KHZ,
+                crate::FM_NA_STEP_KHZ,
+            ),
+            (Self::Am, VehicleRegion::NorthAmerica | VehicleRegion::Unknown) => (
+                crate::AM_NA_MIN_KHZ,
+                crate::AM_NA_MAX_KHZ,
+                crate::AM_NA_STEP_KHZ,
+            ),
+            (Self::Fm, VehicleRegion::Europe) => (
+                crate::FM_EU_MIN_KHZ,
+                crate::FM_EU_MAX_KHZ,
+                crate::FM_EU_STEP_KHZ,
+            ),
+            (Self::Am, VehicleRegion::Europe) => (
+                crate::AM_EU_MIN_KHZ,
+                crate::AM_EU_MAX_KHZ,
+                crate::AM_EU_STEP_KHZ,
+            ),
+            (Self::Fm, VehicleRegion::Japan) => (
+                crate::FM_JP_MIN_KHZ,
+                crate::FM_JP_MAX_KHZ,
+                crate::FM_JP_STEP_KHZ,
+            ),
+            (Self::Am, VehicleRegion::Japan) => (
+                crate::AM_JP_MIN_KHZ,
+                crate::AM_JP_MAX_KHZ,
+                crate::AM_JP_STEP_KHZ,
+            ),
+        }
+    }
+
+    /// Returns `true` if `freq_khz` is within range and aligned to the regional step grid.
+    #[inline]
+    pub const fn is_valid_frequency(self, region: VehicleRegion, freq_khz: u32) -> bool {
+        let (min, max, step) = self.region_grid(region);
+        freq_khz >= min && freq_khz <= max && (freq_khz - min) % step == 0
+    }
+
+    /// Step one channel up or down within the regional band grid (wrapping cleanly at bounds).
+    #[inline]
+    pub const fn step_frequency(self, region: VehicleRegion, freq_khz: u32, up: bool) -> u32 {
+        let (min, max, step) = self.region_grid(region);
+        if up {
+            if freq_khz < min || freq_khz + step > max {
+                min
+            } else {
+                freq_khz + step
+            }
+        } else if freq_khz > max || freq_khz < min + step {
+            max
+        } else {
+            freq_khz - step
         }
     }
 }
@@ -930,6 +1118,9 @@ pub enum HalEvent {
         prewake_active: bool,
         stealth_dark: bool,
         quiescing: bool,
+        power_hold_active: bool,
+        battery_fresh: bool,
+        power_phase: PowerPhase,
     },
     DoorUnlockWake,
     ShutdownRequested {
@@ -1090,7 +1281,6 @@ pub enum HalCommand {
         step: i8,
     },
     DrmYielded,
-    ReversePresented,
     TuneRadio {
         band: RadioBand,
         freq_khz: u32,
@@ -1677,6 +1867,9 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             prewake_active,
             stealth_dark,
             quiescing,
+            power_hold_active,
+            battery_fresh,
+            power_phase,
         } => {
             let mut flags = 0u8;
             if *acc_on {
@@ -1691,8 +1884,23 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             if *quiescing {
                 flags |= 1 << 3;
             }
+            if *power_hold_active {
+                flags |= 1 << 4;
+            }
+            if *battery_fresh {
+                flags |= 1 << 5;
+            }
             let batt = battery_mv.unwrap_or(0).to_le_bytes();
-            let p = [*ignition as u8, flags, batt[0], batt[1], 0, 0, 0, 0];
+            let p = [
+                *ignition as u8,
+                flags,
+                batt[0],
+                batt[1],
+                *power_phase as u8,
+                0,
+                0,
+                0,
+            ];
             finish_frame(HalOpcode::EvtPower, HalFlags::EVENT, 0, 0, &p)
         }
         HalEvent::DoorUnlockWake => {
@@ -1859,7 +2067,7 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
                 ui.level,
                 ui.max_level,
                 u8::from(ui.music_muted),
-                u8::from(ui.show_overlay),
+                u8::from(ui.user_initiated),
                 ui.event_origin as u8,
                 0,
             ];
@@ -1985,6 +2193,8 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
             let batt_raw = read_u16_le(payload, 2)?;
             let battery_mv =
                 (batt_raw > 0 && batt_raw <= crate::MAX_PLAUSIBLE_BATTERY_MV).then_some(batt_raw);
+            let power_phase = PowerPhase::try_from(payload[4])
+                .map_err(|_| ProtocolError::InvalidField("power.power_phase"))?;
             Ok(HalEvent::Power {
                 ignition: IgnitionState::try_from(payload[0])
                     .map_err(|_| ProtocolError::InvalidField("power.ignition"))?,
@@ -1992,6 +2202,9 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
                 prewake_active: (flags & (1 << 1)) != 0,
                 stealth_dark: (flags & (1 << 2)) != 0,
                 quiescing: (flags & (1 << 3)) != 0,
+                power_hold_active: (flags & (1 << 4)) != 0,
+                battery_fresh: (flags & (1 << 5)) != 0,
+                power_phase,
                 battery_mv,
             })
         }
@@ -2163,7 +2376,7 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
                 level: payload[2],
                 max_level: payload[3],
                 music_muted: payload[4] != 0,
-                show_overlay: payload[5] != 0,
+                user_initiated: payload[5] != 0,
                 event_origin: VolumeEventOrigin::try_from(payload[6])
                     .map_err(|_| ProtocolError::InvalidField("volume_ui.event_origin"))?,
             }))
@@ -2302,9 +2515,6 @@ fn encode_command(id: u32, want_ack: bool, cmd: &HalCommand) -> Result<Vec<u8>, 
             &[*step as u8, 0, 0, 0],
         ),
         HalCommand::DrmYielded => finish_frame(HalOpcode::CmdDrmYielded, flags, 0, id, &[]),
-        HalCommand::ReversePresented => {
-            finish_frame(HalOpcode::CmdReversePresented, flags, 0, id, &[])
-        }
         HalCommand::TuneRadio { band, freq_khz } => {
             let mut p = [0u8; 8];
             p[0..4].copy_from_slice(&freq_khz.to_le_bytes());
@@ -2753,7 +2963,6 @@ fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolE
             })
         }
         HalOpcode::CmdDrmYielded => Ok(HalCommand::DrmYielded),
-        HalOpcode::CmdReversePresented => Ok(HalCommand::ReversePresented),
         HalOpcode::CmdTuneRadio => {
             if payload.len() < 8 {
                 return Err(ProtocolError::Truncated);
@@ -3525,6 +3734,9 @@ mod tests {
                 prewake_active: false,
                 stealth_dark: false,
                 quiescing: false,
+                power_hold_active: true,
+                battery_fresh: true,
+                power_phase: PowerPhase::Running,
             }),
             HalFrame::Event(HalEvent::Power {
                 acc_on: false,
@@ -3533,6 +3745,9 @@ mod tests {
                 prewake_active: true,
                 stealth_dark: true,
                 quiescing: true,
+                power_hold_active: false,
+                battery_fresh: false,
+                power_phase: PowerPhase::Quiescing,
             }),
             HalFrame::Event(HalEvent::DoorUnlockWake),
             HalFrame::Event(HalEvent::ShutdownRequested {
@@ -3599,7 +3814,7 @@ mod tests {
                 level: 22,
                 max_level: 63,
                 music_muted: true,
-                show_overlay: true,
+                user_initiated: true,
                 event_origin: VolumeEventOrigin::UserMute,
             })),
             HalFrame::Event(HalEvent::YieldDrmMaster {
@@ -3721,11 +3936,6 @@ mod tests {
                 id: 113,
                 want_ack: true,
                 cmd: HalCommand::DrmYielded,
-            },
-            HalFrame::Command {
-                id: 114,
-                want_ack: false,
-                cmd: HalCommand::ReversePresented,
             },
             HalFrame::Command {
                 id: 13,
@@ -4163,5 +4373,53 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn canonical_eq_bounds_radio_grids_and_brightness_step_helpers() {
+        assert_eq!(AudioEqParam::Bass.bounds(), (-6, 6));
+        assert_eq!(AudioEqParam::Treble.bounds(), (-6, 6));
+        assert_eq!(AudioEqParam::Fade.bounds(), (-8, 8));
+        assert_eq!(AudioEqParam::Balance.bounds(), (-8, 8));
+        assert_eq!(AudioEqParam::SpeedVolume.bounds(), (0, 7));
+        assert_eq!(AudioEqParam::Centerpoint.bounds(), (0, 1));
+        assert_eq!(AudioEqParam::Audiopilot.bounds(), (0, 1));
+
+        assert!(AudioEqParam::Fade.is_valid(-8));
+        assert!(AudioEqParam::Fade.is_valid(8));
+        assert!(!AudioEqParam::Fade.is_valid(9));
+        assert_eq!(AudioEqParam::SpeedVolume.clamp(12), 7);
+        assert_eq!(AudioEqParam::verified_mask(true), 0x7F);
+        assert_eq!(AudioEqParam::verified_mask(false), 0x1F);
+
+        let bose_descs = AudioEqParam::canonical_descriptors(true, true);
+        assert_eq!(bose_descs.len(), 7);
+        assert!(bose_descs
+            .iter()
+            .all(|d| d.support == CapabilitySupport::Verified && d.live_tx));
+        let std_descs = AudioEqParam::canonical_descriptors(false, true);
+        assert_eq!(std_descs[5].support, CapabilitySupport::Unsupported);
+        assert!(!std_descs[5].live_tx);
+        assert_eq!(std_descs[6].support, CapabilitySupport::Unsupported);
+
+        assert!(RadioBand::Fm.is_valid_frequency(VehicleRegion::NorthAmerica, 89_900));
+        assert!(!RadioBand::Fm.is_valid_frequency(VehicleRegion::NorthAmerica, 89_800));
+        assert!(RadioBand::Fm.is_valid_frequency(VehicleRegion::Europe, 89_800));
+        assert!(RadioBand::Fm.is_valid_frequency(VehicleRegion::Japan, 76_000));
+        assert_eq!(
+            RadioBand::Fm.step_frequency(VehicleRegion::NorthAmerica, 107_900, true),
+            87_700
+        );
+        assert_eq!(
+            RadioBand::Am.step_frequency(VehicleRegion::NorthAmerica, 530, false),
+            1_710
+        );
+
+        assert_eq!(crate::brightness_step_to_percent(-5), 0);
+        assert_eq!(crate::brightness_step_to_percent(0), 50);
+        assert_eq!(crate::brightness_step_to_percent(5), 100);
+        assert_eq!(PowerPhase::try_from(0), Ok(PowerPhase::Running));
+        assert_eq!(PowerPhase::try_from(5), Ok(PowerPhase::PoweringDown));
+        assert!(PowerPhase::try_from(6).is_err());
     }
 }

@@ -1071,7 +1071,7 @@ mod tests {
 
     #[test]
     fn replay_cold_boot_handshake_acc_only_0x00e2_and_bose_0x019b_boot_burst_deglitching() {
-        use mzd_protocol::{HalEvent, InterlockBlock, VolumeEventOrigin, INPUT_FLAG_L1_CONSUMED};
+        use mzd_protocol::{HalEvent, InterlockBlock, VolumeEventOrigin};
         use mzdd_core::engine::{DrmFailoverMode, EngineConfig, MzdCoreEngine};
         use mzdd_core::reverse::DualSourceReverse;
         use std::sync::Arc;
@@ -1161,14 +1161,14 @@ mod tests {
                 })
                 .expect("VolumeUiEvent emitted");
             assert!(
-                !ui.show_overlay,
-                "Bose 0x019b boot burst MUST NOT pop up volume HUD"
+                !ui.user_initiated,
+                "Bose 0x019b boot burst MUST NOT flag user_initiated"
             );
             assert_eq!(ui.event_origin, VolumeEventOrigin::HardwareSync);
         }
         assert_eq!(eng.audio.media_volume(), 26);
 
-        // Stream switch echo to Nav (t=2000ms) stays silent (`show_overlay == false`)
+        // Stream switch echo to Nav (t=2000ms) stays silent (`user_initiated == false`)
         let nav_echo = VipMessage::new(MSG_AMP_STATUS_2, &[0x80, 0x11, 1, 28]);
         let out_nav = eng.on_bus_events(&link.handle_rx(nav_echo, 2_000), 2_000);
         let nav_ui = out_nav
@@ -1179,16 +1179,16 @@ mod tests {
                 _ => None,
             })
             .expect("nav echo VolumeUi");
-        assert!(!nav_ui.show_overlay);
+        assert!(!nav_ui.user_initiated);
         assert_eq!(nav_ui.display_stream, AudioStream::Nav);
 
-        // Real volume knob turn 55 ms later (t=2055ms) opens HUD immediately & sets L1_CONSUMED!
+        // Real volume knob turn 55 ms later (t=2055ms) updates state + emits EvtVolumeUi(user_initiated=true)
+        // and NEVER forwards a raw input event on input.sock!
         let knob_cw = VipMessage::new(MSG_VOLUME_ROTARY_CW, &[2]);
         let out_knob = eng.on_bus_events(&link.handle_rx(knob_cw, 2_055), 2_055);
-        assert_ne!(
-            out_knob.input_events[0].flags & INPUT_FLAG_L1_CONSUMED,
-            0,
-            "Volume knob MUST carry INPUT_FLAG_L1_CONSUMED"
+        assert!(
+            out_knob.input_events.is_empty(),
+            "Volume knob MUST be consumed in L1 and never emitted on input.sock"
         );
         let knob_ui = out_knob
             .hal_events
@@ -1198,16 +1198,20 @@ mod tests {
                 _ => None,
             })
             .expect("knob VolumeUi");
-        assert!(knob_ui.show_overlay);
+        assert!(knob_ui.user_initiated);
         assert_eq!(knob_ui.event_origin, VolumeEventOrigin::UserKnob);
         assert_eq!(knob_ui.display_stream, AudioStream::Nav);
         assert_eq!(knob_ui.latched_stream, AudioStream::Nav);
         assert_eq!(knob_ui.level, 30);
 
-        // Pressing SWC Mute while latched to Nav: music-only mute displays Media while keeping Nav latch!
+        // Pressing SWC Mute while latched to Nav: music-only mute displays Media while keeping Nav latch,
+        // and NEVER forwards a raw button event on input.sock!
         let swc_mute = VipMessage::new(0x0090, &[1]);
         let out_mute = eng.on_bus_events(&link.handle_rx(swc_mute, 2_100), 2_100);
-        assert_ne!(out_mute.input_events[0].flags & INPUT_FLAG_L1_CONSUMED, 0);
+        assert!(
+            out_mute.input_events.is_empty(),
+            "SwcMute MUST be consumed in L1 and never emitted on input.sock"
+        );
         let mute_ui = out_mute
             .hal_events
             .iter()
@@ -1216,7 +1220,7 @@ mod tests {
                 _ => None,
             })
             .expect("mute VolumeUi");
-        assert!(mute_ui.show_overlay);
+        assert!(mute_ui.user_initiated);
         assert_eq!(mute_ui.event_origin, VolumeEventOrigin::UserMute);
         assert_eq!(mute_ui.display_stream, AudioStream::Media);
         assert_eq!(mute_ui.latched_stream, AudioStream::Nav);
@@ -1393,7 +1397,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(!ui1.show_overlay);
+        assert!(!ui1.user_initiated);
         assert_eq!(ui1.event_origin, VolumeEventOrigin::HardwareSync);
         assert_eq!(ui1.level, 9);
         assert!(!ui1.music_muted);
@@ -1413,7 +1417,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(!ui2.show_overlay);
+        assert!(!ui2.user_initiated);
         assert_eq!(ui2.event_origin, VolumeEventOrigin::HardwareSync);
         assert_eq!(ui2.level, 9);
         assert!(ui2.music_muted);
@@ -1469,7 +1473,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(!n1_ui.show_overlay);
+        assert!(!n1_ui.user_initiated);
         assert_eq!(n1_ui.latched_stream, AudioStream::Nav);
 
         let n2 = eng.on_bus_events(
@@ -1487,7 +1491,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(n2_ui.show_overlay);
+        assert!(n2_ui.user_initiated);
         assert_eq!(n2_ui.display_stream, AudioStream::Nav);
         assert_eq!(n2_ui.latched_stream, AudioStream::Nav);
         assert_eq!(n2_ui.level, 25);
@@ -1507,7 +1511,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(!pe_ui.show_overlay);
+        assert!(!pe_ui.user_initiated);
         assert_eq!(
             pe_ui.display_stream,
             AudioStream::Nav,
@@ -1535,7 +1539,7 @@ mod tests {
         assert_eq!(mu_ui.latched_stream, AudioStream::Nav);
         assert_eq!(mu_ui.display_stream, AudioStream::Media);
 
-        // 7. FMVSS 111 GPIO43 Reverse -> CmdReversePresented -> SIGKILL failover -> CmdClaimDrmMaster 1500ms grace -> Respawn -> Clear
+        // 7. FMVSS 111 GPIO43 Reverse -> trusted CAP_REVERSE_RENDER=1 -> Guest crash failover -> CmdClaimDrmMaster -> Respawn -> Clear
         let rev_in = eng.on_gpio43_edge(true, 15_000);
         assert!(eng.snapshot(15_000).is_reverse());
         assert!(rev_in.hal_events.iter().any(|e| matches!(
@@ -1545,8 +1549,6 @@ mod tests {
                 source: mzd_protocol::ReverseSource::Gpio
             }
         )));
-        let (_, _) =
-            eng.handle_command_from_peer(HalCommand::ReversePresented, Some(1001), 1, 15_010);
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
 
         let crash_out = eng.on_peer_disconnected(1, true, false, 0, 16_000);
@@ -1557,7 +1559,6 @@ mod tests {
         let (_, claim_out) =
             eng.handle_command_from_peer(HalCommand::ClaimDrmMaster, Some(1002), 2, 17_500);
         assert_eq!(claim_out.drm_failover_mode, Some(DrmFailoverMode::Off));
-        // 260ms after ClaimDrmMaster (< 1500ms GC2000 cold-EGL grace): respawned Guest must NOT be evicted!
         let _ = eng.tick(17_755);
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
         let (_, respawn_out) = eng.handle_command_from_peer(

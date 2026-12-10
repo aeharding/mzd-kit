@@ -1,32 +1,41 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Built-in in-process `PROTOCOL_V1` virtual CMU server for `mzd-vm`.
+//! Pure API-level `/run/mzd/*` mock server for `mzd-vm` (`PROTOCOL_V1`).
 //!
-//! Uses canonical `mzd-protocol` codecs and transports (`StateShmWriter`, `HalServer`,
-//! `InputServer`, `HalHello`, `HalEvent`, `HalCommand`, `SimInject`) so every `mzd-protocol`
-//! Guest, `mzdctl`, `hello-cmu`, and `mzd-check` connects 1:1 identically to `mzdd` / `mzdd-sim`.
+//! Implements the normalized `/run/mzd/{state.shm,input.sock,hal.sock,healthy}` contract directly
+//! using `mzd-protocol` single-source-of-truth constants and helpers — with ZERO Mazda hardware
+//! normalization quirks (no VIP SPI framing, no 180 ms VIP reverse debounce, no 500 ms TAU boot
+//! burst filter, no 6 s crank-sag ACC debounce, no LVDS PWM curves).
+//!
+//! Verified in CI against real trace-driven `mzdd-core` by the `mzd-conformance` test suite.
 
 use mzd_protocol::{
-    AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, CameraSignalState, CapabilitySupport,
-    DrmYieldReason, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GuestStorageBacking,
-    GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame,
-    HalHello, HalServer, INPUT_FLAG_SIM, INPUT_SOCK_FILE, IgnitionState, InputServer,
-    MAX_PLAUSIBLE_BATTERY_MV, MzdFlags, NightModePolicy, ProtocolError, RadioBand, ReverseSource,
-    STATE_SHM_FILE, ShutdownReason, SimInject, StateShmWriter, StateSnapshot, VehicleGear,
-    VideoStandard, endpoint_path,
+    AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AckStatus, AudioEqParam, AudioStream,
+    BATTERY_FRESH_TTL_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, BluetoothDevice,
+    CameraSignalState, CapabilitySupport, DRM_YIELD_TIMEOUT_MS, DrmYieldReason,
+    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GuestStorageBacking, GuestStorageInfo,
+    HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalHello,
+    HalServer, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
+    INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, IgnitionState, InputKind, InputPhase, InputServer,
+    InterlockBlock, MAX_PLAUSIBLE_BATTERY_MV, MzdFlags, MzdInputEvent, NightModePolicy,
+    PROMPT_MIN_VOLUME, PowerPhase, ProtocolError, RadioBand, ReverseSource, STATE_SHM_FILE,
+    STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter, StateSnapshot, VehicleGear,
+    VehicleRegion, VideoStandard, VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent,
+    endpoint_path,
 };
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 const MAX_HAL_CLIENTS: usize = 16;
+const MIN_SAFE_BATTERY_MV: u16 = 11_800;
 
-/// Handle to a running virtual CMU `PROTOCOL_V1` simulator thread.
+/// Handle to a running virtual CMU `PROTOCOL_V1` API-level mock thread.
 /// Automatically signals clean stop and joins on `Drop`.
 pub struct SimServerHandle {
     run_dir: PathBuf,
@@ -35,8 +44,14 @@ pub struct SimServerHandle {
 }
 
 impl SimServerHandle {
-    /// Start the virtual CMU server bound to `run_dir` (`state.shm`, `hal.sock`, `input.sock`).
+    /// Start the virtual CMU mock bound to `run_dir` (`state.shm`, `hal.sock`, `input.sock`).
     pub fn start(run_dir: &Path) -> io::Result<Self> {
+        Self::start_with_clock(run_dir, Arc::new(AtomicU64::new(0)))
+    }
+
+    /// Start the virtual CMU mock with an injectable monotonic clock offset (for deterministic
+    /// conformance testing of watchdog and sticky-latch deadlines without wall-clock sleeps).
+    pub fn start_with_clock(run_dir: &Path, clock_offset_ms: Arc<AtomicU64>) -> io::Result<Self> {
         fs::create_dir_all(run_dir)?;
         let _ = fs::set_permissions(run_dir, fs::Permissions::from_mode(0o750));
 
@@ -44,37 +59,25 @@ impl SimServerHandle {
         let hal_path = endpoint_path(run_dir, HAL_SOCK_FILE);
         let input_path = endpoint_path(run_dir, INPUT_SOCK_FILE);
 
-        let initial = StateSnapshot {
-            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::BOSE_AMP,
-            battery_mv: 12_600,
-            backlight_pct: 70,
-            volume: 20,
-            max_volume: 63,
-            active_stream: AudioStream::Media as u8,
-            gear: VehicleGear::Park as u8,
-            ignition: IgnitionState::Run as u8,
-            camera_sig_state: CameraSignalState::Unknown as u8,
-            boot_phase: 1,
-            ..StateSnapshot::default()
-        };
+        let st = ApiMockState::new(run_dir.to_path_buf());
+        let initial = st.snapshot(0);
         let shm_writer = StateShmWriter::create(&shm_path, &initial)?;
         let hal_server = HalServer::bind(&hal_path)?;
         let input_server = InputServer::bind(&input_path)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let run_dir_bg = run_dir.to_path_buf();
 
         let join = thread::Builder::new()
             .name("mzd-vm-sim".to_string())
             .spawn(move || {
                 run_sim_loop(
-                    run_dir_bg,
+                    st,
                     shm_writer,
-                    initial,
                     hal_server,
                     input_server,
                     stop_bg,
+                    clock_offset_ms,
                 );
             })?;
 
@@ -103,130 +106,448 @@ impl Drop for SimServerHandle {
     }
 }
 
-struct SimState {
+struct ClientSlot {
+    id: u64,
+    conn: HalConn,
+    peer_pid: Option<libc::pid_t>,
+}
+
+struct StepEvents {
+    broadcast: Vec<HalEvent>,
+    unicast: Vec<HalEvent>,
+    input: Vec<MzdInputEvent>,
+    healthy_state: Option<bool>,
+}
+
+impl StepEvents {
+    fn new() -> Self {
+        Self {
+            broadcast: Vec::new(),
+            unicast: Vec::new(),
+            input: Vec::new(),
+            healthy_state: None,
+        }
+    }
+}
+
+/// Pure API-level state implementing the normalized `/run/mzd/*` contract.
+struct ApiMockState {
     run_dir: PathBuf,
-    snap: StateSnapshot,
-    dimmer_level: u8,
-    video_standard: VideoStandard,
+    region: VehicleRegion,
+
+    // Power & battery
+    acc_on: bool,
+    ignition: IgnitionState,
+    battery_mv: Option<u16>,
+    battery_ts_ms: Option<u64>,
+    prewake_active: bool,
+    stealth_dark: bool,
+    quiescing: bool,
+    power_hold_active: bool,
+    power_phase: PowerPhase,
+
+    // Reverse & camera
+    reverse_gpio: bool,
+    reverse_vip: bool,
+    reverse_sim: bool,
+    reverse_source: ReverseSource,
+    gear: VehicleGear,
+    prev_non_reverse_gear: VehicleGear,
+    speed_kph_x10: u16,
+    steering_deg_x10: i16,
+    parking_brake: bool,
+    cam_signal: CameraSignalState,
+    cam_standard: VideoStandard,
     cam_power_good: bool,
-    eq: BTreeMap<AudioEqParam, i8>,
+
+    // Display
+    day_pct: u8,
+    night_pct: u8,
+    night_policy: NightModePolicy,
+    can_night_mode: bool,
+    dimmer_level: u8,
+    screen_off: bool,
+    scrim_alpha: u8,
+    auto_off_timeout_s: u16,
+    wake_for_nav: bool,
+    last_wake: Option<String>,
+
+    // Audio
+    bose_amp: bool,
     media_vol: u8,
     nav_vol: u8,
     call_vol: u8,
-    reverse_source: ReverseSource,
-    guest_caps: u32,
+    music_muted: bool,
+    nav_active: bool,
+    voice_active: bool,
+    call_active: bool,
+    chime_active: bool,
+    volume_hud_hold: bool,
+    sticky_stream: Option<(AudioStream, u64)>,
+    eq: BTreeMap<AudioEqParam, i8>,
+
+    // Tuner
     tuner_band: RadioBand,
     tuner_freq_khz: u32,
     tuner_station: Option<String>,
+    tuner_radio_text: Option<String>,
+    tuner_signal: u8,
+    tuner_stereo: bool,
+
+    // Bluetooth & coex
+    bt_adapter_name: String,
+    bt_discoverable: bool,
+    bt_pairable: bool,
+    bt_remaining_s: u16,
+    bt_pairing_deadline_ms: Option<u64>,
+    bt_devices: Vec<BluetoothDevice>,
+    requested_wifi_priority: bool,
+    effective_wifi_priority: bool,
+
+    // Guest lifecycle & Reverse/DRM handover state machine
+    boot_phase: u8,
+    primary_guest_id: Option<u64>,
+    primary_guest_pid: Option<libc::pid_t>,
+    guest_ready: bool,
+    guest_caps: u32,
+    guest_drm_yielded: bool,
+    guest_last_heartbeat_ms: Option<u64>,
+    drm_yield_deadline_ms: Option<u64>,
+    drm_failover: bool,
+
+    // Flight log & input sequence
+    flight_entries: Vec<String>,
+    input_seq: u32,
 }
 
-impl SimState {
-    fn new(run_dir: PathBuf, snap: StateSnapshot) -> Self {
+impl ApiMockState {
+    fn new(run_dir: PathBuf) -> Self {
         let mut eq = BTreeMap::new();
-        for p in [
-            AudioEqParam::Bass,
-            AudioEqParam::Treble,
-            AudioEqParam::Fade,
-            AudioEqParam::Balance,
-            AudioEqParam::SpeedVolume,
-            AudioEqParam::Centerpoint,
-            AudioEqParam::Audiopilot,
-        ] {
-            eq.insert(p, 0);
+        for p in AudioEqParam::ALL {
+            eq.insert(p, p.default_value());
         }
         Self {
             run_dir,
-            media_vol: snap.volume,
-            nav_vol: snap.volume,
-            call_vol: snap.volume,
-            snap,
-            dimmer_level: 7,
-            video_standard: VideoStandard::Ntsc,
-            cam_power_good: false,
-            eq,
+            region: VehicleRegion::NorthAmerica,
+            acc_on: true,
+            ignition: IgnitionState::Run,
+            battery_mv: Some(12_600),
+            battery_ts_ms: Some(0),
+            prewake_active: false,
+            stealth_dark: false,
+            quiescing: false,
+            power_hold_active: true,
+            power_phase: PowerPhase::Running,
+            reverse_gpio: false,
+            reverse_vip: false,
+            reverse_sim: false,
             reverse_source: ReverseSource::Sim,
-            guest_caps: 0,
+            gear: VehicleGear::Park,
+            prev_non_reverse_gear: VehicleGear::Park,
+            speed_kph_x10: 0,
+            steering_deg_x10: 0,
+            parking_brake: true,
+            cam_signal: CameraSignalState::Unknown,
+            cam_standard: VideoStandard::Ntsc,
+            cam_power_good: true,
+            day_pct: 50,
+            night_pct: 50,
+            night_policy: NightModePolicy::Auto,
+            can_night_mode: false,
+            dimmer_level: 7,
+            screen_off: false,
+            scrim_alpha: 0,
+            auto_off_timeout_s: 0,
+            wake_for_nav: true,
+            last_wake: None,
+            bose_amp: true,
+            media_vol: 24,
+            nav_vol: 28,
+            call_vol: 30,
+            music_muted: false,
+            nav_active: false,
+            voice_active: false,
+            call_active: false,
+            chime_active: false,
+            volume_hud_hold: false,
+            sticky_stream: None,
+            eq,
             tuner_band: RadioBand::Fm,
             tuner_freq_khz: 89_900,
             tuner_station: Some("MZD-FM".to_string()),
+            tuner_radio_text: None,
+            tuner_signal: 85,
+            tuner_stereo: true,
+            bt_adapter_name: "Mazda mzd-vm".to_string(),
+            bt_discoverable: false,
+            bt_pairable: false,
+            bt_remaining_s: 0,
+            bt_pairing_deadline_ms: None,
+            bt_devices: Vec::new(),
+            requested_wifi_priority: false,
+            effective_wifi_priority: false,
+            boot_phase: 1,
+            primary_guest_id: None,
+            primary_guest_pid: None,
+            guest_ready: false,
+            guest_caps: 0,
+            guest_drm_yielded: false,
+            guest_last_heartbeat_ms: None,
+            drm_yield_deadline_ms: None,
+            drm_failover: false,
+            flight_entries: vec!["[       0ms] [boot] mzd-vm API mock ready".to_string()],
+            input_seq: 0,
+        }
+    }
+
+    fn log(&mut self, now_ms: u64, cat: &str, msg: &str) {
+        if self.flight_entries.len() >= 256 {
+            self.flight_entries.remove(0);
+        }
+        self.flight_entries
+            .push(format!("[{now_ms:>8}ms] [{cat}] {msg}"));
+    }
+
+    fn is_reverse(&self) -> bool {
+        self.reverse_gpio || self.reverse_vip || self.reverse_sim
+    }
+
+    fn effective_night_mode(&self) -> bool {
+        match self.night_policy {
+            NightModePolicy::Auto => self.can_night_mode,
+            NightModePolicy::Day => false,
+            NightModePolicy::Night => true,
+        }
+    }
+
+    fn effective_screen_off(&self) -> bool {
+        (self.screen_off || self.stealth_dark) && !self.is_reverse()
+    }
+
+    fn effective_backlight_pct(&self) -> u8 {
+        if self.effective_screen_off() {
+            return 0;
+        }
+        let base = if self.effective_night_mode() {
+            self.night_pct
+        } else {
+            self.day_pct
+        };
+        if self.is_reverse() {
+            base.max(25)
+        } else {
+            base
+        }
+    }
+
+    fn max_volume(&self) -> u8 {
+        if self.bose_amp {
+            AMP_MAX_VOLUME_BOSE
+        } else {
+            AMP_MAX_VOLUME_STANDARD
+        }
+    }
+
+    fn active_stream(&self) -> AudioStream {
+        if self.call_active {
+            AudioStream::Call
+        } else if self.voice_active {
+            AudioStream::Voice
+        } else if self.nav_active {
+            AudioStream::Nav
+        } else if self.chime_active {
+            AudioStream::Chime
+        } else {
+            AudioStream::Media
+        }
+    }
+
+    fn latched_stream(&self, now_ms: u64) -> AudioStream {
+        let active = self.active_stream();
+        if active != AudioStream::Media {
+            return active;
+        }
+        if let Some((s, until)) = self.sticky_stream
+            && (now_ms < until || self.volume_hud_hold)
+        {
+            return s;
+        }
+        AudioStream::Media
+    }
+
+    fn stream_volume(&self, stream: AudioStream) -> u8 {
+        match stream {
+            AudioStream::Media => self.media_vol,
+            AudioStream::Nav | AudioStream::Chime => self.nav_vol,
+            AudioStream::Voice | AudioStream::Call => self.call_vol,
+        }
+    }
+
+    fn set_stream_volume_clamped(&mut self, stream: AudioStream, level: u8) -> u8 {
+        let max = self.max_volume();
+        let min = if stream == AudioStream::Media {
+            0
+        } else {
+            PROMPT_MIN_VOLUME
+        };
+        let clamped = level.clamp(min, max);
+        match stream {
+            AudioStream::Media => self.media_vol = clamped,
+            AudioStream::Nav | AudioStream::Chime => self.nav_vol = clamped,
+            AudioStream::Voice | AudioStream::Call => self.call_vol = clamped,
+        }
+        clamped
+    }
+
+    fn is_muted_for_state(&self) -> bool {
+        self.stealth_dark || (self.music_muted && self.active_stream() == AudioStream::Media)
+    }
+
+    fn is_ducked(&self) -> bool {
+        self.active_stream() != AudioStream::Media
+    }
+
+    fn is_battery_fresh(&self, now_ms: u64) -> bool {
+        match (self.battery_mv, self.battery_ts_ms) {
+            (Some(_), Some(ts)) => now_ms.saturating_sub(ts) <= u64::from(BATTERY_FRESH_TTL_MS),
+            _ => false,
+        }
+    }
+
+    fn volume_ui_event(
+        &self,
+        display_stream: AudioStream,
+        now_ms: u64,
+        user_initiated: bool,
+        event_origin: VolumeEventOrigin,
+    ) -> VolumeUiEvent {
+        VolumeUiEvent {
+            display_stream,
+            latched_stream: self.latched_stream(now_ms),
+            level: self.stream_volume(display_stream),
+            max_level: self.max_volume(),
+            music_muted: self.music_muted,
+            user_initiated,
+            event_origin,
+        }
+    }
+
+    fn interlock_block(&self, require_battery: bool) -> InterlockBlock {
+        if self.is_reverse() {
+            InterlockBlock::Reverse
+        } else if !self.acc_on {
+            InterlockBlock::AccOff
+        } else if self.speed_kph_x10 > 0 {
+            InterlockBlock::NotParked
+        } else if require_battery && self.battery_mv.is_none_or(|mv| mv < MIN_SAFE_BATTERY_MV) {
+            InterlockBlock::LowBattery
+        } else {
+            InterlockBlock::None
+        }
+    }
+
+    fn snapshot(&self, now_ms: u64) -> StateSnapshot {
+        let mut flags = MzdFlags::HAL_READY;
+        if self.reverse_gpio {
+            flags |= MzdFlags::REVERSE_GPIO;
+        }
+        if self.reverse_vip {
+            flags |= MzdFlags::REVERSE_VIP;
+        }
+        if self.is_reverse() {
+            flags |= MzdFlags::REVERSE_ACTIVE;
+        }
+        if self.acc_on {
+            flags |= MzdFlags::ACC_ON;
+        }
+        if self.stealth_dark {
+            flags |= MzdFlags::STEALTH_DARK;
+        }
+        if self.effective_night_mode() {
+            flags |= MzdFlags::NIGHT_MODE;
+        }
+        if self.effective_screen_off() {
+            flags |= MzdFlags::SCREEN_OFF;
+        }
+        if self.is_muted_for_state() {
+            flags |= MzdFlags::MUTED;
+        }
+        if self.bose_amp {
+            flags |= MzdFlags::BOSE_AMP;
+        }
+        if self.drm_failover {
+            flags |= MzdFlags::DRM_FAILOVER;
+        }
+        if self.prewake_active {
+            flags |= MzdFlags::PREWAKE_ACTIVE;
+        }
+        if self.quiescing {
+            flags |= MzdFlags::QUIESCING;
+        }
+        if self.parking_brake {
+            flags |= MzdFlags::PARKING_BRAKE;
+        }
+        if self.is_ducked() {
+            flags |= MzdFlags::DUCKED;
+        }
+        if self.cam_signal == CameraSignalState::Locked {
+            flags |= MzdFlags::CAMERA_LOCKED;
+        }
+        if self.guest_ready {
+            flags |= MzdFlags::GUEST_READY;
+        }
+        if self.bt_discoverable || self.bt_pairable {
+            flags |= MzdFlags::BT_PAIRING_ACTIVE;
+        }
+        if self.power_hold_active {
+            flags |= MzdFlags::POWER_HOLD_ACTIVE;
+        }
+        if self.is_battery_fresh(now_ms) {
+            flags |= MzdFlags::BATTERY_FRESH;
+        }
+
+        let latched = self.latched_stream(now_ms);
+        StateSnapshot {
+            flags,
+            mono_ms: now_ms,
+            battery_mv: self.battery_mv.unwrap_or(0),
+            speed_kph_x10: self.speed_kph_x10,
+            steering_deg_x10: self.steering_deg_x10,
+            backlight_pct: self.effective_backlight_pct(),
+            scrim_alpha: if self.effective_screen_off() {
+                255
+            } else {
+                self.scrim_alpha
+            },
+            volume: self.stream_volume(latched),
+            max_volume: self.max_volume(),
+            active_stream: self.active_stream() as u8,
+            gear: self.gear as u8,
+            ignition: self.ignition as u8,
+            camera_sig_state: self.cam_signal as u8,
+            boot_phase: self.boot_phase,
+            power_phase: self.power_phase as u8,
+            ..StateSnapshot::default()
         }
     }
 
     fn build_hello(&self) -> HalHello {
-        let bose = self.snap.has_flag(MzdFlags::BOSE_AMP);
         HalHello {
-            board_id: "mzd-vm-gen1-sim".to_string(),
+            board_id: "mzd-vm-api-mock".to_string(),
             display: [800, 480],
             has_backup_camera: true,
             has_carplay: true,
             has_tuner: true,
             has_hud: false,
-            hud_support: CapabilitySupport::OptInExperimental,
+            hud_support: CapabilitySupport::Unsupported,
             hud_live_tx_enabled: false,
-            bose_amp: bose,
-            max_volume: self.snap.max_volume,
-            region: mzd_protocol::VehicleRegion::NorthAmerica,
+            bose_amp: self.bose_amp,
+            max_volume: self.max_volume(),
+            region: self.region,
             boot1_bytes: 0,
-            verified_eq_mask: 0x1F,
+            verified_eq_mask: AudioEqParam::verified_mask(self.bose_amp),
             verified_bcm_mask: 0,
-            audio_eq: vec![
-                AudioEqDescriptor {
-                    param: AudioEqParam::Bass,
-                    support: CapabilitySupport::Verified,
-                    min: -6,
-                    max: 6,
-                    default: 0,
-                    live_tx: true,
-                },
-                AudioEqDescriptor {
-                    param: AudioEqParam::Treble,
-                    support: CapabilitySupport::Verified,
-                    min: -6,
-                    max: 6,
-                    default: 0,
-                    live_tx: true,
-                },
-                AudioEqDescriptor {
-                    param: AudioEqParam::Fade,
-                    support: CapabilitySupport::Verified,
-                    min: -6,
-                    max: 6,
-                    default: 0,
-                    live_tx: true,
-                },
-                AudioEqDescriptor {
-                    param: AudioEqParam::Balance,
-                    support: CapabilitySupport::Verified,
-                    min: -6,
-                    max: 6,
-                    default: 0,
-                    live_tx: true,
-                },
-                AudioEqDescriptor {
-                    param: AudioEqParam::SpeedVolume,
-                    support: CapabilitySupport::Verified,
-                    min: 0,
-                    max: 5,
-                    default: 0,
-                    live_tx: true,
-                },
-                AudioEqDescriptor {
-                    param: AudioEqParam::Centerpoint,
-                    support: CapabilitySupport::OptInExperimental,
-                    min: 0,
-                    max: 1,
-                    default: 0,
-                    live_tx: bose,
-                },
-                AudioEqDescriptor {
-                    param: AudioEqParam::Audiopilot,
-                    support: CapabilitySupport::OptInExperimental,
-                    min: 0,
-                    max: 1,
-                    default: 0,
-                    live_tx: bose,
-                },
-            ],
+            audio_eq: AudioEqParam::canonical_descriptors(self.bose_amp, true),
             vehicle_settings: Vec::new(),
             guest_storage: GuestStorageInfo {
                 path: "/var/lib/mzd/guest/demo-guest".to_string(),
@@ -236,51 +557,92 @@ impl SimState {
         }
     }
 
-    fn audio_event(&self) -> HalEvent {
-        let stream = AudioStream::try_from(self.snap.active_stream).unwrap_or(AudioStream::Media);
-        HalEvent::Audio {
-            active_stream: stream,
-            latched_stream: stream,
-            volume: self.snap.volume,
-            media_volume: self.media_vol,
-            nav_volume: self.nav_vol,
-            call_volume: self.call_vol,
-            max_volume: self.snap.max_volume,
-            muted: self.snap.has_flag(MzdFlags::MUTED),
-            ducked: self.snap.has_flag(MzdFlags::DUCKED),
-            mic_enabled: false,
-            bose_amp: self.snap.has_flag(MzdFlags::BOSE_AMP),
-            eq: self.eq.clone(),
+    fn initial_events(&self, now_ms: u64) -> Vec<HalEvent> {
+        vec![
+            self.power_event(now_ms),
+            self.display_event(),
+            self.audio_event(now_ms),
+            self.reverse_event(),
+            self.camera_event(),
+            self.vehicle_event(),
+            self.tuner_event(),
+            self.bluetooth_event(),
+            self.lifecycle_event(),
+        ]
+    }
+
+    fn power_event(&self, now_ms: u64) -> HalEvent {
+        HalEvent::Power {
+            acc_on: self.acc_on,
+            ignition: self.ignition,
+            battery_mv: self.battery_mv,
+            prewake_active: self.prewake_active,
+            stealth_dark: self.stealth_dark,
+            quiescing: self.quiescing,
+            power_hold_active: self.power_hold_active,
+            battery_fresh: self.is_battery_fresh(now_ms),
+            power_phase: self.power_phase,
         }
     }
 
     fn display_event(&self) -> HalEvent {
         HalEvent::Display {
-            backlight_pct: self.snap.backlight_pct,
-            scrim_alpha: self.snap.scrim_alpha,
-            night_mode: self.snap.has_flag(MzdFlags::NIGHT_MODE),
-            screen_off: self.snap.has_flag(MzdFlags::SCREEN_OFF),
-            drm_failover: self.snap.has_flag(MzdFlags::DRM_FAILOVER),
-            reverse_override: self.snap.has_flag(MzdFlags::REVERSE_ACTIVE),
-            last_wake: None,
+            backlight_pct: self.effective_backlight_pct(),
+            scrim_alpha: if self.effective_screen_off() {
+                255
+            } else {
+                self.scrim_alpha
+            },
+            night_mode: self.effective_night_mode(),
+            screen_off: self.effective_screen_off(),
+            drm_failover: self.drm_failover,
+            reverse_override: self.is_reverse(),
+            last_wake: self.last_wake.clone(),
         }
     }
 
-    fn power_event(&self) -> HalEvent {
-        HalEvent::Power {
-            acc_on: self.snap.has_flag(MzdFlags::ACC_ON),
-            ignition: IgnitionState::try_from(self.snap.ignition).unwrap_or(IgnitionState::Run),
-            battery_mv: self.snap.battery_mv_opt(),
-            prewake_active: self.snap.has_flag(MzdFlags::PREWAKE_ACTIVE),
-            stealth_dark: self.snap.has_flag(MzdFlags::STEALTH_DARK),
-            quiescing: self.snap.has_flag(MzdFlags::QUIESCING),
+    fn audio_event(&self, now_ms: u64) -> HalEvent {
+        let active = self.active_stream();
+        let latched = self.latched_stream(now_ms);
+        HalEvent::Audio {
+            active_stream: active,
+            latched_stream: latched,
+            volume: self.stream_volume(latched),
+            media_volume: self.media_vol,
+            nav_volume: self.nav_vol,
+            call_volume: self.call_vol,
+            max_volume: self.max_volume(),
+            muted: self.music_muted,
+            ducked: self.is_ducked(),
+            mic_enabled: self.call_active || self.voice_active,
+            bose_amp: self.bose_amp,
+            eq: self.eq.clone(),
         }
     }
 
     fn reverse_event(&self) -> HalEvent {
         HalEvent::Reverse {
-            engaged: self.snap.has_flag(MzdFlags::REVERSE_ACTIVE),
+            engaged: self.is_reverse(),
             source: self.reverse_source,
+        }
+    }
+
+    fn camera_event(&self) -> HalEvent {
+        HalEvent::Camera {
+            signal: self.cam_signal,
+            standard: self.cam_standard,
+            power_good: self.cam_power_good,
+        }
+    }
+
+    fn vehicle_event(&self) -> HalEvent {
+        HalEvent::Vehicle {
+            speed_kph_x10: self.speed_kph_x10,
+            gear: self.gear,
+            parking_brake: self.parking_brake,
+            steering_deg_x10: self.steering_deg_x10,
+            night_mode: self.effective_night_mode(),
+            dimmer_level: self.dimmer_level,
         }
     }
 
@@ -289,165 +651,1152 @@ impl SimState {
             band: self.tuner_band,
             freq_khz: self.tuner_freq_khz,
             station: self.tuner_station.clone(),
-            radio_text: None,
+            radio_text: self.tuner_radio_text.clone(),
             pty: None,
-            stereo: self.tuner_band == RadioBand::Fm,
-            signal: 85,
+            stereo: self.tuner_stereo,
+            signal: self.tuner_signal,
             hd_subchannel: None,
+        }
+    }
+
+    fn bluetooth_event(&self) -> HalEvent {
+        HalEvent::Bluetooth {
+            adapter_name: self.bt_adapter_name.clone(),
+            discoverable: self.bt_discoverable,
+            remaining_s: self.bt_remaining_s,
+            pairable: self.bt_pairable,
+            devices: self.bt_devices.clone(),
+            fault: None,
+        }
+    }
+
+    fn lifecycle_event(&self) -> HalEvent {
+        let reboot_block = self.interlock_block(false);
+        let flash_block = self.interlock_block(true);
+        let block = if reboot_block != InterlockBlock::None {
+            reboot_block
+        } else {
+            flash_block
+        };
+        HalEvent::Lifecycle {
+            storage: GuestStorageBacking::Memory,
+            can_reboot_stock: reboot_block == InterlockBlock::None,
+            can_uninstall: flash_block == InterlockBlock::None,
+            usb_update_ready: false,
+            first_boot_notice: false,
+            interlock_block: block,
+        }
+    }
+
+    fn is_authorized_primary_guest(&self, cid: u64, peer_pid: Option<libc::pid_t>) -> bool {
+        if let Some(primary_id) = self.primary_guest_id
+            && cid != primary_id
+        {
+            return false;
+        }
+        if let (Some(primary_pid), Some(caller_pid)) = (self.primary_guest_pid, peer_pid)
+            && caller_pid != primary_pid
+        {
+            return false;
+        }
+        true
+    }
+
+    fn evict_primary_guest(&mut self, reason: &str, now_ms: u64, out: &mut StepEvents) {
+        self.log(
+            now_ms,
+            "watchdog",
+            &format!("evict primary guest: {reason}"),
+        );
+        if self.guest_ready {
+            self.guest_ready = false;
+            out.healthy_state = Some(false);
+        }
+        self.primary_guest_id = None;
+        self.primary_guest_pid = None;
+        self.guest_caps = 0;
+        self.guest_drm_yielded = false;
+        self.guest_last_heartbeat_ms = None;
+        self.drm_yield_deadline_ms = None;
+    }
+
+    fn set_drm_failover(&mut self, active: bool, now_ms: u64, out: &mut StepEvents) {
+        if self.drm_failover != active {
+            self.drm_failover = active;
+            self.log(now_ms, "drm", &format!("drm_failover={active}"));
+            out.broadcast.push(self.display_event());
+        }
+    }
+
+    fn evaluate_drm_failover(&mut self, now_ms: u64, out: &mut StepEvents) {
+        if !self.is_reverse() {
+            self.drm_yield_deadline_ms = None;
+            self.guest_drm_yielded = false;
+            self.set_drm_failover(false, now_ms, out);
+            return;
+        }
+
+        if self.primary_guest_id.is_none() {
+            // No active primary Guest (0 Guests, utility/injector clients only, or primary
+            // Guest just crashed/disconnected) -> Layer 1 owns DRM Reverse camera immediately.
+            self.drm_yield_deadline_ms = None;
+            self.set_drm_failover(true, now_ms, out);
+            return;
+        }
+
+        if !self.guest_ready {
+            // Primary Guest has claimed DRM master and is mid-init before CmdGuestReady:
+            // preserve current failover state without preempting its DRM claim!
+            return;
+        }
+
+        if (self.guest_caps & GUEST_CAP_REVERSE_RENDER) != 0 {
+            // Explicit opt-in (`CAP_REVERSE_RENDER = 1`): trust the live Guest with zero
+            // watchdog/SIGKILL policing; disconnect still triggers immediate failover above.
+            self.drm_yield_deadline_ms = None;
+            return;
+        }
+
+        // Safe-by-default (`CAP_REVERSE_RENDER = 0`): cooperative 150 ms DRM yield.
+        if self.drm_failover {
+            return;
+        }
+        if self.guest_drm_yielded {
+            self.drm_yield_deadline_ms = None;
+            self.set_drm_failover(true, now_ms, out);
+            return;
+        }
+        match self.drm_yield_deadline_ms {
+            None => {
+                self.drm_yield_deadline_ms =
+                    Some(now_ms.saturating_add(u64::from(DRM_YIELD_TIMEOUT_MS)));
+                out.broadcast.push(HalEvent::YieldDrmMaster {
+                    reason: DrmYieldReason::Reverse,
+                    deadline_ms: DRM_YIELD_TIMEOUT_MS as u16,
+                });
+            }
+            Some(dl) if now_ms >= dl => {
+                self.evict_primary_guest("drm_yield_timeout_150ms", now_ms, out);
+                self.set_drm_failover(true, now_ms, out);
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn sync_radio_coex(&mut self) {
+        let pairing = self.bt_discoverable || self.bt_pairable;
+        self.effective_wifi_priority = if pairing {
+            false
+        } else {
+            self.requested_wifi_priority
+        };
+    }
+
+    fn on_peer_disconnected(&mut self, cid: u64, now_ms: u64) -> StepEvents {
+        let mut out = StepEvents::new();
+        if self.primary_guest_id == Some(cid) {
+            self.evict_primary_guest("primary_guest_disconnected", now_ms, &mut out);
+            self.evaluate_drm_failover(now_ms, &mut out);
+        }
+        out
+    }
+
+    fn tick(&mut self, now_ms: u64) -> StepEvents {
+        let mut out = StepEvents::new();
+        if let Some(dl) = self.bt_pairing_deadline_ms {
+            if now_ms >= dl {
+                self.bt_pairing_deadline_ms = None;
+                self.bt_discoverable = false;
+                self.bt_pairable = false;
+                self.bt_remaining_s = 0;
+                self.sync_radio_coex();
+                out.broadcast.push(self.bluetooth_event());
+            } else {
+                let rem = (dl.saturating_sub(now_ms) / 1_000) as u16;
+                if rem != self.bt_remaining_s {
+                    self.bt_remaining_s = rem;
+                    out.broadcast.push(self.bluetooth_event());
+                }
+            }
+        }
+        self.evaluate_drm_failover(now_ms, &mut out);
+        out
+    }
+
+    fn process_input(&mut self, mut ev: MzdInputEvent, now_ms: u64, out: &mut StepEvents) {
+        self.input_seq = self.input_seq.wrapping_add(1).max(1);
+        ev.seq = self.input_seq;
+        if ev.ts_ms == 0 {
+            ev.ts_ms = now_ms as u32;
+        }
+        ev.flags |= INPUT_FLAG_SIM;
+        if self.is_reverse() {
+            ev.flags |= INPUT_FLAG_REVERSE_ACTIVE;
+        }
+        if self.stealth_dark && !self.is_reverse() {
+            ev.flags |= INPUT_FLAG_STEALTH_DARK;
+        }
+
+        // Layer 1 consumes hardware volume/mute controls completely below the API;
+        // NEVER forward them raw on `/run/mzd/input.sock`.
+        if ev.is_l1_volume_control() {
+            match InputKind::try_from(ev.kind) {
+                Ok(InputKind::Rotary) => {
+                    let target = self.latched_stream(now_ms);
+                    let cur = i32::from(self.stream_volume(target));
+                    let next = (cur + i32::from(ev.x)).clamp(0, i32::from(self.max_volume())) as u8;
+                    self.set_stream_volume_clamped(target, next);
+                    if target != AudioStream::Media && self.sticky_stream.is_some() {
+                        self.sticky_stream =
+                            Some((target, now_ms.saturating_add(u64::from(STICKY_LATCH_MS))));
+                    }
+                    out.broadcast.push(self.audio_event(now_ms));
+                    out.broadcast.push(HalEvent::VolumeUi(self.volume_ui_event(
+                        target,
+                        now_ms,
+                        true,
+                        VolumeEventOrigin::UserKnob,
+                    )));
+                }
+                Ok(InputKind::Button) if ev.phase == InputPhase::Down as u8 => {
+                    if let Ok(key) = mzd_protocol::CarKey::try_from(ev.code) {
+                        match key {
+                            mzd_protocol::CarKey::SwcMute => {
+                                self.music_muted = !self.music_muted;
+                                out.broadcast.push(self.audio_event(now_ms));
+                                out.broadcast.push(HalEvent::VolumeUi(self.volume_ui_event(
+                                    AudioStream::Media,
+                                    now_ms,
+                                    true,
+                                    VolumeEventOrigin::UserMute,
+                                )));
+                            }
+                            mzd_protocol::CarKey::SwcVolUp | mzd_protocol::CarKey::SwcVolDown => {
+                                let delta = if key == mzd_protocol::CarKey::SwcVolUp {
+                                    1
+                                } else {
+                                    -1
+                                };
+                                let target = self.latched_stream(now_ms);
+                                let cur = i32::from(self.stream_volume(target));
+                                let next =
+                                    (cur + delta).clamp(0, i32::from(self.max_volume())) as u8;
+                                self.set_stream_volume_clamped(target, next);
+                                if target != AudioStream::Media && self.sticky_stream.is_some() {
+                                    self.sticky_stream = Some((
+                                        target,
+                                        now_ms.saturating_add(u64::from(STICKY_LATCH_MS)),
+                                    ));
+                                }
+                                out.broadcast.push(self.audio_event(now_ms));
+                                out.broadcast.push(HalEvent::VolumeUi(self.volume_ui_event(
+                                    target,
+                                    now_ms,
+                                    true,
+                                    VolumeEventOrigin::UserSwc,
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Factual wake observation: wake sleeping display outside Reverse/stealth.
+        let triggers_wake = match InputKind::try_from(ev.kind) {
+            Ok(InputKind::Rotary) => true,
+            Ok(InputKind::Button | InputKind::Touch) => ev.phase == InputPhase::Down as u8,
+            Err(_) => false,
+        };
+        if triggers_wake && self.screen_off && !self.stealth_dark && !self.is_reverse() {
+            self.screen_off = false;
+            self.scrim_alpha = 0;
+            self.last_wake = Some(match InputKind::try_from(ev.kind) {
+                Ok(InputKind::Rotary) => "commander".to_string(),
+                Ok(InputKind::Touch) => "touch".to_string(),
+                _ => "key".to_string(),
+            });
+            ev.flags |= INPUT_FLAG_WAKE_CONSUMED;
+            out.broadcast.push(self.display_event());
+        }
+
+        out.input.push(ev);
+    }
+
+    fn handle_command(
+        &mut self,
+        cmd: HalCommand,
+        cid: u64,
+        peer_pid: Option<libc::pid_t>,
+        now_ms: u64,
+    ) -> (HalAck, StepEvents) {
+        let mut out = StepEvents::new();
+        let rev = self.is_reverse();
+
+        let ack = match cmd {
+            HalCommand::SetVolume { level, stream } => {
+                let target = stream.unwrap_or_else(|| self.latched_stream(now_ms));
+                if target != AudioStream::Media && self.sticky_stream.is_some() {
+                    self.sticky_stream =
+                        Some((target, now_ms.saturating_add(u64::from(STICKY_LATCH_MS))));
+                }
+                self.set_stream_volume_clamped(target, level);
+                out.broadcast.push(self.audio_event(now_ms));
+                out.broadcast.push(HalEvent::VolumeUi(self.volume_ui_event(
+                    target,
+                    now_ms,
+                    true,
+                    VolumeEventOrigin::UserKnob,
+                )));
+                ok_ack("volume updated", true)
+            }
+            HalCommand::AdjustVolume { delta } => {
+                let target = self.latched_stream(now_ms);
+                let cur = i32::from(self.stream_volume(target));
+                let next = (cur + delta).clamp(0, i32::from(self.max_volume())) as u8;
+                if target != AudioStream::Media && self.sticky_stream.is_some() {
+                    self.sticky_stream =
+                        Some((target, now_ms.saturating_add(u64::from(STICKY_LATCH_MS))));
+                }
+                self.set_stream_volume_clamped(target, next);
+                out.broadcast.push(self.audio_event(now_ms));
+                out.broadcast.push(HalEvent::VolumeUi(self.volume_ui_event(
+                    target,
+                    now_ms,
+                    true,
+                    VolumeEventOrigin::UserKnob,
+                )));
+                ok_ack("volume adjusted", true)
+            }
+            HalCommand::SetMute { muted } => {
+                self.music_muted = muted;
+                out.broadcast.push(self.audio_event(now_ms));
+                out.broadcast.push(HalEvent::VolumeUi(self.volume_ui_event(
+                    AudioStream::Media,
+                    now_ms,
+                    true,
+                    VolumeEventOrigin::UserMute,
+                )));
+                ok_ack("mute updated", true)
+            }
+            HalCommand::SetAudioFocus { stream, active } => {
+                let prev = self.active_stream();
+                match stream {
+                    AudioStream::Call => self.call_active = active,
+                    AudioStream::Voice => self.voice_active = active,
+                    AudioStream::Nav => self.nav_active = active,
+                    AudioStream::Chime => self.chime_active = active,
+                    AudioStream::Media => {}
+                }
+                let next = self.active_stream();
+                if prev != AudioStream::Media && next == AudioStream::Media {
+                    self.sticky_stream =
+                        Some((prev, now_ms.saturating_add(u64::from(STICKY_LATCH_MS))));
+                }
+                out.broadcast.push(self.audio_event(now_ms));
+                ok_ack("focus updated", false)
+            }
+            HalCommand::SetVolumeHudHold { active } => {
+                self.volume_hud_hold = active;
+                ok_ack("volume hud hold updated", false)
+            }
+            HalCommand::SetEq { param, value } => {
+                if rev {
+                    err_ack(AckStatus::InhibitedByReverse, "eq inhibited in reverse")
+                } else if param.is_bose_only() && !self.bose_amp {
+                    err_ack(AckStatus::Unsupported, "bose-only eq parameter")
+                } else if !param.is_valid(value) {
+                    err_ack(AckStatus::InvalidValue, "eq value out of range")
+                } else {
+                    self.eq.insert(param, value);
+                    out.broadcast.push(self.audio_event(now_ms));
+                    ok_ack("eq updated", true)
+                }
+            }
+            HalCommand::SetBrightness { percent } => {
+                if percent > 100 {
+                    err_ack(AckStatus::InvalidValue, "percent must be 0..=100")
+                } else {
+                    if self.effective_night_mode() {
+                        self.night_pct = percent;
+                    } else {
+                        self.day_pct = percent;
+                    }
+                    out.broadcast.push(self.display_event());
+                    ok_ack("brightness updated", true)
+                }
+            }
+            HalCommand::SetBrightnessStep { step } => {
+                if !(BRIGHTNESS_STEP_MIN..=BRIGHTNESS_STEP_MAX).contains(&step) {
+                    err_ack(AckStatus::InvalidValue, "step must be -5..=5")
+                } else {
+                    let pct = brightness_step_to_percent(step);
+                    if self.effective_night_mode() {
+                        self.night_pct = pct;
+                    } else {
+                        self.day_pct = pct;
+                    }
+                    out.broadcast.push(self.display_event());
+                    ok_ack("brightness step updated", true)
+                }
+            }
+            HalCommand::SetNightTrimStep { step } => {
+                if !(BRIGHTNESS_STEP_MIN..=BRIGHTNESS_STEP_MAX).contains(&step) {
+                    err_ack(AckStatus::InvalidValue, "night trim step must be -5..=5")
+                } else {
+                    self.night_pct = brightness_step_to_percent(step);
+                    out.broadcast.push(self.display_event());
+                    ok_ack("night trim step updated", true)
+                }
+            }
+            HalCommand::SetNightMode { mode } => {
+                let was_night = self.effective_night_mode();
+                self.night_policy = mode;
+                if was_night
+                    && !self.effective_night_mode()
+                    && self.screen_off
+                    && !self.stealth_dark
+                {
+                    self.screen_off = false;
+                    self.scrim_alpha = 0;
+                    self.last_wake = Some("daylight".to_string());
+                }
+                out.broadcast.push(self.display_event());
+                ok_ack("night mode updated", true)
+            }
+            HalCommand::SetScreenOff { off } => {
+                self.screen_off = off;
+                if !off && !self.stealth_dark {
+                    self.scrim_alpha = 0;
+                    self.last_wake = Some("manual".to_string());
+                }
+                out.broadcast.push(self.display_event());
+                ok_ack("screen_off updated", false)
+            }
+            HalCommand::SetScreenOffTimeout {
+                seconds,
+                wake_for_nav,
+            } => {
+                self.auto_off_timeout_s = seconds;
+                if let Some(w) = wake_for_nav {
+                    self.wake_for_nav = w;
+                }
+                ok_ack("auto screen-off updated", true)
+            }
+            HalCommand::ClaimDrmMaster => {
+                self.primary_guest_id = Some(cid);
+                if peer_pid.is_some() {
+                    self.primary_guest_pid = peer_pid;
+                }
+                if self.guest_last_heartbeat_ms.is_some() {
+                    self.guest_last_heartbeat_ms = Some(now_ms);
+                }
+                self.guest_drm_yielded = false;
+                self.drm_yield_deadline_ms = None;
+                self.set_drm_failover(false, now_ms, &mut out);
+                self.log(now_ms, "drm", "guest claimed DRM master");
+                ok_ack("drm master yielded to guest", false)
+            }
+            HalCommand::DrmYielded => {
+                if !self.is_authorized_primary_guest(cid, peer_pid) {
+                    err_ack(AckStatus::BadRequest, "drm yield requires primary guest")
+                } else {
+                    if self.primary_guest_id.is_none() {
+                        self.primary_guest_id = Some(cid);
+                    }
+                    if self.primary_guest_pid.is_none() {
+                        self.primary_guest_pid = peer_pid;
+                    }
+                    self.guest_drm_yielded = true;
+                    self.drm_yield_deadline_ms = None;
+                    if rev {
+                        self.set_drm_failover(true, now_ms, &mut out);
+                    }
+                    ok_ack("drm yield acknowledged", false)
+                }
+            }
+            HalCommand::TuneRadio { band, freq_khz } => {
+                if !band.is_valid_frequency(self.region, freq_khz) {
+                    err_ack(AckStatus::InvalidValue, "invalid radio frequency")
+                } else {
+                    self.tuner_band = band;
+                    self.tuner_freq_khz = freq_khz;
+                    self.tuner_station = None;
+                    self.tuner_radio_text = None;
+                    self.tuner_stereo = band == RadioBand::Fm;
+                    out.broadcast.push(self.tuner_event());
+                    ok_ack("tuned", true)
+                }
+            }
+            HalCommand::SeekRadio { up } => {
+                self.tuner_freq_khz =
+                    self.tuner_band
+                        .step_frequency(self.region, self.tuner_freq_khz, up);
+                self.tuner_station = None;
+                self.tuner_radio_text = None;
+                out.broadcast.push(self.tuner_event());
+                ok_ack("seek issued", false)
+            }
+            HalCommand::SetHudNav { .. } | HalCommand::SetHudBrightness { .. } => {
+                if rev {
+                    err_ack(AckStatus::InhibitedByReverse, "hud inhibited in reverse")
+                } else {
+                    err_ack(AckStatus::Unsupported, "hud unsupported in default profile")
+                }
+            }
+            HalCommand::ClearHud { .. } => {
+                err_ack(AckStatus::Unsupported, "hud unsupported in default profile")
+            }
+            HalCommand::SetVehicleSetting { .. } => {
+                if rev {
+                    err_ack(
+                        AckStatus::InhibitedByReverse,
+                        "vehicle setting inhibited in reverse",
+                    )
+                } else {
+                    err_ack(AckStatus::Unsupported, "vehicle setting unsupported")
+                }
+            }
+            HalCommand::BtStartPairing => {
+                self.bt_discoverable = true;
+                self.bt_pairable = true;
+                self.bt_remaining_s = 120;
+                self.bt_pairing_deadline_ms = Some(now_ms.saturating_add(120_000));
+                self.sync_radio_coex();
+                out.broadcast.push(self.bluetooth_event());
+                ok_ack("bluetooth pairing started", false)
+            }
+            HalCommand::BtCancelPairing => {
+                self.bt_discoverable = false;
+                self.bt_pairable = false;
+                self.bt_remaining_s = 0;
+                self.bt_pairing_deadline_ms = None;
+                self.sync_radio_coex();
+                out.broadcast.push(self.bluetooth_event());
+                ok_ack("bluetooth pairing cancelled", false)
+            }
+            HalCommand::BtRespondSsp { .. } => {
+                out.broadcast.push(HalEvent::BtSspCleared);
+                out.broadcast.push(self.bluetooth_event());
+                ok_ack("ssp response handled", false)
+            }
+            HalCommand::BtConnect { address } => {
+                for d in &mut self.bt_devices {
+                    d.connected = d.address == address;
+                    d.connecting = false;
+                }
+                out.broadcast.push(self.bluetooth_event());
+                ok_ack("bt connect requested", false)
+            }
+            HalCommand::BtDisconnect { address } => {
+                for d in &mut self.bt_devices {
+                    if d.address == address {
+                        d.connected = false;
+                        d.connecting = false;
+                    }
+                }
+                out.broadcast.push(self.bluetooth_event());
+                ok_ack("bt disconnect requested", false)
+            }
+            HalCommand::BtForget { address } => {
+                self.bt_devices.retain(|d| d.address != address);
+                out.broadcast.push(self.bluetooth_event());
+                ok_ack("bt device forgotten", true)
+            }
+            HalCommand::BtClearAll => {
+                self.bt_devices.clear();
+                self.bt_discoverable = false;
+                self.bt_pairable = false;
+                self.bt_remaining_s = 0;
+                self.bt_pairing_deadline_ms = None;
+                self.sync_radio_coex();
+                out.broadcast.push(self.bluetooth_event());
+                ok_ack("all bt pairings cleared", true)
+            }
+            HalCommand::SetRadioCoex { wifi_priority } => {
+                self.requested_wifi_priority = wifi_priority;
+                self.sync_radio_coex();
+                if wifi_priority && !self.effective_wifi_priority {
+                    ok_ack("radio coex deferred while bt pairing active", false)
+                } else {
+                    ok_ack("radio coex updated", false)
+                }
+            }
+            HalCommand::PowerHold { hold } => {
+                if !hold && rev {
+                    err_ack(
+                        AckStatus::InhibitedByReverse,
+                        "cannot release power hold in reverse",
+                    )
+                } else {
+                    self.power_hold_active = hold || self.acc_on || self.prewake_active;
+                    if !self.acc_on && !self.quiescing {
+                        self.power_phase = if hold {
+                            PowerPhase::PowerHold
+                        } else {
+                            PowerPhase::AccOffDebounce
+                        };
+                    }
+                    out.broadcast.push(self.power_event(now_ms));
+                    ok_ack("power hold updated", false)
+                }
+            }
+            HalCommand::GuestReady { caps } => {
+                self.primary_guest_id = Some(cid);
+                if peer_pid.is_some() {
+                    self.primary_guest_pid = peer_pid;
+                }
+                self.boot_phase = 2;
+                self.guest_ready = true;
+                self.guest_caps = caps;
+                self.guest_drm_yielded = false;
+                if self.guest_last_heartbeat_ms.is_some() {
+                    self.guest_last_heartbeat_ms = Some(now_ms);
+                }
+                out.healthy_state = Some(true);
+                self.log(now_ms, "guest", &format!("CmdGuestReady caps=0x{caps:08X}"));
+                self.evaluate_drm_failover(now_ms, &mut out);
+                ok_ack("normal mode signaled", false)
+            }
+            HalCommand::PowerdownReady => {
+                if rev {
+                    err_ack(
+                        AckStatus::InhibitedByReverse,
+                        "powerdown inhibited in reverse",
+                    )
+                } else {
+                    self.prewake_active = false;
+                    self.power_hold_active = false;
+                    self.power_phase = PowerPhase::PoweringDown;
+                    out.broadcast.push(self.power_event(now_ms));
+                    self.log(now_ms, "power", "guest PowerdownReady");
+                    ok_ack("powerdown ready recorded", false)
+                }
+            }
+            HalCommand::GuestHeartbeat { .. } => {
+                if !self.is_authorized_primary_guest(cid, peer_pid) {
+                    err_ack(
+                        AckStatus::BadRequest,
+                        "guest heartbeat requires primary guest",
+                    )
+                } else {
+                    if self.primary_guest_id.is_none() {
+                        self.primary_guest_id = Some(cid);
+                    }
+                    if self.primary_guest_pid.is_none() {
+                        self.primary_guest_pid = peer_pid;
+                    }
+                    self.guest_last_heartbeat_ms = Some(now_ms);
+                    ok_ack("heartbeat ok", false)
+                }
+            }
+            HalCommand::SyncGuestStorage => ok_ack("guest storage sync queued", true),
+            HalCommand::RebootStock => {
+                if self.interlock_block(false) == InterlockBlock::None {
+                    ok_ack("rebooting to stock", false)
+                } else {
+                    err_ack(AckStatus::BlockedByInterlock, "reboot_stock blocked")
+                }
+            }
+            HalCommand::Uninstall => {
+                if self.interlock_block(true) == InterlockBlock::None {
+                    ok_ack("uninstall scheduled", false)
+                } else {
+                    err_ack(AckStatus::BlockedByInterlock, "uninstall blocked")
+                }
+            }
+            HalCommand::UsbUpdate => {
+                if self.interlock_block(true) == InterlockBlock::None {
+                    ok_ack("usb_update scheduled", false)
+                } else {
+                    err_ack(AckStatus::BlockedByInterlock, "usb_update blocked")
+                }
+            }
+            HalCommand::DumpFlightRecorder => {
+                let text = self.flight_entries.join("\n") + "\n";
+                out.unicast.push(HalEvent::FlightRecorder {
+                    chunk_index: 0,
+                    total_chunks: 1,
+                    total_entries: self.flight_entries.len() as u32,
+                    dropped_entries: 0,
+                    text,
+                });
+                ok_ack("flight recorder dumped", false)
+            }
+            HalCommand::CameraTestPattern { .. } => {
+                if rev {
+                    err_ack(AckStatus::InhibitedByReverse, "blocked in reverse")
+                } else if self.speed_kph_x10 > 0 {
+                    err_ack(AckStatus::BlockedByInterlock, "blocked while moving")
+                } else {
+                    ok_ack("test pattern toggled", false)
+                }
+            }
+            HalCommand::SimInject(inj) => self.handle_sim_inject(inj, now_ms, &mut out),
+        };
+
+        (ack, out)
+    }
+
+    fn handle_sim_inject(&mut self, inj: SimInject, now_ms: u64, out: &mut StepEvents) -> HalAck {
+        match inj {
+            SimInject::Reverse { engaged, source } => {
+                let prev_rev = self.is_reverse();
+                self.reverse_source = source;
+                if engaged {
+                    match source {
+                        ReverseSource::Gpio => self.reverse_gpio = true,
+                        ReverseSource::Vip => self.reverse_vip = true,
+                        ReverseSource::Sim => self.reverse_sim = true,
+                    }
+                } else {
+                    match source {
+                        ReverseSource::Gpio => self.reverse_gpio = false,
+                        ReverseSource::Vip => self.reverse_vip = false,
+                        ReverseSource::Sim => {
+                            self.reverse_gpio = false;
+                            self.reverse_vip = false;
+                            self.reverse_sim = false;
+                        }
+                    }
+                }
+                let now_rev = self.is_reverse();
+                if now_rev {
+                    if self.gear != VehicleGear::Reverse {
+                        self.prev_non_reverse_gear = self.gear;
+                    }
+                    self.gear = VehicleGear::Reverse;
+                    self.quiescing = false;
+                    self.power_hold_active = true;
+                } else if self.gear == VehicleGear::Reverse {
+                    self.gear = self.prev_non_reverse_gear;
+                }
+                if now_rev != prev_rev {
+                    self.log(
+                        now_ms,
+                        "reverse",
+                        &format!("engaged={now_rev} source={source:?}"),
+                    );
+                    out.broadcast.push(self.reverse_event());
+                    out.broadcast.push(self.display_event());
+                    out.broadcast.push(self.lifecycle_event());
+                    self.evaluate_drm_failover(now_ms, out);
+                }
+                ok_ack("sim injected", false)
+            }
+            SimInject::Acc { on, ignition } => {
+                self.acc_on = on;
+                self.ignition = ignition;
+                if on {
+                    self.quiescing = false;
+                    self.prewake_active = false;
+                    self.stealth_dark = false;
+                    self.power_hold_active = true;
+                    self.power_phase = PowerPhase::Running;
+                    out.broadcast.push(self.power_event(now_ms));
+                    out.broadcast.push(self.display_event());
+                    out.broadcast.push(self.lifecycle_event());
+                } else if self.is_reverse() {
+                    // FMVSS 111: hold power while Reverse is active.
+                    self.quiescing = false;
+                    self.power_hold_active = true;
+                    self.power_phase = PowerPhase::PowerHold;
+                    out.broadcast.push(self.power_event(now_ms));
+                    out.broadcast.push(self.lifecycle_event());
+                } else {
+                    // Pure API-level mock: immediate normalized quiesce (no 6 s Mazda crank-sag delay).
+                    self.quiescing = true;
+                    self.prewake_active = false;
+                    self.power_phase = PowerPhase::Quiescing;
+                    out.broadcast.push(self.power_event(now_ms));
+                    out.broadcast.push(HalEvent::ShutdownRequested {
+                        reason: ShutdownReason::AccOff,
+                        deadline_ms: GUEST_QUIESCE_BUDGET_MS,
+                    });
+                    out.broadcast.push(self.lifecycle_event());
+                }
+                ok_ack("sim injected", false)
+            }
+            SimInject::DoorUnlockWake => {
+                if !self.acc_on {
+                    self.prewake_active = true;
+                    self.stealth_dark = true;
+                    self.quiescing = false;
+                    self.power_hold_active = true;
+                    self.power_phase = PowerPhase::PreWake;
+                    out.broadcast.push(self.display_event());
+                }
+                out.broadcast.push(HalEvent::DoorUnlockWake);
+                out.broadcast.push(self.power_event(now_ms));
+                ok_ack("sim injected", false)
+            }
+            SimInject::BatteryMv { mv } => {
+                if mv > MAX_PLAUSIBLE_BATTERY_MV {
+                    return err_ack(AckStatus::InvalidValue, "battery_mv exceeds 20000 mV");
+                }
+                self.battery_mv = (mv > 0).then_some(mv);
+                self.battery_ts_ms = (mv > 0).then_some(now_ms);
+                out.broadcast.push(self.power_event(now_ms));
+                out.broadcast.push(self.lifecycle_event());
+                ok_ack("sim injected", false)
+            }
+            SimInject::Vehicle {
+                speed_kph_x10,
+                steering_deg_x10,
+                gear,
+                parking_brake,
+            } => {
+                self.speed_kph_x10 = speed_kph_x10;
+                self.steering_deg_x10 = steering_deg_x10;
+                self.gear = gear;
+                if gear != VehicleGear::Reverse {
+                    self.prev_non_reverse_gear = gear;
+                }
+                self.parking_brake = parking_brake;
+                out.broadcast.push(self.vehicle_event());
+                out.broadcast.push(self.lifecycle_event());
+                ok_ack("sim injected", false)
+            }
+            SimInject::Illumination {
+                night_mode,
+                dimmer_level,
+            } => {
+                let was_night = self.effective_night_mode();
+                self.can_night_mode = night_mode;
+                self.dimmer_level = dimmer_level;
+                if was_night
+                    && !self.effective_night_mode()
+                    && self.screen_off
+                    && !self.stealth_dark
+                {
+                    self.screen_off = false;
+                    self.scrim_alpha = 0;
+                    self.last_wake = Some("daylight".to_string());
+                }
+                out.broadcast.push(self.display_event());
+                out.broadcast.push(self.vehicle_event());
+                ok_ack("sim injected", false)
+            }
+            SimInject::Input(ev) => {
+                self.process_input(ev, now_ms, out);
+                ok_ack("sim injected", false)
+            }
+            SimInject::Tuner {
+                band,
+                freq_khz,
+                signal,
+                stereo,
+                station,
+                radio_text,
+            } => {
+                self.tuner_band = band;
+                self.tuner_freq_khz = freq_khz;
+                self.tuner_signal = signal;
+                self.tuner_stereo = stereo;
+                self.tuner_station = station;
+                self.tuner_radio_text = radio_text;
+                out.broadcast.push(self.tuner_event());
+                ok_ack("sim injected", false)
+            }
+            SimInject::AmpProfile { bose_amp } => {
+                self.bose_amp = bose_amp;
+                let max = self.max_volume();
+                self.media_vol = self.media_vol.min(max);
+                self.nav_vol = self.nav_vol.min(max);
+                self.call_vol = self.call_vol.min(max);
+                if bose_amp {
+                    self.eq.entry(AudioEqParam::Centerpoint).or_insert(0);
+                    self.eq.entry(AudioEqParam::Audiopilot).or_insert(0);
+                } else {
+                    self.eq.remove(&AudioEqParam::Centerpoint);
+                    self.eq.remove(&AudioEqParam::Audiopilot);
+                }
+                out.broadcast.push(self.audio_event(now_ms));
+                ok_ack("sim injected", false)
+            }
+            SimInject::CameraSignal {
+                signal,
+                standard,
+                power_good,
+            } => {
+                self.cam_signal = signal;
+                self.cam_standard = standard;
+                self.cam_power_good = power_good;
+                out.broadcast.push(self.camera_event());
+                ok_ack("sim injected", false)
+            }
         }
     }
 }
 
-fn send_initial_burst(client: &HalConn, st: &SimState) -> Result<(), ProtocolError> {
+fn sync_healthy_file(run_dir: &Path, healthy: bool) {
+    let target = endpoint_path(run_dir, HEALTHY_FILE);
+    if healthy {
+        let tmp = run_dir.join(format!(".{HEALTHY_FILE}.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        if let Ok(mut f) = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)
+        {
+            let _ = f.write_all(b"ready\n");
+            let _ = f.sync_all();
+            let _ = fs::rename(&tmp, &target);
+        }
+    } else if let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_file()
+    {
+        let _ = fs::remove_file(&target);
+    }
+}
+
+fn send_initial_burst(
+    client: &HalConn,
+    st: &ApiMockState,
+    now_ms: u64,
+) -> Result<(), ProtocolError> {
     client.send_hello(st.build_hello())?;
-    client.send_event(st.power_event())?;
-    client.send_event(st.display_event())?;
-    client.send_event(st.audio_event())?;
-    client.send_event(st.reverse_event())?;
-    client.send_event(st.tuner_event())?;
+    for ev in st.initial_events(now_ms) {
+        client.send_event(ev)?;
+    }
     Ok(())
 }
 
-fn broadcast_event(clients: &mut Vec<HalConn>, ev: HalEvent) {
-    let frame = HalFrame::Event(ev);
-    clients.retain(|c| c.send_frame(&frame).is_ok());
+fn dispatch_step(
+    st: &mut ApiMockState,
+    shm: &mut StateShmWriter,
+    input_server: &mut InputServer,
+    clients: &mut Vec<ClientSlot>,
+    step: StepEvents,
+    now_ms: u64,
+) {
+    if let Some(h) = step.healthy_state {
+        sync_healthy_file(&st.run_dir, h);
+    }
+    shm.publish(&st.snapshot(now_ms));
+    for ev in &step.input {
+        let _ = input_server.accept_ready();
+        input_server.broadcast(ev);
+    }
+    if !step.broadcast.is_empty() {
+        let mut dead_cids = Vec::new();
+        for ev in step.broadcast {
+            let frame = HalFrame::Event(ev);
+            let mut idx = 0;
+            while idx < clients.len() {
+                if clients[idx].conn.send_frame(&frame).is_err() {
+                    let removed = clients.remove(idx);
+                    dead_cids.push(removed.id);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        if !dead_cids.is_empty() {
+            for cid in dead_cids {
+                let dstep = st.on_peer_disconnected(cid, now_ms);
+                if let Some(h) = dstep.healthy_state {
+                    sync_healthy_file(&st.run_dir, h);
+                }
+                shm.publish(&st.snapshot(now_ms));
+                for ev in dstep.broadcast {
+                    let frame = HalFrame::Event(ev);
+                    clients.retain(|c| c.conn.send_frame(&frame).is_ok());
+                }
+            }
+        }
+    }
 }
 
 fn run_sim_loop(
-    run_dir: PathBuf,
+    mut st: ApiMockState,
     mut shm: StateShmWriter,
-    initial: StateSnapshot,
     hal_server: HalServer,
     mut input_server: InputServer,
     stop: Arc<AtomicBool>,
+    clock_offset_ms: Arc<AtomicU64>,
 ) {
     let start = Instant::now();
-    let mut st = SimState::new(run_dir, initial);
-    let mut hal_clients: Vec<HalConn> = Vec::new();
-    let mut input_seq: u32 = 1;
+    let monotonic_ms = || {
+        (start.elapsed().as_millis() as u64).saturating_add(clock_offset_ms.load(Ordering::Relaxed))
+    };
+
+    let mut clients: Vec<ClientSlot> = Vec::new();
+    let mut next_cid: u64 = 1;
 
     while !stop.load(Ordering::Acquire) {
         let _ = input_server.accept_ready();
 
-        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(1 + hal_clients.len());
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(1 + clients.len());
         fds.push(libc::pollfd {
             fd: hal_server.raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         });
-        for c in &hal_clients {
+        for c in &clients {
             fds.push(libc::pollfd {
-                fd: c.raw_fd(),
+                fd: c.conn.raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
         }
 
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 10) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 5) };
         let _ = input_server.accept_ready();
-        if rc <= 0 {
-            continue;
-        }
+        let now_ms = monotonic_ms();
 
-        // 1. Accept waiting hal.sock clients
-        if (fds[0].revents & libc::POLLIN) != 0 {
-            while let Ok(Some(client)) = hal_server.accept_nonblocking() {
-                if hal_clients.len() >= MAX_HAL_CLIENTS {
-                    break;
-                }
-                if send_initial_burst(&client, &st).is_ok() {
-                    hal_clients.push(client);
+        if rc > 0 {
+            // 1. Accept waiting hal.sock clients
+            if (fds[0].revents & libc::POLLIN) != 0 {
+                while let Ok(Some(conn)) = hal_server.accept_nonblocking() {
+                    if clients.len() >= MAX_HAL_CLIENTS {
+                        break;
+                    }
+                    let peer_pid = conn.peer_pid();
+                    if send_initial_burst(&conn, &st, now_ms).is_ok() {
+                        let cid = next_cid;
+                        next_cid = next_cid.wrapping_add(1).max(1);
+                        clients.push(ClientSlot {
+                            id: cid,
+                            conn,
+                            peer_pid,
+                        });
+                    }
                 }
             }
-        }
 
-        // 2. Service ready hal.sock clients
-        let mut ready_cmds: Vec<(usize, u32, bool, HalCommand)> = Vec::new();
-        let mut unknown_ops: Vec<(usize, u16)> = Vec::new();
-        let mut dead_hal: Vec<usize> = Vec::new();
-        let hal_count = hal_clients.len().min(fds.len().saturating_sub(1));
+            // 2. Service ready hal.sock clients
+            let mut ready_cmds: Vec<(u64, Option<libc::pid_t>, u32, bool, HalCommand)> = Vec::new();
+            let mut unknown_ops: Vec<(u64, u16)> = Vec::new();
+            let mut dead_cids: Vec<u64> = Vec::new();
+            let hal_count = clients.len().min(fds.len().saturating_sub(1));
 
-        for i in 0..hal_count {
-            let rev = fds[1 + i].revents;
-            if (rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
-                && (rev & libc::POLLIN) == 0
-            {
-                dead_hal.push(i);
-                continue;
-            }
-            if (rev & libc::POLLIN) != 0 {
-                loop {
-                    match hal_clients[i].try_recv() {
-                        Ok(Some(HalFrame::Command { id, want_ack, cmd })) => {
-                            ready_cmds.push((i, id, want_ack, cmd));
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => break,
-                        Err(ProtocolError::UnknownOpcode(op)) => {
-                            unknown_ops.push((i, op));
-                            break;
-                        }
-                        Err(_) => {
-                            dead_hal.push(i);
-                            break;
+            for i in 0..hal_count {
+                let rev = fds[1 + i].revents;
+                let cid = clients[i].id;
+                let peer_pid = clients[i].peer_pid;
+                if (rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                    && (rev & libc::POLLIN) == 0
+                {
+                    dead_cids.push(cid);
+                    continue;
+                }
+                if (rev & libc::POLLIN) != 0 {
+                    loop {
+                        match clients[i].conn.try_recv() {
+                            Ok(Some(HalFrame::Command { id, want_ack, cmd })) => {
+                                ready_cmds.push((cid, peer_pid, id, want_ack, cmd));
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(ProtocolError::UnknownOpcode(op)) => {
+                                unknown_ops.push((cid, op));
+                                break;
+                            }
+                            Err(_) => {
+                                dead_cids.push(cid);
+                                break;
+                            }
                         }
                     }
                 }
             }
-        }
 
-        for (client_idx, op) in unknown_ops {
-            let ack = HalAck {
-                status: AckStatus::UnknownOpcode,
-                detail: format!("unknown opcode 0x{op:04x}"),
-                persisted: false,
-            };
-            if let Some(c) = hal_clients.get(client_idx)
-                && c.send_ack(0, ack).is_err()
-            {
-                dead_hal.push(client_idx);
-            }
-        }
-
-        for (client_idx, id, want_ack, cmd) in ready_cmds {
-            let mut events: Vec<HalEvent> = Vec::new();
-            let ack = handle_command(
-                cmd,
-                &mut st,
-                &mut shm,
-                start,
-                &mut input_server,
-                &mut input_seq,
-                &mut events,
-            );
-            if want_ack
-                && let Some(c) = hal_clients.get(client_idx)
-                && c.send_ack(id, ack).is_err()
-            {
-                dead_hal.push(client_idx);
-            }
-            for ev in events {
-                broadcast_event(&mut hal_clients, ev);
-            }
-        }
-
-        if !dead_hal.is_empty() {
-            dead_hal.sort_unstable();
-            dead_hal.dedup();
-            for i in dead_hal.into_iter().rev() {
-                if i < hal_clients.len() {
-                    hal_clients.swap_remove(i);
+            for (cid, op) in unknown_ops {
+                let ack = HalAck {
+                    status: AckStatus::UnknownOpcode,
+                    detail: format!("unknown opcode 0x{op:04x}"),
+                    persisted: false,
+                };
+                if let Some(slot) = clients.iter().find(|c| c.id == cid)
+                    && slot.conn.send_ack(0, ack).is_err()
+                {
+                    dead_cids.push(cid);
                 }
             }
+
+            for (cid, peer_pid, id, want_ack, cmd) in ready_cmds {
+                let now_cmd = monotonic_ms();
+                let (ack, mut step) = st.handle_command(cmd, cid, peer_pid, now_cmd);
+
+                // Linearizable contract order: sync `healthy` + `state.shm` strictly BEFORE
+                // sending unicast events or `Ack`, then broadcast events.
+                if let Some(h) = step.healthy_state.take() {
+                    sync_healthy_file(&st.run_dir, h);
+                }
+                shm.publish(&st.snapshot(now_cmd));
+
+                let mut send_failed = false;
+                if let Some(slot) = clients.iter().find(|c| c.id == cid) {
+                    for ev in step.unicast.drain(..) {
+                        if slot.conn.send_event(ev).is_err() {
+                            send_failed = true;
+                            break;
+                        }
+                    }
+                    if !send_failed && want_ack && slot.conn.send_ack(id, ack).is_err() {
+                        send_failed = true;
+                    }
+                }
+                if send_failed {
+                    dead_cids.push(cid);
+                }
+                dispatch_step(
+                    &mut st,
+                    &mut shm,
+                    &mut input_server,
+                    &mut clients,
+                    step,
+                    now_cmd,
+                );
+            }
+
+            if !dead_cids.is_empty() {
+                dead_cids.sort_unstable();
+                dead_cids.dedup();
+                for cid in dead_cids {
+                    if let Some(pos) = clients.iter().position(|c| c.id == cid) {
+                        clients.remove(pos);
+                    }
+                    let dstep = st.on_peer_disconnected(cid, now_ms);
+                    dispatch_step(
+                        &mut st,
+                        &mut shm,
+                        &mut input_server,
+                        &mut clients,
+                        dstep,
+                        now_ms,
+                    );
+                }
+            }
+        }
+
+        // 3. Advance watchdog / pairing timers on every wakeup tick
+        let tick_now = monotonic_ms();
+        let tstep = st.tick(tick_now);
+        if tstep.healthy_state.is_some() || !tstep.broadcast.is_empty() || !tstep.input.is_empty() {
+            dispatch_step(
+                &mut st,
+                &mut shm,
+                &mut input_server,
+                &mut clients,
+                tstep,
+                tick_now,
+            );
         }
     }
 }
 
-fn ok_ack() -> HalAck {
+fn ok_ack(detail: &str, persisted: bool) -> HalAck {
     HalAck {
         status: AckStatus::Ok,
-        detail: String::new(),
-        persisted: false,
+        detail: detail.to_string(),
+        persisted,
     }
 }
 
@@ -456,407 +1805,5 @@ fn err_ack(status: AckStatus, detail: &str) -> HalAck {
         status,
         detail: detail.to_string(),
         persisted: false,
-    }
-}
-
-fn handle_command(
-    cmd: HalCommand,
-    st: &mut SimState,
-    shm: &mut StateShmWriter,
-    start: Instant,
-    input_server: &mut InputServer,
-    input_seq: &mut u32,
-    events: &mut Vec<HalEvent>,
-) -> HalAck {
-    let mut dirty = false;
-    let ack = match cmd {
-        HalCommand::SetVolume { level, stream } => {
-            if level > st.snap.max_volume {
-                err_ack(AckStatus::InvalidValue, "volume exceeds max_volume")
-            } else {
-                let target = stream.unwrap_or_else(|| {
-                    AudioStream::try_from(st.snap.active_stream).unwrap_or(AudioStream::Media)
-                });
-                match target {
-                    AudioStream::Nav => st.nav_vol = level,
-                    AudioStream::Call => st.call_vol = level,
-                    _ => st.media_vol = level,
-                }
-                st.snap.active_stream = target as u8;
-                st.snap.volume = level;
-                dirty = true;
-                events.push(st.audio_event());
-                ok_ack()
-            }
-        }
-        HalCommand::AdjustVolume { delta } => {
-            let next =
-                (i32::from(st.snap.volume) + delta).clamp(0, i32::from(st.snap.max_volume)) as u8;
-            st.snap.volume = next;
-            st.media_vol = next;
-            dirty = true;
-            events.push(st.audio_event());
-            ok_ack()
-        }
-        HalCommand::SetMute { muted } => {
-            set_flag(&mut st.snap.flags, MzdFlags::MUTED, muted);
-            dirty = true;
-            events.push(st.audio_event());
-            ok_ack()
-        }
-        HalCommand::SetAudioFocus { stream, active } => {
-            if active {
-                st.snap.active_stream = stream as u8;
-            }
-            set_flag(
-                &mut st.snap.flags,
-                MzdFlags::DUCKED,
-                active && matches!(stream, AudioStream::Nav | AudioStream::Voice),
-            );
-            dirty = true;
-            events.push(st.audio_event());
-            ok_ack()
-        }
-        HalCommand::SetVolumeHudHold { .. } => ok_ack(),
-        HalCommand::SetEq { param, value } => {
-            if st.snap.has_flag(MzdFlags::REVERSE_ACTIVE) {
-                err_ack(
-                    AckStatus::InhibitedByReverse,
-                    "audio EQ inhibited in reverse",
-                )
-            } else {
-                let valid = match param {
-                    AudioEqParam::Bass
-                    | AudioEqParam::Treble
-                    | AudioEqParam::Fade
-                    | AudioEqParam::Balance => (-6..=6).contains(&value),
-                    AudioEqParam::SpeedVolume => (0..=5).contains(&value),
-                    AudioEqParam::Centerpoint | AudioEqParam::Audiopilot => {
-                        (0..=1).contains(&value)
-                    }
-                };
-                if !valid {
-                    err_ack(AckStatus::InvalidValue, "EQ value out of range")
-                } else {
-                    st.eq.insert(param, value);
-                    events.push(st.audio_event());
-                    ok_ack()
-                }
-            }
-        }
-        HalCommand::SetBrightness { percent } => {
-            if percent > 100 {
-                err_ack(AckStatus::InvalidValue, "brightness must be 0..=100")
-            } else {
-                st.snap.backlight_pct = percent;
-                dirty = true;
-                events.push(st.display_event());
-                ok_ack()
-            }
-        }
-        HalCommand::SetBrightnessStep { step } => {
-            let next = (i16::from(st.snap.backlight_pct) + i16::from(step) * 5).clamp(0, 100) as u8;
-            st.snap.backlight_pct = next;
-            dirty = true;
-            events.push(st.display_event());
-            ok_ack()
-        }
-        HalCommand::SetNightMode { mode } => {
-            let night = matches!(mode, NightModePolicy::Night);
-            set_flag(&mut st.snap.flags, MzdFlags::NIGHT_MODE, night);
-            dirty = true;
-            events.push(st.display_event());
-            ok_ack()
-        }
-        HalCommand::SetScreenOff { off } => {
-            set_flag(&mut st.snap.flags, MzdFlags::SCREEN_OFF, off);
-            dirty = true;
-            events.push(st.display_event());
-            ok_ack()
-        }
-        HalCommand::SetScreenOffTimeout { .. }
-        | HalCommand::SetNightTrimStep { .. }
-        | HalCommand::ReversePresented
-        | HalCommand::SetRadioCoex { .. }
-        | HalCommand::SyncGuestStorage
-        | HalCommand::DumpFlightRecorder
-        | HalCommand::CameraTestPattern { .. } => ok_ack(),
-        HalCommand::ClaimDrmMaster => {
-            set_flag(&mut st.snap.flags, MzdFlags::DRM_FAILOVER, false);
-            dirty = true;
-            events.push(st.display_event());
-            ok_ack()
-        }
-        HalCommand::DrmYielded => {
-            if st.snap.has_flag(MzdFlags::REVERSE_ACTIVE) {
-                set_flag(&mut st.snap.flags, MzdFlags::DRM_FAILOVER, true);
-                dirty = true;
-                events.push(st.display_event());
-            }
-            ok_ack()
-        }
-        HalCommand::TuneRadio { freq_khz, band } => {
-            let valid = match band {
-                RadioBand::Fm => {
-                    (87_700..=107_900).contains(&freq_khz) && (freq_khz - 87_700) % 200 == 0
-                }
-                RadioBand::Am => (530..=1_710).contains(&freq_khz) && (freq_khz - 530) % 10 == 0,
-            };
-            if !valid {
-                err_ack(
-                    AckStatus::InvalidValue,
-                    "radio frequency out of NA band grid",
-                )
-            } else {
-                st.tuner_band = band;
-                st.tuner_freq_khz = freq_khz;
-                st.tuner_station = None;
-                events.push(st.tuner_event());
-                ok_ack()
-            }
-        }
-        HalCommand::SeekRadio { up } => {
-            let (min_f, max_f, step) = match st.tuner_band {
-                RadioBand::Fm => (87_700u32, 107_900u32, 200u32),
-                RadioBand::Am => (530u32, 1_710u32, 10u32),
-            };
-            st.tuner_freq_khz = if up {
-                if st.tuner_freq_khz + step > max_f {
-                    min_f
-                } else {
-                    st.tuner_freq_khz + step
-                }
-            } else if st.tuner_freq_khz < min_f + step {
-                max_f
-            } else {
-                st.tuner_freq_khz - step
-            };
-            st.tuner_station = None;
-            events.push(st.tuner_event());
-            ok_ack()
-        }
-        HalCommand::GuestReady { caps } => {
-            st.guest_caps = caps;
-            st.snap.boot_phase = 2;
-            set_flag(&mut st.snap.flags, MzdFlags::GUEST_READY, true);
-            let _ = fs::write(endpoint_path(&st.run_dir, HEALTHY_FILE), b"ready\n");
-            dirty = true;
-            ok_ack()
-        }
-        HalCommand::PowerdownReady => {
-            set_flag(&mut st.snap.flags, MzdFlags::PREWAKE_ACTIVE, false);
-            dirty = true;
-            events.push(st.power_event());
-            ok_ack()
-        }
-        HalCommand::GuestHeartbeat { .. } => {
-            dirty = true;
-            ok_ack()
-        }
-        HalCommand::SimInject(inj) => {
-            handle_sim_inject(inj, st, &mut dirty, input_server, input_seq, events)
-        }
-        _ => err_ack(AckStatus::Unsupported, "command not enabled in mzd-vm"),
-    };
-
-    if dirty {
-        st.snap.mono_ms = start.elapsed().as_millis() as u64;
-        shm.publish(&st.snap);
-    }
-    ack
-}
-
-fn handle_sim_inject(
-    inj: SimInject,
-    st: &mut SimState,
-    dirty: &mut bool,
-    input_server: &mut InputServer,
-    input_seq: &mut u32,
-    events: &mut Vec<HalEvent>,
-) -> HalAck {
-    match inj {
-        SimInject::Reverse { engaged, source } => {
-            st.reverse_source = source;
-            st.snap.flags &= !(MzdFlags::REVERSE_GPIO
-                | MzdFlags::REVERSE_VIP
-                | MzdFlags::REVERSE_ACTIVE
-                | MzdFlags::DRM_FAILOVER);
-            if engaged {
-                st.snap.flags |= MzdFlags::REVERSE_ACTIVE;
-                let guest_renders_reverse = (st.guest_caps & GUEST_CAP_REVERSE_RENDER) != 0;
-                if !guest_renders_reverse {
-                    st.snap.flags |= MzdFlags::DRM_FAILOVER;
-                }
-                match source {
-                    ReverseSource::Gpio => st.snap.flags |= MzdFlags::REVERSE_GPIO,
-                    ReverseSource::Vip => st.snap.flags |= MzdFlags::REVERSE_VIP,
-                    ReverseSource::Sim => {
-                        st.snap.flags |= MzdFlags::REVERSE_GPIO | MzdFlags::REVERSE_VIP;
-                    }
-                }
-                st.snap.gear = VehicleGear::Reverse as u8;
-                *dirty = true;
-                events.push(st.reverse_event());
-                if !guest_renders_reverse {
-                    events.push(HalEvent::YieldDrmMaster {
-                        reason: DrmYieldReason::Reverse,
-                        deadline_ms: 150,
-                    });
-                }
-                events.push(st.display_event());
-                return ok_ack();
-            } else if st.snap.gear == VehicleGear::Reverse as u8 {
-                st.snap.gear = VehicleGear::Park as u8;
-            }
-            *dirty = true;
-            events.push(st.reverse_event());
-            events.push(st.display_event());
-            ok_ack()
-        }
-        SimInject::Acc { on, ignition } => {
-            set_flag(&mut st.snap.flags, MzdFlags::ACC_ON, on);
-            set_flag(&mut st.snap.flags, MzdFlags::QUIESCING, !on);
-            if on {
-                set_flag(&mut st.snap.flags, MzdFlags::STEALTH_DARK, false);
-                set_flag(&mut st.snap.flags, MzdFlags::PREWAKE_ACTIVE, false);
-                if st.snap.backlight_pct == 0 {
-                    st.snap.backlight_pct = 70;
-                }
-            }
-            st.snap.ignition = ignition as u8;
-            *dirty = true;
-            events.push(st.power_event());
-            if !on {
-                events.push(HalEvent::ShutdownRequested {
-                    reason: ShutdownReason::AccOff,
-                    deadline_ms: GUEST_QUIESCE_BUDGET_MS,
-                });
-            }
-            ok_ack()
-        }
-        SimInject::DoorUnlockWake => {
-            st.snap.flags |= MzdFlags::PREWAKE_ACTIVE | MzdFlags::STEALTH_DARK;
-            st.snap.backlight_pct = 0;
-            *dirty = true;
-            events.push(HalEvent::DoorUnlockWake);
-            events.push(st.power_event());
-            ok_ack()
-        }
-        SimInject::BatteryMv { mv } => {
-            if mv > MAX_PLAUSIBLE_BATTERY_MV {
-                return err_ack(AckStatus::InvalidValue, "battery_mv exceeds 20000 mV");
-            }
-            st.snap.battery_mv = mv;
-            *dirty = true;
-            events.push(st.power_event());
-            ok_ack()
-        }
-        SimInject::Vehicle {
-            speed_kph_x10,
-            steering_deg_x10,
-            gear,
-            parking_brake,
-        } => {
-            st.snap.speed_kph_x10 = speed_kph_x10;
-            st.snap.steering_deg_x10 = steering_deg_x10;
-            st.snap.gear = gear as u8;
-            set_flag(&mut st.snap.flags, MzdFlags::PARKING_BRAKE, parking_brake);
-            *dirty = true;
-            events.push(HalEvent::Vehicle {
-                speed_kph_x10,
-                gear,
-                parking_brake,
-                steering_deg_x10,
-                night_mode: st.snap.has_flag(MzdFlags::NIGHT_MODE),
-                dimmer_level: st.dimmer_level,
-            });
-            ok_ack()
-        }
-        SimInject::Illumination {
-            night_mode,
-            dimmer_level,
-        } => {
-            set_flag(&mut st.snap.flags, MzdFlags::NIGHT_MODE, night_mode);
-            st.dimmer_level = dimmer_level;
-            if dimmer_level > 0 {
-                st.snap.backlight_pct = dimmer_level.min(100);
-            }
-            *dirty = true;
-            events.push(st.display_event());
-            ok_ack()
-        }
-        SimInject::Input(mut ev) => {
-            ev.flags |= INPUT_FLAG_SIM;
-            if ev.seq == 0 {
-                ev.seq = *input_seq;
-                *input_seq = input_seq.wrapping_add(1).max(1);
-            }
-            let _ = input_server.accept_ready();
-            input_server.broadcast(&ev);
-            ok_ack()
-        }
-        SimInject::Tuner {
-            band,
-            freq_khz,
-            signal,
-            stereo,
-            station,
-            radio_text,
-        } => {
-            st.tuner_band = band;
-            st.tuner_freq_khz = freq_khz;
-            st.tuner_station = station.clone();
-            events.push(HalEvent::Tuner {
-                band,
-                freq_khz,
-                station,
-                radio_text,
-                pty: None,
-                stereo,
-                signal,
-                hd_subchannel: None,
-            });
-            ok_ack()
-        }
-        SimInject::AmpProfile { bose_amp } => {
-            set_flag(&mut st.snap.flags, MzdFlags::BOSE_AMP, bose_amp);
-            st.snap.max_volume = if bose_amp { 63 } else { 100 };
-            if st.snap.volume > st.snap.max_volume {
-                st.snap.volume = st.snap.max_volume;
-            }
-            *dirty = true;
-            events.push(st.audio_event());
-            ok_ack()
-        }
-        SimInject::CameraSignal {
-            signal,
-            standard,
-            power_good,
-        } => {
-            st.snap.camera_sig_state = signal as u8;
-            st.video_standard = standard;
-            st.cam_power_good = power_good;
-            set_flag(
-                &mut st.snap.flags,
-                MzdFlags::CAMERA_LOCKED,
-                signal == CameraSignalState::Locked,
-            );
-            *dirty = true;
-            events.push(HalEvent::Camera {
-                signal,
-                standard,
-                power_good,
-            });
-            ok_ack()
-        }
-    }
-}
-
-#[inline]
-fn set_flag(flags: &mut u32, mask: u32, on: bool) {
-    if on {
-        *flags |= mask;
-    } else {
-        *flags &= !mask;
     }
 }

@@ -7,13 +7,18 @@
 
 use crate::render::capture_screenshot;
 use mzd_protocol::{
-    AckStatus, CameraSignalState, CarKey, HAL_SOCK_FILE, HalAck, HalClient, HalCommand, HalFrame,
-    IgnitionState, InputPhase, MzdInputEvent, RadioBand, ReverseSource, RotaryId, SimInject,
-    VehicleGear, VideoStandard, endpoint_path,
+    AckStatus, CameraSignalState, CarKey, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient,
+    HalCommand, HalFrame, IgnitionState, InputPhase, MzdInputEvent, RadioBand, ReverseSource,
+    RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, VehicleGear, VideoStandard, endpoint_path,
 };
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Default timeout (`10 s`) for script `wait-ready` when no explicit `timeout_ms` is given.
+pub const DEFAULT_WAIT_READY_TIMEOUT_MS: u64 = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimAction {
@@ -21,6 +26,7 @@ pub enum SimAction {
     ButtonTap(CarKey),
     SleepMs(u64),
     Screenshot(PathBuf),
+    WaitReady { timeout_ms: u64 },
 }
 
 impl SimAction {
@@ -32,7 +38,9 @@ impl SimAction {
                 HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(0, *key, true, 0))),
                 HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(0, *key, false, 0))),
             ],
-            SimAction::SleepMs(_) | SimAction::Screenshot(_) => Vec::new(),
+            SimAction::SleepMs(_) | SimAction::Screenshot(_) | SimAction::WaitReady { .. } => {
+                Vec::new()
+            }
         }
     }
 }
@@ -270,8 +278,23 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
                 .map_err(|_| format!("invalid sleep ms '{raw}'"))?;
             Ok(SimAction::SleepMs(ms))
         }
+        "wait-ready" | "wait_ready" => {
+            let timeout_ms = match tokens.get(1) {
+                Some(raw) => {
+                    let ms: u64 = raw
+                        .parse()
+                        .map_err(|_| format!("invalid wait-ready timeout_ms '{raw}'"))?;
+                    if ms == 0 {
+                        return Err("wait-ready timeout_ms must be >= 1".to_string());
+                    }
+                    ms
+                }
+                None => DEFAULT_WAIT_READY_TIMEOUT_MS,
+            };
+            Ok(SimAction::WaitReady { timeout_ms })
+        }
         other => Err(format!(
-            "unknown inject command '{other}' (try: reverse, acc, door-wake, battery, vehicle, night, dial, button, touch, bose, camera, tuner, screenshot, sleep)"
+            "unknown inject command '{other}' (try: wait-ready, reverse, acc, door-wake, battery, vehicle, night, dial, button, touch, bose, camera, tuner, screenshot, sleep)"
         )),
     }
 }
@@ -291,6 +314,52 @@ pub fn parse_script(text: &str) -> Result<Vec<SimAction>, String> {
     Ok(actions)
 }
 
+/// Wait until the Guest announces readiness (`MzdFlags::GUEST_READY` in `state.shm` or
+/// regular non-symlink `<run_dir>/healthy` written by Layer 1 upon `CmdGuestReady`), or abort
+/// promptly if `abort` is signaled (e.g. Guest process exited before becoming ready).
+pub fn wait_for_guest_ready_until(
+    run_dir: &Path,
+    timeout_ms: u64,
+    abort: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let shm_path = endpoint_path(run_dir, STATE_SHM_FILE);
+    let healthy_path = endpoint_path(run_dir, HEALTHY_FILE);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let mut reader: Option<StateShmReader> = None;
+
+    loop {
+        if abort.is_some_and(|a| a.load(Ordering::Acquire)) {
+            return Err("aborted waiting for Guest CmdGuestReady (guest exited early)".to_string());
+        }
+        if reader.is_none() {
+            reader = StateShmReader::open(&shm_path).ok();
+        }
+        let shm_ready = reader
+            .as_ref()
+            .and_then(StateShmReader::try_read)
+            .is_some_and(|s| s.is_guest_ready());
+        let file_ready = fs::symlink_metadata(&healthy_path)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false);
+        if shm_ready || file_ready {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for Guest CmdGuestReady / healthy after {timeout_ms} ms (run_dir={})",
+                run_dir.display()
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Wait until the Guest announces readiness (`MzdFlags::GUEST_READY` in `state.shm` or
+/// regular non-symlink `<run_dir>/healthy` written by Layer 1 upon `CmdGuestReady`).
+pub fn wait_for_guest_ready(run_dir: &Path, timeout_ms: u64) -> Result<(), String> {
+    wait_for_guest_ready_until(run_dir, timeout_ms, None)
+}
+
 /// Send a single `SimAction` to a running virtual CMU (`run_dir/hal.sock`).
 pub fn send_action(run_dir: &Path, action: &SimAction, timeout_ms: i32) -> Result<(), String> {
     match action {
@@ -302,45 +371,76 @@ pub fn send_action(run_dir: &Path, action: &SimAction, timeout_ms: i32) -> Resul
             let _ = capture_screenshot(run_dir, None, out_path)?;
             return Ok(());
         }
+        SimAction::WaitReady { timeout_ms: wms } => {
+            wait_for_guest_ready(run_dir, *wms)?;
+            return Ok(());
+        }
         _ => {}
     }
     let _ = run_actions(run_dir, std::slice::from_ref(action), timeout_ms)?;
     Ok(())
 }
 
-/// Execute a sequence of actions over a single persistent `hal.sock` connection.
+/// Execute a sequence of actions over a lazily opened persistent `hal.sock` connection.
 pub fn run_actions(
     run_dir: &Path,
     actions: &[SimAction],
     timeout_ms: i32,
 ) -> Result<usize, String> {
+    run_actions_cancelable(run_dir, actions, timeout_ms, None)
+}
+
+/// Execute a sequence of actions over a lazily opened persistent `hal.sock` connection,
+/// aborting promptly between steps / during `wait-ready` / `sleep` if `abort` is signaled.
+pub fn run_actions_cancelable(
+    run_dir: &Path,
+    actions: &[SimAction],
+    timeout_ms: i32,
+    abort: Option<&AtomicBool>,
+) -> Result<usize, String> {
     if actions.is_empty() {
         return Ok(0);
     }
     let hal_path = endpoint_path(run_dir, HAL_SOCK_FILE);
-    let mut client = HalClient::connect(&hal_path)
-        .map_err(|e| format!("connect {}: {e}", hal_path.display()))?;
-    client
-        .set_nonblocking(true)
-        .map_err(|e| format!("set_nonblocking {}: {e}", hal_path.display()))?;
-
+    let mut client: Option<HalClient> = None;
     let timeout = Duration::from_millis(timeout_ms.max(100) as u64);
     let mut req_id = 1000u32;
     let mut executed = 0usize;
+
     for action in actions {
+        if abort.is_some_and(|a| a.load(Ordering::Acquire)) {
+            return Ok(executed);
+        }
         match action {
             SimAction::SleepMs(ms) => {
-                thread::sleep(Duration::from_millis(*ms));
+                let end = Instant::now() + Duration::from_millis(*ms);
+                while Instant::now() < end {
+                    if abort.is_some_and(|a| a.load(Ordering::Acquire)) {
+                        return Ok(executed);
+                    }
+                    let rem = end.saturating_duration_since(Instant::now());
+                    thread::sleep(rem.min(Duration::from_millis(10)));
+                }
             }
             SimAction::Screenshot(out_path) => {
                 let _ = capture_screenshot(run_dir, None, out_path)?;
             }
+            SimAction::WaitReady { timeout_ms: wms } => {
+                wait_for_guest_ready_until(run_dir, *wms, abort)?;
+            }
             _ => {
+                if client.is_none() {
+                    let c = HalClient::connect(&hal_path)
+                        .map_err(|e| format!("connect {}: {e}", hal_path.display()))?;
+                    c.set_nonblocking(true)
+                        .map_err(|e| format!("set_nonblocking {}: {e}", hal_path.display()))?;
+                    client = Some(c);
+                }
+                let cli = client.as_mut().expect("hal client initialized");
                 for cmd in action.to_commands() {
-                    client
-                        .send_cmd(req_id, true, cmd)
+                    cli.send_cmd(req_id, true, cmd)
                         .map_err(|e| format!("send CmdSimInject: {e}"))?;
-                    let ack = recv_ack_with_timeout(&mut client, req_id, timeout)?;
+                    let ack = recv_ack_with_timeout(cli, req_id, timeout)?;
                     if ack.status != AckStatus::Ok {
                         return Err(format!(
                             "CmdSimInject rejected by virtual CMU ({:?}: {})",

@@ -13,13 +13,13 @@ use std::ptr;
 
 pub const INPUT_FLAG_SIM: u8 = 1 << 0;
 pub const INPUT_FLAG_REPEAT: u8 = 1 << 1;
+/// Factual observation bit: Layer 1 woke a dimmed/off display on this input event.
+/// Guests decide policy (e.g. ignore first wake tap or act on it directly).
 pub const INPUT_FLAG_WAKE_CONSUMED: u8 = 1 << 2;
 pub const INPUT_FLAG_REVERSE_ACTIVE: u8 = 1 << 3;
 pub const INPUT_FLAG_STEALTH_DARK: u8 = 1 << 4;
-/// Layer 1 (`mzdd`) already applied this input directly to hardware (e.g., `RotaryId::Volume`,
-/// `CarKey::SwcVolUp`, `CarKey::SwcVolDown`, `CarKey::SwcMute`). Guests MUST NOT re-send
-/// `CmdAdjustVolume`/`CmdSetMute` when this bit is set.
-pub const INPUT_FLAG_L1_CONSUMED: u8 = 1 << 5;
+// Bit 5 is reserved (retired `INPUT_FLAG_L1_CONSUMED` in v0.4.0: Layer 1 consumes hardware
+// volume/mute controls below the API and never emits them on `/run/mzd/input.sock`).
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,6 +45,9 @@ impl TryFrom<u8> for InputKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RotaryId {
     Commander = 0,
+    /// Hardware volume knob (used internally by Layer-1 hardware adapters & `SimInject::Input`;
+    /// consumed by Layer 1 into `state.shm` + `EvtAudio` + `EvtVolumeUi`, NEVER emitted on
+    /// `/run/mzd/input.sock`).
     Volume = 1,
 }
 
@@ -72,8 +75,11 @@ pub enum CarKey {
     CommanderDown = 7,
     CommanderLeft = 8,
     CommanderRight = 9,
+    /// Steering-wheel Vol+ (Layer-1 consumed into `state.shm` + `EvtVolumeUi`; internal / `SimInject` only, never emitted on `input.sock`).
     SwcVolUp = 10,
+    /// Steering-wheel Vol- (Layer-1 consumed into `state.shm` + `EvtVolumeUi`; internal / `SimInject` only, never emitted on `input.sock`).
     SwcVolDown = 11,
+    /// Steering-wheel / console volume-knob Mute (Layer-1 consumed into `state.shm` + `EvtVolumeUi`; internal / `SimInject` only, never emitted on `input.sock`).
     SwcMute = 12,
     SwcTrackNext = 13,
     SwcTrackPrev = 14,
@@ -201,6 +207,18 @@ impl MzdInputEvent {
             y,
             seq,
         }
+    }
+
+    /// Returns `true` if this event represents a hardware volume/mute control (`RotaryId::Volume`,
+    /// `CarKey::SwcVolUp`, `CarKey::SwcVolDown`, `CarKey::SwcMute`) that Layer 1 consumes below
+    /// the API into `state.shm` + `EvtAudio` + `EvtVolumeUi` and NEVER emits on `/run/mzd/input.sock`.
+    #[inline]
+    pub const fn is_l1_volume_control(&self) -> bool {
+        (self.kind == InputKind::Rotary as u8 && self.code == RotaryId::Volume as u8)
+            || (self.kind == InputKind::Button as u8
+                && (self.code == CarKey::SwcVolUp as u8
+                    || self.code == CarKey::SwcVolDown as u8
+                    || self.code == CarKey::SwcMute as u8))
     }
 
     #[inline]
@@ -590,6 +608,15 @@ mod tests {
             assert_eq!(key as u8, code);
         }
         assert!(CarKey::try_from(18).is_err());
+
+        // Verify canonical L1-consumed volume/mute control classification.
+        assert!(MzdInputEvent::rotary(0, RotaryId::Volume, 1, 0).is_l1_volume_control());
+        assert!(!MzdInputEvent::rotary(0, RotaryId::Commander, 1, 0).is_l1_volume_control());
+        assert!(MzdInputEvent::button(0, CarKey::SwcVolUp, true, 0).is_l1_volume_control());
+        assert!(MzdInputEvent::button(0, CarKey::SwcVolDown, true, 0).is_l1_volume_control());
+        assert!(MzdInputEvent::button(0, CarKey::SwcMute, false, 0).is_l1_volume_control());
+        assert!(!MzdInputEvent::button(0, CarKey::Home, true, 0).is_l1_volume_control());
+        assert!(!MzdInputEvent::touch(0, 0, InputPhase::Down, 100, 100, 0).is_l1_volume_control());
 
         drop(cli);
         drop(srv);

@@ -1007,6 +1007,9 @@ mod tests {
                 prewake_active: false,
                 stealth_dark: false,
                 quiescing: false,
+                power_hold_active: true,
+                battery_fresh: true,
+                power_phase: mzd_protocol::PowerPhase::Running,
             }),
             HalFrame::Event(HalEvent::DoorUnlockWake),
             HalFrame::Event(HalEvent::ShutdownRequested {
@@ -1065,7 +1068,7 @@ mod tests {
                 level: 28,
                 max_level: 63,
                 music_muted: true,
-                show_overlay: true,
+                user_initiated: true,
                 event_origin: mzd_protocol::VolumeEventOrigin::UserMute,
             })),
             HalFrame::Event(HalEvent::YieldDrmMaster {

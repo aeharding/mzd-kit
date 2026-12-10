@@ -65,19 +65,54 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_GUEST_ROOT_DIR        "/var/lib/mzd/guest"
 #define MZD_ENV_SIM_DISPLAY_SHM   "MZD_SIM_DISPLAY_SHM" /* simulator-only (mzd-vm), never on car */
 
-#define MZD_PROTOCOL_VERSION         1u
-#define MZD_MAX_HAL_PAYLOAD_BYTES    16384u
-#define MZD_MAX_VPU_FRAME_BYTES      4194304u /* 4 MiB */
-#define MZD_MAX_DMABUF_FDS           16u
-#define MZD_MAX_PLAUSIBLE_BATT_MV    20000u
+#define MZD_PROTOCOL_VERSION           1u
+#define MZD_MAX_HAL_PAYLOAD_BYTES      16384u
+#define MZD_MAX_VPU_FRAME_BYTES        4194304u /* 4 MiB */
+#define MZD_MAX_DMABUF_FDS             16u
+#define MZD_MIN_PLAUSIBLE_BATT_MV      5000u
+#define MZD_MAX_PLAUSIBLE_BATT_MV      20000u
+#define MZD_CRITICAL_BATTERY_MV        11500u
+#define MZD_LOW_BATTERY_CUTOFF_MV      11900u
+#define MZD_LOW_BATTERY_HYSTERESIS_MV  150u
+#define MZD_UNCALIBRATED_POWER_HOLD_MS 45000u
+#define MZD_BATTERY_FRESH_TTL_MS       15000u
 
-#define MZD_ACC_OFF_POWER_CUT_MS     410u
-#define MZD_GUEST_QUIESCE_BUDGET_MS  250u
-#define MZD_MAX_POWER_HOLD_MS        50000u
-#define MZD_VIP_POWER_CUT_CEILING_MS 53000u
-#define MZD_WDI_PERIOD_MS            400u
-#define MZD_NAV_SILENCE_HOLD_MS      180u
-#define MZD_ESCAPE_HATCH_HOLD_MS     5000u
+#define MZD_ACC_OFF_POWER_CUT_MS       410u
+#define MZD_GUEST_QUIESCE_BUDGET_MS    250u
+#define MZD_MAX_POWER_HOLD_MS          50000u
+#define MZD_VIP_POWER_CUT_CEILING_MS   53000u
+#define MZD_WDI_PERIOD_MS              400u
+#define MZD_NAV_SILENCE_HOLD_MS        180u
+#define MZD_ESCAPE_HATCH_HOLD_MS       5000u
+#define MZD_DRM_YIELD_TIMEOUT_MS       150u
+#define MZD_CRASH_LOOP_BANNER_THRESHOLD 3u
+
+#define MZD_AMP_MAX_VOLUME_BOSE        63u
+#define MZD_AMP_MAX_VOLUME_STANDARD    100u
+#define MZD_PROMPT_MIN_VOLUME          4u
+#define MZD_STICKY_LATCH_MS            2500u
+
+#define MZD_BRIGHTNESS_STEP_MIN        (-5)
+#define MZD_BRIGHTNESS_STEP_MAX        5
+
+#define MZD_FM_NA_MIN_KHZ              87700u
+#define MZD_FM_NA_MAX_KHZ              107900u
+#define MZD_FM_NA_STEP_KHZ             200u
+#define MZD_AM_NA_MIN_KHZ              530u
+#define MZD_AM_NA_MAX_KHZ              1710u
+#define MZD_AM_NA_STEP_KHZ             10u
+#define MZD_FM_EU_MIN_KHZ              87500u
+#define MZD_FM_EU_MAX_KHZ              108000u
+#define MZD_FM_EU_STEP_KHZ             100u
+#define MZD_AM_EU_MIN_KHZ              531u
+#define MZD_AM_EU_MAX_KHZ              1602u
+#define MZD_AM_EU_STEP_KHZ             9u
+#define MZD_FM_JP_MIN_KHZ              76000u
+#define MZD_FM_JP_MAX_KHZ              95000u
+#define MZD_FM_JP_STEP_KHZ             100u
+#define MZD_AM_JP_MIN_KHZ              522u
+#define MZD_AM_JP_MAX_KHZ              1629u
+#define MZD_AM_JP_STEP_KHZ             9u
 
 /* ── 1. /run/mzd/state.shm (64-byte MZDS Atomic Seqlock) ─────────────────── */
 
@@ -104,6 +139,8 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_FLAG_GUEST_READY       (1u << 16)
 #define MZD_FLAG_BT_PAIRING_ACTIVE (1u << 17)
 #define MZD_FLAG_CRASH_RECOVERY    (1u << 18)
+#define MZD_FLAG_POWER_HOLD_ACTIVE (1u << 19)
+#define MZD_FLAG_BATTERY_FRESH     (1u << 20)
 
 #define MZD_STREAM_MEDIA     0u
 #define MZD_STREAM_NAV       1u
@@ -131,6 +168,13 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_BOOT_VIP_READY    1u
 #define MZD_BOOT_NORMAL_MODE  2u
 
+#define MZD_POWER_PHASE_RUNNING          0u
+#define MZD_POWER_PHASE_PREWAKE          1u
+#define MZD_POWER_PHASE_ACC_OFF_DEBOUNCE 2u
+#define MZD_POWER_PHASE_POWER_HOLD       3u
+#define MZD_POWER_PHASE_QUIESCING        4u
+#define MZD_POWER_PHASE_POWERING_DOWN    5u
+
 struct mzd_state_shm {
     MZD_ALIGN64 uint8_t magic[4]; /* 0..4   "MZDS" (64-byte struct alignment) */
     uint16_t version;             /* 4..6   1 */
@@ -150,7 +194,7 @@ struct mzd_state_shm {
     uint8_t  ignition;            /* 36     MZD_IGN_* */
     uint8_t  camera_sig_state;    /* 37     MZD_CAM_SIG_* */
     uint8_t  boot_phase;          /* 38     MZD_BOOT_* */
-    uint8_t  _pad;                /* 39     0 */
+    uint8_t  power_phase;         /* 39     MZD_POWER_PHASE_* */
     uint8_t  _reserved[24];       /* 40..64 zero-filled */
 };
 
@@ -189,10 +233,10 @@ struct mzd_state_shm {
 
 #define MZD_INPUT_FLAG_SIM            (1u << 0)
 #define MZD_INPUT_FLAG_REPEAT         (1u << 1)
-#define MZD_INPUT_FLAG_WAKE_CONSUMED  (1u << 2)
+#define MZD_INPUT_FLAG_WAKE_CONSUMED  (1u << 2) /* factual: L1 woke dimmed/off display on this input */
 #define MZD_INPUT_FLAG_REVERSE_ACTIVE (1u << 3)
 #define MZD_INPUT_FLAG_STEALTH_DARK   (1u << 4)
-#define MZD_INPUT_FLAG_L1_CONSUMED    (1u << 5)
+/* bit 5 reserved (retired MZD_INPUT_FLAG_L1_CONSUMED: L1 never forwards volume/mute on input.sock) */
 
 struct mzd_input_event {
     uint32_t ts_ms;  /* 0..4   CLOCK_MONOTONIC ms (wrapping u32) */
@@ -264,7 +308,7 @@ struct mzd_input_event {
 #define MZD_OP_CMD_CLAIM_DRM_MASTER   0x0115u
 #define MZD_OP_CMD_SET_NIGHT_TRIM     0x0116u
 #define MZD_OP_CMD_DRM_YIELDED        0x0117u
-#define MZD_OP_CMD_REVERSE_PRESENTED  0x0118u
+/* 0x0118 reserved (retired MZD_OP_CMD_REVERSE_PRESENTED in v0.4.0) */
 #define MZD_OP_CMD_TUNE_RADIO         0x0120u
 #define MZD_OP_CMD_SEEK_RADIO         0x0121u
 #define MZD_OP_CMD_SET_HUD_NAV        0x0130u
@@ -337,6 +381,22 @@ struct mzd_input_event {
 #define MZD_EQ_CENTERPOINT  5u
 #define MZD_EQ_AUDIOPILOT   6u
 
+/* Canonical Audio EQ inclusive wire bounds (single source of truth) */
+#define MZD_EQ_BASS_MIN        (-6)
+#define MZD_EQ_BASS_MAX        6
+#define MZD_EQ_TREBLE_MIN      (-6)
+#define MZD_EQ_TREBLE_MAX      6
+#define MZD_EQ_FADE_MIN        (-8)
+#define MZD_EQ_FADE_MAX        8
+#define MZD_EQ_BALANCE_MIN     (-8)
+#define MZD_EQ_BALANCE_MAX     8
+#define MZD_EQ_SPEED_VOL_MIN   0
+#define MZD_EQ_SPEED_VOL_MAX   7
+#define MZD_EQ_CENTERPOINT_MIN 0
+#define MZD_EQ_CENTERPOINT_MAX 1
+#define MZD_EQ_AUDIOPILOT_MIN  0
+#define MZD_EQ_AUDIOPILOT_MAX  1
+
 #define MZD_STORAGE_MEMORY    0u
 #define MZD_STORAGE_BOOT1     1u
 #define MZD_STORAGE_REMOVABLE 2u
@@ -395,7 +455,7 @@ struct mzd_input_event {
 #define MZD_REGION_EUROPE        2u
 #define MZD_REGION_JAPAN         3u
 
-/* GuestReady capability bitmask (fail-safe default: 0) */
+/* GuestReady capability bitmask (fail-safe default: 0; bit 0 = Guest owns Reverse rendering) */
 #define MZD_GUEST_CAP_REVERSE_RENDER (1u << 0)
 
 /* EvtYieldDrmMaster reasons */
@@ -500,9 +560,10 @@ struct mzd_evt_display {
 
 struct mzd_evt_power {
     uint8_t  ignition;     /* 0 MZD_IGN_* */
-    uint8_t  flags;        /* 1 bit0=acc_on, bit1=prewake, bit2=stealth_dark, bit3=quiescing */
+    uint8_t  flags;        /* 1 bit0=acc_on, bit1=prewake, bit2=stealth_dark, bit3=quiescing, bit4=power_hold_active, bit5=battery_fresh */
     uint16_t battery_mv;   /* 2..4 0=unknown/invalid, else <= 20000 */
-    uint8_t  _reserved[4]; /* 4..8 0 */
+    uint8_t  power_phase;  /* 4 MZD_POWER_PHASE_* */
+    uint8_t  _reserved[3]; /* 5..8 0 */
 };
 
 struct mzd_evt_shutdown {
@@ -568,7 +629,7 @@ struct mzd_evt_volume_ui {
     uint8_t level;          /* 2 0..=max_level */
     uint8_t max_level;      /* 3 63 or 100 */
     uint8_t music_muted;    /* 4 0 or 1 */
-    uint8_t show_overlay;   /* 5 0 or 1 */
+    uint8_t user_initiated; /* 5 1=driver-initiated change, 0=silent HW/amp sync */
     uint8_t event_origin;   /* 6 MZD_VOL_ORIGIN_* */
     uint8_t _pad0;          /* 7 0 */
 };
@@ -756,6 +817,7 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, backlight_pct) == 30, "backligh
 MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, scrim_alpha) == 31, "scrim_alpha offset must be 31");
 MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, volume) == 32, "volume offset must be 32");
 MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, boot_phase) == 38, "boot_phase offset must be 38");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, power_phase) == 39, "power_phase offset must be 39");
 MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, _reserved) == 40, "_reserved offset must be 40");
 
 MZD_STATIC_ASSERT(sizeof(struct mzd_input_event) == 16, "mzd_input_event must be 16 bytes");
@@ -785,6 +847,7 @@ MZD_STATIC_ASSERT(sizeof(struct mzd_evt_camera) == 4, "mzd_evt_camera must be 4 
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_audio) == 12, "mzd_evt_audio must be 12 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_display) == 8, "mzd_evt_display must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_power) == 8, "mzd_evt_power must be 8 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_power, power_phase) == 4, "evt_power power_phase offset must be 4");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_shutdown) == 8, "mzd_evt_shutdown must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_watchdog) == 16, "mzd_evt_watchdog must be 16 bytes");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_watchdog, uptime_ms) == 8, "uptime_ms offset must be 8");

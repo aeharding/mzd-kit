@@ -3,35 +3,26 @@
 
 use crate::bus::HwBusCommand;
 use mzd_protocol::{
-    AckStatus, CapabilitySupport, HalEvent, HudGuidanceSource, RadioBand, VehicleSettingDescriptor,
-    VehicleSettingKey, VehicleSettingValue,
+    AckStatus, CapabilitySupport, HalEvent, HudGuidanceSource, RadioBand, VehicleRegion,
+    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ,
+    AM_NA_STEP_KHZ, FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ,
 };
 use std::collections::BTreeMap;
 
-pub const FM_MIN_KHZ: u32 = 87_700;
-pub const FM_MAX_KHZ: u32 = 107_900;
-pub const FM_STEP_KHZ: u32 = 200;
-pub const AM_MIN_KHZ: u32 = 530;
-pub const AM_MAX_KHZ: u32 = 1_710;
-pub const AM_STEP_KHZ: u32 = 10;
+pub const FM_MIN_KHZ: u32 = FM_NA_MIN_KHZ;
+pub const FM_MAX_KHZ: u32 = FM_NA_MAX_KHZ;
+pub const FM_STEP_KHZ: u32 = FM_NA_STEP_KHZ;
+pub const AM_MIN_KHZ: u32 = AM_NA_MIN_KHZ;
+pub const AM_MAX_KHZ: u32 = AM_NA_MAX_KHZ;
+pub const AM_STEP_KHZ: u32 = AM_NA_STEP_KHZ;
 
 pub const fn is_valid_frequency(band: RadioBand, freq_khz: u32) -> bool {
-    match band {
-        RadioBand::Fm => {
-            freq_khz >= FM_MIN_KHZ
-                && freq_khz <= FM_MAX_KHZ
-                && (freq_khz - FM_MIN_KHZ) % FM_STEP_KHZ == 0
-        }
-        RadioBand::Am => {
-            freq_khz >= AM_MIN_KHZ
-                && freq_khz <= AM_MAX_KHZ
-                && (freq_khz - AM_MIN_KHZ) % AM_STEP_KHZ == 0
-        }
-    }
+    band.is_valid_frequency(VehicleRegion::NorthAmerica, freq_khz)
 }
 
 #[derive(Debug, Clone)]
 pub struct TunerController {
+    pub region: VehicleRegion,
     pub band: RadioBand,
     pub freq_khz: u32,
     pub station: Option<String>,
@@ -45,9 +36,20 @@ pub struct TunerController {
 
 impl Default for TunerController {
     fn default() -> Self {
+        Self::with_region(VehicleRegion::NorthAmerica)
+    }
+}
+
+impl TunerController {
+    pub fn with_region(region: VehicleRegion) -> Self {
+        let freq_khz = match region {
+            VehicleRegion::Japan => 80_000,
+            _ => 89_900,
+        };
         Self {
+            region,
             band: RadioBand::Fm,
-            freq_khz: 89_900,
+            freq_khz,
             station: None,
             radio_text: None,
             pty: None,
@@ -57,15 +59,13 @@ impl Default for TunerController {
             bus_tx_enabled: false,
         }
     }
-}
 
-impl TunerController {
     pub fn tune(
         &mut self,
         band: RadioBand,
         freq_khz: u32,
     ) -> Result<Option<HwBusCommand>, AckStatus> {
-        if !is_valid_frequency(band, freq_khz) {
+        if !band.is_valid_frequency(self.region, freq_khz) {
             return Err(AckStatus::InvalidValue);
         }
         self.band = band;
@@ -79,21 +79,7 @@ impl TunerController {
     }
 
     pub fn seek(&mut self, up: bool) -> Option<HwBusCommand> {
-        let (min, max, step) = match self.band {
-            RadioBand::Fm => (FM_MIN_KHZ, FM_MAX_KHZ, FM_STEP_KHZ),
-            RadioBand::Am => (AM_MIN_KHZ, AM_MAX_KHZ, AM_STEP_KHZ),
-        };
-        self.freq_khz = if up {
-            if self.freq_khz + step > max {
-                min
-            } else {
-                self.freq_khz + step
-            }
-        } else if self.freq_khz < min + step {
-            max
-        } else {
-            self.freq_khz - step
-        };
+        self.freq_khz = self.band.step_frequency(self.region, self.freq_khz, up);
         self.station = None;
         self.radio_text = None;
         self.bus_tx_enabled

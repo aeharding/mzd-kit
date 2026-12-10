@@ -49,8 +49,15 @@ pub const HEALTHY_FILE: &str = "healthy";
 pub const MAX_HAL_PAYLOAD_BYTES: usize = 16 * 1024;
 /// Hard upper bound on a single H.264 Annex-B frame on `vpu-stream.sock` (`4 MiB`).
 pub const MAX_VPU_FRAME_BYTES: usize = 4 * 1024 * 1024;
-/// Upper bound of plausible 12 V automotive rail readings (`20.0 V`).
+/// Lower & upper bounds of plausible 12 V automotive rail readings (`5.0 V ..= 20.0 V`).
+pub const MIN_PLAUSIBLE_BATTERY_MV: u16 = 5_000;
 pub const MAX_PLAUSIBLE_BATTERY_MV: u16 = 20_000;
+/// Battery protection thresholds & freshness TTL (mV / ms).
+pub const CRITICAL_BATTERY_MV: u16 = 11_500;
+pub const LOW_BATTERY_CUTOFF_MV: u16 = 11_900;
+pub const LOW_BATTERY_HYSTERESIS_MV: u16 = 150;
+pub const UNCALIBRATED_POWER_HOLD_MS: u32 = 45_000;
+pub const BATTERY_FRESH_TTL_MS: u32 = 15_000;
 
 /// Hardware timing ceilings encapsulated by `mzd-kit` (milliseconds).
 pub const ACC_OFF_POWER_CUT_MS: u32 = 410;
@@ -60,6 +67,57 @@ pub const VIP_POWER_CUT_CEILING_MS: u32 = 53_000;
 pub const WDI_PERIOD_MS: u32 = 400;
 pub const NAV_SILENCE_HOLD_MS: u32 = 180;
 pub const ESCAPE_HATCH_HOLD_MS: u32 = 5_000;
+
+/// Reverse / DRM master handover & recovery budgets (milliseconds).
+pub const DRM_YIELD_TIMEOUT_MS: u32 = 150;
+/// Consecutive crashes before `CmdGuestReady` that arm the Layer-1 recovery banner.
+pub const CRASH_LOOP_BANNER_THRESHOLD: u8 = 3;
+
+/// Canonical Layer-1 audio stream ceilings and latch timing.
+pub const AMP_MAX_VOLUME_BOSE: u8 = 63;
+pub const AMP_MAX_VOLUME_STANDARD: u8 = 100;
+pub const PROMPT_MIN_VOLUME: u8 = 4;
+pub const STICKY_LATCH_MS: u32 = 2_500;
+
+/// Canonical Mazda Stock `74.00.324A` 11-step brightness/night-trim range (`-5..=+5`).
+pub const BRIGHTNESS_STEP_MIN: i8 = -5;
+pub const BRIGHTNESS_STEP_MAX: i8 = 5;
+
+/// Convert a signed Stock `-5..=+5` display trim step to a normalized `0..=100` percentage
+/// (`-5 -> 0`, `0 -> 50`, `+5 -> 100`).
+#[inline]
+pub const fn brightness_step_to_percent(step: i8) -> u8 {
+    let clamped = if step < BRIGHTNESS_STEP_MIN {
+        BRIGHTNESS_STEP_MIN
+    } else if step > BRIGHTNESS_STEP_MAX {
+        BRIGHTNESS_STEP_MAX
+    } else {
+        step
+    };
+    ((clamped + 5) * 10) as u8
+}
+
+/// Canonical regional FM/AM radio frequency grids (kHz).
+pub const FM_NA_MIN_KHZ: u32 = 87_700;
+pub const FM_NA_MAX_KHZ: u32 = 107_900;
+pub const FM_NA_STEP_KHZ: u32 = 200;
+pub const AM_NA_MIN_KHZ: u32 = 530;
+pub const AM_NA_MAX_KHZ: u32 = 1_710;
+pub const AM_NA_STEP_KHZ: u32 = 10;
+
+pub const FM_EU_MIN_KHZ: u32 = 87_500;
+pub const FM_EU_MAX_KHZ: u32 = 108_000;
+pub const FM_EU_STEP_KHZ: u32 = 100;
+pub const AM_EU_MIN_KHZ: u32 = 531;
+pub const AM_EU_MAX_KHZ: u32 = 1_602;
+pub const AM_EU_STEP_KHZ: u32 = 9;
+
+pub const FM_JP_MIN_KHZ: u32 = 76_000;
+pub const FM_JP_MAX_KHZ: u32 = 95_000;
+pub const FM_JP_STEP_KHZ: u32 = 100;
+pub const AM_JP_MIN_KHZ: u32 = 522;
+pub const AM_JP_MAX_KHZ: u32 = 1_629;
+pub const AM_JP_STEP_KHZ: u32 = 9;
 
 /// Resolve the active `/run/mzd` runtime directory (`$MZD_RUN_DIR` or `/run/mzd`).
 pub fn runtime_dir() -> PathBuf {
@@ -119,16 +177,16 @@ pub use hal::{
     tlv_tags, AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, BluetoothDevice,
     CapabilitySupport, DrmYieldReason, GuestStorageBacking, GuestStorageInfo, HalAck, HalClient,
     HalCommand, HalConn, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, HalServer,
-    HudGuidanceSource, IgnitionState, InterlockBlock, MzdHalHdr, NightModePolicy, ProtocolError,
-    RadioBand, ReverseSource, ShutdownReason, SimInject, VehicleGear, VehicleRegion,
+    HudGuidanceSource, IgnitionState, InterlockBlock, MzdHalHdr, NightModePolicy, PowerPhase,
+    ProtocolError, RadioBand, ReverseSource, ShutdownReason, SimInject, VehicleGear, VehicleRegion,
     VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
     VolumeEventOrigin, VolumeUiEvent, GUEST_CAP_REVERSE_RENDER, MZD_HAL_HDR_SIZE,
     MZD_HAL_MAGIC_VER,
 };
 pub use input::{
     CarKey, InputClient, InputKind, InputPhase, InputServer, MzdInputEvent, RotaryId,
-    INPUT_FLAG_L1_CONSUMED, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
-    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
+    INPUT_FLAG_WAKE_CONSUMED,
 };
 pub use shm::{
     MzdFlags, MzdStateShm, StateShmReader, StateShmWriter, StateSnapshot, MZD_STATE_MAGIC,

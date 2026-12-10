@@ -43,6 +43,10 @@ impl MzdFlags {
     pub const BT_PAIRING_ACTIVE: u32 = 1 << 17;
     /// Crash-loop recovery banner is displayed via `mzdd` DRM failover.
     pub const CRASH_RECOVERY: u32 = 1 << 18;
+    /// Layer 1 is currently asserting hardware `POWER_HOLD` (`0x0043`).
+    pub const POWER_HOLD_ACTIVE: u32 = 1 << 19;
+    /// `battery_mv` was observed within `BATTERY_FRESH_TTL_MS` (valid & fresh).
+    pub const BATTERY_FRESH: u32 = 1 << 20;
 }
 
 /// Exact 64-byte shared-memory C-ABI layout (`struct mzd_state_shm`).
@@ -67,7 +71,7 @@ pub struct MzdStateShm {
     pub ignition: u8,
     pub camera_sig_state: u8,
     pub boot_phase: u8,
-    pub _pad: u8,
+    pub power_phase: u8,
     pub _reserved: [u8; 24],
 }
 
@@ -93,7 +97,7 @@ const _: () = {
     assert!(offset_of!(MzdStateShm, ignition) == 36);
     assert!(offset_of!(MzdStateShm, camera_sig_state) == 37);
     assert!(offset_of!(MzdStateShm, boot_phase) == 38);
-    assert!(offset_of!(MzdStateShm, _pad) == 39);
+    assert!(offset_of!(MzdStateShm, power_phase) == 39);
     assert!(offset_of!(MzdStateShm, _reserved) == 40);
 };
 
@@ -118,7 +122,7 @@ impl Default for MzdStateShm {
             ignition: 0,
             camera_sig_state: 0,
             boot_phase: 0,
-            _pad: 0,
+            power_phase: 0,
             _reserved: [0; 24],
         }
     }
@@ -181,6 +185,16 @@ impl MzdStateShm {
     }
 
     #[inline]
+    pub fn is_power_hold_active(&self) -> bool {
+        self.has_flag(MzdFlags::POWER_HOLD_ACTIVE)
+    }
+
+    #[inline]
+    pub fn is_battery_fresh(&self) -> bool {
+        self.has_flag(MzdFlags::BATTERY_FRESH)
+    }
+
+    #[inline]
     pub fn speed_kph(&self) -> f32 {
         f32::from(self.speed_kph_x10) * 0.1
     }
@@ -228,7 +242,7 @@ impl MzdStateShm {
             bytes[36] = self.ignition;
             bytes[37] = self.camera_sig_state;
             bytes[38] = self.boot_phase;
-            bytes[39] = self._pad;
+            bytes[39] = self.power_phase;
             bytes[40..64].copy_from_slice(&self._reserved);
             let mut words = [0u32; 16];
             for (i, chunk) in bytes.chunks_exact(4).enumerate() {
@@ -278,7 +292,7 @@ impl MzdStateShm {
                 ignition: bytes[36],
                 camera_sig_state: bytes[37],
                 boot_phase: bytes[38],
-                _pad: bytes[39],
+                power_phase: bytes[39],
                 _reserved: reserved,
             }
         }
@@ -468,7 +482,6 @@ impl StateShmWriter {
         normalized.magic = MZD_STATE_MAGIC;
         normalized.version = MZD_STATE_VERSION;
         normalized.size_bytes = MZD_STATE_SIZE;
-        normalized._pad = 0;
 
         let words: &[AtomicU32; 16] = unsafe { &*(self.ptr as *const [AtomicU32; 16]) };
         let odd_seq = self.seq.wrapping_add(1) | 1;
@@ -677,6 +690,7 @@ mod tests {
             ignition: 2,
             camera_sig_state: 2,
             boot_phase: 3,
+            power_phase: 2,
             ..Default::default()
         };
         snap._reserved[0] = 0x5A;

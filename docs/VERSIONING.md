@@ -20,8 +20,8 @@
 | `mzd-kit-base` (`mzd-kit.lock` `kit_version`) | Wire ABI | Compatible `mzd-protocol` / `mzd-dmabuf-egl` | Compatible `mzd-display` | Status & Notes |
 | --- | --- | --- | --- | --- |
 | **`< 0.2.0`** *(pre-release bootstrap)* | Pre-v1 | *(legacy / incompatible)* | *(unsupported)* | Predates finalized Fork A/B/C pure-binary `PROTOCOL_V1`. `mzd-pack` and `mzd-check` emit `BASE_PRE_PROTOCOL_V1`. Upgrade to `>= 0.2.0`. |
-| **`0.2.0`** *(current GitHub Release)* | **`PROTOCOL_V1`** | **`0.2.x`**, **`0.3.x`** | **`0.3.x`** *(when published)* | **Recommended pairing.** `mzd-protocol 0.3.0` added simulator-only `display_shm` and tightened `CmdGuestReady` to strict 4-byte `{ caps: u32 }` (already emitted on wire by `0.2.0`). Zero warnings in `mzd-pack`/`mzd-check`. |
-| **Upcoming `0.4.x`** *(contract normalization)* | **`PROTOCOL_V1`** *(exact floor noted in release notes)* | Documented in the `0.4.0` release notes | Documented in the `0.4.0` release notes | Any crate minor that requires new `mzdd` opcodes/behavior will document its exact minimum `mzd-kit-base` release in this matrix and in `mzd-pack`/`mzd-check` rules. |
+| **`0.2.0`** *(current GitHub Release)* | **`PROTOCOL_V1`** | **`0.2.x`**, **`0.3.x`** | **`0.3.x`** | **Legacy `v0.2.0` pairing.** `mzd-protocol 0.3.0` added simulator-only `display_shm` and tightened `CmdGuestReady` to strict 4-byte `{ caps: u32 }` (already emitted on wire by `0.2.0`). Zero warnings in `mzd-pack`/`mzd-check`. |
+| **`0.4.0`** *(normalized `PROTOCOL_V1`)* | **`PROTOCOL_V1`** | **`0.4.x`** | **`0.4.x`** | **Normalized contract (`#9`).** Stops emitting L1-consumed volume/mute events on `input.sock` (retires `INPUT_FLAG_L1_CONSUMED`), trusts live `CAP_REVERSE_RENDER=1` Guests (retires `CmdReversePresented`), renames `EvtVolumeUi.show_overlay` → `user_initiated` (same wire byte 5), adds `PowerPhase` + `POWER_HOLD_ACTIVE`/`BATTERY_FRESH` in existing reserved bytes, and pairs with `mzd-conformance`-verified `mzd-vm`. |
 
 ### Why `mzd-kit-base v0.2.0` + `mzd-protocol 0.3.0` Is 100% Valid
 

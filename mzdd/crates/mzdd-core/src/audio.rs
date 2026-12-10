@@ -4,12 +4,13 @@
 use crate::bus::HwBusCommand;
 use crate::prefs::HwPrefs;
 use mzd_protocol::{
-    AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, CapabilitySupport, HalEvent,
-    VolumeEventOrigin, VolumeUiEvent,
+    AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, HalEvent, VolumeEventOrigin,
+    VolumeUiEvent, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD,
+    PROMPT_MIN_VOLUME as PROTO_PROMPT_MIN_VOL, STICKY_LATCH_MS as PROTO_STICKY_LATCH_MS,
 };
 use std::collections::BTreeMap;
 
-pub const AMP_MAX_VOLUME: u8 = 63;
+pub const AMP_MAX_VOLUME: u8 = AMP_MAX_VOLUME_BOSE;
 pub const MUTE_TYPE_SOFT: u8 = 0x01;
 pub const MUTE_TYPE_EVENT: u8 = 0x02;
 
@@ -22,20 +23,17 @@ pub const LAST_MODE_SRC_CARPLAY: u8 = 0x23;
 /// Wait timeout for `0x0242` (`LastModeStatus`) after VBS Ready before falling back to `off_src = 0x00`.
 pub const TAU_LAST_MODE_WAIT_TIMEOUT_MS: u64 = 600;
 /// Sticky volume-knob latch window (`2500 ms`) after a prompt/call ends.
-pub const STICKY_LATCH_MS: u64 = 2_500;
+pub const STICKY_LATCH_MS: u64 = PROTO_STICKY_LATCH_MS as u64;
 /// Minimum audible step for Nav/Voice/Call prompts (`4`).
-pub const PROMPT_MIN_VOLUME: u8 = 4;
+pub const PROMPT_MIN_VOLUME: u8 = PROTO_PROMPT_MIN_VOL;
 /// Initial TAU `0x019b` boot-burst deglitching window (`500 ms`): swallows double-`0x019b`
 /// boot reports so the volume overlay NEVER pops up unsolicited at boot.
 pub const AMP_BOOT_SETTLE_MS: u64 = 500;
 
+/// Single-source-of-truth wrapper around [`AudioEqParam::bounds`] & [`AudioEqParam::is_bose_only`].
 pub const fn eq_param_bounds(param: AudioEqParam) -> (i8, i8, bool) {
-    match param {
-        AudioEqParam::Bass | AudioEqParam::Treble => (-6, 6, false),
-        AudioEqParam::Fade | AudioEqParam::Balance => (-8, 8, false),
-        AudioEqParam::SpeedVolume => (0, 7, false),
-        AudioEqParam::Centerpoint | AudioEqParam::Audiopilot => (0, 1, true),
-    }
+    let (min, max) = param.bounds();
+    (min, max, param.is_bose_only())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,13 +329,7 @@ impl AudioController {
     }
 
     pub fn verified_eq_mask(&self) -> u32 {
-        let mut mask = 0u32;
-        for desc in self.eq_descriptors() {
-            if desc.support == CapabilitySupport::Verified {
-                mask |= desc.param.mask_bit();
-            }
-        }
-        mask
+        AudioEqParam::verified_mask(self.bose_amp)
     }
 
     /// Hydrate audio volumes, mute state, and EQ from persisted [`HwPrefs`].
@@ -348,20 +340,20 @@ impl AudioController {
         self.call_vol = prefs.call_vol.clamp(PROMPT_MIN_VOLUME, max);
         self.music_muted = prefs.music_muted;
         for (&param, &val) in &prefs.eq {
-            let (min, max_v, bose_only) = eq_param_bounds(param);
-            if bose_only && !self.bose_amp {
+            if param.is_bose_only() && !self.bose_amp {
                 continue;
             }
-            self.eq.insert(param, val.clamp(min, max_v));
+            self.eq.insert(param, param.clamp(val));
         }
     }
 
-    /// Build a deglitched [`VolumeUiEvent`] for the Guest volume overlay.
+    /// Build a normalized [`VolumeUiEvent`] (`user_initiated` separates genuine user input from
+    /// silent hardware/amp sync echoes).
     pub fn volume_ui_event(
         &self,
         display_stream: AudioStream,
         now_ms: u64,
-        show_overlay: bool,
+        user_initiated: bool,
         event_origin: VolumeEventOrigin,
     ) -> VolumeUiEvent {
         VolumeUiEvent {
@@ -370,7 +362,7 @@ impl AudioController {
             level: self.stream_volume(display_stream),
             max_level: self.max_volume(),
             music_muted: self.music_muted,
-            show_overlay,
+            user_initiated,
             event_origin,
         }
     }
@@ -381,9 +373,9 @@ impl AudioController {
 
     pub fn max_volume(&self) -> u8 {
         if self.bose_amp {
-            AMP_MAX_VOLUME
+            AMP_MAX_VOLUME_BOSE
         } else {
-            100
+            AMP_MAX_VOLUME_STANDARD
         }
     }
 
@@ -537,11 +529,11 @@ impl AudioController {
         tx
     }
 
-    /// Ingest a hardware TAU/Bose `0x019b` (`AmpStatus2`) status frame and return a deglitched
+    /// Ingest a hardware TAU/Bose `0x019b` (`AmpStatus2`) status frame and return a normalized
     /// [`VolumeUiEvent`]:
-    /// - Swallows the initial `500 ms` double-`0x019b` boot burst (`show_overlay = false`).
+    /// - Swallows the initial `500 ms` double-`0x019b` boot burst (`user_initiated = false`).
     /// - Silently syncs stream-switch echoes (`last_external_amp_stream != Some(stream)`) and
-    ///   unchanged echo frames (`show_overlay = false`) with zero timer blind spot!
+    ///   unchanged echo frames (`user_initiated = false`) with zero timer blind spot!
     pub fn on_amp_volume_status(
         &mut self,
         stream: AudioStream,
@@ -570,13 +562,13 @@ impl AudioController {
 
         let changed = self.stream_volume(stream) != prev_vol
             || (stream == AudioStream::Media && self.music_muted != prev_mute);
-        let show_overlay = !in_boot_burst && !stream_switched && changed;
+        let user_initiated = !in_boot_burst && !stream_switched && changed;
         // Drive #9a deglitching: a silent prompt-end Media frame arriving while Nav/Voice/Call is
         // still latched updates Media state in the background without mutating the still-open
         // Nav/Voice/Call slider (`display_stream` stays pinned to `latched`).
         let latched = self.latched_stream(now_ms);
         let display_stream =
-            if !show_overlay && stream == AudioStream::Media && latched != AudioStream::Media {
+            if !user_initiated && stream == AudioStream::Media && latched != AudioStream::Media {
                 latched
             } else {
                 stream
@@ -584,7 +576,7 @@ impl AudioController {
         self.volume_ui_event(
             display_stream,
             now_ms,
-            show_overlay,
+            user_initiated,
             VolumeEventOrigin::HardwareSync,
         )
     }
@@ -598,11 +590,10 @@ impl AudioController {
         if reverse_active {
             return Err(AckStatus::InhibitedByReverse);
         }
-        let (min, max, bose_only) = eq_param_bounds(param);
-        if bose_only && !self.bose_amp {
+        if param.is_bose_only() && !self.bose_amp {
             return Err(AckStatus::Unsupported);
         }
-        if value < min || value > max {
+        if !param.is_valid(value) {
             return Err(AckStatus::InvalidValue);
         }
         self.eq.insert(param, value);
@@ -614,32 +605,7 @@ impl AudioController {
     }
 
     pub fn eq_descriptors(&self) -> Vec<AudioEqDescriptor> {
-        let mut out = Vec::with_capacity(7);
-        for param in [
-            AudioEqParam::Bass,
-            AudioEqParam::Treble,
-            AudioEqParam::Fade,
-            AudioEqParam::Balance,
-            AudioEqParam::SpeedVolume,
-            AudioEqParam::Centerpoint,
-            AudioEqParam::Audiopilot,
-        ] {
-            let (min, max, bose_only) = eq_param_bounds(param);
-            let support = if bose_only && !self.bose_amp {
-                CapabilitySupport::Unsupported
-            } else {
-                CapabilitySupport::Verified
-            };
-            out.push(AudioEqDescriptor {
-                param,
-                support,
-                min,
-                max,
-                default: 0,
-                live_tx: self.eq_live_tx_enabled && support == CapabilitySupport::Verified,
-            });
-        }
-        out
+        AudioEqParam::canonical_descriptors(self.bose_amp, self.eq_live_tx_enabled)
     }
 
     pub fn is_ducked(&self) -> bool {

@@ -1860,13 +1860,15 @@ cargo run --release --bin mzd-pack -- pack \
           <span class="pill"><b>16</b>GUEST_READY</span>
           <span class="pill"><b>17</b>BT_PAIRING_ACTIVE</span>
           <span class="pill"><b>18</b>CRASH_RECOVERY</span>
+          <span class="pill"><b>19</b>POWER_HOLD_ACTIVE</span>
+          <span class="pill"><b>20</b>BATTERY_FRESH</span>
         </div>
       </section>
 
       <!-- 4. INPUT.SOCK -->
       <section id="input-sock">
         <h3><code>/run/mzd/input.sock</code> — 16-Byte Binary Input Stream (<code>&lt; 5 µs</code>)</h3>
-        <p>100 Hz LVDS multi-touch, Commander/Volume rotary encoders, and all 18 console/steering buttons. Events already acted on by Layer 1 (such as <code>RotaryId::Volume</code> detents) carry <code>INPUT_FLAG_L1_CONSUMED</code> so Guests render HUD feedback without double-stepping hardware state.</p>
+        <p>100 Hz LVDS multi-touch, Commander rotary encoder, and non-volume console/steering buttons. Hardware volume/mute controls (<code>RotaryId::Volume</code>, <code>SwcVolUp</code>, <code>SwcVolDown</code>, <code>SwcMute</code>) are consumed below the API in Layer 1 into <code>state.shm</code> + <code>EvtAudio</code> + <code>EvtVolumeUi</code> and never emitted raw on <code>input.sock</code>.</p>
 
         <div class="table-wrap">
           <table>
@@ -1874,9 +1876,9 @@ cargo run --release --bin mzd-pack -- pack \
             <tbody>
               <tr><td class="num">0..4</td><td class="num">4 B</td><td class="mono">ts_ms</td><td class="mono">u32</td><td><code>CLOCK_MONOTONIC</code> ms (wrapping)</td></tr>
               <tr><td class="num">4</td><td class="num">1 B</td><td class="mono">kind</td><td class="mono">u8</td><td><code>1</code>=Rotary · <code>2</code>=Button · <code>3</code>=Touch</td></tr>
-              <tr><td class="num">5</td><td class="num">1 B</td><td class="mono">code</td><td class="mono">u8</td><td>Rotary: <code>0</code>=Commander, <code>1</code>=Volume · Button: <code>CarKey 0..=17</code> · Touch: slot <code>0..=3</code></td></tr>
+              <tr><td class="num">5</td><td class="num">1 B</td><td class="mono">code</td><td class="mono">u8</td><td>Rotary: <code>0</code>=Commander (<code>1</code>=Volume L1-only) · Button: <code>CarKey 0..=17</code> · Touch: slot <code>0..=3</code></td></tr>
               <tr><td class="num">6</td><td class="num">1 B</td><td class="mono">phase</td><td class="mono">u8</td><td><code>0</code>=Up · <code>1</code>=Down · <code>2</code>=Move · <code>3</code>=Cancel (Rotary: <code>0</code>)</td></tr>
-              <tr><td class="num">7</td><td class="num">1 B</td><td class="mono">flags</td><td class="mono">u8</td><td><code>bit0</code>=SIM · <code>bit1</code>=REPEAT · <code>bit2</code>=WAKE_CONSUMED · <code>bit3</code>=REVERSE · <code>bit4</code>=STEALTH · <code>bit5</code>=<strong>L1_CONSUMED</strong></td></tr>
+              <tr><td class="num">7</td><td class="num">1 B</td><td class="mono">flags</td><td class="mono">u8</td><td><code>bit0</code>=SIM · <code>bit1</code>=REPEAT · <code>bit2</code>=WAKE_CONSUMED · <code>bit3</code>=REVERSE · <code>bit4</code>=STEALTH</td></tr>
               <tr><td class="num">8..12</td><td class="num">4 B</td><td class="mono">x / y</td><td class="mono">i16, i16</td><td>Touch: <code>x (0..=800)</code>, <code>y (0..=480)</code> · Rotary: signed detent delta in <code>x</code></td></tr>
               <tr><td class="num">12..16</td><td class="num">4 B</td><td class="mono">seq</td><td class="mono">u32</td><td>Monotonic per-event sequence number</td></tr>
             </tbody>
@@ -1927,7 +1929,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x000A..0B</td><td><code>EvtVehicle</code> (speed/steer/gear), <code>EvtTuner</code> (RDS/HD)</td></tr>
                 <tr><td class="num">0x000C..0E</td><td><code>EvtBluetooth</code>, <code>EvtBtSspRequest</code>, <code>EvtBtSspCleared</code></td></tr>
                 <tr><td class="num">0x000F..10</td><td><code>EvtVehicleSetting</code> (typed <code>key_id</code> <code>0..=10</code>), <code>EvtLifecycle</code> (interlocks)</td></tr>
-                <tr><td class="num">0x0011</td><td><code>EvtVolumeUi</code> (<code>8 B</code>) — <code>display_stream</code>, <code>latched_stream</code>, <code>level</code>/<code>max_level</code>, <code>music_muted</code>, <code>show_overlay</code>, <code>event_origin</code> (<code>0..=3</code>)</td></tr>
+                <tr><td class="num">0x0011</td><td><code>EvtVolumeUi</code> (<code>8 B</code>) — <code>display_stream</code>, <code>latched_stream</code>, <code>level</code>/<code>max_level</code>, <code>music_muted</code>, <code>user_initiated</code>, <code>event_origin</code> (<code>0..=3</code>)</td></tr>
                 <tr><td class="num">0x0012</td><td><code>EvtYieldDrmMaster</code> (<code>4 B</code>) — <code>reason</code> (<code>1</code>=Reverse, <code>2</code>=Recovery), <code>deadline_ms</code> (<code>150 ms</code>)</td></tr>
                 <tr><td class="num">0x0013</td><td><code>EvtFlightRecorder</code> (<code>12 B</code>) — chunked 64 KiB diagnostic ring + <code>FLIGHT_LOG</code> (<code>0x0013</code>) TLV</td></tr>
                 <tr><td class="num">0x00FF</td><td><code>Ack</code> — status + <code>PERSISTED</code> + opt <code>DETAIL_TEXT</code></td></tr>
@@ -1941,14 +1943,14 @@ cargo run --release --bin mzd-pack -- pack \
               <tbody>
                 <tr><td class="num">0x0100..05</td><td><code>SetVolume</code>, <code>AdjustVolume</code>, <code>SetMute</code>, <code>AudioFocus</code>, <code>VolumeHudHold</code>, <code>SetEq</code></td></tr>
                 <tr><td class="num">0x0110..15</td><td><code>SetBrightness</code>, <code>Step</code>, <code>NightMode</code>, <code>ScreenOff</code>, <code>Timeout</code>, <code>ClaimDrmMaster</code></td></tr>
-                <tr><td class="num">0x0116..18</td><td><code>SetNightTrim</code> (<code>-5..=+5</code>), <code>DrmYielded</code> (<code>0 B</code>), <code>ReversePresented</code> (<code>0 B</code>)</td></tr>
+                <tr><td class="num">0x0116..17</td><td><code>SetNightTrim</code> (<code>-5..=+5</code>), <code>DrmYielded</code> (<code>0 B</code>)</td></tr>
                 <tr><td class="num">0x0120..21</td><td><code>TuneRadio</code> (FM/AM kHz), <code>SeekRadio</code></td></tr>
                 <tr><td class="num">0x0130..32</td><td><code>SetHudNav</code>, <code>SetHudBrightness</code>, <code>ClearHud</code> (fail-closed)</td></tr>
                 <tr><td class="num">0x0140</td><td><code>SetVehicleSetting</code> (typed <code>key_id</code> <code>0..=10</code>, range &amp; Reverse-guarded)</td></tr>
                 <tr><td class="num">0x0150..57</td><td><code>BtStartPairing</code>..<code>ClearAll</code> (<code>0x0150..56</code>), <code>SetRadioCoex</code> (<code>0x0157</code>, <code>wifi_priority</code>)</td></tr>
                 <tr><td class="num">0x0160..68</td><td><code>PowerHold</code>, <code>GuestReady</code> (<code>4 B</code> <code>caps</code>), <code>PowerdownReady</code>, <code>Heartbeat</code>, <code>SyncStorage</code>, <code>RebootStock</code>, <code>Uninstall</code>, <code>UsbUpdate</code>, <code>DumpFlightRec</code> (<code>0x0168</code>)</td></tr>
                 <tr><td class="num">0x0170</td><td><code>CameraTestPattern</code></td></tr>
-                <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code> — <code>mzdd-sim</code> only (real <code>mzdd</code> returns <code>Unsupported</code>)</td></tr>
+                <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code> — simulator only (<code>mzd-vm</code>; real <code>mzdd</code> returns <code>Unsupported</code>)</td></tr>
               </tbody>
             </table>
           </div>
@@ -1994,11 +1996,11 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="grid-2">
           <div class="card">
             <h4><span class="badge b-cyan">PURE HAL</span> Guests Own UI Chrome (Zero Double-Compositing)</h4>
-            <p><code>mzdd</code> stays pure HAL on Vivante GC2000 — emitting deglitched semantic events (<code>VolumeUiEvent</code> with <code>event_origin</code>, <code>INPUT_FLAG_L1_CONSUMED</code>, <code>SetNightTrim</code>) so Guests draw their own Volume HUD and overlays at a locked 60.0 fps.</p>
+            <p><code>mzdd</code> stays pure HAL on Vivante GC2000 — absorbing volume/mute noise below the API and emitting normalized events (<code>VolumeUiEvent</code> with <code>user_initiated</code> &amp; <code>event_origin</code>, <code>SetNightTrim</code>) so Guests draw their own Volume HUD and overlays at a locked 60.0 fps.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-red">FMVSS 111</span> Cooperative &amp; Opt-In Reverse (<code>MZD_GUEST_CAP_REVERSE_RENDER</code>)</h4>
-            <p><strong>Default (<code>caps=0</code>):</strong> <code>mzdd</code> sends <code>EvtYieldDrmMaster</code> (<code>150 ms</code> cooperative drop budget for <code>CmdDrmYielded</code>) and renders <code>camera.shm</code> directly. <strong>Opt-in (<code>bit 0 = 1</code>):</strong> Guest renders zero-copy <code>camera.sock</code> DMABUFs and confirms <code>CmdReversePresented</code> within <code>250 ms</code> steady-state (<code>500 ms</code> post-claim grace) or <code>mzdd</code> forcibly reclaims DRM master.</p>
+            <h4><span class="badge b-red">FMVSS 111</span> Safe-by-Default &amp; Opt-In Reverse (<code>MZD_GUEST_CAP_REVERSE_RENDER</code>)</h4>
+            <p><strong>Default (<code>caps=0</code>):</strong> <code>mzdd</code> sends <code>EvtYieldDrmMaster</code> (<code>150 ms</code> cooperative drop budget for <code>CmdDrmYielded</code>) and renders <code>camera.shm</code> directly. <strong>Opt-in (<code>bit 0 = 1</code>):</strong> Guest owns zero-copy <code>camera.sock</code> Reverse rendering directly (trusted while connected; <code>mzdd</code> immediately takes over DRM failover if the Guest crashes or disconnects).</p>
           </div>
         </div>
       </section>
@@ -2121,7 +2123,7 @@ mzd-pack verify --dir dist/live-usb</pre>
 
 <span class="c-kw">let</span> live = shm.read();
 <span class="c-kw">if</span> live.is_reverse() { <span class="c-com">/* FMVSS 111 reverse active */</span> }
-<span class="c-kw">if let</span> Some(ev) = input.try_recv()? { <span class="c-com">/* honor INPUT_FLAG_L1_CONSUMED */</span> }
+<span class="c-kw">if let</span> Some(_ev) = input.try_recv()? { <span class="c-com">/* touch, Commander dial, non-volume buttons */</span> }
 
 hal.send_cmd(<span class="c-num">1</span>, <span class="c-kw">true</span>, HalCommand::SetBrightness { percent: <span class="c-num">70</span> })?;
 hal.send_cmd(<span class="c-num">2</span>, <span class="c-kw">true</span>, HalCommand::SetVolume { level: <span class="c-num">24</span>, stream: Some(AudioStream::Media) })?;
@@ -2138,7 +2140,7 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
         <div class="grid-2">
           <div class="card">
             <h4><span class="badge b-cyan">AUDIO</span> Mute-Latch &amp; Zero Unsolicited HUDs</h4>
-            <p>Three independent Bose/TAU streams (<code>Media</code>, <code>Nav</code>, <code>Call</code>). Music-only mute never breaks an active Nav/Call latch; show Volume HUD strictly when <code>VolumeUiEvent.show_overlay == true</code> (<code>UserInput</code>).</p>
+            <p>Three independent Bose/TAU streams (<code>Media</code>, <code>Nav</code>, <code>Call</code>). Music-only mute never breaks an active Nav/Call latch; show Volume HUD strictly when <code>VolumeUiEvent.user_initiated == true</code>.</p>
           </div>
           <div class="card">
             <h4><span class="badge b-cyan">TACTILE</span> Commander Spatial Grammar</h4>

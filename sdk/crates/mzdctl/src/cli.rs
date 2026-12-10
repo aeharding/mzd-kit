@@ -84,7 +84,7 @@ COMMANDS:
                                       Control Bluetooth pairing/devices
   coex <wifi|bt>                      Set WL1285Q radio coex priority
   reboot-stock                        Request safe reboot to Stock OS
-  inject <target> [args...]           Simulator injection (0x0F00, mzdd-sim only):
+  inject <target> [args...]           Simulator injection (0x0F00, mzd-vm / simulator only):
     inject reverse <on|off> [--source gpio|vip|sim]
     inject acc <on|off> [off|acc|run|start]
     inject speed <kph> [--gear park|reverse|neutral|drive|low] [--steer <deg>] [--brake on|off]

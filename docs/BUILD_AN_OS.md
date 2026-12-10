@@ -18,9 +18,9 @@ Single entry point for humans and AI coding agents building a personalized, grou
 | Capability | How Your Guest Uses It | Key Contract / Safety Rule |
 | --- | --- | --- |
 | **Display & 60 fps GPU** | Use [`mzd-display`](../sdk/crates/mzd-display/README.md) (`Display::open()` for pure 2D CPU framebuffers; `GlDisplay::open()` for 60 fps GLES 2.0 + non-blocking VSync `begin_flip()`/`poll_flip()`), or open `$MZD_DRM_DEVICE` directly (`800×480 @ 60 Hz`) in any language | Auto-detects `$MZD_SIM_DISPLAY_SHM` in `mzd-vm` vs `$MZD_DRM_DEVICE` on real hardware (never hardcode `/dev/dri/card0`). Send `CmdGuestReady(caps)` (`0x0161`) after Frame 0 so `mzdd` writes `/run/mzd/healthy`. |
-| **Input & State (`< 50 ns`)** | `mmap(RO)` `/run/mzd/state.shm` (`MZDS` seqlock) + connect to `/run/mzd/input.sock` (16 B binary) | Skip events carrying `MZD_INPUT_FLAG_L1_CONSUMED` (`1 << 5`) so you never double-step hardware volume. |
-| **Backup Camera (FMVSS 111)** | **Default (`CAP_REVERSE_RENDER = 0`):** Zero camera code needed — on Gear-R, `mzdd` sends `EvtYieldDrmMaster` (`0x0012`); drop DRM master and reply `CmdDrmYielded` (`0x0117`) within `150 ms` so `mzdd` renders `/run/mzd/camera.shm` directly. | **Opt-in (`CAP_REVERSE_RENDER = 1`):** Render `/run/mzd/camera.sock` `RG16` DMABUFs via [`mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md) ([`PROTOCOL_V1 §7`](PROTOCOL_V1.md#7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock)) and ack `CmdReversePresented` (`0x0118`) within `250 ms` (`1,500 ms` post-claim grace) or `mzdd` reclaims DRM master. |
-| **FM/AM Radio & Bose Audio** | [`PROTOCOL_V1 §6.5`](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) (kHz units, NA/EU/JP bounds, seek, Guest presets) & [`§6.6`](PROTOCOL_V1.md#66-audio-bose-eq-evtvolumeui-and-night-trim-ranges) (volume `0..=63`/`0..=100`, EQ bounds, `CmdSetNightTrim` `-5..=+5`) | Music-only Mute never breaks an active Nav/Call latch. Show a Volume HUD **only** when `EvtVolumeUi` (`0x0011`) sets `show_overlay == 1`. Check `EvtHello.verified_eq_mask`. |
+| **Input & State (`< 50 ns`)** | `mmap(RO)` `/run/mzd/state.shm` (`MZDS` seqlock) + connect to `/run/mzd/input.sock` (16 B binary) | Layer 1 consumes hardware volume/mute controls (`RotaryId::Volume`, `SwcVol*`, `SwcMute`) below the API and never emits them on `input.sock` — read volume/mute from `state.shm` + `EvtVolumeUi`. |
+| **Backup Camera (FMVSS 111)** | **Default (`CAP_REVERSE_RENDER = 0`):** Zero camera code needed — on Gear-R, `mzdd` sends `EvtYieldDrmMaster` (`0x0012`); drop DRM master and reply `CmdDrmYielded` (`0x0117`) within `150 ms` so `mzdd` renders `/run/mzd/camera.shm` directly and hands control back on exit. | **Opt-in (`CAP_REVERSE_RENDER = 1`):** Render `/run/mzd/camera.sock` `RG16` DMABUFs via [`mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md) ([`PROTOCOL_V1 §7`](PROTOCOL_V1.md#7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock)). Live opt-in Guests are trusted (zero watchdog/SIGKILL); if the Guest crashes or disconnects in Reverse, `mzdd` immediately takes over DRM failover. |
+| **FM/AM Radio & Bose Audio** | [`PROTOCOL_V1 §6.5`](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) (kHz units, NA/EU/JP bounds, seek, Guest presets) & [`§6.6`](PROTOCOL_V1.md#66-audio-bose-eq-evtvolumeui-and-night-trim-ranges) (volume `0..=63`/`0..=100`, canonical EQ bounds, `CmdSetNightTrim` `-5..=+5`) | Music-only Mute never breaks an active Nav/Call latch. `EvtVolumeUi` (`0x0011`) sets `user_initiated == 1` for genuine user input vs `0` for silent amp boot bursts/echoes. Check `EvtHello.verified_eq_mask`. |
 | **Vehicle Settings & Maintenance** | [`PROTOCOL_V1 §6.7`](PROTOCOL_V1.md#67-vehicle-settings-schema-and-maintenance-reminders) (`VehicleSettingKey` `0..=10` schema + `EvtHello.verified_bcm_mask`), plus plain atomic files (`tmp -> fsync -> rename`) in `$MZD_GUEST_DIR` (`/var/lib/mzd/guest/<id>/`) for prefs & maintenance reminders | Render only BCM settings advertised in `EvtHello.verified_bcm_mask` (`Verified`). On `EvtShutdownRequested` (`0x0008`), flush `$MZD_GUEST_DIR` and send `CmdPowerdownReady` (`0x0162`) within **`250 ms`** (`410 ms` ACC-OFF power cut). |
 | **Optional Wireless CarPlay (`cprxd`)** | [`PROTOCOL_V1 §8.1`](PROTOCOL_V1.md#81-wireless-carplay-sidecar-wire-recipe): declare `[[layers]]` (`id = "cprxd"`) in `mzd-guest.toml`, connect `/run/cprxd/{control,hid}.sock`, and bind zero-copy `/run/mzd/video.sock` textures with [`mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md) | `cprxd` stays quarantined outside `/run/mzd/`. Forward `radio_priority` via `CmdSetRadioCoex` (`0x0157`) so `mzdd` stays sole writer of `wl12xx/bt_coex_state`. |
 
@@ -64,10 +64,33 @@ cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
 cargo run --release --bin mzd-vm -- run --gui -- cargo run --bin hello-cmu
 
 # 5. Headless AI / CI visual verification (zero display server required — works on macOS, Linux CI & SSH)
+#    Use `wait-ready` in the script to synchronize on CmdGuestReady, and `--exit-after-script` so mzd-vm
+#    captures `--screenshot-on-end` BEFORE stopping the Guest (use in-script `screenshot <PNG>` for mid-run frames!).
 cargo run --release --bin mzd-vm -- run \
-  --script my-scenario.txt --screenshot-on-end out.png -- cargo run --bin <your-guest>
+  --script my-scenario.txt --exit-after-script --screenshot-on-end out.png \
+  -- cargo run --bin <your-guest>
 # Or snapshot any running simulator session on demand (renders simulated Reverse camera test card during DRM failover!):
 cargo run --release --bin mzd-vm -- screenshot --run-dir "$MZD_RUN_DIR" --out frame.png
+```
+
+**`mzd-vm --script` Scenario DSL Cheat-Sheet** (blank lines and `#` comments ignored):
+- `wait-ready [timeout_ms]` — wait for Guest `CmdGuestReady` / `healthy` (default `10000` ms; prevents `cargo run` startup races)
+- `dial <commander|volume> <delta>` · `button <nav|home|music|back|fav|select|up|down|left|right|mute|vol-up|vol-down> [down|up|tap]` · `touch <down|move|up|cancel> <x> <y> [slot]`
+- `reverse <on|off> [gpio|vip|sim]` · `camera <unknown|no-signal|locked> [ntsc|pal]` · `night <on|off> [dimmer]`
+- `tuner <fm|am> <freq_khz> [station]` · `vehicle <kph> <steer_deg> <park|reverse|neutral|drive|low> [brake_on|brake_off]` · `bose <on|off>` · `battery <mv>` · `acc <on|off> [off|acc|run|start]` · `door-wake`
+- `sleep <ms>` · `screenshot <FILE.png>` (captures the live `800×480` framebuffer at that exact step; combine with `--exit-after-script` to avoid hanging headless runs)
+
+```text
+# Example my-scenario.txt (run with: mzd-vm run --script my-scenario.txt --exit-after-script -- <guest>)
+wait-ready 15000
+tuner fm 97500 KEXP
+dial volume 3
+sleep 100
+screenshot day-home.png
+reverse on
+sleep 100
+screenshot reverse-failover.png
+reverse off
 ```
 
 > **Tip (faster repeat Docker builds):** Add `-v mzd-cargo-reg:/usr/local/cargo/registry -v mzd-cargo-git:/usr/local/cargo/git` to the `docker run` command above to cache downloaded crates across builds. On a Linux host that already has a glibc `<= 2.34` `arm-linux-gnueabihf-gcc`, you can run `CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc cargo build --release --target armv7-unknown-linux-gnueabihf` natively.
@@ -92,7 +115,7 @@ If the binary is missing, both tools fail closed, list every exact path tried, a
 
 Zero Linux kernel compiles required — download the latest prebuilt `mzd-kit-base-*.tar.zst` from [GitHub Releases](https://github.com/aeharding/mzd-kit/releases/latest) (and optional `cprxd-layer-*.tar.zst` from [`aeharding/cprxd` Releases](https://github.com/aeharding/cprxd/releases/latest)) and pack in under a second.
 
-> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` tracks the **`mzd-kit-base` GitHub Release** (currently `0.2.0`), **not** the crates.io `mzd-protocol` crate version (`0.3.x`). Both `mzd-protocol 0.2.x` and `0.3.x` speak `PROTOCOL_V1` and are 100% wire-compatible with `mzd-kit-base v0.2.0` (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted combinations).
+> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` tracks the **`mzd-kit-base` GitHub Release** (e.g. `0.2.0`), **not** the crates.io `mzd-protocol` crate version (`0.4.x`). Check [`docs/VERSIONING.md`](VERSIONING.md) for the exact `mzd-kit-base` ↔ SDK crate compatibility matrix (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted pairings).
 
 ```bash
 # 1. (First time or when updating base/sidecars) Pin mzd-kit-base & optional layers in mzd-kit.lock

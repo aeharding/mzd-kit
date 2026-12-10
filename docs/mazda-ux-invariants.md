@@ -11,7 +11,7 @@ Hardware-verified UX & ergonomic laws for **Mazda Connect Gen-1** (2014–2023 G
 - **Three real independent Bose/TAU streams:** `Media` (Music), `Navigation` (turn prompts, with `180 ms` post-prompt silence hold), and `Telephony` (phone calls). Never treat Nav or Call volume as legacy or read-only.
 - **Music-only Mute:** Only `Media` can be muted by the driver. `Navigation` and `Telephony` are **never** user-muted.
 - **Mute never breaks the active volume latch:** Pressing Mute while volume is latched to `Navigation` or `Telephony` toggles `music_muted` **without** altering `latched_stream`. The HUD briefly confirms `display_stream = Media` (`Muted` / unmuted), and the very next rotary/SWC Vol± twist continues adjusting the latched `Navigation` or `Telephony` stream without unmuting Music.
-- **Zero unsolicited Volume HUD popups:** Show the Volume HUD **strictly** when `EvtVolumeUi.show_overlay == 1` (`event_origin` in `UserKnob | UserSwc | UserMute`: rotary knob, SWC Vol±, or Mute press). Boot readbacks, amp polls, and stream-switch echoes (`event_origin == HwSync`) update internal state silently — never flash the HUD unless the driver touched a volume control.
+- **Zero unsolicited Volume HUD popups:** Show the Volume HUD **strictly** when `EvtVolumeUi.user_initiated == true` (`event_origin` in `UserKnob | UserSwc | UserMute`: rotary knob, SWC Vol±, or Mute press). Boot readbacks, amp polls, and stream-switch echoes (`user_initiated == false`, `event_origin == HwSync`) update internal state silently — never flash the HUD unless the driver touched a volume control.
 - **Perceptual audio taper (recommended):** Real driving lives in the bottom 15–40% of Bose steps. Mapping visual bar fill with a monotonic curve (`vis = norm.powf(0.68)`, exact `0 → 0` and `1 → 1`, with exact inverse `vis.powf(1.0 / 0.68)` for 1:1 touch drag) keeps cruising volume legible without lying about min/max.
 
 ---
@@ -21,7 +21,7 @@ Hardware-verified UX & ergonomic laws for **Mazda Connect Gen-1** (2014–2023 G
 - **2.0 s Federal Reverse ceiling:** Backup camera must present within 2.0 s of physical Gear-R (ADV7182 lock takes ~1.2 s).
 - **`CAP_REVERSE_RENDER` contract:**
   - `0` (default, fail-safe for minimal/non-camera Guests): On Gear-R, `mzdd` sends `EvtYieldDrmMaster`; Guest drops DRM master and replies `CmdDrmYielded`, `mzdd` renders live `mzd-cam` via `/run/mzd/camera.shm` direct DRM failover, and returns control on Gear-R exit without killing the Guest.
-  - `1` (camera-capable Guests): Guest renders single-pass 60 FPS Reverse directly from `/run/mzd/camera.sock`, guarded by `mzdd`'s `250 ms` steady-state `CmdReversePresented` watchdog (`500 ms` grace during post-claim EGL init) → `SO_PEERCRED` `SIGKILL` failover if wedged.
+  - `1` (opt-in camera-rendering Guests): Guest owns single-pass 60 FPS Reverse directly from `/run/mzd/camera.sock` (trusted while connected with zero watchdog/SIGKILL policing; if the Guest crashes or disconnects during Reverse, `mzdd` immediately takes over DRM failover as safe baseline).
 - **Never blank Reverse or inject fake imagery:** Never allow brightness controls to blank LVDS backlight to `0` during Reverse, never cover live camera video with synthetic/demo clutter, and never block `mzdd`'s uninterceptable `Back + Nav` (`5 s`) hardware escape chord.
 
 ---

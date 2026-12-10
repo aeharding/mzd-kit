@@ -16,4 +16,4 @@ gl = []
 
 [dependencies]
 libc.workspace = true
-mzd-protocol = { path = "../mzd-protocol", version = "0.3.0" }
+mzd-protocol = { path = "../mzd-protocol", version = "0.4.0" }

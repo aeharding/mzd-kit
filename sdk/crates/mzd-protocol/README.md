@@ -11,7 +11,7 @@ Zero-dependency binary C-ABI + Netlink-style TLV protocol crate for [`mzd-kit`](
 | Endpoint | Module | Wire Format | Purpose |
 | --- | --- | --- | --- |
 | `/run/mzd/state.shm` | `shm` | 64 B `MZDS` atomic seqlock (`< 50 ns`) | Zero-syscall live vehicle snapshot (Reverse, ignition, battery, speed, steering, backlight, volume, gear, status flags) |
-| `/run/mzd/input.sock` | `input` | 16 B fixed C-ABI (`< 5 µs`) | 100 Hz LVDS touch, Commander & Volume rotary encoders, and all 18 console/steering buttons (`INPUT_FLAG_L1_CONSUMED`) |
+| `/run/mzd/input.sock` | `input` | 16 B fixed C-ABI (`< 5 µs`) | 100 Hz LVDS touch, Commander rotary, and console/steering buttons (hardware volume/mute controls are consumed in Layer 1 into `state.shm` + `EvtVolumeUi`, never emitted raw on `input.sock`) |
 | `/run/mzd/hal.sock` | `hal` / `tlv` | 16 B header (`0x4D01`) + LE payload + 4 B-aligned TLVs | Control RPC & events: audio/TAU/Bose, `EvtVolumeUi`, display/night trim, tuner, HUD, Bluetooth, WL1285Q radio coex, `EvtYieldDrmMaster`, and 64 KiB flight recorder |
 | `/run/mzd/camera.sock` & `video.sock` | `dmabuf` | Packed LE `u32` + `SCM_RIGHTS` DMABUF FDs | Zero-copy `RG16` backup camera (`mzd-cam`) and `NV12`/`YU12` CODA960 H.264 decode (`mzd-vpu`) |
 | `/run/mzd/camera.shm` | `dmabuf` | 64 B `GLPR` header + 2×692,224 B RGB565 ring | Crash-failover backup camera backing buffer for Layer-1 FMVSS 111 DRM takeover |
@@ -19,9 +19,7 @@ Zero-dependency binary C-ABI + Netlink-style TLV protocol crate for [`mzd-kit`](
 ## Quick Usage
 
 ```rust,no_run
-use mzd_protocol::{
-    AudioStream, HalClient, HalCommand, InputClient, StateShmReader, INPUT_FLAG_L1_CONSUMED,
-};
+use mzd_protocol::{AudioStream, HalClient, HalCommand, InputClient, StateShmReader};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shm = StateShmReader::open_default()?;
@@ -33,8 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // FMVSS 111: backup camera active
     }
 
-    if let Some(ev) = input.try_recv()? {
-        let _l1_handled = (ev.flags & INPUT_FLAG_L1_CONSUMED) != 0;
+    if let Some(_ev) = input.try_recv()? {
+        // Touch, Commander rotary, and non-volume buttons; volume/mute arrives via state.shm + EvtVolumeUi
     }
 
     // Announce Guest readiness (caps = 0: fail-safe default where Layer 1 renders Reverse)

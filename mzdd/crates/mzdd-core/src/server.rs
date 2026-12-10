@@ -23,7 +23,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -236,7 +236,6 @@ fn is_guest_lifecycle_command(cmd: &HalCommand) -> bool {
         HalCommand::GuestReady { .. }
             | HalCommand::ClaimDrmMaster
             | HalCommand::GuestHeartbeat { .. }
-            | HalCommand::ReversePresented
             | HalCommand::DrmYielded
     )
 }
@@ -278,6 +277,7 @@ pub struct MzdRuntimeServer {
     run_dir: PathBuf,
     guest_dir: PathBuf,
     started: Instant,
+    clock_offset_ms: Arc<AtomicU64>,
 }
 
 impl MzdRuntimeServer {
@@ -346,11 +346,19 @@ impl MzdRuntimeServer {
             run_dir: run_dir.to_path_buf(),
             guest_dir,
             started: Instant::now(),
+            clock_offset_ms: Arc::new(AtomicU64::new(0)),
         })
     }
 
     pub fn monotonic_ms(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
+        (self.started.elapsed().as_millis() as u64)
+            .saturating_add(self.clock_offset_ms.load(Ordering::Relaxed))
+    }
+
+    /// Return a handle to the monotonic clock offset (default `0`; used by trace/conformance
+    /// harnesses to advance time deterministically without wall-clock sleeps).
+    pub fn clock_offset_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.clock_offset_ms)
     }
 
     pub fn wakeup_handle(&self) -> WakeupHandle {

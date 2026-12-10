@@ -727,16 +727,8 @@ int main(void) {
                 break;
             }
             if (ev.kind == MZD_INPUT_KIND_ROTARY) {
-                printf("[hello-cmu-c] rotary %s delta=%d\n",
-                       ev.code == MZD_ROTARY_COMMANDER ? "commander" : "volume", (int)ev.x);
-                snprintf(ui.last_input, sizeof(ui.last_input), "DIAL %s %+d",
-                         ev.code == MZD_ROTARY_COMMANDER ? "CMD" : "VOL", (int)ev.x);
-                if (ev.code == MZD_ROTARY_VOLUME &&
-                    (ev.flags & MZD_INPUT_FLAG_L1_CONSUMED) == 0u) {
-                    int32_t delta = (int32_t)ev.x;
-                    (void)hal_send_cmd(hal_fd, MZD_OP_CMD_ADJUST_VOLUME, 10u, false,
-                                       &delta, (uint32_t)sizeof(delta));
-                }
+                printf("[hello-cmu-c] rotary commander delta=%d\n", (int)ev.x);
+                snprintf(ui.last_input, sizeof(ui.last_input), "DIAL CMD %+d", (int)ev.x);
             } else if (ev.kind == MZD_INPUT_KIND_BUTTON) {
                 printf("[hello-cmu-c] button code=%u phase=%u\n", ev.code, ev.phase);
                 snprintf(ui.last_input, sizeof(ui.last_input), "BUTTON CODE %u PHASE %u",
@@ -764,6 +756,15 @@ int main(void) {
                 memcpy(&tuner, g_hal_rx + MZD_HAL_HDR_SIZE, sizeof(tuner));
                 ui.freq_khz = tuner.freq_khz;
                 ui.band = tuner.band;
+            } else if (hdr.op == MZD_OP_EVT_VOLUME_UI &&
+                       hdr.payload_len >= sizeof(struct mzd_evt_volume_ui)) {
+                struct mzd_evt_volume_ui vol;
+                memcpy(&vol, g_hal_rx + MZD_HAL_HDR_SIZE, sizeof(vol));
+                if (vol.user_initiated) {
+                    snprintf(ui.last_input, sizeof(ui.last_input), "VOLUME %u/%u%s",
+                             (unsigned)vol.level, (unsigned)vol.max_level,
+                             vol.music_muted ? " MUTED" : "");
+                }
             } else if (hdr.op == MZD_OP_EVT_YIELD_DRM_MASTER) {
                 (void)hal_send_cmd(hal_fd, MZD_OP_CMD_DRM_YIELDED, 5u, false, NULL, 0u);
             } else if (hdr.op == MZD_OP_EVT_SHUTDOWN_REQUESTED) {

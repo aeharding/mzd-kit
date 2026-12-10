@@ -1497,7 +1497,7 @@ checksum = "13d2233c9842d08cfe13f9eac96e207ca6a2ea10b80259ebe8ad0268be27d2af"
 
 [[package]]
 name = "mzd-boot-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mzd-boot-kexec",
  "mzd-boot-layout",
@@ -1505,25 +1505,25 @@ dependencies = [
 
 [[package]]
 name = "mzd-boot-kexec"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mzd-boot-layout",
 ]
 
 [[package]]
 name = "mzd-boot-layout"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "mzd-carrier"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "mzd-check"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "mzd-pack",
@@ -1531,8 +1531,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mzd-conformance"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "mzd-hal-mazda-gen1",
+ "mzd-protocol",
+ "mzd-vm",
+ "mzdd-core",
+]
+
+[[package]]
 name = "mzd-display"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -1540,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-dmabuf-egl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -1548,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-hal-mazda-gen1"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -1557,11 +1568,11 @@ dependencies = [
 
 [[package]]
 name = "mzd-option-a2-ffx00"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "mzd-pack"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mzd-boot-kexec",
  "mzd-option-a2-ffx00",
@@ -1569,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-persist"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "serde",
@@ -1578,14 +1589,14 @@ dependencies = [
 
 [[package]]
 name = "mzd-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "mzd-vm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "iced",
  "libc",
@@ -1596,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "mzdctl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -1604,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "mzdd"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "mzd-hal-mazda-gen1",
@@ -1614,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "mzdd-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -1622,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "mzdd-sim"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "mzd-protocol",

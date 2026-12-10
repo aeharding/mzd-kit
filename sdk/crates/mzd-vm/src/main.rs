@@ -24,16 +24,18 @@ fn usage() {
          \x20 --data-dir <DIR>            Persistent guest dir (default: <run-dir>/guest-data)\n\
          \x20 --guest-id <ID>             Guest ID (default: demo-guest)\n\
          \x20 --mzdd-sim <BIN>            Use external mzdd-sim binary instead of built-in simulator\n\
-         \x20 --script <FILE>             Scenario file with inject commands (reverse, dial, acc, ...)\n\
+         \x20 --script <FILE>             Scenario file with inject commands (wait-ready, reverse, dial, ...)\n\
+         \x20 --exit-after-script         Stop Guest & exit cleanly once --script completes (captures --screenshot-on-end before teardown)\n\
          \x20 --interactive               Read live inject commands from stdin\n\
          \x20 --gui                       Open native 800x480 graphical CMU simulator (Cocoa / Wayland / Win32)\n\
-         \x20 --screenshot-on-end <PNG>   Save 800x480 PNG screenshot before simulator exits (headless-safe)\n\
+         \x20 --screenshot-on-end <PNG>   Save 800x480 PNG before exit (pre-teardown with --exit-after-script; use in-script `screenshot` for mid-run frames)\n\
          \x20 --docker                    Run guest in Cortex-A9 Docker cgroup container (--memory=1024m --cpus=2)\n\
          \x20 --image <IMAGE>             Docker image (required with --docker)\n\
          \x20 --platform <PLAT>           Optional Docker platform (e.g. linux/arm/v7)\n\
          \x20 --work-dir <DIR>            Optional host dir mounted read-only at /work in Docker\n\
          \x20 --dry-run                   Print Docker invocation without executing\n\n\
-         INJECT COMMANDS:\n\
+         INJECT / SCRIPT COMMANDS:\n\
+         \x20 wait-ready [timeout_ms]             Wait for Guest CmdGuestReady / healthy (default 10000 ms)\n\
          \x20 reverse <on|off> [gpio|vip|both]    acc <on|off> [off|acc|on|start]\n\
          \x20 door-wake                           battery <millivolts>\n\
          \x20 vehicle <kph> <steer> <gear> [brake] night <on|off> [dimmer_0_100]\n\
@@ -59,6 +61,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     let mut guest_id = "demo-guest".to_string();
     let mut mzdd_sim_bin: Option<PathBuf> = None;
     let mut script_path: Option<PathBuf> = None;
+    let mut exit_after_script = false;
     let mut interactive = false;
     let mut gui = false;
     let mut screenshot_on_end: Option<PathBuf> = None;
@@ -100,6 +103,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
                 i += 1;
                 script_path = Some(PathBuf::from(args.get(i).ok_or("--script requires path")?));
             }
+            "--exit-after-script" => exit_after_script = true,
             "--interactive" | "-i" => interactive = true,
             "--gui" => gui = true,
             "--screenshot-on-end" => {
@@ -133,6 +137,10 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         i += 1;
     }
 
+    if exit_after_script && script_path.is_none() {
+        return Err("--exit-after-script requires --script <FILE>".to_string());
+    }
+
     let run_dir = run_dir.unwrap_or_else(default_run_dir);
     let data_dir = data_dir.unwrap_or_else(|| run_dir.join("guest-data"));
     let script = match script_path {
@@ -164,6 +172,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         guest_id,
         mzdd_sim_bin,
         script,
+        exit_after_script,
         interactive,
         gui,
         screenshot_on_end,

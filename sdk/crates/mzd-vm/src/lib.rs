@@ -13,10 +13,11 @@ pub mod png;
 pub mod render;
 pub mod sim_server;
 
-#[cfg(feature = "gui")]
-use docker::stop_docker_container;
-use docker::{DockerRunSpec, build_docker_args, gui_container_name, run_docker, validate_guest_id};
-use inject::{parse_command, parse_script, run_actions, send_action};
+use docker::{
+    DockerRunSpec, build_docker_args, gui_container_name, run_docker, stop_docker_container,
+    validate_guest_id,
+};
+use inject::{parse_command, parse_script, run_actions, run_actions_cancelable, send_action};
 use mzd_protocol::{
     DISPLAY_SHM_FILE, DisplayShmHost, ENV_SIM_DISPLAY_SHM, MzdFlags, MzdStateShm, StateShmReader,
     endpoint_path,
@@ -28,6 +29,8 @@ use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +41,7 @@ pub struct VmConfig {
     pub guest_id: String,
     pub mzdd_sim_bin: Option<PathBuf>,
     pub script: Option<String>,
+    pub exit_after_script: bool,
     pub interactive: bool,
     pub gui: bool,
     pub screenshot_on_end: Option<PathBuf>,
@@ -66,7 +70,6 @@ impl ChildGuard {
         Ok(status.code().unwrap_or(1))
     }
 
-    #[cfg(feature = "gui")]
     fn try_exit_code(&mut self) -> Option<i32> {
         let child = self.child.as_mut()?;
         match child.try_wait() {
@@ -285,6 +288,52 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
 
     // Docker mode (headless)
     if let Some(ref dspec) = cfg.docker {
+        if cfg.exit_after_script
+            && let Some(actions) = script_actions
+        {
+            let mut spec = dspec.clone();
+            let cname = spec
+                .container_name
+                .clone()
+                .unwrap_or_else(|| gui_container_name(&cfg.guest_id));
+            spec.container_name = Some(cname.clone());
+            let docker_args = build_docker_args(&spec)?;
+            let child = Command::new("docker")
+                .args(&docker_args)
+                .spawn()
+                .map_err(|e| format!("failed to launch docker: {e}"))?;
+            let mut guard = ChildGuard::new(child);
+
+            let rd = cfg.run_dir.clone();
+            let abort = Arc::new(AtomicBool::new(false));
+            let abort_bg = Arc::clone(&abort);
+            let script_thread =
+                thread::spawn(move || run_actions_cancelable(&rd, &actions, 2000, Some(&abort_bg)));
+            let mut early_exit: Option<i32> = None;
+            while !script_thread.is_finished() {
+                if let Some(rc) = guard.try_exit_code() {
+                    abort.store(true, Ordering::Release);
+                    early_exit = Some(rc);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let script_res = script_thread
+                .join()
+                .map_err(|_| "script injector thread panicked".to_string())?;
+            // Capture --screenshot-on-end strictly BEFORE tearing down the container!
+            let shot_res = capture_end_shot(&display_host);
+            if early_exit.is_none() {
+                stop_docker_container(&cname);
+            }
+            drop(guard);
+            if early_exit.is_none() {
+                script_res?;
+            }
+            shot_res?;
+            return Ok(early_exit.unwrap_or(0));
+        }
+
         let script_thread = script_actions.map(|actions| {
             let rd = cfg.run_dir.clone();
             thread::spawn(move || run_actions(&rd, &actions, 2000))
@@ -314,6 +363,36 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
             .spawn()
             .map_err(|e| format!("failed to launch guest '{}': {e}", cfg.guest_cmd[0]))?;
         let mut guard = ChildGuard::new(child);
+
+        if cfg.exit_after_script
+            && let Some(actions) = script_actions
+        {
+            let rd = cfg.run_dir.clone();
+            let abort = Arc::new(AtomicBool::new(false));
+            let abort_bg = Arc::clone(&abort);
+            let script_thread =
+                thread::spawn(move || run_actions_cancelable(&rd, &actions, 2000, Some(&abort_bg)));
+            let mut early_exit: Option<i32> = None;
+            while !script_thread.is_finished() {
+                if let Some(rc) = guard.try_exit_code() {
+                    abort.store(true, Ordering::Release);
+                    early_exit = Some(rc);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let script_res = script_thread
+                .join()
+                .map_err(|_| "script injector thread panicked".to_string())?;
+            // Capture --screenshot-on-end strictly BEFORE terminating the live Guest!
+            let shot_res = capture_end_shot(&display_host);
+            drop(guard);
+            if early_exit.is_none() {
+                script_res?;
+            }
+            shot_res?;
+            return Ok(early_exit.unwrap_or(0));
+        }
 
         let script_thread = script_actions.map(|actions| {
             let rd = cfg.run_dir.clone();

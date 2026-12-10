@@ -1,0 +1,18 @@
+[package]
+name = "mzd-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Executable /run/mzd/* contract conformance suite executed against both trace-driven mzdd-core and mzd-vm"
+
+[dependencies]
+mzd-protocol = { path = "../mzd-protocol" }
+
+[dev-dependencies]
+libc.workspace = true
+mzd-hal-mazda-gen1 = { path = "../../../mzdd/crates/mzd-hal-mazda-gen1" }
+mzd-vm = { path = "../mzd-vm", default-features = false }
+mzdd-core = { path = "../../../mzdd/crates/mzdd-core" }

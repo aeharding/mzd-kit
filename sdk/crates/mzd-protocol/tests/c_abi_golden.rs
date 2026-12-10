@@ -17,23 +17,30 @@ use mzd_protocol::{
     DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease, DmabufStop, DrmYieldReason,
     GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand, HalEvent, HalFlags, HalFrame,
     HalHello, HalOpcode, HudGuidanceSource, IgnitionState, InputKind, InputPhase, InterlockBlock,
-    MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy, RadioBand, ReverseSource,
-    RotaryId, ShutdownReason, SimInject, StateShmWriter, VehicleGear, VehicleRegion,
+    MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy, PowerPhase, RadioBand,
+    ReverseSource, RotaryId, ShutdownReason, SimInject, StateShmWriter, VehicleGear, VehicleRegion,
     VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
-    VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, CAM_PIXFMT_RGB565_PINGPONG,
+    VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, AMP_MAX_VOLUME_BOSE,
+    AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ, AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ,
+    AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ, AM_NA_STEP_KHZ,
+    BATTERY_FRESH_TTL_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CAM_PIXFMT_RGB565_PINGPONG,
     CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED,
     CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
-    CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, DISPLAY_PIXFMT_RGBA8888,
-    DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
-    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES,
-    DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH,
-    ESCAPE_HATCH_HOLD_MS, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, GUEST_CAP_REVERSE_RENDER,
-    GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_L1_CONSUMED, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE,
-    INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, MAX_DMABUF_FDS,
-    MAX_HAL_PAYLOAD_BYTES, MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES,
+    CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, CRASH_LOOP_BANNER_THRESHOLD,
+    CRITICAL_BATTERY_MV, DISPLAY_PIXFMT_RGBA8888, DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE,
+    DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC, DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET,
+    DISPLAY_SHM_SLOT_STRIDE_BYTES, DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES,
+    DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH, DRM_YIELD_TIMEOUT_MS, ESCAPE_HATCH_HOLD_MS,
+    FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ, FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ,
+    FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12,
+    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT,
+    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV, MAX_DMABUF_FDS, MAX_HAL_PAYLOAD_BYTES,
+    MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV,
     MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION,
-    NAV_SILENCE_HOLD_MS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROTOCOL_VERSION,
-    TLV_HDR_LEN, VIP_POWER_CUT_CEILING_MS, WDI_PERIOD_MS,
+    NAV_SILENCE_HOLD_MS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME,
+    PROTOCOL_VERSION, STICKY_LATCH_MS, TLV_HDR_LEN, UNCALIBRATED_POWER_HOLD_MS,
+    VIP_POWER_CUT_CEILING_MS, WDI_PERIOD_MS,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -280,7 +287,13 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_MAX_HAL_PAYLOAD_BYTES", MZD_MAX_HAL_PAYLOAD_BYTES);
     ADD_U64("MZD_MAX_VPU_FRAME_BYTES", MZD_MAX_VPU_FRAME_BYTES);
     ADD_U64("MZD_MAX_DMABUF_FDS", MZD_MAX_DMABUF_FDS);
+    ADD_U64("MZD_MIN_PLAUSIBLE_BATT_MV", MZD_MIN_PLAUSIBLE_BATT_MV);
     ADD_U64("MZD_MAX_PLAUSIBLE_BATT_MV", MZD_MAX_PLAUSIBLE_BATT_MV);
+    ADD_U64("MZD_CRITICAL_BATTERY_MV", MZD_CRITICAL_BATTERY_MV);
+    ADD_U64("MZD_LOW_BATTERY_CUTOFF_MV", MZD_LOW_BATTERY_CUTOFF_MV);
+    ADD_U64("MZD_LOW_BATTERY_HYSTERESIS_MV", MZD_LOW_BATTERY_HYSTERESIS_MV);
+    ADD_U64("MZD_UNCALIBRATED_POWER_HOLD_MS", MZD_UNCALIBRATED_POWER_HOLD_MS);
+    ADD_U64("MZD_BATTERY_FRESH_TTL_MS", MZD_BATTERY_FRESH_TTL_MS);
     ADD_U64("MZD_ACC_OFF_POWER_CUT_MS", MZD_ACC_OFF_POWER_CUT_MS);
     ADD_U64("MZD_GUEST_QUIESCE_BUDGET_MS", MZD_GUEST_QUIESCE_BUDGET_MS);
     ADD_U64("MZD_MAX_POWER_HOLD_MS", MZD_MAX_POWER_HOLD_MS);
@@ -288,6 +301,46 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_WDI_PERIOD_MS", MZD_WDI_PERIOD_MS);
     ADD_U64("MZD_NAV_SILENCE_HOLD_MS", MZD_NAV_SILENCE_HOLD_MS);
     ADD_U64("MZD_ESCAPE_HATCH_HOLD_MS", MZD_ESCAPE_HATCH_HOLD_MS);
+    ADD_U64("MZD_DRM_YIELD_TIMEOUT_MS", MZD_DRM_YIELD_TIMEOUT_MS);
+    ADD_U64("MZD_CRASH_LOOP_BANNER_THRESHOLD", MZD_CRASH_LOOP_BANNER_THRESHOLD);
+    ADD_U64("MZD_AMP_MAX_VOLUME_BOSE", MZD_AMP_MAX_VOLUME_BOSE);
+    ADD_U64("MZD_AMP_MAX_VOLUME_STANDARD", MZD_AMP_MAX_VOLUME_STANDARD);
+    ADD_U64("MZD_PROMPT_MIN_VOLUME", MZD_PROMPT_MIN_VOLUME);
+    ADD_U64("MZD_STICKY_LATCH_MS", MZD_STICKY_LATCH_MS);
+    ADD_U64("MZD_BRIGHTNESS_STEP_MIN_U8", (uint8_t)(int8_t)MZD_BRIGHTNESS_STEP_MIN);
+    ADD_U64("MZD_BRIGHTNESS_STEP_MAX_U8", (uint8_t)(int8_t)MZD_BRIGHTNESS_STEP_MAX);
+    ADD_U64("MZD_EQ_BASS_MIN_U8", (uint8_t)(int8_t)MZD_EQ_BASS_MIN);
+    ADD_U64("MZD_EQ_BASS_MAX_U8", (uint8_t)(int8_t)MZD_EQ_BASS_MAX);
+    ADD_U64("MZD_EQ_TREBLE_MIN_U8", (uint8_t)(int8_t)MZD_EQ_TREBLE_MIN);
+    ADD_U64("MZD_EQ_TREBLE_MAX_U8", (uint8_t)(int8_t)MZD_EQ_TREBLE_MAX);
+    ADD_U64("MZD_EQ_FADE_MIN_U8", (uint8_t)(int8_t)MZD_EQ_FADE_MIN);
+    ADD_U64("MZD_EQ_FADE_MAX_U8", (uint8_t)(int8_t)MZD_EQ_FADE_MAX);
+    ADD_U64("MZD_EQ_BALANCE_MIN_U8", (uint8_t)(int8_t)MZD_EQ_BALANCE_MIN);
+    ADD_U64("MZD_EQ_BALANCE_MAX_U8", (uint8_t)(int8_t)MZD_EQ_BALANCE_MAX);
+    ADD_U64("MZD_EQ_SPEED_VOL_MIN_U8", (uint8_t)(int8_t)MZD_EQ_SPEED_VOL_MIN);
+    ADD_U64("MZD_EQ_SPEED_VOL_MAX_U8", (uint8_t)(int8_t)MZD_EQ_SPEED_VOL_MAX);
+    ADD_U64("MZD_EQ_CENTERPOINT_MIN_U8", (uint8_t)(int8_t)MZD_EQ_CENTERPOINT_MIN);
+    ADD_U64("MZD_EQ_CENTERPOINT_MAX_U8", (uint8_t)(int8_t)MZD_EQ_CENTERPOINT_MAX);
+    ADD_U64("MZD_EQ_AUDIOPILOT_MIN_U8", (uint8_t)(int8_t)MZD_EQ_AUDIOPILOT_MIN);
+    ADD_U64("MZD_EQ_AUDIOPILOT_MAX_U8", (uint8_t)(int8_t)MZD_EQ_AUDIOPILOT_MAX);
+    ADD_U64("MZD_FM_NA_MIN_KHZ", MZD_FM_NA_MIN_KHZ);
+    ADD_U64("MZD_FM_NA_MAX_KHZ", MZD_FM_NA_MAX_KHZ);
+    ADD_U64("MZD_FM_NA_STEP_KHZ", MZD_FM_NA_STEP_KHZ);
+    ADD_U64("MZD_AM_NA_MIN_KHZ", MZD_AM_NA_MIN_KHZ);
+    ADD_U64("MZD_AM_NA_MAX_KHZ", MZD_AM_NA_MAX_KHZ);
+    ADD_U64("MZD_AM_NA_STEP_KHZ", MZD_AM_NA_STEP_KHZ);
+    ADD_U64("MZD_FM_EU_MIN_KHZ", MZD_FM_EU_MIN_KHZ);
+    ADD_U64("MZD_FM_EU_MAX_KHZ", MZD_FM_EU_MAX_KHZ);
+    ADD_U64("MZD_FM_EU_STEP_KHZ", MZD_FM_EU_STEP_KHZ);
+    ADD_U64("MZD_AM_EU_MIN_KHZ", MZD_AM_EU_MIN_KHZ);
+    ADD_U64("MZD_AM_EU_MAX_KHZ", MZD_AM_EU_MAX_KHZ);
+    ADD_U64("MZD_AM_EU_STEP_KHZ", MZD_AM_EU_STEP_KHZ);
+    ADD_U64("MZD_FM_JP_MIN_KHZ", MZD_FM_JP_MIN_KHZ);
+    ADD_U64("MZD_FM_JP_MAX_KHZ", MZD_FM_JP_MAX_KHZ);
+    ADD_U64("MZD_FM_JP_STEP_KHZ", MZD_FM_JP_STEP_KHZ);
+    ADD_U64("MZD_AM_JP_MIN_KHZ", MZD_AM_JP_MIN_KHZ);
+    ADD_U64("MZD_AM_JP_MAX_KHZ", MZD_AM_JP_MAX_KHZ);
+    ADD_U64("MZD_AM_JP_STEP_KHZ", MZD_AM_JP_STEP_KHZ);
 
     /* state.shm constants & all 19 flags */
     ADD_U64("MZD_STATE_MAGIC_LE", MZD_STATE_MAGIC_LE);
@@ -312,6 +365,14 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_FLAG_GUEST_READY", MZD_FLAG_GUEST_READY);
     ADD_U64("MZD_FLAG_BT_PAIRING_ACTIVE", MZD_FLAG_BT_PAIRING_ACTIVE);
     ADD_U64("MZD_FLAG_CRASH_RECOVERY", MZD_FLAG_CRASH_RECOVERY);
+    ADD_U64("MZD_FLAG_POWER_HOLD_ACTIVE", MZD_FLAG_POWER_HOLD_ACTIVE);
+    ADD_U64("MZD_FLAG_BATTERY_FRESH", MZD_FLAG_BATTERY_FRESH);
+    ADD_U64("MZD_POWER_PHASE_RUNNING", MZD_POWER_PHASE_RUNNING);
+    ADD_U64("MZD_POWER_PHASE_PREWAKE", MZD_POWER_PHASE_PREWAKE);
+    ADD_U64("MZD_POWER_PHASE_ACC_OFF_DEBOUNCE", MZD_POWER_PHASE_ACC_OFF_DEBOUNCE);
+    ADD_U64("MZD_POWER_PHASE_POWER_HOLD", MZD_POWER_PHASE_POWER_HOLD);
+    ADD_U64("MZD_POWER_PHASE_QUIESCING", MZD_POWER_PHASE_QUIESCING);
+    ADD_U64("MZD_POWER_PHASE_POWERING_DOWN", MZD_POWER_PHASE_POWERING_DOWN);
 
     /* input.sock constants */
     ADD_U64("MZD_INPUT_KIND_ROTARY", MZD_INPUT_KIND_ROTARY);
@@ -346,7 +407,6 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_INPUT_FLAG_WAKE_CONSUMED", MZD_INPUT_FLAG_WAKE_CONSUMED);
     ADD_U64("MZD_INPUT_FLAG_REVERSE_ACTIVE", MZD_INPUT_FLAG_REVERSE_ACTIVE);
     ADD_U64("MZD_INPUT_FLAG_STEALTH_DARK", MZD_INPUT_FLAG_STEALTH_DARK);
-    ADD_U64("MZD_INPUT_FLAG_L1_CONSUMED", MZD_INPUT_FLAG_L1_CONSUMED);
 
     /* HAL header, flags, statuses */
     ADD_U64("MZD_HAL_MAGIC_VER", MZD_HAL_MAGIC_VER);
@@ -404,7 +464,6 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_CMD_CLAIM_DRM_MASTER", MZD_OP_CMD_CLAIM_DRM_MASTER);
     ADD_U64("MZD_OP_CMD_SET_NIGHT_TRIM", MZD_OP_CMD_SET_NIGHT_TRIM);
     ADD_U64("MZD_OP_CMD_DRM_YIELDED", MZD_OP_CMD_DRM_YIELDED);
-    ADD_U64("MZD_OP_CMD_REVERSE_PRESENTED", MZD_OP_CMD_REVERSE_PRESENTED);
     ADD_U64("MZD_OP_CMD_TUNE_RADIO", MZD_OP_CMD_TUNE_RADIO);
     ADD_U64("MZD_OP_CMD_SEEK_RADIO", MZD_OP_CMD_SEEK_RADIO);
     ADD_U64("MZD_OP_CMD_SET_HUD_NAV", MZD_OP_CMD_SET_HUD_NAV);
@@ -525,6 +584,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("off_state_steering", offsetof(struct mzd_state_shm, steering_deg_x10));
     ADD_U64("off_state_volume", offsetof(struct mzd_state_shm, volume));
     ADD_U64("off_state_boot_phase", offsetof(struct mzd_state_shm, boot_phase));
+    ADD_U64("off_state_power_phase", offsetof(struct mzd_state_shm, power_phase));
     ADD_U64("off_state_reserved", offsetof(struct mzd_state_shm, _reserved));
 
     ADD_U64("sizeof_input_event", sizeof(struct mzd_input_event));
@@ -590,7 +650,7 @@ static void emit_raw_structs(const char *live_shm_path, const char *live_disp_pa
     shm.seq = 42u;
     shm.flags = MZD_FLAG_REVERSE_ACTIVE | MZD_FLAG_ACC_ON | MZD_FLAG_BOSE_AMP
               | MZD_FLAG_HAL_READY | MZD_FLAG_GUEST_READY | MZD_FLAG_BT_PAIRING_ACTIVE
-              | MZD_FLAG_CRASH_RECOVERY;
+              | MZD_FLAG_CRASH_RECOVERY | MZD_FLAG_POWER_HOLD_ACTIVE | MZD_FLAG_BATTERY_FRESH;
     shm.mono_ms = UINT64_C(0x0102030405060708);
     shm.battery_mv = 14125u;
     shm.speed_kph_x10 = 645u;
@@ -604,6 +664,7 @@ static void emit_raw_structs(const char *live_shm_path, const char *live_disp_pa
     shm.ignition = MZD_IGN_RUN;
     shm.camera_sig_state = MZD_CAM_SIG_LOCKED;
     shm.boot_phase = MZD_BOOT_NORMAL_MODE;
+    shm.power_phase = MZD_POWER_PHASE_POWER_HOLD;
 
     struct mzd_state_shm copy;
     memset(&copy, 0xAA, sizeof(copy));
@@ -637,14 +698,14 @@ static void emit_raw_structs(const char *live_shm_path, const char *live_disp_pa
         emit_record("live_state_shm", &live_copy, sizeof(live_copy));
     }
 
-    /* 2. struct mzd_input_event (rotary with L1_CONSUMED + touch) */
+    /* 2. struct mzd_input_event (commander rotary + touch) */
     struct mzd_input_event rot;
     memset(&rot, 0, sizeof(rot));
     rot.ts_ms = 987654u;
     rot.kind = MZD_INPUT_KIND_ROTARY;
-    rot.code = MZD_ROTARY_VOLUME;
+    rot.code = MZD_ROTARY_COMMANDER;
     rot.phase = 0u;
-    rot.flags = MZD_INPUT_FLAG_L1_CONSUMED | MZD_INPUT_FLAG_REVERSE_ACTIVE | MZD_INPUT_FLAG_SIM;
+    rot.flags = MZD_INPUT_FLAG_REVERSE_ACTIVE | MZD_INPUT_FLAG_SIM;
     rot.x = (int16_t)-3;
     rot.y = 0;
     rot.seq = 12345u;
@@ -829,8 +890,9 @@ static void emit_hal_events(void) {
     struct mzd_evt_power pwr;
     memset(&pwr, 0, sizeof(pwr));
     pwr.ignition = MZD_IGN_RUN;
-    pwr.flags = (1u << 0) | (1u << 3); /* acc_on | quiescing */
+    pwr.flags = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 5); /* acc_on | quiescing | power_hold | battery_fresh */
     pwr.battery_mv = 13950u;
+    pwr.power_phase = MZD_POWER_PHASE_QUIESCING;
     emit_hal_frame("evt_power", MZD_OP_EVT_POWER, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&pwr, sizeof(pwr));
 
@@ -946,7 +1008,7 @@ static void emit_hal_events(void) {
     vui.level = 19u;
     vui.max_level = 63u;
     vui.music_muted = 1u;
-    vui.show_overlay = 1u;
+    vui.user_initiated = 1u;
     vui.event_origin = MZD_VOL_ORIGIN_USER_MUTE;
     emit_hal_frame("evt_volume_ui", MZD_OP_EVT_VOLUME_UI, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&vui, sizeof(vui));
@@ -1032,9 +1094,6 @@ static void emit_hal_commands(void) {
                    (const uint8_t *)&nt, sizeof(nt));
 
     emit_hal_frame("cmd_drm_yielded", MZD_OP_CMD_DRM_YIELDED, MZD_HAL_FLAG_CMD, 0u, 14u, NULL, 0u);
-
-    emit_hal_frame("cmd_reverse_presented", MZD_OP_CMD_REVERSE_PRESENTED, MZD_HAL_FLAG_CMD,
-                   0u, 15u, NULL, 0u);
 
     /* 0x0120..0x0121 Radio */
     struct mzd_cmd_tune_radio tr = { 101500u, MZD_BAND_FM, { 0u, 0u, 0u } };
@@ -1124,7 +1183,7 @@ static void emit_hal_commands(void) {
     sev.kind = MZD_INPUT_KIND_BUTTON;
     sev.code = MZD_KEY_SWC_MUTE;
     sev.phase = MZD_PHASE_DOWN;
-    sev.flags = MZD_INPUT_FLAG_L1_CONSUMED | MZD_INPUT_FLAG_SIM;
+    sev.flags = MZD_INPUT_FLAG_SIM;
     sev.seq = 9u;
     buf_append(p, sizeof(p), &pos, &sh, sizeof(sh));
     buf_append(p, sizeof(p), &pos, &sev, sizeof(sev));
@@ -1294,9 +1353,27 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("MZD_MAX_VPU_FRAME_BYTES", MAX_VPU_FRAME_BYTES as u64),
         ("MZD_MAX_DMABUF_FDS", MAX_DMABUF_FDS as u64),
         (
+            "MZD_MIN_PLAUSIBLE_BATT_MV",
+            u64::from(MIN_PLAUSIBLE_BATTERY_MV),
+        ),
+        (
             "MZD_MAX_PLAUSIBLE_BATT_MV",
             u64::from(MAX_PLAUSIBLE_BATTERY_MV),
         ),
+        ("MZD_CRITICAL_BATTERY_MV", u64::from(CRITICAL_BATTERY_MV)),
+        (
+            "MZD_LOW_BATTERY_CUTOFF_MV",
+            u64::from(LOW_BATTERY_CUTOFF_MV),
+        ),
+        (
+            "MZD_LOW_BATTERY_HYSTERESIS_MV",
+            u64::from(LOW_BATTERY_HYSTERESIS_MV),
+        ),
+        (
+            "MZD_UNCALIBRATED_POWER_HOLD_MS",
+            u64::from(UNCALIBRATED_POWER_HOLD_MS),
+        ),
+        ("MZD_BATTERY_FRESH_TTL_MS", u64::from(BATTERY_FRESH_TTL_MS)),
         ("MZD_ACC_OFF_POWER_CUT_MS", u64::from(ACC_OFF_POWER_CUT_MS)),
         (
             "MZD_GUEST_QUIESCE_BUDGET_MS",
@@ -1310,6 +1387,100 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("MZD_WDI_PERIOD_MS", u64::from(WDI_PERIOD_MS)),
         ("MZD_NAV_SILENCE_HOLD_MS", u64::from(NAV_SILENCE_HOLD_MS)),
         ("MZD_ESCAPE_HATCH_HOLD_MS", u64::from(ESCAPE_HATCH_HOLD_MS)),
+        ("MZD_DRM_YIELD_TIMEOUT_MS", u64::from(DRM_YIELD_TIMEOUT_MS)),
+        (
+            "MZD_CRASH_LOOP_BANNER_THRESHOLD",
+            u64::from(CRASH_LOOP_BANNER_THRESHOLD),
+        ),
+        ("MZD_AMP_MAX_VOLUME_BOSE", u64::from(AMP_MAX_VOLUME_BOSE)),
+        (
+            "MZD_AMP_MAX_VOLUME_STANDARD",
+            u64::from(AMP_MAX_VOLUME_STANDARD),
+        ),
+        ("MZD_PROMPT_MIN_VOLUME", u64::from(PROMPT_MIN_VOLUME)),
+        ("MZD_STICKY_LATCH_MS", u64::from(STICKY_LATCH_MS)),
+        (
+            "MZD_BRIGHTNESS_STEP_MIN_U8",
+            u64::from(BRIGHTNESS_STEP_MIN as u8),
+        ),
+        (
+            "MZD_BRIGHTNESS_STEP_MAX_U8",
+            u64::from(BRIGHTNESS_STEP_MAX as u8),
+        ),
+        (
+            "MZD_EQ_BASS_MIN_U8",
+            u64::from(AudioEqParam::Bass.bounds().0 as u8),
+        ),
+        (
+            "MZD_EQ_BASS_MAX_U8",
+            u64::from(AudioEqParam::Bass.bounds().1 as u8),
+        ),
+        (
+            "MZD_EQ_TREBLE_MIN_U8",
+            u64::from(AudioEqParam::Treble.bounds().0 as u8),
+        ),
+        (
+            "MZD_EQ_TREBLE_MAX_U8",
+            u64::from(AudioEqParam::Treble.bounds().1 as u8),
+        ),
+        (
+            "MZD_EQ_FADE_MIN_U8",
+            u64::from(AudioEqParam::Fade.bounds().0 as u8),
+        ),
+        (
+            "MZD_EQ_FADE_MAX_U8",
+            u64::from(AudioEqParam::Fade.bounds().1 as u8),
+        ),
+        (
+            "MZD_EQ_BALANCE_MIN_U8",
+            u64::from(AudioEqParam::Balance.bounds().0 as u8),
+        ),
+        (
+            "MZD_EQ_BALANCE_MAX_U8",
+            u64::from(AudioEqParam::Balance.bounds().1 as u8),
+        ),
+        (
+            "MZD_EQ_SPEED_VOL_MIN_U8",
+            u64::from(AudioEqParam::SpeedVolume.bounds().0 as u8),
+        ),
+        (
+            "MZD_EQ_SPEED_VOL_MAX_U8",
+            u64::from(AudioEqParam::SpeedVolume.bounds().1 as u8),
+        ),
+        (
+            "MZD_EQ_CENTERPOINT_MIN_U8",
+            u64::from(AudioEqParam::Centerpoint.bounds().0 as u8),
+        ),
+        (
+            "MZD_EQ_CENTERPOINT_MAX_U8",
+            u64::from(AudioEqParam::Centerpoint.bounds().1 as u8),
+        ),
+        (
+            "MZD_EQ_AUDIOPILOT_MIN_U8",
+            u64::from(AudioEqParam::Audiopilot.bounds().0 as u8),
+        ),
+        (
+            "MZD_EQ_AUDIOPILOT_MAX_U8",
+            u64::from(AudioEqParam::Audiopilot.bounds().1 as u8),
+        ),
+        ("MZD_FM_NA_MIN_KHZ", u64::from(FM_NA_MIN_KHZ)),
+        ("MZD_FM_NA_MAX_KHZ", u64::from(FM_NA_MAX_KHZ)),
+        ("MZD_FM_NA_STEP_KHZ", u64::from(FM_NA_STEP_KHZ)),
+        ("MZD_AM_NA_MIN_KHZ", u64::from(AM_NA_MIN_KHZ)),
+        ("MZD_AM_NA_MAX_KHZ", u64::from(AM_NA_MAX_KHZ)),
+        ("MZD_AM_NA_STEP_KHZ", u64::from(AM_NA_STEP_KHZ)),
+        ("MZD_FM_EU_MIN_KHZ", u64::from(FM_EU_MIN_KHZ)),
+        ("MZD_FM_EU_MAX_KHZ", u64::from(FM_EU_MAX_KHZ)),
+        ("MZD_FM_EU_STEP_KHZ", u64::from(FM_EU_STEP_KHZ)),
+        ("MZD_AM_EU_MIN_KHZ", u64::from(AM_EU_MIN_KHZ)),
+        ("MZD_AM_EU_MAX_KHZ", u64::from(AM_EU_MAX_KHZ)),
+        ("MZD_AM_EU_STEP_KHZ", u64::from(AM_EU_STEP_KHZ)),
+        ("MZD_FM_JP_MIN_KHZ", u64::from(FM_JP_MIN_KHZ)),
+        ("MZD_FM_JP_MAX_KHZ", u64::from(FM_JP_MAX_KHZ)),
+        ("MZD_FM_JP_STEP_KHZ", u64::from(FM_JP_STEP_KHZ)),
+        ("MZD_AM_JP_MIN_KHZ", u64::from(AM_JP_MIN_KHZ)),
+        ("MZD_AM_JP_MAX_KHZ", u64::from(AM_JP_MAX_KHZ)),
+        ("MZD_AM_JP_STEP_KHZ", u64::from(AM_JP_STEP_KHZ)),
         (
             "MZD_STATE_MAGIC_LE",
             u64::from(u32::from_le_bytes(MZD_STATE_MAGIC)),
@@ -1346,6 +1517,23 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         (
             "MZD_FLAG_CRASH_RECOVERY",
             u64::from(MzdFlags::CRASH_RECOVERY),
+        ),
+        (
+            "MZD_FLAG_POWER_HOLD_ACTIVE",
+            u64::from(MzdFlags::POWER_HOLD_ACTIVE),
+        ),
+        ("MZD_FLAG_BATTERY_FRESH", u64::from(MzdFlags::BATTERY_FRESH)),
+        ("MZD_POWER_PHASE_RUNNING", PowerPhase::Running as u64),
+        ("MZD_POWER_PHASE_PREWAKE", PowerPhase::PreWake as u64),
+        (
+            "MZD_POWER_PHASE_ACC_OFF_DEBOUNCE",
+            PowerPhase::AccOffDebounce as u64,
+        ),
+        ("MZD_POWER_PHASE_POWER_HOLD", PowerPhase::PowerHold as u64),
+        ("MZD_POWER_PHASE_QUIESCING", PowerPhase::Quiescing as u64),
+        (
+            "MZD_POWER_PHASE_POWERING_DOWN",
+            PowerPhase::PoweringDown as u64,
         ),
         ("MZD_INPUT_KIND_ROTARY", InputKind::Rotary as u64),
         ("MZD_INPUT_KIND_BUTTON", InputKind::Button as u64),
@@ -1417,10 +1605,6 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         (
             "MZD_INPUT_FLAG_STEALTH_DARK",
             u64::from(INPUT_FLAG_STEALTH_DARK),
-        ),
-        (
-            "MZD_INPUT_FLAG_L1_CONSUMED",
-            u64::from(INPUT_FLAG_L1_CONSUMED),
         ),
         ("MZD_HAL_MAGIC_VER", u64::from(MZD_HAL_MAGIC_VER)),
         ("MZD_HAL_HDR_SIZE", MZD_HAL_HDR_SIZE as u64),
@@ -1539,10 +1723,6 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             HalOpcode::CmdSetNightTrimStep as u64,
         ),
         ("MZD_OP_CMD_DRM_YIELDED", HalOpcode::CmdDrmYielded as u64),
-        (
-            "MZD_OP_CMD_REVERSE_PRESENTED",
-            HalOpcode::CmdReversePresented as u64,
-        ),
         ("MZD_OP_CMD_TUNE_RADIO", HalOpcode::CmdTuneRadio as u64),
         ("MZD_OP_CMD_SEEK_RADIO", HalOpcode::CmdSeekRadio as u64),
         ("MZD_OP_CMD_SET_HUD_NAV", HalOpcode::CmdSetHudNav as u64),
@@ -1786,6 +1966,10 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             offset_of!(MzdStateShm, boot_phase) as u64,
         ),
         (
+            "off_state_power_phase",
+            offset_of!(MzdStateShm, power_phase) as u64,
+        ),
+        (
             "off_state_reserved",
             offset_of!(MzdStateShm, _reserved) as u64,
         ),
@@ -1898,7 +2082,9 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             | MzdFlags::HAL_READY
             | MzdFlags::GUEST_READY
             | MzdFlags::BT_PAIRING_ACTIVE
-            | MzdFlags::CRASH_RECOVERY,
+            | MzdFlags::CRASH_RECOVERY
+            | MzdFlags::POWER_HOLD_ACTIVE
+            | MzdFlags::BATTERY_FRESH,
         mono_ms: 0x0102_0304_0506_0708,
         battery_mv: 14_125,
         speed_kph_x10: 645,
@@ -1912,7 +2098,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ignition: IgnitionState::Run as u8,
         camera_sig_state: CameraSignalState::Locked as u8,
         boot_phase: 2,
-        _pad: 0,
+        power_phase: PowerPhase::PowerHold as u8,
         _reserved: [0; 24],
     };
     assert_eq!(
@@ -1946,9 +2132,9 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     let expected_rot = MzdInputEvent {
         ts_ms: 987_654,
         kind: InputKind::Rotary as u8,
-        code: RotaryId::Volume as u8,
+        code: RotaryId::Commander as u8,
         phase: 0,
-        flags: INPUT_FLAG_L1_CONSUMED | INPUT_FLAG_REVERSE_ACTIVE | INPUT_FLAG_SIM,
+        flags: INPUT_FLAG_REVERSE_ACTIVE | INPUT_FLAG_SIM,
         x: -3,
         y: 0,
         seq: 12_345,
@@ -2202,6 +2388,9 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             prewake_active: false,
             stealth_dark: false,
             quiescing: true,
+            power_hold_active: true,
+            battery_fresh: true,
+            power_phase: PowerPhase::Quiescing,
         }),
     );
     assert_frame_parity(
@@ -2312,7 +2501,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             level: 19,
             max_level: 63,
             music_muted: true,
-            show_overlay: true,
+            user_initiated: true,
             event_origin: VolumeEventOrigin::UserMute,
         })),
     );
@@ -2433,12 +2622,6 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             HalCommand::SetNightTrimStep { step: -5 },
         ),
         ("cmd_drm_yielded", 14, false, HalCommand::DrmYielded),
-        (
-            "cmd_reverse_presented",
-            15,
-            false,
-            HalCommand::ReversePresented,
-        ),
         (
             "cmd_tune_radio",
             16,
@@ -2586,7 +2769,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 kind: InputKind::Button as u8,
                 code: mzd_protocol::CarKey::SwcMute as u8,
                 phase: InputPhase::Down as u8,
-                flags: INPUT_FLAG_L1_CONSUMED | INPUT_FLAG_SIM,
+                flags: INPUT_FLAG_SIM,
                 x: 0,
                 y: 0,
                 seq: 9,

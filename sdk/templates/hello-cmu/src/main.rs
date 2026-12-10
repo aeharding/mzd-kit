@@ -16,8 +16,7 @@ use mzd_protocol::{
     endpoint_path, runtime_dir, AckStatus, AudioStream, CarKey, DrmYieldReason, HalClient,
     HalCommand, HalEvent, HalFrame, InputClient, InputKind, InputPhase, MzdFlags, MzdInputEvent,
     MzdStateShm, ProtocolError, RadioBand, RotaryId, StateShmReader, DISPLAY_SHM_HEIGHT,
-    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH, HAL_SOCK_FILE, INPUT_FLAG_L1_CONSUMED,
-    INPUT_SOCK_FILE, STATE_SHM_FILE,
+    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH, HAL_SOCK_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -658,21 +657,7 @@ fn handle_input(
     match InputKind::try_from(ev.kind) {
         Ok(InputKind::Rotary) => match RotaryId::try_from(ev.code) {
             Ok(RotaryId::Volume) => {
-                // Fork A/C v1 invariant: skip volume adjustment if Layer 1 (`mzdd`) already
-                // applied this hardware detent (`INPUT_FLAG_L1_CONSUMED`) to avoid double-stepping!
-                if (ev.flags & INPUT_FLAG_L1_CONSUMED) == 0 {
-                    let id = *next_id;
-                    *next_id = next_id.wrapping_add(1).max(1);
-                    let _ = hal.send_cmd(
-                        id,
-                        false,
-                        HalCommand::AdjustVolume {
-                            delta: i32::from(ev.x),
-                        },
-                    );
-                }
-                ui.last_input = format!("VOLUME DIAL {:+}", ev.x);
-                println!("[hello-cmu] volume dial delta={:+}", ev.x);
+                // Layer 1 consumes hardware volume controls below the API (state.shm + EvtVolumeUi).
             }
             Ok(RotaryId::Commander) => {
                 if !reverse_active {
@@ -939,6 +924,16 @@ fn run_guest_with_display(
                     ui.freq_khz = freq_khz;
                     ui.station = station.unwrap_or_default();
                 }
+                Ok(Some(HalFrame::Event(HalEvent::VolumeUi(vol)))) => {
+                    if vol.user_initiated {
+                        ui.last_input = if vol.music_muted {
+                            format!("VOLUME {}/{} (MUTED)", vol.level, vol.max_level)
+                        } else {
+                            format!("VOLUME {}/{}", vol.level, vol.max_level)
+                        };
+                    }
+                    println!("[hello-cmu] hal volume_ui: {vol:?}");
+                }
                 Ok(Some(HalFrame::Event(ev))) => {
                     println!("[hello-cmu] hal event: {ev:?}");
                 }
@@ -1106,14 +1101,11 @@ mod tests {
                 }
             }
 
-            // Flip Reverse in state.shm and broadcast rotary + button + touch events.
-            let mut rev_snap = initial;
-            rev_snap.flags |= MzdFlags::REVERSE_ACTIVE;
-            shm_writer.publish(&rev_snap);
-            inp_srv.broadcast(&MzdInputEvent::rotary(100, RotaryId::Volume, 2, 1));
+            // Broadcast commander rotary (brightens display outside Reverse) + touch events.
+            inp_srv.broadcast(&MzdInputEvent::rotary(100, RotaryId::Commander, 2, 1));
             inp_srv.broadcast(&MzdInputEvent::touch(110, 0, InputPhase::Down, 400, 240, 2));
 
-            // Receive Volume AdjustVolume command triggered by the rotary event.
+            // Receive SetBrightness command triggered by the commander rotary event.
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline && cmds.len() < 4 {
                 if let Some(HalFrame::Command { cmd, .. }) = hal_conn.try_recv().unwrap() {
@@ -1123,7 +1115,10 @@ mod tests {
                 }
             }
 
-            // Request ACC-OFF shutdown and verify PowerdownReady reply.
+            // Flip Reverse in state.shm, then request ACC-OFF shutdown and verify PowerdownReady.
+            let mut rev_snap = initial;
+            rev_snap.flags |= MzdFlags::REVERSE_ACTIVE;
+            shm_writer.publish(&rev_snap);
             hal_conn
                 .send_event(HalEvent::ShutdownRequested {
                     reason: ShutdownReason::AccOff,
@@ -1155,7 +1150,7 @@ mod tests {
             }
         );
         assert_eq!(cmds[2], HalCommand::GuestReady { caps: 0 });
-        assert_eq!(cmds[3], HalCommand::AdjustVolume { delta: 2 });
+        assert_eq!(cmds[3], HalCommand::SetBrightness { percent: 70 });
         assert_eq!(cmds[4], HalCommand::PowerdownReady);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1576,18 +1571,9 @@ mod tests {
             }
 
             inp_srv.broadcast(&MzdInputEvent::rotary(200, RotaryId::Commander, 1, 1));
-            inp_srv.broadcast(&MzdInputEvent::rotary(205, RotaryId::Volume, -1, 2));
-            inp_srv.broadcast(&MzdInputEvent::button(210, CarKey::Home, true, 3));
-
-            // Synchronize on the C11 Guest's AdjustVolume reply before sending ShutdownRequested.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline && cmds.len() < 4 {
-                if let Some(HalFrame::Command { cmd, .. }) = hal_conn.try_recv().unwrap() {
-                    cmds.push(cmd);
-                } else {
-                    thread::sleep(Duration::from_millis(2));
-                }
-            }
+            inp_srv.broadcast(&MzdInputEvent::button(210, CarKey::Home, true, 2));
+            // Give the C11 Guest a moment to consume input events before requesting shutdown.
+            thread::sleep(Duration::from_millis(20));
 
             hal_conn
                 .send_event(HalEvent::ShutdownRequested {
@@ -1597,7 +1583,7 @@ mod tests {
                 .unwrap();
 
             let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline && cmds.len() < 5 {
+            while Instant::now() < deadline && cmds.len() < 4 {
                 if let Some(HalFrame::Command { cmd, .. }) = hal_conn.try_recv().unwrap() {
                     cmds.push(cmd);
                 } else {
@@ -1632,8 +1618,7 @@ mod tests {
             }
         );
         assert_eq!(cmds[2], HalCommand::GuestReady { caps: 0 });
-        assert_eq!(cmds[3], HalCommand::AdjustVolume { delta: -1 });
-        assert_eq!(cmds[4], HalCommand::PowerdownReady);
+        assert_eq!(cmds[3], HalCommand::PowerdownReady);
 
         // Verify C11 muted volume bar uses Quiescent Neutral Slate (0x94A3B8), never red.
         let mut c_frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];

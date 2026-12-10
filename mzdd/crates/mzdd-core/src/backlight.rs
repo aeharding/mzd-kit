@@ -83,14 +83,7 @@ pub fn percent_to_stock_pwm(percent: u8, night_mode: bool, reverse: bool) -> u16
 
 /// Convert a Stock `-5..=+5` brightness step onto normalized `0..=100` (`-5 -> 0`, `0 -> 50`, `+5 -> 100`).
 pub const fn stock_step_to_percent(step: i8) -> u8 {
-    let s = if step < -5 {
-        -5
-    } else if step > 5 {
-        5
-    } else {
-        step
-    };
-    ((s + 5) * 10) as u8
+    mzd_protocol::brightness_step_to_percent(step)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

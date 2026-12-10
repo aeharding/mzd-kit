@@ -1,0 +1,1595 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Executable `/run/mzd/*` Contract Conformance Suite (`mzd-kit#9`).
+//!
+//! Every shared scenario speaks strictly to the public `/run/mzd/*` endpoints
+//! (`state.shm`, `input.sock`, `hal.sock`, `healthy`) via `mzd-protocol` clients and executes
+//! identically against BOTH:
+//! 1. **Real trace-driven `mzdd-core` (`MzdRuntimeServer` + `MzdCoreEngine`)** with
+//!    `allow_sim_inject = false` driven by real 20-byte Mazda3 VIP SPI wire frames decoded via
+//!    `mzd-hal-mazda-gen1::vip::{VipFrame, VipLinkState, VipMessage}` and GPIO43 edges.
+//! 2. **`mzd-vm`'s pure API-level mock (`SimServerHandle`)** driven strictly by normalized
+//!    `CmdSimInject` API stimuli (zero Mazda hardware quirks).
+//!
+//! If either implementation drifts from `PROTOCOL_V1`, CI fails immediately.
+
+use mzd_hal_mazda_gen1::vip::{
+    VipFrame, VipLinkState, VipMessage, MSG_ALL_BUTTONS_RELEASED, MSG_AMP_STATUS_1,
+    MSG_CAN_DAY_MODE, MSG_COMMANDER_ROTARY_CCW, MSG_COMMANDER_ROTARY_CW, MSG_SYS_HELLO,
+    MSG_SYS_POWER_STATE, MSG_VOLUME_ROTARY_CCW, MSG_VOLUME_ROTARY_CW, VIP_FRAME_LEN,
+};
+use mzd_protocol::{
+    endpoint_path, AckStatus, AudioEqParam, AudioStream, CarKey, DrmYieldReason, HalAck, HalClient,
+    HalCommand, HalEvent, HalFlags, HalFrame, HalHello, IgnitionState, InputClient, InputKind,
+    InputPhase, MzdFlags, MzdHalHdr, MzdInputEvent, NightModePolicy, PowerPhase, RadioBand,
+    ReverseSource, RotaryId, ShutdownReason, SimInject, StateShmReader, VehicleRegion,
+    VolumeEventOrigin, VolumeUiEvent, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD,
+    DRM_YIELD_TIMEOUT_MS, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, HAL_SOCK_FILE,
+    HEALTHY_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
+};
+use mzd_vm::sim_server::SimServerHandle;
+use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+use mzdd_core::power::{PowerConfig, ACC_OFF_DEBOUNCE_MS};
+use mzdd_core::reverse::DualSourceReverse;
+use mzdd_core::server::{merge_step, MzdRuntimeServer};
+use std::collections::VecDeque;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_run_dir() -> PathBuf {
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = PathBuf::from(format!("/tmp/mzdc-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir conformance run_dir");
+    dir
+}
+
+/// Abstract car-level stimulus translated by each backend driver into either real Mazda3 VIP/GPIO
+/// hardware signals (`mzdd-core`) or normalized API-level `CmdSimInject` calls (`mzd-vm`).
+#[derive(Debug, Clone, Copy)]
+enum CarStimulus {
+    VolumeKnob(i16),
+    SwcVolUpTap,
+    SwcVolDownTap,
+    SwcMuteTap,
+    CommanderRotary(i16),
+    ButtonTap(CarKey),
+    Reverse(bool),
+    AccOffGenuine,
+    AccOn,
+    AmpProfile { bose_amp: bool },
+    Illumination { night_mode: bool, dimmer_level: u8 },
+}
+
+trait ConformanceBackend {
+    fn name(&self) -> &'static str;
+    fn run_dir(&self) -> &Path;
+    fn stimulate(&mut self, stim: CarStimulus);
+    fn advance_ms(&mut self, delta_ms: u64);
+}
+
+// ── Backend 1: Real trace-driven `mzdd-core` + `MzdRuntimeServer` + VIP SPI decoder ──────────
+
+enum TraceHwStim {
+    VipWire([u8; VIP_FRAME_LEN]),
+    GpioReverse(bool),
+    AdvanceAndTick(u64),
+}
+
+struct TraceInbox {
+    queue: Mutex<(VecDeque<TraceHwStim>, u64)>,
+    done_cv: Condvar,
+}
+
+struct RealMzddBackend {
+    run_dir: PathBuf,
+    inbox: Arc<TraceInbox>,
+    wakeup: mzdd_core::server::WakeupHandle,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl RealMzddBackend {
+    fn start() -> Self {
+        let run_dir = unique_run_dir();
+        let guest_dir = run_dir.join("guest");
+        let rev = Arc::new(DualSourceReverse::new());
+        let cfg = EngineConfig {
+            board_id: "mazda-gen1-trace".to_string(),
+            bose_amp: true,
+            has_backup_camera: true,
+            has_hud: false,
+            region: VehicleRegion::NorthAmerica,
+            allow_sim_inject: false, // STRICT real-car hardware mode!
+            guest_storage_path: guest_dir.to_string_lossy().into_owned(),
+            power: PowerConfig {
+                prewake_enabled: false,
+                init_acc_on: true,
+                ..PowerConfig::default()
+            },
+            stock_backup_verified: true,
+            ..EngineConfig::default()
+        };
+        let mut engine = MzdCoreEngine::new(cfg, rev);
+        engine.set_hal_ready(true);
+        let _ = engine.power.on_ignition(IgnitionState::Run, 0);
+        let _ = engine.power.on_battery_mv(12_600, 0);
+        let _ = engine.on_bus_alive(0);
+
+        let mut server = MzdRuntimeServer::bind(&run_dir, guest_dir, engine)
+            .expect("bind real MzdRuntimeServer");
+        server.publish_shm();
+
+        let clock_offset = server.clock_offset_handle();
+        let wakeup = server.wakeup_handle();
+        let inbox = Arc::new(TraceInbox {
+            queue: Mutex::new((VecDeque::new(), 0)),
+            done_cv: Condvar::new(),
+        });
+        let inbox_bg = Arc::clone(&inbox);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let join = thread::Builder::new()
+            .name("conformance-mzdd".to_string())
+            .spawn(move || {
+                let mut vip_link = VipLinkState::new();
+                while !stop_bg.load(Ordering::Acquire) {
+                    server.wait_readable(5);
+                    let mut agg = server.poll_sockets();
+
+                    let mut batch = Vec::new();
+                    {
+                        let mut g = inbox_bg.queue.lock().unwrap();
+                        while let Some(item) = g.0.pop_front() {
+                            batch.push(item);
+                        }
+                    }
+
+                    let processed = !batch.is_empty();
+                    for item in batch {
+                        match item {
+                            TraceHwStim::VipWire(raw) => {
+                                let VipFrame::Data(msg) = VipFrame::decode(&raw) else {
+                                    panic!("conformance trace injected invalid VIP checksum frame");
+                                };
+                                let now_ms = server.monotonic_ms();
+                                let bus_events = vip_link.handle_rx(msg, now_ms);
+                                merge_step(
+                                    &mut agg,
+                                    server.engine.on_bus_events(&bus_events, now_ms),
+                                );
+                            }
+                            TraceHwStim::GpioReverse(engaged) => {
+                                let now_ms = server.monotonic_ms();
+                                merge_step(&mut agg, server.engine.on_gpio43_edge(engaged, now_ms));
+                            }
+                            TraceHwStim::AdvanceAndTick(delta_ms) => {
+                                clock_offset.fetch_add(delta_ms, Ordering::AcqRel);
+                                let now_ms = server.monotonic_ms();
+                                merge_step(&mut agg, server.engine.tick(now_ms));
+                            }
+                        }
+                    }
+
+                    let now_ms = server.monotonic_ms();
+                    merge_step(&mut agg, server.engine.tick(now_ms));
+                    if let Some(pid) = agg.evict_guest_pid.take() {
+                        // In single-process conformance tests all clients share the test process
+                        // PID, so drop the evicted primary peer connection rather than SIGKILLing self.
+                        server.drop_clients_by_pid(pid);
+                    }
+                    server.dispatch_outputs(&mut agg);
+
+                    if processed {
+                        let mut g = inbox_bg.queue.lock().unwrap();
+                        g.1 = g.1.wrapping_add(1);
+                        inbox_bg.done_cv.notify_all();
+                    }
+                }
+            })
+            .expect("spawn mzdd conformance server");
+
+        let mut backend = Self {
+            run_dir,
+            inbox,
+            wakeup,
+            stop,
+            join: Some(join),
+        };
+        // Send real VIP MSG_SYS_HELLO (0x0002) frame to initialize bus liveness cleanly.
+        backend.push_stim(TraceHwStim::VipWire(
+            VipMessage::empty(MSG_SYS_HELLO).encode(),
+        ));
+        backend
+    }
+
+    fn push_stim(&mut self, stim: TraceHwStim) {
+        let mut g = self.inbox.queue.lock().unwrap();
+        let before = g.1;
+        g.0.push_back(stim);
+        drop(g);
+        self.wakeup.wake();
+
+        let mut g = self.inbox.queue.lock().unwrap();
+        while g.1 == before {
+            g = self.inbox.done_cv.wait(g).unwrap();
+        }
+    }
+
+    fn inject_vip_hex(&mut self, hex: &str) {
+        assert_eq!(hex.len(), VIP_FRAME_LEN * 2);
+        let mut raw = [0u8; VIP_FRAME_LEN];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        self.push_stim(TraceHwStim::VipWire(raw));
+    }
+}
+
+impl Drop for RealMzddBackend {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.wakeup.wake();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        let _ = fs::remove_dir_all(&self.run_dir);
+    }
+}
+
+impl ConformanceBackend for RealMzddBackend {
+    fn name(&self) -> &'static str {
+        "real_mzdd_trace_driven"
+    }
+
+    fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
+    fn stimulate(&mut self, stim: CarStimulus) {
+        match stim {
+            CarStimulus::VolumeKnob(delta) => {
+                let (msg_id, steps) = if delta >= 0 {
+                    (MSG_VOLUME_ROTARY_CW, delta.clamp(1, 16) as u8)
+                } else {
+                    (MSG_VOLUME_ROTARY_CCW, (-delta).clamp(1, 16) as u8)
+                };
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(msg_id, &[steps]).encode(),
+                ));
+            }
+            CarStimulus::SwcVolUpTap => {
+                self.push_stim(TraceHwStim::VipWire(VipMessage::new(0x008c, &[1]).encode()));
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::empty(MSG_ALL_BUTTONS_RELEASED).encode(),
+                ));
+            }
+            CarStimulus::SwcVolDownTap => {
+                self.push_stim(TraceHwStim::VipWire(VipMessage::new(0x008b, &[1]).encode()));
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::empty(MSG_ALL_BUTTONS_RELEASED).encode(),
+                ));
+            }
+            CarStimulus::SwcMuteTap => {
+                self.push_stim(TraceHwStim::VipWire(VipMessage::new(0x0090, &[1]).encode()));
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::empty(MSG_ALL_BUTTONS_RELEASED).encode(),
+                ));
+            }
+            CarStimulus::CommanderRotary(delta) => {
+                let (msg_id, steps) = if delta >= 0 {
+                    (MSG_COMMANDER_ROTARY_CW, delta.clamp(1, 16) as u8)
+                } else {
+                    (MSG_COMMANDER_ROTARY_CCW, (-delta).clamp(1, 16) as u8)
+                };
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(msg_id, &[steps]).encode(),
+                ));
+            }
+            CarStimulus::ButtonTap(key) => {
+                let msg_id = match key {
+                    CarKey::Home => 0x00b2,
+                    CarKey::Back => 0x00b3,
+                    CarKey::Nav => 0x00b4,
+                    CarKey::Music => 0x00b5,
+                    CarKey::Favorites => 0x00b6,
+                    CarKey::CommanderPush => 0x00ab,
+                    other => panic!("unmapped VIP button in conformance trace: {other:?}"),
+                };
+                self.push_stim(TraceHwStim::VipWire(VipMessage::new(msg_id, &[1]).encode()));
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::empty(MSG_ALL_BUTTONS_RELEASED).encode(),
+                ));
+            }
+            CarStimulus::Reverse(engaged) => {
+                self.push_stim(TraceHwStim::GpioReverse(engaged));
+            }
+            CarStimulus::AccOffGenuine => {
+                // Real Mazda3 VIP ACC-OFF (`0x0041 [0x02]`) + advance past 6 s crank-sag debounce.
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_SYS_POWER_STATE, &[0x02]).encode(),
+                ));
+                self.push_stim(TraceHwStim::AdvanceAndTick(ACC_OFF_DEBOUNCE_MS));
+            }
+            CarStimulus::AccOn => {
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_SYS_POWER_STATE, &[0x01]).encode(),
+                ));
+            }
+            CarStimulus::AmpProfile { bose_amp } => {
+                // Real Mazda3 VIP `0x019c` (`AmpStatus1`: mask bit 2 = AmpTypes, val 1=Bose / 0=Std).
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_AMP_STATUS_1, &[0x04, u8::from(bose_amp)]).encode(),
+                ));
+            }
+            CarStimulus::Illumination {
+                night_mode,
+                dimmer_level,
+            } => {
+                // Real Mazda3 VIP `0x00e0` (`MSG_CAN_DAY_MODE`: bit0=night_mode, byte1=dimmer).
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_CAN_DAY_MODE, &[u8::from(night_mode), dimmer_level])
+                        .encode(),
+                ));
+            }
+        }
+    }
+
+    fn advance_ms(&mut self, delta_ms: u64) {
+        self.push_stim(TraceHwStim::AdvanceAndTick(delta_ms));
+    }
+}
+
+// ── Backend 2: `mzd-vm`'s Pure API-Level Mock (`SimServerHandle`) ────────────────────────────
+
+struct MzdVmBackend {
+    run_dir: PathBuf,
+    _handle: SimServerHandle,
+    clock_offset: Arc<AtomicU64>,
+    injector: HalClient,
+    inj_id: u32,
+}
+
+impl MzdVmBackend {
+    fn start() -> Self {
+        let run_dir = unique_run_dir();
+        let clock_offset = Arc::new(AtomicU64::new(0));
+        let handle = SimServerHandle::start_with_clock(&run_dir, Arc::clone(&clock_offset))
+            .expect("start mzd-vm API mock");
+
+        let mut injector =
+            HalClient::connect(&endpoint_path(&run_dir, HAL_SOCK_FILE)).expect("connect injector");
+        injector.set_nonblocking(true).expect("nb");
+        // Drain connect burst on injector client cleanly.
+        let _ = drain_connect_burst(&mut injector);
+
+        Self {
+            run_dir,
+            _handle: handle,
+            clock_offset,
+            injector,
+            inj_id: 50_000,
+        }
+    }
+
+    fn send_inject(&mut self, inj: SimInject) {
+        let id = self.inj_id;
+        self.inj_id = self.inj_id.wrapping_add(1).max(1);
+        self.injector
+            .send_cmd(id, true, HalCommand::SimInject(inj))
+            .expect("send SimInject");
+        let ack = wait_for_ack(&mut self.injector, id, Duration::from_secs(2));
+        assert_eq!(ack.status, AckStatus::Ok, "SimInject rejected: {ack:?}");
+    }
+}
+
+impl Drop for MzdVmBackend {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.run_dir);
+    }
+}
+
+impl ConformanceBackend for MzdVmBackend {
+    fn name(&self) -> &'static str {
+        "mzd_vm_api_mock"
+    }
+
+    fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
+    fn stimulate(&mut self, stim: CarStimulus) {
+        match stim {
+            CarStimulus::VolumeKnob(delta) => {
+                self.send_inject(SimInject::Input(MzdInputEvent::rotary(
+                    0,
+                    RotaryId::Volume,
+                    delta,
+                    0,
+                )));
+            }
+            CarStimulus::SwcVolUpTap => {
+                self.send_inject(SimInject::Input(MzdInputEvent::button(
+                    0,
+                    CarKey::SwcVolUp,
+                    true,
+                    0,
+                )));
+                self.send_inject(SimInject::Input(MzdInputEvent::button(
+                    0,
+                    CarKey::SwcVolUp,
+                    false,
+                    0,
+                )));
+            }
+            CarStimulus::SwcVolDownTap => {
+                self.send_inject(SimInject::Input(MzdInputEvent::button(
+                    0,
+                    CarKey::SwcVolDown,
+                    true,
+                    0,
+                )));
+                self.send_inject(SimInject::Input(MzdInputEvent::button(
+                    0,
+                    CarKey::SwcVolDown,
+                    false,
+                    0,
+                )));
+            }
+            CarStimulus::SwcMuteTap => {
+                self.send_inject(SimInject::Input(MzdInputEvent::button(
+                    0,
+                    CarKey::SwcMute,
+                    true,
+                    0,
+                )));
+                self.send_inject(SimInject::Input(MzdInputEvent::button(
+                    0,
+                    CarKey::SwcMute,
+                    false,
+                    0,
+                )));
+            }
+            CarStimulus::CommanderRotary(delta) => {
+                self.send_inject(SimInject::Input(MzdInputEvent::rotary(
+                    0,
+                    RotaryId::Commander,
+                    delta,
+                    0,
+                )));
+            }
+            CarStimulus::ButtonTap(key) => {
+                self.send_inject(SimInject::Input(MzdInputEvent::button(0, key, true, 0)));
+                self.send_inject(SimInject::Input(MzdInputEvent::button(0, key, false, 0)));
+            }
+            CarStimulus::Reverse(engaged) => {
+                self.send_inject(SimInject::Reverse {
+                    engaged,
+                    source: ReverseSource::Gpio,
+                });
+            }
+            CarStimulus::AccOffGenuine => {
+                self.send_inject(SimInject::Acc {
+                    on: false,
+                    ignition: IgnitionState::Off,
+                });
+            }
+            CarStimulus::AccOn => {
+                self.send_inject(SimInject::Acc {
+                    on: true,
+                    ignition: IgnitionState::Run,
+                });
+            }
+            CarStimulus::AmpProfile { bose_amp } => {
+                self.send_inject(SimInject::AmpProfile { bose_amp });
+            }
+            CarStimulus::Illumination {
+                night_mode,
+                dimmer_level,
+            } => {
+                self.send_inject(SimInject::Illumination {
+                    night_mode,
+                    dimmer_level,
+                });
+            }
+        }
+    }
+
+    fn advance_ms(&mut self, delta_ms: u64) {
+        self.clock_offset.fetch_add(delta_ms, Ordering::AcqRel);
+        // Wait briefly for the 5 ms mock loop to process one tick against the new clock offset.
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ── Pure `/run/mzd/*` Client Helpers ─────────────────────────────────────────────────────────
+
+fn connect_hal(run_dir: &Path) -> (HalClient, HalHello, Vec<HalEvent>) {
+    let mut cli =
+        HalClient::connect(&endpoint_path(run_dir, HAL_SOCK_FILE)).expect("connect hal.sock");
+    cli.set_nonblocking(true).expect("nb");
+    let (hello, initial) = drain_connect_burst(&mut cli);
+    (cli, hello, initial)
+}
+
+fn drain_connect_burst(cli: &mut HalClient) -> (HalHello, Vec<HalEvent>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut hello: Option<HalHello> = None;
+    let mut events = Vec::with_capacity(9);
+    while Instant::now() < deadline && (hello.is_none() || events.len() < 9) {
+        match cli.try_recv() {
+            Ok(Some(HalFrame::Hello(h))) => hello = Some(*h),
+            Ok(Some(HalFrame::Event(ev))) => events.push(ev),
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("hal.sock connect burst failed: {e}"),
+        }
+    }
+    (hello.expect("missing EvtHello in connect burst"), events)
+}
+
+fn send_cmd_expect(
+    cli: &mut HalClient,
+    id: u32,
+    cmd: HalCommand,
+    expected: AckStatus,
+    ctx: &str,
+) -> (HalAck, Vec<HalEvent>) {
+    cli.send_cmd(id, true, cmd)
+        .unwrap_or_else(|e| panic!("[{ctx}] send_cmd id={id} failed: {e}"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        match cli.try_recv() {
+            Ok(Some(HalFrame::Ack { id: got, ack })) if got == id => {
+                assert_eq!(
+                    ack.status, expected,
+                    "[{ctx}] unexpected AckStatus for id={id}: {ack:?}"
+                );
+                return (ack, events);
+            }
+            Ok(Some(HalFrame::Event(ev))) => events.push(ev),
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("[{ctx}] recv ack id={id} failed: {e}"),
+        }
+    }
+    panic!("[{ctx}] timed out waiting for Ack id={id}");
+}
+
+fn wait_for_ack(cli: &mut HalClient, id: u32, timeout: Duration) -> HalAck {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match cli.try_recv() {
+            Ok(Some(HalFrame::Ack { id: got, ack })) if got == id => return ack,
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("wait_for_ack id={id} failed: {e}"),
+        }
+    }
+    panic!("timed out waiting for Ack id={id}");
+}
+
+fn recv_event_matching<T>(
+    cli: &mut HalClient,
+    timeout: Duration,
+    mut pred: impl FnMut(&HalEvent) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match cli.try_recv() {
+            Ok(Some(HalFrame::Event(ev))) => {
+                if let Some(found) = pred(&ev) {
+                    return found;
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("recv_event_matching failed: {e}"),
+        }
+    }
+    panic!("timed out waiting for matching HalEvent");
+}
+
+fn drain_input_until<F>(
+    inp: &mut InputClient,
+    timeout: Duration,
+    mut stop_pred: F,
+) -> Vec<MzdInputEvent>
+where
+    F: FnMut(&MzdInputEvent) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    while Instant::now() < deadline {
+        match inp.try_recv() {
+            Ok(Some(ev)) => {
+                let done = stop_pred(&ev);
+                out.push(ev);
+                if done {
+                    return out;
+                }
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("input.sock read failed: {e}"),
+        }
+    }
+    panic!("timed out waiting for sentinel event on input.sock (received: {out:?})");
+}
+
+fn wait_shm_predicate(
+    shm: &StateShmReader,
+    timeout: Duration,
+    mut pred: impl FnMut(&mzd_protocol::StateSnapshot) -> bool,
+) -> mzd_protocol::StateSnapshot {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(s) = shm.try_read() {
+            if pred(&s) {
+                return s;
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let last = shm.read();
+    panic!("timed out waiting for state.shm predicate (last snapshot: {last:?})");
+}
+
+fn is_healthy_present(run_dir: &Path) -> bool {
+    fs::symlink_metadata(endpoint_path(run_dir, HEALTHY_FILE))
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
+fn send_raw_unknown_opcode(hal_path: &Path) -> AckStatus {
+    let mut cli = HalClient::connect(hal_path).expect("connect probe");
+    cli.set_nonblocking(true).expect("nb");
+    let _ = drain_connect_burst(&mut cli);
+
+    let bad = MzdHalHdr::new(0x01FE, HalFlags::CMD | HalFlags::WANT_ACK, 0, 999, 0).to_le_bytes();
+    let n = unsafe { libc::send(cli.raw_fd(), bad.as_ptr().cast(), bad.len(), 0) };
+    assert_eq!(n as usize, bad.len());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match cli.try_recv() {
+            Ok(Some(HalFrame::Ack { ack, .. })) => return ack.status,
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(mzd_protocol::ProtocolError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return AckStatus::UnknownOpcode;
+            }
+            Err(e) => panic!("unknown opcode probe failed: {e}"),
+        }
+    }
+    panic!("timed out waiting for UnknownOpcode rejection");
+}
+
+// ── Shared `/run/mzd/*` Conformance Scenarios (executed against BOTH backends!) ──────────────
+
+fn scenario_connect_burst_hello_capabilities_and_unknown_opcode(b: &mut dyn ConformanceBackend) {
+    let ctx = b.name();
+    let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
+    let snap = shm.try_read().expect("valid initial state.shm");
+    assert!(snap.is_valid_header(), "[{ctx}]");
+    assert!(snap.is_acc_on(), "[{ctx}]");
+    assert!(snap.is_hal_ready(), "[{ctx}]");
+    assert!(snap.has_flag(MzdFlags::BOSE_AMP), "[{ctx}]");
+    assert!(!snap.is_guest_ready(), "[{ctx}]");
+    assert!(!is_healthy_present(b.run_dir()), "[{ctx}]");
+
+    let (_hal, hello, initial) = connect_hal(b.run_dir());
+    assert_eq!(hello.display, [800, 480], "[{ctx}]");
+    assert!(!hello.board_id.is_empty(), "[{ctx}]");
+    assert_eq!(hello.max_volume, AMP_MAX_VOLUME_BOSE, "[{ctx}]");
+    assert_eq!(hello.region, VehicleRegion::NorthAmerica, "[{ctx}]");
+    assert_eq!(
+        hello.verified_eq_mask,
+        AudioEqParam::verified_mask(true),
+        "[{ctx}]"
+    );
+    assert_eq!(
+        hello.audio_eq,
+        AudioEqParam::canonical_descriptors(true, true),
+        "[{ctx}]"
+    );
+
+    // Connect burst MUST contain all 9 initial snapshot events per PROTOCOL_V1 §6.1.
+    assert_eq!(initial.len(), 9, "[{ctx}] expected 9 initial events");
+    assert!(initial.iter().any(|e| matches!(e, HalEvent::Power { .. })));
+    assert!(initial
+        .iter()
+        .any(|e| matches!(e, HalEvent::Display { .. })));
+    assert!(initial.iter().any(|e| matches!(e, HalEvent::Audio { .. })));
+    assert!(initial
+        .iter()
+        .any(|e| matches!(e, HalEvent::Reverse { .. })));
+    assert!(initial.iter().any(|e| matches!(e, HalEvent::Camera { .. })));
+    assert!(initial
+        .iter()
+        .any(|e| matches!(e, HalEvent::Vehicle { .. })));
+    assert!(initial.iter().any(|e| matches!(e, HalEvent::Tuner { .. })));
+    assert!(initial
+        .iter()
+        .any(|e| matches!(e, HalEvent::Bluetooth { .. })));
+    assert!(initial
+        .iter()
+        .any(|e| matches!(e, HalEvent::Lifecycle { .. })));
+
+    // Unknown opcode 0x01FE fails closed with UnknownOpcode.
+    let status = send_raw_unknown_opcode(&endpoint_path(b.run_dir(), HAL_SOCK_FILE));
+    assert_eq!(status, AckStatus::UnknownOpcode, "[{ctx}]");
+}
+
+fn scenario_volume_up_3_via_knob_updates_shm_and_volume_ui_without_raw_input(
+    b: &mut dyn ConformanceBackend,
+) {
+    let ctx = b.name();
+    let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
+    let mut inp = InputClient::connect(&endpoint_path(b.run_dir(), INPUT_SOCK_FILE)).unwrap();
+    let (mut hal, _, _) = connect_hal(b.run_dir());
+
+    let v0 = shm.read().volume;
+    b.stimulate(CarStimulus::VolumeKnob(3));
+
+    let expected = (v0 + 3).min(AMP_MAX_VOLUME_BOSE);
+    let snap = wait_shm_predicate(&shm, Duration::from_secs(1), |s| s.volume == expected);
+    assert_eq!(snap.volume, expected, "[{ctx}]");
+
+    let ui: VolumeUiEvent = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::VolumeUi(u) => Some(*u),
+        _ => None,
+    });
+    assert!(
+        ui.user_initiated,
+        "[{ctx}] knob turn must be user_initiated"
+    );
+    assert_eq!(ui.event_origin, VolumeEventOrigin::UserKnob, "[{ctx}]");
+    assert_eq!(ui.display_stream, AudioStream::Media, "[{ctx}]");
+    assert_eq!(ui.level, expected, "[{ctx}]");
+    assert_eq!(ui.max_level, AMP_MAX_VOLUME_BOSE, "[{ctx}]");
+
+    // Emit a Commander rotary sentinel and verify ZERO RotaryId::Volume ever arrived on input.sock!
+    b.stimulate(CarStimulus::CommanderRotary(2));
+    let rx_inputs = drain_input_until(&mut inp, Duration::from_secs(1), |ev| {
+        ev.kind == InputKind::Rotary as u8 && ev.code == RotaryId::Commander as u8 && ev.x == 2
+    });
+    assert!(
+        rx_inputs.iter().all(|ev| !ev.is_l1_volume_control()),
+        "[{ctx}] L1-consumed volume knob MUST NEVER appear on input.sock: {rx_inputs:?}"
+    );
+    assert_eq!(
+        rx_inputs.len(),
+        1,
+        "[{ctx}] expected only Commander sentinel"
+    );
+}
+
+fn scenario_swc_volume_and_music_only_mute_preserve_nav_latch_without_raw_input(
+    b: &mut dyn ConformanceBackend,
+) {
+    let ctx = b.name();
+    let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
+    let mut inp = InputClient::connect(&endpoint_path(b.run_dir(), INPUT_SOCK_FILE)).unwrap();
+    let (mut hal, _, _) = connect_hal(b.run_dir());
+
+    let media_before = shm.read().volume;
+
+    // 1. Activate then end Nav focus -> Nav stays sticky-latched for 2,500 ms.
+    send_cmd_expect(
+        &mut hal,
+        1,
+        HalCommand::SetAudioFocus {
+            stream: AudioStream::Nav,
+            active: true,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    let nav_before = wait_shm_predicate(&shm, Duration::from_secs(1), |s| {
+        s.has_flag(MzdFlags::DUCKED)
+    })
+    .volume;
+
+    send_cmd_expect(
+        &mut hal,
+        2,
+        HalCommand::SetAudioFocus {
+            stream: AudioStream::Nav,
+            active: false,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+
+    // 2. SWC Vol+ adjusts latched Nav stream (not Media) and sets user_initiated=true.
+    b.stimulate(CarStimulus::SwcVolUpTap);
+    let up_ui = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::VolumeUi(u) if u.event_origin == VolumeEventOrigin::UserSwc => Some(*u),
+        _ => None,
+    });
+    assert!(up_ui.user_initiated, "[{ctx}]");
+    assert_eq!(up_ui.display_stream, AudioStream::Nav, "[{ctx}]");
+    assert_eq!(up_ui.latched_stream, AudioStream::Nav, "[{ctx}]");
+    assert_eq!(up_ui.level, nav_before + 1, "[{ctx}]");
+
+    // 3. SWC Mute toggles music_muted ONLY (display=Media) while preserving Nav latch!
+    b.stimulate(CarStimulus::SwcMuteTap);
+    let mute_ui = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::VolumeUi(u) if u.event_origin == VolumeEventOrigin::UserMute => Some(*u),
+        _ => None,
+    });
+    assert!(mute_ui.user_initiated, "[{ctx}]");
+    assert!(mute_ui.music_muted, "[{ctx}]");
+    assert_eq!(mute_ui.display_stream, AudioStream::Media, "[{ctx}]");
+    assert_eq!(mute_ui.latched_stream, AudioStream::Nav, "[{ctx}]");
+    assert_eq!(mute_ui.level, media_before, "[{ctx}]");
+
+    // 4. Subsequent SWC Vol- still adjusts latched Nav stream (Mute never broke latch!).
+    b.stimulate(CarStimulus::SwcVolDownTap);
+    let down_ui = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::VolumeUi(u) if u.event_origin == VolumeEventOrigin::UserSwc => Some(*u),
+        _ => None,
+    });
+    assert_eq!(down_ui.display_stream, AudioStream::Nav, "[{ctx}]");
+    assert_eq!(down_ui.latched_stream, AudioStream::Nav, "[{ctx}]");
+    assert_eq!(down_ui.level, nav_before, "[{ctx}]");
+
+    // 5. Sentinel Home button confirms ZERO SWC Vol/Mute raw events leaked onto input.sock.
+    b.stimulate(CarStimulus::ButtonTap(CarKey::Home));
+    let rx_inputs = drain_input_until(&mut inp, Duration::from_secs(1), |ev| {
+        ev.kind == InputKind::Button as u8
+            && ev.code == CarKey::Home as u8
+            && ev.phase == InputPhase::Up as u8
+    });
+    assert!(
+        rx_inputs.iter().all(|ev| !ev.is_l1_volume_control()),
+        "[{ctx}] L1-consumed SWC volume/mute MUST NEVER appear on input.sock: {rx_inputs:?}"
+    );
+}
+
+fn scenario_audio_eq_canonical_ranges_bose_gating_and_reverse_inhibit(
+    b: &mut dyn ConformanceBackend,
+) {
+    let ctx = b.name();
+    let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
+    let (mut hal, _, _) = connect_hal(b.run_dir());
+
+    let mut id = 10u32;
+    for param in AudioEqParam::ALL {
+        let (min, max) = param.bounds();
+        send_cmd_expect(
+            &mut hal,
+            id,
+            HalCommand::SetEq { param, value: min },
+            AckStatus::Ok,
+            ctx,
+        );
+        id += 1;
+        send_cmd_expect(
+            &mut hal,
+            id,
+            HalCommand::SetEq { param, value: max },
+            AckStatus::Ok,
+            ctx,
+        );
+        id += 1;
+        send_cmd_expect(
+            &mut hal,
+            id,
+            HalCommand::SetEq {
+                param,
+                value: min - 1,
+            },
+            AckStatus::InvalidValue,
+            ctx,
+        );
+        id += 1;
+        send_cmd_expect(
+            &mut hal,
+            id,
+            HalCommand::SetEq {
+                param,
+                value: max + 1,
+            },
+            AckStatus::InvalidValue,
+            ctx,
+        );
+        id += 1;
+    }
+
+    // Switch to non-Bose standard amp -> max_volume=100, Bose-only EQ returns Unsupported.
+    b.stimulate(CarStimulus::AmpProfile { bose_amp: false });
+    let snap = wait_shm_predicate(&shm, Duration::from_secs(1), |s| {
+        s.max_volume == AMP_MAX_VOLUME_STANDARD && !s.has_flag(MzdFlags::BOSE_AMP)
+    });
+    assert_eq!(snap.max_volume, AMP_MAX_VOLUME_STANDARD, "[{ctx}]");
+
+    send_cmd_expect(
+        &mut hal,
+        id,
+        HalCommand::SetEq {
+            param: AudioEqParam::Centerpoint,
+            value: 1,
+        },
+        AckStatus::Unsupported,
+        ctx,
+    );
+    id += 1;
+    send_cmd_expect(
+        &mut hal,
+        id,
+        HalCommand::SetEq {
+            param: AudioEqParam::Audiopilot,
+            value: 1,
+        },
+        AckStatus::Unsupported,
+        ctx,
+    );
+    id += 1;
+
+    // Reverse inhibits SetEq cleanly.
+    b.stimulate(CarStimulus::Reverse(true));
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| s.is_reverse());
+    send_cmd_expect(
+        &mut hal,
+        id,
+        HalCommand::SetEq {
+            param: AudioEqParam::Bass,
+            value: 0,
+        },
+        AckStatus::InhibitedByReverse,
+        ctx,
+    );
+}
+
+fn scenario_display_brightness_steps_night_trim_auto_mode_and_unbounded_timeout(
+    b: &mut dyn ConformanceBackend,
+) {
+    let ctx = b.name();
+    let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
+    let (mut hal, _, _) = connect_hal(b.run_dir());
+
+    // Direct percent + out-of-range check
+    send_cmd_expect(
+        &mut hal,
+        1,
+        HalCommand::SetBrightness { percent: 80 },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert_eq!(shm.read().backlight_pct, 80, "[{ctx}]");
+    send_cmd_expect(
+        &mut hal,
+        2,
+        HalCommand::SetBrightness { percent: 101 },
+        AckStatus::InvalidValue,
+        ctx,
+    );
+
+    // Canonical Stock 11-step absolute mapping (-5 -> 0%, 0 -> 50%, +5 -> 100%)
+    send_cmd_expect(
+        &mut hal,
+        3,
+        HalCommand::SetBrightnessStep { step: -5 },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert_eq!(shm.read().backlight_pct, 0, "[{ctx}]");
+    send_cmd_expect(
+        &mut hal,
+        4,
+        HalCommand::SetBrightnessStep { step: 5 },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert_eq!(shm.read().backlight_pct, 100, "[{ctx}]");
+    send_cmd_expect(
+        &mut hal,
+        5,
+        HalCommand::SetBrightnessStep { step: 6 },
+        AckStatus::InvalidValue,
+        ctx,
+    );
+
+    // Night trim step modifies Night regime independently of Day brightness (100%).
+    send_cmd_expect(
+        &mut hal,
+        6,
+        HalCommand::SetNightMode {
+            mode: NightModePolicy::Night,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(shm.read().is_night_mode(), "[{ctx}]");
+    send_cmd_expect(
+        &mut hal,
+        7,
+        HalCommand::SetNightTrimStep { step: -3 },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert_eq!(shm.read().backlight_pct, 20, "[{ctx}]");
+    send_cmd_expect(
+        &mut hal,
+        8,
+        HalCommand::SetNightTrimStep { step: -6 },
+        AckStatus::InvalidValue,
+        ctx,
+    );
+
+    // Returning to Day restores preserved Day brightness (100%).
+    send_cmd_expect(
+        &mut hal,
+        9,
+        HalCommand::SetNightMode {
+            mode: NightModePolicy::Day,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(!shm.read().is_night_mode(), "[{ctx}]");
+    assert_eq!(shm.read().backlight_pct, 100, "[{ctx}]");
+
+    // Auto night mode tracks vehicle illumination observation.
+    send_cmd_expect(
+        &mut hal,
+        10,
+        HalCommand::SetNightMode {
+            mode: NightModePolicy::Auto,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    b.stimulate(CarStimulus::Illumination {
+        night_mode: true,
+        dimmer_level: 3,
+    });
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| s.is_night_mode());
+    b.stimulate(CarStimulus::Illumination {
+        night_mode: false,
+        dimmer_level: 8,
+    });
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| !s.is_night_mode());
+
+    // #21 no-taste-bounds: arbitrary representable u16 screen-off timeout accepted.
+    send_cmd_expect(
+        &mut hal,
+        11,
+        HalCommand::SetScreenOffTimeout {
+            seconds: 45,
+            wake_for_nav: Some(true),
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    send_cmd_expect(
+        &mut hal,
+        12,
+        HalCommand::SetScreenOffTimeout {
+            seconds: 0,
+            wake_for_nav: None,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+}
+
+fn scenario_reverse_drm_handover_default_guest_cooperative_yield_and_150ms_timeout(
+    b: &mut dyn ConformanceBackend,
+) {
+    let ctx = b.name();
+    let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
+
+    // Part A: Cooperative CAP_REVERSE_RENDER = 0 Guest yields DRM cleanly without eviction.
+    let (mut guest, _, _) = connect_hal(b.run_dir());
+    send_cmd_expect(
+        &mut guest,
+        1,
+        HalCommand::GuestReady { caps: 0 },
+        AckStatus::Ok,
+        ctx,
+    );
+    let snap = shm.read();
+    assert!(snap.is_guest_ready(), "[{ctx}]");
+    assert_eq!(snap.boot_phase, 2, "[{ctx}]");
+    assert!(is_healthy_present(b.run_dir()), "[{ctx}]");
+
+    b.stimulate(CarStimulus::Reverse(true));
+    let yield_dl = recv_event_matching(&mut guest, Duration::from_secs(1), |ev| match ev {
+        HalEvent::YieldDrmMaster {
+            reason: DrmYieldReason::Reverse,
+            deadline_ms,
+        } => Some(*deadline_ms),
+        _ => None,
+    });
+    assert_eq!(yield_dl, DRM_YIELD_TIMEOUT_MS as u16, "[{ctx}]");
+    assert!(
+        !shm.read().is_drm_failover(),
+        "[{ctx}] DRM_FAILOVER must wait for CmdDrmYielded or 150 ms deadline"
+    );
+
+    send_cmd_expect(&mut guest, 2, HalCommand::DrmYielded, AckStatus::Ok, ctx);
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| s.is_drm_failover());
+    assert!(
+        shm.read().is_guest_ready(),
+        "[{ctx}] cooperative Guest stays ready"
+    );
+
+    // Reverse exits -> DRM_FAILOVER clears and Guest regains display.
+    b.stimulate(CarStimulus::Reverse(false));
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| {
+        !s.is_reverse() && !s.is_drm_failover()
+    });
+
+    // Part B: Unresponsive CAP_REVERSE_RENDER = 0 Guest times out at 150 ms -> failover + healthy cleared.
+    b.stimulate(CarStimulus::Reverse(true));
+    recv_event_matching(&mut guest, Duration::from_secs(1), |ev| match ev {
+        HalEvent::YieldDrmMaster {
+            reason: DrmYieldReason::Reverse,
+            ..
+        } => Some(()),
+        _ => None,
+    });
+    b.advance_ms(u64::from(DRM_YIELD_TIMEOUT_MS) + 10);
+    let evicted = wait_shm_predicate(&shm, Duration::from_secs(1), |s| {
+        s.is_drm_failover() && !s.is_guest_ready()
+    });
+    assert!(evicted.is_drm_failover(), "[{ctx}]");
+    assert!(!is_healthy_present(b.run_dir()), "[{ctx}]");
+
+    b.stimulate(CarStimulus::Reverse(false));
+}
+
+fn scenario_reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_claim(
+    b: &mut dyn ConformanceBackend,
+) {
+    let ctx = b.name();
+    let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
+
+    // 1. Opt-in Guest (`GUEST_CAP_REVERSE_RENDER`) is trusted while live (no EvtYieldDrmMaster,
+    //    no watchdog eviction even after seconds in Reverse).
+    let (mut guest, _, _) = connect_hal(b.run_dir());
+    send_cmd_expect(
+        &mut guest,
+        1,
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_REVERSE_RENDER,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+
+    b.stimulate(CarStimulus::Reverse(true));
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| s.is_reverse());
+    b.advance_ms(5_000);
+    let live = shm.read();
+    assert!(live.is_reverse(), "[{ctx}]");
+    assert!(live.is_guest_ready(), "[{ctx}] opt-in Guest stays trusted");
+    assert!(
+        !live.is_drm_failover(),
+        "[{ctx}] no DRM failover while opt-in Guest is alive"
+    );
+
+    // Ensure no EvtYieldDrmMaster was emitted to the opt-in Guest.
+    while let Ok(Some(frame)) = guest.try_recv() {
+        assert!(
+            !matches!(frame, HalFrame::Event(HalEvent::YieldDrmMaster { .. })),
+            "[{ctx}] CAP_REVERSE_RENDER=1 Guest must NOT receive EvtYieldDrmMaster"
+        );
+    }
+
+    // 2. Guest crashes (closes socket) during Reverse -> immediate L1 DRM failover + healthy removed.
+    drop(guest);
+    let after_crash = wait_shm_predicate(&shm, Duration::from_secs(1), |s| {
+        s.is_drm_failover() && !s.is_guest_ready()
+    });
+    assert!(after_crash.is_drm_failover(), "[{ctx}]");
+    assert!(!is_healthy_present(b.run_dir()), "[{ctx}]");
+
+    // 3. Respawned Guest connects during Reverse -> CmdClaimDrmMaster clears DRM_FAILOVER
+    //    synchronously BEFORE Ack::Ok, then CmdGuestReady restores trusted ownership.
+    let (mut respawned, _, _) = connect_hal(b.run_dir());
+    send_cmd_expect(
+        &mut respawned,
+        10,
+        HalCommand::ClaimDrmMaster,
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(
+        !shm.read().is_drm_failover(),
+        "[{ctx}] DRM_FAILOVER must be cleared before ClaimDrmMaster Ack::Ok"
+    );
+    send_cmd_expect(
+        &mut respawned,
+        11,
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_REVERSE_RENDER,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(shm.read().is_guest_ready(), "[{ctx}]");
+    assert!(!shm.read().is_drm_failover(), "[{ctx}]");
+
+    b.stimulate(CarStimulus::Reverse(false));
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| !s.is_reverse());
+}
+
+fn scenario_acc_off_shutdown_request_powerdown_ready_and_reverse_power_inhibit(
+    b: &mut dyn ConformanceBackend,
+) {
+    let ctx = b.name();
+    let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
+    let (mut guest, _, _) = connect_hal(b.run_dir());
+    send_cmd_expect(
+        &mut guest,
+        1,
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_REVERSE_RENDER,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+
+    // 1. Reverse power safety (#11 contract): PowerHold(false) and PowerdownReady inhibited in Reverse!
+    b.stimulate(CarStimulus::Reverse(true));
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| s.is_reverse());
+    send_cmd_expect(
+        &mut guest,
+        2,
+        HalCommand::PowerHold { hold: false },
+        AckStatus::InhibitedByReverse,
+        ctx,
+    );
+    send_cmd_expect(
+        &mut guest,
+        3,
+        HalCommand::PowerdownReady,
+        AckStatus::InhibitedByReverse,
+        ctx,
+    );
+    b.stimulate(CarStimulus::Reverse(false));
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| !s.is_reverse());
+
+    // 2. Genuine ACC-OFF triggers QUIESCING + EvtShutdownRequested(AccOff, 250 ms).
+    b.stimulate(CarStimulus::AccOffGenuine);
+    let dl = recv_event_matching(&mut guest, Duration::from_secs(1), |ev| match ev {
+        HalEvent::ShutdownRequested {
+            reason: ShutdownReason::AccOff,
+            deadline_ms,
+        } => Some(*deadline_ms),
+        _ => None,
+    });
+    assert_eq!(dl, GUEST_QUIESCE_BUDGET_MS, "[{ctx}]");
+    let qsnap = wait_shm_predicate(&shm, Duration::from_secs(1), |s| {
+        !s.is_acc_on() && s.has_flag(MzdFlags::QUIESCING)
+    });
+    assert_eq!(qsnap.power_phase, PowerPhase::Quiescing as u8, "[{ctx}]");
+
+    // 3. Guest flushes and sends CmdPowerdownReady -> Ack::Ok + PoweringDown phase.
+    send_cmd_expect(
+        &mut guest,
+        4,
+        HalCommand::PowerdownReady,
+        AckStatus::Ok,
+        ctx,
+    );
+    let psnap = wait_shm_predicate(&shm, Duration::from_secs(1), |s| {
+        s.power_phase == PowerPhase::PoweringDown as u8
+    });
+    assert!(!psnap.is_power_hold_active(), "[{ctx}]");
+
+    // 4. ACC returning ON wakes cleanly back to Running.
+    b.stimulate(CarStimulus::AccOn);
+    let rsnap = wait_shm_predicate(&shm, Duration::from_secs(1), |s| {
+        s.is_acc_on() && s.power_phase == PowerPhase::Running as u8
+    });
+    assert!(!rsnap.has_flag(MzdFlags::QUIESCING), "[{ctx}]");
+}
+
+fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
+    let ctx = b.name();
+    let (mut hal, _, _) = connect_hal(b.run_dir());
+
+    send_cmd_expect(
+        &mut hal,
+        1,
+        HalCommand::TuneRadio {
+            band: RadioBand::Fm,
+            freq_khz: 97_500,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    let freq = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::Tuner {
+            band: RadioBand::Fm,
+            freq_khz,
+            station,
+            ..
+        } => {
+            assert!(
+                station.is_none(),
+                "[{ctx}] direct tune must clear stale RDS"
+            );
+            Some(*freq_khz)
+        }
+        _ => None,
+    });
+    assert_eq!(freq, 97_500, "[{ctx}]");
+
+    // Off-grid NA FM (even 100 kHz) rejected.
+    send_cmd_expect(
+        &mut hal,
+        2,
+        HalCommand::TuneRadio {
+            band: RadioBand::Fm,
+            freq_khz: 97_600,
+        },
+        AckStatus::InvalidValue,
+        ctx,
+    );
+
+    // AM valid + invalid + seek up (+10 kHz).
+    send_cmd_expect(
+        &mut hal,
+        3,
+        HalCommand::TuneRadio {
+            band: RadioBand::Am,
+            freq_khz: 1_000,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    send_cmd_expect(
+        &mut hal,
+        4,
+        HalCommand::TuneRadio {
+            band: RadioBand::Am,
+            freq_khz: 1_005,
+        },
+        AckStatus::InvalidValue,
+        ctx,
+    );
+    send_cmd_expect(
+        &mut hal,
+        5,
+        HalCommand::SeekRadio { up: true },
+        AckStatus::Ok,
+        ctx,
+    );
+    let sought = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::Tuner {
+            band: RadioBand::Am,
+            freq_khz: 1_010,
+            ..
+        } => Some(1_010u32),
+        _ => None,
+    });
+    assert_eq!(sought, 1_010, "[{ctx}]");
+}
+
+fn scenario_bluetooth_pairing_coex_override_and_unicast_flight_recorder(
+    b: &mut dyn ConformanceBackend,
+) {
+    let ctx = b.name();
+    let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
+
+    // Primary Guest becomes ready first.
+    let (mut guest, _, _) = connect_hal(b.run_dir());
+    send_cmd_expect(
+        &mut guest,
+        1,
+        HalCommand::GuestReady { caps: 0 },
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(is_healthy_present(b.run_dir()), "[{ctx}]");
+
+    // 1. BT pairing sets BT_PAIRING_ACTIVE and defers Wi-Fi coex priority cleanly.
+    send_cmd_expect(
+        &mut guest,
+        2,
+        HalCommand::SetRadioCoex {
+            wifi_priority: true,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    send_cmd_expect(
+        &mut guest,
+        3,
+        HalCommand::BtStartPairing,
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(shm.read().is_bt_pairing_active(), "[{ctx}]");
+    send_cmd_expect(
+        &mut guest,
+        4,
+        HalCommand::SetRadioCoex {
+            wifi_priority: true,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    send_cmd_expect(
+        &mut guest,
+        5,
+        HalCommand::BtCancelPairing,
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(!shm.read().is_bt_pairing_active(), "[{ctx}]");
+    while matches!(guest.try_recv(), Ok(Some(_))) {}
+
+    // 2. Secondary diagnostic utility client pulls unicast flight recorder BEFORE Ack::Ok,
+    //    Primary Guest receives ZERO flight-recorder frames, and utility disconnect keeps
+    //    GUEST_READY + `healthy` intact!
+    let (mut diag, _, _) = connect_hal(b.run_dir());
+    let (_ack, pre_ack_events) = send_cmd_expect(
+        &mut diag,
+        9,
+        HalCommand::DumpFlightRecorder,
+        AckStatus::Ok,
+        ctx,
+    );
+    let log_text: String = pre_ack_events
+        .into_iter()
+        .filter_map(|ev| match ev {
+            HalEvent::FlightRecorder { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        log_text.contains("CmdGuestReady"),
+        "[{ctx}] unicast EvtFlightRecorder must arrive BEFORE Ack::Ok (got: {log_text:?})"
+    );
+    assert_eq!(
+        guest.try_recv().unwrap(),
+        None,
+        "[{ctx}] primary Guest must NOT receive another client's unicast EvtFlightRecorder"
+    );
+
+    drop(diag);
+    b.advance_ms(20);
+    assert!(
+        shm.read().is_guest_ready() && is_healthy_present(b.run_dir()),
+        "[{ctx}] transient utility client disconnect must NOT clear GUEST_READY or healthy"
+    );
+}
+
+// ── Test Macro: Run Every Conformance Scenario Against BOTH Real `mzdd` & `mzd-vm` ───────────
+
+macro_rules! conformance_test {
+    ($name:ident, $scenario:ident) => {
+        mod $name {
+            use super::*;
+
+            #[test]
+            fn against_real_mzdd_trace_driven() {
+                let mut backend = RealMzddBackend::start();
+                $scenario(&mut backend);
+            }
+
+            #[test]
+            fn against_mzd_vm_api_mock() {
+                let mut backend = MzdVmBackend::start();
+                $scenario(&mut backend);
+            }
+        }
+    };
+}
+
+conformance_test!(
+    connect_burst_hello_capabilities_and_unknown_opcode,
+    scenario_connect_burst_hello_capabilities_and_unknown_opcode
+);
+conformance_test!(
+    volume_up_3_via_knob_updates_shm_and_volume_ui_without_raw_input,
+    scenario_volume_up_3_via_knob_updates_shm_and_volume_ui_without_raw_input
+);
+conformance_test!(
+    swc_volume_and_music_only_mute_preserve_nav_latch_without_raw_input,
+    scenario_swc_volume_and_music_only_mute_preserve_nav_latch_without_raw_input
+);
+conformance_test!(
+    audio_eq_canonical_ranges_bose_gating_and_reverse_inhibit,
+    scenario_audio_eq_canonical_ranges_bose_gating_and_reverse_inhibit
+);
+conformance_test!(
+    display_brightness_steps_night_trim_auto_mode_and_unbounded_timeout,
+    scenario_display_brightness_steps_night_trim_auto_mode_and_unbounded_timeout
+);
+conformance_test!(
+    reverse_drm_handover_default_guest_cooperative_yield_and_150ms_timeout,
+    scenario_reverse_drm_handover_default_guest_cooperative_yield_and_150ms_timeout
+);
+conformance_test!(
+    reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_claim,
+    scenario_reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_claim
+);
+conformance_test!(
+    acc_off_shutdown_request_powerdown_ready_and_reverse_power_inhibit,
+    scenario_acc_off_shutdown_request_powerdown_ready_and_reverse_power_inhibit
+);
+conformance_test!(tuner_na_bounds_and_seek, scenario_tuner_na_bounds_and_seek);
+conformance_test!(
+    bluetooth_pairing_coex_override_and_unicast_flight_recorder,
+    scenario_bluetooth_pairing_coex_override_and_unicast_flight_recorder
+);
+
+// ── Hardware-Specific Trace Proof: Mazda Quirks Are Absorbed Below `/run/mzd/*` ──────────────
+
+#[test]
+fn mzdd_absorbs_mazda_hardware_quirks_below_api() {
+    let mut b = RealMzddBackend::start();
+    let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
+    let (mut hal, _, _) = connect_hal(b.run_dir());
+
+    // 1. Hardware `mzdd` ALWAYS rejects `0x0F00 CmdSimInject` fail-closed with `Unsupported`.
+    send_cmd_expect(
+        &mut hal,
+        1,
+        HalCommand::SimInject(SimInject::Reverse {
+            engaged: true,
+            source: ReverseSource::Sim,
+        }),
+        AckStatus::Unsupported,
+        "mzdd-quirks",
+    );
+    assert!(!shm.read().is_reverse());
+
+    // 2. Real Mazda3 Bose 0x019b double boot burst (< 500 ms) updates state silently
+    //    (`EvtVolumeUi.user_initiated == false` — zero unsolicited popup!).
+    b.inject_vip_hex("9b0104821000090000000000000000000000003b");
+    let u1 = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::VolumeUi(u) => Some(*u),
+        _ => None,
+    });
+    assert!(!u1.user_initiated);
+    assert_eq!(u1.event_origin, VolumeEventOrigin::HardwareSync);
+    assert_eq!(u1.level, 9);
+
+    b.advance_ms(48);
+    b.inject_vip_hex("9b0104821001090000000000000000000000003c");
+    let u2 = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::VolumeUi(u) => Some(*u),
+        _ => None,
+    });
+    assert!(!u2.user_initiated);
+    assert!(u2.music_muted);
+
+    // 3. Transient VIP Reverse glitch (120 ms < 180 ms entry debounce) NEVER leaks to state.shm!
+    b.inject_vip_hex("c0000801000100010001000000000000000000cc"); // byte[3]=1
+    b.advance_ms(120);
+    assert!(!shm.read().is_reverse());
+    b.push_stim(TraceHwStim::VipWire(
+        VipMessage::new(0x00c0, &[0, 1, 0, 0]).encode(),
+    ));
+    b.advance_ms(100);
+    assert!(!shm.read().is_reverse());
+
+    // 4. Starter crank-sag ACC dropout (2,500 ms < 6,000 ms debounce) NEVER emits EvtShutdownRequested!
+    b.inject_vip_hex("4100020200000000000000000000000000000045"); // ACC OFF
+    b.advance_ms(2_500);
+    assert!(!shm.read().has_flag(MzdFlags::QUIESCING));
+    b.inject_vip_hex("4100020100000000000000000000000000000044"); // ACC ON recovery
+    assert!(shm.read().is_acc_on());
+    while let Ok(Some(frame)) = hal.try_recv() {
+        assert!(
+            !matches!(frame, HalFrame::Event(HalEvent::ShutdownRequested { .. })),
+            "crank-sag ACC dropout (< 6 s) must NEVER emit EvtShutdownRequested"
+        );
+    }
+}

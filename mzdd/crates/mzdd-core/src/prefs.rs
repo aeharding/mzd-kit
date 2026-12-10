@@ -6,8 +6,9 @@
 //! using a flat `key=value` file written atomically via `O_CREAT | O_EXCL | O_NOFOLLOW`
 //! (`0600`) + `fsync` + `rename` + parent dir `fsync`. ZERO `serde`/`serde_json`.
 
-use crate::audio::{eq_param_bounds, PROMPT_MIN_VOLUME};
-use mzd_protocol::{AudioEqParam, NightModePolicy};
+use mzd_protocol::{
+    AudioEqParam, NightModePolicy, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, PROMPT_MIN_VOLUME,
+};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
@@ -72,17 +73,13 @@ impl HwPrefs {
         self.day_pct = self.day_pct.min(100);
         self.night_pct = self.night_pct.min(100);
         if let Some(step) = self.night_trim_step {
-            self.night_trim_step = Some(step.clamp(-5, 5));
-        }
-        if !matches!(self.screen_off_timeout_s, 0 | 15 | 30 | 60 | 120) {
-            self.screen_off_timeout_s = 0;
+            self.night_trim_step = Some(step.clamp(BRIGHTNESS_STEP_MIN, BRIGHTNESS_STEP_MAX));
         }
         self.media_vol = self.media_vol.min(max_v);
         self.nav_vol = self.nav_vol.clamp(PROMPT_MIN_VOLUME, max_v);
         self.call_vol = self.call_vol.clamp(PROMPT_MIN_VOLUME, max_v);
         for (&param, val) in &mut self.eq {
-            let (min, max, _) = eq_param_bounds(param);
-            *val = (*val).clamp(min, max);
+            *val = param.clamp(*val);
         }
     }
 
@@ -294,17 +291,21 @@ mod tests {
         let loaded = HwPrefs::load_file(&path, 63).expect("load");
         assert_eq!(loaded, prefs);
 
-        // Corrupt out-of-range values clamp safely!
+        // Corrupt out-of-range values clamp safely, while any representable u16 screen-off timeout is preserved!
         let corrupt = HwPrefs::decode(
-            "night_trim=-99\nday_pct=250\nscreen_off_timeout=777\nmedia_vol=99\nnav_vol=0\neq_bass=42\n",
+            "night_trim=-99\nday_pct=250\nscreen_off_timeout=45\nmedia_vol=99\nnav_vol=0\neq_bass=42\n",
             63,
         );
         assert_eq!(corrupt.night_trim_step, Some(-5));
         assert_eq!(corrupt.day_pct, 100);
-        assert_eq!(corrupt.screen_off_timeout_s, 0);
+        assert_eq!(corrupt.screen_off_timeout_s, 45);
         assert_eq!(corrupt.media_vol, 63);
         assert_eq!(corrupt.nav_vol, PROMPT_MIN_VOLUME);
         assert_eq!(corrupt.eq.get(&AudioEqParam::Bass), Some(&6));
+
+        // Unparseable screen_off_timeout falls back to 0 (disabled).
+        let bad_timeout = HwPrefs::decode("screen_off_timeout=999999\n", 63);
+        assert_eq!(bad_timeout.screen_off_timeout_s, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

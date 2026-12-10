@@ -4,8 +4,9 @@
 //! and Double-Checked Fail-Closed Lifecycle Safety Interlocks.
 
 use mzd_protocol::{
-    CarKey, HalEvent, IgnitionState, InterlockBlock, ShutdownReason, ESCAPE_HATCH_HOLD_MS,
-    GUEST_QUIESCE_BUDGET_MS, MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, VIP_POWER_CUT_CEILING_MS,
+    CarKey, HalEvent, IgnitionState, InterlockBlock, PowerPhase, ShutdownReason,
+    BATTERY_FRESH_TTL_MS, ESCAPE_HATCH_HOLD_MS, GUEST_QUIESCE_BUDGET_MS, MAX_PLAUSIBLE_BATTERY_MV,
+    MAX_POWER_HOLD_MS, VIP_POWER_CUT_CEILING_MS,
 };
 use std::fs;
 use std::path::Path;
@@ -14,7 +15,7 @@ pub const ACC_OFF_DEBOUNCE_MS: u64 = 6_000;
 pub const PREWAKE_DEFAULT_HOLD_MS: u64 = 30_000;
 pub const MIN_SAFE_BATTERY_MV: u16 = 11_800;
 pub const VIP_ALIVE_MAX_AGE_MS: u64 = 5_000;
-pub const BATTERY_MAX_AGE_MS: u64 = 15_000;
+pub const BATTERY_MAX_AGE_MS: u64 = BATTERY_FRESH_TTL_MS as u64;
 
 /// Exact byte length of verified `/lib/stock/ffx00-stock.bin` (`7,784 * 512 B = 3,985,408 B`).
 pub const STOCK_FFX00_BACKUP_BYTES: u64 = 7_784 * 512;
@@ -107,12 +108,41 @@ impl PowerSupervisor {
         Some(mv)
     }
 
+    pub fn is_battery_fresh(&self, now_ms: u64) -> bool {
+        match (self.battery_mv, self.battery_ts_ms) {
+            (Some(_), Some(ts)) => now_ms.saturating_sub(ts) <= BATTERY_MAX_AGE_MS,
+            _ => false,
+        }
+    }
+
     pub fn is_battery_fresh_and_safe(&self, now_ms: u64) -> bool {
         match (self.battery_mv, self.battery_ts_ms) {
             (Some(mv), Some(ts)) => {
                 mv >= MIN_SAFE_BATTERY_MV && now_ms.saturating_sub(ts) <= BATTERY_MAX_AGE_MS
             }
             _ => false,
+        }
+    }
+
+    pub fn is_power_hold_active(&self) -> bool {
+        self.hw_power_hold
+    }
+
+    pub fn power_phase(&self) -> PowerPhase {
+        if self.powerdown_sent {
+            PowerPhase::PoweringDown
+        } else if self.quiescing {
+            PowerPhase::Quiescing
+        } else if self.prewake_active {
+            PowerPhase::PreWake
+        } else if self.acc_on {
+            PowerPhase::Running
+        } else if self.client_hold_since_ms.is_some() {
+            PowerPhase::PowerHold
+        } else if self.acc_off_since_ms.is_some() {
+            PowerPhase::AccOffDebounce
+        } else {
+            PowerPhase::Running
         }
     }
 
@@ -308,7 +338,7 @@ impl PowerSupervisor {
         actions
     }
 
-    pub fn to_hal_event(&self) -> HalEvent {
+    pub fn to_hal_event(&self, now_ms: u64) -> HalEvent {
         HalEvent::Power {
             acc_on: self.acc_on,
             ignition: self.ignition,
@@ -316,6 +346,9 @@ impl PowerSupervisor {
             prewake_active: self.prewake_active,
             stealth_dark: self.stealth_dark,
             quiescing: self.quiescing,
+            power_hold_active: self.is_power_hold_active(),
+            battery_fresh: self.is_battery_fresh(now_ms),
+            power_phase: self.power_phase(),
         }
     }
 }

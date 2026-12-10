@@ -215,7 +215,7 @@ fn inject_script_updates_shm_and_forwards_canonical_input_wire_codes() {
     assert_eq!(snap.battery_mv, 13_450);
     assert_eq!(snap.speed_kph_x10, 455);
     assert_eq!(snap.steering_deg_x10, -125);
-    assert_eq!(snap.backlight_pct, 30);
+    assert_eq!(snap.backlight_pct, 50); // Night brightness setting (dimmer_level is CAN cluster step)
     assert_eq!(snap.camera_sig_state, 2);
     assert_ne!(snap.flags & MzdFlags::NIGHT_MODE, 0);
     assert_ne!(snap.flags & MzdFlags::CAMERA_LOCKED, 0);
@@ -223,7 +223,8 @@ fn inject_script_updates_shm_and_forwards_canonical_input_wire_codes() {
     assert_ne!(snap.flags & MzdFlags::REVERSE_VIP, 0);
     assert_eq!(snap.flags & MzdFlags::BOSE_AMP, 0);
     assert_eq!(snap.flags & MzdFlags::ACC_ON, 0);
-    assert_ne!(snap.flags & MzdFlags::QUIESCING, 0);
+    // Reverse holds power (FMVSS 111): ACC off while in Reverse keeps quiescing = 0!
+    assert_eq!(snap.flags & MzdFlags::QUIESCING, 0);
 
     let _ = fs::remove_dir_all(&run_dir);
 }
@@ -265,6 +266,7 @@ fn run_vm_executes_guest_with_contract_env_and_exits_cleanly() {
         guest_id: "hello-cmu".to_string(),
         mzdd_sim_bin: None,
         script: Some("battery 12900\nbose on\n".to_string()),
+        exit_after_script: false,
         interactive: false,
         gui: false,
         screenshot_on_end: None,
@@ -539,6 +541,7 @@ fn gui_launch_plan_never_spawns_native_guest_under_docker_and_sets_reapable_name
         guest_id: long_guest_id,
         mzdd_sim_bin: None,
         script: None,
+        exit_after_script: false,
         interactive: false,
         gui: true,
         screenshot_on_end: None,
@@ -590,4 +593,121 @@ fn gui_launch_plan_never_spawns_native_guest_under_docker_and_sets_reapable_name
     assert!(validate_container_name("").is_err());
     assert!(validate_container_name("-bad").is_err());
     assert!(validate_container_name("bad name").is_err());
+}
+
+#[test]
+fn script_wait_ready_and_exit_after_script_captures_live_screenshot_before_teardown() {
+    let base = temp_dir("exit-after-script");
+    let run_dir = base.join("run");
+    let data_dir = base.join("data");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir.join("../../include");
+    let c_src = manifest_dir.join("../../templates/hello-cmu/c/hello_cmu.c");
+    let c_bin = base.join("hello_cmu_c");
+
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let compile = Command::new(&cc)
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wpedantic",
+            "-I",
+            include_dir.to_str().unwrap(),
+            c_src.to_str().unwrap(),
+            "-o",
+            c_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile C11 hello_cmu.c");
+    assert!(compile.status.success());
+
+    // Script uses wait-ready (zero blind startup sleep!) and omits `acc off`;
+    // `--exit-after-script` MUST capture live Guest pixels into `--screenshot-on-end`
+    // BEFORE stopping the Guest and exit 0 cleanly!
+    let end_png = base.join("live_end.png");
+    let script_path = base.join("scenario.txt");
+    fs::write(
+        &script_path,
+        "wait-ready 5000\ntuner fm 97500 KEXP\ndial volume 4\nsleep 120\n",
+    )
+    .unwrap();
+
+    let mzd_vm_bin = env!("CARGO_BIN_EXE_mzd-vm");
+    let run = Command::new(mzd_vm_bin)
+        .args([
+            "run",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--guest-id",
+            "hello-cmu-c",
+            "--script",
+            script_path.to_str().unwrap(),
+            "--exit-after-script",
+            "--screenshot-on-end",
+            end_png.to_str().unwrap(),
+            "--",
+            c_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run mzd-vm --exit-after-script");
+    assert!(
+        run.status.success(),
+        "mzd-vm --exit-after-script failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let (w, h, cols, _) = inspect_png_header_and_colors(&fs::read(&end_png).expect("read PNG"));
+    assert_eq!((w, h), (800, 480));
+    assert!(
+        cols >= 5,
+        "--screenshot-on-end with --exit-after-script must capture live multi-color Guest frame"
+    );
+
+    // Also verify `wait-ready` times out cleanly with actionable error when no Guest becomes ready.
+    let timeout_dir = temp_dir("wait-ready-timeout");
+    let _sim = SimServerHandle::start(&timeout_dir).unwrap();
+    let actions = parse_script("wait-ready 60\n").unwrap();
+    let err = run_actions(&timeout_dir, &actions, 500).unwrap_err();
+    assert!(
+        err.contains("timed out waiting for Guest CmdGuestReady"),
+        "unexpected wait-ready error: {err}"
+    );
+
+    // Also verify `--exit-after-script` aborts a long `wait-ready` promptly when Guest crashes early.
+    let crash_base = temp_dir("crash");
+    let t0 = Instant::now();
+    let crash_cfg = VmConfig {
+        run_dir: crash_base.join("run"),
+        data_dir: crash_base.join("data"),
+        guest_id: "crash-guest".to_string(),
+        mzdd_sim_bin: None,
+        script: Some("wait-ready 10000\n".to_string()),
+        exit_after_script: true,
+        interactive: false,
+        gui: false,
+        screenshot_on_end: None,
+        guest_cmd: vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exit 42".to_string(),
+        ],
+        docker: None,
+        dry_run: false,
+    };
+    let rc = run_vm(&crash_cfg).expect("run_vm early crash");
+    assert_eq!(rc, 42);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "early Guest crash must abort wait-ready promptly (took {:?})",
+        t0.elapsed()
+    );
+
+    let _ = fs::remove_dir_all(&crash_base);
+    let _ = fs::remove_dir_all(&timeout_dir);
+    let _ = fs::remove_dir_all(&base);
 }
