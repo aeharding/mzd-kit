@@ -70,6 +70,9 @@ GREENLIGHT_KERNEL_IMAGE="${GREENLIGHT_KERNEL_IMAGE:-mazda-linux6-builder:latest}
 GREENLIGHT_KERNEL_VOL="${GREENLIGHT_KERNEL_VOL:-linux7-build}"
 GREENLIGHT_CARGO_REG_VOL="${GREENLIGHT_CARGO_REG_VOL:-greenlight-cargo-reg}"
 GREENLIGHT_CARGO_GIT_VOL="${GREENLIGHT_CARGO_GIT_VOL:-greenlight-cargo-git}"
+MZD_ALLOW_NO_PROPRIETARY_FIRMWARE="${MZD_ALLOW_NO_PROPRIETARY_FIRMWARE:-0}"
+MZD_CARGO_OFFLINE="${MZD_CARGO_OFFLINE:-0}"
+MZD_CARGO_TARGET_DIR="${MZD_CARGO_TARGET_DIR:-}"
 
 CHECK_DEPS_ONLY=0
 while [ $# -gt 0 ]; do
@@ -99,6 +102,7 @@ while [ $# -gt 0 ]; do
       ;;
     --with-postdrive-sta) GREENLIGHT_STAGE_POSTDRIVE_STA=1 ;;
     --fastboot-emmc-boot1) GREENLIGHT_FASTBOOT_PROFILE=1 ;;
+    --allow-no-proprietary-firmware) MZD_ALLOW_NO_PROPRIETARY_FIRMWARE=1 ;;
     --option-a2-bin)
       if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
         echo "Error: --option-a2-bin requires a file path" >&2
@@ -349,10 +353,10 @@ pack_mzd_kit_base_tarball() {
       ;;
   esac
 
-  python3 - "$kit_ver" "$profile" "$zimage" "$dtb" "$initramfs" "$kexec_ko" "$tmp_tar" << 'PACK_BASE_PYEOF'
+  python3 - "$kit_ver" "$profile" "$zimage" "$dtb" "$initramfs" "$kexec_ko" "$tmp_tar" "${MZD_ALLOW_NO_PROPRIETARY_FIRMWARE:-0}" << 'PACK_BASE_PYEOF'
 import hashlib, io, json, os, sys, tarfile
 
-kit_ver, profile, zimage, dtb, initramfs, kexec_ko, out_tar = sys.argv[1:8]
+kit_ver, profile, zimage, dtb, initramfs, kexec_ko, out_tar, no_prop_fw = sys.argv[1:9]
 prefix = f"mzd-kit-base-{kit_ver}"
 
 def sha256_bytes(b: bytes) -> str:
@@ -387,6 +391,7 @@ manifest = {
     "board": "mazda-gen1",
     "arch": "armv7-unknown-linux-gnueabihf",
     "profile": profile,
+    "proprietary_firmware_included": (no_prop_fw != "1"),
     "kexec_initrd_addr": "0x1C000000",
     "runtime_dir": "/run/mzd",
     "guest_persist_root": "/var/lib/mzd/guest",
@@ -415,7 +420,7 @@ with tarfile.open(out_tar, "w", format=tarfile.PAX_FORMAT) as tf:
 PACK_BASE_PYEOF
 
   if [ "$use_zstd" -eq 1 ]; then
-    zstd -19 -q -f "$tmp_tar" -o "${out_bundle}.tmp.$$"
+    zstd -19 -T1 -q -f "$tmp_tar" -o "${out_bundle}.tmp.$$"
     rm -f "$tmp_tar"
     mv -f "${out_bundle}.tmp.$$" "$out_bundle"
   elif [ "$use_gzip" -eq 1 ]; then
@@ -618,10 +623,12 @@ A2_ELF_PYEOF
     fi
   done
 
-  if command -v docker >/dev/null 2>&1 && docker volume inspect "$GREENLIGHT_KERNEL_VOL" >/dev/null 2>&1; then
+  if [ -d "$GREENLIGHT_KERNEL_VOL" ]; then
+    report_ok "kernel build dir: $GREENLIGHT_KERNEL_VOL"
+  elif command -v docker >/dev/null 2>&1 && docker volume inspect "$GREENLIGHT_KERNEL_VOL" >/dev/null 2>&1; then
     report_ok "docker volume: $GREENLIGHT_KERNEL_VOL"
   else
-    report_miss "docker volume: $GREENLIGHT_KERNEL_VOL (Linux 7.3.7 build volume)"
+    report_miss "docker volume or host dir: $GREENLIGHT_KERNEL_VOL (Linux 7.3.7 build tree)"
   fi
 
   local rel
@@ -675,16 +682,20 @@ A2_ELF_PYEOF
       report_miss "sysroot profile: expected Debian Trixie sysroot at $GREENLIGHT_SYSROOT_DIR (run ./bsp/scripts/build-trixie-sysroot.sh --out \"$GREENLIGHT_SYSROOT_DIR\" first)"
     fi
   fi
-  for rel in \
-    "arm-tools/rootfs/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" \
-    "arm-tools/rootfs/usr/sbin/hostapd" \
-    "initramfs.cpio.gz" \
-    "wl128x-fw5/wl128x-fw-5-sr.bin" \
-    "cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin" \
-    "cmu-bins/lib/firmware/TI128x_INIT.bts" \
-    "sdma-imx6q.bin" \
-    "regulatory.db" \
-    "regulatory.db.p7s"; do
+  local sysroot_req=(
+    "arm-tools/rootfs/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
+    "arm-tools/rootfs/usr/sbin/hostapd"
+    "initramfs.cpio.gz"
+    "wl128x-fw5/wl128x-fw-5-sr.bin"
+    "cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin"
+    "sdma-imx6q.bin"
+    "regulatory.db"
+    "regulatory.db.p7s"
+  )
+  if [ "$MZD_ALLOW_NO_PROPRIETARY_FIRMWARE" != "1" ]; then
+    sysroot_req+=("cmu-bins/lib/firmware/TI128x_INIT.bts")
+  fi
+  for rel in "${sysroot_req[@]}"; do
     if [ -e "$GREENLIGHT_SYSROOT_DIR/$rel" ]; then
       report_ok "sysroot: $rel"
     else
@@ -727,19 +738,26 @@ A2_ELF_PYEOF
   fi
 
   echo "-- Prebuilt runtime blobs (GREENLIGHT_BLOBS_DIR or GREENLIGHT_OUT_DIR) --"
-  local blob req_blobs=("vpu_fw_imx6q_311.bin")
+  local blob req_blobs=()
+  if [ "$MZD_ALLOW_NO_PROPRIETARY_FIRMWARE" != "1" ]; then
+    req_blobs+=("vpu_fw_imx6q_311.bin")
+  else
+    report_ok "blobs: MZD_ALLOW_NO_PROPRIETARY_FIRMWARE=1 (dry-run mode; omitting vpu_fw_imx6q_311.bin & TI128x_INIT.bts)"
+  fi
   if [ "$GREENLIGHT_ENABLE_OPENH264" = "1" ]; then
     req_blobs+=("libopenh264.so.7")
   fi
-  for blob in "${req_blobs[@]}"; do
-    if [ -n "$GREENLIGHT_BLOBS_DIR" ] && [ -f "$GREENLIGHT_BLOBS_DIR/$blob" ]; then
-      report_ok "blob: $GREENLIGHT_BLOBS_DIR/$blob"
-    elif [ -f "$GREENLIGHT_OUT_DIR/$blob" ]; then
-      report_ok "blob: $GREENLIGHT_OUT_DIR/$blob"
-    else
-      report_miss "blob: $blob (place in GREENLIGHT_BLOBS_DIR or GREENLIGHT_OUT_DIR)"
-    fi
-  done
+  if [ "${#req_blobs[@]}" -gt 0 ]; then
+    for blob in "${req_blobs[@]}"; do
+      if [ -n "$GREENLIGHT_BLOBS_DIR" ] && [ -f "$GREENLIGHT_BLOBS_DIR/$blob" ]; then
+        report_ok "blob: $GREENLIGHT_BLOBS_DIR/$blob"
+      elif [ -f "$GREENLIGHT_OUT_DIR/$blob" ]; then
+        report_ok "blob: $GREENLIGHT_OUT_DIR/$blob"
+      else
+        report_miss "blob: $blob (place in GREENLIGHT_BLOBS_DIR or GREENLIGHT_OUT_DIR)"
+      fi
+    done
+  fi
 
   echo ""
   if [ "$missing" -gt 0 ]; then
@@ -888,12 +906,18 @@ if [ -n "$MZD_GUEST_OVERLAY_DIR" ]; then
 fi
 
 echo "=== [1/3] Building ARMv7 mzd-kit daemons (mzd-boot, greenlight-boot, mzd-persist, mzd-vpu, mzd-cam, optional mzdd) ==="
+RUST_DOCKER_EXTRA=()
+if [ -n "$MZD_CARGO_TARGET_DIR" ]; then
+  mkdir -p "$MZD_CARGO_TARGET_DIR"
+  RUST_DOCKER_EXTRA+=(-v "$MZD_CARGO_TARGET_DIR:/cargo-target" -e CARGO_TARGET_DIR=/cargo-target)
+fi
 docker run --rm \
   -v "$REPO_DIR:/work" \
   -v "$GREENLIGHT_SYSROOT_DIR:/scratch:ro" \
   -v "$GREENLIGHT_OUT_DIR:/preview" \
   -v "$GREENLIGHT_CARGO_REG_VOL:/usr/local/cargo/registry" \
   -v "$GREENLIGHT_CARGO_GIT_VOL:/usr/local/cargo/git" \
+  ${RUST_DOCKER_EXTRA[@]+"${RUST_DOCKER_EXTRA[@]}"} \
   -e GREENLIGHT_STAGE_POSTDRIVE_STA="$GREENLIGHT_STAGE_POSTDRIVE_STA" \
   -e GREENLIGHT_FASTBOOT_PROFILE="$GREENLIGHT_FASTBOOT_PROFILE" \
   -e GREENLIGHT_ENABLE_OPENH264="$GREENLIGHT_ENABLE_OPENH264" \
@@ -901,57 +925,70 @@ docker run --rm \
   -e GREENLIGHT_OPTION_A2_PREBUILT="$GREENLIGHT_OPTION_A2_PREBUILT" \
   -e MZD_BOOT_PREBUILT="$MZD_BOOT_PREBUILT" \
   -e MZD_MZDD_PREBUILT="$MZD_MZDD_PREBUILT" \
+  -e MZD_CARGO_OFFLINE="$MZD_CARGO_OFFLINE" \
+  -e HOST_UID="$(id -u)" \
+  -e HOST_GID="$(id -g)" \
   -w /work \
   "$GREENLIGHT_RUST_IMAGE" bash -c '
 set -euo pipefail
-cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p mzd-persist
-cp -f target/armv7-unknown-linux-gnueabihf/release/mzd-persist /preview/mzd-persist
+export TZ=UTC LC_ALL=C SOURCE_DATE_EPOCH=0
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="--remap-path-prefix=/work=/mzd-kit --remap-path-prefix=/usr/local/cargo=/cargo -C debuginfo=0"
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=rust-lld
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="--remap-path-prefix=/work=/mzd-kit --remap-path-prefix=/usr/local/cargo=/cargo -C debuginfo=0 -C target-feature=+crt-static -C link-arg=-static"
+
+TGT="${CARGO_TARGET_DIR:-target}"
+OFFLINE_FLAG=()
+[ "${MZD_CARGO_OFFLINE:-0}" = "1" ] && OFFLINE_FLAG=(--offline)
+
+cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-gnueabihf -p mzd-persist
+cp -f "${TGT}"/armv7-unknown-linux-gnueabihf/release/mzd-persist /preview/mzd-persist
 
 if [ "${MZD_MZDD_PREBUILT:-0}" = "1" ]; then
   echo "Using explicitly staged prebuilt /preview/mzdd (skipping source rebuild)"
 elif [ -f mzdd/crates/mzdd/Cargo.toml ]; then
-  cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p mzdd --bin mzdd
-  cp -f target/armv7-unknown-linux-gnueabihf/release/mzdd /preview/mzdd
+  cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-gnueabihf -p mzdd --bin mzdd
+  cp -f "${TGT}"/armv7-unknown-linux-gnueabihf/release/mzdd /preview/mzdd
 fi
 
 if [ -f sdk/crates/mzdctl/Cargo.toml ]; then
-  cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p mzdctl --bin mzdctl
-  cp -f target/armv7-unknown-linux-gnueabihf/release/mzdctl /preview/mzdctl
+  cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-gnueabihf -p mzdctl --bin mzdctl
+  cp -f "${TGT}"/armv7-unknown-linux-gnueabihf/release/mzdctl /preview/mzdctl
 fi
 
 if [ -f sdk/crates/mzd-check/Cargo.toml ]; then
-  cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p mzd-check --bin mzd-check
-  cp -f target/armv7-unknown-linux-gnueabihf/release/mzd-check /preview/mzd-check
+  cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-gnueabihf -p mzd-check --bin mzd-check
+  cp -f "${TGT}"/armv7-unknown-linux-gnueabihf/release/mzd-check /preview/mzd-check
 fi
 
 if [ "${MZD_BOOT_PREBUILT:-0}" = "1" ]; then
   echo "Using explicitly staged prebuilt /preview/mzd-boot (skipping source rebuild)"
 elif rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
-  cargo build --locked --release --target armv7-unknown-linux-musleabihf -p mzd-boot-cli --bin mzd-boot
-  cp -f target/armv7-unknown-linux-musleabihf/release/mzd-boot /preview/mzd-boot
+  cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-musleabihf -p mzd-boot-cli --bin mzd-boot
+  cp -f "${TGT}"/armv7-unknown-linux-musleabihf/release/mzd-boot /preview/mzd-boot
 else
-  cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p mzd-boot-cli --bin mzd-boot
-  cp -f target/armv7-unknown-linux-gnueabihf/release/mzd-boot /preview/mzd-boot
+  cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-gnueabihf -p mzd-boot-cli --bin mzd-boot
+  cp -f "${TGT}"/armv7-unknown-linux-gnueabihf/release/mzd-boot /preview/mzd-boot
 fi
 
 rm -f /preview/greenlight-boot-gnu
 if [ "${GREENLIGHT_BOOT_PREBUILT:-0}" = "1" ]; then
   echo "Using explicitly staged prebuilt /preview/greenlight-boot (skipping source rebuild)"
 elif rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
-  cargo build --locked --release --target armv7-unknown-linux-musleabihf -p mzd-carrier --bin greenlight-boot
-  cp -f target/armv7-unknown-linux-musleabihf/release/greenlight-boot /preview/greenlight-boot
+  cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-musleabihf -p mzd-carrier --bin greenlight-boot
+  cp -f "${TGT}"/armv7-unknown-linux-musleabihf/release/greenlight-boot /preview/greenlight-boot
 else
   echo "[WARN] armv7-unknown-linux-musleabihf unavailable; building dynamic glibc greenlight-boot (pass GREENLIGHT_BOOT_BIN=<musl-bin> for Stock 3.0.35 carrier!)" >&2
-  cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p mzd-carrier --bin greenlight-boot
-  cp -f target/armv7-unknown-linux-gnueabihf/release/greenlight-boot /preview/greenlight-boot
+  cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-gnueabihf -p mzd-carrier --bin greenlight-boot
+  cp -f "${TGT}"/armv7-unknown-linux-gnueabihf/release/greenlight-boot /preview/greenlight-boot
 fi
 
 if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
   if [ "${GREENLIGHT_OPTION_A2_PREBUILT:-0}" = "1" ]; then
     echo "Using explicitly staged prebuilt /preview/option-a2-ffx00 (skipping source rebuild)"
   elif [ -f boot/crates/mzd-option-a2-ffx00/Cargo.toml ] && rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
-    cargo build --locked --release -p mzd-option-a2-ffx00 --target armv7-unknown-linux-musleabihf --bin option-a2-ffx00
-    cp -f target/armv7-unknown-linux-musleabihf/release/option-a2-ffx00 /preview/option-a2-ffx00
+    cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release -p mzd-option-a2-ffx00 --target armv7-unknown-linux-musleabihf --bin option-a2-ffx00
+    cp -f "${TGT}"/armv7-unknown-linux-musleabihf/release/option-a2-ffx00 /preview/option-a2-ffx00
   else
     echo "ERROR: --fastboot-emmc-boot1 requires static ARMv7 musl option-a2-ffx00 (no dynamic glibc fallback! Pass --option-a2-bin <MUSL_BIN> or install armv7-unknown-linux-musleabihf)." >&2
     exit 1
@@ -961,18 +998,21 @@ fi
 if [ "${GREENLIGHT_ENABLE_OPENH264:-0}" = "1" ]; then
   INC=$(dirname $(dirname $(find /scratch /usr -name codec_api.h 2>/dev/null | head -n 1)))
   arm-linux-gnueabihf-g++ -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+    -ffile-prefix-map=/work=/mzd-kit -Wl,--build-id=none \
     -fno-exceptions -fno-rtti -Wall -Wextra -Werror -DMZD_ENABLE_OPENH264=1 -I"$INC" \
     bsp/daemons/mzd-vpu/mzd_vpu.cpp \
     -o /preview/mzd-vpu \
     -L/preview -l:libopenh264.so.7 -lpthread
 else
   arm-linux-gnueabihf-g++ -Os -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+    -ffile-prefix-map=/work=/mzd-kit -Wl,--build-id=none \
     -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra -Werror \
     bsp/daemons/mzd-vpu/mzd_vpu.cpp \
     -o /preview/mzd-vpu \
     -lpthread
 fi
 arm-linux-gnueabihf-gcc -std=c11 -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+  -ffile-prefix-map=/work=/mzd-kit -Wl,--build-id=none \
   -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra -Werror \
   bsp/daemons/mzd-cam/mzd_cam.c \
   -o /preview/mzd-cam
@@ -1007,8 +1047,16 @@ docker run --rm \
   -e GREENLIGHT_BENCH_ETH0_GW="$GREENLIGHT_BENCH_ETH0_GW" \
   -e GREENLIGHT_CMDLINE_EXTRA="$GREENLIGHT_CMDLINE_EXTRA" \
   -e GREENLIGHT_ENABLE_OPENH264="$GREENLIGHT_ENABLE_OPENH264" \
+  -e MZD_ALLOW_NO_PROPRIETARY_FIRMWARE="$MZD_ALLOW_NO_PROPRIETARY_FIRMWARE" \
+  -e HOST_UID="$(id -u)" \
+  -e HOST_GID="$(id -g)" \
   "$GREENLIGHT_KERNEL_IMAGE" bash -c '
 set -euo pipefail
+export TZ=UTC LC_ALL=C SOURCE_DATE_EPOCH=0
+export KBUILD_BUILD_TIMESTAMP="1970-01-01 00:00:00 UTC"
+export KBUILD_BUILD_USER=mzd-kit
+export KBUILD_BUILD_HOST=mzd-kit
+export KBUILD_BUILD_VERSION=1
 ROOT=/scratch/arm-tools/rootfs
 
 # --- A. Intermediate ARMv7 userspace staging ($OVL -> copied into single-stage RAM initramfs) ---
@@ -1914,13 +1962,23 @@ fi
 cp -f /scratch/wl128x-fw5/wl128x-fw-5-sr.bin "$STAGE/lib/firmware/ti-connectivity/"
 cp -f /scratch/cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl1271-nvs.bin"
 ln -sf wl1271-nvs.bin "$STAGE/lib/firmware/ti-connectivity/wl128x-nvs.bin"
-cp -f /scratch/cmu-bins/lib/firmware/TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/TI128x_INIT.bts"
-# Use Mazda 2017 automotive TI128x_INIT.bts (TI_P6_15.113) for hci_ll TIInit_10.6.15.bts as well (#41 P0-1)
-for sym in TIInit_10.6.15.bts TIInit_7.6.15.bts TIInit_7.2.31.bts TIInit_6.0.15.bts TIInit_11.8.32.bts; do
-  ln -sf TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/$sym"
-done
-cp -f /preview/vpu_fw_imx6q_311.bin "$STAGE/lib/firmware/vpu_fw_imx6q.bin"
-ln -sf ../vpu_fw_imx6q.bin "$STAGE/lib/firmware/vpu/vpu_fw_imx6q.bin"
+if [ -f /scratch/cmu-bins/lib/firmware/TI128x_INIT.bts ]; then
+  cp -f /scratch/cmu-bins/lib/firmware/TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/TI128x_INIT.bts"
+  # Use Mazda 2017 automotive TI128x_INIT.bts (TI_P6_15.113) for hci_ll TIInit_10.6.15.bts as well (#41 P0-1)
+  for sym in TIInit_10.6.15.bts TIInit_7.6.15.bts TIInit_7.2.31.bts TIInit_6.0.15.bts TIInit_11.8.32.bts; do
+    ln -sf TI128x_INIT.bts "$STAGE/lib/firmware/ti-connectivity/$sym"
+  done
+elif [ "${MZD_ALLOW_NO_PROPRIETARY_FIRMWARE:-0}" != "1" ]; then
+  echo "ERROR: missing /scratch/cmu-bins/lib/firmware/TI128x_INIT.bts" >&2
+  exit 1
+fi
+if [ -f /preview/vpu_fw_imx6q_311.bin ]; then
+  cp -f /preview/vpu_fw_imx6q_311.bin "$STAGE/lib/firmware/vpu_fw_imx6q.bin"
+  ln -sf ../vpu_fw_imx6q.bin "$STAGE/lib/firmware/vpu/vpu_fw_imx6q.bin"
+elif [ "${MZD_ALLOW_NO_PROPRIETARY_FIRMWARE:-0}" != "1" ]; then
+  echo "ERROR: missing /preview/vpu_fw_imx6q_311.bin" >&2
+  exit 1
+fi
 cp -f /scratch/sdma-imx6q.bin "$STAGE/lib/firmware/imx/sdma/sdma-imx6q.bin"
 cp -f /scratch/regulatory.db "$STAGE/lib/firmware/regulatory.db"
 cp -f /scratch/regulatory.db.p7s "$STAGE/lib/firmware/regulatory.db.p7s"
@@ -1963,14 +2021,23 @@ mknod -m 600 "$STAGE/dev/console" c 5 1 2>/dev/null || true
 mknod -m 666 "$STAGE/dev/null" c 1 3 2>/dev/null || true
 
 rm -f "/preview/initramfs-${IMAGE_TAG}.cpio" "/preview/initramfs-${IMAGE_TAG}.cpio.gz" "/preview/initramfs-${IMAGE_TAG}.cpio.xz" "/preview/initramfs-${IMAGE_TAG}-fastboot.cpio" "/preview/initramfs-${IMAGE_TAG}-fastboot.cpio.zst" "/tmp/initramfs-${IMAGE_TAG}.cpio"
+# Normalize timestamps and emit a sorted, reproducible SVR4 newc CPIO (uid=0, gid=0, mtime=0)
+find "$STAGE" -exec touch -h -d @0 {} + 2>/dev/null || true
+pack_repro_cpio() {
+  if cpio --help 2>&1 | grep -Fq -- "--reproducible"; then
+    (cd "$STAGE" && LC_ALL=C find . -print0 | LC_ALL=C sort -z | cpio --null --reproducible -R 0:0 -o -H newc 2>/dev/null)
+  else
+    (cd "$STAGE" && LC_ALL=C find . -print0 | LC_ALL=C sort -z | cpio --null -R 0:0 -o -H newc 2>/dev/null)
+  fi
+}
 if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
   # Phase 2B Split-TOOB: kernel-only type=0 zImage (CONFIG_INITRAMFS_SOURCE="") + external type=1 Zstd initrd!
   INITRAMFS_KERNEL_SRC=""
   INITRAMFS_RAW_OUT="/preview/initramfs-${IMAGE_TAG}-fastboot.cpio"
   INITRAMFS_OUT="$INITRAMFS_RAW_OUT"
-  (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null > "$INITRAMFS_RAW_OUT")
+  pack_repro_cpio > "$INITRAMFS_RAW_OUT"
   if command -v zstd >/dev/null 2>&1; then
-    zstd -19 -f -q "$INITRAMFS_RAW_OUT" -o "/preview/initramfs-${IMAGE_TAG}-fastboot.cpio.zst"
+    zstd -19 -T1 -f -q "$INITRAMFS_RAW_OUT" -o "/preview/initramfs-${IMAGE_TAG}-fastboot.cpio.zst"
     rm -f "$INITRAMFS_RAW_OUT"
     INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}-fastboot.cpio.zst"
   fi
@@ -1979,17 +2046,17 @@ elif [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "none" ]; then
   # compresses ONCE, while emitting gzipped initramfs-*.cpio.gz (~18 MiB) for 63 MiB CMUBOOT (#41 P1-2)!
   INITRAMFS_KERNEL_SRC="/tmp/initramfs-${IMAGE_TAG}.cpio"
   INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}.cpio.gz"
-  (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null > "$INITRAMFS_KERNEL_SRC")
-  gzip -9 -c "$INITRAMFS_KERNEL_SRC" > "$INITRAMFS_OUT"
+  pack_repro_cpio > "$INITRAMFS_KERNEL_SRC"
+  gzip -n -9 -c "$INITRAMFS_KERNEL_SRC" > "$INITRAMFS_OUT"
 elif [ "${GREENLIGHT_INITRAMFS_COMPRESS:-none}" = "xz" ]; then
   INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}.cpio.xz"
   INITRAMFS_KERNEL_SRC="$INITRAMFS_OUT"
   # Linux CONFIG_RD_XZ requires --check=crc32 (NOT default crc64); --arm enables ARM BCJ filter
-  (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz --check=crc32 --arm --lzma2=dict=1MiB -6 > "$INITRAMFS_OUT")
+  pack_repro_cpio | xz --check=crc32 --arm --lzma2=dict=1MiB -6 -T1 > "$INITRAMFS_OUT"
 else
   INITRAMFS_OUT="/preview/initramfs-${IMAGE_TAG}.cpio.gz"
   INITRAMFS_KERNEL_SRC="$INITRAMFS_OUT"
-  (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "$INITRAMFS_OUT")
+  pack_repro_cpio | gzip -n -9 > "$INITRAMFS_OUT"
 fi
 ls -lh "$INITRAMFS_OUT"
 
@@ -2283,7 +2350,13 @@ else
   ZIMG_PREFIX="zImage-7.3.7-greenlight-${IMAGE_TAG}"
 fi
 
-make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- LZ4="$LZ4_BIN" -j"$(nproc)" zImage "$DTB_TARGET"
+make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- LZ4="$LZ4_BIN" \
+  KCFLAGS="-ffile-prefix-map=/build/linux=." \
+  KBUILD_BUILD_TIMESTAMP="1970-01-01 00:00:00 UTC" \
+  KBUILD_BUILD_USER=mzd-kit \
+  KBUILD_BUILD_HOST=mzd-kit \
+  KBUILD_BUILD_VERSION=1 \
+  -j"$(nproc)" zImage "$DTB_TARGET"
 
 # Compiled-DTB Zero-Brick Hard Gate (sole lock protecting NOR/eMMC since SPI_IMX & ESDHC_IMX stay enabled!)
 COMPILED_DTB="/build/linux/arch/arm/boot/dts/${DTB_TARGET}"
@@ -2452,8 +2525,12 @@ if [ "${GREENLIGHT_KEXEC_MODE:-staged}" = "staged" ] || [ "${GREENLIGHT_KEXEC_MO
     JUMP_C="/kexec/oc_kexec_jump.c"
     JUMP_S="/kexec/oc_kexec_jump_tramp.S"
   fi
-  arm-linux-gnueabihf-gcc -O2 -Wall -fno-PIC -fno-PIE -ffreestanding -nostdlib -march=armv7-a -marm -mfloat-abi=soft -c "$JUMP_C" -o /tmp/oc_kexec_jump.o
-  arm-linux-gnueabihf-gcc -march=armv7-a -marm -mfloat-abi=soft -c "$JUMP_S" -o /tmp/oc_kexec_jump_tramp.o
+  arm-linux-gnueabihf-gcc -O2 -Wall -fno-PIC -fno-PIE -ffreestanding -nostdlib -march=armv7-a -marm -mfloat-abi=soft \
+    -ffile-prefix-map=/gl=/mzd-kit -ffile-prefix-map=/kexec=/mzd-kit \
+    -c "$JUMP_C" -o /tmp/oc_kexec_jump.o
+  arm-linux-gnueabihf-gcc -march=armv7-a -marm -mfloat-abi=soft \
+    -ffile-prefix-map=/gl=/mzd-kit -ffile-prefix-map=/kexec=/mzd-kit \
+    -c "$JUMP_S" -o /tmp/oc_kexec_jump_tramp.o
   arm-linux-gnueabihf-ld -r /tmp/oc_kexec_jump.o /tmp/oc_kexec_jump_tramp.o -o "/preview/oc_kexec_jump-${IMAGE_TAG}.ko"
   JUMP_KO_SZ=$(stat -c %s "/preview/oc_kexec_jump-${IMAGE_TAG}.ko")
   if [ "$JUMP_KO_SZ" -gt 65536 ]; then
@@ -2547,6 +2624,9 @@ print(f"  FINAL zImage-dtb (compressed):    {zimg_sz/1048576:6.2f} MiB  (delta v
 TREEMAP_PYEOF
 
 ls -lh "${BUILT_ARTIFACTS[@]}"
+if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
+  chown -R "${HOST_UID}:${HOST_GID}" /preview 2>/dev/null || true
+fi
 '
 
 if [ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ]; then
@@ -2554,7 +2634,7 @@ if [ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ]; then
   ZST_FB_CPIO="$GREENLIGHT_OUT_DIR/initramfs-${IMAGE_TAG}-fastboot.cpio.zst"
   if [ -f "$RAW_FB_CPIO" ]; then
     echo "=== Compressing Split-TOOB type=1 initrd with host zstd -19 ==="
-    zstd -19 -f -q "$RAW_FB_CPIO" -o "$ZST_FB_CPIO"
+    zstd -19 -T1 -f -q "$RAW_FB_CPIO" -o "$ZST_FB_CPIO"
     rm -f "$RAW_FB_CPIO"
   fi
   ZIMG_FB="$GREENLIGHT_OUT_DIR/zImage-7.3.7-greenlight-${IMAGE_TAG}-fastboot-${GREENLIGHT_KERNEL_COMP}-dtb"

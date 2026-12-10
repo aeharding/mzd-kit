@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+homepage = "https://aeharding.github.io/mzd-kit/"
+readme = "README.md"
 description = "Pure safe Rust dynamic eMMC RelFS shrink, ext4 A/B slot planner, and factory revert verifier for Mazda Connect Gen-1"
+keywords = ["mazda", "automotive", "bootloader", "emmc", "embedded"]
+categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [dependencies]

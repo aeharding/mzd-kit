@@ -5,7 +5,11 @@ edition = "2024"
 license.workspace = true
 repository.workspace = true
 rust-version = "1.88"
+homepage = "https://aeharding.github.io/mzd-kit/"
+readme = "README.md"
 description = "1-command virtual Mazda Connect Gen-1 CMU runner with built-in PROTOCOL_V1 simulator, Cortex-A9 Docker cgroups & live event injection"
+keywords = ["mazda", "automotive", "simulator", "embedded", "cli"]
+categories = ["command-line-utilities", "development-tools", "emulators"]
 
 [lib]
 name = "mzd_vm"
@@ -21,7 +25,7 @@ gui = ["dep:iced"]
 
 [dependencies]
 libc.workspace = true
-mzd-protocol = { path = "../mzd-protocol" }
+mzd-protocol = { path = "../mzd-protocol", version = "0.4.0" }
 # Strictly greenfield zero-X11, zero-wgpu HiDPI native desktop UI:
 # Cocoa (macOS), Wayland-only (Linux / COSMIC / WSLg).
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "wayland", "canvas", "image-without-codecs", "crisp", "linux-theme-detection", "thread-pool"], optional = true }

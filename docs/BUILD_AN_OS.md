@@ -34,8 +34,11 @@ Single entry point for humans and AI coding agents building a personalized, grou
 Target hardware is **32-bit ARMv7-A hard-float** (`i.MX6Q` Cortex-A9 / VFPv3-D16 / NEON) running **glibc `<= 2.34`**.
 
 - **Why `rust:1-bullseye`?** macOS has no native `arm-linux-gnueabihf-gcc`, and Ubuntu 22.04+ / Debian 12+ ship glibc `2.35+` (which fails `mzd-check elf --max-glibc 2.34`). The official `rust:1-bullseye` image ships **Debian 11 (glibc 2.31)** and runs natively on both Apple Silicon (`aarch64`) and Linux (`x86_64`) with zero QEMU emulation.
-- **Standalone Guest repos:** If you are building outside this repo, install the three host tools onto your `PATH` once from a `mzd-kit` checkout:
+- **Standalone Guest repos:** Install the three host tools once from crates.io (or from a local `mzd-kit` checkout):
   ```bash
+  # From crates.io (pass --no-default-features to mzd-vm for headless CI/SSH with zero GUI deps)
+  cargo install mzd-vm mzd-check mzd-pack
+  # Or from a local mzd-kit checkout:
   for tool in mzd-vm mzd-check mzd-pack; do cargo install --path "sdk/crates/$tool"; done
   ```
 

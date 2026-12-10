@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Pinned Debian 12 (Bookworm) ARMv7-A hard-float + static musl Rust & C/C++ cross-builder
+# for reproducible mzd-kit Layer-1 daemons (mzdd, mzdctl, mzd-check, mzd-persist, mzd-boot,
+# greenlight-boot, option-a2-ffx00, mzd-vpu, mzd-cam).
+
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=UTC \
+    LC_ALL=C \
+    CARGO_TERM_COLOR=always \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=rust-lld \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-static"
+
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+        binutils-arm-linux-gnueabihf \
+        ca-certificates \
+        g++-arm-linux-gnueabihf \
+        gcc-arm-linux-gnueabihf \
+        libc6-dev-armhf-cross \
+        libstdc++-12-dev-armhf-cross \
+        make \
+        pkg-config \
+        python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add \
+        armv7-unknown-linux-gnueabihf \
+        armv7-unknown-linux-musleabihf

@@ -5,7 +5,11 @@ edition = "2024"
 license.workspace = true
 repository.workspace = true
 rust-version = "1.88"
+homepage = "https://aeharding.github.io/mzd-kit/"
+readme = "README.md"
 description = "Zero-kernel-compile ~2-second guest overlay packer for mzd-kit FAT32 Live-USB & Split-TOOB images"
+keywords = ["mazda", "automotive", "embedded", "initramfs", "cli"]
+categories = ["command-line-utilities", "development-tools", "embedded"]
 
 [lib]
 name = "mzd_pack"
@@ -16,5 +20,5 @@ name = "mzd-pack"
 path = "src/main.rs"
 
 [dependencies]
-mzd-boot-kexec = { path = "../../../boot/crates/mzd-boot-kexec" }
-mzd-option-a2-ffx00 = { path = "../../../boot/crates/mzd-option-a2-ffx00" }
+mzd-boot-kexec = { path = "../../../boot/crates/mzd-boot-kexec", version = "0.4.0" }
+mzd-option-a2-ffx00 = { path = "../../../boot/crates/mzd-option-a2-ffx00", version = "0.4.0" }

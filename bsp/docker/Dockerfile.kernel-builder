@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Pinned Debian 12 (Bookworm) ARMv7-A kernel, initramfs & userspace cross-builder
+# for reproducible mzd-kit-base releases (Linux 7.3.7 zImage + DTB + deterministic CPIO/Zstd +
+# lean Mesa etnaviv + slim radio/D-Bus).
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=UTC \
+    LC_ALL=C
+
+RUN dpkg --add-architecture armhf \
+    && apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+        autoconf \
+        automake \
+        bc \
+        binutils-arm-linux-gnueabihf \
+        bison \
+        busybox-static:armhf \
+        ca-certificates \
+        cpio \
+        curl \
+        device-tree-compiler \
+        file \
+        flex \
+        g++ \
+        g++-arm-linux-gnueabihf \
+        gcc \
+        gcc-arm-linux-gnueabihf \
+        gettext \
+        gzip \
+        kmod \
+        libc6-dev-armhf-cross \
+        libelf-dev \
+        liblz4-dev \
+        liblz4-tool \
+        libssl-dev \
+        libstdc++-12-dev-armhf-cross \
+        libtool \
+        make \
+        meson \
+        ninja-build \
+        patch \
+        pkg-config \
+        python3 \
+        python3-mako \
+        python3-yaml \
+        rsync \
+        xz-utils \
+        zstd \
+    && rm -rf /var/lib/apt/lists/*

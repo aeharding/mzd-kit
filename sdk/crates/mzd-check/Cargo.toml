@@ -5,7 +5,11 @@ edition = "2024"
 license.workspace = true
 repository.workspace = true
 rust-version = "1.88"
+homepage = "https://aeharding.github.io/mzd-kit/"
+readme = "README.md"
 description = "1:1 ABI, GLSL ES 1.00 & live PROTOCOL_V1 conformance checker for mzd-kit (identical on mzd-vm and real CMU)"
+keywords = ["mazda", "automotive", "elf", "glsl", "cli"]
+categories = ["command-line-utilities", "development-tools", "embedded"]
 
 [lib]
 name = "mzd_check"
@@ -17,5 +21,5 @@ path = "src/main.rs"
 
 [dependencies]
 libc.workspace = true
-mzd-pack = { path = "../mzd-pack" }
-mzd-protocol = { path = "../mzd-protocol" }
+mzd-pack = { path = "../mzd-pack", version = "0.4.0" }
+mzd-protocol = { path = "../mzd-protocol", version = "0.4.0" }

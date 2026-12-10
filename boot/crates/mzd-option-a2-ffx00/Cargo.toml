@@ -5,7 +5,11 @@ edition = "2024"
 license.workspace = true
 repository.workspace = true
 rust-version = "1.88"
+homepage = "https://aeharding.github.io/mzd-kit/"
+readme = "README.md"
 description = "Zero-dependency fail-closed /dev/ffx00 Split-TOOB installer, verifier, 1-command bit-exact reverter, and PID-1 VIP keepalive flash-helper"
+keywords = ["mazda", "automotive", "bootloader", "cpio", "embedded"]
+categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [lib]
 name = "option_a2_ffx00"

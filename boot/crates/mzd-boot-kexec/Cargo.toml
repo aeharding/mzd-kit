@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+homepage = "https://aeharding.github.io/mzd-kit/"
+readme = "README.md"
 description = "Zero-dependency ARMv7 kexec handoff, FDT patcher, cmu-boot.toml verifier, and read-only preflight for mzd-boot"
+keywords = ["mazda", "automotive", "kexec", "fdt", "embedded"]
+categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [dependencies]
-mzd-boot-layout = { path = "../mzd-boot-layout" }
+mzd-boot-layout = { path = "../mzd-boot-layout", version = "0.4.0" }
