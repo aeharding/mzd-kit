@@ -1418,6 +1418,7 @@
     .cap-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
+      align-items: start;
       gap: 16px;
     }
     .cap-card {
@@ -1456,7 +1457,7 @@
     .cap-dir-chip {
       font-size: 11.5px;
       font-weight: 500;
-      color: var(--dim);
+      color: #8496ae;
       white-space: nowrap;
     }
     .cap-card-title {
@@ -1487,9 +1488,10 @@
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      padding-right: 104px;
+      padding-right: 120px;
+      white-space: nowrap;
       font-size: 12px;
-      color: var(--dim);
+      color: #8496ae;
       cursor: pointer;
       list-style: none;
       user-select: none;
@@ -1503,7 +1505,7 @@
       display: inline-block;
     }
     .cap-tech[open] summary::before { transform: rotate(90deg); }
-    .cap-tech summary:hover, .cap-tech[open] summary { color: var(--muted); }
+    .cap-tech summary:hover, .cap-tech[open] summary { color: var(--text); }
     .cap-tech-body {
       margin: 10px 0 0;
       padding: 10px 12px;
@@ -1525,6 +1527,122 @@
       white-space: nowrap;
     }
     .cap-spec-link:hover { text-decoration: underline; }
+
+    /* API Reference Human Transition Bridges */
+    .api-back-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 0 0 18px;
+      padding: 8px 14px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .api-back-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--accent-ice);
+      text-decoration: none;
+      font-weight: 550;
+    }
+    .api-back-link:hover { text-decoration: underline; }
+    .api-reassure {
+      margin: 16px 0 22px;
+      padding: 14px 18px;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.26);
+      border-radius: 12px;
+      font-size: 14px;
+      line-height: 1.6;
+      color: var(--text);
+    }
+    .api-reassure strong { color: #f8fafc; }
+    .mental-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin: 0 0 26px;
+    }
+    .mental-card {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 16px 18px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      text-decoration: none;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .mental-card:hover {
+      border-color: var(--border-strong);
+      background: #17202d;
+    }
+    .mental-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .mental-title { font-size: 14.5px; font-weight: 650; color: #f8fafc; }
+    .mental-tag {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--accent-ice);
+      background: var(--accent-soft);
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+    .mental-desc { margin: 0; font-size: 13.3px; line-height: 1.5; color: var(--muted); }
+    .mental-call {
+      margin-top: auto;
+      padding-top: 6px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: #cbd5e1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .api-summary {
+      margin: 0 0 18px;
+      padding: 15px 18px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 10px;
+    }
+    .api-summary p {
+      margin: 0 0 10px;
+      font-size: 14px;
+      line-height: 1.58;
+      color: var(--text);
+    }
+    .api-summary p:last-child { margin-bottom: 0; }
+    .api-summary-calls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      font-size: 12.2px;
+      color: var(--muted);
+    }
+    .api-summary-calls span { display: inline-flex; align-items: center; gap: 6px; }
+    .api-summary-calls b { color: #8496ae; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+    .api-wire-cue {
+      margin: 0 0 12px;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: #8496ae;
+    }
     .mode-label-short { display: none; }
 
     @media (max-width: 960px) {
@@ -1557,7 +1675,7 @@
       .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     @media (max-width: 760px) {
-      .cap-grid { grid-template-columns: 1fr; }
+      .cap-grid, .mental-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 640px) {
       .topbar-inner { padding: 0 12px; gap: 8px; }
@@ -2113,7 +2231,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Direct 800x480 @ 60 Hz DRM/GBM/GLES2 via <code>$MZD_DRM_DEVICE</code> or <code>mzd-display</code>; never hardcode <code>/dev/dri/card0</code> (<code>etnaviv</code> probes <code>card0</code> before <code>imx-drm</code> claims <code>card1</code>).</p>
                 </details>
-                <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" title="Open PROTOCOL_V1 §1 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §1 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="screen &amp; camera day &amp; night brightness verified on car verified on car set screen brightness from 0 to 100%, match mazda's factory day and night curves, fine-tune night dimness, or smoothly fade the screen off while keeping the backup camera bright. maps `0..=100%` and night trim `-5..=+5` onto stock `74.00.324a` 11-step lvds pwm curves (`0x0110..0x0116`), `800 ms` screen-off fade, unbounded `u16` auto-dim timeout, and reverse brightness floors. car ↔ os">
@@ -2128,7 +2246,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Maps <code>0..=100%</code> and night trim <code>-5..=+5</code> onto Stock <code>74.00.324A</code> 11-step LVDS PWM curves (<code>0x0110..0x0116</code>), <code>800 ms</code> screen-off fade, unbounded <code>u16</code> auto-dim timeout, and Reverse brightness floors.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.3 (0x0110..0x0116) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §6.3 (0x0110..0x0116) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="screen &amp; camera automatic backup camera verified on car verified on car even a minimal os with zero camera code gets a working backup camera automatically in reverse, and smoothly gets the screen back the moment you shift out. default guests (`caps=0`) yield drm within `150 ms` on `evtyielddrmmaster` (`0x0012`) so `mzdd` renders `camera.shm` directly; `cmdclaimdrmmaster` (`0x0115`) returns drm ownership cleanly. car ↔ os">
@@ -2143,7 +2261,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Default Guests (<code>caps=0</code>) yield DRM within <code>150 ms</code> on <code>EvtYieldDrmMaster</code> (<code>0x0012</code>) so <code>mzdd</code> renders <code>camera.shm</code> directly; <code>CmdClaimDrmMaster</code> (<code>0x0115</code>) returns DRM ownership cleanly.</p>
                 </details>
-                <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" title="Open PROTOCOL_V1 §3 &amp; §6.2 (0x0012, 0x0115/17) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §3 &amp; §6.2 (0x0012, 0x0115/17) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="screen &amp; camera reverse gear detection verified on car verified on car know the instant the car shifts into reverse, with dual-sensor reliability and automatic camera warm-up. apps that opt in to drawing their own reverse screen get full control, with instant fallback if they crash. fuses `gpio43` (`0 ms`) + vip reverse (`180 ms` debounce) into `&lt; 50 ns` `state.shm` `reverse_active`, manages `0x004b` camera keep-warm, and trusts live `cap_reverse_render=1` guests with crash failover. car ↔ os">
@@ -2158,7 +2276,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Fuses <code>GPIO43</code> (<code>0 ms</code>) + VIP Reverse (<code>180 ms</code> debounce) into <code>&lt; 50 ns</code> <code>state.shm</code> <code>REVERSE_ACTIVE</code>, manages <code>0x004b</code> camera keep-warm, and trusts live <code>CAP_REVERSE_RENDER=1</code> Guests with crash failover.</p>
                 </details>
-                <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" title="Open PROTOCOL_V1 §3 &amp; §4 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §3 &amp; §4 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="screen &amp; camera live backup camera feed verified on car verified on car stream live 60 fps video straight from the rear bumper camera into your own ui if you want custom guidelines or overlays, plus live signal-lock status so you never display static. zero-copy adv7182/ipu2 `800x480` `rg16` dmabuf frames on `/run/mzd/camera.sock` (4 weave / 6 vdic 60p), `evtcamera` ntsc/pal lock status, and `/run/mzd/camera.shm` failover ring. car → os">
@@ -2173,7 +2291,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Zero-copy ADV7182/IPU2 <code>800x480</code> <code>RG16</code> DMABUF frames on <code>/run/mzd/camera.sock</code> (4 weave / 6 VDIC 60p), <code>EvtCamera</code> NTSC/PAL lock status, and <code>/run/mzd/camera.shm</code> failover ring.</p>
                 </details>
-                <a class="cap-spec-link" href="#dmabuf" data-api-anchor="#dmabuf" title="Open PROTOCOL_V1 §7.1 &amp; §7.2 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#dmabuf" data-api-anchor="#dmabuf" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §7.1 &amp; §7.2 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="bench" data-search="screen &amp; camera camera test pattern verified on bench verified on bench turn on a built-in diagnostic test card on the workbench when no physical camera is plugged in. automatically blocked while driving or in reverse. `cmdcameratestpattern` (`0x0170`); rejected with `inhibitedbyreverse` or `blockedbyinterlock` in reverse or while moving. os → car">
@@ -2188,7 +2306,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>CmdCameraTestPattern</code> (<code>0x0170</code>); rejected with <code>InhibitedByReverse</code> or <code>BlockedByInterlock</code> in Reverse or while moving.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.3 (0x0170) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §6.3 (0x0170) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="screen &amp; camera laptop simulator screen simulator only simulator only render your os directly into the laptop simulator window and capture pixel-exact screenshots without spare dashboard hardware. exists only in the simulator. simulator-only `$mzd_sim_display_shm` (`800x480` 2-slot `xrgb8888`/`rgba8888` seqlock ring); never created on real car hardware. os → car">
@@ -2203,7 +2321,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Simulator-only <code>$MZD_SIM_DISPLAY_SHM</code> (<code>800x480</code> 2-slot <code>XRGB8888</code>/<code>RGBA8888</code> seqlock ring); never created on real car hardware.</p>
                 </details>
-                <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" title="Open PROTOCOL_V1 §7.4 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §7.4 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
         </div>
@@ -2231,7 +2349,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">16-byte binary <code>/run/mzd/input.sock</code> packets decoded from <code>/dev/ttymxc0</code> checksummed touch frames (<code>Down</code>, <code>Move</code>, <code>Up</code>, <code>Cancel</code>, 4 slots at <code>800x480</code>).</p>
                 </details>
-                <a class="cap-spec-link" href="#input-sock" data-api-anchor="#input-sock" title="Open PROTOCOL_V1 §5 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#input-sock" data-api-anchor="#input-sock" data-from-cap="controls-and-touch" title="Open PROTOCOL_V1 §5 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="controls &amp; touch commander knob &amp; buttons verified on car verified on car receive every click of the center-console rotary dial, 4-way nudge and press, plus the nav, home, music, back, and favorites console buttons. decoded from renesas vip switch/rotary frames into 16-byte `/run/mzd/input.sock` events (`rotaryid::commander` detent `delta` + `carkey` console buttons). car → os">
@@ -2246,7 +2364,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Decoded from Renesas VIP switch/rotary frames into 16-byte <code>/run/mzd/input.sock</code> events (<code>RotaryId::Commander</code> detent <code>delta</code> + <code>CarKey</code> console buttons).</p>
                 </details>
-                <a class="cap-spec-link" href="#input-sock" data-api-anchor="#input-sock" title="Open PROTOCOL_V1 §5 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#input-sock" data-api-anchor="#input-sock" data-from-cap="controls-and-touch" title="Open PROTOCOL_V1 §5 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="controls &amp; touch volume &amp; steering buttons verified on car verified on car receive steering-wheel track, voice, and call buttons directly, while hardware volume twists and mute presses are handled smoothly below the api so volume never double-steps. volume knob &amp; swc vol±/mute are consumed strictly below the api into `state.shm` + `evtaudio` + `evtvolumeui` (never emitted raw on `input.sock`); track/voice/call stream on `input.sock`. car → os">
@@ -2261,7 +2379,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Volume knob &amp; SWC Vol±/Mute are consumed strictly below the API into <code>state.shm</code> + <code>EvtAudio</code> + <code>EvtVolumeUi</code> (never emitted raw on <code>input.sock</code>); Track/Voice/Call stream on <code>input.sock</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#input-sock" data-api-anchor="#input-sock" title="Open PROTOCOL_V1 §5 &amp; §6.6 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#input-sock" data-api-anchor="#input-sock" data-from-cap="controls-and-touch" title="Open PROTOCOL_V1 §5 &amp; §6.6 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="bench" data-search="controls &amp; touch emergency stock escape verified on bench verified on bench holding back + nav for 5 seconds always reboots safely back into factory mazda connect—monitored below your os so it works even if an app freezes. monitored unconditionally inside `mzdd` (`5,000 ms` hold on `back + nav`), independent of guest liveness. car → os">
@@ -2276,7 +2394,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Monitored unconditionally inside <code>mzdd</code> (<code>5,000 ms</code> hold on <code>Back + Nav</code>), independent of Guest liveness.</p>
                 </details>
-                <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" title="Open PROTOCOL_V1 §3 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="controls-and-touch" title="Open PROTOCOL_V1 §3 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
         </div>
@@ -2304,7 +2422,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>0..=63</code> (Bose/TAU) or <code>0..=100</code> (Standard); <code>mzdd</code> filters <code>500 ms</code> <code>0x019b</code> boot bursts &amp; stream-switch echoes (<code>EvtVolumeUi.user_initiated == false</code>).</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.6 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.6 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="audio &amp; radio nav, voice &amp; call audio verified on car verified on car switch cleanly between music, navigation prompts, voice assistants, and phone calls, automatically powering the cabin microphone whenever a call or voice session starts. `cmdsetaudiofocus` (`0x0103`), priority `call &gt; voice &gt; nav|chime &gt; media`; `call`/`voice` enables `msg_mic_pwr_en` (`0x004a`) automatically with a `180 ms` post-nav silence hold. car ↔ os">
@@ -2319,7 +2437,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>CmdSetAudioFocus</code> (<code>0x0103</code>), priority <code>Call &gt; Voice &gt; Nav|Chime &gt; Media</code>; <code>Call</code>/<code>Voice</code> enables <code>MSG_MIC_PWR_EN</code> (<code>0x004a</code>) automatically with a <code>180 ms</code> post-nav silence hold.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.3 (0x0103) &amp; §6.6 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.3 (0x0103) &amp; §6.6 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="audio &amp; radio bose &amp; tone equalizer verified on car verified on car adjust bass, treble, fade, balance, and speed-compensated volume—plus bose centerpoint and audiopilot on bose-equipped cars. unsupported controls hide automatically on standard trims. canonical bounds in `mzd-protocol` (`cmdseteq` `0x0105`): bass/treble `-6..=+6`, fade/balance `-8..=+8`, speedvolume `0..=7`, bose-only centerpoint/audiopilot `0..=1`; inspect `evthello.verified_eq_mask`. car ↔ os">
@@ -2334,7 +2452,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Canonical bounds in <code>mzd-protocol</code> (<code>CmdSetEq</code> <code>0x0105</code>): Bass/Treble <code>-6..=+6</code>, Fade/Balance <code>-8..=+8</code>, SpeedVolume <code>0..=7</code>, Bose-only Centerpoint/AudioPilot <code>0..=1</code>; inspect <code>EvtHello.verified_eq_mask</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.6 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.6 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="bench" data-search="audio &amp; radio fm &amp; am radio tuning verified on bench verified on bench tune the car's built-in fm and am tuner directly to any station frequency or seek to the next strong station, with automatic north america, europe, and japan channel spacing. vip `0x01a1`/`0x0192` (`cmdtuneradio`/`cmdseekradio`) using `radioband::region_grid` keyed by `evthello.region`; live bus tx currently opt-in (`bus_tx_enabled`). os → car">
@@ -2349,7 +2467,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">VIP <code>0x01A1</code>/<code>0x0192</code> (<code>CmdTuneRadio</code>/<code>CmdSeekRadio</code>) using <code>RadioBand::region_grid</code> keyed by <code>EvtHello.region</code>; live bus TX currently opt-in (<code>bus_tx_enabled</code>).</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.5 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.5 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="bench" data-search="audio &amp; radio station name &amp; song info verified on bench verified on bench read the current fm/am frequency, signal strength, stereo lock, and live radio station and song text as it arrives over the air. `evttuner` (`0x000b`) reports band, khz, signal, stereo, and provisional `/dev/ttymxc4` rs-485 rds (`ps`/`rt`/`pty`); full stock `jcitds`/sdlp framing tracked in `#26`. car → os">
@@ -2364,7 +2482,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>EvtTuner</code> (<code>0x000B</code>) reports band, kHz, signal, stereo, and provisional <code>/dev/ttymxc4</code> RS-485 RDS (<code>PS</code>/<code>RT</code>/<code>PTY</code>); full Stock <code>jciTds</code>/SDLP framing tracked in <code>#26</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.2 (0x000B) &amp; §6.5 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.2 (0x000B) &amp; §6.5 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
         </div>
@@ -2392,7 +2510,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Decoded from VIP <code>0x0100</code> into <code>state.shm.speed_kph_x10</code> and <code>EvtVehicle</code>; treat <code>0</code> as stationary only alongside ACC and battery checks.</p>
                 </details>
-                <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" title="Open PROTOCOL_V1 §4 (26..28) &amp; §6.2 (0x000A) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §4 (26..28) &amp; §6.2 (0x000A) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="bench" data-search="car data &amp; settings headlights &amp; dash dimmer verified on bench verified on bench know when the car's headlights switch to night mode and read the dashboard dimmer dial so your os switches cleanly between day and night themes automatically. decoded from vip `0x00e0` into `evtvehicle.night_mode` / `dimmer_level` and `state.shm` `night_mode` when night policy is `auto`. car → os">
@@ -2407,7 +2525,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Decoded from VIP <code>0x00e0</code> into <code>EvtVehicle.night_mode</code> / <code>dimmer_level</code> and <code>state.shm</code> <code>NIGHT_MODE</code> when night policy is <code>Auto</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.2 (0x000A) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.2 (0x000A) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="car data &amp; settings steering wheel angle simulator only simulator only read how far the steering wheel is turned for curved backup camera guidelines. works in the laptop simulator today; the live car signal is still being decoded. `state.shm.steering_deg_x10` (`0.1°`) + `evtvehicle` works in `mzd-vm`; real-car vip msgid decoding tracked in `#8`. car → os">
@@ -2422,7 +2540,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>state.shm.steering_deg_x10</code> (<code>0.1°</code>) + <code>EvtVehicle</code> works in <code>mzd-vm</code>; real-car VIP MsgID decoding tracked in <code>#8</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" title="Open PROTOCOL_V1 §4 (28..30) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §4 (28..30) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="car data &amp; settings gear &amp; parking brake simulator only simulator only read automatic gear position (p/r/n/d) and parking brake state in the simulator. not yet confirmed reliably across all gen-1 trims (especially manual cars), so never rely on it for safety locks. `state.shm.gear` and `parking_brake` (bit 13) are simulator-only; always use `reverse_active` for reverse and keep `ign_run` separate from `acc_on`. car → os">
@@ -2437,7 +2555,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>state.shm.gear</code> and <code>PARKING_BRAKE</code> (bit 13) are simulator-only; always use <code>REVERSE_ACTIVE</code> for Reverse and keep <code>ign_run</code> separate from <code>acc_on</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" title="Open PROTOCOL_V1 §4 (35, bit 13) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §4 (35, bit 13) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="car data &amp; settings clock &amp; gps time simulator only simulator only receive separate, normalized time readings from gps, the hardware clock, and the car—plus permission for your os to set linux system time directly. works in the simulator while live rtc retention and gps wiring await bench verification. normalized `evttimeobservation` (`0x0014`: `gnss`, `rtc`, `vehiclebus`, `sim`, signed `utc_ms` with zero year bounds, freshness &amp; uncertainty) + `config_rtc_drv_snvs=y` and `[permissions] system_time` -&gt; plain linux `cap_sys_time` (`clock_settime()`). car → os">
@@ -2452,7 +2570,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Normalized <code>EvtTimeObservation</code> (<code>0x0014</code>: <code>Gnss</code>, <code>Rtc</code>, <code>VehicleBus</code>, <code>Sim</code>, signed <code>utc_ms</code> with zero year bounds, freshness &amp; uncertainty) + <code>CONFIG_RTC_DRV_SNVS=y</code> and <code>[permissions] system_time</code> -&gt; plain Linux <code>CAP_SYS_TIME</code> (<code>clock_settime()</code>).</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.2 &amp; §6.8 (0x0014) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.2 &amp; §6.8 (0x0014) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="car data &amp; settings car customization settings simulator only simulator only toggle factory mazda convenience features like walk-away door locks, 3-blink turn signals, auto headlights, and rain-sensing wipers once verified on your car's trim. typed schema `vehiclesettingkey` (`key_id 1..=10`); `mzdd` fails closed (`unsupported`, `verified_bcm_mask = 0`) until trim-verified on live hardware. car ↔ os">
@@ -2467,7 +2585,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Typed schema <code>VehicleSettingKey</code> (<code>key_id 1..=10</code>); <code>mzdd</code> fails closed (<code>Unsupported</code>, <code>verified_bcm_mask = 0</code>) until trim-verified on live hardware.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.7 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.7 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="car data &amp; settings windshield hud (add) simulator only simulator only send turn-by-turn navigation arrows, distance, speed limits, and brightness adjustments to mazda's pop-up windshield display on equipped trims. `cmdsethudnav`, `cmdsethudbrightness`, `cmdclearhud` (`0x0130..0x0132`); enforces tbt exclusivity and fails closed (`unsupported`) until verified on an add-equipped trim. os → car">
@@ -2482,7 +2600,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>CmdSetHudNav</code>, <code>CmdSetHudBrightness</code>, <code>CmdClearHud</code> (<code>0x0130..0x0132</code>); enforces TBT exclusivity and fails closed (<code>Unsupported</code>) until verified on an ADD-equipped trim.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.3 (0x0130..0x0132) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.3 (0x0130..0x0132) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
         </div>
@@ -2510,7 +2628,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Polled every <code>5 s</code> on VIP ATOD ch 3 (<code>0x0080</code>/<code>0x0081</code>), plausibility-checked <code>5.0..=20.0 V</code> with <code>BATTERY_FRESH</code> (<code>15 s</code> TTL) in <code>state.shm.battery_mv</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" title="Open PROTOCOL_V1 §4 (24..26) &amp; §6.2 (0x0006) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §4 (24..26) &amp; §6.2 (0x0006) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="power &amp; storage ignition &amp; clean shutdown verified on car verified on car track accessory power, engine-run, and shutdown states without false drops during engine cranking, get warned to save before usb power cuts on key-off, or hold power up to 50 seconds after parking. distinguishes acc-only (`0x00e2=[0x00]`) from acc-off (`0x0041=[0x02]` + 6 s debounce), reports `power_phase` (`0..=5`) &amp; `power_hold_active`, enforces `250 ms` flush inside `410 ms` usb cut and `cmdpowerhold &lt;= 50 s`. car ↔ os">
@@ -2525,7 +2643,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Distinguishes ACC-only (<code>0x00e2=[0x00]</code>) from ACC-OFF (<code>0x0041=[0x02]</code> + 6 s debounce), reports <code>power_phase</code> (<code>0..=5</code>) &amp; <code>POWER_HOLD_ACTIVE</code>, enforces <code>250 ms</code> flush inside <code>410 ms</code> USB cut and <code>CmdPowerHold &lt;= 50 s</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" title="Open PROTOCOL_V1 §3 &amp; §6.2 (0x0006, 0x0008) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §3 &amp; §6.2 (0x0006, 0x0008) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="power &amp; storage watchdog &amp; boot health verified on car verified on car keeps the dashboard's hardware watchdog fed automatically so the car never randomly resets your os, and records when your os finishes booting cleanly. `mzdd` feeds `400 ms` `do_wdi` + vip `0x0030` heartbeat unconditionally, writes `/run/mzd/healthy` on `cmdguestready` (`0x0161`), and tracks optional `cmdguestheartbeat` (`0x0163`). car ↔ os">
@@ -2540,7 +2658,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>mzdd</code> feeds <code>400 ms</code> <code>DO_WDI</code> + VIP <code>0x0030</code> heartbeat unconditionally, writes <code>/run/mzd/healthy</code> on <code>CmdGuestReady</code> (<code>0x0161</code>), and tracks optional <code>CmdGuestHeartbeat</code> (<code>0x0163</code>).</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §3 &amp; §6.3 (0x0161, 0x0163) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §3 &amp; §6.3 (0x0161, 0x0163) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="power &amp; storage startup capability discovery verified on car verified on car on startup, your os learns exactly what the car supports—screen size, region, bose amp, verified controls, and storage limit—and reads live car state with practically zero delay. `evthello` (`0x0001`) + fail-closed `ack` (`0x00ff`) on `/run/mzd/hal.sock`, paired with `&lt; 50 ns` lock-free 64-byte `mzds` seqlock `/run/mzd/state.shm`. car ↔ os">
@@ -2555,7 +2673,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>EvtHello</code> (<code>0x0001</code>) + fail-closed <code>Ack</code> (<code>0x00FF</code>) on <code>/run/mzd/hal.sock</code>, paired with <code>&lt; 50 ns</code> lock-free 64-byte <code>MZDS</code> seqlock <code>/run/mzd/state.shm</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §4 &amp; §6.1 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §4 &amp; §6.1 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="power &amp; storage crash-safe user settings verified on car verified on car save small preferences like themes and radio presets into a dedicated folder that survives sudden key-offs cleanly. keep bulky logs, maps, and caches on a removable sd card or usb drive to protect internal flash. `mzd-persist` syncs `$mzd_guest_dir` atomically to live-usb or double-buffered crc32 `mmcblk0boot1` (`cmdsyncgueststorage` `0x0164`); see `docs/hardware_guidance.md`. car ↔ os">
@@ -2570,7 +2688,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>mzd-persist</code> syncs <code>$MZD_GUEST_DIR</code> atomically to Live-USB or double-buffered CRC32 <code>mmcblk0boot1</code> (<code>CmdSyncGuestStorage</code> <code>0x0164</code>); see <code>docs/HARDWARE_GUIDANCE.md</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" title="Open PROTOCOL_V1 §9 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §9 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="bench" data-search="power &amp; storage safe stock revert &amp; updates verified on bench verified on bench reboot back to stock mazda connect, run a usb update, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up. `evtlifecycle` (`0x0010`) + `cmdrebootstock`/`cmduninstall`/`cmdusbupdate` (`0x0165..0x0167`) enforce stationary, `acc_on`, `&gt;= 11.8 v`, non-reverse, and verified-backup interlocks. car ↔ os">
@@ -2585,7 +2703,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>EvtLifecycle</code> (<code>0x0010</code>) + <code>CmdRebootStock</code>/<code>CmdUninstall</code>/<code>CmdUsbUpdate</code> (<code>0x0165..0x0167</code>) enforce stationary, <code>ACC_ON</code>, <code>&gt;= 11.8 V</code>, non-Reverse, and verified-backup interlocks.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.2 (0x0010) &amp; §6.3 (0x0165..67) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §6.2 (0x0010) &amp; §6.3 (0x0165..67) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="bench" data-search="power &amp; storage drive flight recorder verified on bench verified on bench capture compact drive diagnostics and hardware logs onto a plain fat32 usb stick so you can debug issues after a drive without cables or laptops in the car. streams bounded `64 kib` layer-1 ring via chunked `evtflightrecorder` (`cmddumpflightrecorder` `0x0168` / `mzdctl diag`) and sweeps `$mzd_guest_log_dir` when `mzd_drive_diag` is present. car ↔ os">
@@ -2600,7 +2718,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Streams bounded <code>64 KiB</code> Layer-1 ring via chunked <code>EvtFlightRecorder</code> (<code>CmdDumpFlightRecorder</code> <code>0x0168</code> / <code>mzdctl diag</code>) and sweeps <code>$MZD_GUEST_LOG_DIR</code> when <code>MZD_DRIVE_DIAG</code> is present.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.2 (0x0013) &amp; §6.3 (0x0168) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §6.2 (0x0013) &amp; §6.3 (0x0168) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="power &amp; storage door-unlock pre-wake simulator only simulator only wake the os silently in the background when you unlock the doors so it's ready the instant you start the car. works in the simulator; awaiting an in-car test to confirm if gen-1 hardware wakes on unlock. `evtdoorunlockwake` (`0x0007`) + `prewake_active`/`stealth_dark` state machine in `mzdd-core`; live in-car feasibility triage tracked in `#10`. car → os">
@@ -2630,7 +2748,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>CmdSimInject</code> (<code>0x0F00</code>) works only in <code>mzd-vm</code>/<code>mzdd-sim</code>; real hardware <code>mzdd</code> always fails closed with <code>AckStatus::Unsupported</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.3 (0x0F00) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §6.3 (0x0F00) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
         </div>
@@ -2658,7 +2776,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Write <code>[u32 len][H.264 Annex-B]</code> to <code>/run/mzd/vpu-stream.sock</code> and bind zero-copy CODA960 <code>NV12</code>/<code>YU12</code> DMABUF frames from <code>/run/mzd/video.sock</code> via <code>mzd-dmabuf-egl</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#dmabuf" data-api-anchor="#dmabuf" title="Open PROTOCOL_V1 §7.1 &amp; §7.3 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#dmabuf" data-api-anchor="#dmabuf" data-from-cap="wireless-and-carplay" title="Open PROTOCOL_V1 §7.1 &amp; §7.3 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="car" data-search="wireless &amp; carplay wireless carplay receiver verified on car verified on car add open-source wireless carplay as an optional plug-in layer alongside your os—with touch, commander knob, night mode, phone calls, and audio routing. optional pinned `aeharding/cprxd` sidecar quarantined in `/run/cprxd/{control,hid}.sock` (zero json in `/run/mzd/*`); streams h.264 to `/run/mzd/vpu-stream.sock`. car ↔ os">
@@ -2673,7 +2791,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Optional pinned <code>aeharding/cprxd</code> sidecar quarantined in <code>/run/cprxd/{control,hid}.sock</code> (zero JSON in <code>/run/mzd/*</code>); streams H.264 to <code>/run/mzd/vpu-stream.sock</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" title="Open PROTOCOL_V1 §8 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" data-from-cap="wireless-and-carplay" title="Open PROTOCOL_V1 §8 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="bench" data-search="wireless &amp; carplay wi-fi &amp; bluetooth harmony verified on bench verified on bench coordinates the shared wi-fi and bluetooth antenna chip automatically so pairing a new phone never fights with active wi-fi streaming. `mzdd` is sole writer of `wl12xx/bt_coex_state` via `cmdsetradiocoex` (`0x0157`); `cmdbtstartpairing` forces `bt_coex_state = 1` and sets `bt_pairing_active`. car ↔ os">
@@ -2688,7 +2806,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>mzdd</code> is sole writer of <code>wl12xx/bt_coex_state</code> via <code>CmdSetRadioCoex</code> (<code>0x0157</code>); <code>CmdBtStartPairing</code> forces <code>bt_coex_state = 1</code> and sets <code>BT_PAIRING_ACTIVE</code>.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.3 (0x0157) &amp; §8 in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="wireless-and-carplay" title="Open PROTOCOL_V1 §6.3 (0x0157) &amp; §8 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="wireless &amp; carplay bluetooth phone pairing simulator only simulator only open pairing windows, confirm 6-digit passkeys, and switch or forget paired phones. works in the simulator today; live car bluetooth adapter wiring is still in progress. protocol opcodes `0x000c..0x000e` and `0x0150..0x0156` work in `mzdd-core`/`mzd-vm`; live bluez d-bus adapter hookup in `mzdd` pending. car ↔ os">
@@ -2703,7 +2821,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Protocol opcodes <code>0x000C..0x000E</code> and <code>0x0150..0x0156</code> work in <code>mzdd-core</code>/<code>mzd-vm</code>; live BlueZ D-Bus adapter hookup in <code>mzdd</code> pending.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" title="Open PROTOCOL_V1 §6.2 (0x000C..0E) &amp; §6.3 (0x0150..56) in API Reference">API spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="wireless-and-carplay" title="Open PROTOCOL_V1 §6.2 (0x000C..0E) &amp; §6.3 (0x0150..56) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
         </div>
@@ -2783,7 +2901,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body">Single-pass DRM/GBM/GLES2 locks 60.0 fps at ~5 ms GPU (~11 ms headroom inside <code>16.67 ms</code>); avoid multi-pass full-screen blended blur (<code>fullscreen_passes &lt;= 1</code>, <code>fullscreen_blended_passes == 0</code>). Opt-in direct-scanout Wayland / <code>IPU1 DP-FG</code> hardware overlay is feasible Phase 4 work.</p>
                 </details>
-                <a class="cap-spec-link" href="#ux-invariants" data-api-anchor="#ux-invariants" title="HARDWARE_GUIDANCE §3">Read guide &rarr;</a>
+                <a class="cap-spec-link" href="#ux-invariants" data-api-anchor="#ux-invariants" data-from-cap="still-decoding-and-limits" title="HARDWARE_GUIDANCE §3">Read guide &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="not-possible" data-search="still decoding &amp; limits protected factory flash not possible on gen-1 gen-1 limit the factory bootloader, hardware security fuses, and stock mazda data partitions are permanently locked read-only so a software bug can never brick your dashboard. `&amp;ecspi1` (spi-nor `mtd0..mtd8`), `&amp;ocotp` (efuses), `mmcblk0boot0`/`rpmb`, and stock `mmcblk0p2` are permanently disabled in dts, kconfig (`config_mtd`/`config_nvmem` off), and ci safety gates. os → car">
@@ -2798,7 +2916,7 @@ cargo run --release --bin mzd-pack -- pack \
                   <summary>Technical details</summary>
                   <p class="cap-tech-body"><code>&amp;ecspi1</code> (SPI-NOR <code>mtd0..mtd8</code>), <code>&amp;ocotp</code> (eFuses), <code>mmcblk0boot0</code>/<code>rpmb</code>, and Stock <code>mmcblk0p2</code> are permanently disabled in DTS, Kconfig (<code>CONFIG_MTD</code>/<code>CONFIG_NVMEM</code> off), and CI safety gates.</p>
                 </details>
-                <a class="cap-spec-link" href="#zero-brick" data-api-anchor="#zero-brick" title="AGENTS.md §1">Read guide &rarr;</a>
+                <a class="cap-spec-link" href="#zero-brick" data-api-anchor="#zero-brick" data-from-cap="still-decoding-and-limits" title="AGENTS.md §1">Read guide &rarr;</a>
               </div>
             </article>
           </div>
@@ -2818,9 +2936,9 @@ cargo run --release --bin mzd-pack -- pack \
   <div class="api-shell">
     <aside class="api-sidebar">
       <nav class="nav-group">
-        <div class="nav-label">Platform</div>
-        <a class="nav-link active" href="#api">Architecture &amp; 4 Pillars</a>
-        <a class="nav-link" href="#endpoints">Endpoint Map (0750 L1)</a>
+        <div class="nav-label">Start Here</div>
+        <a class="nav-link active" href="#api">How the API Works</a>
+        <a class="nav-link" href="#endpoints">Endpoint Map</a>
       </nav>
 
       <nav class="nav-group">
@@ -2847,14 +2965,56 @@ cargo run --release --bin mzd-pack -- pack \
     </aside>
 
     <main class="api-main">
-      <!-- 1. ARCHITECTURE & 4 PILLARS -->
+      <div class="api-back-bar" id="apiBackBar">
+        <a class="api-back-link" id="apiBackLink" href="#capabilities">&larr; Back to Capability Catalog</a>
+        <span>Wire &amp; SDK Reference (v1)</span>
+      </div>
+
+      <!-- 1. HOW THE API WORKS (30-SECOND MENTAL MODEL) -->
       <section id="api">
-        <h1><code>mzd-kit</code> Runtime &amp; Binary C-ABI Reference (v1)</h1>
+        <h1>How the <code>mzd-kit</code> API Works</h1>
         <p>
-          Low-level, deterministic automotive runtime for Mazda Connect Gen-1 (<code>i.MX6Q</code> / Vivante GC2000 / <code>800×480 @ 60 Hz</code>).
-          Every <code>/run/mzd/*</code> endpoint is pure little-endian binary C-ABI + 4-byte-aligned Netlink-style TLV shared 1:1 between
-          <code>sdk/include/mzd.h</code> (C11/C++17) and <code>mzd-protocol</code> (Rust). Looking for a plain-English summary first? See the <a href="#capabilities" data-goto-view="capabilities" style="color:var(--accent-ice);">Capability Catalog</a>.
+          Think of <code>mzd-kit</code> as a thin, crash-safe bridge between your custom OS and Mazda&rsquo;s hardware. Instead of wrestling with car buses, kernel drivers, or noisy audio amps, your OS connects to <strong>four simple local channels</strong> under <code>/run/mzd/</code>&mdash;and everything works identically in the <code>mzd-vm</code> laptop simulator and on the real car.
         </p>
+
+        <div class="api-reassure">
+          <strong>You rarely need to touch raw hex.</strong> Using Rust (<code>mzd-protocol</code> + <code>mzd-display</code>) or C/C++ (<code>sdk/include/mzd.h</code>), you call normal typed functions and enums&mdash;you never have to hand-pack the byte offsets or hex opcodes below unless you&rsquo;re debugging on the wire or building a brand-new language binding.
+        </div>
+
+        <div class="mental-grid" aria-label="4-channel mental model">
+          <a class="mental-card" href="#state-shm">
+            <div class="mental-head">
+              <span class="mental-title">1. Read live car state</span>
+              <span class="mental-tag">state.shm</span>
+            </div>
+            <p class="mental-desc">Check Reverse gear, speed, 12 V battery, brightness, volume, and ignition every frame with zero syscalls.</p>
+            <div class="mental-call">let snap = shm.read();</div>
+          </a>
+          <a class="mental-card" href="#input-sock">
+            <div class="mental-head">
+              <span class="mental-title">2. Listen to knobs &amp; touch</span>
+              <span class="mental-tag">input.sock</span>
+            </div>
+            <p class="mental-desc">Receive 100 Hz screen touches, Commander dial clicks, and console/steering buttons as they happen.</p>
+            <div class="mental-call">while let Some(ev) = input.try_recv()? { ... }</div>
+          </a>
+          <a class="mental-card" href="#hal-sock">
+            <div class="mental-head">
+              <span class="mental-title">3. Send commands &amp; hear events</span>
+              <span class="mental-tag">hal.sock</span>
+            </div>
+            <p class="mental-desc">Control brightness, volume, Bose EQ, FM/AM radio, and clean shutdown; hear station names, volume changes, and time.</p>
+            <div class="mental-call">hal.send_cmd(1, true, HalCommand::SetBrightness { percent: 70 })?;</div>
+          </a>
+          <a class="mental-card" href="#dmabuf">
+            <div class="mental-head">
+              <span class="mental-title">4. Draw to screen &amp; live video</span>
+              <span class="mental-tag">mzd-display</span>
+            </div>
+            <p class="mental-desc">Draw directly at 60 fps in any language, and optionally import zero-copy backup camera or CarPlay video as GPU textures.</p>
+            <div class="mental-call">let mut display = Display::open()?;</div>
+          </a>
+        </div>
 
         <div class="metrics">
           <div class="metric">
@@ -2935,9 +3095,13 @@ cargo run --release --bin mzd-pack -- pack \
       <!-- 2. ENDPOINT MAP -->
       <section id="endpoints">
         <h2><code>/run/mzd/*</code> Endpoint Map (<code>0750</code> L1-Binds-All)</h2>
-        <p>
-          Layer 1 owns <code>/run/mzd/</code> (<code>0750</code>, read-only to Guests; overridden via <code>MZD_RUN_DIR</code> in simulator sessions) and <strong>binds every endpoint</strong>. Guests only <code>connect()</code>. On macOS dev/sim hosts lacking <code>AF_UNIX SOCK_SEQPACKET</code>, <code>mzd-protocol</code> transparently carries identical binary frames over <code>AF_UNIX SOCK_STREAM</code>.
-        </p>
+        <div class="api-summary">
+          <p>Every file inside <code>/run/mzd/</code> is created and owned by <code>mzd-kit</code> (Layer 1). Your OS only connects as a client&mdash;so restarting or swapping your OS never drops the backup camera, hardware watchdog, or video decoder.</p>
+          <div class="api-summary-calls">
+            <span><b>Rust</b> <code>StateShmReader::open_default()?</code> · <code>InputClient::connect_default()?</code> · <code>HalClient::connect_default()?</code></span>
+          </div>
+        </div>
+        <p class="api-wire-cue">Endpoint wire directory &amp; transport table</p>
 
         <div class="table-wrap">
           <table>
@@ -3026,8 +3190,15 @@ cargo run --release --bin mzd-pack -- pack \
 
       <!-- 3. STATE.SHM -->
       <section id="state-shm">
-        <h3><code>/run/mzd/state.shm</code> — 64-Byte <code>MZDS</code> Atomic Seqlock (<code>&lt; 50 ns</code>)</h3>
-        <p>Single cache line (<code>align(64)</code>), zero implicit padding on ARMv7 AAPCS and 64-bit targets. Readers spin on <code>seq</code> (odd = writer active, even = stable) with relaxed atomic word loads and acquire fences.</p>
+        <h3><code>/run/mzd/state.shm</code> — Live Car Snapshot (<code>&lt; 50 ns</code>)</h3>
+        <div class="api-summary">
+          <p>Read a tiny, always-fresh snapshot of the car&rsquo;s live status (Reverse gear, speed, 12 V battery, brightness, volume, and ignition) on every frame&mdash;no sockets, no syscalls, and no JSON parsing.</p>
+          <div class="api-summary-calls">
+            <span><b>Rust</b> <code>let snap = shm.read(); if snap.is_reverse() { ... }</code></span>
+            <span><b>C11</b> <code>mzd_state_shm_read(shm, &amp;snap)</code></span>
+          </div>
+        </div>
+        <p class="api-wire-cue">Binary 64-byte seqlock layout (for custom language bindings &amp; wire debugging)</p>
 
         <div class="byte-strip" aria-label="64-byte state.shm layout bytes 0..32">
           <div class="byte-cell hi" style="grid-column: span 2;">magic[4]<span>0..4 MZDS</span></div>
@@ -3104,8 +3275,15 @@ cargo run --release --bin mzd-pack -- pack \
 
       <!-- 4. INPUT.SOCK -->
       <section id="input-sock">
-        <h3><code>/run/mzd/input.sock</code> — 16-Byte Binary Input Stream (<code>&lt; 5 µs</code>)</h3>
-        <p>100 Hz LVDS multi-touch, Commander rotary encoder, and non-volume console/steering buttons. Hardware volume/mute controls (<code>RotaryId::Volume</code>, <code>SwcVolUp</code>, <code>SwcVolDown</code>, <code>SwcMute</code>) are consumed below the API in Layer 1 into <code>state.shm</code> + <code>EvtAudio</code> + <code>EvtVolumeUi</code> and never emitted raw on <code>input.sock</code>.</p>
+        <h3><code>/run/mzd/input.sock</code> — Live Touch, Commander &amp; Button Stream</h3>
+        <div class="api-summary">
+          <p>Every 100 Hz screen touch, Commander dial click, and console or steering button arrives here as a small typed event. Hardware volume twists and Mute presses are already handled cleanly below the API (read them from <code>state.shm</code> and <code>EvtVolumeUi</code> so you never double-step volume).</p>
+          <div class="api-summary-calls">
+            <span><b>Rust</b> <code>while let Some(ev) = input.try_recv()? { ... }</code></span>
+            <span><b>C11</b> <code>mzd_input_try_recv(fd, &amp;ev)</code></span>
+          </div>
+        </div>
+        <p class="api-wire-cue">Binary 16-byte packet layout &amp; key codes</p>
 
         <div class="table-wrap">
           <table>
@@ -3134,11 +3312,15 @@ cargo run --release --bin mzd-pack -- pack \
 
       <!-- 5. HAL.SOCK -->
       <section id="hal-sock">
-        <h3><code>/run/mzd/hal.sock</code> — 16-Byte Header + Fixed LE + 4-Byte-Aligned TLVs</h3>
-        <p>
-          Every frame is <code>[struct mzd_hal_hdr (16 B)][fixed LE payload (4 B multiple)][0..N TLVs]</code>, max payload <code>16,384 B</code>.
-          TLV layout (<code>NLA_ALIGNTO = 4</code>): <code>[tag: u16 LE][len: u16 LE][val: len B][0..3 zero pad]</code>; unknown TLV tags skip in <code>O(1)</code> for additive v1 evolution.
-        </p>
+        <h3><code>/run/mzd/hal.sock</code> — Car Commands &amp; Rich Events</h3>
+        <div class="api-summary">
+          <p>Send typed commands to the car (brightness, volume, Bose EQ, FM/AM radio, Bluetooth, clean shutdown) and listen for richer car events (radio station names, volume changes, time readings, shutdown warnings). In Rust or C you use named enums&mdash;you never hand-pack the hex opcodes below.</p>
+          <div class="api-summary-calls">
+            <span><b>Rust</b> <code>hal.send_cmd(1, true, HalCommand::SetBrightness { percent: 70 })?;</code></span>
+            <span><b>CLI</b> <code>mzdctl brightness 70</code></span>
+          </div>
+        </div>
+        <p class="api-wire-cue">Binary 16-byte header, TLV framing &amp; opcode registry (<code>&le; 16 KiB</code>)</p>
 
         <div class="table-wrap">
           <table>
@@ -3239,8 +3421,14 @@ cargo run --release --bin mzd-pack -- pack \
 
       <!-- 6. DMABUF -->
       <section id="dmabuf">
-        <h3>Zero-Copy Media Sockets (<code>camera.sock</code>, <code>camera.shm</code> &amp; <code>video.sock</code>)</h3>
-        <p>Layer 1 (<code>mzd-cam</code> / <code>mzd-vpu</code>) binds all media sockets under <code>/run/mzd/</code> (<code>0750</code>); Guests only <code>connect()</code>. <code>camera.sock</code> &amp; <code>video.sock</code> deliver packed LE <code>u32</code> frames with <code>SCM_RIGHTS</code> DMABUF FDs (&le; 16 buffers): <code>RG16</code> (<code>800×480</code>, <code>y_stride=1600</code>) for rear camera, <code>NV12</code>/<code>YU12</code> for CODA960 H.264 decode. <code>mzd-cam</code> also maintains <code>/run/mzd/camera.shm</code> so <code>mzdd</code> can render backup video directly during DRM failover.</p>
+        <h3>Zero-Copy Video Streams (<code>camera.sock</code>, <code>camera.shm</code> &amp; <code>video.sock</code>)</h3>
+        <div class="api-summary">
+          <p>Only needed if your OS wants to render live backup camera video (<code>CAP_REVERSE_RENDER = 1</code>) or Wireless CarPlay video directly inside its own GPU scene. Use the <code>mzd-dmabuf-egl</code> crate to turn incoming hardware frames straight into an OpenGL texture with zero CPU copies.</p>
+          <div class="api-summary-calls">
+            <span><b>Rust</b> <code>if let Some(frame) = stream.poll_and_bind()? { /* draw tex_id */ }</code></span>
+          </div>
+        </div>
+        <p class="api-wire-cue">Low-level <code>SCM_RIGHTS</code> DMABUF wire messages (<code>RG16</code> camera · <code>NV12</code>/<code>YU12</code> VPU)</p>
 
         <div class="table-wrap">
           <table>
@@ -3258,7 +3446,11 @@ cargo run --release --bin mzd-pack -- pack \
 
       <!-- 7. TIMING & CHROME MODEL -->
       <section id="timing">
-        <h3>Hard Timing Ceilings &amp; Converged Chrome Boundary</h3>
+        <h3>Safety Timers &amp; Backup Camera Handover</h3>
+        <div class="api-summary">
+          <p>These hardware timers keep your car safe by default&mdash;showing the backup camera automatically in Reverse, feeding the dashboard watchdog so the car never resets mid-drive, and warning your OS to save cleanly before key-off power drops.</p>
+        </div>
+        <p class="api-wire-cue">Hard timing ceilings &amp; safe-by-default FMVSS 111 boundaries</p>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Invariant</th><th>Budget</th><th>Hardware / Safety Origin</th></tr></thead>
@@ -3574,11 +3766,37 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
   });
 
   // Wire-detail deep links inside Capabilities tab -> jump straight into API Reference section
+  // and remember the originating chapter so "Back to Capability Catalog" returns cleanly!
+  var lastCapReturnHash = '#capabilities';
+  var apiBackLink = document.getElementById('apiBackLink');
+  if (apiBackLink) {
+    apiBackLink.addEventListener('click', function (e) {
+      e.preventDefault();
+      setView('capabilities', false);
+      history.replaceState(null, '', lastCapReturnHash);
+      if (lastCapReturnHash && lastCapReturnHash !== '#capabilities') {
+        try {
+          var retEl = document.querySelector(lastCapReturnHash);
+          if (retEl) {
+            setTimeout(function () { retEl.scrollIntoView({ behavior: 'smooth' }); }, 10);
+            return;
+          }
+        } catch (_) {}
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  }
+
   document.querySelectorAll('[data-api-anchor]').forEach(function (a) {
     a.addEventListener('click', function (e) {
       var anchor = a.getAttribute('data-api-anchor');
       if (!anchor) return;
       e.preventDefault();
+      var fromCap = a.getAttribute('data-from-cap');
+      if (fromCap) {
+        lastCapReturnHash = '#cap-' + fromCap;
+        if (apiBackLink) apiBackLink.setAttribute('href', lastCapReturnHash);
+      }
       setView('api', false);
       if (window.location.hash !== anchor) {
         history.pushState(null, '', anchor);

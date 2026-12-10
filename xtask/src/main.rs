@@ -852,13 +852,14 @@ fn status_dot_class(status: VerificationStatus) -> &'static str {
     }
 }
 
-fn format_card_action_html(w: WireRef) -> String {
+fn format_card_action_html(w: WireRef, chapter_slug: &str) -> String {
     match w {
         WireRef::Protocol {
             label, site_anchor, ..
         } => format!(
-            "<a class=\"cap-spec-link\" href=\"#{anchor}\" data-api-anchor=\"#{anchor}\" title=\"{title}\">API spec &rarr;</a>",
+            "<a class=\"cap-spec-link\" href=\"#{anchor}\" data-api-anchor=\"#{anchor}\" data-from-cap=\"{slug}\" title=\"{title}\">Wire spec &rarr;</a>",
             anchor = html_escape(site_anchor),
+            slug = html_escape(chapter_slug),
             title = html_escape(&format!("Open {label} in API Reference")),
         ),
         WireRef::Doc {
@@ -868,8 +869,9 @@ fn format_card_action_html(w: WireRef) -> String {
         } => {
             if let Some(anchor) = site_anchor {
                 format!(
-                    "<a class=\"cap-spec-link\" href=\"#{anchor}\" data-api-anchor=\"#{anchor}\" title=\"{title}\">Read guide &rarr;</a>",
+                    "<a class=\"cap-spec-link\" href=\"#{anchor}\" data-api-anchor=\"#{anchor}\" data-from-cap=\"{slug}\" title=\"{title}\">Read guide &rarr;</a>",
                     anchor = html_escape(anchor),
+                    slug = html_escape(chapter_slug),
                     title = html_escape(label),
                 )
             } else {
@@ -931,7 +933,7 @@ fn render_cap_card_html(e: &CapabilityEntry) -> String {
         title = html_escape(e.title),
         desc = html_escape(e.notes),
         tech = render_inline_html(e.tech_note),
-        action = format_card_action_html(e.wire_ref),
+        action = format_card_action_html(e.wire_ref, e.domain.slug()),
     )
 }
 
