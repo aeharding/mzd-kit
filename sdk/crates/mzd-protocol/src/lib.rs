@@ -9,6 +9,7 @@
 //! - [`dmabuf`]: `/run/mzd/camera.sock` & `/run/mzd/video.sock` — zero-copy `SCM_RIGHTS` DMABUF C-ABI.
 //! - [`tlv`]: Netlink-style 4-byte-aligned binary TLV helpers (`#![forbid(unsafe_code)]`).
 
+pub mod catalog;
 pub mod display_shm;
 pub mod dmabuf;
 pub mod hal;
@@ -159,6 +160,15 @@ pub fn default_vpu_stream_sock_path() -> PathBuf {
     runtime_dir().join(VPU_STREAM_SOCK_FILE)
 }
 
+pub use catalog::{
+    audio_eq_param_meta, capability_entry, car_key_capability, hal_command_opcode,
+    hal_event_opcode, hal_opcode_meta, input_kind_capability, rotary_id_capability,
+    state_shm_field_meta, state_shm_flag_meta, vehicle_setting_key_meta, AudioEqParamMeta,
+    CapabilityDirection, CapabilityDomain, CapabilityEntry, CapabilityId, HalOpcodeMeta,
+    StateShmField, StateShmFieldMeta, StateShmFlag, StateShmFlagMeta, VehicleSettingKeyMeta,
+    VerificationEvidence, VerificationStatus, WireRef, ALL_AUDIO_EQ_PARAMS, ALL_CAPABILITIES,
+    ALL_HAL_OPCODES, ALL_STATE_SHM_FIELDS, ALL_STATE_SHM_FLAGS, ALL_VEHICLE_SETTING_KEYS,
+};
 pub use display_shm::{
     DisplayShmGuest, DisplayShmHeader, DisplayShmHost, DISPLAY_PIXFMT_RGBA8888,
     DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,

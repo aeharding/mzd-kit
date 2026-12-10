@@ -19,6 +19,7 @@ members = [
     "mzdd/crates/mzd-hal-mazda-gen1",
     "mzdd/crates/mzdd",
     "mzdd/crates/mzdd-sim",
+    "xtask",
 ]
 resolver = "2"
 

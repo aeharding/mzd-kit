@@ -79,6 +79,7 @@ Per **"Safe by default, overridable on purpose"**, a blank Guest gets automatic 
 
 ## Related Guides
 
+- [`docs/CAPABILITIES.md`](CAPABILITIES.md) — Plain-English capability catalog with honest verification status and known Gen-1 gaps
 - [`docs/NORTH_STAR.md`](NORTH_STAR.md) — Mission, three-repo architecture, and the 7 Design Principles
 - [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) — Quickstart, simulator loop, and packaging guide
 - [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md) — 7″ TN-LVDS legibility, Commander ergonomics, and audio UX laws

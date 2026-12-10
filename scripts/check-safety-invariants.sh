@@ -88,12 +88,12 @@ PROFILE_LABEL="sd-only"
 echo "=== mzd-kit Unified 20-Check Safety Gate (root: ${ROOT_DIR}, profile: ${PROFILE_LABEL}) ==="
 
 CODE_DIRS=()
-for d in boot bsp mzdd sdk scripts; do
+for d in boot bsp mzdd sdk scripts xtask; do
   [[ -d "${ROOT_DIR}/${d}" ]] && CODE_DIRS+=("${ROOT_DIR}/${d}")
 done
 
 SRC_SCAN_DIRS=()
-for d in boot bsp mzdd sdk; do
+for d in boot bsp mzdd sdk xtask; do
   [[ -d "${ROOT_DIR}/${d}" ]] && SRC_SCAN_DIRS+=("${ROOT_DIR}/${d}")
 done
 
@@ -333,9 +333,9 @@ fi
 pass "All ${SH_COUNT} shell script(s) pass syntax check"
 
 # ---------------------------------------------------------------------------
-# 7. Rust Workspace Format, Clippy & Unit Tests
+# 7. Rust Workspace Format, Clippy, Unit Tests & Generated Docs Drift Check
 # ---------------------------------------------------------------------------
-echo "[7/20] Rust workspace fmt, clippy & unit tests"
+echo "[7/20] Rust workspace fmt, clippy, unit tests & docs drift check"
 if [[ "${SKIP_CARGO}" -eq 1 ]]; then
   pass "Cargo checks skipped (--skip-cargo)"
 else
@@ -364,6 +364,11 @@ else
       pass "cargo test --workspace"
     else
       fail "cargo test --workspace failed"
+    fi
+    if (cd "${ROOT_DIR}" && cargo xtask docs --check >/dev/null 2>&1); then
+      pass "cargo xtask docs --check"
+    else
+      fail "cargo xtask docs --check failed (run cargo xtask docs)"
     fi
   fi
 fi

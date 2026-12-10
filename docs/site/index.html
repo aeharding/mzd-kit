@@ -1114,10 +1114,207 @@
     .callout.green { border-left-color: var(--green); background: var(--green-soft); color: #dcfce7; }
     .callout.purple { border-left-color: var(--purple); background: var(--purple-soft); color: #ede9fe; }
 
+    /* Capabilities Catalog View */
+    .cap-wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 44px 28px 80px;
+    }
+    .cap-hero { margin-bottom: 24px; }
+    .cap-hero h1 {
+      margin: 0 0 10px;
+      font-size: clamp(26px, 3.4vw, 36px);
+      line-height: 1.18;
+      letter-spacing: -0.025em;
+    }
+    .cap-hero p {
+      margin: 0 0 14px;
+      color: var(--muted);
+      max-width: 74ch;
+      font-size: 15px;
+    }
+    .cap-hero-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-top: 12px;
+    }
+    .cap-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin: 0 0 26px;
+    }
+    .cap-filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .cap-filter-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--muted);
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 5px 11px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.14s, color 0.14s, border-color 0.14s;
+    }
+    .cap-filter-btn:hover { color: var(--text); border-color: var(--border-strong); }
+    .cap-filter-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent-ice);
+      border-color: rgba(56, 189, 248, 0.35);
+      font-weight: 600;
+    }
+    .cap-filter-btn.active[data-cap-filter="car"] {
+      background: var(--green-soft);
+      color: #86efac;
+      border-color: rgba(34, 197, 94, 0.35);
+    }
+    .cap-filter-btn.active[data-cap-filter="bench"] {
+      background: var(--accent-soft);
+      color: var(--accent-ice);
+      border-color: rgba(56, 189, 248, 0.35);
+    }
+    .cap-filter-btn.active[data-cap-filter="sim"] {
+      background: rgba(148, 163, 184, 0.16);
+      color: #cbd5e1;
+      border-color: rgba(148, 163, 184, 0.35);
+    }
+    .cap-filter-btn.active[data-cap-filter="stock-gap"] {
+      background: var(--amber-soft);
+      color: #fde68a;
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+    .cap-filter-btn.active[data-cap-filter="not-possible"] {
+      background: rgba(148, 163, 184, 0.12);
+      color: var(--text);
+      border-color: rgba(244, 63, 94, 0.38);
+    }
+    .cap-count {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      color: inherit;
+    }
+    .cap-search-wrap { flex: 1 1 240px; max-width: 340px; }
+    .cap-search {
+      width: 100%;
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-code);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.14s, box-shadow 0.14s;
+    }
+    .cap-search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+    .cap-search::placeholder { color: var(--dim); }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    .cap-empty {
+      text-align: center;
+      padding: 28px 16px;
+      color: var(--muted);
+      background: var(--bg-elev);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+    }
+    .cap-domain { margin-bottom: 30px; }
+    .cap-domain-head { margin-bottom: 10px; }
+    .cap-domain-head h2 {
+      margin: 0 0 4px;
+      font-size: 19px;
+      letter-spacing: -0.015em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .cap-domain-head p { margin: 0; font-size: 13.5px; color: var(--muted); }
+    .cap-domain-count {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 1px 8px;
+    }
+    .cap-table th { white-space: nowrap; }
+    .cap-table td { vertical-align: top; }
+    .cap-name { font-weight: 600; color: var(--text); min-width: 210px; }
+    .cap-dir {
+      display: inline-block;
+      white-space: nowrap;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 7px;
+    }
+    .cap-status {
+      display: inline-block;
+      white-space: nowrap;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 9px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+    }
+    .cap-car { color: #86efac; background: var(--green-soft); border-color: rgba(34, 197, 94, 0.28); }
+    .cap-bench { color: var(--accent-ice); background: var(--accent-soft); border-color: rgba(56, 189, 248, 0.28); }
+    .cap-sim { color: #cbd5e1; background: rgba(148, 163, 184, 0.12); border-color: rgba(148, 163, 184, 0.24); }
+    .cap-gap { color: #fde68a; background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.28); }
+    .cap-no { color: var(--muted); background: rgba(148, 163, 184, 0.08); border-color: rgba(244, 63, 94, 0.28); }
+    .cap-wire { white-space: nowrap; }
+    .cap-wire-link {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--accent-ice);
+      text-decoration: none;
+    }
+    .cap-wire-link:hover { text-decoration: underline; }
+    .cap-gaps { margin-top: 38px; padding-top: 26px; border-top: 1px solid var(--border); }
+    .cap-gaps h2 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.02em; }
+    .cap-gaps > p { margin: 0 0 16px; color: var(--muted); font-size: 14px; max-width: 72ch; }
+    .cap-gap-list { margin: 10px 0 0; padding-left: 18px; font-size: 13.5px; color: var(--muted); }
+    .cap-gap-list li { margin-bottom: 8px; }
+    .cap-gap-list strong { color: var(--text); }
+    .mode-label-short { display: none; }
+
     @media (max-width: 920px) {
       .topbar-inner { padding: 0 16px; }
       .topbar-meta { display: none; }
-      .overview-wrap { padding: 40px 18px 64px; }
+      .overview-wrap, .cap-wrap { padding: 40px 18px 64px; }
       .benefit-grid, .steps-grid, .screen-check-grid, .os-grid, .grid-2, .grid-3 { grid-template-columns: 1fr; }
       .os-lb-bezel { padding: 8px 9px 10px; border-radius: 12px; }
       .repo-row { grid-template-columns: 1fr; gap: 4px; }
@@ -1125,6 +1322,13 @@
       .api-sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
       .api-main { padding: 24px 18px 60px; }
       .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 640px) {
+      .topbar-inner { padding: 0 12px; gap: 8px; }
+      .mode-btn { padding: 5px 10px; font-size: 12.5px; }
+      .mode-label-full { display: none; }
+      .mode-label-short { display: inline; }
+      .cap-search-wrap { max-width: none; }
     }
   </style>
 </head>
@@ -1139,7 +1343,8 @@
 
     <nav class="mode-switch" role="tablist" aria-label="Documentation view">
       <button id="mode-btn-overview" class="mode-btn active" role="tab" aria-selected="true" data-view="overview">Overview</button>
-      <button id="mode-btn-api" class="mode-btn" role="tab" aria-selected="false" data-view="api">API Reference</button>
+      <button id="mode-btn-capabilities" class="mode-btn" role="tab" aria-selected="false" data-view="capabilities">Capabilities</button>
+      <button id="mode-btn-api" class="mode-btn" role="tab" aria-selected="false" data-view="api"><span class="mode-label-full">API Reference</span><span class="mode-label-short">API</span></button>
     </nav>
 
     <div class="topbar-meta">
@@ -1161,6 +1366,7 @@
       </p>
       <div class="cta-row">
         <a class="btn btn-primary" href="#how-it-works">Start in 5 Minutes</a>
+        <button class="btn btn-secondary" type="button" data-goto-view="capabilities">What the Car Exposes &rarr;</button>
         <button class="btn btn-secondary" type="button" data-goto-view="api">API Reference &rarr;</button>
         <a class="cta-link" href="https://github.com/aeharding/greenlight" target="_blank" rel="noopener">See Greenlight OS &rarr;</a>
       </div>
@@ -1584,14 +1790,508 @@ cargo run --release --bin mzd-pack -- pack \
           <h3>Ready to build?</h3>
           <p>Explore the binary <code>/run/mzd/*</code> C-ABI, <code>mzd.h</code>, <code>mzdctl</code>, and Mazda UX Invariants.</p>
         </div>
-        <button class="btn btn-primary" type="button" data-goto-view="api">Explore the API Reference &rarr;</button>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button class="btn btn-secondary" type="button" data-goto-view="capabilities">Capability Catalog &rarr;</button>
+          <button class="btn btn-primary" type="button" data-goto-view="api">Explore the API Reference &rarr;</button>
+        </div>
       </div>
     </section>
   </div>
 </div>
 
 <!-- ======================================================================
-     VIEW 2: TECHNICAL API REFERENCE (ENGINEERS & CODING AGENTS)
+     VIEW 2: HUMAN CAPABILITY CATALOG (GENERATED FROM mzd-protocol::catalog)
+     ====================================================================== -->
+<div id="view-capabilities" class="view">
+  <div class="cap-wrap">
+    <section class="cap-hero" id="capabilities">
+      <h1>What Your OS &amp; Your Mazda Can Actually Exchange</h1>
+      <p>
+        Plain-English capability catalog generated directly from <code>mzd-protocol::catalog</code> and drift-checked in CI via <code>cargo xtask docs --check</code>. Every <strong>Verified on car</strong> and <strong>Verified on bench</strong> claim is backed by an in-repo trace replay or hardware test receipt, and every row links straight down to the exact wire contract in the API Reference.
+      </p>
+      <div class="cap-hero-links">
+        <button class="btn btn-secondary" type="button" data-goto-view="api">Jump to Wire Contract (API Reference) &rarr;</button>
+        <a class="cta-link" href="https://github.com/aeharding/mzd-kit/blob/main/docs/CAPABILITIES.md" target="_blank" rel="noopener">Markdown Catalog &rarr;</a>
+        <a class="cta-link" href="https://github.com/aeharding/mzd-kit/blob/main/docs/HARDWARE_GUIDANCE.md" target="_blank" rel="noopener">Hardware Stewardship &amp; Footguns &rarr;</a>
+      </div>
+    </section>
+
+    <!-- generated:site-capabilities:start -->
+      <div class="cap-toolbar" role="region" aria-label="Filter capabilities">
+        <div class="cap-filters" role="group" aria-label="Filter by verification status">
+          <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">41</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="car" aria-pressed="false">Verified on car <span class="cap-count">18</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false">Verified on bench <span class="cap-count">9</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false">Simulator only <span class="cap-count">8</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false">Known in stock, not yet decoded <span class="cap-count">4</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="not-possible" aria-pressed="false">Not possible on Gen-1 <span class="cap-count">2</span></button>
+        </div>
+        <label class="cap-search-wrap">
+          <span class="sr-only">Search capabilities</span>
+          <input id="capSearch" class="cap-search" type="search" placeholder="Search capabilities (e.g. Bose, Reverse, GPS, steering)..." autocomplete="off" />
+        </label>
+      </div>
+      <p id="capEmpty" class="cap-empty" hidden>No capabilities match the current filter.</p>
+
+      <section class="cap-domain" id="cap-display-and-backlight" data-cap-domain="display-and-backlight">
+        <div class="cap-domain-head">
+          <h2>Display &amp; Backlight <span class="cap-domain-count">5</span></h2>
+          <p>Direct 800x480 @ 60 Hz DRM/GBM/GLES2 output, Stock 74.00.324A LVDS PWM curves, night trim, and DRM handover.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="cap-table">
+            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>
+            <tbody>
+                <tr class="cap-row" data-status="car" data-search="display &amp; backlight direct 800x480 @ 60 hz drm/gbm/gles2 display verified on car open `$mzd_drm_device` (or use `mzd-display`); never hardcode `/dev/dri/card0` (`etnaviv` probes `card0` before `imx-drm` claims `card1`). guest → l1 (write)">
+                  <td class="cap-name">Direct 800x480 @ 60 Hz DRM/GBM/GLES2 display</td>
+                  <td><span class="cap-dir">Guest → L1 (write)</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Open <code>$MZD_DRM_DEVICE</code> (or use <code>mzd-display</code>); never hardcode <code>/dev/dri/card0</code> (<code>etnaviv</code> probes <code>card0</code> before <code>imx-drm</code> claims <code>card1</code>).</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#endpoints" data-api-anchor="#endpoints">PROTOCOL_V1 §1</a></td>
+                </tr>
+                <tr class="cap-row" data-status="car" data-search="display &amp; backlight lvds backlight, day/night curves, night trim &amp; screen-off verified on car normalized `0..=100%`, stock `74.00.324a` 11-step day/night curves, night trim `-5..=+5`, smooth `800 ms` screen-off dim, unbounded `u16` auto-dim timeout, and reverse brightness floors. bidirectional">
+                  <td class="cap-name">LVDS backlight, Day/Night curves, night trim &amp; screen-off</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Normalized <code>0..=100%</code>, Stock <code>74.00.324A</code> 11-step Day/Night curves, night trim <code>-5..=+5</code>, smooth <code>800 ms</code> screen-off dim, unbounded <code>u16</code> auto-dim timeout, and Reverse brightness floors.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.3 (0x0110..0x0116)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="car" data-search="display &amp; backlight cooperative drm yield &amp; crash-proof reverse failover verified on car default guests (`caps=0`) yield drm within `150 ms` on reverse so `mzdd` renders `camera.shm` directly; `cmdclaimdrmmaster` atomically hands drm back to the guest. bidirectional">
+                  <td class="cap-name">Cooperative DRM yield &amp; crash-proof Reverse failover</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Default Guests (<code>caps=0</code>) yield DRM within <code>150 ms</code> on Reverse so <code>mzdd</code> renders <code>camera.shm</code> directly; <code>CmdClaimDrmMaster</code> atomically hands DRM back to the Guest.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#timing" data-api-anchor="#timing">PROTOCOL_V1 §3 &amp; §6.2 (0x0012, 0x0115/17)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="sim" data-search="display &amp; backlight simulator display framebuffer (`$mzd_sim_display_shm`) simulator only language-agnostic `800x480` 2-slot `xrgb8888`/`rgba8888` shm created only by `mzd-vm` for gui &amp; headless png screenshots; never exists on car hardware. guest → l1 (write)">
+                  <td class="cap-name">Simulator display framebuffer (<code>$MZD_SIM_DISPLAY_SHM</code>)</td>
+                  <td><span class="cap-dir">Guest → L1 (write)</span></td>
+                  <td><span class="cap-status cap-sim">Simulator only</span></td>
+                  <td>Language-agnostic <code>800x480</code> 2-slot <code>XRGB8888</code>/<code>RGBA8888</code> SHM created only by <code>mzd-vm</code> for GUI &amp; headless PNG screenshots; never exists on car hardware.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#endpoints" data-api-anchor="#endpoints">PROTOCOL_V1 §7.4</a></td>
+                </tr>
+                <tr class="cap-row" data-status="not-possible" data-search="display &amp; backlight heavy multi-pass / double-composited wayland over 60 fps video not possible on gen-1 vivante gc2000 uses ~97.5% of the `16.67 ms` vsync budget on live dmabuf video; keep rendering single-pass (`fullscreen_passes &lt;= 1`, `fullscreen_blended_passes == 0`). guest → l1 (write)">
+                  <td class="cap-name">Heavy multi-pass / double-composited Wayland over 60 fps video</td>
+                  <td><span class="cap-dir">Guest → L1 (write)</span></td>
+                  <td><span class="cap-status cap-no">Not possible on Gen-1</span></td>
+                  <td>Vivante GC2000 uses ~97.5% of the <code>16.67 ms</code> VSync budget on live DMABUF video; keep rendering single-pass (<code>fullscreen_passes &lt;= 1</code>, <code>fullscreen_blended_passes == 0</code>).</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#ux-invariants" data-api-anchor="#ux-invariants">HARDWARE_GUIDANCE §3</a></td>
+                </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="cap-domain" id="cap-driver-input" data-cap-domain="driver-input">
+        <div class="cap-domain-head">
+          <h2>Driver Input (Commander, Touch &amp; SWC) <span class="cap-domain-count">4</span></h2>
+          <p>100 Hz LVDS capacitive multi-touch, center-console Commander dial, and steering-wheel controls.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="cap-table">
+            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>
+            <tbody>
+                <tr class="cap-row" data-status="car" data-search="driver input (commander, touch &amp; swc) 100 hz lvds capacitive multi-touch (4 slots, 800x480) verified on car 16-byte binary `input.sock` packets decoded from `/dev/ttymxc0` checksummed touch frames (`down`, `move`, `up`, `cancel`). l1 → guest (event)">
+                  <td class="cap-name">100 Hz LVDS capacitive multi-touch (4 slots, 800x480)</td>
+                  <td><span class="cap-dir">L1 → Guest (event)</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>16-byte binary <code>input.sock</code> packets decoded from <code>/dev/ttymxc0</code> checksummed touch frames (<code>Down</code>, <code>Move</code>, <code>Up</code>, <code>Cancel</code>).</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#input-sock" data-api-anchor="#input-sock">PROTOCOL_V1 §5</a></td>
+                </tr>
+                <tr class="cap-row" data-status="car" data-search="driver input (commander, touch &amp; swc) commander rotary dial, 4-way bump/push &amp; console keys verified on car center-console commander rotary (`delta`), push/up/down/left/right, plus `nav`, `home`, `music`, `back`, and `favorites` keys. l1 → guest (event)">
+                  <td class="cap-name">Commander rotary dial, 4-way bump/push &amp; console keys</td>
+                  <td><span class="cap-dir">L1 → Guest (event)</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Center-console Commander rotary (<code>delta</code>), Push/Up/Down/Left/Right, plus <code>Nav</code>, <code>Home</code>, <code>Music</code>, <code>Back</code>, and <code>Favorites</code> keys.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#input-sock" data-api-anchor="#input-sock">PROTOCOL_V1 §5</a></td>
+                </tr>
+                <tr class="cap-row" data-status="car" data-search="driver input (commander, touch &amp; swc) volume knob &amp; steering-wheel controls (swc) verified on car volume knob &amp; swc vol±/mute are consumed strictly below the api by l1 into `state.shm` + `evtaudio` + `evtvolumeui` (never emitted raw on `input.sock`); track/voice/call keys stream on `input.sock`. l1 → guest (event)">
+                  <td class="cap-name">Volume knob &amp; steering-wheel controls (SWC)</td>
+                  <td><span class="cap-dir">L1 → Guest (event)</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Volume knob &amp; SWC Vol±/Mute are consumed strictly below the API by L1 into <code>state.shm</code> + <code>EvtAudio</code> + <code>EvtVolumeUi</code> (never emitted raw on <code>input.sock</code>); Track/Voice/Call keys stream on <code>input.sock</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#input-sock" data-api-anchor="#input-sock">PROTOCOL_V1 §5 &amp; §6.6</a></td>
+                </tr>
+                <tr class="cap-row" data-status="bench" data-search="driver input (commander, touch &amp; swc) hardware `back + nav` (5 s) stock mazda escape chord verified on bench monitored inside `mzdd` regardless of guest state; safely reboots back into stock mazda connect if a guest hangs. l1 → guest (event)">
+                  <td class="cap-name">Hardware <code>Back + Nav</code> (5 s) Stock Mazda escape chord</td>
+                  <td><span class="cap-dir">L1 → Guest (event)</span></td>
+                  <td><span class="cap-status cap-bench">Verified on bench</span></td>
+                  <td>Monitored inside <code>mzdd</code> regardless of Guest state; safely reboots back into Stock Mazda Connect if a Guest hangs.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#timing" data-api-anchor="#timing">PROTOCOL_V1 §3</a></td>
+                </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="cap-domain" id="cap-audio-and-bose-eq" data-cap-domain="audio-and-bose-eq">
+        <div class="cap-domain-head">
+          <h2>Audio &amp; Bose EQ <span class="cap-domain-count">3</span></h2>
+          <p>Multi-stream Bose/TAU volume, music-only mute, mic bias, and 7-parameter DSP EQ.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="cap-table">
+            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>
+            <tbody>
+                <tr class="cap-row" data-status="car" data-search="audio &amp; bose eq multi-stream bose/tau volume, music-only mute &amp; `evtvolumeui` verified on car independent `media`/`nav`/`voice`/`call`/`chime` volumes (`0..=63` bose, `0..=100` std); `mzdd` suppresses `500 ms` `0x019b` boot bursts &amp; echoes (`evtvolumeui.user_initiated == false`). bidirectional">
+                  <td class="cap-name">Multi-stream Bose/TAU volume, music-only mute &amp; <code>EvtVolumeUi</code></td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Independent <code>Media</code>/<code>Nav</code>/<code>Voice</code>/<code>Call</code>/<code>Chime</code> volumes (<code>0..=63</code> Bose, <code>0..=100</code> Std); <code>mzdd</code> suppresses <code>500 ms</code> <code>0x019b</code> boot bursts &amp; echoes (<code>EvtVolumeUi.user_initiated == false</code>).</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.6</a></td>
+                </tr>
+                <tr class="cap-row" data-status="car" data-search="audio &amp; bose eq audio focus priority, ducking &amp; hands-free mic bias verified on car priority `call &gt; voice &gt; nav|chime &gt; media`; `call`/`voice` automatically enables `msg_mic_pwr_en` (`0x004a`); `180 ms` post-nav silence hold. bidirectional">
+                  <td class="cap-name">Audio focus priority, ducking &amp; hands-free mic bias</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Priority <code>Call &gt; Voice &gt; Nav|Chime &gt; Media</code>; <code>Call</code>/<code>Voice</code> automatically enables <code>MSG_MIC_PWR_EN</code> (<code>0x004a</code>); <code>180 ms</code> post-nav silence hold.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.3 (0x0103) &amp; §6.6</a></td>
+                </tr>
+                <tr class="cap-row" data-status="car" data-search="audio &amp; bose eq bose &amp; standard 7-parameter dsp eq (`cmdseteq`) verified on car canonical bounds in `mzd-protocol`: bass/treble (`-6..=+6`), fade/balance (`-8..=+8`), speedvolume (`0..=7`), plus bose-only centerpoint &amp; audiopilot (`0..=1`); inspect `evthello.verified_eq_mask`. bidirectional">
+                  <td class="cap-name">Bose &amp; Standard 7-parameter DSP EQ (<code>CmdSetEq</code>)</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Canonical bounds in <code>mzd-protocol</code>: Bass/Treble (<code>-6..=+6</code>), Fade/Balance (<code>-8..=+8</code>), SpeedVolume (<code>0..=7</code>), plus Bose-only Centerpoint &amp; AudioPilot (<code>0..=1</code>); inspect <code>EvtHello.verified_eq_mask</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.6</a></td>
+                </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="cap-domain" id="cap-fm-am-radio" data-cap-domain="fm-am-radio">
+        <div class="cap-domain-head">
+          <h2>FM/AM Radio <span class="cap-domain-count">2</span></h2>
+          <p>Direct FM/AM tuning in kHz, hardware TAU seek, and RS-485 UART5 RDS metadata.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="cap-table">
+            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>
+            <tbody>
+                <tr class="cap-row" data-status="bench" data-search="fm/am radio direct fm/am tune (khz) &amp; hardware tau seek verified on bench vip `0x01a1`/`0x0192` wire encoding + canonical regional grids (`radioband::region_grid`: na silicon-verified, eu/jp enforced by `evthello.region`); live bus tx currently opt-in (`bus_tx_enabled`). guest → l1 (write)">
+                  <td class="cap-name">Direct FM/AM tune (kHz) &amp; hardware TAU seek</td>
+                  <td><span class="cap-dir">Guest → L1 (write)</span></td>
+                  <td><span class="cap-status cap-bench">Verified on bench</span></td>
+                  <td>VIP <code>0x01A1</code>/<code>0x0192</code> wire encoding + canonical regional grids (<code>RadioBand::region_grid</code>: NA silicon-verified, EU/JP enforced by <code>EvtHello.region</code>); live bus TX currently opt-in (<code>bus_tx_enabled</code>).</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.5</a></td>
+                </tr>
+                <tr class="cap-row" data-status="bench" data-search="fm/am radio tuner state &amp; rs-485 uart5 rds metadata (`ps`/`rt`/`pty`) verified on bench `evttuner` reports band, khz, signal, stereo, and provisional `/dev/ttymxc4` rs-485 rds strings; hd subchannel currently simulator-only. l1 → guest (event)">
+                  <td class="cap-name">Tuner state &amp; RS-485 UART5 RDS metadata (<code>PS</code>/<code>RT</code>/<code>PTY</code>)</td>
+                  <td><span class="cap-dir">L1 → Guest (event)</span></td>
+                  <td><span class="cap-status cap-bench">Verified on bench</span></td>
+                  <td><code>EvtTuner</code> reports band, kHz, signal, stereo, and provisional <code>/dev/ttymxc4</code> RS-485 RDS strings; HD subchannel currently simulator-only.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.2 (0x000B) &amp; §6.5</a></td>
+                </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="cap-domain" id="cap-backup-camera" data-cap-domain="backup-camera">
+        <div class="cap-domain-head">
+          <h2>Backup Camera (FMVSS 111) <span class="cap-domain-count">3</span></h2>
+          <p>Dual-source GPIO43 + VIP Reverse detection, ADV7182/IPU2 60p zero-copy DMABUF video, and crash-proof DRM failover.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="cap-table">
+            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>
+            <tbody>
+                <tr class="cap-row" data-status="car" data-search="backup camera (fmvss 111) dual-source reverse detection (`gpio43` + vip) &amp; camera keep-warm verified on car `&lt; 50 ns` `state.shm` `reverse_active` + `evtreverse`, `0x004b` camera power keep-warm; opt-in `cap_reverse_render=1` guests are trusted while connected with immediate `0 ms` crash failover. bidirectional">
+                  <td class="cap-name">Dual-source Reverse detection (<code>GPIO43</code> + VIP) &amp; camera keep-warm</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td><code>&lt; 50 ns</code> <code>state.shm</code> <code>REVERSE_ACTIVE</code> + <code>EvtReverse</code>, <code>0x004b</code> camera power keep-warm; opt-in <code>CAP_REVERSE_RENDER=1</code> Guests are trusted while connected with immediate <code>0 ms</code> crash failover.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#timing" data-api-anchor="#timing">PROTOCOL_V1 §3 &amp; §4</a></td>
+                </tr>
+                <tr class="cap-row" data-status="car" data-search="backup camera (fmvss 111) zero-copy 60p vdic camera dmabufs (`camera.sock`) &amp; failover ring (`camera.shm`) verified on car adv7182/ipu2 `800x480` `rg16` dmabuf frames (4 weave / 6 vdic 60p), `evtcamera` ntsc/pal lock status, plus `camera.shm` rgb565 crash-failover ring. l1 → guest (event)">
+                  <td class="cap-name">Zero-copy 60p VDIC camera DMABUFs (<code>camera.sock</code>) &amp; failover ring (<code>camera.shm</code>)</td>
+                  <td><span class="cap-dir">L1 → Guest (event)</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>ADV7182/IPU2 <code>800x480</code> <code>RG16</code> DMABUF frames (4 weave / 6 VDIC 60p), <code>EvtCamera</code> NTSC/PAL lock status, plus <code>camera.shm</code> RGB565 crash-failover ring.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#dmabuf" data-api-anchor="#dmabuf">PROTOCOL_V1 §7.1 &amp; §7.2</a></td>
+                </tr>
+                <tr class="cap-row" data-status="bench" data-search="backup camera (fmvss 111) diagnostic camera test pattern (`cmdcameratestpattern`) verified on bench bench diagnostic helper only; `mzdd` rejects with `inhibitedbyreverse` / `blockedbyinterlock` in reverse or while moving. guest → l1 (write)">
+                  <td class="cap-name">Diagnostic camera test pattern (<code>CmdCameraTestPattern</code>)</td>
+                  <td><span class="cap-dir">Guest → L1 (write)</span></td>
+                  <td><span class="cap-status cap-bench">Verified on bench</span></td>
+                  <td>Bench diagnostic helper only; <code>mzdd</code> rejects with <code>InhibitedByReverse</code> / <code>BlockedByInterlock</code> in Reverse or while moving.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.3 (0x0170)</a></td>
+                </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="cap-domain" id="cap-vehicle-telemetry" data-cap-domain="vehicle-telemetry">
+        <div class="cap-domain-head">
+          <h2>Vehicle Telemetry <span class="cap-domain-count">8</span></h2>
+          <p>Live vehicle bus observations, honest unverified-signal caveats, and unmapped VIP frame gaps.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="cap-table">
+            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>
+            <tbody>
+                <tr class="cap-row" data-status="bench" data-search="vehicle telemetry vehicle speed (`0.1 km/h`, vip `0x0100`) verified on bench decoded from vip `0x0100` into `state.shm.speed_kph_x10` and `evtvehicle`; treat `0` as stationary only alongside acc/battery checks. l1 → guest (read)">
+                  <td class="cap-name">Vehicle speed (<code>0.1 km/h</code>, VIP <code>0x0100</code>)</td>
+                  <td><span class="cap-dir">L1 → Guest (read)</span></td>
+                  <td><span class="cap-status cap-bench">Verified on bench</span></td>
+                  <td>Decoded from VIP <code>0x0100</code> into <code>state.shm.speed_kph_x10</code> and <code>EvtVehicle</code>; treat <code>0</code> as stationary only alongside ACC/battery checks.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#state-shm" data-api-anchor="#state-shm">PROTOCOL_V1 §4 (26..28) &amp; §6.2 (0x000A)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="bench" data-search="vehicle telemetry headlight day/night illumination &amp; cluster dimmer (vip `0x00e0`) verified on bench decoded from vip `0x00e0` into `evtvehicle.night_mode` / `dimmer_level` and `state.shm` `night_mode` when policy is `auto`. l1 → guest (event)">
+                  <td class="cap-name">Headlight day/night illumination &amp; cluster dimmer (VIP <code>0x00e0</code>)</td>
+                  <td><span class="cap-dir">L1 → Guest (event)</span></td>
+                  <td><span class="cap-status cap-bench">Verified on bench</span></td>
+                  <td>Decoded from VIP <code>0x00e0</code> into <code>EvtVehicle.night_mode</code> / <code>dimmer_level</code> and <code>state.shm</code> <code>NIGHT_MODE</code> when policy is <code>Auto</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.2 (0x000A)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="sim" data-search="vehicle telemetry steering wheel angle (`0.1 deg`, `steering_deg_x10`) simulator only wire field exists in `state.shm` (`28..30`) and `evtvehicle`, populated in `mzd-vm` for reverse-guide testing; real-car vip msgid not yet decoded (#8). l1 → guest (read)">
+                  <td class="cap-name">Steering wheel angle (<code>0.1 deg</code>, <code>steering_deg_x10</code>)</td>
+                  <td><span class="cap-dir">L1 → Guest (read)</span></td>
+                  <td><span class="cap-status cap-sim">Simulator only</span></td>
+                  <td>Wire field exists in <code>state.shm</code> (<code>28..30</code>) and <code>EvtVehicle</code>, populated in <code>mzd-vm</code> for Reverse-guide testing; real-car VIP MsgID not yet decoded (#8).</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#state-shm" data-api-anchor="#state-shm">PROTOCOL_V1 §4 (28..30)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="sim" data-search="vehicle telemetry prndl gear &amp; parking brake (`gear`, `parking_brake`) simulator only not reliably confirmed emitted on gen-1 (6mt &amp; trim variance); never gate safety interlocks on them — use `reverse_active` for reverse and keep `ign_run` separate from `acc_on`. l1 → guest (read)">
+                  <td class="cap-name">PRNDL gear &amp; parking brake (<code>gear</code>, <code>PARKING_BRAKE</code>)</td>
+                  <td><span class="cap-dir">L1 → Guest (read)</span></td>
+                  <td><span class="cap-status cap-sim">Simulator only</span></td>
+                  <td>Not reliably confirmed emitted on Gen-1 (6MT &amp; trim variance); never gate safety interlocks on them — use <code>REVERSE_ACTIVE</code> for Reverse and keep <code>ign_run</code> separate from <code>acc_on</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#state-shm" data-api-anchor="#state-shm">PROTOCOL_V1 §4 (35, bit 13)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="stock-gap" data-search="vehicle telemetry driver / key-fob identity (stock i-dm) known in stock, not yet decoded static re points to vip `0x0176` (`eng_startkey`) as best candidate; awaiting live in-car confirmation whether gen-1 broadcasts per-key id. l1 → guest (read)">
+                  <td class="cap-name">Driver / key-fob identity (stock i-DM)</td>
+                  <td><span class="cap-dir">L1 → Guest (read)</span></td>
+                  <td><span class="cap-status cap-gap">Known in stock, not yet decoded</span></td>
+                  <td>Static RE points to VIP <code>0x0176</code> (<code>Eng_StartKey</code>) as best candidate; awaiting live in-car confirmation whether Gen-1 broadcasts per-key ID.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/7" target="_blank" rel="noopener">Issue #7</a></td>
+                </tr>
+                <tr class="cap-row" data-status="stock-gap" data-search="vehicle telemetry ~100 unmapped vip spi car frames (doors, lights, wipers, fuel, temps, tpms, odometer) known in stock, not yet decoded real-car captures contain ~115 distinct vip rx msgids (`0x0100..0x01ff`); ~12 are decoded today. systematic stock vbs re &amp; promotion tracked in #8. l1 → guest (read)">
+                  <td class="cap-name">~100 unmapped VIP SPI car frames (doors, lights, wipers, fuel, temps, TPMS, odometer)</td>
+                  <td><span class="cap-dir">L1 → Guest (read)</span></td>
+                  <td><span class="cap-status cap-gap">Known in stock, not yet decoded</span></td>
+                  <td>Real-car captures contain ~115 distinct VIP RX MsgIDs (<code>0x0100..0x01ff</code>); ~12 are decoded today. Systematic stock VBS RE &amp; promotion tracked in #8.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/8" target="_blank" rel="noopener">Issue #8</a></td>
+                </tr>
+                <tr class="cap-row" data-status="stock-gap" data-search="vehicle telemetry wall-clock time (snvs rtc) &amp; gnss/gps utc known in stock, not yet decoded linux 7.3.7 currently omits `config_rtc_drv_snvs` and `&amp;uart3` gnss is disabled in dts; bench cold-boots to `1970-01-01` (breaks tls until synced — see `hardware_guidance.md`). l1 → guest (read)">
+                  <td class="cap-name">Wall-clock time (SNVS RTC) &amp; GNSS/GPS UTC</td>
+                  <td><span class="cap-dir">L1 → Guest (read)</span></td>
+                  <td><span class="cap-status cap-gap">Known in stock, not yet decoded</span></td>
+                  <td>Linux 7.3.7 currently omits <code>CONFIG_RTC_DRV_SNVS</code> and <code>&amp;uart3</code> GNSS is disabled in DTS; bench cold-boots to <code>1970-01-01</code> (breaks TLS until synced — see <code>HARDWARE_GUIDANCE.md</code>).</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/22" target="_blank" rel="noopener">Issue #22</a></td>
+                </tr>
+                <tr class="cap-row" data-status="stock-gap" data-search="vehicle telemetry vehicle maintenance intervals, dash wrench reset &amp; i-eloop telemetry known in stock, not yet decoded stock mazda connect (`schedmaint` vbs) tracks scheduled/tire/oil intervals, cluster wrench reset, and i-eloop over vehiclebus/bcm; not yet decoded (#25). until car-verified, track intervals locally in `$mzd_guest_dir`. bidirectional">
+                  <td class="cap-name">Vehicle maintenance intervals, dash wrench reset &amp; i-ELOOP telemetry</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-gap">Known in stock, not yet decoded</span></td>
+                  <td>Stock Mazda Connect (<code>schedmaint</code> VBS) tracks Scheduled/Tire/Oil intervals, cluster wrench reset, and i-ELOOP over VehicleBus/BCM; not yet decoded (#25). Until car-verified, track intervals locally in <code>$MZD_GUEST_DIR</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/25" target="_blank" rel="noopener">Issue #25</a></td>
+                </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="cap-domain" id="cap-vehicle-settings-and-hud" data-cap-domain="vehicle-settings-and-hud">
+        <div class="cap-domain-head">
+          <h2>Vehicle Settings (BCM) &amp; ADD HUD <span class="cap-domain-count">2</span></h2>
+          <p>Fail-closed BCM vehicle customization schema and Active Driving Display (ADD) turn-by-turn HUD.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="cap-table">
+            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>
+            <tbody>
+                <tr class="cap-row" data-status="sim" data-search="vehicle settings (bcm) &amp; add hud bcm vehicle customization settings (`key_id 1..=10`) simulator only typed schema covers walk-away lock, 3-blink turn signal, auto headlights, rain wipers, door locks, and hud offsets; `mzdd` fails closed (`unsupported`, `verified_bcm_mask = 0`) until trim-verified. bidirectional">
+                  <td class="cap-name">BCM vehicle customization settings (<code>key_id 1..=10</code>)</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-sim">Simulator only</span></td>
+                  <td>Typed schema covers walk-away lock, 3-blink turn signal, auto headlights, rain wipers, door locks, and HUD offsets; <code>mzdd</code> fails closed (<code>Unsupported</code>, <code>verified_bcm_mask = 0</code>) until trim-verified.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.7</a></td>
+                </tr>
+                <tr class="cap-row" data-status="sim" data-search="vehicle settings (bcm) &amp; add hud active driving display (add) turn-by-turn hud &amp; brightness simulator only `cmdsethudnav`, `cmdsethudbrightness`, and `cmdclearhud` enforce tbt exclusivity and fail closed (`unsupported`) until verified on an add-equipped trim. guest → l1 (write)">
+                  <td class="cap-name">Active Driving Display (ADD) turn-by-turn HUD &amp; brightness</td>
+                  <td><span class="cap-dir">Guest → L1 (write)</span></td>
+                  <td><span class="cap-status cap-sim">Simulator only</span></td>
+                  <td><code>CmdSetHudNav</code>, <code>CmdSetHudBrightness</code>, and <code>CmdClearHud</code> enforce TBT exclusivity and fail closed (<code>Unsupported</code>) until verified on an ADD-equipped trim.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.3 (0x0130..0x0132)</a></td>
+                </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="cap-domain" id="cap-power-ignition-and-battery" data-cap-domain="power-ignition-and-battery">
+        <div class="cap-domain-head">
+          <h2>Power, Ignition &amp; Battery <span class="cap-domain-count">4</span></h2>
+          <p>12 V battery rail telemetry, ACC-OFF quiesce window, hardware watchdog, and boot readiness.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="cap-table">
+            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>
+            <tbody>
+                <tr class="cap-row" data-status="car" data-search="power, ignition &amp; battery 12 v battery rail voltage (`battery_mv`, atod `0x0080`/`0x0081`) verified on car plausibility-checked (`5.0..=20.0 v`, `0` = unknown) with `battery_fresh` (`15 s` ttl), polled every `5 s` on vip atod channel 3; guards flash/revert interlocks. l1 → guest (read)">
+                  <td class="cap-name">12 V battery rail voltage (<code>battery_mv</code>, ATOD <code>0x0080</code>/<code>0x0081</code>)</td>
+                  <td><span class="cap-dir">L1 → Guest (read)</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Plausibility-checked (<code>5.0..=20.0 V</code>, <code>0</code> = unknown) with <code>BATTERY_FRESH</code> (<code>15 s</code> TTL), polled every <code>5 s</code> on VIP ATOD channel 3; guards flash/revert interlocks.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#state-shm" data-api-anchor="#state-shm">PROTOCOL_V1 §4 (24..26) &amp; §6.2 (0x0006)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="car" data-search="power, ignition &amp; battery acc/ignition state, `power_phase`, crank-sag debounce &amp; acc-off quiesce verified on car distinguishes acc-only (`0x00e2 = [0x00]`) from genuine acc-off (`0x0041 = [0x02]` + 6 s debounce), reports `power_phase` (`0..=5`) &amp; `power_hold_active`; `250 ms` flush budget inside `410 ms` usb cut; `cmdpowerhold &lt;= 50 s`. bidirectional">
+                  <td class="cap-name">ACC/ignition state, <code>power_phase</code>, crank-sag debounce &amp; ACC-OFF quiesce</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Distinguishes ACC-only (<code>0x00e2 = [0x00]</code>) from genuine ACC-OFF (<code>0x0041 = [0x02]</code> + 6 s debounce), reports <code>power_phase</code> (<code>0..=5</code>) &amp; <code>POWER_HOLD_ACTIVE</code>; <code>250 ms</code> flush budget inside <code>410 ms</code> USB cut; <code>CmdPowerHold &lt;= 50 s</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#timing" data-api-anchor="#timing">PROTOCOL_V1 §3 &amp; §6.2 (0x0006, 0x0008)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="car" data-search="power, ignition &amp; battery hardware watchdog (`do_wdi` + vip `0x0030`) &amp; `cmdguestready` verified on car `mzdd` feeds `400 ms` `do_wdi` + vip heartbeat unconditionally, writes `/run/mzd/healthy` on `cmdguestready` (keeping `/run/mzd` read-only to guests), and tracks optional `cmdguestheartbeat`. bidirectional">
+                  <td class="cap-name">Hardware watchdog (<code>DO_WDI</code> + VIP <code>0x0030</code>) &amp; <code>CmdGuestReady</code></td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td><code>mzdd</code> feeds <code>400 ms</code> <code>DO_WDI</code> + VIP heartbeat unconditionally, writes <code>/run/mzd/healthy</code> on <code>CmdGuestReady</code> (keeping <code>/run/mzd</code> read-only to Guests), and tracks optional <code>CmdGuestHeartbeat</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §3 &amp; §6.3 (0x0161, 0x0163)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="sim" data-search="power, ignition &amp; battery door-unlock / key-fob stealth pre-wake (`evtdoorunlockwake`) simulator only state machine (`prewake_active`, `stealth_dark`) implemented in `mzdd-core`, but real-car vip unlock trigger is unverified (#10; bench cmu has no bcm/can). l1 → guest (event)">
+                  <td class="cap-name">Door-unlock / key-fob stealth pre-wake (<code>EvtDoorUnlockWake</code>)</td>
+                  <td><span class="cap-dir">L1 → Guest (event)</span></td>
+                  <td><span class="cap-status cap-sim">Simulator only</span></td>
+                  <td>State machine (<code>PREWAKE_ACTIVE</code>, <code>STEALTH_DARK</code>) implemented in <code>mzdd-core</code>, but real-car VIP unlock trigger is unverified (#10; bench CMU has no BCM/CAN).</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/10" target="_blank" rel="noopener">Issue #10</a></td>
+                </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="cap-domain" id="cap-bluetooth-and-wifi-coex" data-cap-domain="bluetooth-and-wifi-coex">
+        <div class="cap-domain-head">
+          <h2>Bluetooth &amp; Wi-Fi Coex <span class="cap-domain-count">2</span></h2>
+          <p>Single-writer TI WL1285Q SoftGemini BT/Wi-Fi coexistence and Bluetooth pairing/device management.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="cap-table">
+            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>
+            <tbody>
+                <tr class="cap-row" data-status="bench" data-search="bluetooth &amp; wi-fi coex wl1285q single-writer bt/wi-fi coex (`cmdsetradiocoex`) verified on bench `mzdd` is the sole writer of `wl12xx/bt_coex_state`; `cmdbtstartpairing` unconditionally forces `bt_coex_state = 1` and sets `bt_pairing_active`. bidirectional">
+                  <td class="cap-name">WL1285Q single-writer BT/Wi-Fi coex (<code>CmdSetRadioCoex</code>)</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-bench">Verified on bench</span></td>
+                  <td><code>mzdd</code> is the sole writer of <code>wl12xx/bt_coex_state</code>; <code>CmdBtStartPairing</code> unconditionally forces <code>bt_coex_state = 1</code> and sets <code>BT_PAIRING_ACTIVE</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.3 (0x0157) &amp; §8</a></td>
+                </tr>
+                <tr class="cap-row" data-status="sim" data-search="bluetooth &amp; wi-fi coex bluez pairing, 6-digit ssp &amp; bonded device control simulator only protocol opcodes (`0x000c..0x000e`, `0x0150..0x0156`) and `mzdd-core` state machine work in simulator; live bluez d-bus adapter wiring in `mzdd` is still pending. bidirectional">
+                  <td class="cap-name">BlueZ pairing, 6-digit SSP &amp; bonded device control</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-sim">Simulator only</span></td>
+                  <td>Protocol opcodes (<code>0x000C..0x000E</code>, <code>0x0150..0x0156</code>) and <code>mzdd-core</code> state machine work in simulator; live BlueZ D-Bus adapter wiring in <code>mzdd</code> is still pending.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.2 (0x000C..0E) &amp; §6.3 (0x0150..56)</a></td>
+                </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="cap-domain" id="cap-optional-carplay-sidecar" data-cap-domain="optional-carplay-sidecar">
+        <div class="cap-domain-head">
+          <h2>Optional CarPlay Sidecar (cprxd) <span class="cap-domain-count">2</span></h2>
+          <p>Zero-copy CODA960 H.264 hardware decode and the quarantined aeharding/cprxd wireless CarPlay sidecar.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="cap-table">
+            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>
+            <tbody>
+                <tr class="cap-row" data-status="car" data-search="optional carplay sidecar (cprxd) zero-copy coda960 h.264 hardware decode (`video.sock`) verified on car feed h.264 annex-b into `/run/mzd/vpu-stream.sock` and bind zero-copy `nv12`/`yu12` dmabuf textures from `/run/mzd/video.sock` at 60 fps via `mzd-dmabuf-egl`. bidirectional">
+                  <td class="cap-name">Zero-copy CODA960 H.264 hardware decode (<code>video.sock</code>)</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Feed H.264 Annex-B into <code>/run/mzd/vpu-stream.sock</code> and bind zero-copy <code>NV12</code>/<code>YU12</code> DMABUF textures from <code>/run/mzd/video.sock</code> at 60 fps via <code>mzd-dmabuf-egl</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#dmabuf" data-api-anchor="#dmabuf">PROTOCOL_V1 §7.1 &amp; §7.3</a></td>
+                </tr>
+                <tr class="cap-row" data-status="car" data-search="optional carplay sidecar (cprxd) wireless carplay receiver sidecar (`aeharding/cprxd`) verified on car optional pinned `mzd-pack` layer quarantined in `/run/cprxd/{control,hid}.sock` (zero json in `/run/mzd/*`); streams h.264 to `vpu-stream.sock`. bidirectional">
+                  <td class="cap-name">Wireless CarPlay receiver sidecar (<code>aeharding/cprxd</code>)</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td>Optional pinned <code>mzd-pack</code> layer quarantined in <code>/run/cprxd/{control,hid}.sock</code> (zero JSON in <code>/run/mzd/*</code>); streams H.264 to <code>vpu-stream.sock</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#endpoints" data-api-anchor="#endpoints">PROTOCOL_V1 §8</a></td>
+                </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="cap-domain" id="cap-storage-and-diagnostics" data-cap-domain="storage-and-diagnostics">
+        <div class="cap-domain-head">
+          <h2>Storage &amp; Diagnostics <span class="cap-domain-count">6</span></h2>
+          <p>Crash-safe Guest storage, safe Stock revert/update interlocks, flight recorder, and zero-brick boundaries.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="cap-table">
+            <thead><tr><th>Capability</th><th>Direction</th><th>Status</th><th>Notes</th><th>Wire details</th></tr></thead>
+            <tbody>
+                <tr class="cap-row" data-status="car" data-search="storage &amp; diagnostics capability handshake (`evthello`), `ack` &amp; `state.shm` seqlock verified on car `evthello` advertises board id, display size, region, verified eq/bcm masks, and guest storage quota; `&lt; 50 ns` lock-free `mzds` seqlock mirrors hot state. bidirectional">
+                  <td class="cap-name">Capability handshake (<code>EvtHello</code>), <code>Ack</code> &amp; <code>state.shm</code> seqlock</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td><code>EvtHello</code> advertises board ID, display size, region, verified EQ/BCM masks, and Guest storage quota; <code>&lt; 50 ns</code> lock-free <code>MZDS</code> seqlock mirrors hot state.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §4 &amp; §6.1</a></td>
+                </tr>
+                <tr class="cap-row" data-status="car" data-search="storage &amp; diagnostics isolated crash-safe guest storage (`$mzd_guest_dir`) verified on car `mzd-persist` syncs small atomic user preferences to live-usb or double-buffered crc32 `mmcblk0boot1` (`cmdsyncgueststorage`); keep logs/bulk caches off emmc (see `hardware_guidance.md`). bidirectional">
+                  <td class="cap-name">Isolated crash-safe Guest storage (<code>$MZD_GUEST_DIR</code>)</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-car">Verified on car</span></td>
+                  <td><code>mzd-persist</code> syncs small atomic user preferences to Live-USB or double-buffered CRC32 <code>mmcblk0boot1</code> (<code>CmdSyncGuestStorage</code>); keep logs/bulk caches off eMMC (see <code>HARDWARE_GUIDANCE.md</code>).</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#endpoints" data-api-anchor="#endpoints">PROTOCOL_V1 §9</a></td>
+                </tr>
+                <tr class="cap-row" data-status="bench" data-search="storage &amp; diagnostics interlock-guarded stock reboot, bit-exact uninstall &amp; usb update verified on bench `evtlifecycle` + `cmdrebootstock` / `cmduninstall` / `cmdusbupdate` enforce stationary, `acc_on`, `&gt;= 11.8 v`, non-reverse, and verified-backup interlocks. bidirectional">
+                  <td class="cap-name">Interlock-guarded Stock reboot, bit-exact uninstall &amp; USB update</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-bench">Verified on bench</span></td>
+                  <td><code>EvtLifecycle</code> + <code>CmdRebootStock</code> / <code>CmdUninstall</code> / <code>CmdUsbUpdate</code> enforce stationary, <code>ACC_ON</code>, <code>&gt;= 11.8 V</code>, non-Reverse, and verified-backup interlocks.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.2 (0x0010) &amp; §6.3 (0x0165..67)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="bench" data-search="storage &amp; diagnostics 64 kib diagnostic flight recorder (`cmddumpflightrecorder`) verified on bench streams bounded `64 kib` layer-1 ring via chunked `evtflightrecorder` frames (`mzdctl diag`) and sweeps guest logs via `mzd_drive_diag`. bidirectional">
+                  <td class="cap-name">64 KiB diagnostic flight recorder (<code>CmdDumpFlightRecorder</code>)</td>
+                  <td><span class="cap-dir">Bidirectional</span></td>
+                  <td><span class="cap-status cap-bench">Verified on bench</span></td>
+                  <td>Streams bounded <code>64 KiB</code> Layer-1 ring via chunked <code>EvtFlightRecorder</code> frames (<code>mzdctl diag</code>) and sweeps Guest logs via <code>MZD_DRIVE_DIAG</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.2 (0x0013) &amp; §6.3 (0x0168)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="sim" data-search="storage &amp; diagnostics simulator hardware signal injection (`cmdsiminject` `0x0f00`) simulator only drives reverse, acc, battery, vehicle, tuner, camera, and input in `mzd-vm` / `mzdd-sim`; real hardware `mzdd` always fails closed with `ackstatus::unsupported`. guest → l1 (write)">
+                  <td class="cap-name">Simulator hardware signal injection (<code>CmdSimInject</code> <code>0x0F00</code>)</td>
+                  <td><span class="cap-dir">Guest → L1 (write)</span></td>
+                  <td><span class="cap-status cap-sim">Simulator only</span></td>
+                  <td>Drives Reverse, ACC, battery, vehicle, tuner, camera, and input in <code>mzd-vm</code> / <code>mzdd-sim</code>; real hardware <code>mzdd</code> always fails closed with <code>AckStatus::Unsupported</code>.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#hal-sock" data-api-anchor="#hal-sock">PROTOCOL_V1 §6.3 (0x0F00)</a></td>
+                </tr>
+                <tr class="cap-row" data-status="not-possible" data-search="storage &amp; diagnostics direct writes to spi-nor, ocotp efuses, emmc `boot0`/`rpmb`, or stock `mmcblk0p2` not possible on gen-1 permanently locked off in linux dts and kconfig (`&amp;ecspi1`, `&amp;ocotp`, `config_mtd`, `config_nvmem` disabled) to enforce zero-brick safety. guest → l1 (write)">
+                  <td class="cap-name">Direct writes to SPI-NOR, OCOTP eFuses, eMMC <code>boot0</code>/<code>rpmb</code>, or Stock <code>mmcblk0p2</code></td>
+                  <td><span class="cap-dir">Guest → L1 (write)</span></td>
+                  <td><span class="cap-status cap-no">Not possible on Gen-1</span></td>
+                  <td>Permanently locked off in Linux DTS and Kconfig (<code>&amp;ecspi1</code>, <code>&amp;ocotp</code>, <code>CONFIG_MTD</code>, <code>CONFIG_NVMEM</code> disabled) to enforce zero-brick safety.</td>
+                  <td class="cap-wire"><a class="cap-wire-link" href="#zero-brick" data-api-anchor="#zero-brick">AGENTS.md §1</a></td>
+                </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="cap-gaps" id="cap-not-possible">
+        <h2>What&rsquo;s Not Possible (Yet)</h2>
+        <p>Honest boundaries on Mazda Connect Gen-1 hardware &mdash; so you know what is waiting on reverse-engineering versus what is permanently blocked for zero-brick safety. Note that the <strong>Simulator only</strong> rows above (steering angle, PRNDL/parking brake, BCM vehicle settings, ADD HUD, live BlueZ D-Bus pairing, and door-unlock pre-wake <a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/10" target="_blank" rel="noopener">#10</a>) also have wire schemas but are not yet verified on real car hardware.</p>
+        <div class="grid-2">
+          <div class="card">
+            <h4><span class="cap-status cap-gap">Known in stock, not yet decoded</span></h4>
+            <ul class="cap-gap-list">
+              <li><strong>Driver / key-fob identity (stock i-DM)</strong> &mdash; Static RE points to VIP <code>0x0176</code> (<code>Eng_StartKey</code>) as best candidate; awaiting live in-car confirmation whether Gen-1 broadcasts per-key ID. (<a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/7" target="_blank" rel="noopener">Issue #7</a>)</li>
+              <li><strong>~100 unmapped VIP SPI car frames (doors, lights, wipers, fuel, temps, TPMS, odometer)</strong> &mdash; Real-car captures contain ~115 distinct VIP RX MsgIDs (<code>0x0100..0x01ff</code>); ~12 are decoded today. Systematic stock VBS RE &amp; promotion tracked in #8. (<a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/8" target="_blank" rel="noopener">Issue #8</a>)</li>
+              <li><strong>Wall-clock time (SNVS RTC) &amp; GNSS/GPS UTC</strong> &mdash; Linux 7.3.7 currently omits <code>CONFIG_RTC_DRV_SNVS</code> and <code>&amp;uart3</code> GNSS is disabled in DTS; bench cold-boots to <code>1970-01-01</code> (breaks TLS until synced — see <code>HARDWARE_GUIDANCE.md</code>). (<a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/22" target="_blank" rel="noopener">Issue #22</a>)</li>
+              <li><strong>Vehicle maintenance intervals, dash wrench reset &amp; i-ELOOP telemetry</strong> &mdash; Stock Mazda Connect (<code>schedmaint</code> VBS) tracks Scheduled/Tire/Oil intervals, cluster wrench reset, and i-ELOOP over VehicleBus/BCM; not yet decoded (#25). Until car-verified, track intervals locally in <code>$MZD_GUEST_DIR</code>. (<a class="cap-wire-link" href="https://github.com/aeharding/mzd-kit/issues/25" target="_blank" rel="noopener">Issue #25</a>)</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h4><span class="cap-status cap-no">Not possible on Gen-1</span></h4>
+            <ul class="cap-gap-list">
+              <li><strong>Heavy multi-pass / double-composited Wayland over 60 fps video</strong> &mdash; Vivante GC2000 uses ~97.5% of the <code>16.67 ms</code> VSync budget on live DMABUF video; keep rendering single-pass (<code>fullscreen_passes &lt;= 1</code>, <code>fullscreen_blended_passes == 0</code>). (<a class="cap-wire-link" href="#ux-invariants" data-api-anchor="#ux-invariants">HARDWARE_GUIDANCE §3</a>)</li>
+              <li><strong>Direct writes to SPI-NOR, OCOTP eFuses, eMMC <code>boot0</code>/<code>rpmb</code>, or Stock <code>mmcblk0p2</code></strong> &mdash; Permanently locked off in Linux DTS and Kconfig (<code>&amp;ecspi1</code>, <code>&amp;ocotp</code>, <code>CONFIG_MTD</code>, <code>CONFIG_NVMEM</code> disabled) to enforce zero-brick safety. (<a class="cap-wire-link" href="#zero-brick" data-api-anchor="#zero-brick">AGENTS.md §1</a>)</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    <!-- generated:site-capabilities:end -->
+  </div>
+</div>
+
+<!-- ======================================================================
+     VIEW 3: TECHNICAL API REFERENCE (ENGINEERS & CODING AGENTS)
      ====================================================================== -->
 <div id="view-api" class="view">
   <div class="api-shell">
@@ -1632,7 +2332,7 @@ cargo run --release --bin mzd-pack -- pack \
         <p>
           Low-level, deterministic automotive runtime for Mazda Connect Gen-1 (<code>i.MX6Q</code> / Vivante GC2000 / <code>800×480 @ 60 Hz</code>).
           Every <code>/run/mzd/*</code> endpoint is pure little-endian binary C-ABI + 4-byte-aligned Netlink-style TLV shared 1:1 between
-          <code>sdk/include/mzd.h</code> (C11/C++17) and <code>mzd-protocol</code> (Rust).
+          <code>sdk/include/mzd.h</code> (C11/C++17) and <code>mzd-protocol</code> (Rust). Looking for a plain-English summary first? See the <a href="#capabilities" data-goto-view="capabilities" style="color:var(--accent-ice);">Capability Catalog</a>.
         </p>
 
         <div class="metrics">
@@ -1828,19 +2528,34 @@ cargo run --release --bin mzd-pack -- pack \
           <table>
             <thead><tr><th>Offset</th><th>Size</th><th>Field</th><th>Type</th><th>Meaning</th></tr></thead>
             <tbody>
-              <tr><td class="num">0..8</td><td class="num">8 B</td><td class="mono">magic / version / size_bytes</td><td class="mono">[u8;4], u16, u16</td><td><code>"MZDS"</code> (<code>0x53445A4D</code> LE), <code>1</code>, <code>64</code></td></tr>
-              <tr><td class="num">8..12</td><td class="num">4 B</td><td class="mono">seq</td><td class="mono">AtomicU32</td><td>Seqlock counter: odd = updating, even = consistent</td></tr>
-              <tr><td class="num">12..16</td><td class="num">4 B</td><td class="mono">flags</td><td class="mono">u32</td><td><code>MZD_FLAG_*</code> bitmask (19 live status bits below)</td></tr>
-              <tr><td class="num">16..24</td><td class="num">8 B</td><td class="mono">mono_ms</td><td class="mono">u64</td><td><code>CLOCK_MONOTONIC</code> milliseconds of last write</td></tr>
-              <tr><td class="num">24..30</td><td class="num">6 B</td><td class="mono">battery_mv / speed_kph_x10 / steering_deg_x10</td><td class="mono">u16, u16, i16</td><td>12 V rail mV (&le; 20000), 0.1 km/h, signed 0.1&deg;</td></tr>
-              <tr><td class="num">30..34</td><td class="num">4 B</td><td class="mono">backlight_pct / scrim_alpha / volume / max_volume</td><td class="mono">u8 &times; 4</td><td>0..=100%, 0..=255 scrim, step, ceiling (63 Bose / 100 Std)</td></tr>
-              <tr><td class="num">34..39</td><td class="num">5 B</td><td class="mono">active_stream / gear / ignition / camera_sig / boot_phase</td><td class="mono">u8 &times; 5</td><td>Stream 0..4, Gear 0..5, Ign 0..3, Cam 0..2, Phase 0..2</td></tr>
-              <tr><td class="num">39..64</td><td class="num">25 B</td><td class="mono">_pad / _reserved[24]</td><td class="mono">u8, [u8;24]</td><td>Zero-filled for additive v1 fields</td></tr>
+              <!-- generated:site-state-shm-fields:start -->
+              <tr><td class="num">0..4</td><td class="num">4 B</td><td class="mono">magic</td><td class="mono">[u8; 4]</td><td><code>*b&quot;MZDS&quot;</code> (<code>0x5344_5A4D</code> LE)</td></tr>
+              <tr><td class="num">4..6</td><td class="num">2 B</td><td class="mono">version</td><td class="mono">u16</td><td><code>1</code></td></tr>
+              <tr><td class="num">6..8</td><td class="num">2 B</td><td class="mono">size_bytes</td><td class="mono">u16</td><td><code>64</code></td></tr>
+              <tr><td class="num">8..12</td><td class="num">4 B</td><td class="mono">seq</td><td class="mono">AtomicU32</td><td>Seqlock: <strong>odd</strong> = writer active, <strong>even</strong> = stable snapshot</td></tr>
+              <tr><td class="num">12..16</td><td class="num">4 B</td><td class="mono">flags</td><td class="mono">u32</td><td><code>MZD_FLAG_*</code> bitmask (below)</td></tr>
+              <tr><td class="num">16..24</td><td class="num">8 B</td><td class="mono">mono_ms</td><td class="mono">u64</td><td><code>CLOCK_MONOTONIC</code> ms of last write (8-byte aligned)</td></tr>
+              <tr><td class="num">24..26</td><td class="num">2 B</td><td class="mono">battery_mv</td><td class="mono">u16</td><td>Plausibility-checked 12 V rail mV (<code>0</code> = unknown/invalid; <code>&lt;= 20000</code>)</td></tr>
+              <tr><td class="num">26..28</td><td class="num">2 B</td><td class="mono">speed_kph_x10</td><td class="mono">u16</td><td>Vehicle speed (<code>0.1 km/h</code>, e.g. <code>540</code> = <code>54.0 km/h</code>)</td></tr>
+              <tr><td class="num">28..30</td><td class="num">2 B</td><td class="mono">steering_deg_x10</td><td class="mono">i16</td><td>Signed steering wheel angle (<code>0.1 deg</code>; simulator-only until #8 decodes VIP frame)</td></tr>
+              <tr><td class="num">30..31</td><td class="num">1 B</td><td class="mono">backlight_pct</td><td class="mono">u8</td><td>Normalized display brightness <code>0..=100</code> (<code>0</code> = off)</td></tr>
+              <tr><td class="num">31..32</td><td class="num">1 B</td><td class="mono">scrim_alpha</td><td class="mono">u8</td><td>Smooth 800 ms dim-to-black compositor scrim (<code>0..=255</code>)</td></tr>
+              <tr><td class="num">32..33</td><td class="num">1 B</td><td class="mono">volume</td><td class="mono">u8</td><td>Active stream hardware step (<code>0..=max_volume</code>)</td></tr>
+              <tr><td class="num">33..34</td><td class="num">1 B</td><td class="mono">max_volume</td><td class="mono">u8</td><td>Exact hardware volume ceiling (<code>63</code> TAU/Bose, <code>100</code> Standard)</td></tr>
+              <tr><td class="num">34..35</td><td class="num">1 B</td><td class="mono">active_stream</td><td class="mono">u8</td><td><code>0</code>=media, <code>1</code>=nav, <code>2</code>=voice, <code>3</code>=call, <code>4</code>=chime</td></tr>
+              <tr><td class="num">35..36</td><td class="num">1 B</td><td class="mono">gear</td><td class="mono">u8</td><td><code>0</code>=unknown, <code>1</code>=park, <code>2</code>=reverse, <code>3</code>=neutral, <code>4</code>=drive, <code>5</code>=low</td></tr>
+              <tr><td class="num">36..37</td><td class="num">1 B</td><td class="mono">ignition</td><td class="mono">u8</td><td><code>0</code>=off, <code>1</code>=acc, <code>2</code>=run, <code>3</code>=start</td></tr>
+              <tr><td class="num">37..38</td><td class="num">1 B</td><td class="mono">camera_sig_state</td><td class="mono">u8</td><td><code>0</code>=unknown, <code>1</code>=no_signal, <code>2</code>=locked</td></tr>
+              <tr><td class="num">38..39</td><td class="num">1 B</td><td class="mono">boot_phase</td><td class="mono">u8</td><td><code>0</code>=early_sock (<code>&lt; 20 ms</code>), <code>1</code>=hal_ready, <code>2</code>=normal_mode</td></tr>
+              <tr><td class="num">39..40</td><td class="num">1 B</td><td class="mono">power_phase</td><td class="mono">u8</td><td><code>0</code>=running, <code>1</code>=prewake, <code>2</code>=acc_off_debounce, <code>3</code>=power_hold, <code>4</code>=quiescing, <code>5</code>=powering_down</td></tr>
+              <tr><td class="num">40..64</td><td class="num">24 B</td><td class="mono">_reserved</td><td class="mono">[u8; 24]</td><td>Zero-filled for additive v1 fields</td></tr>
+              <!-- generated:site-state-shm-fields:end -->
             </tbody>
           </table>
         </div>
 
         <div class="pills">
+          <!-- generated:site-state-shm-flags:start -->
           <span class="pill"><b>0</b>REVERSE_GPIO</span>
           <span class="pill"><b>1</b>REVERSE_VIP</span>
           <span class="pill"><b>2</b>REVERSE_ACTIVE</span>
@@ -1862,6 +2577,7 @@ cargo run --release --bin mzd-pack -- pack \
           <span class="pill"><b>18</b>CRASH_RECOVERY</span>
           <span class="pill"><b>19</b>POWER_HOLD_ACTIVE</span>
           <span class="pill"><b>20</b>BATTERY_FRESH</span>
+          <!-- generated:site-state-shm-flags:end -->
         </div>
       </section>
 
@@ -1922,17 +2638,28 @@ cargo run --release --bin mzd-pack -- pack \
             <table>
               <thead><tr><th>Opcode</th><th>Events (<code>mzdd</code> &rarr; Guest)</th></tr></thead>
               <tbody>
-                <tr><td class="num">0x0001</td><td><code>EvtHello</code> (<code>40 B</code>) — caps (<code>+HUD</code>), <code>region</code>, <code>verified_eq_mask</code>, <code>boot1_bytes</code>, <code>verified_bcm_mask</code>, &amp; TLVs</td></tr>
-                <tr><td class="num">0x0002..03</td><td><code>EvtReverse</code>, <code>EvtCamera</code> (NTSC/PAL + lock)</td></tr>
-                <tr><td class="num">0x0004..06</td><td><code>EvtAudio</code>, <code>EvtDisplay</code>, <code>EvtPower</code></td></tr>
-                <tr><td class="num">0x0007..09</td><td><code>EvtDoorUnlockWake</code>, <code>EvtShutdownRequested</code>, <code>EvtWatchdogHeartbeat</code></td></tr>
-                <tr><td class="num">0x000A..0B</td><td><code>EvtVehicle</code> (speed/steer/gear), <code>EvtTuner</code> (RDS/HD)</td></tr>
-                <tr><td class="num">0x000C..0E</td><td><code>EvtBluetooth</code>, <code>EvtBtSspRequest</code>, <code>EvtBtSspCleared</code></td></tr>
-                <tr><td class="num">0x000F..10</td><td><code>EvtVehicleSetting</code> (typed <code>key_id</code> <code>0..=10</code>), <code>EvtLifecycle</code> (interlocks)</td></tr>
-                <tr><td class="num">0x0011</td><td><code>EvtVolumeUi</code> (<code>8 B</code>) — <code>display_stream</code>, <code>latched_stream</code>, <code>level</code>/<code>max_level</code>, <code>music_muted</code>, <code>user_initiated</code>, <code>event_origin</code> (<code>0..=3</code>)</td></tr>
-                <tr><td class="num">0x0012</td><td><code>EvtYieldDrmMaster</code> (<code>4 B</code>) — <code>reason</code> (<code>1</code>=Reverse, <code>2</code>=Recovery), <code>deadline_ms</code> (<code>150 ms</code>)</td></tr>
-                <tr><td class="num">0x0013</td><td><code>EvtFlightRecorder</code> (<code>12 B</code>) — chunked 64 KiB diagnostic ring + <code>FLIGHT_LOG</code> (<code>0x0013</code>) TLV</td></tr>
-                <tr><td class="num">0x00FF</td><td><code>Ack</code> — status + <code>PERSISTED</code> + opt <code>DETAIL_TEXT</code></td></tr>
+                <!-- generated:site-hal-events:start -->
+                <tr><td class="num">0x0001</td><td><code>EvtHello</code> (<code>40 B</code>) &mdash; caps (+HUD), region, verified EQ/BCM masks, quota &amp; TLVs</td></tr>
+                <tr><td class="num">0x0002</td><td><code>EvtReverse</code> (<code>4 B</code>) &mdash; engaged + source (gpio/vip/sim)</td></tr>
+                <tr><td class="num">0x0003</td><td><code>EvtCamera</code> (<code>4 B</code>) &mdash; signal lock, NTSC/PAL standard, power_good</td></tr>
+                <tr><td class="num">0x0004</td><td><code>EvtAudio</code> (<code>12 B</code>) &mdash; streams, latch, volumes, flags &amp; EQ_ENTRY TLVs</td></tr>
+                <tr><td class="num">0x0005</td><td><code>EvtDisplay</code> (<code>8 B</code>) &mdash; backlight %, scrim, night/screen_off/failover flags</td></tr>
+                <tr><td class="num">0x0006</td><td><code>EvtPower</code> (<code>8 B</code>) &mdash; ACC, ignition, battery_mv, power_phase &amp; freshness flags</td></tr>
+                <tr><td class="num">0x0007</td><td><code>EvtDoorUnlockWake</code> (<code>0 B</code>) &mdash; key-fob pre-wake trigger (sim-only)</td></tr>
+                <tr><td class="num">0x0008</td><td><code>EvtShutdownRequested</code> (<code>8 B</code>) &mdash; reason + 250 ms Guest flush deadline</td></tr>
+                <tr><td class="num">0x0009</td><td><code>EvtWatchdogHeartbeat</code> (<code>16 B</code>) &mdash; DO_WDI / VIP heartbeat seq + uptime_ms</td></tr>
+                <tr><td class="num">0x000A</td><td><code>EvtVehicle</code> (<code>12 B</code>) &mdash; speed, dimmer/night (steer/gear/brake sim-only)</td></tr>
+                <tr><td class="num">0x000B</td><td><code>EvtTuner</code> (<code>12 B</code>) &mdash; FM/AM frequency, signal, stereo &amp; RDS TLVs</td></tr>
+                <tr><td class="num">0x000C</td><td><code>EvtBluetooth</code> (<code>8 B</code>) &mdash; adapter state, bonded devices &amp; fault TLV</td></tr>
+                <tr><td class="num">0x000D</td><td><code>EvtBtSspRequest</code> (<code>4 B</code>) &mdash; 6-digit Bluetooth SSP passkey confirmation</td></tr>
+                <tr><td class="num">0x000E</td><td><code>EvtBtSspCleared</code> (<code>0 B</code>) &mdash; dismiss active SSP prompt</td></tr>
+                <tr><td class="num">0x000F</td><td><code>EvtVehicleSetting</code> (<code>8 B</code>) &mdash; typed BCM vehicle setting update (key_id 0..=10)</td></tr>
+                <tr><td class="num">0x0010</td><td><code>EvtLifecycle</code> (<code>8 B</code>) &mdash; storage backing &amp; revert/update interlocks</td></tr>
+                <tr><td class="num">0x0011</td><td><code>EvtVolumeUi</code> (<code>8 B</code>) &mdash; normalized volume event (origin 0..=3, user_initiated)</td></tr>
+                <tr><td class="num">0x0012</td><td><code>EvtYieldDrmMaster</code> (<code>4 B</code>) &mdash; cooperative DRM drop request (150 ms budget)</td></tr>
+                <tr><td class="num">0x0013</td><td><code>EvtFlightRecorder</code> (<code>12 B</code>) &mdash; chunked 64 KiB diagnostic ring + FLIGHT_LOG TLV</td></tr>
+                <tr><td class="num">0x00FF</td><td><code>Ack</code> (<code>0 B</code>) &mdash; status, correlation id, PERSISTED &amp; opt DETAIL_TEXT</td></tr>
+                <!-- generated:site-hal-events:end -->
               </tbody>
             </table>
           </div>
@@ -1941,16 +2668,47 @@ cargo run --release --bin mzd-pack -- pack \
             <table>
               <thead><tr><th>Opcode</th><th>Commands (Guest &rarr; <code>mzdd</code>)</th></tr></thead>
               <tbody>
-                <tr><td class="num">0x0100..05</td><td><code>SetVolume</code>, <code>AdjustVolume</code>, <code>SetMute</code>, <code>AudioFocus</code>, <code>VolumeHudHold</code>, <code>SetEq</code></td></tr>
-                <tr><td class="num">0x0110..15</td><td><code>SetBrightness</code>, <code>Step</code>, <code>NightMode</code>, <code>ScreenOff</code>, <code>Timeout</code>, <code>ClaimDrmMaster</code></td></tr>
-                <tr><td class="num">0x0116..17</td><td><code>SetNightTrim</code> (<code>-5..=+5</code>), <code>DrmYielded</code> (<code>0 B</code>)</td></tr>
-                <tr><td class="num">0x0120..21</td><td><code>TuneRadio</code> (FM/AM kHz), <code>SeekRadio</code></td></tr>
-                <tr><td class="num">0x0130..32</td><td><code>SetHudNav</code>, <code>SetHudBrightness</code>, <code>ClearHud</code> (fail-closed)</td></tr>
-                <tr><td class="num">0x0140</td><td><code>SetVehicleSetting</code> (typed <code>key_id</code> <code>0..=10</code>, range &amp; Reverse-guarded)</td></tr>
-                <tr><td class="num">0x0150..57</td><td><code>BtStartPairing</code>..<code>ClearAll</code> (<code>0x0150..56</code>), <code>SetRadioCoex</code> (<code>0x0157</code>, <code>wifi_priority</code>)</td></tr>
-                <tr><td class="num">0x0160..68</td><td><code>PowerHold</code>, <code>GuestReady</code> (<code>4 B</code> <code>caps</code>), <code>PowerdownReady</code>, <code>Heartbeat</code>, <code>SyncStorage</code>, <code>RebootStock</code>, <code>Uninstall</code>, <code>UsbUpdate</code>, <code>DumpFlightRec</code> (<code>0x0168</code>)</td></tr>
-                <tr><td class="num">0x0170</td><td><code>CameraTestPattern</code></td></tr>
-                <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code> — simulator only (<code>mzd-vm</code>; real <code>mzdd</code> returns <code>Unsupported</code>)</td></tr>
+                <!-- generated:site-hal-commands:start -->
+                <tr><td class="num">0x0100</td><td><code>CmdSetVolume</code> &mdash; set absolute volume (0..=max_volume)</td></tr>
+                <tr><td class="num">0x0101</td><td><code>CmdAdjustVolume</code> &mdash; relative volume step on active latched stream</td></tr>
+                <tr><td class="num">0x0102</td><td><code>CmdSetMute</code> &mdash; music-only mute (preserves active Nav/Call latch)</td></tr>
+                <tr><td class="num">0x0103</td><td><code>CmdSetAudioFocus</code> &mdash; claim/release stream focus (auto mic bias)</td></tr>
+                <tr><td class="num">0x0104</td><td><code>CmdSetVolumeHudHold</code> &mdash; hold active prompt stream latch for HUD</td></tr>
+                <tr><td class="num">0x0105</td><td><code>CmdSetEq</code> &mdash; set Bose/Std EQ param (0..=6)</td></tr>
+                <tr><td class="num">0x0110</td><td><code>CmdSetBrightness</code> &mdash; set backlight 0..=100% (Stock PWM curves)</td></tr>
+                <tr><td class="num">0x0111</td><td><code>CmdSetBrightnessStep</code> &mdash; set Stock 11-step Day trim (-5..=+5)</td></tr>
+                <tr><td class="num">0x0112</td><td><code>CmdSetNightMode</code> &mdash; set day/night policy (auto/day/night)</td></tr>
+                <tr><td class="num">0x0113</td><td><code>CmdSetScreenOff</code> &mdash; smooth 800 ms dim-to-black (auto-wakes)</td></tr>
+                <tr><td class="num">0x0114</td><td><code>CmdSetScreenOffTimeout</code> &mdash; auto-dim timeout (u16 s) + wake-on-nav option</td></tr>
+                <tr><td class="num">0x0115</td><td><code>CmdClaimDrmMaster</code> &mdash; atomically yield mzdd DRM failover to Guest</td></tr>
+                <tr><td class="num">0x0116</td><td><code>CmdSetNightTrimStep</code> &mdash; set Stock Night curve trim (-5..=+5)</td></tr>
+                <tr><td class="num">0x0117</td><td><code>CmdDrmYielded</code> &mdash; confirm DRM master dropped (SO_PEERCRED)</td></tr>
+                <tr><td class="num">0x0120</td><td><code>CmdTuneRadio</code> &mdash; direct tune FM/AM frequency in kHz</td></tr>
+                <tr><td class="num">0x0121</td><td><code>CmdSeekRadio</code> &mdash; hardware TAU seek up or down</td></tr>
+                <tr><td class="num">0x0130</td><td><code>CmdSetHudNav</code> &mdash; ADD HUD turn-by-turn guidance (fail-closed)</td></tr>
+                <tr><td class="num">0x0131</td><td><code>CmdSetHudBrightness</code> &mdash; ADD HUD brightness 0..=100% (fail-closed)</td></tr>
+                <tr><td class="num">0x0132</td><td><code>CmdClearHud</code> &mdash; clear active ADD HUD guidance</td></tr>
+                <tr><td class="num">0x0140</td><td><code>CmdSetVehicleSetting</code> &mdash; write typed BCM vehicle setting (fail-closed)</td></tr>
+                <tr><td class="num">0x0150</td><td><code>CmdBtStartPairing</code> &mdash; open 120 s BT pairing + force bt_coex_state=1</td></tr>
+                <tr><td class="num">0x0151</td><td><code>CmdBtCancelPairing</code> &mdash; cancel BT pairing &amp; clear BT_PAIRING_ACTIVE</td></tr>
+                <tr><td class="num">0x0152</td><td><code>CmdBtRespondSsp</code> &mdash; accept/reject 6-digit Bluetooth SSP prompt</td></tr>
+                <tr><td class="num">0x0153</td><td><code>CmdBtConnect</code> &mdash; connect bonded Bluetooth device</td></tr>
+                <tr><td class="num">0x0154</td><td><code>CmdBtDisconnect</code> &mdash; disconnect Bluetooth device</td></tr>
+                <tr><td class="num">0x0155</td><td><code>CmdBtForget</code> &mdash; remove Bluetooth bond</td></tr>
+                <tr><td class="num">0x0156</td><td><code>CmdBtClearAll</code> &mdash; clear all Bluetooth bonds on hci0</td></tr>
+                <tr><td class="num">0x0157</td><td><code>CmdSetRadioCoex</code> &mdash; single-writer wl12xx/bt_coex_state control</td></tr>
+                <tr><td class="num">0x0160</td><td><code>CmdPowerHold</code> &mdash; request bounded post-ACC power hold (&lt;= 50 s)</td></tr>
+                <tr><td class="num">0x0161</td><td><code>CmdGuestReady</code> &mdash; declare Guest ready (caps); mzdd writes healthy</td></tr>
+                <tr><td class="num">0x0162</td><td><code>CmdPowerdownReady</code> &mdash; confirm Guest flushed storage within 250 ms</td></tr>
+                <tr><td class="num">0x0163</td><td><code>CmdGuestHeartbeat</code> &mdash; optional 1 Hz Guest liveness ping</td></tr>
+                <tr><td class="num">0x0164</td><td><code>CmdSyncGuestStorage</code> &mdash; flush $MZD_GUEST_DIR to backing store</td></tr>
+                <tr><td class="num">0x0165</td><td><code>CmdRebootStock</code> &mdash; interlock-guarded reboot to Stock OS</td></tr>
+                <tr><td class="num">0x0166</td><td><code>CmdUninstall</code> &mdash; interlock-guarded bit-exact factory uninstall</td></tr>
+                <tr><td class="num">0x0167</td><td><code>CmdUsbUpdate</code> &mdash; interlock-guarded USB update trigger</td></tr>
+                <tr><td class="num">0x0168</td><td><code>CmdDumpFlightRecorder</code> &mdash; stream 64 KiB flight-recorder ring (0x0013)</td></tr>
+                <tr><td class="num">0x0170</td><td><code>CmdCameraTestPattern</code> &mdash; bench diagnostic camera test pattern</td></tr>
+                <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code> &mdash; simulator-only inject (real mzdd -&gt; Unsupported)</td></tr>
+                <!-- generated:site-hal-commands:end -->
               </tbody>
             </table>
           </div>
@@ -2208,29 +2966,37 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
     }
   }
 
+  function isCapabilitiesHash(h) {
+    if (!h) return false;
+    var key = h.toLowerCase();
+    if (key === '#capabilities' || key.indexOf('#cap-') === 0) return true;
+    try {
+      return Boolean(document.querySelector('#view-capabilities ' + h));
+    } catch (_) {
+      return false;
+    }
+  }
+
   function setView(viewName, updateHash) {
-    var isApi = (viewName === 'api');
-    var ov = document.getElementById('view-overview');
-    var api = document.getElementById('view-api');
-    if (ov) {
-      if (isApi) ov.classList.remove('active'); else ov.classList.add('active');
-    }
-    if (api) {
-      if (isApi) api.classList.add('active'); else api.classList.remove('active');
-    }
+    var mode = (viewName === 'api' || viewName === 'capabilities') ? viewName : 'overview';
+    var views = {
+      overview: document.getElementById('view-overview'),
+      capabilities: document.getElementById('view-capabilities'),
+      api: document.getElementById('view-api')
+    };
+    Object.keys(views).forEach(function (k) {
+      if (!views[k]) return;
+      if (k === mode) views[k].classList.add('active'); else views[k].classList.remove('active');
+    });
     var btns = document.querySelectorAll('.mode-btn');
     for (var i = 0; i < btns.length; i++) {
       var btn = btns[i];
-      var active = btn.getAttribute('data-view') === (isApi ? 'api' : 'overview');
-      if (active) {
-        btn.classList.add('active');
-      } else {
-        btn.classList.remove('active');
-      }
+      var active = btn.getAttribute('data-view') === mode;
+      if (active) btn.classList.add('active'); else btn.classList.remove('active');
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
     }
     if (updateHash) {
-      var targetHash = isApi ? '#api' : '#overview';
+      var targetHash = mode === 'api' ? '#api' : (mode === 'capabilities' ? '#capabilities' : '#overview');
       if (window.location.hash !== targetHash) {
         history.replaceState(null, '', targetHash);
       }
@@ -2249,6 +3015,16 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
           setTimeout(function () { el.scrollIntoView({ behavior: 'auto' }); }, 10);
         }
       } catch (_) {}
+    } else if (isCapabilitiesHash(h)) {
+      setView('capabilities', false);
+      if (h && h.toLowerCase() !== '#capabilities') {
+        try {
+          var capEl = document.querySelector(h);
+          if (capEl) {
+            setTimeout(function () { capEl.scrollIntoView({ behavior: 'auto' }); }, 10);
+          }
+        } catch (_) {}
+      }
     } else {
       setView('overview', false);
       if (h && h.toLowerCase() !== '#overview') {
@@ -2274,6 +3050,78 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
       setView(el.getAttribute('data-goto-view'), true);
     });
   });
+
+  // Wire-detail deep links inside Capabilities tab -> jump straight into API Reference section
+  document.querySelectorAll('[data-api-anchor]').forEach(function (a) {
+    a.addEventListener('click', function (e) {
+      var anchor = a.getAttribute('data-api-anchor');
+      if (!anchor) return;
+      e.preventDefault();
+      setView('api', false);
+      if (window.location.hash !== anchor) {
+        history.pushState(null, '', anchor);
+      }
+      try {
+        var target = document.querySelector(anchor);
+        if (target) {
+          setTimeout(function () { target.scrollIntoView({ behavior: 'smooth' }); }, 10);
+        }
+      } catch (_) {}
+    });
+  });
+
+  // Capabilities status filter pills + instant search (zero dependencies)
+  (function () {
+    var activeStatus = 'all';
+    var searchInput = document.getElementById('capSearch');
+    var emptyMsg = document.getElementById('capEmpty');
+    var filterBtns = document.querySelectorAll('[data-cap-filter]');
+    var domains = document.querySelectorAll('.cap-domain');
+
+    function applyCapFilter() {
+      var q = searchInput ? searchInput.value.trim().toLowerCase() : '';
+      var totalVisible = 0;
+      domains.forEach(function (sec) {
+        var rows = sec.querySelectorAll('.cap-row');
+        var secVisible = 0;
+        rows.forEach(function (row) {
+          var st = row.getAttribute('data-status') || '';
+          var hay = row.getAttribute('data-search') || '';
+          var okStatus = (activeStatus === 'all' || st === activeStatus);
+          var okSearch = (!q || hay.indexOf(q) !== -1);
+          var show = okStatus && okSearch;
+          row.style.display = show ? '' : 'none';
+          if (show) secVisible++;
+        });
+        sec.style.display = secVisible > 0 ? '' : 'none';
+        var countEl = sec.querySelector('.cap-domain-count');
+        if (countEl) countEl.textContent = String(secVisible);
+        totalVisible += secVisible;
+      });
+      if (emptyMsg) emptyMsg.hidden = totalVisible > 0;
+    }
+
+    filterBtns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        activeStatus = btn.getAttribute('data-cap-filter') || 'all';
+        filterBtns.forEach(function (b) {
+          var isAct = (b === btn);
+          b.classList.toggle('active', isAct);
+          b.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+        });
+        applyCapFilter();
+      });
+    });
+    if (searchInput) {
+      searchInput.addEventListener('input', applyCapFilter);
+      searchInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && searchInput.value !== '') {
+          searchInput.value = '';
+          applyCapFilter();
+        }
+      });
+    }
+  })();
 
   window.addEventListener('hashchange', applyHash);
   window.addEventListener('popstate', applyHash);

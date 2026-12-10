@@ -1,0 +1,2700 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Single-source-of-truth capability & wire metadata catalog for `mzd-kit` (`PROTOCOL_V1`).
+//!
+//! Pure `const` `&'static str` + `Copy` enum tables (zero `serde`, zero extra dependencies,
+//! zero `unsafe`) used by `cargo xtask docs` to generate and drift-check:
+//! - `docs/CAPABILITIES.md` (human-scannable capability catalog organized by domain)
+//! - `docs/PROTOCOL_V1.md` (exact `state.shm` fields/flags, `hal.sock` events/commands, EQ, & BCM tables)
+//! - `docs/site/index.html` (`Capabilities` tab & `API Reference` generated tables)
+//!
+//! Completeness is enforced at compile time via exhaustive `match`es over `HalOpcode`, `HalEvent`,
+//! `HalCommand`, `InputKind`, `RotaryId`, `CarKey`, `AudioEqParam`, `VehicleSettingKey`,
+//! `StateShmField`, `StateShmFlag`, and `CapabilityId` — plus struct destructuring and `offset_of!`
+//! proofs against [`MzdStateShm`].
+
+use crate::hal::{AudioEqParam, HalCommand, HalEvent, HalOpcode, VehicleSettingKey};
+use crate::input::{CarKey, InputKind, RotaryId};
+use crate::shm::{MzdFlags, MzdStateShm};
+use std::mem::{offset_of, size_of};
+
+/// Human-facing capability domain (organized by what an OS author cares about, not socket/opcode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CapabilityDomain {
+    DisplayAndBacklight,
+    DriverInput,
+    AudioAndBoseEq,
+    FmAmRadio,
+    BackupCamera,
+    VehicleTelemetry,
+    VehicleSettingsAndHud,
+    PowerIgnitionAndBattery,
+    BluetoothAndWifiCoex,
+    OptionalCarPlaySidecar,
+    StorageAndDiagnostics,
+}
+
+impl CapabilityDomain {
+    pub const ALL: &'static [Self] = &[
+        Self::DisplayAndBacklight,
+        Self::DriverInput,
+        Self::AudioAndBoseEq,
+        Self::FmAmRadio,
+        Self::BackupCamera,
+        Self::VehicleTelemetry,
+        Self::VehicleSettingsAndHud,
+        Self::PowerIgnitionAndBattery,
+        Self::BluetoothAndWifiCoex,
+        Self::OptionalCarPlaySidecar,
+        Self::StorageAndDiagnostics,
+    ];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::DisplayAndBacklight => "Display & Backlight",
+            Self::DriverInput => "Driver Input (Commander, Touch & SWC)",
+            Self::AudioAndBoseEq => "Audio & Bose EQ",
+            Self::FmAmRadio => "FM/AM Radio",
+            Self::BackupCamera => "Backup Camera (FMVSS 111)",
+            Self::VehicleTelemetry => "Vehicle Telemetry",
+            Self::VehicleSettingsAndHud => "Vehicle Settings (BCM) & ADD HUD",
+            Self::PowerIgnitionAndBattery => "Power, Ignition & Battery",
+            Self::BluetoothAndWifiCoex => "Bluetooth & Wi-Fi Coex",
+            Self::OptionalCarPlaySidecar => "Optional CarPlay Sidecar (cprxd)",
+            Self::StorageAndDiagnostics => "Storage & Diagnostics",
+        }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::DisplayAndBacklight => "display-and-backlight",
+            Self::DriverInput => "driver-input",
+            Self::AudioAndBoseEq => "audio-and-bose-eq",
+            Self::FmAmRadio => "fm-am-radio",
+            Self::BackupCamera => "backup-camera",
+            Self::VehicleTelemetry => "vehicle-telemetry",
+            Self::VehicleSettingsAndHud => "vehicle-settings-and-hud",
+            Self::PowerIgnitionAndBattery => "power-ignition-and-battery",
+            Self::BluetoothAndWifiCoex => "bluetooth-and-wifi-coex",
+            Self::OptionalCarPlaySidecar => "optional-carplay-sidecar",
+            Self::StorageAndDiagnostics => "storage-and-diagnostics",
+        }
+    }
+
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::DisplayAndBacklight => {
+                "Direct 800x480 @ 60 Hz DRM/GBM/GLES2 output, Stock 74.00.324A LVDS PWM curves, night trim, and DRM handover."
+            }
+            Self::DriverInput => {
+                "100 Hz LVDS capacitive multi-touch, center-console Commander dial, and steering-wheel controls."
+            }
+            Self::AudioAndBoseEq => {
+                "Multi-stream Bose/TAU volume, music-only mute, mic bias, and 7-parameter DSP EQ."
+            }
+            Self::FmAmRadio => {
+                "Direct FM/AM tuning in kHz, hardware TAU seek, and RS-485 UART5 RDS metadata."
+            }
+            Self::BackupCamera => {
+                "Dual-source GPIO43 + VIP Reverse detection, ADV7182/IPU2 60p zero-copy DMABUF video, and crash-proof DRM failover."
+            }
+            Self::VehicleTelemetry => {
+                "Live vehicle bus observations, honest unverified-signal caveats, and unmapped VIP frame gaps."
+            }
+            Self::VehicleSettingsAndHud => {
+                "Fail-closed BCM vehicle customization schema and Active Driving Display (ADD) turn-by-turn HUD."
+            }
+            Self::PowerIgnitionAndBattery => {
+                "12 V battery rail telemetry, ACC-OFF quiesce window, hardware watchdog, and boot readiness."
+            }
+            Self::BluetoothAndWifiCoex => {
+                "Single-writer TI WL1285Q SoftGemini BT/Wi-Fi coexistence and Bluetooth pairing/device management."
+            }
+            Self::OptionalCarPlaySidecar => {
+                "Zero-copy CODA960 H.264 hardware decode and the quarantined aeharding/cprxd wireless CarPlay sidecar."
+            }
+            Self::StorageAndDiagnostics => {
+                "Crash-safe Guest storage, safe Stock revert/update interlocks, flight recorder, and zero-brick boundaries."
+            }
+        }
+    }
+}
+
+/// Direction of communication between the car (Layer 1) and the Guest OS (Layer 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CapabilityDirection {
+    /// Polled snapshot readable by the Guest (`state.shm`).
+    CarToOsRead,
+    /// Asynchronous push event delivered to the Guest (`input.sock`, `hal.sock`, `camera.sock`).
+    CarToOsEvent,
+    /// Command or media payload written by the Guest (`hal.sock`, `vpu-stream.sock`, DRM).
+    OsToCarWrite,
+    /// Both car-to-OS observations/events and OS-to-car commands.
+    Bidirectional,
+}
+
+impl CapabilityDirection {
+    pub const fn markdown_label(self) -> &'static str {
+        match self {
+            Self::CarToOsRead => "Car → OS (read)",
+            Self::CarToOsEvent => "Car → OS (event)",
+            Self::OsToCarWrite => "OS → Car (write)",
+            Self::Bidirectional => "Bidirectional",
+        }
+    }
+
+    pub const fn site_chip(self) -> &'static str {
+        match self {
+            Self::CarToOsRead => "L1 → Guest (read)",
+            Self::CarToOsEvent => "L1 → Guest (event)",
+            Self::OsToCarWrite => "Guest → L1 (write)",
+            Self::Bidirectional => "Bidirectional",
+        }
+    }
+}
+
+/// Honest 5-tier verification status (Design Principle #6: "Be explicit about what's proven").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VerificationStatus {
+    /// Proven on real Mazda Connect Gen-1 car hardware with an in-repo trace/test receipt.
+    VerifiedOnCar,
+    /// Proven on real Mazda Connect Gen-1 bench CMU silicon (no vehicle CAN/BCM) with in-repo evidence.
+    VerifiedOnBench,
+    /// Implemented in `mzd-vm` / `mzdd-sim` only; not yet confirmed on car or bench hardware.
+    SimulatorOnly,
+    /// Known to exist in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit`.
+    KnownInStockNotDecoded,
+    /// Physically impossible or permanently disallowed by zero-brick invariants on Gen-1 hardware.
+    NotPossibleOnGen1,
+}
+
+impl VerificationStatus {
+    pub const ALL: &'static [Self] = &[
+        Self::VerifiedOnCar,
+        Self::VerifiedOnBench,
+        Self::SimulatorOnly,
+        Self::KnownInStockNotDecoded,
+        Self::NotPossibleOnGen1,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VerifiedOnCar => "Verified on car",
+            Self::VerifiedOnBench => "Verified on bench",
+            Self::SimulatorOnly => "Simulator only",
+            Self::KnownInStockNotDecoded => "Known in stock, not yet decoded",
+            Self::NotPossibleOnGen1 => "Not possible on Gen-1",
+        }
+    }
+
+    pub const fn filter_key(self) -> &'static str {
+        match self {
+            Self::VerifiedOnCar => "car",
+            Self::VerifiedOnBench => "bench",
+            Self::SimulatorOnly => "sim",
+            Self::KnownInStockNotDecoded => "stock-gap",
+            Self::NotPossibleOnGen1 => "not-possible",
+        }
+    }
+
+    pub const fn requires_evidence(self) -> bool {
+        matches!(self, Self::VerifiedOnCar | Self::VerifiedOnBench)
+    }
+
+    pub const fn is_gap(self) -> bool {
+        matches!(self, Self::KnownInStockNotDecoded | Self::NotPossibleOnGen1)
+    }
+}
+
+/// In-repo trace replay, unit test, or hardware driver receipt backing a verified status claim.
+///
+/// Checked against real repository files and verbatim symbol existence by `xtask` tests and
+/// `cargo xtask docs --check`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VerificationEvidence {
+    /// Path relative to the repository root (e.g. `"mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs"`).
+    pub file: &'static str,
+    /// Exact symbol or test function signature present in `file`.
+    pub symbol: &'static str,
+}
+
+/// Typed link from a human capability row down to the wire spec, companion guide, or issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WireRef {
+    /// Anchor inside `docs/PROTOCOL_V1.md` and the `#view-api` tab of `docs/site/index.html`.
+    Protocol {
+        label: &'static str,
+        protocol_anchor: &'static str,
+        site_anchor: &'static str,
+    },
+    /// Companion guide relative to `docs/` (with optional site anchor).
+    Doc {
+        label: &'static str,
+        doc_rel_path: &'static str,
+        site_anchor: Option<&'static str>,
+    },
+    /// GitHub tracking issue in `aeharding/mzd-kit`.
+    Issue { label: &'static str, number: u32 },
+}
+
+/// Stable identifier for every human-readable row in [`ALL_CAPABILITIES`].
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CapabilityId {
+    // 1. Display & Backlight
+    DisplayDirectDrm,
+    DisplayBacklightControl,
+    DisplayDrmFailoverHandover,
+    DisplaySimFramebuffer,
+    DisplayHeavyMultiPassCompositing,
+    // 2. Driver Input
+    InputLvdsTouch,
+    InputCommanderAndButtons,
+    InputVolumeKnobAndSwc,
+    InputEscapeHatchChord,
+    // 3. Audio & Bose EQ
+    AudioVolumeAndMute,
+    AudioFocusAndMicBias,
+    AudioBoseEq,
+    // 4. FM/AM Radio
+    RadioTuneAndSeek,
+    RadioTunerAndRdsStatus,
+    // 5. Backup Camera
+    CameraReverseInterlock,
+    CameraLiveVideoStreams,
+    CameraBenchTestPattern,
+    // 6. Vehicle Telemetry
+    TelemetryVehicleSpeed,
+    TelemetryIlluminationDimmer,
+    TelemetrySteeringAngle,
+    TelemetryGearAndParkingBrake,
+    TelemetryDriverKeyIdentity,
+    TelemetryUnmappedVipFrames,
+    TelemetryWallClockAndGpsUtc,
+    TelemetryCanMaintenanceReset,
+    // 7. Vehicle Settings & ADD HUD
+    VehicleSettingsBcm,
+    ActiveDrivingDisplayHud,
+    // 8. Power, Ignition & Battery
+    PowerBatteryVoltage,
+    PowerAccIgnitionAndQuiesce,
+    PowerWatchdogAndReadiness,
+    PowerDoorUnlockPrewake,
+    // 9. Bluetooth & Wi-Fi Coex
+    RadioCoexSingleWriter,
+    BluetoothPairingAndDevices,
+    // 10. Optional CarPlay Sidecar
+    VideoCoda960Decode,
+    CarPlaySidecarCprxd,
+    // 11. Storage & Diagnostics
+    ProtocolHandshakeAndAcks,
+    StorageGuestPersistence,
+    LifecycleStockRevertAndUpdate,
+    DiagnosticsFlightRecorder,
+    DiagnosticsSimInject,
+    StorageProtectedInternalFlash,
+}
+
+/// Human-readable capability catalog entry rendered into `docs/CAPABILITIES.md` and the docs site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapabilityEntry {
+    pub id: CapabilityId,
+    pub domain: CapabilityDomain,
+    pub title: &'static str,
+    pub direction: CapabilityDirection,
+    pub status: VerificationStatus,
+    pub notes: &'static str,
+    pub wire_ref: WireRef,
+    pub evidence: Option<VerificationEvidence>,
+    /// Optional executable `/run/mzd/*` scenario symbol in
+    /// `sdk/crates/mzd-conformance/tests/contract_conformance.rs` verified by `xtask`.
+    pub conformance_scenario: Option<&'static str>,
+}
+
+/// Ordered list of every human capability row (100% exhaustive against [`CapabilityId`]).
+pub const ALL_CAPABILITIES: &[CapabilityId] = &[
+    // Display & Backlight
+    CapabilityId::DisplayDirectDrm,
+    CapabilityId::DisplayBacklightControl,
+    CapabilityId::DisplayDrmFailoverHandover,
+    CapabilityId::DisplaySimFramebuffer,
+    CapabilityId::DisplayHeavyMultiPassCompositing,
+    // Driver Input
+    CapabilityId::InputLvdsTouch,
+    CapabilityId::InputCommanderAndButtons,
+    CapabilityId::InputVolumeKnobAndSwc,
+    CapabilityId::InputEscapeHatchChord,
+    // Audio & Bose EQ
+    CapabilityId::AudioVolumeAndMute,
+    CapabilityId::AudioFocusAndMicBias,
+    CapabilityId::AudioBoseEq,
+    // FM/AM Radio
+    CapabilityId::RadioTuneAndSeek,
+    CapabilityId::RadioTunerAndRdsStatus,
+    // Backup Camera
+    CapabilityId::CameraReverseInterlock,
+    CapabilityId::CameraLiveVideoStreams,
+    CapabilityId::CameraBenchTestPattern,
+    // Vehicle Telemetry
+    CapabilityId::TelemetryVehicleSpeed,
+    CapabilityId::TelemetryIlluminationDimmer,
+    CapabilityId::TelemetrySteeringAngle,
+    CapabilityId::TelemetryGearAndParkingBrake,
+    CapabilityId::TelemetryDriverKeyIdentity,
+    CapabilityId::TelemetryUnmappedVipFrames,
+    CapabilityId::TelemetryWallClockAndGpsUtc,
+    CapabilityId::TelemetryCanMaintenanceReset,
+    // Vehicle Settings & ADD HUD
+    CapabilityId::VehicleSettingsBcm,
+    CapabilityId::ActiveDrivingDisplayHud,
+    // Power, Ignition & Battery
+    CapabilityId::PowerBatteryVoltage,
+    CapabilityId::PowerAccIgnitionAndQuiesce,
+    CapabilityId::PowerWatchdogAndReadiness,
+    CapabilityId::PowerDoorUnlockPrewake,
+    // Bluetooth & Wi-Fi Coex
+    CapabilityId::RadioCoexSingleWriter,
+    CapabilityId::BluetoothPairingAndDevices,
+    // Optional CarPlay Sidecar
+    CapabilityId::VideoCoda960Decode,
+    CapabilityId::CarPlaySidecarCprxd,
+    // Storage & Diagnostics
+    CapabilityId::ProtocolHandshakeAndAcks,
+    CapabilityId::StorageGuestPersistence,
+    CapabilityId::LifecycleStockRevertAndUpdate,
+    CapabilityId::DiagnosticsFlightRecorder,
+    CapabilityId::DiagnosticsSimInject,
+    CapabilityId::StorageProtectedInternalFlash,
+];
+
+const EV_GOLDEN_CAR_TRACE: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    symbol: "fn replay_sanitized_mazda3_gen1_golden_silicon_trace",
+};
+
+const EV_COLD_BOOT_TRACE: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    symbol: "fn replay_cold_boot_handshake_acc_only_0x00e2_and_bose_0x019b_boot_burst_deglitching",
+};
+
+const EV_VIP_CODEC_MAP: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    symbol: "fn vip_frame_codec_command_encoder_and_switch_map",
+};
+
+const EV_LVDS_TOUCH: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/lvds_uart.rs",
+    symbol: "fn touch_frame_decodes_zero_alloc_batch",
+};
+
+const EV_BACKLIGHT_CURVES: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzdd-core/src/backlight.rs",
+    symbol: "fn stock_74_00_324a_curves_map_normalized_percent_verbatim",
+};
+
+const EV_AUDIO_EQ: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzdd-core/src/audio.rs",
+    symbol: "fn audio_controller_enforces_bose_eq_music_mute_and_mic_bias",
+};
+
+const EV_COEX_WL12XX: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/linux_hw.rs",
+    symbol: "pub fn write_wl12xx_bt_coex",
+};
+
+const EV_RDS_RS485: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/linux_hw.rs",
+    symbol: "pub struct Rs485RdsPort",
+};
+
+const EV_ESCAPE_INTERLOCKS: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzdd-core/src/power.rs",
+    symbol: "fn interlocks_and_escape_hatch_and_camera_power_policy",
+};
+
+const EV_FLIGHT_REC: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzdd-core/src/flight.rs",
+    symbol: "fn flight_recorder_enforces_64k_cap_and_chunks_cleanly",
+};
+
+const EV_CAM_DMABUF: VerificationEvidence = VerificationEvidence {
+    file: "bsp/daemons/mzd-cam/test_cam_dmabuf_ipc.c",
+    symbol: "test_six_buffer_vdic_60p_vsync_headroom",
+};
+
+const EV_VPU_DMABUF: VerificationEvidence = VerificationEvidence {
+    file: "sdk/crates/mzd-dmabuf-egl/src/lib.rs",
+    symbol: "fn e2e_stream_connects_registers_presents_releases_and_restarts_cleanly",
+};
+
+const EV_PERSIST_BOOT1: VerificationEvidence = VerificationEvidence {
+    file: "bsp/daemons/mzd-persist/src/boot1.rs",
+    symbol: "fn full_boot1_runtime_sync_and_zero_write_restore_preserves_vaults_psk_tz_and_shaders",
+};
+
+const EV_LIFECYCLE_REVERT: VerificationEvidence = VerificationEvidence {
+    file: "boot/crates/mzd-option-a2-ffx00/tests/option_a2_tests.rs",
+    symbol: "fn phase2b_pid1_flash_helper_update_and_uninstall_round_trip",
+};
+
+const EV_CPRXD_LAYER: VerificationEvidence = VerificationEvidence {
+    file: "bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh",
+    symbol: "CPRX_RUN_DIR",
+};
+
+const EV_VIP_TELEMETRY_RX: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    symbol: "MSG_WHEEL_SPEED",
+};
+
+const EV_VIP_ILLUM_RX: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    symbol: "MSG_CAN_DAY_MODE",
+};
+
+const EV_CAM_TEST_PATTERN: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzdd-core/src/engine.rs",
+    symbol: "HalCommand::CameraTestPattern",
+};
+
+/// Return the canonical [`CapabilityEntry`] for any [`CapabilityId`] (exhaustive match).
+pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
+    match id {
+        // 1. Display & Backlight
+        CapabilityId::DisplayDirectDrm => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::DisplayAndBacklight,
+            title: "Direct 800x480 @ 60 Hz DRM/GBM/GLES2 display",
+            direction: CapabilityDirection::OsToCarWrite,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Open `$MZD_DRM_DEVICE` (or use `mzd-display`); never hardcode `/dev/dri/card0` (`etnaviv` probes `card0` before `imx-drm` claims `card1`).",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §1",
+                protocol_anchor: "1-what-lives-in-runmzd-layer-1-only-0750-l1-binds-all",
+                site_anchor: "endpoints",
+            },
+            evidence: Some(EV_GOLDEN_CAR_TRACE),
+            conformance_scenario: None,
+        },
+        CapabilityId::DisplayBacklightControl => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::DisplayAndBacklight,
+            title: "LVDS backlight, Day/Night curves, night trim & screen-off",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Normalized `0..=100%`, Stock `74.00.324A` 11-step Day/Night curves, night trim `-5..=+5`, smooth `800 ms` screen-off dim, unbounded `u16` auto-dim timeout, and Reverse brightness floors.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.3 (0x0110..0x0116)",
+                protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_BACKLIGHT_CURVES),
+            conformance_scenario: Some(
+                "fn scenario_display_brightness_steps_night_trim_auto_mode_and_unbounded_timeout",
+            ),
+        },
+        CapabilityId::DisplayDrmFailoverHandover => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::DisplayAndBacklight,
+            title: "Cooperative DRM yield & crash-proof Reverse failover",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Default Guests (`caps=0`) yield DRM within `150 ms` on Reverse so `mzdd` renders `camera.shm` directly; `CmdClaimDrmMaster` atomically hands DRM back to the Guest.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §3 & §6.2 (0x0012, 0x0115/17)",
+                protocol_anchor: "3-hard-timing-ceilings--safe-by-default-fmvss-111-model",
+                site_anchor: "timing",
+            },
+            evidence: Some(EV_GOLDEN_CAR_TRACE),
+            conformance_scenario: Some(
+                "fn scenario_reverse_drm_handover_default_guest_cooperative_yield_and_150ms_timeout",
+            ),
+        },
+        CapabilityId::DisplaySimFramebuffer => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::DisplayAndBacklight,
+            title: "Simulator display framebuffer (`$MZD_SIM_DISPLAY_SHM`)",
+            direction: CapabilityDirection::OsToCarWrite,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Language-agnostic `800x480` 2-slot `XRGB8888`/`RGBA8888` SHM created only by `mzd-vm` for GUI & headless PNG screenshots; never exists on car hardware.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §7.4",
+                protocol_anchor: "74-simulator-only-display-shared-memory-mzd_sim_display_shm",
+                site_anchor: "endpoints",
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+        CapabilityId::DisplayHeavyMultiPassCompositing => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::DisplayAndBacklight,
+            title: "Heavy multi-pass / double-composited Wayland over 60 fps video",
+            direction: CapabilityDirection::OsToCarWrite,
+            status: VerificationStatus::NotPossibleOnGen1,
+            notes: "Vivante GC2000 uses ~97.5% of the `16.67 ms` VSync budget on live DMABUF video; keep rendering single-pass (`fullscreen_passes <= 1`, `fullscreen_blended_passes == 0`).",
+            wire_ref: WireRef::Doc {
+                label: "HARDWARE_GUIDANCE §3",
+                doc_rel_path: "HARDWARE_GUIDANCE.md#3-enclosed-dashboard-thermal-cpu--1-gib-ram-discipline",
+                site_anchor: Some("ux-invariants"),
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+
+        // 2. Driver Input
+        CapabilityId::InputLvdsTouch => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::DriverInput,
+            title: "100 Hz LVDS capacitive multi-touch (4 slots, 800x480)",
+            direction: CapabilityDirection::CarToOsEvent,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "16-byte binary `input.sock` packets decoded from `/dev/ttymxc0` checksummed touch frames (`Down`, `Move`, `Up`, `Cancel`).",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §5",
+                protocol_anchor: "5-runmzdinputsock--16-byte-binary-input-stream--5-µs",
+                site_anchor: "input-sock",
+            },
+            evidence: Some(EV_LVDS_TOUCH),
+            conformance_scenario: None,
+        },
+        CapabilityId::InputCommanderAndButtons => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::DriverInput,
+            title: "Commander rotary dial, 4-way bump/push & console keys",
+            direction: CapabilityDirection::CarToOsEvent,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Center-console Commander rotary (`delta`), Push/Up/Down/Left/Right, plus `Nav`, `Home`, `Music`, `Back`, and `Favorites` keys.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §5",
+                protocol_anchor: "5-runmzdinputsock--16-byte-binary-input-stream--5-µs",
+                site_anchor: "input-sock",
+            },
+            evidence: Some(EV_VIP_CODEC_MAP),
+            conformance_scenario: None,
+        },
+        CapabilityId::InputVolumeKnobAndSwc => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::DriverInput,
+            title: "Volume knob & steering-wheel controls (SWC)",
+            direction: CapabilityDirection::CarToOsEvent,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Volume knob & SWC Vol±/Mute are consumed strictly below the API by L1 into `state.shm` + `EvtAudio` + `EvtVolumeUi` (never emitted raw on `input.sock`); Track/Voice/Call keys stream on `input.sock`.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §5 & §6.6",
+                protocol_anchor: "5-runmzdinputsock--16-byte-binary-input-stream--5-µs",
+                site_anchor: "input-sock",
+            },
+            evidence: Some(EV_COLD_BOOT_TRACE),
+            conformance_scenario: Some(
+                "fn scenario_volume_up_3_via_knob_updates_shm_and_volume_ui_without_raw_input",
+            ),
+        },
+        CapabilityId::InputEscapeHatchChord => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::DriverInput,
+            title: "Hardware `Back + Nav` (5 s) Stock Mazda escape chord",
+            direction: CapabilityDirection::CarToOsEvent,
+            status: VerificationStatus::VerifiedOnBench,
+            notes: "Monitored inside `mzdd` regardless of Guest state; safely reboots back into Stock Mazda Connect if a Guest hangs.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §3",
+                protocol_anchor: "3-hard-timing-ceilings--safe-by-default-fmvss-111-model",
+                site_anchor: "timing",
+            },
+            evidence: Some(EV_ESCAPE_INTERLOCKS),
+            conformance_scenario: None,
+        },
+
+        // 3. Audio & Bose EQ
+        CapabilityId::AudioVolumeAndMute => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::AudioAndBoseEq,
+            title: "Multi-stream Bose/TAU volume, music-only mute & `EvtVolumeUi`",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Independent `Media`/`Nav`/`Voice`/`Call`/`Chime` volumes (`0..=63` Bose, `0..=100` Std); `mzdd` suppresses `500 ms` `0x019b` boot bursts & echoes (`EvtVolumeUi.user_initiated == false`).",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.6",
+                protocol_anchor: "66-audio-bose-eq-evtvolumeui-and-night-trim-ranges",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_GOLDEN_CAR_TRACE),
+            conformance_scenario: Some(
+                "fn scenario_swc_volume_and_music_only_mute_preserve_nav_latch_without_raw_input",
+            ),
+        },
+        CapabilityId::AudioFocusAndMicBias => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::AudioAndBoseEq,
+            title: "Audio focus priority, ducking & hands-free mic bias",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Priority `Call > Voice > Nav|Chime > Media`; `Call`/`Voice` automatically enables `MSG_MIC_PWR_EN` (`0x004a`); `180 ms` post-nav silence hold.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.3 (0x0103) & §6.6",
+                protocol_anchor: "66-audio-bose-eq-evtvolumeui-and-night-trim-ranges",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_AUDIO_EQ),
+            conformance_scenario: None,
+        },
+        CapabilityId::AudioBoseEq => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::AudioAndBoseEq,
+            title: "Bose & Standard 7-parameter DSP EQ (`CmdSetEq`)",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Canonical bounds in `mzd-protocol`: Bass/Treble (`-6..=+6`), Fade/Balance (`-8..=+8`), SpeedVolume (`0..=7`), plus Bose-only Centerpoint & AudioPilot (`0..=1`); inspect `EvtHello.verified_eq_mask`.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.6",
+                protocol_anchor: "66-audio-bose-eq-evtvolumeui-and-night-trim-ranges",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_AUDIO_EQ),
+            conformance_scenario: Some(
+                "fn scenario_audio_eq_canonical_ranges_bose_gating_and_reverse_inhibit",
+            ),
+        },
+
+        // 4. FM/AM Radio
+        CapabilityId::RadioTuneAndSeek => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::FmAmRadio,
+            title: "Direct FM/AM tune (kHz) & hardware TAU seek",
+            direction: CapabilityDirection::OsToCarWrite,
+            status: VerificationStatus::VerifiedOnBench,
+            notes: "VIP `0x01A1`/`0x0192` wire encoding + canonical regional grids (`RadioBand::region_grid`: NA silicon-verified, EU/JP enforced by `EvtHello.region`); live bus TX currently opt-in (`bus_tx_enabled`).",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.5",
+                protocol_anchor: "65-fmam-radio-units-band-bounds-and-commands",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_VIP_CODEC_MAP),
+            conformance_scenario: Some("fn scenario_tuner_na_bounds_and_seek"),
+        },
+        CapabilityId::RadioTunerAndRdsStatus => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::FmAmRadio,
+            title: "Tuner state & RS-485 UART5 RDS metadata (`PS`/`RT`/`PTY`)",
+            direction: CapabilityDirection::CarToOsEvent,
+            status: VerificationStatus::VerifiedOnBench,
+            notes: "`EvtTuner` reports band, kHz, signal, stereo, and provisional `/dev/ttymxc4` RS-485 RDS strings; HD subchannel currently simulator-only.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.2 (0x000B) & §6.5",
+                protocol_anchor: "65-fmam-radio-units-band-bounds-and-commands",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_RDS_RS485),
+            conformance_scenario: None,
+        },
+
+        // 5. Backup Camera
+        CapabilityId::CameraReverseInterlock => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::BackupCamera,
+            title: "Dual-source Reverse detection (`GPIO43` + VIP) & camera keep-warm",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "`< 50 ns` `state.shm` `REVERSE_ACTIVE` + `EvtReverse`, `0x004b` camera power keep-warm; opt-in `CAP_REVERSE_RENDER=1` Guests are trusted while connected with immediate `0 ms` crash failover.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §3 & §4",
+                protocol_anchor: "3-hard-timing-ceilings--safe-by-default-fmvss-111-model",
+                site_anchor: "timing",
+            },
+            evidence: Some(EV_GOLDEN_CAR_TRACE),
+            conformance_scenario: Some(
+                "fn scenario_reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_claim",
+            ),
+        },
+        CapabilityId::CameraLiveVideoStreams => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::BackupCamera,
+            title: "Zero-copy 60p VDIC camera DMABUFs (`camera.sock`) & failover ring (`camera.shm`)",
+            direction: CapabilityDirection::CarToOsEvent,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "ADV7182/IPU2 `800x480` `RG16` DMABUF frames (4 weave / 6 VDIC 60p), `EvtCamera` NTSC/PAL lock status, plus `camera.shm` RGB565 crash-failover ring.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §7.1 & §7.2",
+                protocol_anchor: "7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock",
+                site_anchor: "dmabuf",
+            },
+            evidence: Some(EV_CAM_DMABUF),
+            conformance_scenario: None,
+        },
+        CapabilityId::CameraBenchTestPattern => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::BackupCamera,
+            title: "Diagnostic camera test pattern (`CmdCameraTestPattern`)",
+            direction: CapabilityDirection::OsToCarWrite,
+            status: VerificationStatus::VerifiedOnBench,
+            notes: "Bench diagnostic helper only; `mzdd` rejects with `InhibitedByReverse` / `BlockedByInterlock` in Reverse or while moving.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.3 (0x0170)",
+                protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_CAM_TEST_PATTERN),
+            conformance_scenario: None,
+        },
+
+        // 6. Vehicle Telemetry
+        CapabilityId::TelemetryVehicleSpeed => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::VehicleTelemetry,
+            title: "Vehicle speed (`0.1 km/h`, VIP `0x0100`)",
+            direction: CapabilityDirection::CarToOsRead,
+            status: VerificationStatus::VerifiedOnBench,
+            notes: "Decoded from VIP `0x0100` into `state.shm.speed_kph_x10` and `EvtVehicle`; treat `0` as stationary only alongside ACC/battery checks.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §4 (26..28) & §6.2 (0x000A)",
+                protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
+                site_anchor: "state-shm",
+            },
+            evidence: Some(EV_VIP_TELEMETRY_RX),
+            conformance_scenario: None,
+        },
+        CapabilityId::TelemetryIlluminationDimmer => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::VehicleTelemetry,
+            title: "Headlight day/night illumination & cluster dimmer (VIP `0x00e0`)",
+            direction: CapabilityDirection::CarToOsEvent,
+            status: VerificationStatus::VerifiedOnBench,
+            notes: "Decoded from VIP `0x00e0` into `EvtVehicle.night_mode` / `dimmer_level` and `state.shm` `NIGHT_MODE` when policy is `Auto`.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.2 (0x000A)",
+                protocol_anchor: "62-events-mzdd--guest-0x00010x0013--0x00ff",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_VIP_ILLUM_RX),
+            conformance_scenario: None,
+        },
+        CapabilityId::TelemetrySteeringAngle => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::VehicleTelemetry,
+            title: "Steering wheel angle (`0.1 deg`, `steering_deg_x10`)",
+            direction: CapabilityDirection::CarToOsRead,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Wire field exists in `state.shm` (`28..30`) and `EvtVehicle`, populated in `mzd-vm` for Reverse-guide testing; real-car VIP MsgID not yet decoded (#8).",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §4 (28..30)",
+                protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
+                site_anchor: "state-shm",
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+        CapabilityId::TelemetryGearAndParkingBrake => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::VehicleTelemetry,
+            title: "PRNDL gear & parking brake (`gear`, `PARKING_BRAKE`)",
+            direction: CapabilityDirection::CarToOsRead,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Not reliably confirmed emitted on Gen-1 (6MT & trim variance); never gate safety interlocks on them — use `REVERSE_ACTIVE` for Reverse and keep `ign_run` separate from `acc_on`.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §4 (35, bit 13)",
+                protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
+                site_anchor: "state-shm",
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+        CapabilityId::TelemetryDriverKeyIdentity => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::VehicleTelemetry,
+            title: "Driver / key-fob identity (stock i-DM)",
+            direction: CapabilityDirection::CarToOsRead,
+            status: VerificationStatus::KnownInStockNotDecoded,
+            notes: "Static RE points to VIP `0x0176` (`Eng_StartKey`) as best candidate; awaiting live in-car confirmation whether Gen-1 broadcasts per-key ID.",
+            wire_ref: WireRef::Issue {
+                label: "Issue #7",
+                number: 7,
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+        CapabilityId::TelemetryUnmappedVipFrames => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::VehicleTelemetry,
+            title: "~100 unmapped VIP SPI car frames (doors, lights, wipers, fuel, temps, TPMS, odometer)",
+            direction: CapabilityDirection::CarToOsRead,
+            status: VerificationStatus::KnownInStockNotDecoded,
+            notes: "Real-car captures contain ~115 distinct VIP RX MsgIDs (`0x0100..0x01ff`); ~12 are decoded today. Systematic stock VBS RE & promotion tracked in #8.",
+            wire_ref: WireRef::Issue {
+                label: "Issue #8",
+                number: 8,
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+        CapabilityId::TelemetryWallClockAndGpsUtc => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::VehicleTelemetry,
+            title: "Wall-clock time (SNVS RTC) & GNSS/GPS UTC",
+            direction: CapabilityDirection::CarToOsRead,
+            status: VerificationStatus::KnownInStockNotDecoded,
+            notes: "Linux 7.3.7 currently omits `CONFIG_RTC_DRV_SNVS` and `&uart3` GNSS is disabled in DTS; bench cold-boots to `1970-01-01` (breaks TLS until synced — see `HARDWARE_GUIDANCE.md`).",
+            wire_ref: WireRef::Issue {
+                label: "Issue #22",
+                number: 22,
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+        CapabilityId::TelemetryCanMaintenanceReset => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::VehicleTelemetry,
+            title: "Vehicle maintenance intervals, dash wrench reset & i-ELOOP telemetry",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::KnownInStockNotDecoded,
+            notes: "Stock Mazda Connect (`schedmaint` VBS) tracks Scheduled/Tire/Oil intervals, cluster wrench reset, and i-ELOOP over VehicleBus/BCM; not yet decoded (#25). Until car-verified, track intervals locally in `$MZD_GUEST_DIR`.",
+            wire_ref: WireRef::Issue {
+                label: "Issue #25",
+                number: 25,
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+
+        // 7. Vehicle Settings & ADD HUD
+        CapabilityId::VehicleSettingsBcm => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::VehicleSettingsAndHud,
+            title: "BCM vehicle customization settings (`key_id 1..=10`)",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Typed schema covers walk-away lock, 3-blink turn signal, auto headlights, rain wipers, door locks, and HUD offsets; `mzdd` fails closed (`Unsupported`, `verified_bcm_mask = 0`) until trim-verified.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.7",
+                protocol_anchor: "67-vehicle-settings-schema-and-maintenance-reminders",
+                site_anchor: "hal-sock",
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+        CapabilityId::ActiveDrivingDisplayHud => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::VehicleSettingsAndHud,
+            title: "Active Driving Display (ADD) turn-by-turn HUD & brightness",
+            direction: CapabilityDirection::OsToCarWrite,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "`CmdSetHudNav`, `CmdSetHudBrightness`, and `CmdClearHud` enforce TBT exclusivity and fail closed (`Unsupported`) until verified on an ADD-equipped trim.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.3 (0x0130..0x0132)",
+                protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
+                site_anchor: "hal-sock",
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+
+        // 8. Power, Ignition & Battery
+        CapabilityId::PowerBatteryVoltage => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::PowerIgnitionAndBattery,
+            title: "12 V battery rail voltage (`battery_mv`, ATOD `0x0080`/`0x0081`)",
+            direction: CapabilityDirection::CarToOsRead,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Plausibility-checked (`5.0..=20.0 V`, `0` = unknown) with `BATTERY_FRESH` (`15 s` TTL), polled every `5 s` on VIP ATOD channel 3; guards flash/revert interlocks.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §4 (24..26) & §6.2 (0x0006)",
+                protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
+                site_anchor: "state-shm",
+            },
+            evidence: Some(EV_GOLDEN_CAR_TRACE),
+            conformance_scenario: None,
+        },
+        CapabilityId::PowerAccIgnitionAndQuiesce => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::PowerIgnitionAndBattery,
+            title: "ACC/ignition state, `power_phase`, crank-sag debounce & ACC-OFF quiesce",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Distinguishes ACC-only (`0x00e2 = [0x00]`) from genuine ACC-OFF (`0x0041 = [0x02]` + 6 s debounce), reports `power_phase` (`0..=5`) & `POWER_HOLD_ACTIVE`; `250 ms` flush budget inside `410 ms` USB cut; `CmdPowerHold <= 50 s`.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §3 & §6.2 (0x0006, 0x0008)",
+                protocol_anchor: "3-hard-timing-ceilings--safe-by-default-fmvss-111-model",
+                site_anchor: "timing",
+            },
+            evidence: Some(EV_GOLDEN_CAR_TRACE),
+            conformance_scenario: Some(
+                "fn scenario_acc_off_shutdown_request_powerdown_ready_and_reverse_power_inhibit",
+            ),
+        },
+        CapabilityId::PowerWatchdogAndReadiness => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::PowerIgnitionAndBattery,
+            title: "Hardware watchdog (`DO_WDI` + VIP `0x0030`) & `CmdGuestReady`",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "`mzdd` feeds `400 ms` `DO_WDI` + VIP heartbeat unconditionally, writes `/run/mzd/healthy` on `CmdGuestReady` (keeping `/run/mzd` read-only to Guests), and tracks optional `CmdGuestHeartbeat`.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §3 & §6.3 (0x0161, 0x0163)",
+                protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_GOLDEN_CAR_TRACE),
+            conformance_scenario: None,
+        },
+        CapabilityId::PowerDoorUnlockPrewake => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::PowerIgnitionAndBattery,
+            title: "Door-unlock / key-fob stealth pre-wake (`EvtDoorUnlockWake`)",
+            direction: CapabilityDirection::CarToOsEvent,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "State machine (`PREWAKE_ACTIVE`, `STEALTH_DARK`) implemented in `mzdd-core`, but real-car VIP unlock trigger is unverified (#10; bench CMU has no BCM/CAN).",
+            wire_ref: WireRef::Issue {
+                label: "Issue #10",
+                number: 10,
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+
+        // 9. Bluetooth & Wi-Fi Coex
+        CapabilityId::RadioCoexSingleWriter => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::BluetoothAndWifiCoex,
+            title: "WL1285Q single-writer BT/Wi-Fi coex (`CmdSetRadioCoex`)",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnBench,
+            notes: "`mzdd` is the sole writer of `wl12xx/bt_coex_state`; `CmdBtStartPairing` unconditionally forces `bt_coex_state = 1` and sets `BT_PAIRING_ACTIVE`.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.3 (0x0157) & §8",
+                protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_COEX_WL12XX),
+            conformance_scenario: Some(
+                "fn scenario_bluetooth_pairing_coex_override_and_unicast_flight_recorder",
+            ),
+        },
+        CapabilityId::BluetoothPairingAndDevices => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::BluetoothAndWifiCoex,
+            title: "BlueZ pairing, 6-digit SSP & bonded device control",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Protocol opcodes (`0x000C..0x000E`, `0x0150..0x0156`) and `mzdd-core` state machine work in simulator; live BlueZ D-Bus adapter wiring in `mzdd` is still pending.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.2 (0x000C..0E) & §6.3 (0x0150..56)",
+                protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
+                site_anchor: "hal-sock",
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+
+        // 10. Optional CarPlay Sidecar
+        CapabilityId::VideoCoda960Decode => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::OptionalCarPlaySidecar,
+            title: "Zero-copy CODA960 H.264 hardware decode (`video.sock`)",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Feed H.264 Annex-B into `/run/mzd/vpu-stream.sock` and bind zero-copy `NV12`/`YU12` DMABUF textures from `/run/mzd/video.sock` at 60 fps via `mzd-dmabuf-egl`.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §7.1 & §7.3",
+                protocol_anchor: "7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock",
+                site_anchor: "dmabuf",
+            },
+            evidence: Some(EV_VPU_DMABUF),
+            conformance_scenario: None,
+        },
+        CapabilityId::CarPlaySidecarCprxd => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::OptionalCarPlaySidecar,
+            title: "Wireless CarPlay receiver sidecar (`aeharding/cprxd`)",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Optional pinned `mzd-pack` layer quarantined in `/run/cprxd/{control,hid}.sock` (zero JSON in `/run/mzd/*`); streams H.264 to `vpu-stream.sock`.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §8",
+                protocol_anchor: "8-optional-external-carplay-sidecar-runcprxd--quarantined-outside-mzd-kit",
+                site_anchor: "endpoints",
+            },
+            evidence: Some(EV_CPRXD_LAYER),
+            conformance_scenario: None,
+        },
+
+        // 11. Storage & Diagnostics
+        CapabilityId::ProtocolHandshakeAndAcks => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::StorageAndDiagnostics,
+            title: "Capability handshake (`EvtHello`), `Ack` & `state.shm` seqlock",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "`EvtHello` advertises board ID, display size, region, verified EQ/BCM masks, and Guest storage quota; `< 50 ns` lock-free `MZDS` seqlock mirrors hot state.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §4 & §6.1",
+                protocol_anchor: "61-frame-header-mzdhalhdr--struct-mzd_hal_hdr-16-b-le--tlv-framing",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_GOLDEN_CAR_TRACE),
+            conformance_scenario: Some(
+                "fn scenario_connect_burst_hello_capabilities_and_unknown_opcode",
+            ),
+        },
+        CapabilityId::StorageGuestPersistence => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::StorageAndDiagnostics,
+            title: "Isolated crash-safe Guest storage (`$MZD_GUEST_DIR`)",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "`mzd-persist` syncs small atomic user preferences to Live-USB or double-buffered CRC32 `mmcblk0boot1` (`CmdSyncGuestStorage`); keep logs/bulk caches off eMMC (see `HARDWARE_GUIDANCE.md`).",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §9",
+                protocol_anchor: "9-guest-storage-varlibmzdguestid--migration-map",
+                site_anchor: "endpoints",
+            },
+            evidence: Some(EV_PERSIST_BOOT1),
+            conformance_scenario: None,
+        },
+        CapabilityId::LifecycleStockRevertAndUpdate => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::StorageAndDiagnostics,
+            title: "Interlock-guarded Stock reboot, bit-exact uninstall & USB update",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnBench,
+            notes: "`EvtLifecycle` + `CmdRebootStock` / `CmdUninstall` / `CmdUsbUpdate` enforce stationary, `ACC_ON`, `>= 11.8 V`, non-Reverse, and verified-backup interlocks.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.2 (0x0010) & §6.3 (0x0165..67)",
+                protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_LIFECYCLE_REVERT),
+            conformance_scenario: None,
+        },
+        CapabilityId::DiagnosticsFlightRecorder => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::StorageAndDiagnostics,
+            title: "64 KiB diagnostic flight recorder (`CmdDumpFlightRecorder`)",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::VerifiedOnBench,
+            notes: "Streams bounded `64 KiB` Layer-1 ring via chunked `EvtFlightRecorder` frames (`mzdctl diag`) and sweeps Guest logs via `MZD_DRIVE_DIAG`.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.2 (0x0013) & §6.3 (0x0168)",
+                protocol_anchor: "62-events-mzdd--guest-0x00010x0013--0x00ff",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_FLIGHT_REC),
+            conformance_scenario: Some(
+                "fn scenario_bluetooth_pairing_coex_override_and_unicast_flight_recorder",
+            ),
+        },
+        CapabilityId::DiagnosticsSimInject => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::StorageAndDiagnostics,
+            title: "Simulator hardware signal injection (`CmdSimInject` `0x0F00`)",
+            direction: CapabilityDirection::OsToCarWrite,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Drives Reverse, ACC, battery, vehicle, tuner, camera, and input in `mzd-vm` / `mzdd-sim`; real hardware `mzdd` always fails closed with `AckStatus::Unsupported`.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.3 (0x0F00)",
+                protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
+                site_anchor: "hal-sock",
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+        CapabilityId::StorageProtectedInternalFlash => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::StorageAndDiagnostics,
+            title: "Direct writes to SPI-NOR, OCOTP eFuses, eMMC `boot0`/`rpmb`, or Stock `mmcblk0p2`",
+            direction: CapabilityDirection::OsToCarWrite,
+            status: VerificationStatus::NotPossibleOnGen1,
+            notes: "Permanently locked off in Linux DTS and Kconfig (`&ecspi1`, `&ocotp`, `CONFIG_MTD`, `CONFIG_NVMEM` disabled) to enforce zero-brick safety.",
+            wire_ref: WireRef::Doc {
+                label: "AGENTS.md §1",
+                doc_rel_path: "../AGENTS.md#1-zero-brick-hardware-invariants-non-negotiable",
+                site_anchor: Some("zero-brick"),
+            },
+            evidence: None,
+            conformance_scenario: None,
+        },
+    }
+}
+
+// ── 1. Exhaustive `state.shm` Field & Flag Metadata ──────────────────────────
+
+// Compile-time completeness guard: adding or renaming ANY field on `MzdStateShm`
+// without updating `StateShmField` and `state_shm_field_meta` fails to compile.
+const _: fn(&MzdStateShm) = |s| {
+    let MzdStateShm {
+        magic: _,
+        version: _,
+        size_bytes: _,
+        seq: _,
+        flags: _,
+        mono_ms: _,
+        battery_mv: _,
+        speed_kph_x10: _,
+        steering_deg_x10: _,
+        backlight_pct: _,
+        scrim_alpha: _,
+        volume: _,
+        max_volume: _,
+        active_stream: _,
+        gear: _,
+        ignition: _,
+        camera_sig_state: _,
+        boot_phase: _,
+        power_phase: _,
+        _reserved: _,
+    } = s;
+};
+
+/// Every byte-exact field of `MzdStateShm` (`struct mzd_state_shm`, 64 bytes).
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StateShmField {
+    Magic,
+    Version,
+    SizeBytes,
+    Seq,
+    Flags,
+    MonoMs,
+    BatteryMv,
+    SpeedKphX10,
+    SteeringDegX10,
+    BacklightPct,
+    ScrimAlpha,
+    Volume,
+    MaxVolume,
+    ActiveStream,
+    Gear,
+    Ignition,
+    CameraSigState,
+    BootPhase,
+    PowerPhase,
+    Reserved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateShmFieldMeta {
+    pub field: StateShmField,
+    pub name: &'static str,
+    pub offset: usize,
+    pub size: usize,
+    pub wire_type: &'static str,
+    pub meaning: &'static str,
+    /// `None` only for `_reserved` bytes.
+    pub capability: Option<CapabilityId>,
+}
+
+pub const ALL_STATE_SHM_FIELDS: &[StateShmField] = &[
+    StateShmField::Magic,
+    StateShmField::Version,
+    StateShmField::SizeBytes,
+    StateShmField::Seq,
+    StateShmField::Flags,
+    StateShmField::MonoMs,
+    StateShmField::BatteryMv,
+    StateShmField::SpeedKphX10,
+    StateShmField::SteeringDegX10,
+    StateShmField::BacklightPct,
+    StateShmField::ScrimAlpha,
+    StateShmField::Volume,
+    StateShmField::MaxVolume,
+    StateShmField::ActiveStream,
+    StateShmField::Gear,
+    StateShmField::Ignition,
+    StateShmField::CameraSigState,
+    StateShmField::BootPhase,
+    StateShmField::PowerPhase,
+    StateShmField::Reserved,
+];
+
+pub const fn state_shm_field_meta(field: StateShmField) -> StateShmFieldMeta {
+    match field {
+        StateShmField::Magic => StateShmFieldMeta {
+            field,
+            name: "magic",
+            offset: offset_of!(MzdStateShm, magic),
+            size: size_of::<[u8; 4]>(),
+            wire_type: "[u8; 4]",
+            meaning: "`*b\"MZDS\"` (`0x5344_5A4D` LE)",
+            capability: Some(CapabilityId::ProtocolHandshakeAndAcks),
+        },
+        StateShmField::Version => StateShmFieldMeta {
+            field,
+            name: "version",
+            offset: offset_of!(MzdStateShm, version),
+            size: size_of::<u16>(),
+            wire_type: "u16",
+            meaning: "`1`",
+            capability: Some(CapabilityId::ProtocolHandshakeAndAcks),
+        },
+        StateShmField::SizeBytes => StateShmFieldMeta {
+            field,
+            name: "size_bytes",
+            offset: offset_of!(MzdStateShm, size_bytes),
+            size: size_of::<u16>(),
+            wire_type: "u16",
+            meaning: "`64`",
+            capability: Some(CapabilityId::ProtocolHandshakeAndAcks),
+        },
+        StateShmField::Seq => StateShmFieldMeta {
+            field,
+            name: "seq",
+            offset: offset_of!(MzdStateShm, seq),
+            size: size_of::<u32>(),
+            wire_type: "AtomicU32",
+            meaning: "Seqlock: **odd** = writer active, **even** = stable snapshot",
+            capability: Some(CapabilityId::ProtocolHandshakeAndAcks),
+        },
+        StateShmField::Flags => StateShmFieldMeta {
+            field,
+            name: "flags",
+            offset: offset_of!(MzdStateShm, flags),
+            size: size_of::<u32>(),
+            wire_type: "u32",
+            meaning: "`MZD_FLAG_*` bitmask (below)",
+            capability: Some(CapabilityId::ProtocolHandshakeAndAcks),
+        },
+        StateShmField::MonoMs => StateShmFieldMeta {
+            field,
+            name: "mono_ms",
+            offset: offset_of!(MzdStateShm, mono_ms),
+            size: size_of::<u64>(),
+            wire_type: "u64",
+            meaning: "`CLOCK_MONOTONIC` ms of last write (8-byte aligned)",
+            capability: Some(CapabilityId::ProtocolHandshakeAndAcks),
+        },
+        StateShmField::BatteryMv => StateShmFieldMeta {
+            field,
+            name: "battery_mv",
+            offset: offset_of!(MzdStateShm, battery_mv),
+            size: size_of::<u16>(),
+            wire_type: "u16",
+            meaning: "Plausibility-checked 12 V rail mV (`0` = unknown/invalid; `<= 20000`)",
+            capability: Some(CapabilityId::PowerBatteryVoltage),
+        },
+        StateShmField::SpeedKphX10 => StateShmFieldMeta {
+            field,
+            name: "speed_kph_x10",
+            offset: offset_of!(MzdStateShm, speed_kph_x10),
+            size: size_of::<u16>(),
+            wire_type: "u16",
+            meaning: "Vehicle speed (`0.1 km/h`, e.g. `540` = `54.0 km/h`)",
+            capability: Some(CapabilityId::TelemetryVehicleSpeed),
+        },
+        StateShmField::SteeringDegX10 => StateShmFieldMeta {
+            field,
+            name: "steering_deg_x10",
+            offset: offset_of!(MzdStateShm, steering_deg_x10),
+            size: size_of::<i16>(),
+            wire_type: "i16",
+            meaning:
+                "Signed steering wheel angle (`0.1 deg`; simulator-only until #8 decodes VIP frame)",
+            capability: Some(CapabilityId::TelemetrySteeringAngle),
+        },
+        StateShmField::BacklightPct => StateShmFieldMeta {
+            field,
+            name: "backlight_pct",
+            offset: offset_of!(MzdStateShm, backlight_pct),
+            size: size_of::<u8>(),
+            wire_type: "u8",
+            meaning: "Normalized display brightness `0..=100` (`0` = off)",
+            capability: Some(CapabilityId::DisplayBacklightControl),
+        },
+        StateShmField::ScrimAlpha => StateShmFieldMeta {
+            field,
+            name: "scrim_alpha",
+            offset: offset_of!(MzdStateShm, scrim_alpha),
+            size: size_of::<u8>(),
+            wire_type: "u8",
+            meaning: "Smooth 800 ms dim-to-black compositor scrim (`0..=255`)",
+            capability: Some(CapabilityId::DisplayBacklightControl),
+        },
+        StateShmField::Volume => StateShmFieldMeta {
+            field,
+            name: "volume",
+            offset: offset_of!(MzdStateShm, volume),
+            size: size_of::<u8>(),
+            wire_type: "u8",
+            meaning: "Active stream hardware step (`0..=max_volume`)",
+            capability: Some(CapabilityId::AudioVolumeAndMute),
+        },
+        StateShmField::MaxVolume => StateShmFieldMeta {
+            field,
+            name: "max_volume",
+            offset: offset_of!(MzdStateShm, max_volume),
+            size: size_of::<u8>(),
+            wire_type: "u8",
+            meaning: "Exact hardware volume ceiling (`63` TAU/Bose, `100` Standard)",
+            capability: Some(CapabilityId::AudioVolumeAndMute),
+        },
+        StateShmField::ActiveStream => StateShmFieldMeta {
+            field,
+            name: "active_stream",
+            offset: offset_of!(MzdStateShm, active_stream),
+            size: size_of::<u8>(),
+            wire_type: "u8",
+            meaning: "`0`=media, `1`=nav, `2`=voice, `3`=call, `4`=chime",
+            capability: Some(CapabilityId::AudioVolumeAndMute),
+        },
+        StateShmField::Gear => StateShmFieldMeta {
+            field,
+            name: "gear",
+            offset: offset_of!(MzdStateShm, gear),
+            size: size_of::<u8>(),
+            wire_type: "u8",
+            meaning: "`0`=unknown, `1`=park, `2`=reverse, `3`=neutral, `4`=drive, `5`=low",
+            capability: Some(CapabilityId::TelemetryGearAndParkingBrake),
+        },
+        StateShmField::Ignition => StateShmFieldMeta {
+            field,
+            name: "ignition",
+            offset: offset_of!(MzdStateShm, ignition),
+            size: size_of::<u8>(),
+            wire_type: "u8",
+            meaning: "`0`=off, `1`=acc, `2`=run, `3`=start",
+            capability: Some(CapabilityId::PowerAccIgnitionAndQuiesce),
+        },
+        StateShmField::CameraSigState => StateShmFieldMeta {
+            field,
+            name: "camera_sig_state",
+            offset: offset_of!(MzdStateShm, camera_sig_state),
+            size: size_of::<u8>(),
+            wire_type: "u8",
+            meaning: "`0`=unknown, `1`=no_signal, `2`=locked",
+            capability: Some(CapabilityId::CameraLiveVideoStreams),
+        },
+        StateShmField::BootPhase => StateShmFieldMeta {
+            field,
+            name: "boot_phase",
+            offset: offset_of!(MzdStateShm, boot_phase),
+            size: size_of::<u8>(),
+            wire_type: "u8",
+            meaning: "`0`=early_sock (`< 20 ms`), `1`=hal_ready, `2`=normal_mode",
+            capability: Some(CapabilityId::PowerWatchdogAndReadiness),
+        },
+        StateShmField::PowerPhase => StateShmFieldMeta {
+            field,
+            name: "power_phase",
+            offset: offset_of!(MzdStateShm, power_phase),
+            size: size_of::<u8>(),
+            wire_type: "u8",
+            meaning:
+                "`0`=running, `1`=prewake, `2`=acc_off_debounce, `3`=power_hold, `4`=quiescing, `5`=powering_down",
+            capability: Some(CapabilityId::PowerAccIgnitionAndQuiesce),
+        },
+        StateShmField::Reserved => StateShmFieldMeta {
+            field,
+            name: "_reserved",
+            offset: offset_of!(MzdStateShm, _reserved),
+            size: size_of::<[u8; 24]>(),
+            wire_type: "[u8; 24]",
+            meaning: "Zero-filled for additive v1 fields",
+            capability: None,
+        },
+    }
+}
+
+/// Every defined bit in `MzdStateShm::flags` (`MzdFlags::*`).
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StateShmFlag {
+    ReverseGpio,
+    ReverseVip,
+    ReverseActive,
+    AccOn,
+    StealthDark,
+    NightMode,
+    ScreenOff,
+    Muted,
+    BoseAmp,
+    DrmFailover,
+    PrewakeActive,
+    Quiescing,
+    HalReady,
+    ParkingBrake,
+    Ducked,
+    CameraLocked,
+    GuestReady,
+    BtPairingActive,
+    CrashRecovery,
+    PowerHoldActive,
+    BatteryFresh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateShmFlagMeta {
+    pub flag: StateShmFlag,
+    pub bit: u8,
+    pub name: &'static str,
+    pub note: Option<&'static str>,
+    pub capability: CapabilityId,
+}
+
+pub const ALL_STATE_SHM_FLAGS: &[StateShmFlag] = &[
+    StateShmFlag::ReverseGpio,
+    StateShmFlag::ReverseVip,
+    StateShmFlag::ReverseActive,
+    StateShmFlag::AccOn,
+    StateShmFlag::StealthDark,
+    StateShmFlag::NightMode,
+    StateShmFlag::ScreenOff,
+    StateShmFlag::Muted,
+    StateShmFlag::BoseAmp,
+    StateShmFlag::DrmFailover,
+    StateShmFlag::PrewakeActive,
+    StateShmFlag::Quiescing,
+    StateShmFlag::HalReady,
+    StateShmFlag::ParkingBrake,
+    StateShmFlag::Ducked,
+    StateShmFlag::CameraLocked,
+    StateShmFlag::GuestReady,
+    StateShmFlag::BtPairingActive,
+    StateShmFlag::CrashRecovery,
+    StateShmFlag::PowerHoldActive,
+    StateShmFlag::BatteryFresh,
+];
+
+pub const fn state_shm_flag_meta(flag: StateShmFlag) -> StateShmFlagMeta {
+    match flag {
+        StateShmFlag::ReverseGpio => StateShmFlagMeta {
+            flag,
+            bit: 0,
+            name: "REVERSE_GPIO",
+            note: None,
+            capability: CapabilityId::CameraReverseInterlock,
+        },
+        StateShmFlag::ReverseVip => StateShmFlagMeta {
+            flag,
+            bit: 1,
+            name: "REVERSE_VIP",
+            note: None,
+            capability: CapabilityId::CameraReverseInterlock,
+        },
+        StateShmFlag::ReverseActive => StateShmFlagMeta {
+            flag,
+            bit: 2,
+            name: "REVERSE_ACTIVE",
+            note: Some("fused FMVSS 111"),
+            capability: CapabilityId::CameraReverseInterlock,
+        },
+        StateShmFlag::AccOn => StateShmFlagMeta {
+            flag,
+            bit: 3,
+            name: "ACC_ON",
+            note: None,
+            capability: CapabilityId::PowerAccIgnitionAndQuiesce,
+        },
+        StateShmFlag::StealthDark => StateShmFlagMeta {
+            flag,
+            bit: 4,
+            name: "STEALTH_DARK",
+            note: None,
+            capability: CapabilityId::PowerDoorUnlockPrewake,
+        },
+        StateShmFlag::NightMode => StateShmFlagMeta {
+            flag,
+            bit: 5,
+            name: "NIGHT_MODE",
+            note: None,
+            capability: CapabilityId::DisplayBacklightControl,
+        },
+        StateShmFlag::ScreenOff => StateShmFlagMeta {
+            flag,
+            bit: 6,
+            name: "SCREEN_OFF",
+            note: None,
+            capability: CapabilityId::DisplayBacklightControl,
+        },
+        StateShmFlag::Muted => StateShmFlagMeta {
+            flag,
+            bit: 7,
+            name: "MUTED",
+            note: None,
+            capability: CapabilityId::AudioVolumeAndMute,
+        },
+        StateShmFlag::BoseAmp => StateShmFlagMeta {
+            flag,
+            bit: 8,
+            name: "BOSE_AMP",
+            note: None,
+            capability: CapabilityId::AudioVolumeAndMute,
+        },
+        StateShmFlag::DrmFailover => StateShmFlagMeta {
+            flag,
+            bit: 9,
+            name: "DRM_FAILOVER",
+            note: None,
+            capability: CapabilityId::DisplayDrmFailoverHandover,
+        },
+        StateShmFlag::PrewakeActive => StateShmFlagMeta {
+            flag,
+            bit: 10,
+            name: "PREWAKE_ACTIVE",
+            note: None,
+            capability: CapabilityId::PowerDoorUnlockPrewake,
+        },
+        StateShmFlag::Quiescing => StateShmFlagMeta {
+            flag,
+            bit: 11,
+            name: "QUIESCING",
+            note: None,
+            capability: CapabilityId::PowerAccIgnitionAndQuiesce,
+        },
+        StateShmFlag::HalReady => StateShmFlagMeta {
+            flag,
+            bit: 12,
+            name: "HAL_READY",
+            note: None,
+            capability: CapabilityId::PowerWatchdogAndReadiness,
+        },
+        StateShmFlag::ParkingBrake => StateShmFlagMeta {
+            flag,
+            bit: 13,
+            name: "PARKING_BRAKE",
+            note: None,
+            capability: CapabilityId::TelemetryGearAndParkingBrake,
+        },
+        StateShmFlag::Ducked => StateShmFlagMeta {
+            flag,
+            bit: 14,
+            name: "DUCKED",
+            note: None,
+            capability: CapabilityId::AudioFocusAndMicBias,
+        },
+        StateShmFlag::CameraLocked => StateShmFlagMeta {
+            flag,
+            bit: 15,
+            name: "CAMERA_LOCKED",
+            note: None,
+            capability: CapabilityId::CameraLiveVideoStreams,
+        },
+        StateShmFlag::GuestReady => StateShmFlagMeta {
+            flag,
+            bit: 16,
+            name: "GUEST_READY",
+            note: None,
+            capability: CapabilityId::PowerWatchdogAndReadiness,
+        },
+        StateShmFlag::BtPairingActive => StateShmFlagMeta {
+            flag,
+            bit: 17,
+            name: "BT_PAIRING_ACTIVE",
+            note: None,
+            capability: CapabilityId::RadioCoexSingleWriter,
+        },
+        StateShmFlag::CrashRecovery => StateShmFlagMeta {
+            flag,
+            bit: 18,
+            name: "CRASH_RECOVERY",
+            note: None,
+            capability: CapabilityId::DisplayDrmFailoverHandover,
+        },
+        StateShmFlag::PowerHoldActive => StateShmFlagMeta {
+            flag,
+            bit: 19,
+            name: "POWER_HOLD_ACTIVE",
+            note: None,
+            capability: CapabilityId::PowerAccIgnitionAndQuiesce,
+        },
+        StateShmFlag::BatteryFresh => StateShmFlagMeta {
+            flag,
+            bit: 20,
+            name: "BATTERY_FRESH",
+            note: None,
+            capability: CapabilityId::PowerBatteryVoltage,
+        },
+    }
+}
+
+// Compile-time bit-position proofs matching `MzdFlags` verbatim.
+const _: () = {
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::ReverseGpio).bit) == MzdFlags::REVERSE_GPIO);
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::ReverseVip).bit) == MzdFlags::REVERSE_VIP);
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::ReverseActive).bit) == MzdFlags::REVERSE_ACTIVE
+    );
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::AccOn).bit) == MzdFlags::ACC_ON);
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::StealthDark).bit) == MzdFlags::STEALTH_DARK);
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::NightMode).bit) == MzdFlags::NIGHT_MODE);
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::ScreenOff).bit) == MzdFlags::SCREEN_OFF);
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::Muted).bit) == MzdFlags::MUTED);
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::BoseAmp).bit) == MzdFlags::BOSE_AMP);
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::DrmFailover).bit) == MzdFlags::DRM_FAILOVER);
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::PrewakeActive).bit) == MzdFlags::PREWAKE_ACTIVE
+    );
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::Quiescing).bit) == MzdFlags::QUIESCING);
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::HalReady).bit) == MzdFlags::HAL_READY);
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::ParkingBrake).bit) == MzdFlags::PARKING_BRAKE
+    );
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::Ducked).bit) == MzdFlags::DUCKED);
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::CameraLocked).bit) == MzdFlags::CAMERA_LOCKED
+    );
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::GuestReady).bit) == MzdFlags::GUEST_READY);
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::BtPairingActive).bit)
+            == MzdFlags::BT_PAIRING_ACTIVE
+    );
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::CrashRecovery).bit) == MzdFlags::CRASH_RECOVERY
+    );
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::PowerHoldActive).bit)
+            == MzdFlags::POWER_HOLD_ACTIVE
+    );
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::BatteryFresh).bit) == MzdFlags::BATTERY_FRESH
+    );
+};
+
+// ── 2. Exhaustive `input.sock` Mapping ───────────────────────────────────────
+
+pub const fn input_kind_capability(kind: InputKind) -> CapabilityId {
+    match kind {
+        InputKind::Rotary => CapabilityId::InputCommanderAndButtons,
+        InputKind::Button => CapabilityId::InputCommanderAndButtons,
+        InputKind::Touch => CapabilityId::InputLvdsTouch,
+    }
+}
+
+pub const fn rotary_id_capability(id: RotaryId) -> CapabilityId {
+    match id {
+        RotaryId::Commander => CapabilityId::InputCommanderAndButtons,
+        RotaryId::Volume => CapabilityId::InputVolumeKnobAndSwc,
+    }
+}
+
+pub const fn car_key_capability(key: CarKey) -> CapabilityId {
+    match key {
+        CarKey::Nav
+        | CarKey::Home
+        | CarKey::Music
+        | CarKey::Back
+        | CarKey::Favorites
+        | CarKey::CommanderPush
+        | CarKey::CommanderUp
+        | CarKey::CommanderDown
+        | CarKey::CommanderLeft
+        | CarKey::CommanderRight => CapabilityId::InputCommanderAndButtons,
+        CarKey::SwcVolUp
+        | CarKey::SwcVolDown
+        | CarKey::SwcMute
+        | CarKey::SwcTrackNext
+        | CarKey::SwcTrackPrev
+        | CarKey::SwcVoice
+        | CarKey::SwcCallAnswer
+        | CarKey::SwcCallHangup => CapabilityId::InputVolumeKnobAndSwc,
+    }
+}
+
+// ── 3. Exhaustive `hal.sock` Opcode / Event / Command Metadata ───────────────
+
+/// Exhaustive compile-time map from every [`HalEvent`] variant to its [`HalOpcode`].
+pub const fn hal_event_opcode(ev: &HalEvent) -> HalOpcode {
+    match ev {
+        HalEvent::Reverse { .. } => HalOpcode::EvtReverse,
+        HalEvent::Camera { .. } => HalOpcode::EvtCamera,
+        HalEvent::Audio { .. } => HalOpcode::EvtAudio,
+        HalEvent::Display { .. } => HalOpcode::EvtDisplay,
+        HalEvent::Power { .. } => HalOpcode::EvtPower,
+        HalEvent::DoorUnlockWake => HalOpcode::EvtDoorUnlockWake,
+        HalEvent::ShutdownRequested { .. } => HalOpcode::EvtShutdownRequested,
+        HalEvent::WatchdogHeartbeat { .. } => HalOpcode::EvtWatchdogHeartbeat,
+        HalEvent::Vehicle { .. } => HalOpcode::EvtVehicle,
+        HalEvent::Tuner { .. } => HalOpcode::EvtTuner,
+        HalEvent::Bluetooth { .. } => HalOpcode::EvtBluetooth,
+        HalEvent::BtSspRequest { .. } => HalOpcode::EvtBtSspRequest,
+        HalEvent::BtSspCleared => HalOpcode::EvtBtSspCleared,
+        HalEvent::VehicleSetting { .. } => HalOpcode::EvtVehicleSetting,
+        HalEvent::Lifecycle { .. } => HalOpcode::EvtLifecycle,
+        HalEvent::VolumeUi(_) => HalOpcode::EvtVolumeUi,
+        HalEvent::YieldDrmMaster { .. } => HalOpcode::EvtYieldDrmMaster,
+        HalEvent::FlightRecorder { .. } => HalOpcode::EvtFlightRecorder,
+    }
+}
+
+/// Exhaustive compile-time map from every [`HalCommand`] variant to its [`HalOpcode`].
+pub const fn hal_command_opcode(cmd: &HalCommand) -> HalOpcode {
+    match cmd {
+        HalCommand::SetVolume { .. } => HalOpcode::CmdSetVolume,
+        HalCommand::AdjustVolume { .. } => HalOpcode::CmdAdjustVolume,
+        HalCommand::SetMute { .. } => HalOpcode::CmdSetMute,
+        HalCommand::SetAudioFocus { .. } => HalOpcode::CmdSetAudioFocus,
+        HalCommand::SetVolumeHudHold { .. } => HalOpcode::CmdSetVolumeHudHold,
+        HalCommand::SetEq { .. } => HalOpcode::CmdSetEq,
+        HalCommand::SetBrightness { .. } => HalOpcode::CmdSetBrightness,
+        HalCommand::SetBrightnessStep { .. } => HalOpcode::CmdSetBrightnessStep,
+        HalCommand::SetNightMode { .. } => HalOpcode::CmdSetNightMode,
+        HalCommand::SetScreenOff { .. } => HalOpcode::CmdSetScreenOff,
+        HalCommand::SetScreenOffTimeout { .. } => HalOpcode::CmdSetScreenOffTimeout,
+        HalCommand::ClaimDrmMaster => HalOpcode::CmdClaimDrmMaster,
+        HalCommand::SetNightTrimStep { .. } => HalOpcode::CmdSetNightTrimStep,
+        HalCommand::DrmYielded => HalOpcode::CmdDrmYielded,
+        HalCommand::TuneRadio { .. } => HalOpcode::CmdTuneRadio,
+        HalCommand::SeekRadio { .. } => HalOpcode::CmdSeekRadio,
+        HalCommand::SetHudNav { .. } => HalOpcode::CmdSetHudNav,
+        HalCommand::SetHudBrightness { .. } => HalOpcode::CmdSetHudBrightness,
+        HalCommand::ClearHud { .. } => HalOpcode::CmdClearHud,
+        HalCommand::SetVehicleSetting { .. } => HalOpcode::CmdSetVehicleSetting,
+        HalCommand::BtStartPairing => HalOpcode::CmdBtStartPairing,
+        HalCommand::BtCancelPairing => HalOpcode::CmdBtCancelPairing,
+        HalCommand::BtRespondSsp { .. } => HalOpcode::CmdBtRespondSsp,
+        HalCommand::BtConnect { .. } => HalOpcode::CmdBtConnect,
+        HalCommand::BtDisconnect { .. } => HalOpcode::CmdBtDisconnect,
+        HalCommand::BtForget { .. } => HalOpcode::CmdBtForget,
+        HalCommand::BtClearAll => HalOpcode::CmdBtClearAll,
+        HalCommand::SetRadioCoex { .. } => HalOpcode::CmdSetRadioCoex,
+        HalCommand::PowerHold { .. } => HalOpcode::CmdPowerHold,
+        HalCommand::GuestReady { .. } => HalOpcode::CmdGuestReady,
+        HalCommand::PowerdownReady => HalOpcode::CmdPowerdownReady,
+        HalCommand::GuestHeartbeat { .. } => HalOpcode::CmdGuestHeartbeat,
+        HalCommand::SyncGuestStorage => HalOpcode::CmdSyncGuestStorage,
+        HalCommand::RebootStock => HalOpcode::CmdRebootStock,
+        HalCommand::Uninstall => HalOpcode::CmdUninstall,
+        HalCommand::UsbUpdate => HalOpcode::CmdUsbUpdate,
+        HalCommand::DumpFlightRecorder => HalOpcode::CmdDumpFlightRecorder,
+        HalCommand::CameraTestPattern { .. } => HalOpcode::CmdCameraTestPattern,
+        HalCommand::SimInject(_) => HalOpcode::CmdSimInject,
+    }
+}
+
+/// Wire & catalog metadata for every `/run/mzd/hal.sock` opcode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HalOpcodeMeta {
+    pub opcode: HalOpcode,
+    pub wire_name: &'static str,
+    pub is_command: bool,
+    /// Fixed size (for events) or fixed payload description (for commands) in `PROTOCOL_V1.md`.
+    pub payload_spec: &'static str,
+    /// Wire fields / optional TLVs (events) or semantics & safety guards (commands).
+    pub wire_details: &'static str,
+    /// Concise summary rendered in the docs site `#hal-sock` tables.
+    pub site_brief: &'static str,
+    pub capability: CapabilityId,
+}
+
+/// Every [`HalOpcode`] in ascending wire-opcode order (verified against `0..=0xFFFF` in unit tests).
+pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
+    // Events (`mzdd` -> Guest)
+    HalOpcode::EvtHello,
+    HalOpcode::EvtReverse,
+    HalOpcode::EvtCamera,
+    HalOpcode::EvtAudio,
+    HalOpcode::EvtDisplay,
+    HalOpcode::EvtPower,
+    HalOpcode::EvtDoorUnlockWake,
+    HalOpcode::EvtShutdownRequested,
+    HalOpcode::EvtWatchdogHeartbeat,
+    HalOpcode::EvtVehicle,
+    HalOpcode::EvtTuner,
+    HalOpcode::EvtBluetooth,
+    HalOpcode::EvtBtSspRequest,
+    HalOpcode::EvtBtSspCleared,
+    HalOpcode::EvtVehicleSetting,
+    HalOpcode::EvtLifecycle,
+    HalOpcode::EvtVolumeUi,
+    HalOpcode::EvtYieldDrmMaster,
+    HalOpcode::EvtFlightRecorder,
+    HalOpcode::Ack,
+    // Commands (Guest -> `mzdd`)
+    HalOpcode::CmdSetVolume,
+    HalOpcode::CmdAdjustVolume,
+    HalOpcode::CmdSetMute,
+    HalOpcode::CmdSetAudioFocus,
+    HalOpcode::CmdSetVolumeHudHold,
+    HalOpcode::CmdSetEq,
+    HalOpcode::CmdSetBrightness,
+    HalOpcode::CmdSetBrightnessStep,
+    HalOpcode::CmdSetNightMode,
+    HalOpcode::CmdSetScreenOff,
+    HalOpcode::CmdSetScreenOffTimeout,
+    HalOpcode::CmdClaimDrmMaster,
+    HalOpcode::CmdSetNightTrimStep,
+    HalOpcode::CmdDrmYielded,
+    HalOpcode::CmdTuneRadio,
+    HalOpcode::CmdSeekRadio,
+    HalOpcode::CmdSetHudNav,
+    HalOpcode::CmdSetHudBrightness,
+    HalOpcode::CmdClearHud,
+    HalOpcode::CmdSetVehicleSetting,
+    HalOpcode::CmdBtStartPairing,
+    HalOpcode::CmdBtCancelPairing,
+    HalOpcode::CmdBtRespondSsp,
+    HalOpcode::CmdBtConnect,
+    HalOpcode::CmdBtDisconnect,
+    HalOpcode::CmdBtForget,
+    HalOpcode::CmdBtClearAll,
+    HalOpcode::CmdSetRadioCoex,
+    HalOpcode::CmdPowerHold,
+    HalOpcode::CmdGuestReady,
+    HalOpcode::CmdPowerdownReady,
+    HalOpcode::CmdGuestHeartbeat,
+    HalOpcode::CmdSyncGuestStorage,
+    HalOpcode::CmdRebootStock,
+    HalOpcode::CmdUninstall,
+    HalOpcode::CmdUsbUpdate,
+    HalOpcode::CmdDumpFlightRecorder,
+    HalOpcode::CmdCameraTestPattern,
+    HalOpcode::CmdSimInject,
+];
+
+/// Exhaustive metadata lookup for every [`HalOpcode`] (compile error if any variant is missing).
+pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
+    match op {
+        // ── Events (`0x0001..=0x0013` + `0x00FF`) ────────────────────────
+        HalOpcode::EvtHello => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtHello",
+            is_command: false,
+            payload_spec: "`40 B`",
+            wire_details: "`display[2]`, `caps_flags` (+`bit 5` `HUD`), `hud_support`, `max_volume`, `storage_backing`, `region` (`0`=unk,`1`=NA,`2`=EU,`3`=JP), `verified_eq_mask:u32`, `quota_bytes:u64`, `boot1_bytes:u64`, `verified_bcm_mask:u32` + TLVs: `BOARD_ID`, `GUEST_STORAGE_PATH`, `AUDIO_EQ_DESC`*, `VEH_SETTING_DESC`* (`8 B` hdr w/ typed `key_id:u16`)",
+            site_brief: "caps (+HUD), region, verified EQ/BCM masks, quota & TLVs",
+            capability: CapabilityId::ProtocolHandshakeAndAcks,
+        },
+        HalOpcode::EvtReverse => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtReverse",
+            is_command: false,
+            payload_spec: "`4 B`",
+            wire_details: "`engaged:u8`, `source:u8` (`0`=gpio, `1`=vip, `2`=sim); mirrored `< 50 ns` in `state.shm`",
+            site_brief: "engaged + source (gpio/vip/sim)",
+            capability: CapabilityId::CameraReverseInterlock,
+        },
+        HalOpcode::EvtCamera => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtCamera",
+            is_command: false,
+            payload_spec: "`4 B`",
+            wire_details: "`signal:u8`, `standard:u8` (`0`=unk, `1`=ntsc, `2`=pal), `power_good:u8` (`0x004b` keep-warm owned by `mzdd`)",
+            site_brief: "signal lock, NTSC/PAL standard, power_good",
+            capability: CapabilityId::CameraLiveVideoStreams,
+        },
+        HalOpcode::EvtAudio => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtAudio",
+            is_command: false,
+            payload_spec: "`12 B`",
+            wire_details: "`active_stream`, `latched_stream`, `volume`, `media/nav/call_volume`, `max_volume`, `flags` (`muted/ducked/mic/bose`) + `EQ_ENTRY`* (`[param, val, 0, 0]`)",
+            site_brief: "streams, latch, volumes, flags & EQ_ENTRY TLVs",
+            capability: CapabilityId::AudioVolumeAndMute,
+        },
+        HalOpcode::EvtDisplay => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtDisplay",
+            is_command: false,
+            payload_spec: "`8 B`",
+            wire_details: "`backlight_pct`, `scrim_alpha`, `flags` (`night/screen_off/drm_failover/reverse_override`) + opt `LAST_WAKE`",
+            site_brief: "backlight %, scrim, night/screen_off/failover flags",
+            capability: CapabilityId::DisplayBacklightControl,
+        },
+        HalOpcode::EvtPower => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtPower",
+            is_command: false,
+            payload_spec: "`8 B`",
+            wire_details: "`ignition`, `flags` (`acc_on/prewake/stealth_dark/quiescing/power_hold_active/battery_fresh`), `battery_mv:u16` (`0`=unknown, `<= 20000`), `power_phase:u8` (`0..=5`)",
+            site_brief: "ACC, ignition, battery_mv, power_phase & freshness flags",
+            capability: CapabilityId::PowerAccIgnitionAndQuiesce,
+        },
+        HalOpcode::EvtDoorUnlockWake => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtDoorUnlockWake",
+            is_command: false,
+            payload_spec: "`0 B`",
+            wire_details: "BCM key-fob pre-wake trigger (simulator-only until #10 in-car verification)",
+            site_brief: "key-fob pre-wake trigger (sim-only)",
+            capability: CapabilityId::PowerDoorUnlockPrewake,
+        },
+        HalOpcode::EvtShutdownRequested => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtShutdownRequested",
+            is_command: false,
+            payload_spec: "`8 B`",
+            wire_details: "`reason:u8` (`0`=acc_off, `1`=low_v, `2`=thermal, `3`=user), `deadline_ms:u32` (`250 ms`)",
+            site_brief: "reason + 250 ms Guest flush deadline",
+            capability: CapabilityId::PowerAccIgnitionAndQuiesce,
+        },
+        HalOpcode::EvtWatchdogHeartbeat => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtWatchdogHeartbeat",
+            is_command: false,
+            payload_spec: "`16 B`",
+            wire_details: "`seq:u32`, `uptime_ms:u64` (offset 8)",
+            site_brief: "DO_WDI / VIP heartbeat seq + uptime_ms",
+            capability: CapabilityId::PowerWatchdogAndReadiness,
+        },
+        HalOpcode::EvtVehicle => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtVehicle",
+            is_command: false,
+            payload_spec: "`12 B`",
+            wire_details: "`speed_kph_x10:u16`, `steering_deg_x10:i16`, `gear`, `dimmer_level`, `flags` (`parking_brake/night_mode`)",
+            site_brief: "speed, dimmer/night (steer/gear/brake sim-only)",
+            capability: CapabilityId::TelemetryVehicleSpeed,
+        },
+        HalOpcode::EvtTuner => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtTuner",
+            is_command: false,
+            payload_spec: "`12 B`",
+            wire_details: "`freq_khz:u32`, `band`, `signal:0..=100`, `hd_subchannel` (`0xFF`=none), `flags` (`stereo`) + opt `STATION_NAME`, `RADIO_TEXT`, `PTY_TEXT`",
+            site_brief: "FM/AM frequency, signal, stereo & RDS TLVs",
+            capability: CapabilityId::RadioTunerAndRdsStatus,
+        },
+        HalOpcode::EvtBluetooth => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtBluetooth",
+            is_command: false,
+            payload_spec: "`8 B`",
+            wire_details: "`remaining_s:u16`, `flags` (`discoverable/pairable`) + `BT_ADAPTER_NAME`, `BT_DEVICE`*, opt `BT_FAULT`",
+            site_brief: "adapter state, bonded devices & fault TLV",
+            capability: CapabilityId::BluetoothPairingAndDevices,
+        },
+        HalOpcode::EvtBtSspRequest => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtBtSspRequest",
+            is_command: false,
+            payload_spec: "`4 B`",
+            wire_details: "`passkey:u32` (`0..=999999`) + `BT_ADDRESS`, `BT_NAME`",
+            site_brief: "6-digit Bluetooth SSP passkey confirmation",
+            capability: CapabilityId::BluetoothPairingAndDevices,
+        },
+        HalOpcode::EvtBtSspCleared => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtBtSspCleared",
+            is_command: false,
+            payload_spec: "`0 B`",
+            wire_details: "Dismiss SSP confirmation",
+            site_brief: "dismiss active SSP prompt",
+            capability: CapabilityId::BluetoothPairingAndDevices,
+        },
+        HalOpcode::EvtVehicleSetting => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtVehicleSetting",
+            is_command: false,
+            payload_spec: "`8 B`",
+            wire_details: "`value_kind:u8` (`0`=bool, `1`=i32), `key_id:u16` (`MZD_VEH_SETTING_*`, `0`=custom TLV), `value_i32:i32` + opt `SETTING_KEY`",
+            site_brief: "typed BCM vehicle setting update (key_id 0..=10)",
+            capability: CapabilityId::VehicleSettingsBcm,
+        },
+        HalOpcode::EvtLifecycle => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtLifecycle",
+            is_command: false,
+            payload_spec: "`8 B`",
+            wire_details: "`storage`, `interlock_block` (`0`=none, `1`=rev, `2`=not_parked, `3`=acc_off, `4`=low_batt, `5`=stale_vip, `6`=unverified_backup), `flags`",
+            site_brief: "storage backing & revert/update interlocks",
+            capability: CapabilityId::LifecycleStockRevertAndUpdate,
+        },
+        HalOpcode::EvtVolumeUi => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtVolumeUi",
+            is_command: false,
+            payload_spec: "`8 B`",
+            wire_details: "`display_stream`, `latched_stream`, `level`, `max_level`, `music_muted`, `user_initiated` (`1`=driver action, `0`=silent HW sync), `event_origin` (`0`=UserKnob, `1`=UserSwc, `2`=UserMute, `3`=HwSync)",
+            site_brief: "normalized volume event (origin 0..=3, user_initiated)",
+            capability: CapabilityId::AudioVolumeAndMute,
+        },
+        HalOpcode::EvtYieldDrmMaster => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtYieldDrmMaster",
+            is_command: false,
+            payload_spec: "`4 B`",
+            wire_details: "`reason:u8` (`1`=Reverse, `2`=Recovery), `deadline_ms:u16` (cooperative drop budget, e.g. `150 ms`)",
+            site_brief: "cooperative DRM drop request (150 ms budget)",
+            capability: CapabilityId::DisplayDrmFailoverHandover,
+        },
+        HalOpcode::EvtFlightRecorder => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtFlightRecorder",
+            is_command: false,
+            payload_spec: "`12 B`",
+            wire_details: "`chunk_index:u16`, `total_chunks:u16`, `total_entries:u32`, `dropped_entries:u32` + `FLIGHT_LOG` TLV",
+            site_brief: "chunked 64 KiB diagnostic ring + FLIGHT_LOG TLV",
+            capability: CapabilityId::DiagnosticsFlightRecorder,
+        },
+        HalOpcode::Ack => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "Ack",
+            is_command: false,
+            payload_spec: "`0 B`",
+            wire_details: "Header carries `status`, `id`, and `PERSISTED` flag + opt `DETAIL_TEXT` TLV",
+            site_brief: "status, correlation id, PERSISTED & opt DETAIL_TEXT",
+            capability: CapabilityId::ProtocolHandshakeAndAcks,
+        },
+
+        // ── Commands (`0x0100..=0x0170` + `0x0F00`) ──────────────────────
+        HalOpcode::CmdSetVolume => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetVolume",
+            is_command: true,
+            payload_spec: "`4 B`: `[level:u8, stream:u8]`",
+            wire_details: "Clamped `0..=max_volume` (`stream=0xFF` active latched, else `0..=4`)",
+            site_brief: "set absolute volume (0..=max_volume)",
+            capability: CapabilityId::AudioVolumeAndMute,
+        },
+        HalOpcode::CmdAdjustVolume => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdAdjustVolume",
+            is_command: true,
+            payload_spec: "`4 B`: `[delta:i32]`",
+            wire_details: "Scale-agnostic relative step on active latched stream",
+            site_brief: "relative volume step on active latched stream",
+            capability: CapabilityId::AudioVolumeAndMute,
+        },
+        HalOpcode::CmdSetMute => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetMute",
+            is_command: true,
+            payload_spec: "`4 B`: `[muted:u8]`",
+            wire_details: "Music-only mute invariant (`media` only; preserves `latched_stream`)",
+            site_brief: "music-only mute (preserves active Nav/Call latch)",
+            capability: CapabilityId::AudioVolumeAndMute,
+        },
+        HalOpcode::CmdSetAudioFocus => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetAudioFocus",
+            is_command: true,
+            payload_spec: "`4 B`: `[stream:u8, active:u8]`",
+            wire_details: "Priority `call > voice > nav|chime > media`; `voice`/`call` auto-enables `MSG_MIC_PWR_EN`",
+            site_brief: "claim/release stream focus (auto mic bias)",
+            capability: CapabilityId::AudioFocusAndMicBias,
+        },
+        HalOpcode::CmdSetVolumeHudHold => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetVolumeHudHold",
+            is_command: true,
+            payload_spec: "`4 B`: `[active:u8]`",
+            wire_details: "Keeps `nav`/`voice`/`call` latched during ~3 s Volume HUD hold",
+            site_brief: "hold active prompt stream latch for HUD",
+            capability: CapabilityId::AudioVolumeAndMute,
+        },
+        HalOpcode::CmdSetEq => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetEq",
+            is_command: true,
+            payload_spec: "`4 B`: `[param:u8, value:i8]`",
+            wire_details: "`0`=bass/`1`=treble (`-6..=6`), `2`=fade/`3`=bal (`-8..=8`), `4`=speed_vol (`0..=7`), `5`=centerpoint/`6`=audiopilot (`0..=1`, Bose); blocked in Reverse",
+            site_brief: "set Bose/Std EQ param (0..=6)",
+            capability: CapabilityId::AudioBoseEq,
+        },
+        HalOpcode::CmdSetBrightness => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetBrightness",
+            is_command: true,
+            payload_spec: "`4 B`: `[percent:u8]`",
+            wire_details: "`0..=100`, mapped through Stock `74.00.324A` Day / Night / Reverse-floor curves",
+            site_brief: "set backlight 0..=100% (Stock PWM curves)",
+            capability: CapabilityId::DisplayBacklightControl,
+        },
+        HalOpcode::CmdSetBrightnessStep => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetBrightnessStep",
+            is_command: true,
+            payload_spec: "`4 B`: `[step:i8]`",
+            wire_details: "Direct Stock 11-step Day trim index (`-5..=5`)",
+            site_brief: "set Stock 11-step Day trim (-5..=+5)",
+            capability: CapabilityId::DisplayBacklightControl,
+        },
+        HalOpcode::CmdSetNightMode => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetNightMode",
+            is_command: true,
+            payload_spec: "`4 B`: `[mode:u8]`",
+            wire_details: "`0`=auto, `1`=day, `2`=night",
+            site_brief: "set day/night policy (auto/day/night)",
+            capability: CapabilityId::DisplayBacklightControl,
+        },
+        HalOpcode::CmdSetScreenOff => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetScreenOff",
+            is_command: true,
+            payload_spec: "`4 B`: `[off:u8]`",
+            wire_details: "Smooth 800 ms dim-to-black; Layer 1 auto-wakes on Reverse/input",
+            site_brief: "smooth 800 ms dim-to-black (auto-wakes)",
+            capability: CapabilityId::DisplayBacklightControl,
+        },
+        HalOpcode::CmdSetScreenOffTimeout => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetScreenOffTimeout",
+            is_command: true,
+            payload_spec: "`4 B`: `[secs:u16, wake_nav:u8]`",
+            wire_details: "Any `u16` (`0`=off, `1..=65535` s night auto-dim); `wake_nav`: `0`/`1`/`0xFF`=unchanged",
+            site_brief: "auto-dim timeout (u16 s) + wake-on-nav option",
+            capability: CapabilityId::DisplayBacklightControl,
+        },
+        HalOpcode::CmdClaimDrmMaster => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdClaimDrmMaster",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "Atomically yields `mzdd` DRM Reverse failover (`DRM_FAILOVER -> 0`) before Guest `drmSetMaster`",
+            site_brief: "atomically yield mzdd DRM failover to Guest",
+            capability: CapabilityId::DisplayDrmFailoverHandover,
+        },
+        HalOpcode::CmdSetNightTrimStep => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetNightTrimStep",
+            is_command: true,
+            payload_spec: "`4 B`: `[step:i8]`",
+            wire_details: "Direct Stock `74.00.324A` Night curve trim step (`-5..=+5`)",
+            site_brief: "set Stock Night curve trim (-5..=+5)",
+            capability: CapabilityId::DisplayBacklightControl,
+        },
+        HalOpcode::CmdDrmYielded => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdDrmYielded",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "Default (`caps=0`) Guest confirms DRM master dropped after `EvtYieldDrmMaster` (`SO_PEERCRED` verified)",
+            site_brief: "confirm DRM master dropped (SO_PEERCRED)",
+            capability: CapabilityId::DisplayDrmFailoverHandover,
+        },
+        HalOpcode::CmdTuneRadio => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdTuneRadio",
+            is_command: true,
+            payload_spec: "`8 B`: `[freq_khz:u32, band:u8]`",
+            wire_details: "NA FM `87700..=107900` (200 kHz), AM `530..=1710` (10 kHz)",
+            site_brief: "direct tune FM/AM frequency in kHz",
+            capability: CapabilityId::RadioTuneAndSeek,
+        },
+        HalOpcode::CmdSeekRadio => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSeekRadio",
+            is_command: true,
+            payload_spec: "`4 B`: `[up:u8]`",
+            wire_details: "Hardware TAU seek up/down",
+            site_brief: "hardware TAU seek up or down",
+            capability: CapabilityId::RadioTuneAndSeek,
+        },
+        HalOpcode::CmdSetHudNav => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetHudNav",
+            is_command: true,
+            payload_spec: "`8 B` + TLVs",
+            wire_details: "`[dist_m:u32, speed_lim:u16, src:u8]` + `HUD_MANEUVER`, opt `HUD_ROAD`; enforces TBT exclusivity & verified-HUD gate",
+            site_brief: "ADD HUD turn-by-turn guidance (fail-closed)",
+            capability: CapabilityId::ActiveDrivingDisplayHud,
+        },
+        HalOpcode::CmdSetHudBrightness => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetHudBrightness",
+            is_command: true,
+            payload_spec: "`4 B`: `[percent:u8]`",
+            wire_details: "Fails closed (`Unsupported`/`DisabledByPolicy`) if ADD HUD absent",
+            site_brief: "ADD HUD brightness 0..=100% (fail-closed)",
+            capability: CapabilityId::ActiveDrivingDisplayHud,
+        },
+        HalOpcode::CmdClearHud => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdClearHud",
+            is_command: true,
+            payload_spec: "`4 B`: `[source:u8]`",
+            wire_details: "Clears active ADD HUD owned by `source`",
+            site_brief: "clear active ADD HUD guidance",
+            capability: CapabilityId::ActiveDrivingDisplayHud,
+        },
+        HalOpcode::CmdSetVehicleSetting => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetVehicleSetting",
+            is_command: true,
+            payload_spec: "`8 B` + opt `SETTING_KEY`",
+            wire_details: "`[kind:u8, _, key_id:u16, val:i32]` (`MZD_VEH_SETTING_*`, `0`=custom TLV); range-checked, blocked in Reverse",
+            site_brief: "write typed BCM vehicle setting (fail-closed)",
+            capability: CapabilityId::VehicleSettingsBcm,
+        },
+        HalOpcode::CmdBtStartPairing => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdBtStartPairing",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "CarPlay-blind: forces `bt_coex_state=1`, sets `BT_PAIRING_ACTIVE` in `state.shm`, opens 120 s BlueZ pairing",
+            site_brief: "open 120 s BT pairing + force bt_coex_state=1",
+            capability: CapabilityId::RadioCoexSingleWriter,
+        },
+        HalOpcode::CmdBtCancelPairing => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdBtCancelPairing",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "Immediately disables BlueZ `Discoverable` + `Pairable` & clears `BT_PAIRING_ACTIVE`",
+            site_brief: "cancel BT pairing & clear BT_PAIRING_ACTIVE",
+            capability: CapabilityId::RadioCoexSingleWriter,
+        },
+        HalOpcode::CmdBtRespondSsp => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdBtRespondSsp",
+            is_command: true,
+            payload_spec: "`4 B`: `[accepted:u8]` + `BT_ADDRESS`",
+            wire_details: "Confirms/cancels 6-digit SSP request",
+            site_brief: "accept/reject 6-digit Bluetooth SSP prompt",
+            capability: CapabilityId::BluetoothPairingAndDevices,
+        },
+        HalOpcode::CmdBtConnect => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdBtConnect",
+            is_command: true,
+            payload_spec: "`0 B` + `BT_ADDRESS`",
+            wire_details: "1-step phone switch / connect bonded Bluetooth device",
+            site_brief: "connect bonded Bluetooth device",
+            capability: CapabilityId::BluetoothPairingAndDevices,
+        },
+        HalOpcode::CmdBtDisconnect => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdBtDisconnect",
+            is_command: true,
+            payload_spec: "`0 B` + `BT_ADDRESS`",
+            wire_details: "Non-destructive disconnect of active Bluetooth device",
+            site_brief: "disconnect Bluetooth device",
+            capability: CapabilityId::BluetoothPairingAndDevices,
+        },
+        HalOpcode::CmdBtForget => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdBtForget",
+            is_command: true,
+            payload_spec: "`0 B` + `BT_ADDRESS`",
+            wire_details: "Remove single Bluetooth bond",
+            site_brief: "remove Bluetooth bond",
+            capability: CapabilityId::BluetoothPairingAndDevices,
+        },
+        HalOpcode::CmdBtClearAll => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdBtClearAll",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "Clears all BT bonds on `hci0`",
+            site_brief: "clear all Bluetooth bonds on hci0",
+            capability: CapabilityId::BluetoothPairingAndDevices,
+        },
+        HalOpcode::CmdSetRadioCoex => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetRadioCoex",
+            is_command: true,
+            payload_spec: "`4 B`: `[wifi_priority:u8]`",
+            wire_details: "Sole-writer `wl12xx/bt_coex_state` (`1`=`coex=0`, `0`=`coex=1`); unconditionally forced to `coex=1` while `CmdBtStartPairing` is active",
+            site_brief: "single-writer wl12xx/bt_coex_state control",
+            capability: CapabilityId::RadioCoexSingleWriter,
+        },
+        HalOpcode::CmdPowerHold => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdPowerHold",
+            is_command: true,
+            payload_spec: "`4 B`: `[hold:u8]`",
+            wire_details: "Bounded `<= 50 s` inside `mzdd` (`53 s` VIP ceiling); `hold=0` returns `InhibitedByReverse` in Reverse",
+            site_brief: "request bounded post-ACC power hold (<= 50 s)",
+            capability: CapabilityId::PowerAccIgnitionAndQuiesce,
+        },
+        HalOpcode::CmdGuestReady => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdGuestReady",
+            is_command: true,
+            payload_spec: "`4 B`: `[caps:u32]`",
+            wire_details: "`MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0`, fail-safe default `0`); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2`",
+            site_brief: "declare Guest ready (caps); mzdd writes healthy",
+            capability: CapabilityId::PowerWatchdogAndReadiness,
+        },
+        HalOpcode::CmdPowerdownReady => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdPowerdownReady",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "Guest finished flushing `$MZD_GUEST_DIR` after `EvtShutdownRequested`; returns `InhibitedByReverse` in Reverse",
+            site_brief: "confirm Guest flushed storage within 250 ms",
+            capability: CapabilityId::PowerAccIgnitionAndQuiesce,
+        },
+        HalOpcode::CmdGuestHeartbeat => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdGuestHeartbeat",
+            is_command: true,
+            payload_spec: "`4 B`: `[seq:u32]`",
+            wire_details: "Optional 1 Hz Guest liveness signal",
+            site_brief: "optional 1 Hz Guest liveness ping",
+            capability: CapabilityId::PowerWatchdogAndReadiness,
+        },
+        HalOpcode::CmdSyncGuestStorage => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSyncGuestStorage",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "Requests immediate crash-safe flush of `$MZD_GUEST_DIR`",
+            site_brief: "flush $MZD_GUEST_DIR to backing store",
+            capability: CapabilityId::StorageGuestPersistence,
+        },
+        HalOpcode::CmdRebootStock => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdRebootStock",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "Interlock-guarded reboot to Stock OS (stationary `0 km/h`, `ACC ON`, `>= 11.8 V`, not Reverse)",
+            site_brief: "interlock-guarded reboot to Stock OS",
+            capability: CapabilityId::LifecycleStockRevertAndUpdate,
+        },
+        HalOpcode::CmdUninstall => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdUninstall",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "Interlock-guarded bit-exact uninstall back to Stock (requires verified backup)",
+            site_brief: "interlock-guarded bit-exact factory uninstall",
+            capability: CapabilityId::LifecycleStockRevertAndUpdate,
+        },
+        HalOpcode::CmdUsbUpdate => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdUsbUpdate",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "Interlock-guarded Live-USB update trigger (stationary, `ACC ON`, `>= 11.8 V`, not Reverse)",
+            site_brief: "interlock-guarded USB update trigger",
+            capability: CapabilityId::LifecycleStockRevertAndUpdate,
+        },
+        HalOpcode::CmdDumpFlightRecorder => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdDumpFlightRecorder",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "Streams bounded `64 KiB` flight-recorder ring via `EvtFlightRecorder` (`0x0013`)",
+            site_brief: "stream 64 KiB flight-recorder ring (0x0013)",
+            capability: CapabilityId::DiagnosticsFlightRecorder,
+        },
+        HalOpcode::CmdCameraTestPattern => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdCameraTestPattern",
+            is_command: true,
+            payload_spec: "`4 B`: `[enabled:u8]`",
+            wire_details: "Bench diagnostic only; rejected while moving or in Reverse",
+            site_brief: "bench diagnostic camera test pattern",
+            capability: CapabilityId::CameraBenchTestPattern,
+        },
+        HalOpcode::CmdSimInject => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSimInject",
+            is_command: true,
+            payload_spec: "`4 B` `[sim_kind:u8]` + body",
+            wire_details: "**Simulator only (`mzd-vm`/`mzdd-sim`)**; real `mzdd` ALWAYS fails closed with `Unsupported`",
+            site_brief: "simulator-only inject (real mzdd -> Unsupported)",
+            capability: CapabilityId::DiagnosticsSimInject,
+        },
+    }
+}
+
+// ── 4. Exhaustive `AudioEqParam` & `VehicleSettingKey` Tables ────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioEqParamMeta {
+    pub param: AudioEqParam,
+    pub name: &'static str,
+    pub range_str: &'static str,
+    pub default_val: i8,
+    pub hardware_scope: &'static str,
+    pub vip_pid: &'static str,
+}
+
+pub const ALL_AUDIO_EQ_PARAMS: &[AudioEqParam] = &[
+    AudioEqParam::Bass,
+    AudioEqParam::Treble,
+    AudioEqParam::Fade,
+    AudioEqParam::Balance,
+    AudioEqParam::SpeedVolume,
+    AudioEqParam::Centerpoint,
+    AudioEqParam::Audiopilot,
+];
+
+pub const fn audio_eq_param_meta(param: AudioEqParam) -> AudioEqParamMeta {
+    match param {
+        AudioEqParam::Bass => AudioEqParamMeta {
+            param,
+            name: "Bass",
+            range_str: "`-6..=+6`",
+            default_val: 0,
+            hardware_scope: "Bose & Standard (`Verified`)",
+            vip_pid: "`0x2C` (`0..=12`)",
+        },
+        AudioEqParam::Treble => AudioEqParamMeta {
+            param,
+            name: "Treble",
+            range_str: "`-6..=+6`",
+            default_val: 0,
+            hardware_scope: "Bose & Standard (`Verified`)",
+            vip_pid: "`0x2E` (`0..=12`)",
+        },
+        AudioEqParam::Fade => AudioEqParamMeta {
+            param,
+            name: "Fade",
+            range_str: "`-8..=+8`",
+            default_val: 0,
+            hardware_scope: "Bose & Standard (`Verified`)",
+            vip_pid: "`0x30` (`0..=16`)",
+        },
+        AudioEqParam::Balance => AudioEqParamMeta {
+            param,
+            name: "Balance",
+            range_str: "`-8..=+8`",
+            default_val: 0,
+            hardware_scope: "Bose & Standard (`Verified`)",
+            vip_pid: "`0x32` (`0..=16`)",
+        },
+        AudioEqParam::SpeedVolume => AudioEqParamMeta {
+            param,
+            name: "SpeedVolume (ALC)",
+            range_str: "`0..=7`",
+            default_val: 0,
+            hardware_scope: "Bose & Standard (`Verified`)",
+            vip_pid: "`0x34` (`0..=7`)",
+        },
+        AudioEqParam::Centerpoint => AudioEqParamMeta {
+            param,
+            name: "Centerpoint",
+            range_str: "`0..=1` *(bool)*",
+            default_val: 0,
+            hardware_scope: "**Bose only** (`Unsupported` if `!bose_amp`)",
+            vip_pid: "`0x83` (`0|1`)",
+        },
+        AudioEqParam::Audiopilot => AudioEqParamMeta {
+            param,
+            name: "Audiopilot",
+            range_str: "`0..=1` *(bool)*",
+            default_val: 0,
+            hardware_scope: "**Bose only** (`Unsupported` if `!bose_amp`)",
+            vip_pid: "`0x84` (`0|1`)",
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VehicleSettingKeyMeta {
+    pub key: VehicleSettingKey,
+    pub enum_and_key: &'static str,
+    pub value_kind_str: &'static str,
+    pub meaning: &'static str,
+}
+
+pub const ALL_VEHICLE_SETTING_KEYS: &[VehicleSettingKey] = &[
+    VehicleSettingKey::Custom,
+    VehicleSettingKey::WalkAwayLock,
+    VehicleSettingKey::ThreeBlinkTurnSignal,
+    VehicleSettingKey::AutoHeadlightSensitivity,
+    VehicleSettingKey::HudHeight,
+    VehicleSettingKey::InteriorLightTimeoutSec,
+    VehicleSettingKey::AutoRelockTimeSec,
+    VehicleSettingKey::RainSensingWipers,
+    VehicleSettingKey::DoorLockMode,
+    VehicleSettingKey::HudBrightness,
+    VehicleSettingKey::HudTilt,
+];
+
+pub const fn vehicle_setting_key_meta(key: VehicleSettingKey) -> VehicleSettingKeyMeta {
+    match key {
+        VehicleSettingKey::Custom => VehicleSettingKeyMeta {
+            key,
+            enum_and_key: "`Custom` (`\"\"`)",
+            value_kind_str: "`0` or `1`",
+            meaning:
+                "Custom string key carried in `MZD_TLV_SETTING_KEY` (`0x000F`); `mask_bit() == 0`",
+        },
+        VehicleSettingKey::WalkAwayLock => VehicleSettingKeyMeta {
+            key,
+            enum_and_key: "`WalkAwayLock` (`walk_away_lock`)",
+            value_kind_str: "`0` (`Bool`)",
+            meaning: "`0`=off, `1`=on — Auto-lock doors when walking away with key fob",
+        },
+        VehicleSettingKey::ThreeBlinkTurnSignal => VehicleSettingKeyMeta {
+            key,
+            enum_and_key: "`ThreeBlinkTurnSignal` (`three_blink_turn_signal`)",
+            value_kind_str: "`0` (`Bool`)",
+            meaning: "`0`=off, `1`=on — 3-flash one-touch lane-change turn signal",
+        },
+        VehicleSettingKey::AutoHeadlightSensitivity => VehicleSettingKeyMeta {
+            key,
+            enum_and_key: "`AutoHeadlightSensitivity` (`auto_headlight_sensitivity`)",
+            value_kind_str: "`1` (`Int`)",
+            meaning: "Trim-defined integer sensitivity step for auto headlamps",
+        },
+        VehicleSettingKey::HudHeight => VehicleSettingKeyMeta {
+            key,
+            enum_and_key: "`HudHeight` (`hud_height`)",
+            value_kind_str: "`1` (`Int`)",
+            meaning: "Active Driving Display (ADD) vertical projection height step",
+        },
+        VehicleSettingKey::InteriorLightTimeoutSec => VehicleSettingKeyMeta {
+            key,
+            enum_and_key: "`InteriorLightTimeoutSec` (`interior_light_timeout_sec`)",
+            value_kind_str: "`1` (`Int`)",
+            meaning: "Interior cabin light fade-out timeout in seconds",
+        },
+        VehicleSettingKey::AutoRelockTimeSec => VehicleSettingKeyMeta {
+            key,
+            enum_and_key: "`AutoRelockTimeSec` (`auto_relock_time_sec`, alias `auto_relock_s`)",
+            value_kind_str: "`1` (`Int`)",
+            meaning: "Auto-relock delay in seconds if no door is opened after unlock",
+        },
+        VehicleSettingKey::RainSensingWipers => VehicleSettingKeyMeta {
+            key,
+            enum_and_key: "`RainSensingWipers` (`rain_sensing_wipers`)",
+            value_kind_str: "`0` (`Bool`)",
+            meaning: "`0`=off, `1`=on — Automatic rain-sensing front wipers",
+        },
+        VehicleSettingKey::DoorLockMode => VehicleSettingKeyMeta {
+            key,
+            enum_and_key: "`DoorLockMode` (`door_lock_mode`)",
+            value_kind_str: "`1` (`Int`)",
+            meaning: "Trim-defined integer auto door-lock mode enum",
+        },
+        VehicleSettingKey::HudBrightness => VehicleSettingKeyMeta {
+            key,
+            enum_and_key: "`HudBrightness` (`hud_brightness`)",
+            value_kind_str: "`1` (`Int`)",
+            meaning: "Active Driving Display brightness offset step",
+        },
+        VehicleSettingKey::HudTilt => VehicleSettingKeyMeta {
+            key,
+            enum_and_key: "`HudTilt` (`hud_tilt`)",
+            value_kind_str: "`1` (`Int`)",
+            meaning: "Active Driving Display horizon tilt adjustment step",
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_hal_opcodes_list_is_complete_sorted_and_unique() {
+        let mut discovered = Vec::new();
+        for raw in 0u16..=u16::MAX {
+            if let Ok(op) = HalOpcode::try_from(raw) {
+                discovered.push(op);
+            }
+        }
+        assert_eq!(
+            ALL_HAL_OPCODES,
+            discovered.as_slice(),
+            "ALL_HAL_OPCODES must contain every HalOpcode in ascending numeric order"
+        );
+        let mut seen = HashSet::new();
+        for &op in ALL_HAL_OPCODES {
+            let meta = hal_opcode_meta(op);
+            assert_eq!(meta.opcode, op);
+            assert!(
+                seen.insert(op as u16),
+                "duplicate HalOpcode 0x{:04X}",
+                op as u16
+            );
+            assert!(!meta.wire_name.is_empty());
+            assert!(!meta.payload_spec.is_empty());
+            assert!(!meta.wire_details.is_empty());
+            assert!(!meta.site_brief.is_empty());
+            assert!(
+                ALL_CAPABILITIES.contains(&meta.capability),
+                "HalOpcode {:?} references capability {:?} missing from ALL_CAPABILITIES",
+                op,
+                meta.capability
+            );
+        }
+    }
+
+    #[test]
+    fn state_shm_fields_cover_exact_64_bytes_with_no_gaps_or_overlaps() {
+        let mut cursor = 0usize;
+        for &f in ALL_STATE_SHM_FIELDS {
+            let m = state_shm_field_meta(f);
+            assert_eq!(m.field, f);
+            assert_eq!(
+                m.offset, cursor,
+                "state.shm field {} starts at {} (expected {})",
+                m.name, m.offset, cursor
+            );
+            assert!(m.size > 0);
+            if let Some(cap) = m.capability {
+                assert!(ALL_CAPABILITIES.contains(&cap));
+            }
+            cursor += m.size;
+        }
+        assert_eq!(cursor, size_of::<MzdStateShm>());
+    }
+
+    #[test]
+    fn state_shm_flags_are_contiguous_and_mapped() {
+        for (idx, &flag) in ALL_STATE_SHM_FLAGS.iter().enumerate() {
+            let m = state_shm_flag_meta(flag);
+            assert_eq!(m.flag, flag);
+            assert_eq!(usize::from(m.bit), idx);
+            assert!(!m.name.is_empty());
+            assert!(ALL_CAPABILITIES.contains(&m.capability));
+        }
+    }
+
+    #[test]
+    fn audio_eq_and_vehicle_setting_tables_cover_all_enum_values() {
+        let mut eq_discovered = Vec::new();
+        for raw in 0u8..=u8::MAX {
+            if let Ok(p) = AudioEqParam::try_from(raw) {
+                eq_discovered.push(p);
+            }
+        }
+        assert_eq!(ALL_AUDIO_EQ_PARAMS, eq_discovered.as_slice());
+
+        let mut bcm_discovered = Vec::new();
+        for raw in 0u16..=u16::MAX {
+            if let Ok(k) = VehicleSettingKey::try_from(raw) {
+                bcm_discovered.push(k);
+            }
+        }
+        assert_eq!(ALL_VEHICLE_SETTING_KEYS, bcm_discovered.as_slice());
+    }
+
+    #[test]
+    fn all_capabilities_have_unique_ids_and_verified_claims_carry_evidence() {
+        let mut seen = HashSet::new();
+        for (idx, &id) in ALL_CAPABILITIES.iter().enumerate() {
+            assert_eq!(
+                id as usize, idx,
+                "ALL_CAPABILITIES must list every CapabilityId in exact enum declaration order"
+            );
+            assert!(seen.insert(id), "duplicate CapabilityId {:?}", id);
+            let e = capability_entry(id);
+            assert_eq!(e.id, id);
+            assert!(!e.title.is_empty());
+            assert!(!e.notes.is_empty());
+            if e.status.requires_evidence() {
+                let ev = e.evidence.unwrap_or_else(|| {
+                    panic!(
+                        "capability {:?} ({:?}) MUST carry VerificationEvidence",
+                        id, e.status
+                    )
+                });
+                assert!(!ev.file.is_empty());
+                assert!(!ev.symbol.is_empty());
+            } else {
+                assert!(
+                    e.evidence.is_none(),
+                    "non-verified capability {:?} ({:?}) should not carry verified hardware evidence",
+                    id,
+                    e.status
+                );
+            }
+        }
+
+        // Every domain must have at least one capability entry.
+        for &domain in CapabilityDomain::ALL {
+            let count = ALL_CAPABILITIES
+                .iter()
+                .filter(|&&id| capability_entry(id).domain == domain)
+                .count();
+            assert!(count > 0, "domain {:?} has zero capability entries", domain);
+        }
+
+        // Exercise input/rotary/key exhaustive mappers.
+        for raw in 0u8..=u8::MAX {
+            if let Ok(k) = InputKind::try_from(raw) {
+                assert!(ALL_CAPABILITIES.contains(&input_kind_capability(k)));
+            }
+            if let Ok(r) = RotaryId::try_from(raw) {
+                assert!(ALL_CAPABILITIES.contains(&rotary_id_capability(r)));
+            }
+            if let Ok(key) = CarKey::try_from(raw) {
+                assert!(ALL_CAPABILITIES.contains(&car_key_capability(key)));
+            }
+        }
+    }
+}

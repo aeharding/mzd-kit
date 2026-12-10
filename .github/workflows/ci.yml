@@ -65,6 +65,9 @@ jobs:
           ./scripts/check-safety-invariants.sh --strict
           ./scripts/check-safety-invariants.sh --strict --fastboot-emmc-boot1 --skip-cargo
 
+      - name: Verify Generated Docs & Evidence Stay in Sync (cargo xtask docs --check)
+        run: cargo xtask docs --check
+
       - name: Run Offline Init, Settle, Supervisor & Base Bundle Harness
         run: ./scripts/test-offline-init.sh
 
