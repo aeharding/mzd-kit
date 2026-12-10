@@ -55,56 +55,68 @@ struct hello_ui_state {
     int16_t touch_y;
 };
 
-static const uint8_t *c_glyph_5x7(char raw_ch) {
-    static const uint8_t G_SPACE[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-    static const uint8_t G_A[7] = {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11};
-    static const uint8_t G_B[7] = {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E};
-    static const uint8_t G_C[7] = {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E};
-    static const uint8_t G_D[7] = {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C};
-    static const uint8_t G_E[7] = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F};
-    static const uint8_t G_F[7] = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10};
-    static const uint8_t G_G[7] = {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F};
-    static const uint8_t G_H[7] = {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11};
-    static const uint8_t G_I[7] = {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E};
-    static const uint8_t G_J[7] = {0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C};
-    static const uint8_t G_K[7] = {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11};
-    static const uint8_t G_L[7] = {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F};
-    static const uint8_t G_M[7] = {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11};
-    static const uint8_t G_N[7] = {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11};
-    static const uint8_t G_O[7] = {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E};
-    static const uint8_t G_P[7] = {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10};
-    static const uint8_t G_Q[7] = {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D};
-    static const uint8_t G_R[7] = {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11};
-    static const uint8_t G_S[7] = {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E};
-    static const uint8_t G_T[7] = {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04};
-    static const uint8_t G_U[7] = {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E};
-    static const uint8_t G_V[7] = {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04};
-    static const uint8_t G_W[7] = {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11};
-    static const uint8_t G_X[7] = {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11};
-    static const uint8_t G_Y[7] = {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04};
-    static const uint8_t G_Z[7] = {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F};
-    static const uint8_t G_0[7] = {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E};
-    static const uint8_t G_1[7] = {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E};
-    static const uint8_t G_2[7] = {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F};
-    static const uint8_t G_3[7] = {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E};
-    static const uint8_t G_4[7] = {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02};
-    static const uint8_t G_5[7] = {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E};
-    static const uint8_t G_6[7] = {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E};
-    static const uint8_t G_7[7] = {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08};
-    static const uint8_t G_8[7] = {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E};
-    static const uint8_t G_9[7] = {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C};
-    static const uint8_t G_DOT[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C};
-    static const uint8_t G_COL[7] = {0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00};
-    static const uint8_t G_SL[7] = {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10};
-    static const uint8_t G_DASH[7] = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
-    static const uint8_t G_PLUS[7] = {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00};
-    static const uint8_t G_PCT[7] = {0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13};
-    static const uint8_t G_EXCL[7] = {0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04};
-    static const uint8_t G_LP[7] = {0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02};
-    static const uint8_t G_RP[7] = {0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08};
-    static const uint8_t G_COMMA[7] = {0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08};
-    static const uint8_t G_GT[7] = {0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08};
-    static const uint8_t G_HASH[7] = {0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00};
+/* ISO 15008 >= 22 px cap-height floor on 7.0" 800x480 133-PPI TN-LVDS (8 * 3 = 24 px). */
+#define MZD_ISO15008_MIN_TEXT_PX 22u
+#define MZD_GLYPH_W              5u
+#define MZD_GLYPH_H              8u
+#define MZD_MIN_TEXT_SCALE       3u
+_Static_assert(MZD_GLYPH_H * MZD_MIN_TEXT_SCALE >= MZD_ISO15008_MIN_TEXT_PX,
+               "hello_cmu.c minimum text height must meet ISO 15008 >= 22 px floor");
+/* Quiescent Neutral Slate for benign muted audio (docs/mazda-ux-invariants.md §5 — never red). */
+#define MZD_MUTED_SLATE_XRGB     0x94A3B8u
+
+static const uint8_t *c_glyph_5x8(char raw_ch) {
+    static const uint8_t G_SPACE[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t G_A[8] = {0x0E, 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11};
+    static const uint8_t G_B[8] = {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x11, 0x1E};
+    static const uint8_t G_C[8] = {0x0E, 0x11, 0x10, 0x10, 0x10, 0x10, 0x11, 0x0E};
+    static const uint8_t G_D[8] = {0x1C, 0x12, 0x11, 0x11, 0x11, 0x11, 0x12, 0x1C};
+    static const uint8_t G_E[8] = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10, 0x1F};
+    static const uint8_t G_F[8] = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10, 0x10};
+    static const uint8_t G_G[8] = {0x0E, 0x11, 0x10, 0x10, 0x17, 0x11, 0x11, 0x0F};
+    static const uint8_t G_H[8] = {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11, 0x11};
+    static const uint8_t G_I[8] = {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E};
+    static const uint8_t G_J[8] = {0x07, 0x02, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C};
+    static const uint8_t G_K[8] = {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11, 0x11};
+    static const uint8_t G_L[8] = {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F};
+    static const uint8_t G_M[8] = {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11, 0x11};
+    static const uint8_t G_N[8] = {0x11, 0x19, 0x19, 0x15, 0x15, 0x13, 0x13, 0x11};
+    static const uint8_t G_O[8] = {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E};
+    static const uint8_t G_P[8] = {0x1E, 0x11, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10};
+    static const uint8_t G_Q[8] = {0x0E, 0x11, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D};
+    static const uint8_t G_R[8] = {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11, 0x11};
+    static const uint8_t G_S[8] = {0x0E, 0x11, 0x10, 0x0E, 0x01, 0x01, 0x11, 0x0E};
+    static const uint8_t G_T[8] = {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04};
+    static const uint8_t G_U[8] = {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E};
+    static const uint8_t G_V[8] = {0x11, 0x11, 0x11, 0x11, 0x0A, 0x0A, 0x04, 0x04};
+    static const uint8_t G_W[8] = {0x11, 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11};
+    static const uint8_t G_X[8] = {0x11, 0x11, 0x0A, 0x04, 0x04, 0x0A, 0x11, 0x11};
+    static const uint8_t G_Y[8] = {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04, 0x04};
+    static const uint8_t G_Z[8] = {0x1F, 0x01, 0x02, 0x04, 0x04, 0x08, 0x10, 0x1F};
+    static const uint8_t G_0[8] = {0x0E, 0x11, 0x13, 0x15, 0x15, 0x19, 0x11, 0x0E};
+    static const uint8_t G_1[8] = {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E};
+    static const uint8_t G_2[8] = {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F};
+    static const uint8_t G_3[8] = {0x0E, 0x11, 0x01, 0x0E, 0x01, 0x01, 0x11, 0x0E};
+    static const uint8_t G_4[8] = {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02, 0x02};
+    static const uint8_t G_5[8] = {0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E};
+    static const uint8_t G_6[8] = {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E};
+    static const uint8_t G_7[8] = {0x1F, 0x01, 0x02, 0x04, 0x04, 0x08, 0x08, 0x08};
+    static const uint8_t G_8[8] = {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x11, 0x0E};
+    static const uint8_t G_9[8] = {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x02, 0x0C};
+    static const uint8_t G_DOT[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C};
+    static const uint8_t G_COL[8] = {0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x00};
+    static const uint8_t G_SL[8] = {0x01, 0x01, 0x02, 0x04, 0x04, 0x08, 0x10, 0x10};
+    static const uint8_t G_DASH[8] = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t G_PLUS[8] = {0x00, 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00};
+    static const uint8_t G_PCT[8] = {0x19, 0x19, 0x02, 0x04, 0x04, 0x08, 0x13, 0x13};
+    static const uint8_t G_EXCL[8] = {0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04, 0x04};
+    static const uint8_t G_LP[8] = {0x02, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x02};
+    static const uint8_t G_RP[8] = {0x08, 0x04, 0x02, 0x02, 0x02, 0x02, 0x04, 0x08};
+    static const uint8_t G_COMMA[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08};
+    static const uint8_t G_LT[8] = {0x00, 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02};
+    static const uint8_t G_GT[8] = {0x00, 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08};
+    static const uint8_t G_EQ[8] = {0x00, 0x00, 0x1F, 0x00, 0x00, 0x1F, 0x00, 0x00};
+    static const uint8_t G_HASH[8] = {0x00, 0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00};
 
     char ch = raw_ch;
     if (ch >= 'a' && ch <= 'z') {
@@ -157,7 +169,9 @@ static const uint8_t *c_glyph_5x7(char raw_ch) {
         case '(': return G_LP;
         case ')': return G_RP;
         case ',': return G_COMMA;
+        case '<': return G_LT;
         case '>': return G_GT;
+        case '=': return G_EQ;
         case '#': return G_HASH;
         default:  return G_SPACE;
     }
@@ -183,18 +197,27 @@ static void fb_draw_rect(uint32_t *fb, size_t x, size_t y, size_t rw, size_t rh,
     fb_fill_rect(fb, (rw > 2u) ? (x + rw - 2u) : x, y, 2u, rh, col);
 }
 
-static void fb_draw_text(uint32_t *fb, size_t x, size_t y, const char *s, size_t scale, uint32_t col) {
+static void fb_draw_text_clipped(uint32_t *fb, size_t x, size_t y, size_t max_x,
+                                 const char *s, size_t scale, uint32_t col) {
+    if (scale < MZD_MIN_TEXT_SCALE) {
+        scale = MZD_MIN_TEXT_SCALE;
+    }
+    size_t glyph_px_w = MZD_GLYPH_W * scale;
+    size_t advance = (MZD_GLYPH_W + 1u) * scale;
     size_t cx = x;
     for (size_t i = 0u; s[i] != '\0'; ++i) {
-        const uint8_t *g = c_glyph_5x7(s[i]);
-        for (size_t row = 0u; row < 7u; ++row) {
-            for (size_t c = 0u; c < 5u; ++c) {
+        if (cx + glyph_px_w > max_x) {
+            break;
+        }
+        const uint8_t *g = c_glyph_5x8(s[i]);
+        for (size_t row = 0u; row < MZD_GLYPH_H; ++row) {
+            for (size_t c = 0u; c < MZD_GLYPH_W; ++c) {
                 if ((g[row] & (1u << (4u - c))) != 0u) {
                     fb_fill_rect(fb, cx + c * scale, y + row * scale, scale, scale, col);
                 }
             }
         }
-        cx += 6u * scale;
+        cx += advance;
     }
 }
 
@@ -241,85 +264,113 @@ static void render_sim_display(struct mzd_display_shm_hdr *disp,
     int night = (snap->flags & MZD_FLAG_NIGHT_MODE) != 0u;
     int rev = (snap->flags & MZD_FLAG_REVERSE_ACTIVE) != 0u;
     int muted = (snap->flags & MZD_FLAG_MUTED) != 0u;
+    int bose = (snap->flags & MZD_FLAG_BOSE_AMP) != 0u;
 
-    uint32_t bg = night ? 0x0A0D14u : 0x131B29u;
-    uint32_t bar = night ? 0x151A26u : 0x1E2A3Du;
-    uint32_t card = night ? 0x131824u : 0x1B2638u;
-    uint32_t border = rev ? 0xE53935u : (night ? 0xB83A3Au : 0x2F9E6Fu);
-    uint32_t accent = night ? 0xE05A4Fu : 0x4CE09Du;
+    /* Semantic palette per docs/mazda-ux-invariants.md §§4-5:
+     * - Emerald accent for C11 template; Red strictly reserved for faults & Reverse interlock.
+     * - Muted volume bar uses Quiescent Neutral Slate (0x94A3B8), never red. */
+    uint32_t bg = night ? 0x03060Au : 0x0C1320u;
+    uint32_t bar = night ? 0x0D131Fu : 0x162236u;
+    uint32_t card = night ? 0x0B101Bu : 0x131E30u;
+    uint32_t track = 0x06090Fu;
+    uint32_t border = rev ? 0xDC2626u : (night ? 0x1F6B52u : 0x10B981u);
+    uint32_t accent = night ? 0x6EE7B7u : 0x34D399u;
     uint32_t fg = 0xF2F6FCu;
-    uint32_t sub = 0x95A5BDu;
+    uint32_t sub = night ? 0xA3B4CCu : 0xB8C7DCu;
 
     fb_fill_rect(fb, 0u, 0u, MZD_DISPLAY_SHM_WIDTH, MZD_DISPLAY_SHM_HEIGHT, bg);
-    fb_fill_rect(fb, 0u, 0u, MZD_DISPLAY_SHM_WIDTH, 56u, bar);
-    fb_fill_rect(fb, 0u, 56u, MZD_DISPLAY_SHM_WIDTH, 3u, border);
+    fb_fill_rect(fb, 0u, 0u, MZD_DISPLAY_SHM_WIDTH, 58u, bar);
+    fb_fill_rect(fb, 0u, 58u, MZD_DISPLAY_SHM_WIDTH, 3u, border);
 
-    fb_draw_text(fb, 20u, 18u, "HELLO-CMU C11", 2u, fg);
+    /* Top status bar: all labels 24 px (scale=3, >= 22 px ISO 15008 floor). */
+    fb_draw_text_clipped(fb, 16u, 17u, 272u, "HELLO-CMU C11", 3u, fg);
     time_t now = time(NULL);
     unsigned long elapsed = (now >= ui->started_at) ? (unsigned long)(now - ui->started_at) : 0ul;
     char buf[96];
     snprintf(buf, sizeof(buf), "%02lu:%02lu", (elapsed / 60ul) % 100ul, elapsed % 60ul);
-    fb_draw_text(fb, 360u, 16u, buf, 3u, accent);
+    fb_draw_text_clipped(fb, 286u, 17u, 400u, buf, 3u, accent);
 
     snprintf(buf, sizeof(buf), "%u.%uV", (unsigned)(snap->battery_mv / 1000u),
              (unsigned)((snap->battery_mv % 1000u) / 100u));
-    fb_draw_text(fb, 540u, 20u, buf, 2u, fg);
+    fb_draw_text_clipped(fb, 414u, 17u, 520u, buf, 3u, fg);
 
-    fb_fill_rect(fb, 638u, 14u, 70u, 28u, night ? 0x3A2E6Eu : 0x264D7Eu);
-    fb_draw_text(fb, 647u, 22u, night ? "NIGHT" : "DAY", 1u, fg);
-    fb_fill_rect(fb, 716u, 14u, 68u, 28u, rev ? 0xC62828u : 0x1D5C38u);
-    fb_draw_text(fb, 726u, 22u, rev ? "REV!" : "SAFE", 1u, fg);
+    fb_fill_rect(fb, 532u, 9u, 118u, 40u, night ? 0x283552u : 0x1E4B7Au);
+    fb_draw_text_clipped(fb, night ? 547u : 565u, 17u, 646u, night ? "NIGHT" : "DAY", 3u, fg);
+    fb_fill_rect(fb, 664u, 9u, 120u, 40u, rev ? 0xDC2626u : 0x166534u);
+    fb_draw_text_clipped(fb, 689u, 17u, 780u, rev ? "REV!" : "SAFE", 3u, fg);
 
-    /* Left card: FM/AM Radio & Reverse Status */
-    fb_fill_rect(fb, 24u, 78u, 366u, 286u, card);
-    fb_draw_rect(fb, 24u, 78u, 366u, 286u, border);
-    fb_draw_text(fb, 42u, 96u, "TUNER / RADIO", 2u, sub);
+    /* Left card: FM/AM Radio & Reverse Status (x = 20..390) */
+    fb_fill_rect(fb, 20u, 74u, 370u, 304u, card);
+    fb_draw_rect(fb, 20u, 74u, 370u, 304u, border);
+    fb_draw_text_clipped(fb, 36u, 92u, 374u, "TUNER / RADIO", 3u, sub);
     if (ui->band == MZD_BAND_FM) {
         snprintf(buf, sizeof(buf), "%u.%u MHZ", (unsigned)(ui->freq_khz / 1000u),
                  (unsigned)((ui->freq_khz % 1000u) / 100u));
     } else {
         snprintf(buf, sizeof(buf), "%u KHZ", (unsigned)ui->freq_khz);
     }
-    fb_draw_text(fb, 42u, 148u, buf, 4u, fg);
-    fb_draw_text(fb, 42u, 212u, (ui->band == MZD_BAND_FM) ? "FM STEREO" : "AM MONO", 2u, accent);
-    fb_draw_text(fb, 42u, 282u,
-                 rev ? "REVERSE: ACTIVE (FMVSS 111)" : "REVERSE: OFF (NORMAL)",
-                 1u, rev ? 0xFF7B7Bu : 0x7CE38Bu);
+    /* Hero frequency at 48 px (scale=6, inside 44-58 px glanceable hero range). */
+    fb_draw_text_clipped(fb, 36u, 136u, 374u, buf, 6u, fg);
+    fb_draw_text_clipped(fb, 36u, 204u, 374u,
+                         (ui->band == MZD_BAND_FM) ? "FM STEREO" : "AM MONO", 3u, accent);
+    fb_draw_text_clipped(fb, 36u, 264u, 374u,
+                         rev ? "REVERSE: ACTIVE!" : "REVERSE: OFF",
+                         3u, rev ? 0xF87171u : 0x6EE7B7u);
+    const char *gear_str = "UNKNOWN";
+    switch (snap->gear) {
+        case MZD_GEAR_PARK:    gear_str = "PARK"; break;
+        case MZD_GEAR_REVERSE: gear_str = "REVERSE"; break;
+        case MZD_GEAR_NEUTRAL: gear_str = "NEUTRAL"; break;
+        case MZD_GEAR_DRIVE:   gear_str = "DRIVE"; break;
+        case MZD_GEAR_LOW:     gear_str = "LOW"; break;
+        default: break;
+    }
+    snprintf(buf, sizeof(buf), "%s %u.%u KPH", gear_str,
+             (unsigned)(snap->speed_kph_x10 / 10u),
+             (unsigned)(snap->speed_kph_x10 % 10u));
+    fb_draw_text_clipped(fb, 36u, 314u, 374u, buf, 3u, sub);
 
-    /* Right card: Audio Volume & Display Backlight */
-    fb_fill_rect(fb, 410u, 78u, 366u, 286u, card);
-    fb_draw_rect(fb, 410u, 78u, 366u, 286u, border);
-    snprintf(buf, sizeof(buf), "VOLUME: %02u/%u%s", (unsigned)snap->volume,
-             (unsigned)snap->max_volume, muted ? " MUTE" : "");
-    fb_draw_text(fb, 428u, 96u, buf, 2u, fg);
-    fb_fill_rect(fb, 428u, 134u, 330u, 26u, 0x0D1118u);
+    /* Right card: Audio Volume & Display Backlight (x = 410..780) */
+    fb_fill_rect(fb, 410u, 74u, 370u, 304u, card);
+    fb_draw_rect(fb, 410u, 74u, 370u, 304u, border);
+    if (muted) {
+        snprintf(buf, sizeof(buf), "VOL %02u/%u MUTE",
+                 (unsigned)snap->volume, (unsigned)snap->max_volume);
+    } else {
+        snprintf(buf, sizeof(buf), "VOLUME %02u/%u",
+                 (unsigned)snap->volume, (unsigned)snap->max_volume);
+    }
+    fb_draw_text_clipped(fb, 426u, 92u, 764u, buf, 3u, fg);
+    fb_fill_rect(fb, 426u, 128u, 338u, 28u, track);
     unsigned max_v = snap->max_volume ? (unsigned)snap->max_volume : 1u;
-    size_t vol_w = ((size_t)snap->volume * 330u) / max_v;
-    if (vol_w > 330u) vol_w = 330u;
-    fb_fill_rect(fb, 428u, 134u, vol_w, 26u, muted ? 0x9C3636u : accent);
+    size_t vol_w = ((size_t)snap->volume * 338u) / max_v;
+    if (vol_w > 338u) vol_w = 338u;
+    fb_fill_rect(fb, 426u, 128u, vol_w, 28u, muted ? MZD_MUTED_SLATE_XRGB : accent);
 
-    snprintf(buf, sizeof(buf), "BACKLIGHT: %u%%", (unsigned)snap->backlight_pct);
-    fb_draw_text(fb, 428u, 194u, buf, 2u, fg);
-    fb_fill_rect(fb, 428u, 232u, 330u, 26u, 0x0D1118u);
-    size_t bl_w = ((size_t)(snap->backlight_pct > 100u ? 100u : snap->backlight_pct) * 330u) / 100u;
-    fb_fill_rect(fb, 428u, 232u, bl_w, 26u, 0xF5B942u);
+    snprintf(buf, sizeof(buf), "BACKLIGHT %u%%", (unsigned)snap->backlight_pct);
+    fb_draw_text_clipped(fb, 426u, 180u, 764u, buf, 3u, fg);
+    fb_fill_rect(fb, 426u, 216u, 338u, 28u, track);
+    size_t bl_w = ((size_t)(snap->backlight_pct > 100u ? 100u : snap->backlight_pct) * 338u) / 100u;
+    fb_fill_rect(fb, 426u, 216u, bl_w, 28u, 0xF59E0Bu);
 
+    fb_draw_text_clipped(fb, 426u, 264u, 764u,
+                         bose ? "AMP: BOSE (0-63)" : "AMP: STD (0-100)", 3u, sub);
     ui->frame_count += 1u;
-    snprintf(buf, sizeof(buf), "SHM SEQ:%u  FRAME:%u", (unsigned)snap->seq,
+    snprintf(buf, sizeof(buf), "SEQ:%u FRM:#%u", (unsigned)snap->seq,
              (unsigned)ui->frame_count);
-    fb_draw_text(fb, 428u, 320u, buf, 1u, sub);
+    fb_draw_text_clipped(fb, 426u, 314u, 764u, buf, 3u, sub);
 
-    /* Bottom status banner */
-    fb_fill_rect(fb, 24u, 384u, 752u, 72u, card);
-    fb_draw_rect(fb, 24u, 384u, 752u, 72u, border);
-    fb_draw_text(fb, 42u, 398u, "LAST INPUT:", 1u, sub);
-    fb_draw_text(fb, 42u, 420u, ui->last_input, 2u, fg);
+    /* Bottom status banner (24 px single-row input indicator) */
+    fb_fill_rect(fb, 20u, 394u, 760u, 70u, card);
+    fb_draw_rect(fb, 20u, 394u, 760u, 70u, border);
+    fb_draw_text_clipped(fb, 36u, 417u, 108u, "IN:", 3u, sub);
+    fb_draw_text_clipped(fb, 108u, 417u, 764u, ui->last_input, 3u, fg);
 
     if (ui->has_touch) {
         size_t cx = (ui->touch_x < 8) ? 8u : ((ui->touch_x > 791) ? 791u : (size_t)ui->touch_x);
         size_t cy = (ui->touch_y < 8) ? 8u : ((ui->touch_y > 471) ? 471u : (size_t)ui->touch_y);
-        fb_fill_rect(fb, cx - 8u, cy - 1u, 17u, 3u, 0x5CC8FFu);
-        fb_fill_rect(fb, cx - 1u, cy - 8u, 3u, 17u, 0x5CC8FFu);
+        fb_fill_rect(fb, cx - 8u, cy - 1u, 17u, 3u, 0x7DD3FCu);
+        fb_fill_rect(fb, cx - 1u, cy - 8u, 3u, 17u, 0x7DD3FCu);
     }
 
     (void)mzd_display_shm_present(disp, slot, MZD_DISPLAY_PIXFMT_XRGB8888);

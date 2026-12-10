@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `hello-cmu` — Minimal copy-pasteable Layer-2 Guest starter for `mzd-kit`.
 //!
-//! Demonstrates the four core `/run/mzd/*` binary C-ABI contracts:
+//! Demonstrates the core `/run/mzd/*` binary C-ABI contracts:
 //! 1. `< 50 ns` zero-syscall Reverse & telemetry polling via `/run/mzd/state.shm`.
 //! 2. `< 5 us` 16-byte binary Commander/Volume rotary, button, & touch via `/run/mzd/input.sock`.
 //! 3. Binary C-ABI + TLV control commands & ACK verification via `/run/mzd/hal.sock`.
-//! 4. Readiness handoff via `CmdGuestReady` + `/run/mzd/healthy` sentinel, and `< 250 ms`
-//!    ACC-OFF quiesce via `CmdPowerdownReady`.
+//! 4. Readiness handoff via `CmdGuestReady` (Layer 1 `mzdd` owns & atomically writes
+//!    `/run/mzd/healthy`), and `< 250 ms` ACC-OFF quiesce via `CmdPowerdownReady`.
 
 use mzd_protocol::{
     endpoint_path, runtime_dir, AckStatus, AudioStream, CarKey, DisplayShmGuest, HalClient,
@@ -39,6 +39,16 @@ fn install_signals() {
     }
 }
 
+/// ISO 15008 minimum cap-height on 7.0" 800x480 133-PPI TN-LVDS (`docs/mazda-ux-invariants.md`).
+const ISO15008_MIN_TEXT_PX: usize = 22;
+const GLYPH_W: usize = 5;
+const GLYPH_H: usize = 8;
+/// Minimum bitmap scale (`8 * 3 = 24 px >= 22 px` ISO 15008 floor).
+const MIN_TEXT_SCALE: usize = 3;
+const _: () = assert!(GLYPH_H * MIN_TEXT_SCALE >= ISO15008_MIN_TEXT_PX);
+/// Quiescent Neutral Slate for benign muted audio (`docs/mazda-ux-invariants.md` §5 — never red).
+const MUTED_SLATE_XRGB: u32 = 0x94A3B8;
+
 /// Live dashboard state rendered into `$MZD_SIM_DISPLAY_SHM` when running inside `mzd-vm`.
 struct DashboardState {
     started: Instant,
@@ -57,7 +67,7 @@ impl Default for DashboardState {
             band: RadioBand::Fm,
             freq_khz: 89_900,
             station: "MZD-FM".to_string(),
-            last_input: "READY - TURN DIAL OR TAP SCREEN".to_string(),
+            last_input: "READY - TURN DIAL OR TAP".to_string(),
             last_touch: None,
             frame_count: 0,
         }
@@ -101,226 +111,284 @@ impl SimFb {
         }
     }
 
-    fn fill_rect(&mut self, x: usize, y: usize, rw: usize, rh: usize, col: u32) {
-        const W: usize = DISPLAY_SHM_WIDTH as usize;
-        const H: usize = DISPLAY_SHM_HEIGHT as usize;
-        let x0 = x.min(W);
-        let y0 = y.min(H);
-        let x1 = x.saturating_add(rw).min(W);
-        let y1 = y.saturating_add(rh).min(H);
-        for row in y0..y1 {
-            self.pixels[row * W + x0..row * W + x1].fill(col);
+    fn render_and_present(&mut self, snap: &MzdStateShm, ui: &mut DashboardState) {
+        render_dashboard_pixels(&mut self.pixels, snap, ui);
+        let _ = self.guest.present_xrgb8888(&self.pixels);
+    }
+}
+
+fn fill_rect(pixels: &mut [u32], x: usize, y: usize, rw: usize, rh: usize, col: u32) {
+    const W: usize = DISPLAY_SHM_WIDTH as usize;
+    const H: usize = DISPLAY_SHM_HEIGHT as usize;
+    let x0 = x.min(W);
+    let y0 = y.min(H);
+    let x1 = x.saturating_add(rw).min(W);
+    let y1 = y.saturating_add(rh).min(H);
+    for row in y0..y1 {
+        pixels[row * W + x0..row * W + x1].fill(col);
+    }
+}
+
+fn draw_rect(pixels: &mut [u32], x: usize, y: usize, rw: usize, rh: usize, col: u32) {
+    fill_rect(pixels, x, y, rw, 2, col);
+    fill_rect(pixels, x, y + rh.saturating_sub(2), rw, 2, col);
+    fill_rect(pixels, x, y, 2, rh, col);
+    fill_rect(pixels, x + rw.saturating_sub(2), y, 2, rh, col);
+}
+
+fn draw_text_clipped(
+    pixels: &mut [u32],
+    x: usize,
+    y: usize,
+    max_x: usize,
+    text: &str,
+    scale: usize,
+    col: u32,
+) {
+    let s = scale.max(MIN_TEXT_SCALE);
+    let glyph_px_w = GLYPH_W * s;
+    let advance = (GLYPH_W + 1) * s;
+    let mut cx = x;
+    for ch in text.bytes() {
+        if cx.saturating_add(glyph_px_w) > max_x {
+            break;
         }
-    }
-
-    fn draw_rect(&mut self, x: usize, y: usize, rw: usize, rh: usize, col: u32) {
-        self.fill_rect(x, y, rw, 2, col);
-        self.fill_rect(x, y + rh.saturating_sub(2), rw, 2, col);
-        self.fill_rect(x, y, 2, rh, col);
-        self.fill_rect(x + rw.saturating_sub(2), y, 2, rh, col);
-    }
-
-    fn draw_text(&mut self, x: usize, y: usize, text: &str, scale: usize, col: u32) {
-        let s = scale.max(1);
-        let mut cx = x;
-        for ch in text.bytes() {
-            let g = glyph_5x7(ch.to_ascii_uppercase());
-            for (row, &bits) in g.iter().enumerate() {
-                for col_i in 0..5usize {
-                    if (bits & (1 << (4 - col_i))) != 0 {
-                        self.fill_rect(cx + col_i * s, y + row * s, s, s, col);
-                    }
+        let g = glyph_5x8(ch.to_ascii_uppercase());
+        for (row, &bits) in g.iter().enumerate() {
+            for col_i in 0..GLYPH_W {
+                if (bits & (1 << (4 - col_i))) != 0 {
+                    fill_rect(pixels, cx + col_i * s, y + row * s, s, s, col);
                 }
             }
-            cx = cx.saturating_add(6 * s);
         }
+        cx = cx.saturating_add(advance);
     }
+}
 
-    fn render_and_present(&mut self, snap: &MzdStateShm, ui: &mut DashboardState) {
-        const W: usize = DISPLAY_SHM_WIDTH as usize;
-        const H: usize = DISPLAY_SHM_HEIGHT as usize;
-        let night = snap.is_night_mode();
-        let rev = snap.is_reverse();
+fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut DashboardState) {
+    const W: usize = DISPLAY_SHM_WIDTH as usize;
+    const H: usize = DISPLAY_SHM_HEIGHT as usize;
+    let night = snap.is_night_mode();
+    let rev = snap.is_reverse();
 
-        let bg = if night { 0x0A0D14 } else { 0x131B29 };
-        let bar = if night { 0x151A26 } else { 0x1E2A3D };
-        let card = if night { 0x131824 } else { 0x1B2638 };
-        let border = if rev {
-            0xE53935
-        } else if night {
-            0xB83A3A
-        } else {
-            0x3D8EF5
-        };
-        let accent = if night { 0xE05A4F } else { 0x4EA3FF };
-        let fg = 0xF2F6FC;
-        let muted = 0x95A5BD;
+    // Semantic palette per `docs/mazda-ux-invariants.md` §§4-5:
+    // - Dark obsidian ground with >= 0.62 Night / >= 0.72 Day off-axis TN-LVDS text contrast.
+    // - Sapphire for interactive/focus states; Red reserved strictly for faults & Reverse interlock.
+    // - Muted volume bar uses Quiescent Neutral Slate (0x94A3B8), never red.
+    let bg = if night { 0x03060A } else { 0x0C1320 };
+    let bar = if night { 0x0D131F } else { 0x162236 };
+    let card = if night { 0x0B101B } else { 0x131E30 };
+    let track = 0x06090F;
+    let border = if rev {
+        0xDC2626
+    } else if night {
+        0x2B5C8F
+    } else {
+        0x3B82F6
+    };
+    let accent = if night { 0x7DD3FC } else { 0x4EA3FF };
+    let fg = 0xF2F6FC;
+    let muted = if night { 0xA3B4CC } else { 0xB8C7DC };
 
-        self.pixels.fill(bg);
-        self.fill_rect(0, 0, W, 56, bar);
-        self.fill_rect(0, 56, W, 3, border);
+    pixels.fill(bg);
+    fill_rect(pixels, 0, 0, W, 58, bar);
+    fill_rect(pixels, 0, 58, W, 3, border);
 
-        // Top status bar: title, live uptime clock, battery, day/night & reverse badges.
-        self.draw_text(20, 18, "HELLO-CMU RUST", 2, fg);
-        let secs = ui.started.elapsed().as_secs();
-        let clock = format!("{:02}:{:02}", (secs / 60) % 100, secs % 60);
-        self.draw_text(360, 16, &clock, 3, accent);
+    // Top status bar: all labels at 24 px (`scale = 3`, >= 22 px ISO 15008 floor).
+    draw_text_clipped(pixels, 16, 17, 272, "HELLO-CMU RS", 3, fg);
+    let secs = ui.started.elapsed().as_secs();
+    let clock = format!("{:02}:{:02}", (secs / 60) % 100, secs % 60);
+    draw_text_clipped(pixels, 286, 17, 400, &clock, 3, accent);
 
-        let batt = format!("{:.1}V", f32::from(snap.battery_mv) / 1000.0);
-        self.draw_text(540, 20, &batt, 2, fg);
-        self.fill_rect(638, 14, 70, 28, if night { 0x3A2E6E } else { 0x264D7E });
-        self.draw_text(647, 22, if night { "NIGHT" } else { "DAY" }, 1, fg);
-        self.fill_rect(716, 14, 68, 28, if rev { 0xC62828 } else { 0x1D5C38 });
-        self.draw_text(726, 22, if rev { "REV!" } else { "SAFE" }, 1, fg);
+    let batt = format!("{:.1}V", f32::from(snap.battery_mv) / 1000.0);
+    draw_text_clipped(pixels, 414, 17, 520, &batt, 3, fg);
 
-        // Left Card: FM / AM Tuner
-        self.fill_rect(24, 78, 366, 286, card);
-        self.draw_rect(24, 78, 366, 286, border);
-        self.draw_text(42, 96, "TUNER / RADIO", 2, muted);
-        let freq_line = match ui.band {
-            RadioBand::Fm => format!("{}.{} MHZ", ui.freq_khz / 1000, (ui.freq_khz % 1000) / 100),
-            RadioBand::Am => format!("{} KHZ", ui.freq_khz),
-        };
-        self.draw_text(42, 148, &freq_line, 4, fg);
-        let band_line = format!(
+    fill_rect(
+        pixels,
+        532,
+        9,
+        118,
+        40,
+        if night { 0x283552 } else { 0x1E4B7A },
+    );
+    let mode_lbl = if night { "NIGHT" } else { "DAY" };
+    let mode_x = if night { 547 } else { 565 };
+    draw_text_clipped(pixels, mode_x, 17, 646, mode_lbl, 3, fg);
+
+    fill_rect(
+        pixels,
+        664,
+        9,
+        120,
+        40,
+        if rev { 0xDC2626 } else { 0x166534 },
+    );
+    draw_text_clipped(
+        pixels,
+        689,
+        17,
+        780,
+        if rev { "REV!" } else { "SAFE" },
+        3,
+        fg,
+    );
+
+    // Left Card: FM / AM Tuner (x = 20..390, inner x = 36..374)
+    fill_rect(pixels, 20, 74, 370, 304, card);
+    draw_rect(pixels, 20, 74, 370, 304, border);
+    draw_text_clipped(pixels, 36, 92, 374, "TUNER / RADIO", 3, muted);
+    let freq_line = match ui.band {
+        RadioBand::Fm => format!("{}.{} MHZ", ui.freq_khz / 1000, (ui.freq_khz % 1000) / 100),
+        RadioBand::Am => format!("{} KHZ", ui.freq_khz),
+    };
+    // Hero frequency at 48 px (`scale = 6`, inside 44-58 px glanceable hero range).
+    draw_text_clipped(pixels, 36, 136, 374, &freq_line, 6, fg);
+    let band_line = if ui.station.is_empty() {
+        match ui.band {
+            RadioBand::Fm => "FM STEREO".to_string(),
+            RadioBand::Am => "AM MONO".to_string(),
+        }
+    } else {
+        format!(
             "{}  {}",
             match ui.band {
                 RadioBand::Fm => "FM STEREO",
                 RadioBand::Am => "AM MONO",
             },
             ui.station
-        );
-        self.draw_text(42, 212, &band_line, 2, accent);
+        )
+    };
+    draw_text_clipped(pixels, 36, 204, 374, &band_line, 3, accent);
 
-        let rev_status = if rev {
-            "REVERSE: ACTIVE (FMVSS 111)"
-        } else {
-            "REVERSE: OFF (NORMAL)"
-        };
-        self.draw_text(
-            42,
-            282,
-            rev_status,
-            1,
-            if rev { 0xFF7B7B } else { 0x7CE38B },
-        );
-        let gear_str = match snap.gear {
-            1 => "PARK",
-            2 => "REVERSE",
-            3 => "NEUTRAL",
-            4 => "DRIVE",
-            5 => "LOW",
-            _ => "UNKNOWN",
-        };
-        let veh_line = format!("GEAR: {gear_str}   SPD: {:.1} KPH", snap.speed_kph());
-        self.draw_text(42, 316, &veh_line, 1, muted);
+    let rev_status = if rev {
+        "REVERSE: ACTIVE!"
+    } else {
+        "REVERSE: OFF"
+    };
+    draw_text_clipped(
+        pixels,
+        36,
+        264,
+        374,
+        rev_status,
+        3,
+        if rev { 0xF87171 } else { 0x6EE7B7 },
+    );
+    let gear_str = match snap.gear {
+        1 => "PARK",
+        2 => "REVERSE",
+        3 => "NEUTRAL",
+        4 => "DRIVE",
+        5 => "LOW",
+        _ => "UNKNOWN",
+    };
+    let veh_line = format!("{gear_str} {:.1} KPH", snap.speed_kph());
+    draw_text_clipped(pixels, 36, 314, 374, &veh_line, 3, muted);
 
-        // Right Card: Audio Volume & Display Backlight
-        self.fill_rect(410, 78, 366, 286, card);
-        self.draw_rect(410, 78, 366, 286, border);
-        let is_muted = snap.has_flag(MzdFlags::MUTED);
-        let vol_lbl = if is_muted {
-            format!("VOLUME: {:02}/{} (MUTED)", snap.volume, snap.max_volume)
-        } else {
-            format!("VOLUME: {:02}/{}", snap.volume, snap.max_volume)
-        };
-        self.draw_text(428, 96, &vol_lbl, 2, fg);
-        self.fill_rect(428, 134, 330, 26, 0x0D1118);
-        let vol_w = (usize::from(snap.volume) * 330) / usize::from(snap.max_volume.max(1));
-        self.fill_rect(
-            428,
-            134,
-            vol_w.min(330),
-            26,
-            if is_muted { 0x9C3636 } else { accent },
-        );
+    // Right Card: Audio Volume & Display Backlight (x = 410..780, inner x = 426..764)
+    fill_rect(pixels, 410, 74, 370, 304, card);
+    draw_rect(pixels, 410, 74, 370, 304, border);
+    let is_muted = snap.has_flag(MzdFlags::MUTED);
+    let vol_lbl = if is_muted {
+        format!("VOL {:02}/{} MUTE", snap.volume, snap.max_volume)
+    } else {
+        format!("VOLUME {:02}/{}", snap.volume, snap.max_volume)
+    };
+    draw_text_clipped(pixels, 426, 92, 764, &vol_lbl, 3, fg);
+    fill_rect(pixels, 426, 128, 338, 28, track);
+    let vol_w = (usize::from(snap.volume) * 338) / usize::from(snap.max_volume.max(1));
+    fill_rect(
+        pixels,
+        426,
+        128,
+        vol_w.min(338),
+        28,
+        if is_muted { MUTED_SLATE_XRGB } else { accent },
+    );
 
-        let bl_lbl = format!("BACKLIGHT: {}%", snap.backlight_pct);
-        self.draw_text(428, 194, &bl_lbl, 2, fg);
-        self.fill_rect(428, 232, 330, 26, 0x0D1118);
-        let bl_w = (usize::from(snap.backlight_pct.min(100)) * 330) / 100;
-        self.fill_rect(428, 232, bl_w, 26, 0xF5B942);
+    let bl_lbl = format!("BACKLIGHT {}%", snap.backlight_pct);
+    draw_text_clipped(pixels, 426, 180, 764, &bl_lbl, 3, fg);
+    fill_rect(pixels, 426, 216, 338, 28, track);
+    let bl_w = (usize::from(snap.backlight_pct.min(100)) * 338) / 100;
+    fill_rect(pixels, 426, 216, bl_w, 28, 0xF59E0B);
 
-        let amp_lbl = if snap.has_flag(MzdFlags::BOSE_AMP) {
-            "AMP: BOSE TAU (0-63)"
-        } else {
-            "AMP: STANDARD (0-100)"
-        };
-        self.draw_text(428, 290, amp_lbl, 1, muted);
-        ui.frame_count = ui.frame_count.wrapping_add(1);
-        let frame_lbl = format!("SHM SEQ:{}  FRAME:#{}", snap.seq, ui.frame_count);
-        self.draw_text(428, 320, &frame_lbl, 1, muted);
+    let amp_lbl = if snap.has_flag(MzdFlags::BOSE_AMP) {
+        "AMP: BOSE (0-63)"
+    } else {
+        "AMP: STD (0-100)"
+    };
+    draw_text_clipped(pixels, 426, 264, 764, amp_lbl, 3, muted);
+    ui.frame_count = ui.frame_count.wrapping_add(1);
+    let frame_lbl = format!("SEQ:{} FRM:#{}", snap.seq, ui.frame_count);
+    draw_text_clipped(pixels, 426, 314, 764, &frame_lbl, 3, muted);
 
-        // Bottom Input Status Banner
-        self.fill_rect(24, 384, 752, 72, card);
-        self.draw_rect(24, 384, 752, 72, border);
-        self.draw_text(42, 398, "LAST INPUT:", 1, muted);
-        self.draw_text(42, 420, &ui.last_input, 2, fg);
+    // Bottom Input Status Banner (x = 20..780, y = 394..464, 24 px label)
+    fill_rect(pixels, 20, 394, 760, 70, card);
+    draw_rect(pixels, 20, 394, 760, 70, border);
+    draw_text_clipped(pixels, 36, 417, 108, "IN:", 3, muted);
+    draw_text_clipped(pixels, 108, 417, 764, &ui.last_input, 3, fg);
 
-        if let Some((tx, ty)) = ui.last_touch {
-            let cx = tx.clamp(8, (W - 9) as i16) as usize;
-            let cy = ty.clamp(8, (H - 9) as i16) as usize;
-            self.fill_rect(cx - 8, cy - 1, 17, 3, 0x5CC8FF);
-            self.fill_rect(cx - 1, cy - 8, 3, 17, 0x5CC8FF);
-        }
-
-        let _ = self.guest.present_xrgb8888(&self.pixels);
+    if let Some((tx, ty)) = ui.last_touch {
+        let cx = tx.clamp(8, (W - 9) as i16) as usize;
+        let cy = ty.clamp(8, (H - 9) as i16) as usize;
+        fill_rect(pixels, cx - 8, cy - 1, 17, 3, 0x7DD3FC);
+        fill_rect(pixels, cx - 1, cy - 8, 3, 17, 0x7DD3FC);
     }
 }
 
-fn glyph_5x7(ch: u8) -> [u8; 7] {
+fn glyph_5x8(ch: u8) -> [u8; GLYPH_H] {
     match ch {
-        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        b'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        b'2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        b'3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
-        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
-        b'/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        b'%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
-        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        b'#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
-        b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-        b'>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
-        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-        _ => [0x00; 7],
+        b'A' => [0x0E, 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10, 0x1F],
+        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10, 0x10],
+        b'G' => [0x0E, 0x11, 0x10, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11, 0x11],
+        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11, 0x11],
+        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11, 0x11],
+        b'N' => [0x11, 0x19, 0x19, 0x15, 0x15, 0x13, 0x13, 0x11],
+        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'P' => [0x1E, 0x11, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11, 0x11],
+        b'S' => [0x0E, 0x11, 0x10, 0x0E, 0x01, 0x01, 0x11, 0x0E],
+        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'V' => [0x11, 0x11, 0x11, 0x11, 0x0A, 0x0A, 0x04, 0x04],
+        b'W' => [0x11, 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x0A, 0x11, 0x11],
+        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x04, 0x08, 0x10, 0x1F],
+        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x15, 0x19, 0x11, 0x0E],
+        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        b'3' => [0x0E, 0x11, 0x01, 0x0E, 0x01, 0x01, 0x11, 0x0E],
+        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02, 0x02],
+        b'5' => [0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x04, 0x08, 0x08, 0x08],
+        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x02, 0x0C],
+        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        b',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x00],
+        b'/' => [0x01, 0x01, 0x02, 0x04, 0x04, 0x08, 0x10, 0x10],
+        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x00],
+        b'+' => [0x00, 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        b'%' => [0x19, 0x19, 0x02, 0x04, 0x04, 0x08, 0x13, 0x13],
+        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x02],
+        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x02, 0x04, 0x08],
+        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04, 0x04],
+        b'#' => [0x00, 0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        b'<' => [0x00, 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        b'>' => [0x00, 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x00, 0x1F, 0x00, 0x00],
+        _ => [0x00; GLYPH_H],
     }
 }
 
@@ -918,13 +986,62 @@ mod tests {
         );
         for ch in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,:/-+%()!#<>=" {
             assert_ne!(
-                glyph_5x7(*ch),
-                [0u8; 7],
-                "missing Rust hello-cmu 5x7 glyph for '{}'",
+                glyph_5x8(*ch),
+                [0u8; GLYPH_H],
+                "missing Rust hello-cmu 5x8 glyph for '{}'",
                 *ch as char
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ux_invariants_iso15008_floor_and_muted_quiescent_slate() {
+        // Even if called with scale=1, draw_text_clipped must clamp to >= 22 px height.
+        let mut probe = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+        draw_text_clipped(&mut probe, 10, 10, 200, "H", 1, 0xFFFFFF);
+        let w = DISPLAY_SHM_WIDTH as usize;
+        let h = DISPLAY_SHM_HEIGHT as usize;
+        let mut min_y = h;
+        let mut max_y = 0usize;
+        for y in 0..h {
+            if probe[y * w..(y + 1) * w].contains(&0xFFFFFF) {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        let rendered_h = max_y.saturating_sub(min_y) + 1;
+        assert!(
+            rendered_h >= ISO15008_MIN_TEXT_PX,
+            "rendered glyph height {rendered_h} px < ISO 15008 floor {ISO15008_MIN_TEXT_PX} px"
+        );
+
+        // Muted volume bar MUST use Quiescent Neutral Slate (0x94A3B8), never red (0x9C3636).
+        for night_flag in [0u32, MzdFlags::NIGHT_MODE] {
+            let snap = MzdStateShm {
+                flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::MUTED | night_flag,
+                volume: 32,
+                max_volume: 63,
+                backlight_pct: 70,
+                battery_mv: 12_800,
+                ..MzdStateShm::default()
+            };
+
+            let mut ui = DashboardState::default();
+            let mut fb = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+            render_dashboard_pixels(&mut fb, &snap, &mut ui);
+
+            // Sample inside the muted volume bar fill (x = 426..590, y = 128..156).
+            let bar_px = fb[140 * w + 450];
+            assert_eq!(
+                bar_px, MUTED_SLATE_XRGB,
+                "muted volume bar must render Quiescent Neutral Slate (0x94A3B8), got 0x{bar_px:06X}"
+            );
+            assert!(
+                !fb.contains(&0x9C3636),
+                "legacy red muted color 0x9C3636 must never appear"
+            );
+        }
     }
 
     #[test]
@@ -958,18 +1075,24 @@ mod tests {
             String::from_utf8_lossy(&compile.stderr)
         );
 
+        use mzd_protocol::{DisplayShmHost, DISPLAY_SHM_FILE};
         let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
         let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
         let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
+        let disp_path = endpoint_path(&dir, DISPLAY_SHM_FILE);
 
         let initial = StateSnapshot {
-            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::REVERSE_ACTIVE,
+            flags: MzdFlags::ACC_ON
+                | MzdFlags::HAL_READY
+                | MzdFlags::REVERSE_ACTIVE
+                | MzdFlags::MUTED,
             backlight_pct: 70,
             volume: 22,
             max_volume: 63,
             ..StateSnapshot::default()
         };
         let _shm_writer = StateShmWriter::create(&shm_path, &initial).unwrap();
+        let disp_host = DisplayShmHost::create(&disp_path).unwrap();
         let mut inp_srv = InputServer::bind(&inp_path).unwrap();
         let hal_srv = HalServer::bind(&hal_path).unwrap();
 
@@ -1040,6 +1163,7 @@ mod tests {
 
         let run = Command::new(&bin_path)
             .env("MZD_RUN_DIR", &dir)
+            .env(mzd_protocol::ENV_SIM_DISPLAY_SHM, &disp_path)
             .output()
             .expect("failed to execute compiled hello_cmu_c binary");
         let cmds = srv_handle.join().unwrap();
@@ -1064,6 +1188,22 @@ mod tests {
         assert_eq!(cmds[2], HalCommand::GuestReady { caps: 0 });
         assert_eq!(cmds[3], HalCommand::AdjustVolume { delta: -1 });
         assert_eq!(cmds[4], HalCommand::PowerdownReady);
+
+        // Verify C11 muted volume bar uses Quiescent Neutral Slate (0x94A3B8), never red.
+        let mut c_frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+        let c_seq = disp_host
+            .read_latest_xrgb(&mut c_frame)
+            .expect("hello_cmu_c must present at least one frame to $MZD_SIM_DISPLAY_SHM");
+        assert!(c_seq >= 1);
+        let c_bar_px = c_frame[140 * DISPLAY_SHM_WIDTH as usize + 450];
+        assert_eq!(
+            c_bar_px, MUTED_SLATE_XRGB,
+            "C11 muted volume bar must render Quiescent Neutral Slate (0x94A3B8), got 0x{c_bar_px:06X}"
+        );
+        assert!(
+            !c_frame.contains(&0x9C3636),
+            "C11 template must never render legacy red muted color 0x9C3636"
+        );
 
         // Regression [P1-1]: 0-byte state.shm and symlink state.shm must exit cleanly (code 1), never SIGBUS.
         let bad_dir = temp_dir("c11-bad-shm");

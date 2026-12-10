@@ -1,11 +1,11 @@
 # `hello-cmu` — Minimal `mzd-kit` Guest Starter (Rust & C11)
 
-Copy-pasteable starter showing all four core Layer-2 `/run/mzd/*` binary contracts with **zero JSON** and **zero external crates beyond `libc`**:
+Copy-pasteable starter showing the core Layer-2 `/run/mzd/*` binary contracts with **zero JSON** and **zero external crates beyond `libc`**:
 
 1. **`state.shm`** (`< 50 ns`) — lock-free 64-byte `MZDS` seqlock polling for FMVSS 111 Reverse & telemetry.
 2. **`input.sock`** (`< 5 µs`) — 16-byte binary Commander/Volume rotary, steering/console buttons, and LVDS touch.
 3. **`hal.sock`** — 16-byte binary C-ABI + TLV commands (`SetBrightness`, `SetVolume`, `GuestReady`, `PowerdownReady`) with ACK verification.
-4. **`healthy`** — touches `$MZD_RUN_DIR/healthy` so Layer 1 settles the A/B boot slot and hands off early `DO_WDI`.
+4. **Readiness & quiesce handoff** — sends `CmdGuestReady` (`caps = 0`, fail-safe Reverse failover) over `hal.sock` so Layer 1 `mzdd` atomically writes `$MZD_RUN_DIR/healthy` (settling the A/B boot slot and stopping the early `DO_WDI` kicker while keeping `/run/mzd` read-only to Guests), and replies `CmdPowerdownReady` on `EvtShutdownRequested`.
 
 ## Build & Run (Rust)
 
