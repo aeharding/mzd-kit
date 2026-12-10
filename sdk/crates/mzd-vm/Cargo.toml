@@ -17,14 +17,14 @@ path = "src/main.rs"
 
 [features]
 default = ["gui"]
-gui = ["dep:winit", "dep:softbuffer"]
+gui = ["dep:iced"]
 
 [dependencies]
 libc.workspace = true
 mzd-protocol = { path = "../mzd-protocol" }
-# Strictly greenfield zero-X11 native windowing: Cocoa (macOS), Wayland-only (Linux), Win32 (Windows).
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"], optional = true }
-softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen"], optional = true }
+# Strictly greenfield zero-X11, zero-wgpu HiDPI native desktop UI:
+# Cocoa (macOS), Wayland-only (Linux / COSMIC / WSLg).
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "wayland", "canvas", "image-without-codecs", "crisp", "linux-theme-detection", "thread-pool"], optional = true }
 
 [dev-dependencies]
 mzd-check = { path = "../mzd-check" }
