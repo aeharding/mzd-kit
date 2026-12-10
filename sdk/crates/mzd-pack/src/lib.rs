@@ -14,9 +14,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod compat;
 pub mod manifest;
 pub mod tar;
 
+use crate::compat::{
+    BaseManifestMeta, CompatCheckInput, CompatWarning, check_compatibility,
+    discover_cargo_sdk_deps, infer_kit_version_from_prefix, parse_base_manifest_json, tool_semver,
+};
 use crate::manifest::{
     GuestManifest, KitLock, LockedLayer, PackManifestError, format_kit_lock,
     parse_guest_manifest_with_options, parse_kit_lock, validate_guest_id,
@@ -58,6 +63,7 @@ pub struct PackOptions {
     pub guest_dir: PathBuf,
     pub guest_manifest_path: PathBuf,
     pub lock_path: PathBuf,
+    pub binary_override: Option<PathBuf>,
     pub base_bundle_override: Option<PathBuf>,
     pub layer_overrides: BTreeMap<String, PathBuf>,
     pub out_dir: PathBuf,
@@ -83,6 +89,7 @@ pub struct PackReport {
     pub live_usb_dir: Option<PathBuf>,
     pub split_toob_dir: Option<PathBuf>,
     pub verified_manifest: Option<LiveUsbManifest>,
+    pub compat_warnings: Vec<CompatWarning>,
 }
 
 /// Unified fail-closed error type for `mzd-pack`.
@@ -163,6 +170,34 @@ struct ExtractedBase {
     dtb: Vec<u8>,
     initramfs_name: String,
     initramfs: Vec<u8>,
+    base_meta: BaseManifestMeta,
+}
+
+fn extract_base_meta_from_raw_entries(entries: &BTreeMap<String, Vec<u8>>) -> BaseManifestMeta {
+    let mut meta = BaseManifestMeta::default();
+    let mut inferred_prefix_ver: Option<String> = None;
+
+    for (raw_key, payload) in entries {
+        let stripped = match raw_key.split_once('/') {
+            Some((root, rest)) if !rest.is_empty() => {
+                if inferred_prefix_ver.is_none() {
+                    inferred_prefix_ver = infer_kit_version_from_prefix(root);
+                }
+                rest
+            }
+            _ => raw_key.as_str(),
+        };
+        if stripped == "manifest.json"
+            && let Ok(text) = std::str::from_utf8(payload)
+        {
+            meta = parse_base_manifest_json(text);
+        }
+    }
+
+    if meta.kit_version.is_none() {
+        meta.kit_version = inferred_prefix_ver;
+    }
+    meta
 }
 
 fn extract_and_verify_base(bundle_path: &Path, lock: &KitLock) -> Result<ExtractedBase, PackError> {
@@ -181,9 +216,15 @@ fn extract_and_verify_base(bundle_path: &Path, lock: &KitLock) -> Result<Extract
 
     // Strip leading single root folder `mzd-kit-base-<ver>/` consistently.
     let mut normalized: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut inferred_prefix_ver: Option<String> = None;
     for (k, v) in entries {
         let stripped = match k.split_once('/') {
-            Some((_root, rest)) if !rest.is_empty() => rest.to_string(),
+            Some((root, rest)) if !rest.is_empty() => {
+                if inferred_prefix_ver.is_none() {
+                    inferred_prefix_ver = infer_kit_version_from_prefix(root);
+                }
+                rest.to_string()
+            }
             _ => k,
         };
         if normalized.insert(stripped.clone(), v).is_some() {
@@ -191,6 +232,15 @@ fn extract_and_verify_base(bundle_path: &Path, lock: &KitLock) -> Result<Extract
                 "duplicate normalized base entry `{stripped}`"
             )));
         }
+    }
+
+    let mut base_meta = normalized
+        .get("manifest.json")
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(parse_base_manifest_json)
+        .unwrap_or_default();
+    if base_meta.kit_version.is_none() {
+        base_meta.kit_version = inferred_prefix_ver;
     }
 
     // Fail-closed verification of SHA256SUMS inside the base bundle.
@@ -266,6 +316,7 @@ fn extract_and_verify_base(bundle_path: &Path, lock: &KitLock) -> Result<Extract
         dtb,
         initramfs_name,
         initramfs,
+        base_meta,
     })
 }
 
@@ -642,7 +693,28 @@ pub fn build_guest_overlay_cpio(
     guest_toml_raw: &[u8],
     allow_host_binary: bool,
 ) -> Result<Vec<u8>, PackError> {
-    let (entry_path, rootfs_exec_target) = guest.resolve_entrypoint_source(guest_root);
+    build_guest_overlay_cpio_with_binary(guest_root, guest, guest_toml_raw, None, allow_host_binary)
+}
+
+/// Build the deterministic SVR4 `newc` CPIO overlay with an optional explicit `--binary <PATH>`
+/// override taking precedence over `[guest] binary`, `[guest] rootfs`, and default staging.
+pub fn build_guest_overlay_cpio_with_binary(
+    guest_root: &Path,
+    guest: &GuestManifest,
+    guest_toml_raw: &[u8],
+    binary_override: Option<&Path>,
+    allow_host_binary: bool,
+) -> Result<Vec<u8>, PackError> {
+    let guest_root = if guest_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        guest_root
+    };
+    let resolved = guest
+        .resolve_binary(guest_root, binary_override)
+        .map_err(|e| PackError::Io(e.to_string()))?;
+    let entry_path = resolved.host_path;
+    let rootfs_exec_target = resolved.rootfs_exec_target;
     let bin_bytes = read_regular_no_symlink(&entry_path, MAX_GUEST_OVERLAY_BYTES)?;
     if bin_bytes.is_empty() {
         return Err(PackError::Safety(format!(
@@ -674,6 +746,19 @@ pub fn build_guest_overlay_cpio(
             )));
         }
         collect_rootfs_files(&rf_dir, Path::new(""), &mut rootfs_files, &mut total_bytes)?;
+        if rootfs_exec_target.is_none() {
+            let ep_rel = guest
+                .entrypoint
+                .strip_prefix("/")
+                .unwrap_or(&guest.entrypoint)
+                .to_string_lossy();
+            if rootfs_files.contains_key(ep_rel.as_ref()) {
+                return Err(PackError::Safety(format!(
+                    "guest rootfs already provides `{ep_rel}` which conflicts with explicit binary `{}`; remove the duplicate binary from `[guest] rootfs` or omit `[guest] binary` / `--binary`",
+                    entry_path.display()
+                )));
+            }
+        }
         if !allow_host_binary {
             for (target, (_, data)) in &rootfs_files {
                 if data.starts_with(b"\x7fELF") && !is_valid_arm32_elf(data) {
@@ -797,9 +882,26 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
             .join(&lock.base_bundle),
     };
     let base = extract_and_verify_base(&bundle_path, &lock)?;
+    let cargo_deps = discover_cargo_sdk_deps(&opts.guest_dir);
+    let compat_warnings = check_compatibility(&CompatCheckInput {
+        tool_version: tool_semver(),
+        guest: Some(&guest),
+        lock: Some(&lock),
+        base_meta: Some(&base.base_meta),
+        cargo_deps: if cargo_deps.is_empty() {
+            None
+        } else {
+            Some(&cargo_deps)
+        },
+    });
     let (layers_applied, layers_cpio) = build_layers_overlay_cpio(opts, &guest, &lock)?;
-    let overlay_cpio =
-        build_guest_overlay_cpio(&opts.guest_dir, &guest, &guest_raw, opts.allow_host_binary)?;
+    let overlay_cpio = build_guest_overlay_cpio_with_binary(
+        &opts.guest_dir,
+        &guest,
+        &guest_raw,
+        opts.binary_override.as_deref(),
+        opts.allow_host_binary,
+    )?;
     let with_layers = if layers_cpio.is_empty() {
         base.initramfs
     } else {
@@ -938,6 +1040,37 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         live_usb_dir,
         split_toob_dir,
         verified_manifest,
+        compat_warnings,
+    })
+}
+
+/// Best-effort compatibility inspection for `mzd-pack lock`: compares the written lockfile's
+/// `kit_version` and `profile` against `manifest.json` inside `bundle_path` (when readable) and
+/// the `PROTOCOL_V1` compatibility policy. Never fails locking if decompression tools are absent.
+pub fn check_lock_bundle_compatibility(bundle_path: &Path, lock: &KitLock) -> Vec<CompatWarning> {
+    let base_meta = read_regular_no_symlink(bundle_path, tar::MAX_BASE_TAR_BYTES)
+        .ok()
+        .and_then(|raw| parse_base_tarball_bytes(&raw).ok())
+        .map(|entries| extract_base_meta_from_raw_entries(&entries))
+        .or_else(|| {
+            let fname = bundle_path.file_name()?.to_str()?;
+            let stem = fname
+                .strip_suffix(".tar.zst")
+                .or_else(|| fname.strip_suffix(".tar.gz"))
+                .or_else(|| fname.strip_suffix(".tar"))?;
+            let ver = infer_kit_version_from_prefix(stem)?;
+            Some(BaseManifestMeta {
+                kit_version: Some(ver),
+                ..BaseManifestMeta::default()
+            })
+        });
+
+    check_compatibility(&CompatCheckInput {
+        tool_version: tool_semver(),
+        guest: None,
+        lock: Some(lock),
+        base_meta: base_meta.as_ref(),
+        cargo_deps: None,
     })
 }
 

@@ -324,3 +324,141 @@ fn state_shm_seqlock_roundtrip_is_consistent_and_fast() {
 
     let _ = fs::remove_file(&p);
 }
+
+#[test]
+fn cli_package_binary_resolution_and_compat_warnings() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_mzd-check");
+    let dir = temp_path("pkg-cli");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let clean_elf = build_synthetic_arm_elf(
+        0x0500_0400,
+        "7-A",
+        4,
+        1,
+        &["libc.so.6"],
+        &["GLIBC_2.4", "GLIBC_2.31"],
+        &["printf"],
+        b"clean-guest\0",
+    );
+
+    // 1. Missing binary without [guest] binary or --binary -> actionable error with Tried + fix hints
+    let bare_manifest = dir.join("mzd-guest.toml");
+    fs::write(
+        &bare_manifest,
+        "[guest]\nid = \"amber-os\"\nname = \"Amber OS\"\nentrypoint = \"/usr/bin/amber-os\"\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let out_missing = Command::new(bin)
+        .args(["package", bare_manifest.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out_missing.status.success());
+    let stderr_missing = String::from_utf8_lossy(&out_missing.stderr);
+    assert!(
+        stderr_missing.contains("MZD_CHECK_PKG_FAIL:"),
+        "got: {stderr_missing}"
+    );
+    assert!(stderr_missing.contains("Tried:"), "got: {stderr_missing}");
+    assert!(
+        stderr_missing.contains(&dir.join("amber-os").display().to_string()),
+        "got: {stderr_missing}"
+    );
+    assert!(
+        stderr_missing.contains("--binary "),
+        "got: {stderr_missing}"
+    );
+    assert!(
+        stderr_missing.contains("binary = \""),
+        "got: {stderr_missing}"
+    );
+
+    // 2. [guest] binary = "target/armv7-unknown-linux-gnueabihf/release/amber-os" + compatible 0.2.0 base & 0.3.0 crate -> PASS, 0 warnings!
+    let rel_bin = "target/armv7-unknown-linux-gnueabihf/release/amber-os";
+    fs::create_dir_all(dir.join("target/armv7-unknown-linux-gnueabihf/release")).unwrap();
+    fs::write(dir.join(rel_bin), &clean_elf).unwrap();
+    fs::write(
+        &bare_manifest,
+        format!(
+            "[guest]\nid = \"amber-os\"\nname = \"Amber OS\"\nentrypoint = \"/usr/bin/amber-os\"\nbinary = \"{rel_bin}\"\n\n[runtime]\nprotocol_version = 1\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"amber-os\"\nversion = \"0.1.0\"\n[dependencies]\nmzd-protocol = \"0.3\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"mzd-protocol\"\nversion = \"0.3.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("mzd-kit.lock"),
+        "schema = 1\nkit_version = \"0.2.0\"\nprofile = \"fastboot-emmc-boot1\"\nbase_bundle = \"mzd-kit-base-0.2.0.tar.zst\"\nbase_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
+    )
+    .unwrap();
+
+    let out_manifest = Command::new(bin)
+        .args(["manifest", bare_manifest.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out_manifest.status.success());
+    let stdout_manifest = String::from_utf8_lossy(&out_manifest.stdout);
+    assert!(
+        stdout_manifest.contains(&format!("binary={rel_bin}")),
+        "got: {stdout_manifest}"
+    );
+
+    let out_ok = Command::new(bin)
+        .args(["package", bare_manifest.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let stdout_ok = String::from_utf8_lossy(&out_ok.stdout);
+    let stderr_ok = String::from_utf8_lossy(&out_ok.stderr);
+    assert!(stdout_ok.contains("MZD_CHECK_PKG_OK:"), "got: {stdout_ok}");
+    assert!(
+        !stderr_ok.contains("MZD_COMPAT_WARN"),
+        "unexpected warning: {stderr_ok}"
+    );
+
+    // 3. CLI --binary override works even to an external path + --lock with pre-v1 kit_version warns
+    let alt_bin = dir.join("alt-amber-os");
+    fs::write(&alt_bin, &clean_elf).unwrap();
+    let old_lock = dir.join("old.lock");
+    fs::write(
+        &old_lock,
+        "schema = 1\nkit_version = \"0.1.0\"\nprofile = \"sd-only\"\nbase_bundle = \"mzd-kit-base-0.1.0.tar.zst\"\nbase_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
+    )
+    .unwrap();
+    let out_override = Command::new(bin)
+        .args([
+            "package",
+            bare_manifest.to_str().unwrap(),
+            "--binary",
+            alt_bin.to_str().unwrap(),
+            "--lock",
+            old_lock.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_override.status.success());
+    let stdout_ov = String::from_utf8_lossy(&out_override.stdout);
+    let stderr_ov = String::from_utf8_lossy(&out_override.stderr);
+    assert!(stdout_ov.contains("alt-amber-os"), "got: {stdout_ov}");
+    assert!(
+        stderr_ov.contains("MZD_COMPAT_WARN: [BASE_PRE_PROTOCOL_V1]"),
+        "expected BASE_PRE_PROTOCOL_V1 warning, got: {stderr_ov}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

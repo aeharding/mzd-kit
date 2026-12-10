@@ -28,16 +28,32 @@ Single entry point for humans and AI coding agents building a personalized, grou
 
 ## 3. Cross-Compiling for ARMv7 & Running Locally in `mzd-vm`
 
-Target hardware is **32-bit ARMv7-A hard-float** (`i.MX6Q` Cortex-A9 / VFPv3-D16 / NEON) running glibc `<= 2.34`:
+Target hardware is **32-bit ARMv7-A hard-float** (`i.MX6Q` Cortex-A9 / VFPv3-D16 / NEON) running **glibc `<= 2.34`**.
+
+- **Why `rust:1-bullseye`?** macOS has no native `arm-linux-gnueabihf-gcc`, and Ubuntu 22.04+ / Debian 12+ ship glibc `2.35+` (which fails `mzd-check elf --max-glibc 2.34`). The official `rust:1-bullseye` image ships **Debian 11 (glibc 2.31)** and runs natively on both Apple Silicon (`aarch64`) and Linux (`x86_64`) with zero QEMU emulation.
+- **Standalone Guest repos:** If you are building outside this repo, install the three host tools onto your `PATH` once from a `mzd-kit` checkout:
+  ```bash
+  for tool in mzd-vm mzd-check mzd-pack; do cargo install --path "sdk/crates/$tool"; done
+  ```
 
 ```bash
-# 1. Cross-compile your Guest for ARMv7 hard-float (Linux cross-toolchain or Docker armhf image)
-cargo build --release --target armv7-unknown-linux-gnueabihf
+# 1. Cross-compile your Guest for ARMv7 hard-float (glibc 2.31 <= 2.34 — copy-pasteable on macOS & modern Linux)
+docker run --rm -v "$PWD:/work" -w /work \
+  -e DEBIAN_FRONTEND=noninteractive \
+  -e CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
+  rust:1-bullseye sh -ec '
+    apt-get update -qq &&
+    apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross >/dev/null &&
+    rustup target add armv7-unknown-linux-gnueabihf &&
+    cargo build --release --target armv7-unknown-linux-gnueabihf
+  '
 
 # 2. Enforce dynamic ELF ABI (ARMv7-A hard-float, max GLIBC <= 2.34, zero libatomic, zero banned paths)
+#    Pass --binary <PATH> OR set `[guest] binary = "target/armv7-unknown-linux-gnueabihf/release/<your-guest>"` in mzd-guest.toml
 cargo run --release --bin mzd-check -- elf \
   target/armv7-unknown-linux-gnueabihf/release/<your-guest> --max-glibc 2.34
-cargo run --release --bin mzd-check -- package mzd-guest.toml --max-glibc 2.34
+cargo run --release --bin mzd-check -- package mzd-guest.toml \
+  --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> --max-glibc 2.34
 
 # 3. Run & test locally on macOS or Linux inside mzd-vm (boots built-in PROTOCOL_V1 sim + sets $MZD_RUN_DIR & $MZD_SIM_DISPLAY_SHM)
 cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
@@ -54,6 +70,16 @@ cargo run --release --bin mzd-vm -- run \
 cargo run --release --bin mzd-vm -- screenshot --run-dir "$MZD_RUN_DIR" --out frame.png
 ```
 
+> **Tip (faster repeat Docker builds):** Add `-v mzd-cargo-reg:/usr/local/cargo/registry -v mzd-cargo-git:/usr/local/cargo/git` to the `docker run` command above to cache downloaded crates across builds. On a Linux host that already has a glibc `<= 2.34` `arm-linux-gnueabihf-gcc`, you can run `CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc cargo build --release --target armv7-unknown-linux-gnueabihf` natively.
+
+**How `mzd-check package` and `mzd-pack pack` locate your compiled Guest binary (explicit precedence):**
+1. CLI `--binary <PATH>` (highest precedence; accepts any relative or out-of-tree path).
+2. `[guest] binary = "target/armv7-unknown-linux-gnueabihf/release/<your-guest>"` in `mzd-guest.toml` (recommended for Cargo projects — zero manual copy/staging needed).
+3. `<dir of mzd-guest.toml>/<rootfs>/<entrypoint>` when `[guest] rootfs` is set.
+4. `<dir of mzd-guest.toml>/<entrypoint basename>` (flat pre-staged fallback).
+
+If the binary is missing, both tools fail closed, list every exact path tried, and print the fix options.
+
 **Zero-opinion unified display surface (`mzd-display`):** For Rust Guests, prefer [`mzd-display`](../sdk/crates/mzd-display/README.md) so you write **one** renderer that runs identically on both your laptop (`mzd-vm`) and physical Mazda3 7″ LVDS glass (`$MZD_DRM_DEVICE`) with zero X11 and zero build-time Mesa links:
 - **`Display::open()`** (pure 2D CPU framebuffer, zero EGL/Mesa deps — disable the `gl` feature with `default-features = false`): `present_xrgb8888` / `present_rgba8888` plus `drop_master()` / `reclaim_master()` for `EvtYieldDrmMaster`.
 - **`GlDisplay::open()`** (direct 60 fps OpenGL ES 2.0 / offscreen CGL & Linux surfaceless EGL): exposes `width()` / `height()`, configurable `GlConfig { depth_bits, stencil_bits }`, raw escape hatches (`drm_fd()`, `egl_display()`, `gbm_device()`, `get_proc_address()` for zero-copy `mzd-dmabuf-egl`), non-blocking VSync page-flip primitives (`begin_flip()` / `poll_flip()`), `swap_buffers()`, and `drop_master()` / `reclaim_master()`.
@@ -64,16 +90,22 @@ cargo run --release --bin mzd-vm -- screenshot --run-dir "$MZD_RUN_DIR" --out fr
 
 ## 4. Packaging Loop (Live-USB & Dual-Boot)
 
-Zero Linux kernel compiles required — download the latest prebuilt `mzd-kit-base-*.tar.zst` from [GitHub Releases](https://github.com/aeharding/mzd-kit/releases/latest) (and optional `cprxd-layer-*.tar.zst` from [`aeharding/cprxd` Releases](https://github.com/aeharding/cprxd/releases/latest)) and pack in under a second:
+Zero Linux kernel compiles required — download the latest prebuilt `mzd-kit-base-*.tar.zst` from [GitHub Releases](https://github.com/aeharding/mzd-kit/releases/latest) (and optional `cprxd-layer-*.tar.zst` from [`aeharding/cprxd` Releases](https://github.com/aeharding/cprxd/releases/latest)) and pack in under a second.
+
+> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` tracks the **`mzd-kit-base` GitHub Release** (currently `0.2.0`), **not** the crates.io `mzd-protocol` crate version (`0.3.x`). Both `mzd-protocol 0.2.x` and `0.3.x` speak `PROTOCOL_V1` and are 100% wire-compatible with `mzd-kit-base v0.2.0` (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted combinations).
 
 ```bash
 # 1. (First time or when updating base/sidecars) Pin mzd-kit-base & optional layers in mzd-kit.lock
+#    Use --profile fastboot-emmc-boot1 (default, matches GitHub Release tarballs for both Live-USB & Split-TOOB)
+#    or --profile sd-only (for custom SD-only base builds).
 cargo run --release --bin mzd-pack -- lock \
-  --base mzd-kit-base.tar.zst --kit-version 0.2.0 --out mzd-kit.lock
+  --base mzd-kit-base-0.2.0.tar.zst --kit-version 0.2.0 --profile fastboot-emmc-boot1 --out mzd-kit.lock
 
 # 2. Pack your ARMv7 Guest binary onto a FAT32 Live-USB folder (< 1 s) — or --format split-toob|both for mzd-boot
+#    Omit --binary if `[guest] binary = "..."` is already set in mzd-guest.toml.
 cargo run --release --bin mzd-pack -- pack \
-  --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst \
+  --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.2.0.tar.zst \
+  --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
   --format live-usb --out dist/live-usb
 
 # 3. Verify the packed output before copying to your FAT32 thumb drive

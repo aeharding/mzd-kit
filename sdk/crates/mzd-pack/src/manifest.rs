@@ -6,6 +6,8 @@
 use mzd_boot_kexec::sha256::Digest;
 use std::collections::HashSet;
 use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 /// Supported schema version for `mzd-guest.toml` and `mzd-kit.lock`.
@@ -57,6 +59,7 @@ pub struct GuestManifest {
     pub license: Option<String>,
     pub board: String,
     pub entrypoint: PathBuf,
+    pub binary: Option<PathBuf>,
     pub rootfs: Option<PathBuf>,
     pub args: Vec<String>,
     pub assets: Vec<PathBuf>,
@@ -72,37 +75,257 @@ pub struct GuestManifest {
     pub permissions: GuestPermissions,
 }
 
+/// Which configuration source selected the resolved Guest host binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryResolutionSource {
+    /// Explicit CLI `--binary <PATH>` override.
+    CliOverride,
+    /// Explicit `[guest] binary = "..."` path in `mzd-guest.toml`.
+    ManifestBinary,
+    /// Entrypoint found inside `[guest] rootfs`.
+    GuestRootfs,
+    /// Flat binary staged next to `mzd-guest.toml` (derived from `[guest] entrypoint`).
+    ManifestDirStaged,
+}
+
+/// Resolved host binary path plus target execution context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGuestBinary {
+    pub host_path: PathBuf,
+    pub rootfs_exec_target: Option<String>,
+    pub source: BinaryResolutionSource,
+    pub tried_paths: Vec<PathBuf>,
+}
+
+/// Actionable error returned when the compiled Guest binary cannot be located.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryResolutionError(Box<BinaryResolutionDetail>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinaryResolutionDetail {
+    guest_id: String,
+    entrypoint: PathBuf,
+    source_label: &'static str,
+    tried_paths: Vec<PathBuf>,
+    suggested_bin_name: String,
+    expected_staged_path: PathBuf,
+    cli_override_used: bool,
+    manifest_binary_used: bool,
+}
+
+impl BinaryResolutionError {
+    /// Exact candidate paths attempted during binary resolution.
+    pub fn tried_paths(&self) -> &[PathBuf] {
+        &self.0.tried_paths
+    }
+}
+
+impl fmt::Display for BinaryResolutionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let d = &self.0;
+        writeln!(
+            f,
+            "guest binary for `{}` (entrypoint `{}`) not found via {}.",
+            d.guest_id,
+            d.entrypoint.display(),
+            d.source_label
+        )?;
+        writeln!(f, "  Tried:")?;
+        for p in &d.tried_paths {
+            writeln!(f, "    - {}", p.display())?;
+        }
+        let target_example = format!(
+            "target/armv7-unknown-linux-gnueabihf/release/{}",
+            d.suggested_bin_name
+        );
+        if d.cli_override_used {
+            write!(
+                f,
+                "  How to fix:\n    1. Build the ARMv7 binary first (see `docs/BUILD_AN_OS.md` §3 for the `rust:1-bullseye` Docker one-liner)\n    2. Verify the path passed to `--binary <PATH>`"
+            )
+        } else if d.manifest_binary_used {
+            write!(
+                f,
+                "  How to fix:\n    1. Build the ARMv7 binary first (see `docs/BUILD_AN_OS.md` §3 for the `rust:1-bullseye` Docker one-liner)\n    2. Update `[guest] binary` in `mzd-guest.toml`, or override with `--binary <PATH>`"
+            )
+        } else {
+            write!(
+                f,
+                "  How to fix (pick one):\n    1. Pass `--binary {target_example}` to `mzd-check package` / `mzd-pack pack`\n    2. Add `binary = \"{target_example}\"` under `[guest]` in `mzd-guest.toml`\n    3. Stage the compiled ARMv7 binary at `{}`",
+                d.expected_staged_path.display()
+            )
+        }
+    }
+}
+
+impl std::error::Error for BinaryResolutionError {}
+
+fn normalize_guest_root(guest_root: &Path) -> &Path {
+    if guest_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        guest_root
+    }
+}
+
 impl GuestManifest {
     /// Resolve `entrypoint` strictly inside `guest_root` (stripping target `/usr/bin/` or `/bin/`
     /// install prefix so host paths never escape `guest_root`).
     pub fn host_entrypoint_path(&self, guest_root: &Path) -> PathBuf {
+        let root = normalize_guest_root(guest_root);
         let rel = self
             .entrypoint
             .strip_prefix("/usr/bin")
             .or_else(|_| self.entrypoint.strip_prefix("/bin"))
             .unwrap_or(&self.entrypoint);
-        guest_root.join(rel)
+        root.join(rel)
     }
 
-    /// Resolve the host binary path and optional target rootfs path when `[guest] rootfs` is set.
+    fn suggested_bin_name(&self) -> String {
+        self.entrypoint
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.id)
+            .to_string()
+    }
+
+    /// Resolve the host binary path with explicit precedence and actionable diagnostics:
     ///
-    /// If `rootfs` is declared and `<guest_root>/<rootfs>/<target_rel>` exists, returns
-    /// `(host_rootfs_binary, Some(target_abs_path))` so `guest-start.sh` executes the entrypoint
-    /// directly in-place; otherwise falls back to `(host_entrypoint_path(guest_root), None)` for
-    /// flat single-binary guests staged to `/bin/mzd-guest`.
-    pub fn resolve_entrypoint_source(&self, guest_root: &Path) -> (PathBuf, Option<String>) {
+    /// 1. CLI `--binary <PATH>` (`binary_override`)
+    /// 2. `[guest] binary = "<rel>"` in `mzd-guest.toml` (resolved relative to `guest_root`)
+    /// 3. `<guest_root>/<rootfs>/<entrypoint>` (when `[guest] rootfs` is set)
+    /// 4. `<guest_root>/<entrypoint basename>` (`host_entrypoint_path`)
+    ///
+    /// Fails closed when an explicit `--binary` or `[guest] binary` does not exist (never silently
+    /// falls back to a stale staged file), listing every exact path tried and how to fix it.
+    pub fn resolve_binary(
+        &self,
+        guest_root: &Path,
+        binary_override: Option<&Path>,
+    ) -> Result<ResolvedGuestBinary, BinaryResolutionError> {
+        let root = normalize_guest_root(guest_root);
+        let expected_staged_path = self.host_entrypoint_path(root);
+        let suggested_bin_name = self.suggested_bin_name();
+
+        if let Some(cli_bin) = binary_override {
+            let cand = cli_bin.to_path_buf();
+            match fs::symlink_metadata(&cand) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(BinaryResolutionError(Box::new(BinaryResolutionDetail {
+                        guest_id: self.id.clone(),
+                        entrypoint: self.entrypoint.clone(),
+                        source_label: "CLI `--binary` override",
+                        tried_paths: vec![cand],
+                        suggested_bin_name,
+                        expected_staged_path,
+                        cli_override_used: true,
+                        manifest_binary_used: false,
+                    })));
+                }
+                _ => {
+                    return Ok(ResolvedGuestBinary {
+                        host_path: cand.clone(),
+                        rootfs_exec_target: None,
+                        source: BinaryResolutionSource::CliOverride,
+                        tried_paths: vec![cand],
+                    });
+                }
+            }
+        }
+
+        if let Some(ref bin_rel) = self.binary {
+            let cand = root.join(bin_rel);
+            match fs::symlink_metadata(&cand) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(BinaryResolutionError(Box::new(BinaryResolutionDetail {
+                        guest_id: self.id.clone(),
+                        entrypoint: self.entrypoint.clone(),
+                        source_label: "`[guest] binary` in `mzd-guest.toml`",
+                        tried_paths: vec![cand],
+                        suggested_bin_name,
+                        expected_staged_path,
+                        cli_override_used: false,
+                        manifest_binary_used: true,
+                    })));
+                }
+                _ => {
+                    return Ok(ResolvedGuestBinary {
+                        host_path: cand.clone(),
+                        rootfs_exec_target: None,
+                        source: BinaryResolutionSource::ManifestBinary,
+                        tried_paths: vec![cand],
+                    });
+                }
+            }
+        }
+
+        let mut tried_paths = Vec::with_capacity(2);
         if let Some(ref rf) = self.rootfs {
             let target_rel = self
                 .entrypoint
                 .strip_prefix("/")
                 .unwrap_or(&self.entrypoint);
-            let in_rootfs = guest_root.join(rf).join(target_rel);
+            let in_rootfs = root.join(rf).join(target_rel);
+            tried_paths.push(in_rootfs.clone());
+            match fs::symlink_metadata(&in_rootfs) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                _ => {
+                    let abs = format!("/{}", target_rel.to_string_lossy());
+                    return Ok(ResolvedGuestBinary {
+                        host_path: in_rootfs,
+                        rootfs_exec_target: Some(abs),
+                        source: BinaryResolutionSource::GuestRootfs,
+                        tried_paths,
+                    });
+                }
+            }
+        }
+
+        tried_paths.push(expected_staged_path.clone());
+        match fs::symlink_metadata(&expected_staged_path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                Err(BinaryResolutionError(Box::new(BinaryResolutionDetail {
+                    guest_id: self.id.clone(),
+                    entrypoint: self.entrypoint.clone(),
+                    source_label: "default staging lookup (neither `--binary` nor `[guest] binary` was set)",
+                    tried_paths,
+                    suggested_bin_name,
+                    expected_staged_path,
+                    cli_override_used: false,
+                    manifest_binary_used: false,
+                })))
+            }
+            _ => Ok(ResolvedGuestBinary {
+                host_path: expected_staged_path,
+                rootfs_exec_target: None,
+                source: BinaryResolutionSource::ManifestDirStaged,
+                tried_paths,
+            }),
+        }
+    }
+
+    /// Resolve the host binary path and optional target rootfs path without failing on missing files.
+    ///
+    /// Honors `[guest] binary` first, then `<guest_root>/<rootfs>/<target_rel>` when present,
+    /// otherwise falls back to `host_entrypoint_path(guest_root)`.
+    pub fn resolve_entrypoint_source(&self, guest_root: &Path) -> (PathBuf, Option<String>) {
+        let root = normalize_guest_root(guest_root);
+        if let Some(ref bin_rel) = self.binary {
+            return (root.join(bin_rel), None);
+        }
+        if let Some(ref rf) = self.rootfs {
+            let target_rel = self
+                .entrypoint
+                .strip_prefix("/")
+                .unwrap_or(&self.entrypoint);
+            let in_rootfs = root.join(rf).join(target_rel);
             if in_rootfs.exists() {
                 let abs = format!("/{}", target_rel.to_string_lossy());
                 return (in_rootfs, Some(abs));
             }
         }
-        (self.host_entrypoint_path(guest_root), None)
+        (self.host_entrypoint_path(root), None)
     }
 }
 
@@ -452,6 +675,7 @@ pub fn parse_guest_manifest_with_options(
     let mut license: Option<String> = None;
     let mut board: Option<String> = None;
     let mut entrypoint: Option<PathBuf> = None;
+    let mut binary: Option<PathBuf> = None;
     let mut rootfs: Option<PathBuf> = None;
     let mut args: Vec<String> = Vec::new();
     let mut assets: Vec<PathBuf> = Vec::new();
@@ -624,6 +848,10 @@ pub fn parse_guest_manifest_with_options(
                 let s = parse_quoted(v, line_no, key)?;
                 entrypoint = Some(validate_entrypoint_path(&s)?);
             }
+            ("guest", "binary") => {
+                let s = parse_quoted(v, line_no, key)?;
+                binary = Some(validate_rel_path(&s, "binary")?);
+            }
             ("guest", "rootfs") => {
                 let s = parse_quoted(v, line_no, key)?;
                 rootfs = Some(validate_rel_path(&s, "rootfs")?);
@@ -772,6 +1000,7 @@ pub fn parse_guest_manifest_with_options(
         board: board.unwrap_or_else(|| "mazda-gen1".to_string()),
         entrypoint: entrypoint
             .ok_or_else(|| PackManifestError("missing `entrypoint`".to_string()))?,
+        binary,
         rootfs,
         args,
         assets,

@@ -36,6 +36,7 @@ Paste into **Claude Code**, **Codex**, or **Antigravity**:
 | **[Live Docs & Showcase](https://aeharding.github.io/mzd-kit/)** | Interactive overview, supported cars, Car OS showcase, and browsable API reference |
 | **[`docs/BUILD_AN_OS.md`](docs/BUILD_AN_OS.md)** | Single entry point for humans & AI agents (starter template, capability map, `mzd-vm` → `mzd-check` → `mzd-pack`) |
 | **[`docs/PROTOCOL_V1.md`](docs/PROTOCOL_V1.md)** | Exact zero-JSON binary `/run/mzd/*` C-ABI (`sdk/include/mzd.h` & `mzd-protocol`) |
+| **[`docs/VERSIONING.md`](docs/VERSIONING.md)** | Compatibility policy & matrix across `PROTOCOL_V1`, SDK crates, `mzd-kit-base`, and `mzd-kit.lock` |
 | **[`docs/mazda-ux-invariants.md`](docs/mazda-ux-invariants.md)** | Hardware-verified Commander, Bose/TAU mute-latch, 7″ legibility, GC2000 & FMVSS 111 rules |
 | **[`docs/NORTH_STAR.md`](docs/NORTH_STAR.md)** | Vision, five personas, display/safety boundary, and roadmap |
 

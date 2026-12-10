@@ -230,6 +230,7 @@ fn pack_both_live_usb_and_split_toob_fast_and_verifiable() {
         guest_dir: guest_dir.clone(),
         guest_manifest_path: guest_toml,
         lock_path,
+        binary_override: None,
         base_bundle_override: Some(base_tar),
         layer_overrides: BTreeMap::new(),
         out_dir: out_dir.clone(),
@@ -302,6 +303,7 @@ fn pack_fails_closed_on_lock_sha_mismatch_and_non_arm_elf() {
         guest_dir: guest_dir.clone(),
         guest_manifest_path: guest_toml.clone(),
         lock_path: lock_path.clone(),
+        binary_override: None,
         base_bundle_override: Some(base_tar.clone()),
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out1"),
@@ -320,6 +322,7 @@ fn pack_fails_closed_on_lock_sha_mismatch_and_non_arm_elf() {
         guest_dir,
         guest_manifest_path: guest_toml,
         lock_path,
+        binary_override: None,
         base_bundle_override: Some(base_tar),
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out2"),
@@ -353,6 +356,7 @@ fn pack_real_hello_cmu_template_manifest_end_to_end() {
         guest_dir,
         guest_manifest_path: staged_manifest,
         lock_path,
+        binary_override: None,
         base_bundle_override: Some(base_tar),
         layer_overrides: BTreeMap::new(),
         out_dir: out_dir.clone(),
@@ -454,6 +458,7 @@ fn pack_composable_sidecar_layer_and_multi_file_rootfs_under_500ms() {
         guest_dir,
         guest_manifest_path: guest_toml,
         lock_path,
+        binary_override: None,
         base_bundle_override: Some(base_tar),
         layer_overrides: overrides,
         out_dir: out_dir.clone(),
@@ -576,6 +581,7 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         guest_dir: guest_dir.clone(),
         guest_manifest_path: guest_toml.clone(),
         lock_path: lock_path.clone(),
+        binary_override: None,
         base_bundle_override: Some(base_tar.clone()),
         layer_overrides: overrides.clone(),
         out_dir: tmp.path().join("out-evil"),
@@ -616,6 +622,7 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
             guest_dir: guest_dir.clone(),
             guest_manifest_path: guest_toml.clone(),
             lock_path: prot_lock,
+            binary_override: None,
             base_bundle_override: Some(base_tar.clone()),
             layer_overrides: prot_ov,
             out_dir: tmp.path().join("out-prot"),
@@ -647,6 +654,7 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         guest_dir: dup_guest,
         guest_manifest_path: dup_toml,
         lock_path: dup_lock,
+        binary_override: None,
         base_bundle_override: Some(base_tar.clone()),
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out-dup"),
@@ -668,6 +676,7 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         guest_dir,
         guest_manifest_path: guest_toml,
         lock_path,
+        binary_override: None,
         base_bundle_override: Some(base_tar),
         layer_overrides: overrides,
         out_dir: tmp.path().join("out-tamper"),
@@ -679,5 +688,457 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
     assert!(
         err2.to_string().contains("SHA-256 mismatch"),
         "expected layer SHA-256 mismatch, got: {err2}"
+    );
+}
+
+fn make_mock_base_tar_with_manifest(
+    dir: &Path,
+    kit_ver: &str,
+    profile: &str,
+    schema_version: u32,
+) -> PathBuf {
+    let mut zimage = vec![0xA5u8; 4096];
+    zimage[36..40].copy_from_slice(&0x016F_2818u32.to_le_bytes());
+    let mut dtb = vec![0u8; 64];
+    let dtb_len = dtb.len() as u32;
+    dtb[0..4].copy_from_slice(&0xD00D_FEEDu32.to_be_bytes());
+    dtb[4..8].copy_from_slice(&dtb_len.to_be_bytes());
+    let base_cpio = build_newc_archive(&[CpioEntry {
+        name: "etc/mzd/base-marker",
+        mode: CPIO_MODE_REG_RO,
+        data: b"base",
+    }])
+    .unwrap();
+    let manifest_json = format!(
+        "{{\n  \"arch\": \"armv7-unknown-linux-gnueabihf\",\n  \"board\": \"mazda-gen1\",\n  \"components\": {{\n    \"zimage\": {{ \"path\": \"zImage\", \"kit_version\": \"ignored-nested\" }}\n  }},\n  \"kit_version\": \"{kit_ver}\",\n  \"profile\": \"{profile}\",\n  \"schema_version\": {schema_version}\n}}\n"
+    );
+
+    let z_sha = Sha256::hash_bytes(&zimage).to_hex();
+    let d_sha = Sha256::hash_bytes(&dtb).to_hex();
+    let i_sha = Sha256::hash_bytes(&base_cpio).to_hex();
+    let m_sha = Sha256::hash_bytes(manifest_json.as_bytes()).to_hex();
+    let sums = format!(
+        "{d_sha}  dtb/imx6q-mazda-cmu.dtb\n{i_sha}  initramfs/base.cpio\n{m_sha}  manifest.json\n{z_sha}  zImage\n"
+    );
+    let prefix = format!("mzd-kit-base-{kit_ver}");
+    let tar_bytes = build_ustar_tar(&[
+        (&format!("{prefix}/SHA256SUMS"), sums.as_bytes()),
+        (&format!("{prefix}/dtb/imx6q-mazda-cmu.dtb"), &dtb),
+        (&format!("{prefix}/initramfs/base.cpio"), &base_cpio),
+        (&format!("{prefix}/manifest.json"), manifest_json.as_bytes()),
+        (&format!("{prefix}/zImage"), &zimage),
+    ]);
+    let bundle_path = dir.join(format!("mzd-kit-base-{kit_ver}.tar"));
+    fs::write(&bundle_path, tar_bytes).unwrap();
+    bundle_path
+}
+
+#[test]
+fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
+    let tmp = TempDir::new("binary-dx");
+    let base_tar = make_mock_base_tar(tmp.path(), 4096);
+
+    // 1. Unsafe [guest] binary values MUST fail closed at parse time
+    for bad_bin in ["../target/app", "/abs/path/app", "a\\b", ""] {
+        assert!(
+            parse_guest_manifest(&format!(
+                "schema = 1\nid = \"amber-os\"\nname = \"Amber OS\"\nentrypoint = \"/usr/bin/amber-os\"\nbinary = \"{bad_bin}\"\n"
+            ))
+            .is_err(),
+            "expected unsafe binary `{bad_bin}` rejected"
+        );
+    }
+
+    // 2. Cargo-style [guest] binary = "target/armv7-unknown-linux-gnueabihf/release/amber-os"
+    let guest_dir = tmp.path().join("amber-os");
+    let rel_bin = "target/armv7-unknown-linux-gnueabihf/release/amber-os";
+    fs::create_dir_all(guest_dir.join("target/armv7-unknown-linux-gnueabihf/release")).unwrap();
+    fs::write(guest_dir.join(rel_bin), make_arm32_elf(1024)).unwrap();
+
+    let guest_toml = guest_dir.join("mzd-guest.toml");
+    fs::write(
+        &guest_toml,
+        format!(
+            "[guest]\nid = \"amber-os\"\nname = \"Amber OS\"\nentrypoint = \"/usr/bin/amber-os\"\nbinary = \"{rel_bin}\"\n\n[runtime]\nprotocol_version = 1\n"
+        ),
+    )
+    .unwrap();
+    let lock_path = guest_dir.join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.2.0", "fastboot-emmc-boot1", &lock_path).unwrap();
+
+    let report = pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml.clone(),
+        lock_path: lock_path.clone(),
+        binary_override: None,
+        base_bundle_override: Some(base_tar.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: tmp.path().join("out-manifest-bin"),
+        format: OutputFormat::LiveUsb,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .expect("pack using [guest] binary");
+    assert_eq!(report.guest_id, "amber-os");
+    assert!(report.compat_warnings.is_empty());
+
+    // 3. When [guest] binary is missing, MUST fail closed (never silently fall back to stale ./amber-os)
+    fs::remove_file(guest_dir.join(rel_bin)).unwrap();
+    fs::write(guest_dir.join("amber-os"), make_arm32_elf(512)).unwrap();
+    let missing_explicit = pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml.clone(),
+        lock_path: lock_path.clone(),
+        binary_override: None,
+        base_bundle_override: Some(base_tar.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: tmp.path().join("out-missing-explicit"),
+        format: OutputFormat::LiveUsb,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .unwrap_err();
+    let msg = missing_explicit.to_string();
+    assert!(msg.contains("Tried:"), "expected Tried list, got: {msg}");
+    assert!(
+        msg.contains(rel_bin),
+        "expected exact path tried, got: {msg}"
+    );
+    assert!(
+        msg.contains("--binary"),
+        "expected --binary fix hint, got: {msg}"
+    );
+
+    // 4. CLI --binary override works even to an out-of-tree binary and overrides [guest] binary
+    let ext_bin = tmp.path().join("external-amber-os");
+    fs::write(&ext_bin, make_arm32_elf(2048)).unwrap();
+    let rep_override = pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml.clone(),
+        lock_path: lock_path.clone(),
+        binary_override: Some(ext_bin.clone()),
+        base_bundle_override: Some(base_tar.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: tmp.path().join("out-cli-override"),
+        format: OutputFormat::LiveUsb,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .expect("pack using CLI --binary override");
+    assert_eq!(rep_override.guest_id, "amber-os");
+
+    // 5. Default lookup (no binary, no --binary) missing error lists exact tried paths + all 3 fixes
+    let bare_dir = tmp.path().join("bare-guest");
+    fs::create_dir_all(&bare_dir).unwrap();
+    let bare_toml = bare_dir.join("mzd-guest.toml");
+    fs::write(
+        &bare_toml,
+        "[guest]\nid = \"bare\"\nname = \"Bare\"\nentrypoint = \"/usr/bin/bare\"\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let bare_lock = bare_dir.join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.2.0", "sd-only", &bare_lock).unwrap();
+    let bare_err = pack_guest(&PackOptions {
+        guest_dir: bare_dir.clone(),
+        guest_manifest_path: bare_toml,
+        lock_path: bare_lock,
+        binary_override: None,
+        base_bundle_override: Some(base_tar.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: tmp.path().join("out-bare"),
+        format: OutputFormat::LiveUsb,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(bare_err.contains("Tried:"), "got: {bare_err}");
+    assert!(
+        bare_err.contains(&bare_dir.join("bare").display().to_string()),
+        "expected staged path tried, got: {bare_err}"
+    );
+    assert!(bare_err.contains("binary = \""), "got: {bare_err}");
+    assert!(bare_err.contains("--binary "), "got: {bare_err}");
+
+    // 6. Conflict between [guest] rootfs containing entrypoint and explicit --binary MUST fail closed
+    let conflict_dir = tmp.path().join("conflict-guest");
+    fs::create_dir_all(conflict_dir.join("rootfs/usr/bin")).unwrap();
+    fs::write(
+        conflict_dir.join("rootfs/usr/bin/demo"),
+        make_arm32_elf(256),
+    )
+    .unwrap();
+    let conflict_toml = conflict_dir.join("mzd-guest.toml");
+    fs::write(
+        &conflict_toml,
+        "[guest]\nid = \"demo\"\nname = \"Demo\"\nentrypoint = \"/usr/bin/demo\"\nrootfs = \"rootfs\"\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let conflict_lock = conflict_dir.join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.2.0", "sd-only", &conflict_lock).unwrap();
+    let conflict_err = pack_guest(&PackOptions {
+        guest_dir: conflict_dir,
+        guest_manifest_path: conflict_toml,
+        lock_path: conflict_lock,
+        binary_override: Some(ext_bin),
+        base_bundle_override: Some(base_tar),
+        layer_overrides: BTreeMap::new(),
+        out_dir: tmp.path().join("out-conflict"),
+        format: OutputFormat::LiveUsb,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        conflict_err.contains("conflicts with explicit binary"),
+        "expected rootfs/binary conflict error, got: {conflict_err}"
+    );
+}
+
+#[test]
+fn version_compatibility_matrix_and_mismatch_warnings() {
+    use mzd_pack::check_lock_bundle_compatibility;
+    use mzd_pack::compat::{
+        BaseManifestMeta, CargoSdkDeps, CompatCheckInput, SemVer, check_compatibility,
+        parse_base_manifest_json,
+    };
+
+    let tmp = TempDir::new("compat");
+
+    // 1. manifest.json parser ignores nested object fields and extracts top-level metadata cleanly
+    let parsed_meta = parse_base_manifest_json(
+        r#"{
+          "board": "mazda-gen1",
+          "components": { "zimage": { "kit_version": "9.9.9", "profile": "wrong" } },
+          "kit_version": "0.2.0",
+          "profile": "fastboot-emmc-boot1",
+          "schema_version": 1
+        }"#,
+    );
+    assert_eq!(parsed_meta.kit_version.as_deref(), Some("0.2.0"));
+    assert_eq!(parsed_meta.profile.as_deref(), Some("fastboot-emmc-boot1"));
+    assert_eq!(parsed_meta.board.as_deref(), Some("mazda-gen1"));
+    assert_eq!(parsed_meta.schema_version, Some(1));
+
+    // 2. Known-good PROTOCOL_V1 matrix: mzd-kit-base 0.2.0 + mzd-protocol 0.3.0 + mzd-dmabuf-egl 0.3.0 -> ZERO warnings!
+    let base_020 = make_mock_base_tar_with_manifest(tmp.path(), "0.2.0", "fastboot-emmc-boot1", 1);
+    let guest_dir = tmp.path().join("good-guest");
+    fs::create_dir_all(&guest_dir).unwrap();
+    fs::write(guest_dir.join("good"), make_arm32_elf(512)).unwrap();
+    fs::write(
+        guest_dir.join("Cargo.toml"),
+        "[package]\nname = \"good\"\nversion = \"0.1.0\"\n[dependencies]\nmzd-protocol = \"0.3\"\n",
+    )
+    .unwrap();
+    fs::write(
+        guest_dir.join("Cargo.lock"),
+        concat!(
+            "version = 4\n\n",
+            "[[package]]\nname = \"mzd-protocol\"\nversion = \"0.3.0\"\n\n",
+            "[[package]]\nname = \"mzd-dmabuf-egl\"\nversion = \"0.3.0\"\n",
+        ),
+    )
+    .unwrap();
+    let guest_toml = guest_dir.join("mzd-guest.toml");
+    fs::write(
+        &guest_toml,
+        "[guest]\nid = \"good\"\nname = \"Good\"\nentrypoint = \"/usr/bin/good\"\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let lock_ok = guest_dir.join("mzd-kit.lock");
+    write_lock_for_bundle(&base_020, "0.2.0", "fastboot-emmc-boot1", &lock_ok).unwrap();
+
+    let rep_ok = pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml.clone(),
+        lock_path: lock_ok.clone(),
+        binary_override: None,
+        base_bundle_override: Some(base_020.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: tmp.path().join("out-ok"),
+        format: OutputFormat::LiveUsb,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .unwrap();
+    assert!(
+        rep_ok.compat_warnings.is_empty(),
+        "mzd-kit-base 0.2.0 + mzd-protocol 0.3.0 MUST have 0 warnings, got: {:?}",
+        rep_ok.compat_warnings
+    );
+
+    // 3. Lockfile claiming kit_version 0.3.0 & profile sd-only against 0.2.0 fastboot tarball -> warns on BOTH!
+    let lock_drift = guest_dir.join("drift.lock");
+    let drift_parsed = write_lock_for_bundle(&base_020, "0.3.0", "sd-only", &lock_drift).unwrap();
+    let lock_warns = check_lock_bundle_compatibility(&base_020, &drift_parsed);
+    assert!(
+        lock_warns
+            .iter()
+            .any(|w| w.code == "LOCK_BASE_VERSION_MISMATCH"),
+        "expected LOCK_BASE_VERSION_MISMATCH, got: {lock_warns:?}"
+    );
+    assert!(
+        lock_warns
+            .iter()
+            .any(|w| w.code == "LOCK_BASE_PROFILE_MISMATCH"),
+        "expected LOCK_BASE_PROFILE_MISMATCH, got: {lock_warns:?}"
+    );
+
+    let rep_drift = pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml,
+        lock_path: lock_drift,
+        binary_override: None,
+        base_bundle_override: Some(base_020),
+        layer_overrides: BTreeMap::new(),
+        out_dir: tmp.path().join("out-drift"),
+        format: OutputFormat::LiveUsb,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .unwrap();
+    assert!(
+        rep_drift
+            .compat_warnings
+            .iter()
+            .any(|w| w.code == "LOCK_BASE_VERSION_MISMATCH")
+    );
+    assert!(
+        rep_drift
+            .compat_warnings
+            .iter()
+            .any(|w| w.code == "LOCK_BASE_PROFILE_MISMATCH")
+    );
+
+    // 4. Direct policy unit checks: pre-v1 base/crate, newer minor, and major mismatch
+    let pre_v1_base = check_compatibility(&CompatCheckInput {
+        tool_version: SemVer::new(0, 3, 0),
+        guest: None,
+        lock: None,
+        base_meta: Some(&BaseManifestMeta {
+            kit_version: Some("0.1.0".to_string()),
+            ..BaseManifestMeta::default()
+        }),
+        cargo_deps: None,
+    });
+    assert!(pre_v1_base.iter().any(|w| w.code == "BASE_PRE_PROTOCOL_V1"));
+
+    let pre_v1_crate = check_compatibility(&CompatCheckInput {
+        tool_version: SemVer::new(0, 3, 0),
+        guest: None,
+        lock: None,
+        base_meta: Some(&BaseManifestMeta {
+            kit_version: Some("0.2.0".to_string()),
+            ..BaseManifestMeta::default()
+        }),
+        cargo_deps: Some(&CargoSdkDeps {
+            source_path: Some(PathBuf::from("Cargo.lock")),
+            mzd_protocol: vec!["0.1.0".to_string()],
+            mzd_dmabuf_egl: vec![],
+            mzd_display: vec![],
+        }),
+    });
+    assert!(
+        pre_v1_crate
+            .iter()
+            .any(|w| w.code == "CRATE_PRE_PROTOCOL_V1")
+    );
+
+    let future_major = check_compatibility(&CompatCheckInput {
+        tool_version: SemVer::new(0, 3, 0),
+        guest: None,
+        lock: None,
+        base_meta: Some(&BaseManifestMeta {
+            kit_version: Some("0.2.0".to_string()),
+            ..BaseManifestMeta::default()
+        }),
+        cargo_deps: Some(&CargoSdkDeps {
+            source_path: Some(PathBuf::from("Cargo.lock")),
+            mzd_protocol: vec!["1.0.0".to_string()],
+            mzd_dmabuf_egl: vec!["0.4.0".to_string()],
+            mzd_display: vec!["0.3.0".to_string()],
+        }),
+    });
+    assert!(
+        future_major
+            .iter()
+            .any(|w| w.code == "CRATE_MAJOR_MISMATCH")
+    );
+    assert!(
+        future_major
+            .iter()
+            .any(|w| w.code == "CRATE_NEWER_THAN_TOOL")
+    );
+    assert!(
+        !future_major
+            .iter()
+            .any(|w| w.message.contains("mzd-display")),
+        "mzd-display 0.3.0 should not warn: {future_major:?}"
+    );
+
+    // 5. Real CLI test (`mzd-pack lock` & `mzd-pack pack --binary`) verifying stderr warnings
+    let pack_bin = env!("CARGO_BIN_EXE_mzd-pack");
+    let cli_dir = tmp.path().join("cli-e2e");
+    fs::create_dir_all(&cli_dir).unwrap();
+    let base_for_cli =
+        make_mock_base_tar_with_manifest(&cli_dir, "0.2.0", "fastboot-emmc-boot1", 1);
+    let cli_lock = cli_dir.join("mzd-kit.lock");
+    let lock_out = std::process::Command::new(pack_bin)
+        .args([
+            "lock",
+            "--base",
+            base_for_cli.to_str().unwrap(),
+            "--kit-version",
+            "0.3.0",
+            "--profile",
+            "fastboot-emmc-boot1",
+            "--out",
+            cli_lock.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(lock_out.status.success());
+    let lock_stderr = String::from_utf8_lossy(&lock_out.stderr);
+    assert!(
+        lock_stderr.contains("MZD_COMPAT_WARN: [LOCK_BASE_VERSION_MISMATCH]"),
+        "expected lock compat warning on stderr, got: {lock_stderr}"
+    );
+
+    let cli_bin = cli_dir.join("custom-out-of-tree-guest");
+    fs::write(&cli_bin, make_arm32_elf(1024)).unwrap();
+    let cli_manifest = cli_dir.join("mzd-guest.toml");
+    fs::write(
+        &cli_manifest,
+        "[guest]\nid = \"cli-guest\"\nname = \"CLI Guest\"\nentrypoint = \"/usr/bin/cli-guest\"\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let pack_out = std::process::Command::new(pack_bin)
+        .args([
+            "pack",
+            "--guest",
+            cli_manifest.to_str().unwrap(),
+            "--lock",
+            cli_lock.to_str().unwrap(),
+            "--base",
+            base_for_cli.to_str().unwrap(),
+            "--binary",
+            cli_bin.to_str().unwrap(),
+            "--out",
+            cli_dir.join("dist").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pack_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&pack_out.stdout).contains("MZD_PACK_OK:"));
+    assert!(
+        String::from_utf8_lossy(&pack_out.stderr)
+            .contains("MZD_COMPAT_WARN: [LOCK_BASE_VERSION_MISMATCH]"),
+        "stderr: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
     );
 }

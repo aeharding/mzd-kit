@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use mzd_pack::{
-    OutputFormat, PackOptions, pack_guest, verify_live_usb_dir, write_lock_for_bundle_and_layers,
+    OutputFormat, PackOptions, check_lock_bundle_compatibility, pack_guest, verify_live_usb_dir,
+    write_lock_for_bundle_and_layers,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ mzd-pack {} — Zero-Kernel-Compile Guest & Composable Sidecar Packer for Mazda 
 
 USAGE:
   mzd-pack pack   --guest <mzd-guest.toml> --lock <mzd-kit.lock> --out <DIR>
-                  [--base <mzd-kit-base.tar.zst>] [--layer <id>=<PATH>]...
+                  [--binary <PATH>] [--base <mzd-kit-base.tar.zst>] [--layer <id>=<PATH>]...
                   [--format live-usb|split-toob|both]
                   [--allow-host-binary] [--allow-bench-cmdline]
   mzd-pack lock   --base <mzd-kit-base.tar.zst> --kit-version <VER>
@@ -51,6 +52,7 @@ fn next_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, String
 fn cmd_pack(args: &[String]) -> i32 {
     let mut guest_manifest_path = PathBuf::from("mzd-guest.toml");
     let mut lock_path = PathBuf::from("mzd-kit.lock");
+    let mut binary_override: Option<PathBuf> = None;
     let mut base_bundle_override: Option<PathBuf> = None;
     let mut layer_overrides: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut out_dir: Option<PathBuf> = None;
@@ -70,6 +72,17 @@ fn cmd_pack(args: &[String]) -> i32 {
             },
             "--lock" => match next_val(args, &mut i, "--lock") {
                 Ok(v) => lock_path = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--binary" => match next_val(args, &mut i, "--binary") {
+                Ok(v) if !v.is_empty() => binary_override = Some(PathBuf::from(v)),
+                Ok(_) => {
+                    eprintln!("error: --binary requires a non-empty path");
+                    return 2;
+                }
                 Err(e) => {
                     eprintln!("error: {e}");
                     return 2;
@@ -143,6 +156,7 @@ fn cmd_pack(args: &[String]) -> i32 {
         guest_dir,
         guest_manifest_path,
         lock_path,
+        binary_override,
         base_bundle_override,
         layer_overrides,
         out_dir,
@@ -153,6 +167,9 @@ fn cmd_pack(args: &[String]) -> i32 {
 
     match pack_guest(&opts) {
         Ok(rep) => {
+            for w in &rep.compat_warnings {
+                eprintln!("MZD_COMPAT_WARN: {w}");
+            }
             println!(
                 "MZD_PACK_OK: guest={} kit={} profile={} format={:?} layers={} layer_cpio={}B overlay_cpio={}B initramfs={}B elapsed_ms={}",
                 rep.guest_id,
@@ -239,6 +256,9 @@ fn cmd_lock(args: &[String]) -> i32 {
     };
     match write_lock_for_bundle_and_layers(&base, &kit_version, &profile, &layer_specs, &out) {
         Ok(lock) => {
+            for w in check_lock_bundle_compatibility(&base, &lock) {
+                eprintln!("MZD_COMPAT_WARN: {w}");
+            }
             println!(
                 "MZD_LOCK_OK: out={} sha256={} layers={}",
                 out.display(),
