@@ -8,4 +8,5 @@ description = "Minimal copy-pasteable mzd-kit Guest starter (Rust + C11)"
 
 [dependencies]
 libc = "0.2"
+mzd-display = { path = "../../crates/mzd-display", default-features = false }
 mzd-protocol = { path = "../../crates/mzd-protocol" }

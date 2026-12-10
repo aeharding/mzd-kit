@@ -7,6 +7,7 @@ name = "Hello CMU"
 version = "0.1.0"
 license = "GPL-3.0-or-later"
 entrypoint = "/usr/bin/hello-cmu"
+binary = "target/armv7-unknown-linux-gnueabihf/release/hello-cmu"
 
 [runtime]
 protocol_version = 1

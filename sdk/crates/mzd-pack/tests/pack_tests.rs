@@ -194,6 +194,12 @@ fn manifest_and_lock_validation_rejects_unsafe_inputs() {
     assert_eq!(hello.license.as_deref(), Some("GPL-3.0-or-later"));
     assert_eq!(hello.entrypoint, PathBuf::from("/usr/bin/hello-cmu"));
     assert_eq!(
+        hello.binary,
+        Some(PathBuf::from(
+            "target/armv7-unknown-linux-gnueabihf/release/hello-cmu"
+        ))
+    );
+    assert_eq!(
         hello.host_entrypoint_path(Path::new("/work/guest")),
         PathBuf::from("/work/guest/hello-cmu")
     );
@@ -345,8 +351,10 @@ fn pack_real_hello_cmu_template_manifest_end_to_end() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/hello-cmu/mzd-guest.toml");
     let staged_manifest = guest_dir.join("mzd-guest.toml");
     fs::copy(&template_manifest, &staged_manifest).unwrap();
-    // hello-cmu/mzd-guest.toml uses entrypoint = "/usr/bin/hello-cmu"; host_entrypoint_path resolves it safely inside guest_dir
-    fs::write(guest_dir.join("hello-cmu"), make_arm32_elf(2048)).unwrap();
+    // hello-cmu/mzd-guest.toml declares explicit [guest] binary = "target/armv7-unknown-linux-gnueabihf/release/hello-cmu"
+    let bin_path = guest_dir.join("target/armv7-unknown-linux-gnueabihf/release/hello-cmu");
+    fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
+    fs::write(&bin_path, make_arm32_elf(2048)).unwrap();
 
     let lock_path = guest_dir.join("mzd-kit.lock");
     write_lock_for_bundle(&base_tar, "0.2.0", "fastboot-emmc-boot1", &lock_path).unwrap();

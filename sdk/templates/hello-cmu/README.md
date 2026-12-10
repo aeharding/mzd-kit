@@ -1,11 +1,12 @@
 # `hello-cmu` — Minimal `mzd-kit` Guest Starter (Rust & C11)
 
-Copy-pasteable starter showing the core Layer-2 `/run/mzd/*` binary contracts with **zero JSON** and **zero external crates beyond `libc`**:
+Copy-pasteable starter showing the core Layer-2 `/run/mzd/*` binary contracts and zero-opinion `mzd-display` rendering with **zero JSON** and **zero external crates beyond `libc`**:
 
-1. **`state.shm`** (`< 50 ns`) — lock-free 64-byte `MZDS` seqlock polling for FMVSS 111 Reverse & telemetry.
-2. **`input.sock`** (`< 5 µs`) — 16-byte binary Commander/Volume rotary, steering/console buttons, and LVDS touch.
-3. **`hal.sock`** — 16-byte binary C-ABI + TLV commands (`SetBrightness`, `SetVolume`, `GuestReady`, `PowerdownReady`) with ACK verification.
-4. **Readiness & quiesce handoff** — sends `CmdGuestReady` (`caps = 0`, fail-safe Reverse failover) over `hal.sock` so Layer 1 `mzdd` atomically writes `$MZD_RUN_DIR/healthy` (settling the A/B boot slot and stopping the early `DO_WDI` kicker while keeping `/run/mzd` read-only to Guests), and replies `CmdPowerdownReady` on `EvtShutdownRequested`.
+1. **`mzd-display::Display`** (`default-features = false`, zero EGL/Mesa/X11) — renders the same ISO 15008 `800×480` XRGB8888 dashboard both inside `mzd-vm` (`$MZD_SIM_DISPLAY_SHM`) and on physical Mazda Connect Gen-1 7″ LVDS glass (`$MZD_DRM_DEVICE` pure-`libc` DRM dumb buffers), with clean `drop_master()` / `reclaim_master()` FMVSS 111 Reverse handoff on `EvtYieldDrmMaster`.
+2. **`state.shm`** (`< 50 ns`) — lock-free 64-byte `MZDS` seqlock polling for FMVSS 111 Reverse & telemetry.
+3. **`input.sock`** (`< 5 µs`) — 16-byte binary Commander/Volume rotary, steering/console buttons, and LVDS touch.
+4. **`hal.sock`** — 16-byte binary C-ABI + TLV commands (`SetBrightness`, `SetVolume`, `GuestReady`, `DrmYielded`, `ClaimDrmMaster`, `PowerdownReady`) with ACK verification.
+5. **Readiness & quiesce handoff** — renders Frame 0, sends `CmdGuestReady` (`caps = 0`, fail-safe Reverse failover) over `hal.sock` so Layer 1 `mzdd` atomically writes `$MZD_RUN_DIR/healthy` (settling the A/B boot slot and stopping the early `DO_WDI` kicker while keeping `/run/mzd` read-only to Guests), and replies `CmdPowerdownReady` on `EvtShutdownRequested`.
 
 ## Build & Run (Rust)
 

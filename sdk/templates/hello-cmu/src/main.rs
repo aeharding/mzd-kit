@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `hello-cmu` — Minimal copy-pasteable Layer-2 Guest starter for `mzd-kit`.
 //!
-//! Demonstrates the core `/run/mzd/*` binary C-ABI contracts:
-//! 1. `< 50 ns` zero-syscall Reverse & telemetry polling via `/run/mzd/state.shm`.
-//! 2. `< 5 us` 16-byte binary Commander/Volume rotary, button, & touch via `/run/mzd/input.sock`.
-//! 3. Binary C-ABI + TLV control commands & ACK verification via `/run/mzd/hal.sock`.
-//! 4. Readiness handoff via `CmdGuestReady` (Layer 1 `mzdd` owns & atomically writes
+//! Demonstrates the core `/run/mzd/*` binary C-ABI contracts and `mzd-display::Display`:
+//! 1. Unified 2D `800×480` framebuffer via `mzd_display::Display::open()` (renders identically
+//!    in `mzd-vm` via `$MZD_SIM_DISPLAY_SHM` and on physical Mazda3 7" LVDS glass via
+//!    `$MZD_DRM_DEVICE`, with clean `EvtYieldDrmMaster` Reverse handoff).
+//! 2. `< 50 ns` zero-syscall Reverse & telemetry polling via `/run/mzd/state.shm`.
+//! 3. `< 5 us` 16-byte binary Commander/Volume rotary, button, & touch via `/run/mzd/input.sock`.
+//! 4. Binary C-ABI + TLV control commands & ACK verification via `/run/mzd/hal.sock`.
+//! 5. Readiness handoff via `CmdGuestReady` (Layer 1 `mzdd` owns & atomically writes
 //!    `/run/mzd/healthy`), and `< 250 ms` ACC-OFF quiesce via `CmdPowerdownReady`.
 
+use mzd_display::{Display, DisplayError};
 use mzd_protocol::{
-    endpoint_path, runtime_dir, AckStatus, AudioStream, CarKey, DisplayShmGuest, HalClient,
+    endpoint_path, runtime_dir, AckStatus, AudioStream, CarKey, DrmYieldReason, HalClient,
     HalCommand, HalEvent, HalFrame, InputClient, InputKind, InputPhase, MzdFlags, MzdInputEvent,
     MzdStateShm, ProtocolError, RadioBand, RotaryId, StateShmReader, DISPLAY_SHM_HEIGHT,
     DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH, HAL_SOCK_FILE, INPUT_FLAG_L1_CONSUMED,
@@ -49,7 +53,7 @@ const _: () = assert!(GLYPH_H * MIN_TEXT_SCALE >= ISO15008_MIN_TEXT_PX);
 /// Quiescent Neutral Slate for benign muted audio (`docs/mazda-ux-invariants.md` §5 — never red).
 const MUTED_SLATE_XRGB: u32 = 0x94A3B8;
 
-/// Live dashboard state rendered into `$MZD_SIM_DISPLAY_SHM` when running inside `mzd-vm`.
+/// Live dashboard state rendered via `mzd_display::Display` (both `mzd-vm` and Mazda3 7" LVDS).
 struct DashboardState {
     started: Instant,
     band: RadioBand,
@@ -74,33 +78,30 @@ impl Default for DashboardState {
     }
 }
 
-struct SimFb {
-    guest: DisplayShmGuest,
-    pixels: Vec<u32>,
+/// Unified pure-2D `800×480` framebuffer backed by `mzd_display::Display` (`$MZD_SIM_DISPLAY_SHM`
+/// under `mzd-vm`, or pure-`libc` DRM dumb buffers on `$MZD_DRM_DEVICE` on real Mazda hardware).
+struct GuestDisplay {
+    display: Display,
+    canvas: Vec<u32>,
+    scanout: Vec<u32>,
 }
 
-impl SimFb {
-    fn open_from_env() -> Option<Self> {
-        match DisplayShmGuest::open_from_env() {
-            Ok(Some(guest)) => Some(Self {
-                guest,
-                pixels: vec![0u32; DISPLAY_SHM_PIXEL_COUNT],
-            }),
-            Ok(None) => None,
+impl GuestDisplay {
+    fn open() -> Option<Self> {
+        match Display::open() {
+            Ok(display) => Some(Self::from_display(display)),
+            Err(DisplayError::NoBackend(_)) => None,
             Err(e) => {
-                eprintln!("[hello-cmu] warn: failed to open $MZD_SIM_DISPLAY_SHM: {e}");
+                eprintln!("[hello-cmu] warn: display unavailable, running headless: {e}");
                 None
             }
         }
     }
 
     #[cfg(test)]
-    fn open_path(path: &Path) -> Option<Self> {
-        match DisplayShmGuest::open(path) {
-            Ok(guest) => Some(Self {
-                guest,
-                pixels: vec![0u32; DISPLAY_SHM_PIXEL_COUNT],
-            }),
+    fn open_sim_shm(path: &Path) -> Option<Self> {
+        match Display::open_sim_shm(path) {
+            Ok(display) => Some(Self::from_display(display)),
             Err(e) => {
                 eprintln!(
                     "[hello-cmu] warn: failed to open display.shm {}: {e}",
@@ -111,9 +112,201 @@ impl SimFb {
         }
     }
 
+    fn from_display(display: Display) -> Self {
+        let w = display.width() as usize;
+        let h = display.height() as usize;
+        println!(
+            "[hello-cmu] display ready: {:?} {}x{} ({})",
+            display.backend(),
+            w,
+            h,
+            display.device_path().display()
+        );
+        let scanout = if w == DISPLAY_SHM_WIDTH as usize && h == DISPLAY_SHM_HEIGHT as usize {
+            Vec::new()
+        } else {
+            vec![0u32; w.saturating_mul(h)]
+        };
+        Self {
+            display,
+            canvas: vec![0u32; DISPLAY_SHM_PIXEL_COUNT],
+            scanout,
+        }
+    }
+
     fn render_and_present(&mut self, snap: &MzdStateShm, ui: &mut DashboardState) {
-        render_dashboard_pixels(&mut self.pixels, snap, ui);
-        let _ = self.guest.present_xrgb8888(&self.pixels);
+        if !self.display.is_master() {
+            return;
+        }
+        render_dashboard_pixels(&mut self.canvas, snap, ui);
+        let res = if self.scanout.is_empty() {
+            self.display.present_xrgb8888(&self.canvas)
+        } else {
+            let dw = self.display.width() as usize;
+            let dh = self.display.height() as usize;
+            let sw = DISPLAY_SHM_WIDTH as usize;
+            let sh = DISPLAY_SHM_HEIGHT as usize;
+            let copy_w = dw.min(sw);
+            let copy_h = dh.min(sh);
+            self.scanout.fill(0);
+            for y in 0..copy_h {
+                self.scanout[y * dw..y * dw + copy_w]
+                    .copy_from_slice(&self.canvas[y * sw..y * sw + copy_w]);
+            }
+            self.display.present_xrgb8888(&self.scanout)
+        };
+        if let Err(e) = res {
+            eprintln!("[hello-cmu] warn: display present failed: {e}");
+        }
+    }
+
+    fn drop_master(&mut self) {
+        if let Err(e) = self.display.drop_master() {
+            eprintln!("[hello-cmu] warn: drop_master failed: {e}");
+        }
+    }
+
+    fn reclaim_master(&mut self) -> bool {
+        match self.display.reclaim_master() {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("[hello-cmu] warn: reclaim_master failed: {e}");
+                false
+            }
+        }
+    }
+}
+
+/// Cooperative `EvtYieldDrmMaster` -> `CmdDrmYielded` -> `CmdClaimDrmMaster` state machine.
+///
+/// Strictly non-blocking in the main event loop and prevents racing `mzdd` during the brief window
+/// between sending `CmdDrmYielded` and `mzdd` setting `MzdFlags::DRM_FAILOVER` in `state.shm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrmYieldState {
+    Holding,
+    WaitingYieldAck {
+        reason: DrmYieldReason,
+        ack_id: u32,
+        yielded_at: Instant,
+    },
+    Yielded {
+        reason: DrmYieldReason,
+        acked_at: Instant,
+        saw_failover: bool,
+    },
+    WaitingClaimAck {
+        reason: DrmYieldReason,
+        ack_id: u32,
+        sent_at: Instant,
+    },
+}
+
+impl DrmYieldState {
+    fn begin_yield(&mut self, reason: DrmYieldReason, ack_id: u32, now: Instant) {
+        *self = Self::WaitingYieldAck {
+            reason,
+            ack_id,
+            yielded_at: now,
+        };
+    }
+
+    fn begin_claim(&mut self, ack_id: u32, now: Instant) {
+        let reason = match *self {
+            Self::Yielded { reason, .. } | Self::WaitingClaimAck { reason, .. } => reason,
+            _ => DrmYieldReason::Reverse,
+        };
+        *self = Self::WaitingClaimAck {
+            reason,
+            ack_id,
+            sent_at: now,
+        };
+    }
+
+    /// Handle an incoming `HalFrame::Ack`. Returns `true` when `CmdClaimDrmMaster` was acked `Ok`
+    /// and the caller should immediately invoke `reclaim_master()` (or open `Display`).
+    fn on_ack(&mut self, id: u32, status: AckStatus, snap: &MzdStateShm, now: Instant) -> bool {
+        match *self {
+            Self::WaitingYieldAck { reason, ack_id, .. } if id == ack_id => {
+                *self = Self::Yielded {
+                    reason,
+                    acked_at: now,
+                    saw_failover: snap.is_drm_failover(),
+                };
+                false
+            }
+            Self::WaitingClaimAck { reason, ack_id, .. } if id == ack_id => {
+                if status == AckStatus::Ok {
+                    true
+                } else {
+                    *self = Self::Yielded {
+                        reason,
+                        acked_at: now,
+                        saw_failover: snap.is_drm_failover(),
+                    };
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn is_ready_to_claim(&mut self, snap: &MzdStateShm, now: Instant) -> bool {
+        match *self {
+            Self::Holding => false,
+            Self::WaitingYieldAck {
+                reason, yielded_at, ..
+            } => {
+                if snap.is_drm_failover() {
+                    *self = Self::Yielded {
+                        reason,
+                        acked_at: now,
+                        saw_failover: true,
+                    };
+                } else if now.saturating_duration_since(yielded_at) >= Duration::from_millis(500) {
+                    *self = Self::Yielded {
+                        reason,
+                        acked_at: now,
+                        saw_failover: false,
+                    };
+                }
+                false
+            }
+            Self::WaitingClaimAck {
+                reason, sent_at, ..
+            } => {
+                if now.saturating_duration_since(sent_at) >= Duration::from_millis(500) {
+                    *self = Self::Yielded {
+                        reason,
+                        acked_at: now,
+                        saw_failover: snap.is_drm_failover(),
+                    };
+                }
+                false
+            }
+            Self::Yielded {
+                reason,
+                acked_at,
+                ref mut saw_failover,
+            } => {
+                if snap.is_drm_failover() {
+                    *saw_failover = true;
+                    return false;
+                }
+                if reason == DrmYieldReason::Reverse && snap.is_reverse() {
+                    return false;
+                }
+                if !*saw_failover
+                    && now.saturating_duration_since(acked_at) < Duration::from_millis(250)
+                {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    fn mark_reclaimed(&mut self) {
+        *self = Self::Holding;
     }
 }
 
@@ -523,12 +716,13 @@ fn handle_input(
 
 /// Run the Guest event loop. Returns after clean shutdown or when `max_input_events` are handled.
 fn run_guest(run_dir: &Path, max_input_events: Option<usize>) -> Result<(), String> {
-    run_guest_with_display(run_dir, SimFb::open_from_env(), max_input_events)
+    run_guest_with_display(run_dir, None, true, max_input_events)
 }
 
 fn run_guest_with_display(
     run_dir: &Path,
-    mut sim_fb: Option<SimFb>,
+    explicit_display: Option<GuestDisplay>,
+    auto_open_display: bool,
     max_input_events: Option<usize>,
 ) -> Result<(), String> {
     // 1. Open 64-byte state.shm for < 50 ns lock-free Reverse & vehicle polling.
@@ -556,11 +750,40 @@ fn run_guest_with_display(
     hal.set_nonblocking(true)
         .map_err(|e| format!("hal nonblocking failed: {e}"))?;
 
-    // 3. Configure initial brightness/volume and announce GuestReady (`caps = 0`, fail-safe default;
-    //    `mzdd` atomically writes `/run/mzd/healthy` and keeps `/run/mzd` read-only to Guests).
+    // 3. Configure initial brightness/volume, open unified `mzd_display::Display`, render Frame 0,
+    //    and announce GuestReady (`caps = 0`, fail-safe default; `mzdd` atomically writes
+    //    `/run/mzd/healthy` and keeps `/run/mzd` read-only to Guests).
     let mut ui = DashboardState::default();
     let mut next_id: u32 = 1;
     let ack_timeout = Duration::from_secs(2);
+    let mut drm_yield = DrmYieldState::Holding;
+    if snap.is_drm_failover() {
+        if snap.is_reverse() {
+            // Cold-booted directly into active Reverse failover: let mzdd keep DRM master until
+            // Reverse exits, then claim and open/reclaim Display cleanly.
+            drm_yield = DrmYieldState::Yielded {
+                reason: DrmYieldReason::Reverse,
+                acked_at: Instant::now(),
+                saw_failover: true,
+            };
+        } else {
+            let _ = send_cmd_checked(
+                &mut hal,
+                &mut next_id,
+                HalCommand::ClaimDrmMaster,
+                ack_timeout,
+                &mut ui,
+            );
+        }
+    }
+    let mut display = explicit_display.or_else(|| {
+        if auto_open_display && drm_yield == DrmYieldState::Holding {
+            GuestDisplay::open()
+        } else {
+            None
+        }
+    });
+
     let _ = send_cmd_checked(
         &mut hal,
         &mut next_id,
@@ -580,6 +803,12 @@ fn run_guest_with_display(
         ack_timeout,
         &mut ui,
     )?;
+    if let Some(fb) = display.as_mut() {
+        let cur = shm.try_read().unwrap_or(snap);
+        if !cur.is_drm_failover() {
+            fb.render_and_present(&cur, &mut ui);
+        }
+    }
     let ready_status = send_cmd_checked(
         &mut hal,
         &mut next_id,
@@ -592,15 +821,11 @@ fn run_guest_with_display(
     }
     println!("[hello-cmu] ready (CmdGuestReady acked; mzdd manages healthy)");
 
-    if let Some(fb) = sim_fb.as_mut() {
-        let cur = shm.try_read().unwrap_or(snap);
-        fb.render_and_present(&cur, &mut ui);
-    }
-
     // 4. Zero-spin event loop polling input.sock + hal.sock while checking state.shm (< 50 ns).
     let mut handled_inputs: usize = 0;
     let mut last_snap = snap;
     while !STOP.load(Ordering::SeqCst) {
+        let now = Instant::now();
         if let Some(live) = shm.try_read() {
             last_snap = live;
             let rev = live.is_reverse();
@@ -610,6 +835,15 @@ fn run_guest_with_display(
                     "[hello-cmu] FMVSS 111 Reverse transition: active={rev} drm_failover={}",
                     live.is_drm_failover()
                 );
+            }
+        }
+
+        // Request DRM master back (non-blocking) once mzdd finishes Reverse/Recovery failover.
+        if drm_yield.is_ready_to_claim(&last_snap, now) {
+            let id = next_id;
+            next_id = next_id.wrapping_add(1).max(1);
+            if hal.send_cmd(id, true, HalCommand::ClaimDrmMaster).is_ok() {
+                drm_yield.begin_claim(id, now);
             }
         }
 
@@ -625,7 +859,7 @@ fn run_guest_with_display(
                         &mut ui,
                     );
                     handled_inputs += 1;
-                    if let Some(fb) = sim_fb.as_mut() {
+                    if let Some(fb) = display.as_mut() {
                         let cur = shm.try_read().unwrap_or(last_snap);
                         fb.render_and_present(&cur, &mut ui);
                     }
@@ -643,6 +877,28 @@ fn run_guest_with_display(
 
         loop {
             match hal.try_recv() {
+                Ok(Some(HalFrame::Ack { id, ack })) => {
+                    let cur = shm.try_read().unwrap_or(last_snap);
+                    if drm_yield.on_ack(id, ack.status, &cur, Instant::now()) {
+                        if display.is_none() && auto_open_display {
+                            display = GuestDisplay::open();
+                        }
+                        let reclaimed = display.as_mut().map_or(true, GuestDisplay::reclaim_master);
+                        if reclaimed {
+                            drm_yield.mark_reclaimed();
+                            println!("[hello-cmu] DRM master reclaimed after failover");
+                            if let Some(fb) = display.as_mut() {
+                                fb.render_and_present(&cur, &mut ui);
+                            }
+                        } else {
+                            drm_yield = DrmYieldState::Yielded {
+                                reason: DrmYieldReason::Reverse,
+                                acked_at: Instant::now(),
+                                saw_failover: true,
+                            };
+                        }
+                    }
+                }
                 Ok(Some(HalFrame::Event(HalEvent::ShutdownRequested {
                     reason,
                     deadline_ms,
@@ -650,7 +906,7 @@ fn run_guest_with_display(
                     println!(
                         "[hello-cmu] shutdown requested ({reason:?}, budget={deadline_ms} ms) — flushing"
                     );
-                    if let Some(fb) = sim_fb.as_mut() {
+                    if let Some(fb) = display.as_mut() {
                         let cur = shm.try_read().unwrap_or(last_snap);
                         fb.render_and_present(&cur, &mut ui);
                     }
@@ -663,11 +919,15 @@ fn run_guest_with_display(
                     deadline_ms,
                 }))) => {
                     println!(
-                        "[hello-cmu] DRM yield requested ({reason:?}, budget={deadline_ms} ms)"
+                        "[hello-cmu] DRM yield requested ({reason:?}, budget={deadline_ms} ms) — dropping master"
                     );
+                    if let Some(fb) = display.as_mut() {
+                        fb.drop_master();
+                    }
                     let id = next_id;
                     next_id = next_id.wrapping_add(1).max(1);
-                    let _ = hal.send_cmd(id, false, HalCommand::DrmYielded);
+                    let _ = hal.send_cmd(id, true, HalCommand::DrmYielded);
+                    drm_yield.begin_yield(reason, id, Instant::now());
                 }
                 Ok(Some(HalFrame::Event(HalEvent::Tuner {
                     band,
@@ -691,7 +951,7 @@ fn run_guest_with_display(
             }
         }
 
-        if let Some(fb) = sim_fb.as_mut() {
+        if let Some(fb) = display.as_mut() {
             let cur = shm.try_read().unwrap_or(last_snap);
             fb.render_and_present(&cur, &mut ui);
         }
@@ -708,7 +968,12 @@ fn run_guest_with_display(
                 revents: 0,
             },
         ];
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+        let poll_ms = if drm_yield == DrmYieldState::Holding {
+            100
+        } else {
+            16
+        };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
         if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             return Err(format!("poll failed: {}", io::Error::last_os_error()));
         }
@@ -877,7 +1142,8 @@ mod tests {
             cmds
         });
 
-        run_guest(&dir, None).expect("rust starter must exit cleanly on ShutdownRequested");
+        run_guest_with_display(&dir, None, false, None)
+            .expect("rust starter must exit cleanly on ShutdownRequested");
         let cmds = srv_handle.join().unwrap();
 
         assert_eq!(cmds[0], HalCommand::SetBrightness { percent: 60 });
@@ -969,7 +1235,7 @@ mod tests {
                 .unwrap();
         });
 
-        run_guest_with_display(&dir, SimFb::open_path(&disp_path), None)
+        run_guest_with_display(&dir, GuestDisplay::open_sim_shm(&disp_path), false, None)
             .expect("hello-cmu must render dashboard and exit cleanly on ShutdownRequested");
         srv_handle.join().unwrap();
 
@@ -992,6 +1258,186 @@ mod tests {
                 *ch as char
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rust_starter_yields_and_reclaims_mzd_display_master_across_reverse_failover() {
+        use mzd_protocol::{DisplayShmHost, DISPLAY_SHM_FILE};
+        let dir = temp_dir("rust-drm-yield");
+        let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
+        let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
+        let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
+        let disp_path = endpoint_path(&dir, DISPLAY_SHM_FILE);
+
+        let initial = StateSnapshot {
+            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::BOSE_AMP,
+            battery_mv: 12_800,
+            backlight_pct: 75,
+            volume: 24,
+            max_volume: 63,
+            ..StateSnapshot::default()
+        };
+        let mut shm_writer = StateShmWriter::create(&shm_path, &initial).unwrap();
+        let disp_host = DisplayShmHost::create(&disp_path).unwrap();
+        let mut inp_srv = InputServer::bind(&inp_path).unwrap();
+        let hal_srv = HalServer::bind(&hal_path).unwrap();
+
+        let disp_path_srv = disp_path.clone();
+        let srv_handle = thread::spawn(move || {
+            let ro_disp = DisplayShmHost::open_readonly(&disp_path_srv).unwrap();
+            while inp_srv.accept_ready() == 0 {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let mut hal_conn = loop {
+                if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
+                    break c;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+
+            // 1. Ack startup sequence (SetBrightness, SetVolume, GuestReady).
+            let mut acked = 0usize;
+            while acked < 3 {
+                if let Some(HalFrame::Command { id, want_ack, .. }) = hal_conn.try_recv().unwrap() {
+                    if want_ack {
+                        hal_conn
+                            .send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: String::new(),
+                                    persisted: false,
+                                },
+                            )
+                            .unwrap();
+                    }
+                    acked += 1;
+                } else {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            // Wait for Frame 0 to be published before triggering Reverse.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ro_disp.current_seq() < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                ro_disp.current_seq() >= 2,
+                "Frame 0 must present before Reverse"
+            );
+
+            // 2. Engage Reverse -> emit EvtYieldDrmMaster and wait for CmdDrmYielded.
+            let mut rev_snap = initial;
+            rev_snap.flags |= MzdFlags::REVERSE_ACTIVE;
+            shm_writer.publish(&rev_snap);
+            hal_conn
+                .send_event(HalEvent::YieldDrmMaster {
+                    reason: DrmYieldReason::Reverse,
+                    deadline_ms: 150,
+                })
+                .unwrap();
+
+            let mut saw_yielded = false;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Some(HalFrame::Command {
+                    id,
+                    want_ack,
+                    cmd: HalCommand::DrmYielded,
+                }) = hal_conn.try_recv().unwrap()
+                {
+                    rev_snap.flags |= MzdFlags::DRM_FAILOVER;
+                    shm_writer.publish(&rev_snap);
+                    if want_ack {
+                        hal_conn
+                            .send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: String::new(),
+                                    persisted: false,
+                                },
+                            )
+                            .unwrap();
+                    }
+                    saw_yielded = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                saw_yielded,
+                "hello-cmu must send CmdDrmYielded after EvtYieldDrmMaster"
+            );
+
+            // 3. While mzdd owns DRM failover, hello-cmu MUST NOT present frames to Display.
+            thread::sleep(Duration::from_millis(20));
+            let seq_frozen = ro_disp.current_seq();
+            thread::sleep(Duration::from_millis(60));
+            assert_eq!(
+                ro_disp.current_seq(),
+                seq_frozen,
+                "hello-cmu must not write frames while DRM master is dropped"
+            );
+
+            // 4. Disengage Reverse & clear DRM_FAILOVER -> expect CmdClaimDrmMaster and live repaint!
+            shm_writer.publish(&initial);
+            let mut saw_claim = false;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Some(HalFrame::Command {
+                    id,
+                    want_ack,
+                    cmd: HalCommand::ClaimDrmMaster,
+                }) = hal_conn.try_recv().unwrap()
+                {
+                    if want_ack {
+                        hal_conn
+                            .send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: String::new(),
+                                    persisted: false,
+                                },
+                            )
+                            .unwrap();
+                    }
+                    saw_claim = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                saw_claim,
+                "hello-cmu must send CmdClaimDrmMaster after failover ends"
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ro_disp.current_seq() <= seq_frozen && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                ro_disp.current_seq() > seq_frozen,
+                "hello-cmu must resume presenting frames after reclaim_master()"
+            );
+
+            // 5. Clean ACC-OFF shutdown.
+            hal_conn
+                .send_event(HalEvent::ShutdownRequested {
+                    reason: ShutdownReason::AccOff,
+                    deadline_ms: 250,
+                })
+                .unwrap();
+        });
+
+        run_guest_with_display(&dir, GuestDisplay::open_sim_shm(&disp_path), false, None)
+            .expect("hello-cmu must complete Reverse yield/reclaim lifecycle cleanly");
+        srv_handle.join().unwrap();
+
+        let mut frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+        assert!(disp_host.read_latest_xrgb(&mut frame).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
