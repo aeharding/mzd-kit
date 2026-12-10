@@ -237,6 +237,7 @@ struct MzdVmGui {
     bench_shot_counter: u32,
     pending_bench_shot: bool,
     toast: Option<(String, ToastTone, Instant)>,
+    transient_active: Arc<AtomicBool>,
     _host_theme_mode: iced::theme::Mode,
 }
 
@@ -282,9 +283,15 @@ impl MzdVmGui {
             bench_shot_counter: 0,
             pending_bench_shot: false,
             toast: None,
+            transient_active: Arc::new(AtomicBool::new(false)),
             _host_theme_mode: iced::theme::Mode::Dark,
         };
         (app, Task::none())
+    }
+
+    fn sync_transient_flag(&self) {
+        let active = self.toast.is_some() || self.last_touch.is_some();
+        self.transient_active.store(active, Ordering::Release);
     }
 
     fn title(&self) -> String {
@@ -297,6 +304,7 @@ impl MzdVmGui {
 
     fn set_toast(&mut self, msg: impl Into<String>, tone: ToastTone) {
         self.toast = Some((msg.into(), tone, Instant::now()));
+        self.sync_transient_flag();
     }
 
     fn poll_shm_and_refresh_display(&mut self) {
@@ -358,6 +366,7 @@ impl MzdVmGui {
             );
             self.last_frame_key = Some(key);
         }
+        self.sync_transient_flag();
     }
 
     fn save_hotkey_screenshot(&mut self) {
@@ -529,6 +538,7 @@ impl MzdVmGui {
             Message::ScreenTouchDown(x, y) => {
                 self.touch_active = true;
                 self.last_touch = Some((x, y, Instant::now()));
+                self.sync_transient_flag();
                 self.injector
                     .send_inject(SimInject::Input(MzdInputEvent::touch(
                         0,
@@ -542,6 +552,7 @@ impl MzdVmGui {
             Message::ScreenTouchMove(x, y) => {
                 if self.touch_active {
                     self.last_touch = Some((x, y, Instant::now()));
+                    self.sync_transient_flag();
                     self.injector
                         .send_inject(SimInject::Input(MzdInputEvent::touch(
                             0,
@@ -556,6 +567,7 @@ impl MzdVmGui {
             Message::ScreenTouchUp(x, y) => {
                 self.touch_active = false;
                 self.last_touch = Some((x, y, Instant::now()));
+                self.sync_transient_flag();
                 self.injector
                     .send_inject(SimInject::Input(MzdInputEvent::touch(
                         0,
@@ -637,7 +649,7 @@ impl MzdVmGui {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
-            frame_tick_subscription(),
+            shm_watch_subscription(self.run_dir.clone(), Arc::clone(&self.transient_active)),
             keyboard::listen().map(Message::KeyEvent),
             iced::system::theme_changes().map(Message::SystemThemeChanged),
         ];
@@ -1499,26 +1511,87 @@ fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> {
     }
 }
 
-fn frame_tick_subscription() -> Subscription<Message> {
-    Subscription::run(frame_tick_stream)
+struct ShmWatchConfig {
+    run_dir: PathBuf,
+    transient_active: Arc<AtomicBool>,
 }
 
-fn frame_tick_stream() -> impl Stream<Item = Message> {
+impl std::hash::Hash for ShmWatchConfig {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.run_dir.hash(state);
+    }
+}
+
+fn shm_watch_subscription(
+    run_dir: PathBuf,
+    transient_active: Arc<AtomicBool>,
+) -> Subscription<Message> {
+    Subscription::run_with(
+        ShmWatchConfig {
+            run_dir,
+            transient_active,
+        },
+        shm_watch_stream,
+    )
+}
+
+/// Event-driven SHM watcher: checks lock-free `state.shm` / `display.shm` sequence counters
+/// every 16 ms (~5 ns atomic loads) and ONLY wakes `iced` when SHM state, guest framebuffer,
+/// `healthy` status, or a transient toast/touch ripple actually needs a UI update.
+fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<> {
+    let run_dir = cfg.run_dir.clone();
+    let transient_active = Arc::clone(&cfg.transient_active);
     iced::stream::channel(
         2,
-        |mut tx: iced::futures::channel::mpsc::Sender<Message>| async move {
+        move |mut tx: iced::futures::channel::mpsc::Sender<Message>| async move {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
             let (done_tx, done_rx) = iced::futures::channel::oneshot::channel::<()>();
             let join = std::thread::Builder::new()
-                .name("mzd-vm-gui-tick".to_string())
+                .name("mzd-vm-gui-shm-watch".to_string())
                 .spawn(move || {
+                    let state_path = endpoint_path(&run_dir, STATE_SHM_FILE);
+                    let disp_path = endpoint_path(&run_dir, DISPLAY_SHM_FILE);
+                    let mut state_reader = StateShmReader::open(&state_path).ok();
+                    let mut display_reader = DisplayShmHost::open_readonly(&disp_path).ok();
+                    let mut last_state_seq: Option<u32> = None;
+                    let mut last_disp_seq: Option<u32> = None;
+                    let mut last_healthy = check_healthy_file(&run_dir);
+                    let mut poll_count: u8 = 0;
+
                     while !stop_bg.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(16));
                         if tx.is_closed() {
                             break;
                         }
-                        let _ = tx.try_send(Message::Tick);
+                        if state_reader.is_none() {
+                            state_reader = StateShmReader::open(&state_path).ok();
+                        }
+                        if display_reader.is_none() {
+                            display_reader = DisplayShmHost::open_readonly(&disp_path).ok();
+                        }
+                        let s_seq = state_reader
+                            .as_ref()
+                            .and_then(StateShmReader::try_read)
+                            .map(|s| s.seq);
+                        let d_seq = display_reader.as_ref().map(DisplayShmHost::current_seq);
+
+                        poll_count = poll_count.wrapping_add(1);
+                        let healthy = if !last_healthy || poll_count.is_multiple_of(15) {
+                            check_healthy_file(&run_dir)
+                        } else {
+                            last_healthy
+                        };
+
+                        let changed = s_seq != last_state_seq
+                            || d_seq != last_disp_seq
+                            || healthy != last_healthy;
+                        if changed || transient_active.load(Ordering::Acquire) {
+                            last_state_seq = s_seq;
+                            last_disp_seq = d_seq;
+                            last_healthy = healthy;
+                            let _ = tx.try_send(Message::Tick);
+                        }
                     }
                     let _ = done_tx.send(());
                 });
@@ -1706,5 +1779,50 @@ mod tests {
         assert!(
             map_keyboard_shortcut(&key_press(key::Code::KeyS, keyboard::Modifiers::CTRL)).is_none()
         );
+    }
+
+    #[test]
+    fn all_theme_styles_have_zero_shadow_for_tiny_skia_wayland_damage_safety() {
+        let t = theme::obsidian_theme();
+        let container_styles = [
+            theme::chassis_style(&t),
+            theme::bezel_style(&t),
+            theme::screen_well_style(&t),
+            theme::card_style(&t),
+            theme::signal_cell_style(Some(SAPPHIRE))(&t),
+            theme::badge_pill_style(BG_SURFACE, BORDER_KEY)(&t),
+            theme::dot_style(EMERALD)(&t),
+            theme::telemetry_chip_style(Some(RED_FAULT))(&t),
+            theme::keycap_style(&t),
+            theme::volume_track_style(&t),
+            theme::volume_fill_style(SAPPHIRE)(&t),
+        ];
+        for st in container_styles {
+            assert_eq!(
+                st.shadow.color.a, 0.0,
+                "iced_tiny_skia 0.14 quad shadows draw unclipped on Wayland partial damage"
+            );
+        }
+
+        let statuses = [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ];
+        for s in statuses {
+            assert_eq!(theme::console_key_style(&t, s).shadow.color.a, 0.0);
+            assert_eq!(theme::mute_button_style(false)(&t, s).shadow.color.a, 0.0);
+            assert_eq!(theme::mute_button_style(true)(&t, s).shadow.color.a, 0.0);
+            assert_eq!(
+                theme::cam_cycle_button_style(EMERALD, true)(&t, s)
+                    .shadow
+                    .color
+                    .a,
+                0.0
+            );
+            assert_eq!(theme::ghost_chip_button_style(&t, s).shadow.color.a, 0.0);
+            assert_eq!(theme::primary_action_style(&t, s).shadow.color.a, 0.0);
+        }
     }
 }

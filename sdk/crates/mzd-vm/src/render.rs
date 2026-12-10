@@ -132,7 +132,11 @@ pub fn apply_display_optics(fb: &mut [u32], snap: &MzdStateShm) {
 }
 
 /// Render an authentic `800×480` simulated FMVSS 111 backup camera test card when `mzdd` owns
-/// `DRM_FAILOVER`. Dynamic guide lines curve smoothly with `snap.steering_deg_x10`.
+/// `DRM_FAILOVER`.
+///
+/// Mirrors the real Mazda Connect Gen-1 OEM analog CVBS camera module, which etches straight
+/// static perspective guidelines directly into the camera video feed (steering angle is shown
+/// live in the HUD telemetry strip rather than curving the camera's fixed guidelines).
 pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
     let mut canvas = Canvas::new(fb, CMU_W, CMU_H);
 
@@ -153,19 +157,21 @@ pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
         return;
     }
 
-    // Top SMPTE-inspired calibration bars (upper 34% simulating sky/horizon test chart)
-    let bars: [u32; 8] = [
-        0xC0C0C0, 0xC4B428, 0x26B4BC, 0x28A83C, 0xA830A8, 0xB82E2E, 0x2B48B8, 0x1A1E26,
+    // Full-width 7-bar SMPTE color calibration strip (spans cleanly edge-to-edge 0..800 px)
+    let bars: [u32; 7] = [
+        0xC0C0C0, 0xC4B428, 0x26B4BC, 0x28A83C, 0xA830A8, 0xB82E2E, 0x2B48B8,
     ];
-    let bar_w = CMU_W / bars.len();
     for (i, &col) in bars.iter().enumerate() {
-        canvas.fill_rect(i * bar_w, 0, bar_w, 168, col);
+        let x0 = (i * CMU_W) / bars.len();
+        let x1 = ((i + 1) * CMU_W) / bars.len();
+        canvas.fill_rect(x0, 42, x1 - x0, 126, col);
     }
 
-    // Lower simulated rear-view pavement gradient with perspective checkerboard curb
-    for y in 168..CMU_H {
-        let t = (y - 168) as u32;
-        let shade = 26 + (t * 34 / 312);
+    // Lower simulated rear-view pavement gradient with subtle horizon divider
+    canvas.fill_rect(0, 168, CMU_W, 2, 0x10141C);
+    for y in 170..CMU_H {
+        let t = (y - 170) as u32;
+        let shade = 26 + (t * 34 / 310);
         let row_col = (shade << 16) | ((shade + 3) << 8) | (shade + 8);
         canvas.fill_rect(0, y, CMU_W, 1, row_col);
     }
@@ -174,16 +180,14 @@ pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
         canvas.fill_rect(120, dy, CMU_W - 240, 2, 0x454D5C);
     }
 
-    // Dynamic steering-coupled backup guide rails (Red = close, Amber = mid, Green = far)
-    let steer_deg = f32::from(snap.steering_deg_x10) * 0.1;
-    let curve_shift = (steer_deg * 2.2).clamp(-150.0, 150.0);
+    // Static straight OEM Gen-1 perspective guidelines (Red = close, Yellow = mid, Green = far)
+    const CX: f32 = (CMU_W as f32) * 0.5;
     for side in [-1.0f32, 1.0f32] {
-        for step in 0..240usize {
-            let frac = step as f32 / 240.0; // 0 = near bumper (y=452), 1 = far (y=212)
-            let y = 452 - step;
+        for step in 0..234usize {
+            let frac = step as f32 / 234.0; // 0 = near bumper (y=445), 1 = far (y=211)
+            let y = 445 - step;
             let half_w = 275.0 - frac * 150.0;
-            let cx = 400.0 + curve_shift * frac * frac;
-            let x = (cx + side * half_w).round() as i32;
+            let x = (CX + side * half_w).round() as i32;
             let col = if frac < 0.30 {
                 0xE53935 // Red danger zone (< 0.5 m)
             } else if frac < 0.65 {
@@ -194,13 +198,12 @@ pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
             canvas.fill_rect((x - 3).max(0) as usize, y, 7, 2, col);
         }
     }
-    // Horizontal zone crossbars at 0.5 m (red) and 1.2 m (yellow)
+    // Static horizontal zone crossbars at 0.5 m (red) and 1.2 m (yellow)
     let draw_crossbar = |c: &mut Canvas<'_>, frac: f32, col: u32| {
-        let y = (452.0 - frac * 240.0).round() as usize;
+        let y = (445.0 - frac * 234.0).round() as usize;
         let half_w = 275.0 - frac * 150.0;
-        let cx = 400.0 + curve_shift * frac * frac;
-        let x0 = (cx - half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
-        let x1 = (cx + half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
+        let x0 = (CX - half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
+        let x1 = (CX + half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
         if x1 > x0 {
             c.fill_rect(x0, y, x1 - x0, 4, col);
         }
@@ -209,6 +212,7 @@ pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
     draw_crossbar(&mut canvas, 0.63, 0xFBC02D);
 
     // Top translucent-style dark HUD strip
+    let steer_deg = (f32::from(snap.steering_deg_x10) * 0.1).round() as i32;
     canvas.fill_rect(0, 0, CMU_W, 42, 0x10141C);
     canvas.fill_rect(12, 10, 14, 22, 0xE53935);
     canvas.draw_text(
@@ -223,18 +227,26 @@ pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
         1 => "NO SIG",
         _ => "AUTO",
     };
-    let hud_right = format!("CAM:{sig_str} STR:{:+.0}D", steer_deg);
-    canvas.draw_text(612, 17, &hud_right, 1, 0x9AD8FF);
+    let steer_str = if steer_deg == 0 {
+        "0D".to_string()
+    } else {
+        format!("{steer_deg:+}D")
+    };
+    let hud_right = format!("CAM:{sig_str} STR:{steer_str}");
+    let hud_w = Canvas::text_width(&hud_right, 1);
+    canvas.draw_text(
+        CMU_W.saturating_sub(hud_w + 14),
+        17,
+        &hud_right,
+        1,
+        0x9AD8FF,
+    );
 
     // Bottom FMVSS 111 safety banner
     canvas.fill_rect(0, CMU_H - 34, CMU_W, 34, 0x10141C);
-    canvas.draw_text(
-        180,
-        CMU_H - 24,
-        "CHECK SURROUNDINGS FOR SAFETY",
-        2,
-        0xF5D042,
-    );
+    let safety_msg = "CHECK SURROUNDINGS FOR SAFETY";
+    let safety_x = CMU_W.saturating_sub(Canvas::text_width(safety_msg, 2)) / 2;
+    canvas.draw_text(safety_x, CMU_H - 24, safety_msg, 2, 0xF5D042);
 }
 
 /// Render virtual CMU standby screen when `$MZD_SIM_DISPLAY_SHM` has `seq == 0`.
@@ -509,5 +521,51 @@ mod tests {
                 *ch as char
             );
         }
+    }
+
+    #[test]
+    fn reverse_test_card_color_bars_span_full_width_edge_to_edge() {
+        let snap = MzdStateShm {
+            camera_sig_state: CameraSignalState::Locked as u8,
+            ..MzdStateShm::default()
+        };
+        let mut fb = vec![0u32; CMU_W * CMU_H];
+        render_reverse_test_card(&mut fb, &snap);
+
+        let bar_y = 100;
+        assert_eq!(fb[bar_y * CMU_W], 0xC0C0C0, "left edge must be silver bar");
+        assert_eq!(
+            fb[bar_y * CMU_W + (CMU_W - 1)],
+            0x2B48B8,
+            "right edge must be blue bar (no dark right gap)"
+        );
+    }
+
+    #[test]
+    fn reverse_test_card_guidelines_are_static_and_symmetric_across_steering() {
+        let mut snap0 = MzdStateShm {
+            camera_sig_state: CameraSignalState::Locked as u8,
+            steering_deg_x10: 0,
+            ..MzdStateShm::default()
+        };
+        let mut fb0 = vec![0u32; CMU_W * CMU_H];
+        render_reverse_test_card(&mut fb0, &snap0);
+
+        snap0.steering_deg_x10 = 280; // +28.0 deg
+        let mut fb28 = vec![0u32; CMU_W * CMU_H];
+        render_reverse_test_card(&mut fb28, &snap0);
+
+        // Lower OEM guideline zone (y = 200..445) must remain straight & static.
+        assert_eq!(
+            &fb0[200 * CMU_W..445 * CMU_W],
+            &fb28[200 * CMU_W..445 * CMU_W],
+            "OEM Gen-1 camera guidelines must stay static regardless of steering angle"
+        );
+        // Top HUD strip (y = 0..42) must still reflect live steering telemetry.
+        assert_ne!(
+            &fb0[0..42 * CMU_W],
+            &fb28[0..42 * CMU_W],
+            "HUD telemetry strip must still update with live steering angle"
+        );
     }
 }

@@ -12,7 +12,7 @@ use iced::border::{self, Radius};
 use iced::font::{Family, Weight};
 use iced::theme::Palette;
 use iced::widget::{button, container, slider, toggler};
-use iced::{Background, Border, Color, Font, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Font, Shadow, Theme};
 
 // ---------------------------------------------------------------------------
 // Palette Constants (Dark-Obsidian Automotive Instrument Surface)
@@ -117,6 +117,9 @@ pub fn chassis_style(_theme: &Theme) -> container::Style {
 }
 
 pub fn bezel_style(_theme: &Theme) -> container::Style {
+    // Keep `Shadow::default()` (alpha == 0): `iced_tiny_skia 0.14` renders quad shadows via
+    // an unclipped per-pixel CPU SDF pixmap, which corrupts partial-damage Wayland `wl_shm`
+    // buffers and stalls HiDPI frames. Use crisp architectural borders instead.
     container::Style {
         background: Some(Background::Color(BG_BEZEL)),
         border: Border {
@@ -124,11 +127,7 @@ pub fn bezel_style(_theme: &Theme) -> container::Style {
             width: 1.5,
             radius: Radius::from(14.0),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(TEXT_PRIMARY),
         snap: true,
     }
@@ -155,11 +154,7 @@ pub fn card_style(_theme: &Theme) -> container::Style {
             width: 1.0,
             radius: Radius::from(12.0),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.30),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 8.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(TEXT_PRIMARY),
         snap: true,
     }
@@ -397,11 +392,7 @@ pub fn primary_action_style(_theme: &Theme, status: button::Status) -> button::S
             width: 1.0,
             radius: Radius::from(9.0),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.118, 0.329, 0.569, 0.35),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 8.0,
-        },
+        shadow: Shadow::default(),
         snap: true,
     }
 }

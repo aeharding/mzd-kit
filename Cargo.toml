@@ -41,3 +41,13 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Keep `mzd-vm --gui` software HiDPI rasterization responsive even under `cargo run` (dev profile).
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.iced_tiny_skia]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 2
