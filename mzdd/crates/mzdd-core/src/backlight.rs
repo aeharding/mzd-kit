@@ -423,6 +423,15 @@ impl BacklightController {
         false
     }
 
+    /// Wake screen cleanly when ACC transitions OFF -> ON if dimmed/blanked during ACC-OFF hold.
+    pub fn on_acc_on(&mut self, now_ms: u64) -> bool {
+        if self.screen_off && !self.stealth_dark && !self.reverse_active {
+            self.wake("acc_on", now_ms);
+            return true;
+        }
+        false
+    }
+
     /// Wake screen for upcoming navigation maneuver if `wake_for_nav` is enabled.
     pub fn on_nav_maneuver(&mut self, now_ms: u64) -> bool {
         if self.wake_for_nav && self.screen_off && !self.stealth_dark && !self.reverse_active {

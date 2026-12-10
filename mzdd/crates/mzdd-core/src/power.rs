@@ -4,15 +4,25 @@
 //! and Double-Checked Fail-Closed Lifecycle Safety Interlocks.
 
 use mzd_protocol::{
-    CarKey, HalEvent, IgnitionState, InterlockBlock, PowerPhase, ShutdownReason,
-    BATTERY_FRESH_TTL_MS, ESCAPE_HATCH_HOLD_MS, GUEST_QUIESCE_BUDGET_MS, MAX_PLAUSIBLE_BATTERY_MV,
-    MAX_POWER_HOLD_MS, VIP_POWER_CUT_CEILING_MS,
+    CarKey, HalEvent, IgnitionState, InterlockBlock, ShutdownReason, BATTERY_FRESH_TTL_MS,
+    ESCAPE_HATCH_HOLD_MS, GUEST_QUIESCE_BUDGET_MS, MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS,
+    UNCALIBRATED_POWER_HOLD_MS as PROTO_UNCALIBRATED_POWER_HOLD_MS, VIP_POWER_CUT_CEILING_MS,
+};
+pub use mzd_protocol::{
+    PowerPhase, CRITICAL_BATTERY_MV, LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV,
+    MIN_PLAUSIBLE_BATTERY_MV,
 };
 use std::fs;
 use std::path::Path;
 
 pub const ACC_OFF_DEBOUNCE_MS: u64 = 6_000;
 pub const PREWAKE_DEFAULT_HOLD_MS: u64 = 30_000;
+/// Consecutive samples `< LOW_BATTERY_CUTOFF_MV` required before ending ACC-OFF power hold.
+pub const LOW_BATTERY_DEBOUNCE_SAMPLES: u8 = 2;
+/// Conservative ACC-OFF power-hold ceiling (`45 s`) when calibrated ATOD telemetry has not been
+/// observed (strictly inside Mazda Gen-1's `53 s` VIP hardware power-cut ceiling).
+pub const UNCALIBRATED_POWER_HOLD_MS: u64 = PROTO_UNCALIBRATED_POWER_HOLD_MS as u64;
+/// Minimum safe battery voltage (`11.8 V`) required for flash-writing lifecycle interlocks.
 pub const MIN_SAFE_BATTERY_MV: u16 = 11_800;
 pub const VIP_ALIVE_MAX_AGE_MS: u64 = 5_000;
 pub const BATTERY_MAX_AGE_MS: u64 = BATTERY_FRESH_TTL_MS as u64;
@@ -59,13 +69,19 @@ pub struct PowerSupervisor {
     pub ignition: IgnitionState,
     pub battery_mv: Option<u16>,
     pub battery_ts_ms: Option<u64>,
+    battery_seen_calibrated: bool,
+    low_voltage_streak: u8,
     pub prewake_active: bool,
     pub stealth_dark: bool,
     pub quiescing: bool,
+    quiesce_reason: Option<ShutdownReason>,
     pub safe_shutdown_seen: bool,
+    deferred_shutdown_reason: Option<ShutdownReason>,
     prewake_since_ms: Option<u64>,
     acc_off_since_ms: Option<u64>,
-    client_hold_since_ms: Option<u64>,
+    client_hold_requested: bool,
+    post_drive_hold_since_ms: Option<u64>,
+    post_drive_hold_battery_anchor_ms: Option<u64>,
     quiesce_started_ms: Option<u64>,
     guest_powerdown_acked: bool,
     powerdown_sent: bool,
@@ -85,27 +101,48 @@ impl PowerSupervisor {
             },
             battery_mv: None,
             battery_ts_ms: None,
+            battery_seen_calibrated: false,
+            low_voltage_streak: 0,
             prewake_active: prewake_boot,
             stealth_dark: prewake_boot,
             quiescing: false,
+            quiesce_reason: None,
             safe_shutdown_seen: false,
+            deferred_shutdown_reason: None,
             prewake_since_ms: prewake_boot.then_some(0),
             acc_off_since_ms: (!cfg.init_acc_on && !prewake_boot).then_some(0),
-            client_hold_since_ms: None,
+            client_hold_requested: false,
+            post_drive_hold_since_ms: None,
+            post_drive_hold_battery_anchor_ms: None,
             quiesce_started_ms: None,
             guest_powerdown_acked: false,
             powerdown_sent: false,
-            hw_power_hold: prewake_boot,
+            hw_power_hold: prewake_boot || cfg.init_acc_on,
         }
     }
 
-    pub fn on_battery_mv(&mut self, mv: u16, now_ms: u64) -> Option<u16> {
-        if mv == 0 || mv > MAX_PLAUSIBLE_BATTERY_MV {
-            return None;
+    pub fn power_phase(&self) -> PowerPhase {
+        if self.powerdown_sent {
+            PowerPhase::PoweringDown
+        } else if self.quiescing {
+            PowerPhase::Quiescing
+        } else if self.acc_on {
+            PowerPhase::Running
+        } else if self.prewake_active {
+            PowerPhase::PreWake
+        } else if self.client_hold_requested && self.post_drive_hold_since_ms.is_some() {
+            PowerPhase::PowerHold
+        } else {
+            PowerPhase::AccOffDebounce
         }
-        self.battery_mv = Some(mv);
-        self.battery_ts_ms = Some(now_ms);
-        Some(mv)
+    }
+
+    pub fn is_power_hold_active(&self) -> bool {
+        self.hw_power_hold
+    }
+
+    pub fn is_post_drive_hold_active(&self) -> bool {
+        self.client_hold_requested && !self.acc_on && self.post_drive_hold_since_ms.is_some()
     }
 
     pub fn is_battery_fresh(&self, now_ms: u64) -> bool {
@@ -115,34 +152,92 @@ impl PowerSupervisor {
         }
     }
 
+    pub fn is_battery_calibrated(&self) -> bool {
+        self.battery_seen_calibrated
+    }
+
+    pub fn low_voltage_streak(&self) -> u8 {
+        self.low_voltage_streak
+    }
+
+    pub fn has_deferred_shutdown(&self) -> bool {
+        self.deferred_shutdown_reason.is_some()
+    }
+
+    pub fn hw_power_hold(&self) -> bool {
+        self.hw_power_hold
+    }
+
+    pub fn on_battery_mv(&mut self, mv: u16, now_ms: u64) -> Option<u16> {
+        let (accepted, _) = self.on_battery_sample(mv, now_ms, false);
+        accepted
+    }
+
+    /// Ingest a calibrated 12 V rail sample (`mV`), enforcing fail-closed plausibility bounds
+    /// (`5_000..=20_000 mV`) and ACC-OFF battery protection:
+    /// - Implausible samples (`< 5 V` or `> 20 V`, e.g. CAN SNA `0xFFFF`) are rejected fail-closed
+    ///   and NEVER refresh `battery_ts_ms` or reset `low_voltage_streak`.
+    /// - Single-sample critical cutoff (`<= 11_500 mV`) immediately ends ACC-OFF hold/quiesce
+    ///   (deferred if hardware Reverse is active).
+    /// - Sustained low-voltage cutoff (`< 11_900 mV` across 2 consecutive samples with `+150 mV`
+    ///   recovery hysteresis `>= 12_050 mV`) cleanly ends ACC-OFF `CmdPowerHold`.
+    pub fn on_battery_sample(
+        &mut self,
+        mv: u16,
+        now_ms: u64,
+        reverse_active: bool,
+    ) -> (Option<u16>, Vec<PowerAction>) {
+        if !(MIN_PLAUSIBLE_BATTERY_MV..=MAX_PLAUSIBLE_BATTERY_MV).contains(&mv) {
+            return (None, Vec::new());
+        }
+        self.battery_mv = Some(mv);
+        self.battery_ts_ms = Some(now_ms);
+        self.battery_seen_calibrated = true;
+
+        if self.acc_on {
+            self.low_voltage_streak = 0;
+            return (Some(mv), Vec::new());
+        }
+
+        let mut actions = Vec::new();
+        if mv <= CRITICAL_BATTERY_MV {
+            if reverse_active {
+                self.deferred_shutdown_reason = Some(ShutdownReason::LowVoltage);
+            } else if self.quiescing && !self.powerdown_sent {
+                // Already quiescing when rail hits critical <= 11.5 V: yield power hold immediately.
+                actions.extend(self.finish_powerdown());
+            } else if !self.powerdown_sent {
+                self.release_client_hold_state();
+                actions.extend(self.begin_quiesce(ShutdownReason::LowVoltage, now_ms));
+            }
+            return (Some(mv), actions);
+        }
+
+        if self.is_post_drive_hold_active()
+            && !reverse_active
+            && !self.quiescing
+            && !self.powerdown_sent
+        {
+            if mv < LOW_BATTERY_CUTOFF_MV {
+                self.low_voltage_streak = self.low_voltage_streak.saturating_add(1);
+                if self.low_voltage_streak >= LOW_BATTERY_DEBOUNCE_SAMPLES {
+                    self.release_client_hold_state();
+                    actions.extend(self.begin_quiesce(ShutdownReason::LowVoltage, now_ms));
+                }
+            } else if mv >= LOW_BATTERY_CUTOFF_MV.saturating_add(LOW_BATTERY_HYSTERESIS_MV) {
+                self.low_voltage_streak = 0;
+            }
+        }
+
+        (Some(mv), actions)
+    }
+
     pub fn is_battery_fresh_and_safe(&self, now_ms: u64) -> bool {
         match (self.battery_mv, self.battery_ts_ms) {
             (Some(mv), Some(ts)) => {
                 mv >= MIN_SAFE_BATTERY_MV && now_ms.saturating_sub(ts) <= BATTERY_MAX_AGE_MS
             }
             _ => false,
-        }
-    }
-
-    pub fn is_power_hold_active(&self) -> bool {
-        self.hw_power_hold
-    }
-
-    pub fn power_phase(&self) -> PowerPhase {
-        if self.powerdown_sent {
-            PowerPhase::PoweringDown
-        } else if self.quiescing {
-            PowerPhase::Quiescing
-        } else if self.prewake_active {
-            PowerPhase::PreWake
-        } else if self.acc_on {
-            PowerPhase::Running
-        } else if self.client_hold_since_ms.is_some() {
-            PowerPhase::PowerHold
-        } else if self.acc_off_since_ms.is_some() {
-            PowerPhase::AccOffDebounce
-        } else {
-            PowerPhase::Running
         }
     }
 
@@ -159,14 +254,33 @@ impl PowerSupervisor {
     }
 
     pub fn on_acc_changed(&mut self, on: bool, now_ms: u64) -> Vec<PowerAction> {
-        if self.acc_on == on && !(on && self.prewake_active) {
+        self.on_acc_changed_with_reverse(on, now_ms, false)
+    }
+
+    pub fn on_acc_changed_with_reverse(
+        &mut self,
+        on: bool,
+        now_ms: u64,
+        reverse_active: bool,
+    ) -> Vec<PowerAction> {
+        if self.acc_on == on
+            && !(on && (self.prewake_active || self.stealth_dark || self.quiescing))
+        {
             return Vec::new();
         }
+        let was_acc_on = self.acc_on;
+        let was_quiescing = self.quiescing;
         self.acc_on = on;
         let mut actions = Vec::new();
         if on {
             self.acc_off_since_ms = None;
+            self.post_drive_hold_since_ms = None;
+            self.post_drive_hold_battery_anchor_ms = None;
+            self.low_voltage_streak = 0;
+            self.deferred_shutdown_reason = None;
+            self.safe_shutdown_seen = false;
             self.quiescing = false;
+            self.quiesce_reason = None;
             self.quiesce_started_ms = None;
             self.guest_powerdown_acked = false;
             self.powerdown_sent = false;
@@ -179,13 +293,31 @@ impl PowerSupervisor {
                     stealth_muted: false,
                 });
             }
-            if !self.hw_power_hold {
+            if !self.hw_power_hold || !was_acc_on || was_quiescing {
                 self.hw_power_hold = true;
                 actions.push(PowerAction::SetPowerHold(true));
             }
         } else {
             self.ignition = IgnitionState::Off;
             self.acc_off_since_ms.get_or_insert(now_ms);
+            self.low_voltage_streak = 0;
+            if self.is_battery_fresh(now_ms)
+                && self.battery_mv.is_some_and(|mv| mv <= CRITICAL_BATTERY_MV)
+            {
+                if reverse_active {
+                    self.deferred_shutdown_reason = Some(ShutdownReason::LowVoltage);
+                } else {
+                    self.release_client_hold_state();
+                    actions.extend(self.begin_quiesce(ShutdownReason::LowVoltage, now_ms));
+                }
+            } else if self.client_hold_requested && !reverse_active {
+                self.post_drive_hold_since_ms.get_or_insert(now_ms);
+                self.post_drive_hold_battery_anchor_ms.get_or_insert(now_ms);
+                if !self.hw_power_hold {
+                    self.hw_power_hold = true;
+                    actions.push(PowerAction::SetPowerHold(true));
+                }
+            }
         }
         actions
     }
@@ -217,42 +349,151 @@ impl PowerSupervisor {
     }
 
     pub fn on_safe_shutdown(&mut self, now_ms: u64) -> Vec<PowerAction> {
+        self.on_safe_shutdown_with_reverse(now_ms, false)
+    }
+
+    /// Handle VIP `MSG_SAFE_SHUTDOWN` (`0x00e1`). Inhibited while Reverse is engaged (deferred
+    /// until Reverse exits, and cancelled if ACC returns ON before Reverse disengages).
+    pub fn on_safe_shutdown_with_reverse(
+        &mut self,
+        now_ms: u64,
+        reverse_active: bool,
+    ) -> Vec<PowerAction> {
         self.safe_shutdown_seen = true;
+        if reverse_active {
+            self.deferred_shutdown_reason = Some(ShutdownReason::LowVoltage);
+            if !self.hw_power_hold {
+                self.hw_power_hold = true;
+                return vec![PowerAction::SetPowerHold(true)];
+            }
+            return Vec::new();
+        }
+        self.release_client_hold_state();
         self.begin_quiesce(ShutdownReason::LowVoltage, now_ms)
     }
 
     pub fn set_client_power_hold(&mut self, hold: bool, now_ms: u64) -> Vec<PowerAction> {
+        self.set_client_power_hold_checked(hold, now_ms, false)
+            .unwrap_or_default()
+    }
+
+    /// Assert or release Guest `CmdPowerHold`.
+    /// - Releasing power hold while Reverse is engaged fails closed with `InhibitedByReverse`.
+    /// - Asserting `hold = true` while `acc_on == true` arms post-drive hold without starting
+    ///   the ACC-OFF timer until ACC actually transitions OFF.
+    /// - Releasing `hold = false` while `!acc_on` initiates clean quiesce (`EmitShutdown` ->
+    ///   `PowerdownReady`) instead of dropping `hw_power_hold` before storage flush.
+    pub fn set_client_power_hold_checked(
+        &mut self,
+        hold: bool,
+        now_ms: u64,
+        reverse_active: bool,
+    ) -> Result<Vec<PowerAction>, mzd_protocol::AckStatus> {
+        if !hold && reverse_active {
+            return Err(mzd_protocol::AckStatus::InhibitedByReverse);
+        }
         let mut actions = Vec::new();
         if hold {
-            self.client_hold_since_ms.get_or_insert(now_ms);
+            self.client_hold_requested = true;
+            if !self.acc_on && !reverse_active && !self.quiescing && !self.powerdown_sent {
+                if self.is_battery_fresh(now_ms)
+                    && self.battery_mv.is_some_and(|mv| mv <= CRITICAL_BATTERY_MV)
+                {
+                    self.release_client_hold_state();
+                    actions.extend(self.begin_quiesce(ShutdownReason::LowVoltage, now_ms));
+                    return Ok(actions);
+                }
+                self.post_drive_hold_since_ms.get_or_insert(now_ms);
+                self.post_drive_hold_battery_anchor_ms.get_or_insert(now_ms);
+            }
             if !self.hw_power_hold {
                 self.hw_power_hold = true;
                 actions.push(PowerAction::SetPowerHold(true));
             }
         } else {
-            self.client_hold_since_ms = None;
-            if !self.acc_on && !self.prewake_active && self.hw_power_hold {
-                self.hw_power_hold = false;
-                actions.push(PowerAction::SetPowerHold(false));
+            let was_holding_post_drive = self.is_post_drive_hold_active();
+            self.release_client_hold_state();
+            if !self.acc_on && !self.prewake_active && !self.quiescing && !self.powerdown_sent {
+                let debounce_elapsed = self
+                    .acc_off_since_ms
+                    .is_some_and(|t0| now_ms.saturating_sub(t0) >= ACC_OFF_DEBOUNCE_MS);
+                if was_holding_post_drive || debounce_elapsed {
+                    actions.extend(self.begin_quiesce(ShutdownReason::AccOff, now_ms));
+                }
             }
+        }
+        Ok(actions)
+    }
+
+    pub fn on_guest_powerdown_ready(&mut self) -> Vec<PowerAction> {
+        self.on_guest_powerdown_ready_checked(false)
+            .unwrap_or_default()
+    }
+
+    /// Guest confirmed `$MZD_GUEST_DIR` flush complete (`CmdPowerdownReady`).
+    /// Fails closed with `InhibitedByReverse` if Reverse is active.
+    pub fn on_guest_powerdown_ready_checked(
+        &mut self,
+        reverse_active: bool,
+    ) -> Result<Vec<PowerAction>, mzd_protocol::AckStatus> {
+        if reverse_active {
+            return Err(mzd_protocol::AckStatus::InhibitedByReverse);
+        }
+        self.guest_powerdown_acked = true;
+        if self.quiescing && !self.powerdown_sent {
+            Ok(self.finish_powerdown())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Synchronize power safety state on hardware Reverse engage / release transitions.
+    pub fn on_reverse_changed(&mut self, engaged: bool, now_ms: u64) -> Vec<PowerAction> {
+        let mut actions = Vec::new();
+        if engaged {
+            if self.quiescing && !self.powerdown_sent {
+                let reason = self.quiesce_reason.unwrap_or(if self.safe_shutdown_seen {
+                    ShutdownReason::LowVoltage
+                } else {
+                    ShutdownReason::AccOff
+                });
+                self.deferred_shutdown_reason.get_or_insert(reason);
+                self.quiescing = false;
+                self.quiesce_reason = None;
+                self.quiesce_started_ms = None;
+                self.guest_powerdown_acked = false;
+            }
+            if !self.hw_power_hold {
+                self.hw_power_hold = true;
+                actions.push(PowerAction::SetPowerHold(true));
+            }
+        } else if let Some(reason) = self.deferred_shutdown_reason.take() {
+            self.release_client_hold_state();
+            actions.extend(self.begin_quiesce(reason, now_ms));
+        } else if self.acc_on {
+            // Normal driving resumes cleanly after Reverse exit.
+        } else if self.client_hold_requested && !self.quiescing && !self.powerdown_sent {
+            self.post_drive_hold_since_ms.get_or_insert(now_ms);
+            self.post_drive_hold_battery_anchor_ms.get_or_insert(now_ms);
+        } else if !self.prewake_active && !self.quiescing && !self.powerdown_sent {
+            self.acc_off_since_ms.get_or_insert(now_ms);
         }
         actions
     }
 
-    pub fn on_guest_powerdown_ready(&mut self) -> Vec<PowerAction> {
-        self.guest_powerdown_acked = true;
-        if self.quiescing && !self.powerdown_sent {
-            self.finish_powerdown()
-        } else {
-            Vec::new()
-        }
+    fn release_client_hold_state(&mut self) {
+        self.client_hold_requested = false;
+        self.post_drive_hold_since_ms = None;
+        self.post_drive_hold_battery_anchor_ms = None;
+        self.low_voltage_streak = 0;
     }
 
     fn begin_quiesce(&mut self, reason: ShutdownReason, now_ms: u64) -> Vec<PowerAction> {
-        if self.quiescing {
+        if self.quiescing || self.powerdown_sent {
             return Vec::new();
         }
         self.quiescing = true;
+        self.quiesce_reason = Some(reason);
         self.prewake_active = false;
         self.quiesce_started_ms = Some(now_ms);
         self.guest_powerdown_acked = false;
@@ -264,7 +505,8 @@ impl PowerSupervisor {
 
     fn finish_powerdown(&mut self) -> Vec<PowerAction> {
         self.powerdown_sent = true;
-        self.client_hold_since_ms = None;
+        self.quiesce_reason = None;
+        self.release_client_hold_state();
         let mut actions = vec![PowerAction::SignalPowerdownReady];
         if self.hw_power_hold {
             self.hw_power_hold = false;
@@ -277,9 +519,18 @@ impl PowerSupervisor {
         let mut actions = Vec::new();
 
         if reverse_active {
-            self.acc_off_since_ms = None;
-            self.quiescing = false;
-            self.quiesce_started_ms = None;
+            if self.quiescing && !self.powerdown_sent {
+                let reason = self.quiesce_reason.unwrap_or(if self.safe_shutdown_seen {
+                    ShutdownReason::LowVoltage
+                } else {
+                    ShutdownReason::AccOff
+                });
+                self.deferred_shutdown_reason.get_or_insert(reason);
+                self.quiescing = false;
+                self.quiesce_reason = None;
+                self.quiesce_started_ms = None;
+                self.guest_powerdown_acked = false;
+            }
             if !self.hw_power_hold {
                 self.hw_power_hold = true;
                 actions.push(PowerAction::SetPowerHold(true));
@@ -287,10 +538,32 @@ impl PowerSupervisor {
             return actions;
         }
 
-        if let Some(hold_t0) = self.client_hold_since_ms {
-            if now_ms.saturating_sub(hold_t0) >= u64::from(MAX_POWER_HOLD_MS) {
-                self.client_hold_since_ms = None;
+        if let Some(reason) = self.deferred_shutdown_reason.take() {
+            self.release_client_hold_state();
+            actions.extend(self.begin_quiesce(reason, now_ms));
+        }
+
+        // Bounded ACC-OFF post-drive power hold (ONLY while !acc_on — never fires while driving!)
+        if !self.acc_on && self.client_hold_requested && !self.quiescing && !self.powerdown_sent {
+            let hold_t0 = *self.post_drive_hold_since_ms.get_or_insert(now_ms);
+            let anchor_ms = *self
+                .post_drive_hold_battery_anchor_ms
+                .get_or_insert(hold_t0);
+            let cap = if self.battery_seen_calibrated {
+                u64::from(MAX_POWER_HOLD_MS)
+            } else {
+                UNCALIBRATED_POWER_HOLD_MS
+            }
+            .min(u64::from(VIP_POWER_CUT_CEILING_MS));
+            if now_ms.saturating_sub(hold_t0) >= cap {
+                self.release_client_hold_state();
                 actions.extend(self.begin_quiesce(ShutdownReason::AccOff, now_ms));
+            } else if self.battery_seen_calibrated {
+                let last_atod = self.battery_ts_ms.unwrap_or(0).max(anchor_ms);
+                if now_ms.saturating_sub(last_atod) >= BATTERY_MAX_AGE_MS {
+                    self.release_client_hold_state();
+                    actions.extend(self.begin_quiesce(ShutdownReason::LowVoltage, now_ms));
+                }
             }
         }
 
@@ -316,8 +589,9 @@ impl PowerSupervisor {
 
         if !self.acc_on
             && !self.prewake_active
-            && self.client_hold_since_ms.is_none()
+            && !self.client_hold_requested
             && !self.quiescing
+            && !self.powerdown_sent
         {
             if let Some(off_t0) = self.acc_off_since_ms {
                 if now_ms.saturating_sub(off_t0) >= ACC_OFF_DEBOUNCE_MS {

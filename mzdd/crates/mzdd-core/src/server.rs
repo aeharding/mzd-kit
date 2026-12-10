@@ -366,7 +366,12 @@ impl MzdRuntimeServer {
     }
 
     pub fn publish_shm(&mut self) {
-        let snap = self.engine.snapshot(self.monotonic_ms());
+        let now_ms = self.monotonic_ms();
+        self.publish_shm_at(now_ms);
+    }
+
+    pub fn publish_shm_at(&mut self, now_ms: u64) {
+        let snap = self.engine.snapshot(now_ms);
         self.shm.publish(&snap);
     }
 
@@ -425,6 +430,11 @@ impl MzdRuntimeServer {
     /// Dispatch and consume IPC-facing outputs (`input_events`, `hal_events`, `healthy_file_state`,
     /// `persist_hw_prefs`, `sync_guest_storage`) exactly ONCE and publish updated `state.shm`.
     pub fn dispatch_outputs(&mut self, out: &mut EngineStepOutput) {
+        let now_ms = self.monotonic_ms();
+        self.dispatch_outputs_at(out, now_ms);
+    }
+
+    pub fn dispatch_outputs_at(&mut self, out: &mut EngineStepOutput, now_ms: u64) {
         if let Some(healthy) = out.healthy_file_state.take() {
             let _ = sync_healthy_sentinel(&self.run_dir, healthy);
         }
@@ -445,7 +455,7 @@ impl MzdRuntimeServer {
             out.sync_guest_storage = false;
             let _ = sync_guest_directory(&self.guest_dir);
         }
-        self.publish_shm();
+        self.publish_shm_at(now_ms);
     }
 
     /// Wait via persistent `epoll` + `eventfd` on Linux (1 syscall, zero allocs) or stack `poll(2)`.
@@ -501,6 +511,12 @@ impl MzdRuntimeServer {
         self.poll_sockets_with(|| {})
     }
 
+    /// Deterministic virtual-clock variant of [`Self::poll_sockets`] for hardware-level &
+    /// trace-replay test harnesses asserting exact `/run/mzd/*` timing without sleeping.
+    pub fn poll_sockets_at(&mut self, now_ms: u64) -> EngineStepOutput {
+        self.poll_sockets_with_at(now_ms, || {})
+    }
+
     /// Poll all client sockets, invoking `on_yield_drm` synchronously when a command yields
     /// DRM failover (`drm_failover_changed == Some(false)`) STRICTLY BEFORE clearing
     /// `STATE_FLAG_DRM_FAILOVER` in `state.shm` or sending `Ack::Ok`.
@@ -534,7 +550,7 @@ impl MzdRuntimeServer {
                         if let Some(healthy) = step.healthy_file_state.take() {
                             let _ = sync_healthy_sentinel(&self.run_dir, healthy);
                         }
-                        self.publish_shm();
+                        self.publish_shm_at(now_ms);
                         let mut send_failed = false;
                         for ev in step.unicast_events.drain(..) {
                             if self.clients[idx].conn.send_event(ev).is_err() {
@@ -600,8 +616,16 @@ impl MzdRuntimeServer {
         }
     }
 
-    pub fn poll_sockets_with(&mut self, mut on_yield_drm: impl FnMut()) -> EngineStepOutput {
+    pub fn poll_sockets_with(&mut self, on_yield_drm: impl FnMut()) -> EngineStepOutput {
         let now_ms = self.monotonic_ms();
+        self.poll_sockets_with_at(now_ms, on_yield_drm)
+    }
+
+    fn poll_sockets_with_at(
+        &mut self,
+        now_ms: u64,
+        mut on_yield_drm: impl FnMut(),
+    ) -> EngineStepOutput {
         let mut agg = EngineStepOutput::default();
 
         // 1. Poll & reap disconnected existing clients FIRST so freed slots at `MAX_HAL_CLIENTS`
@@ -657,7 +681,7 @@ impl MzdRuntimeServer {
         }
 
         // Dispatch & consume hal_events / input_events / healthy / prefs / sync_guest_storage ONCE!
-        self.dispatch_outputs(&mut agg);
+        self.dispatch_outputs_at(&mut agg, now_ms);
         agg
     }
 }

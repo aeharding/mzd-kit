@@ -1610,4 +1610,268 @@ mod tests {
         assert!(eng.snapshot(26_100).is_acc_on());
         assert!(!eng.power.quiescing);
     }
+
+    #[test]
+    fn replay_real_car_vip_post_drive_battery_reverse_and_bose_mute_unmute_trace() {
+        use mzd_protocol::{
+            AckStatus, HalCommand, HalEvent, ShutdownReason, VolumeEventOrigin,
+            GUEST_CAP_REVERSE_RENDER,
+        };
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::power::PowerPhase;
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        fn decode_wire(msg: VipMessage) -> VipMessage {
+            let raw = msg.encode();
+            match VipFrame::decode(&raw) {
+                VipFrame::Data(m) => m,
+                other => panic!("expected valid 20B VIP frame, got {other:?}"),
+            }
+        }
+
+        let mut link = VipLinkState::new();
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                bose_amp: true,
+                stock_backup_verified: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        eng.on_guest_count_changed(1, 50);
+        let (ack_r, _) = eng.handle_command_from_peer(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER,
+            },
+            Some(2001),
+            1,
+            100,
+        );
+        assert_eq!(ack_r.status, AckStatus::Ok);
+
+        // 1. VBS Ready + LastMode (FM=0x03) -> routes Bose CMUMEDIA via 0x01b4 + 0x0240
+        let _ = eng.on_bus_events(
+            &link.handle_rx(decode_wire(VipMessage::empty(MSG_VBS_READY)), 200),
+            200,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                decode_wire(VipMessage::new(
+                    MSG_LAST_MODE_STATUS,
+                    &[0x01, 0x03, 0x03, 0x03, 0x03],
+                )),
+                220,
+            ),
+            220,
+        );
+        let route_out = eng.tick(250);
+        let tx_ids: Vec<u16> = route_out
+            .bus_tx
+            .iter()
+            .map(|c| encode_hw_command(*c).msg_id)
+            .collect();
+        assert!(tx_ids.contains(&MSG_AM_SOURCE_SELECT));
+        assert!(tx_ids.contains(&MSG_AM_SET_LAST_MODE));
+
+        // 2. Bose 0x019b Media vol=18, then Guest Nav focus + HUD hold + SwcMute + HUD release:
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                decode_wire(VipMessage::new(MSG_AMP_STATUS_2, &[0x82, 0x10, 0x00, 18])),
+                300,
+            ),
+            300,
+        );
+        let _ = eng.handle_command(
+            HalCommand::SetAudioFocus {
+                stream: AudioStream::Nav,
+                active: true,
+            },
+            1_000,
+        );
+        let _ = eng.handle_command(HalCommand::SetVolumeHudHold { active: true }, 1_020);
+        let _ = eng.handle_command(
+            HalCommand::SetAudioFocus {
+                stream: AudioStream::Nav,
+                active: false,
+            },
+            1_050,
+        );
+        // Hardware SWC Mute (0x0090) during Nav hold mutes Media only & keeps Nav latched
+        let mute_out = eng.on_bus_events(
+            &link.handle_rx(decode_wire(VipMessage::new(0x0090, &[1])), 1_100),
+            1_100,
+        );
+        let mute_ui = mute_out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::VolumeUi(u) => Some(*u),
+                _ => None,
+            })
+            .expect("SwcMute VolumeUi");
+        assert_eq!(mute_ui.event_origin, VolumeEventOrigin::UserMute);
+        assert_eq!(mute_ui.display_stream, AudioStream::Media);
+        assert_eq!(mute_ui.latched_stream, AudioStream::Nav);
+        assert!(mute_ui.music_muted);
+
+        // Releasing SetVolumeHudHold(false) MUST emit exact Bose 0x0187 [0xa0, 0x4d, 0x01, 0x01]!
+        let (_, hold_rel) =
+            eng.handle_command(HalCommand::SetVolumeHudHold { active: false }, 1_200);
+        let nav_off_frames: Vec<VipMessage> = hold_rel
+            .bus_tx
+            .iter()
+            .map(|c| encode_hw_command(*c))
+            .collect();
+        assert!(nav_off_frames.contains(&VipMessage::new(
+            MSG_AM_VOLUME_MUTE,
+            &[VBS_CMD_PREFIX, 0x4d, 0x01, 0x01],
+        )));
+
+        // After sticky latch expires (1_100 + 2_500 = 3_600), Media knob CW auto-unmutes Bose!
+        let cw_out = eng.on_bus_events(
+            &link.handle_rx(
+                decode_wire(VipMessage::new(MSG_VOLUME_ROTARY_CW, &[1])),
+                4_000,
+            ),
+            4_000,
+        );
+        let cw_frames: Vec<VipMessage> = cw_out
+            .bus_tx
+            .iter()
+            .map(|c| encode_hw_command(*c))
+            .collect();
+        assert!(cw_frames.contains(&VipMessage::new(
+            MSG_AM_VOLUME_MUTE,
+            &[VBS_CMD_PREFIX, 0x24, 0x01, 0x01],
+        )));
+        assert!(cw_frames.contains(&VipMessage::new(
+            MSG_AM_VOLUME_MUTE,
+            &[VBS_CMD_PREFIX, 0x25, 19],
+        )));
+        assert!(!eng.audio.is_music_muted());
+
+        // 3. Post-drive PowerHold + real calibrated ATOD 0x0081 frames (18.367 mV/LSB + 186 mV):
+        //    Arm hold while driving at t=5_000; still Running at t=80_000 (> 50 s)!
+        let (ack_h, _) = eng.handle_command(HalCommand::PowerHold { hold: true }, 5_000);
+        assert_eq!(ack_h.status, AckStatus::Ok);
+        // ATOD raw=680 -> 12,676 mV healthy driving voltage
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                decode_wire(VipMessage::new(MSG_ATOD_RESPONSE_1, &680u16.to_le_bytes())),
+                6_000,
+            ),
+            6_000,
+        );
+        assert!(eng.tick(80_000).hal_events.is_empty());
+        assert_eq!(eng.power.power_phase(), PowerPhase::Running);
+        assert_eq!(eng.snapshot(80_000).power_phase, PowerPhase::Running as u8);
+
+        // ACC OFF via real VIP 0x0041 [0x02, 0x00] at t=85_000 -> PowerHold phase
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                decode_wire(VipMessage::new(MSG_SYS_POWER_STATE, &[0x02, 0x00])),
+                85_000,
+            ),
+            85_000,
+        );
+        assert_eq!(eng.power.power_phase(), PowerPhase::PowerHold);
+        assert_eq!(
+            eng.snapshot(85_000).power_phase,
+            PowerPhase::PowerHold as u8
+        );
+
+        // ATOD raw=634 (11,831 mV < 11.9 V) -> streak 1
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                decode_wire(VipMessage::new(MSG_ATOD_RESPONSE_1, &634u16.to_le_bytes())),
+                86_000,
+            ),
+            86_000,
+        );
+        assert_eq!(eng.power.power_phase(), PowerPhase::PowerHold);
+        assert!(eng.snapshot(86_000).is_battery_fresh());
+
+        // ATOD raw=0xFFFF (CAN SNA) + raw=643 (11,996 mV < 12,050 mV hysteresis) MUST NOT clear streak!
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                decode_wire(VipMessage::new(
+                    MSG_ATOD_RESPONSE_1,
+                    &0xffffu16.to_le_bytes(),
+                )),
+                87_000,
+            ),
+            87_000,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                decode_wire(VipMessage::new(MSG_ATOD_RESPONSE_1, &643u16.to_le_bytes())),
+                88_000,
+            ),
+            88_000,
+        );
+        assert_eq!(eng.power.low_voltage_streak(), 1);
+
+        // Engage VIP 0x00c0 Reverse (byte[3]=1, 180 ms debounce) BEFORE second low-V dip & SafeShutdown!
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                decode_wire(VipMessage::new(MSG_GPIO_STATUS, &[0, 1, 0, 1])),
+                88_500,
+            ),
+            88_500,
+        );
+        let _ = eng.tick(88_680);
+        assert!(eng.snapshot(88_680).is_reverse());
+
+        // VIP 0x00e1 SafeShutdown during Reverse -> DEFERRED (zero shutdown, PowerHold(false) rejected!)
+        let ss_out = eng.on_bus_events(
+            &link.handle_rx(decode_wire(VipMessage::empty(MSG_SAFE_SHUTDOWN)), 88_800),
+            88_800,
+        );
+        assert!(ss_out
+            .hal_events
+            .iter()
+            .all(|e| !matches!(e, HalEvent::ShutdownRequested { .. })));
+        let (ack_deny, _) = eng.handle_command(HalCommand::PowerHold { hold: false }, 88_850);
+        assert_eq!(ack_deny.status, AckStatus::InhibitedByReverse);
+
+        // Exit VIP 0x00c0 Reverse (byte[3]=0) -> deferred LowVoltage shutdown fires immediately!
+        let rev_exit = eng.on_bus_events(
+            &link.handle_rx(
+                decode_wire(VipMessage::new(MSG_GPIO_STATUS, &[0, 1, 0, 0])),
+                89_000,
+            ),
+            89_000,
+        );
+        assert!(rev_exit.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::ShutdownRequested {
+                reason: ShutdownReason::LowVoltage,
+                ..
+            }
+        )));
+        assert_eq!(eng.power.power_phase(), PowerPhase::Quiescing);
+        assert_eq!(
+            eng.snapshot(89_000).power_phase,
+            PowerPhase::Quiescing as u8
+        );
+
+        // Guest sends PowerdownReady -> exact VIP TX frames 0x0051 "1" + 0x0043 "0"!
+        let (ack_pd, pd_out) = eng.handle_command(HalCommand::PowerdownReady, 89_050);
+        assert_eq!(ack_pd.status, AckStatus::Ok);
+        let pd_frames: Vec<VipMessage> = pd_out
+            .bus_tx
+            .iter()
+            .map(|c| encode_hw_command(*c))
+            .collect();
+        assert!(pd_frames.contains(&VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, true)));
+        assert!(pd_frames.contains(&VipMessage::ascii_bool(MSG_POWER_HOLD, false)));
+        assert_eq!(eng.power.power_phase(), PowerPhase::PoweringDown);
+        assert_eq!(
+            eng.snapshot(89_050).power_phase,
+            PowerPhase::PoweringDown as u8
+        );
+        assert!(!eng.snapshot(89_050).is_power_hold_active());
+    }
 }

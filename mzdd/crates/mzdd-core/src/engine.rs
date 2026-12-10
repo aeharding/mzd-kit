@@ -763,6 +763,11 @@ impl MzdCoreEngine {
                 out.hal_events
                     .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
             }
+            let p_acts = self.power.on_reverse_changed(rev_now, now_ms);
+            if !p_acts.is_empty() {
+                self.apply_power_actions(p_acts, out);
+                out.hal_events.push(self.power.to_hal_event(now_ms));
+            }
             out.hal_events.push(HalEvent::Reverse {
                 engaged: rev_now,
                 source: self.dual_rev.primary_source(),
@@ -877,6 +882,7 @@ impl MzdCoreEngine {
                     if ev.is_l1_volume_control() {
                         if pressed {
                             if key == CarKey::SwcMute {
+                                self.audio.touch_sticky_latch(now_ms);
                                 let next_mute = !self.audio.is_music_muted();
                                 out.bus_tx.extend(self.audio.set_mute(next_mute));
                                 out.audio_hw = Some(self.audio.hw_target());
@@ -1015,8 +1021,15 @@ impl MzdCoreEngine {
                 HwBusEvent::AccChanged(on) => {
                     self.flight
                         .record(now_ms, "power", &format!("acc_changed={on}"));
-                    let acts = self.power.on_acc_changed(*on, now_ms);
+                    let was_acc = self.power.acc_on;
+                    let rev = self.dual_rev.is_effective_reverse();
+                    let acts = self.power.on_acc_changed_with_reverse(*on, now_ms, rev);
                     self.apply_power_actions(acts, &mut out);
+                    if !was_acc && *on && self.backlight.on_acc_on(now_ms) {
+                        out.desired_pwm = Some(self.effective_lvds_pwm());
+                        out.hal_events
+                            .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
+                    }
                     out.hal_events.push(self.power.to_hal_event(now_ms));
                     need_lifecycle = true;
                 }
@@ -1024,6 +1037,11 @@ impl MzdCoreEngine {
                     let prev_acc = self.power.acc_on;
                     let acts = self.power.on_ignition(*ign, now_ms);
                     self.apply_power_actions(acts, &mut out);
+                    if !prev_acc && self.power.acc_on && self.backlight.on_acc_on(now_ms) {
+                        out.desired_pwm = Some(self.effective_lvds_pwm());
+                        out.hal_events
+                            .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
+                    }
                     out.hal_events.push(self.power.to_hal_event(now_ms));
                     if self.power.acc_on != prev_acc {
                         need_lifecycle = true;
@@ -1031,7 +1049,8 @@ impl MzdCoreEngine {
                 }
                 HwBusEvent::SafeShutdown => {
                     self.flight.record(now_ms, "power", "safe_shutdown");
-                    let acts = self.power.on_safe_shutdown(now_ms);
+                    let rev = self.dual_rev.is_effective_reverse();
+                    let acts = self.power.on_safe_shutdown_with_reverse(now_ms, rev);
                     self.apply_power_actions(acts, &mut out);
                     out.hal_events.push(self.power.to_hal_event(now_ms));
                 }
@@ -1060,7 +1079,10 @@ impl MzdCoreEngine {
                     out.hal_events.push(self.vehicle_event());
                 }
                 HwBusEvent::BatteryMv(mv) => {
-                    if self.power.on_battery_mv(*mv, now_ms).is_some() {
+                    let rev = self.dual_rev.is_effective_reverse();
+                    let (accepted, acts) = self.power.on_battery_sample(*mv, now_ms, rev);
+                    if accepted.is_some() {
+                        self.apply_power_actions(acts, &mut out);
                         out.hal_events.push(self.power.to_hal_event(now_ms));
                         need_lifecycle = true;
                     }
@@ -1287,6 +1309,7 @@ impl MzdCoreEngine {
                 ok_ack("volume adjusted", true)
             }
             HalCommand::SetMute { muted } => {
+                self.audio.touch_sticky_latch(now_ms);
                 out.bus_tx.extend(self.audio.set_mute(muted));
                 out.audio_hw = Some(self.audio.hw_target());
                 out.persist_hw_prefs = true;
@@ -1308,7 +1331,7 @@ impl MzdCoreEngine {
                 ok_ack("focus updated", false)
             }
             HalCommand::SetVolumeHudHold { active } => {
-                self.audio.set_volume_hud_hold(active);
+                out.bus_tx.extend(self.audio.set_volume_hud_hold(active));
                 ok_ack("volume hud hold updated", false)
             }
             HalCommand::SetEq { param, value } => match self.audio.set_eq(param, value, rev) {
@@ -1556,16 +1579,13 @@ impl MzdCoreEngine {
                 }
             }
             HalCommand::PowerHold { hold } => {
-                if !hold && rev {
-                    err_ack(
-                        AckStatus::InhibitedByReverse,
-                        "cannot release power hold in reverse",
-                    )
-                } else {
-                    let acts = self.power.set_client_power_hold(hold, now_ms);
-                    self.apply_power_actions(acts, &mut out);
-                    out.hal_events.push(self.power.to_hal_event(now_ms));
-                    ok_ack("power hold updated", false)
+                match self.power.set_client_power_hold_checked(hold, now_ms, rev) {
+                    Ok(acts) => {
+                        self.apply_power_actions(acts, &mut out);
+                        out.hal_events.push(self.power.to_hal_event(now_ms));
+                        ok_ack("power hold updated", false)
+                    }
+                    Err(status) => err_ack(status, "power hold release inhibited in reverse"),
                 }
             }
             HalCommand::GuestReady { caps } => {
@@ -1606,20 +1626,15 @@ impl MzdCoreEngine {
                 self.evaluate_drm_failover(now_ms, &mut out);
                 ok_ack("normal mode signaled", false)
             }
-            HalCommand::PowerdownReady => {
-                if rev {
-                    err_ack(
-                        AckStatus::InhibitedByReverse,
-                        "powerdown inhibited in reverse",
-                    )
-                } else {
-                    let acts = self.power.on_guest_powerdown_ready();
+            HalCommand::PowerdownReady => match self.power.on_guest_powerdown_ready_checked(rev) {
+                Ok(acts) => {
                     self.apply_power_actions(acts, &mut out);
                     out.hal_events.push(self.power.to_hal_event(now_ms));
                     self.flight.record(now_ms, "power", "guest PowerdownReady");
                     ok_ack("powerdown ready recorded", false)
                 }
-            }
+                Err(status) => err_ack(status, "powerdown inhibited in reverse"),
+            },
             HalCommand::GuestHeartbeat { .. } => {
                 if !self.is_authorized_primary_guest(client_id, peer_pid) {
                     err_ack(
@@ -1726,10 +1741,17 @@ impl MzdCoreEngine {
                 self.sync_reverse_change(now_ms, out);
             }
             SimInject::Acc { on, ignition } => {
+                let was_acc = self.power.acc_on;
+                let rev = self.dual_rev.is_effective_reverse();
                 let acts = self.power.on_ignition(ignition, now_ms);
                 self.apply_power_actions(acts, out);
-                let acts2 = self.power.on_acc_changed(on, now_ms);
+                let acts2 = self.power.on_acc_changed_with_reverse(on, now_ms, rev);
                 self.apply_power_actions(acts2, out);
+                if !was_acc && self.power.acc_on && self.backlight.on_acc_on(now_ms) {
+                    out.desired_pwm = Some(self.effective_lvds_pwm());
+                    out.hal_events
+                        .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
+                }
                 out.hal_events.push(self.power.to_hal_event(now_ms));
                 out.hal_events.push(self.lifecycle_event(now_ms));
             }
@@ -1740,7 +1762,11 @@ impl MzdCoreEngine {
                 out.hal_events.push(self.power.to_hal_event(now_ms));
             }
             SimInject::BatteryMv { mv } => {
-                let _ = self.power.on_battery_mv(mv, now_ms);
+                let rev = self.dual_rev.is_effective_reverse();
+                let (accepted, acts) = self.power.on_battery_sample(mv, now_ms, rev);
+                if accepted.is_some() {
+                    self.apply_power_actions(acts, out);
+                }
                 out.hal_events.push(self.power.to_hal_event(now_ms));
                 out.hal_events.push(self.lifecycle_event(now_ms));
             }

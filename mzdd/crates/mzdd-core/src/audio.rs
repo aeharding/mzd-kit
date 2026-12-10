@@ -131,6 +131,17 @@ pub struct TauAudioStreamRouter {
 }
 
 impl TauAudioStreamRouter {
+    /// Returns `true` if the external amp bus is currently switched to `stream`'s channel.
+    pub const fn matches_stream(&self, stream: AudioStream) -> bool {
+        matches!(
+            (self.current, stream),
+            (TauActiveMode::Media, AudioStream::Media)
+                | (TauActiveMode::Nav, AudioStream::Nav | AudioStream::Chime)
+                | (TauActiveMode::Voice, AudioStream::Voice)
+                | (TauActiveMode::Call, AudioStream::Call)
+        )
+    }
+
     pub fn sync(
         &mut self,
         cmumedia_routed: bool,
@@ -251,6 +262,7 @@ pub struct AudioController {
     bose_amp: bool,
     eq_live_tx_enabled: bool,
     media_vol: u8,
+    remembered_media_vol: u8,
     nav_vol: u8,
     call_vol: u8,
     music_muted: bool,
@@ -289,6 +301,7 @@ impl AudioController {
             bose_amp,
             eq_live_tx_enabled: true,
             media_vol: 24,
+            remembered_media_vol: 24,
             nav_vol: 28,
             call_vol: 30,
             music_muted: false,
@@ -336,6 +349,9 @@ impl AudioController {
     pub fn apply_prefs(&mut self, prefs: &HwPrefs) {
         let max = self.max_volume();
         self.media_vol = prefs.media_vol.min(max);
+        if self.media_vol > 0 {
+            self.remembered_media_vol = self.media_vol;
+        }
         self.nav_vol = prefs.nav_vol.clamp(PROMPT_MIN_VOLUME, max);
         self.call_vol = prefs.call_vol.clamp(PROMPT_MIN_VOLUME, max);
         self.music_muted = prefs.music_muted;
@@ -386,6 +402,7 @@ impl AudioController {
         self.bose_amp = bose;
         let max = self.max_volume();
         self.media_vol = self.media_vol.min(max);
+        self.remembered_media_vol = self.remembered_media_vol.min(max);
         self.nav_vol = self.nav_vol.min(max);
         self.call_vol = self.call_vol.min(max);
         if bose {
@@ -401,8 +418,24 @@ impl AudioController {
         self.stealth_muted = muted;
     }
 
-    pub fn set_volume_hud_hold(&mut self, active: bool) {
+    pub fn set_volume_hud_hold(&mut self, active: bool) -> Vec<HwBusCommand> {
         self.volume_hud_hold = active;
+        if self.bose_amp && !self.stealth_muted {
+            self.tau_router
+                .sync(self.tau_gate.routed, self.active_stream(), active)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Extend an already-active sticky prompt latch window (e.g. when `SwcMute` toggles Media mute
+    /// while Nav/Voice/Call is latched, keeping the continuous prompt latch alive).
+    pub fn touch_sticky_latch(&mut self, now_ms: u64) {
+        if let Some((s, until)) = self.sticky_stream {
+            if now_ms < until || self.volume_hud_hold {
+                self.sticky_stream = Some((s, now_ms.saturating_add(STICKY_LATCH_MS)));
+            }
+        }
     }
 
     pub fn active_stream(&self) -> AudioStream {
@@ -449,7 +482,12 @@ impl AudioController {
         };
         let clamped = level.clamp(min, max);
         match stream {
-            AudioStream::Media => self.media_vol = clamped,
+            AudioStream::Media => {
+                self.media_vol = clamped;
+                if clamped > 0 || !self.music_muted {
+                    self.remembered_media_vol = clamped;
+                }
+            }
             AudioStream::Nav | AudioStream::Chime => self.nav_vol = clamped,
             AudioStream::Voice | AudioStream::Call => self.call_vol = clamped,
         }
@@ -462,14 +500,43 @@ impl AudioController {
         stream: Option<AudioStream>,
         now_ms: u64,
     ) -> Vec<HwBusCommand> {
+        self.set_volume_inner(level, stream, level > 0, now_ms)
+    }
+
+    fn set_volume_inner(
+        &mut self,
+        level: u8,
+        stream: Option<AudioStream>,
+        unmute_media: bool,
+        now_ms: u64,
+    ) -> Vec<HwBusCommand> {
         let target = stream.unwrap_or_else(|| self.latched_stream(now_ms));
         if target != AudioStream::Media && self.sticky_stream.is_some() {
             self.sticky_stream = Some((target, now_ms.saturating_add(STICKY_LATCH_MS)));
         }
         let applied = self.set_stream_vol_clamped(target, level);
+        // Stock Mazda invariant: raising Media volume auto-unmutes Media, while adjusting
+        // Nav/Voice/Call prompt volume NEVER unmutes muted Media.
+        let unmuted_media = if target == AudioStream::Media && self.music_muted && unmute_media {
+            self.music_muted = false;
+            true
+        } else {
+            false
+        };
         self.last_external_amp_stream = Some(target);
+        let target_on_bus = if self.volume_hud_hold && self.tau_gate.routed {
+            self.tau_router.matches_stream(target)
+        } else {
+            target == self.active_stream()
+        };
         let mut tx = Vec::new();
-        if self.bose_amp && !self.stealth_muted && target == self.active_stream() {
+        if self.bose_amp && !self.stealth_muted && target_on_bus {
+            if unmuted_media && self.active_stream() == AudioStream::Media {
+                tx.push(HwBusCommand::TauMute {
+                    muted: false,
+                    mute_type: MUTE_TYPE_SOFT,
+                });
+            }
             tx.push(HwBusCommand::TauVolume(applied));
         }
         tx
@@ -477,20 +544,41 @@ impl AudioController {
 
     pub fn adjust_volume(&mut self, delta: i32, now_ms: u64) -> Vec<HwBusCommand> {
         let target = self.latched_stream(now_ms);
-        let cur = i32::from(self.stream_volume(target));
+        let base_vol = if target == AudioStream::Media
+            && self.music_muted
+            && delta > 0
+            && self.media_vol == 0
+            && self.remembered_media_vol > 0
+        {
+            self.remembered_media_vol
+        } else {
+            self.stream_volume(target)
+        };
+        let cur = i32::from(base_vol);
         let next = (cur + delta).clamp(0, i32::from(self.max_volume())) as u8;
-        self.set_volume(next, Some(target), now_ms)
+        self.set_volume_inner(next, Some(target), delta > 0 && next > 0, now_ms)
     }
 
     /// Music-only mute invariant: never mutes active Nav/Voice/Call prompts.
+    /// Restores `remembered_media_vol` when unmuting if hardware reported `0` while muted.
     pub fn set_mute(&mut self, muted: bool) -> Vec<HwBusCommand> {
         self.music_muted = muted;
+        let mut restored_vol = None;
+        if !muted && self.media_vol == 0 && self.remembered_media_vol > 0 {
+            self.media_vol = self.remembered_media_vol;
+            restored_vol = Some(self.media_vol);
+        } else if self.media_vol > 0 {
+            self.remembered_media_vol = self.media_vol;
+        }
         let mut tx = Vec::new();
         if self.bose_amp && !self.stealth_muted && self.active_stream() == AudioStream::Media {
             tx.push(HwBusCommand::TauMute {
                 muted,
                 mute_type: MUTE_TYPE_SOFT,
             });
+            if let Some(v) = restored_vol {
+                tx.push(HwBusCommand::TauVolume(v));
+            }
         }
         tx
     }
@@ -547,13 +635,13 @@ impl AudioController {
         let prev_vol = self.stream_volume(stream);
         let prev_mute = self.music_muted;
 
-        if let Some(v) = volume {
-            self.set_stream_vol_clamped(stream, v);
-        }
         if let Some(m) = sw_mute {
             if stream == AudioStream::Media {
                 self.music_muted = m;
             }
+        }
+        if let Some(v) = volume {
+            self.set_stream_vol_clamped(stream, v);
         }
         if stream != AudioStream::Media {
             self.sticky_stream = Some((stream, now_ms.saturating_add(STICKY_LATCH_MS)));
