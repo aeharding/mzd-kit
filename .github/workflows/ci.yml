@@ -68,6 +68,9 @@ jobs:
       - name: Run Offline Init, Settle, Supervisor & Base Bundle Harness
         run: ./scripts/test-offline-init.sh
 
+      - name: Run Offline Automated HIL Bench Suite Tests & POSIX Lint
+        run: ./scripts/test-hil-suite.sh
+
       - name: Run Host C/C++ Daemon Unit Tests (mzd-cam & mzd-vpu)
         run: |
           TMP_BIN="$(mktemp -d /tmp/mzd-daemon-tests.XXXXXX)"

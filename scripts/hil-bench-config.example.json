@@ -1,0 +1,23 @@
+{
+  "mode": "rc",
+  "board_profile": "fastboot-emmc-boot1",
+  "kit_version": "0.2.0",
+  "uart": "/dev/ttyUSB0",
+  "cmu_ip": "192.0.2.99/24",
+  "host_ip": "192.0.2.10",
+  "iface": "wlan0",
+  "power_cmd": "bench-power --live",
+  "acc_cmd": "bench-acc --live",
+  "cam_cmd": "bench-cam --live",
+  "deploy_cmd": "bench-deploy-image --image {image} --profile {profile}",
+  "base_image_id": "hello-cmu-v1",
+  "composed_image_id": "greenlight-v1",
+  "cold_settle_s": 9,
+  "carplay_wait_s": 35,
+  "perf_sec": 30,
+  "pair_samples": 10,
+  "sleep_timeout_s": 45,
+  "require_cvbs_locked": false,
+  "require_prod_cmdline": true,
+  "require_cold_eth0": true
+}
