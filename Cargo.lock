@@ -576,6 +576,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mzd-display"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "mzd-protocol",
+]
+
+[[package]]
 name = "mzd-dmabuf-egl"
 version = "0.3.0"
 dependencies = [

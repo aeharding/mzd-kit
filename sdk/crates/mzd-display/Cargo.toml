@@ -1,0 +1,19 @@
+[package]
+name = "mzd-display"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Zero-opinion, zero-X11 display surface for mzd-kit Guests: pure 2D CPU framebuffer (Display) and direct 60 fps DRM/GBM/GLES2 + mzd-vm offscreen GL (GlDisplay)"
+keywords = ["mzd-kit", "drm", "gbm", "gles2", "embedded"]
+categories = ["embedded", "graphics", "rendering::graphics-api", "os::linux-apis"]
+readme = "README.md"
+
+[features]
+default = ["gl"]
+gl = []
+
+[dependencies]
+libc.workspace = true
+mzd-protocol = { path = "../mzd-protocol", version = "0.3.0" }

@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `mzd-display` — Zero-opinion, zero-X11 display surface for `mzd-kit` Guests.
+//!
+//! Write **one** renderer that runs identically both on real Mazda Connect Gen-1 hardware
+//! (`$MZD_DRM_DEVICE` / scanned `imx-drm` 7" LVDS `800×480 @ 60 Hz`) and on your development
+//! machine inside `mzd-vm` (`$MZD_SIM_DISPLAY_SHM`, macOS CGL or Linux surfaceless EGL —
+//! **strictly zero X11 / XWayland**):
+//!
+//! - [`Display`]: Pure 2D / CPU framebuffer (`present_xrgb8888`, `present_rgba8888`,
+//!   `drop_master`, `reclaim_master`). Zero EGL, Mesa, or `libdrm` dependencies — pure `libc`
+//!   DRM dumb-buffer ioctls on Linux and `DisplayShmGuest` under `mzd-vm`. Disable the `gl`
+//!   feature (`default-features = false`) for minimal 2D-only binaries.
+//! - [`GlDisplay`] *(feature `gl`, enabled by default)*: Direct 60 fps OpenGL ES 2.0 / offscreen
+//!   GL surface exposing `width()`, `height()`, configurable [`GlConfig`] (`depth_bits` /
+//!   `stencil_bits`), raw escape hatches (`drm_fd()`, `egl_display()`, `gbm_device()`,
+//!   `get_proc_address()` for zero-copy `mzd-dmabuf-egl` & arbitrary GLSL ES 1.00 shaders/FBOs),
+//!   **non-blocking VSync page-flip primitives** (`drm_fd()` + `begin_flip()` / `poll_flip()`),
+//!   `swap_buffers()` convenience, `drop_master()` / `reclaim_master()`, and zero hot-loop
+//!   allocations.
+//!
+//! # Pure 2D Example
+//!
+//! ```no_run
+//! use mzd_display::{Display, PIXEL_COUNT};
+//!
+//! let mut display = Display::open()?;
+//! let frame = vec![0x0013_1B29u32; PIXEL_COUNT];
+//! display.present_xrgb8888(&frame)?;
+//! # Ok::<(), mzd_display::DisplayError>(())
+//! ```
+
+pub mod display;
+pub mod drm_common;
+pub mod error;
+#[cfg(feature = "gl")]
+pub mod gl;
+
+pub use display::Display;
+pub use drm_common::{
+    compute_swap_telemetry, select_kms_card, DisplayBackendKind, DrmCardProbe, FlipSubmission,
+    PageFlipTracker, SwapTelemetry, DEFAULT_HEIGHT, DEFAULT_WIDTH, DRM_FORMAT_ARGB8888,
+    DRM_FORMAT_XRGB8888, PIXEL_COUNT, VSYNC_MISS_THRESHOLD_US,
+};
+pub use error::DisplayError;
+#[cfg(feature = "gl")]
+pub use gl::{GlConfig, GlDisplay};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drm_common::validate_drm_device_str;
+    use mzd_protocol::{DisplayShmHost, DISPLAY_SHM_PIXEL_COUNT, ENV_SIM_DISPLAY_SHM};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("mzd-display-{label}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: Option<&std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    // ── 1. KMS Discovery & Validation Tests ──────────────────────────────────
+
+    #[test]
+    fn select_kms_card_skips_etnaviv_render_node_and_prefers_lvds() {
+        // Real Mazda GC2000 boot: etnaviv probes first on card0 (0 connectors),
+        // imx-drm binds ~125 ms later on card1 (LVDS).
+        assert_eq!(
+            select_kms_card(&[
+                DrmCardProbe {
+                    card_index: 0,
+                    has_kms: false,
+                    is_lvds: false,
+                },
+                DrmCardProbe {
+                    card_index: 1,
+                    has_kms: true,
+                    is_lvds: true,
+                },
+            ]),
+            Some(1)
+        );
+
+        // Prefer LVDS even if a non-LVDS KMS card appears earlier.
+        assert_eq!(
+            select_kms_card(&[
+                DrmCardProbe {
+                    card_index: 0,
+                    has_kms: true,
+                    is_lvds: false,
+                },
+                DrmCardProbe {
+                    card_index: 2,
+                    has_kms: true,
+                    is_lvds: true,
+                },
+            ]),
+            Some(2)
+        );
+
+        // Fallback to first connected KMS card when no LVDS connector exists.
+        assert_eq!(
+            select_kms_card(&[
+                DrmCardProbe {
+                    card_index: 0,
+                    has_kms: false,
+                    is_lvds: false,
+                },
+                DrmCardProbe {
+                    card_index: 3,
+                    has_kms: true,
+                    is_lvds: false,
+                },
+            ]),
+            Some(3)
+        );
+
+        // Render-only etnaviv alone -> None (triggers bounded retry).
+        assert_eq!(
+            select_kms_card(&[DrmCardProbe {
+                card_index: 0,
+                has_kms: false,
+                is_lvds: false,
+            }]),
+            None
+        );
+    }
+
+    #[test]
+    fn validate_drm_device_env_rejects_traversal_and_non_card_paths() {
+        assert_eq!(
+            validate_drm_device_str("/dev/dri/card1"),
+            Some("/dev/dri/card1")
+        );
+        assert_eq!(
+            validate_drm_device_str("  /dev/dri/card7\n"),
+            Some("/dev/dri/card7")
+        );
+        assert_eq!(validate_drm_device_str("/dev/dri/card"), None);
+        assert_eq!(validate_drm_device_str("/dev/dri/card1/../card2"), None);
+        assert_eq!(validate_drm_device_str("/dev/dri/renderD128"), None);
+        assert_eq!(validate_drm_device_str("/tmp/fake"), None);
+        assert_eq!(validate_drm_device_str(""), None);
+    }
+
+    // ── 2. VSync Telemetry & Double-Buffer PageFlipTracker Tests ─────────────
+
+    #[test]
+    fn swap_telemetry_and_page_flip_tracker_invariants() {
+        let nominal = compute_swap_telemetry(16_664, 3_200);
+        assert!(!nominal.missed_vsync);
+        assert_eq!(nominal.frame_delta_us, 16_664);
+        assert_eq!(nominal.gpu_wait_us, 3_200);
+
+        assert!(!compute_swap_telemetry(VSYNC_MISS_THRESHOLD_US, 0).missed_vsync);
+        assert!(compute_swap_telemetry(VSYNC_MISS_THRESHOLD_US + 1, 0).missed_vsync);
+
+        let mut tracker = PageFlipTracker::<u32>::new();
+        assert!(!tracker.has_pending_flip());
+        assert_eq!(tracker.on_initial_modeset(10), None);
+
+        // Submit flip -> prior front BO (10) stays pinned until kernel VSync completion!
+        tracker.on_flip_submitted(11);
+        assert!(tracker.has_pending_flip());
+        assert_eq!(tracker.on_flip_completed(), Some(10));
+        assert!(!tracker.has_pending_flip());
+
+        // SetCrtc recovery replaces front immediately and returns superseded front.
+        assert_eq!(tracker.on_set_crtc_recovery(12), Some(11));
+
+        // Teardown with pending flip returns both BOs cleanly.
+        tracker.on_flip_submitted(13);
+        assert_eq!(tracker.take_all(), (Some(12), Some(13)));
+        assert!(!tracker.has_pending_flip());
+    }
+
+    // ── 3. Pure 2D Display (SimShm) Round-Trip & Master Yield/Reclaim Tests ──
+
+    #[test]
+    fn display_2d_auto_detects_sim_shm_presents_xrgb_rgba_and_handles_master_yield() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let dir = temp_dir("2d");
+        let shm_path = dir.join("display.shm");
+        let host = DisplayShmHost::create(&shm_path).unwrap();
+
+        let _env = EnvVarGuard::set(ENV_SIM_DISPLAY_SHM, Some(shm_path.as_os_str()));
+        let mut disp = Display::open().expect("Display::open() via $MZD_SIM_DISPLAY_SHM");
+        assert_eq!(disp.backend(), DisplayBackendKind::SimShm);
+        assert_eq!(disp.width(), DEFAULT_WIDTH);
+        assert_eq!(disp.height(), DEFAULT_HEIGHT);
+        assert_eq!(disp.device_path(), shm_path.as_path());
+        assert_eq!(disp.drm_fd(), None);
+        assert!(disp.is_master());
+
+        // Wrong slice lengths must fail closed with InvalidInput.
+        assert!(matches!(
+            disp.present_xrgb8888(&[0u32; 16]),
+            Err(DisplayError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            disp.present_rgba8888(&[0u8; 16]),
+            Err(DisplayError::InvalidInput(_))
+        ));
+
+        // Present XRGB8888 via fixed-size array coercion (`&[u32; 800 * 480]`) and verify host readback.
+        let mut xrgb = vec![0x0010_2030u32; PIXEL_COUNT];
+        xrgb[0] = 0xFFAA_BBCC;
+        xrgb[PIXEL_COUNT - 1] = 0x00DE_ADBE;
+        disp.present_xrgb8888(&xrgb).unwrap();
+
+        let mut out = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+        assert_eq!(host.read_latest_xrgb(&mut out), Some(2));
+        assert_eq!(out[0], 0x00AA_BBCC);
+        assert_eq!(out[1], 0x0010_2030);
+        assert_eq!(out[PIXEL_COUNT - 1], 0x00DE_ADBE);
+
+        // Present RGBA8888 and verify RGB channel mapping.
+        let mut rgba = vec![0u8; PIXEL_COUNT * 4];
+        rgba[0..4].copy_from_slice(&[0x12, 0x34, 0x56, 0xFF]);
+        let last = (PIXEL_COUNT - 1) * 4;
+        rgba[last..last + 4].copy_from_slice(&[0xFE, 0xDC, 0xBA, 0x80]);
+        disp.present_rgba8888(&rgba).unwrap();
+
+        assert_eq!(host.read_latest_xrgb(&mut out), Some(4));
+        assert_eq!(out[0], 0x0012_3456);
+        assert_eq!(out[PIXEL_COUNT - 1], 0x00FE_DCBA);
+
+        // Cooperative EvtYieldDrmMaster -> drop_master() -> MasterDropped -> reclaim_master().
+        disp.drop_master().unwrap();
+        assert!(!disp.is_master());
+        // Idempotent second drop_master.
+        disp.drop_master().unwrap();
+        assert!(matches!(
+            disp.present_xrgb8888(&xrgb),
+            Err(DisplayError::MasterDropped)
+        ));
+        assert!(matches!(
+            disp.present_rgba8888(&rgba),
+            Err(DisplayError::MasterDropped)
+        ));
+
+        disp.reclaim_master().unwrap();
+        assert!(disp.is_master());
+        // Idempotent second reclaim_master.
+        disp.reclaim_master().unwrap();
+        disp.present_xrgb8888(&xrgb).unwrap();
+        assert_eq!(host.read_latest_xrgb(&mut out), Some(6));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_rejects_symlink_and_missing_backend_fail_closed() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let dir = temp_dir("2d-err");
+        let valid_path = dir.join("valid.shm");
+        let _host = DisplayShmHost::create(&valid_path).unwrap();
+        let link_path = dir.join("link.shm");
+        std::os::unix::fs::symlink(&valid_path, &link_path).unwrap();
+
+        assert!(matches!(
+            Display::open_sim_shm(&link_path),
+            Err(DisplayError::Io(_))
+        ));
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _env = EnvVarGuard::set(ENV_SIM_DISPLAY_SHM, None);
+            assert!(matches!(Display::open(), Err(DisplayError::NoBackend(_))));
+            #[cfg(feature = "gl")]
+            assert!(matches!(GlDisplay::open(), Err(DisplayError::NoBackend(_))));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── 4. GlDisplay Tests (feature = "gl") ──────────────────────────────────
+
+    #[cfg(feature = "gl")]
+    #[test]
+    fn flip_rgba_rows_in_place_handles_even_and_odd_heights_without_allocs() {
+        // 2x2: row 0 = [1,2,3,4 | 5,6,7,8], row 1 = [9,10,11,12 | 13,14,15,16]
+        let mut even: Vec<u8> = (1u8..=16).collect();
+        crate::gl::flip_rgba_rows_in_place(&mut even, 2, 2);
+        assert_eq!(
+            even,
+            vec![9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+
+        // 1x3: middle row stays untouched
+        let mut odd = vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+        crate::gl::flip_rgba_rows_in_place(&mut odd, 1, 3);
+        assert_eq!(odd, vec![3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1]);
+    }
+
+    #[cfg(feature = "gl")]
+    #[test]
+    fn gl_config_validation_fails_closed() {
+        assert!(GlConfig::default().validate().is_ok());
+        assert!(GlConfig {
+            depth_bits: 24,
+            stencil_bits: 8,
+        }
+        .validate()
+        .is_ok());
+        assert!(matches!(
+            GlConfig {
+                depth_bits: 64,
+                stencil_bits: 0,
+            }
+            .validate(),
+            Err(DisplayError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            GlConfig {
+                depth_bits: 16,
+                stencil_bits: 16,
+            }
+            .validate(),
+            Err(DisplayError::InvalidInput(_))
+        ));
+    }
+
+    #[cfg(feature = "gl")]
+    #[test]
+    fn gl_display_renders_offscreen_fbo_into_display_shm_with_y_flip_and_master_handoff() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let dir = temp_dir("gl-sim");
+        let shm_path = dir.join("display.shm");
+        let host = DisplayShmHost::create(&shm_path).unwrap();
+
+        let _env = EnvVarGuard::set(ENV_SIM_DISPLAY_SHM, Some(shm_path.as_os_str()));
+        let mut disp = match GlDisplay::open_with_config(GlConfig {
+            depth_bits: 24,
+            stencil_bits: 8,
+        }) {
+            Ok(d) => d,
+            #[cfg(target_os = "linux")]
+            Err(DisplayError::LibraryLoad(msg)) => {
+                // Minimal ARMv7/Linux cross-build container without Mesa libEGL installed:
+                // verify fail-closed error cleanly instead of panicking.
+                assert!(!msg.is_empty());
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("GlDisplay::open_with_config failed unexpectedly: {e}"),
+        };
+
+        assert_eq!(disp.backend(), DisplayBackendKind::SimShm);
+        assert_eq!(disp.width(), DEFAULT_WIDTH);
+        assert_eq!(disp.height(), DEFAULT_HEIGHT);
+        assert_eq!(disp.drm_fd(), None);
+        assert_eq!(disp.gbm_device(), None);
+        assert!(!disp.renderer_info().is_empty());
+        assert!(!disp.is_flip_pending());
+        assert!(disp.is_master());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!disp.is_gles());
+            assert_eq!(disp.egl_display(), None);
+            assert_ne!(disp.default_framebuffer(), 0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(disp.is_gles());
+            assert!(disp.egl_display().is_some());
+        }
+
+        // Load minimal GL functions solely through `GlDisplay::get_proc_address()` escape hatch!
+        let load_fn = |name: &str| {
+            let p = disp.get_proc_address(name);
+            assert!(!p.is_null(), "missing GL proc: {name}");
+            p
+        };
+        let gl_clear_color: unsafe extern "C" fn(f32, f32, f32, f32) =
+            unsafe { core::mem::transmute(load_fn("glClearColor")) };
+        let gl_clear: unsafe extern "C" fn(u32) =
+            unsafe { core::mem::transmute(load_fn("glClear")) };
+        let gl_enable: unsafe extern "C" fn(u32) =
+            unsafe { core::mem::transmute(load_fn("glEnable")) };
+        let gl_disable: unsafe extern "C" fn(u32) =
+            unsafe { core::mem::transmute(load_fn("glDisable")) };
+        let gl_scissor: unsafe extern "C" fn(i32, i32, i32, i32) =
+            unsafe { core::mem::transmute(load_fn("glScissor")) };
+        let gl_get_error: unsafe extern "C" fn() -> u32 =
+            unsafe { core::mem::transmute(load_fn("glGetError")) };
+        let gl_get_integerv: unsafe extern "C" fn(u32, *mut i32) =
+            unsafe { core::mem::transmute(load_fn("glGetIntegerv")) };
+        let gl_pixel_storei: unsafe extern "C" fn(u32, i32) =
+            unsafe { core::mem::transmute(load_fn("glPixelStorei")) };
+
+        const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
+        const GL_DEPTH_BUFFER_BIT: u32 = 0x0000_0100;
+        const GL_STENCIL_BUFFER_BIT: u32 = 0x0000_0400;
+        const GL_SCISSOR_TEST: u32 = 0x0C11;
+        const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+        const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+
+        // Default framebuffer must already be bound on open(), and caller GL_PACK_ALIGNMENT
+        // must be preserved across begin_flip() / swap_buffers().
+        unsafe {
+            let mut fbo_bound: i32 = -1;
+            gl_get_integerv(GL_FRAMEBUFFER_BINDING, &mut fbo_bound);
+            assert_eq!(fbo_bound as u32, disp.default_framebuffer());
+            gl_pixel_storei(GL_PACK_ALIGNMENT, 1);
+        }
+
+        // Paint full background pure RED, then paint OpenGL TOP-LEFT quadrant (y in [240..480])
+        // pure BLUE via scissor so we prove exact bottom-up -> top-down Y-flip into display.shm!
+        unsafe {
+            gl_disable(GL_SCISSOR_TEST);
+            gl_clear_color(1.0, 0.0, 0.0, 1.0);
+            gl_clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            gl_enable(GL_SCISSOR_TEST);
+            gl_scissor(0, 240, 400, 240);
+            gl_clear_color(0.0, 0.0, 1.0, 1.0);
+            gl_clear(GL_COLOR_BUFFER_BIT);
+            gl_disable(GL_SCISSOR_TEST);
+            assert_eq!(gl_get_error(), 0, "GL error during render");
+        }
+
+        // Exercise non-blocking begin_flip() + poll_flip() contract.
+        let sub = disp.begin_flip().expect("begin_flip() into display.shm");
+        assert!(matches!(sub, FlipSubmission::Completed(_)));
+        assert_eq!(disp.poll_flip().unwrap(), None);
+        unsafe {
+            let mut pack_after: i32 = 0;
+            gl_get_integerv(GL_PACK_ALIGNMENT, &mut pack_after);
+            assert_eq!(
+                pack_after, 1,
+                "begin_flip() must restore caller GL_PACK_ALIGNMENT"
+            );
+            let mut fbo_after: i32 = -1;
+            gl_get_integerv(GL_FRAMEBUFFER_BINDING, &mut fbo_after);
+            assert_eq!(fbo_after as u32, disp.default_framebuffer());
+        }
+
+        let mut frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+        assert_eq!(host.read_latest_xrgb(&mut frame), Some(2));
+        // Top-left (row 0, col 10) must be pure BLUE (0x000000FF) after Y-flip!
+        assert_eq!(frame[10], 0x0000_00FF, "top-left pixel must be BLUE");
+        // Bottom-right (row 479, col 790) must be pure RED (0x00FF0000)!
+        assert_eq!(
+            frame[479 * 800 + 790],
+            0x00FF_0000,
+            "bottom-right pixel must be RED"
+        );
+
+        // Exercise swap_buffers() convenience with green clear.
+        unsafe {
+            gl_clear_color(0.0, 1.0, 0.0, 1.0);
+            gl_clear(GL_COLOR_BUFFER_BIT);
+        }
+        let _telem = disp
+            .swap_buffers()
+            .expect("swap_buffers() into display.shm");
+        assert_eq!(host.read_latest_xrgb(&mut frame), Some(4));
+        assert_eq!(frame[0], 0x0000_FF00, "second frame must be GREEN");
+
+        // Exercise drop_master() / reclaim_master() + make_current().
+        disp.drop_master().unwrap();
+        assert!(!disp.is_master());
+        assert!(matches!(
+            disp.begin_flip(),
+            Err(DisplayError::MasterDropped)
+        ));
+        assert!(matches!(
+            disp.swap_buffers(),
+            Err(DisplayError::MasterDropped)
+        ));
+        disp.reclaim_master().unwrap();
+        assert!(disp.is_master());
+        disp.make_current().unwrap();
+        let _telem2 = disp.swap_buffers().unwrap();
+        assert_eq!(host.read_latest_xrgb(&mut frame), Some(6));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "gl")]
+    #[test]
+    fn gl_display_supports_zero_depth_and_depth16_configs() {
+        let dir = temp_dir("gl-cfgs");
+        let shm_path = dir.join("display.shm");
+        let _host = DisplayShmHost::create(&shm_path).unwrap();
+
+        for cfg in [
+            GlConfig {
+                depth_bits: 0,
+                stencil_bits: 0,
+            },
+            GlConfig {
+                depth_bits: 16,
+                stencil_bits: 0,
+            },
+            GlConfig {
+                depth_bits: 0,
+                stencil_bits: 8,
+            },
+        ] {
+            match GlDisplay::open_sim_shm(&shm_path, cfg) {
+                Ok(mut d) => {
+                    assert_eq!(d.width(), 800);
+                    assert_eq!(d.height(), 480);
+                    d.swap_buffers().unwrap();
+                }
+                #[cfg(target_os = "linux")]
+                Err(DisplayError::LibraryLoad(_)) => break,
+                Err(e) => panic!("GlDisplay::open_sim_shm({cfg:?}) failed: {e}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

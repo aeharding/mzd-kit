@@ -8,6 +8,7 @@ members = [
     "bsp/daemons/mzd-persist",
     "sdk/crates/mzd-protocol",
     "sdk/crates/mzd-dmabuf-egl",
+    "sdk/crates/mzd-display",
     "sdk/crates/mzdctl",
     "sdk/crates/mzd-pack",
     "sdk/crates/mzd-check",
