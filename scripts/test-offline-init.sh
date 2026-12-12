@@ -2679,6 +2679,26 @@ else
     fail "Flight Recorder & P2-3 hygiene check failed"
 fi
 
+# 20j: Reproducible Linux 7.3.7 kernel patch series completeness (0001..0006, 0008..0018, zero silent orphans)
+KPATCH_MISSING=""
+KPATCH_COUNT=0
+for kp in "${REPO_DIR}"/bsp/mazda-gen1/patches/*.patch; do
+    [ -f "$kp" ] || continue
+    KPATCH_COUNT=$((KPATCH_COUNT + 1))
+    kp_base="$(basename "$kp")"
+    kp_num="${kp_base%%-*}"
+    if ! grep -Fq "\"bsp/mazda-gen1/patches/${kp_base}\"" "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+        || ! grep -Fq "/gl/bsp/mazda-gen1/patches/${kp_base}" "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+        || ! grep -Fq "PATCH_GATE_VIOLATION: ${kp_num}" "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
+        KPATCH_MISSING="${KPATCH_MISSING} ${kp_base}"
+    fi
+done
+if [ "$KPATCH_COUNT" -eq 17 ] && [ -z "$KPATCH_MISSING" ]; then
+    pass "Reproducible kernel patch series: all 17 patches (0001..0006, 0008..0018) wired into build-base-image.sh preflight, apply loop & PATCH_GATE_VIOLATION"
+else
+    fail "Reproducible kernel patch series mismatch (count=${KPATCH_COUNT}, unwired=${KPATCH_MISSING:-none})"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

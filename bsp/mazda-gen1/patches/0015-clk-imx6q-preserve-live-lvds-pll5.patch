@@ -1,0 +1,47 @@
+From: mzd-kit <mzd-kit@local>
+Subject: [PATCH] clk: imx6q: preserve live PLL5_VIDEO and IPU DI parents for Mazda LVDS
+
+On Mazda Connect Gen-1, both soft-kexec from Stock Linux 3.0.35 and cold
+Direct-IBC boot enter mainline Linux with PLL5_VIDEO and IPU1_DI0/LDB_DI0
+actively scanning out to the 7-inch TN-LVDS panel.
+
+Upstream imx6q_clocks_init() unconditionally gates PLL2/PLL3 PFDs and powers
+down PLL5_VIDEO in disable_anatop_clocks(), then reparents all IPU*_DI* muxes
+away from the live LDB clock path, blanking or tearing the active panel before
+imx-drm probes. Skip disable_anatop_clocks() and the forced IPU DI clock
+reparenting so the live LVDS pixel clock stays glitch-free through handoff.
+---
+diff --git a/drivers/clk/imx/clk-imx6q.c b/drivers/clk/imx/clk-imx6q.c
+--- a/drivers/clk/imx/clk-imx6q.c
++++ b/drivers/clk/imx/clk-imx6q.c
+@@ -405,6 +405,7 @@
+ 
+ static void disable_anatop_clocks(void __iomem *anatop_base)
+ {
++	return; /* preserve live PLL5_VIDEO / LVDS display */
+ 	unsigned int reg;
+ 
+ 	/* Make sure PLL2 PFDs 0-2 are gated */
+@@ -938,14 +939,14 @@
+ 	if (clk_on_imx6dl())
+ 		clk_set_parent(hws[IMX6QDL_CLK_IPU1_SEL]->clk, hws[IMX6QDL_CLK_PLL3_PFD1_540M]->clk);
+ 
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI0_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI1_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI0_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI1_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI0_SEL]->clk, hws[IMX6QDL_CLK_IPU1_DI0_PRE]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI1_SEL]->clk, hws[IMX6QDL_CLK_IPU1_DI1_PRE]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI0_SEL]->clk, hws[IMX6QDL_CLK_IPU2_DI0_PRE]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI1_SEL]->clk, hws[IMX6QDL_CLK_IPU2_DI1_PRE]->clk);
++/* preserved for live LVDS: 	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI0_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk); */
++/* preserved for live LVDS: 	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI1_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk); */
++/* preserved for live LVDS: 	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI0_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk); */
++/* preserved for live LVDS: 	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI1_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk); */
++/* preserved for live LVDS: 	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI0_SEL]->clk, hws[IMX6QDL_CLK_IPU1_DI0_PRE]->clk); */
++/* preserved for live LVDS: 	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI1_SEL]->clk, hws[IMX6QDL_CLK_IPU1_DI1_PRE]->clk); */
++/* preserved for live LVDS: 	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI0_SEL]->clk, hws[IMX6QDL_CLK_IPU2_DI0_PRE]->clk); */
++/* preserved for live LVDS: 	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI1_SEL]->clk, hws[IMX6QDL_CLK_IPU2_DI1_PRE]->clk); */
+ 
+ 	/*
+ 	 * The gpmi needs 100MHz frequency in the EDO/Sync mode,

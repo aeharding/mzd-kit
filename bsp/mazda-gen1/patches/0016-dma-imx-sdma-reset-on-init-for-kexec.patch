@@ -1,0 +1,28 @@
+From: mzd-kit <mzd-kit@local>
+Subject: [PATCH] dmaengine: imx-sdma: stop active channels and pulse SDMA_H_RESET in sdma_init
+
+Soft-kexec from Stock Linux 3.0.35 enters mainline Linux with the i.MX6Q SDMA
+RISC engine still active on Stock firmware and channels. Upstream sdma_init()
+only clears SDMA_H_C0PTR without stopping running channels or resetting the
+SDMA core, leaving stale PSW/ILLINSTADDR/CH0 state that can stall SSI audio
+or UART DMA after firmware load.
+
+Stop all 32 channels (SDMA_H_STATSTOP = 0xffffffff), clear SDMA_H_C0PTR, and
+assert SDMA_H_RESET with a 200 us settle delay before allocating channel
+control blocks and loading sdma-imx6q.bin.
+---
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -2129,6 +2129,11 @@
+ 	    (clk_get_rate(sdma->clk_ahb) == clk_get_rate(sdma->clk_ipg)))
+ 		sdma->clk_ratio = 1;
+ 
++	/* Reset SDMA cleanly after soft-kexec so PSW/ILLINSTADDR/CH0 are pristine */
++	writel_relaxed(0xffffffff, sdma->regs + SDMA_H_STATSTOP);
++	writel_relaxed(0, sdma->regs + SDMA_H_C0PTR);
++	writel_relaxed(1, sdma->regs + SDMA_H_RESET);
++	udelay(200);
+ 	/* Be sure SDMA has not started yet */
+ 	writel_relaxed(0, sdma->regs + SDMA_H_C0PTR);
+ 

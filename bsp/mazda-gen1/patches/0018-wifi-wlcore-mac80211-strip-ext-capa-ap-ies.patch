@@ -1,0 +1,74 @@
+From: mzd-kit <mzd-kit@local>
+Subject: [PATCH] wifi: wlcore/mac80211: suppress ext_capa and strip 0x7f/0x3b IEs in AP templates
+
+Mainline Linux 7.x mac80211 advertises 8-byte Extended Capabilities
+(WLAN_EXT_CAPA8_OPMODE_NOTIF / WLAN_EXT_CAPA1_EXT_CHANNEL_SWITCHING) by
+default, causing nl80211/hostapd to inject IE 0x7f (Extended Capabilities)
+and IE 0x3b (Supported Operating Classes) into AP beacons and probe responses.
+
+The TI WL1285Q 802.11n 2.4 GHz AP firmware (wl128x-fw-5-sr.bin) does not
+implement VHT operating-mode notifications or eCSA, and matching Stock Mazda
+AP beacon/probe-response IEs improves iOS wireless projection association
+stability. Suppress mac80211 default extended capabilities and strip IEs 0x7f
+and 0x3b when programming WL128x CMD_TEMPL_AP_BEACON and
+CMD_TEMPL_AP_PROBE_RESPONSE templates.
+---
+diff --git a/drivers/net/wireless/ti/wlcore/cmd.c b/drivers/net/wireless/ti/wlcore/cmd.c
+--- a/drivers/net/wireless/ti/wlcore/cmd.c
++++ b/drivers/net/wireless/ti/wlcore/cmd.c
+@@ -1043,8 +1043,27 @@
+ 	cmd->long_retry_limit = wl->conf.tx.tmpl_long_retry_limit;
+ 	cmd->index = index;
+ 
+-	if (buf)
++	if (buf && (template_id == CMD_TEMPL_AP_BEACON || template_id == CMD_TEMPL_AP_PROBE_RESPONSE) && buf_len > 36) {
++		const u8 *src = buf;
++		u8 *dst = cmd->template_data;
++		size_t out_len = 36;
++		size_t pos = 36;
++		memcpy(dst, src, 36);
++		while (pos + 2 <= buf_len) {
++			u8 eid = src[pos];
++			u8 elen = src[pos + 1];
++			if (pos + 2 + elen > buf_len)
++				break;
++			if (eid != 0x7f && eid != 0x3b) {
++				memcpy(dst + out_len, src + pos, 2 + elen);
++				out_len += 2 + elen;
++			}
++			pos += 2 + elen;
++		}
++		cmd->len = cpu_to_le16(out_len);
++	} else if (buf) {
+ 		memcpy(cmd->template_data, buf, buf_len);
++	}
+ 
+ 	ret = wl1271_cmd_send(wl, CMD_SET_TEMPLATE, cmd, sizeof(*cmd), 0);
+ 	if (ret < 0) {
+diff --git a/net/mac80211/main.c b/net/mac80211/main.c
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -969,12 +969,11 @@
+ 	wiphy->ht_capa_mod_mask = &mac80211_ht_capa_mod_mask;
+ 	wiphy->vht_capa_mod_mask = &mac80211_vht_capa_mod_mask;
+ 
+-	local->ext_capa[7] = WLAN_EXT_CAPA8_OPMODE_NOTIF;
++	/* GREENLIGHT_NO_EXT_CAPA */ local->ext_capa[7] = 0;
+ 
+ 	wiphy->extended_capabilities = local->ext_capa;
+ 	wiphy->extended_capabilities_mask = local->ext_capa;
+-	wiphy->extended_capabilities_len =
+-		ARRAY_SIZE(local->ext_capa);
++	wiphy->extended_capabilities_len = 0; /* GREENLIGHT_NO_EXT_CAPA */
+ 
+ 	INIT_LIST_HEAD(&local->interfaces);
+ 	INIT_LIST_HEAD(&local->mon_list);
+@@ -1497,7 +1496,7 @@
+ 
+ 	/* mac80211 supports eCSA, if the driver supports STA CSA at all */
+ 	if (ieee80211_hw_check(&local->hw, CHANCTX_STA_CSA))
+-		local->ext_capa[0] |= WLAN_EXT_CAPA1_EXT_CHANNEL_SWITCHING;
++		/* GREENLIGHT_NO_EXT_CAPA */ (void)0;
+ 
+ 	/* mac80211 supports multi BSSID, if the driver supports it */
+ 	if (ieee80211_hw_check(&local->hw, SUPPORTS_MULTI_BSSID)) {

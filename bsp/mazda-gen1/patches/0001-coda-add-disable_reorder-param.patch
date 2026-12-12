@@ -23,15 +23,10 @@ upstream behavior). When enabled on H.264 streams:
     (~1.2 ms) and returns the decoded frame immediately on the same run
     (lag=0, ~4.5 ms total VPU+VDOA decode latency).
 ---
- drivers/media/platform/chips-media/coda/coda-bit.c    | 36 +++++++++++++++++++
- drivers/media/platform/chips-media/coda/coda-common.c | 14 ++++++--
- drivers/media/platform/chips-media/coda/coda.h        |  1 +
- 3 files changed, 48 insertions(+), 3 deletions(-)
-
 diff --git a/drivers/media/platform/chips-media/coda/coda-bit.c b/drivers/media/platform/chips-media/coda/coda-bit.c
 --- a/drivers/media/platform/chips-media/coda/coda-bit.c
 +++ b/drivers/media/platform/chips-media/coda/coda-bit.c
-@@ -256,7 +256,8 @@ static bool coda_bitstream_try_queue(struct coda_ctx *ctx,
+@@ -256,7 +256,8 @@
  	int ret;
  	int i;
  
@@ -41,7 +36,7 @@ diff --git a/drivers/media/platform/chips-media/coda/coda-bit.c b/drivers/media/
  	    ctx->bitstream.size)
  		return false;
  
-@@ -404,6 +405,12 @@ void coda_fill_bitstream(struct coda_ctx *ctx, struct list_head *buffer_list)
+@@ -404,6 +405,12 @@
  				meta->timestamp = src_buf->vb2_buf.timestamp;
  				meta->start = start;
  				meta->end = ctx->bitstream_fifo.kfifo.in;
@@ -54,7 +49,7 @@ diff --git a/drivers/media/platform/chips-media/coda/coda-bit.c b/drivers/media/
  				meta->last = src_buf->flags & V4L2_BUF_FLAG_LAST;
  				if (meta->last)
  					coda_dbg(1, ctx, "marking last meta");
-@@ -1841,6 +1848,9 @@ static bool coda_reorder_enable(struct coda_ctx *ctx)
+@@ -1841,6 +1848,9 @@
  		v4l2_warn(&dev->v4l2_dev, "Unknown H264 Profile: %u\n",
  			  ctx->params.h264_profile_idc);
  
@@ -64,7 +59,7 @@ diff --git a/drivers/media/platform/chips-media/coda/coda-bit.c b/drivers/media/
  	/* Baseline profile does not support reordering */
  	return profile > V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE;
  }
-@@ -2205,7 +2215,9 @@ static int coda_prepare_decode(struct coda_ctx *ctx)
+@@ -2200,7 +2210,9 @@
  	if (dev->devtype->product == CODA_960)
  		coda_set_gdi_regs(ctx);
  
@@ -75,7 +70,7 @@ diff --git a/drivers/media/platform/chips-media/coda/coda-bit.c b/drivers/media/
  	    ctx->display_idx >= 0 &&
  	    ctx->display_idx < ctx->num_internal_frames) {
  		vdoa_device_run(ctx->vdoa,
-@@ -2501,6 +2513,20 @@ static void coda_finish_decode(struct coda_ctx *ctx)
+@@ -2509,6 +2521,21 @@
  			 display_idx);
  	}
  
@@ -97,7 +92,7 @@ diff --git a/drivers/media/platform/chips-media/coda/coda-bit.c b/drivers/media/
  	/* If a frame was copied out, return it */
  	if (ctx->display_idx >= 0 &&
  	    ctx->display_idx < ctx->num_internal_frames) {
-@@ -2554,7 +2580,7 @@ static void coda_finish_decode(struct coda_ctx *ctx)
+@@ -2586,7 +2613,7 @@
  	}
  
  	/* The rotator will copy the current display frame next time */
@@ -109,7 +104,7 @@ diff --git a/drivers/media/platform/chips-media/coda/coda-bit.c b/drivers/media/
 diff --git a/drivers/media/platform/chips-media/coda/coda-common.c b/drivers/media/platform/chips-media/coda/coda-common.c
 --- a/drivers/media/platform/chips-media/coda/coda-common.c
 +++ b/drivers/media/platform/chips-media/coda/coda-common.c
-@@ -77,6 +77,10 @@ static int enable_bwb = 0;
+@@ -77,6 +77,10 @@
  module_param(enable_bwb, int, 0644);
  MODULE_PARM_DESC(enable_bwb, "Enable BWB unit for decoding, may crash on certain streams");
  
@@ -120,7 +115,7 @@ diff --git a/drivers/media/platform/chips-media/coda/coda-common.c b/drivers/med
  void coda_write(struct coda_dev *dev, u32 data, u32 reg)
  {
  	v4l2_dbg(3, coda_debug, &dev->v4l2_dev,
-@@ -1612,15 +1616,15 @@ static int coda_job_ready(void *m2m_priv)
+@@ -1607,16 +1611,16 @@
  			return 0;
  		}
  
@@ -146,11 +141,11 @@ diff --git a/drivers/media/platform/chips-media/coda/coda-common.c b/drivers/med
 diff --git a/drivers/media/platform/chips-media/coda/coda.h b/drivers/media/platform/chips-media/coda/coda.h
 --- a/drivers/media/platform/chips-media/coda/coda.h
 +++ b/drivers/media/platform/chips-media/coda/coda.h
-@@ -26,6 +26,7 @@
- #define CODA_MAX_FRAMEBUFFERS	19
+@@ -294,6 +294,7 @@
+ };
  
  extern int coda_debug;
 +extern int coda_disable_reorder;
  
- enum {
- 	V4L2_M2M_SRC = 0,
+ #define coda_dbg(level, ctx, fmt, arg...)				\
+ 	do {								\

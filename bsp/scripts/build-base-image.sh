@@ -638,6 +638,10 @@ A2_ELF_PYEOF
     "bsp/mazda-gen1/kernel.fragment" \
     "bsp/mazda-gen1/atod-calibration.json" \
     "bsp/mazda-gen1/mtd-allowlist.json" \
+    "bsp/mazda-gen1/patches/0001-coda-add-disable_reorder-param.patch" \
+    "bsp/mazda-gen1/patches/0002-imx-uart-honor-cread-rxen-for-half-duplex.patch" \
+    "bsp/mazda-gen1/patches/0003-imx-drm-skip-redundant-dp-srm-on-plane-flip.patch" \
+    "bsp/mazda-gen1/patches/0004-wlcore-sync-ap-beacon-int-on-enable.patch" \
     "bsp/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch" \
     "bsp/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch" \
     "bsp/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch" \
@@ -647,6 +651,10 @@ A2_ELF_PYEOF
     "bsp/mazda-gen1/patches/0012-media-adv7180-adv7182-bt656-4-diff-cvbs.patch" \
     "bsp/mazda-gen1/patches/0013-asoc-fsl-ssi-reset-stale-registers-on-probe.patch" \
     "bsp/mazda-gen1/patches/0014-wlcore-ap-sleep-auth-cam.patch" \
+    "bsp/mazda-gen1/patches/0015-clk-imx6q-preserve-live-lvds-pll5.patch" \
+    "bsp/mazda-gen1/patches/0016-dma-imx-sdma-reset-on-init-for-kexec.patch" \
+    "bsp/mazda-gen1/patches/0017-bluetooth-hci-sync-ti-wl1285-disable-le.patch" \
+    "bsp/mazda-gen1/patches/0018-wifi-wlcore-mac80211-strip-ext-capa-ap-ies.patch" \
     "bsp/mazda-gen1/init/init" \
     "bsp/mazda-gen1/init/lib-runtime.sh" \
     "bsp/mazda-gen1/init/supervise.sh" \
@@ -659,6 +667,32 @@ A2_ELF_PYEOF
     else
       report_miss "board: $REPO_DIR/$rel"
     fi
+  done
+
+  local pf pbase
+  for pf in "$REPO_DIR"/bsp/mazda-gen1/patches/*.patch; do
+    [ -e "$pf" ] || continue
+    pbase="$(basename "$pf")"
+    case "$pbase" in
+      0001-coda-add-disable_reorder-param.patch|\
+      0002-imx-uart-honor-cread-rxen-for-half-duplex.patch|\
+      0003-imx-drm-skip-redundant-dp-srm-on-plane-flip.patch|\
+      0004-wlcore-sync-ap-beacon-int-on-enable.patch|\
+      0005-wl12xx-fast-fuse-mac-wake.patch|\
+      0006-arm-compressed-inplace-0x38000000.patch|\
+      0008-bluetooth-hci-ll-fast-baud-fw-download.patch|\
+      0009-arm-compressed-reloc-ibc-initrd-0x1c000000.patch|\
+      0010-mmc-block-mazda-boot1-only-rw.patch|\
+      0011-zstd-decompress-O3.patch|\
+      0012-media-adv7180-adv7182-bt656-4-diff-cvbs.patch|\
+      0013-asoc-fsl-ssi-reset-stale-registers-on-probe.patch|\
+      0014-wlcore-ap-sleep-auth-cam.patch|\
+      0015-clk-imx6q-preserve-live-lvds-pll5.patch|\
+      0016-dma-imx-sdma-reset-on-init-for-kexec.patch|\
+      0017-bluetooth-hci-sync-ti-wl1285-disable-le.patch|\
+      0018-wifi-wlcore-mac80211-strip-ext-capa-ap-ies.patch) ;;
+      *) report_miss "unregistered kernel patch in bsp/mazda-gen1/patches/: $pbase" ;;
+    esac
   done
 
   if [ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ]; then
@@ -2067,18 +2101,42 @@ if [ -f /gl/bsp/mazda-gen1/imx6q-mazda-cmu-fastboot.dts ]; then
 fi
 cd /build/linux
 
-# Idempotently apply fast-boot, zero-copy kexec, serdev BT, Split-TOOB reloc, hard-RO eMMC, ZSTD -O3, ADV7182 BT.656-4, SSI1 reset, & wlcore AP CAM patches (0005..0014) and fail-closed verify!
+# Idempotently apply the complete ordered Mazda Gen-1 Linux 7.3.7 patch series (0001..0006, 0008..0018) and fail-closed verify!
 # Note: GNU patch requires `-R -f` (--force) so unpatched trees return non-zero instead of prompting/flipping.
-for kpatch in \
-  /gl/bsp/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch \
-  /gl/bsp/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch \
-  /gl/bsp/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch \
-  /gl/bsp/mazda-gen1/patches/0009-arm-compressed-reloc-ibc-initrd-0x1c000000.patch \
-  /gl/bsp/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch \
-  /gl/bsp/mazda-gen1/patches/0011-zstd-decompress-O3.patch \
-  /gl/bsp/mazda-gen1/patches/0012-media-adv7180-adv7182-bt656-4-diff-cvbs.patch \
-  /gl/bsp/mazda-gen1/patches/0013-asoc-fsl-ssi-reset-stale-registers-on-probe.patch \
-  /gl/bsp/mazda-gen1/patches/0014-wlcore-ap-sleep-auth-cam.patch; do
+KERNEL_PATCHES=(
+  /gl/bsp/mazda-gen1/patches/0001-coda-add-disable_reorder-param.patch
+  /gl/bsp/mazda-gen1/patches/0002-imx-uart-honor-cread-rxen-for-half-duplex.patch
+  /gl/bsp/mazda-gen1/patches/0003-imx-drm-skip-redundant-dp-srm-on-plane-flip.patch
+  /gl/bsp/mazda-gen1/patches/0004-wlcore-sync-ap-beacon-int-on-enable.patch
+  /gl/bsp/mazda-gen1/patches/0005-wl12xx-fast-fuse-mac-wake.patch
+  /gl/bsp/mazda-gen1/patches/0006-arm-compressed-inplace-0x38000000.patch
+  /gl/bsp/mazda-gen1/patches/0008-bluetooth-hci-ll-fast-baud-fw-download.patch
+  /gl/bsp/mazda-gen1/patches/0009-arm-compressed-reloc-ibc-initrd-0x1c000000.patch
+  /gl/bsp/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch
+  /gl/bsp/mazda-gen1/patches/0011-zstd-decompress-O3.patch
+  /gl/bsp/mazda-gen1/patches/0012-media-adv7180-adv7182-bt656-4-diff-cvbs.patch
+  /gl/bsp/mazda-gen1/patches/0013-asoc-fsl-ssi-reset-stale-registers-on-probe.patch
+  /gl/bsp/mazda-gen1/patches/0014-wlcore-ap-sleep-auth-cam.patch
+  /gl/bsp/mazda-gen1/patches/0015-clk-imx6q-preserve-live-lvds-pll5.patch
+  /gl/bsp/mazda-gen1/patches/0016-dma-imx-sdma-reset-on-init-for-kexec.patch
+  /gl/bsp/mazda-gen1/patches/0017-bluetooth-hci-sync-ti-wl1285-disable-le.patch
+  /gl/bsp/mazda-gen1/patches/0018-wifi-wlcore-mac80211-strip-ext-capa-ap-ies.patch
+)
+for pf in /gl/bsp/mazda-gen1/patches/*.patch; do
+  [ -e "$pf" ] || continue
+  found=0
+  for reg in "${KERNEL_PATCHES[@]}"; do
+    if [ "$pf" = "$reg" ]; then
+      found=1
+      break
+    fi
+  done
+  if [ "$found" -ne 1 ]; then
+    echo "PATCH_GATE_VIOLATION: unregistered kernel patch $(basename "$pf") in /gl/bsp/mazda-gen1/patches/!" >&2
+    exit 1
+  fi
+done
+for kpatch in "${KERNEL_PATCHES[@]}"; do
   if patch -p1 -R -f --fuzz=0 --dry-run --silent < "$kpatch" >/dev/null 2>&1; then
     echo "Kernel patch already applied: $(basename "$kpatch")"
   else
@@ -2086,10 +2144,14 @@ for kpatch in \
     echo "Applied kernel patch: $(basename "$kpatch")"
   fi
 done
+grep -Fq "module_param_named(disable_reorder, coda_disable_reorder" drivers/media/platform/chips-media/coda/coda-common.c && grep -Fq "coda_h264_bitstream_pad(ctx, 776);" drivers/media/platform/chips-media/coda/coda-bit.c && grep -Fq "extern int coda_disable_reorder;" drivers/media/platform/chips-media/coda/coda.h || { echo "PATCH_GATE_VIOLATION: 0001 coda disable_reorder marker missing!" >&2; exit 1; }
+grep -Fq "bool reenable_rx = false;" drivers/tty/serial/imx.c && grep -Fq "ucr2 &= ~(UCR2_RXEN | UCR2_ATEN);" drivers/tty/serial/imx.c || { echo "PATCH_GATE_VIOLATION: 0002 imx-uart CREAD RX gating marker missing!" >&2; exit 1; }
+grep -Fq "old_state->dst.x1 != dst->x1 || old_state->dst.y1 != dst->y1" drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c && grep -Fq "old_state->normalized_zpos != new_state->normalized_zpos" drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c || { echo "PATCH_GATE_VIOLATION: 0003 ipuv3-plane DP SRM skip marker missing!" >&2; exit 1; }
+grep -Fq "wlvif->beacon_int != bss_conf->beacon_int" drivers/net/wireless/ti/wlcore/main.c || { echo "PATCH_GATE_VIOLATION: 0004 wlcore beacon_int sync marker missing!" >&2; exit 1; }
 grep -Fq "usleep_range(5000, 10000);" drivers/net/wireless/ti/wl12xx/main.c || { echo "PATCH_GATE_VIOLATION: 0005 wl12xx/main.c marker missing!" >&2; exit 1; }
 grep -Fq "#define WL1271_POWER_ON_SLEEP 80" drivers/net/wireless/ti/wlcore/wlcore_i.h || { echo "PATCH_GATE_VIOLATION: 0005 wlcore_i.h marker missing!" >&2; exit 1; }
 grep -Eq "cmp[[:space:]]+r0,[[:space:]]*#0x38000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0006 head.S 0x38000000 marker missing!" >&2; exit 1; }
-grep -Fq "ll_write_bdaddr_raw" drivers/bluetooth/hci_ll.c || { echo "PATCH_GATE_VIOLATION: 0008 hci_ll.c fast-baud/bdaddr marker missing!" >&2; exit 1; }
+grep -Fq "ll_write_bdaddr_raw" drivers/bluetooth/hci_ll.c && grep -Fq "msleep(50);" drivers/bluetooth/hci_ll.c && grep -Fq "mdelay(150);" drivers/bluetooth/hci_ll.c || { echo "PATCH_GATE_VIOLATION: 0008 hci_ll.c fast-baud/reset/bdaddr marker missing!" >&2; exit 1; }
 grep -Fq "#0x1C000000" arch/arm/boot/compressed/head.S || { echo "PATCH_GATE_VIOLATION: 0009 head.S 0x1C000000 initrd reloc marker missing!" >&2; exit 1; }
 grep -Fq "mmc_blk_mazda_boot1_only_rw" drivers/mmc/core/block.c || { echo "PATCH_GATE_VIOLATION: 0010 block.c mazda,boot1-only-rw guard missing!" >&2; exit 1; }
 grep -Fq "kexec_in_progress" drivers/mmc/core/mmc.c && grep -Fq "mmc_go_idle(host);" drivers/mmc/core/mmc.c || { echo "PATCH_GATE_VIOLATION: 0010 mmc.c kexec_in_progress CMD0 idle guard missing!" >&2; exit 1; }
@@ -2097,6 +2159,10 @@ grep -Fq "CFLAGS_decompress/huf_decompress.o += -O3" lib/zstd/Makefile || { echo
 grep -Fq "ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4" drivers/media/i2c/adv7180.c && grep -Fq "ADV7182_VSYNC_FIELD_CTL_1_BT656_4" drivers/media/i2c/adv7180.c && grep -Fq "ADV7182_NTSC_V_BIT_BEGIN_DEFAULT" drivers/media/i2c/adv7180.c && grep -Fq "adi,default-input" drivers/media/i2c/adv7180.c && ! grep -Fq "ADV7182_NTSC_V_BIT_END_IMX_VSC2" drivers/media/i2c/adv7180.c || { echo "PATCH_GATE_VIOLATION: 0012 adv7180.c Stock BT.656-4/diff-CVBS marker missing or stale NEWAVMODE hunk present!" >&2; exit 1; }
 grep -Fq "fsl_ssi_imx_reset_stale_regs" sound/soc/fsl/fsl_ssi.c && grep -Fq "cleared stale dual-FIFO SSI state" sound/soc/fsl/fsl_ssi.c || { echo "PATCH_GATE_VIOLATION: 0013 fsl_ssi.c stale dual-FIFO reset marker missing!" >&2; exit 1; }
 grep -Fq "wl1271_acx_sleep_auth(wl, WL1271_PSM_CAM);" drivers/net/wireless/ti/wlcore/init.c || { echo "PATCH_GATE_VIOLATION: 0014 wlcore/init.c AP CAM sleep_auth marker missing!" >&2; exit 1; }
+grep -Fq "preserve live PLL5_VIDEO / LVDS display" drivers/clk/imx/clk-imx6q.c && grep -Fq "preserved for live LVDS:" drivers/clk/imx/clk-imx6q.c || { echo "PATCH_GATE_VIOLATION: 0015 clk-imx6q.c live LVDS PLL5 preservation marker missing!" >&2; exit 1; }
+grep -Fq "writel_relaxed(0xffffffff, sdma->regs + SDMA_H_STATSTOP);" drivers/dma/imx-sdma.c && grep -Fq "writel_relaxed(1, sdma->regs + SDMA_H_RESET);" drivers/dma/imx-sdma.c || { echo "PATCH_GATE_VIOLATION: 0016 imx-sdma.c soft-kexec reset marker missing!" >&2; exit 1; }
+grep -Fq "hdev->manufacturer == 13 && lmp_bredr_capable(hdev)" net/bluetooth/hci_sync.c && grep -Fq "if (err == -ENOSYS || err == -EILSEQ)" net/bluetooth/hci_sync.c || { echo "PATCH_GATE_VIOLATION: 0017 hci_sync.c TI WL1285Q BR/EDR-only marker missing!" >&2; exit 1; }
+grep -Fq "if (eid != 0x7f && eid != 0x3b)" drivers/net/wireless/ti/wlcore/cmd.c && grep -Fq "wiphy->extended_capabilities_len = 0;" net/mac80211/main.c || { echo "PATCH_GATE_VIOLATION: 0018 wlcore/mac80211 ext_capa/IE strip marker missing!" >&2; exit 1; }
 
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
 # Reset to clean imx_v6_v7_defconfig whenever switching between sd-only and fastboot profiles so

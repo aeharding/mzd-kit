@@ -9,9 +9,10 @@ and FSE decode) with -O3 restores loop unrolling and hot-path inlining during
 early initramfs unpack on Cortex-A9 with zero impact on default SD-only builds
 (where CONFIG_ZSTD_DECOMPRESS is not enabled).
 ---
+diff --git a/lib/zstd/Makefile b/lib/zstd/Makefile
 --- a/lib/zstd/Makefile
 +++ b/lib/zstd/Makefile
-@@ -39,6 +39,10 @@
+@@ -35,6 +35,10 @@
  		decompress/zstd_decompress.o \
  		decompress/zstd_decompress_block.o \
  

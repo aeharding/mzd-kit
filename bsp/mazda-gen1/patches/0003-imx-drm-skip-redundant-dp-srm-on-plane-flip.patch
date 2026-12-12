@@ -10,13 +10,10 @@ Skip those DP register writes when old_state->fb is already active and
 dst/zpos/has_alpha are unchanged so steady-state overlay flips only update
 the IDMAC double-buffer pointer (EBA + CUR_BUF).
 ---
- drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c | 34 ++++++++++++++++++-------
- 1 file changed, 25 insertions(+), 9 deletions(-)
-
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
 --- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
 +++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
-@@ -592,23 +592,30 @@ static void ipu_plane_atomic_update(struct drm_plane *plane,
+@@ -592,26 +592,32 @@
  	u32 width, height;
  	int active;
  
@@ -34,13 +31,6 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
 -						true);
 -		} else {
 -			ipu_dp_set_global_alpha(ipu_plane->dp, true, 0, true);
--		}
--		break;
--	case IPU_DP_FLOW_SYNC_FG:
--		if (new_state->normalized_zpos == 1) {
--			ipu_dp_set_global_alpha(ipu_plane->dp,
--						!fb->format->has_alpha, 0xff,
--						false);
 +	if (!old_state->fb || drm_atomic_crtc_needs_modeset(crtc_state) ||
 +	    old_state->normalized_zpos != new_state->normalized_zpos ||
 +	    old_state->fb->format->has_alpha != fb->format->has_alpha) {
@@ -63,4 +53,13 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
 +			break;
  		}
 -		break;
+-	case IPU_DP_FLOW_SYNC_FG:
+-		if (new_state->normalized_zpos == 1) {
+-			ipu_dp_set_global_alpha(ipu_plane->dp,
+-						!fb->format->has_alpha, 0xff,
+-						false);
+-		}
+-		break;
  	}
+ 
+ 	if (ipu_plane->dp_flow == IPU_DP_FLOW_SYNC_BG)
