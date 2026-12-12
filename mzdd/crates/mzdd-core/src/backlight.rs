@@ -378,6 +378,16 @@ impl BacklightController {
         false
     }
 
+    /// Update the reported instrument-cluster dimmer level (`0..=100` from HEC `0x0118`)
+    /// without altering the authoritative CAN day/night state (`0x00E0`).
+    pub fn on_can_dimmer_level(&mut self, dimmer_level: u8) -> bool {
+        if self.dimmer_level == dimmer_level {
+            return false;
+        }
+        self.dimmer_level = dimmer_level;
+        true
+    }
+
     pub fn set_screen_off(&mut self, off: bool, now_ms: u64) {
         if self.reverse_active {
             // FMVSS 111: screen-off is recorded for post-Reverse, never darkens Reverse.

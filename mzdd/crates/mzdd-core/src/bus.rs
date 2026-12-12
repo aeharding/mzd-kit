@@ -26,6 +26,9 @@ pub enum HwBusEvent {
         speed_kph_x10: u16,
         gear: VehicleGear,
     },
+    GearChanged(VehicleGear),
+    ParkingBrake(bool),
+    DimmerLevel(u8),
     BatteryMv(u16),
     DoorUnlockWake,
     AmpVolumeStatus {

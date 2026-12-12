@@ -54,7 +54,8 @@ pub const MSG_CAN_DAY_MODE: u16 = 0x00e0;
 pub const MSG_SAFE_SHUTDOWN: u16 = 0x00e1;
 pub const MSG_CAN_IGNITION: u16 = 0x00e2;
 pub const MSG_WHEEL_SPEED: u16 = 0x0100;
-pub const MSG_REVERSE_LAMP: u16 = 0x0118;
+pub const MSG_HEC_ILLUMINATION_STATUS: u16 = 0x0118;
+pub const MSG_TRANS_GEAR_ENGINE_INFO: u16 = 0x011a;
 pub const MSG_VBS_READY: u16 = 0x0144;
 pub const MSG_SPI_COMM_READY: u16 = 0x0160;
 pub const MSG_AM_VOLUME_MUTE: u16 = 0x0187;
@@ -70,6 +71,9 @@ pub const MSG_LAST_MODE_STATUS: u16 = 0x0242;
 
 pub const VBS_CMD_PREFIX: u8 = 0xa0;
 pub const ATOD_BATTERY_CHANNEL: u8 = 0x03;
+/// Zero-speed bias (`100.00 km/h` offset in `0.01 km/h` units: `0x2710` = `0.00 km/h`)
+/// used by Mazda Gen-1 Public CAN `0x0100` (`MSG_WHEEL_SPEED`).
+pub const WHEEL_SPEED_OFFSET_RAW: u16 = 10_000;
 
 /// Decoded 20-byte VIP SPI message (stack-allocated, zero heap allocations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +324,180 @@ pub fn decode_amp_status_1_bose(payload: &[u8]) -> Option<bool> {
     None
 }
 
+/// Decoded Mazda Gen-1 Public CAN `0x0100` (`MSG_WHEEL_SPEED`) 4-wheel speed frame.
+///
+/// Wire layout (9 bytes when all 4 wheels present):
+/// `[mask, fl_lo, fl_hi, fr_lo, fr_hi, rl_lo, rl_hi, rr_lo, rr_hi]`
+/// where bits `0..=3` of `mask` select FL/FR/RL/RR and each `u16 LE` value encodes
+/// `(raw - 10_000) * 0.01 km/h` (`0x2710` = `0.00 km/h`; `0xFFFF` or `< 10_000` is SNA/invalid).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WheelSpeedFrame {
+    pub front_left_kph_x100: Option<u16>,
+    pub front_right_kph_x100: Option<u16>,
+    pub rear_left_kph_x100: Option<u16>,
+    pub rear_right_kph_x100: Option<u16>,
+}
+
+impl WheelSpeedFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()? & 0x0f;
+        if mask == 0 {
+            return None;
+        }
+        let needed = 1 + 2 * (mask.count_ones() as usize);
+        if payload.len() < needed {
+            return None;
+        }
+        let mut idx = 1usize;
+        let mut wheels = [None; 4];
+        let mut valid_count = 0u8;
+        for (bit, slot) in wheels.iter_mut().enumerate() {
+            if (mask & (1u8 << bit)) != 0 {
+                let raw = u16::from_le_bytes([payload[idx], payload[idx + 1]]);
+                idx += 2;
+                if raw != 0xffff && raw >= WHEEL_SPEED_OFFSET_RAW {
+                    *slot = Some(raw - WHEEL_SPEED_OFFSET_RAW);
+                    valid_count += 1;
+                }
+            }
+        }
+        if valid_count == 0 {
+            return None;
+        }
+        Some(Self {
+            front_left_kph_x100: wheels[0],
+            front_right_kph_x100: wheels[1],
+            rear_left_kph_x100: wheels[2],
+            rear_right_kph_x100: wheels[3],
+        })
+    }
+
+    /// Mean speed across all valid wheels, rounded to `0.1 km/h` (`speed_kph_x10`).
+    pub fn speed_kph_x10(&self) -> u16 {
+        let mut sum: u32 = 0;
+        let mut count: u32 = 0;
+        for w in [
+            self.front_left_kph_x100,
+            self.front_right_kph_x100,
+            self.rear_left_kph_x100,
+            self.rear_right_kph_x100,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            sum += u32::from(w);
+            count += 1;
+        }
+        if count == 0 {
+            return 0;
+        }
+        let avg_x100 = (sum + count / 2) / count;
+        ((avg_x100 + 5) / 10).min(u32::from(u16::MAX)) as u16
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0118` (`MSG_HEC_ILLUMINATION_STATUS`, 11 bytes).
+///
+/// Carries HEC instrument-cluster illumination, parking brake, SCBS, ignition control, and
+/// un-debounced CAN reverse-lamp status:
+/// - `payload[0]`: PID bitmask (`0x1F` on live vehicles; bit 0 required)
+/// - `payload[1]`: raw un-debounced CAN reverse-lamp status (leads VIP `0x00C0[3]` by ~430 ms and
+///   pulses 37–59 ms while sweeping an automatic shifter through R — NEVER feed into `ReverseRaw`!)
+/// - `payload[2]`: parking brake active (`0=released`, `1=applied`)
+/// - `payload[3]`: headlight / exterior illumination active (`0/1`)
+/// - `payload[4]`: instrument-cluster dimmer percentage (`28..=100` in 20 steps)
+/// - `payload[5]`: dimmer cancel / daylight override switch (`0/1`)
+/// - `payload[6]`: SCBS / low-speed braking enabled (`0/1`)
+/// - `payload[7]`: oil deterioration reset / DTR flag (`0/1`)
+/// - `payload[9]`: HEC ignition control status (`4=RUN`, `5=START`)
+/// - `payload[10]`: city safety denied-by-monitor flag (`0/1`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HecIlluminationStatus {
+    pub reverse_lamp: bool,
+    pub parking_brake: bool,
+    pub headlights_active: bool,
+    pub dimmer_pct: u8,
+    pub dimmer_cancel: bool,
+    pub scbs_enabled: bool,
+    pub oil_dtr_flag: bool,
+    pub ignition_ctrl_raw: u8,
+    pub cs_denied_by_monitor: bool,
+}
+
+impl HecIlluminationStatus {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 11 {
+            return None;
+        }
+        let mask = payload[0];
+        if (mask & 0x01) == 0 {
+            return None;
+        }
+        Some(Self {
+            reverse_lamp: payload[1] != 0,
+            parking_brake: payload[2] != 0,
+            headlights_active: payload[3] != 0,
+            dimmer_pct: payload[4].min(100),
+            dimmer_cancel: payload[5] != 0,
+            scbs_enabled: payload[6] != 0,
+            oil_dtr_flag: payload[7] != 0,
+            ignition_ctrl_raw: payload[9],
+            cs_denied_by_monitor: payload[10] != 0,
+        })
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x011A` (`MSG_TRANS_GEAR_ENGINE_INFO`).
+///
+/// Uses a 1-byte PID bitmask at `payload[0]`:
+/// - `bit 0` (`0x01`, 4 bytes): `[engine_load, fault_status, neutral_switch, clutch_switch]`
+/// - `bit 1` (`0x02`, 8 bytes): `[od_hold_sport, od_flash, telltale_flash, quick_manual,
+///   gear_pos_trg, gear_display_mode, desired_gear, change_lever_pos]`
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransGearFrame {
+    pub engine_load: Option<u8>,
+    pub neutral_switch: Option<bool>,
+    pub clutch_switch: Option<bool>,
+    pub gear_pos_trg: Option<u8>,
+    pub desired_gear: Option<u8>,
+    pub lever_pos_raw: Option<u8>,
+    pub lever_gear: VehicleGear,
+}
+
+impl TransGearFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x03) == 0 {
+            return None;
+        }
+        let mut idx = 1usize;
+        let mut out = Self::default();
+        if (mask & 0x01) != 0 {
+            let blk = payload.get(idx..idx + 4)?;
+            out.engine_load = Some(blk[0]);
+            out.neutral_switch = Some(blk[2] != 0);
+            out.clutch_switch = Some(blk[3] != 0);
+            idx += 4;
+        }
+        if (mask & 0x02) != 0 {
+            let blk = payload.get(idx..idx + 8)?;
+            out.gear_pos_trg = Some(blk[4]);
+            out.desired_gear = Some(blk[6]);
+            let lever = blk[7];
+            out.lever_pos_raw = Some(lever);
+            out.lever_gear = match lever {
+                1 => VehicleGear::Park,
+                2 => VehicleGear::Reverse,
+                3 => VehicleGear::Neutral,
+                4 => VehicleGear::Drive,
+                5 | 6 => VehicleGear::Low,
+                _ => VehicleGear::Unknown,
+            };
+        }
+        Some(out)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AtodCalibration {
     pub msg_id: u16,
@@ -497,6 +675,7 @@ pub struct VipLinkState {
     atod_cal: AtodCalibration,
     door_rule: Option<DoorUnlockRule>,
     input_seq: u32,
+    last_dimmer_level: u8,
 }
 
 impl Default for VipLinkState {
@@ -513,6 +692,7 @@ impl VipLinkState {
             atod_cal: AtodCalibration::default(),
             door_rule: None,
             input_seq: 0,
+            last_dimmer_level: 0,
         }
     }
 
@@ -586,15 +766,23 @@ impl VipLinkState {
             }
             MSG_CAN_DAY_MODE => {
                 if let Some(&b0) = p.first() {
+                    let dimmer_level = p.get(1).copied().unwrap_or(self.last_dimmer_level);
                     out.push(HwBusEvent::Illumination {
                         night_mode: (b0 & 0x01) != 0,
-                        dimmer_level: p.get(1).copied().unwrap_or(0),
+                        dimmer_level,
                     });
                 }
             }
-            MSG_REVERSE_LAMP => {
-                if let Some(&b1) = p.get(1).or_else(|| p.first()) {
-                    out.push(HwBusEvent::ReverseRaw((b1 & 0x01) != 0));
+            MSG_HEC_ILLUMINATION_STATUS => {
+                // `0x0118` carries HEC cluster dimmer, parking brake, and un-debounced CAN reverse
+                // lamp (`payload[1]`). NEVER emit `HwBusEvent::ReverseRaw` here: `0x0118[1]` leads
+                // VIP `0x00C0[3]` by ~430 ms and pulses 37–59 ms during AT P<->D sweeps, so mixing
+                // both into `ReverseRaw` causes phase-skew cancellation. Reverse is strictly owned
+                // by hardware `GPIO43` (`DI_VIP_SHIFTR`) + debounced VIP `0x00C0[3]`.
+                if let Some(hec) = HecIlluminationStatus::decode(p) {
+                    self.last_dimmer_level = hec.dimmer_pct;
+                    out.push(HwBusEvent::ParkingBrake(hec.parking_brake));
+                    out.push(HwBusEvent::DimmerLevel(hec.dimmer_pct));
                 }
             }
             MSG_GPIO_STATUS => {
@@ -604,20 +792,18 @@ impl VipLinkState {
                 }
             }
             MSG_WHEEL_SPEED => {
-                if p.len() >= 2 {
-                    let speed_kph_x10 = u16::from_le_bytes([p[0], p[1]]);
-                    let gear = match p.get(2).copied().unwrap_or(0) {
-                        1 => VehicleGear::Park,
-                        2 => VehicleGear::Reverse,
-                        3 => VehicleGear::Neutral,
-                        4 => VehicleGear::Drive,
-                        5 => VehicleGear::Low,
-                        _ => VehicleGear::Unknown,
-                    };
+                if let Some(ws) = WheelSpeedFrame::decode(p) {
                     out.push(HwBusEvent::WheelSpeed {
-                        speed_kph_x10,
-                        gear,
+                        speed_kph_x10: ws.speed_kph_x10(),
+                        gear: VehicleGear::Unknown,
                     });
+                }
+            }
+            MSG_TRANS_GEAR_ENGINE_INFO => {
+                if let Some(tf) = TransGearFrame::decode(p) {
+                    if tf.lever_gear != VehicleGear::Unknown {
+                        out.push(HwBusEvent::GearChanged(tf.lever_gear));
+                    }
                 }
             }
             MSG_AMP_STATUS_2 => {
@@ -1873,5 +2059,338 @@ mod tests {
             PowerPhase::PoweringDown as u8
         );
         assert!(!eng.snapshot(89_050).is_power_hold_active());
+    }
+
+    #[test]
+    fn vip_0x0100_wheel_speed_decodes_real_car_standstill_moving_and_rejects_sna() {
+        use mzd_protocol::{AckStatus, HalCommand, HalEvent, InterlockBlock};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        fn roundtrip_wire(msg_id: u16, payload: &[u8]) -> VipMessage {
+            let wire = VipMessage::new(msg_id, payload).encode();
+            match VipFrame::decode(&wire) {
+                VipFrame::Data(m) => m,
+                other => panic!("expected valid 20B VIP frame, got {other:?}"),
+            }
+        }
+
+        let mut link = VipLinkState::new();
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                stock_backup_verified: true,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        // Feed healthy battery + VBS ready so lifecycle interlock depends purely on speed.
+        let _ = eng.on_bus_events(
+            &link.handle_rx(roundtrip_wire(MSG_SYS_HELLO, &[]), 100),
+            100,
+        );
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip_wire(MSG_ATOD_RESPONSE_1, &700u16.to_le_bytes()),
+                120,
+            ),
+            120,
+        );
+
+        // 1. Real-car standstill wire frame: `0f 10 27 10 27 10 27 10 27` (all 4 wheels = 0x2710 = 10000).
+        //    Previously decoded as `0x100f = 4111` (411.1 km/h), breaking interlocks & escape hatch!
+        let standstill = [0x0f, 0x10, 0x27, 0x10, 0x27, 0x10, 0x27, 0x10, 0x27];
+        let ws0 = WheelSpeedFrame::decode(&standstill).expect("standstill 0x0100");
+        assert_eq!(ws0.front_left_kph_x100, Some(0));
+        assert_eq!(ws0.front_right_kph_x100, Some(0));
+        assert_eq!(ws0.rear_left_kph_x100, Some(0));
+        assert_eq!(ws0.rear_right_kph_x100, Some(0));
+        assert_eq!(ws0.speed_kph_x10(), 0);
+
+        let ev0 = link.handle_rx(roundtrip_wire(MSG_WHEEL_SPEED, &standstill), 200);
+        assert_eq!(
+            ev0,
+            vec![HwBusEvent::WheelSpeed {
+                speed_kph_x10: 0,
+                gear: VehicleGear::Unknown,
+            }]
+        );
+        let _ = eng.on_bus_events(&ev0, 200);
+        assert_eq!(eng.snapshot(200).speed_kph_x10, 0);
+        let (ack_parked, _) = eng.handle_command(HalCommand::RebootStock, 200);
+        assert_eq!(ack_parked.status, AckStatus::Ok);
+
+        // 2. Real-car low-speed frame (`0f c3 29 b6 29 c6 29 b4 29` -> 6.91/6.78/6.94/6.76 km/h -> 6.9 km/h).
+        let slow = [0x0f, 0xc3, 0x29, 0xb6, 0x29, 0xc6, 0x29, 0xb4, 0x29];
+        let ws_slow = WheelSpeedFrame::decode(&slow).expect("slow 0x0100");
+        assert_eq!(ws_slow.front_left_kph_x100, Some(691));
+        assert_eq!(ws_slow.front_right_kph_x100, Some(678));
+        assert_eq!(ws_slow.rear_left_kph_x100, Some(694));
+        assert_eq!(ws_slow.rear_right_kph_x100, Some(676));
+        assert_eq!(ws_slow.speed_kph_x10(), 69);
+
+        // 3. Real-car peak captured frame (`0f ab 32 aa 32 8a 32 9b 32` -> 29.71/29.70/29.38/29.55 -> 29.6 km/h).
+        let fast = [0x0f, 0xab, 0x32, 0xaa, 0x32, 0x8a, 0x32, 0x9b, 0x32];
+        let ws_fast = WheelSpeedFrame::decode(&fast).expect("fast 0x0100");
+        assert_eq!(ws_fast.front_left_kph_x100, Some(2_971));
+        assert_eq!(ws_fast.speed_kph_x10(), 296);
+        let out_fast = eng.on_bus_events(
+            &link.handle_rx(roundtrip_wire(MSG_WHEEL_SPEED, &fast), 300),
+            300,
+        );
+        assert_eq!(eng.snapshot(300).speed_kph_x10, 296);
+        assert!(out_fast.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Lifecycle {
+                can_reboot_stock: false,
+                interlock_block: InterlockBlock::NotParked,
+                ..
+            }
+        )));
+        let (ack_moving, _) = eng.handle_command(HalCommand::RebootStock, 300);
+        assert_eq!(ack_moving.status, AckStatus::BlockedByInterlock);
+
+        // 4. SNA (`0xFFFF`), sub-bias (`< 10_000`), and truncated frames fail closed without mutating speed.
+        let all_sna = [0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!(WheelSpeedFrame::decode(&all_sna), None);
+        assert!(link
+            .handle_rx(roundtrip_wire(MSG_WHEEL_SPEED, &all_sna), 400)
+            .is_empty());
+
+        let under_bias = [0x01, 0x0f, 0x27]; // 9999 < 10000
+        assert_eq!(WheelSpeedFrame::decode(&under_bias), None);
+
+        let truncated = [0x0f, 0x10, 0x27];
+        assert_eq!(WheelSpeedFrame::decode(&truncated), None);
+
+        // Partial mask (`0x03`, FL + FR only) with one SNA wheel still averages the valid wheel.
+        let partial = [0x03, 0xff, 0xff, 0x64, 0x2b]; // FR = 11108 -> 11.08 km/h -> 11.1 km/h
+        let ws_part = WheelSpeedFrame::decode(&partial).expect("partial 0x0100");
+        assert_eq!(ws_part.front_left_kph_x100, None);
+        assert_eq!(ws_part.front_right_kph_x100, Some(1_108));
+        assert_eq!(ws_part.speed_kph_x10(), 111);
+    }
+
+    #[test]
+    fn vip_0x0118_hec_illumination_never_emits_reverse_and_decodes_parking_brake_and_dimmer() {
+        use mzd_protocol::{HalEvent, MzdFlags};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        fn roundtrip_wire(msg_id: u16, payload: &[u8]) -> VipMessage {
+            let wire = VipMessage::new(msg_id, payload).encode();
+            match VipFrame::decode(&wire) {
+                VipFrame::Data(m) => m,
+                other => panic!("expected valid 20B VIP frame, got {other:?}"),
+            }
+        }
+
+        let mut link = VipLinkState::new();
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // 1. Real-car 0x0118 while driving (parking brake released, dimmer=84%, raw rev_lamp=1
+        //    transient sweep): MUST NOT emit ReverseRaw or arm Reverse!
+        let hec_sweep = [
+            0x1f, 0x01, 0x00, 0x01, 0x54, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00,
+        ];
+        let parsed = HecIlluminationStatus::decode(&hec_sweep).expect("valid 0x0118");
+        assert!(parsed.reverse_lamp);
+        assert!(!parsed.parking_brake);
+        assert!(parsed.headlights_active);
+        assert_eq!(parsed.dimmer_pct, 84);
+        assert!(!parsed.dimmer_cancel);
+        assert!(parsed.scbs_enabled);
+        assert!(!parsed.oil_dtr_flag);
+        assert_eq!(parsed.ignition_ctrl_raw, 5);
+        assert!(!parsed.cs_denied_by_monitor);
+
+        let evs = link.handle_rx(
+            roundtrip_wire(MSG_HEC_ILLUMINATION_STATUS, &hec_sweep),
+            1_000,
+        );
+        assert!(
+            evs.iter().all(|e| !matches!(e, HwBusEvent::ReverseRaw(_))),
+            "0x0118 MUST NEVER emit HwBusEvent::ReverseRaw"
+        );
+        assert!(evs.contains(&HwBusEvent::ParkingBrake(false)));
+        assert!(evs.contains(&HwBusEvent::DimmerLevel(84)));
+
+        let out = eng.on_bus_events(&evs, 1_000);
+        let _ = eng.tick(1_500);
+        assert!(!eng.snapshot(1_500).is_reverse());
+        assert!(!eng.snapshot(1_500).has_flag(MzdFlags::PARKING_BRAKE));
+        assert!(out.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Vehicle {
+                parking_brake: false,
+                dimmer_level: 84,
+                ..
+            }
+        )));
+
+        // 2. Subsequent 1-byte `0x00E0` night-mode frame MUST preserve the `0x0118` dimmer level (84).
+        let e0_evs = link.handle_rx(roundtrip_wire(MSG_CAN_DAY_MODE, &[0x01]), 1_600);
+        assert_eq!(
+            e0_evs,
+            vec![HwBusEvent::Illumination {
+                night_mode: true,
+                dimmer_level: 84,
+            }]
+        );
+        let _ = eng.on_bus_events(&e0_evs, 1_600);
+        assert_eq!(eng.backlight.dimmer_level(), 84);
+
+        // 3. Real Reverse via debounced `0x00C0[3] = 1` stays latched even when `0x0118` sends
+        //    `payload[1] = 0` (430 ms lead before `0x00C0[3]` clears) and applies parking brake!
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip_wire(MSG_GPIO_STATUS, &[1, 1, 1, 1, 1, 1, 1, 0]),
+                2_000,
+            ),
+            2_000,
+        );
+        let _ = eng.tick(2_200);
+        assert!(eng.snapshot(2_200).is_reverse());
+
+        let hec_parked = [
+            0x1f, 0x00, 0x01, 0x01, 0x64, 0x01, 0x01, 0x00, 0x00, 0x04, 0x00,
+        ];
+        let _ = eng.on_bus_events(
+            &link.handle_rx(
+                roundtrip_wire(MSG_HEC_ILLUMINATION_STATUS, &hec_parked),
+                2_300,
+            ),
+            2_300,
+        );
+        assert!(
+            eng.snapshot(2_300).is_reverse(),
+            "0x0118 payload[1]=0 MUST NOT drop latched 0x00C0[3] Reverse"
+        );
+        assert!(eng.snapshot(2_300).has_flag(MzdFlags::PARKING_BRAKE));
+        assert_eq!(eng.backlight.dimmer_level(), 100);
+
+        // Truncated `0x0118` payload fails closed (never falls back to reading mask byte 0!).
+        assert_eq!(HecIlluminationStatus::decode(&[0x1f]), None);
+        assert!(link
+            .handle_rx(roundtrip_wire(MSG_HEC_ILLUMINATION_STATUS, &[0x1f]), 2_400)
+            .is_empty());
+    }
+
+    #[test]
+    fn vip_0x011a_trans_gear_decodes_at_lever_and_combined_pid_mask() {
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        fn roundtrip_wire(msg_id: u16, payload: &[u8]) -> VipMessage {
+            let wire = VipMessage::new(msg_id, payload).encode();
+            match VipFrame::decode(&wire) {
+                VipFrame::Data(m) => m,
+                other => panic!("expected valid 20B VIP frame, got {other:?}"),
+            }
+        }
+
+        let mut link = VipLinkState::new();
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // Real-car Park, Reverse, Neutral, Drive (1st/2nd/3rd) frames (`mask=0x02`, `len=9`):
+        let samples: [(&[u8], VehicleGear, u8); 6] = [
+            (
+                &[0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01],
+                VehicleGear::Park,
+                0x00,
+            ),
+            (
+                &[0x02, 0x00, 0x00, 0x01, 0x00, 0x0e, 0x00, 0x01, 0x02],
+                VehicleGear::Reverse,
+                0x0e,
+            ),
+            (
+                &[0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x03],
+                VehicleGear::Neutral,
+                0x00,
+            ),
+            (
+                &[0x02, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x04],
+                VehicleGear::Drive,
+                0x01,
+            ),
+            (
+                &[0x02, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x01, 0x04],
+                VehicleGear::Drive,
+                0x02,
+            ),
+            (
+                &[0x02, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x02, 0x04],
+                VehicleGear::Drive,
+                0x03,
+            ),
+        ];
+        for (i, (raw, exp_gear, exp_trg)) in samples.iter().enumerate() {
+            let parsed = TransGearFrame::decode(raw).expect("valid 0x011a");
+            assert_eq!(parsed.lever_gear, *exp_gear);
+            assert_eq!(parsed.gear_pos_trg, Some(*exp_trg));
+            let ts = 1_000 + (i as u64) * 100;
+            let evs = link.handle_rx(roundtrip_wire(MSG_TRANS_GEAR_ENGINE_INFO, raw), ts);
+            assert_eq!(evs, vec![HwBusEvent::GearChanged(*exp_gear)]);
+            let _ = eng.on_bus_events(&evs, ts);
+            assert_eq!(eng.snapshot(ts).gear, *exp_gear as u8);
+        }
+
+        // Between-detent transition (`lever=0`, `trg=0x0f`) decodes `Unknown` and preserves Drive.
+        let trans = [0x02, 0x00, 0x00, 0x01, 0x00, 0x0f, 0x00, 0x00, 0x00];
+        assert_eq!(
+            TransGearFrame::decode(&trans).unwrap().lever_gear,
+            VehicleGear::Unknown
+        );
+        assert!(link
+            .handle_rx(roundtrip_wire(MSG_TRANS_GEAR_ENGINE_INFO, &trans), 2_000)
+            .is_empty());
+        assert_eq!(eng.snapshot(2_000).gear, VehicleGear::Drive as u8);
+
+        // Engine-load-only frame (`mask=0x01`, `len=5`) parses bit 0 cleanly without emitting gear.
+        let eng_only = [0x01, 0x2a, 0x00, 0x01, 0x00];
+        let parsed_eng = TransGearFrame::decode(&eng_only).expect("mask=0x01");
+        assert_eq!(parsed_eng.engine_load, Some(0x2a));
+        assert_eq!(parsed_eng.neutral_switch, Some(true));
+        assert_eq!(parsed_eng.clutch_switch, Some(false));
+        assert_eq!(parsed_eng.lever_gear, VehicleGear::Unknown);
+        assert!(link
+            .handle_rx(roundtrip_wire(MSG_TRANS_GEAR_ENGINE_INFO, &eng_only), 2_100)
+            .is_empty());
+
+        // Combined `mask=0x03` (`len=13`): 4 B engine load + 8 B transmission block (Low = 5).
+        let combined = [
+            0x03, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x00, 0x02, 0x05,
+        ];
+        let parsed_both = TransGearFrame::decode(&combined).expect("mask=0x03");
+        assert_eq!(parsed_both.engine_load, Some(0x10));
+        assert_eq!(parsed_both.gear_pos_trg, Some(2));
+        assert_eq!(parsed_both.lever_gear, VehicleGear::Low);
+        let ev_low = link.handle_rx(roundtrip_wire(MSG_TRANS_GEAR_ENGINE_INFO, &combined), 2_200);
+        assert_eq!(ev_low, vec![HwBusEvent::GearChanged(VehicleGear::Low)]);
+        let _ = eng.on_bus_events(&ev_low, 2_200);
+        assert_eq!(eng.snapshot(2_200).gear, VehicleGear::Low as u8);
+
+        // Truncated frames fail closed.
+        assert_eq!(
+            TransGearFrame::decode(&[0x03, 0x01, 0x02, 0x03, 0x04]),
+            None
+        );
+        assert_eq!(TransGearFrame::decode(&[0x00]), None);
     }
 }

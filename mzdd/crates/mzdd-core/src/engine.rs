@@ -1072,11 +1072,32 @@ impl MzdCoreEngine {
                     speed_kph_x10,
                     gear,
                 } => {
+                    let prev_moving = self.speed_kph_x10 > 0;
                     self.speed_kph_x10 = *speed_kph_x10;
                     if *gear != VehicleGear::Unknown {
                         self.gear = *gear;
                     }
+                    if (self.speed_kph_x10 > 0) != prev_moving {
+                        need_lifecycle = true;
+                    }
                     out.hal_events.push(self.vehicle_event());
+                }
+                HwBusEvent::GearChanged(gear) => {
+                    if *gear != VehicleGear::Unknown && self.gear != *gear {
+                        self.gear = *gear;
+                        out.hal_events.push(self.vehicle_event());
+                    }
+                }
+                HwBusEvent::ParkingBrake(engaged) => {
+                    if self.parking_brake != *engaged {
+                        self.parking_brake = *engaged;
+                        out.hal_events.push(self.vehicle_event());
+                    }
+                }
+                HwBusEvent::DimmerLevel(level) => {
+                    if self.backlight.on_can_dimmer_level(*level) {
+                        out.hal_events.push(self.vehicle_event());
+                    }
                 }
                 HwBusEvent::BatteryMv(mv) => {
                     let rev = self.dual_rev.is_effective_reverse();

@@ -16,6 +16,10 @@ mod drm_failover;
 
 use drm_failover::{CamDemandDriver, DrmFailoverController};
 use mzd_hal_mazda_gen1::vip::{encode_hw_command, VipLinkState, VipMessage};
+use mzd_hal_mazda_gen1::vip_capture::{
+    VipCaptureConfig, VipUnthrottledFilter, DEFAULT_VIP_CAPTURE_MAX_BYTES,
+    DEFAULT_VIP_CAPTURE_THROTTLE_MS,
+};
 use mzd_protocol::{
     runtime_dir, GuestStorageBacking, MzdInputEvent, VehicleRegion, CAM_SHM_FILE, ENV_GUEST_DIR,
 };
@@ -110,6 +114,30 @@ struct CliArgs {
     prewake: bool,
     region: VehicleRegion,
     stock_backup: PathBuf,
+    vip_capture: Option<VipCaptureConfig>,
+}
+
+fn build_vip_capture_config(
+    path: Option<PathBuf>,
+    unthrottled_spec: Option<&str>,
+    max_bytes: Option<u64>,
+    throttle_ms: Option<u64>,
+) -> Option<VipCaptureConfig> {
+    let path = path?;
+    let mut cfg = VipCaptureConfig::new(path);
+    if let Some(spec) = unthrottled_spec {
+        match VipUnthrottledFilter::parse(spec) {
+            Ok(filter) => cfg.unthrottled = filter,
+            Err(e) => eprintln!("mzdd: ignoring invalid vip-capture-unthrottled '{spec}': {e}"),
+        }
+    }
+    if let Some(bytes) = max_bytes {
+        cfg.max_bytes = bytes;
+    } else {
+        cfg.max_bytes = DEFAULT_VIP_CAPTURE_MAX_BYTES;
+    }
+    cfg.throttle_ms = throttle_ms.unwrap_or(DEFAULT_VIP_CAPTURE_THROTTLE_MS);
+    Some(cfg)
 }
 
 fn parse_region_str(raw: &str) -> VehicleRegion {
@@ -141,6 +169,18 @@ fn parse_args() -> CliArgs {
         .map(|v| parse_region_str(&v))
         .unwrap_or(VehicleRegion::Unknown);
     let mut stock_backup = PathBuf::from(DEFAULT_STOCK_BACKUP_PATH);
+    let mut vip_capture_path = std::env::var_os("MZD_VIP_CAPTURE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut vip_capture_unthrottled = std::env::var("MZD_VIP_CAPTURE_UNTHROTTLED")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let mut vip_capture_max_bytes = std::env::var("MZD_VIP_CAPTURE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let mut vip_capture_throttle_ms = std::env::var("MZD_VIP_CAPTURE_THROTTLE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -173,9 +213,42 @@ fn parse_args() -> CliArgs {
                     stock_backup = PathBuf::from(v);
                 }
             }
+            "--vip-capture" => {
+                if let Some(v) = it.next() {
+                    if !v.is_empty() {
+                        vip_capture_path = Some(PathBuf::from(v));
+                    }
+                }
+            }
+            "--vip-capture-unthrottled" => {
+                if let Some(v) = it.next() {
+                    vip_capture_unthrottled = Some(v);
+                }
+            }
+            "--vip-capture-max-bytes" => {
+                if let Some(v) = it.next() {
+                    if let Ok(n) = v.trim().parse::<u64>() {
+                        vip_capture_max_bytes = Some(n);
+                    }
+                }
+            }
+            "--vip-capture-throttle-ms" => {
+                if let Some(v) = it.next() {
+                    if let Ok(ms) = v.trim().parse::<u64>() {
+                        vip_capture_throttle_ms = Some(ms);
+                    }
+                }
+            }
             _ => {}
         }
     }
+
+    let vip_capture = build_vip_capture_config(
+        vip_capture_path,
+        vip_capture_unthrottled.as_deref(),
+        vip_capture_max_bytes,
+        vip_capture_throttle_ms,
+    );
 
     CliArgs {
         run_dir,
@@ -185,6 +258,7 @@ fn parse_args() -> CliArgs {
         prewake,
         region,
         stock_backup,
+        vip_capture,
     }
 }
 
@@ -295,18 +369,19 @@ fn main() {
     let alsa_worker = mzd_hal_mazda_gen1::linux_hw::AsyncAlsaWorker::spawn();
 
     #[cfg(target_os = "linux")]
-    spawn_linux_workers(
-        Arc::clone(&dual_rev),
-        Arc::clone(&desired_pwm),
-        Arc::clone(&lvds_wake_gen),
-        Arc::clone(&hw_inbox),
-        Arc::clone(&vip_tx_queue),
-        Arc::clone(&stop_workers),
+    spawn_linux_workers(LinuxWorkerArgs {
+        dual_rev: Arc::clone(&dual_rev),
+        desired_pwm: Arc::clone(&desired_pwm),
+        lvds_wake_gen: Arc::clone(&lvds_wake_gen),
+        inbox: Arc::clone(&hw_inbox),
+        vip_tx_queue: Arc::clone(&vip_tx_queue),
+        vip_capture: cli.vip_capture.clone(),
+        stop: Arc::clone(&stop_workers),
         wake,
-    );
+    });
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (&wake, &vip_tx_queue);
+        let _ = (&wake, &vip_tx_queue, &cli.vip_capture);
         server.engine.set_hal_ready(true);
         server.publish_shm();
     }
@@ -447,15 +522,29 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_linux_workers(
+struct LinuxWorkerArgs {
     dual_rev: Arc<DualSourceReverse>,
     desired_pwm: Arc<AtomicU16>,
     lvds_wake_gen: Arc<AtomicU32>,
     inbox: Arc<Mutex<VecDeque<HwEvent>>>,
     vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
+    vip_capture: Option<VipCaptureConfig>,
     stop: Arc<AtomicBool>,
     wake: mzdd_core::server::WakeupHandle,
-) {
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_linux_workers(args: LinuxWorkerArgs) {
+    let LinuxWorkerArgs {
+        dual_rev,
+        desired_pwm,
+        lvds_wake_gen,
+        inbox,
+        vip_tx_queue,
+        vip_capture,
+        stop,
+        wake,
+    } = args;
     use mzd_hal_mazda_gen1::linux_hw::{LinuxReverseGpio, Rs485RdsPort};
     use mzd_hal_mazda_gen1::lvds_uart::{linux::LvdsUart, LVDS_UART_DEV};
     use mzd_hal_mazda_gen1::vip::{
@@ -463,6 +552,7 @@ fn spawn_linux_workers(
         VipFrame, VipSpiFramer, ATOD_BATTERY_CHANNEL, MSG_ATOD_REQUEST_1, MSG_HB_RESP,
         VIP_IRQ_GPIO, VIP_SPI_DEV,
     };
+    use mzd_hal_mazda_gen1::vip_capture::{VipCaptureDir, VipCaptureWriter};
     use mzdd_core::reverse::GPIO43_POLL_INTERVAL_MS;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -514,6 +604,10 @@ fn spawn_linux_workers(
                 let mut framer = VipSpiFramer::new();
                 framer.enqueue_startup_handshake();
 
+                let mut capture = vip_capture
+                    .as_ref()
+                    .and_then(|cfg| VipCaptureWriter::open(cfg).ok());
+                let vip_started = Instant::now();
                 let mut initial_pending = bus.as_ref().is_some_and(|s| s.is_irq_low());
                 let mut last_hb = Instant::now();
                 let mut last_atod: Option<Instant> = None;
@@ -559,8 +653,19 @@ fn spawn_linux_workers(
                     if got_irq {
                         let (wire, sent_data) = framer.next_tx_frame();
                         if let Ok(rx) = spi.transfer(&wire) {
+                            let ts_ms = vip_started.elapsed().as_millis() as u64;
+                            if sent_data {
+                                if let Some(ref mut cap) = capture {
+                                    if let VipFrame::Data(tx_msg) = VipFrame::decode(&wire) {
+                                        cap.record(ts_ms, VipCaptureDir::Tx, &tx_msg);
+                                    }
+                                }
+                            }
                             match framer.on_rx_frame(&rx, sent_data) {
                                 VipFrame::Data(msg) => {
+                                    if let Some(ref mut cap) = capture {
+                                        cap.record(ts_ms, VipCaptureDir::Rx, &msg);
+                                    }
                                     last_alive_push = Some(Instant::now());
                                     push_event(&inbox_bg, &wake_bg, HwEvent::VipRx(msg));
                                 }
@@ -576,6 +681,9 @@ fn spawn_linux_workers(
                             }
                         }
                     }
+                }
+                if let Some(ref mut cap) = capture {
+                    cap.flush();
                 }
             });
     }
@@ -780,6 +888,39 @@ mod tests {
         assert_eq!(
             stealth.next_action(5_000, 1),
             LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
+        );
+    }
+
+    #[test]
+    fn vip_capture_cli_builder_handles_defaults_targeted_ids_and_invalid_specs() {
+        assert!(build_vip_capture_config(None, Some("all"), None, None).is_none());
+
+        let cfg = build_vip_capture_config(
+            Some(PathBuf::from("/tmp/vip.jsonl")),
+            Some("0x0176,0x0131,0x0123"),
+            Some(2 * 1024 * 1024),
+            Some(1_000),
+        )
+        .expect("capture config");
+        assert!(cfg.unthrottled.is_unthrottled(0x0176));
+        assert!(cfg.unthrottled.is_unthrottled(0x0131));
+        assert!(cfg.unthrottled.is_unthrottled(0x0123));
+        assert!(!cfg.unthrottled.is_unthrottled(0x0100));
+        assert_eq!(cfg.effective_max_bytes(), 2 * 1024 * 1024);
+
+        // Invalid unthrottled spec falls back cleanly to default throttled capture (fail-safe).
+        let fallback = build_vip_capture_config(
+            Some(PathBuf::from("/tmp/vip.jsonl")),
+            Some("0x9999"),
+            None,
+            None,
+        )
+        .expect("fallback config");
+        assert!(!fallback.unthrottled.all);
+        assert!(fallback.unthrottled.ids.is_empty());
+        assert_eq!(
+            fallback.effective_max_bytes(),
+            DEFAULT_VIP_CAPTURE_MAX_BYTES
         );
     }
 }
