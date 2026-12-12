@@ -1364,6 +1364,106 @@ MZD_USB_LOCK_DIR="$TMP_ROOT/d2-lock-un" \
 assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Drive #2: uninstall on Live-CD USB never auto-reboots"
 assert_contains "$(cat "$D2_DIALOG_LOG")" "mzd-boot uninstalled. Stock Mazda Connect restored." "Drive #2: uninstall displays jci-dialog notice"
 
+# 8l. P1-1 regression: 1-step zero-serial upgrade of pre-#30 `# BEGIN GREENLIGHT BOOTSTRAP` via BOTH run.sh & tweaks.sh!
+rm -f "$D2_USB/UNINSTALL_MZD_BOOTSTRAP"
+mk_legacy_greenlight_root() {
+    rdir="$1"
+    mk_d2_root "$rdir"
+    cat > "$rdir/jci/scripts/stage_1.sh" << 'EOF'
+#!/bin/sh
+# BEGIN GREENLIGHT BOOTSTRAP
+if [ -x /jci/scripts/greenlight-bootstrap-hook.sh ]; then
+    setsid /jci/scripts/greenlight-bootstrap-hook.sh </dev/null >/dev/null 2>&1 &
+fi
+# END GREENLIGHT BOOTSTRAP
+# Stock Mazda Connect v74 stage_1.sh
+echo "STOCK_STAGE_1_BODY"
+exit 0
+EOF
+    cp -p "$TMP_ROOT/stock-orig-ref" "$rdir/jci/scripts/stage_1.sh.greenlight-bootstrap-orig"
+    printf '#!/bin/sh\nexit 0\n' > "$rdir/jci/scripts/greenlight-bootstrap-hook.sh"
+    chmod 755 "$rdir/jci/scripts/stage_1.sh" "$rdir/jci/scripts/greenlight-bootstrap-hook.sh"
+}
+
+# 8l-1: 74.00.324A+ zero-serial run.sh 1-step upgrade + verify + Live-CD auto-reboot + 0-byte-diff uninstall
+P1_RUN_ROOT="$TMP_ROOT/p1-legacy-run-root"
+mk_legacy_greenlight_root "$P1_RUN_ROOT"
+: > "$D2_DIALOG_LOG"
+: > "$D2_REBOOT_LOG"
+OUT_P1_RUN="$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p1-lock-run" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p1-stamp-run" \
+    MZD_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    MZD_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$P1_RUN_ROOT"
+)"
+assert_contains "$OUT_P1_RUN" "MZD_BOOTSTRAP_INSTALLED" "P1-1: run.sh migrates pre-#30 GREENLIGHT BOOTSTRAP in 1 step"
+assert_contains "$OUT_P1_RUN" "VERIFY_OK" "P1-1: run.sh passes post-upgrade verify on legacy CMU"
+assert_contains "$OUT_P1_RUN" "USB_BOOTSTRAP_DONE: action=install status=ok" "P1-1: run.sh completes legacy upgrade status=ok"
+assert_eq "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "P1-1: run.sh Live-CD legacy upgrade triggers single auto-reboot"
+assert_contains "$(cat "$D2_DIALOG_LOG")" "mzd-boot installed! Rebooting..." "P1-1: run.sh displays jci-dialog reboot notice after legacy upgrade"
+if ! grep -Fq 'GREENLIGHT BOOTSTRAP' "$P1_RUN_ROOT/jci/scripts/stage_1.sh" \
+    && grep -Fq 'MZD-BOOT BOOTSTRAP' "$P1_RUN_ROOT/jci/scripts/stage_1.sh" \
+    && [ ! -e "$P1_RUN_ROOT/jci/scripts/greenlight-bootstrap-hook.sh" ] \
+    && [ ! -e "$P1_RUN_ROOT/jci/scripts/stage_1.sh.greenlight-bootstrap-orig" ] \
+    && cmp -s "$TMP_ROOT/stock-orig-ref" "$P1_RUN_ROOT/jci/scripts/stage_1.sh.mzd-boot-orig"; then
+    pass "P1-1: run.sh preserved true factory backup and cleaned legacy files"
+else
+    fail "P1-1: run.sh legacy migration state mismatch!"
+fi
+sh "$CLI" uninstall --root "$P1_RUN_ROOT" >/dev/null
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$P1_RUN_ROOT/jci/scripts/stage_1.sh"; then
+    pass "P1-1: uninstall after run.sh legacy upgrade restores 0-byte-diff factory stage_1.sh"
+else
+    fail "P1-1: uninstall after run.sh legacy upgrade did not restore exact factory stage_1.sh"
+fi
+
+# 8l-2: Pre-59.00.502 tweaks.sh 1-step upgrade + verify + 0-byte-diff uninstall
+P1_TW_ROOT="$TMP_ROOT/p1-legacy-tweaks-root"
+mk_legacy_greenlight_root "$P1_TW_ROOT"
+OUT_P1_TW="$(sh "$D2_USB/tweaks.sh" --root "$P1_TW_ROOT")"
+assert_contains "$OUT_P1_TW" "MZD_BOOTSTRAP_INSTALLED" "P1-1: tweaks.sh migrates pre-#30 GREENLIGHT BOOTSTRAP in 1 step"
+assert_contains "$OUT_P1_TW" "VERIFY_OK" "P1-1: tweaks.sh passes post-upgrade verify on legacy CMU"
+assert_contains "$OUT_P1_TW" "USB_BOOTSTRAP_DONE: action=install status=ok" "P1-1: tweaks.sh completes legacy upgrade status=ok"
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$P1_TW_ROOT/jci/scripts/stage_1.sh.mzd-boot-orig" \
+    && [ ! -e "$P1_TW_ROOT/jci/scripts/greenlight-bootstrap-hook.sh" ] \
+    && [ ! -e "$P1_TW_ROOT/jci/scripts/stage_1.sh.greenlight-bootstrap-orig" ]; then
+    pass "P1-1: tweaks.sh preserved true factory backup and cleaned legacy files"
+else
+    fail "P1-1: tweaks.sh legacy migration state mismatch!"
+fi
+sh "$CLI" uninstall --root "$P1_TW_ROOT" >/dev/null
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$P1_TW_ROOT/jci/scripts/stage_1.sh"; then
+    pass "P1-1: uninstall after tweaks.sh legacy upgrade restores 0-byte-diff factory stage_1.sh"
+else
+    fail "P1-1: uninstall after tweaks.sh legacy upgrade did not restore exact factory stage_1.sh"
+fi
+
+# 8l-3: Unbalanced legacy GREENLIGHT BOOTSTRAP marker still fails closed via run.sh without touching stage_1.sh
+P1_UNBAL_ROOT="$TMP_ROOT/p1-legacy-unbal-root"
+mk_d2_root "$P1_UNBAL_ROOT"
+cat > "$P1_UNBAL_ROOT/jci/scripts/stage_1.sh" << 'EOF'
+#!/bin/sh
+# BEGIN GREENLIGHT BOOTSTRAP
+echo "UNBALANCED_BODY_MUST_SURVIVE"
+EOF
+chmod 755 "$P1_UNBAL_ROOT/jci/scripts/stage_1.sh"
+: > "$D2_REBOOT_LOG"
+if MZD_USB_LOCK_DIR="$TMP_ROOT/p1-lock-unbal" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p1-stamp-unbal" \
+    MZD_USB_JCI_DIALOG="$D2_MOCK_DIALOG" \
+    MZD_USB_REBOOT_CMD="$D2_MOCK_REBOOT" \
+    sh "$D2_RUN" --root "$P1_UNBAL_ROOT" >/dev/null 2>&1; then
+    fail "P1-1: run.sh must fail closed on unbalanced legacy marker!"
+else
+    if grep -Fq 'UNBALANCED_BODY_MUST_SURVIVE' "$P1_UNBAL_ROOT/jci/scripts/stage_1.sh" \
+        && [ "$(wc -l < "$D2_REBOOT_LOG" | tr -d ' \t\r\n')" -eq 0 ]; then
+        pass "P1-1: run.sh fails closed on unbalanced legacy marker with 0 writes and 0 reboot"
+    else
+        fail "P1-1: unbalanced legacy rejection damaged stage_1.sh or rebooted!"
+    fi
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 [ "$FAIL_COUNT" -eq 0 ]

@@ -42,10 +42,12 @@ pub struct LiveUsbManifest {
     pub schema: u32,
     pub name: String,
     pub board: String,
+    pub kexec_module: Option<PathBuf>,
     pub kernel: PathBuf,
     pub dtb: PathBuf,
     pub initramfs: Option<PathBuf>,
     pub cmdline: Option<String>,
+    pub kexec_module_sha256: Option<Digest>,
     pub kernel_sha256: Digest,
     pub dtb_sha256: Digest,
     pub initramfs_sha256: Option<Digest>,
@@ -193,10 +195,12 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
     let mut schema: Option<u32> = None;
     let mut name: Option<String> = None;
     let mut board: Option<String> = None;
+    let mut kexec_module: Option<PathBuf> = None;
     let mut kernel: Option<PathBuf> = None;
     let mut dtb: Option<PathBuf> = None;
     let mut initramfs: Option<PathBuf> = None;
     let mut cmdline: Option<String> = None;
+    let mut kexec_module_sha256: Option<Digest> = None;
     let mut kernel_sha256: Option<Digest> = None;
     let mut dtb_sha256: Option<Digest> = None;
     let mut initramfs_sha256: Option<Digest> = None;
@@ -262,9 +266,8 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
                 }
             }
             (Section::Root, "kexec_module") => {
-                // Unused during Linux 7 native `SYS_kexec_load`, still path-validated.
                 let s = parse_quoted_string(val, line_no, key)?;
-                let _ = validate_relative_artifact_path(&s, line_no, key)?;
+                kexec_module = Some(validate_relative_artifact_path(&s, line_no, key)?);
             }
             (Section::Root, "kernel") => {
                 let s = parse_quoted_string(val, line_no, key)?;
@@ -289,8 +292,10 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
             }
             (Section::Sha256, "kexec_module") => {
                 let s = parse_quoted_string(val, line_no, key)?;
-                Digest::from_hex(&s)
-                    .map_err(|e| ManifestError(format!("line {line_no}: sha256.{key}: {e}")))?;
+                kexec_module_sha256 =
+                    Some(Digest::from_hex(&s).map_err(|e| {
+                        ManifestError(format!("line {line_no}: sha256.{key}: {e}"))
+                    })?);
             }
             (Section::Sha256, "kernel") => {
                 let s = parse_quoted_string(val, line_no, key)?;
@@ -357,6 +362,13 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
     let dtb_sha256 =
         dtb_sha256.ok_or_else(|| ManifestError("missing required `[sha256].dtb`".to_string()))?;
 
+    if kexec_module.is_some() != kexec_module_sha256.is_some() {
+        return Err(ManifestError(
+            "`kexec_module` and `[sha256].kexec_module` must either both be set or both omitted"
+                .to_string(),
+        ));
+    }
+
     if initramfs.is_some() != initramfs_sha256.is_some() {
         return Err(ManifestError(
             "`initramfs` and `[sha256].initramfs` must either both be set or both omitted"
@@ -368,10 +380,12 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
         schema,
         name,
         board,
+        kexec_module,
         kernel,
         dtb,
         initramfs,
         cmdline,
+        kexec_module_sha256,
         kernel_sha256,
         dtb_sha256,
         initramfs_sha256,

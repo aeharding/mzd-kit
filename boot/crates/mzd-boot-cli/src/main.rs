@@ -590,6 +590,17 @@ fn run_live_usb_boot(args: &[String]) -> Result<CmdResult, String> {
 
 fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
     if json {
+        let kexec_module_json = match (
+            &report.kexec_module_path,
+            report.kexec_module_bytes,
+            &report.kexec_module_sha256,
+        ) {
+            (Some(p), Some(bytes), Some(sha)) => format!(
+                "{{\"path\": \"{}\", \"bytes\": {bytes}, \"sha256\": \"{sha}\"}}",
+                json_escape(&p.display().to_string())
+            ),
+            _ => "null".to_string(),
+        };
         let initramfs_json = match (
             &report.initramfs_path,
             report.initramfs_bytes,
@@ -615,6 +626,7 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
              \x20 \"schema\": {},\n\
              \x20 \"name\": \"{}\",\n\
              \x20 \"board\": \"{}\",\n\
+             \x20 \"kexec_module\": {kexec_module_json},\n\
              \x20 \"kernel\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}},\n\
              \x20 \"dtb\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\", \"bootargs\": {dtb_bootargs_json}}},\n\
              \x20 \"initramfs\": {initramfs_json},\n\
@@ -635,24 +647,32 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
             json_escape(&report.escape_hatch),
         )
     } else {
-        let mut lines = vec![
-            format!(
-                "BUNDLE_VERIFY_OK: name=\"{}\" board={} schema={}",
-                report.name, report.board, report.schema
-            ),
-            format!(
-                "  kernel    : {} ({} B, sha256={})",
-                report.kernel_path.display(),
-                report.kernel_bytes,
-                report.kernel_sha256
-            ),
-            format!(
-                "  dtb       : {} ({} B, sha256={})",
-                report.dtb_path.display(),
-                report.dtb_bytes,
-                report.dtb_sha256
-            ),
-        ];
+        let mut lines = vec![format!(
+            "BUNDLE_VERIFY_OK: name=\"{}\" board={} schema={}",
+            report.name, report.board, report.schema
+        )];
+        if let (Some(p), Some(bytes), Some(sha)) = (
+            &report.kexec_module_path,
+            report.kexec_module_bytes,
+            &report.kexec_module_sha256,
+        ) {
+            lines.push(format!(
+                "  kexec_mod : {} ({bytes} B, sha256={sha})",
+                p.display()
+            ));
+        }
+        lines.push(format!(
+            "  kernel    : {} ({} B, sha256={})",
+            report.kernel_path.display(),
+            report.kernel_bytes,
+            report.kernel_sha256
+        ));
+        lines.push(format!(
+            "  dtb       : {} ({} B, sha256={})",
+            report.dtb_path.display(),
+            report.dtb_bytes,
+            report.dtb_sha256
+        ));
         if let (Some(p), Some(bytes), Some(sha)) = (
             &report.initramfs_path,
             report.initramfs_bytes,
@@ -1068,7 +1088,70 @@ mod tests {
         .expect("kernel-only verify-bundle ok");
         assert!(k_only.output.contains("\"initramfs\": null"));
 
+        // 2b. Optional kexec_module is SHA-256 verified when present and rejected on tamper/unpaired
+        let kmod = b"\x7fELFmock-kexec-module";
+        let km_sha = Sha256::hash_bytes(kmod);
+        fs::write(dir.join("boot/oc_kexec_jump.ko"), kmod).unwrap();
+        fs::write(
+            dir.join("cmu-boot.toml"),
+            format!(
+                "schema = 1\nname = \"Carrier Bundle\"\nboard = \"mazda-gen1-imx6q\"\n\
+                 kexec_module = \"boot/oc_kexec_jump.ko\"\nkernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
+                 [sha256]\nkexec_module = \"{km_sha}\"\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
+            ),
+        )
+        .unwrap();
+        let km_ok = run(&s(&[
+            "mzd-boot",
+            "verify-bundle",
+            "--boot-dir",
+            dir.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("kexec_module verify-bundle ok");
+        assert!(km_ok.output.contains(&format!("\"sha256\": \"{km_sha}\"")));
+
+        fs::write(dir.join("boot/oc_kexec_jump.ko"), b"\x7fELFtampered").unwrap();
+        let km_err = run(&s(&[
+            "mzd-boot",
+            "verify-bundle",
+            "--boot-dir",
+            dir.to_str().unwrap(),
+        ]))
+        .err()
+        .expect("tampered kexec_module must fail");
+        assert!(km_err.contains("kexec_module SHA-256 mismatch"));
+
+        // Unpaired kexec_module (missing [sha256].kexec_module) fails closed
+        fs::write(
+            dir.join("cmu-boot.toml"),
+            format!(
+                "schema = 1\nname = \"Unpaired Module\"\nboard = \"mazda-gen1-imx6q\"\n\
+                 kexec_module = \"boot/oc_kexec_jump.ko\"\nkernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
+                 [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
+            ),
+        )
+        .unwrap();
+        let km_unpaired = run(&s(&[
+            "mzd-boot",
+            "verify-bundle",
+            "--boot-dir",
+            dir.to_str().unwrap(),
+        ]))
+        .err()
+        .expect("unpaired kexec_module must fail");
+        assert!(km_unpaired.contains("kexec_module"));
+
         // 3. Tampered kernel fails closed on SHA-256 mismatch
+        fs::write(
+            dir.join("cmu-boot.toml"),
+            format!(
+                "schema = 1\nname = \"Kernel-Only OS\"\nboard = \"mazda-gen1-imx6q\"\n\
+                 kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
+                 [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
+            ),
+        )
+        .unwrap();
         let mut bad_z = z.clone();
         bad_z[128] ^= 0xFF;
         fs::write(dir.join("boot/zImage"), &bad_z).unwrap();

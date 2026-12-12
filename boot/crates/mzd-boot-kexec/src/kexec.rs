@@ -1265,12 +1265,18 @@ fn trigger_stock_escape(
     })
 }
 
+/// Maximum bounded size for an optional Stock 3.0.35 `kexec_module` (`.ko`, 16 MiB).
+const MAX_KEXEC_MODULE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Verified read-only summary of an OS-agnostic `cmu-boot.toml` bundle directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedBundleReport {
     pub schema: u32,
     pub name: String,
     pub board: String,
+    pub kexec_module_path: Option<PathBuf>,
+    pub kexec_module_bytes: Option<usize>,
+    pub kexec_module_sha256: Option<String>,
     pub kernel_path: PathBuf,
     pub kernel_bytes: usize,
     pub kernel_sha256: String,
@@ -1288,7 +1294,7 @@ pub struct VerifiedBundleReport {
 }
 
 /// Strictly read-only, fail-closed verifier for any OS-agnostic `cmu-boot.toml` bundle
-/// (kernel `zImage` + FDT `dtb` + optional `initramfs`).
+/// (kernel `zImage` + FDT `dtb` + optional `initramfs` + optional `kexec_module`).
 ///
 /// Rejects symlinks on `boot_dir`, `cmu-boot.toml`, and every artifact path component;
 /// checks SHA-256 digests, ARMv7 `zImage` magic/size, and FDT v17 structure with zero
@@ -1319,6 +1325,21 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
         .map_err(|e| KexecError::InvalidInput(format!("cmu-boot.toml is not valid UTF-8: {e}")))?;
     let manifest = parse_manifest(manifest_str)
         .map_err(|e| KexecError::InvalidInput(format!("invalid cmu-boot.toml: {e}")))?;
+
+    let (kexec_module_bytes, kexec_module_sha256) =
+        match (&manifest.kexec_module, &manifest.kexec_module_sha256) {
+            (Some(rel), Some(expected)) => {
+                let buf = read_artifact_under_root(boot_dir, rel, MAX_KEXEC_MODULE_BYTES)?;
+                let actual_m = Sha256::hash_bytes(&buf);
+                if actual_m != *expected {
+                    return Err(KexecError::IntegrityMismatch(format!(
+                        "kexec_module SHA-256 mismatch: got {actual_m}, expected {expected}"
+                    )));
+                }
+                (Some(buf.len()), Some(actual_m.to_hex()))
+            }
+            _ => (None, None),
+        };
 
     let kernel = read_artifact_under_root(boot_dir, &manifest.kernel, MAX_ZIMAGE_BYTES as u64)?;
     let actual_k = Sha256::hash_bytes(&kernel);
@@ -1360,6 +1381,9 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
         schema: manifest.schema,
         name: manifest.name,
         board: manifest.board,
+        kexec_module_path: manifest.kexec_module,
+        kexec_module_bytes,
+        kexec_module_sha256,
         kernel_path: manifest.kernel,
         kernel_bytes: kernel.len(),
         kernel_sha256: actual_k.to_hex(),

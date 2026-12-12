@@ -611,6 +611,7 @@ log_msg "ACTION: $ACTION"
 run_bootstrap() {
     subcmd="$1"
     set -- "$RUN_TMP/mzd-bootstrap.sh" "$subcmd"
+    [ "$subcmd" = "install" ] && set -- "$@" --upgrade-legacy
     [ "$USE_ROOT" -eq 1 ] && set -- "$@" --root "$ROOT_DIR"
     [ "$NO_REMOUNT" -eq 1 ] && set -- "$@" --no-remount
     sh "$@" 2>&1
@@ -856,6 +857,7 @@ log_msg "ACTION: $ACTION"
 run_bootstrap() {
     subcmd="$1"
     set -- "$RUN_TMP/mzd-bootstrap.sh" "$subcmd"
+    [ "$subcmd" = "install" ] && set -- "$@" --upgrade-legacy
     [ "$USE_ROOT" -eq 1 ] && set -- "$@" --root "$ROOT_DIR"
     [ "$NO_REMOUNT" -eq 1 ] && set -- "$@" --no-remount
     sh "$@" 2>&1
