@@ -9,3 +9,7 @@ Third-Party Components
 1. Zero-Serial 74.00.324A+ USB Bootstrap Mechanism (boot/usb-bootstrapper/)
    Adapted from mazda-cmu150-wcp-mod (Kenatia) by Loc Le Van.
    Licensed under the MIT License; full text in LICENSES/MIT-Kenatia.txt.
+
+2. Inter Typeface (sdk/templates/hello-cmu/assets/Inter-Regular.ttf, Inter-Bold.ttf)
+   Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter).
+   Licensed under the SIL Open Font License 1.1; full text in LICENSES/OFL-1.1.txt.

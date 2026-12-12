@@ -11,6 +11,7 @@
 //! 5. Readiness handoff via `CmdGuestReady` (Layer 1 `mzdd` owns & atomically writes
 //!    `/run/mzd/healthy`), and `< 250 ms` ACC-OFF quiesce via `CmdPowerdownReady`.
 
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use mzd_display::{Display, DisplayError};
 use mzd_protocol::{
     endpoint_path, runtime_dir, AckStatus, AudioStream, CarKey, DrmYieldReason, HalClient,
@@ -18,10 +19,12 @@ use mzd_protocol::{
     MzdStateShm, ProtocolError, RadioBand, RotaryId, StateShmReader, DISPLAY_SHM_HEIGHT,
     DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH, HAL_SOCK_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
 };
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -44,13 +47,247 @@ fn install_signals() {
 
 /// ISO 15008 minimum cap-height on 7.0" 800x480 133-PPI TN-LVDS (`docs/mazda-ux-invariants.md`).
 const ISO15008_MIN_TEXT_PX: usize = 22;
-const GLYPH_W: usize = 5;
-const GLYPH_H: usize = 8;
-/// Minimum bitmap scale (`8 * 3 = 24 px >= 22 px` ISO 15008 floor).
-const MIN_TEXT_SCALE: usize = 3;
-const _: () = assert!(GLYPH_H * MIN_TEXT_SCALE >= ISO15008_MIN_TEXT_PX);
 /// Quiescent Neutral Slate for benign muted audio (`docs/mazda-ux-invariants.md` §5 — never red).
 const MUTED_SLATE_XRGB: u32 = 0x94A3B8;
+/// Hard cap on cached anti-aliased glyph masks (`docs/HARDWARE_GUIDANCE.md` §3).
+const MAX_CACHED_GLYPHS: usize = 512;
+
+/// Embedded SIL OFL-1.1 Inter proportional sans-serif faces (pure-Rust `ab_glyph`, zero C deps).
+const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
+const INTER_BOLD_TTF: &[u8] = include_bytes!("../assets/Inter-Bold.ttf");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FontWeight {
+    Regular,
+    Bold,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TextStyle {
+    cap_px: f32,
+    weight: FontWeight,
+    color: u32,
+}
+
+impl TextStyle {
+    const fn regular(cap_px: f32, color: u32) -> Self {
+        Self {
+            cap_px,
+            weight: FontWeight::Regular,
+            color,
+        }
+    }
+
+    const fn bold(cap_px: f32, color: u32) -> Self {
+        Self {
+            cap_px,
+            weight: FontWeight::Bold,
+            color,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    weight: FontWeight,
+    cap_px_x10: u16,
+    ch: char,
+}
+
+struct CachedGlyph {
+    offset_x: i32,
+    offset_y: i32,
+    width: usize,
+    height: usize,
+    advance: f32,
+    alpha: Vec<u8>,
+}
+
+struct FontEngine {
+    regular: FontRef<'static>,
+    bold: FontRef<'static>,
+    regular_h_at_100: f32,
+    bold_h_at_100: f32,
+    cache: Mutex<HashMap<GlyphKey, CachedGlyph>>,
+}
+
+impl FontEngine {
+    fn global() -> &'static Self {
+        static ENGINE: OnceLock<FontEngine> = OnceLock::new();
+        ENGINE.get_or_init(|| {
+            let regular = FontRef::try_from_slice(INTER_REGULAR_TTF)
+                .expect("embedded Inter-Regular.ttf must be valid");
+            let bold = FontRef::try_from_slice(INTER_BOLD_TTF)
+                .expect("embedded Inter-Bold.ttf must be valid");
+            let regular_h_at_100 = measure_cap_h_at_100(&regular);
+            let bold_h_at_100 = measure_cap_h_at_100(&bold);
+            Self {
+                regular,
+                bold,
+                regular_h_at_100,
+                bold_h_at_100,
+                cache: Mutex::new(HashMap::with_capacity(256)),
+            }
+        })
+    }
+
+    fn face(&self, weight: FontWeight) -> (&FontRef<'static>, f32) {
+        match weight {
+            FontWeight::Regular => (&self.regular, self.regular_h_at_100),
+            FontWeight::Bold => (&self.bold, self.bold_h_at_100),
+        }
+    }
+
+    /// Convert a desired cap-height in pixels (clamped to the ISO 15008 `>= 22 px` floor)
+    /// into an `ab_glyph::PxScale` calibrated to this face's true `'H'` outline height.
+    fn px_scale_for_cap(&self, weight: FontWeight, cap_px: f32) -> (f32, PxScale) {
+        let clamped_cap = cap_px.max(ISO15008_MIN_TEXT_PX as f32);
+        let (_, h_at_100) = self.face(weight);
+        // Add 0.6 px compensation so anti-aliased stroke bounds stay strictly >= ISO 15008 floor.
+        let scale = (clamped_cap + 0.6) * (100.0 / h_at_100);
+        (clamped_cap, PxScale::from(scale))
+    }
+
+    fn measure_width(&self, text: &str, cap_px: f32, weight: FontWeight) -> f32 {
+        let (font, _) = self.face(weight);
+        let (_, scale) = self.px_scale_for_cap(weight, cap_px);
+        let scaled = font.as_scaled(scale);
+        let mut width = 0.0f32;
+        let mut prev = None;
+        for ch in text.chars() {
+            let gid = font.glyph_id(ch);
+            if let Some(p) = prev {
+                width += scaled.kern(p, gid);
+            }
+            width += scaled.h_advance(gid);
+            prev = Some(gid);
+        }
+        width
+    }
+
+    fn draw_text(
+        &self,
+        pixels: &mut [u32],
+        x: usize,
+        top_y: usize,
+        max_x: usize,
+        text: &str,
+        style: TextStyle,
+    ) -> f32 {
+        const W: usize = DISPLAY_SHM_WIDTH as usize;
+        const H: usize = DISPLAY_SHM_HEIGHT as usize;
+        if x >= max_x || max_x == 0 {
+            return 0.0;
+        }
+        let (font, _) = self.face(style.weight);
+        let (clamped_cap, scale) = self.px_scale_for_cap(style.weight, style.cap_px);
+        let cap_px_x10 = (clamped_cap * 10.0).round() as u16;
+        let scaled = font.as_scaled(scale);
+        let baseline_y = top_y as f32 + clamped_cap;
+        let max_x_f = max_x.min(W) as f32;
+
+        let mut cache = self.cache.lock().expect("font glyph cache poisoned");
+        let mut pen_x = x as f32;
+        let mut prev_gid = None;
+
+        for ch in text.chars() {
+            let gid = font.glyph_id(ch);
+            if let Some(p) = prev_gid {
+                pen_x += scaled.kern(p, gid);
+            }
+            let key = GlyphKey {
+                weight: style.weight,
+                cap_px_x10,
+                ch,
+            };
+            if !cache.contains_key(&key) && cache.len() >= MAX_CACHED_GLYPHS {
+                cache.clear();
+            }
+            let glyph = cache
+                .entry(key)
+                .or_insert_with(|| rasterize_glyph(font, scale, ch));
+            if pen_x + glyph.advance > max_x_f && pen_x > x as f32 {
+                break;
+            }
+            if glyph.width > 0 && glyph.height > 0 {
+                let gx0 = pen_x.round() as i32 + glyph.offset_x;
+                let gy0 = baseline_y.round() as i32 + glyph.offset_y;
+                for row in 0..glyph.height {
+                    let dy = gy0 + row as i32;
+                    if dy < 0 || dy >= H as i32 {
+                        continue;
+                    }
+                    let row_off = (dy as usize) * W;
+                    let src_row = row * glyph.width;
+                    for col_i in 0..glyph.width {
+                        let a = glyph.alpha[src_row + col_i];
+                        if a == 0 {
+                            continue;
+                        }
+                        let dx = gx0 + col_i as i32;
+                        if dx < 0 || dx >= max_x.min(W) as i32 {
+                            continue;
+                        }
+                        let idx = row_off + dx as usize;
+                        pixels[idx] = if a == 255 {
+                            style.color
+                        } else {
+                            blend_xrgb(pixels[idx], style.color, a)
+                        };
+                    }
+                }
+            }
+            pen_x += glyph.advance;
+            prev_gid = Some(gid);
+        }
+        (pen_x - x as f32).max(0.0)
+    }
+}
+
+fn measure_cap_h_at_100(font: &FontRef<'_>) -> f32 {
+    let g = font
+        .glyph_id('H')
+        .with_scale_and_position(PxScale::from(100.0), ab_glyph::point(0.0, 0.0));
+    font.outline_glyph(g)
+        .map_or(60.0, |o| o.px_bounds().height().max(1.0))
+}
+
+fn rasterize_glyph(font: &FontRef<'_>, scale: PxScale, ch: char) -> CachedGlyph {
+    let scaled = font.as_scaled(scale);
+    let gid = font.glyph_id(ch);
+    let advance = scaled.h_advance(gid);
+    let glyph = gid.with_scale_and_position(scale, ab_glyph::point(0.0, 0.0));
+    if let Some(outlined) = font.outline_glyph(glyph) {
+        let bounds = outlined.px_bounds();
+        let width = bounds.width().ceil().max(0.0) as usize;
+        let height = bounds.height().ceil().max(0.0) as usize;
+        let mut alpha = vec![0u8; width.saturating_mul(height)];
+        outlined.draw(|gx, gy, cov| {
+            let ix = gx as usize;
+            let iy = gy as usize;
+            if ix < width && iy < height {
+                alpha[iy * width + ix] = (cov.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        });
+        CachedGlyph {
+            offset_x: bounds.min.x.floor() as i32,
+            offset_y: bounds.min.y.floor() as i32,
+            width,
+            height,
+            advance,
+            alpha,
+        }
+    } else {
+        CachedGlyph {
+            offset_x: 0,
+            offset_y: 0,
+            width: 0,
+            height: 0,
+            advance,
+            alpha: Vec::new(),
+        }
+    }
+}
 
 /// Live dashboard state rendered via `mzd_display::Display` (both `mzd-vm` and Mazda3 7" LVDS).
 struct DashboardState {
@@ -70,7 +307,7 @@ impl Default for DashboardState {
             band: RadioBand::Fm,
             freq_khz: 89_900,
             station: "MZD-FM".to_string(),
-            last_input: "READY - TURN DIAL OR TAP".to_string(),
+            last_input: "Ready — turn dial or tap screen".to_string(),
             last_touch: None,
             frame_count: 0,
         }
@@ -309,6 +546,22 @@ impl DrmYieldState {
     }
 }
 
+#[inline]
+fn blend_xrgb(dst: u32, src: u32, alpha: u8) -> u32 {
+    let a = u32::from(alpha);
+    let inv = 255 - a;
+    let sr = (src >> 16) & 0xFF;
+    let sg = (src >> 8) & 0xFF;
+    let sb = src & 0xFF;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let r = (sr * a + dr * inv + 127) / 255;
+    let g = (sg * a + dg * inv + 127) / 255;
+    let b = (sb * a + db * inv + 127) / 255;
+    (r << 16) | (g << 8) | b
+}
+
 fn fill_rect(pixels: &mut [u32], x: usize, y: usize, rw: usize, rh: usize, col: u32) {
     const W: usize = DISPLAY_SHM_WIDTH as usize;
     const H: usize = DISPLAY_SHM_HEIGHT as usize;
@@ -321,40 +574,270 @@ fn fill_rect(pixels: &mut [u32], x: usize, y: usize, rw: usize, rh: usize, col: 
     }
 }
 
-fn draw_rect(pixels: &mut [u32], x: usize, y: usize, rw: usize, rh: usize, col: u32) {
-    fill_rect(pixels, x, y, rw, 2, col);
-    fill_rect(pixels, x, y + rh.saturating_sub(2), rw, 2, col);
-    fill_rect(pixels, x, y, 2, rh, col);
-    fill_rect(pixels, x + rw.saturating_sub(2), y, 2, rh, col);
+#[inline]
+fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    // Avoid `f32::hypot` (`hypotf@GLIBC_2.35` on Bookworm+): coordinates are bounded to 800x480
+    // so `(ox*ox + oy*oy).sqrt()` lowers directly to ARMv7 VFPv3 `vsqrt.f32` with zero overflow.
+    let out_dist = (ox * ox + oy * oy).sqrt();
+    let in_dist = qx.max(qy).min(0.0);
+    out_dist + in_dist - r
+}
+
+fn fill_rounded_rect(
+    pixels: &mut [u32],
+    x: usize,
+    y: usize,
+    rw: usize,
+    rh: usize,
+    radius: f32,
+    col: u32,
+) {
+    const W: usize = DISPLAY_SHM_WIDTH as usize;
+    const H: usize = DISPLAY_SHM_HEIGHT as usize;
+    if rw == 0 || rh == 0 {
+        return;
+    }
+    let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5).max(0.0);
+    let x0 = x.min(W);
+    let y0 = y.min(H);
+    let x1 = x.saturating_add(rw).min(W);
+    let y1 = y.saturating_add(rh).min(H);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    if r <= 0.5 {
+        fill_rect(pixels, x, y, rw, rh, col);
+        return;
+    }
+
+    let cx = x as f32 + rw as f32 * 0.5;
+    let cy = y as f32 + rh as f32 * 0.5;
+    let hx = rw as f32 * 0.5 - r;
+    let hy = rh as f32 * 0.5 - r;
+    let r_ceil = (r.ceil() as usize).saturating_add(1);
+    let mid_y0 = y.saturating_add(r_ceil).min(y1);
+    let mid_y1 = y
+        .saturating_add(rh)
+        .saturating_sub(r_ceil)
+        .max(mid_y0)
+        .min(y1);
+    let mid_x0 = x.saturating_add(r_ceil).min(x1);
+    let mid_x1 = x
+        .saturating_add(rw)
+        .saturating_sub(r_ceil)
+        .max(mid_x0)
+        .min(x1);
+
+    for py in y0..y1 {
+        let row_off = py * W;
+        if py >= mid_y0 && py < mid_y1 {
+            pixels[row_off + x0..row_off + x1].fill(col);
+            continue;
+        }
+        let fy = py as f32 + 0.5;
+        if mid_x0 < mid_x1 {
+            pixels[row_off + mid_x0..row_off + mid_x1].fill(col);
+        }
+        for px in x0..mid_x0 {
+            let d = rounded_rect_sdf(px as f32 + 0.5, fy, cx, cy, hx, hy, r);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                pixels[row_off + px] = col;
+            } else if cov > 0.0 {
+                let a = (cov * 255.0 + 0.5) as u8;
+                pixels[row_off + px] = blend_xrgb(pixels[row_off + px], col, a);
+            }
+        }
+        for px in mid_x1..x1 {
+            let d = rounded_rect_sdf(px as f32 + 0.5, fy, cx, cy, hx, hy, r);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                pixels[row_off + px] = col;
+            } else if cov > 0.0 {
+                let a = (cov * 255.0 + 0.5) as u8;
+                pixels[row_off + px] = blend_xrgb(pixels[row_off + px], col, a);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_rounded_rect(
+    pixels: &mut [u32],
+    x: usize,
+    y: usize,
+    rw: usize,
+    rh: usize,
+    radius: f32,
+    stroke_w: f32,
+    col: u32,
+) {
+    const W: usize = DISPLAY_SHM_WIDTH as usize;
+    const H: usize = DISPLAY_SHM_HEIGHT as usize;
+    if rw == 0 || rh == 0 || stroke_w <= 0.0 {
+        return;
+    }
+    let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5).max(0.0);
+    let x0 = x.min(W);
+    let y0 = y.min(H);
+    let x1 = x.saturating_add(rw).min(W);
+    let y1 = y.saturating_add(rh).min(H);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let cx = x as f32 + rw as f32 * 0.5;
+    let cy = y as f32 + rh as f32 * 0.5;
+    let hx = rw as f32 * 0.5 - r;
+    let hy = rh as f32 * 0.5 - r;
+    let band = (r.max(stroke_w).ceil() as usize).saturating_add(2);
+    let edge = (stroke_w.ceil() as usize).saturating_add(2);
+
+    let top_end = y.saturating_add(band).min(y1);
+    let bot_start = y
+        .saturating_add(rh)
+        .saturating_sub(band)
+        .max(top_end)
+        .min(y1);
+    let left_end = x.saturating_add(edge).min(x1);
+    let right_start = x
+        .saturating_add(rw)
+        .saturating_sub(edge)
+        .max(left_end)
+        .min(x1);
+
+    let mut plot = |px: usize, py: usize| {
+        let d = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, cx, cy, hx, hy, r);
+        let outer = (0.5 - d).clamp(0.0, 1.0);
+        let inner = (0.5 - (d + stroke_w)).clamp(0.0, 1.0);
+        let cov = (outer - inner).clamp(0.0, 1.0);
+        if cov > 0.0 {
+            let idx = py * W + px;
+            pixels[idx] = if cov >= 1.0 {
+                col
+            } else {
+                blend_xrgb(pixels[idx], col, (cov * 255.0 + 0.5) as u8)
+            };
+        }
+    };
+
+    for py in y0..top_end {
+        for px in x0..x1 {
+            plot(px, py);
+        }
+    }
+    for py in top_end..bot_start {
+        for px in x0..left_end {
+            plot(px, py);
+        }
+        for px in right_start..x1 {
+            plot(px, py);
+        }
+    }
+    for py in bot_start..y1 {
+        for px in x0..x1 {
+            plot(px, py);
+        }
+    }
+}
+
+fn draw_touch_ring(pixels: &mut [u32], cx: f32, cy: f32, col: u32) {
+    const W: usize = DISPLAY_SHM_WIDTH as usize;
+    const H: usize = DISPLAY_SHM_HEIGHT as usize;
+    let outer_r = 14.0f32;
+    let inner_r = 11.5f32;
+    let dot_r = 3.5f32;
+    let x0 = (cx - outer_r - 2.0).floor().max(0.0) as usize;
+    let y0 = (cy - outer_r - 2.0).floor().max(0.0) as usize;
+    let x1 = ((cx + outer_r + 2.0).ceil() as usize).min(W);
+    let y1 = ((cy + outer_r + 2.0).ceil() as usize).min(H);
+    for py in y0..y1 {
+        let dy = py as f32 + 0.5 - cy;
+        let row_off = py * W;
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            // Bounded to ±16 px; lowers directly to VFPv3 `vsqrt.f32` (no `hypotf@GLIBC_2.35`).
+            let dist = (dx * dx + dy * dy).sqrt();
+            let ring_cov = ((outer_r + 0.5 - dist).clamp(0.0, 1.0)
+                - (inner_r + 0.5 - dist).clamp(0.0, 1.0))
+            .clamp(0.0, 1.0);
+            let fill_cov = (outer_r + 0.5 - dist).clamp(0.0, 1.0) * 0.16;
+            let dot_cov = (dot_r + 0.5 - dist).clamp(0.0, 1.0);
+            let cov = ring_cov.max(fill_cov).max(dot_cov);
+            if cov > 0.0 {
+                let idx = row_off + px;
+                let tint = if dot_cov > ring_cov { 0xFFFFFF } else { col };
+                pixels[idx] = blend_xrgb(pixels[idx], tint, (cov * 255.0 + 0.5) as u8);
+            }
+        }
+    }
+}
+
+/// Perceptual volume bar fill (`docs/mazda-ux-invariants.md` §1): `norm.powf(0.68)`.
+fn perceptual_volume_fill(volume: u8, max_volume: u8) -> f32 {
+    let max_v = f32::from(max_volume.max(1));
+    let norm = (f32::from(volume) / max_v).clamp(0.0, 1.0);
+    if norm <= 0.0 {
+        0.0
+    } else if norm >= 1.0 {
+        1.0
+    } else {
+        norm.powf(0.68)
+    }
 }
 
 fn draw_text_clipped(
     pixels: &mut [u32],
     x: usize,
-    y: usize,
+    top_y: usize,
     max_x: usize,
     text: &str,
-    scale: usize,
-    col: u32,
+    style: TextStyle,
+) -> f32 {
+    FontEngine::global().draw_text(pixels, x, top_y, max_x, text, style)
+}
+
+fn draw_text_right(
+    pixels: &mut [u32],
+    min_x: usize,
+    right_x: usize,
+    top_y: usize,
+    text: &str,
+    style: TextStyle,
 ) {
-    let s = scale.max(MIN_TEXT_SCALE);
-    let glyph_px_w = GLYPH_W * s;
-    let advance = (GLYPH_W + 1) * s;
-    let mut cx = x;
-    for ch in text.bytes() {
-        if cx.saturating_add(glyph_px_w) > max_x {
-            break;
-        }
-        let g = glyph_5x8(ch.to_ascii_uppercase());
-        for (row, &bits) in g.iter().enumerate() {
-            for col_i in 0..GLYPH_W {
-                if (bits & (1 << (4 - col_i))) != 0 {
-                    fill_rect(pixels, cx + col_i * s, y + row * s, s, s, col);
-                }
-            }
-        }
-        cx = cx.saturating_add(advance);
-    }
+    let eng = FontEngine::global();
+    let w = eng.measure_width(text, style.cap_px, style.weight).ceil() as usize;
+    let x = right_x.saturating_sub(w).max(min_x);
+    eng.draw_text(pixels, x, top_y, right_x, text, style);
+}
+
+fn draw_text_centered(
+    pixels: &mut [u32],
+    rect: (usize, usize, usize, usize),
+    text: &str,
+    style: TextStyle,
+) {
+    let (box_x, box_y, box_w, box_h) = rect;
+    let eng = FontEngine::global();
+    let clamped_cap = style.cap_px.max(ISO15008_MIN_TEXT_PX as f32);
+    let tw = eng.measure_width(text, clamped_cap, style.weight).round() as usize;
+    let tx = box_x + box_w.saturating_sub(tw) / 2;
+    let ty = box_y + box_h.saturating_sub(clamped_cap.round() as usize) / 2;
+    eng.draw_text(
+        pixels,
+        tx,
+        ty,
+        box_x + box_w,
+        text,
+        TextStyle {
+            cap_px: clamped_cap,
+            ..style
+        },
+    );
 }
 
 fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut DashboardState) {
@@ -367,220 +850,242 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
     // - Dark obsidian ground with >= 0.62 Night / >= 0.72 Day off-axis TN-LVDS text contrast.
     // - Sapphire for interactive/focus states; Red reserved strictly for faults & Reverse interlock.
     // - Muted volume bar uses Quiescent Neutral Slate (0x94A3B8), never red.
-    let bg = if night { 0x03060A } else { 0x0C1320 };
-    let bar = if night { 0x0D131F } else { 0x162236 };
-    let card = if night { 0x0B101B } else { 0x131E30 };
-    let track = 0x06090F;
+    let bg = if night { 0x05080F } else { 0x0B1220 };
+    let bar = if night { 0x0C1320 } else { 0x131E32 };
+    let card = if night { 0x0F1726 } else { 0x152238 };
+    let track = if night { 0x070B13 } else { 0x0A111F };
     let border = if rev {
         0xDC2626
     } else if night {
-        0x2B5C8F
+        0x223854
     } else {
-        0x3B82F6
+        0x2A476E
     };
-    let accent = if night { 0x7DD3FC } else { 0x4EA3FF };
-    let fg = 0xF2F6FC;
-    let muted = if night { 0xA3B4CC } else { 0xB8C7DC };
+    let divider = if night { 0x1B2B42 } else { 0x223858 };
+    let accent = if night { 0x7DD3FC } else { 0x58A6FF };
+    let fg = 0xF3F6FA;
+    let muted = if night { 0xA6B8CE } else { 0xB8C8DC };
 
     pixels.fill(bg);
-    fill_rect(pixels, 0, 0, W, 58, bar);
-    fill_rect(pixels, 0, 58, W, 3, border);
+    fill_rect(pixels, 0, 0, W, 62, bar);
+    fill_rect(pixels, 0, 62, W, 2, border);
 
-    // Top status bar: all labels at 24 px (`scale = 3`, >= 22 px ISO 15008 floor).
-    draw_text_clipped(pixels, 16, 17, 272, "HELLO-CMU RS", 3, fg);
+    // Top status bar: smooth anti-aliased Inter Bold/Regular (>= 22 px ISO 15008 cap-height floor).
+    draw_text_clipped(pixels, 20, 20, 212, "Hello CMU", TextStyle::bold(22.0, fg));
+
     let secs = ui.started.elapsed().as_secs();
     let clock = format!("{:02}:{:02}", (secs / 60) % 100, secs % 60);
-    draw_text_clipped(pixels, 286, 17, 400, &clock, 3, accent);
+    draw_text_clipped(pixels, 218, 20, 336, &clock, TextStyle::bold(22.0, accent));
 
-    let batt = format!("{:.1}V", f32::from(snap.battery_mv) / 1000.0);
-    draw_text_clipped(pixels, 414, 17, 520, &batt, 3, fg);
+    let batt = format!("{:.1} V", f32::from(snap.battery_mv) / 1000.0);
+    draw_text_clipped(pixels, 348, 20, 480, &batt, TextStyle::regular(22.0, fg));
 
-    fill_rect(
+    let mode_bg = if night { 0x253352 } else { 0x1D4472 };
+    fill_rounded_rect(pixels, 494, 11, 134, 40, 10.0, mode_bg);
+    draw_text_centered(
         pixels,
-        532,
-        9,
-        118,
-        40,
-        if night { 0x283552 } else { 0x1E4B7A },
+        (494, 11, 134, 40),
+        if night { "Night" } else { "Day" },
+        TextStyle::bold(22.0, fg),
     );
-    let mode_lbl = if night { "NIGHT" } else { "DAY" };
-    let mode_x = if night { 547 } else { 565 };
-    draw_text_clipped(pixels, mode_x, 17, 646, mode_lbl, 3, fg);
 
-    fill_rect(
+    let rev_pill_bg = if rev { 0xDC2626 } else { 0x166534 };
+    fill_rounded_rect(pixels, 642, 11, 138, 40, 10.0, rev_pill_bg);
+    draw_text_centered(
         pixels,
-        664,
-        9,
-        120,
-        40,
-        if rev { 0xDC2626 } else { 0x166534 },
+        (642, 11, 138, 40),
+        if rev { "Reverse" } else { "Safe" },
+        TextStyle::bold(22.0, fg),
     );
+
+    // Left Card: FM / AM Tuner & Vehicle Telemetry (x = 20..392, y = 76..380)
+    fill_rounded_rect(pixels, 20, 76, 372, 304, 14.0, card);
+    stroke_rounded_rect(pixels, 20, 76, 372, 304, 14.0, 1.5, border);
+
     draw_text_clipped(
         pixels,
-        689,
-        17,
-        780,
-        if rev { "REV!" } else { "SAFE" },
-        3,
-        fg,
+        40,
+        96,
+        372,
+        "Tuner",
+        TextStyle::regular(22.0, muted),
     );
 
-    // Left Card: FM / AM Tuner (x = 20..390, inner x = 36..374)
-    fill_rect(pixels, 20, 74, 370, 304, card);
-    draw_rect(pixels, 20, 74, 370, 304, border);
-    draw_text_clipped(pixels, 36, 92, 374, "TUNER / RADIO", 3, muted);
-    let freq_line = match ui.band {
-        RadioBand::Fm => format!("{}.{} MHZ", ui.freq_khz / 1000, (ui.freq_khz % 1000) / 100),
-        RadioBand::Am => format!("{} KHZ", ui.freq_khz),
+    let (freq_num, freq_unit) = match ui.band {
+        RadioBand::Fm => (
+            format!("{}.{}", ui.freq_khz / 1000, (ui.freq_khz % 1000) / 100),
+            "MHz",
+        ),
+        RadioBand::Am => (format!("{}", ui.freq_khz), "kHz"),
     };
-    // Hero frequency at 48 px (`scale = 6`, inside 44-58 px glanceable hero range).
-    draw_text_clipped(pixels, 36, 136, 374, &freq_line, 6, fg);
+    // Hero frequency at 50 px cap-height (inside 44–58 px glanceable hero range), unit baseline-aligned.
+    let num_w = draw_text_clipped(pixels, 40, 138, 290, &freq_num, TextStyle::bold(50.0, fg));
+    let unit_x = 40 + num_w.round() as usize + 10;
+    draw_text_clipped(
+        pixels,
+        unit_x,
+        138 + 50 - 24,
+        372,
+        freq_unit,
+        TextStyle::regular(24.0, muted),
+    );
+
     let band_line = if ui.station.is_empty() {
         match ui.band {
-            RadioBand::Fm => "FM STEREO".to_string(),
-            RadioBand::Am => "AM MONO".to_string(),
+            RadioBand::Fm => "FM Stereo".to_string(),
+            RadioBand::Am => "AM Mono".to_string(),
         }
     } else {
         format!(
-            "{}  {}",
+            "{} · {}",
             match ui.band {
-                RadioBand::Fm => "FM STEREO",
-                RadioBand::Am => "AM MONO",
+                RadioBand::Fm => "FM Stereo",
+                RadioBand::Am => "AM Mono",
             },
             ui.station
         )
     };
-    draw_text_clipped(pixels, 36, 204, 374, &band_line, 3, accent);
+    draw_text_clipped(
+        pixels,
+        40,
+        212,
+        372,
+        &band_line,
+        TextStyle::bold(22.0, accent),
+    );
+
+    fill_rect(pixels, 40, 256, 332, 1, divider);
 
     let rev_status = if rev {
-        "REVERSE: ACTIVE!"
+        "Reverse: Active"
     } else {
-        "REVERSE: OFF"
+        "Reverse: Off"
     };
     draw_text_clipped(
         pixels,
-        36,
-        264,
-        374,
+        40,
+        276,
+        372,
         rev_status,
-        3,
-        if rev { 0xF87171 } else { 0x6EE7B7 },
+        TextStyle::bold(22.0, if rev { 0xF87171 } else { 0x6EE7B7 }),
     );
+
     let gear_str = match snap.gear {
-        1 => "PARK",
-        2 => "REVERSE",
-        3 => "NEUTRAL",
-        4 => "DRIVE",
-        5 => "LOW",
-        _ => "UNKNOWN",
+        1 => "Park",
+        2 => "Reverse",
+        3 => "Neutral",
+        4 => "Drive",
+        5 => "Low",
+        _ => "Unknown",
     };
-    let veh_line = format!("{gear_str} {:.1} KPH", snap.speed_kph());
-    draw_text_clipped(pixels, 36, 314, 374, &veh_line, 3, muted);
-
-    // Right Card: Audio Volume & Display Backlight (x = 410..780, inner x = 426..764)
-    fill_rect(pixels, 410, 74, 370, 304, card);
-    draw_rect(pixels, 410, 74, 370, 304, border);
-    let is_muted = snap.has_flag(MzdFlags::MUTED);
-    let vol_lbl = if is_muted {
-        format!("VOL {:02}/{} MUTE", snap.volume, snap.max_volume)
-    } else {
-        format!("VOLUME {:02}/{}", snap.volume, snap.max_volume)
-    };
-    draw_text_clipped(pixels, 426, 92, 764, &vol_lbl, 3, fg);
-    fill_rect(pixels, 426, 128, 338, 28, track);
-    let vol_w = (usize::from(snap.volume) * 338) / usize::from(snap.max_volume.max(1));
-    fill_rect(
+    let veh_line = format!("{gear_str} · {:.1} km/h", snap.speed_kph());
+    draw_text_clipped(
         pixels,
-        426,
-        128,
-        vol_w.min(338),
-        28,
-        if is_muted { MUTED_SLATE_XRGB } else { accent },
+        40,
+        326,
+        372,
+        &veh_line,
+        TextStyle::regular(22.0, muted),
     );
 
-    let bl_lbl = format!("BACKLIGHT {}%", snap.backlight_pct);
-    draw_text_clipped(pixels, 426, 180, 764, &bl_lbl, 3, fg);
-    fill_rect(pixels, 426, 216, 338, 28, track);
-    let bl_w = (usize::from(snap.backlight_pct.min(100)) * 338) / 100;
-    fill_rect(pixels, 426, 216, bl_w, 28, 0xF59E0B);
+    // Right Card: Audio Volume & Display Backlight (x = 408..780, y = 76..380)
+    fill_rounded_rect(pixels, 408, 76, 372, 304, 14.0, card);
+    stroke_rounded_rect(pixels, 408, 76, 372, 304, 14.0, 1.5, border);
+
+    let is_muted = snap.has_flag(MzdFlags::MUTED);
+    draw_text_clipped(pixels, 428, 96, 560, "Volume", TextStyle::regular(22.0, fg));
+    let vol_val = if is_muted {
+        format!("Muted ({})", snap.volume)
+    } else {
+        format!("{}/{}", snap.volume, snap.max_volume)
+    };
+    draw_text_right(
+        pixels,
+        540,
+        760,
+        96,
+        &vol_val,
+        TextStyle::bold(22.0, if is_muted { MUTED_SLATE_XRGB } else { fg }),
+    );
+
+    // Volume pill bar (x = 428..760, y = 132..156, 24 px height >= 20 px glanceable floor).
+    fill_rounded_rect(pixels, 428, 132, 332, 24, 12.0, track);
+    let vol_fill_w =
+        (perceptual_volume_fill(snap.volume, snap.max_volume) * 332.0).round() as usize;
+    if vol_fill_w > 0 {
+        let clamped_w = vol_fill_w.clamp(24, 332);
+        fill_rounded_rect(
+            pixels,
+            428,
+            132,
+            clamped_w,
+            24,
+            12.0,
+            if is_muted { MUTED_SLATE_XRGB } else { accent },
+        );
+    }
+
+    draw_text_clipped(
+        pixels,
+        428,
+        180,
+        620,
+        "Backlight",
+        TextStyle::regular(22.0, fg),
+    );
+    let bl_val = format!("{}%", snap.backlight_pct);
+    draw_text_right(pixels, 620, 760, 180, &bl_val, TextStyle::bold(22.0, fg));
+
+    fill_rounded_rect(pixels, 428, 216, 332, 24, 12.0, track);
+    let bl_w = (usize::from(snap.backlight_pct.min(100)) * 332) / 100;
+    if bl_w > 0 {
+        fill_rounded_rect(pixels, 428, 216, bl_w.clamp(24, 332), 24, 12.0, 0xF59E0B);
+    }
+
+    fill_rect(pixels, 428, 256, 332, 1, divider);
 
     let amp_lbl = if snap.has_flag(MzdFlags::BOSE_AMP) {
-        "AMP: BOSE (0-63)"
+        "Amp: Bose (0–63)"
     } else {
-        "AMP: STD (0-100)"
+        "Amp: Standard (0–100)"
     };
-    draw_text_clipped(pixels, 426, 264, 764, amp_lbl, 3, muted);
-    ui.frame_count = ui.frame_count.wrapping_add(1);
-    let frame_lbl = format!("SEQ:{} FRM:#{}", snap.seq, ui.frame_count);
-    draw_text_clipped(pixels, 426, 314, 764, &frame_lbl, 3, muted);
+    draw_text_clipped(
+        pixels,
+        428,
+        276,
+        760,
+        amp_lbl,
+        TextStyle::regular(22.0, muted),
+    );
 
-    // Bottom Input Status Banner (x = 20..780, y = 394..464, 24 px label)
-    fill_rect(pixels, 20, 394, 760, 70, card);
-    draw_rect(pixels, 20, 394, 760, 70, border);
-    draw_text_clipped(pixels, 36, 417, 108, "IN:", 3, muted);
-    draw_text_clipped(pixels, 108, 417, 764, &ui.last_input, 3, fg);
+    ui.frame_count = ui.frame_count.wrapping_add(1);
+    let frame_lbl = format!("State #{} · Frame #{}", snap.seq, ui.frame_count);
+    draw_text_clipped(
+        pixels,
+        428,
+        326,
+        760,
+        &frame_lbl,
+        TextStyle::regular(22.0, muted),
+    );
+
+    // Bottom Input Activity Banner (x = 20..780, y = 394..464, 14 px rounded card)
+    fill_rounded_rect(pixels, 20, 394, 760, 70, 14.0, card);
+    stroke_rounded_rect(pixels, 20, 394, 760, 70, 14.0, 1.5, border);
+    draw_text_clipped(pixels, 40, 418, 130, "Input", TextStyle::bold(22.0, muted));
+    draw_text_clipped(
+        pixels,
+        134,
+        418,
+        760,
+        &ui.last_input,
+        TextStyle::regular(22.0, fg),
+    );
 
     if let Some((tx, ty)) = ui.last_touch {
-        let cx = tx.clamp(8, (W - 9) as i16) as usize;
-        let cy = ty.clamp(8, (H - 9) as i16) as usize;
-        fill_rect(pixels, cx - 8, cy - 1, 17, 3, 0x7DD3FC);
-        fill_rect(pixels, cx - 1, cy - 8, 3, 17, 0x7DD3FC);
-    }
-}
-
-fn glyph_5x8(ch: u8) -> [u8; GLYPH_H] {
-    match ch {
-        b'A' => [0x0E, 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x11, 0x1E],
-        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10, 0x1F],
-        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10, 0x10],
-        b'G' => [0x0E, 0x11, 0x10, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11, 0x11],
-        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        b'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11, 0x11],
-        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11, 0x11],
-        b'N' => [0x11, 0x19, 0x19, 0x15, 0x15, 0x13, 0x13, 0x11],
-        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        b'P' => [0x1E, 0x11, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11, 0x11],
-        b'S' => [0x0E, 0x11, 0x10, 0x0E, 0x01, 0x01, 0x11, 0x0E],
-        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        b'V' => [0x11, 0x11, 0x11, 0x11, 0x0A, 0x0A, 0x04, 0x04],
-        b'W' => [0x11, 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x0A, 0x11, 0x11],
-        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04, 0x04],
-        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x04, 0x08, 0x10, 0x1F],
-        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x15, 0x19, 0x11, 0x0E],
-        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        b'2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        b'3' => [0x0E, 0x11, 0x01, 0x0E, 0x01, 0x01, 0x11, 0x0E],
-        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02, 0x02],
-        b'5' => [0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
-        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x04, 0x08, 0x08, 0x08],
-        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x11, 0x0E],
-        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x02, 0x0C],
-        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        b',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
-        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x00],
-        b'/' => [0x01, 0x01, 0x02, 0x04, 0x04, 0x08, 0x10, 0x10],
-        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x00],
-        b'+' => [0x00, 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        b'%' => [0x19, 0x19, 0x02, 0x04, 0x04, 0x08, 0x13, 0x13],
-        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x02],
-        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x02, 0x04, 0x08],
-        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04, 0x04],
-        b'#' => [0x00, 0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
-        b'<' => [0x00, 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-        b'>' => [0x00, 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
-        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x00, 0x1F, 0x00, 0x00],
-        _ => [0x00; GLYPH_H],
+        let cx = f32::from(tx.clamp(16, (W - 17) as i16));
+        let cy = f32::from(ty.clamp(16, (H - 17) as i16));
+        draw_touch_ring(pixels, cx, cy, 0x7DD3FC);
     }
 }
 
@@ -670,7 +1175,7 @@ fn handle_input(
                             hal.send_cmd(id, false, HalCommand::SetBrightness { percent: next });
                     }
                 }
-                ui.last_input = format!("COMMANDER {:+} -> BL {}%", ev.x, *brightness);
+                ui.last_input = format!("Commander {:+} · Backlight {}%", ev.x, *brightness);
                 println!(
                     "[hello-cmu] commander dial delta={:+} -> brightness={}%",
                     ev.x, *brightness
@@ -682,14 +1187,14 @@ fn handle_input(
             if let Ok(key) = CarKey::try_from(ev.code) {
                 let pressed = ev.phase == InputPhase::Down as u8;
                 if pressed {
-                    ui.last_input = format!("BUTTON {key:?}").to_ascii_uppercase();
+                    ui.last_input = format!("Button {key:?}");
                 }
                 println!("[hello-cmu] button {key:?} pressed={pressed}");
             }
         }
         Ok(InputKind::Touch) => {
             ui.last_touch = Some((ev.x, ev.y));
-            ui.last_input = format!("TOUCH ({}, {}) PHASE {}", ev.x, ev.y, ev.phase);
+            ui.last_input = format!("Touch ({}, {}) · phase {}", ev.x, ev.y, ev.phase);
             println!(
                 "[hello-cmu] touch slot={} phase={} ({}, {})",
                 ev.code, ev.phase, ev.x, ev.y
@@ -927,9 +1432,9 @@ fn run_guest_with_display(
                 Ok(Some(HalFrame::Event(HalEvent::VolumeUi(vol)))) => {
                     if vol.user_initiated {
                         ui.last_input = if vol.music_muted {
-                            format!("VOLUME {}/{} (MUTED)", vol.level, vol.max_level)
+                            format!("Volume {}/{} (Muted)", vol.level, vol.max_level)
                         } else {
-                            format!("VOLUME {}/{}", vol.level, vol.max_level)
+                            format!("Volume {}/{}", vol.level, vol.max_level)
                         };
                     }
                     println!("[hello-cmu] hal volume_ui: {vol:?}");
@@ -1241,16 +1746,18 @@ mod tests {
         assert!(seq >= 2);
         let unique: std::collections::HashSet<u32> = frame.iter().copied().collect();
         assert!(
-            unique.len() >= 5,
-            "Rust hello-cmu dashboard must render multi-color UI (got {} unique colors)",
+            unique.len() >= 16,
+            "Rust hello-cmu dashboard must render smooth anti-aliased multi-color UI (got {} unique colors)",
             unique.len()
         );
-        for ch in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,:/-+%()!#<>=" {
-            assert_ne!(
-                glyph_5x8(*ch),
-                [0u8; GLYPH_H],
-                "missing Rust hello-cmu 5x8 glyph for '{}'",
-                *ch as char
+        // Verify embedded Inter Regular & Bold render proportional widths (e.g., 'W' wider than 'i').
+        let eng = FontEngine::global();
+        for weight in [FontWeight::Regular, FontWeight::Bold] {
+            let w_wide = eng.measure_width("W", 24.0, weight);
+            let w_narrow = eng.measure_width("i", 24.0, weight);
+            assert!(
+                w_wide > w_narrow * 2.0,
+                "Inter {weight:?} must be proportional (W={w_wide}, i={w_narrow})"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1438,23 +1945,41 @@ mod tests {
 
     #[test]
     fn ux_invariants_iso15008_floor_and_muted_quiescent_slate() {
-        // Even if called with scale=1, draw_text_clipped must clamp to >= 22 px height.
+        // Even if called with cap_px < 22, draw_text_clipped must clamp to >= 22 px cap-height
+        // and produce smooth anti-aliased intermediate shades.
         let mut probe = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
-        draw_text_clipped(&mut probe, 10, 10, 200, "H", 1, 0xFFFFFF);
+        draw_text_clipped(
+            &mut probe,
+            16,
+            16,
+            200,
+            "HO",
+            TextStyle::bold(10.0, 0xFFFFFF),
+        );
         let w = DISPLAY_SHM_WIDTH as usize;
         let h = DISPLAY_SHM_HEIGHT as usize;
         let mut min_y = h;
         let mut max_y = 0usize;
+        let mut aa_shades = 0usize;
         for y in 0..h {
-            if probe[y * w..(y + 1) * w].contains(&0xFFFFFF) {
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
+            for &px in &probe[y * w..(y + 1) * w] {
+                if px != 0 && px != 0xFFFFFF {
+                    aa_shades += 1;
+                }
+                if (px & 0xFF) >= 0x80 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
             }
         }
         let rendered_h = max_y.saturating_sub(min_y) + 1;
         assert!(
             rendered_h >= ISO15008_MIN_TEXT_PX,
             "rendered glyph height {rendered_h} px < ISO 15008 floor {ISO15008_MIN_TEXT_PX} px"
+        );
+        assert!(
+            aa_shades >= 20,
+            "expected smooth anti-aliased intermediate pixels on curved glyph 'O', got {aa_shades}"
         );
 
         // Muted volume bar MUST use Quiescent Neutral Slate (0x94A3B8), never red (0x9C3636).
@@ -1472,8 +1997,8 @@ mod tests {
             let mut fb = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
             render_dashboard_pixels(&mut fb, &snap, &mut ui);
 
-            // Sample inside the muted volume bar fill (x = 426..590, y = 128..156).
-            let bar_px = fb[140 * w + 450];
+            // Sample inside the muted volume pill bar fill (x = 428..760, y = 132..156).
+            let bar_px = fb[144 * w + 460];
             assert_eq!(
                 bar_px, MUTED_SLATE_XRGB,
                 "muted volume bar must render Quiescent Neutral Slate (0x94A3B8), got 0x{bar_px:06X}"

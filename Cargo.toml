@@ -51,3 +51,9 @@ opt-level = 3
 
 [profile.dev.package.image]
 opt-level = 2
+
+[profile.dev.package.ab_glyph]
+opt-level = 3
+
+[profile.dev.package.ab_glyph_rasterizer]
+opt-level = 3
