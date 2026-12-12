@@ -87,4 +87,5 @@ Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Rev
 - [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) — Quickstart, simulator loop, and packaging guide
 - [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md) — 7″ TN-LVDS legibility, Commander ergonomics, and audio UX laws
 - [`docs/PROTOCOL_V1.md`](PROTOCOL_V1.md) — Exact binary `/run/mzd/*` wire contract
+- [`docs/UART5_SDLP_RDS.md`](UART5_SDLP_RDS.md) — Mazda Connect Gen-1 UART5 RS-485 (`SDLP`), VIP `VBS_RADIO`, and IEC 62106 FM RDS/RBDS wire specification
 - [`AGENTS.md`](../AGENTS.md) & [`boot/docs/safety-invariants.md`](../boot/docs/safety-invariants.md) — Enforced zero-brick hardware invariants

@@ -2197,8 +2197,8 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="cap-filters" role="group" aria-label="Filter by verification status">
           <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">41</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="car" aria-pressed="false"><span class="cap-dot dot-car" aria-hidden="true"></span>Verified on car <span class="cap-count">18</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false"><span class="cap-dot dot-bench" aria-hidden="true"></span>Verified on bench <span class="cap-count">9</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">9</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false"><span class="cap-dot dot-bench" aria-hidden="true"></span>Verified on bench <span class="cap-count">8</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">10</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false"><span class="cap-dot dot-gap" aria-hidden="true"></span>Still decoding <span class="cap-count">3</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="not-possible" aria-pressed="false"><span class="cap-dot dot-no" aria-hidden="true"></span>Gen-1 limit <span class="cap-count">2</span></button>
         </div>
@@ -2470,17 +2470,17 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.5 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="bench" data-search="audio &amp; radio station name &amp; song info verified on bench verified on bench read the current fm/am frequency, signal strength, stereo lock, and live radio station and song text as it arrives over the air. `evttuner` (`0x000b`) reports band, khz, signal, stereo, and provisional `/dev/ttymxc4` rs-485 rds (`ps`/`rt`/`pty`); full stock `jcitds`/sdlp framing tracked in `#26`. car → os">
+            <article class="cap-card" data-status="sim" data-search="audio &amp; radio station name &amp; song info simulator only simulator only read the current fm/am frequency, signal strength, stereo lock, and live radio station and song text. works in the simulator today with a clean-room decoder; awaiting live in-car verification against a real mazda tuner unit. `evttuner` (`0x000b`) reports band, khz, signal, stereo, and rds/hd metadata (`docs/uart5_sdlp_rds.md`). clean-room `/dev/ttymxc4` uart5 sdlp (`0x7e`/`0x7d` literal escape, crc-16/kermit) + iec 62106 4-block rds decoder implemented; static re showed analog fm `ps`/`rt`/`pty`/`pi` travel via vip spi `vbs_radio` while uart5 carries rds-tmc/hd/vics — stays simulator-only until live-car tau verification (`#26`). car → os">
               <div class="cap-card-meta">
-                <span class="cap-badge dot-bench" title="Verified on bench"><span class="cap-dot" aria-hidden="true"></span>Verified on bench</span>
+                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
                 <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
               </div>
               <h3 class="cap-card-title">Station name &amp; song info</h3>
-              <p class="cap-card-desc">Read the current FM/AM frequency, signal strength, stereo lock, and live radio station and song text as it arrives over the air.</p>
+              <p class="cap-card-desc">Read the current FM/AM frequency, signal strength, stereo lock, and live radio station and song text. Works in the simulator today with a clean-room decoder; awaiting live in-car verification against a real Mazda tuner unit.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>EvtTuner</code> (<code>0x000B</code>) reports band, kHz, signal, stereo, and provisional <code>/dev/ttymxc4</code> RS-485 RDS (<code>PS</code>/<code>RT</code>/<code>PTY</code>); full Stock <code>jciTds</code>/SDLP framing tracked in <code>#26</code>.</p>
+                  <p class="cap-tech-body"><code>EvtTuner</code> (<code>0x000B</code>) reports band, kHz, signal, stereo, and RDS/HD metadata (<code>docs/UART5_SDLP_RDS.md</code>). Clean-room <code>/dev/ttymxc4</code> UART5 SDLP (<code>0x7E</code>/<code>0x7D</code> literal escape, CRC-16/KERMIT) + IEC 62106 4-block RDS decoder implemented; static RE showed analog FM <code>PS</code>/<code>RT</code>/<code>PTY</code>/<code>PI</code> travel via VIP SPI <code>VBS_RADIO</code> while UART5 carries RDS-TMC/HD/VICS — stays simulator-only until live-car TAU verification (<code>#26</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.2 (0x000B) &amp; §6.5 in API Reference">Wire spec &rarr;</a>
               </div>

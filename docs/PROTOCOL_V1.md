@@ -265,6 +265,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 
 - **Direct tune (`CmdTuneRadio` `0x0120`):** Rejects out-of-range or off-grid frequencies with `AckStatus::InvalidValue`. On success, clears stale RDS strings (`station`, `radio_text`, `pty`), emits VIP `0x01A1` (`sub_band`: `0x01` FM / `0x00` AM, step index `(freq_khz - min) / step`), and broadcasts `EvtTuner` (`0x000B`).
 - **Seek (`CmdSeekRadio` `0x0121`):** `up: true` (`0x01`) / `false` (`0x02`) steps/wraps within band bounds, transmits VIP `0x0192`, and broadcasts `EvtTuner`.
+- **RDS/RBDS & HD metadata (`EvtTuner` `0x000B`):** Layer 1 absorbs Mazda's dual-bus radio split below the API — UART5 RS-485 (`/dev/ttymxc4`, `500 kbps` 8N1 SDLP) carries RDS-TMC 4-block groups, HD Radio data services, Japan VICS, and HD DSQM, while VIP SPI (`VBS_RADIO`) carries analog FM `PS`/`RT`/`PTY`/`PI` strings (see [`docs/UART5_SDLP_RDS.md`](UART5_SDLP_RDS.md); currently `SimulatorOnly` pending live-car TAU verification).
 - **Presets:** Guest-owned (no hardware TAU preset opcode). Persist `{band, freq_khz, label}` in `$MZD_GUEST_DIR` and recall via `CmdTuneRadio`.
 
 ### 6.6 Audio, Bose EQ, EvtVolumeUi, and Night Trim Ranges

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Board-agnostic FM/AM Tuner State, Provisional RDS Line Parser, and Fail-Closed OEM HUD/BCM Policy.
+//! Board-agnostic FM/AM Tuner State, RDS Metadata Application, and Fail-Closed OEM HUD/BCM Policy.
 
 use crate::bus::HwBusCommand;
+use crate::rds::{RdsGroupDecoder, RdsMetadataUpdate, RdsRawGroup};
 use mzd_protocol::{
     AckStatus, CapabilitySupport, HalEvent, HudGuidanceSource, RadioBand, VehicleRegion,
     VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ,
@@ -32,6 +33,7 @@ pub struct TunerController {
     pub signal: u8,
     pub hd_subchannel: Option<u8>,
     pub bus_tx_enabled: bool,
+    rds_decoder: RdsGroupDecoder,
 }
 
 impl Default for TunerController {
@@ -57,6 +59,7 @@ impl TunerController {
             signal: 75,
             hd_subchannel: None,
             bus_tx_enabled: false,
+            rds_decoder: RdsGroupDecoder::new(region),
         }
     }
 
@@ -73,6 +76,8 @@ impl TunerController {
         self.station = None;
         self.radio_text = None;
         self.pty = None;
+        self.hd_subchannel = None;
+        self.rds_decoder.reset();
         Ok(self
             .bus_tx_enabled
             .then_some(HwBusCommand::RadioDirectTune { band, freq_khz }))
@@ -82,8 +87,69 @@ impl TunerController {
         self.freq_khz = self.band.step_frequency(self.region, self.freq_khz, up);
         self.station = None;
         self.radio_text = None;
+        self.pty = None;
+        self.hd_subchannel = None;
+        self.rds_decoder.reset();
         self.bus_tx_enabled
             .then_some(HwBusCommand::RadioSeek { up })
+    }
+
+    /// Feed a raw IEC 62106 / NRSC-4-B 4-block RDS/RBDS group (e.g. from UART5 SDLP `0x01`)
+    /// through the stateful region-aware group accumulator and apply any resulting delta.
+    pub fn push_rds_group(&mut self, group: RdsRawGroup) -> bool {
+        let Some(update) = self.rds_decoder.push_group(group) else {
+            return false;
+        };
+        self.apply_rds_update(&update)
+    }
+
+    /// Apply a normalized RDS/HD station metadata delta (from UART5 SDLP or VIP `VBS_RADIO`),
+    /// returning `true` only when at least one published `EvtTuner` field actually changed.
+    pub fn apply_rds_update(&mut self, update: &RdsMetadataUpdate) -> bool {
+        let mut changed = false;
+        if update.pi_changed {
+            let cleared_any = self.station.take().is_some()
+                | self.radio_text.take().is_some()
+                | self.pty.take().is_some()
+                | self.hd_subchannel.take().is_some();
+            if cleared_any {
+                changed = true;
+            }
+        }
+        if let Some(ref ps) = update.station {
+            let trimmed = ps.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && self.station.as_deref() != Some(trimmed)
+            {
+                self.station = Some(trimmed.to_string());
+                changed = true;
+            }
+        }
+        if let Some(ref rt) = update.radio_text {
+            let trimmed = rt.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && self.radio_text.as_deref() != Some(trimmed)
+            {
+                self.radio_text = Some(trimmed.to_string());
+                changed = true;
+            }
+        }
+        if let Some(ref pty) = update.pty {
+            let trimmed = pty.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 128 && self.pty.as_deref() != Some(trimmed) {
+                self.pty = Some(trimmed.to_string());
+                changed = true;
+            }
+        }
+        if let Some(hd) = update.hd_subchannel {
+            if self.hd_subchannel != Some(hd) {
+                self.hd_subchannel = Some(hd);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn to_hal_event(&self) -> HalEvent {
@@ -97,38 +163,6 @@ impl TunerController {
             signal: self.signal,
             hd_subchannel: self.hd_subchannel,
         }
-    }
-}
-
-/// Decoded line-oriented RDS metadata parser (`PS=...`, `RT=...`, `PTY=...`).
-#[derive(Debug, Default)]
-pub struct RdsLineParser {
-    buf: Vec<u8>,
-}
-
-impl RdsLineParser {
-    pub fn push_bytes(&mut self, data: &[u8]) -> Vec<(String, String)> {
-        let mut pairs = Vec::new();
-        for &b in data {
-            if b == b'\n' || b == b'\r' {
-                if !self.buf.is_empty() {
-                    if let Ok(line) = std::str::from_utf8(&self.buf) {
-                        if let Some((k, v)) = line.split_once('=') {
-                            let val = v.trim();
-                            if !val.is_empty() && val.len() <= 128 {
-                                pairs.push((k.trim().to_ascii_uppercase(), val.to_string()));
-                            }
-                        }
-                    }
-                    self.buf.clear();
-                }
-            } else if self.buf.len() < 256 {
-                self.buf.push(b);
-            } else {
-                self.buf.clear();
-            }
-        }
-        pairs
     }
 }
 
@@ -309,6 +343,43 @@ mod tests {
         assert_eq!(
             oem.set_hud_brightness(80, true),
             Err(AckStatus::InhibitedByReverse)
+        );
+    }
+
+    #[test]
+    fn tuner_rds_groups_update_state_and_reset_on_tune_seek_or_pi_change() {
+        let mut t = TunerController::with_region(VehicleRegion::NorthAmerica);
+        let mk_ps = |pi: u16, pty: u8, seg: u8, c0: u8, c1: u8| RdsRawGroup {
+            block_a: pi,
+            block_b: ((pty as u16 & 0x1F) << 5) | (seg as u16 & 0x03),
+            block_c: 0,
+            block_d: u16::from_be_bytes([c0, c1]),
+        };
+
+        // First segment emits PTY ("Rock"); 4th segment completes PS ("KEXP FM").
+        assert!(t.push_rds_group(mk_ps(0x54A1, 5, 0, b'K', b'E')));
+        assert_eq!(t.pty.as_deref(), Some("Rock"));
+        assert_eq!(t.station, None);
+        assert!(!t.push_rds_group(mk_ps(0x54A1, 5, 1, b'X', b'P')));
+        assert!(!t.push_rds_group(mk_ps(0x54A1, 5, 2, b' ', b'F')));
+        assert!(t.push_rds_group(mk_ps(0x54A1, 5, 3, b'M', b' ')));
+        assert_eq!(t.station.as_deref(), Some("KEXP FM"));
+
+        // PI change without explicit tune/seek clears stale station name immediately.
+        assert!(t.push_rds_group(mk_ps(0x6100, 14, 0, b'K', b'N')));
+        assert_eq!(t.station, None);
+        assert_eq!(t.pty.as_deref(), Some("Jazz"));
+
+        // Direct tune resets in-flight PS segments so subsequent segments cannot splice old data.
+        t.tune(RadioBand::Fm, 90_300).unwrap();
+        assert_eq!(t.station, None);
+        assert_eq!(t.pty, None);
+        assert!(t.push_rds_group(mk_ps(0x6100, 14, 1, b'K', b'X')));
+        assert!(!t.push_rds_group(mk_ps(0x6100, 14, 2, b' ', b'F')));
+        assert!(!t.push_rds_group(mk_ps(0x6100, 14, 3, b'M', b' ')));
+        assert_eq!(
+            t.station, None,
+            "segment 0 was cleared by tune() so PS must wait for fresh segment 0"
         );
     }
 }

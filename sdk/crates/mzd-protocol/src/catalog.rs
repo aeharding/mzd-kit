@@ -412,11 +412,6 @@ const EV_COEX_WL12XX: VerificationEvidence = VerificationEvidence {
     symbol: "pub fn write_wl12xx_bt_coex",
 };
 
-const EV_RDS_RS485: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzd-hal-mazda-gen1/src/linux_hw.rs",
-    symbol: "pub struct Rs485RdsPort",
-};
-
 const EV_ESCAPE_INTERLOCKS: VerificationEvidence = VerificationEvidence {
     file: "mzdd/crates/mzdd-core/src/power.rs",
     symbol: "fn interlocks_and_escape_hatch_and_camera_power_policy",
@@ -698,15 +693,15 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             domain: CapabilityDomain::AudioAndRadio,
             title: "Station name & song info",
             direction: CapabilityDirection::CarToOsEvent,
-            status: VerificationStatus::VerifiedOnBench,
-            notes: "Read the current FM/AM frequency, signal strength, stereo lock, and live radio station and song text as it arrives over the air.",
-            tech_note: "`EvtTuner` (`0x000B`) reports band, kHz, signal, stereo, and provisional `/dev/ttymxc4` RS-485 RDS (`PS`/`RT`/`PTY`); full Stock `jciTds`/SDLP framing tracked in `#26`.",
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Read the current FM/AM frequency, signal strength, stereo lock, and live radio station and song text. Works in the simulator today with a clean-room decoder; awaiting live in-car verification against a real Mazda tuner unit.",
+            tech_note: "`EvtTuner` (`0x000B`) reports band, kHz, signal, stereo, and RDS/HD metadata (`docs/UART5_SDLP_RDS.md`). Clean-room `/dev/ttymxc4` UART5 SDLP (`0x7E`/`0x7D` literal escape, CRC-16/KERMIT) + IEC 62106 4-block RDS decoder implemented; static RE showed analog FM `PS`/`RT`/`PTY`/`PI` travel via VIP SPI `VBS_RADIO` while UART5 carries RDS-TMC/HD/VICS — stays simulator-only until live-car TAU verification (`#26`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 (0x000B) & §6.5",
                 protocol_anchor: "65-fmam-radio-units-band-bounds-and-commands",
                 site_anchor: "hal-sock",
             },
-            evidence: Some(EV_RDS_RS485),
+            evidence: None,
             conformance_scenario: None,
         },
 

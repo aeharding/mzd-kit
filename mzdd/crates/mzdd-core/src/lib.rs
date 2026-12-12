@@ -12,6 +12,7 @@ pub mod engine;
 pub mod flight;
 pub mod power;
 pub mod prefs;
+pub mod rds;
 pub mod reverse;
 pub mod server;
 pub mod time;

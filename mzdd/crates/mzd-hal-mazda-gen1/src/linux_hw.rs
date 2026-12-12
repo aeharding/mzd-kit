@@ -4,15 +4,16 @@
 //! - [`AsyncAlsaWorker`]: non-blocking coalescing TI TLV320AIC310x card 0 ALSA worker
 //! - [`Rs485RdsPort`]: receive-only UART5 (`/dev/ttymxc4`, 500 kbps 8N1) + `GPIO102` RS-485 RDS port
 
+use crate::sdlp::{decode_sdlp_payload, SdlpDecoder, SdlpMessage, SdlpStats};
 use crate::vip::{
     linux::{open_gpio_input_file, pread_gpio_bool},
     HW_REVERSE_GPIO, HW_RS485_BUF_EN_GPIO,
 };
 use mzd_protocol::{TimeObservation, TimeSource};
 use mzdd_core::audio::{volume_to_tlv320_pcm, AudioHwTarget};
+use mzdd_core::rds::RdsRawGroup;
 use mzdd_core::reverse::GpioFaultFilter;
 use mzdd_core::time::civil_to_utc_ms;
-use mzdd_core::tuner::RdsLineParser;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -222,10 +223,12 @@ impl Drop for AsyncAlsaWorker {
     }
 }
 
-/// Receive-only UART5 (`/dev/ttymxc4`, 500 kbps 8N1) RS-485 RDS port with `GPIO102` RX enable.
+/// Receive-only UART5 (`/dev/ttymxc4`, 500 kbps 8N1) RS-485 `jciTds` SDLP reader with
+/// `GPIO102` (`DO_RS485_BUF_EN`) driven LOW for RX enable.
 pub struct Rs485RdsPort {
     file: File,
-    parser: RdsLineParser,
+    decoder: SdlpDecoder,
+    rx_buf: [u8; 512],
 }
 
 impl Rs485RdsPort {
@@ -240,7 +243,13 @@ impl Rs485RdsPort {
         let _ = fs::write(dir.join("direction"), "out\n");
         let _ = fs::write(dir.join("value"), "0\n");
 
-        let file = OpenOptions::new().read(true).open(UART5_RDS_DEV).ok()?;
+        // Strictly receive-only (`O_RDONLY | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC`), matching Stock
+        // `svcjcitds.so` `openDevice()` plus symlink/exec safety.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(UART5_RDS_DEV)
+            .ok()?;
         let fd = file.as_raw_fd();
         unsafe {
             let mut tio: libc::termios = std::mem::zeroed();
@@ -250,26 +259,53 @@ impl Rs485RdsPort {
             libc::cfmakeraw(&mut tio);
             tio.c_cflag |= libc::CS8 | libc::CLOCAL | libc::CREAD;
             tio.c_cflag &= !(libc::PARENB | libc::CSTOPB | libc::CRTSCTS);
-            libc::cfsetispeed(&mut tio, libc::B500000);
-            libc::cfsetospeed(&mut tio, libc::B500000);
+            if libc::cfsetispeed(&mut tio, libc::B500000) != 0
+                || libc::cfsetospeed(&mut tio, libc::B500000) != 0
+            {
+                return None;
+            }
             tio.c_cc[libc::VMIN] = 0;
-            tio.c_cc[libc::VTIME] = 1;
-            if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
+            tio.c_cc[libc::VTIME] = 1; // 100 ms read timeout for clean thread exit on shutdown
+            if libc::tcsetattr(fd, libc::TCSAFLUSH, &tio) != 0 {
                 return None;
             }
         }
-        Some(Self {
-            file,
-            parser: RdsLineParser::default(),
-        })
+        Some(Self::from_file(file))
     }
 
-    pub fn poll_pairs(&mut self) -> Vec<(String, String)> {
-        let mut buf = [0u8; 256];
-        match self.file.read(&mut buf) {
-            Ok(n) if n > 0 => self.parser.push_bytes(&buf[..n]),
-            _ => Vec::new(),
+    /// Wrap an already-opened readable file/pipe/PTY for deterministic SDLP decode testing.
+    pub fn from_file(file: File) -> Self {
+        Self {
+            file,
+            decoder: SdlpDecoder::new(),
+            rx_buf: [0u8; 512],
         }
+    }
+
+    #[inline]
+    pub const fn stats(&self) -> SdlpStats {
+        self.decoder.stats()
+    }
+
+    /// Read available UART5 bytes, run the zero-alloc SDLP framing/CRC state machine, and append
+    /// any decoded 4-block RDS/RBDS groups (from `msg_id = 0x01`) into `out`.
+    ///
+    /// Returns the number of raw wire bytes read (0 on 100 ms idle timeout or transient error).
+    pub fn poll_rds_groups_into(&mut self, out: &mut Vec<RdsRawGroup>) -> usize {
+        out.clear();
+        let n = match self.file.read(&mut self.rx_buf) {
+            Ok(n) if n > 0 => n,
+            _ => return 0,
+        };
+        let chunk = &self.rx_buf[..n];
+        self.decoder.feed_bytes_ref(chunk, |res| {
+            if let Ok(frame) = res {
+                if let Ok(SdlpMessage::RdsTmc(tmc)) = decode_sdlp_payload(frame) {
+                    out.extend(tmc.groups());
+                }
+            }
+        });
+        n
     }
 }
 
@@ -367,6 +403,43 @@ mod tests {
             write_bt_coex_to_path(&link, true).is_err(),
             "O_NOFOLLOW must reject symlinked bt_coex_state node"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rs485_rds_port_decodes_sdlp_0x01_groups_from_stream() {
+        use crate::sdlp::{encode_rds_tmc_payload, encode_sdlp_frame, SDLP_MSG_RDS_TMC};
+        let dir = std::env::temp_dir().join(format!("mzd-sdlp-port-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("uart5_capture.bin");
+
+        let groups = [
+            RdsRawGroup {
+                block_a: 0x54A1,
+                block_b: 0x00A0,
+                block_c: 0x0000,
+                block_d: u16::from_be_bytes(*b"KE"),
+            },
+            RdsRawGroup {
+                block_a: 0x54A1,
+                block_b: 0x00A1,
+                block_c: 0x0000,
+                block_d: u16::from_be_bytes(*b"XP"),
+            },
+        ];
+        let payload = encode_rds_tmc_payload([0; 5], &groups).unwrap();
+        let wire = encode_sdlp_frame(SDLP_MSG_RDS_TMC, 0, 1, &payload).unwrap();
+        fs::write(&path, &wire).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let mut port = Rs485RdsPort::from_file(file);
+        let mut out = Vec::new();
+        let n = port.poll_rds_groups_into(&mut out);
+        assert_eq!(n, wire.len());
+        assert_eq!(out, groups);
+        assert_eq!(port.stats().frames_ok, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

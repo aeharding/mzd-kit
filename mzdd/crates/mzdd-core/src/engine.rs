@@ -1158,26 +1158,20 @@ impl MzdCoreEngine {
         out
     }
 
-    pub fn on_rds_pairs(&mut self, pairs: &[(String, String)]) -> Option<HalEvent> {
+    pub fn on_rds_groups(&mut self, groups: &[crate::rds::RdsRawGroup]) -> Option<HalEvent> {
         let mut changed = false;
-        for (k, v) in pairs {
-            match k.as_str() {
-                "PS" => {
-                    self.tuner.station = Some(v.clone());
-                    changed = true;
-                }
-                "RT" => {
-                    self.tuner.radio_text = Some(v.clone());
-                    changed = true;
-                }
-                "PTY" => {
-                    self.tuner.pty = Some(v.clone());
-                    changed = true;
-                }
-                _ => {}
+        for &group in groups {
+            if self.tuner.push_rds_group(group) {
+                changed = true;
             }
         }
         changed.then(|| self.tuner.to_hal_event())
+    }
+
+    pub fn on_rds_update(&mut self, update: &crate::rds::RdsMetadataUpdate) -> Option<HalEvent> {
+        self.tuner
+            .apply_rds_update(update)
+            .then(|| self.tuner.to_hal_event())
     }
 
     pub fn tick(&mut self, now_ms: u64) -> EngineStepOutput {

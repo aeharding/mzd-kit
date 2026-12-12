@@ -23,6 +23,7 @@ use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
 use mzdd_core::power::{
     verify_stock_backup, PowerConfig, DEFAULT_STOCK_BACKUP_PATH, PREWAKE_DEFAULT_HOLD_MS,
 };
+use mzdd_core::rds::RdsRawGroup;
 use mzdd_core::reverse::DualSourceReverse;
 use mzdd_core::server::{merge_step, MzdRuntimeServer};
 use mzdd_core::tuner::OemBusTxPolicy;
@@ -98,7 +99,7 @@ enum HwEvent {
     VipBusReady,
     WdiTick(u32),
     LvdsTouch(MzdInputEvent),
-    RdsPairs(Vec<(String, String)>),
+    RdsGroups(Vec<RdsRawGroup>),
 }
 
 struct CliArgs {
@@ -363,8 +364,8 @@ fn main() {
                 HwEvent::LvdsTouch(inp) => {
                     server.engine.process_input(inp, now_ms, &mut agg);
                 }
-                HwEvent::RdsPairs(pairs) => {
-                    if let Some(evt) = server.engine.on_rds_pairs(&pairs) {
+                HwEvent::RdsGroups(groups) => {
+                    if let Some(evt) = server.engine.on_rds_groups(&groups) {
                         agg.hal_events.push(evt);
                     }
                 }
@@ -628,7 +629,7 @@ fn spawn_linux_workers(
             });
     }
 
-    // 4. UART5 RS-485 RDS background reader (optional when /dev/ttymxc4 is present)
+    // 4. UART5 RS-485 `jciTds` SDLP background reader (optional when /dev/ttymxc4 is present)
     {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
@@ -639,12 +640,19 @@ fn spawn_linux_workers(
                 let Some(mut port) = Rs485RdsPort::open_default() else {
                     return;
                 };
+                let mut groups = Vec::with_capacity(16);
                 while !stop_bg.load(Ordering::Relaxed) {
-                    let pairs = port.poll_pairs();
-                    if !pairs.is_empty() {
-                        push_event(&inbox_bg, &wake_bg, HwEvent::RdsPairs(pairs));
+                    let read_bytes = port.poll_rds_groups_into(&mut groups);
+                    if !groups.is_empty() {
+                        push_event(
+                            &inbox_bg,
+                            &wake_bg,
+                            HwEvent::RdsGroups(std::mem::take(&mut groups)),
+                        );
+                    } else if read_bytes == 0 {
+                        // Guard against tight busy-spin if the TTY returns immediate EOF/error.
+                        thread::sleep(Duration::from_millis(20));
                     }
-                    thread::sleep(Duration::from_millis(50));
                 }
             });
     }

@@ -4,10 +4,12 @@
 //!   400 ms kick, `0x0080 [0x03]` ATOD battery poll, `0x004b` camera power, Bose TAU `0x0187`/
 //!   `0x0189`/`0x01b4`/`0x0240`/`0x0242`, FM `VBS_RADIO` `0x0192`/`0x01a1`, SW1..SW4 18 hardkeys)
 //! - [`lvds_uart`]: `/dev/ttymxc0` 230400 8E1 Display MCU codec & 100 Hz RT touch/PWM driver
+//! - [`sdlp`]: `/dev/ttymxc4` 500 kbps 8N1 RS-485 `jciTds` SDLP wire codec (RDS-TMC / HD / VICS / DSQM)
 //! - [`linux_hw`] (`target_os = "linux"`): zero-alloc `pread` `GPIO43` Reverse poller, coalescing
-//!   ALSA card 0 TI TLV320AIC310x worker, and UART5 RS-485 `jciTds` RDS reader
+//!   ALSA card 0 TI TLV320AIC310x worker, and UART5 RS-485 `jciTds` SDLP reader
 
 #[cfg(target_os = "linux")]
 pub mod linux_hw;
 pub mod lvds_uart;
+pub mod sdlp;
 pub mod vip;

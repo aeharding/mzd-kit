@@ -16,8 +16,8 @@ Every `Verified on car` and `Verified on bench` row is backed by a real trace re
 | Verification Tier | Count | Meaning |
 | --- | ---: | --- |
 | **Verified on car** | `18` | Proven on real Mazda Connect Gen-1 vehicle hardware with an in-repo trace or test receipt |
-| Verified on bench | `9` | Proven on real Gen-1 bench CMU silicon (no vehicle CAN/BCM) with an in-repo receipt |
-| Simulator only | `9` | Implemented in `mzd-vm` / `mzdd-sim`; not yet confirmed on car or bench hardware |
+| Verified on bench | `8` | Proven on real Gen-1 bench CMU silicon (no vehicle CAN/BCM) with an in-repo receipt |
+| Simulator only | `10` | Implemented in `mzd-vm` / `mzdd-sim`; not yet confirmed on car or bench hardware |
 | **Known in stock, not yet decoded** | `3` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
 | Not possible on Gen-1 | `2` | Physically limited or permanently blocked by Gen-1 zero-brick safety invariants |
 | **Total cataloged capabilities** | **`41`** | Covers 100% of `PROTOCOL_V1` (60 HAL opcodes, 20 `state.shm` fields, 21 status flags) plus documented Gen-1 gaps |
@@ -66,7 +66,7 @@ Bose and standard speakers, independent volume streams, and the built-in FM/AM t
 | **Nav, voice & call audio** | Bidirectional | **Verified on car** | Switch cleanly between music, navigation prompts, voice assistants, and phone calls, automatically powering the cabin microphone whenever a call or voice session starts. | [PROTOCOL_V1 §6.3 (0x0103) & §6.6](PROTOCOL_V1.md#66-audio-bose-eq-evtvolumeui-and-night-trim-ranges) |
 | **Bose & tone equalizer** | Bidirectional | **Verified on car** | Adjust Bass, Treble, Fade, Balance, and speed-compensated volume—plus Bose Centerpoint and AudioPilot on Bose-equipped cars. Unsupported controls hide automatically on standard trims. | [PROTOCOL_V1 §6.6](PROTOCOL_V1.md#66-audio-bose-eq-evtvolumeui-and-night-trim-ranges) |
 | **FM & AM radio tuning** | OS → Car (write) | Verified on bench | Tune the car's built-in FM and AM tuner directly to any station frequency or seek to the next strong station, with automatic North America, Europe, and Japan channel spacing. | [PROTOCOL_V1 §6.5](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) |
-| **Station name & song info** | Car → OS (event) | Verified on bench | Read the current FM/AM frequency, signal strength, stereo lock, and live radio station and song text as it arrives over the air. | [PROTOCOL_V1 §6.2 (0x000B) & §6.5](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) |
+| **Station name & song info** | Car → OS (event) | Simulator only | Read the current FM/AM frequency, signal strength, stereo lock, and live radio station and song text. Works in the simulator today with a clean-room decoder; awaiting live in-car verification against a real Mazda tuner unit. | [PROTOCOL_V1 §6.2 (0x000B) & §6.5](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) |
 
 ### 04. Car Data & Settings
 
@@ -169,7 +169,6 @@ A short index of sharp edges handled by `mzdd` (or owned by your Guest OS) — s
 | Nav, voice & call audio | **Verified on car** | [`mzdd/crates/mzdd-core/src/audio.rs`](../mzdd/crates/mzdd-core/src/audio.rs) (`fn audio_controller_enforces_bose_eq_music_mute_and_mic_bias`) | — |
 | Bose & tone equalizer | **Verified on car** | [`mzdd/crates/mzdd-core/src/audio.rs`](../mzdd/crates/mzdd-core/src/audio.rs) (`fn audio_controller_enforces_bose_eq_music_mute_and_mic_bias`) | [`scenario_audio_eq_canonical_ranges_bose_gating_and_reverse_inhibit`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
 | FM & AM radio tuning | Verified on bench | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`fn vip_frame_codec_command_encoder_and_switch_map`) | [`scenario_tuner_na_bounds_and_seek`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
-| Station name & song info | Verified on bench | [`mzdd/crates/mzd-hal-mazda-gen1/src/linux_hw.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/linux_hw.rs) (`pub struct Rs485RdsPort`) | — |
 | Reverse gear detection | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`fn replay_sanitized_mazda3_gen1_golden_silicon_trace`) | [`scenario_reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_claim`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
 | Live backup camera feed | **Verified on car** | [`bsp/daemons/mzd-cam/test_cam_dmabuf_ipc.c`](../bsp/daemons/mzd-cam/test_cam_dmabuf_ipc.c) (`test_six_buffer_vdic_60p_vsync_headroom`) | — |
 | Camera test pattern | Verified on bench | [`mzdd/crates/mzdd-core/src/engine.rs`](../mzdd/crates/mzdd-core/src/engine.rs) (`HalCommand::CameraTestPattern`) | — |
