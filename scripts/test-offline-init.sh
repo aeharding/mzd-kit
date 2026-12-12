@@ -2699,6 +2699,68 @@ else
     fail "Reproducible kernel patch series mismatch (count=${KPATCH_COUNT}, unwired=${KPATCH_MISSING:-none})"
 fi
 
+# 20k: Optional mzdd opt-out (`mzd.mzdd=0|1` & `/etc/mzd/mzdd-disabled`) + fail-closed symlink check
+MZDD_OPT_DIR="${TMP_ROOT}/mzdd-opt-out"
+mkdir -p "$MZDD_OPT_DIR"
+printf 'console=ttymxc1,115200\n' > "${MZDD_OPT_DIR}/cmd-default"
+printf 'console=ttymxc1,115200 mzd.mzdd=0\n' > "${MZDD_OPT_DIR}/cmd-disable"
+printf 'console=ttymxc1,115200 mzd.mzdd=1\n' > "${MZDD_OPT_DIR}/cmd-enable"
+printf 'console=ttymxc1,115200 mzd.mzdd=bogus\n' > "${MZDD_OPT_DIR}/cmd-bogus"
+printf '# disabled\n' > "${MZDD_OPT_DIR}/marker-regular"
+ln -sf "${MZDD_OPT_DIR}/marker-regular" "${MZDD_OPT_DIR}/marker-symlink"
+
+# 1. Default cmdline + absent marker -> mzdd enabled
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${MZDD_OPT_DIR}/cmd-default'; [ \"\$MZD_ENABLE_MZDD\" = '1' ] && should_launch_mzdd '${MZDD_OPT_DIR}/marker-absent'"; then
+    pass "Optional mzdd: enabled by default when neither cmdline nor marker disables it"
+else
+    fail "Optional mzdd: default should launch mzdd"
+fi
+
+# 2. Regular `/etc/mzd/mzdd-disabled` marker (from `[runtime] mzdd = false`) -> mzdd disabled
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${MZDD_OPT_DIR}/cmd-default'; ! should_launch_mzdd '${MZDD_OPT_DIR}/marker-regular'"; then
+    pass "Optional mzdd: regular /etc/mzd/mzdd-disabled marker skips mzdd cleanly"
+else
+    fail "Optional mzdd: regular marker failed to skip mzdd"
+fi
+
+# 3. Symlinked marker rejected fail-closed (stays enabled)
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${MZDD_OPT_DIR}/cmd-default'; should_launch_mzdd '${MZDD_OPT_DIR}/marker-symlink'"; then
+    pass "Optional mzdd: rejects symlinked mzdd-disabled marker fail-closed"
+else
+    fail "Optional mzdd: followed symlinked marker"
+fi
+
+# 4. Cmdline `mzd.mzdd=0` disables mzdd even without marker
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${MZDD_OPT_DIR}/cmd-disable'; [ \"\$MZD_ENABLE_MZDD\" = '0' ] && ! should_launch_mzdd '${MZDD_OPT_DIR}/marker-absent'"; then
+    pass "Optional mzdd: cmdline mzd.mzdd=0 disables mzdd cleanly"
+else
+    fail "Optional mzdd: cmdline mzd.mzdd=0 failed to disable mzdd"
+fi
+
+# 5. Cmdline `mzd.mzdd=1` overrides regular marker (rescue/debug without repacking)
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${MZDD_OPT_DIR}/cmd-enable'; [ \"\$MZD_ENABLE_MZDD\" = '1' ] && should_launch_mzdd '${MZDD_OPT_DIR}/marker-regular'"; then
+    pass "Optional mzdd: cmdline mzd.mzdd=1 overrides regular mzdd-disabled marker"
+else
+    fail "Optional mzdd: cmdline mzd.mzdd=1 failed to override marker"
+fi
+
+# 6. Garbage cmdline `mzd.mzdd=bogus` fails closed (stays enabled)
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${MZDD_OPT_DIR}/cmd-bogus'; [ \"\$MZD_ENABLE_MZDD\" = '1' ] && should_launch_mzdd '${MZDD_OPT_DIR}/marker-absent'"; then
+    pass "Optional mzdd: garbage mzd.mzdd=bogus fails closed (stays enabled)"
+else
+    fail "Optional mzdd: garbage mzd.mzdd=bogus unexpectedly disabled mzdd"
+fi
+
+# 7. Static wiring check on /init: gates mzdd on should_launch_mzdd while always launching guest
+if grep -Fq 'if should_launch_mzdd /etc/mzd/mzdd-disabled; then' "${INIT_DIR}/init" \
+    && grep -Fq 'MZD_MZDD_DISABLED:' "${INIT_DIR}/init" \
+    && grep -Fq 'boot_stage "mzdd_skipped"' "${INIT_DIR}/init" \
+    && grep -Fq 'if [ -x /etc/mzd/guest-start.sh ]' "${INIT_DIR}/init"; then
+    pass "Optional mzdd: /init gates /bin/mzdd via should_launch_mzdd and keeps guest launch & recovery intact"
+else
+    fail "Optional mzdd: /init missing should_launch_mzdd gate or guest launch"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

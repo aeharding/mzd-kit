@@ -476,7 +476,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             tech_note: "Direct 800x480 @ 60 Hz DRM/GBM/GLES2 via `$MZD_DRM_DEVICE` or `mzd-display`; never hardcode `/dev/dri/card0` (`etnaviv` probes `card0` before `imx-drm` claims `card1`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §1",
-                protocol_anchor: "1-what-lives-in-runmzd-layer-1-only-0750-l1-binds-all",
+                protocol_anchor: "1-what-lives-in-runmzd-daemon-bound-convention-not-a-sandbox",
                 site_anchor: "endpoints",
             },
             evidence: Some(EV_GOLDEN_CAR_TRACE),
@@ -713,7 +713,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
             notes: "Know the instant the car shifts into Reverse, with dual-sensor reliability and automatic camera warm-up. Apps that opt out to draw their own Reverse screen get full control with zero interference—even if the app crashes.",
-            tech_note: "Fuses `GPIO43` (`0 ms`) + VIP Reverse (`180 ms` debounce) into `< 50 ns` `state.shm` `REVERSE_ACTIVE` and manages `0x004b` camera keep-warm; opting out (`CAP_REVERSE_RENDER=1`) gives full zero-interference control even across crashes (`#29`).",
+            tech_note: "Fuses `GPIO43` (`0 ms`) + VIP Reverse (`180 ms` debounce) into `< 50 ns` `state.shm` `REVERSE_ACTIVE` and manages `0x004b` camera keep-warm; opting out (`CAP_REVERSE_RENDER=1`) gives true zero-interference control even across crashes until explicitly re-enabled (`caps=0`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §3 & §4",
                 protocol_anchor: "3-hard-timing-ceilings--safe-by-default-fmvss-111-model",
@@ -721,7 +721,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             },
             evidence: Some(EV_GOLDEN_CAR_TRACE),
             conformance_scenario: Some(
-                "fn scenario_reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_claim",
+                "fn scenario_reverse_drm_opt_out_zero_interference_across_crash_and_re_enable",
             ),
         },
         CapabilityId::CameraLiveVideoStreams => CapabilityEntry {
@@ -859,10 +859,10 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::SimulatorOnly,
             notes: "Receive separate, normalized time readings from GPS, the hardware clock, and the car—and set the Linux system clock directly as root with no extra permission hurdles. Works in the simulator while live RTC retention and GPS wiring await bench verification.",
-            tech_note: "Normalized `EvtTimeObservation` (`0x0014`: `Gnss`, `Rtc`, `VehicleBus`, `Sim`, signed `utc_ms` with zero year bounds, freshness & uncertainty) + `CONFIG_RTC_DRV_SNVS=y`; standard Linux `clock_settime()` / `/dev/rtc0` directly as root (no `[permissions]` sandbox wall, `#29`).",
+            tech_note: "Normalized `EvtTimeObservation` (`0x0014`: `Gnss`, `Rtc`, `VehicleBus`, `Sim`, signed `utc_ms` with zero year bounds, freshness & uncertainty) + `CONFIG_RTC_DRV_SNVS=y`; standard Linux `clock_settime()` / `/dev/rtc0` directly as root (no `[permissions]` sandbox wall).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 & §6.8 (0x0014)",
-                protocol_anchor: "68-time-sources--plain-linux-cap_sys_time-permission",
+                protocol_anchor: "68-time-sources--plain-linux-system-clock",
                 site_anchor: "hal-sock",
             },
             evidence: None,
@@ -960,7 +960,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
             notes: "By default, the system daemon keeps the dashboard's hardware watchdog fed automatically so the car never randomly resets your OS, and records when your OS finishes booting cleanly. Power users who disable the daemon can feed it directly.",
-            tech_note: "Default optional `mzdd` feeds `400 ms` `DO_WDI` + VIP `0x0030` heartbeat and writes `/run/mzd/healthy` on `CmdGuestReady` (`0x0161`); power users disabling `mzdd` can drive hardware directly via `libmzd` (`mzd-hal-mazda-gen1` / `mzdd-core`, `#29`).",
+            tech_note: "Default optional `mzdd` feeds `400 ms` `DO_WDI` + VIP `0x0030` heartbeat and writes `/run/mzd/healthy` on `CmdGuestReady` (`0x0161`); power users disabling `mzdd` (`[runtime] mzdd = false` or `mzd.mzdd=0`) can drive hardware directly via `libmzd` (`mzd-hal-mazda-gen1` / `mzdd-core`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §3 & §6.3 (0x0161, 0x0163)",
                 protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",

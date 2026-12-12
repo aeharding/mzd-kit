@@ -33,11 +33,6 @@ pub enum Action {
     },
     /// One or more binary HAL commands executed sequentially with ACK verification.
     Commands(Vec<HalCommand>),
-    /// Layer-1 Guest launcher enforcing `[permissions] system_time` (`CAP_SYS_TIME`) before `execvp`.
-    ExecGuest {
-        allow_sys_time: bool,
-        argv: Vec<String>,
-    },
 }
 
 /// Parse error with concise actionable message.
@@ -89,8 +84,6 @@ COMMANDS:
                                       Control Bluetooth pairing/devices
   coex <wifi|bt>                      Set WL1285Q radio coex priority
   reboot-stock                        Request safe reboot to Stock OS
-  exec-guest [--allow-sys-time] -- <CMD> [ARGS...]
-                                      Exec guest with Linux CAP_SYS_TIME stripped unless opted in
   inject <target> [args...]           Simulator injection (0x0F00, mzd-vm / simulator only):
     inject reverse <on|off> [--source gpio|vip|sim]
     inject acc <on|off> [off|acc|run|start]
@@ -112,18 +105,6 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, ParseError> {
     let mut timeout_ms: u64 = DEFAULT_TIMEOUT_MS;
     let mut json = false;
     let mut rest: Vec<&str> = Vec::with_capacity(args.len());
-
-    // Special-case `exec-guest` immediately so `-- <GUEST_CMD> [ARGS...]` passes flags like
-    // `--help`, `--json`, `-r`, `-t` verbatim to the Guest without global CLI interception.
-    if args.first().map(String::as_str) == Some("exec-guest") {
-        let action = parse_exec_guest(&args[1..])?;
-        return Ok(ParsedCli {
-            run_dir,
-            timeout_ms,
-            json,
-            action,
-        });
-    }
 
     // First pass: extract global flags wherever they appear, preserving negative numbers as args.
     let mut i = 0;
@@ -870,44 +851,6 @@ fn parse_inject_camera(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
         standard,
         power_good,
     })])
-}
-
-fn parse_exec_guest(args: &[String]) -> Result<Action, ParseError> {
-    let mut allow_sys_time = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--allow-sys-time" => {
-                allow_sys_time = true;
-                i += 1;
-            }
-            "--" => {
-                let argv = args[i + 1..].to_vec();
-                if argv.is_empty() {
-                    return Err(err(
-                        "usage: mzdctl exec-guest [--allow-sys-time] -- <CMD> [ARGS...]",
-                    ));
-                }
-                return Ok(Action::ExecGuest {
-                    allow_sys_time,
-                    argv,
-                });
-            }
-            other if other.starts_with('-') => {
-                return Err(err(format!("unknown exec-guest option: {other}")));
-            }
-            _ => {
-                let argv = args[i..].to_vec();
-                return Ok(Action::ExecGuest {
-                    allow_sys_time,
-                    argv,
-                });
-            }
-        }
-    }
-    Err(err(
-        "usage: mzdctl exec-guest [--allow-sys-time] -- <CMD> [ARGS...]",
-    ))
 }
 
 fn parse_inject_time(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `mzdctl` — Zero-bloat CLI for `/run/mzd/{state.shm,input.sock,hal.sock}`.
 
-pub mod caps;
 pub mod cli;
 pub mod fmt;
 
@@ -98,10 +97,6 @@ pub fn execute<W1: Write, W2: Write>(
             let timeout = Duration::from_millis(cli.timeout_ms);
             run_commands(&run_dir, cmds, timeout, cli.json, stdout)
         }
-        Action::ExecGuest {
-            allow_sys_time,
-            argv,
-        } => caps::exec_guest(*allow_sys_time, argv),
     }
 }
 
@@ -627,40 +622,6 @@ mod tests {
         assert_eq!(
             p.action,
             Action::Commands(vec![HalCommand::SeekRadio { up: false }])
-        );
-
-        // `exec-guest` MUST forward Guest flags like `--help`, `--json`, `-r` verbatim!
-        let p = parse_args(&svec(&[
-            "exec-guest",
-            "--",
-            "/bin/mzd-guest",
-            "--help",
-            "--json",
-            "-r",
-            "/tmp/x",
-        ]))
-        .unwrap();
-        assert_eq!(
-            p.action,
-            Action::ExecGuest {
-                allow_sys_time: false,
-                argv: svec(&["/bin/mzd-guest", "--help", "--json", "-r", "/tmp/x"]),
-            }
-        );
-
-        let p = parse_args(&svec(&[
-            "exec-guest",
-            "--allow-sys-time",
-            "--",
-            "/bin/mzd-guest",
-        ]))
-        .unwrap();
-        assert_eq!(
-            p.action,
-            Action::ExecGuest {
-                allow_sys_time: true,
-                argv: svec(&["/bin/mzd-guest"]),
-            }
         );
 
         // `inject time` parses valid (including 1975 + negative offset) and `invalid`.

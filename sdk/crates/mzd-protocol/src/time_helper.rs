@@ -3,7 +3,8 @@
 //!
 //! **Lives strictly outside Layer 1:** `mzdd` never runs this policy and never picks a winning
 //! time source. Layer 1 only reports independent [`TimeObservation`] facts (`EvtTimeObservation`,
-//! `0x0014`) and grants `CAP_SYS_TIME` when `mzd-guest.toml` declares `[permissions] system_time = true`.
+//! `0x0014`); Guests run with full Linux root freedom (no sandbox or capability stripping) and
+//! may set the system clock directly via standard Linux `clock_settime(2)` / `/dev/rtc0`.
 //! Guests may use, customize, copy, or completely ignore this module.
 
 use crate::hal::{TimeObservation, TimeSource};
@@ -203,8 +204,8 @@ pub fn utc_ms_to_timespec_parts(utc_ms: i64) -> Result<(i64, i64), io::Error> {
 
 /// Set the Linux system wall clock (`CLOCK_REALTIME`) directly via standard `clock_settime(2)`.
 ///
-/// Requires `CAP_SYS_TIME` (granted by Layer 1 when `mzd-guest.toml` declares
-/// `[permissions] system_time = true`; otherwise the kernel returns `EPERM`).
+/// Uses plain Linux root privileges (no `[permissions]` wall or capability stripping; returns
+/// `EPERM` only if invoked by an unprivileged user without `CAP_SYS_TIME`).
 /// Accepts any kernel-representable date (no opinionated year bounds — e.g. 1975 is allowed;
 /// note that setting clocks outside certificate validity windows breaks TLS).
 #[cfg(target_os = "linux")]

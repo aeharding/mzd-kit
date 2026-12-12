@@ -5,13 +5,17 @@
 # Production guarantees:
 # - 100% RAM-resident offline boot in TWO clean modes: (1) 1-partition FAT32 Live USB and (2) mzd-boot
 #   (Phase 2B Split-TOOB + eMMC boot1 persistence) — ZERO HTTP or eth0 dependency.
-# - Layer-1 runtime dir `/run/mzd` is locked `0750 root:mzd` (strictly read-only/connect-only to Guests).
+# - When default optional `mzdd` is enabled, Layer-1 daemons bind `/run/mzd` endpoints by convention
+#   (no Guest sandbox — full Linux root freedom above the unbrickable boot/USB boundary). Power users
+#   may disable `mzdd` via `[runtime] mzdd = false` (`/etc/mzd/mzdd-disabled`) or `mzd.mzdd=0` and
+#   drive Mazda hardware directly via the `libmzd` boundary (`mzd-hal-mazda-gen1` / `mzdd-core`).
 # - Radio/BT/VPU/Audio/Camera bring-up starts at T=0 strictly from RAM initramfs.
 # - Optional sidecar layers (e.g. `cprxd`) launch declaratively from `/etc/mzd/services.d/*.sh`.
 # - Pre-staged Stage-1 RAM vault (0x37ff2000) or Phase 2B boot1 vault unpacked & scrubbed at T=0,
 #   with seamless on-demand FAT32 Live-USB persistence fallback.
 # - Bench eth0 + telnetd:2323 strictly opt-in via cmdline (NEVER on wlan0).
-# - Automatic `mzd-boot` / `greenlight-boot settle` once `mzdd` verifies live DRM/KMS + VIP + DO_WDI.
+# - Automatic `mzd-boot` / `greenlight-boot settle` once `/run/mzd/healthy` is published (by `mzdd`
+#   upon `CmdGuestReady`, or directly by the user OS when `mzdd` is disabled).
 # - Clean separation of Live USB boot stick (/mnt/cmuboot, /mnt/liveusb) vs external USB music drives (/mnt/usb RO).
 
 mount -t proc proc /proc
@@ -186,7 +190,11 @@ TZ=$(resolve_timezone "$MZD_TZ_CMDLINE" "")
 export TZ
 printf '%s\n' "$TZ" > /run/mzd-init/timezone 2>/dev/null || true
 
-echo "=== MZD-KIT OFFLINE INIT (Linux $(uname -r), bench=${MZD_BENCH}, telnet=${MZD_TELNET}, verbose=${MZD_VERBOSE}, tz=${TZ}) ==="
+mzdd_banner=0
+if should_launch_mzdd /etc/mzd/mzdd-disabled; then
+    mzdd_banner=1
+fi
+echo "=== MZD-KIT OFFLINE INIT (Linux $(uname -r), bench=${MZD_BENCH}, telnet=${MZD_TELNET}, verbose=${MZD_VERBOSE}, mzdd=${mzdd_banner}, tz=${TZ}) ==="
 
 # 0b. Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore:
 #     Strictly no-op on default SD-only builds (where usdhc3 is disabled and /dev/mmcblk0boot1
@@ -211,23 +219,29 @@ if [ -b /dev/mmcblk0boot1 ] && restore_boot1_persistence /dev/mmcblk0boot1 /var/
     fi
 fi
 
-# 1. Start Layer-1 `mzdd` + Guest entrypoint IMMEDIATELY at T=0 (<20 ms, zero storage delay!)
-#    Armed with real-car crash-loop auto-rescue lifeline: 3 exits in 30 s -> kexec-stock
-#    into factory Mazda Connect whenever /lib/stock/ffx00-stock.bin is present (0-ns no-op on SD-only).
+# 1. Start optional Layer-1 `mzdd` (enabled by default; opt out via `[runtime] mzdd = false`
+#    or `mzd.mzdd=0`) + Guest entrypoint IMMEDIATELY at T=0 (<20 ms, zero storage delay!).
+#    When enabled, `mzdd` is armed with the real-car crash-loop auto-rescue lifeline: 3 exits in
+#    30 s -> kexec-stock into factory Mazda Connect whenever /lib/stock/ffx00-stock.bin is present.
 MZD_DRM_NODE=$(discover_imx_drm_node /sys/class/drm /dev/dri 2>/dev/null || true)
 if [ -n "$MZD_DRM_NODE" ]; then
     export MZD_DRM_DEVICE="$MZD_DRM_NODE"
 fi
-"$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 --crash-rescue-stock /lib/stock/ffx00-stock.bin -- /bin/mzdd --cmu &
-boot_stage "mzdd_spawned"
-# Bounded <= 200 ms wait (5 ms poll; < 5 ms typical) for mzdd to publish state.shm + hal/input
-# sockets so Guest binaries connect on Attempt #1 with zero restart jitter.
-mzd_w=0
-while [ "$mzd_w" -lt 40 ]; do
-    [ -f /run/mzd/state.shm ] && [ -S /run/mzd/hal.sock ] && [ -S /run/mzd/input.sock ] && break
-    usleep 5000
-    mzd_w=$((mzd_w + 1))
-done
+if should_launch_mzdd /etc/mzd/mzdd-disabled; then
+    "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 --crash-rescue-stock /lib/stock/ffx00-stock.bin -- /bin/mzdd --cmu &
+    boot_stage "mzdd_spawned"
+    # Bounded <= 200 ms wait (5 ms poll; < 5 ms typical) for mzdd to publish state.shm + hal/input
+    # sockets so Guest binaries connect on Attempt #1 with zero restart jitter.
+    mzd_w=0
+    while [ "$mzd_w" -lt 40 ]; do
+        [ -f /run/mzd/state.shm ] && [ -S /run/mzd/hal.sock ] && [ -S /run/mzd/input.sock ] && break
+        usleep 5000
+        mzd_w=$((mzd_w + 1))
+    done
+else
+    echo "MZD_MZDD_DISABLED: skipping /bin/mzdd (user OS owns DO_WDI 400ms + VIP 0x0030, Reverse camera, LVDS backlight & ACC-OFF; boot/USB recovery remains intact)"
+    boot_stage "mzdd_skipped"
+fi
 if [ -x /etc/mzd/guest-start.sh ] && [ ! -L /etc/mzd/guest-start.sh ]; then
     "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 524288 -- /etc/mzd/guest-start.sh &
     boot_stage "mzd_guest_spawned"

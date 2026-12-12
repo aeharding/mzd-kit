@@ -209,7 +209,7 @@ struct ApiMockState {
     primary_guest_id: Option<u64>,
     primary_guest_pid: Option<libc::pid_t>,
     guest_ready: bool,
-    guest_caps: u32,
+    reverse_render_opt_out: bool,
     guest_drm_yielded: bool,
     guest_last_heartbeat_ms: Option<u64>,
     drm_yield_deadline_ms: Option<u64>,
@@ -291,7 +291,7 @@ impl ApiMockState {
             primary_guest_id: None,
             primary_guest_pid: None,
             guest_ready: false,
-            guest_caps: 0,
+            reverse_render_opt_out: false,
             guest_drm_yielded: false,
             guest_last_heartbeat_ms: None,
             drm_yield_deadline_ms: None,
@@ -723,7 +723,6 @@ impl ApiMockState {
         }
         self.primary_guest_id = None;
         self.primary_guest_pid = None;
-        self.guest_caps = 0;
         self.guest_drm_yielded = false;
         self.guest_last_heartbeat_ms = None;
         self.drm_yield_deadline_ms = None;
@@ -745,6 +744,15 @@ impl ApiMockState {
             return;
         }
 
+        // Explicit opt-out (`CAP_REVERSE_RENDER = 1`): true zero DRM interference even across
+        // Guest crash/disconnect or Reverse toggles while disconnected. Only an explicit
+        // `CmdGuestReady { caps }` with bit 0 clear re-enables automatic `mzdd` Reverse failover.
+        if self.reverse_render_opt_out {
+            self.drm_yield_deadline_ms = None;
+            self.set_drm_failover(false, now_ms, out);
+            return;
+        }
+
         if self.primary_guest_id.is_none() {
             // No active primary Guest (0 Guests, utility/injector clients only, or primary
             // Guest just crashed/disconnected) -> Layer 1 owns DRM Reverse camera immediately.
@@ -756,13 +764,6 @@ impl ApiMockState {
         if !self.guest_ready {
             // Primary Guest has claimed DRM master and is mid-init before CmdGuestReady:
             // preserve current failover state without preempting its DRM claim!
-            return;
-        }
-
-        if (self.guest_caps & GUEST_CAP_REVERSE_RENDER) != 0 {
-            // Explicit opt-in (`CAP_REVERSE_RENDER = 1`): trust the live Guest with zero
-            // watchdog/SIGKILL policing; disconnect still triggers immediate failover above.
-            self.drm_yield_deadline_ms = None;
             return;
         }
 
@@ -1121,7 +1122,7 @@ impl ApiMockState {
                     }
                     self.guest_drm_yielded = true;
                     self.drm_yield_deadline_ms = None;
-                    if rev {
+                    if rev && !self.reverse_render_opt_out {
                         self.set_drm_failover(true, now_ms, &mut out);
                     }
                     ok_ack("drm yield acknowledged", false)
@@ -1260,7 +1261,7 @@ impl ApiMockState {
                 }
                 self.boot_phase = 2;
                 self.guest_ready = true;
-                self.guest_caps = caps;
+                self.reverse_render_opt_out = (caps & GUEST_CAP_REVERSE_RENDER) != 0;
                 self.guest_drm_yielded = false;
                 if self.guest_last_heartbeat_ms.is_some() {
                     self.guest_last_heartbeat_ms = Some(now_ms);

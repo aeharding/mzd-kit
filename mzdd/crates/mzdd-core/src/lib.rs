@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Board-agnostic deterministic Layer-1 engine, normalized subsystems, and binary `/run/mzd/*`
-//! server reactor shared 1:1 by `mzdd` (hardware) and `mzdd-sim` (simulator).
+//! Board-agnostic deterministic engine, normalized subsystems, and binary `/run/mzd/*`
+//! server reactor shared 1:1 by `mzdd` (hardware), `mzdd-sim` (simulator), and direct-hardware
+//! `libmzd` consumers that compose `mzdd-core` with `mzd-hal-mazda-gen1` while `mzdd` is disabled.
 //!
 //! Contains ZERO board-specific device paths (`/dev/spidev*`, `/dev/ttymxc*`, `/sys/class/gpio`)
-//! so `mzdd-sim` stays cleanly decoupled from board HAL crates under Gate `[12/18]`.
+//! so `mzdd-core`, `mzdd-sim`, `mzd-vm`, and `sdk/*` stay cleanly decoupled from board HAL crates
+//! under Safety Gate `[12/20]`.
 
 pub mod audio;
 pub mod backlight;

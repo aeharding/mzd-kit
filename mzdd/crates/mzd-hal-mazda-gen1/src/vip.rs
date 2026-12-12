@@ -1725,7 +1725,7 @@ mod tests {
         assert_eq!(mu_ui.latched_stream, AudioStream::Nav);
         assert_eq!(mu_ui.display_stream, AudioStream::Media);
 
-        // 7. FMVSS 111 GPIO43 Reverse -> trusted CAP_REVERSE_RENDER=1 -> Guest crash failover -> CmdClaimDrmMaster -> Respawn -> Clear
+        // 7. FMVSS 111 GPIO43 Reverse -> CAP_REVERSE_RENDER=1 true zero-interference across Guest crash -> Respawn -> Clear
         let rev_in = eng.on_gpio43_edge(true, 15_000);
         assert!(eng.snapshot(15_000).is_reverse());
         assert!(rev_in.hal_events.iter().any(|e| matches!(
@@ -1738,13 +1738,10 @@ mod tests {
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
 
         let crash_out = eng.on_peer_disconnected(1, true, false, 0, 16_000);
-        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
         assert_eq!(crash_out.healthy_file_state, Some(false));
 
         let _ = eng.on_guest_count_changed(1, 17_490);
-        let (_, claim_out) =
-            eng.handle_command_from_peer(HalCommand::ClaimDrmMaster, Some(1002), 2, 17_500);
-        assert_eq!(claim_out.drm_failover_mode, Some(DrmFailoverMode::Off));
         let _ = eng.tick(17_755);
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
         let (_, respawn_out) = eng.handle_command_from_peer(

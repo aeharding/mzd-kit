@@ -150,7 +150,9 @@ pub struct MzdCoreEngine {
     primary_guest_id: Option<u64>,
     primary_guest_pid: Option<libc::pid_t>,
     guest_ready: bool,
-    guest_caps: u32,
+    /// Persistent `CAP_REVERSE_RENDER = 1` opt-out: once set by `CmdGuestReady`, survives Guest
+    /// crash/disconnect for true zero DRM interference until an explicit `CmdGuestReady` clears it.
+    reverse_render_opt_out: bool,
     guest_drm_yielded: bool,
     guest_last_heartbeat_ms: Option<u64>,
     drm_yield_deadline_ms: Option<u64>,
@@ -232,7 +234,7 @@ impl MzdCoreEngine {
             primary_guest_id: None,
             primary_guest_pid: None,
             guest_ready: false,
-            guest_caps: 0,
+            reverse_render_opt_out: false,
             guest_drm_yielded: false,
             guest_last_heartbeat_ms: None,
             drm_yield_deadline_ms: None,
@@ -290,6 +292,13 @@ impl MzdCoreEngine {
         self.guest_ready
     }
 
+    /// True while a Guest has opted out of `mzdd` automatic Reverse DRM takeover
+    /// (`CAP_REVERSE_RENDER = 1`). Persists across Guest crash/disconnect until an explicit
+    /// `CmdGuestReady` clears bit 0.
+    pub fn is_reverse_render_opt_out(&self) -> bool {
+        self.reverse_render_opt_out
+    }
+
     pub fn effective_wifi_priority(&self) -> bool {
         self.effective_wifi_priority
     }
@@ -343,7 +352,6 @@ impl MzdCoreEngine {
             }
             self.primary_guest_id = None;
             self.primary_guest_pid = None;
-            self.guest_caps = 0;
             self.guest_drm_yielded = false;
             self.drm_yield_deadline_ms = None;
             self.guest_last_heartbeat_ms = None;
@@ -370,7 +378,6 @@ impl MzdCoreEngine {
             self.primary_guest_id = None;
             self.primary_guest_pid = None;
             self.guest_ready = false;
-            self.guest_caps = 0;
             self.guest_drm_yielded = false;
             self.drm_yield_deadline_ms = None;
             self.guest_last_heartbeat_ms = None;
@@ -718,7 +725,6 @@ impl MzdCoreEngine {
         }
         self.primary_guest_id = None;
         self.primary_guest_pid = None;
-        self.guest_caps = 0;
         self.guest_drm_yielded = false;
         self.drm_yield_deadline_ms = None;
     }
@@ -808,6 +814,17 @@ impl MzdCoreEngine {
             return;
         }
 
+        // Explicit opt-out (`CAP_REVERSE_RENDER = 1`): true zero DRM interference even across
+        // Guest crash/disconnect or Reverse toggles while disconnected. Only an explicit
+        // `CmdGuestReady { caps }` with bit 0 clear re-enables automatic `mzdd` Reverse failover.
+        if self.reverse_render_opt_out {
+            self.drm_yield_deadline_ms = None;
+            if self.drm_failover_mode != DrmFailoverMode::Off {
+                self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
+            }
+            return;
+        }
+
         // No Guest connected during Reverse: Layer 1 owns DRM Reverse camera immediately.
         if self.guest_connected_count == 0 {
             self.drm_yield_deadline_ms = None;
@@ -816,14 +833,6 @@ impl MzdCoreEngine {
         }
 
         if self.guest_ready {
-            if (self.guest_caps & GUEST_CAP_REVERSE_RENDER) != 0 {
-                // Explicit opt-in (`CAP_REVERSE_RENDER = 1`): trust the live Guest to own
-                // Reverse rendering with zero watchdog/SIGKILL policing. If the Guest later
-                // crashes or disconnects, `guest_connected_count == 0` above falls back cleanly.
-                self.drm_yield_deadline_ms = None;
-                return;
-            }
-
             // Safe-by-default (`CAP_REVERSE_RENDER = 0`): request cooperative DRM yield (150 ms)
             // and render `/run/mzd/camera.shm` directly in Layer 1 without killing the Guest.
             if self.drm_failover_mode == DrmFailoverMode::ReverseCamera {
@@ -1458,7 +1467,7 @@ impl MzdCoreEngine {
                     self.drm_yield_deadline_ms = None;
                     self.flight
                         .record(now_ms, "drm", "guest confirmed CmdDrmYielded");
-                    if rev {
+                    if rev && !self.reverse_render_opt_out {
                         self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, &mut out);
                     }
                     ok_ack("drm yield acknowledged", false)
@@ -1612,7 +1621,7 @@ impl MzdCoreEngine {
                 }
                 self.boot_phase = 2;
                 self.guest_ready = true;
-                self.guest_caps = caps;
+                self.reverse_render_opt_out = (caps & GUEST_CAP_REVERSE_RENDER) != 0;
                 self.guest_drm_yielded = false;
                 self.consec_crashes_without_ready = 0;
                 if self.guest_last_heartbeat_ms.is_some() {
@@ -2176,7 +2185,7 @@ mod tests {
     }
 
     #[test]
-    fn cap_reverse_render_one_trusts_live_guest_and_fails_over_on_disconnect() {
+    fn cap_reverse_render_one_gives_true_zero_interference_across_crash_until_re_enabled() {
         let rev = Arc::new(DualSourceReverse::new());
         let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
         let peer1 = unsafe { libc::getpid() } + 20_001;
@@ -2191,8 +2200,9 @@ mod tests {
             1,
             100,
         );
+        assert!(eng.is_reverse_render_opt_out());
 
-        // Reverse engages -> NO EvtYieldDrmMaster, NO watchdog eviction; live opt-in Guest is trusted!
+        // 1. Reverse engages -> NO EvtYieldDrmMaster, NO watchdog eviction, NO DRM failover!
         let out_rev = eng.on_gpio43_edge(true, 1_000);
         assert!(!out_rev
             .hal_events
@@ -2202,27 +2212,59 @@ mod tests {
         assert_eq!(eng.tick(10_000).evict_guest_pid, None);
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
 
-        // Guest actually crashes/disconnects during Reverse -> immediate DRM ReverseCamera failover!
+        // 2. Guest crashes/disconnects during Reverse -> clears healthy & guest_ready,
+        //    but stays TRUE ZERO-INTERFERENCE (`drm_failover_mode == Off`, never claims DRM!).
         let crash = eng.on_peer_disconnected(1, true, false, 0, 12_000);
         assert_eq!(crash.healthy_file_state, Some(false));
-        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
+        assert!(!eng.is_guest_ready());
+        assert!(eng.is_reverse_render_opt_out());
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+        assert!(!eng.snapshot(12_000).is_drm_failover());
+        assert_eq!(eng.tick(20_000).evict_guest_pid, None);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
 
-        // Recovered Guest connects in Reverse -> CmdClaimDrmMaster yields DRM immediately and
-        // stays trusted after CmdGuestReady(GUEST_CAP_REVERSE_RENDER) with zero watchdog timeout!
-        eng.on_guest_count_changed(1, 13_000);
-        let (_, claim_out) =
-            eng.handle_command_from_peer(HalCommand::ClaimDrmMaster, Some(peer2), 2, 13_000);
-        assert_eq!(claim_out.drm_failover_changed, Some(false));
-        let _ = eng.handle_command_from_peer(
+        // Even toggling Reverse off -> on while 0 Guests are connected keeps zero interference!
+        let _ = eng.on_gpio43_edge(false, 21_000);
+        let _ = eng.on_gpio43_edge(true, 22_000);
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        // 3. Respawned Guest reconnects with CAP_REVERSE_RENDER=1 -> still zero interference!
+        eng.on_guest_count_changed(1, 23_000);
+        let (_, ready_out) = eng.handle_command_from_peer(
             HalCommand::GuestReady {
                 caps: GUEST_CAP_REVERSE_RENDER,
             },
             Some(peer2),
             2,
-            13_500,
+            23_500,
         );
-        assert_eq!(eng.tick(25_000).evict_guest_pid, None);
+        assert_eq!(ready_out.healthy_file_state, Some(true));
+        assert_eq!(eng.tick(30_000).evict_guest_pid, None);
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        // 4. Explicit `CmdGuestReady { caps: 0 }` clears opt-out and immediately re-enables
+        //    safe-by-default cooperative DRM yield (`EvtYieldDrmMaster`, 150 ms)!
+        let (_, reenable_out) = eng.handle_command_from_peer(
+            HalCommand::GuestReady { caps: 0 },
+            Some(peer2),
+            2,
+            31_000,
+        );
+        assert!(!eng.is_reverse_render_opt_out());
+        assert!(reenable_out.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::YieldDrmMaster {
+                reason: DrmYieldReason::Reverse,
+                deadline_ms: 150
+            }
+        )));
+        let (_, y_out) =
+            eng.handle_command_from_peer(HalCommand::DrmYielded, Some(peer2), 2, 31_010);
+        assert_eq!(
+            y_out.drm_failover_mode,
+            Some(DrmFailoverMode::ReverseCamera)
+        );
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::ReverseCamera);
     }
 
     #[test]

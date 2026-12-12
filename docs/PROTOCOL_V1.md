@@ -10,9 +10,9 @@
 
 ---
 
-## 1. What Lives in `/run/mzd/` (Layer-1-Only `0750`, L1-Binds-All)
+## 1. What Lives in `/run/mzd/` (Daemon-Bound Convention, Not a Sandbox)
 
-Layer 1 (`mzd-kit`) exclusively owns `/run/mzd/` (`0750`, sockets `0660`, read-only directory to Guests) and **binds every endpoint** (Wayland/PipeWire model). Guests only `connect()` / `mmap(RO)` — enabling zero Guest socket setup, multi-Guest switching, and seamless restarts without losing CODA960 pre-warm, ADV7182 lock, or `DO_WDI`.
+When the default optional `mzdd` daemon is enabled, Layer-1 daemons bind every `/run/mzd/` endpoint by convention (Wayland/PipeWire model) so Guests only `connect()` / `mmap(RO)` — enabling zero Guest socket boilerplate, multi-Guest switching, and seamless restarts without losing CODA960 pre-warm, ADV7182 lock, or `DO_WDI`. There is **no Guest sandbox** and no `[permissions]` wall — Guests run with full Linux root freedom above the unbrickable boot/USB boundary (power users may also disable `mzdd` entirely and drive hardware directly via `libmzd`, see §11).
 
 | Path | Owner (L1) | Transport & Wire Format | Rate / Latency | Purpose |
 |---|---|---|---|---|
@@ -64,14 +64,14 @@ if (mzd_state_shm_read(shm, &snap) && (snap.flags & MZD_FLAG_REVERSE_ACTIVE)) { 
 
 ## 3. Hard Timing Ceilings & Safe-by-Default FMVSS 111 Model
 
-All Layer-1 safety timers use **`CLOCK_MONOTONIC`** exclusively — never wall-clock `CLOCK_REALTIME`. Safety defaults are active on every boot (`CmdGuestReady { caps: 0 }`) and overridable only by explicit Guest capability opt-in (never by omission).
+All Layer-1 safety timers use **`CLOCK_MONOTONIC`** exclusively — never wall-clock `CLOCK_REALTIME`. When default optional `mzdd` is enabled, safety defaults are active on every boot (`CmdGuestReady { caps: 0 }`) and overridable on purpose via explicit opt-out (`CAP_REVERSE_RENDER = 1` gives true zero DRM interference even across Guest crashes) or by disabling `mzdd` entirely (see §11).
 
 | Constant | Value | Hardware / Safety Origin |
 |---|---:|---|
 | `mzdd` early socket ready | **`< 20 ms`** | Sync `GPIO43`+`GPIO106` read (`~0.5 ms`) → `state.shm` → bind `input.sock` + `hal.sock` before VIP/LVDS settle (`boot_phase=0→1→2`) |
-| `DO_WDI` hardware watchdog | **`400 ms`** | `mzdd` owns `DO_WDI` + VIP `0x0030` keepalive unconditionally |
+| `DO_WDI` hardware watchdog | **`400 ms`** | `mzdd` owns `DO_WDI` + VIP `0x0030` keepalive when enabled (user OS owns both if `mzdd` is disabled) |
 | Cooperative DRM yield (`CAP_REVERSE_RENDER=0`) | **`<= 150 ms`** | Default safe mode: on Gear-R, `mzdd` sends `EvtYieldDrmMaster(deadline_ms=150)`; Guest drops DRM master & replies `CmdDrmYielded` (`SO_PEERCRED` verified); `mzdd` renders `camera.shm` directly without killing Guest (evicts only if Guest hangs past `150 ms`) |
-| Trusted opt-in Reverse (`CAP_REVERSE_RENDER=1`) | **Trusted / `0 ms` crash failover** | Guest explicitly owns Reverse camera rendering while connected (zero live watchdog/SIGKILL policing); if the Guest crashes or disconnects during Reverse, `mzdd` immediately arms `DRM_FAILOVER=1` as safe baseline |
+| Zero-interference opt-out (`CAP_REVERSE_RENDER=1`) | **True zero interference** | Guest explicitly owns Reverse camera rendering with **zero DRM interference even if the Guest crashes or disconnects** (never emits `EvtYieldDrmMaster`, never evicts Guest, never arms `DRM_FAILOVER=1`); `mzdd` still delivers `REVERSE_ACTIVE`, `EvtReverse`, `0x004b` camera keep-warm, and `camera.sock` DMABUFs. Only explicit `CmdGuestReady { caps: 0 }` re-enables automatic `mzdd` Reverse failover |
 | `Back + Nav` escape hatch | **`5,000 ms`** | Always monitored inside `mzdd` regardless of Guest state → safe reboot to Stock OS |
 | ACC-OFF USB power cut | **`410 ms`** | Switched-ACC power drops `~410 ms` after `ACC_OFF`; Guest MUST flush `$MZD_GUEST_DIR` & send `CmdPowerdownReady` within **`250 ms`** |
 | `power_hold` / VIP ceiling | **`50 s` / `53 s`** | VIP enforces `~53 s` absolute ACC-OFF power-cut ceiling; `mzdd` bounds `CmdPowerHold` to `<= 50 s` |
@@ -86,9 +86,10 @@ All Layer-1 safety timers use **`CLOCK_MONOTONIC`** exclusively — never wall-c
 | **Normal** (`REV=0`, `caps=0` ready Guest) | Gear-R (`REVERSE_ACTIVE=1`) | Emit `EvtReverse(true)` + `EvtYieldDrmMaster(Reverse, 150 ms)`; start `150 ms` monotonic timer | **Yield Pending** (`DRM_FAILOVER=0`) |
 | **Yield Pending** (`caps=0`) | Primary Guest sends `CmdDrmYielded` (`0x0117`, `SO_PEERCRED` verified) | Cancel timer, claim DRM master (`DRM_FAILOVER=1`), render `camera.shm`, emit `EvtDisplay` (Guest stays alive & `GUEST_READY=1`) | **L1 Failover** (`DRM_FAILOVER=1`) |
 | **Yield Pending** (`caps=0`) | `150 ms` deadline expires without `CmdDrmYielded` | Evict wedged primary Guest (`SO_PEERCRED` `SIGKILL`), unlink `/run/mzd/healthy`, clear `GUEST_READY`, claim DRM master (`DRM_FAILOVER=1`) | **L1 Failover** (`DRM_FAILOVER=1`) |
-| **Normal** (`REV=0`, `CAP_REVERSE_RENDER=1`) | Gear-R (`REVERSE_ACTIVE=1`) | Emit `EvtReverse(true)`, drive `camera.shm` `demand=1`, enforce Reverse backlight/power floors; **trust live Guest** (no `EvtYieldDrmMaster`, no SIGKILL watchdog) | **Guest Reverse** (`DRM_FAILOVER=0`) |
-| **Guest Reverse** (`CAP_REVERSE_RENDER=1`) | Primary Guest crashes / closes `hal.sock` | Unlink `/run/mzd/healthy`, clear `GUEST_READY`, immediately claim DRM master (`DRM_FAILOVER=1`), render `camera.shm` | **L1 Failover** (`DRM_FAILOVER=1`) |
-| **L1 Failover** (`REV=1`, `DRM_FAILOVER=1`) | Respawned Guest sends `CmdClaimDrmMaster` (`0x0115`) | Synchronously drop DRM master **strictly BEFORE** clearing `DRM_FAILOVER=0` in `state.shm` and sending `Ack::Ok`; Guest then binds KMS & sends `CmdGuestReady` | **Claimed / Guest Reverse** (`DRM_FAILOVER=0`) |
+| **Normal** (`REV=0`, `CAP_REVERSE_RENDER=1`) | Gear-R (`REVERSE_ACTIVE=1`) | Emit `EvtReverse(true)`, drive `camera.shm` `demand=1`, enforce Reverse backlight/power floors; **zero DRM interference** (no `EvtYieldDrmMaster`, no eviction, `DRM_FAILOVER=0`) | **Opt-Out Reverse** (`DRM_FAILOVER=0`) |
+| **Opt-Out Reverse** (`CAP_REVERSE_RENDER=1`) | Primary Guest crashes / closes `hal.sock` (or Reverse re-engages while disconnected) | Unlink `/run/mzd/healthy`, clear `GUEST_READY`; **preserve opt-out (`DRM_FAILOVER=0`, zero DRM takeover)** — Guest OS owns crash recovery | **Opt-Out Reverse** (`DRM_FAILOVER=0`) |
+| **Opt-Out Reverse** (`CAP_REVERSE_RENDER=1`) | Guest explicitly sends `CmdGuestReady { caps: 0 }` | Clear opt-out and re-enable safe-by-default cooperative `EvtYieldDrmMaster(Reverse, 150 ms)` / `DRM_FAILOVER` policy | **Yield Pending** (`caps=0`) |
+| **L1 Failover** (`REV=1`, `DRM_FAILOVER=1`, `caps=0`) | Respawned Guest sends `CmdClaimDrmMaster` (`0x0115`) | Synchronously drop DRM master **strictly BEFORE** clearing `DRM_FAILOVER=0` in `state.shm` and sending `Ack::Ok`; Guest then binds KMS & sends `CmdGuestReady` | **Claimed** (`DRM_FAILOVER=0`) |
 | **L1 Failover** (`REV=1`, `DRM_FAILOVER=1`) | Gear-R exits (`REVERSE_ACTIVE=0`) | Drop DRM master, clear `DRM_FAILOVER=0`, emit `EvtReverse(false)` + `EvtDisplay`; cooperative `caps=0` Guest re-acquires display | **Normal** (`DRM_FAILOVER=0`) |
 
 ---
@@ -310,13 +311,11 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 - **Trim gating (`EvtHello.verified_bcm_mask`):** Bit `(1u32 << (key_id as u16))` is set **only** when a trim profile registers that setting with `CapabilitySupport::Verified`. `mzdd-core` starts fail-closed (`verified_bcm_mask = 0`, `bcm_live_tx = false`); `CmdSetVehicleSetting` (`0x0140`) rejects with `InhibitedByReverse` in Reverse, `Unsupported` when unregistered, `DisabledByPolicy` when `live_tx == false`, and `InvalidValue` on `Bool`/`Int` kind mismatch. Render only settings present in `EvtHello.verified_bcm_mask` / `EvtHello.vehicle_settings`.
 - **Maintenance Reminders & i-ELOOP:** Mazda's Stock `schedmaint` VBS / BCM maintenance intervals, cluster wrench reset, and i-ELOOP frames are not yet decoded in `PROTOCOL_V1` (tracked in `#25`). Until verified, persist oil, tire-rotation, and service intervals (date or locally tracked mileage) as plain atomic files in `$MZD_GUEST_DIR` (`/var/lib/mzd/guest/<id>/`).
 
-### 6.8 Time Sources & Plain-Linux `CAP_SYS_TIME` Permission
+### 6.8 Time Sources & Plain-Linux System Clock
 
 `mzd-kit` separates **time observations** (car/hardware facts) from **system clock policy** (plain Linux):
 
-- **No custom set-clock HAL opcode:** Guests that want to set `CLOCK_REALTIME` or `/dev/rtc0` declare `[permissions] system_time = true` in `mzd-guest.toml`.
-  - **Default (`system_time = false`):** Layer 1 launches the Guest via `mzdctl exec-guest` (permanently dropping `CAP_SYS_TIME` from `CapBnd`/`CapEff`/`CapPrm`; `mzd-vm --docker` passes `--cap-drop=SYS_TIME`), so `clock_settime(CLOCK_REALTIME, ...)` fails with `EPERM`.
-  - **Opt-in (`system_time = true`):** Layer 1 preserves Linux `CAP_SYS_TIME` (`mzd-vm --docker --allow-sys-time` passes `--cap-add=SYS_TIME`), and the Guest calls standard Linux `clock_settime(CLOCK_REALTIME, ...)` / `settimeofday()` / `/dev/rtc0` ioctls directly (any representable date is allowed — including `1975` — while all Layer-1 safety timers remain strictly on `CLOCK_MONOTONIC`).
+- **No custom set-clock HAL opcode and no `[permissions]` sandbox wall:** Guests run with full Linux root freedom above the unbrickable boot/USB boundary (zero capability stripping) and call standard Linux `clock_settime(CLOCK_REALTIME, ...)` / `settimeofday()` / `/dev/rtc0` ioctls directly whenever they want to update the wall clock (any representable date is allowed — including `1975` — while all Layer-1 safety timers remain strictly on `CLOCK_MONOTONIC`).
 - **Independent observations (`EvtTimeObservation`, `0x0014`, 32 B):** Layer 1 reports each source independently without choosing a winner, replaying the latest observation per active source on `hal.sock` connect:
   - `source` (`TimeSource` / `MZD_TIME_SRC_*`): `0`=`Unknown`, `1`=`Gnss` (NMEA-0183 UTC with 1024-week GPS rollover normalized below the API; live Mazda Gen-1 UART remains unverified until hardware confirmation), `2`=`Rtc` (read-only `/dev/rtc0` i.MX6Q SNVS RTC probe), `3`=`VehicleBus`, `4`=`Sim`. Phone/CarPlay time originates independently from `cprxd` (`/run/cprxd/control.sock` `time_observation` with identical field semantics).
   - `utc_ms: i64`: signed Unix epoch ms (`1970-01-01T00:00:00Z`, negative pre-1970 and 1975 allowed; zero opinionated year bounds).
@@ -346,7 +345,7 @@ Layer 1 (`mzd-cam`, `mzd-vpu`) binds `/run/mzd/camera.sock` and `/run/mzd/video.
 
 ### 7.2 `/run/mzd/camera.shm` (Crash-Failover RGB565 Ring)
 
-Created and owned by `mzd-cam` (`1,388,544 B`: 64-byte `struct mzd_cam_shm_hdr` with magic `0x474C5052` `"GLPR"`, `provider_kind=3`, `pixel_format=1` RGB565 ping-pong, followed by 2 slots at offset `4096`, stride `692,224 B` [`0xA9000`]). Enables `mzdd` to render live rear camera straight to DRM/KMS during `CAP_REVERSE_RENDER=0` cooperative yield or Guest crash failover with zero socket round-trips.
+Created and owned by `mzd-cam` (`1,388,544 B`: 64-byte `struct mzd_cam_shm_hdr` with magic `0x474C5052` `"GLPR"`, `provider_kind=3`, `pixel_format=1` RGB565 ping-pong, followed by 2 slots at offset `4096`, stride `692,224 B` [`0xA9000`]). Enables `mzdd` to render live rear camera straight to DRM/KMS during default (`CAP_REVERSE_RENDER=0`) cooperative yield or crash failover with zero socket round-trips.
 
 ### 7.3 `/run/mzd/vpu-stream.sock` (`mzd-vpu` binds)
 
@@ -377,7 +376,7 @@ Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`)
 
 ### 8.1 Wireless CarPlay Sidecar Wire Recipe
 
-1. **Declare the optional layer in `mzd-guest.toml`** (and set `video_sock = true`, `carplay_sock = true` under `[permissions]`; pin with `mzd-pack lock ... --layer cprxd=<path>`):
+1. **Declare the optional layer in `mzd-guest.toml`** (pin with `mzd-pack lock ... --layer cprxd=<path>`):
    ```toml
    [[layers]]
    id = "cprxd"
@@ -403,7 +402,7 @@ Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`)
 
 ## 9. Guest Storage (`/var/lib/mzd/guest/<id>/`) & Migration Map
 
-- **Isolated Crash-Safe Storage:** Write plain files under `$MZD_GUEST_DIR` (`write .tmp -> fsync -> rename`, within `hello.quota_bytes`, zero symlinks escaping the dir). `mzd-persist` transparently syncs to Live-USB (`<USB>/greenlight-data/`) or double-buffered CRC32 `/dev/mmcblk0boot1` inside Mazda's `410 ms` ACC-OFF window. Layer-1 secrets (`/var/lib/mzd/system/`, `0700`) are never exposed to Guests.
+- **Crash-Safe Storage:** Write plain files under `$MZD_GUEST_DIR` (`write .tmp -> fsync -> rename`, within `hello.quota_bytes`, zero symlinks escaping the dir). `mzd-persist` transparently syncs to Live-USB (`<USB>/greenlight-data/`) or double-buffered CRC32 `/dev/mmcblk0boot1` inside Mazda's `410 ms` ACC-OFF window.
 - **Migration Map (`greenlight` → `mzd-kit` v1):**
   - Embedded HAL + `/run/greenlight/vehicle-hal.sock` → `/run/mzd/state.shm` + `/run/mzd/input.sock` + `/run/mzd/hal.sock` (`mzdd` binds)
   - `/run/greenlight/{camera,video,vpu-stream}.sock` → `/run/mzd/{camera,camera.shm,video,vpu-stream}.sock` (L1 `mzd-cam`/`mzd-vpu` bind all; Guests `connect()`)
@@ -421,3 +420,14 @@ Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`)
 - **Mazda Bose/TAU `0x019b` boot storms & echoes:** Stock Bose amps emit duplicate `0x019b` volume frames during the first `500 ms` after boot and echo frames on stream switches; Layer 1 filters these below the API (`EvtVolumeUi.user_initiated == 0`).
 - **Unverified / trim-dependent signals on Gen-1:** PRNDL `gear`, `parking_brake`, and `EvtDoorUnlockWake` (`0x0007`) are not universally emitted across all Mazda Connect Gen-1 trims; never gate critical drive behavior on unverified signals.
 - **Executable conformance guarantee:** Both real trace-driven `mzdd-core` and `mzd-vm`'s pure API-level mock are continuously verified against the same `/run/mzd/*` scenario suite (`sdk/crates/mzd-conformance`).
+
+---
+
+## 11. Disabling `mzdd` & Direct Hardware via `libmzd`
+
+`mzdd` is the **optional** default system daemon. Power users who want zero daemon hop and direct ownership of Mazda Connect Gen-1 hardware can disable `mzdd` cleanly while keeping the unbrickable boot/USB boundary, UART2 recovery shell, and Stock escape intact:
+
+- **Disable at package time (`mzd-guest.toml`):** Set `mzdd = false` under `[runtime]`. `mzd-pack` stages the protected regular marker `/etc/mzd/mzdd-disabled` in the guest overlay CPIO so `/init` skips `/bin/mzdd` and launches your entrypoint directly.
+- **Override at boot time (kernel command line):** Pass `mzd.mzdd=0` to skip `mzdd` without repacking, or `mzd.mzdd=1` to force `mzdd` back on even if `/etc/mzd/mzdd-disabled` is present.
+- **Direct-hardware ownership contract:** When `mzdd` is disabled, your OS owns `DO_WDI` (`GPIO84`, 400 ms) + VIP `0x0030` keepalive, Reverse camera takeover, LVDS backlight PWM, ACC-OFF clean shutdown, and writing `status=healthy` to `/run/mzd/healthy` (to settle A/B boot and stop the early init kicker). Never run `mzdd` and a direct-hardware `libmzd` process simultaneously on the same CMU.
+- **Clean `libmzd` Rust library boundary:** Link `mzdd/crates/mzd-hal-mazda-gen1` directly — it re-exports `mzd_hal_mazda_gen1::core` (`mzdd-core` board-agnostic deterministic subsystems and `MzdCoreEngine`) and `mzd_hal_mazda_gen1::protocol` (`mzd-protocol` C-ABI types) alongside the zero-allocation Gen-1 silicon codecs and Linux drivers (`vip`, `lvds_uart`, `sdlp`, `linux_hw`), while keeping `mzdd-core`, `mzd-vm`, and `sdk/*` cleanly decoupled from board HAL crates under Safety Gate `[12/20]`.

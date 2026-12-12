@@ -17,6 +17,8 @@ MZD_BENCH_GW=""
 MZD_WIFI_CHANNEL="6"
 MZD_WIFI_AUTO_CHANNEL=0
 MZD_CAM_VDIC=1
+MZD_ENABLE_MZDD=1
+MZD_CMDLINE_MZDD=""
 
 MZD_BOOT_DEV=""
 MZD_BOOT_DISK=""
@@ -123,6 +125,8 @@ parse_cmdline() {
     MZD_WIFI_CHANNEL="6"
     MZD_WIFI_AUTO_CHANNEL=0
     MZD_CAM_VDIC=1
+    MZD_ENABLE_MZDD=1
+    MZD_CMDLINE_MZDD=""
 
     [ -r "$cmdline_file" ] || return 0
     raw_cmd=$(cat "$cmdline_file" 2>/dev/null || true)
@@ -153,6 +157,14 @@ parse_cmdline() {
             mzd.cam_vdic=1|greenlight.cam_vdic=1|MZD_CAM_VDIC=1)
                 MZD_CAM_VDIC=1
                 ;;
+            mzd.mzdd=0|MZD_MZDD=0)
+                MZD_ENABLE_MZDD=0
+                MZD_CMDLINE_MZDD="0"
+                ;;
+            mzd.mzdd=1|MZD_MZDD=1)
+                MZD_ENABLE_MZDD=1
+                MZD_CMDLINE_MZDD="1"
+                ;;
             mzd.tz=*|greenlight.tz=*)
                 val="${tok#*=}"
                 if validate_posix_tz "$val"; then
@@ -173,6 +185,26 @@ parse_cmdline() {
                 ;;
         esac
     done
+}
+
+# Decide whether optional Layer-1 `mzdd` should be launched at boot.
+# Precedence:
+#   1. Explicit kernel cmdline `mzd.mzdd=0` -> disabled (return 1)
+#   2. Explicit kernel cmdline `mzd.mzdd=1` -> enabled  (return 0, overrides marker)
+#   3. Regular non-symlink marker `/etc/mzd/mzdd-disabled` (staged by `[runtime] mzdd = false`) -> disabled (return 1)
+#   4. Default -> enabled (return 0)
+should_launch_mzdd() {
+    mzdd_marker="${1:-/etc/mzd/mzdd-disabled}"
+    if [ "$MZD_CMDLINE_MZDD" = "0" ]; then
+        return 1
+    fi
+    if [ "$MZD_CMDLINE_MZDD" = "1" ]; then
+        return 0
+    fi
+    if [ -f "$mzdd_marker" ] && [ ! -L "$mzdd_marker" ]; then
+        return 1
+    fi
+    return 0
 }
 
 # Resolve POSIX TZ cleanly: cmdline -> persisted data_dir file -> UTC0.

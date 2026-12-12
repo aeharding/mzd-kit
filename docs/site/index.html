@@ -2264,7 +2264,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §3 &amp; §6.2 (0x0012, 0x0115/17) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="car" data-search="screen &amp; camera reverse gear detection verified on car verified on car know the instant the car shifts into reverse, with dual-sensor reliability and automatic camera warm-up. apps that opt out to draw their own reverse screen get full control with zero interference—even if the app crashes. fuses `gpio43` (`0 ms`) + vip reverse (`180 ms` debounce) into `&lt; 50 ns` `state.shm` `reverse_active` and manages `0x004b` camera keep-warm; opting out (`cap_reverse_render=1`) gives full zero-interference control even across crashes (`#29`). car ↔ os">
+            <article class="cap-card" data-status="car" data-search="screen &amp; camera reverse gear detection verified on car verified on car know the instant the car shifts into reverse, with dual-sensor reliability and automatic camera warm-up. apps that opt out to draw their own reverse screen get full control with zero interference—even if the app crashes. fuses `gpio43` (`0 ms`) + vip reverse (`180 ms` debounce) into `&lt; 50 ns` `state.shm` `reverse_active` and manages `0x004b` camera keep-warm; opting out (`cap_reverse_render=1`) gives true zero-interference control even across crashes until explicitly re-enabled (`caps=0`). car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
@@ -2274,7 +2274,7 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Fuses <code>GPIO43</code> (<code>0 ms</code>) + VIP Reverse (<code>180 ms</code> debounce) into <code>&lt; 50 ns</code> <code>state.shm</code> <code>REVERSE_ACTIVE</code> and manages <code>0x004b</code> camera keep-warm; opting out (<code>CAP_REVERSE_RENDER=1</code>) gives full zero-interference control even across crashes (<code>#29</code>).</p>
+                  <p class="cap-tech-body">Fuses <code>GPIO43</code> (<code>0 ms</code>) + VIP Reverse (<code>180 ms</code> debounce) into <code>&lt; 50 ns</code> <code>state.shm</code> <code>REVERSE_ACTIVE</code> and manages <code>0x004b</code> camera keep-warm; opting out (<code>CAP_REVERSE_RENDER=1</code>) gives true zero-interference control even across crashes until explicitly re-enabled (<code>caps=0</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §3 &amp; §4 in API Reference">Wire spec &rarr;</a>
               </div>
@@ -2558,7 +2558,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §4 (35, bit 13) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="sim" data-search="car data &amp; settings clock &amp; gps time simulator only simulator only receive separate, normalized time readings from gps, the hardware clock, and the car—and set the linux system clock directly as root with no extra permission hurdles. works in the simulator while live rtc retention and gps wiring await bench verification. normalized `evttimeobservation` (`0x0014`: `gnss`, `rtc`, `vehiclebus`, `sim`, signed `utc_ms` with zero year bounds, freshness &amp; uncertainty) + `config_rtc_drv_snvs=y`; standard linux `clock_settime()` / `/dev/rtc0` directly as root (no `[permissions]` sandbox wall, `#29`). car → os">
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings clock &amp; gps time simulator only simulator only receive separate, normalized time readings from gps, the hardware clock, and the car—and set the linux system clock directly as root with no extra permission hurdles. works in the simulator while live rtc retention and gps wiring await bench verification. normalized `evttimeobservation` (`0x0014`: `gnss`, `rtc`, `vehiclebus`, `sim`, signed `utc_ms` with zero year bounds, freshness &amp; uncertainty) + `config_rtc_drv_snvs=y`; standard linux `clock_settime()` / `/dev/rtc0` directly as root (no `[permissions]` sandbox wall). car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
                 <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
@@ -2568,7 +2568,7 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Normalized <code>EvtTimeObservation</code> (<code>0x0014</code>: <code>Gnss</code>, <code>Rtc</code>, <code>VehicleBus</code>, <code>Sim</code>, signed <code>utc_ms</code> with zero year bounds, freshness &amp; uncertainty) + <code>CONFIG_RTC_DRV_SNVS=y</code>; standard Linux <code>clock_settime()</code> / <code>/dev/rtc0</code> directly as root (no <code>[permissions]</code> sandbox wall, <code>#29</code>).</p>
+                  <p class="cap-tech-body">Normalized <code>EvtTimeObservation</code> (<code>0x0014</code>: <code>Gnss</code>, <code>Rtc</code>, <code>VehicleBus</code>, <code>Sim</code>, signed <code>utc_ms</code> with zero year bounds, freshness &amp; uncertainty) + <code>CONFIG_RTC_DRV_SNVS=y</code>; standard Linux <code>clock_settime()</code> / <code>/dev/rtc0</code> directly as root (no <code>[permissions]</code> sandbox wall).</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.2 &amp; §6.8 (0x0014) in API Reference">Wire spec &rarr;</a>
               </div>
@@ -2646,7 +2646,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §3 &amp; §6.2 (0x0006, 0x0008) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="car" data-search="power &amp; storage watchdog &amp; boot health verified on car verified on car by default, the system daemon keeps the dashboard's hardware watchdog fed automatically so the car never randomly resets your os, and records when your os finishes booting cleanly. power users who disable the daemon can feed it directly. default optional `mzdd` feeds `400 ms` `do_wdi` + vip `0x0030` heartbeat and writes `/run/mzd/healthy` on `cmdguestready` (`0x0161`); power users disabling `mzdd` can drive hardware directly via `libmzd` (`mzd-hal-mazda-gen1` / `mzdd-core`, `#29`). car ↔ os">
+            <article class="cap-card" data-status="car" data-search="power &amp; storage watchdog &amp; boot health verified on car verified on car by default, the system daemon keeps the dashboard's hardware watchdog fed automatically so the car never randomly resets your os, and records when your os finishes booting cleanly. power users who disable the daemon can feed it directly. default optional `mzdd` feeds `400 ms` `do_wdi` + vip `0x0030` heartbeat and writes `/run/mzd/healthy` on `cmdguestready` (`0x0161`); power users disabling `mzdd` (`[runtime] mzdd = false` or `mzd.mzdd=0`) can drive hardware directly via `libmzd` (`mzd-hal-mazda-gen1` / `mzdd-core`). car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
@@ -2656,7 +2656,7 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Default optional <code>mzdd</code> feeds <code>400 ms</code> <code>DO_WDI</code> + VIP <code>0x0030</code> heartbeat and writes <code>/run/mzd/healthy</code> on <code>CmdGuestReady</code> (<code>0x0161</code>); power users disabling <code>mzdd</code> can drive hardware directly via <code>libmzd</code> (<code>mzd-hal-mazda-gen1</code> / <code>mzdd-core</code>, <code>#29</code>).</p>
+                  <p class="cap-tech-body">Default optional <code>mzdd</code> feeds <code>400 ms</code> <code>DO_WDI</code> + VIP <code>0x0030</code> heartbeat and writes <code>/run/mzd/healthy</code> on <code>CmdGuestReady</code> (<code>0x0161</code>); power users disabling <code>mzdd</code> (<code>[runtime] mzdd = false</code> or <code>mzd.mzdd=0</code>) can drive hardware directly via <code>libmzd</code> (<code>mzd-hal-mazda-gen1</code> / <code>mzdd-core</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §3 &amp; §6.3 (0x0161, 0x0163) in API Reference">Wire spec &rarr;</a>
               </div>

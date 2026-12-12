@@ -204,9 +204,7 @@ fn manifest_and_lock_validation_rejects_unsafe_inputs() {
         PathBuf::from("/work/guest/hello-cmu")
     );
     assert_eq!(hello.storage_quota_mib, Some(4));
-    assert!(
-        hello.permissions.state_shm && hello.permissions.input_sock && hello.permissions.hal_sock
-    );
+    assert!(hello.mzdd_enabled);
 
     assert!(parse_kit_lock("schema = 1\nkit_version = \"0.2.0\"\nbase_bundle = \"x.tar\"\nbase_sha256 = \"short\"\n").is_err());
 }
@@ -1152,16 +1150,24 @@ fn version_compatibility_matrix_and_mismatch_warnings() {
 }
 
 #[test]
-fn system_time_permission_controls_cap_sys_time_enforcement_in_guest_launcher() {
-    let tmp = TempDir::new("sys-time-perm");
+fn guest_launcher_execs_directly_without_sandbox_and_runtime_mzdd_controls_disable_marker() {
+    let tmp = TempDir::new("mzdd-opt-out");
     let guest_dir = tmp.path().join("guest");
     fs::create_dir_all(&guest_dir).unwrap();
     fs::write(guest_dir.join("app"), make_arm32_elf(256)).unwrap();
 
-    // 1. Default (`system_time` omitted or false): launcher drops CAP_SYS_TIME via `mzdctl exec-guest`.
+    // 1. Legacy `[permissions]` sandbox section is rejected fail-closed (full Linux root freedom).
+    let raw_legacy_perms = "[guest]\nid = \"app\"\nname = \"App\"\nentrypoint = \"app\"\n\n[runtime]\nprotocol_version = 1\n\n[permissions]\nsystem_time = true\n";
+    assert!(
+        parse_guest_manifest(raw_legacy_perms).is_err(),
+        "removed [permissions] sandbox section must be rejected"
+    );
+
+    // 2. Default (`[runtime] mzdd` omitted -> true): direct `exec`, zero `mzdctl exec-guest`,
+    //    and NO `etc/mzd/mzdd-disabled` marker staged.
     let raw_default = "[guest]\nid = \"app\"\nname = \"App\"\nentrypoint = \"app\"\n\n[runtime]\nprotocol_version = 1\n";
     let parsed_default = parse_guest_manifest(raw_default).unwrap();
-    assert!(!parsed_default.permissions.system_time);
+    assert!(parsed_default.mzdd_enabled);
     let cpio_default = mzd_pack::build_guest_overlay_cpio(
         &guest_dir,
         &parsed_default,
@@ -1179,29 +1185,34 @@ fn system_time_permission_controls_cap_sys_time_enforcement_in_guest_launcher() 
     )
     .unwrap();
     assert!(
-        sh_default.contains("exec /usr/bin/mzdctl exec-guest -- '/bin/mzd-guest'"),
-        "default guest-start.sh must strip CAP_SYS_TIME via mzdctl exec-guest: {sh_default}"
+        sh_default.contains("exec '/bin/mzd-guest'") && !sh_default.contains("mzdctl exec-guest"),
+        "guest-start.sh must exec Guest directly without capability stripping: {sh_default}"
+    );
+    assert!(
+        !entries_default
+            .iter()
+            .any(|e| e.name == "etc/mzd/mzdd-disabled"),
+        "default overlay must not stage etc/mzd/mzdd-disabled"
     );
 
-    // 2. Explicit opt-in (`[permissions] system_time = true`): launcher preserves CAP_SYS_TIME.
-    let raw_optin = "[guest]\nid = \"app\"\nname = \"App\"\nentrypoint = \"app\"\n\n[runtime]\nprotocol_version = 1\n\n[permissions]\nsystem_time = true\n";
-    let parsed_optin = parse_guest_manifest(raw_optin).unwrap();
-    assert!(parsed_optin.permissions.system_time);
-    let cpio_optin =
-        mzd_pack::build_guest_overlay_cpio(&guest_dir, &parsed_optin, raw_optin.as_bytes(), false)
-            .unwrap();
-    let entries_optin = parse_newc_entries(&cpio_optin).unwrap();
-    let sh_optin = std::str::from_utf8(
-        entries_optin
-            .iter()
-            .find(|e| e.name == "etc/mzd/guest-start.sh")
-            .unwrap()
-            .data,
+    // 3. Explicit `[runtime] mzdd = false`: stages `etc/mzd/mzdd-disabled` regular marker file.
+    let raw_disabled = "[guest]\nid = \"app\"\nname = \"App\"\nentrypoint = \"app\"\n\n[runtime]\nprotocol_version = 1\nmzdd = false\n";
+    let parsed_disabled = parse_guest_manifest(raw_disabled).unwrap();
+    assert!(!parsed_disabled.mzdd_enabled);
+    let cpio_disabled = mzd_pack::build_guest_overlay_cpio(
+        &guest_dir,
+        &parsed_disabled,
+        raw_disabled.as_bytes(),
+        false,
     )
     .unwrap();
-    assert!(
-        sh_optin.contains("system_time = true -> CAP_SYS_TIME granted")
-            && !sh_optin.contains("mzdctl exec-guest"),
-        "system_time=true guest-start.sh must preserve CAP_SYS_TIME: {sh_optin}"
-    );
+    let entries_disabled = parse_newc_entries(&cpio_disabled).unwrap();
+    let marker = entries_disabled
+        .iter()
+        .find(|e| e.name == "etc/mzd/mzdd-disabled")
+        .expect("mzdd = false must stage etc/mzd/mzdd-disabled");
+    assert!(!marker.data.is_empty());
+
+    // 4. Protected path guard prevents rootfs/layer spoofing of `etc/mzd/mzdd-disabled`.
+    assert!(mzd_pack::validate_overlay_target_path("etc/mzd/mzdd-disabled").is_err());
 }

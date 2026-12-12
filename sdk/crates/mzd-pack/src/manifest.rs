@@ -29,20 +29,6 @@ impl fmt::Display for PackManifestError {
 
 impl std::error::Error for PackManifestError {}
 
-/// Optional `[permissions]` flags from `mzd-guest.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GuestPermissions {
-    pub state_shm: bool,
-    pub input_sock: bool,
-    pub hal_sock: bool,
-    pub camera_sock: bool,
-    pub video_sock: bool,
-    pub carplay_sock: bool,
-    /// Opt-in Linux `CAP_SYS_TIME` grant so the Guest may set `CLOCK_REALTIME` via standard
-    /// `clock_settime(2)` / `/dev/rtc0` (default `false`: Layer 1 strips `CAP_SYS_TIME`).
-    pub system_time: bool,
-}
-
 /// Declarative sidecar layer requested in `mzd-guest.toml` (`[[layers]]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestLayerSpec {
@@ -52,7 +38,7 @@ pub struct GuestLayerSpec {
 }
 
 /// Declarative `mzd-guest.toml` guest application manifest (supports both canonical sectioned
-/// `[guest]`/`[runtime]`/`[display]`/`[storage]`/`[permissions]`/`[[layers]]` v1 manifests and flat v1 manifests).
+/// `[guest]`/`[runtime]`/`[display]`/`[storage]`/`[[layers]]` v1 manifests and flat v1 manifests).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestManifest {
     pub schema: u32,
@@ -70,12 +56,15 @@ pub struct GuestManifest {
     pub cmdline_extra: Option<String>,
     pub healthy_timeout_ms: Option<u32>,
     pub quiesce_budget_ms: Option<u32>,
+    /// Whether optional Layer-1 `mzdd` is launched at boot (`[runtime] mzdd = true|false`, default `true`).
+    /// Setting `false` stages `/etc/mzd/mzdd-disabled` so `/init` skips `/bin/mzdd` and the Guest OS
+    /// drives Mazda hardware directly (e.g. via the `libmzd` boundary over `mzd-hal-mazda-gen1` / `mzdd-core`).
+    pub mzdd_enabled: bool,
     pub display_width: Option<u16>,
     pub display_height: Option<u16>,
     pub display_refresh_hz: Option<u16>,
     pub drm_required: Option<bool>,
     pub storage_quota_mib: Option<u32>,
-    pub permissions: GuestPermissions,
 }
 
 /// Which configuration source selected the resolved Guest host binary.
@@ -688,12 +677,12 @@ pub fn parse_guest_manifest_with_options(
     let mut cmdline_extra: Option<String> = None;
     let mut healthy_timeout_ms: Option<u32> = None;
     let mut quiesce_budget_ms: Option<u32> = None;
+    let mut mzdd_enabled: bool = true;
     let mut display_width: Option<u16> = None;
     let mut display_height: Option<u16> = None;
     let mut display_refresh_hz: Option<u16> = None;
     let mut drm_required: Option<bool> = None;
     let mut storage_quota_mib: Option<u32> = None;
-    let mut permissions = GuestPermissions::default();
 
     let flush_layer = |cur: &mut Option<PendingGuestLayer>,
                        out: &mut Vec<GuestLayerSpec>,
@@ -738,10 +727,7 @@ pub fn parse_guest_manifest_with_options(
         if line.starts_with('[') && line.ends_with(']') {
             flush_layer(&mut cur_layer, &mut layers, &mut seen_layer_ids)?;
             let sec = line[1..line.len() - 1].trim();
-            if !matches!(
-                sec,
-                "guest" | "runtime" | "display" | "storage" | "permissions"
-            ) {
+            if !matches!(sec, "guest" | "runtime" | "display" | "storage") {
                 return Err(PackManifestError(format!(
                     "line {line_no}: unknown section [{sec}] in mzd-guest.toml"
                 )));
@@ -920,6 +906,9 @@ pub fn parse_guest_manifest_with_options(
                 }
                 quiesce_budget_ms = Some(n);
             }
+            ("runtime", "mzdd") => {
+                mzdd_enabled = parse_bool(v, line_no, key)?;
+            }
             ("display", "width") => {
                 let n = v.trim().parse::<u16>().map_err(|_| {
                     PackManifestError(format!("line {line_no}: invalid integer for `width`"))
@@ -967,19 +956,6 @@ pub fn parse_guest_manifest_with_options(
                 }
                 storage_quota_mib = Some(n);
             }
-            ("permissions", "state_shm") => permissions.state_shm = parse_bool(v, line_no, key)?,
-            ("permissions", "input_sock") => permissions.input_sock = parse_bool(v, line_no, key)?,
-            ("permissions", "hal_sock") => permissions.hal_sock = parse_bool(v, line_no, key)?,
-            ("permissions", "camera_sock") => {
-                permissions.camera_sock = parse_bool(v, line_no, key)?
-            }
-            ("permissions", "video_sock") => permissions.video_sock = parse_bool(v, line_no, key)?,
-            ("permissions", "carplay_sock") => {
-                permissions.carplay_sock = parse_bool(v, line_no, key)?
-            }
-            ("permissions", "system_time") => {
-                permissions.system_time = parse_bool(v, line_no, key)?
-            }
             (sec, other) => {
                 return Err(PackManifestError(format!(
                     "line {line_no}: unknown key `[{sec}].{other}` in mzd-guest.toml"
@@ -1014,12 +990,12 @@ pub fn parse_guest_manifest_with_options(
         cmdline_extra,
         healthy_timeout_ms,
         quiesce_budget_ms,
+        mzdd_enabled,
         display_width,
         display_height,
         display_refresh_hz,
         drm_required,
         storage_quota_mib,
-        permissions,
     })
 }
 

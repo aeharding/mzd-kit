@@ -13,6 +13,7 @@ binary = "target/armv7-unknown-linux-gnueabihf/release/hello-cmu"
 protocol_version = 1
 healthy_timeout_ms = 5000
 quiesce_budget_ms = 250
+# mzdd = true  # default; set false to disable mzdd and drive hardware directly via libmzd
 
 [display]
 width = 800
@@ -22,12 +23,3 @@ drm_required = false
 
 [storage]
 quota_mib = 4
-
-[permissions]
-state_shm = true
-input_sock = true
-hal_sock = true
-camera_sock = false
-video_sock = false
-carplay_sock = false
-system_time = false

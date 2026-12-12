@@ -1165,17 +1165,34 @@ fn scenario_reverse_drm_handover_default_guest_cooperative_yield_and_150ms_timeo
     assert!(evicted.is_drm_failover(), "[{ctx}]");
     assert!(!is_healthy_present(b.run_dir()), "[{ctx}]");
 
+    // Part C: Respawned Guest connects during Reverse -> CmdClaimDrmMaster clears DRM_FAILOVER
+    //         synchronously BEFORE Ack::Ok!
+    drop(guest);
+    let (mut respawned, _, _) = connect_hal(b.run_dir());
+    send_cmd_expect(
+        &mut respawned,
+        10,
+        HalCommand::ClaimDrmMaster,
+        AckStatus::Ok,
+        ctx,
+    );
+    assert!(
+        !shm.read().is_drm_failover(),
+        "[{ctx}] DRM_FAILOVER must be cleared before ClaimDrmMaster Ack::Ok"
+    );
+
     b.stimulate(CarStimulus::Reverse(false));
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| !s.is_reverse());
 }
 
-fn scenario_reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_claim(
+fn scenario_reverse_drm_opt_out_zero_interference_across_crash_and_re_enable(
     b: &mut dyn ConformanceBackend,
 ) {
     let ctx = b.name();
     let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
 
-    // 1. Opt-in Guest (`GUEST_CAP_REVERSE_RENDER`) is trusted while live (no EvtYieldDrmMaster,
-    //    no watchdog eviction even after seconds in Reverse).
+    // 1. Opt-out Guest (`GUEST_CAP_REVERSE_RENDER`) gets full zero-interference control while live
+    //    (no EvtYieldDrmMaster, no eviction, no DRM_FAILOVER even after seconds in Reverse).
     let (mut guest, _, _) = connect_hal(b.run_dir());
     send_cmd_expect(
         &mut guest,
@@ -1192,13 +1209,13 @@ fn scenario_reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_cl
     b.advance_ms(5_000);
     let live = shm.read();
     assert!(live.is_reverse(), "[{ctx}]");
-    assert!(live.is_guest_ready(), "[{ctx}] opt-in Guest stays trusted");
+    assert!(live.is_guest_ready(), "[{ctx}] opt-out Guest stays ready");
     assert!(
         !live.is_drm_failover(),
-        "[{ctx}] no DRM failover while opt-in Guest is alive"
+        "[{ctx}] no DRM failover while opt-out Guest is alive"
     );
 
-    // Ensure no EvtYieldDrmMaster was emitted to the opt-in Guest.
+    // Ensure no EvtYieldDrmMaster was emitted to the opt-out Guest.
     while let Ok(Some(frame)) = guest.try_recv() {
         assert!(
             !matches!(frame, HalFrame::Event(HalEvent::YieldDrmMaster { .. })),
@@ -1206,31 +1223,37 @@ fn scenario_reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_cl
         );
     }
 
-    // 2. Guest crashes (closes socket) during Reverse -> immediate L1 DRM failover + healthy removed.
+    // 2. Guest crashes (closes socket) during Reverse -> healthy & GUEST_READY clear,
+    //    but DRM_FAILOVER MUST STAY 0 (true zero interference even across crashes!).
     drop(guest);
-    let after_crash = wait_shm_predicate(&shm, Duration::from_secs(1), |s| {
-        s.is_drm_failover() && !s.is_guest_ready()
-    });
-    assert!(after_crash.is_drm_failover(), "[{ctx}]");
+    let after_crash = wait_shm_predicate(&shm, Duration::from_secs(1), |s| !s.is_guest_ready());
+    assert!(
+        !after_crash.is_drm_failover(),
+        "[{ctx}] CAP_REVERSE_RENDER=1 must NOT arm DRM_FAILOVER on Guest crash"
+    );
     assert!(!is_healthy_present(b.run_dir()), "[{ctx}]");
+    b.advance_ms(5_000);
+    assert!(
+        !shm.read().is_drm_failover(),
+        "[{ctx}] CAP_REVERSE_RENDER=1 must stay DRM_FAILOVER=0 after crash timeout"
+    );
 
-    // 3. Respawned Guest connects during Reverse -> CmdClaimDrmMaster clears DRM_FAILOVER
-    //    synchronously BEFORE Ack::Ok, then CmdGuestReady restores trusted ownership.
+    // Toggling Reverse off and back on with 0 Guests connected still preserves opt-out!
+    b.stimulate(CarStimulus::Reverse(false));
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| !s.is_reverse());
+    b.stimulate(CarStimulus::Reverse(true));
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| s.is_reverse());
+    assert!(
+        !shm.read().is_drm_failover(),
+        "[{ctx}] CAP_REVERSE_RENDER=1 must stay DRM_FAILOVER=0 across Reverse re-entry"
+    );
+
+    // 3. Respawned Guest connects during Reverse -> CmdGuestReady(GUEST_CAP_REVERSE_RENDER)
+    //    restores GUEST_READY & healthy with zero DRM interference.
     let (mut respawned, _, _) = connect_hal(b.run_dir());
     send_cmd_expect(
         &mut respawned,
         10,
-        HalCommand::ClaimDrmMaster,
-        AckStatus::Ok,
-        ctx,
-    );
-    assert!(
-        !shm.read().is_drm_failover(),
-        "[{ctx}] DRM_FAILOVER must be cleared before ClaimDrmMaster Ack::Ok"
-    );
-    send_cmd_expect(
-        &mut respawned,
-        11,
         HalCommand::GuestReady {
             caps: GUEST_CAP_REVERSE_RENDER,
         },
@@ -1238,10 +1261,38 @@ fn scenario_reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_cl
         ctx,
     );
     assert!(shm.read().is_guest_ready(), "[{ctx}]");
+    assert!(is_healthy_present(b.run_dir()), "[{ctx}]");
     assert!(!shm.read().is_drm_failover(), "[{ctx}]");
 
+    // 4. Only explicit CmdGuestReady(caps = 0) re-enables safe-by-default automatic Reverse takeover!
+    send_cmd_expect(
+        &mut respawned,
+        11,
+        HalCommand::GuestReady { caps: 0 },
+        AckStatus::Ok,
+        ctx,
+    );
+    let dl = recv_event_matching(&mut respawned, Duration::from_secs(1), |ev| match ev {
+        HalEvent::YieldDrmMaster {
+            reason: DrmYieldReason::Reverse,
+            deadline_ms,
+        } => Some(*deadline_ms),
+        _ => None,
+    });
+    assert_eq!(dl, DRM_YIELD_TIMEOUT_MS as u16, "[{ctx}]");
+    send_cmd_expect(
+        &mut respawned,
+        12,
+        HalCommand::DrmYielded,
+        AckStatus::Ok,
+        ctx,
+    );
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| s.is_drm_failover());
+
     b.stimulate(CarStimulus::Reverse(false));
-    wait_shm_predicate(&shm, Duration::from_secs(1), |s| !s.is_reverse());
+    wait_shm_predicate(&shm, Duration::from_secs(1), |s| {
+        !s.is_reverse() && !s.is_drm_failover()
+    });
 }
 
 fn scenario_acc_off_shutdown_request_powerdown_ready_and_reverse_power_inhibit(
@@ -1604,8 +1655,8 @@ conformance_test!(
     scenario_reverse_drm_handover_default_guest_cooperative_yield_and_150ms_timeout
 );
 conformance_test!(
-    reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_claim,
-    scenario_reverse_drm_handover_opt_in_guest_trusted_and_crash_failover_with_claim
+    reverse_drm_opt_out_zero_interference_across_crash_and_re_enable,
+    scenario_reverse_drm_opt_out_zero_interference_across_crash_and_re_enable
 );
 conformance_test!(
     acc_off_shutdown_request_powerdown_ready_and_reverse_power_inhibit,
