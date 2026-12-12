@@ -82,6 +82,9 @@ jobs:
       - name: Run Offline Automated HIL Bench Suite Tests & POSIX Lint
         run: ./scripts/test-hil-suite.sh
 
+      - name: Run Offline OS-Independent 0-Byte-Diff Stock Revert Proof
+        run: ./scripts/test-stock-revert-0byte.sh
+
       - name: Run Host C/C++ Daemon Unit Tests (mzd-cam & mzd-vpu)
         run: |
           TMP_BIN="$(mktemp -d /tmp/mzd-daemon-tests.XXXXXX)"

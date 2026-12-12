@@ -8,7 +8,7 @@ Your Mazda Connect Gen-1 car (2014–2018 Mazda3, 2016–2021 Mazda6/CX-3, 2016�
 
 | Persona | What They Want | How `mzd-kit` Delivers |
 | --- | --- | --- |
-| **Everyday Mazda Owner** | Instant daily-driver OS (`~1.7 s` kernel / `~3.3 s` cold boot), `0 ms` backup camera, zero-tap CarPlay | Zero-serial FAT32 USB install, zero SPI-NOR risk, instant Stock escape, 1-tap bit-exact uninstall |
+| **Everyday Mazda Owner** | Instant daily-driver OS (`~1.7 s` kernel / `~3.3 s` cold boot), `0 ms` backup camera, zero-tap CarPlay | Zero-serial FAT32 USB install, zero SPI-NOR risk, OS-independent `boot-stock` escape & 0-byte-diff uninstall ([`docs/ONBOARDING.md`](ONBOARDING.md)) |
 | **Custom OS / App Hacker & AI Agent** | Build a gauge cluster, media player, or full OS **without spare dashboard hardware** or kernel builds | Local `mzd-vm` virtual CMU -> `mzd-check` -> ~239 ms `mzd-pack` Live-USB -> `12.45 s` cold test boot |
 | **Greenlight UI Contributor** | Focus purely on Rust/GLES2 UI, audio HUDs, and CarPlay UX in `aeharding/greenlight` | Pins a prebuilt `mzd-kit-base` release and talks only to `/run/mzd/*` |
 | **Non-Mazda Linux CarPlay Hacker** | Clean GPL-3.0 wireless CarPlay receiver for Raspberry Pi or any Linux head unit | Uses standalone `aeharding/cprxd` (`/run/cprxd/*`) with zero Mazda dependencies |

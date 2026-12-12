@@ -592,6 +592,62 @@
       justify-content: space-between;
       margin-bottom: 14px;
     }
+    /* Visual 3b: 0 -> 100% Onboarding Journey Strip */
+    .journey-strip {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+      margin: 22px 0 26px;
+    }
+    .journey-step {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 14px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .journey-step.finish {
+      border-color: rgba(34, 197, 94, 0.34);
+      background: rgba(34, 197, 94, 0.05);
+    }
+    .journey-pct {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      color: #7dd3fc;
+    }
+    .journey-step.finish .journey-pct { color: #6ee7b7; }
+    .journey-step h4 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 650;
+      color: #f8fafc;
+      line-height: 1.3;
+    }
+    .journey-step p {
+      margin: 0;
+      font-size: 12.5px;
+      color: #93a3b8;
+      line-height: 1.48;
+    }
+    .fp-zero {
+      color: #6ee7b7;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .fp-rev {
+      color: #fde68a;
+      font-weight: 600;
+    }
+    @media (max-width: 960px) {
+      .journey-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 600px) {
+      .journey-strip { grid-template-columns: 1fr; }
+    }
     .step-icon {
       width: 38px;
       height: 38px;
@@ -1724,7 +1780,7 @@
         <button class="btn btn-secondary" type="button" data-goto-view="api">API Reference &rarr;</button>
         <a class="cta-link" href="https://github.com/aeharding/greenlight" target="_blank" rel="noopener">See Greenlight OS &rarr;</a>
       </div>
-      <p class="hero-reassure">Dual-boots alongside Stock &middot; Unplug USB to go back &middot; Backup camera always works</p>
+      <p class="hero-reassure">Unbrickable boot/USB boundary &middot; Exact 0-byte-diff revert to Stock &middot; Full Linux root above it</p>
     </section>
 
     <!-- Visual 1: 2x2 Diverse Ground-Up Car OS Showcase Grid -->
@@ -1978,8 +2034,8 @@ cargo run --release --bin mzd-pack -- pack \
               <line x1="9.5" y1="15.5" x2="14.5" y2="15.5" stroke-opacity="0.75"/>
             </svg>
           </div>
-          <h3>Live-USB (&ldquo;Live CD&rdquo;) &mdash; zero install</h3>
-          <p>Boot your OS straight from a regular FAT32 USB stick without modifying anything inside the head unit. Unplug the USB stick anytime to go right back to Stock &mdash; ideal for trying things out or rapid iteration.</p>
+          <h3>Live-USB (&ldquo;Live CD&rdquo;) &mdash; zero kernel/eMMC writes</h3>
+          <p>Installs only a tiny reversible hook in Stock <code>stage_1.sh</code> and boots your OS straight from a regular FAT32 USB stick (<strong>0 bytes changed</strong> on SPI-NOR, NAND kernel, or eMMC). Unplug the USB stick anytime for Stock, or insert the uninstall USB for a 0-byte-diff removal.</p>
         </div>
         <div class="benefit-card">
           <div class="run-icon dual" aria-hidden="true">
@@ -1992,9 +2048,114 @@ cargo run --release --bin mzd-pack -- pack \
               <circle cx="18.2" cy="16" r="1.05" fill="currentColor" stroke="none"/>
             </svg>
           </div>
-          <h3>Dual-Boot with <code>mzd-boot</code> &mdash; instant daily driver</h3>
-          <p>One-time zero-brick install alongside Stock (zero SPI-NOR writes, factory Stock OS untouched) for an instant ~3&nbsp;s cold boot with no USB stick required. Still supports ~12&nbsp;s Live-USB overrides for testing new builds, <code>Back + Nav</code> Stock escape, and 1-tap bit-exact uninstall anytime.</p>
+          <h3>Fast-Boot with <code>mzd-boot</code> &mdash; instant ~3.3&nbsp;s daily driver</h3>
+          <p>Writes Linux 7 strictly into unused NAND tail space (keeping SPI-NOR, Stock <code>3.0.35</code> sectors, and eMMC <code>p1</code>/<code>p2</code> <strong>0 bytes changed</strong>) for instant cold boots with no USB required. Still supports Live-USB overrides, OS-independent <code>boot-stock</code> escape, and 0-byte-diff uninstall anytime.</p>
         </div>
+      </div>
+    </section>
+
+    <section class="ov-section" id="reversibility">
+      <h2>0 &rarr; 100% Onboarding &amp; 0-Byte-Diff Reversibility</h2>
+      <p class="ov-lead">How &ldquo;zero-brick&rdquo; actually works in plain English, the exact bytes touched in each mode, and how you return to 100% factory Stock &mdash; even if your custom OS won&rsquo;t boot.</p>
+
+      <div class="journey-strip" aria-label="0 to 100 percent onboarding journey">
+        <div class="journey-step">
+          <span class="journey-pct">0% &middot; CHECK</span>
+          <h4>Confirm Gen-1 car</h4>
+          <p>7&Prime; freestanding dash screen (2014&ndash;2023) + Commander knob.</p>
+        </div>
+        <div class="journey-step">
+          <span class="journey-pct">25% &middot; SIMULATE</span>
+          <h4>Build in <code>mzd-vm</code></h4>
+          <p>Test UI, knobs, Reverse, and screenshots on your laptop first.</p>
+        </div>
+        <div class="journey-step">
+          <span class="journey-pct">50% &middot; LIVE-USB</span>
+          <h4>Try via FAT32 USB</h4>
+          <p>0 bytes touched on kernel or eMMC; unplug USB to boot Stock.</p>
+        </div>
+        <div class="journey-step">
+          <span class="journey-pct">75% &middot; FAST-BOOT</span>
+          <h4>Optional <code>mzd-boot</code></h4>
+          <p>~3.3&nbsp;s cold boot using unused NAND tail; Stock untouched.</p>
+        </div>
+        <div class="journey-step finish">
+          <span class="journey-pct">100% &middot; REVERT</span>
+          <h4>0-byte-diff Stock</h4>
+          <p>OS-independent restore to exact factory bytes anytime.</p>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Car Storage Chip / Partition</th>
+              <th>Mode A: Live-USB (&ldquo;Live CD&rdquo;)</th>
+              <th>Mode B: Fast-Boot (<code>mzd-boot</code>)</th>
+              <th>After Revert</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>SPI-NOR (<code>mtd0..8</code>, 8 MiB)</strong><br><span style="color:#93a3b8;font-size:12px;">Factory BIOS / IBS &amp; IBC bootloaders</span></td>
+              <td><span class="fp-zero">0 bytes changed</span></td>
+              <td><span class="fp-zero">0 bytes changed</span></td>
+              <td>Never touched</td>
+            </tr>
+            <tr>
+              <td><strong>OCOTP eFuses</strong><br><span style="color:#93a3b8;font-size:12px;">One-time processor hardware fuses</span></td>
+              <td><span class="fp-zero">0 bytes changed</span></td>
+              <td><span class="fp-zero">0 bytes changed</span></td>
+              <td>Never touched</td>
+            </tr>
+            <tr>
+              <td><strong>eMMC <code>mmcblk0</code> (<code>p1</code>, <code>p2</code>, <code>boot0</code>, <code>rpmb</code>)</strong><br><span style="color:#93a3b8;font-size:12px;">Stock apps, Gracenote, settings &amp; pairings</span></td>
+              <td><span class="fp-zero">0 bytes changed</span></td>
+              <td><span class="fp-zero">0 bytes changed</span> <span style="color:#93a3b8;font-size:12px;">(kernel hard-RO)</span></td>
+              <td>Never touched</td>
+            </tr>
+            <tr>
+              <td><strong>eMMC <code>mmcblk0boot1</code> (1&ndash;4 MiB)</strong><br><span style="color:#93a3b8;font-size:12px;">Hardware boot slot unused by Stock</span></td>
+              <td><span class="fp-zero">0 bytes changed</span></td>
+              <td><span class="fp-rev">Optional vault + shader cache</span></td>
+              <td>Zeroed &amp; <code>PART=0</code></td>
+            </tr>
+            <tr>
+              <td><strong>NAND <code>/dev/ffx00</code> Stock (sectors <code>1..=7788</code>)</strong><br><span style="color:#93a3b8;font-size:12px;">Factory Stock 3.0.35 kernel &amp; initrd</span></td>
+              <td><span class="fp-zero">0 bytes changed</span></td>
+              <td><span class="fp-zero">0 bytes changed</span> <span style="color:#93a3b8;font-size:12px;">(SHA-256 verified)</span></td>
+              <td>Never touched</td>
+            </tr>
+            <tr>
+              <td><strong>NAND <code>/dev/ffx00</code> Sector 0 + unused tail</strong><br><span style="color:#93a3b8;font-size:12px;">512 B boot pointer + 17.8 MiB empty <code>0xFE</code> space</span></td>
+              <td><span class="fp-zero">0 bytes changed</span></td>
+              <td><span class="fp-rev">Split-TOOB Linux 7 in tail; Sector 0 flipped last</span></td>
+              <td>Sector 0 restored <strong>first</strong>; tail back to <code>0xFE</code></td>
+            </tr>
+            <tr>
+              <td><strong>Stock rootfs <code>/jci/scripts/</code></strong><br><span style="color:#93a3b8;font-size:12px;">Live-USB hook entry point</span></td>
+              <td><span class="fp-rev">1 isolated block in <code>stage_1.sh</code> + hook + <code>.orig</code></span></td>
+              <td><span class="fp-zero">0 bytes changed</span></td>
+              <td>Byte-exact <code>.orig</code> restored; hook deleted</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="benefit-grid" style="margin-top:20px;">
+        <div class="benefit-card">
+          <h3>Zero reliance on the loaded OS</h3>
+          <p>Even if your third-party OS crashes at PID&nbsp;1, disables <code>mzdd</code>, or runs <code>rm -rf /</code>, unplugging USB (Mode&nbsp;A) or dropping a 0-byte <code>boot-stock</code> file on any FAT32 thumb drive (Mode&nbsp;B) boots unmodified Stock Mazda Connect directly.</p>
+        </div>
+        <div class="benefit-card">
+          <h3>Zero bloat inside <code>mzd-boot</code></h3>
+          <p><code>mzd-boot</code> stays tiny and OS-agnostic (zero uninstall UI or HAL deps). Permanent 0-byte-diff revert runs externally from Stock (Mode&nbsp;A <code>--uninstall-mode</code> USB; Mode&nbsp;B <code>option-a2-ffx00 revert --restore-erased-fill</code> + <code>boot1</code> scrub), verified offline by <code>test-stock-revert-0byte.sh</code>.</p>
+        </div>
+      </div>
+
+      <div class="callout green" style="margin-top:18px;">
+        <strong>Read the complete step-by-step guide:</strong> <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/ONBOARDING.md" target="_blank" rel="noopener"><strong><code>docs/ONBOARDING.md</code></strong></a> walks through every stage from checking your car and running <code>mzd-vm</code> to Live-USB, optional Fast-Boot, and 0-byte-diff factory uninstall.
       </div>
     </section>
 
@@ -3009,9 +3170,9 @@ cargo run --release --bin mzd-pack -- pack \
           <a class="mental-card" href="#dmabuf">
             <div class="mental-head">
               <span class="mental-title">4. Draw to screen &amp; live video</span>
-              <span class="mental-tag">mzd-display</span>
+              <span class="mental-tag">DRM/KMS &middot; mzd-display</span>
             </div>
-            <p class="mental-desc">Draw directly at 60 fps in any language, and optionally import zero-copy backup camera or CarPlay video as GPU textures.</p>
+            <p class="mental-desc">Plain Linux DRM/KMS + GBM/EGL/GLES2 (SDL2, Slint, raw <code>libdrm</code> work directly), or use optional <code>mzd-display</code> to save ~400 lines of car/simulator glue.</p>
             <div class="mental-call">let mut display = Display::open()?;</div>
           </a>
         </div>
@@ -3422,6 +3583,9 @@ cargo run --release --bin mzd-pack -- pack \
       <!-- 6. DMABUF -->
       <section id="dmabuf">
         <h3>Zero-Copy Video Streams (<code>camera.sock</code>, <code>camera.shm</code> &amp; <code>video.sock</code>)</h3>
+        <div class="callout" style="margin-bottom:14px;">
+          <strong>Why <code>mzd-display</code>? (Optional &mdash; regular Linux DRM/KMS works too!)</strong> On the car it&rsquo;s plain Linux DRM/KMS + GBM/EGL/GLES2 &mdash; SDL2, Slint, and raw <code>libdrm</code> all work directly. <code>mzd-display</code> is just a razor-thin optional convenience crate (zero UI toolkit or scene graph, raw <code>drm_fd</code>/<code>egl_display</code> escape hatches) that saves ~400 lines of Mazda <code>card0</code>/<code>card1</code> DRM + Reverse <code>drop_master</code> + <code>mzd-vm</code> laptop-simulator glue.
+        </div>
         <div class="api-summary">
           <p>Only needed if your OS wants to render live backup camera video (<code>CAP_REVERSE_RENDER = 1</code>) or Wireless CarPlay video directly inside its own GPU scene. Use the <code>mzd-dmabuf-egl</code> crate to turn incoming hardware frames straight into an OpenGL texture with zero CPU copies.</p>
           <div class="api-summary-calls">
@@ -3644,8 +3808,8 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
             <p><code>mtd0..mtd8</code>, <code>ecspi1</code>, raw <code>gpmi</code> NAND, and <code>ocotp</code> eFuses stay strictly read-only. Factory Stock <code>mmcblk0p2</code> (<code>/tmp/mnt/data_persist</code>) is never resized or formatted.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-green">INSTANT ESCAPE</span> 3-Way Return to Stock &amp; 1-Tap Uninstall</h4>
-            <p>Hold Commander <code>Back + Nav</code> (<code>5 s</code>), drop a 0-byte <code>boot-stock</code> file on any FAT32 USB stick, run <code>mzd-boot reboot-stock</code>, or restore byte-exact factory Stock in one tap.</p>
+            <h4><span class="badge b-green">INSTANT ESCAPE</span> OS-Independent Stock Escape &amp; 0-Byte-Diff Revert</h4>
+            <p>Unplug Live-USB, drop a 0-byte <code>boot-stock</code> file on any FAT32 USB stick, hold Commander <code>Back + Nav</code> (<code>5 s</code> with <code>mzdd</code>), or run <code>mzd-boot reboot-stock</code> &mdash; then revert externally to 0-byte-diff factory Stock anytime (<a href="https://github.com/aeharding/mzd-kit/blob/main/docs/ONBOARDING.md" target="_blank" rel="noopener"><code>docs/ONBOARDING.md</code></a>).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-red">FMVSS 111</span> Safe Reverse by Default, Zero-Interference Opt-Out</h4>

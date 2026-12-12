@@ -4,13 +4,14 @@ Single entry point for humans and AI coding agents building a personalized, grou
 
 ---
 
-## 1. Read These 5 Core References First
+## 1. Read These Core References First
 
-1. **Plain-English Capability Catalog:** [`docs/CAPABILITIES.md`](CAPABILITIES.md) — what your OS and your Mazda can actually exchange (display, knobs, Bose EQ, radio, camera, telemetry, power, CarPlay), with honest verification tiers and known Gen-1 gaps.
-2. **Exact Wire Contract:** [`docs/PROTOCOL_V1.md`](PROTOCOL_V1.md) and [`sdk/include/mzd.h`](../sdk/include/mzd.h) — zero-JSON binary `/run/mzd/*` C-ABI served by the default optional `mzdd` daemon (no Guest sandbox — full Linux root freedom above the unbrickable boot/USB boundary; power users can also disable `mzdd` and drive hardware directly via the `libmzd` boundary over `mzd-hal-mazda-gen1` / `mzdd-core`).
-3. **Hardware Stewardship & Footguns:** [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) — protecting the soldered internal eMMC (use `tmpfs` + removable SD/USB!), the `410 ms` ACC-OFF rail drop, `1970-01-01` cold-boot clock / TLS traps, thermal / `1 GiB` RAM discipline, and owning explicit safety opt-outs.
-4. **Non-Negotiable UX Laws:** [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md) — Commander spatial grammar, Bose/TAU mute-latch, zero unsolicited Volume HUD popups, ISO 15008 `>= 22 px` sunlight legibility, GC2000 `60 fps` single-pass budget, and FMVSS 111 Reverse safety.
-5. **Working Starter Template:** [`sdk/templates/hello-cmu/`](../sdk/templates/hello-cmu/) — minimal working Guest in Rust (`src/main.rs`) or C11 (`c/hello_cmu.c`) plus `mzd-guest.toml`.
+1. **0 → 100% Onboarding & 0-Byte-Diff Stock Reversibility:** [`docs/ONBOARDING.md`](ONBOARDING.md) — plain-English explanation of zero-brick safety, exact Live-USB vs. Fast-Boot eMMC/NAND byte footprint, and OS-independent 0-byte-diff revert to 100% factory Stock.
+2. **Plain-English Capability Catalog:** [`docs/CAPABILITIES.md`](CAPABILITIES.md) — what your OS and your Mazda can actually exchange (display, knobs, Bose EQ, radio, camera, telemetry, power, CarPlay), with honest verification tiers and known Gen-1 gaps.
+3. **Exact Wire Contract:** [`docs/PROTOCOL_V1.md`](PROTOCOL_V1.md) and [`sdk/include/mzd.h`](../sdk/include/mzd.h) — zero-JSON binary `/run/mzd/*` C-ABI served by the default optional `mzdd` daemon (no Guest sandbox — full Linux root freedom above the unbrickable boot/USB boundary; power users can also disable `mzdd` and drive hardware directly via the `libmzd` boundary over `mzd-hal-mazda-gen1` / `mzdd-core`).
+4. **Hardware Stewardship & Footguns:** [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) — protecting the soldered internal eMMC (use `tmpfs` + removable SD/USB!), the `410 ms` ACC-OFF rail drop, `1970-01-01` cold-boot clock / TLS traps, thermal / `1 GiB` RAM discipline, and owning explicit safety opt-outs.
+5. **Non-Negotiable UX Laws:** [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md) — Commander spatial grammar, Bose/TAU mute-latch, zero unsolicited Volume HUD popups, ISO 15008 `>= 22 px` sunlight legibility, GC2000 `60 fps` single-pass budget, and FMVSS 111 Reverse safety.
+6. **Working Starter Template:** [`sdk/templates/hello-cmu/`](../sdk/templates/hello-cmu/) — minimal working Guest in Rust (`src/main.rs`) or C11 (`c/hello_cmu.c`) plus `mzd-guest.toml`.
 
 ---
 
@@ -110,7 +111,9 @@ reverse off
 
 If the binary is missing, both tools fail closed, list every exact path tried, and print the fix options.
 
-**Zero-opinion unified display surface (`mzd-display`):** For Rust Guests, prefer [`mzd-display`](../sdk/crates/mzd-display/README.md) so you write **one** renderer that runs identically on both your laptop (`mzd-vm`) and physical Mazda3 7″ LVDS glass (`$MZD_DRM_DEVICE`) with zero X11 and zero build-time Mesa links:
+> **Why `mzd-display`? (Optional — regular Linux DRM/KMS works too!)**
+> On the car, display output is **plain Linux DRM/KMS + GBM/EGL/GLES2** — SDL2, Slint, raw `libdrm`, or any Linux graphics stack works directly with zero lock-in. [`mzd-display`](../sdk/crates/mzd-display/README.md) is just a **razor-thin optional convenience crate** (zero UI toolkit or scene graph, with raw `drm_fd()` / `egl_display()` / `gbm_device()` escape hatches) that saves ~400 lines of Mazda `card0`/`card1` DRM discovery, Reverse `drop_master()`/`reclaim_master()`, and `mzd-vm` laptop-simulator glue so one renderer runs identically on both your laptop and the car with zero X11 and zero build-time Mesa links:
+
 - **`Display::open()`** (pure 2D CPU framebuffer, zero EGL/Mesa deps — disable the `gl` feature with `default-features = false`): `present_xrgb8888` / `present_rgba8888` plus `drop_master()` / `reclaim_master()` for `EvtYieldDrmMaster`.
 - **`GlDisplay::open()`** (direct 60 fps OpenGL ES 2.0 / offscreen CGL & Linux surfaceless EGL): exposes `width()` / `height()`, configurable `GlConfig { depth_bits, stencil_bits }`, raw escape hatches (`drm_fd()`, `egl_display()`, `gbm_device()`, `get_proc_address()` for zero-copy `mzd-dmabuf-egl`), non-blocking VSync page-flip primitives (`begin_flip()` / `poll_flip()`), `swap_buffers()`, and `drop_master()` / `reclaim_master()`.
 
@@ -142,8 +145,8 @@ cargo run --release --bin mzd-pack -- pack \
 cargo run --release --bin mzd-pack -- verify --dir dist/live-usb
 ```
 
-- **Live-USB ("Live CD"):** Copy `dist/live-usb/` onto a FAT32 thumb drive and plug into your Mazda — zero internal writes; unplug anytime to return to Stock.
-- **Dual-Boot (`mzd-boot`):** Pack with `--format split-toob` (or `both`) for instant ~3 s cold boots alongside Stock, while keeping ~12 s Live-USB overrides and 1-tap bit-exact uninstall.
+- **Live-USB ("Live CD"):** Copy `dist/live-usb/` onto a FAT32 thumb drive and plug into your Mazda — 0 bytes changed on SPI-NOR, `/dev/ffx00`, or internal eMMC `mmcblk0`; unplug anytime to return to Stock (see [`docs/ONBOARDING.md`](ONBOARDING.md) for the one-time reversible bootstrap hook and `--uninstall-mode` 0-byte-diff removal).
+- **Dual-Boot (`mzd-boot`):** Pack with `--format split-toob` (or `both`) for instant ~3.3 s cold boots alongside Stock (preserving Stock `/dev/ffx00` sectors `1..=7,788` and keeping `mmcblk0p1`/`p2` 100% untouched), while keeping ~12 s Live-USB overrides, OS-independent `boot-stock` USB escape, and 0-byte-diff factory uninstall anytime ([`docs/ONBOARDING.md`](ONBOARDING.md#3-guaranteed-0-byte-diff-revert-to-100-factory-stock-os-independent--zero-bootloader-bloat)).
 
 ---
 
