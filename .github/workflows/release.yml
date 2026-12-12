@@ -271,6 +271,24 @@ jobs:
           WORK_ROOT="${RUNNER_TEMP}/mzd-release-work"
           mkdir -p release-assets
 
+          clean_work_dir() {
+            local target="$1"
+            case "$target" in
+              *".."*)
+                echo "ERROR: refusing to remove path with parent traversal: $target" >&2
+                exit 1
+                ;;
+              "${WORK_ROOT}/"?*)
+                # Docker builders run as root on ubuntu-latest and leave root-owned kernel/cargo build trees.
+                sudo rm -rf -- "$target"
+                ;;
+              *)
+                echo "ERROR: refusing to remove path outside WORK_ROOT: $target" >&2
+                exit 1
+                ;;
+            esac
+          }
+
           run_build_pass() {
             local label="$1"
             local pass_dir="$2"
@@ -280,7 +298,8 @@ jobs:
             echo "================================================================="
             echo "=== Reproducible Build Pass: ${label} (${pass_dir}) ==="
             echo "================================================================="
-            rm -rf "$pass_dir" "$dist_dir"
+            clean_work_dir "$pass_dir"
+            clean_work_dir "$dist_dir"
             mkdir -p "${pass_dir}/src" "${pass_dir}/cargo-target" \
               "${pass_dir}/out-fastboot" "${pass_dir}/out-sd-only" "$dist_dir"
 
@@ -320,7 +339,7 @@ jobs:
               --kit-version "${RELEASE_VERSION}" \
               --emit-base-tarball "${dist_dir}/mzd-kit-base-${RELEASE_VERSION}.tar.zst" \
               ${fw_flag[@]+"${fw_flag[@]}"}
-            rm -rf "${pass_dir}/kernel-fastboot"
+            clean_work_dir "${pass_dir}/kernel-fastboot"
 
             # 2. Strict SD-Only bundle (mzd-kit-base-<ver>-sd-only.tar.zst) from a fresh clean kernel tree
             mkdir -p "${pass_dir}/kernel-sd-only"
@@ -333,7 +352,7 @@ jobs:
               --kit-version "${RELEASE_VERSION}" \
               --emit-base-tarball "${dist_dir}/mzd-kit-base-${RELEASE_VERSION}-sd-only.tar.zst" \
               ${fw_flag[@]+"${fw_flag[@]}"}
-            rm -rf "${pass_dir}/kernel-sd-only"
+            clean_work_dir "${pass_dir}/kernel-sd-only"
 
             if [ "$run_gate" = "1" ]; then
               echo "=== Running 20/20 Strict Artifact Safety Gate on BOTH Built Profiles ==="
@@ -352,7 +371,7 @@ jobs:
             fi
 
             # Reclaim kernel & cargo build trees immediately to stay well under runner disk cap
-            rm -rf "$pass_dir"
+            clean_work_dir "$pass_dir"
           }
 
           run_build_pass "build-1" "${WORK_ROOT}/repro-alpha" "${WORK_ROOT}/dist-1" "1"
