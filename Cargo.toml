@@ -42,18 +42,62 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Keep `mzd-vm --gui` software HiDPI rasterization responsive even under `cargo run` (dev profile).
+# Keep desktop `mzd-vm --gui` software blitting fast under `--release` (host-only crates;
+# zero effect on ARMv7 Layer-1 or Guest `opt-level = "z"` binaries).
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.iced_tiny_skia]
+opt-level = 3
+
+[profile.release.package.iced_graphics]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+# Keep `mzd-vm --gui` + `hello-cmu` software HiDPI rendering silky 60 fps even under `cargo run` (dev profile).
 [profile.dev.package.tiny-skia]
 opt-level = 3
 
 [profile.dev.package.iced_tiny_skia]
 opt-level = 3
 
-[profile.dev.package.image]
+[profile.dev.package.iced_graphics]
+opt-level = 3
+
+[profile.dev.package.iced_core]
 opt-level = 2
+
+[profile.dev.package.iced_widget]
+opt-level = 2
+
+[profile.dev.package.softbuffer]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.cosmic-text]
+opt-level = 3
+
+[profile.dev.package.swash]
+opt-level = 3
+
+[profile.dev.package.bytemuck]
+opt-level = 3
 
 [profile.dev.package.ab_glyph]
 opt-level = 3
 
 [profile.dev.package.ab_glyph_rasterizer]
 opt-level = 3
+
+[profile.dev.package.mzd-protocol]
+opt-level = 2
+
+[profile.dev.package.mzd-vm]
+opt-level = 2
+
+[profile.dev.package.hello-cmu]
+opt-level = 2

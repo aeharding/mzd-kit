@@ -13,6 +13,7 @@
 use crate::render::{
     CMU_H, CMU_W, FrameSource, capture_screenshot, compose_from_snapshot, read_state_or_default,
 };
+use iced::advanced::graphics::core::Bytes;
 use iced::border::{self, Radius};
 use iced::font::{Family, Weight};
 use iced::futures::Stream;
@@ -33,10 +34,11 @@ use mzd_protocol::{
     ReverseSource, RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, VehicleGear, VideoStandard,
     endpoint_path,
 };
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const HEADER_H: f32 = 48.0;
@@ -53,7 +55,11 @@ const SIDEBAR_W: f32 = 304.0;
 const BODY_H: f32 = DISPLAY_H + DISPLAY_BEZEL_PAD * 2.0 + 12.0 + 62.0;
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
-const TOUCH_RIPPLE_DURATION: Duration = Duration::from_millis(320);
+const FPS_WINDOW: Duration = Duration::from_secs(1);
+const FPS_DECAY_DELAY: Duration = Duration::from_millis(1100);
+const FPS_MAX_SAMPLES: usize = 256;
+const RGBA_POOL_MAX_SLOTS: usize = 6;
+const SHM_POLL_INTERVAL: Duration = Duration::from_millis(4);
 
 const FONT_REGULAR: Font = Font::DEFAULT;
 
@@ -516,17 +522,113 @@ impl FrameCacheKey {
     }
 }
 
+/// Convert a raw `display.shm` seqlock sequence (`2, 4, 6, ...`) into the 1-based Guest frame count.
+#[inline]
+pub(crate) const fn guest_frame_number(seq: u32) -> u32 {
+    seq / 2
+}
+
+/// Convert a software `0x00RRGGBB` XRGB8888 framebuffer in-place into tightly packed `RGBA8888`
+/// bytes without per-pixel bounds checks or allocations.
+pub(crate) fn xrgb_to_rgba_into(src_xrgb: &[u32], dst_rgba: &mut [u8]) {
+    let (dst_chunks, _) = dst_rgba.as_chunks_mut::<4>();
+    for (&px, dst) in src_xrgb.iter().zip(dst_chunks.iter_mut()) {
+        *dst = [
+            ((px >> 16) & 0xFF) as u8,
+            ((px >> 8) & 0xFF) as u8,
+            (px & 0xFF) as u8,
+            0xFF,
+        ];
+    }
+}
+
 /// Convert a software `0x00RRGGBB` XRGB8888 framebuffer into tightly packed `RGBA8888` bytes
 /// for `iced::widget::image::Handle::from_rgba` (`image-without-codecs`).
+#[cfg(test)]
 pub(crate) fn xrgb_to_rgba(src_xrgb: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src_xrgb.len() * 4);
-    for &px in src_xrgb {
-        out.push(((px >> 16) & 0xFF) as u8);
-        out.push(((px >> 8) & 0xFF) as u8);
-        out.push((px & 0xFF) as u8);
-        out.push(0xFF);
-    }
+    let mut out = vec![0u8; src_xrgb.len() * 4];
+    xrgb_to_rgba_into(src_xrgb, &mut out);
     out
+}
+
+/// Bounded ring pool of `1.5 MiB` `Bytes` buffers recycled via `Bytes::try_into_mut()` once
+/// `iced_tiny_skia`'s damage-diff layer stack releases prior frames (zero per-frame `mmap`/page
+/// faults at 60 fps).
+struct RgbaBufferPool {
+    ring: VecDeque<Bytes>,
+}
+
+impl RgbaBufferPool {
+    fn new() -> Self {
+        Self {
+            ring: VecDeque::with_capacity(RGBA_POOL_MAX_SLOTS),
+        }
+    }
+
+    fn encode_xrgb(&mut self, src_xrgb: &[u32]) -> Bytes {
+        let byte_len = src_xrgb.len() * 4;
+        let mut recycled = None;
+        for _ in 0..self.ring.len() {
+            if let Some(candidate) = self.ring.pop_front()
+                && candidate.len() == byte_len
+            {
+                match candidate.try_into_mut() {
+                    Ok(mut buf) => {
+                        xrgb_to_rgba_into(src_xrgb, &mut buf);
+                        recycled = Some(buf.freeze());
+                        break;
+                    }
+                    Err(still_shared) => self.ring.push_back(still_shared),
+                }
+            }
+        }
+        let frozen = recycled.unwrap_or_else(|| {
+            let mut raw = vec![0u8; byte_len];
+            xrgb_to_rgba_into(src_xrgb, &mut raw);
+            Bytes::from(raw)
+        });
+        if self.ring.len() >= RGBA_POOL_MAX_SLOTS {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(frozen.clone());
+        frozen
+    }
+}
+
+/// Bounded 1-second sliding-window FPS meter for live presented CMU display frames.
+struct FpsMeter {
+    samples: VecDeque<Instant>,
+}
+
+impl FpsMeter {
+    fn new() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(FPS_MAX_SAMPLES),
+        }
+    }
+
+    fn record(&mut self, now: Instant) -> u32 {
+        if self.samples.len() >= FPS_MAX_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(now);
+        self.prune(now)
+    }
+
+    fn prune(&mut self, now: Instant) -> u32 {
+        while let Some(&oldest) = self.samples.front() {
+            if now.saturating_duration_since(oldest) > FPS_WINDOW {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.samples.len() as u32
+    }
+
+    fn newest(&self) -> Option<Instant> {
+        self.samples.back().copied()
+    }
 }
 
 /// Convert `RGBA8888` screenshot bytes into `0x00RRGGBB` pixels for `crate::png::write_xrgb_png`.
@@ -578,12 +680,9 @@ pub(crate) fn perceptual_volume_fill(volume: u8, max_volume: u8) -> f32 {
     }
 }
 
-/// Minimal transparent touch/scroll overlay stacked over the `800×480` CMU display image.
-/// Emits zero primitives when idle so Wayland partial-damage updates stay zero-overhead.
-struct ScreenTouchOverlay {
-    last_touch: Option<(i16, i16, Instant)>,
-    touch_active: bool,
-}
+/// Invisible transparent touch/scroll hit target stacked over the `800×480` CMU display image.
+/// Emits zero primitives so clicks never draw ripple overlays or trigger extra redraws.
+struct ScreenTouchOverlay;
 
 #[derive(Default)]
 struct ScreenOverlayState {
@@ -640,47 +739,12 @@ impl canvas::Program<Message> for ScreenTouchOverlay {
     fn draw(
         &self,
         _state: &Self::State,
-        renderer: &Renderer,
-        theme: &Theme,
-        bounds: Rectangle,
+        _renderer: &Renderer,
+        _theme: &Theme,
+        _bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let Some((tx, ty, at)) = self.last_touch else {
-            return Vec::new();
-        };
-        let elapsed = at.elapsed();
-        if !self.touch_active && elapsed >= TOUCH_RIPPLE_DURATION {
-            return Vec::new();
-        }
-
-        let accent = theme.palette().primary;
-        let progress = if self.touch_active {
-            0.22
-        } else {
-            (elapsed.as_secs_f32() / TOUCH_RIPPLE_DURATION.as_secs_f32()).clamp(0.0, 1.0)
-        };
-        let fade = (1.0 - progress).clamp(0.0, 1.0);
-        let cx = (f32::from(tx) + 0.5) * bounds.width / (CMU_W as f32);
-        let cy = (f32::from(ty) + 0.5) * bounds.height / (CMU_H as f32);
-        let center = Point::new(cx, cy);
-
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let halo_r = 10.0 + progress * 14.0;
-        frame.fill(
-            &canvas::Path::circle(center, halo_r),
-            Color::from_rgba(accent.r, accent.g, accent.b, 0.16 * fade),
-        );
-        frame.stroke(
-            &canvas::Path::circle(center, halo_r),
-            canvas::Stroke::default()
-                .with_width(2.0)
-                .with_color(Color::from_rgba(accent.r, accent.g, accent.b, 0.85 * fade)),
-        );
-        frame.fill(
-            &canvas::Path::circle(center, 3.5),
-            Color::from_rgba(1.0, 1.0, 1.0, 0.92 * fade),
-        );
-        vec![frame.into_geometry()]
+        Vec::new()
     }
 
     fn mouse_interaction(
@@ -739,31 +803,35 @@ enum ToastTone {
 struct MzdVmGui {
     run_dir: PathBuf,
     guest_id: String,
+    boot_at: Instant,
     injector: FastInjector,
     state_reader: Option<StateShmReader>,
     display_reader: Option<DisplayShmHost>,
     screen_xrgb: Vec<u32>,
+    rgba_pool: RgbaBufferPool,
     display_handle: image::Handle,
     last_frame_key: Option<FrameCacheKey>,
     last_source: FrameSource,
+    fps_meter: FpsMeter,
+    displayed_fps: u32,
     snap: MzdStateShm,
     healthy: bool,
     healthy_poll_counter: u8,
     cmd_scroll_accum: f32,
     vol_scroll_accum: f32,
-    last_touch: Option<(i16, i16, Instant)>,
     touch_active: bool,
     shot_counter: u32,
     bench_shot_counter: u32,
     pending_bench_shot: bool,
     toast: Option<(String, ToastTone, Instant)>,
-    transient_active: Arc<AtomicBool>,
+    next_wake_ms: Arc<AtomicU64>,
     env_light_override: Option<bool>,
     is_light: bool,
 }
 
 impl MzdVmGui {
     fn boot(run_dir: PathBuf, guest_id: String) -> (Self, Task<Message>) {
+        let boot_at = Instant::now();
         let state_path = endpoint_path(&run_dir, STATE_SHM_FILE);
         let disp_path = endpoint_path(&run_dir, DISPLAY_SHM_FILE);
         let state_reader = StateShmReader::open(&state_path).ok();
@@ -779,8 +847,9 @@ impl MzdVmGui {
         let disp_seq = display_reader
             .as_ref()
             .map_or(0, DisplayShmHost::current_seq);
-        let display_handle =
-            image::Handle::from_rgba(CMU_W as u32, CMU_H as u32, xrgb_to_rgba(&screen_xrgb));
+        let mut rgba_pool = RgbaBufferPool::new();
+        let rgba_bytes = rgba_pool.encode_xrgb(&screen_xrgb);
+        let display_handle = image::Handle::from_rgba(CMU_W as u32, CMU_H as u32, rgba_bytes);
         let last_frame_key = Some(FrameCacheKey::from_state(disp_seq, &snap));
         let env_light_override = resolve_env_theme_override();
         let is_light = env_light_override.unwrap_or(false);
@@ -789,24 +858,27 @@ impl MzdVmGui {
             injector: FastInjector::new(&run_dir),
             run_dir,
             guest_id,
+            boot_at,
             state_reader,
             display_reader,
             screen_xrgb,
+            rgba_pool,
             display_handle,
             last_frame_key,
             last_source: source,
+            fps_meter: FpsMeter::new(),
+            displayed_fps: 0,
             snap,
             healthy,
             healthy_poll_counter: 0,
             cmd_scroll_accum: 0.0,
             vol_scroll_accum: 0.0,
-            last_touch: None,
             touch_active: false,
             shot_counter: 0,
             bench_shot_counter: 0,
             pending_bench_shot: false,
             toast: None,
-            transient_active: Arc::new(AtomicBool::new(false)),
+            next_wake_ms: Arc::new(AtomicU64::new(0)),
             env_light_override,
             is_light,
         };
@@ -826,9 +898,26 @@ impl MzdVmGui {
         adwaita_theme(self.is_light)
     }
 
-    fn sync_transient_flag(&self) {
-        let active = self.toast.is_some() || self.last_touch.is_some();
-        self.transient_active.store(active, Ordering::Release);
+    /// Schedule the single earliest deadline (in monotonic ms since `boot_at`) when the UI needs
+    /// a timer wakeup (toast expiration or FPS decay to `0`). Stores `0` when completely idle so
+    /// `shm_watch_stream` never triggers redundant redraws.
+    fn sync_next_wake(&self) {
+        let mut earliest: Option<Instant> = None;
+        if let Some((_, _, at)) = self.toast {
+            let deadline = at + TOAST_DURATION;
+            earliest = Some(earliest.map_or(deadline, |cur| cur.min(deadline)));
+        }
+        if self.displayed_fps > 0
+            && let Some(newest) = self.fps_meter.newest()
+        {
+            let deadline = newest + FPS_DECAY_DELAY;
+            earliest = Some(earliest.map_or(deadline, |cur| cur.min(deadline)));
+        }
+        let wake_ms = earliest.map_or(0, |d| {
+            let rel = d.saturating_duration_since(self.boot_at).as_millis();
+            (rel.min(u128::from(u64::MAX)) as u64).max(1)
+        });
+        self.next_wake_ms.store(wake_ms, Ordering::Release);
     }
 
     fn title(&self) -> String {
@@ -837,10 +926,11 @@ impl MzdVmGui {
 
     fn set_toast(&mut self, msg: impl Into<String>, tone: ToastTone) {
         self.toast = Some((msg.into(), tone, Instant::now()));
-        self.sync_transient_flag();
+        self.sync_next_wake();
     }
 
     fn poll_shm_and_refresh_display(&mut self) {
+        let now = Instant::now();
         self.injector.drain();
 
         if self.state_reader.is_none() {
@@ -866,15 +956,9 @@ impl MzdVmGui {
         }
 
         if let Some((_, _, at)) = self.toast
-            && at.elapsed() >= TOAST_DURATION
+            && now.saturating_duration_since(at) >= TOAST_DURATION
         {
             self.toast = None;
-        }
-        if !self.touch_active
-            && let Some((_, _, at)) = self.last_touch
-            && at.elapsed() >= TOUCH_RIPPLE_DURATION
-        {
-            self.last_touch = None;
         }
 
         let disp_seq = self
@@ -890,14 +974,14 @@ impl MzdVmGui {
                 &mut self.screen_xrgb,
             );
             self.last_source = source;
-            self.display_handle = image::Handle::from_rgba(
-                CMU_W as u32,
-                CMU_H as u32,
-                xrgb_to_rgba(&self.screen_xrgb),
-            );
+            let rgba_bytes = self.rgba_pool.encode_xrgb(&self.screen_xrgb);
+            self.display_handle = image::Handle::from_rgba(CMU_W as u32, CMU_H as u32, rgba_bytes);
             self.last_frame_key = Some(key);
+            self.displayed_fps = self.fps_meter.record(now);
+        } else {
+            self.displayed_fps = self.fps_meter.prune(now);
         }
-        self.sync_transient_flag();
+        self.sync_next_wake();
     }
 
     fn save_hotkey_screenshot(&mut self) {
@@ -1066,8 +1150,6 @@ impl MzdVmGui {
             }
             Message::ScreenTouchDown(x, y) => {
                 self.touch_active = true;
-                self.last_touch = Some((x, y, Instant::now()));
-                self.sync_transient_flag();
                 self.injector
                     .send_inject(SimInject::Input(MzdInputEvent::touch(
                         0,
@@ -1080,8 +1162,6 @@ impl MzdVmGui {
             }
             Message::ScreenTouchMove(x, y) => {
                 if self.touch_active {
-                    self.last_touch = Some((x, y, Instant::now()));
-                    self.sync_transient_flag();
                     self.injector
                         .send_inject(SimInject::Input(MzdInputEvent::touch(
                             0,
@@ -1095,8 +1175,6 @@ impl MzdVmGui {
             }
             Message::ScreenTouchUp(x, y) => {
                 self.touch_active = false;
-                self.last_touch = Some((x, y, Instant::now()));
-                self.sync_transient_flag();
                 self.injector
                     .send_inject(SimInject::Input(MzdInputEvent::touch(
                         0,
@@ -1178,7 +1256,11 @@ impl MzdVmGui {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
-            shm_watch_subscription(self.run_dir.clone(), Arc::clone(&self.transient_active)),
+            shm_watch_subscription(
+                self.run_dir.clone(),
+                self.boot_at,
+                Arc::clone(&self.next_wake_ms),
+            ),
             keyboard::listen().map(Message::KeyEvent),
             iced::system::theme_changes().map(Message::SystemTheme),
         ];
@@ -1234,14 +1316,35 @@ impl MzdVmGui {
 
     fn view_headerbar(&self, tok: NativeTokens) -> Element<'_, Message> {
         let (src_label, src_fg, src_bg) = match self.last_source {
-            FrameSource::Guest(seq) => {
-                (format!("Frame #{seq}"), tok.text_muted, tok.pill_neutral_bg)
-            }
+            FrameSource::Guest(seq) => (
+                format!("Frame #{}", guest_frame_number(seq)),
+                tok.text_muted,
+                tok.pill_neutral_bg,
+            ),
             FrameSource::ReverseFailover => {
                 ("DRM Failover".to_string(), tok.danger_fg, tok.danger_bg)
             }
             FrameSource::Waiting => ("Standby".to_string(), tok.text_muted, tok.pill_neutral_bg),
         };
+
+        let (fps_fg, fps_bg) = if self.displayed_fps >= 50 {
+            (tok.success_fg, tok.success_bg)
+        } else if self.displayed_fps > 0 {
+            (tok.text, tok.pill_neutral_bg)
+        } else {
+            (tok.text_muted, tok.pill_neutral_bg)
+        };
+        let fps_pill = container(
+            text(format!("{} fps", self.displayed_fps))
+                .size(11.5)
+                .font(FONT_SEMIBOLD)
+                .wrapping(text::Wrapping::None)
+                .color(fps_fg),
+        )
+        .width(Length::Fixed(62.0))
+        .align_x(iced::alignment::Horizontal::Center)
+        .padding(Padding::from([4.0, 8.0]))
+        .style(status_pill_style(fps_bg));
 
         let (health_label, health_fg, health_bg) = if self.healthy {
             ("Healthy", tok.success_fg, tok.success_bg)
@@ -1275,11 +1378,12 @@ impl MzdVmGui {
                     .wrapping(text::Wrapping::None)
                     .color(tok.text_muted),
                 space::horizontal(),
+                fps_pill,
                 status_pill(src_label, src_fg, src_bg),
                 status_pill(health_label.to_string(), health_fg, health_bg),
                 save_btn,
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
@@ -1295,14 +1399,11 @@ impl MzdVmGui {
             .width(Length::Fixed(DISPLAY_W))
             .height(Length::Fixed(DISPLAY_H))
             .content_fit(ContentFit::Fill)
-            .filter_method(image::FilterMethod::Nearest);
+            .filter_method(image::FilterMethod::Linear);
 
-        let touch_overlay = canvas(ScreenTouchOverlay {
-            last_touch: self.last_touch,
-            touch_active: self.touch_active,
-        })
-        .width(Length::Fixed(DISPLAY_W))
-        .height(Length::Fixed(DISPLAY_H));
+        let touch_overlay = canvas(ScreenTouchOverlay)
+            .width(Length::Fixed(DISPLAY_W))
+            .height(Length::Fixed(DISPLAY_H));
 
         container(stack![screen_img, touch_overlay])
             .padding(DISPLAY_BEZEL_PAD)
@@ -1867,7 +1968,8 @@ fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> {
 
 struct ShmWatchConfig {
     run_dir: PathBuf,
-    transient_active: Arc<AtomicBool>,
+    boot_at: Instant,
+    next_wake_ms: Arc<AtomicU64>,
 }
 
 impl std::hash::Hash for ShmWatchConfig {
@@ -1878,23 +1980,27 @@ impl std::hash::Hash for ShmWatchConfig {
 
 fn shm_watch_subscription(
     run_dir: PathBuf,
-    transient_active: Arc<AtomicBool>,
+    boot_at: Instant,
+    next_wake_ms: Arc<AtomicU64>,
 ) -> Subscription<Message> {
     Subscription::run_with(
         ShmWatchConfig {
             run_dir,
-            transient_active,
+            boot_at,
+            next_wake_ms,
         },
         shm_watch_stream,
     )
 }
 
 /// Event-driven SHM watcher: checks lock-free `state.shm` / `display.shm` sequence counters
-/// every 16 ms (~5 ns atomic loads) and ONLY wakes `iced` when SHM state, guest framebuffer,
-/// `healthy` status, or a transient toast/touch ripple actually needs a UI update.
+/// every 4 ms (~5 ns atomic loads -> zero beat-frequency jitter at 60 fps and near-0% idle CPU)
+/// and ONLY wakes `iced` when SHM state, guest framebuffer, `healthy` status, or a single
+/// scheduled toast/FPS-decay deadline fires.
 fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<> {
     let run_dir = cfg.run_dir.clone();
-    let transient_active = Arc::clone(&cfg.transient_active);
+    let boot_at = cfg.boot_at;
+    let next_wake_ms = Arc::clone(&cfg.next_wake_ms);
     iced::stream::channel(
         2,
         move |mut tx: iced::futures::channel::mpsc::Sender<Message>| async move {
@@ -1914,7 +2020,7 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
                     let mut poll_count: u8 = 0;
 
                     while !stop_bg.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(16));
+                        std::thread::sleep(SHM_POLL_INTERVAL);
                         if tx.is_closed() {
                             break;
                         }
@@ -1931,7 +2037,7 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
                         let d_seq = display_reader.as_ref().map(DisplayShmHost::current_seq);
 
                         poll_count = poll_count.wrapping_add(1);
-                        let healthy = if !last_healthy || poll_count.is_multiple_of(15) {
+                        let healthy = if !last_healthy || poll_count.is_multiple_of(60) {
                             check_healthy_file(&run_dir)
                         } else {
                             last_healthy
@@ -1940,7 +2046,19 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
                         let changed = s_seq != last_state_seq
                             || d_seq != last_disp_seq
                             || healthy != last_healthy;
-                        if changed || transient_active.load(Ordering::Acquire) {
+                        let wake_at = next_wake_ms.load(Ordering::Acquire);
+                        let timer_due = wake_at != 0 && {
+                            let now_ms = Instant::now()
+                                .saturating_duration_since(boot_at)
+                                .as_millis() as u64;
+                            now_ms >= wake_at
+                        };
+
+                        if changed || timer_due {
+                            if timer_due {
+                                // Clear one-shot deadline until GUI schedules the next one.
+                                next_wake_ms.store(0, Ordering::Release);
+                            }
                             last_state_seq = s_seq;
                             last_disp_seq = d_seq;
                             last_healthy = healthy;
@@ -2005,6 +2123,45 @@ mod tests {
                 0xFF, 0xFF, 0xFF, 0xFF, // px 3
             ]
         );
+    }
+
+    #[test]
+    fn guest_frame_number_divides_seqlock_counter_by_two() {
+        assert_eq!(guest_frame_number(0), 0);
+        assert_eq!(guest_frame_number(2), 1);
+        assert_eq!(guest_frame_number(36), 18);
+        assert_eq!(guest_frame_number(120), 60);
+    }
+
+    #[test]
+    fn rgba_buffer_pool_reuses_released_buffers_without_reallocating() {
+        let mut pool = RgbaBufferPool::new();
+        let frame_a = vec![0x0011_2233u32; 64];
+        let frame_b = vec![0x0044_5566u32; 64];
+
+        let b1 = pool.encode_xrgb(&frame_a);
+        let ptr1 = b1.as_ptr();
+        drop(b1); // sole remaining ref lives inside pool -> must recycle!
+
+        let b2 = pool.encode_xrgb(&frame_b);
+        assert_eq!(
+            b2.as_ptr(),
+            ptr1,
+            "pool must recycle released Bytes buffer without allocating"
+        );
+        assert_eq!(&b2[0..4], &[0x44, 0x55, 0x66, 0xFF]);
+    }
+
+    #[test]
+    fn fps_meter_tracks_60fps_stream_and_decays_to_zero_after_window() {
+        let mut meter = FpsMeter::new();
+        let t0 = Instant::now();
+        for i in 0..60u64 {
+            let ts = t0 + Duration::from_micros(i * 16_667);
+            let _ = meter.record(ts);
+        }
+        assert_eq!(meter.prune(t0 + Duration::from_millis(999)), 60);
+        assert_eq!(meter.prune(t0 + Duration::from_millis(2_100)), 0);
     }
 
     #[test]

@@ -1,23 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Software `800×480` CMU display composer, crisp 5×7 bitmap font, and simulated FMVSS 111
-//! Reverse camera test card for both headless `mzd-vm screenshot` and native `mzd-vm run --gui`.
+//! Software `800×480` CMU display composer, anti-aliased proportional Inter typography,
+//! and simulated FMVSS 111 Reverse camera test card for both headless `mzd-vm screenshot`
+//! and native `mzd-vm run --gui`.
 #![forbid(unsafe_code)]
 
 use crate::png::write_xrgb_png;
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use mzd_protocol::{
     CameraSignalState, DISPLAY_SHM_FILE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_PIXEL_COUNT,
     DISPLAY_SHM_WIDTH, DisplayShmHost, MzdFlags, MzdStateShm, STATE_SHM_FILE, StateShmReader,
     endpoint_path,
 };
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 pub const CMU_W: usize = DISPLAY_SHM_WIDTH as usize;
 pub const CMU_H: usize = DISPLAY_SHM_HEIGHT as usize;
 
+/// Hard cap on cached anti-aliased glyph bitmaps.
+const MAX_CACHED_GLYPHS: usize = 512;
+
+/// Embedded SIL OFL-1.1 Inter proportional sans-serif faces (pure-Rust `ab_glyph`, zero C deps).
+const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
+const INTER_BOLD_TTF: &[u8] = include_bytes!("../assets/Inter-Bold.ttf");
+
 /// Origin of the composed `800×480` CMU display frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameSource {
-    /// Live frame published by the Guest into `$MZD_SIM_DISPLAY_SHM` (with its sequence number).
+    /// Live frame published by the Guest into `$MZD_SIM_DISPLAY_SHM` (with its raw seqlock seq).
     Guest(u32),
     /// Layer-1 `mzdd` DRM failover rendering the simulated Reverse camera test card.
     ReverseFailover,
@@ -131,6 +142,500 @@ pub fn apply_display_optics(fb: &mut [u32], snap: &MzdStateShm) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Cached Anti-Aliased Inter Font Engine (Zero Bitmap / Monospace Fonts)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FontWeight {
+    Regular,
+    Bold,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TextStyle {
+    cap_px: f32,
+    weight: FontWeight,
+    color: u32,
+}
+
+impl TextStyle {
+    const fn regular(cap_px: f32, color: u32) -> Self {
+        Self {
+            cap_px,
+            weight: FontWeight::Regular,
+            color,
+        }
+    }
+
+    const fn bold(cap_px: f32, color: u32) -> Self {
+        Self {
+            cap_px,
+            weight: FontWeight::Bold,
+            color,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    weight: FontWeight,
+    cap_px_x10: u16,
+    ch: char,
+}
+
+struct CachedGlyph {
+    offset_x: i32,
+    offset_y: i32,
+    width: usize,
+    height: usize,
+    advance: f32,
+    alpha: Vec<u8>,
+}
+
+struct FontEngine {
+    regular: FontRef<'static>,
+    bold: FontRef<'static>,
+    regular_h_at_100: f32,
+    bold_h_at_100: f32,
+    cache: Mutex<HashMap<GlyphKey, CachedGlyph>>,
+}
+
+impl FontEngine {
+    fn global() -> &'static Self {
+        static ENGINE: OnceLock<FontEngine> = OnceLock::new();
+        ENGINE.get_or_init(|| {
+            let regular = FontRef::try_from_slice(INTER_REGULAR_TTF)
+                .expect("embedded Inter-Regular.ttf must be valid");
+            let bold = FontRef::try_from_slice(INTER_BOLD_TTF)
+                .expect("embedded Inter-Bold.ttf must be valid");
+            let regular_h_at_100 = measure_cap_h_at_100(&regular);
+            let bold_h_at_100 = measure_cap_h_at_100(&bold);
+            Self {
+                regular,
+                bold,
+                regular_h_at_100,
+                bold_h_at_100,
+                cache: Mutex::new(HashMap::with_capacity(256)),
+            }
+        })
+    }
+
+    fn face(&self, weight: FontWeight) -> (&FontRef<'static>, f32) {
+        match weight {
+            FontWeight::Regular => (&self.regular, self.regular_h_at_100),
+            FontWeight::Bold => (&self.bold, self.bold_h_at_100),
+        }
+    }
+
+    fn px_scale_for_cap(&self, weight: FontWeight, cap_px: f32) -> (f32, PxScale) {
+        let clamped_cap = cap_px.max(10.0);
+        let (_, h_at_100) = self.face(weight);
+        let scale = (clamped_cap + 0.4) * (100.0 / h_at_100);
+        (clamped_cap, PxScale::from(scale))
+    }
+
+    fn measure_width(&self, text: &str, cap_px: f32, weight: FontWeight) -> f32 {
+        let (font, _) = self.face(weight);
+        let (_, scale) = self.px_scale_for_cap(weight, cap_px);
+        let scaled = font.as_scaled(scale);
+        let mut width = 0.0f32;
+        let mut prev = None;
+        for ch in text.chars() {
+            let gid = font.glyph_id(ch);
+            if let Some(p) = prev {
+                width += scaled.kern(p, gid);
+            }
+            width += scaled.h_advance(gid);
+            prev = Some(gid);
+        }
+        width
+    }
+
+    fn draw_text(
+        &self,
+        fb: &mut [u32],
+        x: usize,
+        top_y: usize,
+        max_x: usize,
+        text: &str,
+        style: TextStyle,
+    ) -> f32 {
+        if x >= max_x || max_x == 0 {
+            return 0.0;
+        }
+        let (font, _) = self.face(style.weight);
+        let (clamped_cap, scale) = self.px_scale_for_cap(style.weight, style.cap_px);
+        let cap_px_x10 = (clamped_cap * 10.0).round() as u16;
+        let scaled = font.as_scaled(scale);
+        let baseline_y = top_y as f32 + clamped_cap;
+        let max_x_clamped = max_x.min(CMU_W);
+        let max_x_f = max_x_clamped as f32;
+
+        let mut cache = self.cache.lock().expect("mzd-vm font cache poisoned");
+        let mut pen_x = x as f32;
+        let mut prev_gid = None;
+
+        for ch in text.chars() {
+            let gid = font.glyph_id(ch);
+            if let Some(p) = prev_gid {
+                pen_x += scaled.kern(p, gid);
+            }
+            let key = GlyphKey {
+                weight: style.weight,
+                cap_px_x10,
+                ch,
+            };
+            if !cache.contains_key(&key) && cache.len() >= MAX_CACHED_GLYPHS {
+                cache.clear();
+            }
+            let glyph = cache
+                .entry(key)
+                .or_insert_with(|| rasterize_glyph(font, scale, ch));
+            if pen_x + glyph.advance > max_x_f && pen_x > x as f32 {
+                break;
+            }
+            if glyph.width > 0 && glyph.height > 0 {
+                let gx0 = pen_x.round() as i32 + glyph.offset_x;
+                let gy0 = baseline_y.round() as i32 + glyph.offset_y;
+                for row in 0..glyph.height {
+                    let dy = gy0 + row as i32;
+                    if dy < 0 || dy >= CMU_H as i32 {
+                        continue;
+                    }
+                    let row_off = (dy as usize) * CMU_W;
+                    let src_row = row * glyph.width;
+                    for col_i in 0..glyph.width {
+                        let a = glyph.alpha[src_row + col_i];
+                        if a == 0 {
+                            continue;
+                        }
+                        let dx = gx0 + col_i as i32;
+                        if dx < 0 || dx >= max_x_clamped as i32 {
+                            continue;
+                        }
+                        let idx = row_off + dx as usize;
+                        fb[idx] = if a == 255 {
+                            style.color
+                        } else {
+                            blend_xrgb(fb[idx], style.color, a)
+                        };
+                    }
+                }
+            }
+            pen_x += glyph.advance;
+            prev_gid = Some(gid);
+        }
+        (pen_x - x as f32).max(0.0)
+    }
+}
+
+fn measure_cap_h_at_100(font: &FontRef<'_>) -> f32 {
+    let g = font
+        .glyph_id('H')
+        .with_scale_and_position(PxScale::from(100.0), ab_glyph::point(0.0, 0.0));
+    font.outline_glyph(g)
+        .map_or(60.0, |o| o.px_bounds().height().max(1.0))
+}
+
+fn rasterize_glyph(font: &FontRef<'_>, scale: PxScale, ch: char) -> CachedGlyph {
+    let scaled = font.as_scaled(scale);
+    let gid = font.glyph_id(ch);
+    let advance = scaled.h_advance(gid);
+    let glyph = gid.with_scale_and_position(scale, ab_glyph::point(0.0, 0.0));
+    if let Some(outlined) = font.outline_glyph(glyph) {
+        let bounds = outlined.px_bounds();
+        let width = bounds.width().ceil().max(0.0) as usize;
+        let height = bounds.height().ceil().max(0.0) as usize;
+        let mut alpha = vec![0u8; width.saturating_mul(height)];
+        outlined.draw(|gx, gy, cov| {
+            let ix = gx as usize;
+            let iy = gy as usize;
+            if ix < width && iy < height {
+                alpha[iy * width + ix] = (cov.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        });
+        CachedGlyph {
+            offset_x: bounds.min.x.floor() as i32,
+            offset_y: bounds.min.y.floor() as i32,
+            width,
+            height,
+            advance,
+            alpha,
+        }
+    } else {
+        CachedGlyph {
+            offset_x: 0,
+            offset_y: 0,
+            width: 0,
+            height: 0,
+            advance,
+            alpha: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anti-Aliased Software Drawing Helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn blend_xrgb(dst: u32, src: u32, alpha: u8) -> u32 {
+    let a = u32::from(alpha);
+    let inv = 255 - a;
+    let sr = (src >> 16) & 0xFF;
+    let sg = (src >> 8) & 0xFF;
+    let sb = src & 0xFF;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let r = (sr * a + dr * inv + 127) / 255;
+    let g = (sg * a + dg * inv + 127) / 255;
+    let b = (sb * a + db * inv + 127) / 255;
+    (r << 16) | (g << 8) | b
+}
+
+fn fill_rect(fb: &mut [u32], x: usize, y: usize, rw: usize, rh: usize, color: u32) {
+    let c = color & 0x00FF_FFFF;
+    let x0 = x.min(CMU_W);
+    let y0 = y.min(CMU_H);
+    let x1 = x.saturating_add(rw).min(CMU_W);
+    let y1 = y.saturating_add(rh).min(CMU_H);
+    for row in y0..y1 {
+        fb[row * CMU_W + x0..row * CMU_W + x1].fill(c);
+    }
+}
+
+#[inline]
+fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    let out_dist = (ox * ox + oy * oy).sqrt();
+    let in_dist = qx.max(qy).min(0.0);
+    out_dist + in_dist - r
+}
+
+fn fill_rounded_rect(
+    fb: &mut [u32],
+    x: usize,
+    y: usize,
+    rw: usize,
+    rh: usize,
+    radius: f32,
+    color: u32,
+) {
+    if rw == 0 || rh == 0 {
+        return;
+    }
+    let col = color & 0x00FF_FFFF;
+    let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5).max(0.0);
+    let x0 = x.min(CMU_W);
+    let y0 = y.min(CMU_H);
+    let x1 = x.saturating_add(rw).min(CMU_W);
+    let y1 = y.saturating_add(rh).min(CMU_H);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    if r <= 0.5 {
+        fill_rect(fb, x, y, rw, rh, col);
+        return;
+    }
+
+    let cx = x as f32 + rw as f32 * 0.5;
+    let cy = y as f32 + rh as f32 * 0.5;
+    let hx = rw as f32 * 0.5 - r;
+    let hy = rh as f32 * 0.5 - r;
+    let r_ceil = (r.ceil() as usize).saturating_add(1);
+    let mid_y0 = y.saturating_add(r_ceil).min(y1);
+    let mid_y1 = y
+        .saturating_add(rh)
+        .saturating_sub(r_ceil)
+        .max(mid_y0)
+        .min(y1);
+    let mid_x0 = x.saturating_add(r_ceil).min(x1);
+    let mid_x1 = x
+        .saturating_add(rw)
+        .saturating_sub(r_ceil)
+        .max(mid_x0)
+        .min(x1);
+
+    for py in y0..y1 {
+        let row_off = py * CMU_W;
+        if py >= mid_y0 && py < mid_y1 {
+            fb[row_off + x0..row_off + x1].fill(col);
+            continue;
+        }
+        let fy = py as f32 + 0.5;
+        if mid_x0 < mid_x1 {
+            fb[row_off + mid_x0..row_off + mid_x1].fill(col);
+        }
+        for px in x0..mid_x0 {
+            let d = rounded_rect_sdf(px as f32 + 0.5, fy, cx, cy, hx, hy, r);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                fb[row_off + px] = col;
+            } else if cov > 0.0 {
+                fb[row_off + px] = blend_xrgb(fb[row_off + px], col, (cov * 255.0 + 0.5) as u8);
+            }
+        }
+        for px in mid_x1..x1 {
+            let d = rounded_rect_sdf(px as f32 + 0.5, fy, cx, cy, hx, hy, r);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                fb[row_off + px] = col;
+            } else if cov > 0.0 {
+                fb[row_off + px] = blend_xrgb(fb[row_off + px], col, (cov * 255.0 + 0.5) as u8);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_rounded_rect(
+    fb: &mut [u32],
+    x: usize,
+    y: usize,
+    rw: usize,
+    rh: usize,
+    radius: f32,
+    stroke_w: f32,
+    color: u32,
+) {
+    if rw == 0 || rh == 0 || stroke_w <= 0.0 {
+        return;
+    }
+    let col = color & 0x00FF_FFFF;
+    let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5).max(0.0);
+    let x0 = x.min(CMU_W);
+    let y0 = y.min(CMU_H);
+    let x1 = x.saturating_add(rw).min(CMU_W);
+    let y1 = y.saturating_add(rh).min(CMU_H);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let cx = x as f32 + rw as f32 * 0.5;
+    let cy = y as f32 + rh as f32 * 0.5;
+    let hx = rw as f32 * 0.5 - r;
+    let hy = rh as f32 * 0.5 - r;
+    let band = (r.max(stroke_w).ceil() as usize).saturating_add(2);
+    let edge = (stroke_w.ceil() as usize).saturating_add(2);
+
+    let top_end = y.saturating_add(band).min(y1);
+    let bot_start = y
+        .saturating_add(rh)
+        .saturating_sub(band)
+        .max(top_end)
+        .min(y1);
+    let left_end = x.saturating_add(edge).min(x1);
+    let right_start = x
+        .saturating_add(rw)
+        .saturating_sub(edge)
+        .max(left_end)
+        .min(x1);
+
+    let mut plot = |px: usize, py: usize| {
+        let d = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, cx, cy, hx, hy, r);
+        let outer = (0.5 - d).clamp(0.0, 1.0);
+        let inner = (0.5 - (d + stroke_w)).clamp(0.0, 1.0);
+        let cov = (outer - inner).clamp(0.0, 1.0);
+        if cov > 0.0 {
+            let idx = py * CMU_W + px;
+            fb[idx] = if cov >= 1.0 {
+                col
+            } else {
+                blend_xrgb(fb[idx], col, (cov * 255.0 + 0.5) as u8)
+            };
+        }
+    };
+
+    for py in y0..top_end {
+        for px in x0..x1 {
+            plot(px, py);
+        }
+    }
+    for py in top_end..bot_start {
+        for px in x0..left_end {
+            plot(px, py);
+        }
+        for px in right_start..x1 {
+            plot(px, py);
+        }
+    }
+    for py in bot_start..y1 {
+        for px in x0..x1 {
+            plot(px, py);
+        }
+    }
+}
+
+fn fill_circle_aa(fb: &mut [u32], cx: f32, cy: f32, r: f32, color: u32) {
+    let col = color & 0x00FF_FFFF;
+    let x0 = (cx - r - 1.5).floor().max(0.0) as usize;
+    let y0 = (cy - r - 1.5).floor().max(0.0) as usize;
+    let x1 = ((cx + r + 1.5).ceil() as usize).min(CMU_W);
+    let y1 = ((cy + r + 1.5).ceil() as usize).min(CMU_H);
+    for py in y0..y1 {
+        let dy = py as f32 + 0.5 - cy;
+        let row_off = py * CMU_W;
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                fb[row_off + px] = col;
+            } else if cov > 0.0 {
+                fb[row_off + px] = blend_xrgb(fb[row_off + px], col, (cov * 255.0 + 0.5) as u8);
+            }
+        }
+    }
+}
+
+fn draw_text_left(
+    fb: &mut [u32],
+    x: usize,
+    top_y: usize,
+    max_x: usize,
+    text: &str,
+    style: TextStyle,
+) -> f32 {
+    FontEngine::global().draw_text(fb, x, top_y, max_x, text, style)
+}
+
+fn draw_text_right(
+    fb: &mut [u32],
+    min_x: usize,
+    right_x: usize,
+    top_y: usize,
+    text: &str,
+    style: TextStyle,
+) {
+    let eng = FontEngine::global();
+    let w = eng.measure_width(text, style.cap_px, style.weight).ceil() as usize;
+    let x = right_x.saturating_sub(w).max(min_x);
+    eng.draw_text(fb, x, top_y, right_x, text, style);
+}
+
+fn draw_text_centered(
+    fb: &mut [u32],
+    rect: (usize, usize, usize, usize),
+    text: &str,
+    style: TextStyle,
+) {
+    let (box_x, box_y, box_w, box_h) = rect;
+    let eng = FontEngine::global();
+    let tw = eng.measure_width(text, style.cap_px, style.weight).round() as usize;
+    let tx = box_x + box_w.saturating_sub(tw) / 2;
+    let ty = box_y + box_h.saturating_sub(style.cap_px.round() as usize) / 2;
+    eng.draw_text(fb, tx, ty, box_x + box_w, text, style);
+}
+
+// ---------------------------------------------------------------------------
+// Simulated FMVSS 111 Reverse Camera Test Card & Waiting Splash
+// ---------------------------------------------------------------------------
+
 /// Render an authentic `800×480` simulated FMVSS 111 backup camera test card when `mzdd` owns
 /// `DRM_FAILOVER`.
 ///
@@ -138,22 +643,40 @@ pub fn apply_display_optics(fb: &mut [u32], snap: &MzdStateShm) {
 /// static perspective guidelines directly into the camera video feed (steering angle is shown
 /// live in the HUD telemetry strip rather than curving the camera's fixed guidelines).
 pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
-    let mut canvas = Canvas::new(fb, CMU_W, CMU_H);
-
     // Camera signal loss fail-safe (mirrors real mzdd ADV7182 no-signal black screen).
     if snap.camera_sig_state == CameraSignalState::NoSignal as u8 {
-        canvas.clear(0x0E1014);
-        canvas.fill_rect(0, 0, CMU_W, 44, 0x7A1818);
-        canvas.draw_text(
-            18,
-            14,
-            "REVERSE CAMERA FAILOVER - NO VIDEO SIGNAL",
-            2,
-            0xFFFFFF,
+        fb[..CMU_W * CMU_H].fill(0x0B0E14);
+        fill_rect(fb, 0, 0, CMU_W, 48, 0x8B1D24);
+        fill_circle_aa(fb, 26.0, 24.0, 5.5, 0xFFCDD2);
+        draw_text_left(
+            fb,
+            42,
+            15,
+            CMU_W - 20,
+            "Reverse Camera Failover  ·  No Video Signal",
+            TextStyle::bold(17.0, 0xFFFFFF),
         );
-        canvas.draw_rect(220, 175, 360, 120, 0xB83232);
-        canvas.draw_text(278, 210, "NO CAMERA SIGNAL", 2, 0xFFCCCC);
-        canvas.draw_text(244, 248, "CHECK SURROUNDINGS FOR SAFETY", 1, 0xCCCCCC);
+
+        fill_rounded_rect(fb, 170, 152, 460, 168, 16.0, 0x161922);
+        stroke_rounded_rect(fb, 170, 152, 460, 168, 16.0, 1.5, 0xC02A33);
+        draw_text_centered(
+            fb,
+            (170, 184, 460, 34),
+            "No Camera Signal",
+            TextStyle::bold(26.0, 0xFFCDD2),
+        );
+        draw_text_centered(
+            fb,
+            (170, 236, 460, 28),
+            "ADV7182 CVBS input is not locked",
+            TextStyle::regular(16.0, 0xB8C4D4),
+        );
+        draw_text_centered(
+            fb,
+            (170, 274, 460, 24),
+            "Check surroundings for safety",
+            TextStyle::bold(16.0, 0xF5D042),
+        );
         return;
     }
 
@@ -164,347 +687,186 @@ pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
     for (i, &col) in bars.iter().enumerate() {
         let x0 = (i * CMU_W) / bars.len();
         let x1 = ((i + 1) * CMU_W) / bars.len();
-        canvas.fill_rect(x0, 42, x1 - x0, 126, col);
+        fill_rect(fb, x0, 44, x1 - x0, 124, col);
     }
 
     // Lower simulated rear-view pavement gradient with subtle horizon divider
-    canvas.fill_rect(0, 168, CMU_W, 2, 0x10141C);
+    fill_rect(fb, 0, 168, CMU_W, 2, 0x10141C);
     for y in 170..CMU_H {
         let t = (y - 170) as u32;
         let shade = 26 + (t * 34 / 310);
         let row_col = (shade << 16) | ((shade + 3) << 8) | (shade + 8);
-        canvas.fill_rect(0, y, CMU_W, 1, row_col);
+        fill_rect(fb, 0, y, CMU_W, 1, row_col);
     }
     // Subtle road distance ticks
     for &dy in &[220usize, 285, 365] {
-        canvas.fill_rect(120, dy, CMU_W - 240, 2, 0x454D5C);
+        fill_rect(fb, 120, dy, CMU_W - 240, 2, 0x454D5C);
     }
 
-    // Static straight OEM Gen-1 perspective guidelines (Red = close, Yellow = mid, Green = far)
+    // Static straight OEM Gen-1 perspective guidelines (Red = close, Yellow = mid, Green = far),
+    // smoothly anti-aliased along horizontal edges so rails have zero stair-stepping.
     const CX: f32 = (CMU_W as f32) * 0.5;
-    for side in [-1.0f32, 1.0f32] {
-        for step in 0..234usize {
-            let frac = step as f32 / 234.0; // 0 = near bumper (y=445), 1 = far (y=211)
-            let y = 445 - step;
-            let half_w = 275.0 - frac * 150.0;
-            let x = (CX + side * half_w).round() as i32;
-            let col = if frac < 0.30 {
-                0xE53935 // Red danger zone (< 0.5 m)
-            } else if frac < 0.65 {
-                0xFBC02D // Yellow caution zone (~1.0 m)
-            } else {
-                0x43A047 // Green guidance zone (~2.0 m)
-            };
-            canvas.fill_rect((x - 3).max(0) as usize, y, 7, 2, col);
+    const RAIL_HALF_W: f32 = 3.5;
+    for y in 211usize..=444 {
+        let step = 445 - y;
+        let frac = step as f32 / 234.0;
+        let half_w = 275.0 - frac * 150.0;
+        let col = if frac < 0.30 {
+            0xE53935 // Red danger zone (< 0.5 m)
+        } else if frac < 0.65 {
+            0xFBC02D // Yellow caution zone (~1.0 m)
+        } else {
+            0x43A047 // Green guidance zone (~2.0 m)
+        };
+        let row_off = y * CMU_W;
+        for side in [-1.0f32, 1.0f32] {
+            let center_x = CX + side * half_w;
+            let px0 = (center_x - RAIL_HALF_W - 1.5).floor().max(0.0) as usize;
+            let px1 = ((center_x + RAIL_HALF_W + 1.5).ceil() as usize).min(CMU_W);
+            for px in px0..px1 {
+                let d = (px as f32 + 0.5 - center_x).abs() - RAIL_HALF_W;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov >= 1.0 {
+                    fb[row_off + px] = col;
+                } else if cov > 0.0 {
+                    fb[row_off + px] = blend_xrgb(fb[row_off + px], col, (cov * 255.0 + 0.5) as u8);
+                }
+            }
         }
     }
+
     // Static horizontal zone crossbars at 0.5 m (red) and 1.2 m (yellow)
-    let draw_crossbar = |c: &mut Canvas<'_>, frac: f32, col: u32| {
+    let draw_crossbar = |buf: &mut [u32], frac: f32, col: u32| {
         let y = (445.0 - frac * 234.0).round() as usize;
         let half_w = 275.0 - frac * 150.0;
         let x0 = (CX - half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
         let x1 = (CX + half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
         if x1 > x0 {
-            c.fill_rect(x0, y, x1 - x0, 4, col);
+            fill_rect(buf, x0, y, x1 - x0, 4, col);
         }
     };
-    draw_crossbar(&mut canvas, 0.28, 0xE53935);
-    draw_crossbar(&mut canvas, 0.63, 0xFBC02D);
+    draw_crossbar(fb, 0.28, 0xE53935);
+    draw_crossbar(fb, 0.63, 0xFBC02D);
 
-    // Top translucent-style dark HUD strip
+    // Top dark HUD strip with anti-aliased proportional Inter typography
     let steer_deg = (f32::from(snap.steering_deg_x10) * 0.1).round() as i32;
-    canvas.fill_rect(0, 0, CMU_W, 42, 0x10141C);
-    canvas.fill_rect(12, 10, 14, 22, 0xE53935);
-    canvas.draw_text(
-        34,
+    fill_rect(fb, 0, 0, CMU_W, 44, 0x10141C);
+    fill_circle_aa(fb, 22.0, 22.0, 5.5, 0xE53935);
+    let title_w = draw_text_left(
+        fb,
+        36,
         14,
-        "SIMULATED REVERSE CAMERA (DRM FAILOVER)",
-        2,
-        0xFFFFFF,
+        320,
+        "Reverse Camera",
+        TextStyle::bold(16.0, 0xF3F6FA),
     );
+    draw_text_left(
+        fb,
+        36 + title_w.round() as usize + 10,
+        15,
+        460,
+        "· DRM Failover",
+        TextStyle::regular(14.0, 0x9AA8BC),
+    );
+
     let sig_str = match snap.camera_sig_state {
-        2 => "LOCKED",
-        1 => "NO SIG",
-        _ => "AUTO",
+        2 => "Locked",
+        1 => "No Signal",
+        _ => "Auto",
     };
     let steer_str = if steer_deg == 0 {
-        "0D".to_string()
+        "0°".to_string()
     } else {
-        format!("{steer_deg:+}D")
+        format!("{steer_deg:+}°")
     };
-    let hud_right = format!("CAM:{sig_str} STR:{steer_str}");
-    let hud_w = Canvas::text_width(&hud_right, 1);
-    canvas.draw_text(
-        CMU_W.saturating_sub(hud_w + 14),
-        17,
+    let hud_right = format!("Camera: {sig_str} · Steering: {steer_str}");
+    draw_text_right(
+        fb,
+        460,
+        CMU_W - 16,
+        15,
         &hud_right,
-        1,
-        0x9AD8FF,
+        TextStyle::regular(14.5, 0x9AD8FF),
     );
 
     // Bottom FMVSS 111 safety banner
-    canvas.fill_rect(0, CMU_H - 34, CMU_W, 34, 0x10141C);
-    let safety_msg = "CHECK SURROUNDINGS FOR SAFETY";
-    let safety_x = CMU_W.saturating_sub(Canvas::text_width(safety_msg, 2)) / 2;
-    canvas.draw_text(safety_x, CMU_H - 24, safety_msg, 2, 0xF5D042);
+    fill_rect(fb, 0, CMU_H - 36, CMU_W, 36, 0x10141C);
+    draw_text_centered(
+        fb,
+        (0, CMU_H - 36, CMU_W, 36),
+        "Check surroundings for safety",
+        TextStyle::bold(16.5, 0xF5D042),
+    );
 }
 
 /// Render virtual CMU standby screen when `$MZD_SIM_DISPLAY_SHM` has `seq == 0`.
 pub fn render_waiting_screen(fb: &mut [u32], snap: &MzdStateShm) {
-    let mut canvas = Canvas::new(fb, CMU_W, CMU_H);
     let night = snap.is_night_mode();
-    let bg = if night { 0x0B0E14 } else { 0x141B26 };
-    let card = if night { 0x141923 } else { 0x1E2838 };
-    let accent = if night { 0xC83E3B } else { 0x3A8EF6 };
+    let bg = if night { 0x090D14 } else { 0x0E1522 };
+    let bar = if night { 0x101724 } else { 0x152033 };
+    let card = if night { 0x121A28 } else { 0x18253A };
+    let border = if night { 0x263A56 } else { 0x2D4B73 };
+    let accent = if night { 0x7DD3FC } else { 0x58A6FF };
 
-    canvas.clear(bg);
-    canvas.fill_rect(0, 0, CMU_W, 52, card);
-    canvas.fill_rect(0, 52, CMU_W, 3, accent);
-    canvas.draw_text(24, 18, "MZD-VM VIRTUAL CMU  800X480 @ 60 HZ", 2, 0xF0F4FA);
-
-    canvas.fill_rect(64, 118, 672, 224, card);
-    canvas.draw_rect(64, 118, 672, 224, accent);
-    canvas.draw_text(132, 156, "WAITING FOR GUEST FRAMEBUFFER", 2, 0xFFFFFF);
-    canvas.draw_text(
-        118,
-        204,
-        "MMAP $MZD_SIM_DISPLAY_SHM TO RENDER AT 800X480",
-        1,
-        0xA8B8D0,
+    fb[..CMU_W * CMU_H].fill(bg);
+    fill_rect(fb, 0, 0, CMU_W, 56, bar);
+    fill_rect(fb, 0, 56, CMU_W, 2, border);
+    draw_text_left(
+        fb,
+        24,
+        19,
+        460,
+        "Mazda Connect Gen-1  ·  Virtual CMU",
+        TextStyle::bold(18.0, 0xF3F6FA),
     );
+    draw_text_right(
+        fb,
+        480,
+        CMU_W - 24,
+        20,
+        "800×480 @ 60 Hz",
+        TextStyle::regular(16.0, 0x9EB0C8),
+    );
+
+    fill_rounded_rect(fb, 68, 114, 664, 260, 16.0, card);
+    stroke_rounded_rect(fb, 68, 114, 664, 260, 16.0, 1.5, border);
+
+    draw_text_centered(
+        fb,
+        (68, 148, 664, 34),
+        "Waiting for Guest Framebuffer",
+        TextStyle::bold(24.0, 0xFFFFFF),
+    );
+    draw_text_centered(
+        fb,
+        (68, 200, 664, 24),
+        "Memory-map $MZD_SIM_DISPLAY_SHM to render at 800×480",
+        TextStyle::regular(16.0, 0xA8B8D0),
+    );
+
+    fill_rect(fb, 112, 244, 576, 1, border);
+
     let telemetry = format!(
-        "VOL {}/{}   BL {}%   BAT {:.1}V   NIGHT:{}   ACC:{}",
+        "Volume {}/{}  ·  Backlight {}%  ·  {:.1} V  ·  Night: {}  ·  ACC: {}",
         snap.volume,
         snap.max_volume,
         snap.backlight_pct,
         f32::from(snap.battery_mv) / 1000.0,
-        if night { "ON" } else { "OFF" },
-        if snap.is_acc_on() { "ON" } else { "OFF" }
+        if night { "On" } else { "Off" },
+        if snap.is_acc_on() { "On" } else { "Off" }
     );
-    canvas.draw_text(118, 250, &telemetry, 1, 0x7ED0FF);
-    canvas.draw_text(
-        118,
-        292,
-        "TOGGLE REVERSE TO PREVIEW L1 DRM FAILOVER CAMERA",
-        1,
-        0xE6B85C,
+    draw_text_centered(
+        fb,
+        (68, 264, 664, 24),
+        &telemetry,
+        TextStyle::regular(15.5, accent),
     );
-}
-
-/// Lightweight bounds-checked `XRGB8888` software drawing canvas shared by `render.rs` and `gui.rs`.
-pub struct Canvas<'a> {
-    pub fb: &'a mut [u32],
-    pub w: usize,
-    pub h: usize,
-}
-
-impl<'a> Canvas<'a> {
-    pub fn new(fb: &'a mut [u32], w: usize, h: usize) -> Self {
-        Self { fb, w, h }
-    }
-
-    #[inline]
-    pub fn clear(&mut self, color: u32) {
-        self.fb[..self.w * self.h].fill(color & 0x00FF_FFFF);
-    }
-
-    #[inline]
-    pub fn put_pixel(&mut self, x: usize, y: usize, color: u32) {
-        if x < self.w && y < self.h {
-            self.fb[y * self.w + x] = color & 0x00FF_FFFF;
-        }
-    }
-
-    pub fn fill_rect(&mut self, x: usize, y: usize, rw: usize, rh: usize, color: u32) {
-        let c = color & 0x00FF_FFFF;
-        let x0 = x.min(self.w);
-        let y0 = y.min(self.h);
-        let x1 = x.saturating_add(rw).min(self.w);
-        let y1 = y.saturating_add(rh).min(self.h);
-        for row in y0..y1 {
-            self.fb[row * self.w + x0..row * self.w + x1].fill(c);
-        }
-    }
-
-    pub fn draw_rect(&mut self, x: usize, y: usize, rw: usize, rh: usize, color: u32) {
-        if rw == 0 || rh == 0 {
-            return;
-        }
-        self.fill_rect(x, y, rw, 2, color);
-        self.fill_rect(x, y + rh.saturating_sub(2), rw, 2, color);
-        self.fill_rect(x, y, 2, rh, color);
-        self.fill_rect(x + rw.saturating_sub(2), y, 2, rh, color);
-    }
-
-    pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, color: u32) {
-        let r2 = r * r;
-        let y0 = (cy - r).max(0);
-        let y1 = (cy + r).min((self.h as i32) - 1);
-        let x0 = (cx - r).max(0);
-        let x1 = (cx + r).min((self.w as i32) - 1);
-        let c = color & 0x00FF_FFFF;
-        for py in y0..=y1 {
-            let dy = py - cy;
-            let dy2 = dy * dy;
-            let row_off = (py as usize) * self.w;
-            for px in x0..=x1 {
-                let dx = px - cx;
-                if dx * dx + dy2 <= r2 {
-                    self.fb[row_off + px as usize] = c;
-                }
-            }
-        }
-    }
-
-    pub fn draw_circle_ring(&mut self, cx: i32, cy: i32, r: i32, thickness: i32, color: u32) {
-        let r_out2 = r * r;
-        let r_in = (r - thickness).max(0);
-        let r_in2 = r_in * r_in;
-        let y0 = (cy - r).max(0);
-        let y1 = (cy + r).min((self.h as i32) - 1);
-        let x0 = (cx - r).max(0);
-        let x1 = (cx + r).min((self.w as i32) - 1);
-        let c = color & 0x00FF_FFFF;
-        for py in y0..=y1 {
-            let dy = py - cy;
-            let dy2 = dy * dy;
-            let row_off = (py as usize) * self.w;
-            for px in x0..=x1 {
-                let dx = px - cx;
-                let d2 = dx * dx + dy2;
-                if d2 <= r_out2 && d2 >= r_in2 {
-                    self.fb[row_off + px as usize] = c;
-                }
-            }
-        }
-    }
-
-    pub fn draw_line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: u32) {
-        let dx = (x1 - x0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        loop {
-            if x0 >= 0 && y0 >= 0 {
-                self.put_pixel(x0 as usize, y0 as usize, color);
-                self.put_pixel((x0 + 1) as usize, y0 as usize, color);
-            }
-            if x0 == x1 && y0 == y1 {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x0 += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y0 += sy;
-            }
-        }
-    }
-
-    /// Blit an `800×480` source buffer onto `(dst_x, dst_y)` of this canvas.
-    pub fn blit(&mut self, dst_x: usize, dst_y: usize, src: &[u32], sw: usize, sh: usize) {
-        let copy_w = sw.min(self.w.saturating_sub(dst_x));
-        let copy_h = sh.min(self.h.saturating_sub(dst_y));
-        for row in 0..copy_h {
-            let s_off = row * sw;
-            let d_off = (dst_y + row) * self.w + dst_x;
-            self.fb[d_off..d_off + copy_w].copy_from_slice(&src[s_off..s_off + copy_w]);
-        }
-    }
-
-    /// Draw crisp uppercase/ASCII 5×7 bitmap text at integer scale (`1`, `2`, `3`, ...).
-    pub fn draw_text(&mut self, x: usize, y: usize, text: &str, scale: usize, color: u32) {
-        let s = scale.max(1);
-        let mut cx = x;
-        for ch in text.bytes() {
-            let glyph = glyph_5x7(ch.to_ascii_uppercase());
-            for (row, &bits) in glyph.iter().enumerate() {
-                for col in 0..5usize {
-                    if (bits & (1 << (4 - col))) != 0 {
-                        self.fill_rect(cx + col * s, y + row * s, s, s, color);
-                    }
-                }
-            }
-            cx = cx.saturating_add(6 * s);
-        }
-    }
-
-    pub fn text_width(text: &str, scale: usize) -> usize {
-        if text.is_empty() {
-            return 0;
-        }
-        let s = scale.max(1);
-        text.len() * 6 * s - s
-    }
-}
-
-/// Crisp 5×7 bitmap glyphs (5 bits per row, MSB = left column).
-fn glyph_5x7(ch: u8) -> [u8; 7] {
-    match ch {
-        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        b'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        b'2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        b'3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
-        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
-        b'/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-        b'%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
-        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        b'[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
-        b']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
-        b'$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
-        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-        b'@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
-        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        b'?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
-        b'#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
-        b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-        b'>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
-        b'^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
-        b'|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        _ => [0x00; 7],
-    }
+    draw_text_centered(
+        fb,
+        (68, 314, 664, 24),
+        "Toggle Reverse to preview Layer-1 DRM failover camera",
+        TextStyle::regular(15.5, 0xF5C25C),
+    );
 }
 
 #[cfg(test)]
@@ -512,15 +874,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_gui_and_render_glyphs_are_defined() {
-        for ch in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,:/-+=%()[]$_@!?#<>^|" {
-            assert_ne!(
-                glyph_5x7(*ch),
-                [0u8; 7],
-                "missing 5x7 bitmap glyph for '{}'",
-                *ch as char
+    fn inter_font_renders_proportional_anti_aliased_glyphs() {
+        let eng = FontEngine::global();
+        for weight in [FontWeight::Regular, FontWeight::Bold] {
+            let w_wide = eng.measure_width("W", 18.0, weight);
+            let w_narrow = eng.measure_width("i", 18.0, weight);
+            assert!(
+                w_wide > w_narrow * 2.0,
+                "Inter {weight:?} must be proportional (W={w_wide}, i={w_narrow})"
             );
         }
+
+        let mut probe = vec![0u32; CMU_W * CMU_H];
+        draw_text_left(
+            &mut probe,
+            20,
+            20,
+            400,
+            "Reverse 18°",
+            TextStyle::bold(18.0, 0xFFFFFF),
+        );
+        let aa_shades = probe
+            .iter()
+            .filter(|&&px| px != 0 && px != 0xFFFFFF)
+            .count();
+        assert!(
+            aa_shades >= 30,
+            "expected smooth anti-aliased pixels on Inter camera label, got {aa_shades}"
+        );
     }
 
     #[test]
@@ -566,6 +947,25 @@ mod tests {
             &fb0[0..42 * CMU_W],
             &fb28[0..42 * CMU_W],
             "HUD telemetry strip must still update with live steering angle"
+        );
+    }
+
+    #[test]
+    fn reverse_hud_labels_have_generous_separation_at_widest_values() {
+        let eng = FontEngine::global();
+        let left_end = 36.0
+            + eng.measure_width("Reverse Camera", 16.0, FontWeight::Bold)
+            + 10.0
+            + eng.measure_width("· DRM Failover", 14.0, FontWeight::Regular);
+        let right_w = eng.measure_width(
+            "Camera: No Signal · Steering: -45°",
+            14.5,
+            FontWeight::Regular,
+        );
+        let right_start = (CMU_W - 16) as f32 - right_w;
+        assert!(
+            right_start - left_end >= 60.0,
+            "Reverse HUD labels too close: left_end={left_end:.1}, right_start={right_start:.1}"
         );
     }
 }

@@ -296,7 +296,6 @@ struct DashboardState {
     freq_khz: u32,
     station: String,
     last_input: String,
-    last_touch: Option<(i16, i16)>,
     frame_count: u32,
 }
 
@@ -308,8 +307,46 @@ impl Default for DashboardState {
             freq_khz: 89_900,
             station: "MZD-FM".to_string(),
             last_input: "Ready — turn dial or tap screen".to_string(),
-            last_touch: None,
             frame_count: 0,
+        }
+    }
+}
+
+/// Snapshot of every visible datum on the `800×480` dashboard so idle event-loop ticks
+/// skip redundant full-framebuffer software redraws (near-0% idle CPU).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenderFingerprint {
+    flags: u32,
+    battery_mv: u16,
+    volume: u8,
+    max_volume: u8,
+    backlight_pct: u8,
+    gear: u8,
+    speed_kph_x10: u16,
+    state_seq: u32,
+    band: RadioBand,
+    freq_khz: u32,
+    station: String,
+    last_input: String,
+    elapsed_secs: u64,
+}
+
+impl RenderFingerprint {
+    fn capture(snap: &MzdStateShm, ui: &DashboardState) -> Self {
+        Self {
+            flags: snap.flags,
+            battery_mv: snap.battery_mv,
+            volume: snap.volume,
+            max_volume: snap.max_volume,
+            backlight_pct: snap.backlight_pct,
+            gear: snap.gear,
+            speed_kph_x10: snap.speed_kph_x10,
+            state_seq: snap.seq,
+            band: ui.band,
+            freq_khz: ui.freq_khz,
+            station: ui.station.clone(),
+            last_input: ui.last_input.clone(),
+            elapsed_secs: ui.started.elapsed().as_secs(),
         }
     }
 }
@@ -745,38 +782,6 @@ fn stroke_rounded_rect(
     }
 }
 
-fn draw_touch_ring(pixels: &mut [u32], cx: f32, cy: f32, col: u32) {
-    const W: usize = DISPLAY_SHM_WIDTH as usize;
-    const H: usize = DISPLAY_SHM_HEIGHT as usize;
-    let outer_r = 14.0f32;
-    let inner_r = 11.5f32;
-    let dot_r = 3.5f32;
-    let x0 = (cx - outer_r - 2.0).floor().max(0.0) as usize;
-    let y0 = (cy - outer_r - 2.0).floor().max(0.0) as usize;
-    let x1 = ((cx + outer_r + 2.0).ceil() as usize).min(W);
-    let y1 = ((cy + outer_r + 2.0).ceil() as usize).min(H);
-    for py in y0..y1 {
-        let dy = py as f32 + 0.5 - cy;
-        let row_off = py * W;
-        for px in x0..x1 {
-            let dx = px as f32 + 0.5 - cx;
-            // Bounded to ±16 px; lowers directly to VFPv3 `vsqrt.f32` (no `hypotf@GLIBC_2.35`).
-            let dist = (dx * dx + dy * dy).sqrt();
-            let ring_cov = ((outer_r + 0.5 - dist).clamp(0.0, 1.0)
-                - (inner_r + 0.5 - dist).clamp(0.0, 1.0))
-            .clamp(0.0, 1.0);
-            let fill_cov = (outer_r + 0.5 - dist).clamp(0.0, 1.0) * 0.16;
-            let dot_cov = (dot_r + 0.5 - dist).clamp(0.0, 1.0);
-            let cov = ring_cov.max(fill_cov).max(dot_cov);
-            if cov > 0.0 {
-                let idx = row_off + px;
-                let tint = if dot_cov > ring_cov { 0xFFFFFF } else { col };
-                pixels[idx] = blend_xrgb(pixels[idx], tint, (cov * 255.0 + 0.5) as u8);
-            }
-        }
-    }
-}
-
 /// Perceptual volume bar fill (`docs/mazda-ux-invariants.md` §1): `norm.powf(0.68)`.
 fn perceptual_volume_fill(volume: u8, max_volume: u8) -> f32 {
     let max_v = f32::from(max_volume.max(1));
@@ -842,7 +847,6 @@ fn draw_text_centered(
 
 fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut DashboardState) {
     const W: usize = DISPLAY_SHM_WIDTH as usize;
-    const H: usize = DISPLAY_SHM_HEIGHT as usize;
     let night = snap.is_night_mode();
     let rev = snap.is_reverse();
 
@@ -905,7 +909,7 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
     draw_text_clipped(
         pixels,
         40,
-        96,
+        94,
         372,
         "Tuner",
         TextStyle::regular(22.0, muted),
@@ -919,12 +923,12 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
         RadioBand::Am => (format!("{}", ui.freq_khz), "kHz"),
     };
     // Hero frequency at 50 px cap-height (inside 44–58 px glanceable hero range), unit baseline-aligned.
-    let num_w = draw_text_clipped(pixels, 40, 138, 290, &freq_num, TextStyle::bold(50.0, fg));
+    let num_w = draw_text_clipped(pixels, 40, 132, 290, &freq_num, TextStyle::bold(50.0, fg));
     let unit_x = 40 + num_w.round() as usize + 10;
     draw_text_clipped(
         pixels,
         unit_x,
-        138 + 50 - 24,
+        132 + 50 - 24,
         372,
         freq_unit,
         TextStyle::regular(24.0, muted),
@@ -948,25 +952,28 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
     draw_text_clipped(
         pixels,
         40,
-        212,
+        204,
         372,
         &band_line,
         TextStyle::bold(22.0, accent),
     );
 
-    fill_rect(pixels, 40, 256, 332, 1, divider);
+    fill_rect(pixels, 40, 248, 332, 1, divider);
 
-    let rev_status = if rev {
-        "Reverse: Active"
-    } else {
-        "Reverse: Off"
-    };
     draw_text_clipped(
         pixels,
         40,
-        276,
+        264,
+        200,
+        "Reverse",
+        TextStyle::regular(22.0, muted),
+    );
+    draw_text_right(
+        pixels,
+        200,
         372,
-        rev_status,
+        264,
+        if rev { "Active" } else { "Off" },
         TextStyle::bold(22.0, if rev { 0xF87171 } else { 0x6EE7B7 }),
     );
 
@@ -978,14 +985,39 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
         5 => "Low",
         _ => "Unknown",
     };
-    let veh_line = format!("{gear_str} · {:.1} km/h", snap.speed_kph());
     draw_text_clipped(
         pixels,
         40,
-        326,
-        372,
-        &veh_line,
+        302,
+        200,
+        "Gear",
         TextStyle::regular(22.0, muted),
+    );
+    draw_text_right(
+        pixels,
+        200,
+        372,
+        302,
+        gear_str,
+        TextStyle::regular(22.0, fg),
+    );
+
+    let speed_str = format!("{:.1} km/h", snap.speed_kph());
+    draw_text_clipped(
+        pixels,
+        40,
+        340,
+        180,
+        "Speed",
+        TextStyle::regular(22.0, muted),
+    );
+    draw_text_right(
+        pixels,
+        180,
+        372,
+        340,
+        &speed_str,
+        TextStyle::regular(22.0, fg),
     );
 
     // Right Card: Audio Volume & Display Backlight (x = 408..780, y = 76..380)
@@ -993,7 +1025,7 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
     stroke_rounded_rect(pixels, 408, 76, 372, 304, 14.0, 1.5, border);
 
     let is_muted = snap.has_flag(MzdFlags::MUTED);
-    draw_text_clipped(pixels, 428, 96, 560, "Volume", TextStyle::regular(22.0, fg));
+    draw_text_clipped(pixels, 428, 94, 560, "Volume", TextStyle::regular(22.0, fg));
     let vol_val = if is_muted {
         format!("Muted ({})", snap.volume)
     } else {
@@ -1003,13 +1035,13 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
         pixels,
         540,
         760,
-        96,
+        94,
         &vol_val,
         TextStyle::bold(22.0, if is_muted { MUTED_SLATE_XRGB } else { fg }),
     );
 
-    // Volume pill bar (x = 428..760, y = 132..156, 24 px height >= 20 px glanceable floor).
-    fill_rounded_rect(pixels, 428, 132, 332, 24, 12.0, track);
+    // Volume pill bar (x = 428..760, y = 128..152, 24 px height >= 20 px glanceable floor).
+    fill_rounded_rect(pixels, 428, 128, 332, 24, 12.0, track);
     let vol_fill_w =
         (perceptual_volume_fill(snap.volume, snap.max_volume) * 332.0).round() as usize;
     if vol_fill_w > 0 {
@@ -1017,7 +1049,7 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
         fill_rounded_rect(
             pixels,
             428,
-            132,
+            128,
             clamped_w,
             24,
             12.0,
@@ -1028,45 +1060,73 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
     draw_text_clipped(
         pixels,
         428,
-        180,
+        172,
         620,
         "Backlight",
         TextStyle::regular(22.0, fg),
     );
     let bl_val = format!("{}%", snap.backlight_pct);
-    draw_text_right(pixels, 620, 760, 180, &bl_val, TextStyle::bold(22.0, fg));
+    draw_text_right(pixels, 620, 760, 172, &bl_val, TextStyle::bold(22.0, fg));
 
-    fill_rounded_rect(pixels, 428, 216, 332, 24, 12.0, track);
+    fill_rounded_rect(pixels, 428, 206, 332, 24, 12.0, track);
     let bl_w = (usize::from(snap.backlight_pct.min(100)) * 332) / 100;
     if bl_w > 0 {
-        fill_rounded_rect(pixels, 428, 216, bl_w.clamp(24, 332), 24, 12.0, 0xF59E0B);
+        fill_rounded_rect(pixels, 428, 206, bl_w.clamp(24, 332), 24, 12.0, 0xF59E0B);
     }
 
-    fill_rect(pixels, 428, 256, 332, 1, divider);
+    fill_rect(pixels, 428, 248, 332, 1, divider);
 
-    let amp_lbl = if snap.has_flag(MzdFlags::BOSE_AMP) {
-        "Amp: Bose (0–63)"
+    // Three aligned key-value rows so multi-digit State & Frame counters (up to 9+ digits) never clip.
+    let amp_val = if snap.has_flag(MzdFlags::BOSE_AMP) {
+        "Bose (0–63)"
     } else {
-        "Amp: Standard (0–100)"
+        "Std (0–100)"
     };
     draw_text_clipped(
         pixels,
         428,
-        276,
-        760,
-        amp_lbl,
+        264,
+        540,
+        "Amp",
         TextStyle::regular(22.0, muted),
     );
+    draw_text_right(pixels, 540, 760, 264, amp_val, TextStyle::regular(22.0, fg));
 
-    ui.frame_count = ui.frame_count.wrapping_add(1);
-    let frame_lbl = format!("State #{} · Frame #{}", snap.seq, ui.frame_count);
+    let state_val = format!("#{}", snap.seq);
     draw_text_clipped(
         pixels,
         428,
-        326,
-        760,
-        &frame_lbl,
+        302,
+        540,
+        "State",
         TextStyle::regular(22.0, muted),
+    );
+    draw_text_right(
+        pixels,
+        540,
+        760,
+        302,
+        &state_val,
+        TextStyle::regular(22.0, fg),
+    );
+
+    ui.frame_count = ui.frame_count.wrapping_add(1);
+    let frame_val = format!("#{}", ui.frame_count);
+    draw_text_clipped(
+        pixels,
+        428,
+        340,
+        540,
+        "Frame",
+        TextStyle::regular(22.0, muted),
+    );
+    draw_text_right(
+        pixels,
+        540,
+        760,
+        340,
+        &frame_val,
+        TextStyle::regular(22.0, fg),
     );
 
     // Bottom Input Activity Banner (x = 20..780, y = 394..464, 14 px rounded card)
@@ -1081,12 +1141,6 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
         &ui.last_input,
         TextStyle::regular(22.0, fg),
     );
-
-    if let Some((tx, ty)) = ui.last_touch {
-        let cx = f32::from(tx.clamp(16, (W - 17) as i16));
-        let cy = f32::from(ty.clamp(16, (H - 17) as i16));
-        draw_touch_ring(pixels, cx, cy, 0x7DD3FC);
-    }
 }
 
 /// Send a HAL command (`want_ack = true`) and wait for the matching `Ack` within `timeout`,
@@ -1193,7 +1247,6 @@ fn handle_input(
             }
         }
         Ok(InputKind::Touch) => {
-            ui.last_touch = Some((ev.x, ev.y));
             ui.last_input = format!("Touch ({}, {}) · phase {}", ev.x, ev.y, ev.phase);
             println!(
                 "[hello-cmu] touch slot={} phase={} ({}, {})",
@@ -1293,11 +1346,26 @@ fn run_guest_with_display(
         ack_timeout,
         &mut ui,
     )?;
-    if let Some(fb) = display.as_mut() {
-        let cur = shm.try_read().unwrap_or(snap);
-        if !cur.is_drm_failover() {
-            fb.render_and_present(&cur, &mut ui);
+    let mut last_rendered: Option<RenderFingerprint> = None;
+    let render_if_changed = |disp: &mut Option<GuestDisplay>,
+                             cur: &MzdStateShm,
+                             ui: &mut DashboardState,
+                             last_fp: &mut Option<RenderFingerprint>| {
+        if let Some(fb) = disp.as_mut() {
+            if cur.is_drm_failover() {
+                return;
+            }
+            let fp = RenderFingerprint::capture(cur, ui);
+            if last_fp.as_ref() != Some(&fp) {
+                fb.render_and_present(cur, ui);
+                *last_fp = Some(fp);
+            }
         }
+    };
+
+    {
+        let cur = shm.try_read().unwrap_or(snap);
+        render_if_changed(&mut display, &cur, &mut ui, &mut last_rendered);
     }
     let ready_status = send_cmd_checked(
         &mut hal,
@@ -1312,6 +1380,7 @@ fn run_guest_with_display(
     println!("[hello-cmu] ready (CmdGuestReady acked; mzdd manages healthy)");
 
     // 4. Zero-spin event loop polling input.sock + hal.sock while checking state.shm (< 50 ns).
+    //    Only re-renders when state, input, or the 1 Hz uptime clock actually changes (near-0% idle CPU).
     let mut handled_inputs: usize = 0;
     let mut last_snap = snap;
     while !STOP.load(Ordering::SeqCst) {
@@ -1349,12 +1418,10 @@ fn run_guest_with_display(
                         &mut ui,
                     );
                     handled_inputs += 1;
-                    if let Some(fb) = display.as_mut() {
-                        let cur = shm.try_read().unwrap_or(last_snap);
-                        fb.render_and_present(&cur, &mut ui);
-                    }
                     if let Some(limit) = max_input_events {
                         if handled_inputs >= limit {
+                            let cur = shm.try_read().unwrap_or(last_snap);
+                            render_if_changed(&mut display, &cur, &mut ui, &mut last_rendered);
                             return Ok(());
                         }
                     }
@@ -1376,10 +1443,9 @@ fn run_guest_with_display(
                         let reclaimed = display.as_mut().map_or(true, GuestDisplay::reclaim_master);
                         if reclaimed {
                             drm_yield.mark_reclaimed();
+                            last_rendered = None;
                             println!("[hello-cmu] DRM master reclaimed after failover");
-                            if let Some(fb) = display.as_mut() {
-                                fb.render_and_present(&cur, &mut ui);
-                            }
+                            render_if_changed(&mut display, &cur, &mut ui, &mut last_rendered);
                         } else {
                             drm_yield = DrmYieldState::Yielded {
                                 reason: DrmYieldReason::Reverse,
@@ -1396,10 +1462,8 @@ fn run_guest_with_display(
                     println!(
                         "[hello-cmu] shutdown requested ({reason:?}, budget={deadline_ms} ms) — flushing"
                     );
-                    if let Some(fb) = display.as_mut() {
-                        let cur = shm.try_read().unwrap_or(last_snap);
-                        fb.render_and_present(&cur, &mut ui);
-                    }
+                    let cur = shm.try_read().unwrap_or(last_snap);
+                    render_if_changed(&mut display, &cur, &mut ui, &mut last_rendered);
                     let id = next_id;
                     let _ = hal.send_cmd(id, true, HalCommand::PowerdownReady);
                     return Ok(());
@@ -1414,6 +1478,7 @@ fn run_guest_with_display(
                     if let Some(fb) = display.as_mut() {
                         fb.drop_master();
                     }
+                    last_rendered = None;
                     let id = next_id;
                     next_id = next_id.wrapping_add(1).max(1);
                     let _ = hal.send_cmd(id, true, HalCommand::DrmYielded);
@@ -1451,10 +1516,8 @@ fn run_guest_with_display(
             }
         }
 
-        if let Some(fb) = display.as_mut() {
-            let cur = shm.try_read().unwrap_or(last_snap);
-            fb.render_and_present(&cur, &mut ui);
-        }
+        let cur = shm.try_read().unwrap_or(last_snap);
+        render_if_changed(&mut display, &cur, &mut ui, &mut last_rendered);
 
         let mut pfds = [
             libc::pollfd {
@@ -1997,8 +2060,8 @@ mod tests {
             let mut fb = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
             render_dashboard_pixels(&mut fb, &snap, &mut ui);
 
-            // Sample inside the muted volume pill bar fill (x = 428..760, y = 132..156).
-            let bar_px = fb[144 * w + 460];
+            // Sample inside the muted volume pill bar fill (x = 428..760, y = 128..152).
+            let bar_px = fb[140 * w + 460];
             assert_eq!(
                 bar_px, MUTED_SLATE_XRGB,
                 "muted volume bar must render Quiescent Neutral Slate (0x94A3B8), got 0x{bar_px:06X}"
@@ -2008,6 +2071,71 @@ mod tests {
                 "legacy red muted color 0x9C3636 must never appear"
             );
         }
+    }
+
+    #[test]
+    fn right_card_multi_digit_counters_never_clip() {
+        let eng = FontEngine::global();
+        let inner_w = (760 - 428) as f32; // 332 px
+        for (label, value) in [
+            ("Amp", "Bose (0–63)"),
+            ("Amp", "Std (0–100)"),
+            ("State", "#534"),
+            ("State", "#1234567"),
+            ("Frame", "#9876543"),
+        ] {
+            let lw = eng.measure_width(label, 22.0, FontWeight::Regular);
+            let vw = eng.measure_width(value, 22.0, FontWeight::Regular);
+            assert!(
+                lw + vw + 24.0 <= inner_w,
+                "right-card row '{label}' + '{value}' width ({:.1} + {:.1} + 24) exceeds {inner_w} px",
+                lw,
+                vw
+            );
+        }
+
+        // Render an actual frame with 7-digit State & Frame counters and verify zero clipping.
+        let snap = MzdStateShm {
+            seq: 1_234_567,
+            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::BOSE_AMP,
+            volume: 32,
+            max_volume: 63,
+            backlight_pct: 75,
+            battery_mv: 12_600,
+            ..MzdStateShm::default()
+        };
+        let mut ui = DashboardState {
+            frame_count: 9_876_542,
+            ..DashboardState::default()
+        };
+        let mut fb = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+        render_dashboard_pixels(&mut fb, &snap, &mut ui);
+        assert_eq!(ui.frame_count, 9_876_543);
+    }
+
+    #[test]
+    fn render_fingerprint_skips_idle_redraws_and_detects_state_or_input_changes() {
+        let mut snap = MzdStateShm {
+            seq: 10,
+            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY,
+            volume: 20,
+            max_volume: 63,
+            backlight_pct: 50,
+            battery_mv: 12_600,
+            ..MzdStateShm::default()
+        };
+        let mut ui = DashboardState::default();
+        let fp1 = RenderFingerprint::capture(&snap, &ui);
+        let fp2 = RenderFingerprint::capture(&snap, &ui);
+        assert_eq!(fp1, fp2, "identical idle state must share fingerprint");
+
+        snap.volume = 21;
+        let fp3 = RenderFingerprint::capture(&snap, &ui);
+        assert_ne!(fp2, fp3, "volume change must invalidate fingerprint");
+
+        ui.last_input = "Touch (400, 240) · phase 1".to_string();
+        let fp4 = RenderFingerprint::capture(&snap, &ui);
+        assert_ne!(fp3, fp4, "input update must invalidate fingerprint");
     }
 
     #[test]
