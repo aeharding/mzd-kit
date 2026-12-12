@@ -8,6 +8,9 @@
   <strong>Build a personalized, ground-up OS for your Gen-1 Mazda — safely, from your laptop.</strong>
 </p>
 
+> [!WARNING]
+> **Not ready for public testing:** mzd-kit and Greenlight are still under active development. Please give us a few weeks.
+
 <p align="center">
   <a href="https://aeharding.github.io/mzd-kit/"><strong>Docs &amp; Showcase</strong></a> ·
   <a href="https://crates.io/crates/mzd-protocol"><code>mzd-protocol</code></a> ·
