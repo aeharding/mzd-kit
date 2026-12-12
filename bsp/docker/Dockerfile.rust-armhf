@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Pinned Debian 12 (Bookworm) ARMv7-A hard-float + static musl Rust & C/C++ cross-builder
 # for reproducible mzd-kit Layer-1 daemons (mzdd, mzdctl, mzd-check, mzd-persist, mzd-boot,
-# greenlight-boot, option-a2-ffx00, mzd-vpu, mzd-cam).
+# mzd-carrier, option-a2-ffx00, mzd-vpu, mzd-cam).
 
 FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
 

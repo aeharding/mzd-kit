@@ -4,7 +4,7 @@
 //!
 //! - On Linux (`#[cfg(target_os = "linux")]`), [`LinuxPlatform`] talks directly to
 //!   sysfs Reverse GPIO (`/sys/class/gpio/Reverse/value` or `/sys/class/gpio/gpio43/value`,
-//!   unexporting GPIO 43 immediately if `greenlight-boot` itself exported it so stock
+//!   unexporting GPIO 43 immediately if `mzd-carrier` itself exported it so stock
 //!   `cmu_io`/`vim_app` never sees `-EBUSY`), Linux `evdev` (`O_NONBLOCK` + `EVIOCGKEY`),
 //!   `sync()` + `mount(MS_REMOUNT | MS_RDONLY)` on `/tmp/mnt/data_persist` (with RW
 //!   restore on failed kexec or late Reverse abort), and `SYS_init_module` (ARM EABI #128,
@@ -25,8 +25,8 @@ use crate::stager::{
 use crate::stager::{HDR_MAP_BYTES, StagingRegion, USER_VADDR_LIMIT_32};
 use crate::state::state_file_path;
 use crate::vault::{
-    DEFAULT_VAULT_CACHE_FILENAME, MAX_VAULT_HANDOFF_BYTES, PHYS_VAULT, load_vault_cache_file,
-    zeroize_bytes,
+    DEFAULT_VAULT_CACHE_FILENAME, LEGACY_VAULT_CACHE_FILENAME, MAX_VAULT_HANDOFF_BYTES, PHYS_VAULT,
+    load_vault_cache_file, zeroize_bytes,
 };
 #[cfg(target_os = "linux")]
 use crate::vault::{VaultPackSources, collect_vault_bundle};
@@ -52,7 +52,7 @@ fn read_bounded_to_string(path: &Path, max_bytes: u64) -> io::Result<String> {
 
 /// Verified handoff payload passed to [`ChainloadPlatform::kexec_load_module`].
 ///
-/// `greenlight-boot` pins the verified `zImage || dtb` payload in userspace RAM, publishes
+/// `mzd-carrier` pins the verified `zImage || dtb` payload in userspace RAM, publishes
 /// the 32-byte `"GLK2"` handoff descriptor at `0x37ff1000` via
 /// [`ChainloadPlatform::stage_kernel_cached_v2`], and passes the tiny ~6 KiB `oc_kexec_jump.ko`
 /// in `module_bytes` to `SYS_init_module`. The target kernel consumes bootargs from DTB
@@ -185,7 +185,7 @@ pub struct PlatformConfig {
     /// Writable stock mountpoint to remount read-only before kexec.
     pub quiesce_mount_path: PathBuf,
     /// Optional `CMUBOOT` boot directory whose containing non-root mountpoint is strictly
-    /// remounted read-only before kexec (populated automatically by `greenlight-boot boot`).
+    /// remounted read-only before kexec (populated automatically by `mzd-carrier boot`).
     pub boot_mount_path: Option<PathBuf>,
     /// Allow `EBUSY` fallback (`FIFREEZE` + double `sync()`) on `quiesce_mount_path` when a stock
     /// daemon already holds an open writable fd (e.g. Stock Mazda `sm_svclauncher` `reflash.log`
@@ -205,8 +205,9 @@ pub struct PlatformConfig {
     /// (`/dev/galcore`, `/dev/graphics/galcore`, `/dev/mxc_vpu`) userspace clients so GC2000/VPU
     /// AXI bursts drain idle before `oc_kexec_jump.ko` asserts PU reset & GPC power-gate.
     pub proc_dir: PathBuf,
-    /// Optional explicit pre-packed `<8 KiB` `GLV1` vault cache file (`greenlight-vault.bin`).
-    /// When `None`, `stage_vault_for_boot` auto-checks `<boot_dir>/greenlight-vault.bin`.
+    /// Optional explicit pre-packed `<8 KiB` `GLV1` vault cache file (`mzd-vault.bin`).
+    /// When `None`, `stage_vault_for_boot` auto-checks `<boot_dir>/mzd-vault.bin`
+    /// (falling back read-only to legacy `<boot_dir>/greenlight-vault.bin`).
     pub vault_file: Option<PathBuf>,
     /// Optional `GL_DATA` directory to pack into `<8 KiB` `GLV1` RAM vault if no pre-packed
     /// `vault_file` is present.
@@ -229,6 +230,8 @@ impl Default for PlatformConfig {
             reverse_active_low: true,
             explicit_reverse_polarity: false,
             escape_flag_paths: vec![
+                PathBuf::from("/tmp/mzd-escape-hatch"),
+                PathBuf::from("/run/mzd-escape-hatch"),
                 PathBuf::from("/tmp/greenlight-escape-hatch"),
                 PathBuf::from("/run/greenlight-escape-hatch"),
             ],
@@ -1594,7 +1597,9 @@ impl ChainloadPlatform for LinuxPlatform {
         match hatch {
             EscapeHatch::None => Ok(false),
             EscapeHatch::HoldBack => {
-                if std::env::var("GREENLIGHT_ESCAPE_HATCH").as_deref() == Ok("1") {
+                if std::env::var("MZD_ESCAPE_HATCH").as_deref() == Ok("1")
+                    || std::env::var("GREENLIGHT_ESCAPE_HATCH").as_deref() == Ok("1")
+                {
                     return Ok(true);
                 }
                 if self.cfg.escape_flag_paths.iter().any(|p| p.exists()) {
@@ -1698,12 +1703,16 @@ impl ChainloadPlatform for LinuxPlatform {
     fn stage_vault_for_boot(&mut self, boot_dir: &Path) -> Result<usize, PlatformError> {
         let mut resolved_blob: Option<Vec<u8>> = None;
 
-        // 1. Explicit `--vault-file` or `<boot_dir>/greenlight-vault.bin` on FAT32 CMUBOOT.
-        let file_cand = self
-            .cfg
-            .vault_file
-            .clone()
-            .unwrap_or_else(|| boot_dir.join(DEFAULT_VAULT_CACHE_FILENAME));
+        // 1. Explicit `--vault-file` or `<boot_dir>/mzd-vault.bin` (with read-only legacy fallback).
+        let file_cand = self.cfg.vault_file.clone().unwrap_or_else(|| {
+            let primary = boot_dir.join(DEFAULT_VAULT_CACHE_FILENAME);
+            if primary.exists() {
+                primary
+            } else {
+                let legacy = boot_dir.join(LEGACY_VAULT_CACHE_FILENAME);
+                if legacy.exists() { legacy } else { primary }
+            }
+        });
         if file_cand.exists() {
             match load_vault_cache_file(&file_cand) {
                 Ok(b) => resolved_blob = Some(b),
@@ -1881,7 +1890,9 @@ impl ChainloadPlatform for HostStubPlatform {
         match hatch {
             EscapeHatch::None => Ok(false),
             EscapeHatch::HoldBack => {
-                if std::env::var("GREENLIGHT_ESCAPE_HATCH").as_deref() == Ok("1") {
+                if std::env::var("MZD_ESCAPE_HATCH").as_deref() == Ok("1")
+                    || std::env::var("GREENLIGHT_ESCAPE_HATCH").as_deref() == Ok("1")
+                {
                     return Ok(true);
                 }
                 Ok(self.cfg.escape_flag_paths.iter().any(|p| p.exists()))
@@ -2259,7 +2270,7 @@ pub struct MockPlatform {
     pub last_kexec_bytes: Option<Vec<u8>>,
     pub last_kexec_cmdline: Option<String>,
     pub last_kexec_params: Option<String>,
-    /// Populated by `stage_vault_for_boot()` when `<boot_dir>/greenlight-vault.bin` is present.
+    /// Populated by `stage_vault_for_boot()` when `<boot_dir>/mzd-vault.bin` (or legacy fallback) is present.
     pub mock_vault_blob: Option<Vec<u8>>,
     /// Held alive across `kexec_load_module()` in `GLK2` v2 cached mode (dropped on `clear_staged_kernel`).
     pub mock_pinned_v2_payload: Option<AlignedStagePayload>,
@@ -2384,7 +2395,13 @@ impl ChainloadPlatform for MockPlatform {
     }
 
     fn stage_vault_for_boot(&mut self, boot_dir: &Path) -> Result<usize, PlatformError> {
-        let cand = boot_dir.join(DEFAULT_VAULT_CACHE_FILENAME);
+        let primary = boot_dir.join(DEFAULT_VAULT_CACHE_FILENAME);
+        let cand = if primary.exists() {
+            primary
+        } else {
+            let legacy = boot_dir.join(LEGACY_VAULT_CACHE_FILENAME);
+            if legacy.exists() { legacy } else { primary }
+        };
         let blob = if cand.exists() {
             load_vault_cache_file(&cand).ok()
         } else {

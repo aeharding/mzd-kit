@@ -612,7 +612,9 @@ elif [ -r /var/lib/mzd/cprxd/homekit.bin ]; then
 else
   echo "HOMEKIT_SHA=ABSENT"
 fi
-if [ -r /mnt/cmuboot/greenlight-vault.bin ]; then
+if [ -r /mnt/cmuboot/mzd-vault.bin ]; then
+  echo "VAULT_SHA=$(sha256sum /mnt/cmuboot/mzd-vault.bin | awk '{print $1}')"
+elif [ -r /mnt/cmuboot/greenlight-vault.bin ]; then
   echo "VAULT_SHA=$(sha256sum /mnt/cmuboot/greenlight-vault.bin | awk '{print $1}')"
 else
   echo "VAULT_SHA=ABSENT"

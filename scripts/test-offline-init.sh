@@ -161,9 +161,9 @@ fi
 if grep -Fq 'release/mzd-persist /preview/mzd-persist' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
     && grep -Fq 'bt-addr --index 0' "${INIT_DIR}/lib-runtime.sh" \
     && grep -Fq '0008-bluetooth-hci-ll-fast-baud-fw-download.patch' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
-    pass "#41/#47/#50: build-base-image.sh stages mzd-persist + 0008 hci_ll patch and lib-runtime.sh uses native greenlight-boot bt-addr"
+    pass "#41/#47/#50: build-base-image.sh stages mzd-persist + 0008 hci_ll patch and lib-runtime.sh uses native mzd-carrier bt-addr"
 else
-    fail "#41/#47/#50: missing mzd-persist, 0008 patch, or native greenlight-boot bt-addr wiring"
+    fail "#41/#47/#50: missing mzd-persist, 0008 patch, or native mzd-carrier bt-addr wiring"
 fi
 
 if [ ! -e "${REPO_DIR}/bsp/mazda-gen1/patches/0007-bluetooth-hci-ldisc-ti-set-bdaddr.patch" ] \
@@ -420,10 +420,10 @@ for bad_dev in /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk1p1 /dev/mtdblock0; do
 done
 
 # ---------------------------------------------------------------------------
-# 6. Real End-to-End settle-boot.sh + Real greenlight-boot Integration
+# 6. Real End-to-End settle-boot.sh + Real mzd-carrier Integration
 # ---------------------------------------------------------------------------
-echo "[6/18] Real greenlight-boot settle gating & atomic state reset"
-BOOT_BIN="${CARGO_TARGET_DIR:-${REPO_DIR}/target}/debug/greenlight-boot"
+echo "[6/18] Real mzd-carrier settle gating & atomic state reset"
+BOOT_BIN="${CARGO_TARGET_DIR:-${REPO_DIR}/target}/debug/mzd-carrier"
 if [ ! -x "$BOOT_BIN" ]; then
     if ! command -v cargo >/dev/null 2>&1; then
         for cargo_dir in "${HOME}/.cargo/bin" /opt/homebrew/opt/rustup/bin /usr/local/opt/rustup/bin; do
@@ -433,7 +433,7 @@ if [ ! -x "$BOOT_BIN" ]; then
             fi
         done
     fi
-    cargo build --manifest-path "${REPO_DIR}/Cargo.toml" -p mzd-carrier --bin greenlight-boot --quiet
+    cargo build --manifest-path "${REPO_DIR}/Cargo.toml" -p mzd-carrier --bin mzd-carrier --quiet
 fi
 
 ART_MOCK="${TMP_ROOT}/artifacts"
@@ -501,11 +501,11 @@ else
 fi
 rm -f "$HEALTH_MOCK"
 
-# 7c: Legitimate regular health file -> real greenlight-boot settle succeeds & resets attempts to 2!
+# 7c: Legitimate regular health file -> real mzd-carrier settle succeeds & resets attempts to 2!
 printf 'status=healthy\nmode=kodo_gles2\nvip_acks=3\nwdi_kicks=2\n' > "$HEALTH_MOCK"
 if MZD_HEALTH_FILE="$HEALTH_MOCK" MZD_SETTLED_STAMP="$SETTLED_MOCK" MZD_SETTLE_TIMEOUT_S=2 MZD_BOOT_BIN="$BOOT_BIN" \
     sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
-    pass "settle-boot.sh invokes real greenlight-boot settle when healthy"
+    pass "settle-boot.sh invokes real mzd-carrier settle when healthy"
 else
     fail "settle-boot.sh failed on healthy daemon"
 fi
@@ -561,20 +561,20 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 9. Cold-Boot WL1285Q BD_ADDR Programming via Native `greenlight-boot bt-addr` (#47/#50)
+# 9. Cold-Boot WL1285Q BD_ADDR Programming via Native `mzd-carrier bt-addr` (#47/#50)
 # ---------------------------------------------------------------------------
-echo "[8/18] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
+echo "[8/18] sync_bt_public_addr native mzd-carrier bt-addr wiring (cold, warm, wlan0-1 fallback)"
 
-if "$BOOT_BIN" --help 2>&1 | grep -Fq "greenlight-boot bt-addr"; then
-    pass "#47/#50: real greenlight-boot supports native bt-addr subcommand"
+if "$BOOT_BIN" --help 2>&1 | grep -Fq "mzd-carrier bt-addr"; then
+    pass "#47/#50: real mzd-carrier supports native bt-addr subcommand"
 else
-    fail "#47/#50: real greenlight-boot missing bt-addr subcommand"
+    fail "#47/#50: real mzd-carrier missing bt-addr subcommand"
 fi
 
 BT_ADDR_LOG="${TMP_ROOT}/bt-pubaddr-calls.log"
 cat > "${TMP_ROOT}/mock-boot-btaddr.sh" << EOF
 #!/bin/sh
-echo "greenlight-boot \$*" >> "$BT_ADDR_LOG"
+echo "mzd-carrier \$*" >> "$BT_ADDR_LOG"
 changed="\${MOCK_BT_CHANGED:-1}"
 mac=""
 for a in "\$@"; do mac="\$a"; done
@@ -589,8 +589,8 @@ sync_out="$(MOCK_BT_CHANGED=1 MZD_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" MZD
     sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'" </dev/null)"
 if printf '%s\n' "$sync_out" | grep -Fq "BT_ADDR_OK: index=0 addr=11:22:33:44:55:66 changed=1" \
     && printf '%s\n' "$sync_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=11:22:33:44:55:66 target=11:22:33:44:55:66" \
-    && grep -Fq "greenlight-boot bt-addr --index 0 --timeout-ms 3000 11:22:33:44:55:66" "$BT_ADDR_LOG"; then
-    pass "#47/#50: cold boot invokes greenlight-boot bt-addr with bonded adapter MAC and emits BT_BDADDR_PROGRAMMED"
+    && grep -Fq "mzd-carrier bt-addr --index 0 --timeout-ms 3000 11:22:33:44:55:66" "$BT_ADDR_LOG"; then
+    pass "#47/#50: cold boot invokes mzd-carrier bt-addr with bonded adapter MAC and emits BT_BDADDR_PROGRAMMED"
 else
     fail "#47/#50: unexpected cold bt-addr output='$sync_out' log='$(cat "$BT_ADDR_LOG")'"
 fi
@@ -610,9 +610,9 @@ fi
 : > "$BT_ADDR_LOG"
 fb_out="$(MOCK_BT_CHANGED=1 MZD_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" MZD_BT_TEST_NO_SLEEP=1 \
     sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'" </dev/null)"
-if grep -Fq "greenlight-boot bt-addr --index 0 --timeout-ms 3000 02:00:5E:00:53:37" "$BT_ADDR_LOG" \
+if grep -Fq "mzd-carrier bt-addr --index 0 --timeout-ms 3000 02:00:5E:00:53:37" "$BT_ADDR_LOG" \
     && printf '%s\n' "$fb_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=02:00:5E:00:53:37 target=02:00:5E:00:53:37"; then
-    pass "#47/#50/Drive #2: empty BlueZ fallback passes dual-boot-isolated LAA wlan0 MAC - 1 to native greenlight-boot bt-addr"
+    pass "#47/#50/Drive #2: empty BlueZ fallback passes dual-boot-isolated LAA wlan0 MAC - 1 to native mzd-carrier bt-addr"
 else
     fail "#47/#50/Drive #2: unexpected LAA wlan0-1 fallback output='$fb_out' log='$(cat "$BT_ADDR_LOG")'"
 fi
@@ -654,7 +654,7 @@ if grep -Fq 'export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache' "${INIT_
     && grep -Fq 'init_cold_gpio_safety /sys/class/gpio' "${INIT_DIR}/init" \
     && grep -Fq 'run_early_wdi_kicker /sys/class/gpio /run/mzd/healthy' "${INIT_DIR}/init" \
     && grep -Fq 'while [ "$i" -lt 800 ]; do' "${INIT_DIR}/init" \
-    && grep -Fq 'unpack_cmuboot_vault_file /mnt/cmuboot/greenlight-vault.bin' "${INIT_DIR}/init" \
+    && grep -Fq 'unpack_cmuboot_vault_file /mnt/cmuboot/mzd-vault.bin' "${INIT_DIR}/init" \
     && grep -Fq '/bin/sh </dev/console >/dev/console 2>&1' "${INIT_DIR}/init"; then
     pass "#46: /init wires cold GPIO safety, early WDI kicker, 8s persist-ready, CMUBOOT vault, Mesa cache & UART2 shell"
 else
@@ -692,9 +692,9 @@ printf 'untouched\n' > "${GPIO_MOCK}/gpio84/value"
 sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_early_wdi_kicker '${GPIO_MOCK}' '${WDI_HEALTH}' 0 5 0"
 assert_eq "$(cat "${GPIO_MOCK}/gpio84/value")" "untouched" "#46: run_early_wdi_kicker yields cleanly once regular healthy marker exists"
 
-# 11c: unpack_cmuboot_vault_file unpacks a real <8192 B greenlight-vault.bin via real greenlight-boot!
+# 11c: unpack_cmuboot_vault_file unpacks a real <8192 B mzd-vault.bin via real mzd-carrier!
 VDATA_REAL="${TMP_ROOT}/cmuboot-vdata"
-VOUT_BIN="${TMP_ROOT}/cmuboot-greenlight-vault.bin"
+VOUT_BIN="${TMP_ROOT}/cmuboot-mzd-vault.bin"
 VRUN_DST="${TMP_ROOT}/cmuboot-run"
 VBT_DST="${TMP_ROOT}/cmuboot-bt"
 VCP_DST="${TMP_ROOT}/cmuboot-cp"
@@ -706,7 +706,7 @@ printf 'AA:BB:CC:DD:EE:11\n' > "${VDATA_REAL}/last_paired_iphone_mac"
 VOUT_SZ="$(wc -c < "$VOUT_BIN" | tr -d ' \t\r\n')"
 if [ "$VOUT_SZ" -gt 16 ] && [ "$VOUT_SZ" -lt 8192 ] \
     && MZD_BOOT_BIN="$BOOT_BIN" TMPDIR="$TMP_ROOT" sh -c ". '${INIT_DIR}/lib-runtime.sh'; unpack_cmuboot_vault_file '${VOUT_BIN}' '${VRUN_DST}' '${VBT_DST}' '${VCP_DST}'"; then
-    pass "#46: unpack_cmuboot_vault_file unpacked real ${VOUT_SZ} B (<8192 B) CMUBOOT vault via greenlight-boot"
+    pass "#46: unpack_cmuboot_vault_file unpacked real ${VOUT_SZ} B (<8192 B) CMUBOOT vault via mzd-carrier"
 else
     fail "#46: unpack_cmuboot_vault_file failed on real ${VOUT_SZ} B CMUBOOT vault"
 fi
@@ -2033,7 +2033,7 @@ D8_LOCK="${D8_ROOT}/usb-fat32.lock"
 D8_CALLS="${D8_ROOT}/persist-calls.log"
 D8_LOG="${D8_ROOT}/persist-init.log"
 mkdir -p "$D8_USB" "$D8_RUN" "$D8_BZ" "$D8_CP" "$D8_MNT"
-touch "${D8_USB}/cmu-boot.toml" "${D8_USB}/greenlight-boot"
+touch "${D8_USB}/cmu-boot.toml" "${D8_USB}/mzd-carrier"
 
 # 20a: run_with_usb_fat32_lock mutual exclusion (holder blocks contender -> returns 75!)
 sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_with_usb_fat32_lock '${D8_LOCK}' 2 sleep 1" &

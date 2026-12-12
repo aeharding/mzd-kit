@@ -322,13 +322,20 @@ while IFS= read -r s; do
     sh -n "${s}" || fail "sh -n failed: ${s}"
   fi
 done < <(find "${CODE_DIRS[@]}" -type f -name '*.sh' | sort)
-HOOK_SH="${ROOT_DIR}/boot/usb-bootstrapper/greenlight-bootstrap-hook.sh"
-if [[ -f "${HOOK_SH}" ]]; then
-  if awk '!/^[[:space:]]*#/ && (/grep[[:space:]]+-[A-Za-z]*[FxE]/ || /head[[:space:]]+-c/)' "${HOOK_SH}" | grep -q .; then
-    fail "BusyBox 1.20 incompatible grep -F/-x/-E or head -c in ${HOOK_SH}"
+for bs_sh in \
+  "${ROOT_DIR}/boot/usb-bootstrapper/mzd-bootstrap-hook.sh" \
+  "${ROOT_DIR}/boot/usb-bootstrapper/mzd-bootstrap.sh"; do
+  if [[ ! -f "${bs_sh}" ]]; then
+    fail "Missing required mzd-boot bootstrapper script: ${bs_sh#"${ROOT_DIR}/"}"
+  elif awk '!/^[[:space:]]*#/ && (/grep[[:space:]]+-[A-Za-z]*[FxE]/ || /head[[:space:]]+-c/)' "${bs_sh}" | grep -q .; then
+    fail "BusyBox 1.20 incompatible grep -F/-x/-E or head -c in ${bs_sh#"${ROOT_DIR}/"}"
   else
-    pass "greenlight-bootstrap-hook.sh passes BusyBox 1.20 POSIX lint"
+    pass "$(basename "${bs_sh}") passes BusyBox 1.20 POSIX lint"
   fi
+done
+LEGACY_BS_LEFT="$(find "${ROOT_DIR}/boot" -type f -name 'greenlight-bootstrap*' 2>/dev/null || true)"
+if [[ -n "${LEGACY_BS_LEFT}" ]]; then
+  fail "Legacy greenlight-bootstrap* file(s) still present in boot/: ${LEGACY_BS_LEFT}"
 fi
 pass "All ${SH_COUNT} shell script(s) pass syntax check"
 
@@ -955,9 +962,9 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 12. Strict Layer-1 / Layer-2 HAL Decoupling Boundary
+# 12. Strict Layer-0 (boot/) OS-Agnostic & Layer-1 / Layer-2 HAL Decoupling Boundary
 # ---------------------------------------------------------------------------
-echo "[12/20] Strict Layer-1 / Layer-2 HAL decoupling boundary"
+echo "[12/20] Strict Layer-0 (boot/) OS-agnostic & Layer-1 / Layer-2 HAL decoupling boundary"
 HAL_BOUNDARY_BAD=0
 MANIFESTS_SCANNED=0
 while IFS= read -r manifest; do
@@ -989,6 +996,146 @@ elif [[ ${HAL_BOUNDARY_BAD} -eq 0 ]]; then
   pass "All ${MANIFESTS_SCANNED} decoupled crate manifest(s) stay cleanly isolated from board-specific HAL crates"
 fi
 
+BOOT_DECOUPLE_BAD=0
+if [[ ! -f "${ROOT_DIR}/Cargo.lock" ]]; then
+  fail "Missing workspace Cargo.lock for Layer-0 boot/ OS-agnostic dependency audit in [12/20]"
+  BOOT_DECOUPLE_BAD=$((BOOT_DECOUPLE_BAD + 1))
+elif ! command -v python3 >/dev/null 2>&1; then
+  fail "python3 is required for Layer-0 boot/ OS-agnostic dependency audit in [12/20]"
+  BOOT_DECOUPLE_BAD=$((BOOT_DECOUPLE_BAD + 1))
+else
+  BOOT_LOCK_OUT="" ; BOOT_LOCK_RC=0
+  BOOT_LOCK_OUT="$(python3 -B - "${ROOT_DIR}/Cargo.lock" << 'BOOT_LOCK_PYEOF'
+import re, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+pkgs = {}
+for block in text.split("[[package]]")[1:]:
+    m_name = re.search(r'^name = "([^"]+)"', block, re.M)
+    if not m_name:
+        continue
+    name = m_name.group(1)
+    deps = []
+    m_deps = re.search(r'^dependencies = \[(.*?)\]', block, re.M | re.S)
+    if m_deps:
+        for d in re.findall(r'"([^"]+)"', m_deps.group(1)):
+            deps.append(d.split()[0])
+    pkgs.setdefault(name, set()).update(deps)
+boot_crates = (
+    "mzd-boot-layout",
+    "mzd-boot-kexec",
+    "mzd-boot-cli",
+    "mzd-carrier",
+    "mzd-option-a2-ffx00",
+)
+zero_ext_crates = ("mzd-boot-layout", "mzd-boot-kexec", "mzd-boot-cli")
+banned = {
+    "mzdd", "mzdd-core", "mzdd-sim", "mzd-hal-mazda-gen1",
+    "mzd-protocol", "mzd-display", "mzd-dmabuf-egl",
+    "mzd-pack", "mzd-check", "mzd-vm", "mzdctl", "mzd-persist", "libmzd",
+    "serde", "serde_json", "serde_core", "serde_derive",
+}
+bad_hits = []
+for root in boot_crates:
+    if root not in pkgs:
+        bad_hits.append(f"{root}:missing_from_cargo_lock")
+        continue
+    seen = set()
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for nxt in pkgs.get(cur, ()):
+            stack.append(nxt)
+    found = sorted(c for c in seen if c in banned or c.startswith("mzd-hal-"))
+    if found:
+        bad_hits.append(f"{root}:banned({','.join(found)})")
+    if root in zero_ext_crates:
+        ext = sorted(c for c in seen if c not in set(zero_ext_crates))
+        if ext:
+            bad_hits.append(f"{root}:external_deps({','.join(ext)})")
+if bad_hits:
+    print("BAD:" + " ".join(bad_hits))
+    sys.exit(1)
+print(f"OK:{len(boot_crates)}")
+BOOT_LOCK_PYEOF
+  )" || BOOT_LOCK_RC=$?
+  if [[ ${BOOT_LOCK_RC} -ne 0 ]]; then
+    fail "Layer-0 boot/ Cargo.lock closure violates OS-agnostic / zero-dep boundary: ${BOOT_LOCK_OUT}"
+    BOOT_DECOUPLE_BAD=$((BOOT_DECOUPLE_BAD + 1))
+  fi
+fi
+
+for safe_boot_src in \
+  "boot/crates/mzd-boot-layout/src/lib.rs" \
+  "boot/crates/mzd-boot-kexec/src/sha256.rs" \
+  "boot/crates/mzd-boot-kexec/src/manifest.rs" \
+  "boot/crates/mzd-boot-kexec/src/fdt.rs" \
+  "boot/crates/mzd-boot-kexec/src/toob.rs" \
+  "boot/crates/mzd-boot-kexec/src/zimage.rs" \
+  "boot/crates/mzd-boot-cli/src/main.rs"; do
+  if ! grep -Fq '#![forbid(unsafe_code)]' "${ROOT_DIR}/${safe_boot_src}"; then
+    fail "Layer-0 module ${safe_boot_src} missing mandatory #![forbid(unsafe_code)]"
+    BOOT_DECOUPLE_BAD=$((BOOT_DECOUPLE_BAD + 1))
+  fi
+done
+
+if ! grep -Eq '^name[[:space:]]*=[[:space:]]*"mzd-carrier"' "${ROOT_DIR}/boot/crates/mzd-carrier/Cargo.toml" \
+   || grep -Eq 'name[[:space:]]*=[[:space:]]*"greenlight[-_]boot"' "${ROOT_DIR}/boot/crates/mzd-carrier/Cargo.toml"; then
+  fail "boot/crates/mzd-carrier/Cargo.toml must build neutral mzd-carrier lib/bin (not greenlight-boot)"
+  BOOT_DECOUPLE_BAD=$((BOOT_DECOUPLE_BAD + 1))
+fi
+
+BOOT_RUNTIME_HITS=0
+BOOT_RUNTIME_SCANNED=0
+while IFS= read -r bfile; do
+  [[ -z "${bfile}" ]] && continue
+  BOOT_RUNTIME_SCANNED=$((BOOT_RUNTIME_SCANNED + 1))
+  rel="${bfile#"${ROOT_DIR}/"}"
+  if [[ "${bfile}" == *.rs ]]; then
+    HITS="$(awk '
+      BEGIN { in_bc = 0 }
+      {
+        line = $0; out = ""
+        while (length(line) > 0) {
+          if (in_bc) {
+            idx = index(line, "*/")
+            if (idx == 0) { line = "" } else { line = substr(line, idx + 2); in_bc = 0 }
+          } else {
+            idx_lc = index(line, "//"); idx_bc = index(line, "/*")
+            if (idx_lc > 0 && (idx_bc == 0 || idx_lc < idx_bc)) { out = out substr(line, 1, idx_lc - 1); line = "" }
+            else if (idx_bc > 0) { out = out substr(line, 1, idx_bc - 1); line = substr(line, idx_bc + 2); in_bc = 1 }
+            else { out = out line; line = "" }
+          }
+        }
+        if (out ~ /(^|[^A-Za-z0-9_])(mzdd|libmzd)([^A-Za-z0-9_]|$)|\/run\/mzd\/(hal\.sock|state\.shm|input\.sock)/) {
+          printf "%d:%s\n", NR, out
+        }
+      }
+    ' "${bfile}")"
+  else
+    HITS="$(awk '!/^[[:space:]]*#/ && (/(^|[^A-Za-z0-9_])(mzdd|libmzd)([^A-Za-z0-9_]|$)|\/run\/mzd\/(hal\.sock|state\.shm|input\.sock)/) { printf "%d:%s\n", NR, $0 }' "${bfile}")"
+  fi
+  if [[ -n "${HITS}" ]]; then
+    fail "Layer-0 boot/ runtime file ${rel} references mzdd/libmzd (/run/mzd/*): ${HITS%%$'\n'*}"
+    BOOT_RUNTIME_HITS=$((BOOT_RUNTIME_HITS + 1))
+    BOOT_DECOUPLE_BAD=$((BOOT_DECOUPLE_BAD + 1))
+  fi
+done < <({
+  find "${ROOT_DIR}/boot/crates" -path '*/src/*.rs' -type f
+  find "${ROOT_DIR}/boot/usb-bootstrapper" -maxdepth 1 -name '*.sh' -type f
+} | sort)
+
+if [[ ${BOOT_RUNTIME_SCANNED} -eq 0 ]]; then
+  fail "Fail-closed: 0 Layer-0 boot/ runtime source files scanned in [12/20]"
+  BOOT_DECOUPLE_BAD=$((BOOT_DECOUPLE_BAD + 1))
+fi
+
+if [[ ${BOOT_DECOUPLE_BAD} -eq 0 ]]; then
+  pass "All 5 Layer-0 boot/ crates & ${BOOT_RUNTIME_SCANNED} runtime file(s) have zero mzdd/libmzd/SDK coupling (mzd-boot-* zero-dep & #![forbid(unsafe_code)])"
+fi
+
 # ---------------------------------------------------------------------------
 # 13. FMVSS 111 Reverse Interlock & Zero-Copy VPU/Camera ABI Locks
 # ---------------------------------------------------------------------------
@@ -1014,7 +1161,7 @@ if [[ -f "${VPU_CPP}" ]]; then
   fi
 fi
 if grep -Fq 'EXIT_DEFERRED_ON_REVERSE' "${ROOT_DIR}/boot/crates/mzd-boot-cli/src/main.rs" \
-   && grep -Fq 'is_reverse_clear' "${ROOT_DIR}/boot/usb-bootstrapper/greenlight-bootstrap-hook.sh"; then
+   && grep -Fq 'is_reverse_clear' "${ROOT_DIR}/boot/usb-bootstrapper/mzd-bootstrap-hook.sh"; then
   pass "FMVSS 111 Reverse interlock present in mzd-boot CLI and Stock bootstrap hook"
 else
   fail "Missing FMVSS 111 Reverse interlock in mzd-boot CLI or bootstrap hook"

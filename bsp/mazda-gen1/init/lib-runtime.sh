@@ -484,12 +484,12 @@ run_with_usb_fat32_lock() {
 
 # Boot-time on-demand FAT32 Live-USB persistence bootstrap (1-partition FAT32 Live USB):
 #   1. Acquires shared `/run/mzd-init/usb-fat32.lock` inside `mzd-persist` and mounts
-#      `boot_dev` strictly RO (<20 ms) to verify removable USB + `cmu-boot.toml` + `greenlight-boot`
+#      `boot_dev` strictly RO (<20 ms) to verify removable USB + `cmu-boot.toml` + `mzd-carrier`
 #      and restore on-disk `greenlight-data/` (`wifi_psk`, `timezone`, `last_paired_iphone_mac`,
 #      `vaults/bluez.vault`, `vaults/carplay-homekit.vault`) when Stage-1 RAM vault did not already
 #      complete restore (`vault_complete == 0`).
 #   2. On first boot ever (when `<run_dir>/wifi-psk` is still absent), performs ONE brief `rw,sync`
-#      burst via `mzd-persist wifi-psk --live-usb` to pin CSPRNG WPA2-PSK + `greenlight-vault.bin`
+#      burst via `mzd-persist wifi-psk --live-usb` to pin CSPRNG WPA2-PSK + `mzd-vault.bin`
 #      across restarts and immediately unmounts!
 #   3. ONLY after verification & first-boot PSK pinning succeed, atomically publishes `boot_dev` to
 #      `<run_dir>/live-usb-dev`.
@@ -619,7 +619,7 @@ ensure_atomic_wifi_psk() {
 
 # Discover the most recently paired iPhone Bluetooth MAC for Warm Fast-Connect (#3 / #41).
 # Sources (highest priority first):
-#   1. ${MZD_INIT_RUN_DIR:-/run/mzd-init}/last-bt-mac (pre-staged RAM vault from greenlight-boot)
+#   1. ${MZD_INIT_RUN_DIR:-/run/mzd-init}/last-bt-mac (pre-staged RAM vault from mzd-carrier)
 #   2. ${CPRX_STATE_DIR:-/var/lib/mzd/cprxd}/bt-last.txt & /var/lib/greenlight/carplay/bt-last.txt
 #   3. <data_dir>/greenlight-data/last_paired_iphone_mac (plain single MAC)
 #   4. <data_dir>/greenlight-data/carplay_pairings.glp (highest last_seen_epoch_s with bt_mac)
@@ -792,15 +792,15 @@ find_expected_bt_adapter_mac() {
     return 1
 }
 
-# Deterministically program TI WL1285Q BD_ADDR via in-tree `greenlight-boot bt-addr` (#47/#50):
+# Deterministically program TI WL1285Q BD_ADDR via in-tree `mzd-carrier bt-addr` (#47/#50):
 #   1. Resolve expected Mazda adapter BD_ADDR (/var/lib/bluetooth bonded dir or wlan0 MAC - 1).
-#   2. Invoke pure-libc AF_BLUETOOTH MGMT helper `greenlight-boot bt-addr --index 0 --timeout-ms 3000 <MAC>`
+#   2. Invoke pure-libc AF_BLUETOOTH MGMT helper `mzd-carrier bt-addr --index 0 --timeout-ms 3000 <MAC>`
 #      (handles absent hci0 poll, HCI_UNCONFIGURED serdev, configured HCI_AUTO_OFF, and warm 0 ms no-op
 #      with zero btmgmt/libreadline/libtinfo/mkfifo dependencies!).
 sync_bt_public_addr() {
     s_bluez_dir="${1:-/var/lib/bluetooth}"
     s_wlan_addr="${2:-/sys/class/net/wlan0/address}"
-    s_boot_bin="${MZD_BOOT_BIN:-/bin/greenlight-boot}"
+    s_boot_bin="${MZD_BOOT_BIN:-/bin/mzd-carrier}"
     s_no_sleep="${MZD_BT_TEST_NO_SLEEP:-0}"
 
     [ -x "$s_boot_bin" ] || return 0
@@ -894,7 +894,8 @@ read_fat_label() {
 }
 
 # Strictly read-only probe checking whether a FAT16/FAT32 removable partition holds a
-# valid Greenlight Live-CD / CMUBOOT root (regular non-symlink cmu-boot.toml AND greenlight-boot).
+# valid mzd-boot Live-CD / CMUBOOT root (regular non-symlink cmu-boot.toml AND mzd-carrier,
+# or legacy greenlight-boot).
 # Overridable via MZD_CMUBOOT_PROBE_CMD in offline unit tests (never mounts when non-block mock).
 probe_fat_has_cmuboot() {
     pf_dev="$1"
@@ -912,15 +913,16 @@ probe_fat_has_cmuboot() {
     fi
     pf_ok=1
     if [ -f "$pf_mnt/cmu-boot.toml" ] && [ ! -L "$pf_mnt/cmu-boot.toml" ] \
-        && [ -f "$pf_mnt/greenlight-boot" ] && [ ! -L "$pf_mnt/greenlight-boot" ]; then
+        && { { [ -f "$pf_mnt/mzd-carrier" ] && [ ! -L "$pf_mnt/mzd-carrier" ]; } \
+             || { [ -f "$pf_mnt/greenlight-boot" ] && [ ! -L "$pf_mnt/greenlight-boot" ]; }; }; then
         pf_ok=0
     fi
     umount "$pf_mnt" 2>/dev/null || umount -l "$pf_mnt" 2>/dev/null || true
     return "$pf_ok"
 }
 
-# Discover the 1-partition FAT32 Greenlight Live USB (`CMUBOOT` label or unlabeled FAT16/FAT32
-# containing regular non-symlink `cmu-boot.toml` + `greenlight-boot`) AND any separate removable
+# Discover the 1-partition FAT32 mzd-boot Live USB (`CMUBOOT` label or unlabeled FAT16/FAT32
+# containing regular non-symlink `cmu-boot.toml` + `mzd-carrier`) AND any separate removable
 # USB media partition (strictly excluding MZD_BOOT_DISK so Live USB never collides with /mnt/usb,
 # and strictly scanning USB /dev/sd* so internal eMMC /dev/mmcblk* is NEVER touched).
 # Usage: discover_storage_partitions [/dev] [probe_seen_file]
@@ -945,7 +947,7 @@ discover_storage_partitions() {
 
     # Pass 1b (unlabeled Live-USB stick, e.g. "NO NAME"): probe removable /dev/sd* FAT partitions
     # strictly RO once (with optional negative-cache seen file so music sticks are never re-mounted)
-    # looking for regular non-symlink cmu-boot.toml + greenlight-boot at root.
+    # looking for regular non-symlink cmu-boot.toml + mzd-carrier at root.
     if [ -z "$MZD_BOOT_DEV" ]; then
         for dev in "$dev_dir"/sd[a-z][0-9]* "$dev_dir"/sd[a-z]; do
             [ -e "$dev" ] || continue
@@ -1094,15 +1096,15 @@ run_early_wdi_kicker() {
     done
 }
 
-# Unpack a regular, non-symlink CMUBOOT/greenlight-vault.bin (<= 8192 B) under Direct-IBC
-# where Stage-1 RAM vault handoff (0x37ff2000) did not run.
+# Unpack a regular, non-symlink CMUBOOT/mzd-vault.bin (or legacy greenlight-vault.bin, <= 8192 B)
+# under Direct-IBC where Stage-1 RAM vault handoff (0x37ff2000) did not run.
 # Usage: unpack_cmuboot_vault_file <vault_file> [run_dir] [bluez_dir] [carplay_dir]
 unpack_cmuboot_vault_file() {
     u_src="$1"
     u_run="${2:-/run/mzd-init}"
     u_bluez="${3:-/var/lib/bluetooth}"
     u_carplay="${4:-/var/lib/greenlight/carplay}"
-    u_boot_bin="${MZD_BOOT_BIN:-/bin/greenlight-boot}"
+    u_boot_bin="${MZD_BOOT_BIN:-/bin/mzd-carrier}"
     u_tmp="${TMPDIR:-/tmp}/.cmuboot-vault.$$.bin"
 
     [ -x "$u_boot_bin" ] || return 1
@@ -1196,13 +1198,13 @@ restore_boot1_persistence() {
 # Inspects a mounted read-only directory (or scans removable FAT32 /dev/sd* partitions
 # mounted strictly RO `nosuid,nodev,noexec`, NEVER touching internal mmcblk*/mtd*!) for a
 # regular non-symlink `boot-stock` or `greenlight-boot-stock` trigger file at root.
-# When found and the Split-TOOB Stock image exists, invokes `greenlight-boot kexec-stock`.
+# When found and the Split-TOOB Stock image exists, invokes `mzd-carrier kexec-stock`.
 # Strictly 0-ns no-op when stock_img is absent (e.g. default SD-only builds).
 # Usage: check_usb_dir_boot_stock <mounted_dir> [stock_img] [boot_bin] [source_label]
 check_usb_dir_boot_stock() {
     u_dir="$1"
     u_stock="${2:-/lib/stock/ffx00-stock.bin}"
-    u_boot="${3:-${MZD_BOOT_BIN:-/bin/greenlight-boot}}"
+    u_boot="${3:-${MZD_BOOT_BIN:-/bin/mzd-carrier}}"
     u_label="${4:-$u_dir}"
 
     [ -d "$u_dir" ] && [ ! -L "$u_dir" ] || return 1
@@ -1229,7 +1231,7 @@ scan_usb_boot_stock_escape() {
     e_dev_dir="${1:-/dev}"
     e_mnt="${2:-/tmp/usb-escape}"
     e_stock="${3:-/lib/stock/ffx00-stock.bin}"
-    e_boot="${4:-${MZD_BOOT_BIN:-/bin/greenlight-boot}}"
+    e_boot="${4:-${MZD_BOOT_BIN:-/bin/mzd-carrier}}"
     e_seen="${5:-}"
 
     [ -f "$e_stock" ] && [ ! -L "$e_stock" ] || return 1
@@ -1448,7 +1450,7 @@ udhcpd_fast_args() {
 
 # Build runtime udhcpd.conf atomically with validated persisted `static_lease <mac> <ip>` lines
 # restored from /var/lib/greenlight/carplay/dhcp-leases.txt (part of carplay-homekit vault +
-# GLV1 greenlight-vault.bin + boot1 GLB1). Lets BusyBox udhcpd reply DHCP ACK in <5 ms on iOS
+# GLV1 mzd-vault.bin + boot1 GLB1). Lets BusyBox udhcpd reply DHCP ACK in <5 ms on iOS
 # INIT-REBOOT instead of DHCP NAK (+2.66 s teardown/backoff/rediscover), independent of RTC drift!
 # Usage: generate_udhcpd_conf <out_conf> [leases_txt] [base_conf] [max_entries]
 generate_udhcpd_conf() {

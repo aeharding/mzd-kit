@@ -602,7 +602,7 @@ impl BootManifest {
     /// cleanly resets an exhausted attempt budget from a prior broken build.
     pub fn fingerprint(&self) -> Digest {
         let mut h = Sha256::new();
-        h.update(b"greenlight-boot-v1\0");
+        h.update(b"mzd-carrier-v1\0");
         h.update(&self.schema.to_be_bytes());
         hash_len_prefixed(&mut h, self.board.as_bytes());
         for (kind, rel, digest) in self.payloads() {
@@ -623,7 +623,7 @@ impl BootManifest {
     /// Serialize into canonical, human-readable `cmu-boot.toml` (schema v1).
     pub fn to_toml_string(&self) -> String {
         let mut out = String::new();
-        out.push_str("# Greenlight OS SD-Card Chainload Descriptor (greenlight-boot v1)\n");
+        out.push_str("# mzd-boot SD-Card Chainload Descriptor (schema v1)\n");
         out.push_str(&format!("schema = {}\n", self.schema));
         out.push_str(&format!("name = {}\n", toml_quote(&self.name)));
         out.push_str(&format!("board = {}\n", toml_quote(&self.board)));

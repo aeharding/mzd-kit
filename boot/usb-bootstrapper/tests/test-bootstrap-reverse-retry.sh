@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Greenlight OS — Dedicated Offline Tests for Post-Reverse Deferred Boot Auto-Retry (Drive #10 Track 4)
+# mzd-boot — Dedicated Offline Tests for Post-Reverse Deferred Boot Auto-Retry (Drive #10 Track 4)
 #
-# Verifies scripts/bootstrap/greenlight-bootstrap-hook.sh:
+# Verifies boot/usb-bootstrapper/mzd-bootstrap-hook.sh:
 #   1. POSIX sh -n syntax, BusyBox 1.20 hygiene & static safety invariants
 #   2. Exit 13 (defer_on_reverse) -> non-blocking return -> Stock active_low=1 Reverse clears
 #      (requiring 2 consecutive clear reads; 1-tick bounce rejected) -> auto-relaunch succeeds
@@ -19,11 +19,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-REPO_DIR="$(cd "${BS_DIR}/../.." && pwd)"
-HOOK="${BS_DIR}/greenlight-bootstrap-hook.sh"
+HOOK="${BS_DIR}/mzd-bootstrap-hook.sh"
 USB_BUILDER="${BS_DIR}/build-usb-bootstrapper.sh"
 
-TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/gl-reverse-retry-test.XXXXXX")"
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mzd-reverse-retry-test.XXXXXX")"
 BG_PIDS=""
 
 cleanup_all() {
@@ -106,9 +105,9 @@ line_count() {
     fi
 }
 
-echo "=== Greenlight OS Post-Reverse Deferred Boot Auto-Retry Test Suite (Drive #10 Track 4) ==="
+echo "=== mzd-boot Post-Reverse Deferred Boot Auto-Retry Test Suite ==="
 
-# Shared mock bin directory: fast POSIX usleep (honors microseconds via python3/perl or 50ms sleep) + mock mount
+# Shared mock bin directory: fast POSIX usleep + mock mount
 MOCK_BIN="${TMP_ROOT}/mock-bin"
 mkdir -p "$MOCK_BIN"
 cat > "${MOCK_BIN}/usleep" << 'EOF'
@@ -141,7 +140,7 @@ setup_case() {
 /dev/sda1 $dir/sd vfat ro,noexec,fmask=0133 0 0
 /dev/mmcblk0p5 /tmp/mnt/data_persist ext4 ro,relatime 0 0
 EOF
-    cat > "$dir/sd/greenlight-boot" << EOF
+    cat > "$dir/sd/mzd-carrier" << EOF
 #!/bin/sh
 n=\$(wc -l < "$dir/calls.log" 2>/dev/null | tr -d ' \t\r\n')
 case "\$n" in ''|*[!0-9]*) n=0 ;; esac
@@ -151,7 +150,7 @@ printf 'CALL #%s rc=%s args=%s\n' "\$n" "\$rc" "\$*" >> "$dir/calls.log"
 exit "\$rc"
 EOF
     # Deliberately non-+x like FAT32 fmask=0133
-    chmod 644 "$dir/sd/greenlight-boot"
+    chmod 644 "$dir/sd/mzd-carrier"
 }
 
 # ---------------------------------------------------------------------------
@@ -160,23 +159,23 @@ EOF
 echo "[1/9] POSIX sh -n syntax, BusyBox 1.20 hygiene & static safety"
 
 if sh -n "$HOOK"; then
-    pass "sh -n scripts/bootstrap/greenlight-bootstrap-hook.sh passes cleanly"
+    pass "sh -n boot/usb-bootstrapper/mzd-bootstrap-hook.sh passes cleanly"
 else
-    fail "sh -n scripts/bootstrap/greenlight-bootstrap-hook.sh failed"
+    fail "sh -n boot/usb-bootstrapper/mzd-bootstrap-hook.sh failed"
 fi
 
 if ! awk '!/^[[:space:]]*#/' "$HOOK" | grep -Eq 'grep[[:space:]]+-[a-zA-Z]*[FxE]|head[[:space:]]+-c'; then
-    pass "Zero BusyBox-incompatible grep -F/-x/-E or head -c calls in greenlight-bootstrap-hook.sh"
+    pass "Zero BusyBox-incompatible grep -F/-x/-E or head -c calls in mzd-bootstrap-hook.sh"
 else
-    fail "BusyBox-incompatible grep/head flag found in greenlight-bootstrap-hook.sh!"
+    fail "BusyBox-incompatible grep/head flag found in mzd-bootstrap-hook.sh!"
 fi
 
-if grep -Fq 'DEFER_LOCK_DIR="${GL_HOOK_DEFER_LOCK_DIR:-/tmp/greenlight-boot-defer.lock}"' "$HOOK" \
-    && grep -Fq 'DEFER_MAX_S="${GL_HOOK_DEFER_MAX_S:-90}"' "$HOOK" \
-    && grep -Fq 'DEFER_POLL_US="${GL_HOOK_DEFER_POLL_US:-500000}"' "$HOOK" \
+if grep -Fq 'DEFER_LOCK_DIR="${MZD_HOOK_DEFER_LOCK_DIR:-/tmp/mzd-boot-defer.lock}"' "$HOOK" \
+    && grep -Fq 'DEFER_MAX_S="${MZD_HOOK_DEFER_MAX_S:-90}"' "$HOOK" \
+    && grep -Fq 'DEFER_POLL_US="${MZD_HOOK_DEFER_POLL_US:-500000}"' "$HOOK" \
     && grep -Fq '/sys/devices/virtual/gpio/Reverse/value' "$HOOK" \
     && grep -Fq '/sys/class/gpio/gpio43/value' "$HOOK"; then
-    pass "Default defer lock (/tmp/greenlight-boot-defer.lock), 90s timeout, 500ms poll & Stock GPIO paths configured"
+    pass "Default defer lock (/tmp/mzd-boot-defer.lock), 90s timeout, 500ms poll & Stock GPIO paths configured"
 else
     fail "Missing expected default defer watcher constants or Stock Reverse GPIO paths in hook!"
 fi
@@ -194,19 +193,19 @@ printf '0\n' > "$T2/gpio/Reverse/value"   # Active-low 0 == Reverse ENGAGED!
 t2_start=$(date +%s)
 PATH="${MOCK_BIN}:${PATH}" \
 MOCK_MOUNT_LOG="$T2/mount.log" \
-GL_HOOK_SKIP_DEV_SCAN=1 \
-GL_HOOK_MOUNT_CANDIDATES="$T2/sd" \
-GL_HOOK_TMP_DIR="$T2/tmp" \
-GL_HOOK_PROC_MOUNTS="$T2/proc-mounts" \
-GL_HOOK_LOCK_DIR="$T2/hook.lock" \
-GL_HOOK_DEFER_LOCK_DIR="$T2/defer.lock" \
-GL_HOOK_DEFER_LOG="$T2/defer.log" \
-GL_HOOK_BOOT_LOG="$T2/boot.log" \
-GL_HOOK_REVERSE_GPIO="$T2/gpio/Reverse/value" \
-GL_HOOK_ESCAPE_FLAGS="$T2/no-escape" \
-GL_HOOK_DEFER_MAX_S=5 \
-GL_HOOK_DEFER_POLL_US=80000 \
-GL_BOOT_STATE_FILE="$T2/state" \
+MZD_HOOK_SKIP_DEV_SCAN=1 \
+MZD_HOOK_MOUNT_CANDIDATES="$T2/sd" \
+MZD_HOOK_TMP_DIR="$T2/tmp" \
+MZD_HOOK_PROC_MOUNTS="$T2/proc-mounts" \
+MZD_HOOK_LOCK_DIR="$T2/hook.lock" \
+MZD_HOOK_DEFER_LOCK_DIR="$T2/defer.lock" \
+MZD_HOOK_DEFER_LOG="$T2/defer.log" \
+MZD_HOOK_BOOT_LOG="$T2/boot.log" \
+MZD_HOOK_REVERSE_GPIO="$T2/gpio/Reverse/value" \
+MZD_HOOK_ESCAPE_FLAGS="$T2/no-escape" \
+MZD_HOOK_DEFER_MAX_S=5 \
+MZD_HOOK_DEFER_POLL_US=80000 \
+MZD_BOOT_STATE_FILE="$T2/state" \
     sh "$HOOK"
 t2_end=$(date +%s)
 
@@ -245,7 +244,7 @@ if wait_for_line_count "$T2/calls.log" 2 40 \
     if grep -Fq "CALL #2 rc=0 args=boot --boot-dir $T2/sd --quiesce-mount $T2/sd" "$T2/calls.log" \
         && [ -z "$(ls -A "$T2/tmp")" ] \
         && [ ! -e "$T2/hook.lock" ]; then
-        pass "2 consecutive clear reads auto-relaunched greenlight-boot cleanly & released all locks/tmp"
+        pass "2 consecutive clear reads auto-relaunched mzd-carrier cleanly & released all locks/tmp"
     else
         fail "Relaunch args or cleanup failed: calls=($(cat "$T2/calls.log")) tmp=($(ls -A "$T2/tmp"))"
     fi
@@ -266,19 +265,19 @@ printf '1\n' > "$T3/gpio/gpio43/value"
 
 PATH="${MOCK_BIN}:${PATH}" \
 MOCK_MOUNT_LOG="$T3/mount.log" \
-GL_HOOK_SKIP_DEV_SCAN=1 \
-GL_HOOK_MOUNT_CANDIDATES="$T3/sd" \
-GL_HOOK_TMP_DIR="$T3/tmp" \
-GL_HOOK_PROC_MOUNTS="$T3/proc-mounts" \
-GL_HOOK_LOCK_DIR="$T3/hook.lock" \
-GL_HOOK_DEFER_LOCK_DIR="$T3/defer.lock" \
-GL_HOOK_DEFER_LOG="$T3/defer.log" \
-GL_HOOK_BOOT_LOG="$T3/boot.log" \
-GL_HOOK_REVERSE_GPIO="$T3/gpio/gpio43/value" \
-GL_HOOK_ESCAPE_FLAGS="$T3/no-escape" \
-GL_HOOK_DEFER_MAX_S=5 \
-GL_HOOK_DEFER_POLL_US=50000 \
-GL_BOOT_STATE_FILE="$T3/state" \
+MZD_HOOK_SKIP_DEV_SCAN=1 \
+MZD_HOOK_MOUNT_CANDIDATES="$T3/sd" \
+MZD_HOOK_TMP_DIR="$T3/tmp" \
+MZD_HOOK_PROC_MOUNTS="$T3/proc-mounts" \
+MZD_HOOK_LOCK_DIR="$T3/hook.lock" \
+MZD_HOOK_DEFER_LOCK_DIR="$T3/defer.lock" \
+MZD_HOOK_DEFER_LOG="$T3/defer.log" \
+MZD_HOOK_BOOT_LOG="$T3/boot.log" \
+MZD_HOOK_REVERSE_GPIO="$T3/gpio/gpio43/value" \
+MZD_HOOK_ESCAPE_FLAGS="$T3/no-escape" \
+MZD_HOOK_DEFER_MAX_S=5 \
+MZD_HOOK_DEFER_POLL_US=50000 \
+MZD_BOOT_STATE_FILE="$T3/state" \
     sh "$HOOK"
 
 sleep 0.18
@@ -305,23 +304,23 @@ printf '0\n' > "$T4/gpio/Reverse/value"
 
 PATH="${MOCK_BIN}:${PATH}" \
 MOCK_MOUNT_LOG="$T4/mount.log" \
-GL_HOOK_SKIP_DEV_SCAN=1 \
-GL_HOOK_MOUNT_CANDIDATES="$T4/sd" \
-GL_HOOK_TMP_DIR="$T4/tmp" \
-GL_HOOK_PROC_MOUNTS="$T4/proc-mounts" \
-GL_HOOK_LOCK_DIR="$T4/hook.lock" \
-GL_HOOK_DEFER_LOCK_DIR="$T4/defer.lock" \
-GL_HOOK_DEFER_LOG="$T4/defer.log" \
-GL_HOOK_BOOT_LOG="$T4/boot.log" \
-GL_HOOK_REVERSE_GPIO="$T4/gpio/Reverse/value" \
-GL_HOOK_ESCAPE_FLAGS="$T4/no-escape" \
-GL_HOOK_DEFER_MAX_S=5 \
-GL_HOOK_DEFER_POLL_US=50000 \
-GL_BOOT_STATE_FILE="$T4/state" \
+MZD_HOOK_SKIP_DEV_SCAN=1 \
+MZD_HOOK_MOUNT_CANDIDATES="$T4/sd" \
+MZD_HOOK_TMP_DIR="$T4/tmp" \
+MZD_HOOK_PROC_MOUNTS="$T4/proc-mounts" \
+MZD_HOOK_LOCK_DIR="$T4/hook.lock" \
+MZD_HOOK_DEFER_LOCK_DIR="$T4/defer.lock" \
+MZD_HOOK_DEFER_LOG="$T4/defer.log" \
+MZD_HOOK_BOOT_LOG="$T4/boot.log" \
+MZD_HOOK_REVERSE_GPIO="$T4/gpio/Reverse/value" \
+MZD_HOOK_ESCAPE_FLAGS="$T4/no-escape" \
+MZD_HOOK_DEFER_MAX_S=5 \
+MZD_HOOK_DEFER_POLL_US=50000 \
+MZD_BOOT_STATE_FILE="$T4/state" \
     sh "$HOOK"
 
 # Simulate pulling USB stick while still in Reverse
-rm -f "$T4/sd/cmu-boot.toml" "$T4/sd/greenlight-boot"
+rm -f "$T4/sd/cmu-boot.toml" "$T4/sd/mzd-carrier"
 if wait_for_absent "$T4/defer.lock" 40; then
     # Even after shifting out of Reverse, zero retry!
     printf '1\n' > "$T4/gpio/Reverse/value"
@@ -348,19 +347,19 @@ printf '0\n' > "$T5/gpio/Reverse/value"
 
 PATH="${MOCK_BIN}:${PATH}" \
 MOCK_MOUNT_LOG="$T5/mount.log" \
-GL_HOOK_SKIP_DEV_SCAN=1 \
-GL_HOOK_MOUNT_CANDIDATES="$T5/sd" \
-GL_HOOK_TMP_DIR="$T5/tmp" \
-GL_HOOK_PROC_MOUNTS="$T5/proc-mounts" \
-GL_HOOK_LOCK_DIR="$T5/hook.lock" \
-GL_HOOK_DEFER_LOCK_DIR="$T5/defer.lock" \
-GL_HOOK_DEFER_LOG="$T5/defer.log" \
-GL_HOOK_BOOT_LOG="$T5/boot.log" \
-GL_HOOK_REVERSE_GPIO="$T5/gpio/Reverse/value" \
-GL_HOOK_ESCAPE_FLAGS="$T5/no-escape" \
-GL_HOOK_DEFER_MAX_S=1 \
-GL_HOOK_DEFER_POLL_US=50000 \
-GL_BOOT_STATE_FILE="$T5/state" \
+MZD_HOOK_SKIP_DEV_SCAN=1 \
+MZD_HOOK_MOUNT_CANDIDATES="$T5/sd" \
+MZD_HOOK_TMP_DIR="$T5/tmp" \
+MZD_HOOK_PROC_MOUNTS="$T5/proc-mounts" \
+MZD_HOOK_LOCK_DIR="$T5/hook.lock" \
+MZD_HOOK_DEFER_LOCK_DIR="$T5/defer.lock" \
+MZD_HOOK_DEFER_LOG="$T5/defer.log" \
+MZD_HOOK_BOOT_LOG="$T5/boot.log" \
+MZD_HOOK_REVERSE_GPIO="$T5/gpio/Reverse/value" \
+MZD_HOOK_ESCAPE_FLAGS="$T5/no-escape" \
+MZD_HOOK_DEFER_MAX_S=1 \
+MZD_HOOK_DEFER_POLL_US=50000 \
+MZD_BOOT_STATE_FILE="$T5/state" \
     sh "$HOOK"
 
 if wait_for_absent "$T5/defer.lock" 50; then
@@ -371,7 +370,7 @@ if wait_for_absent "$T5/defer.lock" 50; then
         fail "Timeout check mismatch (calls=$(line_count "$T5/calls.log"), log=$(cat "$T5/defer.log" 2>/dev/null || true))"
     fi
 else
-    fail "Watcher did not time out within 2.5s for GL_HOOK_DEFER_MAX_S=1!"
+    fail "Watcher did not time out within 2.5s for MZD_HOOK_DEFER_MAX_S=1!"
 fi
 
 # ---------------------------------------------------------------------------
@@ -388,19 +387,19 @@ for code in 10 11 12 14 15 139; do
 
     PATH="${MOCK_BIN}:${PATH}" \
     MOCK_MOUNT_LOG="$T6C/mount.log" \
-    GL_HOOK_SKIP_DEV_SCAN=1 \
-    GL_HOOK_MOUNT_CANDIDATES="$T6C/sd" \
-    GL_HOOK_TMP_DIR="$T6C/tmp" \
-    GL_HOOK_PROC_MOUNTS="$T6C/proc-mounts" \
-    GL_HOOK_LOCK_DIR="$T6C/hook.lock" \
-    GL_HOOK_DEFER_LOCK_DIR="$T6C/defer.lock" \
-    GL_HOOK_DEFER_LOG="$T6C/defer.log" \
-    GL_HOOK_BOOT_LOG="$T6C/boot.log" \
-    GL_HOOK_REVERSE_GPIO="$T6C/gpio/Reverse/value" \
-    GL_HOOK_ESCAPE_FLAGS="$T6C/no-escape" \
-    GL_HOOK_DEFER_MAX_S=3 \
-    GL_HOOK_DEFER_POLL_US=50000 \
-    GL_BOOT_STATE_FILE="$T6C/state" \
+    MZD_HOOK_SKIP_DEV_SCAN=1 \
+    MZD_HOOK_MOUNT_CANDIDATES="$T6C/sd" \
+    MZD_HOOK_TMP_DIR="$T6C/tmp" \
+    MZD_HOOK_PROC_MOUNTS="$T6C/proc-mounts" \
+    MZD_HOOK_LOCK_DIR="$T6C/hook.lock" \
+    MZD_HOOK_DEFER_LOCK_DIR="$T6C/defer.lock" \
+    MZD_HOOK_DEFER_LOG="$T6C/defer.log" \
+    MZD_HOOK_BOOT_LOG="$T6C/boot.log" \
+    MZD_HOOK_REVERSE_GPIO="$T6C/gpio/Reverse/value" \
+    MZD_HOOK_ESCAPE_FLAGS="$T6C/no-escape" \
+    MZD_HOOK_DEFER_MAX_S=3 \
+    MZD_HOOK_DEFER_POLL_US=50000 \
+    MZD_BOOT_STATE_FILE="$T6C/state" \
         sh "$HOOK"
     sleep 0.15
     if [ "$(line_count "$T6C/calls.log")" -ne 1 ] || [ -e "$T6C/defer.lock" ] || [ -e "$T6C/defer.log" ]; then
@@ -420,19 +419,19 @@ printf '0\n' > "$T6E/gpio/Reverse/value"
 
 PATH="${MOCK_BIN}:${PATH}" \
 MOCK_MOUNT_LOG="$T6E/mount.log" \
-GL_HOOK_SKIP_DEV_SCAN=1 \
-GL_HOOK_MOUNT_CANDIDATES="$T6E/sd" \
-GL_HOOK_TMP_DIR="$T6E/tmp" \
-GL_HOOK_PROC_MOUNTS="$T6E/proc-mounts" \
-GL_HOOK_LOCK_DIR="$T6E/hook.lock" \
-GL_HOOK_DEFER_LOCK_DIR="$T6E/defer.lock" \
-GL_HOOK_DEFER_LOG="$T6E/defer.log" \
-GL_HOOK_BOOT_LOG="$T6E/boot.log" \
-GL_HOOK_REVERSE_GPIO="$T6E/gpio/Reverse/value" \
-GL_HOOK_ESCAPE_FLAGS="$T6E/escape-flag" \
-GL_HOOK_DEFER_MAX_S=5 \
-GL_HOOK_DEFER_POLL_US=50000 \
-GL_BOOT_STATE_FILE="$T6E/state" \
+MZD_HOOK_SKIP_DEV_SCAN=1 \
+MZD_HOOK_MOUNT_CANDIDATES="$T6E/sd" \
+MZD_HOOK_TMP_DIR="$T6E/tmp" \
+MZD_HOOK_PROC_MOUNTS="$T6E/proc-mounts" \
+MZD_HOOK_LOCK_DIR="$T6E/hook.lock" \
+MZD_HOOK_DEFER_LOCK_DIR="$T6E/defer.lock" \
+MZD_HOOK_DEFER_LOG="$T6E/defer.log" \
+MZD_HOOK_BOOT_LOG="$T6E/boot.log" \
+MZD_HOOK_REVERSE_GPIO="$T6E/gpio/Reverse/value" \
+MZD_HOOK_ESCAPE_FLAGS="$T6E/escape-flag" \
+MZD_HOOK_DEFER_MAX_S=5 \
+MZD_HOOK_DEFER_POLL_US=50000 \
+MZD_BOOT_STATE_FILE="$T6E/state" \
     sh "$HOOK"
 
 : > "$T6E/escape-flag"
@@ -462,19 +461,19 @@ printf '%s\n' "$T7_LIVE_PID" > "$T7/defer.lock/pid"
 
 PATH="${MOCK_BIN}:${PATH}" \
 MOCK_MOUNT_LOG="$T7/mount.log" \
-GL_HOOK_SKIP_DEV_SCAN=1 \
-GL_HOOK_MOUNT_CANDIDATES="$T7/sd" \
-GL_HOOK_TMP_DIR="$T7/tmp" \
-GL_HOOK_PROC_MOUNTS="$T7/proc-mounts" \
-GL_HOOK_LOCK_DIR="$T7/hook.lock" \
-GL_HOOK_DEFER_LOCK_DIR="$T7/defer.lock" \
-GL_HOOK_DEFER_LOG="$T7/defer.log" \
-GL_HOOK_BOOT_LOG="$T7/boot.log" \
-GL_HOOK_REVERSE_GPIO="$T7/gpio/Reverse/value" \
-GL_HOOK_ESCAPE_FLAGS="$T7/no-escape" \
-GL_HOOK_DEFER_MAX_S=3 \
-GL_HOOK_DEFER_POLL_US=50000 \
-GL_BOOT_STATE_FILE="$T7/state" \
+MZD_HOOK_SKIP_DEV_SCAN=1 \
+MZD_HOOK_MOUNT_CANDIDATES="$T7/sd" \
+MZD_HOOK_TMP_DIR="$T7/tmp" \
+MZD_HOOK_PROC_MOUNTS="$T7/proc-mounts" \
+MZD_HOOK_LOCK_DIR="$T7/hook.lock" \
+MZD_HOOK_DEFER_LOCK_DIR="$T7/defer.lock" \
+MZD_HOOK_DEFER_LOG="$T7/defer.log" \
+MZD_HOOK_BOOT_LOG="$T7/boot.log" \
+MZD_HOOK_REVERSE_GPIO="$T7/gpio/Reverse/value" \
+MZD_HOOK_ESCAPE_FLAGS="$T7/no-escape" \
+MZD_HOOK_DEFER_MAX_S=3 \
+MZD_HOOK_DEFER_POLL_US=50000 \
+MZD_BOOT_STATE_FILE="$T7/state" \
     sh "$HOOK"
 
 sleep 0.20
@@ -493,19 +492,19 @@ rm -f "$T7/state"
 : > "$T7/calls.log"
 PATH="${MOCK_BIN}:${PATH}" \
 MOCK_MOUNT_LOG="$T7/mount.log" \
-GL_HOOK_SKIP_DEV_SCAN=1 \
-GL_HOOK_MOUNT_CANDIDATES="$T7/sd" \
-GL_HOOK_TMP_DIR="$T7/tmp" \
-GL_HOOK_PROC_MOUNTS="$T7/proc-mounts" \
-GL_HOOK_LOCK_DIR="$T7/hook.lock" \
-GL_HOOK_DEFER_LOCK_DIR="$T7/defer.lock" \
-GL_HOOK_DEFER_LOG="$T7/defer.log" \
-GL_HOOK_BOOT_LOG="$T7/boot.log" \
-GL_HOOK_REVERSE_GPIO="$T7/gpio/Reverse/value" \
-GL_HOOK_ESCAPE_FLAGS="$T7/no-escape" \
-GL_HOOK_DEFER_MAX_S=3 \
-GL_HOOK_DEFER_POLL_US=50000 \
-GL_BOOT_STATE_FILE="$T7/state" \
+MZD_HOOK_SKIP_DEV_SCAN=1 \
+MZD_HOOK_MOUNT_CANDIDATES="$T7/sd" \
+MZD_HOOK_TMP_DIR="$T7/tmp" \
+MZD_HOOK_PROC_MOUNTS="$T7/proc-mounts" \
+MZD_HOOK_LOCK_DIR="$T7/hook.lock" \
+MZD_HOOK_DEFER_LOCK_DIR="$T7/defer.lock" \
+MZD_HOOK_DEFER_LOG="$T7/defer.log" \
+MZD_HOOK_BOOT_LOG="$T7/boot.log" \
+MZD_HOOK_REVERSE_GPIO="$T7/gpio/Reverse/value" \
+MZD_HOOK_ESCAPE_FLAGS="$T7/no-escape" \
+MZD_HOOK_DEFER_MAX_S=3 \
+MZD_HOOK_DEFER_POLL_US=50000 \
+MZD_BOOT_STATE_FILE="$T7/state" \
     sh "$HOOK"
 
 if wait_for_line_count "$T7/calls.log" 2 40 \
@@ -527,19 +526,19 @@ printf '1\n' > "$T8A/gpio/Reverse/value"
 
 PATH="${MOCK_BIN}:${PATH}" \
 MOCK_MOUNT_LOG="$T8A/mount.log" \
-GL_HOOK_SKIP_DEV_SCAN=1 \
-GL_HOOK_MOUNT_CANDIDATES="$T8A/sd" \
-GL_HOOK_TMP_DIR="$T8A/tmp" \
-GL_HOOK_PROC_MOUNTS="$T8A/proc-mounts" \
-GL_HOOK_LOCK_DIR="$T8A/hook.lock" \
-GL_HOOK_DEFER_LOCK_DIR="$T8A/defer.lock" \
-GL_HOOK_DEFER_LOG="$T8A/defer.log" \
-GL_HOOK_BOOT_LOG="$T8A/boot.log" \
-GL_HOOK_REVERSE_GPIO="$T8A/gpio/Reverse/value" \
-GL_HOOK_ESCAPE_FLAGS="$T8A/no-escape" \
-GL_HOOK_DEFER_MAX_S=5 \
-GL_HOOK_DEFER_POLL_US=50000 \
-GL_BOOT_STATE_FILE="$T8A/state" \
+MZD_HOOK_SKIP_DEV_SCAN=1 \
+MZD_HOOK_MOUNT_CANDIDATES="$T8A/sd" \
+MZD_HOOK_TMP_DIR="$T8A/tmp" \
+MZD_HOOK_PROC_MOUNTS="$T8A/proc-mounts" \
+MZD_HOOK_LOCK_DIR="$T8A/hook.lock" \
+MZD_HOOK_DEFER_LOCK_DIR="$T8A/defer.lock" \
+MZD_HOOK_DEFER_LOG="$T8A/defer.log" \
+MZD_HOOK_BOOT_LOG="$T8A/boot.log" \
+MZD_HOOK_REVERSE_GPIO="$T8A/gpio/Reverse/value" \
+MZD_HOOK_ESCAPE_FLAGS="$T8A/no-escape" \
+MZD_HOOK_DEFER_MAX_S=5 \
+MZD_HOOK_DEFER_POLL_US=50000 \
+MZD_BOOT_STATE_FILE="$T8A/state" \
     sh "$HOOK"
 
 if wait_for_line_count "$T8A/calls.log" 3 50 \
@@ -557,19 +556,19 @@ printf '1\n' > "$T8B/gpio/Reverse/value"
 
 PATH="${MOCK_BIN}:${PATH}" \
 MOCK_MOUNT_LOG="$T8B/mount.log" \
-GL_HOOK_SKIP_DEV_SCAN=1 \
-GL_HOOK_MOUNT_CANDIDATES="$T8B/sd" \
-GL_HOOK_TMP_DIR="$T8B/tmp" \
-GL_HOOK_PROC_MOUNTS="$T8B/proc-mounts" \
-GL_HOOK_LOCK_DIR="$T8B/hook.lock" \
-GL_HOOK_DEFER_LOCK_DIR="$T8B/defer.lock" \
-GL_HOOK_DEFER_LOG="$T8B/defer.log" \
-GL_HOOK_BOOT_LOG="$T8B/boot.log" \
-GL_HOOK_REVERSE_GPIO="$T8B/gpio/Reverse/value" \
-GL_HOOK_ESCAPE_FLAGS="$T8B/no-escape" \
-GL_HOOK_DEFER_MAX_S=5 \
-GL_HOOK_DEFER_POLL_US=50000 \
-GL_BOOT_STATE_FILE="$T8B/state" \
+MZD_HOOK_SKIP_DEV_SCAN=1 \
+MZD_HOOK_MOUNT_CANDIDATES="$T8B/sd" \
+MZD_HOOK_TMP_DIR="$T8B/tmp" \
+MZD_HOOK_PROC_MOUNTS="$T8B/proc-mounts" \
+MZD_HOOK_LOCK_DIR="$T8B/hook.lock" \
+MZD_HOOK_DEFER_LOCK_DIR="$T8B/defer.lock" \
+MZD_HOOK_DEFER_LOG="$T8B/defer.log" \
+MZD_HOOK_BOOT_LOG="$T8B/boot.log" \
+MZD_HOOK_REVERSE_GPIO="$T8B/gpio/Reverse/value" \
+MZD_HOOK_ESCAPE_FLAGS="$T8B/no-escape" \
+MZD_HOOK_DEFER_MAX_S=5 \
+MZD_HOOK_DEFER_POLL_US=50000 \
+MZD_BOOT_STATE_FILE="$T8B/state" \
     sh "$HOOK"
 
 if wait_for_absent "$T8B/defer.lock" 60 \
@@ -594,13 +593,13 @@ chmod 755 "$T9_ROOT/jci/scripts/stage_1.sh"
 
 sh "$USB_BUILDER" --out-dir "$T9_USB" >/dev/null
 T9_OUT="$(
-    GL_USB_LOCK_DIR="$TMP_ROOT/t9-run.lock" \
-    GL_USB_RUN_STAMP="$TMP_ROOT/t9-stamp" \
-    sh "$T9_USB/greenlight-bootstrap/run.sh" --root "$T9_ROOT" --no-reboot
+    MZD_USB_LOCK_DIR="$TMP_ROOT/t9-run.lock" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/t9-stamp" \
+    sh "$T9_USB/mzd-bootstrap/run.sh" --root "$T9_ROOT" --no-reboot
 )"
 if printf '%s' "$T9_OUT" | grep -Fq 'SHA256_VERIFY: PASS' \
-    && printf '%s' "$T9_OUT" | grep -Fq 'GREENLIGHT_BOOTSTRAP_INSTALLED' \
-    && cmp -s "$HOOK" "$T9_ROOT/jci/scripts/greenlight-bootstrap-hook.sh"; then
+    && printf '%s' "$T9_OUT" | grep -Fq 'MZD_BOOTSTRAP_INSTALLED' \
+    && cmp -s "$HOOK" "$T9_ROOT/jci/scripts/mzd-bootstrap-hook.sh"; then
     pass "build-usb-bootstrapper.sh + run.sh SHA-256 verified and installed updated hook byte-identically"
 else
     fail "USB bootstrapper packaging/install check failed: $T9_OUT"

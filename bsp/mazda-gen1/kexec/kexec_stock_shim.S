@@ -3,7 +3,7 @@
  * Position-independent ARMv7 MMU-off hardware-quiesce + register-fixup shim for
  * Linux 7.3.7 -> Stock Mazda Connect 3.0.35 kexec software undo (Phase 2 Gate 2A, #46).
  *
- * Loaded at physical 0x10003000 by `greenlight-boot kexec-stock` (strictly above ATAGS
+ * Loaded at physical 0x10003000 by `mzd-carrier kexec-stock` (strictly above ATAGS
  * 0x10000000..0x10000fff and below Stock 3.0.35 head.S L1 page tables 0x10004000..0x10007fff).
  * Entered from mainline Linux 7.3.7 `relocate_new_kernel` on CPU0 with MMU, L1, and PL310 L2
  * disabled and IRQs/FIQs masked.

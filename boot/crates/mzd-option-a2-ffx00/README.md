@@ -24,8 +24,8 @@ Stock 3.0.35 sectors `1..=7,788` **100% untouched**:
 ## Mandatory Safety Gates Before Any Live Device Write
 
 1. Verified off-device factory backup (`ffx00-sector0.bin`, `ffx00-kernel-toob.bin`, `mtd0..8` SHA-256).
-2. Live bench RAM emulation pass (`greenlight-boot boot --ibc-emu --ibc-cold-gpio`).
-3. Live bench software undo proof (`greenlight-boot kexec-stock` reaching Stock 3.0.35 + `/dev/ffx00` readback).
+2. Live bench RAM emulation pass (`mzd-carrier boot --ibc-emu --ibc-cold-gpio`).
+3. Live bench software undo proof (`mzd-carrier kexec-stock` reaching Stock 3.0.35 + `/dev/ffx00` readback).
 4. Independent Reviewer audit (`0` P0/P1) and explicit per-flash human sign-off (`--i-have-human-signoff-and-backup --confirm-device-size 22908928`).
 
 ## Offline Build & Test (Zero Flash Writes)

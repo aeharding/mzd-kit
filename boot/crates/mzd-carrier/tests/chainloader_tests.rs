@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Exhaustive unit & end-to-end integration tests for `greenlight-boot` v1.
+//! Exhaustive unit & end-to-end integration tests for `mzd-carrier` v1.
 //!
 //! Covers:
 //! - FIPS 180-4 / RFC 6234 SHA-256 test vectors & arbitrary chunk-boundary streaming
@@ -9,28 +9,26 @@
 //! - Safety interlocks (FMVSS 111 defer_on_reverse, Reverse probe error fail-closed, hold-back escape hatch, storage quiesce error, kexec error, zero-TOCTOU kexec bytes)
 //! - End-to-end `pack` + `verify` + `dry-run` + `boot` + `settle` + CLI binary execution
 
-use greenlight_boot::manifest::{
+use mzd_carrier::manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, MAX_UNSETTLED_BOOTS_LIMIT,
     ManifestError, PayloadKind, SafeRelPath, SafetyPolicy,
 };
-use greenlight_boot::pack::{PackOptions, discover_artifacts, pack_boot_dir};
-use greenlight_boot::platform::{
+use mzd_carrier::pack::{PackOptions, discover_artifacts, pack_boot_dir};
+use mzd_carrier::platform::{
     MockPlatform, MountState, PlatformError, PlatformEvent, parse_gpio_value,
     parse_proc_mounts_state,
 };
-use greenlight_boot::sha256::{Digest, Sha256};
-use greenlight_boot::stager::{
-    GLK2_MAGIC, MAX_STAGED_JUMP_MODULE_BYTES, ZIMAGE_MAGIC, align_up_32,
-};
-use greenlight_boot::state::{
+use mzd_carrier::sha256::{Digest, Sha256};
+use mzd_carrier::stager::{GLK2_MAGIC, MAX_STAGED_JUMP_MODULE_BYTES, ZIMAGE_MAGIC, align_up_32};
+use mzd_carrier::state::{
     BootState, BootStatus, StateError, load_state, plan_next_attempt, save_state_atomic,
     settle_boot, state_file_path,
 };
-use greenlight_boot::verify::{
+use mzd_carrier::verify::{
     ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, ELF_MAGIC, FDT_MAGIC, MAX_DTB_BYTES,
     UIMAGE_MAGIC_BE, VerifyError, verify_all_streaming,
 };
-use greenlight_boot::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
+use mzd_carrier::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::Cursor;
@@ -48,7 +46,7 @@ impl TempDir {
     fn new(prefix: &str) -> Self {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("greenlight-boot-test-{prefix}-{pid}-{id}"));
+        let path = std::env::temp_dir().join(format!("mzd-carrier-test-{prefix}-{pid}-{id}"));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp test dir");
         Self { path }
@@ -942,7 +940,7 @@ fn dry_run_has_zero_side_effects_on_disk() {
 
 #[test]
 fn end_to_end_cli_pack_verify_dry_run_settle_and_tamper_detection() {
-    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     let artifacts = TempDir::new("cli-artifacts");
     let sd_card = TempDir::new("cli-cmuboot");
 
@@ -992,7 +990,7 @@ fn end_to_end_cli_pack_verify_dry_run_settle_and_tamper_detection() {
             "3",
         ])
         .output()
-        .expect("run greenlight-boot pack");
+        .expect("run mzd-carrier pack");
     assert!(
         pack_out.status.success(),
         "pack failed: {}",
@@ -1004,7 +1002,7 @@ fn end_to_end_cli_pack_verify_dry_run_settle_and_tamper_detection() {
     let verify_out = Command::new(bin)
         .args(["verify", "--boot-dir", sd_card.path().to_str().unwrap()])
         .output()
-        .expect("run greenlight-boot verify");
+        .expect("run mzd-carrier verify");
     assert!(
         verify_out.status.success(),
         "verify failed: {}",
@@ -1024,7 +1022,7 @@ fn end_to_end_cli_pack_verify_dry_run_settle_and_tamper_detection() {
             rev_gpio.to_str().unwrap(),
         ])
         .output()
-        .expect("run greenlight-boot dry-run");
+        .expect("run mzd-carrier dry-run");
     assert!(
         dry_ok.status.success(),
         "dry-run failed: {}",
@@ -1071,7 +1069,7 @@ fn end_to_end_cli_pack_verify_dry_run_settle_and_tamper_detection() {
     let settle_out = Command::new(bin)
         .args(["settle", "--boot-dir", sd_card.path().to_str().unwrap()])
         .output()
-        .expect("run greenlight-boot settle");
+        .expect("run mzd-carrier settle");
     assert!(settle_out.status.success());
     assert!(String::from_utf8_lossy(&settle_out.stdout).contains("SETTLE_OK"));
 
@@ -1201,7 +1199,7 @@ fn lowering_max_unsettled_boots_clamps_remaining_attempts() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_platform_reads_reverse_gpio_escape_flag_and_quiesce_mounts() {
-    use greenlight_boot::platform::{ChainloadPlatform, LinuxPlatform, PlatformConfig};
+    use mzd_carrier::platform::{ChainloadPlatform, LinuxPlatform, PlatformConfig};
 
     let dir = TempDir::new("linux-platform");
     let gpio = dir.path().join("reverse_val");
@@ -1593,7 +1591,7 @@ initramfs = \"{h}\"
     assert_eq!(packed.manifest.kexec_module.as_str(), "oc_kexec.ko");
 
     // CLI dry-run with explicit nonexistent --reverse-gpio MUST fail closed with exit code 13
-    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     let missing_gpio = out.path().join("does-not-exist-gpio");
     let dry_missing = Command::new(bin)
         .args([
@@ -1969,7 +1967,7 @@ fn discover_artifacts_prefers_oc_kexec_jump_and_accepts_xz_initramfs() {
 
 #[test]
 fn gpio43_reverse_polarity_handles_both_stock_inverted_and_raw_active_high() {
-    use greenlight_boot::platform::{PlatformConfig, native_platform, resolve_gpio_active_low};
+    use mzd_carrier::platform::{PlatformConfig, native_platform, resolve_gpio_active_low};
 
     let dir = TempDir::new("gpio43-polarity");
     let stock_rev = dir.path().join("Reverse");
@@ -2068,7 +2066,7 @@ fn gpio43_reverse_polarity_handles_both_stock_inverted_and_raw_active_high() {
 
 #[test]
 fn plan_staged_payload_rejects_bad_dtb_magic_and_oversized_dtb() {
-    use greenlight_boot::stager::{StageError, plan_staged_payload};
+    use mzd_carrier::stager::{StageError, plan_staged_payload};
 
     let dir = TempDir::new("stage-plan-bounds");
     let kp = dir.path().join("zImage");
@@ -2098,8 +2096,8 @@ fn plan_staged_payload_rejects_bad_dtb_magic_and_oversized_dtb() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_platform_glk2_rejects_high_64bit_vaddr_without_v1_fallback() {
-    use greenlight_boot::platform::{ChainloadPlatform, LinuxPlatform, PlatformConfig};
-    use greenlight_boot::stager::{
+    use mzd_carrier::platform::{ChainloadPlatform, LinuxPlatform, PlatformConfig};
+    use mzd_carrier::stager::{
         HDR_MAP_BYTES, plan_staged_payload_from_slices, prepare_cached_stage_payload,
     };
 
@@ -2130,7 +2128,7 @@ fn linux_platform_glk2_rejects_high_64bit_vaddr_without_v1_fallback() {
 
 #[test]
 fn skip_once_arms_clears_on_next_boot_with_exit_14_and_never_burns_attempts() {
-    use greenlight_boot::request_skip_once;
+    use mzd_carrier::request_skip_once;
 
     let fix = Fixture::create("skip-once-flow", SafetyPolicy::default());
     let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
@@ -2191,8 +2189,8 @@ fn skip_once_arms_clears_on_next_boot_with_exit_14_and_never_burns_attempts() {
     let out2 = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_next);
     assert!(matches!(out2, BootOutcome::Chainloaded { .. }));
 
-    // 5. CLI `greenlight-boot skip-once --boot-dir <DIR>` end-to-end check
-    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    // 5. CLI `mzd-carrier skip-once --boot-dir <DIR>` end-to-end check
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     let skip_cmd = std::process::Command::new(bin)
         .args(["skip-once", "--boot-dir", fix.boot_dir().to_str().unwrap()])
         .output()
@@ -2272,7 +2270,7 @@ fn pack_auto_kexec_mode_detects_jump_case_insensitively() {
 
 #[test]
 fn storage_quiesce_locks_cmuboot_strictly_and_tolerates_stock_data_persist_ebusy() {
-    use greenlight_boot::platform::{
+    use mzd_carrier::platform::{
         MountState, QuiesceOps, QuiesceRollbackState, find_containing_mount, plan_quiesce_targets,
         quiesce_mounts_with_ops, restore_mounts_with_ops,
     };
@@ -2584,7 +2582,7 @@ fn staged_execute_boot_skips_unused_initramfs_hash_while_verify_and_dry_run_stil
 
 #[test]
 fn glk2_prepare_cached_payload_handles_all_unaligned_seams_and_splices_dtb() {
-    use greenlight_boot::{
+    use mzd_carrier::{
         MockStagingRegion, plan_staged_payload_from_slices, prepare_cached_stage_payload,
         write_glk2_handoff_header,
     };
@@ -2645,7 +2643,7 @@ fn glk2_prepare_cached_payload_handles_all_unaligned_seams_and_splices_dtb() {
 
 #[test]
 fn secondary_cpu_offline_guard_offlines_and_rolls_back_cleanly() {
-    use greenlight_boot::platform::{
+    use mzd_carrier::platform::{
         SecondaryCpuOfflineGuard, discover_secondary_cpu_online_paths, parse_secondary_cpu_id,
     };
 
@@ -2734,7 +2732,7 @@ fn secondary_cpu_offline_guard_offlines_and_rolls_back_cleanly() {
 #[cfg(unix)]
 #[test]
 fn secondary_cpu_offline_guard_fails_closed_and_rolls_back_on_symlink_or_corrupt_node() {
-    use greenlight_boot::platform::SecondaryCpuOfflineGuard;
+    use mzd_carrier::platform::SecondaryCpuOfflineGuard;
     use std::os::unix::fs::symlink;
 
     // 1. Symlink at cpu2/online -> fails closed (O_NOFOLLOW), preserves symlink target,
@@ -2778,7 +2776,7 @@ fn secondary_cpu_offline_guard_fails_closed_and_rolls_back_on_symlink_or_corrupt
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_kexec_load_module_pins_cpu0_offlines_secondary_and_rolls_back_on_error() {
-    use greenlight_boot::{
+    use mzd_carrier::{
         ChainloadPlatform, KexecRequest, PlatformConfig, PlatformError, platform::LinuxPlatform,
     };
 
@@ -2840,7 +2838,7 @@ fn linux_kexec_load_module_pins_cpu0_offlines_secondary_and_rolls_back_on_error(
 #[cfg(unix)]
 #[test]
 fn pu_client_quiesce_guard_stops_galcore_and_vpu_clients_and_resumes_on_drop() {
-    use greenlight_boot::platform::{
+    use mzd_carrier::platform::{
         ProcessQuiesceOps, PuClientQuiesceGuard, discover_pu_client_pids,
         is_pid_fully_stopped_or_gone, is_pu_device_path, parse_proc_stat_state,
     };
@@ -2902,7 +2900,7 @@ fn pu_client_quiesce_guard_stops_galcore_and_vpu_clients_and_resumes_on_drop() {
         };
 
     make_proc(1, "init_cmu", 'S', Some("/dev/galcore"), None);
-    make_proc(50, "greenlight-boot", 'R', Some("/dev/galcore"), None);
+    make_proc(50, "mzd-carrier", 'R', Some("/dev/galcore"), None);
     make_proc(114, "vim_app", 'S', Some("/dev/spidev0.0"), None);
     make_proc(304, "jciNativegui", 'R', Some("/dev/galcore"), None);
     make_proc(410, "paused_ui", 'T', Some("/dev/galcore"), None);
@@ -3093,7 +3091,7 @@ fn build_synthetic_fdt_v17(
 
 fn synthetic_glk2_jump_module_bytes(tag: &[u8]) -> Vec<u8> {
     let mut v = synthetic_kexec_bytes(tag);
-    v.extend_from_slice(greenlight_boot::GLKX_V2_ABI_MARKER);
+    v.extend_from_slice(mzd_carrier::GLKX_V2_ABI_MARKER);
     v
 }
 
@@ -3106,7 +3104,7 @@ fn encode_glp1_frame(json: &str, schema: u32, gen_num: u64, ts: u64) -> Vec<u8> 
     let mut crc_buf = Vec::with_capacity(canonical.len() + body.len());
     crc_buf.extend_from_slice(canonical.as_bytes());
     crc_buf.extend_from_slice(body);
-    let crc = greenlight_boot::crc32_ieee(&crc_buf);
+    let crc = mzd_carrier::crc32_ieee(&crc_buf);
     let mut out = format!(
         "GLP1 crc32={crc:08x} schema={schema} gen={gen_num} ts={ts} len={}\n",
         body.len()
@@ -3143,7 +3141,7 @@ fn b64_encode_test(input: &[u8]) -> String {
 
 #[test]
 fn dtb_chosen_property_walker_handles_valid_missing_wrong_node_and_malformed_fdt() {
-    use greenlight_boot::{DTB_INPLACE_ZRELADDR_PROP, dtb_has_chosen_property};
+    use mzd_carrier::{DTB_INPLACE_ZRELADDR_PROP, dtb_has_chosen_property};
 
     let with_chosen = build_synthetic_fdt_v17(true, false, false);
     assert!(dtb_has_chosen_property(
@@ -3192,7 +3190,7 @@ fn dtb_chosen_property_walker_handles_valid_missing_wrong_node_and_malformed_fdt
 
 #[test]
 fn glk2_cached_staging_end_to_end_inplace_and_legacy_v1_fallback() {
-    use greenlight_boot::{
+    use mzd_carrier::{
         Fnv1a32Words, GLK2_MAGIC, GLKX_FLAG_INPLACE_BOOT, compute_glk2_header_check,
         module_supports_glk2_cached,
     };
@@ -3347,7 +3345,7 @@ fn glk2_cached_staging_end_to_end_inplace_and_legacy_v1_fallback() {
 
 #[test]
 fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() {
-    use greenlight_boot::{DEFAULT_VAULT_CACHE_FILENAME, VaultBundle, VaultEntry, VaultEntryKind};
+    use mzd_carrier::{DEFAULT_VAULT_CACHE_FILENAME, VaultBundle, VaultEntry, VaultEntryKind};
 
     let make_boot_dir = |prefix: &str| -> (TempDir, PathBuf) {
         let out_dir = TempDir::new(prefix);
@@ -3437,7 +3435,7 @@ fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() 
 
 #[test]
 fn vault_glv1_roundtrip_crc_tamper_overflow_and_path_traversal() {
-    use greenlight_boot::{
+    use mzd_carrier::{
         MAX_VAULT_HANDOFF_BYTES, VaultBundle, VaultEntry, VaultEntryKind, VaultHandoffError,
     };
 
@@ -3579,7 +3577,7 @@ fn vault_glv1_roundtrip_crc_tamper_overflow_and_path_traversal() {
 #[cfg(unix)]
 #[test]
 fn vault_collect_from_gl_data_glp1_with_bak_fallback_and_cli_pack_unpack_scrub_e2e() {
-    use greenlight_boot::{MAX_VAULT_HANDOFF_BYTES, crc32_ieee, write_vault_handoff_mem};
+    use mzd_carrier::{MAX_VAULT_HANDOFF_BYTES, crc32_ieee, write_vault_handoff_mem};
     use std::os::unix::fs::PermissionsExt;
 
     let work = TempDir::new("vault-cli-e2e");
@@ -3641,9 +3639,9 @@ fn vault_collect_from_gl_data_glp1_with_bak_fallback_and_cli_pack_unpack_scrub_e
     )
     .unwrap();
 
-    // 5. Run real CLI `greenlight-boot vault-pack --data-dir ... --out ...`
-    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
-    let vault_out = work.path().join("cmuboot/greenlight-vault.bin");
+    // 5. Run real CLI `mzd-carrier vault-pack --data-dir ... --out ...`
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
+    let vault_out = work.path().join("cmuboot/mzd-vault.bin");
     fs::create_dir_all(vault_out.parent().unwrap()).unwrap();
     let pack_out = Command::new(bin)
         .args([
@@ -3676,7 +3674,7 @@ fn vault_collect_from_gl_data_glp1_with_bak_fallback_and_cli_pack_unpack_scrub_e
     fs::write(&backing, vec![0u8; MAX_VAULT_HANDOFF_BYTES]).unwrap();
     write_vault_handoff_mem(&backing, 0, Some(&blob)).unwrap();
 
-    // 7. Run real CLI `greenlight-boot vault-unpack --dev <backing> --phys 0 --scrub ...`
+    // 7. Run real CLI `mzd-carrier vault-unpack --dev <backing> --phys 0 --scrub ...`
     let run_dir = work.path().join("run-greenlight");
     let bluez_dir = work.path().join("var-lib-bluetooth");
     let carplay_dir = work.path().join("var-lib-carplay");
@@ -3823,9 +3821,7 @@ fn discover_artifacts_supports_uncompressed_cpio_and_lz4_initramfs() {
 #[cfg(unix)]
 #[test]
 fn vault_handoff_mem_rejects_unaligned_symlink_and_oversized_inputs() {
-    use greenlight_boot::{
-        MAX_VAULT_HANDOFF_BYTES, read_vault_handoff_mem, write_vault_handoff_mem,
-    };
+    use mzd_carrier::{MAX_VAULT_HANDOFF_BYTES, read_vault_handoff_mem, write_vault_handoff_mem};
     use std::os::unix::fs::symlink;
 
     let d = TempDir::new("vault-mem-safety");
@@ -3849,7 +3845,7 @@ fn vault_handoff_mem_rejects_unaligned_symlink_and_oversized_inputs() {
 
 #[test]
 fn vault_collect_selects_highest_last_seen_bt_mac_and_honors_last_paired_file() {
-    use greenlight_boot::{VaultEntryKind, VaultPackSources, collect_vault_bundle};
+    use mzd_carrier::{VaultEntryKind, VaultPackSources, collect_vault_bundle};
 
     let work = TempDir::new("vault-multi-phone-mac");
     let base = work.path().join("greenlight-data");
@@ -3903,15 +3899,15 @@ fn vault_collect_selects_highest_last_seen_bt_mac_and_honors_last_paired_file() 
 #[cfg(unix)]
 #[test]
 fn p0_2_vault_pack_refuses_empty_and_populated_clobber_with_zero_wear_skip() {
-    use greenlight_boot::{
+    use mzd_carrier::{
         VaultBundle, VaultEntry, VaultEntryKind, VaultHandoffError, VaultPackWriteOutcome,
         crc32_ieee, write_vault_cache_guarded,
     };
     use std::os::unix::fs::symlink;
 
     let work = TempDir::new("vault-pack-p0-2-guard");
-    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
-    let out_file = work.path().join("greenlight-vault.bin");
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
+    let out_file = work.path().join("mzd-vault.bin");
     let empty_data = work.path().join("empty-data");
     fs::create_dir_all(&empty_data).unwrap();
 
@@ -4152,10 +4148,10 @@ fn p1_2_staged_mode_allows_omitted_initramfs_while_embedded_and_partial_fail_clo
     assert!(summary.cached_v2);
     assert!(summary.in_place_boot);
 
-    // 2. CLI `greenlight-boot pack --no-initramfs` works end-to-end with --artifact-dir!
+    // 2. CLI `mzd-carrier pack --no-initramfs` works end-to-end with --artifact-dir!
     fs::write(src.join("initramfs-hw11.cpio"), b"070701dummy-raw-cpio").unwrap();
     let cli_out_dir = work.path().join("cmuboot-cli-no-initrd");
-    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     let cli_pack = Command::new(bin)
         .args([
             "pack",
@@ -4236,7 +4232,7 @@ fn p1_2_staged_mode_allows_omitted_initramfs_while_embedded_and_partial_fail_clo
 
 #[test]
 fn bt_mgmt_bdaddr_parsing_wire_order_and_framing() {
-    use greenlight_boot::bt_mgmt::{
+    use mzd_carrier::bt_mgmt::{
         BdAddr, BtMgmtError, MGMT_EV_CMD_COMPLETE, MGMT_OP_SET_PUBLIC_ADDRESS, decode_mgmt_frame,
         encode_mgmt_cmd, validate_mgmt_write_len,
     };
@@ -4294,7 +4290,7 @@ fn bt_mgmt_bdaddr_parsing_wire_order_and_framing() {
     ));
 
     // CLI argument validation smoke checks (`bt-addr` fails closed with BT_ADDR_FAIL + exit 1).
-    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     for bad_args in [
         &["bt-addr", "00:00:00:00:00:00"][..],
         &["bt-addr", "--set", "not-a-mac"][..],
@@ -4307,7 +4303,7 @@ fn bt_mgmt_bdaddr_parsing_wire_order_and_framing() {
         let out = Command::new(bin)
             .args(bad_args)
             .output()
-            .expect("run greenlight-boot bt-addr");
+            .expect("run mzd-carrier bt-addr");
         assert_eq!(
             out.status.code(),
             Some(1),
@@ -4324,7 +4320,7 @@ fn bt_mgmt_bdaddr_parsing_wire_order_and_framing() {
 
 #[test]
 fn bt_mgmt_unconfigured_auto_off_settings_and_timeout_state_machine() {
-    use greenlight_boot::bt_mgmt::{
+    use mzd_carrier::bt_mgmt::{
         BdAddr, BtMgmtError, ControllerProbe, ControllerSettingsUpdate, MGMT_EV_INDEX_ADDED,
         MGMT_EV_UNCONF_INDEX_ADDED, MGMT_OP_READ_CONFIG_INFO, MGMT_OP_READ_INFO,
         MGMT_OP_SET_CONNECTABLE, MGMT_OP_SET_FAST_CONNECTABLE, MGMT_OP_SET_POWERED,
@@ -4622,7 +4618,7 @@ fn bt_mgmt_unconfigured_auto_off_settings_and_timeout_state_machine() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_platform_stage_vault_and_clear_scrubs_backing_mem_cleanly() {
-    use greenlight_boot::{
+    use mzd_carrier::{
         ChainloadPlatform, DEFAULT_VAULT_CACHE_FILENAME, MAX_VAULT_HANDOFF_BYTES, PlatformConfig,
         VaultBundle, VaultEntry, VaultEntryKind, platform::LinuxPlatform, read_vault_handoff_mem,
     };
@@ -4661,7 +4657,7 @@ fn linux_platform_stage_vault_and_clear_scrubs_backing_mem_cleanly() {
 
 #[test]
 fn ibc_emu_glk2_flags_validation_and_module_capability_gate() {
-    use greenlight_boot::{
+    use mzd_carrier::{
         BootOutcome, FallthroughReason, GLK2_MAGIC, GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU,
         GLKX_FLAG_INPLACE_BOOT, GLKX_IBC_EMU_ABI_MARKER, GLKX_V2_ABI_MARKER, IbcEmuMode,
         MAX_IBC_EMU_PAYLOAD_BYTES, MockPlatform, MockStagingRegion, StageError, StagedPayloadPlan,
@@ -4808,7 +4804,7 @@ fn ibc_emu_glk2_flags_validation_and_module_capability_gate() {
     assert_eq!(ddr_hdr[5], GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
 
     // 4. CLI rejects --ibc-cold-gpio without --ibc-emu
-    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     let bad_cli = Command::new(bin)
         .args([
             "dry-run",
@@ -4824,7 +4820,7 @@ fn ibc_emu_glk2_flags_validation_and_module_capability_gate() {
 
 #[test]
 fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
-    use greenlight_boot::{
+    use mzd_carrier::{
         ARM_SHIM_BYTES, ATAG_CMDLINE, ATAG_CORE, ATAG_INITRD2, ATAG_MEM, ATAG_NONE, ATAG_RAMDISK,
         ATAG_REVISION, ATAGS_PAGE_OFFSET, DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE,
         DEFAULT_STOCK_MEM_SIZE_BYTES, KEXEC_ARCH_ARM, KEXEC_PAGE_SIZE, KexecSegmentSpec,
@@ -5034,16 +5030,16 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
     // Verify eMMC PARTITION_ACCESS=0 helper: missing -> Ok(false), regular 512B -> Ok(true),
     // truncated -> Err, symlink -> Err.
     let emmc_dir = TempDir::new("kexec-emmc-switch");
-    assert!(!greenlight_boot::switch_emmc_to_user_area(&emmc_dir.path().join("absent")).unwrap());
+    assert!(!mzd_carrier::switch_emmc_to_user_area(&emmc_dir.path().join("absent")).unwrap());
     let emmc_mock = emmc_dir.path().join("mmcblk0");
     fs::write(&emmc_mock, vec![0x5au8; 4096]).unwrap();
-    assert!(greenlight_boot::switch_emmc_to_user_area(&emmc_mock).unwrap());
+    assert!(mzd_carrier::switch_emmc_to_user_area(&emmc_mock).unwrap());
     let emmc_short = emmc_dir.path().join("short");
     fs::write(&emmc_short, vec![0u8; 64]).unwrap();
-    assert!(greenlight_boot::switch_emmc_to_user_area(&emmc_short).is_err());
+    assert!(mzd_carrier::switch_emmc_to_user_area(&emmc_short).is_err());
     let emmc_link = emmc_dir.path().join("link");
     std::os::unix::fs::symlink(&emmc_mock, &emmc_link).unwrap();
-    assert!(greenlight_boot::switch_emmc_to_user_area(&emmc_link).is_err());
+    assert!(mzd_carrier::switch_emmc_to_user_area(&emmc_link).is_err());
 
     let mut mock_load_only = MockKexecTransport::default();
     execute_stock_kexec(&plan, &mut mock_load_only, true).expect("load only");
@@ -5095,7 +5091,7 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
     let work = TempDir::new("kexec-stock-cli");
     let img_path = work.path().join("ffx00-factory.bin");
     fs::write(&img_path, &toob_img).unwrap();
-    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     let dry = Command::new(bin)
         .args([
             "kexec-stock",
@@ -5140,9 +5136,7 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
 
 #[test]
 fn stock_linux_3_0_35_128kib_stack_safety_for_verify_and_vault() {
-    use greenlight_boot::{
-        MAX_VAULT_HANDOFF_BYTES, read_vault_handoff_mem, write_vault_handoff_mem,
-    };
+    use mzd_carrier::{MAX_VAULT_HANDOFF_BYTES, read_vault_handoff_mem, write_vault_handoff_mem};
 
     // Stock Mazda Linux 3.0.35 defaults to `ulimit -s 128` (128 KiB RLIMIT_STACK).
     // Verify streaming payload hashing (`verify_all_streaming`) and 8 KiB vault handoff I/O
@@ -5178,7 +5172,7 @@ fn stock_linux_3_0_35_128kib_stack_safety_for_verify_and_vault() {
 
     #[cfg(target_os = "linux")]
     {
-        let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+        let bin = env!("CARGO_BIN_EXE_mzd-carrier");
         let out = Command::new("/bin/sh")
             .arg("-c")
             .arg("ulimit -s 128 && exec \"$@\"")
@@ -5192,10 +5186,10 @@ fn stock_linux_3_0_35_128kib_stack_safety_for_verify_and_vault() {
                 fix.manifest_path.to_str().unwrap(),
             ])
             .output()
-            .expect("run greenlight-boot verify under ulimit -s 128");
+            .expect("run mzd-carrier verify under ulimit -s 128");
         assert!(
             out.status.success(),
-            "greenlight-boot verify under ulimit -s 128 failed ({:?}): stdout={} stderr={}",
+            "mzd-carrier verify under ulimit -s 128 failed ({:?}): stdout={} stderr={}",
             out.status,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
@@ -5205,7 +5199,7 @@ fn stock_linux_3_0_35_128kib_stack_safety_for_verify_and_vault() {
 
 #[test]
 fn phase2b_kexec_stock_emmc_user_area_switch_and_missing_dev_fallback() {
-    use greenlight_boot::{
+    use mzd_carrier::{
         DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES,
         KexecStockError, MockKexecTransport, StockKexecInputs, execute_stock_kexec,
         plan_stock_kexec, switch_emmc_to_user_area,
@@ -5266,7 +5260,7 @@ fn phase2b_kexec_stock_emmc_user_area_switch_and_missing_dev_fallback() {
 
 #[test]
 fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
-    use greenlight_boot::{
+    use mzd_carrier::{
         FlashHelperAction, FlashHelperBuildInputs, KexecStockError, Sha256,
         build_flash_helper_initrd, extract_stock_from_toob_bytes, patch_cmdline_for_flash_helper,
         validate_factory_sector0_for_helper,
@@ -5481,7 +5475,7 @@ fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
     fs::write(&k_path, &upd_kern).unwrap();
     fs::write(&ir_path, &upd_ir).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_greenlight-boot");
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     let out_un = Command::new(bin)
         .args([
             "kexec-stock",
@@ -5552,4 +5546,60 @@ fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
         .output()
         .expect("run bad update CLI");
     assert_eq!(bad_cli.status.code(), Some(1));
+}
+
+#[test]
+fn vault_stage_prefers_mzd_vault_and_falls_back_to_legacy() {
+    use mzd_carrier::platform::ChainloadPlatform;
+    use mzd_carrier::{
+        DEFAULT_VAULT_CACHE_FILENAME, LEGACY_VAULT_CACHE_FILENAME, MockPlatform, VaultBundle,
+        VaultEntry, VaultEntryKind,
+    };
+
+    assert_eq!(DEFAULT_VAULT_CACHE_FILENAME, "mzd-vault.bin");
+    assert_eq!(LEGACY_VAULT_CACHE_FILENAME, "greenlight-vault.bin");
+
+    let work = TempDir::new("vault-legacy-fallback");
+    let legacy_bundle = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::Timezone,
+            mode: 0o644,
+            rel_path: String::new(),
+            data: b"UTC0".to_vec(),
+        }],
+    };
+    let legacy_bytes = legacy_bundle.encode().unwrap();
+    fs::write(work.path().join(LEGACY_VAULT_CACHE_FILENAME), &legacy_bytes).unwrap();
+
+    // 1. Only legacy greenlight-vault.bin exists -> staged read-only as migration fallback.
+    let mut plat = MockPlatform::default();
+    let n = plat.stage_vault_for_boot(work.path()).unwrap();
+    assert_eq!(n, legacy_bytes.len());
+    assert_eq!(
+        plat.mock_vault_blob.as_deref(),
+        Some(legacy_bytes.as_slice())
+    );
+
+    // 2. When mzd-vault.bin exists alongside legacy file -> mzd-vault.bin takes priority.
+    let primary_bundle = VaultBundle {
+        entries: vec![VaultEntry {
+            kind: VaultEntryKind::Timezone,
+            mode: 0o644,
+            rel_path: String::new(),
+            data: b"CST6CDT".to_vec(),
+        }],
+    };
+    let primary_bytes = primary_bundle.encode().unwrap();
+    fs::write(
+        work.path().join(DEFAULT_VAULT_CACHE_FILENAME),
+        &primary_bytes,
+    )
+    .unwrap();
+    let mut plat2 = MockPlatform::default();
+    let n2 = plat2.stage_vault_for_boot(work.path()).unwrap();
+    assert_eq!(n2, primary_bytes.len());
+    assert_eq!(
+        plat2.mock_vault_blob.as_deref(),
+        Some(primary_bytes.as_slice())
+    );
 }

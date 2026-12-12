@@ -11,7 +11,7 @@
 //! - strictly read-only removable USB `mount(MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC)`
 //!   and `umount2()`.
 
-use crate::fdt::patch_fdt_chosen;
+use crate::fdt::{patch_fdt_chosen, read_chosen_bootargs};
 use crate::manifest::{parse_manifest, LiveUsbManifest, MAX_MANIFEST_BYTES};
 use crate::sha256::{Digest, Sha256};
 use crate::toob::{
@@ -896,22 +896,27 @@ pub fn probe_reverse_engaged(
         return read_gpio_with_polarity(path, explicit_active_low, false);
     }
 
-    // 1. Runtime state file published by Linux 7 userspace (active-HIGH, fail-closed on garbage).
-    let run_rev = Path::new("/run/greenlight/reverse-active");
-    if run_rev.exists() {
-        let raw = read_virtual_file_bounded(run_rev, 64)
-            .map_err(|e| KexecError::Io(format!("read {}: {e}", run_rev.display())))?;
-        let s = std::str::from_utf8(&raw).map_err(|e| {
-            KexecError::InvalidInput(format!("non-UTF-8 {}: {e}", run_rev.display()))
-        })?;
-        return match s.trim() {
-            "1" | "true" | "TRUE" | "on" | "ON" => Ok(true),
-            "0" | "false" | "FALSE" | "off" | "OFF" => Ok(false),
-            other => Err(KexecError::InvalidInput(format!(
-                "unexpected Reverse state {other:?} in {}",
-                run_rev.display()
-            ))),
-        };
+    // 1. Optional runtime state file published by guest userspace (active-HIGH, fail-closed on garbage).
+    for candidate in [
+        "/run/mzd-boot/reverse-active",
+        "/run/greenlight/reverse-active",
+    ] {
+        let run_rev = Path::new(candidate);
+        if run_rev.exists() {
+            let raw = read_virtual_file_bounded(run_rev, 64)
+                .map_err(|e| KexecError::Io(format!("read {}: {e}", run_rev.display())))?;
+            let s = std::str::from_utf8(&raw).map_err(|e| {
+                KexecError::InvalidInput(format!("non-UTF-8 {}: {e}", run_rev.display()))
+            })?;
+            return match s.trim() {
+                "1" | "true" | "TRUE" | "on" | "ON" => Ok(true),
+                "0" | "false" | "FALSE" | "off" | "OFF" => Ok(false),
+                other => Err(KexecError::InvalidInput(format!(
+                    "unexpected Reverse state {other:?} in {}",
+                    run_rev.display()
+                ))),
+            };
+        }
     }
 
     // 2. Stock / Linux sysfs Reverse GPIO nodes (auto-detect sibling active_low!).
@@ -1029,6 +1034,8 @@ pub fn is_escape_hatch_triggered(extra_flags: &[PathBuf], probe_evdev: bool) -> 
     let default_flags = [
         "/tmp/mzd-boot-escape-stock",
         "/run/mzd-boot-escape-stock",
+        "/tmp/mzd-escape-hatch",
+        "/run/mzd-escape-hatch",
         "/tmp/greenlight-escape-hatch",
         "/run/greenlight-escape-hatch",
     ];
@@ -1255,6 +1262,118 @@ fn trigger_stock_escape(
     Ok(LiveUsbOutcome::StockEscape {
         reason,
         plan: Box::new(plan),
+    })
+}
+
+/// Verified read-only summary of an OS-agnostic `cmu-boot.toml` bundle directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBundleReport {
+    pub schema: u32,
+    pub name: String,
+    pub board: String,
+    pub kernel_path: PathBuf,
+    pub kernel_bytes: usize,
+    pub kernel_sha256: String,
+    pub dtb_path: PathBuf,
+    pub dtb_bytes: usize,
+    pub dtb_sha256: String,
+    pub dtb_bootargs: Option<String>,
+    pub initramfs_path: Option<PathBuf>,
+    pub initramfs_bytes: Option<usize>,
+    pub initramfs_sha256: Option<String>,
+    pub cmdline: Option<String>,
+    pub max_unsettled_boots: u32,
+    pub defer_on_reverse: bool,
+    pub escape_hatch: String,
+}
+
+/// Strictly read-only, fail-closed verifier for any OS-agnostic `cmu-boot.toml` bundle
+/// (kernel `zImage` + FDT `dtb` + optional `initramfs`).
+///
+/// Rejects symlinks on `boot_dir`, `cmu-boot.toml`, and every artifact path component;
+/// checks SHA-256 digests, ARMv7 `zImage` magic/size, and FDT v17 structure with zero
+/// assumptions about `mzdd`, `libmzd`, or guest userspace.
+pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecError> {
+    let dir_meta = fs::symlink_metadata(boot_dir)
+        .map_err(|e| KexecError::Io(format!("lstat {}: {e}", boot_dir.display())))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(KexecError::InvalidInput(format!(
+            "boot_dir {} must be a real directory (symlinks rejected)",
+            boot_dir.display()
+        )));
+    }
+
+    let manifest_path = boot_dir.join("cmu-boot.toml");
+    let manifest_meta = fs::symlink_metadata(&manifest_path)
+        .map_err(|e| KexecError::Io(format!("lstat {}: {e}", manifest_path.display())))?;
+    if !manifest_meta.file_type().is_file() {
+        return Err(KexecError::InvalidInput(format!(
+            "{} is not a regular file",
+            manifest_path.display()
+        )));
+    }
+
+    let manifest_bytes = read_regular_bounded(&manifest_path, MAX_MANIFEST_BYTES)
+        .map_err(|e| KexecError::Io(format!("read cmu-boot.toml: {e}")))?;
+    let manifest_str = std::str::from_utf8(&manifest_bytes)
+        .map_err(|e| KexecError::InvalidInput(format!("cmu-boot.toml is not valid UTF-8: {e}")))?;
+    let manifest = parse_manifest(manifest_str)
+        .map_err(|e| KexecError::InvalidInput(format!("invalid cmu-boot.toml: {e}")))?;
+
+    let kernel = read_artifact_under_root(boot_dir, &manifest.kernel, MAX_ZIMAGE_BYTES as u64)?;
+    let actual_k = Sha256::hash_bytes(&kernel);
+    if actual_k != manifest.kernel_sha256 {
+        return Err(KexecError::IntegrityMismatch(format!(
+            "kernel SHA-256 mismatch: got {actual_k}, expected {}",
+            manifest.kernel_sha256
+        )));
+    }
+    validate_zimage_header(&kernel).map_err(|e| KexecError::InvalidInput(e.to_string()))?;
+
+    let dtb = read_artifact_under_root(boot_dir, &manifest.dtb, MAX_LINUX_DTB_BYTES as u64)?;
+    let actual_d = Sha256::hash_bytes(&dtb);
+    if actual_d != manifest.dtb_sha256 {
+        return Err(KexecError::IntegrityMismatch(format!(
+            "dtb SHA-256 mismatch: got {actual_d}, expected {}",
+            manifest.dtb_sha256
+        )));
+    }
+    let dtb_bootargs =
+        read_chosen_bootargs(&dtb).map_err(|e| KexecError::InvalidInput(e.to_string()))?;
+
+    let (initramfs_bytes, initramfs_sha256) =
+        match (&manifest.initramfs, &manifest.initramfs_sha256) {
+            (Some(rel), Some(expected)) => {
+                let buf = read_artifact_under_root(boot_dir, rel, MAX_LINUX_INITRD_BYTES as u64)?;
+                let actual_i = Sha256::hash_bytes(&buf);
+                if actual_i != *expected {
+                    return Err(KexecError::IntegrityMismatch(format!(
+                        "initramfs SHA-256 mismatch: got {actual_i}, expected {expected}"
+                    )));
+                }
+                (Some(buf.len()), Some(actual_i.to_hex()))
+            }
+            _ => (None, None),
+        };
+
+    Ok(VerifiedBundleReport {
+        schema: manifest.schema,
+        name: manifest.name,
+        board: manifest.board,
+        kernel_path: manifest.kernel,
+        kernel_bytes: kernel.len(),
+        kernel_sha256: actual_k.to_hex(),
+        dtb_path: manifest.dtb,
+        dtb_bytes: dtb.len(),
+        dtb_sha256: actual_d.to_hex(),
+        dtb_bootargs,
+        initramfs_path: manifest.initramfs,
+        initramfs_bytes,
+        initramfs_sha256,
+        cmdline: manifest.cmdline,
+        max_unsettled_boots: manifest.safety.max_unsettled_boots,
+        defer_on_reverse: manifest.safety.defer_on_reverse,
+        escape_hatch: manifest.safety.escape_hatch,
     })
 }
 

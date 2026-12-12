@@ -8,7 +8,8 @@
 
 use mzd_boot_kexec::kexec::{
     execute_kexec_plan, native_kexec_transport, plan_stock_kexec_from_toob_file,
-    run_live_usb_override, KexecPlan, LiveUsbOptions, LiveUsbOutcome, DEFAULT_STOCK_TOOB_PATH,
+    run_live_usb_override, verify_os_bundle, KexecPlan, LiveUsbOptions, LiveUsbOutcome,
+    VerifiedBundleReport, DEFAULT_STOCK_TOOB_PATH,
 };
 use mzd_boot_kexec::toob::{
     parse_mbr_sector0, read_ro_prefix_exact, verify_bootloader_preflight_ro, TOOB_SECTOR_SIZE,
@@ -32,6 +33,7 @@ fn print_usage() {
            mzd-boot preflight [--mtd0 <PATH>] [--mtd2 <PATH>] [--mtd3 <PATH>] [--mbr <PATH>] [--total-sectors <N>] [--json]\n\
            mzd-boot plan [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--min-p3-mib <MiB>] [--json]\n\
            mzd-boot verify-revert [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--json]\n\
+           mzd-boot verify-bundle --boot-dir <DIR> [--json]\n\
            mzd-boot live-usb-boot (--usb-dir <DIR> | --scan-dev) [--poll-ms <MS>] [--cmdline-file <PATH>]\n\
                                   [--stock-toob <PATH>] [--reverse-gpio <PATH>] [--reverse-active-low|--reverse-active-high]\n\
                                   [--escape-flag <PATH>] [--no-evdev] [--dry-run] [--load-only] [--json]\n\
@@ -586,6 +588,119 @@ fn run_live_usb_boot(args: &[String]) -> Result<CmdResult, String> {
     }
 }
 
+fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
+    if json {
+        let initramfs_json = match (
+            &report.initramfs_path,
+            report.initramfs_bytes,
+            &report.initramfs_sha256,
+        ) {
+            (Some(p), Some(bytes), Some(sha)) => format!(
+                "{{\"path\": \"{}\", \"bytes\": {bytes}, \"sha256\": \"{sha}\"}}",
+                json_escape(&p.display().to_string())
+            ),
+            _ => "null".to_string(),
+        };
+        let dtb_bootargs_json = match &report.dtb_bootargs {
+            Some(s) => format!("\"{}\"", json_escape(s)),
+            None => "null".to_string(),
+        };
+        let cmdline_json = match &report.cmdline {
+            Some(s) => format!("\"{}\"", json_escape(s)),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\n\
+             \x20 \"status\": \"BUNDLE_VERIFY_OK\",\n\
+             \x20 \"schema\": {},\n\
+             \x20 \"name\": \"{}\",\n\
+             \x20 \"board\": \"{}\",\n\
+             \x20 \"kernel\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}},\n\
+             \x20 \"dtb\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\", \"bootargs\": {dtb_bootargs_json}}},\n\
+             \x20 \"initramfs\": {initramfs_json},\n\
+             \x20 \"cmdline\": {cmdline_json},\n\
+             \x20 \"safety\": {{\"max_unsettled_boots\": {}, \"defer_on_reverse\": {}, \"escape_hatch\": \"{}\"}}\n\
+             }}",
+            report.schema,
+            json_escape(&report.name),
+            json_escape(&report.board),
+            json_escape(&report.kernel_path.display().to_string()),
+            report.kernel_bytes,
+            report.kernel_sha256,
+            json_escape(&report.dtb_path.display().to_string()),
+            report.dtb_bytes,
+            report.dtb_sha256,
+            report.max_unsettled_boots,
+            report.defer_on_reverse,
+            json_escape(&report.escape_hatch),
+        )
+    } else {
+        let mut lines = vec![
+            format!(
+                "BUNDLE_VERIFY_OK: name=\"{}\" board={} schema={}",
+                report.name, report.board, report.schema
+            ),
+            format!(
+                "  kernel    : {} ({} B, sha256={})",
+                report.kernel_path.display(),
+                report.kernel_bytes,
+                report.kernel_sha256
+            ),
+            format!(
+                "  dtb       : {} ({} B, sha256={})",
+                report.dtb_path.display(),
+                report.dtb_bytes,
+                report.dtb_sha256
+            ),
+        ];
+        if let (Some(p), Some(bytes), Some(sha)) = (
+            &report.initramfs_path,
+            report.initramfs_bytes,
+            &report.initramfs_sha256,
+        ) {
+            lines.push(format!(
+                "  initramfs : {} ({bytes} B, sha256={sha})",
+                p.display()
+            ));
+        } else {
+            lines.push("  initramfs : none (kernel-embedded or omitted)".to_string());
+        }
+        lines.push(format!(
+            "  safety    : max_unsettled_boots={} defer_on_reverse={} escape_hatch={}",
+            report.max_unsettled_boots, report.defer_on_reverse, report.escape_hatch
+        ));
+        lines.join("\n")
+    }
+}
+
+fn run_verify_bundle(args: &[String]) -> Result<CmdResult, String> {
+    let mut boot_dir: Option<PathBuf> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--boot-dir" => {
+                boot_dir = Some(PathBuf::from(require_str("--boot-dir", args.get(i + 1))?));
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(CmdResult::ok(String::new()));
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+
+    let dir = boot_dir.ok_or_else(|| "verify-bundle requires --boot-dir <DIR>".to_string())?;
+    let report = verify_os_bundle(&dir).map_err(|e| e.to_string())?;
+    Ok(CmdResult::ok(format_bundle_report(&report, json)))
+}
+
 fn run_reboot_stock(args: &[String]) -> Result<CmdResult, String> {
     let mut stock_toob = PathBuf::from(DEFAULT_STOCK_TOOB_PATH);
     let mut dry_run = false;
@@ -645,11 +760,12 @@ fn run(args: &[String]) -> Result<CmdResult, String> {
             Ok(CmdResult::ok(String::new()))
         }
         "plan" | "verify-revert" => run_plan_or_revert(&args[1], &args[2..]),
+        "verify-bundle" => run_verify_bundle(&args[2..]),
         "preflight" => run_preflight(&args[2..]),
         "live-usb-boot" => run_live_usb_boot(&args[2..]),
         "reboot-stock" => run_reboot_stock(&args[2..]),
         other => Err(format!(
-            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, live-usb-boot, or reboot-stock)"
+            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, live-usb-boot, or reboot-stock)"
         )),
     }
 }
@@ -874,6 +990,148 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.contains("unrecognized SPI-NOR hash"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_verify_bundle_valid_optional_initramfs_and_fail_closed_tamper() {
+        let dir = mktemp("verify-bundle");
+        fs::create_dir_all(dir.join("boot")).unwrap();
+
+        let mut z = vec![0x5Au8; 4096];
+        z[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+        z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        let zlen = z.len() as u32;
+        z[0x2c..0x30].copy_from_slice(&zlen.to_le_bytes());
+        let d = minimal_dtb();
+        let initrd = b"070701minimal-custom-os-initramfsTRAILER!!!\0";
+
+        let k_sha = Sha256::hash_bytes(&z);
+        let d_sha = Sha256::hash_bytes(&d);
+        let i_sha = Sha256::hash_bytes(initrd);
+        fs::write(dir.join("boot/zImage"), &z).unwrap();
+        fs::write(dir.join("boot/cmu.dtb"), &d).unwrap();
+        fs::write(dir.join("boot/initramfs.cpio"), initrd).unwrap();
+
+        // 1. OS-agnostic bundle WITH initramfs passes human + JSON
+        fs::write(
+            dir.join("cmu-boot.toml"),
+            format!(
+                "schema = 1\nname = \"Custom Minimal Linux\"\nboard = \"mazda-gen1-imx6q\"\n\
+                 kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\ninitramfs = \"boot/initramfs.cpio\"\n\
+                 [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\ninitramfs = \"{i_sha}\"\n\
+                 [safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n"
+            ),
+        )
+        .unwrap();
+
+        let res = run(&s(&[
+            "mzd-boot",
+            "verify-bundle",
+            "--boot-dir",
+            dir.to_str().unwrap(),
+        ]))
+        .expect("verify-bundle human ok");
+        assert!(res.output.contains("BUNDLE_VERIFY_OK"));
+        assert!(res.output.contains("Custom Minimal Linux"));
+        assert!(res.output.contains("boot/initramfs.cpio"));
+
+        let jres = run(&s(&[
+            "mzd-boot",
+            "verify-bundle",
+            "--boot-dir",
+            dir.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("verify-bundle json ok");
+        assert!(jres.output.contains("\"status\": \"BUNDLE_VERIFY_OK\""));
+        assert!(jres.output.contains(&format!("\"sha256\": \"{i_sha}\"")));
+
+        // 2. Kernel-only bundle (omitted initramfs) passes cleanly
+        fs::write(
+            dir.join("cmu-boot.toml"),
+            format!(
+                "schema = 1\nname = \"Kernel-Only OS\"\nboard = \"mazda-gen1-imx6q\"\n\
+                 kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
+                 [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
+            ),
+        )
+        .unwrap();
+        let k_only = run(&s(&[
+            "mzd-boot",
+            "verify-bundle",
+            "--boot-dir",
+            dir.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("kernel-only verify-bundle ok");
+        assert!(k_only.output.contains("\"initramfs\": null"));
+
+        // 3. Tampered kernel fails closed on SHA-256 mismatch
+        let mut bad_z = z.clone();
+        bad_z[128] ^= 0xFF;
+        fs::write(dir.join("boot/zImage"), &bad_z).unwrap();
+        let err = run(&s(&[
+            "mzd-boot",
+            "verify-bundle",
+            "--boot-dir",
+            dir.to_str().unwrap(),
+        ]))
+        .err()
+        .expect("tampered kernel must fail");
+        assert!(err.contains("SHA-256 mismatch"));
+
+        // 4. Bad ARM zImage magic (even with matching SHA-256!) fails closed
+        let mut bad_magic = vec![0x00u8; 4096];
+        bad_magic[0] = 0xAA;
+        let bad_m_sha = Sha256::hash_bytes(&bad_magic);
+        fs::write(dir.join("boot/zImage"), &bad_magic).unwrap();
+        fs::write(
+            dir.join("cmu-boot.toml"),
+            format!(
+                "schema = 1\nname = \"Bad Magic\"\nboard = \"mazda-gen1-imx6q\"\n\
+                 kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
+                 [sha256]\nkernel = \"{bad_m_sha}\"\ndtb = \"{d_sha}\"\n"
+            ),
+        )
+        .unwrap();
+        let err_magic = run(&s(&[
+            "mzd-boot",
+            "verify-bundle",
+            "--boot-dir",
+            dir.to_str().unwrap(),
+        ]))
+        .err()
+        .expect("bad zImage magic must fail");
+        assert!(err_magic.contains("zImage"));
+
+        // 5. Symlinked payload rejected fail-closed
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::write(dir.join("real-zImage"), &z).unwrap();
+            fs::remove_file(dir.join("boot/zImage")).unwrap();
+            symlink(dir.join("real-zImage"), dir.join("boot/zImage")).unwrap();
+            fs::write(
+                dir.join("cmu-boot.toml"),
+                format!(
+                    "schema = 1\nname = \"Symlink Test\"\nboard = \"mazda-gen1-imx6q\"\n\
+                     kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
+                     [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
+                ),
+            )
+            .unwrap();
+            let err_sym = run(&s(&[
+                "mzd-boot",
+                "verify-bundle",
+                "--boot-dir",
+                dir.to_str().unwrap(),
+            ]))
+            .err()
+            .expect("symlinked kernel must fail");
+            assert!(err_sym.contains("symlink"));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

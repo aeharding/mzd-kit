@@ -2,7 +2,7 @@
 //! Pure-`libc` Linux Bluetooth Management (MGMT) socket client (`AF_BLUETOOTH`, `HCI_CHANNEL_CONTROL`).
 //!
 //! Replaces `btmgmt` + `libreadline` + `libtinfo` (`-444 KiB`) and `/init`'s `mkfifo` shell wrapper
-//! with a `<2 ms`, non-blocking (`poll()`-bounded) native subcommand in `greenlight-boot`:
+//! with a `<2 ms`, non-blocking (`poll()`-bounded) native subcommand in `mzd-carrier`:
 //! - Programs `HCI_UNCONFIGURED` TI WL1285Q public BD_ADDR (`MGMT_OP_SET_PUBLIC_ADDRESS = 0x0039`),
 //!   automatically recovering from the 2 s post-`HCI_SETUP` `HCI_AUTO_OFF` `REJECTED` window and
 //!   waiting on `MGMT_EV_INDEX_ADDED (0x0004)` via `poll()` (zero sleep loops).

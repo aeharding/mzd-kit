@@ -1,10 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Greenlight OS — Guided One-Time Serial Installer & USB Stager for Stock v70 / v74 (#32 Track A)
+# mzd-boot — Guided One-Time Serial Installer & USB Stager for Stock v70 / v74
 #
 # Provides a zero-Open-Connect-dependency path for bone-stock Mazda Connect Gen-1 v70 / v74
 # CMUs where factory USB autorun is locked:
-# 1. Optional `--stage-usb <DIR>`: copies `greenlight-bootstrap.sh` + `greenlight-bootstrap-hook.sh`
+# 1. Optional `--stage-usb <DIR>`: copies `mzd-bootstrap.sh` + `mzd-bootstrap-hook.sh`
 #    + `SHA256SUMS` cleanly onto a FAT32 USB stick (refusing symlinks and host system paths).
 # 2. Prints the exact, honest, copy-pasteable 3-wire 3.3 V TTL UART (`115200 8N1`) instructions
 #    and minimal CMU shell commands (install, verify, and 1-command uninstall).
@@ -12,15 +12,15 @@
 #    after displaying the exact commands (never runs silent unprompted flash writes!).
 #
 # Usage:
-#   ./scripts/bootstrap/serial-install.sh --stage-usb /Volumes/USB_STICK
-#   ./scripts/bootstrap/serial-install.sh --print-only
-#   ./scripts/bootstrap/serial-install.sh --connect /dev/cu.usbserial-XXXX
+#   ./boot/usb-bootstrapper/serial-install.sh --stage-usb /Volumes/USB_STICK
+#   ./boot/usb-bootstrapper/serial-install.sh --print-only
+#   ./boot/usb-bootstrapper/serial-install.sh --connect /dev/cu.usbserial-XXXX
 
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BOOTSTRAP_CLI="${SCRIPT_DIR}/greenlight-bootstrap.sh"
-BOOTSTRAP_HOOK="${SCRIPT_DIR}/greenlight-bootstrap-hook.sh"
+BOOTSTRAP_CLI="${SCRIPT_DIR}/mzd-bootstrap.sh"
+BOOTSTRAP_HOOK="${SCRIPT_DIR}/mzd-bootstrap-hook.sh"
 
 STAGE_USB=""
 SERIAL_DEV=""
@@ -34,7 +34,7 @@ Guided one-time reversible bootstrap installer for stock Mazda Connect Gen-1 v70
 (zero Open Connect dependency; 100% side-by-side compatible if Open Connect is also installed).
 
 Options:
-  --stage-usb <DIR>  Stage greenlight-bootstrap/ + SHA256SUMS onto a FAT32 USB directory
+  --stage-usb <DIR>  Stage mzd-bootstrap/ + SHA256SUMS onto a FAT32 USB directory
   --connect <TTY>    After printing instructions, open an interactive 115200 8N1 console
                      on <TTY> (e.g. /dev/cu.usbserial-* on macOS or /dev/ttyUSB0 on Linux)
   --print-only       Print the guided serial install & uninstall checklist without connecting
@@ -128,33 +128,33 @@ if [ -n "$STAGE_USB" ]; then
         esac
     done
 
-    DEST="${STAGE_USB}/greenlight-bootstrap"
-    for p in "$DEST" "$DEST/greenlight-bootstrap.sh" "$DEST/greenlight-bootstrap-hook.sh" "$DEST/SHA256SUMS"; do
+    DEST="${STAGE_USB}/mzd-bootstrap"
+    for p in "$DEST" "$DEST/mzd-bootstrap.sh" "$DEST/mzd-bootstrap-hook.sh" "$DEST/SHA256SUMS"; do
         if [ -L "$p" ]; then
             echo "ERROR: Refusing to follow pre-existing symlink at output path: $p" >&2
             exit 1
         fi
     done
     mkdir -p "$DEST"
-    cp -f "$BOOTSTRAP_CLI" "$DEST/greenlight-bootstrap.sh"
-    cp -f "$BOOTSTRAP_HOOK" "$DEST/greenlight-bootstrap-hook.sh"
-    chmod 755 "$DEST/greenlight-bootstrap.sh" "$DEST/greenlight-bootstrap-hook.sh"
-    HASH_CLI=$(sha256_file "$DEST/greenlight-bootstrap.sh")
-    HASH_HOOK=$(sha256_file "$DEST/greenlight-bootstrap-hook.sh")
+    cp -f "$BOOTSTRAP_CLI" "$DEST/mzd-bootstrap.sh"
+    cp -f "$BOOTSTRAP_HOOK" "$DEST/mzd-bootstrap-hook.sh"
+    chmod 755 "$DEST/mzd-bootstrap.sh" "$DEST/mzd-bootstrap-hook.sh"
+    HASH_CLI=$(sha256_file "$DEST/mzd-bootstrap.sh")
+    HASH_HOOK=$(sha256_file "$DEST/mzd-bootstrap-hook.sh")
     cat > "$DEST/SHA256SUMS" << EOF
-${HASH_CLI}  greenlight-bootstrap.sh
-${HASH_HOOK}  greenlight-bootstrap-hook.sh
+${HASH_CLI}  mzd-bootstrap.sh
+${HASH_HOOK}  mzd-bootstrap-hook.sh
 EOF
     echo "SERIAL_USB_STAGED: $DEST"
-    echo "  greenlight-bootstrap.sh      sha256=$HASH_CLI"
-    echo "  greenlight-bootstrap-hook.sh sha256=$HASH_HOOK"
+    echo "  mzd-bootstrap.sh      sha256=$HASH_CLI"
+    echo "  mzd-bootstrap-hook.sh sha256=$HASH_HOOK"
     echo "  SHA256SUMS"
     echo ""
 fi
 
 cat << 'GUIDE_EOF'
 ==============================================================================
-Greenlight OS — Guided One-Time Serial Bootstrap Install (Stock Mazda v70/v74)
+mzd-boot — Guided One-Time Serial Bootstrap Install (Stock Mazda v70/v74)
 ==============================================================================
 
 Wiring (3.3 V TTL UART ONLY — NEVER connect 5 V or RS-232 +/-12 V!):
@@ -172,32 +172,32 @@ Honest Firmware Credential Note (v70 vs 74.00.324A):
 
 One-Time Commands on the CMU Shell (with staged FAT32 USB drive plugged in):
   1. Locate your staged bootstrap folder on USB (typically under /tmp/mnt/sda1 or /tmp/mnt/sdb1):
-       BS_DIR=$(dirname "$(ls /tmp/mnt/sd*/greenlight-bootstrap/greenlight-bootstrap.sh 2>/dev/null | head -n 1)")
+       BS_DIR=$(dirname "$(ls /tmp/mnt/sd*/mzd-bootstrap/mzd-bootstrap.sh 2>/dev/null | head -n 1)")
        echo "BS_DIR=$BS_DIR"
 
   2. Verify SHA-256 checksums and copy to a 0700 tmpdir (FAT32 may be noexec):
        (cd "$BS_DIR" && sha256sum -c SHA256SUMS)
-       mkdir -p /tmp/gl-bs && chmod 700 /tmp/gl-bs
-       cp "$BS_DIR/"*.sh /tmp/gl-bs/ && chmod 700 /tmp/gl-bs/*.sh
+       mkdir -p /tmp/mzd-bs && chmod 700 /tmp/mzd-bs
+       cp "$BS_DIR/"*.sh /tmp/mzd-bs/ && chmod 700 /tmp/mzd-bs/*.sh
 
   3. Run the reversible installer (auto-detects & preserves Open Connect if present):
-       sh /tmp/gl-bs/greenlight-bootstrap.sh install
+       sh /tmp/mzd-bs/mzd-bootstrap.sh install
 
   4. Verify installation and confirm rootfs `/` is back to read-only (`ro`):
-       sh /tmp/gl-bs/greenlight-bootstrap.sh verify
-       sh /tmp/gl-bs/greenlight-bootstrap.sh status
-       rm -rf /tmp/gl-bs
+       sh /tmp/mzd-bs/mzd-bootstrap.sh verify
+       sh /tmp/mzd-bs/mzd-bootstrap.sh status
+       rm -rf /tmp/mzd-bs
 
   5. Power OFF ignition, unplug the bootstrapper USB stick, plug in your plain
-     1-partition FAT32 Greenlight Live USB (staged via `greenlight-boot pack`),
+     1-partition FAT32 OS Live USB (staged via `mzd-carrier pack`),
      and turn ignition ACC ON!
 
 Forever After (Zero Flash Writes):
-  - Plug Greenlight Live USB -> boots Greenlight OS (zero internal flash writes).
-  - Pull Greenlight Live USB -> boots 100% stock Mazda Connect (or Open Connect).
+  - Plug Live USB -> boots your OS bundle (zero internal flash writes).
+  - Pull Live USB -> boots 100% stock Mazda Connect (or Open Connect).
 
 One-Command Clean Uninstall (Restores Stock & Preserves Open Connect):
-  sh /tmp/gl-bs/greenlight-bootstrap.sh uninstall
+  sh /tmp/mzd-bs/mzd-bootstrap.sh uninstall
 ==============================================================================
 GUIDE_EOF
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Greenlight OS — Universal Zero-Serial FAT32 USB Bootstrapper Builder (#32)
+# mzd-boot — Universal Zero-Serial OS-Agnostic FAT32 USB Bootstrapper Builder
 #
 # Packages a clean, self-contained FAT32 USB root supporting BOTH Mazda Connect Gen-1 eras
 # with ZERO serial wires and ZERO Open Connect dependency (while remaining 100% side-by-side
@@ -10,32 +10,32 @@
 #      MIT-licensed mechanism adapted from Kenatia / `mazda-cmu150-wcp-mod` by Loc Le Van;
 #      see `LICENSES/MIT-Kenatia.txt` & `NOTICE`):
 #      - `jci-autoupdate` (0-byte marker)
-#      - `$(S=${HOME%root}; N=0; for D in sda1 sdb1 sdc1 sdd1; do P=${S}tmp${S}mnt${S}$D; I=$P${S}greenlight-bootstrap${S}run.sh; [ -f $I ] && { N=$((N+1)); F=$I; }; done; [ $N = 1 ] && sh $F).up`
-#      - `greenlight-bootstrap/run.sh` (strict N=1 USB match, atomic lock, per-boot double-run
+#      - `$(S=${HOME%root}; N=0; for D in sda1 sdb1 sdc1 sdd1; do P=${S}tmp${S}mnt${S}$D; I=$P${S}mzd-bootstrap${S}run.sh; [ -f $I ] && { N=$((N+1)); F=$I; }; done; [ $N = 1 ] && sh $F).up`
+#      - `mzd-bootstrap/run.sh` (strict N=1 USB match, atomic lock, per-boot double-run
 #        guard, TOCTOU-free RAM staging + fail-closed SHA256SUMS via sha256sum or openssl!)
 #   2. Pre-`59.00.502` (`v55` – `59.00.449`, native USB `tweaks.sh` autorun):
 #      - `tweaks.sh`
 #
 # Also supports clean plug-and-play UNINSTALL by passing `--uninstall-mode` (or dropping a
-# 0-byte `UNINSTALL_GREENLIGHT_BOOTSTRAP` file on the USB root), and optional `--zip <FILE.zip>`
-# output so Windows/macOS/Linux users can extract straight onto a FAT32 USB flash drive!
+# 0-byte `UNINSTALL_MZD_BOOTSTRAP` file on the USB root), and optional `--zip <FILE.zip>`
+# output so Windows/macOS/Linux users can extract straight onto a FAT32 USB flash drive.
 #
 # Usage:
-#   ./scripts/bootstrap/build-usb-bootstrapper.sh --out-dir /Volumes/USB_BOOT [--uninstall-mode]
-#   ./scripts/bootstrap/build-usb-bootstrapper.sh --zip ./dist/greenlight-usb-bootstrapper.zip [--uninstall-mode]
-#   ./scripts/bootstrap/build-usb-bootstrapper.sh --out-dir ./usb-stage --zip ./usb.zip [--uninstall-mode]
+#   ./boot/usb-bootstrapper/build-usb-bootstrapper.sh --out-dir /Volumes/USB_BOOT [--uninstall-mode]
+#   ./boot/usb-bootstrapper/build-usb-bootstrapper.sh --zip ./dist/mzd-usb-bootstrapper.zip [--uninstall-mode]
+#   ./boot/usb-bootstrapper/build-usb-bootstrapper.sh --out-dir ./usb-stage --zip ./usb.zip [--uninstall-mode]
 
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-BOOTSTRAP_CLI="${SCRIPT_DIR}/greenlight-bootstrap.sh"
-BOOTSTRAP_HOOK="${SCRIPT_DIR}/greenlight-bootstrap-hook.sh"
+BOOTSTRAP_CLI="${SCRIPT_DIR}/mzd-bootstrap.sh"
+BOOTSTRAP_HOOK="${SCRIPT_DIR}/mzd-bootstrap-hook.sh"
 KENATIA_LICENSE="${REPO_DIR}/LICENSES/MIT-Kenatia.txt"
 
-# Kenatia MIT-licensed zero-serial 74.00.324A+ jci-autoupdate trigger filename (185 chars;
+# Kenatia MIT-licensed zero-serial 74.00.324A+ jci-autoupdate trigger filename (178 chars;
 # 100% valid on FAT32, NTFS, APFS, ext4 — zero /\:*?"<>| characters; strict N=1 USB match).
-V74_UP_TRIGGER='$(S=${HOME%root}; N=0; for D in sda1 sdb1 sdc1 sdd1; do P=${S}tmp${S}mnt${S}$D; I=$P${S}greenlight-bootstrap${S}run.sh; [ -f $I ] && { N=$((N+1)); F=$I; }; done; [ $N = 1 ] && sh $F).up'
+V74_UP_TRIGGER='$(S=${HOME%root}; N=0; for D in sda1 sdb1 sdc1 sdd1; do P=${S}tmp${S}mnt${S}$D; I=$P${S}mzd-bootstrap${S}run.sh; [ -f $I ] && { N=$((N+1)); F=$I; }; done; [ $N = 1 ] && sh $F).up'
 
 OUT_DIR=""
 ZIP_OUT=""
@@ -50,12 +50,12 @@ Usage:
 Builds a ready-to-copy FAT32 USB folder (and/or extract-to-USB-root .zip) for BOTH
 bone-stock 74.00.324A+ (zero-serial jci-autoupdate) and pre-59.00.502 (tweaks.sh) CMUs:
   <DIR>/jci-autoupdate
-  <DIR>/$(S=...greenlight-bootstrap/run.sh...[ $N = 1 ] && sh $F).up
+  <DIR>/$(S=...mzd-bootstrap/run.sh...[ $N = 1 ] && sh $F).up
   <DIR>/tweaks.sh
-  <DIR>/greenlight-bootstrap/run.sh
-  <DIR>/greenlight-bootstrap/greenlight-bootstrap.sh
-  <DIR>/greenlight-bootstrap/greenlight-bootstrap-hook.sh
-  <DIR>/greenlight-bootstrap/SHA256SUMS
+  <DIR>/mzd-bootstrap/run.sh
+  <DIR>/mzd-bootstrap/mzd-bootstrap.sh
+  <DIR>/mzd-bootstrap/mzd-bootstrap-hook.sh
+  <DIR>/mzd-bootstrap/SHA256SUMS
   <DIR>/LICENSE-MIT-Kenatia.txt
   <DIR>/README.txt
 
@@ -64,8 +64,8 @@ Options:
                      and host system directories (/etc, /System, /jci, etc.)
   --zip <FILE.zip>   Also (or only) create a deterministic extract-to-USB-root .zip archive
                      (atomically written; refuses symlinks and protected host paths)
-  --uninstall-mode   Also create 0-byte UNINSTALL_GREENLIGHT_BOOTSTRAP marker so inserting
-                     the USB drive cleanly uninstalls greenlight-bootstrap (leaving Open Connect
+  --uninstall-mode   Also create 0-byte UNINSTALL_MZD_BOOTSTRAP marker so inserting
+                     the USB drive cleanly uninstalls mzd-bootstrap (leaving Open Connect
                      and Stock Mazda 100% intact)
   -h, --help         Show this help text
 EOF
@@ -169,7 +169,7 @@ if [ -n "$OUT_DIR" ]; then
     check_safe_target_path "$OUT_DIR" "--out-dir"
     STAGE_DIR="$OUT_DIR"
 else
-    TMP_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/gl-usb-zip-stage.XXXXXX")"
+    TMP_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/mzd-usb-zip-stage.XXXXXX")"
     STAGE_DIR="$TMP_STAGE"
 fi
 
@@ -198,31 +198,31 @@ refuse_symlink_target() {
         exit 1
     fi
 }
-refuse_symlink_target "$STAGE_DIR/greenlight-bootstrap"
-refuse_symlink_target "$STAGE_DIR/greenlight-bootstrap/run.sh"
-refuse_symlink_target "$STAGE_DIR/greenlight-bootstrap/greenlight-bootstrap.sh"
-refuse_symlink_target "$STAGE_DIR/greenlight-bootstrap/greenlight-bootstrap-hook.sh"
-refuse_symlink_target "$STAGE_DIR/greenlight-bootstrap/SHA256SUMS"
+refuse_symlink_target "$STAGE_DIR/mzd-bootstrap"
+refuse_symlink_target "$STAGE_DIR/mzd-bootstrap/run.sh"
+refuse_symlink_target "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap.sh"
+refuse_symlink_target "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap-hook.sh"
+refuse_symlink_target "$STAGE_DIR/mzd-bootstrap/SHA256SUMS"
 refuse_symlink_target "$STAGE_DIR/jci-autoupdate"
 refuse_symlink_target "$STAGE_DIR/$V74_UP_TRIGGER"
 refuse_symlink_target "$STAGE_DIR/tweaks.sh"
 refuse_symlink_target "$STAGE_DIR/LICENSE-MIT-Kenatia.txt"
 refuse_symlink_target "$STAGE_DIR/README.txt"
-refuse_symlink_target "$STAGE_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP"
+refuse_symlink_target "$STAGE_DIR/UNINSTALL_MZD_BOOTSTRAP"
 
 if [ -d "$STAGE_DIR/jci-autoupdate" ] || [ -d "$STAGE_DIR/$V74_UP_TRIGGER" ] \
-    || [ -d "$STAGE_DIR/tweaks.sh" ] || [ -d "$STAGE_DIR/greenlight-bootstrap/run.sh" ] \
+    || [ -d "$STAGE_DIR/tweaks.sh" ] || [ -d "$STAGE_DIR/mzd-bootstrap/run.sh" ] \
     || [ -d "$STAGE_DIR/LICENSE-MIT-Kenatia.txt" ] || [ -d "$STAGE_DIR/README.txt" ] \
-    || [ -d "$STAGE_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP" ]; then
+    || [ -d "$STAGE_DIR/UNINSTALL_MZD_BOOTSTRAP" ]; then
     echo "ERROR: Unexpected directory colliding with USB bootstrapper output file in $STAGE_DIR" >&2
     exit 1
 fi
-if [ -e "$STAGE_DIR/greenlight-bootstrap" ] && [ ! -d "$STAGE_DIR/greenlight-bootstrap" ]; then
-    echo "ERROR: Existing non-directory collides with $STAGE_DIR/greenlight-bootstrap" >&2
+if [ -e "$STAGE_DIR/mzd-bootstrap" ] && [ ! -d "$STAGE_DIR/mzd-bootstrap" ]; then
+    echo "ERROR: Existing non-directory collides with $STAGE_DIR/mzd-bootstrap" >&2
     exit 1
 fi
 
-mkdir -p "$STAGE_DIR/greenlight-bootstrap"
+mkdir -p "$STAGE_DIR/mzd-bootstrap"
 
 sha256_file() {
     f="$1"
@@ -243,18 +243,18 @@ PYEOF
     fi
 }
 
-cp -f "$BOOTSTRAP_CLI" "$STAGE_DIR/greenlight-bootstrap/greenlight-bootstrap.sh"
-cp -f "$BOOTSTRAP_HOOK" "$STAGE_DIR/greenlight-bootstrap/greenlight-bootstrap-hook.sh"
+cp -f "$BOOTSTRAP_CLI" "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap.sh"
+cp -f "$BOOTSTRAP_HOOK" "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap-hook.sh"
 cp -f "$KENATIA_LICENSE" "$STAGE_DIR/LICENSE-MIT-Kenatia.txt"
-chmod 755 "$STAGE_DIR/greenlight-bootstrap/greenlight-bootstrap.sh" \
-          "$STAGE_DIR/greenlight-bootstrap/greenlight-bootstrap-hook.sh"
+chmod 755 "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap.sh" \
+          "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap-hook.sh"
 chmod 644 "$STAGE_DIR/LICENSE-MIT-Kenatia.txt"
 
-HASH_CLI=$(sha256_file "$STAGE_DIR/greenlight-bootstrap/greenlight-bootstrap.sh")
-HASH_HOOK=$(sha256_file "$STAGE_DIR/greenlight-bootstrap/greenlight-bootstrap-hook.sh")
-cat > "$STAGE_DIR/greenlight-bootstrap/SHA256SUMS" << EOF
-${HASH_CLI}  greenlight-bootstrap.sh
-${HASH_HOOK}  greenlight-bootstrap-hook.sh
+HASH_CLI=$(sha256_file "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap.sh")
+HASH_HOOK=$(sha256_file "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap-hook.sh")
+cat > "$STAGE_DIR/mzd-bootstrap/SHA256SUMS" << EOF
+${HASH_CLI}  mzd-bootstrap.sh
+${HASH_HOOK}  mzd-bootstrap-hook.sh
 EOF
 
 # 1. Zero-serial 74.00.324A+ jci-autoupdate trigger files (MIT-licensed Kenatia mechanism)
@@ -262,24 +262,24 @@ EOF
 : > "$STAGE_DIR/$V74_UP_TRIGGER"
 chmod 644 "$STAGE_DIR/jci-autoupdate" "$STAGE_DIR/$V74_UP_TRIGGER"
 
-# 2. Hardened zero-serial 74.00.324A+ USB entry point (`greenlight-bootstrap/run.sh`)
-cat > "$STAGE_DIR/greenlight-bootstrap/run.sh" << 'RUN_EOF'
+# 2. Hardened zero-serial 74.00.324A+ USB entry point (`mzd-bootstrap/run.sh`)
+cat > "$STAGE_DIR/mzd-bootstrap/run.sh" << 'RUN_EOF'
 #!/bin/sh
-# Greenlight OS — Zero-Serial 74.00.324A+ FAT32 USB Bootstrap Entry Point (#32)
+# mzd-boot — Zero-Serial 74.00.324A+ OS-Agnostic FAT32 USB Bootstrap Entry Point
 #
 # Invoked automatically by stock Mazda Connect 74.00.324A+ via the MIT-licensed Kenatia
 # `jci-autoupdate` + 0-byte `.up` trigger (strict N=1 USB partition match).
-# Also supports `--root <DIR>` (or `GL_USB_ROOT_DIR`), `--no-remount`, and `--no-reboot`
-# (or `GL_USB_NO_REBOOT=1`) for offline testing.
+# Also supports `--root <DIR>` (or `MZD_USB_ROOT_DIR`), `--no-remount`, and `--no-reboot`
+# (or `MZD_USB_NO_REBOOT=1`) for offline testing.
 #
 # Safety & co-residency guarantees:
 # - Refuses execution on non-CMU hosts (requires `/jci/scripts/stage_1.sh` & `/jci/version.ini`).
-# - On real CMU (`/`), requires UID 0 and removable `/tmp/mnt/sd[a-d]1/greenlight-bootstrap` path.
+# - On real CMU (`/`), requires UID 0 and removable `/tmp/mnt/sd[a-d]1/mzd-bootstrap` path.
 # - Atomic single-instance lock + per-boot double-trigger suppression (safe if USB stays plugged in).
 # - TOCTOU-free staging into 0700 RAM `/tmp` followed by fail-closed SHA256SUMS verification
 #   (supports both `sha256sum` and stock 74.00.324A `openssl dgst -sha256`).
 # - 100% side-by-side compatible with Open Connect (defers cleanly without modifying Open Connect
-#   when Open Connect already dispatches `greenlight-boot`; clean `UNINSTALL_GREENLIGHT_BOOTSTRAP`).
+#   when Open Connect already dispatches `mzd-carrier`; clean `UNINSTALL_MZD_BOOTSTRAP`).
 # - Zero writes to bootloader, NOR, NAND, eMMC partitions, or OCOTP eFuses.
 
 set -eu
@@ -290,10 +290,10 @@ umask 077
 
 BOOTSTRAP_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 USB_DIR="$(dirname "$BOOTSTRAP_DIR")"
-ROOT_DIR="${GL_USB_ROOT_DIR:-/}"
+ROOT_DIR="${MZD_USB_ROOT_DIR:-/}"
 USE_ROOT=0
 NO_REMOUNT=0
-NO_REBOOT="${GL_USB_NO_REBOOT:-0}"
+NO_REBOOT="${MZD_USB_NO_REBOOT:-0}"
 
 if [ "$ROOT_DIR" != "/" ]; then
     USE_ROOT=1
@@ -329,25 +329,25 @@ if [ "$USE_ROOT" -eq 0 ]; then
     PATH="/sbin:/bin:/usr/sbin:/usr/bin"
     export PATH
     JCI_DIALOG_BIN="/jci/tools/jci-dialog"
-    BOOT_STATE_FILE="/tmp/.greenlight-boot-state"
+    BOOT_STATE_FILE="/tmp/.mzd-boot-state"
     REBOOT_SLEEP_S=2
     REBOOT_CMD=""
 else
-    JCI_DIALOG_BIN="${GL_USB_JCI_DIALOG:-}"
-    BOOT_STATE_FILE="${GL_USB_BOOT_STATE_FILE:-${ROOT_DIR%/}/tmp/.greenlight-boot-state}"
-    REBOOT_SLEEP_S="${GL_USB_REBOOT_SLEEP_S:-0}"
-    REBOOT_CMD="${GL_USB_REBOOT_CMD:-}"
+    JCI_DIALOG_BIN="${MZD_USB_JCI_DIALOG:-}"
+    BOOT_STATE_FILE="${MZD_USB_BOOT_STATE_FILE:-${ROOT_DIR%/}/tmp/.mzd-boot-state}"
+    REBOOT_SLEEP_S="${MZD_USB_REBOOT_SLEEP_S:-0}"
+    REBOOT_CMD="${MZD_USB_REBOOT_CMD:-}"
 fi
 case "$REBOOT_SLEEP_S" in
     ""|*[!0-9]*) REBOOT_SLEEP_S=0 ;;
 esac
 
 ROOT_PREFIX="${ROOT_DIR%/}"
-LOG_FILE="${USB_DIR}/greenlight-bootstrap-install.log"
-BOOTSTRAP_CLI="${BOOTSTRAP_DIR}/greenlight-bootstrap.sh"
-BOOTSTRAP_HOOK="${BOOTSTRAP_DIR}/greenlight-bootstrap-hook.sh"
+LOG_FILE="${USB_DIR}/mzd-bootstrap-install.log"
+BOOTSTRAP_CLI="${BOOTSTRAP_DIR}/mzd-bootstrap.sh"
+BOOTSTRAP_HOOK="${BOOTSTRAP_DIR}/mzd-bootstrap-hook.sh"
 SUMS_FILE="${BOOTSTRAP_DIR}/SHA256SUMS"
-LOCK_DIR="${GL_USB_LOCK_DIR:-/tmp/.greenlight-usb-bootstrap.lock}"
+LOCK_DIR="${MZD_USB_LOCK_DIR:-/tmp/.mzd-usb-bootstrap.lock}"
 LOCK_ACQUIRED=0
 RUN_TMP=""
 RAM_LOG=""
@@ -403,21 +403,22 @@ notify_cmu() {
     if [ "$USE_ROOT" -eq 0 ]; then
         killall jci-dialog >/dev/null 2>&1 || true
         XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
-            "$JCI_DIALOG_BIN" --info --title="Greenlight OS" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 &
+            "$JCI_DIALOG_BIN" --info --title="mzd-boot" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 &
     else
         XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
-            "$JCI_DIALOG_BIN" --info --title="Greenlight OS" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 || true
+            "$JCI_DIALOG_BIN" --info --title="mzd-boot" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 || true
     fi
 }
 
 has_live_cd_payloads() {
     [ -f "${USB_DIR}/cmu-boot.toml" ] && [ ! -L "${USB_DIR}/cmu-boot.toml" ] \
-        && [ -f "${USB_DIR}/greenlight-boot" ] && [ ! -L "${USB_DIR}/greenlight-boot" ]
+        && { { [ -f "${USB_DIR}/mzd-carrier" ] && [ ! -L "${USB_DIR}/mzd-carrier" ]; } \
+             || { [ -f "${USB_DIR}/greenlight-boot" ] && [ ! -L "${USB_DIR}/greenlight-boot" ]; }; }
 }
 
 is_fresh_install_output() {
     case "$1" in
-        *GREENLIGHT_BOOTSTRAP_INSTALLED*|*GREENLIGHT_BOOTSTRAP_UPGRADED*|*GREENLIGHT_BOOTSTRAP_REPAIRED*)
+        *MZD_BOOTSTRAP_INSTALLED*|*MZD_BOOTSTRAP_UPGRADED*|*MZD_BOOTSTRAP_REPAIRED*)
             return 0
             ;;
         *)
@@ -472,16 +473,17 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 LOCK_ACQUIRED=1
 
-# Determine install vs uninstall action
+# Determine install vs uninstall action (accepts neutral UNINSTALL_MZD_BOOTSTRAP and legacy marker)
 ACTION="install"
-if [ -f "${USB_DIR}/UNINSTALL_GREENLIGHT_BOOTSTRAP" ] && [ ! -L "${USB_DIR}/UNINSTALL_GREENLIGHT_BOOTSTRAP" ]; then
+if { [ -f "${USB_DIR}/UNINSTALL_MZD_BOOTSTRAP" ] && [ ! -L "${USB_DIR}/UNINSTALL_MZD_BOOTSTRAP" ]; } \
+    || { [ -f "${USB_DIR}/UNINSTALL_GREENLIGHT_BOOTSTRAP" ] && [ ! -L "${USB_DIR}/UNINSTALL_GREENLIGHT_BOOTSTRAP" ]; }; then
     ACTION="uninstall"
 fi
 
 # Per-boot double-trigger suppression (prevents jci-autoupdate re-scans while USB remains plugged in)
-STAMP_FILE="${GL_USB_RUN_STAMP:-}"
+STAMP_FILE="${MZD_USB_RUN_STAMP:-}"
 if [ -z "$STAMP_FILE" ] && [ "$USE_ROOT" -eq 0 ]; then
-    STAMP_FILE="/tmp/.greenlight-usb-bootstrap.${ACTION}.done"
+    STAMP_FILE="/tmp/.mzd-usb-bootstrap.${ACTION}.done"
 fi
 if [ -n "$STAMP_FILE" ] && [ -f "$STAMP_FILE" ] && [ ! -L "$STAMP_FILE" ]; then
     exit 0
@@ -491,18 +493,18 @@ fi
 RAM_LOG="${LOCK_DIR}/run.log"
 : > "$RAM_LOG" 2>/dev/null || RAM_LOG=""
 
-log_msg "=== Greenlight OS Zero-Serial USB Bootstrapper (jci-autoupdate) ==="
+log_msg "=== mzd-boot Zero-Serial USB Bootstrapper (jci-autoupdate) ==="
 
-# 1. On real CMU (`/`), enforce root UID 0 and removable `/tmp/mnt/sd[a-d]1/greenlight-bootstrap` path
+# 1. On real CMU (`/`), enforce root UID 0 and removable `/tmp/mnt/sd[a-d]1/mzd-bootstrap` path
 if [ "$USE_ROOT" -eq 0 ]; then
     if [ "$(id -u)" != "0" ]; then
         log_msg "ABORT: Requires root UID 0 on live CMU"
         exit 1
     fi
     case "$BOOTSTRAP_DIR" in
-        /tmp/mnt/sd[a-d]1/greenlight-bootstrap) ;;
+        /tmp/mnt/sd[a-d]1/mzd-bootstrap) ;;
         *)
-            log_msg "ABORT: Refusing execution outside /tmp/mnt/sd[a-d]1/greenlight-bootstrap ($BOOTSTRAP_DIR)"
+            log_msg "ABORT: Refusing execution outside /tmp/mnt/sd[a-d]1/mzd-bootstrap ($BOOTSTRAP_DIR)"
             exit 1
             ;;
     esac
@@ -531,7 +533,7 @@ log_msg "DETECTED_FIRMWARE: $FW_VER"
 if [ ! -f "$BOOTSTRAP_CLI" ] || [ -L "$BOOTSTRAP_CLI" ] \
     || [ ! -f "$BOOTSTRAP_HOOK" ] || [ -L "$BOOTSTRAP_HOOK" ] \
     || [ ! -f "$SUMS_FILE" ] || [ -L "$SUMS_FILE" ]; then
-    log_msg "ABORT: Missing or symlinked greenlight-bootstrap scripts or SHA256SUMS in $BOOTSTRAP_DIR"
+    log_msg "ABORT: Missing or symlinked mzd-bootstrap scripts or SHA256SUMS in $BOOTSTRAP_DIR"
     exit 1
 fi
 
@@ -545,13 +547,13 @@ if [ "$SUMS_SZ" -le 0 ] || [ "$SUMS_SZ" -gt 65536 ]; then
 fi
 
 # 3. Copy payloads into 0700 RAM temp dir FIRST (FAT32 USB may be noexec; closes TOCTOU!)
-RUN_TMP="${TMPDIR:-/tmp}/greenlight-usb-run.$$"
+RUN_TMP="${TMPDIR:-/tmp}/mzd-usb-run.$$"
 rm -rf "$RUN_TMP" 2>/dev/null || true
 mkdir -p "$RUN_TMP"
 chmod 700 "$RUN_TMP"
 cp -f "$SUMS_FILE" "$RUN_TMP/SHA256SUMS"
-cp -f "$BOOTSTRAP_CLI" "$RUN_TMP/greenlight-bootstrap.sh"
-cp -f "$BOOTSTRAP_HOOK" "$RUN_TMP/greenlight-bootstrap-hook.sh"
+cp -f "$BOOTSTRAP_CLI" "$RUN_TMP/mzd-bootstrap.sh"
+cp -f "$BOOTSTRAP_HOOK" "$RUN_TMP/mzd-bootstrap-hook.sh"
 
 # 4. Fail-closed SHA-256 verification on the staged RAM copies (supports sha256sum, openssl, shasum)
 compute_sha256() {
@@ -582,8 +584,8 @@ while IFS= read -r line || [ -n "$line" ]; do
         *[!0-9a-f]*) log_msg "ABORT: Invalid hex digest in SHA256SUMS"; exit 1 ;;
     esac
     case "$fname" in
-        greenlight-bootstrap.sh) SEEN_CLI=$((SEEN_CLI + 1)) ;;
-        greenlight-bootstrap-hook.sh) SEEN_HOOK=$((SEEN_HOOK + 1)) ;;
+        mzd-bootstrap.sh) SEEN_CLI=$((SEEN_CLI + 1)) ;;
+        mzd-bootstrap-hook.sh) SEEN_HOOK=$((SEEN_HOOK + 1)) ;;
         *) log_msg "ABORT: Unexpected filename in SHA256SUMS: $fname"; exit 1 ;;
     esac
     if ! got_hash=$(compute_sha256 "$RUN_TMP/$fname"); then
@@ -597,18 +599,18 @@ while IFS= read -r line || [ -n "$line" ]; do
 done < "$RUN_TMP/SHA256SUMS"
 
 if [ "$SEEN_CLI" -ne 1 ] || [ "$SEEN_HOOK" -ne 1 ]; then
-    log_msg "ABORT: SHA256SUMS missing required greenlight-bootstrap scripts"
+    log_msg "ABORT: SHA256SUMS missing required mzd-bootstrap scripts"
     exit 1
 fi
 log_msg "SHA256_VERIFY: PASS"
 
-chmod 700 "$RUN_TMP/greenlight-bootstrap.sh" "$RUN_TMP/greenlight-bootstrap-hook.sh"
+chmod 700 "$RUN_TMP/mzd-bootstrap.sh" "$RUN_TMP/mzd-bootstrap-hook.sh"
 log_msg "ACTION: $ACTION"
 
 # 5. Execute reversible installer / uninstaller + strict post-install verify
 run_bootstrap() {
     subcmd="$1"
-    set -- "$RUN_TMP/greenlight-bootstrap.sh" "$subcmd"
+    set -- "$RUN_TMP/mzd-bootstrap.sh" "$subcmd"
     [ "$USE_ROOT" -eq 1 ] && set -- "$@" --root "$ROOT_DIR"
     [ "$NO_REMOUNT" -eq 1 ] && set -- "$@" --no-remount
     sh "$@" 2>&1
@@ -630,22 +632,22 @@ if OUT=$(run_bootstrap "$ACTION"); then
                         else
                             log_msg "AUTO_REBOOT_SKIPPED: no_reboot_flag"
                         fi
-                        notify_cmu "Greenlight is ready. Hold Back+Nav+Mute for 10s, or restart after 60s off, to boot Greenlight OS."
+                        notify_cmu "mzd-boot is ready. Hold Back+Nav+Mute for 10s, or restart after 60s off, to boot."
                     fi
                 elif is_already_installed_output "$OUT"; then
                     if boot_state_absent; then
-                        notify_cmu "Greenlight is ready. Hold Back+Nav+Mute for 10s, or restart after 60s off, to boot Greenlight OS."
+                        notify_cmu "mzd-boot is ready. Hold Back+Nav+Mute for 10s, or restart after 60s off, to boot."
                     else
                         log_msg "NOTIFY_SKIPPED: already_installed and boot_state_present"
                     fi
                 else
                     if boot_state_absent; then
-                        notify_cmu "Greenlight is ready. Hold Back+Nav+Mute for 10s, or restart after 60s off, to boot Greenlight OS."
+                        notify_cmu "mzd-boot is ready. Hold Back+Nav+Mute for 10s, or restart after 60s off, to boot."
                     fi
                 fi
             else
                 if boot_state_absent; then
-                    notify_cmu "Greenlight bootstrap installed! Unplug USB, insert Greenlight SD card & restart after 60s off."
+                    notify_cmu "mzd-boot installed! Unplug USB, insert your mzd-boot SD/USB drive & restart after 60s off."
                 fi
             fi
         else
@@ -656,15 +658,15 @@ if OUT=$(run_bootstrap "$ACTION"); then
             exit "$VRC"
         fi
     else
-        notify_cmu "Greenlight bootstrap uninstalled. Stock Mazda Connect restored."
+        notify_cmu "mzd-boot uninstalled. Stock Mazda Connect restored."
     fi
     if [ -n "$STAMP_FILE" ] && [ ! -L "$STAMP_FILE" ]; then
         printf '%s\n' "$ACTION" > "$STAMP_FILE" 2>/dev/null || true
     fi
     if [ "$SHOULD_REBOOT" -eq 1 ]; then
-        log_msg "AUTO_REBOOT: fresh_install=1 live_cd=1 -> rebooting into Greenlight OS"
+        log_msg "AUTO_REBOOT: fresh_install=1 live_cd=1 -> rebooting into mzd-boot OS"
         log_msg "USB_BOOTSTRAP_DONE: action=$ACTION status=ok"
-        notify_cmu "Greenlight OS installed! Rebooting into Greenlight OS..."
+        notify_cmu "mzd-boot installed! Rebooting..."
         flush_usb_log
         if [ -n "$RAM_LOG" ]; then
             rm -f "$RAM_LOG" 2>/dev/null || true
@@ -688,13 +690,13 @@ else
     exit "$RC"
 fi
 RUN_EOF
-chmod 755 "$STAGE_DIR/greenlight-bootstrap/run.sh"
-sh -n "$STAGE_DIR/greenlight-bootstrap/run.sh"
+chmod 755 "$STAGE_DIR/mzd-bootstrap/run.sh"
+sh -n "$STAGE_DIR/mzd-bootstrap/run.sh"
 
 # 3. Pre-59.00.502 native USB autorun entry point (`tweaks.sh`)
 cat > "$STAGE_DIR/tweaks.sh" << 'TWEAKS_EOF'
 #!/bin/sh
-# Greenlight OS — Pre-59.00.502 Plug-and-Play USB Bootstrapper (Issue #32)
+# mzd-boot — Pre-59.00.502 Plug-and-Play USB Bootstrapper
 #
 # Automatically invoked by stock Mazda Connect Gen-1 firmware < 59.00.502 when placed on
 # the root of a FAT32 USB flash drive. Supports `--root <DIR>` for host offline testing.
@@ -704,7 +706,7 @@ cat > "$STAGE_DIR/tweaks.sh" << 'TWEAKS_EOF'
 # - Stages payloads into 0700 RAM `/tmp` and verifies SHA256SUMS fail-closed (`sha256sum`, `openssl`,
 #   or `shasum`) before running installer.
 # - 100% side-by-side compatible with Open Connect (defers cleanly if Open Connect already
-#   dispatches `greenlight-boot`; never clobbers Open Connect or Mazda AIO).
+#   dispatches `mzd-carrier`; never clobbers Open Connect or Mazda AIO).
 # - Zero writes to bootloader, NOR, NAND, eMMC partitions, or OCOTP eFuses.
 
 set -eu
@@ -733,10 +735,10 @@ while [ $# -gt 0 ]; do
 done
 
 ROOT_PREFIX="${ROOT_DIR%/}"
-LOG_FILE="${USB_DIR}/greenlight-bootstrap-install.log"
-BOOTSTRAP_DIR="${USB_DIR}/greenlight-bootstrap"
-BOOTSTRAP_CLI="${BOOTSTRAP_DIR}/greenlight-bootstrap.sh"
-BOOTSTRAP_HOOK="${BOOTSTRAP_DIR}/greenlight-bootstrap-hook.sh"
+LOG_FILE="${USB_DIR}/mzd-bootstrap-install.log"
+BOOTSTRAP_DIR="${USB_DIR}/mzd-bootstrap"
+BOOTSTRAP_CLI="${BOOTSTRAP_DIR}/mzd-bootstrap.sh"
+BOOTSTRAP_HOOK="${BOOTSTRAP_DIR}/mzd-bootstrap-hook.sh"
 SUMS_FILE="${BOOTSTRAP_DIR}/SHA256SUMS"
 
 log_msg() {
@@ -751,11 +753,11 @@ notify_cmu() {
     if [ "$ROOT_DIR" = "/" ] && [ -x /jci/tools/jci-dialog ] && [ ! -L /jci/tools/jci-dialog ]; then
         killall jci-dialog >/dev/null 2>&1 || true
         XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" \
-            /jci/tools/jci-dialog --info --title="Greenlight OS" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 &
+            /jci/tools/jci-dialog --info --title="mzd-boot" --text="$msg" --no-cancel </dev/null >/dev/null 2>&1 &
     fi
 }
 
-log_msg "=== Greenlight OS Pre-59.00.502 USB Bootstrapper ==="
+log_msg "=== mzd-boot Pre-59.00.502 USB Bootstrapper ==="
 
 # 1. Refuse execution outside a verified Mazda Connect CMU rootfs
 if [ ! -f "${ROOT_PREFIX}/jci/scripts/stage_1.sh" ] || [ -L "${ROOT_PREFIX}/jci/scripts/stage_1.sh" ]; then
@@ -780,12 +782,12 @@ log_msg "DETECTED_FIRMWARE: $FW_VER"
 if [ ! -f "$BOOTSTRAP_CLI" ] || [ -L "$BOOTSTRAP_CLI" ] \
     || [ ! -f "$BOOTSTRAP_HOOK" ] || [ -L "$BOOTSTRAP_HOOK" ] \
     || [ ! -f "$SUMS_FILE" ] || [ -L "$SUMS_FILE" ]; then
-    log_msg "ABORT: Missing or symlinked greenlight-bootstrap scripts or SHA256SUMS in $BOOTSTRAP_DIR"
+    log_msg "ABORT: Missing or symlinked mzd-bootstrap scripts or SHA256SUMS in $BOOTSTRAP_DIR"
     exit 1
 fi
 
 # 2. Copy scripts into a 0700 tmpdir (FAT32 USB is often mounted noexec; closes TOCTOU!)
-RUN_TMP="${TMPDIR:-/tmp}/greenlight-usb-bootstrap.$$"
+RUN_TMP="${TMPDIR:-/tmp}/mzd-usb-bootstrap.$$"
 cleanup_usb() {
     rm -rf "$RUN_TMP" 2>/dev/null || true
 }
@@ -793,8 +795,8 @@ trap cleanup_usb EXIT TERM INT HUP
 umask 077
 mkdir -p "$RUN_TMP"
 cp -f "$SUMS_FILE" "$RUN_TMP/SHA256SUMS"
-cp -f "$BOOTSTRAP_CLI" "$RUN_TMP/greenlight-bootstrap.sh"
-cp -f "$BOOTSTRAP_HOOK" "$RUN_TMP/greenlight-bootstrap-hook.sh"
+cp -f "$BOOTSTRAP_CLI" "$RUN_TMP/mzd-bootstrap.sh"
+cp -f "$BOOTSTRAP_HOOK" "$RUN_TMP/mzd-bootstrap-hook.sh"
 
 # 3. Verify payload SHA-256 checksums fail-closed on RAM copies
 compute_sha256() {
@@ -822,8 +824,8 @@ while IFS= read -r line || [ -n "$line" ]; do
         exit 1
     fi
     case "$fname" in
-        greenlight-bootstrap.sh) SEEN_CLI=$((SEEN_CLI + 1)) ;;
-        greenlight-bootstrap-hook.sh) SEEN_HOOK=$((SEEN_HOOK + 1)) ;;
+        mzd-bootstrap.sh) SEEN_CLI=$((SEEN_CLI + 1)) ;;
+        mzd-bootstrap-hook.sh) SEEN_HOOK=$((SEEN_HOOK + 1)) ;;
         *) log_msg "ABORT: Unexpected filename in SHA256SUMS: $fname"; exit 1 ;;
     esac
     if ! got_hash=$(compute_sha256 "$RUN_TMP/$fname"); then
@@ -841,18 +843,19 @@ if [ "$SEEN_CLI" -ne 1 ] || [ "$SEEN_HOOK" -ne 1 ]; then
 fi
 log_msg "SHA256_VERIFY: PASS"
 
-chmod 700 "$RUN_TMP/greenlight-bootstrap.sh" "$RUN_TMP/greenlight-bootstrap-hook.sh"
+chmod 700 "$RUN_TMP/mzd-bootstrap.sh" "$RUN_TMP/mzd-bootstrap-hook.sh"
 
 # 4. Run install or uninstall cleanly (zero word-splitting on paths with spaces)
 ACTION="install"
-if [ -f "${USB_DIR}/UNINSTALL_GREENLIGHT_BOOTSTRAP" ] && [ ! -L "${USB_DIR}/UNINSTALL_GREENLIGHT_BOOTSTRAP" ]; then
+if { [ -f "${USB_DIR}/UNINSTALL_MZD_BOOTSTRAP" ] && [ ! -L "${USB_DIR}/UNINSTALL_MZD_BOOTSTRAP" ]; } \
+    || { [ -f "${USB_DIR}/UNINSTALL_GREENLIGHT_BOOTSTRAP" ] && [ ! -L "${USB_DIR}/UNINSTALL_GREENLIGHT_BOOTSTRAP" ]; }; then
     ACTION="uninstall"
 fi
 log_msg "ACTION: $ACTION"
 
 run_bootstrap() {
     subcmd="$1"
-    set -- "$RUN_TMP/greenlight-bootstrap.sh" "$subcmd"
+    set -- "$RUN_TMP/mzd-bootstrap.sh" "$subcmd"
     [ "$USE_ROOT" -eq 1 ] && set -- "$@" --root "$ROOT_DIR"
     [ "$NO_REMOUNT" -eq 1 ] && set -- "$@" --no-remount
     sh "$@" 2>&1
@@ -863,7 +866,7 @@ if OUT=$(run_bootstrap "$ACTION"); then
     if [ "$ACTION" = "install" ]; then
         if VERIFY_OUT=$(run_bootstrap verify); then
             log_msg "$VERIFY_OUT"
-            notify_cmu "Greenlight bootstrap installed. Remove USB, insert Greenlight SD card, and restart."
+            notify_cmu "mzd-boot installed. Remove USB, insert your mzd-boot SD/USB drive, and restart."
         else
             VRC=$?
             log_msg "$VERIFY_OUT"
@@ -872,7 +875,7 @@ if OUT=$(run_bootstrap "$ACTION"); then
             exit "$VRC"
         fi
     else
-        notify_cmu "Greenlight bootstrap uninstalled. Stock Mazda Connect restored."
+        notify_cmu "mzd-boot uninstalled. Stock Mazda Connect restored."
     fi
     sync
     log_msg "USB_BOOTSTRAP_DONE: action=$ACTION status=ok"
@@ -890,42 +893,42 @@ chmod 755 "$STAGE_DIR/tweaks.sh"
 sh -n "$STAGE_DIR/tweaks.sh"
 
 if [ "$UNINSTALL_MODE" -eq 1 ]; then
-    : > "$STAGE_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP"
+    : > "$STAGE_DIR/UNINSTALL_MZD_BOOTSTRAP"
 fi
 
 cat > "$STAGE_DIR/README.txt" << 'README_EOF'
-Greenlight OS — Universal Zero-Serial FAT32 USB Bootstrapper
-============================================================
+mzd-boot — Universal Zero-Serial FAT32 USB Bootstrapper
+=======================================================
 
 Supports BOTH bone-stock 74.00.324A+ (via MIT-licensed Kenatia `jci-autoupdate`
 trigger) AND pre-59.00.502 (via `tweaks.sh`) Mazda Connect Gen-1 CMUs with ZERO
-serial wires, ZERO Open Connect dependency, and 100% Open Connect co-residency!
+serial wires, ZERO Open Connect dependency, and 100% Open Connect co-residency.
 
 One-Time Setup (~30 seconds):
 1. Format a standard USB flash drive as FAT32 and copy ALL files in this folder
    to the root of the USB drive (including the 0-byte `jci-autoupdate` file and
    the 0-byte `$(S=...).up` trigger file — do NOT rename them!).
-2. Unplug any other Greenlight USB bootstrapper sticks from the car.
+2. Unplug any other mzd-boot USB bootstrapper sticks from the car.
 3. Turn ignition to ACC ON and wait for the Mazda Connect home screen to finish
    loading.
 4. Plug this USB drive into a center-console USB port and wait ~15 seconds
-   (an on-screen notification appears and `greenlight-bootstrap-install.log` is
+   (an on-screen notification appears and `mzd-bootstrap-install.log` is
    written to the USB root). If this USB also contains Live-CD payloads
-   (`cmu-boot.toml` + `greenlight-boot`), the CMU automatically reboots straight
-   into Greenlight OS on fresh install.
+   (`cmu-boot.toml` + `mzd-carrier`), the CMU automatically reboots straight
+   into your OS on fresh install.
 5. For bootstrap-only USB drives: unplug the USB drive, turn ignition OFF for
-   >60 seconds (or hold Back+Nav+Mute for 10s), insert your Greenlight SD card,
-   and restart!
+   >60 seconds (or hold Back+Nav+Mute for 10s), insert your bootable SD/USB
+   drive, and restart.
 
-Pull-SD-to-Stock Guarantee:
-- Ejecting your Greenlight SD card always boots 100% stock Mazda Connect
+Pull-USB/SD-to-Stock Guarantee:
+- Ejecting your bootable SD/USB drive always boots 100% stock Mazda Connect
   (or Open Connect if installed side-by-side).
 
 One-Step Plug-and-Play Uninstall:
-- Create an empty file named UNINSTALL_GREENLIGHT_BOOTSTRAP on the root of this
-  USB drive (or use the prebuilt greenlight-usb-uninstaller bundle) and plug it
-  in with ACC ON. It strips ONLY Greenlight's isolated hook block and restores
-  byte-identical factory /jci/scripts/stage_1.sh (leaving Open Connect intact).
+- Create an empty file named UNINSTALL_MZD_BOOTSTRAP on the root of this
+  USB drive (or use `--uninstall-mode`) and plug it in with ACC ON. It strips
+  ONLY the mzd-boot hook block (and any legacy greenlight bootstrap/carrier
+  hooks) and restores byte-identical factory /jci/scripts/stage_1.sh.
 
 Attribution:
 - The `jci-autoupdate` + `.up` zero-serial 74.00.324A+ USB trigger mechanism is
@@ -1002,7 +1005,7 @@ fi
 echo "USB_BOOTSTRAPPER_BUILT: dir=${OUT_DIR:-<zip-only>}${ZIP_OUT:+ zip=$ZIP_OUT} mode=$( [ "$UNINSTALL_MODE" -eq 1 ] && echo uninstall || echo install )"
 echo "  jci-autoupdate + $(printf '%s' "$V74_UP_TRIGGER") (0-byte v74 zero-serial trigger, MIT Kenatia)"
 echo "  tweaks.sh (pre-59.00.502 autorun)"
-echo "  greenlight-bootstrap/run.sh (v74 entry point)"
-echo "  greenlight-bootstrap/greenlight-bootstrap.sh      (sha256=$HASH_CLI)"
-echo "  greenlight-bootstrap/greenlight-bootstrap-hook.sh (sha256=$HASH_HOOK)"
-echo "  greenlight-bootstrap/SHA256SUMS + LICENSE-MIT-Kenatia.txt + README.txt"
+echo "  mzd-bootstrap/run.sh (v74 entry point)"
+echo "  mzd-bootstrap/mzd-bootstrap.sh      (sha256=$HASH_CLI)"
+echo "  mzd-bootstrap/mzd-bootstrap-hook.sh (sha256=$HASH_HOOK)"
+echo "  mzd-bootstrap/SHA256SUMS + LICENSE-MIT-Kenatia.txt + README.txt"

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `greenlight-boot` v1 — Generic Zero-Brick SD-Card Chainloader for Mazda Connect Gen-1 CMUs.
+//! `mzd-carrier` — Generic Zero-Brick OS-Agnostic SD-Card Chainloader for Mazda Connect Gen-1 CMUs.
 //!
 //! Implements the full `docs/boot-spec.md` v1 specification:
 //! - Strict `cmu-boot.toml` schema v1 parser & path-traversal validator (`manifest`)
@@ -89,11 +89,12 @@ pub use state::{
     state_file_path,
 };
 pub use vault::{
-    DEFAULT_VAULT_CACHE_FILENAME, MAX_VAULT_ENTRY_COUNT, MAX_VAULT_HANDOFF_BYTES,
-    MAX_VAULT_PAYLOAD_BYTES, PHYS_VAULT, VAULT_HEADER_LEN, VAULT_MAGIC, VAULT_VERSION, VaultBundle,
-    VaultEntry, VaultEntryKind, VaultHandoffError, VaultPackSources, VaultPackWriteOutcome,
-    VaultUnpackPaths, VaultUnpackSummary, atomic_write_nofollow, collect_vault_bundle, crc32_ieee,
-    load_vault_cache_file, unpack_bundle_to_roots, write_vault_cache_guarded, zeroize_bytes,
+    DEFAULT_VAULT_CACHE_FILENAME, LEGACY_VAULT_CACHE_FILENAME, MAX_VAULT_ENTRY_COUNT,
+    MAX_VAULT_HANDOFF_BYTES, MAX_VAULT_PAYLOAD_BYTES, PHYS_VAULT, VAULT_HEADER_LEN, VAULT_MAGIC,
+    VAULT_VERSION, VaultBundle, VaultEntry, VaultEntryKind, VaultHandoffError, VaultPackSources,
+    VaultPackWriteOutcome, VaultUnpackPaths, VaultUnpackSummary, atomic_write_nofollow,
+    collect_vault_bundle, crc32_ieee, load_vault_cache_file, unpack_bundle_to_roots,
+    write_vault_cache_guarded, zeroize_bytes,
 };
 pub use verify::{
     MAX_DTB_BYTES, MAX_INITRAMFS_BYTES, MAX_KERNEL_BYTES, MAX_KEXEC_MODULE_BYTES,

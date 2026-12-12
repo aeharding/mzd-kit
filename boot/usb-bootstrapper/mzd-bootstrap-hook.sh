@@ -1,34 +1,34 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Greenlight OS — First-Party Standalone Reversible Bootstrap Hook (Issue #32 Track A)
+# mzd-boot — Standalone OS-Agnostic Reversible Bootstrap Hook
 #
 # Runs on stock Mazda Connect Gen-1 Linux 3.0.35 (e.g. from /jci/scripts/stage_1.sh) and
-# hands off cleanly to `/mnt/cmuboot/greenlight-boot boot --boot-dir <CMUBOOT>` per
-# `docs/boot-spec.md`.
+# hands off cleanly to `<CMUBOOT>/mzd-carrier boot --boot-dir <CMUBOOT>` (or legacy
+# `<CMUBOOT>/greenlight-boot` on pre-migration media). Zero dependency on mzdd or libmzd.
 #
 # Mandatory safety & co-residency guarantees:
 # - ZERO writes to internal CMU flash (NOR, NAND, eMMC /dev/mmcblk*, /dev/mtd*, OCOTP).
-# - Shared single-invocation state file (`/tmp/.greenlight-boot-state`) so neither Track B
-#   early-boot hooks nor Open Connect can ever double-invoke `greenlight-boot` in one boot.
+# - Shared single-invocation state file (`/tmp/.mzd-boot-state`) so neither early-boot
+#   hooks nor Open Connect can ever double-invoke the carrier in one boot.
 # - Probes already-mounted removable SD paths + removable USB-hub `/dev/sd[a-d]1` ONLY.
 # - Handles read-only (`remount,rw` -> restore `ro` on fall-through) and `noexec`/non-`+x`
 #   FAT32 mounts (validates regular non-symlink <= 8 MiB binary, stages to `0700` `/tmp`).
-# - Clean Fall-Through Invariant: if SD is absent or `greenlight-boot` exits non-zero
+# - Clean Fall-Through Invariant: if SD/USB is absent or carrier exits non-zero
 #   (10..15: missing manifest, SHA-256 mismatch, exhausted attempts, FMVSS 111 Reverse 13,
 #   hold-back / skip-once 14, or error 15), cleans up temp files, unmounts any hook mount,
 #   restores RO on pre-mounted CMUBOOT, AND ensures `/tmp/mnt/data_persist` is left RW so
-#   Open Connect and Stock Mazda Connect boot normally with zero interference!
-# - Self-Updating Hook (Mode A Upgrade Catch-22 Fix): before launching `greenlight-boot`,
-#   if `$BOOT_DIR/greenlight-bootstrap/greenlight-bootstrap-hook.sh` + `SHA256SUMS` exist
-#   and differ from the installed hook (`! cmp -s`), stages to `0700` RAM `/tmp`, verifies
-#   exact SHA-256 + `sh -n` syntax + hook identity, atomically replaces the installed hook
-#   (remounting `/` RW->RO only when live `/jci/scripts/` is RO), and re-execs once with
-#   `GL_HOOK_SELF_UPDATED=1` loop guard. Identical hooks incur 0 ms & zero flash writes.
-# - Post-Reverse Deferred Boot Auto-Retry (Drive #10): when `greenlight-boot` exits strictly
-#   `13` (`defer_on_reverse`), immediately cleans up & returns `0` to Stock Mazda while
-#   spawning a single detached RAM-only watcher (`/tmp/greenlight-boot-defer.lock`, bounded
-#   90 s max wait, 500 ms poll, 2 consecutive non-Reverse reads) that re-invokes
-#   `greenlight-boot` automatically once Reverse clears (if USB is still present).
+#   Open Connect and Stock Mazda Connect boot normally with zero interference.
+# - Self-Updating Hook (Mode A Upgrade): before launching the carrier, if
+#   `$BOOT_DIR/mzd-bootstrap/mzd-bootstrap-hook.sh` + `SHA256SUMS` exist and differ from
+#   the installed hook (`! cmp -s`), stages to `0700` RAM `/tmp`, verifies exact SHA-256
+#   + `sh -n` syntax + hook identity, atomically replaces the installed hook (remounting
+#   `/` RW->RO only when live `/jci/scripts/` is RO), and re-execs once with
+#   `MZD_HOOK_SELF_UPDATED=1` loop guard. Identical hooks incur 0 ms & zero flash writes.
+# - Post-Reverse Deferred Boot Auto-Retry: when the carrier exits strictly `13`
+#   (`defer_on_reverse`), immediately cleans up & returns `0` to Stock Mazda while spawning
+#   a single detached RAM-only watcher (`/tmp/mzd-boot-defer.lock`, bounded 90 s max wait,
+#   500 ms poll, 2 consecutive non-Reverse reads) that re-invokes the carrier automatically
+#   once Reverse clears (if USB/SD is still present).
 
 SELF_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
 SELF_SCRIPT="${SELF_DIR}/$(basename "$0")"
@@ -42,40 +42,40 @@ if [ "${1:-}" = "--defer-reverse-watch" ]; then
     WATCH_BOOT_DEV="${3:-}"
 fi
 
-MOUNT_DIR="${GL_HOOK_MOUNT_DIR:-/tmp/mnt/cmuboot}"
-MOUNT_CANDIDATES="${GL_HOOK_MOUNT_CANDIDATES:-/tmp/mnt/sd_nav /tmp/mnt/cmuboot /tmp/mnt/sda1 /tmp/mnt/sda}"
-TMP_EXEC_DIR="${GL_HOOK_TMP_DIR:-/tmp}"
-STATE_FILE="${GL_BOOT_STATE_FILE:-/tmp/.greenlight-boot-state}"
-LOCK_DIR="${GL_HOOK_LOCK_DIR:-/tmp/.greenlight-boot-hook.lock}"
-DEFER_LOCK_DIR="${GL_HOOK_DEFER_LOCK_DIR:-/tmp/greenlight-boot-defer.lock}"
-DEFER_LOG_FILE="${GL_HOOK_DEFER_LOG:-/tmp/greenlight-boot-defer.log}"
-BOOT_LOG_FILE="${GL_HOOK_BOOT_LOG:-/tmp/greenlight-boot.log}"
-SELF_UPDATE_LOG_FILE="${GL_HOOK_SELF_UPDATE_LOG:-/tmp/greenlight-boot-selfupdate.log}"
-SELF_UPDATE_NO_REMOUNT="${GL_HOOK_SELF_UPDATE_NO_REMOUNT:-0}"
-DISABLE_SELF_UPDATE="${GL_HOOK_DISABLE_SELF_UPDATE:-0}"
+MOUNT_DIR="${MZD_HOOK_MOUNT_DIR:-/tmp/mnt/cmuboot}"
+MOUNT_CANDIDATES="${MZD_HOOK_MOUNT_CANDIDATES:-/tmp/mnt/sd_nav /tmp/mnt/cmuboot /tmp/mnt/sda1 /tmp/mnt/sda}"
+TMP_EXEC_DIR="${MZD_HOOK_TMP_DIR:-/tmp}"
+STATE_FILE="${MZD_BOOT_STATE_FILE:-/tmp/.mzd-boot-state}"
+LOCK_DIR="${MZD_HOOK_LOCK_DIR:-/tmp/.mzd-boot-hook.lock}"
+DEFER_LOCK_DIR="${MZD_HOOK_DEFER_LOCK_DIR:-/tmp/mzd-boot-defer.lock}"
+DEFER_LOG_FILE="${MZD_HOOK_DEFER_LOG:-/tmp/mzd-boot-defer.log}"
+BOOT_LOG_FILE="${MZD_HOOK_BOOT_LOG:-/tmp/mzd-boot.log}"
+SELF_UPDATE_LOG_FILE="${MZD_HOOK_SELF_UPDATE_LOG:-/tmp/mzd-boot-selfupdate.log}"
+SELF_UPDATE_NO_REMOUNT="${MZD_HOOK_SELF_UPDATE_NO_REMOUNT:-0}"
+DISABLE_SELF_UPDATE="${MZD_HOOK_DISABLE_SELF_UPDATE:-0}"
 MAX_HOOK_BYTES=65536
-PROC_MOUNTS="${GL_HOOK_PROC_MOUNTS:-/proc/mounts}"
-DATA_PERSIST_MP="${GL_HOOK_DATA_PERSIST:-/tmp/mnt/data_persist}"
-REVERSE_GPIO_OVERRIDE="${GL_HOOK_REVERSE_GPIO:-}"
-ESCAPE_FLAG_PATHS="${GL_HOOK_ESCAPE_FLAGS:-/tmp/greenlight-escape-hatch /run/greenlight-escape-hatch}"
+PROC_MOUNTS="${MZD_HOOK_PROC_MOUNTS:-/proc/mounts}"
+DATA_PERSIST_MP="${MZD_HOOK_DATA_PERSIST:-/tmp/mnt/data_persist}"
+REVERSE_GPIO_OVERRIDE="${MZD_HOOK_REVERSE_GPIO:-}"
+ESCAPE_FLAG_PATHS="${MZD_HOOK_ESCAPE_FLAGS:-/tmp/mzd-escape-hatch /run/mzd-escape-hatch /tmp/greenlight-escape-hatch /run/greenlight-escape-hatch}"
 # Stock Mazda 74.00.324A stage_1.sh runs ~10s before the 0424:4040 USB SD reader enumerates
 # (`/dev/sda1` appears at T=17.9-23.4s in dmesg); launched detached via `setsid` so stock boot
-# incurs 0 ms delay while this wait loop catches `/dev/sda1` immediately on enumeration!
-WAIT_S="${GL_HOOK_WAIT_S:-25}"
+# incurs 0 ms delay while this wait loop catches `/dev/sda1` immediately on enumeration.
+WAIT_S="${MZD_HOOK_WAIT_S:-25}"
 case "$WAIT_S" in
     ""|*[!0-9]*) WAIT_S=25 ;;
 esac
 if [ "$WAIT_S" -gt 60 ]; then
     WAIT_S=60
 fi
-DEFER_MAX_S="${GL_HOOK_DEFER_MAX_S:-90}"
+DEFER_MAX_S="${MZD_HOOK_DEFER_MAX_S:-90}"
 case "$DEFER_MAX_S" in
     ""|*[!0-9]*) DEFER_MAX_S=90 ;;
 esac
 if [ "$DEFER_MAX_S" -gt 300 ]; then
     DEFER_MAX_S=300
 fi
-DEFER_POLL_US="${GL_HOOK_DEFER_POLL_US:-500000}"
+DEFER_POLL_US="${MZD_HOOK_DEFER_POLL_US:-500000}"
 case "$DEFER_POLL_US" in
     ""|*[!0-9]*) DEFER_POLL_US=500000 ;;
 esac
@@ -86,7 +86,7 @@ elif [ "$DEFER_POLL_US" -gt 5000000 ]; then
 fi
 DEFER_CLEAR_READS=2
 DEFER_MAX_RETRIES=3
-SKIP_DEV_SCAN="${GL_HOOK_SKIP_DEV_SCAN:-0}"
+SKIP_DEV_SCAN="${MZD_HOOK_SKIP_DEV_SCAN:-0}"
 MAX_BOOT_BIN_BYTES=8388608
 
 LOCK_ACQUIRED=0
@@ -116,7 +116,7 @@ mount_has_opt() {
 }
 
 ensure_data_persist_rw() {
-    # Clean fall-through invariant (#32): if greenlight-boot aborted after remounting stock
+    # Clean fall-through invariant: if carrier aborted after remounting stock
     # `/tmp/mnt/data_persist` read-only, restore RW so Open Connect / Stock Mazda boot cleanly.
     if [ -n "$DATA_PERSIST_MP" ] && mount_has_opt "$DATA_PERSIST_MP" "ro"; then
         mount -o remount,rw "$DATA_PERSIST_MP" 2>/dev/null || true
@@ -185,28 +185,29 @@ compute_sha256() {
     fi
 }
 
-# Mode A Bootstrap Upgrade Catch-22 Fix:
+# Mode A Bootstrap Upgrade:
 # Returns 0 ONLY when `$SELF_SCRIPT` was atomically updated from a SHA-256 & syntax-verified
-# copy on `$BOOT_DIR/greenlight-bootstrap/` (caller must then `cleanup` and re-exec once with
-# `GL_HOOK_SELF_UPDATED=1`). Returns 1 on up-to-date no-op or any validation failure (leaving
+# copy on `$BOOT_DIR/mzd-bootstrap/` (caller must then `cleanup` and re-exec once with
+# `MZD_HOOK_SELF_UPDATED=1`). Returns 1 on up-to-date no-op or any validation failure (leaving
 # the existing installed hook 100% untouched).
 maybe_self_update_hook() {
-    [ "${GL_HOOK_SELF_UPDATED:-0}" != "1" ] || return 1
+    [ "${MZD_HOOK_SELF_UPDATED:-0}" != "1" ] || return 1
     [ "$DISABLE_SELF_UPDATE" != "1" ] || return 1
     [ -n "$SELF_DIR" ] && [ -d "$SELF_DIR" ] && [ ! -L "$SELF_DIR" ] || return 1
     [ -n "$SELF_SCRIPT" ] && [ -f "$SELF_SCRIPT" ] && [ ! -L "$SELF_SCRIPT" ] || return 1
     [ -n "$BOOT_DIR" ] && [ -d "$BOOT_DIR" ] && [ ! -L "$BOOT_DIR" ] || return 1
 
     # Respect uninstall and escape-hatch markers (never mutate rootfs when escaping/uninstalling).
-    if [ -e "$BOOT_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP" ] || [ -L "$BOOT_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP" ]; then
+    if [ -e "$BOOT_DIR/UNINSTALL_MZD_BOOTSTRAP" ] || [ -L "$BOOT_DIR/UNINSTALL_MZD_BOOTSTRAP" ] \
+        || [ -e "$BOOT_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP" ] || [ -L "$BOOT_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP" ]; then
         return 1
     fi
     if has_escape_hatch_flag; then
         return 1
     fi
 
-    upd_dir="$BOOT_DIR/greenlight-bootstrap"
-    upd_hook="$upd_dir/greenlight-bootstrap-hook.sh"
+    upd_dir="$BOOT_DIR/mzd-bootstrap"
+    upd_hook="$upd_dir/mzd-bootstrap-hook.sh"
     upd_sums="$upd_dir/SHA256SUMS"
     [ -d "$upd_dir" ] && [ ! -L "$upd_dir" ] || return 1
     [ -f "$upd_hook" ] && [ ! -L "$upd_hook" ] || return 1
@@ -232,18 +233,18 @@ maybe_self_update_hook() {
     fi
 
     # Stage BOTH files into private 0700 RAM temp dir FIRST (closes TOCTOU!).
-    UPD_TMP="${TMP_EXEC_DIR}/greenlight-hook-upd.$$"
+    UPD_TMP="${TMP_EXEC_DIR}/mzd-hook-upd.$$"
     rm -rf "$UPD_TMP" 2>/dev/null || true
     if ! ( umask 077 && mkdir -p "$UPD_TMP" && chmod 700 "$UPD_TMP" \
         && cp -f "$upd_sums" "$UPD_TMP/SHA256SUMS" \
-        && cp -f "$upd_hook" "$UPD_TMP/greenlight-bootstrap-hook.sh" ); then
+        && cp -f "$upd_hook" "$UPD_TMP/mzd-bootstrap-hook.sh" ); then
         rm -rf "$UPD_TMP" 2>/dev/null || true
         UPD_TMP=""
         self_update_log "SELF_UPDATE_REJECT: stage_failed"
         return 1
     fi
 
-    # Parse SHA256SUMS fail-closed for exact single `greenlight-bootstrap-hook.sh` digest.
+    # Parse SHA256SUMS fail-closed for exact single `mzd-bootstrap-hook.sh` digest.
     exp_hash=""
     seen_hook=0
     bad_sums=0
@@ -259,7 +260,7 @@ maybe_self_update_hook() {
         case "$h" in
             *[!0-9a-f]*) bad_sums=1; break ;;
         esac
-        if [ "$f" = "greenlight-bootstrap-hook.sh" ]; then
+        if [ "$f" = "mzd-bootstrap-hook.sh" ]; then
             exp_hash="$h"
             seen_hook=$((seen_hook + 1))
         fi
@@ -272,7 +273,7 @@ maybe_self_update_hook() {
         return 1
     fi
 
-    if ! got_hash=$(compute_sha256 "$UPD_TMP/greenlight-bootstrap-hook.sh"); then
+    if ! got_hash=$(compute_sha256 "$UPD_TMP/mzd-bootstrap-hook.sh"); then
         rm -rf "$UPD_TMP" 2>/dev/null || true
         UPD_TMP=""
         self_update_log "SELF_UPDATE_REJECT: no_sha256_tool"
@@ -286,15 +287,15 @@ maybe_self_update_hook() {
     fi
 
     # Validate POSIX syntax and hook identity sentinel before touching installed hook.
-    if ! sh -n "$UPD_TMP/greenlight-bootstrap-hook.sh" >/dev/null 2>&1; then
+    if ! sh -n "$UPD_TMP/mzd-bootstrap-hook.sh" >/dev/null 2>&1; then
         rm -rf "$UPD_TMP" 2>/dev/null || true
         UPD_TMP=""
         self_update_log "SELF_UPDATE_REJECT: syntax_check_failed"
         return 1
     fi
-    first_line=$(head -n 1 "$UPD_TMP/greenlight-bootstrap-hook.sh" 2>/dev/null || true)
+    first_line=$(head -n 1 "$UPD_TMP/mzd-bootstrap-hook.sh" 2>/dev/null || true)
     if [ "$first_line" != "#!/bin/sh" ] \
-        || ! awk 'index($0, "has_valid_cmuboot") > 0 { ok = 1; exit } END { exit(ok ? 0 : 1) }' "$UPD_TMP/greenlight-bootstrap-hook.sh" 2>/dev/null; then
+        || ! awk 'index($0, "has_valid_cmuboot") > 0 { ok = 1; exit } END { exit(ok ? 0 : 1) }' "$UPD_TMP/mzd-bootstrap-hook.sh" 2>/dev/null; then
         rm -rf "$UPD_TMP" 2>/dev/null || true
         UPD_TMP=""
         self_update_log "SELF_UPDATE_REJECT: sentinel_check_failed"
@@ -323,12 +324,12 @@ maybe_self_update_hook() {
     UPD_DST_TMP="${SELF_SCRIPT}.upd.$$"
     upd_ok=0
     if [ ! -L "$UPD_DST_TMP" ] && [ ! -L "$SELF_SCRIPT" ]; then
-        if cp -f "$UPD_TMP/greenlight-bootstrap-hook.sh" "$UPD_DST_TMP" 2>/dev/null \
+        if cp -f "$UPD_TMP/mzd-bootstrap-hook.sh" "$UPD_DST_TMP" 2>/dev/null \
             && chmod 755 "$UPD_DST_TMP" 2>/dev/null \
             && sync \
             && mv -f "$UPD_DST_TMP" "$SELF_SCRIPT" 2>/dev/null \
             && sync \
-            && cmp -s "$UPD_TMP/greenlight-bootstrap-hook.sh" "$SELF_SCRIPT" 2>/dev/null; then
+            && cmp -s "$UPD_TMP/mzd-bootstrap-hook.sh" "$SELF_SCRIPT" 2>/dev/null; then
             upd_ok=1
             UPD_DST_TMP=""
         else
@@ -368,8 +369,8 @@ cleanup_defer() {
     release_defer_lock
 }
 
-# Atomic single-watcher lock guard (`/tmp/greenlight-boot-defer.lock`) with single bounded
-# dead-PID stale reclaim (zero infinite loop; never disturbs a live watcher!).
+# Atomic single-watcher lock guard (`/tmp/mzd-boot-defer.lock`) with single bounded
+# dead-PID stale reclaim (zero infinite loop; never disturbs a live watcher).
 acquire_defer_lock() {
     [ ! -L "$DEFER_LOCK_DIR" ] || return 1
     if mkdir "$DEFER_LOCK_DIR" 2>/dev/null; then
@@ -393,12 +394,25 @@ acquire_defer_lock() {
     return 1
 }
 
+resolve_usb_carrier_bin() {
+    d="$1"
+    if [ -f "$d/mzd-carrier" ] && [ ! -L "$d/mzd-carrier" ]; then
+        printf '%s\n' "$d/mzd-carrier"
+        return 0
+    fi
+    if [ -f "$d/greenlight-boot" ] && [ ! -L "$d/greenlight-boot" ]; then
+        printf '%s\n' "$d/greenlight-boot"
+        return 0
+    fi
+    return 1
+}
+
 has_valid_cmuboot() {
     d="$1"
     # Regular non-symlink files only (-f, not -x: stock FAT32 mounts may use fmask/noexec)
     [ -d "$d" ] && [ ! -L "$d" ] \
         && [ -f "$d/cmu-boot.toml" ] && [ ! -L "$d/cmu-boot.toml" ] \
-        && [ -f "$d/greenlight-boot" ] && [ ! -L "$d/greenlight-boot" ]
+        && resolve_usb_carrier_bin "$d" >/dev/null 2>&1
 }
 
 has_escape_hatch_flag() {
@@ -473,7 +487,7 @@ prepare_carrier_exec() {
     fi
 
     # Validate carrier binary (regular non-symlink <= 8 MiB) & stage into 0700 /tmp if noexec/non-+x
-    boot_src="$BOOT_DIR/greenlight-boot"
+    boot_src=$(resolve_usb_carrier_bin "$BOOT_DIR") || return 1
     bin_sz=$(wc -c < "$boot_src" 2>/dev/null | tr -d ' \t\r\n')
     case "$bin_sz" in
         ""|*[!0-9]*) return 1 ;;
@@ -484,7 +498,7 @@ prepare_carrier_exec() {
 
     EXEC_BIN="$boot_src"
     if [ ! -x "$boot_src" ] || mount_has_opt "$BOOT_DIR" "noexec"; then
-        TMP_EXEC="${TMP_EXEC_DIR}/greenlight-boot.run.$$"
+        TMP_EXEC="${TMP_EXEC_DIR}/mzd-carrier.run.$$"
         rm -f "$TMP_EXEC" 2>/dev/null || true
         if ( umask 077 && cp -f "$boot_src" "$TMP_EXEC" && chmod 700 "$TMP_EXEC" ) \
             && [ -f "$TMP_EXEC" ] && [ ! -L "$TMP_EXEC" ]; then
@@ -562,7 +576,7 @@ reacquire_watch_boot_dir() {
 # ---------------------------------------------------------------------------
 if [ "$DEFER_WATCH_MODE" -eq 1 ]; then
     trap cleanup_defer EXIT TERM INT
-    if [ "${GL_HOOK_DEFER_HANDED_OFF:-0}" = "1" ]; then
+    if [ "${MZD_HOOK_DEFER_HANDED_OFF:-0}" = "1" ]; then
         if [ ! -d "$DEFER_LOCK_DIR" ] || [ -L "$DEFER_LOCK_DIR" ]; then
             exit 0
         fi
@@ -623,7 +637,7 @@ if [ "$DEFER_WATCH_MODE" -eq 1 ]; then
             continue
         fi
 
-        # 2 consecutive clear reads (~1.0s settle): acquire hook lock and re-invoke greenlight-boot!
+        # 2 consecutive clear reads (~1.0s settle): acquire hook lock and re-invoke mzd-carrier
         lk_try=0
         while [ "$lk_try" -lt 4 ]; do
             if mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -652,7 +666,7 @@ if [ "$DEFER_WATCH_MODE" -eq 1 ]; then
             defer_log "DEFER_ABORT: prepare_failed tick=$tick"
             exit 0
         fi
-        # Final pre-exec FMVSS 111 check: if Reverse re-asserted during mount/stage, yield immediately!
+        # Final pre-exec FMVSS 111 check: if Reverse re-asserted during mount/stage, yield immediately
         if ! is_reverse_clear; then
             cleanup
             clear_streak=0
@@ -693,7 +707,7 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 LOCK_ACQUIRED=1
 
-# Co-residency guard: never double-invoke `greenlight-boot` if an early-boot hook or
+# Co-residency guard: never double-invoke carrier if an early-boot hook or
 # Open Connect carrier already ran during this ignition cycle.
 if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
     prev_state=$(head -n 1 "$STATE_FILE" 2>/dev/null || true)
@@ -702,7 +716,7 @@ if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
     fi
 fi
 
-# 1. Check already-mounted removable SD paths first
+# 1. Check already-mounted removable SD/USB paths first
 for cand in $MOUNT_CANDIDATES; do
     if has_valid_cmuboot "$cand"; then
         BOOT_DIR="$cand"
@@ -710,7 +724,7 @@ for cand in $MOUNT_CANDIDATES; do
     fi
 done
 
-# 2. If not yet mounted, wait for removable USB-hub SD partitions (/dev/sd[a-d]1 — NEVER mmcblk/mtd!)
+# 2. If not yet mounted, wait for removable USB-hub partitions (/dev/sd[a-d]1 — NEVER mmcblk/mtd!)
 #    and re-check auto-mounted candidates on every tick (catches stock mdev/udev mounts too).
 if [ -z "$BOOT_DIR" ] && [ "$SKIP_DEV_SCAN" != "1" ]; then
     mkdir -p "$MOUNT_DIR" 2>/dev/null || true
@@ -726,8 +740,8 @@ if [ -z "$BOOT_DIR" ] && [ "$SKIP_DEV_SCAN" != "1" ]; then
         [ -n "$BOOT_DIR" ] && break
         for dev in /dev/sda1 /dev/sdb1 /dev/sdc1 /dev/sdd1; do
             [ -b "$dev" ] || continue
-            # P2-2: Probe unknown removable USB/SD partitions READ-ONLY first so unrelated user
-            # music drives are never mounted RW; remount RW ONLY after confirming CMUBOOT!
+            # Probe unknown removable USB/SD partitions READ-ONLY first so unrelated user
+            # media drives are never mounted RW; remount RW ONLY after confirming CMUBOOT!
             if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$dev" "$MOUNT_DIR" 2>/dev/null; then
                 if has_valid_cmuboot "$MOUNT_DIR"; then
                     if mount -o remount,rw,noatime,sync,nosuid,nodev "$MOUNT_DIR" 2>/dev/null; then
@@ -751,18 +765,18 @@ if [ -z "$BOOT_DIR" ] && [ "$SKIP_DEV_SCAN" != "1" ]; then
     done
 fi
 
-# 3. Pull-SD-to-Stock guarantee: no Greenlight SD card present -> exit 0 cleanly
+# 3. Pull-SD/USB-to-Stock guarantee: no bootable CMUBOOT drive present -> exit 0 cleanly
 if [ -z "$BOOT_DIR" ]; then
     exit 0
 fi
 
-# 3b. Mode A Bootstrap Upgrade Catch-22 Fix: if the USB stick ships a newer SHA-256-verified
-#     `greenlight-bootstrap/greenlight-bootstrap-hook.sh`, atomically update `$SELF_SCRIPT` and
-#     re-exec once (`GL_HOOK_SELF_UPDATED=1`) BEFORE writing `$STATE_FILE` or running `greenlight-boot`!
+# 3b. Mode A Bootstrap Upgrade: if the USB/SD ships a newer SHA-256-verified
+#     `mzd-bootstrap/mzd-bootstrap-hook.sh`, atomically update `$SELF_SCRIPT` and
+#     re-exec once (`MZD_HOOK_SELF_UPDATED=1`) BEFORE writing `$STATE_FILE` or running carrier.
 if maybe_self_update_hook; then
     cleanup
-    GL_HOOK_SELF_UPDATED=1
-    export GL_HOOK_SELF_UPDATED
+    MZD_HOOK_SELF_UPDATED=1
+    export MZD_HOOK_SELF_UPDATED
     exec sh "$SELF_SCRIPT"
 fi
 
@@ -772,8 +786,7 @@ if ! prepare_carrier_exec; then
 fi
 
 # 6. Mark single-invocation state and invoke verified static ARMv7 carrier chainloader.
-#    Passing `--quiesce-mount "$BOOT_DIR"` locks CMUBOOT RO cleanly before kexec (compatible with
-#    both current and older carrier binaries while `greenlight-boot` syncs stock relfs globally).
+#    Passing `--quiesce-mount "$BOOT_DIR"` locks CMUBOOT RO cleanly before kexec.
 if [ ! -L "$STATE_FILE" ]; then
     ( umask 077 && printf 'ran\n' > "$STATE_FILE" ) 2>/dev/null || true
 fi
@@ -792,15 +805,15 @@ fi
 # restore mounts, clean tmp binary & ensure /tmp/mnt/data_persist RW immediately!
 cleanup
 
-# 7. Post-Reverse Deferred Boot Auto-Retry (Drive #10): ONLY on exact exit code 13 (defer_on_reverse)
+# 7. Post-Reverse Deferred Boot Auto-Retry: ONLY on exact exit code 13 (defer_on_reverse)
 #    spawn a single detached background watcher (stdin/stdout/stderr -> /dev/null) so Stock UI &
-#    FMVSS 111 backup camera incur 0 ms delay while auto-booting Greenlight once Reverse clears!
+#    FMVSS 111 backup camera incur 0 ms delay while auto-booting once Reverse clears.
 if [ "$CARRIER_RC" -eq 13 ] && [ "$DEFER_MAX_S" -gt 0 ] \
     && [ -f "$SELF_SCRIPT" ] && [ ! -L "$SELF_SCRIPT" ] \
     && { [ -n "$watch_boot_dir" ] || [ -n "$watch_boot_dev" ]; }; then
     if [ -n "$REVERSE_GPIO_OVERRIDE" ] || [ -d /sys/class/gpio ] || [ -d /sys/devices/virtual/gpio ]; then
         if acquire_defer_lock; then
-            GL_HOOK_DEFER_HANDED_OFF=1 \
+            MZD_HOOK_DEFER_HANDED_OFF=1 \
                 sh "$SELF_SCRIPT" --defer-reverse-watch "$watch_boot_dir" "$watch_boot_dev" </dev/null >/dev/null 2>&1 &
             w_pid=$!
             if [ -n "$w_pid" ]; then

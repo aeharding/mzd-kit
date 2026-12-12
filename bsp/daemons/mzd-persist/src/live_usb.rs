@@ -8,22 +8,23 @@
 //! 1. **Zero-Brick Hardware Guards:**
 //!    - Under [`LiveUsbPolicy::HardwareLiveUsbOnly`], ONLY verified removable `/dev/sd*` USB
 //!      block devices (`classify_device(..., "vfat", &sys) == SafeRemovable`) containing BOTH
-//!      regular non-symlink boot markers (`cmu-boot.toml` AND `greenlight-boot`) are accepted.
+//!      regular non-symlink boot markers (`cmu-boot.toml` AND `mzd-carrier`, or legacy
+//!      `greenlight-boot`) are accepted.
 //!    - Internal NOR (`ecspi1`), NAND (`gpmi`/`mtd*`/`ubi*`/`ffx*`), eMMC (`usdhc3`/`mmcblk*`/
 //!      `boot0`/`boot1`/`rpmb`), and eFuses (`ocotp`) are strictly rejected fail-closed.
-//!    - Writes are strictly confined to `<usb>/greenlight-data/` and `<usb>/greenlight-vault.bin`;
-//!      `zImage`, `boot/`, `greenlight-boot`, `cmu-boot.toml`, and user media files are NEVER touched.
+//!    - Writes are strictly confined to `<usb>/greenlight-data/` and `<usb>/mzd-vault.bin`;
+//!      `zImage`, `boot/`, `mzd-carrier`, `cmu-boot.toml`, and user media files are NEVER touched.
 //! 2. **99.99% Unmounted (ACC-OFF `+0.41 s` Power-Cut Safe):**
 //!    - Every read or coalesced write burst executes under a shared cross-process kernel
 //!      `flock(2)` lock (`/run/mzd-init/usb-fat32.lock`) coordinated across `/init`,
-//!      `greenlight-persist`, `greenlight-daemon`, `settle-boot.sh`, and `drive-diag.sh`.
+//!      `mzd-persist`, `mzdd`, `settle-boot.sh`, and `drive-diag.sh`.
 //!    - Mounts (`ro` for boot restore; `rw,sync,noatime,nosuid,nodev,noexec,fmask=0177,dmask=0077`)
 //!      at dedicated mountpoint `/mnt/liveusb`, performs atomic `.tmp -> fsync -> rename` updates,
 //!      runs `syncfs`, remounts RO, and unconditionally unmounts via an RAII Drop guard so the
 //!      FAT32 dirty bit is cleared after every save.
 //! 3. **Pure-Rust `GLV1` Stage-1 RAM Vault Refresh:**
-//!    - Keeps `<usb>/greenlight-vault.bin` (`<8 KiB` `GLV1` binary format byte-identical to
-//!      `greenlight-boot vault-pack`) synchronized on every burst so Stock 3.0.35 stages keys
+//!    - Keeps `<usb>/mzd-vault.bin` (`<8 KiB` `GLV1` binary format byte-identical to
+//!      `mzd-carrier vault-pack`) synchronized on every burst so Stock 3.0.35 stages keys
 //!      straight into `0x37ff2000` at `T = 0` on the next ignition cycle.
 //!    - Guards against accidental empty-boot clobber while allowing explicit pairing shrink
 //!      (`allow_vault_shrink = true`) on **Forget** / **Clear All Pairings** so forgotten iPhones
@@ -75,10 +76,16 @@ pub const DEFAULT_LIVE_USB_MOUNT: &str = "/mnt/liveusb";
 pub const DEFAULT_USB_FAT32_LOCK_FILE: &str = "/run/mzd-init/usb-fat32.lock";
 
 /// Secondary Live-USB boot marker required alongside `cmu-boot.toml` (fail-closed against user media).
-pub const LIVE_USB_BOOT_BIN_MARKER: &str = "greenlight-boot";
+pub const LIVE_USB_BOOT_BIN_MARKER: &str = "mzd-carrier";
+
+/// Legacy secondary Live-USB boot marker accepted read-only for pre-migration media.
+pub const LEGACY_LIVE_USB_BOOT_BIN_MARKER: &str = "greenlight-boot";
 
 /// Filename of the pre-packed `<8 KiB` `GLV1` Stage-1 RAM vault cache at the FAT32 root.
-pub const LIVE_USB_VAULT_CACHE_FILENAME: &str = "greenlight-vault.bin";
+pub const LIVE_USB_VAULT_CACHE_FILENAME: &str = "mzd-vault.bin";
+
+/// Legacy Stage-1 RAM vault cache filename accepted read-only for pre-migration media.
+pub const LEGACY_LIVE_USB_VAULT_CACHE_FILENAME: &str = "greenlight-vault.bin";
 
 /// Plain-text Wi-Fi PSK mirror inside `<usb>/greenlight-data/`.
 pub const LIVE_USB_WIFI_PSK_FILENAME: &str = "wifi_psk";
@@ -102,7 +109,7 @@ pub const DEFAULT_USB_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded lock acquisition timeout during Mazda Gen-1's `0.41 s` ACC-OFF power-cut window.
 pub const ACC_OFF_USB_LOCK_TIMEOUT: Duration = Duration::from_millis(180);
 
-/// Wire format constants matching `crates/greenlight-boot/src/vault.rs` (`GLV1`, 8 KiB max).
+/// Wire format constants matching `boot/crates/mzd-carrier/src/vault.rs` (`GLV1`, 8 KiB max).
 pub const GLV1_MAGIC: [u8; 4] = *b"GLV1";
 pub const GLV1_VERSION: u16 = 1;
 pub const GLV1_HEADER_LEN: usize = 16;
@@ -122,11 +129,11 @@ const GLV1_KIND_LAST_BT_MAC: u8 = 5;
 pub enum LiveUsbPolicy {
     /// Production CMU mode: strictly validates removable `/dev/sd*` via `StoragePlatform`
     /// (`SafeRemovable`), mounts transient RO/RW at `mount_point`, verifies mount boundary and
-    /// Live-USB markers (`cmu-boot.toml` + `greenlight-boot`), and unconditionally unmounts.
+    /// Live-USB markers (`cmu-boot.toml` + `mzd-carrier`), and unconditionally unmounts.
     HardwareLiveUsbOnly,
     /// Unit / integration test mode: operates directly on an explicitly supplied mock FAT32 root
     /// directory while STILL acquiring `UsbFat32Lock`, verifying Live-USB markers (`cmu-boot.toml`
-    /// + `greenlight-boot`), and preserving all zero-clobber & atomic write invariants!
+    /// + `mzd-carrier`), and preserving all zero-clobber & atomic write invariants!
     ExplicitRootDir,
 }
 
@@ -380,44 +387,79 @@ impl Drop for LiveUsbMountGuard<'_> {
     }
 }
 
-/// Verify that `root_dir` contains BOTH regular non-symlink Live-USB boot markers
-/// (`cmu-boot.toml` AND `greenlight-boot`) residing on `expected_st_dev`.
-pub fn verify_live_usb_markers(root_dir: &Path, expected_st_dev: u64) -> Result<(), LiveUsbError> {
-    for marker in [CMUBOOT_MARKER_FILE, LIVE_USB_BOOT_BIN_MARKER] {
-        let p = root_dir.join(marker);
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&p)
-            .map_err(|e| {
-                if e.raw_os_error() == Some(libc::ELOOP) {
-                    LiveUsbError::SymlinkRejected(p.clone())
-                } else {
-                    LiveUsbError::MissingBootMarkers(format!(
-                        "required marker {} unavailable: {e}",
-                        p.display()
-                    ))
-                }
-            })?;
-        let meta = file.metadata().map_err(|e| LiveUsbError::Io {
-            path: p.clone(),
-            source: e.to_string(),
+fn verify_single_regular_marker(
+    root_dir: &Path,
+    marker: &str,
+    expected_st_dev: u64,
+) -> Result<(), LiveUsbError> {
+    let p = root_dir.join(marker);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&p)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                LiveUsbError::SymlinkRejected(p.clone())
+            } else {
+                LiveUsbError::MissingBootMarkers(format!(
+                    "required marker {} unavailable: {e}",
+                    p.display()
+                ))
+            }
         })?;
-        if !meta.file_type().is_file() {
-            return Err(LiveUsbError::MissingBootMarkers(format!(
-                "marker {} is not a regular file",
-                p.display()
-            )));
-        }
-        if meta.dev() != expected_st_dev {
-            return Err(LiveUsbError::MissingBootMarkers(format!(
-                "marker {} crossed mount boundary (expected st_dev={expected_st_dev}, got {})",
-                p.display(),
-                meta.dev()
-            )));
-        }
+    let meta = file.metadata().map_err(|e| LiveUsbError::Io {
+        path: p.clone(),
+        source: e.to_string(),
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(LiveUsbError::MissingBootMarkers(format!(
+            "marker {} is not a regular file",
+            p.display()
+        )));
+    }
+    if meta.dev() != expected_st_dev {
+        return Err(LiveUsbError::MissingBootMarkers(format!(
+            "marker {} crossed mount boundary (expected st_dev={expected_st_dev}, got {})",
+            p.display(),
+            meta.dev()
+        )));
     }
     Ok(())
+}
+
+/// Verify that `root_dir` contains BOTH regular non-symlink Live-USB boot markers
+/// (`cmu-boot.toml` AND `mzd-carrier`, with read fallback to legacy `greenlight-boot`)
+/// residing on `expected_st_dev`.
+pub fn verify_live_usb_markers(root_dir: &Path, expected_st_dev: u64) -> Result<(), LiveUsbError> {
+    verify_single_regular_marker(root_dir, CMUBOOT_MARKER_FILE, expected_st_dev)?;
+    match verify_single_regular_marker(root_dir, LIVE_USB_BOOT_BIN_MARKER, expected_st_dev) {
+        Ok(()) => Ok(()),
+        Err(LiveUsbError::SymlinkRejected(p)) => Err(LiveUsbError::SymlinkRejected(p)),
+        Err(primary_err) => {
+            match verify_single_regular_marker(
+                root_dir,
+                LEGACY_LIVE_USB_BOOT_BIN_MARKER,
+                expected_st_dev,
+            ) {
+                Ok(()) => Ok(()),
+                Err(LiveUsbError::SymlinkRejected(p)) => Err(LiveUsbError::SymlinkRejected(p)),
+                Err(_) => Err(primary_err),
+            }
+        }
+    }
+}
+
+fn resolve_existing_vault_cache_path(root: &Path) -> Option<PathBuf> {
+    for name in [
+        LIVE_USB_VAULT_CACHE_FILENAME,
+        LEGACY_LIVE_USB_VAULT_CACHE_FILENAME,
+    ] {
+        let p = root.join(name);
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn ensure_mount_point_dir(mount_point: &Path) -> Result<(), LiveUsbError> {
@@ -492,9 +534,9 @@ fn ensure_data_subdir(root_dir: &Path, root_st_dev: u64) -> Result<PathBuf, Live
     Ok(data_dir)
 }
 
-// ── Pure-Rust `GLV1` Binary Codec (Byte-Identical to `greenlight-boot::vault`) ──
+// ── Pure-Rust `GLV1` Binary Codec (Byte-Identical to `mzd_carrier::vault`) ──
 
-/// Outcome of refreshing `<usb>/greenlight-vault.bin`.
+/// Outcome of refreshing `<usb>/mzd-vault.bin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveUsbVaultCacheOutcome {
     Written { bytes: usize, entries: usize },
@@ -912,6 +954,7 @@ fn refresh_glv1_vault_cache_on_dev(
     }
 
     let dest_path = root_dir.join(LIVE_USB_VAULT_CACHE_FILENAME);
+    let legacy_dest_path = root_dir.join(LEGACY_LIVE_USB_VAULT_CACHE_FILENAME);
     if let Ok(meta) = fs::symlink_metadata(&dest_path)
         && meta.file_type().is_symlink()
     {
@@ -920,8 +963,16 @@ fn refresh_glv1_vault_cache_on_dev(
 
     if full_entries.is_empty() {
         if allow_shrink {
+            let mut removed = false;
             if dest_path.exists() {
                 let _ = fs::remove_file(&dest_path);
+                removed = true;
+            }
+            if fs::symlink_metadata(&legacy_dest_path).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = fs::remove_file(&legacy_dest_path);
+                removed = true;
+            }
+            if removed {
                 return Ok(LiveUsbVaultCacheOutcome::Removed);
             }
             return Ok(LiveUsbVaultCacheOutcome::SkippedEmpty);
@@ -966,6 +1017,20 @@ fn refresh_glv1_vault_cache_on_dev(
             });
         }
         if !allow_shrink && let Ok(prev) = decode_glv1_bytes(&existing) {
+            let (prev_bz, prev_cp) = prev.pairing_file_counts();
+            let drops_pairings = (prev_bz > 0 || prev_cp > 0) && new_bz == 0 && new_cp == 0;
+            let drops_psk_to_unpaired =
+                prev.has_wifi_psk() && !new_has_psk && new_bz == 0 && new_cp == 0;
+            if drops_pairings || drops_psk_to_unpaired {
+                return Ok(LiveUsbVaultCacheOutcome::RefusedClobber);
+            }
+        }
+    } else if !allow_shrink
+        && let Ok(Some(legacy_vec)) =
+            read_regular_bounded(&legacy_dest_path, GLV1_MAX_HANDOFF_BYTES as u64)
+    {
+        let existing = ZeroizingBytes::from_vec(legacy_vec);
+        if let Ok(prev) = decode_glv1_bytes(&existing) {
             let (prev_bz, prev_cp) = prev.pairing_file_counts();
             let drops_pairings = (prev_bz > 0 || prev_cp > 0) && new_bz == 0 && new_cp == 0;
             let drops_psk_to_unpaired =
@@ -1028,7 +1093,7 @@ pub struct LiveUsbBurstRequest {
     /// Optional `(shader_dir, mesa_build_id)` to persist into `<usb>/greenlight-data/mesa-shader-cache.glm1`
     /// (bounded to `512 KiB`, skipped with zero FAT32 wear when intact & unchanged).
     pub shader_cache: Option<(PathBuf, String)>,
-    /// Set `true` on explicit **Forget** / **Clear All Pairings** so `greenlight-vault.bin`
+    /// Set `true` on explicit **Forget** / **Clear All Pairings** so `mzd-vault.bin`
     /// cleanly shrinks/drops removed keys while accidental empty boots remain protected!
     pub allow_vault_shrink: bool,
     pub lock_timeout: Duration,
@@ -1068,7 +1133,7 @@ pub struct LiveUsbBurstOutcome {
 ///
 /// Never holds a FAT32 mount open between calls: every operation acquires [`UsbFat32Lock`],
 /// verifies removable device safety + Live-USB boot markers, mounts briefly, executes strictly
-/// under `<usb>/greenlight-data/` and `<usb>/greenlight-vault.bin`, flushes, and unmounts on Drop.
+/// under `<usb>/greenlight-data/` and `<usb>/mzd-vault.bin`, flushes, and unmounts on Drop.
 #[derive(Debug, Clone)]
 pub struct LiveUsbStore {
     target: PathBuf,
@@ -1240,9 +1305,8 @@ impl LiveUsbStore {
             false,
             DEFAULT_USB_LOCK_TIMEOUT,
             |root, root_dev| {
-                let has_vault_cache = root.join(LIVE_USB_VAULT_CACHE_FILENAME).is_file()
-                    && !fs::symlink_metadata(root.join(LIVE_USB_VAULT_CACHE_FILENAME))
-                        .is_ok_and(|m| m.file_type().is_symlink());
+                let vault_cache_path = resolve_existing_vault_cache_path(root);
+                let has_vault_cache = vault_cache_path.is_some();
                 let data_dir = root.join(DATA_SUBDIR_NAME);
                 let data_exists = match fs::symlink_metadata(&data_dir) {
                     Ok(m) if m.file_type().is_symlink() => {
@@ -1259,11 +1323,9 @@ impl LiveUsbStore {
                     let mut wifi_psk = None;
                     let mut timezone = None;
                     let mut last_bt_mac = None;
-                    if has_vault_cache
-                        && let Ok(Some(raw)) = read_regular_bounded(
-                            &root.join(LIVE_USB_VAULT_CACHE_FILENAME),
-                            GLV1_MAX_HANDOFF_BYTES as u64,
-                        )
+                    if let Some(ref vc_path) = vault_cache_path
+                        && let Ok(Some(raw)) =
+                            read_regular_bounded(vc_path, GLV1_MAX_HANDOFF_BYTES as u64)
                         && let Ok(dec) = decode_glv1_bytes(&raw)
                     {
                         extract_scalar_fields_from_glv1(
@@ -1431,7 +1493,7 @@ impl LiveUsbStore {
 
     /// Boot-time RO restore (`<20 ms`): mounts Live-USB RO, restores `vaults/bluez.vault` &
     /// `vaults/carplay-homekit.vault` into volatile RAM runtime dirs (falling back to
-    /// `greenlight-vault.bin` if `greenlight-data/` is absent), writes optional `wifi_psk` /
+    /// `mzd-vault.bin` (or legacy `greenlight-vault.bin`) if `greenlight-data/` is absent), writes optional `wifi_psk` /
     /// `timezone` / `last_bt_mac` files into RAM, and immediately unmounts!
     pub fn restore_runtime_ro(
         &self,
@@ -1532,10 +1594,11 @@ impl LiveUsbStore {
                     }
                 }
 
-                // Fallback to `<root>/greenlight-vault.bin` ONLY if `greenlight-data/` had no vaults
-                // or lacked scalar fields (never overrides an intentionally cleared empty `.vault`!).
-                let vault_cache_path = root.join(LIVE_USB_VAULT_CACHE_FILENAME);
+                // Fallback to `<root>/mzd-vault.bin` (or legacy `greenlight-vault.bin`) ONLY if
+                // `greenlight-data/` had no vaults or lacked scalar fields (never overrides an
+                // intentionally cleared empty `.vault`!).
                 if (!data_exists || restored_psk.is_none())
+                    && let Some(vault_cache_path) = resolve_existing_vault_cache_path(root)
                     && let Ok(Some(raw)) =
                         read_regular_bounded(&vault_cache_path, GLV1_MAX_HANDOFF_BYTES as u64)
                     && let Ok(dec) = decode_glv1_bytes(&raw)
@@ -1588,7 +1651,7 @@ impl LiveUsbStore {
     /// Ensure a persistent per-car CSPRNG Wi-Fi WPA2-PSK exists on the Live-USB:
     /// - Fast RO check first (ZERO FAT32 RW mounts on Boot #2+ when PSK & vault cache exist!).
     /// - On Boot #1 (absent PSK), executes ONE brief RW burst to persist `greenlight-data/wifi_psk`,
-    ///   `greenlight-data/carplay_pairings.glp`, and `greenlight-vault.bin`, then immediately unmounts!
+    ///   `greenlight-data/carplay_pairings.glp`, and `mzd-vault.bin`, then immediately unmounts!
     pub fn ensure_wifi_psk(
         &self,
         platform: &mut dyn StoragePlatform,
@@ -1614,7 +1677,7 @@ impl LiveUsbStore {
 
     /// Execute a single coalesced on-demand RW burst:
     /// `flock` -> verify removable `vfat` + boot markers -> mount `rw,sync` -> atomic CRC32 A/B
-    /// writes under `greenlight-data/` -> atomic `greenlight-vault.bin` refresh -> `syncfs` ->
+    /// writes under `greenlight-data/` -> atomic `mzd-vault.bin` refresh -> `syncfs` ->
     /// `remount,ro` -> `umount` -> release `flock`!
     pub fn commit_burst_rw(
         &self,
@@ -1856,7 +1919,7 @@ impl LiveUsbStore {
                 ShaderCacheOutcome::Empty
             };
 
-            // 5. Atomically refresh `<usb>/greenlight-vault.bin` (`GLV1` Stage-1 RAM handoff cache)
+            // 5. Atomically refresh `<usb>/mzd-vault.bin` (`GLV1` Stage-1 RAM handoff cache)
             let vault_cache = if is_shader_only {
                 LiveUsbVaultCacheOutcome::Unchanged {
                     bytes: 0,
@@ -2277,7 +2340,7 @@ mod tests {
         let mnt = tmp.path().join("mnt");
         let lock = tmp.path().join("usb.lock");
         fs::create_dir_all(&mnt).unwrap();
-        // Plain music USB stick with NO cmu-boot.toml or greenlight-boot!
+        // Plain music USB stick with NO cmu-boot.toml or mzd-carrier!
         fs::write(mnt.join("song.mp3"), b"music").unwrap();
 
         let store =
@@ -2442,7 +2505,7 @@ mod tests {
             LiveUsbVaultCacheOutcome::Written { entries: 5, .. }
         ));
 
-        // Verify GLV1 greenlight-vault.bin decodes cleanly with all 5 entries!
+        // Verify GLV1 mzd-vault.bin decodes cleanly with all 5 entries!
         let glv1_raw = fs::read(usb.join(LIVE_USB_VAULT_CACHE_FILENAME)).unwrap();
         let dec = decode_glv1_bytes(&glv1_raw).unwrap();
         assert_eq!(dec.pairing_file_counts(), (1, 1));
@@ -2515,7 +2578,7 @@ mod tests {
             decode_glv1_bytes(&fs::read(usb.join(LIVE_USB_VAULT_CACHE_FILENAME)).unwrap()).unwrap();
         assert_eq!(dec_after_accidental.pairing_file_counts(), (1, 1));
 
-        // Explicit Forget / Clear All Pairings -> MUST clear vaults AND shrink greenlight-vault.bin!
+        // Explicit Forget / Clear All Pairings -> MUST clear vaults AND shrink mzd-vault.bin!
         let mut cleared_pairings = loaded.pairings.clone();
         cleared_pairings.controllers.clear();
         let clear_out = store
@@ -2803,5 +2866,43 @@ mod tests {
             out_heal.shader_cache,
             ShaderCacheOutcome::Saved { seq: 1, .. }
         ));
+    }
+
+    #[test]
+    fn legacy_marker_and_vault_fallback_restore_cleanly() {
+        use crate::storage::MockStoragePlatform;
+
+        let tmp = TestDir::new("liveusb-legacy-fallback");
+        let usb = tmp.path().join("usb");
+        fs::create_dir_all(&usb).unwrap();
+        fs::write(usb.join(CMUBOOT_MARKER_FILE), b"schema = 1\n").unwrap();
+        fs::write(usb.join(LEGACY_LIVE_USB_BOOT_BIN_MARKER), b"\x7fELFlegacy").unwrap();
+
+        let encoded = encode_glv1_entries(&[Glv1Entry {
+            kind: GLV1_KIND_WIFI_PSK,
+            mode: 0o600,
+            rel_path: String::new(),
+            data: b"LegacyFallbackPsk12345!".to_vec(),
+        }])
+        .unwrap();
+        fs::write(usb.join(LEGACY_LIVE_USB_VAULT_CACHE_FILENAME), &*encoded).unwrap();
+
+        let store = LiveUsbStore::open(
+            &usb,
+            tmp.path().join("mnt"),
+            tmp.path().join("usb-fat32.lock"),
+            LiveUsbPolicy::ExplicitRootDir,
+        )
+        .unwrap();
+        let mut plat = MockStoragePlatform::default();
+        let psk_out = tmp.path().join("run/wifi-psk");
+        let restored = store
+            .restore_runtime_ro(&mut plat, &[], Some(&psk_out), None, None, None)
+            .unwrap();
+        assert!(restored.wifi_psk_restored);
+        assert_eq!(
+            fs::read_to_string(&psk_out).unwrap(),
+            "LegacyFallbackPsk12345!"
+        );
     }
 }

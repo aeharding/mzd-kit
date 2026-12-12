@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `greenlight-boot` CLI — Generic Zero-Brick SD-Card Chainloader (schema v1).
+//! `mzd-carrier` CLI — Generic Zero-Brick OS-Agnostic SD-Card Chainloader (schema v1).
 //!
 //! Subcommands:
-//!   verify   - Validate `cmu-boot.toml` and stream-verify SHA-256 of all 4 payloads
+//!   verify   - Validate `cmu-boot.toml` and stream-verify SHA-256 of all payloads
 //!   dry-run  - Run full preflight (manifest + interlocks + state + SHA-256) with zero writes
 //!   boot     - Execute the chainload contract (interlocks -> verify -> decrement+fsync -> quiesce -> kexec)
-//!   settle    - Reset anti-bootloop attempt counter once Greenlight OS boots healthy
+//!   settle    - Reset anti-bootloop attempt counter once the booted OS is healthy
 //!   skip-once - Arm one-shot skip_next_boot=true to reboot once into stock Mazda (#29)
 //!   pack         - Pack a verified FAT32 `CMUBOOT` tree + `cmu-boot.toml` from build artifacts
 //!   vault-pack   - Pack `<8 KiB` `GLV1` Wi-Fi/BlueZ/HomeKit/TZ RAM-handoff cache
@@ -13,34 +13,34 @@
 //!   bt-addr      - Native AF_BLUETOOTH MGMT BD_ADDR + radio config (replaces btmgmt)
 //!   kexec-stock  - Pure-Rust Linux 7 -> Stock 3.0.35 kexec software undo (#46)
 
-use greenlight_boot::bt_mgmt::{
+use mzd_carrier::bt_mgmt::{
     BdAddr, ControllerProbe, ControllerSettingsUpdate, DEFAULT_BT_TIMEOUT_MS, MAX_BT_TIMEOUT_MS,
     MGMT_SETTING_CONNECTABLE, MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED,
     apply_controller_settings, ensure_public_address, open_native_mgmt, wait_for_controller,
 };
-use greenlight_boot::flash_helper::{
+use mzd_carrier::flash_helper::{
     DEFAULT_OPTION_A2_BIN_PATH, DEFAULT_UPDATE_CMDLINE, FlashHelperAction, FlashHelperBuildInputs,
     MAX_OPTION_A2_BIN_BYTES, MAX_UPDATE_INITRAMFS_BYTES, MAX_UPDATE_KERNEL_BYTES,
     build_flash_helper_initrd, patch_cmdline_for_flash_helper,
 };
-use greenlight_boot::kexec_stock::{
+use mzd_carrier::kexec_stock::{
     DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, MAX_STOCK_CMDLINE_BYTES,
     MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_SOLO, StockKexecInputs, execute_stock_kexec,
     extract_stock_from_toob_image, native_kexec_transport, plan_stock_kexec, read_regular_bounded,
 };
-use greenlight_boot::manifest::{
+use mzd_carrier::manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, SafetyPolicy,
 };
-use greenlight_boot::pack::{PackOptions, discover_artifacts_optional, pack_boot_dir};
-use greenlight_boot::platform::{PlatformConfig, native_platform, read_vault_handoff_mem};
-use greenlight_boot::sha256::{Digest, Sha256};
-use greenlight_boot::stager::{GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, IbcEmuMode};
-use greenlight_boot::vault::{
+use mzd_carrier::pack::{PackOptions, discover_artifacts_optional, pack_boot_dir};
+use mzd_carrier::platform::{PlatformConfig, native_platform, read_vault_handoff_mem};
+use mzd_carrier::sha256::{Digest, Sha256};
+use mzd_carrier::stager::{GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, IbcEmuMode};
+use mzd_carrier::vault::{
     PHYS_VAULT, VaultBundle, VaultHandoffError, VaultPackSources, VaultPackWriteOutcome,
     VaultUnpackPaths, collect_vault_bundle, unpack_bundle_to_roots, write_vault_cache_guarded,
     zeroize_bytes,
 };
-use greenlight_boot::{
+use mzd_carrier::{
     BootOutcome, DryRunOutcome, dry_run, execute_boot, load_state, request_skip_once, settle_boot,
     verify_all_streaming,
 };
@@ -54,7 +54,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(args[0].as_str(), "-V" | "--version") {
-        println!("greenlight-boot {}", env!("CARGO_PKG_VERSION"));
+        println!("mzd-carrier {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 
@@ -82,19 +82,19 @@ fn main() -> ExitCode {
 fn print_usage() {
     println!(
         "\
-greenlight-boot {} — Zero-Brick SD-Card Chainloader (schema v1)
+mzd-carrier {} — Zero-Brick OS-Agnostic SD-Card Chainloader (schema v1)
 
 USAGE:
-  greenlight-boot verify   [--boot-dir <DIR>] [--manifest <PATH>]
-  greenlight-boot dry-run  [--boot-dir <DIR>] [--manifest <PATH>] [PLATFORM OPTIONS]
-  greenlight-boot boot     [--boot-dir <DIR>] [--manifest <PATH>] [PLATFORM OPTIONS] [--module-params <STR>]
-  greenlight-boot settle    [--boot-dir <DIR>] [--manifest <PATH>]
-  greenlight-boot skip-once [--boot-dir <DIR>] [--manifest <PATH>]
-  greenlight-boot pack      --out-dir <DIR> [--artifact-dir <DIR>] [PAYLOAD & POLICY OPTIONS]
-  greenlight-boot vault-pack   --out <FILE> [--data-dir <DIR>] [--wifi-psk <FILE>] [--bluez-dir <DIR>] [--carplay-dir <DIR>] [--allow-empty]
-  greenlight-boot vault-unpack [--phys 0x37ff2000] [--dev <PATH>] [--scrub] [--run-dir <DIR>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
-  greenlight-boot bt-addr      [--index 0] [--timeout-ms 3000] [--info | [--set] <XX:XX:XX:XX:XX:XX>] [--power on|off] [--connectable on|off] [--fast-conn on|off]
-  greenlight-boot kexec-stock  (--ffx00-image <FILE> | --zimage <FILE> [--initrd <FILE>]) [--cmdline <STR> | --cmdline-file <FILE>] [--zimage-sha256 <HEX>] [--initrd-sha256 <HEX>] [--mach-type 0x0efd] [--revision 0x63000] [--mem-size-mib 1024] [--flash-helper-action <uninstall|update> [--restore-erased-fill] [--kernel <FILE> --expected-kernel-sha256 <HEX> [--initramfs <FILE> --expected-initramfs-sha256 <HEX>] [--no-embed-stock]] [--option-a2-bin <FILE>] [--expected-stock-sha256 <HEX>] [--stock-cmdline <STR>]] [--dry-run | --load-only]
+  mzd-carrier verify   [--boot-dir <DIR>] [--manifest <PATH>]
+  mzd-carrier dry-run  [--boot-dir <DIR>] [--manifest <PATH>] [PLATFORM OPTIONS]
+  mzd-carrier boot     [--boot-dir <DIR>] [--manifest <PATH>] [PLATFORM OPTIONS] [--module-params <STR>]
+  mzd-carrier settle    [--boot-dir <DIR>] [--manifest <PATH>]
+  mzd-carrier skip-once [--boot-dir <DIR>] [--manifest <PATH>]
+  mzd-carrier pack      --out-dir <DIR> [--artifact-dir <DIR>] [PAYLOAD & POLICY OPTIONS]
+  mzd-carrier vault-pack   --out <FILE> [--data-dir <DIR>] [--wifi-psk <FILE>] [--bluez-dir <DIR>] [--carplay-dir <DIR>] [--allow-empty]
+  mzd-carrier vault-unpack [--phys 0x37ff2000] [--dev <PATH>] [--scrub] [--run-dir <DIR>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
+  mzd-carrier bt-addr      [--index 0] [--timeout-ms 3000] [--info | [--set] <XX:XX:XX:XX:XX:XX>] [--power on|off] [--connectable on|off] [--fast-conn on|off]
+  mzd-carrier kexec-stock  (--ffx00-image <FILE> | --zimage <FILE> [--initrd <FILE>]) [--cmdline <STR> | --cmdline-file <FILE>] [--zimage-sha256 <HEX>] [--initrd-sha256 <HEX>] [--mach-type 0x0efd] [--revision 0x63000] [--mem-size-mib 1024] [--flash-helper-action <uninstall|update> [--restore-erased-fill] [--kernel <FILE> --expected-kernel-sha256 <HEX> [--initramfs <FILE> --expected-initramfs-sha256 <HEX>] [--no-embed-stock]] [--option-a2-bin <FILE>] [--expected-stock-sha256 <HEX>] [--stock-cmdline <STR>]] [--dry-run | --load-only]
 
 PLATFORM OPTIONS (dry-run / boot):
   --reverse-gpio <PATH>     Override sysfs Reverse GPIO path (default: /sys/class/gpio/Reverse/value)
@@ -102,8 +102,8 @@ PLATFORM OPTIONS (dry-run / boot):
   --reverse-active-low      Treat GPIO '0' as Reverse engaged (Mazda Gen-1 default)
   --escape-flag <PATH>      Additional flag file path that triggers `hold-back` escape hatch
   --quiesce-mount <PATH>    Mountpoint to remount RO before kexec (default: /tmp/mnt/data_persist)
-  --vault-file <PATH>       Optional pre-packed <8 KiB GLV1 vault cache (default: <boot-dir>/greenlight-vault.bin)
-  --vault-dir <DIR>         Optional GL_DATA directory to pack into <8 KiB GLV1 RAM vault before kexec
+  --vault-file <PATH>       Optional pre-packed <8 KiB GLV1 vault cache (default: <boot-dir>/mzd-vault.bin)
+  --vault-dir <DIR>         Optional persist directory to pack into <8 KiB GLV1 RAM vault before kexec
   --ibc-emu                 Gate 2A RAM emulation: emulate IBC 1.68.21 @ 0x10008000 + ATAGS + SCTLR
   --ibc-cold-gpio           Gate 2A: with --ibc-emu, also reset Stock-vs-IBC diff GPIOs before jump
 
@@ -116,7 +116,7 @@ PACK OPTIONS:
   --dtb <PATH>                    Explicit path to *.dtb
   --initramfs <PATH>              Explicit path to initramfs*.cpio{{,.gz,.xz,.lz4,.zst}}
   --no-initramfs                  Omit standalone initramfs on CMUBOOT (staged mode only; initramfs embedded in zImage)
-  --name <STR>                    Human-readable OS name (default: \"Greenlight OS 0.1.0\")
+  --name <STR>                    Human-readable OS name (default: \"mzd-kit Linux\")
   --board <STR>                   Target board ID (default: \"mazda-gen1-imx6q\")
   --cmdline <STR>                 Optional kernel cmdline override
   --max-unsettled-boots <1..64>   Anti-bootloop budget (default: 2)
@@ -155,14 +155,17 @@ fn parse_common_boot_args(
     let mut platform_cfg = PlatformConfig::default();
     let mut module_params = String::new();
 
-    if let Ok(p) = std::env::var("GREENLIGHT_BOOT_REVERSE_GPIO_PATH")
+    if let Ok(p) = std::env::var("MZD_CARRIER_REVERSE_GPIO_PATH")
+        .or_else(|_| std::env::var("GREENLIGHT_BOOT_REVERSE_GPIO_PATH"))
         && !p.is_empty()
     {
         platform_cfg.reverse_gpio_paths = vec![PathBuf::from(p)];
         platform_cfg.explicit_reverse_gpio = true;
         platform_cfg.reverse_gpio_export_num = None;
     }
-    if std::env::var("GREENLIGHT_BOOT_REVERSE_ACTIVE_HIGH").as_deref() == Ok("1") {
+    if std::env::var("MZD_CARRIER_REVERSE_ACTIVE_HIGH").as_deref() == Ok("1")
+        || std::env::var("GREENLIGHT_BOOT_REVERSE_ACTIVE_HIGH").as_deref() == Ok("1")
+    {
         platform_cfg.reverse_active_low = false;
         platform_cfg.explicit_reverse_polarity = true;
     }
@@ -513,7 +516,7 @@ fn cmd_pack(args: &[String]) -> i32 {
     let mut dtb_src: Option<PathBuf> = None;
     let mut initramfs_src: Option<PathBuf> = None;
     let mut omit_initramfs = false;
-    let mut name = "Greenlight OS 0.1.0".to_string();
+    let mut name = "mzd-kit Linux".to_string();
     let mut board = "mazda-gen1-imx6q".to_string();
     let mut cmdline: Option<String> = None;
     let mut kexec_mode: Option<KexecMode> = None;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! FAT32 `CMUBOOT` SD-card packer (`greenlight-boot pack`).
+//! FAT32 `CMUBOOT` SD-card packer (`mzd-carrier pack`).
 //!
 //! Copies (or hashes in place) the 4 mandatory payloads (`kexec_module`, `kernel`,
 //! `dtb`, `initramfs`), computes streaming SHA-256 digests, writes a schema-v1
@@ -46,7 +46,7 @@ pub fn resolve_kexec_mode(explicit: Option<KexecMode>, _kexec_module_src: &Path)
     explicit.unwrap_or(KexecMode::Staged)
 }
 
-/// Options controlling `greenlight-boot pack`.
+/// Options controlling `mzd-carrier pack`.
 #[derive(Debug, Clone)]
 pub struct PackOptions {
     pub out_dir: PathBuf,

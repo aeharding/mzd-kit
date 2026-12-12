@@ -7,7 +7,7 @@
 # 1. Waits (bounded timeout) for /run/mzd/healthy (atomically written by mzdd ONLY after
 #    DRM/KMS scanout + Renesas VIP SPI ACK + DO_WDI watchdog kicks + Guest ready are live).
 # 2. Briefly mounts CMUBOOT (p1 FAT32) RW with noatime,sync,nosuid,nodev,noexec.
-# 3. Invokes `greenlight-boot settle --boot-dir <MNT>` to atomically reset cmu-boot.state
+# 3. Invokes `mzd-carrier settle --boot-dir <MNT>` to atomically reset cmu-boot.state
 #    back to `status=settled` and restore `remaining_attempts = max_unsettled_boots`.
 # 4. Calls `sync`, remounts RO, and unmounts CMUBOOT unconditionally (even on error/signal).
 #
@@ -77,15 +77,23 @@ if [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
     fi
 fi
 
-# 2. Locate greenlight-boot binary (exec-capable regular files only; never execute from noexec CMUBOOT in mount mode)
+# 2. Locate mzd-carrier binary (exec-capable regular files only; never execute from noexec CMUBOOT in mount mode)
 resolve_boot_bin() {
     dir="$1"
     if [ -n "$BOOT_BIN_OVERRIDE" ] && [ -f "$BOOT_BIN_OVERRIDE" ] && [ -x "$BOOT_BIN_OVERRIDE" ] && [ ! -L "$BOOT_BIN_OVERRIDE" ]; then
         printf '%s\n' "$BOOT_BIN_OVERRIDE"
         return 0
     fi
+    if [ -f /bin/mzd-carrier ] && [ -x /bin/mzd-carrier ] && [ ! -L /bin/mzd-carrier ]; then
+        printf '%s\n' "/bin/mzd-carrier"
+        return 0
+    fi
     if [ -f /bin/greenlight-boot ] && [ -x /bin/greenlight-boot ] && [ ! -L /bin/greenlight-boot ]; then
         printf '%s\n' "/bin/greenlight-boot"
+        return 0
+    fi
+    if [ "$DIR_MODE" -eq 1 ] && [ -n "$dir" ] && [ -f "$dir/mzd-carrier" ] && [ -x "$dir/mzd-carrier" ] && [ ! -L "$dir/mzd-carrier" ]; then
+        printf '%s\n' "$dir/mzd-carrier"
         return 0
     fi
     if [ "$DIR_MODE" -eq 1 ] && [ -n "$dir" ] && [ -f "$dir/greenlight-boot" ] && [ -x "$dir/greenlight-boot" ] && [ ! -L "$dir/greenlight-boot" ]; then
@@ -97,7 +105,7 @@ resolve_boot_bin() {
 
 if [ "$DIR_MODE" -eq 1 ]; then
     BOOT_BIN=$(resolve_boot_bin "$BOOT_DIR") || {
-        echo "BOOT_SETTLE_FAIL: greenlight-boot binary not found" >&2
+        echo "BOOT_SETTLE_FAIL: mzd-carrier binary not found" >&2
         exit 15
     }
     if [ ! -f "$BOOT_DIR/cmu-boot.toml" ] || [ -L "$BOOT_DIR/cmu-boot.toml" ]; then
@@ -172,7 +180,7 @@ if [ ! -f "$MNT_DIR/cmu-boot.toml" ] || [ -L "$MNT_DIR/cmu-boot.toml" ]; then
 fi
 
 BOOT_BIN=$(resolve_boot_bin "$MNT_DIR") || {
-    echo "BOOT_SETTLE_FAIL: greenlight-boot binary not found" >&2
+    echo "BOOT_SETTLE_FAIL: mzd-carrier binary not found" >&2
     exit 15
 }
 

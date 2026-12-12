@@ -14,7 +14,7 @@
 # - Pre-staged Stage-1 RAM vault (0x37ff2000) or Phase 2B boot1 vault unpacked & scrubbed at T=0,
 #   with seamless on-demand FAT32 Live-USB persistence fallback.
 # - Bench eth0 + telnetd:2323 strictly opt-in via cmdline (NEVER on wlan0).
-# - Automatic `mzd-boot` / `greenlight-boot settle` once `/run/mzd/healthy` is published (by `mzdd`
+# - Automatic `mzd-boot` / `mzd-carrier settle` once `/run/mzd/healthy` is published (by `mzdd`
 #   upon `CmdGuestReady`, or directly by the user OS when `mzdd` is disabled).
 # - Clean separation of Live USB boot stick (/mnt/cmuboot, /mnt/liveusb) vs external USB music drives (/mnt/usb RO).
 
@@ -251,8 +251,8 @@ elif [ -x /bin/mzd-guest ] && [ ! -L /bin/mzd-guest ]; then
 fi
 
 # 2. Unpack & scrub pre-staged Stage-1 RAM vault (0x37ff2000) if handed off by carrier
-if [ "$MZD_VAULT_PRESTAGED" -eq 0 ] && [ -x /bin/greenlight-boot ] && [ -c /dev/mem ]; then
-    vault_out=$(/bin/greenlight-boot vault-unpack --phys 0x37ff2000 --scrub --run-dir /run/mzd-init 2>/tmp/vault-unpack.log || true)
+if [ "$MZD_VAULT_PRESTAGED" -eq 0 ] && [ -x /bin/mzd-carrier ] && [ -c /dev/mem ]; then
+    vault_out=$(/bin/mzd-carrier vault-unpack --phys 0x37ff2000 --scrub --run-dir /run/mzd-init 2>/tmp/vault-unpack.log || true)
     case "$vault_out" in
         *VAULT_UNPACKED*) MZD_VAULT_PRESTAGED=1 ;;
     esac
@@ -524,7 +524,7 @@ HEOF
     launch_dbus
 
     # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / #47 / #50):
-    # Native greenlight-boot bt-addr handles absent hci0, HCI_UNCONFIGURED serdev,
+    # Native mzd-carrier bt-addr handles absent hci0, HCI_UNCONFIGURED serdev,
     # and HCI_AUTO_OFF so WL1285Q adopts Mazda's paired BD_ADDR BEFORE bluetoothd starts.
     sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
 
@@ -584,7 +584,7 @@ HEOF
     while [ "$i" -lt 250 ]; do
         discover_storage_partitions /dev "$cmuboot_probe_seen"
         if [ -f /lib/stock/ffx00-stock.bin ] && [ ! -L /lib/stock/ffx00-stock.bin ]; then
-            scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/greenlight-boot "$usb_escape_seen" || true
+            scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/mzd-carrier "$usb_escape_seen" || true
         fi
         if [ -n "$MZD_BOOT_DEV" ]; then
             boot_usb_ready=1
@@ -602,7 +602,7 @@ HEOF
             (
                 esc_i=0
                 while [ "$esc_i" -lt 40 ]; do
-                    scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/greenlight-boot "$usb_escape_seen" && exit 0
+                    scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/mzd-carrier "$usb_escape_seen" && exit 0
                     usleep 100000
                     esc_i=$((esc_i + 1))
                 done
@@ -614,13 +614,14 @@ HEOF
 
     # 5a-2. Fast vault restore + MZD_DRIVE_DIAG marker probe: when Stage-1 RAM vault
     #       (0x37ff2000) and Phase 2B boot1 were absent, mount Live USB strictly RO for <20 ms
-    #       and unpack greenlight-vault.bin via carrier so Wi-Fi AP + BlueZ + sidecars unblock!
+    #       and unpack mzd-vault.bin (or legacy greenlight-vault.bin) via carrier so Wi-Fi AP + BlueZ + sidecars unblock!
     if [ "$MZD_VAULT_PRESTAGED" -eq 0 ] && [ -n "$MZD_BOOT_DEV" ] && [ -b "$MZD_BOOT_DEV" ]; then
         if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$MZD_BOOT_DEV" /mnt/cmuboot 2>/dev/null; then
             if [ -f /mnt/cmuboot/MZD_DRIVE_DIAG ] && [ ! -L /mnt/cmuboot/MZD_DRIVE_DIAG ]; then
                 : > /run/mzd-init/drive-diag-armed 2>/dev/null || true
             fi
-            if unpack_cmuboot_vault_file /mnt/cmuboot/greenlight-vault.bin /run/mzd-init /var/lib/bluetooth /var/lib/greenlight/carplay; then
+            if unpack_cmuboot_vault_file /mnt/cmuboot/mzd-vault.bin /run/mzd-init /var/lib/bluetooth /var/lib/greenlight/carplay \
+                || unpack_cmuboot_vault_file /mnt/cmuboot/greenlight-vault.bin /run/mzd-init /var/lib/bluetooth /var/lib/greenlight/carplay; then
                 MZD_VAULT_PRESTAGED=1
                 boot_stage "vault_unpacked_cmuboot"
                 echo "MZD_VAULT_CMUBOOT_OK: dev=$MZD_BOOT_DEV"
@@ -730,7 +731,7 @@ HEOF
 
 # PID 1 must NEVER exit (exiting PID 1 causes a kernel panic if /dev/console returns EOF in-car).
 # Run the always-alive physical UART2 (/dev/console, ttymxc1) recovery shell in a background
-# subshell so Direct-IBC boots always retain local serial recovery & `greenlight-boot kexec-stock`
+# subshell so Direct-IBC boots always retain local serial recovery & `mzd-carrier kexec-stock`
 # undo access while PID 1 periodically wakes and reaps exited one-shot boot subshells (ZOMBIES=0;
 # network eth0 & telnetd:2323 remain strictly fail-closed behind greenlight.bench/telnet=1).
 (

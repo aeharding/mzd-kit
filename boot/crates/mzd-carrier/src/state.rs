@@ -7,7 +7,7 @@
 //! 2. It writes the state to `cmu-boot.state.tmp`, calls `fsync` on the file descriptor,
 //!    atomically `rename(2)`s it over `cmu-boot.state`, and calls `fsync` on the parent
 //!    directory file descriptor.
-//! 3. Once Greenlight OS boots healthy, it invokes `greenlight-boot settle` (or
+//! 3. Once the guest OS boots healthy, it invokes `mzd-carrier settle` (or
 //!    [`settle_boot`]), which atomically writes `status=settled` and restores
 //!    `remaining_attempts = max_unsettled_boots`.
 //! 4. If `max_unsettled_boots` consecutive boots crash before settling, `remaining_attempts`
@@ -75,7 +75,7 @@ pub struct BootState {
     pub max_attempts: u32,
     pub boot_count: u64,
     pub manifest_sha256: Option<Digest>,
-    /// One-shot "Reboot to Stock Mazda" flag (`greenlight-boot skip-once`, Issue #29).
+    /// One-shot "Reboot to Stock Mazda" flag (`mzd-carrier skip-once`, Issue #29).
     /// Cleared automatically on the next ignition while exiting code `14` without burning
     /// `remaining_attempts`.
     pub skip_next_boot: bool,
@@ -427,7 +427,7 @@ pub fn save_state_atomic(boot_dir: &Path, state: &BootState) -> Result<(), State
 
 /// Mark the current boot healthy (`status=settled`, restoring `max_unsettled_boots`).
 ///
-/// Called by Greenlight OS after bringing up core services (DRM + VIP watchdog).
+/// Called by the guest OS after bringing up core health checks.
 pub fn settle_boot(boot_dir: &Path, manifest: &BootManifest) -> Result<BootState, StateError> {
     let prev_boot_count = match load_state(boot_dir) {
         Ok(Some(st)) => st.boot_count,

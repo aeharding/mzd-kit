@@ -3,10 +3,10 @@
 # mzd-kit — Reproducible Single-Stage Mazda Connect Gen-1 CMU Base Image Builder
 #
 # Builds:
-#   1. `mzdd`, `mzdctl`, `mzd-check`, `mzd-persist`, `mzd-boot`, `greenlight-boot` (ARMv7 Rust release)
+#   1. `mzdd`, `mzdctl`, `mzd-check`, `mzd-persist`, `mzd-boot`, `mzd-carrier` (ARMv7 Rust release)
 #   2. `mzd-vpu` & `mzd-cam` (in-repo C/C++ CODA960 VPU + ADV7182/IPU2 VDIC zero-copy DMABUF daemons)
 #   3. Fast-boot single-stage RAM-resident `initramfs` (uncompressed `.cpio` compressed ONCE by
-#      `CONFIG_KERNEL_LZ4=y` — carries static `greenlight-boot` (with native `bt-addr`), `mzd-boot`,
+#      `CONFIG_KERNEL_LZ4=y` — carries static `mzd-carrier` (with native `bt-addr`), `mzd-boot`,
 #      slim `hostapd`/`dbus-daemon`/`bluetoothd`, `iw`, `amixer`, `aplay`, `mzd-vpu`, `mzd-cam`,
 #      `mzd-persist`, `mzdd`, `mzdctl`, `mzd-check` (100% CarPlay-free base; guest OSes and optional
 #      sidecars such as `cprxd` compose via `mzd-pack` into `/bin/mzd-guest` & `/etc/mzd/services.d/`).
@@ -43,7 +43,7 @@ GREENLIGHT_SYSROOT_DIR="${GREENLIGHT_SYSROOT_DIR:-${SCRATCH_DIR:-$REPO_DIR/work/
 GREENLIGHT_KEXEC_DIR="${GREENLIGHT_KEXEC_DIR:-${KEXEC_DIR:-$REPO_DIR/work/kexec}}"
 GREENLIGHT_OUT_DIR="${GREENLIGHT_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist}}"
 GREENLIGHT_BLOBS_DIR="${GREENLIGHT_BLOBS_DIR:-}"
-GREENLIGHT_BOOT_BIN="${GREENLIGHT_BOOT_BIN:-}"
+MZD_CARRIER_BIN="${MZD_CARRIER_BIN:-${GREENLIGHT_BOOT_BIN:-}}"
 GREENLIGHT_OPTION_A2_BIN="${GREENLIGHT_OPTION_A2_BIN:-}"
 GREENLIGHT_MZD_BOOT_BIN="${GREENLIGHT_MZD_BOOT_BIN:-}"
 GREENLIGHT_BENCH_MODE="${GREENLIGHT_BENCH_MODE:-0}"
@@ -250,7 +250,7 @@ Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_KEXEC_MAX_BYTES     Monolithic .ko hard ceiling     (default: 12435456 = 11.86 MiB stock Linux 3.0.35 MODULES_VADDR)
   GREENLIGHT_OUT_DIR       Build artifact output dir             (default: \$REPO_DIR/dist)
   GREENLIGHT_BLOBS_DIR     Optional dir holding vpu_fw_imx6q_311.bin & optional libopenh264.so.7
-  GREENLIGHT_BOOT_BIN      Optional prebuilt static ARMv7 musl greenlight-boot binary (else built fresh from source)
+  MZD_CARRIER_BIN          Optional prebuilt static ARMv7 musl mzd-carrier binary (else built fresh from source)
   GREENLIGHT_BENCH_MODE    0 (production offline, default) | 1 (opt-in bench eth0 + telnetd:2323)
   GREENLIGHT_BENCH_ETH0_IP Optional opt-in bench eth0 CIDR       (e.g. 192.0.2.12/24; only used when BENCH_MODE=1)
   GREENLIGHT_BENCH_ETH0_GW Optional opt-in bench eth0 gateway    (e.g. 192.0.2.1; only used when BENCH_MODE=1)
@@ -466,7 +466,7 @@ check_deps() {
   echo "  GREENLIGHT_FASTBOOT_PROFILE   = $GREENLIGHT_FASTBOOT_PROFILE"
   echo "  GREENLIGHT_KERNEL_COMP        = $GREENLIGHT_KERNEL_COMP"
   echo "  GREENLIGHT_SYSROOT_PROFILE    = $GREENLIGHT_SYSROOT_PROFILE"
-  echo "  GREENLIGHT_BOOT_BIN           = ${GREENLIGHT_BOOT_BIN:-<build from source>}"
+  echo "  MZD_CARRIER_BIN               = ${MZD_CARRIER_BIN:-<build from source>}"
   echo "  GREENLIGHT_ENABLE_OPENH264    = $GREENLIGHT_ENABLE_OPENH264"
   echo "  INCLUDE_ETNAVIV               = $INCLUDE_ETNAVIV"
   echo "  ETNAVIV_OVERLAY_DIR           = $ETNAVIV_OVERLAY_DIR"
@@ -524,15 +524,15 @@ check_deps() {
     0|1) ;;
     *) report_miss "INCLUDE_SLIM_RADIO=$INCLUDE_SLIM_RADIO (expected 0 or 1)" ;;
   esac
-  if [ -n "$GREENLIGHT_BOOT_BIN" ]; then
-    if [ -f "$GREENLIGHT_BOOT_BIN" ] && [ ! -L "$GREENLIGHT_BOOT_BIN" ]; then
-      if grep -aFq "BT_ADDR_OK" "$GREENLIGHT_BOOT_BIN" 2>/dev/null; then
-        report_ok "greenlight-boot: $GREENLIGHT_BOOT_BIN (bt-addr verified)"
+  if [ -n "$MZD_CARRIER_BIN" ]; then
+    if [ -f "$MZD_CARRIER_BIN" ] && [ ! -L "$MZD_CARRIER_BIN" ]; then
+      if grep -aFq "BT_ADDR_OK" "$MZD_CARRIER_BIN" 2>/dev/null; then
+        report_ok "mzd-carrier: $MZD_CARRIER_BIN (bt-addr verified)"
       else
-        report_miss "greenlight-boot: $GREENLIGHT_BOOT_BIN lacks native bt-addr (BT_ADDR_OK marker missing; rebuild from #47+)"
+        report_miss "mzd-carrier: $MZD_CARRIER_BIN lacks native bt-addr (BT_ADDR_OK marker missing; rebuild from #47+)"
       fi
     else
-      report_miss "greenlight-boot: $GREENLIGHT_BOOT_BIN (must be an existing regular file)"
+      report_miss "mzd-carrier: $MZD_CARRIER_BIN (must be an existing regular file)"
     fi
   fi
   if [ -n "$GREENLIGHT_MZD_BOOT_BIN" ]; then
@@ -820,16 +820,16 @@ if [ -n "$GREENLIGHT_BLOBS_DIR" ]; then
   done
 fi
 
-# Stage optional prebuilt static ARMv7 musl greenlight-boot (else built fresh from source in [1/3])
-GREENLIGHT_BOOT_PREBUILT=0
-if [ -n "$GREENLIGHT_BOOT_BIN" ]; then
-  dst_boot="$GREENLIGHT_OUT_DIR/greenlight-boot"
-  if ! [ "$GREENLIGHT_BOOT_BIN" -ef "$dst_boot" ]; then
-    cp -f "$GREENLIGHT_BOOT_BIN" "$dst_boot"
+# Stage optional prebuilt static ARMv7 musl mzd-carrier (else built fresh from source in [1/3])
+MZD_CARRIER_PREBUILT=0
+if [ -n "$MZD_CARRIER_BIN" ]; then
+  dst_boot="$GREENLIGHT_OUT_DIR/mzd-carrier"
+  if ! [ "$MZD_CARRIER_BIN" -ef "$dst_boot" ]; then
+    cp -f "$MZD_CARRIER_BIN" "$dst_boot"
   fi
   chmod 755 "$dst_boot"
-  GREENLIGHT_BOOT_PREBUILT=1
-  echo "Staged prebuilt greenlight-boot binary: $GREENLIGHT_BOOT_BIN"
+  MZD_CARRIER_PREBUILT=1
+  echo "Staged prebuilt mzd-carrier binary: $MZD_CARRIER_BIN"
 fi
 
 # Stage optional prebuilt static ARMv7 musl option-a2-ffx00 (for --fastboot-emmc-boot1 zero-USB uninstall)
@@ -939,7 +939,7 @@ if [ -n "$MZD_GUEST_OVERLAY_DIR" ]; then
   DOCKER_EXTRA_ARGS+=(-v "$MZD_GUEST_OVERLAY_DIR:/guest-overlay:ro")
 fi
 
-echo "=== [1/3] Building ARMv7 mzd-kit daemons (mzd-boot, greenlight-boot, mzd-persist, mzd-vpu, mzd-cam, optional mzdd) ==="
+echo "=== [1/3] Building ARMv7 mzd-kit daemons (mzd-boot, mzd-carrier, mzd-persist, mzd-vpu, mzd-cam, optional mzdd) ==="
 RUST_DOCKER_EXTRA=()
 if [ -n "$MZD_CARGO_TARGET_DIR" ]; then
   mkdir -p "$MZD_CARGO_TARGET_DIR"
@@ -955,7 +955,7 @@ docker run --rm \
   -e GREENLIGHT_STAGE_POSTDRIVE_STA="$GREENLIGHT_STAGE_POSTDRIVE_STA" \
   -e GREENLIGHT_FASTBOOT_PROFILE="$GREENLIGHT_FASTBOOT_PROFILE" \
   -e GREENLIGHT_ENABLE_OPENH264="$GREENLIGHT_ENABLE_OPENH264" \
-  -e GREENLIGHT_BOOT_PREBUILT="$GREENLIGHT_BOOT_PREBUILT" \
+  -e MZD_CARRIER_PREBUILT="$MZD_CARRIER_PREBUILT" \
   -e GREENLIGHT_OPTION_A2_PREBUILT="$GREENLIGHT_OPTION_A2_PREBUILT" \
   -e MZD_BOOT_PREBUILT="$MZD_BOOT_PREBUILT" \
   -e MZD_MZDD_PREBUILT="$MZD_MZDD_PREBUILT" \
@@ -1005,16 +1005,16 @@ else
   cp -f "${TGT}"/armv7-unknown-linux-gnueabihf/release/mzd-boot /preview/mzd-boot
 fi
 
-rm -f /preview/greenlight-boot-gnu
-if [ "${GREENLIGHT_BOOT_PREBUILT:-0}" = "1" ]; then
-  echo "Using explicitly staged prebuilt /preview/greenlight-boot (skipping source rebuild)"
+rm -f /preview/mzd-carrier-gnu /preview/greenlight-boot-gnu
+if [ "${MZD_CARRIER_PREBUILT:-0}" = "1" ]; then
+  echo "Using explicitly staged prebuilt /preview/mzd-carrier (skipping source rebuild)"
 elif rustup target list --installed | grep -Fx "armv7-unknown-linux-musleabihf" >/dev/null 2>&1; then
-  cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-musleabihf -p mzd-carrier --bin greenlight-boot
-  cp -f "${TGT}"/armv7-unknown-linux-musleabihf/release/greenlight-boot /preview/greenlight-boot
+  cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-musleabihf -p mzd-carrier --bin mzd-carrier
+  cp -f "${TGT}"/armv7-unknown-linux-musleabihf/release/mzd-carrier /preview/mzd-carrier
 else
-  echo "[WARN] armv7-unknown-linux-musleabihf unavailable; building dynamic glibc greenlight-boot (pass GREENLIGHT_BOOT_BIN=<musl-bin> for Stock 3.0.35 carrier!)" >&2
-  cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-gnueabihf -p mzd-carrier --bin greenlight-boot
-  cp -f "${TGT}"/armv7-unknown-linux-gnueabihf/release/greenlight-boot /preview/greenlight-boot
+  echo "[WARN] armv7-unknown-linux-musleabihf unavailable; building dynamic glibc mzd-carrier (pass MZD_CARRIER_BIN=<musl-bin> for Stock 3.0.35 carrier!)" >&2
+  cargo build --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --release --target armv7-unknown-linux-gnueabihf -p mzd-carrier --bin mzd-carrier
+  cp -f "${TGT}"/armv7-unknown-linux-gnueabihf/release/mzd-carrier /preview/mzd-carrier
 fi
 
 if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
@@ -1050,7 +1050,7 @@ arm-linux-gnueabihf-gcc -std=c11 -O2 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
   -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra -Werror \
   bsp/daemons/mzd-cam/mzd_cam.c \
   -o /preview/mzd-cam
-ls -lh /preview/mzd-boot /preview/greenlight-boot /preview/mzd-persist /preview/mzd-vpu /preview/mzd-cam $([ -f /preview/mzdd ] && echo /preview/mzdd) $([ -f /preview/mzdctl ] && echo /preview/mzdctl) $([ -f /preview/mzd-check ] && echo /preview/mzd-check)
+ls -lh /preview/mzd-boot /preview/mzd-carrier /preview/mzd-persist /preview/mzd-vpu /preview/mzd-cam $([ -f /preview/mzdd ] && echo /preview/mzdd) $([ -f /preview/mzdctl ] && echo /preview/mzdctl) $([ -f /preview/mzd-check ] && echo /preview/mzd-check)
 '
 
 KEXEC_MOUNT_DIR="$REPO_DIR/bsp/mazda-gen1/kexec"
@@ -1355,8 +1355,8 @@ for tool in mzd-persist mzd-vpu mzd-cam mzdctl mzd-check; do
   [ -f "/preview/$tool" ] && cp -f "/preview/$tool" "$OVL/usr/bin/$tool" && chmod 755 "$OVL/usr/bin/$tool"
 done
 [ -f "$OVL/usr/bin/aplay" ] && ln -sf aplay "$OVL/usr/bin/arecord"
-if [ -f /preview/greenlight-boot ]; then
-  cp -f /preview/greenlight-boot "$OVL/usr/bin/greenlight-boot" && chmod 755 "$OVL/usr/bin/greenlight-boot"
+if [ -f /preview/mzd-carrier ]; then
+  cp -f /preview/mzd-carrier "$OVL/usr/bin/mzd-carrier" && chmod 755 "$OVL/usr/bin/mzd-carrier"
 fi
 
 for extra in libnss_files.so.2 libnss_dns.so.2; do
@@ -1507,7 +1507,7 @@ elif [ "${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}" = "1" ] && [ ! -x "$OVL/usr/sbin/u
   exit 1
 fi
 
-# Minimal glibc runtime for single-stage /bin/mzdd, /bin/mzd-guest, & /bin/greenlight-boot (UsrMerge-safe!)
+# Minimal glibc runtime for single-stage /bin/mzdd, /bin/mzd-guest, & /bin/mzd-carrier (UsrMerge-safe!)
 cp -L "$LD_LINUX" "$STAGE/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
 chmod 755 "$STAGE/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
 ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$STAGE/lib/ld-linux-armhf.so.3"
@@ -1525,9 +1525,9 @@ if [ -f /preview/mzdd ] && [ ! -L /preview/mzdd ]; then
   cp -f /preview/mzdd "$STAGE/bin/mzdd"
   chmod 755 "$STAGE/bin/mzdd"
 fi
-if [ -f /preview/greenlight-boot ]; then
-  cp -f /preview/greenlight-boot "$STAGE/bin/greenlight-boot"
-  chmod 755 "$STAGE/bin/greenlight-boot"
+if [ -f /preview/mzd-carrier ]; then
+  cp -f /preview/mzd-carrier "$STAGE/bin/mzd-carrier"
+  chmod 755 "$STAGE/bin/mzd-carrier"
 fi
 if [ -f /preview/mzd-boot ] && [ ! -L /preview/mzd-boot ]; then
   cp -f /preview/mzd-boot "$STAGE/bin/mzd-boot"
@@ -1599,7 +1599,7 @@ if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
   fi
   cp -f /preview/option-a2-ffx00 "$STAGE/bin/option-a2-ffx00"
   chmod 755 "$STAGE/bin/option-a2-ffx00"
-  # Fail-closed static ARM32 ELF gate (matches #53 greenlight-boot validate_flash_helper_elf: 0 PT_INTERP, 0 DT_NEEDED!)
+  # Fail-closed static ARM32 ELF gate (matches #53 mzd-carrier validate_flash_helper_elf: 0 PT_INTERP, 0 DT_NEEDED!)
   python3 - "$STAGE/bin/option-a2-ffx00" << "A2_STAGE_PYEOF"
 import struct, subprocess, sys
 p = sys.argv[1]
@@ -2665,7 +2665,7 @@ for dp, _, files in os.walk(stage):
             buckets["libstdc++"] += sz
         elif fn == "busybox":
             buckets["BusyBox"] += sz
-        elif fn in ("greenlight-boot", "mzd-boot", "mzd-vpu", "mzd-cam", "mzd-persist", "mzdctl", "mzd-check"):
+        elif fn in ("mzd-carrier", "mzd-boot", "mzd-vpu", "mzd-cam", "mzd-persist", "mzdctl", "mzd-check"):
             buckets["mzd-kit tools + daemons"] += sz
         elif rel.startswith("lib/firmware/"):
             buckets["Firmware (WL1285/VPU/SDMA)"] += sz
@@ -2762,4 +2762,4 @@ if [ -n "$BASE_BUNDLE_OUT" ]; then
 fi
 
 echo "=== [3/3] DONE (profile=$([ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ] && echo fastboot-${GREENLIGHT_KERNEL_COMP} || echo live-usb), kexec_mode=${GREENLIGHT_KEXEC_MODE}, initramfs=${GREENLIGHT_INITRAMFS_COMPRESS}, bench=${GREENLIGHT_BENCH_MODE}): $GREENLIGHT_OUT_DIR ==="
-echo "Next: pack any guest onto mzd-kit-base with mzd-pack or stage via greenlight-boot pack / mzd-boot."
+echo "Next: pack any guest onto mzd-kit-base with mzd-pack or stage via mzd-carrier pack / mzd-boot."

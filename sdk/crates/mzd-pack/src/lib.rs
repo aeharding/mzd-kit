@@ -402,7 +402,7 @@ pub fn validate_overlay_target_path(cpio_path: &str) -> Result<(), PackError> {
             | "bin/["
             | "bin/mzdd"
             | "bin/mzd-boot"
-            | "bin/greenlight-boot"
+            | "bin/mzd-carrier"
             | "bin/option-a2-ffx00"
             | "usr/bin/mzd-cam"
             | "usr/bin/mzd-vpu"

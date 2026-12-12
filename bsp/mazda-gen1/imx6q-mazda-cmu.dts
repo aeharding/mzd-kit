@@ -20,7 +20,7 @@
 		stdout-path = &uart2;
 		/* 128M CMA covers concurrent CODA960 DPB/DMABUFs (~24M) + imx-drm/kmsro scanout (~6M) + ADV7180 CSI (~6M) + etnaviv cmdbuf/MMU headroom */
 		bootargs = "console=ttymxc1,115200 cma=128M quiet clk_ignore_unused rdinit=/init";
-		/* Advertises ARM decompressor patch 0006 (zero-copy 0x38000000 -> 0x10008000) to greenlight-boot */
+		/* Advertises ARM decompressor patch 0006 (zero-copy 0x38000000 -> 0x10008000) to mzd-carrier */
 		greenlight,inplace-zreladdr;
 	};
 
@@ -40,7 +40,7 @@
 			no-map;
 		};
 
-		/* Preserve pre-staged CarPlay/Wi-Fi/BT vault handed off by greenlight-boot (< 8 KiB) */
+		/* Preserve pre-staged CarPlay/Wi-Fi/BT vault handed off by mzd-carrier (< 8 KiB) */
 		kexec_vault: greenlight-vault@37ff2000 {
 			reg = <0x37ff2000 0x00002000>;
 			no-map;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Clean-room `~4 s` Stock-3.0.35 PID-1 Flash-Helper Engine (`#53`, Phase 2B).
 //!
-//! When `greenlight-boot kexec-stock --flash-helper-action uninstall|update` boots the user's own
+//! When `mzd-carrier kexec-stock --flash-helper-action uninstall|update` boots the user's own
 //! Stock `3.0.35` `zImage` with `rdinit=/gl-flash-helper`, this static ARMv7 musl binary runs
 //! directly as **PID 1** with **zero `/bin/sh`, zero BusyBox, zero external CLI binaries, and
 //! zero proprietary Mazda files in git**:

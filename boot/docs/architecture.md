@@ -5,12 +5,18 @@
 `mzd-boot` enforces a strict **two-mode** user experience so Mazda Connect Gen-1 owners never juggle fragile boot menus, SD-slot quirks, or raw flash commands:
 
 ```text
-Mode A: Live-CD (Removable USB / SD)
-  └── Zero internal flash writes. mzd-boot is NOT installed and does not interfere.
+Mode A: Live-CD (Removable FAT32 USB / SD)
+  └── Zero internal flash writes (optional reversible mzd-bootstrap hook on /jci/scripts/stage_1.sh only).
+      Pull USB -> instant 100% Stock Mazda Connect.
 
-Mode B: mzd-boot Installed (Internal Dual-Boot)
-  ├── Stock Mazda Connect (100% functional, read-only /tmp/mnt/resources intact)
-  └── 1 Active Third-Party OS (e.g., Greenlight OS)
+Mode B (Silicon-Proven Today): Fast-Boot Split-TOOB
+  ├── /dev/ffx00 Sector 0 + unused tail sectors 8,192..44,680 (Stock 1..=7,788 preserved intact)
+  ├── /dev/mmcblk0boot1 (opt-in fast-boot vault & shader cache; PARTITION_ACCESS=0 restored on Stock handoff)
+  └── /dev/mmcblk0p1 & /dev/mmcblk0p2: 100% UNTOUCHED (SPI-NOR permanently read-only)
+
+Mode B (Planned Evolution): Internal Dual-Boot A/B Slots (mmcblk0p3)
+  ├── Stock Mazda Connect (100% functional, read-only /tmp/mnt/resources intact, mmcblk0p2 bit-identical)
+  └── 1 Active Third-Party OS (any Linux kernel + DTB + optional initramfs)
         ├── Slot A  (active / rollback OS image + rootfs)
         ├── Slot B  (atomic OTA update / fallback OS image + rootfs)
         └── Shared persistent state (settings, Wi-Fi/BT/app data, shader cache)

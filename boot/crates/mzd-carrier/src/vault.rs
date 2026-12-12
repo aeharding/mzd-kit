@@ -69,7 +69,10 @@ pub const VAULT_MAGIC: u32 = u32::from_le_bytes(*b"GLV1");
 pub const VAULT_VERSION: u16 = 1;
 
 /// Default filename for the pre-packed `<8 KiB` `GLV1` vault cache on FAT32 `CMUBOOT`.
-pub const DEFAULT_VAULT_CACHE_FILENAME: &str = "greenlight-vault.bin";
+pub const DEFAULT_VAULT_CACHE_FILENAME: &str = "mzd-vault.bin";
+
+/// Legacy filename accepted read-only as a migration fallback when `mzd-vault.bin` is absent.
+pub const LEGACY_VAULT_CACHE_FILENAME: &str = "greenlight-vault.bin";
 
 /// Maximum size of a `GLP1` persisted vault/settings file read during `vault-pack` (512 KiB).
 const MAX_SOURCE_GLP1_BYTES: u64 = 512 * 1024;
@@ -555,7 +558,7 @@ pub struct VaultUnpackPaths {
 impl Default for VaultUnpackPaths {
     fn default() -> Self {
         Self {
-            run_dir: PathBuf::from("/run/greenlight"),
+            run_dir: PathBuf::from("/run/mzd-init"),
             bluez_dir: PathBuf::from("/var/lib/bluetooth"),
             carplay_dir: PathBuf::from("/var/lib/greenlight/carplay"),
         }
@@ -941,7 +944,7 @@ pub enum VaultPackWriteOutcome {
     Unchanged { bytes: usize, entries: usize },
 }
 
-/// Fail-closed, atomic writer for `CMUBOOT/greenlight-vault.bin` (`P0-2`, `#45`):
+/// Fail-closed, atomic writer for `CMUBOOT/mzd-vault.bin` (`P0-2`, `#45`):
 /// - Rejects pre-existing symlink destinations (`O_NOFOLLOW`).
 /// - Refuses to write a 0-entry vault unless `allow_empty == true` (never creates/clobbers with
 ///   empty state if `/mnt/data` wasn't mounted or was hijacked by an unrelated USB stick).
@@ -949,7 +952,7 @@ pub enum VaultPackWriteOutcome {
 ///   - Returns `Unchanged` with zero disk writes when bytes are identical (zero SD wear).
 ///   - Refuses to overwrite a populated vault (carrying BlueZ/CarPlay pairing files, or Wi-Fi PSK
 ///     when the new bundle drops Wi-Fi PSK too) with an unpaired/degenerate bundle unless
-///     `allow_empty == true` — preserving the existing `greenlight-vault.bin` untouched!
+///     `allow_empty == true` — preserving the existing `mzd-vault.bin` untouched!
 /// - Commits via sibling temp file (`O_CREAT|O_EXCL|O_NOFOLLOW`) + `fsync` + `rename` + dir `fsync`.
 pub fn write_vault_cache_guarded(
     out_path: &Path,
