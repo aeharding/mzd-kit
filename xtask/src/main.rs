@@ -989,7 +989,7 @@ fn render_site_capabilities_html() -> String {
         "        <p class=\"cap-eyebrow\">Mazda Connect Gen-1 &middot; Capability Catalog</p>\n",
     );
     out.push_str("        <h1>What your OS and your Mazda can exchange.</h1>\n");
-    out.push_str("        <p class=\"cap-hero-sub\">A plain-English tour of everything your car shares with a custom OS&mdash;from the 7-inch screen and backup camera to Bose audio, steering controls, and battery safety. Every verified claim is backed by a real trace or test, and wire-level details sit cleanly one click away.</p>\n");
+    out.push_str("        <p class=\"cap-hero-sub\">A plain-English tour of everything your car shares with a custom OS&mdash;from the 7-inch screen and backup camera to Bose audio, steering controls, and battery safety. Safe defaults run out of the box, with full Linux root freedom and zero-interference opt-outs whenever you want direct control.</p>\n");
     out.push_str("      </header>\n\n");
 
     // Compact Filter + Search Toolbar

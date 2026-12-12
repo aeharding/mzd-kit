@@ -23,9 +23,9 @@ All contributors and automated tools working in `mzd-kit` **must** obey every ru
 6. **eMMC Hardware Partitions (`boot0` / `boot1` / `rpmb`):**
    - Never write to `mmcblk0boot0` or `mmcblk0rpmb`.
    - Whenever `mmcblk0boot1` is accessed, restore `EXT_CSD[179] PARTITION_ACCESS = 0` before jumping back to Stock Linux `3.0.35`.
-7. **FMVSS 111 Backup Camera Default & Direct Display Rule:**
-   - Reverse gear (`GPIO43` / VIP Reverse) takeover is **on by default, explicit opt-out**: `mzdd` preempts kexec and guest apps by default (`CAP_REVERSE_RENDER = 0`), and a guest may only override or opt out of Reverse takeover explicitly (never by omission).
-   - Guest apps render directly via DRM/GBM/GLES2 (`imx-drm` + `etnaviv`) with zero double-compositing Wayland server in front of the Vivante GC2000; `mzdd` retains crash-proof DRM-master Reverse failover by default.
+7. **FMVSS 111 Backup Camera Default, Zero-Interference Opt-Out & Direct Display Rule:**
+   - Reverse gear (`GPIO43` / VIP Reverse) takeover is **on by default, explicit opt-out**: `boot/` kexec defers on Reverse, and the default optional `mzdd` daemon handles Reverse camera takeover automatically (`CAP_REVERSE_RENDER = 0`) for blank/minimal OSes. When a Guest explicitly opts out (`CAP_REVERSE_RENDER = 1`), `mzdd` grants **actual full control with zero interference — even if the Guest crashes or disconnects** (while continuing to publish `REVERSE_ACTIVE`, `EvtReverse`, `0x004b` camera keep-warm, and `camera.sock` frames).
+   - Guest apps render directly via DRM/GBM/GLES2 (`imx-drm` + `etnaviv`) with zero double-compositing Wayland server in front of the Vivante GC2000. Power users may disable `mzdd` and drive hardware directly through the clean `libmzd` boundary (`mzd-hal-mazda-gen1` / `mzdd-core`).
 
 ---
 
@@ -33,14 +33,15 @@ All contributors and automated tools working in `mzd-kit` **must** obey every ru
 
 1. **Absorb Mazda's quirks below the API.** Decoding, debouncing, and filtering hardware noise (like amp boot storms) happen once in `mzdd` so guests see clean, predictable signals.
 2. **Report observations; leave policy to the guest.** Expose each normalized source with its validity and freshness instead of picking winners or encoding taste. Hard bounds exist only for integrity/protection/system stability.
-3. **Safe by default, overridable on purpose.** An empty OS installed on the car still gets working baseline safety—reverse camera takeover, clean power-down, and backlight floors. A guest can opt out explicitly, not by omission.
-4. **Bridge the car; leave Linux alone.** `mzd-kit` only defines interfaces for Mazda hardware. Anything Linux already handles well (system clock, DRM, ALSA) stays plain Linux behind standard capability grants.
+3. **Safe by default, overridable on purpose.** An empty OS installed on the car still gets working baseline safety—reverse camera takeover, day/night brightness, hardware watchdog keepalive, and clean ACC-OFF power-down. A guest can opt out explicitly (not by omission), and opting out gives actual full control with zero interference from `mzd-kit`—even if the guest app crashes.
+4. **Bridge the car; leave Linux alone.** Unbrickable at the boot/USB boundary; full Linux root freedom everywhere above it. `mzd-kit` only defines interfaces for Mazda hardware—there is no Guest sandbox, no `[permissions]` wall, and no capability stripping. Anything Linux already handles well (system clock, DRM, ALSA, kernel tweaks, or full root access) stays plain Linux.
 5. **Keep the simulator dumb.** If `mzd-vm` has to replicate Mazda hardware quirks, the contract is leaking. Put car complexity below the boundary and verify it against real-car traces.
 6. **Be explicit about what's proven.** Mark every capability by where it has actually been verified—real car, bench, simulator, or unknown—so speculative code doesn't masquerade as supported hardware.
 7. **Document footguns, stock behavior, and unfixable bugs.** Record the original intent, what stock Mazda Connect does by default, sharp edges (like a 1975 clock breaking TLS, which is used for AA connections), and any hardware quirks `mzd-kit` cannot work around—so guest authors don't have to rediscover them.
 
 **Operational guardrails:**
-- **Monotonic clocks only for safety:** All Layer-1 safety logic (Reverse watchdogs, `DO_WDI`, ACC-OFF quiesce, power hold) must depend strictly on `CLOCK_MONOTONIC` — never wall-clock time — so guest-controlled clock values can never affect car safety.
+- **Unbrickable at the boot/USB boundary; no Guest sandbox above it:** Keep zero-brick flash protection strictly at the boot/USB and kernel boundary (Section 1). Do not add Guest sandboxes, `[permissions]` walls, or Linux capability stripping (`exec-guest` / `CAP_SYS_TIME` drops). Keep `mzdd` optional with a clean `libmzd` boundary (`mzd-hal-mazda-gen1` / `mzdd-core`) for direct-hardware power users.
+- **Monotonic clocks only for safety:** All `mzdd` / Layer-1 safety logic (Reverse yield timers, `DO_WDI`, ACC-OFF quiesce, power hold) must depend strictly on `CLOCK_MONOTONIC` — never wall-clock time — so guest-controlled clock values can never affect car safety.
 - **Convenience defaults live outside Layer 1:** Optional opinionated policies belong in optional SDK helpers guests can use, copy, or ignore — never baked into `mzdd`. Simulators (`mzd-vm`) must contain no hardware-normalization logic and must pass the `/run/mzd/*` conformance suite.
 
 ---

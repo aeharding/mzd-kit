@@ -1854,25 +1854,25 @@
             </div>
             <div class="stack-slab bot">
               <span class="stack-name">mzd-kit</span>
-              <span class="stack-detail">Dual-boot &middot; Stock escape &middot; Always-on backup camera safety</span>
+              <span class="stack-detail">Dual-boot &middot; Stock escape &middot; Safe defaults + full Linux root</span>
             </div>
           </div>
         </div>
         <div class="benefit-card">
           <h3>Keep your factory Mazda OS (zero brick risk)</h3>
-          <p>Dual-boots alongside Stock without touching factory flash or resizing stock storage. Unplug the USB stick — or hold <code>Back + Nav</code> for 5 seconds — to return to factory Mazda Connect anytime.</p>
+          <p>Unbrickable at the boot and USB boundary without touching factory flash or resizing stock storage&mdash;with full Linux root freedom everywhere above it (no sandbox). Unplug the USB stick or hold <code>Back + Nav</code> for 5 seconds to return to factory Mazda Connect anytime.</p>
         </div>
         <div class="benefit-card">
           <h3>Develop on your laptop, boot from USB</h3>
           <p>Test knob turns, steering buttons, Reverse gear, and night dimming right on your Mac or Linux laptop with <code>mzd-vm</code> — no spare dashboard hardware or soldering needed. When it's ready, pack your app onto a regular USB stick in under a second.</p>
         </div>
         <div class="benefit-card">
-          <h3>Clean car APIs without hardware reverse-engineering</h3>
-          <p><code>mzd-kit</code> handles Mazda's proprietary buses, Bose and standard amps, display dimming curves, and hardware watchdog — exposing clean knob, button, touch, volume, and backup camera APIs to your app.</p>
+          <h3>Clean car APIs — or direct hardware access</h3>
+          <p>The optional <code>mzdd</code> daemon handles Mazda's proprietary buses, Bose and standard amps, display dimming curves, and hardware watchdog behind clean APIs&mdash;or disable <code>mzdd</code> and link <code>libmzd</code> (<code>mzd-hal-mazda-gen1</code> / <code>mzdd-core</code>) directly.</p>
         </div>
         <div class="benefit-card">
-          <h3>Your backup camera always works</h3>
-          <p>Even if your app freezes or crashes mid-drive, <code>mzd-kit</code> takes over the screen the instant you shift into Reverse.</p>
+          <h3>Safe defaults, true zero-interference opt-outs</h3>
+          <p>Even a blank hello-world OS gets automatic Reverse camera takeover, day/night brightness, watchdog keepalive, and clean ACC-OFF shutdown out of the box. Explicitly opt out (<code>CAP_REVERSE_RENDER = 1</code>) for full control with zero interference&mdash;even if your app crashes.</p>
         </div>
       </div>
     </section>
@@ -2190,7 +2190,7 @@ cargo run --release --bin mzd-pack -- pack \
       <header class="cap-hero" id="capabilities">
         <p class="cap-eyebrow">Mazda Connect Gen-1 &middot; Capability Catalog</p>
         <h1>What your OS and your Mazda can exchange.</h1>
-        <p class="cap-hero-sub">A plain-English tour of everything your car shares with a custom OS&mdash;from the 7-inch screen and backup camera to Bose audio, steering controls, and battery safety. Every verified claim is backed by a real trace or test, and wire-level details sit cleanly one click away.</p>
+        <p class="cap-hero-sub">A plain-English tour of everything your car shares with a custom OS&mdash;from the 7-inch screen and backup camera to Bose audio, steering controls, and battery safety. Safe defaults run out of the box, with full Linux root freedom and zero-interference opt-outs whenever you want direct control.</p>
       </header>
 
       <div class="cap-toolbar" role="region" aria-label="Filter capabilities">
@@ -2249,7 +2249,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §6.3 (0x0110..0x0116) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="car" data-search="screen &amp; camera automatic backup camera verified on car verified on car even a minimal os with zero camera code gets a working backup camera automatically in reverse, and smoothly gets the screen back the moment you shift out. default guests (`caps=0`) yield drm within `150 ms` on `evtyielddrmmaster` (`0x0012`) so `mzdd` renders `camera.shm` directly; `cmdclaimdrmmaster` (`0x0115`) returns drm ownership cleanly. car ↔ os">
+            <article class="cap-card" data-status="car" data-search="screen &amp; camera automatic backup camera verified on car verified on car even a minimal os with zero camera code gets a working backup camera automatically in reverse, and smoothly gets the screen back the moment you shift out. default guests (`cap_reverse_render=0`) yield drm within `150 ms` on `evtyielddrmmaster` (`0x0012`) so optional `mzdd` renders `camera.shm` directly; `cmdclaimdrmmaster` (`0x0115`) returns drm ownership cleanly. car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
@@ -2259,22 +2259,22 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Default Guests (<code>caps=0</code>) yield DRM within <code>150 ms</code> on <code>EvtYieldDrmMaster</code> (<code>0x0012</code>) so <code>mzdd</code> renders <code>camera.shm</code> directly; <code>CmdClaimDrmMaster</code> (<code>0x0115</code>) returns DRM ownership cleanly.</p>
+                  <p class="cap-tech-body">Default Guests (<code>CAP_REVERSE_RENDER=0</code>) yield DRM within <code>150 ms</code> on <code>EvtYieldDrmMaster</code> (<code>0x0012</code>) so optional <code>mzdd</code> renders <code>camera.shm</code> directly; <code>CmdClaimDrmMaster</code> (<code>0x0115</code>) returns DRM ownership cleanly.</p>
                 </details>
                 <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §3 &amp; §6.2 (0x0012, 0x0115/17) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="car" data-search="screen &amp; camera reverse gear detection verified on car verified on car know the instant the car shifts into reverse, with dual-sensor reliability and automatic camera warm-up. apps that opt in to drawing their own reverse screen get full control, with instant fallback if they crash. fuses `gpio43` (`0 ms`) + vip reverse (`180 ms` debounce) into `&lt; 50 ns` `state.shm` `reverse_active`, manages `0x004b` camera keep-warm, and trusts live `cap_reverse_render=1` guests with crash failover. car ↔ os">
+            <article class="cap-card" data-status="car" data-search="screen &amp; camera reverse gear detection verified on car verified on car know the instant the car shifts into reverse, with dual-sensor reliability and automatic camera warm-up. apps that opt out to draw their own reverse screen get full control with zero interference—even if the app crashes. fuses `gpio43` (`0 ms`) + vip reverse (`180 ms` debounce) into `&lt; 50 ns` `state.shm` `reverse_active` and manages `0x004b` camera keep-warm; opting out (`cap_reverse_render=1`) gives full zero-interference control even across crashes (`#29`). car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
               </div>
               <h3 class="cap-card-title">Reverse gear detection</h3>
-              <p class="cap-card-desc">Know the instant the car shifts into Reverse, with dual-sensor reliability and automatic camera warm-up. Apps that opt in to drawing their own Reverse screen get full control, with instant fallback if they crash.</p>
+              <p class="cap-card-desc">Know the instant the car shifts into Reverse, with dual-sensor reliability and automatic camera warm-up. Apps that opt out to draw their own Reverse screen get full control with zero interference—even if the app crashes.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Fuses <code>GPIO43</code> (<code>0 ms</code>) + VIP Reverse (<code>180 ms</code> debounce) into <code>&lt; 50 ns</code> <code>state.shm</code> <code>REVERSE_ACTIVE</code>, manages <code>0x004b</code> camera keep-warm, and trusts live <code>CAP_REVERSE_RENDER=1</code> Guests with crash failover.</p>
+                  <p class="cap-tech-body">Fuses <code>GPIO43</code> (<code>0 ms</code>) + VIP Reverse (<code>180 ms</code> debounce) into <code>&lt; 50 ns</code> <code>state.shm</code> <code>REVERSE_ACTIVE</code> and manages <code>0x004b</code> camera keep-warm; opting out (<code>CAP_REVERSE_RENDER=1</code>) gives full zero-interference control even across crashes (<code>#29</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §3 &amp; §4 in API Reference">Wire spec &rarr;</a>
               </div>
@@ -2382,17 +2382,17 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#input-sock" data-api-anchor="#input-sock" data-from-cap="controls-and-touch" title="Open PROTOCOL_V1 §5 &amp; §6.6 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="bench" data-search="controls &amp; touch emergency stock escape verified on bench verified on bench holding back + nav for 5 seconds always reboots safely back into factory mazda connect—monitored below your os so it works even if an app freezes. monitored unconditionally inside `mzdd` (`5,000 ms` hold on `back + nav`), independent of guest liveness. car → os">
+            <article class="cap-card" data-status="bench" data-search="controls &amp; touch emergency stock escape verified on bench verified on bench holding back + nav for 5 seconds reboots safely back into factory mazda connect—monitored by the default system daemon even if an app freezes. unplugging live-usb also returns to stock anytime. monitored inside optional default `mzdd` (`5,000 ms` hold on `back + nav`), independent of guest liveness; boot/usb recovery stays unbrickable even if `mzdd` is disabled. car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-bench" title="Verified on bench"><span class="cap-dot" aria-hidden="true"></span>Verified on bench</span>
                 <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
               </div>
               <h3 class="cap-card-title">Emergency Stock escape</h3>
-              <p class="cap-card-desc">Holding Back + Nav for 5 seconds always reboots safely back into factory Mazda Connect—monitored below your OS so it works even if an app freezes.</p>
+              <p class="cap-card-desc">Holding Back + Nav for 5 seconds reboots safely back into factory Mazda Connect—monitored by the default system daemon even if an app freezes. Unplugging Live-USB also returns to Stock anytime.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Monitored unconditionally inside <code>mzdd</code> (<code>5,000 ms</code> hold on <code>Back + Nav</code>), independent of Guest liveness.</p>
+                  <p class="cap-tech-body">Monitored inside optional default <code>mzdd</code> (<code>5,000 ms</code> hold on <code>Back + Nav</code>), independent of Guest liveness; boot/USB recovery stays unbrickable even if <code>mzdd</code> is disabled.</p>
                 </details>
                 <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="controls-and-touch" title="Open PROTOCOL_V1 §3 in API Reference">Wire spec &rarr;</a>
               </div>
@@ -2558,17 +2558,17 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §4 (35, bit 13) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="sim" data-search="car data &amp; settings clock &amp; gps time simulator only simulator only receive separate, normalized time readings from gps, the hardware clock, and the car—plus permission for your os to set linux system time directly. works in the simulator while live rtc retention and gps wiring await bench verification. normalized `evttimeobservation` (`0x0014`: `gnss`, `rtc`, `vehiclebus`, `sim`, signed `utc_ms` with zero year bounds, freshness &amp; uncertainty) + `config_rtc_drv_snvs=y` and `[permissions] system_time` -&gt; plain linux `cap_sys_time` (`clock_settime()`). car → os">
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings clock &amp; gps time simulator only simulator only receive separate, normalized time readings from gps, the hardware clock, and the car—and set the linux system clock directly as root with no extra permission hurdles. works in the simulator while live rtc retention and gps wiring await bench verification. normalized `evttimeobservation` (`0x0014`: `gnss`, `rtc`, `vehiclebus`, `sim`, signed `utc_ms` with zero year bounds, freshness &amp; uncertainty) + `config_rtc_drv_snvs=y`; standard linux `clock_settime()` / `/dev/rtc0` directly as root (no `[permissions]` sandbox wall, `#29`). car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
                 <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
               </div>
               <h3 class="cap-card-title">Clock &amp; GPS time</h3>
-              <p class="cap-card-desc">Receive separate, normalized time readings from GPS, the hardware clock, and the car—plus permission for your OS to set Linux system time directly. Works in the simulator while live RTC retention and GPS wiring await bench verification.</p>
+              <p class="cap-card-desc">Receive separate, normalized time readings from GPS, the hardware clock, and the car—and set the Linux system clock directly as root with no extra permission hurdles. Works in the simulator while live RTC retention and GPS wiring await bench verification.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Normalized <code>EvtTimeObservation</code> (<code>0x0014</code>: <code>Gnss</code>, <code>Rtc</code>, <code>VehicleBus</code>, <code>Sim</code>, signed <code>utc_ms</code> with zero year bounds, freshness &amp; uncertainty) + <code>CONFIG_RTC_DRV_SNVS=y</code> and <code>[permissions] system_time</code> -&gt; plain Linux <code>CAP_SYS_TIME</code> (<code>clock_settime()</code>).</p>
+                  <p class="cap-tech-body">Normalized <code>EvtTimeObservation</code> (<code>0x0014</code>: <code>Gnss</code>, <code>Rtc</code>, <code>VehicleBus</code>, <code>Sim</code>, signed <code>utc_ms</code> with zero year bounds, freshness &amp; uncertainty) + <code>CONFIG_RTC_DRV_SNVS=y</code>; standard Linux <code>clock_settime()</code> / <code>/dev/rtc0</code> directly as root (no <code>[permissions]</code> sandbox wall, <code>#29</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.2 &amp; §6.8 (0x0014) in API Reference">Wire spec &rarr;</a>
               </div>
@@ -2646,17 +2646,17 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §3 &amp; §6.2 (0x0006, 0x0008) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="car" data-search="power &amp; storage watchdog &amp; boot health verified on car verified on car keeps the dashboard's hardware watchdog fed automatically so the car never randomly resets your os, and records when your os finishes booting cleanly. `mzdd` feeds `400 ms` `do_wdi` + vip `0x0030` heartbeat unconditionally, writes `/run/mzd/healthy` on `cmdguestready` (`0x0161`), and tracks optional `cmdguestheartbeat` (`0x0163`). car ↔ os">
+            <article class="cap-card" data-status="car" data-search="power &amp; storage watchdog &amp; boot health verified on car verified on car by default, the system daemon keeps the dashboard's hardware watchdog fed automatically so the car never randomly resets your os, and records when your os finishes booting cleanly. power users who disable the daemon can feed it directly. default optional `mzdd` feeds `400 ms` `do_wdi` + vip `0x0030` heartbeat and writes `/run/mzd/healthy` on `cmdguestready` (`0x0161`); power users disabling `mzdd` can drive hardware directly via `libmzd` (`mzd-hal-mazda-gen1` / `mzdd-core`, `#29`). car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
               </div>
               <h3 class="cap-card-title">Watchdog &amp; boot health</h3>
-              <p class="cap-card-desc">Keeps the dashboard's hardware watchdog fed automatically so the car never randomly resets your OS, and records when your OS finishes booting cleanly.</p>
+              <p class="cap-card-desc">By default, the system daemon keeps the dashboard's hardware watchdog fed automatically so the car never randomly resets your OS, and records when your OS finishes booting cleanly. Power users who disable the daemon can feed it directly.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>mzdd</code> feeds <code>400 ms</code> <code>DO_WDI</code> + VIP <code>0x0030</code> heartbeat unconditionally, writes <code>/run/mzd/healthy</code> on <code>CmdGuestReady</code> (<code>0x0161</code>), and tracks optional <code>CmdGuestHeartbeat</code> (<code>0x0163</code>).</p>
+                  <p class="cap-tech-body">Default optional <code>mzdd</code> feeds <code>400 ms</code> <code>DO_WDI</code> + VIP <code>0x0030</code> heartbeat and writes <code>/run/mzd/healthy</code> on <code>CmdGuestReady</code> (<code>0x0161</code>); power users disabling <code>mzdd</code> can drive hardware directly via <code>libmzd</code> (<code>mzd-hal-mazda-gen1</code> / <code>mzdd-core</code>, <code>#29</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §3 &amp; §6.3 (0x0161, 0x0163) in API Reference">Wire spec &rarr;</a>
               </div>
@@ -2904,17 +2904,17 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#ux-invariants" data-api-anchor="#ux-invariants" data-from-cap="still-decoding-and-limits" title="HARDWARE_GUIDANCE §3">Read guide &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="not-possible" data-search="still decoding &amp; limits protected factory flash not possible on gen-1 gen-1 limit the factory bootloader, hardware security fuses, and stock mazda data partitions are permanently locked read-only so a software bug can never brick your dashboard. `&amp;ecspi1` (spi-nor `mtd0..mtd8`), `&amp;ocotp` (efuses), `mmcblk0boot0`/`rpmb`, and stock `mmcblk0p2` are permanently disabled in dts, kconfig (`config_mtd`/`config_nvmem` off), and ci safety gates. os → car">
+            <article class="cap-card" data-status="not-possible" data-search="still decoding &amp; limits protected factory flash not possible on gen-1 gen-1 limit the factory bootloader, hardware security fuses, and stock mazda data partitions are permanently locked read-only at the boot and kernel boundary so your car stays unbrickable—while giving you full linux root freedom everywhere above it. unbrickable boot/usb &amp; kernel boundary: `&amp;ecspi1` (spi-nor `mtd0..mtd8`), `&amp;ocotp` (efuses), `mmcblk0boot0`/`rpmb`, and stock `mmcblk0p2` stay permanently disabled in dts, kconfig (`config_mtd`/`config_nvmem` off), and ci gates; full linux root freedom (zero guest sandbox) everywhere above it. os → car">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-no" title="Not possible on Gen-1"><span class="cap-dot" aria-hidden="true"></span>Gen-1 limit</span>
                 <span class="cap-dir-chip" title="Control or output sent from your OS to the car">OS → Car</span>
               </div>
               <h3 class="cap-card-title">Protected factory flash</h3>
-              <p class="cap-card-desc">The factory bootloader, hardware security fuses, and stock Mazda data partitions are permanently locked read-only so a software bug can never brick your dashboard.</p>
+              <p class="cap-card-desc">The factory bootloader, hardware security fuses, and stock Mazda data partitions are permanently locked read-only at the boot and kernel boundary so your car stays unbrickable—while giving you full Linux root freedom everywhere above it.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>&amp;ecspi1</code> (SPI-NOR <code>mtd0..mtd8</code>), <code>&amp;ocotp</code> (eFuses), <code>mmcblk0boot0</code>/<code>rpmb</code>, and Stock <code>mmcblk0p2</code> are permanently disabled in DTS, Kconfig (<code>CONFIG_MTD</code>/<code>CONFIG_NVMEM</code> off), and CI safety gates.</p>
+                  <p class="cap-tech-body">Unbrickable boot/USB &amp; kernel boundary: <code>&amp;ecspi1</code> (SPI-NOR <code>mtd0..mtd8</code>), <code>&amp;ocotp</code> (eFuses), <code>mmcblk0boot0</code>/<code>rpmb</code>, and Stock <code>mmcblk0p2</code> stay permanently disabled in DTS, Kconfig (<code>CONFIG_MTD</code>/<code>CONFIG_NVMEM</code> off), and CI gates; full Linux root freedom (zero Guest sandbox) everywhere above it.</p>
                 </details>
                 <a class="cap-spec-link" href="#zero-brick" data-api-anchor="#zero-brick" data-from-cap="still-decoding-and-limits" title="AGENTS.md §1">Read guide &rarr;</a>
               </div>
@@ -2974,7 +2974,7 @@ cargo run --release --bin mzd-pack -- pack \
       <section id="api">
         <h1>How the <code>mzd-kit</code> API Works</h1>
         <p>
-          Think of <code>mzd-kit</code> as a thin, crash-safe bridge between your custom OS and Mazda&rsquo;s hardware. Instead of wrestling with car buses, kernel drivers, or noisy audio amps, your OS connects to <strong>four simple local channels</strong> under <code>/run/mzd/</code>&mdash;and everything works identically in the <code>mzd-vm</code> laptop simulator and on the real car.
+          Think of <code>mzd-kit</code> as an unbrickable boot/USB foundation with full Linux root freedom above it, paired with the optional <code>mzdd</code> daemon as a thin bridge to Mazda&rsquo;s hardware. Instead of wrestling with car buses, kernel drivers, or noisy audio amps, your OS connects to <strong>four simple local channels</strong> under <code>/run/mzd/</code>&mdash;identically in <code>mzd-vm</code> and on the real car (or power users can disable <code>mzdd</code> and drive hardware directly via <code>libmzd</code>).
         </p>
 
         <div class="api-reassure">
@@ -3051,7 +3051,7 @@ cargo run --release --bin mzd-pack -- pack \
             </defs>
             <rect x="16" y="14" width="516" height="60" rx="9" fill="#151c27" stroke="#38bdf8" stroke-width="1.4"/>
             <text x="32" y="37" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="13" font-weight="700">Layer 2 — Your Guest OS (aeharding/greenlight · hello-cmu)</text>
-            <text x="32" y="57" fill="#93a3b8" font-family="sans-serif" font-size="11.5">Connects only (/run/mzd is 0750 RO) · owns UI chrome · zero raw SPI / GPIO / V4L2</text>
+            <text x="32" y="57" fill="#93a3b8" font-family="sans-serif" font-size="11.5">Full Linux root (no sandbox) · connects to /run/mzd/* by convention · owns UI chrome</text>
 
             <rect x="556" y="14" width="308" height="60" rx="9" fill="#151c27" stroke="#a78bfa" stroke-width="1.4"/>
             <text x="572" y="37" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="12" font-weight="700">aeharding/cprxd (Optional Sidecar)</text>
@@ -3060,15 +3060,15 @@ cargo run --release --bin mzd-pack -- pack \
             <line x1="532" y1="44" x2="554" y2="44" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#arr-p)"/>
 
             <rect x="16" y="100" width="848" height="38" rx="7" fill="rgba(56,189,248,0.10)" stroke="rgba(56,189,248,0.45)" stroke-dasharray="4 3"/>
-            <text x="440" y="123" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="10.8" font-weight="700">/run/mzd/* (0750 L1 binary) → state.shm · input.sock · hal.sock · camera.{sock,shm} · video.sock · vpu-stream · healthy</text>
+            <text x="440" y="123" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="10.8" font-weight="700">/run/mzd/* (daemon-bound binary ABI) → state.shm · input.sock · hal.sock · camera.{sock,shm} · video.sock · vpu-stream · healthy</text>
 
             <line x1="220" y1="74" x2="220" y2="99" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
             <line x1="710" y1="74" x2="710" y2="99" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
             <line x1="440" y1="138" x2="440" y2="158" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
 
             <rect x="16" y="159" width="848" height="58" rx="9" fill="#11161f" stroke="#22c55e" stroke-width="1.4"/>
-            <text x="32" y="182" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="13" font-weight="700">Layer 1 — aeharding/mzd-kit (mzdd · mzd-cam · mzd-vpu · mzd-persist · mzd-boot)</text>
-            <text x="32" y="202" fill="#93a3b8" font-family="sans-serif" font-size="11.5">Owns DO_WDI (400 ms), FMVSS 111 Reverse failover (&lt; 5 ms), VIP SPI, Backlight PWM, Bose/TAU, CODA960, ADV7182 60p, &amp; 410 ms ACC-OFF sync</text>
+            <text x="32" y="182" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="13" font-weight="700">Layer 1 — aeharding/mzd-kit (optional mzdd · mzd-cam · mzd-vpu · mzd-persist · mzd-boot · libmzd)</text>
+            <text x="32" y="202" fill="#93a3b8" font-family="sans-serif" font-size="11.5">Unbrickable boot/USB boundary · safe defaults (DO_WDI, Reverse, VIP SPI, PWM, Bose/TAU, CODA960, ADV7182, ACC-OFF) · clean libmzd HAL</text>
           </svg>
         </div>
 
@@ -3082,8 +3082,8 @@ cargo run --release --bin mzd-pack -- pack \
             <p>Hard-RO eMMC DTS &amp; patches, <code>mzd-vpu</code> (CODA960 H.264), <code>mzd-cam</code> (ADV7182 60p VDIC), <code>mzd-persist</code> (CRC32 <code>boot1</code>/<code>GL_DATA</code>), and reproducible <code>mzd-kit-base</code> builder.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-green">LIVE</span> <code>mzdd/</code> — Vehicle HAL (463 KiB ARMv7)</h4>
-            <p>Zero-<code>serde</code> Layer-1 daemon owning Mazda Gen-1 VIP SPI, GPIO, TAU/Bose audio, LVDS PWM, <code>DO_WDI</code>, and <code>&lt; 5 ms</code> DRM Reverse failover, plus 1:1 simulator <code>mzdd-sim</code>.</p>
+            <h4><span class="badge b-green">LIVE</span> <code>mzdd/</code> — Optional HAL Daemon &amp; <code>libmzd</code></h4>
+            <p>Zero-<code>serde</code> optional default daemon plus a clean <code>libmzd</code> library boundary (<code>mzd-hal-mazda-gen1</code> / <code>mzdd-core</code>) for VIP SPI, GPIO, TAU/Bose audio, LVDS PWM, <code>DO_WDI</code>, and safe-by-default Reverse failover, plus 1:1 simulator <code>mzdd-sim</code>.</p>
           </div>
           <div class="card">
             <h4><span class="badge b-cyan">LIVE</span> <code>sdk/</code> — Binary Contract &amp; Tools</h4>
@@ -3094,9 +3094,9 @@ cargo run --release --bin mzd-pack -- pack \
 
       <!-- 2. ENDPOINT MAP -->
       <section id="endpoints">
-        <h2><code>/run/mzd/*</code> Endpoint Map (<code>0750</code> L1-Binds-All)</h2>
+        <h2><code>/run/mzd/*</code> Endpoint Map (Daemon-Bound by Convention)</h2>
         <div class="api-summary">
-          <p>Every file inside <code>/run/mzd/</code> is created and owned by <code>mzd-kit</code> (Layer 1). Your OS only connects as a client&mdash;so restarting or swapping your OS never drops the backup camera, hardware watchdog, or video decoder.</p>
+          <p>When the default optional <code>mzdd</code> daemon is enabled, Layer 1 binds every endpoint under <code>/run/mzd/</code> so your OS just connects as a client with zero socket setup&mdash;and restarting your OS never drops the backup camera, watchdog, or video decoder. There is no Guest sandbox: your OS runs as full Linux root and power users can disable <code>mzdd</code> to drive hardware directly via <code>libmzd</code>.</p>
           <div class="api-summary-calls">
             <span><b>Rust</b> <code>StateShmReader::open_default()?</code> · <code>InputClient::connect_default()?</code> · <code>HalClient::connect_default()?</code></span>
           </div>
@@ -3457,7 +3457,7 @@ cargo run --release --bin mzd-pack -- pack \
             <tbody>
               <tr><td>Early socket bind</td><td class="num">&lt; 20 ms</td><td><code>GPIO43+106</code> &rarr; <code>state.shm</code> &rarr; bind <code>input.sock</code> + <code>hal.sock</code> before VIP settle</td></tr>
               <tr><td><code>DO_WDI</code> watchdog</td><td class="num">400 ms</td><td><code>mzdd</code> feeds <code>DO_WDI</code> + VIP <code>0x0030</code> unconditionally regardless of Guest state</td></tr>
-              <tr><td>FMVSS 111 Reverse failover</td><td class="num">&lt; 5 ms</td><td>Direct <code>mzdd</code> DRM takeover from <code>/run/mzd/camera.shm</code> if Guest crashes, stalls, or yields</td></tr>
+              <tr><td>FMVSS 111 Reverse failover</td><td class="num">&lt; 5 ms</td><td>Direct <code>mzdd</code> DRM takeover from <code>/run/mzd/camera.shm</code> for default Guests (<code>CAP_REVERSE_RENDER = 0</code>); opted-out Guests (<code>= 1</code>) get zero interference</td></tr>
               <tr><td>ACC-OFF Guest quiesce</td><td class="num">250 ms / 410 ms</td><td>USB/SD power drops ~410 ms after <code>ACC_OFF</code>; Guest flushes &amp; sends <code>PowerdownReady</code> in 250 ms</td></tr>
               <tr><td><code>CmdPowerHold</code> ceiling</td><td class="num">50 s / 53 s</td><td>VIP enforces ~53 s hard ACC-OFF cut; <code>mzdd</code> bounds hold requests to &le; 50 s</td></tr>
               <tr><td><code>Back + Nav</code> escape hatch</td><td class="num">5,000 ms</td><td>Always monitored inside <code>mzdd</code> &rarr; safe reboot to Stock OS even if Guest hangs</td></tr>
@@ -3471,8 +3471,8 @@ cargo run --release --bin mzd-pack -- pack \
             <p><code>mzdd</code> stays pure HAL on Vivante GC2000 — absorbing volume/mute noise below the API and emitting normalized events (<code>VolumeUiEvent</code> with <code>user_initiated</code> &amp; <code>event_origin</code>, <code>SetNightTrim</code>) so Guests draw their own Volume HUD and overlays at a locked 60.0 fps.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-red">FMVSS 111</span> Safe-by-Default &amp; Opt-In Reverse (<code>MZD_GUEST_CAP_REVERSE_RENDER</code>)</h4>
-            <p><strong>Default (<code>caps=0</code>):</strong> <code>mzdd</code> sends <code>EvtYieldDrmMaster</code> (<code>150 ms</code> cooperative drop budget for <code>CmdDrmYielded</code>) and renders <code>camera.shm</code> directly. <strong>Opt-in (<code>bit 0 = 1</code>):</strong> Guest owns zero-copy <code>camera.sock</code> Reverse rendering directly (trusted while connected; <code>mzdd</code> immediately takes over DRM failover if the Guest crashes or disconnects).</p>
+            <h4><span class="badge b-red">FMVSS 111</span> Safe-by-Default &amp; Zero-Interference Opt-Out (<code>MZD_GUEST_CAP_REVERSE_RENDER</code>)</h4>
+            <p><strong>Default (<code>caps=0</code>):</strong> <code>mzdd</code> sends <code>EvtYieldDrmMaster</code> (<code>150 ms</code> cooperative drop budget for <code>CmdDrmYielded</code>) and renders <code>camera.shm</code> directly. <strong>Opt-out (<code>bit 0 = 1</code>):</strong> Guest owns zero-copy <code>camera.sock</code> Reverse rendering with <strong>actual full control and zero interference from <code>mzdd</code> &mdash; even if the Guest crashes or disconnects</strong>.</p>
           </div>
         </div>
       </section>
@@ -3624,7 +3624,7 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
           </div>
           <div class="card">
             <h4><span class="badge b-green">60.0 FPS</span> Vivante GC2000 Single-Pass Budget</h4>
-            <p>DMABUF CarPlay runs at <code>~16.0 ms / 16.67 ms</code>: enforce <code>fullscreen_passes &le; 1</code>, <code>fullscreen_blended_passes == 0</code>, scissor-clipped overlays, and zero fake telemetry.</p>
+            <p>Optimized single-pass DMABUF CarPlay runs at <code>~5 ms</code> GPU work (<code>~11 ms</code> headroom inside <code>16.67 ms</code>): enforce <code>fullscreen_passes &le; 1</code>, <code>fullscreen_blended_passes == 0</code>, scissor-clipped overlays, and zero fake telemetry.</p>
           </div>
         </div>
       </section>
@@ -3632,7 +3632,7 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
       <!-- 10. DUAL-BOOT & ZERO-BRICK -->
       <section id="zero-brick">
         <h2>Dual-Boot &amp; Zero-Brick Guarantees</h2>
-        <p>Safety invariants are enforced structurally in Layer 1 and verified on every commit by <code>./scripts/check-safety-invariants.sh --strict</code> (18/18 checks).</p>
+        <p>Hardware zero-brick invariants are enforced at the boot/USB and kernel boundary and verified on every commit by <code>./scripts/check-safety-invariants.sh --strict</code> (20/20 checks)&mdash;with full Linux root freedom everywhere above it (no Guest sandbox).</p>
 
         <div class="grid-2">
           <div class="card">
@@ -3648,8 +3648,8 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
             <p>Hold Commander <code>Back + Nav</code> (<code>5 s</code>), drop a 0-byte <code>boot-stock</code> file on any FAT32 USB stick, run <code>mzd-boot reboot-stock</code>, or restore byte-exact factory Stock in one tap.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-red">FMVSS 111</span> Reverse Always Wins</h4>
-            <p>Hardware Reverse (<code>GPIO43</code> + VIP SPI) unconditionally preempts kexec and reclaims DRM master in <code>&lt; 5 ms</code> to render <code>mzd-cam</code> directly if any Guest crashes, stalls, or declines <code>CAP_REVERSE_RENDER</code>.</p>
+            <h4><span class="badge b-red">FMVSS 111</span> Safe Reverse by Default, Zero-Interference Opt-Out</h4>
+            <p>Hardware Reverse (<code>GPIO43</code> + VIP SPI) defers kexec and renders <code>mzd-cam</code> automatically for default Guests (<code>CAP_REVERSE_RENDER = 0</code>). Opting out (<code>= 1</code>) or disabling <code>mzdd</code> gives your OS full, uninterrupted control&mdash;even across crashes.</p>
           </div>
         </div>
 
@@ -3890,7 +3890,7 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
         var target = document.getElementById('cap-' + slug);
         if (!target) return;
         e.preventDefault();
-        if (target.style.display === 'none' && activeStatus !== 'all') {
+        if (target.style.display === 'none' && (activeStatus !== 'all' || (searchInput && searchInput.value !== ''))) {
           activeStatus = 'all';
           if (searchInput) searchInput.value = '';
           filterBtns.forEach(function (b) {

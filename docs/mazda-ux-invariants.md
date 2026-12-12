@@ -2,7 +2,7 @@
 
 Hardware-verified UX & ergonomic laws for **Mazda Connect Gen-1** (2014–2023 Gen-1 models, 7.0″ `800×480` `133 PPI` recessed TN-LVDS dash at ~30″ driver eye distance, Vivante GC2000 GLES2, Renesas VIP + Bose/TAU).
 
-`mzd-kit` (`mzdd`) enforces hardware safety and semantic state — **Guests own 100% of their visual style**, while obeying these non-negotiable automotive invariants so driving at 60 mph stays predictable and safe.
+`mzd-kit`'s default optional `mzdd` daemon handles hardware safety baselines and semantic state — **Guests run with full Linux root freedom and own 100% of their visual style**, while obeying these non-negotiable automotive invariants so driving at 60 mph stays predictable and safe.
 
 ---
 
@@ -21,8 +21,8 @@ Hardware-verified UX & ergonomic laws for **Mazda Connect Gen-1** (2014–2023 G
 - **2.0 s Federal Reverse ceiling:** Backup camera must present within 2.0 s of physical Gear-R (ADV7182 lock takes ~1.2 s).
 - **`CAP_REVERSE_RENDER` contract:**
   - `0` (default, fail-safe for minimal/non-camera Guests): On Gear-R, `mzdd` sends `EvtYieldDrmMaster`; Guest drops DRM master and replies `CmdDrmYielded`, `mzdd` renders live `mzd-cam` via `/run/mzd/camera.shm` direct DRM failover, and returns control on Gear-R exit without killing the Guest.
-  - `1` (opt-in camera-rendering Guests): Guest owns single-pass 60 FPS Reverse directly from `/run/mzd/camera.sock` (trusted while connected with zero watchdog/SIGKILL policing; if the Guest crashes or disconnects during Reverse, `mzdd` immediately takes over DRM failover as safe baseline).
-- **Never blank Reverse or inject fake imagery:** Never allow brightness controls to blank LVDS backlight to `0` during Reverse, never cover live camera video with synthetic/demo clutter, and never block `mzdd`'s uninterceptable `Back + Nav` (`5 s`) hardware escape chord.
+  - `1` (explicit opt-out for custom Reverse-rendering Guests): Guest owns single-pass 60 FPS Reverse directly from `/run/mzd/camera.sock` with **true zero interference from `mzdd` — even if the Guest crashes or disconnects**. Your OS owns 100% of Reverse presentation and crash recovery.
+- **Never blank Reverse or inject fake imagery:** Never allow brightness controls to blank LVDS backlight to `0` during Reverse, never cover live camera video with synthetic/demo clutter, and keep `mzdd`'s hardware `Back + Nav` (`5 s`) Stock escape chord intact when running `mzdd`.
 
 ---
 

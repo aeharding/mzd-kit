@@ -55,5 +55,5 @@ Paste into **Claude Code**, **Codex**, or **Antigravity**:
 
 ## Safety & License
 
-- **Zero-brick by design:** Zero SPI-NOR, OCOTP eFuse, or Stock `mmcblk0p2` writes; instant Stock escape (`Back + Nav` `5 s` or unplug Live-USB); automatic FMVSS 111 Reverse failover. Contributors must follow [`AGENTS.md`](AGENTS.md) and [`boot/docs/safety-invariants.md`](boot/docs/safety-invariants.md).
+- **Unbrickable at the boot/USB boundary; full Linux root freedom above it:** Zero SPI-NOR, OCOTP eFuse, or Stock `mmcblk0p2` writes; instant Stock escape (unplug Live-USB or hold `Back + Nav` `5 s` with `mzdd`); safe-by-default optional `mzdd` (automatic Reverse camera, day/night brightness, watchdog, clean ACC-OFF) with true zero-interference opt-outs and a clean `libmzd` (`mzd-hal-mazda-gen1` / `mzdd-core`) direct-hardware boundary. Contributors must follow [`AGENTS.md`](AGENTS.md) and [`boot/docs/safety-invariants.md`](boot/docs/safety-invariants.md).
 - **License:** **GNU GPL-3.0-or-later** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)).
