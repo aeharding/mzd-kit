@@ -129,8 +129,13 @@ echo "  [PASS] Mode A reverted canonical & legacy hooks to 0-byte-diff factory s
 # ---------------------------------------------------------------------------
 echo "[2/3] Mode B (Fast-Boot Split-TOOB /dev/ffx00 + mmcblk0boot1): install -> OS-independent revert -> 0-byte diff"
 (cd "${ROOT_DIR}" && cargo build --locked --quiet --bin option-a2-ffx00 --bin mzd-boot)
-A2_BIN="${ROOT_DIR}/target/debug/option-a2-ffx00"
-BOOT_BIN="${ROOT_DIR}/target/debug/mzd-boot"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+case "${TARGET_DIR}" in
+  /*) ;;
+  *) TARGET_DIR="${ROOT_DIR}/${TARGET_DIR}" ;;
+esac
+A2_BIN="${TARGET_DIR}/debug/option-a2-ffx00"
+BOOT_BIN="${TARGET_DIR}/debug/mzd-boot"
 
 FFX_IMG="${TMP_DIR}/mock-ffx00.img"
 FFX_FACTORY_COPY="${TMP_DIR}/factory-ffx00.img"

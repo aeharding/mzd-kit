@@ -102,7 +102,7 @@ Pick any path (none require the loaded OS UI or `mzdd`):
 - **When `mzdd` / shell is running:** Hold Commander `Back + Nav` for `5 s`, or run `mzd-boot reboot-stock`.
 
 #### Step 2 — Run the External 0-Byte-Diff Factory Revert
-Once in unmodified Stock `3.0.35` (where Mazda's own FlashFX `/dev/ffx00` and `/dev/mmcblk0boot1` drivers are natively active) — **or** directly in `~4 s` via the Stock `3.0.35` PID-1 flash helper (`mzd-carrier kexec-stock --flash-helper-action uninstall`) — run the factory revert with your backed-up `512 B` `factory-sector0.bin`:
+Once in unmodified Stock `3.0.35` (where Mazda's own FlashFX `/dev/ffx00` and `/dev/mmcblk0boot1` drivers are natively active) — **or** directly in `~4 s` via the Stock `3.0.35` PID-1 flash helper (`mzd-carrier kexec-stock --ffx00-image /lib/stock/ffx00-stock.bin --flash-helper-action uninstall --restore-erased-fill`) — run the factory revert with your backed-up `512 B` `factory-sector0.bin`:
 
 ```bash
 # 1. Restore /dev/ffx00 Sector 0 FIRST (atomic) + wipe tail 8,192..44,680 back to exact 0xFE fill
@@ -171,14 +171,14 @@ Zero writes to SPI-NOR, `/dev/ffx00`, or internal eMMC `mmcblk0`:
    ./boot/usb-bootstrapper/build-usb-bootstrapper.sh --out-dir /path/to/FAT32_BOOTSTRAP_USB
    ```
    Plug the bootstrapper USB stick into your Mazda while Stock is running; wait for confirmation, then unplug. *(Skip this step if you already have a compatible bootstrap hook installed.)*
-2. **Pack your OS onto a FAT32 Live-USB stick (`< 1 s`, zero kernel compile):**
+2. **Pack your OS onto a FAT32 Live-USB stick (`< 1 s`, zero kernel compile)** using the matching `mzd-kit-base-<VERSION>.tar.zst` from GitHub Releases (see [`docs/VERSIONING.md`](VERSIONING.md) for the `mzd-kit-base` ↔ SDK crate compatibility matrix):
    ```bash
    cargo run --release --bin mzd-pack -- lock \
-     --base mzd-kit-base-0.2.0.tar.zst --kit-version 0.2.0 \
+     --base mzd-kit-base-<VERSION>.tar.zst --kit-version <VERSION> \
      --profile fastboot-emmc-boot1 --out mzd-kit.lock
 
    cargo run --release --bin mzd-pack -- pack \
-     --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.2.0.tar.zst \
+     --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-<VERSION>.tar.zst \
      --format live-usb --out /path/to/FAT32_LIVE_USB
 
    cargo run --release --bin mzd-pack -- verify --dir /path/to/FAT32_LIVE_USB
@@ -196,7 +196,7 @@ Once you love your OS and want **`~1.7 s` kernel / `~3.3 s` cold boot** with no 
 2. **Pack a Split-TOOB bundle (`--format split-toob` or `--format both`):**
    ```bash
    cargo run --release --bin mzd-pack -- pack \
-     --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.2.0.tar.zst \
+     --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-<VERSION>.tar.zst \
      --format split-toob --out dist/split-toob
    ```
 3. **Install atomically** via `option-a2-ffx00 install` (writes unused tail sectors `8,192+`, SHA-256 verifies readback and untouched Stock sectors `1..=7,788`, then flips Sector 0 atomically last).
