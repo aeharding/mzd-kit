@@ -737,7 +737,7 @@ where
                 let mut f_hasher = Sha256::new();
                 let mut copied = 0u64;
                 while copied < *size {
-                    let want = ((*size - copied) as usize).min(io_buf.len());
+                    let want = (*size - copied).min(io_buf.len() as u64) as usize;
                     let n = src.read(&mut io_buf[..want]).map_err(|e| {
                         OptionA2Error::Io(format!("read {}: {e}", entry.abs_path.display()))
                     })?;
@@ -978,7 +978,7 @@ where
 
         // GNU LongName ('L') / LongLink ('K') metadata records
         if typeflag == b'L' || typeflag == b'K' {
-            if hdr_size == 0 || hdr_size as usize > MAX_LONG_NAME_BYTES {
+            if hdr_size == 0 || hdr_size > MAX_LONG_NAME_BYTES as u64 {
                 return Err(OptionA2Error::InvalidInput(format!(
                     "invalid GNU long-link length {hdr_size}"
                 )));
@@ -1001,7 +1001,7 @@ where
 
         // POSIX.1-2001 PAX extended ('x') and global ('g') headers (produced by macOS bsdtar / GNU tar)
         if typeflag == b'x' || typeflag == b'g' {
-            if hdr_size as usize > MAX_PAX_HEADER_BYTES {
+            if hdr_size > MAX_PAX_HEADER_BYTES as u64 {
                 return Err(OptionA2Error::InvalidInput(format!(
                     "PAX extended header exceeds limit ({hdr_size} > {MAX_PAX_HEADER_BYTES})"
                 )));
@@ -1082,7 +1082,7 @@ where
                     })?;
                 let mut rem = size;
                 while rem > 0 {
-                    let want = (rem as usize).min(io_buf.len());
+                    let want = rem.min(io_buf.len() as u64) as usize;
                     if !reader.read_exact_hashed(&mut io_buf[..want])? {
                         return Err(OptionA2Error::IntegrityMismatch(format!(
                             "truncated file payload for {}",
@@ -1501,6 +1501,63 @@ mod tests {
         assert_eq!(fs::read(os_dst.join("bin/busybox")).unwrap(), bb_data);
         assert_eq!(fs::read(os_dst.join("bin/sh")).unwrap(), bb_data);
         assert!(!os_dst.join("dev/null").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_rejects_u32_wrapping_metadata_sizes_fail_closed() {
+        let base =
+            std::env::temp_dir().join(format!("mzd-tar-u32-wrap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let wrapped_len = (1u64 << 32) + 32;
+        for (label, typeflag) in [("gnu_longname", b'L'), ("pax_ext", b'x')] {
+            let tar_path = base.join(format!("{label}.tar"));
+            let dst = base.join(format!("dst-{label}"));
+            let mut raw = Vec::new();
+            let hdr =
+                build_ustar_header("././@LongLink", 0o644, wrapped_len, 0, typeflag, "").unwrap();
+            raw.extend_from_slice(&hdr);
+            raw.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+            fs::write(&tar_path, &raw).unwrap();
+
+            let err = extract_tar_to_dir_with_policy(
+                &tar_path,
+                &dst,
+                None,
+                TarTreePolicy::OsRootfs,
+                |_, _| {},
+            )
+            .expect_err("must reject 32-bit-wrapping metadata size");
+            assert!(
+                matches!(err, OptionA2Error::InvalidInput(_)),
+                "expected InvalidInput for {label}, got {err:?}"
+            );
+        }
+
+        // Exact 4 GiB file entry on truncated archive must fail closed with IntegrityMismatch
+        // (never infinite-loop with `want == 0` on 32-bit targets).
+        let tar_4g = base.join("truncated-4g.tar");
+        let dst_4g = base.join("dst-4g");
+        let mut raw = Vec::new();
+        let hdr = build_ustar_header("big.bin", 0o644, 1u64 << 32, 0, b'0', "").unwrap();
+        raw.extend_from_slice(&hdr);
+        raw.extend_from_slice(&[0u8; TAR_BLOCK]);
+        fs::write(&tar_4g, &raw).unwrap();
+        let err = extract_tar_to_dir_with_policy(
+            &tar_4g,
+            &dst_4g,
+            None,
+            TarTreePolicy::OsRootfs,
+            |_, _| {},
+        )
+        .expect_err("must reject truncated 4 GiB entry");
+        assert!(
+            matches!(err, OptionA2Error::IntegrityMismatch(_)),
+            "expected IntegrityMismatch, got {err:?}"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }
