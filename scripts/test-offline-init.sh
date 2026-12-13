@@ -3162,6 +3162,19 @@ MK_ELF_PYEOF
     fi
 fi
 
+# Verify build-bookworm-sysroot.sh inner `bash -euo pipefail -c '...'` container script has
+# ZERO embedded single quotes (which silently split docker argv while passing outer `bash -n`)
+# and passes `bash -n` on its own.
+INNER_SYSROOT_SH="${TMP_ROOT}/bookworm-sysroot-inner.sh"
+sed -n "/bash -euo pipefail -c '/,/^'\$/p" "$BUILD_SYSROOT_SH" | sed '1d;$d' > "$INNER_SYSROOT_SH"
+if [ -s "$INNER_SYSROOT_SH" ] \
+    && ! grep -Fq "'" "$INNER_SYSROOT_SH" \
+    && bash -n "$INNER_SYSROOT_SH"; then
+    pass "Bookworm sysroot: inner docker bash -c script contains zero embedded single quotes and passes bash -n"
+else
+    fail "Bookworm sysroot: inner docker bash -c script contains embedded single quotes or fails bash -n"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

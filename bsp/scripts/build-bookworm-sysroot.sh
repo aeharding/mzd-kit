@@ -310,8 +310,10 @@ for i in range(e_phnum):
 req_applets = ("ash", "switch_root", "sha256sum")
 missing = [app for app in req_applets if (b"\x00" + app.encode("ascii") + b"\x00") not in data]
 if missing:
-    raise SystemExit(f"FAIL: {path} missing required BusyBox applets: {', '.join(missing)}")
-print(f"OK: verified static ARMv7 BusyBox ELF ({path}, {len(data)} bytes, applets={','.join(req_applets)})")
+    missing_csv = ", ".join(missing)
+    raise SystemExit(f"FAIL: {path} missing required BusyBox applets: {missing_csv}")
+applets_csv = ",".join(req_applets)
+print(f"OK: verified static ARMv7 BusyBox ELF ({path}, {len(data)} bytes, applets={applets_csv})")
 BB_ELF_PYEOF
 cp -f "$BB_BIN" /tmp/bb-stage/bin/busybox
 chmod 755 /tmp/bb-stage/bin/busybox
