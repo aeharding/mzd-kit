@@ -14,9 +14,23 @@ Keep writes strictly in the right tier:
 
 | Storage Tier | Use It For | Do NOT Put Here |
 | --- | --- | --- |
-| **`$MZD_GUEST_DIR`** *(backed by `mmcblk0boot1` A/B vault in dual-boot, or Live-USB)* | Tiny, infrequent user preferences and settings (theme, radio presets, audio/UI preferences) written **only when the user changes them** via atomic `.tmp → fsync → rename`. | Continuous logs, flight recorders, SQLite WAL churn, caches, media, offline map tiles, or timer-driven periodic writes. |
+| **`mmcblk0p3` active A/B OS slot** *(mounted **`ro` during driving**)* | Your immutable installed OS rootfs (binaries, fonts, shaders, static assets). Stays `<= 192 MiB` per slot for worldwide compatibility (see Regional Budget below). | Runtime writes — `mmcblk0p3` mounts **`ro`** during driving so sudden key-offs never corrupt an ext4 journal. |
+| **`$MZD_GUEST_DIR`** *(backed by `mmcblk0boot1` A/B vault / `p3/persist`, or Live-USB)* | Tiny, infrequent user preferences and settings (theme, radio presets, audio/UI preferences) written **only when the user changes them** via atomic `.tmp → fsync → rename`. | Continuous logs, flight recorders, SQLite WAL churn, caches, media, offline map tiles, or timer-driven periodic writes. |
 | **`tmpfs` (RAM — `/tmp`, `/dev/shm`)** | Ephemeral caches, scratch files, short bounded ring buffers, and transient session state (strictly capped inside the 1 GiB RAM budget). | Data that must survive ACC-OFF without an explicit flush. |
 | **Removable SD Card or USB Drive** | Any frequent writes or bulk storage: flight recorders, diagnostic logs, SQLite/databases, offline vector map tiles, album art/media caches, and downloaded updates. | Demand-paged binaries or un-flushed write bursts expected to stay powered after ACC-OFF. |
+
+### Regional `mmcblk0p3` Space Budget (Path A Internal OS Partition)
+
+Under Path A, standalone `mzd-boot` lives alone in `/dev/ffx00` while installed OSes live in dedicated symmetric A/B slots on `mmcblk0p3` (`ext4`), carved cleanly out of unused slack inside Mazda Connect's regional `mmcblk0p1` voice/media partition:
+
+| Region | `mmcblk0p3` Total | A/B OS Slots (Each) | `persist/` Quota | Stock `p1` Free Kept |
+| --- | ---: | ---: | ---: | ---: |
+| **NA** *(North America)* | **`1,985 MiB`** | `800 MiB` (`800 / 800`) | `256 MiB` | `+316 MiB` |
+| **4A ADR** *(Australia / RoW)* | **`830 MiB`** | `309 MiB` (`309 / 309`) | `154 MiB` | `+371 MiB` |
+| **EU** *(Europe)* | **`512 MiB`** | **`192 MiB`** (`192 / 192`) | `89 MiB` | `+230 MiB` |
+
+- **Target `<= 192 MiB` per OS slot for worldwide compatibility:** European Gen-1 Mazdas ship much larger multi-language voice packs on `p1`, capping each EU A/B slot at **`192 MiB`**. Keeping your installed OS rootfs `<= 192 MiB` guarantees it installs cleanly on NA, 4A ADR, and EU cars alike.
+- **`mmcblk0p3` mounts `ro` during driving:** Treat your slot as immutable read-only OS storage; keep logs, offline maps, media caches, and SQLite databases on a removable **SD card or USB drive** (and ephemeral scratch in `tmpfs`).
 
 ### Practical Storage Rules
 - **Debounce user settings:** When the driver spins the Commander knob across a brightness or EQ slider, coalesce writes—persist once after the value settles, never on every detent.
@@ -67,7 +81,7 @@ Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Rev
   - **You own every baseline hardware loop:** feeding `DO_WDI` (`400 ms`) + VIP `0x0030` watchdog keepalive (otherwise the Renesas VIP MCU resets the CPU), Reverse camera presentation, LVDS brightness control, and clean ACC-OFF shutdown inside the `410 ms` USB rail drop.
 - **Brightness & screen-off overrides:**
   - Never blank the 7″ TN-LVDS backlight to `0` while Reverse is active, and respect off-axis daytime glare / night contrast floors (see [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md)).
-- **Universal bootloader recovery stays unbreakable:** **Hold `Back` while booting** (from key-on, or right after Mazda's 10-second `Back + Nav + Mute` hard reboot) opens Commander-only `mzd-boot` (`0 ms` overhead on normal boot, 100% ghost-touch immune, 3× crash auto-recovery, live USB hotplug, and Zero-USB 0-byte-diff Uninstall — even if `mzdd` is disabled or your OS crashed / ran `rm -rf /` / wiped `boot1`). Unplugging a Try USB stick or dropping a 0-byte `boot-stock` file on any FAT32 USB stick also boots **Mazda Connect** directly.
+- **Universal bootloader recovery stays unbreakable:** **Hold `Back` while booting** (from key-on, or right after Mazda's 10-second `Back + Nav + Mute` hard reset) opens Commander-only `mzd-boot` (`0 ms` overhead on normal boot, 100% ghost-touch immune, physical `★` Favorites default OS toggle, 3× A/B auto-rollback & Recovery, live USB hotplug, and Option 2A 0-byte-diff Uninstall with any ordinary `>= 3 GB` USB/SD — even if `mzdd` is disabled or your OS crashed / ran `rm -rf /`). See [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md). Unplugging a Try USB stick or dropping a 0-byte `boot-stock` file on any FAT32 USB stick also boots **Mazda Connect** directly.
 
 ---
 
@@ -85,6 +99,7 @@ Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Rev
 
 ## Related Guides
 
+- [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md) — Standalone `mzd-boot` user guide (`Hold Back`, `★` default OS, Option 2A Uninstall, `MZD_RECOVERY/` power-cut safety)
 - [`docs/CAPABILITIES.md`](CAPABILITIES.md) — Plain-English capability catalog with honest verification status and known Gen-1 gaps
 - [`docs/NORTH_STAR.md`](NORTH_STAR.md) — Mission, three-repo architecture, and the 7 Design Principles
 - [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) — Quickstart, simulator loop, and packaging guide

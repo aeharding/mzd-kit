@@ -8,7 +8,7 @@ Your Mazda Connect Gen-1 car (2014–2018 Mazda3, 2016–2021 Mazda6/CX-3, 2016�
 
 | Persona | What They Want | How `mzd-kit` Delivers |
 | --- | --- | --- |
-| **Everyday Mazda Owner** | Instant daily-driver OS (~2–3 s normal boot), `0 ms` backup camera, zero-tap CarPlay | Zero-serial USB **Try** & daily-driver **Install**, **Hold `Back`** Commander-only recovery, zero bootloader-chip risk & Zero-USB 0-byte-diff **Uninstall** ([`docs/ONBOARDING.md`](ONBOARDING.md)) |
+| **Everyday Mazda Owner** | Instant daily-driver OS (~2.0 s cold boot), `0 ms` backup camera, zero-tap CarPlay | Zero-serial USB **Try** & `mmcblk0p3` A/B **Install**, **Hold `Back`** Commander-only recovery (`★` default OS), zero bootloader-chip risk & Option 2A 0-byte-diff **Uninstall** ([`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md), [`docs/ONBOARDING.md`](ONBOARDING.md)) |
 | **Custom OS / App Hacker & AI Agent** | Build a gauge cluster, media player, or full OS **without spare dashboard hardware** or kernel builds | Local `mzd-vm` virtual CMU -> `mzd-check` -> ~239 ms `mzd-pack` Live-USB -> `12.45 s` cold test boot |
 | **Greenlight UI Contributor** | Focus purely on Rust/GLES2 UI, audio HUDs, and CarPlay UX in `aeharding/greenlight` | Pins a prebuilt `mzd-kit-base` release and talks only to `/run/mzd/*` |
 | **Non-Mazda Linux CarPlay Hacker** | Clean GPL-3.0 wireless CarPlay receiver for Raspberry Pi or any Linux head unit | Uses standalone `aeharding/cprxd` (`/run/cprxd/*`) with zero Mazda dependencies |
@@ -18,7 +18,7 @@ Your Mazda Connect Gen-1 car (2014–2018 Mazda3, 2016–2021 Mazda6/CX-3, 2016�
 
 ```text
   aeharding/mzd-kit      Mazda Connect Gen-1 platform (THIS REPO)
-   ├── boot/             Minimalist Commander-only mzd-boot menu, Try-from-USB & daily-driver Install, MZF1 anchor & Zero-USB Uninstall
+   ├── boot/             Standalone mzd-boot menu (★ default), mmcblk0p3 ro A/B slots, MZD_RECOVERY/ power-cut resume & Option 2A Uninstall
    ├── bsp/              Linux 7.3.7 DTS/patches, CODA960 VPU, 60p Cam & mzd-persist
    ├── mzdd/             Optional default HAL daemon (mzdd), clean libmzd boundary (mzd-hal-mazda-gen1 / mzdd-core) & mzdd-sim
    └── sdk/              mzd-protocol + mzd.h, mzdctl, mzd-vm, mzd-check, mzd-pack & hello-cmu

@@ -1,12 +1,14 @@
 # Onboarding, Zero-Brick Safety & 0-Byte-Diff Reversibility
 
 > **Start here if you're coming in cold.** No serial cables, no soldering, and no kernel builds required. This guide explains how `mzd-kit` keeps your Gen-1 Mazda unbrickable in plain English, walks through the **four real-world stories** (Try → Install → Something Broke → Switch or Uninstall), and lists the exact storage footprint so you know which bytes change and which never can.
+>
+> *Just looking for the day-to-day bootloader controls (`Hold Back`, `★` default OS, first-time install tips, or Option 2A uninstall)? Jump straight to the standalone **[`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md)**.*
 
 ```text
 Story 1 · Try                   ──►  Boot an OS from a regular USB stick (zero internal installs)
-Story 2 · Install (~2–3 s)      ──►  Real daily-driver boot with no USB stick needed; Mazda Connect kept intact
-Story 3 · Something Broke?      ──►  Hold Back while booting (or 3× crash auto-recovery) — unbreakable even on rm -rf /
-Story 4 · Switch or Uninstall   ──►  Overwrite directly to switch OS, or Zero-USB Uninstall back to 0-byte-diff factory
+Story 2 · Install (~2.0 s)      ──►  Dedicated A/B OS partition (mmcblk0p3); Mazda Connect kept intact
+Story 3 · Something Broke?      ──►  Hold Back while booting (or 3× A/B auto-rollback & Recovery)
+Story 4 · Switch or Uninstall   ──►  ~5–15 s A/B OS swap, or 0-byte-diff Uninstall (zero laptop needed)
 ```
 
 ---
@@ -25,7 +27,7 @@ Story 4 · Switch or Uninstall   ──►  Overwrite directly to switch OS, or 
 
 ## Why Your Car Can't Be Bricked (Plain English)
 
-Your Mazda's dashboard computer does not keep everything in one fragile file. Its storage is split across separate physical chips and protected regions:
+Your Mazda's dashboard computer does not keep everything in one fragile file. Its storage is split across separate physical chips and kernel-locked regions:
 
 1. **Mazda's permanent factory bootloader chip** *(like a PC's motherboard BIOS — technical ref: 8 MiB SPI-NOR `mtd0..mtd8`)*:
    - Starts the hardware every time you turn the key.
@@ -33,14 +35,18 @@ Your Mazda's dashboard computer does not keep everything in one fragile file. It
 2. **One-time processor factory fuses** *(technical ref: i.MX6Q OCOTP eFuses)*:
    - Permanent silicon settings programmed at the factory.
    - **`mzd-kit` NEVER touches them** — the hardware interface is permanently disabled.
-3. **Your factory car settings, pairings, and Mazda Connect apps** *(internal eMMC storage)*:
-   - Your vehicle configuration, Bluetooth pairings, and factory data (`mmcblk0p2`, `572 MiB`) and Mazda Connect voice/media files (`mmcblk0p1`, `3,180 MiB`) stay **0 bytes changed** and enforced hard-read-only inside the kernel.
-4. **Mazda Connect's factory system image** *(internal flash partition `/dev/ffx00`, `21.8 MiB`)*:
-   - Factory **Mazda Connect** only uses the first `~3.8 MiB`. The remaining `~18 MiB` is empty factory-erased space.
-   - **Trying** from USB never writes here at all. **Installing** places your custom OS strictly in that empty tail space, verifies that every byte of factory **Mazda Connect** is untouched before and after writing, saves a mirrored copy of the `512 B` factory boot pointer, and flips that pointer **last**.
+3. **Your factory car settings & pairings** *(internal eMMC `mmcblk0p2`, `572 MiB`)*:
+   - Holds your vehicle configuration, Bluetooth pairings, and licenses.
+   - **0 bytes changed forever** — enforced kernel-read-only in every mode, alongside whole-disk `mmcblk0` MBR, `mmcblk0boot0`, and `mmcblk0rpmb`.
+4. **Mazda Connect's voice/media partition (`mmcblk0p1`) & dedicated custom OS partition (`mmcblk0p3`):**
+   - **Trying** from USB never touches internal eMMC at all.
+   - **First-time Install** safely backs up `mmcblk0p1` to a SHA-256-verified `.tar` archive (`MZD_RECOVERY/`) on your USB/SD drive before changing a single byte on the car, shrinks only the unused slack inside `p1` (leaving generous free space for Mazda updates), and carves a dedicated `mmcblk0p3` partition with symmetric **A/B OS slots** (`512 MiB`–`1,985 MiB` depending on region). During normal driving, `p1`, `p2`, the MBR, and your active `mmcblk0p3` OS slot are all mounted **read-only (`ro`)**.
+5. **Mazda Connect's factory system image** *(internal flash partition `/dev/ffx00`, `21.8 MiB`)*:
+   - Factory **Mazda Connect** only uses the first `~3.8 MiB` (`sectors 1..=7,788`), leaving `~18 MiB` of unused empty space.
+   - **Tiny standalone `mzd-boot` lives alone in that unused tail (`~5.5–6 MiB`)** while factory **Mazda Connect** stays 0 bytes changed and SHA-256 verified before and after every write. Updating `mzd-boot` uses a **3-step Stock-first rule** (flipping Sector 0 back to factory **Mazda Connect** first before writing), and normal OS updates don't touch `/dev/ffx00` at all!
 
 ### What This Boundary Means Above the Bootloader
-`mzd-kit` locks down the unbrickable hardware boundary at boot — and gives you **full Linux root freedom everywhere above it** (no sandbox, no `[permissions]` wall, no stripped capabilities). Even if a custom OS crashes on startup, disables `mzdd`, or runs `rm -rf /` inside its Linux filesystem, Mazda's permanent factory bootloader chip, factory **Mazda Connect**, and your factory car settings remain completely intact.
+`mzd-kit` locks down the unbrickable hardware boundary at boot — and gives you **full Linux root freedom everywhere above it** (no sandbox, no `[permissions]` wall, no stripped capabilities). Even if a custom OS crashes on startup, disables `mzdd`, or runs `rm -rf /`, Mazda's permanent factory bootloader chip, factory **Mazda Connect**, and your factory car settings remain completely intact.
 
 ---
 
@@ -62,7 +68,7 @@ cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
 ```
 
 - Browse [`docs/CAPABILITIES.md`](CAPABILITIES.md) for everything the car exposes in plain English.
-- See [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) for ARMv7 cross-compiling and `mzd-display` (plain Linux DRM/KMS + GBM/EGL/GLES2 works directly; `mzd-display` is a tiny optional helper).
+- See [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) for ARMv7 cross-compiling, regional `mmcblk0p3` size budgets, and `mzd-display` (plain Linux DRM/KMS + GBM/EGL/GLES2 works directly; `mzd-display` is a tiny optional helper).
 
 ### Boot in Your Car from a Regular FAT32 USB Stick
 Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connect**, or internal eMMC:
@@ -93,76 +99,63 @@ Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connec
 
 ---
 
-## Story 2: Install for Daily Driving (~2–3 s Normal Boot)
+## Story 2: Install for Daily Driving (~2.0 s Cold Boot)
 
-**Try** from USB is for kicking the tires. **Install** is the real daily-driver setup: your OS boots straight from internal flash in **`~2–3 seconds`** (`~1.7 s` kernel / `~3.3 s` cold boot) with **no USB stick permanently occupying your console**, while keeping factory **Mazda Connect** completely preserved underneath.
+**Try** from USB is for kicking the tires. **Install** is the real daily-driver setup: tiny standalone **`mzd-boot`** lives in unused boot flash (`/dev/ffx00`), while your OS lives in a dedicated read-only **A/B slot on `mmcblk0p3`** and boots in **`~2.0 seconds`** via `switch_root` (or **`+1–1.5 s` warm-`kexec`** for 3rd-party OSes bringing their own custom kernel) with **no USB stick permanently occupying your console**.
 
 ### How to Install (Zero Serial Cables)
-1. **Put a verified OS bundle on a FAT32 USB stick** (either downloaded from an OS release or packed with `mzd-pack` / `mzd-carrier pack`). In `cmu-boot.toml`, `name` and short `version` (`<= 24` ASCII chars) are both optional (`mzd-boot` formats `<Name> <Version>`, or falls back cleanly to `<unnamed>` if omitted).
+1. **Put a verified OS bundle on a FAT32 USB stick** (downloaded from an OS release or packed with `mzd-pack` / `mzd-carrier pack`). Make sure the USB stick (or a writable dash SD card) has at least `3 GB` free for the first-time backup step. In `cmu-boot.toml`, `name` and short `version` (`<= 24` ASCII chars) are both optional (`mzd-boot` formats `<Name> <Version>`, or falls back cleanly to `<unnamed>`).
 2. **Plug the USB stick into your Mazda while parked:**
-   - **From a running OS (safe default `GUEST_CAP_BOOT_UI = 0`):** A calm monochrome Commander-only popup appears (**`<Name> on USB`** → `Cancel` / `Try` / **`Install`**). Rotate to **`Install`**, press OK, and confirm (`Cancel` is focused by default so you can never tap it by accident).
-   - **Or from the `mzd-boot` menu:** Hold **`Back`** while the car boots with the USB stick plugged in (or plug the USB stick in while the menu is already open — live USB hotplug updates the menu immediately), choose **`Install <Name>`**, and confirm.
-3. **Wait ~4 seconds while the calm progress screen runs:**
-   - The screen shows **`Installing <Name>...`** (`Verifying` → `Installing` → `Restarting`) and **`Do not turn off the car.`** with all buttons locked against accidental bumps.
-   - Underneath, the installer verifies Mazda's permanent factory bootloader chip allowlist, saves a mirrored write-once copy of your car's exact `512 B` factory boot pointer (`MZF1`), embeds a read-only copy of factory **Mazda Connect** so Zero-USB Uninstall always works, writes your OS strictly into the empty tail space, SHA-256 verifies every byte, and flips the boot pointer **last**.
-   - On completion, the car restarts automatically into your installed OS in ~2–3 seconds. Unplug the USB stick and enjoy!
-
-> **Developer note (manual/offline packaging):** You can also pack an installable bundle explicitly with `--format split-toob` (or `--format both`) via `mzd-pack pack`, and verify bundles offline with `mzd-boot verify-bundle --boot-dir <DIR>`.
+   - **From a running OS (safe default `GUEST_CAP_BOOT_UI = 0`):** A calm monochrome Commander-only popup appears (**`<Name> on USB`** → `Cancel` / `Try` / **`Install`**). Rotate to **`Install`**, press OK, and confirm (`Cancel` is focused by default).
+   - **Or from the `mzd-boot` menu:** Hold **`Back`** while the car boots with the USB stick plugged in (or plug it in live inside the menu), choose **`Install <Name>`**, and confirm.
+3. **Wait for the calm progress screen to complete:**
+   - **First-time Install** creates `mmcblk0p3` alongside Mazda Connect (**NA: ~3–5 min, EU: ~7–10 min** depending on USB/SD speed; live `%` and dynamic ETA are shown on screen). While **`Do not turn off the car or remove USB/SD.`** is shown, **keep the engine running — or press the brake pedal / open the driver door every 5 minutes** to prevent Mazda's 25-minute ACC auto-shutoff.
+   - **All future updates & OS switches** take only **~5–15 seconds** straight to the inactive A/B slot on `mmcblk0p3` with **zero `p1` rewriting/thrashing**!
+   - Installing or updating a Custom OS automatically sets the **`★` default** to your newly installed OS. Unplug the USB stick when the car restarts and enjoy!
 
 ---
 
 ## Story 3: Something Crashed or the Screen Went Black — What Do I Do?
 
-You never need a laptop, USB stick, or serial cable to get your dashboard back. Remember **one universal shortcut**:
+You never need a laptop or serial cable to get your dashboard back. Remember **one universal shortcut**:
 
 > ### One Universal Shortcut: **Hold `Back` while booting**
-> Hold the Commander **`Back`** button while the car starts up — or trigger Mazda's built-in **10-second `Back + Nav + Mute` hard reboot** and hold **`Back`** as the screen restarts.
+> Hold the Commander **`Back`** button while the car starts up — or trigger Mazda's built-in **10-second `Back + Nav + Mute` hard reset** and hold **`Back`** as the screen restarts.
 
-That opens the minimalist monochrome **`mzd-boot`** menu:
+That opens the minimalist monochrome **`mzd-boot`** menu (full guide: [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md)):
 
-- **`0 ms` overhead on normal boot:** If you aren't holding `Back`, `mzd-boot` never even opens the display — your daily-driver OS launches at full ~2–3 s speed.
-- **100% ghost-touch immune:** Strictly **Commander knob only** (`Rotate · OK · Back`). Touch input does not exist in `mzd-boot`, so even a cracked or phantom-touching Gen-1 touchscreen can never hijack recovery.
-- **What you can do right from the menu:**
-  - **`Boot <Name>`** — boot your installed OS normally.
-  - **`Boot Mazda Connect`** — boot 100% unmodified factory **Mazda Connect** right now.
-  - **`Uninstall <Name>`** — remove your custom OS and return the car to 0-byte-diff factory stock (no USB stick needed).
-  - **Plug in any USB OS stick live** — **`Try <Name>`** and **`Install <Name>`** appear on screen immediately while `Boot <Name>`, `Boot Mazda Connect`, and `Uninstall <Name>` stay visible.
+- **`0 ms` overhead on normal boot:** If you aren't holding `Back`, `mzd-boot` never opens the display — your default OS starts immediately.
+- **100% ghost-touch immune + day/night brightness:** Strictly **Commander knob only** (`Rotate · OK · ★ Default · Back`), automatically dimmed for night driving. Press the physical **`★` (Favorites)** button (`0x00b6`) on **`Boot <Name>`** or **`Boot Mazda Connect`** to switch which OS boots by default.
+- **Automatic 3× A/B rollback & Recovery:** If an updated OS fails to start 3 times in a row, `mzd-boot` automatically rolls back to your last-known-good A/B slot — or, if no healthy slot remains, opens the Recovery screen (**`<Name> couldn't start. Booting Mazda Connect in 12 s.`**) and boots factory **Mazda Connect** hands-free.
+- **Unbreakable from inside your custom OS:** Because `mmcblk0p3` mounts **read-only (`ro`)** during driving, `p1`/`p2`/MBR are kernel-locked read-only forever, and standalone `mzd-boot` + preserved factory **Mazda Connect** (`/lib/stock/ffx00-stock.bin`) unpack fresh in RAM on every boot, even a runaway OS that crashes or runs `rm -rf /` cannot break **`Hold Back`** recovery. *(Dropping a 0-byte `boot-stock` file on any FAT32 thumb drive also jumps straight to **Mazda Connect** headlessly.)*
+- **Power-cut safety (`MZD_RECOVERY/`):** During first-time Install or Uninstall, `MZD_RECOVERY/p1-backup.tar` + `mbr-factory.bin` + `ffx00-sector0.bin` + `journal.toml` are SHA-256 verified before any car byte changes and are never deleted until `fsck.relfs` + 100% readback SHA-256 succeed. Restarting with the same USB/SD drive resumes cleanly — and an official Mazda `.up` firmware USB remains an ultimate nuclear fallback.
 
-### Automatic 3× Crash Recovery (Hands-Free)
-If a buggy update causes your installed OS to crash **3 times in a row** (within 30 seconds), `mzd-boot` steps in automatically without you touching a single button:
-- Shows **`<Name> couldn't start. Booting Mazda Connect in 12 s.`**
-- Counts down 12 seconds and boots factory **Mazda Connect** automatically (or turn the Commander knob to pause the countdown and pick **`Boot Mazda Connect`**, **`Retry <Name>`**, or **`Uninstall <Name>`**).
-
-### Why Even `rm -rf /` + Wiping `boot1` Cannot Break Recovery
-Because your custom OS runs from a RAM-resident image unpacked fresh on every boot:
-- Running `rm -rf /` inside a broken custom OS only deletes files in temporary RAM — the next reboot unpacks a **brand-new, pristine `mzd-boot` and preserved factory Mazda Connect image** (`/lib/stock/ffx00-stock.bin`).
-- Even if a rogue root process also wipes the internal settings area (`mmcblk0boot1`, erasing the mirrored `MZF1` factory boot-pointer backup), Zero-USB Uninstall automatically falls back read-only to the factory boot pointer embedded inside `/lib/stock/ffx00-stock.bin[0..512]` and still restores 100% factory **Mazda Connect** cleanly!
-- **Headless extra safety net:** Dropping an empty 0-byte file named `boot-stock` onto any FAT32 thumb drive and plugging it in at startup also jumps straight into factory **Mazda Connect** with zero knob input.
-
-> **Honest boundary note (Design Principle #7):** The `Hold Back` menu, 3× crash recovery, and `boot-stock` escape belong to the lean `mzd-boot` layer shipped in `mzd-kit-base` / `mzd-pack` bundles, so every custom OS gets unbreakable recovery automatically. If a kernel hacker manually bypasses `mzd-boot` and flashes a raw custom kernel directly, Mazda's permanent factory bootloader chip and factory **Mazda Connect** kernel sectors still remain untouched, though that custom kernel owns its own boot menu or serial recovery.
+> **Honest boundary note (Design Principle #7):** The `Hold Back` menu, A/B rollback, and `boot-stock` escape belong to standalone `mzd-boot` shipped in `mzd-kit-base` / `mzd-pack` bundles, so every custom OS gets unbreakable recovery automatically. If a kernel hacker manually bypasses `mzd-boot` and flashes a raw custom kernel directly into `/dev/ffx00`, Mazda's permanent factory bootloader chip and factory **Mazda Connect** kernel sectors still remain untouched, though that custom kernel owns its own boot menu or serial recovery.
 
 ---
 
-## Story 4: Switch OS, or Sell the Car (Zero-USB, 0-Byte-Diff Uninstall)
+## Story 4: Switch OS, or Sell the Car (0-Byte-Diff Uninstall)
 
-### Switching to a Different OS (or Updating)
+### Switching to a Different OS (or Updating) — ~5–15 Seconds
 You do **not** need to uninstall first:
-1. Put the new OS on a FAT32 USB stick and plug it in while parked (or while in the **`Hold Back`** `mzd-boot` menu).
+1. Put the new OS on a FAT32 USB stick and plug it in while parked (or inside the **`Hold Back`** `mzd-boot` menu).
 2. Choose **`Install <NewName>`** → confirm **`Install`** (`Overwrites <OldName>.`).
-3. Your car's original write-once factory anchor (`MZF1`) is verified and preserved across every OS switch, and the new OS installs cleanly in ~4 seconds.
+3. The new OS writes straight into the inactive A/B slot on `mmcblk0p3` in **~5–15 seconds** (zero `p1` rewriting/thrashing, `/dev/ffx00` skipped if `mzd-boot`'s hash already matches, and `★` default updated automatically).
 
-### Selling the Car / Returning to 100% Factory Stock (0 Bytes Different)
+### Selling the Car / Returning to 100% Factory Stock (0 Bytes Different, Zero Laptop Needed)
 
-#### If You Installed an OS (**Zero-USB Uninstall — No Laptop, No USB, No Serial Cable**)
-1. **Hold `Back` while booting** (or open your OS's Settings if it provides an Uninstall button).
-2. Select **`Uninstall <Name>`** → confirm **`Uninstall`** (`Restores stock Mazda Connect.`, with `Cancel` focused by default).
-3. Watch the calm ~4-second progress screen (**`Uninstalling <Name>...`** · **`Do not turn off the car.`** · `Verifying` → `Uninstalling` → `Restarting`).
-4. **There is no "empty `mzd-boot`" half-state.** In strict power-cut-safe order, the uninstaller:
-   1. Restores the exact `512 B` factory boot pointer **first** (even if the battery were disconnected a millisecond later, the car already boots 100% factory **Mazda Connect**).
-   2. SHA-256 verifies that every byte of factory **Mazda Connect** was never modified.
-   3. Refills the unused tail space back to exact factory-erased bytes (`0xFE`).
-   4. Scrubs the auxiliary settings area (`mmcblk0boot1`) back to its exact recorded original factory fill byte (`0x00` or `0xFF`) and locks it read-only (`PARTITION_ACCESS = 0`).
-5. The car restarts straight into **100% bone-stock Mazda Connect — 0 bytes different across every chip in the car.**
+#### If You Installed an OS (**Option 2A Uninstall**)
+1. **Plug in any ordinary FAT32 USB drive OR writable dash SD card (`>= 3 GB` free)** — it leaves all your existing files untouched, requires zero laptop prep, and ignores hardware-locked OEM Mazda Navigation SD cards automatically. *(Older pre-`mmcblk0p3` single-image installs unlock Uninstall immediately with zero USB/SD required.)*
+2. **Hold `Back` while booting** (or open your OS's Settings if it provides an Uninstall button).
+3. Select **`Uninstall <Name>`** → confirm **`Uninstall`** (`Restores stock Mazda Connect.`, with `Cancel` focused by default).
+4. Keep the engine running (or press the brake / open the driver door every 5 minutes) while the calm progress screen displays live `%` and dynamic ETA (**`Do not turn off the car or remove USB/SD.`**).
+5. **There is no "empty `mzd-boot`" half-state.** In strict power-cut-safe order, `mzd-boot`:
+   1. Streams shrunk `p1` to `MZD_RECOVERY/p1-backup.tar` + SHA-256 verifies it (**0 car writes yet**).
+   2. Restores factory `/dev/ffx00` Sector 0 **first** (car already boots bone-stock **Mazda Connect** immediately).
+   3. Wipes `/dev/ffx00` tail back to exact `0xFE` erased bytes.
+   4. Restores the exact `512 B` factory `mmcblk0` MBR, expands & extracts full factory `p1`, and verifies `fsck.relfs` + 100% readback SHA-256.
+   5. Scrubs `mmcblk0boot1` back to its exact recorded factory fill (`0x00`/`0xFF`, `PARTITION_ACCESS = 0`) and deletes temporary `MZD_RECOVERY/`.
+6. The car restarts straight into **100% bone-stock Mazda Connect — 0 bytes different across every chip and partition.**
 
 #### If You Only Ever Used "Try from USB" (USB Bootstrap Hook Only)
 1. Unplug your OS USB stick — **Mazda Connect** already boots natively.
@@ -172,7 +165,7 @@ You do **not** need to uninstall first:
      --out-dir /path/to/FAT32_USB --uninstall-mode
    ```
    *(Writes the 0-byte `UNINSTALL_MZD_BOOTSTRAP` trigger; also cleanly removes any legacy bootstrap hooks.)*
-3. Plug it into your Mazda while **Mazda Connect** is running. It restores `/jci/scripts/stage_1.sh` byte-for-byte from its saved `.mzd-boot-orig` backup, deletes the hook and backup files, and leaves **0 bytes different** everywhere. *(If you previously used both Try and Install, running both uninstall steps removes everything cleanly.)*
+3. Plug it into your Mazda while **Mazda Connect** is running. It restores `/jci/scripts/stage_1.sh` byte-for-byte from `.mzd-boot-orig`, deletes the hook and backup files, and leaves **0 bytes different** everywhere.
 
 ---
 
@@ -180,34 +173,33 @@ You do **not** need to uninstall first:
 
 Every storage chip and partition on a Gen-1 Mazda Connect CMU, compared side by side:
 
-| Car Storage Area *(Technical Ref)* | Size | Try (from USB) | Install (~2–3 s Daily Driver) | After Uninstall |
+| Car Storage Area *(Technical Ref)* | Size | Try (from USB) | Install (Path A: `mzd-boot` + `mmcblk0p3`) | After Uninstall |
 | --- | ---: | --- | --- | --- |
 | **Mazda's permanent factory bootloader chip** *(SPI-NOR `mtd0..mtd8`, IBS/IBC)* | `8 MiB` | **0 bytes changed** | **0 bytes changed** | Never touched |
 | **Processor factory fuses** *(OCOTP eFuses)* | Silicon | **0 bytes changed** | **0 bytes changed** | Never touched |
-| **Internal eMMC partition table** *(`mmcblk0` MBR)* | `512 B` | **0 bytes changed** | **0 bytes changed** *(kernel hard-RO)* | Never touched |
-| **Factory car settings & pairings** *(`mmcblk0p2` `/tmp/mnt/data_persist`)* | `572 MiB` | **0 bytes changed** | **0 bytes changed** *(kernel hard-RO)* | Never touched |
-| **Factory Mazda Connect voice/media** *(`mmcblk0p1` `/tmp/mnt/resources`)* | `3,180 MiB` | **0 bytes changed** | **0 bytes changed** *(kernel hard-RO)* | Never touched |
+| **Factory car settings & pairings** *(`mmcblk0p2` `/tmp/mnt/data_persist`)* | `572 MiB` | **0 bytes changed** | **0 bytes changed** *(kernel hard-RO forever)* | Never touched |
 | **Factory eMMC hardware boot0 & RPMB** *(`mmcblk0boot0`, `rpmb`)* | `1 MiB+` | **0 bytes changed** | **0 bytes changed** *(permanently off-limits)* | Never touched |
-| **Unused eMMC auxiliary slot** *(`mmcblk0boot1` — untouched by Stock)* | `1–4 MiB` | **0 bytes changed** | **Mirrored `MZF1` factory anchor + settings vault & shader cache** | Scrubbed back to exact recorded factory fill (`0x00`/`0xFF`), `PARTITION_ACCESS = 0` |
+| **Internal eMMC partition table** *(`mmcblk0` MBR)* | `512 B` | **0 bytes changed** | **Reversible `p1` shrink + `p3` entry** *(kernel hard-RO at runtime; exact factory `512 B` MBR saved)* | Byte-exact factory `512 B` MBR restored |
+| **Factory Mazda Connect voice/media** *(`mmcblk0p1` `/tmp/mnt/resources`)* | `3,180 MiB` *(factory)* | **0 bytes changed** | **Unused slack reclaimed once; all files 100% SHA-256 verified & kernel hard-RO** *(keeps `+230–371 MiB` free)* | Expanded back to full factory size & SHA-256 verified |
+| **Dedicated Custom OS partition** *(`mmcblk0p3`, `ext4`)* | `512–1,985 MiB` *(by region)* | **Not created** | **Symmetric A/B OS slots + `persist/`** *(mounted `ro` during driving; immutable kernel LBA fence)* | Removed completely (`p1` expanded back) |
+| **Unused eMMC auxiliary slot** *(`mmcblk0boot1` — untouched by Stock)* | `1–4 MiB` | **0 bytes changed** | **Mirrored `MZF1` factory anchor + settings vault & shader cache** | Scrubbed to exact recorded factory fill (`0x00`/`0xFF`), `PARTITION_ACCESS = 0` |
 | **Factory Mazda Connect kernel & initrd** *(NAND `/dev/ffx00` sectors `1..=7,788`)* | `3.99 MiB` | **0 bytes changed** | **0 bytes changed** *(SHA-256 verified before & after)* | Never touched |
-| **Boot pointer & empty flash tail** *(NAND `/dev/ffx00` Sector 0 + tail `8,192..44,680`)* | `512 B` + `17.8 MiB` | **0 bytes changed** | **Installed OS in empty tail; Sector 0 flipped atomically LAST** | Sector 0 restored **first**; tail wiped back to exact `0xFE` fill |
+| **Boot pointer & empty flash tail** *(NAND `/dev/ffx00` Sector 0 + tail `8,192..44,680`)* | `512 B` + `17.8 MiB` | **0 bytes changed** | **Tiny standalone `mzd-boot` ONLY (`~5.5–6 MiB`) in tail; 3-step Stock-first updates** | Sector 0 restored **first**; tail wiped back to exact `0xFE` fill |
 | **Mazda Connect startup script** *(`/dev/ffx01p1` `/jci/scripts/`)* | RelFS | **1 isolated block in `stage_1.sh` + hook + `.mzd-boot-orig` backup** | **0 bytes changed** | Byte-exact `.mzd-boot-orig` restored; hook & backup deleted |
 
-### How `mzd-boot` Stays Tiny & OS-Agnostic
-`mzd-boot` carries zero dependency on `mzdd`, `libmzd`, Wayland, or any specific custom OS. On a normal boot it adds `0 ms` of overhead, and its minimalist Commander-only menu uses a pure-safe zero-dependency renderer. The actual atomic flash writes and 0-byte-diff uninstall run outside your custom OS in the dedicated ~4 s Stock `3.0.35` PID-1 flash helper (`option-a2-ffx00 revert --restore-erased-fill --scrub-boot1`).
-
 ### Automated Offline 0-Byte-Diff Proof (CI)
-Both Try-hook and Installed-OS 0-byte-diff uninstall flows are verified on every commit with zero custom OS running by [`scripts/test-stock-revert-0byte.sh`](../scripts/test-stock-revert-0byte.sh):
-- **Try-hook fixture:** Installs the hook onto a factory `/jci/scripts/stage_1.sh`, runs the `--uninstall-mode` flow directly from Stock (testing both canonical and legacy hooks), and asserts **0-byte diff** with zero leftover files.
-- **Installed-OS fixture:** Installs a full Split-TOOB image onto a synthetic `22,908,928 B` `/dev/ffx00` image + `mmcblk0boot1` fixture, executes `option-a2-ffx00 revert --restore-erased-fill` + `boot1` scrub without booting any third-party OS, and asserts **byte-for-byte identical SHA-256 (`0 bytes different`)** across the entire `22,908,928 B` image and `mmcblk0boot1` (alongside `mzd-option-a2-ffx00` unit proofs covering `--scrub-boot1` for both `0x00` and `0xFF` factory fills and `MZF1` fallback, plus regional NA/4A/EU MBR checks via `mzd-boot verify-revert`).
+Both Try-hook and Installed-OS 0-byte-diff uninstall flows (plus Path A `mmcblk0p3` power-cut resume & Option 2A uninstall) are verified on every commit with zero custom OS running by [`scripts/test-stock-revert-0byte.sh`](../scripts/test-stock-revert-0byte.sh) and the `mzd-boot-layout` / `mzd-option-a2-ffx00` test suites:
+- **Try-hook fixture:** Installs the hook onto a factory `/jci/scripts/stage_1.sh`, runs `--uninstall-mode` directly from Stock (canonical + legacy hooks), and asserts **0-byte diff** with zero leftover files.
+- **Installed-OS & MBR fixtures:** Verifies byte-for-byte identical SHA-256 (`0 bytes different`) across the entire `22,908,928 B` `/dev/ffx00` image and `mmcblk0boot1` (both `0x00` and `0xFF` factory fills), `MZF1` fallback, full Path A `MZD_RECOVERY/` power-cut resume + Option 2A restore, and bit-exact regional NA / 4A / EU MBR reversal via `mzd-boot verify-revert`.
 
 ---
 
 ## Related Guides
 
-- [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) — Developer quickstart, `mzd-vm` simulator & scripting DSL, `GUEST_CAP_BOOT_UI` USB popup opt-out, optional `mzd-display`, ARMv7 cross-compile, and `mzd-pack` reference
+- [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md) — Standalone, OS-agnostic user guide for `Hold Back`, `★` default OS, live USB hotplug, Option 2A Uninstall, and `MZD_RECOVERY/` power-cut safety
+- [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) — Developer quickstart, `mzd-vm` simulator & scripting DSL, regional `mmcblk0p3` budgets, `GUEST_CAP_BOOT_UI` opt-out, optional `mzd-display`, ARMv7 cross-compile, and `mzd-pack` reference
 - [`docs/CAPABILITIES.md`](CAPABILITIES.md) — Plain-English capability catalog with honest verification tiers
-- [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) — Protecting the soldered eMMC (`tmpfs` + SD/USB), `410 ms` ACC-OFF rail drop, `1970` clock/TLS traps, and safety opt-outs
+- [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) — Protecting the soldered eMMC, regional `mmcblk0p3` space budgets, `410 ms` ACC-OFF rail drop, `1970` clock/TLS traps, and safety opt-outs
 - [`boot/docs/os-bundle-contract.md`](../boot/docs/os-bundle-contract.md) — Lean, strictly OS-agnostic `mzd-boot` bundle, `cmu-boot.toml`, and revert contract
 - [`boot/docs/architecture.md`](../boot/docs/architecture.md) & [`boot/docs/safety-invariants.md`](../boot/docs/safety-invariants.md) — Low-level hardware invariants (`INV-01`..`INV-08`) and factory bootloader allowlist hashes
 - [`AGENTS.md`](../AGENTS.md) — Non-negotiable zero-brick hardware invariants and the 7 Design Principles

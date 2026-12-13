@@ -6,7 +6,7 @@ Single entry point for humans and AI coding agents building a personalized, grou
 
 ## 1. Read These Core References First
 
-1. **Onboarding, Zero-Brick Safety & 0-Byte-Diff Reversibility:** [`docs/ONBOARDING.md`](ONBOARDING.md) — plain-English explanation of zero-brick safety, the 4 real-world stories (**Try** from USB → **Install** ~2–3 s normal boot → **Hold Back** / 3× crash recovery → Switch or Zero-USB 0-byte-diff **Uninstall**), and exact car storage footprint.
+1. **Onboarding, Zero-Brick Safety & `mzd-boot` Guide:** [`docs/ONBOARDING.md`](ONBOARDING.md) and [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md) — plain-English explanation of zero-brick safety, the 4 real-world stories (**Try** from USB → **Install** `~2.0 s` Path A `mmcblk0p3` A/B slots → **Hold `Back`** / 3× A/B auto-rollback → ~5–15 s OS swap or Option 2A 0-byte-diff **Uninstall**), and exact car storage footprint.
 2. **Plain-English Capability Catalog:** [`docs/CAPABILITIES.md`](CAPABILITIES.md) — what your OS and your Mazda can actually exchange (display, knobs, Bose EQ, radio, camera, telemetry, power, CarPlay), with honest verification tiers and known Gen-1 gaps.
 3. **Exact Wire Contract:** [`docs/PROTOCOL_V1.md`](PROTOCOL_V1.md) and [`sdk/include/mzd.h`](../sdk/include/mzd.h) — zero-JSON binary `/run/mzd/*` C-ABI served by the default optional `mzdd` daemon (no Guest sandbox — full Linux root freedom above the unbrickable boot/USB boundary; power users can also disable `mzdd` and drive hardware directly via the `libmzd` boundary over `mzd-hal-mazda-gen1` / `mzdd-core`).
 4. **Hardware Stewardship & Footguns:** [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) — protecting the soldered internal eMMC (use `tmpfs` + removable SD/USB!), the `410 ms` ACC-OFF rail drop, `1970-01-01` cold-boot clock / TLS traps, thermal / `1 GiB` RAM discipline, and owning explicit safety opt-outs.
@@ -147,7 +147,20 @@ cargo run --release --bin mzd-pack -- verify --dir dist/live-usb
 ```
 
 - **Try from USB:** Copy `dist/live-usb/` onto a FAT32 thumb drive and plug into your Mazda — 0 bytes changed on Mazda's permanent factory bootloader chip, factory **Mazda Connect**, or internal eMMC; unplug anytime to return to **Mazda Connect** (see [`docs/ONBOARDING.md`](ONBOARDING.md) for the one-time reversible bootstrap hook and `--uninstall-mode` 0-byte-diff removal).
-- **Install (~2–3 s daily driver):** Plug in your OS USB stick while parked (or pack `--format split-toob` / `both`) for instant ~2–3 s normal boots alongside **Mazda Connect** (preserving factory `/dev/ffx00` sectors `1..=7,788` and keeping `mmcblk0p1`/`p2` 100% untouched), while keeping parked USB **Try**/**Install**, **Hold `Back`** Commander-only recovery, 3× crash auto-recovery, and Zero-USB 0-byte-diff **Uninstall** anytime ([`docs/ONBOARDING.md`](ONBOARDING.md#story-4-switch-os-or-sell-the-car-zero-usb-0-byte-diff-uninstall)).
+- **Install (`~2.0 s` Path A `mmcblk0p3` daily driver):** Tiny standalone `mzd-boot` lives alone in `/dev/ffx00` while installed OSes live in dedicated read-only **A/B slots on `mmcblk0p3`** (`~2.0 s` cold boot via `switch_root`, or `+1–1.5 s` warm-`kexec` for custom kernels). First-time install creates `mmcblk0p3` once (NA ~3–5 min, EU ~7–10 min); subsequent OS updates/swaps take **~5–15 s** with zero `p1` rewriting/thrashing, automatic 3× A/B rollback, **Hold `Back`** Commander-only recovery, physical `★` default toggle, and Option 2A 0-byte-diff **Uninstall** using any ordinary `>= 3 GB` USB/SD ([`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md), [`docs/ONBOARDING.md`](ONBOARDING.md#story-4-switch-os-or-sell-the-car-0-byte-diff-uninstall)).
+
+### Regional `mmcblk0p3` Space Budget (Design for `<= 192 MiB` / Slot)
+
+Installed OS slots share the internal `3.75 GiB` eMMC with regional Mazda Connect voice packs (`p1`) and untouched factory car settings (`p2`). Size your OS rootfs for worldwide compatibility:
+
+| Region | `mmcblk0p3` Total | A/B OS Slots (Each) | `persist/` Quota | Stock `p1` Free Kept |
+| --- | ---: | ---: | ---: | ---: |
+| **NA** *(North America)* | `1,985 MiB` | `800 MiB` (`800 / 800`) | `256 MiB` | `+316 MiB` |
+| **4A ADR** *(Australia / RoW)* | `830 MiB` | `309 MiB` (`309 / 309`) | `154 MiB` | `+371 MiB` |
+| **EU** *(Europe)* | `512 MiB` | **`192 MiB`** (`192 / 192`) | `89 MiB` | `+230 MiB` |
+
+- **Stay `<= 192 MiB` per slot** so your OS installs cleanly on EU, 4A ADR, and NA cars alike.
+- **Keep logs, offline maps, media caches, and databases on a removable SD card or USB drive** — `mmcblk0p3` mounts **`ro` during driving** (see [`docs/HARDWARE_GUIDANCE.md §1`](HARDWARE_GUIDANCE.md#1-protect-the-soldered-internal-emmc-use-ram--removable-sdusb)).
 
 ---
 

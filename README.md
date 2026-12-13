@@ -30,14 +30,15 @@ Paste into **Claude Code**, **Codex**, or **Antigravity**:
 
 > "Clone `aeharding/mzd-kit` and read `docs/BUILD_AN_OS.md`. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume & FM tuner, and automatic backup camera safety. Test it locally in `mzd-vm`, verify it passes `mzd-check`, and pack a Live-USB folder I can copy onto a FAT32 thumb drive."
 
-*Supported Gen-1 Mazda models (2014–2023), **Try** from USB vs. ~2–3 s daily-driver **Install**, **Hold `Back`** recovery, and manual CLI commands live on **[aeharding.github.io/mzd-kit](https://aeharding.github.io/mzd-kit/)**.*
+*Supported Gen-1 Mazda models (2014–2023), **Try** from USB vs. ~2.0 s Path A `mmcblk0p3` daily-driver **Install**, [`mzd-boot` User Guide](docs/MZD_BOOT_GUIDE.md), and manual CLI commands live on **[aeharding.github.io/mzd-kit](https://aeharding.github.io/mzd-kit/)**.*
 
 ## Documentation
 
 | Guide | What's Inside |
 | --- | --- |
 | **[Live Docs & Showcase](https://aeharding.github.io/mzd-kit/)** | Interactive overview, supported cars, Car OS showcase, human capability catalog, and browsable API reference |
-| **[`docs/ONBOARDING.md`](docs/ONBOARDING.md)** | **Start here (4 Human Stories):** plain-English zero-brick guide, **Try** from USB vs. ~2–3 s **Install**, **Hold `Back`** crash recovery, and Zero-USB 0-byte-diff **Uninstall** |
+| **[`docs/ONBOARDING.md`](docs/ONBOARDING.md)** | **Start here (4 Human Stories):** plain-English zero-brick guide, **Try** from USB vs. ~2.0 s `mmcblk0p3` **Install**, **Hold `Back`** recovery, and 0-byte-diff **Uninstall** |
+| **[`docs/MZD_BOOT_GUIDE.md`](docs/MZD_BOOT_GUIDE.md)** | Standalone OS-agnostic `mzd-boot` guide (`Hold Back`, `★` default OS, live USB hotplug, ~5–15 s A/B swaps, Option 2A Uninstall & `MZD_RECOVERY/` power-cut safety) |
 | **[`docs/CAPABILITIES.md`](docs/CAPABILITIES.md)** | Plain-English capability catalog — what your OS and your Mazda can exchange, with honest verification status and known gaps |
 | **[`docs/BUILD_AN_OS.md`](docs/BUILD_AN_OS.md)** | Single entry point for humans & AI agents (starter template, capability map, `mzd-vm` → `mzd-check` → `mzd-pack`) |
 | **[`docs/PROTOCOL_V1.md`](docs/PROTOCOL_V1.md)** | Exact zero-JSON binary `/run/mzd/*` C-ABI (`sdk/include/mzd.h` & `mzd-protocol`) |
@@ -57,5 +58,5 @@ Paste into **Claude Code**, **Codex**, or **Antigravity**:
 
 ## Safety & License
 
-- **Unbrickable at the boot/USB boundary; full Linux root freedom above it:** Zero writes to Mazda's permanent factory bootloader chip, factory fuses, or Stock car settings (`mmcblk0p2`); universal **Hold `Back` while booting** Commander-only recovery and Zero-USB 0-byte-diff **Uninstall** back to 100% factory **Mazda Connect** ([`docs/ONBOARDING.md`](docs/ONBOARDING.md)); safe-by-default optional `mzdd` (automatic Reverse camera, parked USB OS popup, day/night brightness, watchdog, clean ACC-OFF) with true zero-interference opt-outs and a clean `libmzd` (`mzd-hal-mazda-gen1` / `mzdd-core`) direct-hardware boundary. Contributors must follow [`AGENTS.md`](AGENTS.md) and [`boot/docs/safety-invariants.md`](boot/docs/safety-invariants.md).
+- **Unbrickable at the boot/USB boundary; full Linux root freedom above it:** Zero writes to Mazda's permanent factory bootloader chip, factory fuses, or Stock car settings (`mmcblk0p2`); standalone `mzd-boot` + read-only `mmcblk0p3` A/B slots (`~2.0 s` `switch_root` or warm-`kexec`), universal **Hold `Back` while booting** Commander-only recovery (`★` default OS, `MZD_RECOVERY/` power-cut safety), and 0-byte-diff **Uninstall** back to 100% factory **Mazda Connect** ([`docs/MZD_BOOT_GUIDE.md`](docs/MZD_BOOT_GUIDE.md), [`docs/ONBOARDING.md`](docs/ONBOARDING.md)); safe-by-default optional `mzdd` (automatic Reverse camera, parked USB OS popup, day/night brightness, watchdog, clean ACC-OFF) with true zero-interference opt-outs and a clean `libmzd` (`mzd-hal-mazda-gen1` / `mzdd-core`) direct-hardware boundary. Contributors must follow [`AGENTS.md`](AGENTS.md) and [`boot/docs/safety-invariants.md`](boot/docs/safety-invariants.md).
 - **License:** **GNU GPL-3.0-or-later** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)).
