@@ -1,8 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! CLI for isolated opt-in Option A2 / Split-TOOB `/dev/ffx00` tool (Gate 2A/2B, #46/#53).
 
+use mzd_boot_layout::boot_state::SlotBootMode;
+use mzd_boot_layout::recovery::{
+    RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation, RecoveryStage,
+    load_recovery_journal,
+};
+use mzd_boot_layout::{
+    DiskGeometry, FSCK_RELFS_BIN, MKFS_RELFS_BIN, ShrinkPolicy, build_fsck_relfs_args,
+    build_mkfs_relfs_args,
+};
 use option_a2_ffx00::mzf1::{
     FactorySector0Source, Mzf1AnchorOutcome, resolve_factory_sector0_with_fallback,
+};
+use option_a2_ffx00::path_a::{
+    MzdBootPayloadSpec, PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions,
+    SlotOsInstallSpec, execute_path_a_ab_swap, execute_path_a_install_or_resume,
+    execute_path_a_uninstall_or_resume,
 };
 use option_a2_ffx00::pid1_helper::{
     DEFAULT_ACTION_ENV_PATH, execute_flash_helper_action, load_action_env, should_auto_run_pid1,
@@ -11,15 +25,19 @@ use option_a2_ffx00::preflight::{
     Boot1CanvasState, DEFAULT_GREENLIGHT_BOOT1_MAGICS, verify_bootloader_allowlist,
     verify_clean_canvas,
 };
+use option_a2_ffx00::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind};
 use option_a2_ffx00::sha256::Digest;
 use option_a2_ffx00::{
-    DEFAULT_LINUX7_CMDLINE, FFX00_TOTAL_BYTES, InstallOptions, RevertOptions, SplitInstallOptions,
-    WriteSafetyAuth, extract_stock_toob_image, inspect_target, install_option_a2,
-    install_split_toob, revert_to_factory, revert_to_factory_from_bytes, verify_option_a2,
-    verify_split_toob, write_atomic_regular_backup,
+    DEFAULT_LINUX7_CMDLINE, FFX00_TOTAL_BYTES, InstallOptions, OptionA2Error, RevertOptions,
+    SplitInstallOptions, WriteSafetyAuth, extract_stock_toob_image, inspect_target,
+    install_option_a2, install_split_toob, revert_to_factory, revert_to_factory_from_bytes,
+    verify_option_a2, verify_split_toob, write_atomic_regular_backup,
 };
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
 
 fn main() -> ExitCode {
     let argv0 = std::env::args().next();
@@ -42,6 +60,9 @@ fn main() -> ExitCode {
         "verify" => cmd_verify(&args[1..]),
         "revert" => cmd_revert(&args[1..]),
         "flash-helper-exec" => cmd_flash_helper_exec(&args[1..]),
+        "path-a-install" => cmd_path_a_install(&args[1..]),
+        "path-a-swap" => cmd_path_a_swap(&args[1..]),
+        "path-a-uninstall" => cmd_path_a_uninstall(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
             print_usage();
@@ -73,6 +94,20 @@ USAGE:
                             [--expected-stock-sha256 <HEX>] [--restore-erased-fill] [--scrub-boot1] [--dry-run]
                             [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
   option-a2-ffx00 flash-helper-exec --target <PATH> [--action-env <FILE>]
+                            [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
+  option-a2-ffx00 path-a-install --target <FFX00> --mbr-dev <MMCBLK0> --p1-dev <P1_DEV> --p1-dir <DIR>
+                            --p3-dev <P3_DEV> --p3-dir <DIR> --scratch-dir <DIR> --rootfs-dir <DIR>
+                            --os-name <NAME> [--os-version <VER>] --mzd-boot-kernel <FILE> --mzd-boot-initramfs <FILE>
+                            [--cmdline <STR>] [--boot1 <PATH>] [--boot-mode switch_root|kexec [--kexec-kernel <F> --kexec-dtb <F> [--kexec-initramfs <F>]]]
+                            [--min-scratch-bytes <N>] [--progress-file <PATH>]
+                            [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
+  option-a2-ffx00 path-a-swap --p3-dir <DIR> --rootfs-dir <DIR> --os-name <NAME> [--os-version <VER>]
+                            [--boot-mode switch_root|kexec [--kexec-kernel <F> --kexec-dtb <F> [--kexec-initramfs <F>]]] [--cmdline <STR>]
+                            [--target <FFX00> --mzd-boot-kernel <FILE> --mzd-boot-initramfs <FILE> [--boot1 <PATH>]]
+                            [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
+  option-a2-ffx00 path-a-uninstall --target <FFX00> --mbr-dev <MMCBLK0> --p1-dev <P1_DEV> --p1-dir <DIR>
+                            --p3-dir <DIR> --scratch-dir <DIR> --os-name <NAME> [--boot1 <PATH>]
+                            [--stock-toob-fallback <FILE>] [--min-scratch-bytes <N>] [--progress-file <PATH>]
                             [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]"
     );
 }
@@ -733,6 +768,948 @@ fn cmd_flash_helper_exec(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("GL_FLASH_HELPER_FAIL: {e}");
+            2
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+const CLI_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(target_os = "linux")]
+#[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+const CLI_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(not(target_os = "linux"))]
+const CLI_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(target_os = "linux")]
+mod linux_blkpg {
+    use super::OptionA2Error;
+    use std::ffi::{c_int, c_ulong, c_void};
+    use std::fs::File;
+    use std::os::unix::io::AsRawFd;
+
+    const BLKPG: c_ulong = 0x1269;
+    const BLKPG_ADD_PARTITION: c_int = 1;
+    const BLKPG_DEL_PARTITION: c_int = 2;
+    const ENXIO_ERRNO: i32 = 6;
+
+    unsafe extern "C" {
+        #[cfg(target_env = "musl")]
+        fn ioctl(fd: c_int, request: c_int, ...) -> c_int;
+        #[cfg(not(target_env = "musl"))]
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+
+    #[repr(C)]
+    struct BlkpgIoctlArg {
+        op: c_int,
+        flags: c_int,
+        datalen: c_int,
+        data: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct BlkpgPartition {
+        start: i64,
+        length: i64,
+        pno: c_int,
+        devname: [u8; 64],
+        volname: [u8; 64],
+    }
+
+    fn blkpg_op(file: &File, op: c_int, pno: i32, start_b: i64, len_b: i64) -> i32 {
+        let mut part = BlkpgPartition {
+            start: start_b,
+            length: len_b,
+            pno,
+            devname: [0u8; 64],
+            volname: [0u8; 64],
+        };
+        let mut arg = BlkpgIoctlArg {
+            op,
+            flags: 0,
+            datalen: std::mem::size_of::<BlkpgPartition>() as c_int,
+            data: (&mut part as *mut BlkpgPartition).cast::<c_void>(),
+        };
+        // SAFETY: Valid open block device fd and repr(C) BLKPG structs matching Linux UAPI.
+        #[cfg(target_env = "musl")]
+        let rc = unsafe { ioctl(file.as_raw_fd(), BLKPG as c_int, &mut arg) };
+        #[cfg(not(target_env = "musl"))]
+        let rc = unsafe { ioctl(file.as_raw_fd(), BLKPG, &mut arg) };
+        rc
+    }
+
+    fn decode_mbr_lba(entry: &[u8]) -> (u64, u64) {
+        let start = u64::from(u32::from_le_bytes([
+            entry[8], entry[9], entry[10], entry[11],
+        ]));
+        let count = u64::from(u32::from_le_bytes([
+            entry[12], entry[13], entry[14], entry[15],
+        ]));
+        (start, count)
+    }
+
+    /// Update ONLY `mmcblk0p1` and `mmcblk0p3` partition geometry in the live kernel via
+    /// `BLKPG_DEL_PARTITION` + `BLKPG_ADD_PARTITION` (supported since Linux 2.4 -> Stock 3.0.35
+    /// and 7.3.7!) without disturbing mounted `/dev/mmcblk0p2` (`/tmp/mnt/data_persist`).
+    pub fn sync_p1_p3_from_mbr(file: &File, mbr: &[u8; 512]) -> Result<(), OptionA2Error> {
+        let (p1_start, p1_count) = decode_mbr_lba(&mbr[446..462]);
+        let (p3_start, p3_count) = decode_mbr_lba(&mbr[478..494]);
+        if p1_count == 0 {
+            return Err(OptionA2Error::SafetyInterlock(
+                "refusing BLKPG sync with empty MBR p1".to_string(),
+            ));
+        }
+
+        // Remove stale p3 (ignore ONLY ENXIO when p3 did not exist before install; fail closed on EBUSY/etc.)
+        if blkpg_op(file, BLKPG_DEL_PARTITION, 3, 0, 0) != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ENXIO_ERRNO) {
+                return Err(OptionA2Error::Io(format!("BLKPG_DEL_PARTITION(p3): {err}")));
+            }
+        }
+
+        // Recreate p1 with new size (p1 must already be unmounted!)
+        if blkpg_op(file, BLKPG_DEL_PARTITION, 1, 0, 0) != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ENXIO_ERRNO) {
+                return Err(OptionA2Error::Io(format!("BLKPG_DEL_PARTITION(p1): {err}")));
+            }
+        }
+        let p1_start_b = i64::try_from(p1_start.saturating_mul(512))
+            .map_err(|_| OptionA2Error::InvalidInput("p1 start overflow".to_string()))?;
+        let p1_len_b = i64::try_from(p1_count.saturating_mul(512))
+            .map_err(|_| OptionA2Error::InvalidInput("p1 len overflow".to_string()))?;
+        if blkpg_op(file, BLKPG_ADD_PARTITION, 1, p1_start_b, p1_len_b) != 0 {
+            return Err(OptionA2Error::Io(format!(
+                "BLKPG_ADD_PARTITION(p1): {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        if p3_count > 0 {
+            let p3_start_b = i64::try_from(p3_start.saturating_mul(512))
+                .map_err(|_| OptionA2Error::InvalidInput("p3 start overflow".to_string()))?;
+            let p3_len_b = i64::try_from(p3_count.saturating_mul(512))
+                .map_err(|_| OptionA2Error::InvalidInput("p3 len overflow".to_string()))?;
+            if blkpg_op(file, BLKPG_ADD_PARTITION, 3, p3_start_b, p3_len_b) != 0 {
+                return Err(OptionA2Error::Io(format!(
+                    "BLKPG_ADD_PARTITION(p3): {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn json_escape_cli(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn clear_dir_contents(dir: &Path) -> Result<(), OptionA2Error> {
+    if !dir.exists() {
+        fs::create_dir_all(dir)
+            .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", dir.display())))?;
+        return Ok(());
+    }
+    for ent in fs::read_dir(dir)
+        .map_err(|e| OptionA2Error::Io(format!("read_dir {}: {e}", dir.display())))?
+    {
+        let ent = ent.map_err(|e| OptionA2Error::Io(format!("dir entry: {e}")))?;
+        let p = ent.path();
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| OptionA2Error::Io(format!("lstat {}: {e}", p.display())))?;
+        if meta.file_type().is_dir() {
+            fs::remove_dir_all(&p)
+                .map_err(|e| OptionA2Error::Io(format!("rm -rf {}: {e}", p.display())))?;
+        } else {
+            fs::remove_file(&p)
+                .map_err(|e| OptionA2Error::Io(format!("rm {}: {e}", p.display())))?;
+        }
+    }
+    Ok(())
+}
+
+fn run_checked_cmd(bin: &str, args: &[String], ctx: &str) -> Result<(), OptionA2Error> {
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .map_err(|e| OptionA2Error::Io(format!("{ctx}: exec {bin}: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(OptionA2Error::Io(format!(
+            "{ctx}: `{bin}` exited {}: {} {}",
+            out.status,
+            stdout.trim(),
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn find_mkfs_ext4_bin() -> &'static str {
+    for cand in ["/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4", "/sbin/mke2fs"] {
+        if Path::new(cand).is_file() {
+            return cand;
+        }
+    }
+    "mkfs.ext4"
+}
+
+fn is_path_mounted(dir: &Path) -> bool {
+    let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    let needle = dir.to_string_lossy();
+    mounts
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(needle.as_ref()))
+}
+
+fn mount_ext4_partition(dev: &Path, dir: &Path, ro: bool, ctx: &str) -> Result<(), OptionA2Error> {
+    fs::create_dir_all(dir)
+        .map_err(|err| OptionA2Error::Io(format!("mkdir {}: {err}", dir.display())))?;
+    let opts = if ro {
+        "ro,noatime,nodiratime,nosuid,nodev"
+    } else {
+        "rw,noatime,nodiratime,nosuid,nodev"
+    };
+    run_checked_cmd(
+        "mount",
+        &[
+            "-t".to_string(),
+            "ext4".to_string(),
+            "-o".to_string(),
+            opts.to_string(),
+            dev.to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+        ],
+        ctx,
+    )
+}
+
+fn ensure_unmounted(dir: &Path, ctx: &str) -> Result<(), OptionA2Error> {
+    if !is_path_mounted(dir) {
+        return Ok(());
+    }
+    run_checked_cmd("umount", &[dir.to_string_lossy().into_owned()], ctx)?;
+    if is_path_mounted(dir) {
+        return Err(OptionA2Error::SafetyInterlock(format!(
+            "{ctx}: {} remained mounted after umount (refusing destructive format)",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+struct StockPathAOps {
+    mbr_dev: PathBuf,
+    p1_dev: PathBuf,
+    p1_dir: PathBuf,
+    p3_dev: PathBuf,
+    p3_dir: PathBuf,
+    ffx00_path: PathBuf,
+    boot1_path: Option<PathBuf>,
+    auth: WriteSafetyAuth,
+    progress_file: Option<PathBuf>,
+}
+
+impl PathAOps for StockPathAOps {
+    fn disk_geometry(&self) -> DiskGeometry {
+        DiskGeometry::hardware_mmc04g()
+    }
+
+    fn read_mbr(&self) -> Result<[u8; 512], OptionA2Error> {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(CLI_O_NOFOLLOW)
+            .open(&self.mbr_dev)
+            .map_err(|e| OptionA2Error::Io(format!("open MBR {}: {e}", self.mbr_dev.display())))?;
+        let mut buf = [0u8; 512];
+        f.read_exact_at(&mut buf, 0)
+            .map_err(|e| OptionA2Error::Io(format!("read MBR {}: {e}", self.mbr_dev.display())))?;
+        Ok(buf)
+    }
+
+    fn write_mbr_and_verify(&mut self, mbr: &[u8; 512]) -> Result<(), OptionA2Error> {
+        if !self.auth.allow_regular_file {
+            if !self.auth.human_signoff_and_backup
+                || self.auth.confirmed_device_size != Some(FFX00_TOTAL_BYTES)
+            {
+                return Err(OptionA2Error::SafetyInterlock(
+                    "refusing live MBR write without --i-have-human-signoff-and-backup --confirm-device-size 22908928".to_string(),
+                ));
+            }
+            if self.mbr_dev != Path::new("/dev/mmcblk0") {
+                return Err(OptionA2Error::ForbiddenTarget(format!(
+                    "live Path A MBR target must be /dev/mmcblk0 (got {})",
+                    self.mbr_dev.display()
+                )));
+            }
+            // Fail closed if p1 or p3 cannot be cleanly unmounted before mutating MBR!
+            ensure_unmounted(&self.p1_dir, "pre-mbr-p1-umount")?;
+            ensure_unmounted(&self.p3_dir, "pre-mbr-p3-umount")?;
+        }
+
+        let meta = fs::symlink_metadata(&self.mbr_dev)
+            .map_err(|e| OptionA2Error::Io(format!("lstat MBR {}: {e}", self.mbr_dev.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(OptionA2Error::SafetyInterlock(format!(
+                "refusing symlinked MBR target {}",
+                self.mbr_dev.display()
+            )));
+        }
+        if !self.auth.allow_regular_file && !meta.file_type().is_block_device() {
+            return Err(OptionA2Error::SafetyInterlock(format!(
+                "MBR target {} is not a block device (pass --allow-regular-file for offline tests)",
+                self.mbr_dev.display()
+            )));
+        }
+
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(CLI_O_NOFOLLOW)
+            .open(&self.mbr_dev)
+            .map_err(|e| {
+                OptionA2Error::Io(format!("open RW MBR {}: {e}", self.mbr_dev.display()))
+            })?;
+        f.write_all_at(mbr, 0)
+            .map_err(|e| OptionA2Error::Io(format!("write MBR {}: {e}", self.mbr_dev.display())))?;
+        f.sync_all()
+            .map_err(|e| OptionA2Error::Io(format!("fsync MBR {}: {e}", self.mbr_dev.display())))?;
+        let mut rb = [0u8; 512];
+        f.read_exact_at(&mut rb, 0).map_err(|e| {
+            OptionA2Error::Io(format!("readback MBR {}: {e}", self.mbr_dev.display()))
+        })?;
+        if rb != *mbr {
+            return Err(OptionA2Error::IntegrityMismatch(
+                "512-byte MBR readback mismatch after write".to_string(),
+            ));
+        }
+
+        #[cfg(target_os = "linux")]
+        if !self.auth.allow_regular_file {
+            // Update p1 and p3 in live kernel via BLKPG without disturbing mounted mmcblk0p2!
+            linux_blkpg::sync_p1_p3_from_mbr(&f, mbr)?;
+        }
+        drop(f);
+        Ok(())
+    }
+
+    fn p1_dir(&self) -> &Path {
+        &self.p1_dir
+    }
+
+    fn p3_dir(&self) -> &Path {
+        &self.p3_dir
+    }
+
+    fn format_and_mount_p1(&mut self, _new_p1_sectors: u64) -> Result<(), OptionA2Error> {
+        if self.auth.allow_regular_file {
+            return clear_dir_contents(&self.p1_dir);
+        }
+        let dev_str = self.p1_dev.to_string_lossy();
+        let mkfs_args = build_mkfs_relfs_args(&dev_str)
+            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+        ensure_unmounted(&self.p1_dir, "format-p1-umount")?;
+        run_checked_cmd(MKFS_RELFS_BIN, &mkfs_args, "mkfs.relfs")?;
+        fs::create_dir_all(&self.p1_dir)
+            .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", self.p1_dir.display())))?;
+        run_checked_cmd(
+            "mount",
+            &[
+                "-t".to_string(),
+                "relfs".to_string(),
+                dev_str.into_owned(),
+                self.p1_dir.to_string_lossy().into_owned(),
+            ],
+            "mount-p1-relfs-rw",
+        )
+    }
+
+    fn fsck_p1(&mut self) -> Result<(), OptionA2Error> {
+        if self.auth.allow_regular_file {
+            return Ok(());
+        }
+        let dev_str = self.p1_dev.to_string_lossy();
+        let fsck_args = build_fsck_relfs_args(&dev_str, false)
+            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+        let _ = Command::new("sync").status();
+        ensure_unmounted(&self.p1_dir, "fsck-p1-umount")?;
+        run_checked_cmd(FSCK_RELFS_BIN, &fsck_args, "fsck.relfs")?;
+        run_checked_cmd(
+            "mount",
+            &[
+                "-t".to_string(),
+                "relfs".to_string(),
+                "-o".to_string(),
+                "ro".to_string(),
+                dev_str.into_owned(),
+                self.p1_dir.to_string_lossy().into_owned(),
+            ],
+            "mount-p1-relfs-ro-verify",
+        )
+    }
+
+    fn format_and_mount_p3(&mut self, _p3_sectors: u64) -> Result<(), OptionA2Error> {
+        if self.auth.allow_regular_file {
+            return clear_dir_contents(&self.p3_dir);
+        }
+        if self.p3_dev != Path::new("/dev/mmcblk0p3") {
+            return Err(OptionA2Error::ForbiddenTarget(format!(
+                "refusing mkfs.ext4 target outside /dev/mmcblk0p3 (got {})",
+                self.p3_dev.display()
+            )));
+        }
+        ensure_unmounted(&self.p3_dir, "format-p3-umount")?;
+        let mkfs_bin = find_mkfs_ext4_bin();
+        run_checked_cmd(
+            mkfs_bin,
+            &[
+                "-F".to_string(),
+                "-L".to_string(),
+                "MZD_BOOT".to_string(),
+                self.p3_dev.to_string_lossy().into_owned(),
+            ],
+            "mkfs.ext4",
+        )?;
+        fs::create_dir_all(&self.p3_dir)
+            .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", self.p3_dir.display())))?;
+        run_checked_cmd(
+            "mount",
+            &[
+                "-t".to_string(),
+                "ext4".to_string(),
+                "-o".to_string(),
+                "rw,noatime,nodiratime,nosuid,nodev".to_string(),
+                self.p3_dev.to_string_lossy().into_owned(),
+                self.p3_dir.to_string_lossy().into_owned(),
+            ],
+            "mount-p3-ext4-rw",
+        )
+    }
+
+    fn ffx00_path(&self) -> &Path {
+        &self.ffx00_path
+    }
+
+    fn boot1_path(&self) -> Option<&Path> {
+        self.boot1_path.as_deref()
+    }
+
+    fn write_auth(&self) -> WriteSafetyAuth {
+        self.auth
+    }
+
+    fn on_progress(
+        &mut self,
+        phase: PathAProgressPhase,
+        pct: u8,
+        eta: Option<&str>,
+        multi_minute_p1_copy: bool,
+    ) {
+        let eta_txt = eta.unwrap_or("");
+        println!(
+            "PATH_A_PROGRESS: phase={} pct={} eta={} multi_minute={}",
+            phase.label(),
+            pct.min(100),
+            eta_txt,
+            usize::from(multi_minute_p1_copy)
+        );
+        if let Some(ref pfile) = self.progress_file {
+            let tmp = pfile.with_extension(format!("tmp.{}", std::process::id()));
+            let payload = format!(
+                "{{\"phase\":\"{}\",\"pct\":{},\"eta\":\"{}\",\"multiMinute\":{}}}\n",
+                json_escape_cli(phase.label()),
+                pct.min(100),
+                json_escape_cli(eta_txt),
+                if multi_minute_p1_copy {
+                    "true"
+                } else {
+                    "false"
+                }
+            );
+            if let Ok(mut f) = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)
+            {
+                if f.write_all(payload.as_bytes()).is_ok() {
+                    let _ = fs::rename(&tmp, pfile);
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+}
+
+fn cmd_path_a_install(args: &[String]) -> i32 {
+    let mut target: Option<PathBuf> = None;
+    let mut mbr_dev = PathBuf::from("/dev/mmcblk0");
+    let mut p1_dev = PathBuf::from("/dev/mmcblk0p1");
+    let mut p1_dir = PathBuf::from("/tmp/mnt/resources");
+    let mut p3_dev = PathBuf::from("/dev/mmcblk0p3");
+    let mut p3_dir = PathBuf::from("/tmp/mzd-p3");
+    let mut scratch_dir: Option<PathBuf> = None;
+    let mut rootfs_dir: Option<PathBuf> = None;
+    let mut os_name = String::from("<unnamed>");
+    let mut os_version: Option<String> = None;
+    let mut boot_mode = SlotBootMode::SwitchRoot;
+    let mut kexec_kernel: Option<PathBuf> = None;
+    let mut kexec_dtb: Option<PathBuf> = None;
+    let mut kexec_initramfs: Option<PathBuf> = None;
+    let mut mb_kernel: Option<PathBuf> = None;
+    let mut mb_initramfs: Option<PathBuf> = None;
+    let mut cmdline = DEFAULT_LINUX7_CMDLINE.to_string();
+    let mut boot1: Option<PathBuf> = None;
+    let mut min_scratch_bytes = MIN_SCRATCH_FREE_BYTES;
+    let mut progress_file: Option<PathBuf> = None;
+    let mut auth = WriteSafetyAuth::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        let step: Result<(), String> = (|| {
+            match args[i].as_str() {
+                "--target" => target = Some(PathBuf::from(next_val(args, &mut i, "--target")?)),
+                "--mbr-dev" => mbr_dev = PathBuf::from(next_val(args, &mut i, "--mbr-dev")?),
+                "--p1-dev" => p1_dev = PathBuf::from(next_val(args, &mut i, "--p1-dev")?),
+                "--p1-dir" => p1_dir = PathBuf::from(next_val(args, &mut i, "--p1-dir")?),
+                "--p3-dev" => p3_dev = PathBuf::from(next_val(args, &mut i, "--p3-dev")?),
+                "--p3-dir" => p3_dir = PathBuf::from(next_val(args, &mut i, "--p3-dir")?),
+                "--scratch-dir" => {
+                    scratch_dir = Some(PathBuf::from(next_val(args, &mut i, "--scratch-dir")?))
+                }
+                "--rootfs-dir" => {
+                    rootfs_dir = Some(PathBuf::from(next_val(args, &mut i, "--rootfs-dir")?))
+                }
+                "--os-name" => os_name = next_val(args, &mut i, "--os-name")?,
+                "--os-version" => os_version = Some(next_val(args, &mut i, "--os-version")?),
+                "--boot-mode" => {
+                    let raw = next_val(args, &mut i, "--boot-mode")?;
+                    boot_mode = SlotBootMode::parse(&raw)
+                        .ok_or_else(|| format!("invalid --boot-mode `{raw}`"))?;
+                }
+                "--kexec-kernel" => {
+                    kexec_kernel = Some(PathBuf::from(next_val(args, &mut i, "--kexec-kernel")?))
+                }
+                "--kexec-dtb" => {
+                    kexec_dtb = Some(PathBuf::from(next_val(args, &mut i, "--kexec-dtb")?))
+                }
+                "--kexec-initramfs" => {
+                    kexec_initramfs =
+                        Some(PathBuf::from(next_val(args, &mut i, "--kexec-initramfs")?))
+                }
+                "--mzd-boot-kernel" => {
+                    mb_kernel = Some(PathBuf::from(next_val(args, &mut i, "--mzd-boot-kernel")?))
+                }
+                "--mzd-boot-initramfs" => {
+                    mb_initramfs = Some(PathBuf::from(next_val(
+                        args,
+                        &mut i,
+                        "--mzd-boot-initramfs",
+                    )?))
+                }
+                "--cmdline" => cmdline = next_val(args, &mut i, "--cmdline")?,
+                "--boot1" => boot1 = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?)),
+                "--min-scratch-bytes" => {
+                    let raw = next_val(args, &mut i, "--min-scratch-bytes")?;
+                    min_scratch_bytes = raw
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --min-scratch-bytes `{raw}`"))?;
+                }
+                "--progress-file" => {
+                    progress_file = Some(PathBuf::from(next_val(args, &mut i, "--progress-file")?))
+                }
+                "--allow-regular-file" => auth.allow_regular_file = true,
+                "--i-have-human-signoff-and-backup" => auth.human_signoff_and_backup = true,
+                "--confirm-device-size" => {
+                    let raw = next_val(args, &mut i, "--confirm-device-size")?;
+                    auth.confirmed_device_size = Some(
+                        raw.parse::<u64>()
+                            .map_err(|_| format!("invalid --confirm-device-size `{raw}`"))?,
+                    );
+                }
+                other => return Err(format!("unknown argument `{other}`")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = step {
+            eprintln!("PATH_A_INSTALL_FAIL: {e}");
+            return 1;
+        }
+        i += 1;
+    }
+
+    let (Some(ffx00_path), Some(scratch_dir), Some(rootfs_source_dir), Some(mb_k), Some(mb_ir)) =
+        (target, scratch_dir, rootfs_dir, mb_kernel, mb_initramfs)
+    else {
+        eprintln!(
+            "PATH_A_INSTALL_FAIL: --target, --scratch-dir, --rootfs-dir, --mzd-boot-kernel, and --mzd-boot-initramfs are required"
+        );
+        return 1;
+    };
+
+    let mut ops = StockPathAOps {
+        mbr_dev,
+        p1_dev,
+        p1_dir,
+        p3_dev,
+        p3_dir,
+        ffx00_path,
+        boot1_path: boot1,
+        auth,
+        progress_file,
+    };
+    let opts = PathAInstallOptions {
+        scratch_dir,
+        scratch_kind: ScratchMediaKind::UsbDrive,
+        min_scratch_free_bytes: min_scratch_bytes,
+        policy: ShrinkPolicy::default(),
+        os_spec: SlotOsInstallSpec {
+            os_name,
+            os_version,
+            boot_mode,
+            rootfs_source_dir,
+            kexec_kernel,
+            kexec_dtb,
+            kexec_initramfs,
+            cmdline: Some(cmdline.clone()),
+        },
+        mzd_boot_payload: MzdBootPayloadSpec {
+            kernel_zimage_dtb: mb_k,
+            initramfs_cpio: mb_ir,
+            cmdline,
+            expected_stock_sha256: None,
+        },
+        stop_after_stage_for_test: None,
+    };
+
+    if !auth.allow_regular_file {
+        let jpath = opts
+            .scratch_dir
+            .join(RECOVERY_DIR_NAME)
+            .join(RECOVERY_JOURNAL_FILE);
+        if jpath.is_file()
+            && let Ok(j) = load_recovery_journal(&jpath)
+            && j.operation == RecoveryOperation::Install
+            && matches!(
+                j.stage,
+                RecoveryStage::InstallP3Populated | RecoveryStage::InstallMzdBootFlashed
+            )
+            && !is_path_mounted(&ops.p3_dir)
+            && let Err(e) =
+                mount_ext4_partition(&ops.p3_dev, &ops.p3_dir, false, "resume-mount-p3-ext4-rw")
+        {
+            eprintln!("PATH_A_INSTALL_FAIL: {e}");
+            return 2;
+        }
+    }
+
+    match execute_path_a_install_or_resume(&mut ops, &opts) {
+        Ok(rep) => {
+            if !auth.allow_regular_file {
+                let _ = Command::new("sync").status();
+                if let Err(e) = ensure_unmounted(&ops.p3_dir, "post-install-p3-umount") {
+                    eprintln!("PATH_A_INSTALL_FAIL: {e}");
+                    return 2;
+                }
+            }
+            println!(
+                "PATH_A_INSTALL_OK: resumed={} slot={} p3_start={} p3_sectors={} p1_tree_sha256={} mzd_boot_sha256={} recovery_cleaned={}",
+                rep.resumed_from.map(|s| s.as_str()).unwrap_or("none"),
+                rep.slot_installed.as_str(),
+                rep.p3_start_sector,
+                rep.p3_sectors,
+                rep.p1_tree_sha256,
+                rep.mzd_boot_flash.mzd_boot_sha256,
+                usize::from(rep.recovery_cleaned),
+            );
+            0
+        }
+        Err(e) => {
+            if !auth.allow_regular_file {
+                let _ = Command::new("sync").status();
+                let _ = ensure_unmounted(&ops.p3_dir, "err-install-p3-umount");
+            }
+            eprintln!("PATH_A_INSTALL_FAIL: {e}");
+            2
+        }
+    }
+}
+
+fn cmd_path_a_swap(args: &[String]) -> i32 {
+    let mut p3_dir: Option<PathBuf> = None;
+    let mut rootfs_dir: Option<PathBuf> = None;
+    let mut os_name = String::from("<unnamed>");
+    let mut os_version: Option<String> = None;
+    let mut boot_mode = SlotBootMode::SwitchRoot;
+    let mut kexec_kernel: Option<PathBuf> = None;
+    let mut kexec_dtb: Option<PathBuf> = None;
+    let mut kexec_initramfs: Option<PathBuf> = None;
+    let mut cmdline: Option<String> = None;
+    let mut target: Option<PathBuf> = None;
+    let mut mb_kernel: Option<PathBuf> = None;
+    let mut mb_initramfs: Option<PathBuf> = None;
+    let mut boot1: Option<PathBuf> = None;
+    let mut auth = WriteSafetyAuth::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        let step: Result<(), String> = (|| {
+            match args[i].as_str() {
+                "--p3-dir" => p3_dir = Some(PathBuf::from(next_val(args, &mut i, "--p3-dir")?)),
+                "--rootfs-dir" => {
+                    rootfs_dir = Some(PathBuf::from(next_val(args, &mut i, "--rootfs-dir")?))
+                }
+                "--os-name" => os_name = next_val(args, &mut i, "--os-name")?,
+                "--os-version" => os_version = Some(next_val(args, &mut i, "--os-version")?),
+                "--boot-mode" => {
+                    let raw = next_val(args, &mut i, "--boot-mode")?;
+                    boot_mode = SlotBootMode::parse(&raw)
+                        .ok_or_else(|| format!("invalid --boot-mode `{raw}`"))?;
+                }
+                "--kexec-kernel" => {
+                    kexec_kernel = Some(PathBuf::from(next_val(args, &mut i, "--kexec-kernel")?))
+                }
+                "--kexec-dtb" => {
+                    kexec_dtb = Some(PathBuf::from(next_val(args, &mut i, "--kexec-dtb")?))
+                }
+                "--kexec-initramfs" => {
+                    kexec_initramfs =
+                        Some(PathBuf::from(next_val(args, &mut i, "--kexec-initramfs")?))
+                }
+                "--cmdline" => cmdline = Some(next_val(args, &mut i, "--cmdline")?),
+                "--target" => target = Some(PathBuf::from(next_val(args, &mut i, "--target")?)),
+                "--mzd-boot-kernel" => {
+                    mb_kernel = Some(PathBuf::from(next_val(args, &mut i, "--mzd-boot-kernel")?))
+                }
+                "--mzd-boot-initramfs" => {
+                    mb_initramfs = Some(PathBuf::from(next_val(
+                        args,
+                        &mut i,
+                        "--mzd-boot-initramfs",
+                    )?))
+                }
+                "--boot1" => boot1 = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?)),
+                "--allow-regular-file" => auth.allow_regular_file = true,
+                "--i-have-human-signoff-and-backup" => auth.human_signoff_and_backup = true,
+                "--confirm-device-size" => {
+                    let raw = next_val(args, &mut i, "--confirm-device-size")?;
+                    auth.confirmed_device_size = Some(
+                        raw.parse::<u64>()
+                            .map_err(|_| format!("invalid --confirm-device-size `{raw}`"))?,
+                    );
+                }
+                other => return Err(format!("unknown argument `{other}`")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = step {
+            eprintln!("PATH_A_SWAP_FAIL: {e}");
+            return 1;
+        }
+        i += 1;
+    }
+
+    let (Some(p3_dir), Some(rootfs_source_dir)) = (p3_dir, rootfs_dir) else {
+        eprintln!("PATH_A_SWAP_FAIL: --p3-dir and --rootfs-dir are required");
+        return 1;
+    };
+
+    let os_spec = SlotOsInstallSpec {
+        os_name,
+        os_version,
+        boot_mode,
+        rootfs_source_dir,
+        kexec_kernel,
+        kexec_dtb,
+        kexec_initramfs,
+        cmdline: cmdline.clone(),
+    };
+    let mb_spec_opt = match (target.as_ref(), mb_kernel, mb_initramfs) {
+        (Some(_), Some(k), Some(ir)) => Some(MzdBootPayloadSpec {
+            kernel_zimage_dtb: k,
+            initramfs_cpio: ir,
+            cmdline: cmdline.unwrap_or_else(|| DEFAULT_LINUX7_CMDLINE.to_string()),
+            expected_stock_sha256: None,
+        }),
+        _ => None,
+    };
+    let mb_tuple = match (target.as_deref(), mb_spec_opt.as_ref()) {
+        (Some(t), Some(spec)) => Some((t, spec, boot1.as_deref(), auth)),
+        _ => None,
+    };
+
+    match execute_path_a_ab_swap(&p3_dir, &os_spec, mb_tuple) {
+        Ok(rep) => {
+            let mb_skipped = rep
+                .mzd_boot_flash
+                .as_ref()
+                .map(|f| usize::from(f.skipped_identical))
+                .unwrap_or(1);
+            println!(
+                "PATH_A_SWAP_OK: prev_slot={} target_slot={} default_os={} rootfs_sha256={} mzd_boot_skipped={}",
+                rep.previous_active_slot.as_str(),
+                rep.target_slot.as_str(),
+                rep.default_os.as_str(),
+                rep.rootfs_sha256,
+                mb_skipped,
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("PATH_A_SWAP_FAIL: {e}");
+            2
+        }
+    }
+}
+
+fn cmd_path_a_uninstall(args: &[String]) -> i32 {
+    let mut target: Option<PathBuf> = None;
+    let mut mbr_dev = PathBuf::from("/dev/mmcblk0");
+    let mut p1_dev = PathBuf::from("/dev/mmcblk0p1");
+    let mut p1_dir = PathBuf::from("/tmp/mnt/resources");
+    let mut p3_dir = PathBuf::from("/tmp/mzd-p3");
+    let mut scratch_dir: Option<PathBuf> = None;
+    let mut os_name = String::from("<unnamed>");
+    let mut boot1: Option<PathBuf> = None;
+    let mut stock_toob_fallback: Option<PathBuf> = None;
+    let mut min_scratch_bytes = MIN_SCRATCH_FREE_BYTES;
+    let mut progress_file: Option<PathBuf> = None;
+    let mut auth = WriteSafetyAuth::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        let step: Result<(), String> = (|| {
+            match args[i].as_str() {
+                "--target" => target = Some(PathBuf::from(next_val(args, &mut i, "--target")?)),
+                "--mbr-dev" => mbr_dev = PathBuf::from(next_val(args, &mut i, "--mbr-dev")?),
+                "--p1-dev" => p1_dev = PathBuf::from(next_val(args, &mut i, "--p1-dev")?),
+                "--p1-dir" => p1_dir = PathBuf::from(next_val(args, &mut i, "--p1-dir")?),
+                "--p3-dir" => p3_dir = PathBuf::from(next_val(args, &mut i, "--p3-dir")?),
+                "--scratch-dir" => {
+                    scratch_dir = Some(PathBuf::from(next_val(args, &mut i, "--scratch-dir")?))
+                }
+                "--os-name" => os_name = next_val(args, &mut i, "--os-name")?,
+                "--boot1" => boot1 = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?)),
+                "--stock-toob-fallback" => {
+                    stock_toob_fallback = Some(PathBuf::from(next_val(
+                        args,
+                        &mut i,
+                        "--stock-toob-fallback",
+                    )?))
+                }
+                "--min-scratch-bytes" => {
+                    let raw = next_val(args, &mut i, "--min-scratch-bytes")?;
+                    min_scratch_bytes = raw
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --min-scratch-bytes `{raw}`"))?;
+                }
+                "--progress-file" => {
+                    progress_file = Some(PathBuf::from(next_val(args, &mut i, "--progress-file")?))
+                }
+                "--allow-regular-file" => auth.allow_regular_file = true,
+                "--i-have-human-signoff-and-backup" => auth.human_signoff_and_backup = true,
+                "--confirm-device-size" => {
+                    let raw = next_val(args, &mut i, "--confirm-device-size")?;
+                    auth.confirmed_device_size = Some(
+                        raw.parse::<u64>()
+                            .map_err(|_| format!("invalid --confirm-device-size `{raw}`"))?,
+                    );
+                }
+                other => return Err(format!("unknown argument `{other}`")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = step {
+            eprintln!("PATH_A_UNINSTALL_FAIL: {e}");
+            return 1;
+        }
+        i += 1;
+    }
+
+    let (Some(ffx00_path), Some(scratch_dir)) = (target, scratch_dir) else {
+        eprintln!("PATH_A_UNINSTALL_FAIL: --target and --scratch-dir are required");
+        return 1;
+    };
+
+    let mut ops = StockPathAOps {
+        mbr_dev,
+        p1_dev,
+        p1_dir,
+        p3_dev: PathBuf::from("/dev/mmcblk0p3"),
+        p3_dir,
+        ffx00_path,
+        boot1_path: boot1,
+        auth,
+        progress_file,
+    };
+    let opts = PathAUninstallOptions {
+        scratch_dir,
+        scratch_kind: ScratchMediaKind::UsbDrive,
+        min_scratch_free_bytes: min_scratch_bytes,
+        os_name,
+        expected_stock_sha256: None,
+        stock_toob_fallback,
+        stop_after_stage_for_test: None,
+    };
+
+    if !auth.allow_regular_file {
+        let jpath = opts
+            .scratch_dir
+            .join(RECOVERY_DIR_NAME)
+            .join(RECOVERY_JOURNAL_FILE);
+        if !jpath.is_file()
+            && !is_path_mounted(&ops.p3_dir)
+            && ops.p3_dev.exists()
+            && let Err(e) =
+                mount_ext4_partition(&ops.p3_dev, &ops.p3_dir, true, "pre-uninstall-mount-p3-ro")
+        {
+            eprintln!("PATH_A_UNINSTALL_FAIL: {e}");
+            return 2;
+        }
+    }
+
+    match execute_path_a_uninstall_or_resume(&mut ops, &opts) {
+        Ok(rep) => {
+            if !auth.allow_regular_file {
+                let _ = Command::new("sync").status();
+                let _ = ensure_unmounted(&ops.p3_dir, "post-uninstall-p3-umount");
+            }
+            println!(
+                "PATH_A_UNINSTALL_OK: resumed={} p1_tree_sha256={} mbr_sha256={} sector0_sha256={} boot1_scrubbed={} recovery_cleaned={}",
+                rep.resumed_from.map(|s| s.as_str()).unwrap_or("none"),
+                rep.restored_p1_tree_sha256,
+                rep.restored_mbr_sha256,
+                rep.restored_sector0_sha256,
+                usize::from(rep.boot1_scrubbed),
+                usize::from(rep.recovery_cleaned),
+            );
+            0
+        }
+        Err(e) => {
+            if !auth.allow_regular_file {
+                let _ = Command::new("sync").status();
+                let _ = ensure_unmounted(&ops.p3_dir, "err-uninstall-p3-umount");
+            }
+            eprintln!("PATH_A_UNINSTALL_FAIL: {e}");
             2
         }
     }

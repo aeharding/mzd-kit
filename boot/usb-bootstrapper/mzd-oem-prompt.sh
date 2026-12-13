@@ -64,46 +64,80 @@ file_size_bytes() {
     wc -c < "$1" 2>/dev/null | tr -d ' \t\r\n'
 }
 
+# Portable POSIX liveness check rejecting exited zombie ('Z') background children
+# (since `kill -0` returns 0 on unwaited zombies on Linux and macOS!).
+pid_alive() {
+    p="$1"
+    [ -n "$p" ] || return 1
+    kill -0 "$p" 2>/dev/null || return 1
+    if [ -r "/proc/${p}/stat" ]; then
+        st=$(awk '{ sub(/.*\)[[:space:]]*/, ""); print $1; exit }' "/proc/${p}/stat" 2>/dev/null || true)
+        [ "$st" != "Z" ] || return 1
+    elif command -v ps >/dev/null 2>&1; then
+        st=$(ps -o stat= -p "$p" 2>/dev/null | tr -d ' \t\r\n' || true)
+        case "$st" in
+            ""|Z*) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
 # FMVSS 111 Reverse check (returns 0 = Reverse engaged / fail-closed, 1 = NOT in Reverse).
+# Exact polarity parity with mzd-bootstrap-hook.sh::is_reverse_clear & mzd-carrier:
+#   - Stock `/sys/class/gpio/Reverse/value` & `/sys/devices/virtual/gpio/Reverse/value`: active_low=1
+#   - Hardware `/sys/class/gpio/gpio43/value`: active_low=0 (honors sibling `active_low` if readable)
+#   - Fails CLOSED (`return 0`) on corrupt values, and on live CMU (`fail_closed=1`) if missing!
 is_reverse_engaged() {
     rev_override="${1:-}"
     rev_root="${2:-/}"
+    rev_fail_closed="${3:-1}"
     rev_prefix="${rev_root%/}"
     if [ -n "$rev_override" ]; then
-        if [ ! -r "$rev_override" ]; then
+        gpio_cands="$rev_override"
+    else
+        gpio_cands="${rev_prefix}/sys/class/gpio/Reverse/value ${rev_prefix}/sys/devices/virtual/gpio/Reverse/value ${rev_prefix}/sys/class/gpio/gpio43/value"
+    fi
+    found_any=0
+    for gval in $gpio_cands; do
+        [ -r "$gval" ] || continue
+        found_any=1
+        raw_val=$(head -n 1 "$gval" 2>/dev/null | tr -d ' \t\r\n' || true)
+        case "$raw_val" in
+            0|1) ;;
+            *) return 0 ;;
+        esac
+        gdir=$(dirname "$gval")
+        al_file="${gdir}/active_low"
+        active_low=""
+        if [ -r "$al_file" ]; then
+            al_raw=$(head -n 1 "$al_file" 2>/dev/null | tr -d ' \t\r\n' || true)
+            case "$al_raw" in
+                0|1) active_low="$al_raw" ;;
+                *) return 0 ;;
+            esac
+        else
+            gparent=$(basename "$gdir")
+            case "$gparent" in
+                gpio[0-9]*)
+                    gnum=${gparent#gpio}
+                    case "$gnum" in
+                        ""|*[!0-9]*) active_low=1 ;;
+                        *) active_low=0 ;;
+                    esac
+                    ;;
+                *) active_low=1 ;;
+            esac
+        fi
+        if [ "$active_low" = "1" ]; then
+            [ "$raw_val" = "1" ] && return 1
+            return 0
+        else
+            [ "$raw_val" = "0" ] && return 1
             return 0
         fi
-        rv=$(head -n 1 "$rev_override" 2>/dev/null | tr -d ' \t\r\n' || true)
-        # Stock /sys/class/gpio/Reverse/value is active-low ('0'=Reverse);
-        # allow explicit '1'/'true' on gpio43 or override path ending in gpio43/value.
-        case "$rev_override" in
-            *gpio43/value|*reverse-active)
-                case "$rv" in
-                    0|false|off) return 1 ;;
-                    *) return 0 ;;
-                esac
-                ;;
-            *)
-                case "$rv" in
-                    1|false|off) return 1 ;;
-                    *) return 0 ;;
-                esac
-                ;;
-        esac
-    fi
-    if [ -r "${rev_prefix}/sys/class/gpio/Reverse/value" ]; then
-        rv=$(head -n 1 "${rev_prefix}/sys/class/gpio/Reverse/value" 2>/dev/null | tr -d ' \t\r\n' || true)
-        case "$rv" in
-            1) return 1 ;;
-            *) return 0 ;;
-        esac
-    fi
-    if [ -r "${rev_prefix}/sys/class/gpio/gpio43/value" ]; then
-        rv=$(head -n 1 "${rev_prefix}/sys/class/gpio/gpio43/value" 2>/dev/null | tr -d ' \t\r\n' || true)
-        case "$rv" in
-            0) return 1 ;;
-            *) return 0 ;;
-        esac
+    done
+    if [ "$found_any" -eq 0 ] && [ "$rev_fail_closed" = "1" ]; then
+        return 0
     fi
     return 1
 }
@@ -197,11 +231,12 @@ run_http_handler() {
         *\?*) query="${target#*\?}" ;;
     esac
 
-    # Parse query parameters strictly (t, a, m).
+    # Parse query parameters strictly (t, a, m) with noglob (`set -f`) to prevent expansion.
     q_tok=""
     q_act=""
     q_mov="0"
     old_ifs="$IFS"
+    set -f
     IFS='&'
     for kv in $query; do
         case "$kv" in
@@ -211,6 +246,7 @@ run_http_handler() {
         esac
     done
     IFS="$old_ifs"
+    set +f
 
     if [ "$q_tok" != "$exp_tok" ]; then
         http_reply 403 "Forbidden" "application/json" '{"ok":false,"error":"unauthorized"}'
@@ -239,11 +275,22 @@ run_http_handler() {
                 alive="false"
             elif [ -f "$h_work/usb_dir" ] && [ ! -L "$h_work/usb_dir" ]; then
                 u_dir=$(head -n 1 "$h_work/usb_dir" 2>/dev/null || true)
-                if [ -z "$u_dir" ] || [ ! -f "$u_dir/cmu-boot.toml" ]; then
+                if [ -z "$u_dir" ] || [ ! -d "$u_dir" ]; then
                     alive="false"
+                elif [ ! -f "$h_work/choice" ]; then
+                    if [ ! -f "$u_dir/cmu-boot.toml" ] && [ ! -f "$u_dir/MZD_RECOVERY/journal.toml" ]; then
+                        alive="false"
+                    fi
                 fi
             fi
-            http_reply 200 "OK" "application/json" "{\"ok\":true,\"alive\":${alive},\"rebooting\":${rebooting}}"
+            prog_frag=""
+            if [ -f "$h_work/progress.json" ] && [ ! -L "$h_work/progress.json" ]; then
+                p_line=$(head -n 1 "$h_work/progress.json" 2>/dev/null | tr -d '\r\n' || true)
+                case "$p_line" in
+                    \{*\}) prog_frag=",\"progress\":${p_line}" ;;
+                esac
+            fi
+            http_reply 200 "OK" "application/json" "{\"ok\":true,\"alive\":${alive},\"rebooting\":${rebooting}${prog_frag}}"
             ;;
         /choose)
             case "$q_mov" in
@@ -256,12 +303,14 @@ run_http_handler() {
             h_root="/"
             h_rev=""
             h_volt=""
+            h_rev_fc="1"
             if [ -f "$h_work/ctx.env" ] && [ ! -L "$h_work/ctx.env" ]; then
                 while IFS= read -r cl || [ -n "$cl" ]; do
                     case "$cl" in
                         ROOT=*) h_root="${cl#ROOT=}" ;;
                         REV=*) h_rev="${cl#REV=}" ;;
                         VOLT=*) h_volt="${cl#VOLT=}" ;;
+                        REV_FAIL_CLOSED=*) h_rev_fc="${cl#REV_FAIL_CLOSED=}" ;;
                     esac
                 done < "$h_work/ctx.env"
             fi
@@ -273,7 +322,12 @@ run_http_handler() {
                     fi
                     ;;
                 try)
-                    if is_reverse_engaged "$h_rev" "$h_root"; then
+                    if [ "$q_mov" != "0" ]; then
+                        http_reply 200 "OK" "application/json" \
+                            '{"ok":false,"title":"Vehicle must be parked","message":"Stop the car and shift into Park before starting."}'
+                        return 0
+                    fi
+                    if is_reverse_engaged "$h_rev" "$h_root" "$h_rev_fc"; then
                         http_reply 200 "OK" "application/json" \
                             '{"ok":false,"title":"Cannot start","message":"Shift out of Reverse and try again."}'
                         return 0
@@ -283,15 +337,15 @@ run_http_handler() {
                         printf '%s\n' "try" > "$h_work/choice.tmp" && mv "$h_work/choice.tmp" "$h_work/choice" 2>/dev/null || true
                     fi
                     ;;
-                install)
+                install|resume)
                     if [ "$q_mov" != "0" ]; then
                         http_reply 200 "OK" "application/json" \
-                            '{"ok":false,"title":"Vehicle must be parked","message":"Stop the car and shift into Park before installing."}'
+                            '{"ok":false,"title":"Vehicle must be parked","message":"Stop the car and shift into Park before continuing."}'
                         return 0
                     fi
-                    if is_reverse_engaged "$h_rev" "$h_root"; then
+                    if is_reverse_engaged "$h_rev" "$h_root" "$h_rev_fc"; then
                         http_reply 200 "OK" "application/json" \
-                            '{"ok":false,"title":"Cannot install","message":"Shift out of Reverse and into Park before installing."}'
+                            '{"ok":false,"title":"Cannot continue","message":"Shift out of Reverse and into Park before continuing."}'
                         return 0
                     fi
                     if ! check_battery_voltage "$h_volt" "$h_root"; then
@@ -299,9 +353,9 @@ run_http_handler() {
                             '{"ok":false,"title":"Battery voltage too low","message":"Start the engine and try again."}'
                         return 0
                     fi
-                    http_reply 200 "OK" "application/json" '{"ok":true,"choice":"install"}'
+                    http_reply 200 "OK" "application/json" "{\"ok\":true,\"choice\":\"${q_act}\"}"
                     if (set -C; : > "$h_work/choice.lock") 2>/dev/null; then
-                        printf '%s\n' "install" > "$h_work/choice.tmp" && mv "$h_work/choice.tmp" "$h_work/choice" 2>/dev/null || true
+                        printf '%s\n' "$q_act" > "$h_work/choice.tmp" && mv "$h_work/choice.tmp" "$h_work/choice" 2>/dev/null || true
                     fi
                     ;;
                 *)
@@ -331,7 +385,6 @@ USE_ROOT=0
 NO_REMOUNT=0
 NO_REBOOT=0
 WORK_DIR=""
-OWN_WORK_DIR=1
 LOCK_DIR=""
 BOOTSTRAP_CLI=""
 BOOTSTRAP_HOOK=""
@@ -357,7 +410,6 @@ while [ $# -gt 0 ]; do
         --work-dir)
             [ $# -ge 2 ] || { echo "ERROR: --work-dir requires a path" >&2; exit 2; }
             WORK_DIR="$2"
-            OWN_WORK_DIR=0
             shift 2
             ;;
         --lock-dir)
@@ -431,10 +483,17 @@ if [ "$USE_ROOT" -eq 0 ]; then
     VOLT_OVERRIDE=""
     FFX00_DEV="/dev/ffx00"
     BOOT1_DEV="/dev/mmcblk0boot1"
+    MBR_DEV="/dev/mmcblk0"
+    P1_DEV="/dev/mmcblk0p1"
+    P1_DIR="/tmp/mnt/resources"
+    P3_DEV="/dev/mmcblk0p3"
+    P3_DIR="/tmp/mzd-p3"
+    MIN_SCRATCH_BYTES="3221225472"
     MOCK_CHOICE=""
     MOCK_MOVING="0"
     REBOOT_CMD=""
     OPERA_WAIT_S=30
+    REV_FAIL_CLOSED="1"
 else
     DBUS_SEND_BIN="${MZD_OEM_DBUS_SEND:-}"
     DBUS_SOCKET="${MZD_OEM_DBUS_SOCKET:-${ROOT_PREFIX}/tmp/dbus_hmi_socket}"
@@ -444,11 +503,111 @@ else
     VOLT_OVERRIDE="${MZD_OEM_VOLTAGE_FILE:-}"
     FFX00_DEV="${MZD_OEM_FFX00_TARGET:-}"
     BOOT1_DEV="${MZD_OEM_BOOT1_TARGET:-}"
+    MBR_DEV="${MZD_OEM_MBR_TARGET:-}"
+    P1_DEV="${MZD_OEM_P1_TARGET:-/dev/mmcblk0p1}"
+    P1_DIR="${MZD_OEM_P1_DIR:-}"
+    P3_DEV="${MZD_OEM_P3_TARGET:-}"
+    P3_DIR="${MZD_OEM_P3_DIR:-}"
+    MIN_SCRATCH_BYTES="${MZD_OEM_MIN_SCRATCH_BYTES:-1048576}"
     MOCK_CHOICE="${MZD_OEM_MOCK_CHOICE:-}"
     MOCK_MOVING="${MZD_OEM_MOCK_MOVING:-0}"
     REBOOT_CMD="${MZD_USB_REBOOT_CMD:-}"
     OPERA_WAIT_S="${MZD_OEM_OPERA_WAIT_S:-0}"
+    REV_FAIL_CLOSED="${MZD_OEM_REV_FAIL_CLOSED:-0}"
 fi
+
+LOG_FILE=""
+RAM_LOG=""
+TCPSVD_PID=""
+USB_TRY_REMOUNTED=0
+P3_MOUNTED_BY_PROMPT=0
+
+mount_has_opt() {
+    target="$1"
+    opt="$2"
+    [ -r /proc/mounts ] || return 1
+    awk -v m="$target" -v o="$opt" '
+        $2 == m {
+            n = split($4, a, ",")
+            for (i = 1; i <= n; i++) if (a[i] == o) { found = 1; exit }
+        }
+        END { exit(found ? 0 : 1) }
+    ' /proc/mounts 2>/dev/null
+}
+
+log_msg() {
+    printf '%s\n' "$1"
+    if [ -n "$RAM_LOG" ] && [ ! -L "$RAM_LOG" ]; then
+        printf '%s\n' "$1" >> "$RAM_LOG" 2>/dev/null || true
+    fi
+}
+
+flush_usb_log() {
+    [ -n "$RAM_LOG" ] && [ -s "$RAM_LOG" ] && [ ! -L "$RAM_LOG" ] || return 0
+    [ -n "$USB_DIR" ] && [ -d "$USB_DIR" ] && [ ! -L "$USB_DIR" ] || return 0
+    [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ ! -d "$LOG_FILE" ] || return 0
+
+    usb_remounted=0
+    usb_is_ro=0
+    if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && [ -r /proc/mounts ]; then
+        case "$USB_DIR" in
+            /tmp/mnt/sd[a-d]1)
+                if mount_has_opt "$USB_DIR" "ro"; then
+                    usb_is_ro=1
+                fi
+                ;;
+        esac
+    fi
+    if [ "$usb_is_ro" -eq 1 ]; then
+        if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
+            usb_remounted=1
+        fi
+    fi
+    if [ ! -L "$LOG_FILE" ] && [ ! -d "$LOG_FILE" ]; then
+        { cat "$RAM_LOG" >> "$LOG_FILE"; } 2>/dev/null || true
+    fi
+    if [ "$USE_ROOT" -eq 0 ]; then
+        sync 2>/dev/null || true
+    fi
+    if [ "$usb_remounted" -eq 1 ]; then
+        mount -o remount,ro "$USB_DIR" 2>/dev/null || true
+    fi
+    : > "$RAM_LOG" 2>/dev/null || true
+}
+
+cleanup_prompt() {
+    trap '' EXIT TERM INT HUP
+    if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ] && [ ! -L "$WORK_DIR" ]; then
+        : > "$WORK_DIR/closed" 2>/dev/null || true
+    fi
+    if [ -n "$TCPSVD_PID" ]; then
+        kill "$TCPSVD_PID" 2>/dev/null || true
+        wait "$TCPSVD_PID" 2>/dev/null || true
+        TCPSVD_PID=""
+    fi
+    if [ "$P3_MOUNTED_BY_PROMPT" -eq 1 ] && [ -n "$P3_DIR" ]; then
+        sync 2>/dev/null || true
+        umount "$P3_DIR" 2>/dev/null || true
+        P3_MOUNTED_BY_PROMPT=0
+    fi
+    if [ "$USB_TRY_REMOUNTED" -eq 1 ] && [ -n "$USB_DIR" ]; then
+        sync 2>/dev/null || true
+        mount -o remount,ro "$USB_DIR" 2>/dev/null || true
+        USB_TRY_REMOUNTED=0
+    fi
+    if [ "$USE_ROOT" -eq 0 ] && mount_has_opt "/tmp/mnt/data_persist" "ro"; then
+        mount -o remount,rw /tmp/mnt/data_persist 2>/dev/null || true
+    fi
+    flush_usb_log
+    if [ -n "$WORK_DIR" ] && [ ! -L "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR" 2>/dev/null || true
+    fi
+    if [ -n "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ]; then
+        rm -f "$LOCK_DIR/run.log" 2>/dev/null || true
+        rmdir "$LOCK_DIR" 2>/dev/null || true
+    fi
+}
+trap cleanup_prompt EXIT TERM INT HUP
 
 if [ -z "$USB_DIR" ] || [ ! -d "$USB_DIR" ] || [ -L "$USB_DIR" ]; then
     echo "OEM_PROMPT_ABORT: missing or symlinked --usb-dir" >&2
@@ -474,10 +633,10 @@ if [ -z "$WORK_DIR" ]; then
     rm -rf "$WORK_DIR" 2>/dev/null || true
     mkdir -p "$WORK_DIR"
     chmod 700 "$WORK_DIR"
-    OWN_WORK_DIR=1
 else
     if [ ! -d "$WORK_DIR" ] || [ -L "$WORK_DIR" ]; then
         echo "OEM_PROMPT_ABORT: invalid --work-dir" >&2
+        WORK_DIR=""
         exit 1
     fi
 fi
@@ -485,116 +644,13 @@ fi
 LOG_FILE="${USB_DIR}/mzd-bootstrap-install.log"
 RAM_LOG="${WORK_DIR}/oem-prompt.log"
 : > "$RAM_LOG" 2>/dev/null || true
-TCPSVD_PID=""
-
-log_msg() {
-    printf '%s\n' "$1"
-    if [ -n "$RAM_LOG" ] && [ ! -L "$RAM_LOG" ]; then
-        printf '%s\n' "$1" >> "$RAM_LOG" 2>/dev/null || true
-    fi
-}
-
-flush_usb_log() {
-    [ -n "$RAM_LOG" ] && [ -s "$RAM_LOG" ] && [ ! -L "$RAM_LOG" ] || return 0
-    [ -d "$USB_DIR" ] && [ ! -L "$USB_DIR" ] || return 0
-    [ ! -L "$LOG_FILE" ] && [ ! -d "$LOG_FILE" ] || return 0
-
-    usb_remounted=0
-    usb_is_ro=0
-    if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && [ -r /proc/mounts ]; then
-        case "$USB_DIR" in
-            /tmp/mnt/sd[a-d]1)
-                usb_opts=$(awk -v mp="$USB_DIR" '$2 == mp { opts = $4 } END { print opts }' /proc/mounts 2>/dev/null || true)
-                case ",$usb_opts," in
-                    *,ro,*) usb_is_ro=1 ;;
-                esac
-                ;;
-        esac
-    fi
-    if [ "$usb_is_ro" -eq 1 ]; then
-        if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
-            usb_remounted=1
-        fi
-    fi
-    if [ ! -L "$LOG_FILE" ] && [ ! -d "$LOG_FILE" ]; then
-        { cat "$RAM_LOG" >> "$LOG_FILE"; } 2>/dev/null || true
-    fi
-    if [ "$USE_ROOT" -eq 0 ]; then
-        sync 2>/dev/null || true
-    fi
-    if [ "$usb_remounted" -eq 1 ]; then
-        mount -o remount,ro "$USB_DIR" 2>/dev/null || true
-    fi
-    : > "$RAM_LOG" 2>/dev/null || true
-}
-
-cleanup_prompt() {
-    trap '' EXIT TERM INT HUP
-    : > "$WORK_DIR/closed" 2>/dev/null || true
-    if [ -n "$TCPSVD_PID" ]; then
-        kill "$TCPSVD_PID" 2>/dev/null || true
-        wait "$TCPSVD_PID" 2>/dev/null || true
-        TCPSVD_PID=""
-    fi
-    flush_usb_log
-    if [ -n "$WORK_DIR" ]; then
-        rm -rf "$WORK_DIR" 2>/dev/null || true
-    fi
-    if [ -n "$LOCK_DIR" ]; then
-        rm -f "$LOCK_DIR/run.log" 2>/dev/null || true
-        rmdir "$LOCK_DIR" 2>/dev/null || true
-    fi
-}
-trap cleanup_prompt EXIT TERM INT HUP
 
 # ---------------------------------------------------------------------------
-# 1. Verify cmu-boot.toml & USB OS bundle fail-closed BEFORE showing any UI
+# 1. Auto-detect interrupted Path A `MZD_RECOVERY/journal.toml` OR verify OS bundle
 # ---------------------------------------------------------------------------
-MANIFEST_FILE="${USB_DIR}/cmu-boot.toml"
-if [ ! -f "$MANIFEST_FILE" ] || [ -L "$MANIFEST_FILE" ]; then
-    log_msg "OEM_PROMPT_ABORT: missing_manifest"
-    exit 1
-fi
-MAN_SZ=$(file_size_bytes "$MANIFEST_FILE")
-case "$MAN_SZ" in
-    ""|*[!0-9]*) log_msg "OEM_PROMPT_ABORT: unreadable_manifest"; exit 1 ;;
-esac
-if [ "$MAN_SZ" -le 0 ] || [ "$MAN_SZ" -gt 65536 ]; then
-    log_msg "OEM_PROMPT_ABORT: invalid_manifest_size=$MAN_SZ"
-    exit 1
-fi
-
-CARRIER_SRC=""
-if [ -f "${USB_DIR}/mzd-carrier" ] && [ ! -L "${USB_DIR}/mzd-carrier" ]; then
-    CARRIER_SRC="${USB_DIR}/mzd-carrier"
-elif [ -f "${USB_DIR}/greenlight-boot" ] && [ ! -L "${USB_DIR}/greenlight-boot" ]; then
-    CARRIER_SRC="${USB_DIR}/greenlight-boot"
-else
-    log_msg "OEM_PROMPT_ABORT: missing_carrier"
-    exit 1
-fi
-CAR_SZ=$(file_size_bytes "$CARRIER_SRC")
-case "$CAR_SZ" in
-    ""|*[!0-9]*) log_msg "OEM_PROMPT_ABORT: unreadable_carrier"; exit 1 ;;
-esac
-if [ "$CAR_SZ" -le 0 ] || [ "$CAR_SZ" -gt 8388608 ]; then
-    log_msg "OEM_PROMPT_ABORT: invalid_carrier_size=$CAR_SZ"
-    exit 1
-fi
-
-cp -f "$CARRIER_SRC" "$WORK_DIR/mzd-carrier"
-chmod 700 "$WORK_DIR/mzd-carrier"
-
-if ! VERIFY_OUT=$("$WORK_DIR/mzd-carrier" verify --boot-dir "$USB_DIR" 2>&1); then
-    log_msg "OEM_PROMPT_ABORT: bundle_verify_failed"
-    log_msg "$VERIFY_OUT"
-    exit 1
-fi
-log_msg "OEM_BUNDLE_VERIFY: PASS"
-
-# Parse top-level `name`, optional `version`, `kernel`, `dtb`, `initramfs`, `cmdline` from cmu-boot.toml.
-parse_toml_top_string() {
-    key="$1"
+parse_toml_string_from_file() {
+    src_file="$1"
+    key="$2"
     awk -v k="$key" '
         /^[[:space:]]*\[/ { exit }
         /^[[:space:]]*#/ { next }
@@ -615,7 +671,7 @@ parse_toml_top_string() {
             print val
             exit
         }
-    ' "$MANIFEST_FILE" 2>/dev/null || true
+    ' "$src_file" 2>/dev/null || true
 }
 
 sanitize_label_part() {
@@ -639,27 +695,7 @@ sanitize_label_part() {
     '
 }
 
-RAW_NAME=$(parse_toml_top_string "name")
-RAW_VER=$(parse_toml_top_string "version")
-CLEAN_NAME=$(sanitize_label_part "$RAW_NAME" 32)
-CLEAN_VER=$(sanitize_label_part "$RAW_VER" 24)
-[ -n "$CLEAN_NAME" ] || CLEAN_NAME="<unnamed>"
-if [ -n "$CLEAN_VER" ]; then
-    case "$CLEAN_NAME" in
-        *"$CLEAN_VER"*) OS_LABEL="$CLEAN_NAME" ;;
-        *) OS_LABEL="${CLEAN_NAME} ${CLEAN_VER}" ;;
-    esac
-else
-    OS_LABEL="$CLEAN_NAME"
-fi
-
-KERNEL_REL=$(parse_toml_top_string "kernel")
-DTB_REL=$(parse_toml_top_string "dtb")
-INITRAMFS_REL=$(parse_toml_top_string "initramfs")
-CMDLINE_VAL=$(parse_toml_top_string "cmdline")
-log_msg "OEM_BUNDLE_LABEL: ${OS_LABEL}"
-
-# Locate optional static ARMv7 musl `option-a2-ffx00` for Fast-Boot Split-TOOB install.
+# Locate optional static ARMv7 musl `option-a2-ffx00` for Path A / Split-TOOB operations.
 OPTION_A2_SRC=""
 if [ -f "${USB_DIR}/option-a2-ffx00" ] && [ ! -L "${USB_DIR}/option-a2-ffx00" ]; then
     OPTION_A2_SRC="${USB_DIR}/option-a2-ffx00"
@@ -667,10 +703,146 @@ elif [ -f "${USB_DIR}/boot/option-a2-ffx00" ] && [ ! -L "${USB_DIR}/boot/option-
     OPTION_A2_SRC="${USB_DIR}/boot/option-a2-ffx00"
 fi
 
+# Locate optional Path A `mmcblk0p3` rootfs payload directory on USB.
+PATH_A_ROOTFS=""
+if [ -d "${USB_DIR}/rootfs" ] && [ ! -L "${USB_DIR}/rootfs" ]; then
+    PATH_A_ROOTFS="${USB_DIR}/rootfs"
+elif [ -d "${USB_DIR}/boot/rootfs" ] && [ ! -L "${USB_DIR}/boot/rootfs" ]; then
+    PATH_A_ROOTFS="${USB_DIR}/boot/rootfs"
+fi
+
+RESUME_MODE=0
+RESUME_OP=""
+RESUME_STAGE=""
+JOURNAL_FILE="${USB_DIR}/MZD_RECOVERY/journal.toml"
+if [ -f "$JOURNAL_FILE" ] && [ ! -L "$JOURNAL_FILE" ]; then
+    J_SZ=$(file_size_bytes "$JOURNAL_FILE")
+    case "$J_SZ" in
+        ""|*[!0-9]*) J_SZ=0 ;;
+    esac
+    if [ "$J_SZ" -gt 0 ] && [ "$J_SZ" -le 16384 ]; then
+        J_OP=$(parse_toml_string_from_file "$JOURNAL_FILE" "operation")
+        J_STAGE=$(parse_toml_string_from_file "$JOURNAL_FILE" "stage")
+        J_OS=$(parse_toml_string_from_file "$JOURNAL_FILE" "os_name")
+        case "$J_OP:$J_STAGE" in
+            install:completed|uninstall:completed) ;;
+            install:?*|uninstall:?*)
+                RESUME_MODE=1
+                RESUME_OP="$J_OP"
+                RESUME_STAGE="$J_STAGE"
+                CLEAN_NAME=$(sanitize_label_part "$J_OS" 48)
+                [ -n "$CLEAN_NAME" ] || CLEAN_NAME="<unnamed>"
+                CLEAN_VER=""
+                OS_LABEL="$CLEAN_NAME"
+                log_msg "OEM_RECOVERY_DETECTED: op=${RESUME_OP} stage=${RESUME_STAGE} os=${OS_LABEL}"
+                ;;
+        esac
+    fi
+fi
+
+MANIFEST_FILE="${USB_DIR}/cmu-boot.toml"
+KERNEL_REL=""
+DTB_REL=""
+INITRAMFS_REL=""
+CMDLINE_VAL=""
+CLEAN_NAME="${CLEAN_NAME:-}"
+CLEAN_VER="${CLEAN_VER:-}"
+
+if [ "$RESUME_MODE" -eq 0 ] || [ "$RESUME_OP" = "install" ]; then
+    if [ ! -f "$MANIFEST_FILE" ] || [ -L "$MANIFEST_FILE" ]; then
+        log_msg "OEM_PROMPT_ABORT: missing_manifest"
+        exit 1
+    fi
+    MAN_SZ=$(file_size_bytes "$MANIFEST_FILE")
+    case "$MAN_SZ" in
+        ""|*[!0-9]*) log_msg "OEM_PROMPT_ABORT: unreadable_manifest"; exit 1 ;;
+    esac
+    if [ "$MAN_SZ" -le 0 ] || [ "$MAN_SZ" -gt 65536 ]; then
+        log_msg "OEM_PROMPT_ABORT: invalid_manifest_size=$MAN_SZ"
+        exit 1
+    fi
+
+    CARRIER_SRC=""
+    if [ -f "${USB_DIR}/mzd-carrier" ] && [ ! -L "${USB_DIR}/mzd-carrier" ]; then
+        CARRIER_SRC="${USB_DIR}/mzd-carrier"
+    elif [ -f "${USB_DIR}/greenlight-boot" ] && [ ! -L "${USB_DIR}/greenlight-boot" ]; then
+        CARRIER_SRC="${USB_DIR}/greenlight-boot"
+    else
+        log_msg "OEM_PROMPT_ABORT: missing_carrier"
+        exit 1
+    fi
+    CAR_SZ=$(file_size_bytes "$CARRIER_SRC")
+    case "$CAR_SZ" in
+        ""|*[!0-9]*) log_msg "OEM_PROMPT_ABORT: unreadable_carrier"; exit 1 ;;
+    esac
+    if [ "$CAR_SZ" -le 0 ] || [ "$CAR_SZ" -gt 8388608 ]; then
+        log_msg "OEM_PROMPT_ABORT: invalid_carrier_size=$CAR_SZ"
+        exit 1
+    fi
+
+    cp -f "$CARRIER_SRC" "$WORK_DIR/mzd-carrier"
+    chmod 700 "$WORK_DIR/mzd-carrier"
+
+    if ! VERIFY_OUT=$("$WORK_DIR/mzd-carrier" verify --boot-dir "$USB_DIR" 2>&1); then
+        log_msg "OEM_PROMPT_ABORT: bundle_verify_failed"
+        log_msg "$VERIFY_OUT"
+        exit 1
+    fi
+    log_msg "OEM_BUNDLE_VERIFY: PASS"
+
+    RAW_NAME=$(parse_toml_string_from_file "$MANIFEST_FILE" "name")
+    RAW_VER=$(parse_toml_string_from_file "$MANIFEST_FILE" "version")
+    CLEAN_NAME=$(sanitize_label_part "$RAW_NAME" 32)
+    CLEAN_VER=$(sanitize_label_part "$RAW_VER" 24)
+    [ -n "$CLEAN_NAME" ] || CLEAN_NAME="<unnamed>"
+    if [ -n "$CLEAN_VER" ]; then
+        case "$CLEAN_NAME" in
+            *"$CLEAN_VER"*) OS_LABEL="$CLEAN_NAME" ;;
+            *) OS_LABEL="${CLEAN_NAME} ${CLEAN_VER}" ;;
+        esac
+    else
+        OS_LABEL="$CLEAN_NAME"
+    fi
+
+    KERNEL_REL=$(parse_toml_string_from_file "$MANIFEST_FILE" "kernel")
+    DTB_REL=$(parse_toml_string_from_file "$MANIFEST_FILE" "dtb")
+    INITRAMFS_REL=$(parse_toml_string_from_file "$MANIFEST_FILE" "initramfs")
+    CMDLINE_VAL=$(parse_toml_string_from_file "$MANIFEST_FILE" "cmdline")
+    log_msg "OEM_BUNDLE_LABEL: ${OS_LABEL}"
+fi
+
+# Detect whether Path A `mmcblk0p3` is already installed on this car for thrash-free A/B swap.
+PATH_A_P3_PRESENT=0
+if [ "$USE_ROOT" -eq 0 ]; then
+    if [ -b "$P3_DEV" ] && [ ! -L "$P3_DEV" ]; then
+        PATH_A_P3_PRESENT=1
+    fi
+elif [ -n "$P3_DIR" ] && [ -f "${P3_DIR}/mzd-boot/boot-state.toml" ] && [ ! -L "${P3_DIR}/mzd-boot/boot-state.toml" ]; then
+    PATH_A_P3_PRESENT=1
+fi
+
+INSTALL_MODE="none"
 ALLOW_INSTALL_JS="false"
-if [ -n "$OPTION_A2_SRC" ] && [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ]; then
+if [ "$RESUME_MODE" -eq 1 ]; then
+    if [ -z "$OPTION_A2_SRC" ] || [ -z "$FFX00_DEV" ] || [ ! -e "$FFX00_DEV" ] \
+        || [ -z "$MBR_DEV" ] || [ ! -e "$MBR_DEV" ] || [ -z "$P1_DIR" ] || [ -z "$P3_DIR" ]; then
+        log_msg "OEM_RESUME_ABORT: missing_option_a2_or_devices"
+        exit 1
+    fi
+    INSTALL_MODE="resume"
+    ALLOW_INSTALL_JS="true"
+elif [ -n "$PATH_A_ROOTFS" ] && [ -n "$OPTION_A2_SRC" ] && [ "$PATH_A_P3_PRESENT" -eq 1 ]; then
+    INSTALL_MODE="path-a-swap"
+    ALLOW_INSTALL_JS="true"
+elif [ -n "$PATH_A_ROOTFS" ] && [ -n "$OPTION_A2_SRC" ] && [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ] \
+    && [ -n "$MBR_DEV" ] && [ -e "$MBR_DEV" ] && [ -n "$P1_DIR" ] && [ -d "$P1_DIR" ] && [ -n "$P3_DIR" ]; then
+    INSTALL_MODE="path-a-install"
+    ALLOW_INSTALL_JS="true"
+elif [ -n "$OPTION_A2_SRC" ] && [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ]; then
+    INSTALL_MODE="split-toob"
     ALLOW_INSTALL_JS="true"
 elif [ -n "$BOOTSTRAP_CLI" ] && [ -f "$BOOTSTRAP_CLI" ] && [ ! -L "$BOOTSTRAP_CLI" ]; then
+    INSTALL_MODE="live-usb"
     ALLOW_INSTALL_JS="true"
 fi
 
@@ -704,6 +876,7 @@ cat > "$WORK_DIR/ctx.env" << EOF
 ROOT=${ROOT_DIR}
 REV=${REV_OVERRIDE}
 VOLT=${VOLT_OVERRIDE}
+REV_FAIL_CLOSED=${REV_FAIL_CLOSED}
 EOF
 
 if [ ! -f "$PROMPT_JS" ] || [ -L "$PROMPT_JS" ]; then
@@ -715,8 +888,13 @@ if [ "$PROMPT_JS" != "$WORK_DIR/mzd-oem-prompt.js" ]; then
 fi
 
 OS_LABEL_JSON=$(json_escape "$OS_LABEL")
-printf '{"token":"%s","port":%s,"osName":"%s","allowInstall":%s}\n' \
-    "$TOKEN" "$PORT" "$OS_LABEL_JSON" "$ALLOW_INSTALL_JS" > "$WORK_DIR/prompt.cfg.json"
+if [ "$RESUME_MODE" -eq 1 ]; then
+    printf '{"token":"%s","port":%s,"osName":"%s","allowInstall":true,"mode":"resume","resumeOp":"%s","resumeStage":"%s","installMode":"resume"}\n' \
+        "$TOKEN" "$PORT" "$OS_LABEL_JSON" "$RESUME_OP" "$RESUME_STAGE" > "$WORK_DIR/prompt.cfg.json"
+else
+    printf '{"token":"%s","port":%s,"osName":"%s","allowInstall":%s,"mode":"usb","installMode":"%s"}\n' \
+        "$TOKEN" "$PORT" "$OS_LABEL_JSON" "$ALLOW_INSTALL_JS" "$INSTALL_MODE" > "$WORK_DIR/prompt.cfg.json"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Deliver Opera Dialog3Ctrl prompt & wait for choice (`cancel`|`try`|`install`)
@@ -762,6 +940,37 @@ else
         exit 0
     fi
 
+    # Wait briefly for tcpsvd startup/bind and fail closed before dbus-send if it died/zombied.
+    port_hex=$(printf '%04X' "$PORT")
+    bind_tries=0
+    while [ "$bind_tries" -lt 20 ]; do
+        if ! pid_alive "$TCPSVD_PID"; then
+            wait "$TCPSVD_PID" 2>/dev/null || true
+            log_msg "OEM_PROMPT_ABORT: tcpsvd_failed_to_bind"
+            TCPSVD_PID=""
+            exit 0
+        fi
+        if [ "$USE_ROOT" -eq 0 ] && [ -r /proc/net/tcp ]; then
+            if awk -v want="0100007F:${port_hex}" '$2 == want && $4 == "0A" { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/net/tcp 2>/dev/null; then
+                break
+            fi
+        elif [ "$bind_tries" -ge 1 ]; then
+            break
+        fi
+        if command -v usleep >/dev/null 2>&1; then
+            usleep 100000 2>/dev/null || sleep 1
+        else
+            sleep 0.1 2>/dev/null || sleep 1
+        fi
+        bind_tries=$((bind_tries + 1))
+    done
+    if ! pid_alive "$TCPSVD_PID"; then
+        wait "$TCPSVD_PID" 2>/dev/null || true
+        log_msg "OEM_PROMPT_ABORT: tcpsvd_failed_to_bind"
+        TCPSVD_PID=""
+        exit 0
+    fi
+
     JS_NAV="javascript:void(setTimeout(function(){var old=document.getElementById('mzd-boot-oem-prompt');if(old&&old.parentNode)old.parentNode.removeChild(old);var s=document.createElement('script');s.id='mzd-boot-oem-prompt';s.src='http://127.0.0.1:${PORT}/prompt.js?t=${TOKEN}';(document.head||document.body).appendChild(s);},0))"
     if ! "$DBUS_SEND_BIN" --address="unix:path=${DBUS_SOCKET}" --type=method_call \
         --print-reply --reply-timeout=3000 --dest=com.jci.OPERA_IHU_PRIMARY \
@@ -778,9 +987,21 @@ else
             CHOICE=$(head -n 1 "$WORK_DIR/choice" 2>/dev/null | tr -d '\r\n' || true)
             break
         fi
-        if [ ! -f "$MANIFEST_FILE" ]; then
+        if [ ! -d "$USB_DIR" ] || { [ "$RESUME_MODE" -eq 0 ] && [ ! -f "$MANIFEST_FILE" ]; } \
+            || { [ "$RESUME_MODE" -eq 1 ] && [ ! -f "$JOURNAL_FILE" ]; }; then
             log_msg "OEM_PROMPT_CLOSED: usb_unplugged"
             CHOICE="cancel"
+            break
+        fi
+        if ! pid_alive "$TCPSVD_PID"; then
+            wait "$TCPSVD_PID" 2>/dev/null || true
+            if [ -f "$WORK_DIR/choice" ] && [ ! -L "$WORK_DIR/choice" ]; then
+                CHOICE=$(head -n 1 "$WORK_DIR/choice" 2>/dev/null | tr -d '\r\n' || true)
+            else
+                log_msg "OEM_PROMPT_ABORT: tcpsvd_exited"
+                CHOICE="cancel"
+            fi
+            TCPSVD_PID=""
             break
         fi
         sleep 1
@@ -804,6 +1025,9 @@ do_cmu_reboot() {
     if [ "$USE_ROOT" -eq 0 ]; then
         sync 2>/dev/null || true
         reboot 2>/dev/null || resetboard 2>/dev/null || true
+        # Keep localhost tcpsvd alive serving `rebooting:true` while Stock init shuts down
+        # Opera/JCI (~5-10s) so the blocking progress overlay never flashes a false error.
+        sleep 15 2>/dev/null || true
     elif [ -n "$REBOOT_CMD" ] && [ -x "$REBOOT_CMD" ] && [ ! -L "$REBOOT_CMD" ]; then
         "$REBOOT_CMD" >/dev/null 2>&1 || true
     fi
@@ -908,24 +1132,151 @@ case "$CHOICE" in
         exit 0
         ;;
     try)
-        if is_reverse_engaged "$REV_OVERRIDE" "$ROOT_DIR"; then
+        if is_reverse_engaged "$REV_OVERRIDE" "$ROOT_DIR" "$REV_FAIL_CLOSED"; then
             log_msg "OEM_TRY_REFUSED: reverse_engaged"
             exit 13
         fi
         log_msg "OEM_TRY_EXEC: mzd-carrier boot --boot-dir ${USB_DIR}"
         : > "$WORK_DIR/rebooting" 2>/dev/null || true
         flush_usb_log
-        if "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR"; then
+        # Stock 74.00.324A automounts FAT32 USB sticks read-only; remount RW so `mzd-carrier boot`
+        # can persist `cmu-boot.state` atomically before kexec (restored to RO in cleanup if it returns).
+        if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && mount_has_opt "$USB_DIR" "ro"; then
+            if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
+                USB_TRY_REMOUNTED=1
+            else
+                log_msg "OEM_PROMPT_DONE: action=try status=error reason=usb_remount_rw_failed writes=0"
+                exit 15
+            fi
+        fi
+        if "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR"; then
             log_msg "OEM_PROMPT_DONE: action=try status=ok writes=0"
             exit 0
         else
             trc=$?
+            rm -f "$WORK_DIR/rebooting" 2>/dev/null || true
             log_msg "OEM_PROMPT_DONE: action=try status=error rc=${trc} writes=0"
             exit "$trc"
         fi
         ;;
+    resume)
+        if [ "$RESUME_MODE" -ne 1 ]; then
+            log_msg "OEM_RESUME_ABORT: no_active_journal"
+            exit 1
+        fi
+        if is_reverse_engaged "$REV_OVERRIDE" "$ROOT_DIR" "$REV_FAIL_CLOSED"; then
+            log_msg "OEM_RESUME_REFUSED: reverse_engaged"
+            exit 13
+        fi
+        if ! check_battery_voltage "$VOLT_OVERRIDE" "$ROOT_DIR"; then
+            log_msg "OEM_RESUME_REFUSED: low_battery_voltage"
+            exit 1
+        fi
+        a2_sz=$(file_size_bytes "$OPTION_A2_SRC")
+        case "$a2_sz" in
+            ""|*[!0-9]*) log_msg "OEM_RESUME_ABORT: unreadable_option_a2"; exit 1 ;;
+        esac
+        if [ "$a2_sz" -le 0 ] || [ "$a2_sz" -gt 16777216 ]; then
+            log_msg "OEM_RESUME_ABORT: invalid_option_a2_size=$a2_sz"
+            exit 1
+        fi
+        cp -f "$OPTION_A2_SRC" "$WORK_DIR/option-a2-ffx00"
+        chmod 700 "$WORK_DIR/option-a2-ffx00"
+
+        # Remount RO USB RW so option-a2-ffx00 can advance MZD_RECOVERY/journal.toml & clean up on completion.
+        if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && mount_has_opt "$USB_DIR" "ro"; then
+            if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
+                USB_TRY_REMOUNTED=1
+            else
+                log_msg "OEM_RESUME_ABORT: usb_remount_rw_failed"
+                exit 15
+            fi
+        fi
+
+        if [ "$RESUME_OP" = "uninstall" ]; then
+            set -- "$WORK_DIR/option-a2-ffx00" path-a-uninstall \
+                --target "$FFX00_DEV" \
+                --mbr-dev "$MBR_DEV" \
+                --p1-dev "$P1_DEV" \
+                --p1-dir "$P1_DIR" \
+                --p3-dir "$P3_DIR" \
+                --scratch-dir "$USB_DIR" \
+                --os-name "$OS_LABEL" \
+                --min-scratch-bytes "$MIN_SCRATCH_BYTES" \
+                --progress-file "$WORK_DIR/progress.json"
+            if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
+                set -- "$@" --boot1 "$BOOT1_DEV"
+            fi
+        else
+            case "$KERNEL_REL" in
+                ""|/*|*..*) log_msg "OEM_RESUME_ABORT: invalid_kernel_path"; exit 1 ;;
+            esac
+            case "$DTB_REL" in
+                ""|/*|*..*) log_msg "OEM_RESUME_ABORT: invalid_dtb_path"; exit 1 ;;
+            esac
+            case "$INITRAMFS_REL" in
+                ""|/*|*..*) log_msg "OEM_RESUME_ABORT: invalid_initramfs_path"; exit 1 ;;
+            esac
+            if [ -z "$PATH_A_ROOTFS" ] || [ ! -d "$PATH_A_ROOTFS" ] || [ -L "$PATH_A_ROOTFS" ]; then
+                log_msg "OEM_RESUME_ABORT: missing_path_a_rootfs"
+                exit 1
+            fi
+            K_SRC="${USB_DIR}/${KERNEL_REL}"
+            D_SRC="${USB_DIR}/${DTB_REL}"
+            IR_SRC="${USB_DIR}/${INITRAMFS_REL}"
+            if [ ! -f "$K_SRC" ] || [ -L "$K_SRC" ] || [ ! -f "$D_SRC" ] || [ -L "$D_SRC" ] || [ ! -f "$IR_SRC" ] || [ -L "$IR_SRC" ]; then
+                log_msg "OEM_RESUME_ABORT: missing_or_symlinked_mzd_boot_payload"
+                exit 1
+            fi
+            INSTALL_KERNEL="$WORK_DIR/install-zImage.dtb"
+            if ! prepare_install_kernel_dtb "$K_SRC" "$D_SRC" "$INSTALL_KERNEL"; then
+                log_msg "OEM_RESUME_ABORT: kernel_dtb_splice_failed"
+                exit 1
+            fi
+            set -- "$WORK_DIR/option-a2-ffx00" path-a-install \
+                --target "$FFX00_DEV" \
+                --mbr-dev "$MBR_DEV" \
+                --p1-dev "$P1_DEV" \
+                --p1-dir "$P1_DIR" \
+                --p3-dev "$P3_DEV" \
+                --p3-dir "$P3_DIR" \
+                --scratch-dir "$USB_DIR" \
+                --rootfs-dir "$PATH_A_ROOTFS" \
+                --os-name "$CLEAN_NAME" \
+                --mzd-boot-kernel "$INSTALL_KERNEL" \
+                --mzd-boot-initramfs "$IR_SRC" \
+                --min-scratch-bytes "$MIN_SCRATCH_BYTES" \
+                --progress-file "$WORK_DIR/progress.json"
+            [ -n "$CLEAN_VER" ] && set -- "$@" --os-version "$CLEAN_VER"
+            [ -n "$CMDLINE_VAL" ] && set -- "$@" --cmdline "$CMDLINE_VAL"
+            if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
+                set -- "$@" --boot1 "$BOOT1_DEV"
+            fi
+        fi
+
+        if [ "$USE_ROOT" -eq 1 ]; then
+            set -- "$@" --allow-regular-file
+        else
+            set -- "$@" --i-have-human-signoff-and-backup --confirm-device-size 22908928
+        fi
+
+        if RES_OUT=$("$@" 2>&1); then
+            log_msg "$RES_OUT"
+            log_msg "OEM_PROMPT_DONE: action=resume op=${RESUME_OP} status=ok"
+            if [ -n "$STAMP_FILE" ] && [ ! -L "$STAMP_FILE" ]; then
+                printf '%s\n' "resume_${RESUME_OP}" > "$STAMP_FILE" 2>/dev/null || true
+            fi
+            do_cmu_reboot
+            exit 0
+        else
+            rrc=$?
+            log_msg "$RES_OUT"
+            log_msg "OEM_PROMPT_DONE: action=resume op=${RESUME_OP} status=error rc=${rrc}"
+            exit "$rrc"
+        fi
+        ;;
     install)
-        if is_reverse_engaged "$REV_OVERRIDE" "$ROOT_DIR"; then
+        if is_reverse_engaged "$REV_OVERRIDE" "$ROOT_DIR" "$REV_FAIL_CLOSED"; then
             log_msg "OEM_INSTALL_REFUSED: reverse_engaged"
             exit 13
         fi
@@ -933,14 +1284,174 @@ case "$CHOICE" in
             log_msg "OEM_INSTALL_REFUSED: low_battery_voltage"
             exit 1
         fi
-        if [ -n "$OPTION_A2_SRC" ] && [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ]; then
+        if [ "$INSTALL_MODE" = "path-a-swap" ]; then
+            # Path A already installed (`mmcblk0p3` present): thrash-free A/B slot swap (0 p1/MBR touches!)
+            a2_sz=$(file_size_bytes "$OPTION_A2_SRC")
+            case "$a2_sz" in
+                ""|*[!0-9]*) log_msg "OEM_INSTALL_ABORT: unreadable_option_a2"; exit 1 ;;
+            esac
+            if [ "$a2_sz" -le 0 ] || [ "$a2_sz" -gt 16777216 ]; then
+                log_msg "OEM_INSTALL_ABORT: invalid_option_a2_size=$a2_sz"
+                exit 1
+            fi
+            cp -f "$OPTION_A2_SRC" "$WORK_DIR/option-a2-ffx00"
+            chmod 700 "$WORK_DIR/option-a2-ffx00"
+
+            if [ "$USE_ROOT" -eq 0 ]; then
+                mkdir -p "$P3_DIR" 2>/dev/null || { log_msg "OEM_INSTALL_ABORT: p3_mkdir_failed"; exit 1; }
+                if ! mount -t ext4 -o rw,noatime,nodiratime,nosuid,nodev "$P3_DEV" "$P3_DIR" 2>/dev/null; then
+                    log_msg "OEM_INSTALL_ABORT: p3_mount_failed"
+                    exit 1
+                fi
+                P3_MOUNTED_BY_PROMPT=1
+            fi
+
+            set -- "$WORK_DIR/option-a2-ffx00" path-a-swap \
+                --p3-dir "$P3_DIR" \
+                --rootfs-dir "$PATH_A_ROOTFS" \
+                --os-name "$CLEAN_NAME"
+            [ -n "$CLEAN_VER" ] && set -- "$@" --os-version "$CLEAN_VER"
+            [ -n "$CMDLINE_VAL" ] && set -- "$@" --cmdline "$CMDLINE_VAL"
+
+            # Optional 3-step Stock-first mzd-boot update (automatically skipped if SHA-256 already matches!)
+            if [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ] && [ -n "$KERNEL_REL" ] && [ -n "$DTB_REL" ] && [ -n "$INITRAMFS_REL" ]; then
+                case "$KERNEL_REL:$DTB_REL:$INITRAMFS_REL" in
+                    *..*|/*|*:/:*|*:*:/*) ;;
+                    *)
+                        K_SRC="${USB_DIR}/${KERNEL_REL}"
+                        D_SRC="${USB_DIR}/${DTB_REL}"
+                        IR_SRC="${USB_DIR}/${INITRAMFS_REL}"
+                        INSTALL_KERNEL="$WORK_DIR/install-zImage.dtb"
+                        if [ -f "$K_SRC" ] && [ ! -L "$K_SRC" ] && [ -f "$D_SRC" ] && [ ! -L "$D_SRC" ] \
+                            && [ -f "$IR_SRC" ] && [ ! -L "$IR_SRC" ] \
+                            && prepare_install_kernel_dtb "$K_SRC" "$D_SRC" "$INSTALL_KERNEL"; then
+                            set -- "$@" --target "$FFX00_DEV" \
+                                --mzd-boot-kernel "$INSTALL_KERNEL" \
+                                --mzd-boot-initramfs "$IR_SRC"
+                            if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
+                                set -- "$@" --boot1 "$BOOT1_DEV"
+                            fi
+                            if [ "$USE_ROOT" -eq 1 ]; then
+                                set -- "$@" --allow-regular-file
+                            else
+                                set -- "$@" --i-have-human-signoff-and-backup --confirm-device-size 22908928
+                            fi
+                        fi
+                        ;;
+                esac
+            fi
+
+            if SWAP_OUT=$("$@" 2>&1); then
+                log_msg "$SWAP_OUT"
+                if [ "$P3_MOUNTED_BY_PROMPT" -eq 1 ]; then
+                    sync 2>/dev/null || true
+                    umount "$P3_DIR" 2>/dev/null || true
+                    P3_MOUNTED_BY_PROMPT=0
+                fi
+                log_msg "OEM_PROMPT_DONE: action=install mode=path-a-swap status=ok"
+                if [ -n "$STAMP_FILE" ] && [ ! -L "$STAMP_FILE" ]; then
+                    printf '%s\n' "install" > "$STAMP_FILE" 2>/dev/null || true
+                fi
+                do_cmu_reboot
+                exit 0
+            else
+                src=$?
+                log_msg "$SWAP_OUT"
+                log_msg "OEM_PROMPT_DONE: action=install mode=path-a-swap status=error rc=${src}"
+                exit "$src"
+            fi
+        elif [ "$INSTALL_MODE" = "path-a-install" ]; then
+            # First-time Path A install: MZD_RECOVERY/p1-backup.tar -> p1 shrink -> p3 ext4 -> Slot A -> mzd-boot
+            a2_sz=$(file_size_bytes "$OPTION_A2_SRC")
+            case "$a2_sz" in
+                ""|*[!0-9]*) log_msg "OEM_INSTALL_ABORT: unreadable_option_a2"; exit 1 ;;
+            esac
+            if [ "$a2_sz" -le 0 ] || [ "$a2_sz" -gt 16777216 ]; then
+                log_msg "OEM_INSTALL_ABORT: invalid_option_a2_size=$a2_sz"
+                exit 1
+            fi
+            cp -f "$OPTION_A2_SRC" "$WORK_DIR/option-a2-ffx00"
+            chmod 700 "$WORK_DIR/option-a2-ffx00"
+
+            case "$KERNEL_REL" in
+                ""|/*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_kernel_path"; exit 1 ;;
+            esac
+            case "$DTB_REL" in
+                ""|/*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_dtb_path"; exit 1 ;;
+            esac
+            case "$INITRAMFS_REL" in
+                ""|/*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_initramfs_path"; exit 1 ;;
+            esac
+            K_SRC="${USB_DIR}/${KERNEL_REL}"
+            D_SRC="${USB_DIR}/${DTB_REL}"
+            IR_SRC="${USB_DIR}/${INITRAMFS_REL}"
+            if [ ! -f "$K_SRC" ] || [ -L "$K_SRC" ] || [ ! -f "$D_SRC" ] || [ -L "$D_SRC" ] || [ ! -f "$IR_SRC" ] || [ -L "$IR_SRC" ]; then
+                log_msg "OEM_INSTALL_ABORT: missing_or_symlinked_mzd_boot_payload"
+                exit 1
+            fi
+            INSTALL_KERNEL="$WORK_DIR/install-zImage.dtb"
+            if ! prepare_install_kernel_dtb "$K_SRC" "$D_SRC" "$INSTALL_KERNEL"; then
+                log_msg "OEM_INSTALL_ABORT: kernel_dtb_splice_failed"
+                exit 1
+            fi
+
+            # Remount RO USB RW so option-a2-ffx00 can stream MZD_RECOVERY/p1-backup.tar safely!
+            if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && mount_has_opt "$USB_DIR" "ro"; then
+                if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
+                    USB_TRY_REMOUNTED=1
+                else
+                    log_msg "OEM_INSTALL_ABORT: usb_remount_rw_failed"
+                    exit 15
+                fi
+            fi
+
+            set -- "$WORK_DIR/option-a2-ffx00" path-a-install \
+                --target "$FFX00_DEV" \
+                --mbr-dev "$MBR_DEV" \
+                --p1-dev "$P1_DEV" \
+                --p1-dir "$P1_DIR" \
+                --p3-dev "$P3_DEV" \
+                --p3-dir "$P3_DIR" \
+                --scratch-dir "$USB_DIR" \
+                --rootfs-dir "$PATH_A_ROOTFS" \
+                --os-name "$CLEAN_NAME" \
+                --mzd-boot-kernel "$INSTALL_KERNEL" \
+                --mzd-boot-initramfs "$IR_SRC" \
+                --min-scratch-bytes "$MIN_SCRATCH_BYTES" \
+                --progress-file "$WORK_DIR/progress.json"
+            [ -n "$CLEAN_VER" ] && set -- "$@" --os-version "$CLEAN_VER"
+            [ -n "$CMDLINE_VAL" ] && set -- "$@" --cmdline "$CMDLINE_VAL"
+            if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
+                set -- "$@" --boot1 "$BOOT1_DEV"
+            fi
+            if [ "$USE_ROOT" -eq 1 ]; then
+                set -- "$@" --allow-regular-file
+            else
+                set -- "$@" --i-have-human-signoff-and-backup --confirm-device-size 22908928
+            fi
+
+            if PA_OUT=$("$@" 2>&1); then
+                log_msg "$PA_OUT"
+                log_msg "OEM_PROMPT_DONE: action=install mode=path-a-install status=ok"
+                if [ -n "$STAMP_FILE" ] && [ ! -L "$STAMP_FILE" ]; then
+                    printf '%s\n' "install" > "$STAMP_FILE" 2>/dev/null || true
+                fi
+                do_cmu_reboot
+                exit 0
+            else
+                prc=$?
+                log_msg "$PA_OUT"
+                log_msg "OEM_PROMPT_DONE: action=install mode=path-a-install status=error rc=${prc}"
+                exit "$prc"
+            fi
+        elif [ "$INSTALL_MODE" = "split-toob" ]; then
             # Fast-Boot Split-TOOB atomic install via staged option-a2-ffx00 (writes MZF1 +
             # mandatory embedded Stock 3.0.35 + SHA-256 readback verify).
             a2_sz=$(file_size_bytes "$OPTION_A2_SRC")
             case "$a2_sz" in
                 ""|*[!0-9]*) log_msg "OEM_INSTALL_ABORT: unreadable_option_a2"; exit 1 ;;
             esac
-            if [ "$a2_sz" -le 0 ] || [ "$a2_sz" -gt 4194304 ]; then
+            if [ "$a2_sz" -le 0 ] || [ "$a2_sz" -gt 16777216 ]; then
                 log_msg "OEM_INSTALL_ABORT: invalid_option_a2_size=$a2_sz"
                 exit 1
             fi
@@ -963,18 +1474,17 @@ case "$CHOICE" in
             fi
             log_msg "OEM_INSTALL_PREFLIGHT: PASS"
 
-            # Factory Sector-0 backup:
-            # 1) Reuse valid 512 B USB backup if present.
-            # 2) Else if inspect proves Sector 0 is pure factory Stock (all entries end_excl <= 7789),
-            #    capture 512 B RO from ffx00 and save a USB backup copy.
-            # 3) Else if boot1 carries a valid MZF1 anchor (0x00400 or 0x00C00), extract its 512 B
-            #    factory Sector 0 (verified by option-a2-ffx00 before any write!).
+            # Factory Sector-0 backup (car-specific priority):
+            # 1) If inspect proves Sector 0 is pure factory Stock (all entries end_excl <= 7789),
+            #    capture THIS car's 512 B RO from ffx00 first (so sharing one USB stick across two
+            #    cars never reuses Car A's backup on Car B; save USB copy only if absent).
+            # 2) Else if boot1 carries a valid MZF1 anchor (Slot A @ 1024 or Slot B @ 3072:
+            #    header 76 B = magic[0..4] + ver[4..8] + fill[8] + rsv[9..12] + stock_sha[12..44] +
+            #    sector0_sha[44..76], factory_sector0[76..588], crc32[588..592]), extract + verify
+            #    SHA-256 of factory_sector0 against [44..76] (torn Slot A cleanly falls back to Slot B).
+            # 3) Else fall back to valid 512 B `${USB_DIR}/factory-sector0.bin` if present.
             FACTORY_S0="$WORK_DIR/factory-sector0.bin"
-            if [ -f "${USB_DIR}/factory-sector0.bin" ] && [ ! -L "${USB_DIR}/factory-sector0.bin" ] \
-                && [ "$(file_size_bytes "${USB_DIR}/factory-sector0.bin")" = "512" ]; then
-                cp -f "${USB_DIR}/factory-sector0.bin" "$FACTORY_S0"
-                log_msg "OEM_FACTORY_BACKUP: reused_usb_backup"
-            elif printf '%s\n' "$INSP_OUT" | awk '
+            if printf '%s\n' "$INSP_OUT" | awk '
                 /end_excl=/ {
                     has_e = 1
                     s = $0
@@ -992,29 +1502,34 @@ case "$CHOICE" in
                 fi
                 save_usb_factory_backup "$FACTORY_S0"
                 log_msg "OEM_FACTORY_BACKUP: captured_512b"
-            elif [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
-                # Extract from MZF1 Slot A (offset 1024, payload at +80) or Slot B (offset 3072, +80)
+            else
                 mzf_ok=0
-                for slot_off in 1024 3072; do
-                    m_magic=$(dd if="$BOOT1_DEV" bs=1 skip="$slot_off" count=4 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
-                    if [ "$m_magic" = "4d5a4631" ]; then
-                        dd if="$BOOT1_DEV" of="$FACTORY_S0" bs=1 skip="$((slot_off + 80))" count=512 2>/dev/null
-                        s0_magic=$(dd if="$FACTORY_S0" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
-                        if [ "$s0_magic" = "544f4f42" ]; then
-                            mzf_ok=1
-                            break
+                if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
+                    for slot_off in 1024 3072; do
+                        m_magic=$(dd if="$BOOT1_DEV" bs=1 skip="$slot_off" count=4 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
+                        if [ "$m_magic" = "4d5a4631" ]; then
+                            exp_s0_sha=$(dd if="$BOOT1_DEV" bs=1 skip="$((slot_off + 44))" count=32 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
+                            dd if="$BOOT1_DEV" of="$FACTORY_S0" bs=1 skip="$((slot_off + 76))" count=512 2>/dev/null
+                            s0_magic=$(dd if="$FACTORY_S0" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
+                            got_s0_sha=$(compute_sha256 "$FACTORY_S0" 2>/dev/null || true)
+                            if [ "$s0_magic" = "544f4f42" ] && [ "${#exp_s0_sha}" -eq 64 ] && [ "$got_s0_sha" = "$exp_s0_sha" ]; then
+                                mzf_ok=1
+                                break
+                            fi
                         fi
-                    fi
-                done
-                if [ "$mzf_ok" -ne 1 ]; then
+                    done
+                fi
+                if [ "$mzf_ok" -eq 1 ]; then
+                    save_usb_factory_backup "$FACTORY_S0"
+                    log_msg "OEM_FACTORY_BACKUP: recovered_from_mzf1"
+                elif [ -f "${USB_DIR}/factory-sector0.bin" ] && [ ! -L "${USB_DIR}/factory-sector0.bin" ] \
+                    && [ "$(file_size_bytes "${USB_DIR}/factory-sector0.bin")" = "512" ]; then
+                    cp -f "${USB_DIR}/factory-sector0.bin" "$FACTORY_S0"
+                    log_msg "OEM_FACTORY_BACKUP: reused_usb_backup"
+                else
                     log_msg "OEM_INSTALL_ABORT: no_factory_sector0_backup_available"
                     exit 1
                 fi
-                save_usb_factory_backup "$FACTORY_S0"
-                log_msg "OEM_FACTORY_BACKUP: recovered_from_mzf1"
-            else
-                log_msg "OEM_INSTALL_ABORT: no_factory_sector0_backup_available"
-                exit 1
             fi
 
             case "$KERNEL_REL" in

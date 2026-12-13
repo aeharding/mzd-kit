@@ -1783,3 +1783,186 @@ fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
         ));
     }
 }
+
+#[test]
+fn path_a_cli_install_ab_swap_and_0byte_uninstall_e2e() {
+    use mzd_boot_layout::{
+        FactoryMbrLayout, MBR_SIG_OFFSET, MBR_SIGNATURE, MBR_TABLE_OFFSET, MbrPartition,
+    };
+
+    let dir = TempDir::new("path_a_cli_e2e");
+    let ffx = dir.path().join("ffx00.bin");
+    let boot1 = dir.path().join("boot1.bin");
+    let mbr = dir.path().join("mmcblk0.mbr");
+    let p1_dir = dir.path().join("p1");
+    let p3_dir = dir.path().join("p3");
+    let scratch_dir = dir.path().join("scratch");
+    let os_a_dir = dir.path().join("os-a");
+    let os_b_dir = dir.path().join("os-b");
+    let prog_json = dir.path().join("progress.json");
+
+    fs::create_dir_all(p1_dir.join("jci/resources")).unwrap();
+    fs::create_dir_all(&p3_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
+    fs::create_dir_all(os_a_dir.join("sbin")).unwrap();
+    fs::create_dir_all(os_b_dir.join("sbin")).unwrap();
+
+    fs::write(p1_dir.join("jci/resources/map.dat"), vec![0x42u8; 32_768]).unwrap();
+    fs::write(os_a_dir.join("sbin/init"), b"#!/bin/sh\necho os-a\n").unwrap();
+    fs::write(os_b_dir.join("sbin/init"), b"#!/bin/sh\necho os-b\n").unwrap();
+
+    let (ffx_bytes, _factory_s0) = make_synthetic_factory_ffx00();
+    let factory_full_sha = Sha256::hash_bytes(&ffx_bytes);
+    fs::write(&ffx, &ffx_bytes).unwrap();
+    fs::write(&boot1, vec![0x00u8; 512 * 1024]).unwrap();
+
+    let factory = FactoryMbrLayout::hardware_factory();
+    let enc_part = |p: MbrPartition| -> [u8; 16] {
+        let mut e = [0u8; 16];
+        e[4] = p.partition_type;
+        e[8..12].copy_from_slice(&(p.start_sector as u32).to_le_bytes());
+        e[12..16].copy_from_slice(&(p.sector_count as u32).to_le_bytes());
+        e
+    };
+    let mut factory_mbr = [0u8; 512];
+    factory_mbr[MBR_TABLE_OFFSET..MBR_TABLE_OFFSET + 16].copy_from_slice(&enc_part(factory.p1));
+    factory_mbr[MBR_TABLE_OFFSET + 16..MBR_TABLE_OFFSET + 32]
+        .copy_from_slice(&enc_part(factory.p2));
+    factory_mbr[MBR_SIG_OFFSET..512].copy_from_slice(&MBR_SIGNATURE);
+    fs::write(&mbr, factory_mbr).unwrap();
+
+    let mb_k = dir.path().join("mzd-boot-zImage.dtb");
+    let mb_ir = dir.path().join("mzd-boot-initramfs.cpio.zst");
+    fs::write(&mb_k, make_synthetic_zimage_dtb(98_304, 4096)).unwrap();
+    let mut ir_bytes = vec![0x28, 0xb5, 0x2f, 0xfd];
+    ir_bytes.extend((0..32_768).map(|i| (i as u8).wrapping_mul(17)));
+    fs::write(&mb_ir, &ir_bytes).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
+
+    // 1. First-time Path A install via CLI
+    let out_inst = Command::new(bin)
+        .args([
+            "path-a-install",
+            "--target",
+            ffx.to_str().unwrap(),
+            "--mbr-dev",
+            mbr.to_str().unwrap(),
+            "--p1-dir",
+            p1_dir.to_str().unwrap(),
+            "--p3-dir",
+            p3_dir.to_str().unwrap(),
+            "--scratch-dir",
+            scratch_dir.to_str().unwrap(),
+            "--rootfs-dir",
+            os_a_dir.to_str().unwrap(),
+            "--os-name",
+            "Greenlight",
+            "--os-version",
+            "0.4.0",
+            "--mzd-boot-kernel",
+            mb_k.to_str().unwrap(),
+            "--mzd-boot-initramfs",
+            mb_ir.to_str().unwrap(),
+            "--boot1",
+            boot1.to_str().unwrap(),
+            "--min-scratch-bytes",
+            "1048576",
+            "--progress-file",
+            prog_json.to_str().unwrap(),
+            "--allow-regular-file",
+        ])
+        .output()
+        .expect("run path-a-install");
+    assert!(
+        out_inst.status.success(),
+        "path-a-install failed: {}",
+        String::from_utf8_lossy(&out_inst.stderr)
+    );
+    let inst_out = String::from_utf8_lossy(&out_inst.stdout);
+    assert!(inst_out.contains("PATH_A_INSTALL_OK: resumed=none slot=a"));
+    assert!(inst_out.contains("recovery_cleaned=1"));
+    assert!(
+        fs::read_to_string(&prog_json)
+            .unwrap()
+            .contains("\"pct\":100")
+    );
+    assert_ne!(fs::read(&mbr).unwrap(), factory_mbr.to_vec());
+
+    // 2. Thrash-free A/B swap via CLI (identical mzd-boot -> skipped=1, Slot B pending!)
+    let out_swap = Command::new(bin)
+        .args([
+            "path-a-swap",
+            "--p3-dir",
+            p3_dir.to_str().unwrap(),
+            "--rootfs-dir",
+            os_b_dir.to_str().unwrap(),
+            "--os-name",
+            "MyOS",
+            "--os-version",
+            "1.0",
+            "--target",
+            ffx.to_str().unwrap(),
+            "--mzd-boot-kernel",
+            mb_k.to_str().unwrap(),
+            "--mzd-boot-initramfs",
+            mb_ir.to_str().unwrap(),
+            "--boot1",
+            boot1.to_str().unwrap(),
+            "--allow-regular-file",
+        ])
+        .output()
+        .expect("run path-a-swap");
+    assert!(
+        out_swap.status.success(),
+        "path-a-swap failed: {}",
+        String::from_utf8_lossy(&out_swap.stderr)
+    );
+    let swap_out = String::from_utf8_lossy(&out_swap.stdout);
+    assert!(
+        swap_out.contains("PATH_A_SWAP_OK: prev_slot=a target_slot=b default_os=custom")
+            && swap_out.contains("mzd_boot_skipped=1")
+    );
+
+    // 3. Full Option 2A Uninstall via CLI -> exact 512 B MBR + exact 22.9 MiB ffx00 + exact p1!
+    let out_un = Command::new(bin)
+        .args([
+            "path-a-uninstall",
+            "--target",
+            ffx.to_str().unwrap(),
+            "--mbr-dev",
+            mbr.to_str().unwrap(),
+            "--p1-dir",
+            p1_dir.to_str().unwrap(),
+            "--p3-dir",
+            p3_dir.to_str().unwrap(),
+            "--scratch-dir",
+            scratch_dir.to_str().unwrap(),
+            "--os-name",
+            "MyOS 1.0",
+            "--boot1",
+            boot1.to_str().unwrap(),
+            "--min-scratch-bytes",
+            "1048576",
+            "--allow-regular-file",
+        ])
+        .output()
+        .expect("run path-a-uninstall");
+    assert!(
+        out_un.status.success(),
+        "path-a-uninstall failed: {}",
+        String::from_utf8_lossy(&out_un.stderr)
+    );
+    let un_out = String::from_utf8_lossy(&out_un.stdout);
+    assert!(un_out.contains("PATH_A_UNINSTALL_OK: resumed=none"));
+    assert!(un_out.contains("boot1_scrubbed=1 recovery_cleaned=1"));
+    assert_eq!(fs::read(&mbr).unwrap(), factory_mbr.to_vec());
+    assert_eq!(
+        Sha256::hash_bytes(&fs::read(&ffx).unwrap()),
+        factory_full_sha
+    );
+    assert_eq!(
+        fs::read(p1_dir.join("jci/resources/map.dat")).unwrap(),
+        vec![0x42u8; 32_768]
+    );
+}

@@ -27,6 +27,9 @@
   var osName =
     typeof cfg.osName === "string" && cfg.osName.length > 0 ? cfg.osName : "<unnamed>";
   var allowInstall = cfg.allowInstall !== false;
+  var promptMode = cfg.mode === "resume" ? "resume" : "usb";
+  var resumeOp = cfg.resumeOp === "uninstall" ? "uninstall" : "install";
+  var installMode = typeof cfg.installMode === "string" ? cfg.installMode : "default";
   var baseUrl = "http://127.0.0.1:" + String(Math.floor(port));
   var own = Object.prototype.hasOwnProperty;
 
@@ -43,7 +46,7 @@
 
   var dead = false;
   var busy = false;
-  var stage = "choose"; // choose | confirm | progress | notice
+  var stage = promptMode === "resume" ? "resume" : "choose"; // choose | confirm | resume | progress | notice
   var activeDialog = null;
   var activeRestores = [];
   var wakeTimer = null;
@@ -55,6 +58,8 @@
   var activeProgressTitle = "";
   var activeProgressSub = "";
   var missedPings = 0;
+  var rebooting = false;
+  var sessionDead = false;
   var pendingXhr = null;
 
   function getFw() {
@@ -483,15 +488,55 @@
           scheduleWake(250);
         }
       });
+    } else if (stage === "resume") {
+      var isUninst = resumeOp === "uninstall";
+      var rTitle = isUninst ? "Resume Uninstall?" : "Resume Install?";
+      var rBody = isUninst
+        ? "Previous uninstall of " + osName + " was interrupted.\nResume now to finish restoring Mazda Connect."
+        : "Previous install of " + osName + " was interrupted.\nResume now to finish installing.";
+      var rProgTitle = isUninst
+        ? "Uninstalling " + osName + "..."
+        : "Installing " + osName + "...";
+      var rProgSub =
+        "Do not turn off the car or remove USB/SD.\nKeep engine running, or press brake / open door every 5 min.";
+      openDialog(
+        fw,
+        rTitle,
+        rBody,
+        {
+          button1: { label: "Cancel", appData: "cancel" },
+          button2: { label: "Resume", appData: "resume" }
+        },
+        false,
+        function (action) {
+          if (dead) {
+            return;
+          }
+          if (action === "cancel" || action === "back") {
+            cleanup("cancel");
+          } else if (action === "resume") {
+            dispatchChoice("resume", rProgTitle, rProgSub);
+          } else {
+            scheduleWake(250);
+          }
+        }
+      );
     } else if (stage === "confirm") {
       var cBtns = {
         button1: { label: "Cancel", appData: "back" },
         button2: { label: "Install", appData: "confirm_install" }
       };
+      var isFirstPathA = installMode === "path-a-install";
+      var cBody = isFirstPathA
+        ? "Prepares internal storage and installs " + osName + ".\nOriginal Mazda system stays backed up on USB."
+        : "Replaces Mazda Connect at startup.\nOriginal system stays backed up.";
+      var pSub = isFirstPathA
+        ? "Do not turn off the car or remove USB/SD.\nKeep engine running, or press brake / open door every 5 min."
+        : "Do not turn off the car or remove USB/SD.";
       openDialog(
         fw,
         "Install " + osName + "?",
-        "Replaces Mazda Connect at startup.\nOriginal system stays backed up.",
+        cBody,
         cBtns,
         false,
         function (action) {
@@ -502,7 +547,7 @@
             stage = "choose";
             scheduleWake(20);
           } else if (action === "confirm_install") {
-            dispatchChoice("install", "Installing " + osName + "...", "Do not turn off the car.");
+            dispatchChoice("install", "Installing " + osName + "...", pSub);
           } else {
             scheduleWake(250);
           }
@@ -519,7 +564,11 @@
           if (dead) {
             return;
           }
-          stage = "choose";
+          if (sessionDead) {
+            cleanup("session_ended");
+            return;
+          }
+          stage = promptMode === "resume" ? "resume" : "choose";
           scheduleWake(20);
         }
       );
@@ -527,7 +576,7 @@
       openDialog(
         fw,
         activeProgressTitle || "Installing " + osName + "...",
-        activeProgressSub || "Do not turn off the car.",
+        activeProgressSub || "Do not turn off the car or remove USB/SD.",
         null,
         true,
         function () {
@@ -580,26 +629,46 @@
   win.__mzdBootPrompt = api;
 
   // Poll shell session liveness even during progress so USB unplug or preflight abort
-  // cleanly releases the modal instead of leaving a stuck progress overlay.
+  // cleanly releases the modal instead of leaving a stuck progress overlay, while latching
+  // `rebooting` so Stock init shutdown never flashes a false error dialog.
   pingTimer = setInterval(function () {
-    if (dead) {
+    if (dead || rebooting) {
       return;
     }
     sendSimpleGet("/ping?t=" + token, function (res) {
-      if (dead) {
+      if (dead || rebooting) {
+        return;
+      }
+      if (res && res.ok === true && res.rebooting === true) {
+        rebooting = true;
+        missedPings = 0;
         return;
       }
       if (res && res.ok === true && res.alive === true) {
         missedPings = 0;
+        if (busy && stage === "progress" && res.progress && typeof res.progress.pct === "number") {
+          var pPhase = typeof res.progress.phase === "string" ? res.progress.phase : "";
+          var pEta = typeof res.progress.eta === "string" && res.progress.eta.length > 0
+            ? " · " + res.progress.eta
+            : "";
+          var pLine = (pPhase ? pPhase + " (" : "(") + String(Math.floor(res.progress.pct)) + "%)" + pEta;
+          var caution = res.progress.multiMinute
+            ? "Do not turn off the car or remove USB/SD.\nKeep engine running, or press brake / open door every 5 min.\n" + pLine
+            : "Do not turn off the car or remove USB/SD.\n" + pLine;
+          activeProgressSub = caution;
+          if (activeDialog && typeof activeDialog.setText2 === "function") {
+            try {
+              activeDialog.setText2(caution);
+            } catch (e) {}
+          }
+        }
         return;
       }
       if (busy) {
-        if (res && res.rebooting === true) {
-          return;
-        }
         missedPings += 1;
         if (missedPings >= 2) {
           busy = false;
+          sessionDead = true;
           destroyActiveDialog();
           stage = "notice";
           noticeTitle = "Action did not finish";

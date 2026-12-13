@@ -449,6 +449,27 @@ has_live_cd_payloads() {
              || { [ -f "${USB_DIR}/greenlight-boot" ] && [ ! -L "${USB_DIR}/greenlight-boot" ]; }; }
 }
 
+has_unfinished_recovery_journal() {
+    rj="${USB_DIR}/MZD_RECOVERY/journal.toml"
+    [ -f "$rj" ] && [ ! -L "$rj" ] || return 1
+    rj_sz=$(wc -c < "$rj" 2>/dev/null | tr -d ' \t\r\n')
+    case "$rj_sz" in
+        ""|*[!0-9]*) return 1 ;;
+    esac
+    [ "$rj_sz" -gt 0 ] && [ "$rj_sz" -le 16384 ] || return 1
+    awk '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*stage[[:space:]]*=[[:space:]]*"/ {
+            s = $0
+            sub(/^[[:space:]]*stage[[:space:]]*=[[:space:]]*"/, "", s)
+            sub(/".*/, "", s)
+            if (s != "" && s != "completed") found = 1
+            exit
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$rj" 2>/dev/null
+}
+
 is_fresh_install_output() {
     case "$1" in
         *MZD_BOOTSTRAP_INSTALLED*|*MZD_BOOTSTRAP_UPGRADED*|*MZD_BOOTSTRAP_REPAIRED*)
@@ -672,7 +693,9 @@ should_launch_oem_prompt() {
     [ "$ACTION" = "install" ] || return 1
     [ "$NO_PROMPT" -eq 0 ] || return 1
     [ "$SEEN_OEM_SH" -eq 1 ] && [ "$SEEN_OEM_JS" -eq 1 ] || return 1
-    has_live_cd_payloads || return 1
+    if ! has_live_cd_payloads && ! has_unfinished_recovery_journal; then
+        return 1
+    fi
     if [ "$PROMPT_MODE" = "none" ]; then
         return 1
     fi

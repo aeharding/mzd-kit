@@ -1542,11 +1542,38 @@ assert_contains "$RESP_JS_HEAD" '"osName":"Greenlight 0.5.0"' "Phase 4 HTTP: /pr
 RESP_PING=$(printf 'GET /ping?t=%s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
 assert_contains "$RESP_PING" '"alive":true' "Phase 4 HTTP: /ping reports alive:true while USB mounted"
 
-# Moving vehicle refused on install
+# Moving vehicle refused on BOTH try and install (P1-4b)
+RESP_MOV_TRY=$(printf 'GET /choose?t=%s&a=try&m=1 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_MOV_TRY" '"ok":false' "Phase 4 HTTP (P1-4b): moving vehicle (m=1) refused for try"
+assert_contains "$RESP_MOV_TRY" "Vehicle must be parked" "Phase 4 HTTP (P1-4b): moving try refusal returns parked guidance"
+assert_eq "$([ -f "$P4_HTTP_WORK/choice" ] && echo 1 || echo 0)" "0" "Phase 4 HTTP (P1-4b): moving try refusal writes no choice"
+
 RESP_MOV=$(printf 'GET /choose?t=%s&a=install&m=1 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
 assert_contains "$RESP_MOV" '"ok":false' "Phase 4 HTTP: moving vehicle (m=1) refused for install"
 assert_contains "$RESP_MOV" "Vehicle must be parked" "Phase 4 HTTP: moving refusal returns parked guidance"
 assert_eq "$([ -f "$P4_HTTP_WORK/choice" ] && echo 1 || echo 0)" "0" "Phase 4 HTTP: moving refusal writes no choice"
+
+# Noglob wildcard token rejected cleanly (P2-2)
+RESP_GLOB=$(printf 'GET /choose?t=*&a=*&m=0 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_GLOB" "403 Forbidden" "Phase 4 HTTP (P2-2): wildcard query params do not glob-expand (403)"
+
+# Live-CMU FMVSS 111 fail-closed when Reverse GPIO is missing/unreadable (P1-4a)
+cat > "$P4_HTTP_WORK/ctx.env" << EOF
+ROOT=${P4_TAMPER_ROOT}
+REV=${TMP_ROOT}/missing-reverse-gpio
+VOLT=${P4_VOLT_FILE}
+REV_FAIL_CLOSED=1
+EOF
+RESP_FC_TRY=$(printf 'GET /choose?t=%s&a=try&m=0 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_FC_TRY" '"ok":false' "Phase 4 HTTP (P1-4a): missing Reverse GPIO fails closed on try"
+RESP_FC_INST=$(printf 'GET /choose?t=%s&a=install&m=0 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_FC_INST" '"ok":false' "Phase 4 HTTP (P1-4a): missing Reverse GPIO fails closed on install"
+cat > "$P4_HTTP_WORK/ctx.env" << EOF
+ROOT=${P4_TAMPER_ROOT}
+REV=${P4_REV_FILE}
+VOLT=${P4_VOLT_FILE}
+REV_FAIL_CLOSED=1
+EOF
 
 # Reverse engaged refused on both try and install
 printf '0\n' > "$P4_REV_FILE" # Stock active-low: 0 = Reverse engaged
@@ -1673,7 +1700,7 @@ OUT_P4_TRY=$(
 )
 P4_USB_CANON="$(cd "$P4_USB" && pwd -P)"
 assert_contains "$OUT_P4_TRY" "OEM_PROMPT_DONE: action=try status=ok writes=0" "Phase 4 Try: completes with writes=0"
-assert_contains "$(cat "$P4_CARRIER_LOG")" "CARRIER: boot --boot-dir $P4_USB_CANON" "Phase 4 Try: invokes mzd-carrier boot directly on USB dir"
+assert_contains "$(cat "$P4_CARRIER_LOG")" "CARRIER: boot --boot-dir $P4_USB_CANON --quiesce-mount $P4_USB_CANON" "Phase 4 Try (P1-4c): invokes mzd-carrier boot with --quiesce-mount on USB dir"
 if cmp -s "$TMP_ROOT/stock-orig-ref" "$P4_ROOT_E2E/jci/scripts/stage_1.sh"; then
     pass "Phase 4 Try: leaves /jci/scripts/stage_1.sh 0-byte-diff untouched"
 else
@@ -1776,6 +1803,109 @@ assert_contains "$(cat "$P4_ENV_CAPTURE")" "GL_FH_BOOT1_PATH=$P4_MOCK_BOOT1" "Ph
 assert_contains "$(cat "$P4_ENV_CAPTURE")" "SPLICED_KERNEL_BYTES=168" "Phase 4 Install (Mode B): splices plain zImage (128B) + DTB (40B) = 168B"
 assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Install (Mode B): triggers single reboot into installed OS"
 
+# 9c-6b (P2-1): Sharing USB stick with Car A's factory-sector0.bin on a fresh Stock Car B captures Car B's fresh Sector 0!
+python3 -B - "$P4_USB/factory-sector0.bin" << 'PY'
+import sys
+car_a = bytearray(512)
+car_a[0:4] = b"TOOB"
+car_a[8:12] = b"CARA"
+open(sys.argv[1], "wb").write(car_a)
+PY
+OUT_P4_CARB=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-carb" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-carb" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00" \
+    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_CARB" "OEM_FACTORY_BACKUP: captured_512b" "Phase 4 Install (P2-1): fresh Stock Car B captures its own Sector 0 instead of reusing Car A's USB backup"
+
+# 9c-6c (P1-1): Real MZF1 boot1 recovery (+76 offset + SHA-256 verification) with torn Slot A -> healthy Slot B!
+P4_MZF1_REF="$TMP_ROOT/p4-mzf1-ref-sector0.bin"
+P4_MZF1_BOOT1="$TMP_ROOT/p4-mzf1-torn-boot1.bin"
+python3 -B - "$P4_MZF1_REF" "$P4_MZF1_BOOT1" << 'PY'
+import hashlib, struct, sys, zlib
+ref_path, b1_path = sys.argv[1:3]
+s0 = bytearray(512)
+s0[0:4] = b"TOOB"
+s0[4:8] = struct.pack("<I", 1)
+s0[16:24] = b"MZF1REF!"
+open(ref_path, "wb").write(s0)
+stock_sha = hashlib.sha256(b"stock-protected").digest()
+s0_sha = hashlib.sha256(s0).digest()
+rec = bytearray(592)
+rec[0:4] = b"MZF1"
+rec[4:8] = struct.pack("<I", 1)
+rec[8] = 0x00
+rec[12:44] = stock_sha
+rec[44:76] = s0_sha
+rec[76:588] = s0
+crc = zlib.crc32(rec[0:588]) & 0xffffffff
+rec[588:592] = struct.pack("<I", crc)
+# Slot A @ 1024 has torn byte inside factory_sector0 (must be rejected by SHA-256!); Slot B @ 3072 is valid!
+torn = bytearray(rec)
+torn[76 + 20] ^= 0xff
+boot1 = bytearray(8192)
+boot1[1024:1024 + 592] = torn
+boot1[3072:3072 + 592] = rec
+open(b1_path, "wb").write(boot1)
+PY
+# Simulate already-installed Split-TOOB (end_excl=12000 > 7789) with NO factory-sector0.bin on USB
+P4_A2_UPG="$TMP_ROOT/p4-a2-upgrade-flag"
+: > "$P4_A2_UPG"
+cat > "$P4_USB/option-a2-ffx00" << EOF
+#!/bin/sh
+printf 'A2: %s\n' "\$*" >> "$P4_A2_LOG"
+case "\${1:-}" in
+    inspect)
+        echo "INSPECT_OK: bytes=22908928 sectors=44744 block_dev=0"
+        if [ -f "$P4_A2_UPG" ]; then
+            echo "  entry[0]: type=0 payload_bytes=2000000 start_sector=8192 num_sectors=3808 end_excl=12000"
+        else
+            echo "  entry[0]: type=0 payload_bytes=2000000 start_sector=1 num_sectors=4000 end_excl=4001"
+        fi
+        exit 0
+        ;;
+    preflight)
+        echo "PREFLIGHT_OK: clean_canvas=1"
+        exit 0
+        ;;
+    flash-helper-exec)
+        echo "GL_FLASH_HELPER_OK: action=update layout=split-toob embedded_stock=1 mzf1=1"
+        exit 0
+        ;;
+esac
+exit 0
+EOF
+chmod 755 "$P4_USB/option-a2-ffx00"
+rm -f "$P4_USB/factory-sector0.bin"
+OUT_P4_MZF1=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-mzf1" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-mzf1" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00" \
+    MZD_OEM_BOOT1_TARGET="$P4_MZF1_BOOT1" \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_MZF1" "OEM_FACTORY_BACKUP: recovered_from_mzf1" "Phase 4 Install (P1-1): recovers factory Sector 0 from healthy MZF1 Slot B when Slot A is torn"
+if cmp -s "$P4_MZF1_REF" "$P4_USB/factory-sector0.bin"; then
+    pass "Phase 4 Install (P1-1): recovered MZF1 factory-sector0.bin matches exact 512 B reference (+76 offset + SHA-256)"
+else
+    fail "Phase 4 Install (P1-1): MZF1 factory-sector0.bin mismatch!"
+fi
+rm -f "$P4_A2_UPG"
+
 # 9c-7: Detached setsid mode returns immediately without blocking jci-autoupdate & invokes Opera dbus-send!
 P4_DBUS_LOG="$TMP_ROOT/p4-dbus.log"
 P4_MOCK_DBUS="$TMP_ROOT/p4-mock-dbus-send"
@@ -1824,6 +1954,217 @@ done
 assert_contains "$(cat "$P4_DBUS_LOG")" "com.jci.opera_IHU_PRIMARY.Navigate" "Phase 4: detached session delivers prompt via com.jci.opera_IHU_PRIMARY.Navigate"
 assert_contains "$(cat "$P4_DBUS_LOG")" "http://127.0.0.1:15567/prompt.js?t=" "Phase 4: Navigate injects tokenized localhost prompt.js"
 assert_eq "$([ -d "$TMP_ROOT/p4-lock-det" ] && echo 1 || echo 0)" "0" "Phase 4: detached session cleanly releases atomic lock on exit"
+
+# 9c-8 (P1-3): Failing tcpsvd aborts fail-closed BEFORE dbus-send and releases lock immediately (no 120s hang)!
+P4_FAIL_TCPSVD="$TMP_ROOT/p4-fail-tcpsvd"
+cat > "$P4_FAIL_TCPSVD" << 'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$P4_FAIL_TCPSVD"
+: > "$P4_DBUS_LOG"
+OUT_P4_BIND_FAIL=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-bfail" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-bfail" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_DBUS_SEND="$P4_MOCK_DBUS" \
+    MZD_OEM_DBUS_SOCKET="$P4_MOCK_SOCK" \
+    MZD_OEM_TCPSVD="$P4_FAIL_TCPSVD" \
+    MZD_OEM_OPERA_WAIT_S=1 \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_BIND_FAIL" "OEM_PROMPT_ABORT: tcpsvd_failed_to_bind" "Phase 4 (P1-3): dead tcpsvd aborts fail-closed before dbus-send"
+assert_eq "$(wc -l < "$P4_DBUS_LOG" | tr -d ' \t\r\n')" "0" "Phase 4 (P1-3): dead tcpsvd never sends Opera Navigate"
+assert_eq "$([ -d "$TMP_ROOT/p4-lock-bfail" ] && echo 1 || echo 0)" "0" "Phase 4 (P1-3): dead tcpsvd releases lock immediately"
+
+# 9c-9: Path A first-time install (rootfs/ + fresh car without p3) -> path-a-install + progress.json + single reboot
+P4_MBR_IMG="$TMP_ROOT/p4-mock-mbr.bin"
+P4_P1_DIR="$TMP_ROOT/p4-mock-p1"
+P4_P3_DIR="$TMP_ROOT/p4-mock-p3"
+mkdir -p "$P4_P1_DIR" "$P4_P3_DIR" "$P4_USB/rootfs/sbin"
+printf '#!/bin/sh\n' > "$P4_USB/rootfs/sbin/init"
+printf 'MBR512' > "$P4_MBR_IMG"
+cat > "$P4_USB/option-a2-ffx00" << EOF
+#!/bin/sh
+printf 'A2: %s\n' "\$*" >> "$P4_A2_LOG"
+case "\${1:-}" in
+    path-a-install)
+        echo "PATH_A_INSTALL_OK: resumed=none slot=a p3_start=3618816 p3_sectors=4065280 recovery_cleaned=1"
+        exit 0
+        ;;
+    path-a-swap)
+        echo "PATH_A_SWAP_OK: prev_slot=a target_slot=b default_os=custom mzd_boot_skipped=1"
+        exit 0
+        ;;
+    path-a-uninstall)
+        echo "PATH_A_UNINSTALL_OK: resumed=uninstall_sector0_restored boot1_scrubbed=1 recovery_cleaned=1"
+        exit 0
+        ;;
+esac
+exit 0
+EOF
+chmod 755 "$P4_USB/option-a2-ffx00"
+: > "$P4_A2_LOG"
+: > "$P4_REBOOT_LOG"
+OUT_P4_PAI=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-pai" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-pai" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00" \
+    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
+    MZD_OEM_MBR_TARGET="$P4_MBR_IMG" \
+    MZD_OEM_P1_DIR="$P4_P1_DIR" \
+    MZD_OEM_P3_DIR="$P4_P3_DIR" \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_PAI" "OEM_PROMPT_DONE: action=install mode=path-a-install status=ok" "Phase 4 Path A: first-time install completes cleanly via option-a2-ffx00 path-a-install"
+assert_contains "$(cat "$P4_A2_LOG")" "A2: path-a-install --target $P4_MOCK_FFX00 --mbr-dev $P4_MBR_IMG" "Phase 4 Path A: passes ffx00 + mbr + scratch + rootfs + progress-file to path-a-install"
+assert_contains "$(cat "$P4_A2_LOG")" "--progress-file " "Phase 4 Path A: wires live --progress-file for Opera /ping progress updates"
+assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Path A: first-time install triggers single reboot"
+
+# 9c-10: Path A thrash-free A/B OS swap (existing p3/mzd-boot/boot-state.toml) -> path-a-swap (0 p1/MBR touches!)
+mkdir -p "$P4_P3_DIR/mzd-boot"
+printf 'schema = 1\nactive_slot = "a"\n' > "$P4_P3_DIR/mzd-boot/boot-state.toml"
+: > "$P4_A2_LOG"
+: > "$P4_REBOOT_LOG"
+OUT_P4_PAS=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-pas" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-pas" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00" \
+    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
+    MZD_OEM_MBR_TARGET="$P4_MBR_IMG" \
+    MZD_OEM_P1_DIR="$P4_P1_DIR" \
+    MZD_OEM_P3_DIR="$P4_P3_DIR" \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_PAS" "OEM_PROMPT_DONE: action=install mode=path-a-swap status=ok" "Phase 4 Path A: existing mmcblk0p3 dispatches thrash-free path-a-swap"
+assert_contains "$(cat "$P4_A2_LOG")" "A2: path-a-swap --p3-dir $P4_P3_DIR" "Phase 4 Path A: path-a-swap targets inactive A/B slot without touching p1/MBR"
+assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Path A: A/B swap triggers single reboot"
+
+# 9c-11: MZD_RECOVERY/ Stock automatic resume detection (both scratch-only Uninstall resume & Install resume + /ping progress!)
+P4_REC_USB="$TMP_ROOT/p4-recovery-only-usb"
+mkdir -p "$P4_REC_USB/MZD_RECOVERY"
+cp -R "$P4_USB/mzd-bootstrap" "$P4_REC_USB/mzd-bootstrap"
+cp -f "$P4_USB/option-a2-ffx00" "$P4_REC_USB/option-a2-ffx00"
+# Notice: ZERO cmu-boot.toml and ZERO mzd-carrier on P4_REC_USB (plain scratch USB stick)!
+cat > "$P4_REC_USB/MZD_RECOVERY/journal.toml" << 'EOF'
+schema = 1
+operation = "uninstall"
+stage = "uninstall_sector0_restored"
+os_name = "Greenlight 0.4.0"
+EOF
+: > "$P4_A2_LOG"
+: > "$P4_REBOOT_LOG"
+OUT_P4_RES_MOV=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-res-mov" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-res-mov" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=resume \
+    MZD_OEM_MOCK_MOVING=1 \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00" \
+    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
+    MZD_OEM_MBR_TARGET="$P4_MBR_IMG" \
+    MZD_OEM_P1_DIR="$P4_P1_DIR" \
+    MZD_OEM_P3_DIR="$P4_P3_DIR" \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_REC_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_RES_MOV" '"ok":false,"title":"Vehicle must be parked"' "Phase 4 Resume: /choose?a=resume enforces parked interlock (m=1 refused)"
+assert_eq "$(wc -l < "$P4_A2_LOG" | tr -d ' \t\r\n')" "0" "Phase 4 Resume: refused moving resume runs zero flash commands"
+
+OUT_P4_RES_UN=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-res-un" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-res-un" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=resume \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00" \
+    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
+    MZD_OEM_MBR_TARGET="$P4_MBR_IMG" \
+    MZD_OEM_P1_DIR="$P4_P1_DIR" \
+    MZD_OEM_P3_DIR="$P4_P3_DIR" \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_REC_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_RES_UN" "OEM_RECOVERY_DETECTED: op=uninstall stage=uninstall_sector0_restored os=Greenlight 0.4.0" "Phase 4 Resume: auto-detects interrupted uninstall journal on scratch-only USB (zero cmu-boot.toml)"
+assert_contains "$OUT_P4_RES_UN" "OEM_PROMPT_DONE: action=resume op=uninstall status=ok" "Phase 4 Resume: completes interrupted Option 2A uninstall cleanly"
+assert_contains "$(cat "$P4_A2_LOG")" "A2: path-a-uninstall --target $P4_MOCK_FFX00 --mbr-dev $P4_MBR_IMG" "Phase 4 Resume: invokes option-a2-ffx00 path-a-uninstall"
+assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Resume: triggers single reboot after uninstall resume"
+
+# Interrupted install journal on OS USB -> resumes path-a-install cleanly!
+mkdir -p "$P4_USB/MZD_RECOVERY"
+cat > "$P4_USB/MZD_RECOVERY/journal.toml" << 'EOF'
+schema = 1
+operation = "install"
+stage = "install_mbr_patched"
+os_name = "Greenlight 0.5.0"
+EOF
+: > "$P4_A2_LOG"
+: > "$P4_REBOOT_LOG"
+OUT_P4_RES_IN=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-res-in" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-res-in" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=resume \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00" \
+    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
+    MZD_OEM_MBR_TARGET="$P4_MBR_IMG" \
+    MZD_OEM_P1_DIR="$P4_P1_DIR" \
+    MZD_OEM_P3_DIR="$P4_P3_DIR" \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_RES_IN" "OEM_RECOVERY_DETECTED: op=install stage=install_mbr_patched" "Phase 4 Resume: auto-detects interrupted install journal"
+assert_contains "$OUT_P4_RES_IN" "OEM_PROMPT_DONE: action=resume op=install status=ok" "Phase 4 Resume: completes interrupted install via path-a-install"
+assert_contains "$(cat "$P4_A2_LOG")" "A2: path-a-install --target $P4_MOCK_FFX00" "Phase 4 Resume: install resume invokes path-a-install"
+
+# Completed journal (`stage = "completed"`) is ignored cleanly (enters normal USB menu, not resume)!
+cat > "$P4_USB/MZD_RECOVERY/journal.toml" << 'EOF'
+schema = 1
+operation = "install"
+stage = "completed"
+os_name = "Greenlight 0.5.0"
+EOF
+OUT_P4_RES_DONE=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-res-done" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-res-done" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=cancel \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+if printf '%s' "$OUT_P4_RES_DONE" | grep -Fq "OEM_RECOVERY_DETECTED:"; then
+    fail "Phase 4 Resume: completed journal unexpectedly triggered resume!"
+else
+    pass "Phase 4 Resume: completed journal (stage=completed) stays in normal USB prompt"
+fi
+rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs"
+
+# Live `/ping` streams `progress.json` cleanly when present
+printf '{"phase":"Backing up Mazda system","pct":42,"eta":"About 2 min remaining","multiMinute":true}\n' > "$P4_HTTP_WORK/progress.json"
+RESP_PING_PROG=$(printf 'GET /ping?t=%s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_PING_PROG" '"progress":{"phase":"Backing up Mazda system","pct":42,"eta":"About 2 min remaining","multiMinute":true}' "Phase 4 HTTP: /ping streams live progress.json to Opera Dialog3Ctrl"
+rm -f "$P4_HTTP_WORK/progress.json"
 
 # 9d. Behavioral execution of mzd-oem-prompt.js inside Node against mock Mazda Opera framework
 if command -v node >/dev/null 2>&1; then
@@ -1878,6 +2219,8 @@ function runScenario(opts) {
         props,
         focus: props.initialFocus || 0,
         destroyed: false,
+        lastText2: props.text2 || "",
+        setText2: (t) => { dlg.lastText2 = t; },
         divElt: { classList: { add() {} }, style: {} },
         handleControllerEvent: (ev) => {
           if (ev === "cw" || ev === "right") dlg.focus = (dlg.focus + 1) % Math.max(btnKeys.length, 1);
@@ -1898,6 +2241,7 @@ function runScenario(opts) {
   };
 
   let timers = [];
+  let intervals = [];
   const win = {
     framework: fw,
     ocCarPlay: { cancel: () => { ocCancelled++; } },
@@ -1905,7 +2249,10 @@ function runScenario(opts) {
       token: "abcdef0123456789abcdef0123456789",
       port: 15567,
       osName: opts.osName !== undefined ? opts.osName : "Greenlight 0.5.0",
-      allowInstall: opts.allowInstall !== false
+      allowInstall: opts.allowInstall !== false,
+      mode: opts.mode || "usb",
+      resumeOp: opts.resumeOp || "install",
+      installMode: opts.installMode || "default"
     },
     XMLHttpRequest: function () {
       this.open = (m, url) => { this.url = url; };
@@ -1913,9 +2260,14 @@ function runScenario(opts) {
       this.send = () => {
         requests.push(this.url);
         this.readyState = 4;
-        this.status = 200;
         const reply = opts.httpReply ? opts.httpReply(this.url) : { ok: true, alive: true };
-        this.responseText = JSON.stringify(reply);
+        if (reply === null) {
+          this.status = 0;
+          this.responseText = "";
+        } else {
+          this.status = 200;
+          this.responseText = JSON.stringify(reply);
+        }
         if (this.onreadystatechange) this.onreadystatechange();
       };
     }
@@ -1937,8 +2289,8 @@ function runScenario(opts) {
     JSON,
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
     clearTimeout: () => {},
-    setInterval: () => 1,
-    clearInterval: () => {}
+    setInterval: (fn) => { intervals.push(fn); return intervals.length; },
+    clearInterval: () => { intervals = []; }
   });
   vm.runInContext(code, ctx);
   const pump = () => {
@@ -1946,7 +2298,10 @@ function runScenario(opts) {
     timers = [];
     for (const fn of q) fn();
   };
-  return { win, fw, dialogs, sentMmui, requests, pump, getOcCancelled: () => ocCancelled, getActive: () => activeDlg, baseInput };
+  const tickPing = () => {
+    for (const fn of intervals.slice()) fn();
+  };
+  return { win, fw, dialogs, sentMmui, requests, pump, tickPing, getOcCancelled: () => ocCancelled, getActive: () => activeDlg, baseInput };
 }
 
 // 1. Reverse camera (backupparking) active -> NEVER sends Global.IntentHome and NEVER opens dialog!
@@ -1990,7 +2345,7 @@ cp.fw.common.handleControllerEvent("select");
 assert.strictEqual(cp.getActive().props.contentStyle, "style27");
 assert.strictEqual(cp.getActive().props.fullScreen, true);
 assert.strictEqual(cp.getActive().props.text1, "Installing Greenlight 0.5.0...");
-assert.strictEqual(cp.getActive().props.text2, "Do not turn off the car.");
+assert.strictEqual(cp.getActive().props.text2, "Do not turn off the car or remove USB/SD.");
 assert(cp.requests.some((u) => u.includes("/choose?t=abcdef0123456789abcdef0123456789&a=install&m=0")));
 
 // 3. Commander goBack on 3-button prompt -> sends cancel & restores common.handleControllerEvent!
@@ -2016,6 +2371,90 @@ mov.fw.common.handleControllerEvent("select");
 mov.pump();
 assert.strictEqual(mov.getActive().props.title, "Vehicle must be parked");
 assert.strictEqual(mov.getActive().props.buttonConfig.button1.label, "OK");
+
+// 5 (P1-2): Latching rebooting:true prevents false error dialog when Stock init shuts down tcpsvd!
+let pingStep = 0;
+const reb = runScenario({
+  httpReply: (url) => {
+    if (url.includes("/choose")) return { ok: true, choice: "install" };
+    pingStep++;
+    if (pingStep === 1) return { ok: true, alive: true, rebooting: true };
+    return null; // tcpsvd closed during reboot
+  }
+});
+reb.fw.common.handleControllerEvent("cw");
+reb.fw.common.handleControllerEvent("cw");
+reb.fw.common.handleControllerEvent("select");
+reb.pump();
+reb.fw.common.handleControllerEvent("cw");
+reb.fw.common.handleControllerEvent("select");
+reb.tickPing(); // latches rebooting = true
+reb.tickPing(); // disconnect ignored
+reb.tickPing(); // disconnect ignored
+reb.pump();
+assert.strictEqual(reb.getActive().props.contentStyle, "style27");
+assert.strictEqual(reb.getActive().props.text1, "Installing Greenlight 0.5.0...");
+
+// 6 (P2-4): Dead backend without rebooting:true shows error notice, and OK closes cleanly (never flashes dead menu)!
+const deadS = runScenario({
+  httpReply: (url) => (url.includes("/choose") ? { ok: true, choice: "install" } : null)
+});
+deadS.fw.common.handleControllerEvent("cw");
+deadS.fw.common.handleControllerEvent("cw");
+deadS.fw.common.handleControllerEvent("select");
+deadS.pump();
+deadS.fw.common.handleControllerEvent("cw");
+deadS.fw.common.handleControllerEvent("select");
+deadS.tickPing();
+deadS.tickPing();
+deadS.pump();
+assert.strictEqual(deadS.getActive().props.title, "Action did not finish");
+deadS.fw.common.handleControllerEvent("select"); // OK -> cleanup("session_ended")
+deadS.pump();
+assert.strictEqual(deadS.getActive(), null);
+
+// 7 (Path A First-Time Install): ACC-shutoff guidance + live /ping progress.json updates setText2!
+const pa = runScenario({
+  installMode: "path-a-install",
+  httpReply: (url) => {
+    if (url.includes("/choose")) return { ok: true, choice: "install" };
+    return {
+      ok: true,
+      alive: true,
+      rebooting: false,
+      progress: { phase: "Backing up Mazda system", pct: 42, eta: "About 2 min remaining", multiMinute: true }
+    };
+  }
+});
+pa.fw.common.handleControllerEvent("cw");
+pa.fw.common.handleControllerEvent("cw");
+pa.fw.common.handleControllerEvent("select");
+pa.pump();
+pa.fw.common.handleControllerEvent("cw");
+pa.fw.common.handleControllerEvent("select");
+assert(pa.getActive().props.text2.includes("Keep engine running, or press brake / open door every 5 min."));
+pa.tickPing();
+assert(pa.getActive().lastText2.includes("Backing up Mazda system (42%) · About 2 min remaining"));
+
+// 8 (MZD_RECOVERY Resume Uninstall): opens Cancel-default "Resume Uninstall?", Commander cw+select dispatches a=resume!
+const resU = runScenario({ mode: "resume", resumeOp: "uninstall", osName: "Greenlight 0.4.0" });
+assert.strictEqual(resU.dialogs[0].props.title, "Resume Uninstall?");
+assert.strictEqual(resU.dialogs[0].props.initialFocus, 0);
+assert.strictEqual(resU.dialogs[0].props.buttonConfig.button1.label, "Cancel");
+assert.strictEqual(resU.dialogs[0].props.buttonConfig.button2.label, "Resume");
+resU.fw.common.handleControllerEvent("cw");
+resU.fw.common.handleControllerEvent("select");
+assert.strictEqual(resU.getActive().props.contentStyle, "style27");
+assert.strictEqual(resU.getActive().props.text1, "Uninstalling Greenlight 0.4.0...");
+assert(resU.getActive().props.text2.includes("Keep engine running, or press brake / open door every 5 min."));
+assert(resU.requests.some((u) => u.includes("&a=resume&m=0")));
+
+// 9 (MZD_RECOVERY Resume Install): opens Cancel-default "Resume Install?" cleanly!
+const resI = runScenario({ mode: "resume", resumeOp: "install", osName: "Greenlight 0.5.0" });
+assert.strictEqual(resI.dialogs[0].props.title, "Resume Install?");
+assert.strictEqual(resI.dialogs[0].props.initialFocus, 0);
+resI.fw.common.handleControllerEvent("goBack");
+assert(resI.requests.some((u) => u.includes("&a=cancel&m=0")));
 NODE_EOF
     then
         pass "Phase 4 JS: Opera Dialog3Ctrl behavioral harness (Reverse guard, CarPlay/AA reclaim, Commander knob 2-step confirm, goBack restore & moving refusal) PASS"
