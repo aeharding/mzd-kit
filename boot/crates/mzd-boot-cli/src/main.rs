@@ -550,6 +550,7 @@ fn run_live_usb_boot(args: &[String]) -> Result<CmdResult, String> {
         }
     }
 
+    opts.stock_toob_path = resolve_stock_toob_default(&opts.stock_toob_path);
     let mut transport = native_kexec_transport();
     let outcome = run_live_usb_override(&opts, transport.as_mut()).map_err(|e| e.to_string())?;
     match outcome {
@@ -754,6 +755,18 @@ fn run_verify_bundle(args: &[String]) -> Result<CmdResult, String> {
     Ok(CmdResult::ok(format_bundle_report(&report, json)))
 }
 
+const POST_SWITCH_ROOT_STOCK_TOOB_PATH: &str = "/run/mzd-boot/ffx00-stock.bin";
+
+fn resolve_stock_toob_default(configured: &Path) -> PathBuf {
+    if configured == Path::new(DEFAULT_STOCK_TOOB_PATH) && !configured.exists() {
+        let post_sr = Path::new(POST_SWITCH_ROOT_STOCK_TOOB_PATH);
+        if post_sr.exists() {
+            return post_sr.to_path_buf();
+        }
+    }
+    configured.to_path_buf()
+}
+
 fn run_reboot_stock(args: &[String]) -> Result<CmdResult, String> {
     let mut stock_toob = PathBuf::from(DEFAULT_STOCK_TOOB_PATH);
     let mut dry_run = false;
@@ -787,6 +800,7 @@ fn run_reboot_stock(args: &[String]) -> Result<CmdResult, String> {
         }
     }
 
+    let stock_toob = resolve_stock_toob_default(&stock_toob);
     let plan = plan_stock_kexec_from_toob_file(&stock_toob).map_err(|e| e.to_string())?;
     if !dry_run {
         let mut transport = native_kexec_transport();
@@ -1061,6 +1075,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             || Path::new("/dev/mmcblk0p3").exists()
             || scratch_ready_override.is_some()
             || dump_png.is_some());
+    let stock_toob = resolve_stock_toob_default(&stock_toob);
     let has_stock = stock_toob.is_file();
     let allow_install = allow_install_override.unwrap_or(has_stock || dump_png.is_some());
     let allow_uninstall = allow_uninstall_override.unwrap_or(has_stock || dump_png.is_some());
@@ -1186,6 +1201,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     let bs_path_for_cb = boot_state_path.clone();
     // Keep `_outcome` alive across `execute_standalone_menu_action` so any active USB mountpoint
     // (for TryUsb / InstallUsb) and progress DRM scanout stay intact until action execution ends!
+    let stock_toob = resolve_stock_toob_default(&stock_toob);
     let outcome = run_standalone_menu(&mut state, &cfg, move |choice| {
         if let Some(ref p) = bs_path_for_cb {
             persist_default_os_to_boot_state(p, choice);
@@ -1197,6 +1213,8 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         &stock_toob,
         &carrier_bin,
         &option_a2_bin,
+        outcome.scratch_dev.as_deref(),
+        outcome.usb_dev.as_deref(),
     )
 }
 
@@ -1303,12 +1321,67 @@ fn stage_spliced_install_kernel(
     })
 }
 
+fn build_uninstall_carrier_args(
+    path_a_p3_present: bool,
+    stock_toob: &Path,
+    option_a2_bin: &Path,
+    installed_name: &str,
+    scratch_dev: Option<&Path>,
+) -> Vec<String> {
+    if path_a_p3_present {
+        let mut args = vec![
+            "kexec-stock".to_string(),
+            "--ffx00-image".to_string(),
+            stock_toob.to_string_lossy().into_owned(),
+            "--flash-helper-action".to_string(),
+            "path-a-uninstall".to_string(),
+            "--option-a2-bin".to_string(),
+            option_a2_bin.to_string_lossy().into_owned(),
+            "--os-name".to_string(),
+            installed_name.to_string(),
+        ];
+        if let Some(dev) = scratch_dev {
+            args.push("--scratch-dev".to_string());
+            args.push(dev.to_string_lossy().into_owned());
+        }
+        args
+    } else {
+        vec![
+            "kexec-stock".to_string(),
+            "--ffx00-image".to_string(),
+            stock_toob.to_string_lossy().into_owned(),
+            "--flash-helper-action".to_string(),
+            "uninstall".to_string(),
+            "--restore-erased-fill".to_string(),
+            "--scrub-boot1".to_string(),
+            "--option-a2-bin".to_string(),
+            option_a2_bin.to_string_lossy().into_owned(),
+            "--os-name".to_string(),
+            installed_name.to_string(),
+        ]
+    }
+}
+
+fn detect_usb_rootfs_rel(bundle_dir: &Path) -> Option<&'static str> {
+    for rel in ["rootfs", "boot/rootfs"] {
+        let p = bundle_dir.join(rel);
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if !m.file_type().is_symlink() && m.file_type().is_dir() {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
 fn execute_standalone_menu_action(
     action: MenuAction,
     installed_name: &str,
     stock_toob: &Path,
     carrier_bin: &Path,
     option_a2_bin: &Path,
+    scratch_dev: Option<&Path>,
+    usb_dev: Option<&Path>,
 ) -> Result<CmdResult, String> {
     match action {
         MenuAction::None
@@ -1348,13 +1421,22 @@ fn execute_standalone_menu_action(
         }
         MenuAction::InstallUsb(usb) => {
             let staged = stage_spliced_install_kernel(&usb, Path::new("/tmp"))?;
+            let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
+            let rootfs_rel = detect_usb_rootfs_rel(&usb.bundle_dir);
+            let use_path_a_pid1 =
+                !path_a_p3_present && rootfs_rel.is_some() && staged.initramfs.is_some();
+
             let mut cmd = Command::new(carrier_bin);
             cmd.args([
                 "kexec-stock",
                 "--ffx00-image",
                 &stock_toob.to_string_lossy(),
                 "--flash-helper-action",
-                "update",
+                if use_path_a_pid1 {
+                    "path-a-install"
+                } else {
+                    "update"
+                },
                 "--option-a2-bin",
                 &option_a2_bin.to_string_lossy(),
                 "--os-name",
@@ -1364,6 +1446,14 @@ fn execute_standalone_menu_action(
                 "--expected-kernel-sha256",
                 &staged.kernel_sha256,
             ]);
+            if use_path_a_pid1 {
+                if let Some(rel) = rootfs_rel {
+                    cmd.args(["--rootfs-rel", rel]);
+                }
+                if let Some(dev) = usb_dev.or(scratch_dev) {
+                    cmd.args(["--scratch-dev", &dev.to_string_lossy()]);
+                }
+            }
             if let Some((ref ir, ref ir_sha)) = staged.initramfs {
                 cmd.args([
                     "--initramfs",
@@ -1384,20 +1474,19 @@ fn execute_standalone_menu_action(
             Ok(CmdResult::ok("MENU_ACTION: install_usb".to_string()))
         }
         MenuAction::UninstallStock => {
+            // P1-5: When Path A `mmcblk0p3` is present, route Option 2A Uninstall through Stock
+            // 3.0.35 PID-1 `path-a-uninstall` (passing verified `>= 3 GiB` USB/SD scratch dev)
+            // instead of legacy Split-TOOB-only `uninstall`!
+            let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
+            let args = build_uninstall_carrier_args(
+                path_a_p3_present,
+                stock_toob,
+                option_a2_bin,
+                installed_name,
+                scratch_dev,
+            );
             let status = Command::new(carrier_bin)
-                .args([
-                    "kexec-stock",
-                    "--ffx00-image",
-                    &stock_toob.to_string_lossy(),
-                    "--flash-helper-action",
-                    "uninstall",
-                    "--restore-erased-fill",
-                    "--scrub-boot1",
-                    "--option-a2-bin",
-                    &option_a2_bin.to_string_lossy(),
-                    "--os-name",
-                    installed_name,
-                ])
+                .args(&args)
                 .status()
                 .map_err(|e| format!("spawn {}: {e}", carrier_bin.display()))?;
             if !status.success() {
@@ -1503,6 +1592,7 @@ fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
     };
     let installed_name =
         read_installed_os_label(installed_name_arg.as_deref(), installed_ver_arg.as_deref());
+    let stock_toob = resolve_stock_toob_default(&stock_toob);
     let allow_install = allow_install_override.unwrap_or_else(|| stock_toob.is_file());
 
     let usb = UsbBundleInfo {
@@ -2522,5 +2612,28 @@ mod tests {
         assert!(fs::read(&png).unwrap().len() > 1000);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_5_uninstall_carrier_args_route_path_a_vs_legacy_split_toob() {
+        let stock = Path::new("/run/mzd-boot/ffx00-stock.bin");
+        let a2 = Path::new("/bin/option-a2-ffx00");
+        let scratch = Path::new("/dev/sda1");
+
+        // Path A (`mmcblk0p3` present) -> `path-a-uninstall` + `--scratch-dev`
+        let pa = build_uninstall_carrier_args(true, stock, a2, "Greenlight 0.5.0", Some(scratch));
+        assert!(pa
+            .windows(2)
+            .any(|w| w == ["--flash-helper-action", "path-a-uninstall"]));
+        assert!(pa.windows(2).any(|w| w == ["--scratch-dev", "/dev/sda1"]));
+        assert!(!pa.iter().any(|a| a == "--restore-erased-fill"));
+
+        // Legacy Split-TOOB (`mmcblk0p3` absent) -> `uninstall --restore-erased-fill --scrub-boot1`
+        let leg = build_uninstall_carrier_args(false, stock, a2, "Greenlight 0.4.0", None);
+        assert!(leg
+            .windows(2)
+            .any(|w| w == ["--flash-helper-action", "uninstall"]));
+        assert!(leg.iter().any(|a| a == "--restore-erased-fill"));
+        assert!(leg.iter().any(|a| a == "--scrub-boot1"));
     }
 }

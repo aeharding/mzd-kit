@@ -2986,6 +2986,66 @@ else
     fail "Path A p3: missing /init or settle-boot.sh Path A wiring"
 fi
 
+# 9. P0-1: Post-switch_root handoff preserves ffx00-stock.bin, stamps p3-booted guard,
+#    blocks menu & p3 re-entry even after parse_cmdline resets MZD_SKIP_P3_BOOT=0, and mounts
+#    writable tmpfs on /run, /tmp, /var, /mnt!
+P3_SR_DIR="${P3_DIR}/p3-switch-root-p0-1"
+mkdir -p "${P3_SR_DIR}/lib/stock" "${P3_SR_DIR}/run-boot"
+printf 'TOOB_STOCK_3035_BYTES' > "${P3_SR_DIR}/lib/stock/ffx00-stock.bin"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; prepare_p3_switch_root_handoff '${P3_SR_DIR}/lib/stock/ffx00-stock.bin' '${P3_SR_DIR}/run-boot' 'a'" \
+    && cmp -s "${P3_SR_DIR}/lib/stock/ffx00-stock.bin" "${P3_SR_DIR}/run-boot/ffx00-stock.bin" \
+    && grep -Fxq 'slot=a' "${P3_SR_DIR}/run-boot/p3-booted"; then
+    pass "Path A p3 (P0-1): prepare_p3_switch_root_handoff preserves ffx00-stock.bin and stamps p3-booted"
+else
+    fail "Path A p3 (P0-1): prepare_p3_switch_root_handoff failed"
+fi
+
+# Fallback stock resolution when /lib/stock/ffx00-stock.bin was wiped by switch_root
+resolved_stock=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_stock_toob_path '${P3_SR_DIR}/nonexistent/ffx00-stock.bin' '${P3_SR_DIR}/run-boot/ffx00-stock.bin'")
+assert_eq "$resolved_stock" "${P3_SR_DIR}/run-boot/ffx00-stock.bin" "Path A p3 (P0-1): resolve_stock_toob_path falls back to /run/mzd-boot/ffx00-stock.bin post-switch_root"
+
+# Post-switch_root guard blocks BOTH maybe_run_early_boot_menu AND try_path_a_mmcblk0p3_boot
+# even after parse_cmdline resets MZD_SKIP_P3_BOOT=0!
+rm -f "$BM_LOG" "$P3_LOG"
+printf 'greenlight.direct_ibc=1\n' > "${P3_SR_DIR}/cmdline"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${P3_SR_DIR}/cmdline'; maybe_run_early_boot_menu '${BM_MOCK}' '${P3_SR_DIR}/run-boot/ffx00-stock.bin' '/dev/dri/card1' '${P3_SR_DIR}/run-boot'" \
+    && [ ! -e "$BM_LOG" ]; then
+    pass "Path A p3 (P0-1): p3-booted guard suppresses early boot menu re-entry post-switch_root"
+else
+    fail "Path A p3 (P0-1): early boot menu re-ran despite p3-booted guard!"
+fi
+
+if ! MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${P3_SR_DIR}/cmdline'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${P3_SR_DIR}/run-boot/ffx00-stock.bin' '/dev/dri/card1' '${P3_SR_DIR}/run-boot'" \
+    && [ ! -e "$P3_LOG" ]; then
+    pass "Path A p3 (P0-1): p3-booted guard suppresses Path A p3 re-entry after parse_cmdline reset"
+else
+    fail "Path A p3 (P0-1): try_path_a_mmcblk0p3_boot re-ran despite p3-booted guard!"
+fi
+
+# Verify /init mounts writable tmpfs for /run, /tmp, /var, /mnt on ro rootfs, moves /run across
+# switch_root, unmounts $p3_mnt before switch_root, and defers run_early_wdi_kicker after p3 boot.
+wdi_line=$(grep -n 'run_early_wdi_kicker /sys/class/gpio /run/mzd/healthy' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+p3_line=$(grep -n 'try_path_a_mmcblk0p3_boot /dev/mmcblk0p3' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+if [ -n "$wdi_line" ] && [ -n "$p3_line" ] && [ "$wdi_line" -gt "$p3_line" ] \
+    && grep -Fq 'tmpfs /run' "${INIT_DIR}/init" \
+    && grep -Fq 'tmpfs /tmp' "${INIT_DIR}/init" \
+    && grep -Fq 'tmpfs /var' "${INIT_DIR}/init" \
+    && grep -Fq 'tmpfs /mnt' "${INIT_DIR}/init" \
+    && grep -Fq 'mount --move /run /newroot/run' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq 'maybe_run_pending_stock_pid1_helper' "${INIT_DIR}/init"; then
+    pass "Path A p3 (P0-1/P0-2): /init mounts ro-safe tmpfs, moves /run, defers WDI kicker, and wires PID-1 helper handoff"
+else
+    fail "Path A p3 (P0-1/P0-2): /init missing ro-safe tmpfs, /run move, deferred WDI kicker (wdi=$wdi_line p3=$p3_line), or PID-1 helper handoff"
+fi
+
+# 10. P0-2: maybe_run_pending_stock_pid1_helper is 0 ms no-op on internal Direct-IBC Fast-Boot
+printf 'greenlight.direct_ibc=1\n' > "${P3_SR_DIR}/cmdline-ibc"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; maybe_run_pending_stock_pid1_helper '${P3_SR_DIR}/cmdline-ibc' '${P3_SR_DIR}/empty-dev' '${P3_SR_DIR}/mnt' '/bin/false' '/bin/false' '${P3_SR_DIR}/run-empty'"; then
+    pass "Path A p3 (P0-2): maybe_run_pending_stock_pid1_helper is 0 ms no-op on Direct-IBC Fast-Boot"
+else
+    fail "Path A p3 (P0-2): maybe_run_pending_stock_pid1_helper failed on Direct-IBC Fast-Boot"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

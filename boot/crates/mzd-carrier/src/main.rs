@@ -1071,6 +1071,9 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     let mut scrub_boot1 = false;
     let mut scrub_boot1_explicit = false;
     let mut os_name: Option<String> = None;
+    let mut os_version: Option<String> = None;
+    let mut rootfs_rel: Option<String> = None;
+    let mut scratch_dev: Option<String> = None;
     let mut update_kernel_path: Option<PathBuf> = None;
     let mut update_initramfs_path: Option<PathBuf> = None;
     let mut expected_update_kernel_sha256: Option<Digest> = None;
@@ -1117,9 +1120,12 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 }
                 "--flash-helper-action" => {
                     let raw = next_val(args, &mut i, "--flash-helper-action")?;
-                    if !matches!(raw.as_str(), "uninstall" | "update") {
+                    if !matches!(
+                        raw.as_str(),
+                        "uninstall" | "update" | "path-a-install" | "path-a-uninstall"
+                    ) {
                         return Err(format!(
-                            "invalid --flash-helper-action `{raw}` (expected uninstall or update)"
+                            "invalid --flash-helper-action `{raw}` (expected uninstall, update, path-a-install, or path-a-uninstall)"
                         ));
                     }
                     flash_helper_action = Some(raw);
@@ -1133,6 +1139,15 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 }
                 "--os-name" => {
                     os_name = Some(next_val(args, &mut i, "--os-name")?);
+                }
+                "--os-version" => {
+                    os_version = Some(next_val(args, &mut i, "--os-version")?);
+                }
+                "--rootfs-rel" => {
+                    rootfs_rel = Some(next_val(args, &mut i, "--rootfs-rel")?);
+                }
+                "--scratch-dev" => {
+                    scratch_dev = Some(next_val(args, &mut i, "--scratch-dev")?);
                 }
                 "--kernel" => {
                     update_kernel_path = Some(PathBuf::from(next_val(args, &mut i, "--kernel")?));
@@ -1216,6 +1231,9 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
         if restore_erased_fill
             || scrub_boot1_explicit
             || os_name.is_some()
+            || os_version.is_some()
+            || rootfs_rel.is_some()
+            || scratch_dev.is_some()
             || update_kernel_path.is_some()
             || update_initramfs_path.is_some()
             || expected_update_kernel_sha256.is_some()
@@ -1225,7 +1243,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
             || !embed_stock_cpio
         {
             eprintln!(
-                "KEXEC_STOCK_FAIL: flash-helper options require `--flash-helper-action <uninstall|update>`"
+                "KEXEC_STOCK_FAIL: flash-helper options require `--flash-helper-action <uninstall|update|path-a-install|path-a-uninstall>`"
             );
             return 1;
         }
@@ -1276,6 +1294,39 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 if update_initramfs_path.is_some() != expected_update_initramfs_sha256.is_some() {
                     eprintln!(
                         "KEXEC_STOCK_FAIL: `--initramfs` and `--expected-initramfs-sha256` must be provided together"
+                    );
+                    return 1;
+                }
+            }
+            Some("path-a-install") => {
+                if restore_erased_fill || scrub_boot1_explicit {
+                    eprintln!(
+                        "KEXEC_STOCK_FAIL: `--restore-erased-fill` / `--scrub-boot1` are not valid with `path-a-install`"
+                    );
+                    return 1;
+                }
+                if update_kernel_path.is_none()
+                    || expected_update_kernel_sha256.is_none()
+                    || update_initramfs_path.is_none()
+                    || expected_update_initramfs_sha256.is_none()
+                    || rootfs_rel.is_none()
+                {
+                    eprintln!(
+                        "KEXEC_STOCK_FAIL: `--flash-helper-action path-a-install` requires `--kernel`, `--expected-kernel-sha256`, `--initramfs`, `--expected-initramfs-sha256`, and `--rootfs-rel`"
+                    );
+                    return 1;
+                }
+            }
+            Some("path-a-uninstall") => {
+                if update_kernel_path.is_some()
+                    || update_initramfs_path.is_some()
+                    || expected_update_kernel_sha256.is_some()
+                    || expected_update_initramfs_sha256.is_some()
+                    || rootfs_rel.is_some()
+                    || cmdline_arg.is_some()
+                {
+                    eprintln!(
+                        "KEXEC_STOCK_FAIL: `--flash-helper-action path-a-uninstall` does not accept install/update payload flags"
                     );
                     return 1;
                 }
@@ -1458,6 +1509,40 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                     os_name: os_name.clone(),
                 }
             }
+            "path-a-install" => {
+                let kpath = update_kernel_path.as_ref().unwrap();
+                let ipath = update_initramfs_path.as_ref().unwrap();
+                let kernel = match read_regular_bounded(kpath, MAX_UPDATE_KERNEL_BYTES) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("KEXEC_STOCK_FAIL: read path-a-install kernel: {e}");
+                        return 11;
+                    }
+                };
+                let initramfs = match read_regular_bounded(ipath, MAX_UPDATE_INITRAMFS_BYTES) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("KEXEC_STOCK_FAIL: read path-a-install initramfs: {e}");
+                        return 11;
+                    }
+                };
+                FlashHelperAction::PathAInstall {
+                    kernel,
+                    initramfs,
+                    target_cmdline: cmdline_arg
+                        .unwrap_or_else(|| DEFAULT_UPDATE_CMDLINE.to_string()),
+                    expected_kernel_sha256: expected_update_kernel_sha256.unwrap(),
+                    expected_initramfs_sha256: expected_update_initramfs_sha256.unwrap(),
+                    rootfs_rel: rootfs_rel.unwrap(),
+                    os_name: os_name.clone(),
+                    os_version: os_version.clone(),
+                    scratch_dev: scratch_dev.clone(),
+                }
+            }
+            "path-a-uninstall" => FlashHelperAction::PathAUninstall {
+                os_name: os_name.clone(),
+                scratch_dev: scratch_dev.clone(),
+            },
             _ => unreachable!(),
         };
 

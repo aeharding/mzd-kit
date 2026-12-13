@@ -74,6 +74,27 @@ pub enum FlashHelperAction {
         embed_stock_cpio: bool,
         os_name: Option<String>,
     },
+    /// Execute Path A first-time `mmcblk0p1` shrink + `mmcblk0p3` creation + Slot A install +
+    /// standalone `mzd-boot` flash (or automatic `MZD_RECOVERY/` resume) strictly as Stock 3.0.35
+    /// PID 1 (zero JCI/`sm`/`gracenote_server` contention, continuous VIP `0x0030` + `DO_WDI`).
+    PathAInstall {
+        kernel: Vec<u8>,
+        initramfs: Vec<u8>,
+        target_cmdline: String,
+        expected_kernel_sha256: Digest,
+        expected_initramfs_sha256: Digest,
+        rootfs_rel: String,
+        os_name: Option<String>,
+        os_version: Option<String>,
+        scratch_dev: Option<String>,
+    },
+    /// Execute Option 2A full Uninstall (or `MZD_RECOVERY/` resume) back to 0-byte-diff factory
+    /// Stock (Sector 0 first -> tail `0xFE` -> exact 512 B MBR -> full `p1` restore -> `boot1`
+    /// scrub) strictly as Stock 3.0.35 PID 1.
+    PathAUninstall {
+        os_name: Option<String>,
+        scratch_dev: Option<String>,
+    },
 }
 
 /// Inputs to [`build_flash_helper_initrd`].
@@ -114,6 +135,38 @@ fn validate_printable_cmdline(s: &str, label: &str) -> Result<(), KexecStockErro
     }) {
         return Err(KexecStockError::InvalidInput(format!(
             "{label} contains unsafe or non-printable characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_safe_rel_dir(raw: &str, label: &str) -> Result<(), KexecStockError> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains('\\')
+        || raw.bytes().any(|b| !(0x20..=0x7e).contains(&b))
+        || raw
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(KexecStockError::InvalidInput(format!(
+            "invalid {label} `{raw}` (must be a clean relative path)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_scratch_dev_hint(raw: &str) -> Result<(), KexecStockError> {
+    let valid = raw.starts_with("/dev/sd")
+        && raw.len() >= 8
+        && raw.len() <= 9
+        && matches!(raw.as_bytes()[7], b'a'..=b'd')
+        && (raw.len() == 8 || matches!(raw.as_bytes()[8], b'1'..=b'4'));
+    if !valid {
+        return Err(KexecStockError::InvalidInput(format!(
+            "invalid --scratch-dev `{raw}` (expected /dev/sd[a-d] or /dev/sd[a-d][1-4])"
         )));
     }
     Ok(())
@@ -343,6 +396,88 @@ pub fn build_flash_helper_initrd(
                 env_lines.push(format!("GL_FH_INITRAMFS_SHA256={exp_i}"));
             }
             Some((kernel.as_slice(), initramfs.as_deref()))
+        }
+        FlashHelperAction::PathAInstall {
+            kernel,
+            initramfs,
+            target_cmdline,
+            expected_kernel_sha256,
+            expected_initramfs_sha256,
+            rootfs_rel,
+            os_name,
+            os_version,
+            scratch_dev,
+        } => {
+            validate_safe_rel_dir(rootfs_rel, "rootfs_rel")?;
+            if let Some(dev) = scratch_dev {
+                validate_scratch_dev_hint(dev)?;
+            }
+            if kernel.is_empty() || kernel.len() as u64 > MAX_UPDATE_KERNEL_BYTES {
+                return Err(KexecStockError::InvalidInput(format!(
+                    "path-a-install kernel size {} outside [1, {MAX_UPDATE_KERNEL_BYTES}]",
+                    kernel.len()
+                )));
+            }
+            if initramfs.is_empty() || initramfs.len() as u64 > MAX_UPDATE_INITRAMFS_BYTES {
+                return Err(KexecStockError::InvalidInput(format!(
+                    "path-a-install initramfs size {} outside [1, {MAX_UPDATE_INITRAMFS_BYTES}]",
+                    initramfs.len()
+                )));
+            }
+            validate_printable_cmdline(target_cmdline, "path-a-install target cmdline")?;
+            let actual_k = Sha256::hash_bytes(kernel);
+            if actual_k != *expected_kernel_sha256 {
+                return Err(KexecStockError::IntegrityMismatch(format!(
+                    "path-a-install kernel SHA-256 mismatch (got {actual_k}, expected {expected_kernel_sha256})"
+                )));
+            }
+            let actual_i = Sha256::hash_bytes(initramfs);
+            if actual_i != *expected_initramfs_sha256 {
+                return Err(KexecStockError::IntegrityMismatch(format!(
+                    "path-a-install initramfs SHA-256 mismatch (got {actual_i}, expected {expected_initramfs_sha256})"
+                )));
+            }
+            env_lines.push("GL_FH_ACTION=path-a-install".to_string());
+            env_lines.push(format!("GL_FH_CMDLINE={target_cmdline}"));
+            env_lines.push(format!(
+                "GL_FH_KERNEL_PATH={FLASH_HELPER_DATA_DIR}/kernel.dtb"
+            ));
+            env_lines.push(format!("GL_FH_KERNEL_SHA256={expected_kernel_sha256}"));
+            env_lines.push(format!(
+                "GL_FH_INITRAMFS_PATH={FLASH_HELPER_DATA_DIR}/initramfs.bin"
+            ));
+            env_lines.push(format!(
+                "GL_FH_INITRAMFS_SHA256={expected_initramfs_sha256}"
+            ));
+            env_lines.push("GL_FH_EMBED_STOCK=1".to_string());
+            env_lines.push(format!("GL_FH_ROOTFS_REL={rootfs_rel}"));
+            if let Some(name) = sanitize_os_name(os_name) {
+                env_lines.push(format!("GL_FH_OS_NAME={name}"));
+            }
+            if let Some(ver) = sanitize_os_name(os_version) {
+                let capped: String = ver.chars().take(24).collect();
+                env_lines.push(format!("GL_FH_OS_VERSION={capped}"));
+            }
+            if let Some(dev) = scratch_dev {
+                env_lines.push(format!("GL_FH_SCRATCH_DEV={dev}"));
+            }
+            Some((kernel.as_slice(), Some(initramfs.as_slice())))
+        }
+        FlashHelperAction::PathAUninstall {
+            os_name,
+            scratch_dev,
+        } => {
+            if let Some(dev) = scratch_dev {
+                validate_scratch_dev_hint(dev)?;
+            }
+            env_lines.push("GL_FH_ACTION=path-a-uninstall".to_string());
+            if let Some(name) = sanitize_os_name(os_name) {
+                env_lines.push(format!("GL_FH_OS_NAME={name}"));
+            }
+            if let Some(dev) = scratch_dev {
+                env_lines.push(format!("GL_FH_SCRATCH_DEV={dev}"));
+            }
+            None
         }
     };
     let action_env = format!("{}\n", env_lines.join("\n"));

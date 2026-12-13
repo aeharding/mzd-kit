@@ -5610,3 +5610,92 @@ fn vault_stage_prefers_mzd_vault_and_falls_back_to_legacy() {
         Some(primary_bytes.as_slice())
     );
 }
+
+#[test]
+fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
+    use mzd_carrier::flash_helper::{
+        FlashHelperAction, FlashHelperBuildInputs, build_flash_helper_initrd,
+    };
+
+    let mut s0 = [0u8; 512];
+    s0[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes()); // "TOOB"
+    s0[4..8].copy_from_slice(&1u32.to_le_bytes());
+    s0[0x40..0x44].copy_from_slice(&0u32.to_le_bytes()); // type=0 kernel
+    s0[0x44..0x48].copy_from_slice(&20u32.to_le_bytes());
+    s0[0x48..0x4c].copy_from_slice(&512u32.to_le_bytes());
+    s0[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
+    s0[0x50..0x54].copy_from_slice(&1u32.to_le_bytes());
+
+    let mut fake_elf = vec![0u8; 128];
+    fake_elf[0..4].copy_from_slice(b"\x7fELF");
+    let stock_initrd = vec![
+        0x1fu8, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let kern = vec![0x55u8; 4096];
+    let ir = vec![0x66u8; 2048];
+    let k_sha = Sha256::hash_bytes(&kern);
+    let ir_sha = Sha256::hash_bytes(&ir);
+
+    // 1. PathAInstall overlay
+    let res_i = build_flash_helper_initrd(&FlashHelperBuildInputs {
+        stock_initrd: &stock_initrd,
+        factory_sector0: &s0,
+        option_a2_bin: &fake_elf,
+        action: FlashHelperAction::PathAInstall {
+            kernel: kern.clone(),
+            initramfs: ir.clone(),
+            target_cmdline: "mzd.direct_ibc=1".to_string(),
+            expected_kernel_sha256: k_sha,
+            expected_initramfs_sha256: ir_sha,
+            rootfs_rel: "rootfs".to_string(),
+            os_name: Some("Greenlight".to_string()),
+            os_version: Some("0.5.0".to_string()),
+            scratch_dev: Some("/dev/sda1".to_string()),
+        },
+        expected_stock_sha256: None,
+    })
+    .expect("build PathAInstall overlay");
+    let txt_i = String::from_utf8_lossy(&res_i.initrd[..res_i.overlay_bytes]);
+    assert!(txt_i.contains("GL_FH_ACTION=path-a-install"));
+    assert!(txt_i.contains("GL_FH_ROOTFS_REL=rootfs"));
+    assert!(txt_i.contains("GL_FH_OS_VERSION=0.5.0"));
+    assert!(txt_i.contains("GL_FH_SCRATCH_DEV=/dev/sda1"));
+
+    // Reject traversal rootfs_rel & unsafe scratch_dev!
+    assert!(
+        build_flash_helper_initrd(&FlashHelperBuildInputs {
+            stock_initrd: &stock_initrd,
+            factory_sector0: &s0,
+            option_a2_bin: &fake_elf,
+            action: FlashHelperAction::PathAInstall {
+                kernel: kern,
+                initramfs: ir,
+                target_cmdline: "mzd.direct_ibc=1".to_string(),
+                expected_kernel_sha256: k_sha,
+                expected_initramfs_sha256: ir_sha,
+                rootfs_rel: "../escape".to_string(),
+                os_name: None,
+                os_version: None,
+                scratch_dev: None,
+            },
+            expected_stock_sha256: None,
+        })
+        .is_err()
+    );
+
+    // 2. PathAUninstall overlay
+    let res_u = build_flash_helper_initrd(&FlashHelperBuildInputs {
+        stock_initrd: &stock_initrd,
+        factory_sector0: &s0,
+        option_a2_bin: &fake_elf,
+        action: FlashHelperAction::PathAUninstall {
+            os_name: Some("Greenlight 0.5.0".to_string()),
+            scratch_dev: Some("/dev/sdb1".to_string()),
+        },
+        expected_stock_sha256: None,
+    })
+    .expect("build PathAUninstall overlay");
+    let txt_u = String::from_utf8_lossy(&res_u.initrd[..res_u.overlay_bytes]);
+    assert!(txt_u.contains("GL_FH_ACTION=path-a-uninstall"));
+    assert!(txt_u.contains("GL_FH_SCRATCH_DEV=/dev/sdb1"));
+}

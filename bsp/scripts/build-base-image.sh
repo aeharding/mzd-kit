@@ -1317,7 +1317,7 @@ UDHCPC_SCRIPT_EOF
     chmod 755 "$OVL/usr/bin/$post_bin"
   done
 fi
-ln -sf /usr/libexec/bluetooth/bluetoothd "$OVL/usr/sbin/bluetoothd"
+ln -sf ../libexec/bluetooth/bluetoothd "$OVL/usr/sbin/bluetoothd"
 LD_LINUX=""
 for d in "$ROOT/lib/arm-linux-gnueabihf" "$ROOT/usr/lib/arm-linux-gnueabihf"; do
   if [ -e "$d/ld-linux-armhf.so.3" ]; then
@@ -1331,7 +1331,7 @@ if [ -z "$LD_LINUX" ]; then
 fi
 cp -L "$LD_LINUX" "$OVL/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
 chmod 755 "$OVL/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
-ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$OVL/lib/ld-linux-armhf.so.3"
+ln -sf arm-linux-gnueabihf/ld-linux-armhf.so.3 "$OVL/lib/ld-linux-armhf.so.3"
 
 if [ "${GREENLIGHT_SYSROOT_PROFILE:-bookworm}" = "trixie" ]; then
   [ "${GREENLIGHT_ENABLE_OPENH264:-0}" = "1" ] && [ -f "/preview/libopenh264.so.7" ] && cp -f "/preview/libopenh264.so.7" "$OVL/lib/arm-linux-gnueabihf/libopenh264.so.7" && chmod 755 "$OVL/lib/arm-linux-gnueabihf/libopenh264.so.7"
@@ -1479,7 +1479,8 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,etc/dbus-1,etc/mzd/init,etc/mzd/services.d,lib/arm-linux-gnueabihf,lib/stock,usr/lib/arm-linux-gnueabihf,run/dbus,run/mzd,run/mzd-init,var/run/hostapd,var/lib/bluetooth,var/lib/mzd/guest,var/lib/misc,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/liveusb,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
 chmod 750 "$STAGE/run/mzd"
 chmod 700 "$STAGE/run/mzd-init" "$STAGE/var/lib/mzd" "$STAGE/var/lib/mzd/guest"
-ln -sf /run/dbus "$STAGE/var/run/dbus"
+ln -sf ../../run/dbus "$STAGE/var/run/dbus"
+ln -sf ../run/mzd-init/timezone "$STAGE/etc/TZ"
 
 mkdir -p /tmp/base-ir
 gzip -dc /scratch/initramfs.cpio.gz | (cd /tmp/base-ir && cpio -id >/dev/null 2>&1)
@@ -1510,7 +1511,7 @@ fi
 # Minimal glibc runtime for single-stage /bin/mzdd, /bin/mzd-guest, & /bin/mzd-carrier (UsrMerge-safe!)
 cp -L "$LD_LINUX" "$STAGE/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
 chmod 755 "$STAGE/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
-ln -sf /lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 "$STAGE/lib/ld-linux-armhf.so.3"
+ln -sf arm-linux-gnueabihf/ld-linux-armhf.so.3 "$STAGE/lib/ld-linux-armhf.so.3"
 for lib in libc.so.6 libm.so.6 libgcc_s.so.1; do
   for d in "$ROOT/lib/arm-linux-gnueabihf" "$ROOT/usr/lib/arm-linux-gnueabihf"; do
     if [ -e "$d/$lib" ]; then
@@ -1565,7 +1566,7 @@ else
   exit 1
 fi
 ln -sf aplay "$STAGE/usr/bin/arecord"
-ln -sf /usr/libexec/bluetooth/bluetoothd "$STAGE/usr/sbin/bluetoothd"
+ln -sf ../libexec/bluetooth/bluetoothd "$STAGE/usr/sbin/bluetoothd"
 if [ -f "$OVL/usr/bin/mzdctl" ]; then
   cp -f "$OVL/usr/bin/mzdctl" "$STAGE/usr/bin/mzdctl"
   chmod 755 "$STAGE/usr/bin/mzdctl"

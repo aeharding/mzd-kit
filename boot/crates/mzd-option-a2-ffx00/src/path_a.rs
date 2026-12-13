@@ -25,7 +25,9 @@ use crate::mzf1::{resolve_factory_sector0_with_fallback, scrub_boot1_to_factory_
 use crate::scratch::{ScratchMediaKind, probe_scratch_directory};
 use crate::sha256::{Digest, Sha256};
 use crate::tar_stream::{
-    archive_dir_to_tar, extract_tar_to_dir, hash_dir_tree, measure_dir_tree, verify_tar_file_sha256,
+    TarTreePolicy, archive_dir_to_tar, archive_dir_to_tar_with_policy, extract_tar_to_dir,
+    extract_tar_to_dir_with_policy, hash_dir_tree, hash_dir_tree_with_policy, measure_dir_tree,
+    verify_tar_file_sha256,
 };
 use crate::{
     OptionA2Error, RevertOptions, SECTOR_SIZE, SplitInstallOptions, WriteSafetyAuth,
@@ -1169,11 +1171,22 @@ fn stage_os_into_slot(
         std::process::id()
     ));
     let _ = fs::remove_file(&tmp_tar);
-    let rep = archive_dir_to_tar(&spec.rootfs_source_dir, &tmp_tar, |_, _| {})?;
-    let ext_res = extract_tar_to_dir(&tmp_tar, &rootfs_dst, Some(rep.tar_sha256), |_, _| {});
+    let rep = archive_dir_to_tar_with_policy(
+        &spec.rootfs_source_dir,
+        &tmp_tar,
+        TarTreePolicy::OsRootfs,
+        |_, _| {},
+    )?;
+    let ext_res = extract_tar_to_dir_with_policy(
+        &tmp_tar,
+        &rootfs_dst,
+        Some(rep.tar_sha256),
+        TarTreePolicy::OsRootfs,
+        |_, _| {},
+    );
     let _ = fs::remove_file(&tmp_tar);
     ext_res?;
-    let verify = hash_dir_tree(&rootfs_dst, |_, _| {})?;
+    let verify = hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |_, _| {})?;
     if verify.tree_sha256 != rep.tree_sha256 {
         return Err(OptionA2Error::IntegrityMismatch(format!(
             "slot {} rootfs readback SHA-256 mismatch",

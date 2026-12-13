@@ -10,6 +10,8 @@ use mzd_boot_layout::{
     DiskGeometry, FSCK_RELFS_BIN, MKFS_RELFS_BIN, ShrinkPolicy, build_fsck_relfs_args,
     build_mkfs_relfs_args,
 };
+#[cfg(target_os = "linux")]
+use option_a2_ffx00::blkpg;
 use option_a2_ffx00::mzf1::{
     FactorySector0Source, Mzf1AnchorOutcome, resolve_factory_sector0_with_fallback,
 };
@@ -783,125 +785,49 @@ const CLI_O_NOFOLLOW: i32 = 0o400000;
 const CLI_O_NOFOLLOW: i32 = 0x0100;
 
 #[cfg(target_os = "linux")]
-mod linux_blkpg {
-    use super::OptionA2Error;
-    use std::ffi::{c_int, c_ulong, c_void};
-    use std::fs::File;
-    use std::os::unix::io::AsRawFd;
-
-    const BLKPG: c_ulong = 0x1269;
-    const BLKPG_ADD_PARTITION: c_int = 1;
-    const BLKPG_DEL_PARTITION: c_int = 2;
-    const ENXIO_ERRNO: i32 = 6;
-
-    unsafe extern "C" {
-        #[cfg(target_env = "musl")]
-        fn ioctl(fd: c_int, request: c_int, ...) -> c_int;
-        #[cfg(not(target_env = "musl"))]
-        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+fn ensure_ext4_kernel_module_loaded() -> Result<(), OptionA2Error> {
+    if let Ok(fs_txt) = fs::read_to_string("/proc/filesystems")
+        && fs_txt
+            .lines()
+            .any(|line| line.split_whitespace().last() == Some("ext4"))
+    {
+        return Ok(());
     }
-
-    #[repr(C)]
-    struct BlkpgIoctlArg {
-        op: c_int,
-        flags: c_int,
-        datalen: c_int,
-        data: *mut c_void,
+    // Stock 3.0.35 ships ext4 as loadable modules (`mbcache -> jbd2 -> ext4`); try `modprobe ext4`
+    // first, then direct `insmod` in verified dependency order (P0-3).
+    if Command::new("modprobe")
+        .arg("ext4")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Ok(());
     }
-
-    #[repr(C)]
-    struct BlkpgPartition {
-        start: i64,
-        length: i64,
-        pno: c_int,
-        devname: [u8; 64],
-        volname: [u8; 64],
-    }
-
-    fn blkpg_op(file: &File, op: c_int, pno: i32, start_b: i64, len_b: i64) -> i32 {
-        let mut part = BlkpgPartition {
-            start: start_b,
-            length: len_b,
-            pno,
-            devname: [0u8; 64],
-            volname: [0u8; 64],
-        };
-        let mut arg = BlkpgIoctlArg {
-            op,
-            flags: 0,
-            datalen: std::mem::size_of::<BlkpgPartition>() as c_int,
-            data: (&mut part as *mut BlkpgPartition).cast::<c_void>(),
-        };
-        // SAFETY: Valid open block device fd and repr(C) BLKPG structs matching Linux UAPI.
-        #[cfg(target_env = "musl")]
-        let rc = unsafe { ioctl(file.as_raw_fd(), BLKPG as c_int, &mut arg) };
-        #[cfg(not(target_env = "musl"))]
-        let rc = unsafe { ioctl(file.as_raw_fd(), BLKPG, &mut arg) };
-        rc
-    }
-
-    fn decode_mbr_lba(entry: &[u8]) -> (u64, u64) {
-        let start = u64::from(u32::from_le_bytes([
-            entry[8], entry[9], entry[10], entry[11],
-        ]));
-        let count = u64::from(u32::from_le_bytes([
-            entry[12], entry[13], entry[14], entry[15],
-        ]));
-        (start, count)
-    }
-
-    /// Update ONLY `mmcblk0p1` and `mmcblk0p3` partition geometry in the live kernel via
-    /// `BLKPG_DEL_PARTITION` + `BLKPG_ADD_PARTITION` (supported since Linux 2.4 -> Stock 3.0.35
-    /// and 7.3.7!) without disturbing mounted `/dev/mmcblk0p2` (`/tmp/mnt/data_persist`).
-    pub fn sync_p1_p3_from_mbr(file: &File, mbr: &[u8; 512]) -> Result<(), OptionA2Error> {
-        let (p1_start, p1_count) = decode_mbr_lba(&mbr[446..462]);
-        let (p3_start, p3_count) = decode_mbr_lba(&mbr[478..494]);
-        if p1_count == 0 {
-            return Err(OptionA2Error::SafetyInterlock(
-                "refusing BLKPG sync with empty MBR p1".to_string(),
-            ));
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "3.0.35".to_string());
+    let mods = option_a2_ffx00::pid1_helper::resolve_ext4_module_paths(Path::new("/"), &release);
+    for m in &mods {
+        if m.is_file() {
+            let _ = Command::new("insmod").arg(m).output();
         }
-
-        // Remove stale p3 (ignore ONLY ENXIO when p3 did not exist before install; fail closed on EBUSY/etc.)
-        if blkpg_op(file, BLKPG_DEL_PARTITION, 3, 0, 0) != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(ENXIO_ERRNO) {
-                return Err(OptionA2Error::Io(format!("BLKPG_DEL_PARTITION(p3): {err}")));
-            }
-        }
-
-        // Recreate p1 with new size (p1 must already be unmounted!)
-        if blkpg_op(file, BLKPG_DEL_PARTITION, 1, 0, 0) != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(ENXIO_ERRNO) {
-                return Err(OptionA2Error::Io(format!("BLKPG_DEL_PARTITION(p1): {err}")));
-            }
-        }
-        let p1_start_b = i64::try_from(p1_start.saturating_mul(512))
-            .map_err(|_| OptionA2Error::InvalidInput("p1 start overflow".to_string()))?;
-        let p1_len_b = i64::try_from(p1_count.saturating_mul(512))
-            .map_err(|_| OptionA2Error::InvalidInput("p1 len overflow".to_string()))?;
-        if blkpg_op(file, BLKPG_ADD_PARTITION, 1, p1_start_b, p1_len_b) != 0 {
-            return Err(OptionA2Error::Io(format!(
-                "BLKPG_ADD_PARTITION(p1): {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-
-        if p3_count > 0 {
-            let p3_start_b = i64::try_from(p3_start.saturating_mul(512))
-                .map_err(|_| OptionA2Error::InvalidInput("p3 start overflow".to_string()))?;
-            let p3_len_b = i64::try_from(p3_count.saturating_mul(512))
-                .map_err(|_| OptionA2Error::InvalidInput("p3 len overflow".to_string()))?;
-            if blkpg_op(file, BLKPG_ADD_PARTITION, 3, p3_start_b, p3_len_b) != 0 {
-                return Err(OptionA2Error::Io(format!(
-                    "BLKPG_ADD_PARTITION(p3): {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-        }
-        Ok(())
     }
+    if let Ok(fs_txt) = fs::read_to_string("/proc/filesystems")
+        && fs_txt
+            .lines()
+            .any(|line| line.split_whitespace().last() == Some("ext4"))
+    {
+        return Ok(());
+    }
+    Err(OptionA2Error::Io(
+        "ext4 filesystem not available in /proc/filesystems and failed to load mbcache/jbd2/ext4 modules".to_string(),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_ext4_kernel_module_loaded() -> Result<(), OptionA2Error> {
+    Ok(())
 }
 
 fn json_escape_cli(s: &str) -> String {
@@ -1005,6 +931,7 @@ fn uninstall_needs_p3_mount(journal_path: &Path) -> bool {
 }
 
 fn mount_ext4_partition(dev: &Path, dir: &Path, ro: bool, ctx: &str) -> Result<(), OptionA2Error> {
+    ensure_ext4_kernel_module_loaded()?;
     fs::create_dir_all(dir)
         .map_err(|err| OptionA2Error::Io(format!("mkdir {}: {err}", dir.display())))?;
     let opts = if ro {
@@ -1129,7 +1056,7 @@ impl PathAOps for StockPathAOps {
         #[cfg(target_os = "linux")]
         if !self.auth.allow_regular_file {
             // Update p1 and p3 in live kernel via BLKPG without disturbing mounted mmcblk0p2!
-            linux_blkpg::sync_p1_p3_from_mbr(&f, mbr)?;
+            let _ = blkpg::sync_p1_p3_from_mbr(&f, mbr)?;
         }
         drop(f);
         Ok(())
@@ -1212,20 +1139,7 @@ impl PathAOps for StockPathAOps {
             ],
             "mkfs.ext4",
         )?;
-        fs::create_dir_all(&self.p3_dir)
-            .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", self.p3_dir.display())))?;
-        run_checked_cmd(
-            "mount",
-            &[
-                "-t".to_string(),
-                "ext4".to_string(),
-                "-o".to_string(),
-                "rw,noatime,nodiratime,nosuid,nodev".to_string(),
-                self.p3_dev.to_string_lossy().into_owned(),
-                self.p3_dir.to_string_lossy().into_owned(),
-            ],
-            "mount-p3-ext4-rw",
-        )
+        mount_ext4_partition(&self.p3_dev, &self.p3_dir, false, "mount-p3-ext4-rw")
     }
 
     fn ffx00_path(&self) -> &Path {

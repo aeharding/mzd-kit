@@ -465,6 +465,10 @@ pub fn check_early_boot_trigger(probe_ms: u64) -> Result<(bool, Option<UsbBundle
 /// `UninstallStock`), then cleanly unmounting and releasing DRM master on `Drop`.
 pub struct StandaloneMenuOutcome {
     pub action: MenuAction,
+    /// Verified writable `>= 3 GiB` removable USB/SD scratch block device (if detected).
+    pub scratch_dev: Option<PathBuf>,
+    /// Verified OS USB bundle block device (if detected).
+    pub usb_dev: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     _guard: linux_hw::StandaloneMenuGuard,
 }
@@ -1825,6 +1829,10 @@ mod linux_hw {
             }
         }
 
+        fn active_dev(&self) -> Option<&str> {
+            self.ready_dev.as_ref().map(|(d, _)| d.as_str())
+        }
+
         fn poll(&mut self, active_usb_mount: Option<(&str, &Path)>) -> Option<MenuInput> {
             let parts = Self::list_writable_removable_parts();
             self.rejected_devs
@@ -1978,8 +1986,12 @@ mod linux_hw {
                         drop(disp);
                         None
                     };
+                    let scratch_dev = scratch_scanner.active_dev().map(PathBuf::from);
+                    let usb_dev = scanner.mounted_dev().map(PathBuf::from);
                     return Ok(StandaloneMenuOutcome {
                         action: act,
+                        scratch_dev,
+                        usb_dev,
                         _guard: StandaloneMenuGuard {
                             usb_mount_dir,
                             _drm_display: drm_guard,

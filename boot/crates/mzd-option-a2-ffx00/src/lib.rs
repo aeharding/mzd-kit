@@ -19,6 +19,8 @@
 //!   - `type = 1` (initrd) & `type = 3` (FDT) are strictly omitted (`type = 1` @ `0x10800000`
 //!     overlaps `> 7.97 MiB` payloads; Linux 7 uses embedded initramfs + appended DTB).
 
+#[cfg(target_os = "linux")]
+pub mod blkpg;
 pub mod cpio;
 pub mod fb_progress;
 pub mod fb_progress_font;

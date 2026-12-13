@@ -24,16 +24,34 @@
 #[cfg(target_os = "linux")]
 use crate::FFX00_TOTAL_BYTES;
 #[cfg(target_os = "linux")]
+use crate::blkpg;
+#[cfg(target_os = "linux")]
 use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind};
 use crate::mzf1::{
     DEFAULT_BOOT1_DEVICE, DEFAULT_STOCK_TOOB_FALLBACK, resolve_factory_sector0_with_fallback,
 };
+#[cfg(target_os = "linux")]
+use crate::path_a::{
+    MzdBootPayloadSpec, PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions,
+    SlotOsInstallSpec, execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
+};
+#[cfg(target_os = "linux")]
+use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind, probe_scratch_directory};
 use crate::sha256::Digest;
 use crate::{
     DEFAULT_LINUX7_CMDLINE, InstallOptions, OptionA2Error, RevertOptions, SplitInstallOptions,
     WriteSafetyAuth, install_option_a2, install_split_toob, revert_to_factory,
     revert_to_factory_from_bytes,
 };
+#[cfg(target_os = "linux")]
+use mzd_boot_layout::boot_state::SlotBootMode;
+#[cfg(target_os = "linux")]
+use mzd_boot_layout::recovery::{
+    RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation, RecoveryStage,
+    load_recovery_journal,
+};
+#[cfg(target_os = "linux")]
+use mzd_boot_layout::{DiskGeometry, ShrinkPolicy, build_fsck_relfs_args, build_mkfs_relfs_args};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -87,6 +105,32 @@ pub enum FlashHelperConfig {
         os_name: String,
         expected_stock_sha256: Option<Digest>,
     },
+    /// Path A first-time `mmcblk0p1` shrink + `mmcblk0p3` creation + Slot A install + standalone
+    /// `mzd-boot` flash (or automatic `MZD_RECOVERY/` resume), strictly inside Stock 3.0.35 PID 1.
+    PathAInstall {
+        factory_sector0_path: PathBuf,
+        kernel_path: PathBuf,
+        expected_kernel_sha256: Digest,
+        initramfs_path: PathBuf,
+        expected_initramfs_sha256: Digest,
+        cmdline: String,
+        rootfs_rel: String,
+        os_name: String,
+        os_version: Option<String>,
+        scratch_dev: Option<String>,
+        boot1_path: Option<PathBuf>,
+        expected_stock_sha256: Option<Digest>,
+    },
+    /// Option 2A full Uninstall (or `MZD_RECOVERY/` resume) back to 0-byte-diff factory Stock
+    /// (Sector 0 first -> tail `0xFE` -> exact 512 B MBR -> full `p1` restore -> `boot1` scrub),
+    /// strictly inside Stock 3.0.35 PID 1.
+    PathAUninstall {
+        factory_sector0_path: PathBuf,
+        os_name: String,
+        scratch_dev: Option<String>,
+        boot1_path: Option<PathBuf>,
+        expected_stock_sha256: Option<Digest>,
+    },
 }
 
 /// Outcome summary returned by [`execute_flash_helper_action`].
@@ -114,6 +158,38 @@ fn parse_bool01(val: &str, key: &str) -> Result<bool, OptionA2Error> {
     }
 }
 
+fn validate_action_rel_dir(raw: &str, key: &str) -> Result<String, OptionA2Error> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains('\\')
+        || raw.bytes().any(|b| !(0x20..=0x7e).contains(&b))
+        || raw
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "invalid {key} `{raw}` (must be a clean relative path)"
+        )));
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_action_scratch_dev(raw: &str) -> Result<String, OptionA2Error> {
+    let valid = raw.starts_with("/dev/sd")
+        && raw.len() >= 8
+        && raw.len() <= 9
+        && matches!(raw.as_bytes()[7], b'a'..=b'd')
+        && (raw.len() == 8 || matches!(raw.as_bytes()[8], b'1'..=b'4'));
+    if !valid {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "invalid GL_FH_SCRATCH_DEV `{raw}` (expected /dev/sd[a-d] or /dev/sd[a-d][1-4])"
+        )));
+    }
+    Ok(raw.to_string())
+}
+
 /// Strictly parse `action.env` text into a [`FlashHelperConfig`] without invoking any shell.
 pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
     let mut action: Option<String> = None;
@@ -123,6 +199,9 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
     let mut scrub_boot1_explicit = false;
     let mut boot1_path: Option<PathBuf> = None;
     let mut os_name = DEFAULT_OS_DISPLAY_NAME.to_string();
+    let mut os_version: Option<String> = None;
+    let mut rootfs_rel: Option<String> = None;
+    let mut scratch_dev: Option<String> = None;
     let mut expected_stock_sha256: Option<Digest> = None;
     let mut kernel_path: Option<PathBuf> = None;
     let mut expected_kernel_sha256: Option<Digest> = None;
@@ -168,6 +247,27 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
             }
             "GL_FH_OS_NAME" => {
                 os_name = sanitize_os_display_name(val);
+            }
+            "GL_FH_OS_VERSION" => {
+                let cleaned: String = val
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii() && (0x20..=0x7e).contains(&(*c as u32)))
+                    .take(24)
+                    .collect();
+                if !cleaned.is_empty() {
+                    os_version = Some(cleaned);
+                }
+            }
+            "GL_FH_ROOTFS_REL" => {
+                if !val.is_empty() {
+                    rootfs_rel = Some(validate_action_rel_dir(val, key)?);
+                }
+            }
+            "GL_FH_SCRATCH_DEV" => {
+                if !val.is_empty() {
+                    scratch_dev = Some(validate_action_scratch_dev(val)?);
+                }
             }
             "GL_FH_EXPECTED_STOCK_SHA256" => {
                 if !val.is_empty() {
@@ -266,8 +366,56 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
                 expected_stock_sha256,
             })
         }
+        Some("path-a-install") => {
+            let kpath = kernel_path.ok_or_else(|| {
+                OptionA2Error::InvalidInput(
+                    "path-a-install action missing GL_FH_KERNEL_PATH".to_string(),
+                )
+            })?;
+            let ksha = expected_kernel_sha256.ok_or_else(|| {
+                OptionA2Error::InvalidInput(
+                    "path-a-install action missing GL_FH_KERNEL_SHA256".to_string(),
+                )
+            })?;
+            let irpath = initramfs_path.ok_or_else(|| {
+                OptionA2Error::InvalidInput(
+                    "path-a-install action missing GL_FH_INITRAMFS_PATH".to_string(),
+                )
+            })?;
+            let irsha = expected_initramfs_sha256.ok_or_else(|| {
+                OptionA2Error::InvalidInput(
+                    "path-a-install action missing GL_FH_INITRAMFS_SHA256".to_string(),
+                )
+            })?;
+            let rf_rel = rootfs_rel.ok_or_else(|| {
+                OptionA2Error::InvalidInput(
+                    "path-a-install action missing GL_FH_ROOTFS_REL".to_string(),
+                )
+            })?;
+            Ok(FlashHelperConfig::PathAInstall {
+                factory_sector0_path: factory_sector0,
+                kernel_path: kpath,
+                expected_kernel_sha256: ksha,
+                initramfs_path: irpath,
+                expected_initramfs_sha256: irsha,
+                cmdline,
+                rootfs_rel: rf_rel,
+                os_name,
+                os_version,
+                scratch_dev,
+                boot1_path,
+                expected_stock_sha256,
+            })
+        }
+        Some("path-a-uninstall") => Ok(FlashHelperConfig::PathAUninstall {
+            factory_sector0_path: factory_sector0,
+            os_name,
+            scratch_dev,
+            boot1_path,
+            expected_stock_sha256,
+        }),
         Some(other) => Err(OptionA2Error::InvalidInput(format!(
-            "unsupported GL_FH_ACTION `{other}` (expected uninstall or update)"
+            "unsupported GL_FH_ACTION `{other}` (expected uninstall, update, path-a-install, or path-a-uninstall)"
         ))),
         None => Err(OptionA2Error::InvalidInput(
             "action.env missing GL_FH_ACTION".to_string(),
@@ -440,6 +588,11 @@ pub fn execute_flash_helper_action(
                 })
             }
         }
+        FlashHelperConfig::PathAInstall { .. } | FlashHelperConfig::PathAUninstall { .. } => {
+            Err(OptionA2Error::SafetyInterlock(
+                "Path A actions must execute via PID-1 flash-helper or `option-a2-ffx00 path-a-{install,uninstall}`".to_string(),
+            ))
+        }
     }
 }
 
@@ -486,6 +639,80 @@ pub const RELFS_MODULE_REL_PATHS: [&str; 3] = [
 
 /// Relative path of `spidev.ko` inside the user's Stock rootfs `/lib/modules/<release>/`.
 pub const SPIDEV_MODULE_REL_PATH: &str = "kernel/drivers/spi/spidev.ko";
+
+/// Relative paths of Stock Mazda Connect's `ext4` modules in exact dependency order (P0-3):
+/// `mbcache.ko` -> `jbd2/jbd2.ko` -> `ext4/ext4.ko` (Stock 3.0.35 ships ext4 as modules).
+pub const EXT4_MODULE_REL_PATHS: [&str; 3] = [
+    "kernel/fs/mbcache.ko",
+    "kernel/fs/jbd2/jbd2.ko",
+    "kernel/fs/ext4/ext4.ko",
+];
+
+/// Optional Stock `vfat` + NLS modules (best-effort; skipped cleanly if built into zImage).
+pub const VFAT_OPTIONAL_MODULE_REL_PATHS: [&str; 4] = [
+    "kernel/fs/nls/nls_cp437.ko",
+    "kernel/fs/nls/nls_iso8859-1.ko",
+    "kernel/fs/fat/fat.ko",
+    "kernel/fs/fat/vfat.ko",
+];
+
+/// Optional Stock USB mass-storage modules (best-effort; skipped cleanly if built into zImage).
+pub const USB_STORAGE_OPTIONAL_MODULE_REL_PATHS: [&str; 5] = [
+    "kernel/drivers/scsi/scsi_mod.ko",
+    "kernel/drivers/scsi/sd_mod.ko",
+    "kernel/drivers/usb/core/usbcore.ko",
+    "kernel/drivers/usb/host/ehci-hcd.ko",
+    "kernel/drivers/usb/storage/usb-storage.ko",
+];
+
+/// Parse the `PT_INTERP` dynamic linker path from a 32-bit little-endian ARM ELF binary (or
+/// return `None` for static ELFs). Used by PID-1 Flash-Helper to invoke Stock's dynamically linked
+/// `/sbin/mkfs.relfs`, `/sbin/fsck.relfs`, and `/sbin/mkfs.ext4` from RO `/newroot` without chroot.
+pub fn parse_elf_pt_interp(elf_bytes: &[u8]) -> Option<String> {
+    if elf_bytes.len() < 52
+        || &elf_bytes[0..4] != b"\x7fELF"
+        || elf_bytes[4] != 1
+        || elf_bytes[5] != 1
+    {
+        return None;
+    }
+    let e_phoff = u32::from_le_bytes(elf_bytes[28..32].try_into().ok()?) as usize;
+    let e_phentsize = u16::from_le_bytes(elf_bytes[42..44].try_into().ok()?) as usize;
+    let e_phnum = u16::from_le_bytes(elf_bytes[44..46].try_into().ok()?) as usize;
+    if e_phentsize < 32 || e_phnum > 64 {
+        return None;
+    }
+    for idx in 0..e_phnum {
+        let off = e_phoff.checked_add(idx.checked_mul(e_phentsize)?)?;
+        let end = off.checked_add(32)?;
+        if end > elf_bytes.len() {
+            break;
+        }
+        let p_type = u32::from_le_bytes(elf_bytes[off..off + 4].try_into().ok()?);
+        if p_type == 3 {
+            let p_offset =
+                u32::from_le_bytes(elf_bytes[off + 4..off + 8].try_into().ok()?) as usize;
+            let p_filesz =
+                u32::from_le_bytes(elf_bytes[off + 16..off + 20].try_into().ok()?) as usize;
+            let seg_end = p_offset.checked_add(p_filesz)?;
+            if p_filesz == 0 || p_filesz > 256 || seg_end > elf_bytes.len() {
+                return None;
+            }
+            let raw = &elf_bytes[p_offset..seg_end];
+            let nul_end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let interp = std::str::from_utf8(&raw[..nul_end]).ok()?.trim();
+            if interp.starts_with('/')
+                && !interp.contains("..")
+                && !interp.contains('\\')
+                && interp.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            {
+                return Some(interp.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
 
 /// Strictly permitted VIP MCU SPI bus node (`ecspi2 @ 0x0200c000`). `spidev0.*` (SPI NOR) is
 /// unconditionally rejected by [`validate_vip_spi_dev`].
@@ -537,7 +764,9 @@ pub fn validate_vip_spi_dev(path: &str) -> Result<(), OptionA2Error> {
 /// (`~3.3 s`) can still succeed as an emergency undo if `spidev.ko` is absent.
 pub fn requires_vip_keepalive(cfg: &FlashHelperConfig) -> bool {
     match cfg {
-        FlashHelperConfig::Update { .. } => true,
+        FlashHelperConfig::Update { .. }
+        | FlashHelperConfig::PathAInstall { .. }
+        | FlashHelperConfig::PathAUninstall { .. } => true,
         FlashHelperConfig::Uninstall {
             restore_erased_fill,
             ..
@@ -787,6 +1016,139 @@ pub fn resolve_relfs_module_paths(modules_root: &Path, osrelease: &str) -> Vec<P
     resolve_module_set(modules_root, osrelease, &RELFS_MODULE_REL_PATHS)
 }
 
+/// Resolve Stock's 3 `ext4` `.ko` module paths (`mbcache.ko`, `jbd2/jbd2.ko`, `ext4/ext4.ko`)
+/// inside `<rootfs_root>/lib/modules/` in exact dependency order (P0-3).
+pub fn resolve_ext4_module_paths(rootfs_root: &Path, osrelease: &str) -> Vec<PathBuf> {
+    resolve_module_set(
+        &rootfs_root.join("lib/modules"),
+        osrelease,
+        &EXT4_MODULE_REL_PATHS,
+    )
+}
+
+/// Resolve a kernel module and its transitive dependencies in `insmod` order (dependencies first,
+/// target last) by parsing Stock's `/lib/modules/<release>/modules.dep`. Rejects `..`, absolute
+/// paths, and symlinks; returns empty when `modules.dep` or `target_ko_name` is absent.
+pub fn resolve_modules_dep_chain(
+    rootfs_root: &Path,
+    osrelease: &str,
+    target_ko_name: &str,
+) -> Vec<PathBuf> {
+    let modules_root = rootfs_root.join("lib/modules");
+    let mut dirs: Vec<PathBuf> = vec![modules_root.join(osrelease)];
+    if osrelease != "3.0.35" {
+        dirs.push(modules_root.join("3.0.35"));
+    }
+    if let Ok(rd) = std::fs::read_dir(&modules_root) {
+        let mut extra: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir()))
+            .map(|e| e.path())
+            .filter(|p| !dirs.contains(p))
+            .collect();
+        extra.sort();
+        dirs.extend(extra);
+    }
+
+    let safe_rel = |s: &str| -> Option<String> {
+        let trimmed = s.trim();
+        let rel = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        // Reject traversal or non-relative module entries outside `kernel/`.
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || rel.contains("..")
+            || rel.contains('\\')
+            || !rel.ends_with(".ko")
+        {
+            return None;
+        }
+        Some(rel.to_string())
+    };
+
+    for dir in dirs {
+        let dep_path = dir.join("modules.dep");
+        let Ok(dep_meta) = std::fs::symlink_metadata(&dep_path) else {
+            continue;
+        };
+        if !dep_meta.file_type().is_file() || dep_meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(txt) = std::fs::read_to_string(&dep_path) else {
+            continue;
+        };
+        let mut dep_map: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let mut target_key: Option<String> = None;
+        for line in txt.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((lhs, rhs)) = line.split_once(':') else {
+                continue;
+            };
+            let Some(mod_rel) = safe_rel(lhs) else {
+                continue;
+            };
+            let deps: Vec<String> = rhs.split_whitespace().filter_map(safe_rel).collect();
+            if target_key.is_none()
+                && Path::new(&mod_rel).file_name().and_then(|n| n.to_str()) == Some(target_ko_name)
+            {
+                target_key = Some(mod_rel.clone());
+            }
+            dep_map.insert(mod_rel, deps);
+        }
+
+        let Some(root_key) = target_key else {
+            continue;
+        };
+
+        // Post-order DFS (dependencies first, target last) with cycle protection.
+        fn visit(
+            key: &str,
+            map: &std::collections::BTreeMap<String, Vec<String>>,
+            visiting: &mut std::collections::BTreeSet<String>,
+            visited: &mut std::collections::BTreeSet<String>,
+            order: &mut Vec<String>,
+        ) {
+            if visited.contains(key) || !visiting.insert(key.to_string()) {
+                return;
+            }
+            if let Some(deps) = map.get(key) {
+                for d in deps {
+                    visit(d, map, visiting, visited, order);
+                }
+            }
+            visiting.remove(key);
+            if visited.insert(key.to_string()) {
+                order.push(key.to_string());
+            }
+        }
+
+        let mut visiting = std::collections::BTreeSet::new();
+        let mut visited = std::collections::BTreeSet::new();
+        let mut order = Vec::new();
+        visit(&root_key, &dep_map, &mut visiting, &mut visited, &mut order);
+
+        let mut resolved = Vec::with_capacity(order.len());
+        let mut all_regular = !order.is_empty();
+        for rel in order {
+            let full = dir.join(&rel);
+            match std::fs::symlink_metadata(&full) {
+                Ok(m) if m.file_type().is_file() => resolved.push(full),
+                _ => {
+                    all_regular = false;
+                    break;
+                }
+            }
+        }
+        if all_regular {
+            return resolved;
+        }
+    }
+    Vec::new()
+}
+
 /// Resolve the user's own `spidev.ko` inside a read-only mounted Stock rootfs (`<root>/lib/modules/`),
 /// checking `<osrelease>`, `"3.0.35"`, and a deterministic sorted scan of `<root>/lib/modules/*`.
 /// Rejects symlinks and returns `None` when absent.
@@ -851,11 +1213,19 @@ pub fn run_as_pid1() -> ! {
     };
 
     let (fb_kind, fb_os_name) = match &cfg {
-        FlashHelperConfig::Uninstall { os_name, .. } => {
+        FlashHelperConfig::Uninstall { os_name, .. }
+        | FlashHelperConfig::PathAUninstall { os_name, .. } => {
             (FbProgressKind::Uninstalling, os_name.as_str())
         }
-        FlashHelperConfig::Update { os_name, .. } => (FbProgressKind::Installing, os_name.as_str()),
+        FlashHelperConfig::Update { os_name, .. }
+        | FlashHelperConfig::PathAInstall { os_name, .. } => {
+            (FbProgressKind::Installing, os_name.as_str())
+        }
     };
+    let is_path_a = matches!(
+        &cfg,
+        FlashHelperConfig::PathAInstall { .. } | FlashHelperConfig::PathAUninstall { .. }
+    );
 
     // Match Stock `/init` (`0x8c1c`): trigger deferred platform device init before loading FlashFX.
     let _ = std::fs::write("/proc/deferred_init", b"1");
@@ -893,10 +1263,11 @@ pub fn run_as_pid1() -> ! {
         linux_sys::sync_and_reboot();
     }
 
-    // Load user's own spidev.ko via strictly read-only relfs mount -> immediate umount BEFORE any
-    // /dev/ffx00 write, then start background Renesas VIP SPI + DO_WDI keepalive thread (#56)!
+    // Load user's own spidev.ko (plus ext4 + optional vfat/USB storage modules for Path A!) via
+    // strictly read-only relfs mount -> immediate umount BEFORE any /dev/ffx00 write, then start
+    // background Renesas VIP SPI + DO_WDI keepalive thread (#56)!
     let need_vip = requires_vip_keepalive(&cfg);
-    let vip_guard = match linux_sys::load_stock_spidev_from_ro_relfs(&release)
+    let vip_guard = match linux_sys::load_stock_modules_from_ro_relfs(&release, is_path_a)
         .and_then(|()| linux_sys::VipKeepaliveGuard::start())
     {
         Ok(g) => {
@@ -915,35 +1286,40 @@ pub fn run_as_pid1() -> ! {
         }
     };
 
-    // Keep VIP SPI 0x0030 + DO_WDI watchdogs fed continuously throughout multi-minute
-    // p1 copies / NAND writes: Step 1 (Verifying/Backing up) -> Step 2 (Flashing/Restoring)
-    // -> Step 3 (Done / Restarting) with calm proportional-Inter /dev/fb0 progress!
-    fb_prog.present_detailed(&crate::fb_progress::FbProgressSpec {
-        kind: fb_kind,
-        os_name: fb_os_name,
-        pct: 48,
-        step_label: match fb_kind {
-            FbProgressKind::Installing => "Installing",
-            FbProgressKind::Uninstalling => "Uninstalling",
-        },
-        eta_label: None,
-        multi_minute_p1_copy: matches!(
-            &cfg,
-            FlashHelperConfig::Uninstall {
-                restore_erased_fill: true,
-                ..
-            }
-        ),
-        done: false,
-    });
-
     let auth = WriteSafetyAuth {
         allow_regular_file: false,
         human_signoff_and_backup: true,
         confirmed_device_size: Some(FFX00_TOTAL_BYTES),
     };
 
-    match execute_flash_helper_action(&cfg, ffx_path, auth) {
+    let run_res = if is_path_a {
+        linux_sys::execute_pid1_path_a(&cfg, ffx_path, auth, &mut fb_prog, fb_kind)
+    } else {
+        // Keep VIP SPI 0x0030 + DO_WDI watchdogs fed continuously throughout multi-minute
+        // p1 copies / NAND writes: Step 1 (Verifying/Backing up) -> Step 2 (Flashing/Restoring)
+        // -> Step 3 (Done / Restarting) with calm proportional-Inter /dev/fb0 progress!
+        fb_prog.present_detailed(&crate::fb_progress::FbProgressSpec {
+            kind: fb_kind,
+            os_name: fb_os_name,
+            pct: 48,
+            step_label: match fb_kind {
+                FbProgressKind::Installing => "Installing",
+                FbProgressKind::Uninstalling => "Uninstalling",
+            },
+            eta_label: None,
+            multi_minute_p1_copy: matches!(
+                &cfg,
+                FlashHelperConfig::Uninstall {
+                    restore_erased_fill: true,
+                    ..
+                }
+            ),
+            done: false,
+        });
+        execute_flash_helper_action(&cfg, ffx_path, auth)
+    };
+
+    match run_res {
         Ok(rep) => {
             // Calm `/dev/fb0` progress (step 2: Done. / Restarting 100%).
             fb_prog.present(fb_kind, fb_os_name, 2);
@@ -974,16 +1350,26 @@ pub fn run_as_pid1() -> ! {
 #[cfg(target_os = "linux")]
 mod linux_sys {
     use super::{
-        HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, VIP_FRAME_LEN, VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE,
-        VIP_SPI_SPEED_HZ, VipKeepaliveStats, VipLinkMini, resolve_relfs_module_paths,
-        resolve_spidev_module_path, validate_vip_spi_dev,
+        DEFAULT_BOOT1_DEVICE, DiskGeometry, Fb0ProgressPresenter, FbProgressKind,
+        FlashHelperConfig, FlashHelperExecReport, HW_WDI_DISABLE_GPIO, HW_WDI_GPIO,
+        MIN_SCRATCH_FREE_BYTES, MzdBootPayloadSpec, OptionA2Error, PathAInstallOptions, PathAOps,
+        PathAProgressPhase, PathAUninstallOptions, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
+        RecoveryOperation, RecoveryStage, ScratchMediaKind, ShrinkPolicy, SlotBootMode,
+        SlotOsInstallSpec, USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS,
+        VIP_FRAME_LEN, VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
+        VipKeepaliveStats, VipLinkMini, WriteSafetyAuth, blkpg, build_fsck_relfs_args,
+        build_mkfs_relfs_args, execute_path_a_install_or_resume,
+        execute_path_a_uninstall_or_resume, load_recovery_journal, parse_elf_pt_interp,
+        probe_scratch_directory, resolve_ext4_module_paths, resolve_modules_dep_chain,
+        resolve_relfs_module_paths, resolve_spidev_module_path, validate_vip_spi_dev,
     };
     use std::ffi::{CString, c_char, c_int, c_long, c_ulong, c_void};
     use std::fs::{File, OpenOptions};
     use std::io::{Read, Seek, SeekFrom};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-    use std::path::Path;
+    use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -1176,22 +1562,89 @@ mod linux_sys {
         false
     }
 
-    /// Load Stock's own `spidev.ko` by loading `relos/reliance/relfs` from Stock's initrd,
-    /// strictly read-only mounting `/dev/ffx01p1` on `/newroot` (`MS_RDONLY | MS_NOATIME`),
-    /// calling `SYS_init_module` on `spidev.ko`, and unconditionally unmounting `/newroot`
-    /// BEFORE any write to `/dev/ffx00`!
-    pub(super) fn load_stock_spidev_from_ro_relfs(release: &str) -> Result<(), String> {
+    fn is_fs_registered(fstype: &str) -> bool {
+        let Ok(txt) = std::fs::read_to_string("/proc/filesystems") else {
+            return false;
+        };
+        txt.lines()
+            .any(|line| line.split_whitespace().last() == Some(fstype))
+    }
+
+    fn is_mountpoint_active(target: &str) -> bool {
+        let Ok(txt) = std::fs::read_to_string("/proc/mounts") else {
+            return false;
+        };
+        let norm = target.trim_end_matches('/');
+        txt.lines().any(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .is_some_and(|mp| mp.trim_end_matches('/') == norm)
+        })
+    }
+
+    fn umount_strict(target: &str, ctx: &str) -> Result<(), OptionA2Error> {
+        if !is_mountpoint_active(target) {
+            return Ok(());
+        }
+        let c_tgt = CString::new(target)
+            .map_err(|_| OptionA2Error::InvalidInput(format!("{ctx}: invalid mountpoint")))?;
+        // SAFETY: Valid NUL-terminated mountpoint path.
+        let rc = unsafe { umount2(c_tgt.as_ptr(), 0) };
+        if rc != 0 {
+            return Err(OptionA2Error::Io(format!(
+                "{ctx}: umount({target}) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if is_mountpoint_active(target) {
+            return Err(OptionA2Error::SafetyInterlock(format!(
+                "{ctx}: {target} remained mounted after umount"
+            )));
+        }
+        Ok(())
+    }
+
+    fn try_insmod_optional_set(rootfs_root: &Path, release: &str, rels: &[&str]) {
+        let mods_root = rootfs_root.join("lib/modules");
+        for rel in rels {
+            for cand_dir in [mods_root.join(release), mods_root.join("3.0.35")] {
+                let p = cand_dir.join(rel);
+                if let Ok(m) = std::fs::symlink_metadata(&p)
+                    && m.file_type().is_file()
+                {
+                    match insmod_file(&p) {
+                        Ok(()) => println!("GL_FLASH_HELPER_INSMOD_OK: {}", p.display()),
+                        Err(e) => eprintln!("GL_FLASH_HELPER_INSMOD_WARN: {}: {e}", p.display()),
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Load Stock's own `spidev.ko` (plus `mbcache/jbd2/ext4` and optional `vfat`/USB storage
+    /// modules when running Path A install/uninstall) by loading `relos/reliance/relfs` from
+    /// Stock's initrd, strictly read-only mounting `/dev/ffx01p1` on `/newroot`
+    /// (`MS_RDONLY | MS_NOATIME`), calling `SYS_init_module`, and unconditionally unmounting
+    /// `/newroot` BEFORE any write to `/dev/ffx00`!
+    pub(super) fn load_stock_modules_from_ro_relfs(
+        release: &str,
+        need_path_a_mods: bool,
+    ) -> Result<(), String> {
         let spi_path = Path::new(VIP_SPI_DEV);
-        if let Ok(m) = std::fs::symlink_metadata(spi_path)
-            && m.file_type().is_char_device()
-        {
+        let spi_ready = std::fs::symlink_metadata(spi_path)
+            .map(|m| m.file_type().is_char_device())
+            .unwrap_or(false);
+        if spi_ready && !need_path_a_mods {
             return Ok(());
         }
 
-        let relfs_mods = resolve_relfs_module_paths(Path::new("/lib/modules"), release);
-        for mpath in &relfs_mods {
-            insmod_file(mpath).map_err(|e| format!("insmod {}: {e}", mpath.display()))?;
-            println!("GL_FLASH_HELPER_INSMOD_OK: {}", mpath.display());
+        if !is_fs_registered("relfs") {
+            let relfs_mods = resolve_relfs_module_paths(Path::new("/lib/modules"), release);
+            for mpath in &relfs_mods {
+                insmod_file(mpath).map_err(|e| format!("insmod {}: {e}", mpath.display()))?;
+                println!("GL_FLASH_HELPER_INSMOD_OK: {}", mpath.display());
+            }
         }
 
         let root_dev = Path::new("/dev/ffx01p1");
@@ -1221,14 +1674,61 @@ mod linux_sys {
             "",
         )?;
 
-        let insmod_res = match resolve_spidev_module_path(newroot, release) {
-            Some(ko) => insmod_file(&ko)
-                .map(|()| println!("GL_FLASH_HELPER_INSMOD_OK: {}", ko.display()))
-                .map_err(|e| format!("insmod {}: {e}", ko.display())),
-            None => Err(format!(
-                "spidev.ko not found under /newroot/lib/modules/{{{release},3.0.35,*}}"
-            )),
+        let mut insmod_res = if spi_ready {
+            Ok(())
+        } else {
+            match resolve_spidev_module_path(newroot, release) {
+                Some(ko) => insmod_file(&ko)
+                    .map(|()| println!("GL_FLASH_HELPER_INSMOD_OK: {}", ko.display()))
+                    .map_err(|e| format!("insmod {}: {e}", ko.display())),
+                None => Err(format!(
+                    "spidev.ko not found under /newroot/lib/modules/{{{release},3.0.35,*}}"
+                )),
+            }
         };
+
+        // P0-3: Stock 3.0.35 ships ext4 as loadable modules (`mbcache -> jbd2 -> ext4`).
+        if insmod_res.is_ok() && need_path_a_mods {
+            if !is_fs_registered("ext4") {
+                let ext4_mods = resolve_ext4_module_paths(newroot, release);
+                for ko in &ext4_mods {
+                    if let Err(e) = insmod_file(ko) {
+                        insmod_res = Err(format!("insmod ext4 dep {}: {e}", ko.display()));
+                        break;
+                    }
+                    println!("GL_FLASH_HELPER_INSMOD_OK: {}", ko.display());
+                }
+                if insmod_res.is_ok() && !is_fs_registered("ext4") {
+                    insmod_res =
+                        Err("ext4 still absent from /proc/filesystems after insmod".to_string());
+                }
+            }
+            if insmod_res.is_ok() && !is_fs_registered("vfat") {
+                try_insmod_optional_set(newroot, release, &VFAT_OPTIONAL_MODULE_REL_PATHS);
+            }
+            if insmod_res.is_ok() {
+                // Stock 3.0.35 compiles ehci/usbcore/scsi/sd_mod/vfat built-in, while
+                // usb-storage.ko is a loadable module on RO /dev/ffx01p1. Prefer exact
+                // modules.dep dependency chain resolution, falling back to canonical paths.
+                let usb_chain = resolve_modules_dep_chain(newroot, release, "usb-storage.ko");
+                if !usb_chain.is_empty() {
+                    for ko in &usb_chain {
+                        match insmod_file(ko) {
+                            Ok(()) => println!("GL_FLASH_HELPER_INSMOD_OK: {}", ko.display()),
+                            Err(e) => {
+                                eprintln!("GL_FLASH_HELPER_INSMOD_WARN: {}: {e}", ko.display())
+                            }
+                        }
+                    }
+                } else {
+                    try_insmod_optional_set(
+                        newroot,
+                        release,
+                        &USB_STORAGE_OPTIONAL_MODULE_REL_PATHS,
+                    );
+                }
+            }
+        }
 
         // ALWAYS unmount /newroot immediately before returning or writing to /dev/ffx00!
         umount_path("/newroot");
@@ -1245,6 +1745,753 @@ mod linux_sys {
             ));
         }
         Ok(())
+    }
+
+    /// RAII guard mounting `/dev/ffx01p1` strictly read-only on `/newroot` ONLY for the duration
+    /// of a Stock userspace tool invocation (`mkfs.relfs`, `fsck.relfs`, `mkfs.ext4`), guaranteeing
+    /// `/newroot` is NEVER mounted during any `/dev/ffx00` NAND write!
+    struct RoStockRootGuard;
+
+    impl RoStockRootGuard {
+        fn mount() -> Result<Self, OptionA2Error> {
+            let newroot = Path::new("/newroot");
+            let _ = std::fs::create_dir_all(newroot);
+            if !is_mountpoint_active("/newroot") {
+                mount_fs(
+                    "/dev/ffx01p1",
+                    "/newroot",
+                    "relfs",
+                    MS_RDONLY | MS_NOATIME,
+                    "",
+                )
+                .map_err(OptionA2Error::Io)?;
+            }
+            Ok(Self)
+        }
+
+        fn run_tool(
+            &self,
+            tool_candidates: &[&str],
+            args: &[String],
+            ctx: &str,
+        ) -> Result<(), OptionA2Error> {
+            let mut found: Option<PathBuf> = None;
+            for rel in tool_candidates {
+                let p = Path::new("/newroot").join(rel.trim_start_matches('/'));
+                if p.is_file() {
+                    found = Some(p);
+                    break;
+                }
+            }
+            let tool_path = found.ok_or_else(|| {
+                OptionA2Error::Io(format!(
+                    "{ctx}: tool not found under RO /newroot ({tool_candidates:?})"
+                ))
+            })?;
+
+            // Read first 4 KiB to detect dynamic ELF PT_INTERP and invoke via Stock's own ld.so.
+            let mut hdr_buf = vec![0u8; 4096];
+            let n = File::open(&tool_path)
+                .and_then(|mut f| f.read(&mut hdr_buf))
+                .map_err(|e| {
+                    OptionA2Error::Io(format!("{ctx}: read {}: {e}", tool_path.display()))
+                })?;
+            hdr_buf.truncate(n);
+
+            let mut cmd = if let Some(interp) = parse_elf_pt_interp(&hdr_buf) {
+                let mut ld_path = Path::new("/newroot").join(interp.trim_start_matches('/'));
+                // Handle absolute symlink PT_INTERP inside RO /newroot (e.g. /lib/ld-linux.so.3 -> /lib/ld-2.13.so)
+                if let Ok(target) = std::fs::read_link(&ld_path)
+                    && target.is_absolute()
+                {
+                    let rel = target.to_string_lossy();
+                    if !rel.contains("..") {
+                        ld_path = Path::new("/newroot").join(rel.trim_start_matches('/'));
+                    }
+                }
+                let mut c = Command::new(&ld_path);
+                c.arg("--library-path")
+                    .arg("/newroot/lib:/newroot/usr/lib:/newroot/lib/arm-linux-gnueabihf:/newroot/usr/lib/arm-linux-gnueabihf")
+                    .arg(&tool_path);
+                c
+            } else {
+                Command::new(&tool_path)
+            };
+            // Honor Stock's own `/etc/mke2fs.conf` when running `mkfs.ext4` without chroot so
+            // `mke2fs 1.42.6` formats Stock-3.0.35-compatible ext4 features (journal + extents).
+            let mke2fs_conf = Path::new("/newroot/etc/mke2fs.conf");
+            if let Ok(m) = std::fs::symlink_metadata(mke2fs_conf)
+                && m.file_type().is_file()
+            {
+                cmd.env("MKE2FS_CONFIG", mke2fs_conf);
+            }
+            cmd.args(args);
+            let out = cmd.output().map_err(|e| {
+                OptionA2Error::Io(format!("{ctx}: exec {}: {e}", tool_path.display()))
+            })?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                return Err(OptionA2Error::Io(format!(
+                    "{ctx}: `{}` exited {}: {} {}",
+                    tool_path.display(),
+                    out.status,
+                    stdout.trim(),
+                    stderr.trim()
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for RoStockRootGuard {
+        fn drop(&mut self) {
+            umount_path("/newroot");
+        }
+    }
+
+    /// RAII guard for the removable USB/SD scratch medium mounted RW at `/mnt/scratch`.
+    struct MountedScratchGuard {
+        mount_dir: PathBuf,
+        dev_path: String,
+    }
+
+    impl Drop for MountedScratchGuard {
+        fn drop(&mut self) {
+            // SAFETY: Flush all dirty scratch buffers before detaching removable USB/SD.
+            unsafe {
+                sync();
+            }
+            umount_path(&self.mount_dir.to_string_lossy());
+        }
+    }
+
+    fn list_pid1_removable_candidates(hint_dev: Option<&str>) -> Vec<String> {
+        let mut cands: Vec<String> = Vec::new();
+        if let Some(h) = hint_dev {
+            cands.push(h.to_string());
+        }
+        if let Ok(rd) = std::fs::read_dir("/sys/block") {
+            let mut disks: Vec<String> = rd
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with("sd") && n.len() <= 4)
+                .collect();
+            disks.sort();
+            for disk in disks {
+                let ro = std::fs::read_to_string(format!("/sys/block/{disk}/ro"))
+                    .map(|s| s.trim() == "1")
+                    .unwrap_or(true);
+                if ro {
+                    continue;
+                }
+                let mut found_part = false;
+                for p in 1..=4u8 {
+                    let sys_dev = format!("/sys/block/{disk}/{disk}{p}/dev");
+                    if Path::new(&sys_dev).exists() {
+                        let dev = format!("/dev/{disk}{p}");
+                        if !cands.contains(&dev) {
+                            cands.push(dev);
+                        }
+                        found_part = true;
+                    }
+                }
+                if !found_part && Path::new(&format!("/sys/block/{disk}/dev")).exists() {
+                    let dev = format!("/dev/{disk}");
+                    if !cands.contains(&dev) {
+                        cands.push(dev);
+                    }
+                }
+            }
+        }
+        cands
+    }
+
+    fn ensure_sd_block_node(dev: &str) -> bool {
+        let p = Path::new(dev);
+        if let Ok(m) = std::fs::symlink_metadata(p)
+            && !m.file_type().is_symlink()
+            && m.file_type().is_block_device()
+        {
+            return true;
+        }
+        let Some(name) = dev.strip_prefix("/dev/") else {
+            return false;
+        };
+        let disk: String = name.chars().take_while(|c| !c.is_ascii_digit()).collect();
+        let sys_path = if disk == name {
+            format!("/sys/block/{disk}/dev")
+        } else {
+            format!("/sys/block/{disk}/{name}/dev")
+        };
+        wait_block_dev(p, &sys_path, 5, Duration::from_millis(20))
+    }
+
+    fn mount_pid1_scratch_media(
+        hint_dev: Option<&str>,
+        require_rootfs_rel: Option<&str>,
+        prefer_uninstall_journal: bool,
+    ) -> Result<MountedScratchGuard, OptionA2Error> {
+        let mount_dir = PathBuf::from("/mnt/scratch");
+        let _ = std::fs::create_dir_all(&mount_dir);
+        let mount_str = mount_dir.to_string_lossy().to_string();
+
+        for _attempt in 0..80 {
+            let cands = list_pid1_removable_candidates(hint_dev);
+            let mut fallback_dev: Option<String> = None;
+            for dev in cands {
+                if !ensure_sd_block_node(&dev) {
+                    continue;
+                }
+                let mounted_ok = mount_fs(&dev, &mount_str, "vfat", MS_NOATIME, "").is_ok()
+                    || mount_fs(&dev, &mount_str, "ext4", MS_NOATIME, "").is_ok();
+                if !mounted_ok {
+                    continue;
+                }
+                if let Some(rf_rel) = require_rootfs_rel {
+                    let rf_path = mount_dir.join(rf_rel);
+                    let rf_ok = std::fs::symlink_metadata(&rf_path)
+                        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+                        .unwrap_or(false);
+                    if rf_ok {
+                        println!("GL_FLASH_HELPER_SCRATCH_MOUNTED: dev={dev} rootfs={rf_rel}");
+                        return Ok(MountedScratchGuard {
+                            mount_dir,
+                            dev_path: dev,
+                        });
+                    }
+                    umount_path(&mount_str);
+                    continue;
+                }
+
+                let jpath = mount_dir
+                    .join(RECOVERY_DIR_NAME)
+                    .join(RECOVERY_JOURNAL_FILE);
+                if prefer_uninstall_journal
+                    && jpath.is_file()
+                    && load_recovery_journal(&jpath)
+                        .is_ok_and(|j| j.operation == RecoveryOperation::Uninstall)
+                {
+                    println!("GL_FLASH_HELPER_SCRATCH_MOUNTED: dev={dev} resume_uninstall=1");
+                    return Ok(MountedScratchGuard {
+                        mount_dir,
+                        dev_path: dev,
+                    });
+                }
+
+                if probe_scratch_directory(
+                    &mount_dir,
+                    ScratchMediaKind::UsbDrive,
+                    None,
+                    MIN_SCRATCH_FREE_BYTES,
+                )
+                .is_ok()
+                    && fallback_dev.is_none()
+                {
+                    fallback_dev = Some(dev);
+                }
+                umount_path(&mount_str);
+            }
+
+            if let Some(dev) = fallback_dev
+                && (mount_fs(&dev, &mount_str, "vfat", MS_NOATIME, "").is_ok()
+                    || mount_fs(&dev, &mount_str, "ext4", MS_NOATIME, "").is_ok())
+            {
+                println!("GL_FLASH_HELPER_SCRATCH_MOUNTED: dev={dev}");
+                return Ok(MountedScratchGuard {
+                    mount_dir,
+                    dev_path: dev,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(OptionA2Error::SafetyInterlock(
+            "no writable removable USB/SD scratch drive (>= 3 GiB free) found within 8 s"
+                .to_string(),
+        ))
+    }
+
+    struct Pid1PathAOps<'a> {
+        p1_dir: PathBuf,
+        p3_dir: PathBuf,
+        ffx00_path: PathBuf,
+        boot1_path: Option<PathBuf>,
+        auth: WriteSafetyAuth,
+        fb_prog: &'a mut Fb0ProgressPresenter,
+        fb_kind: FbProgressKind,
+        os_name: String,
+    }
+
+    impl PathAOps for Pid1PathAOps<'_> {
+        fn disk_geometry(&self) -> DiskGeometry {
+            DiskGeometry::hardware_mmc04g()
+        }
+
+        fn read_mbr(&self) -> Result<[u8; 512], OptionA2Error> {
+            let f = OpenOptions::new()
+                .read(true)
+                .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+                .open("/dev/mmcblk0")
+                .map_err(|e| OptionA2Error::Io(format!("open MBR /dev/mmcblk0: {e}")))?;
+            let mut buf = [0u8; 512];
+            f.read_exact_at(&mut buf, 0)
+                .map_err(|e| OptionA2Error::Io(format!("read MBR /dev/mmcblk0: {e}")))?;
+            Ok(buf)
+        }
+
+        fn write_mbr_and_verify(&mut self, mbr: &[u8; 512]) -> Result<(), OptionA2Error> {
+            let p1_str = self.p1_dir.to_string_lossy().to_string();
+            let p3_str = self.p3_dir.to_string_lossy().to_string();
+            umount_strict(&p1_str, "pid1-pre-mbr-p1")?;
+            umount_strict(&p3_str, "pid1-pre-mbr-p3")?;
+
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+                .open("/dev/mmcblk0")
+                .map_err(|e| OptionA2Error::Io(format!("open RW /dev/mmcblk0: {e}")))?;
+            f.write_all_at(mbr, 0)
+                .map_err(|e| OptionA2Error::Io(format!("write MBR /dev/mmcblk0: {e}")))?;
+            f.sync_all()
+                .map_err(|e| OptionA2Error::Io(format!("fsync MBR /dev/mmcblk0: {e}")))?;
+            let mut rb = [0u8; 512];
+            f.read_exact_at(&mut rb, 0)
+                .map_err(|e| OptionA2Error::Io(format!("readback MBR /dev/mmcblk0: {e}")))?;
+            if rb != *mbr {
+                return Err(OptionA2Error::IntegrityMismatch(
+                    "512-byte MBR readback mismatch after PID-1 write".to_string(),
+                ));
+            }
+            let (_p1_sec, p3_sec) = blkpg::sync_p1_p3_from_mbr(&f, mbr)?;
+            drop(f);
+
+            if !wait_block_dev(
+                Path::new("/dev/mmcblk0p1"),
+                "/sys/block/mmcblk0/mmcblk0p1/dev",
+                30,
+                Duration::from_millis(100),
+            ) {
+                return Err(OptionA2Error::Io(
+                    "/dev/mmcblk0p1 did not reappear after BLKPG sync".to_string(),
+                ));
+            }
+            if p3_sec > 0
+                && !wait_block_dev(
+                    Path::new("/dev/mmcblk0p3"),
+                    "/sys/block/mmcblk0/mmcblk0p3/dev",
+                    30,
+                    Duration::from_millis(100),
+                )
+            {
+                return Err(OptionA2Error::Io(
+                    "/dev/mmcblk0p3 did not appear after BLKPG sync".to_string(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn p1_dir(&self) -> &Path {
+            &self.p1_dir
+        }
+
+        fn p3_dir(&self) -> &Path {
+            &self.p3_dir
+        }
+
+        fn format_and_mount_p1(&mut self, _new_p1_sectors: u64) -> Result<(), OptionA2Error> {
+            let p1_str = self.p1_dir.to_string_lossy().to_string();
+            umount_strict(&p1_str, "pid1-format-p1-umount")?;
+            let mkfs_args = build_mkfs_relfs_args("/dev/mmcblk0p1")
+                .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+            {
+                let tools = RoStockRootGuard::mount()?;
+                tools.run_tool(&["/sbin/mkfs.relfs"], &mkfs_args, "pid1-mkfs.relfs")?;
+            }
+            let _ = std::fs::create_dir_all(&self.p1_dir);
+            mount_fs("/dev/mmcblk0p1", &p1_str, "relfs", 0, "").map_err(OptionA2Error::Io)
+        }
+
+        fn fsck_p1(&mut self) -> Result<(), OptionA2Error> {
+            // SAFETY: Flush all extracted RelFS data before unmounting for fsck.relfs.
+            unsafe {
+                sync();
+            }
+            let p1_str = self.p1_dir.to_string_lossy().to_string();
+            umount_strict(&p1_str, "pid1-fsck-p1-umount")?;
+            let fsck_args = build_fsck_relfs_args("/dev/mmcblk0p1", false)
+                .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+            {
+                let tools = RoStockRootGuard::mount()?;
+                tools.run_tool(&["/sbin/fsck.relfs"], &fsck_args, "pid1-fsck.relfs")?;
+            }
+            mount_fs(
+                "/dev/mmcblk0p1",
+                &p1_str,
+                "relfs",
+                MS_RDONLY | MS_NOATIME,
+                "",
+            )
+            .map_err(OptionA2Error::Io)
+        }
+
+        fn format_and_mount_p3(&mut self, _p3_sectors: u64) -> Result<(), OptionA2Error> {
+            let p3_str = self.p3_dir.to_string_lossy().to_string();
+            umount_strict(&p3_str, "pid1-format-p3-umount")?;
+            let mkfs_args = vec![
+                "-t".to_string(),
+                "ext4".to_string(),
+                "-F".to_string(),
+                "-L".to_string(),
+                "MZD_BOOT".to_string(),
+                "/dev/mmcblk0p3".to_string(),
+            ];
+            {
+                let tools = RoStockRootGuard::mount()?;
+                tools.run_tool(
+                    &["/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4", "/sbin/mke2fs"],
+                    &mkfs_args,
+                    "pid1-mkfs.ext4",
+                )?;
+            }
+            let _ = std::fs::create_dir_all(&self.p3_dir);
+            mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", MS_NOATIME, "").map_err(OptionA2Error::Io)
+        }
+
+        fn ffx00_path(&self) -> &Path {
+            &self.ffx00_path
+        }
+
+        fn boot1_path(&self) -> Option<&Path> {
+            self.boot1_path.as_deref()
+        }
+
+        fn write_auth(&self) -> WriteSafetyAuth {
+            self.auth
+        }
+
+        fn on_progress(
+            &mut self,
+            phase: PathAProgressPhase,
+            pct: u8,
+            eta: Option<&str>,
+            multi_minute_p1_copy: bool,
+        ) {
+            println!(
+                "GL_FLASH_HELPER_PROGRESS: phase={} pct={} eta={}",
+                phase.label(),
+                pct.min(100),
+                eta.unwrap_or("")
+            );
+            self.fb_prog
+                .present_detailed(&crate::fb_progress::FbProgressSpec {
+                    kind: self.fb_kind,
+                    os_name: &self.os_name,
+                    pct: pct.min(100),
+                    step_label: phase.label(),
+                    eta_label: eta,
+                    multi_minute_p1_copy,
+                    done: matches!(phase, PathAProgressPhase::Done),
+                });
+        }
+    }
+
+    pub(super) fn execute_pid1_path_a(
+        cfg: &FlashHelperConfig,
+        ffx_path: &Path,
+        auth: WriteSafetyAuth,
+        fb_prog: &mut Fb0ProgressPresenter,
+        fb_kind: FbProgressKind,
+    ) -> Result<FlashHelperExecReport, OptionA2Error> {
+        if !wait_block_dev(
+            Path::new("/dev/mmcblk0"),
+            "/sys/block/mmcblk0/dev",
+            50,
+            Duration::from_millis(100),
+        ) {
+            return Err(OptionA2Error::Io(
+                "/dev/mmcblk0 did not appear within 5 s in PID-1 helper".to_string(),
+            ));
+        }
+        let _ = wait_block_dev(
+            Path::new("/dev/mmcblk0p1"),
+            "/sys/block/mmcblk0/mmcblk0p1/dev",
+            30,
+            Duration::from_millis(100),
+        );
+        let has_boot1 = wait_block_dev(
+            Path::new(DEFAULT_BOOT1_DEVICE),
+            "/sys/block/mmcblk0boot1/dev",
+            20,
+            Duration::from_millis(100),
+        );
+
+        let p1_dir = PathBuf::from("/tmp/mnt/resources");
+        let p3_dir = PathBuf::from("/tmp/mzd-p3");
+        let _ = std::fs::create_dir_all(&p1_dir);
+        let _ = std::fs::create_dir_all(&p3_dir);
+        let p1_str = p1_dir.to_string_lossy().to_string();
+        let p3_str = p3_dir.to_string_lossy().to_string();
+
+        match cfg {
+            FlashHelperConfig::PathAInstall {
+                kernel_path,
+                expected_kernel_sha256,
+                initramfs_path,
+                expected_initramfs_sha256,
+                cmdline,
+                rootfs_rel,
+                os_name,
+                os_version,
+                scratch_dev,
+                boot1_path,
+                expected_stock_sha256,
+                ..
+            } => {
+                // Defense-in-depth: verify RAM-staged mzd-boot kernel + initramfs SHA-256 before
+                // touching storage.
+                let k_bytes = std::fs::read(kernel_path).map_err(|e| {
+                    OptionA2Error::Io(format!("read {}: {e}", kernel_path.display()))
+                })?;
+                let got_k = crate::sha256::Sha256::hash_bytes(&k_bytes);
+                if got_k != *expected_kernel_sha256 {
+                    return Err(OptionA2Error::IntegrityMismatch(format!(
+                        "PID-1 path-a-install kernel SHA-256 mismatch (got {got_k}, expected {expected_kernel_sha256})"
+                    )));
+                }
+                drop(k_bytes);
+                let ir_bytes = std::fs::read(initramfs_path).map_err(|e| {
+                    OptionA2Error::Io(format!("read {}: {e}", initramfs_path.display()))
+                })?;
+                let got_ir = crate::sha256::Sha256::hash_bytes(&ir_bytes);
+                if got_ir != *expected_initramfs_sha256 {
+                    return Err(OptionA2Error::IntegrityMismatch(format!(
+                        "PID-1 path-a-install initramfs SHA-256 mismatch (got {got_ir}, expected {expected_initramfs_sha256})"
+                    )));
+                }
+                drop(ir_bytes);
+                let scratch_guard =
+                    mount_pid1_scratch_media(scratch_dev.as_deref(), Some(rootfs_rel), false)?;
+                let jpath = scratch_guard
+                    .mount_dir
+                    .join(RECOVERY_DIR_NAME)
+                    .join(RECOVERY_JOURNAL_FILE);
+                let journal_opt = if jpath.is_file() {
+                    load_recovery_journal(&jpath).ok()
+                } else {
+                    None
+                };
+
+                // Mount p1 RO when Stage 0 (`InstallBackupP1Started` or fresh install) needs to read it.
+                let need_p1_ro = journal_opt
+                    .as_ref()
+                    .map(|j| j.stage == RecoveryStage::InstallBackupP1Started)
+                    .unwrap_or(true);
+                if need_p1_ro && !is_mountpoint_active(&p1_str) {
+                    mount_fs(
+                        "/dev/mmcblk0p1",
+                        &p1_str,
+                        "relfs",
+                        MS_RDONLY | MS_NOATIME,
+                        "",
+                    )
+                    .map_err(OptionA2Error::Io)?;
+                }
+
+                // Mount p3 RW when resuming after p3 was already formatted/populated.
+                let need_p3_rw = journal_opt.as_ref().is_some_and(|j| {
+                    matches!(
+                        j.stage,
+                        RecoveryStage::InstallP3Populated | RecoveryStage::InstallMzdBootFlashed
+                    )
+                });
+                if need_p3_rw && !is_mountpoint_active(&p3_str) {
+                    let _ = wait_block_dev(
+                        Path::new("/dev/mmcblk0p3"),
+                        "/sys/block/mmcblk0/mmcblk0p3/dev",
+                        30,
+                        Duration::from_millis(100),
+                    );
+                    mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", MS_NOATIME, "")
+                        .map_err(OptionA2Error::Io)?;
+                }
+
+                let effective_boot1 = boot1_path.clone().or_else(|| {
+                    if has_boot1 {
+                        Some(PathBuf::from(DEFAULT_BOOT1_DEVICE))
+                    } else {
+                        None
+                    }
+                });
+
+                let mut ops = Pid1PathAOps {
+                    p1_dir: p1_dir.clone(),
+                    p3_dir: p3_dir.clone(),
+                    ffx00_path: ffx_path.to_path_buf(),
+                    boot1_path: effective_boot1,
+                    auth,
+                    fb_prog,
+                    fb_kind,
+                    os_name: os_name.clone(),
+                };
+                let opts = PathAInstallOptions {
+                    scratch_dir: scratch_guard.mount_dir.clone(),
+                    scratch_kind: ScratchMediaKind::UsbDrive,
+                    min_scratch_free_bytes: MIN_SCRATCH_FREE_BYTES,
+                    policy: ShrinkPolicy::default(),
+                    os_spec: SlotOsInstallSpec {
+                        os_name: os_name.clone(),
+                        os_version: os_version.clone(),
+                        boot_mode: SlotBootMode::SwitchRoot,
+                        rootfs_source_dir: scratch_guard.mount_dir.join(rootfs_rel),
+                        kexec_kernel: None,
+                        kexec_dtb: None,
+                        kexec_initramfs: None,
+                        cmdline: Some(cmdline.clone()),
+                    },
+                    mzd_boot_payload: MzdBootPayloadSpec {
+                        kernel_zimage_dtb: kernel_path.clone(),
+                        initramfs_cpio: initramfs_path.clone(),
+                        cmdline: cmdline.clone(),
+                        expected_stock_sha256: *expected_stock_sha256,
+                    },
+                    stop_after_stage_for_test: None,
+                };
+
+                let res = execute_path_a_install_or_resume(&mut ops, &opts);
+                // SAFETY: Flush all eMMC/RelFS/ext4/scratch writes before clean unmount.
+                unsafe {
+                    sync();
+                }
+                umount_path(&p3_str);
+                umount_path(&p1_str);
+                let scratch_dev_used = scratch_guard.dev_path.clone();
+                drop(scratch_guard);
+
+                let rep = res?;
+                Ok(FlashHelperExecReport {
+                    action: "path-a-install",
+                    detail: format!(
+                        "scratch={} resumed={} slot={} p3_start={} p3_sectors={} p1_tree_sha256={} mzd_boot_sha256={} recovery_cleaned={}",
+                        scratch_dev_used,
+                        rep.resumed_from.map(|s| s.as_str()).unwrap_or("none"),
+                        rep.slot_installed.as_str(),
+                        rep.p3_start_sector,
+                        rep.p3_sectors,
+                        rep.p1_tree_sha256,
+                        rep.mzd_boot_flash.mzd_boot_sha256,
+                        usize::from(rep.recovery_cleaned),
+                    ),
+                })
+            }
+            FlashHelperConfig::PathAUninstall {
+                factory_sector0_path,
+                os_name,
+                scratch_dev,
+                boot1_path,
+                expected_stock_sha256,
+            } => {
+                let scratch_guard = mount_pid1_scratch_media(scratch_dev.as_deref(), None, true)?;
+                let jpath = scratch_guard
+                    .mount_dir
+                    .join(RECOVERY_DIR_NAME)
+                    .join(RECOVERY_JOURNAL_FILE);
+                let need_stage0_mounts = if !jpath.is_file() {
+                    true
+                } else {
+                    load_recovery_journal(&jpath).is_ok_and(|j| {
+                        j.operation == RecoveryOperation::Uninstall
+                            && j.stage == RecoveryStage::UninstallBackupP1Started
+                    })
+                };
+                if need_stage0_mounts {
+                    if !is_mountpoint_active(&p1_str) {
+                        mount_fs(
+                            "/dev/mmcblk0p1",
+                            &p1_str,
+                            "relfs",
+                            MS_RDONLY | MS_NOATIME,
+                            "",
+                        )
+                        .map_err(OptionA2Error::Io)?;
+                    }
+                    if !is_mountpoint_active(&p3_str)
+                        && wait_block_dev(
+                            Path::new("/dev/mmcblk0p3"),
+                            "/sys/block/mmcblk0/mmcblk0p3/dev",
+                            30,
+                            Duration::from_millis(100),
+                        )
+                    {
+                        mount_fs(
+                            "/dev/mmcblk0p3",
+                            &p3_str,
+                            "ext4",
+                            MS_RDONLY | MS_NOATIME,
+                            "",
+                        )
+                        .map_err(OptionA2Error::Io)?;
+                    }
+                }
+
+                let effective_boot1 = boot1_path.clone().or_else(|| {
+                    if has_boot1 {
+                        Some(PathBuf::from(DEFAULT_BOOT1_DEVICE))
+                    } else {
+                        None
+                    }
+                });
+                let mut ops = Pid1PathAOps {
+                    p1_dir: p1_dir.clone(),
+                    p3_dir: p3_dir.clone(),
+                    ffx00_path: ffx_path.to_path_buf(),
+                    boot1_path: effective_boot1,
+                    auth,
+                    fb_prog,
+                    fb_kind,
+                    os_name: os_name.clone(),
+                };
+                let opts = PathAUninstallOptions {
+                    scratch_dir: scratch_guard.mount_dir.clone(),
+                    scratch_kind: ScratchMediaKind::UsbDrive,
+                    min_scratch_free_bytes: MIN_SCRATCH_FREE_BYTES,
+                    os_name: os_name.clone(),
+                    expected_stock_sha256: *expected_stock_sha256,
+                    stock_toob_fallback: if factory_sector0_path.exists() {
+                        Some(factory_sector0_path.clone())
+                    } else {
+                        None
+                    },
+                    stop_after_stage_for_test: None,
+                };
+
+                let res = execute_path_a_uninstall_or_resume(&mut ops, &opts);
+                // SAFETY: Flush all eMMC/RelFS/scratch writes before clean unmount.
+                unsafe {
+                    sync();
+                }
+                umount_path(&p3_str);
+                umount_path(&p1_str);
+                let scratch_dev_used = scratch_guard.dev_path.clone();
+                drop(scratch_guard);
+
+                let rep = res?;
+                Ok(FlashHelperExecReport {
+                    action: "path-a-uninstall",
+                    detail: format!(
+                        "scratch={} resumed={} p1_tree_sha256={} mbr_sha256={} sector0_sha256={} boot1_scrubbed={} recovery_cleaned={}",
+                        scratch_dev_used,
+                        rep.resumed_from.map(|s| s.as_str()).unwrap_or("none"),
+                        rep.restored_p1_tree_sha256,
+                        rep.restored_mbr_sha256,
+                        rep.restored_sector0_sha256,
+                        usize::from(rep.boot1_scrubbed),
+                        usize::from(rep.recovery_cleaned),
+                    ),
+                })
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn setup_sysfs_gpio_out(gpio: u32, high: bool) -> std::io::Result<()> {

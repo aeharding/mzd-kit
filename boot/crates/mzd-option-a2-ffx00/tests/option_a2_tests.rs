@@ -1966,3 +1966,125 @@ fn path_a_cli_install_ab_swap_and_0byte_uninstall_e2e() {
         vec![0x42u8; 32_768]
     );
 }
+
+#[test]
+fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
+    use option_a2_ffx00::pid1_helper::{
+        FlashHelperConfig, parse_action_env, parse_elf_pt_interp, requires_vip_keepalive,
+        resolve_ext4_module_paths,
+    };
+
+    let ksha = "1".repeat(64);
+    let irsha = "2".repeat(64);
+    let raw_install = format!(
+        "GL_FH_ACTION=path-a-install\n\
+         GL_FH_FACTORY_SECTOR0=/gl-fh/factory-sector0.bin\n\
+         GL_FH_KERNEL_PATH=/gl-fh/kernel.dtb\n\
+         GL_FH_KERNEL_SHA256={ksha}\n\
+         GL_FH_INITRAMFS_PATH=/gl-fh/initramfs.bin\n\
+         GL_FH_INITRAMFS_SHA256={irsha}\n\
+         GL_FH_CMDLINE=mzd.direct_ibc=1\n\
+         GL_FH_ROOTFS_REL=boot/rootfs\n\
+         GL_FH_OS_NAME=Greenlight\n\
+         GL_FH_OS_VERSION=0.5.0\n\
+         GL_FH_SCRATCH_DEV=/dev/sda1\n"
+    );
+    let cfg_i = parse_action_env(&raw_install).expect("parse path-a-install");
+    assert!(requires_vip_keepalive(&cfg_i));
+    match cfg_i {
+        FlashHelperConfig::PathAInstall {
+            rootfs_rel,
+            os_name,
+            os_version,
+            scratch_dev,
+            ..
+        } => {
+            assert_eq!(rootfs_rel, "boot/rootfs");
+            assert_eq!(os_name, "Greenlight");
+            assert_eq!(os_version.as_deref(), Some("0.5.0"));
+            assert_eq!(scratch_dev.as_deref(), Some("/dev/sda1"));
+        }
+        other => panic!("unexpected cfg: {other:?}"),
+    }
+
+    // Traversal rootfs_rel and non-removable scratch_dev MUST be rejected fail-closed!
+    assert!(parse_action_env(&raw_install.replace("boot/rootfs", "../etc")).is_err());
+    assert!(parse_action_env(&raw_install.replace("/dev/sda1", "/dev/mmcblk0p2")).is_err());
+
+    let raw_uninstall = "GL_FH_ACTION=path-a-uninstall\nGL_FH_OS_NAME=Greenlight 0.5.0\nGL_FH_SCRATCH_DEV=/dev/sdb1\n";
+    let cfg_u = parse_action_env(raw_uninstall).expect("parse path-a-uninstall");
+    assert!(requires_vip_keepalive(&cfg_u));
+    assert!(matches!(
+        cfg_u,
+        FlashHelperConfig::PathAUninstall {
+            scratch_dev: Some(ref d),
+            ..
+        } if d == "/dev/sdb1"
+    ));
+
+    // P0-3: Verify Stock 3.0.35 ext4 module resolution order (`mbcache -> jbd2 -> ext4`)
+    let tmp = TempDir::new("ext4-mods");
+    let base = tmp.path().join("lib/modules/3.0.35");
+    fs::create_dir_all(base.join("kernel/fs/jbd2")).unwrap();
+    fs::create_dir_all(base.join("kernel/fs/ext4")).unwrap();
+    fs::write(base.join("kernel/fs/mbcache.ko"), b"ko").unwrap();
+    fs::write(base.join("kernel/fs/jbd2/jbd2.ko"), b"ko").unwrap();
+    fs::write(base.join("kernel/fs/ext4/ext4.ko"), b"ko").unwrap();
+    let mods = resolve_ext4_module_paths(tmp.path(), "3.0.35-mazda");
+    assert_eq!(mods.len(), 3);
+    assert!(mods[0].ends_with("kernel/fs/mbcache.ko"));
+    assert!(mods[1].ends_with("kernel/fs/jbd2/jbd2.ko"));
+    assert!(mods[2].ends_with("kernel/fs/ext4/ext4.ko"));
+
+    // Verify 32-bit LE ELF PT_INTERP parser (dynamic vs static ELF)
+    let mut elf = vec![0u8; 256];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 1; // ELFCLASS32
+    elf[5] = 1; // ELFDATA2LSB
+    elf[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+    elf[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+    elf[44..46].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    // Program header 0: PT_INTERP (3), offset=128, filesz=24
+    let interp = b"/lib/ld-linux-armhf.so.3\0";
+    elf[52..56].copy_from_slice(&3u32.to_le_bytes());
+    elf[56..60].copy_from_slice(&128u32.to_le_bytes());
+    elf[68..72].copy_from_slice(&(interp.len() as u32).to_le_bytes());
+    elf[128..128 + interp.len()].copy_from_slice(interp);
+    assert_eq!(
+        parse_elf_pt_interp(&elf).as_deref(),
+        Some("/lib/ld-linux-armhf.so.3")
+    );
+    elf[52..56].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD (static)
+    assert_eq!(parse_elf_pt_interp(&elf), None);
+
+    // Verify Stock 3.0.35 modules.dep chain resolution (dependencies before target, traversal rejected)
+    fs::create_dir_all(base.join("kernel/drivers/usb/storage")).unwrap();
+    fs::create_dir_all(base.join("kernel/drivers/scsi")).unwrap();
+    fs::write(base.join("kernel/drivers/scsi/scsi_wait_scan.ko"), b"ko").unwrap();
+    fs::write(
+        base.join("kernel/drivers/usb/storage/usb-storage.ko"),
+        b"ko",
+    )
+    .unwrap();
+    fs::write(
+        base.join("modules.dep"),
+        "kernel/drivers/usb/storage/usb-storage.ko: kernel/drivers/scsi/scsi_wait_scan.ko\nkernel/drivers/scsi/scsi_wait_scan.ko:\n../escape.ko:\n",
+    )
+    .unwrap();
+    let chain = option_a2_ffx00::pid1_helper::resolve_modules_dep_chain(
+        tmp.path(),
+        "3.0.35-mazda",
+        "usb-storage.ko",
+    );
+    assert_eq!(chain.len(), 2);
+    assert!(chain[0].ends_with("kernel/drivers/scsi/scsi_wait_scan.ko"));
+    assert!(chain[1].ends_with("kernel/drivers/usb/storage/usb-storage.ko"));
+    assert!(
+        option_a2_ffx00::pid1_helper::resolve_modules_dep_chain(
+            tmp.path(),
+            "3.0.35-mazda",
+            "escape.ko",
+        )
+        .is_empty()
+    );
+}

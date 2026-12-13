@@ -826,9 +826,9 @@ pub fn parse_guest_manifest_with_options(
             }
             ("guest", "board") => {
                 let s = parse_quoted(v, line_no, key)?;
-                if s != "mazda-gen1" {
+                if s != "mazda-gen1" && s != "mazda-gen1-imx6q" {
                     return Err(PackManifestError(format!(
-                        "line {line_no}: unsupported board `{s}` (expected `mazda-gen1`)"
+                        "line {line_no}: unsupported board `{s}` (expected `mazda-gen1` or `mazda-gen1-imx6q`)"
                     )));
                 }
                 board = Some(s);

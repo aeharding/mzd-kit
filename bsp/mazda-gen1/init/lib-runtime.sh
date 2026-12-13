@@ -235,6 +235,262 @@ should_launch_mzdd() {
     return 0
 }
 
+# Check whether a mountpoint path is already mounted in /proc/mounts.
+# Usage: mount_is_mounted <mountpoint> [proc_mounts_file]
+mount_is_mounted() {
+    mim_mp="$1"
+    mim_file="${2:-/proc/mounts}"
+    [ -r "$mim_file" ] || return 1
+    awk -v mp="$mim_mp" '$2 == mp { found = 1; exit } END { exit(found ? 0 : 1) }' "$mim_file" 2>/dev/null
+}
+
+# Resolve Stock 3.0.35 0..=7,783 backup image across both RAM initramfs and post-switch_root boots.
+# Usage: resolve_stock_toob_path [primary] [fallback]
+resolve_stock_toob_path() {
+    rst_pri="${1:-/lib/stock/ffx00-stock.bin}"
+    rst_fb="${2:-/run/mzd-boot/ffx00-stock.bin}"
+    if [ -f "$rst_pri" ] && [ ! -L "$rst_pri" ]; then
+        printf '%s\n' "$rst_pri"
+        return 0
+    fi
+    if [ -f "$rst_fb" ] && [ ! -L "$rst_fb" ]; then
+        printf '%s\n' "$rst_fb"
+        return 0
+    fi
+    printf '%s\n' "$rst_pri"
+    return 1
+}
+
+# Preserve embedded Stock 3.0.35 image and stamp post-switch_root guard onto writable `/run`
+# BEFORE `exec switch_root` wipes the initramfs (P0-1).
+# Usage: prepare_p3_switch_root_handoff <stock_toob> <run_boot_dir> <slot_name>
+prepare_p3_switch_root_handoff() {
+    psh_stock="$1"
+    psh_dir="$2"
+    psh_slot="$3"
+    mkdir -p "$psh_dir" 2>/dev/null || return 1
+    if [ -n "$psh_stock" ] && [ -f "$psh_stock" ] && [ ! -L "$psh_stock" ] \
+        && [ ! -e "${psh_dir}/ffx00-stock.bin" ]; then
+        cp -f "$psh_stock" "${psh_dir}/ffx00-stock.bin.tmp" 2>/dev/null \
+            && chmod 444 "${psh_dir}/ffx00-stock.bin.tmp" 2>/dev/null \
+            && mv -f "${psh_dir}/ffx00-stock.bin.tmp" "${psh_dir}/ffx00-stock.bin" 2>/dev/null || true
+    fi
+    printf 'slot=%s\n' "$psh_slot" > "${psh_dir}/p3-booted.tmp" 2>/dev/null \
+        && mv -f "${psh_dir}/p3-booted.tmp" "${psh_dir}/p3-booted" 2>/dev/null || return 1
+    return 0
+}
+
+# Hand off a one-shot Stock OEM `MZD_RECOVERY/pending-pid1.env` request into Stock 3.0.35
+# PID-1 Flash-Helper via `mzd-carrier kexec-stock` (P0-2).
+# Strictly 0 ms no-op on internal Fast-Boot (`direct_ibc=1`) and on post-switch_root boots!
+# Usage: maybe_run_pending_stock_pid1_helper [cmdline_file] [dev_dir] [mnt_dir] [carrier_bin] [option_a2_bin] [run_boot_dir]
+maybe_run_pending_stock_pid1_helper() {
+    ph_cmdfile="${1:-/proc/cmdline}"
+    ph_dev_dir="${2:-/dev}"
+    ph_mnt="${3:-/mnt/pid1-usb}"
+    ph_carrier="${4:-/bin/mzd-carrier}"
+    ph_a2="${5:-/bin/option-a2-ffx00}"
+    ph_run_dir="${6:-/run/mzd-boot}"
+
+    if [ -f "${ph_run_dir}/p3-booted" ] && [ ! -L "${ph_run_dir}/p3-booted" ]; then
+        return 0
+    fi
+    # 0 ms no-op on internal Direct-IBC Fast-Boot unless explicitly requested on cmdline.
+    if [ -r "$ph_cmdfile" ]; then
+        ph_cl=$(cat "$ph_cmdfile" 2>/dev/null || true)
+        case " $ph_cl " in
+            *" mzd_boot.stock_pid1=1 "*) ;;
+            *" mzd.direct_ibc=1 "*|*" greenlight.direct_ibc=1 "*) return 0 ;;
+        esac
+    fi
+    [ -x "$ph_carrier" ] && [ ! -L "$ph_carrier" ] || return 0
+
+    # Wait briefly (up to 3 s, 100 ms poll) for removable USB storage to enumerate on Live-USB boot.
+    ph_polls=0
+    ph_found_dev=""
+    mkdir -p "$ph_mnt" 2>/dev/null || return 0
+    while [ "$ph_polls" -lt 30 ]; do
+        ph_any_usb=0
+        for ph_dev in "${ph_dev_dir}"/sd[a-d]1 "${ph_dev_dir}"/sd[a-d]; do
+            [ -b "$ph_dev" ] && [ ! -L "$ph_dev" ] || continue
+            ph_any_usb=1
+            if mount -t vfat -o rw,noatime,nosuid,nodev "$ph_dev" "$ph_mnt" 2>/dev/null; then
+                if [ -f "${ph_mnt}/MZD_RECOVERY/pending-pid1.env" ] && [ ! -L "${ph_mnt}/MZD_RECOVERY/pending-pid1.env" ]; then
+                    ph_found_dev="$ph_dev"
+                    break
+                fi
+                if [ -f "${ph_mnt}/cmu-boot.toml" ] && [ ! -L "${ph_mnt}/cmu-boot.toml" ]; then
+                    # Boot USB enumerated with no pending PID-1 helper handoff -> fast exit!
+                    umount "$ph_mnt" 2>/dev/null || true
+                    return 0
+                fi
+                umount "$ph_mnt" 2>/dev/null || true
+            fi
+        done
+        [ -n "$ph_found_dev" ] && break
+        [ "$ph_any_usb" -eq 1 ] && [ "$ph_polls" -ge 5 ] && return 0
+        usleep 100000 2>/dev/null || sleep 1
+        ph_polls=$((ph_polls + 1))
+    done
+    [ -n "$ph_found_dev" ] || return 0
+
+    # Parse strictly validated KEY=VALUE pairs from pending-pid1.env and IMMEDIATELY delete it
+    # on USB so a failed helper can NEVER boot-loop!
+    ph_env="${ph_mnt}/MZD_RECOVERY/pending-pid1.env"
+    ph_act=""
+    ph_os=""
+    ph_ver=""
+    ph_rootfs=""
+    ph_krel=""
+    ph_kdtbrel=""
+    ph_drel=""
+    ph_irrel=""
+    ph_cmd=""
+    ph_stock_rel=""
+    while IFS='=' read -r pk pv || [ -n "$pk" ]; do
+        pv=$(printf '%s' "$pv" | tr -d '\r')
+        case "$pk" in
+            ACTION) ph_act="$pv" ;;
+            OS_NAME) ph_os="$pv" ;;
+            OS_VERSION) ph_ver="$pv" ;;
+            ROOTFS_REL) ph_rootfs="$pv" ;;
+            KERNEL_DTB_REL) ph_kdtbrel="$pv" ;;
+            KERNEL_REL) ph_krel="$pv" ;;
+            DTB_REL) ph_drel="$pv" ;;
+            INITRAMFS_REL) ph_irrel="$pv" ;;
+            CMDLINE) ph_cmd="$pv" ;;
+            STOCK_IMG_REL) ph_stock_rel="$pv" ;;
+        esac
+    done < "$ph_env"
+    rm -f "$ph_env" 2>/dev/null || true
+    sync 2>/dev/null || true
+
+    case "$ph_act" in
+        path-a-install|path-a-uninstall) ;;
+        *)
+            umount "$ph_mnt" 2>/dev/null || true
+            return 0
+            ;;
+    esac
+
+    # Resolve Stock 3.0.35 0..=7,783 image into RAM (/tmp) before unmounting USB.
+    ph_tmp="/tmp/mzd-pid1-handoff.$$"
+    mkdir -p "$ph_tmp" 2>/dev/null || { umount "$ph_mnt" 2>/dev/null || true; return 0; }
+    ph_stock_tmp="${ph_tmp}/ffx00-stock.bin"
+    ph_stock_src=""
+    case "$ph_stock_rel" in
+        ""|/*|*..*) ;;
+        *)
+            if [ -f "${ph_mnt}/${ph_stock_rel}" ] && [ ! -L "${ph_mnt}/${ph_stock_rel}" ]; then
+                ph_stock_src="${ph_mnt}/${ph_stock_rel}"
+            fi
+            ;;
+    esac
+    if [ -z "$ph_stock_src" ]; then
+        ph_stock_src=$(resolve_stock_toob_path /lib/stock/ffx00-stock.bin "${ph_run_dir}/ffx00-stock.bin" || true)
+    fi
+    if [ -z "$ph_stock_src" ] || [ ! -f "$ph_stock_src" ] || [ -L "$ph_stock_src" ]; then
+        echo "PID1_HANDOFF_ABORT: missing Stock 3.0.35 ffx00-stock.bin" >&2
+        rm -rf "$ph_tmp" 2>/dev/null || true
+        umount "$ph_mnt" 2>/dev/null || true
+        return 0
+    fi
+    cp -f "$ph_stock_src" "$ph_stock_tmp" 2>/dev/null || {
+        rm -rf "$ph_tmp" 2>/dev/null || true
+        umount "$ph_mnt" 2>/dev/null || true
+        return 0
+    }
+
+    # Prefer USB-staged option-a2-ffx00 if /bin/option-a2-ffx00 is absent.
+    ph_a2_use="$ph_a2"
+    if [ ! -f "$ph_a2_use" ] || [ -L "$ph_a2_use" ]; then
+        if [ -f "${ph_mnt}/option-a2-ffx00" ] && [ ! -L "${ph_mnt}/option-a2-ffx00" ]; then
+            cp -f "${ph_mnt}/option-a2-ffx00" "${ph_tmp}/option-a2-ffx00" 2>/dev/null && ph_a2_use="${ph_tmp}/option-a2-ffx00"
+        fi
+    fi
+
+    set -- "$ph_carrier" kexec-stock \
+        --ffx00-image "$ph_stock_tmp" \
+        --flash-helper-action "$ph_act" \
+        --option-a2-bin "$ph_a2_use" \
+        --scratch-dev "$ph_found_dev"
+    [ -n "$ph_os" ] && set -- "$@" --os-name "$ph_os"
+    [ -n "$ph_ver" ] && set -- "$@" --os-version "$ph_ver"
+
+    if [ "$ph_act" = "path-a-install" ]; then
+        case "$ph_rootfs:$ph_krel:$ph_drel:$ph_irrel" in
+            *..*|/*|*:/:*|*:*:/*|*:*:*:/*)
+                echo "PID1_HANDOFF_ABORT: invalid relative payload path" >&2
+                rm -rf "$ph_tmp" 2>/dev/null || true
+                umount "$ph_mnt" 2>/dev/null || true
+                return 0
+                ;;
+        esac
+        if [ ! -d "${ph_mnt}/${ph_rootfs}" ] || [ -L "${ph_mnt}/${ph_rootfs}" ] \
+            || [ ! -f "${ph_mnt}/${ph_krel}" ] || [ -L "${ph_mnt}/${ph_krel}" ] \
+            || [ ! -f "${ph_mnt}/${ph_drel}" ] || [ -L "${ph_mnt}/${ph_drel}" ] \
+            || [ ! -f "${ph_mnt}/${ph_irrel}" ] || [ -L "${ph_mnt}/${ph_irrel}" ]; then
+            echo "PID1_HANDOFF_ABORT: missing path-a-install payloads on USB" >&2
+            rm -rf "$ph_tmp" 2>/dev/null || true
+            umount "$ph_mnt" 2>/dev/null || true
+            return 0
+        fi
+        if [ -n "$ph_kdtbrel" ]; then
+            case "$ph_kdtbrel" in
+                /*|*..*)
+                    echo "PID1_HANDOFF_ABORT: invalid KERNEL_DTB_REL" >&2
+                    rm -rf "$ph_tmp" 2>/dev/null || true
+                    umount "$ph_mnt" 2>/dev/null || true
+                    return 0
+                    ;;
+            esac
+            if [ ! -f "${ph_mnt}/${ph_kdtbrel}" ] || [ -L "${ph_mnt}/${ph_kdtbrel}" ]; then
+                echo "PID1_HANDOFF_ABORT: missing KERNEL_DTB_REL payload" >&2
+                rm -rf "$ph_tmp" 2>/dev/null || true
+                umount "$ph_mnt" 2>/dev/null || true
+                return 0
+            fi
+            cp -f "${ph_mnt}/${ph_kdtbrel}" "${ph_tmp}/mzd-boot-kernel.dtb" 2>/dev/null || {
+                rm -rf "$ph_tmp" 2>/dev/null || true
+                umount "$ph_mnt" 2>/dev/null || true
+                return 0
+            }
+        else
+            cat "${ph_mnt}/${ph_krel}" "${ph_mnt}/${ph_drel}" > "${ph_tmp}/mzd-boot-kernel.dtb" 2>/dev/null || {
+                rm -rf "$ph_tmp" 2>/dev/null || true
+                umount "$ph_mnt" 2>/dev/null || true
+                return 0
+            }
+        fi
+        cp -f "${ph_mnt}/${ph_irrel}" "${ph_tmp}/mzd-boot-initramfs.bin" 2>/dev/null || {
+            rm -rf "$ph_tmp" 2>/dev/null || true
+            umount "$ph_mnt" 2>/dev/null || true
+            return 0
+        }
+        ph_k_sha=$(sha256sum "${ph_tmp}/mzd-boot-kernel.dtb" 2>/dev/null | awk '{print $1}')
+        ph_ir_sha=$(sha256sum "${ph_tmp}/mzd-boot-initramfs.bin" 2>/dev/null | awk '{print $1}')
+        if [ "${#ph_k_sha}" -ne 64 ] || [ "${#ph_ir_sha}" -ne 64 ]; then
+            echo "PID1_HANDOFF_ABORT: sha256 failed" >&2
+            rm -rf "$ph_tmp" 2>/dev/null || true
+            umount "$ph_mnt" 2>/dev/null || true
+            return 0
+        fi
+        set -- "$@" \
+            --rootfs-rel "$ph_rootfs" \
+            --kernel "${ph_tmp}/mzd-boot-kernel.dtb" \
+            --expected-kernel-sha256 "$ph_k_sha" \
+            --initramfs "${ph_tmp}/mzd-boot-initramfs.bin" \
+            --expected-initramfs-sha256 "$ph_ir_sha"
+        [ -n "$ph_cmd" ] && set -- "$@" --cmdline "$ph_cmd"
+    fi
+
+    umount "$ph_mnt" 2>/dev/null || true
+    echo "PID1_HANDOFF_EXEC: action=${ph_act} scratch=${ph_found_dev} os=${ph_os:-<unnamed>}"
+    "$@" || echo "PID1_HANDOFF_FAIL: kexec-stock returned $?" >&2
+    rm -rf "$ph_tmp" 2>/dev/null || true
+    return 0
+}
+
 # Early-boot Commander-only `mzd-boot menu` hook (0 ms DRM overhead on normal Fast-Boot).
 # Runs strictly BEFORE `mzdd` starts so there is zero SPI/WDI/LVDS/DRM contention.
 # Usage: maybe_run_early_boot_menu [mzd_boot_bin] [stock_img] [drm_node] [marker_dir]
@@ -245,6 +501,9 @@ maybe_run_early_boot_menu() {
     mb_run_dir="${4:-/run/mzd-boot}"
 
     if [ "$MZD_SKIP_BOOT_MENU" = "1" ]; then
+        return 0
+    fi
+    if [ -f "${mb_run_dir}/p3-booted" ] && [ ! -L "${mb_run_dir}/p3-booted" ]; then
         return 0
     fi
     if [ ! -x "$mb_bin" ] || [ -L "$mb_bin" ]; then
@@ -313,6 +572,9 @@ try_path_a_mmcblk0p3_boot() {
     p3_dir_mode="${MZD_P3_DIR_MODE:-0}"
 
     if [ "$MZD_LIVE_USB_BOOT" = "1" ] || [ "$MZD_SKIP_P3_BOOT" = "1" ]; then
+        return 1
+    fi
+    if [ -f "${p3_menu_run_dir}/p3-booted" ] && [ ! -L "${p3_menu_run_dir}/p3-booted" ]; then
         return 1
     fi
     if [ ! -x "$p3_bin" ] || [ -L "$p3_bin" ]; then
@@ -434,10 +696,19 @@ EOF_P3_SEL
             mkdir -p /newroot 2>/dev/null || return 1
             if mount --bind "$p3_rootfs" /newroot 2>/dev/null \
                 && mount -o remount,ro,bind /newroot 2>/dev/null; then
+                # Preserve embedded Stock 3.0.35 backup & stamp post-switch_root guard onto
+                # writable `/run` BEFORE `switch_root` destroys the initramfs (P0-1)!
+                prepare_p3_switch_root_handoff "$p3_stock" "$p3_menu_run_dir" "$p3_slot" || true
+                # Release `/mnt/p3` before switch_root (`/newroot` owns its own bind mount).
+                if [ "$p3_mounted" -eq 1 ]; then
+                    umount "$p3_mnt" 2>/dev/null || umount -l "$p3_mnt" 2>/dev/null || true
+                    p3_mounted=0
+                fi
                 mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run 2>/dev/null || true
                 mount --move /proc /newroot/proc 2>/dev/null || umount /proc 2>/dev/null || true
                 mount --move /sys /newroot/sys 2>/dev/null || umount /sys 2>/dev/null || true
                 mount --move /dev /newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
+                mount --move /run /newroot/run 2>/dev/null || true
                 exec switch_root /newroot "$p3_init"
             fi
             [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true

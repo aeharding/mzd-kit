@@ -2219,6 +2219,64 @@ else
     fail "Phase 4 Try (P1-1): rc=$TRY_FAIL_RC saw_rebooting=$([ -e "$P4_TRY_FAIL_MARKER" ] && echo yes || echo no)"
 fi
 
+# P0-2: Live-Stock Path A Install routes via Stock 3.0.35 PID-1 Flash-Helper handoff
+# (`MZD_RECOVERY/{stock-ffx00.bin,install-zImage.dtb,pending-pid1.env}` + `mzd-carrier boot --quiesce-mount`)
+# instead of unmounting `/tmp/mnt/resources` inside live JCI (`gracenote_server` / `sm.conf:234`!).
+mkdir -p "$P4_USB/rootfs/bin"
+printf 'ok\n' > "$P4_USB/rootfs/bin/init"
+P4_PID1_CARRIER_LOG="$TMP_ROOT/p4-pid1-carrier.log"
+rm -f "$P4_PID1_CARRIER_LOG" "$P4_USB/MZD_RECOVERY/pending-pid1.env" "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" "$P4_USB/MZD_RECOVERY/install-zImage.dtb"
+cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-pid1.bak"
+cat > "$P4_USB/mzd-carrier" << EOF
+#!/bin/sh
+if [ "\$1" = "verify" ]; then
+    echo "CARRIER_VERIFY_OK"
+    exit 0
+fi
+if [ "\$1" = "boot" ]; then
+    echo "CARRIER_BOOT_PID1: \$*" > "${P4_PID1_CARRIER_LOG}"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$P4_USB/mzd-carrier"
+P4_PID1_FFX="$TMP_ROOT/p4-pid1-ffx00.img"
+P4_PID1_MBR="$TMP_ROOT/p4-pid1-mbr.img"
+P4_PID1_P1="$TMP_ROOT/p4-pid1-p1"
+P4_PID1_P3="$TMP_ROOT/p4-pid1-p3"
+mkdir -p "$P4_PID1_P1" "$P4_PID1_P3"
+dd if=/dev/zero of="$P4_PID1_FFX" bs=512 count=7784 2>/dev/null
+dd if=/dev/zero of="$P4_PID1_MBR" bs=512 count=1 2>/dev/null
+OUT_P4_PID1=$(
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_MOCK_MOVING=0 \
+    MZD_OEM_PID1_HANDOFF=1 \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
+    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
+    MZD_OEM_P1_DIR="$P4_PID1_P1" \
+    MZD_OEM_P3_DIR="$P4_PID1_P3" \
+    sh "$OEM_SH" \
+        --usb-dir "$P4_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+mv -f "$TMP_ROOT/p4-carrier-pid1.bak" "$P4_USB/mzd-carrier"
+assert_contains "$OUT_P4_PID1" "OEM_PROMPT_DONE: action=install mode=path-a-pid1-handoff status=ok" "Phase 4 Path A (P0-2): live Stock install routes via PID-1 handoff"
+if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
+    && grep -Fxq "ACTION=path-a-install" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && grep -Fxq "ROOTFS_REL=rootfs" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && grep -Fxq "KERNEL_DTB_REL=MZD_RECOVERY/install-zImage.dtb" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && [ -s "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] \
+    && [ -s "$P4_USB/MZD_RECOVERY/install-zImage.dtb" ] \
+    && grep -Fq -- "--quiesce-mount $P4_USB" "$P4_PID1_CARRIER_LOG"; then
+    pass "Phase 4 Path A (P0-2): PID-1 handoff staged stock-ffx00.bin, spliced kernel, pending-pid1.env & invoked mzd-carrier boot --quiesce-mount"
+else
+    fail "Phase 4 Path A (P0-2): PID-1 handoff artifacts or carrier invocation missing!"
+fi
+rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs"
+
 # Live `/ping` streams `progress.json` cleanly when present
 printf '{"phase":"Backing up Mazda system","pct":42,"eta":"About 2 min remaining","multiMinute":true}\n' > "$P4_HTTP_WORK/progress.json"
 RESP_PING_PROG=$(printf 'GET /ping?t=%s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")

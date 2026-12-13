@@ -170,6 +170,7 @@ struct ExtractedBase {
     dtb: Vec<u8>,
     initramfs_name: String,
     initramfs: Vec<u8>,
+    kexec_ko: Option<(String, Vec<u8>)>,
     base_meta: BaseManifestMeta,
 }
 
@@ -310,12 +311,31 @@ fn extract_and_verify_base(bundle_path: &Path, lock: &KitLock) -> Result<Extract
         .remove(&initramfs_key)
         .ok_or_else(|| PackError::Integrity("failed to extract initramfs".to_string()))?;
 
+    let kexec_ko = if let Some(kexec_key) = normalized
+        .keys()
+        .find(|k| k.starts_with("kexec/") && k.ends_with(".ko"))
+        .cloned()
+    {
+        let kexec_name = kexec_key
+            .rsplit('/')
+            .next()
+            .unwrap_or("oc_kexec_jump.ko")
+            .to_string();
+        let bytes = normalized
+            .remove(&kexec_key)
+            .ok_or_else(|| PackError::Integrity("failed to extract kexec module".to_string()))?;
+        Some((kexec_name, bytes))
+    } else {
+        None
+    };
+
     Ok(ExtractedBase {
         zimage,
         dtb_name,
         dtb,
         initramfs_name,
         initramfs,
+        kexec_ko,
         base_meta,
     })
 }
@@ -944,15 +964,42 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         write_file_strict(&usb_dir.join(&base.dtb_name), &base.dtb)?;
         write_file_strict(&usb_dir.join(&initramfs_out_name), &final_initramfs)?;
 
-        let mut toml = format!(
-            "schema = 1\nname = \"{}\"\nboard = \"{}\"\nkernel = \"zImage\"\ndtb = \"{}\"\ninitramfs = \"{}\"\n",
-            guest.name, guest.board, base.dtb_name, initramfs_out_name
-        );
+        let kexec_staged = if let Some((ref ko_name, ref ko_bytes)) = base.kexec_ko {
+            write_file_strict(&usb_dir.join(ko_name), ko_bytes)?;
+            Some((ko_name.as_str(), sha256_bytes(ko_bytes)))
+        } else {
+            None
+        };
+
+        let cmu_board = if guest.board == "mazda-gen1" {
+            "mazda-gen1-imx6q"
+        } else {
+            guest.board.as_str()
+        };
+        let mut toml = format!("schema = 1\nname = \"{}\"\n", guest.name);
+        if let Some(ref ver) = guest.version {
+            let v = ver.trim();
+            if !v.is_empty() && v.is_ascii() && v.len() <= 24 {
+                toml.push_str(&format!("version = \"{}\"\n", v));
+            }
+        }
+        toml.push_str(&format!("board = \"{}\"\n", cmu_board));
+        if let Some((ko_name, _)) = kexec_staged {
+            toml.push_str(&format!("kexec_module = \"{}\"\n", ko_name));
+        }
+        toml.push_str(&format!(
+            "kernel = \"zImage\"\ndtb = \"{}\"\ninitramfs = \"{}\"\n",
+            base.dtb_name, initramfs_out_name
+        ));
         if let Some(ref extra) = guest.cmdline_extra {
             toml.push_str(&format!("cmdline = \"{}\"\n", extra));
         }
+        toml.push_str("\n[sha256]\n");
+        if let Some((_, ko_sha)) = kexec_staged {
+            toml.push_str(&format!("kexec_module = \"{}\"\n", ko_sha.to_hex()));
+        }
         toml.push_str(&format!(
-            "\n[sha256]\nkernel = \"{}\"\ndtb = \"{}\"\ninitramfs = \"{}\"\n\n[safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n",
+            "kernel = \"{}\"\ndtb = \"{}\"\ninitramfs = \"{}\"\n\n[safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n",
             zimage_sha.to_hex(),
             dtb_sha.to_hex(),
             initramfs_sha.to_hex()
@@ -966,15 +1013,16 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         })?;
         let toml_sha = sha256_bytes(toml.as_bytes());
         write_file_strict(&usb_dir.join("cmu-boot.toml"), toml.as_bytes())?;
-        write_sha256sums(
-            &usb_dir,
-            &[
-                ("zImage", zimage_sha),
-                (base.dtb_name.as_str(), dtb_sha),
-                (initramfs_out_name.as_str(), initramfs_sha),
-                ("cmu-boot.toml", toml_sha),
-            ],
-        )?;
+        let mut sum_entries = vec![
+            ("zImage", zimage_sha),
+            (base.dtb_name.as_str(), dtb_sha),
+            (initramfs_out_name.as_str(), initramfs_sha),
+            ("cmu-boot.toml", toml_sha),
+        ];
+        if let Some((ko_name, ko_sha)) = kexec_staged {
+            sum_entries.push((ko_name, ko_sha));
+        }
+        write_sha256sums(&usb_dir, &sum_entries)?;
         live_usb_dir = Some(usb_dir);
         verified_manifest = Some(parsed);
     }
@@ -1163,6 +1211,15 @@ pub fn verify_live_usb_dir(dir: &Path) -> Result<LiveUsbManifest, PackError> {
         if sha256_bytes(&ir_bytes) != expected {
             return Err(PackError::Integrity(
                 "initramfs SHA-256 mismatch".to_string(),
+            ));
+        }
+    }
+    if let (Some(ko_path), Some(expected)) = (&manifest.kexec_module, manifest.kexec_module_sha256)
+    {
+        let ko_bytes = read_regular_no_symlink(&dir.join(ko_path), 16 * 1024 * 1024)?;
+        if sha256_bytes(&ko_bytes) != expected {
+            return Err(PackError::Integrity(
+                "kexec_module SHA-256 mismatch".to_string(),
             ));
         }
     }

@@ -1216,3 +1216,90 @@ fn guest_launcher_execs_directly_without_sandbox_and_runtime_mzdd_controls_disab
     // 4. Protected path guard prevents rootfs/layer spoofing of `etc/mzd/mzdd-disabled`.
     assert!(mzd_pack::validate_overlay_target_path("etc/mzd/mzdd-disabled").is_err());
 }
+
+#[test]
+fn p1_6_pack_live_usb_emits_kexec_module_version_and_canonical_board() {
+    let tmp = TempDir::new("p1-6-kexec-ko");
+    let mut zimage = vec![0xA5u8; 4096];
+    zimage[36..40].copy_from_slice(&0x016F_2818u32.to_le_bytes());
+    let mut dtb = vec![0u8; 64];
+    dtb[0..4].copy_from_slice(&0xD00D_FEEDu32.to_be_bytes());
+    dtb[4..8].copy_from_slice(&64u32.to_be_bytes());
+    let initramfs = build_newc_archive(&[CpioEntry {
+        name: "init",
+        mode: CPIO_MODE_REG_EXEC,
+        data: b"#!/bin/sh\n",
+    }])
+    .unwrap();
+    let kexec_ko = make_arm32_elf(1024);
+    let sums = format!(
+        "{}  dtb/imx6q-mazda-cmu.dtb\n{}  initramfs/initramfs-hw11.cpio\n{}  kexec/oc_kexec_jump-hw11.ko\n{}  zImage\n",
+        Sha256::hash_bytes(&dtb).to_hex(),
+        Sha256::hash_bytes(&initramfs).to_hex(),
+        Sha256::hash_bytes(&kexec_ko).to_hex(),
+        Sha256::hash_bytes(&zimage).to_hex(),
+    );
+    let tar = build_ustar_tar(&[
+        ("mzd-kit-base-0.4.0/zImage", &zimage),
+        ("mzd-kit-base-0.4.0/dtb/imx6q-mazda-cmu.dtb", &dtb),
+        (
+            "mzd-kit-base-0.4.0/initramfs/initramfs-hw11.cpio",
+            &initramfs,
+        ),
+        ("mzd-kit-base-0.4.0/kexec/oc_kexec_jump-hw11.ko", &kexec_ko),
+        ("mzd-kit-base-0.4.0/SHA256SUMS", sums.as_bytes()),
+    ]);
+    let base_tar = tmp.path().join("mzd-kit-base-0.4.0.tar");
+    fs::write(&base_tar, &tar).unwrap();
+
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(&guest_dir).unwrap();
+    fs::write(guest_dir.join("hello"), make_arm32_elf(256)).unwrap();
+    let guest_toml = guest_dir.join("mzd-guest.toml");
+    fs::write(
+        &guest_toml,
+        "[guest]\nid = \"hello\"\nname = \"Hello\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1\"\nentrypoint = \"hello\"\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let lock = guest_dir.join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.4.0", "sd-only", &lock).unwrap();
+
+    let out = tmp.path().join("out-live");
+    let rep = pack_guest(&PackOptions {
+        guest_dir,
+        guest_manifest_path: guest_toml,
+        lock_path: lock,
+        binary_override: None,
+        base_bundle_override: Some(base_tar),
+        layer_overrides: BTreeMap::new(),
+        out_dir: out.clone(),
+        format: OutputFormat::LiveUsb,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .expect("pack_guest with kexec_ko");
+
+    let live_dir = rep.live_usb_dir.expect("live_usb_dir");
+    assert_eq!(
+        fs::read(live_dir.join("oc_kexec_jump-hw11.ko")).unwrap(),
+        kexec_ko
+    );
+    let toml_txt = fs::read_to_string(live_dir.join("cmu-boot.toml")).unwrap();
+    assert!(toml_txt.contains("board = \"mazda-gen1-imx6q\""));
+    assert!(toml_txt.contains("version = \"0.5.0\""));
+    assert!(toml_txt.contains("kexec_module = \"oc_kexec_jump-hw11.ko\""));
+    let expected_ko_sha = Sha256::hash_bytes(&kexec_ko).to_hex();
+    assert!(toml_txt.contains(&format!("kexec_module = \"{expected_ko_sha}\"")));
+    let sha_txt = fs::read_to_string(live_dir.join("SHA256SUMS")).unwrap();
+    assert!(sha_txt.contains("oc_kexec_jump-hw11.ko"));
+
+    let verified = verify_live_usb_dir(&live_dir).expect("verify_live_usb_dir with kexec_module");
+    assert_eq!(
+        verified.kexec_module.as_deref(),
+        Some(Path::new("oc_kexec_jump-hw11.ko"))
+    );
+
+    // Tampering kexec_module MUST fail verify_live_usb_dir closed!
+    fs::write(live_dir.join("oc_kexec_jump-hw11.ko"), b"tampered").unwrap();
+    assert!(verify_live_usb_dir(&live_dir).is_err());
+}

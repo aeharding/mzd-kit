@@ -50,6 +50,9 @@ pub const MZF1_SLOT_B_OFFSET: u64 = 0x00C00;
 pub const DEFAULT_BOOT1_DEVICE: &str = "/dev/mmcblk0boot1";
 /// Canonical read-only embedded Stock 3.0.35 fallback image inside Split-TOOB initramfs.
 pub const DEFAULT_STOCK_TOOB_FALLBACK: &str = "/lib/stock/ffx00-stock.bin";
+/// Post-`switch_root` writable-`/run` copy of the embedded Stock 3.0.35 image (preserved across
+/// Path A `mmcblk0p3` `switch_root` when the initramfs is freed).
+pub const POST_SWITCH_ROOT_STOCK_TOOB_FALLBACK: &str = "/run/mzd-boot/ffx00-stock.bin";
 
 /// Decoded and integrity-verified `MZF1` factory Sector-0 anchor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,7 +755,20 @@ pub fn resolve_factory_sector0_with_fallback(
         });
     }
 
-    if let Some(stock_path) = stock_toob_fallback {
+    let resolved_stock_path = match stock_toob_fallback {
+        Some(p) if p.exists() => Some(p),
+        Some(p) if p == Path::new(DEFAULT_STOCK_TOOB_FALLBACK) => {
+            let run_copy = Path::new(POST_SWITCH_ROOT_STOCK_TOOB_FALLBACK);
+            if run_copy.exists() {
+                Some(run_copy)
+            } else {
+                Some(p)
+            }
+        }
+        other => other,
+    };
+
+    if let Some(stock_path) = resolved_stock_path {
         let sym = std::fs::symlink_metadata(stock_path)
             .map_err(|e| OptionA2Error::Io(format!("lstat {}: {e}", stock_path.display())))?;
         if sym.file_type().is_symlink() || !sym.file_type().is_file() {

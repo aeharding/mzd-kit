@@ -1061,6 +1061,132 @@ save_usb_factory_backup() {
     fi
 }
 
+# Ensure ext4 filesystem support is registered on Stock 3.0.35 (which ships ext4 as loadable
+# modules `mbcache.ko -> jbd2/jbd2.ko -> ext4/ext4.ko` rather than built-in, P0-3).
+ensure_ext4_loaded() {
+    if [ -r /proc/filesystems ] && awk '$NF == "ext4" { f = 1; exit } END { exit(f ? 0 : 1) }' /proc/filesystems 2>/dev/null; then
+        return 0
+    fi
+    if command -v modprobe >/dev/null 2>&1; then
+        modprobe ext4 2>/dev/null || true
+        if [ -r /proc/filesystems ] && awk '$NF == "ext4" { f = 1; exit } END { exit(f ? 0 : 1) }' /proc/filesystems 2>/dev/null; then
+            return 0
+        fi
+    fi
+    krel=$(uname -r 2>/dev/null || echo "3.0.35")
+    for mbase in "/lib/modules/${krel}" "/lib/modules/3.0.35"; do
+        if [ -f "${mbase}/kernel/fs/ext4/ext4.ko" ]; then
+            insmod "${mbase}/kernel/fs/mbcache.ko" 2>/dev/null || true
+            insmod "${mbase}/kernel/fs/jbd2/jbd2.ko" 2>/dev/null || true
+            insmod "${mbase}/kernel/fs/ext4/ext4.ko" 2>/dev/null || true
+            break
+        fi
+    done
+    [ -r /proc/filesystems ] && awk '$NF == "ext4" { f = 1; exit } END { exit(f ? 0 : 1) }' /proc/filesystems 2>/dev/null
+}
+
+# Stage a one-shot Stock OEM -> Stock 3.0.35 PID-1 Flash-Helper handoff on the USB stick
+# (`MZD_RECOVERY/pending-pid1.env` + read-only Stock 0..=7,783 snapshot) and jump cleanly via
+# `mzd-carrier boot` so Path A `mmcblk0p1` shrink / restore executes completely outside Stock
+# JCI/`sm`/`gracenote_server` (P0-2; zero car flash writes before PID-1 takes over!).
+stage_pid1_helper_handoff_and_kexec() {
+    h_act="$1"
+    h_k_spliced="${2:-}"
+    if [ ! -x "$WORK_DIR/mzd-carrier" ] || [ -L "$WORK_DIR/mzd-carrier" ]; then
+        return 1
+    fi
+    if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && mount_has_opt "$USB_DIR" "ro"; then
+        if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
+            USB_TRY_REMOUNTED=1
+        else
+            log_msg "OEM_PID1_HANDOFF_ABORT: usb_remount_rw_failed"
+            return 15
+        fi
+    fi
+
+    h_rec="${USB_DIR}/MZD_RECOVERY"
+    if [ -L "$h_rec" ]; then
+        log_msg "OEM_PID1_HANDOFF_ABORT: symlink_recovery_dir"
+        return 1
+    fi
+    mkdir -p "$h_rec" 2>/dev/null || { log_msg "OEM_PID1_HANDOFF_ABORT: mkdir_recovery_failed"; return 1; }
+
+    # Read-only snapshot of THIS car's Stock 3.0.35 sectors 0..=7,783 (3,985,408 B; 0 car writes).
+    h_stock_dst="${h_rec}/stock-ffx00.bin"
+    if [ -L "$h_stock_dst" ]; then
+        log_msg "OEM_PID1_HANDOFF_ABORT: symlink_stock_dst"
+        return 1
+    fi
+    dd if="$FFX00_DEV" of="$h_stock_dst" bs=512 count=7784 2>/dev/null || {
+        log_msg "OEM_PID1_HANDOFF_ABORT: read_ffx00_stock_failed"
+        return 1
+    }
+    # If Sector 0 already points to mzd-boot (e.g. uninstall resume), splice verified factory Sector 0.
+    h_insp=$("$WORK_DIR/option-a2-ffx00" inspect --target "$FFX00_DEV" 2>&1 || true)
+    if ! printf '%s\n' "$h_insp" | awk '
+        /end_excl=/ {
+            has_e = 1; s = $0; sub(/.*end_excl=/, "", s); sub(/[^0-9].*/, "", s)
+            if (s == "" || (s + 0) > 7789) bad = 1
+        }
+        END { exit((has_e && !bad) ? 0 : 1) }
+    '; then
+        h_s0=""
+        if [ -f "${h_rec}/ffx00-sector0.bin" ] && [ ! -L "${h_rec}/ffx00-sector0.bin" ] \
+            && [ "$(file_size_bytes "${h_rec}/ffx00-sector0.bin")" = "512" ]; then
+            h_s0="${h_rec}/ffx00-sector0.bin"
+        elif [ -f "${USB_DIR}/factory-sector0.bin" ] && [ ! -L "${USB_DIR}/factory-sector0.bin" ] \
+            && [ "$(file_size_bytes "${USB_DIR}/factory-sector0.bin")" = "512" ]; then
+            h_s0="${USB_DIR}/factory-sector0.bin"
+        fi
+        if [ -n "$h_s0" ]; then
+            dd if="$h_s0" of="$h_stock_dst" bs=512 count=1 conv=notrunc 2>/dev/null || {
+                log_msg "OEM_PID1_HANDOFF_ABORT: splice_factory_sector0_failed"
+                return 1
+            }
+        fi
+    fi
+
+    h_kdtb_rel=""
+    if [ "$h_act" = "path-a-install" ] && [ -n "$h_k_spliced" ] && [ -f "$h_k_spliced" ]; then
+        cp -f "$h_k_spliced" "${h_rec}/install-zImage.dtb" 2>/dev/null || {
+            log_msg "OEM_PID1_HANDOFF_ABORT: stage_kernel_dtb_failed"
+            return 1
+        }
+        h_kdtb_rel="MZD_RECOVERY/install-zImage.dtb"
+    fi
+
+    h_rf_rel=""
+    case "$PATH_A_ROOTFS" in
+        "${USB_DIR}/"*) h_rf_rel="${PATH_A_ROOTFS#${USB_DIR}/}" ;;
+    esac
+
+    h_env="${h_rec}/pending-pid1.env"
+    if [ -L "$h_env" ]; then
+        log_msg "OEM_PID1_HANDOFF_ABORT: symlink_pending_env"
+        return 1
+    fi
+    {
+        printf 'ACTION=%s\n' "$h_act"
+        printf 'OS_NAME=%s\n' "$CLEAN_NAME"
+        [ -n "$CLEAN_VER" ] && printf 'OS_VERSION=%s\n' "$CLEAN_VER"
+        [ -n "$h_rf_rel" ] && printf 'ROOTFS_REL=%s\n' "$h_rf_rel"
+        [ -n "$h_kdtb_rel" ] && printf 'KERNEL_DTB_REL=%s\n' "$h_kdtb_rel"
+        [ -n "$KERNEL_REL" ] && printf 'KERNEL_REL=%s\n' "$KERNEL_REL"
+        [ -n "$DTB_REL" ] && printf 'DTB_REL=%s\n' "$DTB_REL"
+        [ -n "$INITRAMFS_REL" ] && printf 'INITRAMFS_REL=%s\n' "$INITRAMFS_REL"
+        [ -n "$CMDLINE_VAL" ] && printf 'CMDLINE=%s\n' "$CMDLINE_VAL"
+        printf 'STOCK_IMG_REL=MZD_RECOVERY/stock-ffx00.bin\n'
+    } > "${h_env}.tmp" && mv -f "${h_env}.tmp" "$h_env" || {
+        log_msg "OEM_PID1_HANDOFF_ABORT: write_pending_env_failed"
+        return 1
+    }
+
+    log_msg "OEM_PID1_HANDOFF_EXEC: action=${h_act} carrier=mzd-carrier"
+    flush_usb_log
+    [ "$USE_ROOT" -eq 0 ] && sync 2>/dev/null || true
+    "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR"
+}
+
 # Validate ARM zImage header (`0x016f2818` at offset 0x24) & FDT magic (`0xd00dfeed`),
 # then always splice the authoritative verified DTB cleanly at `zimage_end` (stripping any
 # stale previously appended DTB in fast 4 KiB chunks).
@@ -1184,6 +1310,43 @@ case "$CHOICE" in
         cp -f "$OPTION_A2_SRC" "$WORK_DIR/option-a2-ffx00"
         chmod 700 "$WORK_DIR/option-a2-ffx00"
 
+        # P0-2: On live Stock 74.00.324A (`USE_ROOT=0`), `gracenote_server` holds open FDs on
+        # `/tmp/mnt/resources` with `sm.conf:234 reset_board="yes"`. Route Path A resume through
+        # Stock 3.0.35 PID-1 Flash-Helper via `mzd-carrier boot` whenever the USB carries the
+        # chainloader bundle (scratch-only uninstall sticks fall back cleanly below).
+        if { [ "$USE_ROOT" -eq 0 ] || [ "${MZD_OEM_PID1_HANDOFF:-0}" = "1" ]; } \
+            && [ -x "$WORK_DIR/mzd-carrier" ]; then
+            if [ "$RESUME_OP" = "uninstall" ]; then
+                if stage_pid1_helper_handoff_and_kexec "path-a-uninstall" ""; then
+                    log_msg "OEM_PROMPT_DONE: action=resume op=uninstall mode=pid1-handoff status=ok"
+                    exit 0
+                else
+                    hrc=$?
+                    log_msg "OEM_PROMPT_DONE: action=resume op=uninstall mode=pid1-handoff status=error rc=${hrc}"
+                    exit "$hrc"
+                fi
+            else
+                case "$KERNEL_REL:$DTB_REL:$INITRAMFS_REL" in
+                    ""|*:""*|*..*|/*|*:/:*|*:*:/*) log_msg "OEM_RESUME_ABORT: invalid_payload_rel"; exit 1 ;;
+                esac
+                K_SRC="${USB_DIR}/${KERNEL_REL}"
+                D_SRC="${USB_DIR}/${DTB_REL}"
+                INSTALL_KERNEL="$WORK_DIR/install-zImage.dtb"
+                if ! prepare_install_kernel_dtb "$K_SRC" "$D_SRC" "$INSTALL_KERNEL"; then
+                    log_msg "OEM_RESUME_ABORT: kernel_dtb_splice_failed"
+                    exit 1
+                fi
+                if stage_pid1_helper_handoff_and_kexec "path-a-install" "$INSTALL_KERNEL"; then
+                    log_msg "OEM_PROMPT_DONE: action=resume op=install mode=pid1-handoff status=ok"
+                    exit 0
+                else
+                    hrc=$?
+                    log_msg "OEM_PROMPT_DONE: action=resume op=install mode=pid1-handoff status=error rc=${hrc}"
+                    exit "$hrc"
+                fi
+            fi
+        fi
+
         # Remount RO USB RW so option-a2-ffx00 can advance MZD_RECOVERY/journal.toml & clean up on completion.
         if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && mount_has_opt "$USB_DIR" "ro"; then
             if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
@@ -1299,6 +1462,10 @@ case "$CHOICE" in
             chmod 700 "$WORK_DIR/option-a2-ffx00"
 
             if [ "$USE_ROOT" -eq 0 ]; then
+                if ! ensure_ext4_loaded; then
+                    log_msg "OEM_INSTALL_ABORT: ext4_module_unavailable"
+                    exit 1
+                fi
                 mkdir -p "$P3_DIR" 2>/dev/null || { log_msg "OEM_INSTALL_ABORT: p3_mkdir_failed"; exit 1; }
                 if ! mount -t ext4 -o rw,noatime,nodiratime,nosuid,nodev "$P3_DEV" "$P3_DIR" 2>/dev/null; then
                     log_msg "OEM_INSTALL_ABORT: p3_mount_failed"
@@ -1394,6 +1561,20 @@ case "$CHOICE" in
             if ! prepare_install_kernel_dtb "$K_SRC" "$D_SRC" "$INSTALL_KERNEL"; then
                 log_msg "OEM_INSTALL_ABORT: kernel_dtb_splice_failed"
                 exit 1
+            fi
+
+            # P0-2: On live Stock 74.00.324A (`USE_ROOT=0`), live `gracenote_server` holds open
+            # FDs on `/tmp/mnt/resources` with `sm.conf:234 reset_board="yes"`. Route first-time
+            # Path A shrink cleanly into Stock 3.0.35 PID-1 Flash-Helper via `mzd-carrier boot`!
+            if [ "$USE_ROOT" -eq 0 ] || [ "${MZD_OEM_PID1_HANDOFF:-0}" = "1" ]; then
+                if stage_pid1_helper_handoff_and_kexec "path-a-install" "$INSTALL_KERNEL"; then
+                    log_msg "OEM_PROMPT_DONE: action=install mode=path-a-pid1-handoff status=ok"
+                    exit 0
+                else
+                    hrc=$?
+                    log_msg "OEM_PROMPT_DONE: action=install mode=path-a-pid1-handoff status=error rc=${hrc}"
+                    exit "$hrc"
+                fi
             fi
 
             # Remount RO USB RW so option-a2-ffx00 can stream MZD_RECOVERY/p1-backup.tar safely!

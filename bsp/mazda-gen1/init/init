@@ -18,13 +18,36 @@
 #   upon `CmdGuestReady`, or directly by the user OS when `mzdd` is disabled).
 # - Clean separation of Live USB boot stick (/mnt/cmuboot, /mnt/liveusb) vs external USB music drives (/mnt/usb RO).
 
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
+[ -f /proc/mounts ] || mount -t proc proc /proc
+if ! awk '$2 == "/sys" { f=1; exit } END { exit(f?0:1) }' /proc/mounts 2>/dev/null; then
+    mount -t sysfs sysfs /sys
+fi
 mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /dev/shm /run/mzd /run/mzd-init /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/mzd/guest /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/liveusb /mnt/usb
+if ! awk '$2 == "/dev" { f=1; exit } END { exit(f?0:1) }' /proc/mounts 2>/dev/null; then
+    mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+fi
+# Always ensure `/run` is a dedicated writable tmpfs (moved across Path A `switch_root` so
+# `/run/mzd-boot/p3-booted` and `/run/mzd-boot/ffx00-stock.bin` survive intact!).
+if ! awk '$2 == "/run" { f=1; exit } END { exit(f?0:1) }' /proc/mounts 2>/dev/null; then
+    mkdir -p /run 2>/dev/null || true
+    mount -t tmpfs -o size=32M,mode=0755 tmpfs /run 2>/dev/null || true
+fi
+# On read-only Path A `mmcblk0p3` rootfs (post-`switch_root` or ro `/`), mount writable tmpfs
+# overlays on `/tmp`, `/var`, and `/mnt` before creating runtime directories (P0-1).
+if [ ! -w /tmp ] || [ ! -w /var ] || [ -f /run/mzd-boot/p3-booted ]; then
+    if ! awk '$2 == "/tmp" { f=1; exit } END { exit(f?0:1) }' /proc/mounts 2>/dev/null; then
+        mount -t tmpfs -o size=64M,mode=1777 tmpfs /tmp 2>/dev/null || true
+    fi
+    if ! awk '$2 == "/var" { f=1; exit } END { exit(f?0:1) }' /proc/mounts 2>/dev/null; then
+        mount -t tmpfs -o size=64M,mode=0755 tmpfs /var 2>/dev/null || true
+    fi
+    if ! awk '$2 == "/mnt" { f=1; exit } END { exit(f?0:1) }' /proc/mounts 2>/dev/null; then
+        mount -t tmpfs -o size=4M,mode=0755 tmpfs /mnt 2>/dev/null || true
+    fi
+fi
+mkdir -p /dev/pts /dev/shm /run/mzd /run/mzd-init /run/mzd-boot /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/mzd/guest /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/liveusb /mnt/usb
 chmod 750 /run/mzd 2>/dev/null || true
-chmod 700 /run/mzd-init /var/lib/bluetooth /var/lib/mzd /var/lib/mzd/guest /var/cache/mesa-shader-cache 2>/dev/null || true
+chmod 700 /run/mzd-init /var/lib/bluetooth /var/lib/greenlight /var/lib/greenlight/carplay /var/lib/mzd /var/lib/mzd/guest /var/cache/mesa-shader-cache 2>/dev/null || true
 chmod 755 /mnt/cmuboot /mnt/liveusb /mnt/usb 2>/dev/null || true
 if [ ! -L /tmp/mzd-guest-logs ]; then
     mkdir -p /tmp/mzd-guest-logs 2>/dev/null || true
@@ -32,8 +55,12 @@ if [ ! -L /tmp/mzd-guest-logs ]; then
 fi
 touch /var/lib/misc/udhcpd.leases
 ln -sf /run/dbus /var/run/dbus 2>/dev/null || true
-mount -t devpts devpts /dev/pts 2>/dev/null || true
-mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+if ! awk '$2 == "/dev/pts" { f=1; exit } END { exit(f?0:1) }' /proc/mounts 2>/dev/null; then
+    mount -t devpts devpts /dev/pts 2>/dev/null || true
+fi
+if ! awk '$2 == "/dev/shm" { f=1; exit } END { exit(f?0:1) }' /proc/mounts 2>/dev/null; then
+    mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+fi
 ip link set lo up 2>/dev/null || true
 
 export LD_LIBRARY_PATH=/lib/arm-linux-gnueabihf:/usr/lib/arm-linux-gnueabihf
@@ -167,10 +194,10 @@ if [ "$MZD_WIFI_AUTO_CHANNEL" != "1" ]; then
         && mv -f /run/mzd-init/wifi-auto-channel.tmp /run/mzd-init/wifi-auto-channel 2>/dev/null || true
 fi
 
-# Cold Direct-IBC GPIO safety net: fix DI_ACC_SENSE (gpio106) direction=in BEFORE mzdd reads it,
-# and kick DO_WDI (gpio84) immediately while mzdd starts up. Yields once /run/mzd/healthy appears.
+# Cold Direct-IBC GPIO safety net: fix DI_ACC_SENSE (gpio106) direction=in and immediate
+# DO_WDI (gpio84) pulse at T=0. Background kicker spawns right AFTER Path A `switch_root`
+# dispatch so no orphaned child holds initramfs fds across `exec switch_root` (P0-1).
 init_cold_gpio_safety /sys/class/gpio 500
-run_early_wdi_kicker /sys/class/gpio /run/mzd/healthy 1000000 0 500 &
 
 # Sync system clock from hardware RTC if present and valid (>= 2020-01-01)
 if [ -c /dev/rtc0 ] && command -v hwclock >/dev/null 2>&1; then
@@ -196,9 +223,29 @@ if should_launch_mzdd /etc/mzd/mzdd-disabled; then
 fi
 echo "=== MZD-KIT OFFLINE INIT (Linux $(uname -r), bench=${MZD_BENCH}, telnet=${MZD_TELNET}, verbose=${MZD_VERBOSE}, mzdd=${mzdd_banner}, tz=${TZ}) ==="
 
-# 0b. Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore:
+# 0b. Discover DRM node & run Layer-0 bootloader hooks BEFORE persistence/daemons so
+#     Path A `switch_root` (~2.0 s) hands off cleanly without wasted work or orphaned children.
+MZD_DRM_NODE=$(discover_imx_drm_node /sys/class/drm /dev/dri 2>/dev/null || true)
+if [ -n "$MZD_DRM_NODE" ]; then
+    export MZD_DRM_DEVICE="$MZD_DRM_NODE"
+fi
+MZD_STOCK_TOOB=$(resolve_stock_toob_path /lib/stock/ffx00-stock.bin /run/mzd-boot/ffx00-stock.bin || true)
+# 0b-1. One-shot Stock OEM -> PID-1 Flash-Helper handoff (0 ms no-op on internal Fast-Boot).
+maybe_run_pending_stock_pid1_helper /proc/cmdline /dev /mnt/pid1-usb /bin/mzd-carrier /bin/option-a2-ffx00 /run/mzd-boot
+# 0c. Early-boot Commander-only `mzd-boot menu` check (0 ms DRM overhead on normal Fast-Boot;
+#     skipped automatically after Path A `switch_root` via `/run/mzd-boot/p3-booted`).
+maybe_run_early_boot_menu /bin/mzd-boot "$MZD_STOCK_TOOB" "$MZD_DRM_NODE"
+# 0d. Path A internal `mmcblk0p3` (`ext4`) A/B slot boot (~2.0 s `switch_root` onto `ro` slot,
+#     or warm `kexec` for 3rd-party OSes; strictly 0 ms no-op when `/dev/mmcblk0p3` is absent
+#     or `/run/mzd-boot/p3-booted` is already present).
+try_path_a_mmcblk0p3_boot /dev/mmcblk0p3 /mnt/p3 /bin/mzd-boot "$MZD_STOCK_TOOB" "$MZD_DRM_NODE" || true
+
+# Start background DO_WDI safety kicker inside the active OS PID-1 (yields once /run/mzd/healthy appears).
+run_early_wdi_kicker /sys/class/gpio /run/mzd/healthy 1000000 0 500 &
+
+# 0e. Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore:
 #     Strictly no-op on default SD-only builds (where usdhc3 is disabled and /dev/mmcblk0boot1
-#     does not exist). Restores GLC1/GLB1 vault + GLM1 Mesa shader cache in ~5-15 ms.
+#     does not exist). Restores GLC1/GLB1 vault + GLM1 Mesa shader cache into writable `/var` in ~5-15 ms.
 MZD_VAULT_PRESTAGED=0
 if [ -b /dev/mmcblk0boot1 ] && restore_boot1_persistence /dev/mmcblk0boot1 /var/cache/mesa-shader-cache /run/mzd-init/wifi-psk /run/mzd-init/timezone; then
     boot_stage "boot1_restored"
@@ -222,19 +269,9 @@ fi
 # 1. Start optional Layer-1 `mzdd` (enabled by default; opt out via `[runtime] mzdd = false`
 #    or `mzd.mzdd=0`) + Guest entrypoint IMMEDIATELY at T=0 (<20 ms, zero storage delay!).
 #    When enabled, `mzdd` is armed with the real-car crash-loop auto-rescue lifeline: 3 exits in
-#    30 s -> kexec-stock into factory Mazda Connect whenever /lib/stock/ffx00-stock.bin is present.
-MZD_DRM_NODE=$(discover_imx_drm_node /sys/class/drm /dev/dri 2>/dev/null || true)
-if [ -n "$MZD_DRM_NODE" ]; then
-    export MZD_DRM_DEVICE="$MZD_DRM_NODE"
-fi
-# 0c. Early-boot Commander-only `mzd-boot menu` check (0 ms DRM overhead on normal Fast-Boot;
-#     only opens DRM if Back is held on power-on or a valid OS USB stick is plugged at boot).
-maybe_run_early_boot_menu /bin/mzd-boot /lib/stock/ffx00-stock.bin "$MZD_DRM_NODE"
-# 0d. Path A internal `mmcblk0p3` (`ext4`) A/B slot boot (~2.0 s `switch_root` onto `ro` slot,
-#     or warm `kexec` for 3rd-party OSes; strictly 0 ms no-op when `/dev/mmcblk0p3` is absent).
-try_path_a_mmcblk0p3_boot /dev/mmcblk0p3 /mnt/p3 /bin/mzd-boot /lib/stock/ffx00-stock.bin "$MZD_DRM_NODE" || true
+#    30 s -> kexec-stock into factory Mazda Connect whenever Stock backup image is present.
 if should_launch_mzdd /etc/mzd/mzdd-disabled; then
-    "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 --crash-rescue-stock /lib/stock/ffx00-stock.bin -- /bin/mzdd --cmu &
+    "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 --crash-rescue-stock "$MZD_STOCK_TOOB" -- /bin/mzdd --cmu &
     boot_stage "mzdd_spawned"
     # Bounded <= 200 ms wait (5 ms poll; < 5 ms typical) for mzdd to publish state.shm + hal/input
     # sockets so Guest binaries connect on Attempt #1 with zero restart jitter.
@@ -248,7 +285,7 @@ if should_launch_mzdd /etc/mzd/mzdd-disabled; then
 else
     echo "MZD_MZDD_DISABLED: skipping /bin/mzdd (user OS owns DO_WDI 400ms + VIP 0x0030, Reverse camera, LVDS backlight & ACC-OFF; boot/USB recovery remains intact)"
     boot_stage "mzdd_skipped"
-    MZD_GUEST_RESCUE_ARGS="--crash-rescue-stock /lib/stock/ffx00-stock.bin"
+    MZD_GUEST_RESCUE_ARGS="--crash-rescue-stock ${MZD_STOCK_TOOB}"
 fi
 if [ -x /etc/mzd/guest-start.sh ] && [ ! -L /etc/mzd/guest-start.sh ]; then
     # shellcheck disable=SC2086
@@ -570,10 +607,10 @@ HEOF
                     *)
                         if [ ! -L /tmp/mzd-boot-liveusb.log ] && [ ! -d /tmp/mzd-boot-liveusb.log ]; then
                             /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
-                                --stock-toob /lib/stock/ffx00-stock.bin >/tmp/mzd-boot-liveusb.log 2>&1 &
+                                --stock-toob "$MZD_STOCK_TOOB" >/tmp/mzd-boot-liveusb.log 2>&1 &
                         else
                             /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
-                                --stock-toob /lib/stock/ffx00-stock.bin >/dev/null 2>&1 &
+                                --stock-toob "$MZD_STOCK_TOOB" >/dev/null 2>&1 &
                         fi
                         ;;
                 esac
@@ -593,8 +630,8 @@ HEOF
     i=0
     while [ "$i" -lt 250 ]; do
         discover_storage_partitions /dev "$cmuboot_probe_seen"
-        if [ -f /lib/stock/ffx00-stock.bin ] && [ ! -L /lib/stock/ffx00-stock.bin ]; then
-            scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/mzd-carrier "$usb_escape_seen" || true
+        if [ -f "$MZD_STOCK_TOOB" ] && [ ! -L "$MZD_STOCK_TOOB" ]; then
+            scan_usb_boot_stock_escape /dev /tmp/usb-escape "$MZD_STOCK_TOOB" /bin/mzd-carrier "$usb_escape_seen" || true
         fi
         if [ -n "$MZD_BOOT_DEV" ]; then
             boot_usb_ready=1
@@ -606,13 +643,13 @@ HEOF
 
     if [ "$boot_usb_ready" -eq 1 ]; then
         echo "USB_BOOT_DISCOVERED: boot=${MZD_BOOT_DEV:-none} usb_media=${MZD_USB_MEDIA_DEV:-none}"
-        # If Live USB enumerated early while /lib/stock/ffx00-stock.bin exists, continue
+        # If Live USB enumerated early while Stock backup image exists, continue
         # non-blocking background USB escape-hatch scanning (~4s) for slower USB Port 2 drives!
-        if [ -f /lib/stock/ffx00-stock.bin ] && [ ! -L /lib/stock/ffx00-stock.bin ]; then
+        if [ -f "$MZD_STOCK_TOOB" ] && [ ! -L "$MZD_STOCK_TOOB" ]; then
             (
                 esc_i=0
                 while [ "$esc_i" -lt 40 ]; do
-                    scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/mzd-carrier "$usb_escape_seen" && exit 0
+                    scan_usb_boot_stock_escape /dev /tmp/usb-escape "$MZD_STOCK_TOOB" /bin/mzd-carrier "$usb_escape_seen" && exit 0
                     usleep 100000
                     esc_i=$((esc_i + 1))
                 done

@@ -28,6 +28,19 @@ const TAR_BLOCK: usize = 512;
 const IO_CHUNK: usize = 64 * 1024;
 const MAX_LONG_NAME_BYTES: usize = 4096;
 
+/// Validation policy controlling symlink targets and device nodes during tar streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TarTreePolicy {
+    /// Strict policy for Stock `mmcblk0p1` RelFS backup/restore: forbids absolute symlinks,
+    /// `..`-escaping symlinks, and all special file nodes (char/block/FIFO/socket).
+    Strict,
+    /// OS rootfs staging policy for `mmcblk0p3/mzd-boot/slots/{a,b}/rootfs`: allows rootfs-internal
+    /// absolute symlinks (e.g. `/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3`, `/run/dbus`) while
+    /// still rejecting `..` traversal & NULs, and skips special device nodes (since kernel
+    /// `devtmpfs` populates `/dev` dynamically at boot, P0-4).
+    OsRootfs,
+}
+
 /// Summary produced when archiving or hashing a directory tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TarBackupReport {
@@ -73,7 +86,7 @@ struct WalkEntry {
 
 /// Measure total regular-file payload bytes & entry count under `root` in deterministic order.
 pub fn measure_dir_tree(root: &Path) -> Result<(u64, u64), OptionA2Error> {
-    let entries = collect_sorted_entries(root)?;
+    let entries = collect_sorted_entries(root, TarTreePolicy::Strict)?;
     let mut files = 0u64;
     let mut bytes = 0u64;
     for e in &entries {
@@ -85,7 +98,10 @@ pub fn measure_dir_tree(root: &Path) -> Result<(u64, u64), OptionA2Error> {
     Ok((files, bytes))
 }
 
-fn collect_sorted_entries(root: &Path) -> Result<Vec<WalkEntry>, OptionA2Error> {
+fn collect_sorted_entries(
+    root: &Path,
+    policy: TarTreePolicy,
+) -> Result<Vec<WalkEntry>, OptionA2Error> {
     let meta = fs::symlink_metadata(root)
         .map_err(|e| OptionA2Error::Io(format!("lstat {}: {e}", root.display())))?;
     if !meta.file_type().is_dir() {
@@ -95,12 +111,17 @@ fn collect_sorted_entries(root: &Path) -> Result<Vec<WalkEntry>, OptionA2Error> 
         )));
     }
     let mut out = Vec::new();
-    walk_recursive(root, Path::new(""), &mut out)?;
+    walk_recursive(root, Path::new(""), policy, &mut out)?;
     out.sort_by(|a, b| a.rel_posix.cmp(&b.rel_posix));
     Ok(out)
 }
 
-fn walk_recursive(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<(), OptionA2Error> {
+fn walk_recursive(
+    root: &Path,
+    rel: &Path,
+    policy: TarTreePolicy,
+    out: &mut Vec<WalkEntry>,
+) -> Result<(), OptionA2Error> {
     let abs_dir = if rel.as_os_str().is_empty() {
         root.to_path_buf()
     } else {
@@ -147,7 +168,7 @@ fn walk_recursive(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<(
                 mtime,
                 kind: EntryKind::Dir,
             });
-            walk_recursive(root, &child_rel, out)?;
+            walk_recursive(root, &child_rel, policy, out)?;
         } else if ft.is_file() {
             out.push(WalkEntry {
                 rel_posix,
@@ -175,6 +196,10 @@ fn walk_recursive(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<(
                 mtime,
                 kind: EntryKind::Symlink { target },
             });
+        } else if policy == TarTreePolicy::OsRootfs {
+            // Skip static char/block/FIFO/socket nodes (e.g. `dev/console`, `dev/null`) when
+            // staging OS rootfs trees: Linux `devtmpfs` populates `/dev` dynamically at boot (P0-4).
+            continue;
         } else {
             return Err(OptionA2Error::InvalidInput(format!(
                 "unsupported special file node in tree: {}",
@@ -251,11 +276,46 @@ fn validate_extract_relpath(raw: &str) -> Result<PathBuf, OptionA2Error> {
     Ok(out)
 }
 
-fn validate_symlink_within_root(rel_link: &Path, target: &str) -> Result<(), OptionA2Error> {
-    if target.is_empty() || target.contains('\0') || target.starts_with('/') {
+fn validate_symlink_for_policy(
+    rel_link: &Path,
+    target: &str,
+    policy: TarTreePolicy,
+) -> Result<(), OptionA2Error> {
+    if target.is_empty() || target.contains('\0') {
         return Err(OptionA2Error::InvalidInput(format!(
-            "refusing absolute or empty symlink target `{target}`"
+            "refusing empty or NUL symlink target `{target}`"
         )));
+    }
+    if target.starts_with('/') {
+        if policy == TarTreePolicy::Strict {
+            return Err(OptionA2Error::InvalidInput(format!(
+                "refusing absolute or empty symlink target `{target}`"
+            )));
+        }
+        // OsRootfs policy: allow clean rootfs-internal absolute symlinks (resolved strictly
+        // inside the guest rootfs after `switch_root`) while rejecting any `..` escaping `/`.
+        let mut depth: isize = 0;
+        for comp in Path::new(target).components() {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err(OptionA2Error::InvalidInput(format!(
+                            "refusing absolute symlink `{}` escaping root via `{target}`",
+                            rel_link.display()
+                        )));
+                    }
+                }
+                Component::Normal(_) => depth += 1,
+                _ => {
+                    return Err(OptionA2Error::InvalidInput(format!(
+                        "refusing unsafe symlink target `{target}`"
+                    )));
+                }
+            }
+        }
+        return Ok(());
     }
     let mut depth: isize = rel_link
         .parent()
@@ -278,6 +338,29 @@ fn validate_symlink_within_root(rel_link: &Path, target: &str) -> Result<(), Opt
                 return Err(OptionA2Error::InvalidInput(format!(
                     "refusing unsafe symlink target `{target}`"
                 )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensure no intermediate path component under `dst_dir` is a symlink before writing an extracted
+/// file or symlink (prevents absolute/relative symlinks inside an OS rootfs from redirecting writes
+/// outside `dst_dir`).
+fn ensure_no_symlink_ancestors(dst_dir: &Path, rel: &Path) -> Result<(), OptionA2Error> {
+    let mut cur = dst_dir.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(seg) = comp {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(OptionA2Error::InvalidInput(format!(
+                        "refusing extraction through symlinked parent directory `{}`",
+                        cur.display()
+                    )));
+                }
             }
         }
     }
@@ -449,12 +532,26 @@ fn update_tree_hash_entry(
 pub fn archive_dir_to_tar<F>(
     src_dir: &Path,
     tar_path: &Path,
+    on_progress: F,
+) -> Result<TarBackupReport, OptionA2Error>
+where
+    F: FnMut(u64, u64),
+{
+    archive_dir_to_tar_with_policy(src_dir, tar_path, TarTreePolicy::Strict, on_progress)
+}
+
+/// Policy-parameterized variant of [`archive_dir_to_tar`] (`Strict` for `mmcblk0p1` RelFS backups,
+/// `OsRootfs` for `mmcblk0p3` OS slot rootfs staging).
+pub fn archive_dir_to_tar_with_policy<F>(
+    src_dir: &Path,
+    tar_path: &Path,
+    policy: TarTreePolicy,
     mut on_progress: F,
 ) -> Result<TarBackupReport, OptionA2Error>
 where
     F: FnMut(u64, u64),
 {
-    let entries = collect_sorted_entries(src_dir)?;
+    let entries = collect_sorted_entries(src_dir, policy)?;
     let total_bytes: u64 = entries
         .iter()
         .map(|e| match e.kind {
@@ -505,7 +602,7 @@ where
                 update_tree_hash_entry(&mut tree_hasher, &entry.rel_posix, b"D", entry.mode, &[]);
             }
             EntryKind::Symlink { target } => {
-                validate_symlink_within_root(Path::new(&entry.rel_posix), target)?;
+                validate_symlink_for_policy(Path::new(&entry.rel_posix), target, policy)?;
                 if entry.rel_posix.len() > 100 {
                     writer.write_gnu_long_record(b'L', &entry.rel_posix)?;
                 }
@@ -714,6 +811,26 @@ pub fn extract_tar_to_dir<F>(
     tar_path: &Path,
     dst_dir: &Path,
     expected_tar_sha256: Option<Digest>,
+    on_progress: F,
+) -> Result<TarExtractReport, OptionA2Error>
+where
+    F: FnMut(u64, u64),
+{
+    extract_tar_to_dir_with_policy(
+        tar_path,
+        dst_dir,
+        expected_tar_sha256,
+        TarTreePolicy::Strict,
+        on_progress,
+    )
+}
+
+/// Policy-parameterized variant of [`extract_tar_to_dir`].
+pub fn extract_tar_to_dir_with_policy<F>(
+    tar_path: &Path,
+    dst_dir: &Path,
+    expected_tar_sha256: Option<Digest>,
+    policy: TarTreePolicy,
     mut on_progress: F,
 ) -> Result<TarExtractReport, OptionA2Error>
 where
@@ -805,6 +922,7 @@ where
             continue;
         }
         let target_path = dst_dir.join(&rel);
+        ensure_no_symlink_ancestors(dst_dir, &rel)?;
 
         match typeflag {
             b'5' => {
@@ -849,7 +967,7 @@ where
                 extracted_files += 1;
             }
             b'2' => {
-                validate_symlink_within_root(&rel, &raw_link)?;
+                validate_symlink_for_policy(&rel, &raw_link, policy)?;
                 if let Some(p) = target_path.parent() {
                     fs::create_dir_all(p)
                         .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", p.display())))?;
@@ -897,11 +1015,23 @@ where
 
 /// Independently walk `root` on disk (after `fsck.relfs`!) and compute the exact canonical
 /// `tree_sha256` matching [`archive_dir_to_tar`], proving 100% file-identical restoration.
-pub fn hash_dir_tree<F>(root: &Path, mut on_progress: F) -> Result<TreeHashReport, OptionA2Error>
+pub fn hash_dir_tree<F>(root: &Path, on_progress: F) -> Result<TreeHashReport, OptionA2Error>
 where
     F: FnMut(u64, u64),
 {
-    let entries = collect_sorted_entries(root)?;
+    hash_dir_tree_with_policy(root, TarTreePolicy::Strict, on_progress)
+}
+
+/// Policy-parameterized variant of [`hash_dir_tree`].
+pub fn hash_dir_tree_with_policy<F>(
+    root: &Path,
+    policy: TarTreePolicy,
+    mut on_progress: F,
+) -> Result<TreeHashReport, OptionA2Error>
+where
+    F: FnMut(u64, u64),
+{
+    let entries = collect_sorted_entries(root, policy)?;
     let total_bytes: u64 = entries
         .iter()
         .map(|e| match e.kind {
@@ -1040,8 +1170,80 @@ mod tests {
         assert!(validate_extract_relpath("../etc/passwd").is_err());
         assert!(validate_extract_relpath("/etc/passwd").is_err());
         assert!(validate_extract_relpath("a/../../b").is_err());
-        assert!(validate_symlink_within_root(Path::new("a/link"), "../../escape").is_err());
-        assert!(validate_symlink_within_root(Path::new("a/link"), "/etc/shadow").is_err());
-        assert!(validate_symlink_within_root(Path::new("a/link"), "../ok").is_ok());
+        assert!(
+            validate_symlink_for_policy(Path::new("a/link"), "../../escape", TarTreePolicy::Strict)
+                .is_err()
+        );
+        assert!(
+            validate_symlink_for_policy(Path::new("a/link"), "/etc/shadow", TarTreePolicy::Strict)
+                .is_err()
+        );
+        assert!(
+            validate_symlink_for_policy(Path::new("a/link"), "../ok", TarTreePolicy::Strict)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn os_rootfs_policy_allows_internal_abs_symlinks_while_strict_rejects() {
+        let base = std::env::temp_dir().join(format!("mzd-tar-osrootfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("rootfs_src");
+        let dst = base.join("rootfs_dst");
+        let tar = base.join("slot.tar");
+
+        fs::create_dir_all(src.join("lib/arm-linux-gnueabihf")).unwrap();
+        fs::create_dir_all(src.join("usr/sbin")).unwrap();
+        fs::create_dir_all(src.join("var/run")).unwrap();
+        fs::write(
+            src.join("lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"),
+            b"ld",
+        )
+        .unwrap();
+        // Exact 3 absolute symlinks encountered on real Linux 7 rootfs bundles (P0-4):
+        symlink(
+            "/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3",
+            src.join("lib/ld-linux-armhf.so.3"),
+        )
+        .unwrap();
+        symlink(
+            "/usr/libexec/bluetooth/bluetoothd",
+            src.join("usr/sbin/bluetoothd"),
+        )
+        .unwrap();
+        symlink("/run/dbus", src.join("var/run/dbus")).unwrap();
+
+        // Strict policy MUST reject absolute symlinks (protects Stock p1 RelFS backup/restore).
+        assert!(archive_dir_to_tar(&src, &tar, |_, _| {}).is_err());
+
+        // OsRootfs policy MUST round-trip them cleanly with exact tree SHA-256 parity!
+        let rep = archive_dir_to_tar_with_policy(&src, &tar, TarTreePolicy::OsRootfs, |_, _| {})
+            .expect("archive OsRootfs");
+        extract_tar_to_dir_with_policy(
+            &tar,
+            &dst,
+            Some(rep.tar_sha256),
+            TarTreePolicy::OsRootfs,
+            |_, _| {},
+        )
+        .expect("extract OsRootfs");
+        let verify =
+            hash_dir_tree_with_policy(&dst, TarTreePolicy::OsRootfs, |_, _| {}).expect("hash");
+        assert_eq!(verify.tree_sha256, rep.tree_sha256);
+        assert_eq!(
+            fs::read_link(dst.join("lib/ld-linux-armhf.so.3")).unwrap(),
+            PathBuf::from("/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3")
+        );
+
+        // Escaping absolute symlink MUST still be rejected under OsRootfs!
+        assert!(
+            validate_symlink_for_policy(
+                Path::new("a/link"),
+                "/../../escape",
+                TarTreePolicy::OsRootfs
+            )
+            .is_err()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }
