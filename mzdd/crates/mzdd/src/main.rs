@@ -25,7 +25,7 @@ use mzd_hal_mazda_gen1::vip_capture::{
 };
 use mzd_protocol::{
     runtime_dir, GuestStorageBacking, MzdInputEvent, UsbUpdateMode, VehicleRegion, CAM_SHM_FILE,
-    ENV_GUEST_DIR,
+    ENV_DRM_DEVICE, ENV_GUEST_DIR,
 };
 use mzdd_core::engine::{
     BootPromptOutcome, DrmFailoverMode, EngineConfig, MzdCoreEngine, UsbUpdateRequest,
@@ -42,15 +42,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use usb_probe::{
-    is_safe_bundle_rel_path, is_valid_sha256_hex, verify_bundle_dir, VerifiedUsbBundle,
-};
+use std::time::{Duration, Instant};
+use usb_probe::{stage_spliced_install_kernel, StagedInstallBundle, VerifiedUsbBundle};
 
 const BOOT_MENU_RAN_MARKER: &str = "/run/mzd-boot/menu-ran";
 const MZD_BOOT_BIN: &str = "/bin/mzd-boot";
 const MZD_CARRIER_BIN: &str = "/bin/mzd-carrier";
 const OPTION_A2_BIN: &str = "/bin/option-a2-ffx00";
-const EMMC_BOOT1_DEV: &str = "/dev/mmcblk0boot1";
+const INSTALL_STAGE_DIR: &str = "/tmp";
 
 /// Post-DRM LVDS cold-wake & brightness synchronization state used by `mzd-lvds`.
 ///
@@ -119,7 +118,7 @@ enum HwEvent {
     WdiTick(u32),
     LvdsTouch(MzdInputEvent),
     RdsGroups(Vec<RdsRawGroup>),
-    UsbBundleChanged(Option<VerifiedUsbBundle>),
+    UsbBundleChanged(Option<Box<VerifiedUsbBundle>>),
 }
 
 struct CliArgs {
@@ -297,14 +296,31 @@ fn spawn_and_wait_quiet(bin: &str, args: &[String]) {
     }
 }
 
-fn build_boot_menu_args(stock_backup: &Path) -> Vec<String> {
-    vec![
+fn cmdline_requests_skip_menu(cmdline: &str) -> bool {
+    cmdline
+        .split_ascii_whitespace()
+        .any(|tok| tok == "mzd_boot.skip_menu=1")
+}
+
+fn build_boot_menu_args(
+    stock_backup: &Path,
+    installed_name: Option<&str>,
+    drm_device: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
         "menu".to_owned(),
         "--stock-toob".to_owned(),
         stock_backup.to_string_lossy().into_owned(),
-        "--boot1".to_owned(),
-        EMMC_BOOT1_DEV.to_owned(),
-    ]
+    ];
+    if let Some(name) = installed_name.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--installed-name".to_owned());
+        args.push(name.to_owned());
+    }
+    if let Some(dev) = drm_device {
+        args.push("--drm-device".to_owned());
+        args.push(dev.to_string_lossy().into_owned());
+    }
+    args
 }
 
 fn build_uninstall_args(stock_backup: &Path, installed_name: Option<&str>) -> Vec<String> {
@@ -315,6 +331,7 @@ fn build_uninstall_args(stock_backup: &Path, installed_name: Option<&str>) -> Ve
         "--flash-helper-action".to_owned(),
         "uninstall".to_owned(),
         "--restore-erased-fill".to_owned(),
+        "--scrub-boot1".to_owned(),
         "--option-a2-bin".to_owned(),
         OPTION_A2_BIN.to_owned(),
     ];
@@ -341,18 +358,7 @@ fn build_usb_try_args(bundle_dir: &str, stock_backup: Option<&Path>) -> Vec<Stri
     args
 }
 
-fn build_usb_install_args(
-    verified: &VerifiedUsbBundle,
-    stock_backup: &Path,
-) -> Option<Vec<String>> {
-    if verified.info.bundle_dir.is_empty()
-        || !is_safe_bundle_rel_path(&verified.kernel_rel_path)
-        || !is_valid_sha256_hex(&verified.info.sha256)
-    {
-        return None;
-    }
-    let root = Path::new(&verified.info.bundle_dir);
-    let kernel_path = root.join(&verified.kernel_rel_path);
+fn build_usb_install_args(staged: &StagedInstallBundle, stock_backup: &Path) -> Vec<String> {
     let mut args = vec![
         "kexec-stock".to_owned(),
         "--ffx00-image".to_owned(),
@@ -362,28 +368,39 @@ fn build_usb_install_args(
         "--option-a2-bin".to_owned(),
         OPTION_A2_BIN.to_owned(),
         "--kernel".to_owned(),
-        kernel_path.to_string_lossy().into_owned(),
+        staged.kernel_guard.0.to_string_lossy().into_owned(),
         "--expected-kernel-sha256".to_owned(),
-        verified.info.sha256.clone(),
+        staged.kernel_sha256.clone(),
     ];
-    if let (Some(rel), Some(sha)) = (
-        verified.initramfs_rel_path.as_deref(),
-        verified.initramfs_sha256.as_deref(),
-    ) {
-        if !is_safe_bundle_rel_path(rel) || !is_valid_sha256_hex(sha) {
-            return None;
-        }
-        let initramfs_path = root.join(rel);
+    if let Some((ref initramfs_path, ref sha)) = staged.initramfs {
         args.push("--initramfs".to_owned());
         args.push(initramfs_path.to_string_lossy().into_owned());
         args.push("--expected-initramfs-sha256".to_owned());
-        args.push(sha.to_owned());
+        args.push(sha.clone());
     }
-    if !verified.info.name.is_empty() {
+    if let Some(ref cmdline) = staged.cmdline {
+        args.push("--cmdline".to_owned());
+        args.push(cmdline.clone());
+    }
+    if !staged.display_name.is_empty() {
         args.push("--os-name".to_owned());
-        args.push(verified.info.display_label());
+        args.push(staged.display_name.clone());
     }
-    Some(args)
+    args
+}
+
+fn wait_pid_gone(pid: libc::pid_t, timeout_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn invoke_boot_menu(stock_backup: &Path) {
@@ -391,7 +408,11 @@ fn invoke_boot_menu(stock_backup: &Path) {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(BOOT_MENU_RAN_MARKER, b"1\n");
-    let args = build_boot_menu_args(stock_backup);
+    let installed = detect_installed_os_name();
+    let drm_device = std::env::var_os(ENV_DRM_DEVICE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let args = build_boot_menu_args(stock_backup, installed.as_deref(), drm_device.as_deref());
     spawn_and_wait_quiet(MZD_BOOT_BIN, &args);
 }
 
@@ -434,30 +455,26 @@ fn invoke_usb_update(
             if !verify_stock_backup(stock_backup) {
                 return;
             }
-            let verified = active_verified
+            let expected_ir_sha = active_verified
                 .filter(|v| {
                     v.info.bundle_dir == req.bundle.bundle_dir && v.info.sha256 == req.bundle.sha256
                 })
-                .cloned()
-                .or_else(|| {
-                    verify_bundle_dir(
-                        Path::new(MZD_BOOT_BIN),
-                        Path::new(&req.bundle.bundle_dir),
-                        true,
-                    )
-                });
-            let Some(verified) = verified else {
-                eprintln!(
-                    "mzdd: refusing USB Install — bundle verification failed for {}",
-                    req.bundle.bundle_dir
-                );
-                return;
+                .and_then(|v| v.initramfs_sha256.as_deref());
+            let staged = match stage_spliced_install_kernel(
+                Path::new(MZD_BOOT_BIN),
+                &req.bundle,
+                expected_ir_sha,
+                Path::new(INSTALL_STAGE_DIR),
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("mzdd: refusing USB Install — {e}");
+                    return;
+                }
             };
-            let Some(args) = build_usb_install_args(&verified, stock_backup) else {
-                eprintln!("mzdd: refusing USB Install — unsafe bundle paths or digest");
-                return;
-            };
+            let args = build_usb_install_args(&staged, stock_backup);
             spawn_and_wait_quiet(MZD_CARRIER_BIN, &args);
+            drop(staged);
         }
     }
 }
@@ -496,7 +513,8 @@ fn main() {
     }
 
     let stock_ok = verify_stock_backup(&cli.stock_backup);
-    let menu_already_ran = Path::new(BOOT_MENU_RAN_MARKER).exists();
+    let menu_already_ran = Path::new(BOOT_MENU_RAN_MARKER).exists()
+        || std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| cmdline_requests_skip_menu(&c));
     let cfg = EngineConfig {
         board_id: "mazda-gen1-cmu".to_string(),
         bose_amp: cli.bose_amp,
@@ -641,7 +659,7 @@ fn main() {
                     }
                 }
                 HwEvent::UsbBundleChanged(verified) => {
-                    active_verified_bundle = verified.clone();
+                    active_verified_bundle = verified.as_deref().cloned();
                     merge_step(
                         &mut agg,
                         server
@@ -700,6 +718,11 @@ fn main() {
                     let _ = libc::kill(pid, libc::SIGKILL);
                 }
                 server.drop_clients_by_pid(pid);
+                if agg.request_boot_menu {
+                    // Ensure kernel finishes closing the evicted Guest's DRM FD before
+                    // `/bin/mzd-boot menu` opens KMS and calls `drmModeSetCrtc`.
+                    wait_pid_gone(pid, 100);
+                }
             }
         }
 
@@ -755,6 +778,11 @@ fn main() {
                 }
             }
             invoke_boot_menu(&cli.stock_backup);
+            let mut done_out = server
+                .engine
+                .finish_boot_menu_handover(server.monotonic_ms());
+            server.dispatch_outputs(&mut done_out);
+            desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
             #[cfg(target_os = "linux")]
             if !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
                 stop_workers.store(false, Ordering::Release);
@@ -1076,7 +1104,11 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
                 let mut probe = usb_probe::UsbBundleProbe::new(stock_backup);
                 while !stop_bg.load(Ordering::Relaxed) {
                     if let Some(change) = probe.poll_once() {
-                        push_event(&inbox_bg, &wake_bg, HwEvent::UsbBundleChanged(change));
+                        push_event(
+                            &inbox_bg,
+                            &wake_bg,
+                            HwEvent::UsbBundleChanged(change.map(Box::new)),
+                        );
                     }
                     // Poll every 100 ms when an OS bundle is mounted (fast unplug preemption),
                     // or 500 ms when idle, waking every 50 ms on stop.
@@ -1259,15 +1291,31 @@ mod tests {
     fn lifecycle_cli_builders_match_frozen_mzd_boot_and_carrier_contract() {
         let backup = Path::new("/lib/stock/ffx00-stock.bin");
         assert_eq!(
-            build_boot_menu_args(backup),
+            build_boot_menu_args(
+                backup,
+                Some("Greenlight 0.4.0"),
+                Some(Path::new("/dev/dri/card1"))
+            ),
             vec![
                 "menu",
                 "--stock-toob",
                 "/lib/stock/ffx00-stock.bin",
-                "--boot1",
-                "/dev/mmcblk0boot1",
+                "--installed-name",
+                "Greenlight 0.4.0",
+                "--drm-device",
+                "/dev/dri/card1",
             ]
         );
+        assert_eq!(
+            build_boot_menu_args(backup, None, None),
+            vec!["menu", "--stock-toob", "/lib/stock/ffx00-stock.bin"]
+        );
+        assert!(cmdline_requests_skip_menu(
+            "console=ttymxc0,115200 mzd_boot.skip_menu=1 quiet"
+        ));
+        assert!(!cmdline_requests_skip_menu(
+            "console=ttymxc0,115200 mzd_boot.skip_menu=0"
+        ));
         assert_eq!(
             build_uninstall_args(backup, Some("Greenlight 0.4.0")),
             vec![
@@ -1277,6 +1325,7 @@ mod tests {
                 "--flash-helper-action",
                 "uninstall",
                 "--restore-erased-fill",
+                "--scrub-boot1",
                 "--option-a2-bin",
                 "/bin/option-a2-ffx00",
                 "--os-name",
@@ -1292,6 +1341,7 @@ mod tests {
                 "--flash-helper-action",
                 "uninstall",
                 "--restore-erased-fill",
+                "--scrub-boot1",
                 "--option-a2-bin",
                 "/bin/option-a2-ffx00",
             ]
@@ -1323,27 +1373,20 @@ mod tests {
 
         let sha_k = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let sha_i = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-        let verified = VerifiedUsbBundle {
-            info: mzd_protocol::UsbBundleInfo {
-                present: true,
-                can_install: true,
-                has_initramfs: true,
-                schema: 1,
-                kernel_bytes: 4_000_000,
-                initramfs_bytes: 5_000_000,
-                total_bytes: 9_000_000,
-                name: "Greenlight".into(),
-                version: "0.5.0".into(),
-                board: "mazda-gen1-imx6q".into(),
-                sha256: sha_k.into(),
-                bundle_dir: "/run/mzd/usb-bundle/sda1".into(),
-            },
-            kernel_rel_path: "boot/zImage".into(),
-            initramfs_rel_path: Some("boot/initramfs.cpio.zst".into()),
-            initramfs_sha256: Some(sha_i.into()),
+        let staged = StagedInstallBundle {
+            kernel_guard: usb_probe::TempFileGuard(PathBuf::from(
+                "/tmp/mzd-install-kernel-test-nonexistent.dtb",
+            )),
+            kernel_sha256: sha_k.to_owned(),
+            initramfs: Some((
+                PathBuf::from("/run/mzd/usb-bundle/sda1/boot/initramfs.cpio.zst"),
+                sha_i.to_owned(),
+            )),
+            cmdline: Some("console=ttymxc0,115200".to_owned()),
+            display_name: "Greenlight 0.5.0".to_owned(),
         };
         assert_eq!(
-            build_usb_install_args(&verified, backup).unwrap(),
+            build_usb_install_args(&staged, backup),
             vec![
                 "kexec-stock",
                 "--ffx00-image",
@@ -1353,21 +1396,18 @@ mod tests {
                 "--option-a2-bin",
                 "/bin/option-a2-ffx00",
                 "--kernel",
-                "/run/mzd/usb-bundle/sda1/boot/zImage",
+                "/tmp/mzd-install-kernel-test-nonexistent.dtb",
                 "--expected-kernel-sha256",
                 sha_k,
                 "--initramfs",
                 "/run/mzd/usb-bundle/sda1/boot/initramfs.cpio.zst",
                 "--expected-initramfs-sha256",
                 sha_i,
+                "--cmdline",
+                "console=ttymxc0,115200",
                 "--os-name",
                 "Greenlight 0.5.0",
             ]
         );
-
-        // Traversal kernel path rejected fail-closed!
-        let mut bad = verified;
-        bad.kernel_rel_path = "../escape".into();
-        assert!(build_usb_install_args(&bad, backup).is_none());
     }
 }

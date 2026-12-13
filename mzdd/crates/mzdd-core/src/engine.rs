@@ -192,6 +192,8 @@ pub struct MzdCoreEngine {
     guest_last_heartbeat_ms: Option<u64>,
     drm_yield_deadline_ms: Option<u64>,
     boot_prompt_yield_deadline_ms: Option<u64>,
+    boot_menu_yield_deadline_ms: Option<u64>,
+    boot_menu_drm_active: bool,
     usb_bundle: Option<UsbBundleInfo>,
     dismissed_bundle_key: Option<String>,
     consec_crashes_without_ready: u8,
@@ -279,6 +281,8 @@ impl MzdCoreEngine {
             guest_last_heartbeat_ms: None,
             drm_yield_deadline_ms: None,
             boot_prompt_yield_deadline_ms: None,
+            boot_menu_yield_deadline_ms: None,
+            boot_menu_drm_active: false,
             usb_bundle: None,
             dismissed_bundle_key: None,
             consec_crashes_without_ready: 0,
@@ -328,7 +332,13 @@ impl MzdCoreEngine {
     }
 
     pub fn is_drm_failover_active(&self) -> bool {
-        self.drm_failover_mode != DrmFailoverMode::Off
+        self.drm_failover_mode != DrmFailoverMode::Off || self.boot_menu_drm_active
+    }
+
+    /// True while Layer 1 is waiting for a connected Guest to yield DRM master (or expire the
+    /// `150 ms` `Recovery` eviction deadline) before launching `/bin/mzd-boot menu`.
+    pub fn is_boot_menu_yield_pending(&self) -> bool {
+        self.boot_menu_yield_deadline_ms.is_some()
     }
 
     pub fn is_guest_ready(&self) -> bool {
@@ -427,6 +437,7 @@ impl MzdCoreEngine {
         for cand in [
             self.drm_yield_deadline_ms,
             self.boot_prompt_yield_deadline_ms,
+            self.boot_menu_yield_deadline_ms,
             self.early_boot_back.hold_deadline_ms(),
         ]
         .into_iter()
@@ -458,6 +469,11 @@ impl MzdCoreEngine {
             self.drm_yield_deadline_ms = None;
             self.boot_prompt_yield_deadline_ms = None;
             self.guest_last_heartbeat_ms = None;
+            if self.boot_menu_yield_deadline_ms.take().is_some()
+                && !self.dual_rev.is_effective_reverse()
+            {
+                self.activate_boot_menu_handover(now_ms, &mut out);
+            }
         }
         self.evaluate_drm_failover(now_ms, &mut out);
         out
@@ -516,6 +532,15 @@ impl MzdCoreEngine {
                     self.consec_crashes_without_ready
                 ),
             );
+        }
+
+        if self.boot_menu_yield_deadline_ms.is_some()
+            && self.primary_guest_id.is_none()
+            && remaining_clients == 0
+            && !self.dual_rev.is_effective_reverse()
+        {
+            self.boot_menu_yield_deadline_ms = None;
+            self.activate_boot_menu_handover(now_ms, &mut out);
         }
 
         self.evaluate_drm_failover(now_ms, &mut out);
@@ -837,6 +862,66 @@ impl MzdCoreEngine {
         self.boot_prompt_yield_deadline_ms = None;
     }
 
+    fn activate_boot_menu_handover(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
+        self.boot_prompt_yield_deadline_ms = None;
+        if self.drm_failover_mode != DrmFailoverMode::Off {
+            self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
+        }
+        self.boot_menu_drm_active = true;
+        out.drm_failover_changed = Some(true);
+        out.desired_pwm = Some(self.effective_lvds_pwm());
+        out.hal_events.push(self.backlight.to_hal_event(true));
+        out.request_boot_menu = true;
+        self.flight
+            .record(now_ms, "boot", "drm free -> invoking mzd-boot menu");
+    }
+
+    fn request_or_arm_boot_menu(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
+        self.boot_prompt_yield_deadline_ms = None;
+        if self.drm_failover_mode == DrmFailoverMode::BootPrompt {
+            self.guest_drm_yielded = true;
+            self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
+        }
+        if (self.guest_connected_count == 0 && self.primary_guest_id.is_none())
+            || self.guest_drm_yielded
+        {
+            self.boot_menu_yield_deadline_ms = None;
+            self.activate_boot_menu_handover(now_ms, out);
+            return;
+        }
+        self.boot_menu_yield_deadline_ms = Some(now_ms.saturating_add(DRM_YIELD_TIMEOUT_MS));
+        out.hal_events.push(HalEvent::YieldDrmMaster {
+            reason: DrmYieldReason::Recovery,
+            deadline_ms: DRM_YIELD_TIMEOUT_MS as u16,
+        });
+        self.flight.record(
+            now_ms,
+            "drm",
+            "emitted EvtYieldDrmMaster(Recovery, 150ms) for early-boot menu",
+        );
+    }
+
+    /// Release Layer-1 DRM handover state after `/bin/mzd-boot menu` exits back to the installed OS.
+    pub fn finish_boot_menu_handover(&mut self, now_ms: u64) -> EngineStepOutput {
+        let mut out = EngineStepOutput::default();
+        self.boot_menu_yield_deadline_ms = None;
+        if self.boot_menu_drm_active {
+            self.boot_menu_drm_active = false;
+            self.guest_drm_yielded = false;
+            let now_active = self.is_drm_failover_active();
+            out.drm_failover_changed = Some(now_active);
+            out.desired_pwm = Some(self.effective_lvds_pwm());
+            out.hal_events.push(self.backlight.to_hal_event(now_active));
+            self.flight.record(
+                now_ms,
+                "boot",
+                "mzd-boot menu exited -> restored drm handover",
+            );
+        }
+        self.evaluate_drm_failover(now_ms, &mut out);
+        out
+    }
+
     fn sync_radio_coex(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
         let pairing = self.bt_discoverable || self.bt_pairable;
         let want_wifi_prio = if pairing {
@@ -1029,6 +1114,10 @@ impl MzdCoreEngine {
                 self.guest_drm_yielded = false;
                 self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
             }
+            if self.boot_menu_drm_active || self.boot_menu_yield_deadline_ms.is_some() {
+                self.boot_prompt_yield_deadline_ms = None;
+                return;
+            }
             if self.consec_crashes_without_ready >= CRASH_LOOP_BANNER_THRESHOLD
                 && self.guest_connected_count == 0
                 && !self.guest_ready
@@ -1108,10 +1197,12 @@ impl MzdCoreEngine {
             return;
         }
 
-        // Reverse has absolute FMVSS 111 priority: preempt any pending/active BootPrompt immediately.
+        // Reverse has absolute FMVSS 111 priority: preempt any pending/active BootPrompt or
+        // pending early-boot menu yield immediately.
         let preempted_boot_prompt = self.drm_failover_mode == DrmFailoverMode::BootPrompt
             || self.boot_prompt_yield_deadline_ms.is_some();
         self.boot_prompt_yield_deadline_ms = None;
+        self.boot_menu_yield_deadline_ms = None;
         if preempted_boot_prompt && self.usb_bundle.is_some() {
             self.dismissed_bundle_key = self.current_bundle_key();
         }
@@ -1201,7 +1292,7 @@ impl MzdCoreEngine {
                             "boot",
                             "early-boot BACK held (1.2s) -> mzd-boot menu",
                         );
-                        out.request_boot_menu = true;
+                        self.request_or_arm_boot_menu(now_ms, out);
                         return;
                     }
                     if ev.is_l1_volume_control() {
@@ -1614,7 +1705,17 @@ impl MzdCoreEngine {
                 "boot",
                 "early-boot BACK held (1.2s) -> mzd-boot menu",
             );
-            out.request_boot_menu = true;
+            self.request_or_arm_boot_menu(now_ms, &mut out);
+        }
+
+        if let Some(deadline) = self.boot_menu_yield_deadline_ms {
+            if rev || self.speed_kph_x10 > 0 {
+                self.boot_menu_yield_deadline_ms = None;
+            } else if now_ms >= deadline {
+                self.boot_menu_yield_deadline_ms = None;
+                self.evict_primary_guest("boot_menu_drm_yield_timeout_150ms", now_ms, &mut out);
+                self.activate_boot_menu_handover(now_ms, &mut out);
+            }
         }
 
         self.evaluate_drm_failover(now_ms, &mut out);
@@ -1821,7 +1922,11 @@ impl MzdCoreEngine {
                     self.boot_prompt_yield_deadline_ms = None;
                     self.flight
                         .record(now_ms, "drm", "guest confirmed CmdDrmYielded");
-                    self.evaluate_drm_failover(now_ms, &mut out);
+                    if self.boot_menu_yield_deadline_ms.take().is_some() && !rev {
+                        self.activate_boot_menu_handover(now_ms, &mut out);
+                    } else {
+                        self.evaluate_drm_failover(now_ms, &mut out);
+                    }
                     ok_ack("drm yield acknowledged", false)
                 }
             }
@@ -3074,12 +3179,13 @@ mod tests {
 
     #[test]
     fn early_boot_back_triggers_menu_once_and_retired_back_nav_never_reboots() {
-        let rev = Arc::new(DualSourceReverse::new());
-        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
-
-        // Early-boot fresh Back press (0x00b3/0x009b) held 1.2 s within first 4 s triggers
-        // mzd-boot menu even if Fast-Boot already reached CmdGuestReady at t=1.5 s!
-        let _ = eng.handle_command(HalCommand::GuestReady { caps: 0 }, 1_500);
+        // 1. Cooperative Guest ready before 4 s: Back held 1.2 s emits EvtYieldDrmMaster(Recovery, 150 ms),
+        //    waits for CmdDrmYielded, sets DRM_FAILOVER=1 + request_boot_menu, and restores cleanly on finish.
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        eng.on_guest_count_changed(1, 100);
+        let _ =
+            eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(4242), 1, 1_500);
         let mut out = EngineStepOutput::default();
         eng.process_input(
             MzdInputEvent::button(2_000, CarKey::Back, true, 1),
@@ -3091,11 +3197,72 @@ mod tests {
             "brief press must not trigger immediately"
         );
         assert!(!eng.tick(3_199).request_boot_menu);
-        assert!(eng.tick(3_200).request_boot_menu);
-        assert!(!eng.tick(3_500).request_boot_menu, "must fire at most once");
+        let hold_out = eng.tick(3_200);
+        assert!(
+            !hold_out.request_boot_menu,
+            "must yield Guest DRM before launching menu"
+        );
+        assert!(eng.is_boot_menu_yield_pending());
+        assert!(hold_out.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::YieldDrmMaster {
+                reason: DrmYieldReason::Recovery,
+                deadline_ms: 150,
+            }
+        )));
+        let (ack, yield_out) =
+            eng.handle_command_from_peer(HalCommand::DrmYielded, Some(4242), 1, 3_240);
+        assert_eq!(ack.status, AckStatus::Ok);
+        assert!(yield_out.request_boot_menu);
+        assert!(eng.is_drm_failover_active());
+        assert!(eng.is_guest_ready(), "cooperative Guest stays alive");
+        let done_out = eng.finish_boot_menu_handover(3_500);
+        assert!(!eng.is_drm_failover_active());
+        assert_eq!(done_out.drm_failover_changed, Some(false));
+        assert!(!eng.tick(3_800).request_boot_menu, "must fire at most once");
 
-        // After the 4 s early-boot window expires, holding Back + Nav for 6+ seconds MUST NOT
-        // trigger either RebootStock or boot menu!
+        // 2. Frozen/uncooperative Guest ignoring EvtYieldDrmMaster(Recovery) past 150 ms is evicted
+        //    so mzd-boot menu gets DRM master even when the Guest hangs!
+        let mut eng_frozen =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        eng_frozen.on_guest_count_changed(1, 100);
+        let _ = eng_frozen.handle_command_from_peer(
+            HalCommand::GuestReady { caps: 0 },
+            Some(9876),
+            1,
+            500,
+        );
+        let mut f_out = EngineStepOutput::default();
+        eng_frozen.process_input(
+            MzdInputEvent::button(1_000, CarKey::Back, true, 1),
+            1_000,
+            &mut f_out,
+        );
+        let armed = eng_frozen.tick(2_200);
+        assert!(!armed.request_boot_menu);
+        assert!(eng_frozen.is_boot_menu_yield_pending());
+        let evicted = eng_frozen.tick(2_350);
+        assert!(evicted.request_boot_menu);
+        assert_eq!(evicted.evict_guest_pid, Some(9876));
+        assert_eq!(evicted.healthy_file_state, Some(false));
+        assert!(!eng_frozen.is_guest_ready());
+        assert!(eng_frozen.is_drm_failover_active());
+
+        // 3. Zero Guests connected: Back held 1.2 s triggers mzd-boot menu immediately without yield wait.
+        let mut eng_empty =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let mut e_out = EngineStepOutput::default();
+        eng_empty.process_input(
+            MzdInputEvent::button(500, CarKey::Back, true, 1),
+            500,
+            &mut e_out,
+        );
+        let empty_fire = eng_empty.tick(1_700);
+        assert!(empty_fire.request_boot_menu);
+        assert!(eng_empty.is_drm_failover_active());
+
+        // 4. After the 4 s early-boot window expires, holding Back + Nav for 6+ seconds MUST NOT
+        //    trigger either RebootStock or boot menu!
         let mut eng2 = MzdCoreEngine::new(
             EngineConfig {
                 allow_sim_inject: true,

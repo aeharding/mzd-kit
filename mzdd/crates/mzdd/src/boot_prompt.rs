@@ -41,7 +41,11 @@ pub fn build_usb_prompt_args(
     ];
     if !bundle.name.is_empty() {
         args.push("--os-name".to_owned());
-        args.push(bundle.display_label());
+        args.push(bundle.name.clone());
+    }
+    if !bundle.version.is_empty() {
+        args.push("--os-version".to_owned());
+        args.push(bundle.version.clone());
     }
     if let Some(installed) = installed_name.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--installed-name".to_owned());
@@ -310,7 +314,9 @@ mod tests {
                 "--bundle-dir",
                 "/tmp/bundle",
                 "--os-name",
-                "Greenlight 0.5.0",
+                "Greenlight",
+                "--os-version",
+                "0.5.0",
                 "--installed-name",
                 "Greenlight 0.4.0",
                 "--drm-device",
