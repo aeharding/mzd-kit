@@ -1578,6 +1578,9 @@ dependencies = [
 [[package]]
 name = "mzd-option-a2-ffx00"
 version = "0.4.0"
+dependencies = [
+ "mzd-boot-layout",
+]
 
 [[package]]
 name = "mzd-pack"

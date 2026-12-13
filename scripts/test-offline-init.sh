@@ -2830,6 +2830,109 @@ MZD_SUPERVISE_RUN_DIR="${BM_DIR}/sup-m2" MZD_SUPERVISE_MAX_RESTARTS=3 MZD_SUPERV
 assert_eq "$(cat "$RESCUE_BOOT_LOG" 2>/dev/null || echo none)" "kexec-stock --ffx00-image ${BM_DIR}/stock.bin" \
     "Phase 2 supervise: falls back cleanly to kexec-stock if recovery menu returns non-zero"
 
+# 20m: Path A `mmcblk0p3` A/B slot boot dispatcher (`switch_root` / `kexec` / rollback / `stock_default` + `--force-custom` / settle)
+P3_DIR="${TMP_ROOT}/path-a-p3"
+mkdir -p "${P3_DIR}/mnt/mzd-boot/slots/a/rootfs/sbin" "${P3_DIR}/mnt/mzd-boot/slots/b/boot" "${P3_DIR}/run-empty" "${P3_DIR}/run-menu"
+printf 'schema = 1\n' > "${P3_DIR}/mnt/mzd-boot/boot-state.toml"
+printf '#!/bin/sh\nexit 0\n' > "${P3_DIR}/mnt/mzd-boot/slots/a/rootfs/sbin/init"
+chmod 755 "${P3_DIR}/mnt/mzd-boot/slots/a/rootfs/sbin/init"
+: > "${P3_DIR}/run-menu/menu-ran"
+P3_LOG="${P3_DIR}/mzd-boot.log"
+P3_MOCK="${P3_DIR}/mock-mzd-boot"
+cat > "$P3_MOCK" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$P3_LOG"
+if [ "\$1" = "boot-state" ] && [ "\$2" = "select" ]; then
+    case "\${MOCK_P3_MODE:-switch_root}" in
+        switch_root)
+            printf 'ACTION=boot_slot\nSLOT=a\nBOOT_MODE=switch_root\nROOTFS_DIR=mzd-boot/slots/a/rootfs\nOS_LABEL=Greenlight 0.4.0\nATTEMPT=1\nMAX_ATTEMPTS=3\n'
+            ;;
+        kexec)
+            printf 'ACTION=boot_slot\nSLOT=b\nBOOT_MODE=kexec\nROOTFS_DIR=mzd-boot/slots/b/rootfs\nOS_LABEL=ThirdPartyOS 1.0\nKERNEL=boot/zImage\nDTB=boot/imx6q-mazda-cmu.dtb\n'
+            ;;
+        rolled_back)
+            printf 'ACTION=rolled_back\nFAILED_SLOT=b\nSLOT=a\nBOOT_MODE=switch_root\nROOTFS_DIR=mzd-boot/slots/a/rootfs\nOS_LABEL=Greenlight 0.4.0\n'
+            ;;
+        stock_default)
+            case "\$*" in
+                *--force-custom*)
+                    printf 'ACTION=boot_slot\nSLOT=a\nBOOT_MODE=switch_root\nROOTFS_DIR=mzd-boot/slots/a/rootfs\nOS_LABEL=Greenlight 0.4.0\nATTEMPT=1\nMAX_ATTEMPTS=3\n'
+                    ;;
+                *)
+                    printf 'ACTION=stock_default\n'
+                    ;;
+            esac
+            ;;
+        recovery_menu)
+            printf 'ACTION=recovery_menu\nFAILED_SLOT=a\nOS_LABEL=Greenlight 0.4.0\n'
+            ;;
+    esac
+    exit 0
+fi
+if [ "\$1" = "boot-state" ] && [ "\$2" = "settle" ]; then
+    printf 'BOOT_STATE_SETTLED: active_slot=a default_os=custom\n'
+    exit 0
+fi
+exit 0
+EOF
+chmod 755 "$P3_MOCK"
+
+# 1. Default same-kernel Slot A -> switch_root dispatch
+rm -f "$P3_LOG"
+p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=switch_root sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'")
+assert_eq "$p3_out" "PATH_A_DISPATCH: action=boot_slot slot=a mode=switch_root rootfs=${P3_DIR}/mnt/mzd-boot/slots/a/rootfs init=/sbin/init os=Greenlight 0.4.0" \
+    "Path A p3: Slot A switch_root dispatches executable /sbin/init cleanly"
+
+# 2. 3rd-party distinct-kernel Slot B -> kexec dispatch
+p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=kexec sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'")
+assert_eq "$p3_out" "PATH_A_DISPATCH: action=boot_slot slot=b mode=kexec boot_dir=${P3_DIR}/mnt/mzd-boot/slots/b/boot kernel=boot/zImage dtb=boot/imx6q-mazda-cmu.dtb os=ThirdPartyOS 1.0" \
+    "Path A p3: distinct-kernel Slot B dispatches warm kexec cleanly"
+
+# 3. 3x failed Slot B auto-rollback -> boots healthy Slot A via switch_root
+p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=rolled_back sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'")
+assert_eq "$p3_out" "PATH_A_DISPATCH: action=rolled_back slot=a mode=switch_root rootfs=${P3_DIR}/mnt/mzd-boot/slots/a/rootfs init=/sbin/init os=Greenlight 0.4.0" \
+    "Path A p3: 3x pending failure auto-rolls back to healthy Slot A"
+
+# 4. Stock default (`★` Favorites = Mazda Connect) dispatches stock_default, while menu-ran passes --force-custom
+p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=stock_default sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'")
+assert_eq "$p3_out" "PATH_A_DISPATCH: action=stock_default" \
+    "Path A p3: default_os=stock dispatches warm Stock boot"
+
+p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=stock_default sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-menu'")
+assert_eq "$p3_out" "PATH_A_DISPATCH: action=boot_slot slot=a mode=switch_root rootfs=${P3_DIR}/mnt/mzd-boot/slots/a/rootfs init=/sbin/init os=Greenlight 0.4.0" \
+    "Path A p3: menu-ran passes --force-custom so explicit Boot <OS> overrides Stock default"
+
+# 5. Recovery menu dispatch when no healthy fallback slot remains
+p3_out=$(MZD_P3_DIR_MODE=1 MOCK_P3_MODE=recovery_menu sh -c ". '${INIT_DIR}/lib-runtime.sh'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'")
+assert_eq "$p3_out" "PATH_A_DISPATCH: action=recovery_menu failed_slot=a os=Greenlight 0.4.0" \
+    "Path A p3: unrecoverable slot dispatches Recovery Menu"
+
+# 6. Cmdline mzd_boot.skip_p3=1 and mzd_boot.live_usb=1 bypass Path A cleanly (0 ms)
+printf 'console=ttymxc1,115200 mzd_boot.skip_p3=1\n' > "${P3_DIR}/cmd-skip-p3"
+rm -f "$P3_LOG"
+if ! MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${P3_DIR}/cmd-skip-p3'; try_path_a_mmcblk0p3_boot /dev/null '${P3_DIR}/mnt' '${P3_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${P3_DIR}/run-empty'" && [ ! -e "$P3_LOG" ]; then
+    pass "Path A p3: cmdline mzd_boot.skip_p3=1 bypasses mmcblk0p3 dispatch cleanly"
+else
+    fail "Path A p3: mzd_boot.skip_p3=1 failed to bypass mmcblk0p3 dispatch"
+fi
+
+# 7. settle_path_a_boot_state invokes `boot-state settle` cleanly
+rm -f "$P3_LOG"
+if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; settle_path_a_boot_state /dev/null '${P3_DIR}/mnt' '${P3_MOCK}'" \
+    && grep -Fq "boot-state settle --state ${P3_DIR}/mnt/mzd-boot/boot-state.toml" "$P3_LOG"; then
+    pass "Path A p3: settle_path_a_boot_state invokes boot-state settle atomically"
+else
+    fail "Path A p3: settle_path_a_boot_state did not settle boot-state.toml"
+fi
+
+# 8. Static wiring in /init and settle-boot.sh
+if grep -Fq 'try_path_a_mmcblk0p3_boot' "${INIT_DIR}/init" \
+    && grep -Fq 'settle_path_a_boot_state' "${INIT_DIR}/settle-boot.sh"; then
+    pass "Path A p3: /init and settle-boot.sh wire Path A dispatch and post-healthy settle"
+else
+    fail "Path A p3: missing /init or settle-boot.sh Path A wiring"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

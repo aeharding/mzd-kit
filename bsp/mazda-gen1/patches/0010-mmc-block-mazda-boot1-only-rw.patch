@@ -1,35 +1,30 @@
-From: Greenlight OS <greenlight@local>
-Subject: [PATCH] mmc: block/core: add opt-in mazda,boot1-only-rw hard-RO guard & kexec idle shutdown
+From: mzd-kit Contributors
+Subject: [PATCH 0010] mmc: block/mmc: enforce mazda,boot1-only-rw hard-RO guard with immutable p3 LBA fence & warm-kexec CMD0 idle
 
-For opt-in Mazda Connect Gen-1 Phase 2B Fast-Boot builds where internal eMMC
-(usdhc3) is explicitly enabled with DT property `mazda,boot1-only-rw` on a
-`mazda,cmu-gen1` machine, enforce kernel-level un-bypassable read-only
-protection over factory stock eMMC partitions while exposing only
-`/dev/mmcblk0boot1` (dynamic size >= 512 KiB) writable:
+When the opt-in Fast-Boot DTS enables internal MMC04G eMMC (&usdhc3) on
+mazda,cmu-gen1 with the `mazda,boot1-only-rw` DT property, keep all factory
+regions kernel-enforced read-only forever while permitting ONLY:
+1. `mmcblk0boot1` (dynamic >= 512 KiB persistence & MZF1 anchor partition), and
+2. Path A `mmcblk0p3` (strictly when validated against the on-disk MBR at probe
+   as non-overlapping with MBR sector 0, p1, p2, and any other partition, >= 256 MiB,
+   and enforced by an immutable boot-time [mazda_p3_start, mazda_p3_end) + partno==3
+   hardware LBA fence in both mmc_blk_mq_issue_rq and mmc_blk_rw_rq_prep).
 
-1. Lock `mmcblk0` user area (`p1`/`p2`), `mmcblk0boot0`, and any GP partition
-   hard-RO via `md->read_only = 1` + `set_disk_ro(md->disk, 1)`.
-2. Reject sysfs `force_ro` clear (`-EROFS`), block `BLKROSET` RW clear via
-   `mmc_bdops.set_read_only` (`-EROFS`), reject `open(..., O_RDWR)` (`-EROFS`),
-   and reject `ro_lock_until_next_power_on` writes (`-EPERM`, zero EXT_CSD[173]
-   BOOT_WP mutation).
-3. Skip `mmc_blk_alloc_rpmb_part()` so `/dev/mmcblk0rpmb` is never exposed.
-4. Reject `MMC_IOC_CMD` and `MMC_IOC_MULTI_CMD` ioctls on the guarded host
-   (`-EPERM`, zero raw EXT_CSD/OTP/write command bypass).
-5. Defense-in-depth: reject write/discard/secure-erase/write-zeroes requests
-   on any `md->read_only` partition in both `mmc_blk_mq_issue_rq()` and
-   `mmc_blk_rw_rq_prep()`.
-6. Restore `EXT_CSD[179]` `PARTITION_ACCESS = 0` (user area) in
-   `mmc_blk_shutdown()`, and during warm `kexec_in_progress` in
-   `drivers/mmc/core/mmc.c:mmc_shutdown()`, flush cache, deselect, and issue
-   `mmc_go_idle(host)` (CMD0) instead of CMD5 SLEEP / EXT_CSD[34] POWER_OFF_LONG
-   so always-powered eMMC without RST_n re-initializes cleanly in Stock 3.0.35.
+Factory regions kept un-bypassably read-only forever:
+- mmcblk0 whole-disk MBR (part 0, LBA 0)
+- mmcblk0p1 (Stock RelFS /tmp/mnt/resources) & mmcblk0p2 (/tmp/mnt/data_persist)
+- mmcblk0p4+ (any unexpected extra partitions)
+- mmcblk0boot0 (factory boot area)
+- mmcblk0rpmb (skipped during allocation)
+- MMC_IOC_CMD / MMC_IOC_MULTI_CMD / power_ro_lock (-EPERM)
+- BLKROSET(0) on whole-disk/p1/p2/p4+/boot0 (-EROFS)
 
-Zero effect on default SD-only builds (where `&usdhc3` remains disabled) or
-on any MMC host lacking `mazda,boot1-only-rw`.
----
---- a/drivers/mmc/core/block.c
-+++ b/drivers/mmc/core/block.c
+Also preserves PARTITION_ACCESS=0 restore in mmc_blk_shutdown and warm-kexec
+CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
+3.0.35 cleanly re-enumerates internal eMMC.
+
+--- a/drivers/mmc/core/block.c	2026-12-13 02:18:02.210675117 +0000
++++ b/drivers/mmc/core/block.c	2026-12-13 02:18:02.221675079 +0000
 @@ -42,6 +42,7 @@
  #include <linux/idr.h>
  #include <linux/debugfs.h>
@@ -38,7 +33,17 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  
  #include <linux/mmc/ioctl.h>
  #include <linux/mmc/card.h>
-@@ -182,14 +183,39 @@
+@@ -124,6 +125,9 @@
+ 
+ 	struct kref	kref;
+ 	unsigned int	read_only;
++	bool		mazda_p3_rw_valid;
++	sector_t	mazda_p3_start;
++	sector_t	mazda_p3_end;
+ 	unsigned int	part_type;
+ 	unsigned int	reset_done;
+ #define MMC_BLK_READ		BIT(0)
+@@ -182,14 +186,140 @@
  
  static inline int mmc_blk_part_switch(struct mmc_card *card,
  				      unsigned int part_type);
@@ -55,6 +60,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  static int mmc_blk_busy_cb(void *cb_data, bool *busy);
  
 +#define MAZDA_BOOT1_MIN_SECTORS	(512 * 1024 / 512)
++#define MAZDA_P3_MIN_SECTORS	(256 * 1024 * 1024 / 512)
 +
 +static bool mmc_blk_mazda_boot1_only_rw(struct mmc_card *card)
 +{
@@ -79,10 +85,110 @@ on any MMC host lacking `mazda,boot1-only-rw`.
 +	       size >= MAZDA_BOOT1_MIN_SECTORS;
 +}
 +
++static void mmc_blk_mazda_lock_non_p3_parts(struct gendisk *disk)
++{
++	struct block_device *part;
++	unsigned long idx;
++
++	rcu_read_lock();
++	xa_for_each_start(&disk->part_tbl, idx, part, 1) {
++		if (idx != 3)
++			bdev_set_flag(part, BD_READ_ONLY);
++	}
++	rcu_read_unlock();
++}
++
++static void mmc_blk_mazda_init_p3_guard(struct mmc_blk_data *md)
++{
++	struct gendisk *disk = md->disk;
++	struct block_device *p1, *p2, *p3, *part;
++	sector_t cap = get_capacity(disk);
++	sector_t p3_start = 0, p3_len = 0, p3_end = 0;
++	unsigned long idx;
++	bool valid = false;
++
++	rcu_read_lock();
++	p1 = xa_load(&disk->part_tbl, 1);
++	p2 = xa_load(&disk->part_tbl, 2);
++	p3 = xa_load(&disk->part_tbl, 3);
++	if (p1 && p2 && p3 &&
++	    bdev_nr_sectors(p1) > 0 && bdev_nr_sectors(p2) > 0) {
++		p3_start = get_start_sect(p3);
++		p3_len = bdev_nr_sectors(p3);
++		if (p3_start > 0 && p3_len >= MAZDA_P3_MIN_SECTORS &&
++		    p3_start < cap && p3_len <= (cap - p3_start)) {
++			p3_end = p3_start + p3_len;
++			valid = true;
++			xa_for_each_start(&disk->part_tbl, idx, part, 1) {
++				sector_t ps, pl, pe;
++
++				if (idx == 3)
++					continue;
++				pl = bdev_nr_sectors(part);
++				if (!pl)
++					continue;
++				ps = get_start_sect(part);
++				if (ps >= cap)
++					continue;
++				pe = (pl <= (cap - ps)) ? (ps + pl) : cap;
++				if (p3_start < pe && ps < p3_end) {
++					valid = false;
++					break;
++				}
++			}
++		}
++	}
++	rcu_read_unlock();
++
++	if (!valid)
++		return;
++
++	/*
++	 * Path A mmcblk0p3 validated against on-disk MBR: lock p1/p2/p4+
++	 * BD_READ_ONLY and snapshot the immutable boot-time [p3_start, p3_end)
++	 * hardware LBA fence enforced in mmc_blk_mq_issue_rq/mmc_blk_rw_rq_prep.
++	 */
++	mmc_blk_mazda_lock_non_p3_parts(disk);
++	md->mazda_p3_start = p3_start;
++	md->mazda_p3_end = p3_end;
++	md->mazda_p3_rw_valid = true;
++	md->read_only = 0;
++	set_disk_ro(disk, 0);
++	pr_info("%s: mazda,boot1-only-rw: enabling RW strictly for p3 [%llu..%llu); MBR/p1/p2/p4+ kernel-enforced RO\n",
++		disk->disk_name, (unsigned long long)p3_start,
++		(unsigned long long)p3_end);
++}
++
++static bool mmc_blk_mazda_req_write_allowed(struct mmc_blk_data *md,
++					    struct request *req)
++{
++	struct block_device *part;
++	sector_t pos, nr;
++
++	if (!mmc_blk_mazda_boot1_only_rw(md->queue.card))
++		return true;
++	if (md->area_type == MMC_BLK_DATA_AREA_BOOT && !md->read_only)
++		return true;
++	if (md->area_type != MMC_BLK_DATA_AREA_MAIN || !md->mazda_p3_rw_valid)
++		return false;
++
++	part = req->part ? req->part : (req->bio ? req->bio->bi_bdev : NULL);
++	if (!part || bdev_partno(part) != 3)
++		return false;
++
++	pos = blk_rq_pos(req);
++	nr = blk_rq_sectors(req);
++	if (nr == 0 || pos < md->mazda_p3_start || pos >= md->mazda_p3_end)
++		return false;
++	if (nr > (md->mazda_p3_end - pos))
++		return false;
++	return true;
++}
++
  static struct mmc_blk_data *mmc_blk_get(struct gendisk *disk)
  {
  	struct mmc_blk_data *md;
-@@ -267,6 +293,10 @@
+@@ -267,6 +397,10 @@
  
  	md = mmc_blk_get(dev_to_disk(dev));
  	mq = &md->queue;
@@ -93,7 +199,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  
  	/* Dispatch locking to the block layer */
  	req = blk_mq_alloc_request(mq->queue, REQ_OP_DRV_OUT, 0);
-@@ -324,6 +354,11 @@
+@@ -324,6 +458,11 @@
  		goto out;
  	}
  
@@ -105,7 +211,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  	set_disk_ro(dev_to_disk(dev), set || md->read_only);
  	ret = count;
  out:
-@@ -351,7 +386,8 @@
+@@ -351,7 +490,8 @@
  	    md->queue.card->ext_csd.boot_ro_lockable) {
  		mode = 0444;
  		if (!(md->queue.card->ext_csd.boot_ro_lock &
@@ -115,7 +221,16 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  			mode |= 0200;
  	}
  
-@@ -405,6 +441,19 @@
+@@ -376,6 +516,8 @@
+ 
+ 	mutex_lock(&block_mutex);
+ 	if (md) {
++		if (md->mazda_p3_rw_valid)
++			mmc_blk_mazda_lock_non_p3_parts(disk);
+ 		ret = 0;
+ 		if ((mode & BLK_OPEN_WRITE) && md->read_only) {
+ 			mmc_blk_put(md);
+@@ -405,6 +547,33 @@
  	return 0;
  }
  
@@ -126,8 +241,22 @@ on any MMC host lacking `mazda,boot1-only-rw`.
 +
 +	if (!md)
 +		return -ENXIO;
-+	if (!ro && md->read_only && mmc_blk_mazda_boot1_only_rw(md->queue.card))
-+		ret = -EROFS;
++	if (!ro && mmc_blk_mazda_boot1_only_rw(md->queue.card)) {
++		bool allow_rw = false;
++
++		if (md->area_type == MMC_BLK_DATA_AREA_BOOT && !md->read_only) {
++			allow_rw = true;
++		} else if (md->area_type == MMC_BLK_DATA_AREA_MAIN &&
++			   md->mazda_p3_rw_valid &&
++			   bdev_partno(bdev) == 3 &&
++			   get_start_sect(bdev) == md->mazda_p3_start &&
++			   bdev_nr_sectors(bdev) ==
++				   (md->mazda_p3_end - md->mazda_p3_start)) {
++			allow_rw = true;
++		}
++		if (!allow_rw)
++			ret = -EROFS;
++	}
 +	mmc_blk_put(md);
 +	return ret;
 +}
@@ -135,7 +264,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  struct mmc_blk_ioc_data {
  	struct mmc_ioc_cmd ic;
  	unsigned char *buf;
-@@ -818,6 +867,10 @@
+@@ -818,6 +987,10 @@
  		md = mmc_blk_get(bdev->bd_disk);
  		if (!md)
  			return -EINVAL;
@@ -146,7 +275,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  		ret = mmc_blk_ioctl_cmd(md,
  					(struct mmc_ioc_cmd __user *)arg,
  					NULL);
-@@ -830,6 +883,10 @@
+@@ -830,6 +1003,10 @@
  		md = mmc_blk_get(bdev->bd_disk);
  		if (!md)
  			return -EINVAL;
@@ -157,7 +286,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  		ret = mmc_blk_ioctl_multi_cmd(md,
  					(struct mmc_ioc_multi_cmd __user *)arg,
  					NULL);
-@@ -872,6 +929,7 @@
+@@ -872,6 +1049,7 @@
  	.open			= mmc_blk_open,
  	.release		= mmc_blk_release,
  	.getgeo			= mmc_blk_getgeo,
@@ -165,7 +294,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  	.owner			= THIS_MODULE,
  	.ioctl			= mmc_blk_ioctl,
  #ifdef CONFIG_COMPAT
-@@ -1653,7 +1711,9 @@
+@@ -1653,7 +1831,9 @@
  	struct mmc_host *host = mq->card->host;
  	int err;
  
@@ -176,7 +305,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  	mqrq->brq.mrq.done = mmc_blk_hsq_req_done;
  	mmc_pre_req(host, &mqrq->brq.mrq);
  
-@@ -1677,10 +1737,10 @@
+@@ -1677,10 +1857,10 @@
  	return mmc_blk_cqe_start_req(mq->card->host, &mqrq->brq.mrq);
  }
  
@@ -191,11 +320,13 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  {
  	u32 readcmd, writecmd;
  	struct mmc_blk_request *brq = &mqrq->brq;
-@@ -1688,6 +1748,11 @@
+@@ -1688,6 +1868,13 @@
  	struct mmc_blk_data *md = mq->blkdata;
  	bool do_rel_wr, do_data_tag;
  
-+	if (unlikely(md->read_only && rq_data_dir(req) == WRITE)) {
++	if (unlikely(rq_data_dir(req) == WRITE &&
++		     (md->read_only ||
++		      !mmc_blk_mazda_req_write_allowed(md, req)))) {
 +		WARN_ON_ONCE(1);
 +		return -EROFS;
 +	}
@@ -203,7 +334,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  	mmc_blk_data_prep(mq, mqrq, recovery_mode, &do_rel_wr, &do_data_tag);
  
  	brq->mrq.cmd = &brq->cmd;
-@@ -1745,6 +1810,7 @@
+@@ -1745,6 +1932,7 @@
  		brq->cmd.ext_addr = blk_rq_pos(req) >> 32;
  		brq->cmd.has_ext_addr = true;
  	}
@@ -211,7 +342,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  }
  
  #define MMC_MAX_RETRIES		5
-@@ -2309,7 +2375,9 @@
+@@ -2309,7 +2497,9 @@
  	struct request *prev_req = NULL;
  	int err = 0;
  
@@ -222,17 +353,21 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  
  	mqrq->brq.mrq.done = mmc_blk_mq_req_done;
  
-@@ -2355,6 +2423,17 @@
+@@ -2355,6 +2545,21 @@
  	struct mmc_host *host = card->host;
  	int ret;
  
-+	if (unlikely(md->read_only &&
-+		     (op_is_write(req_op(req)) ||
++	if (unlikely((op_is_write(req_op(req)) ||
 +		      req_op(req) == REQ_OP_DISCARD ||
 +		      req_op(req) == REQ_OP_SECURE_ERASE ||
-+		      req_op(req) == REQ_OP_WRITE_ZEROES))) {
-+		pr_warn_ratelimited("%s: refusing write/erase op %u on read-only eMMC partition\n",
-+				    md->disk->disk_name, req_op(req));
++		      req_op(req) == REQ_OP_WRITE_ZEROES) &&
++		     (md->read_only ||
++		      !mmc_blk_mazda_req_write_allowed(md, req)))) {
++		pr_warn_ratelimited("%s: refusing write/erase op %u on read-only eMMC region (part=%u pos=%llu nr=%u)\n",
++				    md->disk->disk_name, req_op(req),
++				    req->part ? bdev_partno(req->part) : 0,
++				    (unsigned long long)blk_rq_pos(req),
++				    blk_rq_sectors(req));
 +		blk_mq_end_request(req, BLK_STS_IOERR);
 +		return MMC_REQ_FINISHED;
 +	}
@@ -240,7 +375,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  	ret = mmc_blk_part_switch(card, md->part_type);
  	if (ret)
  		return MMC_REQ_FAILED_TO_START;
-@@ -2518,6 +2597,15 @@
+@@ -2518,6 +2723,15 @@
  	 */
  	md->read_only = mmc_blk_readonly(card);
  
@@ -256,7 +391,17 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  	if (mmc_host_can_cmd23(card->host) && mmc_card_can_cmd23(card))
  		md->flags |= MMC_BLK_CMD23;
  
-@@ -2950,6 +3038,11 @@
+@@ -2584,6 +2798,9 @@
+ 			      disk_fwnode);
+ 	if (ret)
+ 		goto err_put_disk;
++	if (area_type == MMC_BLK_DATA_AREA_MAIN &&
++	    mmc_blk_mazda_boot1_only_rw(card))
++		mmc_blk_mazda_init_p3_guard(md);
+ 	return md;
+ 
+  err_put_disk:
+@@ -2950,6 +3167,11 @@
  
  	for (idx = 0; idx < card->nr_parts; idx++) {
  		if (card->part[idx].area_type & MMC_BLK_DATA_AREA_RPMB) {
@@ -268,7 +413,7 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  			/*
  			 * RPMB partitions does not provide block access, they
  			 * are only accessed using ioctl():s. Thus create
-@@ -3292,7 +3385,17 @@
+@@ -3292,7 +3514,17 @@
  
  static void mmc_blk_shutdown(struct mmc_card *card)
  {
@@ -286,8 +431,8 @@ on any MMC host lacking `mazda,boot1-only-rw`.
  }
  
  static int mmc_blk_suspend(struct device *dev)
---- a/drivers/mmc/core/mmc.c
-+++ b/drivers/mmc/core/mmc.c
+--- a/drivers/mmc/core/mmc.c	2026-12-13 02:18:02.211675114 +0000
++++ b/drivers/mmc/core/mmc.c	2026-12-13 02:18:02.212675110 +0000
 @@ -15,6 +15,7 @@
  #include <linux/pm_runtime.h>
  #include <linux/random.h>

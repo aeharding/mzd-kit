@@ -21,6 +21,8 @@ MZD_ENABLE_MZDD=1
 MZD_CMDLINE_MZDD=""
 MZD_SKIP_BOOT_MENU=0
 MZD_BOOT_MENU_PROBE_MS=0
+MZD_LIVE_USB_BOOT=0
+MZD_SKIP_P3_BOOT=0
 
 MZD_BOOT_DEV=""
 MZD_BOOT_DISK=""
@@ -131,6 +133,8 @@ parse_cmdline() {
     MZD_CMDLINE_MZDD=""
     MZD_SKIP_BOOT_MENU=0
     MZD_BOOT_MENU_PROBE_MS=0
+    MZD_LIVE_USB_BOOT=0
+    MZD_SKIP_P3_BOOT=0
 
     [ -r "$cmdline_file" ] || return 0
     raw_cmd=$(cat "$cmdline_file" 2>/dev/null || true)
@@ -171,6 +175,12 @@ parse_cmdline() {
                 ;;
             mzd_boot.skip_menu=1)
                 MZD_SKIP_BOOT_MENU=1
+                ;;
+            mzd_boot.live_usb=1)
+                MZD_LIVE_USB_BOOT=1
+                ;;
+            mzd_boot.skip_p3=1)
+                MZD_SKIP_P3_BOOT=1
                 ;;
             mzd_boot.menu_probe_ms=*)
                 val="${tok#*=}"
@@ -251,13 +261,225 @@ maybe_run_early_boot_menu() {
     fi
 
     mkdir -p "$mb_run_dir" 2>/dev/null || true
-    if [ -n "$mb_drm" ]; then
+    mb_p3_mnt=""
+    mb_bs_arg=""
+    if [ -b /dev/mmcblk0p3 ] && [ ! -L /dev/mmcblk0p3 ]; then
+        mkdir -p /mnt/p3 2>/dev/null || true
+        if mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev /dev/mmcblk0p3 /mnt/p3 2>/dev/null; then
+            mb_p3_mnt="/mnt/p3"
+            if [ -f /mnt/p3/mzd-boot/boot-state.toml ] && [ ! -L /mnt/p3/mzd-boot/boot-state.toml ]; then
+                mb_bs_arg="/mnt/p3/mzd-boot/boot-state.toml"
+            fi
+        fi
+    fi
+    if [ -n "$mb_drm" ] && [ -n "$mb_bs_arg" ]; then
+        "$mb_bin" menu --boot-state "$mb_bs_arg" --stock-toob "$mb_stock" --drm-device "$mb_drm" || true
+    elif [ -n "$mb_drm" ]; then
         "$mb_bin" menu --stock-toob "$mb_stock" --drm-device "$mb_drm" || true
+    elif [ -n "$mb_bs_arg" ]; then
+        "$mb_bin" menu --boot-state "$mb_bs_arg" --stock-toob "$mb_stock" || true
     else
         "$mb_bin" menu --stock-toob "$mb_stock" || true
     fi
+    if [ -n "$mb_p3_mnt" ]; then
+        umount "$mb_p3_mnt" 2>/dev/null || true
+    fi
     : > "${mb_run_dir}/menu-ran" 2>/dev/null || true
     return 0
+}
+
+# Path A internal `mmcblk0p3` (`ext4`) A/B slot boot dispatcher (~2.0 s cold boot via `switch_root`,
+# or warm `kexec` for 3rd-party OSes bringing their own distinct kernel).
+#
+# Safety & performance invariants:
+# - Strictly 0 ms no-op when `/dev/mmcblk0p3` is absent (SD-only / legacy Split-TOOB) or when
+#   `mzd_boot.live_usb=1` / `mzd_boot.skip_p3=1` is set on cmdline.
+# - Mounts `mmcblk0p3` RW strictly for atomic `boot-state.toml` attempt/rollback update, then
+#   IMMEDIATELY remounts `ro` before handing off via `switch_root` or `kexec` (zero dirty ext4
+#   journal during normal driving!).
+# - Supports offline host test mode via `MZD_P3_DIR_MODE=1` (skips mount/switch_root and prints
+#   exact dispatch decision `PATH_A_DISPATCH: ...` for deterministic unit testing).
+# Usage: try_path_a_mmcblk0p3_boot [p3_dev] [p3_mnt] [mzd_boot_bin] [stock_toob] [drm_node] [menu_run_dir]
+try_path_a_mmcblk0p3_boot() {
+    p3_dev="${1:-/dev/mmcblk0p3}"
+    p3_mnt="${2:-/mnt/p3}"
+    p3_bin="${3:-/bin/mzd-boot}"
+    p3_stock="${4:-/lib/stock/ffx00-stock.bin}"
+    p3_drm="${5:-}"
+    p3_menu_run_dir="${6:-/run/mzd-boot}"
+    p3_dir_mode="${MZD_P3_DIR_MODE:-0}"
+
+    if [ "$MZD_LIVE_USB_BOOT" = "1" ] || [ "$MZD_SKIP_P3_BOOT" = "1" ]; then
+        return 1
+    fi
+    if [ ! -x "$p3_bin" ] || [ -L "$p3_bin" ]; then
+        return 1
+    fi
+
+    p3_mounted=0
+    if [ "$p3_dir_mode" != "1" ]; then
+        [ -b "$p3_dev" ] && [ ! -L "$p3_dev" ] || return 1
+        mkdir -p "$p3_mnt" 2>/dev/null || return 1
+        if ! mount -t ext4 -o rw,noatime,nodiratime,nosuid,nodev "$p3_dev" "$p3_mnt" 2>/dev/null; then
+            return 1
+        fi
+        p3_mounted=1
+    fi
+
+    p3_state="${p3_mnt}/mzd-boot/boot-state.toml"
+    if [ ! -f "$p3_state" ] || [ -L "$p3_state" ]; then
+        [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+        return 1
+    fi
+
+    if [ -f "${p3_menu_run_dir}/menu-ran" ] && [ ! -L "${p3_menu_run_dir}/menu-ran" ]; then
+        p3_sel=$("$p3_bin" boot-state select --state "$p3_state" --force-custom 2>/dev/null || true)
+    else
+        p3_sel=$("$p3_bin" boot-state select --state "$p3_state" 2>/dev/null || true)
+    fi
+    # Immediately drop p3 back to strictly read-only BEFORE booting any OS!
+    if [ "$p3_mounted" -eq 1 ]; then
+        sync
+        mount -o remount,ro "$p3_mnt" 2>/dev/null || true
+    fi
+
+    p3_action=""
+    p3_slot=""
+    p3_mode=""
+    p3_rootfs_rel=""
+    p3_os_label=""
+    p3_failed_slot=""
+    p3_kernel_rel=""
+    p3_dtb_rel=""
+    p3_initramfs_rel=""
+    p3_cmdline=""
+
+    while IFS='=' read -r k v; do
+        case "$k" in
+            ACTION) p3_action="$v" ;;
+            SLOT) p3_slot="$v" ;;
+            BOOT_MODE) p3_mode="$v" ;;
+            ROOTFS_DIR) p3_rootfs_rel="$v" ;;
+            OS_LABEL) p3_os_label="$v" ;;
+            FAILED_SLOT) p3_failed_slot="$v" ;;
+            KERNEL) p3_kernel_rel="$v" ;;
+            DTB) p3_dtb_rel="$v" ;;
+            INITRAMFS) p3_initramfs_rel="$v" ;;
+            CMDLINE) p3_cmdline="$v" ;;
+        esac
+    done <<EOF_P3_SEL
+$p3_sel
+EOF_P3_SEL
+
+    case "$p3_action" in
+        stock_default)
+            echo "PATH_A_DISPATCH: action=stock_default"
+            if [ "$p3_dir_mode" = "1" ]; then
+                return 0
+            fi
+            [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+            if [ -f "$p3_stock" ] && [ ! -L "$p3_stock" ]; then
+                "$p3_bin" reboot-stock --stock-toob "$p3_stock" || true
+            fi
+            return 1
+            ;;
+        recovery_menu)
+            echo "PATH_A_DISPATCH: action=recovery_menu failed_slot=${p3_failed_slot} os=${p3_os_label}"
+            if [ "$p3_dir_mode" = "1" ]; then
+                return 0
+            fi
+            if [ -n "$p3_drm" ]; then
+                "$p3_bin" menu --recovery --boot-state "$p3_state" --installed-name "$p3_os_label" --stock-toob "$p3_stock" --drm-device "$p3_drm" || true
+            else
+                "$p3_bin" menu --recovery --boot-state "$p3_state" --installed-name "$p3_os_label" --stock-toob "$p3_stock" || true
+            fi
+            [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+            return 1
+            ;;
+        boot_slot|rolled_back)
+            if [ "$p3_mode" = "kexec" ]; then
+                p3_slot_boot_dir="${p3_mnt}/mzd-boot/slots/${p3_slot}/boot"
+                echo "PATH_A_DISPATCH: action=${p3_action} slot=${p3_slot} mode=kexec boot_dir=${p3_slot_boot_dir} kernel=${p3_kernel_rel} dtb=${p3_dtb_rel} os=${p3_os_label}"
+                if [ "$p3_dir_mode" = "1" ]; then
+                    return 0
+                fi
+                if [ -f "${p3_slot_boot_dir}/cmu-boot.toml" ] && [ ! -L "${p3_slot_boot_dir}/cmu-boot.toml" ]; then
+                    "$p3_bin" live-usb-boot --usb-dir "$p3_slot_boot_dir" --cmdline-file /dev/null --stock-toob "$p3_stock" --no-evdev || true
+                fi
+                [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+                return 1
+            fi
+
+            # Default same-kernel Path A boot: ~2.0 s `switch_root` onto strictly read-only slot rootfs!
+            p3_rootfs="${p3_mnt}/${p3_rootfs_rel}"
+            p3_init=""
+            for cand in /sbin/init /init; do
+                if [ -x "${p3_rootfs}${cand}" ] && [ ! -L "${p3_rootfs}${cand}" ]; then
+                    p3_init="$cand"
+                    break
+                fi
+            done
+            if [ -z "$p3_init" ]; then
+                echo "PATH_A_DISPATCH_FAIL: missing executable init under ${p3_rootfs}" >&2
+                [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+                return 1
+            fi
+            echo "PATH_A_DISPATCH: action=${p3_action} slot=${p3_slot} mode=switch_root rootfs=${p3_rootfs} init=${p3_init} os=${p3_os_label}"
+            if [ "$p3_dir_mode" = "1" ]; then
+                return 0
+            fi
+            mkdir -p /newroot 2>/dev/null || return 1
+            if mount --bind "$p3_rootfs" /newroot 2>/dev/null \
+                && mount -o remount,ro,bind /newroot 2>/dev/null; then
+                mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run 2>/dev/null || true
+                mount --move /proc /newroot/proc 2>/dev/null || umount /proc 2>/dev/null || true
+                mount --move /sys /newroot/sys 2>/dev/null || umount /sys 2>/dev/null || true
+                mount --move /dev /newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
+                exec switch_root /newroot "$p3_init"
+            fi
+            [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+            return 1
+            ;;
+        *)
+            [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+            return 1
+            ;;
+    esac
+}
+
+# Atomically settle Path A `mmcblk0p3:/mzd-boot/boot-state.toml` once `/run/mzd/healthy` is up.
+# Usage: settle_path_a_boot_state [p3_dev] [p3_mnt] [mzd_boot_bin]
+settle_path_a_boot_state() {
+    sp3_dev="${1:-/dev/mmcblk0p3}"
+    sp3_mnt="${2:-/mnt/p3-settle}"
+    sp3_bin="${3:-/bin/mzd-boot}"
+    sp3_dir_mode="${MZD_P3_DIR_MODE:-0}"
+
+    [ -x "$sp3_bin" ] && [ ! -L "$sp3_bin" ] || return 1
+    sp3_mounted=0
+    if [ "$sp3_dir_mode" != "1" ]; then
+        [ -b "$sp3_dev" ] && [ ! -L "$sp3_dev" ] || return 1
+        mkdir -p "$sp3_mnt" 2>/dev/null || return 1
+        if ! mount -t ext4 -o rw,noatime,sync,nosuid,nodev,noexec "$sp3_dev" "$sp3_mnt" 2>/dev/null; then
+            return 1
+        fi
+        sp3_mounted=1
+    fi
+
+    sp3_state="${sp3_mnt}/mzd-boot/boot-state.toml"
+    sp3_rc=1
+    if [ -f "$sp3_state" ] && [ ! -L "$sp3_state" ]; then
+        if "$sp3_bin" boot-state settle --state "$sp3_state" >/dev/null 2>&1; then
+            sp3_rc=0
+        fi
+    fi
+
+    if [ "$sp3_mounted" -eq 1 ]; then
+        sync
+        mount -o remount,ro "$sp3_mnt" 2>/dev/null || true
+        umount "$sp3_mnt" 2>/dev/null || true
+    fi
+    return "$sp3_rc"
 }
 
 # Resolve POSIX TZ cleanly: cmdline -> persisted data_dir file -> UTC0.

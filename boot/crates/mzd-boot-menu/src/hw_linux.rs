@@ -15,7 +15,10 @@
 use crate::render::{render_menu, Canvas};
 #[cfg(target_os = "linux")]
 use crate::render::{SCREEN_H, SCREEN_W};
-use crate::state::{parse_stdin_key_byte, MenuAction, MenuInput, MenuState, UsbBundleInfo};
+use crate::state::{
+    parse_stdin_key_byte, DefaultOsChoice, MenuAction, MenuInput, MenuState, ScratchMedia,
+    UsbBundleInfo,
+};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::PathBuf;
@@ -52,7 +55,50 @@ pub const VIP_MSG_HB_REQ: u16 = 0x0031;
 pub const VIP_MSG_POWER_HOLD: u16 = 0x0043;
 pub const VIP_MSG_MAP_NORMAL_MODE: u16 = 0x0050;
 pub const VIP_MSG_MAP_POWERDOWN_READY: u16 = 0x0051;
+pub const VIP_MSG_CAN_DAY_MODE: u16 = 0x00e0;
+pub const VIP_MSG_HEC_ILLUMINATION_STATUS: u16 = 0x0118;
 pub const VIP_MSG_SPI_COMM_READY: u16 = 0x0160;
+pub const VIP_MSG_FAVORITES_BTN: u16 = 0x00b6;
+
+/// Safe cold-wake LVDS brightness (~45%): readable in sun, never blinding at night before `0x0118`.
+pub const LVDS_BRIGHTNESS_WAKE_SAFE: u16 = 4500;
+/// Daytime LVDS brightness (~80%).
+pub const LVDS_BRIGHTNESS_DAY: u16 = 8000;
+/// Nighttime LVDS brightness floor (~18%) and ceiling (~30%) scaled by HEC dimmer `payload[4]`.
+pub const LVDS_BRIGHTNESS_NIGHT_MIN: u16 = 1800;
+pub const LVDS_BRIGHTNESS_NIGHT_MAX: u16 = 3000;
+
+/// Compute LVDS backlight PWM (`0..=10000`) from Mazda CAN illumination (`0x0118` / `0x00e0`).
+/// Daytime returns ~80% (`8000`); nighttime scales HEC cluster dimmer `28..=100` into `1800..=3000`
+/// (~20–25% typical, with a safe readable floor of 18%).
+pub fn compute_lvds_brightness_level(night_mode: bool, dimmer_pct: u8) -> u16 {
+    if !night_mode {
+        return LVDS_BRIGHTNESS_DAY;
+    }
+    let d = u32::from(dimmer_pct.clamp(28, 100));
+    let span = u32::from(LVDS_BRIGHTNESS_NIGHT_MAX - LVDS_BRIGHTNESS_NIGHT_MIN);
+    LVDS_BRIGHTNESS_NIGHT_MIN + (((d - 28) * span) / 72) as u16
+}
+
+/// Classify a removable `/sys/block/sdX` device as `SdCard` vs `UsbDrive` from vendor/model strings.
+pub fn classify_removable_scratch_kind(vendor: &str, model: &str) -> ScratchMedia {
+    let combined = format!("{vendor} {model}").to_ascii_lowercase();
+    if combined.contains("sd/mmc")
+        || combined.contains("sd card")
+        || combined.contains("card reader")
+        || combined.contains("sdcard")
+        || combined.contains("multi-card")
+        || combined.contains("cf/sd")
+        || combined.contains("mmc/sd")
+        || combined
+            .split_whitespace()
+            .any(|tok| tok == "sd" || tok == "sdhc" || tok == "sdxc")
+    {
+        ScratchMedia::SdCard
+    } else {
+        ScratchMedia::UsbDrive
+    }
+}
 
 /// Verified 37-byte write-only Mazda Gen-1 LVDS cold-wake + ~70% brightness sequence
 /// (strictly TX-only on `/dev/ttymxc0`, 230400 8E1; zero touch polling).
@@ -96,6 +142,8 @@ pub struct VipMenuLink {
     tx_ctrl_kind: u8,
     pressed_msg_ids: Vec<u16>,
     pub back_pressed_seen: bool,
+    pub last_dimmer_pct: u8,
+    pub desired_lvds_brightness: Option<u16>,
     pub rx_acks: u64,
     pub rx_valid: u64,
     pub transfers: u64,
@@ -219,6 +267,31 @@ impl VipMenuLink {
         match msg_id {
             VIP_MSG_HB_REQ => self.enqueue_heartbeat(),
             VIP_MSG_SYS_HELLO => self.enqueue(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[])),
+            // Mazda CAN Day/Night illumination (`0x00e0`: payload[0] bit0 = night_mode, payload[1] = dimmer)
+            VIP_MSG_CAN_DAY_MODE => {
+                if let Some(&b0) = payload.first() {
+                    let night_mode = (b0 & 0x01) != 0;
+                    let dimmer = payload
+                        .get(1)
+                        .copied()
+                        .unwrap_or_else(|| self.last_dimmer_pct.max(50));
+                    self.last_dimmer_pct = dimmer;
+                    self.desired_lvds_brightness =
+                        Some(compute_lvds_brightness_level(night_mode, dimmer));
+                }
+            }
+            // Mazda HEC cluster illumination (`0x0118`: [0] bit0 valid, [3]=headlights, [4]=dimmer 28..=100, [5]=dimmer_cancel)
+            VIP_MSG_HEC_ILLUMINATION_STATUS => {
+                if payload.len() >= 6 && (payload[0] & 0x01) != 0 {
+                    let headlights = payload[3] != 0;
+                    let dimmer_pct = payload[4];
+                    let dimmer_cancel = payload[5] != 0;
+                    self.last_dimmer_pct = dimmer_pct;
+                    let night_mode = headlights && !dimmer_cancel;
+                    self.desired_lvds_brightness =
+                        Some(compute_lvds_brightness_level(night_mode, dimmer_pct));
+                }
+            }
             // Verified-on-car Commander Rotary CW / CCW (`payload[0]` = step count 1..=16)
             0x0086 => {
                 let steps = payload.first().copied().unwrap_or(1).clamp(1, 16);
@@ -237,9 +310,20 @@ impl VipMenuLink {
                 self.pressed_msg_ids.clear();
                 out.push(MenuInput::OkRelease);
             }
-            // Verified-on-car Commander switches (1 = pressed, 0 = released)
-            0x009b | 0x00b3 | 0x009d | 0x00aa | 0x009e | 0x00ab | 0x009f | 0x00ac | 0x00a0
-            | 0x00ad | 0x00a1 | 0x00ae => {
+            // Verified-on-car Commander switches + ★ Favorites (`0x00b6`) (1 = pressed, 0 = released)
+            0x009b
+            | 0x00b3
+            | 0x009d
+            | 0x00aa
+            | 0x009e
+            | 0x00ab
+            | 0x009f
+            | 0x00ac
+            | 0x00a0
+            | 0x00ad
+            | 0x00a1
+            | 0x00ae
+            | VIP_MSG_FAVORITES_BTN => {
                 let pressed = payload.first().copied().unwrap_or(1) != 0;
                 if pressed {
                     if !self.pressed_msg_ids.contains(&msg_id) {
@@ -256,6 +340,7 @@ impl VipMenuLink {
                             0x00a0 | 0x00ad => out.push(MenuInput::Left),
                             0x00a1 | 0x00ae => out.push(MenuInput::Right),
                             0x009e | 0x00ab => out.push(MenuInput::OkPress),
+                            VIP_MSG_FAVORITES_BTN => out.push(MenuInput::Favorite),
                             _ => {}
                         }
                     }
@@ -384,17 +469,23 @@ pub struct StandaloneMenuOutcome {
 }
 
 /// Run the full interactive standalone early-boot `mzd-boot menu` on Linux hardware.
-pub fn run_standalone_menu(
+/// `on_default_changed` is invoked live whenever the user presses `★` Favorites (`VIP 0x00b6`)
+/// so `boot-state.toml` persists atomically while keeping the menu open!
+pub fn run_standalone_menu<F>(
     state: &mut MenuState,
     cfg: &StandaloneMenuConfig,
-) -> Result<StandaloneMenuOutcome, String> {
+    on_default_changed: F,
+) -> Result<StandaloneMenuOutcome, String>
+where
+    F: FnMut(DefaultOsChoice),
+{
     #[cfg(target_os = "linux")]
     {
-        linux_hw::run_standalone_menu_linux(state, cfg.drm_device.as_deref())
+        linux_hw::run_standalone_menu_linux(state, cfg.drm_device.as_deref(), on_default_changed)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (state, cfg);
+        let _ = (state, cfg, on_default_changed);
         Err("standalone hardware menu requires Linux ARMv7 (use --dump-png or --stdin-keys on host)".to_string())
     }
 }
@@ -665,6 +756,64 @@ mod linux_hw {
             data: *const c_void,
         ) -> c_int;
         fn umount2(target: *const c_char, flags: c_int) -> c_int;
+        #[cfg(not(all(target_pointer_width = "32", not(target_env = "musl"))))]
+        fn statvfs(path: *const c_char, buf: *mut c_void) -> c_int;
+        #[cfg(all(target_pointer_width = "32", not(target_env = "musl")))]
+        fn statvfs64(path: *const c_char, buf: *mut c_void) -> c_int;
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[repr(C)]
+    struct LinuxStatvfs {
+        f_bsize: c_ulong,
+        f_frsize: c_ulong,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_favail: u64,
+        f_fsid: c_ulong,
+        f_flag: c_ulong,
+        f_namemax: c_ulong,
+        __f_spare: [c_int; 6],
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[repr(C)]
+    struct LinuxStatvfs {
+        f_bsize: c_ulong,
+        f_frsize: c_ulong,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_favail: u64,
+        f_fsid: c_ulong,
+        __f_unused: c_int,
+        f_flag: c_ulong,
+        f_namemax: c_ulong,
+        __f_spare: [c_int; 6],
+    }
+
+    fn statvfs_free_bytes(dir: &Path) -> Option<u64> {
+        let cpath = CString::new(dir.to_string_lossy().as_bytes()).ok()?;
+        // SAFETY: Zeroed LinuxStatvfs matches target ARM32/64-bit statvfs64/statvfs ABI.
+        let mut st: LinuxStatvfs = unsafe { std::mem::zeroed() };
+        #[cfg(all(target_pointer_width = "32", not(target_env = "musl")))]
+        let rc = unsafe { statvfs64(cpath.as_ptr(), (&mut st as *mut LinuxStatvfs).cast()) };
+        #[cfg(not(all(target_pointer_width = "32", not(target_env = "musl"))))]
+        let rc = unsafe { statvfs(cpath.as_ptr(), (&mut st as *mut LinuxStatvfs).cast()) };
+        if rc != 0 {
+            return None;
+        }
+        let unit = if st.f_frsize > 0 {
+            st.f_frsize as u64
+        } else {
+            st.f_bsize as u64
+        };
+        Some(st.f_bavail.saturating_mul(unit))
     }
 
     /// Minimal pure-libc KMS dumb-buffer scanout (`800×480 XRGB8888`).
@@ -1001,16 +1150,13 @@ mod linux_hw {
         }
     }
 
-    /// 37-byte write-only LVDS cold-wake + ~70% backlight PWM on `/dev/ttymxc0` (`230400 8E1`).
-    /// Strictly `O_WRONLY` — NEVER reads UART1 or polls touchscreen!
-    fn wake_lvds_backlight_write_only() {
-        let Ok(file) = OpenOptions::new()
+    /// Open `/dev/ttymxc0` strictly write-only (`230400 8E1`, `CREAD=0`) — NEVER polls touch!
+    fn open_lvds_tx_only() -> Option<File> {
+        let file = OpenOptions::new()
             .write(true)
             .custom_flags(O_NOCTTY | O_NOFOLLOW | O_CLOEXEC)
             .open("/dev/ttymxc0")
-        else {
-            return;
-        };
+            .ok()?;
         let fd = file.as_raw_fd();
         let mut tio = Termios::default();
         // SAFETY: Valid TTY fd and initialized Termios struct.
@@ -1027,18 +1173,38 @@ mod linux_hw {
             tio.c_ospeed = B230400;
             let _ = unsafe { tcsetattr(fd, TCSANOW, &tio) };
         }
+        Some(file)
+    }
+
+    /// 37-byte write-only LVDS cold-wake + safe ~45% initial brightness on `/dev/ttymxc0` (`230400 8E1`).
+    /// Strictly `O_WRONLY` — NEVER reads UART1 or polls touchscreen!
+    fn wake_lvds_backlight_write_only() {
+        let Some(file) = open_lvds_tx_only() else {
+            return;
+        };
+        let fd = file.as_raw_fd();
         let frames: [&[u8]; 5] = [
             &LVDS_SER_HDCP_OFF_CMD,
             &LVDS_DESER_HDCP_OFF_CMD,
             &LVDS_DESER_AUTO_RESET_CMD,
             &LVDS_NORMAL_MODE_CMD,
-            &encode_lvds_brightness_cmd(7000),
+            &encode_lvds_brightness_cmd(LVDS_BRIGHTNESS_WAKE_SAFE),
         ];
         for f in frames {
             // SAFETY: Valid open write-only TTY fd and bounded slice.
             let _ = unsafe { write(fd, f.as_ptr() as *const c_void, f.len()) };
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Send an 11-byte write-only LVDS brightness adjustment frame (`0x0118` / `0x00e0` day/night).
+    fn send_lvds_brightness_write_only(level: u16) {
+        let Some(file) = open_lvds_tx_only() else {
+            return;
+        };
+        let cmd = encode_lvds_brightness_cmd(level);
+        // SAFETY: Valid open write-only TTY fd and 11-byte brightness frame.
+        let _ = unsafe { write(file.as_raw_fd(), cmd.as_ptr() as *const c_void, cmd.len()) };
     }
 
     fn kick_hw_wdi() {
@@ -1421,23 +1587,211 @@ mod linux_hw {
         }
     }
 
-    pub(super) fn run_standalone_menu_linux(
+    /// Live removable USB/SD scratch scanner for Option 2A Uninstall (`>= 3 GiB` free + write-test,
+    /// automatically ignoring RO Mazda OEM Nav SD cards via `/sys/block/<disk>/ro`).
+    struct LiveScratchScanner {
+        mount_dir: PathBuf,
+        ready_dev: Option<(String, ScratchMedia)>,
+        rejected_devs: Vec<String>,
+    }
+
+    impl LiveScratchScanner {
+        const MIN_FREE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+        fn new() -> Self {
+            let mount_dir = if Path::new("/run").is_dir() {
+                PathBuf::from("/run/mzd-boot/scratch")
+            } else {
+                PathBuf::from("/tmp/mzd-boot-scratch")
+            };
+            Self {
+                mount_dir,
+                ready_dev: None,
+                rejected_devs: Vec::new(),
+            }
+        }
+
+        fn prepare_mount_dir(&self) -> bool {
+            if let Some(parent) = self.mount_dir.parent() {
+                if let Ok(meta) = fs::symlink_metadata(parent) {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return false;
+                    }
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(&self.mount_dir) {
+                return !meta.file_type().is_symlink() && meta.is_dir();
+            }
+            if fs::create_dir_all(&self.mount_dir).is_err() {
+                return false;
+            }
+            fs::symlink_metadata(&self.mount_dir)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+        }
+
+        fn list_writable_removable_parts() -> Vec<(String, ScratchMedia)> {
+            let mut out = Vec::new();
+            let Ok(rd) = fs::read_dir("/sys/block") else {
+                return out;
+            };
+            let mut disks: Vec<String> = rd
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with("sd") && n.len() <= 4)
+                .collect();
+            disks.sort();
+            for disk in disks {
+                let rem = fs::read_to_string(format!("/sys/block/{disk}/removable"))
+                    .map(|s| s.trim() == "1")
+                    .unwrap_or(false);
+                let ro = fs::read_to_string(format!("/sys/block/{disk}/ro"))
+                    .map(|s| s.trim() == "1")
+                    .unwrap_or(true);
+                if !rem || ro {
+                    continue;
+                }
+                let vendor = fs::read_to_string(format!("/sys/block/{disk}/device/vendor"))
+                    .unwrap_or_default();
+                let model = fs::read_to_string(format!("/sys/block/{disk}/device/model"))
+                    .unwrap_or_default();
+                let kind = classify_removable_scratch_kind(&vendor, &model);
+                let mut found = false;
+                for p in 1..=4u8 {
+                    let cand = format!("/dev/{disk}{p}");
+                    if Path::new(&cand).exists() {
+                        out.push((cand, kind));
+                        found = true;
+                    }
+                }
+                if !found {
+                    let whole = format!("/dev/{disk}");
+                    if Path::new(&whole).exists() {
+                        out.push((whole, kind));
+                    }
+                }
+            }
+            out
+        }
+
+        fn probe_rw_3gib(&self, dev: &str) -> bool {
+            if !self.prepare_mount_dir() {
+                return false;
+            }
+            let Ok(csrc) = CString::new(dev.as_bytes()) else {
+                return false;
+            };
+            let Ok(ctgt) = CString::new(self.mount_dir.to_string_lossy().as_bytes()) else {
+                return false;
+            };
+            let mut mounted = false;
+            for fstype in ["vfat", "ext4"] {
+                let Ok(cfs) = CString::new(fstype) else {
+                    continue;
+                };
+                // SAFETY: Valid NUL-terminated strings; brief RW mount strictly for statvfs + probe.
+                let rc = unsafe {
+                    mount(
+                        csrc.as_ptr(),
+                        ctgt.as_ptr(),
+                        cfs.as_ptr(),
+                        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                        ptr::null(),
+                    )
+                };
+                if rc == 0 {
+                    mounted = true;
+                    break;
+                }
+            }
+            if !mounted {
+                return false;
+            }
+
+            let ok = statvfs_free_bytes(&self.mount_dir)
+                .map(|b| b >= Self::MIN_FREE_BYTES)
+                .unwrap_or(false)
+                && {
+                    use std::io::Write;
+                    let probe = self
+                        .mount_dir
+                        .join(format!(".mzd-boot-probe.{}", std::process::id()));
+                    let _ = fs::remove_file(&probe);
+                    let w_ok = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&probe)
+                        .and_then(|mut f| {
+                            f.write_all(&[0xA5u8; 512])?;
+                            f.sync_all()
+                        })
+                        .is_ok();
+                    let _ = fs::remove_file(&probe);
+                    w_ok
+                };
+
+            // Always unmount immediately so user files stay completely safe!
+            unsafe {
+                let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
+            }
+            ok
+        }
+
+        fn poll(&mut self) -> Option<MenuInput> {
+            let parts = Self::list_writable_removable_parts();
+            self.rejected_devs
+                .retain(|d| parts.iter().any(|(p, _)| p == d));
+
+            if let Some((ref active_dev, _)) = self.ready_dev {
+                if !parts.iter().any(|(p, _)| p == active_dev) {
+                    self.ready_dev = None;
+                    return Some(MenuInput::ScratchMediaChanged(None));
+                }
+                return None;
+            }
+
+            for (dev, kind) in parts {
+                if self.rejected_devs.contains(&dev) {
+                    continue;
+                }
+                if self.probe_rw_3gib(&dev) {
+                    self.ready_dev = Some((dev, kind));
+                    return Some(MenuInput::ScratchMediaChanged(Some(kind)));
+                }
+                self.rejected_devs.push(dev);
+            }
+            None
+        }
+    }
+
+    pub(super) fn run_standalone_menu_linux<F>(
         state: &mut MenuState,
         drm_device: Option<&Path>,
-    ) -> Result<StandaloneMenuOutcome, String> {
+        mut on_default_changed: F,
+    ) -> Result<StandaloneMenuOutcome, String>
+    where
+        F: FnMut(DefaultOsChoice),
+    {
         ensure_gpio_input(VIP_IRQ_GPIO);
         ensure_gpio_input(REVERSE_GPIO);
 
         let mut disp = DrmDumbDisplay::open(drm_device)?;
         let mut canvas = Canvas::new();
         render_menu(state, &mut canvas);
-        disp.present(&canvas, true)?; // Standalone cold-boot: 37 B write-only LVDS wake!
+        disp.present(&canvas, true)?; // Standalone cold-boot: 37 B write-only LVDS wake at ~45%!
+        let mut last_sent_brightness: u16 = LVDS_BRIGHTNESS_WAKE_SAFE;
 
         let spi = VipSpiDevice::open().ok();
         let mut link = VipMenuLink::new();
         link.enqueue_startup_handshake();
         let mut scanner = LiveUsbScanner::new();
+        let mut scratch_scanner = LiveScratchScanner::new();
         if let Some(ev) = scanner.poll() {
+            let _ = state.handle_input(ev);
+            render_menu(state, &mut canvas);
+            disp.present(&canvas, false)?;
+        }
+        if let Some(ev) = scratch_scanner.poll() {
             let _ = state.handle_input(ev);
             render_menu(state, &mut canvas);
             disp.present(&canvas, false)?;
@@ -1479,8 +1833,18 @@ mod linux_hw {
                     }
                 }
             }
+            // Dynamically apply Day/Night LVDS brightness whenever VIP `0x0118` / `0x00e0` updates!
+            if let Some(target_lvl) = link.desired_lvds_brightness {
+                if target_lvl.abs_diff(last_sent_brightness) >= 150 {
+                    send_lvds_brightness_write_only(target_lvl);
+                    last_sent_brightness = target_lvl;
+                }
+            }
             if now.duration_since(last_usb) >= Duration::from_millis(500) {
                 if let Some(ev) = scanner.poll() {
+                    events.push(ev);
+                }
+                if let Some(ev) = scratch_scanner.poll() {
                     events.push(ev);
                 }
                 last_usb = now;
@@ -1494,6 +1858,10 @@ mod linux_hw {
                 let rev = is_reverse_gpio_engaged();
                 let act = state.handle_input_with_reverse_guard(ev, rev);
                 dirty = true;
+                if let MenuAction::PersistDefaultOs(choice) = act {
+                    on_default_changed(choice);
+                    continue;
+                }
                 if act != MenuAction::None {
                     let keep_usb = matches!(act, MenuAction::TryUsb(_) | MenuAction::InstallUsb(_));
                     let keep_drm =
@@ -1510,7 +1878,6 @@ mod linux_hw {
                     let drm_guard = if keep_drm {
                         Some(disp)
                     } else {
-                        // Release DRM master cleanly before booting installed OS or kexec!
                         drop(disp);
                         None
                     };
@@ -1590,6 +1957,29 @@ mod tests {
         let f_rel = encode_vip_frame(0x008a, &[]);
         link.on_rx_frame(&f_rel, false, &mut out);
         assert_eq!(out, vec![MenuInput::OkPress, MenuInput::OkRelease]);
+        out.clear();
+
+        // Mazda physical ★ Favorites button (`0x00b6`) press + repeat deduplication
+        let f_fav = encode_vip_frame(VIP_MSG_FAVORITES_BTN, &[1]);
+        link.on_rx_frame(&f_fav, false, &mut out);
+        link.on_rx_frame(&f_fav, false, &mut out);
+        assert_eq!(out, vec![MenuInput::Favorite]);
+        out.clear();
+
+        // Day/Night LVDS brightness via HEC `0x0118`
+        // Daytime (headlights=0, dimmer=60, cancel=0) -> ~80% (8000)
+        let f_day = encode_vip_frame(VIP_MSG_HEC_ILLUMINATION_STATUS, &[0x1f, 0, 1, 0, 60, 0]);
+        link.on_rx_frame(&f_day, false, &mut out);
+        assert_eq!(link.desired_lvds_brightness, Some(LVDS_BRIGHTNESS_DAY));
+        // Nighttime (headlights=1, dimmer=50, cancel=0) -> ~21-22% (within 1800..=3000)
+        let f_night = encode_vip_frame(VIP_MSG_HEC_ILLUMINATION_STATUS, &[0x1f, 0, 1, 1, 50, 0]);
+        link.on_rx_frame(&f_night, false, &mut out);
+        let night_lvl = link.desired_lvds_brightness.unwrap();
+        assert!((2000..=2500).contains(&night_lvl), "night_lvl={night_lvl}");
+        // Dimmer cancel at night forces daytime (8000)
+        let f_cancel = encode_vip_frame(VIP_MSG_HEC_ILLUMINATION_STATUS, &[0x1f, 0, 1, 1, 28, 1]);
+        link.on_rx_frame(&f_cancel, false, &mut out);
+        assert_eq!(link.desired_lvds_brightness, Some(LVDS_BRIGHTNESS_DAY));
     }
 
     #[test]

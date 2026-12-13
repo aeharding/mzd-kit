@@ -625,6 +625,11 @@ else
         '^\+.*of_property_read_bool\(.*"mazda,boot1-only-rw"\)|mazda,boot1-only-rw DT property gate' \
         '^\+.*EXT_CSD_PART_CONFIG_ACC_BOOT0 \+ 1|boot1 partition selector' \
         '^\+#define MAZDA_BOOT1_MIN_SECTORS|dynamic >= 512 KiB boot1 floor' \
+        '^\+#define MAZDA_P3_MIN_SECTORS|Path A >= 256 MiB mmcblk0p3 floor' \
+        '^\+.*mmc_blk_mazda_init_p3_guard|Path A mmcblk0p3 probe validator and non-p3 BD_READ_ONLY lock' \
+        '^\+.*mmc_blk_mazda_req_write_allowed|immutable boot-time mmcblk0p3 LBA hardware fence' \
+        '^\+.*bdev_set_flag\(part, BD_READ_ONLY\)|non-p3 partition BD_READ_ONLY lock' \
+        '^\+.*bdev_partno\(part\) != 3|strict partno==3 write gate' \
         '^\+.*md->read_only = 1;|un-bypassable md->read_only = 1 lock' \
         '^\+.*\.set_read_only[[:space:]]*=[[:space:]]*mmc_blk_set_read_only|BLKROSET rejection hook' \
         '^\+.*skipping RPMB partition|RPMB allocation skip' \
@@ -1071,6 +1076,8 @@ fi
 
 for safe_boot_src in \
   "boot/crates/mzd-boot-layout/src/lib.rs" \
+  "boot/crates/mzd-boot-layout/src/boot_state.rs" \
+  "boot/crates/mzd-boot-layout/src/recovery.rs" \
   "boot/crates/mzd-boot-kexec/src/sha256.rs" \
   "boot/crates/mzd-boot-kexec/src/manifest.rs" \
   "boot/crates/mzd-boot-kexec/src/fdt.rs" \
@@ -1081,7 +1088,8 @@ for safe_boot_src in \
   "boot/crates/mzd-boot-menu/src/state.rs" \
   "boot/crates/mzd-boot-menu/src/render.rs" \
   "boot/crates/mzd-boot-cli/src/main.rs" \
-  "boot/crates/mzd-option-a2-ffx00/src/fb_progress_font.rs"; do
+  "boot/crates/mzd-option-a2-ffx00/src/fb_progress_font.rs" \
+  "boot/crates/mzd-option-a2-ffx00/src/tar_stream.rs"; do
   if ! grep -Fq '#![forbid(unsafe_code)]' "${ROOT_DIR}/${safe_boot_src}"; then
     fail "Layer-0 module ${safe_boot_src} missing mandatory #![forbid(unsafe_code)]"
     BOOT_DECOUPLE_BAD=$((BOOT_DECOUPLE_BAD + 1))

@@ -15,6 +15,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod boot_state;
+pub mod recovery;
+
 use std::fmt;
 
 /// Standard MBR logical sector size in bytes.
@@ -317,8 +320,11 @@ pub fn build_fsck_relfs_args(dev: &str, quick: bool) -> Result<Vec<String>, Layo
 /// Calibrated against live-hardware Reliance Nitro v2.7.1 Build 2175BA loopback measurements
 /// (`512 B` logical block size, `6,656 B` fresh overhead on `64 MiB`, `40,448 B` / `0.30%`
 /// total directory + system overhead after copying 33 real `/tmp/mnt/resources` files totaling
-/// `13.0 MiB`). Default `+5%` multiplier + `16 MiB` fixed metadata + `32 MiB` safety margin
-/// retains >16x headroom over measured RelFS overhead for transaction-point peaks.
+/// `13.0 MiB`). Default `+5%` multiplier + `16 MiB` fixed metadata + `32 MiB` hard safety floor
+/// retains >16x headroom over measured RelFS overhead for transaction-point peaks, while the
+/// `256 MiB` target update cushion gives Stock `mmcblk0p1` generous room for OEM updates when
+/// space allows (gracefully clamping down toward the `32 MiB` floor only when needed so
+/// `mmcblk0p3` stays `>= min_p3_mib`, with zero artificial upper cap on `mmcblk0p3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShrinkPolicy {
     /// RelFS overhead multiplier numerator (e.g. `105` for `+5%`).
@@ -327,8 +333,12 @@ pub struct ShrinkPolicy {
     pub relfs_overhead_den: u64,
     /// Fixed RelFS superblock/transaction metadata reserve in MiB.
     pub relfs_fixed_metadata_mib: u64,
-    /// Extra safety margin above RelFS overhead in MiB.
+    /// Minimum hard safety margin above RelFS overhead in MiB (floor).
     pub relfs_safety_margin_mib: u64,
+    /// Target Stock update cushion above `used * overhead + fixed_metadata` in MiB when space
+    /// allows, gracefully clamped down toward `relfs_safety_margin_mib` only if needed so
+    /// `mmcblk0p3` remains `>= min_p3_mib`.
+    pub relfs_target_cushion_mib: u64,
     /// Alignment granularity in sectors (`2048` = `1 MiB`).
     pub align_sectors: u64,
     /// Minimum acceptable `mmcblk0p3` total size in MiB (fail closed below this).
@@ -354,6 +364,7 @@ impl Default for ShrinkPolicy {
             relfs_overhead_den: 100,
             relfs_fixed_metadata_mib: 16,
             relfs_safety_margin_mib: 32,
+            relfs_target_cushion_mib: 256,
             align_sectors: DEFAULT_ALIGN_SECTORS,
             min_p3_mib: 512,
             ext4_overhead_pct: 6,
@@ -377,6 +388,11 @@ impl ShrinkPolicy {
         if self.relfs_safety_margin_mib < 16 {
             return Err(LayoutError::InvalidPolicy(
                 "relfs_safety_margin_mib must be at least 16 MiB",
+            ));
+        }
+        if self.relfs_target_cushion_mib < self.relfs_safety_margin_mib {
+            return Err(LayoutError::InvalidPolicy(
+                "relfs_target_cushion_mib must be >= relfs_safety_margin_mib",
             ));
         }
         if self.align_sectors == 0 {
@@ -540,10 +556,27 @@ fn align_down(val: u64, align: u64) -> u64 {
     val - (val % align)
 }
 
-/// Compute minimum safe `mmcblk0p1` size in bytes from live `used_p1_bytes`.
+/// Compute minimum safe `mmcblk0p1` size in bytes from live `used_p1_bytes` (hard floor).
 pub fn required_relfs_p1_bytes(
     used_p1_bytes: u64,
     policy: &ShrinkPolicy,
+) -> Result<u64, LayoutError> {
+    relfs_p1_bytes_with_margin(used_p1_bytes, policy, policy.relfs_safety_margin_mib)
+}
+
+/// Compute target `mmcblk0p1` size in bytes including the generous Stock update cushion
+/// (`relfs_target_cushion_mib`, default `+256 MiB` above `used * 1.05 + 16 MiB`).
+pub fn target_relfs_p1_bytes(
+    used_p1_bytes: u64,
+    policy: &ShrinkPolicy,
+) -> Result<u64, LayoutError> {
+    relfs_p1_bytes_with_margin(used_p1_bytes, policy, policy.relfs_target_cushion_mib)
+}
+
+fn relfs_p1_bytes_with_margin(
+    used_p1_bytes: u64,
+    policy: &ShrinkPolicy,
+    margin_mib: u64,
 ) -> Result<u64, LayoutError> {
     policy.validate()?;
     if used_p1_bytes == 0 {
@@ -556,7 +589,7 @@ pub fn required_relfs_p1_bytes(
         u128::from(policy.relfs_overhead_den),
     );
     let fixed_bytes = u128::from(policy.relfs_fixed_metadata_mib)
-        .checked_add(u128::from(policy.relfs_safety_margin_mib))
+        .checked_add(u128::from(margin_mib))
         .and_then(|m| m.checked_mul(u128::from(MIB)))
         .ok_or(LayoutError::ArithmeticOverflow("fixed relfs reserve"))?;
     let total = scaled
@@ -656,13 +689,13 @@ pub fn plan_install(
 
     // Align p3_start_sector to an erase-block / 1 MiB boundary and ensure p3 stays
     // strictly inside [p1.start_sector, orig_p1_end] with aligned end sector.
-    let p3_start_sector = align_up(min_p1_end, policy.align_sectors)?;
+    let min_p3_start = align_up(min_p1_end, policy.align_sectors)?;
     let p3_end_sector = align_down(orig_p1_end, policy.align_sectors);
 
     let required_p1_mib = ceil_div_u128(u128::from(required_p1_bytes), u128::from(MIB)) as u64;
     let available_p1_mib = orig_p1_bytes / MIB;
 
-    if p3_start_sector >= p3_end_sector {
+    if min_p3_start >= p3_end_sector {
         return Err(LayoutError::InsufficientSpace {
             required_p1_mib,
             available_p1_mib,
@@ -671,16 +704,49 @@ pub fn plan_install(
         });
     }
 
-    let p3_sectors = p3_end_sector - p3_start_sector;
-    let p3_mib = (p3_sectors * factory.disk.sector_size) / MIB;
-    if p3_mib < policy.min_p3_mib {
+    let max_p3_sectors = p3_end_sector - min_p3_start;
+    let max_p3_mib = (max_p3_sectors * factory.disk.sector_size) / MIB;
+    if max_p3_mib < policy.min_p3_mib {
         return Err(LayoutError::InsufficientSpace {
             required_p1_mib,
             available_p1_mib,
-            reclaimed_p3_mib: p3_mib,
+            reclaimed_p3_mib: max_p3_mib,
             min_p3_mib: policy.min_p3_mib,
         });
     }
+
+    // Apply the generous Stock update cushion (`relfs_target_cushion_mib`) when space allows,
+    // gracefully clamping down toward the `relfs_safety_margin_mib` floor ONLY if needed so
+    // `mmcblk0p3` remains `>= min_p3_mib` and satisfies `compute_slot_budget` (zero cap on p3!).
+    let target_p1_bytes = target_relfs_p1_bytes(used_p1_bytes, policy)?;
+    let target_p1_sectors = u64::try_from(ceil_div_u128(
+        u128::from(target_p1_bytes),
+        u128::from(factory.disk.sector_size),
+    ))
+    .map_err(|_| LayoutError::ArithmeticOverflow("target_p1_sectors"))?;
+    let target_p1_end = factory.p1.start_sector.saturating_add(target_p1_sectors);
+    let target_p3_start =
+        align_up(target_p1_end.min(p3_end_sector), policy.align_sectors).unwrap_or(p3_end_sector);
+
+    let min_p3_sectors_needed = policy
+        .min_p3_mib
+        .checked_mul(MIB / factory.disk.sector_size)
+        .ok_or(LayoutError::ArithmeticOverflow("min_p3_sectors_needed"))?;
+    let max_p3_start_raw = p3_end_sector.saturating_sub(min_p3_sectors_needed);
+    let mut max_p3_start = align_down(max_p3_start_raw, policy.align_sectors).max(min_p3_start);
+    while max_p3_start > min_p3_start {
+        let cand_mib = ((p3_end_sector - max_p3_start) * factory.disk.sector_size) / MIB;
+        if cand_mib >= policy.min_p3_mib && compute_slot_budget(cand_mib, policy).is_ok() {
+            break;
+        }
+        max_p3_start = max_p3_start
+            .saturating_sub(policy.align_sectors)
+            .max(min_p3_start);
+    }
+
+    let p3_start_sector = target_p3_start.clamp(min_p3_start, max_p3_start);
+    let p3_sectors = p3_end_sector - p3_start_sector;
+    let p3_mib = (p3_sectors * factory.disk.sector_size) / MIB;
 
     let new_p1_sectors = p3_start_sector - factory.p1.start_sector;
     let new_p1 = MbrPartition {
@@ -1019,7 +1085,7 @@ mod tests {
         assert_eq!(factory.p1.start_sector, 1_171_968);
         assert_eq!(factory.p1.end_sector().unwrap(), 7_684_096);
 
-        // NA: ~878 MiB used -> > 2.0 GiB p3 at tail of disk
+        // NA: ~878 MiB used -> ~316 MiB free cushion on Stock p1 AND ~1,985 MiB (~2.0 GiB) p3!
         let na = plan_install(
             &factory,
             RegionProfile::Na.typical_resources_used_bytes(),
@@ -1027,9 +1093,14 @@ mod tests {
         )
         .expect("NA plan must succeed");
         let na_p3_mib = na.installed.p3.size_mib(SECTOR_SIZE).unwrap();
+        let na_headroom_mib = na.p1_headroom_bytes / MIB;
         assert!(
-            na_p3_mib >= 2048,
-            "NA p3 should be >= 2 GiB (got {na_p3_mib})"
+            (1950..=2100).contains(&na_p3_mib),
+            "NA p3 should be ~2.0 GiB with +256 MiB Stock cushion (got {na_p3_mib})"
+        );
+        assert!(
+            na_headroom_mib >= 300,
+            "NA Stock p1 should keep >= 300 MiB free cushion (got {na_headroom_mib})"
         );
         assert_eq!(na.installed.p2, factory.p2);
         assert_eq!(
@@ -1041,9 +1112,9 @@ mod tests {
             HARDWARE_EMMC_TOTAL_SECTORS
         );
         assert_eq!(na.slot_budget.slot_a_mib, na.slot_budget.slot_b_mib);
-        assert!(na.slot_budget.slot_a_mib >= 800);
+        assert!(na.slot_budget.slot_a_mib >= 750);
 
-        // 4A ADR: ~1,978.6 MiB used -> ~1.0 GiB p3
+        // 4A ADR: ~1,978.6 MiB used -> full +256 MiB cushion (~371 MiB free on p1) + ~830 MiB p3
         let adr = plan_install(
             &factory,
             RegionProfile::Adr4a.typical_resources_used_bytes(),
@@ -1051,9 +1122,14 @@ mod tests {
         )
         .expect("4A ADR plan must succeed");
         let adr_p3_mib = adr.installed.p3.size_mib(SECTOR_SIZE).unwrap();
+        let adr_headroom_mib = adr.p1_headroom_bytes / MIB;
         assert!(
-            (950..=1150).contains(&adr_p3_mib),
-            "4A p3 should be ~1.0 GiB (got {adr_p3_mib})"
+            (800..=1050).contains(&adr_p3_mib),
+            "4A p3 should be ~830 MiB with +256 MiB Stock cushion (got {adr_p3_mib})"
+        );
+        assert!(
+            adr_headroom_mib >= 270,
+            "4A Stock p1 should keep generous update cushion (got {adr_headroom_mib})"
         );
         assert_eq!(adr.installed.p2, factory.p2);
         assert_eq!(
@@ -1062,7 +1138,7 @@ mod tests {
         );
         assert_eq!(adr.slot_budget.slot_a_mib, adr.slot_budget.slot_b_mib);
 
-        // EU: ~2,437 MiB used -> ~550-650 MiB p3
+        // EU: ~2,437 MiB used -> gracefully clamps cushion down toward +32 MiB floor so p3 stays >= 512 MiB!
         let eu = plan_install(
             &factory,
             RegionProfile::Eu.typical_resources_used_bytes(),
@@ -1070,9 +1146,14 @@ mod tests {
         )
         .expect("EU plan must succeed");
         let eu_p3_mib = eu.installed.p3.size_mib(SECTOR_SIZE).unwrap();
+        let eu_headroom_mib = eu.p1_headroom_bytes / MIB;
         assert!(
-            (550..=650).contains(&eu_p3_mib),
-            "EU p3 should be 550-650 MiB (got {eu_p3_mib})"
+            (512..=650).contains(&eu_p3_mib),
+            "EU p3 must stay >= 512 MiB after graceful cushion clamp (got {eu_p3_mib})"
+        );
+        assert!(
+            eu_headroom_mib >= 170,
+            "EU Stock p1 keeps >= 170 MiB free headroom (got {eu_headroom_mib})"
         );
         assert_eq!(eu.installed.p2, factory.p2);
         assert_eq!(
@@ -1082,6 +1163,13 @@ mod tests {
         assert_eq!(eu.slot_budget.slot_a_mib, eu.slot_budget.slot_b_mib);
         assert!(eu.slot_budget.slot_a_mib >= policy.min_slot_mib);
         assert!(eu.slot_budget.persist_mib >= policy.min_persist_mib);
+
+        // No artificial upper cap on p3 when p1 usage is low (e.g. 400 MiB used -> > 2.4 GiB p3)
+        let small_p1 = plan_install(&factory, 400 * MIB, &policy).expect("low usage plan ok");
+        assert!(
+            small_p1.installed.p3.size_mib(SECTOR_SIZE).unwrap() >= 2400,
+            "p3 must never have an artificial cap"
+        );
     }
 
     #[test]

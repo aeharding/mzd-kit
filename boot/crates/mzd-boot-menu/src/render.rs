@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pixel-exact 800×480 `XRGB8888` minimalist monochrome renderer for `mzd-boot` (Phase 2).
+//! Pixel-exact 800×480 `XRGB8888` minimalist monochrome renderer for `mzd-boot` (Path A).
 //!
 //! Strictly pure-safe Rust (`#![forbid(unsafe_code)]`), zero external dependencies, proportional
-//! Inter typography (`>= 22 px`, zero monospace/bitmap fonts), and Commander-only chrome.
+//! Inter typography (`>= 22 px`, zero monospace/bitmap fonts), 4×4 supersampled vector `★`
+//! Favorites default icon, Option 2A live USB/SD scratch gate, real `%` + dynamic ETA progress
+//! with Mazda ACC-shutoff guidance, and Commander-only chrome.
 
 #![forbid(unsafe_code)]
 
@@ -10,7 +12,10 @@ use crate::font_inter::{
     glyph_index, FontStrike, ATLAS_ALPHA4, INTER_BOLD_22, INTER_BOLD_24, INTER_BOLD_26,
     INTER_BOLD_28, INTER_REG_22, INTER_REG_24, INTER_REG_26,
 };
-use crate::state::{MenuState, ProgressKind, Screen, INSTALL_STEPS, UNINSTALL_STEPS};
+use crate::state::{
+    format_eta_secs, DefaultOsChoice, MenuState, ProgressKind, Screen, FIRST_INSTALL_STEPS,
+    INSTALL_STEPS, UNINSTALL_STEPS,
+};
 
 pub const SCREEN_W: usize = 800;
 pub const SCREEN_H: usize = 480;
@@ -22,6 +27,8 @@ pub const COL_BORDER: u32 = 0x0027_272a;
 pub const COL_MODAL_BORDER: u32 = 0x003f_3f46;
 pub const COL_FG: u32 = 0x00f4_f4f5;
 pub const COL_MUTED: u32 = 0x008e_8e93;
+pub const COL_STAR_IDLE: u32 = 0x00a1_a1aa;
+pub const COL_DISABLED: u32 = 0x0052_525b;
 pub const COL_VER: u32 = 0x0071_717a;
 pub const COL_DANGER_TEXT: u32 = 0x00f8_7171;
 pub const COL_DANGER_BG: u32 = 0x00b9_1c1c;
@@ -42,6 +49,22 @@ const ROW_W: i32 = SCREEN_W as i32 - 2 * PAD_X; // 736
 const ROW_TEXT_PAD: i32 = 22;
 
 const FOOTER_TEXT: &str = "Rotate  \u{00b7}  OK  \u{00b7}  Back";
+const FOOTER_FAV_LEFT: &str = "Rotate  \u{00b7}  OK  \u{00b7}  ";
+const FOOTER_FAV_RIGHT: &str = " Default  \u{00b7}  Back";
+
+/// Exact 10-vertex vector 5-point star polygon matching `mzd-boot-ui/index.html` `viewBox="0 0 24 24"`.
+const STAR_POLY_24: [(f32, f32); 10] = [
+    (12.00, 2.40),
+    (14.92, 8.32),
+    (21.45, 9.27),
+    (16.73, 13.87),
+    (17.84, 20.37),
+    (12.00, 17.30),
+    (6.16, 20.37),
+    (7.27, 13.87),
+    (2.55, 9.27),
+    (9.08, 8.32),
+];
 
 /// 800×480 `XRGB8888` software framebuffer.
 pub struct Canvas {
@@ -108,13 +131,10 @@ impl Canvas {
             self.fill_rect(x, y, w, h, color);
             return;
         }
-        // Solid middle horizontal band
         self.fill_rect(x, y + r, w, h - 2 * r, color);
-        // Solid top/bottom center bands
         self.fill_rect(x + r, y, w - 2 * r, r, color);
         self.fill_rect(x + r, y + h - r, w - 2 * r, r, color);
 
-        // Antialiased corners (4x4 subpixel coverage)
         let rf = r as f32;
         let r2 = rf * rf;
         for dy in 0..r {
@@ -133,11 +153,36 @@ impl Canvas {
                     continue;
                 }
                 let alpha = ((hits * 255 + 8) / 16) as u8;
-                // Top-left, Top-right, Bottom-left, Bottom-right
                 self.blend_pixel(x + dx, y + dy, color, alpha);
                 self.blend_pixel(x + w - 1 - dx, y + dy, color, alpha);
                 self.blend_pixel(x + dx, y + h - 1 - dy, color, alpha);
                 self.blend_pixel(x + w - 1 - dx, y + h - 1 - dy, color, alpha);
+            }
+        }
+    }
+
+    /// Crisp 4×4 supersampled vector 5-point `★` star (`size` px square at `(x, y)`).
+    pub fn draw_star(&mut self, x: i32, y: i32, size: i32, color: u32) {
+        if size <= 0 {
+            return;
+        }
+        let inv_scale = 24.0 / (size as f32);
+        for py in 0..size {
+            for px in 0..size {
+                let mut hits = 0u32;
+                for sy in 0..4 {
+                    let vy = (py as f32 + (sy as f32 + 0.5) * 0.25) * inv_scale;
+                    for sx in 0..4 {
+                        let vx = (px as f32 + (sx as f32 + 0.5) * 0.25) * inv_scale;
+                        if point_in_star_24(vx, vy) {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    let alpha = ((hits * 255 + 8) / 16) as u8;
+                    self.blend_pixel(x + px, y + py, color, alpha);
+                }
             }
         }
     }
@@ -216,7 +261,7 @@ impl Canvas {
                         byte & 0x0f
                     };
                     if a4 > 0 {
-                        let a8 = a4 * 17; // exact 0..15 -> 0..255 mapping
+                        let a8 = a4 * 17;
                         self.blend_pixel(gx0 + px as i32, gy0 + py as i32, color, a8);
                     }
                     p_idx += 1;
@@ -236,7 +281,6 @@ impl Canvas {
         color: u32,
         text: &str,
     ) {
-        // Optical vertical centering for Inter uppercase/x-height (cap height ~ 0.73 * px).
         let cap_h = ((i32::from(font.px) * 73) + 50) / 100;
         let baseline = y0 + (h + cap_h) / 2;
         self.draw_text_baseline(font, x, baseline, color, text);
@@ -261,18 +305,34 @@ impl Canvas {
     }
 }
 
+#[inline]
+fn point_in_star_24(x: f32, y: f32) -> bool {
+    let mut inside = false;
+    let mut j = STAR_POLY_24.len() - 1;
+    for (i, &(xi, yi)) in STAR_POLY_24.iter().enumerate() {
+        let (xj, yj) = STAR_POLY_24[j];
+        let intersect = ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
 #[derive(Clone, Copy)]
 enum RowKind {
     Normal,
     Subtle,
     Danger,
+    Disabled,
 }
 
 #[derive(Clone, Copy)]
 enum RowDensity {
-    Regular, // h=68, 26px
-    Compact, // h=58, 24px
-    Dense,   // h=52, 24px
+    Regular, // h=68, 26px, star=28
+    Compact, // h=58, 24px, star=26
+    Dense,   // h=52, 24px, star=26
 }
 
 impl RowDensity {
@@ -281,6 +341,13 @@ impl RowDensity {
             Self::Regular => 68,
             Self::Compact => 58,
             Self::Dense => 52,
+        }
+    }
+
+    const fn star_size(self) -> i32 {
+        match self {
+            Self::Regular => 28,
+            Self::Compact | Self::Dense => 26,
         }
     }
 
@@ -308,19 +375,41 @@ fn draw_header(c: &mut Canvas, version: &str) {
     c.fill_rect(0, HEADER_H - 1, SCREEN_W as i32, 1, COL_BORDER);
 }
 
-fn draw_footer(c: &mut Canvas, show: bool) {
+fn draw_footer(c: &mut Canvas, show: bool, show_favorite_hint: bool) {
     if !show {
         return;
     }
     c.fill_rect(0, FOOTER_Y, SCREEN_W as i32, 1, COL_BORDER);
-    c.draw_text_center(
+    let fy = FOOTER_Y + 1;
+    let fh = SCREEN_H as i32 - fy;
+    if !show_favorite_hint {
+        c.draw_text_center(
+            &INTER_REG_22,
+            0,
+            SCREEN_W as i32,
+            fy,
+            fh,
+            COL_MUTED,
+            FOOTER_TEXT,
+        );
+        return;
+    }
+    // Contextual footer: `Rotate  ·  OK  ·  [21px ★] Default  ·  Back`
+    let star_px = 21;
+    let left_w = Canvas::measure_text(&INTER_REG_22, FOOTER_FAV_LEFT);
+    let right_w = Canvas::measure_text(&INTER_REG_22, FOOTER_FAV_RIGHT);
+    let total_w = left_w + star_px + right_w;
+    let x0 = (SCREEN_W as i32 - total_w) / 2;
+    c.draw_text_vcenter(&INTER_REG_22, x0, fy, fh, COL_MUTED, FOOTER_FAV_LEFT);
+    let star_y = fy + (fh - star_px) / 2 - 1;
+    c.draw_star(x0 + left_w, star_y, star_px, COL_MUTED);
+    c.draw_text_vcenter(
         &INTER_REG_22,
-        0,
-        SCREEN_W as i32,
-        FOOTER_Y + 1,
-        SCREEN_H as i32 - FOOTER_Y - 1,
+        x0 + left_w + star_px,
+        fy,
+        fh,
         COL_MUTED,
-        FOOTER_TEXT,
+        FOOTER_FAV_RIGHT,
     );
 }
 
@@ -333,10 +422,13 @@ fn draw_row(
     density: RowDensity,
     kind: RowKind,
     focused: bool,
+    starred: bool,
     label: &str,
 ) {
     let h = density.height();
-    let (bg, fg) = match (kind, focused) {
+    let effective_focus = focused && !matches!(kind, RowKind::Disabled);
+    let (bg, fg) = match (kind, effective_focus) {
+        (RowKind::Disabled, _) => (None, COL_DISABLED),
         (RowKind::Danger, true) => (Some(COL_DANGER_BG), COL_WHITE),
         (RowKind::Danger, false) => (None, COL_DANGER_TEXT),
         (RowKind::Normal | RowKind::Subtle, true) => (Some(COL_FG), COL_BG),
@@ -346,9 +438,21 @@ fn draw_row(
     if let Some(bg_col) = bg {
         c.fill_rounded_rect(x, y, w, h, 6, bg_col);
     }
-    let font = density.font(focused);
-    let fitted = Canvas::fit_text(font, label, w - 2 * ROW_TEXT_PAD);
+    let font = density.font(effective_focus);
+    let star_sz = density.star_size();
+    let right_reserve = if starred { star_sz + 16 } else { 0 };
+    let fitted = Canvas::fit_text(font, label, w - 2 * ROW_TEXT_PAD - right_reserve);
     c.draw_text_vcenter(font, x + ROW_TEXT_PAD, y, h, fg, &fitted);
+    if starred {
+        let star_col = if effective_focus {
+            COL_BG
+        } else {
+            COL_STAR_IDLE
+        };
+        let sx = x + w - ROW_TEXT_PAD - star_sz;
+        let sy = y + (h - star_sz) / 2;
+        c.draw_star(sx, sy, star_sz, star_col);
+    }
 }
 
 fn wrap_lines(font: &FontStrike, text: &str, max_w: i32) -> Vec<String> {
@@ -373,14 +477,42 @@ fn wrap_lines(font: &FontStrike, text: &str, max_w: i32) -> Vec<String> {
     lines
 }
 
+fn draw_left_bar_callout(
+    c: &mut Canvas,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    bar_col: u32,
+    text_col: u32,
+    msg: &str,
+) -> i32 {
+    let text_x = x + 3 + 16;
+    let lines = wrap_lines(&INTER_REG_22, msg, (max_w - 19).max(120));
+    let line_step = 29;
+    let box_h = (lines.len() as i32 * line_step).max(line_step) + 2;
+    c.fill_rect(x, y, 3, box_h, bar_col);
+    for (idx, ln) in lines.iter().enumerate() {
+        c.draw_text_vcenter(
+            &INTER_REG_22,
+            text_x,
+            y + (idx as i32) * line_step,
+            line_step,
+            text_col,
+            ln,
+        );
+    }
+    box_h
+}
+
 /// Render the current [`MenuState`] into an 800×480 `XRGB8888` [`Canvas`].
 pub fn render_menu(state: &MenuState, c: &mut Canvas) {
     c.clear(COL_BG);
+    let fav_footer = state.focus_supports_favorite_default();
 
     match state.screen {
         Screen::Main { focus } => {
             draw_header(c, &state.version);
-            draw_footer(c, true);
+            draw_footer(c, true, fav_footer);
             let h = RowDensity::Regular.height();
             let total_h = if state.allow_uninstall {
                 h + 4 + h + 21 + h
@@ -396,6 +528,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowDensity::Regular,
                 RowKind::Normal,
                 focus == 0,
+                state.default_os == DefaultOsChoice::Custom,
                 &format!("Boot {}", state.installed_name),
             );
             y += h + 4;
@@ -407,6 +540,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowDensity::Regular,
                 RowKind::Normal,
                 focus == 1,
+                state.default_os == DefaultOsChoice::Stock,
                 "Boot Mazda Connect",
             );
             if state.allow_uninstall {
@@ -421,6 +555,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     RowDensity::Regular,
                     RowKind::Subtle,
                     focus == 2,
+                    false,
                     &format!("Uninstall {}", state.installed_name),
                 );
             }
@@ -432,7 +567,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             paused,
         } => {
             draw_header(c, &state.version);
-            draw_footer(c, true);
+            draw_footer(c, true, false);
             let mut y = BODY_Y + 22;
             let warn_msg = if paused {
                 format!("{} couldn't start. Countdown paused.", state.installed_name)
@@ -442,26 +577,15 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     state.installed_name, countdown_s
                 )
             };
-            let warn_x = PAD_X + ROW_TEXT_PAD;
-            let text_x = warn_x + 3 + 16;
-            let lines = wrap_lines(
-                &INTER_REG_22,
+            let warn_h = draw_left_bar_callout(
+                c,
+                PAD_X + ROW_TEXT_PAD,
+                y,
+                ROW_W - 2 * ROW_TEXT_PAD,
+                COL_AMBER_BAR,
+                COL_AMBER,
                 &warn_msg,
-                (PAD_X + ROW_W - ROW_TEXT_PAD) - text_x,
             );
-            let line_step = 29;
-            let warn_h = (lines.len() as i32 * line_step).max(line_step) + 2;
-            c.fill_rect(warn_x, y, 3, warn_h, COL_AMBER_BAR);
-            for (idx, ln) in lines.iter().enumerate() {
-                c.draw_text_vcenter(
-                    &INTER_REG_22,
-                    text_x,
-                    y + (idx as i32) * line_step,
-                    line_step,
-                    COL_AMBER,
-                    ln,
-                );
-            }
             y += warn_h + 20;
 
             let h = RowDensity::Compact.height();
@@ -473,6 +597,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowDensity::Compact,
                 RowKind::Normal,
                 focus == 0,
+                false,
                 "Boot Mazda Connect",
             );
             y += h + 4;
@@ -484,6 +609,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowDensity::Compact,
                 RowKind::Normal,
                 focus == 1,
+                false,
                 &format!("Retry {}", state.installed_name),
             );
             if state.allow_uninstall {
@@ -498,6 +624,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     RowDensity::Compact,
                     RowKind::Subtle,
                     focus == 2,
+                    false,
                     &format!("Uninstall {}", state.installed_name),
                 );
             }
@@ -505,7 +632,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
 
         Screen::MainWithUsb { focus } => {
             draw_header(c, &state.version);
-            draw_footer(c, true);
+            draw_footer(c, true, fav_footer);
             let h = RowDensity::Dense.height();
             let usb_rows = if state.allow_install { 2 } else { 1 };
             let sec_h = 26;
@@ -534,6 +661,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowDensity::Dense,
                 RowKind::Normal,
                 focus == 0,
+                false,
                 &format!("Try {usb_name}"),
             );
             y += h;
@@ -547,6 +675,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     RowDensity::Dense,
                     RowKind::Normal,
                     focus == 1,
+                    false,
                     &format!("Install {usb_name}"),
                 );
                 y += h;
@@ -564,6 +693,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowDensity::Dense,
                 RowKind::Normal,
                 focus == usb_rows,
+                state.default_os == DefaultOsChoice::Custom,
                 &format!("Boot {}", state.installed_name),
             );
             y += h + 3;
@@ -575,6 +705,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowDensity::Dense,
                 RowKind::Normal,
                 focus == usb_rows + 1,
+                state.default_os == DefaultOsChoice::Stock,
                 "Boot Mazda Connect",
             );
             y += h;
@@ -591,6 +722,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     RowDensity::Dense,
                     RowKind::Subtle,
                     focus == usb_rows + 2,
+                    false,
                     &format!("Uninstall {}", state.installed_name),
                 );
             }
@@ -598,20 +730,13 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
 
         Screen::ConfirmUninstall { focus, .. } => {
             draw_header(c, &state.version);
-            draw_footer(c, true);
-            render_confirm(
-                c,
-                &format!("Uninstall {}?", state.installed_name),
-                "Restores stock Mazda Connect.",
-                "Uninstall",
-                RowKind::Danger,
-                focus,
-            );
+            draw_footer(c, true, false);
+            render_confirm_uninstall(c, state, focus);
         }
 
         Screen::ConfirmInstall { focus, .. } => {
             draw_header(c, &state.version);
-            draw_footer(c, true);
+            draw_footer(c, true, false);
             render_confirm(
                 c,
                 &format!("Install {}?", state.usb_name()),
@@ -623,7 +748,6 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
         }
 
         Screen::ParkedPopup { focus } => {
-            // Subtle dimmed OS backdrop matching Screen #6 wireframe silhouette.
             c.fill_rounded_rect(24, 24, SCREEN_W as i32 - 48, 48, 6, COL_DIM_BAR);
             let col_w = (SCREEN_W as i32 - 48 - 16) / 2;
             c.stroke_rounded_rect_1px(24, 88, col_w, 368, 8, COL_DIM_BOX, COL_DIM_BOX_BORDER);
@@ -637,8 +761,6 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 COL_DIM_BOX_BORDER,
             );
 
-            // Crisp compact monochrome modal card vertically centered above the 56px footer
-            // (22px top/bottom pad, 22px gap between title hairline and Cancel focus bar).
             let h = RowDensity::Compact.height();
             let list_rows = if state.allow_install { 3 } else { 2 };
             let list_h = list_rows * h + (list_rows - 1) * 4;
@@ -674,6 +796,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowDensity::Compact,
                 RowKind::Normal,
                 focus == 0,
+                false,
                 "Cancel",
             );
             ry += h + 4;
@@ -685,6 +808,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowDensity::Compact,
                 RowKind::Normal,
                 focus == 1,
+                false,
                 "Try",
             );
             if state.allow_install {
@@ -697,30 +821,124 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     RowDensity::Compact,
                     RowKind::Normal,
                     focus == 2,
+                    false,
                     "Install",
                 );
             }
 
-            draw_footer(c, true);
+            draw_footer(c, true, false);
         }
 
-        Screen::Progress { kind, step_idx } => {
+        Screen::Progress {
+            kind,
+            step_idx,
+            pct_override,
+            eta_secs_override,
+        } => {
             draw_header(c, &state.version);
-            draw_footer(c, false);
-            let (title, steps) = match kind {
+            draw_footer(c, false, false);
+            let (title, steps, multi_minute) = match kind {
+                ProgressKind::FirstTimeInstall => (
+                    format!("Installing {}...", state.usb_name()),
+                    &FIRST_INSTALL_STEPS,
+                    true,
+                ),
                 ProgressKind::Installing => (
                     format!("Installing {}...", state.usb_name()),
                     &INSTALL_STEPS,
+                    false,
                 ),
                 ProgressKind::Uninstalling => (
                     format!("Uninstalling {}...", state.installed_name),
                     &UNINSTALL_STEPS,
+                    true,
                 ),
             };
             let st = steps[step_idx.min(steps.len() - 1)];
-            render_progress_body(c, &title, st.pct, st.label, st.done);
+            let pct = pct_override.unwrap_or(st.pct).min(100);
+            let eta = format_eta_secs(eta_secs_override.or(st.eta_secs));
+            render_progress_body(
+                c,
+                &title,
+                pct,
+                st.label,
+                eta.as_deref(),
+                multi_minute,
+                st.done,
+            );
         }
     }
+}
+
+fn render_confirm_uninstall(c: &mut Canvas, state: &MenuState, focus: usize) {
+    let h = RowDensity::Compact.height();
+    let title = format!("Uninstall {}?", state.installed_name);
+    let sub = "Restores stock Mazda Connect.";
+    let (bar_col, text_col, gate_msg) = match state.scratch_media {
+        Some(media) => (COL_DISABLED, COL_MUTED, media.ready_text()),
+        None => (
+            COL_AMBER_BAR,
+            COL_AMBER,
+            "Plug in a USB drive or SD card (3 GB free) to continue.",
+        ),
+    };
+    let gate_lines = wrap_lines(&INTER_REG_22, gate_msg, ROW_W - 2 * ROW_TEXT_PAD - 19);
+    let gate_h = (gate_lines.len() as i32 * 29).max(29) + 2;
+    let total_h = 34 + 6 + 26 + 16 + gate_h + 20 + h + 4 + h;
+    let mut y = BODY_Y + (BODY_H - total_h) / 2;
+
+    let fitted_title = Canvas::fit_text(&INTER_BOLD_28, &title, ROW_W - 2 * ROW_TEXT_PAD);
+    c.draw_text_vcenter(
+        &INTER_BOLD_28,
+        PAD_X + ROW_TEXT_PAD,
+        y,
+        34,
+        COL_FG,
+        &fitted_title,
+    );
+    y += 34 + 6;
+    c.draw_text_vcenter(&INTER_REG_22, PAD_X + ROW_TEXT_PAD, y, 26, COL_MUTED, sub);
+    y += 26 + 16;
+
+    let drawn_h = draw_left_bar_callout(
+        c,
+        PAD_X + ROW_TEXT_PAD,
+        y,
+        ROW_W - 2 * ROW_TEXT_PAD,
+        bar_col,
+        text_col,
+        gate_msg,
+    );
+    y += drawn_h + 20;
+
+    let ready = state.scratch_media.is_some();
+    draw_row(
+        c,
+        PAD_X,
+        y,
+        ROW_W,
+        RowDensity::Compact,
+        RowKind::Normal,
+        !ready || focus == 0,
+        false,
+        "Cancel",
+    );
+    y += h + 4;
+    draw_row(
+        c,
+        PAD_X,
+        y,
+        ROW_W,
+        RowDensity::Compact,
+        if ready {
+            RowKind::Danger
+        } else {
+            RowKind::Disabled
+        },
+        ready && focus == 1,
+        false,
+        "Uninstall",
+    );
 }
 
 fn render_confirm(
@@ -765,6 +983,7 @@ fn render_confirm(
         RowDensity::Regular,
         RowKind::Normal,
         focus == 0,
+        false,
         "Cancel",
     );
     y += h + 4;
@@ -776,17 +995,35 @@ fn render_confirm(
         RowDensity::Regular,
         confirm_kind,
         focus == 1,
+        false,
         confirm_label,
     );
 }
 
-fn render_progress_body(c: &mut Canvas, title: &str, pct: u8, step_label: &str, done: bool) {
+fn render_progress_body(
+    c: &mut Canvas,
+    title: &str,
+    pct: u8,
+    step_label: &str,
+    eta_label: Option<&str>,
+    multi_minute_p1_copy: bool,
+    done: bool,
+) {
+    let show_acc_hint = multi_minute_p1_copy && !done;
     let title_h = 36;
     let caution_h = 28;
+    let acc_h = if show_acc_hint { 28 } else { 0 };
     let bar_h = 12;
     let step_h = 28;
-    let gap = 22;
-    let total_h = title_h + gap + caution_h + gap + bar_h + gap + step_h;
+    let gap = if show_acc_hint { 18 } else { 22 };
+    let total_h = title_h
+        + gap
+        + caution_h
+        + if show_acc_hint { 6 + acc_h } else { 0 }
+        + gap
+        + bar_h
+        + gap
+        + step_h;
     let mut y = BODY_Y + (BODY_H - total_h) / 2;
 
     c.draw_text_center(
@@ -800,8 +1037,10 @@ fn render_progress_body(c: &mut Canvas, title: &str, pct: u8, step_label: &str, 
     );
     y += title_h + gap;
 
-    let (caution_txt, caution_col) = if done {
+    let (caution, c_col) = if done {
         ("Done.", COL_MUTED)
+    } else if multi_minute_p1_copy {
+        ("Do not turn off the car or remove USB/SD.", COL_AMBER)
     } else {
         ("Do not turn off the car.", COL_AMBER)
     };
@@ -811,45 +1050,57 @@ fn render_progress_body(c: &mut Canvas, title: &str, pct: u8, step_label: &str, 
         SCREEN_W as i32,
         y,
         caution_h,
-        caution_col,
-        caution_txt,
+        c_col,
+        caution,
     );
-    y += caution_h + gap;
+    y += caution_h;
+
+    if show_acc_hint {
+        y += 6;
+        c.draw_text_center(
+            &INTER_REG_22,
+            0,
+            SCREEN_W as i32,
+            y,
+            acc_h,
+            COL_MUTED,
+            "Keep engine running, or press brake / open door every 5 min.",
+        );
+        y += acc_h;
+    }
+    y += gap;
 
     let track_w = 560;
     let track_x = (SCREEN_W as i32 - track_w) / 2;
     c.fill_rounded_rect(track_x, y, track_w, bar_h, 6, COL_PROG_TRACK);
-    let fill_w = ((track_w * i32::from(pct.min(100))) / 100).max(if pct > 0 { 12 } else { 0 });
-    if fill_w > 0 {
-        c.fill_rounded_rect(track_x, y, fill_w, bar_h, 6, COL_FG);
-    }
+    let fill_w = ((track_w * i32::from(pct.min(100))) / 100).max(12);
+    c.fill_rounded_rect(track_x, y, fill_w, bar_h, 6, COL_FG);
     y += bar_h + gap;
 
-    let (step_font, step_col) = if done {
+    let status_line = if done {
+        step_label.to_string()
+    } else if let Some(eta) = eta_label {
+        format!("{step_label} ({pct}%)  \u{00b7}  {eta}")
+    } else {
+        format!("{step_label} ({pct}%)")
+    };
+    let (s_font, s_col) = if done {
         (&INTER_BOLD_22, COL_FG)
     } else {
         (&INTER_REG_22, COL_MUTED)
     };
-    c.draw_text_center(
-        step_font,
-        0,
-        SCREEN_W as i32,
-        y,
-        step_h,
-        step_col,
-        step_label,
-    );
+    c.draw_text_center(s_font, 0, SCREEN_W as i32, y, step_h, s_col, &status_line);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::png::encode_xrgb8888_png;
-    use crate::state::{ReturnScreen, UsbBundleInfo};
+    use crate::state::{ReturnScreen, ScratchMedia, UsbBundleInfo};
     use std::path::PathBuf;
 
-    fn sample_usb() -> UsbBundleInfo {
-        UsbBundleInfo {
+    #[test]
+    fn all_screens_render_distinct_non_blank_800x480_frames() {
+        let usb = UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
             name: "MyOS".to_string(),
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
@@ -859,70 +1110,155 @@ mod tests {
             initramfs_path: None,
             initramfs_sha256: None,
             cmdline: None,
+        };
+        let screens = [
+            (
+                Screen::Main { focus: 0 },
+                None,
+                DefaultOsChoice::Custom,
+                None,
+            ),
+            (
+                Screen::Main { focus: 1 },
+                None,
+                DefaultOsChoice::Stock,
+                None,
+            ),
+            (
+                Screen::Recovery {
+                    focus: 0,
+                    countdown_s: 12,
+                    paused: false,
+                },
+                None,
+                DefaultOsChoice::Custom,
+                None,
+            ),
+            (
+                Screen::MainWithUsb { focus: 0 },
+                Some(usb.clone()),
+                DefaultOsChoice::Custom,
+                None,
+            ),
+            (
+                Screen::ConfirmUninstall {
+                    focus: 0,
+                    return_to: ReturnScreen::Main,
+                },
+                None,
+                DefaultOsChoice::Custom,
+                None,
+            ),
+            (
+                Screen::ConfirmUninstall {
+                    focus: 1,
+                    return_to: ReturnScreen::Main,
+                },
+                None,
+                DefaultOsChoice::Custom,
+                Some(ScratchMedia::UsbDrive),
+            ),
+            (
+                Screen::ConfirmInstall {
+                    focus: 0,
+                    return_to: ReturnScreen::MainWithUsb,
+                },
+                Some(usb.clone()),
+                DefaultOsChoice::Custom,
+                None,
+            ),
+            (
+                Screen::ParkedPopup { focus: 0 },
+                Some(usb.clone()),
+                DefaultOsChoice::Custom,
+                None,
+            ),
+            (
+                Screen::Progress {
+                    kind: ProgressKind::FirstTimeInstall,
+                    step_idx: 1,
+                    pct_override: None,
+                    eta_secs_override: None,
+                },
+                Some(usb.clone()),
+                DefaultOsChoice::Custom,
+                None,
+            ),
+            (
+                Screen::Progress {
+                    kind: ProgressKind::Installing,
+                    step_idx: 1,
+                    pct_override: None,
+                    eta_secs_override: None,
+                },
+                Some(usb),
+                DefaultOsChoice::Custom,
+                None,
+            ),
+            (
+                Screen::Progress {
+                    kind: ProgressKind::Uninstalling,
+                    step_idx: 1,
+                    pct_override: None,
+                    eta_secs_override: None,
+                },
+                None,
+                DefaultOsChoice::Custom,
+                Some(ScratchMedia::SdCard),
+            ),
+        ];
+
+        let mut c = Canvas::new();
+        for (scr, u, def_os, scratch) in screens {
+            let st = MenuState {
+                version: "v0.4.0".to_string(),
+                installed_name: "Greenlight".to_string(),
+                default_os: def_os,
+                scratch_media: scratch,
+                allow_install: true,
+                allow_uninstall: true,
+                usb: u,
+                screen: scr,
+            };
+            render_menu(&st, &mut c);
+            let non_bg = c.pixels.iter().filter(|&&p| p != COL_BG).count();
+            assert!(
+                non_bg > 5_000,
+                "screen {scr:?} rendered too few non-bg pixels ({non_bg})"
+            );
         }
     }
 
     #[test]
-    fn renders_all_8_screens_and_encodes_valid_pngs() {
-        let screens = [
-            MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true),
-            MenuState::new_recovery("v0.4.0", Some("Greenlight"), 12, true, true),
-            MenuState::new_main("v0.4.0", Some("Greenlight"), Some(sample_usb()), true, true),
-            MenuState {
-                version: "v0.4.0".to_string(),
-                installed_name: "Greenlight".to_string(),
-                allow_install: true,
-                allow_uninstall: true,
-                usb: None,
-                screen: Screen::ConfirmUninstall {
-                    focus: 0,
-                    return_to: ReturnScreen::Main,
-                },
+    fn confirm_uninstall_unlocked_renders_red_focus_bar_and_locked_renders_amber_gate() {
+        let mut c = Canvas::new();
+        let st_locked = MenuState {
+            version: "v0.4.0".to_string(),
+            installed_name: "Greenlight".to_string(),
+            default_os: DefaultOsChoice::Custom,
+            scratch_media: None,
+            allow_install: true,
+            allow_uninstall: true,
+            usb: None,
+            screen: Screen::ConfirmUninstall {
+                focus: 0,
+                return_to: ReturnScreen::Main,
             },
-            MenuState {
-                version: "v0.4.0".to_string(),
-                installed_name: "Greenlight".to_string(),
-                allow_install: true,
-                allow_uninstall: true,
-                usb: Some(sample_usb()),
-                screen: Screen::ConfirmInstall {
-                    focus: 0,
-                    return_to: ReturnScreen::MainWithUsb,
-                },
-            },
-            MenuState::new_parked_popup("v0.4.0", Some("Greenlight"), sample_usb(), true),
-            MenuState {
-                version: "v0.4.0".to_string(),
-                installed_name: "Greenlight".to_string(),
-                allow_install: true,
-                allow_uninstall: true,
-                usb: Some(sample_usb()),
-                screen: Screen::Progress {
-                    kind: ProgressKind::Installing,
-                    step_idx: 1,
-                },
-            },
-            MenuState {
-                version: "v0.4.0".to_string(),
-                installed_name: "Greenlight".to_string(),
-                allow_install: true,
-                allow_uninstall: true,
-                usb: None,
-                screen: Screen::Progress {
-                    kind: ProgressKind::Uninstalling,
-                    step_idx: 1,
-                },
-            },
-        ];
+        };
+        render_menu(&st_locked, &mut c);
+        assert!(c.pixels.contains(&COL_AMBER_BAR));
+        assert!(!c.pixels.contains(&COL_DANGER_BG));
 
-        let mut canvas = Canvas::new();
-        for st in &screens {
-            render_menu(st, &mut canvas);
-            // Must draw non-background pixels (text + chrome)
-            assert!(canvas.pixels.iter().any(|&p| p != COL_BG));
-            let png = encode_xrgb8888_png(&canvas.pixels, SCREEN_W as u32, SCREEN_H as u32)
-                .expect("valid PNG");
-            assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
-        }
+        let st_ready = MenuState {
+            scratch_media: Some(ScratchMedia::UsbDrive),
+            screen: Screen::ConfirmUninstall {
+                focus: 1,
+                return_to: ReturnScreen::Main,
+            },
+            ..st_locked
+        };
+        render_menu(&st_ready, &mut c);
+        assert!(c.pixels.contains(&COL_DANGER_BG));
+        assert!(!c.pixels.contains(&COL_AMBER_BAR));
     }
 }

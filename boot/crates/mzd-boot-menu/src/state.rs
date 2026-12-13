@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pure-safe Commander-only state machine for `mzd-boot` (Screens 1..6, 8, 9).
+//! Pure-safe Commander-only state machine for `mzd-boot` (Screens 1..10, Path A).
 //!
 //! Strictly matches the approved minimalist monochrome visual spec:
 //! - Standard `Cancel`-default 2-step confirmation screens (never accidental destructive clicks)
+//! - Mazda physical `★` Favorites button (`VIP 0x00b6`) toggles power-on default OS (`Custom`/`Stock`)
+//! - Option 2A live USB/SD scratch gate (`>= 3 GiB` writable) on `ConfirmUninstall`
 //! - Consistent `Uninstall` verb and `Overwrites <Name>.` install subtitle
 //! - Live USB hotplug keeps `Uninstall <Name>` visible
-//! - Calm progress screens lock all Commander inputs while flashing
+//! - Calm progress screens with real `%`, dynamic ETA, and ACC-shutoff guidance lock all inputs
 
 #![forbid(unsafe_code)]
 
@@ -84,6 +86,29 @@ pub fn format_os_label(name: Option<&str>, version: Option<&str>) -> String {
     }
 }
 
+/// Power-on default OS selection toggled via the Mazda physical `★` Favorites button (`VIP 0x00b6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultOsChoice {
+    Custom,
+    Stock,
+}
+
+/// Writable removable scratch medium (`>= 3 GiB` free) detected for Option 2A Uninstall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScratchMedia {
+    UsbDrive,
+    SdCard,
+}
+
+impl ScratchMedia {
+    pub const fn ready_text(self) -> &'static str {
+        match self {
+            Self::UsbDrive => "USB drive ready (will not erase your files)",
+            Self::SdCard => "SD card ready (will not erase your files)",
+        }
+    }
+}
+
 /// Verified USB OS bundle currently plugged in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbBundleInfo {
@@ -107,56 +132,102 @@ pub enum ReturnScreen {
     ParkedPopup,
 }
 
-/// Active calm monochrome progress screen (`Screen 8` / `Screen 9`).
+/// Active calm monochrome progress screen (`Screen 8` / `Screen 9` / `Screen 10`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressKind {
+    /// First-time Path A install (multi-minute `p1` shrink/restore with USB/SD).
+    FirstTimeInstall,
+    /// Fast thrash-free Path A A/B OS swap / update (`~5–15 s`, zero `p1` touch).
     Installing,
+    /// Option 2A full Uninstall (multi-minute `p1` restore with USB/SD).
     Uninstalling,
 }
 
-/// Progress step index (`0 = Verifying 25%`, `1 = Installing/Uninstalling 64%`, `2 = Restarting 100%`).
+/// Progress step index (`0 = Verifying 25%`, `1 = active work`, `2 = Restarting 100%`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProgressStep {
     pub pct: u8,
     pub label: &'static str,
+    pub eta_secs: Option<u16>,
     pub done: bool,
 }
 
-pub const INSTALL_STEPS: [ProgressStep; 3] = [
+pub const FIRST_INSTALL_STEPS: [ProgressStep; 3] = [
     ProgressStep {
-        pct: 25,
-        label: "Verifying",
+        pct: 22,
+        label: "Backing up Mazda system",
+        eta_secs: Some(150),
         done: false,
     },
     ProgressStep {
         pct: 64,
-        label: "Installing",
+        label: "Restoring Mazda system",
+        eta_secs: Some(90),
         done: false,
     },
     ProgressStep {
         pct: 100,
         label: "Restarting",
+        eta_secs: None,
+        done: true,
+    },
+];
+
+pub const INSTALL_STEPS: [ProgressStep; 3] = [
+    ProgressStep {
+        pct: 25,
+        label: "Verifying",
+        eta_secs: None,
+        done: false,
+    },
+    ProgressStep {
+        pct: 64,
+        label: "Installing",
+        eta_secs: Some(15),
+        done: false,
+    },
+    ProgressStep {
+        pct: 100,
+        label: "Restarting",
+        eta_secs: None,
         done: true,
     },
 ];
 
 pub const UNINSTALL_STEPS: [ProgressStep; 3] = [
     ProgressStep {
-        pct: 25,
-        label: "Verifying",
+        pct: 22,
+        label: "Backing up Mazda system",
+        eta_secs: Some(150),
         done: false,
     },
     ProgressStep {
         pct: 64,
-        label: "Uninstalling",
+        label: "Restoring Mazda system",
+        eta_secs: Some(90),
         done: false,
     },
     ProgressStep {
         pct: 100,
         label: "Restarting",
+        eta_secs: None,
         done: true,
     },
 ];
+
+/// Format dynamic ETA cleanly from seconds remaining (never hardcodes "2-4 min").
+pub fn format_eta_secs(eta_secs: Option<u16>) -> Option<String> {
+    let s = eta_secs?;
+    if s == 0 {
+        return None;
+    }
+    if s < 45 {
+        Some("Less than 1 min remaining".to_string())
+    } else {
+        let mins = s.div_ceil(60);
+        Some(format!("About {mins} min remaining"))
+    }
+}
 
 /// Current visible `mzd-boot` screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,7 +242,7 @@ pub enum Screen {
     },
     /// Screen 3: Main menu with live USB OS stick plugged in (keeps `Uninstall <Name>` visible).
     MainWithUsb { focus: usize },
-    /// Screen 4: Confirm Uninstall (`Cancel` focused by default -> `Uninstall`).
+    /// Screen 4: Confirm Uninstall (`Cancel` focused by default -> `Uninstall`, gated by 3 GB USB/SD).
     ConfirmUninstall {
         focus: usize,
         return_to: ReturnScreen,
@@ -183,8 +254,13 @@ pub enum Screen {
     },
     /// Screen 6: Hosted parked USB popup (`Cancel` focused by default, `Try`, optional `Install`).
     ParkedPopup { focus: usize },
-    /// Screen 8 / 9: Calm monochrome progress (all inputs locked).
-    Progress { kind: ProgressKind, step_idx: usize },
+    /// Screen 8 / 9 / 10: Calm monochrome progress (all inputs locked).
+    Progress {
+        kind: ProgressKind,
+        step_idx: usize,
+        pct_override: Option<u8>,
+        eta_secs_override: Option<u16>,
+    },
 }
 
 /// Strictly Commander-knob-only input events (zero touch events exist).
@@ -197,10 +273,14 @@ pub enum MenuInput {
     OkPress,
     OkRelease,
     Back,
+    /// Mazda physical `★` Favorites button (`VIP 0x00b6`, toggles default OS on bootable rows).
+    Favorite,
     Preempt,
     Tick1s,
     UsbInserted(Box<UsbBundleInfo>),
     UsbRemoved,
+    /// Live removable USB/SD (`>= 3 GiB` writable) scratch media change for Option 2A Uninstall.
+    ScratchMediaChanged(Option<ScratchMedia>),
 }
 
 /// Parse a single ASCII byte from `--stdin-keys` hosted mode.
@@ -214,6 +294,7 @@ pub fn parse_stdin_key_byte(b: u8) -> Option<MenuInput> {
         b'p' | b'P' => Some(MenuInput::OkPress),
         b'o' | b'O' => Some(MenuInput::OkRelease),
         b'b' | b'B' => Some(MenuInput::Back),
+        b'f' | b'F' | b'*' => Some(MenuInput::Favorite),
         b'q' | b'Q' => Some(MenuInput::Preempt),
         b' ' | b'\r' | b'\n' | b'\t' => None,
         _ => None,
@@ -229,6 +310,8 @@ pub enum MenuAction {
     TryUsb(Box<UsbBundleInfo>),
     InstallUsb(Box<UsbBundleInfo>),
     UninstallStock,
+    /// User toggled the power-on default OS via `★` Favorites; persist to `boot-state.toml` and stay in menu!
+    PersistDefaultOs(DefaultOsChoice),
     Dismiss,
     Preempted,
 }
@@ -238,6 +321,8 @@ pub enum MenuAction {
 pub struct MenuState {
     pub version: String,
     pub installed_name: String,
+    pub default_os: DefaultOsChoice,
+    pub scratch_media: Option<ScratchMedia>,
     pub allow_install: bool,
     pub allow_uninstall: bool,
     pub usb: Option<UsbBundleInfo>,
@@ -260,6 +345,8 @@ impl MenuState {
         Self {
             version: version.into(),
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
+            default_os: DefaultOsChoice::Custom,
+            scratch_media: None,
             allow_install,
             allow_uninstall,
             usb,
@@ -277,6 +364,8 @@ impl MenuState {
         Self {
             version: version.into(),
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
+            default_os: DefaultOsChoice::Custom,
+            scratch_media: None,
             allow_install,
             allow_uninstall,
             usb: None,
@@ -297,6 +386,8 @@ impl MenuState {
         Self {
             version: version.into(),
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
+            default_os: DefaultOsChoice::Custom,
+            scratch_media: None,
             allow_install,
             allow_uninstall: false,
             usb: Some(usb),
@@ -310,6 +401,20 @@ impl MenuState {
             .map(|u| u.name.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_USB_NAME)
+    }
+
+    /// True iff the currently focused row supports the Mazda `★` Favorites default toggle
+    /// (`Boot <Name>` or `Boot Mazda Connect` on `Main` / `MainWithUsb`), controlling whether
+    /// the contextual footer displays `★ Default`.
+    pub fn focus_supports_favorite_default(&self) -> bool {
+        match self.screen {
+            Screen::Main { focus } => focus == 0 || focus == 1,
+            Screen::MainWithUsb { focus } => {
+                let usb_rows = if self.allow_install { 2 } else { 1 };
+                focus == usb_rows || focus == usb_rows + 1
+            }
+            _ => false,
+        }
     }
 
     /// Number of selectable rows on the current screen.
@@ -328,7 +433,15 @@ impl MenuState {
                 let uninst_rows = usize::from(self.allow_uninstall);
                 usb_rows + sys_rows + uninst_rows
             }
-            Screen::ConfirmUninstall { .. } | Screen::ConfirmInstall { .. } => 2,
+            Screen::ConfirmUninstall { .. } => {
+                // Option 2A gate: Uninstall row is disabled until 3 GB writable USB/SD is ready!
+                if self.scratch_media.is_some() {
+                    2
+                } else {
+                    1
+                }
+            }
+            Screen::ConfirmInstall { .. } => 2,
             Screen::ParkedPopup { .. } => {
                 if self.allow_install {
                     3
@@ -375,6 +488,19 @@ impl MenuState {
         match input {
             MenuInput::Preempt => MenuAction::Preempted,
             MenuInput::OkRelease => MenuAction::None,
+            MenuInput::ScratchMediaChanged(media) => {
+                self.scratch_media = media;
+                if let Screen::ConfirmUninstall { focus, return_to } = self.screen {
+                    if media.is_none() && focus > 0 {
+                        // Immediately clamp focus back to Cancel if scratch drive is unplugged!
+                        self.screen = Screen::ConfirmUninstall {
+                            focus: 0,
+                            return_to,
+                        };
+                    }
+                }
+                MenuAction::None
+            }
             MenuInput::Tick1s => {
                 if let Screen::Recovery {
                     focus,
@@ -432,9 +558,35 @@ impl MenuState {
                 self.rotate(-1);
                 MenuAction::None
             }
+            MenuInput::Favorite => self.handle_favorite(),
             MenuInput::Back => self.handle_back(),
             MenuInput::OkPress => self.handle_ok(),
         }
+    }
+
+    fn handle_favorite(&mut self) -> MenuAction {
+        let target = match self.screen {
+            Screen::Main { focus: 0 } => Some(DefaultOsChoice::Custom),
+            Screen::Main { focus: 1 } => Some(DefaultOsChoice::Stock),
+            Screen::MainWithUsb { focus } => {
+                let usb_rows = if self.allow_install { 2 } else { 1 };
+                if focus == usb_rows {
+                    Some(DefaultOsChoice::Custom)
+                } else if focus == usb_rows + 1 {
+                    Some(DefaultOsChoice::Stock)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(choice) = target {
+            if self.default_os != choice {
+                self.default_os = choice;
+                return MenuAction::PersistDefaultOs(choice);
+            }
+        }
+        MenuAction::None
     }
 
     fn rotate(&mut self, delta: isize) {
@@ -454,7 +606,11 @@ impl MenuState {
             },
             Screen::MainWithUsb { focus } => Screen::MainWithUsb { focus: step(focus) },
             Screen::ConfirmUninstall { focus, return_to } => Screen::ConfirmUninstall {
-                focus: step(focus),
+                focus: if self.scratch_media.is_some() {
+                    step(focus)
+                } else {
+                    0
+                },
                 return_to,
             },
             Screen::ConfirmInstall { focus, return_to } => Screen::ConfirmInstall {
@@ -484,7 +640,10 @@ impl MenuState {
                 };
                 MenuAction::None
             }
-            Screen::Main { .. } | Screen::MainWithUsb { .. } => MenuAction::BootInstalled,
+            Screen::Main { .. } | Screen::MainWithUsb { .. } => match self.default_os {
+                DefaultOsChoice::Custom => MenuAction::BootInstalled,
+                DefaultOsChoice::Stock => MenuAction::BootStock,
+            },
             Screen::Progress { .. } => MenuAction::None,
         }
     }
@@ -546,13 +705,15 @@ impl MenuState {
                 }
             }
             Screen::ConfirmUninstall { focus, return_to } => {
-                if focus == 0 {
+                if focus == 0 || self.scratch_media.is_none() {
                     self.return_to_screen(return_to);
                     MenuAction::None
                 } else {
                     self.screen = Screen::Progress {
                         kind: ProgressKind::Uninstalling,
                         step_idx: 0,
+                        pct_override: None,
+                        eta_secs_override: None,
                     };
                     MenuAction::UninstallStock
                 }
@@ -565,6 +726,8 @@ impl MenuState {
                     self.screen = Screen::Progress {
                         kind: ProgressKind::Installing,
                         step_idx: 0,
+                        pct_override: None,
+                        eta_secs_override: None,
                     };
                     MenuAction::InstallUsb(Box::new(usb))
                 } else {
@@ -593,6 +756,7 @@ impl MenuState {
             Screen::Progress { .. } => MenuAction::None,
         }
     }
+
     /// Apply one input event while enforcing the FMVSS 111 Reverse interlock:
     /// if Reverse gear is engaged and the event would trigger a flash or kexec action
     /// (`BootStock`, `TryUsb`, `InstallUsb`, `UninstallStock`), roll back any transition into
@@ -609,6 +773,7 @@ impl MenuState {
                 act,
                 MenuAction::None
                     | MenuAction::BootInstalled
+                    | MenuAction::PersistDefaultOs(_)
                     | MenuAction::Dismiss
                     | MenuAction::Preempted
             )
@@ -639,13 +804,40 @@ mod tests {
     }
 
     #[test]
-    fn confirm_uninstall_defaults_to_cancel_and_locks_progress() {
+    fn favorites_star_toggles_default_os_on_bootable_rows_only() {
         let mut st = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
-        assert_eq!(st.screen, Screen::Main { focus: 0 });
-        assert_eq!(st.handle_input(MenuInput::RotateCw), MenuAction::None);
-        assert_eq!(st.handle_input(MenuInput::RotateCw), MenuAction::None);
-        assert_eq!(st.screen, Screen::Main { focus: 2 });
-        assert_eq!(st.handle_input(MenuInput::OkPress), MenuAction::None);
+        assert_eq!(st.default_os, DefaultOsChoice::Custom);
+        assert!(st.focus_supports_favorite_default());
+
+        // Focus 1 = Boot Mazda Connect -> ★ switches default to Stock and returns PersistDefaultOs
+        st.handle_input(MenuInput::RotateCw);
+        assert!(st.focus_supports_favorite_default());
+        assert_eq!(
+            st.handle_input(MenuInput::Favorite),
+            MenuAction::PersistDefaultOs(DefaultOsChoice::Stock)
+        );
+        assert_eq!(st.default_os, DefaultOsChoice::Stock);
+
+        // Focus 2 = Uninstall -> footer hides ★ Default and pressing ★ is a no-op
+        st.handle_input(MenuInput::RotateCw);
+        assert!(!st.focus_supports_favorite_default());
+        assert_eq!(st.handle_input(MenuInput::Favorite), MenuAction::None);
+        assert_eq!(st.default_os, DefaultOsChoice::Stock);
+
+        // Focus 0 = Boot Greenlight -> ★ switches default back to Custom
+        st.handle_input(MenuInput::RotateCw);
+        assert_eq!(
+            st.handle_input(MenuInput::Favorite),
+            MenuAction::PersistDefaultOs(DefaultOsChoice::Custom)
+        );
+        assert_eq!(st.default_os, DefaultOsChoice::Custom);
+    }
+
+    #[test]
+    fn confirm_uninstall_gates_on_3gb_scratch_media_and_unlocks_live() {
+        let mut st = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
+        st.handle_input(MenuInput::RotateCcw); // focus 2 (Uninstall)
+        st.handle_input(MenuInput::OkPress);
         assert_eq!(
             st.screen,
             Screen::ConfirmUninstall {
@@ -653,25 +845,54 @@ mod tests {
                 return_to: ReturnScreen::Main
             }
         );
-        // Pressing OK immediately cancels cleanly (Cancel is default!).
-        assert_eq!(st.handle_input(MenuInput::OkPress), MenuAction::None);
-        assert_eq!(st.screen, Screen::Main { focus: 0 });
 
-        // Navigate back -> Rotate CW to Uninstall -> OK triggers UninstallStock and locks inputs.
-        st.handle_input(MenuInput::RotateCcw); // wraps to row 2
-        st.handle_input(MenuInput::OkPress);
-        st.handle_input(MenuInput::RotateCw); // focus = 1 (Uninstall)
+        // Without 3 GB USB/SD scratch media: Uninstall is disabled & focus clamps to 0 (Cancel)!
+        assert_eq!(st.row_count(), 1);
+        st.handle_input(MenuInput::RotateCw);
+        assert_eq!(
+            st.screen,
+            Screen::ConfirmUninstall {
+                focus: 0,
+                return_to: ReturnScreen::Main
+            }
+        );
+
+        // Plug in writable 3 GB USB drive -> unlocks live!
+        st.handle_input(MenuInput::ScratchMediaChanged(Some(ScratchMedia::UsbDrive)));
+        assert_eq!(st.row_count(), 2);
+        st.handle_input(MenuInput::RotateCw);
+        assert_eq!(
+            st.screen,
+            Screen::ConfirmUninstall {
+                focus: 1,
+                return_to: ReturnScreen::Main
+            }
+        );
+
+        // Unplug USB before pressing OK -> immediately clamps focus back to Cancel!
+        st.handle_input(MenuInput::ScratchMediaChanged(None));
+        assert_eq!(
+            st.screen,
+            Screen::ConfirmUninstall {
+                focus: 0,
+                return_to: ReturnScreen::Main
+            }
+        );
+
+        // Plug SD card -> rotate to Uninstall -> OK triggers UninstallStock & locks inputs!
+        st.handle_input(MenuInput::ScratchMediaChanged(Some(ScratchMedia::SdCard)));
+        st.handle_input(MenuInput::RotateCw);
         assert_eq!(
             st.handle_input(MenuInput::OkPress),
             MenuAction::UninstallStock
         );
-        assert_eq!(
+        assert!(matches!(
             st.screen,
             Screen::Progress {
                 kind: ProgressKind::Uninstalling,
-                step_idx: 0
+                ..
             }
-        );
+        ));
         assert_eq!(st.handle_input(MenuInput::Back), MenuAction::None);
         assert_eq!(st.handle_input(MenuInput::Preempt), MenuAction::None);
     }
@@ -709,7 +930,7 @@ mod tests {
         assert_eq!(st.installed_name, DEFAULT_INSTALLED_NAME);
         st.handle_input(MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))));
         assert_eq!(st.screen, Screen::MainWithUsb { focus: 0 });
-        assert_eq!(st.row_count(), 5); // Try, Install, Boot Custom OS, Boot Mazda Connect, Uninstall Custom OS
+        assert_eq!(st.row_count(), 5);
         st.handle_input(MenuInput::UsbRemoved);
         assert_eq!(st.screen, Screen::Main { focus: 0 });
 
@@ -747,12 +968,10 @@ mod tests {
             true,
             true,
         );
-        // Combined <Name> <Version> up to 57 chars must not be truncated at 32 chars!
         assert_eq!(
             st.installed_name,
             "VeryLongCustomOperatingSystemName 0.5.0-rc1"
         );
-        // Double-version guard: pre-formatted name containing version must not duplicate version.
         assert_eq!(
             format_os_label(Some("Greenlight 0.5.0"), Some("0.5.0")),
             "Greenlight 0.5.0"
@@ -762,7 +981,6 @@ mod tests {
             "Greenlight 0.5.0"
         );
         assert_eq!(format_os_label(None, None), "<unnamed>");
-        // Navigate to Install -> ConfirmInstall -> RotateCw to Install
         st.handle_input(MenuInput::RotateCw); // row 1 = Install
         st.handle_input(MenuInput::OkPress);
         st.handle_input(MenuInput::RotateCw); // focus 1 = Install
@@ -786,7 +1004,6 @@ mod tests {
                 return_to: ReturnScreen::MainWithUsb
             }
         );
-        // User can still press Back cleanly!
         assert_eq!(
             st.handle_input_with_reverse_guard(MenuInput::Back, true),
             MenuAction::None

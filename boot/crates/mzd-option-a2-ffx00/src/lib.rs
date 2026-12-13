@@ -23,9 +23,12 @@ pub mod cpio;
 pub mod fb_progress;
 pub mod fb_progress_font;
 pub mod mzf1;
+pub mod path_a;
 pub mod pid1_helper;
 pub mod preflight;
+pub mod scratch;
 pub mod sha256;
+pub mod tar_stream;
 
 use crate::sha256::{Digest, Sha256};
 use std::fmt;

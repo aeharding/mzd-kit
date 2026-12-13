@@ -1,0 +1,1576 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Path A (`mmcblk0p3` `550 MiB–2.0 GiB` internal OS partition + standalone `mzd-boot` ONLY
+//! in `/dev/ffx00` + Option 2A USB/SD scratch Uninstall) orchestration engine.
+//!
+//! Covers:
+//! 1. **First-time Install & Power-Cut Resume:** Streams `p1` to FAT32-safe
+//!    `MZD_RECOVERY/p1-backup.tar` + SHA-256 verify (`0` car writes) -> patches MBR -> `mkfs.relfs`
+//!    shrunk `p1` -> extracts `.tar` + `fsck.relfs` + 100% readback SHA-256 -> formats `p3` `ext4`
+//!    -> archives factory backups & populates Slot A -> flashes `mzd-boot` via 3-step Stock-first
+//!    rule -> deletes `MZD_RECOVERY/` ONLY after `Completed`.
+//! 2. **Thrash-Free A/B OS Swap (`~5–15 s`):** Never touches `p1` or MBR; writes strictly to
+//!    inactive `slots/{a,b}` on `p3`, SHA-256 verifies, optionally updates `mzd-boot` via 3-step
+//!    Stock-first rule (skipping `/dev/ffx00` completely if SHA-256 matches!), and flips
+//!    `boot-state.toml` (`default_os = custom`) LAST.
+//! 3. **Strict Option 2A Uninstall & Power-Cut Resume:**
+//!    (1) Stream `p1` -> `MZD_RECOVERY/p1-backup.tar` + SHA-256 verify (`0` car writes),
+//!    (2) Restore factory `/dev/ffx00` Sector 0 FIRST,
+//!    (3) Clear `/dev/ffx00` tail `8,192..44,680` to `0xFE`,
+//!    (4) Restore exact `512 B` factory MBR & verify,
+//!    (5) `mkfs.relfs` full `p1` + extract `.tar` + `fsck.relfs` + 100% readback SHA-256 verify,
+//!    (6) Scrub `mmcblk0boot1` to factory fill (`PARTITION_ACCESS=0`),
+//!    (7) Remove `MZD_RECOVERY/` ONLY after every step passes!
+
+use crate::mzf1::{resolve_factory_sector0_with_fallback, scrub_boot1_to_factory_fill};
+use crate::scratch::{ScratchMediaKind, probe_scratch_directory};
+use crate::sha256::{Digest, Sha256};
+use crate::tar_stream::{
+    archive_dir_to_tar, extract_tar_to_dir, hash_dir_tree, measure_dir_tree, verify_tar_file_sha256,
+};
+use crate::{
+    OptionA2Error, RevertOptions, SECTOR_SIZE, SplitInstallOptions, WriteSafetyAuth,
+    install_split_toob, revert_to_factory_from_bytes, validate_factory_sector0,
+    write_atomic_regular_backup,
+};
+use mzd_boot_layout::boot_state::{
+    BOOT_STATE_REL_PATH, BootState, DefaultOs, FACTORY_MBR_REL_PATH, FACTORY_SECTOR0_REL_PATH,
+    SlotBootMode, SlotId, SlotMetadata, load_boot_state, save_boot_state_atomic,
+};
+use mzd_boot_layout::recovery::{
+    MzdBootOverwritePlan, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RECOVERY_MBR_FILE,
+    RECOVERY_P1_TAR_FILE, RECOVERY_SECTOR0_FILE, RecoveryJournal, RecoveryOperation, RecoveryStage,
+    ResumeStep, load_recovery_journal, plan_mzd_boot_overwrite, plan_resume_steps,
+    save_recovery_journal_atomic,
+};
+use mzd_boot_layout::{
+    DiskGeometry, ShrinkPolicy, parse_factory_mbr_sector, patch_mbr_sector, plan_factory_revert,
+    plan_install,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// High-level Path A progress phase reported to `/dev/fb0` or CLI callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAProgressPhase {
+    Verifying,
+    BackingUpMazda,
+    UpdatingStorage,
+    RestoringMazda,
+    InstallingOs,
+    UpdatingBootloader,
+    Finalizing,
+    Done,
+}
+
+impl PathAProgressPhase {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Verifying => "Verifying",
+            Self::BackingUpMazda => "Backing up Mazda system",
+            Self::UpdatingStorage => "Preparing storage",
+            Self::RestoringMazda => "Restoring Mazda system",
+            Self::InstallingOs => "Installing system",
+            Self::UpdatingBootloader => "Updating bootloader",
+            Self::Finalizing => "Finishing up",
+            Self::Done => "Restarting",
+        }
+    }
+}
+
+/// Format a real dynamic ETA string from measured throughput (never hardcodes "2-4 min").
+pub fn format_dynamic_eta(done_bytes: u64, total_bytes: u64, elapsed_secs: f64) -> Option<String> {
+    if total_bytes == 0 || done_bytes == 0 || elapsed_secs < 1.5 {
+        return None;
+    }
+    if done_bytes >= total_bytes {
+        return Some("Finishing up...".to_string());
+    }
+    let rate = (done_bytes as f64) / elapsed_secs;
+    if rate <= 1.0 {
+        return None;
+    }
+    let rem_s = (((total_bytes - done_bytes) as f64) / rate).ceil() as u64;
+    if rem_s < 45 {
+        Some("Less than 1 min remaining".to_string())
+    } else {
+        let mins = rem_s.div_ceil(60);
+        Some(format!("About {mins} min remaining"))
+    }
+}
+
+/// Low-level hardware / loopback / offline-test operations for Path A storage transitions.
+pub trait PathAOps {
+    fn disk_geometry(&self) -> DiskGeometry;
+    fn read_mbr(&self) -> Result<[u8; 512], OptionA2Error>;
+    fn write_mbr_and_verify(&mut self, mbr: &[u8; 512]) -> Result<(), OptionA2Error>;
+    fn p1_dir(&self) -> &Path;
+    fn p3_dir(&self) -> &Path;
+    fn format_and_mount_p1(&mut self, new_p1_sectors: u64) -> Result<(), OptionA2Error>;
+    fn fsck_p1(&mut self) -> Result<(), OptionA2Error>;
+    fn format_and_mount_p3(&mut self, p3_sectors: u64) -> Result<(), OptionA2Error>;
+    fn ffx00_path(&self) -> &Path;
+    fn boot1_path(&self) -> Option<&Path>;
+    fn write_auth(&self) -> WriteSafetyAuth;
+    fn on_progress(
+        &mut self,
+        _phase: PathAProgressPhase,
+        _pct: u8,
+        _eta: Option<&str>,
+        _multi_minute_p1_copy: bool,
+    ) {
+    }
+}
+
+/// Standalone `mzd-boot` Split-TOOB payload staged into `/dev/ffx00` tail (`~5.5–6 MiB`).
+#[derive(Debug, Clone)]
+pub struct MzdBootPayloadSpec {
+    pub kernel_zimage_dtb: PathBuf,
+    pub initramfs_cpio: PathBuf,
+    pub cmdline: String,
+    pub expected_stock_sha256: Option<Digest>,
+}
+
+/// OS payload to install into a `mmcblk0p3` A/B slot (`slots/a` or `slots/b`).
+#[derive(Debug, Clone)]
+pub struct SlotOsInstallSpec {
+    pub os_name: String,
+    pub os_version: Option<String>,
+    pub boot_mode: SlotBootMode,
+    /// Directory containing the OS rootfs tree (copied cleanly into `slots/<id>/rootfs`).
+    pub rootfs_source_dir: PathBuf,
+    /// Optional distinct kernel/dtb/initramfs for `SlotBootMode::Kexec` third-party OSes.
+    pub kexec_kernel: Option<PathBuf>,
+    pub kexec_dtb: Option<PathBuf>,
+    pub kexec_initramfs: Option<PathBuf>,
+    pub cmdline: Option<String>,
+}
+
+/// Report returned by [`install_mzd_boot_three_step_stock_first`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MzdBootFlashReport {
+    pub skipped_identical: bool,
+    pub step1_reverted_to_stock_first: bool,
+    pub mzd_boot_sha256: String,
+}
+
+/// Compute a deterministic SHA-256 fingerprint of a standalone `mzd-boot` Split-TOOB payload.
+pub fn compute_mzd_boot_payload_sha256(spec: &MzdBootPayloadSpec) -> Result<Digest, OptionA2Error> {
+    let k_bytes = fs::read(&spec.kernel_zimage_dtb).map_err(|e| {
+        OptionA2Error::Io(format!(
+            "read mzd-boot kernel {}: {e}",
+            spec.kernel_zimage_dtb.display()
+        ))
+    })?;
+    let ir_bytes = fs::read(&spec.initramfs_cpio).map_err(|e| {
+        OptionA2Error::Io(format!(
+            "read mzd-boot initramfs {}: {e}",
+            spec.initramfs_cpio.display()
+        ))
+    })?;
+    let mut h = Sha256::new();
+    h.update(b"MZD_BOOT_SPLIT_V1\0");
+    h.update(&(k_bytes.len() as u64).to_le_bytes());
+    h.update(&k_bytes);
+    h.update(&(ir_bytes.len() as u64).to_le_bytes());
+    h.update(&ir_bytes);
+    h.update(spec.cmdline.as_bytes());
+    Ok(h.finalize())
+}
+
+/// Power-cut-safe arbitrary `mzd-boot` version overwrite (3-step Stock-first rule):
+/// - If `installed_mzd_boot_sha256` already equals the target payload SHA-256: skips `/dev/ffx00`
+///   completely (`0` NAND writes!).
+/// - Otherwise:
+///   1. Flip `/dev/ffx00` Sector 0 back to factory Stock FIRST (`~1 ms`) if currently non-Stock,
+///      so a power cut during Step 2 always cold-boots unmodified Stock `3.0.35`.
+///   2. Write + readback-SHA-256-verify the new standalone `mzd-boot` tail (`8,192..44,680`) and
+///      untouched Stock `1..=7,788`.
+///   3. Flip `/dev/ffx00` Sector 0 to the new `mzd-boot` LAST (`~1 ms`)!
+pub fn install_mzd_boot_three_step_stock_first(
+    ffx00_target: &Path,
+    factory_sector0: &[u8; SECTOR_SIZE],
+    installed_mzd_boot_sha256: Option<&str>,
+    payload: &MzdBootPayloadSpec,
+    boot1_path: Option<&Path>,
+    auth: WriteSafetyAuth,
+) -> Result<MzdBootFlashReport, OptionA2Error> {
+    validate_factory_sector0(factory_sector0)?;
+    let target_digest = compute_mzd_boot_payload_sha256(payload)?;
+    let target_hex = target_digest.to_string();
+
+    let plan = plan_mzd_boot_overwrite(installed_mzd_boot_sha256, &target_hex)
+        .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+
+    if let MzdBootOverwritePlan::SkipIdentical { sha256 } = plan {
+        return Ok(MzdBootFlashReport {
+            skipped_identical: true,
+            step1_reverted_to_stock_first: false,
+            mzd_boot_sha256: sha256,
+        });
+    }
+
+    // Read current Sector 0 of `/dev/ffx00` to see if Step 1 Stock-first flip is needed.
+    let current_s0 = read_prefix_512(ffx00_target)?;
+    let mut step1_reverted = false;
+    if current_s0 != *factory_sector0 {
+        // STEP 1: Flip Sector 0 back to factory Stock FIRST (~1 ms, zero tail erase yet!)
+        revert_to_factory_from_bytes(
+            ffx00_target,
+            factory_sector0,
+            &RevertOptions {
+                expected_stock_sha256: payload.expected_stock_sha256,
+                restore_erased_fill: false,
+                boot1_path: None,
+                scrub_boot1: false,
+                dry_run: false,
+                auth,
+            },
+        )?;
+        step1_reverted = true;
+    }
+
+    // Write verified factory Sector 0 to a private temp file for `install_split_toob`
+    let tmp_s0 = std::env::temp_dir().join(format!(
+        "mzd-boot-s0-{}-{}.bin",
+        std::process::id(),
+        &target_hex[..12]
+    ));
+    write_atomic_regular_backup(&tmp_s0, factory_sector0)?;
+
+    // STEP 2 + STEP 3: `install_split_toob` writes tail FIRST, SHA-256 readback-verifies every
+    // tail sector & untouched Stock 1..=7,788, updates/preserves MZF1 on boot1, and commits
+    // Sector 0 LAST!
+    let res = install_split_toob(
+        ffx00_target,
+        &payload.kernel_zimage_dtb,
+        &payload.initramfs_cpio,
+        &tmp_s0,
+        &SplitInstallOptions {
+            cmdline: payload.cmdline.clone(),
+            expected_stock_sha256: payload.expected_stock_sha256,
+            expected_kernel_sha256: None,
+            expected_initramfs_sha256: None,
+            embed_stock_cpio: true,
+            backup_stock_out: None,
+            boot1_path: boot1_path.map(Path::to_path_buf),
+            allow_upgrade_from_option_a2: true,
+            require_clean_canvas: false,
+            stage_a_only: false,
+            dry_run: false,
+            auth,
+        },
+    );
+    let _ = fs::remove_file(&tmp_s0);
+    res?;
+
+    Ok(MzdBootFlashReport {
+        skipped_identical: false,
+        step1_reverted_to_stock_first: step1_reverted,
+        mzd_boot_sha256: target_hex,
+    })
+}
+
+/// Summary report from first-time Path A install (or resumed install).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathAInstallReport {
+    pub resumed_from: Option<RecoveryStage>,
+    pub p1_tree_sha256: Digest,
+    pub p1_file_count: u64,
+    pub p1_total_bytes: u64,
+    pub p1_shrunk_sectors: u64,
+    pub p3_start_sector: u64,
+    pub p3_sectors: u64,
+    pub slot_installed: SlotId,
+    pub mzd_boot_flash: MzdBootFlashReport,
+    pub recovery_cleaned: bool,
+}
+
+/// Options controlling first-time Path A install (or power-cut resume).
+#[derive(Debug, Clone)]
+pub struct PathAInstallOptions {
+    pub scratch_dir: PathBuf,
+    pub scratch_kind: ScratchMediaKind,
+    pub min_scratch_free_bytes: u64,
+    pub policy: ShrinkPolicy,
+    pub os_spec: SlotOsInstallSpec,
+    pub mzd_boot_payload: MzdBootPayloadSpec,
+    /// Optional fault-injection hook for offline power-cut tests: stops cleanly right AFTER
+    /// committing the specified journal stage (leaving `MZD_RECOVERY/` intact for resume proof!).
+    pub stop_after_stage_for_test: Option<RecoveryStage>,
+}
+
+/// Execute first-time Path A `mmcblk0p1` shrink + `mmcblk0p3` creation + OS Slot A install +
+/// standalone `mzd-boot` 3-step flash, OR automatically resume from `MZD_RECOVERY/journal.toml`!
+pub fn execute_path_a_install_or_resume<O: PathAOps>(
+    ops: &mut O,
+    opts: &PathAInstallOptions,
+) -> Result<PathAInstallReport, OptionA2Error> {
+    let rec_dir = opts.scratch_dir.join(RECOVERY_DIR_NAME);
+    let journal_path = rec_dir.join(RECOVERY_JOURNAL_FILE);
+    let tar_path = rec_dir.join(RECOVERY_P1_TAR_FILE);
+    let mbr_bak_path = rec_dir.join(RECOVERY_MBR_FILE);
+    let s0_bak_path = rec_dir.join(RECOVERY_SECTOR0_FILE);
+
+    let (mut journal, resumed_from) = if journal_path.is_file() {
+        let existing = load_recovery_journal(&journal_path)
+            .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+        if existing.operation != RecoveryOperation::Install {
+            return Err(OptionA2Error::SafetyInterlock(format!(
+                "scratch {} contains an active `{}` recovery journal; finish that operation first",
+                rec_dir.display(),
+                existing.operation.as_str()
+            )));
+        }
+        let prev = existing.stage;
+        (existing, Some(prev))
+    } else {
+        // Fresh install: verify writable scratch media >= min_free_bytes BEFORE touching anything!
+        probe_scratch_directory(
+            &opts.scratch_dir,
+            opts.scratch_kind,
+            None,
+            opts.min_scratch_free_bytes,
+        )?;
+        let j = RecoveryJournal::new(RecoveryOperation::Install, &opts.os_spec.os_name);
+        save_recovery_journal_atomic(&journal_path, &j)
+            .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+        (j, None)
+    };
+
+    let steps =
+        plan_resume_steps(&journal).map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+    let mut mzd_boot_flash = MzdBootFlashReport {
+        skipped_identical: true,
+        step1_reverted_to_stock_first: false,
+        mzd_boot_sha256: String::new(),
+    };
+
+    for step in steps {
+        match step {
+            ResumeStep::BackupP1ToTarAndVerify => {
+                ops.on_progress(PathAProgressPhase::Verifying, 5, None, true);
+                let raw_mbr = ops.read_mbr()?;
+                let factory_mbr = parse_factory_mbr_sector(&raw_mbr, ops.disk_geometry())
+                    .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                let (_files, used_p1_bytes) = measure_dir_tree(ops.p1_dir())?;
+                let plan = plan_install(&factory_mbr, used_p1_bytes.max(4096), &opts.policy)
+                    .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+
+                let factory_s0 = read_prefix_512(ops.ffx00_path())?;
+                validate_factory_sector0(&factory_s0)?;
+
+                let mbr_sha = write_atomic_regular_backup(&mbr_bak_path, &raw_mbr)?;
+                let s0_sha = write_atomic_regular_backup(&s0_bak_path, &factory_s0)?;
+
+                // Stream p1 -> MZD_RECOVERY/p1-backup.tar with real % + dynamic ETA
+                let p1_dir = ops.p1_dir().to_path_buf();
+                let t0 = Instant::now();
+                let backup = archive_dir_to_tar(&p1_dir, &tar_path, |done, total| {
+                    let frac = if total == 0 {
+                        1.0
+                    } else {
+                        (done as f64 / total as f64).clamp(0.0, 1.0)
+                    };
+                    let pct = (8.0 + frac * 24.0) as u8;
+                    let eta = format_dynamic_eta(done, total, t0.elapsed().as_secs_f64());
+                    ops.on_progress(
+                        PathAProgressPhase::BackingUpMazda,
+                        pct,
+                        eta.as_deref(),
+                        true,
+                    );
+                })?;
+
+                // Independent readback SHA-256 verification of tar BEFORE any car write!
+                verify_tar_file_sha256(&tar_path, backup.tar_sha256, |done, total| {
+                    let frac = if total == 0 {
+                        1.0
+                    } else {
+                        (done as f64 / total as f64).clamp(0.0, 1.0)
+                    };
+                    let pct = (32.0 + frac * 6.0) as u8;
+                    ops.on_progress(PathAProgressPhase::Verifying, pct, None, true);
+                })?;
+
+                journal.p1_tar_sha256 = Some(backup.tar_sha256.to_string());
+                journal.p1_tree_sha256 = Some(backup.tree_sha256.to_string());
+                journal.p1_file_count = backup.file_count;
+                journal.p1_total_bytes = backup.total_bytes;
+                journal.mbr_factory_sha256 = Some(mbr_sha.to_string());
+                journal.ffx00_sector0_sha256 = Some(s0_sha.to_string());
+                journal.target_p1_sectors = plan.installed.p1.sector_count;
+                journal.target_p3_start = plan.installed.p3.start_sector;
+                journal.target_p3_sectors = plan.installed.p3.sector_count;
+                journal.stage = RecoveryStage::InstallBackupP1Verified;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+            }
+            ResumeStep::PatchMbrForP3 => {
+                ops.on_progress(PathAProgressPhase::UpdatingStorage, 40, None, true);
+                let raw_factory_mbr = read_verified_512_backup(
+                    &mbr_bak_path,
+                    journal.mbr_factory_sha256.as_deref(),
+                    "mbr-factory.bin",
+                )?;
+                let factory_mbr = parse_factory_mbr_sector(&raw_factory_mbr, ops.disk_geometry())
+                    .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                let plan =
+                    plan_install(&factory_mbr, journal.p1_total_bytes.max(4096), &opts.policy)
+                        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                let patched_mbr = patch_mbr_sector(&raw_factory_mbr, &plan, &opts.policy)
+                    .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                ops.write_mbr_and_verify(&patched_mbr)?;
+                journal.target_p1_sectors = plan.installed.p1.sector_count;
+                journal.target_p3_start = plan.installed.p3.start_sector;
+                journal.target_p3_sectors = plan.installed.p3.sector_count;
+                journal.stage = RecoveryStage::InstallMbrPatched;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+            }
+            ResumeStep::FormatAndRestoreShrunkP1WithFsckAndHash => {
+                let expected_tar =
+                    Digest::from_hex(journal.p1_tar_sha256.as_deref().ok_or_else(|| {
+                        OptionA2Error::InvalidInput("missing p1_tar_sha256 in journal".to_string())
+                    })?)
+                    .map_err(OptionA2Error::InvalidInput)?;
+                let expected_tree =
+                    Digest::from_hex(journal.p1_tree_sha256.as_deref().ok_or_else(|| {
+                        OptionA2Error::InvalidInput("missing p1_tree_sha256 in journal".to_string())
+                    })?)
+                    .map_err(OptionA2Error::InvalidInput)?;
+
+                ops.on_progress(PathAProgressPhase::RestoringMazda, 45, None, true);
+                ops.format_and_mount_p1(journal.target_p1_sectors)?;
+                let p1_dir = ops.p1_dir().to_path_buf();
+                let t0 = Instant::now();
+                extract_tar_to_dir(&tar_path, &p1_dir, Some(expected_tar), |done, total| {
+                    let frac = if total == 0 {
+                        1.0
+                    } else {
+                        (done as f64 / total as f64).clamp(0.0, 1.0)
+                    };
+                    let pct = (46.0 + frac * 22.0) as u8;
+                    let eta = format_dynamic_eta(done, total, t0.elapsed().as_secs_f64());
+                    ops.on_progress(
+                        PathAProgressPhase::RestoringMazda,
+                        pct,
+                        eta.as_deref(),
+                        true,
+                    );
+                })?;
+
+                // Mandatory fsck.relfs BEFORE readback tree SHA-256 proof!
+                ops.fsck_p1()?;
+                let readback = hash_dir_tree(&p1_dir, |done, total| {
+                    let frac = if total == 0 {
+                        1.0
+                    } else {
+                        (done as f64 / total as f64).clamp(0.0, 1.0)
+                    };
+                    let pct = (68.0 + frac * 6.0) as u8;
+                    ops.on_progress(PathAProgressPhase::Verifying, pct, None, true);
+                })?;
+                if readback.tree_sha256 != expected_tree
+                    || readback.file_count != journal.p1_file_count
+                    || readback.total_bytes != journal.p1_total_bytes
+                {
+                    return Err(OptionA2Error::IntegrityMismatch(format!(
+                        "restored p1 verification failed (expected tree={expected_tree} files={} bytes={}, got tree={} files={} bytes={})",
+                        journal.p1_file_count,
+                        journal.p1_total_bytes,
+                        readback.tree_sha256,
+                        readback.file_count,
+                        readback.total_bytes
+                    )));
+                }
+
+                journal.stage = RecoveryStage::InstallP1RestoredVerified;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+            }
+            ResumeStep::FormatAndPopulateP3SlotA => {
+                ops.on_progress(PathAProgressPhase::InstallingOs, 76, None, true);
+                ops.format_and_mount_p3(journal.target_p3_sectors)?;
+                let p3 = ops.p3_dir().to_path_buf();
+                fs::create_dir_all(p3.join("mzd-boot/factory"))
+                    .and_then(|()| fs::create_dir_all(p3.join("mzd-boot/slots/a")))
+                    .and_then(|()| fs::create_dir_all(p3.join("mzd-boot/slots/b")))
+                    .and_then(|()| fs::create_dir_all(p3.join("mzd-boot/persist")))
+                    .map_err(|e| OptionA2Error::Io(format!("create p3 tree: {e}")))?;
+
+                let raw_mbr = read_verified_512_backup(
+                    &mbr_bak_path,
+                    journal.mbr_factory_sha256.as_deref(),
+                    "mbr-factory.bin",
+                )?;
+                let raw_s0 = read_verified_512_backup(
+                    &s0_bak_path,
+                    journal.ffx00_sector0_sha256.as_deref(),
+                    "ffx00-sector0.bin",
+                )?;
+                write_atomic_regular_backup(&p3.join(FACTORY_MBR_REL_PATH), &raw_mbr)?;
+                write_atomic_regular_backup(&p3.join(FACTORY_SECTOR0_REL_PATH), &raw_s0)?;
+
+                let slot_meta = stage_os_into_slot(&p3, SlotId::A, &opts.os_spec)?;
+                let mut boot_state = BootState::new_empty();
+                boot_state
+                    .commit_slot_install(SlotId::A, slot_meta, None)
+                    .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+                save_boot_state_atomic(&p3.join(BOOT_STATE_REL_PATH), &boot_state)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+
+                journal.stage = RecoveryStage::InstallP3Populated;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+            }
+            ResumeStep::FlashMzdBootThreeStep => {
+                ops.on_progress(PathAProgressPhase::UpdatingBootloader, 88, None, true);
+                let raw_s0 = read_verified_512_backup(
+                    &s0_bak_path,
+                    journal.ffx00_sector0_sha256.as_deref(),
+                    "ffx00-sector0.bin",
+                )?;
+                let p3_state_path = ops.p3_dir().join(BOOT_STATE_REL_PATH);
+                let mut boot_state = load_boot_state(&p3_state_path)
+                    .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+                mzd_boot_flash = install_mzd_boot_three_step_stock_first(
+                    ops.ffx00_path(),
+                    &raw_s0,
+                    boot_state.mzd_boot_sha256.as_deref(),
+                    &opts.mzd_boot_payload,
+                    ops.boot1_path(),
+                    ops.write_auth(),
+                )?;
+                boot_state.mzd_boot_sha256 = Some(mzd_boot_flash.mzd_boot_sha256.clone());
+                boot_state.default_os = DefaultOs::Custom;
+                save_boot_state_atomic(&p3_state_path, &boot_state)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+
+                journal.stage = RecoveryStage::InstallMzdBootFlashed;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+            }
+            ResumeStep::CleanupRecoveryDir => {
+                ops.on_progress(PathAProgressPhase::Finalizing, 98, None, false);
+                journal.stage = RecoveryStage::Completed;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                if journal.stage.safe_to_cleanup_recovery_dir() && rec_dir.exists() {
+                    fs::remove_dir_all(&rec_dir).map_err(|e| {
+                        OptionA2Error::Io(format!("cleanup {}: {e}", rec_dir.display()))
+                    })?;
+                }
+                ops.on_progress(PathAProgressPhase::Done, 100, None, false);
+            }
+            _ => {
+                return Err(OptionA2Error::SafetyInterlock(
+                    "unexpected uninstall step in install flow".to_string(),
+                ));
+            }
+        }
+
+        if opts.stop_after_stage_for_test == Some(journal.stage) {
+            let tree_sha = journal
+                .p1_tree_sha256
+                .as_deref()
+                .and_then(|s| Digest::from_hex(s).ok())
+                .unwrap_or(Digest([0u8; 32]));
+            return Ok(PathAInstallReport {
+                resumed_from,
+                p1_tree_sha256: tree_sha,
+                p1_file_count: journal.p1_file_count,
+                p1_total_bytes: journal.p1_total_bytes,
+                p1_shrunk_sectors: journal.target_p1_sectors,
+                p3_start_sector: journal.target_p3_start,
+                p3_sectors: journal.target_p3_sectors,
+                slot_installed: SlotId::A,
+                mzd_boot_flash,
+                recovery_cleaned: !rec_dir.exists(),
+            });
+        }
+    }
+
+    let tree_sha = Digest::from_hex(journal.p1_tree_sha256.as_deref().unwrap_or(""))
+        .map_err(OptionA2Error::InvalidInput)?;
+    Ok(PathAInstallReport {
+        resumed_from,
+        p1_tree_sha256: tree_sha,
+        p1_file_count: journal.p1_file_count,
+        p1_total_bytes: journal.p1_total_bytes,
+        p1_shrunk_sectors: journal.target_p1_sectors,
+        p3_start_sector: journal.target_p3_start,
+        p3_sectors: journal.target_p3_sectors,
+        slot_installed: SlotId::A,
+        mzd_boot_flash,
+        recovery_cleaned: !rec_dir.exists(),
+    })
+}
+
+/// Summary report from a thrash-free Path A A/B OS swap on `mmcblk0p3`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathASwapReport {
+    pub previous_active_slot: SlotId,
+    pub target_slot: SlotId,
+    pub rootfs_sha256: String,
+    pub mzd_boot_flash: Option<MzdBootFlashReport>,
+    pub default_os: DefaultOs,
+}
+
+/// Thrash-free Path A A/B OS swap / update (`~5–15 s`):
+/// - NEVER touches `mmcblk0p1` or the MBR!
+/// - Writes strictly into the inactive slot (`slots/{a,b}`), preserving the live active slot intact
+///   for 3× automatic rollback.
+/// - Optionally runs 3-step Stock-first `mzd-boot` update ONLY when `mzd_boot_payload` is supplied
+///   AND its SHA-256 differs from `boot-state.toml` (`0` `/dev/ffx00` writes when identical!).
+/// - Atomically flips `boot-state.toml` (`pending_slot = Some(target)`, `default_os = Custom`) LAST!
+pub fn execute_path_a_ab_swap(
+    p3_dir: &Path,
+    os_spec: &SlotOsInstallSpec,
+    optional_mzd_boot: Option<(&Path, &MzdBootPayloadSpec, Option<&Path>, WriteSafetyAuth)>,
+) -> Result<PathASwapReport, OptionA2Error> {
+    let state_path = p3_dir.join(BOOT_STATE_REL_PATH);
+    let mut state =
+        load_boot_state(&state_path).map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+    let prev_active = state.active_slot;
+    let target = state.inactive_slot();
+
+    let slot_meta = stage_os_into_slot(p3_dir, target, os_spec)?;
+    let rootfs_sha = slot_meta.rootfs_sha256.clone().unwrap_or_default();
+
+    let mut mzd_boot_flash = None;
+    let mut new_mb_sha = None;
+    if let Some((ffx00_path, mb_spec, boot1_path, auth)) = optional_mzd_boot {
+        let factory_s0 = read_prefix_512(&p3_dir.join(FACTORY_SECTOR0_REL_PATH))?;
+        let flash = install_mzd_boot_three_step_stock_first(
+            ffx00_path,
+            &factory_s0,
+            state.mzd_boot_sha256.as_deref(),
+            mb_spec,
+            boot1_path,
+            auth,
+        )?;
+        new_mb_sha = Some(flash.mzd_boot_sha256.clone());
+        mzd_boot_flash = Some(flash);
+    }
+
+    state
+        .commit_slot_install(target, slot_meta, new_mb_sha)
+        .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+    save_boot_state_atomic(&state_path, &state).map_err(|e| OptionA2Error::Io(e.to_string()))?;
+
+    Ok(PathASwapReport {
+        previous_active_slot: prev_active,
+        target_slot: target,
+        rootfs_sha256: rootfs_sha,
+        mzd_boot_flash,
+        default_os: state.default_os,
+    })
+}
+
+/// Summary report from Option 2A full Uninstall (or resumed Uninstall).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathAUninstallReport {
+    pub resumed_from: Option<RecoveryStage>,
+    pub restored_p1_tree_sha256: Digest,
+    pub restored_p1_files: u64,
+    pub restored_p1_bytes: u64,
+    pub restored_mbr_sha256: Digest,
+    pub restored_sector0_sha256: Digest,
+    pub boot1_scrubbed: bool,
+    pub recovery_cleaned: bool,
+}
+
+/// Options controlling Option 2A Uninstall (or power-cut resume).
+#[derive(Debug, Clone)]
+pub struct PathAUninstallOptions {
+    pub scratch_dir: PathBuf,
+    pub scratch_kind: ScratchMediaKind,
+    pub min_scratch_free_bytes: u64,
+    pub os_name: String,
+    pub expected_stock_sha256: Option<Digest>,
+    pub stock_toob_fallback: Option<PathBuf>,
+    pub stop_after_stage_for_test: Option<RecoveryStage>,
+}
+
+/// Execute strict Option 2A Uninstall (or automatically resume from `MZD_RECOVERY/journal.toml`):
+/// 1. Stream `p1` -> `MZD_RECOVERY/p1-backup.tar` + readback SHA-256 (`0` car writes!)
+/// 2. Restore factory `/dev/ffx00` Sector 0 FIRST
+/// 3. Clear `/dev/ffx00` tail `8,192..44,680` back to `0xFE`
+/// 4. Restore exact `512 B` factory `mmcblk0` MBR & readback-verify
+/// 5. `mkfs.relfs` full `p1` + extract `.tar` + `fsck.relfs` + 100% readback SHA-256 verify
+/// 6. Scrub `mmcblk0boot1` to factory fill (`PARTITION_ACCESS=0`)
+/// 7. Remove `MZD_RECOVERY/` ONLY after every step passes!
+pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
+    ops: &mut O,
+    opts: &PathAUninstallOptions,
+) -> Result<PathAUninstallReport, OptionA2Error> {
+    let rec_dir = opts.scratch_dir.join(RECOVERY_DIR_NAME);
+    let journal_path = rec_dir.join(RECOVERY_JOURNAL_FILE);
+    let tar_path = rec_dir.join(RECOVERY_P1_TAR_FILE);
+    let mbr_bak_path = rec_dir.join(RECOVERY_MBR_FILE);
+    let s0_bak_path = rec_dir.join(RECOVERY_SECTOR0_FILE);
+
+    let (mut journal, resumed_from) = if journal_path.is_file() {
+        let existing = load_recovery_journal(&journal_path)
+            .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+        if existing.operation != RecoveryOperation::Uninstall {
+            return Err(OptionA2Error::SafetyInterlock(format!(
+                "scratch {} contains an active `{}` recovery journal; cannot start uninstall",
+                rec_dir.display(),
+                existing.operation.as_str()
+            )));
+        }
+        let prev = existing.stage;
+        (existing, Some(prev))
+    } else {
+        probe_scratch_directory(
+            &opts.scratch_dir,
+            opts.scratch_kind,
+            None,
+            opts.min_scratch_free_bytes,
+        )?;
+        let j = RecoveryJournal::new(RecoveryOperation::Uninstall, &opts.os_name);
+        save_recovery_journal_atomic(&journal_path, &j)
+            .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+        (j, None)
+    };
+
+    let steps =
+        plan_resume_steps(&journal).map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+    let mut boot1_scrubbed = false;
+
+    for step in steps {
+        match step {
+            ResumeStep::UninstallBackupP1ToTarAndVerify => {
+                ops.on_progress(PathAProgressPhase::Verifying, 5, None, true);
+                let p3_mbr_path = ops.p3_dir().join(FACTORY_MBR_REL_PATH);
+                let raw_factory_mbr = read_prefix_512(&p3_mbr_path)?;
+                let factory_mbr = parse_factory_mbr_sector(&raw_factory_mbr, ops.disk_geometry())
+                    .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+
+                // Validate current installed MBR cleanly reverts to `factory_mbr` bit-for-bit!
+                let cur_mbr = ops.read_mbr()?;
+                let cur_installed = parse_installed_mbr_for_revert(&cur_mbr, ops.disk_geometry())?;
+                plan_factory_revert(&factory_mbr, &cur_installed)
+                    .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+
+                // Resolve factory Sector 0 (p3 backup -> MZF1 on boot1 -> embedded Stock fallback)
+                let p3_s0_path = ops.p3_dir().join(FACTORY_SECTOR0_REL_PATH);
+                let factory_s0 = if p3_s0_path.is_file() {
+                    let s0 = read_prefix_512(&p3_s0_path)?;
+                    validate_factory_sector0(&s0)?;
+                    s0
+                } else {
+                    resolve_factory_sector0_with_fallback(
+                        ops.boot1_path(),
+                        opts.stock_toob_fallback.as_deref(),
+                    )?
+                    .factory_sector0
+                };
+
+                let mbr_sha = write_atomic_regular_backup(&mbr_bak_path, &raw_factory_mbr)?;
+                let s0_sha = write_atomic_regular_backup(&s0_bak_path, &factory_s0)?;
+
+                let p1_dir = ops.p1_dir().to_path_buf();
+                let t0 = Instant::now();
+                let backup = archive_dir_to_tar(&p1_dir, &tar_path, |done, total| {
+                    let frac = if total == 0 {
+                        1.0
+                    } else {
+                        (done as f64 / total as f64).clamp(0.0, 1.0)
+                    };
+                    let pct = (8.0 + frac * 26.0) as u8;
+                    let eta = format_dynamic_eta(done, total, t0.elapsed().as_secs_f64());
+                    ops.on_progress(
+                        PathAProgressPhase::BackingUpMazda,
+                        pct,
+                        eta.as_deref(),
+                        true,
+                    );
+                })?;
+
+                verify_tar_file_sha256(&tar_path, backup.tar_sha256, |done, total| {
+                    let frac = if total == 0 {
+                        1.0
+                    } else {
+                        (done as f64 / total as f64).clamp(0.0, 1.0)
+                    };
+                    let pct = (34.0 + frac * 6.0) as u8;
+                    ops.on_progress(PathAProgressPhase::Verifying, pct, None, true);
+                })?;
+
+                journal.p1_tar_sha256 = Some(backup.tar_sha256.to_string());
+                journal.p1_tree_sha256 = Some(backup.tree_sha256.to_string());
+                journal.p1_file_count = backup.file_count;
+                journal.p1_total_bytes = backup.total_bytes;
+                journal.mbr_factory_sha256 = Some(mbr_sha.to_string());
+                journal.ffx00_sector0_sha256 = Some(s0_sha.to_string());
+                journal.target_p1_sectors = factory_mbr.p1.sector_count;
+                journal.stage = RecoveryStage::UninstallBackupP1Verified;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+            }
+            ResumeStep::UninstallRestoreFactorySector0First => {
+                // STEP 2: Restore factory /dev/ffx00 Sector 0 FIRST (before tail/MBR/p1)!
+                ops.on_progress(PathAProgressPhase::UpdatingBootloader, 42, None, true);
+                let factory_s0 = read_verified_512_backup(
+                    &s0_bak_path,
+                    journal.ffx00_sector0_sha256.as_deref(),
+                    "ffx00-sector0.bin",
+                )?;
+                revert_to_factory_from_bytes(
+                    ops.ffx00_path(),
+                    &factory_s0,
+                    &RevertOptions {
+                        expected_stock_sha256: opts.expected_stock_sha256,
+                        restore_erased_fill: false,
+                        boot1_path: None,
+                        scrub_boot1: false,
+                        dry_run: false,
+                        auth: ops.write_auth(),
+                    },
+                )?;
+                journal.stage = RecoveryStage::UninstallSector0Restored;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+            }
+            ResumeStep::UninstallClearFfxTailToFe => {
+                // STEP 3a: Clear /dev/ffx00 tail 8,192..44,680 back to factory 0xFE fill
+                ops.on_progress(PathAProgressPhase::UpdatingBootloader, 48, None, true);
+                let factory_s0 = read_verified_512_backup(
+                    &s0_bak_path,
+                    journal.ffx00_sector0_sha256.as_deref(),
+                    "ffx00-sector0.bin",
+                )?;
+                revert_to_factory_from_bytes(
+                    ops.ffx00_path(),
+                    &factory_s0,
+                    &RevertOptions {
+                        expected_stock_sha256: opts.expected_stock_sha256,
+                        restore_erased_fill: true,
+                        boot1_path: None,
+                        scrub_boot1: false,
+                        dry_run: false,
+                        auth: ops.write_auth(),
+                    },
+                )?;
+                journal.stage = RecoveryStage::UninstallFfxTailCleared;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+            }
+            ResumeStep::UninstallRestoreFactoryMbr => {
+                // STEP 3b: Restore exact 512 B factory MBR & readback-verify
+                ops.on_progress(PathAProgressPhase::UpdatingStorage, 54, None, true);
+                let raw_factory_mbr = read_verified_512_backup(
+                    &mbr_bak_path,
+                    journal.mbr_factory_sha256.as_deref(),
+                    "mbr-factory.bin",
+                )?;
+                let parsed = parse_factory_mbr_sector(&raw_factory_mbr, ops.disk_geometry())
+                    .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                ops.write_mbr_and_verify(&raw_factory_mbr)?;
+                journal.target_p1_sectors = parsed.p1.sector_count;
+                journal.stage = RecoveryStage::UninstallMbrRestored;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+            }
+            ResumeStep::UninstallFormatAndRestoreFullP1WithFsckAndHash => {
+                // STEP 3c: mkfs.relfs full p1 + extract .tar + fsck.relfs + 100% readback SHA-256
+                let expected_tar =
+                    Digest::from_hex(journal.p1_tar_sha256.as_deref().ok_or_else(|| {
+                        OptionA2Error::InvalidInput("missing p1_tar_sha256 in journal".to_string())
+                    })?)
+                    .map_err(OptionA2Error::InvalidInput)?;
+                let expected_tree =
+                    Digest::from_hex(journal.p1_tree_sha256.as_deref().ok_or_else(|| {
+                        OptionA2Error::InvalidInput("missing p1_tree_sha256 in journal".to_string())
+                    })?)
+                    .map_err(OptionA2Error::InvalidInput)?;
+
+                ops.on_progress(PathAProgressPhase::RestoringMazda, 58, None, true);
+                ops.format_and_mount_p1(journal.target_p1_sectors)?;
+                let p1_dir = ops.p1_dir().to_path_buf();
+                let t0 = Instant::now();
+                extract_tar_to_dir(&tar_path, &p1_dir, Some(expected_tar), |done, total| {
+                    let frac = if total == 0 {
+                        1.0
+                    } else {
+                        (done as f64 / total as f64).clamp(0.0, 1.0)
+                    };
+                    let pct = (60.0 + frac * 24.0) as u8;
+                    let eta = format_dynamic_eta(done, total, t0.elapsed().as_secs_f64());
+                    ops.on_progress(
+                        PathAProgressPhase::RestoringMazda,
+                        pct,
+                        eta.as_deref(),
+                        true,
+                    );
+                })?;
+
+                ops.fsck_p1()?;
+                let readback = hash_dir_tree(&p1_dir, |done, total| {
+                    let frac = if total == 0 {
+                        1.0
+                    } else {
+                        (done as f64 / total as f64).clamp(0.0, 1.0)
+                    };
+                    let pct = (84.0 + frac * 8.0) as u8;
+                    ops.on_progress(PathAProgressPhase::Verifying, pct, None, true);
+                })?;
+                if readback.tree_sha256 != expected_tree
+                    || readback.file_count != journal.p1_file_count
+                    || readback.total_bytes != journal.p1_total_bytes
+                {
+                    return Err(OptionA2Error::IntegrityMismatch(format!(
+                        "restored full p1 verification failed (expected tree={expected_tree} files={} bytes={}, got tree={} files={} bytes={})",
+                        journal.p1_file_count,
+                        journal.p1_total_bytes,
+                        readback.tree_sha256,
+                        readback.file_count,
+                        readback.total_bytes
+                    )));
+                }
+                journal.stage = RecoveryStage::UninstallP1RestoredVerified;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+            }
+            ResumeStep::UninstallScrubBoot1 => {
+                // STEP 3d: Scrub mmcblk0boot1 back to factory fill (restoring PARTITION_ACCESS=0)
+                ops.on_progress(PathAProgressPhase::Finalizing, 94, None, false);
+                if let Some(b1) = ops.boot1_path() {
+                    let _ = scrub_boot1_to_factory_fill(
+                        b1,
+                        None,
+                        ops.write_auth().allow_regular_file,
+                        false,
+                    )?;
+                    boot1_scrubbed = true;
+                }
+                journal.stage = RecoveryStage::UninstallBoot1Scrubbed;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+            }
+            ResumeStep::CleanupRecoveryDir => {
+                ops.on_progress(PathAProgressPhase::Finalizing, 98, None, false);
+                journal.stage = RecoveryStage::Completed;
+                save_recovery_journal_atomic(&journal_path, &journal)
+                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                if journal.stage.safe_to_cleanup_recovery_dir() && rec_dir.exists() {
+                    fs::remove_dir_all(&rec_dir).map_err(|e| {
+                        OptionA2Error::Io(format!("cleanup {}: {e}", rec_dir.display()))
+                    })?;
+                }
+                ops.on_progress(PathAProgressPhase::Done, 100, None, false);
+            }
+            _ => {
+                return Err(OptionA2Error::SafetyInterlock(
+                    "unexpected install step in uninstall flow".to_string(),
+                ));
+            }
+        }
+
+        if opts.stop_after_stage_for_test == Some(journal.stage) {
+            break;
+        }
+    }
+
+    let restored_tree = journal
+        .p1_tree_sha256
+        .as_deref()
+        .and_then(|s| Digest::from_hex(s).ok())
+        .unwrap_or(Digest([0u8; 32]));
+    let restored_mbr = journal
+        .mbr_factory_sha256
+        .as_deref()
+        .and_then(|s| Digest::from_hex(s).ok())
+        .unwrap_or(Digest([0u8; 32]));
+    let restored_s0 = journal
+        .ffx00_sector0_sha256
+        .as_deref()
+        .and_then(|s| Digest::from_hex(s).ok())
+        .unwrap_or(Digest([0u8; 32]));
+
+    Ok(PathAUninstallReport {
+        resumed_from,
+        restored_p1_tree_sha256: restored_tree,
+        restored_p1_files: journal.p1_file_count,
+        restored_p1_bytes: journal.p1_total_bytes,
+        restored_mbr_sha256: restored_mbr,
+        restored_sector0_sha256: restored_s0,
+        boot1_scrubbed,
+        recovery_cleaned: !rec_dir.exists(),
+    })
+}
+
+fn read_prefix_512(path: &Path) -> Result<[u8; SECTOR_SIZE], OptionA2Error> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)
+        .map_err(|e| OptionA2Error::Io(format!("open {}: {e}", path.display())))?;
+    let mut buf = [0u8; SECTOR_SIZE];
+    f.read_exact(&mut buf)
+        .map_err(|e| OptionA2Error::Io(format!("read 512 B from {}: {e}", path.display())))?;
+    Ok(buf)
+}
+
+fn read_verified_512_backup(
+    path: &Path,
+    expected_sha: Option<&str>,
+    label: &str,
+) -> Result<[u8; SECTOR_SIZE], OptionA2Error> {
+    let bytes = read_prefix_512(path)?;
+    if let Some(exp_hex) = expected_sha {
+        let exp = Digest::from_hex(exp_hex).map_err(OptionA2Error::InvalidInput)?;
+        let actual = Sha256::hash_bytes(&bytes);
+        if actual != exp {
+            return Err(OptionA2Error::IntegrityMismatch(format!(
+                "{label} SHA-256 mismatch (expected {exp}, got {actual})"
+            )));
+        }
+    }
+    Ok(bytes)
+}
+
+fn parse_installed_mbr_for_revert(
+    raw: &[u8; 512],
+    disk: DiskGeometry,
+) -> Result<mzd_boot_layout::InstalledMbrLayout, OptionA2Error> {
+    use mzd_boot_layout::{
+        InstalledMbrLayout, MBR_ENTRY_SIZE, MBR_SIG_OFFSET, MBR_SIGNATURE, MBR_TABLE_OFFSET,
+        MbrPartition,
+    };
+    if raw[MBR_SIG_OFFSET..512] != MBR_SIGNATURE {
+        return Err(OptionA2Error::SafetyInterlock(
+            "installed MBR missing 0x55AA signature".to_string(),
+        ));
+    }
+    let dec = |idx: usize| -> Option<MbrPartition> {
+        let off = MBR_TABLE_OFFSET + (idx - 1) * MBR_ENTRY_SIZE;
+        let e = &raw[off..off + MBR_ENTRY_SIZE];
+        let ptype = e[4];
+        let start = u64::from(u32::from_le_bytes([e[8], e[9], e[10], e[11]]));
+        let count = u64::from(u32::from_le_bytes([e[12], e[13], e[14], e[15]]));
+        if ptype == 0 && start == 0 && count == 0 {
+            return None;
+        }
+        Some(MbrPartition {
+            index: idx as u8,
+            start_sector: start,
+            sector_count: count,
+            partition_type: ptype,
+            bootable: e[0] == 0x80,
+        })
+    };
+    let p1 = dec(1)
+        .ok_or_else(|| OptionA2Error::SafetyInterlock("installed MBR missing p1".to_string()))?;
+    let p2 = dec(2)
+        .ok_or_else(|| OptionA2Error::SafetyInterlock("installed MBR missing p2".to_string()))?;
+    let p3 = dec(3)
+        .ok_or_else(|| OptionA2Error::SafetyInterlock("installed MBR missing p3".to_string()))?;
+    Ok(InstalledMbrLayout {
+        disk,
+        p1,
+        p2,
+        p3,
+        p4: dec(4),
+    })
+}
+
+fn stage_os_into_slot(
+    p3_dir: &Path,
+    slot: SlotId,
+    spec: &SlotOsInstallSpec,
+) -> Result<SlotMetadata, OptionA2Error> {
+    let slot_rel = format!("mzd-boot/slots/{}", slot.as_str());
+    let slot_dir = p3_dir.join(&slot_rel);
+    let rootfs_dst = slot_dir.join("rootfs");
+    if slot_dir.exists() {
+        fs::remove_dir_all(&slot_dir)
+            .map_err(|e| OptionA2Error::Io(format!("clean slot {}: {e}", slot_dir.display())))?;
+    }
+    fs::create_dir_all(&rootfs_dst)
+        .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", rootfs_dst.display())))?;
+
+    // Stream via tar into a temp archive and extract into `rootfs_dst` so permissions, symlinks,
+    // and canonical `tree_sha256` verification are 100% uniform!
+    let tmp_tar = p3_dir.join(format!(
+        "mzd-boot/.slot-{}-stage-{}.tar",
+        slot.as_str(),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_tar);
+    let rep = archive_dir_to_tar(&spec.rootfs_source_dir, &tmp_tar, |_, _| {})?;
+    let ext_res = extract_tar_to_dir(&tmp_tar, &rootfs_dst, Some(rep.tar_sha256), |_, _| {});
+    let _ = fs::remove_file(&tmp_tar);
+    ext_res?;
+    let verify = hash_dir_tree(&rootfs_dst, |_, _| {})?;
+    if verify.tree_sha256 != rep.tree_sha256 {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "slot {} rootfs readback SHA-256 mismatch",
+            slot.as_str()
+        )));
+    }
+
+    let mut meta = SlotMetadata::empty(slot);
+    meta.present = true;
+    meta.os_name = spec.os_name.clone();
+    meta.os_version = spec.os_version.clone();
+    meta.boot_mode = spec.boot_mode;
+    meta.rootfs_dir = format!("{slot_rel}/rootfs");
+    meta.cmdline = spec.cmdline.clone();
+    meta.rootfs_sha256 = Some(verify.tree_sha256.to_string());
+
+    if spec.boot_mode == SlotBootMode::Kexec {
+        let boot_dir = slot_dir.join("boot");
+        fs::create_dir_all(&boot_dir)
+            .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", boot_dir.display())))?;
+        let k_src = spec.kexec_kernel.as_ref().ok_or_else(|| {
+            OptionA2Error::InvalidInput("kexec slot install requires kexec_kernel".to_string())
+        })?;
+        let d_src = spec.kexec_dtb.as_ref().ok_or_else(|| {
+            OptionA2Error::InvalidInput("kexec slot install requires kexec_dtb".to_string())
+        })?;
+        let k_bytes = fs::read(k_src)
+            .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", k_src.display())))?;
+        let d_bytes = fs::read(d_src)
+            .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", d_src.display())))?;
+        let k_sha = write_atomic_regular_backup(&boot_dir.join("zImage"), &k_bytes)?;
+        write_atomic_regular_backup(&boot_dir.join("board.dtb"), &d_bytes)?;
+        meta.kernel_relpath = Some(format!("{slot_rel}/boot/zImage"));
+        meta.dtb_relpath = Some(format!("{slot_rel}/boot/board.dtb"));
+        meta.kernel_sha256 = Some(k_sha.to_string());
+        if let Some(ref ir_src) = spec.kexec_initramfs {
+            let ir_bytes = fs::read(ir_src)
+                .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", ir_src.display())))?;
+            write_atomic_regular_backup(&boot_dir.join("initramfs.cpio"), &ir_bytes)?;
+            meta.initramfs_relpath = Some(format!("{slot_rel}/boot/initramfs.cpio"));
+        }
+    }
+
+    Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FDT_MAGIC_BE, FFX_ERASED_FILL_BYTE,
+        FFX00_TOTAL_BYTES, FFX00_TOTAL_SECTORS, LINUX7_KERNEL_START_SECTOR,
+        LINUX7_MAX_END_SECTOR_EXCL, STOCK_PROTECTED_FIRST_SECTOR, STOCK_PROTECTED_SECTOR_COUNT,
+        TOOB_ENTRIES_OFFSET, TOOB_ENTRY_SIZE, TOOB_MAGIC, TOOB_TYPE_CMDLINE, TOOB_TYPE_INITRD,
+        TOOB_TYPE_KERNEL,
+    };
+    use mzd_boot_layout::FactoryMbrLayout;
+    use mzd_boot_layout::boot_state::load_boot_state;
+    use mzd_boot_layout::{MBR_SIG_OFFSET, MBR_SIGNATURE, MBR_TABLE_OFFSET};
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+
+    fn make_synthetic_factory_mbr(factory: &FactoryMbrLayout) -> [u8; 512] {
+        let mut mbr = [0u8; 512];
+        mbr[0..4].copy_from_slice(&[0xFA, 0x31, 0xC0, 0x8E]);
+        mbr[440..444].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+        let enc = |p: mzd_boot_layout::MbrPartition| -> [u8; 16] {
+            let mut e = [0u8; 16];
+            e[4] = p.partition_type;
+            e[8..12].copy_from_slice(&(p.start_sector as u32).to_le_bytes());
+            e[12..16].copy_from_slice(&(p.sector_count as u32).to_le_bytes());
+            e
+        };
+        mbr[MBR_TABLE_OFFSET..MBR_TABLE_OFFSET + 16].copy_from_slice(&enc(factory.p1));
+        mbr[MBR_TABLE_OFFSET + 16..MBR_TABLE_OFFSET + 32].copy_from_slice(&enc(factory.p2));
+        mbr[MBR_SIG_OFFSET..512].copy_from_slice(&MBR_SIGNATURE);
+        mbr
+    }
+
+    fn make_synthetic_ffx00(path: &Path) -> ([u8; 512], Digest) {
+        let mut f = fs::File::create(path).unwrap();
+        let mut s0 = [0u8; 512];
+        s0[0..4].copy_from_slice(&TOOB_MAGIC.to_le_bytes());
+        s0[4..8].copy_from_slice(&3u32.to_le_bytes());
+        // Stock kernel(type=0, s=1..4001), cmdline(type=2, s=4001..4002), initrd(type=1, s=4002..7784)
+        let entries = [
+            (TOOB_TYPE_KERNEL, 4000 * 512u32, 1u32, 4000u32),
+            (TOOB_TYPE_CMDLINE, 64u32, 4001u32, 1u32),
+            (TOOB_TYPE_INITRD, 3782 * 512u32, 4002u32, 3782u32),
+        ];
+        for (i, (k, sz, st, n)) in entries.iter().enumerate() {
+            let o = TOOB_ENTRIES_OFFSET + i * 20;
+            s0[o..o + 4].copy_from_slice(&k.to_le_bytes());
+            s0[o + 4..o + 8].copy_from_slice(&TOOB_ENTRY_SIZE.to_le_bytes());
+            s0[o + 8..o + 12].copy_from_slice(&sz.to_le_bytes());
+            s0[o + 12..o + 16].copy_from_slice(&st.to_le_bytes());
+            s0[o + 16..o + 20].copy_from_slice(&n.to_le_bytes());
+        }
+        f.write_all(&s0).unwrap();
+
+        // Stock protected sectors 1..=7788
+        let mut stock_buf = vec![0x33u8; (STOCK_PROTECTED_SECTOR_COUNT as usize) * 512];
+        // Put valid ARM zImage magic in Stock kernel & valid gzip/text cmdline
+        stock_buf[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4]
+            .copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+        let cmd_off = 4000 * 512;
+        stock_buf[cmd_off..cmd_off + 19].copy_from_slice(b"console=ttymxc1,115");
+        stock_buf[cmd_off + 19] = 0;
+        let stock_sha = Sha256::hash_bytes(&stock_buf);
+        f.write_all(&stock_buf).unwrap();
+
+        // Fill remainder to exact FFX00_TOTAL_BYTES with factory 0xFE
+        let rem_bytes =
+            (FFX00_TOTAL_BYTES as usize) - 512 - (STOCK_PROTECTED_SECTOR_COUNT as usize) * 512;
+        let chunk = vec![FFX_ERASED_FILL_BYTE; 65536];
+        let mut left = rem_bytes;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            f.write_all(&chunk[..n]).unwrap();
+            left -= n;
+        }
+        f.sync_all().unwrap();
+        assert_eq!(fs::metadata(path).unwrap().len(), FFX00_TOTAL_BYTES);
+        (s0, stock_sha)
+    }
+
+    fn make_synthetic_zimage_dtb(path: &Path, salt: u8) {
+        let mut buf = vec![salt; 16 * 1024];
+        buf[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4]
+            .copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+        // Append minimal valid FDT blob at offset 12 KiB
+        let fdt_off = 12 * 1024;
+        buf[fdt_off..fdt_off + 4].copy_from_slice(&FDT_MAGIC_BE);
+        let fdt_size: u32 = 4096;
+        buf[fdt_off + 4..fdt_off + 8].copy_from_slice(&fdt_size.to_be_bytes());
+        buf[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&(fdt_off as u32).to_le_bytes());
+        fs::write(path, &buf).unwrap();
+    }
+
+    struct MockPathAOps {
+        disk: DiskGeometry,
+        mbr_file: PathBuf,
+        p1_dir: PathBuf,
+        p3_dir: PathBuf,
+        ffx00: PathBuf,
+        boot1: PathBuf,
+        p1_format_calls: usize,
+        p1_fsck_calls: usize,
+        p3_format_calls: usize,
+        progress_events: Vec<(PathAProgressPhase, u8, bool)>,
+    }
+
+    impl PathAOps for MockPathAOps {
+        fn disk_geometry(&self) -> DiskGeometry {
+            self.disk
+        }
+        fn read_mbr(&self) -> Result<[u8; 512], OptionA2Error> {
+            read_prefix_512(&self.mbr_file)
+        }
+        fn write_mbr_and_verify(&mut self, mbr: &[u8; 512]) -> Result<(), OptionA2Error> {
+            write_atomic_regular_backup(&self.mbr_file, mbr)?;
+            let rb = read_prefix_512(&self.mbr_file)?;
+            assert_eq!(&rb, mbr);
+            Ok(())
+        }
+        fn p1_dir(&self) -> &Path {
+            &self.p1_dir
+        }
+        fn p3_dir(&self) -> &Path {
+            &self.p3_dir
+        }
+        fn format_and_mount_p1(&mut self, _new_p1_sectors: u64) -> Result<(), OptionA2Error> {
+            self.p1_format_calls += 1;
+            if self.p1_dir.exists() {
+                fs::remove_dir_all(&self.p1_dir).unwrap();
+            }
+            fs::create_dir_all(&self.p1_dir).unwrap();
+            Ok(())
+        }
+        fn fsck_p1(&mut self) -> Result<(), OptionA2Error> {
+            self.p1_fsck_calls += 1;
+            Ok(())
+        }
+        fn format_and_mount_p3(&mut self, _p3_sectors: u64) -> Result<(), OptionA2Error> {
+            self.p3_format_calls += 1;
+            if self.p3_dir.exists() {
+                fs::remove_dir_all(&self.p3_dir).unwrap();
+            }
+            fs::create_dir_all(&self.p3_dir).unwrap();
+            Ok(())
+        }
+        fn ffx00_path(&self) -> &Path {
+            &self.ffx00
+        }
+        fn boot1_path(&self) -> Option<&Path> {
+            Some(&self.boot1)
+        }
+        fn write_auth(&self) -> WriteSafetyAuth {
+            WriteSafetyAuth {
+                allow_regular_file: true,
+                human_signoff_and_backup: false,
+                confirmed_device_size: None,
+            }
+        }
+        fn on_progress(
+            &mut self,
+            phase: PathAProgressPhase,
+            pct: u8,
+            _eta: Option<&str>,
+            multi_minute: bool,
+        ) {
+            self.progress_events.push((phase, pct, multi_minute));
+        }
+    }
+
+    #[test]
+    fn full_path_a_lifecycle_shrink_ab_swap_three_step_overwrite_power_cut_resume_and_0byte_uninstall()
+     {
+        let root = std::env::temp_dir().join(format!("mzd-path-a-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let factory_layout = FactoryMbrLayout::hardware_factory();
+        let factory_mbr = make_synthetic_factory_mbr(&factory_layout);
+        let mbr_file = root.join("mmcblk0.mbr");
+        fs::write(&mbr_file, factory_mbr).unwrap();
+
+        let ffx00 = root.join("ffx00.img");
+        let (factory_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
+
+        // Factory clean 512 KiB boot1 (0x00 fill)
+        let boot1 = root.join("mmcblk0boot1.img");
+        fs::write(&boot1, vec![0x00u8; 512 * 1024]).unwrap();
+
+        // Realistic factory p1 (/tmp/mnt/resources)
+        let p1_dir = root.join("p1_resources");
+        fs::create_dir_all(p1_dir.join("jci/fonts")).unwrap();
+        fs::write(p1_dir.join("jci/fonts/mazda.ttf"), vec![0x42u8; 64 * 1024]).unwrap();
+        fs::write(p1_dir.join("jci/version.txt"), b"74.00.324A-NA\n").unwrap();
+        let orig_p1_hash = hash_dir_tree(&p1_dir, |_, _| {}).unwrap();
+
+        let p3_dir = root.join("p3_ext4");
+        let scratch_dir = root.join("usb_scratch");
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        // OS-A and OS-B rootfs trees
+        let os_a_dir = root.join("os_a_src");
+        fs::create_dir_all(os_a_dir.join("bin")).unwrap();
+        fs::write(
+            os_a_dir.join("bin/init"),
+            b"#!/bin/sh\necho Greenlight 0.4.0\n",
+        )
+        .unwrap();
+        let os_b_dir = root.join("os_b_src");
+        fs::create_dir_all(os_b_dir.join("bin")).unwrap();
+        fs::write(os_b_dir.join("bin/init"), b"#!/bin/sh\necho MyOS 1.0\n").unwrap();
+
+        // Standalone mzd-boot v1 & v2 payloads (valid zstd initramfs magic prefix)
+        let mb_k1 = root.join("mzd-boot-v1.zimage-dtb");
+        let mb_ir1 = root.join("mzd-boot-v1.cpio.zst");
+        make_synthetic_zimage_dtb(&mb_k1, 0x11);
+        let mut ir1_bytes = vec![0x22u8; 32 * 1024];
+        ir1_bytes[0..4].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+        fs::write(&mb_ir1, &ir1_bytes).unwrap();
+
+        let mb_k2 = root.join("mzd-boot-v2.zimage-dtb");
+        let mb_ir2 = root.join("mzd-boot-v2.cpio.zst");
+        make_synthetic_zimage_dtb(&mb_k2, 0x55);
+        let mut ir2_bytes = vec![0x66u8; 36 * 1024];
+        ir2_bytes[0..4].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+        fs::write(&mb_ir2, &ir2_bytes).unwrap();
+
+        let mut ops = MockPathAOps {
+            disk: factory_layout.disk,
+            mbr_file: mbr_file.clone(),
+            p1_dir: p1_dir.clone(),
+            p3_dir: p3_dir.clone(),
+            ffx00: ffx00.clone(),
+            boot1: boot1.clone(),
+            p1_format_calls: 0,
+            p1_fsck_calls: 0,
+            p3_format_calls: 0,
+            progress_events: Vec::new(),
+        };
+
+        // --- 1. FIRST-TIME INSTALL WITH SIMULATED POWER CUT RIGHT AFTER MBR PATCH! ---
+        let mut install_opts = PathAInstallOptions {
+            scratch_dir: scratch_dir.clone(),
+            scratch_kind: ScratchMediaKind::UsbDrive,
+            min_scratch_free_bytes: 1024 * 1024,
+            policy: ShrinkPolicy::default(),
+            os_spec: SlotOsInstallSpec {
+                os_name: "Greenlight".to_string(),
+                os_version: Some("0.4.0".to_string()),
+                boot_mode: SlotBootMode::SwitchRoot,
+                rootfs_source_dir: os_a_dir.clone(),
+                kexec_kernel: None,
+                kexec_dtb: None,
+                kexec_initramfs: None,
+                cmdline: None,
+            },
+            mzd_boot_payload: MzdBootPayloadSpec {
+                kernel_zimage_dtb: mb_k1.clone(),
+                initramfs_cpio: mb_ir1.clone(),
+                cmdline: "greenlight.direct_ibc=1".to_string(),
+                expected_stock_sha256: Some(stock_sha),
+            },
+            stop_after_stage_for_test: Some(RecoveryStage::InstallMbrPatched),
+        };
+        let cut_rep = execute_path_a_install_or_resume(&mut ops, &install_opts).unwrap();
+        assert_eq!(cut_rep.resumed_from, None);
+        assert!(
+            !cut_rep.recovery_cleaned,
+            "MZD_RECOVERY MUST stay intact on power cut!"
+        );
+        assert!(scratch_dir.join("MZD_RECOVERY/p1-backup.tar").is_file());
+        // Simulate corrupted/empty p1 right after power cut mid-shrink!
+        fs::remove_dir_all(&p1_dir).unwrap();
+        fs::create_dir_all(&p1_dir).unwrap();
+
+        // --- 2. AUTOMATIC POWER-CUT RESUME FROM MZD_RECOVERY/journal.toml! ---
+        install_opts.stop_after_stage_for_test = None;
+        let inst_rep = execute_path_a_install_or_resume(&mut ops, &install_opts).unwrap();
+        assert_eq!(
+            inst_rep.resumed_from,
+            Some(RecoveryStage::InstallMbrPatched)
+        );
+        assert!(
+            inst_rep.recovery_cleaned,
+            "MZD_RECOVERY deleted ONLY after Completed"
+        );
+        assert!(!scratch_dir.join("MZD_RECOVERY").exists());
+        assert_eq!(inst_rep.p1_tree_sha256, orig_p1_hash.tree_sha256);
+        assert_eq!(ops.p1_fsck_calls, 1);
+        assert_eq!(
+            hash_dir_tree(&p1_dir, |_, _| {}).unwrap().tree_sha256,
+            orig_p1_hash.tree_sha256
+        );
+        // Verify p2 MBR entry remained 100% bit-identical!
+        let installed_mbr = read_prefix_512(&mbr_file).unwrap();
+        assert_eq!(&installed_mbr[462..478], &factory_mbr[462..478]);
+        assert_ne!(installed_mbr, factory_mbr);
+
+        // --- 3. THRASH-FREE A/B OS SWAP (IDENTICAL mzd-boot -> 0 /dev/ffx00 WRITES & 0 p1 TOUCHES!) ---
+        let p1_fmts_before_swap = ops.p1_format_calls;
+        let mbr_before_swap = read_prefix_512(&mbr_file).unwrap();
+        // Flip default to Stock first to prove OS swap ALWAYS resets default_os = Custom!
+        let mut st_pre = load_boot_state(&p3_dir.join(BOOT_STATE_REL_PATH)).unwrap();
+        st_pre.set_default_os(DefaultOs::Stock);
+        save_boot_state_atomic(&p3_dir.join(BOOT_STATE_REL_PATH), &st_pre).unwrap();
+
+        let swap1 = execute_path_a_ab_swap(
+            &p3_dir,
+            &SlotOsInstallSpec {
+                os_name: "MyOS".to_string(),
+                os_version: Some("1.0".to_string()),
+                boot_mode: SlotBootMode::SwitchRoot,
+                rootfs_source_dir: os_b_dir.clone(),
+                kexec_kernel: None,
+                kexec_dtb: None,
+                kexec_initramfs: None,
+                cmdline: None,
+            },
+            Some((
+                &ffx00,
+                &install_opts.mzd_boot_payload, // SAME mzd-boot v1 -> MUST SKIP /dev/ffx00!
+                Some(boot1.as_path()),
+                ops.write_auth(),
+            )),
+        )
+        .unwrap();
+        assert_eq!(swap1.previous_active_slot, SlotId::A);
+        assert_eq!(swap1.target_slot, SlotId::B);
+        assert_eq!(swap1.default_os, DefaultOs::Custom);
+        assert!(swap1.mzd_boot_flash.as_ref().unwrap().skipped_identical);
+        assert_eq!(
+            ops.p1_format_calls, p1_fmts_before_swap,
+            "p1 MUST NOT be touched on OS swap!"
+        );
+        assert_eq!(read_prefix_512(&mbr_file).unwrap(), mbr_before_swap);
+
+        // --- 4. ARBITRARY mzd-boot VERSION UPGRADE (3-STEP STOCK-FIRST RULE!) ---
+        let mb_v2_spec = MzdBootPayloadSpec {
+            kernel_zimage_dtb: mb_k2,
+            initramfs_cpio: mb_ir2,
+            cmdline: "greenlight.direct_ibc=1".to_string(),
+            expected_stock_sha256: Some(stock_sha),
+        };
+        let swap2 = execute_path_a_ab_swap(
+            &p3_dir,
+            &SlotOsInstallSpec {
+                os_name: "Greenlight".to_string(),
+                os_version: Some("0.5.0".to_string()),
+                boot_mode: SlotBootMode::SwitchRoot,
+                rootfs_source_dir: os_a_dir,
+                kexec_kernel: None,
+                kexec_dtb: None,
+                kexec_initramfs: None,
+                cmdline: None,
+            },
+            Some((&ffx00, &mb_v2_spec, Some(boot1.as_path()), ops.write_auth())),
+        )
+        .unwrap();
+        let fl = swap2.mzd_boot_flash.unwrap();
+        assert!(!fl.skipped_identical);
+        assert!(
+            fl.step1_reverted_to_stock_first,
+            "3-step Stock-first rule MUST revert Sector 0 to Stock BEFORE writing new mzd-boot tail!"
+        );
+
+        // --- 5. OPTION 2A UNINSTALL WITH SIMULATED POWER CUT RIGHT AFTER SECTOR 0 RESTORED! ---
+        let mut uninst_opts = PathAUninstallOptions {
+            scratch_dir: scratch_dir.clone(),
+            scratch_kind: ScratchMediaKind::SdCard,
+            min_scratch_free_bytes: 1024 * 1024,
+            os_name: "Greenlight 0.5.0".to_string(),
+            expected_stock_sha256: Some(stock_sha),
+            stock_toob_fallback: None,
+            stop_after_stage_for_test: Some(RecoveryStage::UninstallSector0Restored),
+        };
+        let ucut = execute_path_a_uninstall_or_resume(&mut ops, &uninst_opts).unwrap();
+        assert!(!ucut.recovery_cleaned);
+        // CRITICAL PROOF: Even immediately after power cut at Step 2, /dev/ffx00 Sector 0 is ALREADY Stock!
+        assert_eq!(read_prefix_512(&ffx00).unwrap(), factory_s0);
+
+        // --- 6. RESUME OPTION 2A UNINSTALL TO COMPLETION -> 0 BYTES DIFF PROOF! ---
+        uninst_opts.stop_after_stage_for_test = None;
+        let urep = execute_path_a_uninstall_or_resume(&mut ops, &uninst_opts).unwrap();
+        assert_eq!(
+            urep.resumed_from,
+            Some(RecoveryStage::UninstallSector0Restored)
+        );
+        assert!(urep.boot1_scrubbed);
+        assert!(urep.recovery_cleaned);
+        assert!(!scratch_dir.join("MZD_RECOVERY").exists());
+
+        // EXACT 512 B FACTORY MBR RESTORED!
+        assert_eq!(read_prefix_512(&mbr_file).unwrap(), factory_mbr);
+        // EXACT 512 B FACTORY /dev/ffx00 SECTOR 0 RESTORED!
+        assert_eq!(read_prefix_512(&ffx00).unwrap(), factory_s0);
+        // EXACT 0xFE FACTORY ERASED TAIL ACROSS 8,192..44,680 & UNTOUCHED STOCK 1..=7,788!
+        let ffx_file = fs::File::open(&ffx00).unwrap();
+        let mut stock_rb = vec![0u8; (STOCK_PROTECTED_SECTOR_COUNT as usize) * 512];
+        ffx_file
+            .read_exact_at(&mut stock_rb, (STOCK_PROTECTED_FIRST_SECTOR as u64) * 512)
+            .unwrap();
+        assert_eq!(Sha256::hash_bytes(&stock_rb), stock_sha);
+        let tail_len = ((LINUX7_MAX_END_SECTOR_EXCL - LINUX7_KERNEL_START_SECTOR) as usize) * 512;
+        let mut tail_rb = vec![0u8; tail_len];
+        ffx_file
+            .read_exact_at(&mut tail_rb, (LINUX7_KERNEL_START_SECTOR as u64) * 512)
+            .unwrap();
+        assert!(tail_rb.iter().all(|&b| b == FFX_ERASED_FILL_BYTE));
+        assert_eq!(
+            fs::metadata(&ffx00).unwrap().len(),
+            (FFX00_TOTAL_SECTORS as u64) * 512
+        );
+        // EXACT 0x00 FACTORY SCRUBBED boot1!
+        let b1_rb = fs::read(&boot1).unwrap();
+        assert!(b1_rb.iter().all(|&b| b == 0x00));
+        // 100% FILE-IDENTICAL RESTORED p1 (/tmp/mnt/resources)!
+        let final_p1 = hash_dir_tree(&p1_dir, |_, _| {}).unwrap();
+        assert_eq!(final_p1.tree_sha256, orig_p1_hash.tree_sha256);
+        assert_eq!(final_p1.file_count, orig_p1_hash.file_count);
+        assert_eq!(final_p1.total_bytes, orig_p1_hash.total_bytes);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

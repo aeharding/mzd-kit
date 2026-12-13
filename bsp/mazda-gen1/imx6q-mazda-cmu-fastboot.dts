@@ -7,10 +7,11 @@
  * (&gpu_vg) PERMANENTLY disabled, and enables ONLY internal MMC04G eMMC
  * (&usdhc3) under the kernel-enforced `mazda,boot1-only-rw` hard-RO guard
  * (patch 0010-mmc-block-mazda-boot1-only-rw.patch):
- *   - mmcblk0 user area (p1/p2), mmcblk0boot0, and GP parts: un-bypassable RO
+ *   - mmcblk0 whole-disk MBR (part 0), p1, p2, p4+, boot0, GP parts: un-bypassable RO
  *   - mmcblk0rpmb: omitted (never allocated)
  *   - MMC_IOC_CMD / MMC_IOC_MULTI_CMD / BOOT_WP: rejected (-EPERM)
- *   - /dev/mmcblk0boot1 (dynamic >= 512 KiB): sole writable persistence slot
+ *   - /dev/mmcblk0boot1 (dynamic >= 512 KiB): persistence & MZF1 anchor slot
+ *   - /dev/mmcblk0p3 (Path A, validated non-overlapping >= 256 MiB): immutable LBA-fenced OS slots
  *
  * IBC 1.68.21 leaves all 11 SD3_* eMMC pads muxed ALT0 with LVE=0 (3.3V I/O,
  * verified in factory IBC DCD), so omitting pinctrl-0 preserves Mazda's verified

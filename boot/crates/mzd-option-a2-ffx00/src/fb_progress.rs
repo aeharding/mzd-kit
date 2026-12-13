@@ -22,15 +22,29 @@ const COL_VER: u32 = 0x0071_717a;
 const COL_AMBER: u32 = 0x00f5_9e0b;
 const COL_TRACK: u32 = 0x001f_1f24;
 
-/// Progress action kind for Screen 8 (`Installing`) or Screen 9 (`Uninstalling`).
+/// Progress action kind for Screen 8 (`Installing`), Screen 9 (`OS Swap`), or Screen 10 (`Uninstalling`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FbProgressKind {
     Installing,
     Uninstalling,
 }
 
-/// Pure-safe 800×480 `XRGB8888` renderer for calm progress screens (`step_idx` in `0..=2`).
-pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usize) -> Vec<u32> {
+/// Real-time progress snapshot for `/dev/fb0` (supports real `%`, dynamic ETA, and
+/// multi-minute `p1` shrink/restore engine-running caution — never hardcodes "2-4 min"!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FbProgressSpec<'a> {
+    pub kind: FbProgressKind,
+    pub os_name: &'a str,
+    pub pct: u8,
+    pub step_label: &'a str,
+    pub eta_label: Option<&'a str>,
+    pub multi_minute_p1_copy: bool,
+    pub done: bool,
+}
+
+/// Pure-safe 800×480 `XRGB8888` renderer for calm progress screens with real `%`, dynamic ETA,
+/// and multi-minute Mazda ACC-shutoff caution when copying/restoring `mmcblk0p1`.
+pub fn render_progress_frame_detailed(spec: &FbProgressSpec<'_>) -> Vec<u32> {
     let mut pixels = vec![COL_BG; FB_W * FB_H];
     let version = concat!("v", env!("CARGO_PKG_VERSION"));
 
@@ -48,60 +62,55 @@ pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usiz
     );
     fill_rect(&mut pixels, 0, 55, FB_W as i32, 1, COL_BORDER);
 
-    let (title, pct, step_label, done) = match (kind, step_idx) {
-        (FbProgressKind::Installing, 0) => {
-            (format!("Installing {os_name}..."), 25u8, "Verifying", false)
-        }
-        (FbProgressKind::Installing, 1) => (
-            format!("Installing {os_name}..."),
-            64u8,
-            "Installing",
-            false,
-        ),
-        (FbProgressKind::Installing, _) => (
-            format!("Installing {os_name}..."),
-            100u8,
-            "Restarting",
-            true,
-        ),
-        (FbProgressKind::Uninstalling, 0) => (
-            format!("Uninstalling {os_name}..."),
-            25u8,
-            "Verifying",
-            false,
-        ),
-        (FbProgressKind::Uninstalling, 1) => (
-            format!("Uninstalling {os_name}..."),
-            64u8,
-            "Uninstalling",
-            false,
-        ),
-        (FbProgressKind::Uninstalling, _) => (
-            format!("Uninstalling {os_name}..."),
-            100u8,
-            "Restarting",
-            true,
-        ),
+    let title = match spec.kind {
+        FbProgressKind::Installing => format!("Installing {}...", spec.os_name),
+        FbProgressKind::Uninstalling => format!("Uninstalling {}...", spec.os_name),
     };
+    let pct = spec.pct.min(100);
+    let show_acc_hint = spec.multi_minute_p1_copy && !spec.done;
 
     let title_h = 36;
     let caution_h = 28;
+    let acc_h = if show_acc_hint { 28 } else { 0 };
     let bar_h = 12;
     let step_h = 28;
-    let gap = 22;
-    let total_h = title_h + gap + caution_h + gap + bar_h + gap + step_h;
+    let gap = if show_acc_hint { 18 } else { 22 };
+    let total_h = title_h
+        + gap
+        + caution_h
+        + if show_acc_hint { 6 + acc_h } else { 0 }
+        + gap
+        + bar_h
+        + gap
+        + step_h;
     let mut y = 56 + (368 - total_h) / 2;
 
     draw_text_center(&mut pixels, &INTER_BOLD_28, y, title_h, COL_FG, &title);
     y += title_h + gap;
 
-    let (caution, c_col) = if done {
+    let (caution, c_col) = if spec.done {
         ("Done.", COL_MUTED)
+    } else if spec.multi_minute_p1_copy {
+        ("Do not turn off the car or remove USB/SD.", COL_AMBER)
     } else {
         ("Do not turn off the car.", COL_AMBER)
     };
     draw_text_center(&mut pixels, &INTER_REG_22, y, caution_h, c_col, caution);
-    y += caution_h + gap;
+    y += caution_h;
+
+    if show_acc_hint {
+        y += 6;
+        draw_text_center(
+            &mut pixels,
+            &INTER_REG_22,
+            y,
+            acc_h,
+            COL_MUTED,
+            "Keep engine running, or press brake / open door every 5 min.",
+        );
+        y += acc_h;
+    }
+    y += gap;
 
     let track_w = 560;
     let track_x = (FB_W as i32 - track_w) / 2;
@@ -110,13 +119,41 @@ pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usiz
     fill_rounded_rect(&mut pixels, track_x, y, fill_w, bar_h, 6, COL_FG);
     y += bar_h + gap;
 
-    let (s_font, s_col) = if done {
+    let status_line = if spec.done {
+        spec.step_label.to_string()
+    } else if let Some(eta) = spec.eta_label {
+        format!("{} ({pct}%)  \u{00b7}  {eta}", spec.step_label)
+    } else {
+        format!("{} ({pct}%)", spec.step_label)
+    };
+    let (s_font, s_col) = if spec.done {
         (&INTER_BOLD_22, COL_FG)
     } else {
         (&INTER_REG_22, COL_MUTED)
     };
-    draw_text_center(&mut pixels, s_font, y, step_h, s_col, step_label);
+    draw_text_center(&mut pixels, s_font, y, step_h, s_col, &status_line);
     pixels
+}
+
+/// Convenience wrapper for 3-step PID-1 progress screens (`step_idx` in `0..=2`).
+pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usize) -> Vec<u32> {
+    let (pct, step_label, done) = match (kind, step_idx) {
+        (FbProgressKind::Installing, 0) => (25u8, "Verifying", false),
+        (FbProgressKind::Installing, 1) => (64u8, "Installing", false),
+        (FbProgressKind::Installing, _) => (100u8, "Restarting", true),
+        (FbProgressKind::Uninstalling, 0) => (25u8, "Verifying", false),
+        (FbProgressKind::Uninstalling, 1) => (64u8, "Uninstalling", false),
+        (FbProgressKind::Uninstalling, _) => (100u8, "Restarting", true),
+    };
+    render_progress_frame_detailed(&FbProgressSpec {
+        kind,
+        os_name,
+        pct,
+        step_label,
+        eta_label: None,
+        multi_minute_p1_copy: false,
+        done,
+    })
 }
 
 fn measure_text(font: &FontStrike, text: &str) -> i32 {
@@ -301,6 +338,16 @@ impl Fb0ProgressPresenter {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (kind, os_name, step_idx);
+    }
+
+    pub fn present_detailed(&mut self, spec: &FbProgressSpec<'_>) {
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut fb) = self.inner {
+            let frame = render_progress_frame_detailed(spec);
+            fb.blit_xrgb8888(&frame);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = spec;
     }
 }
 

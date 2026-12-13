@@ -915,8 +915,27 @@ pub fn run_as_pid1() -> ! {
         }
     };
 
-    // Calm `/dev/fb0` progress (step 1: Installing / Uninstalling 64%).
-    fb_prog.present(fb_kind, fb_os_name, 1);
+    // Keep VIP SPI 0x0030 + DO_WDI watchdogs fed continuously throughout multi-minute
+    // p1 copies / NAND writes: Step 1 (Verifying/Backing up) -> Step 2 (Flashing/Restoring)
+    // -> Step 3 (Done / Restarting) with calm proportional-Inter /dev/fb0 progress!
+    fb_prog.present_detailed(&crate::fb_progress::FbProgressSpec {
+        kind: fb_kind,
+        os_name: fb_os_name,
+        pct: 48,
+        step_label: match fb_kind {
+            FbProgressKind::Installing => "Installing",
+            FbProgressKind::Uninstalling => "Uninstalling",
+        },
+        eta_label: None,
+        multi_minute_p1_copy: matches!(
+            &cfg,
+            FlashHelperConfig::Uninstall {
+                restore_erased_fill: true,
+                ..
+            }
+        ),
+        done: false,
+    });
 
     let auth = WriteSafetyAuth {
         allow_regular_file: false,

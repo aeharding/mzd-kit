@@ -1,0 +1,1037 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Pure-safe, zero-dependency streaming POSIX USTAR `.tar` archiver, extractor, and canonical
+//! directory-tree SHA-256 verifier for FAT32-safe `mmcblk0p1` (`/tmp/mnt/resources`) backup
+//! and 100% file-identical restore (`MZD_RECOVERY/p1-backup.tar`).
+//!
+//! Safety & embedded guarantees:
+//! - `#![forbid(unsafe_code)]`, zero external crate dependencies.
+//! - Uses a fixed 64 KiB heap buffer (never allocates large buffers on Stock 3.0.35 128 KiB stacks).
+//! - Streams deterministic sorted directory trees into a single `.tar` file so FAT32 USB/SD
+//!   scratch drives never mangle Unix permissions, symlinks, long filenames, or case sensitivity.
+//! - Supports GNU LongName (`'L'`) and LongLink (`'K'`) extensions for paths > 100 bytes.
+//! - Rejects absolute paths, `..` traversal, NUL bytes, special device/FIFO entries, and symlinks
+//!   escaping the destination root fail-closed.
+//! - Computes BOTH the archive `.tar` SHA-256 AND an independent canonical `tree_sha256` over
+//!   every restored file/dir/symlink (readback verified AFTER `fsck.relfs`!).
+
+#![forbid(unsafe_code)]
+
+use crate::OptionA2Error;
+use crate::sha256::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Component, Path, PathBuf};
+
+const TAR_BLOCK: usize = 512;
+const IO_CHUNK: usize = 64 * 1024;
+const MAX_LONG_NAME_BYTES: usize = 4096;
+
+/// Summary produced when archiving or hashing a directory tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TarBackupReport {
+    pub tar_sha256: Digest,
+    pub tar_bytes: u64,
+    pub tree_sha256: Digest,
+    pub file_count: u64,
+    pub total_bytes: u64,
+}
+
+/// Summary produced when hashing a directory tree directly on disk (post-restore readback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeHashReport {
+    pub tree_sha256: Digest,
+    pub file_count: u64,
+    pub total_bytes: u64,
+}
+
+/// Summary produced when extracting a verified `.tar` archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TarExtractReport {
+    pub tar_sha256: Digest,
+    pub tar_bytes: u64,
+    pub extracted_files: u64,
+    pub extracted_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+enum EntryKind {
+    Dir,
+    File { size: u64 },
+    Symlink { target: String },
+}
+
+#[derive(Debug, Clone)]
+struct WalkEntry {
+    rel_posix: String,
+    abs_path: PathBuf,
+    mode: u32,
+    mtime: u64,
+    kind: EntryKind,
+}
+
+/// Measure total regular-file payload bytes & entry count under `root` in deterministic order.
+pub fn measure_dir_tree(root: &Path) -> Result<(u64, u64), OptionA2Error> {
+    let entries = collect_sorted_entries(root)?;
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    for e in &entries {
+        if let EntryKind::File { size } = e.kind {
+            files = files.saturating_add(1);
+            bytes = bytes.saturating_add(size);
+        }
+    }
+    Ok((files, bytes))
+}
+
+fn collect_sorted_entries(root: &Path) -> Result<Vec<WalkEntry>, OptionA2Error> {
+    let meta = fs::symlink_metadata(root)
+        .map_err(|e| OptionA2Error::Io(format!("lstat {}: {e}", root.display())))?;
+    if !meta.file_type().is_dir() {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "tar source {} is not a directory",
+            root.display()
+        )));
+    }
+    let mut out = Vec::new();
+    walk_recursive(root, Path::new(""), &mut out)?;
+    out.sort_by(|a, b| a.rel_posix.cmp(&b.rel_posix));
+    Ok(out)
+}
+
+fn walk_recursive(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<(), OptionA2Error> {
+    let abs_dir = if rel.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let mut children: Vec<(String, PathBuf)> = Vec::new();
+    for ent in fs::read_dir(&abs_dir)
+        .map_err(|e| OptionA2Error::Io(format!("read_dir {}: {e}", abs_dir.display())))?
+    {
+        let ent = ent.map_err(|e| OptionA2Error::Io(format!("dir entry: {e}")))?;
+        let fname = ent.file_name();
+        let name_str = fname.to_str().ok_or_else(|| {
+            OptionA2Error::InvalidInput(format!("non-UTF-8 entry under {}", abs_dir.display()))
+        })?;
+        // Skip Reliance/ext4 internal lost+found or dot entries if any
+        if name_str == "." || name_str == ".." {
+            continue;
+        }
+        children.push((name_str.to_string(), ent.path()));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, abs_path) in children {
+        let child_rel = if rel.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            rel.join(&name)
+        };
+        let rel_posix = path_to_clean_posix(&child_rel)?;
+        let meta = fs::symlink_metadata(&abs_path)
+            .map_err(|e| OptionA2Error::Io(format!("lstat {}: {e}", abs_path.display())))?;
+        let mode = meta.mode() & 0o7777;
+        let mtime = meta.mtime().max(0) as u64;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            out.push(WalkEntry {
+                rel_posix,
+                abs_path,
+                mode,
+                mtime,
+                kind: EntryKind::Dir,
+            });
+            walk_recursive(root, &child_rel, out)?;
+        } else if ft.is_file() {
+            out.push(WalkEntry {
+                rel_posix,
+                abs_path,
+                mode,
+                mtime,
+                kind: EntryKind::File { size: meta.len() },
+            });
+        } else if ft.is_symlink() {
+            let target_os = fs::read_link(&abs_path)
+                .map_err(|e| OptionA2Error::Io(format!("read_link {}: {e}", abs_path.display())))?;
+            let target = target_os
+                .to_str()
+                .ok_or_else(|| {
+                    OptionA2Error::InvalidInput(format!(
+                        "non-UTF-8 symlink target at {}",
+                        abs_path.display()
+                    ))
+                })?
+                .to_string();
+            out.push(WalkEntry {
+                rel_posix,
+                abs_path,
+                mode,
+                mtime,
+                kind: EntryKind::Symlink { target },
+            });
+        } else {
+            return Err(OptionA2Error::InvalidInput(format!(
+                "unsupported special file node in tree: {}",
+                abs_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn path_to_clean_posix(rel: &Path) -> Result<String, OptionA2Error> {
+    let mut segs = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => {
+                let s = s
+                    .to_str()
+                    .ok_or_else(|| OptionA2Error::InvalidInput("non-UTF-8 path".to_string()))?;
+                if s.is_empty() || s == "." || s == ".." || s.contains('\0') {
+                    return Err(OptionA2Error::InvalidInput(format!(
+                        "forbidden path segment `{s}`"
+                    )));
+                }
+                segs.push(s);
+            }
+            _ => {
+                return Err(OptionA2Error::InvalidInput(format!(
+                    "non-relative path component in {}",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    if segs.is_empty() {
+        return Err(OptionA2Error::InvalidInput(
+            "empty archive path".to_string(),
+        ));
+    }
+    Ok(segs.join("/"))
+}
+
+fn validate_extract_relpath(raw: &str) -> Result<PathBuf, OptionA2Error> {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(PathBuf::new());
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\0') || trimmed.contains('\\') {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "refusing unsafe tar path `{raw}`"
+        )));
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    OptionA2Error::InvalidInput("non-UTF-8 tar entry".to_string())
+                })?;
+                if s.is_empty() || s == "." || s == ".." {
+                    return Err(OptionA2Error::InvalidInput(format!(
+                        "refusing traversal tar path `{raw}`"
+                    )));
+                }
+                out.push(s);
+            }
+            _ => {
+                return Err(OptionA2Error::InvalidInput(format!(
+                    "refusing non-normal tar path component `{raw}`"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn validate_symlink_within_root(rel_link: &Path, target: &str) -> Result<(), OptionA2Error> {
+    if target.is_empty() || target.contains('\0') || target.starts_with('/') {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "refusing absolute or empty symlink target `{target}`"
+        )));
+    }
+    let mut depth: isize = rel_link
+        .parent()
+        .map(|p| p.components().count() as isize)
+        .unwrap_or(0);
+    for comp in Path::new(target).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(OptionA2Error::InvalidInput(format!(
+                        "refusing symlink `{}` escaping root via `{target}`",
+                        rel_link.display()
+                    )));
+                }
+            }
+            Component::Normal(_) => depth += 1,
+            _ => {
+                return Err(OptionA2Error::InvalidInput(format!(
+                    "refusing unsafe symlink target `{target}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_octal(field: &mut [u8], val: u64) -> Result<(), OptionA2Error> {
+    let digits = field.len().saturating_sub(1);
+    let max_val = if digits >= 21 {
+        u64::MAX
+    } else {
+        (1u64 << (digits * 3)) - 1
+    };
+    if val > max_val {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "tar octal field overflow ({val} > {max_val})"
+        )));
+    }
+    let s = format!("{val:0width$o}", width = digits);
+    let bytes = s.as_bytes();
+    field[..digits].copy_from_slice(&bytes[bytes.len() - digits..]);
+    field[digits] = 0;
+    Ok(())
+}
+
+fn build_ustar_header(
+    name: &str,
+    mode: u32,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+    linkname: &str,
+) -> Result<[u8; TAR_BLOCK], OptionA2Error> {
+    let mut hdr = [0u8; TAR_BLOCK];
+    let name_bytes = name.as_bytes();
+    let link_bytes = linkname.as_bytes();
+    let name_len = name_bytes.len().min(100);
+    hdr[0..name_len].copy_from_slice(&name_bytes[..name_len]);
+    write_octal(&mut hdr[100..108], u64::from(mode & 0o7777))?;
+    write_octal(&mut hdr[108..116], 0)?; // uid
+    write_octal(&mut hdr[116..124], 0)?; // gid
+    write_octal(&mut hdr[124..136], size)?;
+    write_octal(&mut hdr[136..148], mtime)?;
+    // Checksum placeholder = 8 ASCII spaces
+    hdr[148..156].fill(b' ');
+    hdr[156] = typeflag;
+    let link_len = link_bytes.len().min(100);
+    hdr[157..157 + link_len].copy_from_slice(&link_bytes[..link_len]);
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+
+    let csum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+    let csum_str = format!("{csum:06o}\0 ");
+    hdr[148..156].copy_from_slice(csum_str.as_bytes());
+    Ok(hdr)
+}
+
+fn parse_octal(field: &[u8]) -> Result<u64, OptionA2Error> {
+    let s = std::str::from_utf8(field)
+        .map_err(|_| OptionA2Error::InvalidInput("non-UTF-8 tar octal field".to_string()))?;
+    let trimmed = s.trim_matches(|c: char| c == '\0' || c == ' ');
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(trimmed, 8)
+        .map_err(|_| OptionA2Error::InvalidInput(format!("invalid tar octal `{trimmed}`")))
+}
+
+fn parse_cstr(field: &[u8]) -> Result<String, OptionA2Error> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    std::str::from_utf8(&field[..end])
+        .map(|s| s.to_string())
+        .map_err(|_| OptionA2Error::InvalidInput("non-UTF-8 tar header string".to_string()))
+}
+
+fn verify_tar_header_checksum(hdr: &[u8; TAR_BLOCK]) -> Result<(), OptionA2Error> {
+    let expected = parse_octal(&hdr[148..156])?;
+    let mut unsigned_sum = 0u64;
+    for (idx, &b) in hdr.iter().enumerate() {
+        let v = if (148..156).contains(&idx) { b' ' } else { b };
+        unsigned_sum += u64::from(v);
+    }
+    if unsigned_sum != expected {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "tar header checksum mismatch (expected {expected:#o}, computed {unsigned_sum:#o})"
+        )));
+    }
+    Ok(())
+}
+
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+    written: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            written: 0,
+        }
+    }
+
+    fn write_all_hashed(&mut self, buf: &[u8]) -> Result<(), OptionA2Error> {
+        self.inner
+            .write_all(buf)
+            .map_err(|e| OptionA2Error::Io(format!("tar write failed: {e}")))?;
+        self.hasher.update(buf);
+        self.written = self.written.saturating_add(buf.len() as u64);
+        Ok(())
+    }
+
+    fn write_zero_pad(&mut self, unaligned_len: u64) -> Result<(), OptionA2Error> {
+        let rem = (unaligned_len % (TAR_BLOCK as u64)) as usize;
+        if rem != 0 {
+            let pad = [0u8; TAR_BLOCK];
+            self.write_all_hashed(&pad[..TAR_BLOCK - rem])?;
+        }
+        Ok(())
+    }
+
+    fn write_gnu_long_record(&mut self, typeflag: u8, text: &str) -> Result<(), OptionA2Error> {
+        let mut payload = text.as_bytes().to_vec();
+        payload.push(0);
+        let hdr = build_ustar_header(
+            "././@LongLink",
+            0o644,
+            payload.len() as u64,
+            0,
+            typeflag,
+            "",
+        )?;
+        self.write_all_hashed(&hdr)?;
+        self.write_all_hashed(&payload)?;
+        self.write_zero_pad(payload.len() as u64)
+    }
+
+    fn finish(mut self) -> Result<(W, Digest, u64), OptionA2Error> {
+        let eof = [0u8; TAR_BLOCK * 2];
+        self.write_all_hashed(&eof)?;
+        let digest = self.hasher.finalize();
+        Ok((self.inner, digest, self.written))
+    }
+}
+
+fn update_tree_hash_entry(
+    tree_hasher: &mut Sha256,
+    rel_posix: &str,
+    kind_tag: &[u8],
+    mode: u32,
+    extra: &[u8],
+) {
+    tree_hasher.update(kind_tag);
+    tree_hasher.update(b"\0");
+    tree_hasher.update(rel_posix.as_bytes());
+    tree_hasher.update(b"\0");
+    // Mask to standard permission bits (FAT32/RelFS/ext4/macOS preserve 0o777 cleanly)
+    tree_hasher.update(&(mode & 0o777).to_le_bytes());
+    tree_hasher.update(extra);
+    tree_hasher.update(b"\n");
+}
+
+/// Stream directory `src_dir` into a single POSIX USTAR `.tar` archive at `tar_path` atomically
+/// (`tmp -> fsync -> rename`), returning BOTH `tar_sha256` and canonical `tree_sha256`.
+///
+/// Calls `on_progress(bytes_done, total_bytes)` during streaming so UI/watchdog callers stay live.
+pub fn archive_dir_to_tar<F>(
+    src_dir: &Path,
+    tar_path: &Path,
+    mut on_progress: F,
+) -> Result<TarBackupReport, OptionA2Error>
+where
+    F: FnMut(u64, u64),
+{
+    let entries = collect_sorted_entries(src_dir)?;
+    let total_bytes: u64 = entries
+        .iter()
+        .map(|e| match e.kind {
+            EntryKind::File { size } => size,
+            _ => 0,
+        })
+        .sum();
+    let file_count: u64 = entries
+        .iter()
+        .filter(|e| matches!(e.kind, EntryKind::File { .. }))
+        .count() as u64;
+
+    let parent = tar_path.parent().ok_or_else(|| {
+        OptionA2Error::InvalidInput(format!("tar path {} has no parent", tar_path.display()))
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|e| OptionA2Error::Io(format!("create_dir_all {}: {e}", parent.display())))?;
+    let tmp_path = parent.join(format!(
+        ".{}.tmp.{}",
+        tar_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("p1-backup.tar"),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_path);
+
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| OptionA2Error::Io(format!("create {}: {e}", tmp_path.display())))?;
+    let mut writer = HashingWriter::new(file);
+    let mut tree_hasher = Sha256::new();
+    let mut io_buf = vec![0u8; IO_CHUNK];
+    let mut bytes_done = 0u64;
+    on_progress(0, total_bytes);
+
+    for entry in &entries {
+        match &entry.kind {
+            EntryKind::Dir => {
+                let dir_name = format!("{}/", entry.rel_posix);
+                if dir_name.len() > 100 {
+                    writer.write_gnu_long_record(b'L', &dir_name)?;
+                }
+                let hdr = build_ustar_header(&dir_name, entry.mode, 0, entry.mtime, b'5', "")?;
+                writer.write_all_hashed(&hdr)?;
+                update_tree_hash_entry(&mut tree_hasher, &entry.rel_posix, b"D", entry.mode, &[]);
+            }
+            EntryKind::Symlink { target } => {
+                validate_symlink_within_root(Path::new(&entry.rel_posix), target)?;
+                if entry.rel_posix.len() > 100 {
+                    writer.write_gnu_long_record(b'L', &entry.rel_posix)?;
+                }
+                if target.len() > 100 {
+                    writer.write_gnu_long_record(b'K', target)?;
+                }
+                let hdr =
+                    build_ustar_header(&entry.rel_posix, entry.mode, 0, entry.mtime, b'2', target)?;
+                writer.write_all_hashed(&hdr)?;
+                update_tree_hash_entry(
+                    &mut tree_hasher,
+                    &entry.rel_posix,
+                    b"L",
+                    0o777,
+                    target.as_bytes(),
+                );
+            }
+            EntryKind::File { size } => {
+                if entry.rel_posix.len() > 100 {
+                    writer.write_gnu_long_record(b'L', &entry.rel_posix)?;
+                }
+                let hdr =
+                    build_ustar_header(&entry.rel_posix, entry.mode, *size, entry.mtime, b'0', "")?;
+                writer.write_all_hashed(&hdr)?;
+
+                let mut src = File::open(&entry.abs_path).map_err(|e| {
+                    OptionA2Error::Io(format!("open {}: {e}", entry.abs_path.display()))
+                })?;
+                let mut f_hasher = Sha256::new();
+                let mut copied = 0u64;
+                while copied < *size {
+                    let want = ((*size - copied) as usize).min(io_buf.len());
+                    let n = src.read(&mut io_buf[..want]).map_err(|e| {
+                        OptionA2Error::Io(format!("read {}: {e}", entry.abs_path.display()))
+                    })?;
+                    if n == 0 {
+                        return Err(OptionA2Error::Io(format!(
+                            "unexpected EOF reading {} ({copied}/{size} B)",
+                            entry.abs_path.display()
+                        )));
+                    }
+                    f_hasher.update(&io_buf[..n]);
+                    writer.write_all_hashed(&io_buf[..n])?;
+                    copied += n as u64;
+                    bytes_done = bytes_done.saturating_add(n as u64);
+                    on_progress(bytes_done, total_bytes);
+                }
+                writer.write_zero_pad(*size)?;
+                let f_digest = f_hasher.finalize();
+                let mut extra = Vec::with_capacity(40);
+                extra.extend_from_slice(&size.to_le_bytes());
+                extra.extend_from_slice(&f_digest.0);
+                update_tree_hash_entry(
+                    &mut tree_hasher,
+                    &entry.rel_posix,
+                    b"F",
+                    entry.mode,
+                    &extra,
+                );
+            }
+        }
+    }
+
+    let (file, tar_sha256, tar_bytes) = writer.finish()?;
+    file.sync_all()
+        .map_err(|e| OptionA2Error::Io(format!("fsync {}: {e}", tmp_path.display())))?;
+    drop(file);
+    fs::rename(&tmp_path, tar_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        OptionA2Error::Io(format!(
+            "rename {} -> {}: {e}",
+            tmp_path.display(),
+            tar_path.display()
+        ))
+    })?;
+    if let Ok(df) = File::open(parent) {
+        let _ = df.sync_all();
+    }
+    on_progress(total_bytes, total_bytes);
+
+    Ok(TarBackupReport {
+        tar_sha256,
+        tar_bytes,
+        tree_sha256: tree_hasher.finalize(),
+        file_count,
+        total_bytes,
+    })
+}
+
+/// Independently read back a `.tar` file from disk to verify its SHA-256 matches `expected`
+/// BEFORE making any destructive write on the vehicle.
+pub fn verify_tar_file_sha256<F>(
+    tar_path: &Path,
+    expected: Digest,
+    mut on_progress: F,
+) -> Result<u64, OptionA2Error>
+where
+    F: FnMut(u64, u64),
+{
+    let meta = fs::symlink_metadata(tar_path)
+        .map_err(|e| OptionA2Error::Io(format!("lstat {}: {e}", tar_path.display())))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "tar backup {} must be a regular non-symlink file",
+            tar_path.display()
+        )));
+    }
+    let total = meta.len();
+    let mut f = File::open(tar_path)
+        .map_err(|e| OptionA2Error::Io(format!("open {}: {e}", tar_path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; IO_CHUNK];
+    let mut done = 0u64;
+    on_progress(0, total);
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", tar_path.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        done += n as u64;
+        on_progress(done, total);
+    }
+    let actual = hasher.finalize();
+    if actual != expected {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "tar backup {} SHA-256 mismatch (expected {expected}, got {actual})",
+            tar_path.display()
+        )));
+    }
+    Ok(done)
+}
+
+struct HashingReader<R: Read> {
+    inner: R,
+    hasher: Sha256,
+    read_bytes: u64,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            read_bytes: 0,
+        }
+    }
+
+    fn read_exact_hashed(&mut self, buf: &mut [u8]) -> Result<bool, OptionA2Error> {
+        let mut off = 0usize;
+        while off < buf.len() {
+            let n = self
+                .inner
+                .read(&mut buf[off..])
+                .map_err(|e| OptionA2Error::Io(format!("tar read failed: {e}")))?;
+            if n == 0 {
+                if off == 0 {
+                    return Ok(false);
+                }
+                return Err(OptionA2Error::IntegrityMismatch(
+                    "truncated tar stream".to_string(),
+                ));
+            }
+            self.hasher.update(&buf[off..off + n]);
+            self.read_bytes += n as u64;
+            off += n;
+        }
+        Ok(true)
+    }
+
+    fn skip_zero_pad(&mut self, unaligned_len: u64) -> Result<(), OptionA2Error> {
+        let rem = (unaligned_len % (TAR_BLOCK as u64)) as usize;
+        if rem != 0 {
+            let mut pad = [0u8; TAR_BLOCK];
+            if !self.read_exact_hashed(&mut pad[..TAR_BLOCK - rem])? {
+                return Err(OptionA2Error::IntegrityMismatch(
+                    "truncated tar padding block".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_remaining(&mut self) -> Result<(), OptionA2Error> {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = self
+                .inner
+                .read(&mut buf)
+                .map_err(|e| OptionA2Error::Io(format!("tar tail read failed: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            self.hasher.update(&buf[..n]);
+            self.read_bytes += n as u64;
+        }
+        Ok(())
+    }
+}
+
+/// Extract a POSIX USTAR `.tar` archive at `tar_path` into `dst_dir`, verifying `expected_tar_sha256`
+/// (if provided) on the streamed bytes and rejecting any traversal/absolute/special entries!
+pub fn extract_tar_to_dir<F>(
+    tar_path: &Path,
+    dst_dir: &Path,
+    expected_tar_sha256: Option<Digest>,
+    mut on_progress: F,
+) -> Result<TarExtractReport, OptionA2Error>
+where
+    F: FnMut(u64, u64),
+{
+    let meta = fs::symlink_metadata(tar_path)
+        .map_err(|e| OptionA2Error::Io(format!("lstat {}: {e}", tar_path.display())))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "tar archive {} must be a regular non-symlink file",
+            tar_path.display()
+        )));
+    }
+    let total_tar_bytes = meta.len();
+    fs::create_dir_all(dst_dir)
+        .map_err(|e| OptionA2Error::Io(format!("create_dir_all {}: {e}", dst_dir.display())))?;
+
+    let f = File::open(tar_path)
+        .map_err(|e| OptionA2Error::Io(format!("open {}: {e}", tar_path.display())))?;
+    let mut reader = HashingReader::new(f);
+    let mut hdr = [0u8; TAR_BLOCK];
+    let mut io_buf = vec![0u8; IO_CHUNK];
+    let mut pending_long_name: Option<String> = None;
+    let mut pending_long_link: Option<String> = None;
+    let mut deferred_dir_modes: BTreeMap<PathBuf, u32> = BTreeMap::new();
+    let mut extracted_files = 0u64;
+    let mut extracted_bytes = 0u64;
+
+    on_progress(0, total_tar_bytes);
+
+    while reader.read_exact_hashed(&mut hdr)? {
+        if hdr.iter().all(|&b| b == 0) {
+            // Standard two-zero-block EOF trailer
+            reader.drain_remaining()?;
+            break;
+        }
+        verify_tar_header_checksum(&hdr)?;
+        let typeflag = hdr[156];
+        let size = parse_octal(&hdr[124..136])?;
+        let mode = (parse_octal(&hdr[100..108])? as u32) & 0o777;
+
+        // GNU LongName ('L') / LongLink ('K') metadata records
+        if typeflag == b'L' || typeflag == b'K' {
+            if size == 0 || size as usize > MAX_LONG_NAME_BYTES {
+                return Err(OptionA2Error::InvalidInput(format!(
+                    "invalid GNU long-link length {size}"
+                )));
+            }
+            let mut raw = vec![0u8; size as usize];
+            if !reader.read_exact_hashed(&mut raw)? {
+                return Err(OptionA2Error::IntegrityMismatch(
+                    "truncated GNU long-link payload".to_string(),
+                ));
+            }
+            reader.skip_zero_pad(size)?;
+            let s = parse_cstr(&raw)?;
+            if typeflag == b'L' {
+                pending_long_name = Some(s);
+            } else {
+                pending_long_link = Some(s);
+            }
+            continue;
+        }
+
+        let raw_name = if let Some(ln) = pending_long_name.take() {
+            ln
+        } else {
+            let prefix = parse_cstr(&hdr[345..500])?;
+            let base = parse_cstr(&hdr[0..100])?;
+            if prefix.is_empty() {
+                base
+            } else {
+                format!("{prefix}/{base}")
+            }
+        };
+        let raw_link = if let Some(ll) = pending_long_link.take() {
+            ll
+        } else {
+            parse_cstr(&hdr[157..257])?
+        };
+
+        let rel = validate_extract_relpath(&raw_name)?;
+        if rel.as_os_str().is_empty() {
+            if size > 0 {
+                return Err(OptionA2Error::InvalidInput(
+                    "tar entry with empty path has non-zero payload".to_string(),
+                ));
+            }
+            continue;
+        }
+        let target_path = dst_dir.join(&rel);
+
+        match typeflag {
+            b'5' => {
+                fs::create_dir_all(&target_path).map_err(|e| {
+                    OptionA2Error::Io(format!("mkdir {}: {e}", target_path.display()))
+                })?;
+                deferred_dir_modes.insert(target_path, mode);
+            }
+            b'0' | 0 => {
+                if let Some(p) = target_path.parent() {
+                    fs::create_dir_all(p)
+                        .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", p.display())))?;
+                }
+                if fs::symlink_metadata(&target_path).is_ok() {
+                    let _ = fs::remove_file(&target_path);
+                }
+                let mut out_f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target_path)
+                    .map_err(|e| {
+                        OptionA2Error::Io(format!("create {}: {e}", target_path.display()))
+                    })?;
+                let mut rem = size;
+                while rem > 0 {
+                    let want = (rem as usize).min(io_buf.len());
+                    if !reader.read_exact_hashed(&mut io_buf[..want])? {
+                        return Err(OptionA2Error::IntegrityMismatch(format!(
+                            "truncated file payload for {}",
+                            rel.display()
+                        )));
+                    }
+                    out_f.write_all(&io_buf[..want]).map_err(|e| {
+                        OptionA2Error::Io(format!("write {}: {e}", target_path.display()))
+                    })?;
+                    rem -= want as u64;
+                    extracted_bytes += want as u64;
+                    on_progress(reader.read_bytes.min(total_tar_bytes), total_tar_bytes);
+                }
+                reader.skip_zero_pad(size)?;
+                let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(mode));
+                extracted_files += 1;
+            }
+            b'2' => {
+                validate_symlink_within_root(&rel, &raw_link)?;
+                if let Some(p) = target_path.parent() {
+                    fs::create_dir_all(p)
+                        .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", p.display())))?;
+                }
+                if fs::symlink_metadata(&target_path).is_ok() {
+                    let _ = fs::remove_file(&target_path);
+                }
+                symlink(&raw_link, &target_path).map_err(|e| {
+                    OptionA2Error::Io(format!(
+                        "symlink {} -> {raw_link}: {e}",
+                        target_path.display()
+                    ))
+                })?;
+            }
+            other => {
+                return Err(OptionA2Error::InvalidInput(format!(
+                    "unsupported tar entry typeflag 0x{other:02x} for `{raw_name}`"
+                )));
+            }
+        }
+        on_progress(reader.read_bytes.min(total_tar_bytes), total_tar_bytes);
+    }
+
+    // Apply directory modes deepest-first so read-only dirs do not block child extraction!
+    for (dir_path, mode) in deferred_dir_modes.into_iter().rev() {
+        let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(mode));
+    }
+
+    let tar_sha256 = reader.hasher.finalize();
+    if let Some(exp) = expected_tar_sha256.filter(|exp| tar_sha256 != *exp) {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "tar archive {} SHA-256 mismatch during extract (expected {exp}, got {tar_sha256})",
+            tar_path.display()
+        )));
+    }
+    on_progress(total_tar_bytes, total_tar_bytes);
+
+    Ok(TarExtractReport {
+        tar_sha256,
+        tar_bytes: reader.read_bytes,
+        extracted_files,
+        extracted_bytes,
+    })
+}
+
+/// Independently walk `root` on disk (after `fsck.relfs`!) and compute the exact canonical
+/// `tree_sha256` matching [`archive_dir_to_tar`], proving 100% file-identical restoration.
+pub fn hash_dir_tree<F>(root: &Path, mut on_progress: F) -> Result<TreeHashReport, OptionA2Error>
+where
+    F: FnMut(u64, u64),
+{
+    let entries = collect_sorted_entries(root)?;
+    let total_bytes: u64 = entries
+        .iter()
+        .map(|e| match e.kind {
+            EntryKind::File { size } => size,
+            _ => 0,
+        })
+        .sum();
+    let mut tree_hasher = Sha256::new();
+    let mut io_buf = vec![0u8; IO_CHUNK];
+    let mut file_count = 0u64;
+    let mut bytes_done = 0u64;
+    on_progress(0, total_bytes);
+
+    for entry in &entries {
+        match &entry.kind {
+            EntryKind::Dir => {
+                update_tree_hash_entry(&mut tree_hasher, &entry.rel_posix, b"D", entry.mode, &[]);
+            }
+            EntryKind::Symlink { target } => {
+                update_tree_hash_entry(
+                    &mut tree_hasher,
+                    &entry.rel_posix,
+                    b"L",
+                    0o777,
+                    target.as_bytes(),
+                );
+            }
+            EntryKind::File { size } => {
+                let mut f = File::open(&entry.abs_path).map_err(|e| {
+                    OptionA2Error::Io(format!("open {}: {e}", entry.abs_path.display()))
+                })?;
+                let mut f_hasher = Sha256::new();
+                let mut read_total = 0u64;
+                loop {
+                    let n = f.read(&mut io_buf).map_err(|e| {
+                        OptionA2Error::Io(format!("read {}: {e}", entry.abs_path.display()))
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    f_hasher.update(&io_buf[..n]);
+                    read_total += n as u64;
+                    bytes_done = bytes_done.saturating_add(n as u64);
+                    on_progress(bytes_done.min(total_bytes), total_bytes);
+                }
+                if read_total != *size {
+                    return Err(OptionA2Error::IntegrityMismatch(format!(
+                        "file {} size changed during readback ({read_total} != {size})",
+                        entry.abs_path.display()
+                    )));
+                }
+                let f_digest = f_hasher.finalize();
+                let mut extra = Vec::with_capacity(40);
+                extra.extend_from_slice(&size.to_le_bytes());
+                extra.extend_from_slice(&f_digest.0);
+                update_tree_hash_entry(
+                    &mut tree_hasher,
+                    &entry.rel_posix,
+                    b"F",
+                    entry.mode,
+                    &extra,
+                );
+                file_count += 1;
+            }
+        }
+    }
+    on_progress(total_bytes, total_bytes);
+    Ok(TreeHashReport {
+        tree_sha256: tree_hasher.finalize(),
+        file_count,
+        total_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tar_round_trip_long_paths_symlinks_and_tree_sha256_exact() {
+        let base = std::env::temp_dir().join(format!("mzd-tar-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("p1_src");
+        let dst = base.join("p1_dst");
+        let tar = base.join("MZD_RECOVERY/p1-backup.tar");
+
+        // Build realistic nested resources tree incl. >100-byte GNU LongName path & relative symlink
+        let deep = src
+            .join("jci/opera/opera_dir/userjs/resources/fonts/extra_long_regional_voice_tts_pack_eu_na_4a");
+        fs::create_dir_all(&deep).unwrap();
+        let long_file = deep.join("voice_database_manifest_and_acoustic_model_segment_001.bin");
+        let payload = vec![0x5Au8; 131_077]; // non-512-aligned > 2x IO_CHUNK
+        fs::write(&long_file, &payload).unwrap();
+        fs::set_permissions(&long_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let small = src.join("version.txt");
+        fs::write(&small, b"74.00.324A\n").unwrap();
+        symlink("version.txt", src.join("current_version.txt")).unwrap();
+
+        let mut progress_ticks = 0usize;
+        let rep = archive_dir_to_tar(&src, &tar, |done, total| {
+            assert!(done <= total);
+            progress_ticks += 1;
+        })
+        .unwrap();
+        assert!(progress_ticks >= 3);
+        assert_eq!(rep.file_count, 2);
+        assert_eq!(rep.total_bytes, payload.len() as u64 + 11);
+
+        verify_tar_file_sha256(&tar, rep.tar_sha256, |_, _| {}).unwrap();
+        let ext = extract_tar_to_dir(&tar, &dst, Some(rep.tar_sha256), |_, _| {}).unwrap();
+        assert_eq!(ext.extracted_files, 2);
+        assert_eq!(ext.extracted_bytes, rep.total_bytes);
+
+        let verify = hash_dir_tree(&dst, |_, _| {}).unwrap();
+        assert_eq!(verify.tree_sha256, rep.tree_sha256);
+        assert_eq!(verify.file_count, rep.file_count);
+        assert_eq!(verify.total_bytes, rep.total_bytes);
+
+        // Tamper 1 byte -> hash_dir_tree MUST detect!
+        fs::write(dst.join("version.txt"), b"74.00.324B\n").unwrap();
+        let tampered = hash_dir_tree(&dst, |_, _| {}).unwrap();
+        assert_ne!(tampered.tree_sha256, rep.tree_sha256);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_rejects_path_traversal_and_escaping_symlink() {
+        assert!(validate_extract_relpath("../etc/passwd").is_err());
+        assert!(validate_extract_relpath("/etc/passwd").is_err());
+        assert!(validate_extract_relpath("a/../../b").is_err());
+        assert!(validate_symlink_within_root(Path::new("a/link"), "../../escape").is_err());
+        assert!(validate_symlink_within_root(Path::new("a/link"), "/etc/shadow").is_err());
+        assert!(validate_symlink_within_root(Path::new("a/link"), "../ok").is_ok());
+    }
+}

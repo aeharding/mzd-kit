@@ -17,6 +17,9 @@ use mzd_boot_kexec::toob::{
     TOOB_SECTOR_SIZE,
 };
 use mzd_boot_kexec::zimage::splice_zimage_with_dtb;
+use mzd_boot_layout::boot_state::{
+    load_boot_state, save_boot_state_atomic, BootSelection, DefaultOs, SlotBootMode,
+};
 use mzd_boot_layout::{
     plan_factory_revert, plan_install, FactoryMbrLayout, InstallPlan, RegionProfile, RevertPlan,
     ShrinkPolicy, HARDWARE_EMMC_TOTAL_SECTORS, MIB, SECTOR_SIZE,
@@ -28,8 +31,8 @@ use mzd_boot_menu::hw_linux::{
 use mzd_boot_menu::png::write_xrgb8888_png;
 use mzd_boot_menu::render::{render_menu, Canvas, SCREEN_H, SCREEN_W};
 use mzd_boot_menu::state::{
-    format_os_label, MenuAction, MenuState, ProgressKind, ReturnScreen, Screen, UsbBundleInfo,
-    DEFAULT_RECOVERY_COUNTDOWN_S,
+    format_os_label, DefaultOsChoice, MenuAction, MenuState, ProgressKind, ReturnScreen,
+    ScratchMedia, Screen, UsbBundleInfo, DEFAULT_RECOVERY_COUNTDOWN_S,
 };
 use std::env;
 use std::fs;
@@ -48,10 +51,12 @@ fn print_usage() {
            mzd-boot plan [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--min-p3-mib <MiB>] [--json]\n\
            mzd-boot verify-revert [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--json]\n\
            mzd-boot verify-bundle --boot-dir <DIR> [--json]\n\
-           mzd-boot menu [--check-trigger] [--probe-ms <MS>] [--recovery [--countdown <S>]]\n\
+           mzd-boot boot-state <show|select|settle|set-default> --state <PATH> [--default custom|stock] [--force-custom] [--dry-run] [--json]\n\
+           mzd-boot menu [--check-trigger] [--probe-ms <MS>] [--recovery [--countdown <S>]] [--boot-state <PATH>]\n\
                          [--installed-name <NAME>] [--installed-version <VER>] [--usb-name <NAME>] [--usb-version <VER>]\n\
+                         [--default-os <custom|stock>] [--scratch-ready <none|usb|sd>]\n\
                          [--stock-toob <PATH>] [--carrier-bin <PATH>] [--option-a2-bin <PATH>] [--drm-device <PATH>]\n\
-                         [--dump-png <PATH> --screen <main|recovery|usb|confirm-uninstall|confirm-install|popup|installing|uninstalling> [--focus <N>] [--step <N>] [--paused]]\n\
+                         [--dump-png <PATH> --screen <main|recovery|usb|confirm-uninstall|confirm-install|popup|first-install|installing|uninstalling> [--focus <N>] [--step <N>] [--pct <N>] [--eta-secs <N>] [--paused]]\n\
            mzd-boot usb-prompt --stdin-keys --no-hw-io --bundle-dir <DIR> [--os-name <NAME>] [--os-version <VER>]\n\
                                [--installed-name <NAME>] [--installed-version <VER>] [--stock-toob <PATH>] [--drm-device <PATH>]\n\
                                [--allow-install | --no-install] [--headless] [--dump-png <PATH>]\n\
@@ -814,6 +819,38 @@ fn version_badge() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
 }
 
+/// Atomically persist `default_os` (`★` Favorites toggle) to `boot-state.toml`.
+/// If the containing `mmcblk0p3` mount is currently read-only (`EROFS`), briefly remounts it
+/// `rw`, writes atomically (`tmp -> fsync -> rename`), and unconditionally remounts `ro`.
+fn persist_default_os_to_boot_state(path: &Path, choice: DefaultOsChoice) {
+    let Ok(mut bs) = load_boot_state(path) else {
+        return;
+    };
+    bs.set_default_os(match choice {
+        DefaultOsChoice::Custom => DefaultOs::Custom,
+        DefaultOsChoice::Stock => DefaultOs::Stock,
+    });
+    if save_boot_state_atomic(path, &bs).is_ok() {
+        return;
+    }
+    // `<mnt>/mzd-boot/boot-state.toml` -> mountpoint is grandparent directory (`<mnt>`).
+    if let Some(mnt) = path.parent().and_then(|d| d.parent()) {
+        if Command::new("mount")
+            .args(["-o", "remount,rw"])
+            .arg(mnt)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let _ = save_boot_state_atomic(path, &bs);
+            let _ = Command::new("sync").status();
+            let _ = Command::new("mount")
+                .args(["-o", "remount,ro"])
+                .arg(mnt)
+                .status();
+        }
+    }
+}
+
 fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     let mut check_trigger = false;
     let mut probe_ms: u64 = 0;
@@ -824,6 +861,9 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     let mut installed_ver_arg: Option<String> = None;
     let mut usb_name_arg: Option<String> = None;
     let mut usb_ver_arg: Option<String> = None;
+    let mut boot_state_path: Option<PathBuf> = None;
+    let mut default_os_override: Option<DefaultOsChoice> = None;
+    let mut scratch_ready_override: Option<Option<ScratchMedia>> = None;
     let mut stock_toob = PathBuf::from(DEFAULT_STOCK_TOOB_PATH);
     let mut carrier_bin = PathBuf::from("/bin/mzd-carrier");
     let mut option_a2_bin = PathBuf::from("/bin/option-a2-ffx00");
@@ -832,6 +872,8 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     let mut dump_screen = String::from("main");
     let mut dump_focus: usize = 0;
     let mut dump_step: usize = 1;
+    let mut dump_pct: Option<u8> = None;
+    let mut dump_eta_secs: Option<u16> = None;
     let mut allow_install_override: Option<bool> = None;
     let mut allow_uninstall_override: Option<bool> = None;
 
@@ -875,6 +917,48 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             }
             "--usb-version" => {
                 usb_ver_arg = Some(require_str("--usb-version", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--boot-state" => {
+                boot_state_path =
+                    Some(PathBuf::from(require_str("--boot-state", args.get(i + 1))?));
+                i += 2;
+            }
+            "--default-os" => {
+                let raw = require_str("--default-os", args.get(i + 1))?;
+                default_os_override = Some(match raw {
+                    "custom" => DefaultOsChoice::Custom,
+                    "stock" => DefaultOsChoice::Stock,
+                    other => {
+                        return Err(format!(
+                            "invalid --default-os '{other}' (expected custom or stock)"
+                        ));
+                    }
+                });
+                i += 2;
+            }
+            "--scratch-ready" => {
+                let raw = require_str("--scratch-ready", args.get(i + 1))?;
+                scratch_ready_override = Some(match raw {
+                    "none" => None,
+                    "usb" => Some(ScratchMedia::UsbDrive),
+                    "sd" => Some(ScratchMedia::SdCard),
+                    other => {
+                        return Err(format!(
+                            "invalid --scratch-ready '{other}' (expected none, usb, or sd)"
+                        ));
+                    }
+                });
+                i += 2;
+            }
+            "--pct" => {
+                let n = parse_u64_flag("--pct", args.get(i + 1))?;
+                dump_pct = Some(n.min(100) as u8);
+                i += 2;
+            }
+            "--eta-secs" => {
+                let n = parse_u64_flag("--eta-secs", args.get(i + 1))?;
+                dump_eta_secs = Some(n.min(u16::MAX as u64) as u16);
                 i += 2;
             }
             "--stock-toob" => {
@@ -945,8 +1029,26 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         };
     }
 
-    let installed_name =
-        read_installed_os_label(installed_name_arg.as_deref(), installed_ver_arg.as_deref());
+    let loaded_boot_state = boot_state_path
+        .as_deref()
+        .and_then(|p| load_boot_state(p).ok());
+    let installed_name = if installed_name_arg.is_some() {
+        read_installed_os_label(installed_name_arg.as_deref(), installed_ver_arg.as_deref())
+    } else if let Some(ref bs) = loaded_boot_state {
+        bs.active_display_label()
+    } else {
+        read_installed_os_label(None, installed_ver_arg.as_deref())
+    };
+    let initial_default_os = default_os_override.unwrap_or_else(|| {
+        loaded_boot_state
+            .as_ref()
+            .map(|bs| match bs.default_os {
+                DefaultOs::Custom => DefaultOsChoice::Custom,
+                DefaultOs::Stock => DefaultOsChoice::Stock,
+            })
+            .unwrap_or(DefaultOsChoice::Custom)
+    });
+    let initial_scratch = scratch_ready_override.unwrap_or(None);
     let has_stock = stock_toob.is_file();
     let allow_install = allow_install_override.unwrap_or(has_stock || dump_png.is_some());
     let allow_uninstall = allow_uninstall_override.unwrap_or(has_stock || dump_png.is_some());
@@ -990,10 +1092,21 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                 Some(dummy_usb),
             ),
             "popup" => (Screen::ParkedPopup { focus: dump_focus }, Some(dummy_usb)),
+            "first-install" => (
+                Screen::Progress {
+                    kind: ProgressKind::FirstTimeInstall,
+                    step_idx: dump_step,
+                    pct_override: dump_pct,
+                    eta_secs_override: dump_eta_secs,
+                },
+                Some(dummy_usb),
+            ),
             "installing" => (
                 Screen::Progress {
                     kind: ProgressKind::Installing,
                     step_idx: dump_step,
+                    pct_override: dump_pct,
+                    eta_secs_override: dump_eta_secs,
                 },
                 Some(dummy_usb),
             ),
@@ -1001,18 +1114,22 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                 Screen::Progress {
                     kind: ProgressKind::Uninstalling,
                     step_idx: dump_step,
+                    pct_override: dump_pct,
+                    eta_secs_override: dump_eta_secs,
                 },
                 None,
             ),
             other => {
                 return Err(format!(
-                    "unknown --screen '{other}' (expected main, recovery, usb, confirm-uninstall, confirm-install, popup, installing, or uninstalling)"
+                    "unknown --screen '{other}' (expected main, recovery, usb, confirm-uninstall, confirm-install, popup, first-install, installing, or uninstalling)"
                 ));
             }
         };
         let state = MenuState {
             version: version_badge(),
             installed_name,
+            default_os: initial_default_os,
+            scratch_media: initial_scratch,
             allow_install,
             allow_uninstall,
             usb,
@@ -1045,14 +1162,21 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             allow_uninstall,
         )
     };
+    state.default_os = initial_default_os;
+    state.scratch_media = initial_scratch;
     let cfg = StandaloneMenuConfig {
         drm_device,
         probe_ms,
         skip_hw_probe: false,
     };
+    let bs_path_for_cb = boot_state_path.clone();
     // Keep `_outcome` alive across `execute_standalone_menu_action` so any active USB mountpoint
     // (for TryUsb / InstallUsb) and progress DRM scanout stay intact until action execution ends!
-    let outcome = run_standalone_menu(&mut state, &cfg)?;
+    let outcome = run_standalone_menu(&mut state, &cfg, move |choice| {
+        if let Some(ref p) = bs_path_for_cb {
+            persist_default_os_to_boot_state(p, choice);
+        }
+    })?;
     execute_standalone_menu_action(
         outcome.action.clone(),
         &installed_name,
@@ -1173,7 +1297,10 @@ fn execute_standalone_menu_action(
     option_a2_bin: &Path,
 ) -> Result<CmdResult, String> {
     match action {
-        MenuAction::None | MenuAction::BootInstalled | MenuAction::Dismiss => {
+        MenuAction::None
+        | MenuAction::BootInstalled
+        | MenuAction::Dismiss
+        | MenuAction::PersistDefaultOs(_) => {
             Ok(CmdResult::ok("MENU_ACTION: boot_installed".to_string()))
         }
         MenuAction::Preempted => Ok(CmdResult {
@@ -1409,6 +1536,231 @@ fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
     })
 }
 
+fn run_boot_state(args: &[String]) -> Result<CmdResult, String> {
+    if args.is_empty() {
+        return Err(
+            "boot-state requires a subaction: show, select, settle, or set-default".to_string(),
+        );
+    }
+    let subaction = args[0].as_str();
+    let mut state_path: Option<PathBuf> = None;
+    let mut default_arg: Option<DefaultOs> = None;
+    let mut force_custom = false;
+    let mut dry_run = false;
+    let mut json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => {
+                state_path = Some(PathBuf::from(require_str("--state", args.get(i + 1))?));
+                i += 2;
+            }
+            "--default" => {
+                let raw = require_str("--default", args.get(i + 1))?;
+                default_arg = Some(DefaultOs::parse(raw).ok_or_else(|| {
+                    format!("invalid --default '{raw}' (expected custom or stock)")
+                })?);
+                i += 2;
+            }
+            "--force-custom" => {
+                force_custom = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(CmdResult::ok(String::new()));
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+
+    let path = state_path.ok_or_else(|| "boot-state requires --state <PATH>".to_string())?;
+    let mut st = load_boot_state(&path).map_err(|e| e.to_string())?;
+
+    match subaction {
+        "show" => {
+            let label = st.active_display_label();
+            let out = if json {
+                let pending = st
+                    .pending_slot
+                    .map(|s| format!("\"{}\"", s.as_str()))
+                    .unwrap_or_else(|| "null".to_string());
+                format!(
+                    "{{\n\
+                     \x20 \"schema\": {},\n\
+                     \x20 \"active_slot\": \"{}\",\n\
+                     \x20 \"pending_slot\": {pending},\n\
+                     \x20 \"boot_attempts\": {},\n\
+                     \x20 \"max_attempts\": {},\n\
+                     \x20 \"default_os\": \"{}\",\n\
+                     \x20 \"os_label\": \"{}\"\n\
+                     }}",
+                    st.schema,
+                    st.active_slot.as_str(),
+                    st.boot_attempts,
+                    st.max_attempts,
+                    st.default_os.as_str(),
+                    json_escape(&label),
+                )
+            } else {
+                format!(
+                    "ACTIVE_SLOT={}\nPENDING_SLOT={}\nBOOT_ATTEMPTS={}\nMAX_ATTEMPTS={}\nDEFAULT_OS={}\nOS_LABEL={}",
+                    st.active_slot.as_str(),
+                    st.pending_slot.map(|s| s.as_str()).unwrap_or(""),
+                    st.boot_attempts,
+                    st.max_attempts,
+                    st.default_os.as_str(),
+                    label,
+                )
+            };
+            Ok(CmdResult::ok(out))
+        }
+        "settle" => {
+            st.mark_settled();
+            if !dry_run {
+                save_boot_state_atomic(&path, &st).map_err(|e| e.to_string())?;
+            }
+            Ok(CmdResult::ok(format!(
+                "BOOT_STATE_SETTLED: active_slot={} default_os={}",
+                st.active_slot.as_str(),
+                st.default_os.as_str()
+            )))
+        }
+        "set-default" => {
+            let target = default_arg.ok_or_else(|| {
+                "boot-state set-default requires --default <custom|stock>".to_string()
+            })?;
+            st.set_default_os(target);
+            if !dry_run {
+                save_boot_state_atomic(&path, &st).map_err(|e| e.to_string())?;
+            }
+            Ok(CmdResult::ok(format!(
+                "BOOT_STATE_DEFAULT_UPDATED: default_os={}",
+                st.default_os.as_str()
+            )))
+        }
+        "select" => {
+            let sel = st.plan_boot_selection_with_override(force_custom);
+            if !dry_run && !matches!(sel, BootSelection::StockDefault) {
+                save_boot_state_atomic(&path, &st).map_err(|e| e.to_string())?;
+            }
+            let out = match sel {
+                BootSelection::StockDefault => {
+                    if json {
+                        "{\"action\": \"stock_default\"}".to_string()
+                    } else {
+                        "ACTION=stock_default".to_string()
+                    }
+                }
+                BootSelection::RecoveryMenu { failed_slot } => {
+                    let label = st.slot(failed_slot).display_label();
+                    if json {
+                        format!(
+                            "{{\"action\": \"recovery_menu\", \"failed_slot\": \"{}\", \"os_label\": \"{}\"}}",
+                            failed_slot.as_str(),
+                            json_escape(&label)
+                        )
+                    } else {
+                        format!(
+                            "ACTION=recovery_menu\nFAILED_SLOT={}\nOS_LABEL={}",
+                            failed_slot.as_str(),
+                            label
+                        )
+                    }
+                }
+                BootSelection::BootSlot {
+                    slot,
+                    attempt,
+                    max_attempts,
+                    meta,
+                } => {
+                    let label = meta.display_label();
+                    let k = meta.kernel_relpath.as_deref().unwrap_or("");
+                    let d = meta.dtb_relpath.as_deref().unwrap_or("");
+                    let ir = meta.initramfs_relpath.as_deref().unwrap_or("");
+                    let cl = meta.cmdline.as_deref().unwrap_or("");
+                    if json {
+                        format!(
+                            "{{\"action\": \"boot_slot\", \"slot\": \"{}\", \"boot_mode\": \"{}\", \"rootfs_dir\": \"{}\", \"os_label\": \"{}\", \"attempt\": {attempt}, \"max_attempts\": {max_attempts}}}",
+                            slot.as_str(),
+                            meta.boot_mode.as_str(),
+                            json_escape(&meta.rootfs_dir),
+                            json_escape(&label),
+                        )
+                    } else {
+                        let mut lines = vec![
+                            "ACTION=boot_slot".to_string(),
+                            format!("SLOT={}", slot.as_str()),
+                            format!("BOOT_MODE={}", meta.boot_mode.as_str()),
+                            format!("ROOTFS_DIR={}", meta.rootfs_dir),
+                            format!("OS_LABEL={label}"),
+                            format!("ATTEMPT={attempt}"),
+                            format!("MAX_ATTEMPTS={max_attempts}"),
+                        ];
+                        if meta.boot_mode == SlotBootMode::Kexec {
+                            lines.push(format!("KERNEL={k}"));
+                            lines.push(format!("DTB={d}"));
+                            lines.push(format!("INITRAMFS={ir}"));
+                            lines.push(format!("CMDLINE={cl}"));
+                        }
+                        lines.join("\n")
+                    }
+                }
+                BootSelection::RolledBackToSlot {
+                    failed_slot,
+                    fallback_slot,
+                    meta,
+                } => {
+                    let label = meta.display_label();
+                    let k = meta.kernel_relpath.as_deref().unwrap_or("");
+                    let d = meta.dtb_relpath.as_deref().unwrap_or("");
+                    let ir = meta.initramfs_relpath.as_deref().unwrap_or("");
+                    let cl = meta.cmdline.as_deref().unwrap_or("");
+                    if json {
+                        format!(
+                            "{{\"action\": \"rolled_back\", \"failed_slot\": \"{}\", \"slot\": \"{}\", \"boot_mode\": \"{}\", \"rootfs_dir\": \"{}\", \"os_label\": \"{}\"}}",
+                            failed_slot.as_str(),
+                            fallback_slot.as_str(),
+                            meta.boot_mode.as_str(),
+                            json_escape(&meta.rootfs_dir),
+                            json_escape(&label),
+                        )
+                    } else {
+                        let mut lines = vec![
+                            "ACTION=rolled_back".to_string(),
+                            format!("FAILED_SLOT={}", failed_slot.as_str()),
+                            format!("SLOT={}", fallback_slot.as_str()),
+                            format!("BOOT_MODE={}", meta.boot_mode.as_str()),
+                            format!("ROOTFS_DIR={}", meta.rootfs_dir),
+                            format!("OS_LABEL={label}"),
+                        ];
+                        if meta.boot_mode == SlotBootMode::Kexec {
+                            lines.push(format!("KERNEL={k}"));
+                            lines.push(format!("DTB={d}"));
+                            lines.push(format!("INITRAMFS={ir}"));
+                            lines.push(format!("CMDLINE={cl}"));
+                        }
+                        lines.join("\n")
+                    }
+                }
+            };
+            Ok(CmdResult::ok(out))
+        }
+        other => Err(format!(
+            "unknown boot-state action '{other}' (expected show, select, settle, or set-default)"
+        )),
+    }
+}
+
 fn run(args: &[String]) -> Result<CmdResult, String> {
     if args.len() < 2 {
         print_usage();
@@ -1421,13 +1773,14 @@ fn run(args: &[String]) -> Result<CmdResult, String> {
         }
         "plan" | "verify-revert" => run_plan_or_revert(&args[1], &args[2..]),
         "verify-bundle" => run_verify_bundle(&args[2..]),
+        "boot-state" => run_boot_state(&args[2..]),
         "menu" => run_menu(&args[2..]),
         "usb-prompt" => run_usb_prompt(&args[2..]),
         "preflight" => run_preflight(&args[2..]),
         "live-usb-boot" => run_live_usb_boot(&args[2..]),
         "reboot-stock" => run_reboot_stock(&args[2..]),
         other => Err(format!(
-            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, menu, usb-prompt, live-usb-boot, or reboot-stock)"
+            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, boot-state, menu, usb-prompt, live-usb-boot, or reboot-stock)"
         )),
     }
 }
@@ -1929,6 +2282,7 @@ mod tests {
             "confirm-uninstall",
             "confirm-install",
             "popup",
+            "first-install",
             "installing",
             "uninstalling",
         ] {
@@ -2012,6 +2366,146 @@ mod tests {
         let mut stale_usb = usb_info;
         stale_usb.kernel_sha256 = "00".repeat(32);
         assert!(stage_spliced_install_kernel(&stale_usb, &stage_dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_boot_state_select_rollback_settle_and_favorites_default() {
+        use mzd_boot_layout::boot_state::{BootState, SlotId, SlotMetadata};
+
+        let dir = mktemp("boot-state-cli");
+        let st_path = dir.join("boot-state.toml");
+        let mut st = BootState::new_empty();
+        let mut meta_a = SlotMetadata::empty(SlotId::A);
+        meta_a.os_name = "Greenlight".to_string();
+        meta_a.os_version = Some("0.4.0".to_string());
+        st.commit_slot_install(SlotId::A, meta_a, None).unwrap();
+        save_boot_state_atomic(&st_path, &st).unwrap();
+
+        // 1. `show --json` reports Slot A, default=custom, label="Greenlight 0.4.0"
+        let show1 = run(&s(&[
+            "mzd-boot",
+            "boot-state",
+            "show",
+            "--state",
+            st_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("show");
+        assert!(show1.output.contains("\"active_slot\": \"a\""));
+        assert!(show1.output.contains("\"default_os\": \"custom\""));
+        assert!(show1.output.contains("\"os_label\": \"Greenlight 0.4.0\""));
+
+        // 2. Toggle `★` Favorites default to stock, verify `select` returns stock_default
+        //    AND `select --force-custom` overrides stock_default (user picked Boot <OS> in menu)
+        let def_stock = run(&s(&[
+            "mzd-boot",
+            "boot-state",
+            "set-default",
+            "--state",
+            st_path.to_str().unwrap(),
+            "--default",
+            "stock",
+        ]))
+        .expect("set-default stock");
+        assert!(def_stock.output.contains("default_os=stock"));
+
+        let sel_stock = run(&s(&[
+            "mzd-boot",
+            "boot-state",
+            "select",
+            "--state",
+            st_path.to_str().unwrap(),
+        ]))
+        .expect("select stock");
+        assert_eq!(sel_stock.output, "ACTION=stock_default");
+
+        let sel_forced = run(&s(&[
+            "mzd-boot",
+            "boot-state",
+            "select",
+            "--state",
+            st_path.to_str().unwrap(),
+            "--force-custom",
+        ]))
+        .expect("select --force-custom");
+        assert!(sel_forced.output.contains("ACTION=boot_slot"));
+        assert!(sel_forced.output.contains("SLOT=a"));
+        assert!(sel_forced.output.contains("BOOT_MODE=switch_root"));
+        assert!(sel_forced.output.contains("OS_LABEL=Greenlight 0.4.0"));
+
+        // 3. Stage Slot B (kexec OS) -> pending_slot=b & default_os automatically reset to custom!
+        let mut st2 = load_boot_state(&st_path).unwrap();
+        let mut meta_b = SlotMetadata::empty(SlotId::B);
+        meta_b.os_name = "MyOS".to_string();
+        meta_b.os_version = Some("1.2.0".to_string());
+        meta_b.boot_mode = SlotBootMode::Kexec;
+        meta_b.kernel_relpath = Some("boot/zImage".to_string());
+        meta_b.dtb_relpath = Some("boot/imx6q-mazda-cmu.dtb".to_string());
+        st2.commit_slot_install(SlotId::B, meta_b, None).unwrap();
+        assert_eq!(st2.default_os, DefaultOs::Custom);
+        save_boot_state_atomic(&st_path, &st2).unwrap();
+
+        // 3 failed boots of pending Slot B -> 4th select automatically rolls back to Slot A!
+        for attempt in 1..=3 {
+            let sel = run(&s(&[
+                "mzd-boot",
+                "boot-state",
+                "select",
+                "--state",
+                st_path.to_str().unwrap(),
+            ]))
+            .expect("select pending b");
+            assert!(sel.output.contains("ACTION=boot_slot"));
+            assert!(sel.output.contains("SLOT=b"));
+            assert!(sel.output.contains("BOOT_MODE=kexec"));
+            assert!(sel.output.contains(&format!("ATTEMPT={attempt}")));
+        }
+        let rb = run(&s(&[
+            "mzd-boot",
+            "boot-state",
+            "select",
+            "--state",
+            st_path.to_str().unwrap(),
+        ]))
+        .expect("auto rollback to a");
+        assert!(rb.output.contains("ACTION=rolled_back"));
+        assert!(rb.output.contains("FAILED_SLOT=b"));
+        assert!(rb.output.contains("SLOT=a"));
+        assert!(rb.output.contains("BOOT_MODE=switch_root"));
+
+        // 4. `settle` resets boot_attempts to 0 cleanly
+        let settled = run(&s(&[
+            "mzd-boot",
+            "boot-state",
+            "settle",
+            "--state",
+            st_path.to_str().unwrap(),
+        ]))
+        .expect("settle");
+        assert!(settled.output.contains("BOOT_STATE_SETTLED: active_slot=a"));
+        let after = load_boot_state(&st_path).unwrap();
+        assert_eq!(after.boot_attempts, 0);
+        assert_eq!(after.pending_slot, None);
+
+        // 5. `menu --dump-png` with `--boot-state` + `--scratch-ready usb` loads label & default
+        let png = dir.join("from-state.png");
+        let png_res = run(&s(&[
+            "mzd-boot",
+            "menu",
+            "--boot-state",
+            st_path.to_str().unwrap(),
+            "--scratch-ready",
+            "usb",
+            "--dump-png",
+            png.to_str().unwrap(),
+            "--screen",
+            "confirm-uninstall",
+        ]))
+        .expect("menu dump-png from boot-state");
+        assert_eq!(png_res.code, ExitCode::SUCCESS);
+        assert!(fs::read(&png).unwrap().len() > 1000);
 
         let _ = fs::remove_dir_all(&dir);
     }
