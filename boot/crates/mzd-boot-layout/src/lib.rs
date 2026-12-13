@@ -284,7 +284,7 @@ pub const RELFS_BULK_RESTORE_MOUNT_OPTS: &str = "trans=5020";
 pub fn validate_relfs_mount_opts(opts: &str) -> Result<(), LayoutError> {
     if opts
         .bytes()
-        .any(|b| b == 0 || b == b'\n' || b == b'\r' || b.is_ascii_whitespace())
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         return Err(LayoutError::InvariantViolation(
             "relfs mount options contain forbidden whitespace or control bytes",
@@ -1421,6 +1421,9 @@ mod tests {
             "trans=",
             "trans=xyz",
             "trans=5020\n",
+            "trans=5020\x01",
+            "trans=5020\x1b",
+            "trans=5020\x7f",
         ] {
             assert!(
                 matches!(

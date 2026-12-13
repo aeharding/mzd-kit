@@ -64,6 +64,7 @@ pub struct LiveUsbManifest {
     pub schema: u32,
     pub name: String,
     pub version: Option<String>,
+    pub mzd_boot_version: Option<String>,
     pub board: String,
     pub kexec_module: Option<PathBuf>,
     pub kernel: PathBuf,
@@ -226,6 +227,7 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
     let mut schema: Option<u32> = None;
     let mut name: Option<String> = None;
     let mut version: Option<String> = None;
+    let mut mzd_boot_version: Option<String> = None;
     let mut board: Option<String> = None;
     let mut kexec_module: Option<PathBuf> = None;
     let mut kernel: Option<PathBuf> = None;
@@ -297,6 +299,18 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
                         )));
                     }
                     version = Some(trimmed.to_string());
+                }
+            }
+            (Section::Root, "mzd_boot_version") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    if !trimmed.is_ascii() || trimmed.len() > MAX_VERSION_BYTES {
+                        return Err(ManifestError(format!(
+                            "line {line_no}: `mzd_boot_version` must be printable ASCII <= {MAX_VERSION_BYTES} bytes"
+                        )));
+                    }
+                    mzd_boot_version = Some(trimmed.to_string());
                 }
             }
             (Section::Root, "board") => board = Some(parse_quoted_string(val, line_no, key)?),
@@ -427,6 +441,7 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
         schema,
         name,
         version,
+        mzd_boot_version,
         board,
         kexec_module,
         kernel,
@@ -521,5 +536,27 @@ escape_hatch = "hold-back"
             "name = \"Greenlight\"\nversion = \"01234567890123456789012345\"",
         );
         assert!(parse_manifest(&too_long_ver).is_err());
+
+        let with_mb_ver = VALID_DRIVE10_TOML.replace(
+            "name = \"Greenlight OS 2.0.0\"",
+            "name = \"Greenlight\"\nversion = \"0.5.0\"\nmzd_boot_version = \"0.5.0\"",
+        );
+        let m5 = parse_manifest(&with_mb_ver).expect("manifest with mzd_boot_version");
+        assert_eq!(m5.mzd_boot_version.as_deref(), Some("0.5.0"));
+
+        let blank_mb_ver = VALID_DRIVE10_TOML.replace(
+            "name = \"Greenlight OS 2.0.0\"",
+            "name = \"Greenlight\"\nmzd_boot_version = \"  \"",
+        );
+        assert_eq!(
+            parse_manifest(&blank_mb_ver).unwrap().mzd_boot_version,
+            None
+        );
+
+        let bad_mb_ver = VALID_DRIVE10_TOML.replace(
+            "name = \"Greenlight OS 2.0.0\"",
+            "name = \"Greenlight\"\nmzd_boot_version = \"01234567890123456789012345\"",
+        );
+        assert!(parse_manifest(&bad_mb_ver).is_err());
     }
 }

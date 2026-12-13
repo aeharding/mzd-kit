@@ -7,9 +7,10 @@
 #![forbid(unsafe_code)]
 
 use mzd_boot_kexec::kexec::{
-    execute_kexec_plan, native_kexec_transport, plan_stock_kexec_from_toob_file,
-    run_live_usb_override, verify_os_bundle, KexecPlan, LiveUsbOptions, LiveUsbOutcome,
-    VerifiedBundleReport, DEFAULT_STOCK_TOOB_PATH,
+    compute_mzd_boot_payload_sha256_bytes, ensure_internal_fastboot_cmdline, execute_kexec_plan,
+    native_kexec_transport, plan_stock_kexec_from_toob_file, run_live_usb_override,
+    verify_os_bundle, KexecPlan, LiveUsbOptions, LiveUsbOutcome, VerifiedBundleReport,
+    DEFAULT_STOCK_TOOB_PATH,
 };
 use mzd_boot_kexec::sha256::Sha256;
 use mzd_boot_kexec::toob::{
@@ -31,8 +32,9 @@ use mzd_boot_menu::hw_linux::{
 use mzd_boot_menu::png::write_xrgb8888_png;
 use mzd_boot_menu::render::{render_menu, Canvas, SCREEN_H, SCREEN_W};
 use mzd_boot_menu::state::{
-    format_os_label, DefaultOsChoice, MenuAction, MenuState, ProgressKind, ReturnScreen,
-    ScratchMedia, Screen, UsbBundleInfo, DEFAULT_RECOVERY_COUNTDOWN_S,
+    sanitize_os_label, sanitize_os_version, split_os_name_version, DefaultOsChoice, MenuAction,
+    MenuState, ProgressKind, ReturnScreen, ScratchMedia, Screen, UsbBundleInfo,
+    DEFAULT_INSTALLED_NAME, DEFAULT_RECOVERY_COUNTDOWN_S, DEFAULT_USB_NAME,
 };
 use std::env;
 use std::fs;
@@ -54,6 +56,7 @@ fn print_usage() {
            mzd-boot boot-state <show|select|settle|set-default> --state <PATH> [--default custom|stock] [--force-custom] [--dry-run] [--json]\n\
            mzd-boot menu [--check-trigger] [--probe-ms <MS>] [--recovery [--countdown <S>]] [--boot-state <PATH>]\n\
                          [--installed-name <NAME>] [--installed-version <VER>] [--usb-name <NAME>] [--usb-version <VER>]\n\
+                         [--first-install] [--installed-boot-sha256 <HEX>] [--usb-boot-sha256 <HEX>] [--usb-boot-version <VER>]\n\
                          [--default-os <custom|stock>] [--scratch-ready <none|usb|sd>] [--no-scratch-gate]\n\
                          [--stock-toob <PATH>] [--carrier-bin <PATH>] [--option-a2-bin <PATH>] [--drm-device <PATH>]\n\
                          [--dump-png <PATH> --screen <main|recovery|usb|confirm-uninstall|confirm-install|popup|first-install|installing|uninstalling> [--focus <N>] [--step <N>] [--pct <N>] [--eta-secs <N>] [--paused]]\n\
@@ -816,9 +819,17 @@ fn run_reboot_stock(args: &[String]) -> Result<CmdResult, String> {
     Ok(CmdResult::ok(format_kexec_plan(tag, &plan, json)))
 }
 
-fn read_installed_os_label(explicit_name: Option<&str>, explicit_ver: Option<&str>) -> String {
+fn read_installed_os_name_and_version(
+    explicit_name: Option<&str>,
+    explicit_ver: Option<&str>,
+) -> (String, Option<String>) {
     if let Some(name) = explicit_name {
-        return format_os_label(Some(name), explicit_ver);
+        let clean = sanitize_os_label(Some(name), DEFAULT_INSTALLED_NAME);
+        if let Some(ver) = sanitize_os_version(explicit_ver) {
+            return (clean, Some(ver));
+        }
+        let (base, ver) = split_os_name_version(&clean);
+        return (base.to_string(), ver.map(ToString::to_string));
     }
     let from_name = fs::read_to_string("/etc/mzd/os-name").ok();
     let from_ver = if explicit_ver.is_some() {
@@ -826,7 +837,12 @@ fn read_installed_os_label(explicit_name: Option<&str>, explicit_ver: Option<&st
     } else {
         fs::read_to_string("/etc/mzd/os-version").ok()
     };
-    format_os_label(from_name.as_deref(), explicit_ver.or(from_ver.as_deref()))
+    let clean = sanitize_os_label(from_name.as_deref(), DEFAULT_INSTALLED_NAME);
+    if let Some(ver) = sanitize_os_version(explicit_ver.or(from_ver.as_deref())) {
+        return (clean, Some(ver));
+    }
+    let (base, ver) = split_os_name_version(&clean);
+    (base.to_string(), ver.map(ToString::to_string))
 }
 
 fn version_badge() -> String {
@@ -875,6 +891,10 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     let mut installed_ver_arg: Option<String> = None;
     let mut usb_name_arg: Option<String> = None;
     let mut usb_ver_arg: Option<String> = None;
+    let mut first_install_override = false;
+    let mut installed_boot_sha_override: Option<String> = None;
+    let mut usb_boot_sha_override: Option<String> = None;
+    let mut usb_boot_ver_override: Option<String> = None;
     let mut boot_state_path: Option<PathBuf> = None;
     let mut default_os_override: Option<DefaultOsChoice> = None;
     let mut scratch_ready_override: Option<Option<ScratchMedia>> = None;
@@ -932,6 +952,25 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             }
             "--usb-version" => {
                 usb_ver_arg = Some(require_str("--usb-version", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--first-install" => {
+                first_install_override = true;
+                i += 1;
+            }
+            "--installed-boot-sha256" => {
+                installed_boot_sha_override =
+                    Some(require_str("--installed-boot-sha256", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--usb-boot-sha256" => {
+                usb_boot_sha_override =
+                    Some(require_str("--usb-boot-sha256", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--usb-boot-version" => {
+                usb_boot_ver_override =
+                    Some(require_str("--usb-boot-version", args.get(i + 1))?.to_string());
                 i += 2;
             }
             "--boot-state" => {
@@ -1051,13 +1090,35 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     let loaded_boot_state = boot_state_path
         .as_deref()
         .and_then(|p| load_boot_state(p).ok());
-    let installed_name = if installed_name_arg.is_some() {
-        read_installed_os_label(installed_name_arg.as_deref(), installed_ver_arg.as_deref())
+    let (installed_name, installed_version) = if installed_name_arg.is_some() {
+        read_installed_os_name_and_version(
+            installed_name_arg.as_deref(),
+            installed_ver_arg.as_deref(),
+        )
     } else if let Some(ref bs) = loaded_boot_state {
-        bs.active_display_label()
+        let active = bs.slot(bs.effective_slot());
+        if active.present {
+            let base = sanitize_os_label(Some(&active.os_name), DEFAULT_INSTALLED_NAME);
+            let ver = sanitize_os_version(
+                installed_ver_arg
+                    .as_deref()
+                    .or(active.os_version.as_deref()),
+            );
+            (base, ver)
+        } else {
+            (
+                DEFAULT_INSTALLED_NAME.to_string(),
+                sanitize_os_version(installed_ver_arg.as_deref()),
+            )
+        }
     } else {
-        read_installed_os_label(None, installed_ver_arg.as_deref())
+        read_installed_os_name_and_version(None, installed_ver_arg.as_deref())
     };
+    let installed_mzd_boot_sha256 = installed_boot_sha_override.or_else(|| {
+        loaded_boot_state
+            .as_ref()
+            .and_then(|bs| bs.mzd_boot_sha256.clone())
+    });
     let initial_default_os = default_os_override.unwrap_or_else(|| {
         loaded_boot_state
             .as_ref()
@@ -1081,10 +1142,12 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     let allow_uninstall = allow_uninstall_override.unwrap_or(has_stock || dump_png.is_some());
 
     if let Some(png_path) = dump_png {
-        let usb_name = format_os_label(usb_name_arg.as_deref(), usb_ver_arg.as_deref());
+        let usb_name = sanitize_os_label(usb_name_arg.as_deref(), DEFAULT_USB_NAME);
+        let usb_ver = sanitize_os_version(usb_ver_arg.as_deref());
         let dummy_usb = UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
             name: usb_name,
+            version: usb_ver,
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
             kernel_sha256: "00".repeat(32),
             dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
@@ -1092,6 +1155,8 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             initramfs_path: None,
             initramfs_sha256: None,
             cmdline: None,
+            bundled_mzd_boot_sha256: usb_boot_sha_override,
+            bundled_mzd_boot_version: sanitize_os_version(usb_boot_ver_override.as_deref()),
         };
         let (screen, usb) = match dump_screen.as_str() {
             "main" => (Screen::Main { focus: dump_focus }, None),
@@ -1155,6 +1220,10 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         let state = MenuState {
             version: version_badge(),
             installed_name,
+            installed_version,
+            installed_mzd_boot_sha256,
+            is_first_time_install: first_install_override,
+            allow_bootloader_choice: !first_install_override,
             default_os: initial_default_os,
             require_scratch_for_uninstall,
             scratch_media: initial_scratch,
@@ -1173,6 +1242,12 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         )));
     }
 
+    let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
+    let is_live_usb = fs::read_to_string("/proc/cmdline")
+        .is_ok_and(|c| c.split_whitespace().any(|t| t == "mzd_boot.live_usb=1"));
+    let is_first_time_install = first_install_override
+        || (!path_a_p3_present && loaded_boot_state.is_none() && is_live_usb);
+
     let mut state = if recovery {
         MenuState::new_recovery(
             version_badge(),
@@ -1190,6 +1265,11 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             allow_uninstall,
         )
     };
+    state.installed_version = installed_version;
+    state.installed_mzd_boot_sha256 = installed_mzd_boot_sha256;
+    state.is_first_time_install = is_first_time_install;
+    state.allow_bootloader_choice =
+        !is_first_time_install && (path_a_p3_present || loaded_boot_state.is_some());
     state.default_os = initial_default_os;
     state.require_scratch_for_uninstall = require_scratch_for_uninstall;
     state.scratch_media = initial_scratch;
@@ -1207,9 +1287,10 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             persist_default_os_to_boot_state(p, choice);
         }
     })?;
+    let installed_base_name = state.installed_base_name().to_string();
     execute_standalone_menu_action(
         outcome.action.clone(),
-        &installed_name,
+        &installed_base_name,
         boot_state_path.as_deref(),
         &stock_toob,
         &carrier_bin,
@@ -1235,49 +1316,6 @@ struct StagedInstallBundle {
     os_name: String,
     os_version: Option<String>,
     cmdline: String,
-}
-
-/// Normalize target `/dev/ffx00` `type=2` internal Fast-Boot cmdline (P1-2 Trap B):
-/// strips transient Live-USB/PID-1 flags and guarantees `mzd.direct_ibc=1` or
-/// `greenlight.direct_ibc=1` so internal cold boots keep 0 ms USB polling overhead.
-fn ensure_internal_fastboot_cmdline(raw: Option<&str>) -> String {
-    let mut tokens: Vec<&str> = raw
-        .unwrap_or("")
-        .split_whitespace()
-        .filter(|t| {
-            !matches!(
-                *t,
-                "mzd_boot.live_usb=1" | "mzd_boot.stock_pid1=1" | "mzd_boot.skip_p3=1"
-            )
-        })
-        .collect();
-    if tokens.is_empty() {
-        return "mzd.direct_ibc=1".to_string();
-    }
-    let has_direct_ibc = tokens
-        .iter()
-        .any(|t| matches!(*t, "mzd.direct_ibc=1" | "greenlight.direct_ibc=1"));
-    if !has_direct_ibc {
-        tokens.push("mzd.direct_ibc=1");
-    }
-    tokens.join(" ")
-}
-
-/// Deterministic standalone `mzd-boot` Split-TOOB payload fingerprint matching
-/// `option-a2-ffx00::path_a::compute_mzd_boot_payload_sha256` byte-for-byte.
-fn compute_mzd_boot_payload_sha256_bytes(
-    spliced_kernel: &[u8],
-    initramfs: &[u8],
-    cmdline: &str,
-) -> String {
-    let mut h = Sha256::new();
-    h.update(b"MZD_BOOT_SPLIT_V1\0");
-    h.update(&(spliced_kernel.len() as u64).to_le_bytes());
-    h.update(spliced_kernel);
-    h.update(&(initramfs.len() as u64).to_le_bytes());
-    h.update(initramfs);
-    h.update(cmdline.as_bytes());
-    h.finalize().to_string()
 }
 
 /// Bounded read caps matching `mzd-boot-kexec` & `mzd-carrier` flash-helper limits.
@@ -1369,6 +1407,7 @@ fn stage_spliced_install_kernel(
                         &ir_bytes,
                         &effective_cmdline,
                     )
+                    .to_hex()
                 });
             (Some((ir_path, sha)), mb_sha)
         }
@@ -1418,6 +1457,7 @@ fn plan_install_usb_dispatch(
     has_initramfs: bool,
     installed_mzd_boot_sha256: Option<&str>,
     target_mzd_boot_sha256: Option<&str>,
+    allow_mzd_boot_update: bool,
 ) -> InstallUsbDispatch {
     if path_a_p3_present && has_rootfs {
         let same_mzd_boot = match (installed_mzd_boot_sha256, target_mzd_boot_sha256) {
@@ -1425,7 +1465,7 @@ fn plan_install_usb_dispatch(
             _ => false,
         };
         InstallUsbDispatch::PathASwap {
-            update_mzd_boot: !same_mzd_boot && has_initramfs,
+            update_mzd_boot: allow_mzd_boot_update && !same_mzd_boot && has_initramfs,
         }
     } else if !path_a_p3_present && has_rootfs && has_initramfs {
         InstallUsbDispatch::PathAFirstInstallPid1
@@ -1671,7 +1711,10 @@ fn execute_standalone_menu_action(
             }
             Ok(CmdResult::ok("MENU_ACTION: try_usb".to_string()))
         }
-        MenuAction::InstallUsb(usb) => {
+        MenuAction::InstallUsb {
+            bundle: usb,
+            update_bootloader,
+        } => {
             let staged = stage_spliced_install_kernel(&usb, Path::new("/tmp"))?;
             let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
             let rootfs_found = detect_usb_rootfs(&usb.bundle_dir);
@@ -1684,6 +1727,7 @@ fn execute_standalone_menu_action(
                 staged.initramfs.is_some(),
                 pre_installed_mb_sha.as_deref(),
                 staged.mzd_boot_payload_sha256.as_deref(),
+                update_bootloader,
             );
 
             match dispatch {
@@ -1702,6 +1746,7 @@ fn execute_standalone_menu_action(
                             staged.initramfs.is_some(),
                             installed_mb_sha.as_deref(),
                             staged.mzd_boot_payload_sha256.as_deref(),
+                            update_bootloader,
                         ),
                         InstallUsbDispatch::PathASwap {
                             update_mzd_boot: true
@@ -1946,24 +1991,22 @@ fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
 
     let dir = bundle_dir.ok_or_else(|| "usb-prompt requires --bundle-dir <DIR>".to_string())?;
     let report = verify_os_bundle(&dir).map_err(|e| e.to_string())?;
-    let usb_name = if let Some(ref explicit_name) = os_name_arg {
-        format_os_label(
-            Some(explicit_name.as_str()),
-            os_ver_arg.as_deref().or(report.version.as_deref()),
-        )
-    } else if os_ver_arg.is_some() {
-        format_os_label(Some(report.name.as_str()), os_ver_arg.as_deref())
-    } else {
-        format_os_label(Some(report.name.as_str()), report.version.as_deref())
-    };
-    let installed_name =
-        read_installed_os_label(installed_name_arg.as_deref(), installed_ver_arg.as_deref());
+    let usb_name = sanitize_os_label(
+        os_name_arg.as_deref().or(Some(report.name.as_str())),
+        DEFAULT_USB_NAME,
+    );
+    let usb_ver = sanitize_os_version(os_ver_arg.as_deref().or(report.version.as_deref()));
+    let (installed_name, installed_version) = read_installed_os_name_and_version(
+        installed_name_arg.as_deref(),
+        installed_ver_arg.as_deref(),
+    );
     let stock_toob = resolve_stock_toob_default(&stock_toob);
     let allow_install = allow_install_override.unwrap_or_else(|| stock_toob.is_file());
 
     let usb = UsbBundleInfo {
         bundle_dir: dir.clone(),
         name: usb_name,
+        version: usb_ver,
         kernel_path: dir.join(&report.kernel_path),
         kernel_sha256: report.kernel_sha256.to_string(),
         dtb_path: dir.join(&report.dtb_path),
@@ -1971,10 +2014,13 @@ fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
         initramfs_path: report.initramfs_path.map(|p| dir.join(p)),
         initramfs_sha256: report.initramfs_sha256.map(|d| d.to_string()),
         cmdline: report.cmdline,
+        bundled_mzd_boot_sha256: report.mzd_boot_payload_sha256,
+        bundled_mzd_boot_version: report.mzd_boot_version,
     };
 
     let mut state =
         MenuState::new_parked_popup(version_badge(), Some(&installed_name), usb, allow_install);
+    state.installed_version = installed_version;
 
     if let Some(png_path) = dump_png {
         let mut canvas = Canvas::new();
@@ -2808,7 +2854,8 @@ mod tests {
         // and rejects TOCTOU hash changes fail-closed!
         let usb_info = UsbBundleInfo {
             bundle_dir: dir.clone(),
-            name: "Greenlight 0.5.0".to_string(),
+            name: "Greenlight".to_string(),
+            version: Some("0.5.0".to_string()),
             kernel_path: dir.join("boot/zImage"),
             kernel_sha256: k_sha.to_string(),
             dtb_path: dir.join("boot/cmu.dtb"),
@@ -2816,6 +2863,8 @@ mod tests {
             initramfs_path: None,
             initramfs_sha256: None,
             cmdline: None,
+            bundled_mzd_boot_sha256: None,
+            bundled_mzd_boot_version: None,
         };
         let stage_dir = dir.join("stage");
         let staged =
@@ -2977,6 +3026,55 @@ mod tests {
         assert_eq!(png_res.code, ExitCode::SUCCESS);
         assert!(fs::read(&png).unwrap().len() > 1000);
 
+        // 6. `menu --dump-png` unified Confirm Install (different mzd-boot & first-time install)
+        let png_diff = dir.join("confirm-install-diff.png");
+        let diff_res = run(&s(&[
+            "mzd-boot",
+            "menu",
+            "--boot-state",
+            st_path.to_str().unwrap(),
+            "--usb-name",
+            "MyOS",
+            "--usb-version",
+            "1.0",
+            "--installed-boot-sha256",
+            &"a".repeat(64),
+            "--usb-boot-sha256",
+            &"b".repeat(64),
+            "--usb-boot-version",
+            "0.5.0",
+            "--dump-png",
+            png_diff.to_str().unwrap(),
+            "--screen",
+            "confirm-install",
+            "--focus",
+            "1",
+        ]))
+        .expect("menu dump-png confirm-install diff");
+        assert_eq!(diff_res.code, ExitCode::SUCCESS);
+        let diff_bytes = fs::read(&png_diff).unwrap();
+        assert!(diff_bytes.len() > 1000);
+
+        let png_first = dir.join("confirm-install-first.png");
+        let first_res = run(&s(&[
+            "mzd-boot",
+            "menu",
+            "--first-install",
+            "--usb-name",
+            "Greenlight",
+            "--usb-version",
+            "0.5.0",
+            "--dump-png",
+            png_first.to_str().unwrap(),
+            "--screen",
+            "confirm-install",
+        ]))
+        .expect("menu dump-png confirm-install first");
+        assert_eq!(first_res.code, ExitCode::SUCCESS);
+        let first_bytes = fs::read(&png_first).unwrap();
+        assert!(first_bytes.len() > 1000);
+        assert_ne!(diff_bytes, first_bytes);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3018,29 +3116,39 @@ mod tests {
             "greenlight.direct_ibc=1 mzd.bench=1"
         );
 
-        // P1-4: Existing Path A mmcblk0p3 + USB rootfs -> PathASwap (skip /dev/ffx00 when identical)
-        let sha_a = compute_mzd_boot_payload_sha256_bytes(b"k", b"ir", "mzd.direct_ibc=1");
-        let sha_b = compute_mzd_boot_payload_sha256_bytes(b"k2", b"ir", "mzd.direct_ibc=1");
+        // P1-4: Existing Path A mmcblk0p3 + USB rootfs -> PathASwap (skip /dev/ffx00 when identical OR user chose Install OS only)
+        let sha_a = compute_mzd_boot_payload_sha256_bytes(b"k", b"ir", "mzd.direct_ibc=1").to_hex();
+        let sha_b =
+            compute_mzd_boot_payload_sha256_bytes(b"k2", b"ir", "mzd.direct_ibc=1").to_hex();
         assert_eq!(
-            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_a)),
+            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_a), true),
             InstallUsbDispatch::PathASwap {
                 update_mzd_boot: false
             }
         );
+        // Keyless BIOS flow: different bundled mzd-boot SHA-256 with `Install OS only` (false)
+        // strictly skips `/dev/ffx00`!
         assert_eq!(
-            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_b)),
+            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_b), false),
+            InstallUsbDispatch::PathASwap {
+                update_mzd_boot: false
+            }
+        );
+        // Explicit `Install OS + mzd-boot` opt-in (true) runs 3-step Stock-first overwrite!
+        assert_eq!(
+            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_b), true),
             InstallUsbDispatch::PathASwap {
                 update_mzd_boot: true
             }
         );
         // First-time Path A install (p3 absent + rootfs + initramfs) -> PathAFirstInstallPid1
         assert_eq!(
-            plan_install_usb_dispatch(false, true, true, None, Some(&sha_a)),
+            plan_install_usb_dispatch(false, true, true, None, Some(&sha_a), true),
             InstallUsbDispatch::PathAFirstInstallPid1
         );
         // Legacy Split-TOOB without rootfs -> LegacySplitToobUpdate
         assert_eq!(
-            plan_install_usb_dispatch(false, false, true, None, Some(&sha_a)),
+            plan_install_usb_dispatch(false, false, true, None, Some(&sha_a), false),
             InstallUsbDispatch::LegacySplitToobUpdate
         );
     }

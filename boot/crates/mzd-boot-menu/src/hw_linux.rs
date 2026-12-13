@@ -380,7 +380,7 @@ pub fn prompt_action_to_exit_code(action: &MenuAction) -> Option<u8> {
         MenuAction::None => None,
         MenuAction::Dismiss => Some(EXIT_DISMISS),
         MenuAction::TryUsb(_) => Some(EXIT_TRY_USB),
-        MenuAction::InstallUsb(_) => Some(EXIT_INSTALL_USB),
+        MenuAction::InstallUsb { .. } => Some(EXIT_INSTALL_USB),
         MenuAction::Preempted => Some(EXIT_PREEMPTED),
         _ => Some(EXIT_DISMISS),
     }
@@ -1470,7 +1470,8 @@ mod linux_hw {
                     Ok((dir, rep)) => {
                         let info = UsbBundleInfo {
                             bundle_dir: dir.clone(),
-                            name: rep.display_name,
+                            name: rep.name,
+                            version: rep.version,
                             kernel_path: dir.join(&rep.kernel_path),
                             kernel_sha256: rep.kernel_sha256.to_string(),
                             dtb_path: dir.join(&rep.dtb_path),
@@ -1478,6 +1479,8 @@ mod linux_hw {
                             initramfs_path: rep.initramfs_path.map(|p| dir.join(p)),
                             initramfs_sha256: rep.initramfs_sha256.map(|d| d.to_string()),
                             cmdline: rep.cmdline,
+                            bundled_mzd_boot_sha256: rep.mzd_boot_payload_sha256,
+                            bundled_mzd_boot_version: rep.mzd_boot_version,
                         };
                         self.mounted_dev = Some(dev);
                         self.current_bundle = Some(info.clone());
@@ -1980,9 +1983,12 @@ mod linux_hw {
                     continue;
                 }
                 if act != MenuAction::None {
-                    let keep_usb = matches!(act, MenuAction::TryUsb(_) | MenuAction::InstallUsb(_));
-                    let keep_drm =
-                        matches!(act, MenuAction::InstallUsb(_) | MenuAction::UninstallStock);
+                    let keep_usb =
+                        matches!(act, MenuAction::TryUsb(_) | MenuAction::InstallUsb { .. });
+                    let keep_drm = matches!(
+                        act,
+                        MenuAction::InstallUsb { .. } | MenuAction::UninstallStock
+                    );
                     if keep_drm {
                         render_menu(state, &mut canvas);
                         let _ = disp.present(&canvas, false);
@@ -2123,6 +2129,7 @@ mod tests {
         let usb = UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
             name: "MyOS".to_string(),
+            version: Some("1.0".to_string()),
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
             kernel_sha256: "aa".repeat(32),
             dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
@@ -2130,6 +2137,8 @@ mod tests {
             initramfs_path: None,
             initramfs_sha256: None,
             cmdline: None,
+            bundled_mzd_boot_sha256: None,
+            bundled_mzd_boot_version: None,
         };
 
         // 1. Default Cancel -> 'p' exits 0 (EXIT_DISMISS)

@@ -47,6 +47,9 @@ const BODY_H: i32 = 368;
 const PAD_X: i32 = 32;
 const ROW_W: i32 = SCREEN_W as i32 - 2 * PAD_X; // 736
 const ROW_TEXT_PAD: i32 = 22;
+const INLINE_VER_GAP: i32 = 10;
+const CMP_KEY_W: i32 = 128;
+const CMP_KEY_GAP: i32 = 14;
 
 const FOOTER_TEXT: &str = "Rotate  \u{00b7}  OK  \u{00b7}  Back";
 const FOOTER_FAV_LEFT: &str = "Rotate  \u{00b7}  OK  \u{00b7}  ";
@@ -193,6 +196,43 @@ impl Canvas {
         }
     }
 
+    /// Crisp 4×4 supersampled vector right arrow (`→`, `16 px` width) aligned to Inter 22px baseline.
+    pub fn draw_right_arrow(&mut self, x: i32, baseline_y: i32, color: u32) -> i32 {
+        let w = 16i32;
+        let cy = baseline_y as f32 - 7.5;
+        let hw = 0.90f32;
+        let hw2 = hw * hw;
+        let y_min = (cy - 6.0).floor() as i32;
+        let y_max = (cy + 6.0).ceil() as i32;
+        let shaft_ax = x as f32 + 0.9;
+        let shaft_bx = x as f32 + 14.1;
+        let tip_x = x as f32 + 14.6;
+        let wing_x = x as f32 + 9.8;
+        let wing_dy = 4.4f32;
+        for py in y_min..=y_max {
+            for px in x..(x + w) {
+                let mut hits = 0u32;
+                for sy in 0..4 {
+                    let fy = py as f32 + (sy as f32 + 0.5) * 0.25;
+                    for sx in 0..4 {
+                        let fx = px as f32 + (sx as f32 + 0.5) * 0.25;
+                        let d_shaft = dist2_point_seg(fx, fy, shaft_ax, cy, shaft_bx, cy);
+                        let d_top = dist2_point_seg(fx, fy, wing_x, cy - wing_dy, tip_x, cy);
+                        let d_bot = dist2_point_seg(fx, fy, wing_x, cy + wing_dy, tip_x, cy);
+                        if d_shaft <= hw2 || d_top <= hw2 || d_bot <= hw2 {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    let alpha = ((hits * 255 + 8) / 16) as u8;
+                    self.blend_pixel(px, py, color, alpha);
+                }
+            }
+        }
+        w
+    }
+
     /// Stroke a 1px rounded rectangle border on top of a filled background.
     #[allow(clippy::too_many_arguments)]
     pub fn stroke_rounded_rect_1px(
@@ -309,6 +349,157 @@ impl Canvas {
         let tx = x0 + (w - tw) / 2;
         self.draw_text_vcenter(font, tx, y0, h, color, &fitted);
     }
+}
+
+#[inline]
+fn dist2_point_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len2 = abx * abx + aby * aby;
+    let t = if len2 > 0.0 {
+        (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = px - (ax + t * abx);
+    let dy = py - (ay + t * aby);
+    dx * dx + dy * dy
+}
+
+fn fit_os_inline_parts(
+    primary_font: &FontStrike,
+    head: &str,
+    version: Option<&str>,
+    suffix: Option<&str>,
+    max_w: i32,
+) -> (String, Option<String>, Option<String>) {
+    let ver = version.map(str::trim).filter(|s| !s.is_empty());
+    let suf = suffix.map(str::trim).filter(|s| !s.is_empty());
+    let suf_reserve = suf
+        .map(|s| INLINE_VER_GAP + Canvas::measure_text(primary_font, s))
+        .unwrap_or(0);
+    let ver_fit = ver.map(|v| {
+        let ver_budget = (max_w - suf_reserve - 60).max(40);
+        Canvas::fit_text(&INTER_REG_22, v, ver_budget)
+    });
+    let ver_reserve = ver_fit
+        .as_deref()
+        .map(|v| INLINE_VER_GAP + Canvas::measure_text(&INTER_REG_22, v))
+        .unwrap_or(0);
+    let head_budget = (max_w - ver_reserve - suf_reserve).max(40);
+    let head_fit = Canvas::fit_text(primary_font, head, head_budget);
+    (head_fit, ver_fit, suf.map(ToString::to_string))
+}
+
+fn measure_os_inline_parts(
+    primary_font: &FontStrike,
+    head: &str,
+    version: Option<&str>,
+    suffix: Option<&str>,
+) -> i32 {
+    let mut w = Canvas::measure_text(primary_font, head);
+    if let Some(v) = version {
+        w += INLINE_VER_GAP + Canvas::measure_text(&INTER_REG_22, v);
+    }
+    if let Some(s) = suffix {
+        w += INLINE_VER_GAP + Canvas::measure_text(primary_font, s);
+    }
+    w
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_os_inline_baseline(
+    c: &mut Canvas,
+    primary_font: &FontStrike,
+    x: i32,
+    baseline_y: i32,
+    primary_col: u32,
+    ver_col: u32,
+    head: &str,
+    version: Option<&str>,
+    suffix: Option<&str>,
+) {
+    let mut pen_x = x;
+    c.draw_text_baseline(primary_font, pen_x, baseline_y, primary_col, head);
+    pen_x += Canvas::measure_text(primary_font, head);
+    if let Some(v) = version {
+        pen_x += INLINE_VER_GAP;
+        c.draw_text_baseline(&INTER_REG_22, pen_x, baseline_y, ver_col, v);
+        pen_x += Canvas::measure_text(&INTER_REG_22, v);
+    }
+    if let Some(s) = suffix {
+        pen_x += INLINE_VER_GAP;
+        c.draw_text_baseline(primary_font, pen_x, baseline_y, primary_col, s);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_os_inline_vcenter(
+    c: &mut Canvas,
+    primary_font: &FontStrike,
+    x: i32,
+    y0: i32,
+    h: i32,
+    max_w: i32,
+    primary_col: u32,
+    ver_col: u32,
+    head: &str,
+    version: Option<&str>,
+    suffix: Option<&str>,
+) {
+    let (head_fit, ver_fit, suf_fit) =
+        fit_os_inline_parts(primary_font, head, version, suffix, max_w);
+    let cap_h = ((i32::from(primary_font.px) * 73) + 50) / 100;
+    let baseline = y0 + (h + cap_h) / 2;
+    draw_os_inline_baseline(
+        c,
+        primary_font,
+        x,
+        baseline,
+        primary_col,
+        ver_col,
+        &head_fit,
+        ver_fit.as_deref(),
+        suf_fit.as_deref(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_os_inline_center(
+    c: &mut Canvas,
+    primary_font: &FontStrike,
+    x0: i32,
+    w: i32,
+    y0: i32,
+    h: i32,
+    primary_col: u32,
+    ver_col: u32,
+    head: &str,
+    version: Option<&str>,
+    suffix: Option<&str>,
+) {
+    let (head_fit, ver_fit, suf_fit) =
+        fit_os_inline_parts(primary_font, head, version, suffix, (w - 16).max(60));
+    let tw = measure_os_inline_parts(
+        primary_font,
+        &head_fit,
+        ver_fit.as_deref(),
+        suf_fit.as_deref(),
+    );
+    let tx = x0 + (w - tw) / 2;
+    let cap_h = ((i32::from(primary_font.px) * 73) + 50) / 100;
+    let baseline = y0 + (h + cap_h) / 2;
+    draw_os_inline_baseline(
+        c,
+        primary_font,
+        tx,
+        baseline,
+        primary_col,
+        ver_col,
+        &head_fit,
+        ver_fit.as_deref(),
+        suf_fit.as_deref(),
+    );
 }
 
 #[inline]
@@ -431,6 +622,22 @@ fn draw_row(
     starred: bool,
     label: &str,
 ) {
+    draw_row_os_inline(c, x, y, w, density, kind, focused, starred, label, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_row_os_inline(
+    c: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    density: RowDensity,
+    kind: RowKind,
+    focused: bool,
+    starred: bool,
+    label: &str,
+    version: Option<&str>,
+) {
     let h = density.height();
     let effective_focus = focused && !matches!(kind, RowKind::Disabled);
     let (bg, fg) = match (kind, effective_focus) {
@@ -447,8 +654,25 @@ fn draw_row(
     let font = density.font(effective_focus);
     let star_sz = density.star_size();
     let right_reserve = if starred { star_sz + 16 } else { 0 };
-    let fitted = Canvas::fit_text(font, label, w - 2 * ROW_TEXT_PAD - right_reserve);
-    c.draw_text_vcenter(font, x + ROW_TEXT_PAD, y, h, fg, &fitted);
+    let text_max_w = w - 2 * ROW_TEXT_PAD - right_reserve;
+    let ver_col = if effective_focus {
+        COL_DISABLED
+    } else {
+        COL_MUTED
+    };
+    draw_os_inline_vcenter(
+        c,
+        font,
+        x + ROW_TEXT_PAD,
+        y,
+        h,
+        text_max_w,
+        fg,
+        ver_col,
+        label,
+        version,
+        None,
+    );
     if starred {
         let star_col = if effective_focus {
             COL_BG
@@ -519,6 +743,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
         Screen::Main { focus } => {
             draw_header(c, &state.version);
             draw_footer(c, true, fav_footer);
+            let (inst_base, inst_ver) = state.installed_name_and_version();
             let h = RowDensity::Regular.height();
             let total_h = if state.allow_uninstall {
                 h + 4 + h + 21 + h
@@ -526,7 +751,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 h + 4 + h
             };
             let mut y = BODY_Y + (BODY_H - total_h) / 2;
-            draw_row(
+            draw_row_os_inline(
                 c,
                 PAD_X,
                 y,
@@ -535,7 +760,8 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowKind::Normal,
                 focus == 0,
                 state.default_os == DefaultOsChoice::Custom,
-                &format!("Boot {}", state.installed_name),
+                &format!("Boot {inst_base}"),
+                inst_ver,
             );
             y += h + 4;
             draw_row(
@@ -562,7 +788,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     RowKind::Subtle,
                     focus == 2,
                     false,
-                    &format!("Uninstall {}", state.installed_name),
+                    &format!("Uninstall {inst_base}"),
                 );
             }
         }
@@ -574,14 +800,12 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
         } => {
             draw_header(c, &state.version);
             draw_footer(c, true, false);
+            let inst_base = state.installed_base_name();
             let mut y = BODY_Y + 22;
             let warn_msg = if paused {
-                format!("{} couldn't start. Countdown paused.", state.installed_name)
+                format!("{inst_base} couldn't start. Countdown paused.")
             } else {
-                format!(
-                    "{} couldn't start. Booting Mazda Connect in {} s.",
-                    state.installed_name, countdown_s
-                )
+                format!("{inst_base} couldn't start. Booting Mazda Connect in {countdown_s} s.")
             };
             let warn_h = draw_left_bar_callout(
                 c,
@@ -616,7 +840,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowKind::Normal,
                 focus == 1,
                 false,
-                &format!("Retry {}", state.installed_name),
+                &format!("Retry {inst_base}"),
             );
             if state.allow_uninstall {
                 y += h + 10;
@@ -631,7 +855,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     RowKind::Subtle,
                     focus == 2,
                     false,
-                    &format!("Uninstall {}", state.installed_name),
+                    &format!("Uninstall {inst_base}"),
                 );
             }
         }
@@ -639,6 +863,8 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
         Screen::MainWithUsb { focus } => {
             draw_header(c, &state.version);
             draw_footer(c, true, fav_footer);
+            let (usb_base, usb_ver) = state.usb_name_and_version();
+            let (inst_base, inst_ver) = state.installed_name_and_version();
             let h = RowDensity::Dense.height();
             let usb_rows = if state.allow_install { 2 } else { 1 };
             let sec_h = 26;
@@ -658,8 +884,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             );
             y += sec_h + 6;
 
-            let usb_name = state.usb_name();
-            draw_row(
+            draw_row_os_inline(
                 c,
                 PAD_X,
                 y,
@@ -668,12 +893,13 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowKind::Normal,
                 focus == 0,
                 false,
-                &format!("Try {usb_name}"),
+                &format!("Try {usb_base}"),
+                usb_ver,
             );
             y += h;
             if state.allow_install {
                 y += 3;
-                draw_row(
+                draw_row_os_inline(
                     c,
                     PAD_X,
                     y,
@@ -682,7 +908,8 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     RowKind::Normal,
                     focus == 1,
                     false,
-                    &format!("Install {usb_name}"),
+                    &format!("Install {usb_base}"),
+                    usb_ver,
                 );
                 y += h;
             }
@@ -691,7 +918,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             c.fill_rect(PAD_X, y, ROW_W, 1, COL_BORDER);
             y += 7;
 
-            draw_row(
+            draw_row_os_inline(
                 c,
                 PAD_X,
                 y,
@@ -700,7 +927,8 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 RowKind::Normal,
                 focus == usb_rows,
                 state.default_os == DefaultOsChoice::Custom,
-                &format!("Boot {}", state.installed_name),
+                &format!("Boot {inst_base}"),
+                inst_ver,
             );
             y += h + 3;
             draw_row(
@@ -729,7 +957,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     RowKind::Subtle,
                     focus == usb_rows + 2,
                     false,
-                    &format!("Uninstall {}", state.installed_name),
+                    &format!("Uninstall {inst_base}"),
                 );
             }
         }
@@ -743,14 +971,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
         Screen::ConfirmInstall { focus, .. } => {
             draw_header(c, &state.version);
             draw_footer(c, true, false);
-            render_confirm(
-                c,
-                &format!("Install {}?", state.usb_name()),
-                &format!("Overwrites {}.", state.installed_name),
-                "Install",
-                RowKind::Normal,
-                focus,
-            );
+            render_confirm_install(c, state, focus);
         }
 
         Screen::ParkedPopup { focus } => {
@@ -780,16 +1001,34 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             let inner_x = mx + 24;
             let inner_w = mw - 48; // 640
             let title_y = my + 22;
-            let title = format!("{} on USB", state.usb_name());
-            let fitted_title = Canvas::fit_text(&INTER_BOLD_24, &title, inner_w - 2 * ROW_TEXT_PAD);
-            c.draw_text_vcenter(
-                &INTER_BOLD_24,
-                inner_x + ROW_TEXT_PAD,
-                title_y,
-                title_h,
-                COL_FG,
-                &fitted_title,
-            );
+            let (usb_base, usb_ver) = state.usb_name_and_version();
+            if let Some(ver) = usb_ver {
+                draw_os_inline_vcenter(
+                    c,
+                    &INTER_BOLD_24,
+                    inner_x + ROW_TEXT_PAD,
+                    title_y,
+                    title_h,
+                    inner_w - 2 * ROW_TEXT_PAD,
+                    COL_FG,
+                    COL_MUTED,
+                    usb_base,
+                    Some(ver),
+                    Some("on USB"),
+                );
+            } else {
+                let title = format!("{usb_base} on USB");
+                let fitted_title =
+                    Canvas::fit_text(&INTER_BOLD_24, &title, inner_w - 2 * ROW_TEXT_PAD);
+                c.draw_text_vcenter(
+                    &INTER_BOLD_24,
+                    inner_x + ROW_TEXT_PAD,
+                    title_y,
+                    title_h,
+                    COL_FG,
+                    &fitted_title,
+                );
+            }
             let sep_y = title_y + title_h + 14;
             c.fill_rect(inner_x, sep_y, inner_w, 1, COL_BORDER);
 
@@ -843,19 +1082,28 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
         } => {
             draw_header(c, &state.version);
             draw_footer(c, false, false);
-            let (title, steps, multi_minute) = match kind {
-                ProgressKind::FirstTimeInstall => (
-                    format!("Installing {}...", state.usb_name()),
-                    &FIRST_INSTALL_STEPS,
-                    true,
-                ),
-                ProgressKind::Installing => (
-                    format!("Installing {}...", state.usb_name()),
-                    &INSTALL_STEPS,
-                    false,
-                ),
+            let (title_head, title_ver, steps, multi_minute) = match kind {
+                ProgressKind::FirstTimeInstall => {
+                    let (usb_base, usb_ver) = state.usb_name_and_version();
+                    (
+                        format!("Installing {usb_base}"),
+                        usb_ver,
+                        &FIRST_INSTALL_STEPS,
+                        true,
+                    )
+                }
+                ProgressKind::Installing => {
+                    let (usb_base, usb_ver) = state.usb_name_and_version();
+                    (
+                        format!("Installing {usb_base}"),
+                        usb_ver,
+                        &INSTALL_STEPS,
+                        false,
+                    )
+                }
                 ProgressKind::Uninstalling => (
-                    format!("Uninstalling {}...", state.installed_name),
+                    format!("Uninstalling {}...", state.installed_base_name()),
+                    None,
                     &UNINSTALL_STEPS,
                     true,
                 ),
@@ -865,7 +1113,8 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             let eta = format_eta_secs(eta_secs_override.or(st.eta_secs));
             render_progress_body(
                 c,
-                &title,
+                &title_head,
+                title_ver,
                 pct,
                 st.label,
                 eta.as_deref(),
@@ -877,7 +1126,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
 }
 
 fn render_confirm_uninstall(c: &mut Canvas, state: &MenuState, focus: usize) {
-    let title = format!("Uninstall {}?", state.installed_name);
+    let title = format!("Uninstall {}?", state.installed_base_name());
     let sub = "Restores stock Mazda Connect.";
     if !state.require_scratch_for_uninstall {
         render_confirm(c, &title, sub, "Uninstall", RowKind::Danger, focus);
@@ -1010,9 +1259,164 @@ fn render_confirm(
     );
 }
 
+fn render_confirm_install(c: &mut Canvas, state: &MenuState, focus: usize) {
+    let mb_transition = state.mzd_boot_transition_labels();
+    let has_diff_boot = mb_transition.is_some();
+    let density = if has_diff_boot {
+        RowDensity::Dense
+    } else {
+        RowDensity::Regular
+    };
+    let row_h = density.height();
+    let row_gap = if has_diff_boot { 3 } else { 4 };
+    let num_rows = if has_diff_boot { 3i32 } else { 2i32 };
+
+    let title_h = 34;
+    let title_gap = 10;
+    let cmp_row_h = 28;
+    let cmp_row_gap = 5;
+    let cmp_rows = if has_diff_boot { 3i32 } else { 2i32 };
+    let cmp_h = cmp_rows * cmp_row_h + (cmp_rows - 1) * cmp_row_gap;
+    let cmp_bottom_gap = 14;
+    let list_h = num_rows * row_h + (num_rows - 1) * row_gap;
+    let total_h = title_h + title_gap + cmp_h + cmp_bottom_gap + list_h;
+    let mut y = BODY_Y + (BODY_H - total_h) / 2;
+
+    let key_x = PAD_X + ROW_TEXT_PAD;
+    let val_x = key_x + CMP_KEY_W + CMP_KEY_GAP;
+    let val_max_w = (PAD_X + ROW_W - ROW_TEXT_PAD) - val_x;
+
+    c.draw_text_vcenter(&INTER_BOLD_28, key_x, y, title_h, COL_FG, "Install OS?");
+    y += title_h + title_gap;
+
+    // Row 1: Current
+    c.draw_text_vcenter(&INTER_REG_22, key_x, y, cmp_row_h, COL_MUTED, "Current");
+    if state.is_first_time_install {
+        c.draw_text_vcenter(&INTER_REG_22, val_x, y, cmp_row_h, COL_FG, "Mazda Connect");
+    } else {
+        let (inst_base, inst_ver) = state.installed_name_and_version();
+        draw_os_inline_vcenter(
+            c,
+            &INTER_REG_22,
+            val_x,
+            y,
+            cmp_row_h,
+            val_max_w,
+            COL_FG,
+            COL_MUTED,
+            inst_base,
+            inst_ver,
+            None,
+        );
+    }
+    y += cmp_row_h + cmp_row_gap;
+
+    // Row 2: New
+    c.draw_text_vcenter(&INTER_REG_22, key_x, y, cmp_row_h, COL_MUTED, "New");
+    let (usb_base, usb_ver) = state.usb_name_and_version();
+    draw_os_inline_vcenter(
+        c,
+        &INTER_REG_22,
+        val_x,
+        y,
+        cmp_row_h,
+        val_max_w,
+        COL_FG,
+        COL_MUTED,
+        usb_base,
+        usb_ver,
+        None,
+    );
+    y += cmp_row_h;
+
+    // Optional Row 3: quiet grey mzd-boot transition when bundled SHA-256 differs
+    if let Some((cur_mb, new_mb)) = mb_transition {
+        y += cmp_row_gap;
+        c.draw_text_vcenter(&INTER_REG_22, key_x, y, cmp_row_h, COL_MUTED, "mzd-boot");
+        let cap_h = ((i32::from(INTER_REG_22.px) * 73) + 50) / 100;
+        let baseline = y + (cmp_row_h + cap_h) / 2;
+        let mut pen_x = val_x;
+        let cur_fit = Canvas::fit_text(&INTER_REG_22, &cur_mb, (val_max_w / 2 - 20).max(60));
+        c.draw_text_baseline(&INTER_REG_22, pen_x, baseline, COL_MUTED, &cur_fit);
+        pen_x += Canvas::measure_text(&INTER_REG_22, &cur_fit) + 8;
+        pen_x += c.draw_right_arrow(pen_x, baseline, COL_MUTED) + 8;
+        let rem_w = (val_x + val_max_w - pen_x).max(60);
+        let new_fit = Canvas::fit_text(&INTER_REG_22, &new_mb, rem_w);
+        c.draw_text_baseline(&INTER_REG_22, pen_x, baseline, COL_MUTED, &new_fit);
+        y += cmp_row_h;
+    }
+
+    y += cmp_bottom_gap;
+
+    let safe_focus = focus.min((num_rows - 1) as usize);
+    if has_diff_boot {
+        draw_row(
+            c,
+            PAD_X,
+            y,
+            ROW_W,
+            density,
+            RowKind::Normal,
+            safe_focus == 0,
+            false,
+            "Cancel",
+        );
+        y += row_h + row_gap;
+        draw_row(
+            c,
+            PAD_X,
+            y,
+            ROW_W,
+            density,
+            RowKind::Normal,
+            safe_focus == 1,
+            false,
+            "Install OS only",
+        );
+        y += row_h + row_gap;
+        draw_row(
+            c,
+            PAD_X,
+            y,
+            ROW_W,
+            density,
+            RowKind::Normal,
+            safe_focus == 2,
+            false,
+            "Install OS + mzd-boot",
+        );
+    } else {
+        draw_row(
+            c,
+            PAD_X,
+            y,
+            ROW_W,
+            density,
+            RowKind::Normal,
+            safe_focus == 0,
+            false,
+            "Cancel",
+        );
+        y += row_h + row_gap;
+        draw_row(
+            c,
+            PAD_X,
+            y,
+            ROW_W,
+            density,
+            RowKind::Normal,
+            safe_focus == 1,
+            false,
+            "Install",
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_progress_body(
     c: &mut Canvas,
-    title: &str,
+    title_head: &str,
+    title_ver: Option<&str>,
     pct: u8,
     step_label: &str,
     eta_label: Option<&str>,
@@ -1036,14 +1440,18 @@ fn render_progress_body(
         + step_h;
     let mut y = BODY_Y + (BODY_H - total_h) / 2;
 
-    c.draw_text_center(
+    draw_os_inline_center(
+        c,
         &INTER_BOLD_28,
         0,
         SCREEN_W as i32,
         y,
         title_h,
         COL_FG,
-        title,
+        COL_MUTED,
+        title_head,
+        title_ver,
+        None,
     );
     y += title_h + gap;
 
@@ -1111,6 +1519,7 @@ mod tests {
         let usb = UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
             name: "MyOS".to_string(),
+            version: Some("1.0".to_string()),
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
             kernel_sha256: "00".repeat(32),
             dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
@@ -1118,6 +1527,8 @@ mod tests {
             initramfs_path: None,
             initramfs_sha256: None,
             cmdline: None,
+            bundled_mzd_boot_sha256: None,
+            bundled_mzd_boot_version: None,
         };
         let screens = [
             (
@@ -1221,6 +1632,10 @@ mod tests {
             let st = MenuState {
                 version: "v0.4.0".to_string(),
                 installed_name: "Greenlight".to_string(),
+                installed_version: Some("0.4.0".to_string()),
+                installed_mzd_boot_sha256: None,
+                is_first_time_install: false,
+                allow_bootloader_choice: true,
                 default_os: def_os,
                 require_scratch_for_uninstall: true,
                 scratch_media: scratch,
@@ -1244,6 +1659,10 @@ mod tests {
         let st_locked = MenuState {
             version: "v0.4.0".to_string(),
             installed_name: "Greenlight".to_string(),
+            installed_version: Some("0.4.0".to_string()),
+            installed_mzd_boot_sha256: None,
+            is_first_time_install: false,
+            allow_bootloader_choice: true,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
@@ -1284,5 +1703,88 @@ mod tests {
         render_menu(&st_legacy, &mut c);
         assert!(c.pixels.contains(&COL_DANGER_BG));
         assert!(!c.pixels.contains(&COL_AMBER_BAR));
+    }
+
+    #[test]
+    fn unified_confirm_install_variants_and_inline_versions_render_distinctly() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+
+        let mut usb_same = UsbBundleInfo {
+            bundle_dir: PathBuf::from("/mnt/usb"),
+            name: "Greenlight".to_string(),
+            version: Some("0.5.0".to_string()),
+            kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
+            kernel_sha256: "00".repeat(32),
+            dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
+            dtb_sha256: "22".repeat(32),
+            initramfs_path: None,
+            initramfs_sha256: None,
+            cmdline: None,
+            bundled_mzd_boot_sha256: Some(sha_a.clone()),
+            bundled_mzd_boot_version: Some("0.4.0".to_string()),
+        };
+
+        let st_same = MenuState {
+            version: "v0.4.0".to_string(),
+            installed_name: "Greenlight".to_string(),
+            installed_version: Some("0.4.0".to_string()),
+            installed_mzd_boot_sha256: Some(sha_a.clone()),
+            is_first_time_install: false,
+            allow_bootloader_choice: true,
+            default_os: DefaultOsChoice::Custom,
+            require_scratch_for_uninstall: true,
+            scratch_media: None,
+            allow_install: true,
+            allow_uninstall: true,
+            usb: Some(usb_same.clone()),
+            screen: Screen::ConfirmInstall {
+                focus: 0,
+                return_to: ReturnScreen::MainWithUsb,
+            },
+        };
+
+        usb_same.name = "MyOS".to_string();
+        usb_same.version = Some("1.0".to_string());
+        usb_same.bundled_mzd_boot_sha256 = Some(sha_b);
+        usb_same.bundled_mzd_boot_version = Some("0.5.0".to_string());
+        let st_diff = MenuState {
+            usb: Some(usb_same.clone()),
+            ..st_same.clone()
+        };
+
+        let st_first = MenuState {
+            is_first_time_install: true,
+            allow_bootloader_choice: false,
+            usb: Some(usb_same),
+            ..st_same.clone()
+        };
+
+        let mut c_same = Canvas::new();
+        let mut c_diff = Canvas::new();
+        let mut c_first = Canvas::new();
+        render_menu(&st_same, &mut c_same);
+        render_menu(&st_diff, &mut c_diff);
+        render_menu(&st_first, &mut c_first);
+
+        assert_ne!(c_same.pixels, c_diff.pixels);
+        assert_ne!(c_same.pixels, c_first.pixels);
+        assert_ne!(c_diff.pixels, c_first.pixels);
+
+        // Vector right-arrow renders visible pixels cleanly on a blank canvas
+        let mut c_arr = Canvas::new();
+        let w = c_arr.draw_right_arrow(100, 120, COL_MUTED);
+        assert_eq!(w, 16);
+        assert!(c_arr.pixels.iter().filter(|&&p| p != COL_BG).count() > 30);
+
+        // Main menu focused row renders inline muted version in COL_DISABLED (#52525B) on white bar
+        let mut c_main = Canvas::new();
+        let st_main = MenuState {
+            screen: Screen::Main { focus: 0 },
+            ..st_same
+        };
+        render_menu(&st_main, &mut c_main);
+        assert!(c_main.pixels.contains(&COL_FG));
+        assert!(c_main.pixels.contains(&COL_DISABLED));
     }
 }

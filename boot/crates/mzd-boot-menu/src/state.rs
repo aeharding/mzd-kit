@@ -5,7 +5,7 @@
 //! - Standard `Cancel`-default 2-step confirmation screens (never accidental destructive clicks)
 //! - Mazda physical `★` Favorites button (`VIP 0x00b6`) toggles power-on default OS (`Custom`/`Stock`)
 //! - Option 2A live USB/SD scratch gate (`>= 3 GiB` writable) on `ConfirmUninstall`
-//! - Consistent `Uninstall` verb and `Overwrites <Name>.` install subtitle
+//! - Unified `Install OS?` Current/New confirmation with keyless BIOS-style `Install OS only` / `Install OS + mzd-boot` split
 //! - Live USB hotplug keeps `Uninstall <Name>` visible
 //! - Calm progress screens with real `%`, dynamic ETA, and ACC-shutoff guidance lock all inputs
 
@@ -86,6 +86,47 @@ pub fn format_os_label(name: Option<&str>, version: Option<&str>) -> String {
     }
 }
 
+/// Split a combined OS label such as `"Greenlight 0.4.0"` or `"MyOS v1.0"` into
+/// `(base_name, Some(version))`, or `(trimmed, None)` when no trailing version token is present.
+pub fn split_os_name_version(full: &str) -> (&str, Option<&str>) {
+    let trimmed = full.trim();
+    if let Some(idx) = trimmed.rfind(' ') {
+        let base = trimmed[..idx].trim_end();
+        let tail = &trimmed[idx + 1..];
+        if !base.is_empty() && !tail.is_empty() {
+            let bytes = tail.as_bytes();
+            let looks_like_ver = bytes[0].is_ascii_digit()
+                || (matches!(bytes[0], b'v' | b'V')
+                    && bytes.get(1).is_some_and(u8::is_ascii_digit));
+            if looks_like_ver {
+                return (base, Some(tail));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
+fn strip_trailing_version<'a>(name: &'a str, ver: &str) -> &'a str {
+    let trimmed = name.trim();
+    if let Some(prefix) = trimmed.strip_suffix(ver) {
+        let base = prefix.trim_end();
+        if !base.is_empty() && prefix.len() > base.len() {
+            return base;
+        }
+    }
+    trimmed
+}
+
+fn normalize_mzd_boot_version(raw: &str) -> &str {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix('v').or_else(|| t.strip_prefix('V')) {
+        if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return rest;
+        }
+    }
+    t
+}
+
 /// Power-on default OS selection toggled via the Mazda physical `★` Favorites button (`VIP 0x00b6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultOsChoice {
@@ -114,6 +155,7 @@ impl ScratchMedia {
 pub struct UsbBundleInfo {
     pub bundle_dir: PathBuf,
     pub name: String,
+    pub version: Option<String>,
     pub kernel_path: PathBuf,
     pub kernel_sha256: String,
     pub dtb_path: PathBuf,
@@ -121,6 +163,38 @@ pub struct UsbBundleInfo {
     pub initramfs_path: Option<PathBuf>,
     pub initramfs_sha256: Option<String>,
     pub cmdline: Option<String>,
+    /// Deterministic `MZD_BOOT_SPLIT_V1` SHA-256 of the standalone `mzd-boot` payload bundled on
+    /// this USB stick (`None` if the bundle carries no standalone `mzd-boot` initramfs payload).
+    pub bundled_mzd_boot_sha256: Option<String>,
+    /// Optional short ASCII version of the bundled `mzd-boot` (e.g. `"0.5.0"`).
+    pub bundled_mzd_boot_version: Option<String>,
+}
+
+impl UsbBundleInfo {
+    /// Return `(base_name, optional_version)` cleanly without duplicating trailing version strings.
+    pub fn name_and_version(&self) -> (&str, Option<&str>) {
+        if let Some(ver) = self
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let base = strip_trailing_version(&self.name, ver);
+            let base = if base.is_empty() {
+                DEFAULT_USB_NAME
+            } else {
+                base
+            };
+            (base, Some(ver))
+        } else {
+            let (base, ver) = split_os_name_version(&self.name);
+            if base.is_empty() {
+                (DEFAULT_USB_NAME, None)
+            } else {
+                (base, ver)
+            }
+        }
+    }
 }
 
 /// Which top-level screen a confirmation modal returns to on `Cancel` / `Back`.
@@ -308,7 +382,13 @@ pub enum MenuAction {
     BootInstalled,
     BootStock,
     TryUsb(Box<UsbBundleInfo>),
-    InstallUsb(Box<UsbBundleInfo>),
+    InstallUsb {
+        bundle: Box<UsbBundleInfo>,
+        /// Whether to also update `/dev/ffx00` standalone `mzd-boot` alongside the OS install:
+        /// `false` for `Install OS only` (or identical/omitted `mzd-boot`); `true` for explicit
+        /// `Install OS + mzd-boot` opt-in or first-time Path A install.
+        update_bootloader: bool,
+    },
     UninstallStock,
     /// User toggled the power-on default OS via `★` Favorites; persist to `boot-state.toml` and stay in menu!
     PersistDefaultOs(DefaultOsChoice),
@@ -321,6 +401,16 @@ pub enum MenuAction {
 pub struct MenuState {
     pub version: String,
     pub installed_name: String,
+    pub installed_version: Option<String>,
+    /// Recorded SHA-256 (`MZD_BOOT_SPLIT_V1`) of currently installed `/dev/ffx00` `mzd-boot`
+    /// from `boot-state.toml` (`None` on first-time install or legacy non-`p3` setups).
+    pub installed_mzd_boot_sha256: Option<String>,
+    /// True when installing onto Stock Mazda Connect for the first time (`Current` displays
+    /// `"Mazda Connect"` and install always writes both `mzd-boot` and `mmcblk0p3`).
+    pub is_first_time_install: bool,
+    /// True when the caller can distinguish `Install OS only` vs `Install OS + mzd-boot`
+    /// (`true` in standalone `mzd-boot menu`, `false` in hosted `usb-prompt` with 4 frozen exit codes).
+    pub allow_bootloader_choice: bool,
     pub default_os: DefaultOsChoice,
     /// Require a writable `>= 3 GiB` USB/SD scratch drive on `ConfirmUninstall` (true for Path A
     /// `mmcblk0p3` installs; false for legacy Split-TOOB installs without `mmcblk0p3`).
@@ -348,6 +438,10 @@ impl MenuState {
         Self {
             version: version.into(),
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
+            installed_version: None,
+            installed_mzd_boot_sha256: None,
+            is_first_time_install: false,
+            allow_bootloader_choice: true,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
@@ -368,6 +462,10 @@ impl MenuState {
         Self {
             version: version.into(),
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
+            installed_version: None,
+            installed_mzd_boot_sha256: None,
+            is_first_time_install: false,
+            allow_bootloader_choice: true,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
@@ -391,6 +489,10 @@ impl MenuState {
         Self {
             version: version.into(),
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
+            installed_version: None,
+            installed_mzd_boot_sha256: None,
+            is_first_time_install: false,
+            allow_bootloader_choice: false,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: false,
             scratch_media: None,
@@ -399,6 +501,106 @@ impl MenuState {
             usb: Some(usb),
             screen: Screen::ParkedPopup { focus: 0 },
         }
+    }
+
+    /// Return `(base_name, optional_version)` for the currently installed OS without double versions.
+    pub fn installed_name_and_version(&self) -> (&str, Option<&str>) {
+        if let Some(ver) = self
+            .installed_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let base = strip_trailing_version(&self.installed_name, ver);
+            let base = if base.is_empty() {
+                DEFAULT_INSTALLED_NAME
+            } else {
+                base
+            };
+            (base, Some(ver))
+        } else {
+            let (base, ver) = split_os_name_version(&self.installed_name);
+            if base.is_empty() {
+                (DEFAULT_INSTALLED_NAME, None)
+            } else {
+                (base, ver)
+            }
+        }
+    }
+
+    /// Version-free base name for the installed OS (for `Uninstall <OS>`, `Retry <OS>`, etc.).
+    pub fn installed_base_name(&self) -> &str {
+        self.installed_name_and_version().0
+    }
+
+    /// Return `(base_name, optional_version)` for the active USB OS bundle.
+    pub fn usb_name_and_version(&self) -> (&str, Option<&str>) {
+        match self.usb.as_ref() {
+            Some(u) => u.name_and_version(),
+            None => (DEFAULT_USB_NAME, None),
+        }
+    }
+
+    /// True iff the plugged USB bundle includes a standalone `mzd-boot` payload whose SHA-256
+    /// differs from the currently installed `mzd-boot` (on an existing install where the user can
+    /// opt between `Install OS only` and `Install OS + mzd-boot`).
+    pub fn has_different_bundled_mzd_boot(&self) -> bool {
+        if self.is_first_time_install || !self.allow_bootloader_choice {
+            return false;
+        }
+        let Some(usb) = self.usb.as_ref() else {
+            return false;
+        };
+        let Some(bundled) = usb
+            .bundled_mzd_boot_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        match self
+            .installed_mzd_boot_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(installed) => !installed.eq_ignore_ascii_case(bundled),
+            None => true,
+        }
+    }
+
+    /// Return `(current_ver, target_label)` for the quiet `mzd-boot` comparison row when
+    /// `has_different_bundled_mzd_boot()` is true, or `None` when omitted/identical.
+    pub fn mzd_boot_transition_labels(&self) -> Option<(String, String)> {
+        if !self.has_different_bundled_mzd_boot() {
+            return None;
+        }
+        let cur_norm = normalize_mzd_boot_version(&self.version);
+        let cur = if cur_norm.is_empty() {
+            "current".to_string()
+        } else {
+            cur_norm.to_string()
+        };
+        let usb_ver = self
+            .usb
+            .as_ref()
+            .and_then(|u| u.bundled_mzd_boot_version.as_deref())
+            .and_then(|v| sanitize_os_version(Some(v)));
+        let next = match usb_ver {
+            Some(v) => {
+                let norm = normalize_mzd_boot_version(&v);
+                if norm.is_empty() {
+                    "bundled".to_string()
+                } else if norm.eq_ignore_ascii_case(&cur) {
+                    "different".to_string()
+                } else {
+                    norm.to_string()
+                }
+            }
+            None => "bundled".to_string(),
+        };
+        Some((cur, next))
     }
 
     /// True iff the `Uninstall` confirmation action is unlocked (either legacy Zero-USB mode or
@@ -453,7 +655,13 @@ impl MenuState {
                     1
                 }
             }
-            Screen::ConfirmInstall { .. } => 2,
+            Screen::ConfirmInstall { .. } => {
+                if self.has_different_bundled_mzd_boot() {
+                    3
+                } else {
+                    2
+                }
+            }
             Screen::ParkedPopup { .. } => {
                 if self.allow_install {
                     3
@@ -540,6 +748,14 @@ impl MenuState {
                 // automatic crash-loop fallback to Mazda Connect.
                 if matches!(self.screen, Screen::Main { .. }) {
                     self.screen = Screen::MainWithUsb { focus: 0 };
+                } else if let Screen::ConfirmInstall { focus, return_to } = self.screen {
+                    let max_idx = self.row_count().saturating_sub(1);
+                    if focus > max_idx {
+                        self.screen = Screen::ConfirmInstall {
+                            focus: 0,
+                            return_to,
+                        };
+                    }
                 }
                 MenuAction::None
             }
@@ -735,13 +951,28 @@ impl MenuState {
                     self.return_to_screen(return_to);
                     MenuAction::None
                 } else if let Some(usb) = self.usb.clone() {
+                    let update_bootloader = if self.has_different_bundled_mzd_boot() {
+                        // Row 1 = "Install OS only" (safe BIOS default, skips /dev/ffx00)
+                        // Row 2 = "Install OS + mzd-boot" (explicit opt-in)
+                        focus >= 2
+                    } else {
+                        self.is_first_time_install
+                    };
+                    let progress_kind = if self.is_first_time_install {
+                        ProgressKind::FirstTimeInstall
+                    } else {
+                        ProgressKind::Installing
+                    };
                     self.screen = Screen::Progress {
-                        kind: ProgressKind::Installing,
+                        kind: progress_kind,
                         step_idx: 0,
                         pct_override: None,
                         eta_secs_override: None,
                     };
-                    MenuAction::InstallUsb(Box::new(usb))
+                    MenuAction::InstallUsb {
+                        bundle: Box::new(usb),
+                        update_bootloader,
+                    }
                 } else {
                     self.return_to_screen(return_to);
                     MenuAction::None
@@ -805,6 +1036,7 @@ mod tests {
         UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
             name: name.to_string(),
+            version: None,
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
             kernel_sha256: "00".repeat(32),
             dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
@@ -812,6 +1044,8 @@ mod tests {
             initramfs_path: Some(PathBuf::from("/mnt/usb/boot/initramfs.cpio.zst")),
             initramfs_sha256: Some("11".repeat(32)),
             cmdline: None,
+            bundled_mzd_boot_sha256: None,
+            bundled_mzd_boot_version: None,
         }
     }
 
@@ -980,7 +1214,10 @@ mod tests {
         pop.handle_input(MenuInput::RotateCw);
         assert!(matches!(
             pop.handle_input(MenuInput::OkPress),
-            MenuAction::InstallUsb(_)
+            MenuAction::InstallUsb {
+                update_bootloader: false,
+                ..
+            }
         ));
     }
 
@@ -1034,5 +1271,193 @@ mod tests {
             MenuAction::None
         );
         assert_eq!(st.screen, Screen::MainWithUsb { focus: 0 });
+    }
+
+    #[test]
+    fn split_os_name_version_and_inline_helpers_preserve_names_cleanly() {
+        assert_eq!(
+            split_os_name_version("Greenlight 0.4.0"),
+            ("Greenlight", Some("0.4.0"))
+        );
+        assert_eq!(split_os_name_version("MyOS v1.0"), ("MyOS", Some("v1.0")));
+        assert_eq!(
+            split_os_name_version("Greenlight OS"),
+            ("Greenlight OS", None)
+        );
+        assert_eq!(
+            split_os_name_version("Project Vega"),
+            ("Project Vega", None)
+        );
+        assert_eq!(split_os_name_version("<unnamed>"), ("<unnamed>", None));
+
+        let mut st = MenuState::new_main("v0.4.0", Some("Greenlight 0.4.0"), None, true, true);
+        assert_eq!(
+            st.installed_name_and_version(),
+            ("Greenlight", Some("0.4.0"))
+        );
+        assert_eq!(st.installed_base_name(), "Greenlight");
+
+        st.installed_version = Some("0.4.0".to_string());
+        assert_eq!(
+            st.installed_name_and_version(),
+            ("Greenlight", Some("0.4.0"))
+        );
+
+        st.installed_name = "CustomOS".to_string();
+        st.installed_version = Some("beta-1".to_string());
+        assert_eq!(
+            st.installed_name_and_version(),
+            ("CustomOS", Some("beta-1"))
+        );
+        assert_eq!(st.installed_base_name(), "CustomOS");
+    }
+
+    #[test]
+    fn unified_confirm_install_handles_same_different_first_time_and_hosted_modes() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+
+        // 1. Same bundled mzd-boot SHA-256 (case-insensitive) -> 2 rows, skips /dev/ffx00
+        let mut usb_same = sample_usb("Greenlight");
+        usb_same.version = Some("0.5.0".to_string());
+        usb_same.bundled_mzd_boot_sha256 = Some(sha_a.to_ascii_uppercase());
+        usb_same.bundled_mzd_boot_version = Some("0.4.0".to_string());
+
+        let mut st = MenuState::new_main("v0.4.0", Some("Greenlight"), Some(usb_same), true, true);
+        st.installed_version = Some("0.4.0".to_string());
+        st.installed_mzd_boot_sha256 = Some(sha_a.clone());
+        st.handle_input(MenuInput::RotateCw); // Install
+        st.handle_input(MenuInput::OkPress); // -> ConfirmInstall
+        assert!(!st.has_different_bundled_mzd_boot());
+        assert_eq!(st.mzd_boot_transition_labels(), None);
+        assert_eq!(st.row_count(), 2);
+        st.handle_input(MenuInput::RotateCw); // focus 1 = Install
+        assert!(matches!(
+            st.handle_input(MenuInput::OkPress),
+            MenuAction::InstallUsb {
+                update_bootloader: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            st.screen,
+            Screen::Progress {
+                kind: ProgressKind::Installing,
+                ..
+            }
+        ));
+
+        // 2. Different bundled mzd-boot SHA-256 -> 3 rows: Cancel / Install OS only / Install OS + mzd-boot
+        let mut usb_diff = sample_usb("MyOS");
+        usb_diff.version = Some("1.0".to_string());
+        usb_diff.bundled_mzd_boot_sha256 = Some(sha_b.clone());
+        usb_diff.bundled_mzd_boot_version = Some("v0.5.0".to_string());
+
+        let mut st_diff = MenuState::new_main(
+            "v0.4.0",
+            Some("Greenlight"),
+            Some(usb_diff.clone()),
+            true,
+            true,
+        );
+        st_diff.installed_version = Some("0.4.0".to_string());
+        st_diff.installed_mzd_boot_sha256 = Some(sha_a.clone());
+        assert!(st_diff.has_different_bundled_mzd_boot());
+        assert_eq!(
+            st_diff.mzd_boot_transition_labels(),
+            Some(("0.4.0".to_string(), "0.5.0".to_string()))
+        );
+
+        // Same version label with different SHA-256 -> "0.4.0 -> different"
+        st_diff.usb.as_mut().unwrap().bundled_mzd_boot_version = Some("0.4.0".to_string());
+        assert_eq!(
+            st_diff.mzd_boot_transition_labels(),
+            Some(("0.4.0".to_string(), "different".to_string()))
+        );
+        // Omitted bundled mzd-boot version with different SHA-256 -> "0.4.0 -> bundled"
+        st_diff.usb.as_mut().unwrap().bundled_mzd_boot_version = None;
+        assert_eq!(
+            st_diff.mzd_boot_transition_labels(),
+            Some(("0.4.0".to_string(), "bundled".to_string()))
+        );
+
+        // Row 1 = "Install OS only" -> update_bootloader: false
+        st_diff.handle_input(MenuInput::RotateCw);
+        st_diff.handle_input(MenuInput::OkPress);
+        assert_eq!(st_diff.row_count(), 3);
+        let mut st_opt_in = st_diff.clone();
+        st_diff.handle_input(MenuInput::RotateCw); // focus 1 = Install OS only
+        assert!(matches!(
+            st_diff.handle_input(MenuInput::OkPress),
+            MenuAction::InstallUsb {
+                update_bootloader: false,
+                ..
+            }
+        ));
+
+        // Row 2 = "Install OS + mzd-boot" -> update_bootloader: true
+        st_opt_in.handle_input(MenuInput::RotateCw); // focus 1
+        st_opt_in.handle_input(MenuInput::RotateCw); // focus 2
+        assert!(matches!(
+            st_opt_in.handle_input(MenuInput::OkPress),
+            MenuAction::InstallUsb {
+                update_bootloader: true,
+                ..
+            }
+        ));
+
+        // Hotplug USB swap while on focus 2 clamps safely to Cancel when new USB omits mzd-boot
+        let mut st_swap = MenuState::new_main(
+            "v0.4.0",
+            Some("Greenlight"),
+            Some(usb_diff.clone()),
+            true,
+            true,
+        );
+        st_swap.installed_mzd_boot_sha256 = Some(sha_a.clone());
+        st_swap.screen = Screen::ConfirmInstall {
+            focus: 2,
+            return_to: ReturnScreen::MainWithUsb,
+        };
+        st_swap.handle_input(MenuInput::UsbInserted(Box::new(sample_usb("OtherOS"))));
+        assert_eq!(
+            st_swap.screen,
+            Screen::ConfirmInstall {
+                focus: 0,
+                return_to: ReturnScreen::MainWithUsb
+            }
+        );
+
+        // 3. First-time install -> 2 rows, Current Mazda Connect, update_bootloader: true, FirstTimeInstall
+        let mut st_first = MenuState::new_main("v0.4.0", None, Some(usb_diff.clone()), true, true);
+        st_first.is_first_time_install = true;
+        st_first.handle_input(MenuInput::RotateCw);
+        st_first.handle_input(MenuInput::OkPress);
+        assert!(!st_first.has_different_bundled_mzd_boot());
+        assert_eq!(st_first.row_count(), 2);
+        st_first.handle_input(MenuInput::RotateCw);
+        assert!(matches!(
+            st_first.handle_input(MenuInput::OkPress),
+            MenuAction::InstallUsb {
+                update_bootloader: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            st_first.screen,
+            Screen::Progress {
+                kind: ProgressKind::FirstTimeInstall,
+                ..
+            }
+        ));
+
+        // 4. Hosted ParkedPopup preserves frozen 2-row confirm (allow_bootloader_choice == false)
+        let mut pop = MenuState::new_parked_popup("v0.4.0", Some("Greenlight"), usb_diff, true);
+        pop.installed_mzd_boot_sha256 = Some(sha_a);
+        pop.handle_input(MenuInput::RotateCw);
+        pop.handle_input(MenuInput::RotateCw);
+        pop.handle_input(MenuInput::OkPress);
+        assert!(!pop.has_different_bundled_mzd_boot());
+        assert_eq!(pop.row_count(), 2);
     }
 }
