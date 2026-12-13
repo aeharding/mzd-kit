@@ -3398,6 +3398,60 @@ else
     fail "Reboot-to-mzd-boot (P1-2): init missing MZD_STOCK_TOOB refresh between early boot menu and Path A p3 dispatch"
 fi
 
+# 16. Strictly opt-in `--bench-stdin` gating on `/proc/cmdline` containing exact `mzd.bench=1`
+BS_DIR="${TMP_ROOT}/bench-stdin-gate"
+mkdir -p "${BS_DIR}"
+printf 'console=ttymxc1,115200 mzd.direct_ibc=1\n' > "${BS_DIR}/cmd-car"
+printf 'console=ttymxc1,115200 mzd.bench=1\n' > "${BS_DIR}/cmd-bench"
+printf 'mzd.bench=1\n' > "${BS_DIR}/cmd-bench-solo"
+printf 'console=ttymxc1,115200\tmzd.bench=1\tquiet\n' > "${BS_DIR}/cmd-bench-tab"
+printf 'console=ttymxc1,115200 greenlight.bench=1\n' > "${BS_DIR}/cmd-legacy"
+printf 'console=ttymxc1,115200 mzd.bench=0 mzd.bench=10 xmzd.bench=1\n' > "${BS_DIR}/cmd-near"
+ln -s "${BS_DIR}/cmd-bench" "${BS_DIR}/cmd-symlink"
+
+# 16a. `cmdline_has_mzd_bench` exact token & symlink/missing fail-closed matrix
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; cmdline_has_mzd_bench '${BS_DIR}/cmd-bench'" \
+    && sh -c ". '${INIT_DIR}/lib-runtime.sh'; cmdline_has_mzd_bench '${BS_DIR}/cmd-bench-solo'" \
+    && sh -c ". '${INIT_DIR}/lib-runtime.sh'; cmdline_has_mzd_bench '${BS_DIR}/cmd-bench-tab'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; cmdline_has_mzd_bench '${BS_DIR}/cmd-car'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; cmdline_has_mzd_bench '${BS_DIR}/cmd-legacy'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; cmdline_has_mzd_bench '${BS_DIR}/cmd-near'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; cmdline_has_mzd_bench '${BS_DIR}/cmd-missing'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; cmdline_has_mzd_bench '${BS_DIR}/cmd-symlink'"; then
+    pass "Bench stdin gate: cmdline_has_mzd_bench matches exact mzd.bench=1 only and fails closed on near-matches/legacy/symlinks"
+else
+    fail "Bench stdin gate: cmdline_has_mzd_bench token/symlink matrix failed"
+fi
+
+# 16b. Normal car boot (even with MZD_BENCH=1 in env or greenlight.bench=1 on cmdline) NEVER passes --bench-stdin
+for bs_cmd in "${BS_DIR}/cmd-car" "${BS_DIR}/cmd-legacy" "${BS_DIR}/cmd-near" "${BS_DIR}/cmd-missing" "${BS_DIR}/cmd-symlink"; do
+    rm -f "$NA_LOG" "${NA_DIR}/run/menu-ran"
+    printf 'menu\n' > "${NA_P3}/mzd-boot/next-action"
+    MZD_P3_DIR_MODE=1 MZD_BENCH=1 MOCK_TRIGGER_RC=1 sh -c "
+        . '${INIT_DIR}/lib-runtime.sh'
+        maybe_run_early_boot_menu '${NA_DIR}/mock-mzd-boot' '${NA_DIR}/stock.bin' '/dev/dri/card1' '${NA_DIR}/run' /dev/null '${NA_P3}' '${bs_cmd}'
+    "
+    if grep -Fq "menu --initial-screen menu --boot-state ${NA_P3}/mzd-boot/boot-state.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1" "$NA_LOG" \
+        && ! grep -Fq -- "--bench-stdin" "$NA_LOG"; then
+        pass "Bench stdin gate: $(basename "$bs_cmd") never passes --bench-stdin"
+    else
+        fail "Bench stdin gate: $(basename "$bs_cmd") unexpectedly passed --bench-stdin (log=$(cat "$NA_LOG" 2>/dev/null))"
+    fi
+done
+
+# 16c. Explicit `mzd.bench=1` passes `--bench-stdin` to interactive `mzd-boot menu` and NEVER to `--check-trigger`
+rm -f "$NA_LOG" "${NA_DIR}/run/menu-ran"
+MZD_P3_DIR_MODE=1 MOCK_TRIGGER_RC=0 sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    maybe_run_early_boot_menu '${NA_DIR}/mock-mzd-boot' '${NA_DIR}/stock.bin' '/dev/dri/card1' '${NA_DIR}/run' /dev/null '${NA_P3}' '${BS_DIR}/cmd-bench'
+"
+if grep -Fxq "menu --check-trigger" "$NA_LOG" \
+    && grep -Fxq "menu --boot-state ${NA_P3}/mzd-boot/boot-state.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1 --bench-stdin" "$NA_LOG"; then
+    pass "Bench stdin gate: mzd.bench=1 passes --bench-stdin strictly to interactive mzd-boot menu (never --check-trigger)"
+else
+    fail "Bench stdin gate: mzd.bench=1 menu argv mismatch (log=$(cat "$NA_LOG" 2>/dev/null))"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

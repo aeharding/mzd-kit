@@ -617,6 +617,20 @@ maybe_run_pending_stock_pid1_helper() {
     return 0
 }
 
+# Fail-closed check whether kernel cmdline explicitly contains the exact token `mzd.bench=1`.
+# Strictly rejects partial/prefixed tokens, `greenlight.bench=1`, symlinks, and unreadable files.
+# Used ONLY to gate opt-in HIL/bench `--bench-stdin` on `mzd-boot menu` (always OFF on car boots).
+# Usage: cmdline_has_mzd_bench [/proc/cmdline]
+cmdline_has_mzd_bench() {
+    cb_file="${1:-/proc/cmdline}"
+    [ -r "$cb_file" ] && [ ! -L "$cb_file" ] || return 1
+    cb_raw=$(tr '\t\r\n' '   ' < "$cb_file" 2>/dev/null || true)
+    case " ${cb_raw} " in
+        *" mzd.bench=1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # Early-boot Commander-only `mzd-boot menu` hook (0 ms DRM overhead on normal Fast-Boot).
 # Runs strictly BEFORE `mzdd` starts so there is zero SPI/WDI/LVDS/DRM contention.
 # Supports three explicit triggers in priority order:
@@ -624,7 +638,7 @@ maybe_run_pending_stock_pid1_helper() {
 #   2. One-shot `mmcblk0p3:/mzd-boot/next-action` (`menu` | `confirm-install` | `confirm-restore`,
 #      immediately unlinked + synced BEFORE launching `mzd-boot` so power cuts never boot-loop!)
 #   3. Normal early-boot `--check-trigger` (Commander `Back` held or Live-USB bundle)
-# Usage: maybe_run_early_boot_menu [mzd_boot_bin] [stock_img] [drm_node] [marker_dir] [p3_dev] [p3_mnt]
+# Usage: maybe_run_early_boot_menu [mzd_boot_bin] [stock_img] [drm_node] [marker_dir] [p3_dev] [p3_mnt] [cmdline_file]
 maybe_run_early_boot_menu() {
     mb_bin="${1:-/bin/mzd-boot}"
     mb_stock="${2:-/lib/stock/ffx00-stock.bin}"
@@ -632,6 +646,7 @@ maybe_run_early_boot_menu() {
     mb_run_dir="${4:-/run/mzd-boot}"
     mb_p3_dev="${5:-/dev/mmcblk0p3}"
     mb_p3_mnt_cfg="${6:-/mnt/p3}"
+    mb_cmdline="${7:-/proc/cmdline}"
     mb_p3_dir_mode="${MZD_P3_DIR_MODE:-0}"
 
     if [ "$MZD_SKIP_BOOT_MENU" = "1" ]; then
@@ -722,6 +737,9 @@ maybe_run_early_boot_menu() {
     [ -n "$mb_bs_arg" ] && set -- "$@" --boot-state "$mb_bs_arg"
     set -- "$@" --stock-toob "$mb_stock"
     [ -n "$mb_drm" ] && set -- "$@" --drm-device "$mb_drm"
+    if cmdline_has_mzd_bench "$mb_cmdline"; then
+        set -- "$@" --bench-stdin
+    fi
     mb_rc=0
     "$@" || mb_rc=$?
     if [ "$mb_p3_mounted" -eq 1 ]; then
@@ -747,7 +765,7 @@ maybe_run_early_boot_menu() {
 #   journal during normal driving!).
 # - Supports offline host test mode via `MZD_P3_DIR_MODE=1` (skips mount/switch_root and prints
 #   exact dispatch decision `PATH_A_DISPATCH: ...` for deterministic unit testing).
-# Usage: try_path_a_mmcblk0p3_boot [p3_dev] [p3_mnt] [mzd_boot_bin] [stock_toob] [drm_node] [menu_run_dir]
+# Usage: try_path_a_mmcblk0p3_boot [p3_dev] [p3_mnt] [mzd_boot_bin] [stock_toob] [drm_node] [menu_run_dir] [cmdline_file]
 try_path_a_mmcblk0p3_boot() {
     p3_dev="${1:-/dev/mmcblk0p3}"
     p3_mnt="${2:-/mnt/p3}"
@@ -755,6 +773,7 @@ try_path_a_mmcblk0p3_boot() {
     p3_stock="${4:-/lib/stock/ffx00-stock.bin}"
     p3_drm="${5:-}"
     p3_menu_run_dir="${6:-/run/mzd-boot}"
+    p3_proc_cmdline="${7:-/proc/cmdline}"
     p3_dir_mode="${MZD_P3_DIR_MODE:-0}"
 
     if [ "$MZD_LIVE_USB_BOOT" = "1" ] || [ "$MZD_SKIP_P3_BOOT" = "1" ]; then
@@ -839,11 +858,12 @@ EOF_P3_SEL
             if [ "$p3_dir_mode" = "1" ]; then
                 return 0
             fi
-            if [ -n "$p3_drm" ]; then
-                "$p3_bin" menu --recovery --boot-state "$p3_state" --installed-name "$p3_os_label" --stock-toob "$p3_stock" --drm-device "$p3_drm" || true
-            else
-                "$p3_bin" menu --recovery --boot-state "$p3_state" --installed-name "$p3_os_label" --stock-toob "$p3_stock" || true
+            set -- "$p3_bin" menu --recovery --boot-state "$p3_state" --installed-name "$p3_os_label" --stock-toob "$p3_stock"
+            [ -n "$p3_drm" ] && set -- "$@" --drm-device "$p3_drm"
+            if cmdline_has_mzd_bench "$p3_proc_cmdline"; then
+                set -- "$@" --bench-stdin
             fi
+            "$@" || true
             [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
             return 1
             ;;

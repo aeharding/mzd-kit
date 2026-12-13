@@ -55,7 +55,7 @@ fn print_usage() {
            mzd-boot verify-bundle --boot-dir <DIR> [--json]\n\
            mzd-boot boot-state <show|select|settle|set-default> --state <PATH> [--default custom|stock] [--force-custom] [--dry-run] [--json]\n\
            mzd-boot menu [--check-trigger] [--probe-ms <MS>] [--recovery [--countdown <S>]] [--boot-state <PATH>]\n\
-                         [--initial-screen <menu|confirm-install|confirm-restore>] [--usb-settle-ms <MS>]\n\
+                         [--initial-screen <menu|confirm-install|confirm-restore>] [--usb-settle-ms <MS>] [--bench-stdin]\n\
                          [--installed-name <NAME>] [--installed-version <VER>] [--usb-name <NAME>] [--usb-version <VER>]\n\
                          [--first-install] [--installed-boot-sha256 <HEX>] [--usb-boot-sha256 <HEX>] [--usb-boot-version <VER>]\n\
                          [--default-os <custom|stock>] [--scratch-ready <none|usb|sd>] [--no-scratch-gate]\n\
@@ -926,53 +926,93 @@ fn persist_default_os_to_boot_state(path: &Path, choice: DefaultOsChoice) {
     }
 }
 
-fn run_menu(args: &[String]) -> Result<CmdResult, String> {
-    let mut check_trigger = false;
-    let mut probe_ms: u64 = 0;
-    let mut recovery = false;
-    let mut countdown_s: u8 = DEFAULT_RECOVERY_COUNTDOWN_S;
-    let mut paused = false;
-    let mut installed_name_arg: Option<String> = None;
-    let mut installed_ver_arg: Option<String> = None;
-    let mut usb_name_arg: Option<String> = None;
-    let mut usb_ver_arg: Option<String> = None;
-    let mut first_install_override = false;
-    let mut installed_boot_sha_override: Option<String> = None;
-    let mut usb_boot_sha_override: Option<String> = None;
-    let mut usb_boot_ver_override: Option<String> = None;
-    let mut boot_state_path: Option<PathBuf> = None;
-    let mut default_os_override: Option<DefaultOsChoice> = None;
-    let mut scratch_ready_override: Option<Option<ScratchMedia>> = None;
-    let mut no_scratch_gate = false;
-    let mut stock_toob = PathBuf::from(DEFAULT_STOCK_TOOB_PATH);
-    let mut carrier_bin = PathBuf::from("/bin/mzd-carrier");
-    let mut option_a2_bin = PathBuf::from("/bin/option-a2-ffx00");
-    let mut drm_device: Option<PathBuf> = None;
-    let mut dump_png: Option<PathBuf> = None;
-    let mut dump_screen = String::from("main");
-    let mut dump_focus: usize = 0;
-    let mut dump_step: usize = 1;
-    let mut dump_pct: Option<u8> = None;
-    let mut dump_eta_secs: Option<u16> = None;
-    let mut allow_install_override: Option<bool> = None;
-    let mut allow_uninstall_override: Option<bool> = None;
-    let mut initial_screen = InitialScreen::Menu;
-    let mut usb_settle_ms: u64 = DEFAULT_USB_SETTLE_MS;
+struct MenuCliArgs {
+    check_trigger: bool,
+    probe_ms: u64,
+    recovery: bool,
+    countdown_s: u8,
+    paused: bool,
+    installed_name_arg: Option<String>,
+    installed_ver_arg: Option<String>,
+    usb_name_arg: Option<String>,
+    usb_ver_arg: Option<String>,
+    first_install_override: bool,
+    installed_boot_sha_override: Option<String>,
+    usb_boot_sha_override: Option<String>,
+    usb_boot_ver_override: Option<String>,
+    boot_state_path: Option<PathBuf>,
+    default_os_override: Option<DefaultOsChoice>,
+    scratch_ready_override: Option<Option<ScratchMedia>>,
+    no_scratch_gate: bool,
+    stock_toob: PathBuf,
+    carrier_bin: PathBuf,
+    option_a2_bin: PathBuf,
+    drm_device: Option<PathBuf>,
+    dump_png: Option<PathBuf>,
+    dump_screen: String,
+    dump_focus: usize,
+    dump_step: usize,
+    dump_pct: Option<u8>,
+    dump_eta_secs: Option<u16>,
+    allow_install_override: Option<bool>,
+    allow_uninstall_override: Option<bool>,
+    initial_screen: InitialScreen,
+    usb_settle_ms: u64,
+    bench_stdin: bool,
+    show_help: bool,
+}
+
+fn parse_menu_args(args: &[String]) -> Result<MenuCliArgs, String> {
+    let mut parsed = MenuCliArgs {
+        check_trigger: false,
+        probe_ms: 0,
+        recovery: false,
+        countdown_s: DEFAULT_RECOVERY_COUNTDOWN_S,
+        paused: false,
+        installed_name_arg: None,
+        installed_ver_arg: None,
+        usb_name_arg: None,
+        usb_ver_arg: None,
+        first_install_override: false,
+        installed_boot_sha_override: None,
+        usb_boot_sha_override: None,
+        usb_boot_ver_override: None,
+        boot_state_path: None,
+        default_os_override: None,
+        scratch_ready_override: None,
+        no_scratch_gate: false,
+        stock_toob: PathBuf::from(DEFAULT_STOCK_TOOB_PATH),
+        carrier_bin: PathBuf::from("/bin/mzd-carrier"),
+        option_a2_bin: PathBuf::from("/bin/option-a2-ffx00"),
+        drm_device: None,
+        dump_png: None,
+        dump_screen: String::from("main"),
+        dump_focus: 0,
+        dump_step: 1,
+        dump_pct: None,
+        dump_eta_secs: None,
+        allow_install_override: None,
+        allow_uninstall_override: None,
+        initial_screen: InitialScreen::Menu,
+        usb_settle_ms: DEFAULT_USB_SETTLE_MS,
+        bench_stdin: false,
+        show_help: false,
+    };
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--check-trigger" => {
-                check_trigger = true;
+                parsed.check_trigger = true;
                 i += 1;
             }
             "--probe-ms" => {
-                probe_ms = parse_u64_flag("--probe-ms", args.get(i + 1))?;
+                parsed.probe_ms = parse_u64_flag("--probe-ms", args.get(i + 1))?;
                 i += 2;
             }
             "--initial-screen" => {
                 let raw = require_str("--initial-screen", args.get(i + 1))?;
-                initial_screen = InitialScreen::parse(raw).ok_or_else(|| {
+                parsed.initial_screen = InitialScreen::parse(raw).ok_or_else(|| {
                     format!(
                         "invalid --initial-screen '{raw}' (expected menu, confirm-install, or confirm-restore)"
                     )
@@ -980,67 +1020,73 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                 i += 2;
             }
             "--usb-settle-ms" => {
-                usb_settle_ms = parse_u64_flag("--usb-settle-ms", args.get(i + 1))?.min(5_000);
+                parsed.usb_settle_ms =
+                    parse_u64_flag("--usb-settle-ms", args.get(i + 1))?.min(5_000);
                 i += 2;
             }
+            "--bench-stdin" => {
+                parsed.bench_stdin = true;
+                i += 1;
+            }
             "--recovery" => {
-                recovery = true;
+                parsed.recovery = true;
                 i += 1;
             }
             "--countdown" => {
                 let n = parse_u64_flag("--countdown", args.get(i + 1))?;
-                countdown_s = n.clamp(1, 99) as u8;
+                parsed.countdown_s = n.clamp(1, 99) as u8;
                 i += 2;
             }
             "--paused" => {
-                paused = true;
+                parsed.paused = true;
                 i += 1;
             }
             "--installed-name" => {
-                installed_name_arg =
+                parsed.installed_name_arg =
                     Some(require_str("--installed-name", args.get(i + 1))?.to_string());
                 i += 2;
             }
             "--installed-version" => {
-                installed_ver_arg =
+                parsed.installed_ver_arg =
                     Some(require_str("--installed-version", args.get(i + 1))?.to_string());
                 i += 2;
             }
             "--usb-name" => {
-                usb_name_arg = Some(require_str("--usb-name", args.get(i + 1))?.to_string());
+                parsed.usb_name_arg = Some(require_str("--usb-name", args.get(i + 1))?.to_string());
                 i += 2;
             }
             "--usb-version" => {
-                usb_ver_arg = Some(require_str("--usb-version", args.get(i + 1))?.to_string());
+                parsed.usb_ver_arg =
+                    Some(require_str("--usb-version", args.get(i + 1))?.to_string());
                 i += 2;
             }
             "--first-install" => {
-                first_install_override = true;
+                parsed.first_install_override = true;
                 i += 1;
             }
             "--installed-boot-sha256" => {
-                installed_boot_sha_override =
+                parsed.installed_boot_sha_override =
                     Some(require_str("--installed-boot-sha256", args.get(i + 1))?.to_string());
                 i += 2;
             }
             "--usb-boot-sha256" => {
-                usb_boot_sha_override =
+                parsed.usb_boot_sha_override =
                     Some(require_str("--usb-boot-sha256", args.get(i + 1))?.to_string());
                 i += 2;
             }
             "--usb-boot-version" => {
-                usb_boot_ver_override =
+                parsed.usb_boot_ver_override =
                     Some(require_str("--usb-boot-version", args.get(i + 1))?.to_string());
                 i += 2;
             }
             "--boot-state" => {
-                boot_state_path =
+                parsed.boot_state_path =
                     Some(PathBuf::from(require_str("--boot-state", args.get(i + 1))?));
                 i += 2;
             }
             "--default-os" => {
                 let raw = require_str("--default-os", args.get(i + 1))?;
-                default_os_override = Some(match raw {
+                parsed.default_os_override = Some(match raw {
                     "custom" => DefaultOsChoice::Custom,
                     "stock" => DefaultOsChoice::Stock,
                     other => {
@@ -1053,7 +1099,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             }
             "--scratch-ready" => {
                 let raw = require_str("--scratch-ready", args.get(i + 1))?;
-                scratch_ready_override = Some(match raw {
+                parsed.scratch_ready_override = Some(match raw {
                     "none" => None,
                     "usb" => Some(ScratchMedia::UsbDrive),
                     "sd" => Some(ScratchMedia::SdCard),
@@ -1066,69 +1112,115 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                 i += 2;
             }
             "--no-scratch-gate" => {
-                no_scratch_gate = true;
+                parsed.no_scratch_gate = true;
                 i += 1;
             }
             "--pct" => {
                 let n = parse_u64_flag("--pct", args.get(i + 1))?;
-                dump_pct = Some(n.min(100) as u8);
+                parsed.dump_pct = Some(n.min(100) as u8);
                 i += 2;
             }
             "--eta-secs" => {
                 let n = parse_u64_flag("--eta-secs", args.get(i + 1))?;
-                dump_eta_secs = Some(n.min(u16::MAX as u64) as u16);
+                parsed.dump_eta_secs = Some(n.min(u16::MAX as u64) as u16);
                 i += 2;
             }
             "--stock-toob" => {
-                stock_toob = PathBuf::from(require_str("--stock-toob", args.get(i + 1))?);
+                parsed.stock_toob = PathBuf::from(require_str("--stock-toob", args.get(i + 1))?);
                 i += 2;
             }
             "--carrier-bin" => {
-                carrier_bin = PathBuf::from(require_str("--carrier-bin", args.get(i + 1))?);
+                parsed.carrier_bin = PathBuf::from(require_str("--carrier-bin", args.get(i + 1))?);
                 i += 2;
             }
             "--option-a2-bin" => {
-                option_a2_bin = PathBuf::from(require_str("--option-a2-bin", args.get(i + 1))?);
+                parsed.option_a2_bin =
+                    PathBuf::from(require_str("--option-a2-bin", args.get(i + 1))?);
                 i += 2;
             }
             "--drm-device" => {
-                drm_device = Some(PathBuf::from(require_str("--drm-device", args.get(i + 1))?));
+                parsed.drm_device =
+                    Some(PathBuf::from(require_str("--drm-device", args.get(i + 1))?));
                 i += 2;
             }
             "--dump-png" => {
-                dump_png = Some(PathBuf::from(require_str("--dump-png", args.get(i + 1))?));
+                parsed.dump_png = Some(PathBuf::from(require_str("--dump-png", args.get(i + 1))?));
                 i += 2;
             }
             "--screen" => {
-                dump_screen = require_str("--screen", args.get(i + 1))?.to_string();
+                parsed.dump_screen = require_str("--screen", args.get(i + 1))?.to_string();
                 i += 2;
             }
             "--focus" => {
-                dump_focus = parse_u64_flag("--focus", args.get(i + 1))? as usize;
+                parsed.dump_focus = parse_u64_flag("--focus", args.get(i + 1))? as usize;
                 i += 2;
             }
             "--step" => {
-                dump_step = parse_u64_flag("--step", args.get(i + 1))? as usize;
+                parsed.dump_step = parse_u64_flag("--step", args.get(i + 1))? as usize;
                 i += 2;
             }
             "--allow-install" => {
-                allow_install_override = Some(true);
+                parsed.allow_install_override = Some(true);
                 i += 1;
             }
             "--no-install" => {
-                allow_install_override = Some(false);
+                parsed.allow_install_override = Some(false);
                 i += 1;
             }
             "--no-uninstall" => {
-                allow_uninstall_override = Some(false);
+                parsed.allow_uninstall_override = Some(false);
                 i += 1;
             }
             "-h" | "--help" => {
-                print_usage();
-                return Ok(CmdResult::ok(String::new()));
+                parsed.show_help = true;
+                return Ok(parsed);
             }
             other => return Err(format!("unknown flag '{other}'")),
         }
+    }
+    Ok(parsed)
+}
+
+fn run_menu(args: &[String]) -> Result<CmdResult, String> {
+    let MenuCliArgs {
+        check_trigger,
+        probe_ms,
+        recovery,
+        countdown_s,
+        paused,
+        installed_name_arg,
+        installed_ver_arg,
+        usb_name_arg,
+        usb_ver_arg,
+        first_install_override,
+        installed_boot_sha_override,
+        usb_boot_sha_override,
+        usb_boot_ver_override,
+        boot_state_path,
+        default_os_override,
+        scratch_ready_override,
+        no_scratch_gate,
+        stock_toob,
+        carrier_bin,
+        option_a2_bin,
+        drm_device,
+        dump_png,
+        dump_screen,
+        dump_focus,
+        dump_step,
+        dump_pct,
+        dump_eta_secs,
+        allow_install_override,
+        allow_uninstall_override,
+        initial_screen,
+        usb_settle_ms,
+        bench_stdin,
+        show_help,
+    } = parse_menu_args(args)?;
+
+    if show_help {
+        print_usage();
+        return Ok(CmdResult::ok(String::new()));
     }
 
     if check_trigger {
@@ -1364,6 +1456,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         },
         usb_settle_ms,
         stock_toob_fallback_dst,
+        bench_stdin,
     };
     let bs_path_for_cb = boot_state_path.clone();
     // Keep `_outcome` alive across `execute_standalone_menu_action` so any active USB mountpoint
@@ -3465,6 +3558,22 @@ mod tests {
         assert!(should_cancel_exit_to_stock(true, true));
         assert!(should_cancel_exit_to_stock(false, true));
         assert!(!should_cancel_exit_to_stock(false, false));
+
+        // Strictly opt-in `--bench-stdin` CLI parsing: default MUST be false!
+        let default_menu = parse_menu_args(&[]).expect("default menu args");
+        assert!(!default_menu.bench_stdin);
+        assert_eq!(default_menu.initial_screen, InitialScreen::Menu);
+
+        let bench_menu = parse_menu_args(&s(&[
+            "--initial-screen",
+            "confirm-install",
+            "--bench-stdin",
+        ]))
+        .expect("bench menu args");
+        assert!(bench_menu.bench_stdin);
+        assert_eq!(bench_menu.initial_screen, InitialScreen::ConfirmInstall);
+
+        assert!(parse_menu_args(&s(&["--bench-stdin=1"])).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

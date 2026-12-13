@@ -15,6 +15,8 @@
 use crate::render::{render_menu, Canvas};
 #[cfg(target_os = "linux")]
 use crate::render::{SCREEN_H, SCREEN_W};
+#[cfg(target_os = "linux")]
+use crate::state::BenchStdinDecoder;
 use crate::state::{
     parse_stdin_key_byte, DefaultOsChoice, InitialScreen, MenuAction, MenuInput, MenuState,
     ScratchMedia, UsbBundleInfo,
@@ -520,6 +522,23 @@ pub struct StandaloneMenuConfig {
     /// Optional RAM destination to stage `<usb>/MZD_RECOVERY/stock-ffx00.bin` when no
     /// on-board `/lib/stock/ffx00-stock.bin` exists (Bone-Stock first-time install handoff).
     pub stock_toob_fallback_dst: Option<PathBuf>,
+    /// Strictly opt-in HIL/bench serial stdin input (`--bench-stdin`, ONLY passed by init when
+    /// `/proc/cmdline` explicitly contains `mzd.bench=1`). Always `false` on production boots!
+    pub bench_stdin: bool,
+}
+
+impl Default for StandaloneMenuConfig {
+    fn default() -> Self {
+        Self {
+            drm_device: None,
+            probe_ms: 0,
+            skip_hw_probe: false,
+            initial_screen: InitialScreen::Menu,
+            usb_settle_ms: DEFAULT_USB_SETTLE_MS,
+            stock_toob_fallback_dst: None,
+            bench_stdin: false,
+        }
+    }
 }
 
 /// Quick early-boot trigger check (0 ms DRM overhead — never opens DRM!).
@@ -587,7 +606,7 @@ mod linux_hw {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    const O_NONBLOCK: c_int = 0o4000;
+    pub(super) const O_NONBLOCK: c_int = 0o4000;
     const O_NOCTTY: c_int = 0o400;
     // Linux UAPI `O_NOFOLLOW`: ARM32/AArch64 use 0o100000 (0o400000 is O_LARGEFILE on ARM!).
     #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
@@ -602,7 +621,7 @@ mod linux_hw {
     const POLLIN: i16 = 0x0001;
     const POLLHUP: i16 = 0x0010;
     const POLLERR: i16 = 0x0008;
-    const F_GETFL: c_int = 3;
+    pub(super) const F_GETFL: c_int = 3;
     const F_SETFL: c_int = 4;
 
     const MS_RDONLY: c_ulong = 1;
@@ -611,6 +630,8 @@ mod linux_hw {
     const MS_NOEXEC: c_ulong = 8;
     pub(super) const MS_REMOUNT: c_ulong = 32;
     const MNT_DETACH: c_int = 2;
+    const EINTR_ERRNO: i32 = 4;
+    const EAGAIN_ERRNO: i32 = 11;
     pub(super) const EBUSY_ERRNO: i32 = 16;
 
     // SPI ioctls (Linux UAPI)
@@ -636,8 +657,13 @@ mod linux_hw {
     const DRM_FORMAT_XRGB8888: u32 =
         (b'X' as u32) | ((b'R' as u32) << 8) | ((b'2' as u32) << 16) | ((b'4' as u32) << 24);
 
-    // Linux termios constants (ARM / x86_64)
+    // Linux termios constants (verified identical across ARM32/AArch64/x86_64 Linux UAPI)
     const TCSANOW: c_int = 0;
+    const ICANON: u32 = 0o000002;
+    const ECHO: u32 = 0o000010;
+    const ECHONL: u32 = 0o000100;
+    const VTIME: usize = 5;
+    const VMIN: usize = 6;
     const B230400: u32 = 0o010003;
     const CBAUD: u32 = 0o010017;
     const CSIZE: u32 = 0o000060;
@@ -674,7 +700,7 @@ mod linux_hw {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct Termios {
+    pub(super) struct Termios {
         c_iflag: u32,
         c_oflag: u32,
         c_cflag: u32,
@@ -1965,6 +1991,129 @@ mod linux_hw {
         }
     }
 
+    /// RAII guard switching an input fd (stdin fd 0 in `--bench-stdin` mode) into non-blocking,
+    /// non-canonical no-echo raw input and unconditionally restoring exact original termios and
+    /// `O_NONBLOCK` file status flags on `Drop`.
+    ///
+    /// Strictly instantiated ONLY when `cfg.bench_stdin == true` (`mzd.bench=1`). Fails closed
+    /// (disabling reads) if `O_NONBLOCK` cannot be enabled so a blocking `read()` can never starve
+    /// the VIP SPI `0x0030` + `DO_WDI` keepalive loop.
+    pub(super) struct BenchStdinGuard {
+        fd: RawFd,
+        restore_flags: Option<c_int>,
+        orig_termios: Option<Termios>,
+        decoder: BenchStdinDecoder,
+        eof: bool,
+    }
+
+    impl BenchStdinGuard {
+        fn enter_stdin() -> Self {
+            Self::enter_fd(0)
+        }
+
+        pub(super) fn enter_fd(fd: RawFd) -> Self {
+            // SAFETY: Standard fcntl F_GETFL/F_SETFL on an open file descriptor.
+            let (nonblocking_ready, restore_flags) = unsafe {
+                let flags = fcntl(fd, F_GETFL);
+                if flags < 0 {
+                    (false, None)
+                } else if (flags & O_NONBLOCK) != 0 {
+                    (true, None)
+                } else if fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 {
+                    (true, Some(flags))
+                } else {
+                    (false, None)
+                }
+            };
+
+            if !nonblocking_ready {
+                return Self {
+                    fd,
+                    restore_flags: None,
+                    orig_termios: None,
+                    decoder: BenchStdinDecoder::new(),
+                    eof: true,
+                };
+            }
+
+            let mut tio = Termios::default();
+            // SAFETY: Valid Termios pointer; non-TTY fds (pipes/devnull) cleanly return -1 ENOTTY.
+            let orig_termios = if unsafe { tcgetattr(fd, &mut tio) } == 0 {
+                let orig = tio;
+                tio.c_lflag &= !(ICANON | ECHO | ECHONL);
+                tio.c_cc[VMIN] = 0;
+                tio.c_cc[VTIME] = 0;
+                // SAFETY: Valid fd and modified copy of retrieved Termios (c_oflag preserved).
+                if unsafe { tcsetattr(fd, TCSANOW, &tio) } == 0 {
+                    Some(orig)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            Self {
+                fd,
+                restore_flags,
+                orig_termios,
+                decoder: BenchStdinDecoder::new(),
+                eof: false,
+            }
+        }
+
+        pub(super) fn poll(&mut self, out: &mut Vec<MenuInput>, now: Instant) {
+            if !self.eof {
+                let mut buf = [0u8; 32];
+                // Bounded drain (<= 256 B per 16 ms tick) so flooded UART cannot starve VIP SPI.
+                for _ in 0..8 {
+                    // SAFETY: Valid stack buffer and verified non-blocking fd.
+                    let n = unsafe { read(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+                    if n > 0 {
+                        for &b in &buf[..n as usize] {
+                            self.decoder.push_byte(b, now, out);
+                        }
+                        if (n as usize) < buf.len() {
+                            break;
+                        }
+                    } else if n == 0 {
+                        self.eof = true;
+                        break;
+                    } else {
+                        match std::io::Error::last_os_error().raw_os_error() {
+                            Some(EINTR_ERRNO) => continue,
+                            Some(EAGAIN_ERRNO) => break,
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            self.decoder.flush_timeout(now, out);
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_eof(&self) -> bool {
+            self.eof
+        }
+    }
+
+    impl Drop for BenchStdinGuard {
+        fn drop(&mut self) {
+            if let Some(ref orig_tio) = self.orig_termios {
+                // SAFETY: Valid fd and exact original Termios saved on enter.
+                unsafe {
+                    let _ = tcsetattr(self.fd, TCSANOW, orig_tio);
+                }
+            }
+            if let Some(orig_flags) = self.restore_flags {
+                // SAFETY: Valid fd and exact original file status flags saved on enter.
+                unsafe {
+                    let _ = fcntl(self.fd, F_SETFL, orig_flags);
+                }
+            }
+        }
+    }
+
     pub(super) fn run_standalone_menu_linux<F>(
         state: &mut MenuState,
         cfg: &StandaloneMenuConfig,
@@ -2099,6 +2248,17 @@ mod linux_hw {
         disp.present(&canvas, true)?; // Standalone cold-boot: 37 B write-only LVDS wake at ~45%!
         let mut last_sent_brightness: u16 = LVDS_BRIGHTNESS_WAKE_SAFE;
 
+        // Strictly opt-in HIL/bench serial stdin input (`--bench-stdin`, ONLY passed by init when
+        // `/proc/cmdline` contains `mzd.bench=1`). On every production boot (`bench_stdin == false`),
+        // fd 0 is NEVER touched (zero tcgetattr/tcsetattr/fcntl/read calls).
+        let mut bench_stdin = if cfg.bench_stdin {
+            let guard = BenchStdinGuard::enter_stdin();
+            eprintln!("MZD_BOOT_BENCH_STDIN: ready");
+            Some(guard)
+        } else {
+            None
+        };
+
         let mut last_sec = Instant::now();
         let mut last_usb = Instant::now();
         let mut events = Vec::new();
@@ -2108,6 +2268,9 @@ mod linux_hw {
             let mut dirty = false;
 
             pump_vip(&spi, &mut link, &mut last_wdi, &mut last_hb, &mut events);
+            if let Some(ref mut stdin_guard) = bench_stdin {
+                stdin_guard.poll(&mut events, now);
+            }
             // Dynamically apply Day/Night LVDS brightness whenever VIP `0x0118` / `0x00e0` updates!
             if let Some(target_lvl) = link.desired_lvds_brightness {
                 if target_lvl.abs_diff(last_sent_brightness) >= 150 {
@@ -2428,5 +2591,86 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn standalone_menu_config_defaults_bench_stdin_false() {
+        let cfg = StandaloneMenuConfig::default();
+        assert!(!cfg.bench_stdin);
+        assert_eq!(cfg.initial_screen, InitialScreen::Menu);
+        assert_eq!(cfg.usb_settle_ms, DEFAULT_USB_SETTLE_MS);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bench_stdin_guard_nonblocking_decode_and_raii_restore() {
+        use std::ffi::{c_int, c_void};
+        use std::time::{Duration, Instant};
+
+        unsafe extern "C" {
+            fn pipe(fds: *mut c_int) -> c_int;
+            fn close(fd: c_int) -> c_int;
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+            fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        }
+
+        // Verify Linux glibc/ARMv7 struct termios ABI size == 60 bytes
+        assert_eq!(std::mem::size_of::<linux_hw::Termios>(), 60);
+
+        let mut fds = [-1 as c_int; 2];
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        let rfd = fds[0];
+        let wfd = fds[1];
+
+        let orig_flags = unsafe { fcntl(rfd, linux_hw::F_GETFL) };
+        assert!(orig_flags >= 0);
+        assert_eq!(orig_flags & linux_hw::O_NONBLOCK, 0);
+
+        let mut events = Vec::new();
+        {
+            let mut guard = linux_hw::BenchStdinGuard::enter_fd(rfd);
+            let during_flags = unsafe { fcntl(rfd, linux_hw::F_GETFL) };
+            assert_ne!(during_flags & linux_hw::O_NONBLOCK, 0);
+
+            // Empty pipe must return immediately without blocking (EAGAIN)
+            let t0 = Instant::now();
+            guard.poll(&mut events, t0);
+            assert!(events.is_empty());
+            assert!(!guard.is_eof());
+
+            // Write ANSI Down + 'j' + '\r\n' + 'f' + standalone ESC
+            let payload = b"\x1b[Bj\r\nf\x1b";
+            assert_eq!(
+                unsafe { write(wfd, payload.as_ptr() as *const c_void, payload.len()) },
+                payload.len() as isize
+            );
+            guard.poll(&mut events, t0);
+            assert_eq!(
+                events,
+                vec![
+                    MenuInput::RotateCw,
+                    MenuInput::RotateCw,
+                    MenuInput::OkPress,
+                    MenuInput::Favorite,
+                ]
+            );
+            events.clear();
+
+            // Lone ESC flushes to Back once BENCH_STDIN_ESC_TIMEOUT elapses
+            guard.poll(&mut events, t0 + Duration::from_millis(65));
+            assert_eq!(events, vec![MenuInput::Back]);
+            events.clear();
+
+            // Close write end -> EOF handled cleanly without spinning or crashing
+            assert_eq!(unsafe { close(wfd) }, 0);
+            guard.poll(&mut events, t0 + Duration::from_millis(70));
+            assert!(guard.is_eof());
+            assert!(events.is_empty());
+        }
+
+        // Drop MUST restore exact original blocking F_GETFL flags!
+        let restored_flags = unsafe { fcntl(rfd, linux_hw::F_GETFL) };
+        assert_eq!(restored_flags, orig_flags);
+        assert_eq!(unsafe { close(rfd) }, 0);
     }
 }
