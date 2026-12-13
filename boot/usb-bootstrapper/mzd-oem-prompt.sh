@@ -934,15 +934,10 @@ if [ "$RESUME_MODE" -eq 1 ]; then
     fi
     INSTALL_MODE="resume"
     ALLOW_INSTALL_JS="true"
-elif [ -n "$PATH_A_ROOTFS" ] && [ -n "$OPTION_A2_SRC" ] && [ "$PATH_A_P3_PRESENT" -eq 1 ]; then
-    INSTALL_MODE="path-a-swap"
-    ALLOW_INSTALL_JS="true"
-elif [ -n "$PATH_A_ROOTFS" ] && [ -n "$OPTION_A2_SRC" ] && [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ] \
-    && [ -n "$MBR_DEV" ] && [ -e "$MBR_DEV" ] && [ -n "$P1_DIR" ] && [ -d "$P1_DIR" ] && [ -n "$P3_DIR" ]; then
-    INSTALL_MODE="path-a-install"
-    ALLOW_INSTALL_JS="true"
-elif [ -n "$OPTION_A2_SRC" ] && [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ]; then
-    INSTALL_MODE="split-toob"
+elif [ -x "$WORK_DIR/mzd-carrier" ] && { [ -n "$PATH_A_ROOTFS" ] || [ -n "$OPTION_A2_SRC" ]; }; then
+    # Reboot straight into standalone `mzd-boot` (`mzd_boot.confirm_install=1`) for 100% of
+    # Install confirms & flashing — ZERO car flash writes on Stock Mazda Connect!
+    INSTALL_MODE="mzd-boot-confirm"
     ALLOW_INSTALL_JS="true"
 elif [ -n "$BOOTSTRAP_CLI" ] && [ -f "$BOOTSTRAP_CLI" ] && [ ! -L "$BOOTSTRAP_CLI" ]; then
     INSTALL_MODE="live-usb"
@@ -1137,58 +1132,6 @@ do_cmu_reboot() {
     fi
 }
 
-save_usb_factory_backup() {
-    src_bin="$1"
-    dst_bin="${USB_DIR}/factory-sector0.bin"
-    if [ -e "$dst_bin" ] || [ -L "$dst_bin" ]; then
-        return 0
-    fi
-    usb_rw=0
-    if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && [ -r /proc/mounts ]; then
-        case "$USB_DIR" in
-            /tmp/mnt/sd[a-d]1)
-                opts=$(awk -v mp="$USB_DIR" '$2 == mp { o = $4 } END { print o }' /proc/mounts 2>/dev/null || true)
-                case ",$opts," in
-                    *,ro,*)
-                        if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
-                            usb_rw=1
-                        fi
-                        ;;
-                esac
-                ;;
-        esac
-    fi
-    cp -f "$src_bin" "$dst_bin" 2>/dev/null || true
-    [ "$USE_ROOT" -eq 0 ] && sync 2>/dev/null || true
-    if [ "$usb_rw" -eq 1 ]; then
-        mount -o remount,ro "$USB_DIR" 2>/dev/null || true
-    fi
-}
-
-# Ensure ext4 filesystem support is registered on Stock 3.0.35 (which ships ext4 as loadable
-# modules `mbcache.ko -> jbd2/jbd2.ko -> ext4/ext4.ko` rather than built-in, P0-3).
-ensure_ext4_loaded() {
-    if [ -r /proc/filesystems ] && awk '$NF == "ext4" { f = 1; exit } END { exit(f ? 0 : 1) }' /proc/filesystems 2>/dev/null; then
-        return 0
-    fi
-    if command -v modprobe >/dev/null 2>&1; then
-        modprobe ext4 2>/dev/null || true
-        if [ -r /proc/filesystems ] && awk '$NF == "ext4" { f = 1; exit } END { exit(f ? 0 : 1) }' /proc/filesystems 2>/dev/null; then
-            return 0
-        fi
-    fi
-    krel=$(uname -r 2>/dev/null || echo "3.0.35")
-    for mbase in "/lib/modules/${krel}" "/lib/modules/3.0.35"; do
-        if [ -f "${mbase}/kernel/fs/ext4/ext4.ko" ]; then
-            insmod "${mbase}/kernel/fs/mbcache.ko" 2>/dev/null || true
-            insmod "${mbase}/kernel/fs/jbd2/jbd2.ko" 2>/dev/null || true
-            insmod "${mbase}/kernel/fs/ext4/ext4.ko" 2>/dev/null || true
-            break
-        fi
-    done
-    [ -r /proc/filesystems ] && awk '$NF == "ext4" { f = 1; exit } END { exit(f ? 0 : 1) }' /proc/filesystems 2>/dev/null
-}
-
 # Extract and SHA-256-verify the 512 B factory Sector 0 from an MZF1 anchor in `boot1`
 # (Slot A @ 1024 or Slot B @ 3072: magic[0..4]="MZF1", sector0_sha[44..76], factory_sector0[76..588]).
 extract_mzf1_factory_sector0() {
@@ -1218,7 +1161,7 @@ ensure_direct_ibc_cmdline() {
     edc_has_ibc=0
     for edc_tok in $1; do
         case "$edc_tok" in
-            mzd_boot.live_usb=1|mzd_boot.stock_pid1=1|mzd_boot.skip_p3=1) continue ;;
+            mzd_boot.live_usb=1|mzd_boot.stock_pid1=1|mzd_boot.skip_p3=1|mzd_boot.confirm_install=1) continue ;;
             mzd.direct_ibc=1|greenlight.direct_ibc=1) edc_has_ibc=1 ;;
         esac
         if [ -n "$edc_out" ]; then
@@ -1235,6 +1178,97 @@ ensure_direct_ibc_cmdline() {
         fi
     fi
     printf '%s\n' "$edc_out"
+}
+
+# Snapshot read-only Stock 3.0.35 sectors 0..=7,783 onto USB (`MZD_RECOVERY/stock-ffx00.bin`,
+# ZERO car flash writes, zero `journal.toml`, zero `pending-pid1.env`) and jump cleanly via
+# `mzd-carrier boot --extra-cmdline mzd_boot.confirm_install=1` straight into standalone
+# `mzd-boot`'s `Install <Name>?` confirm screen (~2.5 s, VIP SPI heartbeats owned by `mzd-boot`).
+stage_confirm_install_handoff_and_kexec() {
+    if [ ! -x "$WORK_DIR/mzd-carrier" ] || [ -L "$WORK_DIR/mzd-carrier" ]; then
+        log_msg "OEM_CONFIRM_HANDOFF_ABORT: missing_carrier"
+        return 1
+    fi
+    if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && mount_has_opt "$USB_DIR" "ro"; then
+        if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
+            USB_TRY_REMOUNTED=1
+        else
+            log_msg "OEM_CONFIRM_HANDOFF_ABORT: usb_remount_rw_failed"
+            return 15
+        fi
+    fi
+
+    if [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ]; then
+        c_rec="${USB_DIR}/MZD_RECOVERY"
+        if [ -L "$c_rec" ]; then
+            log_msg "OEM_CONFIRM_HANDOFF_ABORT: symlink_recovery_dir"
+            return 1
+        fi
+        mkdir -p "$c_rec" 2>/dev/null || { log_msg "OEM_CONFIRM_HANDOFF_ABORT: mkdir_recovery_failed"; return 1; }
+        c_stock_dst="${c_rec}/stock-ffx00.bin"
+        if [ -L "$c_stock_dst" ]; then
+            log_msg "OEM_CONFIRM_HANDOFF_ABORT: symlink_stock_dst"
+            return 1
+        fi
+        if dd if="$FFX00_DEV" of="$c_stock_dst" bs=512 count=7784 2>/dev/null; then
+            # If Sector 0 already points to mzd-boot, splice verified factory Sector 0 from
+            # (1) MZD_RECOVERY/ffx00-sector0.bin, (2) boot1 MZF1 anchor, or (3) USB backup.
+            c_is_stock=1
+            if [ -n "$OPTION_A2_SRC" ] && [ -f "$OPTION_A2_SRC" ] && [ ! -L "$OPTION_A2_SRC" ]; then
+                c_a2_sz=$(file_size_bytes "$OPTION_A2_SRC")
+                case "$c_a2_sz" in
+                    ""|*[!0-9]*) c_a2_sz=0 ;;
+                esac
+                if [ "$c_a2_sz" -gt 0 ] && [ "$c_a2_sz" -le 16777216 ]; then
+                    cp -f "$OPTION_A2_SRC" "$WORK_DIR/option-a2-ffx00"
+                    chmod 700 "$WORK_DIR/option-a2-ffx00"
+                    c_insp=$("$WORK_DIR/option-a2-ffx00" inspect --target "$FFX00_DEV" 2>&1 || true)
+                    if ! printf '%s\n' "$c_insp" | awk '
+                        /end_excl=/ {
+                            has_e = 1; s = $0; sub(/.*end_excl=/, "", s); sub(/[^0-9].*/, "", s)
+                            if (s == "" || (s + 0) > 7789) bad = 1
+                        }
+                        END { exit((has_e && !bad) ? 0 : 1) }
+                    '; then
+                        c_is_stock=0
+                    fi
+                fi
+            fi
+            if [ "$c_is_stock" -eq 0 ]; then
+                c_s0=""
+                if [ -f "${c_rec}/ffx00-sector0.bin" ] && [ ! -L "${c_rec}/ffx00-sector0.bin" ] \
+                    && [ "$(file_size_bytes "${c_rec}/ffx00-sector0.bin")" = "512" ]; then
+                    c_s0_magic=$(dd if="${c_rec}/ffx00-sector0.bin" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
+                    [ "$c_s0_magic" = "544f4f42" ] && c_s0="${c_rec}/ffx00-sector0.bin"
+                fi
+                if [ -z "$c_s0" ] && extract_mzf1_factory_sector0 "$BOOT1_DEV" "$WORK_DIR/confirm-mzf1-s0.bin"; then
+                    c_s0="$WORK_DIR/confirm-mzf1-s0.bin"
+                    log_msg "OEM_FACTORY_BACKUP: recovered_from_mzf1"
+                fi
+                if [ -z "$c_s0" ] && [ -f "${USB_DIR}/factory-sector0.bin" ] && [ ! -L "${USB_DIR}/factory-sector0.bin" ] \
+                    && [ "$(file_size_bytes "${USB_DIR}/factory-sector0.bin")" = "512" ]; then
+                    c_s0_magic=$(dd if="${USB_DIR}/factory-sector0.bin" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
+                    [ "$c_s0_magic" = "544f4f42" ] && c_s0="${USB_DIR}/factory-sector0.bin"
+                fi
+                if [ -n "$c_s0" ]; then
+                    dd if="$c_s0" of="$c_stock_dst" bs=512 count=1 conv=notrunc 2>/dev/null || rm -f "$c_stock_dst" 2>/dev/null || true
+                elif [ "$PATH_A_P3_PRESENT" -eq 0 ]; then
+                    rm -f "$c_stock_dst" 2>/dev/null || true
+                    log_msg "OEM_CONFIRM_HANDOFF_ABORT: missing_factory_sector0_for_non_stock_ffx00"
+                    return 1
+                else
+                    rm -f "$c_stock_dst" 2>/dev/null || true
+                fi
+            else
+                log_msg "OEM_STOCK_SNAPSHOT: captured_ro_0_7783"
+            fi
+        fi
+    fi
+
+    log_msg "OEM_CONFIRM_HANDOFF_EXEC: mzd-carrier boot --extra-cmdline mzd_boot.confirm_install=1"
+    flush_usb_log
+    [ "$USE_ROOT" -eq 0 ] && sync 2>/dev/null || true
+    "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR" --extra-cmdline "mzd_boot.confirm_install=1"
 }
 
 # Stage a one-shot Stock OEM -> Stock 3.0.35 PID-1 Flash-Helper handoff on the USB stick
@@ -1500,9 +1534,11 @@ case "$CHOICE" in
                     exit "$hrc"
                 fi
             else
-                case "$KERNEL_REL:$DTB_REL:$INSTALL_INITRAMFS_REL" in
-                    ""|*:""*|*..*|/*|*:/:*|*:*:/*) log_msg "OEM_RESUME_ABORT: invalid_payload_rel"; exit 1 ;;
-                esac
+                for r_rel in "$KERNEL_REL" "$DTB_REL" "$INSTALL_INITRAMFS_REL"; do
+                    case "$r_rel" in
+                        ""|/*|*..*) log_msg "OEM_RESUME_ABORT: invalid_payload_rel"; exit 1 ;;
+                    esac
+                done
                 K_SRC="${USB_DIR}/${KERNEL_REL}"
                 D_SRC="${USB_DIR}/${DTB_REL}"
                 INSTALL_KERNEL="$WORK_DIR/install-zImage.dtb"
@@ -1629,351 +1665,16 @@ case "$CHOICE" in
             log_msg "OEM_INSTALL_REFUSED: low_battery_voltage"
             exit 1
         fi
-        if [ "$INSTALL_MODE" = "path-a-swap" ]; then
-            # Path A already installed (`mmcblk0p3` present): thrash-free A/B slot swap (0 p1/MBR touches!)
-            a2_sz=$(file_size_bytes "$OPTION_A2_SRC")
-            case "$a2_sz" in
-                ""|*[!0-9]*) log_msg "OEM_INSTALL_ABORT: unreadable_option_a2"; exit 1 ;;
-            esac
-            if [ "$a2_sz" -le 0 ] || [ "$a2_sz" -gt 16777216 ]; then
-                log_msg "OEM_INSTALL_ABORT: invalid_option_a2_size=$a2_sz"
-                exit 1
-            fi
-            cp -f "$OPTION_A2_SRC" "$WORK_DIR/option-a2-ffx00"
-            chmod 700 "$WORK_DIR/option-a2-ffx00"
-
-            if [ "$USE_ROOT" -eq 0 ]; then
-                if ! ensure_ext4_loaded; then
-                    log_msg "OEM_INSTALL_ABORT: ext4_module_unavailable"
-                    exit 1
-                fi
-                mkdir -p "$P3_DIR" 2>/dev/null || { log_msg "OEM_INSTALL_ABORT: p3_mkdir_failed"; exit 1; }
-                if ! mount -t ext4 -o rw,noatime,nodiratime,nosuid,nodev "$P3_DEV" "$P3_DIR" 2>/dev/null; then
-                    log_msg "OEM_INSTALL_ABORT: p3_mount_failed"
-                    exit 1
-                fi
-                P3_MOUNTED_BY_PROMPT=1
-            fi
-
-            set -- "$WORK_DIR/option-a2-ffx00" path-a-swap \
-                --p3-dir "$P3_DIR" \
-                --os-name "$CLEAN_NAME"
-            if [ "$PATH_A_ROOTFS_IS_TAR" -eq 1 ]; then
-                set -- "$@" --rootfs-tar "$PATH_A_ROOTFS"
-                [ -n "$PATH_A_ROOTFS_SHA256" ] && set -- "$@" --rootfs-tar-sha256 "$PATH_A_ROOTFS_SHA256"
-            else
-                set -- "$@" --rootfs-dir "$PATH_A_ROOTFS"
-            fi
-            [ -n "$CLEAN_VER" ] && set -- "$@" --os-version "$CLEAN_VER"
-            [ -n "$CMDLINE_VAL" ] && set -- "$@" --cmdline "$CMDLINE_VAL"
-
-            # Optional 3-step Stock-first mzd-boot update (automatically skipped if SHA-256 already matches!)
-            if [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ] && [ -n "$KERNEL_REL" ] && [ -n "$DTB_REL" ] && [ -n "$INSTALL_INITRAMFS_REL" ]; then
-                case "$KERNEL_REL:$DTB_REL:$INSTALL_INITRAMFS_REL" in
-                    *..*|/*|*:/:*|*:*:/*) ;;
-                    *)
-                        K_SRC="${USB_DIR}/${KERNEL_REL}"
-                        D_SRC="${USB_DIR}/${DTB_REL}"
-                        IR_SRC="${USB_DIR}/${INSTALL_INITRAMFS_REL}"
-                        INSTALL_KERNEL="$WORK_DIR/install-zImage.dtb"
-                        if [ -f "$K_SRC" ] && [ ! -L "$K_SRC" ] && [ -f "$D_SRC" ] && [ ! -L "$D_SRC" ] \
-                            && [ -f "$IR_SRC" ] && [ ! -L "$IR_SRC" ] \
-                            && prepare_install_kernel_dtb "$K_SRC" "$D_SRC" "$INSTALL_KERNEL"; then
-                            set -- "$@" --target "$FFX00_DEV" \
-                                --mzd-boot-kernel "$INSTALL_KERNEL" \
-                                --mzd-boot-initramfs "$IR_SRC"
-                            if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
-                                set -- "$@" --boot1 "$BOOT1_DEV"
-                            fi
-                            if [ "$USE_ROOT" -eq 1 ]; then
-                                set -- "$@" --allow-regular-file
-                            else
-                                set -- "$@" --i-have-human-signoff-and-backup --confirm-device-size 22908928
-                            fi
-                        fi
-                        ;;
-                esac
-            fi
-
-            if SWAP_OUT=$("$@" 2>&1); then
-                log_msg "$SWAP_OUT"
-                if [ "$P3_MOUNTED_BY_PROMPT" -eq 1 ]; then
-                    sync 2>/dev/null || true
-                    umount "$P3_DIR" 2>/dev/null || true
-                    P3_MOUNTED_BY_PROMPT=0
-                fi
-                log_msg "OEM_PROMPT_DONE: action=install mode=path-a-swap status=ok"
-                if [ -n "$STAMP_FILE" ] && [ ! -L "$STAMP_FILE" ]; then
-                    printf '%s\n' "install" > "$STAMP_FILE" 2>/dev/null || true
-                fi
-                do_cmu_reboot
+        if [ "$INSTALL_MODE" = "mzd-boot-confirm" ]; then
+            # Never flash or show redundant confirm dialogs inside live Stock Mazda Connect:
+            # jump straight into standalone `mzd-boot`'s `Install <Name>?` screen (0 car writes!).
+            if stage_confirm_install_handoff_and_kexec; then
+                log_msg "OEM_PROMPT_DONE: action=install mode=mzd-boot-confirm status=ok writes=0"
                 exit 0
             else
-                src=$?
-                log_msg "$SWAP_OUT"
-                log_msg "OEM_PROMPT_DONE: action=install mode=path-a-swap status=error rc=${src}"
-                exit "$src"
-            fi
-        elif [ "$INSTALL_MODE" = "path-a-install" ]; then
-            # First-time Path A install: MZD_RECOVERY/p1-backup.tar -> p1 shrink -> p3 ext4 -> Slot A -> mzd-boot
-            a2_sz=$(file_size_bytes "$OPTION_A2_SRC")
-            case "$a2_sz" in
-                ""|*[!0-9]*) log_msg "OEM_INSTALL_ABORT: unreadable_option_a2"; exit 1 ;;
-            esac
-            if [ "$a2_sz" -le 0 ] || [ "$a2_sz" -gt 16777216 ]; then
-                log_msg "OEM_INSTALL_ABORT: invalid_option_a2_size=$a2_sz"
-                exit 1
-            fi
-            cp -f "$OPTION_A2_SRC" "$WORK_DIR/option-a2-ffx00"
-            chmod 700 "$WORK_DIR/option-a2-ffx00"
-
-            case "$KERNEL_REL" in
-                ""|/*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_kernel_path"; exit 1 ;;
-            esac
-            case "$DTB_REL" in
-                ""|/*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_dtb_path"; exit 1 ;;
-            esac
-            case "$INSTALL_INITRAMFS_REL" in
-                ""|/*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_initramfs_path"; exit 1 ;;
-            esac
-            K_SRC="${USB_DIR}/${KERNEL_REL}"
-            D_SRC="${USB_DIR}/${DTB_REL}"
-            IR_SRC="${USB_DIR}/${INSTALL_INITRAMFS_REL}"
-            if [ ! -f "$K_SRC" ] || [ -L "$K_SRC" ] || [ ! -f "$D_SRC" ] || [ -L "$D_SRC" ] || [ ! -f "$IR_SRC" ] || [ -L "$IR_SRC" ]; then
-                log_msg "OEM_INSTALL_ABORT: missing_or_symlinked_mzd_boot_payload"
-                exit 1
-            fi
-            INSTALL_KERNEL="$WORK_DIR/install-zImage.dtb"
-            if ! prepare_install_kernel_dtb "$K_SRC" "$D_SRC" "$INSTALL_KERNEL"; then
-                log_msg "OEM_INSTALL_ABORT: kernel_dtb_splice_failed"
-                exit 1
-            fi
-
-            # P0-2: On live Stock 74.00.324A (`USE_ROOT=0`), live `gracenote_server` holds open
-            # FDs on `/tmp/mnt/resources` with `sm.conf:234 reset_board="yes"`. Route first-time
-            # Path A shrink cleanly into Stock 3.0.35 PID-1 Flash-Helper via `mzd-carrier boot`!
-            if [ "$USE_ROOT" -eq 0 ] || [ "${MZD_OEM_PID1_HANDOFF:-0}" = "1" ]; then
-                if stage_pid1_helper_handoff_and_kexec "path-a-install" "$INSTALL_KERNEL"; then
-                    log_msg "OEM_PROMPT_DONE: action=install mode=path-a-pid1-handoff status=ok"
-                    exit 0
-                else
-                    hrc=$?
-                    log_msg "OEM_PROMPT_DONE: action=install mode=path-a-pid1-handoff status=error rc=${hrc}"
-                    exit "$hrc"
-                fi
-            fi
-
-            # Remount RO USB RW so option-a2-ffx00 can stream MZD_RECOVERY/p1-backup.tar safely!
-            if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && mount_has_opt "$USB_DIR" "ro"; then
-                if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
-                    USB_TRY_REMOUNTED=1
-                else
-                    log_msg "OEM_INSTALL_ABORT: usb_remount_rw_failed"
-                    exit 15
-                fi
-            fi
-
-            set -- "$WORK_DIR/option-a2-ffx00" path-a-install \
-                --target "$FFX00_DEV" \
-                --mbr-dev "$MBR_DEV" \
-                --p1-dev "$P1_DEV" \
-                --p1-dir "$P1_DIR" \
-                --p3-dev "$P3_DEV" \
-                --p3-dir "$P3_DIR" \
-                --scratch-dir "$USB_DIR" \
-                --os-name "$CLEAN_NAME" \
-                --mzd-boot-kernel "$INSTALL_KERNEL" \
-                --mzd-boot-initramfs "$IR_SRC" \
-                --min-scratch-bytes "$MIN_SCRATCH_BYTES" \
-                --progress-file "$WORK_DIR/progress.json"
-            if [ "$PATH_A_ROOTFS_IS_TAR" -eq 1 ]; then
-                set -- "$@" --rootfs-tar "$PATH_A_ROOTFS"
-                [ -n "$PATH_A_ROOTFS_SHA256" ] && set -- "$@" --rootfs-tar-sha256 "$PATH_A_ROOTFS_SHA256"
-            else
-                set -- "$@" --rootfs-dir "$PATH_A_ROOTFS"
-            fi
-            [ -n "$CLEAN_VER" ] && set -- "$@" --os-version "$CLEAN_VER"
-            [ -n "$CMDLINE_VAL" ] && set -- "$@" --cmdline "$CMDLINE_VAL"
-            if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
-                set -- "$@" --boot1 "$BOOT1_DEV"
-            fi
-            if [ "$USE_ROOT" -eq 1 ]; then
-                set -- "$@" --allow-regular-file
-            else
-                set -- "$@" --i-have-human-signoff-and-backup --confirm-device-size 22908928
-            fi
-
-            if PA_OUT=$("$@" 2>&1); then
-                log_msg "$PA_OUT"
-                log_msg "OEM_PROMPT_DONE: action=install mode=path-a-install status=ok"
-                if [ -n "$STAMP_FILE" ] && [ ! -L "$STAMP_FILE" ]; then
-                    printf '%s\n' "install" > "$STAMP_FILE" 2>/dev/null || true
-                fi
-                do_cmu_reboot
-                exit 0
-            else
-                prc=$?
-                log_msg "$PA_OUT"
-                log_msg "OEM_PROMPT_DONE: action=install mode=path-a-install status=error rc=${prc}"
-                exit "$prc"
-            fi
-        elif [ "$INSTALL_MODE" = "split-toob" ]; then
-            # Fast-Boot Split-TOOB atomic install via staged option-a2-ffx00 (writes MZF1 +
-            # mandatory embedded Stock 3.0.35 + SHA-256 readback verify).
-            a2_sz=$(file_size_bytes "$OPTION_A2_SRC")
-            case "$a2_sz" in
-                ""|*[!0-9]*) log_msg "OEM_INSTALL_ABORT: unreadable_option_a2"; exit 1 ;;
-            esac
-            if [ "$a2_sz" -le 0 ] || [ "$a2_sz" -gt 16777216 ]; then
-                log_msg "OEM_INSTALL_ABORT: invalid_option_a2_size=$a2_sz"
-                exit 1
-            fi
-            cp -f "$OPTION_A2_SRC" "$WORK_DIR/option-a2-ffx00"
-            chmod 700 "$WORK_DIR/option-a2-ffx00"
-
-            if ! INSP_OUT=$("$WORK_DIR/option-a2-ffx00" inspect --target "$FFX00_DEV" 2>&1); then
-                log_msg "OEM_INSTALL_ABORT: inspect_failed"
-                log_msg "$INSP_OUT"
-                exit 1
-            fi
-            set -- "$WORK_DIR/option-a2-ffx00" preflight --target "$FFX00_DEV" --allow-upgrade
-            if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
-                set -- "$@" --boot1 "$BOOT1_DEV"
-            fi
-            if ! PRE_OUT=$("$@" 2>&1); then
-                log_msg "OEM_INSTALL_ABORT: preflight_failed"
-                log_msg "$PRE_OUT"
-                exit 1
-            fi
-            log_msg "OEM_INSTALL_PREFLIGHT: PASS"
-
-            # Factory Sector-0 backup (car-specific priority):
-            # 1) If inspect proves Sector 0 is pure factory Stock (all entries end_excl <= 7789),
-            #    capture THIS car's 512 B RO from ffx00 first (so sharing one USB stick across two
-            #    cars never reuses Car A's backup on Car B; save USB copy only if absent).
-            # 2) Else if boot1 carries a valid MZF1 anchor (Slot A @ 1024 or Slot B @ 3072:
-            #    header 76 B = magic[0..4] + ver[4..8] + fill[8] + rsv[9..12] + stock_sha[12..44] +
-            #    sector0_sha[44..76], factory_sector0[76..588], crc32[588..592]), extract + verify
-            #    SHA-256 of factory_sector0 against [44..76] (torn Slot A cleanly falls back to Slot B).
-            # 3) Else fall back to valid 512 B `${USB_DIR}/factory-sector0.bin` if present.
-            FACTORY_S0="$WORK_DIR/factory-sector0.bin"
-            if printf '%s\n' "$INSP_OUT" | awk '
-                /end_excl=/ {
-                    has_e = 1
-                    s = $0
-                    sub(/.*end_excl=/, "", s)
-                    sub(/[^0-9].*/, "", s)
-                    if (s == "" || (s + 0) > 7789) bad = 1
-                }
-                END { exit((has_e && !bad) ? 0 : 1) }
-            '; then
-                dd if="$FFX00_DEV" of="$FACTORY_S0" bs=512 count=1 2>/dev/null
-                s0_magic=$(dd if="$FACTORY_S0" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
-                if [ "$s0_magic" != "544f4f42" ]; then
-                    log_msg "OEM_INSTALL_ABORT: invalid_factory_sector0_magic=${s0_magic}"
-                    exit 1
-                fi
-                save_usb_factory_backup "$FACTORY_S0"
-                log_msg "OEM_FACTORY_BACKUP: captured_512b"
-            else
-                mzf_ok=0
-                if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
-                    for slot_off in 1024 3072; do
-                        m_magic=$(dd if="$BOOT1_DEV" bs=1 skip="$slot_off" count=4 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
-                        if [ "$m_magic" = "4d5a4631" ]; then
-                            exp_s0_sha=$(dd if="$BOOT1_DEV" bs=1 skip="$((slot_off + 44))" count=32 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
-                            dd if="$BOOT1_DEV" of="$FACTORY_S0" bs=1 skip="$((slot_off + 76))" count=512 2>/dev/null
-                            s0_magic=$(dd if="$FACTORY_S0" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
-                            got_s0_sha=$(compute_sha256 "$FACTORY_S0" 2>/dev/null || true)
-                            if [ "$s0_magic" = "544f4f42" ] && [ "${#exp_s0_sha}" -eq 64 ] && [ "$got_s0_sha" = "$exp_s0_sha" ]; then
-                                mzf_ok=1
-                                break
-                            fi
-                        fi
-                    done
-                fi
-                if [ "$mzf_ok" -eq 1 ]; then
-                    save_usb_factory_backup "$FACTORY_S0"
-                    log_msg "OEM_FACTORY_BACKUP: recovered_from_mzf1"
-                elif [ -f "${USB_DIR}/factory-sector0.bin" ] && [ ! -L "${USB_DIR}/factory-sector0.bin" ] \
-                    && [ "$(file_size_bytes "${USB_DIR}/factory-sector0.bin")" = "512" ]; then
-                    cp -f "${USB_DIR}/factory-sector0.bin" "$FACTORY_S0"
-                    log_msg "OEM_FACTORY_BACKUP: reused_usb_backup"
-                else
-                    log_msg "OEM_INSTALL_ABORT: no_factory_sector0_backup_available"
-                    exit 1
-                fi
-            fi
-
-            case "$KERNEL_REL" in
-                ""|/*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_kernel_path"; exit 1 ;;
-            esac
-            case "$DTB_REL" in
-                ""|/*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_dtb_path"; exit 1 ;;
-            esac
-            if [ -n "$INSTALL_INITRAMFS_REL" ]; then
-                case "$INSTALL_INITRAMFS_REL" in
-                    /*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_initramfs_path"; exit 1 ;;
-                esac
-            fi
-            K_SRC="${USB_DIR}/${KERNEL_REL}"
-            D_SRC="${USB_DIR}/${DTB_REL}"
-            if [ ! -f "$K_SRC" ] || [ -L "$K_SRC" ] || [ ! -f "$D_SRC" ] || [ -L "$D_SRC" ]; then
-                log_msg "OEM_INSTALL_ABORT: missing_or_symlinked_kernel_or_dtb"
-                exit 1
-            fi
-            INSTALL_KERNEL="$WORK_DIR/install-zImage.dtb"
-            if ! prepare_install_kernel_dtb "$K_SRC" "$D_SRC" "$INSTALL_KERNEL"; then
-                log_msg "OEM_INSTALL_ABORT: kernel_dtb_splice_failed"
-                exit 1
-            fi
-            K_SHA=$(compute_sha256 "$INSTALL_KERNEL") || { log_msg "OEM_INSTALL_ABORT: sha256_failed"; exit 1; }
-
-            ACTION_ENV="$WORK_DIR/action.env"
-            cat > "$ACTION_ENV" << EOF
-GL_FH_ACTION=update
-GL_FH_FACTORY_SECTOR0=${FACTORY_S0}
-GL_FH_KERNEL_PATH=${INSTALL_KERNEL}
-GL_FH_KERNEL_SHA256=${K_SHA}
-GL_FH_EMBED_STOCK=1
-GL_FH_OS_NAME=${OS_LABEL}
-EOF
-            if [ -n "$CMDLINE_VAL" ]; then
-                printf 'GL_FH_CMDLINE=%s\n' "$CMDLINE_VAL" >> "$ACTION_ENV"
-            fi
-            if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
-                printf 'GL_FH_BOOT1_PATH=%s\n' "$BOOT1_DEV" >> "$ACTION_ENV"
-            fi
-            if [ -n "$INSTALL_INITRAMFS_REL" ]; then
-                IR_SRC="${USB_DIR}/${INSTALL_INITRAMFS_REL}"
-                if [ ! -f "$IR_SRC" ] || [ -L "$IR_SRC" ]; then
-                    log_msg "OEM_INSTALL_ABORT: missing_or_symlinked_initramfs"
-                    exit 1
-                fi
-                IR_SHA=$(compute_sha256 "$IR_SRC") || { log_msg "OEM_INSTALL_ABORT: ir_sha256_failed"; exit 1; }
-                printf 'GL_FH_INITRAMFS_PATH=%s\n' "$IR_SRC" >> "$ACTION_ENV"
-                printf 'GL_FH_INITRAMFS_SHA256=%s\n' "$IR_SHA" >> "$ACTION_ENV"
-            fi
-
-            set -- "$WORK_DIR/option-a2-ffx00" flash-helper-exec --target "$FFX00_DEV" --action-env "$ACTION_ENV"
-            if [ "$USE_ROOT" -eq 1 ]; then
-                set -- "$@" --allow-regular-file
-            else
-                set -- "$@" --i-have-human-signoff-and-backup --confirm-device-size 22908928
-            fi
-            if INST_OUT=$("$@" 2>&1); then
-                log_msg "$INST_OUT"
-                log_msg "OEM_PROMPT_DONE: action=install mode=split-toob status=ok"
-                if [ -n "$STAMP_FILE" ] && [ ! -L "$STAMP_FILE" ]; then
-                    printf '%s\n' "install" > "$STAMP_FILE" 2>/dev/null || true
-                fi
-                do_cmu_reboot
-                exit 0
-            else
-                irc=$?
-                log_msg "$INST_OUT"
-                log_msg "OEM_PROMPT_DONE: action=install mode=split-toob status=error rc=${irc}"
-                exit "$irc"
+                hrc=$?
+                log_msg "OEM_PROMPT_DONE: action=install mode=mzd-boot-confirm status=error rc=${hrc} writes=0"
+                exit "$hrc"
             fi
         elif [ -n "$BOOTSTRAP_CLI" ] && [ -f "$BOOTSTRAP_CLI" ] && [ ! -L "$BOOTSTRAP_CLI" ]; then
             # Mode-A reversible Live-USB install (zero raw flash writes) + restart into OS.

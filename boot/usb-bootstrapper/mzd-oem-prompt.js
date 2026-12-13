@@ -482,8 +482,12 @@
         } else if (action === "try") {
           dispatchChoice("try", "Starting " + osName + "...", "Do not remove the USB drive.");
         } else if (action === "install" && allowInstall) {
-          stage = "confirm";
-          scheduleWake(20);
+          if (installMode === "live-usb") {
+            stage = "confirm";
+            scheduleWake(20);
+          } else {
+            dispatchChoice("install", "Starting installer...", "Do not remove the USB drive.");
+          }
         } else {
           scheduleWake(250);
         }

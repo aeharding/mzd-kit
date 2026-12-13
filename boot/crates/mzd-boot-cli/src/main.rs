@@ -27,13 +27,13 @@ use mzd_boot_layout::{
 };
 use mzd_boot_menu::hw_linux::{
     check_early_boot_trigger, run_hosted_usb_prompt, run_standalone_menu, HostedPromptConfig,
-    StandaloneMenuConfig,
+    StandaloneMenuConfig, DEFAULT_USB_SETTLE_MS,
 };
 use mzd_boot_menu::png::write_xrgb8888_png;
 use mzd_boot_menu::render::{render_menu, Canvas, SCREEN_H, SCREEN_W};
 use mzd_boot_menu::state::{
-    sanitize_os_label, sanitize_os_version, split_os_name_version, DefaultOsChoice, MenuAction,
-    MenuState, ProgressKind, ReturnScreen, ScratchMedia, Screen, UsbBundleInfo,
+    sanitize_os_label, sanitize_os_version, split_os_name_version, DefaultOsChoice, InitialScreen,
+    MenuAction, MenuState, ProgressKind, ReturnScreen, ScratchMedia, Screen, UsbBundleInfo,
     DEFAULT_INSTALLED_NAME, DEFAULT_RECOVERY_COUNTDOWN_S, DEFAULT_USB_NAME,
 };
 use std::env;
@@ -55,6 +55,7 @@ fn print_usage() {
            mzd-boot verify-bundle --boot-dir <DIR> [--json]\n\
            mzd-boot boot-state <show|select|settle|set-default> --state <PATH> [--default custom|stock] [--force-custom] [--dry-run] [--json]\n\
            mzd-boot menu [--check-trigger] [--probe-ms <MS>] [--recovery [--countdown <S>]] [--boot-state <PATH>]\n\
+                         [--initial-screen <menu|confirm-install|confirm-restore>] [--usb-settle-ms <MS>]\n\
                          [--installed-name <NAME>] [--installed-version <VER>] [--usb-name <NAME>] [--usb-version <VER>]\n\
                          [--first-install] [--installed-boot-sha256 <HEX>] [--usb-boot-sha256 <HEX>] [--usb-boot-version <VER>]\n\
                          [--default-os <custom|stock>] [--scratch-ready <none|usb|sd>] [--no-scratch-gate]\n\
@@ -933,6 +934,8 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     let mut dump_eta_secs: Option<u16> = None;
     let mut allow_install_override: Option<bool> = None;
     let mut allow_uninstall_override: Option<bool> = None;
+    let mut initial_screen = InitialScreen::Menu;
+    let mut usb_settle_ms: u64 = DEFAULT_USB_SETTLE_MS;
 
     let mut i = 0;
     while i < args.len() {
@@ -943,6 +946,19 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             }
             "--probe-ms" => {
                 probe_ms = parse_u64_flag("--probe-ms", args.get(i + 1))?;
+                i += 2;
+            }
+            "--initial-screen" => {
+                let raw = require_str("--initial-screen", args.get(i + 1))?;
+                initial_screen = InitialScreen::parse(raw).ok_or_else(|| {
+                    format!(
+                        "invalid --initial-screen '{raw}' (expected menu, confirm-install, or confirm-restore)"
+                    )
+                })?;
+                i += 2;
+            }
+            "--usb-settle-ms" => {
+                usb_settle_ms = parse_u64_flag("--usb-settle-ms", args.get(i + 1))?.min(5_000);
                 i += 2;
             }
             "--recovery" => {
@@ -1266,10 +1282,26 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     }
 
     let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
-    let is_live_usb = fs::read_to_string("/proc/cmdline")
-        .is_ok_and(|c| c.split_whitespace().any(|t| t == "mzd_boot.live_usb=1"));
+    let cmdline_raw = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let is_live_usb = cmdline_raw
+        .split_whitespace()
+        .any(|t| t == "mzd_boot.live_usb=1");
+    let is_confirm_install_cmdline = cmdline_raw
+        .split_whitespace()
+        .any(|t| t == "mzd_boot.confirm_install=1");
     let is_first_time_install = first_install_override
-        || (!path_a_p3_present && loaded_boot_state.is_none() && is_live_usb);
+        || (!path_a_p3_present
+            && loaded_boot_state.is_none()
+            && (is_live_usb
+                || is_confirm_install_cmdline
+                || initial_screen == InitialScreen::ConfirmInstall));
+    let effective_allow_uninstall =
+        allow_uninstall_override.unwrap_or(allow_uninstall && !is_first_time_install);
+    let effective_default_os = if is_first_time_install && default_os_override.is_none() {
+        DefaultOsChoice::Stock
+    } else {
+        initial_default_os
+    };
 
     let mut state = if recovery {
         MenuState::new_recovery(
@@ -1277,7 +1309,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             Some(&installed_name),
             countdown_s,
             allow_install,
-            allow_uninstall,
+            effective_allow_uninstall,
         )
     } else {
         MenuState::new_main(
@@ -1285,19 +1317,28 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             Some(&installed_name),
             None,
             allow_install,
-            allow_uninstall,
+            effective_allow_uninstall,
         )
     };
     state.installed_version = installed_version;
     state.installed_mzd_boot_sha256 = installed_mzd_boot_sha256;
     state.is_first_time_install = is_first_time_install;
-    state.default_os = initial_default_os;
+    state.default_os = effective_default_os;
     state.require_scratch_for_uninstall = require_scratch_for_uninstall;
     state.scratch_media = initial_scratch;
+    let stock_toob_fallback_dst =
+        (!has_stock).then(|| PathBuf::from(POST_SWITCH_ROOT_STOCK_TOOB_PATH));
     let cfg = StandaloneMenuConfig {
         drm_device,
         probe_ms,
         skip_hw_probe: false,
+        initial_screen: if recovery {
+            InitialScreen::Menu
+        } else {
+            initial_screen
+        },
+        usb_settle_ms,
+        stock_toob_fallback_dst,
     };
     let bs_path_for_cb = boot_state_path.clone();
     // Keep `_outcome` alive across `execute_standalone_menu_action` so any active USB mountpoint
@@ -1308,12 +1349,16 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             persist_default_os_to_boot_state(p, choice);
         }
     })?;
+    let effective_stock_toob = outcome
+        .recovered_stock_toob
+        .as_deref()
+        .unwrap_or(&stock_toob);
     let installed_base_name = state.installed_base_name().to_string();
     execute_standalone_menu_action(
         outcome.action.clone(),
         &installed_base_name,
         boot_state_path.as_deref(),
-        &stock_toob,
+        effective_stock_toob,
         &carrier_bin,
         &option_a2_bin,
         outcome.scratch_dev.as_deref(),
@@ -1684,6 +1729,21 @@ fn lookup_sha256sums_entry(bundle_dir: &Path, target_rel: &str) -> Option<String
     None
 }
 
+fn resolve_option_a2_for_usb(default_bin: &Path, bundle_dir: &Path) -> PathBuf {
+    if matches!(fs::symlink_metadata(default_bin), Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file())
+    {
+        return default_bin.to_path_buf();
+    }
+    for rel in ["option-a2-ffx00", "boot/option-a2-ffx00"] {
+        let cand = bundle_dir.join(rel);
+        if matches!(fs::symlink_metadata(&cand), Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file())
+        {
+            return cand;
+        }
+    }
+    default_bin.to_path_buf()
+}
+
 fn detect_usb_rootfs(bundle_dir: &Path) -> Option<DetectedUsbRootfs> {
     for rel in ["rootfs.tar", "boot/rootfs.tar"] {
         let p = bundle_dir.join(rel);
@@ -1733,6 +1793,22 @@ fn execute_standalone_menu_action(
             output: "MENU_ACTION: preempted".to_string(),
         }),
         MenuAction::BootStock => {
+            if !stock_toob.is_file() && !Path::new("/dev/mmcblk0p3").exists() {
+                // Bone-Stock USB handoff canceled without a cached Stock TOOB snapshot: a clean
+                // hardware reboot boots Bone-Stock Mazda Connect directly from `/dev/ffx00`.
+                let _ = Command::new("sync").status();
+                let rebooted = Command::new("/bin/busybox")
+                    .args(["reboot", "-f"])
+                    .status()
+                    .is_ok_and(|s| s.success())
+                    || Command::new("/sbin/reboot")
+                        .arg("-f")
+                        .status()
+                        .is_ok_and(|s| s.success());
+                if rebooted {
+                    return Ok(CmdResult::ok("MENU_ACTION: boot_stock_reboot".to_string()));
+                }
+            }
             let plan = plan_stock_kexec_from_toob_file(stock_toob).map_err(|e| e.to_string())?;
             let mut transport = native_kexec_transport();
             execute_kexec_plan(&plan, transport.as_mut(), false).map_err(|e| e.to_string())?;
@@ -1759,6 +1835,8 @@ fn execute_standalone_menu_action(
         }
         MenuAction::InstallUsb(usb) => {
             let staged = stage_spliced_install_kernel(&usb, Path::new("/tmp"))?;
+            let effective_option_a2 = resolve_option_a2_for_usb(option_a2_bin, &usb.bundle_dir);
+            let option_a2_bin = effective_option_a2.as_path();
             let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
             let rootfs_found = detect_usb_rootfs(&usb.bundle_dir);
             let pre_installed_mb_sha = boot_state_path
@@ -3315,6 +3393,32 @@ mod tests {
         let mut stale = usb_info;
         stale.mzd_boot_initramfs_sha256 = Some("ff".repeat(32));
         assert!(stage_spliced_install_kernel(&stale, &stage_dir).is_err());
+
+        // `mzd_boot.confirm_install=1` is stripped from internal Fast-Boot cmdlines
+        assert_eq!(
+            ensure_internal_fastboot_cmdline(Some(
+                "console=ttymxc1,115200 mzd_boot.confirm_install=1 mzd_boot.live_usb=1"
+            )),
+            "console=ttymxc1,115200 mzd.direct_ibc=1"
+        );
+
+        // `resolve_option_a2_for_usb` prefers on-board binary, falls back to USB non-symlink file
+        let usb_a2 = dir.join("option-a2-ffx00");
+        fs::write(&usb_a2, b"ELF").unwrap();
+        let missing_default = dir.join("nonexistent-a2");
+        assert_eq!(resolve_option_a2_for_usb(&missing_default, &dir), usb_a2);
+        let onboard_a2 = dir.join("onboard-a2");
+        fs::write(&onboard_a2, b"ELF").unwrap();
+        assert_eq!(resolve_option_a2_for_usb(&onboard_a2, &dir), onboard_a2);
+
+        // `--initial-screen` rejects invalid values fail-closed
+        let bad_init = run(&s(&[
+            "mzd-boot",
+            "menu",
+            "--initial-screen",
+            "bogus-screen",
+        ]));
+        assert!(bad_init.is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

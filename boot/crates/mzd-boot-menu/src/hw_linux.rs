@@ -16,12 +16,12 @@ use crate::render::{render_menu, Canvas};
 #[cfg(target_os = "linux")]
 use crate::render::{SCREEN_H, SCREEN_W};
 use crate::state::{
-    parse_stdin_key_byte, DefaultOsChoice, MenuAction, MenuInput, MenuState, ScratchMedia,
-    UsbBundleInfo,
+    parse_stdin_key_byte, DefaultOsChoice, InitialScreen, MenuAction, MenuInput, MenuState,
+    ScratchMedia, UsbBundleInfo,
 };
 use std::collections::VecDeque;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Frozen exit codes for `mzd-boot usb-prompt` (synced 1:1 with `mzdd` Phase 3).
 pub const EXIT_DISMISS: u8 = 0;
@@ -438,12 +438,86 @@ pub fn run_hosted_usb_prompt(
     Ok(code)
 }
 
+/// Default USB enumeration settle wait (ms) when launching `--initial-screen confirm-install`.
+pub const DEFAULT_USB_SETTLE_MS: u64 = 2_000;
+
+/// Maximum valid Stock 3.0.35 `0..=7,783` snapshot size (`3,985,408 B` <= `4 MiB`).
+const MAX_USB_STOCK_TOOB_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Best-effort fail-closed copy of a Bone-Stock USB handoff snapshot
+/// (`<usb_bundle_dir>/MZD_RECOVERY/stock-ffx00.bin`) into a RAM destination (e.g.
+/// `/run/mzd-boot/ffx00-stock.bin`) when no on-board `/lib/stock/ffx00-stock.bin` exists yet.
+/// Rejects symlinks, invalid sizes, and non-`TOOB` payloads.
+pub fn stage_usb_stock_toob_fallback(bundle_dir: &Path, dst: &Path) -> Option<PathBuf> {
+    let rec_dir = bundle_dir.join("MZD_RECOVERY");
+    let rec_meta = std::fs::symlink_metadata(&rec_dir).ok()?;
+    if rec_meta.file_type().is_symlink() || !rec_meta.file_type().is_dir() {
+        return None;
+    }
+    let src = rec_dir.join("stock-ffx00.bin");
+    let src_meta = std::fs::symlink_metadata(&src).ok()?;
+    if src_meta.file_type().is_symlink()
+        || !src_meta.file_type().is_file()
+        || src_meta.len() < 512
+        || src_meta.len() > MAX_USB_STOCK_TOOB_BYTES
+    {
+        return None;
+    }
+    let bytes = std::fs::read(&src).ok()?;
+    if bytes.len() < 512 || bytes.len() as u64 > MAX_USB_STOCK_TOOB_BYTES || &bytes[..4] != b"TOOB"
+    {
+        return None;
+    }
+    if let Some(parent) = dst.parent() {
+        if let Ok(pm) = std::fs::symlink_metadata(parent) {
+            if pm.file_type().is_symlink() || !pm.file_type().is_dir() {
+                return None;
+            }
+        } else {
+            std::fs::create_dir_all(parent).ok()?;
+        }
+    }
+    if let Ok(dm) = std::fs::symlink_metadata(dst) {
+        if dm.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let tmp = dst.with_extension(format!("tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .ok()?;
+        f.write_all(&bytes).ok()?;
+        f.sync_all().ok()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444));
+    }
+    if std::fs::rename(&tmp, dst).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    Some(dst.to_path_buf())
+}
+
 /// Standalone early-boot menu configuration (`mzd-boot menu`).
 #[derive(Debug, Clone)]
 pub struct StandaloneMenuConfig {
     pub drm_device: Option<PathBuf>,
     pub probe_ms: u64,
     pub skip_hw_probe: bool,
+    pub initial_screen: InitialScreen,
+    /// Bounded USB enumeration settle wait (ms) for `--initial-screen confirm-install`.
+    pub usb_settle_ms: u64,
+    /// Optional RAM destination to stage `<usb>/MZD_RECOVERY/stock-ffx00.bin` when no
+    /// on-board `/lib/stock/ffx00-stock.bin` exists (Bone-Stock first-time install handoff).
+    pub stock_toob_fallback_dst: Option<PathBuf>,
 }
 
 /// Quick early-boot trigger check (0 ms DRM overhead — never opens DRM!).
@@ -469,6 +543,9 @@ pub struct StandaloneMenuOutcome {
     pub scratch_dev: Option<PathBuf>,
     /// Verified OS USB bundle block device (if detected).
     pub usb_dev: Option<PathBuf>,
+    /// Populated when a Bone-Stock USB handoff staged `<usb>/MZD_RECOVERY/stock-ffx00.bin`
+    /// into RAM during USB settle/detection.
+    pub recovered_stock_toob: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     _guard: linux_hw::StandaloneMenuGuard,
 }
@@ -486,7 +563,7 @@ where
 {
     #[cfg(target_os = "linux")]
     {
-        linux_hw::run_standalone_menu_linux(state, cfg.drm_device.as_deref(), on_default_changed)
+        linux_hw::run_standalone_menu_linux(state, cfg, on_default_changed)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1888,7 +1965,7 @@ mod linux_hw {
 
     pub(super) fn run_standalone_menu_linux<F>(
         state: &mut MenuState,
-        drm_device: Option<&Path>,
+        cfg: &StandaloneMenuConfig,
         mut on_default_changed: F,
     ) -> Result<StandaloneMenuOutcome, String>
     where
@@ -1897,49 +1974,34 @@ mod linux_hw {
         ensure_gpio_input(VIP_IRQ_GPIO);
         ensure_gpio_input(REVERSE_GPIO);
 
-        let mut disp = DrmDumbDisplay::open(drm_device)?;
-        let mut canvas = Canvas::new();
-        render_menu(state, &mut canvas);
-        disp.present(&canvas, true)?; // Standalone cold-boot: 37 B write-only LVDS wake at ~45%!
-        let mut last_sent_brightness: u16 = LVDS_BRIGHTNESS_WAKE_SAFE;
-
+        // Open VIP SPI + kick DO_WDI BEFORE any USB settle wait or DRM modeset so warm-Stock
+        // active-mode (~7 s) watchdog stays continuously fed from t=0!
         let spi = VipSpiDevice::open().ok();
         let mut link = VipMenuLink::new();
         link.enqueue_startup_handshake();
-        let mut scanner = LiveUsbScanner::new();
-        let mut scratch_scanner = LiveScratchScanner::new();
-        if let Some(ev) = scanner.poll() {
-            let _ = state.handle_input(ev);
-            render_menu(state, &mut canvas);
-            disp.present(&canvas, false)?;
-        }
-        let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
-        if let Some(ev) = scratch_scanner.poll(active_usb) {
-            let _ = state.handle_input(ev);
-            render_menu(state, &mut canvas);
-            disp.present(&canvas, false)?;
-        }
+        link.enqueue_heartbeat();
+        kick_hw_wdi();
 
         let mut last_hb = Instant::now();
         let mut last_wdi = Instant::now();
-        let mut last_sec = Instant::now();
-        let mut last_usb = Instant::now();
-        let mut events = Vec::new();
         let mut rx = [0u8; VIP_FRAME_LEN];
+        let mut settle_discard_events = Vec::new();
 
-        loop {
+        let mut pump_vip = |spi_opt: &Option<VipSpiDevice>,
+                            link: &mut VipMenuLink,
+                            last_wdi: &mut Instant,
+                            last_hb: &mut Instant,
+                            out_events: &mut Vec<MenuInput>| {
             let now = Instant::now();
-            let mut dirty = false;
-
-            if now.duration_since(last_wdi) >= Duration::from_millis(350) {
+            if now.saturating_duration_since(*last_wdi) >= Duration::from_millis(350) {
                 kick_hw_wdi();
-                last_wdi = now;
+                *last_wdi = now;
             }
-            if now.duration_since(last_hb) >= Duration::from_millis(850) {
+            if now.saturating_duration_since(*last_hb) >= Duration::from_millis(850) {
                 link.enqueue_heartbeat();
-                last_hb = now;
+                *last_hb = now;
             }
-            if let Some(ref dev) = spi {
+            if let Some(ref dev) = spi_opt {
                 let mut burst = 0;
                 loop {
                     let (tx, sd) = link.next_tx_frame();
@@ -1948,7 +2010,7 @@ mod linux_hw {
                         break;
                     }
                     if dev.xfer(&tx, &mut rx, link.cs_change) {
-                        link.on_rx_frame(&rx, sd, &mut events);
+                        link.on_rx_frame(&rx, sd, out_events);
                     }
                     burst += 1;
                     if burst >= 8 || (!is_vip_irq_asserted() && !need_tx) {
@@ -1956,6 +2018,94 @@ mod linux_hw {
                     }
                 }
             }
+        };
+
+        let mut scanner = LiveUsbScanner::new();
+        let mut scratch_scanner = LiveScratchScanner::new();
+        let mut recovered_stock_toob: Option<PathBuf> = None;
+
+        // Immediately pump startup VIP frames so active-mode watchdog gets an instant 0x0030.
+        pump_vip(
+            &spi,
+            &mut link,
+            &mut last_wdi,
+            &mut last_hb,
+            &mut settle_discard_events,
+        );
+        settle_discard_events.clear();
+
+        if cfg.initial_screen == InitialScreen::ConfirmInstall {
+            // Bounded USB enumeration settle (~2 s default) so newly-booted USB sticks appear
+            // before first paint (going directly to `Install <Name>?` without flashing Main Menu).
+            let settle_budget = Duration::from_millis(cfg.usb_settle_ms.min(5_000));
+            let settle_start = Instant::now();
+            loop {
+                if let Some(MenuInput::UsbInserted(info)) = scanner.poll() {
+                    if recovered_stock_toob.is_none() {
+                        if let Some(ref dst) = cfg.stock_toob_fallback_dst {
+                            if let Some(staged) =
+                                stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
+                            {
+                                recovered_stock_toob = Some(staged);
+                                state.allow_install = true;
+                            }
+                        }
+                    }
+                    state.usb = Some(*info);
+                    break;
+                }
+                if Instant::now().saturating_duration_since(settle_start) >= settle_budget {
+                    break;
+                }
+                pump_vip(
+                    &spi,
+                    &mut link,
+                    &mut last_wdi,
+                    &mut last_hb,
+                    &mut settle_discard_events,
+                );
+                settle_discard_events.clear();
+                thread::sleep(Duration::from_millis(40));
+            }
+            state.apply_initial_screen(InitialScreen::ConfirmInstall);
+        } else {
+            if let Some(ev) = scanner.poll() {
+                if let MenuInput::UsbInserted(ref info) = ev {
+                    if recovered_stock_toob.is_none() {
+                        if let Some(ref dst) = cfg.stock_toob_fallback_dst {
+                            if let Some(staged) =
+                                stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
+                            {
+                                recovered_stock_toob = Some(staged);
+                                state.allow_install = true;
+                            }
+                        }
+                    }
+                }
+                let _ = state.handle_input(ev);
+            }
+            let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
+            if let Some(ev) = scratch_scanner.poll(active_usb) {
+                let _ = state.handle_input(ev);
+            }
+            state.apply_initial_screen(cfg.initial_screen);
+        }
+
+        let mut disp = DrmDumbDisplay::open(cfg.drm_device.as_deref())?;
+        let mut canvas = Canvas::new();
+        render_menu(state, &mut canvas);
+        disp.present(&canvas, true)?; // Standalone cold-boot: 37 B write-only LVDS wake at ~45%!
+        let mut last_sent_brightness: u16 = LVDS_BRIGHTNESS_WAKE_SAFE;
+
+        let mut last_sec = Instant::now();
+        let mut last_usb = Instant::now();
+        let mut events = Vec::new();
+
+        loop {
+            let now = Instant::now();
+            let mut dirty = false;
+
+            pump_vip(&spi, &mut link, &mut last_wdi, &mut last_hb, &mut events);
             // Dynamically apply Day/Night LVDS brightness whenever VIP `0x0118` / `0x00e0` updates!
             if let Some(target_lvl) = link.desired_lvds_brightness {
                 if target_lvl.abs_diff(last_sent_brightness) >= 150 {
@@ -1963,8 +2113,20 @@ mod linux_hw {
                     last_sent_brightness = target_lvl;
                 }
             }
-            if now.duration_since(last_usb) >= Duration::from_millis(500) {
+            if now.saturating_duration_since(last_usb) >= Duration::from_millis(500) {
                 if let Some(ev) = scanner.poll() {
+                    if let MenuInput::UsbInserted(ref info) = ev {
+                        if recovered_stock_toob.is_none() {
+                            if let Some(ref dst) = cfg.stock_toob_fallback_dst {
+                                if let Some(staged) =
+                                    stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
+                                {
+                                    recovered_stock_toob = Some(staged);
+                                    state.allow_install = true;
+                                }
+                            }
+                        }
+                    }
                     events.push(ev);
                 }
                 let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
@@ -1973,7 +2135,7 @@ mod linux_hw {
                 }
                 last_usb = now;
             }
-            if now.duration_since(last_sec) >= Duration::from_secs(1) {
+            if now.saturating_duration_since(last_sec) >= Duration::from_secs(1) {
                 events.push(MenuInput::Tick1s);
                 last_sec = now;
             }
@@ -2013,6 +2175,7 @@ mod linux_hw {
                         action: act,
                         scratch_dev,
                         usb_dev,
+                        recovered_stock_toob,
                         _guard: StandaloneMenuGuard {
                             usb_mount_dir,
                             _drm_display: drm_guard,
@@ -2220,5 +2383,48 @@ mod tests {
         assert_eq!(taken.1, "/dev/sdb1");
         // Second take is None (Drop will not unmount after ownership transfer)
         assert!(scanner.take_mount_dir_and_dev().is_none());
+    }
+
+    #[test]
+    fn stage_usb_stock_toob_fallback_validates_magic_size_and_rejects_symlinks() {
+        let base =
+            std::env::temp_dir().join(format!("mzd-menu-stock-toob-fb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let usb = base.join("usb");
+        let rec = usb.join("MZD_RECOVERY");
+        std::fs::create_dir_all(&rec).unwrap();
+        let dst = base.join("run/ffx00-stock.bin");
+
+        // Missing file -> None
+        assert!(stage_usb_stock_toob_fallback(&usb, &dst).is_none());
+
+        // Bad magic -> None
+        let mut bad = vec![0u8; 512];
+        bad[..4].copy_from_slice(b"NOPE");
+        std::fs::write(rec.join("stock-ffx00.bin"), &bad).unwrap();
+        assert!(stage_usb_stock_toob_fallback(&usb, &dst).is_none());
+        assert!(!dst.exists());
+
+        // Valid TOOB header -> copied cleanly
+        let mut good = vec![0x55u8; 1024];
+        good[..4].copy_from_slice(b"TOOB");
+        std::fs::write(rec.join("stock-ffx00.bin"), &good).unwrap();
+        let staged = stage_usb_stock_toob_fallback(&usb, &dst).expect("valid TOOB staged");
+        assert_eq!(staged, dst);
+        assert_eq!(std::fs::read(&dst).unwrap(), good);
+
+        // Symlinked source rejected fail-closed
+        #[cfg(unix)]
+        {
+            let real = base.join("outside.bin");
+            std::fs::write(&real, &good).unwrap();
+            let _ = std::fs::remove_file(rec.join("stock-ffx00.bin"));
+            std::os::unix::fs::symlink(&real, rec.join("stock-ffx00.bin")).unwrap();
+            let dst2 = base.join("run/ffx00-stock-2.bin");
+            assert!(stage_usb_stock_toob_fallback(&usb, &dst2).is_none());
+            assert!(!dst2.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

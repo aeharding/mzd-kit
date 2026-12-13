@@ -23,6 +23,7 @@ MZD_SKIP_BOOT_MENU=0
 MZD_BOOT_MENU_PROBE_MS=0
 MZD_LIVE_USB_BOOT=0
 MZD_SKIP_P3_BOOT=0
+MZD_CONFIRM_INSTALL=0
 
 MZD_BOOT_DEV=""
 MZD_BOOT_DISK=""
@@ -135,6 +136,7 @@ parse_cmdline() {
     MZD_BOOT_MENU_PROBE_MS=0
     MZD_LIVE_USB_BOOT=0
     MZD_SKIP_P3_BOOT=0
+    MZD_CONFIRM_INSTALL=0
 
     [ -r "$cmdline_file" ] || return 0
     raw_cmd=$(cat "$cmdline_file" 2>/dev/null || true)
@@ -181,6 +183,9 @@ parse_cmdline() {
                 ;;
             mzd_boot.skip_p3=1)
                 MZD_SKIP_P3_BOOT=1
+                ;;
+            mzd_boot.confirm_install=1)
+                MZD_CONFIRM_INSTALL=1
                 ;;
             mzd_boot.menu_probe_ms=*)
                 val="${tok#*=}"
@@ -287,7 +292,7 @@ ensure_direct_ibc_cmdline() {
     edc_has_ibc=0
     for edc_tok in $1; do
         case "$edc_tok" in
-            mzd_boot.live_usb=1|mzd_boot.stock_pid1=1|mzd_boot.skip_p3=1) continue ;;
+            mzd_boot.live_usb=1|mzd_boot.stock_pid1=1|mzd_boot.skip_p3=1|mzd_boot.confirm_install=1) continue ;;
             mzd.direct_ibc=1|greenlight.direct_ibc=1) edc_has_ibc=1 ;;
         esac
         if [ -n "$edc_out" ]; then
@@ -321,12 +326,14 @@ maybe_run_pending_stock_pid1_helper() {
     if [ -f "${ph_run_dir}/p3-booted" ] && [ ! -L "${ph_run_dir}/p3-booted" ]; then
         return 0
     fi
-    # 0 ms no-op on internal Direct-IBC Fast-Boot unless explicitly requested via mzd_boot.stock_pid1=1.
+    # 0 ms no-op on internal Direct-IBC Fast-Boot or direct `confirm_install` menu boots
+    # unless explicitly requested via `mzd_boot.stock_pid1=1`.
     ph_forced_pid1=0
     if [ -r "$ph_cmdfile" ]; then
         ph_cl=$(cat "$ph_cmdfile" 2>/dev/null || true)
         case " $ph_cl " in
             *" mzd_boot.stock_pid1=1 "*) ph_forced_pid1=1 ;;
+            *" mzd_boot.confirm_install=1 "*) return 0 ;;
             *" mzd.direct_ibc=1 "*|*" greenlight.direct_ibc=1 "*) return 0 ;;
         esac
     fi
@@ -612,12 +619,20 @@ maybe_run_pending_stock_pid1_helper() {
 
 # Early-boot Commander-only `mzd-boot menu` hook (0 ms DRM overhead on normal Fast-Boot).
 # Runs strictly BEFORE `mzdd` starts so there is zero SPI/WDI/LVDS/DRM contention.
-# Usage: maybe_run_early_boot_menu [mzd_boot_bin] [stock_img] [drm_node] [marker_dir]
+# Supports three explicit triggers in priority order:
+#   1. `/proc/cmdline` `mzd_boot.confirm_install=1` (Stock Mazda Connect 1-screen Install handoff)
+#   2. One-shot `mmcblk0p3:/mzd-boot/next-action` (`menu` | `confirm-install` | `confirm-restore`,
+#      immediately unlinked + synced BEFORE launching `mzd-boot` so power cuts never boot-loop!)
+#   3. Normal early-boot `--check-trigger` (Commander `Back` held or Live-USB bundle)
+# Usage: maybe_run_early_boot_menu [mzd_boot_bin] [stock_img] [drm_node] [marker_dir] [p3_dev] [p3_mnt]
 maybe_run_early_boot_menu() {
     mb_bin="${1:-/bin/mzd-boot}"
     mb_stock="${2:-/lib/stock/ffx00-stock.bin}"
     mb_drm="${3:-}"
     mb_run_dir="${4:-/run/mzd-boot}"
+    mb_p3_dev="${5:-/dev/mmcblk0p3}"
+    mb_p3_mnt_cfg="${6:-/mnt/p3}"
+    mb_p3_dir_mode="${MZD_P3_DIR_MODE:-0}"
 
     if [ "$MZD_SKIP_BOOT_MENU" = "1" ]; then
         return 0
@@ -628,43 +643,95 @@ maybe_run_early_boot_menu() {
     if [ ! -x "$mb_bin" ] || [ -L "$mb_bin" ]; then
         return 0
     fi
-    if [ "$MZD_BOOT_MENU_PROBE_MS" -gt 0 ] 2>/dev/null; then
-        if ! "$mb_bin" menu --check-trigger --probe-ms "$MZD_BOOT_MENU_PROBE_MS" >/dev/null 2>&1; then
-            return 0
+
+    mb_initial_screen=""
+    mb_p3_mnt=""
+    mb_p3_mounted=0
+    mb_p3_avail=0
+    mb_bs_arg=""
+
+    if [ "$MZD_CONFIRM_INSTALL" = "1" ]; then
+        mb_initial_screen="confirm-install"
+    fi
+
+    if [ "$mb_p3_dir_mode" = "1" ]; then
+        if [ -d "$mb_p3_mnt_cfg" ] && [ ! -L "$mb_p3_mnt_cfg" ]; then
+            mb_p3_mnt="$mb_p3_mnt_cfg"
+            mb_p3_avail=1
         fi
-    else
-        if ! "$mb_bin" menu --check-trigger >/dev/null 2>&1; then
+    elif [ -b "$mb_p3_dev" ] && [ ! -L "$mb_p3_dev" ]; then
+        mkdir -p "$mb_p3_mnt_cfg" 2>/dev/null || true
+        if mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev "$mb_p3_dev" "$mb_p3_mnt_cfg" 2>/dev/null; then
+            mb_p3_mnt="$mb_p3_mnt_cfg"
+            mb_p3_mounted=1
+            mb_p3_avail=1
+        fi
+    fi
+
+    if [ "$mb_p3_avail" -eq 1 ]; then
+        mb_next_file="${mb_p3_mnt}/mzd-boot/next-action"
+        if [ -e "$mb_next_file" ] || [ -L "$mb_next_file" ]; then
+            mb_next_val=""
+            if [ -f "$mb_next_file" ] && [ ! -L "$mb_next_file" ]; then
+                IFS= read -r mb_next_raw < "$mb_next_file" 2>/dev/null || mb_next_raw=""
+                mb_next_val=$(printf '%s' "$mb_next_raw" | tr -d ' \t\r\n')
+            fi
+            # Consume one-shot intent file IMMEDIATELY before launching mzd-boot (crash-loop proof).
+            if [ "$mb_p3_mounted" -eq 1 ]; then
+                if mount -o remount,rw,noatime,nodiratime,sync "$mb_p3_mnt" 2>/dev/null; then
+                    rm -f "$mb_next_file" 2>/dev/null || true
+                    sync 2>/dev/null || true
+                    mount -o remount,ro "$mb_p3_mnt" 2>/dev/null || true
+                fi
+            else
+                rm -f "$mb_next_file" 2>/dev/null || true
+            fi
+            if [ -z "$mb_initial_screen" ]; then
+                case "$mb_next_val" in
+                    menu|confirm-install|confirm-restore)
+                        mb_initial_screen="$mb_next_val"
+                        ;;
+                esac
+            fi
+        fi
+        if [ -f "${mb_p3_mnt}/mzd-boot/boot-state.toml" ] && [ ! -L "${mb_p3_mnt}/mzd-boot/boot-state.toml" ]; then
+            mb_bs_arg="${mb_p3_mnt}/mzd-boot/boot-state.toml"
+        fi
+    fi
+
+    if [ -z "$mb_initial_screen" ]; then
+        mb_trig_ok=0
+        if [ "$MZD_BOOT_MENU_PROBE_MS" -gt 0 ] 2>/dev/null; then
+            if "$mb_bin" menu --check-trigger --probe-ms "$MZD_BOOT_MENU_PROBE_MS" >/dev/null 2>&1; then
+                mb_trig_ok=1
+            fi
+        else
+            if "$mb_bin" menu --check-trigger >/dev/null 2>&1; then
+                mb_trig_ok=1
+            fi
+        fi
+        if [ "$mb_trig_ok" -ne 1 ]; then
+            [ "$mb_p3_mounted" -eq 1 ] && umount "$mb_p3_mnt" 2>/dev/null || true
             return 0
         fi
     fi
 
     mkdir -p "$mb_run_dir" 2>/dev/null || true
-    mb_p3_mnt=""
-    mb_bs_arg=""
-    if [ -b /dev/mmcblk0p3 ] && [ ! -L /dev/mmcblk0p3 ]; then
-        mkdir -p /mnt/p3 2>/dev/null || true
-        if mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev /dev/mmcblk0p3 /mnt/p3 2>/dev/null; then
-            mb_p3_mnt="/mnt/p3"
-            if [ -f /mnt/p3/mzd-boot/boot-state.toml ] && [ ! -L /mnt/p3/mzd-boot/boot-state.toml ]; then
-                mb_bs_arg="/mnt/p3/mzd-boot/boot-state.toml"
-            fi
-        fi
-    fi
+    set -- "$mb_bin" menu
+    [ -n "$mb_initial_screen" ] && set -- "$@" --initial-screen "$mb_initial_screen"
+    [ -n "$mb_bs_arg" ] && set -- "$@" --boot-state "$mb_bs_arg"
+    set -- "$@" --stock-toob "$mb_stock"
+    [ -n "$mb_drm" ] && set -- "$@" --drm-device "$mb_drm"
     mb_rc=0
-    if [ -n "$mb_drm" ] && [ -n "$mb_bs_arg" ]; then
-        "$mb_bin" menu --boot-state "$mb_bs_arg" --stock-toob "$mb_stock" --drm-device "$mb_drm" || mb_rc=$?
-    elif [ -n "$mb_drm" ]; then
-        "$mb_bin" menu --stock-toob "$mb_stock" --drm-device "$mb_drm" || mb_rc=$?
-    elif [ -n "$mb_bs_arg" ]; then
-        "$mb_bin" menu --boot-state "$mb_bs_arg" --stock-toob "$mb_stock" || mb_rc=$?
-    else
-        "$mb_bin" menu --stock-toob "$mb_stock" || mb_rc=$?
-    fi
-    if [ -n "$mb_p3_mnt" ]; then
+    "$@" || mb_rc=$?
+    if [ "$mb_p3_mounted" -eq 1 ]; then
         umount "$mb_p3_mnt" 2>/dev/null || true
     fi
     if [ "$mb_rc" -eq 0 ]; then
         : > "${mb_run_dir}/menu-ran" 2>/dev/null || true
+        if [ "$MZD_CONFIRM_INSTALL" = "1" ] && [ "$mb_p3_avail" -eq 1 ]; then
+            MZD_LIVE_USB_BOOT=0
+        fi
     fi
     return 0
 }

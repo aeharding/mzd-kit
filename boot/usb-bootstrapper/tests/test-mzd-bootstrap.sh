@@ -1723,7 +1723,10 @@ OUT_P4_INST_A=$(
 assert_contains "$OUT_P4_INST_A" "OEM_PROMPT_DONE: action=install mode=live-usb status=ok" "Phase 4 Install (Mode A): installs hook & passes verify"
 assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Install (Mode A): triggers single reboot into OS"
 
-# 9c-6: Install (Mode-B Split-TOOB with option-a2-ffx00) -> inspect + preflight + 512 B factory backup + zImage+DTB splice + action.env (EMBED_STOCK=1, MZF1 boot1) + reboot!
+# 9c-6: Install (Stock -> standalone `mzd-boot` handoff with `option-a2-ffx00` / Path A payload):
+# ZERO car flash writes on Stock! Snapshots read-only `MZD_RECOVERY/stock-ffx00.bin` (0..=7,783),
+# writes NO `journal.toml` and NO `pending-pid1.env`, and boots straight into standalone `mzd-boot`'s
+# `Install <Name>?` confirm screen via `mzd-carrier boot --extra-cmdline mzd_boot.confirm_install=1`!
 mkdir -p "$P4_USB/boot"
 P4_MOCK_FFX00="$TMP_ROOT/p4-mock-ffx00.bin"
 P4_MOCK_BOOT1="$TMP_ROOT/p4-mock-boot1.bin"
@@ -1744,7 +1747,6 @@ open(ffx_path, "wb").write(s0)
 open(b1_path, "wb").write(b"\x00" * 4096)
 PY
 
-P4_ENV_CAPTURE="$TMP_ROOT/p4-action-env.capture"
 cat > "$P4_USB/option-a2-ffx00" << EOF
 #!/bin/sh
 printf 'A2: %s\n' "\$*" >> "$P4_A2_LOG"
@@ -1754,33 +1756,31 @@ case "\${1:-}" in
         echo "  entry[0]: type=0 payload_bytes=2000000 start_sector=1 num_sectors=4000 end_excl=4001"
         exit 0
         ;;
-    preflight)
-        echo "PREFLIGHT_OK: clean_canvas=1"
-        exit 0
-        ;;
-    flash-helper-exec)
-        shift
-        while [ \$# -gt 0 ]; do
-            if [ "\$1" = "--action-env" ] && [ -f "\$2" ]; then
-                cp -f "\$2" "$P4_ENV_CAPTURE"
-                # Verify spliced kernel length == 128 (zImage) + 40 (DTB) = 168 B!
-                kpath=\$(awk -F= '\$1 == "GL_FH_KERNEL_PATH" { print \$2 }' "\$2")
-                ksz=\$(wc -c < "\$kpath" | tr -d ' \t\r\n')
-                printf 'SPLICED_KERNEL_BYTES=%s\n' "\$ksz" >> "$P4_ENV_CAPTURE"
-            fi
-            shift
-        done
-        echo "GL_FLASH_HELPER_OK: action=update layout=split-toob embedded_stock=1 mzf1=1"
-        exit 0
-        ;;
 esac
 exit 0
 EOF
 chmod 755 "$P4_USB/option-a2-ffx00"
 
+P4_CONFIRM_CARRIER_LOG="$TMP_ROOT/p4-confirm-carrier.log"
+rm -f "$P4_CONFIRM_CARRIER_LOG"
+rm -rf "$P4_USB/MZD_RECOVERY"
+cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-confirm.bak"
+cat > "$P4_USB/mzd-carrier" << EOF
+#!/bin/sh
+if [ "\$1" = "verify" ]; then
+    echo "CARRIER_VERIFY_OK"
+    exit 0
+fi
+if [ "\$1" = "boot" ]; then
+    printf 'CARRIER_BOOT: %s\n' "\$*" > "${P4_CONFIRM_CARRIER_LOG}"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$P4_USB/mzd-carrier"
+
 : > "$P4_A2_LOG"
 : > "$P4_REBOOT_LOG"
-rm -f "$P4_USB/factory-sector0.bin" "$P4_ENV_CAPTURE"
 OUT_P4_INST_B=$(
     MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-ib" \
     MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-ib" \
@@ -1794,39 +1794,19 @@ OUT_P4_INST_B=$(
     MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
     sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
 )
-assert_contains "$OUT_P4_INST_B" "OEM_FACTORY_BACKUP: captured_512b" "Phase 4 Install (Mode B): captures 512 B factory Sector 0 backup"
-assert_contains "$OUT_P4_INST_B" "OEM_PROMPT_DONE: action=install mode=split-toob status=ok" "Phase 4 Install (Mode B): completes atomic Split-TOOB install"
-assert_eq "$(wc -c < "$P4_USB/factory-sector0.bin" | tr -d ' \t\r\n')" "512" "Phase 4 Install (Mode B): writes 512 B factory-sector0.bin backup onto USB"
-assert_contains "$(cat "$P4_ENV_CAPTURE")" "GL_FH_EMBED_STOCK=1" "Phase 4 Install (Mode B): enforces mandatory GL_FH_EMBED_STOCK=1"
-assert_contains "$(cat "$P4_ENV_CAPTURE")" "GL_FH_OS_NAME=Greenlight 0.5.0" "Phase 4 Install (Mode B): passes sanitized <Name> <Version> to flash-helper"
-assert_contains "$(cat "$P4_ENV_CAPTURE")" "GL_FH_BOOT1_PATH=$P4_MOCK_BOOT1" "Phase 4 Install (Mode B): wires boot1 MZF1 anchor path"
-assert_contains "$(cat "$P4_ENV_CAPTURE")" "SPLICED_KERNEL_BYTES=168" "Phase 4 Install (Mode B): splices plain zImage (128B) + DTB (40B) = 168B"
-assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Install (Mode B): triggers single reboot into installed OS"
+assert_contains "$OUT_P4_INST_B" "OEM_STOCK_SNAPSHOT: captured_ro_0_7783" "Phase 4 Install: snapshots read-only Stock 0..=7,783 image before kexec"
+assert_contains "$OUT_P4_INST_B" "OEM_PROMPT_DONE: action=install mode=mzd-boot-confirm status=ok writes=0" "Phase 4 Install: routes directly to standalone mzd-boot confirm (0 car writes)"
+assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--extra-cmdline mzd_boot.confirm_install=1" "Phase 4 Install: passes --extra-cmdline mzd_boot.confirm_install=1 to mzd-carrier boot"
+assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--quiesce-mount " "Phase 4 Install: passes --quiesce-mount on USB dir"
+if [ -f "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] && [ ! -e "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] && [ ! -e "$P4_USB/MZD_RECOVERY/journal.toml" ]; then
+    pass "Phase 4 Install: stages stock-ffx00.bin only (zero journal.toml, zero pending-pid1.env)"
+else
+    fail "Phase 4 Install: unexpected MZD_RECOVERY state after confirm handoff!"
+fi
+assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Phase 4 Install: atomic kexec skips separate Stock reboot"
 
-# 9c-6b (P2-1): Sharing USB stick with Car A's factory-sector0.bin on a fresh Stock Car B captures Car B's fresh Sector 0!
-python3 -B - "$P4_USB/factory-sector0.bin" << 'PY'
-import sys
-car_a = bytearray(512)
-car_a[0:4] = b"TOOB"
-car_a[8:12] = b"CARA"
-open(sys.argv[1], "wb").write(car_a)
-PY
-OUT_P4_CARB=$(
-    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-carb" \
-    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-carb" \
-    MZD_USB_PROMPT_MODE=oem \
-    MZD_USB_PROMPT_FOREGROUND=1 \
-    MZD_OEM_MOCK_CHOICE=install \
-    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
-    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00" \
-    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
-    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
-    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
-)
-assert_contains "$OUT_P4_CARB" "OEM_FACTORY_BACKUP: captured_512b" "Phase 4 Install (P2-1): fresh Stock Car B captures its own Sector 0 instead of reusing Car A's USB backup"
-
-# 9c-6c (P1-1): Real MZF1 boot1 recovery (+76 offset + SHA-256 verification) with torn Slot A -> healthy Slot B!
+# 9c-6c (P1-1): Real MZF1 boot1 recovery (+76 offset + SHA-256 verification) with torn Slot A -> healthy Slot B
+# splices verified factory Sector 0 into MZD_RECOVERY/stock-ffx00.bin on non-Stock ffx00!
 P4_MZF1_REF="$TMP_ROOT/p4-mzf1-ref-sector0.bin"
 P4_MZF1_BOOT1="$TMP_ROOT/p4-mzf1-torn-boot1.bin"
 python3 -B - "$P4_MZF1_REF" "$P4_MZF1_BOOT1" << 'PY'
@@ -1848,7 +1828,6 @@ rec[44:76] = s0_sha
 rec[76:588] = s0
 crc = zlib.crc32(rec[0:588]) & 0xffffffff
 rec[588:592] = struct.pack("<I", crc)
-# Slot A @ 1024 has torn byte inside factory_sector0 (must be rejected by SHA-256!); Slot B @ 3072 is valid!
 torn = bytearray(rec)
 torn[76 + 20] ^= 0xff
 boot1 = bytearray(8192)
@@ -1856,7 +1835,6 @@ boot1[1024:1024 + 592] = torn
 boot1[3072:3072 + 592] = rec
 open(b1_path, "wb").write(boot1)
 PY
-# Simulate already-installed Split-TOOB (end_excl=12000 > 7789) with NO factory-sector0.bin on USB
 P4_A2_UPG="$TMP_ROOT/p4-a2-upgrade-flag"
 : > "$P4_A2_UPG"
 cat > "$P4_USB/option-a2-ffx00" << EOF
@@ -1872,19 +1850,11 @@ case "\${1:-}" in
         fi
         exit 0
         ;;
-    preflight)
-        echo "PREFLIGHT_OK: clean_canvas=1"
-        exit 0
-        ;;
-    flash-helper-exec)
-        echo "GL_FLASH_HELPER_OK: action=update layout=split-toob embedded_stock=1 mzf1=1"
-        exit 0
-        ;;
 esac
 exit 0
 EOF
 chmod 755 "$P4_USB/option-a2-ffx00"
-rm -f "$P4_USB/factory-sector0.bin"
+rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/factory-sector0.bin"
 OUT_P4_MZF1=$(
     MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-mzf1" \
     MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-mzf1" \
@@ -1899,12 +1869,15 @@ OUT_P4_MZF1=$(
     sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
 )
 assert_contains "$OUT_P4_MZF1" "OEM_FACTORY_BACKUP: recovered_from_mzf1" "Phase 4 Install (P1-1): recovers factory Sector 0 from healthy MZF1 Slot B when Slot A is torn"
-if cmp -s "$P4_MZF1_REF" "$P4_USB/factory-sector0.bin"; then
-    pass "Phase 4 Install (P1-1): recovered MZF1 factory-sector0.bin matches exact 512 B reference (+76 offset + SHA-256)"
+dd if="$P4_USB/MZD_RECOVERY/stock-ffx00.bin" of="$TMP_ROOT/p4-spliced-s0.bin" bs=512 count=1 2>/dev/null
+if cmp -s "$P4_MZF1_REF" "$TMP_ROOT/p4-spliced-s0.bin"; then
+    pass "Phase 4 Install (P1-1): spliced MZF1 factory Sector 0 into stock-ffx00.bin matches exact 512 B reference (+76 offset + SHA-256)"
 else
-    fail "Phase 4 Install (P1-1): MZF1 factory-sector0.bin mismatch!"
+    fail "Phase 4 Install (P1-1): spliced MZF1 Sector 0 mismatch!"
 fi
 rm -f "$P4_A2_UPG"
+rm -rf "$P4_USB/MZD_RECOVERY"
+mv -f "$TMP_ROOT/p4-carrier-confirm.bak" "$P4_USB/mzd-carrier"
 
 # 9c-7: Detached setsid mode returns immediately without blocking jci-autoupdate & invokes Opera dbus-send!
 P4_DBUS_LOG="$TMP_ROOT/p4-dbus.log"
@@ -1978,7 +1951,8 @@ assert_contains "$OUT_P4_BIND_FAIL" "OEM_PROMPT_ABORT: tcpsvd_failed_to_bind" "P
 assert_eq "$(wc -l < "$P4_DBUS_LOG" | tr -d ' \t\r\n')" "0" "Phase 4 (P1-3): dead tcpsvd never sends Opera Navigate"
 assert_eq "$([ -d "$TMP_ROOT/p4-lock-bfail" ] && echo 1 || echo 0)" "0" "Phase 4 (P1-3): dead tcpsvd releases lock immediately"
 
-# 9c-9: Path A first-time install (rootfs/ + fresh car without p3) -> path-a-install + progress.json + single reboot
+# 9c-9 & 9c-10: Path A Install from Stock (BOTH first-time AND existing p3) routes cleanly to
+# standalone `mzd-boot` (`--extra-cmdline mzd_boot.confirm_install=1`) with ZERO flash writes on Stock!
 P4_MBR_IMG="$TMP_ROOT/p4-mock-mbr.bin"
 P4_P1_DIR="$TMP_ROOT/p4-mock-p1"
 P4_P3_DIR="$TMP_ROOT/p4-mock-p3"
@@ -1989,12 +1963,13 @@ cat > "$P4_USB/option-a2-ffx00" << EOF
 #!/bin/sh
 printf 'A2: %s\n' "\$*" >> "$P4_A2_LOG"
 case "\${1:-}" in
-    path-a-install)
-        echo "PATH_A_INSTALL_OK: resumed=none slot=a p3_start=3618816 p3_sectors=4065280 recovery_cleaned=1"
+    inspect)
+        echo "INSPECT_OK: bytes=22908928 sectors=44744 block_dev=0"
+        echo "  entry[0]: type=0 payload_bytes=2000000 start_sector=1 num_sectors=4000 end_excl=4001"
         exit 0
         ;;
-    path-a-swap)
-        echo "PATH_A_SWAP_OK: prev_slot=a target_slot=b default_os=custom mzd_boot_skipped=1"
+    path-a-install)
+        echo "PATH_A_INSTALL_OK: resumed=none slot=a p3_start=3618816 p3_sectors=4065280 recovery_cleaned=1"
         exit 0
         ;;
     path-a-uninstall)
@@ -2005,8 +1980,24 @@ esac
 exit 0
 EOF
 chmod 755 "$P4_USB/option-a2-ffx00"
+cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-pa.bak"
+cat > "$P4_USB/mzd-carrier" << EOF
+#!/bin/sh
+if [ "\$1" = "verify" ]; then
+    echo "CARRIER_VERIFY_OK"
+    exit 0
+fi
+if [ "\$1" = "boot" ]; then
+    printf 'CARRIER_BOOT: %s\n' "\$*" > "${P4_CONFIRM_CARRIER_LOG}"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$P4_USB/mzd-carrier"
 : > "$P4_A2_LOG"
 : > "$P4_REBOOT_LOG"
+rm -f "$P4_CONFIRM_CARRIER_LOG"
+rm -rf "$P4_USB/MZD_RECOVERY"
 OUT_P4_PAI=$(
     MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-pai" \
     MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-pai" \
@@ -2023,16 +2014,18 @@ OUT_P4_PAI=$(
     MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
     sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
 )
-assert_contains "$OUT_P4_PAI" "OEM_PROMPT_DONE: action=install mode=path-a-install status=ok" "Phase 4 Path A: first-time install completes cleanly via option-a2-ffx00 path-a-install"
-assert_contains "$(cat "$P4_A2_LOG")" "A2: path-a-install --target $P4_MOCK_FFX00 --mbr-dev $P4_MBR_IMG" "Phase 4 Path A: passes ffx00 + mbr + scratch + rootfs + progress-file to path-a-install"
-assert_contains "$(cat "$P4_A2_LOG")" "--progress-file " "Phase 4 Path A: wires live --progress-file for Opera /ping progress updates"
-assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Path A: first-time install triggers single reboot"
+assert_contains "$OUT_P4_PAI" "OEM_PROMPT_DONE: action=install mode=mzd-boot-confirm status=ok writes=0" "Phase 4 Path A: first-time Stock Install jumps straight to standalone mzd-boot (0 car writes)"
+assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--extra-cmdline mzd_boot.confirm_install=1" "Phase 4 Path A: passes mzd_boot.confirm_install=1 for standalone Install confirm"
+if ! grep -Fq "path-a-install" "$P4_A2_LOG"; then
+    pass "Phase 4 Path A: never runs option-a2-ffx00 path-a-install inside live Stock"
+else
+    fail "Phase 4 Path A: unexpectedly ran option-a2-ffx00 path-a-install inside Stock!"
+fi
 
-# 9c-10: Path A thrash-free A/B OS swap (existing p3/mzd-boot/boot-state.toml) -> path-a-swap (0 p1/MBR touches!)
 mkdir -p "$P4_P3_DIR/mzd-boot"
 printf 'schema = 1\nactive_slot = "a"\n' > "$P4_P3_DIR/mzd-boot/boot-state.toml"
 : > "$P4_A2_LOG"
-: > "$P4_REBOOT_LOG"
+rm -f "$P4_CONFIRM_CARRIER_LOG"
 OUT_P4_PAS=$(
     MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-pas" \
     MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-pas" \
@@ -2049,9 +2042,15 @@ OUT_P4_PAS=$(
     MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
     sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
 )
-assert_contains "$OUT_P4_PAS" "OEM_PROMPT_DONE: action=install mode=path-a-swap status=ok" "Phase 4 Path A: existing mmcblk0p3 dispatches thrash-free path-a-swap"
-assert_contains "$(cat "$P4_A2_LOG")" "A2: path-a-swap --p3-dir $P4_P3_DIR" "Phase 4 Path A: path-a-swap targets inactive A/B slot without touching p1/MBR"
-assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Path A: A/B swap triggers single reboot"
+mv -f "$TMP_ROOT/p4-carrier-pa.bak" "$P4_USB/mzd-carrier"
+rm -rf "$P4_USB/MZD_RECOVERY"
+assert_contains "$OUT_P4_PAS" "OEM_PROMPT_DONE: action=install mode=mzd-boot-confirm status=ok writes=0" "Phase 4 Path A: existing mmcblk0p3 Stock Install also routes to standalone mzd-boot (0 Stock writes)"
+assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--extra-cmdline mzd_boot.confirm_install=1" "Phase 4 Path A: existing mmcblk0p3 passes mzd_boot.confirm_install=1"
+if ! grep -Fq "path-a-swap" "$P4_A2_LOG"; then
+    pass "Phase 4 Path A: never runs option-a2-ffx00 path-a-swap inside live Stock"
+else
+    fail "Phase 4 Path A: unexpectedly ran option-a2-ffx00 path-a-swap inside Stock!"
+fi
 
 # 9c-11: MZD_RECOVERY/ Stock automatic resume detection (both scratch-only Uninstall resume & Install resume + /ping progress!)
 P4_REC_USB="$TMP_ROOT/p4-recovery-only-usb"
@@ -2219,27 +2218,10 @@ else
     fail "Phase 4 Try (P1-1): rc=$TRY_FAIL_RC saw_rebooting=$([ -e "$P4_TRY_FAIL_MARKER" ] && echo yes || echo no)"
 fi
 
-# P0-2: Live-Stock Path A Install routes via Stock 3.0.35 PID-1 Flash-Helper handoff
-# (`MZD_RECOVERY/{stock-ffx00.bin,install-zImage.dtb,pending-pid1.env}` + `mzd-carrier boot --quiesce-mount`)
-# instead of unmounting `/tmp/mnt/resources` inside live JCI (`gracenote_server` / `sm.conf:234`!).
-mkdir -p "$P4_USB/rootfs/bin"
-printf 'ok\n' > "$P4_USB/rootfs/bin/init"
+# P0-2 / Phase 5 P1+P2: Interrupted `MZD_RECOVERY/journal.toml` Stock auto-resume routes via
+# Stock 3.0.35 PID-1 Flash-Helper (`mzd-carrier boot --extra-cmdline mzd_boot.stock_pid1=1`)
+# with FAT32 `rootfs.tar` + `SHA256SUMS` + dedicated slim `mzd_boot_initramfs` + pre-verified digests!
 P4_PID1_CARRIER_LOG="$TMP_ROOT/p4-pid1-carrier.log"
-rm -f "$P4_PID1_CARRIER_LOG" "$P4_USB/MZD_RECOVERY/pending-pid1.env" "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" "$P4_USB/MZD_RECOVERY/install-zImage.dtb"
-cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-pid1.bak"
-cat > "$P4_USB/mzd-carrier" << EOF
-#!/bin/sh
-if [ "\$1" = "verify" ]; then
-    echo "CARRIER_VERIFY_OK"
-    exit 0
-fi
-if [ "\$1" = "boot" ]; then
-    echo "CARRIER_BOOT_PID1: \$*" > "${P4_PID1_CARRIER_LOG}"
-    exit 0
-fi
-exit 1
-EOF
-chmod +x "$P4_USB/mzd-carrier"
 P4_PID1_FFX="$TMP_ROOT/p4-pid1-ffx00.img"
 P4_PID1_MBR="$TMP_ROOT/p4-pid1-mbr.img"
 P4_PID1_P1="$TMP_ROOT/p4-pid1-p1"
@@ -2247,40 +2229,7 @@ P4_PID1_P3="$TMP_ROOT/p4-pid1-p3"
 mkdir -p "$P4_PID1_P1" "$P4_PID1_P3"
 dd if=/dev/zero of="$P4_PID1_FFX" bs=512 count=7784 2>/dev/null
 dd if=/dev/zero of="$P4_PID1_MBR" bs=512 count=1 2>/dev/null
-OUT_P4_PID1=$(
-    MZD_OEM_MOCK_CHOICE=install \
-    MZD_OEM_MOCK_MOVING=0 \
-    MZD_OEM_PID1_HANDOFF=1 \
-    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
-    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
-    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
-    MZD_OEM_P1_DIR="$P4_PID1_P1" \
-    MZD_OEM_P3_DIR="$P4_PID1_P3" \
-    sh "$OEM_SH" \
-        --usb-dir "$P4_USB" \
-        --root "$P4_ROOT_E2E" \
-        --prompt-js "$OEM_JS" 2>&1
-)
-mv -f "$TMP_ROOT/p4-carrier-pid1.bak" "$P4_USB/mzd-carrier"
-assert_contains "$OUT_P4_PID1" "OEM_PROMPT_DONE: action=install mode=path-a-pid1-handoff status=ok" "Phase 4 Path A (P0-2): live Stock install routes via PID-1 handoff"
-if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
-    && grep -Fxq "ACTION=path-a-install" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Fxq "ROOTFS_REL=rootfs" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Fxq "KERNEL_DTB_REL=MZD_RECOVERY/install-zImage.dtb" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Eq '^CMDLINE=.*direct_ibc=1' "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && [ -s "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] \
-    && [ -s "$P4_USB/MZD_RECOVERY/install-zImage.dtb" ] \
-    && grep -Fq -- "--quiesce-mount $P4_USB" "$P4_PID1_CARRIER_LOG" \
-    && grep -Fq -- "--extra-cmdline mzd_boot.stock_pid1=1" "$P4_PID1_CARRIER_LOG"; then
-    pass "Phase 4 Path A (P0-2/P1-2): PID-1 handoff staged stock-ffx00.bin, spliced kernel, direct_ibc pending-pid1.env & invoked mzd-carrier boot --extra-cmdline mzd_boot.stock_pid1=1"
-else
-    fail "Phase 4 Path A (P0-2/P1-2): PID-1 handoff artifacts or carrier invocation missing!"
-fi
-rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs"
 
-# Phase 5 P2: Single-FAT32-stick `rootfs.tar` + `SHA256SUMS` MUST route via PID-1 handoff with
-# `ROOTFS_REL=rootfs.tar` AND `ROOTFS_SHA256=<64-hex>`!
 printf 'USTAR-ROOTFS-PLACEHOLDER' > "$P4_USB/rootfs.tar"
 if command -v sha256sum >/dev/null 2>&1; then
     P4_RFTAR_SHA=$(sha256sum "$P4_USB/rootfs.tar" | awk '{print $1}')
@@ -2288,50 +2237,14 @@ else
     P4_RFTAR_SHA=$(shasum -a 256 "$P4_USB/rootfs.tar" | awk '{print $1}')
 fi
 printf '%s  rootfs.tar\n' "$P4_RFTAR_SHA" > "$P4_USB/SHA256SUMS"
-rm -f "$P4_PID1_CARRIER_LOG"
-cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-rftar.bak"
-cat > "$P4_USB/mzd-carrier" << EOF
-#!/bin/sh
-if [ "\$1" = "verify" ]; then
-    echo "CARRIER_VERIFY_OK"
-    exit 0
-fi
-if [ "\$1" = "boot" ]; then
-    echo "CARRIER_BOOT_RFTAR: \$*" > "${P4_PID1_CARRIER_LOG}"
-    exit 0
-fi
-exit 1
-EOF
-chmod +x "$P4_USB/mzd-carrier"
-OUT_P4_RFTAR=$(
-    MZD_OEM_MOCK_CHOICE=install \
-    MZD_OEM_MOCK_MOVING=0 \
-    MZD_OEM_PID1_HANDOFF=1 \
-    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
-    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
-    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
-    MZD_OEM_P1_DIR="$P4_PID1_P1" \
-    MZD_OEM_P3_DIR="$P4_PID1_P3" \
-    sh "$OEM_SH" \
-        --usb-dir "$P4_USB" \
-        --root "$P4_ROOT_E2E" \
-        --prompt-js "$OEM_JS" 2>&1
-)
-mv -f "$TMP_ROOT/p4-carrier-rftar.bak" "$P4_USB/mzd-carrier"
-assert_contains "$OUT_P4_RFTAR" "OEM_PROMPT_DONE: action=install mode=path-a-pid1-handoff status=ok" "Phase 5 P2: FAT32 rootfs.tar install routes via PID-1 handoff"
-if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
-    && grep -Fxq "ROOTFS_REL=rootfs.tar" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Fxq "ROOTFS_SHA256=${P4_RFTAR_SHA}" "$P4_USB/MZD_RECOVERY/pending-pid1.env"; then
-    pass "Phase 5 P2: PID-1 handoff stages ROOTFS_REL=rootfs.tar + ROOTFS_SHA256 from SHA256SUMS"
-else
-    fail "Phase 5 P2: missing ROOTFS_REL=rootfs.tar or ROOTFS_SHA256 in pending-pid1.env"
-fi
-
-# Phase 5 P1 + P0: Single-stick Path A USB declaring separate `mzd_boot_initramfs` MUST stage
-# `INITRAMFS_REL=<mzd_boot_initramfs>`, `INITRAMFS_SHA256=<mb_sha>`, and `KERNEL_DTB_SHA256=<spliced_sha>`
-# into `pending-pid1.env` (keeping `initramfs` exclusively for Live-USB `Try`!).
 rm -rf "$P4_USB/MZD_RECOVERY"
+mkdir -p "$P4_USB/MZD_RECOVERY"
+cat > "$P4_USB/MZD_RECOVERY/journal.toml" << 'EOF'
+schema = 1
+operation = "install"
+stage = "install_mbr_patched"
+os_name = "Greenlight 0.5.0"
+EOF
 cp -f "$P4_USB/cmu-boot.toml" "$TMP_ROOT/p4-manifest-mbir.bak"
 printf 'SLIM_MZD_BOOT_INITRAMFS_BYTES' > "$P4_USB/boot/mzd-boot-initramfs.cpio.zst"
 if command -v sha256sum >/dev/null 2>&1; then
@@ -2360,6 +2273,7 @@ awk -v mb_sha="$P4_MBIR_SHA" '
         }
     }
 ' "$TMP_ROOT/p4-manifest-mbir.bak" > "$P4_USB/cmu-boot.toml"
+rm -f "$P4_PID1_CARRIER_LOG"
 cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-mbir.bak"
 cat > "$P4_USB/mzd-carrier" << EOF
 #!/bin/sh
@@ -2368,14 +2282,14 @@ if [ "\$1" = "verify" ]; then
     exit 0
 fi
 if [ "\$1" = "boot" ]; then
-    echo "CARRIER_BOOT_MBIR: \$*" > "${P4_PID1_CARRIER_LOG}"
+    echo "CARRIER_BOOT_RESUME_PID1: \$*" > "${P4_PID1_CARRIER_LOG}"
     exit 0
 fi
 exit 1
 EOF
 chmod +x "$P4_USB/mzd-carrier"
 OUT_P4_MBIR=$(
-    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_MOCK_CHOICE=resume \
     MZD_OEM_MOCK_MOVING=0 \
     MZD_OEM_PID1_HANDOFF=1 \
     MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
@@ -2396,14 +2310,21 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     P4_KDTB_SHA=$(shasum -a 256 "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
 fi
-assert_contains "$OUT_P4_MBIR" "OEM_PROMPT_DONE: action=install mode=path-a-pid1-handoff status=ok" "Phase 5 P1: single-stick mzd_boot_initramfs routes via PID-1 handoff"
+assert_contains "$OUT_P4_MBIR" "OEM_PROMPT_DONE: action=resume op=install mode=pid1-handoff status=ok" "Phase 5 Resume PID-1: interrupted install journal routes via PID-1 handoff"
 if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
+    && grep -Fxq "ACTION=path-a-install" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && grep -Fxq "ROOTFS_REL=rootfs.tar" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && grep -Fxq "ROOTFS_SHA256=${P4_RFTAR_SHA}" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
     && grep -Fxq "INITRAMFS_REL=boot/mzd-boot-initramfs.cpio.zst" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
     && grep -Fxq "INITRAMFS_SHA256=${P4_MBIR_SHA}" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Fxq "KERNEL_DTB_SHA256=${P4_KDTB_SHA}" "$P4_USB/MZD_RECOVERY/pending-pid1.env"; then
-    pass "Phase 5 P1+P0: pending-pid1.env uses mzd_boot_initramfs + pre-verified INITRAMFS_SHA256 + KERNEL_DTB_SHA256"
+    && grep -Fxq "KERNEL_DTB_SHA256=${P4_KDTB_SHA}" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && grep -Eq '^CMDLINE=.*direct_ibc=1' "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && [ -s "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] \
+    && grep -Fq -- "--quiesce-mount $P4_USB" "$P4_PID1_CARRIER_LOG" \
+    && grep -Fq -- "--extra-cmdline mzd_boot.stock_pid1=1" "$P4_PID1_CARRIER_LOG"; then
+    pass "Phase 5 Resume PID-1: pending-pid1.env stages rootfs.tar + mzd_boot_initramfs + pre-verified digests + mzd_boot.stock_pid1=1"
 else
-    fail "Phase 5 P1+P0: pending-pid1.env missing mzd_boot_initramfs or pre-verified digests ($(cat "$P4_USB/MZD_RECOVERY/pending-pid1.env" 2>/dev/null))"
+    fail "Phase 5 Resume PID-1: pending-pid1.env missing required fields ($(cat "$P4_USB/MZD_RECOVERY/pending-pid1.env" 2>/dev/null))"
 fi
 rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs.tar" "$P4_USB/SHA256SUMS" "$P4_USB/boot/mzd-boot-initramfs.cpio.zst"
 
@@ -2655,8 +2576,9 @@ rev.pump();
 assert.strictEqual(rev.sentMmui.length, 0);
 assert.strictEqual(rev.dialogs.length, 0);
 
-// 2. CarPlay foreground -> cancels ocCarPlay, dispatches Global.IntentHome, then opens 3-button OEM Dialog3Ctrl!
-const cp = runScenario({ initialApp: "carplay", initialCtxt: "CarPlayUI", browserShown: false, reclaimSucceeds: true });
+// 2. CarPlay foreground -> cancels ocCarPlay, dispatches Global.IntentHome, then opens 1-screen 3-button OEM Dialog3Ctrl!
+// Clicking Install directly skips Stock's redundant Step-2 confirm and jumps straight to standalone mzd-boot!
+const cp = runScenario({ initialApp: "carplay", initialCtxt: "CarPlayUI", browserShown: false, reclaimSucceeds: true, installMode: "mzd-boot-confirm" });
 assert.strictEqual(cp.getOcCancelled(), 1);
 assert.deepStrictEqual(cp.sentMmui[0], ["common", "Global.IntentHome"]);
 cp.pump();
@@ -2667,31 +2589,29 @@ assert.strictEqual(cp.dialogs[0].props.buttonConfig.button1.label, "Cancel");
 assert.strictEqual(cp.dialogs[0].props.buttonConfig.button2.label, "Try");
 assert.strictEqual(cp.dialogs[0].props.buttonConfig.button3.label, "Install");
 
-// Commander knob: cw (Try) -> cw (Install) -> select -> 2-step Confirm Install (Cancel focus 0) -> goBack -> back to 3-button!
+// Commander knob: cw (Try) -> cw (Install) -> select -> directly dispatches a=install & shows "Starting installer..." (zero Step-2 confirm)!
 cp.fw.common.handleControllerEvent("cw");
-cp.fw.common.handleControllerEvent("cw");
-cp.fw.common.handleControllerEvent("select");
-cp.pump();
-assert.strictEqual(cp.dialogs.length, 2);
-assert.strictEqual(cp.dialogs[1].props.title, "Install Greenlight 0.5.0?");
-assert.strictEqual(cp.dialogs[1].props.initialFocus, 0);
-cp.fw.common.handleControllerEvent("goBack");
-cp.pump();
-assert.strictEqual(cp.dialogs.length, 3);
-assert.strictEqual(cp.dialogs[2].props.title, "Greenlight 0.5.0 on USB");
-
-// Navigate to Install -> Confirm Install -> cw (Install) -> select -> full-screen blocking Progress!
-cp.fw.common.handleControllerEvent("cw");
-cp.fw.common.handleControllerEvent("cw");
-cp.fw.common.handleControllerEvent("select");
-cp.pump();
 cp.fw.common.handleControllerEvent("cw");
 cp.fw.common.handleControllerEvent("select");
 assert.strictEqual(cp.getActive().props.contentStyle, "style27");
 assert.strictEqual(cp.getActive().props.fullScreen, true);
-assert.strictEqual(cp.getActive().props.text1, "Installing Greenlight 0.5.0...");
-assert.strictEqual(cp.getActive().props.text2, "Do not turn off the car or remove USB/SD.");
+assert.strictEqual(cp.getActive().props.text1, "Starting installer...");
+assert.strictEqual(cp.getActive().props.text2, "Do not remove the USB drive.");
 assert(cp.requests.some((u) => u.includes("/choose?t=abcdef0123456789abcdef0123456789&a=install&m=0")));
+
+// 2b. Mode-A live-usb hook-only install still keeps 2-step confirm + goBack restore!
+const lv = runScenario({ installMode: "live-usb" });
+lv.fw.common.handleControllerEvent("cw");
+lv.fw.common.handleControllerEvent("cw");
+lv.fw.common.handleControllerEvent("select");
+lv.pump();
+assert.strictEqual(lv.dialogs.length, 2);
+assert.strictEqual(lv.dialogs[1].props.title, "Install Greenlight 0.5.0?");
+assert.strictEqual(lv.dialogs[1].props.initialFocus, 0);
+lv.fw.common.handleControllerEvent("goBack");
+lv.pump();
+assert.strictEqual(lv.dialogs.length, 3);
+assert.strictEqual(lv.dialogs[2].props.title, "Greenlight 0.5.0 on USB");
 
 // 3. Commander goBack on 3-button prompt -> sends cancel & restores common.handleControllerEvent!
 const can = runScenario({ initialApp: "androidauto", initialCtxt: "AndroidAutoUI", browserShown: false, reclaimSucceeds: true, osName: "<unnamed>" });
@@ -2705,12 +2625,10 @@ assert(can.requests.some((u) => u.includes("&a=cancel&m=0")));
 // 4. Moving refusal from backend -> releases blocking progress & shows OEM OK notice!
 const mov = runScenario({
   moving: true,
+  installMode: "mzd-boot-confirm",
   httpReply: () => ({ ok: false, title: "Vehicle must be parked", message: "Stop the car and shift into Park before installing." })
 });
 mov.fw.common.handleControllerEvent("cw");
-mov.fw.common.handleControllerEvent("cw");
-mov.fw.common.handleControllerEvent("select");
-mov.pump();
 mov.fw.common.handleControllerEvent("cw");
 mov.fw.common.handleControllerEvent("select");
 mov.pump();
@@ -2720,6 +2638,7 @@ assert.strictEqual(mov.getActive().props.buttonConfig.button1.label, "OK");
 // 5 (P1-2): Latching rebooting:true prevents false error dialog when Stock init shuts down tcpsvd!
 let pingStep = 0;
 const reb = runScenario({
+  installMode: "mzd-boot-confirm",
   httpReply: (url) => {
     if (url.includes("/choose")) return { ok: true, choice: "install" };
     pingStep++;
@@ -2730,24 +2649,19 @@ const reb = runScenario({
 reb.fw.common.handleControllerEvent("cw");
 reb.fw.common.handleControllerEvent("cw");
 reb.fw.common.handleControllerEvent("select");
-reb.pump();
-reb.fw.common.handleControllerEvent("cw");
-reb.fw.common.handleControllerEvent("select");
 reb.tickPing(); // latches rebooting = true
 reb.tickPing(); // disconnect ignored
 reb.tickPing(); // disconnect ignored
 reb.pump();
 assert.strictEqual(reb.getActive().props.contentStyle, "style27");
-assert.strictEqual(reb.getActive().props.text1, "Installing Greenlight 0.5.0...");
+assert.strictEqual(reb.getActive().props.text1, "Starting installer...");
 
 // 6 (P2-4): Dead backend without rebooting:true shows error notice, and OK closes cleanly (never flashes dead menu)!
 const deadS = runScenario({
+  installMode: "mzd-boot-confirm",
   httpReply: (url) => (url.includes("/choose") ? { ok: true, choice: "install" } : null)
 });
 deadS.fw.common.handleControllerEvent("cw");
-deadS.fw.common.handleControllerEvent("cw");
-deadS.fw.common.handleControllerEvent("select");
-deadS.pump();
 deadS.fw.common.handleControllerEvent("cw");
 deadS.fw.common.handleControllerEvent("select");
 deadS.tickPing();
@@ -2758,11 +2672,12 @@ deadS.fw.common.handleControllerEvent("select"); // OK -> cleanup("session_ended
 deadS.pump();
 assert.strictEqual(deadS.getActive(), null);
 
-// 7 (Path A First-Time Install): ACC-shutoff guidance + live /ping progress.json updates setText2!
+// 7 (MZD_RECOVERY Resume): ACC-shutoff guidance + live /ping progress.json updates setText2!
 const pa = runScenario({
-  installMode: "path-a-install",
+  mode: "resume",
+  resumeOp: "install",
   httpReply: (url) => {
-    if (url.includes("/choose")) return { ok: true, choice: "install" };
+    if (url.includes("/choose")) return { ok: true, choice: "resume" };
     return {
       ok: true,
       alive: true,
@@ -2771,10 +2686,6 @@ const pa = runScenario({
     };
   }
 });
-pa.fw.common.handleControllerEvent("cw");
-pa.fw.common.handleControllerEvent("cw");
-pa.fw.common.handleControllerEvent("select");
-pa.pump();
 pa.fw.common.handleControllerEvent("cw");
 pa.fw.common.handleControllerEvent("select");
 assert(pa.getActive().props.text2.includes("Keep engine running, or press brake / open door every 5 min."));

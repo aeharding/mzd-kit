@@ -136,7 +136,10 @@ pub fn ensure_internal_fastboot_cmdline(raw: Option<&str>) -> String {
         .filter(|t| {
             !matches!(
                 *t,
-                "mzd_boot.live_usb=1" | "mzd_boot.stock_pid1=1" | "mzd_boot.skip_p3=1"
+                "mzd_boot.live_usb=1"
+                    | "mzd_boot.stock_pid1=1"
+                    | "mzd_boot.skip_p3=1"
+                    | "mzd_boot.confirm_install=1"
             )
         })
         .collect();

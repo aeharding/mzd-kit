@@ -201,6 +201,35 @@ impl UsbBundleInfo {
     }
 }
 
+/// Requested initial screen when launching standalone `mzd-boot menu`
+/// (`--initial-screen <menu|confirm-install|confirm-restore>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InitialScreen {
+    #[default]
+    Menu,
+    ConfirmInstall,
+    ConfirmRestore,
+}
+
+impl InitialScreen {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "menu" => Some(Self::Menu),
+            "confirm-install" => Some(Self::ConfirmInstall),
+            "confirm-restore" => Some(Self::ConfirmRestore),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Menu => "menu",
+            Self::ConfirmInstall => "confirm-install",
+            Self::ConfirmRestore => "confirm-restore",
+        }
+    }
+}
+
 /// Which top-level screen a confirmation modal returns to on `Cancel` / `Back`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReturnScreen {
@@ -208,6 +237,10 @@ pub enum ReturnScreen {
     Recovery,
     MainWithUsb,
     ParkedPopup,
+    /// Direct entry via `--initial-screen confirm-install|confirm-restore`:
+    /// `Cancel` / `Back` exits directly back to the caller's OS (`BootInstalled`
+    /// when a Path A OS is installed, or `BootStock` on first-time install from Stock).
+    ExitToCaller,
 }
 
 /// Active calm monochrome progress screen (`Screen 8` / `Screen 9` / `Screen 10`).
@@ -659,9 +692,46 @@ impl MenuState {
         }
     }
 
+    /// Apply a requested `--initial-screen` after initial USB/scratch settle.
+    /// Direct confirm screens (`ConfirmInstall` / `ConfirmRestore`) fall back cleanly to
+    /// `Main` / `MainWithUsb` when their prerequisite (USB bundle / stock backup) is absent.
+    pub fn apply_initial_screen(&mut self, initial: InitialScreen) {
+        match initial {
+            InitialScreen::Menu => {
+                if matches!(self.screen, Screen::Main { .. }) && self.usb.is_some() {
+                    self.screen = Screen::MainWithUsb { focus: 0 };
+                }
+            }
+            InitialScreen::ConfirmInstall => {
+                if self.usb.is_some() && self.allow_install {
+                    self.screen = Screen::ConfirmInstall {
+                        focus: 0,
+                        return_to: ReturnScreen::ExitToCaller,
+                    };
+                } else if self.usb.is_some() {
+                    self.screen = Screen::MainWithUsb { focus: 0 };
+                } else {
+                    self.screen = Screen::Main { focus: 0 };
+                }
+            }
+            InitialScreen::ConfirmRestore => {
+                if self.allow_uninstall {
+                    self.screen = Screen::ConfirmUninstall {
+                        focus: 0,
+                        return_to: ReturnScreen::ExitToCaller,
+                    };
+                } else if self.usb.is_some() {
+                    self.screen = Screen::MainWithUsb { focus: 0 };
+                } else {
+                    self.screen = Screen::Main { focus: 0 };
+                }
+            }
+        }
+    }
+
     fn return_to_screen(&mut self, target: ReturnScreen) {
         self.screen = match target {
-            ReturnScreen::Main => {
+            ReturnScreen::Main | ReturnScreen::ExitToCaller => {
                 if self.usb.is_some() {
                     Screen::MainWithUsb { focus: 0 }
                 } else {
@@ -682,6 +752,22 @@ impl MenuState {
             }
             ReturnScreen::ParkedPopup => Screen::ParkedPopup { focus: 0 },
         };
+    }
+
+    fn cancel_or_return(&mut self, target: ReturnScreen) -> MenuAction {
+        match target {
+            ReturnScreen::ExitToCaller => {
+                if self.is_first_time_install {
+                    MenuAction::BootStock
+                } else {
+                    MenuAction::BootInstalled
+                }
+            }
+            other => {
+                self.return_to_screen(other);
+                MenuAction::None
+            }
+        }
     }
 
     /// Apply one Commander/hotplug/timer event and return the resulting action (if any).
@@ -839,10 +925,7 @@ impl MenuState {
     fn handle_back(&mut self) -> MenuAction {
         match self.screen {
             Screen::ConfirmUninstall { return_to, .. }
-            | Screen::ConfirmInstall { return_to, .. } => {
-                self.return_to_screen(return_to);
-                MenuAction::None
-            }
+            | Screen::ConfirmInstall { return_to, .. } => self.cancel_or_return(return_to),
             Screen::ParkedPopup { .. } => MenuAction::Dismiss,
             Screen::Recovery {
                 focus, countdown_s, ..
@@ -920,8 +1003,7 @@ impl MenuState {
             }
             Screen::ConfirmUninstall { focus, return_to } => {
                 if focus == 0 || !self.uninstall_ready() {
-                    self.return_to_screen(return_to);
-                    MenuAction::None
+                    self.cancel_or_return(return_to)
                 } else {
                     self.screen = Screen::Progress {
                         kind: ProgressKind::Uninstalling,
@@ -934,8 +1016,7 @@ impl MenuState {
             }
             Screen::ConfirmInstall { focus, return_to } => {
                 if focus == 0 {
-                    self.return_to_screen(return_to);
-                    MenuAction::None
+                    self.cancel_or_return(return_to)
                 } else if let Some(usb) = self.usb.clone() {
                     let progress_kind = if self.is_first_time_install {
                         ProgressKind::FirstTimeInstall
@@ -950,8 +1031,7 @@ impl MenuState {
                     };
                     MenuAction::InstallUsb(Box::new(usb))
                 } else {
-                    self.return_to_screen(return_to);
-                    MenuAction::None
+                    self.cancel_or_return(return_to)
                 }
             }
             Screen::ParkedPopup { focus } => match focus {
@@ -1390,5 +1470,132 @@ mod tests {
         pop.handle_input(MenuInput::RotateCw);
         pop.handle_input(MenuInput::OkPress);
         assert_eq!(pop.row_count(), 2);
+    }
+
+    #[test]
+    fn initial_screen_direct_confirm_exit_to_caller_and_fallbacks() {
+        assert_eq!(InitialScreen::parse("menu"), Some(InitialScreen::Menu));
+        assert_eq!(
+            InitialScreen::parse("confirm-install"),
+            Some(InitialScreen::ConfirmInstall)
+        );
+        assert_eq!(
+            InitialScreen::parse("confirm-restore"),
+            Some(InitialScreen::ConfirmRestore)
+        );
+        assert_eq!(InitialScreen::parse("bogus"), None);
+
+        // 1. Direct confirm-install on Path A (p3 installed): Cancel & Back exit BootInstalled
+        let mut st_p3 = MenuState::new_main(
+            "v0.4.0",
+            Some("Greenlight"),
+            Some(sample_usb("MyOS 1.0")),
+            true,
+            true,
+        );
+        st_p3.apply_initial_screen(InitialScreen::ConfirmInstall);
+        assert_eq!(
+            st_p3.screen,
+            Screen::ConfirmInstall {
+                focus: 0,
+                return_to: ReturnScreen::ExitToCaller,
+            }
+        );
+        assert_eq!(
+            st_p3.handle_input(MenuInput::Back),
+            MenuAction::BootInstalled
+        );
+        assert_eq!(
+            st_p3.handle_input(MenuInput::OkPress),
+            MenuAction::BootInstalled
+        );
+        st_p3.handle_input(MenuInput::RotateCw);
+        assert!(matches!(
+            st_p3.handle_input(MenuInput::OkPress),
+            MenuAction::InstallUsb(_)
+        ));
+        assert!(matches!(
+            st_p3.screen,
+            Screen::Progress {
+                kind: ProgressKind::Installing,
+                ..
+            }
+        ));
+
+        // 2. Direct confirm-install first-time from Stock (!p3): Cancel & Back exit BootStock
+        let mut st_stock = MenuState::new_main(
+            "v0.4.0",
+            None,
+            Some(sample_usb("Greenlight 0.5.0")),
+            true,
+            false,
+        );
+        st_stock.is_first_time_install = true;
+        st_stock.apply_initial_screen(InitialScreen::ConfirmInstall);
+        assert_eq!(
+            st_stock.handle_input(MenuInput::Back),
+            MenuAction::BootStock
+        );
+        assert_eq!(
+            st_stock.handle_input(MenuInput::OkPress),
+            MenuAction::BootStock
+        );
+        st_stock.handle_input(MenuInput::RotateCw);
+        assert!(matches!(
+            st_stock.handle_input(MenuInput::OkPress),
+            MenuAction::InstallUsb(_)
+        ));
+        assert!(matches!(
+            st_stock.screen,
+            Screen::Progress {
+                kind: ProgressKind::FirstTimeInstall,
+                ..
+            }
+        ));
+
+        // 3. Direct confirm-install with no USB found -> falls back cleanly to Main Menu
+        let mut st_no_usb = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
+        st_no_usb.apply_initial_screen(InitialScreen::ConfirmInstall);
+        assert_eq!(st_no_usb.screen, Screen::Main { focus: 0 });
+
+        // 4. Direct confirm-restore on Path A: Cancel/Back -> BootInstalled; unlocks live on 3 GB USB
+        let mut st_res = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
+        st_res.apply_initial_screen(InitialScreen::ConfirmRestore);
+        assert_eq!(
+            st_res.screen,
+            Screen::ConfirmUninstall {
+                focus: 0,
+                return_to: ReturnScreen::ExitToCaller,
+            }
+        );
+        assert_eq!(
+            st_res.handle_input(MenuInput::Back),
+            MenuAction::BootInstalled
+        );
+        // Locked (no 3 GB scratch media) -> RotateCw stays on Cancel, Ok returns BootInstalled
+        st_res.handle_input(MenuInput::RotateCw);
+        assert_eq!(
+            st_res.handle_input(MenuInput::OkPress),
+            MenuAction::BootInstalled
+        );
+        // Plug in 3 GB USB -> unlocks Restore Factory!
+        st_res.handle_input(MenuInput::ScratchMediaChanged(Some(ScratchMedia::UsbDrive)));
+        st_res.handle_input(MenuInput::RotateCw);
+        assert_eq!(
+            st_res.handle_input(MenuInput::OkPress),
+            MenuAction::UninstallStock
+        );
+        assert!(matches!(
+            st_res.screen,
+            Screen::Progress {
+                kind: ProgressKind::Uninstalling,
+                ..
+            }
+        ));
+
+        // 5. Direct confirm-restore with allow_uninstall=false -> falls back cleanly to Main Menu
+        let mut st_no_res = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, false);
+        st_no_res.apply_initial_screen(InitialScreen::ConfirmRestore);
+        assert_eq!(st_no_res.screen, Screen::Main { focus: 0 });
     }
 }

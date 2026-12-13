@@ -439,7 +439,232 @@ fn wait_pid_gone(pid: libc::pid_t, timeout_ms: u64) {
     }
 }
 
+#[cfg(target_os = "linux")]
+const PATH_A_P3_DEV: &str = "/dev/mmcblk0p3";
+#[cfg(target_os = "linux")]
+const PATH_A_INTENT_MNT: &str = "/run/mzd-boot/p3-intent";
+
+fn is_path_a_p3_active() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(PATH_A_P3_DEV)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_block_device())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn validate_path_a_next_action(action: &str) -> Result<&'static str, String> {
+    match action {
+        "menu" => Ok("menu"),
+        "confirm-install" => Ok("confirm-install"),
+        "confirm-restore" => Ok("confirm-restore"),
+        other => Err(format!(
+            "unsupported Path A next-action '{other}' (expected menu, confirm-install, or confirm-restore)"
+        )),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn write_path_a_next_action_atomic(p3_root: &Path, action: &str) -> Result<PathBuf, String> {
+    let valid = validate_path_a_next_action(action)?;
+    let mzd_boot_dir = p3_root.join("mzd-boot");
+    let dir_meta = std::fs::symlink_metadata(&mzd_boot_dir)
+        .map_err(|e| format!("stat {}: {e}", mzd_boot_dir.display()))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing non-directory or symlink {}",
+            mzd_boot_dir.display()
+        ));
+    }
+    let dst = mzd_boot_dir.join("next-action");
+    if let Ok(m) = std::fs::symlink_metadata(&dst) {
+        if m.file_type().is_symlink() {
+            return Err(format!("refusing symlink target {}", dst.display()));
+        }
+    }
+    let tmp = mzd_boot_dir.join(format!("next-action.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(format!("{valid}\n").as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "rename {} -> {}: {e}",
+            tmp.display(),
+            dst.display()
+        ));
+    }
+    if let Ok(dir_f) = std::fs::File::open(&mzd_boot_dir) {
+        let _ = dir_f.sync_all();
+    }
+    Ok(dst)
+}
+
+#[cfg(target_os = "linux")]
+fn request_path_a_next_action(action: &str) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::fs::FileTypeExt;
+
+    let valid = validate_path_a_next_action(action)?;
+    let dev_meta = std::fs::symlink_metadata(PATH_A_P3_DEV)
+        .map_err(|e| format!("stat {PATH_A_P3_DEV}: {e}"))?;
+    if dev_meta.file_type().is_symlink() || !dev_meta.file_type().is_block_device() {
+        return Err(format!("{PATH_A_P3_DEV} is not a non-symlink block device"));
+    }
+
+    let mnt_dir = Path::new(PATH_A_INTENT_MNT);
+    if let Some(parent) = mnt_dir.parent() {
+        if let Ok(pm) = std::fs::symlink_metadata(parent) {
+            if pm.file_type().is_symlink() || !pm.file_type().is_dir() {
+                return Err(format!(
+                    "refusing non-directory or symlink {}",
+                    parent.display()
+                ));
+            }
+        } else {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+    }
+    if let Ok(mm) = std::fs::symlink_metadata(mnt_dir) {
+        if mm.file_type().is_symlink() || !mm.file_type().is_dir() {
+            return Err(format!(
+                "refusing non-directory or symlink {}",
+                mnt_dir.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir(mnt_dir).map_err(|e| format!("create {}: {e}", mnt_dir.display()))?;
+    }
+
+    let cdev = CString::new(PATH_A_P3_DEV).map_err(|e| e.to_string())?;
+    let cmnt = CString::new(PATH_A_INTENT_MNT).map_err(|e| e.to_string())?;
+    let cfs = CString::new("ext4").map_err(|e| e.to_string())?;
+    let base_flags = libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    let rw_flags = base_flags | libc::MS_SYNCHRONOUS;
+    let ro_flags = base_flags | libc::MS_RDONLY;
+
+    // Mount the true root of `/dev/mmcblk0p3` at `/run/mzd-boot/p3-intent`. After Path A
+    // `switch_root`, `/` is a `ro,bind` mount of `slots/<slot>/rootfs` with `SB_RDONLY`, so a
+    // direct RW mount returns `-EBUSY`. Falling back to `ro` mount -> `MS_REMOUNT` RW exposes
+    // the real `mmcblk0p3:/mzd-boot/` while keeping `/` strictly `MNT_READONLY`.
+    let rc = unsafe {
+        libc::mount(
+            cdev.as_ptr(),
+            cmnt.as_ptr(),
+            cfs.as_ptr(),
+            rw_flags,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EBUSY) {
+            return Err(format!("mount {PATH_A_P3_DEV} rw: {err}"));
+        }
+        let ro_rc = unsafe {
+            libc::mount(
+                cdev.as_ptr(),
+                cmnt.as_ptr(),
+                cfs.as_ptr(),
+                ro_flags,
+                std::ptr::null(),
+            )
+        };
+        if ro_rc != 0 {
+            let ro_err = std::io::Error::last_os_error();
+            return Err(format!("mount {PATH_A_P3_DEV} ro fallback: {ro_err}"));
+        }
+        let rem_rc = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                cmnt.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REMOUNT | rw_flags,
+                std::ptr::null(),
+            )
+        };
+        if rem_rc != 0 {
+            let rem_err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = libc::umount2(cmnt.as_ptr(), 0);
+            }
+            return Err(format!("remount {PATH_A_INTENT_MNT} rw: {rem_err}"));
+        }
+    }
+
+    struct P3IntentMountGuard {
+        cmnt: CString,
+        ro_remount_flags: libc::c_ulong,
+    }
+    impl Drop for P3IntentMountGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::sync();
+                let _ = libc::mount(
+                    std::ptr::null(),
+                    self.cmnt.as_ptr(),
+                    std::ptr::null(),
+                    self.ro_remount_flags,
+                    std::ptr::null(),
+                );
+                libc::sync();
+                if libc::umount2(self.cmnt.as_ptr(), 0) != 0 {
+                    let _ = libc::umount2(self.cmnt.as_ptr(), libc::MNT_DETACH);
+                }
+            }
+        }
+    }
+
+    let guard = P3IntentMountGuard {
+        cmnt,
+        ro_remount_flags: libc::MS_REMOUNT | ro_flags | libc::MS_SYNCHRONOUS,
+    };
+
+    write_path_a_next_action_atomic(mnt_dir, valid)?;
+    drop(guard);
+
+    eprintln!("mzdd: wrote /mzd-boot/next-action={valid}; rebooting into standalone mzd-boot");
+    unsafe {
+        libc::sync();
+        let rc = libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+        if rc != 0 {
+            return Err(format!(
+                "reboot(LINUX_REBOOT_CMD_RESTART) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn request_path_a_next_action(action: &str) -> Result<(), String> {
+    let _ = validate_path_a_next_action(action)?;
+    Err("Path A next-action reboot requires Linux".to_owned())
+}
+
 fn invoke_boot_menu(stock_backup: &Path) {
+    if is_path_a_p3_active() {
+        if let Err(e) = request_path_a_next_action("menu") {
+            eprintln!("mzdd: Path A boot menu handoff failed (refusing inline fallback): {e}");
+        }
+        return;
+    }
     if let Some(parent) = Path::new(BOOT_MENU_RAN_MARKER).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -465,6 +690,14 @@ fn invoke_reboot_stock(stock_backup: &Path) {
 }
 
 fn invoke_uninstall(stock_backup: &Path) {
+    if is_path_a_p3_active() {
+        if let Err(e) = request_path_a_next_action("confirm-restore") {
+            eprintln!(
+                "mzdd: Path A restore-factory handoff failed (refusing inline fallback): {e}"
+            );
+        }
+        return;
+    }
     if !verify_stock_backup(stock_backup) {
         return;
     }
@@ -488,6 +721,14 @@ fn invoke_usb_update(
             spawn_and_wait_quiet(MZD_BOOT_BIN, &args);
         }
         UsbUpdateMode::Install => {
+            if is_path_a_p3_active() {
+                if let Err(e) = request_path_a_next_action("confirm-install") {
+                    eprintln!(
+                        "mzdd: Path A confirm-install handoff failed (refusing inline fallback): {e}"
+                    );
+                }
+                return;
+            }
             if !verify_stock_backup(stock_backup) {
                 return;
             }
@@ -807,7 +1048,7 @@ fn main() {
             boot_prompt.preempt_now();
             drm_failover.stop();
             #[cfg(target_os = "linux")]
-            {
+            if !is_path_a_p3_active() {
                 stop_workers.store(true, Ordering::Release);
                 for h in worker_handles.drain(..) {
                     let _ = h.join();
@@ -820,7 +1061,7 @@ fn main() {
             server.dispatch_outputs(&mut done_out);
             desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
             #[cfg(target_os = "linux")]
-            if !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
+            if !SHUTDOWN_FLAG.load(Ordering::Relaxed) && worker_handles.is_empty() {
                 stop_workers.store(false, Ordering::Release);
                 worker_handles = spawn_linux_workers(LinuxWorkerArgs {
                     dual_rev: Arc::clone(&dual_rev),
@@ -1498,6 +1739,65 @@ mod tests {
             resolve_stock_backup_path(None, &default_p, &fallback_p),
             default_p
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_a_next_action_validation_and_atomic_write_guards() {
+        assert_eq!(validate_path_a_next_action("menu").unwrap(), "menu");
+        assert_eq!(
+            validate_path_a_next_action("confirm-install").unwrap(),
+            "confirm-install"
+        );
+        assert_eq!(
+            validate_path_a_next_action("confirm-restore").unwrap(),
+            "confirm-restore"
+        );
+        assert!(validate_path_a_next_action("").is_err());
+        assert!(validate_path_a_next_action("reboot").is_err());
+        assert!(validate_path_a_next_action("confirm-install\n").is_err());
+        assert!(validate_path_a_next_action("../menu").is_err());
+
+        let base = std::env::temp_dir().join(format!(
+            "mzdd-next-action-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Missing `mzd-boot/` dir fails closed (never creates directories on an uninitialized mount)
+        assert!(write_path_a_next_action_atomic(&base, "confirm-install").is_err());
+
+        // Valid write creates exact `"confirm-install\n"` atomically with zero leftover temp files
+        let mb_dir = base.join("mzd-boot");
+        std::fs::create_dir_all(&mb_dir).unwrap();
+        let dst = write_path_a_next_action_atomic(&base, "confirm-install").unwrap();
+        assert_eq!(dst, mb_dir.join("next-action"));
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "confirm-install\n");
+        let entries: Vec<_> = std::fs::read_dir(&mb_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["next-action"]);
+
+        // Overwrite with `"confirm-restore"` replaces cleanly
+        let dst2 = write_path_a_next_action_atomic(&base, "confirm-restore").unwrap();
+        assert_eq!(std::fs::read_to_string(&dst2).unwrap(), "confirm-restore\n");
+
+        // Symlinked target file fails closed
+        #[cfg(unix)]
+        {
+            let outside = base.join("outside.txt");
+            std::fs::write(&outside, b"untouched").unwrap();
+            std::fs::remove_file(&dst).unwrap();
+            std::os::unix::fs::symlink(&outside, &dst).unwrap();
+            assert!(write_path_a_next_action_atomic(&base, "menu").is_err());
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "untouched");
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

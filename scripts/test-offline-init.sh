@@ -3282,6 +3282,109 @@ else
     fail "Path A P1: --stock-backup propagation check failed (log1=$(cat "$P1_LOG1" 2>/dev/null) log2=$(cat "$P1_LOG2" 2>/dev/null) log3=$(cat "$P1_LOG3" 2>/dev/null))"
 fi
 
+# 15. Reboot-to-mzd-boot: cmdline `mzd_boot.confirm_install=1` and one-shot `p3:/mzd-boot/next-action`
+NA_DIR="${TMP_ROOT}/next-action-init"
+NA_P3="${NA_DIR}/p3"
+NA_LOG="${NA_DIR}/menu.log"
+NA_EXISTED="${NA_DIR}/existed-during-menu"
+mkdir -p "${NA_P3}/mzd-boot" "${NA_DIR}/run"
+printf 'TOOB' > "${NA_DIR}/stock.bin"
+printf 'schema = 1\nactive_slot = "a"\n' > "${NA_P3}/mzd-boot/boot-state.toml"
+cat > "${NA_DIR}/mock-mzd-boot" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${NA_LOG}"
+if [ "\$1" = "menu" ] && [ "\$2" = "--check-trigger" ]; then
+    exit \${MOCK_TRIGGER_RC:-1}
+fi
+if [ -e "${NA_P3}/mzd-boot/next-action" ] || [ -L "${NA_P3}/mzd-boot/next-action" ]; then
+    : > "${NA_EXISTED}"
+fi
+exit 0
+EOF
+chmod +x "${NA_DIR}/mock-mzd-boot"
+
+# 15a. `parse_cmdline` parses `mzd_boot.confirm_install=1` and `ensure_direct_ibc_cmdline` strips it
+printf 'console=ttymxc1,115200 mzd_boot.live_usb=1 mzd_boot.confirm_install=1\n' > "${NA_DIR}/cmd-ci"
+ci_stripped=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; ensure_direct_ibc_cmdline 'console=ttymxc1,115200 mzd_boot.confirm_install=1 mzd_boot.live_usb=1'")
+assert_eq "$ci_stripped" "console=ttymxc1,115200 mzd.direct_ibc=1" \
+    "Reboot-to-mzd-boot: ensure_direct_ibc_cmdline strips mzd_boot.confirm_install=1"
+
+# 15b. `maybe_run_pending_stock_pid1_helper` returns 0 immediately on `mzd_boot.confirm_install=1`
+rm -f "$P0_LOG"
+printf 'ACTION=path-a-install\n' > "${P0_USB}/MZD_RECOVERY/pending-pid1.env"
+if MZD_PID1_USB_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; maybe_run_pending_stock_pid1_helper '${NA_DIR}/cmd-ci' '${P0_DIR}/dev' '${P0_USB}' '${P0_DIR}/mock-carrier' '${P0_DIR}/option-a2-ffx00' '${NA_DIR}/run'" \
+    && [ ! -e "$P0_LOG" ] && [ -f "${P0_USB}/MZD_RECOVERY/pending-pid1.env" ]; then
+    pass "Reboot-to-mzd-boot: confirm_install=1 skips pending-pid1 scan in 0 ms"
+else
+    fail "Reboot-to-mzd-boot: confirm_install=1 unexpectedly ran pending-pid1 helper"
+fi
+rm -f "${P0_USB}/MZD_RECOVERY/pending-pid1.env"
+
+# 15c. `mzd_boot.confirm_install=1` skips `--check-trigger`, launches `--initial-screen confirm-install`, and clears MZD_LIVE_USB_BOOT when p3 exists
+rm -f "$NA_LOG" "$NA_EXISTED" "${NA_DIR}/run/menu-ran"
+na_live_after=$(MZD_P3_DIR_MODE=1 MOCK_TRIGGER_RC=1 sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    parse_cmdline '${NA_DIR}/cmd-ci'
+    maybe_run_early_boot_menu '${NA_DIR}/mock-mzd-boot' '${NA_DIR}/stock.bin' '/dev/dri/card1' '${NA_DIR}/run' /dev/null '${NA_P3}'
+    printf '%s\n' \"\$MZD_LIVE_USB_BOOT\"
+")
+if grep -Fq "menu --initial-screen confirm-install --boot-state ${NA_P3}/mzd-boot/boot-state.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1" "$NA_LOG" \
+    && ! grep -Fq -- "--check-trigger" "$NA_LOG" \
+    && [ -f "${NA_DIR}/run/menu-ran" ] \
+    && [ "$na_live_after" = "0" ]; then
+    pass "Reboot-to-mzd-boot: cmdline confirm_install=1 launches --initial-screen confirm-install & allows p3 boot after swap/cancel"
+else
+    fail "Reboot-to-mzd-boot: cmdline confirm_install=1 failed (log=$(cat "$NA_LOG" 2>/dev/null) live=$na_live_after)"
+fi
+
+# 15d. One-shot `p3:/mzd-boot/next-action` (`menu`, `confirm-install`, `confirm-restore`) deletes intent BEFORE launching mzd-boot
+for na_val in menu confirm-install confirm-restore; do
+    rm -f "$NA_LOG" "$NA_EXISTED" "${NA_DIR}/run/menu-ran"
+    printf '%s\n' "$na_val" > "${NA_P3}/mzd-boot/next-action"
+    MZD_P3_DIR_MODE=1 MOCK_TRIGGER_RC=1 sh -c "
+        . '${INIT_DIR}/lib-runtime.sh'
+        maybe_run_early_boot_menu '${NA_DIR}/mock-mzd-boot' '${NA_DIR}/stock.bin' '/dev/dri/card1' '${NA_DIR}/run' /dev/null '${NA_P3}'
+    "
+    if grep -Fq "menu --initial-screen ${na_val} --boot-state ${NA_P3}/mzd-boot/boot-state.toml --stock-toob ${NA_DIR}/stock.bin --drm-device /dev/dri/card1" "$NA_LOG" \
+        && [ ! -e "${NA_P3}/mzd-boot/next-action" ] \
+        && [ ! -e "$NA_EXISTED" ] \
+        && [ -f "${NA_DIR}/run/menu-ran" ]; then
+        pass "Reboot-to-mzd-boot: one-shot next-action=${na_val} deleted BEFORE launching mzd-boot menu"
+    else
+        fail "Reboot-to-mzd-boot: next-action=${na_val} failed (log=$(cat "$NA_LOG" 2>/dev/null) existed=$([ -e "$NA_EXISTED" ] && echo yes || echo no))"
+    fi
+done
+
+# 15e. Invalid or symlinked `next-action` is unlinked fail-closed and falls through to normal --check-trigger
+rm -f "$NA_LOG" "${NA_DIR}/run/menu-ran"
+printf 'evil-action\n' > "${NA_P3}/mzd-boot/next-action"
+MZD_P3_DIR_MODE=1 MOCK_TRIGGER_RC=1 sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    maybe_run_early_boot_menu '${NA_DIR}/mock-mzd-boot' '${NA_DIR}/stock.bin' '/dev/dri/card1' '${NA_DIR}/run' /dev/null '${NA_P3}'
+"
+if [ ! -e "${NA_P3}/mzd-boot/next-action" ] \
+    && [ "$(cat "$NA_LOG" 2>/dev/null || echo none)" = "menu --check-trigger" ] \
+    && [ ! -e "${NA_DIR}/run/menu-ran" ]; then
+    pass "Reboot-to-mzd-boot: invalid next-action unlinked fail-closed without launching menu"
+else
+    fail "Reboot-to-mzd-boot: invalid next-action handling failed (log=$(cat "$NA_LOG" 2>/dev/null))"
+fi
+
+rm -f "$NA_LOG" "${NA_DIR}/run/menu-ran"
+printf 'confirm-restore\n' > "${NA_DIR}/outside-intent"
+ln -s "${NA_DIR}/outside-intent" "${NA_P3}/mzd-boot/next-action"
+MZD_P3_DIR_MODE=1 MOCK_TRIGGER_RC=1 sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    maybe_run_early_boot_menu '${NA_DIR}/mock-mzd-boot' '${NA_DIR}/stock.bin' '/dev/dri/card1' '${NA_DIR}/run' /dev/null '${NA_P3}'
+"
+if [ ! -L "${NA_P3}/mzd-boot/next-action" ] \
+    && [ -f "${NA_DIR}/outside-intent" ] \
+    && [ "$(cat "$NA_LOG" 2>/dev/null || echo none)" = "menu --check-trigger" ]; then
+    pass "Reboot-to-mzd-boot: symlinked next-action unlinked without following & ignored fail-closed"
+else
+    fail "Reboot-to-mzd-boot: symlinked next-action handling failed (log=$(cat "$NA_LOG" 2>/dev/null))"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then
