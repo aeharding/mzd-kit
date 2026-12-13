@@ -902,7 +902,6 @@ enum Message {
     SaveScreenshot,
     SaveBenchScreenshot,
     BenchScreenshotCaptured(window::Screenshot),
-    Quit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1590,7 +1589,6 @@ impl MzdVmGui {
                     }
                 }
             }
-            Message::Quit => return iced::exit(),
         }
         Task::none()
     }
@@ -1886,7 +1884,7 @@ impl MzdVmGui {
                 .color(col)
                 .into()
         } else {
-            text("Shortcuts: S Screenshot · R Reverse · N Night · A ACC · M Mute · Arrows/Enter Commander · [ ] Dial · -/+ Volume · Esc Quit")
+            text("Shortcuts: S PNG · L Logs · R Reverse · N Night · A ACC · M Mute · Arrows/Enter Commander · Esc/Bksp Back · [ ] Dial · -/+ Volume")
                 .size(11.5)
                 .font(FONT_REGULAR)
                 .wrapping(text::Wrapping::None)
@@ -2329,7 +2327,6 @@ fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> {
         return None;
     }
     match code {
-        key::Code::Escape => Some(Message::Quit),
         key::Code::KeyS if modifiers.shift() => Some(Message::SaveBenchScreenshot),
         key::Code::KeyS => Some(Message::SaveScreenshot),
         key::Code::KeyL => Some(Message::SaveLogs),
@@ -2338,7 +2335,9 @@ fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> {
         key::Code::KeyA => Some(Message::ToggleAcc),
         key::Code::KeyH => Some(Message::ButtonTap(CarKey::Home, "Home pressed")),
         key::Code::KeyM => Some(Message::MuteTap),
-        key::Code::Backspace => Some(Message::ButtonTap(CarKey::Back, "Back pressed")),
+        key::Code::Escape | key::Code::Backspace => {
+            Some(Message::ButtonTap(CarKey::Back, "Back pressed"))
+        }
         key::Code::Enter | key::Code::Space => {
             Some(Message::ButtonTap(CarKey::CommanderPush, "Commander Push"))
         }
@@ -2699,7 +2698,7 @@ mod tests {
 
         assert!(matches!(
             map_keyboard_shortcut(&key_press(key::Code::Escape, keyboard::Modifiers::empty())),
-            Some(Message::Quit)
+            Some(Message::ButtonTap(CarKey::Back, _))
         ));
         assert!(matches!(
             map_keyboard_shortcut(&key_press(key::Code::KeyS, keyboard::Modifiers::empty())),
