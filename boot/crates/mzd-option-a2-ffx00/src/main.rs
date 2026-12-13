@@ -1121,24 +1121,11 @@ impl PathAOps for StockPathAOps {
         if self.auth.allow_regular_file {
             return clear_dir_contents(&self.p3_dir);
         }
-        if self.p3_dev != Path::new("/dev/mmcblk0p3") {
-            return Err(OptionA2Error::ForbiddenTarget(format!(
-                "refusing mkfs.ext4 target outside /dev/mmcblk0p3 (got {})",
-                self.p3_dev.display()
-            )));
-        }
+        let p3_dev_str = self.p3_dev.to_string_lossy().into_owned();
+        let mkfs_args = option_a2_ffx00::pid1_helper::build_mkfs_ext4_args(&p3_dev_str)?;
         ensure_unmounted(&self.p3_dir, "format-p3-umount")?;
         let mkfs_bin = find_mkfs_ext4_bin();
-        run_checked_cmd(
-            mkfs_bin,
-            &[
-                "-F".to_string(),
-                "-L".to_string(),
-                "MZD_BOOT".to_string(),
-                self.p3_dev.to_string_lossy().into_owned(),
-            ],
-            "mkfs.ext4",
-        )?;
+        run_checked_cmd(mkfs_bin, &mkfs_args, "mkfs.ext4")?;
         mount_ext4_partition(&self.p3_dev, &self.p3_dir, false, "mount-p3-ext4-rw")
     }
 

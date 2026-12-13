@@ -665,6 +665,29 @@ pub const USB_STORAGE_OPTIONAL_MODULE_REL_PATHS: [&str; 5] = [
     "kernel/drivers/usb/storage/usb-storage.ko",
 ];
 
+/// Build fail-closed `mkfs.ext4` argument list for Path A `/dev/mmcblk0p3`.
+///
+/// Disables `huge_file` (`-O ^huge_file`) because Stock Mazda Connect Linux `3.0.35` is compiled
+/// with `CONFIG_LBDAF=n` and rejects RW mounts of default `/etc/mke2fs.conf` `huge_file` ext4
+/// filesystems with `EINVAL` (`Filesystem with huge files cannot be mounted RDWR without CONFIG_LBDAF`).
+pub fn build_mkfs_ext4_args(dev: &str) -> Result<Vec<String>, OptionA2Error> {
+    if dev != "/dev/mmcblk0p3" {
+        return Err(OptionA2Error::ForbiddenTarget(format!(
+            "refusing mkfs.ext4 target outside /dev/mmcblk0p3 (got {dev})"
+        )));
+    }
+    Ok(vec![
+        "-t".to_string(),
+        "ext4".to_string(),
+        "-O".to_string(),
+        "^huge_file".to_string(),
+        "-F".to_string(),
+        "-L".to_string(),
+        "MZD_BOOT".to_string(),
+        dev.to_string(),
+    ])
+}
+
 /// Resolve `target_path` inside an alternate root directory `root` (such as RO `/newroot`
 /// mounted in Stock 3.0.35 PID-1 initramfs), following relative, absolute, and multi-hop symlinks
 /// strictly inside `root` (max 8 hops) while rejecting any `..` escape above `root`, symlink
@@ -1429,7 +1452,7 @@ mod linux_sys {
         SlotOsInstallSpec, USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS,
         VIP_FRAME_LEN, VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
         VipKeepaliveStats, VipLinkMini, WriteSafetyAuth, blkpg, build_fsck_relfs_args,
-        build_mkfs_relfs_args, execute_path_a_install_or_resume,
+        build_mkfs_ext4_args, build_mkfs_relfs_args, execute_path_a_install_or_resume,
         execute_path_a_uninstall_or_resume, load_recovery_journal, parse_elf_pt_interp,
         probe_scratch_directory, resolve_ext4_module_paths, resolve_modules_dep_chain,
         resolve_relfs_module_paths, resolve_spidev_module_path, resolve_under_root,
@@ -2203,14 +2226,7 @@ mod linux_sys {
         fn format_and_mount_p3(&mut self, _p3_sectors: u64) -> Result<(), OptionA2Error> {
             let p3_str = self.p3_dir.to_string_lossy().to_string();
             umount_strict(&p3_str, "pid1-format-p3-umount")?;
-            let mkfs_args = vec![
-                "-t".to_string(),
-                "ext4".to_string(),
-                "-F".to_string(),
-                "-L".to_string(),
-                "MZD_BOOT".to_string(),
-                "/dev/mmcblk0p3".to_string(),
-            ];
+            let mkfs_args = build_mkfs_ext4_args("/dev/mmcblk0p3")?;
             {
                 let tools = RoStockRootGuard::mount()?;
                 tools.run_tool(

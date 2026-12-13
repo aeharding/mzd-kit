@@ -2126,4 +2126,25 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         symlink("../../etc/passwd", rt.path().join("lib/escape")).unwrap();
         assert_eq!(resolve_under_root(rt.path(), "/lib/escape"), None);
     }
+
+    // Stock 3.0.35 CONFIG_LBDAF=n compatibility: mkfs.ext4 MUST pass `-t ext4 -O ^huge_file`
+    // and strictly refuse any target outside `/dev/mmcblk0p3`.
+    let ext4_args = option_a2_ffx00::pid1_helper::build_mkfs_ext4_args("/dev/mmcblk0p3")
+        .expect("build_mkfs_ext4_args for p3");
+    assert_eq!(
+        ext4_args,
+        vec![
+            "-t",
+            "ext4",
+            "-O",
+            "^huge_file",
+            "-F",
+            "-L",
+            "MZD_BOOT",
+            "/dev/mmcblk0p3"
+        ]
+    );
+    assert!(option_a2_ffx00::pid1_helper::build_mkfs_ext4_args("/dev/mmcblk0p1").is_err());
+    assert!(option_a2_ffx00::pid1_helper::build_mkfs_ext4_args("/dev/mmcblk0p2").is_err());
+    assert!(option_a2_ffx00::pid1_helper::build_mkfs_ext4_args("/dev/mmcblk0").is_err());
 }
