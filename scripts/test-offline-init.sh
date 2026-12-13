@@ -3099,6 +3099,69 @@ else
     fail "Path A p3: missing switch_root/sha256sum BusyBox staging, /run-before-/dev move, or /bin/busybox switch_root guard"
 fi
 
+# 12. Bookworm sysroot busybox-static:armhf extraction guard: must use explicit canonical
+#     /bin/busybox -> /usr/bin/busybox paths (never unanchored `find ... -name busybox`, which can
+#     pick /usr/share/initramfs-tools/conf-hooks.d/busybox 'BUSYBOX=y') and fail-closed validate
+#     32-bit LE ARM static ELF (no PT_INTERP, >= 100 KiB) + required applets (ash, switch_root, sha256sum).
+BUILD_SYSROOT_SH="${REPO_DIR}/bsp/scripts/build-bookworm-sysroot.sh"
+if grep -Fq '/tmp/bb-extract/bin/busybox /tmp/bb-extract/usr/bin/busybox' "$BUILD_SYSROOT_SH" \
+    && ! grep -Eq 'find[[:space:]].*-name[[:space:]]+["'"'"']?busybox' "$BUILD_SYSROOT_SH" \
+    && grep -Fq 'BB_ELF_PYEOF' "$BUILD_SYSROOT_SH" \
+    && grep -Fq 'e_machine != 40' "$BUILD_SYSROOT_SH" \
+    && grep -Fq 'p_type == 3' "$BUILD_SYSROOT_SH" \
+    && grep -Fq '("ash", "switch_root", "sha256sum")' "$BUILD_SYSROOT_SH"; then
+    pass "Bookworm sysroot: explicit bin/busybox extraction (no unanchored find) + static ARM ELF/applet gate present"
+else
+    fail "Bookworm sysroot: missing explicit bin/busybox path, unanchored find still present, or missing ELF/applet gate"
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+    BB_GATE_PY="${TMP_ROOT}/bb-elf-gate.py"
+    sed -n '/<< "BB_ELF_PYEOF"/,/^BB_ELF_PYEOF$/p' "$BUILD_SYSROOT_SH" | sed '1d;$d' > "$BB_GATE_PY"
+    BB_TEST_DIR="${TMP_ROOT}/bb-gate-test"
+    mkdir -p "$BB_TEST_DIR"
+    printf 'BUSYBOX=y\n' > "${BB_TEST_DIR}/conf-hook-busybox"
+    python3 - "$BB_TEST_DIR" << 'MK_ELF_PYEOF'
+import os, struct, sys
+
+out_dir = sys.argv[1]
+
+def make_elf32(ei_class=1, ei_data=1, e_machine=40, p_types=(1,), payload=b"", total_len=131072):
+    buf = bytearray(total_len)
+    buf[0:4] = b"\x7fELF"
+    buf[4] = ei_class
+    buf[5] = ei_data
+    buf[6] = 1
+    struct.pack_into("<H", buf, 16, 2)  # ET_EXEC
+    struct.pack_into("<H", buf, 18, e_machine)
+    struct.pack_into("<I", buf, 20, 1)  # EV_CURRENT
+    struct.pack_into("<I", buf, 28, 52) # e_phoff
+    struct.pack_into("<H", buf, 40, 52) # e_ehsize
+    struct.pack_into("<H", buf, 42, 32) # e_phentsize
+    struct.pack_into("<H", buf, 44, len(p_types))
+    for i, pt in enumerate(p_types):
+        struct.pack_into("<I", buf, 52 + i * 32, pt)
+    buf[4096:4096 + len(payload)] = payload
+    return bytes(buf)
+
+good_applets = b"\x00ash\x00sh\x00switch_root\x00sha256sum\x00"
+open(os.path.join(out_dir, "good-arm-static"), "wb").write(make_elf32(payload=good_applets))
+open(os.path.join(out_dir, "bad-dynamic"), "wb").write(make_elf32(p_types=(1, 3), payload=good_applets))
+open(os.path.join(out_dir, "bad-arch"), "wb").write(make_elf32(ei_class=2, e_machine=62, payload=good_applets))
+open(os.path.join(out_dir, "bad-missing-applet"), "wb").write(make_elf32(payload=b"\x00ash\x00sha256sum\x00"))
+MK_ELF_PYEOF
+
+    if python3 "$BB_GATE_PY" "${BB_TEST_DIR}/good-arm-static" >/dev/null 2>&1 \
+        && ! python3 "$BB_GATE_PY" "${BB_TEST_DIR}/conf-hook-busybox" >/dev/null 2>&1 \
+        && ! python3 "$BB_GATE_PY" "${BB_TEST_DIR}/bad-dynamic" >/dev/null 2>&1 \
+        && ! python3 "$BB_GATE_PY" "${BB_TEST_DIR}/bad-arch" >/dev/null 2>&1 \
+        && ! python3 "$BB_GATE_PY" "${BB_TEST_DIR}/bad-missing-applet" >/dev/null 2>&1; then
+        pass "Bookworm sysroot: BB_ELF_PYEOF accepts valid static ARMv7 BusyBox and rejects BUSYBOX=y, PT_INTERP, wrong arch & missing applets"
+    else
+        fail "Bookworm sysroot: BB_ELF_PYEOF behavioral positive/negative check failed"
+    fi
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

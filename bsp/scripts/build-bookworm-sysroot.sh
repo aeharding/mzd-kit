@@ -269,11 +269,50 @@ apt-get download -qq busybox-static:armhf >/dev/null
 for deb in *.deb; do
   dpkg-deb -x "$deb" /tmp/bb-extract
 done
-BB_BIN="$(find /tmp/bb-extract -type f -name busybox | head -n 1)"
-if [ -z "$BB_BIN" ] || [ ! -f "$BB_BIN" ]; then
-  echo "FAIL: busybox binary missing from busybox-static:armhf" >&2
+BB_BIN=""
+for bb_cand in /tmp/bb-extract/bin/busybox /tmp/bb-extract/usr/bin/busybox; do
+  if [ -f "$bb_cand" ] && [ ! -L "$bb_cand" ]; then
+    BB_BIN="$bb_cand"
+    break
+  fi
+done
+if [ -z "$BB_BIN" ]; then
+  echo "FAIL: busybox binary missing from busybox-static:armhf (checked /bin/busybox and /usr/bin/busybox)" >&2
   exit 1
 fi
+python3 - "$BB_BIN" << "BB_ELF_PYEOF"
+import os, struct, sys
+
+path = sys.argv[1]
+if os.path.islink(path) or not os.path.isfile(path):
+    raise SystemExit(f"FAIL: {path} is not a regular non-symlink file")
+data = open(path, "rb").read()
+if len(data) < 100 * 1024:
+    raise SystemExit(f"FAIL: {path} is too small ({len(data)} bytes < 102400) — not a static BusyBox ELF")
+if len(data) < 52 or data[0:4] != b"\x7fELF":
+    raise SystemExit(f"FAIL: {path} is not an ELF binary (magic={data[0:4]!r})")
+ei_class, ei_data = data[4], data[5]
+e_machine = struct.unpack_from("<H", data, 18)[0]
+if ei_class != 1 or ei_data != 1 or e_machine != 40:
+    raise SystemExit(
+        f"FAIL: {path} must be 32-bit LE ARM ELF (got EI_CLASS={ei_class}, EI_DATA={ei_data}, e_machine={e_machine})"
+    )
+e_phoff = struct.unpack_from("<I", data, 28)[0]
+e_phentsize, e_phnum = struct.unpack_from("<HH", data, 42)
+if e_phnum == 0 or e_phentsize < 32 or e_phoff + e_phnum * e_phentsize > len(data):
+    raise SystemExit(
+        f"FAIL: {path} has invalid ELF32 program header table (phoff={e_phoff}, phentsize={e_phentsize}, phnum={e_phnum})"
+    )
+for i in range(e_phnum):
+    p_type = struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0]
+    if p_type == 3:  # PT_INTERP
+        raise SystemExit(f"FAIL: {path} contains PT_INTERP (must be statically linked busybox-static:armhf)")
+req_applets = ("ash", "switch_root", "sha256sum")
+missing = [app for app in req_applets if (b"\x00" + app.encode("ascii") + b"\x00") not in data]
+if missing:
+    raise SystemExit(f"FAIL: {path} missing required BusyBox applets: {', '.join(missing)}")
+print(f"OK: verified static ARMv7 BusyBox ELF ({path}, {len(data)} bytes, applets={','.join(req_applets)})")
+BB_ELF_PYEOF
 cp -f "$BB_BIN" /tmp/bb-stage/bin/busybox
 chmod 755 /tmp/bb-stage/bin/busybox
 (
