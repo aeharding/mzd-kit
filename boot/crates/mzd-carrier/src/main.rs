@@ -94,7 +94,7 @@ USAGE:
   mzd-carrier vault-pack   --out <FILE> [--data-dir <DIR>] [--wifi-psk <FILE>] [--bluez-dir <DIR>] [--carplay-dir <DIR>] [--allow-empty]
   mzd-carrier vault-unpack [--phys 0x37ff2000] [--dev <PATH>] [--scrub] [--run-dir <DIR>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
   mzd-carrier bt-addr      [--index 0] [--timeout-ms 3000] [--info | [--set] <XX:XX:XX:XX:XX:XX>] [--power on|off] [--connectable on|off] [--fast-conn on|off]
-  mzd-carrier kexec-stock  (--ffx00-image <FILE> | --zimage <FILE> [--initrd <FILE>]) [--cmdline <STR> | --cmdline-file <FILE>] [--zimage-sha256 <HEX>] [--initrd-sha256 <HEX>] [--mach-type 0x0efd] [--revision 0x63000] [--mem-size-mib 1024] [--flash-helper-action <uninstall|update> [--restore-erased-fill] [--kernel <FILE> --expected-kernel-sha256 <HEX> [--initramfs <FILE> --expected-initramfs-sha256 <HEX>] [--no-embed-stock]] [--option-a2-bin <FILE>] [--expected-stock-sha256 <HEX>] [--stock-cmdline <STR>]] [--dry-run | --load-only]
+  mzd-carrier kexec-stock  (--ffx00-image <FILE> | --zimage <FILE> [--initrd <FILE>]) [--cmdline <STR> | --cmdline-file <FILE>] [--zimage-sha256 <HEX>] [--initrd-sha256 <HEX>] [--mach-type 0x0efd] [--revision 0x63000] [--mem-size-mib 1024] [--flash-helper-action <uninstall|update> [--restore-erased-fill] [--scrub-boot1] [--os-name <STR>] [--kernel <FILE> --expected-kernel-sha256 <HEX> [--initramfs <FILE> --expected-initramfs-sha256 <HEX>]] [--option-a2-bin <FILE>] [--expected-stock-sha256 <HEX>] [--stock-cmdline <STR>]] [--dry-run | --load-only]
 
 PLATFORM OPTIONS (dry-run / boot):
   --reverse-gpio <PATH>     Override sysfs Reverse GPIO path (default: /sys/class/gpio/Reverse/value)
@@ -1068,6 +1068,9 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     // Phase 2B (~4 s clean-room Stock 3.0.35 PID-1 flash-helper options, #53/#54)
     let mut flash_helper_action: Option<String> = None;
     let mut restore_erased_fill = false;
+    let mut scrub_boot1 = false;
+    let mut scrub_boot1_explicit = false;
+    let mut os_name: Option<String> = None;
     let mut update_kernel_path: Option<PathBuf> = None;
     let mut update_initramfs_path: Option<PathBuf> = None;
     let mut expected_update_kernel_sha256: Option<Digest> = None;
@@ -1123,6 +1126,13 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 }
                 "--restore-erased-fill" => {
                     restore_erased_fill = true;
+                }
+                "--scrub-boot1" => {
+                    scrub_boot1 = true;
+                    scrub_boot1_explicit = true;
+                }
+                "--os-name" => {
+                    os_name = Some(next_val(args, &mut i, "--os-name")?);
                 }
                 "--kernel" => {
                     update_kernel_path = Some(PathBuf::from(next_val(args, &mut i, "--kernel")?));
@@ -1204,6 +1214,8 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     }
     if flash_helper_action.is_none() {
         if restore_erased_fill
+            || scrub_boot1_explicit
+            || os_name.is_some()
             || update_kernel_path.is_some()
             || update_initramfs_path.is_some()
             || expected_update_kernel_sha256.is_some()
@@ -1249,9 +1261,9 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 }
             }
             Some("update") => {
-                if restore_erased_fill {
+                if restore_erased_fill || scrub_boot1_explicit {
                     eprintln!(
-                        "KEXEC_STOCK_FAIL: `--restore-erased-fill` is only valid with `--flash-helper-action uninstall`"
+                        "KEXEC_STOCK_FAIL: `--restore-erased-fill` / `--scrub-boot1` are only valid with `--flash-helper-action uninstall`"
                     );
                     return 1;
                 }
@@ -1408,6 +1420,12 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
         let action = match action_name.as_str() {
             "uninstall" => FlashHelperAction::Uninstall {
                 restore_erased_fill,
+                scrub_boot1: if scrub_boot1_explicit {
+                    scrub_boot1
+                } else {
+                    restore_erased_fill
+                },
+                os_name: os_name.clone(),
             },
             "update" => {
                 let kpath = update_kernel_path.as_ref().unwrap();
@@ -1437,6 +1455,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                     expected_kernel_sha256: expected_update_kernel_sha256.unwrap(),
                     expected_initramfs_sha256: expected_update_initramfs_sha256,
                     embed_stock_cpio,
+                    os_name: os_name.clone(),
                 }
             }
             _ => unreachable!(),

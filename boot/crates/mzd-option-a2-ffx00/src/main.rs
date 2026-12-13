@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! CLI for isolated opt-in Option A2 / Split-TOOB `/dev/ffx00` tool (Gate 2A/2B, #46/#53).
 
+use option_a2_ffx00::mzf1::{
+    FactorySector0Source, Mzf1AnchorOutcome, resolve_factory_sector0_with_fallback,
+};
 use option_a2_ffx00::pid1_helper::{
     DEFAULT_ACTION_ENV_PATH, execute_flash_helper_action, load_action_env, should_auto_run_pid1,
 };
@@ -12,8 +15,8 @@ use option_a2_ffx00::sha256::Digest;
 use option_a2_ffx00::{
     DEFAULT_LINUX7_CMDLINE, FFX00_TOTAL_BYTES, InstallOptions, RevertOptions, SplitInstallOptions,
     WriteSafetyAuth, extract_stock_toob_image, inspect_target, install_option_a2,
-    install_split_toob, revert_to_factory, verify_option_a2, verify_split_toob,
-    write_atomic_regular_backup,
+    install_split_toob, revert_to_factory, revert_to_factory_from_bytes, verify_option_a2,
+    verify_split_toob, write_atomic_regular_backup,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -60,14 +63,14 @@ USAGE:
                              --allow-mtd0-sha256 <HEX> --allow-mtd2-sha256 <HEX>]
   option-a2-ffx00 backup-stock --target <PATH> --factory-sector0 <FILE> --out <FILE>
   option-a2-ffx00 install   --target <PATH> --zimage-dtb <FILE> --factory-sector0 <FILE>
-                            [--initramfs <FILE> [--no-embed-stock] [--expected-initramfs-sha256 <HEX>] [--backup-stock-out <FILE>]]
+                            [--initramfs <FILE> [--boot1 <PATH>] [--expected-initramfs-sha256 <HEX>] [--backup-stock-out <FILE>]]
                             [--cmdline <STR>] [--expected-stock-sha256 <HEX>] [--expected-zimage-sha256 <HEX>]
                             [--allow-upgrade] [--stage-a-only] [--dry-run]
                             [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
   option-a2-ffx00 verify    --target <PATH> --zimage-dtb <FILE> [--initramfs <FILE>] [--factory-sector0 <FILE>]
                             [--expected-stock-sha256 <HEX>]
-  option-a2-ffx00 revert    --target <PATH> --factory-sector0 <FILE> [--expected-stock-sha256 <HEX>]
-                            [--restore-erased-fill] [--dry-run]
+  option-a2-ffx00 revert    --target <PATH> [--factory-sector0 <FILE>] [--boot1 <PATH>] [--stock-toob-fallback <FILE>]
+                            [--expected-stock-sha256 <HEX>] [--restore-erased-fill] [--scrub-boot1] [--dry-run]
                             [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
   option-a2-ffx00 flash-helper-exec --target <PATH> [--action-env <FILE>]
                             [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]"
@@ -304,6 +307,7 @@ fn cmd_install(args: &[String]) -> i32 {
     let mut expected_initramfs_sha256: Option<Digest> = None;
     let mut embed_stock_cpio = true;
     let mut backup_stock_out: Option<PathBuf> = None;
+    let mut boot1_path: Option<PathBuf> = None;
     let mut require_clean_canvas = true;
     let mut opts = InstallOptions {
         cmdline: DEFAULT_LINUX7_CMDLINE.to_string(),
@@ -339,6 +343,7 @@ fn cmd_install(args: &[String]) -> i32 {
                     expected_initramfs_sha256 = Some(Digest::from_hex(&h)?);
                 }
                 "--no-embed-stock" => embed_stock_cpio = false,
+                "--boot1" => boot1_path = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?)),
                 "--backup-stock-out" => {
                     backup_stock_out =
                         Some(PathBuf::from(next_val(args, &mut i, "--backup-stock-out")?))
@@ -382,6 +387,7 @@ fn cmd_install(args: &[String]) -> i32 {
             expected_initramfs_sha256,
             embed_stock_cpio,
             backup_stock_out,
+            boot1_path,
             require_clean_canvas,
             allow_upgrade_from_option_a2: opts.allow_upgrade_from_option_a2,
             stage_a_only: opts.stage_a_only,
@@ -391,8 +397,28 @@ fn cmd_install(args: &[String]) -> i32 {
         return match install_split_toob(&target, &zimage, &initramfs_path, &factory_s0, &split_opts)
         {
             Ok(rep) => {
+                let mzf1_tag = match rep.mzf1_outcome {
+                    None => "none".to_string(),
+                    Some(Mzf1AnchorOutcome::WrittenFresh { boot1_factory_fill }) => {
+                        format!("written_fill_0x{boot1_factory_fill:02x}")
+                    }
+                    Some(Mzf1AnchorOutcome::Preserved {
+                        boot1_factory_fill,
+                        healed_slot,
+                    }) => format!(
+                        "preserved_fill_0x{boot1_factory_fill:02x}_healed_{}",
+                        usize::from(healed_slot)
+                    ),
+                    Some(Mzf1AnchorOutcome::DryRun {
+                        already_present,
+                        boot1_factory_fill,
+                    }) => format!(
+                        "dryrun_present_{}_fill_0x{boot1_factory_fill:02x}",
+                        usize::from(already_present)
+                    ),
+                };
                 println!(
-                    "SPLIT_INSTALL_OK: dry_run={} stage_a_only={} sector0_flipped={} stage0_reverted_stock={} kernel_bytes={} kernel_sectors={} initrd_start={} initrd_bytes={} initrd_sectors={} embedded_stock_cpio={} tail_margin_sectors={} kernel_sha256={} base_initramfs_sha256={} initrd_total_sha256={} stock_1_7788_sha256={} new_sector0_sha256={}",
+                    "SPLIT_INSTALL_OK: dry_run={} stage_a_only={} sector0_flipped={} stage0_reverted_stock={} kernel_bytes={} kernel_sectors={} initrd_start={} initrd_bytes={} initrd_sectors={} embedded_stock_cpio={} tail_margin_sectors={} mzf1={mzf1_tag} kernel_sha256={} base_initramfs_sha256={} initrd_total_sha256={} stock_1_7788_sha256={} new_sector0_sha256={}",
                     usize::from(rep.dry_run),
                     usize::from(rep.stage_a_only),
                     usize::from(rep.sector0_flipped),
@@ -540,6 +566,7 @@ fn cmd_verify(args: &[String]) -> i32 {
 fn cmd_revert(args: &[String]) -> i32 {
     let mut target: Option<PathBuf> = None;
     let mut factory_s0: Option<PathBuf> = None;
+    let mut stock_toob_fallback: Option<PathBuf> = None;
     let mut opts = RevertOptions {
         dry_run: false,
         auth: WriteSafetyAuth::default(),
@@ -554,11 +581,22 @@ fn cmd_revert(args: &[String]) -> i32 {
                 "--factory-sector0" => {
                     factory_s0 = Some(PathBuf::from(next_val(args, &mut i, "--factory-sector0")?))
                 }
+                "--boot1" => {
+                    opts.boot1_path = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?))
+                }
+                "--stock-toob-fallback" => {
+                    stock_toob_fallback = Some(PathBuf::from(next_val(
+                        args,
+                        &mut i,
+                        "--stock-toob-fallback",
+                    )?))
+                }
                 "--expected-stock-sha256" => {
                     let h = next_val(args, &mut i, "--expected-stock-sha256")?;
                     opts.expected_stock_sha256 = Some(Digest::from_hex(&h)?);
                 }
                 "--restore-erased-fill" => opts.restore_erased_fill = true,
+                "--scrub-boot1" => opts.scrub_boot1 = true,
                 "--dry-run" => opts.dry_run = true,
                 "--allow-regular-file" => opts.auth.allow_regular_file = true,
                 "--i-have-human-signoff-and-backup" => opts.auth.human_signoff_and_backup = true,
@@ -580,15 +618,54 @@ fn cmd_revert(args: &[String]) -> i32 {
         i += 1;
     }
 
-    let (Some(target), Some(factory_s0)) = (target, factory_s0) else {
-        eprintln!("REVERT_FAIL: `--target` and `--factory-sector0` are required");
+    let Some(target) = target else {
+        eprintln!("REVERT_FAIL: `--target` is required");
         return 1;
     };
 
-    match revert_to_factory(&target, &factory_s0, &opts) {
+    let (res, s0_src) = if let Some(ref f_s0) = factory_s0 {
+        (revert_to_factory(&target, f_s0, &opts), "file")
+    } else if opts.boot1_path.is_some() || stock_toob_fallback.is_some() {
+        match resolve_factory_sector0_with_fallback(
+            opts.boot1_path.as_deref(),
+            stock_toob_fallback.as_deref(),
+        ) {
+            Ok(resolved) => {
+                if opts.expected_stock_sha256.is_none() {
+                    opts.expected_stock_sha256 = resolved.stock_protected_sha256;
+                }
+                let src_label = match resolved.source {
+                    FactorySector0Source::Boot1Mzf1 { .. } => "boot1_mzf1",
+                    FactorySector0Source::StockToobFallback => "stock_toob_fallback",
+                };
+                (
+                    revert_to_factory_from_bytes(&target, &resolved.factory_sector0, &opts),
+                    src_label,
+                )
+            }
+            Err(e) => {
+                eprintln!("REVERT_FAIL: {e}");
+                return 2;
+            }
+        }
+    } else {
+        eprintln!(
+            "REVERT_FAIL: provide `--factory-sector0 <FILE>` or `--boot1 <PATH>` / `--stock-toob-fallback <FILE>`"
+        );
+        return 1;
+    };
+
+    match res {
         Ok(rep) => {
+            let boot1_str = match rep.boot1_scrub {
+                Some(ref s) => format!(
+                    " boot1_scrubbed=1 boot1_fill=0x{:02x} boot1_sha256={}",
+                    s.fill_byte, s.full_boot1_sha256
+                ),
+                None => String::from(" boot1_scrubbed=0"),
+            };
             println!(
-                "REVERT_OK: dry_run={} restored_erased_fill={} factory_sector0_sha256={} stock_1_7788_sha256={} full_image_sha256={}",
+                "REVERT_OK: dry_run={} restored_erased_fill={} sector0_source={s0_src} factory_sector0_sha256={} stock_1_7788_sha256={} full_image_sha256={}{boot1_str}",
                 usize::from(rep.dry_run),
                 usize::from(rep.restored_erased_fill),
                 rep.factory_sector0_sha256,

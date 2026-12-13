@@ -317,6 +317,7 @@ pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
     let manifest = BootManifest {
         schema: MANIFEST_SCHEMA_V1,
         name: opts.name.clone(),
+        version: None,
         board: opts.board.clone(),
         kexec_mode: resolved_mode,
         kexec_module: kexec_rel,

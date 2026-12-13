@@ -233,12 +233,19 @@ pub fn verify_boot1_clean_canvas(
     if all_ff {
         return Ok((total, Boot1CanvasState::BlankFf));
     }
-    if allow_existing_greenlight
-        && allowed_magics
+    if allow_existing_greenlight {
+        if allowed_magics
             .iter()
             .any(|m| m.as_slice() == first4.as_slice())
-    {
-        return Ok((total, Boot1CanvasState::ExistingGreenlight(first4)));
+        {
+            return Ok((total, Boot1CanvasState::ExistingGreenlight(first4)));
+        }
+        if let Ok(Some(_mzf1)) = crate::mzf1::read_mzf1_anchor(boot1_path) {
+            return Ok((
+                total,
+                Boot1CanvasState::ExistingGreenlight(crate::mzf1::MZF1_MAGIC),
+            ));
+        }
     }
 
     Err(OptionA2Error::SafetyInterlock(format!(

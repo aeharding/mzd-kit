@@ -23,10 +23,16 @@
 
 #[cfg(target_os = "linux")]
 use crate::FFX00_TOTAL_BYTES;
+#[cfg(target_os = "linux")]
+use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind};
+use crate::mzf1::{
+    DEFAULT_BOOT1_DEVICE, DEFAULT_STOCK_TOOB_FALLBACK, resolve_factory_sector0_with_fallback,
+};
 use crate::sha256::Digest;
 use crate::{
     DEFAULT_LINUX7_CMDLINE, InstallOptions, OptionA2Error, RevertOptions, SplitInstallOptions,
     WriteSafetyAuth, install_option_a2, install_split_toob, revert_to_factory,
+    revert_to_factory_from_bytes,
 };
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -40,12 +46,33 @@ pub const DEFAULT_FACTORY_SECTOR0_PATH: &str = "/gl-fh/factory-sector0.bin";
 /// Maximum bounded size of `action.env` (`8 KiB`).
 pub const MAX_ACTION_ENV_BYTES: u64 = 8 * 1024;
 
+/// Default OS display label when `GL_FH_OS_NAME` is omitted.
+pub const DEFAULT_OS_DISPLAY_NAME: &str = "<unnamed>";
+
+/// Sanitize a display OS name for calm progress headers (printable ASCII, <= 40 chars).
+pub fn sanitize_os_display_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii() && (0x20..=0x7e).contains(&(*c as u32)))
+        .take(40)
+        .collect();
+    if cleaned.is_empty() {
+        DEFAULT_OS_DISPLAY_NAME.to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Parsed, strictly validated action specification from `/gl-fh/action.env`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlashHelperConfig {
     Uninstall {
         factory_sector0_path: PathBuf,
         restore_erased_fill: bool,
+        scrub_boot1: bool,
+        boot1_path: Option<PathBuf>,
+        os_name: String,
         expected_stock_sha256: Option<Digest>,
     },
     Update {
@@ -56,6 +83,8 @@ pub enum FlashHelperConfig {
         expected_initramfs_sha256: Option<Digest>,
         cmdline: String,
         embed_stock_cpio: bool,
+        boot1_path: Option<PathBuf>,
+        os_name: String,
         expected_stock_sha256: Option<Digest>,
     },
 }
@@ -90,6 +119,10 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
     let mut action: Option<String> = None;
     let mut factory_sector0: PathBuf = PathBuf::from(DEFAULT_FACTORY_SECTOR0_PATH);
     let mut restore_erased_fill = false;
+    let mut scrub_boot1 = false;
+    let mut scrub_boot1_explicit = false;
+    let mut boot1_path: Option<PathBuf> = None;
+    let mut os_name = DEFAULT_OS_DISPLAY_NAME.to_string();
     let mut expected_stock_sha256: Option<Digest> = None;
     let mut kernel_path: Option<PathBuf> = None;
     let mut expected_kernel_sha256: Option<Digest> = None;
@@ -123,6 +156,18 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
             }
             "GL_FH_RESTORE_ERASED_FILL" => {
                 restore_erased_fill = parse_bool01(val, key)?;
+            }
+            "GL_FH_SCRUB_BOOT1" => {
+                scrub_boot1 = parse_bool01(val, key)?;
+                scrub_boot1_explicit = true;
+            }
+            "GL_FH_BOOT1_PATH" => {
+                if !val.is_empty() {
+                    boot1_path = Some(PathBuf::from(val));
+                }
+            }
+            "GL_FH_OS_NAME" => {
+                os_name = sanitize_os_display_name(val);
             }
             "GL_FH_EXPECTED_STOCK_SHA256" => {
                 if !val.is_empty() {
@@ -162,6 +207,11 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
             }
             "GL_FH_EMBED_STOCK" => {
                 embed_stock_cpio = parse_bool01(val, key)?;
+                if !embed_stock_cpio {
+                    return Err(OptionA2Error::SafetyInterlock(
+                        "GL_FH_EMBED_STOCK=0 is forbidden: Split-TOOB updates MUST preserve embedded Stock 3.0.35".to_string(),
+                    ));
+                }
             }
             other => {
                 return Err(OptionA2Error::InvalidInput(format!(
@@ -176,6 +226,13 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
         Some("uninstall") => Ok(FlashHelperConfig::Uninstall {
             factory_sector0_path: factory_sector0,
             restore_erased_fill,
+            scrub_boot1: if scrub_boot1_explicit {
+                scrub_boot1
+            } else {
+                restore_erased_fill
+            },
+            boot1_path,
+            os_name,
             expected_stock_sha256,
         }),
         Some("update") => {
@@ -204,6 +261,8 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
                 expected_initramfs_sha256,
                 cmdline,
                 embed_stock_cpio,
+                boot1_path,
+                os_name,
                 expected_stock_sha256,
             })
         }
@@ -265,25 +324,43 @@ pub fn execute_flash_helper_action(
         FlashHelperConfig::Uninstall {
             factory_sector0_path,
             restore_erased_fill,
+            scrub_boot1,
+            boot1_path,
+            os_name: _,
             expected_stock_sha256,
         } => {
-            let rep = revert_to_factory(
-                target,
-                factory_sector0_path,
-                &RevertOptions {
-                    expected_stock_sha256: *expected_stock_sha256,
-                    restore_erased_fill: *restore_erased_fill,
-                    dry_run: false,
-                    auth,
-                },
-            )?;
+            let effective_boot1 = boot1_path.clone().or_else(|| {
+                if !auth.allow_regular_file && Path::new(DEFAULT_BOOT1_DEVICE).exists() {
+                    Some(PathBuf::from(DEFAULT_BOOT1_DEVICE))
+                } else {
+                    None
+                }
+            });
+            let revert_opts = RevertOptions {
+                expected_stock_sha256: *expected_stock_sha256,
+                restore_erased_fill: *restore_erased_fill,
+                boot1_path: effective_boot1.clone(),
+                scrub_boot1: *scrub_boot1 && effective_boot1.is_some(),
+                dry_run: false,
+                auth,
+            };
+            let rep = if factory_sector0_path.exists() {
+                revert_to_factory(target, factory_sector0_path, &revert_opts)?
+            } else {
+                let resolved = resolve_factory_sector0_with_fallback(
+                    effective_boot1.as_deref(),
+                    Some(Path::new(DEFAULT_STOCK_TOOB_FALLBACK)),
+                )?;
+                revert_to_factory_from_bytes(target, &resolved.factory_sector0, &revert_opts)?
+            };
             Ok(FlashHelperExecReport {
                 action: "uninstall",
                 detail: format!(
-                    "factory_sector0_sha256={} stock_1_7788_sha256={} restored_erased_fill={}",
+                    "factory_sector0_sha256={} stock_1_7788_sha256={} restored_erased_fill={} boot1_scrubbed={}",
                     rep.factory_sector0_sha256,
                     rep.stock_protected_sha256,
                     usize::from(rep.restored_erased_fill),
+                    usize::from(rep.boot1_scrub.is_some()),
                 ),
             })
         }
@@ -295,8 +372,17 @@ pub fn execute_flash_helper_action(
             expected_initramfs_sha256,
             cmdline,
             embed_stock_cpio,
+            boot1_path,
+            os_name: _,
             expected_stock_sha256,
         } => {
+            let effective_boot1 = boot1_path.clone().or_else(|| {
+                if !auth.allow_regular_file && Path::new(DEFAULT_BOOT1_DEVICE).exists() {
+                    Some(PathBuf::from(DEFAULT_BOOT1_DEVICE))
+                } else {
+                    None
+                }
+            });
             if let Some(ir_path) = initramfs_path {
                 let rep = install_split_toob(
                     target,
@@ -310,6 +396,7 @@ pub fn execute_flash_helper_action(
                         expected_initramfs_sha256: *expected_initramfs_sha256,
                         embed_stock_cpio: *embed_stock_cpio,
                         backup_stock_out: None,
+                        boot1_path: effective_boot1,
                         allow_upgrade_from_option_a2: true,
                         require_clean_canvas: true,
                         stage_a_only: false,
@@ -320,12 +407,13 @@ pub fn execute_flash_helper_action(
                 Ok(FlashHelperExecReport {
                     action: "update",
                     detail: format!(
-                        "layout=split-toob kernel_sha256={} initrd_sha256={} new_sector0_sha256={} stock_1_7788_sha256={} embedded_stock={}",
+                        "layout=split-toob kernel_sha256={} initrd_sha256={} new_sector0_sha256={} stock_1_7788_sha256={} embedded_stock={} mzf1={}",
                         rep.kernel_sha256,
                         rep.initrd_total_sha256,
                         rep.new_sector0_sha256,
                         rep.stock_protected_sha256,
                         usize::from(rep.embedded_stock_cpio),
+                        usize::from(rep.mzf1_outcome.is_some()),
                     ),
                 })
             } else {
@@ -762,8 +850,19 @@ pub fn run_as_pid1() -> ! {
         }
     };
 
+    let (fb_kind, fb_os_name) = match &cfg {
+        FlashHelperConfig::Uninstall { os_name, .. } => {
+            (FbProgressKind::Uninstalling, os_name.as_str())
+        }
+        FlashHelperConfig::Update { os_name, .. } => (FbProgressKind::Installing, os_name.as_str()),
+    };
+
     // Match Stock `/init` (`0x8c1c`): trigger deferred platform device init before loading FlashFX.
     let _ = std::fs::write("/proc/deferred_init", b"1");
+
+    // Best-effort calm proportional-Inter `/dev/fb0` progress (step 0: Verifying 25%).
+    let mut fb_prog = Fb0ProgressPresenter::open_best_effort();
+    fb_prog.present(fb_kind, fb_os_name, 0);
 
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .ok()
@@ -816,6 +915,9 @@ pub fn run_as_pid1() -> ! {
         }
     };
 
+    // Calm `/dev/fb0` progress (step 1: Installing / Uninstalling 64%).
+    fb_prog.present(fb_kind, fb_os_name, 1);
+
     let auth = WriteSafetyAuth {
         allow_regular_file: false,
         human_signoff_and_backup: true,
@@ -824,6 +926,8 @@ pub fn run_as_pid1() -> ! {
 
     match execute_flash_helper_action(&cfg, ffx_path, auth) {
         Ok(rep) => {
+            // Calm `/dev/fb0` progress (step 2: Done. / Restarting 100%).
+            fb_prog.present(fb_kind, fb_os_name, 2);
             println!("GL_FLASH_HELPER_OK: action={} {}", rep.action, rep.detail);
         }
         Err(e) => {

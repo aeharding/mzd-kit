@@ -20,6 +20,9 @@
 //!     overlaps `> 7.97 MiB` payloads; Linux 7 uses embedded initramfs + appended DTB).
 
 pub mod cpio;
+pub mod fb_progress;
+pub mod fb_progress_font;
+pub mod mzf1;
 pub mod pid1_helper;
 pub mod preflight;
 pub mod sha256;
@@ -234,6 +237,10 @@ pub struct SplitInstallOptions {
     /// Optional path (e.g. on USB Key) where a verified copy of the user's own `3,985,408 B`
     /// Stock `0..=7,783` image is written BEFORE any `/dev/ffx00` write (Layer 4 armor!).
     pub backup_stock_out: Option<std::path::PathBuf>,
+    /// Optional `/dev/mmcblk0boot1` (or offline mock image) path where the immutable mirrored
+    /// A/B `MZF1` factory Sector-0 anchor (`0x00400` / `0x00C00`) is written once on fresh
+    /// install and preserved untouched across OS-to-OS overwrites.
+    pub boot1_path: Option<std::path::PathBuf>,
     /// Require clean-canvas `0xfe` tail (`7,789..44,743`) on fresh install (default `true`).
     pub require_clean_canvas: bool,
     pub allow_upgrade_from_option_a2: bool,
@@ -251,6 +258,7 @@ impl Default for SplitInstallOptions {
             expected_initramfs_sha256: None,
             embed_stock_cpio: true,
             backup_stock_out: None,
+            boot1_path: None,
             require_clean_canvas: true,
             allow_upgrade_from_option_a2: false,
             stage_a_only: false,
@@ -281,6 +289,7 @@ pub struct SplitInstallReport {
     pub stock_protected_sha256: Digest,
     pub old_sector0_sha256: Digest,
     pub new_sector0_sha256: Digest,
+    pub mzf1_outcome: Option<mzf1::Mzf1AnchorOutcome>,
 }
 
 /// Summary returned by [`verify_split_toob`].
@@ -320,6 +329,12 @@ pub struct RevertOptions {
     pub expected_stock_sha256: Option<Digest>,
     /// After sector 0 is restored and verified, refill sectors `8,192..44,680` with `0xfe`.
     pub restore_erased_fill: bool,
+    /// Optional `/dev/mmcblk0boot1` (or offline mock image) path to scrub back to factory fill
+    /// AFTER `/dev/ffx00` is 100% restored and verified.
+    pub boot1_path: Option<std::path::PathBuf>,
+    /// Scrub `boot1_path` back to its factory fill byte (`MZF1.boot1_factory_fill`, else `0x00`)
+    /// after `/dev/ffx00` revert succeeds, achieving 0-byte-diff across every flash chip.
+    pub scrub_boot1: bool,
     pub dry_run: bool,
     pub auth: WriteSafetyAuth,
 }
@@ -329,6 +344,8 @@ impl Default for RevertOptions {
         Self {
             expected_stock_sha256: None,
             restore_erased_fill: false,
+            boot1_path: None,
+            scrub_boot1: false,
             dry_run: true,
             auth: WriteSafetyAuth::default(),
         }
@@ -343,6 +360,7 @@ pub struct RevertReport {
     pub factory_sector0_sha256: Digest,
     pub stock_protected_sha256: Digest,
     pub full_image_sha256: Digest,
+    pub boot1_scrub: Option<mzf1::Boot1ScrubReport>,
 }
 
 /// Unconditionally refuse any path targeting forbidden flash/eFuse/eMMC/physical-memory devices
@@ -1280,6 +1298,11 @@ pub fn install_split_toob(
 ) -> Result<SplitInstallReport, OptionA2Error> {
     let factory_sec0 = read_bounded_regular(factory_sector0_path, SECTOR_SIZE as u64)?;
     validate_factory_sector0(&factory_sec0)?;
+    if !opts.embed_stock_cpio {
+        return Err(OptionA2Error::SafetyInterlock(
+            "embed_stock_cpio = true is mandatory for Split-TOOB installs so Zero-USB Uninstall and Boot Mazda Connect remain intact across OS overwrites".to_string(),
+        ));
+    }
 
     let kernel_dtb = read_bounded_regular(kernel_dtb_path, SPLIT_KERNEL_MAX_BYTES as u64)?;
     let kernel_sectors = validate_zimage_dtb(&kernel_dtb)?;
@@ -1370,6 +1393,23 @@ pub fn install_split_toob(
         write_atomic_regular_backup(backup_path, &stock_0_7783)?;
     }
 
+    // Phase 1 immutable mirrored A/B `MZF1` anchor in `mmcblk0boot1` (`0x00400` / `0x00C00`):
+    // Written once on fresh install, cross-checked and preserved untouched across OS overwrites!
+    let factory_sec0_arr: [u8; SECTOR_SIZE] = factory_sec0.as_slice().try_into().map_err(|_| {
+        OptionA2Error::InvalidInput("factory_sector0 must be exactly 512 bytes".to_string())
+    })?;
+    let mzf1_outcome = if let Some(ref b1_path) = opts.boot1_path {
+        Some(mzf1::ensure_mzf1_anchor(
+            b1_path,
+            &factory_sec0_arr,
+            stock_before_sha256,
+            opts.auth.allow_regular_file,
+            opts.dry_run,
+        )?)
+    } else {
+        None
+    };
+
     let concat_pad_zeros = [0u8; 3];
     let (pad_slice, stock_trailer): (&[u8], Vec<u8>) = if opts.embed_stock_cpio {
         let pad_n = cpio::concat_pad_len(base_initramfs.len());
@@ -1431,6 +1471,7 @@ pub fn install_split_toob(
             stock_protected_sha256: stock_before_sha256,
             old_sector0_sha256,
             new_sector0_sha256,
+            mzf1_outcome,
         });
     }
 
@@ -1513,6 +1554,7 @@ pub fn install_split_toob(
             stock_protected_sha256: stock_after_a,
             old_sector0_sha256,
             new_sector0_sha256,
+            mzf1_outcome,
         });
     }
 
@@ -1548,6 +1590,7 @@ pub fn install_split_toob(
         stock_protected_sha256: stock_after_a,
         old_sector0_sha256,
         new_sector0_sha256,
+        mzf1_outcome,
     })
 }
 
@@ -2104,8 +2147,21 @@ pub fn revert_to_factory(
     opts: &RevertOptions,
 ) -> Result<RevertReport, OptionA2Error> {
     let factory_sec0 = read_bounded_regular(factory_sector0_path, SECTOR_SIZE as u64)?;
-    validate_factory_sector0(&factory_sec0)?;
-    let factory_sector0_sha256 = Sha256::hash_bytes(&factory_sec0);
+    let factory_sec0_arr: [u8; SECTOR_SIZE] = factory_sec0.as_slice().try_into().map_err(|_| {
+        OptionA2Error::InvalidInput("factory_sector0 must be exactly 512 bytes".to_string())
+    })?;
+    revert_to_factory_from_bytes(target_path, &factory_sec0_arr, opts)
+}
+
+/// 1-command atomic factory revert directly from a validated in-memory 512-byte factory Sector 0
+/// (e.g., resolved from mirrored `MZF1` in `mmcblk0boot1` or read-only `/lib/stock/ffx00-stock.bin`).
+pub fn revert_to_factory_from_bytes(
+    target_path: &Path,
+    factory_sec0: &[u8; SECTOR_SIZE],
+    opts: &RevertOptions,
+) -> Result<RevertReport, OptionA2Error> {
+    validate_factory_sector0(factory_sec0)?;
+    let factory_sector0_sha256 = Sha256::hash_bytes(factory_sec0);
 
     let opened = open_target(
         target_path,
@@ -2123,17 +2179,30 @@ pub fn revert_to_factory(
 
     if opts.dry_run {
         let full_image_sha256 = hash_range(&opened.file, 0, opened.size_bytes)?;
+        let boot1_scrub = if opts.scrub_boot1
+            && let Some(ref b1) = opts.boot1_path
+        {
+            Some(mzf1::scrub_boot1_to_factory_fill(
+                b1,
+                None,
+                opts.auth.allow_regular_file,
+                true,
+            )?)
+        } else {
+            None
+        };
         return Ok(RevertReport {
             dry_run: true,
             restored_erased_fill: false,
             factory_sector0_sha256,
             stock_protected_sha256: stock_before,
             full_image_sha256,
+            boot1_scrub,
         });
     }
 
     // 1. Atomic 512 B sector-0 restore to Stock FIRST (so Stock is immediately bootable!)
-    write_all_at_offset(&opened.file, &factory_sec0, 0)?;
+    write_all_at_offset(&opened.file, factory_sec0, 0)?;
     flush_and_drop_cache(&opened)?;
 
     let mut readback = [0u8; SECTOR_SIZE];
@@ -2168,11 +2237,27 @@ pub fn revert_to_factory(
     }
     let full_image_sha256 = hash_range(&opened.file, 0, opened.size_bytes)?;
 
+    // 3. ONLY AFTER `/dev/ffx00` is 100% restored & verified, scrub `mmcblk0boot1` back to
+    //    its recorded factory fill byte (`MZF1.boot1_factory_fill`, else `0x00`).
+    let boot1_scrub = if opts.scrub_boot1
+        && let Some(ref b1) = opts.boot1_path
+    {
+        Some(mzf1::scrub_boot1_to_factory_fill(
+            b1,
+            None,
+            opts.auth.allow_regular_file,
+            false,
+        )?)
+    } else {
+        None
+    };
+
     Ok(RevertReport {
         dry_run: false,
         restored_erased_fill: opts.restore_erased_fill,
         factory_sector0_sha256,
         stock_protected_sha256: stock_after,
         full_image_sha256,
+        boot1_scrub,
     })
 }

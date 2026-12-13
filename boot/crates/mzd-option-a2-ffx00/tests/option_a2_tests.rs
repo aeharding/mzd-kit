@@ -347,6 +347,7 @@ fn offline_22_9_mib_mock_install_verify_and_byte_identical_factory_revert() {
                 allow_regular_file: true,
                 ..WriteSafetyAuth::default()
             },
+            ..RevertOptions::default()
         },
     )
     .expect("byte-identical factory revert");
@@ -581,6 +582,7 @@ fn p1_2_allow_upgrade_reverts_sector0_before_stage_a_and_pads_final_sector() {
             restore_erased_fill: true,
             dry_run: false,
             auth,
+            ..RevertOptions::default()
         },
     )
     .expect("revert after v1->v2 upgrade");
@@ -650,6 +652,7 @@ fn stock_linux_3_0_35_128kib_stack_safety() {
                     restore_erased_fill: true,
                     dry_run: false,
                     auth,
+                    ..RevertOptions::default()
                 },
             )
             .expect("revert under 128 KiB stack");
@@ -790,6 +793,7 @@ fn phase2b_split_toob_install_stage0_upgrade_verify_and_byte_identical_revert() 
             expected_initramfs_sha256: Some(initrd_v1_sha),
             embed_stock_cpio: true,
             backup_stock_out: Some(backup_stock_path.clone()),
+            boot1_path: None,
             require_clean_canvas: true,
             allow_upgrade_from_option_a2: false,
             stage_a_only: false,
@@ -943,6 +947,7 @@ fn phase2b_split_toob_install_stage0_upgrade_verify_and_byte_identical_revert() 
             restore_erased_fill: true,
             dry_run: false,
             auth,
+            ..RevertOptions::default()
         },
     )
     .expect("revert Split-TOOB to factory");
@@ -1454,16 +1459,24 @@ fn phase2b_vip_keepalive_wire_protocol_spidev_guard_and_module_resolvers() {
         expected_initramfs_sha256: None,
         cmdline: "greenlight.direct_ibc=1".to_string(),
         embed_stock_cpio: true,
+        boot1_path: None,
+        os_name: "Custom OS".to_string(),
         expected_stock_sha256: None,
     }));
     assert!(requires_vip_keepalive(&FlashHelperConfig::Uninstall {
         factory_sector0_path: PathBuf::from("/gl-fh/factory-sector0.bin"),
         restore_erased_fill: true,
+        scrub_boot1: true,
+        boot1_path: None,
+        os_name: "Custom OS".to_string(),
         expected_stock_sha256: None,
     }));
     assert!(!requires_vip_keepalive(&FlashHelperConfig::Uninstall {
         factory_sector0_path: PathBuf::from("/gl-fh/factory-sector0.bin"),
         restore_erased_fill: false,
+        scrub_boot1: false,
+        boot1_path: None,
+        os_name: "Custom OS".to_string(),
         expected_stock_sha256: None,
     }));
 
@@ -1500,4 +1513,273 @@ fn phase2b_vip_keepalive_wire_protocol_spidev_guard_and_module_resolvers() {
     fs::create_dir_all(sym_spidev.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&spidev_real, &sym_spidev).unwrap();
     assert_eq!(resolve_spidev_module_path(&bad_rootfs, "3.0.35"), None);
+}
+
+#[test]
+fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
+    use option_a2_ffx00::mzf1::{
+        FactorySector0Source, MZF1_RECORD_LEN, MZF1_SLOT_A_OFFSET, MZF1_SLOT_B_OFFSET, Mzf1Anchor,
+        Mzf1AnchorOutcome, read_mzf1_anchor, resolve_factory_sector0_with_fallback,
+        validate_boot1_target_path,
+    };
+    use option_a2_ffx00::pid1_helper::parse_action_env;
+    use option_a2_ffx00::preflight::{
+        Boot1CanvasState, DEFAULT_GREENLIGHT_BOOT1_MAGICS, verify_boot1_clean_canvas,
+    };
+    use option_a2_ffx00::{
+        SplitInstallOptions, extract_stock_toob_image, install_split_toob,
+        revert_to_factory_from_bytes,
+    };
+
+    // 1. Forbidden boot1 paths MUST fail closed!
+    for bad in [
+        "/dev/mmcblk0",
+        "/dev/mmcblk0p1",
+        "/dev/mmcblk0boot0",
+        "/dev/mmcblk0rpmb",
+        "/dev/mtd0",
+        "/dev/mtdblock2",
+        "/dev/spidev0.0",
+        "/dev/mem",
+        "/dev/ffx00",
+    ] {
+        assert!(
+            matches!(
+                validate_boot1_target_path(Path::new(bad), false),
+                Err(OptionA2Error::ForbiddenTarget(_))
+            ),
+            "expected ForbiddenTarget for {bad}"
+        );
+        assert!(
+            matches!(
+                validate_boot1_target_path(Path::new(bad), true),
+                Err(OptionA2Error::ForbiddenTarget(_))
+            ),
+            "expected ForbiddenTarget even with allow_regular_file for {bad}"
+        );
+    }
+    assert!(validate_boot1_target_path(Path::new("/dev/mmcblk0boot1"), false).is_ok());
+
+    // 2. GL_FH_EMBED_STOCK=0 MUST fail closed!
+    assert!(matches!(
+        parse_action_env(
+            "GL_FH_ACTION=update\nGL_FH_KERNEL_PATH=/k\nGL_FH_KERNEL_SHA256=0000000000000000000000000000000000000000000000000000000000000000\nGL_FH_EMBED_STOCK=0\n"
+        ),
+        Err(OptionA2Error::SafetyInterlock(_))
+    ));
+
+    // 3. Full 0-byte-diff round-trip for BOTH 0x00 (MMC04G) and 0xFF blank factory boot1 fills:
+    //    Pristine factory -> Install OS-A -> Simulate mzd-persist GLC1/GLB1 writes ->
+    //    Overwrite OS-B (MZF1 preserved untouched!) -> Corrupt Slot A & verify self-heal ->
+    //    Zero-USB Uninstall (--restore-erased-fill --scrub-boot1) -> 0 bytes differ on BOTH chips!
+    for fill_byte in [0x00u8, 0xffu8] {
+        let dir = TempDir::new(&format!("mzf1-roundtrip-{fill_byte:02x}"));
+        let ffx_path = dir.path().join("mock-ffx00.bin");
+        let boot1_path = dir.path().join("mock-boot1.bin");
+        let factory_s0_path = dir.path().join("factory-sector0.bin");
+        let stock_fallback_path = dir.path().join("ffx00-stock.bin");
+        let k_a_path = dir.path().join("os-a-kernel");
+        let ir_a_path = dir.path().join("os-a-initrd");
+        let k_b_path = dir.path().join("os-b-kernel");
+        let ir_b_path = dir.path().join("os-b-initrd");
+
+        let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
+        let factory_ffx_sha = Sha256::hash_bytes(&factory_img);
+        let factory_stock_sha = Sha256::hash_bytes(&factory_img[512..(7789 * 512)]);
+        fs::write(&ffx_path, &factory_img).unwrap();
+        fs::write(&factory_s0_path, factory_s0).unwrap();
+
+        let boot1_init = vec![fill_byte; 1024 * 1024]; // 1 MiB mock mmcblk0boot1
+        let factory_boot1_sha = Sha256::hash_bytes(&boot1_init);
+        fs::write(&boot1_path, &boot1_init).unwrap();
+
+        let k_a = make_synthetic_zimage_dtb(96 * 1024, 4096);
+        let mut ir_a = vec![0x28, 0xb5, 0x2f, 0xfd];
+        ir_a.extend((0..32_768).map(|i| (i as u8).wrapping_mul(13)));
+        fs::write(&k_a_path, &k_a).unwrap();
+        fs::write(&ir_a_path, &ir_a).unwrap();
+
+        let k_b = make_synthetic_zimage_dtb(104 * 1024, 4096);
+        let mut ir_b = vec![0x28, 0xb5, 0x2f, 0xfd];
+        ir_b.extend((0..40_960).map(|i| (i as u8).wrapping_mul(31).wrapping_add(9)));
+        fs::write(&k_b_path, &k_b).unwrap();
+        fs::write(&ir_b_path, &ir_b).unwrap();
+
+        let auth = WriteSafetyAuth {
+            allow_regular_file: true,
+            ..WriteSafetyAuth::default()
+        };
+
+        // 3a. Refusing embed_stock_cpio = false MUST fail closed!
+        assert!(matches!(
+            install_split_toob(
+                &ffx_path,
+                &k_a_path,
+                &ir_a_path,
+                &factory_s0_path,
+                &SplitInstallOptions {
+                    embed_stock_cpio: false,
+                    boot1_path: Some(boot1_path.clone()),
+                    dry_run: false,
+                    auth,
+                    ..SplitInstallOptions::default()
+                }
+            ),
+            Err(OptionA2Error::SafetyInterlock(_))
+        ));
+
+        // 3b. Fresh install OS-A -> writes mirrored A/B MZF1 anchor with exact fill_byte!
+        let rep_a = install_split_toob(
+            &ffx_path,
+            &k_a_path,
+            &ir_a_path,
+            &factory_s0_path,
+            &SplitInstallOptions {
+                expected_stock_sha256: Some(factory_stock_sha),
+                boot1_path: Some(boot1_path.clone()),
+                backup_stock_out: Some(stock_fallback_path.clone()),
+                dry_run: false,
+                auth,
+                ..SplitInstallOptions::default()
+            },
+        )
+        .expect("fresh OS-A Split-TOOB install with MZF1");
+        assert_eq!(
+            rep_a.mzf1_outcome,
+            Some(Mzf1AnchorOutcome::WrittenFresh {
+                boot1_factory_fill: fill_byte
+            })
+        );
+        let loaded = read_mzf1_anchor(&boot1_path).unwrap().unwrap();
+        assert!(loaded.slot_a_valid && loaded.slot_b_valid);
+        assert_eq!(loaded.anchor.boot1_factory_fill, fill_byte);
+        assert_eq!(loaded.anchor.factory_sector0, factory_s0);
+        assert_eq!(loaded.anchor.stock_protected_sha256, factory_stock_sha);
+
+        // Preflight recognizes MZF1-only boot1 on --allow-upgrade!
+        let (_sz, st) =
+            verify_boot1_clean_canvas(&boot1_path, true, DEFAULT_GREENLIGHT_BOOT1_MAGICS).unwrap();
+        assert_eq!(st, Boot1CanvasState::ExistingGreenlight(*b"MZF1"));
+
+        // 3c. Simulate runtime mzd-persist writing GLC1 (0x00000/0x00800) + GLB1 (0x01000) + GLM1 (0x21000)
+        //     Verify ZERO overlap with MZF1 at 0x00400/0x00C00!
+        {
+            let mut raw = fs::read(&boot1_path).unwrap();
+            raw[0x00000..0x00004].copy_from_slice(b"GLC1");
+            raw[0x00800..0x00804].copy_from_slice(b"GLC1");
+            raw[0x01000..0x01004].copy_from_slice(b"GLB1");
+            raw[0x21000..0x21004].copy_from_slice(b"GLM1");
+            // Also corrupt MZF1 Slot A to prove OS-B upgrade self-heals Slot A from Slot B!
+            raw[MZF1_SLOT_A_OFFSET as usize + 100] ^= 0x55;
+            fs::write(&boot1_path, raw).unwrap();
+        }
+        let torn = read_mzf1_anchor(&boot1_path).unwrap().unwrap();
+        assert!(!torn.slot_a_valid && torn.slot_b_valid);
+
+        // 3d. Overwrite OS-A -> OS-B: preserves MZF1 untouched & heals torn Slot A!
+        let rep_b = install_split_toob(
+            &ffx_path,
+            &k_b_path,
+            &ir_b_path,
+            &factory_s0_path,
+            &SplitInstallOptions {
+                expected_stock_sha256: Some(factory_stock_sha),
+                boot1_path: Some(boot1_path.clone()),
+                allow_upgrade_from_option_a2: true,
+                dry_run: false,
+                auth,
+                ..SplitInstallOptions::default()
+            },
+        )
+        .expect("OS-A -> OS-B Split-TOOB overwrite");
+        assert_eq!(
+            rep_b.mzf1_outcome,
+            Some(Mzf1AnchorOutcome::Preserved {
+                boot1_factory_fill: fill_byte,
+                healed_slot: true,
+            })
+        );
+        let healed = read_mzf1_anchor(&boot1_path).unwrap().unwrap();
+        assert!(healed.slot_a_valid && healed.slot_b_valid);
+        assert_eq!(healed.anchor.boot1_factory_fill, fill_byte);
+
+        // 3e. Resolve factory Sector 0 purely from MZF1 (Zero-USB!) and execute full 0-byte-diff revert!
+        let resolved =
+            resolve_factory_sector0_with_fallback(Some(&boot1_path), Some(&stock_fallback_path))
+                .expect("resolve factory sector 0 from MZF1");
+        assert_eq!(
+            resolved.source,
+            FactorySector0Source::Boot1Mzf1 {
+                boot1_factory_fill: fill_byte
+            }
+        );
+
+        let rev = revert_to_factory_from_bytes(
+            &ffx_path,
+            &resolved.factory_sector0,
+            &RevertOptions {
+                expected_stock_sha256: resolved.stock_protected_sha256,
+                restore_erased_fill: true,
+                boot1_path: Some(boot1_path.clone()),
+                scrub_boot1: true,
+                dry_run: false,
+                auth,
+            },
+        )
+        .expect("Zero-USB 0-byte-diff revert across ffx00 + boot1");
+        assert_eq!(
+            rev.full_image_sha256, factory_ffx_sha,
+            "ffx00 MUST be 0-bytes-different from factory!"
+        );
+        let scrub = rev.boot1_scrub.expect("boot1 scrub report");
+        assert_eq!(scrub.fill_byte, fill_byte);
+        assert_eq!(
+            scrub.full_boot1_sha256, factory_boot1_sha,
+            "boot1 MUST be 0-bytes-different from factory fill 0x{fill_byte:02x}!"
+        );
+        assert_eq!(fs::read(&ffx_path).unwrap(), factory_img);
+        assert_eq!(fs::read(&boot1_path).unwrap(), boot1_init);
+
+        // 3f. Even if boot1 is completely wiped (all zeros), fallback to /lib/stock/ffx00-stock.bin[0..512]
+        //     STILL resolves factory Sector 0 cleanly for Zero-USB Uninstall!
+        let wiped_b1 = dir.path().join("wiped-boot1.bin");
+        fs::write(&wiped_b1, vec![0u8; 512 * 1024]).unwrap();
+        let fb = resolve_factory_sector0_with_fallback(Some(&wiped_b1), Some(&stock_fallback_path))
+            .expect("fallback to stock TOOB when boot1 wiped");
+        assert_eq!(fb.source, FactorySector0Source::StockToobFallback);
+        assert_eq!(fb.factory_sector0, factory_s0);
+
+        // 3g. MZF1 codec rejects bit flips & disagreed A/B slots fail-closed!
+        let enc = Mzf1Anchor::new(factory_s0, factory_stock_sha, fill_byte)
+            .unwrap()
+            .encode();
+        assert_eq!(enc.len(), MZF1_RECORD_LEN);
+        let mut bad = enc;
+        bad[MZF1_RECORD_LEN - 1] ^= 0x80;
+        assert!(matches!(
+            Mzf1Anchor::decode(&bad),
+            Err(OptionA2Error::IntegrityMismatch(_))
+        ));
+
+        // Verify clean reinstall after uninstall works again (0 bytes leftover)!
+        let (stock_again, _) = extract_stock_toob_image(&ffx_path, &factory_s0_path).unwrap();
+        assert_eq!(&stock_again[..512], &factory_s0);
+        let mut raw_ab = vec![fill_byte; 512 * 1024];
+        let enc_00 = Mzf1Anchor::new(factory_s0, factory_stock_sha, 0x00)
+            .unwrap()
+            .encode();
+        let enc_ff = Mzf1Anchor::new(factory_s0, factory_stock_sha, 0xff)
+            .unwrap()
+            .encode();
+        raw_ab[MZF1_SLOT_A_OFFSET as usize..MZF1_SLOT_A_OFFSET as usize + MZF1_RECORD_LEN]
+            .copy_from_slice(&enc_00);
+        raw_ab[MZF1_SLOT_B_OFFSET as usize..MZF1_SLOT_B_OFFSET as usize + MZF1_RECORD_LEN]
+            .copy_from_slice(&enc_ff);
+        let disagree_b1 = dir.path().join("disagree-boot1.bin");
+        fs::write(&disagree_b1, raw_ab).unwrap();
+        assert!(matches!(
+            read_mzf1_anchor(&disagree_b1),
+            Err(OptionA2Error::IntegrityMismatch(_))
+        ));
+    }
 }

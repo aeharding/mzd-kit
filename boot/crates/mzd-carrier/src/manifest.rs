@@ -284,6 +284,7 @@ impl Default for SafetyPolicy {
 pub struct BootManifest {
     pub schema: u32,
     pub name: String,
+    pub version: Option<String>,
     pub board: String,
     pub kexec_mode: KexecMode,
     pub kexec_module: SafeRelPath,
@@ -370,6 +371,7 @@ impl BootManifest {
 
         let mut schema: Option<u32> = None;
         let mut name: Option<String> = None;
+        let mut version: Option<String> = None;
         let mut board: Option<String> = None;
         let mut kexec_mode = KexecMode::Staged;
         let mut kexec_module: Option<SafeRelPath> = None;
@@ -461,8 +463,27 @@ impl BootManifest {
                 }
                 (Section::Root, "name") => {
                     let s = parse_string(val_str, line_no, "name")?;
-                    validate_non_empty_single_line(&s, "name")?;
-                    name = Some(s);
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        validate_non_empty_single_line(trimmed, "name")?;
+                        name = Some(trimmed.to_string());
+                    }
+                }
+                (Section::Root, "version") => {
+                    let s = parse_string(val_str, line_no, "version")?;
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        if !trimmed.is_ascii()
+                            || trimmed.len() > 24
+                            || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+                        {
+                            return Err(ManifestError::InvalidValue {
+                                field: "version".to_string(),
+                                reason: "version must be printable ASCII <= 24 bytes".to_string(),
+                            });
+                        }
+                        version = Some(trimmed.to_string());
+                    }
                 }
                 (Section::Root, "board") => {
                     let s = parse_string(val_str, line_no, "board")?;
@@ -542,7 +563,7 @@ impl BootManifest {
         }
 
         let schema = schema.ok_or(ManifestError::MissingField("schema"))?;
-        let name = name.ok_or(ManifestError::MissingField("name"))?;
+        let name = name.unwrap_or_else(|| "<unnamed>".to_string());
         let board = board.ok_or(ManifestError::MissingField("board"))?;
         let kexec_module = kexec_module.ok_or(ManifestError::MissingField("kexec_module"))?;
         let kernel = kernel.ok_or(ManifestError::MissingField("kernel"))?;
@@ -567,6 +588,7 @@ impl BootManifest {
         Ok(Self {
             schema,
             name,
+            version,
             board,
             kexec_mode,
             kexec_module,

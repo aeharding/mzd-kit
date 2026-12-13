@@ -5351,6 +5351,8 @@ fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
         option_a2_bin: &fake_elf,
         action: FlashHelperAction::Uninstall {
             restore_erased_fill: true,
+            scrub_boot1: true,
+            os_name: Some("Greenlight".to_string()),
         },
         expected_stock_sha256: Some(stock_sha),
     })
@@ -5392,6 +5394,7 @@ fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
             expected_kernel_sha256: upd_k_sha,
             expected_initramfs_sha256: Some(upd_i_sha),
             embed_stock_cpio: true,
+            os_name: Some("MyOS".to_string()),
         },
         expected_stock_sha256: Some(stock_sha),
     })
@@ -5416,7 +5419,9 @@ fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
             option_a2_bin:
                 b"not-an-elf-binary-at-all-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad",
             action: FlashHelperAction::Uninstall {
-                restore_erased_fill: false
+                restore_erased_fill: false,
+                scrub_boot1: false,
+                os_name: None,
             },
             expected_stock_sha256: None,
         }),
@@ -5441,6 +5446,7 @@ fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
                 expected_kernel_sha256: wrong_sha,
                 expected_initramfs_sha256: None,
                 embed_stock_cpio: true,
+                os_name: None,
             },
             expected_stock_sha256: None,
         }),
@@ -5458,6 +5464,7 @@ fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
                 expected_kernel_sha256: upd_k_sha,
                 expected_initramfs_sha256: None,
                 embed_stock_cpio: true,
+                os_name: None,
             },
             expected_stock_sha256: None,
         }),

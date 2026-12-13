@@ -56,8 +56,13 @@ const CPIO_MODE_REG_EXEC: u32 = 0o100_755;
 /// Requested flash-helper operation inside the `~4 s` Stock 3.0.35 PID-1 helper environment.
 #[derive(Debug, Clone)]
 pub enum FlashHelperAction {
-    /// Restore factory Stock 3.0.35 sector 0 (and optionally refill `8,192..44,680` with `0xfe`).
-    Uninstall { restore_erased_fill: bool },
+    /// Restore factory Stock 3.0.35 sector 0 (optionally refilling `8,192..44,680` with `0xfe`
+    /// and scrubbing `mmcblk0boot1` back to its recorded factory fill byte).
+    Uninstall {
+        restore_erased_fill: bool,
+        scrub_boot1: bool,
+        os_name: Option<String>,
+    },
     /// Execute Stage-0 Safe Update (`--allow-upgrade`: revert Sector 0 -> Stock, write new
     /// Single-TOOB or Split-TOOB payloads from RAM, verify SHA-256 readback, flip Sector 0).
     Update {
@@ -67,6 +72,7 @@ pub enum FlashHelperAction {
         expected_kernel_sha256: Digest,
         expected_initramfs_sha256: Option<Digest>,
         embed_stock_cpio: bool,
+        os_name: Option<String>,
     },
 }
 
@@ -232,15 +238,41 @@ pub fn build_flash_helper_initrd(
         env_lines.push(format!("GL_FH_EXPECTED_STOCK_SHA256={stock_sha}"));
     }
 
+    let sanitize_os_name = |raw: &Option<String>| -> Option<String> {
+        raw.as_deref().and_then(|s| {
+            let cleaned: String = s
+                .trim()
+                .chars()
+                .filter(|c| {
+                    c.is_ascii()
+                        && (0x20..=0x7e).contains(&(*c as u32))
+                        && !matches!(c, '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&')
+                })
+                .take(40)
+                .collect();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        })
+    };
+
     let update_payloads: Option<(&[u8], Option<&[u8]>)> = match &inputs.action {
         FlashHelperAction::Uninstall {
             restore_erased_fill,
+            scrub_boot1,
+            os_name,
         } => {
             env_lines.push("GL_FH_ACTION=uninstall".to_string());
             env_lines.push(format!(
                 "GL_FH_RESTORE_ERASED_FILL={}",
                 usize::from(*restore_erased_fill)
             ));
+            env_lines.push(format!("GL_FH_SCRUB_BOOT1={}", usize::from(*scrub_boot1)));
+            if let Some(name) = sanitize_os_name(os_name) {
+                env_lines.push(format!("GL_FH_OS_NAME={name}"));
+            }
             None
         }
         FlashHelperAction::Update {
@@ -250,7 +282,14 @@ pub fn build_flash_helper_initrd(
             expected_kernel_sha256,
             expected_initramfs_sha256,
             embed_stock_cpio,
+            os_name,
         } => {
+            if !*embed_stock_cpio {
+                return Err(KexecStockError::InvalidInput(
+                    "embed_stock_cpio = true is mandatory so Zero-USB Uninstall stays intact"
+                        .to_string(),
+                ));
+            }
             if kernel.is_empty() || kernel.len() as u64 > MAX_UPDATE_KERNEL_BYTES {
                 return Err(KexecStockError::InvalidInput(format!(
                     "update kernel size {} outside [1, {MAX_UPDATE_KERNEL_BYTES}]",
@@ -293,10 +332,10 @@ pub fn build_flash_helper_initrd(
                 "GL_FH_KERNEL_PATH={FLASH_HELPER_DATA_DIR}/kernel.dtb"
             ));
             env_lines.push(format!("GL_FH_KERNEL_SHA256={expected_kernel_sha256}"));
-            env_lines.push(format!(
-                "GL_FH_EMBED_STOCK={}",
-                usize::from(*embed_stock_cpio)
-            ));
+            env_lines.push("GL_FH_EMBED_STOCK=1".to_string());
+            if let Some(name) = sanitize_os_name(os_name) {
+                env_lines.push(format!("GL_FH_OS_NAME={name}"));
+            }
             if let (Some(_), Some(exp_i)) = (initramfs, expected_initramfs_sha256) {
                 env_lines.push(format!(
                     "GL_FH_INITRAMFS_PATH={FLASH_HELPER_DATA_DIR}/initramfs.bin"
