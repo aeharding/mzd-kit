@@ -628,7 +628,7 @@ else
         '^\+#define MAZDA_P3_MIN_SECTORS|Path A >= 256 MiB mmcblk0p3 floor' \
         '^\+.*mmc_blk_mazda_init_p3_guard|Path A mmcblk0p3 probe validator and non-p3 BD_READ_ONLY lock' \
         '^\+.*mmc_blk_mazda_req_write_allowed|immutable boot-time mmcblk0p3 LBA hardware fence' \
-        '^\+.*bdev_set_flag\(disk->part0, BD_READ_ONLY\)|whole-disk part0 BD_READ_ONLY lock' \
+        '^\+.*xa_for_each_start\(&disk->part_tbl, idx, part, 1\)|non-p3 partition loop skips part0 so get_disk_ro stays 0 for p3' \
         '^\+.*bdev_set_flag\(part, BD_READ_ONLY\)|non-p3 partition BD_READ_ONLY lock' \
         '^\+.*bdev_partno\(part\) != 3|strict partno==3 write gate' \
         '^\+.*md->read_only = 1;|un-bypassable md->read_only = 1 lock' \
@@ -648,6 +648,10 @@ else
           HARDRO_OK=0
         fi
       done
+      if grep -Eq '^\+.*bdev_set_flag\(disk->part0, BD_READ_ONLY\)' "${P_HARDRO}"; then
+        fail "Fast-Boot hard-RO patch 0010 must NOT set BD_READ_ONLY on disk->part0 (poisons get_disk_ro() and locks mmcblk0p3 RO!)"
+        HARDRO_OK=0
+      fi
       if [[ "$(grep -cE '^\+.*return -EPERM;' "${P_HARDRO}" || true)" -lt 3 ]]; then
         fail "Fast-Boot hard-RO patch 0010 must return -EPERM in power_ro_lock_store, MMC_IOC_CMD, and MMC_IOC_MULTI_CMD"
         HARDRO_OK=0

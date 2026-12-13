@@ -101,6 +101,69 @@ pub fn format_dynamic_eta(done_bytes: u64, total_bytes: u64, elapsed_secs: f64) 
     }
 }
 
+/// Decision returned by [`ProgressEmitThrottle::classify`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressEmitKind {
+    /// Identical `(phase, pct, eta, multi_minute)` within heartbeat window -> skip UI & UART.
+    Skip,
+    /// Visual state unchanged for `>= 5 s` -> log serial liveness only (zero `/dev/fb0` redraw).
+    SerialHeartbeatOnly,
+    /// Visual state changed (or `Done` / first event) -> emit serial + redraw `/dev/fb0` / JSON.
+    FullUiAndSerial,
+}
+
+/// Coalesces high-frequency 64 KiB chunk callbacks (e.g. ~61,000 callbacks across an 878 MiB
+/// `p1` backup/verify/restore cycle) so `/dev/fb0` redraws and blocking 115200-baud UART logs
+/// only fire when displayed state `(phase, pct, eta, multi_minute)` actually changes, with a
+/// 5-second serial liveness heartbeat during long silent intervals.
+#[derive(Debug, Default)]
+pub struct ProgressEmitThrottle {
+    last_phase: Option<PathAProgressPhase>,
+    last_pct: Option<u8>,
+    last_eta: Option<String>,
+    last_multi_minute: Option<bool>,
+    last_serial_emit: Option<Instant>,
+}
+
+impl ProgressEmitThrottle {
+    pub const SERIAL_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn classify(
+        &mut self,
+        phase: PathAProgressPhase,
+        pct: u8,
+        eta: Option<&str>,
+        multi_minute: bool,
+        now: Instant,
+    ) -> ProgressEmitKind {
+        let clamped = pct.min(100);
+        let changed = self.last_phase != Some(phase)
+            || self.last_pct != Some(clamped)
+            || self.last_eta.as_deref() != eta
+            || self.last_multi_minute != Some(multi_minute)
+            || matches!(phase, PathAProgressPhase::Done);
+        if changed {
+            self.last_phase = Some(phase);
+            self.last_pct = Some(clamped);
+            self.last_eta = eta.map(ToString::to_string);
+            self.last_multi_minute = Some(multi_minute);
+            self.last_serial_emit = Some(now);
+            return ProgressEmitKind::FullUiAndSerial;
+        }
+        if self.last_serial_emit.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= Self::SERIAL_HEARTBEAT_INTERVAL
+        }) {
+            self.last_serial_emit = Some(now);
+            return ProgressEmitKind::SerialHeartbeatOnly;
+        }
+        ProgressEmitKind::Skip
+    }
+}
+
 /// Low-level hardware / loopback / offline-test operations for Path A storage transitions.
 pub trait PathAOps {
     fn disk_geometry(&self) -> DiskGeometry;
@@ -1724,5 +1787,89 @@ mod tests {
         assert!(manifest.contains(&format!("initramfs = \"{}\"", Sha256::hash_bytes(&ir))));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn progress_emit_throttle_coalesces_duplicate_chunks_and_emits_transitions() {
+        let mut th = ProgressEmitThrottle::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            th.classify(
+                PathAProgressPhase::BackingUpMazda,
+                12,
+                Some("About 2 min remaining"),
+                true,
+                t0
+            ),
+            ProgressEmitKind::FullUiAndSerial
+        );
+        // 15,000 identical 64 KiB callbacks within < 5 s MUST all skip!
+        for i in 1..=15_000u64 {
+            let t = t0 + std::time::Duration::from_micros(i * 100);
+            assert_eq!(
+                th.classify(
+                    PathAProgressPhase::BackingUpMazda,
+                    12,
+                    Some("About 2 min remaining"),
+                    true,
+                    t
+                ),
+                ProgressEmitKind::Skip
+            );
+        }
+        // After >= 5 s with unchanged visuals -> serial heartbeat only (no redundant fb0 blit!)
+        let t5 = t0 + std::time::Duration::from_secs(6);
+        assert_eq!(
+            th.classify(
+                PathAProgressPhase::BackingUpMazda,
+                12,
+                Some("About 2 min remaining"),
+                true,
+                t5
+            ),
+            ProgressEmitKind::SerialHeartbeatOnly
+        );
+        // Immediately after heartbeat -> Skip again
+        assert_eq!(
+            th.classify(
+                PathAProgressPhase::BackingUpMazda,
+                12,
+                Some("About 2 min remaining"),
+                true,
+                t5 + std::time::Duration::from_millis(50)
+            ),
+            ProgressEmitKind::Skip
+        );
+        // Changing pct or phase or Done immediately triggers FullUiAndSerial
+        assert_eq!(
+            th.classify(
+                PathAProgressPhase::BackingUpMazda,
+                13,
+                Some("About 2 min remaining"),
+                true,
+                t5 + std::time::Duration::from_millis(60)
+            ),
+            ProgressEmitKind::FullUiAndSerial
+        );
+        assert_eq!(
+            th.classify(
+                PathAProgressPhase::Verifying,
+                13,
+                Some("About 2 min remaining"),
+                true,
+                t5 + std::time::Duration::from_millis(70)
+            ),
+            ProgressEmitKind::FullUiAndSerial
+        );
+        assert_eq!(
+            th.classify(
+                PathAProgressPhase::Done,
+                100,
+                None,
+                false,
+                t5 + std::time::Duration::from_millis(80)
+            ),
+            ProgressEmitKind::FullUiAndSerial
+        );
     }
 }

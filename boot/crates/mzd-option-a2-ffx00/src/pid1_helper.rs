@@ -33,7 +33,8 @@ use crate::mzf1::{
 #[cfg(target_os = "linux")]
 use crate::path_a::{
     MzdBootPayloadSpec, PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions,
-    SlotOsInstallSpec, execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
+    ProgressEmitKind, ProgressEmitThrottle, SlotOsInstallSpec, execute_path_a_install_or_resume,
+    execute_path_a_uninstall_or_resume,
 };
 #[cfg(target_os = "linux")]
 use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind, probe_scratch_directory};
@@ -1560,10 +1561,10 @@ mod linux_sys {
         HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_DESER_AUTO_RESET_CMD,
         LVDS_DESER_HDCP_OFF_CMD, LVDS_NORMAL_MODE_CMD, LVDS_PWRDWN_ALIAS, LVDS_PWRDWN_GPIO,
         LVDS_SER_HDCP_OFF_CMD, MIN_SCRATCH_FREE_BYTES, MzdBootPayloadSpec, OptionA2Error,
-        PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions,
-        RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation, RecoveryStage,
-        ScratchMediaKind, ShrinkPolicy, SlotBootMode, SlotOsInstallSpec, USB_HOST1_PWR_ALIAS,
-        USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIAS, USB_OTG_PWR_GPIO,
+        PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions, ProgressEmitKind,
+        ProgressEmitThrottle, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation,
+        RecoveryStage, ScratchMediaKind, ShrinkPolicy, SlotBootMode, SlotOsInstallSpec,
+        USB_HOST1_PWR_ALIAS, USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIAS, USB_OTG_PWR_GPIO,
         USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS, VIP_FRAME_LEN,
         VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ, VipKeepaliveStats, VipLinkMini,
         WriteSafetyAuth, blkpg, build_fsck_relfs_args, build_mkfs_ext4_args, build_mkfs_relfs_args,
@@ -2366,6 +2367,7 @@ mod linux_sys {
         fb_prog: &'a mut Fb0ProgressPresenter,
         fb_kind: FbProgressKind,
         os_name: String,
+        progress_throttle: ProgressEmitThrottle,
     }
 
     impl PathAOps for Pid1PathAOps<'_> {
@@ -2522,22 +2524,35 @@ mod linux_sys {
             eta: Option<&str>,
             multi_minute_p1_copy: bool,
         ) {
+            let clamped = pct.min(100);
+            let kind = self.progress_throttle.classify(
+                phase,
+                clamped,
+                eta,
+                multi_minute_p1_copy,
+                Instant::now(),
+            );
+            if matches!(kind, ProgressEmitKind::Skip) {
+                return;
+            }
             println!(
                 "GL_FLASH_HELPER_PROGRESS: phase={} pct={} eta={}",
                 phase.label(),
-                pct.min(100),
+                clamped,
                 eta.unwrap_or("")
             );
-            self.fb_prog
-                .present_detailed(&crate::fb_progress::FbProgressSpec {
-                    kind: self.fb_kind,
-                    os_name: &self.os_name,
-                    pct: pct.min(100),
-                    step_label: phase.label(),
-                    eta_label: eta,
-                    multi_minute_p1_copy,
-                    done: matches!(phase, PathAProgressPhase::Done),
-                });
+            if matches!(kind, ProgressEmitKind::FullUiAndSerial) {
+                self.fb_prog
+                    .present_detailed(&crate::fb_progress::FbProgressSpec {
+                        kind: self.fb_kind,
+                        os_name: &self.os_name,
+                        pct: clamped,
+                        step_label: phase.label(),
+                        eta_label: eta,
+                        multi_minute_p1_copy,
+                        done: matches!(phase, PathAProgressPhase::Done),
+                    });
+            }
         }
     }
 
@@ -2678,6 +2693,7 @@ mod linux_sys {
                     fb_prog,
                     fb_kind,
                     os_name: os_name.clone(),
+                    progress_throttle: ProgressEmitThrottle::new(),
                 };
                 let opts = PathAInstallOptions {
                     scratch_dir: scratch_guard.mount_dir.clone(),
@@ -2795,6 +2811,7 @@ mod linux_sys {
                     fb_prog,
                     fb_kind,
                     os_name: os_name.clone(),
+                    progress_throttle: ProgressEmitThrottle::new(),
                 };
                 let opts = PathAUninstallOptions {
                     scratch_dir: scratch_guard.mount_dir.clone(),

@@ -90,10 +90,10 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
 +	struct block_device *part;
 +	unsigned long idx;
 +
-+	if (disk->part0)
-+		bdev_set_flag(disk->part0, BD_READ_ONLY);
++	/* Never set BD_READ_ONLY on part0 (get_disk_ro checks part0 & poisons p3). */
++	/* Whole-disk MBR/part0 writes stay blocked by partno==3 + p3 LBA fence. */
 +	rcu_read_lock();
-+	xa_for_each(&disk->part_tbl, idx, part) {
++	xa_for_each_start(&disk->part_tbl, idx, part, 1) {
 +		if (idx != 3)
 +			bdev_set_flag(part, BD_READ_ONLY);
 +	}

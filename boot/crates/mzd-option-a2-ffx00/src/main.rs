@@ -977,6 +977,7 @@ struct StockPathAOps {
     boot1_path: Option<PathBuf>,
     auth: WriteSafetyAuth,
     progress_file: Option<PathBuf>,
+    progress_throttle: option_a2_ffx00::path_a::ProgressEmitThrottle,
 }
 
 impl PathAOps for StockPathAOps {
@@ -1148,20 +1149,35 @@ impl PathAOps for StockPathAOps {
         eta: Option<&str>,
         multi_minute_p1_copy: bool,
     ) {
+        let clamped = pct.min(100);
+        let kind = self.progress_throttle.classify(
+            phase,
+            clamped,
+            eta,
+            multi_minute_p1_copy,
+            std::time::Instant::now(),
+        );
+        if matches!(kind, option_a2_ffx00::path_a::ProgressEmitKind::Skip) {
+            return;
+        }
         let eta_txt = eta.unwrap_or("");
         println!(
             "PATH_A_PROGRESS: phase={} pct={} eta={} multi_minute={}",
             phase.label(),
-            pct.min(100),
+            clamped,
             eta_txt,
             usize::from(multi_minute_p1_copy)
         );
-        if let Some(ref pfile) = self.progress_file {
+        if matches!(
+            kind,
+            option_a2_ffx00::path_a::ProgressEmitKind::FullUiAndSerial
+        ) && let Some(ref pfile) = self.progress_file
+        {
             let tmp = pfile.with_extension(format!("tmp.{}", std::process::id()));
             let payload = format!(
                 "{{\"phase\":\"{}\",\"pct\":{},\"eta\":\"{}\",\"multiMinute\":{}}}\n",
                 json_escape_cli(phase.label()),
-                pct.min(100),
+                clamped,
                 json_escape_cli(eta_txt),
                 if multi_minute_p1_copy {
                     "true"
@@ -1301,6 +1317,7 @@ fn cmd_path_a_install(args: &[String]) -> i32 {
         boot1_path: boot1,
         auth,
         progress_file,
+        progress_throttle: option_a2_ffx00::path_a::ProgressEmitThrottle::new(),
     };
     let opts = PathAInstallOptions {
         scratch_dir,
@@ -1585,6 +1602,7 @@ fn cmd_path_a_uninstall(args: &[String]) -> i32 {
         boot1_path: boot1,
         auth,
         progress_file,
+        progress_throttle: option_a2_ffx00::path_a::ProgressEmitThrottle::new(),
     };
     let opts = PathAUninstallOptions {
         scratch_dir,
