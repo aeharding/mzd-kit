@@ -826,6 +826,47 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
                 "[hal]   usb_bundle_ready present=false".to_string()
             }
         }
+        HalEvent::Powertrain(pt) => {
+            let mut parts = Vec::new();
+            if let Some(rpm) = pt.engine_rpm {
+                parts.push(format!("rpm={rpm}"));
+            }
+            if let Some(spd) = pt.pcm_speed_kph_x100 {
+                parts.push(format!("pcm_speed={:.2}km/h", f64::from(spd) / 100.0));
+            }
+            if let Some(ped) = pt.accel_pedal_raw {
+                parts.push(format!("pedal={ped}"));
+            }
+            if let Some(cool) = pt.coolant_temp_c {
+                parts.push(format!("coolant={cool}C"));
+            }
+            if let Some(baro) = pt.baro_kpa {
+                parts.push(format!("baro={baro}kPa"));
+            }
+            if let Some(odo) = pt.odometer_km {
+                parts.push(format!("odo={odo}km"));
+            }
+            if let Some(amb) = pt.ambient_temp_c {
+                parts.push(format!("ambient={amb}C"));
+            }
+            if let Some(mv) = pt.can_battery_mv {
+                parts.push(format!("can_batt={mv}mV"));
+            }
+            if let Some(fuel) = pt.fuel_level_raw {
+                parts.push(format!("fuel_raw={fuel}"));
+            }
+            if let Some(trq) = pt.steering_torque {
+                parts.push(format!("steer_trq={trq:+}"));
+            }
+            if let Some(pwr) = pt.epas_assist_power {
+                parts.push(format!("epas_pwr={pwr}"));
+            }
+            if parts.is_empty() {
+                "[hal]   powertrain empty".to_string()
+            } else {
+                format!("[hal]   powertrain {}", parts.join(" "))
+            }
+        }
     }
 }
 
@@ -1114,5 +1155,25 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             json_escape(&b.sha256),
             json_escape(&b.bundle_dir),
         ),
+        HalEvent::Powertrain(pt) => {
+            fn opt_num<T: ToString>(v: Option<T>) -> String {
+                v.map(|x| x.to_string()).unwrap_or_else(|| "null".into())
+            }
+            format!(
+                "{{\"source\":\"hal\",\"type\":\"powertrain\",\"valid_mask\":{},\"engine_rpm\":{},\"pcm_speed_kph_x100\":{},\"accel_pedal_raw\":{},\"coolant_temp_c\":{},\"baro_kpa\":{},\"odometer_km\":{},\"ambient_temp_c\":{},\"can_battery_mv\":{},\"fuel_level_raw\":{},\"steering_torque\":{},\"epas_assist_power\":{}}}",
+                pt.valid_mask(),
+                opt_num(pt.engine_rpm),
+                opt_num(pt.pcm_speed_kph_x100),
+                opt_num(pt.accel_pedal_raw),
+                opt_num(pt.coolant_temp_c),
+                opt_num(pt.baro_kpa),
+                opt_num(pt.odometer_km),
+                opt_num(pt.ambient_temp_c),
+                opt_num(pt.can_battery_mv),
+                opt_num(pt.fuel_level_raw),
+                opt_num(pt.steering_torque),
+                opt_num(pt.epas_assist_power),
+            )
+        }
     }
 }

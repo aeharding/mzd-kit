@@ -202,6 +202,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0013` | `EvtFlightRecorder` | `12 B` | `chunk_index:u16`, `total_chunks:u16`, `total_entries:u32`, `dropped_entries:u32` + `FLIGHT_LOG` TLV |
 | `0x0014` | `EvtTimeObservation` | `32 B` | `utc_ms:i64`, `observed_mono_ms:u64`, `uncertainty_ms:u32`, `utc_offset_min:i16`, `dst_offset_min:i16`, `source:u8` (`0..=4`), `flags:u8` (`valid/has_offset/has_dst/has_uncertainty`) |
 | `0x0015` | `EvtUsbBundleReady` | `16 B` + TLVs | `flags` (`present/can_install/has_initramfs`), `schema:u8`, `kernel_bytes:u32`, `initramfs_bytes:u32`, `total_bytes:u32` + opt `BUNDLE_NAME`, `BUNDLE_VERSION`, `BUNDLE_BOARD`, `BUNDLE_SHA256`, `BUNDLE_PATH` |
+| `0x0016` | `EvtPowertrain` | `32 B` | `valid_mask:u32` (`MZD_PT_VALID_*`), `odometer_km:u32`, `engine_rpm:u16`, `pcm_speed_kph_x100:u16`, `accel_pedal_raw:u16`, `baro_kpa:u16`, `can_battery_mv:u16`, `coolant_temp_c:i16`, `ambient_temp_c:i16`, `fuel_level_raw:u8`, `steering_torque:i8`, `epas_assist_power:u8` |
 | `0x00FF` | `Ack` | `0 B` | Header carries `status`, `id`, and `PERSISTED` flag + opt `DETAIL_TEXT` TLV |
 <!-- generated:protocol-hal-events:end -->
 
@@ -337,6 +338,19 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 - **Zero-interference opt-out (`GUEST_CAP_BOOT_UI = 1 << 1`):** Guests that render their own USB OS prompt/update UI pass `MZD_GUEST_CAP_BOOT_UI` in `CmdGuestReady { caps }` (`0x0161`). Layer 1 still verifies USB bundles and delivers `EvtUsbBundleReady` (`0x0015`), with **zero** `EvtYieldDrmMaster(BootPrompt)` and **zero** `DRM_FAILOVER` interference.
 - **Interlock-guarded actions (`CmdUsbUpdate` `0x0167` & `CmdUninstall` `0x0166`):** `CmdUsbUpdate` accepts an optional 1-byte `mode` (`0` = `MZD_USB_UPDATE_INSTALL` [also default for legacy `0 B` frames], `1` = `MZD_USB_UPDATE_TRY`). Both modes require a verified USB bundle (`BadRequest` if absent) and fail closed (`BlockedByInterlock`) in Reverse, while moving, or with `ACC_OFF`; `Install` and `CmdUninstall` additionally enforce `>= 11.8 V` and a verified internal Stock backup (`/lib/stock/ffx00-stock.bin`). Simulator injection uses `CmdSimInject` kind `12` (`MZD_SIM_INJECT_USB_BUNDLE`).
 
+### 6.10 Powertrain, Environmental, Fuel & EPAS Telemetry (`EvtPowertrain`, `0x0016`)
+
+Additive fixed `32 B` C-ABI event (`struct mzd_evt_powertrain` in `sdk/include/mzd.h`) aggregating car-verified Tier-1 vehicle bus telemetry without changing `state.shm` or `EvtVehicle`:
+
+- **Explicit presence bitmask (`valid_mask: u32`, `MZD_PT_VALID_*`):** Bits `0..=10` indicate which fields have been observed so `0 RPM` or `0 °C` is never confused with an unobserved field. Unknown upper bits are ignored cleanly by decoders for v1 forward compatibility.
+- **Car-verified Mazda Gen-1 sources (`docs/VIP_SPI_MAP.md`):**
+  - `0x015B` (`MSG_ENGINE_VEHICLE_THROTTLE`): `engine_rpm` (`u16@3 * 2`, bit 0), `pcm_speed_kph_x100` (`u16@1` in `0.01 km/h`, bit 1), `accel_pedal_raw` (`u16@5`, bit 2).
+  - `0x0107` (`MSG_POWERTRAIN_DATA`): `coolant_temp_c` (`b1 - 40` °C, bit 3), `baro_kpa` (`b4 * 2` kPa, bit 4).
+  - `0x0123` (`MSG_GCC_TELEMETRY`, little-endian `u16` sub-opcodes): `0xC001` `odometer_km` (`u32@2`, bit 5) and `ambient_temp_c` (`b6 - 40` °C, bit 6); `0xC000` `can_battery_mv` (`b7 * 250` mV, bit 7 — coarse CAN rail kept separate from the calibrated `18 mV` ATOD ADC rail in `EvtPower`/`state.shm`).
+  - `0x011B` (`MSG_HEC_MULTI_SWITCH_FUEL`, strictly `mask == 0x04`): `fuel_level_raw` (`b1`, bit 8).
+  - `0x0119` (`MSG_EPAS_CONTROL`): `steering_torque` (`b2 - 128`, signed, bit 9) and `epas_assist_power` (`b1`, bit 10). When `bit 0` (PID `0xD904` `SteWhlComp_An_Est`, `(raw - 16000) * 0.1°`, fault `>= 0x7FFE`) is present, it updates `state.shm.steering_deg_x10` and `EvtVehicle`; trailing `payload[7..10]` stale `0x0116` buffer bleed on `mask=0x7E` frames is ignored.
+- **Incremental merge & connect replay:** Layer 1 merges partial deltas from each CAN frame into a single coherent `PowertrainTelemetry` snapshot, suppresses duplicate unchanged broadcasts, and replays the latest non-empty `EvtPowertrain` to newly connecting clients (omitted before any field is observed). Simulator injection uses `CmdSimInject` kind `13` (`MZD_SIM_INJECT_POWERTRAIN`; passing `valid_mask == 0` clears the snapshot).
+
 ---
 
 ## 7. Zero-Copy Media Endpoints (`camera.sock`, `camera.shm`, `video.sock`, `vpu-stream.sock`)
@@ -445,3 +459,4 @@ Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`)
 - **Override at boot time (kernel command line):** Pass `mzd.mzdd=0` to skip `mzdd` without repacking, or `mzd.mzdd=1` to force `mzdd` back on even if `/etc/mzd/mzdd-disabled` is present.
 - **Direct-hardware ownership contract:** When `mzdd` is disabled, your OS owns `DO_WDI` (`GPIO84`, 400 ms) + VIP `0x0030` keepalive, Reverse camera takeover, LVDS backlight PWM, ACC-OFF clean shutdown, and writing `status=healthy` to `/run/mzd/healthy` (to settle A/B boot and stop the early init kicker). Never run `mzdd` and a direct-hardware `libmzd` process simultaneously on the same CMU.
 - **Clean `libmzd` Rust library boundary:** Link `mzdd/crates/mzd-hal-mazda-gen1` directly — it re-exports `mzd_hal_mazda_gen1::core` (`mzdd-core` board-agnostic deterministic subsystems and `MzdCoreEngine`) and `mzd_hal_mazda_gen1::protocol` (`mzd-protocol` C-ABI types) alongside the zero-allocation Gen-1 silicon codecs and Linux drivers (`vip`, `lvds_uart`, `sdlp`, `linux_hw`), while keeping `mzdd-core`, `mzd-vm`, and `sdk/*` cleanly decoupled from board HAL crates under Safety Gate `[12/20]`.
+- **End-to-end guide & compilable example:** See [`docs/LIBMZD.md`](LIBMZD.md) and [`mzdd/crates/mzd-hal-mazda-gen1/examples/libmzd_direct.rs`](../mzdd/crates/mzd-hal-mazda-gen1/examples/libmzd_direct.rs) for the full single-writer ownership table, cold-boot VIP/LVDS/UART5 wiring, and `/run/mzd/healthy` settle recipe.

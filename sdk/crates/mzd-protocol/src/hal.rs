@@ -169,6 +169,7 @@ pub enum HalOpcode {
     EvtFlightRecorder = 0x0013,
     EvtTimeObservation = 0x0014,
     EvtUsbBundleReady = 0x0015,
+    EvtPowertrain = 0x0016,
     Ack = 0x00FF,
 
     // Commands (Guest -> `mzdd`)
@@ -241,6 +242,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0013 => Ok(Self::EvtFlightRecorder),
             0x0014 => Ok(Self::EvtTimeObservation),
             0x0015 => Ok(Self::EvtUsbBundleReady),
+            0x0016 => Ok(Self::EvtPowertrain),
             0x00FF => Ok(Self::Ack),
             0x0100 => Ok(Self::CmdSetVolume),
             0x0101 => Ok(Self::CmdAdjustVolume),
@@ -1253,6 +1255,128 @@ impl TryFrom<u8> for UsbUpdateMode {
     }
 }
 
+/// Presence bitmask bits for [`PowertrainTelemetry`] (`MZD_PT_VALID_*` in `sdk/include/mzd.h`).
+pub const PT_VALID_RPM: u32 = 1 << 0;
+pub const PT_VALID_PCM_SPEED: u32 = 1 << 1;
+pub const PT_VALID_ACCEL_PEDAL: u32 = 1 << 2;
+pub const PT_VALID_COOLANT_TEMP: u32 = 1 << 3;
+pub const PT_VALID_BARO_KPA: u32 = 1 << 4;
+pub const PT_VALID_ODOMETER_KM: u32 = 1 << 5;
+pub const PT_VALID_AMBIENT_TEMP: u32 = 1 << 6;
+pub const PT_VALID_CAN_BATTERY_MV: u32 = 1 << 7;
+pub const PT_VALID_FUEL_LEVEL: u32 = 1 << 8;
+pub const PT_VALID_STEERING_TORQUE: u32 = 1 << 9;
+pub const PT_VALID_EPAS_POWER: u32 = 1 << 10;
+
+/// Normalized vehicle powertrain, environmental, fuel, odometer, and EPAS telemetry snapshot
+/// (`EvtPowertrain`, `0x0016`, fixed 32 B C-ABI `struct mzd_evt_powertrain`).
+///
+/// Each field is explicitly optional via the wire `valid_mask` bitmask so partial updates from
+/// independent CAN/VIP frames (`0x015B`, `0x0107`, `0x0123`, `0x011B`, `0x0119`) never conflate
+/// unobserved fields with zero readings (such as `0 RPM` or `0 °C`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowertrainTelemetry {
+    /// Engine speed in RPM (`0x015B` `u16@3 * 2`).
+    pub engine_rpm: Option<u16>,
+    /// PCM vehicle speed in `0.01 km/h` (`0x015B` `u16@1`).
+    pub pcm_speed_kph_x100: Option<u16>,
+    /// Raw accelerator pedal position (`0x015B` `u16@5`).
+    pub accel_pedal_raw: Option<u16>,
+    /// Engine coolant temperature in °C (`0x0107` `b1 - 40`).
+    pub coolant_temp_c: Option<i16>,
+    /// Barometric pressure in kPa (`0x0107` `b4 * 2`).
+    pub baro_kpa: Option<u16>,
+    /// Total vehicle odometer in km (`0x0123` sub-opcode `0xC001` `u32@2`).
+    pub odometer_km: Option<u32>,
+    /// Outside ambient temperature in °C (`0x0123` sub-opcode `0xC001` `b6 - 40`).
+    pub ambient_temp_c: Option<i16>,
+    /// CAN GCC supply rail in mV (`0x0123` sub-opcode `0xC000` `b7 * 250`; coarse 250 mV steps,
+    /// distinct from the calibrated 18 mV ATOD ADC rail in `EvtPower`/`state.shm`).
+    pub can_battery_mv: Option<u16>,
+    /// Indicated fuel tank gauge level units (`0x011B` `mask=0x04` `b1`).
+    pub fuel_level_raw: Option<u8>,
+    /// Signed EPAS steering column torque (`0x0119` `b2 - 128`, `0` = centered).
+    pub steering_torque: Option<i8>,
+    /// EPAS assist power level (`0x0119` `b1`).
+    pub epas_assist_power: Option<u8>,
+}
+
+impl PowertrainTelemetry {
+    /// Compute the wire `valid_mask` (`MZD_PT_VALID_*`) for all present fields.
+    #[inline]
+    pub const fn valid_mask(&self) -> u32 {
+        let mut m = 0u32;
+        if self.engine_rpm.is_some() {
+            m |= PT_VALID_RPM;
+        }
+        if self.pcm_speed_kph_x100.is_some() {
+            m |= PT_VALID_PCM_SPEED;
+        }
+        if self.accel_pedal_raw.is_some() {
+            m |= PT_VALID_ACCEL_PEDAL;
+        }
+        if self.coolant_temp_c.is_some() {
+            m |= PT_VALID_COOLANT_TEMP;
+        }
+        if self.baro_kpa.is_some() {
+            m |= PT_VALID_BARO_KPA;
+        }
+        if self.odometer_km.is_some() {
+            m |= PT_VALID_ODOMETER_KM;
+        }
+        if self.ambient_temp_c.is_some() {
+            m |= PT_VALID_AMBIENT_TEMP;
+        }
+        if self.can_battery_mv.is_some() {
+            m |= PT_VALID_CAN_BATTERY_MV;
+        }
+        if self.fuel_level_raw.is_some() {
+            m |= PT_VALID_FUEL_LEVEL;
+        }
+        if self.steering_torque.is_some() {
+            m |= PT_VALID_STEERING_TORQUE;
+        }
+        if self.epas_assist_power.is_some() {
+            m |= PT_VALID_EPAS_POWER;
+        }
+        m
+    }
+
+    /// Returns `true` when no telemetry field has been observed yet.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.valid_mask() == 0
+    }
+
+    /// Merge all present (`Some`) fields from `delta` into `self`.
+    /// Returns `true` if any field changed value or transitioned from `None` to `Some`.
+    pub fn merge_from(&mut self, delta: &Self) -> bool {
+        let mut changed = false;
+        macro_rules! merge_opt {
+            ($field:ident) => {
+                if let Some(v) = delta.$field {
+                    if self.$field != Some(v) {
+                        self.$field = Some(v);
+                        changed = true;
+                    }
+                }
+            };
+        }
+        merge_opt!(engine_rpm);
+        merge_opt!(pcm_speed_kph_x100);
+        merge_opt!(accel_pedal_raw);
+        merge_opt!(coolant_temp_c);
+        merge_opt!(baro_kpa);
+        merge_opt!(odometer_km);
+        merge_opt!(ambient_temp_c);
+        merge_opt!(can_battery_mv);
+        merge_opt!(fuel_level_raw);
+        merge_opt!(steering_torque);
+        merge_opt!(epas_assist_power);
+        changed
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothDevice {
     pub address: String,
@@ -1375,6 +1499,7 @@ pub enum HalEvent {
     },
     TimeObservation(TimeObservation),
     UsbBundleReady(UsbBundleInfo),
+    Powertrain(PowertrainTelemetry),
 }
 
 /// Simulator-only hardware injection event (`0x0F00`, honored ONLY by `mzdd-sim`;
@@ -1422,6 +1547,7 @@ pub enum SimInject {
     },
     TimeObservation(TimeObservation),
     UsbBundle(UsbBundleInfo),
+    Powertrain(PowertrainTelemetry),
 }
 
 /// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
@@ -1737,6 +1863,81 @@ fn decode_usb_bundle_info(payload: &[u8]) -> Result<UsbBundleInfo, ProtocolError
     })
 }
 
+fn encode_powertrain_telemetry(pt: &PowertrainTelemetry) -> [u8; 32] {
+    let mut p = [0u8; 32];
+    p[0..4].copy_from_slice(&pt.valid_mask().to_le_bytes());
+    if let Some(v) = pt.odometer_km {
+        p[4..8].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = pt.engine_rpm {
+        p[8..10].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = pt.pcm_speed_kph_x100 {
+        p[10..12].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = pt.accel_pedal_raw {
+        p[12..14].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = pt.baro_kpa {
+        p[14..16].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = pt.can_battery_mv {
+        p[16..18].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = pt.coolant_temp_c {
+        p[18..20].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = pt.ambient_temp_c {
+        p[20..22].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = pt.fuel_level_raw {
+        p[22] = v;
+    }
+    if let Some(v) = pt.steering_torque {
+        p[23] = v as u8;
+    }
+    if let Some(v) = pt.epas_assist_power {
+        p[24] = v;
+    }
+    p
+}
+
+fn decode_powertrain_telemetry(payload: &[u8]) -> Result<PowertrainTelemetry, ProtocolError> {
+    if payload.len() < 32 {
+        return Err(ProtocolError::Truncated);
+    }
+    let mask = read_u32_le(payload, 0)?;
+    Ok(PowertrainTelemetry {
+        engine_rpm: ((mask & PT_VALID_RPM) != 0)
+            .then(|| read_u16_le(payload, 8))
+            .transpose()?,
+        pcm_speed_kph_x100: ((mask & PT_VALID_PCM_SPEED) != 0)
+            .then(|| read_u16_le(payload, 10))
+            .transpose()?,
+        accel_pedal_raw: ((mask & PT_VALID_ACCEL_PEDAL) != 0)
+            .then(|| read_u16_le(payload, 12))
+            .transpose()?,
+        coolant_temp_c: ((mask & PT_VALID_COOLANT_TEMP) != 0)
+            .then(|| read_i16_le(payload, 18))
+            .transpose()?,
+        baro_kpa: ((mask & PT_VALID_BARO_KPA) != 0)
+            .then(|| read_u16_le(payload, 14))
+            .transpose()?,
+        odometer_km: ((mask & PT_VALID_ODOMETER_KM) != 0)
+            .then(|| read_u32_le(payload, 4))
+            .transpose()?,
+        ambient_temp_c: ((mask & PT_VALID_AMBIENT_TEMP) != 0)
+            .then(|| read_i16_le(payload, 20))
+            .transpose()?,
+        can_battery_mv: ((mask & PT_VALID_CAN_BATTERY_MV) != 0)
+            .then(|| read_u16_le(payload, 16))
+            .transpose()?,
+        fuel_level_raw: ((mask & PT_VALID_FUEL_LEVEL) != 0).then_some(payload[22]),
+        steering_torque: ((mask & PT_VALID_STEERING_TORQUE) != 0).then_some(payload[23] as i8),
+        epas_assist_power: ((mask & PT_VALID_EPAS_POWER) != 0).then_some(payload[24]),
+    })
+}
+
 fn finish_frame(
     op: HalOpcode,
     flags: u16,
@@ -1904,7 +2105,8 @@ impl HalFrame {
             | HalOpcode::EvtYieldDrmMaster
             | HalOpcode::EvtFlightRecorder
             | HalOpcode::EvtTimeObservation
-            | HalOpcode::EvtUsbBundleReady => Ok(Self::Event(decode_event(op, payload)?)),
+            | HalOpcode::EvtUsbBundleReady
+            | HalOpcode::EvtPowertrain => Ok(Self::Event(decode_event(op, payload)?)),
             _ => Ok(Self::Command {
                 id: hdr.id,
                 want_ack: (hdr.flags & HalFlags::WANT_ACK) != 0,
@@ -2453,6 +2655,10 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             let p = encode_usb_bundle_info(info)?;
             finish_frame(HalOpcode::EvtUsbBundleReady, HalFlags::EVENT, 0, 0, &p)
         }
+        HalEvent::Powertrain(pt) => {
+            let p = encode_powertrain_telemetry(pt);
+            finish_frame(HalOpcode::EvtPowertrain, HalFlags::EVENT, 0, 0, &p)
+        }
     }
 }
 
@@ -2775,6 +2981,7 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
         HalOpcode::EvtUsbBundleReady => {
             Ok(HalEvent::UsbBundleReady(decode_usb_bundle_info(payload)?))
         }
+        HalOpcode::EvtPowertrain => Ok(HalEvent::Powertrain(decode_powertrain_telemetry(payload)?)),
         other => Err(ProtocolError::UnknownOpcode(other as u16)),
     }
 }
@@ -3083,6 +3290,10 @@ fn encode_sim_inject(sim: &SimInject) -> Result<Vec<u8>, ProtocolError> {
             p.extend_from_slice(&[12, 0, 0, 0]);
             p.extend_from_slice(&encode_usb_bundle_info(info)?);
         }
+        SimInject::Powertrain(pt) => {
+            p.extend_from_slice(&[13, 0, 0, 0]);
+            p.extend_from_slice(&encode_powertrain_telemetry(pt));
+        }
     }
     Ok(p)
 }
@@ -3206,6 +3417,7 @@ fn decode_sim_inject(payload: &[u8]) -> Result<SimInject, ProtocolError> {
         }
         11 => Ok(SimInject::TimeObservation(decode_time_observation(body)?)),
         12 => Ok(SimInject::UsbBundle(decode_usb_bundle_info(body)?)),
+        13 => Ok(SimInject::Powertrain(decode_powertrain_telemetry(body)?)),
         _ => Err(ProtocolError::InvalidField("sim.kind")),
     }
 }
@@ -4517,6 +4729,20 @@ mod tests {
                 bundle_dir: "/run/mzd/usb-bundle/sdb1".into(),
             })),
             HalFrame::Event(HalEvent::UsbBundleReady(UsbBundleInfo::absent())),
+            HalFrame::Event(HalEvent::Powertrain(PowertrainTelemetry {
+                engine_rpm: Some(1_478),
+                pcm_speed_kph_x100: Some(2_506),
+                accel_pedal_raw: Some(145),
+                coolant_temp_c: Some(85),
+                baro_kpa: Some(98),
+                odometer_km: Some(123_456),
+                ambient_temp_c: Some(-3),
+                can_battery_mv: Some(14_500),
+                fuel_level_raw: Some(60),
+                steering_torque: Some(-30),
+                epas_assist_power: Some(15),
+            })),
+            HalFrame::Event(HalEvent::Powertrain(PowertrainTelemetry::default())),
             HalFrame::Command {
                 id: 133,
                 want_ack: true,
@@ -4643,6 +4869,16 @@ mod tests {
                 id: 47,
                 want_ack: true,
                 cmd: HalCommand::SimInject(SimInject::UsbBundle(UsbBundleInfo::absent())),
+            },
+            HalFrame::Command {
+                id: 48,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::Powertrain(PowertrainTelemetry {
+                    engine_rpm: Some(1_020),
+                    coolant_temp_c: Some(33),
+                    baro_kpa: Some(96),
+                    ..PowertrainTelemetry::default()
+                })),
             },
         ];
 

@@ -2350,7 +2350,7 @@ cargo run --release --bin mzd-pack -- pack \
         <a class="cap-nav-link active" href="#cap-screen-and-camera" data-cap-nav="screen-and-camera"><span class="cap-nav-num">01</span><span class="cap-nav-text">Screen &amp; Camera</span><span class="cap-nav-count" data-cap-nav-count="screen-and-camera">7</span></a>
         <a class="cap-nav-link" href="#cap-controls-and-touch" data-cap-nav="controls-and-touch"><span class="cap-nav-num">02</span><span class="cap-nav-text">Controls &amp; Touch</span><span class="cap-nav-count" data-cap-nav-count="controls-and-touch">4</span></a>
         <a class="cap-nav-link" href="#cap-audio-and-radio" data-cap-nav="audio-and-radio"><span class="cap-nav-num">03</span><span class="cap-nav-text">Audio &amp; Radio</span><span class="cap-nav-count" data-cap-nav-count="audio-and-radio">5</span></a>
-        <a class="cap-nav-link" href="#cap-car-data-and-settings" data-cap-nav="car-data-and-settings"><span class="cap-nav-num">04</span><span class="cap-nav-text">Car Data &amp; Settings</span><span class="cap-nav-count" data-cap-nav-count="car-data-and-settings">7</span></a>
+        <a class="cap-nav-link" href="#cap-car-data-and-settings" data-cap-nav="car-data-and-settings"><span class="cap-nav-num">04</span><span class="cap-nav-text">Car Data &amp; Settings</span><span class="cap-nav-count" data-cap-nav-count="car-data-and-settings">8</span></a>
         <a class="cap-nav-link" href="#cap-power-and-storage" data-cap-nav="power-and-storage"><span class="cap-nav-num">05</span><span class="cap-nav-text">Power &amp; Storage</span><span class="cap-nav-count" data-cap-nav-count="power-and-storage">9</span></a>
         <a class="cap-nav-link" href="#cap-wireless-and-carplay" data-cap-nav="wireless-and-carplay"><span class="cap-nav-num">06</span><span class="cap-nav-text">Wireless &amp; CarPlay</span><span class="cap-nav-count" data-cap-nav-count="wireless-and-carplay">4</span></a>
         <a class="cap-nav-link" href="#cap-still-decoding-and-limits" data-cap-nav="still-decoding-and-limits"><span class="cap-nav-num">07</span><span class="cap-nav-text">Still Decoding &amp; Limits</span><span class="cap-nav-count" data-cap-nav-count="still-decoding-and-limits">5</span></a>
@@ -2380,10 +2380,10 @@ cargo run --release --bin mzd-pack -- pack \
 
       <div class="cap-toolbar" role="region" aria-label="Filter capabilities">
         <div class="cap-filters" role="group" aria-label="Filter by verification status">
-          <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">41</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="car" aria-pressed="false"><span class="cap-dot dot-car" aria-hidden="true"></span>Verified on car <span class="cap-count">18</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false"><span class="cap-dot dot-bench" aria-hidden="true"></span>Verified on bench <span class="cap-count">8</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">10</span></button>
+          <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">42</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="car" aria-pressed="false"><span class="cap-dot dot-car" aria-hidden="true"></span>Verified on car <span class="cap-count">22</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false"><span class="cap-dot dot-bench" aria-hidden="true"></span>Verified on bench <span class="cap-count">6</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">9</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false"><span class="cap-dot dot-gap" aria-hidden="true"></span>Still decoding <span class="cap-count">3</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="not-possible" aria-pressed="false"><span class="cap-dot dot-no" aria-hidden="true"></span>Gen-1 limit <span class="cap-count">2</span></button>
         </div>
@@ -2678,14 +2678,14 @@ cargo run --release --bin mzd-pack -- pack \
           <span class="cap-chapter-num">Chapter 04</span>
           <div class="cap-chapter-title-row">
             <h2>Car Data &amp; Settings</h2>
-            <span class="cap-domain-count">7</span>
+            <span class="cap-domain-count">8</span>
           </div>
           <p>Live vehicle telemetry, headlights, customizable car preferences, and the windshield head-up display.</p>
         </header>
         <div class="cap-grid">
-            <article class="cap-card" data-status="bench" data-search="car data &amp; settings vehicle speed verified on bench verified on bench read live driving speed from the car at 0.1 km/h precision for speed-aware displays, trip meters, or parked-only safety checks. decoded from vip `0x0100` into `state.shm.speed_kph_x10` and `evtvehicle`; treat `0` as stationary only alongside acc and battery checks. car → os">
+            <article class="cap-card" data-status="car" data-search="car data &amp; settings vehicle speed verified on car verified on car read live driving speed from the car at 0.1 km/h precision for speed-aware displays, trip meters, or parked-only safety checks. decoded from car-verified 4-wheel vip `0x0100` (`(raw - 10000) * 0.01 km/h`, sna `0xffff` fail-closed) into `state.shm.speed_kph_x10` and `evtvehicle`; treat `0` as stationary only alongside acc and battery checks. car → os">
               <div class="cap-card-meta">
-                <span class="cap-badge dot-bench" title="Verified on bench"><span class="cap-dot" aria-hidden="true"></span>Verified on bench</span>
+                <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Read live from the car">Car → OS</span>
               </div>
               <h3 class="cap-card-title">Vehicle speed</h3>
@@ -2693,14 +2693,14 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Decoded from VIP <code>0x0100</code> into <code>state.shm.speed_kph_x10</code> and <code>EvtVehicle</code>; treat <code>0</code> as stationary only alongside ACC and battery checks.</p>
+                  <p class="cap-tech-body">Decoded from car-verified 4-wheel VIP <code>0x0100</code> (<code>(raw - 10000) * 0.01 km/h</code>, SNA <code>0xFFFF</code> fail-closed) into <code>state.shm.speed_kph_x10</code> and <code>EvtVehicle</code>; treat <code>0</code> as stationary only alongside ACC and battery checks.</p>
                 </details>
                 <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §4 (26..28) &amp; §6.2 (0x000A) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="bench" data-search="car data &amp; settings headlights &amp; dash dimmer verified on bench verified on bench know when the car's headlights switch to night mode and read the dashboard dimmer dial so your os switches cleanly between day and night themes automatically. decoded from vip `0x00e0` into `evtvehicle.night_mode` / `dimmer_level` and `state.shm` `night_mode` when night policy is `auto`. car → os">
+            <article class="cap-card" data-status="car" data-search="car data &amp; settings headlights &amp; dash dimmer verified on car verified on car know when the car's headlights switch to night mode and read the dashboard dimmer dial so your os switches cleanly between day and night themes automatically. decoded from car-verified vip `0x00e0` (day/night bit) + `0x0118` (hec dimmer `28..=100%`) into `evtvehicle.night_mode` / `dimmer_level` and `state.shm` `night_mode` when night policy is `auto`. car → os">
               <div class="cap-card-meta">
-                <span class="cap-badge dot-bench" title="Verified on bench"><span class="cap-dot" aria-hidden="true"></span>Verified on bench</span>
+                <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
               </div>
               <h3 class="cap-card-title">Headlights &amp; dash dimmer</h3>
@@ -2708,39 +2708,54 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Decoded from VIP <code>0x00e0</code> into <code>EvtVehicle.night_mode</code> / <code>dimmer_level</code> and <code>state.shm</code> <code>NIGHT_MODE</code> when night policy is <code>Auto</code>.</p>
+                  <p class="cap-tech-body">Decoded from car-verified VIP <code>0x00e0</code> (day/night bit) + <code>0x0118</code> (HEC dimmer <code>28..=100%</code>) into <code>EvtVehicle.night_mode</code> / <code>dimmer_level</code> and <code>state.shm</code> <code>NIGHT_MODE</code> when night policy is <code>Auto</code>.</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.2 (0x000A) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="sim" data-search="car data &amp; settings steering wheel angle simulator only simulator only read how far the steering wheel is turned for curved backup camera guidelines. works in the laptop simulator today; the live car signal is still being decoded. `state.shm.steering_deg_x10` (`0.1°`) + `evtvehicle` works in `mzd-vm`; real-car vip msgid decoding tracked in `#8`. car → os">
+            <article class="cap-card" data-status="car" data-search="car data &amp; settings gear &amp; parking brake verified on car verified on car read automatic shifter position (p/r/n/d/l) and parking brake state live from the car. always use dedicated reverse-gear detection rather than shifter telemetry for backup camera safety. decoded from car-verified vip `0x0118` (`payload[2]` parking brake; never mixed into `reverseraw`) and `0x011a` (`transgearframe` at lever p/r/n/d/l) into `state.shm.gear` and `parking_brake` (bit 13); manual trims omit at lever detents. car → os">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
+                <span class="cap-dir-chip" title="Read live from the car">Car → OS</span>
+              </div>
+              <h3 class="cap-card-title">Gear &amp; parking brake</h3>
+              <p class="cap-card-desc">Read automatic shifter position (P/R/N/D/L) and parking brake state live from the car. Always use dedicated reverse-gear detection rather than shifter telemetry for backup camera safety.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body">Decoded from car-verified VIP <code>0x0118</code> (<code>payload[2]</code> parking brake; never mixed into <code>ReverseRaw</code>) and <code>0x011a</code> (<code>TransGearFrame</code> AT lever P/R/N/D/L) into <code>state.shm.gear</code> and <code>PARKING_BRAKE</code> (bit 13); manual trims omit AT lever detents.</p>
+                </details>
+                <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §4 (35, bit 13) in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
+            <article class="cap-card" data-status="car" data-search="car data &amp; settings engine rpm, coolant, fuel &amp; odometer verified on car verified on car read live engine rpm, pcm speed, accelerator pedal, coolant and outside ambient temperatures, barometric pressure, fuel tank gauge level, total odometer, can supply voltage, and epas steering torque/assist power. additive `evtpowertrain` (`0x0016`, fixed `32 b` c-abi with `valid_mask`) decoded from car-verified vip `0x015b` (pcm speed/rpm/pedal), `0x0107` (coolant/baro), `0x0123` (le `0xc001` odometer/ambient, `0xc000` can supply rail), `0x011b` (`mask=0x04` fuel), and `0x0119` (`mask=0x7e` epas power &amp; signed torque); replayed on connect once observed. car → os">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
+                <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
+              </div>
+              <h3 class="cap-card-title">Engine RPM, coolant, fuel &amp; odometer</h3>
+              <p class="cap-card-desc">Read live engine RPM, PCM speed, accelerator pedal, coolant and outside ambient temperatures, barometric pressure, fuel tank gauge level, total odometer, CAN supply voltage, and EPAS steering torque/assist power.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body">Additive <code>EvtPowertrain</code> (<code>0x0016</code>, fixed <code>32 B</code> C-ABI with <code>valid_mask</code>) decoded from car-verified VIP <code>0x015b</code> (PCM speed/RPM/pedal), <code>0x0107</code> (coolant/baro), <code>0x0123</code> (LE <code>0xC001</code> odometer/ambient, <code>0xC000</code> CAN supply rail), <code>0x011b</code> (<code>mask=0x04</code> fuel), and <code>0x0119</code> (<code>mask=0x7E</code> EPAS power &amp; signed torque); replayed on connect once observed.</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.2 (0x0016) &amp; §6.10 in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings steering wheel angle simulator only simulator only read how far the steering wheel is turned for curved backup camera guidelines. works in the laptop simulator and is wired for equipped cars; awaiting a live capture on a car trim that broadcasts wheel angle rather than steering torque alone. `state.shm.steering_deg_x10` (`0.1°`) + `evtvehicle` decodes `0x0119` bit 0 (`0xd904`, `(raw - 16000) * 0.1°`, fault `&gt;= 0x7ffe`); captured mazda3 `0x0119` frames carry `mask=0x7e` (no bit 0), so steering angle stays simulator-only until verified on a `bit 0=1` trim (`#8`). car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
                 <span class="cap-dir-chip" title="Read live from the car">Car → OS</span>
               </div>
               <h3 class="cap-card-title">Steering wheel angle</h3>
-              <p class="cap-card-desc">Read how far the steering wheel is turned for curved backup camera guidelines. Works in the laptop simulator today; the live car signal is still being decoded.</p>
+              <p class="cap-card-desc">Read how far the steering wheel is turned for curved backup camera guidelines. Works in the laptop simulator and is wired for equipped cars; awaiting a live capture on a car trim that broadcasts wheel angle rather than steering torque alone.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>state.shm.steering_deg_x10</code> (<code>0.1°</code>) + <code>EvtVehicle</code> works in <code>mzd-vm</code>; real-car VIP MsgID decoding tracked in <code>#8</code>.</p>
+                  <p class="cap-tech-body"><code>state.shm.steering_deg_x10</code> (<code>0.1°</code>) + <code>EvtVehicle</code> decodes <code>0x0119</code> bit 0 (<code>0xD904</code>, <code>(raw - 16000) * 0.1°</code>, fault <code>&gt;= 0x7FFE</code>); captured Mazda3 <code>0x0119</code> frames carry <code>mask=0x7E</code> (no bit 0), so steering angle stays simulator-only until verified on a <code>bit 0=1</code> trim (<code>#8</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §4 (28..30) in API Reference">Wire spec &rarr;</a>
-              </div>
-            </article>
-            <article class="cap-card" data-status="sim" data-search="car data &amp; settings gear &amp; parking brake simulator only simulator only read automatic gear position (p/r/n/d) and parking brake state in the simulator. not yet confirmed reliably across all gen-1 trims (especially manual cars), so never rely on it for safety locks. `state.shm.gear` and `parking_brake` (bit 13) are simulator-only; always use `reverse_active` for reverse and keep `ign_run` separate from `acc_on`. car → os">
-              <div class="cap-card-meta">
-                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
-                <span class="cap-dir-chip" title="Read live from the car">Car → OS</span>
-              </div>
-              <h3 class="cap-card-title">Gear &amp; parking brake</h3>
-              <p class="cap-card-desc">Read automatic gear position (P/R/N/D) and parking brake state in the simulator. Not yet confirmed reliably across all Gen-1 trims (especially manual cars), so never rely on it for safety locks.</p>
-              <div class="cap-card-foot">
-                <details class="cap-tech">
-                  <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>state.shm.gear</code> and <code>PARKING_BRAKE</code> (bit 13) are simulator-only; always use <code>REVERSE_ACTIVE</code> for Reverse and keep <code>ign_run</code> separate from <code>acc_on</code>.</p>
-                </details>
-                <a class="cap-spec-link" href="#state-shm" data-api-anchor="#state-shm" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §4 (35, bit 13) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="car data &amp; settings clock &amp; gps time simulator only simulator only receive separate, normalized time readings from gps, the hardware clock, and the car—and set the linux system clock directly as root with no extra permission hurdles. works in the simulator while live rtc retention and gps wiring await bench verification. normalized `evttimeobservation` (`0x0014`: `gnss`, `rtc`, `vehiclebus`, `sim`, signed `utc_ms` with zero year bounds, freshness &amp; uncertainty) + `config_rtc_drv_snvs=y`; standard linux `clock_settime()` / `/dev/rtc0` directly as root (no `[permissions]` sandbox wall). car → os">
@@ -3039,17 +3054,17 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="https://github.com/aeharding/mzd-kit/issues/7" target="_blank" rel="noopener" title="Issue #7">Track #7 &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="stock-gap" data-search="still decoding &amp; limits ~100 more car signals known in stock, not yet decoded still decoding doors ajar, exterior lights, wipers, seatbelts, fuel level, engine and outside temperature, tire pressure, and odometer all travel on the car bus and are being decoded systematically. real-car captures contain ~115 distinct vip rx msgids (`0x0100..0x01ff`) with ~12 decoded today; systematic stock vbs re tracked in `#8`. car → os">
+            <article class="cap-card" data-status="stock-gap" data-search="still decoding &amp; limits ~95 more car signals known in stock, not yet decoded still decoding doors ajar, exterior lights, wipers, seatbelts, climate status, and tire pressure also travel on the car bus and are being decoded systematically (tier-1 rpm, coolant, ambient, fuel, odometer, gear, and epas torque are already live). real-car captures contain ~115 distinct vip rx msgids (`0x0100..0x01ff`) with tier-1 powertrain/chassis frames (`0x0100`/`0x0107`/`0x0118`/`0x0119`/`0x011a`/`0x011b`/`0x0123`/`0x015b`) now decoded; remaining body/comfort ids tracked in `#8` (`docs/vip_spi_map.md`). car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-gap" title="Known in stock, not yet decoded"><span class="cap-dot" aria-hidden="true"></span>Still decoding</span>
                 <span class="cap-dir-chip" title="Read live from the car">Car → OS</span>
               </div>
-              <h3 class="cap-card-title">~100 more car signals</h3>
-              <p class="cap-card-desc">Doors ajar, exterior lights, wipers, seatbelts, fuel level, engine and outside temperature, tire pressure, and odometer all travel on the car bus and are being decoded systematically.</p>
+              <h3 class="cap-card-title">~95 more car signals</h3>
+              <p class="cap-card-desc">Doors ajar, exterior lights, wipers, seatbelts, climate status, and tire pressure also travel on the car bus and are being decoded systematically (Tier-1 RPM, coolant, ambient, fuel, odometer, gear, and EPAS torque are already live).</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Real-car captures contain ~115 distinct VIP RX MsgIDs (<code>0x0100..0x01ff</code>) with ~12 decoded today; systematic Stock VBS RE tracked in <code>#8</code>.</p>
+                  <p class="cap-tech-body">Real-car captures contain ~115 distinct VIP RX MsgIDs (<code>0x0100..0x01ff</code>) with Tier-1 powertrain/chassis frames (<code>0x0100</code>/<code>0x0107</code>/<code>0x0118</code>/<code>0x0119</code>/<code>0x011a</code>/<code>0x011b</code>/<code>0x0123</code>/<code>0x015b</code>) now decoded; remaining body/comfort IDs tracked in <code>#8</code> (<code>docs/VIP_SPI_MAP.md</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="https://github.com/aeharding/mzd-kit/issues/8" target="_blank" rel="noopener" title="Issue #8">Track #8 &rarr;</a>
               </div>
@@ -3548,6 +3563,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0013</td><td><code>EvtFlightRecorder</code> (<code>12 B</code>) &mdash; chunked 64 KiB diagnostic ring + FLIGHT_LOG TLV</td></tr>
                 <tr><td class="num">0x0014</td><td><code>EvtTimeObservation</code> (<code>32 B</code>) &mdash; normalized per-source time observation (GNSS/RTC/bus/sim)</td></tr>
                 <tr><td class="num">0x0015</td><td><code>EvtUsbBundleReady</code> (<code>16 B</code> + TLVs) &mdash; verified removable USB OS bundle insert/remove notification</td></tr>
+                <tr><td class="num">0x0016</td><td><code>EvtPowertrain</code> (<code>32 B</code>) &mdash; merged powertrain, coolant, ambient, fuel, odometer &amp; EPAS telemetry</td></tr>
                 <tr><td class="num">0x00FF</td><td><code>Ack</code> (<code>0 B</code>) &mdash; status, correlation id, PERSISTED &amp; opt DETAIL_TEXT</td></tr>
                 <!-- generated:site-hal-events:end -->
               </tbody>

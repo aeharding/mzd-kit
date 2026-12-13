@@ -4,8 +4,8 @@
 //! and `HwBusCommand` <-> `VipMessage` translation for Mazda Connect Gen-1.
 
 use mzd_protocol::{
-    AudioEqParam, AudioStream, CarKey, IgnitionState, MzdInputEvent, RadioBand, RotaryId,
-    VehicleGear, MAX_PLAUSIBLE_BATTERY_MV,
+    AudioEqParam, AudioStream, CarKey, IgnitionState, MzdInputEvent, PowertrainTelemetry,
+    RadioBand, RotaryId, VehicleGear, MAX_PLAUSIBLE_BATTERY_MV, MIN_PLAUSIBLE_BATTERY_MV,
 };
 use mzdd_core::audio::AMP_MAX_VOLUME;
 use mzdd_core::bus::{HwBusCommand, HwBusEvent};
@@ -54,9 +54,14 @@ pub const MSG_CAN_DAY_MODE: u16 = 0x00e0;
 pub const MSG_SAFE_SHUTDOWN: u16 = 0x00e1;
 pub const MSG_CAN_IGNITION: u16 = 0x00e2;
 pub const MSG_WHEEL_SPEED: u16 = 0x0100;
+pub const MSG_POWERTRAIN_DATA: u16 = 0x0107;
 pub const MSG_HEC_ILLUMINATION_STATUS: u16 = 0x0118;
+pub const MSG_EPAS_CONTROL: u16 = 0x0119;
 pub const MSG_TRANS_GEAR_ENGINE_INFO: u16 = 0x011a;
+pub const MSG_HEC_MULTI_SWITCH_FUEL: u16 = 0x011b;
+pub const MSG_GCC_TELEMETRY: u16 = 0x0123;
 pub const MSG_VBS_READY: u16 = 0x0144;
+pub const MSG_ENGINE_VEHICLE_THROTTLE: u16 = 0x015b;
 pub const MSG_SPI_COMM_READY: u16 = 0x0160;
 pub const MSG_AM_VOLUME_MUTE: u16 = 0x0187;
 pub const MSG_AM_AUDIO_SETTINGS: u16 = 0x0189;
@@ -74,6 +79,17 @@ pub const ATOD_BATTERY_CHANNEL: u8 = 0x03;
 /// Zero-speed bias (`100.00 km/h` offset in `0.01 km/h` units: `0x2710` = `0.00 km/h`)
 /// used by Mazda Gen-1 Public CAN `0x0100` (`MSG_WHEEL_SPEED`).
 pub const WHEEL_SPEED_OFFSET_RAW: u16 = 10_000;
+/// Zero-angle bias (`1600.0°` offset in `0.1°` units: `0x3E80` = `0.0°`) used by Ford/Mazda
+/// 15-bit `SteWhlComp_An_Est` (`0x0119` bit 0, PID `0xD904`; fault/SNA `>= 0x7FFE`).
+pub const STEERING_ANGLE_OFFSET_RAW: u16 = 16_000;
+/// Physical steering rack clamp (`±780.0°` = `±7800` in `0.1°` units) for `0xD904`.
+pub const STEERING_ANGLE_MAX_ABS_X10: i32 = 7_800;
+/// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying global runtime,
+/// power mode, and coarse `250 mV`-step CAN supply voltage (`payload[0..2] == [0x00, 0xC0]`).
+pub const GCC_SUBOP_RUNTIME_VOLTAGE: u16 = 0xc000;
+/// Little-endian 16-bit sub-opcode inside `0x0123` (`MSG_GCC_TELEMETRY`) carrying total odometer
+/// (`u32 LE` km) and outside ambient temperature (`b6 - 40` °C) (`payload[0..2] == [0x01, 0xC0]`).
+pub const GCC_SUBOP_ODOMETER_AMBIENT: u16 = 0xc001;
 
 /// Decoded 20-byte VIP SPI message (stack-allocated, zero heap allocations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -498,6 +514,349 @@ impl TransGearFrame {
     }
 }
 
+/// Decoded Mazda Gen-1 Public CAN `0x015B` (`MSG_ENGINE_VEHICLE_THROTTLE`, 12 bytes).
+///
+/// Verified across `1,428` live car frames (`mask = 0x2F`, `len = 12`):
+/// - `payload[0]`: PID bitmask (`(mask & 0x0F) == 0x0F`, live `0x2F`)
+/// - `payload[1..3]` (`u16 LE`): `pcm_speed_kph_x100` (`raw * 0.01 km/h`; SNA `>= 0xFFFE`)
+/// - `payload[3..5]` (`u16 LE`): `rpm_raw` -> `rpm = raw * 2` (SNA `>= 0xFFFE`)
+/// - `payload[5..7]` (`u16 LE`): `accel_pedal_raw` (SNA `>= 0xFFFE`)
+/// - `payload[7]`: `accel_pedal_qf` (`3` = valid on live car)
+/// - `payload[11]`: `speed_qf` (`3` = valid on live car)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineVehicleThrottleFrame {
+    pub pcm_speed_kph_x100: Option<u16>,
+    pub rpm: Option<u16>,
+    pub accel_pedal_raw: Option<u16>,
+    pub accel_pedal_qf: u8,
+    pub speed_qf: u8,
+}
+
+impl EngineVehicleThrottleFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 12 {
+            return None;
+        }
+        let mask = payload[0];
+        if (mask & 0x0f) != 0x0f {
+            return None;
+        }
+        let spd_raw = u16::from_le_bytes([payload[1], payload[2]]);
+        let rpm_raw = u16::from_le_bytes([payload[3], payload[4]]);
+        let ped_raw = u16::from_le_bytes([payload[5], payload[6]]);
+        let pcm_speed_kph_x100 = (spd_raw < 0xfffe).then_some(spd_raw);
+        let rpm = (rpm_raw < 0xfffe).then_some(rpm_raw.saturating_mul(2));
+        let accel_pedal_raw = (ped_raw < 0xfffe).then_some(ped_raw);
+        if pcm_speed_kph_x100.is_none() && rpm.is_none() && accel_pedal_raw.is_none() {
+            return None;
+        }
+        Some(Self {
+            pcm_speed_kph_x100,
+            rpm,
+            accel_pedal_raw,
+            accel_pedal_qf: payload[7],
+            speed_qf: payload[11],
+        })
+    }
+
+    pub const fn to_powertrain_delta(&self) -> PowertrainTelemetry {
+        PowertrainTelemetry {
+            engine_rpm: self.rpm,
+            pcm_speed_kph_x100: self.pcm_speed_kph_x100,
+            accel_pedal_raw: self.accel_pedal_raw,
+            coolant_temp_c: None,
+            baro_kpa: None,
+            odometer_km: None,
+            ambient_temp_c: None,
+            can_battery_mv: None,
+            fuel_level_raw: None,
+            steering_torque: None,
+            epas_assist_power: None,
+        }
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0107` (`MSG_POWERTRAIN_DATA`, 5 bytes).
+///
+/// Verified across `3,694` live car frames (`mask = 0x0F`, `len = 5`):
+/// - `payload[0]`: PID bitmask (`(mask & 0x0F) == 0x0F`)
+/// - `payload[1]`: `coolant_raw` -> `coolant_temp_c = i16::from(raw) - 40` °C (SNA `0xFF`)
+/// - `payload[2]`: rolling odometer pulse counter (`0..=255`)
+/// - `payload[3]`: fuel injection pulse counter (`0..=255`)
+/// - `payload[4]`: `baro_raw` -> `baro_kpa = u16::from(raw) * 2` kPa (SNA `0x00`/`0xFF`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerTrainDataFrame {
+    pub coolant_temp_c: Option<i16>,
+    pub odo_roll_count: u8,
+    pub fuel_pulse: u8,
+    pub baro_kpa: Option<u16>,
+}
+
+impl PowerTrainDataFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 5 {
+            return None;
+        }
+        let mask = payload[0];
+        if (mask & 0x0f) != 0x0f {
+            return None;
+        }
+        let coolant_raw = payload[1];
+        let baro_raw = payload[4];
+        Some(Self {
+            coolant_temp_c: (coolant_raw != 0xff).then_some(i16::from(coolant_raw) - 40),
+            odo_roll_count: payload[2],
+            fuel_pulse: payload[3],
+            baro_kpa: (baro_raw != 0 && baro_raw != 0xff).then_some(u16::from(baro_raw) * 2),
+        })
+    }
+
+    pub const fn to_powertrain_delta(&self) -> PowertrainTelemetry {
+        PowertrainTelemetry {
+            engine_rpm: None,
+            pcm_speed_kph_x100: None,
+            accel_pedal_raw: None,
+            coolant_temp_c: self.coolant_temp_c,
+            baro_kpa: self.baro_kpa,
+            odometer_km: None,
+            ambient_temp_c: None,
+            can_battery_mv: None,
+            fuel_level_raw: None,
+            steering_torque: None,
+            epas_assist_power: None,
+        }
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0123` (`MSG_GCC_TELEMETRY`, little-endian `u16` sub-opcode).
+///
+/// Verified across `2,959` live car frames (`payload[0..2]` is `u16 LE`, NOT big-endian):
+/// - `0xC000` (`[0x00, 0xC0]`, `len >= 8`): `global_real_time_s` (`u32 LE@2`), `power_mode_raw`
+///   (`payload[6]`), and coarse `250 mV`-step CAN supply voltage (`payload[7] * 250` mV, plausibility
+///   guarded `5000..=20000` mV so it stays separate from the calibrated 18 mV ATOD ADC rail).
+/// - `0xC001` (`[0x01, 0xC0]`, `len >= 7`): `odometer_km` (`u32 LE@2`, SNA `>= 0xFFFF_FFFE`) and
+///   outside ambient temperature (`payload[6] - 40` °C, SNA `0xFF`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GccTelemetryFrame {
+    RuntimeVoltage {
+        global_real_time_s: u32,
+        power_mode_raw: u8,
+        supply_voltage_mv: Option<u16>,
+    },
+    OdometerAmbient {
+        odometer_km: Option<u32>,
+        ambient_temp_c: Option<i16>,
+    },
+}
+
+impl GccTelemetryFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let lo = *payload.first()?;
+        let hi = *payload.get(1)?;
+        match u16::from_le_bytes([lo, hi]) {
+            GCC_SUBOP_RUNTIME_VOLTAGE => {
+                if payload.len() < 8 {
+                    return None;
+                }
+                let global_real_time_s =
+                    u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                let power_mode_raw = payload[6];
+                let raw_v = payload[7];
+                let mv = u16::from(raw_v).saturating_mul(250);
+                let supply_voltage_mv = (raw_v != 0
+                    && raw_v != 0xff
+                    && (MIN_PLAUSIBLE_BATTERY_MV..=MAX_PLAUSIBLE_BATTERY_MV).contains(&mv))
+                .then_some(mv);
+                Some(Self::RuntimeVoltage {
+                    global_real_time_s,
+                    power_mode_raw,
+                    supply_voltage_mv,
+                })
+            }
+            GCC_SUBOP_ODOMETER_AMBIENT => {
+                if payload.len() < 7 {
+                    return None;
+                }
+                let odo_raw = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                let odometer_km = (odo_raw < 0xffff_fffe).then_some(odo_raw);
+                let amb_raw = payload[6];
+                let ambient_temp_c = (amb_raw != 0xff).then_some(i16::from(amb_raw) - 40);
+                if odometer_km.is_none() && ambient_temp_c.is_none() {
+                    return None;
+                }
+                Some(Self::OdometerAmbient {
+                    odometer_km,
+                    ambient_temp_c,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub const fn to_powertrain_delta(&self) -> PowertrainTelemetry {
+        match *self {
+            Self::RuntimeVoltage {
+                supply_voltage_mv, ..
+            } => PowertrainTelemetry {
+                engine_rpm: None,
+                pcm_speed_kph_x100: None,
+                accel_pedal_raw: None,
+                coolant_temp_c: None,
+                baro_kpa: None,
+                odometer_km: None,
+                ambient_temp_c: None,
+                can_battery_mv: supply_voltage_mv,
+                fuel_level_raw: None,
+                steering_torque: None,
+                epas_assist_power: None,
+            },
+            Self::OdometerAmbient {
+                odometer_km,
+                ambient_temp_c,
+            } => PowertrainTelemetry {
+                engine_rpm: None,
+                pcm_speed_kph_x100: None,
+                accel_pedal_raw: None,
+                coolant_temp_c: None,
+                baro_kpa: None,
+                odometer_km,
+                ambient_temp_c,
+                can_battery_mv: None,
+                fuel_level_raw: None,
+                steering_torque: None,
+                epas_assist_power: None,
+            },
+        }
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x011B` (`MSG_HEC_MULTI_SWITCH_FUEL`, `mask == 0x04`, 2 bytes).
+///
+/// Verified across `898` live car fuel frames (`mask = 0x04`, `len = 2`, PID `0xD912`). Strictly
+/// rejects `0x011B` frames with other bitmasks (such as `mask = 0x01`, `len = 4`) and SNA `0xFF`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FuelLevelFrame {
+    pub fuel_level_raw: u8,
+}
+
+impl FuelLevelFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 2 || payload[0] != 0x04 {
+            return None;
+        }
+        let raw = payload[1];
+        if raw == 0xff {
+            return None;
+        }
+        Some(Self {
+            fuel_level_raw: raw,
+        })
+    }
+
+    pub const fn to_powertrain_delta(&self) -> PowertrainTelemetry {
+        PowertrainTelemetry {
+            engine_rpm: None,
+            pcm_speed_kph_x100: None,
+            accel_pedal_raw: None,
+            coolant_temp_c: None,
+            baro_kpa: None,
+            odometer_km: None,
+            ambient_temp_c: None,
+            can_battery_mv: None,
+            fuel_level_raw: Some(self.fuel_level_raw),
+            steering_torque: None,
+            epas_assist_power: None,
+        }
+    }
+}
+
+/// Decoded Mazda Gen-1 Public CAN `0x0119` (`MSG_EPAS_CONTROL`, PID bitmask at `payload[0]`).
+///
+/// PID layout verified against Stock `libjcimod_can.so` (`MODCAN_DataReadyToParse_Public`) and
+/// `1,715` live car frames:
+/// - `bit 0` (`0x01`, PID `0xD904`, 2 B `u16 LE`): `SteWhlComp_An_Est` compensated steering wheel
+///   angle (`deg_x10 = raw - 16000`, `0.1°` units; fault/SNA `>= 0x7FFE`, physical sanity
+///   `±780.0°`). Note: on captured Gen-1 Mazda3 trims (`mask = 0x7E`, `1,715 / 1,715` frames),
+///   `bit 0` is unset (`0`), so `steering_deg_x10` stays `None` and is NEVER fabricated from
+///   trailing bytes.
+/// - `bit 1` (`0x02`, PID `0xD90C`, 1 B): `epas_assist_power` (`0..=36` observed during sharp turns)
+/// - `bit 2` (`0x04`, PID `0xD90D`, 1 B): `steering_torque` (`(raw as i16 - 128) as i8`, `0x80 = 0`,
+///   verified negative right / positive left against `0x0100` `FR - FL` turns)
+/// - `bit 3` (`0x08`, PID `0xD90F`, 1 B): `epas_angle_status`
+/// - `bit 4` (`0x10`, PID `0xDA13`, 3 B): `[epas_cont_status, epas_over_temp, epas_warn_buzzer]`
+///
+/// Trailing bytes `payload[7..10]` on `mask = 0x7E` frames are intentionally ignored because
+/// across `1,714 / 1,715` real-car frames they retain stale `0x0116[7..10]` brake-pressure buffer
+/// bleed from the VIP gateway staging buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EpasControlFrame {
+    pub steering_deg_x10: Option<i16>,
+    pub epas_assist_power: Option<u8>,
+    pub steering_torque: Option<i8>,
+    pub epas_angle_status: Option<u8>,
+    pub epas_cont_status: Option<u8>,
+    pub epas_over_temp: Option<u8>,
+    pub epas_warn_buzzer: Option<u8>,
+}
+
+impl EpasControlFrame {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mask = *payload.first()?;
+        if (mask & 0x1f) == 0 {
+            return None;
+        }
+        let mut idx = 1usize;
+        let mut out = Self::default();
+        if (mask & 0x01) != 0 {
+            let b = payload.get(idx..idx + 2)?;
+            idx += 2;
+            let raw = u16::from_le_bytes([b[0], b[1]]);
+            if raw < 0x7ffe {
+                let deg_x10 = i32::from(raw) - i32::from(STEERING_ANGLE_OFFSET_RAW);
+                if (-STEERING_ANGLE_MAX_ABS_X10..=STEERING_ANGLE_MAX_ABS_X10).contains(&deg_x10) {
+                    out.steering_deg_x10 = Some(deg_x10 as i16);
+                }
+            }
+        }
+        if (mask & 0x02) != 0 {
+            out.epas_assist_power = Some(*payload.get(idx)?);
+            idx += 1;
+        }
+        if (mask & 0x04) != 0 {
+            let raw = *payload.get(idx)?;
+            out.steering_torque = Some((i16::from(raw) - 128) as i8);
+            idx += 1;
+        }
+        if (mask & 0x08) != 0 {
+            out.epas_angle_status = Some(*payload.get(idx)?);
+            idx += 1;
+        }
+        if (mask & 0x10) != 0 {
+            let blk = payload.get(idx..idx + 3)?;
+            out.epas_cont_status = Some(blk[0]);
+            out.epas_over_temp = Some(blk[1]);
+            out.epas_warn_buzzer = Some(blk[2]);
+        }
+        Some(out)
+    }
+
+    pub const fn to_powertrain_delta(&self) -> PowertrainTelemetry {
+        PowertrainTelemetry {
+            engine_rpm: None,
+            pcm_speed_kph_x100: None,
+            accel_pedal_raw: None,
+            coolant_temp_c: None,
+            baro_kpa: None,
+            odometer_km: None,
+            ambient_temp_c: None,
+            can_battery_mv: None,
+            fuel_level_raw: None,
+            steering_torque: self.steering_torque,
+            epas_assist_power: self.epas_assist_power,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AtodCalibration {
     pub msg_id: u16,
@@ -803,6 +1162,46 @@ impl VipLinkState {
                 if let Some(tf) = TransGearFrame::decode(p) {
                     if tf.lever_gear != VehicleGear::Unknown {
                         out.push(HwBusEvent::GearChanged(tf.lever_gear));
+                    }
+                }
+            }
+            MSG_ENGINE_VEHICLE_THROTTLE => {
+                if let Some(f) = EngineVehicleThrottleFrame::decode(p) {
+                    let delta = f.to_powertrain_delta();
+                    if !delta.is_empty() {
+                        out.push(HwBusEvent::Powertrain(delta));
+                    }
+                }
+            }
+            MSG_POWERTRAIN_DATA => {
+                if let Some(f) = PowerTrainDataFrame::decode(p) {
+                    let delta = f.to_powertrain_delta();
+                    if !delta.is_empty() {
+                        out.push(HwBusEvent::Powertrain(delta));
+                    }
+                }
+            }
+            MSG_GCC_TELEMETRY => {
+                if let Some(f) = GccTelemetryFrame::decode(p) {
+                    let delta = f.to_powertrain_delta();
+                    if !delta.is_empty() {
+                        out.push(HwBusEvent::Powertrain(delta));
+                    }
+                }
+            }
+            MSG_HEC_MULTI_SWITCH_FUEL => {
+                if let Some(f) = FuelLevelFrame::decode(p) {
+                    out.push(HwBusEvent::Powertrain(f.to_powertrain_delta()));
+                }
+            }
+            MSG_EPAS_CONTROL => {
+                if let Some(epas) = EpasControlFrame::decode(p) {
+                    if let Some(deg_x10) = epas.steering_deg_x10 {
+                        out.push(HwBusEvent::SteeringAngle(deg_x10));
+                    }
+                    let delta = epas.to_powertrain_delta();
+                    if !delta.is_empty() {
+                        out.push(HwBusEvent::Powertrain(delta));
                     }
                 }
             }
@@ -2389,5 +2788,235 @@ mod tests {
             None
         );
         assert_eq!(TransGearFrame::decode(&[0x00]), None);
+    }
+
+    #[test]
+    fn decode_real_car_tier1_powertrain_telemetry_frames() {
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        fn roundtrip_wire(msg_id: u16, payload: &[u8]) -> VipMessage {
+            let wire = VipMessage::new(msg_id, payload).encode();
+            match VipFrame::decode(&wire) {
+                VipFrame::Data(msg) => msg,
+                other => panic!("expected VipFrame::Data for 0x{msg_id:04x}, got {other:?}"),
+            }
+        }
+
+        let mut link = VipLinkState::new();
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: false,
+                ..EngineConfig::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // No powertrain telemetry seen yet -> initial_events omits EvtPowertrain (9 baseline events).
+        assert!(!eng
+            .initial_events(100)
+            .iter()
+            .any(|e| matches!(e, mzd_protocol::HalEvent::Powertrain(_))));
+
+        // 1. 0x015B (EngineVehicleThrottle): real-car idle (0.00 km/h, 1020 RPM) & driving (25.06 km/h, 1478 RPM, pedal=145).
+        let raw_15b_idle = [
+            0x2f, 0x00, 0x00, 0xfe, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03,
+        ];
+        let f_idle = EngineVehicleThrottleFrame::decode(&raw_15b_idle).expect("valid 0x015b idle");
+        assert_eq!(f_idle.pcm_speed_kph_x100, Some(0));
+        assert_eq!(f_idle.rpm, Some(1_020));
+        assert_eq!(f_idle.accel_pedal_raw, Some(0));
+        assert_eq!(f_idle.accel_pedal_qf, 3);
+        assert_eq!(f_idle.speed_qf, 3);
+
+        let raw_15b_drive = [
+            0x2f, 0xca, 0x09, 0xe3, 0x02, 0x91, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03,
+        ];
+        let evs = link.handle_rx(
+            roundtrip_wire(MSG_ENGINE_VEHICLE_THROTTLE, &raw_15b_drive),
+            1_000,
+        );
+        let step = eng.on_bus_events(&evs, 1_000);
+        assert!(step.hal_events.iter().any(|e| matches!(
+            e,
+            mzd_protocol::HalEvent::Powertrain(pt)
+                if pt.engine_rpm == Some(1_478)
+                    && pt.pcm_speed_kph_x100 == Some(2_506)
+                    && pt.accel_pedal_raw == Some(145)
+        )));
+
+        // SNA 0xFFFF in all fields + truncated frames fail closed.
+        assert_eq!(
+            EngineVehicleThrottleFrame::decode(&[
+                0x2f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00
+            ]),
+            None
+        );
+        assert_eq!(
+            EngineVehicleThrottleFrame::decode(&[0x2f, 0x00, 0x00, 0x00]),
+            None
+        );
+
+        // 2. 0x0107 (PowerTrainData): real-car coolant 85 C (0x7d - 40) + baro 98 kPa (0x31 * 2).
+        let raw_107 = [0x0f, 0x7d, 0x29, 0xb4, 0x31];
+        let f_107 = PowerTrainDataFrame::decode(&raw_107).expect("valid 0x0107");
+        assert_eq!(f_107.coolant_temp_c, Some(85));
+        assert_eq!(f_107.odo_roll_count, 0x29);
+        assert_eq!(f_107.fuel_pulse, 0xb4);
+        assert_eq!(f_107.baro_kpa, Some(98));
+        let evs = link.handle_rx(roundtrip_wire(MSG_POWERTRAIN_DATA, &raw_107), 1_100);
+        let step = eng.on_bus_events(&evs, 1_100);
+        assert!(step.hal_events.iter().any(|e| matches!(
+            e,
+            mzd_protocol::HalEvent::Powertrain(pt)
+                if pt.coolant_temp_c == Some(85)
+                    && pt.baro_kpa == Some(98)
+                    && pt.engine_rpm == Some(1_478)
+        )));
+        // SNA coolant 0xFF and baro 0x00/0xFF fail closed cleanly without clobbering state.
+        let raw_107_sna = [0x0f, 0xff, 0x00, 0x00, 0xff];
+        assert!(link
+            .handle_rx(roundtrip_wire(MSG_POWERTRAIN_DATA, &raw_107_sna), 1_150)
+            .is_empty());
+
+        // 3. 0x0123 (GccTelemetry, u16 LE sub-opcodes):
+        //    - 0xC000 ([0x00, 0xC0]): runtime + power_mode + 14,500 mV (0x3a * 250 mV)
+        //    - 0xC001 ([0x01, 0xC0]): synthetic odometer 123,456 km (0x0001e240) + ambient +1 C (0x29 - 40)
+        let raw_123_c000 = [0x00, 0xc0, 0x3b, 0xbc, 0x60, 0xc0, 0x07, 0x3a];
+        assert_eq!(
+            GccTelemetryFrame::decode(&raw_123_c000),
+            Some(GccTelemetryFrame::RuntimeVoltage {
+                global_real_time_s: 0xc060_bc3b,
+                power_mode_raw: 0x07,
+                supply_voltage_mv: Some(14_500),
+            })
+        );
+        let evs = link.handle_rx(roundtrip_wire(MSG_GCC_TELEMETRY, &raw_123_c000), 1_200);
+        let step = eng.on_bus_events(&evs, 1_200);
+        assert!(step.hal_events.iter().any(|e| matches!(
+            e,
+            mzd_protocol::HalEvent::Powertrain(pt) if pt.can_battery_mv == Some(14_500)
+        )));
+        // Coarse 250 mV CAN supply rail MUST NOT overwrite calibrated 18 mV ATOD battery_mv in state.shm.
+        assert_eq!(eng.snapshot(1_200).battery_mv, 0);
+
+        let raw_123_c001 = [0x01, 0xc0, 0x40, 0xe2, 0x01, 0x00, 0x29];
+        assert_eq!(
+            GccTelemetryFrame::decode(&raw_123_c001),
+            Some(GccTelemetryFrame::OdometerAmbient {
+                odometer_km: Some(123_456),
+                ambient_temp_c: Some(1),
+            })
+        );
+        let evs = link.handle_rx(roundtrip_wire(MSG_GCC_TELEMETRY, &raw_123_c001), 1_250);
+        let step = eng.on_bus_events(&evs, 1_250);
+        assert!(step.hal_events.iter().any(|e| matches!(
+            e,
+            mzd_protocol::HalEvent::Powertrain(pt)
+                if pt.odometer_km == Some(123_456) && pt.ambient_temp_c == Some(1)
+        )));
+        // Big-endian swapped [0xC0, 0x01] or other sub-opcodes (0xBF00) fail closed.
+        assert_eq!(
+            GccTelemetryFrame::decode(&[0xc0, 0x01, 0x40, 0xe2, 0x01, 0x00, 0x29]),
+            None
+        );
+        assert_eq!(
+            GccTelemetryFrame::decode(&[0x00, 0xbf, 0x04, 0x3d, 0x75, 0x00, 0x85]),
+            None
+        );
+
+        // 4. 0x011B (HecMultiSwitchFuel): mask=0x04 fuel level = 60 (0x3c); mask=0x01 ignored!
+        let raw_11b_fuel = [0x04, 0x3c];
+        let evs = link.handle_rx(
+            roundtrip_wire(MSG_HEC_MULTI_SWITCH_FUEL, &raw_11b_fuel),
+            1_300,
+        );
+        let step = eng.on_bus_events(&evs, 1_300);
+        assert!(step.hal_events.iter().any(|e| matches!(
+            e,
+            mzd_protocol::HalEvent::Powertrain(pt) if pt.fuel_level_raw == Some(60)
+        )));
+        assert_eq!(FuelLevelFrame::decode(&[0x01, 0x82, 0x35, 0x09]), None);
+        assert_eq!(FuelLevelFrame::decode(&[0x04, 0xff]), None);
+
+        // 5. 0x0119 (EpasControl):
+        //    5a. Real-car `mask=0x7E` frame during right turn (`b1=10` assist power, `b2=0x5e` = -34 torque,
+        //        trailing `98 00 03` = stale `0x0116[7..10]` bleed MUST NOT synthesize steering_deg_x10!).
+        let raw_119_car = [0x7e, 0x0a, 0x5e, 0x00, 0x00, 0x00, 0x00, 0x98, 0x00, 0x03];
+        let epas_car = EpasControlFrame::decode(&raw_119_car).expect("valid 0x0119 car frame");
+        assert_eq!(epas_car.steering_deg_x10, None);
+        assert_eq!(epas_car.epas_assist_power, Some(10));
+        assert_eq!(epas_car.steering_torque, Some(-34));
+        assert_eq!(epas_car.epas_angle_status, Some(0));
+        assert_eq!(epas_car.epas_cont_status, Some(0));
+        let evs = link.handle_rx(roundtrip_wire(MSG_EPAS_CONTROL, &raw_119_car), 1_400);
+        assert!(!evs
+            .iter()
+            .any(|e| matches!(e, HwBusEvent::SteeringAngle(_))));
+        let step = eng.on_bus_events(&evs, 1_400);
+        assert_eq!(eng.snapshot(1_400).steering_deg_x10, 0);
+        assert!(step.hal_events.iter().any(|e| matches!(
+            e,
+            mzd_protocol::HalEvent::Powertrain(pt)
+                if pt.steering_torque == Some(-34) && pt.epas_assist_power == Some(10)
+        )));
+
+        //    5b. `bit 0` (PID `0xD904`, `SteWhlComp_An_Est`): `raw = 16000 - 245 = 15755` (`0x3d8b`) -> `-24.5 deg`!
+        let raw_119_with_angle = [0x07, 0x8b, 0x3d, 0x06, 0xa0]; // bit0=15755 (-24.5°), bit1=6, bit2=160 (+32)
+        let epas_ang = EpasControlFrame::decode(&raw_119_with_angle).expect("valid 0x0119 bit0");
+        assert_eq!(epas_ang.steering_deg_x10, Some(-245));
+        assert_eq!(epas_ang.epas_assist_power, Some(6));
+        assert_eq!(epas_ang.steering_torque, Some(32));
+        let evs = link.handle_rx(roundtrip_wire(MSG_EPAS_CONTROL, &raw_119_with_angle), 1_450);
+        assert!(evs.contains(&HwBusEvent::SteeringAngle(-245)));
+        let step = eng.on_bus_events(&evs, 1_450);
+        assert_eq!(eng.snapshot(1_450).steering_deg_x10, -245);
+        assert!(step.hal_events.iter().any(|e| matches!(
+            e,
+            mzd_protocol::HalEvent::Vehicle {
+                steering_deg_x10: -245,
+                ..
+            }
+        )));
+
+        //    5c. Missing-CAN fault sentinel `0x7FFE` and out-of-range `0x7FFF` MUST fail closed.
+        let raw_119_fault = [0x01, 0xfe, 0x7f];
+        assert_eq!(
+            EpasControlFrame::decode(&raw_119_fault)
+                .unwrap()
+                .steering_deg_x10,
+            None
+        );
+        let raw_119_oob = [0x01, 0x00, 0x00]; // -1600.0 deg exceeds physical ±780.0 deg bound
+        assert_eq!(
+            EpasControlFrame::decode(&raw_119_oob)
+                .unwrap()
+                .steering_deg_x10,
+            None
+        );
+
+        // 6. Newly connecting client receives full merged EvtPowertrain replay in initial_events().
+        let init = eng.initial_events(1_500);
+        let replayed = init.iter().find_map(|e| match e {
+            mzd_protocol::HalEvent::Powertrain(pt) => Some(*pt),
+            _ => None,
+        });
+        assert_eq!(
+            replayed,
+            Some(PowertrainTelemetry {
+                engine_rpm: Some(1_478),
+                pcm_speed_kph_x100: Some(2_506),
+                accel_pedal_raw: Some(145),
+                coolant_temp_c: Some(85),
+                baro_kpa: Some(98),
+                odometer_km: Some(123_456),
+                ambient_temp_c: Some(1),
+                can_battery_mv: Some(14_500),
+                fuel_level_raw: Some(60),
+                steering_torque: Some(32),
+                epas_assist_power: Some(6),
+            })
+        );
     }
 }

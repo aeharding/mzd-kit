@@ -15,12 +15,12 @@ Every `Verified on car` and `Verified on bench` row is backed by a real trace re
 <!-- generated:capabilities-summary:start -->
 | Verification Tier | Count | Meaning |
 | --- | ---: | --- |
-| **Verified on car** | `18` | Proven on real Mazda Connect Gen-1 vehicle hardware with an in-repo trace or test receipt |
-| Verified on bench | `8` | Proven on real Gen-1 bench CMU silicon (no vehicle CAN/BCM) with an in-repo receipt |
-| Simulator only | `10` | Implemented in `mzd-vm` / `mzdd-sim`; not yet confirmed on car or bench hardware |
+| **Verified on car** | `22` | Proven on real Mazda Connect Gen-1 vehicle hardware with an in-repo trace or test receipt |
+| Verified on bench | `6` | Proven on real Gen-1 bench CMU silicon (no vehicle CAN/BCM) with an in-repo receipt |
+| Simulator only | `9` | Implemented in `mzd-vm` / `mzdd-sim`; not yet confirmed on car or bench hardware |
 | **Known in stock, not yet decoded** | `3` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
 | Not possible on Gen-1 | `2` | Physically limited or permanently blocked by Gen-1 zero-brick safety invariants |
-| **Total cataloged capabilities** | **`41`** | Covers 100% of `PROTOCOL_V1` (61 HAL opcodes, 20 `state.shm` fields, 21 status flags) plus documented Gen-1 gaps |
+| **Total cataloged capabilities** | **`42`** | Covers 100% of `PROTOCOL_V1` (62 HAL opcodes, 20 `state.shm` fields, 21 status flags) plus documented Gen-1 gaps |
 <!-- generated:capabilities-summary:end -->
 
 > **Hardware stewardship, eMMC wear, `1970-01-01` cold-boot TLS traps, thermal/1 GiB RAM budgets, and zero-interference safety opt-outs (including disabling `mzdd` to drive hardware via `libmzd`)** are documented in [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md).
@@ -74,10 +74,11 @@ Live vehicle telemetry, headlights, customizable car preferences, and the windsh
 
 | Capability | Direction | Status | Plain-English Summary | Wire details |
 | --- | --- | --- | --- | --- |
-| **Vehicle speed** | Car → OS (read) | Verified on bench | Read live driving speed from the car at 0.1 km/h precision for speed-aware displays, trip meters, or parked-only safety checks. | [PROTOCOL_V1 §4 (26..28) & §6.2 (0x000A)](PROTOCOL_V1.md#4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns) |
-| **Headlights & dash dimmer** | Car → OS (event) | Verified on bench | Know when the car's headlights switch to night mode and read the dashboard dimmer dial so your OS switches cleanly between day and night themes automatically. | [PROTOCOL_V1 §6.2 (0x000A)](PROTOCOL_V1.md#62-events-mzdd--guest-0x00010x0013--0x00ff) |
-| **Steering wheel angle** | Car → OS (read) | Simulator only | Read how far the steering wheel is turned for curved backup camera guidelines. Works in the laptop simulator today; the live car signal is still being decoded. | [PROTOCOL_V1 §4 (28..30)](PROTOCOL_V1.md#4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns) |
-| **Gear & parking brake** | Car → OS (read) | Simulator only | Read automatic gear position (P/R/N/D) and parking brake state in the simulator. Not yet confirmed reliably across all Gen-1 trims (especially manual cars), so never rely on it for safety locks. | [PROTOCOL_V1 §4 (35, bit 13)](PROTOCOL_V1.md#4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns) |
+| **Vehicle speed** | Car → OS (read) | **Verified on car** | Read live driving speed from the car at 0.1 km/h precision for speed-aware displays, trip meters, or parked-only safety checks. | [PROTOCOL_V1 §4 (26..28) & §6.2 (0x000A)](PROTOCOL_V1.md#4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns) |
+| **Headlights & dash dimmer** | Car → OS (event) | **Verified on car** | Know when the car's headlights switch to night mode and read the dashboard dimmer dial so your OS switches cleanly between day and night themes automatically. | [PROTOCOL_V1 §6.2 (0x000A)](PROTOCOL_V1.md#62-events-mzdd--guest-0x00010x0013--0x00ff) |
+| **Gear & parking brake** | Car → OS (read) | **Verified on car** | Read automatic shifter position (P/R/N/D/L) and parking brake state live from the car. Always use dedicated reverse-gear detection rather than shifter telemetry for backup camera safety. | [PROTOCOL_V1 §4 (35, bit 13)](PROTOCOL_V1.md#4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns) |
+| **Engine RPM, coolant, fuel & odometer** | Car → OS (event) | **Verified on car** | Read live engine RPM, PCM speed, accelerator pedal, coolant and outside ambient temperatures, barometric pressure, fuel tank gauge level, total odometer, CAN supply voltage, and EPAS steering torque/assist power. | [PROTOCOL_V1 §6.2 (0x0016) & §6.10](PROTOCOL_V1.md#610-powertrain-environmental-fuel--epas-telemetry-evtpowertrain-0x0016) |
+| **Steering wheel angle** | Car → OS (read) | Simulator only | Read how far the steering wheel is turned for curved backup camera guidelines. Works in the laptop simulator and is wired for equipped cars; awaiting a live capture on a car trim that broadcasts wheel angle rather than steering torque alone. | [PROTOCOL_V1 §4 (28..30)](PROTOCOL_V1.md#4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns) |
 | **Clock & GPS time** | Car → OS (event) | Simulator only | Receive separate, normalized time readings from GPS, the hardware clock, and the car—and set the Linux system clock directly as root with no extra permission hurdles. Works in the simulator while live RTC retention and GPS wiring await bench verification. | [PROTOCOL_V1 §6.2 & §6.8 (0x0014)](PROTOCOL_V1.md#68-time-sources--plain-linux-system-clock) |
 | **Car customization settings** | Bidirectional | Simulator only | Toggle factory Mazda convenience features like walk-away door locks, 3-blink turn signals, auto headlights, and rain-sensing wipers once verified on your car's trim. | [PROTOCOL_V1 §6.7](PROTOCOL_V1.md#67-vehicle-settings-schema-and-maintenance-reminders) |
 | **Windshield HUD (ADD)** | OS → Car (write) | Simulator only | Send turn-by-turn navigation arrows, distance, speed limits, and brightness adjustments to Mazda's pop-up windshield display on equipped trims. | [PROTOCOL_V1 §6.3 (0x0130..0x0132)](PROTOCOL_V1.md#63-commands-guest--mzdd-0x01000x0170--0x0f00) |
@@ -124,7 +125,7 @@ Some signals exist in Stock Mazda Connect firmware but haven't been decoded and 
 | Capability | Direction | Notes | Tracking |
 | --- | --- | --- | --- |
 | Driver & key-fob identity | Car → OS (read) | Detect which key fob started the car so your OS can switch driver profiles automatically. Seen in Mazda's factory software, awaiting live in-car confirmation. | [Issue #7](https://github.com/aeharding/mzd-kit/issues/7) |
-| ~100 more car signals | Car → OS (read) | Doors ajar, exterior lights, wipers, seatbelts, fuel level, engine and outside temperature, tire pressure, and odometer all travel on the car bus and are being decoded systematically. | [Issue #8](https://github.com/aeharding/mzd-kit/issues/8) |
+| ~95 more car signals | Car → OS (read) | Doors ajar, exterior lights, wipers, seatbelts, climate status, and tire pressure also travel on the car bus and are being decoded systematically (Tier-1 RPM, coolant, ambient, fuel, odometer, gear, and EPAS torque are already live). | [Issue #8](https://github.com/aeharding/mzd-kit/issues/8) |
 | Maintenance & i-ELOOP | Bidirectional | View oil change, tire rotation, scheduled service reminders, and i-ELOOP energy data—and clear the dashboard maintenance wrench light. Until decoded, apps can track reminders locally. | [Issue #25](https://github.com/aeharding/mzd-kit/issues/25) |
 
 ### Not Possible / Hardware-Limited on Gen-1
@@ -172,8 +173,10 @@ A short index of sharp edges handled by `mzdd` (or owned by your Guest OS) — s
 | Reverse gear detection | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`fn replay_sanitized_mazda3_gen1_golden_silicon_trace`) | [`scenario_reverse_drm_opt_out_zero_interference_across_crash_and_re_enable`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
 | Live backup camera feed | **Verified on car** | [`bsp/daemons/mzd-cam/test_cam_dmabuf_ipc.c`](../bsp/daemons/mzd-cam/test_cam_dmabuf_ipc.c) (`test_six_buffer_vdic_60p_vsync_headroom`) | — |
 | Camera test pattern | Verified on bench | [`mzdd/crates/mzdd-core/src/engine.rs`](../mzdd/crates/mzdd-core/src/engine.rs) (`HalCommand::CameraTestPattern`) | — |
-| Vehicle speed | Verified on bench | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`MSG_WHEEL_SPEED`) | — |
-| Headlights & dash dimmer | Verified on bench | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`MSG_CAN_DAY_MODE`) | — |
+| Vehicle speed | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`fn vip_0x0100_wheel_speed_decodes_real_car_standstill_moving_and_rejects_sna`) | — |
+| Headlights & dash dimmer | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`fn vip_0x0118_hec_illumination_never_emits_reverse_and_decodes_parking_brake_and_dimmer`) | — |
+| Gear & parking brake | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`fn vip_0x011a_trans_gear_decodes_at_lever_and_combined_pid_mask`) | — |
+| Engine RPM, coolant, fuel & odometer | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`fn decode_real_car_tier1_powertrain_telemetry_frames`) | [`scenario_powertrain_telemetry_merge_replay_and_steering_angle`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
 | 12 V battery health | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`fn replay_sanitized_mazda3_gen1_golden_silicon_trace`) | — |
 | Ignition & clean shutdown | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`fn replay_sanitized_mazda3_gen1_golden_silicon_trace`) | [`scenario_acc_off_shutdown_request_powerdown_ready_and_reverse_power_inhibit`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
 | Watchdog & boot health | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs) (`fn replay_sanitized_mazda3_gen1_golden_silicon_trace`) | — |

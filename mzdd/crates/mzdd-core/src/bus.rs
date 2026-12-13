@@ -3,8 +3,8 @@
 //! and board-specific HAL adapters (such as `mzd-hal-mazda-gen1`).
 
 use mzd_protocol::{
-    AudioEqParam, AudioStream, IgnitionState, MzdInputEvent, RadioBand, TimeObservation,
-    VehicleGear,
+    AudioEqParam, AudioStream, IgnitionState, MzdInputEvent, PowertrainTelemetry, RadioBand,
+    TimeObservation, VehicleGear,
 };
 
 /// Normalized hardware event emitted upward by a board HAL into [`crate::engine::MzdCoreEngine`].
@@ -29,6 +29,10 @@ pub enum HwBusEvent {
     GearChanged(VehicleGear),
     ParkingBrake(bool),
     DimmerLevel(u8),
+    /// Signed steering wheel angle in `0.1°` units (`state.shm.steering_deg_x10` & `EvtVehicle`).
+    SteeringAngle(i16),
+    /// Normalized partial or full powertrain/environmental/EPAS telemetry delta (`EvtPowertrain`).
+    Powertrain(PowertrainTelemetry),
     BatteryMv(u16),
     DoorUnlockWake,
     AmpVolumeStatus {

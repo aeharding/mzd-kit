@@ -17,9 +17,9 @@ use crate::tuner::{OemBusTxPolicy, OemControls, TunerController};
 use mzd_protocol::{
     AckStatus, AudioStream, BluetoothDevice, CameraSignalState, CarKey, DrmYieldReason,
     GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand, HalEvent, HalHello, InputKind,
-    InputPhase, InterlockBlock, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, SimInject,
-    StateSnapshot, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VideoStandard,
-    VolumeEventOrigin, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
+    InputPhase, InterlockBlock, MzdFlags, MzdInputEvent, PowertrainTelemetry, ReverseSource,
+    RotaryId, SimInject, StateSnapshot, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion,
+    VideoStandard, VolumeEventOrigin, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
     BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
     DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER,
     INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
@@ -157,6 +157,7 @@ pub struct MzdCoreEngine {
     steering_deg_x10: i16,
     gear: VehicleGear,
     parking_brake: bool,
+    powertrain: PowertrainTelemetry,
     cam_signal: CameraSignalState,
     cam_standard: VideoStandard,
     cam_power_good: bool,
@@ -255,6 +256,7 @@ impl MzdCoreEngine {
             steering_deg_x10: 0,
             gear: VehicleGear::Park,
             parking_brake: true,
+            powertrain: PowertrainTelemetry::default(),
             cam_signal: CameraSignalState::Unknown,
             cam_standard: VideoStandard::Ntsc,
             cam_power_good: true,
@@ -601,6 +603,9 @@ impl MzdCoreEngine {
         events.extend(self.time_sources.replay_events());
         if let Some(ref bundle) = self.usb_bundle {
             events.push(HalEvent::UsbBundleReady(bundle.clone()));
+        }
+        if !self.powertrain.is_empty() {
+            events.push(HalEvent::Powertrain(self.powertrain));
         }
         events
     }
@@ -1551,6 +1556,17 @@ impl MzdCoreEngine {
                         out.hal_events.push(self.vehicle_event());
                     }
                 }
+                HwBusEvent::SteeringAngle(deg_x10) => {
+                    if self.steering_deg_x10 != *deg_x10 {
+                        self.steering_deg_x10 = *deg_x10;
+                        out.hal_events.push(self.vehicle_event());
+                    }
+                }
+                HwBusEvent::Powertrain(delta) => {
+                    if self.powertrain.merge_from(delta) {
+                        out.hal_events.push(HalEvent::Powertrain(self.powertrain));
+                    }
+                }
                 HwBusEvent::BatteryMv(mv) => {
                     let rev = self.dual_rev.is_effective_reverse();
                     let (accepted, acts) = self.power.on_battery_sample(*mv, now_ms, rev);
@@ -2348,6 +2364,14 @@ impl MzdCoreEngine {
             }
             SimInject::UsbBundle(info) => {
                 self.apply_usb_bundle_changed(info.present.then_some(info), now_ms, out);
+            }
+            SimInject::Powertrain(delta) => {
+                if delta.is_empty() {
+                    self.powertrain = PowertrainTelemetry::default();
+                } else {
+                    self.powertrain.merge_from(&delta);
+                }
+                out.hal_events.push(HalEvent::Powertrain(self.powertrain));
             }
         }
     }

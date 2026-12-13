@@ -273,6 +273,7 @@ pub enum CapabilityId {
     TelemetryIlluminationDimmer,
     TelemetrySteeringAngle,
     TelemetryGearAndParkingBrake,
+    TelemetryPowertrainAndOdometer,
     TelemetryDriverKeyIdentity,
     TelemetryUnmappedVipFrames,
     TelemetryWallClockAndGpsUtc,
@@ -350,6 +351,7 @@ pub const ALL_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::TelemetryIlluminationDimmer,
     CapabilityId::TelemetrySteeringAngle,
     CapabilityId::TelemetryGearAndParkingBrake,
+    CapabilityId::TelemetryPowertrainAndOdometer,
     CapabilityId::TelemetryDriverKeyIdentity,
     CapabilityId::TelemetryUnmappedVipFrames,
     CapabilityId::TelemetryWallClockAndGpsUtc,
@@ -449,12 +451,23 @@ const EV_CPRXD_LAYER: VerificationEvidence = VerificationEvidence {
 
 const EV_VIP_TELEMETRY_RX: VerificationEvidence = VerificationEvidence {
     file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
-    symbol: "MSG_WHEEL_SPEED",
+    symbol: "fn vip_0x0100_wheel_speed_decodes_real_car_standstill_moving_and_rejects_sna",
 };
 
 const EV_VIP_ILLUM_RX: VerificationEvidence = VerificationEvidence {
     file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
-    symbol: "MSG_CAN_DAY_MODE",
+    symbol:
+        "fn vip_0x0118_hec_illumination_never_emits_reverse_and_decodes_parking_brake_and_dimmer",
+};
+
+const EV_VIP_GEAR_RX: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    symbol: "fn vip_0x011a_trans_gear_decodes_at_lever_and_combined_pid_mask",
+};
+
+const EV_VIP_POWERTRAIN_RX: VerificationEvidence = VerificationEvidence {
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    symbol: "fn decode_real_car_tier1_powertrain_telemetry_frames",
 };
 
 const EV_CAM_TEST_PATTERN: VerificationEvidence = VerificationEvidence {
@@ -763,9 +776,9 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             domain: CapabilityDomain::CarDataAndSettings,
             title: "Vehicle speed",
             direction: CapabilityDirection::CarToOsRead,
-            status: VerificationStatus::VerifiedOnBench,
+            status: VerificationStatus::VerifiedOnCar,
             notes: "Read live driving speed from the car at 0.1 km/h precision for speed-aware displays, trip meters, or parked-only safety checks.",
-            tech_note: "Decoded from VIP `0x0100` into `state.shm.speed_kph_x10` and `EvtVehicle`; treat `0` as stationary only alongside ACC and battery checks.",
+            tech_note: "Decoded from car-verified 4-wheel VIP `0x0100` (`(raw - 10000) * 0.01 km/h`, SNA `0xFFFF` fail-closed) into `state.shm.speed_kph_x10` and `EvtVehicle`; treat `0` as stationary only alongside ACC and battery checks.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §4 (26..28) & §6.2 (0x000A)",
                 protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
@@ -779,9 +792,9 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             domain: CapabilityDomain::CarDataAndSettings,
             title: "Headlights & dash dimmer",
             direction: CapabilityDirection::CarToOsEvent,
-            status: VerificationStatus::VerifiedOnBench,
+            status: VerificationStatus::VerifiedOnCar,
             notes: "Know when the car's headlights switch to night mode and read the dashboard dimmer dial so your OS switches cleanly between day and night themes automatically.",
-            tech_note: "Decoded from VIP `0x00e0` into `EvtVehicle.night_mode` / `dimmer_level` and `state.shm` `NIGHT_MODE` when night policy is `Auto`.",
+            tech_note: "Decoded from car-verified VIP `0x00e0` (day/night bit) + `0x0118` (HEC dimmer `28..=100%`) into `EvtVehicle.night_mode` / `dimmer_level` and `state.shm` `NIGHT_MODE` when night policy is `Auto`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 (0x000A)",
                 protocol_anchor: "62-events-mzdd--guest-0x00010x0013--0x00ff",
@@ -796,31 +809,47 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             title: "Steering wheel angle",
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Read how far the steering wheel is turned for curved backup camera guidelines. Works in the laptop simulator today; the live car signal is still being decoded.",
-            tech_note: "`state.shm.steering_deg_x10` (`0.1°`) + `EvtVehicle` works in `mzd-vm`; real-car VIP MsgID decoding tracked in `#8`.",
+            notes: "Read how far the steering wheel is turned for curved backup camera guidelines. Works in the laptop simulator and is wired for equipped cars; awaiting a live capture on a car trim that broadcasts wheel angle rather than steering torque alone.",
+            tech_note: "`state.shm.steering_deg_x10` (`0.1°`) + `EvtVehicle` decodes `0x0119` bit 0 (`0xD904`, `(raw - 16000) * 0.1°`, fault `>= 0x7FFE`); captured Mazda3 `0x0119` frames carry `mask=0x7E` (no bit 0), so steering angle stays simulator-only until verified on a `bit 0=1` trim (`#8`).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §4 (28..30)",
                 protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
                 site_anchor: "state-shm",
             },
             evidence: None,
-            conformance_scenario: None,
+            conformance_scenario: Some("fn scenario_powertrain_telemetry_merge_replay_and_steering_angle"),
         },
         CapabilityId::TelemetryGearAndParkingBrake => CapabilityEntry {
             id,
             domain: CapabilityDomain::CarDataAndSettings,
             title: "Gear & parking brake",
             direction: CapabilityDirection::CarToOsRead,
-            status: VerificationStatus::SimulatorOnly,
-            notes: "Read automatic gear position (P/R/N/D) and parking brake state in the simulator. Not yet confirmed reliably across all Gen-1 trims (especially manual cars), so never rely on it for safety locks.",
-            tech_note: "`state.shm.gear` and `PARKING_BRAKE` (bit 13) are simulator-only; always use `REVERSE_ACTIVE` for Reverse and keep `ign_run` separate from `acc_on`.",
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Read automatic shifter position (P/R/N/D/L) and parking brake state live from the car. Always use dedicated reverse-gear detection rather than shifter telemetry for backup camera safety.",
+            tech_note: "Decoded from car-verified VIP `0x0118` (`payload[2]` parking brake; never mixed into `ReverseRaw`) and `0x011a` (`TransGearFrame` AT lever P/R/N/D/L) into `state.shm.gear` and `PARKING_BRAKE` (bit 13); manual trims omit AT lever detents.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §4 (35, bit 13)",
                 protocol_anchor: "4-runmzdstateshm--64-byte-mzds-atomic-seqlock--50-ns",
                 site_anchor: "state-shm",
             },
-            evidence: None,
+            evidence: Some(EV_VIP_GEAR_RX),
             conformance_scenario: None,
+        },
+        CapabilityId::TelemetryPowertrainAndOdometer => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::CarDataAndSettings,
+            title: "Engine RPM, coolant, fuel & odometer",
+            direction: CapabilityDirection::CarToOsEvent,
+            status: VerificationStatus::VerifiedOnCar,
+            notes: "Read live engine RPM, PCM speed, accelerator pedal, coolant and outside ambient temperatures, barometric pressure, fuel tank gauge level, total odometer, CAN supply voltage, and EPAS steering torque/assist power.",
+            tech_note: "Additive `EvtPowertrain` (`0x0016`, fixed `32 B` C-ABI with `valid_mask`) decoded from car-verified VIP `0x015b` (PCM speed/RPM/pedal), `0x0107` (coolant/baro), `0x0123` (LE `0xC001` odometer/ambient, `0xC000` CAN supply rail), `0x011b` (`mask=0x04` fuel), and `0x0119` (`mask=0x7E` EPAS power & signed torque); replayed on connect once observed.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.2 (0x0016) & §6.10",
+                protocol_anchor: "610-powertrain-environmental-fuel--epas-telemetry-evtpowertrain-0x0016",
+                site_anchor: "hal-sock",
+            },
+            evidence: Some(EV_VIP_POWERTRAIN_RX),
+            conformance_scenario: Some("fn scenario_powertrain_telemetry_merge_replay_and_steering_angle"),
         },
         CapabilityId::TelemetryDriverKeyIdentity => CapabilityEntry {
             id,
@@ -840,11 +869,11 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         CapabilityId::TelemetryUnmappedVipFrames => CapabilityEntry {
             id,
             domain: CapabilityDomain::StillDecodingAndLimits,
-            title: "~100 more car signals",
+            title: "~95 more car signals",
             direction: CapabilityDirection::CarToOsRead,
             status: VerificationStatus::KnownInStockNotDecoded,
-            notes: "Doors ajar, exterior lights, wipers, seatbelts, fuel level, engine and outside temperature, tire pressure, and odometer all travel on the car bus and are being decoded systematically.",
-            tech_note: "Real-car captures contain ~115 distinct VIP RX MsgIDs (`0x0100..0x01ff`) with ~12 decoded today; systematic Stock VBS RE tracked in `#8`.",
+            notes: "Doors ajar, exterior lights, wipers, seatbelts, climate status, and tire pressure also travel on the car bus and are being decoded systematically (Tier-1 RPM, coolant, ambient, fuel, odometer, gear, and EPAS torque are already live).",
+            tech_note: "Real-car captures contain ~115 distinct VIP RX MsgIDs (`0x0100..0x01ff`) with Tier-1 powertrain/chassis frames (`0x0100`/`0x0107`/`0x0118`/`0x0119`/`0x011a`/`0x011b`/`0x0123`/`0x015b`) now decoded; remaining body/comfort IDs tracked in `#8` (`docs/VIP_SPI_MAP.md`).",
             wire_ref: WireRef::Issue {
                 label: "Issue #8",
                 number: 8,
@@ -1756,6 +1785,7 @@ pub const fn hal_event_opcode(ev: &HalEvent) -> HalOpcode {
         HalEvent::FlightRecorder { .. } => HalOpcode::EvtFlightRecorder,
         HalEvent::TimeObservation(_) => HalOpcode::EvtTimeObservation,
         HalEvent::UsbBundleReady(_) => HalOpcode::EvtUsbBundleReady,
+        HalEvent::Powertrain(_) => HalOpcode::EvtPowertrain,
     }
 }
 
@@ -1843,6 +1873,7 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::EvtFlightRecorder,
     HalOpcode::EvtTimeObservation,
     HalOpcode::EvtUsbBundleReady,
+    HalOpcode::EvtPowertrain,
     HalOpcode::Ack,
     // Commands (Guest -> `mzdd`)
     HalOpcode::CmdSetVolume,
@@ -2078,6 +2109,15 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_details: "`flags` (`present/can_install/has_initramfs`), `schema:u8`, `kernel_bytes:u32`, `initramfs_bytes:u32`, `total_bytes:u32` + opt `BUNDLE_NAME`, `BUNDLE_VERSION`, `BUNDLE_BOARD`, `BUNDLE_SHA256`, `BUNDLE_PATH`",
             site_brief: "verified removable USB OS bundle insert/remove notification",
             capability: CapabilityId::LifecycleStockRevertAndUpdate,
+        },
+        HalOpcode::EvtPowertrain => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtPowertrain",
+            is_command: false,
+            payload_spec: "`32 B`",
+            wire_details: "`valid_mask:u32` (`MZD_PT_VALID_*`), `odometer_km:u32`, `engine_rpm:u16`, `pcm_speed_kph_x100:u16`, `accel_pedal_raw:u16`, `baro_kpa:u16`, `can_battery_mv:u16`, `coolant_temp_c:i16`, `ambient_temp_c:i16`, `fuel_level_raw:u8`, `steering_torque:i8`, `epas_assist_power:u8`",
+            site_brief: "merged powertrain, coolant, ambient, fuel, odometer & EPAS telemetry",
+            capability: CapabilityId::TelemetryPowertrainAndOdometer,
         },
         HalOpcode::Ack => HalOpcodeMeta {
             opcode: op,

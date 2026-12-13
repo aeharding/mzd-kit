@@ -294,6 +294,7 @@ struct mzd_input_event {
 #define MZD_OP_EVT_FLIGHT_RECORDER    0x0013u
 #define MZD_OP_EVT_TIME_OBSERVATION   0x0014u
 #define MZD_OP_EVT_USB_BUNDLE_READY   0x0015u
+#define MZD_OP_EVT_POWERTRAIN         0x0016u
 #define MZD_OP_ACK                    0x00FFu
 
 /* Commands (Guest -> mzdd) */
@@ -351,6 +352,7 @@ struct mzd_input_event {
 #define MZD_SIM_INJECT_CAMERA_SIGNAL  10u
 #define MZD_SIM_INJECT_TIME_OBSERVATION 11u
 #define MZD_SIM_INJECT_USB_BUNDLE     12u
+#define MZD_SIM_INJECT_POWERTRAIN     13u
 
 /* 4-byte-aligned Netlink-style TLV tags */
 #define MZD_TLV_DETAIL_TEXT        0x0001u
@@ -499,6 +501,19 @@ struct mzd_input_event {
 #define MZD_TIME_FLAG_HAS_UTC_OFFSET  (1u << 1)
 #define MZD_TIME_FLAG_HAS_DST_OFFSET  (1u << 2)
 #define MZD_TIME_FLAG_HAS_UNCERTAINTY (1u << 3)
+
+/* EvtPowertrain (0x0016) presence bitmask (`valid_mask`) */
+#define MZD_PT_VALID_RPM             (1u << 0)
+#define MZD_PT_VALID_PCM_SPEED       (1u << 1)
+#define MZD_PT_VALID_ACCEL_PEDAL     (1u << 2)
+#define MZD_PT_VALID_COOLANT_TEMP    (1u << 3)
+#define MZD_PT_VALID_BARO_KPA        (1u << 4)
+#define MZD_PT_VALID_ODOMETER_KM     (1u << 5)
+#define MZD_PT_VALID_AMBIENT_TEMP    (1u << 6)
+#define MZD_PT_VALID_CAN_BATTERY_MV  (1u << 7)
+#define MZD_PT_VALID_FUEL_LEVEL      (1u << 8)
+#define MZD_PT_VALID_STEERING_TORQUE (1u << 9)
+#define MZD_PT_VALID_EPAS_POWER      (1u << 10)
 
 #define MZD_HELLO_CAP_BACKUP_CAMERA (1u << 0)
 #define MZD_HELLO_CAP_CARPLAY       (1u << 1)
@@ -698,6 +713,22 @@ struct mzd_evt_usb_bundle_ready {
     uint32_t kernel_bytes;    /*  4..8  verified kernel size in bytes */
     uint32_t initramfs_bytes; /*  8..12 verified initramfs size in bytes (0 if absent) */
     uint32_t total_bytes;     /* 12..16 total verified payload bytes */
+};
+
+struct mzd_evt_powertrain {
+    uint32_t valid_mask;         /*  0..4  MZD_PT_VALID_* presence bitmask */
+    uint32_t odometer_km;        /*  4..8  total vehicle odometer (km) */
+    uint16_t engine_rpm;         /*  8..10 engine speed (RPM) */
+    uint16_t pcm_speed_kph_x100; /* 10..12 PCM vehicle speed (0.01 km/h) */
+    uint16_t accel_pedal_raw;    /* 12..14 raw accelerator pedal position */
+    uint16_t baro_kpa;           /* 14..16 barometric pressure (kPa) */
+    uint16_t can_battery_mv;     /* 16..18 CAN GCC supply rail (mV, 250 mV steps) */
+    int16_t  coolant_temp_c;     /* 18..20 engine coolant temperature (deg C) */
+    int16_t  ambient_temp_c;     /* 20..22 outside ambient temperature (deg C) */
+    uint8_t  fuel_level_raw;     /* 22     indicated fuel tank gauge level units */
+    int8_t   steering_torque;    /* 23     signed EPAS steering column torque */
+    uint8_t  epas_assist_power;  /* 24     EPAS assist power */
+    uint8_t  _reserved[7];       /* 25..32 zero-filled */
 };
 
 struct mzd_cmd_usb_update {
@@ -929,6 +960,18 @@ MZD_STATIC_ASSERT(sizeof(struct mzd_evt_usb_bundle_ready) == 16, "mzd_evt_usb_bu
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_usb_bundle_ready, kernel_bytes) == 4, "usb_bundle kernel_bytes offset must be 4");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_usb_bundle_ready, initramfs_bytes) == 8, "usb_bundle initramfs_bytes offset must be 8");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_usb_bundle_ready, total_bytes) == 12, "usb_bundle total_bytes offset must be 12");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_powertrain) == 32, "mzd_evt_powertrain must be 32 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, odometer_km) == 4, "powertrain odometer_km offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, engine_rpm) == 8, "powertrain engine_rpm offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, pcm_speed_kph_x100) == 10, "powertrain pcm_speed_kph_x100 offset must be 10");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, accel_pedal_raw) == 12, "powertrain accel_pedal_raw offset must be 12");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, baro_kpa) == 14, "powertrain baro_kpa offset must be 14");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, can_battery_mv) == 16, "powertrain can_battery_mv offset must be 16");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, coolant_temp_c) == 18, "powertrain coolant_temp_c offset must be 18");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, ambient_temp_c) == 20, "powertrain ambient_temp_c offset must be 20");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, fuel_level_raw) == 22, "powertrain fuel_level_raw offset must be 22");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, steering_torque) == 23, "powertrain steering_torque offset must be 23");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, epas_assist_power) == 24, "powertrain epas_assist_power offset must be 24");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_usb_update) == 1, "mzd_cmd_usb_update must be 1 byte");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_set_volume) == 4, "mzd_cmd_set_volume must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_screen_off_timeout) == 4, "mzd_cmd_screen_off_timeout must be 4 bytes");

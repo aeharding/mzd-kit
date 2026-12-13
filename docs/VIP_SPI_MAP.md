@@ -38,7 +38,7 @@ Every entry in this document and in [`vip_catalog.rs`](../mzdd/crates/mzd-hal-ma
 1. **Raw fixed-offset (`Raw`):** Core VIP system/watchdog/power/GPIO/ADC/HMI frames (`0x0002..=0x00E2`, `0x0144`, `0x0160`, `0x01AA`, `0x0240..=0x0245`).
 2. **1-byte PID bitmask (`PidMask1B`):** Most Public CAN (`0x0100..=0x017F`) and Private CAN (`0x0180..=0x01FF`) RX frames place a 1-byte bitmask at `payload[0]`. Each set bit (`0..=7`) consumes its fixed-size field block sequentially starting at `payload[1]`.
 3. **Continuation PID bitmask (`PidMaskCont`):** Frames with more than 7 PIDs (e.g. `0x019B` Bose AMP, `0x0197` RDS, `0x0159` i-stop) set bit 7 (`0x80`) of `payload[0]` to indicate that `payload[1]` holds upper mask bits `7..=13`.
-4. **2-byte Mode-Data (`ModeData`):** Multiplexed telemetry/command frames carry a 2-byte big-endian sub-opcode at `payload[0..2]` (e.g. `0x0123` GCC `0xC000`/`0xC001`/`0xC100`..., `0x0131` CMU control `0xDDxx`, `0x0145`/`0x0156` HUD & maintenance, and Private CAN TX `0xA0xx`).
+4. **2-byte Mode-Data (`ModeData`):** Multiplexed telemetry/command frames carry a 2-byte sub-opcode at `payload[0..2]`. Note endianness per MsgID: `0x0123` GCC telemetry uses **little-endian `u16`** (`[0x00, 0xC0]` = `0xC000`, `[0x01, 0xC0]` = `0xC001`, `[0x00, 0xC1]` = `0xC100`), whereas TX mode commands like `0x0131` (`[0xDD, 0x49]`), `0x0145`/`0x0156`, and Private CAN `0x0187` (`[0xA0, 0x25]`) use big-endian prefix byte pairs.
 5. **Extended customization mask (`SpecialMask`):** Multi-byte customization bitmasks used on HEC customization frames (`0x012F`, `0x0130`, `0x0139`).
 
 ---
@@ -111,10 +111,11 @@ Every entry in this document and in [`vip_catalog.rs`](../mzdd/crates/mzd-hal-ma
 | `0x00C0` | `Raw` | Verified on car | 8 B discrete GPIO snapshot: `byte[1] = cam_pg`, `byte[3] = debounced reverse`. |
 | `0x00E0` | `Raw` | Verified on car | 1 B authoritative day/night illumination bit. |
 | `0x00E2` | `Raw` | Verified on car | 1 B CAN ignition state (`0=Off, 1=Acc, 2=Run, 3=Start`); separate from ACC rail (`0x0041`). |
-| `0x0107` | `PidMask1B` | Verified on car | 5 B `[mask, coolant_raw, odo_cnt, fuel_pulse, baro_raw]`: coolant `= b1 - 40 °C`, barometric `= b4 * 2 kPa`. |
-| `0x011B` | `PidMask1B` | Verified on car | 2–4 B (`mask = 0x04`): `b1` = indicated fuel gauge level. |
-| `0x0123` | `ModeData` | Verified on car | Multiplexed GCC telemetry & config: `0xC000` (`u32@2` runtime, `b6` power mode, `b7 * 0.25 V` supply voltage), `0xC001` (`u32@2` odometer km, `b6 - 40 °C` ambient temp), `0xC002` (diag status, ign timer, battery SoC), `0xC100..0xC102` (ASCII VIN chunks, e.g. synthetic `JM1XX000000000000`), `0xC103` (brand/fuel/body/gearbox), `0xBF00..0xBF11` (as-built feature flags). |
-| `0x015B` | `PidMask1B` | Verified on car | 12 B `[mask, spd_u16 * 0.01 km/h, rpm_u16 * 2, accel_pedal_u16, pedal_qf, ..., spd_qf]`. |
+| `0x0107` | `PidMask1B` | Verified on car | 5 B (`mask=0x0F`, `PowerTrainDataFrame`): coolant `= b1 - 40 °C`, rolling odo `b2`, fuel pulse `b3`, barometric `= b4 * 2 kPa`. Wired to `EvtPowertrain`. |
+| `0x0119` | `PidMask1B` | Verified on car (`mask=0x7E`) / static (`bit 0`) | `EpasControlFrame`: `bit 0` (`0xD904` 16-bit `SteWhlComp_An_Est`, `(raw - 16000) * 0.1°`, fault `>= 0x7FFE`, wired to `state.shm.steering_deg_x10` when present), `bit 1` (`0xD90C`, EPAS assist power `0..=36`), `bit 2` (`0xD90D`, signed torque `b2 - 128`, verified polarity vs `0x0100` turns), `bit 3` (`0xD90F`), `bit 4` (`0xDA13` 3 B status). **Silicon catch:** across `1,714 / 1,715` live car frames (`mask=0x7E`, `bit 0=0`, `len=10`), `payload[7..10]` retains stale `0x0116[7..10]` brake-pressure buffer bleed and is intentionally ignored! |
+| `0x011B` | `PidMask1B` | Verified on car | 2 B strictly when `mask == 0x04` (`FuelLevelFrame`, PID `0xD912`): `b1` = indicated fuel gauge level (`mask == 0x01` 4 B frames rejected). Wired to `EvtPowertrain`. |
+| `0x0123` | `ModeData` (`u16 LE`) | Verified on car | Multiplexed GCC telemetry (`GccTelemetryFrame`, `payload[0..2]` is **little-endian `u16`**): `0xC000` (`[0x00, 0xC0]`, `len=8`: `u32@2` runtime, `b6` power mode, `b7 * 250 mV` CAN supply rail), `0xC001` (`[0x01, 0xC0]`, `len=7`: `u32@2` odometer km, `b6 - 40 °C` ambient temp), `0xC002` (diag/SoC), `0xC100..0xC102` (ASCII VIN chunks, e.g. synthetic `JM1XX000000000000`), `0xC103` (trim), `0xBF00..0xBF11` (as-built flags). Wired to `EvtPowertrain`. |
+| `0x015B` | `PidMask1B` | Verified on car | 12 B (`mask=0x2F`, `EngineVehicleThrottleFrame`): `u16@1 * 0.01 km/h` PCM speed, `u16@3 * 2` RPM, `u16@5` accel pedal, `b7` pedal QF, `b11` speed QF. Wired to `EvtPowertrain`. |
 | `0x019B` / `0x019C` | `PidMaskCont` | Verified on car | Bose/TAU amplifier volume (`0..=63`), active stream latch, SW mute, trim bit (`0x019C` bit 2 = Bose), and EQ echoes. |
 | `0x01AA` / `0x0242` | `Raw` | Verified on car | Entertainment mute (`0x01=unmuted, 0x02=muted`) and VIP audio last-mode source snapshot. |
 
@@ -136,12 +137,12 @@ the known Public/Private CAN dispatch tables. Per Principle #6, they are tracked
 
 ## 4. Prioritized Signal-Promotion Roadmap
 
-### Tier 1 — High-Value Read-Only Telemetry (Ready for `mzd-hal-mazda-gen1` Promotion)
+### Tier 1 — High-Value Read-Only Telemetry (Promoted in `mzd-hal-mazda-gen1` & `EvtPowertrain` `0x0016`)
 
-1. **Engine & Fuel (`0x015B`, `0x0107`, `0x011B`):** RPM (`u16@3 * 2`), secondary PCM speed (`u16@1 * 0.01 km/h`), accelerator pedal, coolant temperature (`b1 - 40 °C`), barometric pressure (`b4 * 2 kPa`), and indicated fuel level.
-2. **Odometer, Ambient Temperature & Trim Identity (`0x0123`):** `0xC001` total odometer km + outside air temperature (`b6 - 40 °C`), `0xC000` supply voltage, `0xC103` gearbox/fuel/body trim.
-3. **EPAS Steering Angle (`0x0119`):** Populate `state.shm.steering_deg_x10` for dynamic backup-camera trajectory guidelines (requires in-car left/right lock-to-lock scaling verification).
-4. **FM/AM Tuner & RDS Status (`0x0195`, `0x0196`, `0x0197`, `0x0198`, TX `0x01BB` -> RX `0x01BC`):** Tuned band/frequency, stereo/lock state, PTY, 16-bit PI code, 8-byte Program Service Name (`PS`), and polled 64-byte RadioText (`RT`). Note the transport split: VIP Private CAN carries TAU tuner control/status + PS/PTY/PI/polled RT, whereas UART5 RS-485 (`/dev/ttymxc4`, `GPIO102`) carries raw streaming RDS decoder traffic.
+1. **Engine & Fuel (`0x015B`, `0x0107`, `0x011B` — PROMOTED & VERIFIED ON CAR):** RPM (`u16@3 * 2`), secondary PCM speed (`u16@1 * 0.01 km/h`), accelerator pedal, coolant temperature (`b1 - 40 °C`), barometric pressure (`b4 * 2 kPa`), and indicated fuel level (`mask=0x04`) are decoded into `EvtPowertrain` (`0x0016`).
+2. **Odometer, Ambient Temperature & CAN Supply Voltage (`0x0123` — PROMOTED & VERIFIED ON CAR):** Little-endian `0xC001` total odometer km + outside air temperature (`b6 - 40 °C`) and `0xC000` coarse 250 mV CAN supply rail are decoded into `EvtPowertrain` (`0x0016`, keeping the calibrated 18 mV ATOD ADC rail in `EvtPower`/`state.shm` intact).
+3. **EPAS Steering Control (`0x0119` — PROMOTED):** `bit 0` (`0xD904` `SteWhlComp_An_Est`, `(raw - 16000) * 0.1°`, fault `>= 0x7FFE`) populates `state.shm.steering_deg_x10` + `EvtVehicle`; `bit 1` assist power and `bit 2` signed column torque (`b2 - 128`) are live-verified on car and populate `EvtPowertrain` while trailing `0x0116[7..10]` buffer bleed on `mask=0x7E` frames is ignored. Awaiting a `bit 0 = 1` trim capture to promote steering wheel angle to `VerifiedOnCar`.
+4. **FM/AM Tuner & RDS Status (`0x0195`, `0x0196`, `0x0197`, `0x0198`, TX `0x01BB` -> RX `0x01BC` — Pending Live TAU Verification):** Tuned band/frequency, stereo/lock state, PTY, 16-bit PI code, 8-byte Program Service Name (`PS`), and polled 64-byte RadioText (`RT`). Note the transport split: VIP Private CAN carries TAU tuner control/status + PS/PTY/PI/polled RT, whereas UART5 RS-485 (`/dev/ttymxc4`, `GPIO102`) carries raw streaming RDS-TMC/HD/VICS decoder traffic (`docs/UART5_SDLP_RDS.md`).
 
 ### Tier 2 — Trim-Dependent Telemetry & Write-Side Controls (Require Explicit In-Car Validation)
 

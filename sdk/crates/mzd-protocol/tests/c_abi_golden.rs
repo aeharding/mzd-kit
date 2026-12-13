@@ -17,29 +17,32 @@ use mzd_protocol::{
     DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease, DmabufStop, DrmYieldReason,
     GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand, HalEvent, HalFlags, HalFrame,
     HalHello, HalOpcode, HudGuidanceSource, IgnitionState, InputKind, InputPhase, InterlockBlock,
-    MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy, PowerPhase, RadioBand,
-    ReverseSource, RotaryId, ShutdownReason, SimInject, StateShmWriter, TimeObservation,
-    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
-    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
-    ACC_OFF_POWER_CUT_MS, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ,
-    AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ,
-    AM_NA_MIN_KHZ, AM_NA_STEP_KHZ, BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS,
-    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE,
-    CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
-    CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES,
-    CRASH_LOOP_BANNER_THRESHOLD, CRITICAL_BATTERY_MV, DISPLAY_PIXFMT_RGBA8888,
-    DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
-    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES,
-    DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH,
-    DRM_YIELD_TIMEOUT_MS, ESCAPE_HATCH_HOLD_MS, FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ,
-    FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ, FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ,
-    FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER,
-    GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
-    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, LOW_BATTERY_CUTOFF_MV,
-    LOW_BATTERY_HYSTERESIS_MV, MAX_DMABUF_FDS, MAX_HAL_PAYLOAD_BYTES, MAX_PLAUSIBLE_BATTERY_MV,
-    MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV, MZD_HAL_HDR_SIZE,
-    MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION, NAV_SILENCE_HOLD_MS,
-    PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME, PROTOCOL_VERSION,
+    MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy, PowerPhase,
+    PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, ShutdownReason, SimInject,
+    StateShmWriter, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear,
+    VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
+    VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, AMP_MAX_VOLUME_BOSE,
+    AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ, AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ,
+    AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ, AM_NA_STEP_KHZ,
+    BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
+    CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM,
+    CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
+    CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, CRASH_LOOP_BANNER_THRESHOLD,
+    CRITICAL_BATTERY_MV, DISPLAY_PIXFMT_RGBA8888, DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE,
+    DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC, DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET,
+    DISPLAY_SHM_SLOT_STRIDE_BYTES, DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES,
+    DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH, DRM_YIELD_TIMEOUT_MS, ESCAPE_HATCH_HOLD_MS,
+    FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ, FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ,
+    FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12,
+    GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT,
+    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV, MAX_DMABUF_FDS, MAX_HAL_PAYLOAD_BYTES,
+    MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV,
+    MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION,
+    NAV_SILENCE_HOLD_MS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME,
+    PROTOCOL_VERSION, PT_VALID_ACCEL_PEDAL, PT_VALID_AMBIENT_TEMP, PT_VALID_BARO_KPA,
+    PT_VALID_CAN_BATTERY_MV, PT_VALID_COOLANT_TEMP, PT_VALID_EPAS_POWER, PT_VALID_FUEL_LEVEL,
+    PT_VALID_ODOMETER_KM, PT_VALID_PCM_SPEED, PT_VALID_RPM, PT_VALID_STEERING_TORQUE,
     STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY, TIME_FLAG_HAS_UTC_OFFSET,
     TIME_FLAG_VALID, TLV_HDR_LEN, UNCALIBRATED_POWER_HOLD_MS, USB_BUNDLE_FLAG_CAN_INSTALL,
     USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT, VIP_POWER_CUT_CEILING_MS,
@@ -453,6 +456,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_FLIGHT_RECORDER", MZD_OP_EVT_FLIGHT_RECORDER);
     ADD_U64("MZD_OP_EVT_TIME_OBSERVATION", MZD_OP_EVT_TIME_OBSERVATION);
     ADD_U64("MZD_OP_EVT_USB_BUNDLE_READY", MZD_OP_EVT_USB_BUNDLE_READY);
+    ADD_U64("MZD_OP_EVT_POWERTRAIN", MZD_OP_EVT_POWERTRAIN);
     ADD_U64("MZD_OP_ACK", MZD_OP_ACK);
 
     /* All 39 Command opcodes */
@@ -565,6 +569,18 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_TIME_FLAG_HAS_DST_OFFSET", MZD_TIME_FLAG_HAS_DST_OFFSET);
     ADD_U64("MZD_TIME_FLAG_HAS_UNCERTAINTY", MZD_TIME_FLAG_HAS_UNCERTAINTY);
     ADD_U64("MZD_SIM_INJECT_TIME_OBSERVATION", MZD_SIM_INJECT_TIME_OBSERVATION);
+    ADD_U64("MZD_SIM_INJECT_POWERTRAIN", MZD_SIM_INJECT_POWERTRAIN);
+    ADD_U64("MZD_PT_VALID_RPM", MZD_PT_VALID_RPM);
+    ADD_U64("MZD_PT_VALID_PCM_SPEED", MZD_PT_VALID_PCM_SPEED);
+    ADD_U64("MZD_PT_VALID_ACCEL_PEDAL", MZD_PT_VALID_ACCEL_PEDAL);
+    ADD_U64("MZD_PT_VALID_COOLANT_TEMP", MZD_PT_VALID_COOLANT_TEMP);
+    ADD_U64("MZD_PT_VALID_BARO_KPA", MZD_PT_VALID_BARO_KPA);
+    ADD_U64("MZD_PT_VALID_ODOMETER_KM", MZD_PT_VALID_ODOMETER_KM);
+    ADD_U64("MZD_PT_VALID_AMBIENT_TEMP", MZD_PT_VALID_AMBIENT_TEMP);
+    ADD_U64("MZD_PT_VALID_CAN_BATTERY_MV", MZD_PT_VALID_CAN_BATTERY_MV);
+    ADD_U64("MZD_PT_VALID_FUEL_LEVEL", MZD_PT_VALID_FUEL_LEVEL);
+    ADD_U64("MZD_PT_VALID_STEERING_TORQUE", MZD_PT_VALID_STEERING_TORQUE);
+    ADD_U64("MZD_PT_VALID_EPAS_POWER", MZD_PT_VALID_EPAS_POWER);
 
     ADD_U64("MZD_HELLO_CAP_BACKUP_CAMERA", MZD_HELLO_CAP_BACKUP_CAMERA);
     ADD_U64("MZD_HELLO_CAP_CARPLAY", MZD_HELLO_CAP_CARPLAY);
@@ -643,6 +659,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("sizeof_evt_flight_recorder", sizeof(struct mzd_evt_flight_recorder));
     ADD_U64("sizeof_evt_time_observation", sizeof(struct mzd_evt_time_observation));
     ADD_U64("sizeof_evt_usb_bundle_ready", sizeof(struct mzd_evt_usb_bundle_ready));
+    ADD_U64("sizeof_evt_powertrain", sizeof(struct mzd_evt_powertrain));
     ADD_U64("sizeof_cmd_usb_update", sizeof(struct mzd_cmd_usb_update));
     ADD_U64("sizeof_cmd_night_trim", sizeof(struct mzd_cmd_night_trim));
     ADD_U64("sizeof_cmd_radio_coex", sizeof(struct mzd_cmd_radio_coex));
@@ -1108,6 +1125,28 @@ static void emit_hal_events(void) {
     emit_hal_frame("evt_usb_bundle_removed", MZD_OP_EVT_USB_BUNDLE_READY, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&ub_absent, sizeof(ub_absent));
 
+    /* 0x0016 EvtPowertrain (32 B fixed C-ABI with valid_mask) */
+    struct mzd_evt_powertrain pt;
+    memset(&pt, 0, sizeof(pt));
+    pt.valid_mask = MZD_PT_VALID_RPM | MZD_PT_VALID_PCM_SPEED | MZD_PT_VALID_ACCEL_PEDAL
+                  | MZD_PT_VALID_COOLANT_TEMP | MZD_PT_VALID_BARO_KPA
+                  | MZD_PT_VALID_ODOMETER_KM | MZD_PT_VALID_AMBIENT_TEMP
+                  | MZD_PT_VALID_CAN_BATTERY_MV | MZD_PT_VALID_FUEL_LEVEL
+                  | MZD_PT_VALID_STEERING_TORQUE | MZD_PT_VALID_EPAS_POWER;
+    pt.odometer_km = 123456u;
+    pt.engine_rpm = 1478u;
+    pt.pcm_speed_kph_x100 = 2506u;
+    pt.accel_pedal_raw = 145u;
+    pt.baro_kpa = 98u;
+    pt.can_battery_mv = 14500u;
+    pt.coolant_temp_c = (int16_t)85;
+    pt.ambient_temp_c = (int16_t)-2;
+    pt.fuel_level_raw = 60u;
+    pt.steering_torque = (int8_t)-30;
+    pt.epas_assist_power = 15u;
+    emit_hal_frame("evt_powertrain", MZD_OP_EVT_POWERTRAIN, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&pt, sizeof(pt));
+
     /* 0x00FF Ack (PERSISTED + DETAIL_TEXT TLV) */
     pos = 0u;
     buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_DETAIL_TEXT, "reverse active");
@@ -1302,6 +1341,19 @@ static void emit_hal_commands(void) {
     buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BUNDLE_VERSION, "1.2.3");
     buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BUNDLE_BOARD, "mazda-gen1-imx6q");
     emit_hal_frame("cmd_sim_inject_usb_bundle", MZD_OP_CMD_SIM_INJECT, cack, 0u, 46u, p, pos);
+
+    /* 0x0F00 CmdSimInject (Powertrain variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shp = { MZD_SIM_INJECT_POWERTRAIN, { 0u, 0u, 0u } };
+    struct mzd_evt_powertrain spt;
+    memset(&spt, 0, sizeof(spt));
+    spt.valid_mask = MZD_PT_VALID_RPM | MZD_PT_VALID_COOLANT_TEMP | MZD_PT_VALID_FUEL_LEVEL;
+    spt.engine_rpm = 1020u;
+    spt.coolant_temp_c = (int16_t)33;
+    spt.fuel_level_raw = 59u;
+    buf_append(p, sizeof(p), &pos, &shp, sizeof(shp));
+    buf_append(p, sizeof(p), &pos, &spt, sizeof(spt));
+    emit_hal_frame("cmd_sim_inject_powertrain", MZD_OP_CMD_SIM_INJECT, cack, 0u, 47u, p, pos);
 }
 
 int main(int argc, char **argv) {
@@ -1328,12 +1380,13 @@ int main() {
     mzd_evt_flight_recorder f{};
     mzd_evt_time_observation t{};
     mzd_evt_usb_bundle_ready u{};
+    mzd_evt_powertrain pt{};
     mzd_cmd_usb_update cu{MZD_USB_UPDATE_TRY};
     mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI};
     return (sizeof(s) == 64 && sizeof(c) == 64 && sizeof(d) == 64 &&
             sizeof(h) == 40 && sizeof(v) == 8 && sizeof(y) == 4 &&
             sizeof(f) == 12 && sizeof(t) == 32 && sizeof(u) == 16 &&
-            sizeof(cu) == 1 && cu.mode == 1u && g.caps == 3u) ? 0 : 1;
+            sizeof(pt) == 32 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 3u) ? 0 : 1;
 }
 "#;
 
@@ -1808,6 +1861,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_OP_EVT_USB_BUNDLE_READY",
             HalOpcode::EvtUsbBundleReady as u64,
         ),
+        ("MZD_OP_EVT_POWERTRAIN", HalOpcode::EvtPowertrain as u64),
         ("MZD_OP_ACK", HalOpcode::Ack as u64),
         ("MZD_OP_CMD_SET_VOLUME", HalOpcode::CmdSetVolume as u64),
         (
@@ -2056,6 +2110,30 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             u64::from(TIME_FLAG_HAS_UNCERTAINTY),
         ),
         ("MZD_SIM_INJECT_TIME_OBSERVATION", 11),
+        ("MZD_SIM_INJECT_POWERTRAIN", 13),
+        ("MZD_PT_VALID_RPM", u64::from(PT_VALID_RPM)),
+        ("MZD_PT_VALID_PCM_SPEED", u64::from(PT_VALID_PCM_SPEED)),
+        ("MZD_PT_VALID_ACCEL_PEDAL", u64::from(PT_VALID_ACCEL_PEDAL)),
+        (
+            "MZD_PT_VALID_COOLANT_TEMP",
+            u64::from(PT_VALID_COOLANT_TEMP),
+        ),
+        ("MZD_PT_VALID_BARO_KPA", u64::from(PT_VALID_BARO_KPA)),
+        ("MZD_PT_VALID_ODOMETER_KM", u64::from(PT_VALID_ODOMETER_KM)),
+        (
+            "MZD_PT_VALID_AMBIENT_TEMP",
+            u64::from(PT_VALID_AMBIENT_TEMP),
+        ),
+        (
+            "MZD_PT_VALID_CAN_BATTERY_MV",
+            u64::from(PT_VALID_CAN_BATTERY_MV),
+        ),
+        ("MZD_PT_VALID_FUEL_LEVEL", u64::from(PT_VALID_FUEL_LEVEL)),
+        (
+            "MZD_PT_VALID_STEERING_TORQUE",
+            u64::from(PT_VALID_STEERING_TORQUE),
+        ),
+        ("MZD_PT_VALID_EPAS_POWER", u64::from(PT_VALID_EPAS_POWER)),
         ("MZD_HELLO_CAP_BACKUP_CAMERA", 1 << 0),
         ("MZD_HELLO_CAP_CARPLAY", 1 << 1),
         ("MZD_HELLO_CAP_TUNER", 1 << 2),
@@ -2192,6 +2270,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("sizeof_evt_flight_recorder", 12),
         ("sizeof_evt_time_observation", 32),
         ("sizeof_evt_usb_bundle_ready", 16),
+        ("sizeof_evt_powertrain", 32),
         ("sizeof_cmd_usb_update", 1),
         ("sizeof_cmd_night_trim", 4),
         ("sizeof_cmd_radio_coex", 4),
@@ -2726,6 +2805,23 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     );
     assert_frame_parity(
         &mut records,
+        "evt_powertrain",
+        HalFrame::Event(HalEvent::Powertrain(PowertrainTelemetry {
+            engine_rpm: Some(1_478),
+            pcm_speed_kph_x100: Some(2_506),
+            accel_pedal_raw: Some(145),
+            coolant_temp_c: Some(85),
+            baro_kpa: Some(98),
+            odometer_km: Some(123_456),
+            ambient_temp_c: Some(-2),
+            can_battery_mv: Some(14_500),
+            fuel_level_raw: Some(60),
+            steering_torque: Some(-30),
+            epas_assist_power: Some(15),
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
         "evt_flight_recorder",
         HalFrame::Event(HalEvent::FlightRecorder {
             chunk_index: 0,
@@ -3053,6 +3149,17 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 board: "mazda-gen1-imx6q".to_owned(),
                 sha256: String::new(),
                 bundle_dir: String::new(),
+            })),
+        ),
+        (
+            "cmd_sim_inject_powertrain",
+            47,
+            true,
+            HalCommand::SimInject(SimInject::Powertrain(PowertrainTelemetry {
+                engine_rpm: Some(1_020),
+                coolant_temp_c: Some(33),
+                fuel_level_raw: Some(59),
+                ..PowertrainTelemetry::default()
             })),
         ),
     ];

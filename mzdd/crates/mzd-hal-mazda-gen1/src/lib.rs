@@ -23,8 +23,10 @@
 //! ### Modules
 //! - [`vip`]: Renesas VIP SPI (`/dev/spidev1.0`, `GPIO42` IRQ via `pread`, `DO_WDI` `GPIO84`
 //!   400 ms kick, `0x0080 [0x03]` ATOD battery poll, `0x004b` camera power, `0x0100` 4-wheel
-//!   speed, `0x0118` HEC illumination/parking brake, `0x011a` AT gear, Bose TAU `0x0187`/
-//!   `0x0189`/`0x01b4`/`0x0240`/`0x0242`, FM `VBS_RADIO` `0x0192`/`0x01a1`, SW1..SW4 18 hardkeys)
+//!   speed, `0x0107` coolant/baro, `0x0118` HEC illumination/parking brake, `0x0119` EPAS steering
+//!   angle/torque/power, `0x011a` AT gear, `0x011b` fuel level, `0x0123` GCC odometer/ambient/CAN
+//!   voltage, `0x015b` PCM speed/RPM/pedal, Bose TAU `0x0187`/`0x0189`/`0x01b4`/`0x0240`/`0x0242`,
+//!   FM `VBS_RADIO` `0x0192`/`0x01a1`, SW1..SW4 18 hardkeys)
 //! - [`vip_capture`]: bounded, zero-`serde` JSONL VIP frame capture with targeted/full unthrottled bypass
 //! - [`vip_catalog`]: sorted machine-readable catalog of Mazda Connect Gen-1 VIP SPI MsgIDs
 //! - [`lvds_uart`]: `/dev/ttymxc0` 230400 8E1 Display MCU codec & 100 Hz RT touch/PWM driver
@@ -34,6 +36,8 @@
 //! - [`core`]: re-export of [`mzdd_core`] (deterministic `MzdCoreEngine`, `HwBusCommand`/`HwBusEvent`,
 //!   `DualSourceReverse`, audio/backlight/power/tuner/RDS state machines)
 //! - [`protocol`]: re-export of [`mzd_protocol`] (normalized C-ABI types & constants)
+//!
+//! See `docs/LIBMZD.md` and `examples/libmzd_direct.rs` for a complete compilable Model B walkthrough.
 
 pub use mzd_protocol as protocol;
 pub use mzdd_core as core;

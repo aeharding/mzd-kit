@@ -14,18 +14,21 @@
 
 use mzd_hal_mazda_gen1::vip::{
     VipFrame, VipLinkState, VipMessage, MSG_ALL_BUTTONS_RELEASED, MSG_AMP_STATUS_1,
-    MSG_CAN_DAY_MODE, MSG_COMMANDER_ROTARY_CCW, MSG_COMMANDER_ROTARY_CW, MSG_SYS_HELLO,
-    MSG_SYS_POWER_STATE, MSG_VOLUME_ROTARY_CCW, MSG_VOLUME_ROTARY_CW, VIP_FRAME_LEN,
+    MSG_CAN_DAY_MODE, MSG_COMMANDER_ROTARY_CCW, MSG_COMMANDER_ROTARY_CW,
+    MSG_ENGINE_VEHICLE_THROTTLE, MSG_EPAS_CONTROL, MSG_GCC_TELEMETRY, MSG_HEC_MULTI_SWITCH_FUEL,
+    MSG_POWERTRAIN_DATA, MSG_SYS_HELLO, MSG_SYS_POWER_STATE, MSG_VOLUME_ROTARY_CCW,
+    MSG_VOLUME_ROTARY_CW, STEERING_ANGLE_OFFSET_RAW, VIP_FRAME_LEN,
 };
 use mzd_protocol::{
     endpoint_path, AckStatus, AudioEqParam, AudioStream, CarKey, DrmYieldReason, HalAck, HalClient,
     HalCommand, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, IgnitionState, InputClient,
     InputKind, InputPhase, MzdFlags, MzdHalHdr, MzdInputEvent, NightModePolicy, PowerPhase,
-    RadioBand, ReverseSource, RotaryId, ShutdownReason, SimInject, StateShmReader, TimeObservation,
-    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VolumeEventOrigin,
-    VolumeUiEvent, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, BOOT_PROMPT_YIELD_TIMEOUT_MS,
-    DRM_YIELD_TIMEOUT_MS, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS,
-    HAL_SOCK_FILE, HEALTHY_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
+    PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, ShutdownReason, SimInject,
+    StateShmReader, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear,
+    VehicleRegion, VolumeEventOrigin, VolumeUiEvent, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD,
+    BOOT_PROMPT_YIELD_TIMEOUT_MS, DRM_YIELD_TIMEOUT_MS, GUEST_CAP_BOOT_UI,
+    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, HAL_SOCK_FILE, HEALTHY_FILE,
+    INPUT_SOCK_FILE, STATE_SHM_FILE,
 };
 use mzd_vm::sim_server::SimServerHandle;
 use mzdd_core::bus::HwBusEvent;
@@ -66,11 +69,36 @@ enum CarStimulus {
     Reverse(bool),
     AccOffGenuine,
     AccOn,
-    AmpProfile { bose_amp: bool },
-    Illumination { night_mode: bool, dimmer_level: u8 },
+    AmpProfile {
+        bose_amp: bool,
+    },
+    Illumination {
+        night_mode: bool,
+        dimmer_level: u8,
+    },
     WheelSpeed(u16),
     TimeObservation(TimeObservation),
     UsbBundle(UsbBundleInfo),
+    PowertrainThrottle {
+        pcm_speed_kph_x100: u16,
+        rpm: u16,
+        accel_pedal_raw: u16,
+    },
+    PowertrainCoolantBaro {
+        coolant_temp_c: i16,
+        baro_kpa: u16,
+    },
+    PowertrainOdometerAmbient {
+        odometer_km: u32,
+        ambient_temp_c: i16,
+    },
+    PowertrainCanBatteryMv(u16),
+    PowertrainFuelLevel(u8),
+    PowertrainEpas {
+        steering_deg_x10: Option<i16>,
+        assist_power: u8,
+        steering_torque: i8,
+    },
 }
 
 trait ConformanceBackend {
@@ -394,6 +422,89 @@ impl ConformanceBackend for RealMzddBackend {
             CarStimulus::UsbBundle(info) => {
                 self.push_stim(TraceHwStim::UsbBundle(info));
             }
+            CarStimulus::PowertrainThrottle {
+                pcm_speed_kph_x100,
+                rpm,
+                accel_pedal_raw,
+            } => {
+                let spd = pcm_speed_kph_x100.to_le_bytes();
+                let rpm_raw = (rpm / 2).to_le_bytes();
+                let ped = accel_pedal_raw.to_le_bytes();
+                let payload = [
+                    0x2f, spd[0], spd[1], rpm_raw[0], rpm_raw[1], ped[0], ped[1], 0x03, 0x00, 0x00,
+                    0x00, 0x03,
+                ];
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_ENGINE_VEHICLE_THROTTLE, &payload).encode(),
+                ));
+            }
+            CarStimulus::PowertrainCoolantBaro {
+                coolant_temp_c,
+                baro_kpa,
+            } => {
+                let cool_raw = (coolant_temp_c + 40).clamp(0, 254) as u8;
+                let baro_raw = (baro_kpa / 2).min(254) as u8;
+                let payload = [0x0f, cool_raw, 0x12, 0x34, baro_raw];
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_POWERTRAIN_DATA, &payload).encode(),
+                ));
+            }
+            CarStimulus::PowertrainOdometerAmbient {
+                odometer_km,
+                ambient_temp_c,
+            } => {
+                let odo = odometer_km.to_le_bytes();
+                let amb_raw = (ambient_temp_c + 40).clamp(0, 254) as u8;
+                let payload = [0x01, 0xc0, odo[0], odo[1], odo[2], odo[3], amb_raw];
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_GCC_TELEMETRY, &payload).encode(),
+                ));
+            }
+            CarStimulus::PowertrainCanBatteryMv(mv) => {
+                let raw_v = (mv / 250).min(254) as u8;
+                let payload = [0x00, 0xc0, 0x10, 0x00, 0x00, 0x00, 0x07, raw_v];
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_GCC_TELEMETRY, &payload).encode(),
+                ));
+            }
+            CarStimulus::PowertrainFuelLevel(raw) => {
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(MSG_HEC_MULTI_SWITCH_FUEL, &[0x04, raw]).encode(),
+                ));
+            }
+            CarStimulus::PowertrainEpas {
+                steering_deg_x10,
+                assist_power,
+                steering_torque,
+            } => {
+                let trq_raw = (i16::from(steering_torque) + 128).clamp(0, 255) as u8;
+                let msg = if let Some(deg_x10) = steering_deg_x10 {
+                    let raw = (i32::from(STEERING_ANGLE_OFFSET_RAW) + i32::from(deg_x10)) as u16;
+                    let ang = raw.to_le_bytes();
+                    VipMessage::new(
+                        MSG_EPAS_CONTROL,
+                        &[0x07, ang[0], ang[1], assist_power, trq_raw],
+                    )
+                } else {
+                    // Real-car `mask=0x7E` with trailing `0x0116[7..10]` bleed bytes.
+                    VipMessage::new(
+                        MSG_EPAS_CONTROL,
+                        &[
+                            0x7e,
+                            assist_power,
+                            trq_raw,
+                            0x00,
+                            0x00,
+                            0x00,
+                            0x00,
+                            0x98,
+                            0x00,
+                            0x03,
+                        ],
+                    )
+                };
+                self.push_stim(TraceHwStim::VipWire(msg.encode()));
+            }
         }
     }
 
@@ -571,6 +682,69 @@ impl ConformanceBackend for MzdVmBackend {
             }
             CarStimulus::UsbBundle(info) => {
                 self.send_inject(SimInject::UsbBundle(info));
+            }
+            CarStimulus::PowertrainThrottle {
+                pcm_speed_kph_x100,
+                rpm,
+                accel_pedal_raw,
+            } => {
+                self.send_inject(SimInject::Powertrain(PowertrainTelemetry {
+                    engine_rpm: Some(rpm),
+                    pcm_speed_kph_x100: Some(pcm_speed_kph_x100),
+                    accel_pedal_raw: Some(accel_pedal_raw),
+                    ..PowertrainTelemetry::default()
+                }));
+            }
+            CarStimulus::PowertrainCoolantBaro {
+                coolant_temp_c,
+                baro_kpa,
+            } => {
+                self.send_inject(SimInject::Powertrain(PowertrainTelemetry {
+                    coolant_temp_c: Some(coolant_temp_c),
+                    baro_kpa: Some(baro_kpa),
+                    ..PowertrainTelemetry::default()
+                }));
+            }
+            CarStimulus::PowertrainOdometerAmbient {
+                odometer_km,
+                ambient_temp_c,
+            } => {
+                self.send_inject(SimInject::Powertrain(PowertrainTelemetry {
+                    odometer_km: Some(odometer_km),
+                    ambient_temp_c: Some(ambient_temp_c),
+                    ..PowertrainTelemetry::default()
+                }));
+            }
+            CarStimulus::PowertrainCanBatteryMv(mv) => {
+                self.send_inject(SimInject::Powertrain(PowertrainTelemetry {
+                    can_battery_mv: Some(mv),
+                    ..PowertrainTelemetry::default()
+                }));
+            }
+            CarStimulus::PowertrainFuelLevel(raw) => {
+                self.send_inject(SimInject::Powertrain(PowertrainTelemetry {
+                    fuel_level_raw: Some(raw),
+                    ..PowertrainTelemetry::default()
+                }));
+            }
+            CarStimulus::PowertrainEpas {
+                steering_deg_x10,
+                assist_power,
+                steering_torque,
+            } => {
+                if let Some(deg_x10) = steering_deg_x10 {
+                    self.send_inject(SimInject::Vehicle {
+                        speed_kph_x10: 0,
+                        steering_deg_x10: deg_x10,
+                        gear: VehicleGear::Park,
+                        parking_brake: true,
+                    });
+                }
+                self.send_inject(SimInject::Powertrain(PowertrainTelemetry {
+                    steering_torque: Some(steering_torque),
+                    epas_assist_power: Some(assist_power),
+                    ..PowertrainTelemetry::default()
+                }));
             }
         }
     }
@@ -2102,6 +2276,109 @@ conformance_test!(
 conformance_test!(
     usb_bundle_opt_out_guest_cap_boot_ui_zero_interference_and_update_modes,
     scenario_usb_bundle_opt_out_guest_cap_boot_ui_zero_interference_and_update_modes
+);
+
+/// Scenario 11: Additive `EvtPowertrain` (`0x0016`) incremental merge across all 5 Tier-1 sources,
+/// `steering_deg_x10` propagation to `state.shm` + `EvtVehicle`, and initial-connect replay.
+fn scenario_powertrain_telemetry_merge_replay_and_steering_angle<B: ConformanceBackend>(b: &mut B) {
+    let ctx = b.name();
+    let shm = StateShmReader::open(&endpoint_path(b.run_dir(), STATE_SHM_FILE)).unwrap();
+    let (mut hal, _, init) = connect_hal(b.run_dir());
+
+    // Before any powertrain frame arrives, connect burst omits EvtPowertrain.
+    assert!(
+        !init.iter().any(|e| matches!(e, HalEvent::Powertrain(_))),
+        "[{ctx}] fresh backend should not replay empty EvtPowertrain"
+    );
+
+    // 1. PCM throttle frame (0x015B): 25.06 km/h, 1478 RPM, pedal=145.
+    b.stimulate(CarStimulus::PowertrainThrottle {
+        pcm_speed_kph_x100: 2_506,
+        rpm: 1_478,
+        accel_pedal_raw: 145,
+    });
+    let pt1 = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::Powertrain(pt) if pt.engine_rpm == Some(1_478) => Some(*pt),
+        _ => None,
+    });
+    assert_eq!(pt1.pcm_speed_kph_x100, Some(2_506));
+    assert_eq!(pt1.accel_pedal_raw, Some(145));
+    assert_eq!(pt1.coolant_temp_c, None);
+
+    // 2. Coolant + baro (0x0107), odometer + ambient (0x0123 0xC001), CAN battery (0x0123 0xC000), fuel (0x011B).
+    b.stimulate(CarStimulus::PowertrainCoolantBaro {
+        coolant_temp_c: 85,
+        baro_kpa: 98,
+    });
+    b.stimulate(CarStimulus::PowertrainOdometerAmbient {
+        odometer_km: 123_456,
+        ambient_temp_c: -2,
+    });
+    b.stimulate(CarStimulus::PowertrainCanBatteryMv(14_500));
+    b.stimulate(CarStimulus::PowertrainFuelLevel(60));
+
+    let pt2 = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::Powertrain(pt) if pt.fuel_level_raw == Some(60) => Some(*pt),
+        _ => None,
+    });
+    assert_eq!(pt2.engine_rpm, Some(1_478));
+    assert_eq!(pt2.coolant_temp_c, Some(85));
+    assert_eq!(pt2.baro_kpa, Some(98));
+    assert_eq!(pt2.odometer_km, Some(123_456));
+    assert_eq!(pt2.ambient_temp_c, Some(-2));
+    assert_eq!(pt2.can_battery_mv, Some(14_500));
+
+    // 3. EPAS frame without bit 0 angle (`mask=0x7E` with bleed) updates torque/power, preserves steering=0.
+    b.stimulate(CarStimulus::PowertrainEpas {
+        steering_deg_x10: None,
+        assist_power: 10,
+        steering_torque: -34,
+    });
+    let pt3 = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::Powertrain(pt) if pt.steering_torque == Some(-34) => Some(*pt),
+        _ => None,
+    });
+    assert_eq!(pt3.epas_assist_power, Some(10));
+    assert_eq!(shm.read().steering_deg_x10, 0);
+
+    // 4. EPAS frame with valid steering angle (-24.5 deg) updates state.shm + EvtVehicle + EvtPowertrain.
+    b.stimulate(CarStimulus::PowertrainEpas {
+        steering_deg_x10: Some(-245),
+        assist_power: 6,
+        steering_torque: 32,
+    });
+    let pt4 = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::Powertrain(pt) if pt.steering_torque == Some(32) => Some(*pt),
+        _ => None,
+    });
+    assert_eq!(pt4.epas_assist_power, Some(6));
+    assert_eq!(shm.read().steering_deg_x10, -245);
+
+    // 5. Newly connecting client receives full merged EvtPowertrain snapshot in connect burst.
+    let (mut cli2, _, init2) = connect_hal(b.run_dir());
+    let replayed = init2
+        .iter()
+        .find_map(|ev| match ev {
+            HalEvent::Powertrain(pt) => Some(*pt),
+            _ => None,
+        })
+        .or_else(|| {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if let Ok(Some(HalFrame::Event(HalEvent::Powertrain(pt)))) = cli2.try_recv() {
+                    return Some(pt);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            None
+        })
+        .unwrap_or_else(|| panic!("[{ctx}] late-connecting client missed EvtPowertrain replay"));
+    assert_eq!(replayed, pt4);
+}
+
+conformance_test!(
+    powertrain_telemetry_merge_replay_and_steering_angle,
+    scenario_powertrain_telemetry_merge_replay_and_steering_angle
 );
 
 // ── Hardware-Specific Trace Proof: Mazda Quirks Are Absorbed Below `/run/mzd/*` ──────────────

@@ -20,10 +20,10 @@ use mzd_protocol::{
     HalServer, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
     INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, IgnitionState, InputKind, InputPhase, InputServer,
     InterlockBlock, MAX_PLAUSIBLE_BATTERY_MV, MzdFlags, MzdInputEvent, NightModePolicy,
-    PROMPT_MIN_VOLUME, PowerPhase, ProtocolError, RadioBand, ReverseSource, STATE_SHM_FILE,
-    STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter, StateSnapshot, TimeObservation,
-    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VideoStandard,
-    VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent, endpoint_path,
+    PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand, ReverseSource,
+    STATE_SHM_FILE, STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter, StateSnapshot,
+    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion,
+    VideoStandard, VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent, endpoint_path,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -238,9 +238,10 @@ struct ApiMockState {
     usb_bundle: Option<UsbBundleInfo>,
     dismissed_bundle_key: Option<String>,
 
-    // Flight log, normalized time observations, & input sequence
+    // Flight log, normalized time observations, powertrain telemetry, & input sequence
     flight_entries: Vec<String>,
     time_observations: BTreeMap<TimeSource, TimeObservation>,
+    powertrain: PowertrainTelemetry,
     input_seq: u32,
 }
 
@@ -325,6 +326,7 @@ impl ApiMockState {
             dismissed_bundle_key: None,
             flight_entries: vec!["[       0ms] [boot] mzd-vm API mock ready".to_string()],
             time_observations: BTreeMap::new(),
+            powertrain: PowertrainTelemetry::default(),
             input_seq: 0,
         }
     }
@@ -642,6 +644,9 @@ impl ApiMockState {
         );
         if let Some(ref bundle) = self.usb_bundle {
             events.push(HalEvent::UsbBundleReady(bundle.clone()));
+        }
+        if !self.powertrain.is_empty() {
+            events.push(HalEvent::Powertrain(self.powertrain));
         }
         events
     }
@@ -1757,6 +1762,15 @@ impl ApiMockState {
                     out.broadcast.push(self.lifecycle_event());
                     self.evaluate_drm_failover(now_ms, out);
                 }
+                ok_ack("sim injected", false)
+            }
+            SimInject::Powertrain(delta) => {
+                if delta.is_empty() {
+                    self.powertrain = PowertrainTelemetry::default();
+                } else {
+                    self.powertrain.merge_from(&delta);
+                }
+                out.broadcast.push(HalEvent::Powertrain(self.powertrain));
                 ok_ack("sim injected", false)
             }
         }
