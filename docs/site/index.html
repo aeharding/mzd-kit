@@ -2022,7 +2022,7 @@ cargo run --release --bin mzd-pack -- pack \
 
     <section class="ov-section" id="run-modes">
       <h2>Try from USB, or Install for Daily Driving</h2>
-      <p class="ov-lead">Kick the tires straight from a USB stick, then install alongside Mazda Connect into dedicated read-only A/B slots for a ~2.0&nbsp;s cold boot with no USB stick required.</p>
+      <p class="ov-lead">Kick the tires straight from a USB stick, then install alongside Mazda Connect into dedicated read-only A/B slots for a ~2.0&nbsp;s <code>switch_root</code> / ~3.0&nbsp;s cold ACC-on boot with no USB stick required.</p>
       <div class="benefit-grid">
         <div class="benefit-card">
           <div class="run-icon usb" aria-hidden="true">
@@ -2048,8 +2048,8 @@ cargo run --release --bin mzd-pack -- pack \
               <circle cx="18.2" cy="16" r="1.05" fill="currentColor" stroke="none"/>
             </svg>
           </div>
-          <h3>Install (~2.0&nbsp;s cold boot) &mdash; your real daily driver</h3>
-          <p>Puts tiny standalone <code>mzd-boot</code> in unused boot flash and your OS in dedicated read-only A/B slots on <code>mmcblk0p3</code> (<code>~2.0 s</code> via <code>switch_root</code>, or <code>+1&ndash;1.5 s</code> warm <code>kexec</code> for custom kernels). Mazda&rsquo;s permanent factory bootloader chip, factory Mazda Connect kernel, and car settings (<code>p2</code>) stay <strong>0 bytes changed</strong>.</p>
+          <h3>Install (~2.0&nbsp;s / ~3.0&nbsp;s cold ACC-on) &mdash; your real daily driver</h3>
+          <p>Puts tiny standalone <code>mzd-boot</code> in unused boot flash and your OS in dedicated read-only A/B slots on <code>mmcblk0p3</code> (<code>~2.0 s</code> warm <code>switch_root</code> / <code>~3.0 s</code> cold ACC-on, or <code>+1&ndash;1.5 s</code> warm <code>kexec</code> for custom kernels). Mazda&rsquo;s permanent factory bootloader chip, factory Mazda Connect kernel, and car settings (<code>p2</code>) stay <strong>0 bytes changed</strong>.</p>
         </div>
       </div>
     </section>
@@ -2066,8 +2066,8 @@ cargo run --release --bin mzd-pack -- pack \
         </div>
         <div class="journey-step">
           <span class="journey-pct">02 &middot; INSTALL</span>
-          <h4>Install (~2.0&nbsp;s boot)</h4>
-          <p>First install carves dedicated A/B slots (<code>mmcblk0p3</code>) once; later OS swaps take ~5&ndash;15&nbsp;s with zero <code>p1</code> rewriting.</p>
+          <h4>Install (~2&ndash;3&nbsp;s boot)</h4>
+          <p>First install carves dedicated A/B slots (<code>mmcblk0p3</code>) once (~12&nbsp;min NA); later OS swaps take ~55&nbsp;s with 0 <code>p1</code>/<code>p2</code> writes.</p>
         </div>
         <div class="journey-step">
           <span class="journey-pct">03 &middot; RECOVER</span>
@@ -2077,7 +2077,7 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="journey-step finish">
           <span class="journey-pct">04 &middot; SWITCH / UNINSTALL</span>
           <h4>Switch or 0-Byte Uninstall</h4>
-          <p>Swap OSes in ~5&ndash;15&nbsp;s, or plug in any ordinary 3&nbsp;GB USB/SD (zero laptop) to restore exact factory Mazda Connect.</p>
+          <p>Swap OSes in ~55&nbsp;s, or plug in any ordinary 3&nbsp;GB USB/SD (~12&nbsp;min NA, zero laptop) to restore exact factory Mazda Connect.</p>
         </div>
       </div>
 
@@ -2151,7 +2151,7 @@ cargo run --release --bin mzd-pack -- pack \
       </div>
 
       <div class="callout green" style="margin-top:18px;">
-        <strong>Read the complete step-by-step guide:</strong> <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/ONBOARDING.md" target="_blank" rel="noopener"><strong><code>docs/ONBOARDING.md</code></strong></a> walks through all 4 human stories &mdash; Try from USB, ~2.0&nbsp;s daily-driver Install on <code>mmcblk0p3</code>, <strong>Hold Back</strong> recovery, and 0-byte-diff Uninstall.
+        <strong>Read the complete step-by-step guide:</strong> <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/ONBOARDING.md" target="_blank" rel="noopener"><strong><code>docs/ONBOARDING.md</code></strong></a> walks through all 4 human stories &mdash; Try from USB, ~2.0&nbsp;s / ~3.0&nbsp;s cold ACC-on Install on <code>mmcblk0p3</code>, <strong>Hold Back</strong> recovery, and 0-byte-diff Uninstall.
       </div>
     </section>
 
@@ -2169,12 +2169,12 @@ cargo run --release --bin mzd-pack -- pack \
           <p>Highlight <strong>Boot &lt;Name&gt;</strong> or <strong>Boot Mazda Connect</strong> and press the console <strong>&#9733; Favorites</strong> button (<code>Rotate &middot; OK &middot; &#9733; Default &middot; Back</code>) to choose which OS boots automatically at power-on. Installing or updating a custom OS always moves <strong>&#9733;</strong> default to the newly installed OS.</p>
         </div>
         <div class="benefit-card">
-          <h3>Live USB hotplug: Try, First Install &amp; ~5&ndash;15&nbsp;s Swaps</h3>
-          <p>Plug in a verified USB OS stick while parked (<code>Cancel</code> &middot; <code>Try</code> &middot; <code>Install</code>, preempted in &le;15&nbsp;ms by Reverse or motion) or live inside <code>mzd-boot</code>. First-time install creates <code>mmcblk0p3</code> (<strong>NA ~3&ndash;5 min, EU ~7&ndash;10 min</strong>; keep engine running, or press brake / open driver door every 5 min to prevent Mazda&rsquo;s 25-min ACC shutoff). Later OS updates/swaps take <strong>~5&ndash;15&nbsp;s</strong> into the inactive A/B slot with zero <code>p1</code> rewriting.</p>
+          <h3>Live USB hotplug: Try, First Install &amp; ~55&nbsp;s Swaps</h3>
+          <p>Plug in a verified USB OS stick while parked (<code>Cancel</code> &middot; <code>Try</code> &middot; <code>Install</code>, preempted in &le;15&nbsp;ms by Reverse or motion) or live inside <code>mzd-boot</code>. First-time install creates <code>mmcblk0p3</code> (measured <strong>~12&nbsp;min</strong> on NA 878&nbsp;MiB <code>p1</code>; EU ~2.4&nbsp;GiB proportionally longer &mdash; <strong>keep engine running, or press brake / open driver door every 5&nbsp;min</strong> so Mazda&rsquo;s 25-min ACC auto-shutoff never trips). Later OS updates/swaps take <strong>~55&nbsp;s</strong> into the inactive A/B slot with 0 <code>p1</code>/<code>p2</code> writes (plus <strong>~36&nbsp;s</strong> only if updating <code>mzd-boot</code> itself).</p>
         </div>
         <div class="benefit-card">
-          <h3>Uninstall with any 3&nbsp;GB USB/SD (zero laptop)</h3>
-          <p>Plug in <strong>any ordinary FAT32 USB drive or writable dash SD card (&ge;3&nbsp;GB free)</strong> &mdash; your existing files stay untouched and read-only Mazda Nav SD cards are ignored automatically. Select <strong>Uninstall &lt;Name&gt; &rarr; Uninstall</strong> to restore the exact factory partition table and 0-byte-diff stock Mazda Connect with zero &ldquo;empty bootloader&rdquo; half-state.</p>
+          <h3>Uninstall with any 3&nbsp;GB USB/SD (~12&nbsp;min NA, zero laptop)</h3>
+          <p>Plug in <strong>any ordinary FAT32 USB drive or writable dash SD card (&ge;3&nbsp;GB free)</strong> &mdash; your existing files stay untouched and read-only Mazda Nav SD cards are ignored automatically. Select <strong>Uninstall &lt;Name&gt; &rarr; Uninstall</strong> (measured ~12&nbsp;min NA / EU proportionally longer; keep engine running or press brake / open door every 5&nbsp;min) to restore the exact factory partition table and 0-byte-diff stock Mazda Connect with zero &ldquo;empty bootloader&rdquo; half-state.</p>
         </div>
       </div>
 
@@ -3826,8 +3826,8 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
 
         <div class="grid-2">
           <div class="card">
-            <h4><span class="badge b-cyan">TRY OR INSTALL</span> USB Try &amp; ~2.0&nbsp;s <code>mmcblk0p3</code> A/B Install</h4>
-            <p>Try any OS from a FAT32 USB stick (zero internal OS install), or install standalone <code>mzd-boot</code> + dedicated <code>ro</code> A/B slots on <code>mmcblk0p3</code> (<code>~2.0 s</code> cold boot via <code>switch_root</code>, or <code>+1&ndash;1.5 s</code> warm <code>kexec</code> for custom kernels; ~5&ndash;15&nbsp;s A/B updates).</p>
+            <h4><span class="badge b-cyan">TRY OR INSTALL</span> USB Try &amp; ~2&ndash;3&nbsp;s <code>mmcblk0p3</code> A/B Install</h4>
+            <p>Try any OS from a FAT32 USB stick (zero internal OS install), or install standalone <code>mzd-boot</code> + dedicated <code>ro</code> A/B slots on <code>mmcblk0p3</code> (<code>~2.0 s</code> warm <code>switch_root</code> / <code>~3.0 s</code> cold ACC-on, or <code>+1&ndash;1.5 s</code> warm <code>kexec</code> for custom kernels; measured <code>~55 s</code> A/B updates with 0 <code>p1</code>/<code>p2</code> writes, <code>~36 s</code> 3-step <code>mzd-boot</code> overwrite).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">PERMANENT</span> Factory Boot Chip, Fuses &amp; <code>p2</code> Locked RO</h4>

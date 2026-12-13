@@ -6,9 +6,9 @@
 
 ```text
 Story 1 · Try                   ──►  Boot an OS from a regular USB stick (zero internal installs)
-Story 2 · Install (~2.0 s)      ──►  Dedicated A/B OS partition (mmcblk0p3); Mazda Connect kept intact
+Story 2 · Install (~2–3 s)      ──►  Dedicated A/B OS partition (mmcblk0p3); Mazda Connect kept intact
 Story 3 · Something Broke?      ──►  Hold Back while booting (or 3× A/B auto-rollback & Recovery)
-Story 4 · Switch or Uninstall   ──►  ~5–15 s A/B OS swap, or 0-byte-diff Uninstall (zero laptop needed)
+Story 4 · Switch or Uninstall   ──►  ~55 s A/B OS swap, or 0-byte-diff Uninstall (zero laptop needed)
 ```
 
 ---
@@ -99,9 +99,9 @@ Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connec
 
 ---
 
-## Story 2: Install for Daily Driving (~2.0 s Cold Boot)
+## Story 2: Install for Daily Driving (`~2.0 s` `switch_root` / `~3.0 s` Cold ACC-On)
 
-**Try** from USB is for kicking the tires. **Install** is the real daily-driver setup: tiny standalone **`mzd-boot`** lives in unused boot flash (`/dev/ffx00`), while your OS lives in a dedicated read-only **A/B slot on `mmcblk0p3`** and boots in **`~2.0 seconds`** via `switch_root` (or **`+1–1.5 s` warm-`kexec`** for 3rd-party OSes bringing their own custom kernel) with **no USB stick permanently occupying your console**.
+**Try** from USB is for kicking the tires. **Install** is the real daily-driver setup: tiny standalone **`mzd-boot`** lives in unused boot flash (`/dev/ffx00`), while your OS lives in a dedicated read-only **A/B slot on `mmcblk0p3`** and boots in **`~2.0 seconds` via `switch_root` (`~3.0 s` from cold ACC-on)** — or **`+1–1.5 s` warm-`kexec`** for 3rd-party OSes bringing their own custom kernel — with **no USB stick permanently occupying your console**.
 
 ### How to Install (Zero Serial Cables)
 1. **Put a verified OS bundle on a FAT32 USB stick** (downloaded from an OS release or packed with `mzd-pack` / `mzd-carrier pack`). Make sure the USB stick (or a writable dash SD card) has at least `3 GB` free for the first-time backup step. In `cmu-boot.toml`, `name` and short `version` (`<= 24` ASCII chars) are both optional (`mzd-boot` formats `<Name> <Version>`, or falls back cleanly to `<unnamed>`).
@@ -109,8 +109,8 @@ Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connec
    - **From a running OS (safe default `GUEST_CAP_BOOT_UI = 0`):** A calm monochrome Commander-only popup appears (**`<Name> on USB`** → `Cancel` / `Try` / **`Install`**). Rotate to **`Install`**, press OK, and confirm (`Cancel` is focused by default).
    - **Or from the `mzd-boot` menu:** Hold **`Back`** while the car boots with the USB stick plugged in (or plug it in live inside the menu), choose **`Install <Name>`**, and confirm.
 3. **Wait for the calm progress screen to complete:**
-   - **First-time Install** creates `mmcblk0p3` alongside Mazda Connect (**NA: ~3–5 min, EU: ~7–10 min** depending on USB/SD speed; live `%` and dynamic ETA are shown on screen). While **`Do not turn off the car or remove USB/SD.`** is shown, **keep the engine running — or press the brake pedal / open the driver door every 5 minutes** to prevent Mazda's 25-minute ACC auto-shutoff.
-   - **All future updates & OS switches** take only **~5–15 seconds** straight to the inactive A/B slot on `mmcblk0p3` with **zero `p1` rewriting/thrashing**!
+   - **First-time Install** creates `mmcblk0p3` alongside Mazda Connect (measured **`~12 min`** for full `878 MiB` NA `p1` on a 2016 Mazda3 `74.00.324A`; EU `~2.4 GiB` `p1` proportionally longer; live `%` and dynamic ETA are shown on screen). While **`Do not turn off the car or remove USB/SD.`** is shown, **keep the engine running — or press the brake pedal / open the driver door every 5 minutes** so Mazda's 25-minute ACC auto-shutoff never trips.
+   - **All future updates & OS switches** take only **`~55 seconds`** straight to the inactive A/B slot on `mmcblk0p3` with **zero `p1`/`p2` writes** (plus `~36 s` only when updating `mzd-boot` itself via the 3-step Stock-first overwrite)!
    - Installing or updating a Custom OS automatically sets the **`★` default** to your newly installed OS. Unplug the USB stick when the car restarts and enjoy!
 
 ---
@@ -136,11 +136,11 @@ That opens the minimalist monochrome **`mzd-boot`** menu (full guide: [`docs/MZD
 
 ## Story 4: Switch OS, or Sell the Car (0-Byte-Diff Uninstall)
 
-### Switching to a Different OS (or Updating) — ~5–15 Seconds
+### Switching to a Different OS (or Updating) — `~55 s`
 You do **not** need to uninstall first:
 1. Put the new OS on a FAT32 USB stick and plug it in while parked (or inside the **`Hold Back`** `mzd-boot` menu).
 2. Choose **`Install <NewName>`** → confirm **`Install`** (`Overwrites <OldName>.`).
-3. The new OS writes straight into the inactive A/B slot on `mmcblk0p3` in **~5–15 seconds** (zero `p1` rewriting/thrashing, `/dev/ffx00` skipped if `mzd-boot`'s hash already matches, and `★` default updated automatically).
+3. The new OS writes straight into the inactive A/B slot on `mmcblk0p3` in **`~55 seconds`** with **0 `p1`/`p2` writes** (`/dev/ffx00` skipped if `mzd-boot`'s hash already matches, or `~36 s` via the 3-step Stock-first overwrite when updating `mzd-boot`; `★` default updates automatically).
 
 ### Selling the Car / Returning to 100% Factory Stock (0 Bytes Different, Zero Laptop Needed)
 
@@ -148,7 +148,7 @@ You do **not** need to uninstall first:
 1. **Plug in any ordinary FAT32 USB drive OR writable dash SD card (`>= 3 GB` free)** — it leaves all your existing files untouched, requires zero laptop prep, and ignores hardware-locked OEM Mazda Navigation SD cards automatically. *(Older pre-`mmcblk0p3` single-image installs unlock Uninstall immediately with zero USB/SD required.)*
 2. **Hold `Back` while booting** (or open your OS's Settings if it provides an Uninstall button).
 3. Select **`Uninstall <Name>`** → confirm **`Uninstall`** (`Restores stock Mazda Connect.`, with `Cancel` focused by default).
-4. Keep the engine running (or press the brake / open the driver door every 5 minutes) while the calm progress screen displays live `%` and dynamic ETA (**`Do not turn off the car or remove USB/SD.`**).
+4. **Keep the engine running — or press the brake pedal / open the driver door every 5 minutes** so Mazda's 25-minute ACC auto-shutoff never trips — while the calm progress screen displays live `%` and dynamic ETA (**`Do not turn off the car or remove USB/SD.`**, measured **`~12 min`** for full `878 MiB` NA `p1`; EU `~2.4 GiB` proportionally longer).
 5. **There is no "empty `mzd-boot`" half-state.** In strict power-cut-safe order, `mzd-boot`:
    1. Streams shrunk `p1` to `MZD_RECOVERY/p1-backup.tar` + SHA-256 verifies it (**0 car writes yet**).
    2. Restores factory `/dev/ffx00` Sector 0 **first** (car already boots bone-stock **Mazda Connect** immediately).

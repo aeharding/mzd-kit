@@ -1,6 +1,6 @@
 # `mzd-boot` User Guide (Install, Switch OS, Recover & Uninstall)
 
-> **99% of daily drivers only ever see `mzd-boot` as a calm progress screen.** Once your OS is installed, your car boots straight into it in ~2–3 seconds with zero bootloader splash or extra taps. This short, OS-agnostic guide is for the occasional moment you want to install, update, switch operating systems, rescue a crash, or uninstall back to 100% factory **Mazda Connect**. *(Any custom OS built on `mzd-kit` — including Greenlight — can link directly to this page.)*
+> **99% of daily drivers only ever see `mzd-boot` as a calm progress screen.** Once your OS is installed, your car boots straight into it in `~2.0 s` (`~3.0 s` cold ACC-on) with zero bootloader splash or extra taps. This short, OS-agnostic guide is for the occasional moment you want to install, update, switch operating systems, rescue a crash, or uninstall back to 100% factory **Mazda Connect**. *(Any custom OS built on `mzd-kit` — including Greenlight — can link directly to this page.)*
 
 ---
 
@@ -39,14 +39,15 @@ You can plug or unplug a verified FAT32 USB OS stick at any time — either **wh
 
 ### What Happens During First-Time Install vs. Later Updates/Switches
 
-| Action | Typical Time | What Happens Underneath |
+| Action | Measured Real-Car Time *(2016 Mazda3 `74.00.324A`)* | What Happens Underneath |
 | --- | --- | --- |
 | **Try from USB** | `~12 s` boot | Boots straight from USB into RAM — **0 bytes written** to your car's internal OS storage. Unplug USB and restart to return to normal. |
-| **First-time Install** *(creates internal OS space)* | **NA: ~3–5 min**<br>**EU: ~7–10 min**<br>*(varies by USB/SD speed; live `%` + dynamic ETA shown on screen)* | Safely backs up Mazda Connect's voice/media files (`p1`) to your USB/SD drive, shrinks only the unused slack inside `p1` to carve a dedicated internal OS partition (`mmcblk0p3`) with A/B slots, restores and verifies `p1` 100% bit-for-bit, installs your OS into Slot A, and installs tiny standalone `mzd-boot`. **Your factory car settings (`p2`) and Mazda's permanent factory bootloader chip are never touched.** |
-| **Updating or Switching OS** *(already installed)* | **~5–15 seconds** | Writes the new OS straight into the inactive A/B slot on `mmcblk0p3` (`Overwrites <CurrentName>.`), SHA-256 verifies it, and flips the active slot atomically. **Zero rewriting or thrashing of Mazda Connect's `p1` partition** — and if the new OS ever fails to start 3 times, `mzd-boot` automatically rolls back to your previous working slot! |
+| **First-time Install** *(creates internal OS space)* | **NA (`878 MiB` `p1`): `~12 min`**<br>**EU (`~2.4 GiB` `p1`): proportionally longer**<br>*(varies by USB/SD speed; live `%` + dynamic ETA shown on screen)* | Safely backs up Mazda Connect's voice/media files (`p1`) to your USB/SD drive, shrinks only the unused slack inside `p1` to carve a dedicated internal OS partition (`mmcblk0p3`) with A/B slots, restores and verifies `p1` 100% bit-for-bit, installs your OS into Slot A, and installs tiny standalone `mzd-boot`. **Your factory car settings (`p2`) and Mazda's permanent factory bootloader chip are never touched.** |
+| **Updating or Switching OS** *(already installed)* | **`~55 s`** *(plus `~36 s` only if updating `mzd-boot` itself)* | Writes the new OS straight into the inactive A/B slot on `mmcblk0p3` (`Overwrites <CurrentName>.`), SHA-256 verifies it, and flips the active slot atomically. **Zero `p1`/`p2` writes** — and if the new OS ever fails to start 3 times, `mzd-boot` automatically rolls back to your previous working slot! |
+| **Option 2A Uninstall** *(back to 100% factory)* | **NA (`878 MiB` `p1`): `~12 min`**<br>**EU (`~2.4 GiB` `p1`): proportionally longer** | Backs up shrunk `p1` to any ordinary `>= 3 GB` USB/SD, restores factory boot pointer & exact `512 B` factory partition table, expands & SHA-256 verifies full `p1`, and scrubs `boot1` → **0 bytes different** from factory. |
 
-> **Important tip during first-time Install or Uninstall (multi-minute steps):**
-> While the screen shows **`Do not turn off the car or remove USB/SD.`**, **keep the engine running — or press the brake pedal / open the driver door every 5 minutes** so Mazda's automatic 25-minute ACC accessory power-off timer does not cut power midway. *(Even if power ever does cut out, see [Section 5](#5-why-a-power-cut-still-cant-brick-your-car-mzd_recovery) — your car stays completely safe and resumable.)*
+> **Important reminder during first-time Install or Uninstall (multi-minute steps):**
+> While the screen shows **`Do not turn off the car or remove USB/SD.`**, **keep the engine running — or press the brake pedal / open the driver door every 5 minutes** so Mazda's automatic 25-minute ACC accessory shutoff never trips midway. *(Even if power ever does cut out, see [Section 5](#5-why-a-power-cut-still-cant-brick-your-car-mzd_recovery) — your car stays completely safe and resumable.)*
 
 ---
 
@@ -60,7 +61,7 @@ Selling your car or want everything back to the exact factory state (**0 bytes d
 2. **Open `mzd-boot`:** **Hold `Back` while booting** (or choose Uninstall from your OS's Settings if available).
 3. Select **`Uninstall <Name>`** → confirm **`Uninstall`** (`Restores stock Mazda Connect.`, with `Cancel` focused by default).
    - If no `>= 3 GB` writable USB/SD drive is plugged in yet, the confirmation screen calmly prompts: **`Plug in a USB drive or SD card (3 GB free) to continue.`** The moment you plug one in, **`Uninstall`** unlocks live.
-4. Keep the engine running (or press the brake / open the door every 5 minutes) while the calm progress screen shows real `%` and dynamic ETA (**`Do not turn off the car or remove USB/SD.`**).
+4. Keep the engine running — or press the brake pedal / open the driver door every 5 minutes so Mazda's 25-minute ACC auto-shutoff never trips — while the calm progress screen displays real `%` and dynamic ETA (**`Do not turn off the car or remove USB/SD.`**, measured `~12 min` on NA `878 MiB` `p1`; EU `~2.4 GiB` proportionally longer).
 5. **What happens automatically in strict safe order:**
    1. Backs up Mazda Connect's voice/media partition (`p1`) to `MZD_RECOVERY/` and SHA-256 verifies it (**0 car writes yet**).
    2. Restores the exact factory boot pointer **first** (so the car already boots bone-stock **Mazda Connect** immediately).
@@ -79,7 +80,7 @@ Every millisecond of first-time Install, OS Update, and Uninstall is designed to
 2. **Never deletes the safety net early:** `MZD_RECOVERY/` is **never deleted** until `fsck.relfs` **and** a 100% byte-for-byte readback SHA-256 check of the restored partition succeed. If power drops mid-copy, turn the car back on with the same USB/SD card inserted — `mzd-boot` detects `MZD_RECOVERY/journal.toml` and resumes cleanly from the last verified checkpoint.
 3. **3-step Stock-first `mzd-boot` update rule:** When an OS bundle updates `mzd-boot` itself:
    - If your car already has the exact same `mzd-boot` SHA-256, internal boot flash (`/dev/ffx00`) is **skipped completely** (zero flash wear).
-   - Otherwise, `mzd-boot` **(1)** flips Sector 0 back to factory **Mazda Connect** first (~1 ms), **(2)** writes and SHA-256 verifies the new `mzd-boot` into unused tail space, and **(3)** flips Sector 0 to the new `mzd-boot` last (~1 ms). Even a power cut mid-flash lands straight in unmodified factory **Mazda Connect**!
+   - Otherwise, `mzd-boot` **(1)** flips Sector 0 back to factory **Mazda Connect** first (~1 ms), **(2)** writes and SHA-256 verifies the new `mzd-boot` into unused tail space, and **(3)** flips Sector 0 to the new `mzd-boot` last (~1 ms) — **`~36 s` total** on real hardware. Even a power cut mid-flash lands straight in unmodified factory **Mazda Connect**!
 4. **Unbreakable even from a broken custom OS:** During daily driving, your custom OS partition (`mmcblk0p3`) is mounted **read-only (`ro`)**, and Mazda's factory settings (`p2`), voice/media (`p1`), and partition table (MBR) are kernel-locked read-only forever. Even if a buggy OS crashes or runs `rm -rf /`, holding **`Back`** while booting still opens `mzd-boot` cleanly.
 5. **Ultimate nuclear fallback:** Because **Mazda's permanent factory bootloader chip** *(tech ref: SPI-NOR `mtd0..mtd8`)* and factory **Mazda Connect** kernel sectors are never overwritten, even if every removable drive were lost mid-transition, an official Mazda `.up` firmware update USB stick still restores factory **Mazda Connect** completely.
 
