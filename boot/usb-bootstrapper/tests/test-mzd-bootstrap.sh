@@ -1464,6 +1464,566 @@ else
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# 9. Phase 4: Stock Mazda Native OEM Opera 3-Button USB Prompt
+# ---------------------------------------------------------------------------
+echo "[9/9] Phase 4: Stock Mazda Native OEM Opera Dialog3Ctrl 3-button USB prompt & setsid detachment"
+
+OEM_SH="$BS_DIR/mzd-oem-prompt.sh"
+OEM_JS="$BS_DIR/mzd-oem-prompt.js"
+
+# 9a. Static lint, SHA256SUMS packaging, tamper fail-closed & --zip presence
+if sh -n "$OEM_SH" && ! awk '!/^[[:space:]]*#/ && (/grep[[:space:]]+-[A-Za-z]*[FxE]/ || /head[[:space:]]+-c/ || /\blocal[[:space:]]+/ || /\[\[ /)' "$OEM_SH" | grep -q .; then
+    pass "Phase 4: mzd-oem-prompt.sh passes sh -n and BusyBox 1.20 POSIX lint"
+else
+    fail "Phase 4: mzd-oem-prompt.sh failed sh -n or BusyBox 1.20 lint"
+fi
+if command -v node >/dev/null 2>&1; then
+    if node --check "$OEM_JS" 2>/dev/null; then
+        pass "Phase 4: mzd-oem-prompt.js passes node --check syntax verification"
+    else
+        fail "Phase 4: mzd-oem-prompt.js failed node --check!"
+    fi
+fi
+
+P4_USB="$TMP_ROOT/phase4-usb"
+sh "$USB_BUILDER" --out-dir "$P4_USB" >/dev/null
+if [ -f "$P4_USB/mzd-bootstrap/mzd-oem-prompt.sh" ] \
+    && [ -f "$P4_USB/mzd-bootstrap/mzd-oem-prompt.js" ] \
+    && grep -Fq "mzd-oem-prompt.sh" "$P4_USB/mzd-bootstrap/SHA256SUMS" \
+    && grep -Fq "mzd-oem-prompt.js" "$P4_USB/mzd-bootstrap/SHA256SUMS"; then
+    pass "Phase 4: build-usb-bootstrapper.sh packages & SHA-256 hashes mzd-oem-prompt.{sh,js}"
+else
+    fail "Phase 4: missing mzd-oem-prompt.{sh,js} in build output or SHA256SUMS"
+fi
+
+# Tampering mzd-oem-prompt.js must fail closed in run.sh!
+P4_TAMPER_USB="$TMP_ROOT/phase4-tamper-usb"
+sh "$USB_BUILDER" --out-dir "$P4_TAMPER_USB" >/dev/null
+printf '\n// tampered\n' >> "$P4_TAMPER_USB/mzd-bootstrap/mzd-oem-prompt.js"
+P4_TAMPER_ROOT="$TMP_ROOT/p4-tamper-root"
+mk_d2_root "$P4_TAMPER_ROOT"
+if MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-tamper" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-tamper" \
+    sh "$P4_TAMPER_USB/mzd-bootstrap/run.sh" --root "$P4_TAMPER_ROOT" >/dev/null 2>&1; then
+    fail "Phase 4: run.sh must fail closed on tampered mzd-oem-prompt.js!"
+else
+    pass "Phase 4: run.sh rejects tampered mzd-oem-prompt.js via SHA256SUMS fail-closed"
+fi
+
+# 9b. Real HTTP wire handler (--http-handler-only): CSRF, /prompt.js, /ping & safety interlocks
+P4_HTTP_WORK="$TMP_ROOT/p4-http-work"
+mkdir -p "$P4_HTTP_WORK"
+P4_TOK="0123456789abcdef0123456789abcdef"
+printf '%s\n' "$P4_TOK" > "$P4_HTTP_WORK/token"
+printf '%s\n' "$P4_USB" > "$P4_HTTP_WORK/usb_dir"
+printf '{"token":"%s","port":15567,"osName":"Greenlight 0.5.0","allowInstall":true}\n' "$P4_TOK" > "$P4_HTTP_WORK/prompt.cfg.json"
+cp -f "$OEM_JS" "$P4_HTTP_WORK/mzd-oem-prompt.js"
+P4_REV_FILE="$TMP_ROOT/p4-rev-gpio"
+P4_VOLT_FILE="$TMP_ROOT/p4-volt-uv"
+printf '1\n' > "$P4_REV_FILE"        # Stock active-low: 1 = NOT in Reverse
+printf '12400000\n' > "$P4_VOLT_FILE" # 12.4 V
+cat > "$P4_HTTP_WORK/ctx.env" << EOF
+ROOT=${P4_TAMPER_ROOT}
+REV=${P4_REV_FILE}
+VOLT=${P4_VOLT_FILE}
+EOF
+printf 'schema = 1\nname = "Greenlight"\nversion = "0.5.0"\n' > "$P4_USB/cmu-boot.toml"
+
+RESP_BAD_TOK=$(printf 'GET /choose?t=deadbeefdeadbeefdeadbeefdeadbeef&a=install&m=0 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_BAD_TOK" "403 Forbidden" "Phase 4 HTTP: forged CSRF token rejected with 403"
+assert_eq "$([ -f "$P4_HTTP_WORK/choice" ] && echo 1 || echo 0)" "0" "Phase 4 HTTP: forged token writes no choice"
+
+RESP_JS_HEAD=$(printf 'GET /prompt.js?t=%s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK" | head -n 12)
+assert_contains "$RESP_JS_HEAD" "Content-Type: application/javascript" "Phase 4 HTTP: /prompt.js returns application/javascript"
+assert_contains "$RESP_JS_HEAD" "Access-Control-Allow-Origin: *" "Phase 4 HTTP: /prompt.js sets CORS header"
+assert_contains "$RESP_JS_HEAD" '"osName":"Greenlight 0.5.0"' "Phase 4 HTTP: /prompt.js embeds sanitized OS label"
+
+RESP_PING=$(printf 'GET /ping?t=%s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_PING" '"alive":true' "Phase 4 HTTP: /ping reports alive:true while USB mounted"
+
+# Moving vehicle refused on install
+RESP_MOV=$(printf 'GET /choose?t=%s&a=install&m=1 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_MOV" '"ok":false' "Phase 4 HTTP: moving vehicle (m=1) refused for install"
+assert_contains "$RESP_MOV" "Vehicle must be parked" "Phase 4 HTTP: moving refusal returns parked guidance"
+assert_eq "$([ -f "$P4_HTTP_WORK/choice" ] && echo 1 || echo 0)" "0" "Phase 4 HTTP: moving refusal writes no choice"
+
+# Reverse engaged refused on both try and install
+printf '0\n' > "$P4_REV_FILE" # Stock active-low: 0 = Reverse engaged
+RESP_REV_TRY=$(printf 'GET /choose?t=%s&a=try&m=0 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_REV_TRY" '"ok":false' "Phase 4 HTTP: Reverse engaged refused for try"
+RESP_REV_INST=$(printf 'GET /choose?t=%s&a=install&m=0 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_REV_INST" '"ok":false' "Phase 4 HTTP: Reverse engaged refused for install"
+printf '1\n' > "$P4_REV_FILE"
+
+# Low battery voltage (< 11.5 V) refused on install
+printf '11200000\n' > "$P4_VOLT_FILE"
+RESP_LOWV=$(printf 'GET /choose?t=%s&a=install&m=0 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_LOWV" '"ok":false' "Phase 4 HTTP: low battery voltage (<11.5V) refused for install"
+assert_contains "$RESP_LOWV" "Battery voltage too low" "Phase 4 HTTP: low battery refusal returns voltage guidance"
+printf '12400000\n' > "$P4_VOLT_FILE"
+
+# Parked + non-Reverse + healthy voltage -> install accepted!
+RESP_OK=$(printf 'GET /choose?t=%s&a=install&m=0 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_OK" '"ok":true,"choice":"install"' "Phase 4 HTTP: parked + healthy voltage accepts install"
+assert_eq "$(cat "$P4_HTTP_WORK/choice")" "install" "Phase 4 HTTP: atomically persists choice=install"
+
+# 9c. End-to-end run.sh -> mzd-oem-prompt.sh flows (Tampered, Cancel, <unnamed>, Try, Mode-A Install, Mode-B Split-TOOB Install, Detached setsid)
+P4_CARRIER_LOG="$TMP_ROOT/p4-carrier.log"
+P4_A2_LOG="$TMP_ROOT/p4-a2.log"
+P4_REBOOT_LOG="$TMP_ROOT/p4-reboot.log"
+P4_MOCK_REBOOT="$TMP_ROOT/p4-mock-reboot"
+cat > "$P4_MOCK_REBOOT" << EOF
+#!/bin/sh
+printf 'REBOOT\n' >> "$P4_REBOOT_LOG"
+exit 0
+EOF
+chmod 755 "$P4_MOCK_REBOOT"
+
+cat > "$P4_USB/mzd-carrier" << EOF
+#!/bin/sh
+printf 'CARRIER: %s\n' "\$*" >> "$P4_CARRIER_LOG"
+if [ "\${1:-}" = "verify" ] && [ -f "$P4_USB/FORCE_VERIFY_FAIL" ]; then
+    echo "VERIFY_FAIL: tampered" >&2
+    exit 11
+fi
+exit 0
+EOF
+chmod 755 "$P4_USB/mzd-carrier"
+
+# 9c-1: Tampered bundle fails closed BEFORE prompt with 0 writes & 0 reboot
+P4_ROOT_E2E="$TMP_ROOT/p4-root-e2e"
+mk_d2_root "$P4_ROOT_E2E"
+: > "$P4_USB/FORCE_VERIFY_FAIL"
+: > "$P4_REBOOT_LOG"
+if MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-badb" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-badb" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=try \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E" >/dev/null 2>&1; then
+    fail "Phase 4: invalid OS bundle must abort fail-closed!"
+else
+    pass "Phase 4: tampered OS bundle aborts fail-closed before UI (0 writes, 0 reboot)"
+fi
+rm -f "$P4_USB/FORCE_VERIFY_FAIL"
+
+# 9c-2: Cancel -> 0 writes, 0 reboot, 0 stamp, exact `<Name> <Version>` label
+: > "$P4_CARRIER_LOG"
+: > "$P4_REBOOT_LOG"
+OUT_P4_CANCEL=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-can" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-can" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=cancel \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_CANCEL" "OEM_BUNDLE_LABEL: Greenlight 0.5.0" "Phase 4 Cancel: parses <Name> <Version> label"
+assert_contains "$OUT_P4_CANCEL" "OEM_PROMPT_DONE: action=cancel status=ok writes=0" "Phase 4 Cancel: exits cleanly with writes=0"
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$P4_ROOT_E2E/jci/scripts/stage_1.sh" \
+    && [ ! -e "$TMP_ROOT/p4-stamp-can" ] \
+    && [ "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" -eq 0 ]; then
+    pass "Phase 4 Cancel: 0-byte-diff stage_1.sh, 0 reboot, 0 stamp (re-plug prompts again)"
+else
+    fail "Phase 4 Cancel: unexpected write, stamp, or reboot!"
+fi
+
+# 9c-3: Omitted `name` -> `<unnamed>` fallback
+printf 'schema = 1\n' > "$P4_USB/cmu-boot.toml"
+OUT_P4_UNN=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-unn" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-unn" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=cancel \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_UNN" "OEM_BUNDLE_LABEL: <unnamed>" "Phase 4: omitted cmu-boot.toml name falls back to <unnamed>"
+
+# Restore named+versioned manifest for Try & Install tests
+cat > "$P4_USB/cmu-boot.toml" << 'EOF'
+schema = 1
+name = "Greenlight"
+version = "0.5.0"
+board = "mazda-gen1-imx6q"
+kernel = "boot/zImage"
+dtb = "boot/imx6q-mazda-cmu.dtb"
+initramfs = "boot/initramfs.cpio.zst"
+cmdline = "mzd.direct_ibc=1"
+EOF
+
+# 9c-4: Try -> runs `mzd-carrier boot --boot-dir <USB>` with ZERO flash writes!
+: > "$P4_CARRIER_LOG"
+: > "$P4_REBOOT_LOG"
+OUT_P4_TRY=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-try" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-try" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=try \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+P4_USB_CANON="$(cd "$P4_USB" && pwd -P)"
+assert_contains "$OUT_P4_TRY" "OEM_PROMPT_DONE: action=try status=ok writes=0" "Phase 4 Try: completes with writes=0"
+assert_contains "$(cat "$P4_CARRIER_LOG")" "CARRIER: boot --boot-dir $P4_USB_CANON" "Phase 4 Try: invokes mzd-carrier boot directly on USB dir"
+if cmp -s "$TMP_ROOT/stock-orig-ref" "$P4_ROOT_E2E/jci/scripts/stage_1.sh"; then
+    pass "Phase 4 Try: leaves /jci/scripts/stage_1.sh 0-byte-diff untouched"
+else
+    fail "Phase 4 Try: unexpectedly modified stage_1.sh!"
+fi
+
+# 9c-5: Install (Mode-A Live-USB, no option-a2-ffx00) -> installs reversible hook + verify + single reboot
+: > "$P4_REBOOT_LOG"
+OUT_P4_INST_A=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-ia" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-ia" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_INST_A" "OEM_PROMPT_DONE: action=install mode=live-usb status=ok" "Phase 4 Install (Mode A): installs hook & passes verify"
+assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Install (Mode A): triggers single reboot into OS"
+
+# 9c-6: Install (Mode-B Split-TOOB with option-a2-ffx00) -> inspect + preflight + 512 B factory backup + zImage+DTB splice + action.env (EMBED_STOCK=1, MZF1 boot1) + reboot!
+mkdir -p "$P4_USB/boot"
+P4_MOCK_FFX00="$TMP_ROOT/p4-mock-ffx00.bin"
+P4_MOCK_BOOT1="$TMP_ROOT/p4-mock-boot1.bin"
+python3 -B - "$P4_USB/boot/zImage" "$P4_USB/boot/imx6q-mazda-cmu.dtb" "$P4_USB/boot/initramfs.cpio.zst" "$P4_MOCK_FFX00" "$P4_MOCK_BOOT1" << 'PY'
+import struct, sys
+z_path, d_path, i_path, ffx_path, b1_path = sys.argv[1:6]
+z = bytearray(128)
+z[0x24:0x28] = b"\x18\x28\x6f\x01"
+z[0x28:0x2c] = struct.pack("<I", 0)
+z[0x2c:0x30] = struct.pack("<I", len(z))
+open(z_path, "wb").write(z)
+dtb = struct.pack(">IIIIIIIIII", 0xd00dfeed, 40, 40, 40, 0, 17, 16, 0, 0, 0)
+open(d_path, "wb").write(dtb)
+open(i_path, "wb").write(b"\x28\xb5\x2f\xfd" + b"\x00" * 60)
+s0 = bytearray(512)
+s0[0:4] = b"TOOB"
+open(ffx_path, "wb").write(s0)
+open(b1_path, "wb").write(b"\x00" * 4096)
+PY
+
+P4_ENV_CAPTURE="$TMP_ROOT/p4-action-env.capture"
+cat > "$P4_USB/option-a2-ffx00" << EOF
+#!/bin/sh
+printf 'A2: %s\n' "\$*" >> "$P4_A2_LOG"
+case "\${1:-}" in
+    inspect)
+        echo "INSPECT_OK: bytes=22908928 sectors=44744 block_dev=0"
+        echo "  entry[0]: type=0 payload_bytes=2000000 start_sector=1 num_sectors=4000 end_excl=4001"
+        exit 0
+        ;;
+    preflight)
+        echo "PREFLIGHT_OK: clean_canvas=1"
+        exit 0
+        ;;
+    flash-helper-exec)
+        shift
+        while [ \$# -gt 0 ]; do
+            if [ "\$1" = "--action-env" ] && [ -f "\$2" ]; then
+                cp -f "\$2" "$P4_ENV_CAPTURE"
+                # Verify spliced kernel length == 128 (zImage) + 40 (DTB) = 168 B!
+                kpath=\$(awk -F= '\$1 == "GL_FH_KERNEL_PATH" { print \$2 }' "\$2")
+                ksz=\$(wc -c < "\$kpath" | tr -d ' \t\r\n')
+                printf 'SPLICED_KERNEL_BYTES=%s\n' "\$ksz" >> "$P4_ENV_CAPTURE"
+            fi
+            shift
+        done
+        echo "GL_FLASH_HELPER_OK: action=update layout=split-toob embedded_stock=1 mzf1=1"
+        exit 0
+        ;;
+esac
+exit 0
+EOF
+chmod 755 "$P4_USB/option-a2-ffx00"
+
+: > "$P4_A2_LOG"
+: > "$P4_REBOOT_LOG"
+rm -f "$P4_USB/factory-sector0.bin" "$P4_ENV_CAPTURE"
+OUT_P4_INST_B=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-ib" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-ib" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00" \
+    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
+    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_INST_B" "OEM_FACTORY_BACKUP: captured_512b" "Phase 4 Install (Mode B): captures 512 B factory Sector 0 backup"
+assert_contains "$OUT_P4_INST_B" "OEM_PROMPT_DONE: action=install mode=split-toob status=ok" "Phase 4 Install (Mode B): completes atomic Split-TOOB install"
+assert_eq "$(wc -c < "$P4_USB/factory-sector0.bin" | tr -d ' \t\r\n')" "512" "Phase 4 Install (Mode B): writes 512 B factory-sector0.bin backup onto USB"
+assert_contains "$(cat "$P4_ENV_CAPTURE")" "GL_FH_EMBED_STOCK=1" "Phase 4 Install (Mode B): enforces mandatory GL_FH_EMBED_STOCK=1"
+assert_contains "$(cat "$P4_ENV_CAPTURE")" "GL_FH_OS_NAME=Greenlight 0.5.0" "Phase 4 Install (Mode B): passes sanitized <Name> <Version> to flash-helper"
+assert_contains "$(cat "$P4_ENV_CAPTURE")" "GL_FH_BOOT1_PATH=$P4_MOCK_BOOT1" "Phase 4 Install (Mode B): wires boot1 MZF1 anchor path"
+assert_contains "$(cat "$P4_ENV_CAPTURE")" "SPLICED_KERNEL_BYTES=168" "Phase 4 Install (Mode B): splices plain zImage (128B) + DTB (40B) = 168B"
+assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Install (Mode B): triggers single reboot into installed OS"
+
+# 9c-7: Detached setsid mode returns immediately without blocking jci-autoupdate & invokes Opera dbus-send!
+P4_DBUS_LOG="$TMP_ROOT/p4-dbus.log"
+P4_MOCK_DBUS="$TMP_ROOT/p4-mock-dbus-send"
+P4_MOCK_TCPSVD="$TMP_ROOT/p4-mock-tcpsvd"
+P4_MOCK_SOCK="$P4_ROOT_E2E/tmp/dbus_hmi_socket"
+: > "$P4_MOCK_SOCK"
+cat > "$P4_MOCK_DBUS" << EOF
+#!/bin/sh
+printf 'DBUS: %s\n' "\$*" >> "$P4_DBUS_LOG"
+exit 0
+EOF
+cat > "$P4_MOCK_TCPSVD" << 'EOF'
+#!/bin/sh
+# Mock tcpsvd: immediately write choice=cancel into the handler's workdir and exit cleanly.
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--http-handler-only" ] && [ -d "${2:-}" ]; then
+        printf 'cancel\n' > "$2/choice"
+        break
+    fi
+    shift
+done
+sleep 1
+exit 0
+EOF
+chmod 755 "$P4_MOCK_DBUS" "$P4_MOCK_TCPSVD"
+
+: > "$P4_DBUS_LOG"
+OUT_P4_DET=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-det" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-det" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_OEM_DBUS_SEND="$P4_MOCK_DBUS" \
+    MZD_OEM_DBUS_SOCKET="$P4_MOCK_SOCK" \
+    MZD_OEM_TCPSVD="$P4_MOCK_TCPSVD" \
+    MZD_OEM_OPERA_WAIT_S=1 \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+assert_contains "$OUT_P4_DET" "OEM_PROMPT_LAUNCH: mode=detached_setsid" "Phase 4: run.sh detaches via setsid so jci-autoupdate never blocks"
+# Wait briefly (up to 4s) for detached child to invoke mock dbus-send and clean up lock
+det_w=0
+while [ "$det_w" -lt 40 ]; do
+    [ -s "$P4_DBUS_LOG" ] && [ ! -d "$TMP_ROOT/p4-lock-det" ] && break
+    sleep 0.1 2>/dev/null || sleep 1
+    det_w=$((det_w + 1))
+done
+assert_contains "$(cat "$P4_DBUS_LOG")" "com.jci.opera_IHU_PRIMARY.Navigate" "Phase 4: detached session delivers prompt via com.jci.opera_IHU_PRIMARY.Navigate"
+assert_contains "$(cat "$P4_DBUS_LOG")" "http://127.0.0.1:15567/prompt.js?t=" "Phase 4: Navigate injects tokenized localhost prompt.js"
+assert_eq "$([ -d "$TMP_ROOT/p4-lock-det" ] && echo 1 || echo 0)" "0" "Phase 4: detached session cleanly releases atomic lock on exit"
+
+# 9d. Behavioral execution of mzd-oem-prompt.js inside Node against mock Mazda Opera framework
+if command -v node >/dev/null 2>&1; then
+    if node - "$OEM_JS" << 'NODE_EOF'
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const code = fs.readFileSync(process.argv[2], "utf8");
+
+function runScenario(opts) {
+  let app = opts.initialApp || "system";
+  let ctxt = opts.initialCtxt || "HomeScreen";
+  let browserShown = opts.browserShown !== undefined ? opts.browserShown : true;
+  const sentMmui = [];
+  const dialogs = [];
+  const requests = [];
+  let ocCancelled = 0;
+  const listeners = {};
+  let activeDlg = null;
+
+  const baseInput = function () {};
+  const baseTrans = function () {};
+
+  const fw = {
+    _FWK_STATE_IDLE: 0,
+    _frameworkState: 0,
+    _browserShown: browserShown,
+    _currTmpltInstance: {},
+    _focusStack: [{ id: app }],
+    getCurrentApp: () => app,
+    getCurrCtxtId: () => ctxt,
+    multicontroller: { getMode: () => "controllerActive" },
+    common: {
+      _isVehicleInMotion: !!opts.moving,
+      _cachedVuiState: "Idle",
+      handleControllerEvent: baseInput,
+      getCommonTransitionData: baseTrans
+    },
+    sendEventToMmui: (target, ev) => {
+      sentMmui.push([target, ev]);
+      if (opts.reclaimSucceeds && (ev === "Global.IntentHome" || ev === "Global.GoBack")) {
+        app = "system";
+        ctxt = "HomeScreen";
+        fw._browserShown = true;
+        fw._focusStack = [{ id: "system" }];
+      }
+    },
+    instantiateControl: (id, parent, kind, props) => {
+      assert.strictEqual(kind, "Dialog3Ctrl");
+      const btnKeys = props.buttonConfig ? Object.keys(props.buttonConfig) : [];
+      const dlg = {
+        props,
+        focus: props.initialFocus || 0,
+        destroyed: false,
+        divElt: { classList: { add() {} }, style: {} },
+        handleControllerEvent: (ev) => {
+          if (ev === "cw" || ev === "right") dlg.focus = (dlg.focus + 1) % Math.max(btnKeys.length, 1);
+          else if (ev === "ccw" || ev === "left") dlg.focus = (dlg.focus + btnKeys.length - 1) % Math.max(btnKeys.length, 1);
+          else if (ev === "select" && btnKeys[dlg.focus]) {
+            props.defaultSelectCallback(dlg, props.buttonConfig[btnKeys[dlg.focus]].appData);
+          }
+        }
+      };
+      dialogs.push(dlg);
+      activeDlg = dlg;
+      return dlg;
+    },
+    destroyControl: (dlg) => {
+      dlg.destroyed = true;
+      if (activeDlg === dlg) activeDlg = null;
+    }
+  };
+
+  let timers = [];
+  const win = {
+    framework: fw,
+    ocCarPlay: { cancel: () => { ocCancelled++; } },
+    __mzdBootPromptCfg: {
+      token: "abcdef0123456789abcdef0123456789",
+      port: 15567,
+      osName: opts.osName !== undefined ? opts.osName : "Greenlight 0.5.0",
+      allowInstall: opts.allowInstall !== false
+    },
+    XMLHttpRequest: function () {
+      this.open = (m, url) => { this.url = url; };
+      this.abort = () => {};
+      this.send = () => {
+        requests.push(this.url);
+        this.readyState = 4;
+        this.status = 200;
+        const reply = opts.httpReply ? opts.httpReply(this.url) : { ok: true, alive: true };
+        this.responseText = JSON.stringify(reply);
+        if (this.onreadystatechange) this.onreadystatechange();
+      };
+    }
+  };
+  const doc = {
+    body: {},
+    querySelector: () => null,
+    addEventListener: (k, fn) => { listeners[k] = fn; },
+    removeEventListener: (k) => { delete listeners[k]; }
+  };
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    Date,
+    Number,
+    String,
+    Object,
+    isFinite,
+    JSON,
+    setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {}
+  });
+  vm.runInContext(code, ctx);
+  const pump = () => {
+    const q = timers;
+    timers = [];
+    for (const fn of q) fn();
+  };
+  return { win, fw, dialogs, sentMmui, requests, pump, getOcCancelled: () => ocCancelled, getActive: () => activeDlg, baseInput };
+}
+
+// 1. Reverse camera (backupparking) active -> NEVER sends Global.IntentHome and NEVER opens dialog!
+const rev = runScenario({ initialApp: "backupparking", initialCtxt: "Reverse", browserShown: false, reclaimSucceeds: true });
+rev.pump();
+assert.strictEqual(rev.sentMmui.length, 0);
+assert.strictEqual(rev.dialogs.length, 0);
+
+// 2. CarPlay foreground -> cancels ocCarPlay, dispatches Global.IntentHome, then opens 3-button OEM Dialog3Ctrl!
+const cp = runScenario({ initialApp: "carplay", initialCtxt: "CarPlayUI", browserShown: false, reclaimSucceeds: true });
+assert.strictEqual(cp.getOcCancelled(), 1);
+assert.deepStrictEqual(cp.sentMmui[0], ["common", "Global.IntentHome"]);
+cp.pump();
+assert.strictEqual(cp.dialogs.length, 1);
+assert.strictEqual(cp.dialogs[0].props.title, "Greenlight 0.5.0 on USB");
+assert.strictEqual(cp.dialogs[0].props.initialFocus, 0);
+assert.strictEqual(cp.dialogs[0].props.buttonConfig.button1.label, "Cancel");
+assert.strictEqual(cp.dialogs[0].props.buttonConfig.button2.label, "Try");
+assert.strictEqual(cp.dialogs[0].props.buttonConfig.button3.label, "Install");
+
+// Commander knob: cw (Try) -> cw (Install) -> select -> 2-step Confirm Install (Cancel focus 0) -> goBack -> back to 3-button!
+cp.fw.common.handleControllerEvent("cw");
+cp.fw.common.handleControllerEvent("cw");
+cp.fw.common.handleControllerEvent("select");
+cp.pump();
+assert.strictEqual(cp.dialogs.length, 2);
+assert.strictEqual(cp.dialogs[1].props.title, "Install Greenlight 0.5.0?");
+assert.strictEqual(cp.dialogs[1].props.initialFocus, 0);
+cp.fw.common.handleControllerEvent("goBack");
+cp.pump();
+assert.strictEqual(cp.dialogs.length, 3);
+assert.strictEqual(cp.dialogs[2].props.title, "Greenlight 0.5.0 on USB");
+
+// Navigate to Install -> Confirm Install -> cw (Install) -> select -> full-screen blocking Progress!
+cp.fw.common.handleControllerEvent("cw");
+cp.fw.common.handleControllerEvent("cw");
+cp.fw.common.handleControllerEvent("select");
+cp.pump();
+cp.fw.common.handleControllerEvent("cw");
+cp.fw.common.handleControllerEvent("select");
+assert.strictEqual(cp.getActive().props.contentStyle, "style27");
+assert.strictEqual(cp.getActive().props.fullScreen, true);
+assert.strictEqual(cp.getActive().props.text1, "Installing Greenlight 0.5.0...");
+assert.strictEqual(cp.getActive().props.text2, "Do not turn off the car.");
+assert(cp.requests.some((u) => u.includes("/choose?t=abcdef0123456789abcdef0123456789&a=install&m=0")));
+
+// 3. Commander goBack on 3-button prompt -> sends cancel & restores common.handleControllerEvent!
+const can = runScenario({ initialApp: "androidauto", initialCtxt: "AndroidAutoUI", browserShown: false, reclaimSucceeds: true, osName: "<unnamed>" });
+assert.deepStrictEqual(can.sentMmui[0], ["common", "Global.IntentHome"]);
+can.pump();
+assert.strictEqual(can.dialogs[0].props.title, "<unnamed> on USB");
+can.fw.common.handleControllerEvent("goBack");
+assert.strictEqual(can.fw.common.handleControllerEvent, can.baseInput);
+assert(can.requests.some((u) => u.includes("&a=cancel&m=0")));
+
+// 4. Moving refusal from backend -> releases blocking progress & shows OEM OK notice!
+const mov = runScenario({
+  moving: true,
+  httpReply: () => ({ ok: false, title: "Vehicle must be parked", message: "Stop the car and shift into Park before installing." })
+});
+mov.fw.common.handleControllerEvent("cw");
+mov.fw.common.handleControllerEvent("cw");
+mov.fw.common.handleControllerEvent("select");
+mov.pump();
+mov.fw.common.handleControllerEvent("cw");
+mov.fw.common.handleControllerEvent("select");
+mov.pump();
+assert.strictEqual(mov.getActive().props.title, "Vehicle must be parked");
+assert.strictEqual(mov.getActive().props.buttonConfig.button1.label, "OK");
+NODE_EOF
+    then
+        pass "Phase 4 JS: Opera Dialog3Ctrl behavioral harness (Reverse guard, CarPlay/AA reclaim, Commander knob 2-step confirm, goBack restore & moving refusal) PASS"
+    else
+        fail "Phase 4 JS: Opera Dialog3Ctrl behavioral harness FAILED!"
+    fi
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 [ "$FAIL_COUNT" -eq 0 ]

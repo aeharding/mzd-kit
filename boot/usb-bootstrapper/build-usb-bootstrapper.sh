@@ -31,6 +31,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BOOTSTRAP_CLI="${SCRIPT_DIR}/mzd-bootstrap.sh"
 BOOTSTRAP_HOOK="${SCRIPT_DIR}/mzd-bootstrap-hook.sh"
+OEM_PROMPT_SH="${SCRIPT_DIR}/mzd-oem-prompt.sh"
+OEM_PROMPT_JS="${SCRIPT_DIR}/mzd-oem-prompt.js"
 KENATIA_LICENSE="${REPO_DIR}/LICENSES/MIT-Kenatia.txt"
 
 # Kenatia MIT-licensed zero-serial 74.00.324A+ jci-autoupdate trigger filename (178 chars;
@@ -55,6 +57,8 @@ bone-stock 74.00.324A+ (zero-serial jci-autoupdate) and pre-59.00.502 (tweaks.sh
   <DIR>/mzd-bootstrap/run.sh
   <DIR>/mzd-bootstrap/mzd-bootstrap.sh
   <DIR>/mzd-bootstrap/mzd-bootstrap-hook.sh
+  <DIR>/mzd-bootstrap/mzd-oem-prompt.sh
+  <DIR>/mzd-bootstrap/mzd-oem-prompt.js
   <DIR>/mzd-bootstrap/SHA256SUMS
   <DIR>/LICENSE-MIT-Kenatia.txt
   <DIR>/README.txt
@@ -105,7 +109,9 @@ if [ -z "$OUT_DIR" ] && [ -z "$ZIP_OUT" ]; then
 fi
 
 if [ ! -f "$BOOTSTRAP_CLI" ] || [ -L "$BOOTSTRAP_CLI" ] \
-    || [ ! -f "$BOOTSTRAP_HOOK" ] || [ -L "$BOOTSTRAP_HOOK" ]; then
+    || [ ! -f "$BOOTSTRAP_HOOK" ] || [ -L "$BOOTSTRAP_HOOK" ] \
+    || [ ! -f "$OEM_PROMPT_SH" ] || [ -L "$OEM_PROMPT_SH" ] \
+    || [ ! -f "$OEM_PROMPT_JS" ] || [ -L "$OEM_PROMPT_JS" ]; then
     echo "ERROR: Missing bootstrap source scripts in $SCRIPT_DIR" >&2
     exit 1
 fi
@@ -202,6 +208,8 @@ refuse_symlink_target "$STAGE_DIR/mzd-bootstrap"
 refuse_symlink_target "$STAGE_DIR/mzd-bootstrap/run.sh"
 refuse_symlink_target "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap.sh"
 refuse_symlink_target "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap-hook.sh"
+refuse_symlink_target "$STAGE_DIR/mzd-bootstrap/mzd-oem-prompt.sh"
+refuse_symlink_target "$STAGE_DIR/mzd-bootstrap/mzd-oem-prompt.js"
 refuse_symlink_target "$STAGE_DIR/mzd-bootstrap/SHA256SUMS"
 refuse_symlink_target "$STAGE_DIR/jci-autoupdate"
 refuse_symlink_target "$STAGE_DIR/$V74_UP_TRIGGER"
@@ -245,16 +253,24 @@ PYEOF
 
 cp -f "$BOOTSTRAP_CLI" "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap.sh"
 cp -f "$BOOTSTRAP_HOOK" "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap-hook.sh"
+cp -f "$OEM_PROMPT_SH" "$STAGE_DIR/mzd-bootstrap/mzd-oem-prompt.sh"
+cp -f "$OEM_PROMPT_JS" "$STAGE_DIR/mzd-bootstrap/mzd-oem-prompt.js"
 cp -f "$KENATIA_LICENSE" "$STAGE_DIR/LICENSE-MIT-Kenatia.txt"
 chmod 755 "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap.sh" \
-          "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap-hook.sh"
-chmod 644 "$STAGE_DIR/LICENSE-MIT-Kenatia.txt"
+          "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap-hook.sh" \
+          "$STAGE_DIR/mzd-bootstrap/mzd-oem-prompt.sh"
+chmod 644 "$STAGE_DIR/mzd-bootstrap/mzd-oem-prompt.js" \
+          "$STAGE_DIR/LICENSE-MIT-Kenatia.txt"
 
 HASH_CLI=$(sha256_file "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap.sh")
 HASH_HOOK=$(sha256_file "$STAGE_DIR/mzd-bootstrap/mzd-bootstrap-hook.sh")
+HASH_OEM_SH=$(sha256_file "$STAGE_DIR/mzd-bootstrap/mzd-oem-prompt.sh")
+HASH_OEM_JS=$(sha256_file "$STAGE_DIR/mzd-bootstrap/mzd-oem-prompt.js")
 cat > "$STAGE_DIR/mzd-bootstrap/SHA256SUMS" << EOF
 ${HASH_CLI}  mzd-bootstrap.sh
 ${HASH_HOOK}  mzd-bootstrap-hook.sh
+${HASH_OEM_SH}  mzd-oem-prompt.sh
+${HASH_OEM_JS}  mzd-oem-prompt.js
 EOF
 
 # 1. Zero-serial 74.00.324A+ jci-autoupdate trigger files (MIT-licensed Kenatia mechanism)
@@ -294,6 +310,8 @@ ROOT_DIR="${MZD_USB_ROOT_DIR:-/}"
 USE_ROOT=0
 NO_REMOUNT=0
 NO_REBOOT="${MZD_USB_NO_REBOOT:-0}"
+NO_PROMPT=0
+PROMPT_FOREGROUND=0
 
 if [ "$ROOT_DIR" != "/" ]; then
     USE_ROOT=1
@@ -317,6 +335,14 @@ while [ $# -gt 0 ]; do
             NO_REBOOT=1
             shift
             ;;
+        --no-prompt|--non-interactive)
+            NO_PROMPT=1
+            shift
+            ;;
+        --foreground)
+            PROMPT_FOREGROUND=1
+            shift
+            ;;
         *)
             shift
             ;;
@@ -332,11 +358,16 @@ if [ "$USE_ROOT" -eq 0 ]; then
     BOOT_STATE_FILE="/tmp/.mzd-boot-state"
     REBOOT_SLEEP_S=2
     REBOOT_CMD=""
+    PROMPT_MODE="auto"
 else
     JCI_DIALOG_BIN="${MZD_USB_JCI_DIALOG:-}"
     BOOT_STATE_FILE="${MZD_USB_BOOT_STATE_FILE:-${ROOT_DIR%/}/tmp/.mzd-boot-state}"
     REBOOT_SLEEP_S="${MZD_USB_REBOOT_SLEEP_S:-0}"
     REBOOT_CMD="${MZD_USB_REBOOT_CMD:-}"
+    PROMPT_MODE="${MZD_USB_PROMPT_MODE:-auto}"
+    if [ "${MZD_USB_PROMPT_FOREGROUND:-0}" = "1" ]; then
+        PROMPT_FOREGROUND=1
+    fi
 fi
 case "$REBOOT_SLEEP_S" in
     ""|*[!0-9]*) REBOOT_SLEEP_S=0 ;;
@@ -346,6 +377,8 @@ ROOT_PREFIX="${ROOT_DIR%/}"
 LOG_FILE="${USB_DIR}/mzd-bootstrap-install.log"
 BOOTSTRAP_CLI="${BOOTSTRAP_DIR}/mzd-bootstrap.sh"
 BOOTSTRAP_HOOK="${BOOTSTRAP_DIR}/mzd-bootstrap-hook.sh"
+OEM_PROMPT_SH="${BOOTSTRAP_DIR}/mzd-oem-prompt.sh"
+OEM_PROMPT_JS="${BOOTSTRAP_DIR}/mzd-oem-prompt.js"
 SUMS_FILE="${BOOTSTRAP_DIR}/SHA256SUMS"
 LOCK_DIR="${MZD_USB_LOCK_DIR:-/tmp/.mzd-usb-bootstrap.lock}"
 LOCK_ACQUIRED=0
@@ -554,6 +587,12 @@ chmod 700 "$RUN_TMP"
 cp -f "$SUMS_FILE" "$RUN_TMP/SHA256SUMS"
 cp -f "$BOOTSTRAP_CLI" "$RUN_TMP/mzd-bootstrap.sh"
 cp -f "$BOOTSTRAP_HOOK" "$RUN_TMP/mzd-bootstrap-hook.sh"
+if [ -f "$OEM_PROMPT_SH" ] && [ ! -L "$OEM_PROMPT_SH" ]; then
+    cp -f "$OEM_PROMPT_SH" "$RUN_TMP/mzd-oem-prompt.sh"
+fi
+if [ -f "$OEM_PROMPT_JS" ] && [ ! -L "$OEM_PROMPT_JS" ]; then
+    cp -f "$OEM_PROMPT_JS" "$RUN_TMP/mzd-oem-prompt.js"
+fi
 
 # 4. Fail-closed SHA-256 verification on the staged RAM copies (supports sha256sum, openssl, shasum)
 compute_sha256() {
@@ -571,6 +610,8 @@ compute_sha256() {
 
 SEEN_CLI=0
 SEEN_HOOK=0
+SEEN_OEM_SH=0
+SEEN_OEM_JS=0
 while IFS= read -r line || [ -n "$line" ]; do
     [ -n "$line" ] || continue
     exp_hash=$(printf '%s\n' "$line" | awk '{print $1}')
@@ -586,8 +627,14 @@ while IFS= read -r line || [ -n "$line" ]; do
     case "$fname" in
         mzd-bootstrap.sh) SEEN_CLI=$((SEEN_CLI + 1)) ;;
         mzd-bootstrap-hook.sh) SEEN_HOOK=$((SEEN_HOOK + 1)) ;;
+        mzd-oem-prompt.sh) SEEN_OEM_SH=$((SEEN_OEM_SH + 1)) ;;
+        mzd-oem-prompt.js) SEEN_OEM_JS=$((SEEN_OEM_JS + 1)) ;;
         *) log_msg "ABORT: Unexpected filename in SHA256SUMS: $fname"; exit 1 ;;
     esac
+    if [ ! -f "$RUN_TMP/$fname" ] || [ -L "$RUN_TMP/$fname" ]; then
+        log_msg "ABORT: Missing staged payload for SHA256SUMS entry: $fname"
+        exit 1
+    fi
     if ! got_hash=$(compute_sha256 "$RUN_TMP/$fname"); then
         log_msg "ABORT: No SHA-256 verifier (sha256sum/openssl/shasum) available; failing closed"
         exit 1
@@ -602,10 +649,88 @@ if [ "$SEEN_CLI" -ne 1 ] || [ "$SEEN_HOOK" -ne 1 ]; then
     log_msg "ABORT: SHA256SUMS missing required mzd-bootstrap scripts"
     exit 1
 fi
+if [ "$SEEN_OEM_SH" -gt 1 ] || [ "$SEEN_OEM_JS" -gt 1 ] || [ "$SEEN_OEM_SH" -ne "$SEEN_OEM_JS" ]; then
+    log_msg "ABORT: SHA256SUMS inconsistent OEM prompt entries"
+    exit 1
+fi
 log_msg "SHA256_VERIFY: PASS"
 
 chmod 700 "$RUN_TMP/mzd-bootstrap.sh" "$RUN_TMP/mzd-bootstrap-hook.sh"
+if [ "$SEEN_OEM_SH" -eq 1 ]; then
+    chmod 700 "$RUN_TMP/mzd-oem-prompt.sh"
+    chmod 600 "$RUN_TMP/mzd-oem-prompt.js"
+fi
 log_msg "ACTION: $ACTION"
+
+# 4b. Phase 4 Stock Mazda Native OEM Opera 3-Button Prompt (`Cancel` · `Try` · `Install`)
+#     Activates on verified OS USB sticks (`cmu-boot.toml` + carrier) when Opera DBus is
+#     available (always on Stock 74.00.324A live CMU, or in offline `--root` tests when
+#     `MZD_USB_PROMPT_MODE=oem` or `${ROOT_PREFIX}/tmp/dbus_hmi_socket` is present).
+#     Detaches cleanly via `/usr/bin/setsid` so `jci-autoupdate` (`L_jciUpdateS`) returns
+#     immediately without blocking future USB events!
+should_launch_oem_prompt() {
+    [ "$ACTION" = "install" ] || return 1
+    [ "$NO_PROMPT" -eq 0 ] || return 1
+    [ "$SEEN_OEM_SH" -eq 1 ] && [ "$SEEN_OEM_JS" -eq 1 ] || return 1
+    has_live_cd_payloads || return 1
+    if [ "$PROMPT_MODE" = "none" ]; then
+        return 1
+    fi
+    if [ "$USE_ROOT" -eq 0 ]; then
+        [ -x /usr/bin/dbus-send ] && [ ! -L /usr/bin/dbus-send ] && return 0
+        return 1
+    fi
+    if [ "$PROMPT_MODE" = "oem" ] || [ -e "${ROOT_PREFIX}/tmp/dbus_hmi_socket" ]; then
+        return 0
+    fi
+    return 1
+}
+
+if should_launch_oem_prompt; then
+    set -- "$RUN_TMP/mzd-oem-prompt.sh" \
+        --usb-dir "$USB_DIR" \
+        --work-dir "$RUN_TMP" \
+        --lock-dir "$LOCK_DIR" \
+        --bootstrap-cli "$RUN_TMP/mzd-bootstrap.sh" \
+        --bootstrap-hook "$RUN_TMP/mzd-bootstrap-hook.sh" \
+        --prompt-js "$RUN_TMP/mzd-oem-prompt.js"
+    [ -n "$STAMP_FILE" ] && set -- "$@" --stamp-file "$STAMP_FILE"
+    [ "$USE_ROOT" -eq 1 ] && set -- "$@" --root "$ROOT_DIR"
+    [ "$NO_REMOUNT" -eq 1 ] && set -- "$@" --no-remount
+    [ "$NO_REBOOT" -eq 1 ] && set -- "$@" --no-reboot
+
+    if [ "$PROMPT_FOREGROUND" -eq 1 ]; then
+        log_msg "OEM_PROMPT_LAUNCH: mode=foreground"
+        flush_usb_log
+        if [ -n "$RAM_LOG" ]; then
+            rm -f "$RAM_LOG" 2>/dev/null || true
+            RAM_LOG=""
+        fi
+        # Child owns RUN_TMP and LOCK_DIR cleanup cleanly.
+        RUN_TMP=""
+        LOCK_ACQUIRED=0
+        sh "$@"
+        exit $?
+    fi
+
+    log_msg "OEM_PROMPT_LAUNCH: mode=detached_setsid"
+    flush_usb_log
+    if [ -n "$RAM_LOG" ]; then
+        rm -f "$RAM_LOG" 2>/dev/null || true
+        RAM_LOG=""
+    fi
+    # Hand off RUN_TMP & LOCK_DIR ownership to detached child; return immediately to jci-autoupdate!
+    RUN_TMP=""
+    LOCK_ACQUIRED=0
+    trap - EXIT
+    trap ':' HUP INT TERM
+    if command -v setsid >/dev/null 2>&1; then
+        setsid sh "$@" </dev/null >/dev/null 2>&1 &
+    else
+        sh "$@" </dev/null >/dev/null 2>&1 &
+    fi
+    exit 0
+fi
 
 # 5. Execute reversible installer / uninstaller + strict post-install verify
 run_bootstrap() {
@@ -798,6 +923,12 @@ mkdir -p "$RUN_TMP"
 cp -f "$SUMS_FILE" "$RUN_TMP/SHA256SUMS"
 cp -f "$BOOTSTRAP_CLI" "$RUN_TMP/mzd-bootstrap.sh"
 cp -f "$BOOTSTRAP_HOOK" "$RUN_TMP/mzd-bootstrap-hook.sh"
+if [ -f "${BOOTSTRAP_DIR}/mzd-oem-prompt.sh" ] && [ ! -L "${BOOTSTRAP_DIR}/mzd-oem-prompt.sh" ]; then
+    cp -f "${BOOTSTRAP_DIR}/mzd-oem-prompt.sh" "$RUN_TMP/mzd-oem-prompt.sh"
+fi
+if [ -f "${BOOTSTRAP_DIR}/mzd-oem-prompt.js" ] && [ ! -L "${BOOTSTRAP_DIR}/mzd-oem-prompt.js" ]; then
+    cp -f "${BOOTSTRAP_DIR}/mzd-oem-prompt.js" "$RUN_TMP/mzd-oem-prompt.js"
+fi
 
 # 3. Verify payload SHA-256 checksums fail-closed on RAM copies
 compute_sha256() {
@@ -827,8 +958,13 @@ while IFS= read -r line || [ -n "$line" ]; do
     case "$fname" in
         mzd-bootstrap.sh) SEEN_CLI=$((SEEN_CLI + 1)) ;;
         mzd-bootstrap-hook.sh) SEEN_HOOK=$((SEEN_HOOK + 1)) ;;
+        mzd-oem-prompt.sh|mzd-oem-prompt.js) ;;
         *) log_msg "ABORT: Unexpected filename in SHA256SUMS: $fname"; exit 1 ;;
     esac
+    if [ ! -f "$RUN_TMP/$fname" ] || [ -L "$RUN_TMP/$fname" ]; then
+        log_msg "ABORT: Missing staged payload for SHA256SUMS entry: $fname"
+        exit 1
+    fi
     if ! got_hash=$(compute_sha256 "$RUN_TMP/$fname"); then
         log_msg "ABORT: No SHA-256 verifier (sha256sum/openssl/shasum) available; failing closed"
         exit 1
@@ -1010,4 +1146,6 @@ echo "  tweaks.sh (pre-59.00.502 autorun)"
 echo "  mzd-bootstrap/run.sh (v74 entry point)"
 echo "  mzd-bootstrap/mzd-bootstrap.sh      (sha256=$HASH_CLI)"
 echo "  mzd-bootstrap/mzd-bootstrap-hook.sh (sha256=$HASH_HOOK)"
+echo "  mzd-bootstrap/mzd-oem-prompt.sh     (sha256=$HASH_OEM_SH)"
+echo "  mzd-bootstrap/mzd-oem-prompt.js     (sha256=$HASH_OEM_JS)"
 echo "  mzd-bootstrap/SHA256SUMS + LICENSE-MIT-Kenatia.txt + README.txt"
