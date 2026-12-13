@@ -279,6 +279,12 @@ impl GuestController {
             return Err("no managed guest configured to restart".to_string());
         }
         self.stop_active_child();
+        if let GuiLaunchPlan::DockerContainer {
+            ref container_name, ..
+        } = self.plan
+        {
+            stop_docker_container(container_name);
+        }
         let _ = fs::remove_file(endpoint_path(&self.run_dir, HEALTHY_FILE));
         let _ = DisplayShmHost::create(&self.display_shm_path);
         self.spawn_inner()?;
