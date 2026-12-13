@@ -658,12 +658,15 @@ mod linux_hw {
         (b'X' as u32) | ((b'R' as u32) << 8) | ((b'2' as u32) << 16) | ((b'4' as u32) << 24);
 
     // Linux termios constants (verified identical across ARM32/AArch64/x86_64 Linux UAPI)
-    const TCSANOW: c_int = 0;
-    const ICANON: u32 = 0o000002;
-    const ECHO: u32 = 0o000010;
-    const ECHONL: u32 = 0o000100;
-    const VTIME: usize = 5;
-    const VMIN: usize = 6;
+    pub(super) const TCSANOW: c_int = 0;
+    pub(super) const INLCR: u32 = 0o000100;
+    pub(super) const IGNCR: u32 = 0o000200;
+    pub(super) const ICRNL: u32 = 0o000400;
+    pub(super) const ICANON: u32 = 0o000002;
+    pub(super) const ECHO: u32 = 0o000010;
+    pub(super) const ECHONL: u32 = 0o000100;
+    pub(super) const VTIME: usize = 5;
+    pub(super) const VMIN: usize = 6;
     const B230400: u32 = 0o010003;
     const CBAUD: u32 = 0o010017;
     const CSIZE: u32 = 0o000060;
@@ -701,12 +704,12 @@ mod linux_hw {
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     pub(super) struct Termios {
-        c_iflag: u32,
-        c_oflag: u32,
-        c_cflag: u32,
-        c_lflag: u32,
+        pub(super) c_iflag: u32,
+        pub(super) c_oflag: u32,
+        pub(super) c_cflag: u32,
+        pub(super) c_lflag: u32,
         c_line: u8,
-        c_cc: [u8; 32],
+        pub(super) c_cc: [u8; 32],
         c_ispeed: u32,
         c_ospeed: u32,
     }
@@ -2040,6 +2043,9 @@ mod linux_hw {
             // SAFETY: Valid Termios pointer; non-TTY fds (pipes/devnull) cleanly return -1 ENOTTY.
             let orig_termios = if unsafe { tcgetattr(fd, &mut tio) } == 0 {
                 let orig = tio;
+                // Disable kernel CR/NL translation so `\r\n` reaches BenchStdinDecoder intact
+                // (instead of `ICRNL` turning `\r\n` into `\n\n` and double-firing OkPress!).
+                tio.c_iflag &= !(INLCR | IGNCR | ICRNL);
                 tio.c_lflag &= !(ICANON | ECHO | ECHONL);
                 tio.c_cc[VMIN] = 0;
                 tio.c_cc[VTIME] = 0;
@@ -2672,5 +2678,126 @@ mod tests {
         let restored_flags = unsafe { fcntl(rfd, linux_hw::F_GETFL) };
         assert_eq!(restored_flags, orig_flags);
         assert_eq!(unsafe { close(rfd) }, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bench_stdin_guard_tty_disables_icrnl_dedups_crlf_and_restores_termios() {
+        use std::ffi::{c_char, c_int, c_void, CStr};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        use std::time::{Duration, Instant};
+
+        const O_RDWR: c_int = 2;
+        const O_NOCTTY_VAL: c_int = 0o400;
+
+        unsafe extern "C" {
+            fn posix_openpt(flags: c_int) -> c_int;
+            fn grantpt(fd: c_int) -> c_int;
+            fn unlockpt(fd: c_int) -> c_int;
+            fn ptsname(fd: c_int) -> *const c_char;
+            fn close(fd: c_int) -> c_int;
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+            fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+            fn tcgetattr(fd: c_int, termios_p: *mut linux_hw::Termios) -> c_int;
+            fn tcsetattr(
+                fd: c_int,
+                optional_actions: c_int,
+                termios_p: *const linux_hw::Termios,
+            ) -> c_int;
+        }
+
+        let master_fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY_VAL) };
+        assert!(master_fd >= 0, "posix_openpt failed");
+        assert_eq!(unsafe { grantpt(master_fd) }, 0);
+        assert_eq!(unsafe { unlockpt(master_fd) }, 0);
+        let slave_name_ptr = unsafe { ptsname(master_fd) };
+        assert!(!slave_name_ptr.is_null());
+        let slave_name = unsafe { CStr::from_ptr(slave_name_ptr) }
+            .to_str()
+            .expect("valid UTF-8 ptsname");
+
+        let slave_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NOCTTY_VAL)
+            .open(slave_name)
+            .expect("open PTY slave");
+        let slave_fd = slave_file.as_raw_fd();
+
+        // Seed realistic Linux serial console defaults (ICRNL + ICANON + ECHO)
+        let mut orig_tio = linux_hw::Termios::default();
+        assert_eq!(unsafe { tcgetattr(slave_fd, &mut orig_tio) }, 0);
+        orig_tio.c_iflag |= linux_hw::ICRNL;
+        orig_tio.c_lflag |= linux_hw::ICANON | linux_hw::ECHO;
+        orig_tio.c_cc[linux_hw::VMIN] = 1;
+        orig_tio.c_cc[linux_hw::VTIME] = 0;
+        assert_eq!(
+            unsafe { tcsetattr(slave_fd, linux_hw::TCSANOW, &orig_tio) },
+            0
+        );
+        // Read back exact kernel-normalized original termios & blocking flags
+        assert_eq!(unsafe { tcgetattr(slave_fd, &mut orig_tio) }, 0);
+        let orig_flags = unsafe { fcntl(slave_fd, linux_hw::F_GETFL) };
+        assert_eq!(orig_flags & linux_hw::O_NONBLOCK, 0);
+
+        {
+            let mut guard = linux_hw::BenchStdinGuard::enter_fd(slave_fd);
+
+            // Active TTY must have INLCR/IGNCR/ICRNL and ICANON/ECHO/ECHONL cleared, c_oflag intact
+            let mut raw_tio = linux_hw::Termios::default();
+            assert_eq!(unsafe { tcgetattr(slave_fd, &mut raw_tio) }, 0);
+            assert_eq!(
+                raw_tio.c_iflag & (linux_hw::INLCR | linux_hw::IGNCR | linux_hw::ICRNL),
+                0
+            );
+            assert_eq!(
+                raw_tio.c_lflag & (linux_hw::ICANON | linux_hw::ECHO | linux_hw::ECHONL),
+                0
+            );
+            assert_eq!(raw_tio.c_oflag, orig_tio.c_oflag);
+            assert_eq!(raw_tio.c_cc[linux_hw::VMIN], 0);
+            assert_eq!(raw_tio.c_cc[linux_hw::VTIME], 0);
+
+            // Real PTY CRLF (`\r\n`) MUST arrive as `\r\n` (not `\n\n`) and emit EXACTLY ONE OkPress!
+            let payload = b"\r\n";
+            assert_eq!(
+                unsafe { write(master_fd, payload.as_ptr() as *const c_void, payload.len()) },
+                payload.len() as isize
+            );
+            let mut events = Vec::new();
+            let t0 = Instant::now();
+            for _ in 0..10 {
+                guard.poll(&mut events, t0);
+                if !events.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Poll once more after a brief settle to ensure no delayed second OkPress arrives
+            std::thread::sleep(Duration::from_millis(5));
+            guard.poll(&mut events, t0 + Duration::from_millis(5));
+            assert_eq!(events, vec![MenuInput::OkPress]);
+        }
+
+        // Drop MUST restore exact original c_iflag (including ICRNL), c_lflag, c_cc, and blocking flags!
+        let mut restored_tio = linux_hw::Termios::default();
+        assert_eq!(unsafe { tcgetattr(slave_fd, &mut restored_tio) }, 0);
+        assert_eq!(restored_tio.c_iflag, orig_tio.c_iflag);
+        assert_eq!(restored_tio.c_lflag, orig_tio.c_lflag);
+        assert_eq!(restored_tio.c_oflag, orig_tio.c_oflag);
+        assert_eq!(
+            restored_tio.c_cc[linux_hw::VMIN],
+            orig_tio.c_cc[linux_hw::VMIN]
+        );
+        assert_eq!(
+            restored_tio.c_cc[linux_hw::VTIME],
+            orig_tio.c_cc[linux_hw::VTIME]
+        );
+        let restored_flags = unsafe { fcntl(slave_fd, linux_hw::F_GETFL) };
+        assert_eq!(restored_flags, orig_flags);
+
+        drop(slave_file);
+        assert_eq!(unsafe { close(master_fd) }, 0);
     }
 }
