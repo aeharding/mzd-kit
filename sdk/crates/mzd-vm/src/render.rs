@@ -636,6 +636,157 @@ fn draw_text_centered(
 // Simulated FMVSS 111 Reverse Camera Test Card & Waiting Splash
 // ---------------------------------------------------------------------------
 
+/// Static pre-rendered `800×480` Reverse Camera base frame (7-bar SMPTE strip, pavement gradient,
+/// road distance ticks, anti-aliased OEM Gen-1 straight guidelines, crossbars, bottom safety
+/// banner, and left `"Reverse Camera · DRM Failover"` HUD). Cached once so live steering slider
+/// drags reduce to a `< 0.1 ms` slice copy plus drawing the single right-side HUD telemetry text.
+fn cached_reverse_base_frame() -> &'static [u32] {
+    static BASE: OnceLock<Vec<u32>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let mut fb = vec![0u32; CMU_W * CMU_H];
+
+        // Full-width 7-bar SMPTE color calibration strip (spans cleanly edge-to-edge 0..800 px)
+        let bars: [u32; 7] = [
+            0xC0C0C0, 0xC4B428, 0x26B4BC, 0x28A83C, 0xA830A8, 0xB82E2E, 0x2B48B8,
+        ];
+        for (i, &col) in bars.iter().enumerate() {
+            let x0 = (i * CMU_W) / bars.len();
+            let x1 = ((i + 1) * CMU_W) / bars.len();
+            fill_rect(&mut fb, x0, 44, x1 - x0, 124, col);
+        }
+
+        // Lower simulated rear-view pavement gradient with subtle horizon divider
+        fill_rect(&mut fb, 0, 168, CMU_W, 2, 0x10141C);
+        for y in 170..CMU_H {
+            let t = (y - 170) as u32;
+            let shade = 26 + (t * 34 / 310);
+            let row_col = (shade << 16) | ((shade + 3) << 8) | (shade + 8);
+            fill_rect(&mut fb, 0, y, CMU_W, 1, row_col);
+        }
+        // Subtle road distance ticks
+        for &dy in &[220usize, 285, 365] {
+            fill_rect(&mut fb, 120, dy, CMU_W - 240, 2, 0x454D5C);
+        }
+
+        // Static straight OEM Gen-1 perspective guidelines (Red = close, Yellow = mid, Green = far),
+        // smoothly anti-aliased along horizontal edges so rails have zero stair-stepping.
+        const CX: f32 = (CMU_W as f32) * 0.5;
+        const RAIL_HALF_W: f32 = 3.5;
+        for y in 211usize..=444 {
+            let step = 445 - y;
+            let frac = step as f32 / 234.0;
+            let half_w = 275.0 - frac * 150.0;
+            let col = if frac < 0.30 {
+                0xE53935 // Red danger zone (< 0.5 m)
+            } else if frac < 0.65 {
+                0xFBC02D // Yellow caution zone (~1.0 m)
+            } else {
+                0x43A047 // Green guidance zone (~2.0 m)
+            };
+            let row_off = y * CMU_W;
+            for side in [-1.0f32, 1.0f32] {
+                let center_x = CX + side * half_w;
+                let px0 = (center_x - RAIL_HALF_W - 1.5).floor().max(0.0) as usize;
+                let px1 = ((center_x + RAIL_HALF_W + 1.5).ceil() as usize).min(CMU_W);
+                for px in px0..px1 {
+                    let d = (px as f32 + 0.5 - center_x).abs() - RAIL_HALF_W;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov >= 1.0 {
+                        fb[row_off + px] = col;
+                    } else if cov > 0.0 {
+                        fb[row_off + px] =
+                            blend_xrgb(fb[row_off + px], col, (cov * 255.0 + 0.5) as u8);
+                    }
+                }
+            }
+        }
+
+        // Static horizontal zone crossbars at 0.5 m (red) and 1.2 m (yellow)
+        let draw_crossbar = |buf: &mut [u32], frac: f32, col: u32| {
+            let y = (445.0 - frac * 234.0).round() as usize;
+            let half_w = 275.0 - frac * 150.0;
+            let x0 = (CX - half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
+            let x1 = (CX + half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
+            if x1 > x0 {
+                fill_rect(buf, x0, y, x1 - x0, 4, col);
+            }
+        };
+        draw_crossbar(&mut fb, 0.28, 0xE53935);
+        draw_crossbar(&mut fb, 0.63, 0xFBC02D);
+
+        // Top dark HUD strip (static left badge & title; right telemetry drawn per frame)
+        fill_rect(&mut fb, 0, 0, CMU_W, 44, 0x10141C);
+        fill_circle_aa(&mut fb, 22.0, 22.0, 5.5, 0xE53935);
+        let title_w = draw_text_left(
+            &mut fb,
+            36,
+            14,
+            320,
+            "Reverse Camera",
+            TextStyle::bold(16.0, 0xF3F6FA),
+        );
+        draw_text_left(
+            &mut fb,
+            36 + title_w.round() as usize + 10,
+            15,
+            460,
+            "· DRM Failover",
+            TextStyle::regular(14.0, 0x9AA8BC),
+        );
+
+        // Bottom FMVSS 111 safety banner
+        fill_rect(&mut fb, 0, CMU_H - 36, CMU_W, 36, 0x10141C);
+        draw_text_centered(
+            &mut fb,
+            (0, CMU_H - 36, CMU_W, 36),
+            "Check surroundings for safety",
+            TextStyle::bold(16.5, 0xF5D042),
+        );
+
+        fb
+    })
+}
+
+/// Static pre-rendered `800×480` Reverse Camera No-Signal fail-safe frame (mirrors ADV7182 CVBS loss).
+fn cached_reverse_no_signal_frame() -> &'static [u32] {
+    static NO_SIG: OnceLock<Vec<u32>> = OnceLock::new();
+    NO_SIG.get_or_init(|| {
+        let mut fb = vec![0x0B0E14u32; CMU_W * CMU_H];
+        fill_rect(&mut fb, 0, 0, CMU_W, 48, 0x8B1D24);
+        fill_circle_aa(&mut fb, 26.0, 24.0, 5.5, 0xFFCDD2);
+        draw_text_left(
+            &mut fb,
+            42,
+            15,
+            CMU_W - 20,
+            "Reverse Camera Failover  ·  No Video Signal",
+            TextStyle::bold(17.0, 0xFFFFFF),
+        );
+
+        fill_rounded_rect(&mut fb, 170, 152, 460, 168, 16.0, 0x161922);
+        stroke_rounded_rect(&mut fb, 170, 152, 460, 168, 16.0, 1.5, 0xC02A33);
+        draw_text_centered(
+            &mut fb,
+            (170, 184, 460, 34),
+            "No Camera Signal",
+            TextStyle::bold(26.0, 0xFFCDD2),
+        );
+        draw_text_centered(
+            &mut fb,
+            (170, 236, 460, 28),
+            "ADV7182 CVBS input is not locked",
+            TextStyle::regular(16.0, 0xB8C4D4),
+        );
+        draw_text_centered(
+            &mut fb,
+            (170, 274, 460, 24),
+            "Check surroundings for safety",
+            TextStyle::bold(16.0, 0xF5D042),
+        );
+        fb
+    })
+}
+
 /// Render an authentic `800×480` simulated FMVSS 111 backup camera test card when `mzdd` owns
 /// `DRM_FAILOVER`.
 ///
@@ -645,130 +796,14 @@ fn draw_text_centered(
 pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
     // Camera signal loss fail-safe (mirrors real mzdd ADV7182 no-signal black screen).
     if snap.camera_sig_state == CameraSignalState::NoSignal as u8 {
-        fb[..CMU_W * CMU_H].fill(0x0B0E14);
-        fill_rect(fb, 0, 0, CMU_W, 48, 0x8B1D24);
-        fill_circle_aa(fb, 26.0, 24.0, 5.5, 0xFFCDD2);
-        draw_text_left(
-            fb,
-            42,
-            15,
-            CMU_W - 20,
-            "Reverse Camera Failover  ·  No Video Signal",
-            TextStyle::bold(17.0, 0xFFFFFF),
-        );
-
-        fill_rounded_rect(fb, 170, 152, 460, 168, 16.0, 0x161922);
-        stroke_rounded_rect(fb, 170, 152, 460, 168, 16.0, 1.5, 0xC02A33);
-        draw_text_centered(
-            fb,
-            (170, 184, 460, 34),
-            "No Camera Signal",
-            TextStyle::bold(26.0, 0xFFCDD2),
-        );
-        draw_text_centered(
-            fb,
-            (170, 236, 460, 28),
-            "ADV7182 CVBS input is not locked",
-            TextStyle::regular(16.0, 0xB8C4D4),
-        );
-        draw_text_centered(
-            fb,
-            (170, 274, 460, 24),
-            "Check surroundings for safety",
-            TextStyle::bold(16.0, 0xF5D042),
-        );
+        fb[..CMU_W * CMU_H].copy_from_slice(cached_reverse_no_signal_frame());
         return;
     }
 
-    // Full-width 7-bar SMPTE color calibration strip (spans cleanly edge-to-edge 0..800 px)
-    let bars: [u32; 7] = [
-        0xC0C0C0, 0xC4B428, 0x26B4BC, 0x28A83C, 0xA830A8, 0xB82E2E, 0x2B48B8,
-    ];
-    for (i, &col) in bars.iter().enumerate() {
-        let x0 = (i * CMU_W) / bars.len();
-        let x1 = ((i + 1) * CMU_W) / bars.len();
-        fill_rect(fb, x0, 44, x1 - x0, 124, col);
-    }
+    fb[..CMU_W * CMU_H].copy_from_slice(cached_reverse_base_frame());
 
-    // Lower simulated rear-view pavement gradient with subtle horizon divider
-    fill_rect(fb, 0, 168, CMU_W, 2, 0x10141C);
-    for y in 170..CMU_H {
-        let t = (y - 170) as u32;
-        let shade = 26 + (t * 34 / 310);
-        let row_col = (shade << 16) | ((shade + 3) << 8) | (shade + 8);
-        fill_rect(fb, 0, y, CMU_W, 1, row_col);
-    }
-    // Subtle road distance ticks
-    for &dy in &[220usize, 285, 365] {
-        fill_rect(fb, 120, dy, CMU_W - 240, 2, 0x454D5C);
-    }
-
-    // Static straight OEM Gen-1 perspective guidelines (Red = close, Yellow = mid, Green = far),
-    // smoothly anti-aliased along horizontal edges so rails have zero stair-stepping.
-    const CX: f32 = (CMU_W as f32) * 0.5;
-    const RAIL_HALF_W: f32 = 3.5;
-    for y in 211usize..=444 {
-        let step = 445 - y;
-        let frac = step as f32 / 234.0;
-        let half_w = 275.0 - frac * 150.0;
-        let col = if frac < 0.30 {
-            0xE53935 // Red danger zone (< 0.5 m)
-        } else if frac < 0.65 {
-            0xFBC02D // Yellow caution zone (~1.0 m)
-        } else {
-            0x43A047 // Green guidance zone (~2.0 m)
-        };
-        let row_off = y * CMU_W;
-        for side in [-1.0f32, 1.0f32] {
-            let center_x = CX + side * half_w;
-            let px0 = (center_x - RAIL_HALF_W - 1.5).floor().max(0.0) as usize;
-            let px1 = ((center_x + RAIL_HALF_W + 1.5).ceil() as usize).min(CMU_W);
-            for px in px0..px1 {
-                let d = (px as f32 + 0.5 - center_x).abs() - RAIL_HALF_W;
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov >= 1.0 {
-                    fb[row_off + px] = col;
-                } else if cov > 0.0 {
-                    fb[row_off + px] = blend_xrgb(fb[row_off + px], col, (cov * 255.0 + 0.5) as u8);
-                }
-            }
-        }
-    }
-
-    // Static horizontal zone crossbars at 0.5 m (red) and 1.2 m (yellow)
-    let draw_crossbar = |buf: &mut [u32], frac: f32, col: u32| {
-        let y = (445.0 - frac * 234.0).round() as usize;
-        let half_w = 275.0 - frac * 150.0;
-        let x0 = (CX - half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
-        let x1 = (CX + half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
-        if x1 > x0 {
-            fill_rect(buf, x0, y, x1 - x0, 4, col);
-        }
-    };
-    draw_crossbar(fb, 0.28, 0xE53935);
-    draw_crossbar(fb, 0.63, 0xFBC02D);
-
-    // Top dark HUD strip with anti-aliased proportional Inter typography
+    // Live right-hand HUD telemetry (only region that varies with camera signal / steering angle)
     let steer_deg = (f32::from(snap.steering_deg_x10) * 0.1).round() as i32;
-    fill_rect(fb, 0, 0, CMU_W, 44, 0x10141C);
-    fill_circle_aa(fb, 22.0, 22.0, 5.5, 0xE53935);
-    let title_w = draw_text_left(
-        fb,
-        36,
-        14,
-        320,
-        "Reverse Camera",
-        TextStyle::bold(16.0, 0xF3F6FA),
-    );
-    draw_text_left(
-        fb,
-        36 + title_w.round() as usize + 10,
-        15,
-        460,
-        "· DRM Failover",
-        TextStyle::regular(14.0, 0x9AA8BC),
-    );
-
     let sig_str = match snap.camera_sig_state {
         2 => "Locked",
         1 => "No Signal",
@@ -787,15 +822,6 @@ pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
         15,
         &hud_right,
         TextStyle::regular(14.5, 0x9AD8FF),
-    );
-
-    // Bottom FMVSS 111 safety banner
-    fill_rect(fb, 0, CMU_H - 36, CMU_W, 36, 0x10141C);
-    draw_text_centered(
-        fb,
-        (0, CMU_H - 36, CMU_W, 36),
-        "Check surroundings for safety",
-        TextStyle::bold(16.5, 0xF5D042),
     );
 }
 

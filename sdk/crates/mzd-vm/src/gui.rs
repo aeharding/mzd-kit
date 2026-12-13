@@ -37,8 +37,8 @@ use mzd_protocol::{
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const HEADER_H: f32 = 48.0;
@@ -60,6 +60,17 @@ const FPS_DECAY_DELAY: Duration = Duration::from_millis(1100);
 const FPS_MAX_SAMPLES: usize = 256;
 const RGBA_POOL_MAX_SLOTS: usize = 6;
 const SHM_POLL_INTERVAL: Duration = Duration::from_millis(4);
+/// Consecutive display frames arriving faster than this enter active-motion mode (switching the
+/// `800×480` blit to `Nearest` and coalescing HeaderBar/Telemetry counter text to ~6 Hz so
+/// `iced_tiny_skia` stays locked at 60 fps even at fractional HiDPI). `1 Hz` idle clock ticks
+/// (`1000 ms` apart) never enter motion mode and remain `FilterMethod::Linear` continuously.
+const MOTION_ENTER_WINDOW: Duration = Duration::from_millis(120);
+/// Once display frames pause for this duration, a single-shot wakeup restores `FilterMethod::Linear`
+/// and flushes exact final `Frame #N` / `State #N` counters.
+const MOTION_SETTLE_DELAY: Duration = Duration::from_millis(150);
+/// Minimum interval between HeaderBar (`Frame #N` / `fps`) & Telemetry (`State #N`) text redraws
+/// while actively streaming at high FPS, avoiding 60 Hz `cosmic-text` shaping and dual damage rects.
+const HUD_COALESCE_INTERVAL: Duration = Duration::from_millis(160);
 
 const FONT_REGULAR: Font = Font::DEFAULT;
 
@@ -490,35 +501,92 @@ impl FastInjector {
     }
 }
 
-/// Fingerprint of the last composed `800×480` display frame so idle updates allocate zero buffers.
+/// Minimal optical state affecting `apply_display_optics()` on Guest frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FrameCacheKey {
-    display_seq: u32,
-    state_seq: u32,
-    flags: u32,
-    steering_deg_x10: i16,
-    camera_sig_state: u8,
-    volume: u8,
-    max_volume: u8,
-    backlight_pct: u8,
+struct DisplayOpticsKey {
+    reverse: bool,
+    blanked: bool,
     scrim_alpha: u8,
-    battery_mv: u16,
+}
+
+impl DisplayOpticsKey {
+    fn from_state(s: &MzdStateShm) -> Self {
+        let blanked = s.has_flag(MzdFlags::SCREEN_OFF)
+            || s.has_flag(MzdFlags::STEALTH_DARK)
+            || (s.is_hal_ready() && s.backlight_pct == 0);
+        Self {
+            reverse: s.is_reverse(),
+            blanked,
+            scrim_alpha: s.scrim_alpha,
+        }
+    }
+}
+
+/// Mode-aware fingerprint of the composed `800×480` display frame.
+///
+/// Crucially, in `Guest` mode, unrelated `state.shm` changes (`state_seq`, volume, steering,
+/// non-zero backlight, gear, speed) do NOT invalidate the framebuffer or trigger redundant
+/// `1.5 MiB` RGBA uploads / fake FPS increments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameCacheKey {
+    ReverseFailover {
+        camera_sig_state: u8,
+        steering_deg: i32,
+    },
+    Guest {
+        display_seq: u32,
+        optics: DisplayOpticsKey,
+    },
+    Waiting {
+        night_mode: bool,
+        acc_on: bool,
+        volume: u8,
+        max_volume: u8,
+        backlight_pct: u8,
+        battery_mv: u16,
+        optics: DisplayOpticsKey,
+    },
 }
 
 impl FrameCacheKey {
     fn from_state(display_seq: u32, s: &MzdStateShm) -> Self {
-        Self {
-            display_seq,
-            state_seq: s.seq,
-            flags: s.flags,
-            steering_deg_x10: s.steering_deg_x10,
-            camera_sig_state: s.camera_sig_state,
-            volume: s.volume,
-            max_volume: s.max_volume,
-            backlight_pct: s.backlight_pct,
-            scrim_alpha: s.scrim_alpha,
-            battery_mv: s.battery_mv,
+        if s.is_drm_failover() {
+            let steering_deg = (f32::from(s.steering_deg_x10) * 0.1)
+                .round()
+                .clamp(-45.0, 45.0) as i32;
+            Self::ReverseFailover {
+                camera_sig_state: s.camera_sig_state,
+                steering_deg,
+            }
+        } else if display_seq != 0 {
+            Self::Guest {
+                display_seq,
+                optics: DisplayOpticsKey::from_state(s),
+            }
+        } else {
+            Self::Waiting {
+                night_mode: s.is_night_mode(),
+                acc_on: s.is_acc_on(),
+                volume: s.volume,
+                max_volume: s.max_volume,
+                backlight_pct: s.backlight_pct,
+                battery_mv: s.battery_mv,
+                optics: DisplayOpticsKey::from_state(s),
+            }
         }
+    }
+}
+
+/// Choose `FilterMethod::Linear` for crisp fractional-HiDPI Inter stems at rest (`1 Hz` clock,
+/// Reverse camera, settled UI) and `FilterMethod::Nearest` during active `>= 10 fps` bursts so
+/// `tiny-skia` software blitting uses `Stage::Gather` instead of 4-tap `Stage::Bilinear` (~2x
+/// lower CPU at `1.25x–1.5x` HiDPI).
+#[inline]
+pub(crate) const fn select_display_filter(high_rate_motion: bool) -> image::FilterMethod {
+    if high_rate_motion {
+        image::FilterMethod::Nearest
+    } else {
+        image::FilterMethod::Linear
     }
 }
 
@@ -681,12 +749,18 @@ pub(crate) fn perceptual_volume_fill(volume: u8, max_volume: u8) -> f32 {
 }
 
 /// Invisible transparent touch/scroll hit target stacked over the `800×480` CMU display image.
-/// Emits zero primitives so clicks never draw ripple overlays or trigger extra redraws.
-struct ScreenTouchOverlay;
+///
+/// Emits zero primitives (no click ripple) and forwards touch/scroll events directly over the
+/// shared non-blocking `FastInjector` without publishing `iced` `Message`s, eliminating redundant
+/// `125–1000 Hz` GUI `view()`/`layout()`/`present()` amplification during mouse drags.
+struct ScreenTouchOverlay {
+    injector: Arc<Mutex<FastInjector>>,
+}
 
 #[derive(Default)]
 struct ScreenOverlayState {
     dragging: bool,
+    last_pos: Option<(i16, i16)>,
     scroll_accum: f32,
 }
 
@@ -708,29 +782,70 @@ impl canvas::Program<Message> for ScreenTouchOverlay {
                 let local = cursor.position_in(bounds)?;
                 state.dragging = true;
                 let (x, y) = map_point_to_cmu(local, bounds.size());
-                Some(canvas::Action::publish(Message::ScreenTouchDown(x, y)).and_capture())
+                state.last_pos = Some((x, y));
+                if let Ok(mut inj) = self.injector.lock() {
+                    inj.send_inject(SimInject::Input(MzdInputEvent::touch(
+                        0,
+                        0,
+                        InputPhase::Down,
+                        x,
+                        y,
+                        0,
+                    )));
+                }
+                Some(canvas::Action::capture())
             }
             mouse::Event::CursorMoved { .. } if state.dragging => {
                 let pos = cursor.position()?;
                 let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
                 let (x, y) = map_point_to_cmu(local, bounds.size());
-                Some(canvas::Action::publish(Message::ScreenTouchMove(x, y)).and_capture())
+                if state.last_pos != Some((x, y)) {
+                    state.last_pos = Some((x, y));
+                    if let Ok(mut inj) = self.injector.lock() {
+                        inj.send_inject(SimInject::Input(MzdInputEvent::touch(
+                            0,
+                            0,
+                            InputPhase::Move,
+                            x,
+                            y,
+                            0,
+                        )));
+                    }
+                }
+                Some(canvas::Action::capture())
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) if state.dragging => {
                 state.dragging = false;
+                state.last_pos = None;
                 let local = cursor.position().map_or(Point::ORIGIN, |pos| {
                     Point::new(pos.x - bounds.x, pos.y - bounds.y)
                 });
                 let (x, y) = map_point_to_cmu(local, bounds.size());
-                Some(canvas::Action::publish(Message::ScreenTouchUp(x, y)).and_capture())
+                if let Ok(mut inj) = self.injector.lock() {
+                    inj.send_inject(SimInject::Input(MzdInputEvent::touch(
+                        0,
+                        0,
+                        InputPhase::Up,
+                        x,
+                        y,
+                        0,
+                    )));
+                }
+                Some(canvas::Action::capture())
             }
             mouse::Event::WheelScrolled { delta } if cursor.is_over(bounds) => {
                 let steps = accumulate_scroll_steps(&mut state.scroll_accum, delta);
-                if steps != 0 {
-                    Some(canvas::Action::publish(Message::CommanderRotary(steps)).and_capture())
-                } else {
-                    Some(canvas::Action::capture())
+                if steps != 0
+                    && let Ok(mut inj) = self.injector.lock()
+                {
+                    inj.send_inject(SimInject::Input(MzdInputEvent::rotary(
+                        0,
+                        RotaryId::Commander,
+                        steps,
+                        0,
+                    )));
                 }
+                Some(canvas::Action::capture())
             }
             _ => None,
         }
@@ -769,9 +884,6 @@ enum Message {
     FrameDrawn,
     SystemTheme(Mode),
     KeyEvent(keyboard::Event),
-    ScreenTouchDown(i16, i16),
-    ScreenTouchMove(i16, i16),
-    ScreenTouchUp(i16, i16),
     CommanderScroll(ScrollDelta),
     VolumeScroll(ScrollDelta),
     CommanderRotary(i16),
@@ -804,7 +916,7 @@ struct MzdVmGui {
     run_dir: PathBuf,
     guest_id: String,
     boot_at: Instant,
-    injector: FastInjector,
+    injector: Arc<Mutex<FastInjector>>,
     state_reader: Option<StateShmReader>,
     display_reader: Option<DisplayShmHost>,
     screen_xrgb: Vec<u32>,
@@ -814,12 +926,18 @@ struct MzdVmGui {
     last_source: FrameSource,
     fps_meter: FpsMeter,
     displayed_fps: u32,
+    last_frame_at: Option<Instant>,
+    high_rate_motion: bool,
+    hud_fps: u32,
+    hud_source: FrameSource,
+    hud_state_seq: u32,
+    last_hud_sync: Instant,
+    hud_dirty: bool,
     snap: MzdStateShm,
     healthy: bool,
     healthy_poll_counter: u8,
     cmd_scroll_accum: f32,
     vol_scroll_accum: f32,
-    touch_active: bool,
     shot_counter: u32,
     bench_shot_counter: u32,
     pending_bench_shot: bool,
@@ -855,7 +973,7 @@ impl MzdVmGui {
         let is_light = env_light_override.unwrap_or(false);
 
         let app = Self {
-            injector: FastInjector::new(&run_dir),
+            injector: Arc::new(Mutex::new(FastInjector::new(&run_dir))),
             run_dir,
             guest_id,
             boot_at,
@@ -868,12 +986,18 @@ impl MzdVmGui {
             last_source: source,
             fps_meter: FpsMeter::new(),
             displayed_fps: 0,
+            last_frame_at: None,
+            high_rate_motion: false,
+            hud_fps: 0,
+            hud_source: source,
+            hud_state_seq: snap.seq,
+            last_hud_sync: boot_at,
+            hud_dirty: false,
             snap,
             healthy,
             healthy_poll_counter: 0,
             cmd_scroll_accum: 0.0,
             vol_scroll_accum: 0.0,
-            touch_active: false,
             shot_counter: 0,
             bench_shot_counter: 0,
             pending_bench_shot: false,
@@ -898,26 +1022,83 @@ impl MzdVmGui {
         adwaita_theme(self.is_light)
     }
 
+    fn send_inject(&self, inj: SimInject) {
+        if let Ok(mut guard) = self.injector.lock() {
+            guard.send_inject(inj);
+        }
+    }
+
+    fn tap_button(&self, key: CarKey) {
+        if let Ok(mut guard) = self.injector.lock() {
+            guard.tap_button(key);
+        }
+    }
+
     /// Schedule the single earliest deadline (in monotonic ms since `boot_at`) when the UI needs
-    /// a timer wakeup (toast expiration or FPS decay to `0`). Stores `0` when completely idle so
-    /// `shm_watch_stream` never triggers redundant redraws.
+    /// a timer wakeup (toast expiration, motion settle back to `Linear`, coalesced HUD flush, or
+    /// FPS decay to `0`). Stores `0` when completely idle so `shm_watch_stream` never triggers
+    /// redundant redraws.
     fn sync_next_wake(&self) {
         let mut earliest: Option<Instant> = None;
-        if let Some((_, _, at)) = self.toast {
-            let deadline = at + TOAST_DURATION;
+        let mut push_deadline = |deadline: Instant| {
             earliest = Some(earliest.map_or(deadline, |cur| cur.min(deadline)));
+        };
+        if let Some((_, _, at)) = self.toast {
+            push_deadline(at + TOAST_DURATION);
         }
-        if self.displayed_fps > 0
+        if self.high_rate_motion
+            && let Some(at) = self.last_frame_at
+        {
+            push_deadline(at + MOTION_SETTLE_DELAY);
+        }
+        if self.hud_dirty {
+            push_deadline(self.last_hud_sync + HUD_COALESCE_INTERVAL);
+        }
+        if (self.displayed_fps > 0 || self.hud_fps > 0)
             && let Some(newest) = self.fps_meter.newest()
         {
-            let deadline = newest + FPS_DECAY_DELAY;
-            earliest = Some(earliest.map_or(deadline, |cur| cur.min(deadline)));
+            push_deadline(newest + FPS_DECAY_DELAY);
         }
         let wake_ms = earliest.map_or(0, |d| {
             let rel = d.saturating_duration_since(self.boot_at).as_millis();
             (rel.min(u128::from(u64::MAX)) as u64).max(1)
         });
         self.next_wake_ms.store(wake_ms, Ordering::Release);
+    }
+
+    fn sync_hud_counters(&mut self, now: Instant, force: bool) {
+        let source_kind_changed =
+            std::mem::discriminant(&self.hud_source) != std::mem::discriminant(&self.last_source);
+        let values_differ = self.hud_fps != self.displayed_fps
+            || self.hud_source != self.last_source
+            || self.hud_state_seq != self.snap.seq;
+        if force
+            || source_kind_changed
+            || !self.high_rate_motion
+            || now.saturating_duration_since(self.last_hud_sync) >= HUD_COALESCE_INTERVAL
+        {
+            self.hud_fps = self.displayed_fps;
+            self.hud_source = self.last_source;
+            self.hud_state_seq = self.snap.seq;
+            self.last_hud_sync = now;
+            self.hud_dirty = false;
+        } else if values_differ {
+            self.hud_dirty = true;
+        }
+    }
+
+    fn record_display_frame(&mut self, now: Instant, key: FrameCacheKey, source: FrameSource) {
+        self.last_source = source;
+        let rgba_bytes = self.rgba_pool.encode_xrgb(&self.screen_xrgb);
+        self.display_handle = image::Handle::from_rgba(CMU_W as u32, CMU_H as u32, rgba_bytes);
+        self.last_frame_key = Some(key);
+        if let Some(prev) = self.last_frame_at
+            && now.saturating_duration_since(prev) <= MOTION_ENTER_WINDOW
+        {
+            self.high_rate_motion = true;
+        }
+        self.last_frame_at = Some(now);
+        self.displayed_fps = self.fps_meter.record(now);
     }
 
     fn title(&self) -> String {
@@ -931,7 +1112,9 @@ impl MzdVmGui {
 
     fn poll_shm_and_refresh_display(&mut self) {
         let now = Instant::now();
-        self.injector.drain();
+        if let Ok(mut guard) = self.injector.lock() {
+            guard.drain();
+        }
 
         if self.state_reader.is_none() {
             let p = endpoint_path(&self.run_dir, STATE_SHM_FILE);
@@ -973,14 +1156,18 @@ impl MzdVmGui {
                 &snap,
                 &mut self.screen_xrgb,
             );
-            self.last_source = source;
-            let rgba_bytes = self.rgba_pool.encode_xrgb(&self.screen_xrgb);
-            self.display_handle = image::Handle::from_rgba(CMU_W as u32, CMU_H as u32, rgba_bytes);
-            self.last_frame_key = Some(key);
-            self.displayed_fps = self.fps_meter.record(now);
+            self.record_display_frame(now, key, source);
         } else {
             self.displayed_fps = self.fps_meter.prune(now);
+            if self.high_rate_motion
+                && self
+                    .last_frame_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= MOTION_SETTLE_DELAY)
+            {
+                self.high_rate_motion = false;
+            }
         }
+        self.sync_hud_counters(now, false);
         self.sync_next_wake();
     }
 
@@ -1009,7 +1196,7 @@ impl MzdVmGui {
     }
 
     fn apply_reverse(&mut self, engaged: bool) {
-        self.injector.send_inject(SimInject::Reverse {
+        self.send_inject(SimInject::Reverse {
             engaged,
             source: ReverseSource::Sim,
         });
@@ -1028,7 +1215,7 @@ impl MzdVmGui {
     }
 
     fn apply_night(&mut self, night_mode: bool) {
-        self.injector.send_inject(SimInject::Illumination {
+        self.send_inject(SimInject::Illumination {
             night_mode,
             dimmer_level: if night_mode { 30 } else { 80 },
         });
@@ -1043,7 +1230,7 @@ impl MzdVmGui {
     }
 
     fn apply_acc(&mut self, on: bool) {
-        self.injector.send_inject(SimInject::Acc {
+        self.send_inject(SimInject::Acc {
             on,
             ignition: if on {
                 IgnitionState::Run
@@ -1071,7 +1258,7 @@ impl MzdVmGui {
             2 => CameraSignalState::NoSignal,
             _ => CameraSignalState::Unknown,
         };
-        self.injector.send_inject(SimInject::CameraSignal {
+        self.send_inject(SimInject::CameraSignal {
             signal: next,
             standard: VideoStandard::Ntsc,
             power_good: next == CameraSignalState::Locked,
@@ -1087,40 +1274,62 @@ impl MzdVmGui {
 
     fn set_steering_deg(&mut self, deg: i32) {
         let clamped = deg.clamp(-45, 45);
+        let cur_deg = (f32::from(self.snap.steering_deg_x10) * 0.1)
+            .round()
+            .clamp(-45.0, 45.0) as i32;
+        if clamped == cur_deg {
+            return;
+        }
         let steer_x10 = (clamped * 10) as i16;
+        self.snap.steering_deg_x10 = steer_x10;
         let gear = VehicleGear::try_from(self.snap.gear).unwrap_or(VehicleGear::Park);
-        self.injector.send_inject(SimInject::Vehicle {
+        self.send_inject(SimInject::Vehicle {
             speed_kph_x10: self.snap.speed_kph_x10,
             steering_deg_x10: steer_x10,
             gear,
             parking_brake: self.snap.has_flag(MzdFlags::PARKING_BRAKE),
         });
+        // Optimistically update the Reverse Camera HUD right on the drag frame so dragging the
+        // Steering slider tracks at 60 fps and skips duplicate recomposition when state.shm echoes.
+        if self.snap.is_drm_failover() {
+            let now = Instant::now();
+            let key = FrameCacheKey::from_state(0, &self.snap);
+            if self.last_frame_key != Some(key) {
+                let source = compose_from_snapshot(
+                    &self.run_dir,
+                    self.display_reader.as_ref(),
+                    &self.snap,
+                    &mut self.screen_xrgb,
+                );
+                self.record_display_frame(now, key, source);
+                self.sync_hud_counters(now, false);
+                self.sync_next_wake();
+            }
+        }
     }
 
     fn send_commander_rotary(&mut self, delta: i16) {
         if delta == 0 {
             return;
         }
-        self.injector
-            .send_inject(SimInject::Input(MzdInputEvent::rotary(
-                0,
-                RotaryId::Commander,
-                delta,
-                0,
-            )));
+        self.send_inject(SimInject::Input(MzdInputEvent::rotary(
+            0,
+            RotaryId::Commander,
+            delta,
+            0,
+        )));
     }
 
     fn send_volume_rotary(&mut self, delta: i16) {
         if delta == 0 {
             return;
         }
-        self.injector
-            .send_inject(SimInject::Input(MzdInputEvent::rotary(
-                0,
-                RotaryId::Volume,
-                delta,
-                0,
-            )));
+        self.send_inject(SimInject::Input(MzdInputEvent::rotary(
+            0,
+            RotaryId::Volume,
+            delta,
+            0,
+        )));
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1148,43 +1357,6 @@ impl MzdVmGui {
                     return self.update(mapped);
                 }
             }
-            Message::ScreenTouchDown(x, y) => {
-                self.touch_active = true;
-                self.injector
-                    .send_inject(SimInject::Input(MzdInputEvent::touch(
-                        0,
-                        0,
-                        InputPhase::Down,
-                        x,
-                        y,
-                        0,
-                    )));
-            }
-            Message::ScreenTouchMove(x, y) => {
-                if self.touch_active {
-                    self.injector
-                        .send_inject(SimInject::Input(MzdInputEvent::touch(
-                            0,
-                            0,
-                            InputPhase::Move,
-                            x,
-                            y,
-                            0,
-                        )));
-                }
-            }
-            Message::ScreenTouchUp(x, y) => {
-                self.touch_active = false;
-                self.injector
-                    .send_inject(SimInject::Input(MzdInputEvent::touch(
-                        0,
-                        0,
-                        InputPhase::Up,
-                        x,
-                        y,
-                        0,
-                    )));
-            }
             Message::CommanderScroll(delta) => {
                 let steps = accumulate_scroll_steps(&mut self.cmd_scroll_accum, delta);
                 self.send_commander_rotary(steps);
@@ -1196,11 +1368,11 @@ impl MzdVmGui {
             Message::CommanderRotary(delta) => self.send_commander_rotary(delta),
             Message::VolumeRotary(delta) => self.send_volume_rotary(delta),
             Message::ButtonTap(key, label) => {
-                self.injector.tap_button(key);
+                self.tap_button(key);
                 self.set_toast(label, ToastTone::Info);
             }
             Message::MuteTap => {
-                self.injector.tap_button(CarKey::SwcMute);
+                self.tap_button(CarKey::SwcMute);
                 self.set_toast("Toggled audio mute", ToastTone::Info);
             }
             Message::SetReverse(engaged) => self.apply_reverse(engaged),
@@ -1217,6 +1389,8 @@ impl MzdVmGui {
             }
             Message::SaveScreenshot => self.save_hotkey_screenshot(),
             Message::SaveBenchScreenshot => {
+                self.high_rate_motion = false;
+                self.sync_hud_counters(Instant::now(), true);
                 self.pending_bench_shot = true;
             }
             Message::BenchScreenshotCaptured(shot) => {
@@ -1315,7 +1489,7 @@ impl MzdVmGui {
     }
 
     fn view_headerbar(&self, tok: NativeTokens) -> Element<'_, Message> {
-        let (src_label, src_fg, src_bg) = match self.last_source {
+        let (src_label, src_fg, src_bg) = match self.hud_source {
             FrameSource::Guest(seq) => (
                 format!("Frame #{}", guest_frame_number(seq)),
                 tok.text_muted,
@@ -1327,15 +1501,15 @@ impl MzdVmGui {
             FrameSource::Waiting => ("Standby".to_string(), tok.text_muted, tok.pill_neutral_bg),
         };
 
-        let (fps_fg, fps_bg) = if self.displayed_fps >= 50 {
+        let (fps_fg, fps_bg) = if self.hud_fps >= 50 {
             (tok.success_fg, tok.success_bg)
-        } else if self.displayed_fps > 0 {
+        } else if self.hud_fps > 0 {
             (tok.text, tok.pill_neutral_bg)
         } else {
             (tok.text_muted, tok.pill_neutral_bg)
         };
         let fps_pill = container(
-            text(format!("{} fps", self.displayed_fps))
+            text(format!("{} fps", self.hud_fps))
                 .size(11.5)
                 .font(FONT_SEMIBOLD)
                 .wrapping(text::Wrapping::None)
@@ -1399,11 +1573,13 @@ impl MzdVmGui {
             .width(Length::Fixed(DISPLAY_W))
             .height(Length::Fixed(DISPLAY_H))
             .content_fit(ContentFit::Fill)
-            .filter_method(image::FilterMethod::Linear);
+            .filter_method(select_display_filter(self.high_rate_motion));
 
-        let touch_overlay = canvas(ScreenTouchOverlay)
-            .width(Length::Fixed(DISPLAY_W))
-            .height(Length::Fixed(DISPLAY_H));
+        let touch_overlay = canvas(ScreenTouchOverlay {
+            injector: Arc::clone(&self.injector),
+        })
+        .width(Length::Fixed(DISPLAY_W))
+        .height(Length::Fixed(DISPLAY_H));
 
         container(stack![screen_img, touch_overlay])
             .padding(DISPLAY_BEZEL_PAD)
@@ -1475,7 +1651,7 @@ impl MzdVmGui {
             .font(FONT_MEDIUM)
             .color(tok.text_muted),
             space::horizontal(),
-            text(format!("State #{}", self.snap.seq))
+            text(format!("State #{}", self.hud_state_seq))
                 .size(12.0)
                 .font(FONT_REGULAR)
                 .color(tok.text_muted),
@@ -2131,6 +2307,38 @@ mod tests {
         assert_eq!(guest_frame_number(2), 1);
         assert_eq!(guest_frame_number(36), 18);
         assert_eq!(guest_frame_number(120), 60);
+    }
+
+    #[test]
+    fn frame_cache_key_ignores_unrelated_state_changes_in_guest_mode() {
+        let mut s1 = MzdStateShm {
+            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY,
+            seq: 10,
+            volume: 20,
+            backlight_pct: 50,
+            steering_deg_x10: 0,
+            ..MzdStateShm::default()
+        };
+        let k1 = FrameCacheKey::from_state(42, &s1);
+
+        // Changing volume, state_seq, steering, or non-zero backlight must NOT invalidate
+        // the Guest framebuffer cache when display.shm seq is unchanged.
+        s1.seq = 11;
+        s1.volume = 35;
+        s1.backlight_pct = 80;
+        s1.steering_deg_x10 = 180;
+        assert_eq!(FrameCacheKey::from_state(42, &s1), k1);
+
+        // A new display.shm frame or screen-off/scrim change MUST invalidate it.
+        assert_ne!(FrameCacheKey::from_state(44, &s1), k1);
+        s1.scrim_alpha = 64;
+        assert_ne!(FrameCacheKey::from_state(42, &s1), k1);
+    }
+
+    #[test]
+    fn adaptive_display_filter_uses_linear_at_rest_and_nearest_during_motion() {
+        assert_eq!(select_display_filter(false), image::FilterMethod::Linear);
+        assert_eq!(select_display_filter(true), image::FilterMethod::Nearest);
     }
 
     #[test]

@@ -42,9 +42,12 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Keep desktop `mzd-vm --gui` software blitting fast under `--release` (host-only crates;
-# zero effect on ARMv7 Layer-1 or Guest `opt-level = "z"` binaries).
+# Keep desktop `mzd-vm --gui` software HiDPI rendering fast under `--release` (strictly host-only
+# crates; zero effect on ARMv7 Layer-1 or Guest `opt-level = "z"` binaries).
 [profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
 opt-level = 3
 
 [profile.release.package.iced_tiny_skia]
@@ -53,45 +56,128 @@ opt-level = 3
 [profile.release.package.iced_graphics]
 opt-level = 3
 
+[profile.release.package.iced_core]
+opt-level = 3
+
+[profile.release.package.iced_widget]
+opt-level = 3
+
+[profile.release.package.iced_runtime]
+opt-level = 3
+
+[profile.release.package.iced_winit]
+opt-level = 3
+
+[profile.release.package.softbuffer]
+opt-level = 3
+
 [profile.release.package.image]
 opt-level = 3
 
-# Keep `mzd-vm --gui` + `hello-cmu` software HiDPI rendering silky 60 fps even under `cargo run` (dev profile).
+[profile.release.package.cosmic-text]
+opt-level = 3
+
+[profile.release.package.swash]
+opt-level = 3
+
+[profile.release.package.harfrust]
+opt-level = 3
+
+[profile.release.package.skrifa]
+opt-level = 3
+
+[profile.release.package.read-fonts]
+opt-level = 3
+
+[profile.release.package.zeno]
+opt-level = 3
+
+[profile.release.package.kurbo]
+opt-level = 3
+
+[profile.release.package.bytemuck]
+opt-level = 3
+
+[profile.release.package.mzd-vm]
+opt-level = 3
+
+# Keep `mzd-vm --gui` + `hello-cmu` software HiDPI rendering silky 60 fps even under `cargo run`
+# (dev profile) by optimizing third-party deps (eliminating per-pixel debug/overflow checks inside
+# `tiny-skia` / `iced_tiny_skia` / `cosmic-text`) while keeping workspace debug assertions intact.
+[profile.dev.package."*"]
+opt-level = 2
+debug-assertions = false
+overflow-checks = false
+
 [profile.dev.package.tiny-skia]
 opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.iced_tiny_skia]
 opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.iced_graphics]
 opt-level = 3
-
-[profile.dev.package.iced_core]
-opt-level = 2
-
-[profile.dev.package.iced_widget]
-opt-level = 2
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.softbuffer]
 opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.image]
 opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.cosmic-text]
 opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.swash]
 opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.harfrust]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.skrifa]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.read-fonts]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.bytemuck]
 opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.ab_glyph]
 opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.ab_glyph_rasterizer]
 opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.mzd-protocol]
 opt-level = 2

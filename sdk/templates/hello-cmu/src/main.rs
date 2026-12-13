@@ -14,10 +14,11 @@
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use mzd_display::{Display, DisplayError};
 use mzd_protocol::{
-    endpoint_path, runtime_dir, AckStatus, AudioStream, CarKey, DrmYieldReason, HalClient,
-    HalCommand, HalEvent, HalFrame, InputClient, InputKind, InputPhase, MzdFlags, MzdInputEvent,
-    MzdStateShm, ProtocolError, RadioBand, RotaryId, StateShmReader, DISPLAY_SHM_HEIGHT,
-    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH, HAL_SOCK_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
+    endpoint_path, runtime_dir, AckStatus, AudioStream, CameraSignalState, CarKey, DrmYieldReason,
+    HalClient, HalCommand, HalEvent, HalFrame, InputClient, InputKind, InputPhase, MzdFlags,
+    MzdInputEvent, MzdStateShm, ProtocolError, RadioBand, RotaryId, StateShmReader,
+    DISPLAY_SHM_HEIGHT, DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH, HAL_SOCK_FILE, INPUT_SOCK_FILE,
+    STATE_SHM_FILE,
 };
 use std::collections::HashMap;
 use std::io;
@@ -51,6 +52,29 @@ const ISO15008_MIN_TEXT_PX: usize = 22;
 const MUTED_SLATE_XRGB: u32 = 0x94A3B8;
 /// Hard cap on cached anti-aliased glyph masks (`docs/HARDWARE_GUIDANCE.md` §3).
 const MAX_CACHED_GLYPHS: usize = 512;
+/// Swipeable horizontal carousel configuration (Page 0: Media & Sliders, Page 1: Vehicle, Page 2: Stage).
+const CAROUSEL_PAGES: usize = 3;
+const CAROUSEL_TOP_Y: i32 = 74;
+const CAROUSEL_BOT_Y: i32 = 378;
+const CAROUSEL_SPRING_K: f32 = 280.0;
+const CAROUSEL_SPRING_DAMP: f32 = 33.5; // critically damped (~2 * sqrt(280))
+const STAGE_SPRING_K: f32 = 260.0;
+const STAGE_SPRING_DAMP: f32 = 32.0;
+
+/// Page 0 slider & Page 2 cabin pad geometry (`800×480` CMU logical coordinates).
+const SLIDER_X: i32 = 428;
+const SLIDER_W: i32 = 332;
+const VOL_BAR_Y: i32 = 128;
+const BL_BAR_Y: i32 = 206;
+const SLIDER_H: i32 = 24;
+const STAGE_PAD_X: i32 = 44;
+const STAGE_PAD_Y: i32 = 98;
+const STAGE_PAD_W: i32 = 396;
+const STAGE_PAD_H: i32 = 256;
+const STAGE_CENTER_BTN_X: i32 = 504;
+const STAGE_CENTER_BTN_Y: i32 = 294;
+const STAGE_CENTER_BTN_W: i32 = 252;
+const STAGE_CENTER_BTN_H: i32 = 58;
 
 /// Embedded SIL OFL-1.1 Inter proportional sans-serif faces (pure-Rust `ab_glyph`, zero C deps).
 const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
@@ -165,18 +189,22 @@ impl FontEngine {
         width
     }
 
-    fn draw_text(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_i32(
         &self,
         pixels: &mut [u32],
-        x: usize,
-        top_y: usize,
-        max_x: usize,
+        x: i32,
+        top_y: i32,
+        min_x: i32,
+        max_x: i32,
         text: &str,
         style: TextStyle,
     ) -> f32 {
-        const W: usize = DISPLAY_SHM_WIDTH as usize;
-        const H: usize = DISPLAY_SHM_HEIGHT as usize;
-        if x >= max_x || max_x == 0 {
+        const W: i32 = DISPLAY_SHM_WIDTH as i32;
+        const H: i32 = DISPLAY_SHM_HEIGHT as i32;
+        let clip_min = min_x.clamp(0, W);
+        let clip_max = max_x.clamp(0, W);
+        if clip_min >= clip_max || x >= clip_max {
             return 0.0;
         }
         let (font, _) = self.face(style.weight);
@@ -184,7 +212,7 @@ impl FontEngine {
         let cap_px_x10 = (clamped_cap * 10.0).round() as u16;
         let scaled = font.as_scaled(scale);
         let baseline_y = top_y as f32 + clamped_cap;
-        let max_x_f = max_x.min(W) as f32;
+        let max_x_f = max_x as f32;
 
         let mut cache = self.cache.lock().expect("font glyph cache poisoned");
         let mut pen_x = x as f32;
@@ -212,28 +240,30 @@ impl FontEngine {
             if glyph.width > 0 && glyph.height > 0 {
                 let gx0 = pen_x.round() as i32 + glyph.offset_x;
                 let gy0 = baseline_y.round() as i32 + glyph.offset_y;
-                for row in 0..glyph.height {
-                    let dy = gy0 + row as i32;
-                    if dy < 0 || dy >= H as i32 {
-                        continue;
-                    }
-                    let row_off = (dy as usize) * W;
-                    let src_row = row * glyph.width;
-                    for col_i in 0..glyph.width {
-                        let a = glyph.alpha[src_row + col_i];
-                        if a == 0 {
+                if gx0 + glyph.width as i32 > clip_min && gx0 < clip_max {
+                    for row in 0..glyph.height {
+                        let dy = gy0 + row as i32;
+                        if !(0..H).contains(&dy) {
                             continue;
                         }
-                        let dx = gx0 + col_i as i32;
-                        if dx < 0 || dx >= max_x.min(W) as i32 {
-                            continue;
+                        let row_off = (dy as usize) * (W as usize);
+                        let src_row = row * glyph.width;
+                        for col_i in 0..glyph.width {
+                            let a = glyph.alpha[src_row + col_i];
+                            if a == 0 {
+                                continue;
+                            }
+                            let dx = gx0 + col_i as i32;
+                            if dx < clip_min || dx >= clip_max {
+                                continue;
+                            }
+                            let idx = row_off + dx as usize;
+                            pixels[idx] = if a == 255 {
+                                style.color
+                            } else {
+                                blend_xrgb(pixels[idx], style.color, a)
+                            };
                         }
-                        let idx = row_off + dx as usize;
-                        pixels[idx] = if a == 255 {
-                            style.color
-                        } else {
-                            blend_xrgb(pixels[idx], style.color, a)
-                        };
                     }
                 }
             }
@@ -241,6 +271,18 @@ impl FontEngine {
             prev_gid = Some(gid);
         }
         (pen_x - x as f32).max(0.0)
+    }
+
+    fn draw_text(
+        &self,
+        pixels: &mut [u32],
+        x: usize,
+        top_y: usize,
+        max_x: usize,
+        text: &str,
+        style: TextStyle,
+    ) -> f32 {
+        self.draw_text_i32(pixels, x as i32, top_y as i32, 0, max_x as i32, text, style)
     }
 }
 
@@ -289,6 +331,15 @@ fn rasterize_glyph(font: &FontRef<'_>, scale: PxScale, ch: char) -> CachedGlyph 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveGesture {
+    None,
+    VolumeSlider,
+    BacklightSlider,
+    StagePad,
+    CarouselSwipe,
+}
+
 /// Live dashboard state rendered via `mzd_display::Display` (both `mzd-vm` and Mazda3 7" LVDS).
 struct DashboardState {
     started: Instant,
@@ -297,18 +348,118 @@ struct DashboardState {
     station: String,
     last_input: String,
     frame_count: u32,
+    // Swipeable 3-page carousel with 1:1 finger tracking + 60 fps critically-damped spring settle.
+    carousel_pos: f32,
+    carousel_vel: f32,
+    target_page: usize,
+    // Directly touch-draggable Volume & Backlight slider fractional override while dragging.
+    vol_drag_frac: Option<f32>,
+    vol_drag_level: Option<u8>,
+    bl_drag_frac: Option<f32>,
+    bl_drag_pct: Option<u8>,
+    // Page 2 Bose Balance/Fader 2D draggable cabin puck (`-1.0..=1.0` in both axes).
+    stage_x: f32,
+    stage_y: f32,
+    stage_vx: f32,
+    stage_vy: f32,
+    stage_centering: bool,
+    // Active touch gesture tracking.
+    gesture: ActiveGesture,
+    drag_start_x: i16,
+    drag_start_pos: f32,
+    drag_start_page: usize,
+    last_drag_x: i16,
+    last_drag_at: Instant,
+    swipe_vel: f32,
+    last_anim_at: Instant,
 }
 
 impl Default for DashboardState {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
-            started: Instant::now(),
+            started: now,
             band: RadioBand::Fm,
             freq_khz: 89_900,
             station: "MZD-FM".to_string(),
-            last_input: "Ready — turn dial or tap screen".to_string(),
+            last_input: "Swipe pages or drag Volume / Backlight".to_string(),
             frame_count: 0,
+            carousel_pos: 0.0,
+            carousel_vel: 0.0,
+            target_page: 0,
+            vol_drag_frac: None,
+            vol_drag_level: None,
+            bl_drag_frac: None,
+            bl_drag_pct: None,
+            stage_x: 0.0,
+            stage_y: 0.0,
+            stage_vx: 0.0,
+            stage_vy: 0.0,
+            stage_centering: false,
+            gesture: ActiveGesture::None,
+            drag_start_x: 0,
+            drag_start_pos: 0.0,
+            drag_start_page: 0,
+            last_drag_x: 0,
+            last_drag_at: now,
+            swipe_vel: 0.0,
+            last_anim_at: now,
         }
+    }
+}
+
+impl DashboardState {
+    fn is_animating(&self) -> bool {
+        let carousel_moving = self.gesture != ActiveGesture::CarouselSwipe
+            && ((self.carousel_pos - self.target_page as f32).abs() > 0.0005
+                || self.carousel_vel.abs() > 0.002);
+        carousel_moving || self.stage_centering
+    }
+
+    /// Advance 60 fps critically-damped spring animations by `dt` seconds.
+    /// Snaps cleanly to exact resting targets once settled so idle CPU returns to ~0%.
+    fn step_animations(&mut self, dt: f32) {
+        let dt = dt.clamp(0.001, 0.033);
+        if self.gesture != ActiveGesture::CarouselSwipe {
+            let target = self.target_page as f32;
+            let disp = self.carousel_pos - target;
+            if disp.abs() <= 0.0005 && self.carousel_vel.abs() <= 0.002 {
+                self.carousel_pos = target;
+                self.carousel_vel = 0.0;
+            } else {
+                let acc = -CAROUSEL_SPRING_K * disp - CAROUSEL_SPRING_DAMP * self.carousel_vel;
+                self.carousel_vel += acc * dt;
+                self.carousel_pos += self.carousel_vel * dt;
+                if (self.carousel_pos - target).abs() <= 0.0005 && self.carousel_vel.abs() <= 0.01 {
+                    self.carousel_pos = target;
+                    self.carousel_vel = 0.0;
+                }
+            }
+        }
+        if self.stage_centering {
+            let ax = -STAGE_SPRING_K * self.stage_x - STAGE_SPRING_DAMP * self.stage_vx;
+            let ay = -STAGE_SPRING_K * self.stage_y - STAGE_SPRING_DAMP * self.stage_vy;
+            self.stage_vx += ax * dt;
+            self.stage_vy += ay * dt;
+            self.stage_x += self.stage_vx * dt;
+            self.stage_y += self.stage_vy * dt;
+            if self.stage_x.abs() <= 0.002
+                && self.stage_y.abs() <= 0.002
+                && self.stage_vx.abs() <= 0.01
+                && self.stage_vy.abs() <= 0.01
+            {
+                self.stage_x = 0.0;
+                self.stage_y = 0.0;
+                self.stage_vx = 0.0;
+                self.stage_vy = 0.0;
+                self.stage_centering = false;
+            }
+        }
+    }
+
+    fn set_target_page(&mut self, page: usize, now: Instant) {
+        self.target_page = page.min(CAROUSEL_PAGES - 1);
+        self.last_anim_at = now;
     }
 }
 
@@ -323,12 +474,20 @@ struct RenderFingerprint {
     backlight_pct: u8,
     gear: u8,
     speed_kph_x10: u16,
+    steering_deg_x10: i16,
+    camera_sig_state: u8,
     state_seq: u32,
     band: RadioBand,
     freq_khz: u32,
     station: String,
     last_input: String,
     elapsed_secs: u64,
+    carousel_px: i32,
+    vol_drag_px: i16,
+    bl_drag_px: i16,
+    stage_x_px: i16,
+    stage_y_px: i16,
+    gesture: ActiveGesture,
 }
 
 impl RenderFingerprint {
@@ -341,12 +500,24 @@ impl RenderFingerprint {
             backlight_pct: snap.backlight_pct,
             gear: snap.gear,
             speed_kph_x10: snap.speed_kph_x10,
+            steering_deg_x10: snap.steering_deg_x10,
+            camera_sig_state: snap.camera_sig_state,
             state_seq: snap.seq,
             band: ui.band,
             freq_khz: ui.freq_khz,
             station: ui.station.clone(),
             last_input: ui.last_input.clone(),
             elapsed_secs: ui.started.elapsed().as_secs(),
+            carousel_px: (ui.carousel_pos * DISPLAY_SHM_WIDTH as f32).round() as i32,
+            vol_drag_px: ui
+                .vol_drag_frac
+                .map_or(-1, |f| (f * SLIDER_W as f32).round() as i16),
+            bl_drag_px: ui
+                .bl_drag_frac
+                .map_or(-1, |f| (f * SLIDER_W as f32).round() as i16),
+            stage_x_px: (ui.stage_x * 200.0).round() as i16,
+            stage_y_px: (ui.stage_y * 200.0).round() as i16,
+            gesture: ui.gesture,
         }
     }
 }
@@ -633,73 +804,9 @@ fn fill_rounded_rect(
     radius: f32,
     col: u32,
 ) {
-    const W: usize = DISPLAY_SHM_WIDTH as usize;
-    const H: usize = DISPLAY_SHM_HEIGHT as usize;
-    if rw == 0 || rh == 0 {
-        return;
-    }
-    let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5).max(0.0);
-    let x0 = x.min(W);
-    let y0 = y.min(H);
-    let x1 = x.saturating_add(rw).min(W);
-    let y1 = y.saturating_add(rh).min(H);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    if r <= 0.5 {
-        fill_rect(pixels, x, y, rw, rh, col);
-        return;
-    }
-
-    let cx = x as f32 + rw as f32 * 0.5;
-    let cy = y as f32 + rh as f32 * 0.5;
-    let hx = rw as f32 * 0.5 - r;
-    let hy = rh as f32 * 0.5 - r;
-    let r_ceil = (r.ceil() as usize).saturating_add(1);
-    let mid_y0 = y.saturating_add(r_ceil).min(y1);
-    let mid_y1 = y
-        .saturating_add(rh)
-        .saturating_sub(r_ceil)
-        .max(mid_y0)
-        .min(y1);
-    let mid_x0 = x.saturating_add(r_ceil).min(x1);
-    let mid_x1 = x
-        .saturating_add(rw)
-        .saturating_sub(r_ceil)
-        .max(mid_x0)
-        .min(x1);
-
-    for py in y0..y1 {
-        let row_off = py * W;
-        if py >= mid_y0 && py < mid_y1 {
-            pixels[row_off + x0..row_off + x1].fill(col);
-            continue;
-        }
-        let fy = py as f32 + 0.5;
-        if mid_x0 < mid_x1 {
-            pixels[row_off + mid_x0..row_off + mid_x1].fill(col);
-        }
-        for px in x0..mid_x0 {
-            let d = rounded_rect_sdf(px as f32 + 0.5, fy, cx, cy, hx, hy, r);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov >= 1.0 {
-                pixels[row_off + px] = col;
-            } else if cov > 0.0 {
-                let a = (cov * 255.0 + 0.5) as u8;
-                pixels[row_off + px] = blend_xrgb(pixels[row_off + px], col, a);
-            }
-        }
-        for px in mid_x1..x1 {
-            let d = rounded_rect_sdf(px as f32 + 0.5, fy, cx, cy, hx, hy, r);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov >= 1.0 {
-                pixels[row_off + px] = col;
-            } else if cov > 0.0 {
-                let a = (cov * 255.0 + 0.5) as u8;
-                pixels[row_off + px] = blend_xrgb(pixels[row_off + px], col, a);
-            }
-        }
-    }
+    fill_rounded_rect_i32(
+        pixels, x as i32, y as i32, rw as i32, rh as i32, radius, col,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -713,47 +820,175 @@ fn stroke_rounded_rect(
     stroke_w: f32,
     col: u32,
 ) {
-    const W: usize = DISPLAY_SHM_WIDTH as usize;
-    const H: usize = DISPLAY_SHM_HEIGHT as usize;
-    if rw == 0 || rh == 0 || stroke_w <= 0.0 {
+    stroke_rounded_rect_i32(
+        pixels, x as i32, y as i32, rw as i32, rh as i32, radius, stroke_w, col,
+    );
+}
+
+/// Perceptual volume bar fill (`docs/mazda-ux-invariants.md` §1): `norm.powf(0.68)`.
+fn perceptual_volume_fill(volume: u8, max_volume: u8) -> f32 {
+    let max_v = f32::from(max_volume.max(1));
+    let norm = (f32::from(volume) / max_v).clamp(0.0, 1.0);
+    if norm <= 0.0 {
+        0.0
+    } else if norm >= 1.0 {
+        1.0
+    } else {
+        norm.powf(0.68)
+    }
+}
+
+/// Inverse of `perceptual_volume_fill` so touch-dragging the Volume bar keeps the thumb
+/// 1:1 glued directly under the finger across `0..=max_volume`.
+fn volume_from_bar_frac(vis_frac: f32, max_volume: u8) -> u8 {
+    let f = vis_frac.clamp(0.0, 1.0);
+    if f <= 0.0 {
+        return 0;
+    }
+    if f >= 1.0 {
+        return max_volume;
+    }
+    let norm = f.powf(1.0 / 0.68).clamp(0.0, 1.0);
+    (norm * f32::from(max_volume))
+        .round()
+        .clamp(0.0, f32::from(max_volume)) as u8
+}
+
+fn fill_rect_i32(pixels: &mut [u32], x: i32, y: i32, rw: i32, rh: i32, col: u32) {
+    const W: i32 = DISPLAY_SHM_WIDTH as i32;
+    const H: i32 = DISPLAY_SHM_HEIGHT as i32;
+    if rw <= 0 || rh <= 0 {
         return;
     }
-    let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5).max(0.0);
-    let x0 = x.min(W);
-    let y0 = y.min(H);
-    let x1 = x.saturating_add(rw).min(W);
-    let y1 = y.saturating_add(rh).min(H);
+    let x0 = x.clamp(0, W);
+    let y0 = y.clamp(0, H);
+    let x1 = x.saturating_add(rw).clamp(0, W);
+    let y1 = y.saturating_add(rh).clamp(0, H);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    fill_rect(
+        pixels,
+        x0 as usize,
+        y0 as usize,
+        (x1 - x0) as usize,
+        (y1 - y0) as usize,
+        col,
+    );
+}
 
+fn fill_rounded_rect_i32(
+    pixels: &mut [u32],
+    x: i32,
+    y: i32,
+    rw: i32,
+    rh: i32,
+    radius: f32,
+    col: u32,
+) {
+    const W: i32 = DISPLAY_SHM_WIDTH as i32;
+    const H: i32 = DISPLAY_SHM_HEIGHT as i32;
+    if rw <= 0 || rh <= 0 {
+        return;
+    }
+    let x0 = x.clamp(0, W);
+    let y0 = y.clamp(0, H);
+    let x1 = x.saturating_add(rw).clamp(0, W);
+    let y1 = y.saturating_add(rh).clamp(0, H);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5).max(0.0);
+    if r <= 0.5 {
+        fill_rect_i32(pixels, x, y, rw, rh, col);
+        return;
+    }
     let cx = x as f32 + rw as f32 * 0.5;
     let cy = y as f32 + rh as f32 * 0.5;
     let hx = rw as f32 * 0.5 - r;
     let hy = rh as f32 * 0.5 - r;
-    let band = (r.max(stroke_w).ceil() as usize).saturating_add(2);
-    let edge = (stroke_w.ceil() as usize).saturating_add(2);
+    let r_ceil = (r.ceil() as i32).saturating_add(1);
+    let mid_y0 = (y + r_ceil).clamp(y0, y1);
+    let mid_y1 = (y + rh - r_ceil).clamp(mid_y0, y1);
+    let mid_x0 = (x + r_ceil).clamp(x0, x1);
+    let mid_x1 = (x + rw - r_ceil).clamp(mid_x0, x1);
 
-    let top_end = y.saturating_add(band).min(y1);
-    let bot_start = y
-        .saturating_add(rh)
-        .saturating_sub(band)
-        .max(top_end)
-        .min(y1);
-    let left_end = x.saturating_add(edge).min(x1);
-    let right_start = x
-        .saturating_add(rw)
-        .saturating_sub(edge)
-        .max(left_end)
-        .min(x1);
+    for py in y0..y1 {
+        let row_off = (py as usize) * (W as usize);
+        if py >= mid_y0 && py < mid_y1 {
+            pixels[row_off + x0 as usize..row_off + x1 as usize].fill(col);
+            continue;
+        }
+        let fy = py as f32 + 0.5;
+        if mid_x0 < mid_x1 {
+            pixels[row_off + mid_x0 as usize..row_off + mid_x1 as usize].fill(col);
+        }
+        for px in x0..mid_x0 {
+            let d = rounded_rect_sdf(px as f32 + 0.5, fy, cx, cy, hx, hy, r);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                pixels[row_off + px as usize] = col;
+            } else if cov > 0.0 {
+                let a = (cov * 255.0 + 0.5) as u8;
+                pixels[row_off + px as usize] = blend_xrgb(pixels[row_off + px as usize], col, a);
+            }
+        }
+        for px in mid_x1..x1 {
+            let d = rounded_rect_sdf(px as f32 + 0.5, fy, cx, cy, hx, hy, r);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                pixels[row_off + px as usize] = col;
+            } else if cov > 0.0 {
+                let a = (cov * 255.0 + 0.5) as u8;
+                pixels[row_off + px as usize] = blend_xrgb(pixels[row_off + px as usize], col, a);
+            }
+        }
+    }
+}
 
-    let mut plot = |px: usize, py: usize| {
+#[allow(clippy::too_many_arguments)]
+fn stroke_rounded_rect_i32(
+    pixels: &mut [u32],
+    x: i32,
+    y: i32,
+    rw: i32,
+    rh: i32,
+    radius: f32,
+    stroke_w: f32,
+    col: u32,
+) {
+    const W: i32 = DISPLAY_SHM_WIDTH as i32;
+    const H: i32 = DISPLAY_SHM_HEIGHT as i32;
+    if rw <= 0 || rh <= 0 || stroke_w <= 0.0 {
+        return;
+    }
+    let x0 = x.clamp(0, W);
+    let y0 = y.clamp(0, H);
+    let x1 = x.saturating_add(rw).clamp(0, W);
+    let y1 = y.saturating_add(rh).clamp(0, H);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5).max(0.0);
+    let cx = x as f32 + rw as f32 * 0.5;
+    let cy = y as f32 + rh as f32 * 0.5;
+    let hx = rw as f32 * 0.5 - r;
+    let hy = rh as f32 * 0.5 - r;
+    let band = (r.max(stroke_w).ceil() as i32).saturating_add(2);
+    let edge = (stroke_w.ceil() as i32).saturating_add(2);
+
+    let top_end = (y + band).clamp(y0, y1);
+    let bot_start = (y + rh - band).clamp(top_end, y1);
+    let left_end = (x + edge).clamp(x0, x1);
+    let right_start = (x + rw - edge).clamp(left_end, x1);
+
+    let mut plot = |px: i32, py: i32| {
         let d = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, cx, cy, hx, hy, r);
         let outer = (0.5 - d).clamp(0.0, 1.0);
         let inner = (0.5 - (d + stroke_w)).clamp(0.0, 1.0);
         let cov = (outer - inner).clamp(0.0, 1.0);
         if cov > 0.0 {
-            let idx = py * W + px;
+            let idx = (py as usize) * (W as usize) + (px as usize);
             pixels[idx] = if cov >= 1.0 {
                 col
             } else {
@@ -782,17 +1017,124 @@ fn stroke_rounded_rect(
     }
 }
 
-/// Perceptual volume bar fill (`docs/mazda-ux-invariants.md` §1): `norm.powf(0.68)`.
-fn perceptual_volume_fill(volume: u8, max_volume: u8) -> f32 {
-    let max_v = f32::from(max_volume.max(1));
-    let norm = (f32::from(volume) / max_v).clamp(0.0, 1.0);
-    if norm <= 0.0 {
-        0.0
-    } else if norm >= 1.0 {
-        1.0
-    } else {
-        norm.powf(0.68)
+fn fill_circle_aa_i32(pixels: &mut [u32], cx: f32, cy: f32, radius: f32, col: u32) {
+    const W: i32 = DISPLAY_SHM_WIDTH as i32;
+    const H: i32 = DISPLAY_SHM_HEIGHT as i32;
+    let x0 = ((cx - radius - 1.5).floor() as i32).clamp(0, W);
+    let y0 = ((cy - radius - 1.5).floor() as i32).clamp(0, H);
+    let x1 = ((cx + radius + 1.5).ceil() as i32).clamp(0, W);
+    let y1 = ((cy + radius + 1.5).ceil() as i32).clamp(0, H);
+    for py in y0..y1 {
+        let dy = py as f32 + 0.5 - cy;
+        let row_off = (py as usize) * (W as usize);
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            // Avoid `f32::hypot` (`hypotf@GLIBC_2.35` on Bookworm+).
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                pixels[row_off + px as usize] = col;
+            } else if cov > 0.0 {
+                pixels[row_off + px as usize] = blend_xrgb(
+                    pixels[row_off + px as usize],
+                    col,
+                    (cov * 255.0 + 0.5) as u8,
+                );
+            }
+        }
     }
+}
+
+fn stroke_circle_aa_i32(
+    pixels: &mut [u32],
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke_w: f32,
+    col: u32,
+) {
+    const W: i32 = DISPLAY_SHM_WIDTH as i32;
+    const H: i32 = DISPLAY_SHM_HEIGHT as i32;
+    let half_w = stroke_w * 0.5;
+    let x0 = ((cx - radius - half_w - 1.5).floor() as i32).clamp(0, W);
+    let y0 = ((cy - radius - half_w - 1.5).floor() as i32).clamp(0, H);
+    let x1 = ((cx + radius + half_w + 1.5).ceil() as i32).clamp(0, W);
+    let y1 = ((cy + radius + half_w + 1.5).ceil() as i32).clamp(0, H);
+    for py in y0..y1 {
+        let dy = py as f32 + 0.5 - cy;
+        let row_off = (py as usize) * (W as usize);
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (half_w + 0.5 - (dist - radius).abs()).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                pixels[row_off + px as usize] = col;
+            } else if cov > 0.0 {
+                pixels[row_off + px as usize] = blend_xrgb(
+                    pixels[row_off + px as usize],
+                    col,
+                    (cov * 255.0 + 0.5) as u8,
+                );
+            }
+        }
+    }
+}
+
+fn draw_text_i32(
+    pixels: &mut [u32],
+    x: i32,
+    top_y: i32,
+    max_x: i32,
+    text: &str,
+    style: TextStyle,
+) -> f32 {
+    FontEngine::global().draw_text_i32(pixels, x, top_y, 0, max_x, text, style)
+}
+
+fn draw_text_right_i32(
+    pixels: &mut [u32],
+    min_x: i32,
+    right_x: i32,
+    top_y: i32,
+    text: &str,
+    style: TextStyle,
+) {
+    let eng = FontEngine::global();
+    let w = eng.measure_width(text, style.cap_px, style.weight).ceil() as i32;
+    let x = (right_x - w).max(min_x);
+    eng.draw_text_i32(pixels, x, top_y, 0, right_x, text, style);
+}
+
+fn draw_text_centered_i32(
+    pixels: &mut [u32],
+    rect: (i32, i32, i32, i32),
+    text: &str,
+    style: TextStyle,
+) {
+    let (box_x, box_y, box_w, box_h) = rect;
+    let eng = FontEngine::global();
+    let clamped_cap = style.cap_px.max(ISO15008_MIN_TEXT_PX as f32);
+    let tw = eng.measure_width(text, clamped_cap, style.weight).round() as i32;
+    let tx = box_x + (box_w - tw).max(0) / 2;
+    let ty = box_y + (box_h - clamped_cap.round() as i32).max(0) / 2;
+    eng.draw_text_i32(
+        pixels,
+        tx,
+        ty,
+        0,
+        box_x + box_w,
+        text,
+        TextStyle {
+            cap_px: clamped_cap,
+            ..style
+        },
+    );
+}
+
+fn lerp_xrgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let alpha = (t * 255.0 + 0.5) as u8;
+    blend_xrgb(a, b, alpha)
 }
 
 fn draw_text_clipped(
@@ -806,113 +1148,52 @@ fn draw_text_clipped(
     FontEngine::global().draw_text(pixels, x, top_y, max_x, text, style)
 }
 
-fn draw_text_right(
-    pixels: &mut [u32],
-    min_x: usize,
-    right_x: usize,
-    top_y: usize,
-    text: &str,
-    style: TextStyle,
-) {
-    let eng = FontEngine::global();
-    let w = eng.measure_width(text, style.cap_px, style.weight).ceil() as usize;
-    let x = right_x.saturating_sub(w).max(min_x);
-    eng.draw_text(pixels, x, top_y, right_x, text, style);
-}
-
 fn draw_text_centered(
     pixels: &mut [u32],
     rect: (usize, usize, usize, usize),
     text: &str,
     style: TextStyle,
 ) {
-    let (box_x, box_y, box_w, box_h) = rect;
-    let eng = FontEngine::global();
-    let clamped_cap = style.cap_px.max(ISO15008_MIN_TEXT_PX as f32);
-    let tw = eng.measure_width(text, clamped_cap, style.weight).round() as usize;
-    let tx = box_x + box_w.saturating_sub(tw) / 2;
-    let ty = box_y + box_h.saturating_sub(clamped_cap.round() as usize) / 2;
-    eng.draw_text(
+    let (bx, by, bw, bh) = rect;
+    draw_text_centered_i32(
         pixels,
-        tx,
-        ty,
-        box_x + box_w,
+        (bx as i32, by as i32, bw as i32, bh as i32),
         text,
-        TextStyle {
-            cap_px: clamped_cap,
-            ..style
-        },
+        style,
     );
 }
 
-fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut DashboardState) {
-    const W: usize = DISPLAY_SHM_WIDTH as usize;
-    let night = snap.is_night_mode();
-    let rev = snap.is_reverse();
+#[derive(Clone, Copy)]
+struct DashPalette {
+    card: u32,
+    track: u32,
+    border: u32,
+    divider: u32,
+    accent: u32,
+    fg: u32,
+    muted: u32,
+    night: bool,
+    rev: bool,
+}
 
-    // Semantic palette per `docs/mazda-ux-invariants.md` §§4-5:
-    // - Dark obsidian ground with >= 0.62 Night / >= 0.72 Day off-axis TN-LVDS text contrast.
-    // - Sapphire for interactive/focus states; Red reserved strictly for faults & Reverse interlock.
-    // - Muted volume bar uses Quiescent Neutral Slate (0x94A3B8), never red.
-    let bg = if night { 0x05080F } else { 0x0B1220 };
-    let bar = if night { 0x0C1320 } else { 0x131E32 };
-    let card = if night { 0x0F1726 } else { 0x152238 };
-    let track = if night { 0x070B13 } else { 0x0A111F };
-    let border = if rev {
-        0xDC2626
-    } else if night {
-        0x223854
-    } else {
-        0x2A476E
-    };
-    let divider = if night { 0x1B2B42 } else { 0x223858 };
-    let accent = if night { 0x7DD3FC } else { 0x58A6FF };
-    let fg = 0xF3F6FA;
-    let muted = if night { 0xA6B8CE } else { 0xB8C8DC };
+fn render_page_media(
+    pixels: &mut [u32],
+    ox: i32,
+    snap: &MzdStateShm,
+    ui: &DashboardState,
+    pal: DashPalette,
+) {
+    // Left Card: FM / AM Tuner & Vehicle Telemetry (x = 20..392, y = 76..376)
+    fill_rounded_rect_i32(pixels, ox + 20, 76, 372, 300, 14.0, pal.card);
+    stroke_rounded_rect_i32(pixels, ox + 20, 76, 372, 300, 14.0, 1.5, pal.border);
 
-    pixels.fill(bg);
-    fill_rect(pixels, 0, 0, W, 62, bar);
-    fill_rect(pixels, 0, 62, W, 2, border);
-
-    // Top status bar: smooth anti-aliased Inter Bold/Regular (>= 22 px ISO 15008 cap-height floor).
-    draw_text_clipped(pixels, 20, 20, 212, "Hello CMU", TextStyle::bold(22.0, fg));
-
-    let secs = ui.started.elapsed().as_secs();
-    let clock = format!("{:02}:{:02}", (secs / 60) % 100, secs % 60);
-    draw_text_clipped(pixels, 218, 20, 336, &clock, TextStyle::bold(22.0, accent));
-
-    let batt = format!("{:.1} V", f32::from(snap.battery_mv) / 1000.0);
-    draw_text_clipped(pixels, 348, 20, 480, &batt, TextStyle::regular(22.0, fg));
-
-    let mode_bg = if night { 0x253352 } else { 0x1D4472 };
-    fill_rounded_rect(pixels, 494, 11, 134, 40, 10.0, mode_bg);
-    draw_text_centered(
+    draw_text_i32(
         pixels,
-        (494, 11, 134, 40),
-        if night { "Night" } else { "Day" },
-        TextStyle::bold(22.0, fg),
-    );
-
-    let rev_pill_bg = if rev { 0xDC2626 } else { 0x166534 };
-    fill_rounded_rect(pixels, 642, 11, 138, 40, 10.0, rev_pill_bg);
-    draw_text_centered(
-        pixels,
-        (642, 11, 138, 40),
-        if rev { "Reverse" } else { "Safe" },
-        TextStyle::bold(22.0, fg),
-    );
-
-    // Left Card: FM / AM Tuner & Vehicle Telemetry (x = 20..392, y = 76..380)
-    fill_rounded_rect(pixels, 20, 76, 372, 304, 14.0, card);
-    stroke_rounded_rect(pixels, 20, 76, 372, 304, 14.0, 1.5, border);
-
-    draw_text_clipped(
-        pixels,
-        40,
+        ox + 40,
         94,
-        372,
+        ox + 372,
         "Tuner",
-        TextStyle::regular(22.0, muted),
+        TextStyle::regular(22.0, pal.muted),
     );
 
     let (freq_num, freq_unit) = match ui.band {
@@ -922,16 +1203,22 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
         ),
         RadioBand::Am => (format!("{}", ui.freq_khz), "kHz"),
     };
-    // Hero frequency at 50 px cap-height (inside 44–58 px glanceable hero range), unit baseline-aligned.
-    let num_w = draw_text_clipped(pixels, 40, 132, 290, &freq_num, TextStyle::bold(50.0, fg));
-    let unit_x = 40 + num_w.round() as usize + 10;
-    draw_text_clipped(
+    let num_w = draw_text_i32(
+        pixels,
+        ox + 40,
+        132,
+        ox + 290,
+        &freq_num,
+        TextStyle::bold(50.0, pal.fg),
+    );
+    let unit_x = ox + 40 + num_w.round() as i32 + 10;
+    draw_text_i32(
         pixels,
         unit_x,
         132 + 50 - 24,
-        372,
+        ox + 372,
         freq_unit,
-        TextStyle::regular(24.0, muted),
+        TextStyle::regular(24.0, pal.muted),
     );
 
     let band_line = if ui.station.is_empty() {
@@ -949,32 +1236,32 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
             ui.station
         )
     };
-    draw_text_clipped(
+    draw_text_i32(
         pixels,
-        40,
+        ox + 40,
         204,
-        372,
+        ox + 372,
         &band_line,
-        TextStyle::bold(22.0, accent),
+        TextStyle::bold(22.0, pal.accent),
     );
 
-    fill_rect(pixels, 40, 248, 332, 1, divider);
+    fill_rect_i32(pixels, ox + 40, 246, 332, 1, pal.divider);
 
-    draw_text_clipped(
+    draw_text_i32(
         pixels,
-        40,
-        264,
-        200,
+        ox + 40,
+        262,
+        ox + 200,
         "Reverse",
-        TextStyle::regular(22.0, muted),
+        TextStyle::regular(22.0, pal.muted),
     );
-    draw_text_right(
+    draw_text_right_i32(
         pixels,
-        200,
-        372,
-        264,
-        if rev { "Active" } else { "Off" },
-        TextStyle::bold(22.0, if rev { 0xF87171 } else { 0x6EE7B7 }),
+        ox + 200,
+        ox + 372,
+        262,
+        if pal.rev { "Active" } else { "Off" },
+        TextStyle::bold(22.0, if pal.rev { 0xF87171 } else { 0x6EE7B7 }),
     );
 
     let gear_str = match snap.gear {
@@ -985,161 +1272,859 @@ fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut Dash
         5 => "Low",
         _ => "Unknown",
     };
-    draw_text_clipped(
+    draw_text_i32(
         pixels,
-        40,
-        302,
-        200,
+        ox + 40,
+        300,
+        ox + 200,
         "Gear",
-        TextStyle::regular(22.0, muted),
+        TextStyle::regular(22.0, pal.muted),
     );
-    draw_text_right(
+    draw_text_right_i32(
         pixels,
-        200,
-        372,
-        302,
+        ox + 200,
+        ox + 372,
+        300,
         gear_str,
-        TextStyle::regular(22.0, fg),
+        TextStyle::regular(22.0, pal.fg),
     );
 
     let speed_str = format!("{:.1} km/h", snap.speed_kph());
-    draw_text_clipped(
+    draw_text_i32(
         pixels,
-        40,
-        340,
-        180,
+        ox + 40,
+        338,
+        ox + 180,
         "Speed",
-        TextStyle::regular(22.0, muted),
+        TextStyle::regular(22.0, pal.muted),
     );
-    draw_text_right(
+    draw_text_right_i32(
         pixels,
-        180,
-        372,
-        340,
+        ox + 180,
+        ox + 372,
+        338,
         &speed_str,
-        TextStyle::regular(22.0, fg),
+        TextStyle::regular(22.0, pal.fg),
     );
 
-    // Right Card: Audio Volume & Display Backlight (x = 408..780, y = 76..380)
-    fill_rounded_rect(pixels, 408, 76, 372, 304, 14.0, card);
-    stroke_rounded_rect(pixels, 408, 76, 372, 304, 14.0, 1.5, border);
+    // Right Card: Touch-Draggable Audio Volume & Display Backlight (x = 408..780, y = 76..376)
+    fill_rounded_rect_i32(pixels, ox + 408, 76, 372, 300, 14.0, pal.card);
+    stroke_rounded_rect_i32(pixels, ox + 408, 76, 372, 300, 14.0, 1.5, pal.border);
 
     let is_muted = snap.has_flag(MzdFlags::MUTED);
-    draw_text_clipped(pixels, 428, 94, 560, "Volume", TextStyle::regular(22.0, fg));
-    let vol_val = if is_muted {
-        format!("Muted ({})", snap.volume)
-    } else {
-        format!("{}/{}", snap.volume, snap.max_volume)
-    };
-    draw_text_right(
+    let shown_vol = ui.vol_drag_level.unwrap_or(snap.volume);
+    draw_text_i32(
         pixels,
-        540,
-        760,
+        ox + 428,
+        94,
+        ox + 560,
+        "Volume",
+        TextStyle::regular(22.0, pal.fg),
+    );
+    let vol_val = if is_muted {
+        format!("Muted ({shown_vol})")
+    } else {
+        format!("{shown_vol}/{}", snap.max_volume)
+    };
+    draw_text_right_i32(
+        pixels,
+        ox + 540,
+        ox + 760,
         94,
         &vol_val,
-        TextStyle::bold(22.0, if is_muted { MUTED_SLATE_XRGB } else { fg }),
+        TextStyle::bold(22.0, if is_muted { MUTED_SLATE_XRGB } else { pal.fg }),
     );
 
-    // Volume pill bar (x = 428..760, y = 128..152, 24 px height >= 20 px glanceable floor).
-    fill_rounded_rect(pixels, 428, 128, 332, 24, 12.0, track);
-    let vol_fill_w =
-        (perceptual_volume_fill(snap.volume, snap.max_volume) * 332.0).round() as usize;
+    // Directly touch-draggable Volume pill bar (x = 428..760, y = 128..152, 24 px height).
+    let vol_frac = ui
+        .vol_drag_frac
+        .unwrap_or_else(|| perceptual_volume_fill(snap.volume, snap.max_volume))
+        .clamp(0.0, 1.0);
+    let vol_fill_col = if is_muted {
+        MUTED_SLATE_XRGB
+    } else {
+        pal.accent
+    };
+    fill_rounded_rect_i32(
+        pixels,
+        ox + SLIDER_X,
+        VOL_BAR_Y,
+        SLIDER_W,
+        SLIDER_H,
+        12.0,
+        pal.track,
+    );
+    let vol_fill_w = (vol_frac * SLIDER_W as f32).round() as i32;
     if vol_fill_w > 0 {
-        let clamped_w = vol_fill_w.clamp(24, 332);
-        fill_rounded_rect(
+        fill_rounded_rect_i32(
             pixels,
-            428,
-            128,
-            clamped_w,
-            24,
+            ox + SLIDER_X,
+            VOL_BAR_Y,
+            vol_fill_w.clamp(SLIDER_H, SLIDER_W),
+            SLIDER_H,
             12.0,
-            if is_muted { MUTED_SLATE_XRGB } else { accent },
+            vol_fill_col,
         );
     }
-
-    draw_text_clipped(
-        pixels,
-        428,
-        172,
-        620,
-        "Backlight",
-        TextStyle::regular(22.0, fg),
-    );
-    let bl_val = format!("{}%", snap.backlight_pct);
-    draw_text_right(pixels, 620, 760, 172, &bl_val, TextStyle::bold(22.0, fg));
-
-    fill_rounded_rect(pixels, 428, 206, 332, 24, 12.0, track);
-    let bl_w = (usize::from(snap.backlight_pct.min(100)) * 332) / 100;
-    if bl_w > 0 {
-        fill_rounded_rect(pixels, 428, 206, bl_w.clamp(24, 332), 24, 12.0, 0xF59E0B);
+    let vol_thumb_x =
+        (ox + SLIDER_X) as f32 + (vol_frac * SLIDER_W as f32).clamp(12.0, (SLIDER_W - 12) as f32);
+    let vol_thumb_y = VOL_BAR_Y as f32 + SLIDER_H as f32 * 0.5;
+    let vol_dragging = ui.gesture == ActiveGesture::VolumeSlider;
+    if vol_dragging {
+        fill_circle_aa_i32(pixels, vol_thumb_x, vol_thumb_y, 17.5, vol_fill_col);
     }
+    fill_circle_aa_i32(
+        pixels,
+        vol_thumb_x,
+        vol_thumb_y,
+        if vol_dragging { 14.0 } else { 12.5 },
+        0xF8FAFC,
+    );
+    stroke_circle_aa_i32(
+        pixels,
+        vol_thumb_x,
+        vol_thumb_y,
+        if vol_dragging { 14.0 } else { 12.5 },
+        1.5,
+        vol_fill_col,
+    );
 
-    fill_rect(pixels, 428, 248, 332, 1, divider);
+    let shown_bl = ui.bl_drag_pct.unwrap_or(snap.backlight_pct);
+    draw_text_i32(
+        pixels,
+        ox + 428,
+        172,
+        ox + 620,
+        "Backlight",
+        TextStyle::regular(22.0, pal.fg),
+    );
+    let bl_val = format!("{shown_bl}%");
+    draw_text_right_i32(
+        pixels,
+        ox + 620,
+        ox + 760,
+        172,
+        &bl_val,
+        TextStyle::bold(22.0, pal.fg),
+    );
 
-    // Three aligned key-value rows so multi-digit State & Frame counters (up to 9+ digits) never clip.
+    let bl_frac = ui
+        .bl_drag_frac
+        .unwrap_or_else(|| f32::from(snap.backlight_pct.min(100)) / 100.0)
+        .clamp(0.0, 1.0);
+    let bl_col = 0xF59E0B;
+    fill_rounded_rect_i32(
+        pixels,
+        ox + SLIDER_X,
+        BL_BAR_Y,
+        SLIDER_W,
+        SLIDER_H,
+        12.0,
+        pal.track,
+    );
+    let bl_w = (bl_frac * SLIDER_W as f32).round() as i32;
+    if bl_w > 0 {
+        fill_rounded_rect_i32(
+            pixels,
+            ox + SLIDER_X,
+            BL_BAR_Y,
+            bl_w.clamp(SLIDER_H, SLIDER_W),
+            SLIDER_H,
+            12.0,
+            bl_col,
+        );
+    }
+    let bl_thumb_x =
+        (ox + SLIDER_X) as f32 + (bl_frac * SLIDER_W as f32).clamp(12.0, (SLIDER_W - 12) as f32);
+    let bl_thumb_y = BL_BAR_Y as f32 + SLIDER_H as f32 * 0.5;
+    let bl_dragging = ui.gesture == ActiveGesture::BacklightSlider;
+    if bl_dragging {
+        fill_circle_aa_i32(pixels, bl_thumb_x, bl_thumb_y, 17.5, bl_col);
+    }
+    fill_circle_aa_i32(
+        pixels,
+        bl_thumb_x,
+        bl_thumb_y,
+        if bl_dragging { 14.0 } else { 12.5 },
+        0xF8FAFC,
+    );
+    stroke_circle_aa_i32(
+        pixels,
+        bl_thumb_x,
+        bl_thumb_y,
+        if bl_dragging { 14.0 } else { 12.5 },
+        1.5,
+        bl_col,
+    );
+
+    fill_rect_i32(pixels, ox + 428, 246, 332, 1, pal.divider);
+
     let amp_val = if snap.has_flag(MzdFlags::BOSE_AMP) {
         "Bose (0–63)"
     } else {
         "Std (0–100)"
     };
-    draw_text_clipped(
+    draw_text_i32(
         pixels,
-        428,
-        264,
-        540,
+        ox + 428,
+        262,
+        ox + 540,
         "Amp",
-        TextStyle::regular(22.0, muted),
+        TextStyle::regular(22.0, pal.muted),
     );
-    draw_text_right(pixels, 540, 760, 264, amp_val, TextStyle::regular(22.0, fg));
+    draw_text_right_i32(
+        pixels,
+        ox + 540,
+        ox + 760,
+        262,
+        amp_val,
+        TextStyle::regular(22.0, pal.fg),
+    );
 
     let state_val = format!("#{}", snap.seq);
-    draw_text_clipped(
+    draw_text_i32(
         pixels,
-        428,
-        302,
-        540,
+        ox + 428,
+        300,
+        ox + 540,
         "State",
-        TextStyle::regular(22.0, muted),
+        TextStyle::regular(22.0, pal.muted),
     );
-    draw_text_right(
+    draw_text_right_i32(
         pixels,
-        540,
-        760,
-        302,
+        ox + 540,
+        ox + 760,
+        300,
         &state_val,
-        TextStyle::regular(22.0, fg),
+        TextStyle::regular(22.0, pal.fg),
     );
+
+    let frame_val = format!("#{}", ui.frame_count);
+    draw_text_i32(
+        pixels,
+        ox + 428,
+        338,
+        ox + 540,
+        "Frame",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 540,
+        ox + 760,
+        338,
+        &frame_val,
+        TextStyle::regular(22.0, pal.fg),
+    );
+}
+
+fn render_page_vehicle(pixels: &mut [u32], ox: i32, snap: &MzdStateShm, pal: DashPalette) {
+    // Left Card: Speed & Powertrain (x = 20..392, y = 76..376)
+    fill_rounded_rect_i32(pixels, ox + 20, 76, 372, 300, 14.0, pal.card);
+    stroke_rounded_rect_i32(pixels, ox + 20, 76, 372, 300, 14.0, 1.5, pal.border);
+
+    draw_text_i32(
+        pixels,
+        ox + 40,
+        94,
+        ox + 372,
+        "Vehicle Telemetry",
+        TextStyle::regular(22.0, pal.muted),
+    );
+
+    let speed_num = format!("{:.1}", snap.speed_kph());
+    let num_w = draw_text_i32(
+        pixels,
+        ox + 40,
+        132,
+        ox + 280,
+        &speed_num,
+        TextStyle::bold(50.0, pal.fg),
+    );
+    draw_text_i32(
+        pixels,
+        ox + 40 + num_w.round() as i32 + 10,
+        132 + 50 - 24,
+        ox + 372,
+        "km/h",
+        TextStyle::regular(24.0, pal.muted),
+    );
+
+    let gear_str = match snap.gear {
+        1 => "Park",
+        2 => "Reverse",
+        3 => "Neutral",
+        4 => "Drive",
+        5 => "Low",
+        _ => "Unknown",
+    };
+    let mode_line = format!(
+        "{gear_str} · {}",
+        if snap.is_acc_on() {
+            "ACC On"
+        } else {
+            "Standby"
+        }
+    );
+    draw_text_i32(
+        pixels,
+        ox + 40,
+        204,
+        ox + 372,
+        &mode_line,
+        TextStyle::bold(22.0, if snap.is_acc_on() { 0x6EE7B7 } else { 0xF59E0B }),
+    );
+
+    fill_rect_i32(pixels, ox + 40, 246, 332, 1, pal.divider);
+
+    draw_text_i32(
+        pixels,
+        ox + 40,
+        262,
+        ox + 210,
+        "Gear",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 210,
+        ox + 372,
+        262,
+        gear_str,
+        TextStyle::bold(22.0, pal.fg),
+    );
+
+    draw_text_i32(
+        pixels,
+        ox + 40,
+        300,
+        ox + 210,
+        "Ignition",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 210,
+        ox + 372,
+        300,
+        if snap.is_acc_on() { "Run" } else { "Off" },
+        TextStyle::regular(22.0, pal.fg),
+    );
+
+    draw_text_i32(
+        pixels,
+        ox + 40,
+        338,
+        ox + 210,
+        "Parking",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 210,
+        ox + 372,
+        338,
+        if snap.has_flag(MzdFlags::PARKING_BRAKE) {
+            "Engaged"
+        } else {
+            "Released"
+        },
+        TextStyle::regular(22.0, pal.fg),
+    );
+
+    // Right Card: Live Center-Zero Steering Gauge & Chassis (x = 408..780, y = 76..376)
+    fill_rounded_rect_i32(pixels, ox + 408, 76, 372, 300, 14.0, pal.card);
+    stroke_rounded_rect_i32(pixels, ox + 408, 76, 372, 300, 14.0, 1.5, pal.border);
+
+    let steer_deg = (f32::from(snap.steering_deg_x10) * 0.1)
+        .round()
+        .clamp(-45.0, 45.0) as i32;
+    let steer_txt = if steer_deg == 0 {
+        "0°".to_string()
+    } else {
+        format!("{steer_deg:+}°")
+    };
+    draw_text_i32(
+        pixels,
+        ox + 428,
+        94,
+        ox + 600,
+        "Steering",
+        TextStyle::regular(22.0, pal.fg),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 600,
+        ox + 760,
+        94,
+        &steer_txt,
+        TextStyle::bold(22.0, if steer_deg == 0 { pal.fg } else { pal.accent }),
+    );
+
+    // Center-zero steering angle gauge (x = 428..760, y = 132..156)
+    fill_rounded_rect_i32(pixels, ox + 428, 132, 332, 24, 12.0, pal.track);
+    let mid_x = ox + 428 + 166;
+    let steer_norm = (f32::from(snap.steering_deg_x10) / 450.0).clamp(-1.0, 1.0);
+    let bar_dx = (steer_norm * 154.0).round() as i32;
+    if bar_dx > 0 {
+        fill_rounded_rect_i32(pixels, mid_x, 132, bar_dx.max(12), 24, 10.0, pal.accent);
+    } else if bar_dx < 0 {
+        let w = (-bar_dx).max(12);
+        fill_rounded_rect_i32(pixels, mid_x - w, 132, w, 24, 10.0, pal.accent);
+    }
+    fill_rect_i32(pixels, mid_x - 1, 128, 3, 32, pal.muted);
+    fill_circle_aa_i32(pixels, (mid_x + bar_dx) as f32, 144.0, 12.0, 0xF8FAFC);
+
+    draw_text_i32(
+        pixels,
+        ox + 428,
+        168,
+        ox + 510,
+        "-45°",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_centered_i32(
+        pixels,
+        (ox + 550, 168, 88, 24),
+        "0°",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 670,
+        ox + 760,
+        168,
+        "+45°",
+        TextStyle::regular(22.0, pal.muted),
+    );
+
+    fill_rect_i32(pixels, ox + 428, 212, 332, 1, pal.divider);
+
+    let batt_str = format!("{:.1} V", f32::from(snap.battery_mv) / 1000.0);
+    draw_text_i32(
+        pixels,
+        ox + 428,
+        230,
+        ox + 570,
+        "Battery",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 570,
+        ox + 760,
+        230,
+        &batt_str,
+        TextStyle::regular(22.0, pal.fg),
+    );
+
+    let cam_str = match CameraSignalState::from(snap.camera_sig_state) {
+        CameraSignalState::Locked => "Locked",
+        CameraSignalState::NoSignal => "No Signal",
+        _ => "Auto",
+    };
+    draw_text_i32(
+        pixels,
+        ox + 428,
+        274,
+        ox + 570,
+        "Camera",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 570,
+        ox + 760,
+        274,
+        cam_str,
+        TextStyle::regular(22.0, pal.fg),
+    );
+
+    let illum_str = format!(
+        "{} · {}%",
+        if pal.night { "Night" } else { "Day" },
+        snap.backlight_pct
+    );
+    draw_text_i32(
+        pixels,
+        ox + 428,
+        318,
+        ox + 560,
+        "Display",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 560,
+        ox + 760,
+        318,
+        &illum_str,
+        TextStyle::regular(22.0, pal.fg),
+    );
+}
+
+fn format_stage_axis(val: f32, neg_ch: char, pos_ch: char) -> String {
+    let steps = (val * 9.0).round().clamp(-9.0, 9.0) as i32;
+    if steps == 0 {
+        "Center".to_string()
+    } else if steps < 0 {
+        format!("{neg_ch}{}", -steps)
+    } else {
+        format!("{pos_ch}{steps}")
+    }
+}
+
+fn render_page_sound_stage(
+    pixels: &mut [u32],
+    ox: i32,
+    snap: &MzdStateShm,
+    ui: &DashboardState,
+    pal: DashPalette,
+) {
+    // Left Card: Interactive 2D Draggable Bose Cabin Sound Stage (x = 20..464, y = 76..376)
+    fill_rounded_rect_i32(pixels, ox + 20, 76, 444, 300, 14.0, pal.card);
+    stroke_rounded_rect_i32(pixels, ox + 20, 76, 444, 300, 14.0, 1.5, pal.border);
+
+    let pad_x = ox + STAGE_PAD_X;
+    let pad_y = STAGE_PAD_Y;
+    fill_rounded_rect_i32(
+        pixels,
+        pad_x,
+        pad_y,
+        STAGE_PAD_W,
+        STAGE_PAD_H,
+        12.0,
+        pal.track,
+    );
+    stroke_rounded_rect_i32(
+        pixels,
+        pad_x,
+        pad_y,
+        STAGE_PAD_W,
+        STAGE_PAD_H,
+        12.0,
+        1.5,
+        if ui.gesture == ActiveGesture::StagePad {
+            pal.accent
+        } else {
+            pal.divider
+        },
+    );
+
+    let cx = (pad_x + STAGE_PAD_W / 2) as f32;
+    let cy = (pad_y + STAGE_PAD_H / 2) as f32;
+    // Cabin stage crosshairs & concentric acoustic rings
+    fill_rect_i32(
+        pixels,
+        pad_x + 16,
+        pad_y + STAGE_PAD_H / 2,
+        STAGE_PAD_W - 32,
+        1,
+        pal.divider,
+    );
+    fill_rect_i32(
+        pixels,
+        pad_x + STAGE_PAD_W / 2,
+        pad_y + 16,
+        1,
+        STAGE_PAD_H - 32,
+        pal.divider,
+    );
+    stroke_circle_aa_i32(pixels, cx, cy, 46.0, 1.5, pal.divider);
+    stroke_circle_aa_i32(pixels, cx, cy, 92.0, 1.5, pal.divider);
+
+    // Axis markers (ISO 15008 >= 22 px)
+    draw_text_centered_i32(
+        pixels,
+        (pad_x + STAGE_PAD_W / 2 - 20, pad_y + 6, 40, 24),
+        "F",
+        TextStyle::bold(22.0, pal.muted),
+    );
+    draw_text_centered_i32(
+        pixels,
+        (
+            pad_x + STAGE_PAD_W / 2 - 20,
+            pad_y + STAGE_PAD_H - 30,
+            40,
+            24,
+        ),
+        "R",
+        TextStyle::bold(22.0, pal.muted),
+    );
+    draw_text_i32(
+        pixels,
+        pad_x + 12,
+        pad_y + STAGE_PAD_H / 2 - 11,
+        pad_x + 48,
+        "L",
+        TextStyle::bold(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        pad_x + STAGE_PAD_W - 48,
+        pad_x + STAGE_PAD_W - 12,
+        pad_y + STAGE_PAD_H / 2 - 11,
+        "R",
+        TextStyle::bold(22.0, pal.muted),
+    );
+
+    // Smooth 1:1 draggable acoustic focus puck
+    let puck_x = cx + ui.stage_x.clamp(-1.0, 1.0) * 164.0;
+    let puck_y = cy + ui.stage_y.clamp(-1.0, 1.0) * 94.0;
+    let pad_drag = ui.gesture == ActiveGesture::StagePad;
+    if pad_drag {
+        stroke_circle_aa_i32(pixels, puck_x, puck_y, 26.0, 2.0, pal.accent);
+    }
+    fill_circle_aa_i32(
+        pixels,
+        puck_x,
+        puck_y,
+        if pad_drag { 20.0 } else { 17.5 },
+        pal.accent,
+    );
+    fill_circle_aa_i32(pixels, puck_x, puck_y, 6.5, 0xF8FAFC);
+
+    // Right Card: Live Balance/Fader Readout & Spring-Center Action (x = 480..780, y = 76..376)
+    fill_rounded_rect_i32(pixels, ox + 480, 76, 300, 300, 14.0, pal.card);
+    stroke_rounded_rect_i32(pixels, ox + 480, 76, 300, 300, 14.0, 1.5, pal.border);
+
+    draw_text_i32(
+        pixels,
+        ox + 504,
+        94,
+        ox + 756,
+        "Sound Stage",
+        TextStyle::bold(22.0, pal.fg),
+    );
+    fill_rect_i32(pixels, ox + 504, 130, 252, 1, pal.divider);
+
+    let bal_str = format_stage_axis(ui.stage_x, 'L', 'R');
+    draw_text_i32(
+        pixels,
+        ox + 504,
+        148,
+        ox + 630,
+        "Balance",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 630,
+        ox + 756,
+        148,
+        &bal_str,
+        TextStyle::bold(22.0, pal.fg),
+    );
+
+    let fad_str = format_stage_axis(-ui.stage_y, 'R', 'F');
+    draw_text_i32(
+        pixels,
+        ox + 504,
+        192,
+        ox + 630,
+        "Fader",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 630,
+        ox + 756,
+        192,
+        &fad_str,
+        TextStyle::bold(22.0, pal.fg),
+    );
+
+    let amp_str = if snap.has_flag(MzdFlags::BOSE_AMP) {
+        "Bose"
+    } else {
+        "Standard"
+    };
+    draw_text_i32(
+        pixels,
+        ox + 504,
+        236,
+        ox + 630,
+        "System",
+        TextStyle::regular(22.0, pal.muted),
+    );
+    draw_text_right_i32(
+        pixels,
+        ox + 630,
+        ox + 756,
+        236,
+        amp_str,
+        TextStyle::regular(22.0, pal.fg),
+    );
+
+    let centered = ui.stage_x.abs() < 0.02 && ui.stage_y.abs() < 0.02;
+    let btn_bg = if centered {
+        if pal.night {
+            0x1A2638
+        } else {
+            0x1F324D
+        }
+    } else {
+        0x1D4ED8
+    };
+    fill_rounded_rect_i32(
+        pixels,
+        ox + STAGE_CENTER_BTN_X,
+        STAGE_CENTER_BTN_Y,
+        STAGE_CENTER_BTN_W,
+        STAGE_CENTER_BTN_H,
+        12.0,
+        btn_bg,
+    );
+    draw_text_centered_i32(
+        pixels,
+        (
+            ox + STAGE_CENTER_BTN_X,
+            STAGE_CENTER_BTN_Y,
+            STAGE_CENTER_BTN_W,
+            STAGE_CENTER_BTN_H,
+        ),
+        "Center Stage",
+        TextStyle::bold(22.0, if centered { pal.muted } else { pal.fg }),
+    );
+}
+
+fn render_dashboard_pixels(pixels: &mut [u32], snap: &MzdStateShm, ui: &mut DashboardState) {
+    const W: usize = DISPLAY_SHM_WIDTH as usize;
+    let night = snap.is_night_mode();
+    let rev = snap.is_reverse();
+
+    // Semantic palette per `docs/mazda-ux-invariants.md` §§4-5:
+    // - Dark obsidian ground with >= 0.62 Night / >= 0.72 Day off-axis TN-LVDS text contrast.
+    // - Sapphire for interactive/focus states; Red reserved strictly for faults & Reverse interlock.
+    // - Muted volume bar uses Quiescent Neutral Slate (0x94A3B8), never red.
+    let bg = if night { 0x05080F } else { 0x0B1220 };
+    let bar = if night { 0x0C1320 } else { 0x131E32 };
+    let pal = DashPalette {
+        card: if night { 0x0F1726 } else { 0x152238 },
+        track: if night { 0x070B13 } else { 0x0A111F },
+        border: if rev {
+            0xDC2626
+        } else if night {
+            0x223854
+        } else {
+            0x2A476E
+        },
+        divider: if night { 0x1B2B42 } else { 0x223858 },
+        accent: if night { 0x7DD3FC } else { 0x58A6FF },
+        fg: 0xF3F6FA,
+        muted: if night { 0xA6B8CE } else { 0xB8C8DC },
+        night,
+        rev,
+    };
 
     ui.frame_count = ui.frame_count.wrapping_add(1);
-    let frame_val = format!("#{}", ui.frame_count);
+
+    pixels.fill(bg);
+    fill_rect(pixels, 0, 0, W, 62, bar);
+    fill_rect(pixels, 0, 62, W, 2, pal.border);
+
+    // Top status bar: smooth anti-aliased Inter Bold/Regular (>= 22 px ISO 15008 cap-height floor).
     draw_text_clipped(
         pixels,
-        428,
-        340,
-        540,
-        "Frame",
-        TextStyle::regular(22.0, muted),
-    );
-    draw_text_right(
-        pixels,
-        540,
-        760,
-        340,
-        &frame_val,
-        TextStyle::regular(22.0, fg),
+        20,
+        20,
+        212,
+        "Hello CMU",
+        TextStyle::bold(22.0, pal.fg),
     );
 
-    // Bottom Input Activity Banner (x = 20..780, y = 394..464, 14 px rounded card)
-    fill_rounded_rect(pixels, 20, 394, 760, 70, 14.0, card);
-    stroke_rounded_rect(pixels, 20, 394, 760, 70, 14.0, 1.5, border);
-    draw_text_clipped(pixels, 40, 418, 130, "Input", TextStyle::bold(22.0, muted));
+    let secs = ui.started.elapsed().as_secs();
+    let clock = format!("{:02}:{:02}", (secs / 60) % 100, secs % 60);
+    draw_text_clipped(
+        pixels,
+        218,
+        20,
+        336,
+        &clock,
+        TextStyle::bold(22.0, pal.accent),
+    );
+
+    let batt = format!("{:.1} V", f32::from(snap.battery_mv) / 1000.0);
+    draw_text_clipped(
+        pixels,
+        348,
+        20,
+        480,
+        &batt,
+        TextStyle::regular(22.0, pal.fg),
+    );
+
+    let mode_bg = if night { 0x253352 } else { 0x1D4472 };
+    fill_rounded_rect(pixels, 494, 11, 134, 40, 10.0, mode_bg);
+    draw_text_centered(
+        pixels,
+        (494, 11, 134, 40),
+        if night { "Night" } else { "Day" },
+        TextStyle::bold(22.0, pal.fg),
+    );
+
+    let rev_pill_bg = if rev { 0xDC2626 } else { 0x166534 };
+    fill_rounded_rect(pixels, 642, 11, 138, 40, 10.0, rev_pill_bg);
+    draw_text_centered(
+        pixels,
+        (642, 11, 138, 40),
+        if rev { "Reverse" } else { "Safe" },
+        TextStyle::bold(22.0, pal.fg),
+    );
+
+    // Horizontal 3-page swipeable carousel (only draws pages intersecting 0..800 px).
+    let scroll_px = (ui.carousel_pos * W as f32).round() as i32;
+    let ox0 = -scroll_px;
+    if ox0 + W as i32 > 0 && ox0 < W as i32 {
+        render_page_media(pixels, ox0, snap, ui, pal);
+    }
+    let ox1 = W as i32 - scroll_px;
+    if ox1 + W as i32 > 0 && ox1 < W as i32 {
+        render_page_vehicle(pixels, ox1, snap, pal);
+    }
+    let ox2 = (W as i32) * 2 - scroll_px;
+    if ox2 + W as i32 > 0 && ox2 < W as i32 {
+        render_page_sound_stage(pixels, ox2, snap, ui, pal);
+    }
+
+    // Smoothly interpolated 3-page indicator dots/pills (y = 385..393)
+    let mut dot_widths = [0i32; CAROUSEL_PAGES];
+    let mut dot_weights = [0.0f32; CAROUSEL_PAGES];
+    let mut total_dots_w = 0i32;
+    let gap = 10i32;
+    for p in 0..CAROUSEL_PAGES {
+        let weight = (1.0 - (ui.carousel_pos - p as f32).abs()).clamp(0.0, 1.0);
+        dot_weights[p] = weight;
+        dot_widths[p] = (8.0 + weight * 22.0).round() as i32;
+        total_dots_w += dot_widths[p];
+    }
+    total_dots_w += gap * (CAROUSEL_PAGES as i32 - 1);
+    let mut dot_x = (W as i32 - total_dots_w) / 2;
+    let dot_inactive = if night { 0x263A54 } else { 0x334E73 };
+    for p in 0..CAROUSEL_PAGES {
+        let col = lerp_xrgb(dot_inactive, pal.accent, dot_weights[p]);
+        fill_rounded_rect_i32(pixels, dot_x, 385, dot_widths[p], 8, 4.0, col);
+        dot_x += dot_widths[p] + gap;
+    }
+
+    // Bottom Input Activity Banner (x = 20..780, y = 402..466, 14 px rounded card)
+    fill_rounded_rect(pixels, 20, 402, 760, 64, 14.0, pal.card);
+    stroke_rounded_rect(pixels, 20, 402, 760, 64, 14.0, 1.5, pal.border);
+    draw_text_clipped(
+        pixels,
+        40,
+        423,
+        130,
+        "Input",
+        TextStyle::bold(22.0, pal.muted),
+    );
     draw_text_clipped(
         pixels,
         134,
-        418,
+        423,
         760,
         &ui.last_input,
-        TextStyle::regular(22.0, fg),
+        TextStyle::regular(22.0, pal.fg),
     );
 }
 
@@ -1204,15 +2189,232 @@ fn send_cmd_checked(
     }
 }
 
+/// Pure gesture handler separated from socket I/O so slider drag, carousel swipe, spring settle,
+/// and 2D stage pad behavior are directly unit-testable without mocks.
+fn apply_touch_event(
+    ev: &MzdInputEvent,
+    snap: &MzdStateShm,
+    brightness: &mut u8,
+    ui: &mut DashboardState,
+    now: Instant,
+) -> Option<HalCommand> {
+    let phase = InputPhase::try_from(ev.phase).ok()?;
+    let x = i32::from(ev.x);
+    let y = i32::from(ev.y);
+    let max_vol = snap.max_volume.max(1);
+
+    let update_volume_drag = |ui: &mut DashboardState, px: i32| -> Option<HalCommand> {
+        let frac = ((px - SLIDER_X) as f32 / SLIDER_W as f32).clamp(0.0, 1.0);
+        let level = volume_from_bar_frac(frac, max_vol);
+        let prev = ui.vol_drag_level;
+        ui.vol_drag_frac = Some(frac);
+        ui.vol_drag_level = Some(level);
+        ui.last_input = format!("Volume {level}/{max_vol}");
+        if prev != Some(level) {
+            Some(HalCommand::SetVolume {
+                level,
+                stream: Some(AudioStream::Media),
+            })
+        } else {
+            None
+        }
+    };
+
+    let update_backlight_drag =
+        |ui: &mut DashboardState, brightness: &mut u8, px: i32| -> Option<HalCommand> {
+            let frac = ((px - SLIDER_X) as f32 / SLIDER_W as f32).clamp(0.0, 1.0);
+            let percent = (frac * 100.0).round().clamp(10.0, 100.0) as u8;
+            let prev = ui.bl_drag_pct;
+            ui.bl_drag_frac = Some(frac);
+            ui.bl_drag_pct = Some(percent);
+            *brightness = percent;
+            ui.last_input = format!("Backlight {percent}%");
+            if prev != Some(percent) {
+                Some(HalCommand::SetBrightness { percent })
+            } else {
+                None
+            }
+        };
+
+    let update_stage_drag = |ui: &mut DashboardState, px: i32, py: i32| {
+        let cx = (STAGE_PAD_X + STAGE_PAD_W / 2) as f32;
+        let cy = (STAGE_PAD_Y + STAGE_PAD_H / 2) as f32;
+        ui.stage_x = ((px as f32 - cx) / 164.0).clamp(-1.0, 1.0);
+        ui.stage_y = ((py as f32 - cy) / 94.0).clamp(-1.0, 1.0);
+        ui.stage_vx = 0.0;
+        ui.stage_vy = 0.0;
+        ui.stage_centering = false;
+        let bal = format_stage_axis(ui.stage_x, 'L', 'R');
+        let fad = format_stage_axis(-ui.stage_y, 'R', 'F');
+        ui.last_input = format!("Stage {bal} · {fad}");
+    };
+
+    match phase {
+        InputPhase::Down => {
+            // 1. Direct Volume / Backlight slider hit-boxes on Page 0 (52 px tall touch targets).
+            if ui.carousel_pos.abs() < 0.15 {
+                if (SLIDER_X - 12..=SLIDER_X + SLIDER_W + 12).contains(&x)
+                    && (VOL_BAR_Y - 14..=VOL_BAR_Y + SLIDER_H + 14).contains(&y)
+                {
+                    ui.gesture = ActiveGesture::VolumeSlider;
+                    ui.vol_drag_level = None;
+                    return update_volume_drag(ui, x);
+                }
+                if (SLIDER_X - 12..=SLIDER_X + SLIDER_W + 12).contains(&x)
+                    && (BL_BAR_Y - 14..=BL_BAR_Y + SLIDER_H + 14).contains(&y)
+                {
+                    ui.gesture = ActiveGesture::BacklightSlider;
+                    ui.bl_drag_pct = None;
+                    return update_backlight_drag(ui, brightness, x);
+                }
+            }
+
+            // 2. Interactive Bose Balance/Fader 2D pad & Center button on Page 2.
+            if (ui.carousel_pos - 2.0).abs() < 0.15 {
+                if (STAGE_PAD_X..=STAGE_PAD_X + STAGE_PAD_W).contains(&x)
+                    && (STAGE_PAD_Y..=STAGE_PAD_Y + STAGE_PAD_H).contains(&y)
+                {
+                    ui.gesture = ActiveGesture::StagePad;
+                    update_stage_drag(ui, x, y);
+                    return None;
+                }
+                if (STAGE_CENTER_BTN_X..=STAGE_CENTER_BTN_X + STAGE_CENTER_BTN_W).contains(&x)
+                    && (STAGE_CENTER_BTN_Y..=STAGE_CENTER_BTN_Y + STAGE_CENTER_BTN_H).contains(&y)
+                {
+                    ui.stage_centering = true;
+                    ui.last_anim_at = now;
+                    ui.last_input = "Stage Centered".to_string();
+                    return None;
+                }
+            }
+
+            // 3. Page indicator strip tap or carousel swipe gesture (y = 74..398).
+            if (CAROUSEL_TOP_Y..=CAROUSEL_BOT_Y + 20).contains(&y) {
+                ui.gesture = ActiveGesture::CarouselSwipe;
+                ui.drag_start_x = ev.x;
+                ui.drag_start_pos = ui.carousel_pos;
+                ui.drag_start_page =
+                    ui.carousel_pos
+                        .round()
+                        .clamp(0.0, (CAROUSEL_PAGES - 1) as f32) as usize;
+                ui.last_drag_x = ev.x;
+                ui.last_drag_at = now;
+                ui.swipe_vel = 0.0;
+                ui.carousel_vel = 0.0;
+            }
+            ui.last_input = format!("Touch ({}, {}) · phase {}", ev.x, ev.y, ev.phase);
+            None
+        }
+        InputPhase::Move => match ui.gesture {
+            ActiveGesture::VolumeSlider => update_volume_drag(ui, x),
+            ActiveGesture::BacklightSlider => update_backlight_drag(ui, brightness, x),
+            ActiveGesture::StagePad => {
+                update_stage_drag(ui, x, y);
+                None
+            }
+            ActiveGesture::CarouselSwipe => {
+                let dx = (i32::from(ev.x) - i32::from(ui.drag_start_x)) as f32;
+                let raw = ui.drag_start_pos - dx / (DISPLAY_SHM_WIDTH as f32);
+                let max_p = (CAROUSEL_PAGES - 1) as f32;
+                ui.carousel_pos = if raw < 0.0 {
+                    raw * 0.28
+                } else if raw > max_p {
+                    max_p + (raw - max_p) * 0.28
+                } else {
+                    raw
+                };
+                let dt = now
+                    .saturating_duration_since(ui.last_drag_at)
+                    .as_secs_f32()
+                    .max(0.004);
+                let inst_vel = -((i32::from(ev.x) - i32::from(ui.last_drag_x)) as f32)
+                    / (DISPLAY_SHM_WIDTH as f32)
+                    / dt;
+                ui.swipe_vel = ui.swipe_vel * 0.45 + inst_vel * 0.55;
+                ui.last_drag_x = ev.x;
+                ui.last_drag_at = now;
+                let nearest = ui.carousel_pos.round().clamp(0.0, max_p) as usize + 1;
+                ui.last_input = format!("Swipe · Page {nearest}/{CAROUSEL_PAGES}");
+                None
+            }
+            ActiveGesture::None => None,
+        },
+        InputPhase::Up => {
+            let ended = ui.gesture;
+            ui.gesture = ActiveGesture::None;
+            match ended {
+                ActiveGesture::VolumeSlider => {
+                    ui.vol_drag_frac = None;
+                    ui.vol_drag_level = None;
+                }
+                ActiveGesture::BacklightSlider => {
+                    ui.bl_drag_frac = None;
+                    ui.bl_drag_pct = None;
+                }
+                ActiveGesture::CarouselSwipe => {
+                    let max_idx = CAROUSEL_PAGES - 1;
+                    let moved_px = (i32::from(ev.x) - i32::from(ui.drag_start_x)).abs();
+                    let next_page = if moved_px < 12 && (376..=404).contains(&y) {
+                        // Tap on the page indicator strip jumps directly to the tapped page dot.
+                        if x < 386 {
+                            0
+                        } else if x <= 414 {
+                            1
+                        } else {
+                            2
+                        }
+                    } else if ui.swipe_vel > 0.55 {
+                        (ui.drag_start_page + 1).min(max_idx)
+                    } else if ui.swipe_vel < -0.55 {
+                        ui.drag_start_page.saturating_sub(1)
+                    } else {
+                        ui.carousel_pos.round().clamp(0.0, max_idx as f32) as usize
+                    };
+                    ui.carousel_vel = if moved_px < 12 {
+                        0.0
+                    } else {
+                        ui.swipe_vel.clamp(-6.0, 6.0)
+                    };
+                    ui.set_target_page(next_page, now);
+                    let page_name = match next_page {
+                        0 => "Media & Controls",
+                        1 => "Vehicle Telemetry",
+                        _ => "Sound Stage",
+                    };
+                    ui.last_input =
+                        format!("Page {}/{CAROUSEL_PAGES} · {page_name}", next_page + 1);
+                }
+                ActiveGesture::StagePad | ActiveGesture::None => {}
+            }
+            None
+        }
+        InputPhase::Cancel => {
+            let ended = ui.gesture;
+            ui.gesture = ActiveGesture::None;
+            ui.vol_drag_frac = None;
+            ui.vol_drag_level = None;
+            ui.bl_drag_frac = None;
+            ui.bl_drag_pct = None;
+            if ended == ActiveGesture::CarouselSwipe {
+                ui.carousel_vel = 0.0;
+                ui.set_target_page(ui.drag_start_page, now);
+            }
+            None
+        }
+    }
+}
+
 /// Handle a 16-byte binary input event from `/run/mzd/input.sock`.
 fn handle_input(
     ev: &MzdInputEvent,
-    reverse_active: bool,
+    snap: &MzdStateShm,
     brightness: &mut u8,
     hal: &HalClient,
     next_id: &mut u32,
     ui: &mut DashboardState,
+    now: Instant,
 ) {
+    let reverse_active = snap.is_reverse();
     match InputKind::try_from(ev.kind) {
         Ok(InputKind::Rotary) => match RotaryId::try_from(ev.code) {
             Ok(RotaryId::Volume) => {
@@ -1241,17 +2443,45 @@ fn handle_input(
             if let Ok(key) = CarKey::try_from(ev.code) {
                 let pressed = ev.phase == InputPhase::Down as u8;
                 if pressed {
-                    ui.last_input = format!("Button {key:?}");
+                    match key {
+                        CarKey::CommanderRight => {
+                            let next = (ui.target_page + 1).min(CAROUSEL_PAGES - 1);
+                            ui.set_target_page(next, now);
+                            ui.last_input =
+                                format!("Commander Right · Page {}/{CAROUSEL_PAGES}", next + 1);
+                        }
+                        CarKey::CommanderLeft => {
+                            let next = ui.target_page.saturating_sub(1);
+                            ui.set_target_page(next, now);
+                            ui.last_input =
+                                format!("Commander Left · Page {}/{CAROUSEL_PAGES}", next + 1);
+                        }
+                        CarKey::Home => {
+                            ui.set_target_page(0, now);
+                            ui.last_input = "Home · Page 1/3".to_string();
+                        }
+                        _ => {
+                            ui.last_input = format!("Button {key:?}");
+                        }
+                    }
                 }
                 println!("[hello-cmu] button {key:?} pressed={pressed}");
             }
         }
         Ok(InputKind::Touch) => {
-            ui.last_input = format!("Touch ({}, {}) · phase {}", ev.x, ev.y, ev.phase);
-            println!(
-                "[hello-cmu] touch slot={} phase={} ({}, {})",
-                ev.code, ev.phase, ev.x, ev.y
-            );
+            if let Some(cmd) = apply_touch_event(ev, snap, brightness, ui, now) {
+                if !reverse_active {
+                    let id = *next_id;
+                    *next_id = next_id.wrapping_add(1).max(1);
+                    let _ = hal.send_cmd(id, false, cmd);
+                }
+            }
+            if ev.phase != InputPhase::Move as u8 {
+                println!(
+                    "[hello-cmu] touch slot={} phase={} ({}, {})",
+                    ev.code, ev.phase, ev.x, ev.y
+                );
+            }
         }
         Err(_) => {}
     }
@@ -1411,11 +2641,12 @@ fn run_guest_with_display(
                 Ok(Some(ev)) => {
                     handle_input(
                         &ev,
-                        last_reverse,
+                        &last_snap,
                         &mut brightness,
                         &hal,
                         &mut next_id,
                         &mut ui,
+                        Instant::now(),
                     );
                     handled_inputs += 1;
                     if let Some(limit) = max_input_events {
@@ -1516,6 +2747,17 @@ fn run_guest_with_display(
             }
         }
 
+        let frame_now = Instant::now();
+        if ui.is_animating() {
+            let dt = frame_now
+                .saturating_duration_since(ui.last_anim_at)
+                .as_secs_f32();
+            ui.last_anim_at = frame_now;
+            ui.step_animations(dt);
+        } else {
+            ui.last_anim_at = frame_now;
+        }
+
         let cur = shm.try_read().unwrap_or(last_snap);
         render_if_changed(&mut display, &cur, &mut ui, &mut last_rendered);
 
@@ -1531,10 +2773,10 @@ fn run_guest_with_display(
                 revents: 0,
             },
         ];
-        let poll_ms = if drm_yield == DrmYieldState::Holding {
-            100
-        } else {
+        let poll_ms = if ui.is_animating() || drm_yield != DrmYieldState::Holding {
             16
+        } else {
+            100
         };
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
         if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
@@ -2136,6 +3378,224 @@ mod tests {
         ui.last_input = "Touch (400, 240) · phase 1".to_string();
         let fp4 = RenderFingerprint::capture(&snap, &ui);
         assert_ne!(fp3, fp4, "input update must invalidate fingerprint");
+    }
+
+    #[test]
+    fn volume_and_backlight_bars_are_directly_touch_draggable_1_to_1() {
+        let snap = MzdStateShm {
+            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::BOSE_AMP,
+            volume: 20,
+            max_volume: 63,
+            backlight_pct: 50,
+            battery_mv: 12_600,
+            ..MzdStateShm::default()
+        };
+        let mut brightness = 50u8;
+        let mut ui = DashboardState::default();
+        let t0 = Instant::now();
+
+        // Touch down near right end of Volume bar -> locks to VolumeSlider & emits SetVolume.
+        let down = MzdInputEvent::touch(
+            1,
+            0,
+            InputPhase::Down,
+            (SLIDER_X + SLIDER_W) as i16,
+            (VOL_BAR_Y + 12) as i16,
+            0,
+        );
+        let cmd = apply_touch_event(&down, &snap, &mut brightness, &mut ui, t0);
+        assert_eq!(ui.gesture, ActiveGesture::VolumeSlider);
+        assert_eq!(
+            cmd,
+            Some(HalCommand::SetVolume {
+                level: 63,
+                stream: Some(AudioStream::Media),
+            })
+        );
+
+        // Drag to midpoint -> perceptual inverse keeps thumb glued under finger (~23/63 for 0.5^1.47).
+        let mv = MzdInputEvent::touch(
+            2,
+            0,
+            InputPhase::Move,
+            (SLIDER_X + SLIDER_W / 2) as i16,
+            (VOL_BAR_Y + 12) as i16,
+            1,
+        );
+        let cmd2 = apply_touch_event(
+            &mv,
+            &snap,
+            &mut brightness,
+            &mut ui,
+            t0 + Duration::from_millis(16),
+        );
+        let expected_mid = volume_from_bar_frac(0.5, 63);
+        assert_eq!(
+            cmd2,
+            Some(HalCommand::SetVolume {
+                level: expected_mid,
+                stream: Some(AudioStream::Media),
+            })
+        );
+        assert!((perceptual_volume_fill(expected_mid, 63) - 0.5).abs() < 0.03);
+
+        // Release clears drag override cleanly.
+        let up = MzdInputEvent::touch(
+            3,
+            0,
+            InputPhase::Up,
+            (SLIDER_X + SLIDER_W / 2) as i16,
+            (VOL_BAR_Y + 12) as i16,
+            2,
+        );
+        let _ = apply_touch_event(
+            &up,
+            &snap,
+            &mut brightness,
+            &mut ui,
+            t0 + Duration::from_millis(32),
+        );
+        assert_eq!(ui.gesture, ActiveGesture::None);
+        assert!(ui.vol_drag_frac.is_none());
+
+        // Touch & drag Backlight bar to 80% -> emits SetBrightness { percent: 80 }.
+        let bl_x = (SLIDER_X as f32 + SLIDER_W as f32 * 0.80).round() as i16;
+        let bl_down = MzdInputEvent::touch(4, 0, InputPhase::Down, bl_x, (BL_BAR_Y + 12) as i16, 3);
+        let bl_cmd = apply_touch_event(
+            &bl_down,
+            &snap,
+            &mut brightness,
+            &mut ui,
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(ui.gesture, ActiveGesture::BacklightSlider);
+        assert_eq!(bl_cmd, Some(HalCommand::SetBrightness { percent: 80 }));
+        assert_eq!(brightness, 80);
+    }
+
+    #[test]
+    fn carousel_swipe_follows_finger_1_to_1_and_springs_cleanly_to_idle() {
+        let snap = MzdStateShm {
+            flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::BOSE_AMP,
+            volume: 32,
+            max_volume: 63,
+            backlight_pct: 60,
+            battery_mv: 12_600,
+            steering_deg_x10: 180,
+            speed_kph_x10: 480,
+            gear: 4,
+            ..MzdStateShm::default()
+        };
+        let mut brightness = 60u8;
+        let mut ui = DashboardState::default();
+        let t0 = Instant::now();
+
+        // Start swipe in left card area (outside sliders), drag left 320 px (0.4 page) & release fast.
+        let _ = apply_touch_event(
+            &MzdInputEvent::touch(1, 0, InputPhase::Down, 260, 220, 0),
+            &snap,
+            &mut brightness,
+            &mut ui,
+            t0,
+        );
+        assert_eq!(ui.gesture, ActiveGesture::CarouselSwipe);
+
+        let _ = apply_touch_event(
+            &MzdInputEvent::touch(2, 0, InputPhase::Move, 60, 220, 1),
+            &snap,
+            &mut brightness,
+            &mut ui,
+            t0 + Duration::from_millis(32),
+        );
+        assert!(
+            (ui.carousel_pos - 0.25).abs() < 0.01,
+            "carousel must follow finger 1:1 (200px / 800px = 0.25), got {}",
+            ui.carousel_pos
+        );
+
+        let _ = apply_touch_event(
+            &MzdInputEvent::touch(3, 0, InputPhase::Up, 60, 220, 2),
+            &snap,
+            &mut brightness,
+            &mut ui,
+            t0 + Duration::from_millis(48),
+        );
+        assert_eq!(
+            ui.target_page, 1,
+            "fast leftward flick must advance to Page 1"
+        );
+        assert!(
+            ui.is_animating(),
+            "spring must animate smoothly after release"
+        );
+
+        // Step 60 fps spring frames until settled -> must settle strictly to 1.0 and stop animating!
+        let mut fb = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
+        for _ in 0..90 {
+            ui.step_animations(1.0 / 60.0);
+            render_dashboard_pixels(&mut fb, &snap, &mut ui);
+        }
+        assert_eq!(ui.carousel_pos, 1.0);
+        assert!(
+            !ui.is_animating(),
+            "spring must snap cleanly to rest so idle CPU returns to ~0%"
+        );
+
+        // Page 2 Bose Balance/Fader 2D pad drag + Center Stage spring reset.
+        ui.carousel_pos = 2.0;
+        ui.target_page = 2;
+        let _ = apply_touch_event(
+            &MzdInputEvent::touch(
+                4,
+                0,
+                InputPhase::Down,
+                (STAGE_PAD_X + 320) as i16,
+                (STAGE_PAD_Y + 60) as i16,
+                3,
+            ),
+            &snap,
+            &mut brightness,
+            &mut ui,
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(ui.gesture, ActiveGesture::StagePad);
+        assert!(ui.stage_x > 0.5 && ui.stage_y < -0.5);
+        render_dashboard_pixels(&mut fb, &snap, &mut ui);
+        let _ = apply_touch_event(
+            &MzdInputEvent::touch(
+                5,
+                0,
+                InputPhase::Up,
+                (STAGE_PAD_X + 320) as i16,
+                (STAGE_PAD_Y + 60) as i16,
+                4,
+            ),
+            &snap,
+            &mut brightness,
+            &mut ui,
+            t0 + Duration::from_secs(2),
+        );
+        // Tap Center Stage button -> springs smoothly back to (0, 0).
+        let _ = apply_touch_event(
+            &MzdInputEvent::touch(
+                6,
+                0,
+                InputPhase::Down,
+                (STAGE_CENTER_BTN_X + 80) as i16,
+                (STAGE_CENTER_BTN_Y + 25) as i16,
+                5,
+            ),
+            &snap,
+            &mut brightness,
+            &mut ui,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(ui.stage_centering && ui.is_animating());
+        for _ in 0..90 {
+            ui.step_animations(1.0 / 60.0);
+        }
+        assert_eq!((ui.stage_x, ui.stage_y), (0.0, 0.0));
+        assert!(!ui.is_animating());
     }
 
     #[test]
