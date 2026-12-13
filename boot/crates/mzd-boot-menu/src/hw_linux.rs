@@ -380,7 +380,7 @@ pub fn prompt_action_to_exit_code(action: &MenuAction) -> Option<u8> {
         MenuAction::None => None,
         MenuAction::Dismiss => Some(EXIT_DISMISS),
         MenuAction::TryUsb(_) => Some(EXIT_TRY_USB),
-        MenuAction::InstallUsb { .. } => Some(EXIT_INSTALL_USB),
+        MenuAction::InstallUsb(_) => Some(EXIT_INSTALL_USB),
         MenuAction::Preempted => Some(EXIT_PREEMPTED),
         _ => Some(EXIT_DISMISS),
     }
@@ -1478,6 +1478,10 @@ mod linux_hw {
                             dtb_sha256: rep.dtb_sha256.to_string(),
                             initramfs_path: rep.initramfs_path.map(|p| dir.join(p)),
                             initramfs_sha256: rep.initramfs_sha256.map(|d| d.to_string()),
+                            mzd_boot_initramfs_path: rep
+                                .mzd_boot_initramfs_path
+                                .map(|p| dir.join(p)),
+                            mzd_boot_initramfs_sha256: rep.mzd_boot_initramfs_sha256,
                             cmdline: rep.cmdline,
                             bundled_mzd_boot_sha256: rep.mzd_boot_payload_sha256,
                             bundled_mzd_boot_version: rep.mzd_boot_version,
@@ -1983,12 +1987,9 @@ mod linux_hw {
                     continue;
                 }
                 if act != MenuAction::None {
-                    let keep_usb =
-                        matches!(act, MenuAction::TryUsb(_) | MenuAction::InstallUsb { .. });
-                    let keep_drm = matches!(
-                        act,
-                        MenuAction::InstallUsb { .. } | MenuAction::UninstallStock
-                    );
+                    let keep_usb = matches!(act, MenuAction::TryUsb(_) | MenuAction::InstallUsb(_));
+                    let keep_drm =
+                        matches!(act, MenuAction::InstallUsb(_) | MenuAction::UninstallStock);
                     if keep_drm {
                         render_menu(state, &mut canvas);
                         let _ = disp.present(&canvas, false);
@@ -2136,6 +2137,8 @@ mod tests {
             dtb_sha256: "bb".repeat(32),
             initramfs_path: None,
             initramfs_sha256: None,
+            mzd_boot_initramfs_path: None,
+            mzd_boot_initramfs_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,

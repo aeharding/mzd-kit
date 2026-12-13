@@ -64,7 +64,7 @@ pub fn render_progress_frame_detailed(spec: &FbProgressSpec<'_>) -> Vec<u32> {
 
     let title = match spec.kind {
         FbProgressKind::Installing => format!("Installing {}...", spec.os_name),
-        FbProgressKind::Uninstalling => format!("Uninstalling {}...", spec.os_name),
+        FbProgressKind::Uninstalling => "Restoring Factory".to_string(),
     };
     let pct = spec.pct.min(100);
     let show_acc_hint = spec.multi_minute_p1_copy && !spec.done;
@@ -142,7 +142,7 @@ pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usiz
         (FbProgressKind::Installing, 1) => (64u8, "Installing", false),
         (FbProgressKind::Installing, _) => (100u8, "Restarting", true),
         (FbProgressKind::Uninstalling, 0) => (25u8, "Verifying", false),
-        (FbProgressKind::Uninstalling, 1) => (64u8, "Uninstalling", false),
+        (FbProgressKind::Uninstalling, 1) => (64u8, "Restoring", false),
         (FbProgressKind::Uninstalling, _) => (100u8, "Restarting", true),
     };
     render_progress_frame_detailed(&FbProgressSpec {
@@ -371,11 +371,18 @@ mod linux_fb0 {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     use std::ptr;
+    use std::thread;
+    use std::time::Duration;
 
-    const FBIOGET_VSCREENINFO: usize = 0x4600;
-    const FBIOGET_FSCREENINFO: usize = 0x4602;
-    const FBIOBLANK: usize = 0x4611;
-    const FB_BLANK_UNBLANK: usize = 0;
+    pub(super) const FBIOGET_VSCREENINFO: usize = 0x4600;
+    pub(super) const FBIOPUT_VSCREENINFO: usize = 0x4601;
+    pub(super) const FBIOGET_FSCREENINFO: usize = 0x4602;
+    pub(super) const FBIOPAN_DISPLAY: usize = 0x4606;
+    pub(super) const FBIOBLANK: usize = 0x4611;
+    pub(super) const FB_ACTIVATE_NOW: u32 = 0;
+    pub(super) const FB_ACTIVATE_FORCE: u32 = 128;
+    pub(super) const FB_BLANK_UNBLANK: usize = 0;
+    pub(super) const FB_BLANK_POWERDOWN: usize = 4;
     const PROT_READ: c_int = 1;
     const PROT_WRITE: c_int = 2;
     const MAP_SHARED: c_int = 1;
@@ -463,7 +470,7 @@ mod linux_fb0 {
     }
 
     pub(super) struct Fb0Handle {
-        _file: File,
+        file: File,
         ptr: *mut u8,
         smem_len: usize,
         xres: usize,
@@ -471,6 +478,7 @@ mod linux_fb0 {
         bpp: u32,
         line_length: usize,
         red_offset: u32,
+        var: FbVarScreeninfo,
     }
 
     impl Fb0Handle {
@@ -483,13 +491,35 @@ mod linux_fb0 {
                 .ok()?;
             let fd = file.as_raw_fd();
             let mut var = FbVarScreeninfo::default();
-            // SAFETY: Zeroed `FbFixScreeninfo` matches Linux UAPI layout.
+            // SAFETY: Valid `/dev/fb0` fd and `FbVarScreeninfo` matches Linux UAPI layout.
+            if unsafe { ioctl(fd, FBIOGET_VSCREENINFO, &mut var) } != 0 {
+                return None;
+            }
+            // Force a real `mxcfb_set_par()` + IPU1/LDB clock bring-up on Stock 3.0.35
+            // (`mxc_ipuv3_fb` boots with `late_init=1`, skipping modeset when kexec'd from a
+            // headless Linux 7 boot). Cycling `POWERDOWN -> UNBLANK` also forces `cur_blank`
+            // transition so `mxcfb_blank()` enables the LDB channel before LVDS wake!
+            var.xoffset = 0;
+            var.yoffset = 0;
+            var.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+            // SAFETY: Valid `/dev/fb0` fd and UAPI-matching `var` + standard fbdev blank ioctls.
+            unsafe {
+                let _ = ioctl(fd, FBIOPUT_VSCREENINFO, &mut var);
+                let _ = ioctl(fd, FBIOBLANK, FB_BLANK_POWERDOWN);
+            }
+            thread::sleep(Duration::from_millis(10));
+            // SAFETY: Valid `/dev/fb0` fd; re-read active `var`/`fix` after forced modeset.
             let mut fix: FbFixScreeninfo = unsafe { std::mem::zeroed() };
+            unsafe {
+                let _ = ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
+            }
             if unsafe { ioctl(fd, FBIOGET_VSCREENINFO, &mut var) } != 0
                 || unsafe { ioctl(fd, FBIOGET_FSCREENINFO, &mut fix) } != 0
             {
                 return None;
             }
+            var.xoffset = 0;
+            var.yoffset = 0;
             let xres = var.xres as usize;
             let yres = var.yres as usize;
             let line_length = fix.line_length as usize;
@@ -516,12 +546,8 @@ mod linux_fb0 {
             if ptr == MAP_FAILED {
                 return None;
             }
-            // SAFETY: Unblank framebuffer best-effort so progress is visible.
-            unsafe {
-                let _ = ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
-            }
             Some(Self {
-                _file: file,
+                file,
                 ptr: ptr as *mut u8,
                 smem_len,
                 xres,
@@ -529,6 +555,7 @@ mod linux_fb0 {
                 bpp: var.bits_per_pixel,
                 line_length,
                 red_offset: var.red.offset,
+                var,
             })
         }
 
@@ -576,6 +603,11 @@ mod linux_fb0 {
                     }
                 }
             }
+            // Ensure active scanout points to page 0 after blitting (`mxc_ipuv3_fb`).
+            // SAFETY: Valid `/dev/fb0` fd and UAPI-matching `self.var`.
+            unsafe {
+                let _ = ioctl(self.file.as_raw_fd(), FBIOPAN_DISPLAY, &mut self.var);
+            }
         }
     }
 
@@ -610,5 +642,19 @@ mod tests {
         }
         assert_eq!(xrgb8888_to_rgb565(0x00ff_ffff), 0xffff);
         assert_eq!(xrgb8888_to_rgb565(0x0000_0000), 0x0000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_fbdev_uapi_constants_match_kernel_headers() {
+        assert_eq!(linux_fb0::FBIOGET_VSCREENINFO, 0x4600);
+        assert_eq!(linux_fb0::FBIOPUT_VSCREENINFO, 0x4601);
+        assert_eq!(linux_fb0::FBIOGET_FSCREENINFO, 0x4602);
+        assert_eq!(linux_fb0::FBIOPAN_DISPLAY, 0x4606);
+        assert_eq!(linux_fb0::FBIOBLANK, 0x4611);
+        assert_eq!(linux_fb0::FB_ACTIVATE_NOW, 0);
+        assert_eq!(linux_fb0::FB_ACTIVATE_FORCE, 128);
+        assert_eq!(linux_fb0::FB_BLANK_UNBLANK, 0);
+        assert_eq!(linux_fb0::FB_BLANK_POWERDOWN, 4);
     }
 }

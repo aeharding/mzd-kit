@@ -5,8 +5,8 @@
 //! - Standard `Cancel`-default 2-step confirmation screens (never accidental destructive clicks)
 //! - Mazda physical `★` Favorites button (`VIP 0x00b6`) toggles power-on default OS (`Custom`/`Stock`)
 //! - Option 2A live USB/SD scratch gate (`>= 3 GiB` writable) on `ConfirmUninstall`
-//! - Unified `Install OS?` Current/New confirmation with keyless BIOS-style `Install OS only` / `Install OS + mzd-boot` split
-//! - Live USB hotplug keeps `Uninstall <Name>` visible
+//! - Clean 2-row `Cancel` / `Install` confirmation with `Install <Name>?` title and quiet `mzd-boot` version transition note
+//! - Live USB hotplug keeps `Restore Factory` visible
 //! - Calm progress screens with real `%`, dynamic ETA, and ACC-shutoff guidance lock all inputs
 
 #![forbid(unsafe_code)]
@@ -162,6 +162,10 @@ pub struct UsbBundleInfo {
     pub dtb_sha256: String,
     pub initramfs_path: Option<PathBuf>,
     pub initramfs_sha256: Option<String>,
+    /// Optional slim standalone `mzd-boot` initramfs (`zImage + dtb + mzd_boot_initramfs <= 17.808 MiB`)
+    /// flashed into `/dev/ffx00` during Path A installs when `initramfs` is a larger Live-USB `Try` payload.
+    pub mzd_boot_initramfs_path: Option<PathBuf>,
+    pub mzd_boot_initramfs_sha256: Option<String>,
     pub cmdline: Option<String>,
     /// Deterministic `MZD_BOOT_SPLIT_V1` SHA-256 of the standalone `mzd-boot` payload bundled on
     /// this USB stick (`None` if the bundle carries no standalone `mzd-boot` initramfs payload).
@@ -382,13 +386,7 @@ pub enum MenuAction {
     BootInstalled,
     BootStock,
     TryUsb(Box<UsbBundleInfo>),
-    InstallUsb {
-        bundle: Box<UsbBundleInfo>,
-        /// Whether to also update `/dev/ffx00` standalone `mzd-boot` alongside the OS install:
-        /// `false` for `Install OS only` (or identical/omitted `mzd-boot`); `true` for explicit
-        /// `Install OS + mzd-boot` opt-in or first-time Path A install.
-        update_bootloader: bool,
-    },
+    InstallUsb(Box<UsbBundleInfo>),
     UninstallStock,
     /// User toggled the power-on default OS via `★` Favorites; persist to `boot-state.toml` and stay in menu!
     PersistDefaultOs(DefaultOsChoice),
@@ -405,12 +403,9 @@ pub struct MenuState {
     /// Recorded SHA-256 (`MZD_BOOT_SPLIT_V1`) of currently installed `/dev/ffx00` `mzd-boot`
     /// from `boot-state.toml` (`None` on first-time install or legacy non-`p3` setups).
     pub installed_mzd_boot_sha256: Option<String>,
-    /// True when no custom OS is installed yet (first-time install shows simple
-    /// `Install <Name> <Ver>?` + `Cancel` / `Install`, writing both `mzd-boot` and `mmcblk0p3`).
+    /// True when no custom OS is installed yet (first-time install shows `Install <Name>?` +
+    /// `Cancel` / `Install <Name> <Ver>`, writing both `mzd-boot` and `mmcblk0p3`).
     pub is_first_time_install: bool,
-    /// True when the caller can distinguish `Install OS only` vs `Install OS + mzd-boot`
-    /// (`true` in standalone `mzd-boot menu`, `false` in hosted `usb-prompt` with 4 frozen exit codes).
-    pub allow_bootloader_choice: bool,
     pub default_os: DefaultOsChoice,
     /// Require a writable `>= 3 GiB` USB/SD scratch drive on `ConfirmUninstall` (true for Path A
     /// `mmcblk0p3` installs; false for legacy Split-TOOB installs without `mmcblk0p3`).
@@ -441,7 +436,6 @@ impl MenuState {
             installed_version: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
-            allow_bootloader_choice: true,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
@@ -465,7 +459,6 @@ impl MenuState {
             installed_version: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
-            allow_bootloader_choice: true,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
@@ -492,7 +485,6 @@ impl MenuState {
             installed_version: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
-            allow_bootloader_choice: false,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: false,
             scratch_media: None,
@@ -542,10 +534,10 @@ impl MenuState {
     }
 
     /// True iff the plugged USB bundle includes a standalone `mzd-boot` payload whose SHA-256
-    /// differs from the currently installed `mzd-boot` (on an existing install where the user can
-    /// opt between `Install OS only` and `Install OS + mzd-boot`).
+    /// differs from the currently installed `mzd-boot` (displays the quiet informational
+    /// `mzd-boot <cur> → <new>` line on `ConfirmInstall`).
     pub fn has_different_bundled_mzd_boot(&self) -> bool {
-        if self.is_first_time_install || !self.allow_bootloader_choice {
+        if self.is_first_time_install {
             return false;
         }
         let Some(usb) = self.usb.as_ref() else {
@@ -655,13 +647,7 @@ impl MenuState {
                     1
                 }
             }
-            Screen::ConfirmInstall { .. } => {
-                if self.has_different_bundled_mzd_boot() {
-                    3
-                } else {
-                    2
-                }
-            }
+            Screen::ConfirmInstall { .. } => 2,
             Screen::ParkedPopup { .. } => {
                 if self.allow_install {
                     3
@@ -951,13 +937,6 @@ impl MenuState {
                     self.return_to_screen(return_to);
                     MenuAction::None
                 } else if let Some(usb) = self.usb.clone() {
-                    let update_bootloader = if self.has_different_bundled_mzd_boot() {
-                        // Row 1 = "Install OS only" (safe BIOS default, skips /dev/ffx00)
-                        // Row 2 = "Install OS + mzd-boot" (explicit opt-in)
-                        focus >= 2
-                    } else {
-                        self.is_first_time_install
-                    };
                     let progress_kind = if self.is_first_time_install {
                         ProgressKind::FirstTimeInstall
                     } else {
@@ -969,10 +948,7 @@ impl MenuState {
                         pct_override: None,
                         eta_secs_override: None,
                     };
-                    MenuAction::InstallUsb {
-                        bundle: Box::new(usb),
-                        update_bootloader,
-                    }
+                    MenuAction::InstallUsb(Box::new(usb))
                 } else {
                     self.return_to_screen(return_to);
                     MenuAction::None
@@ -1043,6 +1019,8 @@ mod tests {
             dtb_sha256: "22".repeat(32),
             initramfs_path: Some(PathBuf::from("/mnt/usb/boot/initramfs.cpio.zst")),
             initramfs_sha256: Some("11".repeat(32)),
+            mzd_boot_initramfs_path: None,
+            mzd_boot_initramfs_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
@@ -1214,10 +1192,7 @@ mod tests {
         pop.handle_input(MenuInput::RotateCw);
         assert!(matches!(
             pop.handle_input(MenuInput::OkPress),
-            MenuAction::InstallUsb {
-                update_bootloader: false,
-                ..
-            }
+            MenuAction::InstallUsb(_)
         ));
     }
 
@@ -1317,7 +1292,7 @@ mod tests {
         let sha_a = "a".repeat(64);
         let sha_b = "b".repeat(64);
 
-        // 1. Same bundled mzd-boot SHA-256 (case-insensitive) -> 2 rows, skips /dev/ffx00
+        // 1. Same bundled mzd-boot SHA-256 (case-insensitive) -> 2 rows, no mzd-boot line
         let mut usb_same = sample_usb("Greenlight");
         usb_same.version = Some("0.5.0".to_string());
         usb_same.bundled_mzd_boot_sha256 = Some(sha_a.to_ascii_uppercase());
@@ -1334,10 +1309,7 @@ mod tests {
         st.handle_input(MenuInput::RotateCw); // focus 1 = Install
         assert!(matches!(
             st.handle_input(MenuInput::OkPress),
-            MenuAction::InstallUsb {
-                update_bootloader: false,
-                ..
-            }
+            MenuAction::InstallUsb(_)
         ));
         assert!(matches!(
             st.screen,
@@ -1347,7 +1319,8 @@ mod tests {
             }
         ));
 
-        // 2. Different bundled mzd-boot SHA-256 -> 3 rows: Cancel / Install OS only / Install OS + mzd-boot
+        // 2. Different bundled mzd-boot SHA-256 -> STILL 2 rows (`Cancel` / `Install`),
+        //    plus quiet informational `mzd-boot <cur> -> <new>` transition line!
         let mut usb_diff = sample_usb("MyOS");
         usb_diff.version = Some("1.0".to_string());
         usb_diff.bundled_mzd_boot_sha256 = Some(sha_b.clone());
@@ -1381,54 +1354,16 @@ mod tests {
             Some(("0.4.0".to_string(), "bundled".to_string()))
         );
 
-        // Row 1 = "Install OS only" -> update_bootloader: false
         st_diff.handle_input(MenuInput::RotateCw);
         st_diff.handle_input(MenuInput::OkPress);
-        assert_eq!(st_diff.row_count(), 3);
-        let mut st_opt_in = st_diff.clone();
-        st_diff.handle_input(MenuInput::RotateCw); // focus 1 = Install OS only
+        assert_eq!(st_diff.row_count(), 2);
+        st_diff.handle_input(MenuInput::RotateCw); // focus 1 = Install
         assert!(matches!(
             st_diff.handle_input(MenuInput::OkPress),
-            MenuAction::InstallUsb {
-                update_bootloader: false,
-                ..
-            }
+            MenuAction::InstallUsb(_)
         ));
 
-        // Row 2 = "Install OS + mzd-boot" -> update_bootloader: true
-        st_opt_in.handle_input(MenuInput::RotateCw); // focus 1
-        st_opt_in.handle_input(MenuInput::RotateCw); // focus 2
-        assert!(matches!(
-            st_opt_in.handle_input(MenuInput::OkPress),
-            MenuAction::InstallUsb {
-                update_bootloader: true,
-                ..
-            }
-        ));
-
-        // Hotplug USB swap while on focus 2 clamps safely to Cancel when new USB omits mzd-boot
-        let mut st_swap = MenuState::new_main(
-            "v0.4.0",
-            Some("Greenlight"),
-            Some(usb_diff.clone()),
-            true,
-            true,
-        );
-        st_swap.installed_mzd_boot_sha256 = Some(sha_a.clone());
-        st_swap.screen = Screen::ConfirmInstall {
-            focus: 2,
-            return_to: ReturnScreen::MainWithUsb,
-        };
-        st_swap.handle_input(MenuInput::UsbInserted(Box::new(sample_usb("OtherOS"))));
-        assert_eq!(
-            st_swap.screen,
-            Screen::ConfirmInstall {
-                focus: 0,
-                return_to: ReturnScreen::MainWithUsb
-            }
-        );
-
-        // 3. First-time install -> 2 rows, Current Mazda Connect, update_bootloader: true, FirstTimeInstall
+        // 3. First-time install -> 2 rows (`Cancel` / `Install <Name> <Ver>`), FirstTimeInstall
         let mut st_first = MenuState::new_main("v0.4.0", None, Some(usb_diff.clone()), true, true);
         st_first.is_first_time_install = true;
         st_first.handle_input(MenuInput::RotateCw);
@@ -1438,10 +1373,7 @@ mod tests {
         st_first.handle_input(MenuInput::RotateCw);
         assert!(matches!(
             st_first.handle_input(MenuInput::OkPress),
-            MenuAction::InstallUsb {
-                update_bootloader: true,
-                ..
-            }
+            MenuAction::InstallUsb(_)
         ));
         assert!(matches!(
             st_first.screen,
@@ -1451,13 +1383,12 @@ mod tests {
             }
         ));
 
-        // 4. Hosted ParkedPopup preserves frozen 2-row confirm (allow_bootloader_choice == false)
+        // 4. Hosted ParkedPopup preserves 2-row confirm cleanly
         let mut pop = MenuState::new_parked_popup("v0.4.0", Some("Greenlight"), usb_diff, true);
         pop.installed_mzd_boot_sha256 = Some(sha_a);
         pop.handle_input(MenuInput::RotateCw);
         pop.handle_input(MenuInput::RotateCw);
         pop.handle_input(MenuInput::OkPress);
-        assert!(!pop.has_different_bundled_mzd_boot());
         assert_eq!(pop.row_count(), 2);
     }
 }

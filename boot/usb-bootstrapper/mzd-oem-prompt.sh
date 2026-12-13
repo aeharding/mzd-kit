@@ -674,6 +674,40 @@ parse_toml_string_from_file() {
     ' "$src_file" 2>/dev/null || true
 }
 
+parse_toml_section_string_from_file() {
+    src_file="$1"
+    sec="$2"
+    key="$3"
+    awk -v target_sec="$sec" -v k="$key" '
+        BEGIN { in_sec = 0 }
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*\[/ {
+            s = $0
+            sub(/^[[:space:]]*\[[[:space:]]*/, "", s)
+            sub(/[[:space:]]*\][[:space:]]*(#.*)?$/, "", s)
+            in_sec = (s == target_sec) ? 1 : 0
+            next
+        }
+        in_sec {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            if (index(line, k) != 1) next
+            rest = substr(line, length(k) + 1)
+            sub(/^[[:space:]]*/, "", rest)
+            if (substr(rest, 1, 1) != "=") next
+            rest = substr(rest, 2)
+            sub(/^[[:space:]]*/, "", rest)
+            if (substr(rest, 1, 1) != "\"") next
+            rest = substr(rest, 2)
+            q = index(rest, "\"")
+            if (q <= 0) next
+            val = substr(rest, 1, q - 1)
+            print val
+            exit
+        }
+    ' "$src_file" 2>/dev/null || true
+}
+
 sanitize_label_part() {
     raw="$1"
     max_len="$2"
@@ -767,6 +801,9 @@ MANIFEST_FILE="${USB_DIR}/cmu-boot.toml"
 KERNEL_REL=""
 DTB_REL=""
 INITRAMFS_REL=""
+MZD_BOOT_INITRAMFS_REL=""
+INSTALL_INITRAMFS_REL=""
+INSTALL_INITRAMFS_SHA256=""
 CMDLINE_VAL=""
 CLEAN_NAME="${CLEAN_NAME:-}"
 CLEAN_VER="${CLEAN_VER:-}"
@@ -830,6 +867,18 @@ if [ "$RESUME_MODE" -eq 0 ] || [ "$RESUME_OP" = "install" ]; then
     KERNEL_REL=$(parse_toml_string_from_file "$MANIFEST_FILE" "kernel")
     DTB_REL=$(parse_toml_string_from_file "$MANIFEST_FILE" "dtb")
     INITRAMFS_REL=$(parse_toml_string_from_file "$MANIFEST_FILE" "initramfs")
+    MZD_BOOT_INITRAMFS_REL=$(parse_toml_string_from_file "$MANIFEST_FILE" "mzd_boot_initramfs")
+    if [ -n "$MZD_BOOT_INITRAMFS_REL" ]; then
+        INSTALL_INITRAMFS_REL="$MZD_BOOT_INITRAMFS_REL"
+        cand_ir_sha=$(parse_toml_section_string_from_file "$MANIFEST_FILE" "sha256" "mzd_boot_initramfs" | tr 'A-F' 'a-f')
+    else
+        INSTALL_INITRAMFS_REL="$INITRAMFS_REL"
+        cand_ir_sha=$(parse_toml_section_string_from_file "$MANIFEST_FILE" "sha256" "initramfs" | tr 'A-F' 'a-f')
+    fi
+    case "$cand_ir_sha" in
+        *[!0-9a-f]*|"") ;;
+        *) [ "${#cand_ir_sha}" -eq 64 ] && INSTALL_INITRAMFS_SHA256="$cand_ir_sha" ;;
+    esac
     CMDLINE_VAL=$(parse_toml_string_from_file "$MANIFEST_FILE" "cmdline")
     log_msg "OEM_BUNDLE_LABEL: ${OS_LABEL}"
 elif [ "$RESUME_MODE" -eq 1 ] && [ "$RESUME_OP" = "uninstall" ]; then
@@ -1261,12 +1310,18 @@ stage_pid1_helper_handoff_and_kexec() {
     fi
 
     h_kdtb_rel=""
+    h_kdtb_sha=""
     if [ "$h_act" = "path-a-install" ] && [ -n "$h_k_spliced" ] && [ -f "$h_k_spliced" ]; then
         cp -f "$h_k_spliced" "${h_rec}/install-zImage.dtb" 2>/dev/null || {
             log_msg "OEM_PID1_HANDOFF_ABORT: stage_kernel_dtb_failed"
             return 1
         }
         h_kdtb_rel="MZD_RECOVERY/install-zImage.dtb"
+        cand_k_sha=$(compute_sha256 "${h_rec}/install-zImage.dtb" 2>/dev/null | tr 'A-F' 'a-f' || true)
+        case "$cand_k_sha" in
+            *[!0-9a-f]*|"") ;;
+            *) [ "${#cand_k_sha}" -eq 64 ] && h_kdtb_sha="$cand_k_sha" ;;
+        esac
     fi
 
     h_rf_rel=""
@@ -1288,9 +1343,11 @@ stage_pid1_helper_handoff_and_kexec() {
         [ -n "$h_rf_rel" ] && printf 'ROOTFS_REL=%s\n' "$h_rf_rel"
         [ "$PATH_A_ROOTFS_IS_TAR" -eq 1 ] && [ -n "$PATH_A_ROOTFS_SHA256" ] && printf 'ROOTFS_SHA256=%s\n' "$PATH_A_ROOTFS_SHA256"
         [ -n "$h_kdtb_rel" ] && printf 'KERNEL_DTB_REL=%s\n' "$h_kdtb_rel"
+        [ -n "$h_kdtb_sha" ] && printf 'KERNEL_DTB_SHA256=%s\n' "$h_kdtb_sha"
         [ -n "$KERNEL_REL" ] && printf 'KERNEL_REL=%s\n' "$KERNEL_REL"
         [ -n "$DTB_REL" ] && printf 'DTB_REL=%s\n' "$DTB_REL"
-        [ -n "$INITRAMFS_REL" ] && printf 'INITRAMFS_REL=%s\n' "$INITRAMFS_REL"
+        [ -n "$INSTALL_INITRAMFS_REL" ] && printf 'INITRAMFS_REL=%s\n' "$INSTALL_INITRAMFS_REL"
+        [ -n "$INSTALL_INITRAMFS_SHA256" ] && printf 'INITRAMFS_SHA256=%s\n' "$INSTALL_INITRAMFS_SHA256"
         [ -n "$h_eff_cmd" ] && printf 'CMDLINE=%s\n' "$h_eff_cmd"
         printf 'STOCK_IMG_REL=MZD_RECOVERY/stock-ffx00.bin\n'
     } > "${h_env}.tmp" && mv -f "${h_env}.tmp" "$h_env" || {
@@ -1443,7 +1500,7 @@ case "$CHOICE" in
                     exit "$hrc"
                 fi
             else
-                case "$KERNEL_REL:$DTB_REL:$INITRAMFS_REL" in
+                case "$KERNEL_REL:$DTB_REL:$INSTALL_INITRAMFS_REL" in
                     ""|*:""*|*..*|/*|*:/:*|*:*:/*) log_msg "OEM_RESUME_ABORT: invalid_payload_rel"; exit 1 ;;
                 esac
                 K_SRC="${USB_DIR}/${KERNEL_REL}"
@@ -1495,7 +1552,7 @@ case "$CHOICE" in
             case "$DTB_REL" in
                 ""|/*|*..*) log_msg "OEM_RESUME_ABORT: invalid_dtb_path"; exit 1 ;;
             esac
-            case "$INITRAMFS_REL" in
+            case "$INSTALL_INITRAMFS_REL" in
                 ""|/*|*..*) log_msg "OEM_RESUME_ABORT: invalid_initramfs_path"; exit 1 ;;
             esac
             if [ -z "$PATH_A_ROOTFS" ] || [ -L "$PATH_A_ROOTFS" ] \
@@ -1506,7 +1563,7 @@ case "$CHOICE" in
             fi
             K_SRC="${USB_DIR}/${KERNEL_REL}"
             D_SRC="${USB_DIR}/${DTB_REL}"
-            IR_SRC="${USB_DIR}/${INITRAMFS_REL}"
+            IR_SRC="${USB_DIR}/${INSTALL_INITRAMFS_REL}"
             if [ ! -f "$K_SRC" ] || [ -L "$K_SRC" ] || [ ! -f "$D_SRC" ] || [ -L "$D_SRC" ] || [ ! -f "$IR_SRC" ] || [ -L "$IR_SRC" ]; then
                 log_msg "OEM_RESUME_ABORT: missing_or_symlinked_mzd_boot_payload"
                 exit 1
@@ -1611,13 +1668,13 @@ case "$CHOICE" in
             [ -n "$CMDLINE_VAL" ] && set -- "$@" --cmdline "$CMDLINE_VAL"
 
             # Optional 3-step Stock-first mzd-boot update (automatically skipped if SHA-256 already matches!)
-            if [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ] && [ -n "$KERNEL_REL" ] && [ -n "$DTB_REL" ] && [ -n "$INITRAMFS_REL" ]; then
-                case "$KERNEL_REL:$DTB_REL:$INITRAMFS_REL" in
+            if [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ] && [ -n "$KERNEL_REL" ] && [ -n "$DTB_REL" ] && [ -n "$INSTALL_INITRAMFS_REL" ]; then
+                case "$KERNEL_REL:$DTB_REL:$INSTALL_INITRAMFS_REL" in
                     *..*|/*|*:/:*|*:*:/*) ;;
                     *)
                         K_SRC="${USB_DIR}/${KERNEL_REL}"
                         D_SRC="${USB_DIR}/${DTB_REL}"
-                        IR_SRC="${USB_DIR}/${INITRAMFS_REL}"
+                        IR_SRC="${USB_DIR}/${INSTALL_INITRAMFS_REL}"
                         INSTALL_KERNEL="$WORK_DIR/install-zImage.dtb"
                         if [ -f "$K_SRC" ] && [ ! -L "$K_SRC" ] && [ -f "$D_SRC" ] && [ ! -L "$D_SRC" ] \
                             && [ -f "$IR_SRC" ] && [ ! -L "$IR_SRC" ] \
@@ -1676,12 +1733,12 @@ case "$CHOICE" in
             case "$DTB_REL" in
                 ""|/*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_dtb_path"; exit 1 ;;
             esac
-            case "$INITRAMFS_REL" in
+            case "$INSTALL_INITRAMFS_REL" in
                 ""|/*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_initramfs_path"; exit 1 ;;
             esac
             K_SRC="${USB_DIR}/${KERNEL_REL}"
             D_SRC="${USB_DIR}/${DTB_REL}"
-            IR_SRC="${USB_DIR}/${INITRAMFS_REL}"
+            IR_SRC="${USB_DIR}/${INSTALL_INITRAMFS_REL}"
             if [ ! -f "$K_SRC" ] || [ -L "$K_SRC" ] || [ ! -f "$D_SRC" ] || [ -L "$D_SRC" ] || [ ! -f "$IR_SRC" ] || [ -L "$IR_SRC" ]; then
                 log_msg "OEM_INSTALL_ABORT: missing_or_symlinked_mzd_boot_payload"
                 exit 1
@@ -1854,8 +1911,8 @@ case "$CHOICE" in
             case "$DTB_REL" in
                 ""|/*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_dtb_path"; exit 1 ;;
             esac
-            if [ -n "$INITRAMFS_REL" ]; then
-                case "$INITRAMFS_REL" in
+            if [ -n "$INSTALL_INITRAMFS_REL" ]; then
+                case "$INSTALL_INITRAMFS_REL" in
                     /*|*..*) log_msg "OEM_INSTALL_ABORT: invalid_initramfs_path"; exit 1 ;;
                 esac
             fi
@@ -1887,8 +1944,8 @@ EOF
             if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
                 printf 'GL_FH_BOOT1_PATH=%s\n' "$BOOT1_DEV" >> "$ACTION_ENV"
             fi
-            if [ -n "$INITRAMFS_REL" ]; then
-                IR_SRC="${USB_DIR}/${INITRAMFS_REL}"
+            if [ -n "$INSTALL_INITRAMFS_REL" ]; then
+                IR_SRC="${USB_DIR}/${INSTALL_INITRAMFS_REL}"
                 if [ ! -f "$IR_SRC" ] || [ -L "$IR_SRC" ]; then
                     log_msg "OEM_INSTALL_ABORT: missing_or_symlinked_initramfs"
                     exit 1

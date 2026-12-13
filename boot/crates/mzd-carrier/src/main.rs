@@ -40,6 +40,7 @@ use mzd_carrier::vault::{
     VaultUnpackPaths, collect_vault_bundle, unpack_bundle_to_roots, write_vault_cache_guarded,
     zeroize_bytes,
 };
+use mzd_carrier::vip_keepalive::VipHeartbeatGuard;
 use mzd_carrier::{
     BootOutcome, DryRunOutcome, dry_run, execute_boot, load_state, request_skip_once, settle_boot,
     verify_all_streaming,
@@ -1376,6 +1377,15 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
         return 1;
     };
 
+    // Keep the Renesas VIP MCU active-mode ~7 s watchdog alive across TOOB extraction,
+    // CPIO overlay packing, and SHA-256 verification during warm-Stock -> Linux 7 -> PID-1
+    // handoffs (best-effort; skips if `--dry-run` or another process already owns /dev/spidev1.0).
+    let vip_guard = if dry_run_only {
+        None
+    } else {
+        VipHeartbeatGuard::start_best_effort()
+    };
+
     // Optional FMVSS 111 Reverse check before loading/executing kexec.
     if let Some(ref rev_path) = reverse_gpio {
         let cfg = PlatformConfig {
@@ -1636,6 +1646,22 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
             );
         }
         return 0;
+    }
+
+    // Strictly stop and join the VIP SPI keepalive thread (flushing a final `0x0030` heartbeat
+    // and closing `/dev/spidev1.0`) BEFORE `SYS_kexec_load` / `reboot(LINUX_REBOOT_CMD_KEXEC)`.
+    if let Some(guard) = vip_guard {
+        let stats = guard.stop_and_join();
+        println!(
+            "KEXEC_STOCK_VIP_KEEPALIVE: transfers={} acks={} valid={} nacks={} hb={} wdi={} cs_change={}",
+            stats.transfers,
+            stats.rx_acks,
+            stats.rx_valid,
+            stats.rx_nacks,
+            stats.hb_queued,
+            stats.wdi_kicks,
+            stats.cs_change
+        );
     }
 
     let mut transport = native_kexec_transport();

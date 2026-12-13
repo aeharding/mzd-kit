@@ -44,9 +44,11 @@ panic = "abort"
 strip = true
 
 # Keep Path A SHA-256 + tar streaming at full Cortex-A9 speed (~22.7 MiB/s vs ~17.5 MiB/s at
-# opt-level = "z") while keeping other Layer-0/Layer-1 binaries size-optimized.
+# opt-level = "z") while keeping other Layer-0/Layer-1 binaries size-optimized. Explicitly repeat
+# `strip = true` because Cargo package overrides otherwise fall back to `strip = "debuginfo"`.
 [profile.release.package.mzd-option-a2-ffx00]
 opt-level = 3
+strip = true
 
 # Keep desktop `mzd-vm --gui` software HiDPI rendering fast under `--release` (strictly host-only
 # crates; zero effect on ARMv7 Layer-1 or Guest `opt-level = "z"` binaries).

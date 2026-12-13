@@ -2327,7 +2327,85 @@ if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
 else
     fail "Phase 5 P2: missing ROOTFS_REL=rootfs.tar or ROOTFS_SHA256 in pending-pid1.env"
 fi
-rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs.tar" "$P4_USB/SHA256SUMS"
+
+# Phase 5 P1 + P0: Single-stick Path A USB declaring separate `mzd_boot_initramfs` MUST stage
+# `INITRAMFS_REL=<mzd_boot_initramfs>`, `INITRAMFS_SHA256=<mb_sha>`, and `KERNEL_DTB_SHA256=<spliced_sha>`
+# into `pending-pid1.env` (keeping `initramfs` exclusively for Live-USB `Try`!).
+rm -rf "$P4_USB/MZD_RECOVERY"
+cp -f "$P4_USB/cmu-boot.toml" "$TMP_ROOT/p4-manifest-mbir.bak"
+printf 'SLIM_MZD_BOOT_INITRAMFS_BYTES' > "$P4_USB/boot/mzd-boot-initramfs.cpio.zst"
+if command -v sha256sum >/dev/null 2>&1; then
+    P4_MBIR_SHA=$(sha256sum "$P4_USB/boot/mzd-boot-initramfs.cpio.zst" | awk '{print $1}')
+else
+    P4_MBIR_SHA=$(shasum -a 256 "$P4_USB/boot/mzd-boot-initramfs.cpio.zst" | awk '{print $1}')
+fi
+awk -v mb_sha="$P4_MBIR_SHA" '
+    /^initramfs[[:space:]]*=/ && !in_sha {
+        print
+        print "mzd_boot_initramfs = \"boot/mzd-boot-initramfs.cpio.zst\""
+        next
+    }
+    /^\[sha256\]/ { in_sha = 1; saw_sha = 1; print; next }
+    /^initramfs[[:space:]]*=/ && in_sha {
+        print
+        print "mzd_boot_initramfs = \"" mb_sha "\""
+        wrote_mb_sha = 1
+        next
+    }
+    { print }
+    END {
+        if (!wrote_mb_sha) {
+            if (!saw_sha) print "\n[sha256]"
+            print "mzd_boot_initramfs = \"" mb_sha "\""
+        }
+    }
+' "$TMP_ROOT/p4-manifest-mbir.bak" > "$P4_USB/cmu-boot.toml"
+cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-mbir.bak"
+cat > "$P4_USB/mzd-carrier" << EOF
+#!/bin/sh
+if [ "\$1" = "verify" ]; then
+    echo "CARRIER_VERIFY_OK"
+    exit 0
+fi
+if [ "\$1" = "boot" ]; then
+    echo "CARRIER_BOOT_MBIR: \$*" > "${P4_PID1_CARRIER_LOG}"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$P4_USB/mzd-carrier"
+OUT_P4_MBIR=$(
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_MOCK_MOVING=0 \
+    MZD_OEM_PID1_HANDOFF=1 \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
+    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
+    MZD_OEM_P1_DIR="$P4_PID1_P1" \
+    MZD_OEM_P3_DIR="$P4_PID1_P3" \
+    sh "$OEM_SH" \
+        --usb-dir "$P4_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+mv -f "$TMP_ROOT/p4-carrier-mbir.bak" "$P4_USB/mzd-carrier"
+mv -f "$TMP_ROOT/p4-manifest-mbir.bak" "$P4_USB/cmu-boot.toml"
+if command -v sha256sum >/dev/null 2>&1; then
+    P4_KDTB_SHA=$(sha256sum "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
+else
+    P4_KDTB_SHA=$(shasum -a 256 "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
+fi
+assert_contains "$OUT_P4_MBIR" "OEM_PROMPT_DONE: action=install mode=path-a-pid1-handoff status=ok" "Phase 5 P1: single-stick mzd_boot_initramfs routes via PID-1 handoff"
+if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
+    && grep -Fxq "INITRAMFS_REL=boot/mzd-boot-initramfs.cpio.zst" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && grep -Fxq "INITRAMFS_SHA256=${P4_MBIR_SHA}" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && grep -Fxq "KERNEL_DTB_SHA256=${P4_KDTB_SHA}" "$P4_USB/MZD_RECOVERY/pending-pid1.env"; then
+    pass "Phase 5 P1+P0: pending-pid1.env uses mzd_boot_initramfs + pre-verified INITRAMFS_SHA256 + KERNEL_DTB_SHA256"
+else
+    fail "Phase 5 P1+P0: pending-pid1.env missing mzd_boot_initramfs or pre-verified digests ($(cat "$P4_USB/MZD_RECOVERY/pending-pid1.env" 2>/dev/null))"
+fi
+rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs.tar" "$P4_USB/SHA256SUMS" "$P4_USB/boot/mzd-boot-initramfs.cpio.zst"
 
 # P1-3: RESUME_OP=uninstall on an OS USB stick carrying cmu-boot.toml + mzd-carrier MUST verify
 # and stage mzd-carrier so live Stock routes uninstall resume through PID-1 Flash-Helper!

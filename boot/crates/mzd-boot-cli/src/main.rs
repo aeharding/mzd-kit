@@ -642,6 +642,17 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
             ),
             _ => "null".to_string(),
         };
+        let mzd_boot_initramfs_json = match (
+            &report.mzd_boot_initramfs_path,
+            report.mzd_boot_initramfs_bytes,
+            &report.mzd_boot_initramfs_sha256,
+        ) {
+            (Some(p), Some(bytes), Some(sha)) => format!(
+                "{{\"path\": \"{}\", \"bytes\": {bytes}, \"sha256\": \"{sha}\"}}",
+                json_escape(&p.display().to_string())
+            ),
+            _ => "null".to_string(),
+        };
         let dtb_bootargs_json = match &report.dtb_bootargs {
             Some(s) => format!("\"{}\"", json_escape(s)),
             None => "null".to_string(),
@@ -666,6 +677,7 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
              \x20 \"kernel\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}},\n\
              \x20 \"dtb\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\", \"bootargs\": {dtb_bootargs_json}}},\n\
              \x20 \"initramfs\": {initramfs_json},\n\
+             \x20 \"mzd_boot_initramfs\": {mzd_boot_initramfs_json},\n\
              \x20 \"cmdline\": {cmdline_json},\n\
              \x20 \"safety\": {{\"max_unsettled_boots\": {}, \"defer_on_reverse\": {}, \"escape_hatch\": \"{}\"}}\n\
              }}",
@@ -721,6 +733,16 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
             ));
         } else {
             lines.push("  initramfs : none (kernel-embedded or omitted)".to_string());
+        }
+        if let (Some(p), Some(bytes), Some(sha)) = (
+            &report.mzd_boot_initramfs_path,
+            report.mzd_boot_initramfs_bytes,
+            &report.mzd_boot_initramfs_sha256,
+        ) {
+            lines.push(format!(
+                "  mzd_boot  : {} ({bytes} B, sha256={sha})",
+                p.display()
+            ));
         }
         lines.push(format!(
             "  safety    : max_unsettled_boots={} defer_on_reverse={} escape_hatch={}",
@@ -1154,6 +1176,8 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             dtb_sha256: "22".repeat(32),
             initramfs_path: None,
             initramfs_sha256: None,
+            mzd_boot_initramfs_path: None,
+            mzd_boot_initramfs_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: usb_boot_sha_override,
             bundled_mzd_boot_version: sanitize_os_version(usb_boot_ver_override.as_deref()),
@@ -1223,7 +1247,6 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             installed_version,
             installed_mzd_boot_sha256,
             is_first_time_install: first_install_override,
-            allow_bootloader_choice: !first_install_override,
             default_os: initial_default_os,
             require_scratch_for_uninstall,
             scratch_media: initial_scratch,
@@ -1268,8 +1291,6 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     state.installed_version = installed_version;
     state.installed_mzd_boot_sha256 = installed_mzd_boot_sha256;
     state.is_first_time_install = is_first_time_install;
-    state.allow_bootloader_choice =
-        !is_first_time_install && (path_a_p3_present || loaded_boot_state.is_some());
     state.default_os = initial_default_os;
     state.require_scratch_for_uninstall = require_scratch_for_uninstall;
     state.scratch_media = initial_scratch;
@@ -1348,6 +1369,13 @@ fn stage_spliced_install_kernel(
             "USB bundle initramfs SHA-256 changed since menu opened (refusing install)".to_string(),
         );
     }
+    let rep_mb_ir_sha = rep.mzd_boot_initramfs_sha256.clone();
+    if rep_mb_ir_sha != usb.mzd_boot_initramfs_sha256 {
+        return Err(
+            "USB bundle mzd_boot_initramfs SHA-256 changed since menu opened (refusing install)"
+                .to_string(),
+        );
+    }
 
     let kernel_path = usb.bundle_dir.join(&rep.kernel_path);
     let dtb_path = usb.bundle_dir.join(&rep.dtb_path);
@@ -1396,22 +1424,40 @@ fn stage_spliced_install_kernel(
 
     let effective_cmdline = ensure_internal_fastboot_cmdline(rep.cmdline.as_deref());
 
-    let (initramfs, mzd_boot_payload_sha256) = match (rep.initramfs_path, rep_ir_sha) {
-        (Some(p), Some(sha)) => {
+    // Prefer dedicated slim `mzd_boot_initramfs` (`<= 17.808 MiB` combined with zImage+DTB)
+    // for `/dev/ffx00` Path A installs & bootloader updates; fall back to `initramfs` when omitted.
+    let chosen_ir = match (rep.mzd_boot_initramfs_path, rep_mb_ir_sha) {
+        (Some(p), Some(sha)) => Some((p, sha)),
+        _ => match (rep.initramfs_path, rep_ir_sha) {
+            (Some(p), Some(sha)) => Some((p, sha)),
+            _ => None,
+        },
+    };
+    let (initramfs, mzd_boot_payload_sha256) = match chosen_ir {
+        Some((p, sha)) => {
             let ir_path = usb.bundle_dir.join(p);
-            let mb_sha = read_regular_bounded(&ir_path, MAX_INSTALL_INITRAMFS_BYTES)
-                .ok()
-                .map(|ir_bytes| {
-                    compute_mzd_boot_payload_sha256_bytes(
-                        &prepared.bytes,
-                        &ir_bytes,
-                        &effective_cmdline,
+            let ir_bytes =
+                read_regular_bounded(&ir_path, MAX_INSTALL_INITRAMFS_BYTES).map_err(|e| {
+                    format!(
+                        "read verified USB install initramfs {}: {e}",
+                        ir_path.display()
                     )
-                    .to_hex()
-                });
-            (Some((ir_path, sha)), mb_sha)
+                })?;
+            if Sha256::hash_bytes(&ir_bytes).to_string() != sha {
+                return Err(
+                    "USB install initramfs bytes changed during read (refusing install)"
+                        .to_string(),
+                );
+            }
+            let mb_sha = compute_mzd_boot_payload_sha256_bytes(
+                &prepared.bytes,
+                &ir_bytes,
+                &effective_cmdline,
+            )
+            .to_hex();
+            (Some((ir_path, sha)), Some(mb_sha))
         }
-        _ => (None, None),
+        None => (None, None),
     };
 
     // P2-3: Preserve raw unformatted OS name and version separately for `boot-state.toml` parity.
@@ -1457,7 +1503,6 @@ fn plan_install_usb_dispatch(
     has_initramfs: bool,
     installed_mzd_boot_sha256: Option<&str>,
     target_mzd_boot_sha256: Option<&str>,
-    allow_mzd_boot_update: bool,
 ) -> InstallUsbDispatch {
     if path_a_p3_present && has_rootfs {
         let same_mzd_boot = match (installed_mzd_boot_sha256, target_mzd_boot_sha256) {
@@ -1465,7 +1510,7 @@ fn plan_install_usb_dispatch(
             _ => false,
         };
         InstallUsbDispatch::PathASwap {
-            update_mzd_boot: allow_mzd_boot_update && !same_mzd_boot && has_initramfs,
+            update_mzd_boot: !same_mzd_boot && has_initramfs,
         }
     } else if !path_a_p3_present && has_rootfs && has_initramfs {
         InstallUsbDispatch::PathAFirstInstallPid1
@@ -1473,6 +1518,13 @@ fn plan_install_usb_dispatch(
         InstallUsbDispatch::LegacySplitToobUpdate
     }
 }
+
+/// Ext4 mount/remount options for thrash-free `path-a-swap`: explicitly clear `MS_SYNCHRONOUS`
+/// (`async`) during extraction so A/B rootfs swap finishes in `< 10 s`, while `Drop` calls `sync`
+/// before restoring `ro,sync`.
+const P3_SWAP_REMOUNT_RW_OPTS: &str = "remount,rw,async,noatime,nodiratime";
+const P3_SWAP_MOUNT_RW_OPTS: &str = "rw,async,noatime,nodiratime,nosuid,nodev";
+const P3_SWAP_REMOUNT_RO_OPTS: &str = "remount,ro,sync,noatime,nodiratime";
 
 /// RAII guard mounting or remounting `/dev/mmcblk0p3` read-write strictly for thrash-free
 /// `option-a2-ffx00 path-a-swap`, unconditionally syncing and restoring strictly read-only state
@@ -1488,7 +1540,7 @@ impl P3RwMountGuard {
             if let Some(mnt) = bs_path.parent().and_then(|d| d.parent()) {
                 if bs_path.is_file() {
                     let st = Command::new("mount")
-                        .args(["-o", "remount,rw,sync"])
+                        .args(["-o", P3_SWAP_REMOUNT_RW_OPTS])
                         .arg(mnt)
                         .status()
                         .map_err(|e| format!("remount {} rw: {e}", mnt.display()))?;
@@ -1504,13 +1556,7 @@ impl P3RwMountGuard {
         let mnt = PathBuf::from("/run/mzd-boot/p3-swap");
         fs::create_dir_all(&mnt).map_err(|e| format!("create {}: {e}", mnt.display()))?;
         let direct_ok = Command::new("mount")
-            .args([
-                "-t",
-                "ext4",
-                "-o",
-                "rw,noatime,nodiratime,nosuid,nodev",
-                "/dev/mmcblk0p3",
-            ])
+            .args(["-t", "ext4", "-o", P3_SWAP_MOUNT_RW_OPTS, "/dev/mmcblk0p3"])
             .arg(&mnt)
             .status()
             .is_ok_and(|s| s.success());
@@ -1533,14 +1579,14 @@ impl P3RwMountGuard {
                 ));
             }
             let rw_ok = Command::new("mount")
-                .args(["-o", "remount,rw,sync"])
+                .args(["-o", P3_SWAP_REMOUNT_RW_OPTS])
                 .arg(&mnt)
                 .status()
                 .is_ok_and(|s| s.success());
             if !rw_ok {
                 let _ = Command::new("umount").arg(&mnt).status();
                 return Err(format!(
-                    "remount {} rw,sync failed for path-a-swap",
+                    "remount {} rw,async failed for path-a-swap",
                     mnt.display()
                 ));
             }
@@ -1556,7 +1602,7 @@ impl Drop for P3RwMountGuard {
     fn drop(&mut self) {
         let _ = Command::new("sync").status();
         let _ = Command::new("mount")
-            .args(["-o", "remount,ro"])
+            .args(["-o", P3_SWAP_REMOUNT_RO_OPTS])
             .arg(&self.dir)
             .status();
         if self.unmount_on_drop {
@@ -1711,10 +1757,7 @@ fn execute_standalone_menu_action(
             }
             Ok(CmdResult::ok("MENU_ACTION: try_usb".to_string()))
         }
-        MenuAction::InstallUsb {
-            bundle: usb,
-            update_bootloader,
-        } => {
+        MenuAction::InstallUsb(usb) => {
             let staged = stage_spliced_install_kernel(&usb, Path::new("/tmp"))?;
             let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
             let rootfs_found = detect_usb_rootfs(&usb.bundle_dir);
@@ -1727,7 +1770,6 @@ fn execute_standalone_menu_action(
                 staged.initramfs.is_some(),
                 pre_installed_mb_sha.as_deref(),
                 staged.mzd_boot_payload_sha256.as_deref(),
-                update_bootloader,
             );
 
             match dispatch {
@@ -1746,7 +1788,6 @@ fn execute_standalone_menu_action(
                             staged.initramfs.is_some(),
                             installed_mb_sha.as_deref(),
                             staged.mzd_boot_payload_sha256.as_deref(),
-                            update_bootloader,
                         ),
                         InstallUsbDispatch::PathASwap {
                             update_mzd_boot: true
@@ -2013,6 +2054,8 @@ fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
         dtb_sha256: report.dtb_sha256.to_string(),
         initramfs_path: report.initramfs_path.map(|p| dir.join(p)),
         initramfs_sha256: report.initramfs_sha256.map(|d| d.to_string()),
+        mzd_boot_initramfs_path: report.mzd_boot_initramfs_path.map(|p| dir.join(p)),
+        mzd_boot_initramfs_sha256: report.mzd_boot_initramfs_sha256,
         cmdline: report.cmdline,
         bundled_mzd_boot_sha256: report.mzd_boot_payload_sha256,
         bundled_mzd_boot_version: report.mzd_boot_version,
@@ -2862,6 +2905,8 @@ mod tests {
             dtb_sha256: d_sha.to_string(),
             initramfs_path: None,
             initramfs_sha256: None,
+            mzd_boot_initramfs_path: None,
+            mzd_boot_initramfs_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
@@ -3116,39 +3161,32 @@ mod tests {
             "greenlight.direct_ibc=1 mzd.bench=1"
         );
 
-        // P1-4: Existing Path A mmcblk0p3 + USB rootfs -> PathASwap (skip /dev/ffx00 when identical OR user chose Install OS only)
+        // P1-4: Existing Path A mmcblk0p3 + USB rootfs -> PathASwap (auto-skip /dev/ffx00 when identical,
+        // update via 3-step Stock-first ONLY when bundled mzd-boot SHA-256 differs!)
         let sha_a = compute_mzd_boot_payload_sha256_bytes(b"k", b"ir", "mzd.direct_ibc=1").to_hex();
         let sha_b =
             compute_mzd_boot_payload_sha256_bytes(b"k2", b"ir", "mzd.direct_ibc=1").to_hex();
         assert_eq!(
-            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_a), true),
+            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_a)),
             InstallUsbDispatch::PathASwap {
                 update_mzd_boot: false
             }
         );
-        // Keyless BIOS flow: different bundled mzd-boot SHA-256 with `Install OS only` (false)
-        // strictly skips `/dev/ffx00`!
+        // Different bundled mzd-boot SHA-256 triggers 3-step Stock-first overwrite automatically.
         assert_eq!(
-            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_b), false),
-            InstallUsbDispatch::PathASwap {
-                update_mzd_boot: false
-            }
-        );
-        // Explicit `Install OS + mzd-boot` opt-in (true) runs 3-step Stock-first overwrite!
-        assert_eq!(
-            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_b), true),
+            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_b)),
             InstallUsbDispatch::PathASwap {
                 update_mzd_boot: true
             }
         );
         // First-time Path A install (p3 absent + rootfs + initramfs) -> PathAFirstInstallPid1
         assert_eq!(
-            plan_install_usb_dispatch(false, true, true, None, Some(&sha_a), true),
+            plan_install_usb_dispatch(false, true, true, None, Some(&sha_a)),
             InstallUsbDispatch::PathAFirstInstallPid1
         );
         // Legacy Split-TOOB without rootfs -> LegacySplitToobUpdate
         assert_eq!(
-            plan_install_usb_dispatch(false, false, true, None, Some(&sha_a), false),
+            plan_install_usb_dispatch(false, false, true, None, Some(&sha_a)),
             InstallUsbDispatch::LegacySplitToobUpdate
         );
     }
@@ -3181,6 +3219,103 @@ mod tests {
             assert_eq!(fb.rel, "rootfs");
             assert!(!fb.is_tar);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_spliced_install_kernel_prefers_mzd_boot_initramfs_and_p3_swap_opts_are_async() {
+        // P2 swap speed invariant: RW mount/remount MUST use async (never `,sync`) while RO restore syncs.
+        assert!(P3_SWAP_REMOUNT_RW_OPTS.contains("async"));
+        assert!(!P3_SWAP_REMOUNT_RW_OPTS.contains(",sync"));
+        assert!(P3_SWAP_MOUNT_RW_OPTS.contains("async"));
+        assert!(!P3_SWAP_MOUNT_RW_OPTS.contains(",sync"));
+        assert!(P3_SWAP_REMOUNT_RO_OPTS.contains("ro"));
+
+        let dir = std::env::temp_dir().join(format!("mzd-cli-mb-ir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("boot")).unwrap();
+
+        let mut z = vec![0x5au8; 4096];
+        let z_len = z.len() as u32;
+        z[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
+        z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        z[0x2c..0x30].copy_from_slice(&z_len.to_le_bytes());
+        let dtb = {
+            let mut b = vec![0u8; 64];
+            b[0..4].copy_from_slice(&0xd00d_feedu32.to_be_bytes());
+            b[4..8].copy_from_slice(&64u32.to_be_bytes());
+            b[8..12].copy_from_slice(&48u32.to_be_bytes());
+            b[12..16].copy_from_slice(&60u32.to_be_bytes());
+            b[16..20].copy_from_slice(&40u32.to_be_bytes());
+            b[20..24].copy_from_slice(&17u32.to_be_bytes());
+            b[24..28].copy_from_slice(&16u32.to_be_bytes());
+            b[32..36].copy_from_slice(&4u32.to_be_bytes());
+            b[36..40].copy_from_slice(&12u32.to_be_bytes());
+            b[48..52].copy_from_slice(&1u32.to_be_bytes());
+            b[52..56].copy_from_slice(&2u32.to_be_bytes());
+            b[56..60].copy_from_slice(&9u32.to_be_bytes());
+            b
+        };
+        let guest_ir = b"guest-live-usb-try-initramfs-large";
+        let mb_ir = b"slim-mzd-boot-initramfs";
+
+        fs::write(dir.join("boot/zImage"), &z).unwrap();
+        fs::write(dir.join("boot/cmu.dtb"), &dtb).unwrap();
+        fs::write(dir.join("boot/guest-initramfs.cpio.zst"), guest_ir).unwrap();
+        fs::write(dir.join("boot/mzd-boot-initramfs.cpio.zst"), mb_ir).unwrap();
+
+        let k_sha = Sha256::hash_bytes(&z).to_hex();
+        let d_sha = Sha256::hash_bytes(&dtb).to_hex();
+        let g_sha = Sha256::hash_bytes(guest_ir).to_hex();
+        let mb_sha = Sha256::hash_bytes(mb_ir).to_hex();
+        fs::write(
+            dir.join("cmu-boot.toml"),
+            format!(
+                "schema = 1\nname = \"Greenlight\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1-imx6q\"\nkernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\ninitramfs = \"boot/guest-initramfs.cpio.zst\"\nmzd_boot_initramfs = \"boot/mzd-boot-initramfs.cpio.zst\"\n\n[sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\ninitramfs = \"{g_sha}\"\nmzd_boot_initramfs = \"{mb_sha}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let usb_info = UsbBundleInfo {
+            bundle_dir: dir.clone(),
+            name: "Greenlight".to_string(),
+            version: Some("0.5.0".to_string()),
+            kernel_path: dir.join("boot/zImage"),
+            kernel_sha256: k_sha,
+            dtb_path: dir.join("boot/cmu.dtb"),
+            dtb_sha256: d_sha,
+            initramfs_path: Some(dir.join("boot/guest-initramfs.cpio.zst")),
+            initramfs_sha256: Some(g_sha),
+            mzd_boot_initramfs_path: Some(dir.join("boot/mzd-boot-initramfs.cpio.zst")),
+            mzd_boot_initramfs_sha256: Some(mb_sha.clone()),
+            cmdline: None,
+            bundled_mzd_boot_sha256: None,
+            bundled_mzd_boot_version: None,
+        };
+        let stage_dir = dir.join("stage");
+        let staged =
+            stage_spliced_install_kernel(&usb_info, &stage_dir).expect("stage separate mb_ir");
+        let (ir_path, ir_sha) = staged.initramfs.as_ref().expect("install initramfs");
+        assert_eq!(ir_path, &dir.join("boot/mzd-boot-initramfs.cpio.zst"));
+        assert_eq!(ir_sha, &mb_sha);
+
+        // verify-bundle --json includes mzd_boot_initramfs object cleanly
+        let verify_res = run_verify_bundle(&[
+            "--boot-dir".to_string(),
+            dir.to_string_lossy().into_owned(),
+            "--json".to_string(),
+        ])
+        .expect("verify-bundle --json");
+        assert!(verify_res.output.contains("\"mzd_boot_initramfs\""));
+        assert!(verify_res
+            .output
+            .contains("boot/mzd-boot-initramfs.cpio.zst"));
+
+        // TOCTOU mismatch on mzd_boot_initramfs MUST fail closed!
+        let mut stale = usb_info;
+        stale.mzd_boot_initramfs_sha256 = Some("ff".repeat(32));
+        assert!(stage_spliced_install_kernel(&stale, &stage_dir).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

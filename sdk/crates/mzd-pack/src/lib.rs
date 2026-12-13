@@ -78,6 +78,13 @@ pub struct PackOptions {
     /// Optional prebuilt POSIX USTAR `rootfs.tar` staged directly into `<live-usb>/rootfs.tar`.
     /// Mutually exclusive with `rootfs_dir`.
     pub rootfs_tar: Option<PathBuf>,
+    /// Optional slim standalone `mzd-boot` initramfs staged into `<live-usb>` as
+    /// `mzd_boot_initramfs` (enforcing `zImage + dtb + mzd_boot_initramfs <= 17.808 MiB`) so a
+    /// single USB stick can boot a larger `guest-initramfs` for Live-USB `Try` while flashing
+    /// slim `mzd-boot` into `/dev/ffx00` for Path A `Install`. When omitted and `--rootfs-dir` or
+    /// `--rootfs-tar` is set, the clean base `mzd-kit` initramfs (without guest/layer overlays)
+    /// is automatically staged as `mzd_boot_initramfs`.
+    pub mzd_boot_initramfs: Option<PathBuf>,
     pub allow_host_binary: bool,
     pub allow_bench_cmdline: bool,
 }
@@ -93,6 +100,7 @@ pub struct PackReport {
     pub layer_overlay_cpio_bytes: usize,
     pub guest_overlay_cpio_bytes: usize,
     pub final_initramfs_bytes: usize,
+    pub mzd_boot_initramfs_bytes: Option<usize>,
     pub zimage_bytes: usize,
     pub dtb_bytes: usize,
     pub rootfs_tar_bytes: Option<u64>,
@@ -1022,6 +1030,11 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
             "--rootfs-dir / --rootfs-tar require --format live-usb or --format both".to_string(),
         ));
     }
+    if opts.mzd_boot_initramfs.is_some() && opts.format == OutputFormat::SplitToob {
+        return Err(PackError::Safety(
+            "--mzd-boot-initramfs requires --format live-usb or --format both".to_string(),
+        ));
+    }
     let guest_raw = read_regular_no_symlink(&opts.guest_manifest_path, 64 * 1024)?;
     let guest_text = std::str::from_utf8(&guest_raw)
         .map_err(|_| PackError::Integrity("mzd-guest.toml is not valid UTF-8".to_string()))?;
@@ -1061,12 +1074,12 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         opts.binary_override.as_deref(),
         opts.allow_host_binary,
     )?;
-    let with_layers = if layers_cpio.is_empty() {
-        base.initramfs
+    let final_initramfs = if layers_cpio.is_empty() {
+        append_overlay_to_initramfs(&base.initramfs, &overlay_cpio)
     } else {
-        append_overlay_to_initramfs(&base.initramfs, &layers_cpio)
+        let with_layers = append_overlay_to_initramfs(&base.initramfs, &layers_cpio);
+        append_overlay_to_initramfs(&with_layers, &overlay_cpio)
     };
-    let final_initramfs = append_overlay_to_initramfs(&with_layers, &overlay_cpio);
 
     let zimage_sha = sha256_bytes(&base.zimage);
     let dtb_sha = sha256_bytes(&base.dtb);
@@ -1075,6 +1088,7 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
     let mut live_usb_dir = None;
     let mut split_toob_dir = None;
     let mut verified_manifest = None;
+    let mut mzd_boot_initramfs_bytes = None;
     let mut rootfs_tar_bytes = None;
     let mut rootfs_tar_sha256 = None;
 
@@ -1091,6 +1105,87 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         write_file_strict(&usb_dir.join("zImage"), &base.zimage)?;
         write_file_strict(&usb_dir.join(&base.dtb_name), &base.dtb)?;
         write_file_strict(&usb_dir.join(&initramfs_out_name), &final_initramfs)?;
+
+        let mzd_boot_ir_staged: Option<(String, Digest)> = if let Some(ref mb_path) =
+            opts.mzd_boot_initramfs
+        {
+            let raw_name = mb_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| {
+                    !s.is_empty()
+                        && *s != "."
+                        && *s != ".."
+                        && !s.contains('/')
+                        && !s.contains('\\')
+                        && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                })
+                .ok_or_else(|| {
+                    PackError::Safety(format!(
+                        "invalid --mzd-boot-initramfs filename: {}",
+                        mb_path.display()
+                    ))
+                })?;
+            let out_name = if raw_name.starts_with("mzd-boot-") {
+                raw_name.to_string()
+            } else {
+                format!("mzd-boot-{raw_name}")
+            };
+            if out_name == initramfs_out_name
+                || out_name == "zImage"
+                || out_name == base.dtb_name
+                || out_name == "cmu-boot.toml"
+                || out_name == "SHA256SUMS"
+                || out_name == "rootfs.tar"
+            {
+                return Err(PackError::Safety(format!(
+                    "--mzd-boot-initramfs output name `{out_name}` collides with another bundle file"
+                )));
+            }
+            let mb_bytes = read_regular_no_symlink(mb_path, SPLIT_TOOB_SAFE_IBC_CAP_BYTES)?;
+            if mb_bytes.is_empty() {
+                return Err(PackError::Safety(format!(
+                    "--mzd-boot-initramfs {} is empty",
+                    mb_path.display()
+                )));
+            }
+            let type0_bytes = base.zimage.len().saturating_add(base.dtb.len());
+            if type0_bytes > SPLIT_TOOB_TYPE0_MAX_BYTES {
+                return Err(PackError::Safety(format!(
+                    "Split-TOOB type=0 zImage+dtb ({type0_bytes} bytes) exceeds 0x10800000 boundary ({SPLIT_TOOB_TYPE0_MAX_BYTES} bytes)"
+                )));
+            }
+            let combined = type0_bytes.saturating_add(mb_bytes.len());
+            if combined > SPLIT_TOOB_SAFE_IBC_CAP_BYTES {
+                return Err(PackError::Safety(format!(
+                    "mzd_boot_initramfs combined zImage+dtb+mzd_boot_initramfs ({combined} bytes) exceeds safe IBC /dev/ffx00 cap ({SPLIT_TOOB_SAFE_IBC_CAP_BYTES} bytes)"
+                )));
+            }
+            let mb_sha = sha256_bytes(&mb_bytes);
+            write_file_strict(&usb_dir.join(&out_name), &mb_bytes)?;
+            mzd_boot_initramfs_bytes = Some(mb_bytes.len());
+            Some((out_name, mb_sha))
+        } else if opts.rootfs_dir.is_some() || opts.rootfs_tar.is_some() {
+            let out_name = format!("mzd-boot-{}", base.initramfs_name);
+            let type0_bytes = base.zimage.len().saturating_add(base.dtb.len());
+            if type0_bytes > SPLIT_TOOB_TYPE0_MAX_BYTES {
+                return Err(PackError::Safety(format!(
+                    "Split-TOOB type=0 zImage+dtb ({type0_bytes} bytes) exceeds 0x10800000 boundary ({SPLIT_TOOB_TYPE0_MAX_BYTES} bytes)"
+                )));
+            }
+            let combined = type0_bytes.saturating_add(base.initramfs.len());
+            if combined > SPLIT_TOOB_SAFE_IBC_CAP_BYTES {
+                return Err(PackError::Safety(format!(
+                    "base mzd_boot_initramfs combined zImage+dtb+base_initramfs ({combined} bytes) exceeds safe IBC /dev/ffx00 cap ({SPLIT_TOOB_SAFE_IBC_CAP_BYTES} bytes); pass a smaller --mzd-boot-initramfs"
+                )));
+            }
+            let mb_sha = sha256_bytes(&base.initramfs);
+            write_file_strict(&usb_dir.join(&out_name), &base.initramfs)?;
+            mzd_boot_initramfs_bytes = Some(base.initramfs.len());
+            Some((out_name, mb_sha))
+        } else {
+            None
+        };
 
         let kexec_staged = if let Some((ref ko_name, ref ko_bytes)) = base.kexec_ko {
             write_file_strict(&usb_dir.join(ko_name), ko_bytes)?;
@@ -1119,6 +1214,9 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
             "kernel = \"zImage\"\ndtb = \"{}\"\ninitramfs = \"{}\"\n",
             base.dtb_name, initramfs_out_name
         ));
+        if let Some((ref mb_name, _)) = mzd_boot_ir_staged {
+            toml.push_str(&format!("mzd_boot_initramfs = \"{}\"\n", mb_name));
+        }
         if let Some(ref extra) = guest.cmdline_extra {
             toml.push_str(&format!("cmdline = \"{}\"\n", extra));
         }
@@ -1127,11 +1225,17 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
             toml.push_str(&format!("kexec_module = \"{}\"\n", ko_sha.to_hex()));
         }
         toml.push_str(&format!(
-            "kernel = \"{}\"\ndtb = \"{}\"\ninitramfs = \"{}\"\n\n[safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n",
+            "kernel = \"{}\"\ndtb = \"{}\"\ninitramfs = \"{}\"\n",
             zimage_sha.to_hex(),
             dtb_sha.to_hex(),
             initramfs_sha.to_hex()
         ));
+        if let Some((_, mb_sha)) = mzd_boot_ir_staged {
+            toml.push_str(&format!("mzd_boot_initramfs = \"{}\"\n", mb_sha.to_hex()));
+        }
+        toml.push_str(
+            "\n[safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n",
+        );
 
         // Fail-closed round-trip verification via `mzd-boot-kexec`'s exact manifest parser!
         let parsed = parse_manifest(&toml).map_err(|e| {
@@ -1147,6 +1251,9 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
             (initramfs_out_name.as_str(), initramfs_sha),
             ("cmu-boot.toml", toml_sha),
         ];
+        if let Some((ref mb_name, mb_sha)) = mzd_boot_ir_staged {
+            sum_entries.push((mb_name.as_str(), mb_sha));
+        }
         if let Some((ko_name, ko_sha)) = kexec_staged {
             sum_entries.push((ko_name, ko_sha));
         }
@@ -1260,6 +1367,7 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         layer_overlay_cpio_bytes: layers_cpio.len(),
         guest_overlay_cpio_bytes: overlay_cpio.len(),
         final_initramfs_bytes: final_initramfs.len(),
+        mzd_boot_initramfs_bytes,
         zimage_bytes: base.zimage.len(),
         dtb_bytes: base.dtb.len(),
         rootfs_tar_bytes,
@@ -1378,6 +1486,17 @@ pub fn verify_live_usb_dir(dir: &Path) -> Result<LiveUsbManifest, PackError> {
         if sha256_bytes(&ir_bytes) != expected {
             return Err(PackError::Integrity(
                 "initramfs SHA-256 mismatch".to_string(),
+            ));
+        }
+    }
+    if let (Some(mb_path), Some(expected)) = (
+        &manifest.mzd_boot_initramfs,
+        manifest.mzd_boot_initramfs_sha256,
+    ) {
+        let mb_bytes = read_regular_no_symlink(&dir.join(mb_path), 64 * 1024 * 1024)?;
+        if sha256_bytes(&mb_bytes) != expected {
+            return Err(PackError::Integrity(
+                "mzd_boot_initramfs SHA-256 mismatch".to_string(),
             ));
         }
     }

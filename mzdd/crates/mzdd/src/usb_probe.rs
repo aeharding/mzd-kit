@@ -52,7 +52,20 @@ pub struct VerifiedUsbBundle {
     pub dtb_sha256: String,
     pub initramfs_rel_path: Option<String>,
     pub initramfs_sha256: Option<String>,
+    /// Optional slim standalone `mzd-boot` initramfs preferred for `/dev/ffx00` installs.
+    pub mzd_boot_initramfs_rel_path: Option<String>,
+    pub mzd_boot_initramfs_sha256: Option<String>,
     pub cmdline: Option<String>,
+}
+
+impl VerifiedUsbBundle {
+    /// Effective initramfs SHA-256 destined for `/dev/ffx00` flashing (prefers dedicated
+    /// `mzd_boot_initramfs`, falling back to `initramfs` when omitted).
+    pub fn install_initramfs_sha256(&self) -> Option<&str> {
+        self.mzd_boot_initramfs_sha256
+            .as_deref()
+            .or(self.initramfs_sha256.as_deref())
+    }
 }
 
 /// RAII temp-file guard ensuring staged spliced install kernels are always unlinked on exit/error.
@@ -324,6 +337,22 @@ pub fn parse_verify_bundle_json(
             _ => (false, 0u32, None, None),
         };
 
+    let (mzd_boot_initramfs_rel_path, mzd_boot_initramfs_sha256) =
+        match root.get("mzd_boot_initramfs") {
+            Some(v) if !v.is_null() => {
+                let rel = v.get_str("path")?.to_owned();
+                if !is_safe_bundle_rel_path(&rel) {
+                    return None;
+                }
+                let sha = v.get_str("sha256")?.to_ascii_lowercase();
+                if !is_valid_sha256_hex(&sha) {
+                    return None;
+                }
+                (Some(rel), Some(sha))
+            }
+            _ => (None, None),
+        };
+
     let total_u64 = u64::from(kernel_bytes)
         .saturating_add(u64::from(initramfs_bytes))
         .saturating_add(dtb_bytes)
@@ -351,6 +380,8 @@ pub fn parse_verify_bundle_json(
         dtb_sha256,
         initramfs_rel_path,
         initramfs_sha256,
+        mzd_boot_initramfs_rel_path,
+        mzd_boot_initramfs_sha256,
         cmdline,
     })
 }
@@ -556,7 +587,7 @@ pub fn stage_spliced_install_kernel(
         );
     }
     if let Some(exp_ir) = expected_initramfs_sha {
-        if verified.initramfs_sha256.as_deref() != Some(exp_ir) {
+        if verified.install_initramfs_sha256() != Some(exp_ir) {
             return Err(
                 "USB bundle initramfs SHA-256 changed since detection (refusing install)"
                     .to_owned(),
@@ -578,10 +609,17 @@ pub fn stage_spliced_install_kernel(
     let spliced = splice_zimage_with_dtb(&kernel_bytes, &dtb_bytes)?;
     let spliced_sha = sha256_hex(&spliced);
 
-    let initramfs = match (
-        verified.initramfs_rel_path.as_deref(),
-        verified.initramfs_sha256.as_deref(),
+    let chosen_ir = match (
+        verified.mzd_boot_initramfs_rel_path.as_deref(),
+        verified.mzd_boot_initramfs_sha256.as_deref(),
     ) {
+        (Some(rel), Some(sha)) => (Some(rel), Some(sha)),
+        _ => (
+            verified.initramfs_rel_path.as_deref(),
+            verified.initramfs_sha256.as_deref(),
+        ),
+    };
+    let initramfs = match chosen_ir {
         (Some(rel), Some(sha)) => {
             if !is_safe_bundle_rel_path(rel) || !is_valid_sha256_hex(sha) {
                 return Err("unsafe initramfs path or digest".to_owned());
@@ -1384,6 +1422,66 @@ tmpfs /run tmpfs rw 0 0\n";
         std::os::unix::fs::symlink(bundle_dir.join("real.dtb"), bundle_dir.join("boot/cmu.dtb"))
             .unwrap();
         assert!(stage_spliced_install_kernel(&mock_boot, &info, Some(&i_sha), &stage_dir).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_verify_bundle_json_and_stage_prefer_mzd_boot_initramfs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = mktemp("stage-mb-ir");
+        let bundle_dir = root.join("bundle");
+        let stage_dir = root.join("stage");
+        fs::create_dir_all(bundle_dir.join("boot")).unwrap();
+
+        let mut z = vec![0x5Au8; 256];
+        z[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+        z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        z[0x2c..0x30].copy_from_slice(&256u32.to_le_bytes());
+        let mut dtb = vec![0x33u8; 64];
+        dtb[..4].copy_from_slice(&FDT_MAGIC);
+        let guest_ir = b"070701-guest-live-usb-initramfs";
+        let mb_ir = b"070701-slim-mzd-boot-initramfs";
+
+        fs::write(bundle_dir.join("cmu-boot.toml"), b"schema = 1\n").unwrap();
+        fs::write(bundle_dir.join("boot/zImage"), &z).unwrap();
+        fs::write(bundle_dir.join("boot/cmu.dtb"), &dtb).unwrap();
+        fs::write(bundle_dir.join("boot/guest-initramfs.cpio.zst"), guest_ir).unwrap();
+        fs::write(bundle_dir.join("boot/mzd-boot-initramfs.cpio.zst"), mb_ir).unwrap();
+
+        let k_sha = sha256_hex(&z);
+        let d_sha = sha256_hex(&dtb);
+        let g_sha = sha256_hex(guest_ir);
+        let mb_sha = sha256_hex(mb_ir);
+
+        let json_out = format!(
+            r#"{{"status":"BUNDLE_VERIFY_OK","schema":1,"name":"Greenlight","version":"0.5.0","board":"mazda-gen1-imx6q","kernel":{{"path":"boot/zImage","bytes":{},"sha256":"{k_sha}"}},"dtb":{{"path":"boot/cmu.dtb","bytes":{},"sha256":"{d_sha}"}},"initramfs":{{"path":"boot/guest-initramfs.cpio.zst","bytes":{},"sha256":"{g_sha}"}},"mzd_boot_initramfs":{{"path":"boot/mzd-boot-initramfs.cpio.zst","bytes":{},"sha256":"{mb_sha}"}}}}"#,
+            z.len(),
+            dtb.len(),
+            guest_ir.len(),
+            mb_ir.len()
+        );
+        let parsed = parse_verify_bundle_json(&json_out, &bundle_dir, true).expect("parse json");
+        assert_eq!(parsed.install_initramfs_sha256(), Some(mb_sha.as_str()));
+
+        let mock_boot = root.join("mock-mzd-boot.sh");
+        fs::write(
+            &mock_boot,
+            format!("#!/bin/sh\nprintf '%s\\n' '{json_out}'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_boot, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let staged =
+            stage_spliced_install_kernel(&mock_boot, &parsed.info, Some(&mb_sha), &stage_dir)
+                .expect("stage separate mb_ir");
+        let (ir_path, ir_sha) = staged.initramfs.as_ref().expect("staged initramfs");
+        assert_eq!(
+            ir_path,
+            &bundle_dir.join("boot/mzd-boot-initramfs.cpio.zst")
+        );
+        assert_eq!(ir_sha, &mb_sha);
 
         let _ = fs::remove_dir_all(&root);
     }

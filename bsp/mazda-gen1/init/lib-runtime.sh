@@ -332,37 +332,53 @@ maybe_run_pending_stock_pid1_helper() {
     fi
     [ -x "$ph_carrier" ] && [ ! -L "$ph_carrier" ] || return 0
 
-    # Wait briefly (up to 3 s, 100 ms poll) for removable USB storage to enumerate on Live-USB boot.
+    # Wait briefly (up to 3 s) for removable USB storage to enumerate on Live-USB boot.
     # Never early-exit on an unrelated USB stick (e.g. music drive on Port 1) before all remaining
-    # partitions have been checked (P2-1), and poll the full 3 s when `mzd_boot.stock_pid1=1` is set.
+    # partitions have been checked (P2-1), and poll at 50 ms cadence when `mzd_boot.stock_pid1=1`
+    # is set so warm-Stock active-mode WDT latency stays minimal.
     ph_polls=0
+    ph_max_polls=30
+    ph_sleep_us=100000
+    if [ "$ph_forced_pid1" -eq 1 ]; then
+        ph_max_polls=60
+        ph_sleep_us=50000
+    fi
+    ph_dir_mode="${MZD_PID1_USB_DIR_MODE:-0}"
     ph_found_dev=""
-    mkdir -p "$ph_mnt" 2>/dev/null || return 0
-    while [ "$ph_polls" -lt 30 ]; do
-        ph_any_usb=0
-        ph_saw_boot_usb=0
-        for ph_dev in "${ph_dev_dir}"/sd[a-d]1 "${ph_dev_dir}"/sd[a-d]; do
-            [ -b "$ph_dev" ] && [ ! -L "$ph_dev" ] || continue
-            ph_any_usb=1
-            if mount -t vfat -o rw,noatime,nosuid,nodev "$ph_dev" "$ph_mnt" 2>/dev/null; then
-                if [ -f "${ph_mnt}/MZD_RECOVERY/pending-pid1.env" ] && [ ! -L "${ph_mnt}/MZD_RECOVERY/pending-pid1.env" ]; then
-                    ph_found_dev="$ph_dev"
-                    break
-                fi
-                if [ -f "${ph_mnt}/cmu-boot.toml" ] && [ ! -L "${ph_mnt}/cmu-boot.toml" ]; then
-                    ph_saw_boot_usb=1
-                fi
-                umount "$ph_mnt" 2>/dev/null || true
-            fi
-        done
-        [ -n "$ph_found_dev" ] && break
-        if [ "$ph_forced_pid1" -eq 0 ]; then
-            [ "$ph_saw_boot_usb" -eq 1 ] && return 0
-            [ "$ph_any_usb" -eq 1 ] && [ "$ph_polls" -ge 5 ] && return 0
+    ph_mounted=0
+    if [ "$ph_dir_mode" = "1" ]; then
+        if [ -f "${ph_mnt}/MZD_RECOVERY/pending-pid1.env" ] && [ ! -L "${ph_mnt}/MZD_RECOVERY/pending-pid1.env" ]; then
+            ph_found_dev="/dev/sda1"
         fi
-        usleep 100000 2>/dev/null || sleep 1
-        ph_polls=$((ph_polls + 1))
-    done
+    else
+        mkdir -p "$ph_mnt" 2>/dev/null || return 0
+        while [ "$ph_polls" -lt "$ph_max_polls" ]; do
+            ph_any_usb=0
+            ph_saw_boot_usb=0
+            for ph_dev in "${ph_dev_dir}"/sd[a-d]1 "${ph_dev_dir}"/sd[a-d]; do
+                [ -b "$ph_dev" ] && [ ! -L "$ph_dev" ] || continue
+                ph_any_usb=1
+                if mount -t vfat -o rw,noatime,nosuid,nodev "$ph_dev" "$ph_mnt" 2>/dev/null; then
+                    if [ -f "${ph_mnt}/MZD_RECOVERY/pending-pid1.env" ] && [ ! -L "${ph_mnt}/MZD_RECOVERY/pending-pid1.env" ]; then
+                        ph_found_dev="$ph_dev"
+                        ph_mounted=1
+                        break
+                    fi
+                    if [ -f "${ph_mnt}/cmu-boot.toml" ] && [ ! -L "${ph_mnt}/cmu-boot.toml" ]; then
+                        ph_saw_boot_usb=1
+                    fi
+                    umount "$ph_mnt" 2>/dev/null || true
+                fi
+            done
+            [ -n "$ph_found_dev" ] && break
+            if [ "$ph_forced_pid1" -eq 0 ]; then
+                [ "$ph_saw_boot_usb" -eq 1 ] && return 0
+                [ "$ph_any_usb" -eq 1 ] && [ "$ph_polls" -ge 5 ] && return 0
+            fi
+            usleep "$ph_sleep_us" 2>/dev/null || sleep 1
+            ph_polls=$((ph_polls + 1))
+        done
+    fi
     [ -n "$ph_found_dev" ] || return 0
 
     # Parse strictly validated KEY=VALUE pairs from pending-pid1.env and IMMEDIATELY delete it
@@ -375,8 +391,10 @@ maybe_run_pending_stock_pid1_helper() {
     ph_rootfs_sha=""
     ph_krel=""
     ph_kdtbrel=""
+    ph_kdtb_sha=""
     ph_drel=""
     ph_irrel=""
+    ph_ir_sha=""
     ph_cmd=""
     ph_stock_rel=""
     while IFS='=' read -r pk pv || [ -n "$pk" ]; do
@@ -388,27 +406,29 @@ maybe_run_pending_stock_pid1_helper() {
             ROOTFS_REL) ph_rootfs="$pv" ;;
             ROOTFS_SHA256) ph_rootfs_sha="$pv" ;;
             KERNEL_DTB_REL) ph_kdtbrel="$pv" ;;
+            KERNEL_DTB_SHA256) ph_kdtb_sha="$pv" ;;
             KERNEL_REL) ph_krel="$pv" ;;
             DTB_REL) ph_drel="$pv" ;;
             INITRAMFS_REL) ph_irrel="$pv" ;;
+            INITRAMFS_SHA256) ph_ir_sha="$pv" ;;
             CMDLINE) ph_cmd="$pv" ;;
             STOCK_IMG_REL) ph_stock_rel="$pv" ;;
         esac
     done < "$ph_env"
     rm -f "$ph_env" 2>/dev/null || true
-    sync 2>/dev/null || true
+    [ "$ph_mounted" -eq 1 ] && sync 2>/dev/null || true
 
     case "$ph_act" in
         path-a-install|path-a-uninstall) ;;
         *)
-            umount "$ph_mnt" 2>/dev/null || true
+            [ "$ph_mounted" -eq 1 ] && umount "$ph_mnt" 2>/dev/null || true
             return 0
             ;;
     esac
 
     # Resolve Stock 3.0.35 0..=7,783 image into RAM (/tmp) before unmounting USB.
     ph_tmp="/tmp/mzd-pid1-handoff.$$"
-    mkdir -p "$ph_tmp" 2>/dev/null || { umount "$ph_mnt" 2>/dev/null || true; return 0; }
+    mkdir -p "$ph_tmp" 2>/dev/null || { [ "$ph_mounted" -eq 1 ] && umount "$ph_mnt" 2>/dev/null || true; return 0; }
     ph_stock_tmp="${ph_tmp}/ffx00-stock.bin"
     ph_stock_src=""
     case "$ph_stock_rel" in
@@ -509,17 +529,39 @@ maybe_run_pending_stock_pid1_helper() {
             umount "$ph_mnt" 2>/dev/null || true
             return 0
         }
-        if command -v sha256sum >/dev/null 2>&1; then
-            ph_k_sha=$(sha256sum "${ph_tmp}/mzd-boot-kernel.dtb" 2>/dev/null | awk '{print $1}')
-            ph_ir_sha=$(sha256sum "${ph_tmp}/mzd-boot-initramfs.bin" 2>/dev/null | awk '{print $1}')
-        elif [ -x /bin/busybox ]; then
-            ph_k_sha=$(/bin/busybox sha256sum "${ph_tmp}/mzd-boot-kernel.dtb" 2>/dev/null | awk '{print $1}')
-            ph_ir_sha=$(/bin/busybox sha256sum "${ph_tmp}/mzd-boot-initramfs.bin" 2>/dev/null | awk '{print $1}')
-        else
-            ph_k_sha=""
-            ph_ir_sha=""
+        # Reuse pre-verified 64-hex SHA-256 digests from pending-pid1.env when provided so we skip
+        # slow redundant BusyBox shell sha256sum passes (~2-3 s saved under warm-Stock ~7 s WDT!);
+        # `mzd-carrier kexec-stock` verifies both digests fail-closed in optimized Rust while its
+        # VIP SPI 0x0030 heartbeat guard is active.
+        ph_k_sha=""
+        if [ -n "$ph_kdtbrel" ] && [ -n "$ph_kdtb_sha" ] && [ "${#ph_kdtb_sha}" -eq 64 ]; then
+            case "$ph_kdtb_sha" in
+                *[!0-9a-fA-F]*) ;;
+                *) ph_k_sha=$(printf '%s' "$ph_kdtb_sha" | tr 'A-F' 'a-f') ;;
+            esac
         fi
-        if [ "${#ph_k_sha}" -ne 64 ] || [ "${#ph_ir_sha}" -ne 64 ]; then
+        ph_ir_sha_ok=""
+        if [ -n "$ph_ir_sha" ] && [ "${#ph_ir_sha}" -eq 64 ]; then
+            case "$ph_ir_sha" in
+                *[!0-9a-fA-F]*) ;;
+                *) ph_ir_sha_ok=$(printf '%s' "$ph_ir_sha" | tr 'A-F' 'a-f') ;;
+            esac
+        fi
+        if [ -z "$ph_k_sha" ]; then
+            if command -v sha256sum >/dev/null 2>&1; then
+                ph_k_sha=$(sha256sum "${ph_tmp}/mzd-boot-kernel.dtb" 2>/dev/null | awk '{print $1}')
+            elif [ -x /bin/busybox ]; then
+                ph_k_sha=$(/bin/busybox sha256sum "${ph_tmp}/mzd-boot-kernel.dtb" 2>/dev/null | awk '{print $1}')
+            fi
+        fi
+        if [ -z "$ph_ir_sha_ok" ]; then
+            if command -v sha256sum >/dev/null 2>&1; then
+                ph_ir_sha_ok=$(sha256sum "${ph_tmp}/mzd-boot-initramfs.bin" 2>/dev/null | awk '{print $1}')
+            elif [ -x /bin/busybox ]; then
+                ph_ir_sha_ok=$(/bin/busybox sha256sum "${ph_tmp}/mzd-boot-initramfs.bin" 2>/dev/null | awk '{print $1}')
+            fi
+        fi
+        if [ "${#ph_k_sha}" -ne 64 ] || [ "${#ph_ir_sha_ok}" -ne 64 ]; then
             echo "PID1_HANDOFF_ABORT: sha256 failed" >&2
             rm -rf "$ph_tmp" 2>/dev/null || true
             umount "$ph_mnt" 2>/dev/null || true
@@ -531,7 +573,7 @@ maybe_run_pending_stock_pid1_helper() {
             --kernel "${ph_tmp}/mzd-boot-kernel.dtb" \
             --expected-kernel-sha256 "$ph_k_sha" \
             --initramfs "${ph_tmp}/mzd-boot-initramfs.bin" \
-            --expected-initramfs-sha256 "$ph_ir_sha" \
+            --expected-initramfs-sha256 "$ph_ir_sha_ok" \
             --cmdline "$ph_eff_cmd"
         if [ -n "$ph_rootfs_sha" ]; then
             case "$ph_rootfs" in
@@ -561,7 +603,7 @@ maybe_run_pending_stock_pid1_helper() {
         fi
     fi
 
-    umount "$ph_mnt" 2>/dev/null || true
+    [ "$ph_mounted" -eq 1 ] && umount "$ph_mnt" 2>/dev/null || true
     echo "PID1_HANDOFF_EXEC: action=${ph_act} scratch=${ph_found_dev} os=${ph_os:-<unnamed>}"
     "$@" || echo "PID1_HANDOFF_FAIL: kexec-stock returned $?" >&2
     rm -rf "$ph_tmp" 2>/dev/null || true

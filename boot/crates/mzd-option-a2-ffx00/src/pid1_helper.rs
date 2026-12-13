@@ -1442,6 +1442,12 @@ pub fn run_as_pid1() -> ! {
         if fb_prog.is_active() { "ok" } else { "none" }
     );
     fb_prog.present(fb_kind, fb_os_name, 0);
+    // Give i.MX6Q IPU1 DI0 + LDB pixel clock a brief settle window after forced `mxcfb_set_par`
+    // modeset + first-frame blit so MAX9259 locks cleanly before backlight wake (eliminates LVDS
+    // snow when kexec'd from a headless Linux 7 handoff).
+    if fb_prog.is_active() {
+        std::thread::sleep(Duration::from_millis(120));
+    }
     linux_sys::wake_lvds_display_best_effort();
 
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -1529,7 +1535,7 @@ pub fn run_as_pid1() -> ! {
             pct: 48,
             step_label: match fb_kind {
                 FbProgressKind::Installing => "Installing",
-                FbProgressKind::Uninstalling => "Uninstalling",
+                FbProgressKind::Uninstalling => "Restoring",
             },
             eta_label: None,
             multi_minute_p1_copy: matches!(

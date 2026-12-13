@@ -66,6 +66,28 @@ if [ "$#" -lt 1 ]; then
     exit 2
 fi
 
+# When supervising `mzdd` with a resolved `--crash-rescue-stock` image (e.g. Path A
+# `switch_root` where `/lib/stock/ffx00-stock.bin` was preserved onto `/run/mzd-boot/ffx00-stock.bin`),
+# pass `--stock-backup <img_path>` unless already explicitly present. Never mutate other commands.
+if [ -n "$RESCUE_STOCK_IMG" ]; then
+    case "$1" in
+        mzdd|*/mzdd)
+            has_stock_backup=0
+            for child_arg in "$@"; do
+                case "$child_arg" in
+                    --stock-backup|--stock-backup=*)
+                        has_stock_backup=1
+                        break
+                        ;;
+                esac
+            done
+            if [ "$has_stock_backup" -eq 0 ]; then
+                set -- "$@" --stock-backup "$RESCUE_STOCK_IMG"
+            fi
+            ;;
+    esac
+fi
+
 case "$SVC_NAME" in
     ""|*[!A-Za-z0-9._-]*)
         echo "supervise: invalid service name: $SVC_NAME" >&2

@@ -29,13 +29,14 @@ pub const MAX_UNSETTLED_BOOTS_LIMIT: u32 = 64;
 /// Maximum accepted `cmu-boot.toml` file size (64 KiB).
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
-/// The four mandatory chainload payload slots defined by schema v1.
+/// Chainload & optional standalone bootloader payload slots defined by schema v1.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum PayloadKind {
     KexecModule,
     Kernel,
     Dtb,
     Initramfs,
+    MzdBootInitramfs,
 }
 
 impl PayloadKind {
@@ -47,6 +48,7 @@ impl PayloadKind {
             Self::Kernel => "kernel",
             Self::Dtb => "dtb",
             Self::Initramfs => "initramfs",
+            Self::MzdBootInitramfs => "mzd_boot_initramfs",
         }
     }
 }
@@ -248,6 +250,9 @@ pub struct Sha256Manifest {
     /// Optional (`None`) when initramfs is embedded directly inside `zImage`
     /// (`CONFIG_INITRAMFS_SOURCE`). Must be paired with `manifest.initramfs`.
     pub initramfs: Option<Digest>,
+    /// Optional slim standalone `mzd-boot` initramfs digest for `/dev/ffx00` Path A installs.
+    /// Must be paired with `manifest.mzd_boot_initramfs`.
+    pub mzd_boot_initramfs: Option<Digest>,
 }
 
 impl Sha256Manifest {
@@ -257,6 +262,7 @@ impl Sha256Manifest {
             PayloadKind::Kernel => Some(self.kernel),
             PayloadKind::Dtb => Some(self.dtb),
             PayloadKind::Initramfs => self.initramfs,
+            PayloadKind::MzdBootInitramfs => self.mzd_boot_initramfs,
         }
     }
 }
@@ -285,6 +291,7 @@ pub struct BootManifest {
     pub schema: u32,
     pub name: String,
     pub version: Option<String>,
+    pub mzd_boot_version: Option<String>,
     pub board: String,
     pub kexec_mode: KexecMode,
     pub kexec_module: SafeRelPath,
@@ -293,6 +300,9 @@ pub struct BootManifest {
     /// Optional legacy standalone initramfs path (omitted when initramfs is embedded inside
     /// the single-pass `zImage` to fit CMUBOOT FAT32).
     pub initramfs: Option<SafeRelPath>,
+    /// Optional slim standalone `mzd-boot` initramfs path (`zImage + dtb + mzd_boot_initramfs <= 17.808 MiB`)
+    /// used by Path A `/dev/ffx00` installation when `initramfs` is a larger Live-USB `Try` payload.
+    pub mzd_boot_initramfs: Option<SafeRelPath>,
     pub cmdline: Option<String>,
     pub sha256: Sha256Manifest,
     pub safety: SafetyPolicy,
@@ -372,18 +382,21 @@ impl BootManifest {
         let mut schema: Option<u32> = None;
         let mut name: Option<String> = None;
         let mut version: Option<String> = None;
+        let mut mzd_boot_version: Option<String> = None;
         let mut board: Option<String> = None;
         let mut kexec_mode = KexecMode::Staged;
         let mut kexec_module: Option<SafeRelPath> = None;
         let mut kernel: Option<SafeRelPath> = None;
         let mut dtb: Option<SafeRelPath> = None;
         let mut initramfs: Option<SafeRelPath> = None;
+        let mut mzd_boot_initramfs: Option<SafeRelPath> = None;
         let mut cmdline: Option<String> = None;
 
         let mut sha_kexec: Option<Digest> = None;
         let mut sha_kernel: Option<Digest> = None;
         let mut sha_dtb: Option<Digest> = None;
         let mut sha_initramfs: Option<Digest> = None;
+        let mut sha_mzd_boot_initramfs: Option<Digest> = None;
 
         let mut safety = SafetyPolicy::default();
 
@@ -485,6 +498,23 @@ impl BootManifest {
                         version = Some(trimmed.to_string());
                     }
                 }
+                (Section::Root, "mzd_boot_version") => {
+                    let s = parse_string(val_str, line_no, "mzd_boot_version")?;
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        if !trimmed.is_ascii()
+                            || trimmed.len() > 24
+                            || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+                        {
+                            return Err(ManifestError::InvalidValue {
+                                field: "mzd_boot_version".to_string(),
+                                reason: "mzd_boot_version must be printable ASCII <= 24 bytes"
+                                    .to_string(),
+                            });
+                        }
+                        mzd_boot_version = Some(trimmed.to_string());
+                    }
+                }
                 (Section::Root, "board") => {
                     let s = parse_string(val_str, line_no, "board")?;
                     validate_non_empty_single_line(&s, "board")?;
@@ -510,6 +540,10 @@ impl BootManifest {
                     let s = parse_string(val_str, line_no, "initramfs")?;
                     initramfs = Some(SafeRelPath::parse(&s)?);
                 }
+                (Section::Root, "mzd_boot_initramfs") => {
+                    let s = parse_string(val_str, line_no, "mzd_boot_initramfs")?;
+                    mzd_boot_initramfs = Some(SafeRelPath::parse(&s)?);
+                }
                 (Section::Root, "cmdline") => {
                     let s = parse_string(val_str, line_no, "cmdline")?;
                     if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -532,6 +566,13 @@ impl BootManifest {
                 }
                 (Section::Sha256, "initramfs") => {
                     sha_initramfs = Some(parse_digest_field(val_str, line_no, "sha256.initramfs")?);
+                }
+                (Section::Sha256, "mzd_boot_initramfs") => {
+                    sha_mzd_boot_initramfs = Some(parse_digest_field(
+                        val_str,
+                        line_no,
+                        "sha256.mzd_boot_initramfs",
+                    )?);
                 }
                 (Section::Safety, "max_unsettled_boots") => {
                     let v = parse_u32(val_str, line_no, "safety.max_unsettled_boots")?;
@@ -577,24 +618,35 @@ impl BootManifest {
             (None, Some(_)) => return Err(ManifestError::MissingField("initramfs")),
             (path, digest) => (path, digest),
         };
+        let (mzd_boot_initramfs, sha_mzd_boot_initramfs) =
+            match (mzd_boot_initramfs, sha_mzd_boot_initramfs) {
+                (Some(_), None) => {
+                    return Err(ManifestError::MissingField("sha256.mzd_boot_initramfs"));
+                }
+                (None, Some(_)) => return Err(ManifestError::MissingField("mzd_boot_initramfs")),
+                (path, digest) => (path, digest),
+            };
 
         let sha256 = Sha256Manifest {
             kexec_module: sha_kexec.ok_or(ManifestError::MissingField("sha256.kexec_module"))?,
             kernel: sha_kernel.ok_or(ManifestError::MissingField("sha256.kernel"))?,
             dtb: sha_dtb.ok_or(ManifestError::MissingField("sha256.dtb"))?,
             initramfs: sha_initramfs,
+            mzd_boot_initramfs: sha_mzd_boot_initramfs,
         };
 
         Ok(Self {
             schema,
             name,
             version,
+            mzd_boot_version,
             board,
             kexec_mode,
             kexec_module,
             kernel,
             dtb,
             initramfs,
+            mzd_boot_initramfs,
             cmdline,
             sha256,
             safety,
@@ -602,9 +654,9 @@ impl BootManifest {
     }
 
     /// Return all declared payloads in canonical verification order (3 in staged-embedded-initramfs
-    /// mode, or 4 when a standalone `initramfs` is included).
+    /// mode, 4 with a standalone `initramfs`, and optionally 5 with `mzd_boot_initramfs`).
     pub fn payloads(&self) -> Vec<(PayloadKind, &SafeRelPath, Digest)> {
-        let mut out = Vec::with_capacity(4);
+        let mut out = Vec::with_capacity(5);
         out.push((
             PayloadKind::KexecModule,
             &self.kexec_module,
@@ -614,6 +666,11 @@ impl BootManifest {
         out.push((PayloadKind::Dtb, &self.dtb, self.sha256.dtb));
         if let (Some(rel), Some(digest)) = (&self.initramfs, self.sha256.initramfs) {
             out.push((PayloadKind::Initramfs, rel, digest));
+        }
+        if let (Some(rel), Some(digest)) =
+            (&self.mzd_boot_initramfs, self.sha256.mzd_boot_initramfs)
+        {
+            out.push((PayloadKind::MzdBootInitramfs, rel, digest));
         }
         out
     }
@@ -648,6 +705,12 @@ impl BootManifest {
         out.push_str("# mzd-boot SD-Card Chainload Descriptor (schema v1)\n");
         out.push_str(&format!("schema = {}\n", self.schema));
         out.push_str(&format!("name = {}\n", toml_quote(&self.name)));
+        if let Some(ref version) = self.version {
+            out.push_str(&format!("version = {}\n", toml_quote(version)));
+        }
+        if let Some(ref mb_ver) = self.mzd_boot_version {
+            out.push_str(&format!("mzd_boot_version = {}\n", toml_quote(mb_ver)));
+        }
         out.push_str(&format!("board = {}\n", toml_quote(&self.board)));
         out.push_str(&format!(
             "kexec_mode = {}\n",
@@ -663,6 +726,12 @@ impl BootManifest {
         out.push_str(&format!("dtb = {}\n", toml_quote(self.dtb.as_str())));
         if let Some(ref initramfs) = self.initramfs {
             out.push_str(&format!("initramfs = {}\n", toml_quote(initramfs.as_str())));
+        }
+        if let Some(ref mb_initramfs) = self.mzd_boot_initramfs {
+            out.push_str(&format!(
+                "mzd_boot_initramfs = {}\n",
+                toml_quote(mb_initramfs.as_str())
+            ));
         }
         if let Some(ref cmd) = self.cmdline {
             out.push('\n');
@@ -688,6 +757,12 @@ impl BootManifest {
             out.push_str(&format!(
                 "initramfs = {}\n",
                 toml_quote(&sha_initramfs.to_hex())
+            ));
+        }
+        if let Some(ref sha_mb_initramfs) = self.sha256.mzd_boot_initramfs {
+            out.push_str(&format!(
+                "mzd_boot_initramfs = {}\n",
+                toml_quote(&sha_mb_initramfs.to_hex())
             ));
         }
         out.push('\n');

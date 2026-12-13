@@ -22,6 +22,7 @@ pub mod stager;
 pub mod state;
 pub mod vault;
 pub mod verify;
+pub mod vip_keepalive;
 
 pub use bt_mgmt::{
     AF_BLUETOOTH, BTPROTO_HCI, BdAddr, BtMgmtError, ControllerInfo, ControllerProbe,
@@ -104,3 +105,4 @@ pub use verify::{
     max_bytes_for_manifest_payload, max_bytes_for_payload, open_contained_file,
     resolve_contained_file, verify_all_streaming, verify_and_load_boot_payloads,
 };
+pub use vip_keepalive::{VipHeartbeatGuard, VipHeartbeatStats};

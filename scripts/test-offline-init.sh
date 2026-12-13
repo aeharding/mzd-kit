@@ -3175,6 +3175,113 @@ else
     fail "Bookworm sysroot: inner docker bash -c script contains embedded single quotes or fails bash -n"
 fi
 
+# 13. P0 fast PID-1 handoff: pre-verified KERNEL_DTB_SHA256 & INITRAMFS_SHA256 skip redundant
+#     BusyBox sha256sum passes (~2-3 s saved under warm-Stock active-mode ~7 s VIP WDT!), while
+#     omitting them cleanly falls back to sha256sum.
+P0_DIR="${TMP_ROOT}/p0-fast-pid1"
+P0_USB="${P0_DIR}/usb"
+P0_LOG="${P0_DIR}/carrier.log"
+P0_SHA_CALLED="${P0_DIR}/sha-called"
+mkdir -p "${P0_USB}/MZD_RECOVERY" "${P0_DIR}/run"
+printf 'mzd_boot.stock_pid1=1\n' > "${P0_DIR}/cmdline"
+printf 'TOOB_STOCK_BYTES' > "${P0_USB}/MZD_RECOVERY/stock-ffx00.bin"
+printf 'SPLICED_KERNEL_DTB' > "${P0_USB}/MZD_RECOVERY/install-zImage.dtb"
+printf 'RAW_KERNEL' > "${P0_USB}/zImage"
+printf 'RAW_DTB' > "${P0_USB}/cmu.dtb"
+printf 'SLIM_MZD_BOOT_INITRAMFS' > "${P0_USB}/mzd-boot-initramfs.cpio.zst"
+printf 'USTAR_ROOTFS' > "${P0_USB}/rootfs.tar"
+printf 'BIN' > "${P0_DIR}/option-a2-ffx00"
+cat > "${P0_DIR}/mock-carrier" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "${P0_LOG}"
+exit 0
+EOF
+chmod +x "${P0_DIR}/mock-carrier"
+P0_K_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+P0_IR_SHA="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+cat > "${P0_USB}/MZD_RECOVERY/pending-pid1.env" << EOF
+ACTION=path-a-install
+OS_NAME=Greenlight
+OS_VERSION=0.5.0
+ROOTFS_REL=rootfs.tar
+KERNEL_DTB_REL=MZD_RECOVERY/install-zImage.dtb
+KERNEL_DTB_SHA256=${P0_K_SHA}
+KERNEL_REL=zImage
+DTB_REL=cmu.dtb
+INITRAMFS_REL=mzd-boot-initramfs.cpio.zst
+INITRAMFS_SHA256=${P0_IR_SHA}
+CMDLINE=console=ttymxc1,115200
+STOCK_IMG_REL=MZD_RECOVERY/stock-ffx00.bin
+EOF
+rm -f "$P0_LOG" "$P0_SHA_CALLED"
+if MZD_PID1_USB_DIR_MODE=1 sh -c "
+    sha256sum() { : > '${P0_SHA_CALLED}'; return 1; }
+    . '${INIT_DIR}/lib-runtime.sh'
+    maybe_run_pending_stock_pid1_helper '${P0_DIR}/cmdline' '${P0_DIR}/dev' '${P0_USB}' '${P0_DIR}/mock-carrier' '${P0_DIR}/option-a2-ffx00' '${P0_DIR}/run'
+" >/dev/null 2>&1 \
+    && [ ! -e "$P0_SHA_CALLED" ] \
+    && grep -Fq -- "--expected-kernel-sha256 ${P0_K_SHA}" "$P0_LOG" \
+    && grep -Fq -- "--expected-initramfs-sha256 ${P0_IR_SHA}" "$P0_LOG"; then
+    pass "Path A P0: pre-verified KERNEL_DTB_SHA256 + INITRAMFS_SHA256 skip redundant shell sha256sum"
+else
+    fail "Path A P0: fast pending-pid1.env digest reuse failed (sha_called=$([ -e "$P0_SHA_CALLED" ] && echo yes || echo no) log=$(cat "$P0_LOG" 2>/dev/null || echo none))"
+fi
+
+# Fallback when digests are omitted -> invokes sha256sum cleanly.
+cat > "${P0_USB}/MZD_RECOVERY/pending-pid1.env" << 'EOF'
+ACTION=path-a-install
+OS_NAME=Greenlight
+ROOTFS_REL=rootfs.tar
+KERNEL_DTB_REL=MZD_RECOVERY/install-zImage.dtb
+KERNEL_REL=zImage
+DTB_REL=cmu.dtb
+INITRAMFS_REL=mzd-boot-initramfs.cpio.zst
+CMDLINE=console=ttymxc1,115200
+STOCK_IMG_REL=MZD_RECOVERY/stock-ffx00.bin
+EOF
+rm -f "$P0_LOG" "$P0_SHA_CALLED"
+if MZD_PID1_USB_DIR_MODE=1 sh -c "
+    sha256sum() { : > '${P0_SHA_CALLED}'; printf 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  %s\n' \"\$1\"; }
+    . '${INIT_DIR}/lib-runtime.sh'
+    maybe_run_pending_stock_pid1_helper '${P0_DIR}/cmdline' '${P0_DIR}/dev' '${P0_USB}' '${P0_DIR}/mock-carrier' '${P0_DIR}/option-a2-ffx00' '${P0_DIR}/run'
+" >/dev/null 2>&1 \
+    && [ -e "$P0_SHA_CALLED" ] \
+    && grep -Fq -- "--expected-kernel-sha256 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" "$P0_LOG"; then
+    pass "Path A P0: omitting pending-pid1.env digests falls back to sha256sum cleanly"
+else
+    fail "Path A P0: fallback sha256sum failed when pending-pid1.env omits digests"
+fi
+
+# 14. P1: init & supervise.sh pass --stock-backup /run/mzd-boot/ffx00-stock.bin to mzdd
+#     without duplicating an explicit flag or mutating non-mzdd commands!
+P1_SUP_DIR="${TMP_ROOT}/p1-sup-stock-backup"
+mkdir -p "${P1_SUP_DIR}/bin" "${P1_SUP_DIR}/run"
+cat > "${P1_SUP_DIR}/bin/mzdd" << 'EOF'
+#!/bin/sh
+printf 'MZDD_ARGV: %s\n' "$*"
+exit 0
+EOF
+chmod +x "${P1_SUP_DIR}/bin/mzdd"
+P1_LOG1="${P1_SUP_DIR}/mzdd1.log"
+P1_LOG2="${P1_SUP_DIR}/mzdd2.log"
+P1_LOG3="${P1_SUP_DIR}/sh.log"
+MZD_SUPERVISE_RUN_DIR="${P1_SUP_DIR}/run" MZD_SUPERVISE_MAX_RESTARTS=1 \
+    sh "${INIT_DIR}/supervise.sh" mzdd "$P1_LOG1" 65536 --crash-rescue-stock /run/mzd-boot/ffx00-stock.bin -- "${P1_SUP_DIR}/bin/mzdd" --cmu >/dev/null 2>&1
+MZD_SUPERVISE_RUN_DIR="${P1_SUP_DIR}/run" MZD_SUPERVISE_MAX_RESTARTS=1 \
+    sh "${INIT_DIR}/supervise.sh" mzdd "$P1_LOG2" 65536 --crash-rescue-stock /run/mzd-boot/ffx00-stock.bin -- "${P1_SUP_DIR}/bin/mzdd" --cmu --stock-backup /custom/stock.bin >/dev/null 2>&1
+MZD_SUPERVISE_RUN_DIR="${P1_SUP_DIR}/run" MZD_SUPERVISE_MAX_RESTARTS=1 \
+    sh "${INIT_DIR}/supervise.sh" mzd-guest "$P1_LOG3" 65536 --crash-rescue-stock /run/mzd-boot/ffx00-stock.bin -- /bin/sh -c 'printf "GUEST_ARGV: %s\n" "$*"' _ arg1 >/dev/null 2>&1
+
+if grep -Fq 'MZDD_ARGV: --cmu --stock-backup /run/mzd-boot/ffx00-stock.bin' "$P1_LOG1" \
+    && grep -Fq 'MZDD_ARGV: --cmu --stock-backup /custom/stock.bin' "$P1_LOG2" \
+    && ! grep -Fq '/run/mzd-boot/ffx00-stock.bin' "$P1_LOG2" \
+    && ! grep -Fq -- '--stock-backup' "$P1_LOG3" \
+    && grep -Fq -- '-- /bin/mzdd --cmu --stock-backup "$MZD_STOCK_TOOB"' "${INIT_DIR}/init"; then
+    pass "Path A P1: init + supervise.sh pass --stock-backup to mzdd without duplicating or mutating non-mzdd commands"
+else
+    fail "Path A P1: --stock-backup propagation check failed (log1=$(cat "$P1_LOG1" 2>/dev/null) log2=$(cat "$P1_LOG2" 2>/dev/null) log3=$(cat "$P1_LOG3" 2>/dev/null))"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

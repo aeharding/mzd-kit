@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 use usb_probe::{stage_spliced_install_kernel, StagedInstallBundle, VerifiedUsbBundle};
 
 const BOOT_MENU_RAN_MARKER: &str = "/run/mzd-boot/menu-ran";
+const RUNTIME_STOCK_BACKUP_FALLBACK: &str = "/run/mzd-boot/ffx00-stock.bin";
 const MZD_BOOT_BIN: &str = "/bin/mzd-boot";
 const MZD_CARRIER_BIN: &str = "/bin/mzd-carrier";
 const OPTION_A2_BIN: &str = "/bin/option-a2-ffx00";
@@ -164,6 +165,34 @@ fn parse_region_str(raw: &str) -> VehicleRegion {
     }
 }
 
+fn is_regular_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+/// Resolve the Stock TOOB backup path when `--stock-backup` is omitted: prefer `default_path`
+/// (`/lib/stock/ffx00-stock.bin`), falling back to `runtime_fallback`
+/// (`/run/mzd-boot/ffx00-stock.bin`, preserved across Path A `switch_root`) when `default_path`
+/// is absent and `runtime_fallback` is a regular non-symlink file. Explicit `--stock-backup`
+/// always wins verbatim.
+fn resolve_stock_backup_path(
+    explicit: Option<PathBuf>,
+    default_path: &Path,
+    runtime_fallback: &Path,
+) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    if is_regular_non_symlink(default_path) {
+        return default_path.to_path_buf();
+    }
+    if is_regular_non_symlink(runtime_fallback) {
+        return runtime_fallback.to_path_buf();
+    }
+    default_path.to_path_buf()
+}
+
 fn parse_args() -> CliArgs {
     let mut run_dir = runtime_dir();
     let mut guest_dir = std::env::var_os(ENV_GUEST_DIR)
@@ -183,7 +212,7 @@ fn parse_args() -> CliArgs {
     let mut region = std::env::var("MZD_REGION")
         .map(|v| parse_region_str(&v))
         .unwrap_or(VehicleRegion::Unknown);
-    let mut stock_backup = PathBuf::from(DEFAULT_STOCK_BACKUP_PATH);
+    let mut stock_backup_explicit: Option<PathBuf> = None;
     let mut vip_capture_path = std::env::var_os("MZD_VIP_CAPTURE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -225,7 +254,9 @@ fn parse_args() -> CliArgs {
             }
             "--stock-backup" => {
                 if let Some(v) = it.next() {
-                    stock_backup = PathBuf::from(v);
+                    if !v.is_empty() {
+                        stock_backup_explicit = Some(PathBuf::from(v));
+                    }
                 }
             }
             "--vip-capture" => {
@@ -258,6 +289,11 @@ fn parse_args() -> CliArgs {
         }
     }
 
+    let stock_backup = resolve_stock_backup_path(
+        stock_backup_explicit,
+        Path::new(DEFAULT_STOCK_BACKUP_PATH),
+        Path::new(RUNTIME_STOCK_BACKUP_FALLBACK),
+    );
     let vip_capture = build_vip_capture_config(
         vip_capture_path,
         vip_capture_unthrottled.as_deref(),
@@ -459,7 +495,7 @@ fn invoke_usb_update(
                 .filter(|v| {
                     v.info.bundle_dir == req.bundle.bundle_dir && v.info.sha256 == req.bundle.sha256
                 })
-                .and_then(|v| v.initramfs_sha256.as_deref());
+                .and_then(|v| v.install_initramfs_sha256());
             let staged = match stage_spliced_install_kernel(
                 Path::new(MZD_BOOT_BIN),
                 &req.bundle,
@@ -1409,5 +1445,60 @@ mod tests {
                 "Greenlight 0.5.0",
             ]
         );
+    }
+
+    #[test]
+    fn resolve_stock_backup_path_prefers_explicit_then_default_then_runtime_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "mzdd-stock-backup-resolve-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let default_p = base.join("lib-stock.bin");
+        let fallback_p = base.join("run-stock.bin");
+        let explicit_p = base.join("custom-stock.bin");
+        let link_p = base.join("symlink-stock.bin");
+
+        // Neither exists -> returns default path cleanly.
+        assert_eq!(
+            resolve_stock_backup_path(None, &default_p, &fallback_p),
+            default_p
+        );
+
+        // Runtime fallback exists (Path A switch_root case) -> selects fallback.
+        std::fs::write(&fallback_p, b"TOOB").unwrap();
+        assert_eq!(
+            resolve_stock_backup_path(None, &default_p, &fallback_p),
+            fallback_p
+        );
+
+        // Explicit --stock-backup always wins verbatim, even if non-existent.
+        assert_eq!(
+            resolve_stock_backup_path(Some(explicit_p.clone()), &default_p, &fallback_p),
+            explicit_p
+        );
+
+        // Symlinked runtime fallback is rejected fail-closed.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&fallback_p, &link_p).unwrap();
+            assert_eq!(
+                resolve_stock_backup_path(None, &default_p, &link_p),
+                default_p
+            );
+        }
+
+        // Default exists -> default wins over runtime fallback.
+        std::fs::write(&default_p, b"TOOB").unwrap();
+        assert_eq!(
+            resolve_stock_backup_path(None, &default_p, &fallback_p),
+            default_p
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

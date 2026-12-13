@@ -271,7 +271,11 @@ fi
 #    When enabled, `mzdd` is armed with the real-car crash-loop auto-rescue lifeline: 3 exits in
 #    30 s -> kexec-stock into factory Mazda Connect whenever Stock backup image is present.
 if should_launch_mzdd /etc/mzd/mzdd-disabled; then
-    "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 --crash-rescue-stock "$MZD_STOCK_TOOB" -- /bin/mzdd --cmu &
+    if [ -n "$MZD_STOCK_TOOB" ]; then
+        "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 --crash-rescue-stock "$MZD_STOCK_TOOB" -- /bin/mzdd --cmu --stock-backup "$MZD_STOCK_TOOB" &
+    else
+        "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 -- /bin/mzdd --cmu &
+    fi
     boot_stage "mzdd_spawned"
     # Bounded <= 200 ms wait (5 ms poll; < 5 ms typical) for mzdd to publish state.shm + hal/input
     # sockets so Guest binaries connect on Attempt #1 with zero restart jitter.
@@ -285,7 +289,11 @@ if should_launch_mzdd /etc/mzd/mzdd-disabled; then
 else
     echo "MZD_MZDD_DISABLED: skipping /bin/mzdd (user OS owns DO_WDI 400ms + VIP 0x0030, Reverse camera, LVDS backlight & ACC-OFF; boot/USB recovery remains intact)"
     boot_stage "mzdd_skipped"
-    MZD_GUEST_RESCUE_ARGS="--crash-rescue-stock ${MZD_STOCK_TOOB}"
+    if [ -n "$MZD_STOCK_TOOB" ]; then
+        MZD_GUEST_RESCUE_ARGS="--crash-rescue-stock ${MZD_STOCK_TOOB}"
+    else
+        MZD_GUEST_RESCUE_ARGS=""
+    fi
 fi
 if [ -x /etc/mzd/guest-start.sh ] && [ ! -L /etc/mzd/guest-start.sh ]; then
     # shellcheck disable=SC2086

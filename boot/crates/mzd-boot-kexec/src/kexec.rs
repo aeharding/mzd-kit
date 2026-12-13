@@ -1289,6 +1289,9 @@ pub struct VerifiedBundleReport {
     pub initramfs_path: Option<PathBuf>,
     pub initramfs_bytes: Option<usize>,
     pub initramfs_sha256: Option<String>,
+    pub mzd_boot_initramfs_path: Option<PathBuf>,
+    pub mzd_boot_initramfs_bytes: Option<usize>,
+    pub mzd_boot_initramfs_sha256: Option<String>,
     pub mzd_boot_version: Option<String>,
     pub mzd_boot_payload_sha256: Option<String>,
     pub cmdline: Option<String>,
@@ -1409,7 +1412,7 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
     let dtb_bootargs =
         read_chosen_bootargs(&dtb).map_err(|e| KexecError::InvalidInput(e.to_string()))?;
 
-    let (initramfs_bytes, initramfs_sha256, mzd_boot_payload_sha256) =
+    let (initramfs_bytes, initramfs_sha256, initramfs_buf) =
         match (&manifest.initramfs, &manifest.initramfs_sha256) {
             (Some(rel), Some(expected)) => {
                 let buf = read_artifact_under_root(boot_dir, rel, MAX_LINUX_INITRD_BYTES as u64)?;
@@ -1419,15 +1422,40 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
                         "initramfs SHA-256 mismatch: got {actual_i}, expected {expected}"
                     )));
                 }
-                let eff_cmdline = ensure_internal_fastboot_cmdline(manifest.cmdline.as_deref());
-                let mb_sha = splice_zimage_with_dtb(&kernel, &dtb).ok().map(|spliced| {
-                    compute_mzd_boot_payload_sha256_bytes(&spliced.bytes, &buf, &eff_cmdline)
-                        .to_hex()
-                });
-                (Some(buf.len()), Some(actual_i.to_hex()), mb_sha)
+                (Some(buf.len()), Some(actual_i.to_hex()), Some(buf))
             }
             _ => (None, None, None),
         };
+
+    let (mzd_boot_initramfs_bytes, mzd_boot_initramfs_sha256, mb_initramfs_buf) = match (
+        &manifest.mzd_boot_initramfs,
+        &manifest.mzd_boot_initramfs_sha256,
+    ) {
+        (Some(rel), Some(expected)) => {
+            let buf = read_artifact_under_root(boot_dir, rel, MAX_LINUX_INITRD_BYTES as u64)?;
+            let actual_mb = Sha256::hash_bytes(&buf);
+            if actual_mb != *expected {
+                return Err(KexecError::IntegrityMismatch(format!(
+                    "mzd_boot_initramfs SHA-256 mismatch: got {actual_mb}, expected {expected}"
+                )));
+            }
+            (Some(buf.len()), Some(actual_mb.to_hex()), Some(buf))
+        }
+        _ => (None, None, None),
+    };
+
+    // Fingerprint the standalone `mzd-boot` initramfs destined for `/dev/ffx00` (preferring
+    // dedicated `mzd_boot_initramfs`, falling back to `initramfs` when omitted).
+    let mzd_boot_payload_sha256 = mb_initramfs_buf
+        .as_deref()
+        .or(initramfs_buf.as_deref())
+        .and_then(|ir_bytes| {
+            let eff_cmdline = ensure_internal_fastboot_cmdline(manifest.cmdline.as_deref());
+            splice_zimage_with_dtb(&kernel, &dtb).ok().map(|spliced| {
+                compute_mzd_boot_payload_sha256_bytes(&spliced.bytes, ir_bytes, &eff_cmdline)
+                    .to_hex()
+            })
+        });
 
     let display_name = manifest.display_name();
     let mzd_boot_version = manifest.mzd_boot_version.or_else(|| {
@@ -1463,6 +1491,9 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
         initramfs_path: manifest.initramfs,
         initramfs_bytes,
         initramfs_sha256,
+        mzd_boot_initramfs_path: manifest.mzd_boot_initramfs,
+        mzd_boot_initramfs_bytes,
+        mzd_boot_initramfs_sha256,
         mzd_boot_version,
         mzd_boot_payload_sha256,
         cmdline: manifest.cmdline,
@@ -2509,6 +2540,58 @@ mod tests {
             let rep3 = verify_os_bundle(&dir).expect("symlink sidecar ignored safely");
             assert!(rep3.mzd_boot_version.is_none());
         }
+
+        // Adding dedicated `mzd_boot_initramfs` verifies it independently AND derives
+        // `mzd_boot_payload_sha256` from `mzd_boot_initramfs` (not Live-USB `initramfs`)!
+        let mb_ir = b"slim-standalone-mzd-boot-initramfs";
+        fs::write(dir.join("boot/mzd-boot-initramfs.cpio.zst"), mb_ir).unwrap();
+        let mb_ir_sha = Sha256::hash_bytes(mb_ir);
+        let with_mb_ir = format!(
+            "schema = 1\n\
+             name = \"MyOS\"\n\
+             version = \"1.0\"\n\
+             mzd_boot_version = \"0.5.0\"\n\
+             board = \"mazda-gen1-cmu\"\n\
+             kernel = \"{}\"\n\
+             dtb = \"{}\"\n\
+             initramfs = \"boot/initramfs.cpio.zst\"\n\
+             mzd_boot_initramfs = \"boot/mzd-boot-initramfs.cpio.zst\"\n\
+             \n\
+             [sha256]\n\
+             kernel = \"{}\"\n\
+             dtb = \"{}\"\n\
+             initramfs = \"{ir_sha}\"\n\
+             mzd_boot_initramfs = \"{mb_ir_sha}\"\n",
+            rep0.kernel_path.display(),
+            rep0.dtb_path.display(),
+            rep0.kernel_sha256,
+            rep0.dtb_sha256,
+        );
+        fs::write(dir.join("cmu-boot.toml"), &with_mb_ir).unwrap();
+        let rep4 = verify_os_bundle(&dir).expect("verify bundle with separate mzd_boot_initramfs");
+        assert_eq!(
+            rep4.mzd_boot_initramfs_path.as_deref(),
+            Some(Path::new("boot/mzd-boot-initramfs.cpio.zst"))
+        );
+        assert_eq!(rep4.mzd_boot_initramfs_bytes, Some(mb_ir.len()));
+        assert_eq!(
+            rep4.mzd_boot_initramfs_sha256.as_deref(),
+            Some(mb_ir_sha.to_hex().as_str())
+        );
+        let expected_mb_sha =
+            compute_mzd_boot_payload_sha256_bytes(&spliced.bytes, mb_ir, &eff_cmd).to_hex();
+        assert_eq!(
+            rep4.mzd_boot_payload_sha256.as_deref(),
+            Some(expected_mb_sha.as_str())
+        );
+        assert_ne!(rep4.mzd_boot_payload_sha256, rep1.mzd_boot_payload_sha256);
+
+        // Tampering `mzd_boot_initramfs` MUST fail closed!
+        fs::write(dir.join("boot/mzd-boot-initramfs.cpio.zst"), b"tampered").unwrap();
+        assert!(matches!(
+            verify_os_bundle(&dir),
+            Err(KexecError::IntegrityMismatch(_))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

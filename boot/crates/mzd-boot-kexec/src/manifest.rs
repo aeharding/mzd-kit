@@ -70,11 +70,16 @@ pub struct LiveUsbManifest {
     pub kernel: PathBuf,
     pub dtb: PathBuf,
     pub initramfs: Option<PathBuf>,
+    /// Optional slim standalone `mzd-boot` initramfs (`zImage + dtb + mzd_boot_initramfs <= 17.808 MiB`)
+    /// flashed into `/dev/ffx00` during Path A installs/bootloader updates when `initramfs` is a
+    /// larger Live-USB `Try` guest initramfs. Falls back to `initramfs` when omitted.
+    pub mzd_boot_initramfs: Option<PathBuf>,
     pub cmdline: Option<String>,
     pub kexec_module_sha256: Option<Digest>,
     pub kernel_sha256: Digest,
     pub dtb_sha256: Digest,
     pub initramfs_sha256: Option<Digest>,
+    pub mzd_boot_initramfs_sha256: Option<Digest>,
     pub safety: ManifestSafety,
 }
 
@@ -233,11 +238,13 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
     let mut kernel: Option<PathBuf> = None;
     let mut dtb: Option<PathBuf> = None;
     let mut initramfs: Option<PathBuf> = None;
+    let mut mzd_boot_initramfs: Option<PathBuf> = None;
     let mut cmdline: Option<String> = None;
     let mut kexec_module_sha256: Option<Digest> = None;
     let mut kernel_sha256: Option<Digest> = None;
     let mut dtb_sha256: Option<Digest> = None;
     let mut initramfs_sha256: Option<Digest> = None;
+    let mut mzd_boot_initramfs_sha256: Option<Digest> = None;
     let mut safety = ManifestSafety::default();
 
     for (idx, raw_line) in text.lines().enumerate() {
@@ -339,6 +346,10 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
                 let s = parse_quoted_string(val, line_no, key)?;
                 initramfs = Some(validate_relative_artifact_path(&s, line_no, key)?);
             }
+            (Section::Root, "mzd_boot_initramfs") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                mzd_boot_initramfs = Some(validate_relative_artifact_path(&s, line_no, key)?);
+            }
             (Section::Root, "cmdline") => {
                 let s = parse_quoted_string(val, line_no, key)?;
                 if s.len() > 512 {
@@ -372,6 +383,13 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
             (Section::Sha256, "initramfs") => {
                 let s = parse_quoted_string(val, line_no, key)?;
                 initramfs_sha256 =
+                    Some(Digest::from_hex(&s).map_err(|e| {
+                        ManifestError(format!("line {line_no}: sha256.{key}: {e}"))
+                    })?);
+            }
+            (Section::Sha256, "mzd_boot_initramfs") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                mzd_boot_initramfs_sha256 =
                     Some(Digest::from_hex(&s).map_err(|e| {
                         ManifestError(format!("line {line_no}: sha256.{key}: {e}"))
                     })?);
@@ -437,6 +455,13 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
         ));
     }
 
+    if mzd_boot_initramfs.is_some() != mzd_boot_initramfs_sha256.is_some() {
+        return Err(ManifestError(
+            "`mzd_boot_initramfs` and `[sha256].mzd_boot_initramfs` must either both be set or both omitted"
+                .to_string(),
+        ));
+    }
+
     Ok(LiveUsbManifest {
         schema,
         name,
@@ -447,11 +472,13 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
         kernel,
         dtb,
         initramfs,
+        mzd_boot_initramfs,
         cmdline,
         kexec_module_sha256,
         kernel_sha256,
         dtb_sha256,
         initramfs_sha256,
+        mzd_boot_initramfs_sha256,
         safety,
     })
 }
@@ -558,5 +585,49 @@ escape_hatch = "hold-back"
             "name = \"Greenlight\"\nmzd_boot_version = \"01234567890123456789012345\"",
         );
         assert!(parse_manifest(&bad_mb_ver).is_err());
+    }
+
+    #[test]
+    fn optional_mzd_boot_initramfs_must_be_paired_and_relative() {
+        let mb_sha = "3333333333333333333333333333333333333333333333333333333333333333";
+        let paired = VALID_DRIVE10_TOML
+            .replace(
+                "dtb = \"boot/imx6q-mazda-cmu.dtb\"",
+                "dtb = \"boot/imx6q-mazda-cmu.dtb\"\nmzd_boot_initramfs = \"boot/mzd-boot-initramfs.cpio.zst\"",
+            )
+            .replace(
+                "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"",
+                &format!(
+                    "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"\nmzd_boot_initramfs = \"{mb_sha}\""
+                ),
+            );
+        let parsed = parse_manifest(&paired).expect("paired mzd_boot_initramfs");
+        assert_eq!(
+            parsed.mzd_boot_initramfs,
+            Some(PathBuf::from("boot/mzd-boot-initramfs.cpio.zst"))
+        );
+        assert_eq!(
+            parsed.mzd_boot_initramfs_sha256.map(|d| d.to_hex()),
+            Some(mb_sha.to_string())
+        );
+
+        // Path without [sha256].mzd_boot_initramfs MUST fail closed!
+        let path_only = VALID_DRIVE10_TOML.replace(
+            "dtb = \"boot/imx6q-mazda-cmu.dtb\"",
+            "dtb = \"boot/imx6q-mazda-cmu.dtb\"\nmzd_boot_initramfs = \"boot/mzd-boot-initramfs.cpio.zst\"",
+        );
+        assert!(parse_manifest(&path_only).is_err());
+
+        // [sha256].mzd_boot_initramfs without path MUST fail closed!
+        let sha_only = VALID_DRIVE10_TOML.replace(
+            "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"",
+            &format!(
+                "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"\nmzd_boot_initramfs = \"{mb_sha}\""
+            ),
+        );
+        assert!(parse_manifest(&sha_only).is_err());
+
+        // Traversal path MUST fail closed!
+        assert!(parse_manifest(&paired.replace("boot/mzd-boot-initramfs", "../evil")).is_err());
     }
 }

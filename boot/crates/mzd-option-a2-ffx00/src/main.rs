@@ -937,7 +937,7 @@ fn mount_ext4_partition(dev: &Path, dir: &Path, ro: bool, ctx: &str) -> Result<(
     let opts = if ro {
         "ro,noatime,nodiratime,nosuid,nodev"
     } else {
-        "rw,noatime,nodiratime,nosuid,nodev"
+        "rw,async,noatime,nodiratime,nosuid,nodev"
     };
     run_checked_cmd(
         "mount",
@@ -1570,6 +1570,9 @@ fn cmd_path_a_swap(args: &[String]) -> i32 {
 
     match execute_path_a_ab_swap(&p3_dir, &os_spec, mb_tuple) {
         Ok(rep) => {
+            if !auth.allow_regular_file {
+                let _ = Command::new("sync").status();
+            }
             let mb_skipped = rep
                 .mzd_boot_flash
                 .as_ref()

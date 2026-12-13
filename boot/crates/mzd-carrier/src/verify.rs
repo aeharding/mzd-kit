@@ -88,7 +88,7 @@ pub fn validate_payload_magic(
                 })
             }
         }
-        PayloadKind::Initramfs => Ok(()),
+        PayloadKind::Initramfs | PayloadKind::MzdBootInitramfs => Ok(()),
     }
 }
 
@@ -127,7 +127,7 @@ pub fn max_bytes_for_manifest_payload(kind: PayloadKind, _mode: KexecMode) -> u6
         PayloadKind::KexecModule => MAX_STAGED_JUMP_MODULE_BYTES,
         PayloadKind::Kernel => MAX_KERNEL_BYTES,
         PayloadKind::Dtb => MAX_DTB_BYTES,
-        PayloadKind::Initramfs => MAX_INITRAMFS_BYTES,
+        PayloadKind::Initramfs | PayloadKind::MzdBootInitramfs => MAX_INITRAMFS_BYTES,
     }
 }
 
@@ -585,6 +585,49 @@ pub fn verify_and_load_boot_payloads(
             });
         }
 
+        // `mzd_boot_initramfs` is for Path A `/dev/ffx00` flashing (not `GLK2` Live-USB Try):
+        // stream-verify its SHA-256 in a 64 KiB heap buffer without retaining multi-MiB RAM!
+        if kind == PayloadKind::MzdBootInitramfs {
+            let mut bounded = file.take(limit + 1);
+            let (actual, size_bytes, header, header_len) = hash_reader_with_header(&mut bounded)
+                .map_err(|e| VerifyError::Io {
+                    kind,
+                    path: resolved.clone(),
+                    source: e.to_string(),
+                })?;
+            if size_bytes == 0 {
+                return Err(VerifyError::EmptyPayload {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                });
+            }
+            if size_bytes > limit {
+                return Err(VerifyError::TooLarge {
+                    kind,
+                    size: size_bytes,
+                    limit,
+                });
+            }
+            if !actual.ct_eq(&expected) {
+                return Err(VerifyError::HashMismatch {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                    expected,
+                    actual,
+                });
+            }
+            validate_payload_magic(kind, rel, &header[..header_len])?;
+            total_bytes = total_bytes.saturating_add(size_bytes);
+            verified.push(VerifiedPayload {
+                kind,
+                rel_path: rel.clone(),
+                resolved_path: resolved,
+                size_bytes,
+                sha256: actual,
+            });
+            continue;
+        }
+
         let cap = usize::try_from(meta.len()).map_err(|_| VerifyError::TooLarge {
             kind,
             size: meta.len(),
@@ -635,6 +678,7 @@ pub fn verify_and_load_boot_payloads(
                 initramfs_path = Some(resolved.clone());
                 initramfs_bytes = Some(buf);
             }
+            PayloadKind::MzdBootInitramfs => unreachable!("handled via streaming path above"),
         }
 
         total_bytes = total_bytes.saturating_add(size_bytes);
