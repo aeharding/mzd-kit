@@ -32,8 +32,8 @@ pub fn format_os_display_name(name: &str, version: Option<&str>) -> String {
         base
     };
     match version.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(v) => format!("{base} {v}"),
-        None => base.to_string(),
+        Some(v) if !base.contains(v) => format!("{base} {v}"),
+        _ => base.to_string(),
     }
 }
 

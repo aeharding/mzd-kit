@@ -66,13 +66,21 @@ pub fn sanitize_os_version(raw: Option<&str>) -> Option<String> {
     }
 }
 
-/// Format `<Name> <Version>` when `version` is non-empty, or `<Name>` (`<unnamed>` when omitted)
-/// with zero trailing whitespace when `version` is absent.
+/// Format `<Name> <Version>` when `version` is non-empty (skipping duplicate appends if
+/// `<Name>` already contains `<Version>`), or `<Name>` (`<unnamed>` when omitted) with zero
+/// trailing whitespace when `version` is absent.
 pub fn format_os_label(name: Option<&str>, version: Option<&str>) -> String {
-    let base = sanitize_os_name(name, DEFAULT_UNNAMED_OS);
     match sanitize_os_version(version) {
-        Some(ver) => format!("{base} {ver}"),
-        None => base,
+        Some(ver) => {
+            let full = sanitize_os_label(name, DEFAULT_UNNAMED_OS);
+            if full.contains(ver.as_str()) {
+                full
+            } else {
+                let base = sanitize_os_name(name, DEFAULT_UNNAMED_OS);
+                format!("{base} {ver}")
+            }
+        }
+        None => sanitize_os_label(name, DEFAULT_UNNAMED_OS),
     }
 }
 
@@ -744,6 +752,16 @@ mod tests {
             st.installed_name,
             "VeryLongCustomOperatingSystemName 0.5.0-rc1"
         );
+        // Double-version guard: pre-formatted name containing version must not duplicate version.
+        assert_eq!(
+            format_os_label(Some("Greenlight 0.5.0"), Some("0.5.0")),
+            "Greenlight 0.5.0"
+        );
+        assert_eq!(
+            format_os_label(Some("Greenlight"), Some("0.5.0")),
+            "Greenlight 0.5.0"
+        );
+        assert_eq!(format_os_label(None, None), "<unnamed>");
         // Navigate to Install -> ConfirmInstall -> RotateCw to Install
         st.handle_input(MenuInput::RotateCw); // row 1 = Install
         st.handle_input(MenuInput::OkPress);

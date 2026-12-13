@@ -681,6 +681,8 @@ pub fn ensure_mzf1_anchor(
                 "MZF1 mirror-slot heal readback mismatch".to_string(),
             ));
         }
+        drop(rw_file);
+        drop(_ro_guard);
         if is_block {
             switch_emmc_back_to_user_area_ro();
         }
@@ -718,6 +720,8 @@ pub fn ensure_mzf1_anchor(
             "MZF1 readback verification failed after writing Slots A/B".to_string(),
         ));
     }
+    drop(rw_file);
+    drop(_ro_guard);
     if is_block {
         switch_emmc_back_to_user_area_ro();
     }

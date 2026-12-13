@@ -414,7 +414,11 @@ mod linux_hw {
 
     const O_NONBLOCK: c_int = 0o4000;
     const O_NOCTTY: c_int = 0o400;
-    const O_NOFOLLOW: c_int = 0o400000;
+    // Linux UAPI `O_NOFOLLOW`: ARM32/AArch64 use 0o100000 (0o400000 is O_LARGEFILE on ARM!).
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    pub(super) const O_NOFOLLOW: c_int = 0o100000;
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    pub(super) const O_NOFOLLOW: c_int = 0o400000;
     const O_CLOEXEC: c_int = 0o2000000;
     const PROT_READ: c_int = 1;
     const PROT_WRITE: c_int = 2;
@@ -1129,12 +1133,41 @@ mod linux_hw {
 
     impl LiveUsbScanner {
         fn new() -> Self {
+            // Prefer root-owned `/run/mzd-boot/usb` (fall back to `/tmp/mzd-boot-usb` only if
+            // `/run` is absent/non-writable); `prepare_mount_dir()` verifies symlink-free before mount.
+            let mount_dir = if Path::new("/run").is_dir() {
+                PathBuf::from("/run/mzd-boot/usb")
+            } else {
+                PathBuf::from("/tmp/mzd-boot-usb")
+            };
             Self {
-                mount_dir: PathBuf::from("/tmp/mzd-boot-usb"),
+                mount_dir,
                 mounted_dev: None,
                 ignored_devs: Vec::new(),
                 current_bundle: None,
             }
+        }
+
+        fn prepare_mount_dir(&self) -> bool {
+            if let Some(parent) = self.mount_dir.parent() {
+                if let Ok(meta) = fs::symlink_metadata(parent) {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return false;
+                    }
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(&self.mount_dir) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+                return true;
+            }
+            if fs::create_dir_all(&self.mount_dir).is_err() {
+                return false;
+            }
+            fs::symlink_metadata(&self.mount_dir)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
         }
 
         fn list_removable_usb_parts() -> Vec<String> {
@@ -1205,7 +1238,9 @@ mod linux_hw {
                 return None;
             }
 
-            let _ = fs::create_dir_all(&self.mount_dir);
+            if !self.prepare_mount_dir() {
+                return None;
+            }
             for dev in parts {
                 if self.ignored_devs.contains(&dev) {
                     continue;
@@ -1590,5 +1625,32 @@ mod tests {
         let mut st4 = MenuState::new_parked_popup("v0.4.0", Some("Greenlight"), usb, true);
         let (code, _) = run_stdin_prompt_headless(&mut st4, &mut Cursor::new(b"q")).unwrap();
         assert_eq!(code, EXIT_PREEMPTED);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_o_nofollow_rejects_symlinks_with_eloop() {
+        use std::os::unix::fs::{symlink, OpenOptionsExt};
+        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        assert_eq!(linux_hw::O_NOFOLLOW, 0o100000);
+        #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+        assert_eq!(linux_hw::O_NOFOLLOW, 0o400000);
+
+        let dir = std::env::temp_dir().join(format!("mzd-menu-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        let link = dir.join("link");
+        std::fs::write(&real, b"ok").unwrap();
+        symlink(&real, &link).unwrap();
+
+        let err = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(linux_hw::O_NOFOLLOW)
+            .open(&link)
+            .expect_err("O_NOFOLLOW must reject symlink on ARM/Linux");
+        assert_eq!(err.raw_os_error(), Some(40)); // ELOOP == 40 across Linux arches
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -798,20 +798,16 @@ fn run_reboot_stock(args: &[String]) -> Result<CmdResult, String> {
 }
 
 fn read_installed_os_label(explicit_name: Option<&str>, explicit_ver: Option<&str>) -> String {
-    let from_name = if explicit_name.is_some() {
-        None
-    } else {
-        fs::read_to_string("/etc/mzd/os-name").ok()
-    };
+    if let Some(name) = explicit_name {
+        return format_os_label(Some(name), explicit_ver);
+    }
+    let from_name = fs::read_to_string("/etc/mzd/os-name").ok();
     let from_ver = if explicit_ver.is_some() {
         None
     } else {
         fs::read_to_string("/etc/mzd/os-version").ok()
     };
-    format_os_label(
-        explicit_name.or(from_name.as_deref()),
-        explicit_ver.or(from_ver.as_deref()),
-    )
+    format_os_label(from_name.as_deref(), explicit_ver.or(from_ver.as_deref()))
 }
 
 fn version_badge() -> String {
