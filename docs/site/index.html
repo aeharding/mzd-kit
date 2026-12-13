@@ -592,10 +592,10 @@
       justify-content: space-between;
       margin-bottom: 14px;
     }
-    /* Visual 3b: 0 -> 100% Onboarding Journey Strip */
+    /* Visual 3b: 4 Real-World Human Stories Strip */
     .journey-strip {
       display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 10px;
       margin: 22px 0 26px;
     }
@@ -1780,7 +1780,7 @@
         <button class="btn btn-secondary" type="button" data-goto-view="api">API Reference &rarr;</button>
         <a class="cta-link" href="https://github.com/aeharding/greenlight" target="_blank" rel="noopener">See Greenlight OS &rarr;</a>
       </div>
-      <p class="hero-reassure">Unbrickable boot/USB boundary &middot; Exact 0-byte-diff revert to Stock &middot; Full Linux root above it</p>
+      <p class="hero-reassure">Unbrickable boot/USB boundary &middot; Hold Back recovery &middot; Zero-USB 0-byte-diff uninstall</p>
     </section>
 
     <!-- Visual 1: 2x2 Diverse Ground-Up Car OS Showcase Grid -->
@@ -1915,8 +1915,8 @@
           </div>
         </div>
         <div class="benefit-card">
-          <h3>Keep your factory Mazda OS (zero brick risk)</h3>
-          <p>Unbrickable at the boot and USB boundary without touching factory flash or resizing stock storage&mdash;with full Linux root freedom everywhere above it (no sandbox). Unplug the USB stick or hold <code>Back + Nav</code> for 5 seconds to return to factory Mazda Connect anytime.</p>
+          <h3>Keep your factory Mazda Connect (zero brick risk)</h3>
+          <p>Unbrickable at the boot and USB boundary without touching Mazda&rsquo;s permanent factory bootloader chip or resizing stock storage&mdash;with full Linux root freedom everywhere above it (no sandbox). Unplug a USB stick or <strong>hold Back while booting</strong> to open <code>mzd-boot</code> and return to factory Mazda Connect anytime.</p>
         </div>
         <div class="benefit-card">
           <h3>Develop on your laptop, boot from USB</h3>
@@ -1928,7 +1928,7 @@
         </div>
         <div class="benefit-card">
           <h3>Safe defaults, true zero-interference opt-outs</h3>
-          <p>Even a blank hello-world OS gets automatic Reverse camera takeover, day/night brightness, watchdog keepalive, and clean ACC-OFF shutdown out of the box. Explicitly opt out (<code>CAP_REVERSE_RENDER = 1</code>) for full control with zero interference&mdash;even if your app crashes.</p>
+          <p>Even a blank hello-world OS gets automatic Reverse camera takeover, parked USB OS popup (<code>GUEST_CAP_BOOT_UI = 0</code>), day/night brightness, watchdog keepalive, and clean ACC-OFF shutdown out of the box. Explicitly opt out (<code>CAP_REVERSE_RENDER = 1</code>, <code>GUEST_CAP_BOOT_UI = 1</code>) for full control with zero interference&mdash;even if your app crashes.</p>
         </div>
       </div>
     </section>
@@ -2021,8 +2021,8 @@ cargo run --release --bin mzd-pack -- pack \
     </section>
 
     <section class="ov-section" id="run-modes">
-      <h2>Two ways to run in your car</h2>
-      <p class="ov-lead">Start with a zero-install Live-USB stick, or install <code>mzd-boot</code> alongside Stock once you want an instant daily driver.</p>
+      <h2>Try from USB, or Install for Daily Driving</h2>
+      <p class="ov-lead">Kick the tires straight from a USB stick, then install alongside Mazda Connect for a ~2&ndash;3&nbsp;s normal boot with no USB stick required.</p>
       <div class="benefit-grid">
         <div class="benefit-card">
           <div class="run-icon usb" aria-hidden="true">
@@ -2034,8 +2034,8 @@ cargo run --release --bin mzd-pack -- pack \
               <line x1="9.5" y1="15.5" x2="14.5" y2="15.5" stroke-opacity="0.75"/>
             </svg>
           </div>
-          <h3>Live-USB (&ldquo;Live CD&rdquo;) &mdash; zero kernel/eMMC writes</h3>
-          <p>Installs only a tiny reversible hook in Stock <code>stage_1.sh</code> and boots your OS straight from a regular FAT32 USB stick (<strong>0 bytes changed</strong> on SPI-NOR, NAND kernel, or eMMC). Unplug the USB stick anytime for Stock, or insert the uninstall USB for a 0-byte-diff removal.</p>
+          <h3>Try (from USB) &mdash; zero internal OS install</h3>
+          <p>Boot any OS straight from a regular FAT32 USB stick (<strong>0 bytes changed</strong> on Mazda&rsquo;s permanent factory bootloader chip, factory Mazda Connect, or internal car settings). Unplug the USB stick anytime to go straight back to Mazda Connect.</p>
         </div>
         <div class="benefit-card">
           <div class="run-icon dual" aria-hidden="true">
@@ -2048,41 +2048,36 @@ cargo run --release --bin mzd-pack -- pack \
               <circle cx="18.2" cy="16" r="1.05" fill="currentColor" stroke="none"/>
             </svg>
           </div>
-          <h3>Fast-Boot with <code>mzd-boot</code> &mdash; instant ~3.3&nbsp;s daily driver</h3>
-          <p>Writes Linux 7 strictly into unused NAND tail space (keeping SPI-NOR, Stock <code>3.0.35</code> sectors, and eMMC <code>p1</code>/<code>p2</code> <strong>0 bytes changed</strong>) for instant cold boots with no USB required. Still supports Live-USB overrides, OS-independent <code>boot-stock</code> escape, and 0-byte-diff uninstall anytime.</p>
+          <h3>Install (~2&ndash;3&nbsp;s normal boot) &mdash; your real daily driver</h3>
+          <p>Installs strictly into unused flash tail space (keeping Mazda&rsquo;s permanent factory bootloader chip, factory Mazda Connect, and your car settings <strong>0 bytes changed</strong>) for instant daily boots with no USB stick hanging out. Still supports parked USB Try/Install, <strong>Hold Back</strong> recovery, and Zero-USB 0-byte-diff Uninstall anytime.</p>
         </div>
       </div>
     </section>
 
     <section class="ov-section" id="reversibility">
-      <h2>0 &rarr; 100% Onboarding &amp; 0-Byte-Diff Reversibility</h2>
-      <p class="ov-lead">How &ldquo;zero-brick&rdquo; actually works in plain English, the exact bytes touched in each mode, and how you return to 100% factory Stock &mdash; even if your custom OS won&rsquo;t boot.</p>
+      <h2>4 Real-World Stories &amp; 0-Byte-Diff Reversibility</h2>
+      <p class="ov-lead">Zero serial cables, zero jargon walls, and zero permanent lock-in. How &ldquo;zero-brick&rdquo; works in plain English, what to do if something breaks, and how to return to 100% factory Mazda Connect.</p>
 
-      <div class="journey-strip" aria-label="0 to 100 percent onboarding journey">
+      <div class="journey-strip" aria-label="Four human stories from trying an OS to zero-USB uninstall">
         <div class="journey-step">
-          <span class="journey-pct">0% &middot; CHECK</span>
-          <h4>Confirm Gen-1 car</h4>
-          <p>7&Prime; freestanding dash screen (2014&ndash;2023) + Commander knob.</p>
+          <span class="journey-pct">01 &middot; TRY</span>
+          <h4>Try from USB</h4>
+          <p>Test in <code>mzd-vm</code> on your laptop, then boot from a FAT32 USB stick (0 internal OS writes; unplug for Mazda Connect).</p>
         </div>
         <div class="journey-step">
-          <span class="journey-pct">25% &middot; SIMULATE</span>
-          <h4>Build in <code>mzd-vm</code></h4>
-          <p>Test UI, knobs, Reverse, and screenshots on your laptop first.</p>
+          <span class="journey-pct">02 &middot; INSTALL</span>
+          <h4>Install (~2&ndash;3&nbsp;s boot)</h4>
+          <p>Plug in while parked &rarr; pick <strong>Install</strong>. Boots directly every morning with no USB stick; Mazda Connect stays untouched.</p>
         </div>
         <div class="journey-step">
-          <span class="journey-pct">50% &middot; LIVE-USB</span>
-          <h4>Try via FAT32 USB</h4>
-          <p>0 bytes touched on kernel or eMMC; unplug USB to boot Stock.</p>
-        </div>
-        <div class="journey-step">
-          <span class="journey-pct">75% &middot; FAST-BOOT</span>
-          <h4>Optional <code>mzd-boot</code></h4>
-          <p>~3.3&nbsp;s cold boot using unused NAND tail; Stock untouched.</p>
+          <span class="journey-pct">03 &middot; RECOVER</span>
+          <h4>Something broke?</h4>
+          <p><strong>Hold Back while booting</strong> (or let 3&times; crash auto-recovery open). Commander-only, ghost-touch immune, even after <code>rm -rf /</code>.</p>
         </div>
         <div class="journey-step finish">
-          <span class="journey-pct">100% &middot; REVERT</span>
-          <h4>0-byte-diff Stock</h4>
-          <p>OS-independent restore to exact factory bytes anytime.</p>
+          <span class="journey-pct">04 &middot; SWITCH / UNINSTALL</span>
+          <h4>Switch or Zero-USB Uninstall</h4>
+          <p>Install a new OS straight over the old one, or pick <strong>Uninstall</strong> for 0-byte-diff factory Mazda Connect &mdash; zero USB or serial cable.</p>
         </div>
       </div>
 
@@ -2090,51 +2085,51 @@ cargo run --release --bin mzd-pack -- pack \
         <table>
           <thead>
             <tr>
-              <th>Car Storage Chip / Partition</th>
-              <th>Mode A: Live-USB (&ldquo;Live CD&rdquo;)</th>
-              <th>Mode B: Fast-Boot (<code>mzd-boot</code>)</th>
-              <th>After Revert</th>
+              <th>Car Storage Area</th>
+              <th>Try (from USB)</th>
+              <th>Install (~2&ndash;3&nbsp;s Daily Driver)</th>
+              <th>After Uninstall</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <td><strong>SPI-NOR (<code>mtd0..8</code>, 8 MiB)</strong><br><span style="color:#93a3b8;font-size:12px;">Factory BIOS / IBS &amp; IBC bootloaders</span></td>
+              <td><strong>Mazda&rsquo;s permanent factory bootloader chip</strong><br><span style="color:#93a3b8;font-size:12px;">Factory BIOS (tech ref: SPI-NOR <code>mtd0..8</code>, 8 MiB)</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
               <td>Never touched</td>
             </tr>
             <tr>
-              <td><strong>OCOTP eFuses</strong><br><span style="color:#93a3b8;font-size:12px;">One-time processor hardware fuses</span></td>
+              <td><strong>Processor factory fuses</strong><br><span style="color:#93a3b8;font-size:12px;">One-time silicon fuses (tech ref: OCOTP eFuses)</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
               <td>Never touched</td>
             </tr>
             <tr>
-              <td><strong>eMMC <code>mmcblk0</code> (<code>p1</code>, <code>p2</code>, <code>boot0</code>, <code>rpmb</code>)</strong><br><span style="color:#93a3b8;font-size:12px;">Stock apps, Gracenote, settings &amp; pairings</span></td>
+              <td><strong>Factory car settings &amp; Mazda Connect apps</strong><br><span style="color:#93a3b8;font-size:12px;">Internal eMMC <code>p1</code>, <code>p2</code>, <code>boot0</code>, <code>rpmb</code> (hard-RO in kernel)</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
-              <td><span class="fp-zero">0 bytes changed</span> <span style="color:#93a3b8;font-size:12px;">(kernel hard-RO)</span></td>
+              <td><span class="fp-zero">0 bytes changed</span></td>
               <td>Never touched</td>
             </tr>
             <tr>
-              <td><strong>eMMC <code>mmcblk0boot1</code> (1&ndash;4 MiB)</strong><br><span style="color:#93a3b8;font-size:12px;">Hardware boot slot unused by Stock</span></td>
+              <td><strong>Unused eMMC auxiliary slot (<code>boot1</code>)</strong><br><span style="color:#93a3b8;font-size:12px;">1&ndash;4 MiB hardware slot untouched by Mazda Connect</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
-              <td><span class="fp-rev">Optional vault + shader cache</span></td>
-              <td>Zeroed &amp; <code>PART=0</code></td>
+              <td><span class="fp-rev"><code>MZF1</code> factory anchor + settings &amp; shader cache</span></td>
+              <td>Scrubbed to factory fill (<code>0x00</code>/<code>0xFF</code>), <code>PART=0</code></td>
             </tr>
             <tr>
-              <td><strong>NAND <code>/dev/ffx00</code> Stock (sectors <code>1..=7788</code>)</strong><br><span style="color:#93a3b8;font-size:12px;">Factory Stock 3.0.35 kernel &amp; initrd</span></td>
+              <td><strong>Factory Mazda Connect kernel &amp; initrd</strong><br><span style="color:#93a3b8;font-size:12px;">NAND <code>/dev/ffx00</code> sectors <code>1..=7,788</code> (3.99 MiB)</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
               <td><span class="fp-zero">0 bytes changed</span> <span style="color:#93a3b8;font-size:12px;">(SHA-256 verified)</span></td>
               <td>Never touched</td>
             </tr>
             <tr>
-              <td><strong>NAND <code>/dev/ffx00</code> Sector 0 + unused tail</strong><br><span style="color:#93a3b8;font-size:12px;">512 B boot pointer + 17.8 MiB empty <code>0xFE</code> space</span></td>
+              <td><strong>Boot pointer &amp; unused flash tail</strong><br><span style="color:#93a3b8;font-size:12px;">512 B Sector 0 + 17.8 MiB empty <code>0xFE</code> space</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
-              <td><span class="fp-rev">Split-TOOB Linux 7 in tail; Sector 0 flipped last</span></td>
+              <td><span class="fp-rev">Installed OS in tail; Sector 0 flipped last</span></td>
               <td>Sector 0 restored <strong>first</strong>; tail back to <code>0xFE</code></td>
             </tr>
             <tr>
-              <td><strong>Stock rootfs <code>/jci/scripts/</code></strong><br><span style="color:#93a3b8;font-size:12px;">Live-USB hook entry point</span></td>
+              <td><strong>Mazda Connect startup script</strong><br><span style="color:#93a3b8;font-size:12px;"><code>/jci/scripts/</code> (one-time Try-from-USB hook)</span></td>
               <td><span class="fp-rev">1 isolated block in <code>stage_1.sh</code> + hook + <code>.orig</code></span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
               <td>Byte-exact <code>.orig</code> restored; hook deleted</td>
@@ -2145,17 +2140,17 @@ cargo run --release --bin mzd-pack -- pack \
 
       <div class="benefit-grid" style="margin-top:20px;">
         <div class="benefit-card">
-          <h3>Zero reliance on the loaded OS</h3>
-          <p>Even if your third-party OS crashes at PID&nbsp;1, disables <code>mzdd</code>, or runs <code>rm -rf /</code>, unplugging USB (Mode&nbsp;A) or dropping a 0-byte <code>boot-stock</code> file on any FAT32 thumb drive (Mode&nbsp;B) boots unmodified Stock Mazda Connect directly.</p>
+          <h3>One universal shortcut: Hold Back while booting</h3>
+          <p>Hold <strong>Back</strong> from key-on (or right after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> hard reboot) to open minimalist monochrome Commander-only <code>mzd-boot</code> (<code>0 ms</code> overhead on normal boot, 100% ghost-touch immune, live USB hotplug). Even if a custom OS crashes 3&times;, runs <code>rm -rf /</code>, or wipes <code>boot1</code>, fresh RAM boot + embedded factory fallback keep recovery &amp; Zero-USB Uninstall intact.</p>
         </div>
         <div class="benefit-card">
-          <h3>Zero bloat inside <code>mzd-boot</code></h3>
-          <p><code>mzd-boot</code> stays tiny and OS-agnostic (zero uninstall UI or HAL deps). Permanent 0-byte-diff revert runs externally from Stock (Mode&nbsp;A <code>--uninstall-mode</code> USB; Mode&nbsp;B <code>option-a2-ffx00 revert --restore-erased-fill</code> + <code>boot1</code> scrub), verified offline by <code>test-stock-revert-0byte.sh</code>.</p>
+          <h3>Calm USB popup &amp; zero &ldquo;empty bootloader&rdquo; half-state</h3>
+          <p>Plugging a verified OS USB stick while parked opens <code>&lt;Name&gt; on USB</code> (<code>Cancel</code> / <code>Try</code> / <code>Install</code>; Reverse or motion preempts in &le;15&nbsp;ms). Installing a new OS overwrites directly while preserving your write-once <code>MZF1</code> factory anchor; picking <strong>Uninstall &rarr; Uninstall</strong> runs the calm ~4&nbsp;s progress screen (<code>Do not turn off the car.</code>) and leaves <strong>0 bytes different</strong> from factory Mazda Connect.</p>
         </div>
       </div>
 
       <div class="callout green" style="margin-top:18px;">
-        <strong>Read the complete step-by-step guide:</strong> <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/ONBOARDING.md" target="_blank" rel="noopener"><strong><code>docs/ONBOARDING.md</code></strong></a> walks through every stage from checking your car and running <code>mzd-vm</code> to Live-USB, optional Fast-Boot, and 0-byte-diff factory uninstall.
+        <strong>Read the complete step-by-step guide:</strong> <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/ONBOARDING.md" target="_blank" rel="noopener"><strong><code>docs/ONBOARDING.md</code></strong></a> walks through all 4 human stories &mdash; Try from USB, ~2&ndash;3&nbsp;s daily-driver Install, <strong>Hold Back</strong> crash recovery, and Zero-USB 0-byte-diff Uninstall.
       </div>
     </section>
 
@@ -3196,7 +3191,7 @@ cargo run --release --bin mzd-pack -- pack \
           </div>
           <div class="metric">
             <div class="metric-val green">0 writes</div>
-            <div class="metric-lbl">SPI-NOR &amp; eFuses strictly RO</div>
+            <div class="metric-lbl">Factory boot chip &amp; fuses RO</div>
           </div>
         </div>
 
@@ -3235,8 +3230,8 @@ cargo run --release --bin mzd-pack -- pack \
 
         <div class="grid-2" id="pillars">
           <div class="card">
-            <h4><span class="badge b-green">LIVE</span> <code>boot/</code> — Dual-Boot &amp; Carrier</h4>
-            <p>Zero-SPI-NOR Live-USB &amp; Split-TOOB kexec (<code>mzd-boot-*</code>), Stock 3.0.35 carrier (<code>mzd-carrier</code>), atomic <code>/dev/ffx00</code> tool, and zero-serial FAT32 <code>usb-bootstrapper/</code>.</p>
+            <h4><span class="badge b-green">LIVE</span> <code>boot/</code> — Dual-Boot &amp; Recovery Menu</h4>
+            <p>Minimalist Commander-only <code>mzd-boot</code> menu (<code>0 ms</code> normal boot overhead), Try-from-USB &amp; daily-driver Install, mirrored <code>MZF1</code> factory anchor, Zero-USB Uninstall, and zero-serial <code>usb-bootstrapper/</code>.</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">LIVE</span> <code>bsp/</code> — Mainline 7.3.7 Base OS</h4>
@@ -3625,7 +3620,8 @@ cargo run --release --bin mzd-pack -- pack \
               <tr><td>FMVSS 111 Reverse failover</td><td class="num">&lt; 5 ms</td><td>Direct <code>mzdd</code> DRM takeover from <code>/run/mzd/camera.shm</code> for default Guests (<code>CAP_REVERSE_RENDER = 0</code>); opted-out Guests (<code>= 1</code>) get zero interference</td></tr>
               <tr><td>ACC-OFF Guest quiesce</td><td class="num">250 ms / 410 ms</td><td>USB/SD power drops ~410 ms after <code>ACC_OFF</code>; Guest flushes &amp; sends <code>PowerdownReady</code> in 250 ms</td></tr>
               <tr><td><code>CmdPowerHold</code> ceiling</td><td class="num">50 s / 53 s</td><td>VIP enforces ~53 s hard ACC-OFF cut; <code>mzdd</code> bounds hold requests to &le; 50 s</td></tr>
-              <tr><td><code>Back + Nav</code> escape hatch</td><td class="num">5,000 ms</td><td>Always monitored inside <code>mzdd</code> &rarr; safe reboot to Stock OS even if Guest hangs</td></tr>
+              <tr><td>Non-lethal USB prompt (<code>GUEST_CAP_BOOT_UI=0</code>)</td><td class="num">500 ms / &le; 15 ms</td><td>Parked USB bundle triggers non-lethal cooperative yield (never kills Guest) and hosts <code>mzd-boot usb-prompt</code>; Reverse / motion / ACC-OFF / unplug preempts in &le;15 ms; <code>=1</code> opts out (<code>EvtUsbBundleReady 0x0015</code>)</td></tr>
+              <tr><td><code>Hold Back</code> while booting</td><td class="num">0 ms idle</td><td>Universal Commander-only <code>mzd-boot</code> menu &amp; 3&times; crash auto-recovery (100% ghost-touch immune; works from key-on or right after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> hard reboot)</td></tr>
             </tbody>
           </table>
         </div>
@@ -3636,8 +3632,8 @@ cargo run --release --bin mzd-pack -- pack \
             <p><code>mzdd</code> stays pure HAL on Vivante GC2000 — absorbing volume/mute noise below the API and emitting normalized events (<code>VolumeUiEvent</code> with <code>user_initiated</code> &amp; <code>event_origin</code>, <code>SetNightTrim</code>) so Guests draw their own Volume HUD and overlays at a locked 60.0 fps.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-red">FMVSS 111</span> Safe-by-Default &amp; Zero-Interference Opt-Out (<code>MZD_GUEST_CAP_REVERSE_RENDER</code>)</h4>
-            <p><strong>Default (<code>caps=0</code>):</strong> <code>mzdd</code> sends <code>EvtYieldDrmMaster</code> (<code>150 ms</code> cooperative drop budget for <code>CmdDrmYielded</code>) and renders <code>camera.shm</code> directly. <strong>Opt-out (<code>bit 0 = 1</code>):</strong> Guest owns zero-copy <code>camera.sock</code> Reverse rendering with <strong>actual full control and zero interference from <code>mzdd</code> &mdash; even if the Guest crashes or disconnects</strong>.</p>
+            <h4><span class="badge b-red">FMVSS 111</span> Safe Defaults &amp; Zero-Interference Opt-Outs (<code>CAP_REVERSE_RENDER</code> &amp; <code>CAP_BOOT_UI</code>)</h4>
+            <p><strong>Default (<code>caps=0</code>):</strong> <code>mzdd</code> handles Reverse failover (<code>150 ms</code> cooperative drop) and parked USB OS popups (<code>500 ms</code> <em>non-lethal</em> drop, &le;15 ms Reverse preemption). <strong>Opt-out:</strong> <code>bit 0</code> (<code>CAP_REVERSE_RENDER</code>) gives uninterrupted Reverse control even across crashes; <code>bit 1</code> (<code>GUEST_CAP_BOOT_UI</code>) delivers <code>EvtUsbBundleReady</code> (<code>0x0015</code>) with zero popup interference.</p>
           </div>
         </div>
       </section>
@@ -3700,7 +3696,7 @@ mzdctl inject touch down <span class="c-num">400</span> <span class="c-num">240<
               <span>SDK workflow — static ABI/GLSL checks, virtual CMU, &amp; ~239 ms Live-USB packing</span>
               <button class="copy-btn" data-copy>Copy</button>
             </div>
-            <pre><span class="c-com"># Run workspace tests, clippy -D warnings, and strict 18-check zero-brick safety gate</span>
+            <pre><span class="c-com"># Run workspace tests, clippy -D warnings, and strict 20-check zero-brick safety gate</span>
 ./scripts/check-safety-invariants.sh --strict
 
 <span class="c-com"># Verify ARMv7 hard-float ELF ABI (glibc &lt;= 2.34, zero banned hardware paths)</span>
@@ -3801,16 +3797,16 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
 
         <div class="grid-2">
           <div class="card">
-            <h4><span class="badge b-cyan">DUAL-BOOT</span> Live-USB or Fast Direct Boot</h4>
-            <p>Run from a 1-partition FAT32 Live-USB (zero internal flash writes — unplug USB to boot 100% Stock) or opt-in fast direct boot (<code>~1.7 s</code> kernel / <code>~3.3 s</code> IBC-to-glass, with <code>12.45 s</code> cold Live-USB dev override).</p>
+            <h4><span class="badge b-cyan">TRY OR INSTALL</span> USB Try &amp; ~2&ndash;3&nbsp;s Daily-Driver Install</h4>
+            <p>Try any OS straight from a 1-partition FAT32 USB stick (zero internal OS install &mdash; unplug to boot Mazda Connect), or install directly for ~2&ndash;3&nbsp;s cold boots (<code>~1.7 s</code> kernel / <code>~3.3 s</code> IBC-to-glass) with live USB Try/Install still available anytime.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-green">PERMANENT</span> Zero SPI-NOR, NAND &amp; eFuse Writes</h4>
-            <p><code>mtd0..mtd8</code>, <code>ecspi1</code>, raw <code>gpmi</code> NAND, and <code>ocotp</code> eFuses stay strictly read-only. Factory Stock <code>mmcblk0p2</code> (<code>/tmp/mnt/data_persist</code>) is never resized or formatted.</p>
+            <h4><span class="badge b-green">PERMANENT</span> Factory Boot Chip &amp; Car Settings Locked RO</h4>
+            <p>Mazda&rsquo;s permanent factory bootloader chip (tech ref: SPI-NOR <code>mtd0..mtd8</code> / <code>ecspi1</code>), raw <code>gpmi</code> NAND, and processor <code>ocotp</code> eFuses stay strictly read-only. Factory Mazda Connect settings (<code>mmcblk0p2</code>) are never resized or formatted.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-green">INSTANT ESCAPE</span> OS-Independent Stock Escape &amp; 0-Byte-Diff Revert</h4>
-            <p>Unplug Live-USB, drop a 0-byte <code>boot-stock</code> file on any FAT32 USB stick, hold Commander <code>Back + Nav</code> (<code>5 s</code> with <code>mzdd</code>), or run <code>mzd-boot reboot-stock</code> &mdash; then revert externally to 0-byte-diff factory Stock anytime (<a href="https://github.com/aeharding/mzd-kit/blob/main/docs/ONBOARDING.md" target="_blank" rel="noopener"><code>docs/ONBOARDING.md</code></a>).</p>
+            <h4><span class="badge b-green">RECOVERY</span> Hold Back Menu &amp; Zero-USB 0-Byte-Diff Uninstall</h4>
+            <p>Hold <strong>Back</strong> while booting (or after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> hard reboot) to open Commander-only <code>mzd-boot</code> with 3&times; crash auto-recovery, live USB hotplug, <code>boot-stock</code> escape, and Zero-USB 0-byte-diff Uninstall &mdash; even after <code>rm -rf /</code> or a <code>boot1</code> wipe (<a href="https://github.com/aeharding/mzd-kit/blob/main/docs/ONBOARDING.md" target="_blank" rel="noopener"><code>docs/ONBOARDING.md</code></a>).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-red">FMVSS 111</span> Safe Reverse by Default, Zero-Interference Opt-Out</h4>

@@ -22,7 +22,7 @@ Hardware-verified UX & ergonomic laws for **Mazda Connect Gen-1** (2014–2023 G
 - **`CAP_REVERSE_RENDER` contract:**
   - `0` (default, fail-safe for minimal/non-camera Guests): On Gear-R, `mzdd` sends `EvtYieldDrmMaster`; Guest drops DRM master and replies `CmdDrmYielded`, `mzdd` renders live `mzd-cam` via `/run/mzd/camera.shm` direct DRM failover, and returns control on Gear-R exit without killing the Guest.
   - `1` (explicit opt-out for custom Reverse-rendering Guests): Guest owns single-pass 60 FPS Reverse directly from `/run/mzd/camera.sock` with **true zero interference from `mzdd` — even if the Guest crashes or disconnects**. Your OS owns 100% of Reverse presentation and crash recovery.
-- **Never blank Reverse or inject fake imagery:** Never allow brightness controls to blank LVDS backlight to `0` during Reverse, never cover live camera video with synthetic/demo clutter, and keep `mzdd`'s hardware `Back + Nav` (`5 s`) Stock escape chord intact when running `mzdd`.
+- **Never blank Reverse or inject fake imagery:** Never allow brightness controls to blank LVDS backlight to `0` during Reverse, never cover live camera video with synthetic/demo clutter, and never fight `mzd-boot`'s universal **Hold `Back` while booting** recovery (or its `<= 15 ms` Reverse preemption of parked USB OS prompts).
 
 ---
 

@@ -1,6 +1,6 @@
 # Hardware Stewardship & Footguns (`mzd-kit` Cannot Enforce These For You)
 
-`mzd-kit` is **unbrickable at the boot/USB boundary** (zero writes to SPI-NOR, OCOTP eFuses, or Stock `mmcblk0p2`) and gives your OS **full Linux root freedom everywhere above it** — no Guest sandbox, no `[permissions]` wall, and no capability stripping. By default, the optional `mzdd` system daemon ships safe baselines (automatic Reverse camera takeover, day/night brightness curves, hardware watchdog keepalive, and clean ACC-OFF power-down). Everything else—flash wear, RAM and thermal budgets, wall-clock sanity, and any default you opt out of (or direct hardware control if you disable `mzdd` via the `libmzd` boundary)—is intentionally left to **your OS** (see [`docs/NORTH_STAR.md` § Design Principles](NORTH_STAR.md#design-principles)).
+`mzd-kit` is **unbrickable at the boot/USB boundary** (zero writes to Mazda's permanent factory bootloader chip, factory fuses, or Stock `mmcblk0p2`) and gives your OS **full Linux root freedom everywhere above it** — no Guest sandbox, no `[permissions]` wall, and no capability stripping. By default, the optional `mzdd` system daemon ships safe baselines (automatic Reverse camera takeover, parked USB OS prompt, day/night brightness curves, hardware watchdog keepalive, and clean ACC-OFF power-down). Everything else—flash wear, RAM and thermal budgets, wall-clock sanity, and any default you opt out of (or direct hardware control if you disable `mzdd` via the `libmzd` boundary)—is intentionally left to **your OS** (see [`docs/NORTH_STAR.md` § Design Principles](NORTH_STAR.md#design-principles)).
 
 This guide documents the real-world physical limits and sharp edges of a Gen-1 Mazda Connect CMU so you don't rediscover them on a dashboard computer that's soldered into your car.
 
@@ -52,19 +52,22 @@ Your OS runs on a **quad-core i.MX6Q Cortex-A9** with a **Vivante GC2000** GLES 
 
 ---
 
-## 4. Owning Explicit Safety Opt-Outs (`CAP_REVERSE_RENDER = 1`, Brightness & Disabling `mzdd`)
+## 4. Owning Explicit Safety Opt-Outs (`CAP_REVERSE_RENDER = 1`, `GUEST_CAP_BOOT_UI = 1`, Brightness & Disabling `mzdd`)
 
-Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Reverse camera takeover, day/night brightness curves, watchdog keepalive, and clean ACC-OFF power-down out of the box (`CAP_REVERSE_RENDER = 0`, default `mzdd` enabled). When you explicitly opt out or disable `mzdd`, **`mzd-kit` gives you actual full control with zero interference — even if your app crashes** — so **your OS owns the ramifications**:
+Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Reverse camera takeover, parked USB OS prompt (`GUEST_CAP_BOOT_UI = 0`), day/night brightness curves, watchdog keepalive, and clean ACC-OFF power-down out of the box (default `mzdd` enabled). When you explicitly opt out or disable `mzdd`, **`mzd-kit` gives you actual full control with zero interference — even if your app crashes** — so **your OS owns the ramifications**:
 
 - **Opting out of Reverse takeover (`CAP_REVERSE_RENDER = 1`):**
   - `mzd-kit` (`mzdd`) steps completely out of the way for Reverse display presentation: it will not claim DRM master, evict your app, or seize the screen back into failover **even if your app crashes or disconnects** (while continuing to deliver `REVERSE_ACTIVE`, `EvtReverse`, `0x004b` camera keep-warm, and `/run/mzd/camera.sock` DMABUFs).
   - **You own 100% of FMVSS 111 compliance and crash recovery:** Preempt every UI, projection, and screen-off state at `0 ms` when `MZD_FLAG_REVERSE_ACTIVE` is set, display real live `/run/mzd/camera.sock` DMABUF frames within the `2.0 s` federal ceiling, clear to black immediately on `no_signal` (never show stale frozen video or demo/synthetic imagery on a real car), never let unrelated inputs overwrite steering-angle guides, and supervise/recover your own Reverse pipeline if your UI crashes.
+- **Opting out of the parked USB OS prompt (`GUEST_CAP_BOOT_UI = 1`):**
+  - By default (`GUEST_CAP_BOOT_UI = 0`), plugging a verified OS USB stick while parked requests a **non-lethal** cooperative display yield (`500 ms`; never kills an app that ignores it) and hosts the Commander-only `<Name> on USB` (`Cancel` / `Try` / `Install`) popup, preempted in `<= 15 ms` by Reverse, motion, `ACC_OFF`, or USB unplug.
+  - Passing `MZD_GUEST_CAP_BOOT_UI` (`1 << 1`) in `CmdGuestReady` opts out with zero DRM interference while continuing to deliver `EvtUsbBundleReady` (`0x0015`) metadata; your OS owns rendering its own Try/Install/Uninstall UX (invoking `CmdUsbUpdate` `0x0167` / `CmdUninstall` `0x0166`, which remain hardware-interlock guarded by `mzdd`).
 - **Disabling `mzdd` completely (direct hardware via `libmzd`):**
   - `mzdd` is an optional default system daemon. Power users can disable `mzdd` and drive Mazda hardware directly through the clean `libmzd` boundary (`mzd-hal-mazda-gen1` / `mzdd-core`) with full Linux root freedom (boot/USB Stock recovery remains unbrickable).
-  - **You own every baseline hardware loop:** feeding `DO_WDI` (`400 ms`) + VIP `0x0030` watchdog keepalive (otherwise the Renesas VIP MCU resets the CPU), Reverse camera presentation, LVDS brightness control, clean ACC-OFF shutdown inside the `410 ms` USB rail drop, and any software Stock-escape chord.
+  - **You own every baseline hardware loop:** feeding `DO_WDI` (`400 ms`) + VIP `0x0030` watchdog keepalive (otherwise the Renesas VIP MCU resets the CPU), Reverse camera presentation, LVDS brightness control, and clean ACC-OFF shutdown inside the `410 ms` USB rail drop.
 - **Brightness & screen-off overrides:**
   - Never blank the 7″ TN-LVDS backlight to `0` while Reverse is active, and respect off-axis daytime glare / night contrast floors (see [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md)).
-- **Keep Stock recovery reachable:** When running `mzdd`, don't fight its hardware `Back + Nav` (`5 s`) escape chord to Stock Mazda Connect; unplugging Live-USB or dropping a 0-byte `boot-stock` file on a FAT32 USB stick always recovers to Stock at the boot boundary.
+- **Universal bootloader recovery stays unbreakable:** **Hold `Back` while booting** (from key-on, or right after Mazda's 10-second `Back + Nav + Mute` hard reboot) opens Commander-only `mzd-boot` (`0 ms` overhead on normal boot, 100% ghost-touch immune, 3× crash auto-recovery, live USB hotplug, and Zero-USB 0-byte-diff Uninstall — even if `mzdd` is disabled or your OS crashed / ran `rm -rf /` / wiped `boot1`). Unplugging a Try USB stick or dropping a 0-byte `boot-stock` file on any FAT32 USB stick also boots **Mazda Connect** directly.
 
 ---
 
