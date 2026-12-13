@@ -322,6 +322,9 @@ pub struct MenuState {
     pub version: String,
     pub installed_name: String,
     pub default_os: DefaultOsChoice,
+    /// Require a writable `>= 3 GiB` USB/SD scratch drive on `ConfirmUninstall` (true for Path A
+    /// `mmcblk0p3` installs; false for legacy Split-TOOB installs without `mmcblk0p3`).
+    pub require_scratch_for_uninstall: bool,
     pub scratch_media: Option<ScratchMedia>,
     pub allow_install: bool,
     pub allow_uninstall: bool,
@@ -346,6 +349,7 @@ impl MenuState {
             version: version.into(),
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
             default_os: DefaultOsChoice::Custom,
+            require_scratch_for_uninstall: true,
             scratch_media: None,
             allow_install,
             allow_uninstall,
@@ -365,6 +369,7 @@ impl MenuState {
             version: version.into(),
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
             default_os: DefaultOsChoice::Custom,
+            require_scratch_for_uninstall: true,
             scratch_media: None,
             allow_install,
             allow_uninstall,
@@ -387,12 +392,19 @@ impl MenuState {
             version: version.into(),
             installed_name: sanitize_os_label(installed_name, DEFAULT_INSTALLED_NAME),
             default_os: DefaultOsChoice::Custom,
+            require_scratch_for_uninstall: false,
             scratch_media: None,
             allow_install,
             allow_uninstall: false,
             usb: Some(usb),
             screen: Screen::ParkedPopup { focus: 0 },
         }
+    }
+
+    /// True iff the `Uninstall` confirmation action is unlocked (either legacy Zero-USB mode or
+    /// Path A Option 2A with a verified `>= 3 GiB` writable USB/SD scratch drive ready).
+    pub fn uninstall_ready(&self) -> bool {
+        !self.require_scratch_for_uninstall || self.scratch_media.is_some()
     }
 
     pub fn usb_name(&self) -> &str {
@@ -434,8 +446,8 @@ impl MenuState {
                 usb_rows + sys_rows + uninst_rows
             }
             Screen::ConfirmUninstall { .. } => {
-                // Option 2A gate: Uninstall row is disabled until 3 GB writable USB/SD is ready!
-                if self.scratch_media.is_some() {
+                // Option 2A gate (Path A only): Uninstall row stays disabled until 3 GB writable USB/SD is ready.
+                if self.uninstall_ready() {
                     2
                 } else {
                     1
@@ -491,7 +503,7 @@ impl MenuState {
             MenuInput::ScratchMediaChanged(media) => {
                 self.scratch_media = media;
                 if let Screen::ConfirmUninstall { focus, return_to } = self.screen {
-                    if media.is_none() && focus > 0 {
+                    if !self.uninstall_ready() && focus > 0 {
                         // Immediately clamp focus back to Cancel if scratch drive is unplugged!
                         self.screen = Screen::ConfirmUninstall {
                             focus: 0,
@@ -606,7 +618,7 @@ impl MenuState {
             },
             Screen::MainWithUsb { focus } => Screen::MainWithUsb { focus: step(focus) },
             Screen::ConfirmUninstall { focus, return_to } => Screen::ConfirmUninstall {
-                focus: if self.scratch_media.is_some() {
+                focus: if self.uninstall_ready() {
                     step(focus)
                 } else {
                     0
@@ -705,7 +717,7 @@ impl MenuState {
                 }
             }
             Screen::ConfirmUninstall { focus, return_to } => {
-                if focus == 0 || self.scratch_media.is_none() {
+                if focus == 0 || !self.uninstall_ready() {
                     self.return_to_screen(return_to);
                     MenuAction::None
                 } else {
@@ -895,6 +907,19 @@ mod tests {
         ));
         assert_eq!(st.handle_input(MenuInput::Back), MenuAction::None);
         assert_eq!(st.handle_input(MenuInput::Preempt), MenuAction::None);
+
+        // Legacy Split-TOOB without mmcblk0p3 (`require_scratch_for_uninstall = false`):
+        // Zero-USB uninstall stays immediately unlocked without needing a 3 GB scratch drive!
+        let mut legacy = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
+        legacy.require_scratch_for_uninstall = false;
+        legacy.handle_input(MenuInput::RotateCcw); // Uninstall
+        legacy.handle_input(MenuInput::OkPress);
+        assert_eq!(legacy.row_count(), 2);
+        legacy.handle_input(MenuInput::RotateCw);
+        assert_eq!(
+            legacy.handle_input(MenuInput::OkPress),
+            MenuAction::UninstallStock
+        );
     }
 
     #[test]

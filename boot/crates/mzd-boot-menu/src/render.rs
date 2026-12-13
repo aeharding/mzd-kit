@@ -161,19 +161,25 @@ impl Canvas {
         }
     }
 
-    /// Crisp 4×4 supersampled vector 5-point `★` star (`size` px square at `(x, y)`).
+    /// Crisp 4×4 supersampled vector 5-point `★` star (`size` px exact outer span at `(x, y)`).
     pub fn draw_star(&mut self, x: i32, y: i32, size: i32, color: u32) {
         if size <= 0 {
             return;
         }
-        let inv_scale = 24.0 / (size as f32);
+        // `STAR_POLY_24` spans x in [2.55, 21.45] (width 18.90, center 12.00) and
+        // y in [2.40, 20.37] (height 17.97, center 11.385). Map `[0..size)` cleanly onto that
+        // outer span so rendered stars match exact 28x28 / 26x26 / 21x21 driver-seat dimensions!
+        let span = 18.90f32;
+        let inv_size = 1.0f32 / (size as f32);
         for py in 0..size {
             for px in 0..size {
                 let mut hits = 0u32;
                 for sy in 0..4 {
-                    let vy = (py as f32 + (sy as f32 + 0.5) * 0.25) * inv_scale;
+                    let ny = (py as f32 + (sy as f32 + 0.5) * 0.25) * inv_size - 0.5;
+                    let vy = 11.385 + ny * span;
                     for sx in 0..4 {
-                        let vx = (px as f32 + (sx as f32 + 0.5) * 0.25) * inv_scale;
+                        let nx = (px as f32 + (sx as f32 + 0.5) * 0.25) * inv_size - 0.5;
+                        let vx = 12.00 + nx * span;
                         if point_in_star_24(vx, vy) {
                             hits += 1;
                         }
@@ -871,9 +877,13 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
 }
 
 fn render_confirm_uninstall(c: &mut Canvas, state: &MenuState, focus: usize) {
-    let h = RowDensity::Compact.height();
     let title = format!("Uninstall {}?", state.installed_name);
     let sub = "Restores stock Mazda Connect.";
+    if !state.require_scratch_for_uninstall {
+        render_confirm(c, &title, sub, "Uninstall", RowKind::Danger, focus);
+        return;
+    }
+    let h = RowDensity::Compact.height();
     let (bar_col, text_col, gate_msg) = match state.scratch_media {
         Some(media) => (COL_DISABLED, COL_MUTED, media.ready_text()),
         None => (
@@ -1039,10 +1049,8 @@ fn render_progress_body(
 
     let (caution, c_col) = if done {
         ("Done.", COL_MUTED)
-    } else if multi_minute_p1_copy {
-        ("Do not turn off the car or remove USB/SD.", COL_AMBER)
     } else {
-        ("Do not turn off the car.", COL_AMBER)
+        ("Do not turn off the car or remove USB/SD.", COL_AMBER)
     };
     c.draw_text_center(
         &INTER_REG_22,
@@ -1214,6 +1222,7 @@ mod tests {
                 version: "v0.4.0".to_string(),
                 installed_name: "Greenlight".to_string(),
                 default_os: def_os,
+                require_scratch_for_uninstall: true,
                 scratch_media: scratch,
                 allow_install: true,
                 allow_uninstall: true,
@@ -1236,6 +1245,7 @@ mod tests {
             version: "v0.4.0".to_string(),
             installed_name: "Greenlight".to_string(),
             default_os: DefaultOsChoice::Custom,
+            require_scratch_for_uninstall: true,
             scratch_media: None,
             allow_install: true,
             allow_uninstall: true,
@@ -1255,9 +1265,23 @@ mod tests {
                 focus: 1,
                 return_to: ReturnScreen::Main,
             },
-            ..st_locked
+            ..st_locked.clone()
         };
         render_menu(&st_ready, &mut c);
+        assert!(c.pixels.contains(&COL_DANGER_BG));
+        assert!(!c.pixels.contains(&COL_AMBER_BAR));
+
+        // Legacy non-p3 Split-TOOB confirm renders red focus bar without amber scratch callout
+        let st_legacy = MenuState {
+            require_scratch_for_uninstall: false,
+            scratch_media: None,
+            screen: Screen::ConfirmUninstall {
+                focus: 1,
+                return_to: ReturnScreen::Main,
+            },
+            ..st_locked
+        };
+        render_menu(&st_legacy, &mut c);
         assert!(c.pixels.contains(&COL_DANGER_BG));
         assert!(!c.pixels.contains(&COL_AMBER_BAR));
     }

@@ -280,9 +280,10 @@ impl VipMenuLink {
                         Some(compute_lvds_brightness_level(night_mode, dimmer));
                 }
             }
-            // Mazda HEC cluster illumination (`0x0118`: [0] bit0 valid, [3]=headlights, [4]=dimmer 28..=100, [5]=dimmer_cancel)
+            // Mazda HEC cluster illumination (`0x0118`, 11 B real frame: [0] bit0 valid,
+            // [3]=headlights, [4]=dimmer 28..=100, [5]=dimmer_cancel)
             VIP_MSG_HEC_ILLUMINATION_STATUS => {
-                if payload.len() >= 6 && (payload[0] & 0x01) != 0 {
+                if payload.len() >= 11 && (payload[0] & 0x01) != 0 {
                     let headlights = payload[3] != 0;
                     let dimmer_pct = payload[4];
                     let dimmer_cancel = payload[5] != 0;
@@ -525,7 +526,9 @@ mod linux_hw {
     const MS_NOSUID: c_ulong = 2;
     const MS_NODEV: c_ulong = 4;
     const MS_NOEXEC: c_ulong = 8;
+    pub(super) const MS_REMOUNT: c_ulong = 32;
     const MNT_DETACH: c_int = 2;
+    pub(super) const EBUSY_ERRNO: i32 = 16;
 
     // SPI ioctls (Linux UAPI)
     const SPI_IOC_WR_MODE: c_ulong = 0x4001_6b01;
@@ -1390,6 +1393,14 @@ mod linux_hw {
             self.mounted_dev.take().map(|_| self.mount_dir.clone())
         }
 
+        fn mounted_dev(&self) -> Option<&str> {
+            self.mounted_dev.as_deref()
+        }
+
+        fn mount_dir(&self) -> &Path {
+            &self.mount_dir
+        }
+
         fn poll(&mut self) -> Option<MenuInput> {
             let parts = Self::list_removable_usb_parts();
             self.ignored_devs.retain(|d| parts.contains(d));
@@ -1587,8 +1598,39 @@ mod linux_hw {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ProbeScratchResult {
+        Ready,
+        NotSuitable,
+        Busy,
+    }
+
+    pub(super) fn probe_dir_rw_min_bytes(dir: &Path, min_free_bytes: u64) -> bool {
+        let enough_space = statvfs_free_bytes(dir)
+            .map(|b| b >= min_free_bytes)
+            .unwrap_or(false);
+        if !enough_space {
+            return false;
+        }
+        use std::io::Write;
+        let probe = dir.join(format!(".mzd-boot-probe.{}", std::process::id()));
+        let _ = fs::remove_file(&probe);
+        let w_ok = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .and_then(|mut f| {
+                f.write_all(&[0xA5u8; 512])?;
+                f.sync_all()
+            })
+            .is_ok();
+        let _ = fs::remove_file(&probe);
+        w_ok
+    }
+
     /// Live removable USB/SD scratch scanner for Option 2A Uninstall (`>= 3 GiB` free + write-test,
-    /// automatically ignoring RO Mazda OEM Nav SD cards via `/sys/block/<disk>/ro`).
+    /// automatically ignoring RO Mazda OEM Nav SD cards via `/sys/block/<disk>/ro` and coordinating
+    /// cleanly with `LiveUsbScanner`'s RO mount so an inserted OS USB stick never hits `-EBUSY`).
     struct LiveScratchScanner {
         mount_dir: PathBuf,
         ready_dev: Option<(String, ScratchMedia)>,
@@ -1674,17 +1716,72 @@ mod linux_hw {
             out
         }
 
-        fn probe_rw_3gib(&self, dev: &str) -> bool {
+        /// Probe an already-RO-mounted OS USB mountpoint cleanly without triggering `-EBUSY`:
+        /// checks `statvfs` free space while RO first, then performs a brief `MS_REMOUNT` rw ->
+        /// 512 B create+write+fsync+unlink -> unconditional `MS_REMOUNT | MS_RDONLY`.
+        fn probe_already_mounted_ro_3gib(existing_mount: &Path) -> ProbeScratchResult {
+            let enough_space = statvfs_free_bytes(existing_mount)
+                .map(|b| b >= Self::MIN_FREE_BYTES)
+                .unwrap_or(false);
+            if !enough_space {
+                return ProbeScratchResult::NotSuitable;
+            }
+            let Ok(ctgt) = CString::new(existing_mount.to_string_lossy().as_bytes()) else {
+                return ProbeScratchResult::NotSuitable;
+            };
+            // SAFETY: Valid NUL-terminated mountpoint; strictly brief MS_REMOUNT rw for 512 B probe.
+            let rw_rc = unsafe {
+                mount(
+                    ptr::null(),
+                    ctgt.as_ptr(),
+                    ptr::null(),
+                    MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                    ptr::null(),
+                )
+            };
+            if rw_rc != 0 {
+                return ProbeScratchResult::NotSuitable;
+            }
+            let ok = probe_dir_rw_min_bytes(existing_mount, Self::MIN_FREE_BYTES);
+            // Always restore strictly read-only mount immediately!
+            // SAFETY: Valid NUL-terminated mountpoint.
+            unsafe {
+                let _ = mount(
+                    ptr::null(),
+                    ctgt.as_ptr(),
+                    ptr::null(),
+                    MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                    ptr::null(),
+                );
+            }
+            if ok {
+                ProbeScratchResult::Ready
+            } else {
+                ProbeScratchResult::NotSuitable
+            }
+        }
+
+        fn probe_rw_3gib(
+            &self,
+            dev: &str,
+            active_usb_mount: Option<(&str, &Path)>,
+        ) -> ProbeScratchResult {
+            if let Some((usb_dev, usb_dir)) = active_usb_mount {
+                if usb_dev == dev {
+                    return Self::probe_already_mounted_ro_3gib(usb_dir);
+                }
+            }
             if !self.prepare_mount_dir() {
-                return false;
+                return ProbeScratchResult::NotSuitable;
             }
             let Ok(csrc) = CString::new(dev.as_bytes()) else {
-                return false;
+                return ProbeScratchResult::NotSuitable;
             };
             let Ok(ctgt) = CString::new(self.mount_dir.to_string_lossy().as_bytes()) else {
-                return false;
+                return ProbeScratchResult::NotSuitable;
             };
             let mut mounted = false;
+            let mut saw_ebusy = false;
             for fstype in ["vfat", "ext4"] {
                 let Ok(cfs) = CString::new(fstype) else {
                     continue;
@@ -1703,41 +1800,32 @@ mod linux_hw {
                     mounted = true;
                     break;
                 }
+                if std::io::Error::last_os_error().raw_os_error() == Some(EBUSY_ERRNO) {
+                    saw_ebusy = true;
+                }
             }
             if !mounted {
-                return false;
+                return if saw_ebusy {
+                    ProbeScratchResult::Busy
+                } else {
+                    ProbeScratchResult::NotSuitable
+                };
             }
 
-            let ok = statvfs_free_bytes(&self.mount_dir)
-                .map(|b| b >= Self::MIN_FREE_BYTES)
-                .unwrap_or(false)
-                && {
-                    use std::io::Write;
-                    let probe = self
-                        .mount_dir
-                        .join(format!(".mzd-boot-probe.{}", std::process::id()));
-                    let _ = fs::remove_file(&probe);
-                    let w_ok = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&probe)
-                        .and_then(|mut f| {
-                            f.write_all(&[0xA5u8; 512])?;
-                            f.sync_all()
-                        })
-                        .is_ok();
-                    let _ = fs::remove_file(&probe);
-                    w_ok
-                };
+            let ok = probe_dir_rw_min_bytes(&self.mount_dir, Self::MIN_FREE_BYTES);
 
             // Always unmount immediately so user files stay completely safe!
             unsafe {
                 let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
             }
-            ok
+            if ok {
+                ProbeScratchResult::Ready
+            } else {
+                ProbeScratchResult::NotSuitable
+            }
         }
 
-        fn poll(&mut self) -> Option<MenuInput> {
+        fn poll(&mut self, active_usb_mount: Option<(&str, &Path)>) -> Option<MenuInput> {
             let parts = Self::list_writable_removable_parts();
             self.rejected_devs
                 .retain(|d| parts.iter().any(|(p, _)| p == d));
@@ -1754,11 +1842,18 @@ mod linux_hw {
                 if self.rejected_devs.contains(&dev) {
                     continue;
                 }
-                if self.probe_rw_3gib(&dev) {
-                    self.ready_dev = Some((dev, kind));
-                    return Some(MenuInput::ScratchMediaChanged(Some(kind)));
+                match self.probe_rw_3gib(&dev, active_usb_mount) {
+                    ProbeScratchResult::Ready => {
+                        self.ready_dev = Some((dev, kind));
+                        return Some(MenuInput::ScratchMediaChanged(Some(kind)));
+                    }
+                    ProbeScratchResult::NotSuitable => {
+                        self.rejected_devs.push(dev);
+                    }
+                    ProbeScratchResult::Busy => {
+                        // Never permanently blacklist a busy device (e.g. transiently mounted)!
+                    }
                 }
-                self.rejected_devs.push(dev);
             }
             None
         }
@@ -1791,7 +1886,8 @@ mod linux_hw {
             render_menu(state, &mut canvas);
             disp.present(&canvas, false)?;
         }
-        if let Some(ev) = scratch_scanner.poll() {
+        let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
+        if let Some(ev) = scratch_scanner.poll(active_usb) {
             let _ = state.handle_input(ev);
             render_menu(state, &mut canvas);
             disp.present(&canvas, false)?;
@@ -1844,7 +1940,8 @@ mod linux_hw {
                 if let Some(ev) = scanner.poll() {
                     events.push(ev);
                 }
-                if let Some(ev) = scratch_scanner.poll() {
+                let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
+                if let Some(ev) = scratch_scanner.poll(active_usb) {
                     events.push(ev);
                 }
                 last_usb = now;
@@ -1966,18 +2063,31 @@ mod tests {
         assert_eq!(out, vec![MenuInput::Favorite]);
         out.clear();
 
-        // Day/Night LVDS brightness via HEC `0x0118`
+        // Day/Night LVDS brightness via HEC `0x0118` (11-byte Mazda frame)
+        // Truncated 6-byte `0x0118` frame must be rejected fail-closed (P2-3)
+        let f_trunc = encode_vip_frame(VIP_MSG_HEC_ILLUMINATION_STATUS, &[0x1f, 0, 1, 1, 50, 0]);
+        link.on_rx_frame(&f_trunc, false, &mut out);
+        assert_eq!(link.desired_lvds_brightness, None);
         // Daytime (headlights=0, dimmer=60, cancel=0) -> ~80% (8000)
-        let f_day = encode_vip_frame(VIP_MSG_HEC_ILLUMINATION_STATUS, &[0x1f, 0, 1, 0, 60, 0]);
+        let f_day = encode_vip_frame(
+            VIP_MSG_HEC_ILLUMINATION_STATUS,
+            &[0x1f, 0, 1, 0, 60, 0, 0, 0, 0, 0, 0],
+        );
         link.on_rx_frame(&f_day, false, &mut out);
         assert_eq!(link.desired_lvds_brightness, Some(LVDS_BRIGHTNESS_DAY));
         // Nighttime (headlights=1, dimmer=50, cancel=0) -> ~21-22% (within 1800..=3000)
-        let f_night = encode_vip_frame(VIP_MSG_HEC_ILLUMINATION_STATUS, &[0x1f, 0, 1, 1, 50, 0]);
+        let f_night = encode_vip_frame(
+            VIP_MSG_HEC_ILLUMINATION_STATUS,
+            &[0x1f, 0, 1, 1, 50, 0, 0, 0, 0, 0, 0],
+        );
         link.on_rx_frame(&f_night, false, &mut out);
         let night_lvl = link.desired_lvds_brightness.unwrap();
         assert!((2000..=2500).contains(&night_lvl), "night_lvl={night_lvl}");
         // Dimmer cancel at night forces daytime (8000)
-        let f_cancel = encode_vip_frame(VIP_MSG_HEC_ILLUMINATION_STATUS, &[0x1f, 0, 1, 1, 28, 1]);
+        let f_cancel = encode_vip_frame(
+            VIP_MSG_HEC_ILLUMINATION_STATUS,
+            &[0x1f, 0, 1, 1, 28, 1, 0, 0, 0, 0, 0],
+        );
         link.on_rx_frame(&f_cancel, false, &mut out);
         assert_eq!(link.desired_lvds_brightness, Some(LVDS_BRIGHTNESS_DAY));
     }
@@ -2041,6 +2151,20 @@ mod tests {
             .expect_err("O_NOFOLLOW must reject symlink on ARM/Linux");
         assert_eq!(err.raw_os_error(), Some(40)); // ELOOP == 40 across Linux arches
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_scratch_probe_constants_and_rw_dir_check() {
+        assert_eq!(linux_hw::MS_REMOUNT, 32);
+        assert_eq!(linux_hw::EBUSY_ERRNO, 16);
+        let dir = std::env::temp_dir().join(format!("mzd-menu-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(linux_hw::probe_dir_rw_min_bytes(&dir, 4096));
+        // Impossibly huge free-space threshold fails closed cleanly
+        assert!(!linux_hw::probe_dir_rw_min_bytes(&dir, u64::MAX));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

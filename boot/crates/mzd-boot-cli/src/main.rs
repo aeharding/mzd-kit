@@ -54,7 +54,7 @@ fn print_usage() {
            mzd-boot boot-state <show|select|settle|set-default> --state <PATH> [--default custom|stock] [--force-custom] [--dry-run] [--json]\n\
            mzd-boot menu [--check-trigger] [--probe-ms <MS>] [--recovery [--countdown <S>]] [--boot-state <PATH>]\n\
                          [--installed-name <NAME>] [--installed-version <VER>] [--usb-name <NAME>] [--usb-version <VER>]\n\
-                         [--default-os <custom|stock>] [--scratch-ready <none|usb|sd>]\n\
+                         [--default-os <custom|stock>] [--scratch-ready <none|usb|sd>] [--no-scratch-gate]\n\
                          [--stock-toob <PATH>] [--carrier-bin <PATH>] [--option-a2-bin <PATH>] [--drm-device <PATH>]\n\
                          [--dump-png <PATH> --screen <main|recovery|usb|confirm-uninstall|confirm-install|popup|first-install|installing|uninstalling> [--focus <N>] [--step <N>] [--pct <N>] [--eta-secs <N>] [--paused]]\n\
            mzd-boot usb-prompt --stdin-keys --no-hw-io --bundle-dir <DIR> [--os-name <NAME>] [--os-version <VER>]\n\
@@ -864,6 +864,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     let mut boot_state_path: Option<PathBuf> = None;
     let mut default_os_override: Option<DefaultOsChoice> = None;
     let mut scratch_ready_override: Option<Option<ScratchMedia>> = None;
+    let mut no_scratch_gate = false;
     let mut stock_toob = PathBuf::from(DEFAULT_STOCK_TOOB_PATH);
     let mut carrier_bin = PathBuf::from("/bin/mzd-carrier");
     let mut option_a2_bin = PathBuf::from("/bin/option-a2-ffx00");
@@ -950,6 +951,10 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                     }
                 });
                 i += 2;
+            }
+            "--no-scratch-gate" => {
+                no_scratch_gate = true;
+                i += 1;
             }
             "--pct" => {
                 let n = parse_u64_flag("--pct", args.get(i + 1))?;
@@ -1049,6 +1054,13 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             .unwrap_or(DefaultOsChoice::Custom)
     });
     let initial_scratch = scratch_ready_override.unwrap_or(None);
+    // Option 2A 3 GB USB/SD scratch gate applies strictly to Path A `mmcblk0p3` installs;
+    // legacy non-`p3` Split-TOOB installs keep Zero-USB uninstall unlocked seamlessly!
+    let require_scratch_for_uninstall = !no_scratch_gate
+        && (boot_state_path.is_some()
+            || Path::new("/dev/mmcblk0p3").exists()
+            || scratch_ready_override.is_some()
+            || dump_png.is_some());
     let has_stock = stock_toob.is_file();
     let allow_install = allow_install_override.unwrap_or(has_stock || dump_png.is_some());
     let allow_uninstall = allow_uninstall_override.unwrap_or(has_stock || dump_png.is_some());
@@ -1129,6 +1141,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             version: version_badge(),
             installed_name,
             default_os: initial_default_os,
+            require_scratch_for_uninstall,
             scratch_media: initial_scratch,
             allow_install,
             allow_uninstall,
@@ -1163,6 +1176,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         )
     };
     state.default_os = initial_default_os;
+    state.require_scratch_for_uninstall = require_scratch_for_uninstall;
     state.scratch_media = initial_scratch;
     let cfg = StandaloneMenuConfig {
         drm_device,

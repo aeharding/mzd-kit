@@ -115,8 +115,12 @@ fn walk_recursive(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<(
         let name_str = fname.to_str().ok_or_else(|| {
             OptionA2Error::InvalidInput(format!("non-UTF-8 entry under {}", abs_dir.display()))
         })?;
-        // Skip Reliance/ext4 internal lost+found or dot entries if any
-        if name_str == "." || name_str == ".." {
+        // Skip dot entries and top-level Reliance/ext4 internal `lost+found` so `mkfs`/`fsck`-created
+        // `lost+found` directories never trigger spurious readback `tree_sha256` mismatches!
+        if name_str == "."
+            || name_str == ".."
+            || (rel.as_os_str().is_empty() && name_str == "lost+found")
+        {
             continue;
         }
         children.push((name_str.to_string(), ent.path()));
@@ -1016,6 +1020,12 @@ mod tests {
         assert_eq!(verify.tree_sha256, rep.tree_sha256);
         assert_eq!(verify.file_count, rep.file_count);
         assert_eq!(verify.total_bytes, rep.total_bytes);
+
+        // Top-level Reliance/ext4 `lost+found` on either source or target is ignored cleanly (P2-2)
+        fs::create_dir_all(dst.join("lost+found")).unwrap();
+        fs::write(dst.join("lost+found/#001"), b"fsck-orphan").unwrap();
+        let verify_with_lf = hash_dir_tree(&dst, |_, _| {}).unwrap();
+        assert_eq!(verify_with_lf.tree_sha256, rep.tree_sha256);
 
         // Tamper 1 byte -> hash_dir_tree MUST detect!
         fs::write(dst.join("version.txt"), b"74.00.324B\n").unwrap();

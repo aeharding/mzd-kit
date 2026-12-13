@@ -628,6 +628,7 @@ else
         '^\+#define MAZDA_P3_MIN_SECTORS|Path A >= 256 MiB mmcblk0p3 floor' \
         '^\+.*mmc_blk_mazda_init_p3_guard|Path A mmcblk0p3 probe validator and non-p3 BD_READ_ONLY lock' \
         '^\+.*mmc_blk_mazda_req_write_allowed|immutable boot-time mmcblk0p3 LBA hardware fence' \
+        '^\+.*bdev_set_flag\(disk->part0, BD_READ_ONLY\)|whole-disk part0 BD_READ_ONLY lock' \
         '^\+.*bdev_set_flag\(part, BD_READ_ONLY\)|non-p3 partition BD_READ_ONLY lock' \
         '^\+.*bdev_partno\(part\) != 3|strict partno==3 write gate' \
         '^\+.*md->read_only = 1;|un-bypassable md->read_only = 1 lock' \

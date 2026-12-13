@@ -2800,6 +2800,16 @@ else
     fail "Phase 2 init: triggered boot did not run interactive menu ($(cat "$BM_LOG" 2>/dev/null || echo none))"
 fi
 
+# 2b. P2-1: Reverse preemption (rc=12) or non-zero exit from menu MUST NOT stamp menu-ran
+rm -f "$BM_LOG"
+rm -rf "${BM_DIR}/run2b"
+MOCK_TRIGGER_RC=0 MOCK_MENU_RC=12 sh -c ". '${INIT_DIR}/lib-runtime.sh'; maybe_run_early_boot_menu '${BM_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${BM_DIR}/run2b'"
+if [ ! -e "${BM_DIR}/run2b/menu-ran" ]; then
+    pass "Phase 2 init (P2-1): Reverse-preempted menu (rc=12) does not stamp menu-ran"
+else
+    fail "Phase 2 init (P2-1): Reverse-preempted menu unexpectedly stamped menu-ran"
+fi
+
 # 3. Cmdline mzd_boot.skip_menu=1 bypasses even --check-trigger
 printf 'console=ttymxc1,115200 mzd_boot.skip_menu=1\n' > "${BM_DIR}/cmd-skip"
 rm -f "$BM_LOG"
@@ -2923,6 +2933,49 @@ if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; settle_path_a_boot_s
     pass "Path A p3: settle_path_a_boot_state invokes boot-state settle atomically"
 else
     fail "Path A p3: settle_path_a_boot_state did not settle boot-state.toml"
+fi
+
+# 7b. P1-2: mount_ext4_p3_rw_for_settle falls back cleanly to ro -> remount,rw,sync when direct rw mount returns EBUSY after switch_root
+P3_MNT_LOG="${P3_DIR}/mount.log"
+rm -f "$P3_MNT_LOG"
+if sh -c "
+    mount() {
+        printf 'mount %s\n' \"\$*\" >> '${P3_MNT_LOG}'
+        case \"\$*\" in
+            *'-o rw,'*) return 32 ;;
+            *'-o ro,'*) return 0 ;;
+            *'-o remount,rw,sync'*) return 0 ;;
+        esac
+        return 1
+    }
+    umount() { printf 'umount %s\n' \"\$*\" >> '${P3_MNT_LOG}'; return 0; }
+    . '${INIT_DIR}/lib-runtime.sh'
+    mount_ext4_p3_rw_for_settle /dev/mmcblk0p3 /mnt/p3-settle
+" && grep -Fq 'mount -t ext4 -o ro,noatime,nosuid,nodev,noexec /dev/mmcblk0p3 /mnt/p3-settle' "$P3_MNT_LOG" \
+  && grep -Fq 'mount -o remount,rw,sync /mnt/p3-settle' "$P3_MNT_LOG"; then
+    pass "Path A p3 (P1-2): mount_ext4_p3_rw_for_settle handles switch_root EBUSY via ro -> remount,rw,sync"
+else
+    fail "Path A p3 (P1-2): mount_ext4_p3_rw_for_settle did not execute ro -> remount,rw,sync fallback ($(cat "$P3_MNT_LOG" 2>/dev/null || echo none))"
+fi
+
+rm -f "$P3_MNT_LOG"
+if ! sh -c "
+    mount() {
+        printf 'mount %s\n' \"\$*\" >> '${P3_MNT_LOG}'
+        case \"\$*\" in
+            *'-o rw,'*) return 32 ;;
+            *'-o ro,'*) return 0 ;;
+            *'-o remount,rw,sync'*) return 1 ;;
+        esac
+        return 1
+    }
+    umount() { printf 'umount %s\n' \"\$*\" >> '${P3_MNT_LOG}'; return 0; }
+    . '${INIT_DIR}/lib-runtime.sh'
+    mount_ext4_p3_rw_for_settle /dev/mmcblk0p3 /mnt/p3-settle
+" && grep -Fq 'umount /mnt/p3-settle' "$P3_MNT_LOG"; then
+    pass "Path A p3 (P1-2): failed remount,rw,sync unmounts ro mountpoint fail-closed"
+else
+    fail "Path A p3 (P1-2): failed remount,rw,sync did not clean up ro mountpoint"
 fi
 
 # 8. Static wiring in /init and settle-boot.sh

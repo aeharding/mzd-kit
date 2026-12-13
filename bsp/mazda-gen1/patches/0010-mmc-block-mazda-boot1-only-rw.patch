@@ -23,8 +23,8 @@ Also preserves PARTITION_ACCESS=0 restore in mmc_blk_shutdown and warm-kexec
 CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
 3.0.35 cleanly re-enumerates internal eMMC.
 
---- a/drivers/mmc/core/block.c	2026-12-13 02:18:02.210675117 +0000
-+++ b/drivers/mmc/core/block.c	2026-12-13 02:18:02.221675079 +0000
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
 @@ -42,6 +42,7 @@
  #include <linux/idr.h>
  #include <linux/debugfs.h>
@@ -43,7 +43,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	unsigned int	part_type;
  	unsigned int	reset_done;
  #define MMC_BLK_READ		BIT(0)
-@@ -182,14 +186,140 @@
+@@ -182,14 +186,142 @@
  
  static inline int mmc_blk_part_switch(struct mmc_card *card,
  				      unsigned int part_type);
@@ -90,8 +90,10 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
 +	struct block_device *part;
 +	unsigned long idx;
 +
++	if (disk->part0)
++		bdev_set_flag(disk->part0, BD_READ_ONLY);
 +	rcu_read_lock();
-+	xa_for_each_start(&disk->part_tbl, idx, part, 1) {
++	xa_for_each(&disk->part_tbl, idx, part) {
 +		if (idx != 3)
 +			bdev_set_flag(part, BD_READ_ONLY);
 +	}
@@ -188,7 +190,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  static struct mmc_blk_data *mmc_blk_get(struct gendisk *disk)
  {
  	struct mmc_blk_data *md;
-@@ -267,6 +397,10 @@
+@@ -267,6 +399,10 @@
  
  	md = mmc_blk_get(dev_to_disk(dev));
  	mq = &md->queue;
@@ -199,7 +201,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  
  	/* Dispatch locking to the block layer */
  	req = blk_mq_alloc_request(mq->queue, REQ_OP_DRV_OUT, 0);
-@@ -324,6 +458,11 @@
+@@ -324,6 +460,11 @@
  		goto out;
  	}
  
@@ -211,7 +213,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	set_disk_ro(dev_to_disk(dev), set || md->read_only);
  	ret = count;
  out:
-@@ -351,7 +490,8 @@
+@@ -351,7 +492,8 @@
  	    md->queue.card->ext_csd.boot_ro_lockable) {
  		mode = 0444;
  		if (!(md->queue.card->ext_csd.boot_ro_lock &
@@ -221,7 +223,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  			mode |= 0200;
  	}
  
-@@ -376,6 +516,8 @@
+@@ -376,6 +518,8 @@
  
  	mutex_lock(&block_mutex);
  	if (md) {
@@ -230,7 +232,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  		ret = 0;
  		if ((mode & BLK_OPEN_WRITE) && md->read_only) {
  			mmc_blk_put(md);
-@@ -405,6 +547,33 @@
+@@ -405,6 +549,33 @@
  	return 0;
  }
  
@@ -264,7 +266,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  struct mmc_blk_ioc_data {
  	struct mmc_ioc_cmd ic;
  	unsigned char *buf;
-@@ -818,6 +987,10 @@
+@@ -818,6 +989,10 @@
  		md = mmc_blk_get(bdev->bd_disk);
  		if (!md)
  			return -EINVAL;
@@ -275,7 +277,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  		ret = mmc_blk_ioctl_cmd(md,
  					(struct mmc_ioc_cmd __user *)arg,
  					NULL);
-@@ -830,6 +1003,10 @@
+@@ -830,6 +1005,10 @@
  		md = mmc_blk_get(bdev->bd_disk);
  		if (!md)
  			return -EINVAL;
@@ -286,7 +288,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  		ret = mmc_blk_ioctl_multi_cmd(md,
  					(struct mmc_ioc_multi_cmd __user *)arg,
  					NULL);
-@@ -872,6 +1049,7 @@
+@@ -872,6 +1051,7 @@
  	.open			= mmc_blk_open,
  	.release		= mmc_blk_release,
  	.getgeo			= mmc_blk_getgeo,
@@ -294,7 +296,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	.owner			= THIS_MODULE,
  	.ioctl			= mmc_blk_ioctl,
  #ifdef CONFIG_COMPAT
-@@ -1653,7 +1831,9 @@
+@@ -1653,7 +1833,9 @@
  	struct mmc_host *host = mq->card->host;
  	int err;
  
@@ -305,7 +307,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	mqrq->brq.mrq.done = mmc_blk_hsq_req_done;
  	mmc_pre_req(host, &mqrq->brq.mrq);
  
-@@ -1677,10 +1857,10 @@
+@@ -1677,10 +1859,10 @@
  	return mmc_blk_cqe_start_req(mq->card->host, &mqrq->brq.mrq);
  }
  
@@ -320,7 +322,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  {
  	u32 readcmd, writecmd;
  	struct mmc_blk_request *brq = &mqrq->brq;
-@@ -1688,6 +1868,13 @@
+@@ -1688,6 +1870,13 @@
  	struct mmc_blk_data *md = mq->blkdata;
  	bool do_rel_wr, do_data_tag;
  
@@ -334,7 +336,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	mmc_blk_data_prep(mq, mqrq, recovery_mode, &do_rel_wr, &do_data_tag);
  
  	brq->mrq.cmd = &brq->cmd;
-@@ -1745,6 +1932,7 @@
+@@ -1745,6 +1934,7 @@
  		brq->cmd.ext_addr = blk_rq_pos(req) >> 32;
  		brq->cmd.has_ext_addr = true;
  	}
@@ -342,7 +344,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  }
  
  #define MMC_MAX_RETRIES		5
-@@ -2309,7 +2497,9 @@
+@@ -2309,7 +2499,9 @@
  	struct request *prev_req = NULL;
  	int err = 0;
  
@@ -353,7 +355,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  
  	mqrq->brq.mrq.done = mmc_blk_mq_req_done;
  
-@@ -2355,6 +2545,21 @@
+@@ -2355,6 +2547,21 @@
  	struct mmc_host *host = card->host;
  	int ret;
  
@@ -375,7 +377,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	ret = mmc_blk_part_switch(card, md->part_type);
  	if (ret)
  		return MMC_REQ_FAILED_TO_START;
-@@ -2518,6 +2723,15 @@
+@@ -2518,6 +2725,15 @@
  	 */
  	md->read_only = mmc_blk_readonly(card);
  
@@ -391,7 +393,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	if (mmc_host_can_cmd23(card->host) && mmc_card_can_cmd23(card))
  		md->flags |= MMC_BLK_CMD23;
  
-@@ -2584,6 +2798,9 @@
+@@ -2584,6 +2800,9 @@
  			      disk_fwnode);
  	if (ret)
  		goto err_put_disk;
@@ -401,7 +403,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	return md;
  
   err_put_disk:
-@@ -2950,6 +3167,11 @@
+@@ -2950,6 +3169,11 @@
  
  	for (idx = 0; idx < card->nr_parts; idx++) {
  		if (card->part[idx].area_type & MMC_BLK_DATA_AREA_RPMB) {
@@ -413,7 +415,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  			/*
  			 * RPMB partitions does not provide block access, they
  			 * are only accessed using ioctl():s. Thus create
-@@ -3292,7 +3514,17 @@
+@@ -3292,7 +3516,17 @@
  
  static void mmc_blk_shutdown(struct mmc_card *card)
  {
@@ -431,8 +433,8 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  }
  
  static int mmc_blk_suspend(struct device *dev)
---- a/drivers/mmc/core/mmc.c	2026-12-13 02:18:02.211675114 +0000
-+++ b/drivers/mmc/core/mmc.c	2026-12-13 02:18:02.212675110 +0000
+--- a/drivers/mmc/core/mmc.c
++++ b/drivers/mmc/core/mmc.c
 @@ -15,6 +15,7 @@
  #include <linux/pm_runtime.h>
  #include <linux/random.h>

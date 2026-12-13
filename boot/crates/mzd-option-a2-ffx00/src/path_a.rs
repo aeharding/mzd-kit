@@ -1076,6 +1076,76 @@ fn parse_installed_mbr_for_revert(
     })
 }
 
+fn escape_toml_str_strict(val: &str, field: &str) -> Result<String, OptionA2Error> {
+    if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "kexec manifest field `{field}` contains forbidden control characters"
+        )));
+    }
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+fn render_slot_kexec_manifest(
+    spec: &SlotOsInstallSpec,
+    kernel_sha: Digest,
+    dtb_sha: Digest,
+    initramfs_sha: Option<Digest>,
+) -> Result<String, OptionA2Error> {
+    let mut out = String::from("schema = 1\n");
+    let name_esc = escape_toml_str_strict(&spec.os_name, "name")?;
+    out.push_str(&format!("name = \"{name_esc}\"\n"));
+    if let Some(ver) = spec
+        .os_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !ver.is_ascii() || ver.len() > 24 {
+            return Err(OptionA2Error::InvalidInput(
+                "kexec manifest `version` must be printable ASCII <= 24 bytes".to_string(),
+            ));
+        }
+        let ver_esc = escape_toml_str_strict(ver, "version")?;
+        out.push_str(&format!("version = \"{ver_esc}\"\n"));
+    }
+    out.push_str("board = \"mazda-gen1-imx6q\"\n");
+    out.push_str("kernel = \"zImage\"\n");
+    out.push_str("dtb = \"board.dtb\"\n");
+    if initramfs_sha.is_some() {
+        out.push_str("initramfs = \"initramfs.cpio\"\n");
+    }
+    if let Some(cl) = spec
+        .cmdline
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if cl.len() > 512 {
+            return Err(OptionA2Error::InvalidInput(
+                "kexec manifest `cmdline` exceeds 512 bytes".to_string(),
+            ));
+        }
+        let cl_esc = escape_toml_str_strict(cl, "cmdline")?;
+        out.push_str(&format!("cmdline = \"{cl_esc}\"\n"));
+    }
+    out.push_str("\n[sha256]\n");
+    out.push_str(&format!("kernel = \"{kernel_sha}\"\n"));
+    out.push_str(&format!("dtb = \"{dtb_sha}\"\n"));
+    if let Some(ir_sha) = initramfs_sha {
+        out.push_str(&format!("initramfs = \"{ir_sha}\"\n"));
+    }
+    out.push_str("\n[safety]\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n");
+    Ok(out)
+}
+
 fn stage_os_into_slot(
     p3_dir: &Path,
     slot: SlotId,
@@ -1135,16 +1205,22 @@ fn stage_os_into_slot(
         let d_bytes = fs::read(d_src)
             .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", d_src.display())))?;
         let k_sha = write_atomic_regular_backup(&boot_dir.join("zImage"), &k_bytes)?;
-        write_atomic_regular_backup(&boot_dir.join("board.dtb"), &d_bytes)?;
+        let d_sha = write_atomic_regular_backup(&boot_dir.join("board.dtb"), &d_bytes)?;
         meta.kernel_relpath = Some(format!("{slot_rel}/boot/zImage"));
         meta.dtb_relpath = Some(format!("{slot_rel}/boot/board.dtb"));
         meta.kernel_sha256 = Some(k_sha.to_string());
+        let mut ir_sha: Option<Digest> = None;
         if let Some(ref ir_src) = spec.kexec_initramfs {
             let ir_bytes = fs::read(ir_src)
                 .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", ir_src.display())))?;
-            write_atomic_regular_backup(&boot_dir.join("initramfs.cpio"), &ir_bytes)?;
+            let sha = write_atomic_regular_backup(&boot_dir.join("initramfs.cpio"), &ir_bytes)?;
             meta.initramfs_relpath = Some(format!("{slot_rel}/boot/initramfs.cpio"));
+            ir_sha = Some(sha);
         }
+        // Emit a strictly SHA-256-verified `cmu-boot.toml` inside `slots/<slot>/boot/` so
+        // `try_path_a_mmcblk0p3_boot` -> `mzd-boot live-usb-boot --usb-dir <slot/boot>` boots cleanly!
+        let manifest_toml = render_slot_kexec_manifest(spec, k_sha, d_sha, ir_sha)?;
+        write_atomic_regular_backup(&boot_dir.join("cmu-boot.toml"), manifest_toml.as_bytes())?;
     }
 
     Ok(meta)
@@ -1570,6 +1646,69 @@ mod tests {
         assert_eq!(final_p1.tree_sha256, orig_p1_hash.tree_sha256);
         assert_eq!(final_p1.file_count, orig_p1_hash.file_count);
         assert_eq!(final_p1.total_bytes, orig_p1_hash.total_bytes);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_kexec_slot_writes_verified_cmu_boot_toml_and_digests() {
+        let root = std::env::temp_dir().join(format!("mzd-path-a-kexec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let p3_dir = root.join("p3");
+        let os_dir = root.join("os");
+        let src_boot = root.join("src-boot");
+        fs::create_dir_all(&p3_dir).unwrap();
+        fs::create_dir_all(os_dir.join("sbin")).unwrap();
+        fs::create_dir_all(&src_boot).unwrap();
+        fs::write(os_dir.join("sbin/init"), b"#!/bin/sh\n").unwrap();
+
+        let k_path = src_boot.join("zImage");
+        let d_path = src_boot.join("board.dtb");
+        let ir_path = src_boot.join("initramfs.cpio");
+        make_synthetic_zimage_dtb(&k_path, 0x99);
+        let z = fs::read(&k_path).unwrap();
+        let dtb = {
+            let mut d = vec![0u8; 256];
+            d[0..4].copy_from_slice(&FDT_MAGIC_BE);
+            d[4..8].copy_from_slice(&256u32.to_be_bytes());
+            d
+        };
+        let mut ir = vec![0x77u8; 4096];
+        ir[0..4].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+        fs::write(&d_path, &dtb).unwrap();
+        fs::write(&ir_path, &ir).unwrap();
+
+        let spec = SlotOsInstallSpec {
+            os_name: "ThirdPartyOS".to_string(),
+            os_version: Some("2.1.0".to_string()),
+            boot_mode: SlotBootMode::Kexec,
+            rootfs_source_dir: os_dir,
+            kexec_kernel: Some(k_path),
+            kexec_dtb: Some(d_path),
+            kexec_initramfs: Some(ir_path),
+            cmdline: Some("console=ttymxc1,115200 quiet".to_string()),
+        };
+
+        let meta = stage_os_into_slot(&p3_dir, SlotId::B, &spec).expect("stage kexec slot");
+        assert_eq!(meta.boot_mode, SlotBootMode::Kexec);
+        let boot_dir = p3_dir.join("mzd-boot/slots/b/boot");
+        let manifest_path = boot_dir.join("cmu-boot.toml");
+        assert!(
+            manifest_path.is_file(),
+            "kexec slot MUST write slots/b/boot/cmu-boot.toml"
+        );
+        let manifest = fs::read_to_string(&manifest_path).unwrap();
+        assert!(manifest.contains("schema = 1"));
+        assert!(manifest.contains("name = \"ThirdPartyOS\""));
+        assert!(manifest.contains("version = \"2.1.0\""));
+        assert!(manifest.contains("board = \"mazda-gen1-imx6q\""));
+        assert!(manifest.contains("kernel = \"zImage\""));
+        assert!(manifest.contains("dtb = \"board.dtb\""));
+        assert!(manifest.contains("initramfs = \"initramfs.cpio\""));
+        assert!(manifest.contains("cmdline = \"console=ttymxc1,115200 quiet\""));
+        assert!(manifest.contains(&format!("kernel = \"{}\"", Sha256::hash_bytes(&z))));
+        assert!(manifest.contains(&format!("dtb = \"{}\"", Sha256::hash_bytes(&dtb))));
+        assert!(manifest.contains(&format!("initramfs = \"{}\"", Sha256::hash_bytes(&ir))));
 
         let _ = fs::remove_dir_all(&root);
     }

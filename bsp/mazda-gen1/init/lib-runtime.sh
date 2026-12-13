@@ -272,19 +272,22 @@ maybe_run_early_boot_menu() {
             fi
         fi
     fi
+    mb_rc=0
     if [ -n "$mb_drm" ] && [ -n "$mb_bs_arg" ]; then
-        "$mb_bin" menu --boot-state "$mb_bs_arg" --stock-toob "$mb_stock" --drm-device "$mb_drm" || true
+        "$mb_bin" menu --boot-state "$mb_bs_arg" --stock-toob "$mb_stock" --drm-device "$mb_drm" || mb_rc=$?
     elif [ -n "$mb_drm" ]; then
-        "$mb_bin" menu --stock-toob "$mb_stock" --drm-device "$mb_drm" || true
+        "$mb_bin" menu --stock-toob "$mb_stock" --drm-device "$mb_drm" || mb_rc=$?
     elif [ -n "$mb_bs_arg" ]; then
-        "$mb_bin" menu --boot-state "$mb_bs_arg" --stock-toob "$mb_stock" || true
+        "$mb_bin" menu --boot-state "$mb_bs_arg" --stock-toob "$mb_stock" || mb_rc=$?
     else
-        "$mb_bin" menu --stock-toob "$mb_stock" || true
+        "$mb_bin" menu --stock-toob "$mb_stock" || mb_rc=$?
     fi
     if [ -n "$mb_p3_mnt" ]; then
         umount "$mb_p3_mnt" 2>/dev/null || true
     fi
-    : > "${mb_run_dir}/menu-ran" 2>/dev/null || true
+    if [ "$mb_rc" -eq 0 ]; then
+        : > "${mb_run_dir}/menu-ran" 2>/dev/null || true
+    fi
     return 0
 }
 
@@ -447,6 +450,27 @@ EOF_P3_SEL
     esac
 }
 
+# Mount an ext4 `mmcblk0p3` block device RW for atomic `boot-state settle`.
+# After Path A `switch_root`, `mmcblk0p3`'s ext4 superblock is already live as `/` with `SB_RDONLY`,
+# so a fresh direct `rw` mount returns `-EBUSY` (`sget_fc` RO mismatch). Falling back to a fresh
+# `ro` mount followed by `mount -o remount,rw,sync` clears `SB_RDONLY` while keeping `/` strictly
+# `MNT_READONLY`.
+# Usage: mount_ext4_p3_rw_for_settle <dev> <mnt>
+mount_ext4_p3_rw_for_settle() {
+    ms_dev="$1"
+    ms_mnt="$2"
+    if mount -t ext4 -o rw,noatime,sync,nosuid,nodev,noexec "$ms_dev" "$ms_mnt" 2>/dev/null; then
+        return 0
+    fi
+    if mount -t ext4 -o ro,noatime,nosuid,nodev,noexec "$ms_dev" "$ms_mnt" 2>/dev/null; then
+        if mount -o remount,rw,sync "$ms_mnt" 2>/dev/null; then
+            return 0
+        fi
+        umount "$ms_mnt" 2>/dev/null || true
+    fi
+    return 1
+}
+
 # Atomically settle Path A `mmcblk0p3:/mzd-boot/boot-state.toml` once `/run/mzd/healthy` is up.
 # Usage: settle_path_a_boot_state [p3_dev] [p3_mnt] [mzd_boot_bin]
 settle_path_a_boot_state() {
@@ -460,7 +484,7 @@ settle_path_a_boot_state() {
     if [ "$sp3_dir_mode" != "1" ]; then
         [ -b "$sp3_dev" ] && [ ! -L "$sp3_dev" ] || return 1
         mkdir -p "$sp3_mnt" 2>/dev/null || return 1
-        if ! mount -t ext4 -o rw,noatime,sync,nosuid,nodev,noexec "$sp3_dev" "$sp3_mnt" 2>/dev/null; then
+        if ! mount_ext4_p3_rw_for_settle "$sp3_dev" "$sp3_mnt"; then
             return 1
         fi
         sp3_mounted=1
