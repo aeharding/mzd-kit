@@ -3052,6 +3052,25 @@ assert_eq "$norm_cl" "console=ttymxc1,115200 mzd.direct_ibc=1" "Path A p3 (P1-2)
 norm_cl2=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; ensure_direct_ibc_cmdline 'greenlight.direct_ibc=1 mzd.bench=1'")
 assert_eq "$norm_cl2" "greenlight.direct_ibc=1 mzd.bench=1" "Path A p3 (P1-2): ensure_direct_ibc_cmdline preserves existing greenlight.direct_ibc=1"
 
+# 11. Path A BusyBox applet guarantees: build-base-image.sh must stage & fail-closed verify
+#     switch_root and sha256sum symlinks, and lib-runtime.sh must guard switch_root before
+#     mount --move, move /run before /dev, and prefer /bin/busybox switch_root / sha256sum fallback.
+BUILD_IMG_SH="${REPO_DIR}/bsp/scripts/build-base-image.sh"
+bb_loop=$(sed -n '/for app in sh ash/,/ln -sf busybox "\$STAGE\/bin\/\$app"/p' "$BUILD_IMG_SH")
+sr_run_line=$(grep -n 'mount --move /run /newroot/run' "${INIT_DIR}/lib-runtime.sh" | head -n 1 | cut -d: -f1)
+sr_dev_line=$(grep -n 'mount --move /dev /newroot/dev' "${INIT_DIR}/lib-runtime.sh" | head -n 1 | cut -d: -f1)
+if printf '%s\n' "$bb_loop" | grep -Eq '(^|[[:space:]])switch_root([[:space:]]|;|$)' \
+    && printf '%s\n' "$bb_loop" | grep -Eq '(^|[[:space:]])sha256sum([[:space:]]|;|$)' \
+    && grep -Fq 'REQ_APPLETS_PYEOF' "$BUILD_IMG_SH" \
+    && grep -Fq 'exec /bin/busybox switch_root /newroot "$p3_init"' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq 'PATH_A_DISPATCH_FAIL: switch_root unavailable' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq '/bin/busybox sha256sum' "${INIT_DIR}/lib-runtime.sh" \
+    && [ -n "$sr_run_line" ] && [ -n "$sr_dev_line" ] && [ "$sr_run_line" -lt "$sr_dev_line" ]; then
+    pass "Path A p3: BusyBox stages & verifies switch_root + sha256sum and lib-runtime.sh guards exec switch_root cleanly"
+else
+    fail "Path A p3: missing switch_root/sha256sum BusyBox staging, /run-before-/dev move, or /bin/busybox switch_root guard"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

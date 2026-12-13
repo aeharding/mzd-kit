@@ -1491,10 +1491,19 @@ for app in sh ash ls cat echo printf date mount umount mkdir rm cp mv chmod chow
            dmesg ps kill killall pidof grep head tail sed awk tr cut wc sort uniq sync dd hwclock \
            timeout touch stat readlink basename dirname env mktemp test \
            ip ifconfig route ping udhcpd telnetd wget gunzip gzip zcat cpio httpd \
-           uname devmem i2cdetect i2cget i2cset i2cdump poweroff reboot mknod df free top seq find strings xargs od; do
+           uname devmem i2cdetect i2cget i2cset i2cdump poweroff reboot mknod df free top seq find strings xargs od \
+           switch_root sha256sum; do
   ln -sf busybox "$STAGE/bin/$app"
 done
 ln -sf busybox "$STAGE/bin/["
+# Fail-closed check: Path A mmcblk0p3 switch_root and PID-1 handoff require switch_root & sha256sum applets in busybox.
+python3 - "$STAGE/bin/busybox" << "REQ_APPLETS_PYEOF"
+import sys
+data = open(sys.argv[1], "rb").read()
+missing = [app for app in ("switch_root", "sha256sum") if (b"\x00" + app.encode("ascii") + b"\x00") not in data]
+if missing:
+    raise SystemExit("ERROR: initramfs busybox missing required Path A applets: " + ", ".join(missing))
+REQ_APPLETS_PYEOF
 # Issue #4 P1-3: Link BusyBox udhcpc applet when present; fail closed under --with-postdrive-sta if unavailable.
 if python3 - "$STAGE/bin/busybox" << "UDHCPC_PYEOF"
 import sys

@@ -498,8 +498,16 @@ maybe_run_pending_stock_pid1_helper() {
             umount "$ph_mnt" 2>/dev/null || true
             return 0
         }
-        ph_k_sha=$(sha256sum "${ph_tmp}/mzd-boot-kernel.dtb" 2>/dev/null | awk '{print $1}')
-        ph_ir_sha=$(sha256sum "${ph_tmp}/mzd-boot-initramfs.bin" 2>/dev/null | awk '{print $1}')
+        if command -v sha256sum >/dev/null 2>&1; then
+            ph_k_sha=$(sha256sum "${ph_tmp}/mzd-boot-kernel.dtb" 2>/dev/null | awk '{print $1}')
+            ph_ir_sha=$(sha256sum "${ph_tmp}/mzd-boot-initramfs.bin" 2>/dev/null | awk '{print $1}')
+        elif [ -x /bin/busybox ]; then
+            ph_k_sha=$(/bin/busybox sha256sum "${ph_tmp}/mzd-boot-kernel.dtb" 2>/dev/null | awk '{print $1}')
+            ph_ir_sha=$(/bin/busybox sha256sum "${ph_tmp}/mzd-boot-initramfs.bin" 2>/dev/null | awk '{print $1}')
+        else
+            ph_k_sha=""
+            ph_ir_sha=""
+        fi
         if [ "${#ph_k_sha}" -ne 64 ] || [ "${#ph_ir_sha}" -ne 64 ]; then
             echo "PID1_HANDOFF_ABORT: sha256 failed" >&2
             rm -rf "$ph_tmp" 2>/dev/null || true
@@ -728,6 +736,14 @@ EOF_P3_SEL
             mkdir -p /newroot 2>/dev/null || return 1
             if mount --bind "$p3_rootfs" /newroot 2>/dev/null \
                 && mount -o remount,ro,bind /newroot 2>/dev/null; then
+                # Verify switch_root is actually invocable BEFORE moving /proc, /sys, /run, /dev so
+                # a missing symlink can never exit PID 1 with 127 (kernel panic 0x00007f00).
+                if [ ! -x /bin/busybox ] && ! command -v switch_root >/dev/null 2>&1; then
+                    echo "PATH_A_DISPATCH_FAIL: switch_root unavailable (no /bin/busybox or switch_root in PATH)" >&2
+                    umount /newroot 2>/dev/null || umount -l /newroot 2>/dev/null || true
+                    [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+                    return 1
+                fi
                 # Preserve embedded Stock 3.0.35 backup & stamp post-switch_root guard onto
                 # writable `/run` BEFORE `switch_root` destroys the initramfs (P0-1)!
                 prepare_p3_switch_root_handoff "$p3_stock" "$p3_menu_run_dir" "$p3_slot" || true
@@ -739,8 +755,11 @@ EOF_P3_SEL
                 mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run 2>/dev/null || true
                 mount --move /proc /newroot/proc 2>/dev/null || umount /proc 2>/dev/null || true
                 mount --move /sys /newroot/sys 2>/dev/null || umount /sys 2>/dev/null || true
-                mount --move /dev /newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
                 mount --move /run /newroot/run 2>/dev/null || true
+                mount --move /dev /newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
+                if [ -x /bin/busybox ]; then
+                    exec /bin/busybox switch_root /newroot "$p3_init"
+                fi
                 exec switch_root /newroot "$p3_init"
             fi
             [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
