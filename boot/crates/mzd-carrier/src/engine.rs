@@ -19,7 +19,7 @@ use crate::manifest::{BootManifest, EscapeHatch, ManifestError, PayloadKind};
 use crate::platform::{ChainloadPlatform, KexecRequest};
 use crate::stager::{
     StagedSummary, module_supports_glk2_cached, module_supports_ibc_emu,
-    prepare_cached_stage_payload,
+    plan_staged_payload_from_slices, prepare_cached_stage_payload,
 };
 use crate::state::{self, BootState, StateError};
 use crate::verify::{self, VerificationReport, VerifyError};
@@ -339,30 +339,56 @@ pub fn execute_boot(
         );
     }
 
-    let stage_plan = staged_buffers.plan;
-    let staged_summary = match prepare_cached_stage_payload(
-        staged_buffers.kernel_bytes,
-        &staged_buffers.dtb_bytes,
-        &stage_plan,
-    )
-    .map_err(|e| e.to_string())
-    .and_then(|prepared| {
-        platform
-            .stage_kernel_cached_v2(prepared, &stage_plan)
-            .map_err(|e| e.to_string())
-    }) {
-        Ok(summary) => Some(summary),
-        Err(msg) => {
-            if vault_staged {
-                let _ = platform.clear_staged_vault();
+    let mut dtb_bytes = staged_buffers.dtb_bytes;
+    let mut stage_plan = staged_buffers.plan;
+    if let Some(extra) = platform.extra_cmdline() {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            match mzd_boot_kexec::fdt::patch_fdt_chosen(&dtb_bytes, &[trimmed], None)
+                .map_err(|e| format!("patch staged DTB bootargs ({trimmed}): {e}"))
+                .and_then(|patched| {
+                    let replanned =
+                        plan_staged_payload_from_slices(&staged_buffers.kernel_bytes, &patched)
+                            .map_err(|e| e.to_string())?;
+                    Ok((patched, replanned))
+                }) {
+                Ok((patched, replanned)) => {
+                    dtb_bytes = patched;
+                    stage_plan = replanned;
+                }
+                Err(msg) => {
+                    if vault_staged {
+                        let _ = platform.clear_staged_vault();
+                    }
+                    let _ = platform.restore_storage();
+                    return BootOutcome::FallthroughToStock {
+                        reason: FallthroughReason::KernelStagingFailed(msg),
+                    };
+                }
             }
-            let _ = platform.clear_staged_kernel();
-            let _ = platform.restore_storage();
-            return BootOutcome::FallthroughToStock {
-                reason: FallthroughReason::KernelStagingFailed(msg),
-            };
         }
-    };
+    }
+
+    let staged_summary =
+        match prepare_cached_stage_payload(staged_buffers.kernel_bytes, &dtb_bytes, &stage_plan)
+            .map_err(|e| e.to_string())
+            .and_then(|prepared| {
+                platform
+                    .stage_kernel_cached_v2(prepared, &stage_plan)
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(summary) => Some(summary),
+            Err(msg) => {
+                if vault_staged {
+                    let _ = platform.clear_staged_vault();
+                }
+                let _ = platform.clear_staged_kernel();
+                let _ = platform.restore_storage();
+                return BootOutcome::FallthroughToStock {
+                    reason: FallthroughReason::KernelStagingFailed(msg),
+                };
+            }
+        };
 
     // 6b. Final FMVSS 111 Reverse check immediately BEFORE SYS_init_module!
     //     If Reverse asserted during fsync/quiesce/staging, invalidate GLK2 header,

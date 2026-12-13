@@ -122,6 +122,35 @@ const fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
+/// Normalize a target `/dev/ffx00` `type=2` cmdline for internal Fast-Boot (P1-2 Trap B):
+/// - Strips transient Live-USB / one-shot handoff flags (`mzd_boot.live_usb=1`,
+///   `mzd_boot.stock_pid1=1`, `mzd_boot.skip_p3=1`) so internal cold boots never inherit them.
+/// - Guarantees either `mzd.direct_ibc=1` or `greenlight.direct_ibc=1` is present (appending
+///   `mzd.direct_ibc=1` if neither is set, or falling back to [`DEFAULT_UPDATE_CMDLINE`] when
+///   empty) so internal Fast-Boot keeps 0 ms USB polling overhead.
+pub fn ensure_internal_fastboot_cmdline(raw: Option<&str>) -> String {
+    let mut tokens: Vec<&str> = raw
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|t| {
+            !matches!(
+                *t,
+                "mzd_boot.live_usb=1" | "mzd_boot.stock_pid1=1" | "mzd_boot.skip_p3=1"
+            )
+        })
+        .collect();
+    if tokens.is_empty() {
+        return DEFAULT_UPDATE_CMDLINE.to_string();
+    }
+    let has_direct_ibc = tokens
+        .iter()
+        .any(|t| matches!(*t, "mzd.direct_ibc=1" | "greenlight.direct_ibc=1"));
+    if !has_direct_ibc {
+        tokens.push("mzd.direct_ibc=1");
+    }
+    tokens.join(" ")
+}
+
 fn validate_printable_cmdline(s: &str, label: &str) -> Result<(), KexecStockError> {
     if s.is_empty() || s.len() >= 512 {
         return Err(KexecStockError::InvalidInput(format!(
@@ -350,6 +379,8 @@ pub fn build_flash_helper_initrd(
                 )));
             }
             validate_printable_cmdline(target_cmdline, "update target cmdline")?;
+            let effective_cmdline = ensure_internal_fastboot_cmdline(Some(target_cmdline));
+            validate_printable_cmdline(&effective_cmdline, "update effective cmdline")?;
             let actual_k = Sha256::hash_bytes(kernel);
             if actual_k != *expected_kernel_sha256 {
                 return Err(KexecStockError::IntegrityMismatch(format!(
@@ -380,7 +411,7 @@ pub fn build_flash_helper_initrd(
                 ));
             }
             env_lines.push("GL_FH_ACTION=update".to_string());
-            env_lines.push(format!("GL_FH_CMDLINE={target_cmdline}"));
+            env_lines.push(format!("GL_FH_CMDLINE={effective_cmdline}"));
             env_lines.push(format!(
                 "GL_FH_KERNEL_PATH={FLASH_HELPER_DATA_DIR}/kernel.dtb"
             ));
@@ -425,6 +456,8 @@ pub fn build_flash_helper_initrd(
                 )));
             }
             validate_printable_cmdline(target_cmdline, "path-a-install target cmdline")?;
+            let effective_cmdline = ensure_internal_fastboot_cmdline(Some(target_cmdline));
+            validate_printable_cmdline(&effective_cmdline, "path-a-install effective cmdline")?;
             let actual_k = Sha256::hash_bytes(kernel);
             if actual_k != *expected_kernel_sha256 {
                 return Err(KexecStockError::IntegrityMismatch(format!(
@@ -438,7 +471,7 @@ pub fn build_flash_helper_initrd(
                 )));
             }
             env_lines.push("GL_FH_ACTION=path-a-install".to_string());
-            env_lines.push(format!("GL_FH_CMDLINE={target_cmdline}"));
+            env_lines.push(format!("GL_FH_CMDLINE={effective_cmdline}"));
             env_lines.push(format!(
                 "GL_FH_KERNEL_PATH={FLASH_HELPER_DATA_DIR}/kernel.dtb"
             ));

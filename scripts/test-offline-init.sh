@@ -3038,13 +3038,19 @@ else
     fail "Path A p3 (P0-1/P0-2): /init missing ro-safe tmpfs, /run move, deferred WDI kicker (wdi=$wdi_line p3=$p3_line), or PID-1 helper handoff"
 fi
 
-# 10. P0-2: maybe_run_pending_stock_pid1_helper is 0 ms no-op on internal Direct-IBC Fast-Boot
+# 10. P0-2 / P1-2: maybe_run_pending_stock_pid1_helper is 0 ms no-op on internal Direct-IBC Fast-Boot,
+#     while ensure_direct_ibc_cmdline guarantees direct_ibc=1 and strips transient Live-USB flags.
 printf 'greenlight.direct_ibc=1\n' > "${P3_SR_DIR}/cmdline-ibc"
 if sh -c ". '${INIT_DIR}/lib-runtime.sh'; maybe_run_pending_stock_pid1_helper '${P3_SR_DIR}/cmdline-ibc' '${P3_SR_DIR}/empty-dev' '${P3_SR_DIR}/mnt' '/bin/false' '/bin/false' '${P3_SR_DIR}/run-empty'"; then
     pass "Path A p3 (P0-2): maybe_run_pending_stock_pid1_helper is 0 ms no-op on Direct-IBC Fast-Boot"
 else
     fail "Path A p3 (P0-2): maybe_run_pending_stock_pid1_helper failed on Direct-IBC Fast-Boot"
 fi
+
+norm_cl=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; ensure_direct_ibc_cmdline 'console=ttymxc1,115200 mzd_boot.live_usb=1 mzd_boot.stock_pid1=1'")
+assert_eq "$norm_cl" "console=ttymxc1,115200 mzd.direct_ibc=1" "Path A p3 (P1-2): ensure_direct_ibc_cmdline strips live flags and appends mzd.direct_ibc=1"
+norm_cl2=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; ensure_direct_ibc_cmdline 'greenlight.direct_ibc=1 mzd.bench=1'")
+assert_eq "$norm_cl2" "greenlight.direct_ibc=1 mzd.bench=1" "Path A p3 (P1-2): ensure_direct_ibc_cmdline preserves existing greenlight.direct_ibc=1"
 
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="

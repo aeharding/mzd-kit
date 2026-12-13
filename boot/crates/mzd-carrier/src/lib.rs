@@ -42,8 +42,8 @@ pub use flash_helper::{
     DEFAULT_EMBEDDED_STOCK_PATH, DEFAULT_OPTION_A2_BIN_PATH, DEFAULT_UPDATE_CMDLINE,
     FLASH_HELPER_DATA_DIR, FLASH_HELPER_INIT_PATH, FlashHelperAction, FlashHelperBuildInputs,
     FlashHelperBuildResult, MAX_OPTION_A2_BIN_BYTES, MAX_UPDATE_INITRAMFS_BYTES,
-    MAX_UPDATE_KERNEL_BYTES, build_flash_helper_initrd, patch_cmdline_for_flash_helper,
-    validate_factory_sector0_for_helper,
+    MAX_UPDATE_KERNEL_BYTES, build_flash_helper_initrd, ensure_internal_fastboot_cmdline,
+    patch_cmdline_for_flash_helper, validate_factory_sector0_for_helper,
 };
 pub use kexec_stock::{
     ARM_SHIM_BYTES, ATAG_CMDLINE, ATAG_CORE, ATAG_INITRD2, ATAG_MEM, ATAG_NONE, ATAG_RAMDISK,

@@ -150,6 +150,13 @@ pub trait ChainloadPlatform {
     fn ibc_emu_mode(&self) -> IbcEmuMode {
         IbcEmuMode::Disabled
     }
+
+    /// Optional extra kernel cmdline tokens appended into the staged DTB's `/chosen/bootargs`
+    /// in memory before `GLK2` handoff (e.g. `mzd_boot.stock_pid1=1` for Stock OEM -> PID-1
+    /// Flash-Helper handoff, without mutating the verified DTB file on USB).
+    fn extra_cmdline(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Configuration for the platform hardware probe paths (used by both Linux and host stub).
@@ -216,6 +223,8 @@ pub struct PlatformConfig {
     pub vault_phys_offset: u64,
     /// Opt-in Gate 2A RAM-only IBC 1.68.21 emulation mode (`Disabled` in normal boots).
     pub ibc_emu_mode: IbcEmuMode,
+    /// Optional extra kernel cmdline tokens appended into staged DTB `/chosen/bootargs` in RAM.
+    pub extra_cmdline: Option<String>,
 }
 
 impl Default for PlatformConfig {
@@ -249,6 +258,7 @@ impl Default for PlatformConfig {
             vault_dir: None,
             vault_phys_offset: PHYS_VAULT,
             ibc_emu_mode: IbcEmuMode::Disabled,
+            extra_cmdline: None,
         }
     }
 }
@@ -1836,6 +1846,10 @@ impl ChainloadPlatform for LinuxPlatform {
     fn ibc_emu_mode(&self) -> IbcEmuMode {
         self.cfg.ibc_emu_mode
     }
+
+    fn extra_cmdline(&self) -> Option<&str> {
+        self.cfg.extra_cmdline.as_deref()
+    }
 }
 
 /// Non-Linux host stub (macOS/desktop): allows `dry-run` testing against local files
@@ -1922,6 +1936,10 @@ impl ChainloadPlatform for HostStubPlatform {
 
     fn ibc_emu_mode(&self) -> IbcEmuMode {
         self.cfg.ibc_emu_mode
+    }
+
+    fn extra_cmdline(&self) -> Option<&str> {
+        self.cfg.extra_cmdline.as_deref()
     }
 }
 
@@ -2278,6 +2296,8 @@ pub struct MockPlatform {
     pub v2_payload_live_at_kexec: bool,
     /// Opt-in Gate 2A RAM-only IBC 1.68.21 emulation mode for mock testing.
     pub ibc_emu_mode: IbcEmuMode,
+    /// Optional extra kernel cmdline tokens appended into staged DTB `/chosen/bootargs` in RAM.
+    pub extra_cmdline: Option<String>,
 }
 
 impl Default for MockPlatform {
@@ -2303,6 +2323,7 @@ impl Default for MockPlatform {
             mock_pinned_v2_payload: None,
             v2_payload_live_at_kexec: false,
             ibc_emu_mode: IbcEmuMode::Disabled,
+            extra_cmdline: None,
         }
     }
 }
@@ -2443,5 +2464,9 @@ impl ChainloadPlatform for MockPlatform {
 
     fn ibc_emu_mode(&self) -> IbcEmuMode {
         self.ibc_emu_mode
+    }
+
+    fn extra_cmdline(&self) -> Option<&str> {
+        self.extra_cmdline.as_deref()
     }
 }

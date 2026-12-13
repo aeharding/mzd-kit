@@ -280,6 +280,32 @@ prepare_p3_switch_root_handoff() {
     return 0
 }
 
+# Normalize a target `/dev/ffx00` `type=2` internal Fast-Boot cmdline (P1-2 Trap B):
+# strips transient Live-USB/PID-1 flags and guarantees `mzd.direct_ibc=1` or `greenlight.direct_ibc=1`.
+ensure_direct_ibc_cmdline() {
+    edc_out=""
+    edc_has_ibc=0
+    for edc_tok in $1; do
+        case "$edc_tok" in
+            mzd_boot.live_usb=1|mzd_boot.stock_pid1=1|mzd_boot.skip_p3=1) continue ;;
+            mzd.direct_ibc=1|greenlight.direct_ibc=1) edc_has_ibc=1 ;;
+        esac
+        if [ -n "$edc_out" ]; then
+            edc_out="${edc_out} ${edc_tok}"
+        else
+            edc_out="$edc_tok"
+        fi
+    done
+    if [ "$edc_has_ibc" -eq 0 ]; then
+        if [ -n "$edc_out" ]; then
+            edc_out="${edc_out} mzd.direct_ibc=1"
+        else
+            edc_out="mzd.direct_ibc=1"
+        fi
+    fi
+    printf '%s\n' "$edc_out"
+}
+
 # Hand off a one-shot Stock OEM `MZD_RECOVERY/pending-pid1.env` request into Stock 3.0.35
 # PID-1 Flash-Helper via `mzd-carrier kexec-stock` (P0-2).
 # Strictly 0 ms no-op on internal Fast-Boot (`direct_ibc=1`) and on post-switch_root boots!
@@ -295,22 +321,26 @@ maybe_run_pending_stock_pid1_helper() {
     if [ -f "${ph_run_dir}/p3-booted" ] && [ ! -L "${ph_run_dir}/p3-booted" ]; then
         return 0
     fi
-    # 0 ms no-op on internal Direct-IBC Fast-Boot unless explicitly requested on cmdline.
+    # 0 ms no-op on internal Direct-IBC Fast-Boot unless explicitly requested via mzd_boot.stock_pid1=1.
+    ph_forced_pid1=0
     if [ -r "$ph_cmdfile" ]; then
         ph_cl=$(cat "$ph_cmdfile" 2>/dev/null || true)
         case " $ph_cl " in
-            *" mzd_boot.stock_pid1=1 "*) ;;
+            *" mzd_boot.stock_pid1=1 "*) ph_forced_pid1=1 ;;
             *" mzd.direct_ibc=1 "*|*" greenlight.direct_ibc=1 "*) return 0 ;;
         esac
     fi
     [ -x "$ph_carrier" ] && [ ! -L "$ph_carrier" ] || return 0
 
     # Wait briefly (up to 3 s, 100 ms poll) for removable USB storage to enumerate on Live-USB boot.
+    # Never early-exit on an unrelated USB stick (e.g. music drive on Port 1) before all remaining
+    # partitions have been checked (P2-1), and poll the full 3 s when `mzd_boot.stock_pid1=1` is set.
     ph_polls=0
     ph_found_dev=""
     mkdir -p "$ph_mnt" 2>/dev/null || return 0
     while [ "$ph_polls" -lt 30 ]; do
         ph_any_usb=0
+        ph_saw_boot_usb=0
         for ph_dev in "${ph_dev_dir}"/sd[a-d]1 "${ph_dev_dir}"/sd[a-d]; do
             [ -b "$ph_dev" ] && [ ! -L "$ph_dev" ] || continue
             ph_any_usb=1
@@ -320,15 +350,16 @@ maybe_run_pending_stock_pid1_helper() {
                     break
                 fi
                 if [ -f "${ph_mnt}/cmu-boot.toml" ] && [ ! -L "${ph_mnt}/cmu-boot.toml" ]; then
-                    # Boot USB enumerated with no pending PID-1 helper handoff -> fast exit!
-                    umount "$ph_mnt" 2>/dev/null || true
-                    return 0
+                    ph_saw_boot_usb=1
                 fi
                 umount "$ph_mnt" 2>/dev/null || true
             fi
         done
         [ -n "$ph_found_dev" ] && break
-        [ "$ph_any_usb" -eq 1 ] && [ "$ph_polls" -ge 5 ] && return 0
+        if [ "$ph_forced_pid1" -eq 0 ]; then
+            [ "$ph_saw_boot_usb" -eq 1 ] && return 0
+            [ "$ph_any_usb" -eq 1 ] && [ "$ph_polls" -ge 5 ] && return 0
+        fi
         usleep 100000 2>/dev/null || sleep 1
         ph_polls=$((ph_polls + 1))
     done
@@ -475,13 +506,14 @@ maybe_run_pending_stock_pid1_helper() {
             umount "$ph_mnt" 2>/dev/null || true
             return 0
         fi
+        ph_eff_cmd=$(ensure_direct_ibc_cmdline "$ph_cmd")
         set -- "$@" \
             --rootfs-rel "$ph_rootfs" \
             --kernel "${ph_tmp}/mzd-boot-kernel.dtb" \
             --expected-kernel-sha256 "$ph_k_sha" \
             --initramfs "${ph_tmp}/mzd-boot-initramfs.bin" \
-            --expected-initramfs-sha256 "$ph_ir_sha"
-        [ -n "$ph_cmd" ] && set -- "$@" --cmdline "$ph_cmd"
+            --expected-initramfs-sha256 "$ph_ir_sha" \
+            --cmdline "$ph_eff_cmd"
     fi
 
     umount "$ph_mnt" 2>/dev/null || true

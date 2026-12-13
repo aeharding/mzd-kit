@@ -665,6 +665,77 @@ pub const USB_STORAGE_OPTIONAL_MODULE_REL_PATHS: [&str; 5] = [
     "kernel/drivers/usb/storage/usb-storage.ko",
 ];
 
+/// Resolve `target_path` inside an alternate root directory `root` (such as RO `/newroot`
+/// mounted in Stock 3.0.35 PID-1 initramfs), following relative, absolute, and multi-hop symlinks
+/// strictly inside `root` (max 8 hops) while rejecting any `..` escape above `root`, symlink
+/// loops, or non-regular targets.
+pub fn resolve_under_root(root: &Path, target_path: &str) -> Option<PathBuf> {
+    const MAX_HOPS: usize = 8;
+
+    fn normalize_components(
+        base: &[String],
+        raw: &str,
+        reset_to_root: bool,
+    ) -> Option<Vec<String>> {
+        let mut parts: Vec<String> = if reset_to_root {
+            Vec::new()
+        } else {
+            base.to_vec()
+        };
+        for comp in raw.split('/') {
+            match comp {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                seg => {
+                    if seg.contains('\\') || seg.bytes().any(|b| b == 0) {
+                        return None;
+                    }
+                    parts.push(seg.to_string());
+                }
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(parts)
+    }
+
+    let mut cur_parts = normalize_components(&[], target_path, true)?;
+
+    for _hop in 0..=MAX_HOPS {
+        // Walk prefixes so symlinks on parent directories (e.g. /sbin -> /usr/sbin) are resolved
+        // inside `root` too!
+        let mut resolved_step: Option<Vec<String>> = None;
+        for idx in 0..cur_parts.len() {
+            let mut prefix_path = root.to_path_buf();
+            for seg in &cur_parts[..=idx] {
+                prefix_path.push(seg);
+            }
+            let meta = std::fs::symlink_metadata(&prefix_path).ok()?;
+            if meta.file_type().is_symlink() {
+                let link_target = std::fs::read_link(&prefix_path).ok()?;
+                let link_str = link_target.to_str()?;
+                let parent_parts = &cur_parts[..idx];
+                let mut next =
+                    normalize_components(parent_parts, link_str, link_target.is_absolute())?;
+                next.extend_from_slice(&cur_parts[idx + 1..]);
+                resolved_step = Some(next);
+                break;
+            }
+            if idx + 1 == cur_parts.len() {
+                if meta.file_type().is_file() {
+                    return Some(prefix_path);
+                }
+                return None;
+            }
+        }
+        cur_parts = resolved_step?;
+    }
+    None
+}
+
 /// Parse the `PT_INTERP` dynamic linker path from a 32-bit little-endian ARM ELF binary (or
 /// return `None` for static ELFs). Used by PID-1 Flash-Helper to invoke Stock's dynamically linked
 /// `/sbin/mkfs.relfs`, `/sbin/fsck.relfs`, and `/sbin/mkfs.ext4` from RO `/newroot` without chroot.
@@ -1361,7 +1432,8 @@ mod linux_sys {
         build_mkfs_relfs_args, execute_path_a_install_or_resume,
         execute_path_a_uninstall_or_resume, load_recovery_journal, parse_elf_pt_interp,
         probe_scratch_directory, resolve_ext4_module_paths, resolve_modules_dep_chain,
-        resolve_relfs_module_paths, resolve_spidev_module_path, validate_vip_spi_dev,
+        resolve_relfs_module_paths, resolve_spidev_module_path, resolve_under_root,
+        validate_vip_spi_dev,
     };
     use std::ffi::{CString, c_char, c_int, c_long, c_ulong, c_void};
     use std::fs::{File, OpenOptions};
@@ -1777,8 +1849,7 @@ mod linux_sys {
         ) -> Result<(), OptionA2Error> {
             let mut found: Option<PathBuf> = None;
             for rel in tool_candidates {
-                let p = Path::new("/newroot").join(rel.trim_start_matches('/'));
-                if p.is_file() {
+                if let Some(p) = resolve_under_root(Path::new("/newroot"), rel) {
                     found = Some(p);
                     break;
                 }
@@ -1799,16 +1870,12 @@ mod linux_sys {
             hdr_buf.truncate(n);
 
             let mut cmd = if let Some(interp) = parse_elf_pt_interp(&hdr_buf) {
-                let mut ld_path = Path::new("/newroot").join(interp.trim_start_matches('/'));
-                // Handle absolute symlink PT_INTERP inside RO /newroot (e.g. /lib/ld-linux.so.3 -> /lib/ld-2.13.so)
-                if let Ok(target) = std::fs::read_link(&ld_path)
-                    && target.is_absolute()
-                {
-                    let rel = target.to_string_lossy();
-                    if !rel.contains("..") {
-                        ld_path = Path::new("/newroot").join(rel.trim_start_matches('/'));
-                    }
-                }
+                let ld_path =
+                    resolve_under_root(Path::new("/newroot"), &interp).ok_or_else(|| {
+                        OptionA2Error::Io(format!(
+                            "{ctx}: dynamic linker `{interp}` not found under RO /newroot"
+                        ))
+                    })?;
                 let mut c = Command::new(&ld_path);
                 c.arg("--library-path")
                     .arg("/newroot/lib:/newroot/usr/lib:/newroot/lib/arm-linux-gnueabihf:/newroot/usr/lib/arm-linux-gnueabihf")
@@ -1819,9 +1886,7 @@ mod linux_sys {
             };
             // Honor Stock's own `/etc/mke2fs.conf` when running `mkfs.ext4` without chroot so
             // `mke2fs 1.42.6` formats Stock-3.0.35-compatible ext4 features (journal + extents).
-            let mke2fs_conf = Path::new("/newroot/etc/mke2fs.conf");
-            if let Ok(m) = std::fs::symlink_metadata(mke2fs_conf)
-                && m.file_type().is_file()
+            if let Some(mke2fs_conf) = resolve_under_root(Path::new("/newroot"), "/etc/mke2fs.conf")
             {
                 cmd.env("MKE2FS_CONFIG", mke2fs_conf);
             }
@@ -2149,7 +2214,13 @@ mod linux_sys {
             {
                 let tools = RoStockRootGuard::mount()?;
                 tools.run_tool(
-                    &["/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4", "/sbin/mke2fs"],
+                    &[
+                        "/sbin/mkfs.ext4",
+                        "/sbin/mkfs.ext4.e2fsprogs",
+                        "/usr/sbin/mkfs.ext4",
+                        "/sbin/mke2fs",
+                        "/sbin/mke2fs.e2fsprogs",
+                    ],
                     &mkfs_args,
                     "pid1-mkfs.ext4",
                 )?;

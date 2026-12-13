@@ -5698,4 +5698,137 @@ fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
     let txt_u = String::from_utf8_lossy(&res_u.initrd[..res_u.overlay_bytes]);
     assert!(txt_u.contains("GL_FH_ACTION=path-a-uninstall"));
     assert!(txt_u.contains("GL_FH_SCRATCH_DEV=/dev/sdb1"));
+
+    // P1-2 Trap B: ensure_internal_fastboot_cmdline strips live flags & always appends direct_ibc=1
+    let res_norm = build_flash_helper_initrd(&FlashHelperBuildInputs {
+        stock_initrd: &stock_initrd,
+        factory_sector0: &s0,
+        option_a2_bin: &fake_elf,
+        action: FlashHelperAction::PathAInstall {
+            kernel: vec![0x55u8; 4096],
+            initramfs: vec![0x66u8; 2048],
+            target_cmdline: "console=ttymxc1,115200 mzd_boot.live_usb=1 mzd_boot.stock_pid1=1"
+                .to_string(),
+            expected_kernel_sha256: k_sha,
+            expected_initramfs_sha256: ir_sha,
+            rootfs_rel: "rootfs".to_string(),
+            os_name: Some("Greenlight".to_string()),
+            os_version: None,
+            scratch_dev: None,
+        },
+        expected_stock_sha256: None,
+    })
+    .expect("build normalized PathAInstall overlay");
+    let txt_norm = String::from_utf8_lossy(&res_norm.initrd[..res_norm.overlay_bytes]);
+    assert!(txt_norm.contains("GL_FH_CMDLINE=console=ttymxc1,115200 mzd.direct_ibc=1\n"));
+}
+
+#[test]
+fn p1_2_carrier_extra_cmdline_patches_staged_dtb_bootargs_in_ram() {
+    let dir = TempDir::new("carrier-extra-cmdline");
+    let boot = dir.path();
+
+    // Minimal valid FDT v17 with /chosen/bootargs containing direct_ibc=1 (tests Trap A override!)
+    let dtb = mzd_boot_kexec::fdt::patch_fdt_chosen(
+        &minimal_valid_fdt_with_chosen_bootargs("console=ttymxc1,115200 greenlight.direct_ibc=1"),
+        &[],
+        None,
+    )
+    .expect("valid test DTB");
+    let mut kern = vec![0u8; 8192];
+    kern[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes()); // ARM zImage magic
+    kern[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+    let klen = kern.len() as u32;
+    kern[0x2c..0x30].copy_from_slice(&klen.to_le_bytes());
+    let mut kmod = vec![0x7fu8, b'E', b'L', b'F'];
+    kmod.extend_from_slice(b"glkx_abi=v2_cached\0");
+    kmod.resize(256, 0);
+
+    fs::write(boot.join("zImage"), &kern).unwrap();
+    fs::write(boot.join("board.dtb"), &dtb).unwrap();
+    fs::write(boot.join("oc_kexec_jump.ko"), &kmod).unwrap();
+
+    let toml = format!(
+        "schema = 1\nboard = \"mazda-gen1-imx6q\"\nname = \"TestOS\"\nkexec_module = \"oc_kexec_jump.ko\"\nkernel = \"zImage\"\ndtb = \"board.dtb\"\n\n[sha256]\nkexec_module = \"{}\"\nkernel = \"{}\"\ndtb = \"{}\"\n\n[safety]\nmax_unsettled_boots = 3\ndefer_on_reverse = true\nescape_hatch = \"none\"\n",
+        Sha256::hash_bytes(&kmod),
+        Sha256::hash_bytes(&kern),
+        Sha256::hash_bytes(&dtb),
+    );
+    fs::write(boot.join("cmu-boot.toml"), toml).unwrap();
+
+    let mut plat = MockPlatform {
+        extra_cmdline: Some("mzd_boot.stock_pid1=1".to_string()),
+        ..MockPlatform::default()
+    };
+    let outcome = execute_boot(boot, &boot.join("cmu-boot.toml"), "", &mut plat);
+    assert!(
+        matches!(outcome, BootOutcome::Chainloaded { .. }),
+        "expected Chainloaded, got {outcome:?}"
+    );
+    let pinned = plat
+        .mock_pinned_v2_payload
+        .as_ref()
+        .expect("pinned staged GLK2 payload");
+    let staged_dtb = &pinned.as_bytes()[kern.len()..];
+    let bootargs = mzd_boot_kexec::fdt::read_chosen_bootargs(staged_dtb)
+        .expect("parse patched staged DTB")
+        .expect("chosen/bootargs present");
+    assert!(
+        bootargs.contains("mzd_boot.stock_pid1=1"),
+        "got: {bootargs}"
+    );
+    // Verified DTB file on disk stayed 100% untouched!
+    assert_eq!(fs::read(boot.join("board.dtb")).unwrap(), dtb);
+}
+
+fn minimal_valid_fdt_with_chosen_bootargs(bootargs: &str) -> Vec<u8> {
+    let mut strings = Vec::new();
+    let nameoff = strings.len() as u32;
+    strings.extend_from_slice(b"bootargs\0");
+
+    let mut dt_struct = Vec::new();
+    // FDT_BEGIN_NODE ""
+    dt_struct.extend_from_slice(&1u32.to_be_bytes());
+    dt_struct.extend_from_slice(&[0u8; 4]);
+    // FDT_BEGIN_NODE "chosen"
+    dt_struct.extend_from_slice(&1u32.to_be_bytes());
+    dt_struct.extend_from_slice(b"chosen\0\0");
+    // FDT_PROP "bootargs"
+    dt_struct.extend_from_slice(&3u32.to_be_bytes());
+    let mut val = bootargs.as_bytes().to_vec();
+    val.push(0);
+    dt_struct.extend_from_slice(&(val.len() as u32).to_be_bytes());
+    dt_struct.extend_from_slice(&nameoff.to_be_bytes());
+    dt_struct.extend_from_slice(&val);
+    while dt_struct.len() % 4 != 0 {
+        dt_struct.push(0);
+    }
+    // FDT_END_NODE chosen, FDT_END_NODE root, FDT_END
+    dt_struct.extend_from_slice(&2u32.to_be_bytes());
+    dt_struct.extend_from_slice(&2u32.to_be_bytes());
+    dt_struct.extend_from_slice(&9u32.to_be_bytes());
+
+    let off_mem_rsvmap = 40u32;
+    let rsvmap = [0u8; 16];
+    let off_dt_struct = off_mem_rsvmap + rsvmap.len() as u32;
+    let size_dt_struct = dt_struct.len() as u32;
+    let off_dt_strings = off_dt_struct + size_dt_struct;
+    let size_dt_strings = strings.len() as u32;
+    let totalsize = off_dt_strings + size_dt_strings;
+
+    let mut out = Vec::with_capacity(totalsize as usize);
+    out.extend_from_slice(&0xd00d_feedu32.to_be_bytes());
+    out.extend_from_slice(&totalsize.to_be_bytes());
+    out.extend_from_slice(&off_dt_struct.to_be_bytes());
+    out.extend_from_slice(&off_dt_strings.to_be_bytes());
+    out.extend_from_slice(&off_mem_rsvmap.to_be_bytes());
+    out.extend_from_slice(&17u32.to_be_bytes()); // version
+    out.extend_from_slice(&16u32.to_be_bytes()); // last_comp_version
+    out.extend_from_slice(&0u32.to_be_bytes()); // boot_cpuid_phys
+    out.extend_from_slice(&size_dt_strings.to_be_bytes());
+    out.extend_from_slice(&size_dt_struct.to_be_bytes());
+    out.extend_from_slice(&rsvmap);
+    out.extend_from_slice(&dt_struct);
+    out.extend_from_slice(&strings);
+    out
 }

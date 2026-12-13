@@ -106,6 +106,7 @@ PLATFORM OPTIONS (dry-run / boot):
   --vault-dir <DIR>         Optional persist directory to pack into <8 KiB GLV1 RAM vault before kexec
   --ibc-emu                 Gate 2A RAM emulation: emulate IBC 1.68.21 @ 0x10008000 + ATAGS + SCTLR
   --ibc-cold-gpio           Gate 2A: with --ibc-emu, also reset Stock-vs-IBC diff GPIOs before jump
+  --extra-cmdline <STR>     Append extra bootargs token(s) to staged DTB /chosen/bootargs in RAM
 
 PACK OPTIONS:
   --out-dir <DIR>                 Destination FAT32 CMUBOOT directory (required)
@@ -216,6 +217,18 @@ fn parse_common_boot_args(
             }
             "--ibc-cold-gpio" if allow_platform => {
                 ibc_cold_gpio = true;
+            }
+            "--extra-cmdline" if allow_platform => {
+                let extra = next_val(args, &mut i, "--extra-cmdline")?;
+                if extra.is_empty()
+                    || extra.len() > 256
+                    || extra.bytes().any(|b| !(0x20..=0x7e).contains(&b))
+                {
+                    return Err(
+                        "`--extra-cmdline` must be 1..=256 printable ASCII bytes".to_string()
+                    );
+                }
+                platform_cfg.extra_cmdline = Some(extra);
             }
             "--module-params" if allow_params => {
                 module_params = next_val(args, &mut i, "--module-params")?;

@@ -2087,4 +2087,43 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         )
         .is_empty()
     );
+
+    // P1-5: Verify bounded multi-hop symlink resolution under RO /newroot (direct, absolute,
+    // relative, multi-hop, symlink loop rejected, and `..` escape rejected!)
+    #[cfg(unix)]
+    {
+        use option_a2_ffx00::pid1_helper::resolve_under_root;
+        use std::os::unix::fs::symlink;
+
+        let rt = TempDir::new("resolve-under-root");
+        fs::create_dir_all(rt.path().join("sbin")).unwrap();
+        fs::create_dir_all(rt.path().join("lib")).unwrap();
+        let real_mkfs = rt.path().join("sbin/mke2fs.e2fsprogs");
+        fs::write(&real_mkfs, b"elf").unwrap();
+        // Absolute Yocto update-alternatives symlink + multi-hop relative chain
+        symlink("/sbin/mke2fs.e2fsprogs", rt.path().join("sbin/mke2fs")).unwrap();
+        symlink("mke2fs", rt.path().join("sbin/mkfs.ext4")).unwrap();
+        // Direct file
+        assert_eq!(
+            resolve_under_root(rt.path(), "/sbin/mke2fs.e2fsprogs"),
+            Some(real_mkfs.clone())
+        );
+        // Single absolute symlink resolved inside root (not host /sbin!)
+        assert_eq!(
+            resolve_under_root(rt.path(), "/sbin/mke2fs"),
+            Some(real_mkfs.clone())
+        );
+        // Multi-hop relative -> absolute symlink
+        assert_eq!(
+            resolve_under_root(rt.path(), "/sbin/mkfs.ext4"),
+            Some(real_mkfs)
+        );
+        // Symlink loop MUST return None (bounded max 8 hops)
+        symlink("/lib/loop_b", rt.path().join("lib/loop_a")).unwrap();
+        symlink("/lib/loop_a", rt.path().join("lib/loop_b")).unwrap();
+        assert_eq!(resolve_under_root(rt.path(), "/lib/loop_a"), None);
+        // `..` traversal escaping above root MUST return None
+        symlink("../../etc/passwd", rt.path().join("lib/escape")).unwrap();
+        assert_eq!(resolve_under_root(rt.path(), "/lib/escape"), None);
+    }
 }

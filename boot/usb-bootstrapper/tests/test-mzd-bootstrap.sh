@@ -2268,12 +2268,112 @@ if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
     && grep -Fxq "ACTION=path-a-install" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
     && grep -Fxq "ROOTFS_REL=rootfs" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
     && grep -Fxq "KERNEL_DTB_REL=MZD_RECOVERY/install-zImage.dtb" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && grep -Eq '^CMDLINE=.*direct_ibc=1' "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
     && [ -s "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] \
     && [ -s "$P4_USB/MZD_RECOVERY/install-zImage.dtb" ] \
-    && grep -Fq -- "--quiesce-mount $P4_USB" "$P4_PID1_CARRIER_LOG"; then
-    pass "Phase 4 Path A (P0-2): PID-1 handoff staged stock-ffx00.bin, spliced kernel, pending-pid1.env & invoked mzd-carrier boot --quiesce-mount"
+    && grep -Fq -- "--quiesce-mount $P4_USB" "$P4_PID1_CARRIER_LOG" \
+    && grep -Fq -- "--extra-cmdline mzd_boot.stock_pid1=1" "$P4_PID1_CARRIER_LOG"; then
+    pass "Phase 4 Path A (P0-2/P1-2): PID-1 handoff staged stock-ffx00.bin, spliced kernel, direct_ibc pending-pid1.env & invoked mzd-carrier boot --extra-cmdline mzd_boot.stock_pid1=1"
 else
-    fail "Phase 4 Path A (P0-2): PID-1 handoff artifacts or carrier invocation missing!"
+    fail "Phase 4 Path A (P0-2/P1-2): PID-1 handoff artifacts or carrier invocation missing!"
+fi
+rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs"
+
+# P1-3: RESUME_OP=uninstall on an OS USB stick carrying cmu-boot.toml + mzd-carrier MUST verify
+# and stage mzd-carrier so live Stock routes uninstall resume through PID-1 Flash-Helper!
+mkdir -p "$P4_USB/MZD_RECOVERY"
+cat > "$P4_USB/MZD_RECOVERY/journal.toml" << 'EOF'
+schema = 1
+operation = "uninstall"
+stage = "uninstall_sector0_restored"
+os_name = "Greenlight 0.5.0"
+EOF
+rm -f "$P4_PID1_CARRIER_LOG"
+cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-p13.bak"
+cat > "$P4_USB/mzd-carrier" << EOF
+#!/bin/sh
+if [ "\$1" = "verify" ]; then
+    echo "CARRIER_VERIFY_OK"
+    exit 0
+fi
+if [ "\$1" = "boot" ]; then
+    echo "CARRIER_BOOT_UNINSTALL_RESUME: \$*" > "${P4_PID1_CARRIER_LOG}"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$P4_USB/mzd-carrier"
+OUT_P4_P13=$(
+    MZD_OEM_MOCK_CHOICE=resume \
+    MZD_OEM_MOCK_MOVING=0 \
+    MZD_OEM_PID1_HANDOFF=1 \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
+    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
+    MZD_OEM_P1_DIR="$P4_PID1_P1" \
+    MZD_OEM_P3_DIR="$P4_PID1_P3" \
+    sh "$OEM_SH" \
+        --usb-dir "$P4_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+mv -f "$TMP_ROOT/p4-carrier-p13.bak" "$P4_USB/mzd-carrier"
+assert_contains "$OUT_P4_P13" "OEM_RESUME_CARRIER_VERIFY: PASS" "Phase 4 Resume (P1-3): uninstall resume stages verified mzd-carrier on OS USB"
+assert_contains "$OUT_P4_P13" "OEM_PROMPT_DONE: action=resume op=uninstall mode=pid1-handoff status=ok" "Phase 4 Resume (P1-3): live uninstall resume routes through PID-1 Flash-Helper"
+if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
+    && grep -Fxq "ACTION=path-a-uninstall" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && grep -Fq -- "--extra-cmdline mzd_boot.stock_pid1=1" "$P4_PID1_CARRIER_LOG"; then
+    pass "Phase 4 Resume (P1-3): uninstall resume staged ACTION=path-a-uninstall & passed --extra-cmdline mzd_boot.stock_pid1=1"
+else
+    fail "Phase 4 Resume (P1-3): uninstall resume pending-pid1.env or carrier extra-cmdline missing!"
+fi
+
+# P2-2: Non-Stock ffx00 Sector 0 without any valid factory Sector 0 (USB/MZD_RECOVERY/MZF1) MUST
+# fail closed BEFORE invoking mzd-carrier boot!
+rm -f "$P4_PID1_CARRIER_LOG" "$P4_USB/factory-sector0.bin" "$P4_USB/MZD_RECOVERY/ffx00-sector0.bin"
+cp -f "$P4_USB/option-a2-ffx00" "$TMP_ROOT/p4-a2-p22.bak"
+cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-p22.bak"
+cat > "$P4_USB/option-a2-ffx00" << 'EOF'
+#!/bin/sh
+if [ "$1" = "inspect" ]; then
+    echo "entry[0] end_excl=44680"
+    exit 0
+fi
+exit 0
+EOF
+cat > "$P4_USB/mzd-carrier" << EOF
+#!/bin/sh
+if [ "\$1" = "verify" ]; then exit 0; fi
+if [ "\$1" = "boot" ]; then echo "SHOULD_NOT_KEXEC" > "${P4_PID1_CARRIER_LOG}"; exit 0; fi
+exit 1
+EOF
+chmod +x "$P4_USB/option-a2-ffx00" "$P4_USB/mzd-carrier"
+P22_EMPTY_BOOT1="$TMP_ROOT/p4-p22-empty-boot1.img"
+dd if=/dev/zero of="$P22_EMPTY_BOOT1" bs=4096 count=1 2>/dev/null
+P22_RC=0
+OUT_P4_P22=$(
+    MZD_OEM_MOCK_CHOICE=resume \
+    MZD_OEM_MOCK_MOVING=0 \
+    MZD_OEM_PID1_HANDOFF=1 \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
+    MZD_OEM_BOOT1_TARGET="$P22_EMPTY_BOOT1" \
+    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
+    MZD_OEM_P1_DIR="$P4_PID1_P1" \
+    MZD_OEM_P3_DIR="$P4_PID1_P3" \
+    sh "$OEM_SH" \
+        --usb-dir "$P4_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+) || P22_RC=$?
+mv -f "$TMP_ROOT/p4-a2-p22.bak" "$P4_USB/option-a2-ffx00"
+mv -f "$TMP_ROOT/p4-carrier-p22.bak" "$P4_USB/mzd-carrier"
+if [ "$P22_RC" -ne 0 ] && printf '%s' "$OUT_P4_P22" | grep -Fq "OEM_PID1_HANDOFF_ABORT: missing_factory_sector0_for_non_stock_ffx00" && [ ! -e "$P4_PID1_CARRIER_LOG" ]; then
+    pass "Phase 4 Resume (P2-2): non-Stock ffx00 without valid factory Sector 0 fails closed before kexec"
+else
+    fail "Phase 4 Resume (P2-2): expected fail-closed abort before kexec (rc=$P22_RC log=$([ -e "$P4_PID1_CARRIER_LOG" ] && echo present || echo absent))"
 fi
 rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs"
 

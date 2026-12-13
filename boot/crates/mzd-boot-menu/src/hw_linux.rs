@@ -1297,7 +1297,7 @@ mod linux_hw {
     }
 
     /// Live removable USB `/dev/sd*` scanner (read-only mount, ignores music/charging USBs).
-    struct LiveUsbScanner {
+    pub(super) struct LiveUsbScanner {
         mount_dir: PathBuf,
         mounted_dev: Option<String>,
         ignored_devs: Vec<String>,
@@ -1391,10 +1391,22 @@ mod linux_hw {
             self.current_bundle = None;
         }
 
-        /// Transfer ownership of the active USB mountpoint out of this scanner so `Drop` does
-        /// not unmount it before the caller executes `TryUsb` / `InstallUsb`.
-        fn take_mount_dir(&mut self) -> Option<PathBuf> {
-            self.mounted_dev.take().map(|_| self.mount_dir.clone())
+        /// Transfer ownership of the active USB mountpoint and block device out of this scanner
+        /// so `Drop` does not unmount it before the caller executes `TryUsb` / `InstallUsb`.
+        pub(super) fn take_mount_dir_and_dev(&mut self) -> Option<(PathBuf, String)> {
+            self.mounted_dev
+                .take()
+                .map(|dev| (self.mount_dir.clone(), dev))
+        }
+
+        #[cfg(test)]
+        pub(super) fn for_test_with_mounted(mount_dir: PathBuf, dev: &str) -> Self {
+            Self {
+                mount_dir,
+                mounted_dev: Some(dev.to_string()),
+                ignored_devs: Vec::new(),
+                current_bundle: None,
+            }
         }
 
         fn mounted_dev(&self) -> Option<&str> {
@@ -1975,10 +1987,13 @@ mod linux_hw {
                         render_menu(state, &mut canvas);
                         let _ = disp.present(&canvas, false);
                     }
-                    let usb_mount_dir = if keep_usb {
-                        scanner.take_mount_dir()
+                    let (usb_mount_dir, usb_dev) = if keep_usb {
+                        match scanner.take_mount_dir_and_dev() {
+                            Some((dir, dev)) => (Some(dir), Some(PathBuf::from(dev))),
+                            None => (None, None),
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
                     let drm_guard = if keep_drm {
                         Some(disp)
@@ -1987,7 +2002,6 @@ mod linux_hw {
                         None
                     };
                     let scratch_dev = scratch_scanner.active_dev().map(PathBuf::from);
-                    let usb_dev = scanner.mounted_dev().map(PathBuf::from);
                     return Ok(StandaloneMenuOutcome {
                         action: act,
                         scratch_dev,
@@ -2178,5 +2192,21 @@ mod tests {
         // Impossibly huge free-space threshold fails closed cleanly
         assert!(!linux_hw::probe_dir_rw_min_bytes(&dir, u64::MAX));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_live_usb_scanner_take_mount_dir_preserves_usb_dev() {
+        let mut scanner = linux_hw::LiveUsbScanner::for_test_with_mounted(
+            PathBuf::from("/run/mzd-boot/usb"),
+            "/dev/sdb1",
+        );
+        let taken = scanner
+            .take_mount_dir_and_dev()
+            .expect("must return both mount_dir and usb_dev");
+        assert_eq!(taken.0, PathBuf::from("/run/mzd-boot/usb"));
+        assert_eq!(taken.1, "/dev/sdb1");
+        // Second take is None (Drop will not unmount after ownership transfer)
+        assert!(scanner.take_mount_dir_and_dev().is_none());
     }
 }
