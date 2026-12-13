@@ -3385,6 +3385,19 @@ else
     fail "Reboot-to-mzd-boot: symlinked next-action handling failed (log=$(cat "$NA_LOG" 2>/dev/null))"
 fi
 
+# 15f (P1-2): `init` re-resolves `MZD_STOCK_TOOB` strictly between `maybe_run_early_boot_menu`
+# and `try_path_a_mmcblk0p3_boot` so a newly staged `/run/mzd-boot/ffx00-stock.bin` propagates.
+if awk '
+    /maybe_run_early_boot_menu/ { seen_menu = NR }
+    seen_menu && !seen_p3 && /MZD_STOCK_TOOB=\$\(resolve_stock_toob_path/ { seen_refresh = NR }
+    /try_path_a_mmcblk0p3_boot/ { seen_p3 = NR }
+    END { exit((seen_menu && seen_refresh && seen_p3 && seen_menu < seen_refresh && seen_refresh < seen_p3) ? 0 : 1) }
+' "${INIT_DIR}/init"; then
+    pass "Reboot-to-mzd-boot (P1-2): init refreshes MZD_STOCK_TOOB between maybe_run_early_boot_menu and try_path_a_mmcblk0p3_boot"
+else
+    fail "Reboot-to-mzd-boot (P1-2): init missing MZD_STOCK_TOOB refresh between early boot menu and Path A p3 dispatch"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

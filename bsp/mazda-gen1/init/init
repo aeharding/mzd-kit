@@ -235,6 +235,9 @@ maybe_run_pending_stock_pid1_helper /proc/cmdline /dev /mnt/pid1-usb /bin/mzd-ca
 # 0c. Early-boot Commander-only `mzd-boot menu` check (0 ms DRM overhead on normal Fast-Boot;
 #     skipped automatically after Path A `switch_root` via `/run/mzd-boot/p3-booted`).
 maybe_run_early_boot_menu /bin/mzd-boot "$MZD_STOCK_TOOB" "$MZD_DRM_NODE"
+# Re-resolve in case `maybe_run_early_boot_menu` staged `/run/mzd-boot/ffx00-stock.bin` during a
+# Bone-Stock `mzd_boot.confirm_install=1` USB boot (P1-2).
+MZD_STOCK_TOOB=$(resolve_stock_toob_path /lib/stock/ffx00-stock.bin /run/mzd-boot/ffx00-stock.bin || true)
 # 0d. Path A internal `mmcblk0p3` (`ext4`) A/B slot boot (~2.0 s `switch_root` onto `ro` slot,
 #     or warm `kexec` for 3rd-party OSes; strictly 0 ms no-op when `/dev/mmcblk0p3` is absent
 #     or `/run/mzd-boot/p3-booted` is already present).

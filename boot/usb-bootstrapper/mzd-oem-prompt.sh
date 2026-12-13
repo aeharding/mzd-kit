@@ -1198,71 +1198,108 @@ stage_confirm_install_handoff_and_kexec() {
         fi
     fi
 
-    if [ -n "$FFX00_DEV" ] && [ -e "$FFX00_DEV" ]; then
-        c_rec="${USB_DIR}/MZD_RECOVERY"
-        if [ -L "$c_rec" ]; then
-            log_msg "OEM_CONFIRM_HANDOFF_ABORT: symlink_recovery_dir"
-            return 1
-        fi
-        mkdir -p "$c_rec" 2>/dev/null || { log_msg "OEM_CONFIRM_HANDOFF_ABORT: mkdir_recovery_failed"; return 1; }
-        c_stock_dst="${c_rec}/stock-ffx00.bin"
-        if [ -L "$c_stock_dst" ]; then
-            log_msg "OEM_CONFIRM_HANDOFF_ABORT: symlink_stock_dst"
-            return 1
-        fi
-        if dd if="$FFX00_DEV" of="$c_stock_dst" bs=512 count=7784 2>/dev/null; then
-            # If Sector 0 already points to mzd-boot, splice verified factory Sector 0 from
-            # (1) MZD_RECOVERY/ffx00-sector0.bin, (2) boot1 MZF1 anchor, or (3) USB backup.
-            c_is_stock=1
-            if [ -n "$OPTION_A2_SRC" ] && [ -f "$OPTION_A2_SRC" ] && [ ! -L "$OPTION_A2_SRC" ]; then
-                c_a2_sz=$(file_size_bytes "$OPTION_A2_SRC")
-                case "$c_a2_sz" in
-                    ""|*[!0-9]*) c_a2_sz=0 ;;
-                esac
-                if [ "$c_a2_sz" -gt 0 ] && [ "$c_a2_sz" -le 16777216 ]; then
-                    cp -f "$OPTION_A2_SRC" "$WORK_DIR/option-a2-ffx00"
-                    chmod 700 "$WORK_DIR/option-a2-ffx00"
-                    c_insp=$("$WORK_DIR/option-a2-ffx00" inspect --target "$FFX00_DEV" 2>&1 || true)
-                    if ! printf '%s\n' "$c_insp" | awk '
-                        /end_excl=/ {
-                            has_e = 1; s = $0; sub(/.*end_excl=/, "", s); sub(/[^0-9].*/, "", s)
-                            if (s == "" || (s + 0) > 7789) bad = 1
-                        }
-                        END { exit((has_e && !bad) ? 0 : 1) }
-                    '; then
-                        c_is_stock=0
-                    fi
-                fi
-            fi
-            if [ "$c_is_stock" -eq 0 ]; then
-                c_s0=""
-                if [ -f "${c_rec}/ffx00-sector0.bin" ] && [ ! -L "${c_rec}/ffx00-sector0.bin" ] \
-                    && [ "$(file_size_bytes "${c_rec}/ffx00-sector0.bin")" = "512" ]; then
-                    c_s0_magic=$(dd if="${c_rec}/ffx00-sector0.bin" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
-                    [ "$c_s0_magic" = "544f4f42" ] && c_s0="${c_rec}/ffx00-sector0.bin"
-                fi
-                if [ -z "$c_s0" ] && extract_mzf1_factory_sector0 "$BOOT1_DEV" "$WORK_DIR/confirm-mzf1-s0.bin"; then
-                    c_s0="$WORK_DIR/confirm-mzf1-s0.bin"
-                    log_msg "OEM_FACTORY_BACKUP: recovered_from_mzf1"
-                fi
-                if [ -z "$c_s0" ] && [ -f "${USB_DIR}/factory-sector0.bin" ] && [ ! -L "${USB_DIR}/factory-sector0.bin" ] \
-                    && [ "$(file_size_bytes "${USB_DIR}/factory-sector0.bin")" = "512" ]; then
-                    c_s0_magic=$(dd if="${USB_DIR}/factory-sector0.bin" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
-                    [ "$c_s0_magic" = "544f4f42" ] && c_s0="${USB_DIR}/factory-sector0.bin"
-                fi
-                if [ -n "$c_s0" ]; then
-                    dd if="$c_s0" of="$c_stock_dst" bs=512 count=1 conv=notrunc 2>/dev/null || rm -f "$c_stock_dst" 2>/dev/null || true
-                elif [ "$PATH_A_P3_PRESENT" -eq 0 ]; then
-                    rm -f "$c_stock_dst" 2>/dev/null || true
-                    log_msg "OEM_CONFIRM_HANDOFF_ABORT: missing_factory_sector0_for_non_stock_ffx00"
-                    return 1
-                else
-                    rm -f "$c_stock_dst" 2>/dev/null || true
-                fi
-            else
-                log_msg "OEM_STOCK_SNAPSHOT: captured_ro_0_7783"
+    if [ -z "$FFX00_DEV" ] || [ ! -e "$FFX00_DEV" ]; then
+        log_msg "OEM_CONFIRM_HANDOFF_ABORT: missing_ffx00_dev"
+        return 1
+    fi
+    c_rec="${USB_DIR}/MZD_RECOVERY"
+    if [ -L "$c_rec" ]; then
+        log_msg "OEM_CONFIRM_HANDOFF_ABORT: symlink_recovery_dir"
+        return 1
+    fi
+    mkdir -p "$c_rec" 2>/dev/null || { log_msg "OEM_CONFIRM_HANDOFF_ABORT: mkdir_recovery_failed"; return 1; }
+    c_stock_dst="${c_rec}/stock-ffx00.bin"
+    c_stock_tmp="${c_rec}/stock-ffx00.bin.tmp"
+    if [ -L "$c_stock_dst" ] || [ -L "$c_stock_tmp" ]; then
+        log_msg "OEM_CONFIRM_HANDOFF_ABORT: symlink_stock_dst"
+        return 1
+    fi
+    # Unconditionally remove any stale prior-car snapshot BEFORE reading THIS car's `/dev/ffx00`
+    # so a failed/truncated read can never leave behind another car's Stock image (P1-1).
+    rm -f "$c_stock_dst" "$c_stock_tmp" 2>/dev/null || true
+
+    if ! dd if="$FFX00_DEV" of="$c_stock_tmp" bs=512 count=7784 2>/dev/null; then
+        rm -f "$c_stock_tmp" 2>/dev/null || true
+        log_msg "OEM_CONFIRM_HANDOFF_ABORT: read_ffx00_stock_failed"
+        return 1
+    fi
+    c_sz=$(file_size_bytes "$c_stock_tmp")
+    case "$c_sz" in
+        ""|*[!0-9]*) c_sz=0 ;;
+    esac
+    if [ "$USE_ROOT" -eq 0 ] && [ "$c_sz" -ne 3985408 ]; then
+        rm -f "$c_stock_tmp" 2>/dev/null || true
+        log_msg "OEM_CONFIRM_HANDOFF_ABORT: truncated_ffx00_snapshot=${c_sz}"
+        return 1
+    elif [ "$c_sz" -lt 512 ]; then
+        rm -f "$c_stock_tmp" 2>/dev/null || true
+        log_msg "OEM_CONFIRM_HANDOFF_ABORT: truncated_ffx00_snapshot=${c_sz}"
+        return 1
+    fi
+
+    # If Sector 0 already points to mzd-boot, splice verified factory Sector 0 from
+    # (1) MZD_RECOVERY/ffx00-sector0.bin, (2) boot1 MZF1 anchor, or (3) USB backup.
+    c_is_stock=1
+    if [ -n "$OPTION_A2_SRC" ] && [ -f "$OPTION_A2_SRC" ] && [ ! -L "$OPTION_A2_SRC" ]; then
+        c_a2_sz=$(file_size_bytes "$OPTION_A2_SRC")
+        case "$c_a2_sz" in
+            ""|*[!0-9]*) c_a2_sz=0 ;;
+        esac
+        if [ "$c_a2_sz" -gt 0 ] && [ "$c_a2_sz" -le 16777216 ]; then
+            cp -f "$OPTION_A2_SRC" "$WORK_DIR/option-a2-ffx00"
+            chmod 700 "$WORK_DIR/option-a2-ffx00"
+            c_insp=$("$WORK_DIR/option-a2-ffx00" inspect --target "$FFX00_DEV" 2>&1 || true)
+            if ! printf '%s\n' "$c_insp" | awk '
+                /end_excl=/ {
+                    has_e = 1; s = $0; sub(/.*end_excl=/, "", s); sub(/[^0-9].*/, "", s)
+                    if (s == "" || (s + 0) > 7789) bad = 1
+                }
+                END { exit((has_e && !bad) ? 0 : 1) }
+            '; then
+                c_is_stock=0
             fi
         fi
+    fi
+    if [ "$c_is_stock" -eq 0 ]; then
+        c_s0=""
+        if [ -f "${c_rec}/ffx00-sector0.bin" ] && [ ! -L "${c_rec}/ffx00-sector0.bin" ] \
+            && [ "$(file_size_bytes "${c_rec}/ffx00-sector0.bin")" = "512" ]; then
+            c_s0_magic=$(dd if="${c_rec}/ffx00-sector0.bin" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
+            [ "$c_s0_magic" = "544f4f42" ] && c_s0="${c_rec}/ffx00-sector0.bin"
+        fi
+        if [ -z "$c_s0" ] && extract_mzf1_factory_sector0 "$BOOT1_DEV" "$WORK_DIR/confirm-mzf1-s0.bin"; then
+            c_s0="$WORK_DIR/confirm-mzf1-s0.bin"
+            log_msg "OEM_FACTORY_BACKUP: recovered_from_mzf1"
+        fi
+        if [ -z "$c_s0" ] && [ -f "${USB_DIR}/factory-sector0.bin" ] && [ ! -L "${USB_DIR}/factory-sector0.bin" ] \
+            && [ "$(file_size_bytes "${USB_DIR}/factory-sector0.bin")" = "512" ]; then
+            c_s0_magic=$(dd if="${USB_DIR}/factory-sector0.bin" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
+            [ "$c_s0_magic" = "544f4f42" ] && c_s0="${USB_DIR}/factory-sector0.bin"
+        fi
+        if [ -z "$c_s0" ]; then
+            rm -f "$c_stock_tmp" 2>/dev/null || true
+            log_msg "OEM_CONFIRM_HANDOFF_ABORT: missing_factory_sector0_for_non_stock_ffx00"
+            return 1
+        fi
+        if ! dd if="$c_s0" of="$c_stock_tmp" bs=512 count=1 conv=notrunc 2>/dev/null; then
+            rm -f "$c_stock_tmp" 2>/dev/null || true
+            log_msg "OEM_CONFIRM_HANDOFF_ABORT: splice_factory_sector0_failed"
+            return 1
+        fi
+    else
+        log_msg "OEM_STOCK_SNAPSHOT: captured_ro_0_7783"
+    fi
+
+    c_magic=$(dd if="$c_stock_tmp" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
+    if [ "$c_magic" != "544f4f42" ]; then
+        rm -f "$c_stock_tmp" 2>/dev/null || true
+        log_msg "OEM_CONFIRM_HANDOFF_ABORT: invalid_stock_snapshot_magic=${c_magic}"
+        return 1
+    fi
+    if ! mv -f "$c_stock_tmp" "$c_stock_dst" 2>/dev/null; then
+        rm -f "$c_stock_tmp" 2>/dev/null || true
+        log_msg "OEM_CONFIRM_HANDOFF_ABORT: rename_stock_snapshot_failed"
+        return 1
     fi
 
     log_msg "OEM_CONFIRM_HANDOFF_EXEC: mzd-carrier boot --extra-cmdline mzd_boot.confirm_install=1"

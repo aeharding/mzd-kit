@@ -439,7 +439,9 @@ pub fn run_hosted_usb_prompt(
 }
 
 /// Default USB enumeration settle wait (ms) when launching `--initial-screen confirm-install`.
-pub const DEFAULT_USB_SETTLE_MS: u64 = 2_000;
+/// Exits immediately as soon as the USB stick enumerates (~200–500 ms on fast sticks), while
+/// keeping slower USB 2.0 sticks covered with active VIP SPI + `DO_WDI` heartbeats.
+pub const DEFAULT_USB_SETTLE_MS: u64 = 4_000;
 
 /// Maximum valid Stock 3.0.35 `0..=7,783` snapshot size (`3,985,408 B` <= `4 MiB`).
 const MAX_USB_STOCK_TOOB_BYTES: u64 = 4 * 1024 * 1024;

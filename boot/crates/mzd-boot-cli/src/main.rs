@@ -783,6 +783,28 @@ fn run_verify_bundle(args: &[String]) -> Result<CmdResult, String> {
 
 const POST_SWITCH_ROOT_STOCK_TOOB_PATH: &str = "/run/mzd-boot/ffx00-stock.bin";
 
+/// Gate USB `<usb>/MZD_RECOVERY/stock-ffx00.bin` fallback staging strictly to explicit Stock
+/// `mzd_boot.confirm_install=1` handoffs so `Try` / `Hold Back` on Car B can never pick up a
+/// stale snapshot left on a USB stick from Car A (P1-1).
+fn resolve_usb_stock_toob_fallback_dst(
+    has_stock: bool,
+    is_confirm_install_cmdline: bool,
+) -> Option<PathBuf> {
+    (!has_stock && is_confirm_install_cmdline)
+        .then(|| PathBuf::from(POST_SWITCH_ROOT_STOCK_TOOB_PATH))
+}
+
+/// Direct-entry confirm screens launched from Stock (`mzd_boot.confirm_install=1`) or on a
+/// Bone-Stock first-time install MUST return to Stock Mazda Connect on `Cancel`/`Back`, whereas
+/// `next-action=confirm-install|confirm-restore` from a running Path A OS returns straight to
+/// the installed Path A OS via `switch_root` (P1-2).
+const fn should_cancel_exit_to_stock(
+    is_first_time_install: bool,
+    is_confirm_install_cmdline: bool,
+) -> bool {
+    is_first_time_install || is_confirm_install_cmdline
+}
+
 fn resolve_stock_toob_default(configured: &Path) -> PathBuf {
     if configured == Path::new(DEFAULT_STOCK_TOOB_PATH) && !configured.exists() {
         let post_sr = Path::new(POST_SWITCH_ROOT_STOCK_TOOB_PATH);
@@ -1263,6 +1285,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             installed_version,
             installed_mzd_boot_sha256,
             is_first_time_install: first_install_override,
+            cancel_exits_to_stock: false,
             default_os: initial_default_os,
             require_scratch_for_uninstall,
             scratch_media: initial_scratch,
@@ -1323,11 +1346,13 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     state.installed_version = installed_version;
     state.installed_mzd_boot_sha256 = installed_mzd_boot_sha256;
     state.is_first_time_install = is_first_time_install;
+    state.cancel_exits_to_stock =
+        should_cancel_exit_to_stock(is_first_time_install, is_confirm_install_cmdline);
     state.default_os = effective_default_os;
     state.require_scratch_for_uninstall = require_scratch_for_uninstall;
     state.scratch_media = initial_scratch;
     let stock_toob_fallback_dst =
-        (!has_stock).then(|| PathBuf::from(POST_SWITCH_ROOT_STOCK_TOOB_PATH));
+        resolve_usb_stock_toob_fallback_dst(has_stock, is_confirm_install_cmdline);
     let cfg = StandaloneMenuConfig {
         drm_device,
         probe_ms,
@@ -1793,20 +1818,25 @@ fn execute_standalone_menu_action(
             output: "MENU_ACTION: preempted".to_string(),
         }),
         MenuAction::BootStock => {
-            if !stock_toob.is_file() && !Path::new("/dev/mmcblk0p3").exists() {
-                // Bone-Stock USB handoff canceled without a cached Stock TOOB snapshot: a clean
-                // hardware reboot boots Bone-Stock Mazda Connect directly from `/dev/ffx00`.
-                let _ = Command::new("sync").status();
-                let rebooted = Command::new("/bin/busybox")
-                    .args(["reboot", "-f"])
-                    .status()
-                    .is_ok_and(|s| s.success())
-                    || Command::new("/sbin/reboot")
-                        .arg("-f")
+            if !stock_toob.is_file() {
+                if !Path::new("/dev/mmcblk0p3").exists() {
+                    // Bone-Stock USB handoff canceled without a cached Stock TOOB snapshot: a clean
+                    // hardware reboot boots Bone-Stock Mazda Connect directly from `/dev/ffx00`.
+                    let _ = Command::new("sync").status();
+                    let rebooted = Command::new("/bin/busybox")
+                        .args(["reboot", "-f"])
                         .status()
-                        .is_ok_and(|s| s.success());
-                if rebooted {
-                    return Ok(CmdResult::ok("MENU_ACTION: boot_stock_reboot".to_string()));
+                        .is_ok_and(|s| s.success())
+                        || Command::new("/sbin/reboot")
+                            .arg("-f")
+                            .status()
+                            .is_ok_and(|s| s.success());
+                    if rebooted {
+                        return Ok(CmdResult::ok("MENU_ACTION: boot_stock_reboot".to_string()));
+                    }
+                } else {
+                    // Path A car missing stock TOOB snapshot: return cleanly rather than trapping.
+                    return Ok(CmdResult::ok("MENU_ACTION: boot_installed".to_string()));
                 }
             }
             let plan = plan_stock_kexec_from_toob_file(stock_toob).map_err(|e| e.to_string())?;
@@ -3419,6 +3449,22 @@ mod tests {
             "bogus-screen",
         ]));
         assert!(bad_init.is_err());
+
+        // P1-1: USB `MZD_RECOVERY/stock-ffx00.bin` fallback is gated strictly to `mzd_boot.confirm_install=1`
+        assert!(resolve_usb_stock_toob_fallback_dst(false, false).is_none());
+        assert!(resolve_usb_stock_toob_fallback_dst(true, true).is_none());
+        assert!(resolve_usb_stock_toob_fallback_dst(true, false).is_none());
+        assert_eq!(
+            resolve_usb_stock_toob_fallback_dst(false, true),
+            Some(PathBuf::from(POST_SWITCH_ROOT_STOCK_TOOB_PATH))
+        );
+
+        // P1-2: `Cancel`/`Back` returns to Stock on Stock-origin `confirm_install=1` or first-time install,
+        // and returns straight to installed Path A OS (`switch_root`) on running-OS `next-action`!
+        assert!(should_cancel_exit_to_stock(true, false));
+        assert!(should_cancel_exit_to_stock(true, true));
+        assert!(should_cancel_exit_to_stock(false, true));
+        assert!(!should_cancel_exit_to_stock(false, false));
 
         let _ = fs::remove_dir_all(&dir);
     }

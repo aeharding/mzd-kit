@@ -1805,6 +1805,42 @@ else
 fi
 assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Phase 4 Install: atomic kexec skips separate Stock reboot"
 
+# 9c-6b (P1-1): Pre-existing stale Car-A `MZD_RECOVERY/stock-ffx00.bin` MUST be wiped and
+# handoff MUST abort fail-closed BEFORE `mzd-carrier boot` if Car B's ffx00 read is invalid/truncated!
+P4_BAD_FFX="$TMP_ROOT/p4-bad-ffx00.bin"
+printf 'NOT_TOOB_TRUNCATED' > "$P4_BAD_FFX"
+mkdir -p "$P4_USB/MZD_RECOVERY"
+python3 -B - "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" << 'PY'
+import sys
+b = bytearray(512)
+b[0:4] = b"TOOB"
+b[8:12] = b"CARA"
+open(sys.argv[1], "wb").write(b)
+PY
+rm -f "$P4_CONFIRM_CARRIER_LOG"
+P11_RC=0
+OUT_P4_P11=$(
+    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-p11" \
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-p11" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_BAD_FFX" \
+    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E" 2>&1
+) || P11_RC=$?
+if [ "$P11_RC" -ne 0 ] \
+    && printf '%s' "$OUT_P4_P11" | grep -Fq "OEM_CONFIRM_HANDOFF_ABORT: truncated_ffx00_snapshot=" \
+    && [ ! -e "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] \
+    && [ ! -e "$P4_CONFIRM_CARRIER_LOG" ]; then
+    pass "Phase 4 Install (P1-1): wipes stale Car-A stock-ffx00.bin and aborts fail-closed before kexec on bad ffx00 read"
+else
+    fail "Phase 4 Install (P1-1): expected fail-closed abort + stale stock-ffx00.bin wipe (rc=$P11_RC exists=$([ -e "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] && echo yes || echo no) carrier=$([ -e "$P4_CONFIRM_CARRIER_LOG" ] && echo ran || echo skipped))"
+fi
+rm -f "$P4_BAD_FFX"
+
 # 9c-6c (P1-1): Real MZF1 boot1 recovery (+76 offset + SHA-256 verification) with torn Slot A -> healthy Slot B
 # splices verified factory Sector 0 into MZD_RECOVERY/stock-ffx00.bin on non-Stock ffx00!
 P4_MZF1_REF="$TMP_ROOT/p4-mzf1-ref-sector0.bin"

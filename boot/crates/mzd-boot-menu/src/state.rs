@@ -439,6 +439,10 @@ pub struct MenuState {
     /// True when no custom OS is installed yet (first-time install shows `Install <Name>?` +
     /// `Cancel` / `Install <Name> <Ver>`, writing both `mzd-boot` and `mmcblk0p3`).
     pub is_first_time_install: bool,
+    /// True when a direct-entry confirm screen (`ReturnScreen::ExitToCaller`) was launched from
+    /// Stock Mazda Connect (`mzd_boot.confirm_install=1`) so `Cancel`/`Back` returns straight to
+    /// Stock Mazda Connect even when Path A `mmcblk0p3` is already installed.
+    pub cancel_exits_to_stock: bool,
     pub default_os: DefaultOsChoice,
     /// Require a writable `>= 3 GiB` USB/SD scratch drive on `ConfirmUninstall` (true for Path A
     /// `mmcblk0p3` installs; false for legacy Split-TOOB installs without `mmcblk0p3`).
@@ -469,6 +473,7 @@ impl MenuState {
             installed_version: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
+            cancel_exits_to_stock: false,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
@@ -492,6 +497,7 @@ impl MenuState {
             installed_version: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
+            cancel_exits_to_stock: false,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
@@ -518,6 +524,7 @@ impl MenuState {
             installed_version: None,
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
+            cancel_exits_to_stock: false,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: false,
             scratch_media: None,
@@ -757,7 +764,7 @@ impl MenuState {
     fn cancel_or_return(&mut self, target: ReturnScreen) -> MenuAction {
         match target {
             ReturnScreen::ExitToCaller => {
-                if self.is_first_time_install {
+                if self.is_first_time_install || self.cancel_exits_to_stock {
                     MenuAction::BootStock
                 } else {
                     MenuAction::BootInstalled
@@ -1552,6 +1559,28 @@ mod tests {
                 ..
             }
         ));
+
+        // 2b. Existing Path A car (`!is_first_time_install`) launched from Stock Mazda Connect
+        // (`mzd_boot.confirm_install=1` -> `cancel_exits_to_stock = true`): Cancel & Back MUST
+        // return to Stock Mazda Connect (`BootStock`), NOT force-boot the installed custom OS!
+        let mut st_p3_from_stock = MenuState::new_main(
+            "v0.4.0",
+            Some("Greenlight"),
+            Some(sample_usb("MyOS 1.0")),
+            true,
+            true,
+        );
+        st_p3_from_stock.is_first_time_install = false;
+        st_p3_from_stock.cancel_exits_to_stock = true;
+        st_p3_from_stock.apply_initial_screen(InitialScreen::ConfirmInstall);
+        assert_eq!(
+            st_p3_from_stock.handle_input(MenuInput::Back),
+            MenuAction::BootStock
+        );
+        assert_eq!(
+            st_p3_from_stock.handle_input(MenuInput::OkPress),
+            MenuAction::BootStock
+        );
 
         // 3. Direct confirm-install with no USB found -> falls back cleanly to Main Menu
         let mut st_no_usb = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
