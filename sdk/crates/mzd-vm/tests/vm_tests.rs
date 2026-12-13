@@ -5,16 +5,23 @@
 
 use mzd_check::runtime::{LiveCheckOptions, run_live_checks};
 use mzd_protocol::{
-    CarKey, DISPLAY_SHM_FILE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH,
-    DisplayShmGuest, DisplayShmHost, INPUT_SOCK_FILE, InputClient, InputKind, InputPhase, MzdFlags,
-    MzdInputEvent, STATE_SHM_FILE, StateShmReader, endpoint_path,
+    CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_FILE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM,
+    CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_SLOT0_OFFSET,
+    CAM_SHM_TOTAL_BYTES, CameraSignalState, CarKey, DISPLAY_SHM_FILE, DISPLAY_SHM_HEIGHT,
+    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH, DisplayShmGuest, DisplayShmHost,
+    GUEST_CAP_REVERSE_RENDER, HAL_SOCK_FILE, HalClient, HalCommand, HalEvent, HalFrame,
+    INPUT_SOCK_FILE, InputClient, InputKind, InputPhase, MzdFlags, MzdInputEvent, STATE_SHM_FILE,
+    StateShmReader, endpoint_path,
 };
+use mzd_vm::cam_shm::{CAM_SHM_SIM_H, CAM_SHM_SIM_W, xrgb8888_to_rgb565};
 use mzd_vm::docker::{DockerRunSpec, build_docker_args, validate_container_name};
 use mzd_vm::inject::{parse_script, run_actions};
 use mzd_vm::render::{FrameSource, capture_screenshot};
 use mzd_vm::sim_server::SimServerHandle;
 use mzd_vm::{GuiLaunchPlan, VmConfig, plan_gui_launch, read_state_summary, run_vm};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -712,4 +719,201 @@ fn script_wait_ready_and_exit_after_script_captures_live_screenshot_before_teard
     let _ = fs::remove_dir_all(&crash_base);
     let _ = fs::remove_dir_all(&timeout_dir);
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn camera_shm_publishes_live_rgb565_ping_pong_and_handles_no_signal_and_demand() {
+    let dir = temp_dir("cam-shm");
+    let _sim = SimServerHandle::start(&dir).expect("start built-in sim server");
+    let cam_path = endpoint_path(&dir, CAM_SHM_FILE);
+    let shm_reader =
+        StateShmReader::open(&endpoint_path(&dir, STATE_SHM_FILE)).expect("open state.shm");
+
+    let read_u32 = |raw: &[u8], off: usize| -> u32 {
+        u32::from_le_bytes(raw[off..off + 4].try_into().expect("4 bytes"))
+    };
+
+    // 1. Verify initial camera.shm ABI, size, permissions, and idle state at boot.
+    let meta = fs::metadata(&cam_path).expect("camera.shm must exist on boot");
+    assert_eq!(meta.len() as usize, CAM_SHM_TOTAL_BYTES);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+    let raw0 = fs::read(&cam_path).expect("read initial camera.shm");
+    assert_eq!(read_u32(&raw0, 0), CAM_SHM_MAGIC);
+    assert_eq!(read_u32(&raw0, 4), 0, "inactive while parked");
+    assert_eq!(read_u32(&raw0, 8), 0, "seq=0 while parked");
+    assert_eq!(read_u32(&raw0, 12), CAM_SHM_SIM_W);
+    assert_eq!(read_u32(&raw0, 16), CAM_SHM_SIM_H);
+    assert_eq!(read_u32(&raw0, 24), CAM_SHM_PROVIDER_MZD_CAM);
+    assert_eq!(read_u32(&raw0, 44), CAM_PIXFMT_RGB565_PINGPONG);
+    assert_eq!(read_u32(&raw0, 48) as usize, CAM_SHM_SLOT_STRIDE_BYTES);
+
+    // 2. Register a CAP_REVERSE_RENDER=1 Guest (mirrors greenlightd) over hal.sock.
+    let mut guest = HalClient::connect(&endpoint_path(&dir, HAL_SOCK_FILE)).expect("connect hal");
+    guest.set_nonblocking(true).expect("nonblocking");
+    guest
+        .send_cmd(
+            1,
+            true,
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_REVERSE_RENDER,
+            },
+        )
+        .expect("send GuestReady");
+    thread::sleep(Duration::from_millis(25));
+    while let Ok(Some(_)) = guest.try_recv() {}
+
+    // 3. Engage Reverse -> CAP_REVERSE_RENDER=1 Guest keeps DRM (DRM_FAILOVER==0) while camera.shm
+    //    publishes live 720x480 RGB565 ping-pong frames into both slot 0 and slot 1!
+    let rev_on = parse_script("reverse on sim\n").expect("parse reverse on");
+    run_actions(&dir, &rev_on, 2000).expect("reverse on");
+
+    let snap_rev = shm_reader.read();
+    assert!(snap_rev.is_reverse(), "state.shm must reflect Reverse");
+    assert!(
+        !snap_rev.is_drm_failover(),
+        "CAP_REVERSE_RENDER=1 Guest must retain DRM master without failover takeover"
+    );
+
+    let mut saw_slot0 = false;
+    let mut saw_slot1 = false;
+    let mut first_seq = 0u32;
+    let mut last_seq = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline && !(saw_slot0 && saw_slot1 && last_seq >= first_seq + 2) {
+        let raw = fs::read(&cam_path).expect("read camera.shm");
+        assert_eq!(read_u32(&raw, 0), CAM_SHM_MAGIC);
+        assert_eq!(read_u32(&raw, 4), 1, "active must be 1 in Reverse");
+        assert_eq!(
+            read_u32(&raw, 36),
+            CAM_SHM_SIGNAL_LOCKED,
+            "simulated Reverse camera must publish locked signal"
+        );
+        let seq = read_u32(&raw, 8);
+        let slot = read_u32(&raw, 40) as usize;
+        assert!(slot <= 1);
+        if first_seq == 0 {
+            first_seq = seq;
+        }
+        last_seq = seq;
+        if slot == 0 {
+            saw_slot0 = true;
+        } else {
+            saw_slot1 = true;
+        }
+        // Verify RGB565 SMPTE silver (left) and blue (right) pixel integrity in the active slot.
+        let base = CAM_SHM_SLOT0_OFFSET + slot * CAM_SHM_SLOT_STRIDE_BYTES;
+        let row10 = base + 10 * (CAM_SHM_SIM_W as usize) * 2;
+        let left_px = u16::from_le_bytes([raw[row10], raw[row10 + 1]]);
+        let right_off = row10 + ((CAM_SHM_SIM_W as usize) - 1) * 2;
+        let right_px = u16::from_le_bytes([raw[right_off], raw[right_off + 1]]);
+        assert_eq!(left_px, xrgb8888_to_rgb565(0xC0C0C0));
+        assert_eq!(right_px, xrgb8888_to_rgb565(0x2B48B8));
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_slot0 && saw_slot1 && last_seq > first_seq,
+        "camera.shm must alternate ping-pong slots and bump frame_seq (slot0={saw_slot0}, slot1={saw_slot1}, seq={first_seq}..{last_seq})"
+    );
+
+    // 4. Switch Camera signal to NoSignal -> EvtCamera broadcast + camera.shm active=0 & unlocked
+    //    with frozen frame_seq (no stale locked frames published).
+    let no_sig = parse_script("camera no-signal\n").expect("parse no-signal");
+    run_actions(&dir, &no_sig, 2000).expect("camera no-signal");
+    let raw_ns1 = fs::read(&cam_path).expect("read camera.shm on NoSignal");
+    assert_eq!(
+        read_u32(&raw_ns1, 4),
+        0,
+        "active must drop to 0 on NoSignal"
+    );
+    assert_eq!(
+        read_u32(&raw_ns1, 36),
+        CAM_SHM_SIGNAL_WARMING,
+        "camera_signal_state must reflect unlocked on NoSignal"
+    );
+    let frozen_seq = read_u32(&raw_ns1, 8);
+    thread::sleep(Duration::from_millis(80));
+    let raw_ns2 = fs::read(&cam_path).expect("read camera.shm after NoSignal dwell");
+    assert_eq!(
+        read_u32(&raw_ns2, 8),
+        frozen_seq,
+        "frame_seq must not advance during NoSignal"
+    );
+    assert_eq!(read_u32(&raw_ns2, 4), 0);
+
+    // Confirm Guest received HalEvent::Camera { signal: NoSignal } over hal.sock.
+    let mut saw_no_sig_ev = false;
+    while let Ok(Some(frame)) = guest.try_recv() {
+        if let HalFrame::Event(HalEvent::Camera { signal, .. }) = frame
+            && signal == CameraSignalState::NoSignal
+        {
+            saw_no_sig_ev = true;
+        }
+    }
+    assert!(
+        saw_no_sig_ev,
+        "Guest must receive EvtCamera(NoSignal) on hal.sock"
+    );
+
+    // 5. Recover to Locked while still in Reverse -> publishing resumes immediately.
+    let locked = parse_script("camera locked\n").expect("parse locked");
+    run_actions(&dir, &locked, 2000).expect("camera locked");
+    let raw_rec = fs::read(&cam_path).expect("read camera.shm after Locked");
+    assert_eq!(read_u32(&raw_rec, 4), 1);
+    assert_eq!(read_u32(&raw_rec, 36), CAM_SHM_SIGNAL_LOCKED);
+    assert!(read_u32(&raw_rec, 8) > frozen_seq);
+
+    // 6. Disengage Reverse -> camera.shm idles (active=0, demand=0).
+    let rev_off = parse_script("reverse off sim\n").expect("parse reverse off");
+    run_actions(&dir, &rev_off, 2000).expect("reverse off");
+    let raw_idle = fs::read(&cam_path).expect("read camera.shm after Reverse off");
+    assert_eq!(read_u32(&raw_idle, 4), 0);
+    assert_eq!(read_u32(&raw_idle, 28), 0);
+    let idle_seq = read_u32(&raw_idle, 8);
+
+    // 7. External demand=1 while Reverse is OFF still triggers live camera.shm publishing.
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&cam_path)
+        .expect("open camera.shm rw");
+    f.seek(SeekFrom::Start(28)).expect("seek demand");
+    f.write_all(&1u32.to_le_bytes()).expect("write demand=1");
+    f.flush().expect("flush demand=1");
+
+    let demand_deadline = Instant::now() + Duration::from_millis(500);
+    let mut demand_seq = idle_seq;
+    while Instant::now() < demand_deadline {
+        let raw = fs::read(&cam_path).expect("read camera.shm under external demand");
+        if read_u32(&raw, 4) == 1 && read_u32(&raw, 8) > idle_seq {
+            demand_seq = read_u32(&raw, 8);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        demand_seq > idle_seq,
+        "setting demand=1 in camera.shm must trigger publishing even when Reverse is off"
+    );
+
+    // Clear external demand=0 -> idles again.
+    f.seek(SeekFrom::Start(28)).expect("seek demand");
+    f.write_all(&0u32.to_le_bytes()).expect("write demand=0");
+    f.flush().expect("flush demand=0");
+    let idle_deadline = Instant::now() + Duration::from_millis(500);
+    let mut returned_idle = false;
+    while Instant::now() < idle_deadline {
+        let raw = fs::read(&cam_path).expect("read camera.shm after clearing demand");
+        if read_u32(&raw, 4) == 0 {
+            returned_idle = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        returned_idle,
+        "clearing demand=0 must return camera.shm to active=0"
+    );
+
+    drop(guest);
+    let _ = fs::remove_dir_all(&dir);
 }

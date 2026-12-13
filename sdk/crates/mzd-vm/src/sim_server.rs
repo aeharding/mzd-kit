@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure API-level `/run/mzd/*` mock server for `mzd-vm` (`PROTOCOL_V1`).
 //!
-//! Implements the normalized `/run/mzd/{state.shm,input.sock,hal.sock,healthy}` contract directly
-//! using `mzd-protocol` single-source-of-truth constants and helpers — with ZERO Mazda hardware
-//! normalization quirks (no VIP SPI framing, no 180 ms VIP reverse debounce, no 500 ms TAU boot
-//! burst filter, no 6 s crank-sag ACC debounce, no LVDS PWM curves).
+//! Implements the normalized `/run/mzd/{state.shm,camera.shm,input.sock,hal.sock,healthy}` contract
+//! directly using `mzd-protocol` single-source-of-truth constants and helpers — with ZERO Mazda
+//! hardware normalization quirks (no VIP SPI framing, no 180 ms VIP reverse debounce, no 500 ms TAU
+//! boot burst filter, no 6 s crank-sag ACC debounce, no LVDS PWM curves).
 //!
 //! Verified in CI against real trace-driven `mzdd-core` by the `mzd-conformance` test suite.
 
+use crate::cam_shm::{CAM_SHM_SIM_FPS_X10, CAM_SHM_SIM_H, CAM_SHM_SIM_W, CameraShmPublisher};
+use crate::render::cached_camera_shm_rgb565;
 use mzd_protocol::{
     AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AckStatus, AudioEqParam, AudioStream,
     BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
-    BluetoothDevice, CameraSignalState, CapabilitySupport, DRM_YIELD_TIMEOUT_MS, DrmYieldReason,
-    GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GuestStorageBacking,
-    GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame,
-    HalHello, HalServer, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
+    BluetoothDevice, CAM_SHM_FILE, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
+    CameraSignalState, CapabilitySupport, DRM_YIELD_TIMEOUT_MS, DrmYieldReason, GUEST_CAP_BOOT_UI,
+    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GuestStorageBacking, GuestStorageInfo,
+    HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalHello,
+    HalServer, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
     INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, IgnitionState, InputKind, InputPhase, InputServer,
     InterlockBlock, MAX_PLAUSIBLE_BATTERY_MV, MzdFlags, MzdInputEvent, NightModePolicy,
     PROMPT_MIN_VOLUME, PowerPhase, ProtocolError, RadioBand, ReverseSource, STATE_SHM_FILE,
@@ -34,6 +37,8 @@ use std::time::Instant;
 
 const MAX_HAL_CLIENTS: usize = 16;
 const MIN_SAFE_BATTERY_MV: u16 = 11_800;
+/// Simulated NTSC Backup Camera publish cadence (`33 ms` ≈ `30 fps`) into `/run/mzd/camera.shm`.
+const CAM_SHM_FRAME_INTERVAL_MS: u64 = 33;
 
 /// Handle to a running virtual CMU `PROTOCOL_V1` API-level mock thread.
 /// Automatically signals clean stop and joins on `Drop`.
@@ -56,12 +61,14 @@ impl SimServerHandle {
         let _ = fs::set_permissions(run_dir, fs::Permissions::from_mode(0o750));
 
         let shm_path = endpoint_path(run_dir, STATE_SHM_FILE);
+        let cam_shm_path = endpoint_path(run_dir, CAM_SHM_FILE);
         let hal_path = endpoint_path(run_dir, HAL_SOCK_FILE);
         let input_path = endpoint_path(run_dir, INPUT_SOCK_FILE);
 
         let st = ApiMockState::new(run_dir.to_path_buf());
         let initial = st.snapshot(0);
         let shm_writer = StateShmWriter::create(&shm_path, &initial)?;
+        let cam_shm = CameraShmPublisher::create(&cam_shm_path)?;
         let hal_server = HalServer::bind(&hal_path)?;
         let input_server = InputServer::bind(&input_path)?;
 
@@ -74,6 +81,7 @@ impl SimServerHandle {
                 run_sim_loop(
                     st,
                     shm_writer,
+                    cam_shm,
                     hal_server,
                     input_server,
                     stop_bg,
@@ -1557,9 +1565,15 @@ impl ApiMockState {
                 self.acc_on = on;
                 self.ignition = ignition;
                 if on {
+                    let was_blank = self.screen_off || self.stealth_dark;
                     self.quiescing = false;
                     self.prewake_active = false;
                     self.stealth_dark = false;
+                    self.screen_off = false;
+                    self.scrim_alpha = 0;
+                    if was_blank {
+                        self.last_wake = Some("acc_on".to_string());
+                    }
                     self.power_hold_active = true;
                     self.power_phase = PowerPhase::Running;
                     out.broadcast.push(self.power_event(now_ms));
@@ -1826,9 +1840,66 @@ fn dispatch_step(
     }
 }
 
+struct CamShmDriverState {
+    prev_reverse: bool,
+    prev_signal: CameraSignalState,
+    publishing: bool,
+    last_publish_ms: Option<u64>,
+}
+
+impl CamShmDriverState {
+    fn new(st: &ApiMockState) -> Self {
+        Self {
+            prev_reverse: st.is_reverse(),
+            prev_signal: st.cam_signal,
+            publishing: false,
+            last_publish_ms: None,
+        }
+    }
+
+    fn sync(&mut self, st: &ApiMockState, cam_shm: &mut CameraShmPublisher, now_ms: u64) {
+        let rev = st.is_reverse();
+        if rev != self.prev_reverse {
+            cam_shm.set_demand(rev);
+            self.prev_reverse = rev;
+        }
+
+        let want_publish = rev || cam_shm.demand() != 0;
+        if st.cam_signal == CameraSignalState::NoSignal {
+            if self.publishing || self.prev_signal != CameraSignalState::NoSignal {
+                cam_shm.set_no_signal();
+                self.publishing = false;
+                self.last_publish_ms = None;
+            }
+        } else if want_publish {
+            let due = !self.publishing
+                || self
+                    .last_publish_ms
+                    .is_none_or(|prev| now_ms.saturating_sub(prev) >= CAM_SHM_FRAME_INTERVAL_MS);
+            if due {
+                cam_shm.publish_rgb565_frame(
+                    cached_camera_shm_rgb565(),
+                    CAM_SHM_SIM_W,
+                    CAM_SHM_SIM_H,
+                    CAM_SHM_SIM_FPS_X10,
+                    CAM_SHM_SIGNAL_LOCKED,
+                );
+                self.publishing = true;
+                self.last_publish_ms = Some(now_ms);
+            }
+        } else if self.publishing || self.prev_signal == CameraSignalState::NoSignal {
+            cam_shm.set_idle(CAM_SHM_SIGNAL_UNKNOWN);
+            self.publishing = false;
+            self.last_publish_ms = None;
+        }
+        self.prev_signal = st.cam_signal;
+    }
+}
+
 fn run_sim_loop(
     mut st: ApiMockState,
     mut shm: StateShmWriter,
+    mut cam_shm: CameraShmPublisher,
     hal_server: HalServer,
     mut input_server: InputServer,
     stop: Arc<AtomicBool>,
@@ -1841,6 +1912,7 @@ fn run_sim_loop(
 
     let mut clients: Vec<ClientSlot> = Vec::new();
     let mut next_cid: u64 = 1;
+    let mut cam_driver = CamShmDriverState::new(&st);
 
     while !stop.load(Ordering::Acquire) {
         let _ = input_server.accept_ready();
@@ -1937,12 +2009,13 @@ fn run_sim_loop(
                 let now_cmd = monotonic_ms();
                 let (ack, mut step) = st.handle_command(cmd, cid, peer_pid, now_cmd);
 
-                // Linearizable contract order: sync `healthy` + `state.shm` strictly BEFORE
-                // sending unicast events or `Ack`, then broadcast events.
+                // Linearizable contract order: sync `healthy` + `state.shm` + `camera.shm` strictly
+                // BEFORE sending unicast events or `Ack`, then broadcast events.
                 if let Some(h) = step.healthy_state.take() {
                     sync_healthy_file(&st.run_dir, h);
                 }
                 shm.publish(&st.snapshot(now_cmd));
+                cam_driver.sync(&st, &mut cam_shm, now_cmd);
 
                 let mut send_failed = false;
                 if let Some(slot) = clients.iter().find(|c| c.id == cid) {
@@ -1989,7 +2062,7 @@ fn run_sim_loop(
             }
         }
 
-        // 3. Advance watchdog / pairing timers on every wakeup tick
+        // 3. Advance watchdog / pairing timers and 30 fps simulated `camera.shm` cadence
         let tick_now = monotonic_ms();
         let tstep = st.tick(tick_now);
         if tstep.healthy_state.is_some() || !tstep.broadcast.is_empty() || !tstep.input.is_empty() {
@@ -2002,6 +2075,7 @@ fn run_sim_loop(
                 tick_now,
             );
         }
+        cam_driver.sync(&st, &mut cam_shm, tick_now);
     }
 }
 
@@ -2018,5 +2092,61 @@ fn err_ack(status: AckStatus, detail: &str) -> HalAck {
         status,
         detail: detail.to_string(),
         persisted: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acc_on_clears_screen_off_and_scrim_set_during_sleep_animation() {
+        let mut st = ApiMockState::new(PathBuf::from("/tmp/mzd-sim-acc-wake-test"));
+
+        // Simulate Guest blanking screen during ACC-Off sleep animation (sets screen_off + scrim=255).
+        let (ack_off, _) = st.handle_command(HalCommand::SetScreenOff { off: true }, 1, None, 100);
+        assert_eq!(ack_off.status, AckStatus::Ok);
+        let _ = st.handle_command(
+            HalCommand::SimInject(SimInject::Acc {
+                on: false,
+                ignition: IgnitionState::Off,
+            }),
+            2,
+            None,
+            120,
+        );
+        let snap_off = st.snapshot(120);
+        assert!(!snap_off.is_acc_on());
+        assert!(snap_off.has_flag(MzdFlags::SCREEN_OFF));
+        assert_eq!(snap_off.scrim_alpha, 255);
+
+        // Turning ACC back On must clear both screen_off and scrim_alpha immediately.
+        let (_, step_on) = st.handle_command(
+            HalCommand::SimInject(SimInject::Acc {
+                on: true,
+                ignition: IgnitionState::Run,
+            }),
+            2,
+            None,
+            200,
+        );
+        let snap_on = st.snapshot(200);
+        assert!(snap_on.is_acc_on());
+        assert!(
+            !snap_on.has_flag(MzdFlags::SCREEN_OFF),
+            "ACC On must clear SCREEN_OFF left set during sleep animation"
+        );
+        assert_eq!(snap_on.scrim_alpha, 0, "ACC On must clear scrim_alpha");
+        assert!(
+            step_on.broadcast.iter().any(|ev| matches!(
+                ev,
+                HalEvent::Display {
+                    screen_off: false,
+                    scrim_alpha: 0,
+                    ..
+                }
+            )),
+            "ACC On must broadcast woke Display event"
+        );
     }
 }

@@ -4,6 +4,7 @@
 //! and native `mzd-vm run --gui`.
 #![forbid(unsafe_code)]
 
+use crate::cam_shm::{CAM_SHM_SIM_H, CAM_SHM_SIM_W, encode_xrgb_to_rgb565_le};
 use crate::png::write_xrgb_png;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use mzd_protocol::{
@@ -646,6 +647,116 @@ fn draw_text_centered(
 // Simulated FMVSS 111 Reverse Camera Test Card & Waiting Splash
 // ---------------------------------------------------------------------------
 
+/// Render the raw simulated Backup Camera scene (7-bar SMPTE color calibration strip, rear-view
+/// pavement gradient, road distance ticks, anti-aliased OEM Gen-1 straight perspective guidelines,
+/// and distance crossbars) with ZERO overlaid HUD text.
+///
+/// Shared between:
+/// - `camera.shm` (`720×480` RGB565 for `CAP_REVERSE_RENDER = 1` Guests like `greenlightd`,
+///   matching raw `mzd-cam` video so the Guest draws its own Reverse HUD cleanly without overlap)
+/// - `cached_reverse_base_frame()` (`800×480` XRGB8888 for `caps = 0` Layer-1 DRM failover, which
+///   adds the `"Backup Camera"` top strip and `"Check surroundings for safety"` bottom banner).
+fn render_raw_camera_scene(fb: &mut [u32], width: usize, height: usize) {
+    let fill_box = |buf: &mut [u32], x: usize, y: usize, rw: usize, rh: usize, color: u32| {
+        let c = color & 0x00FF_FFFF;
+        let x0 = x.min(width);
+        let y0 = y.min(height);
+        let x1 = x.saturating_add(rw).min(width);
+        let y1 = y.saturating_add(rh).min(height);
+        for row in y0..y1 {
+            buf[row * width + x0..row * width + x1].fill(c);
+        }
+    };
+
+    // Full-width 7-bar SMPTE color calibration strip (spans cleanly edge-to-edge 0..width)
+    let bars: [u32; 7] = [
+        0xC0C0C0, 0xC4B428, 0x26B4BC, 0x28A83C, 0xA830A8, 0xB82E2E, 0x2B48B8,
+    ];
+    for (i, &col) in bars.iter().enumerate() {
+        let x0 = (i * width) / bars.len();
+        let x1 = ((i + 1) * width) / bars.len();
+        fill_box(fb, x0, 0, x1 - x0, 168.min(height), col);
+    }
+
+    // Lower simulated rear-view pavement gradient with subtle horizon divider
+    fill_box(fb, 0, 168, width, 2, 0x10141C);
+    for y in 170..height {
+        let t = (y - 170) as u32;
+        let denom = height.saturating_sub(170).max(1) as u32;
+        let shade = 26 + (t * 34 / denom);
+        let row_col = (shade << 16) | ((shade + 3) << 8) | (shade + 8);
+        fill_box(fb, 0, y, width, 1, row_col);
+    }
+
+    // Subtle road distance ticks
+    let tick_margin = (width * 120) / CMU_W;
+    for &dy in &[220usize, 285, 365] {
+        if dy + 2 <= height && width > tick_margin * 2 {
+            fill_box(fb, tick_margin, dy, width - tick_margin * 2, 2, 0x454D5C);
+        }
+    }
+
+    // Static straight OEM Gen-1 perspective guidelines (Red = close, Yellow = mid, Green = far),
+    // smoothly anti-aliased along horizontal edges so rails have zero stair-stepping.
+    let cx = (width as f32) * 0.5;
+    let x_scale = (width as f32) / (CMU_W as f32);
+    let rail_half_w = 3.5 * x_scale;
+    for y in 211usize..=444.min(height.saturating_sub(1)) {
+        let step = 445 - y;
+        let frac = step as f32 / 234.0;
+        let half_w = (275.0 - frac * 150.0) * x_scale;
+        let col = if frac < 0.30 {
+            0xE53935 // Red danger zone (< 0.5 m)
+        } else if frac < 0.65 {
+            0xFBC02D // Yellow caution zone (~1.0 m)
+        } else {
+            0x43A047 // Green guidance zone (~2.0 m)
+        };
+        let row_off = y * width;
+        for side in [-1.0f32, 1.0f32] {
+            let center_x = cx + side * half_w;
+            let px0 = (center_x - rail_half_w - 1.5).floor().max(0.0) as usize;
+            let px1 = ((center_x + rail_half_w + 1.5).ceil() as usize).min(width);
+            for px in px0..px1 {
+                let d = (px as f32 + 0.5 - center_x).abs() - rail_half_w;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov >= 1.0 {
+                    fb[row_off + px] = col;
+                } else if cov > 0.0 {
+                    fb[row_off + px] = blend_xrgb(fb[row_off + px], col, (cov * 255.0 + 0.5) as u8);
+                }
+            }
+        }
+    }
+
+    // Static horizontal zone crossbars at 0.5 m (red) and 1.2 m (yellow)
+    let draw_crossbar = |buf: &mut [u32], frac: f32, col: u32| {
+        let y = (445.0 - frac * 234.0).round() as usize;
+        let half_w = (275.0 - frac * 150.0) * x_scale;
+        let x0 = (cx - half_w).round().clamp(0.0, (width - 1) as f32) as usize;
+        let x1 = (cx + half_w).round().clamp(0.0, (width - 1) as f32) as usize;
+        if x1 > x0 {
+            fill_box(buf, x0, y, x1 - x0, 4, col);
+        }
+    };
+    draw_crossbar(fb, 0.28, 0xE53935);
+    draw_crossbar(fb, 0.63, 0xFBC02D);
+}
+
+/// Pre-rendered raw `720×480` little-endian `RGB565` simulated Backup Camera frame (`691,200 B`)
+/// published into `/run/mzd/camera.shm` for `CAP_REVERSE_RENDER = 1` Guests (zero HUD text baked
+/// in, matching real `mzd-cam` raw camera video + OEM static etched guidelines).
+pub fn cached_camera_shm_rgb565() -> &'static [u8] {
+    static CAM_RGB565: OnceLock<Vec<u8>> = OnceLock::new();
+    CAM_RGB565.get_or_init(|| {
+        let w = CAM_SHM_SIM_W as usize;
+        let h = CAM_SHM_SIM_H as usize;
+        let mut fb = vec![0u32; w * h];
+        render_raw_camera_scene(&mut fb, w, h);
+        encode_xrgb_to_rgb565_le(&fb)
+    })
+}
+
 /// Static pre-rendered `800×480` Reverse Camera base frame (7-bar SMPTE strip, pavement gradient,
 /// road distance ticks, anti-aliased OEM Gen-1 straight guidelines, crossbars, bottom safety
 /// banner, and left `"Backup Camera"` HUD). Cached once so live steering slider drags reduce to
@@ -654,75 +765,7 @@ fn cached_reverse_base_frame() -> &'static [u32] {
     static BASE: OnceLock<Vec<u32>> = OnceLock::new();
     BASE.get_or_init(|| {
         let mut fb = vec![0u32; CMU_W * CMU_H];
-
-        // Full-width 7-bar SMPTE color calibration strip (spans cleanly edge-to-edge 0..800 px)
-        let bars: [u32; 7] = [
-            0xC0C0C0, 0xC4B428, 0x26B4BC, 0x28A83C, 0xA830A8, 0xB82E2E, 0x2B48B8,
-        ];
-        for (i, &col) in bars.iter().enumerate() {
-            let x0 = (i * CMU_W) / bars.len();
-            let x1 = ((i + 1) * CMU_W) / bars.len();
-            fill_rect(&mut fb, x0, 44, x1 - x0, 124, col);
-        }
-
-        // Lower simulated rear-view pavement gradient with subtle horizon divider
-        fill_rect(&mut fb, 0, 168, CMU_W, 2, 0x10141C);
-        for y in 170..CMU_H {
-            let t = (y - 170) as u32;
-            let shade = 26 + (t * 34 / 310);
-            let row_col = (shade << 16) | ((shade + 3) << 8) | (shade + 8);
-            fill_rect(&mut fb, 0, y, CMU_W, 1, row_col);
-        }
-        // Subtle road distance ticks
-        for &dy in &[220usize, 285, 365] {
-            fill_rect(&mut fb, 120, dy, CMU_W - 240, 2, 0x454D5C);
-        }
-
-        // Static straight OEM Gen-1 perspective guidelines (Red = close, Yellow = mid, Green = far),
-        // smoothly anti-aliased along horizontal edges so rails have zero stair-stepping.
-        const CX: f32 = (CMU_W as f32) * 0.5;
-        const RAIL_HALF_W: f32 = 3.5;
-        for y in 211usize..=444 {
-            let step = 445 - y;
-            let frac = step as f32 / 234.0;
-            let half_w = 275.0 - frac * 150.0;
-            let col = if frac < 0.30 {
-                0xE53935 // Red danger zone (< 0.5 m)
-            } else if frac < 0.65 {
-                0xFBC02D // Yellow caution zone (~1.0 m)
-            } else {
-                0x43A047 // Green guidance zone (~2.0 m)
-            };
-            let row_off = y * CMU_W;
-            for side in [-1.0f32, 1.0f32] {
-                let center_x = CX + side * half_w;
-                let px0 = (center_x - RAIL_HALF_W - 1.5).floor().max(0.0) as usize;
-                let px1 = ((center_x + RAIL_HALF_W + 1.5).ceil() as usize).min(CMU_W);
-                for px in px0..px1 {
-                    let d = (px as f32 + 0.5 - center_x).abs() - RAIL_HALF_W;
-                    let cov = (0.5 - d).clamp(0.0, 1.0);
-                    if cov >= 1.0 {
-                        fb[row_off + px] = col;
-                    } else if cov > 0.0 {
-                        fb[row_off + px] =
-                            blend_xrgb(fb[row_off + px], col, (cov * 255.0 + 0.5) as u8);
-                    }
-                }
-            }
-        }
-
-        // Static horizontal zone crossbars at 0.5 m (red) and 1.2 m (yellow)
-        let draw_crossbar = |buf: &mut [u32], frac: f32, col: u32| {
-            let y = (445.0 - frac * 234.0).round() as usize;
-            let half_w = 275.0 - frac * 150.0;
-            let x0 = (CX - half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
-            let x1 = (CX + half_w).round().clamp(0.0, (CMU_W - 1) as f32) as usize;
-            if x1 > x0 {
-                fill_rect(buf, x0, y, x1 - x0, 4, col);
-            }
-        };
-        draw_crossbar(&mut fb, 0.28, 0xE53935);
-        draw_crossbar(&mut fb, 0.63, 0xFBC02D);
+        render_raw_camera_scene(&mut fb, CMU_W, CMU_H);
 
         // Top dark HUD strip (static left badge & title; right telemetry drawn per frame)
         fill_rect(&mut fb, 0, 0, CMU_W, 44, 0x10141C);
@@ -1109,6 +1152,25 @@ mod tests {
             right_start - left_end >= 60.0,
             "Reverse HUD labels too close: left_end={left_end:.1}, right_start={right_start:.1}"
         );
+    }
+
+    #[test]
+    fn cached_camera_shm_rgb565_matches_720x480_smpte_and_guidelines() {
+        use crate::cam_shm::{CAM_SHM_SIM_FRAME_BYTES, xrgb8888_to_rgb565};
+        let bytes = cached_camera_shm_rgb565();
+        assert_eq!(bytes.len(), CAM_SHM_SIM_FRAME_BYTES);
+        let px_at = |x: usize, y: usize| -> u16 {
+            let off = (y * (CAM_SHM_SIM_W as usize) + x) * 2;
+            u16::from_le_bytes([bytes[off], bytes[off + 1]])
+        };
+        // Full-width SMPTE strip starts cleanly at top edge (no dark HUD bar baked in).
+        assert_eq!(px_at(0, 10), xrgb8888_to_rgb565(0xC0C0C0));
+        assert_eq!(
+            px_at((CAM_SHM_SIM_W as usize) - 1, 10),
+            xrgb8888_to_rgb565(0x2B48B8)
+        );
+        // Bottom row is clean pavement gradient (no yellow banner text baked in).
+        assert_ne!(px_at(360, 470), xrgb8888_to_rgb565(0xF5D042));
     }
 
     #[test]

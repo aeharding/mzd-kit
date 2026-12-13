@@ -6,6 +6,7 @@
 //! exporting the exact `MZD_RUN_DIR` / `MZD_GUEST_ID` / `MZD_GUEST_DIR` / `MZD_DRM_DEVICE`
 //! environment contract that guests receive on real car hardware.
 
+pub mod cam_shm;
 pub mod docker;
 #[cfg(feature = "gui")]
 pub mod gui;
