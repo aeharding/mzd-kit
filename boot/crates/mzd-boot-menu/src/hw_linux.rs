@@ -2005,6 +2005,7 @@ mod linux_hw {
         fd: RawFd,
         restore_flags: Option<c_int>,
         orig_termios: Option<Termios>,
+        is_tty: bool,
         decoder: BenchStdinDecoder,
         eof: bool,
     }
@@ -2034,6 +2035,7 @@ mod linux_hw {
                     fd,
                     restore_flags: None,
                     orig_termios: None,
+                    is_tty: false,
                     decoder: BenchStdinDecoder::new(),
                     eof: true,
                 };
@@ -2041,13 +2043,16 @@ mod linux_hw {
 
             let mut tio = Termios::default();
             // SAFETY: Valid Termios pointer; non-TTY fds (pipes/devnull) cleanly return -1 ENOTTY.
-            let orig_termios = if unsafe { tcgetattr(fd, &mut tio) } == 0 {
+            let is_tty = unsafe { tcgetattr(fd, &mut tio) } == 0;
+            let orig_termios = if is_tty {
                 let orig = tio;
                 // Disable kernel CR/NL translation so `\r\n` reaches BenchStdinDecoder intact
                 // (instead of `ICRNL` turning `\r\n` into `\n\n` and double-firing OkPress!).
+                // Keep `VMIN = 1, VTIME = 0` so Linux `n_tty_read()` with `O_NONBLOCK` returns
+                // `-1 EAGAIN` (never `0`) when the TTY buffer is empty.
                 tio.c_iflag &= !(INLCR | IGNCR | ICRNL);
                 tio.c_lflag &= !(ICANON | ECHO | ECHONL);
-                tio.c_cc[VMIN] = 0;
+                tio.c_cc[VMIN] = 1;
                 tio.c_cc[VTIME] = 0;
                 // SAFETY: Valid fd and modified copy of retrieved Termios (c_oflag preserved).
                 if unsafe { tcsetattr(fd, TCSANOW, &tio) } == 0 {
@@ -2063,6 +2068,7 @@ mod linux_hw {
                 fd,
                 restore_flags,
                 orig_termios,
+                is_tty,
                 decoder: BenchStdinDecoder::new(),
                 eof: false,
             }
@@ -2083,7 +2089,11 @@ mod linux_hw {
                             break;
                         }
                     } else if n == 0 {
-                        self.eof = true;
+                        // Only latch permanent EOF on non-TTY streams (pipes / `/dev/null`).
+                        // Never latch permanent EOF on a live serial TTY.
+                        if !self.is_tty {
+                            self.eof = true;
+                        }
                         break;
                     } else {
                         match std::io::Error::last_os_error().raw_os_error() {
@@ -2725,13 +2735,14 @@ mod tests {
             .expect("open PTY slave");
         let slave_fd = slave_file.as_raw_fd();
 
-        // Seed realistic Linux serial console defaults (ICRNL + ICANON + ECHO)
+        // Seed realistic Linux serial console defaults (ICRNL + ICANON + ECHO) with distinct
+        // VMIN/VTIME so Drop restoration proves VMIN=1/VTIME=0 are genuinely undone.
         let mut orig_tio = linux_hw::Termios::default();
         assert_eq!(unsafe { tcgetattr(slave_fd, &mut orig_tio) }, 0);
         orig_tio.c_iflag |= linux_hw::ICRNL;
         orig_tio.c_lflag |= linux_hw::ICANON | linux_hw::ECHO;
-        orig_tio.c_cc[linux_hw::VMIN] = 1;
-        orig_tio.c_cc[linux_hw::VTIME] = 0;
+        orig_tio.c_cc[linux_hw::VMIN] = 0;
+        orig_tio.c_cc[linux_hw::VTIME] = 2;
         assert_eq!(
             unsafe { tcsetattr(slave_fd, linux_hw::TCSANOW, &orig_tio) },
             0
@@ -2744,7 +2755,8 @@ mod tests {
         {
             let mut guard = linux_hw::BenchStdinGuard::enter_fd(slave_fd);
 
-            // Active TTY must have INLCR/IGNCR/ICRNL and ICANON/ECHO/ECHONL cleared, c_oflag intact
+            // Active TTY must have INLCR/IGNCR/ICRNL and ICANON/ECHO/ECHONL cleared, c_oflag intact,
+            // and VMIN=1/VTIME=0 so empty O_NONBLOCK reads return EAGAIN (never 0 EOF).
             let mut raw_tio = linux_hw::Termios::default();
             assert_eq!(unsafe { tcgetattr(slave_fd, &mut raw_tio) }, 0);
             assert_eq!(
@@ -2756,28 +2768,38 @@ mod tests {
                 0
             );
             assert_eq!(raw_tio.c_oflag, orig_tio.c_oflag);
-            assert_eq!(raw_tio.c_cc[linux_hw::VMIN], 0);
+            assert_eq!(raw_tio.c_cc[linux_hw::VMIN], 1);
             assert_eq!(raw_tio.c_cc[linux_hw::VTIME], 0);
 
-            // Real PTY CRLF (`\r\n`) MUST arrive as `\r\n` (not `\n\n`) and emit EXACTLY ONE OkPress!
-            let payload = b"\r\n";
+            // Regression: polling an EMPTY PTY first must return cleanly without latching EOF!
+            let mut events = Vec::new();
+            let t0 = Instant::now();
+            for tick in 0..3u64 {
+                guard.poll(&mut events, t0 + Duration::from_millis(tick * 16));
+                assert!(events.is_empty());
+                assert!(!guard.is_eof());
+            }
+
+            // Subsequent `j\r\n` over real PTY MUST decode cleanly to `[RotateCw, OkPress]`
+            // (both post-empty-poll input AND single-OkPress CRLF dedup)!
+            let payload = b"j\r\n";
             assert_eq!(
                 unsafe { write(master_fd, payload.as_ptr() as *const c_void, payload.len()) },
                 payload.len() as isize
             );
-            let mut events = Vec::new();
-            let t0 = Instant::now();
+            let t1 = t0 + Duration::from_millis(60);
             for _ in 0..10 {
-                guard.poll(&mut events, t0);
-                if !events.is_empty() {
+                guard.poll(&mut events, t1);
+                if events.len() >= 2 {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            // Poll once more after a brief settle to ensure no delayed second OkPress arrives
+            // Poll once more after a brief settle to ensure no delayed duplicate OkPress arrives
             std::thread::sleep(Duration::from_millis(5));
-            guard.poll(&mut events, t0 + Duration::from_millis(5));
-            assert_eq!(events, vec![MenuInput::OkPress]);
+            guard.poll(&mut events, t1 + Duration::from_millis(5));
+            assert_eq!(events, vec![MenuInput::RotateCw, MenuInput::OkPress]);
+            assert!(!guard.is_eof());
         }
 
         // Drop MUST restore exact original c_iflag (including ICRNL), c_lflag, c_cc, and blocking flags!
