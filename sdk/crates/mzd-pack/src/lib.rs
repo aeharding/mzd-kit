@@ -32,9 +32,13 @@ use mzd_boot_kexec::sha256::{Digest, Sha256};
 use option_a2_ffx00::cpio::{
     CPIO_MODE_REG_EXEC, CPIO_MODE_REG_RO, CpioEntry, build_newc_archive, concat_pad_len,
 };
+use option_a2_ffx00::tar_stream::{
+    TarTreePolicy, archive_dir_to_tar_with_policy, validate_tar_file_header,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -68,6 +72,12 @@ pub struct PackOptions {
     pub layer_overrides: BTreeMap<String, PathBuf>,
     pub out_dir: PathBuf,
     pub format: OutputFormat,
+    /// Optional OS rootfs directory archived into `<live-usb>/rootfs.tar` (`TarTreePolicy::OsRootfs`)
+    /// so a single plain FAT32 USB stick carries both Live-USB `Try` and Path A `Install` payloads.
+    pub rootfs_dir: Option<PathBuf>,
+    /// Optional prebuilt POSIX USTAR `rootfs.tar` staged directly into `<live-usb>/rootfs.tar`.
+    /// Mutually exclusive with `rootfs_dir`.
+    pub rootfs_tar: Option<PathBuf>,
     pub allow_host_binary: bool,
     pub allow_bench_cmdline: bool,
 }
@@ -85,6 +95,8 @@ pub struct PackReport {
     pub final_initramfs_bytes: usize,
     pub zimage_bytes: usize,
     pub dtb_bytes: usize,
+    pub rootfs_tar_bytes: Option<u64>,
+    pub rootfs_tar_sha256: Option<Digest>,
     pub elapsed: Duration,
     pub live_usb_dir: Option<PathBuf>,
     pub split_toob_dir: Option<PathBuf>,
@@ -893,9 +905,123 @@ fn write_sha256sums(dir: &Path, files: &[(&str, Digest)]) -> Result<(), PackErro
     write_file_strict(&dir.join("SHA256SUMS"), lines.as_bytes())
 }
 
+fn stream_sha256_file(path: &Path) -> Result<(u64, Digest), PackError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| PackError::Io(format!("stat {}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(PackError::Safety(format!(
+            "refusing non-regular or symlink path: {}",
+            path.display()
+        )));
+    }
+    let mut src =
+        fs::File::open(path).map_err(|e| PackError::Io(format!("open {}: {e}", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = src
+            .read(&mut buf)
+            .map_err(|e| PackError::Io(format!("read {}: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((total, hasher.finalize()))
+}
+
+fn stream_copy_regular_hashed(
+    src_path: &Path,
+    dst_path: &Path,
+) -> Result<(u64, Digest), PackError> {
+    if matches!(fs::symlink_metadata(dst_path), Ok(meta) if meta.file_type().is_symlink()) {
+        return Err(PackError::Safety(format!(
+            "refusing to overwrite symlink: {}",
+            dst_path.display()
+        )));
+    }
+    let mut src = fs::File::open(src_path)
+        .map_err(|e| PackError::Io(format!("open {}: {e}", src_path.display())))?;
+    let tmp_path = dst_path.with_extension(format!("tar.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+    let mut dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| PackError::Io(format!("create {}: {e}", tmp_path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = src
+            .read(&mut buf)
+            .map_err(|e| PackError::Io(format!("read {}: {e}", src_path.display())))?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n]).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            PackError::Io(format!("write {}: {e}", tmp_path.display()))
+        })?;
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    dst.sync_all().map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        PackError::Io(format!("fsync {}: {e}", tmp_path.display()))
+    })?;
+    drop(dst);
+    fs::rename(&tmp_path, dst_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        PackError::Io(format!("rename -> {}: {e}", dst_path.display()))
+    })?;
+    Ok((total, hasher.finalize()))
+}
+
+fn lookup_sha256sums_digest(dir: &Path, rel: &str) -> Result<Option<Digest>, PackError> {
+    let sums_path = dir.join("SHA256SUMS");
+    if !sums_path.exists() {
+        return Ok(None);
+    }
+    let raw = read_regular_no_symlink(&sums_path, 64 * 1024)?;
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| PackError::Integrity("SHA256SUMS is not UTF-8".to_string()))?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(hex), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if name.trim_start_matches('*').trim_start_matches("./") == rel {
+            let d = Digest::from_hex(hex).map_err(|e| {
+                PackError::Integrity(format!("invalid SHA256SUMS entry for `{rel}`: {e}"))
+            })?;
+            return Ok(Some(d));
+        }
+    }
+    Ok(None)
+}
+
 /// Execute the full zero-kernel-compile guest pack pipeline.
 pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
     let t0 = Instant::now();
+    if opts.rootfs_dir.is_some() && opts.rootfs_tar.is_some() {
+        return Err(PackError::Safety(
+            "--rootfs-dir and --rootfs-tar are mutually exclusive".to_string(),
+        ));
+    }
+    if (opts.rootfs_dir.is_some() || opts.rootfs_tar.is_some())
+        && opts.format == OutputFormat::SplitToob
+    {
+        return Err(PackError::Safety(
+            "--rootfs-dir / --rootfs-tar require --format live-usb or --format both".to_string(),
+        ));
+    }
     let guest_raw = read_regular_no_symlink(&opts.guest_manifest_path, 64 * 1024)?;
     let guest_text = std::str::from_utf8(&guest_raw)
         .map_err(|_| PackError::Integrity("mzd-guest.toml is not valid UTF-8".to_string()))?;
@@ -949,6 +1075,8 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
     let mut live_usb_dir = None;
     let mut split_toob_dir = None;
     let mut verified_manifest = None;
+    let mut rootfs_tar_bytes = None;
+    let mut rootfs_tar_sha256 = None;
 
     if matches!(opts.format, OutputFormat::LiveUsb | OutputFormat::Both) {
         let usb_dir = if opts.format == OutputFormat::Both {
@@ -1021,6 +1149,43 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         ];
         if let Some((ko_name, ko_sha)) = kexec_staged {
             sum_entries.push((ko_name, ko_sha));
+        }
+        if let Some(ref rf_dir) = opts.rootfs_dir {
+            let meta = fs::symlink_metadata(rf_dir)
+                .map_err(|e| PackError::Io(format!("stat {}: {e}", rf_dir.display())))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(PackError::Safety(format!(
+                    "--rootfs-dir {} must be a real non-symlink directory",
+                    rf_dir.display()
+                )));
+            }
+            let dst_tar = usb_dir.join("rootfs.tar");
+            let rep = archive_dir_to_tar_with_policy(
+                rf_dir,
+                &dst_tar,
+                TarTreePolicy::OsRootfs,
+                |_, _| {},
+            )
+            .map_err(|e| PackError::Safety(format!("archive rootfs.tar failed: {e}")))?;
+            if rep.file_count == 0 {
+                let _ = fs::remove_file(&dst_tar);
+                return Err(PackError::Safety(format!(
+                    "--rootfs-dir {} contains zero regular files",
+                    rf_dir.display()
+                )));
+            }
+            let rf_sha = Digest(rep.tar_sha256.0);
+            rootfs_tar_bytes = Some(rep.tar_bytes);
+            rootfs_tar_sha256 = Some(rf_sha);
+            sum_entries.push(("rootfs.tar", rf_sha));
+        } else if let Some(ref rf_tar) = opts.rootfs_tar {
+            validate_tar_file_header(rf_tar)
+                .map_err(|e| PackError::Safety(format!("invalid --rootfs-tar: {e}")))?;
+            let dst_tar = usb_dir.join("rootfs.tar");
+            let (sz, rf_sha) = stream_copy_regular_hashed(rf_tar, &dst_tar)?;
+            rootfs_tar_bytes = Some(sz);
+            rootfs_tar_sha256 = Some(rf_sha);
+            sum_entries.push(("rootfs.tar", rf_sha));
         }
         write_sha256sums(&usb_dir, &sum_entries)?;
         live_usb_dir = Some(usb_dir);
@@ -1097,6 +1262,8 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         final_initramfs_bytes: final_initramfs.len(),
         zimage_bytes: base.zimage.len(),
         dtb_bytes: base.dtb.len(),
+        rootfs_tar_bytes,
+        rootfs_tar_sha256,
         elapsed: t0.elapsed(),
         live_usb_dir,
         split_toob_dir,
@@ -1221,6 +1388,19 @@ pub fn verify_live_usb_dir(dir: &Path) -> Result<LiveUsbManifest, PackError> {
             return Err(PackError::Integrity(
                 "kexec_module SHA-256 mismatch".to_string(),
             ));
+        }
+    }
+    for rel in ["rootfs.tar", "boot/rootfs.tar"] {
+        let tar_path = dir.join(rel);
+        if fs::symlink_metadata(&tar_path).is_ok() {
+            validate_tar_file_header(&tar_path)
+                .map_err(|e| PackError::Integrity(format!("invalid {rel}: {e}")))?;
+            if let Some(expected) = lookup_sha256sums_digest(dir, rel)? {
+                let (_, actual) = stream_sha256_file(&tar_path)?;
+                if actual != expected {
+                    return Err(PackError::Integrity(format!("{rel} SHA-256 mismatch")));
+                }
+            }
         }
     }
     Ok(manifest)

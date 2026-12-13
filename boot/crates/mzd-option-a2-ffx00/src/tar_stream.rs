@@ -27,6 +27,109 @@ use std::path::{Component, Path, PathBuf};
 const TAR_BLOCK: usize = 512;
 const IO_CHUNK: usize = 64 * 1024;
 const MAX_LONG_NAME_BYTES: usize = 4096;
+const MAX_PAX_HEADER_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Default)]
+struct PaxOverrides {
+    path: Option<String>,
+    linkpath: Option<String>,
+    size: Option<u64>,
+}
+
+/// Parse a POSIX.1-2001 PAX extended header payload (`<len> <key>=<value>\n`), extracting
+/// optional `path`, `linkpath`, and `size` overrides while ignoring benign metadata keys.
+fn parse_pax_records(raw: &[u8]) -> Result<PaxOverrides, OptionA2Error> {
+    let mut out = PaxOverrides::default();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let rest = &raw[pos..];
+        let Some(sp) = rest.iter().position(|&b| b == b' ') else {
+            return Err(OptionA2Error::InvalidInput(
+                "malformed PAX header record (missing length space)".to_string(),
+            ));
+        };
+        let len_str = std::str::from_utf8(&rest[..sp])
+            .map_err(|_| OptionA2Error::InvalidInput("non-UTF-8 PAX record length".to_string()))?;
+        let rec_len: usize = len_str
+            .parse()
+            .map_err(|_| OptionA2Error::InvalidInput(format!("invalid PAX length `{len_str}`")))?;
+        if rec_len <= sp + 2 || rec_len > rest.len() {
+            return Err(OptionA2Error::InvalidInput(format!(
+                "out-of-bounds PAX record length {rec_len}"
+            )));
+        }
+        let body = &rest[sp + 1..rec_len];
+        if !body.ends_with(b"\n") {
+            return Err(OptionA2Error::InvalidInput(
+                "PAX record missing trailing newline".to_string(),
+            ));
+        }
+        let kv = &body[..body.len() - 1];
+        if let Some(eq) = kv.iter().position(|&b| b == b'=') {
+            let key = &kv[..eq];
+            let val = &kv[eq + 1..];
+            match key {
+                b"path" => {
+                    let s = std::str::from_utf8(val).map_err(|_| {
+                        OptionA2Error::InvalidInput("non-UTF-8 PAX path".to_string())
+                    })?;
+                    out.path = Some(s.to_string());
+                }
+                b"linkpath" => {
+                    let s = std::str::from_utf8(val).map_err(|_| {
+                        OptionA2Error::InvalidInput("non-UTF-8 PAX linkpath".to_string())
+                    })?;
+                    out.linkpath = Some(s.to_string());
+                }
+                b"size" => {
+                    let s = std::str::from_utf8(val).map_err(|_| {
+                        OptionA2Error::InvalidInput("non-UTF-8 PAX size".to_string())
+                    })?;
+                    let sz: u64 = s.parse().map_err(|_| {
+                        OptionA2Error::InvalidInput(format!("invalid PAX size `{s}`"))
+                    })?;
+                    out.size = Some(sz);
+                }
+                _ => {}
+            }
+        }
+        pos += rec_len;
+    }
+    Ok(out)
+}
+
+/// Fail-closed preflight check verifying `tar_path` is a regular non-symlink non-empty file whose
+/// leading 512-byte header passes POSIX tar header checksum validation.
+pub fn validate_tar_file_header(tar_path: &Path) -> Result<u64, OptionA2Error> {
+    let meta = fs::symlink_metadata(tar_path)
+        .map_err(|e| OptionA2Error::Io(format!("lstat {}: {e}", tar_path.display())))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "tar archive {} must be a regular non-symlink file",
+            tar_path.display()
+        )));
+    }
+    if meta.len() < (TAR_BLOCK as u64) || !meta.len().is_multiple_of(TAR_BLOCK as u64) {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "tar archive {} length {} is not a non-empty 512-byte multiple",
+            tar_path.display(),
+            meta.len()
+        )));
+    }
+    let mut f = File::open(tar_path)
+        .map_err(|e| OptionA2Error::Io(format!("open {}: {e}", tar_path.display())))?;
+    let mut hdr = [0u8; TAR_BLOCK];
+    f.read_exact(&mut hdr)
+        .map_err(|e| OptionA2Error::Io(format!("read header {}: {e}", tar_path.display())))?;
+    if hdr.iter().all(|&b| b == 0) {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "tar archive {} is empty (leading zero block)",
+            tar_path.display()
+        )));
+    }
+    verify_tar_header_checksum(&hdr)?;
+    Ok(meta.len())
+}
 
 /// Validation policy controlling symlink targets and device nodes during tar streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -855,6 +958,7 @@ where
     let mut io_buf = vec![0u8; IO_CHUNK];
     let mut pending_long_name: Option<String> = None;
     let mut pending_long_link: Option<String> = None;
+    let mut pending_pax_size: Option<u64> = None;
     let mut deferred_dir_modes: BTreeMap<PathBuf, u32> = BTreeMap::new();
     let mut extracted_files = 0u64;
     let mut extracted_bytes = 0u64;
@@ -869,23 +973,23 @@ where
         }
         verify_tar_header_checksum(&hdr)?;
         let typeflag = hdr[156];
-        let size = parse_octal(&hdr[124..136])?;
+        let hdr_size = parse_octal(&hdr[124..136])?;
         let mode = (parse_octal(&hdr[100..108])? as u32) & 0o777;
 
         // GNU LongName ('L') / LongLink ('K') metadata records
         if typeflag == b'L' || typeflag == b'K' {
-            if size == 0 || size as usize > MAX_LONG_NAME_BYTES {
+            if hdr_size == 0 || hdr_size as usize > MAX_LONG_NAME_BYTES {
                 return Err(OptionA2Error::InvalidInput(format!(
-                    "invalid GNU long-link length {size}"
+                    "invalid GNU long-link length {hdr_size}"
                 )));
             }
-            let mut raw = vec![0u8; size as usize];
+            let mut raw = vec![0u8; hdr_size as usize];
             if !reader.read_exact_hashed(&mut raw)? {
                 return Err(OptionA2Error::IntegrityMismatch(
                     "truncated GNU long-link payload".to_string(),
                 ));
             }
-            reader.skip_zero_pad(size)?;
+            reader.skip_zero_pad(hdr_size)?;
             let s = parse_cstr(&raw)?;
             if typeflag == b'L' {
                 pending_long_name = Some(s);
@@ -895,6 +999,36 @@ where
             continue;
         }
 
+        // POSIX.1-2001 PAX extended ('x') and global ('g') headers (produced by macOS bsdtar / GNU tar)
+        if typeflag == b'x' || typeflag == b'g' {
+            if hdr_size as usize > MAX_PAX_HEADER_BYTES {
+                return Err(OptionA2Error::InvalidInput(format!(
+                    "PAX extended header exceeds limit ({hdr_size} > {MAX_PAX_HEADER_BYTES})"
+                )));
+            }
+            let mut raw = vec![0u8; hdr_size as usize];
+            if hdr_size > 0 && !reader.read_exact_hashed(&mut raw)? {
+                return Err(OptionA2Error::IntegrityMismatch(
+                    "truncated PAX extended header payload".to_string(),
+                ));
+            }
+            reader.skip_zero_pad(hdr_size)?;
+            if typeflag == b'x' {
+                let pax = parse_pax_records(&raw)?;
+                if let Some(p) = pax.path {
+                    pending_long_name = Some(p);
+                }
+                if let Some(l) = pax.linkpath {
+                    pending_long_link = Some(l);
+                }
+                if let Some(sz) = pax.size {
+                    pending_pax_size = Some(sz);
+                }
+            }
+            continue;
+        }
+
+        let size = pending_pax_size.take().unwrap_or(hdr_size);
         let raw_name = if let Some(ln) = pending_long_name.take() {
             ln
         } else {
@@ -966,6 +1100,49 @@ where
                 let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(mode));
                 extracted_files += 1;
             }
+            b'1' if policy == TarTreePolicy::OsRootfs => {
+                // Hardlink strictly contained within dst_dir (OsRootfs only).
+                if size != 0 {
+                    return Err(OptionA2Error::InvalidInput(format!(
+                        "hardlink `{raw_name}` has non-zero payload size {size}"
+                    )));
+                }
+                let link_rel = validate_extract_relpath(&raw_link)?;
+                if link_rel.as_os_str().is_empty() {
+                    return Err(OptionA2Error::InvalidInput(format!(
+                        "hardlink `{raw_name}` has empty target"
+                    )));
+                }
+                ensure_no_symlink_ancestors(dst_dir, &link_rel)?;
+                let link_target = dst_dir.join(&link_rel);
+                let tgt_meta = fs::symlink_metadata(&link_target).map_err(|e| {
+                    OptionA2Error::InvalidInput(format!(
+                        "hardlink `{raw_name}` target `{}` missing: {e}",
+                        link_rel.display()
+                    ))
+                })?;
+                if tgt_meta.file_type().is_symlink() || !tgt_meta.file_type().is_file() {
+                    return Err(OptionA2Error::InvalidInput(format!(
+                        "hardlink `{raw_name}` target `{}` is not a regular file",
+                        link_rel.display()
+                    )));
+                }
+                if let Some(p) = target_path.parent() {
+                    fs::create_dir_all(p)
+                        .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", p.display())))?;
+                }
+                if fs::symlink_metadata(&target_path).is_ok() {
+                    let _ = fs::remove_file(&target_path);
+                }
+                fs::hard_link(&link_target, &target_path).map_err(|e| {
+                    OptionA2Error::Io(format!(
+                        "hard_link {} -> {}: {e}",
+                        target_path.display(),
+                        link_target.display()
+                    ))
+                })?;
+                extracted_files += 1;
+            }
             b'2' => {
                 validate_symlink_for_policy(&rel, &raw_link, policy)?;
                 if let Some(p) = target_path.parent() {
@@ -981,6 +1158,14 @@ where
                         target_path.display()
                     ))
                 })?;
+            }
+            b'3' | b'4' | b'6' if policy == TarTreePolicy::OsRootfs => {
+                // Skip static char/block/FIFO nodes in OS rootfs tars (devtmpfs populates /dev at boot).
+                if size != 0 {
+                    return Err(OptionA2Error::InvalidInput(format!(
+                        "special device/FIFO `{raw_name}` has non-zero payload size {size}"
+                    )));
+                }
             }
             other => {
                 return Err(OptionA2Error::InvalidInput(format!(
@@ -1244,6 +1429,78 @@ mod tests {
             )
             .is_err()
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn os_rootfs_tar_extract_supports_pax_hardlinks_and_skips_dev_nodes_while_strict_rejects() {
+        let base = std::env::temp_dir().join(format!("mzd-tar-pax-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let tar_path = base.join("rootfs.tar");
+
+        // Assemble a valid USTAR tar containing PAX 'x' header, regular file, hardlink '1', and char dev '3'.
+        let mut raw = Vec::new();
+        let push_block = |out: &mut Vec<u8>, data: &[u8]| {
+            out.extend_from_slice(data);
+            let rem = data.len() % TAR_BLOCK;
+            if rem != 0 {
+                out.resize(out.len() + (TAR_BLOCK - rem), 0u8);
+            }
+        };
+
+        let pax_val = "path=bin/busybox\n";
+        let pax_rec = format!("{} {pax_val}", pax_val.len() + 3);
+        let pax_hdr = build_ustar_header(
+            "PaxHeaders/busybox",
+            0o644,
+            pax_rec.len() as u64,
+            0,
+            b'x',
+            "",
+        )
+        .unwrap();
+        raw.extend_from_slice(&pax_hdr);
+        push_block(&mut raw, pax_rec.as_bytes());
+
+        let bb_data = b"ELF-BUSYBOX";
+        let bb_hdr =
+            build_ustar_header("placeholder", 0o755, bb_data.len() as u64, 0, b'0', "").unwrap();
+        raw.extend_from_slice(&bb_hdr);
+        push_block(&mut raw, bb_data);
+
+        let hl_hdr = build_ustar_header("bin/sh", 0o755, 0, 0, b'1', "bin/busybox").unwrap();
+        raw.extend_from_slice(&hl_hdr);
+
+        let dev_hdr = build_ustar_header("dev/null", 0o666, 0, 0, b'3', "").unwrap();
+        raw.extend_from_slice(&dev_hdr);
+
+        raw.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+        fs::write(&tar_path, &raw).unwrap();
+
+        assert_eq!(
+            validate_tar_file_header(&tar_path).unwrap(),
+            raw.len() as u64
+        );
+
+        // Strict policy MUST reject hardlink/device entries!
+        let strict_dst = base.join("strict");
+        assert!(extract_tar_to_dir(&tar_path, &strict_dst, None, |_, _| {}).is_err());
+
+        // OsRootfs policy MUST extract PAX-renamed file + hardlink and cleanly skip dev/null!
+        let os_dst = base.join("os");
+        let rep = extract_tar_to_dir_with_policy(
+            &tar_path,
+            &os_dst,
+            None,
+            TarTreePolicy::OsRootfs,
+            |_, _| {},
+        )
+        .expect("OsRootfs extract");
+        assert_eq!(rep.extracted_files, 2);
+        assert_eq!(fs::read(os_dst.join("bin/busybox")).unwrap(), bb_data);
+        assert_eq!(fs::read(os_dst.join("bin/sh")).unwrap(), bb_data);
+        assert!(!os_dst.join("dev/null").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

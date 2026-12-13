@@ -72,16 +72,18 @@ pub use platform::{
 };
 pub use sha256::{Digest, DigestParseError, Sha256};
 pub use stager::{
-    AlignedStagePayload, DTB_INPLACE_ZRELADDR_PROP, Fnv1a32Words, GLK2_HDR_XOR_MASK, GLK2_MAGIC,
-    GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, GLKX_FLAG_INPLACE_BOOT, GLKX_FLAGS_ALLOWED,
-    GLKX_IBC_EMU_ABI_MARKER, GLKX_V2_ABI_MARKER, HDR_MAP_BYTES, IbcEmuMode,
-    MAX_IBC_EMU_PAYLOAD_BYTES, MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES,
-    MIN_STAGED_PAYLOAD_BYTES, MockStagingRegion, PHYS_STAGING, PHYS_TRAMP, PreparedCachedPayload,
+    AlignedStagePayload, DTB_INPLACE_ZRELADDR_PROP, Fnv1a32Words, GLK2_HDR_XOR_MASK,
+    GLK2_INITRD_HEADROOM_BYTES, GLK2_MAGIC, GLKX_DTB_R2_ABI_MARKER, GLKX_FLAG_IBC_COLD_GPIO,
+    GLKX_FLAG_IBC_EMU, GLKX_FLAG_INPLACE_BOOT, GLKX_FLAGS_ALLOWED, GLKX_IBC_EMU_ABI_MARKER,
+    GLKX_V2_ABI_MARKER, HDR_MAP_BYTES, IbcEmuMode, MAX_IBC_EMU_PAYLOAD_BYTES,
+    MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES, MIN_STAGED_PAYLOAD_BYTES,
+    MockStagingRegion, PHYS_LEGACY_ZIMAGE, PHYS_STAGING, PHYS_TRAMP, PreparedCachedPayload,
     StageError, StagedPayloadPlan, StagedSummary, StagingRegion, USER_VADDR_LIMIT_32, ZIMAGE_MAGIC,
-    clear_handoff_header, compute_glk2_header_check, dtb_has_chosen_property,
-    module_supports_glk2_cached, module_supports_ibc_emu, plan_staged_payload,
-    plan_staged_payload_from_slices, prepare_cached_stage_payload, resolve_glk2_flags,
-    validate_glk2_flags, write_glk2_handoff_header, write_glk2_handoff_header_with_flags,
+    align_up_4096, clear_handoff_header, compute_glk2_header_check, dtb_has_chosen_property,
+    module_supports_glk2_cached, module_supports_glk2_dtb_r2, module_supports_ibc_emu,
+    plan_staged_payload, plan_staged_payload_from_slices, prepare_cached_stage_payload,
+    prepare_cached_stage_payload_with_initramfs, resolve_glk2_flags, validate_glk2_flags,
+    write_glk2_handoff_header, write_glk2_handoff_header_with_flags,
 };
 pub use state::{
     AttemptPlan, BootState, BootStatus, DEFAULT_STATE_FILENAME, StateError, clear_skip_once,

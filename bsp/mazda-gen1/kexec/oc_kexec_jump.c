@@ -455,3 +455,5 @@ __attribute__((section(".modinfo"), used))
 static const char modinfo_glkx_abi[] = "glkx_abi=v2_cached";
 __attribute__((section(".modinfo"), used))
 static const char modinfo_glkx_ibc_emu[] = "glkx_ibc_emu=1";
+__attribute__((section(".modinfo"), used))
+static const char modinfo_glkx_dtb_r2[] = "glkx_dtb_r2=1";

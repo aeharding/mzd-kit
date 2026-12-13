@@ -34,6 +34,16 @@ pub const HDR_MAP_BYTES: usize = HDR_OFF + PAGE_ALIGN;
 pub const STAGING_OFF: usize = 0x10000;
 /// Physical base of the DDR3 payload staging buffer.
 pub const PHYS_STAGING: u64 = PHYS_TRAMP + (STAGING_OFF as u64);
+/// Physical base of legacy (non-inplace) `zImage` relocation inside `oc_kexec_jump_tramp.S`.
+pub const PHYS_LEGACY_ZIMAGE: u64 = 0x1200_0000;
+/// Mandatory zero-filled scratch headroom placed between `zImage || dtb` and an external
+/// `initramfs` staged inside the 64 MiB `GLK2` DDR3 buffer (`2 MiB`).
+///
+/// Linux ARM `arch/arm/boot/compressed/head.S` uses up to `1 MiB` (`atags_to_fdt` max DTB
+/// workspace) + `.bss` + 4 KiB stack + 64 KiB `MALLOC_SIZE` + 16 KiB page directory directly
+/// above `_edata + fdt_totalsize`. Keeping `2 MiB` headroom guarantees zero overlap with the
+/// staged `initramfs` before `vmlinux` unpacks `/chosen/linux,initrd-{start,end}`.
+pub const GLK2_INITRD_HEADROOM_BYTES: usize = 2 * 1024 * 1024;
 
 /// Handoff header magic `"GLK2"` (`0x474c4b32` little-endian `u32`, cached `__copy_from_user`).
 pub const GLK2_MAGIC: u32 = 0x474c_4b32;
@@ -56,6 +66,10 @@ pub const GLKX_FLAGS_ALLOWED: u32 =
 pub const GLKX_V2_ABI_MARKER: &[u8] = b"glkx_abi=v2_cached\0";
 /// `.modinfo` capability marker embedded in `oc_kexec_jump.ko` when `GLKX_FLAG_IBC_EMU` is supported.
 pub const GLKX_IBC_EMU_ABI_MARKER: &[u8] = b"glkx_ibc_emu=1\0";
+/// `.modinfo` capability marker embedded in `oc_kexec_jump.ko` when the trampoline passes
+/// `r2 = appended_dtb_phys` (skipping stale Stock `0x10000100` ATAG fallback on
+/// `CONFIG_ARM_ATAG_DTB_COMPAT=y` kernels).
+pub const GLKX_DTB_R2_ABI_MARKER: &[u8] = b"glkx_dtb_r2=1\0";
 /// Maximum staged payload size permitted in `GLKX_FLAG_IBC_EMU` mode (`32 MiB`, keeping
 /// `0x10008000 + size << 0x37ff0000` trampoline!).
 pub const MAX_IBC_EMU_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -120,6 +134,14 @@ pub const fn align_up_32(n: usize) -> Option<usize> {
     }
 }
 
+/// Round `n` up to the next 4 KiB page boundary (returns `None` on overflow).
+pub const fn align_up_4096(n: usize) -> Option<usize> {
+    match n.checked_add(PAGE_ALIGN - 1) {
+        Some(v) => Some(v & !(PAGE_ALIGN - 1)),
+        None => None,
+    }
+}
+
 /// Verified plan computed before touching `/dev/mem`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StagedPayloadPlan {
@@ -131,7 +153,12 @@ pub struct StagedPayloadPlan {
     pub replaced_embedded_dtb: bool,
     /// Exact length of the `dtb` file appended after `kernel_staged_len`.
     pub dtb_len: usize,
-    /// Combined `zImage || dtb` payload length written into `hdr[1]`.
+    /// Optional byte offset from `LOAD_BASE` (`0x38000000` / `0x12000000`) where an external
+    /// `manifest.initramfs` is staged inside the contiguous 64 MiB `GLK2` DDR3 buffer.
+    pub initrd_offset: Option<usize>,
+    /// Length of the external `manifest.initramfs` staged at `initrd_offset` (`0` if embedded).
+    pub initrd_len: usize,
+    /// Combined payload length written into `hdr[1]` (`zImage || dtb` or `zImage || dtb || gap || initrd`).
     pub payload_bytes: usize,
     /// 32-byte-aligned payload size hashed by FNV-1a and copied by `oc_kexec_jump.ko`.
     pub payload_aligned_bytes: usize,
@@ -312,6 +339,14 @@ pub fn module_supports_ibc_emu(module_bytes: &[u8]) -> bool {
         .any(|w| w == GLKX_IBC_EMU_ABI_MARKER)
 }
 
+/// Return `true` iff `module_bytes` advertises `glkx_dtb_r2=1\0` in `.modinfo` (passes
+/// `r2 = appended_dtb_phys` so `CONFIG_ARM_ATAG_DTB_COMPAT=y` kernels skip `0x10000100`).
+pub fn module_supports_glk2_dtb_r2(module_bytes: &[u8]) -> bool {
+    module_bytes
+        .windows(GLKX_DTB_R2_ABI_MARKER.len())
+        .any(|w| w == GLKX_DTB_R2_ABI_MARKER)
+}
+
 /// Resolve the exact `GLK2` `hdr[5]` flags word from DTB in-place support and opt-in `IbcEmuMode`.
 ///
 /// When `ibc_emu` is enabled, `GLKX_FLAG_INPLACE_BOOT` is strictly cleared (mutually exclusive:
@@ -484,6 +519,235 @@ pub fn prepare_cached_stage_payload(
         fnv1a: hash,
         in_place_boot,
     })
+}
+
+/// Assemble a single contiguous, 4-byte-aligned, 32-byte-padded `GLK2` userspace payload with
+/// optional `--extra-cmdline` AND optional external `manifest.initramfs` (Phase 5 P1).
+///
+/// - When `initramfs_bytes` is `None`: patches `/chosen/bootargs` only if `extra_cmdline` is
+///   non-empty and produces the exact `[ zImage | dtb | zero_pad_32 ]` buffer.
+/// - When `initramfs_bytes` is `Some(ir)`:
+///   1. Rejects `IbcEmuMode` (since `0x10008000` self-relocation and `ATAG_INITRD2(0,0)` are
+///      strictly for embedded-initrd Gate 2A simulation) and rejects empty `ir`.
+///   2. Patches `/chosen/linux,initrd-start` & `/chosen/linux,initrd-end` (plus optional
+///      `extra_cmdline`) in two deterministic passes against `LOAD_BASE` (`0x38000000` inplace or
+///      `0x12000000` legacy), placing `ir` at `align_up_4096(zImage + dtb + 2 MiB headroom)`
+///      inside the 64 MiB `GLK2` DDR3 staging window.
+///   3. Computes the exact 4x-unrolled word-wise FNV-1a over the complete buffer so
+///      `oc_kexec_jump.ko` copies and verifies `zImage || patched_dtb || gap || initrd` in one shot.
+pub fn prepare_cached_stage_payload_with_initramfs(
+    mut kernel_bytes: Vec<u8>,
+    dtb_bytes: &[u8],
+    initramfs_bytes: Option<&[u8]>,
+    extra_cmdline: Option<&str>,
+    ibc_emu: IbcEmuMode,
+) -> Result<(StagedPayloadPlan, PreparedCachedPayload), StageError> {
+    let extra_trimmed = extra_cmdline.map(str::trim).filter(|s| !s.is_empty());
+    let extra_tokens: &[&str] = match extra_trimmed {
+        Some(ref s) => std::slice::from_ref(s),
+        None => &[],
+    };
+
+    let Some(ir) = initramfs_bytes else {
+        let patched_dtb_owned;
+        let eff_dtb: &[u8] = if !extra_tokens.is_empty() {
+            patched_dtb_owned =
+                mzd_boot_kexec::fdt::patch_fdt_chosen(dtb_bytes, extra_tokens, None).map_err(
+                    |e| {
+                        StageError::IntegrityMismatch(format!(
+                            "patch staged DTB bootargs ({}): {e}",
+                            extra_trimmed.unwrap_or("")
+                        ))
+                    },
+                )?;
+            &patched_dtb_owned
+        } else {
+            dtb_bytes
+        };
+        let plan = plan_staged_payload_from_slices(&kernel_bytes, eff_dtb)?;
+        let prepared = prepare_cached_stage_payload(kernel_bytes, eff_dtb, &plan)?;
+        return Ok((plan, prepared));
+    };
+
+    if ibc_emu.is_enabled() {
+        return Err(StageError::IntegrityMismatch(
+            "external manifest.initramfs is unsupported with --ibc-emu; use embedded-initrd zImage"
+                .to_string(),
+        ));
+    }
+    if ir.is_empty() {
+        return Err(StageError::IntegrityMismatch(
+            "external initramfs payload must not be empty".to_string(),
+        ));
+    }
+
+    let base_plan = plan_staged_payload_from_slices(&kernel_bytes, dtb_bytes)?;
+    let in_place_boot = dtb_has_chosen_property(dtb_bytes, DTB_INPLACE_ZRELADDR_PROP);
+    let load_base: u32 = if in_place_boot {
+        PHYS_STAGING as u32
+    } else {
+        PHYS_LEGACY_ZIMAGE as u32
+    };
+
+    // Pass 1: discover exact patched DTB size with placeholder 32-bit initrd range (replacing two
+    // 4-byte BE u32 values in Pass 2 preserves the exact FDT totalsize).
+    let probe_dtb = mzd_boot_kexec::fdt::patch_fdt_chosen(
+        dtb_bytes,
+        extra_tokens,
+        Some((load_base, load_base.saturating_add(4))),
+    )
+    .map_err(|e| {
+        StageError::IntegrityMismatch(format!("patch staged DTB for external initramfs: {e}"))
+    })?;
+
+    let zlen = base_plan.kernel_staged_len;
+    let initrd_off_unaligned = zlen
+        .checked_add(probe_dtb.len())
+        .and_then(|v| v.checked_add(GLK2_INITRD_HEADROOM_BYTES))
+        .ok_or(StageError::InvalidSize {
+            payload_bytes: u64::MAX,
+            min: MIN_STAGED_PAYLOAD_BYTES,
+            max: MAX_STAGED_PAYLOAD_BYTES,
+        })?;
+    let initrd_off = align_up_4096(initrd_off_unaligned).ok_or(StageError::InvalidSize {
+        payload_bytes: initrd_off_unaligned as u64,
+        min: MIN_STAGED_PAYLOAD_BYTES,
+        max: MAX_STAGED_PAYLOAD_BYTES,
+    })?;
+    let total_payload = initrd_off
+        .checked_add(ir.len())
+        .ok_or(StageError::InvalidSize {
+            payload_bytes: (initrd_off as u64).saturating_add(ir.len() as u64),
+            min: MIN_STAGED_PAYLOAD_BYTES,
+            max: MAX_STAGED_PAYLOAD_BYTES,
+        })?;
+    if !(MIN_STAGED_PAYLOAD_BYTES..=MAX_STAGED_PAYLOAD_BYTES).contains(&total_payload) {
+        return Err(StageError::InvalidSize {
+            payload_bytes: total_payload as u64,
+            min: MIN_STAGED_PAYLOAD_BYTES,
+            max: MAX_STAGED_PAYLOAD_BYTES,
+        });
+    }
+    let payload_aligned_bytes = align_up_32(total_payload).ok_or(StageError::InvalidSize {
+        payload_bytes: total_payload as u64,
+        min: MIN_STAGED_PAYLOAD_BYTES,
+        max: MAX_STAGED_PAYLOAD_BYTES,
+    })?;
+    if payload_aligned_bytes > MAX_STAGED_PAYLOAD_BYTES {
+        return Err(StageError::InvalidSize {
+            payload_bytes: payload_aligned_bytes as u64,
+            min: MIN_STAGED_PAYLOAD_BYTES,
+            max: MAX_STAGED_PAYLOAD_BYTES,
+        });
+    }
+
+    let initrd_off_u32 = u32::try_from(initrd_off).map_err(|_| StageError::InvalidSize {
+        payload_bytes: total_payload as u64,
+        min: MIN_STAGED_PAYLOAD_BYTES,
+        max: MAX_STAGED_PAYLOAD_BYTES,
+    })?;
+    let ir_len_u32 = u32::try_from(ir.len()).map_err(|_| StageError::InvalidSize {
+        payload_bytes: total_payload as u64,
+        min: MIN_STAGED_PAYLOAD_BYTES,
+        max: MAX_STAGED_PAYLOAD_BYTES,
+    })?;
+    let initrd_start = load_base.checked_add(initrd_off_u32).ok_or_else(|| {
+        StageError::IntegrityMismatch("initrd physical start overflow".to_string())
+    })?;
+    let initrd_end = initrd_start
+        .checked_add(ir_len_u32)
+        .ok_or_else(|| StageError::IntegrityMismatch("initrd physical end overflow".to_string()))?;
+
+    // Pass 2: emit final DTB with authoritative physical linux,initrd-start / linux,initrd-end.
+    let final_dtb = mzd_boot_kexec::fdt::patch_fdt_chosen(
+        dtb_bytes,
+        extra_tokens,
+        Some((initrd_start, initrd_end)),
+    )
+    .map_err(|e| {
+        StageError::IntegrityMismatch(format!("patch final staged DTB initrd range: {e}"))
+    })?;
+    let dtb_end = zlen
+        .checked_add(final_dtb.len())
+        .ok_or_else(|| StageError::IntegrityMismatch("staged DTB end overflow".to_string()))?;
+    if dtb_end.saturating_add(GLK2_INITRD_HEADROOM_BYTES) > initrd_off {
+        return Err(StageError::IntegrityMismatch(
+            "final patched DTB grew past reserved initrd headroom".to_string(),
+        ));
+    }
+
+    let final_in_place = dtb_has_chosen_property(&final_dtb, DTB_INPLACE_ZRELADDR_PROP);
+    if final_in_place != in_place_boot {
+        return Err(StageError::IntegrityMismatch(
+            "DTB inplace-zreladdr capability changed during FDT patching".to_string(),
+        ));
+    }
+
+    // Assemble contiguous `[ zImage | final_dtb | zero_gap | initramfs | zero_pad_32 ]` in-place.
+    kernel_bytes.truncate(zlen);
+    let extra = payload_aligned_bytes - zlen;
+    kernel_bytes.try_reserve_exact(extra).map_err(|e| {
+        StageError::Io(format!(
+            "reserve {extra} bytes for GLK2 initramfs staging: {e}"
+        ))
+    })?;
+    kernel_bytes.extend_from_slice(&final_dtb);
+    kernel_bytes.resize(initrd_off, 0u8);
+    kernel_bytes.extend_from_slice(ir);
+    kernel_bytes.resize(payload_aligned_bytes, 0u8);
+
+    let buffer = if (kernel_bytes.as_ptr() as usize).is_multiple_of(4) {
+        AlignedStagePayload::Bytes(kernel_bytes)
+    } else {
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(payload_aligned_bytes / 4)
+            .map_err(|e| StageError::Io(format!("reserve aligned words buffer: {e}")))?;
+        for chunk in kernel_bytes.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(*chunk));
+        }
+        AlignedStagePayload::Words(words)
+    };
+
+    let raw = buffer.as_bytes();
+    let mut hash = FNV1A_OFFSET_BASIS;
+    let (word_chunks, rem) = raw.as_chunks::<4>();
+    debug_assert!(rem.is_empty());
+    let (quads, tail) = word_chunks.as_chunks::<4>();
+    for q in quads {
+        hash ^= u32::from_le_bytes(q[0]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+        hash ^= u32::from_le_bytes(q[1]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+        hash ^= u32::from_le_bytes(q[2]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+        hash ^= u32::from_le_bytes(q[3]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    for w in tail {
+        hash ^= u32::from_le_bytes(*w);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+
+    let plan = StagedPayloadPlan {
+        kernel_staged_len: zlen,
+        kernel_file_len: base_plan.kernel_file_len,
+        replaced_embedded_dtb: base_plan.replaced_embedded_dtb,
+        dtb_len: final_dtb.len(),
+        initrd_offset: Some(initrd_off),
+        initrd_len: ir.len(),
+        payload_bytes: total_payload,
+        payload_aligned_bytes,
+    };
+
+    Ok((
+        plan,
+        PreparedCachedPayload {
+            buffer,
+            fnv1a: hash,
+            in_place_boot,
+        },
+    ))
 }
 
 /// Publish the 32-byte `GLK2` handoff descriptor at `0x37ff1000` (writing `GLK2_MAGIC` LAST
@@ -795,6 +1059,8 @@ fn finalize_staged_plan(
         kernel_file_len,
         replaced_embedded_dtb,
         dtb_len,
+        initrd_offset: None,
+        initrd_len: 0,
         payload_bytes,
         payload_aligned_bytes,
     })

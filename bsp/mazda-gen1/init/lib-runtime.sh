@@ -372,6 +372,7 @@ maybe_run_pending_stock_pid1_helper() {
     ph_os=""
     ph_ver=""
     ph_rootfs=""
+    ph_rootfs_sha=""
     ph_krel=""
     ph_kdtbrel=""
     ph_drel=""
@@ -385,6 +386,7 @@ maybe_run_pending_stock_pid1_helper() {
             OS_NAME) ph_os="$pv" ;;
             OS_VERSION) ph_ver="$pv" ;;
             ROOTFS_REL) ph_rootfs="$pv" ;;
+            ROOTFS_SHA256) ph_rootfs_sha="$pv" ;;
             KERNEL_DTB_REL) ph_kdtbrel="$pv" ;;
             KERNEL_REL) ph_krel="$pv" ;;
             DTB_REL) ph_drel="$pv" ;;
@@ -457,7 +459,16 @@ maybe_run_pending_stock_pid1_helper() {
                 return 0
                 ;;
         esac
-        if [ ! -d "${ph_mnt}/${ph_rootfs}" ] || [ -L "${ph_mnt}/${ph_rootfs}" ] \
+        ph_rf_ok=0
+        case "$ph_rootfs" in
+            *.tar)
+                [ -f "${ph_mnt}/${ph_rootfs}" ] && [ ! -L "${ph_mnt}/${ph_rootfs}" ] && ph_rf_ok=1
+                ;;
+            *)
+                [ -d "${ph_mnt}/${ph_rootfs}" ] && [ ! -L "${ph_mnt}/${ph_rootfs}" ] && ph_rf_ok=1
+                ;;
+        esac
+        if [ "$ph_rf_ok" -ne 1 ] \
             || [ ! -f "${ph_mnt}/${ph_krel}" ] || [ -L "${ph_mnt}/${ph_krel}" ] \
             || [ ! -f "${ph_mnt}/${ph_drel}" ] || [ -L "${ph_mnt}/${ph_drel}" ] \
             || [ ! -f "${ph_mnt}/${ph_irrel}" ] || [ -L "${ph_mnt}/${ph_irrel}" ]; then
@@ -522,6 +533,32 @@ maybe_run_pending_stock_pid1_helper() {
             --initramfs "${ph_tmp}/mzd-boot-initramfs.bin" \
             --expected-initramfs-sha256 "$ph_ir_sha" \
             --cmdline "$ph_eff_cmd"
+        if [ -n "$ph_rootfs_sha" ]; then
+            case "$ph_rootfs" in
+                *.tar) ;;
+                *)
+                    echo "PID1_HANDOFF_ABORT: ROOTFS_SHA256 requires *.tar rootfs" >&2
+                    rm -rf "$ph_tmp" 2>/dev/null || true
+                    umount "$ph_mnt" 2>/dev/null || true
+                    return 0
+                    ;;
+            esac
+            case "$ph_rootfs_sha" in
+                *[!0-9a-fA-F]*)
+                    echo "PID1_HANDOFF_ABORT: malformed ROOTFS_SHA256" >&2
+                    rm -rf "$ph_tmp" 2>/dev/null || true
+                    umount "$ph_mnt" 2>/dev/null || true
+                    return 0
+                    ;;
+            esac
+            if [ "${#ph_rootfs_sha}" -ne 64 ]; then
+                echo "PID1_HANDOFF_ABORT: malformed ROOTFS_SHA256 length" >&2
+                rm -rf "$ph_tmp" 2>/dev/null || true
+                umount "$ph_mnt" 2>/dev/null || true
+                return 0
+            fi
+            set -- "$@" --rootfs-sha256 "$ph_rootfs_sha"
+        fi
     fi
 
     umount "$ph_mnt" 2>/dev/null || true

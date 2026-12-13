@@ -46,11 +46,14 @@ else
     BOOT_DEV="${1:-}"
 fi
 
-# 1. Fail-closed wait for mzdd healthy marker (must be regular non-symlink file with status=healthy)
+# 1. Fail-closed wait for mzdd/OS healthy marker (regular non-symlink file containing
+#    either exact `ready` written by mzdd or `status=healthy` written by custom OSes).
 is_daemon_healthy() {
-    if [ -f "$HEALTH_FILE" ] && [ ! -L "$HEALTH_FILE" ] && [ -r "$HEALTH_FILE" ] \
-        && grep -Fx "status=healthy" "$HEALTH_FILE" >/dev/null 2>&1; then
-        return 0
+    if [ -f "$HEALTH_FILE" ] && [ ! -L "$HEALTH_FILE" ] && [ -r "$HEALTH_FILE" ]; then
+        if grep -Fx "ready" "$HEALTH_FILE" >/dev/null 2>&1 \
+            || grep -Fx "status=healthy" "$HEALTH_FILE" >/dev/null 2>&1; then
+            return 0
+        fi
     fi
     return 1
 }

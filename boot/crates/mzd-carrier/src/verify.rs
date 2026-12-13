@@ -515,12 +515,13 @@ fn validate_staged_preflight(boot_dir: &Path, manifest: &BootManifest) -> Result
         .map_err(|err| map_staged_preflight_error(boot_dir, manifest, err))
 }
 
-/// SHA-256-verified in-memory `kernel` + `dtb` buffers prepared for zero-TOCTOU,
-/// single-pass DDR3 staging in `KexecMode::Staged`.
+/// SHA-256-verified in-memory `kernel` + `dtb` (+ optional external `initramfs`) buffers
+/// prepared for zero-TOCTOU, single-pass DDR3 staging in `KexecMode::Staged`.
 #[derive(Debug, Clone)]
 pub struct StagedBootBuffers {
     pub kernel_bytes: Vec<u8>,
     pub dtb_bytes: Vec<u8>,
+    pub initramfs_bytes: Option<Vec<u8>>,
     pub plan: StagedPayloadPlan,
 }
 
@@ -538,24 +539,32 @@ pub struct VerifiedBootPayloads {
 }
 
 /// Verify and load active boot payloads in a single RAM pass for `GLK2` `execute_boot()`:
-/// - Verifies `kexec_module`, `kernel`, and `dtb` in a SINGLE pass into fallibly-reserved RAM
-///   buffers (eliminating redundant SD reads, duplicate SHA-256 passes, and TOCTOU windows).
-/// - If an optional legacy standalone `initramfs` is declared in `cmu-boot.toml`, validates its
-///   `openat(O_NOFOLLOW)` containment and non-empty regular-file bounds without paying redundant
-///   hashing I/O (since `oc_kexec_jump.ko` boots self-contained `zImage || dtb`).
+/// - Verifies `kexec_module`, `kernel`, `dtb`, and optional external `initramfs` in a SINGLE pass
+///   into fallibly-reserved RAM buffers (eliminating redundant SD reads, duplicate SHA-256 passes,
+///   and TOCTOU windows).
+/// - When `manifest.initramfs` is declared (e.g. `--fastboot-emmc-boot1` bundles), verifies its
+///   SHA-256 digest and keeps the verified bytes in RAM so `GLK2` can stage it alongside `zImage ||
+///   patched_dtb` with `/chosen/linux,initrd-{start,end}` (Phase 5 P1).
 pub fn verify_and_load_boot_payloads(
     boot_dir: &Path,
     manifest: &BootManifest,
 ) -> Result<VerifiedBootPayloads, VerifyError> {
-    let mut verified = Vec::with_capacity(3);
+    let mut verified = Vec::with_capacity(4);
     let mut total_bytes = 0u64;
     let mut kexec_bytes: Option<Vec<u8>> = None;
     let mut kernel_bytes: Option<Vec<u8>> = None;
     let mut dtb_bytes: Option<Vec<u8>> = None;
+    let mut initramfs_bytes: Option<Vec<u8>> = None;
     let mut initramfs_path: Option<PathBuf> = None;
 
     for (kind, rel, expected) in manifest.payloads() {
-        let limit = max_bytes_for_manifest_payload(kind, manifest.kexec_mode);
+        let base_limit = max_bytes_for_manifest_payload(kind, manifest.kexec_mode);
+        // External initramfs staged inside the 64 MiB GLK2 DDR3 window cannot exceed 64 MiB.
+        let limit = if kind == PayloadKind::Initramfs {
+            base_limit.min(MAX_STAGED_PAYLOAD_BYTES as u64)
+        } else {
+            base_limit
+        };
         let (file, resolved) = open_contained_file(boot_dir, kind, rel)?;
         let meta = file.metadata().map_err(|e| VerifyError::Io {
             kind,
@@ -574,11 +583,6 @@ pub fn verify_and_load_boot_payloads(
                 size: meta.len(),
                 limit,
             });
-        }
-
-        if kind == PayloadKind::Initramfs {
-            initramfs_path = Some(resolved);
-            continue;
         }
 
         let cap = usize::try_from(meta.len()).map_err(|_| VerifyError::TooLarge {
@@ -627,7 +631,10 @@ pub fn verify_and_load_boot_payloads(
             PayloadKind::KexecModule => kexec_bytes = Some(buf),
             PayloadKind::Kernel => kernel_bytes = Some(buf),
             PayloadKind::Dtb => dtb_bytes = Some(buf),
-            PayloadKind::Initramfs => unreachable!(),
+            PayloadKind::Initramfs => {
+                initramfs_path = Some(resolved.clone());
+                initramfs_bytes = Some(buf);
+            }
         }
 
         total_bytes = total_bytes.saturating_add(size_bytes);
@@ -655,6 +662,7 @@ pub fn verify_and_load_boot_payloads(
         staged_buffers: StagedBootBuffers {
             kernel_bytes: kb,
             dtb_bytes: db,
+            initramfs_bytes,
             plan,
         },
         initramfs_path,

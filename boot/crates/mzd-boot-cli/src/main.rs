@@ -1566,13 +1566,59 @@ fn build_uninstall_carrier_args(
     }
 }
 
-fn detect_usb_rootfs_rel(bundle_dir: &Path) -> Option<&'static str> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetectedUsbRootfs {
+    rel: &'static str,
+    is_tar: bool,
+    expected_sha256: Option<String>,
+}
+
+fn lookup_sha256sums_entry(bundle_dir: &Path, target_rel: &str) -> Option<String> {
+    let sums_path = bundle_dir.join("SHA256SUMS");
+    let meta = fs::symlink_metadata(&sums_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    let raw = fs::read_to_string(&sums_path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(hex), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let norm_name = name.trim_start_matches('*').trim_start_matches("./");
+        if norm_name == target_rel && hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hex.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn detect_usb_rootfs(bundle_dir: &Path) -> Option<DetectedUsbRootfs> {
+    for rel in ["rootfs.tar", "boot/rootfs.tar"] {
+        let p = bundle_dir.join(rel);
+        if matches!(fs::symlink_metadata(&p), Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file())
+        {
+            return Some(DetectedUsbRootfs {
+                rel,
+                is_tar: true,
+                expected_sha256: lookup_sha256sums_entry(bundle_dir, rel),
+            });
+        }
+    }
     for rel in ["rootfs", "boot/rootfs"] {
         let p = bundle_dir.join(rel);
-        if let Ok(m) = fs::symlink_metadata(&p) {
-            if !m.file_type().is_symlink() && m.file_type().is_dir() {
-                return Some(rel);
-            }
+        if matches!(fs::symlink_metadata(&p), Ok(m) if !m.file_type().is_symlink() && m.file_type().is_dir())
+        {
+            return Some(DetectedUsbRootfs {
+                rel,
+                is_tar: false,
+                expected_sha256: None,
+            });
         }
     }
     None
@@ -1628,13 +1674,13 @@ fn execute_standalone_menu_action(
         MenuAction::InstallUsb(usb) => {
             let staged = stage_spliced_install_kernel(&usb, Path::new("/tmp"))?;
             let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
-            let rootfs_rel = detect_usb_rootfs_rel(&usb.bundle_dir);
+            let rootfs_found = detect_usb_rootfs(&usb.bundle_dir);
             let pre_installed_mb_sha = boot_state_path
                 .and_then(|p| load_boot_state(p).ok())
                 .and_then(|bs| bs.mzd_boot_sha256);
             let dispatch = plan_install_usb_dispatch(
                 path_a_p3_present,
-                rootfs_rel.is_some(),
+                rootfs_found.is_some(),
                 staged.initramfs.is_some(),
                 pre_installed_mb_sha.as_deref(),
                 staged.mzd_boot_payload_sha256.as_deref(),
@@ -1642,8 +1688,8 @@ fn execute_standalone_menu_action(
 
             match dispatch {
                 InstallUsbDispatch::PathASwap { .. } => {
-                    // P1-4: Existing Path A `mmcblk0p3` + USB `rootfs/` -> thrash-free A/B swap!
-                    let rel = rootfs_rel.ok_or_else(|| "missing rootfs_rel".to_string())?;
+                    // P1-4 + P2: Existing Path A `mmcblk0p3` + USB `rootfs.tar` / `rootfs/` -> thrash-free A/B swap!
+                    let rf = rootfs_found.ok_or_else(|| "missing rootfs source".to_string())?;
                     let p3_guard = P3RwMountGuard::acquire(boot_state_path)?;
                     let installed_mb_sha =
                         load_boot_state(&p3_guard.dir.join("mzd-boot/boot-state.toml"))
@@ -1667,13 +1713,20 @@ fn execute_standalone_menu_action(
                         "path-a-swap",
                         "--p3-dir",
                         &p3_guard.dir.to_string_lossy(),
-                        "--rootfs-dir",
-                        &usb.bundle_dir.join(rel).to_string_lossy(),
+                        if rf.is_tar {
+                            "--rootfs-tar"
+                        } else {
+                            "--rootfs-dir"
+                        },
+                        &usb.bundle_dir.join(rf.rel).to_string_lossy(),
                         "--os-name",
                         &staged.os_name,
                         "--cmdline",
                         &staged.cmdline,
                     ]);
+                    if let (true, Some(ref rf_sha)) = (rf.is_tar, &rf.expected_sha256) {
+                        swap_cmd.args(["--rootfs-tar-sha256", rf_sha]);
+                    }
                     if let Some(ref ver) = staged.os_version {
                         swap_cmd.args(["--os-version", ver]);
                     }
@@ -1758,8 +1811,11 @@ fn execute_standalone_menu_action(
                         if let Some(ref ver) = staged.os_version {
                             cmd.args(["--os-version", ver]);
                         }
-                        if let Some(rel) = rootfs_rel {
-                            cmd.args(["--rootfs-rel", rel]);
+                        if let Some(ref rf) = rootfs_found {
+                            cmd.args(["--rootfs-rel", rf.rel]);
+                            if let (true, Some(ref rf_sha)) = (rf.is_tar, &rf.expected_sha256) {
+                                cmd.args(["--rootfs-sha256", rf_sha]);
+                            }
                         }
                         if let Some(dev) = usb_dev.or(scratch_dev) {
                             cmd.args(["--scratch-dev", &dev.to_string_lossy()]);
@@ -2987,5 +3043,36 @@ mod tests {
             plan_install_usb_dispatch(false, false, true, None, Some(&sha_a)),
             InstallUsbDispatch::LegacySplitToobUpdate
         );
+    }
+
+    #[test]
+    fn detect_usb_rootfs_prefers_tar_and_reads_sha256sums_while_rejecting_symlinks() {
+        let dir = std::env::temp_dir().join(format!("mzd-cli-rftar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("rootfs")).unwrap();
+        let d_only = detect_usb_rootfs(&dir).expect("dir rootfs");
+        assert_eq!(d_only.rel, "rootfs");
+        assert!(!d_only.is_tar);
+        assert!(d_only.expected_sha256.is_none());
+
+        // Adding rootfs.tar + SHA256SUMS prefers FAT32-safe rootfs.tar and picks up its digest!
+        let fake_sha = "a".repeat(64);
+        fs::write(dir.join("rootfs.tar"), b"USTAR-DATA").unwrap();
+        fs::write(dir.join("SHA256SUMS"), format!("{fake_sha}  rootfs.tar\n")).unwrap();
+        let t_pref = detect_usb_rootfs(&dir).expect("tar rootfs");
+        assert_eq!(t_pref.rel, "rootfs.tar");
+        assert!(t_pref.is_tar);
+        assert_eq!(t_pref.expected_sha256.as_deref(), Some(fake_sha.as_str()));
+
+        // Symlinked rootfs.tar MUST be ignored (falls back to real directory).
+        fs::remove_file(dir.join("rootfs.tar")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/passwd", dir.join("rootfs.tar")).unwrap();
+            let fb = detect_usb_rootfs(&dir).expect("dir fallback");
+            assert_eq!(fb.rel, "rootfs");
+            assert!(!fb.is_tar);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

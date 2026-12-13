@@ -196,14 +196,27 @@ pub struct MzdBootPayloadSpec {
     pub expected_stock_sha256: Option<Digest>,
 }
 
+/// Source of the OS rootfs payload staged into a `mmcblk0p3` A/B slot (`slots/{a,b}/rootfs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootfsSource {
+    /// Directory tree (e.g. host staging directory or ext4 USB partition).
+    Directory(PathBuf),
+    /// Single plain POSIX USTAR `.tar` archive (100% FAT32-safe: preserves POSIX permissions,
+    /// executable bits, and internal symlinks directly on a plain FAT32 USB stick!).
+    TarFile {
+        path: PathBuf,
+        expected_sha256: Option<Digest>,
+    },
+}
+
 /// OS payload to install into a `mmcblk0p3` A/B slot (`slots/a` or `slots/b`).
 #[derive(Debug, Clone)]
 pub struct SlotOsInstallSpec {
     pub os_name: String,
     pub os_version: Option<String>,
     pub boot_mode: SlotBootMode,
-    /// Directory containing the OS rootfs tree (copied cleanly into `slots/<id>/rootfs`).
-    pub rootfs_source_dir: PathBuf,
+    /// Directory tree OR FAT32-safe POSIX USTAR `.tar` archive staged into `slots/<id>/rootfs`.
+    pub rootfs_source: RootfsSource,
     /// Optional distinct kernel/dtb/initramfs for `SlotBootMode::Kexec` third-party OSes.
     pub kexec_kernel: Option<PathBuf>,
     pub kexec_dtb: Option<PathBuf>,
@@ -1226,36 +1239,65 @@ fn stage_os_into_slot(
     fs::create_dir_all(&rootfs_dst)
         .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", rootfs_dst.display())))?;
 
-    // Stream via tar into a temp archive and extract into `rootfs_dst` so permissions, symlinks,
-    // and canonical `tree_sha256` verification are 100% uniform!
-    let tmp_tar = p3_dir.join(format!(
-        "mzd-boot/.slot-{}-stage-{}.tar",
-        slot.as_str(),
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&tmp_tar);
-    let rep = archive_dir_to_tar_with_policy(
-        &spec.rootfs_source_dir,
-        &tmp_tar,
-        TarTreePolicy::OsRootfs,
-        |_, _| {},
-    )?;
-    let ext_res = extract_tar_to_dir_with_policy(
-        &tmp_tar,
-        &rootfs_dst,
-        Some(rep.tar_sha256),
-        TarTreePolicy::OsRootfs,
-        |_, _| {},
-    );
-    let _ = fs::remove_file(&tmp_tar);
-    ext_res?;
-    let verify = hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |_, _| {})?;
-    if verify.tree_sha256 != rep.tree_sha256 {
-        return Err(OptionA2Error::IntegrityMismatch(format!(
-            "slot {} rootfs readback SHA-256 mismatch",
-            slot.as_str()
-        )));
-    }
+    let rootfs_tree_sha = match &spec.rootfs_source {
+        RootfsSource::Directory(src_dir) => {
+            // Stream via tar into a temp archive and extract into `rootfs_dst` so permissions,
+            // symlinks, and canonical `tree_sha256` verification are 100% uniform!
+            let tmp_tar = p3_dir.join(format!(
+                "mzd-boot/.slot-{}-stage-{}.tar",
+                slot.as_str(),
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&tmp_tar);
+            let rep = archive_dir_to_tar_with_policy(
+                src_dir,
+                &tmp_tar,
+                TarTreePolicy::OsRootfs,
+                |_, _| {},
+            )?;
+            let ext_res = extract_tar_to_dir_with_policy(
+                &tmp_tar,
+                &rootfs_dst,
+                Some(rep.tar_sha256),
+                TarTreePolicy::OsRootfs,
+                |_, _| {},
+            );
+            let _ = fs::remove_file(&tmp_tar);
+            ext_res?;
+            let verify =
+                hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |_, _| {})?;
+            if verify.tree_sha256 != rep.tree_sha256 {
+                return Err(OptionA2Error::IntegrityMismatch(format!(
+                    "slot {} rootfs readback SHA-256 mismatch",
+                    slot.as_str()
+                )));
+            }
+            verify.tree_sha256
+        }
+        RootfsSource::TarFile {
+            path,
+            expected_sha256,
+        } => {
+            // Direct FAT32-safe `.tar` streaming straight into `slots/<id>/rootfs` (zero temp
+            // copy on `mmcblk0p3`, preserving POSIX modes & symlinks!).
+            let ext = extract_tar_to_dir_with_policy(
+                path,
+                &rootfs_dst,
+                *expected_sha256,
+                TarTreePolicy::OsRootfs,
+                |_, _| {},
+            )?;
+            if ext.extracted_files == 0 {
+                return Err(OptionA2Error::InvalidInput(format!(
+                    "rootfs tar archive {} contains zero regular files",
+                    path.display()
+                )));
+            }
+            let verify =
+                hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |_, _| {})?;
+            verify.tree_sha256
+        }
+    };
 
     let mut meta = SlotMetadata::empty(slot);
     meta.present = true;
@@ -1264,7 +1306,7 @@ fn stage_os_into_slot(
     meta.boot_mode = spec.boot_mode;
     meta.rootfs_dir = format!("{slot_rel}/rootfs");
     meta.cmdline = spec.cmdline.clone();
-    meta.rootfs_sha256 = Some(verify.tree_sha256.to_string());
+    meta.rootfs_sha256 = Some(rootfs_tree_sha.to_string());
 
     if spec.boot_mode == SlotBootMode::Kexec {
         let boot_dir = slot_dir.join("boot");
@@ -1552,7 +1594,7 @@ mod tests {
                 os_name: "Greenlight".to_string(),
                 os_version: Some("0.4.0".to_string()),
                 boot_mode: SlotBootMode::SwitchRoot,
-                rootfs_source_dir: os_a_dir.clone(),
+                rootfs_source: RootfsSource::Directory(os_a_dir.clone()),
                 kexec_kernel: None,
                 kexec_dtb: None,
                 kexec_initramfs: None,
@@ -1614,7 +1656,7 @@ mod tests {
                 os_name: "MyOS".to_string(),
                 os_version: Some("1.0".to_string()),
                 boot_mode: SlotBootMode::SwitchRoot,
-                rootfs_source_dir: os_b_dir.clone(),
+                rootfs_source: RootfsSource::Directory(os_b_dir.clone()),
                 kexec_kernel: None,
                 kexec_dtb: None,
                 kexec_initramfs: None,
@@ -1651,7 +1693,7 @@ mod tests {
                 os_name: "Greenlight".to_string(),
                 os_version: Some("0.5.0".to_string()),
                 boot_mode: SlotBootMode::SwitchRoot,
-                rootfs_source_dir: os_a_dir,
+                rootfs_source: RootfsSource::Directory(os_a_dir),
                 kexec_kernel: None,
                 kexec_dtb: None,
                 kexec_initramfs: None,
@@ -1758,7 +1800,7 @@ mod tests {
             os_name: "ThirdPartyOS".to_string(),
             os_version: Some("2.1.0".to_string()),
             boot_mode: SlotBootMode::Kexec,
-            rootfs_source_dir: os_dir,
+            rootfs_source: RootfsSource::Directory(os_dir),
             kexec_kernel: Some(k_path),
             kexec_dtb: Some(d_path),
             kexec_initramfs: Some(ir_path),
@@ -1871,5 +1913,105 @@ mod tests {
             ),
             ProgressEmitKind::FullUiAndSerial
         );
+    }
+
+    #[test]
+    fn path_a_tar_rootfs_install_and_swap_preserves_symlinks_and_verifies_sha256() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = std::env::temp_dir().join(format!("mzd-patha-tar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("os-src");
+        let p3_dir = base.join("p3");
+        fs::create_dir_all(src_dir.join("bin")).unwrap();
+        fs::create_dir_all(src_dir.join("lib/arm-linux-gnueabihf")).unwrap();
+        fs::write(src_dir.join("init"), b"#!/bin/sh\nexec /bin/busybox sh\n").unwrap();
+        fs::set_permissions(src_dir.join("init"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(src_dir.join("bin/busybox"), b"ELF-BB").unwrap();
+        fs::set_permissions(
+            src_dir.join("bin/busybox"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        symlink("busybox", src_dir.join("bin/sh")).unwrap();
+        symlink(
+            "/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3",
+            src_dir.join("lib/ld-linux-armhf.so.3"),
+        )
+        .unwrap();
+
+        let tar_path = base.join("rootfs.tar");
+        let rep =
+            archive_dir_to_tar_with_policy(&src_dir, &tar_path, TarTreePolicy::OsRootfs, |_, _| {})
+                .expect("archive rootfs.tar");
+
+        // Prepare minimal boot-state.toml on p3 for A/B swap directly from rootfs.tar!
+        let bs_path = p3_dir.join(BOOT_STATE_REL_PATH);
+        let mut init_slot = SlotMetadata::empty(SlotId::A);
+        init_slot.present = true;
+        init_slot.os_name = "InitialOS".to_string();
+        init_slot.rootfs_sha256 = Some("b".repeat(64));
+        let mut init_bs = BootState::new_empty();
+        init_bs
+            .commit_slot_install(SlotId::A, init_slot, Some("a".repeat(64)))
+            .unwrap();
+        save_boot_state_atomic(&bs_path, &init_bs).unwrap();
+
+        // 1. Tampered expected_sha256 MUST fail closed without flipping boot-state.toml!
+        let bad_sha = Digest([0x55; 32]);
+        let bad_spec = SlotOsInstallSpec {
+            os_name: "Fat32OS".to_string(),
+            os_version: Some("1.0.0".to_string()),
+            boot_mode: SlotBootMode::SwitchRoot,
+            rootfs_source: RootfsSource::TarFile {
+                path: tar_path.clone(),
+                expected_sha256: Some(bad_sha),
+            },
+            kexec_kernel: None,
+            kexec_dtb: None,
+            kexec_initramfs: None,
+            cmdline: None,
+        };
+        assert!(matches!(
+            execute_path_a_ab_swap(&p3_dir, &bad_spec, None),
+            Err(OptionA2Error::IntegrityMismatch(_))
+        ));
+        assert_eq!(load_boot_state(&bs_path).unwrap().active_slot, SlotId::A);
+
+        // 2. Matching expected_sha256 succeeds and preserves POSIX permissions & symlinks!
+        let ok_spec = SlotOsInstallSpec {
+            os_name: "Fat32OS".to_string(),
+            os_version: Some("1.0.0".to_string()),
+            boot_mode: SlotBootMode::SwitchRoot,
+            rootfs_source: RootfsSource::TarFile {
+                path: tar_path,
+                expected_sha256: Some(rep.tar_sha256),
+            },
+            kexec_kernel: None,
+            kexec_dtb: None,
+            kexec_initramfs: None,
+            cmdline: None,
+        };
+        let swap = execute_path_a_ab_swap(&p3_dir, &ok_spec, None).expect("swap from rootfs.tar");
+        assert_eq!(swap.target_slot, SlotId::B);
+        assert_eq!(swap.rootfs_sha256, rep.tree_sha256.to_string());
+        let slot_b_root = p3_dir.join("mzd-boot/slots/b/rootfs");
+        assert_eq!(
+            fs::metadata(slot_b_root.join("init"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_link(slot_b_root.join("bin/sh")).unwrap(),
+            PathBuf::from("busybox")
+        );
+        assert_eq!(
+            fs::read_link(slot_b_root.join("lib/ld-linux-armhf.so.3")).unwrap(),
+            PathBuf::from("/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3")
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

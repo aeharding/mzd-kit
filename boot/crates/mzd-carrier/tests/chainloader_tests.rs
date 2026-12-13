@@ -78,11 +78,8 @@ fn synthetic_zimage_bytes(tag: &[u8]) -> Vec<u8> {
     v
 }
 
-fn synthetic_dtb_bytes(tag: &[u8]) -> Vec<u8> {
-    let mut v = Vec::new();
-    v.extend_from_slice(&FDT_MAGIC);
-    v.extend_from_slice(&tag.repeat(128));
-    v
+fn synthetic_dtb_bytes(_tag: &[u8]) -> Vec<u8> {
+    build_synthetic_fdt_v17(false, false, false)
 }
 
 fn synthetic_initramfs_bytes(tag: &[u8]) -> Vec<u8> {
@@ -420,8 +417,7 @@ fn verifier_detects_bad_hash_on_every_payload() {
             "expected HashMismatch for {kind}, got {err:?}"
         );
 
-        // And `dry_run` MUST fail closed on every payload (all 4), while `execute_boot`
-        // fails closed on the 3 active GLK2 payloads (skipping redundant standalone initramfs hash)!
+        // Both `dry_run` AND `execute_boot` MUST fail closed on every payload (all 4, incl. initramfs)!
         let mut mock = MockPlatform::with_state_inspection(fix.boot_dir());
         let dry = dry_run(fix.boot_dir(), &fix.manifest_path, &mut mock);
         assert!(matches!(
@@ -432,24 +428,22 @@ fn verifier_detects_bad_hash_on_every_payload() {
             } if k == kind
         ));
 
-        if kind != PayloadKind::Initramfs {
-            let mut mock_boot = MockPlatform::with_state_inspection(fix.boot_dir());
-            let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_boot);
-            assert!(matches!(
-                out,
-                BootOutcome::FallthroughToStock {
-                    reason: FallthroughReason::Integrity(VerifyError::HashMismatch { kind: k, .. })
-                } if k == kind
-            ));
-            assert!(
-                !state_file_path(fix.boot_dir()).exists(),
-                "bad hash must NOT burn an anti-bootloop attempt"
-            );
-            assert!(!mock_boot.events.iter().any(|e| matches!(
-                e,
-                PlatformEvent::QuiesceStorage | PlatformEvent::KexecLoadModule { .. }
-            )));
-        }
+        let mut mock_boot = MockPlatform::with_state_inspection(fix.boot_dir());
+        let out = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_boot);
+        assert!(matches!(
+            out,
+            BootOutcome::FallthroughToStock {
+                reason: FallthroughReason::Integrity(VerifyError::HashMismatch { kind: k, .. })
+            } if k == kind
+        ));
+        assert!(
+            !state_file_path(fix.boot_dir()).exists(),
+            "bad hash must NOT burn an anti-bootloop attempt"
+        );
+        assert!(!mock_boot.events.iter().any(|e| matches!(
+            e,
+            PlatformEvent::QuiesceStorage | PlatformEvent::KexecLoadModule { .. }
+        )));
     }
 }
 
@@ -1669,7 +1663,7 @@ fn staged_kexec_end_to_end_verifies_glkx_header_fnv1a_and_appended_dtb() {
         kexec_module_src: kexec_src,
         kernel_src,
         dtb_src,
-        initramfs_src,
+        initramfs_src: PathBuf::new(),
         boot_subdir: "boot".to_string(),
         in_place: false,
     })
@@ -1772,7 +1766,7 @@ fn staged_kexec_splices_authoritative_dtb_when_kernel_has_old_appended_dtb() {
         kexec_module_src: kexec_src,
         kernel_src,
         dtb_src,
-        initramfs_src,
+        initramfs_src: PathBuf::new(),
         boot_subdir: "boot".to_string(),
         in_place: false,
     })
@@ -2461,123 +2455,193 @@ fn sha256_unrolled_matches_fips_180_4_million_a_and_arbitrary_chunks() {
 }
 
 #[test]
-fn staged_execute_boot_skips_unused_initramfs_hash_while_verify_and_dry_run_still_check_all_4() {
-    let src = TempDir::new("staged-skip-init-src");
-    let out = TempDir::new("staged-skip-init-out");
+fn staged_execute_boot_verifies_and_stages_external_initramfs_in_glk2() {
+    use mzd_boot_kexec::fdt::{read_chosen_bootargs, read_chosen_u32};
+    use mzd_carrier::{
+        GLK2_INITRD_HEADROOM_BYTES, GLKX_DTB_R2_ABI_MARKER, GLKX_IBC_EMU_ABI_MARKER, IbcEmuMode,
+        PHYS_LEGACY_ZIMAGE, PHYS_STAGING, align_up_4096, module_supports_glk2_dtb_r2,
+    };
 
-    let kexec_bytes = synthetic_kexec_bytes(b"JUMP-MOD-5KB");
-    let kernel_bytes = synthetic_zimage_with_end_header(8192, b"");
-    let dtb_bytes = synthetic_dtb_bytes(b"DTB-STAGE-SKIP");
-    let initramfs_bytes = synthetic_initramfs_bytes(b"INITRAMFS-UNUSED-IN-STAGED");
+    for (in_place_flag, expected_load_base) in [
+        (true, PHYS_STAGING as u32),
+        (false, PHYS_LEGACY_ZIMAGE as u32),
+    ] {
+        let src = TempDir::new(if in_place_flag {
+            "staged-ext-ir-inplace-src"
+        } else {
+            "staged-ext-ir-legacy-src"
+        });
+        let out = TempDir::new(if in_place_flag {
+            "staged-ext-ir-inplace-out"
+        } else {
+            "staged-ext-ir-legacy-out"
+        });
 
-    let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
-    let kernel_src = src.path().join("zImage-hw11");
-    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
-    let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
-    fs::write(&kexec_src, &kexec_bytes).unwrap();
-    fs::write(&kernel_src, &kernel_bytes).unwrap();
-    fs::write(&dtb_src, &dtb_bytes).unwrap();
-    fs::write(&initramfs_src, &initramfs_bytes).unwrap();
+        let mut kexec_bytes = synthetic_glk2_jump_module_bytes(b"JUMP-EXT-IR");
+        kexec_bytes.extend_from_slice(GLKX_DTB_R2_ABI_MARKER);
+        kexec_bytes.extend_from_slice(GLKX_IBC_EMU_ABI_MARKER);
+        assert!(module_supports_glk2_dtb_r2(&kexec_bytes));
 
-    let packed = pack_boot_dir(&PackOptions {
-        out_dir: out.path().to_path_buf(),
-        name: "Staged Fast Boot".to_string(),
-        board: "mazda-gen1-imx6q".to_string(),
-        cmdline: None,
-        kexec_mode: Some(KexecMode::Staged),
-        safety: SafetyPolicy::default(),
-        kexec_module_src: kexec_src,
-        kernel_src,
-        dtb_src,
-        initramfs_src,
-        boot_subdir: "boot".to_string(),
-        in_place: false,
-    })
-    .unwrap();
+        let pure_zimage_len = 8192usize;
+        let kernel_bytes = synthetic_zimage_with_end_header(pure_zimage_len, b"");
+        let dtb_bytes = build_synthetic_fdt_v17(in_place_flag, false, false);
+        let initramfs_bytes = b"\x28\xb5\x2f\xfdZSTD-FASTBOOT-INITRAMFS-PAYLOAD".repeat(256);
 
-    // Tamper with initramfs bytes (same non-empty length)
-    let packed_initramfs = out.path().join(
-        packed
-            .manifest
-            .initramfs
-            .as_ref()
-            .expect("initramfs packed")
-            .as_str(),
-    );
-    let mut tampered = fs::read(&packed_initramfs).unwrap();
-    tampered[0] ^= 0xff;
-    fs::write(&packed_initramfs, &tampered).unwrap();
+        let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
+        let kernel_src = src.path().join("zImage-7.3.7-fastboot");
+        let dtb_src = src.path().join("imx6q-mazda-cmu-fastboot.dtb");
+        let initramfs_src = src.path().join("guest-initramfs-hw11-fastboot.cpio.zst");
+        fs::write(&kexec_src, &kexec_bytes).unwrap();
+        fs::write(&kernel_src, &kernel_bytes).unwrap();
+        fs::write(&dtb_src, &dtb_bytes).unwrap();
+        fs::write(&initramfs_src, &initramfs_bytes).unwrap();
 
-    // 1. `verify_all_streaming` & `dry_run` MUST STILL catch initramfs SHA-256 mismatch!
-    assert!(matches!(
-        verify_all_streaming(out.path(), &packed.manifest),
-        Err(VerifyError::HashMismatch {
-            kind: PayloadKind::Initramfs,
-            ..
+        let packed = pack_boot_dir(&PackOptions {
+            out_dir: out.path().to_path_buf(),
+            name: "FastBoot Separate Initrd".to_string(),
+            board: "mazda-gen1-imx6q".to_string(),
+            cmdline: None,
+            kexec_mode: Some(KexecMode::Staged),
+            safety: SafetyPolicy::default(),
+            kexec_module_src: kexec_src,
+            kernel_src,
+            dtb_src,
+            initramfs_src,
+            boot_subdir: "boot".to_string(),
+            in_place: false,
         })
-    ));
-    let mut dry_mock = MockPlatform::default();
-    assert!(matches!(
-        dry_run(out.path(), &packed.manifest_path, &mut dry_mock),
-        DryRunOutcome::WouldFallthrough {
-            reason: FallthroughReason::Integrity(VerifyError::HashMismatch {
-                kind: PayloadKind::Initramfs,
-                ..
-            }),
-            ..
-        }
-    ));
+        .unwrap();
 
-    // 2. Live `execute_boot` in KexecMode::Staged skips hashing unused initramfs, honestly
-    //    records ONLY the 3 verified payloads in report.payloads, and stages verified zImage||dtb!
-    let mut mock = MockPlatform::with_state_inspection(out.path());
-    match execute_boot(out.path(), &packed.manifest_path, "", &mut mock) {
-        BootOutcome::Chainloaded {
-            report,
-            staged_summary: Some(st),
-            ..
-        } => {
-            assert_eq!(report.payloads.len(), 3);
-            assert!(
-                !report
-                    .payloads
-                    .iter()
-                    .any(|p| p.kind == PayloadKind::Initramfs),
-                "VerificationReport must never fabricate an uncomputed Initramfs SHA-256"
-            );
-            assert_eq!(
-                report.total_bytes,
-                (kexec_bytes.len() + kernel_bytes.len() + dtb_bytes.len()) as u64
-            );
-            assert_eq!(st.payload_bytes, kernel_bytes.len() + dtb_bytes.len());
+        // 1. Valid 4-payload boot WITH --extra-cmdline stages [zImage | patched_dtb | >=2MiB gap | initramfs]
+        //    and sets /chosen/linux,initrd-start & /chosen/linux,initrd-end accurately!
+        let mut mock = MockPlatform {
+            extra_cmdline: Some("mzd_boot.stock_pid1=1".to_string()),
+            ..MockPlatform::with_state_inspection(out.path())
+        };
+        match execute_boot(out.path(), &packed.manifest_path, "", &mut mock) {
+            BootOutcome::Chainloaded {
+                report,
+                staged_summary: Some(st),
+                ..
+            } => {
+                assert_eq!(report.payloads.len(), 4);
+                assert!(
+                    report
+                        .payloads
+                        .iter()
+                        .any(|p| p.kind == PayloadKind::Initramfs),
+                    "external initramfs MUST be SHA-256 verified and reported"
+                );
+                assert_eq!(st.in_place_boot, in_place_flag);
+                let raw = mock
+                    .mock_pinned_v2_payload
+                    .as_ref()
+                    .expect("pinned GLK2 payload")
+                    .as_bytes();
+                assert_eq!(raw.len(), st.payload_aligned_bytes);
+                assert_eq!(&raw[..pure_zimage_len], kernel_bytes.as_slice());
+
+                // Extract patched appended DTB directly from staged buffer and verify /chosen!
+                let dtb_slice = &raw[pure_zimage_len..];
+                assert_eq!(&dtb_slice[..4], &FDT_MAGIC);
+                let dtb_tot = u32::from_be_bytes(dtb_slice[4..8].try_into().unwrap()) as usize;
+                let staged_dtb = &dtb_slice[..dtb_tot];
+                let got_start = read_chosen_u32(staged_dtb, "linux,initrd-start")
+                    .unwrap()
+                    .expect("linux,initrd-start");
+                let got_end = read_chosen_u32(staged_dtb, "linux,initrd-end")
+                    .unwrap()
+                    .expect("linux,initrd-end");
+                let got_bootargs = read_chosen_bootargs(staged_dtb)
+                    .unwrap()
+                    .expect("patched bootargs present");
+                assert!(got_bootargs.contains("mzd_boot.stock_pid1=1"));
+
+                let expected_off =
+                    align_up_4096(pure_zimage_len + dtb_tot + GLK2_INITRD_HEADROOM_BYTES).unwrap();
+                assert_eq!(got_start, expected_load_base + expected_off as u32);
+                assert_eq!(got_end, got_start + initramfs_bytes.len() as u32);
+                assert_eq!(
+                    &raw[expected_off..expected_off + initramfs_bytes.len()],
+                    initramfs_bytes.as_slice(),
+                    "staged initramfs bytes must match verified archive byte-for-byte"
+                );
+                // Headroom gap between DTB end and initrd start must be zeroed.
+                assert!(
+                    raw[pure_zimage_len + dtb_tot..expected_off]
+                        .iter()
+                        .all(|&b| b == 0)
+                );
+                // FNV-1a checksum must match oc_kexec_jump.c word-for-word over the full buffer!
+                assert_eq!(st.fnv1a, reference_c_fnv1a_words(&raw[..st.payload_bytes]));
+            }
+            other => panic!("expected Staged Chainloaded with external initramfs, got {other:?}"),
         }
-        other => panic!("expected Staged Chainloaded, got {other:?}"),
+
+        // 2. --ibc-emu with external initramfs MUST fail closed BEFORE burning a boot attempt!
+        let _ = fs::remove_file(state_file_path(out.path()));
+        let mut mock_ibc = MockPlatform {
+            ibc_emu_mode: IbcEmuMode::Standard,
+            ..MockPlatform::default()
+        };
+        let ibc_out = execute_boot(out.path(), &packed.manifest_path, "", &mut mock_ibc);
+        assert!(matches!(
+            ibc_out,
+            BootOutcome::FallthroughToStock {
+                reason: FallthroughReason::KernelStagingFailed(ref msg)
+            } if msg.contains("external manifest.initramfs")
+        ));
+        assert!(!state_file_path(out.path()).exists());
+
+        // 3. Tampered, empty, or missing initramfs MUST fail closed in execute_boot too!
+        let packed_initramfs = out.path().join(
+            packed
+                .manifest
+                .initramfs
+                .as_ref()
+                .expect("initramfs packed")
+                .as_str(),
+        );
+        let mut tampered = fs::read(&packed_initramfs).unwrap();
+        tampered[0] ^= 0xff;
+        fs::write(&packed_initramfs, &tampered).unwrap();
+
+        let mut mock_bad = MockPlatform::default();
+        assert!(matches!(
+            execute_boot(out.path(), &packed.manifest_path, "", &mut mock_bad),
+            BootOutcome::FallthroughToStock {
+                reason: FallthroughReason::Integrity(VerifyError::HashMismatch {
+                    kind: PayloadKind::Initramfs,
+                    ..
+                })
+            }
+        ));
+        assert!(!state_file_path(out.path()).exists());
+
+        fs::write(&packed_initramfs, b"").unwrap();
+        let mut mock_empty = MockPlatform::default();
+        assert!(matches!(
+            execute_boot(out.path(), &packed.manifest_path, "", &mut mock_empty),
+            BootOutcome::FallthroughToStock {
+                reason: FallthroughReason::Integrity(VerifyError::EmptyPayload {
+                    kind: PayloadKind::Initramfs,
+                    ..
+                })
+            }
+        ));
+
+        fs::remove_file(&packed_initramfs).unwrap();
+        let mut mock_missing = MockPlatform::default();
+        assert!(matches!(
+            execute_boot(out.path(), &packed.manifest_path, "", &mut mock_missing),
+            BootOutcome::FallthroughToStock {
+                reason: FallthroughReason::Integrity(VerifyError::Missing {
+                    kind: PayloadKind::Initramfs,
+                    ..
+                })
+            }
+        ));
     }
-
-    // 3. Empty (0-byte), symlinked, or missing initramfs MUST STILL fail closed even in Staged!
-    fs::write(&packed_initramfs, b"").unwrap();
-    let mut mock_empty = MockPlatform::default();
-    assert!(matches!(
-        execute_boot(out.path(), &packed.manifest_path, "", &mut mock_empty),
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::Integrity(VerifyError::EmptyPayload {
-                kind: PayloadKind::Initramfs,
-                ..
-            })
-        }
-    ));
-
-    fs::remove_file(&packed_initramfs).unwrap();
-    let mut mock_missing = MockPlatform::default();
-    assert!(matches!(
-        execute_boot(out.path(), &packed.manifest_path, "", &mut mock_missing),
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::Integrity(VerifyError::Missing {
-                kind: PayloadKind::Initramfs,
-                ..
-            })
-        }
-    ));
 }
 
 #[test]
@@ -3246,7 +3310,7 @@ fn glk2_cached_staging_end_to_end_inplace_and_legacy_v1_fallback() {
             kexec_module_src: ko_path,
             kernel_src: k_path,
             dtb_src: d_path,
-            initramfs_src: i_path,
+            initramfs_src: PathBuf::new(),
             boot_subdir: "boot".to_string(),
             in_place: false,
         })
@@ -4713,6 +4777,8 @@ fn ibc_emu_glk2_flags_validation_and_module_capability_gate() {
         kernel_file_len: 4096,
         replaced_embedded_dtb: false,
         dtb_len: 64,
+        initrd_offset: None,
+        initrd_len: 0,
         payload_bytes: 4160,
         payload_aligned_bytes: 4160,
     };
@@ -5648,7 +5714,8 @@ fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
             target_cmdline: "mzd.direct_ibc=1".to_string(),
             expected_kernel_sha256: k_sha,
             expected_initramfs_sha256: ir_sha,
-            rootfs_rel: "rootfs".to_string(),
+            rootfs_rel: "rootfs.tar".to_string(),
+            expected_rootfs_sha256: Some(ir_sha),
             os_name: Some("Greenlight".to_string()),
             os_version: Some("0.5.0".to_string()),
             scratch_dev: Some("/dev/sda1".to_string()),
@@ -5658,7 +5725,8 @@ fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
     .expect("build PathAInstall overlay");
     let txt_i = String::from_utf8_lossy(&res_i.initrd[..res_i.overlay_bytes]);
     assert!(txt_i.contains("GL_FH_ACTION=path-a-install"));
-    assert!(txt_i.contains("GL_FH_ROOTFS_REL=rootfs"));
+    assert!(txt_i.contains("GL_FH_ROOTFS_REL=rootfs.tar"));
+    assert!(txt_i.contains(&format!("GL_FH_ROOTFS_SHA256={ir_sha}")));
     assert!(txt_i.contains("GL_FH_OS_VERSION=0.5.0"));
     assert!(txt_i.contains("GL_FH_SCRATCH_DEV=/dev/sda1"));
 
@@ -5675,6 +5743,7 @@ fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
                 expected_kernel_sha256: k_sha,
                 expected_initramfs_sha256: ir_sha,
                 rootfs_rel: "../escape".to_string(),
+                expected_rootfs_sha256: None,
                 os_name: None,
                 os_version: None,
                 scratch_dev: None,
@@ -5713,6 +5782,7 @@ fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
             expected_kernel_sha256: k_sha,
             expected_initramfs_sha256: ir_sha,
             rootfs_rel: "rootfs".to_string(),
+            expected_rootfs_sha256: None,
             os_name: Some("Greenlight".to_string()),
             os_version: None,
             scratch_dev: None,

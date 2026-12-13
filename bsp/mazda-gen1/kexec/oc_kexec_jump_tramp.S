@@ -136,12 +136,34 @@ oc_kexec_tramp_start:
 	/* Standard ARM Linux boot protocol for CONFIG_ARM_APPENDED_DTB=y:
 	 *   r0 = 0
 	 *   r1 = 0xffffffff (DT boot)
-	 *   r2 = 0 (zImage finds appended DTB automatically)
+	 *   r2 = appended DTB physical address (if valid FDT_MAGIC at r5 + (_end - _start)),
+	 *        else 0. Passing r2 = dtb_phys causes CONFIG_ARM_ATAG_DTB_COMPAT=y
+	 *        `atags_to_fdt()` to see FDT_MAGIC and return 0 immediately instead of falling
+	 *        back to stale Stock IBC ATAGs at 0x10000100 (preserving patched bootargs &
+	 *        /chosen/linux,initrd-{start,end} for external-initrd fastboot bundles!).
 	 *   pc = 0x38000000 (inplace) or 0x12000000 (legacy)
 	 */
 	mov	r0, #0
 	mvn	r1, #0
 	mov	r2, #0
+	ldr	r3, [r5, #0x28]		/* zImage _start */
+	ldr	r4, [r5, #0x2c]		/* zImage _end */
+	cmp	r4, r3
+	bls	11f
+	sub	r4, r4, r3		/* zimage_len = _end - _start */
+	tst	r4, #3
+	bne	11f
+	cmp	r4, r6			/* zimage_len < pay_aligned */
+	bhs	11f
+	add	r8, r4, #4
+	cmp	r8, r6			/* zimage_len + 4 <= pay_aligned */
+	bhi	11f
+	add	r4, r5, r4		/* candidate appended DTB physical address */
+	ldr	r3, [r4]
+	ldr	r8, =0xedfe0dd0		/* FDT_MAGIC (0xd00dfeed big-endian) */
+	cmp	r3, r8
+	moveq	r2, r4
+11:
 	bx	r5
 
 ibc_emu_jump:

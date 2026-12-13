@@ -2279,6 +2279,56 @@ else
 fi
 rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs"
 
+# Phase 5 P2: Single-FAT32-stick `rootfs.tar` + `SHA256SUMS` MUST route via PID-1 handoff with
+# `ROOTFS_REL=rootfs.tar` AND `ROOTFS_SHA256=<64-hex>`!
+printf 'USTAR-ROOTFS-PLACEHOLDER' > "$P4_USB/rootfs.tar"
+if command -v sha256sum >/dev/null 2>&1; then
+    P4_RFTAR_SHA=$(sha256sum "$P4_USB/rootfs.tar" | awk '{print $1}')
+else
+    P4_RFTAR_SHA=$(shasum -a 256 "$P4_USB/rootfs.tar" | awk '{print $1}')
+fi
+printf '%s  rootfs.tar\n' "$P4_RFTAR_SHA" > "$P4_USB/SHA256SUMS"
+rm -f "$P4_PID1_CARRIER_LOG"
+cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-rftar.bak"
+cat > "$P4_USB/mzd-carrier" << EOF
+#!/bin/sh
+if [ "\$1" = "verify" ]; then
+    echo "CARRIER_VERIFY_OK"
+    exit 0
+fi
+if [ "\$1" = "boot" ]; then
+    echo "CARRIER_BOOT_RFTAR: \$*" > "${P4_PID1_CARRIER_LOG}"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$P4_USB/mzd-carrier"
+OUT_P4_RFTAR=$(
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_MOCK_MOVING=0 \
+    MZD_OEM_PID1_HANDOFF=1 \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
+    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
+    MZD_OEM_P1_DIR="$P4_PID1_P1" \
+    MZD_OEM_P3_DIR="$P4_PID1_P3" \
+    sh "$OEM_SH" \
+        --usb-dir "$P4_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+mv -f "$TMP_ROOT/p4-carrier-rftar.bak" "$P4_USB/mzd-carrier"
+assert_contains "$OUT_P4_RFTAR" "OEM_PROMPT_DONE: action=install mode=path-a-pid1-handoff status=ok" "Phase 5 P2: FAT32 rootfs.tar install routes via PID-1 handoff"
+if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
+    && grep -Fxq "ROOTFS_REL=rootfs.tar" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
+    && grep -Fxq "ROOTFS_SHA256=${P4_RFTAR_SHA}" "$P4_USB/MZD_RECOVERY/pending-pid1.env"; then
+    pass "Phase 5 P2: PID-1 handoff stages ROOTFS_REL=rootfs.tar + ROOTFS_SHA256 from SHA256SUMS"
+else
+    fail "Phase 5 P2: missing ROOTFS_REL=rootfs.tar or ROOTFS_SHA256 in pending-pid1.env"
+fi
+rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs.tar" "$P4_USB/SHA256SUMS"
+
 # P1-3: RESUME_OP=uninstall on an OS USB stick carrying cmu-boot.toml + mzd-carrier MUST verify
 # and stage mzd-carrier so live Stock routes uninstall resume through PID-1 Flash-Helper!
 mkdir -p "$P4_USB/MZD_RECOVERY"

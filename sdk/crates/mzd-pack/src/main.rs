@@ -20,6 +20,7 @@ USAGE:
   mzd-pack pack   --guest <mzd-guest.toml> --lock <mzd-kit.lock> --out <DIR>
                   [--binary <PATH>] [--base <mzd-kit-base.tar.zst>] [--layer <id>=<PATH>]...
                   [--format live-usb|split-toob|both]
+                  [--rootfs-dir <DIR> | --rootfs-tar <FILE>]
                   [--allow-host-binary] [--allow-bench-cmdline]
   mzd-pack lock   --base <mzd-kit-base.tar.zst> --kit-version <VER>
                   [--profile sd-only|fastboot-emmc-boot1]
@@ -57,6 +58,8 @@ fn cmd_pack(args: &[String]) -> i32 {
     let mut layer_overrides: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut out_dir: Option<PathBuf> = None;
     let mut format = OutputFormat::LiveUsb;
+    let mut rootfs_dir: Option<PathBuf> = None;
+    let mut rootfs_tar: Option<PathBuf> = None;
     let mut allow_host_binary = false;
     let mut allow_bench_cmdline = false;
 
@@ -132,6 +135,28 @@ fn cmd_pack(args: &[String]) -> i32 {
                     return 2;
                 }
             },
+            "--rootfs-dir" => match next_val(args, &mut i, "--rootfs-dir") {
+                Ok(v) if !v.is_empty() => rootfs_dir = Some(PathBuf::from(v)),
+                Ok(_) => {
+                    eprintln!("error: --rootfs-dir requires a non-empty path");
+                    return 2;
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--rootfs-tar" => match next_val(args, &mut i, "--rootfs-tar") {
+                Ok(v) if !v.is_empty() => rootfs_tar = Some(PathBuf::from(v)),
+                Ok(_) => {
+                    eprintln!("error: --rootfs-tar requires a non-empty path");
+                    return 2;
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
             "--allow-host-binary" => allow_host_binary = true,
             "--allow-bench-cmdline" => allow_bench_cmdline = true,
             other => {
@@ -161,6 +186,8 @@ fn cmd_pack(args: &[String]) -> i32 {
         layer_overrides,
         out_dir,
         format,
+        rootfs_dir,
+        rootfs_tar,
         allow_host_binary,
         allow_bench_cmdline,
     };
@@ -170,8 +197,12 @@ fn cmd_pack(args: &[String]) -> i32 {
             for w in &rep.compat_warnings {
                 eprintln!("MZD_COMPAT_WARN: {w}");
             }
+            let rf_part = match rep.rootfs_tar_bytes {
+                Some(b) => format!(" rootfs_tar={b}B"),
+                None => String::new(),
+            };
             println!(
-                "MZD_PACK_OK: guest={} kit={} profile={} format={:?} layers={} layer_cpio={}B overlay_cpio={}B initramfs={}B elapsed_ms={}",
+                "MZD_PACK_OK: guest={} kit={} profile={} format={:?} layers={} layer_cpio={}B overlay_cpio={}B initramfs={}B{} elapsed_ms={}",
                 rep.guest_id,
                 rep.kit_version,
                 rep.profile,
@@ -180,6 +211,7 @@ fn cmd_pack(args: &[String]) -> i32 {
                 rep.layer_overlay_cpio_bytes,
                 rep.guest_overlay_cpio_bytes,
                 rep.final_initramfs_bytes,
+                rf_part,
                 rep.elapsed.as_millis()
             );
             0

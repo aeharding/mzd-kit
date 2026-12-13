@@ -1086,6 +1086,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     let mut os_name: Option<String> = None;
     let mut os_version: Option<String> = None;
     let mut rootfs_rel: Option<String> = None;
+    let mut expected_rootfs_sha256: Option<Digest> = None;
     let mut scratch_dev: Option<String> = None;
     let mut update_kernel_path: Option<PathBuf> = None;
     let mut update_initramfs_path: Option<PathBuf> = None;
@@ -1158,6 +1159,13 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 }
                 "--rootfs-rel" => {
                     rootfs_rel = Some(next_val(args, &mut i, "--rootfs-rel")?);
+                }
+                "--rootfs-sha256" => {
+                    let raw = next_val(args, &mut i, "--rootfs-sha256")?;
+                    expected_rootfs_sha256 = Some(
+                        Digest::from_hex(&raw)
+                            .map_err(|e| format!("invalid --rootfs-sha256: {e}"))?,
+                    );
                 }
                 "--scratch-dev" => {
                     scratch_dev = Some(next_val(args, &mut i, "--scratch-dev")?);
@@ -1246,6 +1254,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
             || os_name.is_some()
             || os_version.is_some()
             || rootfs_rel.is_some()
+            || expected_rootfs_sha256.is_some()
             || scratch_dev.is_some()
             || update_kernel_path.is_some()
             || update_initramfs_path.is_some()
@@ -1336,6 +1345,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                     || expected_update_kernel_sha256.is_some()
                     || expected_update_initramfs_sha256.is_some()
                     || rootfs_rel.is_some()
+                    || expected_rootfs_sha256.is_some()
                     || cmdline_arg.is_some()
                 {
                     eprintln!(
@@ -1547,6 +1557,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                     expected_kernel_sha256: expected_update_kernel_sha256.unwrap(),
                     expected_initramfs_sha256: expected_update_initramfs_sha256.unwrap(),
                     rootfs_rel: rootfs_rel.unwrap(),
+                    expected_rootfs_sha256,
                     os_name: os_name.clone(),
                     os_version: os_version.clone(),
                     scratch_dev: scratch_dev.clone(),

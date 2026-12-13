@@ -2211,3 +2211,98 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         37
     );
 }
+
+#[test]
+fn cli_path_a_swap_and_pid1_env_support_fat32_rootfs_tar_with_sha256() {
+    use mzd_boot_layout::boot_state::{
+        BOOT_STATE_REL_PATH, BootState, SlotId, SlotMetadata, save_boot_state_atomic,
+    };
+    use option_a2_ffx00::pid1_helper::{FlashHelperConfig, parse_action_env};
+    use option_a2_ffx00::tar_stream::{TarTreePolicy, archive_dir_to_tar_with_policy};
+
+    let tmp = TempDir::new("cli-patha-rftar");
+    let p3_dir = tmp.path().join("p3");
+    let src_dir = tmp.path().join("os-src");
+    fs::create_dir_all(src_dir.join("bin")).unwrap();
+    fs::write(src_dir.join("init"), b"#!/bin/sh\necho ok\n").unwrap();
+    fs::write(src_dir.join("bin/app"), b"BIN").unwrap();
+    let tar_path = tmp.path().join("rootfs.tar");
+    let rep =
+        archive_dir_to_tar_with_policy(&src_dir, &tar_path, TarTreePolicy::OsRootfs, |_, _| {})
+            .expect("archive rootfs.tar");
+
+    let mut init_slot = SlotMetadata::empty(SlotId::A);
+    init_slot.present = true;
+    init_slot.os_name = "InitialOS".to_string();
+    init_slot.rootfs_sha256 = Some("a".repeat(64));
+    let mut bs = BootState::new_empty();
+    bs.commit_slot_install(SlotId::A, init_slot, Some("b".repeat(64)))
+        .unwrap();
+    save_boot_state_atomic(&p3_dir.join(BOOT_STATE_REL_PATH), &bs).unwrap();
+
+    // 1. CLI `path-a-swap --rootfs-tar` + matching `--rootfs-tar-sha256` succeeds!
+    let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
+    let out = Command::new(bin)
+        .args([
+            "path-a-swap",
+            "--p3-dir",
+            p3_dir.to_str().unwrap(),
+            "--rootfs-tar",
+            tar_path.to_str().unwrap(),
+            "--rootfs-tar-sha256",
+            &rep.tar_sha256.to_string(),
+            "--os-name",
+            "Fat32SwapOS",
+            "--os-version",
+            "2.0.0",
+        ])
+        .output()
+        .expect("run path-a-swap --rootfs-tar");
+    assert!(
+        out.status.success(),
+        "path-a-swap --rootfs-tar failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("PATH_A_SWAP_OK: prev_slot=a target_slot=b"));
+    assert!(p3_dir.join("mzd-boot/slots/b/rootfs/init").is_file());
+
+    // 2. CLI mutually exclusive `--rootfs-dir` + `--rootfs-tar` MUST fail closed!
+    let bad_both = Command::new(bin)
+        .args([
+            "path-a-swap",
+            "--p3-dir",
+            p3_dir.to_str().unwrap(),
+            "--rootfs-dir",
+            src_dir.to_str().unwrap(),
+            "--rootfs-tar",
+            tar_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_both.status.success());
+
+    // 3. PID-1 action.env parses `GL_FH_ROOTFS_REL=rootfs.tar` + `GL_FH_ROOTFS_SHA256=...`
+    let env_txt = format!(
+        "GL_FH_ACTION=path-a-install\n\
+         GL_FH_KERNEL_PATH=/gl-fh/kernel.dtb\n\
+         GL_FH_KERNEL_SHA256={}\n\
+         GL_FH_INITRAMFS_PATH=/gl-fh/initramfs.bin\n\
+         GL_FH_INITRAMFS_SHA256={}\n\
+         GL_FH_CMDLINE=mzd.direct_ibc=1\n\
+         GL_FH_ROOTFS_REL=rootfs.tar\n\
+         GL_FH_ROOTFS_SHA256={}\n",
+        "1".repeat(64),
+        "2".repeat(64),
+        rep.tar_sha256
+    );
+    let parsed = parse_action_env(&env_txt).expect("parse rootfs.tar action.env");
+    assert!(matches!(
+        parsed,
+        FlashHelperConfig::PathAInstall {
+            ref rootfs_rel,
+            expected_rootfs_sha256: Some(d),
+            ..
+        } if rootfs_rel == "rootfs.tar" && d == rep.tar_sha256
+    ));
+}

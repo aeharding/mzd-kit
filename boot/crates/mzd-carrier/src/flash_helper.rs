@@ -84,6 +84,7 @@ pub enum FlashHelperAction {
         expected_kernel_sha256: Digest,
         expected_initramfs_sha256: Digest,
         rootfs_rel: String,
+        expected_rootfs_sha256: Option<Digest>,
         os_name: Option<String>,
         os_version: Option<String>,
         scratch_dev: Option<String>,
@@ -442,11 +443,17 @@ pub fn build_flash_helper_initrd(
             expected_kernel_sha256,
             expected_initramfs_sha256,
             rootfs_rel,
+            expected_rootfs_sha256,
             os_name,
             os_version,
             scratch_dev,
         } => {
             validate_safe_rel_dir(rootfs_rel, "rootfs_rel")?;
+            if expected_rootfs_sha256.is_some() && !rootfs_rel.ends_with(".tar") {
+                return Err(KexecStockError::InvalidInput(
+                    "expected_rootfs_sha256 requires a .tar rootfs_rel path".to_string(),
+                ));
+            }
             if let Some(dev) = scratch_dev {
                 validate_scratch_dev_hint(dev)?;
             }
@@ -491,6 +498,9 @@ pub fn build_flash_helper_initrd(
             ));
             env_lines.push("GL_FH_EMBED_STOCK=1".to_string());
             env_lines.push(format!("GL_FH_ROOTFS_REL={rootfs_rel}"));
+            if let Some(rf_sha) = expected_rootfs_sha256 {
+                env_lines.push(format!("GL_FH_ROOTFS_SHA256={rf_sha}"));
+            }
             if let Some(name) = sanitize_os_name(os_name) {
                 env_lines.push(format!("GL_FH_OS_NAME={name}"));
             }

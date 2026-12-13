@@ -239,6 +239,8 @@ fn pack_both_live_usb_and_split_toob_fast_and_verifiable() {
         layer_overrides: BTreeMap::new(),
         out_dir: out_dir.clone(),
         format: OutputFormat::Both,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -312,6 +314,8 @@ fn pack_fails_closed_on_lock_sha_mismatch_and_non_arm_elf() {
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out1"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -331,6 +335,8 @@ fn pack_fails_closed_on_lock_sha_mismatch_and_non_arm_elf() {
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out2"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: true,
         allow_bench_cmdline: false,
     })
@@ -367,6 +373,8 @@ fn pack_real_hello_cmu_template_manifest_end_to_end() {
         layer_overrides: BTreeMap::new(),
         out_dir: out_dir.clone(),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -469,6 +477,8 @@ fn pack_composable_sidecar_layer_and_multi_file_rootfs_under_500ms() {
         layer_overrides: overrides,
         out_dir: out_dir.clone(),
         format: OutputFormat::Both,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -592,6 +602,8 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         layer_overrides: overrides.clone(),
         out_dir: tmp.path().join("out-evil"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -633,6 +645,8 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
             layer_overrides: prot_ov,
             out_dir: tmp.path().join("out-prot"),
             format: OutputFormat::LiveUsb,
+            rootfs_dir: None,
+            rootfs_tar: None,
             allow_host_binary: false,
             allow_bench_cmdline: false,
         })
@@ -665,6 +679,8 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out-dup"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -687,6 +703,8 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         layer_overrides: overrides,
         out_dir: tmp.path().join("out-tamper"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -781,6 +799,8 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out-manifest-bin"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -800,6 +820,8 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out-missing-explicit"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -827,6 +849,8 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out-cli-override"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -853,6 +877,8 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out-bare"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -891,6 +917,8 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out-conflict"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -964,6 +992,8 @@ fn version_compatibility_matrix_and_mismatch_warnings() {
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out-ok"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -1000,6 +1030,8 @@ fn version_compatibility_matrix_and_mismatch_warnings() {
         layer_overrides: BTreeMap::new(),
         out_dir: tmp.path().join("out-drift"),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -1274,6 +1306,8 @@ fn p1_6_pack_live_usb_emits_kexec_module_version_and_canonical_board() {
         layer_overrides: BTreeMap::new(),
         out_dir: out.clone(),
         format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -1302,4 +1336,122 @@ fn p1_6_pack_live_usb_emits_kexec_module_version_and_canonical_board() {
     // Tampering kexec_module MUST fail verify_live_usb_dir closed!
     fs::write(live_dir.join("oc_kexec_jump-hw11.ko"), b"tampered").unwrap();
     assert!(verify_live_usb_dir(&live_dir).is_err());
+}
+
+#[test]
+fn pack_guest_and_verify_single_fat32_rootfs_tar_dir_and_tar_modes() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new("pack-rootfs-tar");
+    let base_tar = make_mock_base_tar(tmp.path(), 1024);
+
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(&guest_dir).unwrap();
+    fs::write(guest_dir.join("hello"), make_arm32_elf(256)).unwrap();
+    let guest_toml = guest_dir.join("mzd-guest.toml");
+    fs::write(
+        &guest_toml,
+        "[guest]\nid = \"hello\"\nname = \"Hello\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1\"\nentrypoint = \"hello\"\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let lock = guest_dir.join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.4.0", "fastboot-emmc-boot1", &lock).unwrap();
+
+    // Prepare OS rootfs dir with executable /init + POSIX symlinks (preserved inside FAT32 rootfs.tar!)
+    let rf_dir = tmp.path().join("os-rootfs");
+    fs::create_dir_all(rf_dir.join("bin")).unwrap();
+    fs::write(rf_dir.join("init"), b"#!/bin/sh\nexec /bin/busybox sh\n").unwrap();
+    fs::set_permissions(rf_dir.join("init"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(rf_dir.join("bin/busybox"), b"ELF-BB").unwrap();
+    symlink("busybox", rf_dir.join("bin/sh")).unwrap();
+
+    // 1. Pack with --rootfs-dir -> emits rootfs.tar + SHA256SUMS entry & verifies cleanly!
+    let out1 = tmp.path().join("out-from-dir");
+    let rep1 = pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml.clone(),
+        lock_path: lock.clone(),
+        binary_override: None,
+        base_bundle_override: Some(base_tar.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: out1.clone(),
+        format: OutputFormat::LiveUsb,
+        rootfs_dir: Some(rf_dir.clone()),
+        rootfs_tar: None,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .expect("pack_guest with rootfs_dir");
+    let live1 = rep1.live_usb_dir.expect("live_usb_dir");
+    let packed_tar = live1.join("rootfs.tar");
+    assert!(packed_tar.is_file());
+    let tar_sha = rep1.rootfs_tar_sha256.expect("rootfs_tar_sha256");
+    assert!(rep1.rootfs_tar_bytes.unwrap_or(0) >= 1536);
+    let sums1 = fs::read_to_string(live1.join("SHA256SUMS")).unwrap();
+    assert!(sums1.contains(&format!("{}  rootfs.tar", tar_sha.to_hex())));
+    verify_live_usb_dir(&live1).expect("verify_live_usb_dir with rootfs.tar");
+
+    // 2. Pack with --rootfs-tar (prebuilt tar) -> identical SHA-256 & verifies cleanly!
+    let out2 = tmp.path().join("out-from-tar");
+    let rep2 = pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml.clone(),
+        lock_path: lock.clone(),
+        binary_override: None,
+        base_bundle_override: Some(base_tar.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: out2.clone(),
+        format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: Some(packed_tar.clone()),
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .expect("pack_guest with rootfs_tar");
+    assert_eq!(rep2.rootfs_tar_sha256, Some(tar_sha));
+    let live2 = rep2.live_usb_dir.expect("live2");
+    verify_live_usb_dir(&live2).expect("verify_live_usb_dir from prebuilt tar");
+
+    // 3. Tampering rootfs.tar MUST fail verify_live_usb_dir closed!
+    let mut raw = fs::read(live2.join("rootfs.tar")).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 0xff;
+    fs::write(live2.join("rootfs.tar"), &raw).unwrap();
+    assert!(verify_live_usb_dir(&live2).is_err());
+
+    // 4. Both --rootfs-dir and --rootfs-tar, or --format split-toob, MUST fail closed!
+    assert!(
+        pack_guest(&PackOptions {
+            guest_dir: guest_dir.clone(),
+            guest_manifest_path: guest_toml.clone(),
+            lock_path: lock.clone(),
+            binary_override: None,
+            base_bundle_override: Some(base_tar.clone()),
+            layer_overrides: BTreeMap::new(),
+            out_dir: tmp.path().join("out-both-err"),
+            format: OutputFormat::LiveUsb,
+            rootfs_dir: Some(rf_dir.clone()),
+            rootfs_tar: Some(packed_tar.clone()),
+            allow_host_binary: false,
+            allow_bench_cmdline: false,
+        })
+        .is_err()
+    );
+    assert!(
+        pack_guest(&PackOptions {
+            guest_dir,
+            guest_manifest_path: guest_toml,
+            lock_path: lock,
+            binary_override: None,
+            base_bundle_override: Some(base_tar),
+            layer_overrides: BTreeMap::new(),
+            out_dir: tmp.path().join("out-split-err"),
+            format: OutputFormat::SplitToob,
+            rootfs_dir: Some(rf_dir),
+            rootfs_tar: None,
+            allow_host_binary: false,
+            allow_bench_cmdline: false,
+        })
+        .is_err()
+    );
 }

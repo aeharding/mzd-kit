@@ -501,17 +501,45 @@ else
 fi
 rm -f "$HEALTH_MOCK"
 
-# 7c: Legitimate regular health file -> real mzd-carrier settle succeeds & resets attempts to 2!
+# 7b-2: Bogus / partial health file content MUST still fail closed
+printf 'not-ready\n' > "$HEALTH_MOCK"
+if MZD_HEALTH_FILE="$HEALTH_MOCK" MZD_SETTLED_STAMP="$SETTLED_MOCK" MZD_SETTLE_TIMEOUT_S=1 MZD_BOOT_BIN="$BOOT_BIN" \
+    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null 2>&1; then
+    fail "settle-boot.sh must reject bogus health marker content"
+else
+    pass "settle-boot.sh rejects bogus health marker content"
+fi
+rm -f "$HEALTH_MOCK"
+
+# 7c: Legitimate regular health file (`status=healthy`) -> real mzd-carrier settle succeeds & resets attempts to 2!
 printf 'status=healthy\nmode=kodo_gles2\nvip_acks=3\nwdi_kicks=2\n' > "$HEALTH_MOCK"
 if MZD_HEALTH_FILE="$HEALTH_MOCK" MZD_SETTLED_STAMP="$SETTLED_MOCK" MZD_SETTLE_TIMEOUT_S=2 MZD_BOOT_BIN="$BOOT_BIN" \
     sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
-    pass "settle-boot.sh invokes real mzd-carrier settle when healthy"
+    pass "settle-boot.sh invokes real mzd-carrier settle when healthy (status=healthy)"
 else
-    fail "settle-boot.sh failed on healthy daemon"
+    fail "settle-boot.sh failed on healthy daemon (status=healthy)"
 fi
 assert_eq "$(grep '^status=' "${CMUBOOT_MOCK}/cmu-boot.state")" "status=settled" "cmu-boot.state status reset to settled"
 assert_eq "$(grep '^remaining_attempts=' "${CMUBOOT_MOCK}/cmu-boot.state")" "remaining_attempts=2" "cmu-boot.state remaining_attempts restored to 2"
 assert_eq "$(grep '^boot_count=' "${CMUBOOT_MOCK}/cmu-boot.state")" "boot_count=1" "cmu-boot.state preserves boot_count=1"
+
+# 7d: Exact `mzdd` `/run/mzd/healthy` payload (`ready\n`) MUST also settle cleanly (Phase 5 P0)!
+cat > "${CMUBOOT_MOCK}/cmu-boot.state" << 'EOF'
+schema = 1
+status = "booting"
+remaining_attempts = 1
+boot_count = 2
+EOF
+printf 'ready\n' > "$HEALTH_MOCK"
+rm -f "$SETTLED_MOCK"
+if MZD_HEALTH_FILE="$HEALTH_MOCK" MZD_SETTLED_STAMP="$SETTLED_MOCK" MZD_SETTLE_TIMEOUT_S=2 MZD_BOOT_BIN="$BOOT_BIN" \
+    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
+    pass "settle-boot.sh settles cleanly on mzdd 'ready' /run/mzd/healthy sentinel"
+else
+    fail "settle-boot.sh failed on mzdd 'ready' /run/mzd/healthy sentinel"
+fi
+assert_eq "$(grep '^status=' "${CMUBOOT_MOCK}/cmu-boot.state")" "status=settled" "cmu-boot.state status reset to settled on mzdd ready"
+assert_eq "$(grep '^remaining_attempts=' "${CMUBOOT_MOCK}/cmu-boot.state")" "remaining_attempts=2" "cmu-boot.state remaining_attempts restored to 2 on mzdd ready"
 
 # ---------------------------------------------------------------------------
 # 7. supervise.sh Crash-Restart, Log Rotation & Clean SIGTERM

@@ -33,8 +33,8 @@ use crate::mzf1::{
 #[cfg(target_os = "linux")]
 use crate::path_a::{
     MzdBootPayloadSpec, PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions,
-    ProgressEmitKind, ProgressEmitThrottle, SlotOsInstallSpec, execute_path_a_install_or_resume,
-    execute_path_a_uninstall_or_resume,
+    ProgressEmitKind, ProgressEmitThrottle, RootfsSource, SlotOsInstallSpec,
+    execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
 };
 #[cfg(target_os = "linux")]
 use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind, probe_scratch_directory};
@@ -116,6 +116,7 @@ pub enum FlashHelperConfig {
         expected_initramfs_sha256: Digest,
         cmdline: String,
         rootfs_rel: String,
+        expected_rootfs_sha256: Option<Digest>,
         os_name: String,
         os_version: Option<String>,
         scratch_dev: Option<String>,
@@ -202,6 +203,7 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
     let mut os_name = DEFAULT_OS_DISPLAY_NAME.to_string();
     let mut os_version: Option<String> = None;
     let mut rootfs_rel: Option<String> = None;
+    let mut expected_rootfs_sha256: Option<Digest> = None;
     let mut scratch_dev: Option<String> = None;
     let mut expected_stock_sha256: Option<Digest> = None;
     let mut kernel_path: Option<PathBuf> = None;
@@ -263,6 +265,12 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
             "GL_FH_ROOTFS_REL" => {
                 if !val.is_empty() {
                     rootfs_rel = Some(validate_action_rel_dir(val, key)?);
+                }
+            }
+            "GL_FH_ROOTFS_SHA256" => {
+                if !val.is_empty() {
+                    expected_rootfs_sha256 =
+                        Some(Digest::from_hex(val).map_err(OptionA2Error::InvalidInput)?);
                 }
             }
             "GL_FH_SCRATCH_DEV" => {
@@ -401,6 +409,7 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
                 expected_initramfs_sha256: irsha,
                 cmdline,
                 rootfs_rel: rf_rel,
+                expected_rootfs_sha256,
                 os_name,
                 os_version,
                 scratch_dev,
@@ -1461,26 +1470,33 @@ pub fn run_as_pid1() -> ! {
         linux_sys::sync_and_reboot();
     }
 
-    // Load user's own spidev.ko (plus ext4 + optional vfat/USB storage modules for Path A!) via
-    // strictly read-only relfs mount -> immediate umount BEFORE any /dev/ffx00 write, then start
-    // background Renesas VIP SPI + DO_WDI keepalive thread (#56)!
+    // Two-phase Stock module bring-up via strictly read-only `/dev/ffx01p1` relfs mount:
+    //   Phase A: load ONLY `spidev.ko` -> IMMEDIATELY start background Renesas VIP SPI 0x0030 +
+    //            DO_WDI keepalive thread so slow eMMC/USB driver probes can NEVER race the 20 s
+    //            VIP watchdog (Phase 5 P1)!
+    //   Phase B: with VIP keepalive already running, load `mmc`/`ext4`/`vfat`/`usb-storage` and
+    //            unconditionally unmount `/newroot` BEFORE any `/dev/ffx00` write!
     let need_vip = requires_vip_keepalive(&cfg);
-    let vip_guard = match linux_sys::load_stock_modules_from_ro_relfs(&release, need_mmc, is_path_a)
-        .and_then(|()| linux_sys::VipKeepaliveGuard::start())
-    {
-        Ok(g) => {
-            println!("GL_FLASH_HELPER_VIP_STARTED: dev={VIP_SPI_DEV} required={need_vip}");
-            Some(g)
-        }
-        Err(e) => {
-            if need_vip {
-                eprintln!(
-                    "GL_FLASH_HELPER_FAIL: VIP SPI keepalive required for long flash (>20s WDT): {e}"
+    let vip_guard = match linux_sys::load_stock_modules_and_start_vip(
+        &release, need_mmc, is_path_a, need_vip,
+    ) {
+        Ok(g) => g,
+        Err((maybe_guard, e)) => {
+            eprintln!("GL_FLASH_HELPER_FAIL: {e}");
+            if let Some(guard) = maybe_guard {
+                let stats = guard.stop_and_join();
+                println!(
+                    "GL_FLASH_HELPER_VIP: transfers={} acks={} valid={} nacks={} hb={} wdi={} cs_change={}",
+                    stats.transfers,
+                    stats.rx_acks,
+                    stats.rx_valid,
+                    stats.rx_nacks,
+                    stats.hb_queued,
+                    stats.wdi_kicks,
+                    stats.cs_change
                 );
-                linux_sys::sync_and_reboot();
             }
-            eprintln!("GL_FLASH_HELPER_VIP_WARN: {e} (proceeding with fast 512 B Sector-0 revert)");
-            None
+            linux_sys::sync_and_reboot();
         }
     };
 
@@ -1563,16 +1579,17 @@ mod linux_sys {
         LVDS_SER_HDCP_OFF_CMD, MIN_SCRATCH_FREE_BYTES, MzdBootPayloadSpec, OptionA2Error,
         PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions, ProgressEmitKind,
         ProgressEmitThrottle, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation,
-        RecoveryStage, ScratchMediaKind, ShrinkPolicy, SlotBootMode, SlotOsInstallSpec,
-        USB_HOST1_PWR_ALIAS, USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIAS, USB_OTG_PWR_GPIO,
-        USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS, VIP_FRAME_LEN,
-        VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ, VipKeepaliveStats, VipLinkMini,
-        WriteSafetyAuth, blkpg, build_fsck_relfs_args, build_mkfs_ext4_args, build_mkfs_relfs_args,
-        encode_lvds_brightness_cmd, execute_path_a_install_or_resume,
-        execute_path_a_uninstall_or_resume, load_recovery_journal, parse_elf_pt_interp,
-        probe_scratch_directory, resolve_ext4_module_paths, resolve_mmc_module_paths,
-        resolve_modules_dep_chain, resolve_relfs_module_paths, resolve_spidev_module_path,
-        resolve_sysfs_gpio_dir, resolve_under_root, validate_vip_spi_dev,
+        RecoveryStage, RootfsSource, ScratchMediaKind, ShrinkPolicy, SlotBootMode,
+        SlotOsInstallSpec, USB_HOST1_PWR_ALIAS, USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIAS,
+        USB_OTG_PWR_GPIO, USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS,
+        VIP_FRAME_LEN, VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
+        VipKeepaliveStats, VipLinkMini, WriteSafetyAuth, blkpg, build_fsck_relfs_args,
+        build_mkfs_ext4_args, build_mkfs_relfs_args, encode_lvds_brightness_cmd,
+        execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
+        load_recovery_journal, parse_elf_pt_interp, probe_scratch_directory,
+        resolve_ext4_module_paths, resolve_mmc_module_paths, resolve_modules_dep_chain,
+        resolve_relfs_module_paths, resolve_spidev_module_path, resolve_sysfs_gpio_dir,
+        resolve_under_root, validate_vip_spi_dev,
     };
     use std::ffi::{CString, c_char, c_int, c_long, c_ulong, c_void};
     use std::fs::{File, OpenOptions};
@@ -1861,28 +1878,50 @@ mod linux_sys {
         }
     }
 
-    /// Load Stock's own `spidev.ko`, eMMC stack (`mmc_core -> sdhci -> sdhci-platform ->
-    /// mmc_block`), and (for Path A) `ext4` + `usb-storage` modules by loading `relos/reliance/relfs`
-    /// from Stock's initrd, strictly read-only mounting `/dev/ffx01p1` on `/newroot`
-    /// (`MS_RDONLY | MS_NOATIME`), calling `SYS_init_module`, and unconditionally unmounting
-    /// `/newroot` BEFORE any write to `/dev/ffx00`!
-    pub(super) fn load_stock_modules_from_ro_relfs(
+    /// Two-phase Stock module bring-up via strictly read-only `/dev/ffx01p1` relfs mount
+    /// (`MS_RDONLY | MS_NOATIME`):
+    /// 1. **Phase A (fast VIP bring-up):** Load `spidev.ko`, wait for `/dev/spidev1.0`, and
+    ///    IMMEDIATELY start [`VipKeepaliveGuard`] so Renesas VIP SPI `0x0030` + `DO_WDI` is
+    ///    already feeding the 20 s hardware watchdog BEFORE any slow eMMC/USB driver probes.
+    /// 2. **Phase B (storage modules under live VIP protection):** Load eMMC (`mmc_core -> sdhci ->
+    ///    sdhci-platform -> mmc_block`) and Path A (`mbcache -> jbd2 -> ext4`, optional `vfat`,
+    ///    `usb-storage`) modules, then unconditionally unmount `/newroot` via [`RoStockRootGuard`]
+    ///    BEFORE returning (guaranteeing `/newroot` is NEVER mounted during `/dev/ffx00` writes!).
+    pub(super) fn load_stock_modules_and_start_vip(
         release: &str,
         need_mmc_mods: bool,
         need_path_a_mods: bool,
-    ) -> Result<(), String> {
+        need_vip: bool,
+    ) -> Result<Option<VipKeepaliveGuard>, (Option<VipKeepaliveGuard>, String)> {
         let spi_path = Path::new(VIP_SPI_DEV);
         let spi_ready = std::fs::symlink_metadata(spi_path)
             .map(|m| m.file_type().is_char_device())
             .unwrap_or(false);
+
         if spi_ready && !need_mmc_mods && !need_path_a_mods {
-            return Ok(());
+            return match VipKeepaliveGuard::start() {
+                Ok(g) => {
+                    println!("GL_FLASH_HELPER_VIP_STARTED: dev={VIP_SPI_DEV} required={need_vip}");
+                    Ok(Some(g))
+                }
+                Err(e) if need_vip => Err((
+                    None,
+                    format!("VIP SPI keepalive required for long flash (>20s WDT): {e}"),
+                )),
+                Err(e) => {
+                    eprintln!(
+                        "GL_FLASH_HELPER_VIP_WARN: {e} (proceeding with fast 512 B Sector-0 revert)"
+                    );
+                    Ok(None)
+                }
+            };
         }
 
         if !is_fs_registered("relfs") {
             let relfs_mods = resolve_relfs_module_paths(Path::new("/lib/modules"), release);
             for mpath in &relfs_mods {
-                insmod_file(mpath).map_err(|e| format!("insmod {}: {e}", mpath.display()))?;
+                insmod_file(mpath)
+                    .map_err(|e| (None, format!("insmod {}: {e}", mpath.display())))?;
                 println!("GL_FLASH_HELPER_INSMOD_OK: {}", mpath.display());
             }
         }
@@ -1894,49 +1933,81 @@ mod linux_sys {
             30,
             Duration::from_millis(100),
         ) {
-            return Err("/dev/ffx01p1 did not appear within 3 s".to_string());
+            return Err((None, "/dev/ffx01p1 did not appear within 3 s".to_string()));
         }
 
         let newroot = Path::new("/newroot");
         if let Ok(m) = std::fs::symlink_metadata(newroot)
             && m.file_type().is_symlink()
         {
-            return Err("refusing symlink /newroot".to_string());
+            return Err((None, "refusing symlink /newroot".to_string()));
         }
-        let _ = std::fs::create_dir_all(newroot);
 
-        // Strictly read-only mount matching Stock `/init` flags `0x0401` (`MS_RDONLY | MS_NOATIME`).
-        mount_fs(
-            "/dev/ffx01p1",
-            "/newroot",
-            "relfs",
-            MS_RDONLY | MS_NOATIME,
-            "",
-        )?;
+        // RAII read-only mount (`MS_RDONLY | MS_NOATIME`): guarantees `/newroot` is ALWAYS
+        // unmounted on every exit path before any `/dev/ffx00` write or reboot!
+        let ro_root = RoStockRootGuard::mount().map_err(|e| (None, e.to_string()))?;
 
-        let mut insmod_res = if spi_ready {
+        // --- Phase A: load spidev.ko FIRST and start VIP SPI + DO_WDI immediately! ---
+        let spidev_res: Result<(), String> = if spi_ready {
             Ok(())
         } else {
             match resolve_spidev_module_path(newroot, release) {
                 Some(ko) => insmod_file(&ko)
                     .map(|()| println!("GL_FLASH_HELPER_INSMOD_OK: {}", ko.display()))
-                    .map_err(|e| format!("insmod {}: {e}", ko.display())),
+                    .map_err(|e| format!("insmod {}: {e}", ko.display()))
+                    .and_then(|()| {
+                        if wait_char_dev(
+                            spi_path,
+                            "/sys/class/spidev/spidev1.0/dev",
+                            20,
+                            Duration::from_millis(100),
+                        ) {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "{VIP_SPI_DEV} did not appear within 2 s after spidev.ko"
+                            ))
+                        }
+                    }),
                 None => Err(format!(
                     "spidev.ko not found under /newroot/lib/modules/{{{release},3.0.35,*}}"
                 )),
             }
         };
 
+        let vip_guard = match spidev_res.and_then(|()| VipKeepaliveGuard::start()) {
+            Ok(g) => {
+                println!("GL_FLASH_HELPER_VIP_STARTED: dev={VIP_SPI_DEV} required={need_vip}");
+                Some(g)
+            }
+            Err(e) if need_vip => {
+                drop(ro_root);
+                return Err((
+                    None,
+                    format!("VIP SPI keepalive required for long flash (>20s WDT): {e}"),
+                ));
+            }
+            Err(e) => {
+                eprintln!(
+                    "GL_FLASH_HELPER_VIP_WARN: {e} (proceeding with fast 512 B Sector-0 revert)"
+                );
+                None
+            }
+        };
+
+        // --- Phase B: load eMMC & Path A storage modules while VIP keepalive is active ---
+        let mut storage_res: Result<(), String> = Ok(());
+
         // Load Stock 3.0.35 eMMC stack (`mmc_core -> sdhci -> sdhci-platform -> mmc_block`)
         // whenever Path A or eMMC `boot1` (`MZF1` anchor / scrub) needs `/dev/mmcblk0*`.
-        if insmod_res.is_ok() && need_mmc_mods {
+        if need_mmc_mods {
             let mmc_mods = resolve_mmc_module_paths(newroot, release);
             for ko in &mmc_mods {
                 match insmod_file(ko) {
                     Ok(()) => println!("GL_FLASH_HELPER_INSMOD_OK: {}", ko.display()),
                     Err(e) => {
                         if need_path_a_mods {
-                            insmod_res = Err(format!("insmod mmc dep {}: {e}", ko.display()));
+                            storage_res = Err(format!("insmod mmc dep {}: {e}", ko.display()));
                             break;
                         }
                         eprintln!("GL_FLASH_HELPER_INSMOD_WARN: {}: {e}", ko.display());
@@ -1946,25 +2017,25 @@ mod linux_sys {
         }
 
         // P0-3: Stock 3.0.35 ships ext4 as loadable modules (`mbcache -> jbd2 -> ext4`).
-        if insmod_res.is_ok() && need_path_a_mods {
+        if storage_res.is_ok() && need_path_a_mods {
             if !is_fs_registered("ext4") {
                 let ext4_mods = resolve_ext4_module_paths(newroot, release);
                 for ko in &ext4_mods {
                     if let Err(e) = insmod_file(ko) {
-                        insmod_res = Err(format!("insmod ext4 dep {}: {e}", ko.display()));
+                        storage_res = Err(format!("insmod ext4 dep {}: {e}", ko.display()));
                         break;
                     }
                     println!("GL_FLASH_HELPER_INSMOD_OK: {}", ko.display());
                 }
-                if insmod_res.is_ok() && !is_fs_registered("ext4") {
-                    insmod_res =
+                if storage_res.is_ok() && !is_fs_registered("ext4") {
+                    storage_res =
                         Err("ext4 still absent from /proc/filesystems after insmod".to_string());
                 }
             }
-            if insmod_res.is_ok() && !is_fs_registered("vfat") {
+            if storage_res.is_ok() && !is_fs_registered("vfat") {
                 try_insmod_optional_set(newroot, release, &VFAT_OPTIONAL_MODULE_REL_PATHS);
             }
-            if insmod_res.is_ok() {
+            if storage_res.is_ok() {
                 // Stock 3.0.35 compiles ehci/usbcore/scsi/sd_mod/vfat built-in, while
                 // usb-storage.ko is a loadable module on RO /dev/ffx01p1. Prefer exact
                 // modules.dep dependency chain resolution, falling back to canonical paths.
@@ -1989,20 +2060,11 @@ mod linux_sys {
         }
 
         // ALWAYS unmount /newroot immediately before returning or writing to /dev/ffx00!
-        umount_path("/newroot");
-        insmod_res?;
-
-        if !wait_char_dev(
-            spi_path,
-            "/sys/class/spidev/spidev1.0/dev",
-            20,
-            Duration::from_millis(100),
-        ) {
-            return Err(format!(
-                "{VIP_SPI_DEV} did not appear within 2 s after spidev.ko"
-            ));
+        drop(ro_root);
+        if let Err(e) = storage_res {
+            return Err((vip_guard, e));
         }
-        Ok(())
+        Ok(vip_guard)
     }
 
     /// RAII guard mounting `/dev/ffx01p1` strictly read-only on `/newroot` ONLY for the duration
@@ -2297,8 +2359,16 @@ mod linux_sys {
                 }
                 if let Some(rf_rel) = require_rootfs_rel {
                     let rf_path = mount_dir.join(rf_rel);
+                    let rf_is_tar = rf_rel.ends_with(".tar");
                     let rf_ok = std::fs::symlink_metadata(&rf_path)
-                        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+                        .map(|m| {
+                            !m.file_type().is_symlink()
+                                && if rf_is_tar {
+                                    m.file_type().is_file()
+                                } else {
+                                    m.file_type().is_dir()
+                                }
+                        })
                         .unwrap_or(false);
                     if rf_ok {
                         println!("GL_FLASH_HELPER_SCRATCH_MOUNTED: dev={dev} rootfs={rf_rel}");
@@ -2601,6 +2671,7 @@ mod linux_sys {
                 expected_initramfs_sha256,
                 cmdline,
                 rootfs_rel,
+                expected_rootfs_sha256,
                 os_name,
                 os_version,
                 scratch_dev,
@@ -2695,6 +2766,15 @@ mod linux_sys {
                     os_name: os_name.clone(),
                     progress_throttle: ProgressEmitThrottle::new(),
                 };
+                let rf_abs = scratch_guard.mount_dir.join(rootfs_rel);
+                let rootfs_source = if rootfs_rel.ends_with(".tar") {
+                    RootfsSource::TarFile {
+                        path: rf_abs,
+                        expected_sha256: *expected_rootfs_sha256,
+                    }
+                } else {
+                    RootfsSource::Directory(rf_abs)
+                };
                 let opts = PathAInstallOptions {
                     scratch_dir: scratch_guard.mount_dir.clone(),
                     scratch_kind: ScratchMediaKind::UsbDrive,
@@ -2704,7 +2784,7 @@ mod linux_sys {
                         os_name: os_name.clone(),
                         os_version: os_version.clone(),
                         boot_mode: SlotBootMode::SwitchRoot,
-                        rootfs_source_dir: scratch_guard.mount_dir.join(rootfs_rel),
+                        rootfs_source,
                         kexec_kernel: None,
                         kexec_dtb: None,
                         kexec_initramfs: None,

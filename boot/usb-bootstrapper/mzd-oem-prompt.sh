@@ -703,12 +703,36 @@ elif [ -f "${USB_DIR}/boot/option-a2-ffx00" ] && [ ! -L "${USB_DIR}/boot/option-
     OPTION_A2_SRC="${USB_DIR}/boot/option-a2-ffx00"
 fi
 
-# Locate optional Path A `mmcblk0p3` rootfs payload directory on USB.
+# Locate optional Path A `mmcblk0p3` rootfs payload on USB: prefer FAT32-safe `rootfs.tar`
+# (or `boot/rootfs.tar`) preserving POSIX modes/symlinks, falling back to `rootfs/` / `boot/rootfs/`.
 PATH_A_ROOTFS=""
-if [ -d "${USB_DIR}/rootfs" ] && [ ! -L "${USB_DIR}/rootfs" ]; then
+PATH_A_ROOTFS_IS_TAR=0
+PATH_A_ROOTFS_SHA256=""
+if [ -f "${USB_DIR}/rootfs.tar" ] && [ ! -L "${USB_DIR}/rootfs.tar" ]; then
+    PATH_A_ROOTFS="${USB_DIR}/rootfs.tar"
+    PATH_A_ROOTFS_IS_TAR=1
+elif [ -f "${USB_DIR}/boot/rootfs.tar" ] && [ ! -L "${USB_DIR}/boot/rootfs.tar" ]; then
+    PATH_A_ROOTFS="${USB_DIR}/boot/rootfs.tar"
+    PATH_A_ROOTFS_IS_TAR=1
+elif [ -d "${USB_DIR}/rootfs" ] && [ ! -L "${USB_DIR}/rootfs" ]; then
     PATH_A_ROOTFS="${USB_DIR}/rootfs"
 elif [ -d "${USB_DIR}/boot/rootfs" ] && [ ! -L "${USB_DIR}/boot/rootfs" ]; then
     PATH_A_ROOTFS="${USB_DIR}/boot/rootfs"
+fi
+if [ "$PATH_A_ROOTFS_IS_TAR" -eq 1 ] && [ -f "${USB_DIR}/SHA256SUMS" ] && [ ! -L "${USB_DIR}/SHA256SUMS" ]; then
+    rf_rel_chk="${PATH_A_ROOTFS#${USB_DIR}/}"
+    cand_rf_sha=$(awk -v target="$rf_rel_chk" '
+        length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ && NF >= 2 {
+            f = $2
+            sub(/\r$/, "", f)
+            sub(/^\*/, "", f)
+            sub(/^\.\//, "", f)
+            if (f == target) { print tolower($1); exit }
+        }
+    ' "${USB_DIR}/SHA256SUMS" 2>/dev/null || true)
+    if [ "${#cand_rf_sha}" -eq 64 ]; then
+        PATH_A_ROOTFS_SHA256="$cand_rf_sha"
+    fi
 fi
 
 RESUME_MODE=0
@@ -1262,6 +1286,7 @@ stage_pid1_helper_handoff_and_kexec() {
         printf 'OS_NAME=%s\n' "$CLEAN_NAME"
         [ -n "$CLEAN_VER" ] && printf 'OS_VERSION=%s\n' "$CLEAN_VER"
         [ -n "$h_rf_rel" ] && printf 'ROOTFS_REL=%s\n' "$h_rf_rel"
+        [ "$PATH_A_ROOTFS_IS_TAR" -eq 1 ] && [ -n "$PATH_A_ROOTFS_SHA256" ] && printf 'ROOTFS_SHA256=%s\n' "$PATH_A_ROOTFS_SHA256"
         [ -n "$h_kdtb_rel" ] && printf 'KERNEL_DTB_REL=%s\n' "$h_kdtb_rel"
         [ -n "$KERNEL_REL" ] && printf 'KERNEL_REL=%s\n' "$KERNEL_REL"
         [ -n "$DTB_REL" ] && printf 'DTB_REL=%s\n' "$DTB_REL"
@@ -1473,7 +1498,9 @@ case "$CHOICE" in
             case "$INITRAMFS_REL" in
                 ""|/*|*..*) log_msg "OEM_RESUME_ABORT: invalid_initramfs_path"; exit 1 ;;
             esac
-            if [ -z "$PATH_A_ROOTFS" ] || [ ! -d "$PATH_A_ROOTFS" ] || [ -L "$PATH_A_ROOTFS" ]; then
+            if [ -z "$PATH_A_ROOTFS" ] || [ -L "$PATH_A_ROOTFS" ] \
+                || { [ "$PATH_A_ROOTFS_IS_TAR" -eq 1 ] && [ ! -f "$PATH_A_ROOTFS" ]; } \
+                || { [ "$PATH_A_ROOTFS_IS_TAR" -eq 0 ] && [ ! -d "$PATH_A_ROOTFS" ]; }; then
                 log_msg "OEM_RESUME_ABORT: missing_path_a_rootfs"
                 exit 1
             fi
@@ -1497,12 +1524,17 @@ case "$CHOICE" in
                 --p3-dev "$P3_DEV" \
                 --p3-dir "$P3_DIR" \
                 --scratch-dir "$USB_DIR" \
-                --rootfs-dir "$PATH_A_ROOTFS" \
                 --os-name "$CLEAN_NAME" \
                 --mzd-boot-kernel "$INSTALL_KERNEL" \
                 --mzd-boot-initramfs "$IR_SRC" \
                 --min-scratch-bytes "$MIN_SCRATCH_BYTES" \
                 --progress-file "$WORK_DIR/progress.json"
+            if [ "$PATH_A_ROOTFS_IS_TAR" -eq 1 ]; then
+                set -- "$@" --rootfs-tar "$PATH_A_ROOTFS"
+                [ -n "$PATH_A_ROOTFS_SHA256" ] && set -- "$@" --rootfs-tar-sha256 "$PATH_A_ROOTFS_SHA256"
+            else
+                set -- "$@" --rootfs-dir "$PATH_A_ROOTFS"
+            fi
             [ -n "$CLEAN_VER" ] && set -- "$@" --os-version "$CLEAN_VER"
             [ -n "$CMDLINE_VAL" ] && set -- "$@" --cmdline "$CMDLINE_VAL"
             if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then
@@ -1568,8 +1600,13 @@ case "$CHOICE" in
 
             set -- "$WORK_DIR/option-a2-ffx00" path-a-swap \
                 --p3-dir "$P3_DIR" \
-                --rootfs-dir "$PATH_A_ROOTFS" \
                 --os-name "$CLEAN_NAME"
+            if [ "$PATH_A_ROOTFS_IS_TAR" -eq 1 ]; then
+                set -- "$@" --rootfs-tar "$PATH_A_ROOTFS"
+                [ -n "$PATH_A_ROOTFS_SHA256" ] && set -- "$@" --rootfs-tar-sha256 "$PATH_A_ROOTFS_SHA256"
+            else
+                set -- "$@" --rootfs-dir "$PATH_A_ROOTFS"
+            fi
             [ -n "$CLEAN_VER" ] && set -- "$@" --os-version "$CLEAN_VER"
             [ -n "$CMDLINE_VAL" ] && set -- "$@" --cmdline "$CMDLINE_VAL"
 
@@ -1687,12 +1724,17 @@ case "$CHOICE" in
                 --p3-dev "$P3_DEV" \
                 --p3-dir "$P3_DIR" \
                 --scratch-dir "$USB_DIR" \
-                --rootfs-dir "$PATH_A_ROOTFS" \
                 --os-name "$CLEAN_NAME" \
                 --mzd-boot-kernel "$INSTALL_KERNEL" \
                 --mzd-boot-initramfs "$IR_SRC" \
                 --min-scratch-bytes "$MIN_SCRATCH_BYTES" \
                 --progress-file "$WORK_DIR/progress.json"
+            if [ "$PATH_A_ROOTFS_IS_TAR" -eq 1 ]; then
+                set -- "$@" --rootfs-tar "$PATH_A_ROOTFS"
+                [ -n "$PATH_A_ROOTFS_SHA256" ] && set -- "$@" --rootfs-tar-sha256 "$PATH_A_ROOTFS_SHA256"
+            else
+                set -- "$@" --rootfs-dir "$PATH_A_ROOTFS"
+            fi
             [ -n "$CLEAN_VER" ] && set -- "$@" --os-version "$CLEAN_VER"
             [ -n "$CMDLINE_VAL" ] && set -- "$@" --cmdline "$CMDLINE_VAL"
             if [ -n "$BOOT1_DEV" ] && [ -e "$BOOT1_DEV" ]; then

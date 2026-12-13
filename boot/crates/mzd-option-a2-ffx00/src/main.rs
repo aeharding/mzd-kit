@@ -98,12 +98,12 @@ USAGE:
   option-a2-ffx00 flash-helper-exec --target <PATH> [--action-env <FILE>]
                             [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
   option-a2-ffx00 path-a-install --target <FFX00> --mbr-dev <MMCBLK0> --p1-dev <P1_DEV> --p1-dir <DIR>
-                            --p3-dev <P3_DEV> --p3-dir <DIR> --scratch-dir <DIR> --rootfs-dir <DIR>
+                            --p3-dev <P3_DEV> --p3-dir <DIR> --scratch-dir <DIR> (--rootfs-dir <DIR> | --rootfs-tar <FILE> [--rootfs-tar-sha256 <HEX>])
                             --os-name <NAME> [--os-version <VER>] --mzd-boot-kernel <FILE> --mzd-boot-initramfs <FILE>
                             [--cmdline <STR>] [--boot1 <PATH>] [--boot-mode switch_root|kexec [--kexec-kernel <F> --kexec-dtb <F> [--kexec-initramfs <F>]]]
                             [--min-scratch-bytes <N>] [--progress-file <PATH>]
                             [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
-  option-a2-ffx00 path-a-swap --p3-dir <DIR> --rootfs-dir <DIR> --os-name <NAME> [--os-version <VER>]
+  option-a2-ffx00 path-a-swap --p3-dir <DIR> (--rootfs-dir <DIR> | --rootfs-tar <FILE> [--rootfs-tar-sha256 <HEX>]) --os-name <NAME> [--os-version <VER>]
                             [--boot-mode switch_root|kexec [--kexec-kernel <F> --kexec-dtb <F> [--kexec-initramfs <F>]]] [--cmdline <STR>]
                             [--target <FFX00> --mzd-boot-kernel <FILE> --mzd-boot-initramfs <FILE> [--boot1 <PATH>]]
                             [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
@@ -1210,6 +1210,8 @@ fn cmd_path_a_install(args: &[String]) -> i32 {
     let mut p3_dir = PathBuf::from("/tmp/mzd-p3");
     let mut scratch_dir: Option<PathBuf> = None;
     let mut rootfs_dir: Option<PathBuf> = None;
+    let mut rootfs_tar: Option<PathBuf> = None;
+    let mut rootfs_tar_sha256: Option<Digest> = None;
     let mut os_name = String::from("<unnamed>");
     let mut os_version: Option<String> = None;
     let mut boot_mode = SlotBootMode::SwitchRoot;
@@ -1239,6 +1241,16 @@ fn cmd_path_a_install(args: &[String]) -> i32 {
                 }
                 "--rootfs-dir" => {
                     rootfs_dir = Some(PathBuf::from(next_val(args, &mut i, "--rootfs-dir")?))
+                }
+                "--rootfs-tar" => {
+                    rootfs_tar = Some(PathBuf::from(next_val(args, &mut i, "--rootfs-tar")?))
+                }
+                "--rootfs-tar-sha256" => {
+                    let raw = next_val(args, &mut i, "--rootfs-tar-sha256")?;
+                    rootfs_tar_sha256 = Some(
+                        Digest::from_hex(&raw)
+                            .map_err(|e| format!("invalid --rootfs-tar-sha256: {e}"))?,
+                    );
                 }
                 "--os-name" => os_name = next_val(args, &mut i, "--os-name")?,
                 "--os-version" => os_version = Some(next_val(args, &mut i, "--os-version")?),
@@ -1298,11 +1310,31 @@ fn cmd_path_a_install(args: &[String]) -> i32 {
         i += 1;
     }
 
-    let (Some(ffx00_path), Some(scratch_dir), Some(rootfs_source_dir), Some(mb_k), Some(mb_ir)) =
-        (target, scratch_dir, rootfs_dir, mb_kernel, mb_initramfs)
+    let rootfs_source = match (rootfs_dir, rootfs_tar, rootfs_tar_sha256) {
+        (Some(_), Some(_), _) => {
+            eprintln!("PATH_A_INSTALL_FAIL: --rootfs-dir and --rootfs-tar are mutually exclusive");
+            return 1;
+        }
+        (Some(_), None, Some(_)) => {
+            eprintln!("PATH_A_INSTALL_FAIL: --rootfs-tar-sha256 requires --rootfs-tar");
+            return 1;
+        }
+        (Some(d), None, None) => option_a2_ffx00::path_a::RootfsSource::Directory(d),
+        (None, Some(t), sha) => option_a2_ffx00::path_a::RootfsSource::TarFile {
+            path: t,
+            expected_sha256: sha,
+        },
+        (None, None, _) => {
+            eprintln!("PATH_A_INSTALL_FAIL: one of --rootfs-dir or --rootfs-tar is required");
+            return 1;
+        }
+    };
+
+    let (Some(ffx00_path), Some(scratch_dir), Some(mb_k), Some(mb_ir)) =
+        (target, scratch_dir, mb_kernel, mb_initramfs)
     else {
         eprintln!(
-            "PATH_A_INSTALL_FAIL: --target, --scratch-dir, --rootfs-dir, --mzd-boot-kernel, and --mzd-boot-initramfs are required"
+            "PATH_A_INSTALL_FAIL: --target, --scratch-dir, --rootfs-dir|--rootfs-tar, --mzd-boot-kernel, and --mzd-boot-initramfs are required"
         );
         return 1;
     };
@@ -1328,7 +1360,7 @@ fn cmd_path_a_install(args: &[String]) -> i32 {
             os_name,
             os_version,
             boot_mode,
-            rootfs_source_dir,
+            rootfs_source,
             kexec_kernel,
             kexec_dtb,
             kexec_initramfs,
@@ -1399,6 +1431,8 @@ fn cmd_path_a_install(args: &[String]) -> i32 {
 fn cmd_path_a_swap(args: &[String]) -> i32 {
     let mut p3_dir: Option<PathBuf> = None;
     let mut rootfs_dir: Option<PathBuf> = None;
+    let mut rootfs_tar: Option<PathBuf> = None;
+    let mut rootfs_tar_sha256: Option<Digest> = None;
     let mut os_name = String::from("<unnamed>");
     let mut os_version: Option<String> = None;
     let mut boot_mode = SlotBootMode::SwitchRoot;
@@ -1419,6 +1453,16 @@ fn cmd_path_a_swap(args: &[String]) -> i32 {
                 "--p3-dir" => p3_dir = Some(PathBuf::from(next_val(args, &mut i, "--p3-dir")?)),
                 "--rootfs-dir" => {
                     rootfs_dir = Some(PathBuf::from(next_val(args, &mut i, "--rootfs-dir")?))
+                }
+                "--rootfs-tar" => {
+                    rootfs_tar = Some(PathBuf::from(next_val(args, &mut i, "--rootfs-tar")?))
+                }
+                "--rootfs-tar-sha256" => {
+                    let raw = next_val(args, &mut i, "--rootfs-tar-sha256")?;
+                    rootfs_tar_sha256 = Some(
+                        Digest::from_hex(&raw)
+                            .map_err(|e| format!("invalid --rootfs-tar-sha256: {e}"))?,
+                    );
                 }
                 "--os-name" => os_name = next_val(args, &mut i, "--os-name")?,
                 "--os-version" => os_version = Some(next_val(args, &mut i, "--os-version")?),
@@ -1470,8 +1514,28 @@ fn cmd_path_a_swap(args: &[String]) -> i32 {
         i += 1;
     }
 
-    let (Some(p3_dir), Some(rootfs_source_dir)) = (p3_dir, rootfs_dir) else {
-        eprintln!("PATH_A_SWAP_FAIL: --p3-dir and --rootfs-dir are required");
+    let rootfs_source = match (rootfs_dir, rootfs_tar, rootfs_tar_sha256) {
+        (Some(_), Some(_), _) => {
+            eprintln!("PATH_A_SWAP_FAIL: --rootfs-dir and --rootfs-tar are mutually exclusive");
+            return 1;
+        }
+        (Some(_), None, Some(_)) => {
+            eprintln!("PATH_A_SWAP_FAIL: --rootfs-tar-sha256 requires --rootfs-tar");
+            return 1;
+        }
+        (Some(d), None, None) => option_a2_ffx00::path_a::RootfsSource::Directory(d),
+        (None, Some(t), sha) => option_a2_ffx00::path_a::RootfsSource::TarFile {
+            path: t,
+            expected_sha256: sha,
+        },
+        (None, None, _) => {
+            eprintln!("PATH_A_SWAP_FAIL: one of --rootfs-dir or --rootfs-tar is required");
+            return 1;
+        }
+    };
+
+    let Some(p3_dir) = p3_dir else {
+        eprintln!("PATH_A_SWAP_FAIL: --p3-dir and --rootfs-dir|--rootfs-tar are required");
         return 1;
     };
 
@@ -1479,7 +1543,7 @@ fn cmd_path_a_swap(args: &[String]) -> i32 {
         os_name,
         os_version,
         boot_mode,
-        rootfs_source_dir,
+        rootfs_source,
         kexec_kernel,
         kexec_dtb,
         kexec_initramfs,

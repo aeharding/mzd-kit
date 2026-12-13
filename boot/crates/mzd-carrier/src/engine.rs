@@ -18,8 +18,8 @@
 use crate::manifest::{BootManifest, EscapeHatch, ManifestError, PayloadKind};
 use crate::platform::{ChainloadPlatform, KexecRequest};
 use crate::stager::{
-    StagedSummary, module_supports_glk2_cached, module_supports_ibc_emu,
-    plan_staged_payload_from_slices, prepare_cached_stage_payload,
+    StagedSummary, module_supports_glk2_cached, module_supports_glk2_dtb_r2,
+    module_supports_ibc_emu, prepare_cached_stage_payload_with_initramfs,
 };
 use crate::state::{self, BootState, StateError};
 use crate::verify::{self, VerificationReport, VerifyError};
@@ -273,9 +273,8 @@ pub fn execute_boot(
         }
     };
 
-    // 4. Verify SHA-256 of active payloads in a single RAM pass (`kexec_module`, `kernel`, `dtb`)
-    //    while skipping unused standalone `initramfs` hashing (`oc_kexec_jump.ko` boots self-contained
-    //    `zImage || dtb`).
+    // 4. Verify SHA-256 of all active payloads in a single RAM pass (`kexec_module`, `kernel`,
+    //    `dtb`, and optional external `initramfs` for separate-initrd fastboot bundles).
     let loaded = match verify::verify_and_load_boot_payloads(boot_dir, &manifest) {
         Ok(v) => v,
         Err(e) => {
@@ -290,11 +289,20 @@ pub fn execute_boot(
     let initramfs_path = loaded.initramfs_path;
 
     // 4a. Fail closed BEFORE burning an attempt or quiescing storage if --ibc-emu was requested
-    //     but the verified oc_kexec_jump.ko does not advertise glkx_ibc_emu=1.
+    //     but the verified oc_kexec_jump.ko does not advertise glkx_ibc_emu=1, or if external
+    //     manifest.initramfs was provided alongside --ibc-emu.
     if platform.ibc_emu_mode().is_enabled() && !module_supports_ibc_emu(&module_bytes) {
         return BootOutcome::FallthroughToStock {
             reason: FallthroughReason::KernelStagingFailed(
                 "kexec_module does not advertise glkx_ibc_emu=1; refusing --ibc-emu boot"
+                    .to_string(),
+            ),
+        };
+    }
+    if platform.ibc_emu_mode().is_enabled() && staged_buffers.initramfs_bytes.is_some() {
+        return BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KernelStagingFailed(
+                "external manifest.initramfs is unsupported with --ibc-emu; use embedded-initrd zImage"
                     .to_string(),
             ),
         };
@@ -339,56 +347,37 @@ pub fn execute_boot(
         );
     }
 
-    let mut dtb_bytes = staged_buffers.dtb_bytes;
-    let mut stage_plan = staged_buffers.plan;
-    if let Some(extra) = platform.extra_cmdline() {
-        let trimmed = extra.trim();
-        if !trimmed.is_empty() {
-            match mzd_boot_kexec::fdt::patch_fdt_chosen(&dtb_bytes, &[trimmed], None)
-                .map_err(|e| format!("patch staged DTB bootargs ({trimmed}): {e}"))
-                .and_then(|patched| {
-                    let replanned =
-                        plan_staged_payload_from_slices(&staged_buffers.kernel_bytes, &patched)
-                            .map_err(|e| e.to_string())?;
-                    Ok((patched, replanned))
-                }) {
-                Ok((patched, replanned)) => {
-                    dtb_bytes = patched;
-                    stage_plan = replanned;
-                }
-                Err(msg) => {
-                    if vault_staged {
-                        let _ = platform.clear_staged_vault();
-                    }
-                    let _ = platform.restore_storage();
-                    return BootOutcome::FallthroughToStock {
-                        reason: FallthroughReason::KernelStagingFailed(msg),
-                    };
-                }
-            }
-        }
+    if staged_buffers.initramfs_bytes.is_some() && !module_supports_glk2_dtb_r2(&module_bytes) {
+        eprintln!(
+            "WARN: kexec_module does not advertise glkx_dtb_r2=1; if booting a CONFIG_ARM_ATAG_DTB_COMPAT=y kernel, rebuild oc_kexec_jump.ko so stale 0x10000100 ATAGs cannot override linux,initrd-start"
+        );
     }
 
-    let staged_summary =
-        match prepare_cached_stage_payload(staged_buffers.kernel_bytes, &dtb_bytes, &stage_plan)
+    let staged_summary = match prepare_cached_stage_payload_with_initramfs(
+        staged_buffers.kernel_bytes,
+        &staged_buffers.dtb_bytes,
+        staged_buffers.initramfs_bytes.as_deref(),
+        platform.extra_cmdline(),
+        platform.ibc_emu_mode(),
+    )
+    .map_err(|e| e.to_string())
+    .and_then(|(stage_plan, prepared)| {
+        platform
+            .stage_kernel_cached_v2(prepared, &stage_plan)
             .map_err(|e| e.to_string())
-            .and_then(|prepared| {
-                platform
-                    .stage_kernel_cached_v2(prepared, &stage_plan)
-                    .map_err(|e| e.to_string())
-            }) {
-            Ok(summary) => Some(summary),
-            Err(msg) => {
-                if vault_staged {
-                    let _ = platform.clear_staged_vault();
-                }
-                let _ = platform.clear_staged_kernel();
-                let _ = platform.restore_storage();
-                return BootOutcome::FallthroughToStock {
-                    reason: FallthroughReason::KernelStagingFailed(msg),
-                };
+    }) {
+        Ok(summary) => Some(summary),
+        Err(msg) => {
+            if vault_staged {
+                let _ = platform.clear_staged_vault();
             }
-        };
+            let _ = platform.clear_staged_kernel();
+            let _ = platform.restore_storage();
+            return BootOutcome::FallthroughToStock {
+                reason: FallthroughReason::KernelStagingFailed(msg),
+            };
+        }
+    };
 
     // 6b. Final FMVSS 111 Reverse check immediately BEFORE SYS_init_module!
     //     If Reverse asserted during fsync/quiesce/staging, invalidate GLK2 header,
