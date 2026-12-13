@@ -680,6 +680,50 @@ mod tests {
             parse_args(&svec(&["reboot-stock"])).unwrap().action,
             Action::Commands(vec![HalCommand::RebootStock])
         );
+        assert_eq!(
+            parse_args(&svec(&["uninstall"])).unwrap().action,
+            Action::Commands(vec![HalCommand::Uninstall])
+        );
+        assert_eq!(
+            parse_args(&svec(&["usb-update"])).unwrap().action,
+            Action::Commands(vec![HalCommand::UsbUpdate {
+                mode: mzd_protocol::UsbUpdateMode::Install
+            }])
+        );
+        assert_eq!(
+            parse_args(&svec(&["usb-update", "try"])).unwrap().action,
+            Action::Commands(vec![HalCommand::UsbUpdate {
+                mode: mzd_protocol::UsbUpdateMode::Try
+            }])
+        );
+        assert_eq!(
+            parse_args(&svec(&["inject", "usb-bundle", "remove"]))
+                .unwrap()
+                .action,
+            Action::Commands(vec![HalCommand::SimInject(SimInject::UsbBundle(
+                mzd_protocol::UsbBundleInfo::absent()
+            ))])
+        );
+        let p = parse_args(&svec(&[
+            "inject",
+            "usb-bundle",
+            "insert",
+            "Greenlight OS",
+            "--no-install",
+        ]))
+        .unwrap();
+        if let Action::Commands(cmds) = p.action {
+            match &cmds[0] {
+                HalCommand::SimInject(SimInject::UsbBundle(b)) => {
+                    assert!(b.present);
+                    assert!(!b.can_install);
+                    assert_eq!(b.name, "Greenlight OS");
+                }
+                other => panic!("unexpected cmd: {other:?}"),
+            }
+        } else {
+            panic!("expected Commands");
+        }
 
         // Inject variants including negative dial delta and negative steering angle
         let p = parse_args(&svec(&["inject", "dial", "commander", "-3"])).unwrap();
@@ -1131,6 +1175,27 @@ mod tests {
                 dst_offset_min: Some(0),
                 uncertainty_ms: Some(100),
             })),
+            HalFrame::Event(HalEvent::YieldDrmMaster {
+                reason: mzd_protocol::DrmYieldReason::BootPrompt,
+                deadline_ms: 500,
+            }),
+            HalFrame::Event(HalEvent::UsbBundleReady(mzd_protocol::UsbBundleInfo {
+                present: true,
+                can_install: true,
+                has_initramfs: true,
+                schema: 1,
+                kernel_bytes: 4_123_456,
+                initramfs_bytes: 5_123_456,
+                total_bytes: 9_292_590,
+                name: "Test OS".into(),
+                version: "0.5.0".into(),
+                board: "mazda-gen1-imx6q".into(),
+                sha256: "a".repeat(64),
+                bundle_dir: "/run/mzd/usb-bundle/sda1".into(),
+            })),
+            HalFrame::Event(HalEvent::UsbBundleReady(
+                mzd_protocol::UsbBundleInfo::absent(),
+            )),
             HalFrame::Event(HalEvent::Lifecycle {
                 storage: GuestStorageBacking::Boot1,
                 can_reboot_stock: true,

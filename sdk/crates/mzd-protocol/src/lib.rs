@@ -68,10 +68,13 @@ pub const MAX_POWER_HOLD_MS: u32 = 50_000;
 pub const VIP_POWER_CUT_CEILING_MS: u32 = 53_000;
 pub const WDI_PERIOD_MS: u32 = 400;
 pub const NAV_SILENCE_HOLD_MS: u32 = 180;
+/// Retired legacy constant (`Back + Nav` 5 s hold replaced by `Hold Back while booting`); kept in v1 ABI.
 pub const ESCAPE_HATCH_HOLD_MS: u32 = 5_000;
 
 /// Reverse / DRM master handover & recovery budgets (milliseconds).
 pub const DRM_YIELD_TIMEOUT_MS: u32 = 150;
+/// Non-lethal cooperative DRM yield budget for Layer-1 hosted USB OS prompt (milliseconds).
+pub const BOOT_PROMPT_YIELD_TIMEOUT_MS: u32 = 500;
 /// Consecutive crashes before `CmdGuestReady` that arm the Layer-1 recovery banner.
 pub const CRASH_LOOP_BANNER_THRESHOLD: u8 = 3;
 
@@ -190,10 +193,11 @@ pub use hal::{
     HalCommand, HalConn, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, HalServer,
     HudGuidanceSource, IgnitionState, InterlockBlock, MzdHalHdr, NightModePolicy, PowerPhase,
     ProtocolError, RadioBand, ReverseSource, ShutdownReason, SimInject, TimeObservation,
-    TimeSource, VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
-    VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent, GUEST_CAP_REVERSE_RENDER,
-    MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY,
-    TIME_FLAG_HAS_UTC_OFFSET, TIME_FLAG_VALID,
+    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
+    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
+    GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER,
+    TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY, TIME_FLAG_HAS_UTC_OFFSET, TIME_FLAG_VALID,
+    USB_BUNDLE_FLAG_CAN_INSTALL, USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT,
 };
 pub use input::{
     CarKey, InputClient, InputKind, InputPhase, InputServer, MzdInputEvent, RotaryId,

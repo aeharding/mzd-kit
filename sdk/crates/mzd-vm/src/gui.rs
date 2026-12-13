@@ -538,6 +538,9 @@ enum FrameCacheKey {
         exit_code: i32,
         night_mode: bool,
     },
+    BootPrompt {
+        night_mode: bool,
+    },
     Guest {
         display_seq: u32,
         optics: DisplayOpticsKey,
@@ -556,12 +559,18 @@ enum FrameCacheKey {
 impl FrameCacheKey {
     fn from_state(display_seq: u32, s: &MzdStateShm, guest_state: GuestProcessState) -> Self {
         if s.is_drm_failover() {
-            let steering_deg = (f32::from(s.steering_deg_x10) * 0.1)
-                .round()
-                .clamp(-45.0, 45.0) as i32;
-            Self::ReverseFailover {
-                camera_sig_state: s.camera_sig_state,
-                steering_deg,
+            if s.is_reverse() {
+                let steering_deg = (f32::from(s.steering_deg_x10) * 0.1)
+                    .round()
+                    .clamp(-45.0, 45.0) as i32;
+                Self::ReverseFailover {
+                    camera_sig_state: s.camera_sig_state,
+                    steering_deg,
+                }
+            } else {
+                Self::BootPrompt {
+                    night_mode: s.is_night_mode(),
+                }
             }
         } else if let Some(exit_code) = guest_state.exit_code() {
             Self::Stopped {
@@ -1664,6 +1673,11 @@ impl MzdVmGui {
             FrameSource::ReverseFailover => {
                 ("Backup Cam".to_string(), tok.danger_fg, tok.danger_bg)
             }
+            FrameSource::BootPrompt => (
+                "USB Boot Prompt".to_string(),
+                tok.warning_fg,
+                tok.warning_bg,
+            ),
             FrameSource::Waiting => ("Standby".to_string(), tok.text_muted, tok.pill_neutral_bg),
             FrameSource::Stopped => (
                 if self.snap.is_acc_on() {

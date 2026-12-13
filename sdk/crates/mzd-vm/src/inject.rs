@@ -9,8 +9,8 @@ use crate::render::capture_screenshot;
 use mzd_protocol::{
     AckStatus, CameraSignalState, CarKey, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalClient,
     HalCommand, HalFrame, IgnitionState, InputPhase, MzdInputEvent, RadioBand, ReverseSource,
-    RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, TimeObservation, TimeSource, VehicleGear,
-    VideoStandard, endpoint_path,
+    RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, TimeObservation, TimeSource,
+    UsbBundleInfo, VehicleGear, VideoStandard, endpoint_path,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -322,6 +322,91 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
             };
             Ok(SimAction::Inject(SimInject::TimeObservation(obs)))
         }
+        "usb-bundle" | "usb_bundle" => {
+            let sub = tokens.get(1).copied().ok_or_else(|| {
+                "usage: usb-bundle <insert [name] [--dir PATH] [--sha256 HEX] [--no-install] | remove>"
+                    .to_string()
+            })?;
+            match sub {
+                "remove" | "removed" | "eject" | "clear" | "off" => Ok(SimAction::Inject(
+                    SimInject::UsbBundle(UsbBundleInfo::absent()),
+                )),
+                "insert" | "ready" | "on" => {
+                    let mut name = "Simulated OS".to_string();
+                    let mut version = String::new();
+                    let mut board = "mazda-gen1-imx6q".to_string();
+                    let mut sha256 = "0".repeat(64);
+                    let mut bundle_dir = "/run/mzd/usb-bundle/sim".to_string();
+                    let mut can_install = true;
+                    let mut i = 2;
+                    while i < tokens.len() {
+                        match tokens[i] {
+                            "--name" => {
+                                i += 1;
+                                name = tokens
+                                    .get(i)
+                                    .ok_or_else(|| "--name requires value".to_string())?
+                                    .to_string();
+                            }
+                            "--version" => {
+                                i += 1;
+                                version = tokens
+                                    .get(i)
+                                    .ok_or_else(|| "--version requires value".to_string())?
+                                    .to_string();
+                            }
+                            "--board" => {
+                                i += 1;
+                                board = tokens
+                                    .get(i)
+                                    .ok_or_else(|| "--board requires value".to_string())?
+                                    .to_string();
+                            }
+                            "--sha256" => {
+                                i += 1;
+                                sha256 = tokens
+                                    .get(i)
+                                    .ok_or_else(|| "--sha256 requires value".to_string())?
+                                    .to_string();
+                            }
+                            "--dir" | "--path" => {
+                                i += 1;
+                                bundle_dir = tokens
+                                    .get(i)
+                                    .ok_or_else(|| "--dir requires path".to_string())?
+                                    .to_string();
+                            }
+                            "--no-install" => can_install = false,
+                            "--can-install" => can_install = true,
+                            other if i == 2 && !other.starts_with('-') => {
+                                name = other.to_string();
+                            }
+                            other => {
+                                return Err(format!("unknown usb-bundle option '{other}'"));
+                            }
+                        }
+                        i += 1;
+                    }
+                    Ok(SimAction::Inject(SimInject::UsbBundle(UsbBundleInfo {
+                        present: true,
+                        can_install,
+                        has_initramfs: true,
+                        schema: 1,
+                        kernel_bytes: 4 * 1024 * 1024,
+                        initramfs_bytes: 2 * 1024 * 1024,
+                        total_bytes: 6 * 1024 * 1024,
+                        name,
+                        version,
+                        board,
+                        sha256,
+                        bundle_dir,
+                    })))
+                }
+                other => Err(format!(
+                    "invalid usb-bundle action '{other}' (expected insert|remove)"
+                )),
+            }
+        }
         "screenshot" => {
             let raw = tokens
                 .get(1)
@@ -353,7 +438,7 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
             Ok(SimAction::WaitReady { timeout_ms })
         }
         other => Err(format!(
-            "unknown inject command '{other}' (try: wait-ready, reverse, acc, door-wake, battery, vehicle, night, dial, button, touch, bose, camera, tuner, time, screenshot, sleep)"
+            "unknown inject command '{other}' (try: wait-ready, reverse, acc, door-wake, battery, vehicle, night, dial, button, touch, bose, camera, tuner, time, usb-bundle, screenshot, sleep)"
         )),
     }
 }
@@ -572,5 +657,44 @@ pub fn parse_car_key(raw: &str) -> Result<CarKey, String> {
             .ok()
             .and_then(|v| CarKey::try_from(v).ok())
             .ok_or_else(|| format!("unknown CarKey '{other}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_usb_bundle_insert_and_remove_commands() {
+        let act = parse_command(&[
+            "usb-bundle",
+            "insert",
+            "GreenlightOS",
+            "--version",
+            "0.5.0",
+            "--dir",
+            "/run/mzd/usb-bundle/sda1",
+            "--sha256",
+            "deadbeef",
+            "--no-install",
+        ])
+        .expect("parse usb-bundle insert");
+        match act {
+            SimAction::Inject(SimInject::UsbBundle(info)) => {
+                assert!(info.present);
+                assert!(!info.can_install);
+                assert_eq!(info.name, "GreenlightOS");
+                assert_eq!(info.version, "0.5.0");
+                assert_eq!(info.bundle_dir, "/run/mzd/usb-bundle/sda1");
+                assert_eq!(info.sha256, "deadbeef");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let rem = parse_command(&["usb_bundle", "remove"]).expect("parse usb_bundle remove");
+        assert_eq!(
+            rem,
+            SimAction::Inject(SimInject::UsbBundle(UsbBundleInfo::absent()))
+        );
     }
 }

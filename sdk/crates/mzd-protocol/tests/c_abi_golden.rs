@@ -19,29 +19,31 @@ use mzd_protocol::{
     HalHello, HalOpcode, HudGuidanceSource, IgnitionState, InputKind, InputPhase, InterlockBlock,
     MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy, PowerPhase, RadioBand,
     ReverseSource, RotaryId, ShutdownReason, SimInject, StateShmWriter, TimeObservation,
-    TimeSource, VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
-    VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS,
-    AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ, AM_EU_MIN_KHZ, AM_EU_STEP_KHZ,
-    AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ, AM_NA_STEP_KHZ,
-    BATTERY_FRESH_TTL_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CAM_PIXFMT_RGB565_PINGPONG,
-    CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED,
-    CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
-    CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, CRASH_LOOP_BANNER_THRESHOLD,
-    CRITICAL_BATTERY_MV, DISPLAY_PIXFMT_RGBA8888, DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE,
-    DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC, DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET,
-    DISPLAY_SHM_SLOT_STRIDE_BYTES, DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES,
-    DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH, DRM_YIELD_TIMEOUT_MS, ESCAPE_HATCH_HOLD_MS,
-    FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ, FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ,
-    FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12,
-    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT,
-    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
-    LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV, MAX_DMABUF_FDS, MAX_HAL_PAYLOAD_BYTES,
-    MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV,
-    MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION,
-    NAV_SILENCE_HOLD_MS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME,
-    PROTOCOL_VERSION, STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY,
-    TIME_FLAG_HAS_UTC_OFFSET, TIME_FLAG_VALID, TLV_HDR_LEN, UNCALIBRATED_POWER_HOLD_MS,
-    VIP_POWER_CUT_CEILING_MS, WDI_PERIOD_MS,
+    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
+    VehicleSettingKey, VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
+    ACC_OFF_POWER_CUT_MS, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ,
+    AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ,
+    AM_NA_MIN_KHZ, AM_NA_STEP_KHZ, BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS,
+    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE,
+    CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
+    CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES,
+    CRASH_LOOP_BANNER_THRESHOLD, CRITICAL_BATTERY_MV, DISPLAY_PIXFMT_RGBA8888,
+    DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
+    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES,
+    DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH,
+    DRM_YIELD_TIMEOUT_MS, ESCAPE_HATCH_HOLD_MS, FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ,
+    FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ, FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ,
+    FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER,
+    GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
+    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, LOW_BATTERY_CUTOFF_MV,
+    LOW_BATTERY_HYSTERESIS_MV, MAX_DMABUF_FDS, MAX_HAL_PAYLOAD_BYTES, MAX_PLAUSIBLE_BATTERY_MV,
+    MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV, MZD_HAL_HDR_SIZE,
+    MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION, NAV_SILENCE_HOLD_MS,
+    PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME, PROTOCOL_VERSION,
+    STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY, TIME_FLAG_HAS_UTC_OFFSET,
+    TIME_FLAG_VALID, TLV_HDR_LEN, UNCALIBRATED_POWER_HOLD_MS, USB_BUNDLE_FLAG_CAN_INSTALL,
+    USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT, VIP_POWER_CUT_CEILING_MS,
+    WDI_PERIOD_MS,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -303,6 +305,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_NAV_SILENCE_HOLD_MS", MZD_NAV_SILENCE_HOLD_MS);
     ADD_U64("MZD_ESCAPE_HATCH_HOLD_MS", MZD_ESCAPE_HATCH_HOLD_MS);
     ADD_U64("MZD_DRM_YIELD_TIMEOUT_MS", MZD_DRM_YIELD_TIMEOUT_MS);
+    ADD_U64("MZD_BOOT_PROMPT_YIELD_TIMEOUT_MS", MZD_BOOT_PROMPT_YIELD_TIMEOUT_MS);
     ADD_U64("MZD_CRASH_LOOP_BANNER_THRESHOLD", MZD_CRASH_LOOP_BANNER_THRESHOLD);
     ADD_U64("MZD_AMP_MAX_VOLUME_BOSE", MZD_AMP_MAX_VOLUME_BOSE);
     ADD_U64("MZD_AMP_MAX_VOLUME_STANDARD", MZD_AMP_MAX_VOLUME_STANDARD);
@@ -449,6 +452,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_YIELD_DRM_MASTER", MZD_OP_EVT_YIELD_DRM_MASTER);
     ADD_U64("MZD_OP_EVT_FLIGHT_RECORDER", MZD_OP_EVT_FLIGHT_RECORDER);
     ADD_U64("MZD_OP_EVT_TIME_OBSERVATION", MZD_OP_EVT_TIME_OBSERVATION);
+    ADD_U64("MZD_OP_EVT_USB_BUNDLE_READY", MZD_OP_EVT_USB_BUNDLE_READY);
     ADD_U64("MZD_OP_ACK", MZD_OP_ACK);
 
     /* All 39 Command opcodes */
@@ -512,6 +516,11 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_TLV_HUD_ROAD", MZD_TLV_HUD_ROAD);
     ADD_U64("MZD_TLV_EQ_ENTRY", MZD_TLV_EQ_ENTRY);
     ADD_U64("MZD_TLV_FLIGHT_LOG", MZD_TLV_FLIGHT_LOG);
+    ADD_U64("MZD_TLV_BUNDLE_NAME", MZD_TLV_BUNDLE_NAME);
+    ADD_U64("MZD_TLV_BUNDLE_BOARD", MZD_TLV_BUNDLE_BOARD);
+    ADD_U64("MZD_TLV_BUNDLE_SHA256", MZD_TLV_BUNDLE_SHA256);
+    ADD_U64("MZD_TLV_BUNDLE_PATH", MZD_TLV_BUNDLE_PATH);
+    ADD_U64("MZD_TLV_BUNDLE_VERSION", MZD_TLV_BUNDLE_VERSION);
 
     /* Enums, vehicle setting keys, regions, caps, origins, DRM yield reasons */
     ADD_U64("MZD_VEH_SETTING_CUSTOM", MZD_VEH_SETTING_CUSTOM);
@@ -532,8 +541,16 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_REGION_JAPAN", MZD_REGION_JAPAN);
 
     ADD_U64("MZD_GUEST_CAP_REVERSE_RENDER", MZD_GUEST_CAP_REVERSE_RENDER);
+    ADD_U64("MZD_GUEST_CAP_BOOT_UI", MZD_GUEST_CAP_BOOT_UI);
     ADD_U64("MZD_DRM_YIELD_REVERSE", MZD_DRM_YIELD_REVERSE);
     ADD_U64("MZD_DRM_YIELD_RECOVERY", MZD_DRM_YIELD_RECOVERY);
+    ADD_U64("MZD_DRM_YIELD_BOOT_PROMPT", MZD_DRM_YIELD_BOOT_PROMPT);
+    ADD_U64("MZD_USB_BUNDLE_FLAG_PRESENT", MZD_USB_BUNDLE_FLAG_PRESENT);
+    ADD_U64("MZD_USB_BUNDLE_FLAG_CAN_INSTALL", MZD_USB_BUNDLE_FLAG_CAN_INSTALL);
+    ADD_U64("MZD_USB_BUNDLE_FLAG_HAS_INITRAMFS", MZD_USB_BUNDLE_FLAG_HAS_INITRAMFS);
+    ADD_U64("MZD_USB_UPDATE_INSTALL", MZD_USB_UPDATE_INSTALL);
+    ADD_U64("MZD_USB_UPDATE_TRY", MZD_USB_UPDATE_TRY);
+    ADD_U64("MZD_SIM_INJECT_USB_BUNDLE", MZD_SIM_INJECT_USB_BUNDLE);
     ADD_U64("MZD_VOL_ORIGIN_USER_KNOB", MZD_VOL_ORIGIN_USER_KNOB);
     ADD_U64("MZD_VOL_ORIGIN_USER_SWC", MZD_VOL_ORIGIN_USER_SWC);
     ADD_U64("MZD_VOL_ORIGIN_USER_MUTE", MZD_VOL_ORIGIN_USER_MUTE);
@@ -625,6 +642,8 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("sizeof_evt_yield_drm", sizeof(struct mzd_evt_yield_drm));
     ADD_U64("sizeof_evt_flight_recorder", sizeof(struct mzd_evt_flight_recorder));
     ADD_U64("sizeof_evt_time_observation", sizeof(struct mzd_evt_time_observation));
+    ADD_U64("sizeof_evt_usb_bundle_ready", sizeof(struct mzd_evt_usb_bundle_ready));
+    ADD_U64("sizeof_cmd_usb_update", sizeof(struct mzd_cmd_usb_update));
     ADD_U64("sizeof_cmd_night_trim", sizeof(struct mzd_cmd_night_trim));
     ADD_U64("sizeof_cmd_radio_coex", sizeof(struct mzd_cmd_radio_coex));
     ADD_U64("sizeof_cmd_guest_ready", sizeof(struct mzd_cmd_guest_ready));
@@ -1061,6 +1080,34 @@ static void emit_hal_events(void) {
     emit_hal_frame("evt_time_observation", MZD_OP_EVT_TIME_OBSERVATION, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&tobs, sizeof(tobs));
 
+    /* 0x0012 EvtYieldDrmMaster (BootPrompt, 500 ms) */
+    struct mzd_evt_yield_drm yd_bp = { MZD_DRM_YIELD_BOOT_PROMPT, 0u, MZD_BOOT_PROMPT_YIELD_TIMEOUT_MS };
+    emit_hal_frame("evt_yield_drm_boot_prompt", MZD_OP_EVT_YIELD_DRM_MASTER, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&yd_bp, sizeof(yd_bp));
+
+    /* 0x0015 EvtUsbBundleReady (present with TLVs + absent 16 B) */
+    pos = 0u;
+    struct mzd_evt_usb_bundle_ready ub;
+    memset(&ub, 0, sizeof(ub));
+    ub.flags = MZD_USB_BUNDLE_FLAG_PRESENT | MZD_USB_BUNDLE_FLAG_CAN_INSTALL | MZD_USB_BUNDLE_FLAG_HAS_INITRAMFS;
+    ub.schema = 1u;
+    ub.kernel_bytes = 4123456u;
+    ub.initramfs_bytes = 5123456u;
+    ub.total_bytes = 9292590u;
+    buf_append(p, sizeof(p), &pos, &ub, sizeof(ub));
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BUNDLE_NAME, "Greenlight");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BUNDLE_VERSION, "0.5.0");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BUNDLE_BOARD, "mazda-gen1-imx6q");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BUNDLE_SHA256,
+                     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BUNDLE_PATH, "/run/mzd/usb-bundle/sda1");
+    emit_hal_frame("evt_usb_bundle_ready", MZD_OP_EVT_USB_BUNDLE_READY, MZD_HAL_FLAG_EVENT, 0u, 0u, p, pos);
+
+    struct mzd_evt_usb_bundle_ready ub_absent;
+    memset(&ub_absent, 0, sizeof(ub_absent));
+    emit_hal_frame("evt_usb_bundle_removed", MZD_OP_EVT_USB_BUNDLE_READY, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&ub_absent, sizeof(ub_absent));
+
     /* 0x00FF Ack (PERSISTED + DETAIL_TEXT TLV) */
     pos = 0u;
     buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_DETAIL_TEXT, "reverse active");
@@ -1183,6 +1230,10 @@ static void emit_hal_commands(void) {
     emit_hal_frame("cmd_guest_ready_rev", MZD_OP_CMD_GUEST_READY, cack, 0u, 32u,
                    (const uint8_t *)&gr_rev, sizeof(gr_rev));
 
+    struct mzd_cmd_guest_ready gr_boot = { MZD_GUEST_CAP_BOOT_UI };
+    emit_hal_frame("cmd_guest_ready_boot_ui", MZD_OP_CMD_GUEST_READY, cack, 0u, 43u,
+                   (const uint8_t *)&gr_boot, sizeof(gr_boot));
+
     /* Truncated 0-byte CmdGuestReady MUST be rejected fail-closed by Rust decoder! */
     emit_hal_frame("cmd_guest_ready_truncated_0b", MZD_OP_CMD_GUEST_READY, cack, 0u, 32u, NULL, 0u);
 
@@ -1195,7 +1246,13 @@ static void emit_hal_commands(void) {
     emit_hal_frame("cmd_sync_storage", MZD_OP_CMD_SYNC_GUEST_STORAGE, cack, 0u, 35u, NULL, 0u);
     emit_hal_frame("cmd_reboot_stock", MZD_OP_CMD_REBOOT_STOCK, cack, 0u, 36u, NULL, 0u);
     emit_hal_frame("cmd_uninstall", MZD_OP_CMD_UNINSTALL, cack, 0u, 37u, NULL, 0u);
-    emit_hal_frame("cmd_usb_update", MZD_OP_CMD_USB_UPDATE, cack, 0u, 38u, NULL, 0u);
+    struct mzd_cmd_usb_update u_inst = { MZD_USB_UPDATE_INSTALL };
+    emit_hal_frame("cmd_usb_update_install", MZD_OP_CMD_USB_UPDATE, cack, 0u, 38u,
+                   (const uint8_t *)&u_inst, sizeof(u_inst));
+    struct mzd_cmd_usb_update u_try = { MZD_USB_UPDATE_TRY };
+    emit_hal_frame("cmd_usb_update_try", MZD_OP_CMD_USB_UPDATE, cack, 0u, 44u,
+                   (const uint8_t *)&u_try, sizeof(u_try));
+    emit_hal_frame("cmd_usb_update_legacy_0b", MZD_OP_CMD_USB_UPDATE, cack, 0u, 45u, NULL, 0u);
     emit_hal_frame("cmd_dump_flight_rec", MZD_OP_CMD_DUMP_FLIGHT_REC, cack, 0u, 39u, NULL, 0u);
 
     /* 0x0170 CameraTestPattern */
@@ -1229,6 +1286,22 @@ static void emit_hal_commands(void) {
     buf_append(p, sizeof(p), &pos, &sht, sizeof(sht));
     buf_append(p, sizeof(p), &pos, &stobs, sizeof(stobs));
     emit_hal_frame("cmd_sim_inject_time", MZD_OP_CMD_SIM_INJECT, cack, 0u, 42u, p, pos);
+
+    /* 0x0F00 CmdSimInject (UsbBundle variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shu = { MZD_SIM_INJECT_USB_BUNDLE, { 0u, 0u, 0u } };
+    struct mzd_evt_usb_bundle_ready sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.flags = MZD_USB_BUNDLE_FLAG_PRESENT | MZD_USB_BUNDLE_FLAG_CAN_INSTALL;
+    sub.schema = 1u;
+    sub.kernel_bytes = 3000000u;
+    sub.total_bytes = 3050000u;
+    buf_append(p, sizeof(p), &pos, &shu, sizeof(shu));
+    buf_append(p, sizeof(p), &pos, &sub, sizeof(sub));
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BUNDLE_NAME, "Demo OS");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BUNDLE_VERSION, "1.2.3");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BUNDLE_BOARD, "mazda-gen1-imx6q");
+    emit_hal_frame("cmd_sim_inject_usb_bundle", MZD_OP_CMD_SIM_INJECT, cack, 0u, 46u, p, pos);
 }
 
 int main(int argc, char **argv) {
@@ -1254,10 +1327,13 @@ int main() {
     mzd_evt_yield_drm y{};
     mzd_evt_flight_recorder f{};
     mzd_evt_time_observation t{};
-    mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER};
+    mzd_evt_usb_bundle_ready u{};
+    mzd_cmd_usb_update cu{MZD_USB_UPDATE_TRY};
+    mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI};
     return (sizeof(s) == 64 && sizeof(c) == 64 && sizeof(d) == 64 &&
             sizeof(h) == 40 && sizeof(v) == 8 && sizeof(y) == 4 &&
-            sizeof(f) == 12 && sizeof(t) == 32 && g.caps == 1u) ? 0 : 1;
+            sizeof(f) == 12 && sizeof(t) == 32 && sizeof(u) == 16 &&
+            sizeof(cu) == 1 && cu.mode == 1u && g.caps == 3u) ? 0 : 1;
 }
 "#;
 
@@ -1430,6 +1506,10 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("MZD_NAV_SILENCE_HOLD_MS", u64::from(NAV_SILENCE_HOLD_MS)),
         ("MZD_ESCAPE_HATCH_HOLD_MS", u64::from(ESCAPE_HATCH_HOLD_MS)),
         ("MZD_DRM_YIELD_TIMEOUT_MS", u64::from(DRM_YIELD_TIMEOUT_MS)),
+        (
+            "MZD_BOOT_PROMPT_YIELD_TIMEOUT_MS",
+            u64::from(BOOT_PROMPT_YIELD_TIMEOUT_MS),
+        ),
         (
             "MZD_CRASH_LOOP_BANNER_THRESHOLD",
             u64::from(CRASH_LOOP_BANNER_THRESHOLD),
@@ -1724,6 +1804,10 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_OP_EVT_TIME_OBSERVATION",
             HalOpcode::EvtTimeObservation as u64,
         ),
+        (
+            "MZD_OP_EVT_USB_BUNDLE_READY",
+            HalOpcode::EvtUsbBundleReady as u64,
+        ),
         ("MZD_OP_ACK", HalOpcode::Ack as u64),
         ("MZD_OP_CMD_SET_VOLUME", HalOpcode::CmdSetVolume as u64),
         (
@@ -1858,6 +1942,14 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("MZD_TLV_HUD_ROAD", u64::from(tlv_tags::HUD_ROAD)),
         ("MZD_TLV_EQ_ENTRY", u64::from(tlv_tags::EQ_ENTRY)),
         ("MZD_TLV_FLIGHT_LOG", u64::from(tlv_tags::FLIGHT_LOG)),
+        ("MZD_TLV_BUNDLE_NAME", u64::from(tlv_tags::BUNDLE_NAME)),
+        ("MZD_TLV_BUNDLE_BOARD", u64::from(tlv_tags::BUNDLE_BOARD)),
+        ("MZD_TLV_BUNDLE_SHA256", u64::from(tlv_tags::BUNDLE_SHA256)),
+        ("MZD_TLV_BUNDLE_PATH", u64::from(tlv_tags::BUNDLE_PATH)),
+        (
+            "MZD_TLV_BUNDLE_VERSION",
+            u64::from(tlv_tags::BUNDLE_VERSION),
+        ),
         ("MZD_VEH_SETTING_CUSTOM", VehicleSettingKey::Custom as u64),
         (
             "MZD_VEH_SETTING_WALK_AWAY_LOCK",
@@ -1910,8 +2002,28 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_GUEST_CAP_REVERSE_RENDER",
             u64::from(GUEST_CAP_REVERSE_RENDER),
         ),
+        ("MZD_GUEST_CAP_BOOT_UI", u64::from(GUEST_CAP_BOOT_UI)),
         ("MZD_DRM_YIELD_REVERSE", DrmYieldReason::Reverse as u64),
         ("MZD_DRM_YIELD_RECOVERY", DrmYieldReason::Recovery as u64),
+        (
+            "MZD_DRM_YIELD_BOOT_PROMPT",
+            DrmYieldReason::BootPrompt as u64,
+        ),
+        (
+            "MZD_USB_BUNDLE_FLAG_PRESENT",
+            u64::from(USB_BUNDLE_FLAG_PRESENT),
+        ),
+        (
+            "MZD_USB_BUNDLE_FLAG_CAN_INSTALL",
+            u64::from(USB_BUNDLE_FLAG_CAN_INSTALL),
+        ),
+        (
+            "MZD_USB_BUNDLE_FLAG_HAS_INITRAMFS",
+            u64::from(USB_BUNDLE_FLAG_HAS_INITRAMFS),
+        ),
+        ("MZD_USB_UPDATE_INSTALL", UsbUpdateMode::Install as u64),
+        ("MZD_USB_UPDATE_TRY", UsbUpdateMode::Try as u64),
+        ("MZD_SIM_INJECT_USB_BUNDLE", 12),
         (
             "MZD_VOL_ORIGIN_USER_KNOB",
             VolumeEventOrigin::UserKnob as u64,
@@ -2079,6 +2191,8 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("sizeof_evt_yield_drm", 4),
         ("sizeof_evt_flight_recorder", 12),
         ("sizeof_evt_time_observation", 32),
+        ("sizeof_evt_usb_bundle_ready", 16),
+        ("sizeof_cmd_usb_update", 1),
         ("sizeof_cmd_night_trim", 4),
         ("sizeof_cmd_radio_coex", 4),
         ("sizeof_cmd_guest_ready", 4),
@@ -2581,6 +2695,37 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     );
     assert_frame_parity(
         &mut records,
+        "evt_yield_drm_boot_prompt",
+        HalFrame::Event(HalEvent::YieldDrmMaster {
+            reason: DrmYieldReason::BootPrompt,
+            deadline_ms: BOOT_PROMPT_YIELD_TIMEOUT_MS as u16,
+        }),
+    );
+    assert_frame_parity(
+        &mut records,
+        "evt_usb_bundle_ready",
+        HalFrame::Event(HalEvent::UsbBundleReady(UsbBundleInfo {
+            present: true,
+            can_install: true,
+            has_initramfs: true,
+            schema: 1,
+            kernel_bytes: 4_123_456,
+            initramfs_bytes: 5_123_456,
+            total_bytes: 9_292_590,
+            name: "Greenlight".to_owned(),
+            version: "0.5.0".to_owned(),
+            board: "mazda-gen1-imx6q".to_owned(),
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            bundle_dir: "/run/mzd/usb-bundle/sda1".to_owned(),
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
+        "evt_usb_bundle_removed",
+        HalFrame::Event(HalEvent::UsbBundleReady(UsbBundleInfo::absent())),
+    );
+    assert_frame_parity(
+        &mut records,
         "evt_flight_recorder",
         HalFrame::Event(HalEvent::FlightRecorder {
             chunk_index: 0,
@@ -2816,6 +2961,14 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 caps: GUEST_CAP_REVERSE_RENDER,
             },
         ),
+        (
+            "cmd_guest_ready_boot_ui",
+            43,
+            true,
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_BOOT_UI,
+            },
+        ),
         ("cmd_powerdown_ready", 33, true, HalCommand::PowerdownReady),
         (
             "cmd_guest_heartbeat",
@@ -2826,7 +2979,22 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("cmd_sync_storage", 35, true, HalCommand::SyncGuestStorage),
         ("cmd_reboot_stock", 36, true, HalCommand::RebootStock),
         ("cmd_uninstall", 37, true, HalCommand::Uninstall),
-        ("cmd_usb_update", 38, true, HalCommand::UsbUpdate),
+        (
+            "cmd_usb_update_install",
+            38,
+            true,
+            HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::Install,
+            },
+        ),
+        (
+            "cmd_usb_update_try",
+            44,
+            true,
+            HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::Try,
+            },
+        ),
         (
             "cmd_dump_flight_rec",
             39,
@@ -2868,11 +3036,46 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 uncertainty_ms: Some(1_000),
             })),
         ),
+        (
+            "cmd_sim_inject_usb_bundle",
+            46,
+            true,
+            HalCommand::SimInject(SimInject::UsbBundle(UsbBundleInfo {
+                present: true,
+                can_install: true,
+                has_initramfs: false,
+                schema: 1,
+                kernel_bytes: 3_000_000,
+                initramfs_bytes: 0,
+                total_bytes: 3_050_000,
+                name: "Demo OS".to_owned(),
+                version: "1.2.3".to_owned(),
+                board: "mazda-gen1-imx6q".to_owned(),
+                sha256: String::new(),
+                bundle_dir: String::new(),
+            })),
+        ),
     ];
 
     for (name, id, want_ack, cmd) in cmd_cases {
         assert_frame_parity(&mut records, name, HalFrame::Command { id, want_ack, cmd });
     }
+
+    // 8b. Legacy 0-byte CmdUsbUpdate from C11 MUST decode cleanly as UsbUpdateMode::Install.
+    let legacy_usb_update = records
+        .remove("cmd_usb_update_legacy_0b")
+        .expect("missing C11 golden record: cmd_usb_update_legacy_0b");
+    assert_eq!(legacy_usb_update.len(), MZD_HAL_HDR_SIZE);
+    assert_eq!(
+        HalFrame::decode(&legacy_usb_update).expect("decode legacy 0-byte CmdUsbUpdate"),
+        HalFrame::Command {
+            id: 45,
+            want_ack: true,
+            cmd: HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::Install,
+            },
+        }
+    );
 
     // 9. Canonical v1 CmdGuestReady is strictly 4 bytes: 0-byte frame emitted by C MUST fail closed!
     let trunc_guest_ready = records

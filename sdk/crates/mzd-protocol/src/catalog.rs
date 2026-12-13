@@ -414,7 +414,7 @@ const EV_COEX_WL12XX: VerificationEvidence = VerificationEvidence {
 
 const EV_ESCAPE_INTERLOCKS: VerificationEvidence = VerificationEvidence {
     file: "mzdd/crates/mzdd-core/src/power.rs",
-    symbol: "fn interlocks_and_escape_hatch_and_camera_power_policy",
+    symbol: "fn interlocks_and_early_boot_back_and_camera_power_policy",
 };
 
 const EV_FLIGHT_REC: VerificationEvidence = VerificationEvidence {
@@ -605,11 +605,11 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         CapabilityId::InputEscapeHatchChord => CapabilityEntry {
             id,
             domain: CapabilityDomain::ControlsAndTouch,
-            title: "Emergency Stock escape",
+            title: "Bootloader menu & Stock recovery",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "Holding Back + Nav for 5 seconds reboots safely back into factory Mazda Connect—monitored by the default system daemon even if an app freezes. Unplugging Live-USB also returns to Stock anytime.",
-            tech_note: "Monitored inside optional default `mzdd` (`5,000 ms` hold on `Back + Nav`), independent of Guest liveness; boot/USB recovery stays unbrickable even if `mzdd` is disabled.",
+            notes: "Hold Back while the head unit boots to open the bootloader menu, switch operating systems, or return to factory Mazda Connect even if an app freezes. Unplugging a Live-USB also returns to Stock anytime.",
+            tech_note: "Single universal Hold Back while booting shortcut (`EarlyBootBackTrigger` in optional `mzdd` + early-boot `mzd-boot menu` with `0 ms` idle overhead), retiring legacy `Back + Nav` 5 s hold; USB/boot recovery stays unbrickable even if `mzdd` is disabled.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §3",
                 protocol_anchor: "3-hard-timing-ceilings--safe-by-default-fmvss-111-model",
@@ -1091,18 +1091,20 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         CapabilityId::LifecycleStockRevertAndUpdate => CapabilityEntry {
             id,
             domain: CapabilityDomain::PowerAndStorage,
-            title: "Safe Stock revert & updates",
+            title: "Safe Stock revert & USB OS install",
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "Reboot back to Stock Mazda Connect, run a USB update, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up.",
-            tech_note: "`EvtLifecycle` (`0x0010`) + `CmdRebootStock`/`CmdUninstall`/`CmdUsbUpdate` (`0x0165..0x0167`) enforce stationary, `ACC_ON`, `>= 11.8 V`, non-Reverse, and verified-backup interlocks.",
+            notes: "Reboot back to Stock Mazda Connect, try or install a verified OS bundle from a USB drive, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up.",
+            tech_note: "`EvtLifecycle` (`0x0010`), `EvtUsbBundleReady` (`0x0015`), and `CmdRebootStock`/`CmdUninstall`/`CmdUsbUpdate` (`0x0165..0x0167`, `0`=Install / `1`=Try) enforce parked, `ACC_ON`, `>= 11.8 V` (flash), non-Reverse, and backup interlocks; default Guests (`GUEST_CAP_BOOT_UI=0`) yield non-lethally (`500 ms`) for hosted `mzd-boot usb-prompt`, while `GUEST_CAP_BOOT_UI=1` opts out with zero DRM interference.",
             wire_ref: WireRef::Protocol {
-                label: "PROTOCOL_V1 §6.2 (0x0010) & §6.3 (0x0165..67)",
-                protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
+                label: "PROTOCOL_V1 §6.9 & §6.3 (0x0165..67)",
+                protocol_anchor: "69-usb-os-bundle-prompt--boot-ui",
                 site_anchor: "hal-sock",
             },
             evidence: Some(EV_LIFECYCLE_REVERT),
-            conformance_scenario: None,
+            conformance_scenario: Some(
+                "fn scenario_usb_bundle_default_non_lethal_yield_cooperative_prompt_and_preemption",
+            ),
         },
         CapabilityId::DiagnosticsFlightRecorder => CapabilityEntry {
             id,
@@ -1753,6 +1755,7 @@ pub const fn hal_event_opcode(ev: &HalEvent) -> HalOpcode {
         HalEvent::YieldDrmMaster { .. } => HalOpcode::EvtYieldDrmMaster,
         HalEvent::FlightRecorder { .. } => HalOpcode::EvtFlightRecorder,
         HalEvent::TimeObservation(_) => HalOpcode::EvtTimeObservation,
+        HalEvent::UsbBundleReady(_) => HalOpcode::EvtUsbBundleReady,
     }
 }
 
@@ -1794,7 +1797,7 @@ pub const fn hal_command_opcode(cmd: &HalCommand) -> HalOpcode {
         HalCommand::SyncGuestStorage => HalOpcode::CmdSyncGuestStorage,
         HalCommand::RebootStock => HalOpcode::CmdRebootStock,
         HalCommand::Uninstall => HalOpcode::CmdUninstall,
-        HalCommand::UsbUpdate => HalOpcode::CmdUsbUpdate,
+        HalCommand::UsbUpdate { .. } => HalOpcode::CmdUsbUpdate,
         HalCommand::DumpFlightRecorder => HalOpcode::CmdDumpFlightRecorder,
         HalCommand::CameraTestPattern { .. } => HalOpcode::CmdCameraTestPattern,
         HalCommand::SimInject(_) => HalOpcode::CmdSimInject,
@@ -1839,6 +1842,7 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::EvtYieldDrmMaster,
     HalOpcode::EvtFlightRecorder,
     HalOpcode::EvtTimeObservation,
+    HalOpcode::EvtUsbBundleReady,
     HalOpcode::Ack,
     // Commands (Guest -> `mzdd`)
     HalOpcode::CmdSetVolume,
@@ -2044,8 +2048,8 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "EvtYieldDrmMaster",
             is_command: false,
             payload_spec: "`4 B`",
-            wire_details: "`reason:u8` (`1`=Reverse, `2`=Recovery), `deadline_ms:u16` (cooperative drop budget, e.g. `150 ms`)",
-            site_brief: "cooperative DRM drop request (150 ms budget)",
+            wire_details: "`reason:u8` (`1`=Reverse, `2`=Recovery, `3`=BootPrompt), `deadline_ms:u16` (`150 ms` FMVSS 111 Reverse; `500 ms` non-lethal BootPrompt)",
+            site_brief: "cooperative DRM drop request (Reverse 150 ms / BootPrompt 500 ms)",
             capability: CapabilityId::DisplayDrmFailoverHandover,
         },
         HalOpcode::EvtFlightRecorder => HalOpcodeMeta {
@@ -2065,6 +2069,15 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_details: "`utc_ms:i64`, `observed_mono_ms:u64`, `uncertainty_ms:u32`, `utc_offset_min:i16`, `dst_offset_min:i16`, `source:u8` (`0..=4`), `flags:u8` (`valid/has_offset/has_dst/has_uncertainty`)",
             site_brief: "normalized per-source time observation (GNSS/RTC/bus/sim)",
             capability: CapabilityId::TelemetryWallClockAndGpsUtc,
+        },
+        HalOpcode::EvtUsbBundleReady => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtUsbBundleReady",
+            is_command: false,
+            payload_spec: "`16 B` + TLVs",
+            wire_details: "`flags` (`present/can_install/has_initramfs`), `schema:u8`, `kernel_bytes:u32`, `initramfs_bytes:u32`, `total_bytes:u32` + opt `BUNDLE_NAME`, `BUNDLE_VERSION`, `BUNDLE_BOARD`, `BUNDLE_SHA256`, `BUNDLE_PATH`",
+            site_brief: "verified removable USB OS bundle insert/remove notification",
+            capability: CapabilityId::LifecycleStockRevertAndUpdate,
         },
         HalOpcode::Ack => HalOpcodeMeta {
             opcode: op,
@@ -2343,7 +2356,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "CmdGuestReady",
             is_command: true,
             payload_spec: "`4 B`: `[caps:u32]`",
-            wire_details: "`MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0` true zero-interference Reverse opt-out; default `0` enables automatic `mzdd` Reverse camera); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2`",
+            wire_details: "`MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0` zero-interference Reverse opt-out) | `MZD_GUEST_CAP_BOOT_UI` (`1 << 1` zero-interference USB prompt opt-out); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2`",
             site_brief: "declare Guest ready (caps); mzdd writes healthy",
             capability: CapabilityId::PowerWatchdogAndReadiness,
         },
@@ -2396,9 +2409,9 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             opcode: op,
             wire_name: "CmdUsbUpdate",
             is_command: true,
-            payload_spec: "`0 B`",
-            wire_details: "Interlock-guarded Live-USB update trigger (stationary, `ACC ON`, `>= 11.8 V`, not Reverse)",
-            site_brief: "interlock-guarded USB update trigger",
+            payload_spec: "`0..=1 B`: `[mode:u8]`",
+            wire_details: "`0`=Install Fast-Boot (default on empty `0 B` payload; requires full flash interlock), `1`=Try Live (stationary, `ACC ON`, non-Reverse)",
+            site_brief: "interlock-guarded USB OS install (0) or try-live (1)",
             capability: CapabilityId::LifecycleStockRevertAndUpdate,
         },
         HalOpcode::CmdDumpFlightRecorder => HalOpcodeMeta {

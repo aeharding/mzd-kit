@@ -43,6 +43,7 @@ fn usage() {
          \x20 touch <down|move|up> <x> <y> [slot] bose <on|off>\n\
          \x20 camera <unknown|no-signal|locked>   tuner <fm|am> <freq_khz> [station]\n\
          \x20 time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [off_min] [dst_min] [unc_ms]\n\
+         \x20 usb-bundle <insert [name] [--dir PATH] [--sha256 HEX] [--no-install] | remove>\n\
          \x20 screenshot <FILE.png>               sleep <ms>"
     );
 }

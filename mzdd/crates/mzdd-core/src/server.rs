@@ -720,9 +720,13 @@ pub fn merge_step(dst: &mut EngineStepOutput, mut src: EngineStepOutput) {
     if src.evict_guest_pid.is_some() {
         dst.evict_guest_pid = src.evict_guest_pid;
     }
+    dst.request_boot_menu |= src.request_boot_menu;
     dst.request_reboot_stock |= src.request_reboot_stock;
     dst.request_uninstall |= src.request_uninstall;
-    dst.request_usb_update |= src.request_usb_update;
+    if src.request_usb_update.is_some() {
+        dst.request_usb_update = src.request_usb_update;
+    }
+    dst.boot_prompt_keys.append(&mut src.boot_prompt_keys);
     if src.drm_failover_changed.is_some() {
         dst.drm_failover_changed = src.drm_failover_changed;
     }

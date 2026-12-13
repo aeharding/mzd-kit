@@ -72,7 +72,8 @@ All Layer-1 safety timers use **`CLOCK_MONOTONIC`** exclusively — never wall-c
 | `DO_WDI` hardware watchdog | **`400 ms`** | `mzdd` owns `DO_WDI` + VIP `0x0030` keepalive when enabled (user OS owns both if `mzdd` is disabled) |
 | Cooperative DRM yield (`CAP_REVERSE_RENDER=0`) | **`<= 150 ms`** | Default safe mode: on Gear-R, `mzdd` sends `EvtYieldDrmMaster(deadline_ms=150)`; Guest drops DRM master & replies `CmdDrmYielded` (`SO_PEERCRED` verified); `mzdd` renders `camera.shm` directly without killing Guest (evicts only if Guest hangs past `150 ms`) |
 | Zero-interference opt-out (`CAP_REVERSE_RENDER=1`) | **True zero interference** | Guest explicitly owns Reverse camera rendering with **zero DRM interference even if the Guest crashes or disconnects** (never emits `EvtYieldDrmMaster`, never evicts Guest, never arms `DRM_FAILOVER=1`); `mzdd` still delivers `REVERSE_ACTIVE`, `EvtReverse`, `0x004b` camera keep-warm, and `camera.sock` DMABUFs. Only explicit `CmdGuestReady { caps: 0 }` re-enables automatic `mzdd` Reverse failover |
-| `Back + Nav` escape hatch | **`5,000 ms`** | Always monitored inside `mzdd` regardless of Guest state → safe reboot to Stock OS |
+| Non-lethal BootPrompt yield (`GUEST_CAP_BOOT_UI=0`) | **`500 ms` (non-lethal)** | Default safe mode when a verified removable USB OS bundle is inserted while parked & non-Reverse: `mzdd` sends `EvtYieldDrmMaster(BootPrompt, 500 ms)` and hosts `mzd-boot usb-prompt` if the Guest confirms `CmdDrmYielded` (**never** `SIGKILL`s an uncooperative Guest). `GUEST_CAP_BOOT_UI=1` opts out with zero DRM interference; Reverse / motion / ACC-OFF / unplug preempts in `<= 15 ms` |
+| `Hold Back while booting` recovery | **`0 ms` idle overhead** | Universal bootloader menu & Stock recovery shortcut (`EarlyBootBackTrigger` + early-boot `mzd-boot menu`, retiring legacy `Back + Nav` 5 s hold); unplugging Live-USB also returns to Stock anytime |
 | ACC-OFF USB power cut | **`410 ms`** | Switched-ACC power drops `~410 ms` after `ACC_OFF`; Guest MUST flush `$MZD_GUEST_DIR` & send `CmdPowerdownReady` within **`250 ms`** |
 | `power_hold` / VIP ceiling | **`50 s` / `53 s`** | VIP enforces `~53 s` absolute ACC-OFF power-cut ceiling; `mzdd` bounds `CmdPowerHold` to `<= 50 s` |
 | Nav silence hold | **`180 ms`** | Audio mixer / Bose L-R split silence hold after last spoken nav frame |
@@ -197,9 +198,10 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x000F` | `EvtVehicleSetting` | `8 B` | `value_kind:u8` (`0`=bool, `1`=i32), `key_id:u16` (`MZD_VEH_SETTING_*`, `0`=custom TLV), `value_i32:i32` + opt `SETTING_KEY` |
 | `0x0010` | `EvtLifecycle` | `8 B` | `storage`, `interlock_block` (`0`=none, `1`=rev, `2`=not_parked, `3`=acc_off, `4`=low_batt, `5`=stale_vip, `6`=unverified_backup), `flags` |
 | `0x0011` | `EvtVolumeUi` | `8 B` | `display_stream`, `latched_stream`, `level`, `max_level`, `music_muted`, `user_initiated` (`1`=driver action, `0`=silent HW sync), `event_origin` (`0`=UserKnob, `1`=UserSwc, `2`=UserMute, `3`=HwSync) |
-| `0x0012` | `EvtYieldDrmMaster` | `4 B` | `reason:u8` (`1`=Reverse, `2`=Recovery), `deadline_ms:u16` (cooperative drop budget, e.g. `150 ms`) |
+| `0x0012` | `EvtYieldDrmMaster` | `4 B` | `reason:u8` (`1`=Reverse, `2`=Recovery, `3`=BootPrompt), `deadline_ms:u16` (`150 ms` FMVSS 111 Reverse; `500 ms` non-lethal BootPrompt) |
 | `0x0013` | `EvtFlightRecorder` | `12 B` | `chunk_index:u16`, `total_chunks:u16`, `total_entries:u32`, `dropped_entries:u32` + `FLIGHT_LOG` TLV |
 | `0x0014` | `EvtTimeObservation` | `32 B` | `utc_ms:i64`, `observed_mono_ms:u64`, `uncertainty_ms:u32`, `utc_offset_min:i16`, `dst_offset_min:i16`, `source:u8` (`0..=4`), `flags:u8` (`valid/has_offset/has_dst/has_uncertainty`) |
+| `0x0015` | `EvtUsbBundleReady` | `16 B` + TLVs | `flags` (`present/can_install/has_initramfs`), `schema:u8`, `kernel_bytes:u32`, `initramfs_bytes:u32`, `total_bytes:u32` + opt `BUNDLE_NAME`, `BUNDLE_VERSION`, `BUNDLE_BOARD`, `BUNDLE_SHA256`, `BUNDLE_PATH` |
 | `0x00FF` | `Ack` | `0 B` | Header carries `status`, `id`, and `PERSISTED` flag + opt `DETAIL_TEXT` TLV |
 <!-- generated:protocol-hal-events:end -->
 
@@ -237,13 +239,13 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0156` | `CmdBtClearAll` | `0 B` | Clears all BT bonds on `hci0` |
 | `0x0157` | `CmdSetRadioCoex` | `4 B`: `[wifi_priority:u8]` | Sole-writer `wl12xx/bt_coex_state` (`1`=`coex=0`, `0`=`coex=1`); unconditionally forced to `coex=1` while `CmdBtStartPairing` is active |
 | `0x0160` | `CmdPowerHold` | `4 B`: `[hold:u8]` | Bounded `<= 50 s` inside `mzdd` (`53 s` VIP ceiling); `hold=0` returns `InhibitedByReverse` in Reverse |
-| `0x0161` | `CmdGuestReady` | `4 B`: `[caps:u32]` | `MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0` true zero-interference Reverse opt-out; default `0` enables automatic `mzdd` Reverse camera); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2` |
+| `0x0161` | `CmdGuestReady` | `4 B`: `[caps:u32]` | `MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0` zero-interference Reverse opt-out) \| `MZD_GUEST_CAP_BOOT_UI` (`1 << 1` zero-interference USB prompt opt-out); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2` |
 | `0x0162` | `CmdPowerdownReady` | `0 B` | Guest finished flushing `$MZD_GUEST_DIR` after `EvtShutdownRequested`; returns `InhibitedByReverse` in Reverse |
 | `0x0163` | `CmdGuestHeartbeat` | `4 B`: `[seq:u32]` | Optional 1 Hz Guest liveness signal |
 | `0x0164` | `CmdSyncGuestStorage` | `0 B` | Requests immediate crash-safe flush of `$MZD_GUEST_DIR` |
 | `0x0165` | `CmdRebootStock` | `0 B` | Interlock-guarded reboot to Stock OS (stationary `0 km/h`, `ACC ON`, `>= 11.8 V`, not Reverse) |
 | `0x0166` | `CmdUninstall` | `0 B` | Interlock-guarded bit-exact uninstall back to Stock (requires verified backup) |
-| `0x0167` | `CmdUsbUpdate` | `0 B` | Interlock-guarded Live-USB update trigger (stationary, `ACC ON`, `>= 11.8 V`, not Reverse) |
+| `0x0167` | `CmdUsbUpdate` | `0..=1 B`: `[mode:u8]` | `0`=Install Fast-Boot (default on empty `0 B` payload; requires full flash interlock), `1`=Try Live (stationary, `ACC ON`, non-Reverse) |
 | `0x0168` | `CmdDumpFlightRecorder` | `0 B` | Streams bounded `64 KiB` flight-recorder ring via `EvtFlightRecorder` (`0x0013`) |
 | `0x0170` | `CmdCameraTestPattern` | `4 B`: `[enabled:u8]` | Bench diagnostic only; rejected while moving or in Reverse |
 | `0x0F00` | `CmdSimInject` | `4 B` `[sim_kind:u8]` + body | **Simulator only (`mzd-vm`/`mzdd-sim`)**; real `mzdd` ALWAYS fails closed with `Unsupported` |
@@ -251,7 +253,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 
 ### 6.4 TLV Tag Registry (`u16`)
 
-`0x0001` `DETAIL_TEXT` · `0x0002` `BOARD_ID` · `0x0003` `GUEST_STORAGE_PATH` · `0x0004` `AUDIO_EQ_DESC` (`8 B`) · `0x0005` `VEH_SETTING_DESC` (`8 B` hdr + opt key) · `0x0006` `LAST_WAKE` · `0x0007` `STATION_NAME` · `0x0008` `RADIO_TEXT` · `0x0009` `PTY_TEXT` · `0x000A` `BT_ADAPTER_NAME` · `0x000B` `BT_DEVICE` (`4 B + addr + name`) · `0x000C` `BT_FAULT` · `0x000D` `BT_ADDRESS` · `0x000E` `BT_NAME` · `0x000F` `SETTING_KEY` · `0x0010` `HUD_MANEUVER` · `0x0011` `HUD_ROAD` · `0x0012` `EQ_ENTRY` (`4 B`) · `0x0013` `FLIGHT_LOG`.
+`0x0001` `DETAIL_TEXT` · `0x0002` `BOARD_ID` · `0x0003` `GUEST_STORAGE_PATH` · `0x0004` `AUDIO_EQ_DESC` (`8 B`) · `0x0005` `VEH_SETTING_DESC` (`8 B` hdr + opt key) · `0x0006` `LAST_WAKE` · `0x0007` `STATION_NAME` · `0x0008` `RADIO_TEXT` · `0x0009` `PTY_TEXT` · `0x000A` `BT_ADAPTER_NAME` · `0x000B` `BT_DEVICE` (`4 B + addr + name`) · `0x000C` `BT_FAULT` · `0x000D` `BT_ADDRESS` · `0x000E` `BT_NAME` · `0x000F` `SETTING_KEY` · `0x0010` `HUD_MANEUVER` · `0x0011` `HUD_ROAD` · `0x0012` `EQ_ENTRY` (`4 B`) · `0x0013` `FLIGHT_LOG` · `0x0014` `BUNDLE_NAME` · `0x0015` `BUNDLE_BOARD` · `0x0016` `BUNDLE_SHA256` · `0x0017` `BUNDLE_PATH` · `0x0018` `BUNDLE_VERSION`.
 
 ### 6.5 FM/AM Radio Units, Band Bounds, and Commands
 
@@ -323,6 +325,18 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
   - `flags`: `bit 0`=`VALID` (`0` = source lost / unavailable), `bit 1`=`HAS_UTC_OFFSET` (total local-minus-UTC minutes including DST), `bit 2`=`HAS_DST_OFFSET` (DST component minutes), `bit 3`=`HAS_UNCERTAINTY` (`±uncertainty_ms`).
 - **Optional Guest-side helper (outside Layer 1):** `mzd_protocol::time_helper` (`TimePolicyTracker`, `set_system_clock_utc_ms`) is an optional convenience helper Guests may use, customize, copy, or ignore.
 
+### 6.9 USB OS Bundle Prompt & Boot UI
+
+`mzd-kit` lets any Guest OS participate in (or opt out of) safe Live-USB OS boot and Fast-Boot installation using the same safe-default / clean-opt-out pattern as Reverse camera rendering:
+
+- **Removable-only probe (`EvtUsbBundleReady`, `0x0015`, 16 B + TLVs):** Optional default `mzdd` scans removable `/sys/block/sd*` USB devices (`removable == 1`, `size > 0`; never touches `mmcblk*` or `mtd*`), fast-filters for `cmu-boot.toml` (`< 1 ms`, silently ignoring music/charging USBs), and verifies bundles read-only via `/bin/mzd-boot verify-bundle --boot-dir <DIR> --json`. When valid, Layer 1 broadcasts `EvtUsbBundleReady` (`present=1`, `can_install`, `has_initramfs`, `schema`, `kernel_bytes`, `initramfs_bytes`, `total_bytes`, plus optional TLVs `BUNDLE_NAME`, `BUNDLE_VERSION`, `BUNDLE_BOARD`, `BUNDLE_SHA256`, `BUNDLE_PATH`), sets `EvtLifecycle.usb_update_ready = true`, and replays `EvtUsbBundleReady` to newly connecting clients. Unplugging emits `EvtUsbBundleReady` with `flags = 0` (`present = 0`). Both `name` and `version` are optional (`""` when omitted; Guests may fall back to `<unnamed>`).
+- **Safe-by-default hosted prompt (`GUEST_CAP_BOOT_UI = 0`):** When parked (`speed_kph_x10 == 0`), `ACC_ON`, and non-Reverse, `mzdd` requests a **non-lethal** cooperative DRM yield (`EvtYieldDrmMaster { reason: BootPrompt (3), deadline_ms: 500 }`).
+  - If the Guest replies `CmdDrmYielded` (`0x0117`), `mzdd` sets `DRM_FAILOVER=1`, isolates non-volume input from `input.sock` (while keeping Layer-1 volume controls active), and hosts `/bin/mzd-boot usb-prompt --stdin-keys --no-hw-io --bundle-dir <DIR>` (DRM + `stdin` only — `mzdd` retains exclusive VIP/WDI/GPIO43/LVDS ownership).
+  - If the Guest ignores `EvtYieldDrmMaster(BootPrompt)` past `500 ms`, `mzdd` cancels the prompt **without evicting or `SIGKILL`ing the Guest** (`GUEST_READY=1` and `/run/mzd/healthy` remain intact).
+  - Reverse (`FMVSS 111`), vehicle motion (`speed > 0`), `ACC_OFF`, or USB unplug preempts an active prompt in `<= 15 ms` and dismisses it for that insertion so stopping at a red light does not re-pop the prompt.
+- **Zero-interference opt-out (`GUEST_CAP_BOOT_UI = 1 << 1`):** Guests that render their own USB OS prompt/update UI pass `MZD_GUEST_CAP_BOOT_UI` in `CmdGuestReady { caps }` (`0x0161`). Layer 1 still verifies USB bundles and delivers `EvtUsbBundleReady` (`0x0015`), with **zero** `EvtYieldDrmMaster(BootPrompt)` and **zero** `DRM_FAILOVER` interference.
+- **Interlock-guarded actions (`CmdUsbUpdate` `0x0167` & `CmdUninstall` `0x0166`):** `CmdUsbUpdate` accepts an optional 1-byte `mode` (`0` = `MZD_USB_UPDATE_INSTALL` [also default for legacy `0 B` frames], `1` = `MZD_USB_UPDATE_TRY`). Both modes require a verified USB bundle (`BadRequest` if absent) and fail closed (`BlockedByInterlock`) in Reverse, while moving, or with `ACC_OFF`; `Install` and `CmdUninstall` additionally enforce `>= 11.8 V` and a verified internal Stock backup (`/lib/stock/ffx00-stock.bin`). Simulator injection uses `CmdSimInject` kind `12` (`MZD_SIM_INJECT_USB_BUNDLE`).
+
 ---
 
 ## 7. Zero-Copy Media Endpoints (`camera.sock`, `camera.shm`, `video.sock`, `vpu-stream.sock`)
@@ -362,7 +376,7 @@ Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`)
   - `28..32` `pixel_format: u32` (`1` = `XRGB8888` `0x00RRGGBB` LE, `2` = `RGBA8888` `[R,G,B,A]`)
   - `32..36` `active_slot: u32` (`0` or `1`) · `36..40` `slot_stride_bytes: u32` (`1,536,000`) · `40..64` `_reserved: [u8; 24]`
 - **Ping-pong slots:** Slot `0` at offset `4096` (`1,536,000 B`), Slot `1` at offset `1,540,096` (`1,536,000 B`). Guests draw into `1 - (active_slot & 1)` and atomically flip `seq` (`odd -> update pixel_format & active_slot -> even`, `Release`) via `DisplayShmGuest` (Rust) or `mzd_display_shm_present()` (`sdk/include/mzd.h`).
-- **DRM Failover Override:** Whenever `state.shm` sets `MZD_FLAG_DRM_FAILOVER`, `mzd-vm` (both `--gui` and headless `screenshot`) overrides Guest pixels with a live simulated Reverse camera test card driven by `steering_deg_x10` and `camera_sig_state`.
+- **DRM Failover Override:** Whenever `state.shm` sets `MZD_FLAG_DRM_FAILOVER`, `mzd-vm` (both `--gui` and headless `screenshot`) overrides Guest pixels with a live simulated Reverse camera test card when `MZD_FLAG_REVERSE_ACTIVE` is set, or the simulated USB Boot Prompt overlay outside Reverse.
 
 ---
 

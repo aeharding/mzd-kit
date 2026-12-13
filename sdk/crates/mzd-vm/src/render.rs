@@ -32,6 +32,8 @@ pub enum FrameSource {
     Guest(u32),
     /// Layer-1 `mzdd` DRM failover rendering the simulated Reverse camera test card.
     ReverseFailover,
+    /// Layer-1 `mzdd` hosting `/bin/mzd-boot usb-prompt` over DRM after cooperative yield.
+    BootPrompt,
     /// Virtual CMU splash shown before the Guest presents Frame 0 into `display.shm`.
     Waiting,
     /// Managed Guest process exited (clean ACC-Off shutdown or crash/evict).
@@ -43,6 +45,7 @@ impl FrameSource {
         match self {
             FrameSource::Guest(seq) => format!("guest(seq={seq})"),
             FrameSource::ReverseFailover => "reverse-failover".to_string(),
+            FrameSource::BootPrompt => "boot-prompt".to_string(),
             FrameSource::Waiting => "waiting".to_string(),
             FrameSource::Stopped => "stopped".to_string(),
         }
@@ -77,8 +80,12 @@ pub fn compose_from_snapshot(
     fb: &mut [u32],
 ) -> FrameSource {
     if snap.is_drm_failover() {
-        render_reverse_test_card(fb, snap);
-        return FrameSource::ReverseFailover;
+        if snap.is_reverse() {
+            render_reverse_test_card(fb, snap);
+            return FrameSource::ReverseFailover;
+        }
+        render_boot_prompt_overlay(fb, snap);
+        return FrameSource::BootPrompt;
     }
 
     let guest_seq = if let Some(host) = display_host {
@@ -814,6 +821,66 @@ pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
     );
 }
 
+/// Render simulated Layer-1 `mzd-boot usb-prompt` overlay when `DRM_FAILOVER` is active
+/// outside Reverse.
+pub fn render_boot_prompt_overlay(fb: &mut [u32], snap: &MzdStateShm) {
+    let night = snap.is_night_mode();
+    let bg = if night { 0x090D14 } else { 0x0F1724 };
+    let bar = if night { 0x101724 } else { 0x162235 };
+    let card = if night { 0x121A28 } else { 0x1A283F };
+    let border = if night { 0x2F486B } else { 0x3A5E8C };
+
+    fb[..CMU_W * CMU_H].fill(bg);
+    fill_rect(fb, 0, 0, CMU_W, 56, bar);
+    fill_rect(fb, 0, 56, CMU_W, 2, border);
+    draw_text_left(
+        fb,
+        24,
+        19,
+        540,
+        "USB OS Bundle Detected  ·  Boot Prompt",
+        TextStyle::bold(18.0, 0xF3F6FA),
+    );
+    draw_text_right(
+        fb,
+        540,
+        CMU_W - 24,
+        20,
+        "DRM Failover",
+        TextStyle::regular(15.0, 0xF5C25C),
+    );
+
+    fill_rounded_rect(fb, 84, 108, 632, 272, 16.0, card);
+    stroke_rounded_rect(fb, 84, 108, 632, 272, 16.0, 1.5, border);
+
+    draw_text_centered(
+        fb,
+        (84, 138, 632, 34),
+        "Verified USB OS Ready",
+        TextStyle::bold(24.0, 0xFFFFFF),
+    );
+    draw_text_centered(
+        fb,
+        (84, 186, 632, 24),
+        "Hosted by mzdd after non-lethal Guest DRM yield",
+        TextStyle::regular(15.5, 0xA8B8D0),
+    );
+
+    fill_rect(fb, 128, 228, 544, 1, border);
+    draw_text_centered(
+        fb,
+        (84, 248, 632, 24),
+        "Try Live  ·  Install Fast-Boot  ·  Dismiss",
+        TextStyle::bold(17.0, 0x7DD3FC),
+    );
+    draw_text_centered(
+        fb,
+        (84, 294, 632, 24),
+        "Press Back to dismiss  ·  Reverse / motion / unplug preempts immediately",
+        TextStyle::regular(14.5, 0xF5C25C),
+    );
+}
+
 /// Render virtual CMU standby screen when `$MZD_SIM_DISPLAY_SHM` has `seq == 0`.
 pub fn render_waiting_screen(fb: &mut [u32], snap: &MzdStateShm) {
     let night = snap.is_night_mode();
@@ -1067,6 +1134,22 @@ mod tests {
         assert!(
             fb_acc_off.contains(&0xF4F4F5),
             "stopped screen must render crisp Inter foreground typography"
+        );
+    }
+
+    #[test]
+    fn compose_renders_boot_prompt_when_drm_failover_active_outside_reverse() {
+        let snap = MzdStateShm {
+            flags: MzdFlags::HAL_READY | MzdFlags::ACC_ON | MzdFlags::DRM_FAILOVER,
+            ..MzdStateShm::default()
+        };
+        let mut fb = vec![0u32; CMU_W * CMU_H];
+        let src = compose_from_snapshot(Path::new("/nonexistent"), None, &snap, &mut fb);
+        assert_eq!(src, FrameSource::BootPrompt);
+        assert_eq!(src.label(), "boot-prompt");
+        assert!(
+            fb.iter().any(|&px| px != 0 && px != 0x0F1724),
+            "boot prompt overlay must render visible UI"
         );
     }
 }

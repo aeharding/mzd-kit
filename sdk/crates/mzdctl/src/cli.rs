@@ -4,7 +4,8 @@
 use mzd_protocol::{
     AudioEqParam, AudioStream, CameraSignalState, CarKey, HalCommand, IgnitionState, InputPhase,
     MzdInputEvent, NightModePolicy, RadioBand, ReverseSource, RotaryId, SimInject, TimeObservation,
-    TimeSource, VehicleGear, VideoStandard, INPUT_FLAG_SIM, MAX_PLAUSIBLE_BATTERY_MV,
+    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VideoStandard, INPUT_FLAG_SIM,
+    MAX_PLAUSIBLE_BATTERY_MV,
 };
 use std::path::PathBuf;
 
@@ -84,6 +85,8 @@ COMMANDS:
                                       Control Bluetooth pairing/devices
   coex <wifi|bt>                      Set WL1285Q radio coex priority
   reboot-stock                        Request safe reboot to Stock OS
+  uninstall                           Request interlock-guarded uninstall to Stock OS
+  usb-update [install|try]            Request USB OS install (default) or try-live
   inject <target> [args...]           Simulator injection (0x0F00, mzd-vm / simulator only):
     inject reverse <on|off> [--source gpio|vip|sim]
     inject acc <on|off> [off|acc|run|start]
@@ -97,6 +100,7 @@ COMMANDS:
     inject night <on|off> [dimmer_level]
     inject camera <unknown|no-signal|locked> [ntsc|pal] [on|off]
     inject time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [--offset-min N] [--dst-min N] [--uncertainty-ms N]
+    inject usb-bundle <insert [name] [--dir PATH] [--sha256 HEX] [--no-install]|remove>
 "
 }
 
@@ -201,6 +205,16 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, ParseError> {
             }
             Action::Commands(vec![HalCommand::RebootStock])
         }
+        "uninstall" => {
+            if !sub.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument for uninstall: {}",
+                    sub[0]
+                )));
+            }
+            Action::Commands(vec![HalCommand::Uninstall])
+        }
+        "usb-update" => Action::Commands(vec![parse_usb_update(sub)?]),
         "inject" => Action::Commands(parse_inject(sub)?),
         other => return Err(err(format!("unknown command '{other}' (see --help)"))),
     };
@@ -499,10 +513,31 @@ fn require_bt_addr(args: &[&str], sub: &str) -> Result<String, ParseError> {
     Ok(addr.to_ascii_uppercase())
 }
 
+fn parse_usb_update(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.is_empty() {
+        return Ok(HalCommand::UsbUpdate {
+            mode: UsbUpdateMode::Install,
+        });
+    }
+    if args.len() != 1 {
+        return Err(err("usage: mzdctl usb-update [install|try]"));
+    }
+    let mode = match args[0].to_ascii_lowercase().as_str() {
+        "install" => UsbUpdateMode::Install,
+        "try" | "live" | "try-live" => UsbUpdateMode::Try,
+        other => {
+            return Err(err(format!(
+                "invalid usb-update mode '{other}' (expected install|try)"
+            )));
+        }
+    };
+    Ok(HalCommand::UsbUpdate { mode })
+}
+
 fn parse_inject(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
     if args.is_empty() {
         return Err(err(
-            "usage: mzdctl inject <reverse|acc|speed|battery|bose|dial|key|touch|wake|night|camera> ...",
+            "usage: mzdctl inject <reverse|acc|speed|battery|bose|dial|key|touch|wake|night|camera|time|usb-bundle> ...",
         ));
     }
     let sub = &args[1..];
@@ -524,6 +559,7 @@ fn parse_inject(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
         "night" => parse_inject_night(sub),
         "camera" => parse_inject_camera(sub),
         "time" => parse_inject_time(sub),
+        "usb-bundle" | "usb_bundle" => parse_inject_usb_bundle(sub),
         other => Err(err(format!("unknown inject target '{other}'"))),
     }
 }
@@ -940,6 +976,95 @@ fn parse_inject_time(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
         TimeObservation::invalid(source, 0)
     };
     Ok(vec![HalCommand::SimInject(SimInject::TimeObservation(obs))])
+}
+
+fn parse_inject_usb_bundle(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    if args.is_empty() {
+        return Err(err(
+            "usage: mzdctl inject usb-bundle <insert [name] [--dir PATH] [--sha256 HEX] [--no-install]|remove>",
+        ));
+    }
+    match args[0].to_ascii_lowercase().as_str() {
+        "remove" | "eject" | "clear" => {
+            if args.len() != 1 {
+                return Err(err("usage: mzdctl inject usb-bundle remove"));
+            }
+            Ok(vec![HalCommand::SimInject(SimInject::UsbBundle(
+                UsbBundleInfo::absent(),
+            ))])
+        }
+        "insert" | "add" => {
+            let mut name = "Simulated OS".to_owned();
+            let mut version = String::new();
+            let mut name_set = false;
+            let mut bundle_dir = "/run/mzd/usb-bundle/sim".to_owned();
+            let mut sha256 =
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+            let mut can_install = true;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i] {
+                    "--version" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| err("missing value for --version"))?;
+                        version = (*val).to_owned();
+                        i += 2;
+                    }
+                    "--dir" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| err("missing value for --dir"))?;
+                        bundle_dir = (*val).to_owned();
+                        i += 2;
+                    }
+                    "--sha256" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| err("missing value for --sha256"))?;
+                        sha256 = (*val).to_owned();
+                        i += 2;
+                    }
+                    "--no-install" => {
+                        can_install = false;
+                        i += 1;
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(err(format!("unknown inject usb-bundle option: {other}")));
+                    }
+                    val => {
+                        if name_set {
+                            return Err(err(format!(
+                                "unexpected extra argument for inject usb-bundle insert: {val}"
+                            )));
+                        }
+                        name = (*val).to_owned();
+                        name_set = true;
+                        i += 1;
+                    }
+                }
+            }
+            Ok(vec![HalCommand::SimInject(SimInject::UsbBundle(
+                UsbBundleInfo {
+                    present: true,
+                    can_install,
+                    has_initramfs: true,
+                    schema: 1,
+                    kernel_bytes: 4_123_456,
+                    initramfs_bytes: 5_123_456,
+                    total_bytes: 9_292_590,
+                    name,
+                    version,
+                    board: "mazda-gen1-imx6q".to_owned(),
+                    sha256,
+                    bundle_dir,
+                },
+            ))])
+        }
+        other => Err(err(format!(
+            "invalid usb-bundle action '{other}' (expected insert|remove)"
+        ))),
+    }
 }
 
 fn parse_touch_slot(s: &str) -> Result<u8, ParseError> {

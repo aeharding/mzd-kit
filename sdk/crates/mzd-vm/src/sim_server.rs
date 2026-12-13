@@ -10,17 +10,17 @@
 
 use mzd_protocol::{
     AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AckStatus, AudioEqParam, AudioStream,
-    BATTERY_FRESH_TTL_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, BluetoothDevice,
-    CameraSignalState, CapabilitySupport, DRM_YIELD_TIMEOUT_MS, DrmYieldReason,
-    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GuestStorageBacking, GuestStorageInfo,
-    HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalHello,
-    HalServer, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
+    BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
+    BluetoothDevice, CameraSignalState, CapabilitySupport, DRM_YIELD_TIMEOUT_MS, DrmYieldReason,
+    GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GuestStorageBacking,
+    GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame,
+    HalHello, HalServer, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
     INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, IgnitionState, InputKind, InputPhase, InputServer,
     InterlockBlock, MAX_PLAUSIBLE_BATTERY_MV, MzdFlags, MzdInputEvent, NightModePolicy,
     PROMPT_MIN_VOLUME, PowerPhase, ProtocolError, RadioBand, ReverseSource, STATE_SHM_FILE,
     STICKY_LATCH_MS, ShutdownReason, SimInject, StateShmWriter, StateSnapshot, TimeObservation,
-    TimeSource, VehicleGear, VehicleRegion, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
-    brightness_step_to_percent, endpoint_path,
+    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VideoStandard,
+    VolumeEventOrigin, VolumeUiEvent, brightness_step_to_percent, endpoint_path,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -130,6 +130,13 @@ impl StepEvents {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimDrmMode {
+    Off,
+    Reverse,
+    BootPrompt,
+}
+
 /// Pure API-level state implementing the normalized `/run/mzd/*` contract.
 struct ApiMockState {
     run_dir: PathBuf,
@@ -204,16 +211,20 @@ struct ApiMockState {
     requested_wifi_priority: bool,
     effective_wifi_priority: bool,
 
-    // Guest lifecycle & Reverse/DRM handover state machine
+    // Guest lifecycle & Reverse/BootPrompt DRM handover state machine
     boot_phase: u8,
     primary_guest_id: Option<u64>,
     primary_guest_pid: Option<libc::pid_t>,
     guest_ready: bool,
     reverse_render_opt_out: bool,
+    boot_ui_opt_out: bool,
     guest_drm_yielded: bool,
     guest_last_heartbeat_ms: Option<u64>,
     drm_yield_deadline_ms: Option<u64>,
-    drm_failover: bool,
+    boot_prompt_yield_deadline_ms: Option<u64>,
+    drm_mode: SimDrmMode,
+    usb_bundle: Option<UsbBundleInfo>,
+    dismissed_bundle_key: Option<String>,
 
     // Flight log, normalized time observations, & input sequence
     flight_entries: Vec<String>,
@@ -292,10 +303,14 @@ impl ApiMockState {
             primary_guest_pid: None,
             guest_ready: false,
             reverse_render_opt_out: false,
+            boot_ui_opt_out: false,
             guest_drm_yielded: false,
             guest_last_heartbeat_ms: None,
             drm_yield_deadline_ms: None,
-            drm_failover: false,
+            boot_prompt_yield_deadline_ms: None,
+            drm_mode: SimDrmMode::Off,
+            usb_bundle: None,
+            dismissed_bundle_key: None,
             flight_entries: vec!["[       0ms] [boot] mzd-vm API mock ready".to_string()],
             time_observations: BTreeMap::new(),
             input_seq: 0,
@@ -312,6 +327,42 @@ impl ApiMockState {
 
     fn is_reverse(&self) -> bool {
         self.reverse_gpio || self.reverse_vip || self.reverse_sim
+    }
+
+    fn is_drm_failover(&self) -> bool {
+        self.drm_mode != SimDrmMode::Off
+    }
+
+    fn bundle_fingerprint(info: &UsbBundleInfo) -> String {
+        if !info.sha256.is_empty() {
+            info.sha256.clone()
+        } else {
+            format!("{}::{}", info.name, info.bundle_dir)
+        }
+    }
+
+    fn current_bundle_key(&self) -> Option<String> {
+        self.usb_bundle.as_ref().map(Self::bundle_fingerprint)
+    }
+
+    fn is_boot_prompt_eligible(&self) -> bool {
+        if self.boot_ui_opt_out
+            || self.is_reverse()
+            || !self.acc_on
+            || self.quiescing
+            || self.stealth_dark
+            || self.speed_kph_x10 > 0
+        {
+            return false;
+        }
+        let Some(ref info) = self.usb_bundle else {
+            return false;
+        };
+        if !info.present {
+            return false;
+        }
+        let fp = Self::bundle_fingerprint(info);
+        self.dismissed_bundle_key.as_deref() != Some(fp.as_str())
     }
 
     fn effective_night_mode(&self) -> bool {
@@ -477,7 +528,7 @@ impl ApiMockState {
         if self.bose_amp {
             flags |= MzdFlags::BOSE_AMP;
         }
-        if self.drm_failover {
+        if self.is_drm_failover() {
             flags |= MzdFlags::DRM_FAILOVER;
         }
         if self.prewake_active {
@@ -577,6 +628,9 @@ impl ApiMockState {
                 .copied()
                 .map(HalEvent::TimeObservation),
         );
+        if let Some(ref bundle) = self.usb_bundle {
+            events.push(HalEvent::UsbBundleReady(bundle.clone()));
+        }
         events
     }
 
@@ -604,7 +658,7 @@ impl ApiMockState {
             },
             night_mode: self.effective_night_mode(),
             screen_off: self.effective_screen_off(),
-            drm_failover: self.drm_failover,
+            drm_failover: self.is_drm_failover(),
             reverse_override: self.is_reverse(),
             last_wake: self.last_wake.clone(),
         }
@@ -691,7 +745,7 @@ impl ApiMockState {
             storage: GuestStorageBacking::Memory,
             can_reboot_stock: reboot_block == InterlockBlock::None,
             can_uninstall: flash_block == InterlockBlock::None,
-            usb_update_ready: false,
+            usb_update_ready: self.usb_bundle.is_some(),
             first_boot_notice: false,
             interlock_block: block,
         }
@@ -726,12 +780,17 @@ impl ApiMockState {
         self.guest_drm_yielded = false;
         self.guest_last_heartbeat_ms = None;
         self.drm_yield_deadline_ms = None;
+        self.boot_prompt_yield_deadline_ms = None;
     }
 
-    fn set_drm_failover(&mut self, active: bool, now_ms: u64, out: &mut StepEvents) {
-        if self.drm_failover != active {
-            self.drm_failover = active;
-            self.log(now_ms, "drm", &format!("drm_failover={active}"));
+    fn set_drm_mode(&mut self, mode: SimDrmMode, now_ms: u64, out: &mut StepEvents) {
+        if self.drm_mode != mode {
+            self.drm_mode = mode;
+            self.log(
+                now_ms,
+                "drm",
+                &format!("drm_mode={mode:?} drm_failover={}", self.is_drm_failover()),
+            );
             out.broadcast.push(self.display_event());
         }
     }
@@ -739,9 +798,72 @@ impl ApiMockState {
     fn evaluate_drm_failover(&mut self, now_ms: u64, out: &mut StepEvents) {
         if !self.is_reverse() {
             self.drm_yield_deadline_ms = None;
-            self.guest_drm_yielded = false;
-            self.set_drm_failover(false, now_ms, out);
+            if self.drm_mode == SimDrmMode::Reverse {
+                self.guest_drm_yielded = false;
+                self.set_drm_mode(SimDrmMode::Off, now_ms, out);
+            }
+
+            if !self.is_boot_prompt_eligible() {
+                let was_prompting = self.drm_mode == SimDrmMode::BootPrompt
+                    || self.boot_prompt_yield_deadline_ms.is_some();
+                self.boot_prompt_yield_deadline_ms = None;
+                if was_prompting && self.usb_bundle.is_some() && !self.boot_ui_opt_out {
+                    self.dismissed_bundle_key = self.current_bundle_key();
+                }
+                if self.drm_mode == SimDrmMode::BootPrompt {
+                    self.guest_drm_yielded = false;
+                    self.set_drm_mode(SimDrmMode::Off, now_ms, out);
+                }
+                return;
+            }
+
+            if self.drm_mode == SimDrmMode::BootPrompt {
+                return;
+            }
+
+            if self.primary_guest_id.is_none() {
+                self.boot_prompt_yield_deadline_ms = None;
+                self.set_drm_mode(SimDrmMode::BootPrompt, now_ms, out);
+                return;
+            }
+
+            // Safe-by-default (`GUEST_CAP_BOOT_UI = 0`): non-lethal cooperative 500 ms yield.
+            if self.guest_ready {
+                if self.guest_drm_yielded {
+                    self.boot_prompt_yield_deadline_ms = None;
+                    self.set_drm_mode(SimDrmMode::BootPrompt, now_ms, out);
+                    return;
+                }
+                match self.boot_prompt_yield_deadline_ms {
+                    None => {
+                        self.boot_prompt_yield_deadline_ms =
+                            Some(now_ms.saturating_add(u64::from(BOOT_PROMPT_YIELD_TIMEOUT_MS)));
+                        out.broadcast.push(HalEvent::YieldDrmMaster {
+                            reason: DrmYieldReason::BootPrompt,
+                            deadline_ms: BOOT_PROMPT_YIELD_TIMEOUT_MS as u16,
+                        });
+                    }
+                    Some(dl) if now_ms >= dl => {
+                        self.boot_prompt_yield_deadline_ms = None;
+                        self.dismissed_bundle_key = self.current_bundle_key();
+                        self.log(
+                            now_ms,
+                            "drm",
+                            "boot_prompt yield timeout (500ms) - non-lethal, keeping guest alive",
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
             return;
+        }
+
+        // FMVSS 111 Reverse always preempts any pending/active BootPrompt immediately.
+        let preempted_boot_prompt =
+            self.drm_mode == SimDrmMode::BootPrompt || self.boot_prompt_yield_deadline_ms.is_some();
+        self.boot_prompt_yield_deadline_ms = None;
+        if preempted_boot_prompt && self.usb_bundle.is_some() {
+            self.dismissed_bundle_key = self.current_bundle_key();
         }
 
         // Explicit opt-out (`CAP_REVERSE_RENDER = 1`): true zero DRM interference even across
@@ -749,7 +871,10 @@ impl ApiMockState {
         // `CmdGuestReady { caps }` with bit 0 clear re-enables automatic `mzdd` Reverse failover.
         if self.reverse_render_opt_out {
             self.drm_yield_deadline_ms = None;
-            self.set_drm_failover(false, now_ms, out);
+            if self.drm_mode != SimDrmMode::Off {
+                self.guest_drm_yielded = false;
+                self.set_drm_mode(SimDrmMode::Off, now_ms, out);
+            }
             return;
         }
 
@@ -757,23 +882,28 @@ impl ApiMockState {
             // No active primary Guest (0 Guests, utility/injector clients only, or primary
             // Guest just crashed/disconnected) -> Layer 1 owns DRM Reverse camera immediately.
             self.drm_yield_deadline_ms = None;
-            self.set_drm_failover(true, now_ms, out);
+            self.set_drm_mode(SimDrmMode::Reverse, now_ms, out);
             return;
         }
 
         if !self.guest_ready {
             // Primary Guest has claimed DRM master and is mid-init before CmdGuestReady:
-            // preserve current failover state without preempting its DRM claim!
+            // preserve current failover state without preempting its DRM claim; upgrade an
+            // already-active BootPrompt to Reverse immediately.
+            if self.drm_mode != SimDrmMode::Off {
+                self.set_drm_mode(SimDrmMode::Reverse, now_ms, out);
+            }
             return;
         }
 
         // Safe-by-default (`CAP_REVERSE_RENDER = 0`): cooperative 150 ms DRM yield.
-        if self.drm_failover {
+        if self.drm_mode == SimDrmMode::Reverse {
             return;
         }
-        if self.guest_drm_yielded {
+        if self.drm_mode == SimDrmMode::BootPrompt || self.guest_drm_yielded {
             self.drm_yield_deadline_ms = None;
-            self.set_drm_failover(true, now_ms, out);
+            self.guest_drm_yielded = true;
+            self.set_drm_mode(SimDrmMode::Reverse, now_ms, out);
             return;
         }
         match self.drm_yield_deadline_ms {
@@ -787,7 +917,7 @@ impl ApiMockState {
             }
             Some(dl) if now_ms >= dl => {
                 self.evict_primary_guest("drm_yield_timeout_150ms", now_ms, out);
-                self.set_drm_failover(true, now_ms, out);
+                self.set_drm_mode(SimDrmMode::Reverse, now_ms, out);
             }
             Some(_) => {}
         }
@@ -931,6 +1061,20 @@ impl ApiMockState {
             });
             ev.flags |= INPUT_FLAG_WAKE_CONSUMED;
             out.broadcast.push(self.display_event());
+        }
+
+        if self.drm_mode == SimDrmMode::BootPrompt {
+            if InputKind::try_from(ev.kind) == Ok(InputKind::Button)
+                && ev.phase == InputPhase::Down as u8
+                && mzd_protocol::CarKey::try_from(ev.code) == Ok(mzd_protocol::CarKey::Back)
+            {
+                self.dismissed_bundle_key = self.current_bundle_key();
+                self.boot_prompt_yield_deadline_ms = None;
+                self.guest_drm_yielded = false;
+                self.set_drm_mode(SimDrmMode::Off, now_ms, out);
+            }
+            // Consume non-volume input while hosted BootPrompt owns the display.
+            return;
         }
 
         out.input.push(ev);
@@ -1106,7 +1250,11 @@ impl ApiMockState {
                 }
                 self.guest_drm_yielded = false;
                 self.drm_yield_deadline_ms = None;
-                self.set_drm_failover(false, now_ms, &mut out);
+                self.boot_prompt_yield_deadline_ms = None;
+                if self.drm_mode == SimDrmMode::BootPrompt {
+                    self.dismissed_bundle_key = self.current_bundle_key();
+                }
+                self.set_drm_mode(SimDrmMode::Off, now_ms, &mut out);
                 self.log(now_ms, "drm", "guest claimed DRM master");
                 ok_ack("drm master yielded to guest", false)
             }
@@ -1122,9 +1270,8 @@ impl ApiMockState {
                     }
                     self.guest_drm_yielded = true;
                     self.drm_yield_deadline_ms = None;
-                    if rev && !self.reverse_render_opt_out {
-                        self.set_drm_failover(true, now_ms, &mut out);
-                    }
+                    self.boot_prompt_yield_deadline_ms = None;
+                    self.evaluate_drm_failover(now_ms, &mut out);
                     ok_ack("drm yield acknowledged", false)
                 }
             }
@@ -1262,7 +1409,9 @@ impl ApiMockState {
                 self.boot_phase = 2;
                 self.guest_ready = true;
                 self.reverse_render_opt_out = (caps & GUEST_CAP_REVERSE_RENDER) != 0;
+                self.boot_ui_opt_out = (caps & GUEST_CAP_BOOT_UI) != 0;
                 self.guest_drm_yielded = false;
+                self.boot_prompt_yield_deadline_ms = None;
                 if self.guest_last_heartbeat_ms.is_some() {
                     self.guest_last_heartbeat_ms = Some(now_ms);
                 }
@@ -1318,8 +1467,12 @@ impl ApiMockState {
                     err_ack(AckStatus::BlockedByInterlock, "uninstall blocked")
                 }
             }
-            HalCommand::UsbUpdate => {
-                if self.interlock_block(true) == InterlockBlock::None {
+            HalCommand::UsbUpdate { mode } => {
+                if self.usb_bundle.is_none() {
+                    err_ack(AckStatus::BadRequest, "no verified usb bundle present")
+                } else if self.interlock_block(mode == UsbUpdateMode::Install)
+                    == InterlockBlock::None
+                {
                     ok_ack("usb_update scheduled", false)
                 } else {
                     err_ack(AckStatus::BlockedByInterlock, "usb_update blocked")
@@ -1393,6 +1546,9 @@ impl ApiMockState {
                     out.broadcast.push(self.reverse_event());
                     out.broadcast.push(self.display_event());
                     out.broadcast.push(self.lifecycle_event());
+                    if !now_rev {
+                        self.guest_drm_yielded = false;
+                    }
                     self.evaluate_drm_failover(now_ms, out);
                 }
                 ok_ack("sim injected", false)
@@ -1428,6 +1584,7 @@ impl ApiMockState {
                     });
                     out.broadcast.push(self.lifecycle_event());
                 }
+                self.evaluate_drm_failover(now_ms, out);
                 ok_ack("sim injected", false)
             }
             SimInject::DoorUnlockWake => {
@@ -1468,6 +1625,7 @@ impl ApiMockState {
                 self.parking_brake = parking_brake;
                 out.broadcast.push(self.vehicle_event());
                 out.broadcast.push(self.lifecycle_event());
+                self.evaluate_drm_failover(now_ms, out);
                 ok_ack("sim injected", false)
             }
             SimInject::Illumination {
@@ -1544,6 +1702,43 @@ impl ApiMockState {
                 }
                 self.time_observations.insert(obs.source, obs);
                 out.broadcast.push(HalEvent::TimeObservation(obs));
+                ok_ack("sim injected", false)
+            }
+            SimInject::UsbBundle(info) => {
+                let next = info.present.then_some(info);
+                if next != self.usb_bundle {
+                    self.usb_bundle = next;
+                    match self.usb_bundle.clone() {
+                        Some(bundle) => {
+                            let fp = Self::bundle_fingerprint(&bundle);
+                            if self.dismissed_bundle_key.as_deref() != Some(fp.as_str()) {
+                                self.dismissed_bundle_key = None;
+                            }
+                            self.log(
+                                now_ms,
+                                "usb",
+                                &format!(
+                                    "bundle ready name='{}' dir='{}' can_install={}",
+                                    bundle.name, bundle.bundle_dir, bundle.can_install
+                                ),
+                            );
+                            out.broadcast.push(HalEvent::UsbBundleReady(bundle));
+                        }
+                        None => {
+                            self.dismissed_bundle_key = None;
+                            self.boot_prompt_yield_deadline_ms = None;
+                            self.log(now_ms, "usb", "bundle removed");
+                            out.broadcast
+                                .push(HalEvent::UsbBundleReady(UsbBundleInfo::absent()));
+                            if self.drm_mode == SimDrmMode::BootPrompt {
+                                self.guest_drm_yielded = false;
+                                self.set_drm_mode(SimDrmMode::Off, now_ms, out);
+                            }
+                        }
+                    }
+                    out.broadcast.push(self.lifecycle_event());
+                    self.evaluate_drm_failover(now_ms, out);
+                }
                 ok_ack("sim injected", false)
             }
         }

@@ -2543,17 +2543,17 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#input-sock" data-api-anchor="#input-sock" data-from-cap="controls-and-touch" title="Open PROTOCOL_V1 §5 &amp; §6.6 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="bench" data-search="controls &amp; touch emergency stock escape verified on bench verified on bench holding back + nav for 5 seconds reboots safely back into factory mazda connect—monitored by the default system daemon even if an app freezes. unplugging live-usb also returns to stock anytime. monitored inside optional default `mzdd` (`5,000 ms` hold on `back + nav`), independent of guest liveness; boot/usb recovery stays unbrickable even if `mzdd` is disabled. car → os">
+            <article class="cap-card" data-status="bench" data-search="controls &amp; touch bootloader menu &amp; stock recovery verified on bench verified on bench hold back while the head unit boots to open the bootloader menu, switch operating systems, or return to factory mazda connect even if an app freezes. unplugging a live-usb also returns to stock anytime. single universal hold back while booting shortcut (`earlybootbacktrigger` in optional `mzdd` + early-boot `mzd-boot menu` with `0 ms` idle overhead), retiring legacy `back + nav` 5 s hold; usb/boot recovery stays unbrickable even if `mzdd` is disabled. car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-bench" title="Verified on bench"><span class="cap-dot" aria-hidden="true"></span>Verified on bench</span>
                 <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
               </div>
-              <h3 class="cap-card-title">Emergency Stock escape</h3>
-              <p class="cap-card-desc">Holding Back + Nav for 5 seconds reboots safely back into factory Mazda Connect—monitored by the default system daemon even if an app freezes. Unplugging Live-USB also returns to Stock anytime.</p>
+              <h3 class="cap-card-title">Bootloader menu &amp; Stock recovery</h3>
+              <p class="cap-card-desc">Hold Back while the head unit boots to open the bootloader menu, switch operating systems, or return to factory Mazda Connect even if an app freezes. Unplugging a Live-USB also returns to Stock anytime.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Monitored inside optional default <code>mzdd</code> (<code>5,000 ms</code> hold on <code>Back + Nav</code>), independent of Guest liveness; boot/USB recovery stays unbrickable even if <code>mzdd</code> is disabled.</p>
+                  <p class="cap-tech-body">Single universal Hold Back while booting shortcut (<code>EarlyBootBackTrigger</code> in optional <code>mzdd</code> + early-boot <code>mzd-boot menu</code> with <code>0 ms</code> idle overhead), retiring legacy <code>Back + Nav</code> 5 s hold; USB/boot recovery stays unbrickable even if <code>mzdd</code> is disabled.</p>
                 </details>
                 <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="controls-and-touch" title="Open PROTOCOL_V1 §3 in API Reference">Wire spec &rarr;</a>
               </div>
@@ -2852,19 +2852,19 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §9 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="bench" data-search="power &amp; storage safe stock revert &amp; updates verified on bench verified on bench reboot back to stock mazda connect, run a usb update, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up. `evtlifecycle` (`0x0010`) + `cmdrebootstock`/`cmduninstall`/`cmdusbupdate` (`0x0165..0x0167`) enforce stationary, `acc_on`, `&gt;= 11.8 v`, non-reverse, and verified-backup interlocks. car ↔ os">
+            <article class="cap-card" data-status="bench" data-search="power &amp; storage safe stock revert &amp; usb os install verified on bench verified on bench reboot back to stock mazda connect, try or install a verified os bundle from a usb drive, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up. `evtlifecycle` (`0x0010`), `evtusbbundleready` (`0x0015`), and `cmdrebootstock`/`cmduninstall`/`cmdusbupdate` (`0x0165..0x0167`, `0`=install / `1`=try) enforce parked, `acc_on`, `&gt;= 11.8 v` (flash), non-reverse, and backup interlocks; default guests (`guest_cap_boot_ui=0`) yield non-lethally (`500 ms`) for hosted `mzd-boot usb-prompt`, while `guest_cap_boot_ui=1` opts out with zero drm interference. car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-bench" title="Verified on bench"><span class="cap-dot" aria-hidden="true"></span>Verified on bench</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
               </div>
-              <h3 class="cap-card-title">Safe Stock revert &amp; updates</h3>
-              <p class="cap-card-desc">Reboot back to Stock Mazda Connect, run a USB update, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up.</p>
+              <h3 class="cap-card-title">Safe Stock revert &amp; USB OS install</h3>
+              <p class="cap-card-desc">Reboot back to Stock Mazda Connect, try or install a verified OS bundle from a USB drive, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>EvtLifecycle</code> (<code>0x0010</code>) + <code>CmdRebootStock</code>/<code>CmdUninstall</code>/<code>CmdUsbUpdate</code> (<code>0x0165..0x0167</code>) enforce stationary, <code>ACC_ON</code>, <code>&gt;= 11.8 V</code>, non-Reverse, and verified-backup interlocks.</p>
+                  <p class="cap-tech-body"><code>EvtLifecycle</code> (<code>0x0010</code>), <code>EvtUsbBundleReady</code> (<code>0x0015</code>), and <code>CmdRebootStock</code>/<code>CmdUninstall</code>/<code>CmdUsbUpdate</code> (<code>0x0165..0x0167</code>, <code>0</code>=Install / <code>1</code>=Try) enforce parked, <code>ACC_ON</code>, <code>&gt;= 11.8 V</code> (flash), non-Reverse, and backup interlocks; default Guests (<code>GUEST_CAP_BOOT_UI=0</code>) yield non-lethally (<code>500 ms</code>) for hosted <code>mzd-boot usb-prompt</code>, while <code>GUEST_CAP_BOOT_UI=1</code> opts out with zero DRM interference.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §6.2 (0x0010) &amp; §6.3 (0x0165..67) in API Reference">Wire spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §6.9 &amp; §6.3 (0x0165..67) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="bench" data-search="power &amp; storage drive flight recorder verified on bench verified on bench capture compact drive diagnostics and hardware logs onto a plain fat32 usb stick so you can debug issues after a drive without cables or laptops in the car. streams bounded `64 kib` layer-1 ring via chunked `evtflightrecorder` (`cmddumpflightrecorder` `0x0168` / `mzdctl diag`) and sweeps `$mzd_guest_log_dir` when `mzd_drive_diag` is present. car ↔ os">
@@ -3520,9 +3520,10 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x000F</td><td><code>EvtVehicleSetting</code> (<code>8 B</code>) &mdash; typed BCM vehicle setting update (key_id 0..=10)</td></tr>
                 <tr><td class="num">0x0010</td><td><code>EvtLifecycle</code> (<code>8 B</code>) &mdash; storage backing &amp; revert/update interlocks</td></tr>
                 <tr><td class="num">0x0011</td><td><code>EvtVolumeUi</code> (<code>8 B</code>) &mdash; normalized volume event (origin 0..=3, user_initiated)</td></tr>
-                <tr><td class="num">0x0012</td><td><code>EvtYieldDrmMaster</code> (<code>4 B</code>) &mdash; cooperative DRM drop request (150 ms budget)</td></tr>
+                <tr><td class="num">0x0012</td><td><code>EvtYieldDrmMaster</code> (<code>4 B</code>) &mdash; cooperative DRM drop request (Reverse 150 ms / BootPrompt 500 ms)</td></tr>
                 <tr><td class="num">0x0013</td><td><code>EvtFlightRecorder</code> (<code>12 B</code>) &mdash; chunked 64 KiB diagnostic ring + FLIGHT_LOG TLV</td></tr>
                 <tr><td class="num">0x0014</td><td><code>EvtTimeObservation</code> (<code>32 B</code>) &mdash; normalized per-source time observation (GNSS/RTC/bus/sim)</td></tr>
+                <tr><td class="num">0x0015</td><td><code>EvtUsbBundleReady</code> (<code>16 B</code> + TLVs) &mdash; verified removable USB OS bundle insert/remove notification</td></tr>
                 <tr><td class="num">0x00FF</td><td><code>Ack</code> (<code>0 B</code>) &mdash; status, correlation id, PERSISTED &amp; opt DETAIL_TEXT</td></tr>
                 <!-- generated:site-hal-events:end -->
               </tbody>
@@ -3569,7 +3570,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0164</td><td><code>CmdSyncGuestStorage</code> &mdash; flush $MZD_GUEST_DIR to backing store</td></tr>
                 <tr><td class="num">0x0165</td><td><code>CmdRebootStock</code> &mdash; interlock-guarded reboot to Stock OS</td></tr>
                 <tr><td class="num">0x0166</td><td><code>CmdUninstall</code> &mdash; interlock-guarded bit-exact factory uninstall</td></tr>
-                <tr><td class="num">0x0167</td><td><code>CmdUsbUpdate</code> &mdash; interlock-guarded USB update trigger</td></tr>
+                <tr><td class="num">0x0167</td><td><code>CmdUsbUpdate</code> &mdash; interlock-guarded USB OS install (0) or try-live (1)</td></tr>
                 <tr><td class="num">0x0168</td><td><code>CmdDumpFlightRecorder</code> &mdash; stream 64 KiB flight-recorder ring (0x0013)</td></tr>
                 <tr><td class="num">0x0170</td><td><code>CmdCameraTestPattern</code> &mdash; bench diagnostic camera test pattern</td></tr>
                 <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code> &mdash; simulator-only inject (real mzdd -&gt; Unsupported)</td></tr>

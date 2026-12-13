@@ -6,8 +6,9 @@ use crate::backlight::BacklightController;
 use crate::bus::{HwBusCommand, HwBusEvent};
 use crate::flight::{FlightRecorder, FLIGHT_RECORDER_CHUNK_BYTES};
 use crate::power::{
-    evaluate_lifecycle_interlock, CameraPowerPolicy, EscapeHatchDetector, InterlockInputs,
-    PowerAction, PowerConfig, PowerSupervisor, VIP_ALIVE_MAX_AGE_MS,
+    evaluate_lifecycle_interlock, evaluate_usb_try_interlock, CameraPowerPolicy,
+    EarlyBootBackTrigger, InterlockInputs, PowerAction, PowerConfig, PowerSupervisor,
+    VIP_ALIVE_MAX_AGE_MS,
 };
 use crate::prefs::HwPrefs;
 use crate::reverse::{DualSourceReverse, VipReverseDebouncer};
@@ -16,10 +17,11 @@ use crate::tuner::{OemBusTxPolicy, OemControls, TunerController};
 use mzd_protocol::{
     AckStatus, AudioStream, BluetoothDevice, CameraSignalState, CarKey, DrmYieldReason,
     GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand, HalEvent, HalHello, InputKind,
-    InputPhase, InterlockBlock, MzdFlags, MzdInputEvent, ReverseSource, SimInject, StateSnapshot,
-    VehicleGear, VehicleRegion, VideoStandard, VolumeEventOrigin, BRIGHTNESS_STEP_MAX,
-    BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
-    DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, GUEST_CAP_REVERSE_RENDER,
+    InputPhase, InterlockBlock, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, SimInject,
+    StateSnapshot, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VideoStandard,
+    VolumeEventOrigin, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
+    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
+    DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER,
     INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
 };
 use std::path::{Path, PathBuf};
@@ -28,10 +30,12 @@ use std::sync::Arc;
 /// Cooperative `EvtYieldDrmMaster` -> `CmdDrmYielded` deadline (`150 ms`) before `SIGKILL` eviction
 /// for default `CAP_REVERSE_RENDER = 0` Guests.
 pub const DRM_YIELD_TIMEOUT_MS: u64 = PROTO_DRM_YIELD_MS as u64;
+/// Non-lethal cooperative `EvtYieldDrmMaster(BootPrompt)` budget (`500 ms`); NEVER evicts Guest.
+pub const BOOT_PROMPT_YIELD_TIMEOUT_MS: u64 = PROTO_BOOT_PROMPT_YIELD_MS as u64;
 /// Consecutive crashes without `CmdGuestReady` (outside Reverse) before showing recovery banner.
 pub const CRASH_LOOP_BANNER_THRESHOLD: u8 = PROTO_CRASH_THRESH;
 
-/// Active rendering mode for `mzdd`'s zero-Mesa DRM-master failover worker.
+/// Active rendering mode for `mzdd`'s DRM-master failover / hosted prompt ownership.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DrmFailoverMode {
     #[default]
@@ -40,6 +44,26 @@ pub enum DrmFailoverMode {
     CrashLoopBanner {
         crashes: u8,
     },
+    /// Layer 1 holds DRM master to host `/bin/mzd-boot usb-prompt --stdin-keys --no-hw-io`.
+    /// Note: `DrmFailoverController` stays dormant (`MODE_OFF`) while `BootPromptHost` owns DRM.
+    BootPrompt,
+}
+
+/// Completion outcome reported by `BootPromptHost` when `/bin/mzd-boot usb-prompt` exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootPromptOutcome {
+    Dismissed,
+    TryLive,
+    InstallFastBoot,
+    Preempted,
+    Error,
+}
+
+/// Verified USB OS update / try-live execution request emitted by [`MzdCoreEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbUpdateRequest {
+    pub mode: UsbUpdateMode,
+    pub bundle: UsbBundleInfo,
 }
 
 /// Side effects requested by [`MzdCoreEngine`] for the host server & Linux I/O workers.
@@ -58,9 +82,13 @@ pub struct EngineStepOutput {
     pub healthy_file_state: Option<bool>,
     pub radio_coex_wifi_priority: Option<bool>,
     pub evict_guest_pid: Option<libc::pid_t>,
+    pub request_boot_menu: bool,
     pub request_reboot_stock: bool,
     pub request_uninstall: bool,
-    pub request_usb_update: bool,
+    pub request_usb_update: Option<UsbUpdateRequest>,
+    /// 1-byte ASCII Commander tokens (`+`/`-`/`u`/`d`/`l`/`r`/`p`/`o`/`b`) forwarded to
+    /// `mzd-boot usb-prompt --stdin-keys` while `DrmFailoverMode::BootPrompt` is active.
+    pub boot_prompt_keys: Vec<u8>,
     pub drm_failover_changed: Option<bool>,
     pub drm_failover_mode: Option<DrmFailoverMode>,
 }
@@ -82,6 +110,9 @@ pub struct EngineConfig {
     pub power: PowerConfig,
     pub oem_policy: OemBusTxPolicy,
     pub stock_backup_verified: bool,
+    /// Set `true` when `/run/mzd-boot/menu-ran` exists at startup so `mzdd` never double-runs
+    /// `mzd-boot menu`.
+    pub boot_menu_already_ran: bool,
 }
 
 impl Default for EngineConfig {
@@ -101,6 +132,7 @@ impl Default for EngineConfig {
             power: PowerConfig::default(),
             oem_policy: OemBusTxPolicy::default(),
             stock_backup_verified: false,
+            boot_menu_already_ran: false,
         }
     }
 }
@@ -116,7 +148,7 @@ pub struct MzdCoreEngine {
     pub oem: OemControls,
     pub power: PowerSupervisor,
     pub cam_pwr: CameraPowerPolicy,
-    pub escape_hatch: EscapeHatchDetector,
+    pub early_boot_back: EarlyBootBackTrigger,
     pub flight: FlightRecorder,
     pub time_sources: TimeSourceRegistry,
 
@@ -153,9 +185,15 @@ pub struct MzdCoreEngine {
     /// Persistent `CAP_REVERSE_RENDER = 1` opt-out: once set by `CmdGuestReady`, survives Guest
     /// crash/disconnect for true zero DRM interference until an explicit `CmdGuestReady` clears it.
     reverse_render_opt_out: bool,
+    /// Persistent `GUEST_CAP_BOOT_UI = 1` opt-out: Guest renders its own USB OS bundle prompt
+    /// from `EvtUsbBundleReady` with zero DRM interference from Layer 1.
+    boot_ui_opt_out: bool,
     guest_drm_yielded: bool,
     guest_last_heartbeat_ms: Option<u64>,
     drm_yield_deadline_ms: Option<u64>,
+    boot_prompt_yield_deadline_ms: Option<u64>,
+    usb_bundle: Option<UsbBundleInfo>,
+    dismissed_bundle_key: Option<String>,
     consec_crashes_without_ready: u8,
     drm_failover_mode: DrmFailoverMode,
     last_effective_reverse: bool,
@@ -196,6 +234,7 @@ impl MzdCoreEngine {
         let oem = OemControls::new(cfg.oem_policy);
         let power = PowerSupervisor::new(cfg.power);
         let tuner = TunerController::with_region(cfg.region);
+        let early_boot_back = EarlyBootBackTrigger::new(cfg.boot_menu_already_ran);
         Self {
             cfg,
             dual_rev,
@@ -206,7 +245,7 @@ impl MzdCoreEngine {
             oem,
             power,
             cam_pwr: CameraPowerPolicy::default(),
-            escape_hatch: EscapeHatchDetector::default(),
+            early_boot_back,
             flight,
             time_sources: TimeSourceRegistry::default(),
             bus_last_rx_ms: None,
@@ -235,9 +274,13 @@ impl MzdCoreEngine {
             primary_guest_pid: None,
             guest_ready: false,
             reverse_render_opt_out: false,
+            boot_ui_opt_out: false,
             guest_drm_yielded: false,
             guest_last_heartbeat_ms: None,
             drm_yield_deadline_ms: None,
+            boot_prompt_yield_deadline_ms: None,
+            usb_bundle: None,
+            dismissed_bundle_key: None,
             consec_crashes_without_ready: 0,
             drm_failover_mode: DrmFailoverMode::Off,
             last_effective_reverse: init_rev,
@@ -299,6 +342,54 @@ impl MzdCoreEngine {
         self.reverse_render_opt_out
     }
 
+    /// True while a Guest has opted out of `mzdd`'s hosted USB OS prompt (`GUEST_CAP_BOOT_UI = 1`).
+    pub fn is_boot_ui_opt_out(&self) -> bool {
+        self.boot_ui_opt_out
+    }
+
+    /// Currently verified removable USB OS bundle, if any.
+    pub fn current_usb_bundle(&self) -> Option<&UsbBundleInfo> {
+        self.usb_bundle.as_ref()
+    }
+
+    /// True if `mzd-boot usb-prompt` may offer the Install Fast-Boot option for the active bundle.
+    pub fn can_install_active_bundle(&self) -> bool {
+        self.cfg.stock_backup_verified && self.usb_bundle.as_ref().is_some_and(|b| b.can_install)
+    }
+
+    fn bundle_fingerprint(info: &UsbBundleInfo) -> String {
+        if !info.sha256.is_empty() {
+            info.sha256.clone()
+        } else {
+            format!("{}::{}", info.name, info.bundle_dir)
+        }
+    }
+
+    fn current_bundle_key(&self) -> Option<String> {
+        self.usb_bundle.as_ref().map(Self::bundle_fingerprint)
+    }
+
+    fn is_boot_prompt_eligible(&self) -> bool {
+        if self.boot_ui_opt_out
+            || self.dual_rev.is_effective_reverse()
+            || !self.power.acc_on
+            || self.power.quiescing
+            || self.power.safe_shutdown_seen
+            || self.power.stealth_dark
+            || self.speed_kph_x10 > 0
+        {
+            return false;
+        }
+        let Some(ref info) = self.usb_bundle else {
+            return false;
+        };
+        if !info.present {
+            return false;
+        }
+        let fp = Self::bundle_fingerprint(info);
+        self.dismissed_bundle_key.as_deref() != Some(fp.as_str())
+    }
+
     pub fn effective_wifi_priority(&self) -> bool {
         self.effective_wifi_priority
     }
@@ -332,7 +423,18 @@ impl MzdCoreEngine {
         if self.backlight.is_ramping() {
             return 16;
         }
-        if let Some(dl) = self.drm_yield_deadline_ms {
+        let mut earliest: Option<u64> = None;
+        for cand in [
+            self.drm_yield_deadline_ms,
+            self.boot_prompt_yield_deadline_ms,
+            self.early_boot_back.hold_deadline_ms(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            earliest = Some(earliest.map_or(cand, |cur| cur.min(cand)));
+        }
+        if let Some(dl) = earliest {
             return dl.saturating_sub(now_ms).clamp(1, 20) as i32;
         }
         100
@@ -354,6 +456,7 @@ impl MzdCoreEngine {
             self.primary_guest_pid = None;
             self.guest_drm_yielded = false;
             self.drm_yield_deadline_ms = None;
+            self.boot_prompt_yield_deadline_ms = None;
             self.guest_last_heartbeat_ms = None;
         }
         self.evaluate_drm_failover(now_ms, &mut out);
@@ -380,6 +483,7 @@ impl MzdCoreEngine {
             self.guest_ready = false;
             self.guest_drm_yielded = false;
             self.drm_yield_deadline_ms = None;
+            self.boot_prompt_yield_deadline_ms = None;
             self.guest_last_heartbeat_ms = None;
             if was_ready {
                 out.healthy_file_state = Some(false);
@@ -470,6 +574,9 @@ impl MzdCoreEngine {
             self.lifecycle_event(now_ms),
         ];
         events.extend(self.time_sources.replay_events());
+        if let Some(ref bundle) = self.usb_bundle {
+            events.push(HalEvent::UsbBundleReady(bundle.clone()));
+        }
         events
     }
 
@@ -631,7 +738,7 @@ impl MzdCoreEngine {
             storage: self.cfg.guest_storage_backing,
             can_reboot_stock: reboot_block == InterlockBlock::None,
             can_uninstall: flash_block == InterlockBlock::None,
-            usb_update_ready: false,
+            usb_update_ready: self.usb_bundle.is_some(),
             first_boot_notice: false,
             interlock_block: block,
         }
@@ -727,6 +834,7 @@ impl MzdCoreEngine {
         self.primary_guest_pid = None;
         self.guest_drm_yielded = false;
         self.drm_yield_deadline_ms = None;
+        self.boot_prompt_yield_deadline_ms = None;
     }
 
     fn sync_radio_coex(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
@@ -779,6 +887,9 @@ impl MzdCoreEngine {
                 source: self.dual_rev.primary_source(),
             });
             out.hal_events.push(self.lifecycle_event(now_ms));
+            if !rev_now {
+                self.guest_drm_yielded = false;
+            }
             if let Some(en) = self.cam_pwr.evaluate(
                 now_ms,
                 rev_now,
@@ -792,15 +903,137 @@ impl MzdCoreEngine {
         }
     }
 
+    /// Update the active verified removable USB OS bundle (inserted or unplugged).
+    pub fn on_usb_bundle_changed(
+        &mut self,
+        bundle: Option<UsbBundleInfo>,
+        now_ms: u64,
+    ) -> EngineStepOutput {
+        let mut out = EngineStepOutput::default();
+        self.apply_usb_bundle_changed(bundle, now_ms, &mut out);
+        out
+    }
+
+    fn apply_usb_bundle_changed(
+        &mut self,
+        bundle: Option<UsbBundleInfo>,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
+        let next = bundle.filter(|b| b.present);
+        if next == self.usb_bundle {
+            return;
+        }
+        self.usb_bundle = next;
+        match self.usb_bundle.clone() {
+            Some(info) => {
+                let fp = Self::bundle_fingerprint(&info);
+                if self.dismissed_bundle_key.as_deref() != Some(fp.as_str()) {
+                    self.dismissed_bundle_key = None;
+                }
+                self.flight.record(
+                    now_ms,
+                    "usb",
+                    &format!(
+                        "bundle ready name='{}' dir='{}' can_install={}",
+                        info.name, info.bundle_dir, info.can_install
+                    ),
+                );
+                out.hal_events.push(HalEvent::UsbBundleReady(info));
+            }
+            None => {
+                self.dismissed_bundle_key = None;
+                self.boot_prompt_yield_deadline_ms = None;
+                self.flight.record(now_ms, "usb", "bundle removed");
+                out.hal_events
+                    .push(HalEvent::UsbBundleReady(UsbBundleInfo::absent()));
+                if self.drm_failover_mode == DrmFailoverMode::BootPrompt {
+                    self.guest_drm_yielded = false;
+                    self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
+                }
+            }
+        }
+        out.hal_events.push(self.lifecycle_event(now_ms));
+        self.evaluate_drm_failover(now_ms, out);
+    }
+
+    /// Record completion of the hosted `/bin/mzd-boot usb-prompt` process.
+    pub fn on_boot_prompt_finished(
+        &mut self,
+        outcome: BootPromptOutcome,
+        now_ms: u64,
+    ) -> EngineStepOutput {
+        let mut out = EngineStepOutput::default();
+        self.boot_prompt_yield_deadline_ms = None;
+        self.dismissed_bundle_key = self.current_bundle_key();
+        self.flight.record(
+            now_ms,
+            "usb",
+            &format!("boot_prompt finished outcome={outcome:?}"),
+        );
+        if self.drm_failover_mode == DrmFailoverMode::BootPrompt {
+            self.guest_drm_yielded = false;
+            self.set_failover_mode(DrmFailoverMode::Off, now_ms, &mut out);
+        }
+        match outcome {
+            BootPromptOutcome::TryLive => {
+                if let Some(bundle) = self.usb_bundle.clone() {
+                    let block = evaluate_usb_try_interlock(self.interlock_inputs(now_ms));
+                    if block == InterlockBlock::None {
+                        self.flight.record(now_ms, "usb", "boot_prompt -> TryLive");
+                        out.request_usb_update = Some(UsbUpdateRequest {
+                            mode: UsbUpdateMode::Try,
+                            bundle,
+                        });
+                    } else {
+                        self.flight.record(
+                            now_ms,
+                            "usb",
+                            &format!("boot_prompt TryLive blocked by interlock={block:?}"),
+                        );
+                    }
+                }
+            }
+            BootPromptOutcome::InstallFastBoot => {
+                if let Some(bundle) = self.usb_bundle.clone() {
+                    let block = evaluate_lifecycle_interlock(self.interlock_inputs(now_ms), true);
+                    if block == InterlockBlock::None {
+                        self.flight
+                            .record(now_ms, "usb", "boot_prompt -> InstallFastBoot");
+                        out.request_usb_update = Some(UsbUpdateRequest {
+                            mode: UsbUpdateMode::Install,
+                            bundle,
+                        });
+                    } else {
+                        self.flight.record(
+                            now_ms,
+                            "usb",
+                            &format!("boot_prompt Install blocked by interlock={block:?}"),
+                        );
+                    }
+                }
+            }
+            BootPromptOutcome::Dismissed
+            | BootPromptOutcome::Preempted
+            | BootPromptOutcome::Error => {}
+        }
+        self.evaluate_drm_failover(now_ms, &mut out);
+        out
+    }
+
     fn evaluate_drm_failover(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
         let rev = self.dual_rev.is_effective_reverse();
         if !rev {
             self.drm_yield_deadline_ms = None;
-            self.guest_drm_yielded = false;
+            if self.drm_failover_mode == DrmFailoverMode::ReverseCamera {
+                self.guest_drm_yielded = false;
+                self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
+            }
             if self.consec_crashes_without_ready >= CRASH_LOOP_BANNER_THRESHOLD
                 && self.guest_connected_count == 0
                 && !self.guest_ready
             {
+                self.boot_prompt_yield_deadline_ms = None;
                 self.set_failover_mode(
                     DrmFailoverMode::CrashLoopBanner {
                         crashes: self.consec_crashes_without_ready,
@@ -808,10 +1041,79 @@ impl MzdCoreEngine {
                     now_ms,
                     out,
                 );
-            } else if self.drm_failover_mode == DrmFailoverMode::ReverseCamera {
-                self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
+                return;
+            }
+
+            if !self.is_boot_prompt_eligible() {
+                let was_prompting = self.drm_failover_mode == DrmFailoverMode::BootPrompt
+                    || self.boot_prompt_yield_deadline_ms.is_some();
+                self.boot_prompt_yield_deadline_ms = None;
+                if was_prompting && self.usb_bundle.is_some() && !self.boot_ui_opt_out {
+                    // Preempted by motion or ACC-OFF: dismiss for this insertion so stopping at
+                    // a red light does not re-pop the prompt until re-inserted.
+                    self.dismissed_bundle_key = self.current_bundle_key();
+                }
+                if self.drm_failover_mode == DrmFailoverMode::BootPrompt {
+                    self.guest_drm_yielded = false;
+                    self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
+                }
+                return;
+            }
+
+            if self.drm_failover_mode == DrmFailoverMode::BootPrompt {
+                return;
+            }
+
+            // No Guest connected: host `mzd-boot usb-prompt` directly.
+            if self.guest_connected_count == 0 {
+                self.boot_prompt_yield_deadline_ms = None;
+                self.set_failover_mode(DrmFailoverMode::BootPrompt, now_ms, out);
+                return;
+            }
+
+            // Safe-by-default (`GUEST_CAP_BOOT_UI == 0`) with a ready Guest: request a
+            // NON-LETHAL cooperative DRM yield (`500 ms`); NEVER SIGKILL an uncooperative Guest.
+            if self.guest_ready {
+                if self.guest_drm_yielded {
+                    self.boot_prompt_yield_deadline_ms = None;
+                    self.set_failover_mode(DrmFailoverMode::BootPrompt, now_ms, out);
+                    return;
+                }
+                match self.boot_prompt_yield_deadline_ms {
+                    None => {
+                        self.boot_prompt_yield_deadline_ms =
+                            Some(now_ms.saturating_add(BOOT_PROMPT_YIELD_TIMEOUT_MS));
+                        out.hal_events.push(HalEvent::YieldDrmMaster {
+                            reason: DrmYieldReason::BootPrompt,
+                            deadline_ms: BOOT_PROMPT_YIELD_TIMEOUT_MS as u16,
+                        });
+                        self.flight.record(
+                            now_ms,
+                            "drm",
+                            "emitted EvtYieldDrmMaster(BootPrompt, 500ms, non-lethal)",
+                        );
+                    }
+                    Some(deadline) if now_ms >= deadline => {
+                        self.boot_prompt_yield_deadline_ms = None;
+                        self.dismissed_bundle_key = self.current_bundle_key();
+                        self.flight.record(
+                            now_ms,
+                            "drm",
+                            "boot_prompt yield timeout (500ms) - non-lethal, keeping guest alive",
+                        );
+                    }
+                    Some(_) => {}
+                }
             }
             return;
+        }
+
+        // Reverse has absolute FMVSS 111 priority: preempt any pending/active BootPrompt immediately.
+        let preempted_boot_prompt = self.drm_failover_mode == DrmFailoverMode::BootPrompt
+            || self.boot_prompt_yield_deadline_ms.is_some();
+        self.boot_prompt_yield_deadline_ms = None;
+        if preempted_boot_prompt && self.usb_bundle.is_some() {
+            self.dismissed_bundle_key = self.current_bundle_key();
         }
 
         // Explicit opt-out (`CAP_REVERSE_RENDER = 1`): true zero DRM interference even across
@@ -820,6 +1122,7 @@ impl MzdCoreEngine {
         if self.reverse_render_opt_out {
             self.drm_yield_deadline_ms = None;
             if self.drm_failover_mode != DrmFailoverMode::Off {
+                self.guest_drm_yielded = false;
                 self.set_failover_mode(DrmFailoverMode::Off, now_ms, out);
             }
             return;
@@ -838,8 +1141,10 @@ impl MzdCoreEngine {
             if self.drm_failover_mode == DrmFailoverMode::ReverseCamera {
                 return;
             }
-            if self.guest_drm_yielded {
+            // If Guest already yielded DRM master (e.g. for BootPrompt), upgrade immediately!
+            if self.drm_failover_mode == DrmFailoverMode::BootPrompt || self.guest_drm_yielded {
                 self.drm_yield_deadline_ms = None;
+                self.guest_drm_yielded = true;
                 self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, out);
                 return;
             }
@@ -863,7 +1168,7 @@ impl MzdCoreEngine {
         }
 
         // Guest is connected but has NOT yet sent `CmdGuestReady`:
-        // upgrade CrashLoopBanner -> ReverseCamera if failover is already active.
+        // upgrade CrashLoopBanner / BootPrompt -> ReverseCamera if failover is already active.
         if self.drm_failover_mode != DrmFailoverMode::Off {
             self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, out);
         }
@@ -887,7 +1192,18 @@ impl MzdCoreEngine {
             Ok(InputKind::Button) => {
                 if let Ok(key) = CarKey::try_from(ev.code) {
                     let pressed = ev.phase == InputPhase::Down as u8;
-                    self.escape_hatch.on_key(key, pressed, now_ms);
+                    if self
+                        .early_boot_back
+                        .on_key(key, pressed, now_ms, rev, self.speed_kph_x10)
+                    {
+                        self.flight.record(
+                            now_ms,
+                            "boot",
+                            "early-boot BACK held (1.2s) -> mzd-boot menu",
+                        );
+                        out.request_boot_menu = true;
+                        return;
+                    }
                     if ev.is_l1_volume_control() {
                         if pressed {
                             if key == CarKey::SwcMute {
@@ -946,6 +1262,23 @@ impl MzdCoreEngine {
                         out.hal_events
                             .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
                     }
+                    if self.drm_failover_mode == DrmFailoverMode::BootPrompt {
+                        let token = match (key, pressed) {
+                            (CarKey::CommanderUp, true) => Some(b'u'),
+                            (CarKey::CommanderDown, true) => Some(b'd'),
+                            (CarKey::CommanderLeft, true) => Some(b'l'),
+                            (CarKey::CommanderRight, true) => Some(b'r'),
+                            (CarKey::CommanderPush, true) => Some(b'p'),
+                            (CarKey::CommanderPush, false) => Some(b'o'),
+                            (CarKey::Back, true) => Some(b'b'),
+                            _ => None,
+                        };
+                        if let Some(tok) = token {
+                            out.boot_prompt_keys.push(tok);
+                        }
+                        // Consume non-volume buttons while hosted BootPrompt owns the display.
+                        return;
+                    }
                 }
             }
             Ok(InputKind::Rotary) => {
@@ -966,11 +1299,23 @@ impl MzdCoreEngine {
                     // Layer 1 consumes volume knob detents completely below the API;
                     // NEVER emit them raw on `/run/mzd/input.sock`.
                     return;
-                } else if self.backlight.on_user_input("commander", now_ms) {
-                    ev.flags |= INPUT_FLAG_WAKE_CONSUMED;
-                    out.desired_pwm = Some(self.effective_lvds_pwm());
-                    out.hal_events
-                        .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
+                } else {
+                    if self.backlight.on_user_input("commander", now_ms) {
+                        ev.flags |= INPUT_FLAG_WAKE_CONSUMED;
+                        out.desired_pwm = Some(self.effective_lvds_pwm());
+                        out.hal_events
+                            .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
+                    }
+                    if self.drm_failover_mode == DrmFailoverMode::BootPrompt {
+                        if ev.code == RotaryId::Commander as u8 && ev.x != 0 {
+                            let tok = if ev.x > 0 { b'+' } else { b'-' };
+                            let steps = usize::from(ev.x.unsigned_abs().min(16));
+                            for _ in 0..steps {
+                                out.boot_prompt_keys.push(tok);
+                            }
+                        }
+                        return;
+                    }
                 }
             }
             Ok(InputKind::Touch) => {
@@ -981,6 +1326,9 @@ impl MzdCoreEngine {
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     out.hal_events
                         .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
+                }
+                if self.drm_failover_mode == DrmFailoverMode::BootPrompt {
+                    return;
                 }
             }
             Err(_) => {}
@@ -1041,6 +1389,7 @@ impl MzdCoreEngine {
                     }
                     out.hal_events.push(self.power.to_hal_event(now_ms));
                     need_lifecycle = true;
+                    self.evaluate_drm_failover(now_ms, &mut out);
                 }
                 HwBusEvent::IgnitionChanged(ign) => {
                     let prev_acc = self.power.acc_on;
@@ -1054,6 +1403,7 @@ impl MzdCoreEngine {
                     out.hal_events.push(self.power.to_hal_event(now_ms));
                     if self.power.acc_on != prev_acc {
                         need_lifecycle = true;
+                        self.evaluate_drm_failover(now_ms, &mut out);
                     }
                 }
                 HwBusEvent::SafeShutdown => {
@@ -1062,6 +1412,7 @@ impl MzdCoreEngine {
                     let acts = self.power.on_safe_shutdown_with_reverse(now_ms, rev);
                     self.apply_power_actions(acts, &mut out);
                     out.hal_events.push(self.power.to_hal_event(now_ms));
+                    self.evaluate_drm_failover(now_ms, &mut out);
                 }
                 HwBusEvent::Illumination {
                     night_mode,
@@ -1088,6 +1439,7 @@ impl MzdCoreEngine {
                     }
                     if (self.speed_kph_x10 > 0) != prev_moving {
                         need_lifecycle = true;
+                        self.evaluate_drm_failover(now_ms, &mut out);
                     }
                     out.hal_events.push(self.vehicle_event());
                 }
@@ -1256,16 +1608,13 @@ impl MzdCoreEngine {
             out.bus_tx.push(HwBusCommand::CameraPower(en));
         }
 
-        if self
-            .escape_hatch
-            .check_trigger(now_ms, rev, self.power.acc_on, self.speed_kph_x10)
-        {
-            let block = evaluate_lifecycle_interlock(self.interlock_inputs(now_ms), false);
-            if block == InterlockBlock::None {
-                self.flight
-                    .record(now_ms, "escape", "BACK 5s hold -> reboot_stock");
-                out.request_reboot_stock = true;
-            }
+        if self.early_boot_back.tick(now_ms, rev, self.speed_kph_x10) {
+            self.flight.record(
+                now_ms,
+                "boot",
+                "early-boot BACK held (1.2s) -> mzd-boot menu",
+            );
+            out.request_boot_menu = true;
         }
 
         self.evaluate_drm_failover(now_ms, &mut out);
@@ -1446,6 +1795,10 @@ impl MzdCoreEngine {
                 }
                 self.guest_drm_yielded = false;
                 self.drm_yield_deadline_ms = None;
+                self.boot_prompt_yield_deadline_ms = None;
+                if self.drm_failover_mode == DrmFailoverMode::BootPrompt {
+                    self.dismissed_bundle_key = self.current_bundle_key();
+                }
                 if self.is_drm_failover_active() {
                     self.set_failover_mode(DrmFailoverMode::Off, now_ms, &mut out);
                 }
@@ -1465,11 +1818,10 @@ impl MzdCoreEngine {
                     }
                     self.guest_drm_yielded = true;
                     self.drm_yield_deadline_ms = None;
+                    self.boot_prompt_yield_deadline_ms = None;
                     self.flight
                         .record(now_ms, "drm", "guest confirmed CmdDrmYielded");
-                    if rev && !self.reverse_render_opt_out {
-                        self.set_failover_mode(DrmFailoverMode::ReverseCamera, now_ms, &mut out);
-                    }
+                    self.evaluate_drm_failover(now_ms, &mut out);
                     ok_ack("drm yield acknowledged", false)
                 }
             }
@@ -1622,7 +1974,9 @@ impl MzdCoreEngine {
                 self.boot_phase = 2;
                 self.guest_ready = true;
                 self.reverse_render_opt_out = (caps & GUEST_CAP_REVERSE_RENDER) != 0;
+                self.boot_ui_opt_out = (caps & GUEST_CAP_BOOT_UI) != 0;
                 self.guest_drm_yielded = false;
+                self.boot_prompt_yield_deadline_ms = None;
                 self.consec_crashes_without_ready = 0;
                 if self.guest_last_heartbeat_ms.is_some() {
                     self.guest_last_heartbeat_ms = Some(now_ms);
@@ -1693,16 +2047,30 @@ impl MzdCoreEngine {
             HalCommand::Uninstall => {
                 let block = evaluate_lifecycle_interlock(self.interlock_inputs(now_ms), true);
                 if block == InterlockBlock::None {
+                    self.flight.record(now_ms, "lifecycle", "CmdUninstall ok");
                     out.request_uninstall = true;
                     ok_ack("uninstall scheduled", false)
                 } else {
                     err_ack(AckStatus::BlockedByInterlock, "uninstall blocked")
                 }
             }
-            HalCommand::UsbUpdate => {
-                let block = evaluate_lifecycle_interlock(self.interlock_inputs(now_ms), true);
+            HalCommand::UsbUpdate { mode } => {
+                let Some(bundle) = self.usb_bundle.clone() else {
+                    return (
+                        err_ack(AckStatus::BadRequest, "no verified usb bundle present"),
+                        out,
+                    );
+                };
+                let block = match mode {
+                    UsbUpdateMode::Install => {
+                        evaluate_lifecycle_interlock(self.interlock_inputs(now_ms), true)
+                    }
+                    UsbUpdateMode::Try => evaluate_usb_try_interlock(self.interlock_inputs(now_ms)),
+                };
                 if block == InterlockBlock::None {
-                    out.request_usb_update = true;
+                    self.flight
+                        .record(now_ms, "lifecycle", &format!("CmdUsbUpdate({mode:?}) ok"));
+                    out.request_usb_update = Some(UsbUpdateRequest { mode, bundle });
                     ok_ack("usb_update scheduled", false)
                 } else {
                     err_ack(AckStatus::BlockedByInterlock, "usb_update blocked")
@@ -1778,6 +2146,7 @@ impl MzdCoreEngine {
                 }
                 out.hal_events.push(self.power.to_hal_event(now_ms));
                 out.hal_events.push(self.lifecycle_event(now_ms));
+                self.evaluate_drm_failover(now_ms, out);
             }
             SimInject::DoorUnlockWake => {
                 let acts = self.power.on_door_unlock(now_ms);
@@ -1793,6 +2162,7 @@ impl MzdCoreEngine {
                 }
                 out.hal_events.push(self.power.to_hal_event(now_ms));
                 out.hal_events.push(self.lifecycle_event(now_ms));
+                self.evaluate_drm_failover(now_ms, out);
             }
             SimInject::Vehicle {
                 speed_kph_x10,
@@ -1806,6 +2176,7 @@ impl MzdCoreEngine {
                 self.parking_brake = parking_brake;
                 out.hal_events.push(self.vehicle_event());
                 out.hal_events.push(self.lifecycle_event(now_ms));
+                self.evaluate_drm_failover(now_ms, out);
             }
             SimInject::Illumination {
                 night_mode,
@@ -1869,6 +2240,9 @@ impl MzdCoreEngine {
                     obs.observed_mono_ms = now_ms;
                 }
                 out.hal_events.push(self.time_sources.record(obs));
+            }
+            SimInject::UsbBundle(info) => {
+                self.apply_usb_bundle_changed(info.present.then_some(info), now_ms, out);
             }
         }
     }
@@ -2467,5 +2841,285 @@ mod tests {
         assert_eq!(eng2.audio.media_volume(), 33);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_usb_bundle() -> UsbBundleInfo {
+        UsbBundleInfo {
+            present: true,
+            can_install: true,
+            has_initramfs: true,
+            schema: 1,
+            kernel_bytes: 4_123_456,
+            initramfs_bytes: 5_123_456,
+            total_bytes: 9_292_590,
+            name: "Greenlight OS 0.4.0".to_owned(),
+            version: "0.4.0".to_owned(),
+            board: "mazda-gen1-imx6q".to_owned(),
+            sha256: "a".repeat(64),
+            bundle_dir: "/run/mzd/usb-bundle/sda1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn usb_bundle_default_guest_cooperative_prompt_keys_and_reverse_preemption() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let cfg = EngineConfig {
+            allow_sim_inject: true,
+            stock_backup_verified: true,
+            ..Default::default()
+        };
+        let mut eng = MzdCoreEngine::new(cfg, rev);
+        eng.on_guest_count_changed(1, 100);
+        let (ack, _) =
+            eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(4242), 1, 100);
+        assert_eq!(ack.status, AckStatus::Ok);
+
+        // Insert verified USB OS bundle -> EvtUsbBundleReady + EvtYieldDrmMaster(BootPrompt, 500ms).
+        let out = eng.on_usb_bundle_changed(Some(sample_usb_bundle()), 200);
+        assert!(out
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::UsbBundleReady(b) if b.present && b.name == "Greenlight OS 0.4.0")));
+        assert!(out.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::YieldDrmMaster {
+                reason: DrmYieldReason::BootPrompt,
+                deadline_ms: 500
+            }
+        )));
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+        assert!(eng.next_poll_timeout_ms(210) <= 20);
+
+        // Cooperative Guest sends CmdDrmYielded -> BootPrompt activates immediately.
+        let (ack, y_out) = eng.handle_command_from_peer(HalCommand::DrmYielded, Some(4242), 1, 250);
+        assert_eq!(ack.status, AckStatus::Ok);
+        assert_eq!(y_out.drm_failover_mode, Some(DrmFailoverMode::BootPrompt));
+        assert!(eng.snapshot(250).is_drm_failover());
+
+        // Commander input is forwarded as exact 1-byte ASCII tokens and NOT leaked to input.sock;
+        // Volume knob continues operating below the API!
+        let mut key_out = EngineStepOutput::default();
+        eng.process_input(
+            MzdInputEvent::rotary(260, RotaryId::Commander, 2, 1),
+            260,
+            &mut key_out,
+        );
+        eng.process_input(
+            MzdInputEvent::button(265, CarKey::CommanderPush, true, 2),
+            265,
+            &mut key_out,
+        );
+        eng.process_input(
+            MzdInputEvent::button(270, CarKey::CommanderPush, false, 3),
+            270,
+            &mut key_out,
+        );
+        eng.process_input(
+            MzdInputEvent::button(275, CarKey::Back, true, 4),
+            275,
+            &mut key_out,
+        );
+        assert_eq!(key_out.boot_prompt_keys, b"++pob");
+        assert!(
+            key_out.input_events.is_empty(),
+            "BootPrompt must not leak Commander keys to hidden Guest"
+        );
+
+        let mut vol_out = EngineStepOutput::default();
+        eng.process_input(
+            MzdInputEvent::rotary(280, RotaryId::Volume, 1, 5),
+            280,
+            &mut vol_out,
+        );
+        assert!(vol_out.boot_prompt_keys.is_empty());
+        assert!(vol_out
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::VolumeUi(_))));
+
+        // Reverse engages during BootPrompt -> instant 0 ms transition BootPrompt -> ReverseCamera!
+        let rev_out = eng.on_gpio43_edge(true, 300);
+        assert_eq!(
+            rev_out.drm_failover_mode,
+            Some(DrmFailoverMode::ReverseCamera)
+        );
+        assert!(rev_out.evict_guest_pid.is_none());
+
+        // Exiting Reverse returns cleanly to Off without re-popping the preempted bundle!
+        let exit_out = eng.on_gpio43_edge(false, 400);
+        assert_eq!(exit_out.drm_failover_mode, Some(DrmFailoverMode::Off));
+        assert!(!eng.snapshot(400).is_drm_failover());
+    }
+
+    #[test]
+    fn usb_bundle_uncooperative_guest_timeout_is_strictly_non_lethal() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        eng.on_guest_count_changed(1, 100);
+        let _ =
+            eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(7777), 1, 100);
+
+        let out = eng.on_usb_bundle_changed(Some(sample_usb_bundle()), 200);
+        assert!(out.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::YieldDrmMaster {
+                reason: DrmYieldReason::BootPrompt,
+                deadline_ms: 500
+            }
+        )));
+
+        // Guest ignores EvtYieldDrmMaster(BootPrompt) well past 500 ms -> NEVER SIGKILL, NEVER clear healthy!
+        let t_out = eng.tick(750);
+        assert!(
+            t_out.evict_guest_pid.is_none(),
+            "BootPrompt timeout MUST NEVER kill Guest"
+        );
+        assert!(
+            t_out.healthy_file_state.is_none(),
+            "BootPrompt timeout MUST NEVER remove /run/mzd/healthy"
+        );
+        assert!(eng.is_guest_ready());
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+        assert!(!eng.snapshot(750).is_drm_failover());
+
+        // Subsequent ticks do NOT spam EvtYieldDrmMaster again for the same insertion.
+        let t_out2 = eng.tick(1_500);
+        assert!(t_out2
+            .hal_events
+            .iter()
+            .all(|e| !matches!(e, HalEvent::YieldDrmMaster { .. })));
+    }
+
+    #[test]
+    fn guest_cap_boot_ui_zero_interference_and_usb_update_modes() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let cfg = EngineConfig {
+            allow_sim_inject: true,
+            stock_backup_verified: false, // No internal backup -> Try allowed, Install blocked!
+            ..Default::default()
+        };
+        let mut eng = MzdCoreEngine::new(cfg, rev);
+        eng.on_guest_count_changed(1, 100);
+        let _ = eng.handle_command_from_peer(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_BOOT_UI,
+            },
+            Some(8888),
+            1,
+            100,
+        );
+        assert!(eng.is_boot_ui_opt_out());
+
+        // Before bundle inserted -> CmdUsbUpdate rejects with BadRequest.
+        let (no_bundle_ack, _) = eng.handle_command(
+            HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::Try,
+            },
+            150,
+        );
+        assert_eq!(no_bundle_ack.status, AckStatus::BadRequest);
+
+        // Insert bundle -> EvtUsbBundleReady delivered with ZERO EvtYieldDrmMaster and ZERO DRM failover!
+        let out = eng.on_usb_bundle_changed(Some(sample_usb_bundle()), 200);
+        assert!(out
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::UsbBundleReady(b) if b.present)));
+        assert!(out
+            .hal_events
+            .iter()
+            .all(|e| !matches!(e, HalEvent::YieldDrmMaster { .. })));
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+
+        // Try mode works even without stock_backup_verified or 11.8V flash gate!
+        let (try_ack, try_out) = eng.handle_command(
+            HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::Try,
+            },
+            250,
+        );
+        assert_eq!(try_ack.status, AckStatus::Ok);
+        assert_eq!(
+            try_out.request_usb_update.as_ref().map(|r| r.mode),
+            Some(UsbUpdateMode::Try)
+        );
+
+        // Install mode requires full flash interlock (11.8V + verified stock backup).
+        let (inst_blk, inst_out) = eng.handle_command(
+            HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::Install,
+            },
+            260,
+        );
+        assert_eq!(inst_blk.status, AckStatus::BlockedByInterlock);
+        assert!(inst_out.request_usb_update.is_none());
+
+        eng.set_stock_backup_verified(true);
+        let _ = eng.handle_command(
+            HalCommand::SimInject(SimInject::BatteryMv { mv: 13_400 }),
+            270,
+        );
+        let (inst_ok, inst_ok_out) = eng.handle_command(
+            HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::Install,
+            },
+            280,
+        );
+        assert_eq!(inst_ok.status, AckStatus::Ok);
+        assert_eq!(
+            inst_ok_out.request_usb_update.as_ref().map(|r| r.mode),
+            Some(UsbUpdateMode::Install)
+        );
+    }
+
+    #[test]
+    fn early_boot_back_triggers_menu_once_and_retired_back_nav_never_reboots() {
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+
+        // Early-boot fresh Back press (0x00b3/0x009b) held 1.2 s within first 4 s triggers
+        // mzd-boot menu even if Fast-Boot already reached CmdGuestReady at t=1.5 s!
+        let _ = eng.handle_command(HalCommand::GuestReady { caps: 0 }, 1_500);
+        let mut out = EngineStepOutput::default();
+        eng.process_input(
+            MzdInputEvent::button(2_000, CarKey::Back, true, 1),
+            2_000,
+            &mut out,
+        );
+        assert!(
+            !out.request_boot_menu,
+            "brief press must not trigger immediately"
+        );
+        assert!(!eng.tick(3_199).request_boot_menu);
+        assert!(eng.tick(3_200).request_boot_menu);
+        assert!(!eng.tick(3_500).request_boot_menu, "must fire at most once");
+
+        // After the 4 s early-boot window expires, holding Back + Nav for 6+ seconds MUST NOT
+        // trigger either RebootStock or boot menu!
+        let mut eng2 = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                stock_backup_verified: true,
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let _ = eng2.handle_command(HalCommand::GuestReady { caps: 0 }, 100);
+        let _ = eng2.tick(4_500); // window expired with 0 ms overhead
+        let mut inp_out = EngineStepOutput::default();
+        eng2.process_input(
+            MzdInputEvent::button(5_000, CarKey::Back, true, 1),
+            5_000,
+            &mut inp_out,
+        );
+        eng2.process_input(
+            MzdInputEvent::button(5_010, CarKey::Nav, true, 2),
+            5_010,
+            &mut inp_out,
+        );
+        assert!(!inp_out.request_boot_menu);
+        let tick_out = eng2.tick(12_000);
+        assert!(!tick_out.request_reboot_stock);
+        assert!(!tick_out.request_boot_menu);
     }
 }

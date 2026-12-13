@@ -231,6 +231,7 @@ fn yield_reason_name(r: DrmYieldReason) -> &'static str {
     match r {
         DrmYieldReason::Reverse => "reverse",
         DrmYieldReason::Recovery => "recovery",
+        DrmYieldReason::BootPrompt => "boot_prompt",
     }
 }
 
@@ -807,6 +808,24 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "none".into()),
         ),
+        HalEvent::UsbBundleReady(b) => {
+            if b.present {
+                format!(
+                    "[hal]   usb_bundle_ready present=true name={} version={} board={} schema={} can_install={} kernel={}B initramfs={}B total={}B dir={}",
+                    if b.name.is_empty() { "<unnamed>" } else { &b.name },
+                    if b.version.is_empty() { "-" } else { &b.version },
+                    if b.board.is_empty() { "-" } else { &b.board },
+                    b.schema,
+                    b.can_install,
+                    b.kernel_bytes,
+                    b.initramfs_bytes,
+                    b.total_bytes,
+                    if b.bundle_dir.is_empty() { "-" } else { &b.bundle_dir },
+                )
+            } else {
+                "[hal]   usb_bundle_ready present=false".to_string()
+            }
+        }
     }
 }
 
@@ -1080,5 +1099,20 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
                 obs.observed_mono_ms,
             )
         }
+        HalEvent::UsbBundleReady(b) => format!(
+            "{{\"source\":\"hal\",\"type\":\"usb_bundle_ready\",\"present\":{},\"can_install\":{},\"has_initramfs\":{},\"schema\":{},\"kernel_bytes\":{},\"initramfs_bytes\":{},\"total_bytes\":{},\"name\":{},\"version\":{},\"board\":{},\"sha256\":{},\"bundle_dir\":{}}}",
+            b.present,
+            b.can_install,
+            b.has_initramfs,
+            b.schema,
+            b.kernel_bytes,
+            b.initramfs_bytes,
+            b.total_bytes,
+            json_escape(&b.name),
+            json_escape(&b.version),
+            json_escape(&b.board),
+            json_escape(&b.sha256),
+            json_escape(&b.bundle_dir),
+        ),
     }
 }

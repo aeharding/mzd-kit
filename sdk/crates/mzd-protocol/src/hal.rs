@@ -30,11 +30,19 @@ pub const MZD_HAL_MAGIC_VER: u16 = 0x4D01;
 pub const MZD_HAL_HDR_SIZE: usize = 16;
 
 /// Guest capability flag (`CmdGuestReady::caps`): Guest explicitly opts in to owning Reverse
-/// camera rendering itself (trusted while connected — Layer 1 does NOT send `EvtYieldDrmMaster`
-/// or police the live Guest, while still exposing `REVERSE_ACTIVE` + `EvtReverse`, holding power
-/// and backlight floors, and falling back to Layer-1 DRM Reverse failover if the Guest crashes or
-/// disconnects). Fail-safe default is `0` (`mzdd` takes DRM master on Reverse and returns it on exit).
+/// camera rendering itself (true zero-interference opt-out — Layer 1 does NOT send
+/// `EvtYieldDrmMaster(Reverse)`, does NOT evict the Guest, and does NOT claim DRM failover even if
+/// the Guest crashes or disconnects, while still exposing `REVERSE_ACTIVE` + `EvtReverse` and
+/// holding power/backlight floors). Fail-safe default is `0` (`mzdd` takes DRM master on Reverse
+/// and returns it on exit).
 pub const GUEST_CAP_REVERSE_RENDER: u32 = 1 << 0;
+
+/// Guest capability flag (`CmdGuestReady::caps`): Guest explicitly opts in to owning the USB OS
+/// bundle prompt / update UI itself (`EvtUsbBundleReady` `0x0015` is delivered with ZERO DRM
+/// interference — Layer 1 never emits `EvtYieldDrmMaster(BootPrompt)` and never spawns the hosted
+/// `mzd-boot usb-prompt` overlay). Fail-safe default is `0` (`mzdd` cooperatively prompts when
+/// parked and non-Reverse, without ever killing an uncooperative Guest).
+pub const GUEST_CAP_BOOT_UI: u32 = 1 << 1;
 
 /// Bitmask flags for [`MzdHalHdr::flags`].
 pub struct HalFlags;
@@ -68,6 +76,11 @@ pub mod tlv_tags {
     pub const HUD_ROAD: u16 = 0x0011;
     pub const EQ_ENTRY: u16 = 0x0012;
     pub const FLIGHT_LOG: u16 = 0x0013;
+    pub const BUNDLE_NAME: u16 = 0x0014;
+    pub const BUNDLE_BOARD: u16 = 0x0015;
+    pub const BUNDLE_SHA256: u16 = 0x0016;
+    pub const BUNDLE_PATH: u16 = 0x0017;
+    pub const BUNDLE_VERSION: u16 = 0x0018;
 }
 
 /// Exact 16-byte binary frame header (`struct mzd_hal_hdr` in `sdk/include/mzd.h`).
@@ -155,6 +168,7 @@ pub enum HalOpcode {
     EvtYieldDrmMaster = 0x0012,
     EvtFlightRecorder = 0x0013,
     EvtTimeObservation = 0x0014,
+    EvtUsbBundleReady = 0x0015,
     Ack = 0x00FF,
 
     // Commands (Guest -> `mzdd`)
@@ -226,6 +240,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0012 => Ok(Self::EvtYieldDrmMaster),
             0x0013 => Ok(Self::EvtFlightRecorder),
             0x0014 => Ok(Self::EvtTimeObservation),
+            0x0015 => Ok(Self::EvtUsbBundleReady),
             0x00FF => Ok(Self::Ack),
             0x0100 => Ok(Self::CmdSetVolume),
             0x0101 => Ok(Self::CmdAdjustVolume),
@@ -601,6 +616,7 @@ impl TryFrom<u16> for VehicleSettingKey {
 pub enum DrmYieldReason {
     Reverse = 1,
     Recovery = 2,
+    BootPrompt = 3,
 }
 
 impl TryFrom<u8> for DrmYieldReason {
@@ -609,6 +625,7 @@ impl TryFrom<u8> for DrmYieldReason {
         match v {
             1 => Ok(Self::Reverse),
             2 => Ok(Self::Recovery),
+            3 => Ok(Self::BootPrompt),
             other => Err(other),
         }
     }
@@ -1154,6 +1171,88 @@ impl TimeObservation {
     }
 }
 
+/// Flag bits for [`UsbBundleInfo`] (`MZD_USB_BUNDLE_FLAG_*` in `sdk/include/mzd.h`).
+pub const USB_BUNDLE_FLAG_PRESENT: u8 = 1 << 0;
+pub const USB_BUNDLE_FLAG_CAN_INSTALL: u8 = 1 << 1;
+pub const USB_BUNDLE_FLAG_HAS_INITRAMFS: u8 = 1 << 2;
+
+/// Verified removable USB OS bundle descriptor (`EvtUsbBundleReady`, `0x0015`, 16 B C-ABI + TLVs).
+///
+/// Emitted whenever Layer 1 detects and cryptographically verifies a `cmu-boot.toml` OS bundle on
+/// a removable USB drive (`present == true`), and again with `present == false` when unplugged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsbBundleInfo {
+    pub present: bool,
+    pub can_install: bool,
+    pub has_initramfs: bool,
+    pub schema: u8,
+    pub kernel_bytes: u32,
+    pub initramfs_bytes: u32,
+    pub total_bytes: u32,
+    pub name: String,
+    pub version: String,
+    pub board: String,
+    pub sha256: String,
+    pub bundle_dir: String,
+}
+
+impl UsbBundleInfo {
+    /// Construct an absent/unplugged USB OS bundle notification (`present == false`).
+    #[inline]
+    pub const fn absent() -> Self {
+        Self {
+            present: false,
+            can_install: false,
+            has_initramfs: false,
+            schema: 0,
+            kernel_bytes: 0,
+            initramfs_bytes: 0,
+            total_bytes: 0,
+            name: String::new(),
+            version: String::new(),
+            board: String::new(),
+            sha256: String::new(),
+            bundle_dir: String::new(),
+        }
+    }
+
+    /// Human-readable display label (`"<name> <version>"`, `"<name>"`, or `"<unnamed>"`).
+    pub fn display_label(&self) -> String {
+        let base = if self.name.is_empty() {
+            "<unnamed>"
+        } else {
+            self.name.as_str()
+        };
+        if self.version.is_empty() || base.contains(self.version.as_str()) {
+            base.to_owned()
+        } else {
+            format!("{base} {}", self.version)
+        }
+    }
+}
+
+/// Execution mode for `CmdUsbUpdate` (`0x0167`, `MZD_USB_UPDATE_*` in `sdk/include/mzd.h`).
+///
+/// An empty `0 B` wire payload defaults to [`UsbUpdateMode::Install`] for v1 backwards compatibility.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum UsbUpdateMode {
+    #[default]
+    Install = 0,
+    Try = 1,
+}
+
+impl TryFrom<u8> for UsbUpdateMode {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Install),
+            1 => Ok(Self::Try),
+            other => Err(other),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothDevice {
     pub address: String,
@@ -1275,6 +1374,7 @@ pub enum HalEvent {
         text: String,
     },
     TimeObservation(TimeObservation),
+    UsbBundleReady(UsbBundleInfo),
 }
 
 /// Simulator-only hardware injection event (`0x0F00`, honored ONLY by `mzdd-sim`;
@@ -1321,6 +1421,7 @@ pub enum SimInject {
         power_good: bool,
     },
     TimeObservation(TimeObservation),
+    UsbBundle(UsbBundleInfo),
 }
 
 /// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
@@ -1426,7 +1527,9 @@ pub enum HalCommand {
     SyncGuestStorage,
     RebootStock,
     Uninstall,
-    UsbUpdate,
+    UsbUpdate {
+        mode: UsbUpdateMode,
+    },
     DumpFlightRecorder,
     CameraTestPattern {
         enabled: bool,
@@ -1543,6 +1646,94 @@ fn decode_time_observation(payload: &[u8]) -> Result<TimeObservation, ProtocolEr
         utc_offset_min,
         dst_offset_min,
         uncertainty_ms,
+    })
+}
+
+fn encode_usb_bundle_info(info: &UsbBundleInfo) -> Result<Vec<u8>, ProtocolError> {
+    if !info.present {
+        return Ok(vec![0u8; 16]);
+    }
+    let mut flags = USB_BUNDLE_FLAG_PRESENT;
+    if info.can_install {
+        flags |= USB_BUNDLE_FLAG_CAN_INSTALL;
+    }
+    if info.has_initramfs {
+        flags |= USB_BUNDLE_FLAG_HAS_INITRAMFS;
+    }
+    let mut p = Vec::with_capacity(
+        16 + info.name.len()
+            + info.version.len()
+            + info.board.len()
+            + info.sha256.len()
+            + info.bundle_dir.len()
+            + 40,
+    );
+    p.push(flags);
+    p.push(info.schema);
+    p.extend_from_slice(&[0u8; 2]);
+    p.extend_from_slice(&info.kernel_bytes.to_le_bytes());
+    p.extend_from_slice(&info.initramfs_bytes.to_le_bytes());
+    p.extend_from_slice(&info.total_bytes.to_le_bytes());
+    if !info.name.is_empty() {
+        push_tlv_str(&mut p, tlv_tags::BUNDLE_NAME, &info.name)?;
+    }
+    if !info.version.is_empty() {
+        push_tlv_str(&mut p, tlv_tags::BUNDLE_VERSION, &info.version)?;
+    }
+    if !info.board.is_empty() {
+        push_tlv_str(&mut p, tlv_tags::BUNDLE_BOARD, &info.board)?;
+    }
+    if !info.sha256.is_empty() {
+        push_tlv_str(&mut p, tlv_tags::BUNDLE_SHA256, &info.sha256)?;
+    }
+    if !info.bundle_dir.is_empty() {
+        push_tlv_str(&mut p, tlv_tags::BUNDLE_PATH, &info.bundle_dir)?;
+    }
+    Ok(p)
+}
+
+fn decode_usb_bundle_info(payload: &[u8]) -> Result<UsbBundleInfo, ProtocolError> {
+    if payload.len() < 16 {
+        return Err(ProtocolError::Truncated);
+    }
+    let flags = payload[0];
+    let present = (flags & USB_BUNDLE_FLAG_PRESENT) != 0;
+    if !present {
+        return Ok(UsbBundleInfo::absent());
+    }
+    let schema = payload[1];
+    let kernel_bytes = read_u32_le(payload, 4)?;
+    let initramfs_bytes = read_u32_le(payload, 8)?;
+    let total_bytes = read_u32_le(payload, 12)?;
+    let mut name = String::new();
+    let mut version = String::new();
+    let mut board = String::new();
+    let mut sha256 = String::new();
+    let mut bundle_dir = String::new();
+    for item in TlvIter::new(&payload[16..]) {
+        let (tag, val) = item?;
+        match tag {
+            tlv_tags::BUNDLE_NAME => name = tlv_as_str(val)?.to_owned(),
+            tlv_tags::BUNDLE_VERSION => version = tlv_as_str(val)?.to_owned(),
+            tlv_tags::BUNDLE_BOARD => board = tlv_as_str(val)?.to_owned(),
+            tlv_tags::BUNDLE_SHA256 => sha256 = tlv_as_str(val)?.to_owned(),
+            tlv_tags::BUNDLE_PATH => bundle_dir = tlv_as_str(val)?.to_owned(),
+            _ => {}
+        }
+    }
+    Ok(UsbBundleInfo {
+        present: true,
+        can_install: (flags & USB_BUNDLE_FLAG_CAN_INSTALL) != 0,
+        has_initramfs: (flags & USB_BUNDLE_FLAG_HAS_INITRAMFS) != 0,
+        schema,
+        kernel_bytes,
+        initramfs_bytes,
+        total_bytes,
+        name,
+        version,
+        board,
+        sha256,
+        bundle_dir,
     })
 }
 
@@ -1712,7 +1903,8 @@ impl HalFrame {
             | HalOpcode::EvtVolumeUi
             | HalOpcode::EvtYieldDrmMaster
             | HalOpcode::EvtFlightRecorder
-            | HalOpcode::EvtTimeObservation => Ok(Self::Event(decode_event(op, payload)?)),
+            | HalOpcode::EvtTimeObservation
+            | HalOpcode::EvtUsbBundleReady => Ok(Self::Event(decode_event(op, payload)?)),
             _ => Ok(Self::Command {
                 id: hdr.id,
                 want_ack: (hdr.flags & HalFlags::WANT_ACK) != 0,
@@ -2257,6 +2449,10 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             let p = encode_time_observation(obs);
             finish_frame(HalOpcode::EvtTimeObservation, HalFlags::EVENT, 0, 0, &p)
         }
+        HalEvent::UsbBundleReady(info) => {
+            let p = encode_usb_bundle_info(info)?;
+            finish_frame(HalOpcode::EvtUsbBundleReady, HalFlags::EVENT, 0, 0, &p)
+        }
     }
 }
 
@@ -2576,6 +2772,9 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
         HalOpcode::EvtTimeObservation => {
             Ok(HalEvent::TimeObservation(decode_time_observation(payload)?))
         }
+        HalOpcode::EvtUsbBundleReady => {
+            Ok(HalEvent::UsbBundleReady(decode_usb_bundle_info(payload)?))
+        }
         other => Err(ProtocolError::UnknownOpcode(other as u16)),
     }
 }
@@ -2782,7 +2981,9 @@ fn encode_command(id: u32, want_ack: bool, cmd: &HalCommand) -> Result<Vec<u8>, 
         }
         HalCommand::RebootStock => finish_frame(HalOpcode::CmdRebootStock, flags, 0, id, &[]),
         HalCommand::Uninstall => finish_frame(HalOpcode::CmdUninstall, flags, 0, id, &[]),
-        HalCommand::UsbUpdate => finish_frame(HalOpcode::CmdUsbUpdate, flags, 0, id, &[]),
+        HalCommand::UsbUpdate { mode } => {
+            finish_frame(HalOpcode::CmdUsbUpdate, flags, 0, id, &[*mode as u8])
+        }
         HalCommand::DumpFlightRecorder => {
             finish_frame(HalOpcode::CmdDumpFlightRecorder, flags, 0, id, &[])
         }
@@ -2877,6 +3078,10 @@ fn encode_sim_inject(sim: &SimInject) -> Result<Vec<u8>, ProtocolError> {
         SimInject::TimeObservation(obs) => {
             p.extend_from_slice(&[11, 0, 0, 0]);
             p.extend_from_slice(&encode_time_observation(obs));
+        }
+        SimInject::UsbBundle(info) => {
+            p.extend_from_slice(&[12, 0, 0, 0]);
+            p.extend_from_slice(&encode_usb_bundle_info(info)?);
         }
     }
     Ok(p)
@@ -3000,6 +3205,7 @@ fn decode_sim_inject(payload: &[u8]) -> Result<SimInject, ProtocolError> {
             })
         }
         11 => Ok(SimInject::TimeObservation(decode_time_observation(body)?)),
+        12 => Ok(SimInject::UsbBundle(decode_usb_bundle_info(body)?)),
         _ => Err(ProtocolError::InvalidField("sim.kind")),
     }
 }
@@ -3242,7 +3448,16 @@ fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolE
         HalOpcode::CmdSyncGuestStorage => Ok(HalCommand::SyncGuestStorage),
         HalOpcode::CmdRebootStock => Ok(HalCommand::RebootStock),
         HalOpcode::CmdUninstall => Ok(HalCommand::Uninstall),
-        HalOpcode::CmdUsbUpdate => Ok(HalCommand::UsbUpdate),
+        HalOpcode::CmdUsbUpdate => match payload.len() {
+            0 => Ok(HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::Install,
+            }),
+            1 => Ok(HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("usb_update.mode"))?,
+            }),
+            _ => Err(ProtocolError::InvalidField("usb_update.len")),
+        },
         HalOpcode::CmdDumpFlightRecorder => Ok(HalCommand::DumpFlightRecorder),
         HalOpcode::CmdCameraTestPattern => {
             if payload.len() < 4 {
@@ -4258,8 +4473,50 @@ mod tests {
             HalFrame::Command {
                 id: 33,
                 want_ack: true,
-                cmd: HalCommand::UsbUpdate,
+                cmd: HalCommand::UsbUpdate {
+                    mode: UsbUpdateMode::Install,
+                },
             },
+            HalFrame::Command {
+                id: 132,
+                want_ack: true,
+                cmd: HalCommand::UsbUpdate {
+                    mode: UsbUpdateMode::Try,
+                },
+            },
+            HalFrame::Event(HalEvent::YieldDrmMaster {
+                reason: DrmYieldReason::BootPrompt,
+                deadline_ms: crate::BOOT_PROMPT_YIELD_TIMEOUT_MS as u16,
+            }),
+            HalFrame::Event(HalEvent::UsbBundleReady(UsbBundleInfo {
+                present: true,
+                can_install: true,
+                has_initramfs: true,
+                schema: 1,
+                kernel_bytes: 4_123_456,
+                initramfs_bytes: 5_123_456,
+                total_bytes: 9_292_590,
+                name: "Greenlight".into(),
+                version: "0.5.0".into(),
+                board: "mazda-gen1-imx6q".into(),
+                sha256: "a".repeat(64),
+                bundle_dir: "/run/mzd/usb-bundle/sda1".into(),
+            })),
+            HalFrame::Event(HalEvent::UsbBundleReady(UsbBundleInfo {
+                present: true,
+                can_install: false,
+                has_initramfs: false,
+                schema: 1,
+                kernel_bytes: 3_000_000,
+                initramfs_bytes: 0,
+                total_bytes: 3_050_000,
+                name: String::new(),
+                version: String::new(),
+                board: "mazda-gen1-imx6q".into(),
+                sha256: "c".repeat(64),
+                bundle_dir: "/run/mzd/usb-bundle/sdb1".into(),
+            })),
+            HalFrame::Event(HalEvent::UsbBundleReady(UsbBundleInfo::absent())),
             HalFrame::Command {
                 id: 133,
                 want_ack: true,
@@ -4363,6 +4620,29 @@ mod tests {
                     dst_offset_min: None,
                     uncertainty_ms: Some(1_000),
                 })),
+            },
+            HalFrame::Command {
+                id: 46,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::UsbBundle(UsbBundleInfo {
+                    present: true,
+                    can_install: true,
+                    has_initramfs: true,
+                    schema: 1,
+                    kernel_bytes: 4_123_456,
+                    initramfs_bytes: 5_123_456,
+                    total_bytes: 9_292_590,
+                    name: "Sim OS".into(),
+                    version: "1.0".into(),
+                    board: "mazda-gen1-imx6q".into(),
+                    sha256: "b".repeat(64),
+                    bundle_dir: "/run/mzd/usb-bundle/sim".into(),
+                })),
+            },
+            HalFrame::Command {
+                id: 47,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::UsbBundle(UsbBundleInfo::absent())),
             },
         ];
 
@@ -4523,7 +4803,12 @@ mod tests {
         ));
 
         // Canonical 4-byte CmdGuestReady { caps } round-trips cleanly.
-        for caps in [0u32, GUEST_CAP_REVERSE_RENDER] {
+        for caps in [
+            0u32,
+            GUEST_CAP_REVERSE_RENDER,
+            GUEST_CAP_BOOT_UI,
+            GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI,
+        ] {
             let encoded = HalFrame::Command {
                 id: 55,
                 want_ack: true,
@@ -4614,5 +4899,45 @@ mod tests {
         assert_eq!(PowerPhase::try_from(0), Ok(PowerPhase::Running));
         assert_eq!(PowerPhase::try_from(5), Ok(PowerPhase::PoweringDown));
         assert!(PowerPhase::try_from(6).is_err());
+
+        // Legacy 0-byte CmdUsbUpdate decodes as Install; invalid mode/len fails closed.
+        let legacy_usb = MzdHalHdr::new(
+            HalOpcode::CmdUsbUpdate as u16,
+            HalFlags::CMD | HalFlags::WANT_ACK,
+            0,
+            99,
+            0,
+        )
+        .to_le_bytes();
+        assert_eq!(
+            HalFrame::decode(&legacy_usb).unwrap(),
+            HalFrame::Command {
+                id: 99,
+                want_ack: true,
+                cmd: HalCommand::UsbUpdate {
+                    mode: UsbUpdateMode::Install,
+                },
+            }
+        );
+
+        let mut bad_mode = Vec::new();
+        bad_mode.extend_from_slice(
+            &MzdHalHdr::new(HalOpcode::CmdUsbUpdate as u16, HalFlags::CMD, 0, 100, 1).to_le_bytes(),
+        );
+        bad_mode.push(2);
+        assert!(matches!(
+            HalFrame::decode(&bad_mode),
+            Err(ProtocolError::InvalidField("usb_update.mode"))
+        ));
+
+        let mut bad_len = Vec::new();
+        bad_len.extend_from_slice(
+            &MzdHalHdr::new(HalOpcode::CmdUsbUpdate as u16, HalFlags::CMD, 0, 101, 2).to_le_bytes(),
+        );
+        bad_len.extend_from_slice(&[0, 0]);
+        assert!(matches!(
+            HalFrame::decode(&bad_len),
+            Err(ProtocolError::InvalidField("usb_update.len"))
+        ));
     }
 }

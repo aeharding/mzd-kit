@@ -214,7 +214,9 @@ const MODE_CRASH_BANNER_BASE: u8 = 2;
 
 fn encode_mode_byte(mode: DrmFailoverMode) -> u8 {
     match mode {
-        DrmFailoverMode::Off => MODE_OFF,
+        // BootPrompt DRM master is owned exclusively by `BootPromptHost` (`/bin/mzd-boot usb-prompt`);
+        // keep `DrmFailoverController` dormant (`MODE_OFF`) so there is zero KMS contention.
+        DrmFailoverMode::Off | DrmFailoverMode::BootPrompt => MODE_OFF,
         DrmFailoverMode::ReverseCamera => MODE_REVERSE_CAMERA,
         DrmFailoverMode::CrashLoopBanner { crashes } => {
             MODE_CRASH_BANNER_BASE.saturating_add(crashes.min(250))
@@ -358,7 +360,7 @@ pub(crate) fn render_crash_recovery_banner(dst: &mut [u32], stride_px: usize, cr
         276,
         2,
         MUTED,
-        "HOLD BACK BUTTON 5S FOR STOCK MAZDA OS",
+        "HOLD BACK AT BOOT FOR BOOTLOADER MENU",
     );
     draw_text_5x7(
         dst,
@@ -1005,7 +1007,7 @@ mod linux_kms {
                 DrmFailoverMode::CrashLoopBanner { crashes } => {
                     render_crash_recovery_banner(dst, stride_px, crashes);
                 }
-                DrmFailoverMode::Off => {
+                DrmFailoverMode::Off | DrmFailoverMode::BootPrompt => {
                     dst.fill(0);
                 }
             }
@@ -1160,7 +1162,9 @@ mod linux_kms {
             }
             let sleep_ms = match mode {
                 DrmFailoverMode::ReverseCamera => 33,
-                DrmFailoverMode::CrashLoopBanner { .. } | DrmFailoverMode::Off => 100,
+                DrmFailoverMode::CrashLoopBanner { .. }
+                | DrmFailoverMode::BootPrompt
+                | DrmFailoverMode::Off => 100,
             };
             if super::wait_stop(signal, Duration::from_millis(sleep_ms)) {
                 break;

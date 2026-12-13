@@ -82,10 +82,11 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_MAX_POWER_HOLD_MS          50000u
 #define MZD_VIP_POWER_CUT_CEILING_MS   53000u
 #define MZD_WDI_PERIOD_MS              400u
-#define MZD_NAV_SILENCE_HOLD_MS        180u
-#define MZD_ESCAPE_HATCH_HOLD_MS       5000u
-#define MZD_DRM_YIELD_TIMEOUT_MS       150u
-#define MZD_CRASH_LOOP_BANNER_THRESHOLD 3u
+#define MZD_NAV_SILENCE_HOLD_MS          180u
+#define MZD_ESCAPE_HATCH_HOLD_MS         5000u /* retired legacy constant; use Hold Back while booting */
+#define MZD_DRM_YIELD_TIMEOUT_MS         150u
+#define MZD_BOOT_PROMPT_YIELD_TIMEOUT_MS 500u
+#define MZD_CRASH_LOOP_BANNER_THRESHOLD  3u
 
 #define MZD_AMP_MAX_VOLUME_BOSE        63u
 #define MZD_AMP_MAX_VOLUME_STANDARD    100u
@@ -292,6 +293,7 @@ struct mzd_input_event {
 #define MZD_OP_EVT_YIELD_DRM_MASTER   0x0012u
 #define MZD_OP_EVT_FLIGHT_RECORDER    0x0013u
 #define MZD_OP_EVT_TIME_OBSERVATION   0x0014u
+#define MZD_OP_EVT_USB_BUNDLE_READY   0x0015u
 #define MZD_OP_ACK                    0x00FFu
 
 /* Commands (Guest -> mzdd) */
@@ -348,6 +350,7 @@ struct mzd_input_event {
 #define MZD_SIM_INJECT_AMP_PROFILE    9u
 #define MZD_SIM_INJECT_CAMERA_SIGNAL  10u
 #define MZD_SIM_INJECT_TIME_OBSERVATION 11u
+#define MZD_SIM_INJECT_USB_BUNDLE     12u
 
 /* 4-byte-aligned Netlink-style TLV tags */
 #define MZD_TLV_DETAIL_TEXT        0x0001u
@@ -369,6 +372,11 @@ struct mzd_input_event {
 #define MZD_TLV_HUD_ROAD           0x0011u
 #define MZD_TLV_EQ_ENTRY           0x0012u
 #define MZD_TLV_FLIGHT_LOG         0x0013u
+#define MZD_TLV_BUNDLE_NAME        0x0014u
+#define MZD_TLV_BUNDLE_BOARD       0x0015u
+#define MZD_TLV_BUNDLE_SHA256      0x0016u
+#define MZD_TLV_BUNDLE_PATH        0x0017u
+#define MZD_TLV_BUNDLE_VERSION     0x0018u
 
 /* HAL Enumeration Constants */
 #define MZD_CAP_UNSUPPORTED         0u
@@ -457,12 +465,22 @@ struct mzd_input_event {
 #define MZD_REGION_EUROPE        2u
 #define MZD_REGION_JAPAN         3u
 
-/* GuestReady capability bitmask (fail-safe default: 0; bit 0 = Guest owns Reverse rendering) */
-#define MZD_GUEST_CAP_REVERSE_RENDER (1u << 0)
+/* GuestReady capability bitmask (fail-safe default: 0) */
+#define MZD_GUEST_CAP_REVERSE_RENDER (1u << 0) /* Guest owns Reverse rendering (zero interference) */
+#define MZD_GUEST_CAP_BOOT_UI        (1u << 1) /* Guest owns USB OS bundle prompt (zero interference) */
 
 /* EvtYieldDrmMaster reasons */
-#define MZD_DRM_YIELD_REVERSE  1u
-#define MZD_DRM_YIELD_RECOVERY 2u
+#define MZD_DRM_YIELD_REVERSE     1u
+#define MZD_DRM_YIELD_RECOVERY    2u
+#define MZD_DRM_YIELD_BOOT_PROMPT 3u
+
+/* EvtUsbBundleReady flags & CmdUsbUpdate modes */
+#define MZD_USB_BUNDLE_FLAG_PRESENT       (1u << 0)
+#define MZD_USB_BUNDLE_FLAG_CAN_INSTALL   (1u << 1)
+#define MZD_USB_BUNDLE_FLAG_HAS_INITRAMFS (1u << 2)
+
+#define MZD_USB_UPDATE_INSTALL 0u
+#define MZD_USB_UPDATE_TRY     1u
 
 /* EvtVolumeUi origins */
 #define MZD_VOL_ORIGIN_USER_KNOB 0u
@@ -670,6 +688,20 @@ struct mzd_evt_time_observation {
     uint8_t  source;           /* 24     MZD_TIME_SRC_* */
     uint8_t  flags;            /* 25     MZD_TIME_FLAG_* */
     uint8_t  _reserved[6];     /* 26..32 0 */
+};
+
+/* Followed by optional TLVs: BUNDLE_NAME, BUNDLE_VERSION, BUNDLE_BOARD, BUNDLE_SHA256, BUNDLE_PATH */
+struct mzd_evt_usb_bundle_ready {
+    uint8_t  flags;           /*  0     MZD_USB_BUNDLE_FLAG_* */
+    uint8_t  schema;          /*  1     cmu-boot.toml schema version (0 when absent) */
+    uint16_t _reserved;       /*  2..4  0 */
+    uint32_t kernel_bytes;    /*  4..8  verified kernel size in bytes */
+    uint32_t initramfs_bytes; /*  8..12 verified initramfs size in bytes (0 if absent) */
+    uint32_t total_bytes;     /* 12..16 total verified payload bytes */
+};
+
+struct mzd_cmd_usb_update {
+    uint8_t mode; /* 0 = MZD_USB_UPDATE_INSTALL, 1 = MZD_USB_UPDATE_TRY (0 B payload -> Install) */
 };
 
 struct mzd_cmd_set_volume {
@@ -893,6 +925,11 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_evt_time_observation, utc_offset_min) == 2
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_time_observation, dst_offset_min) == 22, "time_obs dst_offset_min offset must be 22");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_time_observation, source) == 24, "time_obs source offset must be 24");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_time_observation, flags) == 25, "time_obs flags offset must be 25");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_usb_bundle_ready) == 16, "mzd_evt_usb_bundle_ready must be 16 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_usb_bundle_ready, kernel_bytes) == 4, "usb_bundle kernel_bytes offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_usb_bundle_ready, initramfs_bytes) == 8, "usb_bundle initramfs_bytes offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_usb_bundle_ready, total_bytes) == 12, "usb_bundle total_bytes offset must be 12");
+MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_usb_update) == 1, "mzd_cmd_usb_update must be 1 byte");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_set_volume) == 4, "mzd_cmd_set_volume must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_screen_off_timeout) == 4, "mzd_cmd_screen_off_timeout must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_night_trim) == 4, "mzd_cmd_night_trim must be 4 bytes");

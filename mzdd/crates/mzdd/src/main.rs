@@ -12,8 +12,11 @@
 //!    `mzd-drm-failover`) waking the persistent 1-syscall `epoll` reactor via `eventfd`.
 //! 4. `0x0F00 CmdSimInject` ALWAYS fails closed with `AckStatus::Unsupported`.
 
+mod boot_prompt;
 mod drm_failover;
+mod usb_probe;
 
+use boot_prompt::{detect_installed_os_name, BootPromptHost};
 use drm_failover::{CamDemandDriver, DrmFailoverController};
 use mzd_hal_mazda_gen1::vip::{encode_hw_command, VipLinkState, VipMessage};
 use mzd_hal_mazda_gen1::vip_capture::{
@@ -21,9 +24,12 @@ use mzd_hal_mazda_gen1::vip_capture::{
     DEFAULT_VIP_CAPTURE_THROTTLE_MS,
 };
 use mzd_protocol::{
-    runtime_dir, GuestStorageBacking, MzdInputEvent, VehicleRegion, CAM_SHM_FILE, ENV_GUEST_DIR,
+    runtime_dir, GuestStorageBacking, MzdInputEvent, UsbUpdateMode, VehicleRegion, CAM_SHM_FILE,
+    ENV_GUEST_DIR,
 };
-use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+use mzdd_core::engine::{
+    BootPromptOutcome, DrmFailoverMode, EngineConfig, MzdCoreEngine, UsbUpdateRequest,
+};
 use mzdd_core::power::{
     verify_stock_backup, PowerConfig, DEFAULT_STOCK_BACKUP_PATH, PREWAKE_DEFAULT_HOLD_MS,
 };
@@ -36,6 +42,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use usb_probe::{
+    is_safe_bundle_rel_path, is_valid_sha256_hex, verify_bundle_dir, VerifiedUsbBundle,
+};
+
+const BOOT_MENU_RAN_MARKER: &str = "/run/mzd-boot/menu-ran";
+const MZD_BOOT_BIN: &str = "/bin/mzd-boot";
+const MZD_CARRIER_BIN: &str = "/bin/mzd-carrier";
+const OPTION_A2_BIN: &str = "/bin/option-a2-ffx00";
+const EMMC_BOOT1_DEV: &str = "/dev/mmcblk0boot1";
 
 /// Post-DRM LVDS cold-wake & brightness synchronization state used by `mzd-lvds`.
 ///
@@ -104,6 +119,7 @@ enum HwEvent {
     WdiTick(u32),
     LvdsTouch(MzdInputEvent),
     RdsGroups(Vec<RdsRawGroup>),
+    UsbBundleChanged(Option<VerifiedUsbBundle>),
 }
 
 struct CliArgs {
@@ -262,21 +278,186 @@ fn parse_args() -> CliArgs {
     }
 }
 
+fn spawn_and_wait_quiet(bin: &str, args: &[String]) {
+    if !Path::new(bin).is_file() {
+        eprintln!("mzdd: lifecycle helper not found: {bin}");
+        return;
+    }
+    match Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            let _ = child.wait();
+        }
+        Err(e) => eprintln!("mzdd: failed to spawn {bin}: {e}"),
+    }
+}
+
+fn build_boot_menu_args(stock_backup: &Path) -> Vec<String> {
+    vec![
+        "menu".to_owned(),
+        "--stock-toob".to_owned(),
+        stock_backup.to_string_lossy().into_owned(),
+        "--boot1".to_owned(),
+        EMMC_BOOT1_DEV.to_owned(),
+    ]
+}
+
+fn build_uninstall_args(stock_backup: &Path, installed_name: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "kexec-stock".to_owned(),
+        "--ffx00-image".to_owned(),
+        stock_backup.to_string_lossy().into_owned(),
+        "--flash-helper-action".to_owned(),
+        "uninstall".to_owned(),
+        "--restore-erased-fill".to_owned(),
+        "--option-a2-bin".to_owned(),
+        OPTION_A2_BIN.to_owned(),
+    ];
+    if let Some(name) = installed_name.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--os-name".to_owned());
+        args.push(name.to_owned());
+    }
+    args
+}
+
+fn build_usb_try_args(bundle_dir: &str, stock_backup: Option<&Path>) -> Vec<String> {
+    let mut args = vec![
+        "live-usb-boot".to_owned(),
+        "--usb-dir".to_owned(),
+        bundle_dir.to_owned(),
+    ];
+    if let Some(backup) = stock_backup {
+        args.push("--stock-toob".to_owned());
+        args.push(backup.to_string_lossy().into_owned());
+    }
+    args.push("--cmdline-file".to_owned());
+    args.push("/dev/null".to_owned());
+    args.push("--no-evdev".to_owned());
+    args
+}
+
+fn build_usb_install_args(
+    verified: &VerifiedUsbBundle,
+    stock_backup: &Path,
+) -> Option<Vec<String>> {
+    if verified.info.bundle_dir.is_empty()
+        || !is_safe_bundle_rel_path(&verified.kernel_rel_path)
+        || !is_valid_sha256_hex(&verified.info.sha256)
+    {
+        return None;
+    }
+    let root = Path::new(&verified.info.bundle_dir);
+    let kernel_path = root.join(&verified.kernel_rel_path);
+    let mut args = vec![
+        "kexec-stock".to_owned(),
+        "--ffx00-image".to_owned(),
+        stock_backup.to_string_lossy().into_owned(),
+        "--flash-helper-action".to_owned(),
+        "update".to_owned(),
+        "--option-a2-bin".to_owned(),
+        OPTION_A2_BIN.to_owned(),
+        "--kernel".to_owned(),
+        kernel_path.to_string_lossy().into_owned(),
+        "--expected-kernel-sha256".to_owned(),
+        verified.info.sha256.clone(),
+    ];
+    if let (Some(rel), Some(sha)) = (
+        verified.initramfs_rel_path.as_deref(),
+        verified.initramfs_sha256.as_deref(),
+    ) {
+        if !is_safe_bundle_rel_path(rel) || !is_valid_sha256_hex(sha) {
+            return None;
+        }
+        let initramfs_path = root.join(rel);
+        args.push("--initramfs".to_owned());
+        args.push(initramfs_path.to_string_lossy().into_owned());
+        args.push("--expected-initramfs-sha256".to_owned());
+        args.push(sha.to_owned());
+    }
+    if !verified.info.name.is_empty() {
+        args.push("--os-name".to_owned());
+        args.push(verified.info.display_label());
+    }
+    Some(args)
+}
+
+fn invoke_boot_menu(stock_backup: &Path) {
+    if let Some(parent) = Path::new(BOOT_MENU_RAN_MARKER).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(BOOT_MENU_RAN_MARKER, b"1\n");
+    let args = build_boot_menu_args(stock_backup);
+    spawn_and_wait_quiet(MZD_BOOT_BIN, &args);
+}
+
 fn invoke_reboot_stock(stock_backup: &Path) {
     if !verify_stock_backup(stock_backup) {
         return;
     }
-    let backup_str = stock_backup.to_string_lossy().into_owned();
-    let bin = "/bin/mzd-boot";
-    if Path::new(bin).is_file() {
-        if let Ok(mut child) = Command::new(bin)
-            .args(["reboot-stock", "--stock-toob", &backup_str])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            let _ = child.wait();
+    let args = vec![
+        "reboot-stock".to_owned(),
+        "--stock-toob".to_owned(),
+        stock_backup.to_string_lossy().into_owned(),
+    ];
+    spawn_and_wait_quiet(MZD_BOOT_BIN, &args);
+}
+
+fn invoke_uninstall(stock_backup: &Path) {
+    if !verify_stock_backup(stock_backup) {
+        return;
+    }
+    let installed = detect_installed_os_name();
+    let args = build_uninstall_args(stock_backup, installed.as_deref());
+    spawn_and_wait_quiet(MZD_CARRIER_BIN, &args);
+}
+
+fn invoke_usb_update(
+    req: &UsbUpdateRequest,
+    active_verified: Option<&VerifiedUsbBundle>,
+    stock_backup: &Path,
+) {
+    if req.bundle.bundle_dir.is_empty() {
+        return;
+    }
+    match req.mode {
+        UsbUpdateMode::Try => {
+            let backup_opt = verify_stock_backup(stock_backup).then_some(stock_backup);
+            let args = build_usb_try_args(&req.bundle.bundle_dir, backup_opt);
+            spawn_and_wait_quiet(MZD_BOOT_BIN, &args);
+        }
+        UsbUpdateMode::Install => {
+            if !verify_stock_backup(stock_backup) {
+                return;
+            }
+            let verified = active_verified
+                .filter(|v| {
+                    v.info.bundle_dir == req.bundle.bundle_dir && v.info.sha256 == req.bundle.sha256
+                })
+                .cloned()
+                .or_else(|| {
+                    verify_bundle_dir(
+                        Path::new(MZD_BOOT_BIN),
+                        Path::new(&req.bundle.bundle_dir),
+                        true,
+                    )
+                });
+            let Some(verified) = verified else {
+                eprintln!(
+                    "mzdd: refusing USB Install — bundle verification failed for {}",
+                    req.bundle.bundle_dir
+                );
+                return;
+            };
+            let Some(args) = build_usb_install_args(&verified, stock_backup) else {
+                eprintln!("mzdd: refusing USB Install — unsafe bundle paths or digest");
+                return;
+            };
+            spawn_and_wait_quiet(MZD_CARRIER_BIN, &args);
         }
     }
 }
@@ -315,6 +496,7 @@ fn main() {
     }
 
     let stock_ok = verify_stock_backup(&cli.stock_backup);
+    let menu_already_ran = Path::new(BOOT_MENU_RAN_MARKER).exists();
     let cfg = EngineConfig {
         board_id: "mazda-gen1-cmu".to_string(),
         bose_amp: cli.bose_amp,
@@ -338,6 +520,7 @@ fn main() {
         },
         oem_policy: OemBusTxPolicy::default(),
         stock_backup_verified: stock_ok,
+        boot_menu_already_ran: menu_already_ran,
     };
 
     // Step 2 (< 5 ms): map state.shm (0640) + bind input.sock + hal.sock BEFORE VIP/LVDS settle!
@@ -369,15 +552,16 @@ fn main() {
     let alsa_worker = mzd_hal_mazda_gen1::linux_hw::AsyncAlsaWorker::spawn();
 
     #[cfg(target_os = "linux")]
-    spawn_linux_workers(LinuxWorkerArgs {
+    let mut worker_handles = spawn_linux_workers(LinuxWorkerArgs {
         dual_rev: Arc::clone(&dual_rev),
         desired_pwm: Arc::clone(&desired_pwm),
         lvds_wake_gen: Arc::clone(&lvds_wake_gen),
         inbox: Arc::clone(&hw_inbox),
         vip_tx_queue: Arc::clone(&vip_tx_queue),
         vip_capture: cli.vip_capture.clone(),
+        stock_backup: cli.stock_backup.clone(),
         stop: Arc::clone(&stop_workers),
-        wake,
+        wake: wake.clone(),
     });
     #[cfg(not(target_os = "linux"))]
     {
@@ -391,20 +575,33 @@ fn main() {
     let mut cam_demand = CamDemandDriver::new(cam_shm_path.clone());
     let _ = cam_demand.sync(server.engine.dual_rev.is_effective_reverse());
     let mut drm_failover = DrmFailoverController::new(Arc::clone(&lvds_wake_gen), cam_shm_path);
+    let mut boot_prompt = BootPromptHost::default();
+    let mut active_verified_bundle: Option<VerifiedUsbBundle> = None;
 
     // Step 4: zero-polling-sleep persistent epoll/poll main reactor loop
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
         let rev_now = server.engine.dual_rev.is_effective_reverse();
         let mut timeout_ms = server.engine.next_poll_timeout_ms(server.monotonic_ms());
-        if rev_now && !cam_demand.is_synced(true) {
-            // Retry promptly until `mzd-cam` creates `/run/mzd/camera.shm` after late boot.
+        if (rev_now && !cam_demand.is_synced(true)) || boot_prompt.is_running() {
+            // Wake promptly for late-boot `camera.shm` or hosted `mzd-boot usb-prompt` exit codes.
             timeout_ms = timeout_ms.min(25);
         }
         server.wait_readable(timeout_ms);
 
-        // `poll_sockets_with()` drops DRM master synchronously BEFORE clearing `DRM_FAILOVER`
-        // in `state.shm` or sending `Ack::Ok` to `CmdClaimDrmMaster`, and drains IPC events once.
-        let mut agg = server.poll_sockets_with(|| drm_failover.stop());
+        // `poll_sockets_with()` drops DRM master (both hosted prompt and DRM failover)
+        // synchronously BEFORE clearing `DRM_FAILOVER` in `state.shm` or sending `Ack::Ok`.
+        let mut agg = server.poll_sockets_with(|| {
+            boot_prompt.preempt_now();
+            drm_failover.stop();
+        });
+
+        let now_ms = server.monotonic_ms();
+        if let Some(outcome) = boot_prompt.poll_exit() {
+            merge_step(
+                &mut agg,
+                server.engine.on_boot_prompt_finished(outcome, now_ms),
+            );
+        }
 
         let mut batch = Vec::new();
         if let Ok(mut q) = hw_inbox.lock() {
@@ -412,7 +609,6 @@ fn main() {
                 batch.push(ev);
             }
         }
-        let now_ms = server.monotonic_ms();
         let mut vip_direct_tx = Vec::new();
         for ev in batch {
             match ev {
@@ -444,11 +640,25 @@ fn main() {
                         agg.hal_events.push(evt);
                     }
                 }
+                HwEvent::UsbBundleChanged(verified) => {
+                    active_verified_bundle = verified.clone();
+                    merge_step(
+                        &mut agg,
+                        server
+                            .engine
+                            .on_usb_bundle_changed(verified.map(|v| v.info), now_ms),
+                    );
+                }
             }
         }
 
         let tick_out = server.engine.tick(now_ms);
         merge_step(&mut agg, tick_out);
+
+        if !agg.boot_prompt_keys.is_empty() {
+            boot_prompt.send_keys(&agg.boot_prompt_keys);
+            agg.boot_prompt_keys.clear();
+        }
 
         // Drive `/run/mzd/camera.shm` `demand` directly from fused `REVERSE_ACTIVE`, independent
         // of `drm_failover` mode, so `CAP_REVERSE_RENDER=1` Guests receive zero-copy DMABUF frames
@@ -493,8 +703,11 @@ fn main() {
             }
         }
 
-        // If HW/tick transitions disarmed failover (e.g., Reverse exit), drop DRM master BEFORE
-        // publishing `DRM_FAILOVER -> 0` in `state.shm` / broadcasting events.
+        // Preempt hosted `mzd-boot usb-prompt` BEFORE `drm_failover` claims DRM (Reverse
+        // preemption) AND before publishing `DRM_FAILOVER -> 0` in `state.shm`!
+        if server.engine.drm_failover_mode() != DrmFailoverMode::BootPrompt {
+            boot_prompt.preempt_now();
+        }
         if !server.engine.is_drm_failover_active() {
             drm_failover.stop();
         }
@@ -506,18 +719,79 @@ fn main() {
         // just armed `DRM_FAILOVER` on a cold-boot Reverse transition or crash-loop banner.
         desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
 
-        // Level-triggered sync guarantees DRM failover can NEVER miss a Guest crash, recovery,
-        // or CrashLoopBanner <-> ReverseCamera mode switch!
-        drm_failover.set_mode(server.engine.drm_failover_mode());
+        // Level-triggered sync guarantees zero DRM master contention between `DrmFailoverController`
+        // (`ReverseCamera`/`CrashLoopBanner`) and `BootPromptHost` (`mzd-boot usb-prompt`).
+        let final_mode = server.engine.drm_failover_mode();
+        if final_mode == DrmFailoverMode::BootPrompt {
+            drm_failover.stop();
+            if !boot_prompt.is_running() {
+                if let Some(bundle) = server.engine.current_usb_bundle().cloned() {
+                    let allow_install = server.engine.can_install_active_bundle();
+                    if let Err(e) = boot_prompt.start(&bundle, allow_install) {
+                        eprintln!("mzdd: failed to start mzd-boot usb-prompt: {e}");
+                        let mut err_out = server.engine.on_boot_prompt_finished(
+                            BootPromptOutcome::Error,
+                            server.monotonic_ms(),
+                        );
+                        server.dispatch_outputs(&mut err_out);
+                    } else {
+                        lvds_wake_gen.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+        } else {
+            boot_prompt.preempt_now();
+            drm_failover.set_mode(final_mode);
+        }
 
-        if agg.request_reboot_stock {
+        if agg.request_boot_menu {
+            boot_prompt.preempt_now();
+            drm_failover.stop();
+            #[cfg(target_os = "linux")]
+            {
+                stop_workers.store(true, Ordering::Release);
+                for h in worker_handles.drain(..) {
+                    let _ = h.join();
+                }
+            }
+            invoke_boot_menu(&cli.stock_backup);
+            #[cfg(target_os = "linux")]
+            if !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
+                stop_workers.store(false, Ordering::Release);
+                worker_handles = spawn_linux_workers(LinuxWorkerArgs {
+                    dual_rev: Arc::clone(&dual_rev),
+                    desired_pwm: Arc::clone(&desired_pwm),
+                    lvds_wake_gen: Arc::clone(&lvds_wake_gen),
+                    inbox: Arc::clone(&hw_inbox),
+                    vip_tx_queue: Arc::clone(&vip_tx_queue),
+                    vip_capture: cli.vip_capture.clone(),
+                    stock_backup: cli.stock_backup.clone(),
+                    stop: Arc::clone(&stop_workers),
+                    wake: wake.clone(),
+                });
+            }
+        } else if agg.request_reboot_stock {
+            boot_prompt.preempt_now();
             drm_failover.stop();
             invoke_reboot_stock(&cli.stock_backup);
+        } else if agg.request_uninstall {
+            boot_prompt.preempt_now();
+            drm_failover.stop();
+            invoke_uninstall(&cli.stock_backup);
+        } else if let Some(ref req) = agg.request_usb_update {
+            boot_prompt.preempt_now();
+            drm_failover.stop();
+            invoke_usb_update(req, active_verified_bundle.as_ref(), &cli.stock_backup);
         }
     }
 
     stop_workers.store(true, Ordering::Release);
+    #[cfg(target_os = "linux")]
+    for h in worker_handles {
+        let _ = h.join();
+    }
     let _ = cam_demand.sync(false);
+    boot_prompt.preempt_now();
     drm_failover.stop();
 }
 
@@ -529,12 +803,13 @@ struct LinuxWorkerArgs {
     inbox: Arc<Mutex<VecDeque<HwEvent>>>,
     vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
     vip_capture: Option<VipCaptureConfig>,
+    stock_backup: PathBuf,
     stop: Arc<AtomicBool>,
     wake: mzdd_core::server::WakeupHandle,
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_linux_workers(args: LinuxWorkerArgs) {
+fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>> {
     let LinuxWorkerArgs {
         dual_rev,
         desired_pwm,
@@ -542,6 +817,7 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) {
         inbox,
         vip_tx_queue,
         vip_capture,
+        stock_backup,
         stop,
         wake,
     } = args;
@@ -556,6 +832,8 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) {
     use mzdd_core::reverse::GPIO43_POLL_INTERVAL_MS;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    let mut handles = Vec::with_capacity(5);
 
     let push_event =
         |q: &Arc<Mutex<VecDeque<HwEvent>>>, w: &mzdd_core::server::WakeupHandle, ev: HwEvent| {
@@ -572,7 +850,7 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
         let wake_bg = wake.clone();
-        let _ = thread::Builder::new()
+        if let Ok(h) = thread::Builder::new()
             .name("mzd-rev-gpio".into())
             .spawn(move || {
                 let mut gpio = LinuxReverseGpio::open_default();
@@ -586,7 +864,10 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) {
                     }
                     thread::sleep(Duration::from_millis(GPIO43_POLL_INTERVAL_MS));
                 }
-            });
+            })
+        {
+            handles.push(h);
+        }
     }
 
     // 2. Renesas VIP SPI + 400 ms DO_WDI watchdog + cold-boot handshake + 5 s `0x0080 [0x03]` ATOD poll
@@ -594,7 +875,7 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
         let wake_bg = wake.clone();
-        let _ = thread::Builder::new()
+        if let Ok(h) = thread::Builder::new()
             .name("mzd-vip".into())
             .spawn(move || {
                 let mut wdi = WdiKicker::open();
@@ -604,9 +885,19 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) {
                 let mut framer = VipSpiFramer::new();
                 framer.enqueue_startup_handshake();
 
-                let mut capture = vip_capture
-                    .as_ref()
-                    .and_then(|cfg| VipCaptureWriter::open(cfg).ok());
+                let mut capture =
+                    vip_capture
+                        .as_ref()
+                        .and_then(|cfg| match VipCaptureWriter::open(cfg) {
+                            Ok(w) => Some(w),
+                            Err(e) => {
+                                eprintln!(
+                                    "mzdd: failed to open vip capture '{}': {e}",
+                                    cfg.path.display()
+                                );
+                                None
+                            }
+                        });
                 let vip_started = Instant::now();
                 let mut initial_pending = bus.as_ref().is_some_and(|s| s.is_irq_low());
                 let mut last_hb = Instant::now();
@@ -685,7 +976,10 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) {
                 if let Some(ref mut cap) = capture {
                     cap.flush();
                 }
-            });
+            })
+        {
+            handles.push(h);
+        }
     }
 
     // 3. LVDS UART1 100 Hz RT multi-touch & hardware brightness thread
@@ -693,7 +987,7 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
         let wake_bg = wake.clone();
-        let _ = thread::Builder::new()
+        if let Ok(h) = thread::Builder::new()
             .name("mzd-lvds".into())
             .spawn(move || {
                 let Ok(mut lvds) = LvdsUart::open(LVDS_UART_DEV) else {
@@ -734,15 +1028,18 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) {
                         }
                     }
                 }
-            });
+            })
+        {
+            handles.push(h);
+        }
     }
 
     // 4. UART5 RS-485 `jciTds` SDLP background reader (optional when /dev/ttymxc4 is present)
     {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
-        let wake_bg = wake;
-        let _ = thread::Builder::new()
+        let wake_bg = wake.clone();
+        if let Ok(h) = thread::Builder::new()
             .name("mzd-rds".into())
             .spawn(move || {
                 let Some(mut port) = Rs485RdsPort::open_default() else {
@@ -762,8 +1059,42 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) {
                         thread::sleep(Duration::from_millis(20));
                     }
                 }
-            });
+            })
+        {
+            handles.push(h);
+        }
     }
+
+    // 5. Removable-only `/dev/sd*` USB OS bundle probe (`verify-bundle --json`, zero mmcblk/mtd)
+    {
+        let stop_bg = Arc::clone(&stop);
+        let inbox_bg = Arc::clone(&inbox);
+        let wake_bg = wake;
+        if let Ok(h) = thread::Builder::new()
+            .name("mzd-usb-probe".into())
+            .spawn(move || {
+                let mut probe = usb_probe::UsbBundleProbe::new(stock_backup);
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if let Some(change) = probe.poll_once() {
+                        push_event(&inbox_bg, &wake_bg, HwEvent::UsbBundleChanged(change));
+                    }
+                    // Poll every 100 ms when an OS bundle is mounted (fast unplug preemption),
+                    // or 500 ms when idle, waking every 50 ms on stop.
+                    let steps = if probe.has_active_bundle() { 2 } else { 10 };
+                    for _ in 0..steps {
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            })
+        {
+            handles.push(h);
+        }
+    }
+
+    handles
 }
 
 #[cfg(test)]
@@ -922,5 +1253,121 @@ mod tests {
             fallback.effective_max_bytes(),
             DEFAULT_VIP_CAPTURE_MAX_BYTES
         );
+    }
+
+    #[test]
+    fn lifecycle_cli_builders_match_frozen_mzd_boot_and_carrier_contract() {
+        let backup = Path::new("/lib/stock/ffx00-stock.bin");
+        assert_eq!(
+            build_boot_menu_args(backup),
+            vec![
+                "menu",
+                "--stock-toob",
+                "/lib/stock/ffx00-stock.bin",
+                "--boot1",
+                "/dev/mmcblk0boot1",
+            ]
+        );
+        assert_eq!(
+            build_uninstall_args(backup, Some("Greenlight 0.4.0")),
+            vec![
+                "kexec-stock",
+                "--ffx00-image",
+                "/lib/stock/ffx00-stock.bin",
+                "--flash-helper-action",
+                "uninstall",
+                "--restore-erased-fill",
+                "--option-a2-bin",
+                "/bin/option-a2-ffx00",
+                "--os-name",
+                "Greenlight 0.4.0",
+            ]
+        );
+        assert_eq!(
+            build_uninstall_args(backup, None),
+            vec![
+                "kexec-stock",
+                "--ffx00-image",
+                "/lib/stock/ffx00-stock.bin",
+                "--flash-helper-action",
+                "uninstall",
+                "--restore-erased-fill",
+                "--option-a2-bin",
+                "/bin/option-a2-ffx00",
+            ]
+        );
+        assert_eq!(
+            build_usb_try_args("/run/mzd/usb-bundle/sda1", Some(backup)),
+            vec![
+                "live-usb-boot",
+                "--usb-dir",
+                "/run/mzd/usb-bundle/sda1",
+                "--stock-toob",
+                "/lib/stock/ffx00-stock.bin",
+                "--cmdline-file",
+                "/dev/null",
+                "--no-evdev",
+            ]
+        );
+        assert_eq!(
+            build_usb_try_args("/run/mzd/usb-bundle/sda1", None),
+            vec![
+                "live-usb-boot",
+                "--usb-dir",
+                "/run/mzd/usb-bundle/sda1",
+                "--cmdline-file",
+                "/dev/null",
+                "--no-evdev",
+            ]
+        );
+
+        let sha_k = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sha_i = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let verified = VerifiedUsbBundle {
+            info: mzd_protocol::UsbBundleInfo {
+                present: true,
+                can_install: true,
+                has_initramfs: true,
+                schema: 1,
+                kernel_bytes: 4_000_000,
+                initramfs_bytes: 5_000_000,
+                total_bytes: 9_000_000,
+                name: "Greenlight".into(),
+                version: "0.5.0".into(),
+                board: "mazda-gen1-imx6q".into(),
+                sha256: sha_k.into(),
+                bundle_dir: "/run/mzd/usb-bundle/sda1".into(),
+            },
+            kernel_rel_path: "boot/zImage".into(),
+            initramfs_rel_path: Some("boot/initramfs.cpio.zst".into()),
+            initramfs_sha256: Some(sha_i.into()),
+        };
+        assert_eq!(
+            build_usb_install_args(&verified, backup).unwrap(),
+            vec![
+                "kexec-stock",
+                "--ffx00-image",
+                "/lib/stock/ffx00-stock.bin",
+                "--flash-helper-action",
+                "update",
+                "--option-a2-bin",
+                "/bin/option-a2-ffx00",
+                "--kernel",
+                "/run/mzd/usb-bundle/sda1/boot/zImage",
+                "--expected-kernel-sha256",
+                sha_k,
+                "--initramfs",
+                "/run/mzd/usb-bundle/sda1/boot/initramfs.cpio.zst",
+                "--expected-initramfs-sha256",
+                sha_i,
+                "--os-name",
+                "Greenlight 0.5.0",
+            ]
+        );
+
+        // Traversal kernel path rejected fail-closed!
+        let mut bad = verified;
+        bad.kernel_rel_path = "../escape".into();
+        assert!(build_usb_install_args(&bad, backup).is_none());
     }
 }

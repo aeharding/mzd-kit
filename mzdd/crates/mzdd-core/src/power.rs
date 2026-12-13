@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! ACC / Door-Open Stealth Pre-Wake (`0.002 A` Battery Safety), Bounded `PowerHold` (`<= 50 s`),
-//! `<= 250 ms` ACC-OFF Quiesce, Smart Camera Power Policy, `Back + Nav` `5.0 s` Escape Hatch,
+//! `<= 250 ms` ACC-OFF Quiesce, Smart Camera Power Policy, Early-Boot `Hold Back` Trigger,
 //! and Double-Checked Fail-Closed Lifecycle Safety Interlocks.
 
 use mzd_protocol::{
     CarKey, HalEvent, IgnitionState, InterlockBlock, ShutdownReason, BATTERY_FRESH_TTL_MS,
-    ESCAPE_HATCH_HOLD_MS, GUEST_QUIESCE_BUDGET_MS, MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS,
+    GUEST_QUIESCE_BUDGET_MS, MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS,
     UNCALIBRATED_POWER_HOLD_MS as PROTO_UNCALIBRATED_POWER_HOLD_MS, VIP_POWER_CUT_CEILING_MS,
 };
 pub use mzd_protocol::{
@@ -691,47 +691,133 @@ impl CameraPowerPolicy {
     }
 }
 
-/// Always-resident hardware escape hatch (`Back + Nav` held `5.0 s`), fail-closed in Reverse/motion.
-#[derive(Debug, Default, Clone)]
-pub struct EscapeHatchDetector {
-    back_held: bool,
-    nav_held: bool,
-    combo_since_ms: Option<u64>,
-    triggered: bool,
+/// Early-boot window (`4.0 s`) during which a fresh `Back` (`0x00b3`/`0x009b`) press can start a
+/// hold to enter `/bin/mzd-boot menu` (`0 ms` idle overhead when `Back` is not pressed).
+///
+/// Renesas VIP SPI switch frames are strictly RX edge-only (VIP does not replay buttons held across
+/// reset after `0x0002`/`0x0160`), so the window stays open long enough for a driver to press and
+/// hold `Back` as the screen wakes, then permanently disarms.
+pub const EARLY_BOOT_BACK_WINDOW_MS: u64 = 4_000;
+
+/// Continuous `Back` hold duration (`1.2 s`) required during the early-boot window so brief
+/// accidental taps never jump out of the Guest OS while a deliberate press-and-hold always enters
+/// `mzd-boot menu` reliably (even when Fast-Boot reaches `CmdGuestReady` in `< 2 s`).
+pub const EARLY_BOOT_BACK_HOLD_MS: u64 = 1_200;
+
+/// Zero-overhead early-boot `Hold Back while booting` handoff detector.
+///
+/// Replaces the retired runtime `Back + Nav` 5 s hold escape hatch with the single universal
+/// `Hold Back while booting` shortcut:
+/// - When `/init` already ran `mzd-boot menu` (`/run/mzd-boot/menu-ran`), construct with
+///   `already_ran = true` so `mzdd` never double-invokes the boot menu.
+/// - On normal Fast-Boot (`Back` not held), adds `0 ms` overhead and permanently disarms once
+///   `EARLY_BOOT_BACK_WINDOW_MS` (`4.0 s`) elapses with no active hold.
+/// - A deliberate `Back` (`0x00b3`/`0x009b`) press started within `4.0 s` and held continuously
+///   for `EARLY_BOOT_BACK_HOLD_MS` (`1.2 s`) fires once (`request_boot_menu = true`) and disarms.
+/// - Fail-closed in Reverse or while moving (`speed_kph_x10 > 0`).
+#[derive(Debug, Clone)]
+pub struct EarlyBootBackTrigger {
+    armed: bool,
+    back_pressed_since_ms: Option<u64>,
 }
 
-impl EscapeHatchDetector {
-    pub fn on_key(&mut self, key: CarKey, pressed: bool, now_ms: u64) {
-        match key {
-            CarKey::Back => self.back_held = pressed,
-            CarKey::Nav => self.nav_held = pressed,
-            _ => return,
-        }
-        if self.back_held && self.nav_held {
-            self.combo_since_ms.get_or_insert(now_ms);
-        } else {
-            self.combo_since_ms = None;
-            self.triggered = false;
+impl Default for EarlyBootBackTrigger {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl EarlyBootBackTrigger {
+    pub const fn new(already_ran: bool) -> Self {
+        Self {
+            armed: !already_ran,
+            back_pressed_since_ms: None,
         }
     }
 
-    pub fn check_trigger(
-        &mut self,
-        now_ms: u64,
-        reverse_active: bool,
-        acc_on: bool,
-        speed_kph_x10: u16,
-    ) -> bool {
-        if self.triggered || reverse_active || !acc_on || speed_kph_x10 > 0 {
-            return false;
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Monotonic deadline (`ms`) of an active early-boot `Back` hold, if any.
+    pub fn hold_deadline_ms(&self) -> Option<u64> {
+        if self.armed {
+            self.back_pressed_since_ms
+                .map(|t0| t0.saturating_add(EARLY_BOOT_BACK_HOLD_MS))
+        } else {
+            None
         }
-        if let Some(start) = self.combo_since_ms {
-            if now_ms.saturating_sub(start) >= u64::from(ESCAPE_HATCH_HOLD_MS) {
-                self.triggered = true;
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+        self.back_pressed_since_ms = None;
+    }
+
+    fn check_hold_elapsed(&mut self, now_ms: u64) -> bool {
+        if let Some(t0) = self.back_pressed_since_ms {
+            if now_ms.saturating_sub(t0) >= EARLY_BOOT_BACK_HOLD_MS {
+                self.armed = false;
+                self.back_pressed_since_ms = None;
                 return true;
             }
         }
         false
+    }
+
+    pub fn tick(&mut self, now_ms: u64, reverse_active: bool, speed_kph_x10: u16) -> bool {
+        if !self.armed {
+            return false;
+        }
+        if reverse_active || speed_kph_x10 > 0 {
+            self.back_pressed_since_ms = None;
+            if now_ms > EARLY_BOOT_BACK_WINDOW_MS {
+                self.armed = false;
+            }
+            return false;
+        }
+        if self.back_pressed_since_ms.is_some() {
+            return self.check_hold_elapsed(now_ms);
+        }
+        if now_ms > EARLY_BOOT_BACK_WINDOW_MS {
+            self.armed = false;
+        }
+        false
+    }
+
+    pub fn on_key(
+        &mut self,
+        key: CarKey,
+        pressed: bool,
+        now_ms: u64,
+        reverse_active: bool,
+        speed_kph_x10: u16,
+    ) -> bool {
+        if key != CarKey::Back {
+            return false;
+        }
+        if !pressed {
+            self.back_pressed_since_ms = None;
+            if now_ms > EARLY_BOOT_BACK_WINDOW_MS {
+                self.armed = false;
+            }
+            return false;
+        }
+        if !self.armed {
+            return false;
+        }
+        if reverse_active || speed_kph_x10 > 0 {
+            self.back_pressed_since_ms = None;
+            return false;
+        }
+        if self.back_pressed_since_ms.is_none() {
+            if now_ms > EARLY_BOOT_BACK_WINDOW_MS {
+                self.armed = false;
+                return false;
+            }
+            self.back_pressed_since_ms = Some(now_ms);
+        }
+        self.check_hold_elapsed(now_ms)
     }
 }
 
@@ -779,6 +865,26 @@ pub const fn evaluate_lifecycle_interlock(
     InterlockBlock::None
 }
 
+/// Fail-closed interlock for non-flash-writing Live-USB kexec (`CmdUsbUpdate { mode: Try }`).
+///
+/// Requires stationary (`0 km/h`), `ACC ON`, live VIP link, and non-Reverse, without requiring
+/// `>= 11.8 V` flash voltage or an internal `/lib/stock/ffx00-stock.bin` backup.
+pub const fn evaluate_usb_try_interlock(inp: InterlockInputs) -> InterlockBlock {
+    if inp.reverse_active {
+        return InterlockBlock::Reverse;
+    }
+    if !inp.acc_on || inp.safe_shutdown_seen {
+        return InterlockBlock::AccOff;
+    }
+    if !inp.vip_alive {
+        return InterlockBlock::StaleVip;
+    }
+    if inp.speed_kph_x10 > 0 {
+        return InterlockBlock::NotParked;
+    }
+    InterlockBlock::None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn interlocks_and_escape_hatch_and_camera_power_policy() {
+    fn interlocks_and_early_boot_back_and_camera_power_policy() {
         let inp = InterlockInputs {
             reverse_active: false,
             acc_on: true,
@@ -828,14 +934,54 @@ mod tests {
             evaluate_lifecycle_interlock(inp, true),
             InterlockBlock::LowBattery
         );
+        let no_backup = InterlockInputs {
+            stock_backup_ok: false,
+            ..inp
+        };
+        assert_eq!(
+            evaluate_lifecycle_interlock(no_backup, false),
+            InterlockBlock::UnverifiedBackup
+        );
+        assert_eq!(
+            evaluate_usb_try_interlock(no_backup),
+            InterlockBlock::None,
+            "Try Live must not require internal stock backup or 11.8V flash gate"
+        );
 
-        let mut esc = EscapeHatchDetector::default();
-        esc.on_key(CarKey::Back, true, 1_000);
-        esc.on_key(CarKey::Nav, true, 1_050);
-        assert!(!esc.check_trigger(6_049, false, true, 0));
-        assert!(!esc.check_trigger(6_500, true, true, 0));
-        assert!(!esc.check_trigger(6_500, false, true, 10));
-        assert!(esc.check_trigger(6_500, false, true, 0));
+        // Early-boot Back hold trigger: fail-closed in Reverse/motion, ignores brief taps,
+        // fires once after 1.2 s continuous hold started within 4.0 s window, disarms after window.
+        let mut trig = EarlyBootBackTrigger::new(false);
+        assert!(!trig.on_key(CarKey::Nav, true, 100, false, 0));
+        assert!(!trig.on_key(CarKey::Back, true, 100, true, 0)); // Reverse blocks
+        assert!(!trig.on_key(CarKey::Back, true, 100, false, 10)); // Moving blocks
+                                                                   // Brief 400 ms tap MUST NOT trigger:
+        assert!(!trig.on_key(CarKey::Back, true, 200, false, 0));
+        assert!(!trig.tick(600, false, 0));
+        assert!(!trig.on_key(CarKey::Back, false, 600, false, 0));
+        // Deliberate 1.2 s hold started within 4.0 s triggers once and disarms:
+        assert!(!trig.on_key(CarKey::Back, true, 2_000, false, 0));
+        assert_eq!(
+            trig.hold_deadline_ms(),
+            Some(2_000 + EARLY_BOOT_BACK_HOLD_MS)
+        );
+        assert!(!trig.tick(2_000 + EARLY_BOOT_BACK_HOLD_MS - 1, false, 0));
+        assert!(trig.tick(2_000 + EARLY_BOOT_BACK_HOLD_MS, false, 0));
+        assert!(!trig.is_armed());
+        assert!(!trig.tick(4_000, false, 0));
+
+        // Reverse engaging mid-hold cancels hold fail-closed:
+        let mut mid_rev = EarlyBootBackTrigger::new(false);
+        assert!(!mid_rev.on_key(CarKey::Back, true, 500, false, 0));
+        assert!(!mid_rev.tick(1_000, true, 0));
+        assert_eq!(mid_rev.hold_deadline_ms(), None);
+
+        let mut already = EarlyBootBackTrigger::new(true);
+        assert!(!already.on_key(CarKey::Back, true, 100, false, 0));
+        assert!(!already.tick(1_500, false, 0));
+
+        let mut late = EarlyBootBackTrigger::new(false);
+        assert!(!late.on_key(CarKey::Back, true, EARLY_BOOT_BACK_WINDOW_MS + 1, false, 0));
+        assert!(!late.is_armed());
 
         let mut cam = CameraPowerPolicy::default();
         assert_eq!(cam.evaluate(0, false, false, true, 0), Some(true));

@@ -574,11 +574,14 @@ mod tests {
             max_volume: 63,
             ..Default::default()
         });
+        let started = Arc::new(AtomicBool::new(false));
+        let started_r = Arc::clone(&started);
         let done = Arc::new(AtomicBool::new(false));
         let done_r = Arc::clone(&done);
         let reader_thread = thread::spawn(move || {
+            started_r.store(true, Ordering::Release);
             let mut reads = 0u64;
-            while !done_r.load(Ordering::Relaxed) {
+            while !done_r.load(Ordering::Relaxed) || reads == 0 {
                 if let Some(s) = reader.try_read() {
                     // Writer sets speed_kph_x10 == (mono_ms % 1000) and volume == (mono_ms % 64)
                     assert_eq!(u64::from(s.speed_kph_x10), s.mono_ms % 1000);
@@ -588,6 +591,9 @@ mod tests {
             }
             reads
         });
+        while !started.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
 
         for i in 1u64..=10_000 {
             let st = StateSnapshot {
