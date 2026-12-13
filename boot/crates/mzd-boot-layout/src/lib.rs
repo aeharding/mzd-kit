@@ -262,9 +262,60 @@ pub struct InstalledMbrLayout {
     pub p4: Option<MbrPartition>,
 }
 
-/// Verified Stock Reliance Nitro logical block size on `mmcblk0p1` (`512 B`, matching
-/// Stock `MAST` header at offset `0x48` and `mkfs.relfs` default `-B:512`).
-pub const RELFS_LOGICAL_BLOCK_SIZE: u64 = 512;
+/// Verified Stock Reliance Nitro logical block size for freshly formatted `mmcblk0p1` (`4096 B`,
+/// matching Stock `74.00.324A` `/` and `/tmp/mnt/data`). Live-silicon benchmarks show `mkfs.relfs
+/// -B:4096` delivers `3.16x` write and `2.0x` read throughput vs `-B:512` with only `53 KiB`
+/// format overhead and `~2.3 MiB` (`0.26%`) tail slack across 1,184 `/tmp/mnt/resources` files.
+pub const RELFS_LOGICAL_BLOCK_SIZE: u64 = 4096;
+
+/// Safe Reliance Nitro bulk-restore mount option string (`trans=5020` = `VOLFULL | UMOUNT | SYNC`).
+///
+/// Disables ONLY the 5 s periodic timed flush thread during bulk tar restore while strictly
+/// preserving `RelDriverVolumeTransact()` on `sync()` and `umount()`.
+///
+/// **HARD SAFETY INVARIANT:** NEVER pass `ignoresync` or `trans=0` — live silicon verification
+/// proved `ignoresync` skips `RelDriverVolumeTransact()` on `umount` and silently drops all data.
+pub const RELFS_BULK_RESTORE_MOUNT_OPTS: &str = "trans=5020";
+
+/// Validate Reliance Nitro (`relfs`) mount options fail-closed before invoking `mount(2)`.
+///
+/// Rejects `ignoresync`, `trans=0` (in decimal/octal/hex), whitespace/control chars, and any
+/// `trans=<mask>` that clears the `UMOUNT` (`0x0020`) or `SYNC` (`0x1000`) commit bits.
+pub fn validate_relfs_mount_opts(opts: &str) -> Result<(), LayoutError> {
+    if opts
+        .bytes()
+        .any(|b| b == 0 || b == b'\n' || b == b'\r' || b.is_ascii_whitespace())
+    {
+        return Err(LayoutError::InvariantViolation(
+            "relfs mount options contain forbidden whitespace or control bytes",
+        ));
+    }
+    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+        let lower = tok.to_ascii_lowercase();
+        if lower.contains("ignoresync") {
+            return Err(LayoutError::InvariantViolation(
+                "forbidden relfs mount option `ignoresync` (skips umount transaction commit)",
+            ));
+        }
+        if let Some(raw_val) = lower.strip_prefix("trans=") {
+            let hex_val = raw_val.strip_prefix("0x").unwrap_or(raw_val);
+            if hex_val.is_empty() || !hex_val.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(LayoutError::InvariantViolation(
+                    "malformed relfs `trans=` mount option",
+                ));
+            }
+            let mask = u32::from_str_radix(hex_val, 16).map_err(|_| {
+                LayoutError::InvariantViolation("overflowing relfs `trans=` mount option")
+            })?;
+            if mask == 0 || (mask & 0x1020) != 0x1020 {
+                return Err(LayoutError::InvariantViolation(
+                    "forbidden relfs `trans=` mask (must never be 0 and must keep UMOUNT|SYNC bits 0x1020)",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Stock Reliance Nitro formatter binary path on Mazda Connect Gen-1 rootfs.
 pub const MKFS_RELFS_BIN: &str = "/sbin/mkfs.relfs";
@@ -317,14 +368,14 @@ pub fn build_fsck_relfs_args(dev: &str, quick: bool) -> Result<Vec<String>, Layo
 
 /// Conservative policy governing RelFS shrink headroom and `mmcblk0p3` A/B slot budgets.
 ///
-/// Calibrated against live-hardware Reliance Nitro v2.7.1 Build 2175BA loopback measurements
-/// (`512 B` logical block size, `6,656 B` fresh overhead on `64 MiB`, `40,448 B` / `0.30%`
-/// total directory + system overhead after copying 33 real `/tmp/mnt/resources` files totaling
-/// `13.0 MiB`). Default `+5%` multiplier + `16 MiB` fixed metadata + `32 MiB` hard safety floor
-/// retains >16x headroom over measured RelFS overhead for transaction-point peaks, while the
-/// `256 MiB` target update cushion gives Stock `mmcblk0p1` generous room for OEM updates when
-/// space allows (gracefully clamping down toward the `32 MiB` floor only when needed so
-/// `mmcblk0p3` stays `>= min_p3_mib`, with zero artificial upper cap on `mmcblk0p3`).
+/// Calibrated against live-hardware Reliance Nitro v2.7.1 Build 2175BA measurements
+/// (`4096 B` logical block size matching Stock `/` & `/tmp/mnt/data`: `53 KiB` format overhead +
+/// `~2.3 MiB` / `0.26%` tail slack across 1,184 `/tmp/mnt/resources` files totaling `878 MiB`).
+/// Default `+5%` multiplier + `16 MiB` fixed metadata + `32 MiB` hard safety floor retains >10x
+/// headroom over measured RelFS overhead for transaction-point peaks, while the `256 MiB` target
+/// update cushion gives Stock `mmcblk0p1` generous room for OEM updates when space allows
+/// (gracefully clamping down toward the `32 MiB` floor only when needed so `mmcblk0p3` stays
+/// `>= min_p3_mib`, with zero artificial upper cap on `mmcblk0p3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShrinkPolicy {
     /// RelFS overhead multiplier numerator (e.g. `105` for `+5%`).
@@ -1344,8 +1395,41 @@ mod tests {
         let mkfs_args = build_mkfs_relfs_args("/dev/mmcblk0p1").expect("p1 allowed");
         assert_eq!(
             mkfs_args,
-            vec!["/dev/mmcblk0p1", "-B:512", "-V:3", "-NoConfirm"]
+            vec!["/dev/mmcblk0p1", "-B:4096", "-V:3", "-NoConfirm"]
         );
+
+        // Hard safety invariant: bulk-restore RelFS mount opts must NEVER contain ignoresync or trans=0.
+        assert_eq!(RELFS_BULK_RESTORE_MOUNT_OPTS, "trans=5020");
+        assert!(validate_relfs_mount_opts("").is_ok());
+        assert!(validate_relfs_mount_opts("ro,noatime").is_ok());
+        assert!(validate_relfs_mount_opts(RELFS_BULK_RESTORE_MOUNT_OPTS).is_ok());
+        assert!(
+            validate_relfs_mount_opts(&format!("noatime,{RELFS_BULK_RESTORE_MOUNT_OPTS}")).is_ok()
+        );
+        for bad_opts in [
+            "ignoresync",
+            "noatime,ignoresync",
+            "IGNORESYNC",
+            "trans=5020,ignoresync",
+            "trans=0",
+            "trans=0000",
+            "trans=0x0",
+            "noatime,trans=0",
+            "trans=4000",
+            "trans=0020",
+            "trans=1000",
+            "trans=",
+            "trans=xyz",
+            "trans=5020\n",
+        ] {
+            assert!(
+                matches!(
+                    validate_relfs_mount_opts(bad_opts),
+                    Err(LayoutError::InvariantViolation(_))
+                ),
+                "expected rejection for forbidden relfs mount opts `{bad_opts}`"
+            );
+        }
 
         let fsck_full = build_fsck_relfs_args("/dev/mmcblk0p1", false).expect("p1 fsck allowed");
         assert_eq!(fsck_full, vec!["/dev/mmcblk0p1", "-V:3"]);

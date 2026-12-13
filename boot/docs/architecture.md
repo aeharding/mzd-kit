@@ -56,8 +56,9 @@ Verified on live Stock `74.00.324A` using an isolated tmpfs loopback device (zer
 
 - **Stock `mmcblk0p1` Master Block (`0x40 'MAST'`):** Datalight Reliance Nitro `v2.7.1 Build 2175BA`, **`512 B`** logical block size (`0x00000200` at offset `0x48`), **`6,512,128`** blocks (`0x00635e00` at offset `0x4c`).
 - **Mandatory `DevName`-First CLI Contract:** Passing options before `DevName` fails with status `0x10310002`:
-  - Format: `/sbin/mkfs.relfs <DevName> -B:512 -V:3 -NoConfirm` (`RC=0`)
+  - Format: `/sbin/mkfs.relfs <DevName> -B:4096 -V:3 -NoConfirm` (`RC=0`; `4096 B` logical block size matching Stock `/` & `/tmp/mnt/data`, `53 KiB` format overhead + `~2.3 MiB` / `0.26%` tail slack across 1,184 files, delivering `3.16x` write & `2.0x` read throughput vs `-B:512`)
   - Verify: `/sbin/fsck.relfs <DevName> -V:3` (`RC=0`; `-Quick` for superficial header probe)
+  - Bulk-restore mount options: `MS_NOATIME` + `trans=5020` (`VOLFULL | UMOUNT | SYNC`; NEVER `ignoresync` or `trans=0`!)
 - **Empirical Metadata Overhead (`64 MiB` loopback volume, `512 B` logical block):**
   - Fresh formatted volume: `6,656 B` (`13` blocks = `11` system + `2` root dir) out of `67,108,864 B` (`0.01%`).
   - After copying 33 real `/tmp/mnt/resources` files (`13,620,224 B` / `13.0 MiB`, 10 dirs, 3 transaction points): `34,304 B` system overhead + `6,144 B` directories = **`40,448 B` (`0.30%` of payload)**; `fsck.relfs -V:3` returned `RC=0` and read-only remount passed **33/33 MD5 bit-identical verification**.
@@ -142,7 +143,7 @@ Slot sizing scales dynamically from `p3_usable_mib`:
 3. **PID-1 Execution (With Renesas VIP SPI Keepalive):**
    - Start VIP SPI heartbeat thread (`/dev/spidev1.0`, `0x0030`) via Stock's read-only `spidev.ko` before any write.
    - Update MBR (`p1` shrunk, `p2` bit-identical, `p3` added as Linux `0x83`).
-   - Format shrunk `mmcblk0p1` with Stock `/sbin/mkfs.relfs /dev/mmcblk0p1 -B:512 -V:3 -NoConfirm`, run `/sbin/fsck.relfs /dev/mmcblk0p1 -V:3`, restore all `/tmp/mnt/resources` files, re-run `/sbin/fsck.relfs /dev/mmcblk0p1 -V:3`, and verify per-file hashes match 100% after read-only remount.
+   - Format shrunk `mmcblk0p1` with Stock `/sbin/mkfs.relfs /dev/mmcblk0p1 -B:4096 -V:3 -NoConfirm`, mount with `noatime,trans=5020` (never `ignoresync`/`trans=0`), stream-restore all `/tmp/mnt/resources` files with in-flight `.tar` SHA-256 verification, `sync` + `umount`, run full `/sbin/fsck.relfs /dev/mmcblk0p1 -V:3`, remount `ro,noatime`, and verify exact committed file count & byte totals.
    - Format `mmcblk0p3` as `ext4`, write `/mzd-boot/factory/*`, populate Slot A, and verify readback.
    - Stage Split-TOOB chainloader into unused `/dev/ffx00` tail sectors, verify readback, and atomically commit Sector 0 **last**.
 4. **100% Factory Revert (Uninstall):**

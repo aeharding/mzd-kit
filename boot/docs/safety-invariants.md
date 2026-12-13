@@ -22,7 +22,7 @@ Every invariant below is **fail-closed**: if any precondition cannot be verified
   - `new_p1_sectors <= factory.p1.sector_count`
   - `p3_sectors >= min_p3_sectors` (default `512 MiB` minimum so A/B slots + persistent state always fit safely)
 - If live `mmcblk0p1` usage leaves less than `min_p3_mib` after conservative RelFS overhead + safety margin, planning **fails closed** with a clear diagnostic and refuses installation.
-- Formatting and integrity checks must always invoke Stock binaries with `DevName` strictly before options (`/sbin/mkfs.relfs /dev/mmcblk0p1 -B:512 -V:3 -NoConfirm` and `/sbin/fsck.relfs /dev/mmcblk0p1 -V:3`) and reject any device path outside `/dev/mmcblk0p1` (or loopback test devices).
+- Formatting and integrity checks must always invoke Stock binaries with `DevName` strictly before options (`/sbin/mkfs.relfs /dev/mmcblk0p1 -B:4096 -V:3 -NoConfirm` and `/sbin/fsck.relfs /dev/mmcblk0p1 -V:3`) and reject any device path outside `/dev/mmcblk0p1` (or loopback test devices). Bulk-restore RelFS mounts must use `MS_NOATIME` + `trans=5020` (`VOLFULL | UMOUNT | SYNC`) and strictly forbid `ignoresync` or `trans=0`.
 
 ## INV-04: Sector Alignment & Bounds Checking
 - Every modified/created partition (`new_p1`, `p3`) is aligned to `align_sectors` (default `2048` sectors = `1 MiB` boundaries) while preserving `factory.p1.start_sector` intact.

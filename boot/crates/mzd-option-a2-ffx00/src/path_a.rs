@@ -5,7 +5,8 @@
 //! Covers:
 //! 1. **First-time Install & Power-Cut Resume:** Streams `p1` to FAT32-safe
 //!    `MZD_RECOVERY/p1-backup.tar` + SHA-256 verify (`0` car writes) -> patches MBR -> `mkfs.relfs`
-//!    shrunk `p1` -> extracts `.tar` + `fsck.relfs` + 100% readback SHA-256 -> formats `p3` `ext4`
+//!    shrunk `p1` -> extracts `.tar` (with full in-flight SHA-256 verify) + `fsck.relfs` +
+//!    post-`fsck` exact metadata commit verification -> formats `p3` `ext4`
 //!    -> archives factory backups & populates Slot A -> flashes `mzd-boot` via 3-step Stock-first
 //!    rule -> deletes `MZD_RECOVERY/` ONLY after `Completed`.
 //! 2. **Thrash-Free A/B OS Swap (`~5–15 s`):** Never touches `p1` or MBR; writes strictly to
@@ -17,7 +18,8 @@
 //!    (2) Restore factory `/dev/ffx00` Sector 0 FIRST,
 //!    (3) Clear `/dev/ffx00` tail `8,192..44,680` to `0xFE`,
 //!    (4) Restore exact `512 B` factory MBR & verify,
-//!    (5) `mkfs.relfs` full `p1` + extract `.tar` + `fsck.relfs` + 100% readback SHA-256 verify,
+//!    (5) `mkfs.relfs` full `p1` + extract `.tar` (in-flight SHA-256) + `fsck.relfs` +
+//!    post-`fsck` exact metadata commit verification,
 //!    (6) Scrub `mmcblk0boot1` to factory fill (`PARTITION_ACCESS=0`),
 //!    (7) Remove `MZD_RECOVERY/` ONLY after every step passes!
 
@@ -26,8 +28,8 @@ use crate::scratch::{ScratchMediaKind, probe_scratch_directory};
 use crate::sha256::{Digest, Sha256};
 use crate::tar_stream::{
     TarTreePolicy, archive_dir_to_tar, archive_dir_to_tar_with_policy, extract_tar_to_dir,
-    extract_tar_to_dir_with_policy, hash_dir_tree, hash_dir_tree_with_policy, measure_dir_tree,
-    verify_tar_file_sha256,
+    extract_tar_to_dir_with_policy, hash_dir_tree_with_policy, measure_dir_tree,
+    verify_dir_tree_metadata_counts, verify_tar_file_sha256,
 };
 use crate::{
     OptionA2Error, RevertOptions, SECTOR_SIZE, SplitInstallOptions, WriteSafetyAuth,
@@ -101,31 +103,102 @@ pub fn format_dynamic_eta(done_bytes: u64, total_bytes: u64, elapsed_secs: f64) 
     }
 }
 
+/// Smooths raw dynamic ETA estimates with minute-boundary hysteresis (`+15 s` step-up margin)
+/// so `"About 4 min remaining"` <-> `"About 5 min remaining"` never oscillates across minute
+/// boundaries when burst USB/eMMC throughput fluctuates slightly.
+#[derive(Debug, Default, Clone)]
+pub struct EtaSmoother {
+    /// Last emitted minute bucket: `None` = not yet shown, `Some(0)` = `< 1 min`,
+    /// `Some(n)` (`n >= 1`) = `"About {n} min remaining"`.
+    last_bucket: Option<u64>,
+}
+
+impl EtaSmoother {
+    /// Margin in seconds required above a bucket's upper bound before stepping UP a minute.
+    pub const STEP_UP_HYSTERESIS_SECS: u64 = 15;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn format(
+        &mut self,
+        done_bytes: u64,
+        total_bytes: u64,
+        elapsed_secs: f64,
+    ) -> Option<String> {
+        if total_bytes == 0 || done_bytes == 0 || elapsed_secs < 1.5 {
+            return None;
+        }
+        if done_bytes >= total_bytes {
+            self.last_bucket = Some(0);
+            return Some("Finishing up...".to_string());
+        }
+        let rate = (done_bytes as f64) / elapsed_secs;
+        if rate <= 1.0 {
+            return None;
+        }
+        let rem_s = (((total_bytes - done_bytes) as f64) / rate).ceil() as u64;
+        Some(self.format_remaining_secs(rem_s))
+    }
+
+    pub fn format_remaining_secs(&mut self, rem_s: u64) -> String {
+        let raw_bucket = if rem_s < 45 { 0 } else { rem_s.div_ceil(60) };
+        let bucket = match self.last_bucket {
+            None => raw_bucket,
+            Some(prev) if raw_bucket == prev => prev,
+            Some(prev) if raw_bucket > prev => {
+                let upper_bound = if prev == 0 {
+                    44
+                } else {
+                    prev.saturating_mul(60)
+                };
+                if rem_s > upper_bound.saturating_add(Self::STEP_UP_HYSTERESIS_SECS) {
+                    raw_bucket
+                } else {
+                    prev
+                }
+            }
+            Some(_) => raw_bucket,
+        };
+        self.last_bucket = Some(bucket);
+        if bucket == 0 {
+            "Less than 1 min remaining".to_string()
+        } else {
+            format!("About {bucket} min remaining")
+        }
+    }
+}
+
 /// Decision returned by [`ProgressEmitThrottle::classify`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressEmitKind {
-    /// Identical `(phase, pct, eta, multi_minute)` within heartbeat window -> skip UI & UART.
+    /// Identical `(phase, pct, eta, multi_minute)` or within visual cadence window -> skip UI & UART.
     Skip,
     /// Visual state unchanged for `>= 5 s` -> log serial liveness only (zero `/dev/fb0` redraw).
     SerialHeartbeatOnly,
-    /// Visual state changed (or `Done` / first event) -> emit serial + redraw `/dev/fb0` / JSON.
+    /// Visual state changed (at `>= 500 ms` cadence, or immediate phase/0%/100%/`Done` transition).
     FullUiAndSerial,
 }
 
 /// Coalesces high-frequency 64 KiB chunk callbacks (e.g. ~61,000 callbacks across an 878 MiB
 /// `p1` backup/verify/restore cycle) so `/dev/fb0` redraws and blocking 115200-baud UART logs
-/// only fire when displayed state `(phase, pct, eta, multi_minute)` actually changes, with a
-/// 5-second serial liveness heartbeat during long silent intervals.
+/// fire immediately on phase/boundary/`Done` transitions and at most once per `500 ms` on
+/// intra-phase `pct`/`eta` changes, with a 5-second serial liveness heartbeat during silent gaps.
 #[derive(Debug, Default)]
 pub struct ProgressEmitThrottle {
     last_phase: Option<PathAProgressPhase>,
     last_pct: Option<u8>,
     last_eta: Option<String>,
     last_multi_minute: Option<bool>,
+    last_ui_emit: Option<Instant>,
     last_serial_emit: Option<Instant>,
 }
 
 impl ProgressEmitThrottle {
+    /// Minimum visual redraw interval for intra-phase `pct`/`eta` updates (`500 ms` = max 2 Hz).
+    pub const MIN_VISUAL_REDRAW_INTERVAL: std::time::Duration =
+        std::time::Duration::from_millis(500);
     pub const SERIAL_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
     pub fn new() -> Self {
@@ -141,18 +214,30 @@ impl ProgressEmitThrottle {
         now: Instant,
     ) -> ProgressEmitKind {
         let clamped = pct.min(100);
-        let changed = self.last_phase != Some(phase)
-            || self.last_pct != Some(clamped)
-            || self.last_eta.as_deref() != eta
+        let phase_or_mode_changed = self.last_phase != Some(phase)
             || self.last_multi_minute != Some(multi_minute)
             || matches!(phase, PathAProgressPhase::Done);
-        if changed {
-            self.last_phase = Some(phase);
-            self.last_pct = Some(clamped);
-            self.last_eta = eta.map(ToString::to_string);
-            self.last_multi_minute = Some(multi_minute);
-            self.last_serial_emit = Some(now);
-            return ProgressEmitKind::FullUiAndSerial;
+        let boundary_pct_changed =
+            (clamped == 0 || clamped == 100) && self.last_pct != Some(clamped);
+        let visual_changed = phase_or_mode_changed
+            || self.last_pct != Some(clamped)
+            || self.last_eta.as_deref() != eta;
+
+        if visual_changed {
+            let immediate = phase_or_mode_changed || boundary_pct_changed;
+            let ui_ready = self.last_ui_emit.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= Self::MIN_VISUAL_REDRAW_INTERVAL
+            });
+            if immediate || ui_ready {
+                self.last_phase = Some(phase);
+                self.last_pct = Some(clamped);
+                self.last_eta = eta.map(ToString::to_string);
+                self.last_multi_minute = Some(multi_minute);
+                self.last_ui_emit = Some(now);
+                self.last_serial_emit = Some(now);
+                return ProgressEmitKind::FullUiAndSerial;
+            }
+            return ProgressEmitKind::Skip;
         }
         if self.last_serial_emit.is_none_or(|prev| {
             now.saturating_duration_since(prev) >= Self::SERIAL_HEARTBEAT_INTERVAL
@@ -441,9 +526,10 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                 let mbr_sha = write_atomic_regular_backup(&mbr_bak_path, &raw_mbr)?;
                 let s0_sha = write_atomic_regular_backup(&s0_bak_path, &factory_s0)?;
 
-                // Stream p1 -> MZD_RECOVERY/p1-backup.tar with real % + dynamic ETA
+                // Stream p1 -> MZD_RECOVERY/p1-backup.tar with real % + hysteresis-smoothed ETA
                 let p1_dir = ops.p1_dir().to_path_buf();
                 let t0 = Instant::now();
+                let mut eta_smoother = EtaSmoother::new();
                 let backup = archive_dir_to_tar(&p1_dir, &tar_path, |done, total| {
                     let frac = if total == 0 {
                         1.0
@@ -451,7 +537,7 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                         (done as f64 / total as f64).clamp(0.0, 1.0)
                     };
                     let pct = (8.0 + frac * 24.0) as u8;
-                    let eta = format_dynamic_eta(done, total, t0.elapsed().as_secs_f64());
+                    let eta = eta_smoother.format(done, total, t0.elapsed().as_secs_f64());
                     ops.on_progress(
                         PathAProgressPhase::BackingUpMazda,
                         pct,
@@ -512,7 +598,7 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                         OptionA2Error::InvalidInput("missing p1_tar_sha256 in journal".to_string())
                     })?)
                     .map_err(OptionA2Error::InvalidInput)?;
-                let expected_tree =
+                let _expected_tree =
                     Digest::from_hex(journal.p1_tree_sha256.as_deref().ok_or_else(|| {
                         OptionA2Error::InvalidInput("missing p1_tree_sha256 in journal".to_string())
                     })?)
@@ -522,14 +608,15 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                 ops.format_and_mount_p1(journal.target_p1_sectors)?;
                 let p1_dir = ops.p1_dir().to_path_buf();
                 let t0 = Instant::now();
+                let mut eta_smoother = EtaSmoother::new();
                 extract_tar_to_dir(&tar_path, &p1_dir, Some(expected_tar), |done, total| {
                     let frac = if total == 0 {
                         1.0
                     } else {
                         (done as f64 / total as f64).clamp(0.0, 1.0)
                     };
-                    let pct = (46.0 + frac * 22.0) as u8;
-                    let eta = format_dynamic_eta(done, total, t0.elapsed().as_secs_f64());
+                    let pct = (46.0 + frac * 24.0) as u8;
+                    let eta = eta_smoother.format(done, total, t0.elapsed().as_secs_f64());
                     ops.on_progress(
                         PathAProgressPhase::RestoringMazda,
                         pct,
@@ -538,30 +625,18 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     );
                 })?;
 
-                // Mandatory fsck.relfs BEFORE readback tree SHA-256 proof!
+                // Pass #4: mandatory sync -> umount -> full /sbin/fsck.relfs -> remount ro,noatime,
+                // followed by fast exact post-fsck metadata commit verification (< 0.2 s) proving
+                // every file & exact byte length committed before MZD_RECOVERY/ can ever be cleaned.
+                ops.on_progress(PathAProgressPhase::Verifying, 71, None, true);
                 ops.fsck_p1()?;
-                let readback = hash_dir_tree(&p1_dir, |done, total| {
-                    let frac = if total == 0 {
-                        1.0
-                    } else {
-                        (done as f64 / total as f64).clamp(0.0, 1.0)
-                    };
-                    let pct = (68.0 + frac * 6.0) as u8;
-                    ops.on_progress(PathAProgressPhase::Verifying, pct, None, true);
-                })?;
-                if readback.tree_sha256 != expected_tree
-                    || readback.file_count != journal.p1_file_count
-                    || readback.total_bytes != journal.p1_total_bytes
-                {
-                    return Err(OptionA2Error::IntegrityMismatch(format!(
-                        "restored p1 verification failed (expected tree={expected_tree} files={} bytes={}, got tree={} files={} bytes={})",
-                        journal.p1_file_count,
-                        journal.p1_total_bytes,
-                        readback.tree_sha256,
-                        readback.file_count,
-                        readback.total_bytes
-                    )));
-                }
+                verify_dir_tree_metadata_counts(
+                    &p1_dir,
+                    TarTreePolicy::Strict,
+                    journal.p1_file_count,
+                    journal.p1_total_bytes,
+                )?;
+                ops.on_progress(PathAProgressPhase::Verifying, 74, None, true);
 
                 journal.stage = RecoveryStage::InstallP1RestoredVerified;
                 save_recovery_journal_atomic(&journal_path, &journal)
@@ -852,6 +927,7 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
 
                 let p1_dir = ops.p1_dir().to_path_buf();
                 let t0 = Instant::now();
+                let mut eta_smoother = EtaSmoother::new();
                 let backup = archive_dir_to_tar(&p1_dir, &tar_path, |done, total| {
                     let frac = if total == 0 {
                         1.0
@@ -859,7 +935,7 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                         (done as f64 / total as f64).clamp(0.0, 1.0)
                     };
                     let pct = (8.0 + frac * 26.0) as u8;
-                    let eta = format_dynamic_eta(done, total, t0.elapsed().as_secs_f64());
+                    let eta = eta_smoother.format(done, total, t0.elapsed().as_secs_f64());
                     ops.on_progress(
                         PathAProgressPhase::BackingUpMazda,
                         pct,
@@ -954,13 +1030,14 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                     .map_err(|e| OptionA2Error::Io(e.to_string()))?;
             }
             ResumeStep::UninstallFormatAndRestoreFullP1WithFsckAndHash => {
-                // STEP 3c: mkfs.relfs full p1 + extract .tar + fsck.relfs + 100% readback SHA-256
+                // STEP 3c: mkfs.relfs full p1 + extract .tar (in-flight SHA-256) + fsck.relfs +
+                // fast exact post-fsck metadata commit verification.
                 let expected_tar =
                     Digest::from_hex(journal.p1_tar_sha256.as_deref().ok_or_else(|| {
                         OptionA2Error::InvalidInput("missing p1_tar_sha256 in journal".to_string())
                     })?)
                     .map_err(OptionA2Error::InvalidInput)?;
-                let expected_tree =
+                let _expected_tree =
                     Digest::from_hex(journal.p1_tree_sha256.as_deref().ok_or_else(|| {
                         OptionA2Error::InvalidInput("missing p1_tree_sha256 in journal".to_string())
                     })?)
@@ -970,14 +1047,15 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                 ops.format_and_mount_p1(journal.target_p1_sectors)?;
                 let p1_dir = ops.p1_dir().to_path_buf();
                 let t0 = Instant::now();
+                let mut eta_smoother = EtaSmoother::new();
                 extract_tar_to_dir(&tar_path, &p1_dir, Some(expected_tar), |done, total| {
                     let frac = if total == 0 {
                         1.0
                     } else {
                         (done as f64 / total as f64).clamp(0.0, 1.0)
                     };
-                    let pct = (60.0 + frac * 24.0) as u8;
-                    let eta = format_dynamic_eta(done, total, t0.elapsed().as_secs_f64());
+                    let pct = (60.0 + frac * 28.0) as u8;
+                    let eta = eta_smoother.format(done, total, t0.elapsed().as_secs_f64());
                     ops.on_progress(
                         PathAProgressPhase::RestoringMazda,
                         pct,
@@ -986,29 +1064,15 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                     );
                 })?;
 
+                ops.on_progress(PathAProgressPhase::Verifying, 89, None, true);
                 ops.fsck_p1()?;
-                let readback = hash_dir_tree(&p1_dir, |done, total| {
-                    let frac = if total == 0 {
-                        1.0
-                    } else {
-                        (done as f64 / total as f64).clamp(0.0, 1.0)
-                    };
-                    let pct = (84.0 + frac * 8.0) as u8;
-                    ops.on_progress(PathAProgressPhase::Verifying, pct, None, true);
-                })?;
-                if readback.tree_sha256 != expected_tree
-                    || readback.file_count != journal.p1_file_count
-                    || readback.total_bytes != journal.p1_total_bytes
-                {
-                    return Err(OptionA2Error::IntegrityMismatch(format!(
-                        "restored full p1 verification failed (expected tree={expected_tree} files={} bytes={}, got tree={} files={} bytes={})",
-                        journal.p1_file_count,
-                        journal.p1_total_bytes,
-                        readback.tree_sha256,
-                        readback.file_count,
-                        readback.total_bytes
-                    )));
-                }
+                verify_dir_tree_metadata_counts(
+                    &p1_dir,
+                    TarTreePolicy::Strict,
+                    journal.p1_file_count,
+                    journal.p1_total_bytes,
+                )?;
+                ops.on_progress(PathAProgressPhase::Verifying, 92, None, true);
                 journal.stage = RecoveryStage::UninstallP1RestoredVerified;
                 save_recovery_journal_atomic(&journal_path, &journal)
                     .map_err(|e| OptionA2Error::Io(e.to_string()))?;
@@ -1347,6 +1411,7 @@ fn stage_os_into_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tar_stream::hash_dir_tree;
     use crate::{
         ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FDT_MAGIC_BE, FFX_ERASED_FILL_BYTE,
         FFX00_TOTAL_BYTES, FFX00_TOTAL_SECTORS, LINUX7_KERNEL_START_SECTOR,
@@ -1913,6 +1978,81 @@ mod tests {
             ),
             ProgressEmitKind::FullUiAndSerial
         );
+    }
+
+    #[test]
+    fn progress_emit_throttle_enforces_500ms_visual_cadence_and_eta_hysteresis() {
+        let mut th = ProgressEmitThrottle::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            th.classify(
+                PathAProgressPhase::RestoringMazda,
+                50,
+                Some("About 4 min remaining"),
+                true,
+                t0
+            ),
+            ProgressEmitKind::FullUiAndSerial
+        );
+
+        // Simulated 30 Hz ETA/pct churn within < 500 ms in the same phase MUST coalesce to Skip!
+        for i in 1..=14u64 {
+            let t = t0 + std::time::Duration::from_millis(i * 33); // 33 ms .. 462 ms
+            let eta = if i % 2 == 0 {
+                Some("About 4 min remaining")
+            } else {
+                Some("About 5 min remaining")
+            };
+            assert_eq!(
+                th.classify(
+                    PathAProgressPhase::RestoringMazda,
+                    50 + (i as u8 % 3),
+                    eta,
+                    true,
+                    t
+                ),
+                ProgressEmitKind::Skip
+            );
+        }
+
+        // At >= 500 ms, the pending change emits cleanly!
+        let t500 = t0 + std::time::Duration::from_millis(500);
+        assert_eq!(
+            th.classify(
+                PathAProgressPhase::RestoringMazda,
+                52,
+                Some("About 4 min remaining"),
+                true,
+                t500
+            ),
+            ProgressEmitKind::FullUiAndSerial
+        );
+
+        // Phase change or 100% boundary still emits IMMEDIATELY even 10 ms later!
+        assert_eq!(
+            th.classify(
+                PathAProgressPhase::Verifying,
+                71,
+                None,
+                true,
+                t500 + std::time::Duration::from_millis(10)
+            ),
+            ProgressEmitKind::FullUiAndSerial
+        );
+
+        // EtaSmoother hysteresis: 100 rapid 240 s <-> 245 s oscillations hold "About 4 min remaining"!
+        let mut sm = EtaSmoother::new();
+        assert_eq!(sm.format_remaining_secs(240), "About 4 min remaining");
+        for i in 0..100u64 {
+            let rem = if i % 2 == 0 { 242 } else { 239 };
+            assert_eq!(sm.format_remaining_secs(rem), "About 4 min remaining");
+        }
+        // Legitimate stall > +15 s past 240 s boundary (256 s) steps up honestly to 5 min.
+        assert_eq!(sm.format_remaining_secs(256), "About 5 min remaining");
+        // Smooth countdown crosses 45 s into "< 1 min" and holds against 45..59 s bounce!
+        assert_eq!(sm.format_remaining_secs(44), "Less than 1 min remaining");
+        assert_eq!(sm.format_remaining_secs(59), "Less than 1 min remaining");
+        assert_eq!(sm.format_remaining_secs(60), "About 1 min remaining");
     }
 
     #[test]

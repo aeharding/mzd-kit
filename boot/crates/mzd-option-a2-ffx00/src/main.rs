@@ -7,8 +7,8 @@ use mzd_boot_layout::recovery::{
     load_recovery_journal,
 };
 use mzd_boot_layout::{
-    DiskGeometry, FSCK_RELFS_BIN, MKFS_RELFS_BIN, ShrinkPolicy, build_fsck_relfs_args,
-    build_mkfs_relfs_args,
+    DiskGeometry, FSCK_RELFS_BIN, MKFS_RELFS_BIN, RELFS_BULK_RESTORE_MOUNT_OPTS, ShrinkPolicy,
+    build_fsck_relfs_args, build_mkfs_relfs_args, validate_relfs_mount_opts,
 };
 #[cfg(target_os = "linux")]
 use option_a2_ffx00::blkpg;
@@ -1082,11 +1082,16 @@ impl PathAOps for StockPathAOps {
         run_checked_cmd(MKFS_RELFS_BIN, &mkfs_args, "mkfs.relfs")?;
         fs::create_dir_all(&self.p1_dir)
             .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", self.p1_dir.display())))?;
+        validate_relfs_mount_opts(RELFS_BULK_RESTORE_MOUNT_OPTS)
+            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+        let mount_opts = format!("noatime,{RELFS_BULK_RESTORE_MOUNT_OPTS}");
         run_checked_cmd(
             "mount",
             &[
                 "-t".to_string(),
                 "relfs".to_string(),
+                "-o".to_string(),
+                mount_opts,
                 dev_str.into_owned(),
                 self.p1_dir.to_string_lossy().into_owned(),
             ],
@@ -1110,7 +1115,7 @@ impl PathAOps for StockPathAOps {
                 "-t".to_string(),
                 "relfs".to_string(),
                 "-o".to_string(),
-                "ro".to_string(),
+                "ro,noatime".to_string(),
                 dev_str.into_owned(),
                 self.p1_dir.to_string_lossy().into_owned(),
             ],

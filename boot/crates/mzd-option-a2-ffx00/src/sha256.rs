@@ -173,10 +173,9 @@ impl Sha256 {
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let blk: [u8; 64] = data[..64].try_into().unwrap();
-            self.compress(&blk);
-            data = &data[64..];
+        while let Some((blk, rest)) = data.split_first_chunk::<64>() {
+            self.compress(blk);
+            data = rest;
         }
         if !data.is_empty() {
             self.buf[..data.len()].copy_from_slice(data);

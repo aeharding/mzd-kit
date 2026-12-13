@@ -2306,3 +2306,42 @@ fn cli_path_a_swap_and_pid1_env_support_fat32_rootfs_tar_with_sha256() {
         } if rootfs_rel == "rootfs.tar" && d == rep.tar_sha256
     ));
 }
+
+#[test]
+fn relfs_fastpath_uses_4k_blocks_trans_5020_and_forbids_ignoresync_or_trans_zero() {
+    use mzd_boot_layout::{
+        RELFS_BULK_RESTORE_MOUNT_OPTS, RELFS_LOGICAL_BLOCK_SIZE, build_mkfs_relfs_args,
+        validate_relfs_mount_opts,
+    };
+
+    assert_eq!(RELFS_LOGICAL_BLOCK_SIZE, 4096);
+    assert_eq!(
+        build_mkfs_relfs_args("/dev/mmcblk0p1").unwrap(),
+        vec!["/dev/mmcblk0p1", "-B:4096", "-V:3", "-NoConfirm"]
+    );
+    assert_eq!(RELFS_BULK_RESTORE_MOUNT_OPTS, "trans=5020");
+    assert!(validate_relfs_mount_opts(RELFS_BULK_RESTORE_MOUNT_OPTS).is_ok());
+    assert!(validate_relfs_mount_opts("ignoresync").is_err());
+    assert!(validate_relfs_mount_opts("noatime,ignoresync").is_err());
+    assert!(validate_relfs_mount_opts("trans=0").is_err());
+    assert!(validate_relfs_mount_opts("noatime,trans=0").is_err());
+
+    // Source-level negative guard: PID-1 helper and CLI must never pass `ignoresync` or `trans=0`.
+    let pid1_src = include_str!("../src/pid1_helper.rs");
+    let main_src = include_str!("../src/main.rs");
+    for (name, src) in [("pid1_helper.rs", pid1_src), ("main.rs", main_src)] {
+        assert!(
+            !src.to_ascii_lowercase().contains("ignoresync"),
+            "{name} must never reference forbidden relfs `ignoresync` option"
+        );
+        assert!(
+            !src.to_ascii_lowercase().contains("trans=0"),
+            "{name} must never reference forbidden relfs `trans=0` option"
+        );
+        assert!(
+            src.contains("RELFS_BULK_RESTORE_MOUNT_OPTS")
+                && src.contains("validate_relfs_mount_opts"),
+            "{name} must mount RelFS bulk restore via validated RELFS_BULK_RESTORE_MOUNT_OPTS"
+        );
+    }
+}

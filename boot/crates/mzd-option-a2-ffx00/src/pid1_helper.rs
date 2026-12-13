@@ -52,7 +52,10 @@ use mzd_boot_layout::recovery::{
     load_recovery_journal,
 };
 #[cfg(target_os = "linux")]
-use mzd_boot_layout::{DiskGeometry, ShrinkPolicy, build_fsck_relfs_args, build_mkfs_relfs_args};
+use mzd_boot_layout::{
+    DiskGeometry, RELFS_BULK_RESTORE_MOUNT_OPTS, ShrinkPolicy, build_fsck_relfs_args,
+    build_mkfs_relfs_args, validate_relfs_mount_opts,
+};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -1578,18 +1581,19 @@ mod linux_sys {
         LVDS_DESER_HDCP_OFF_CMD, LVDS_NORMAL_MODE_CMD, LVDS_PWRDWN_ALIAS, LVDS_PWRDWN_GPIO,
         LVDS_SER_HDCP_OFF_CMD, MIN_SCRATCH_FREE_BYTES, MzdBootPayloadSpec, OptionA2Error,
         PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions, ProgressEmitKind,
-        ProgressEmitThrottle, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation,
-        RecoveryStage, RootfsSource, ScratchMediaKind, ShrinkPolicy, SlotBootMode,
-        SlotOsInstallSpec, USB_HOST1_PWR_ALIAS, USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIAS,
-        USB_OTG_PWR_GPIO, USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS,
-        VIP_FRAME_LEN, VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
-        VipKeepaliveStats, VipLinkMini, WriteSafetyAuth, blkpg, build_fsck_relfs_args,
-        build_mkfs_ext4_args, build_mkfs_relfs_args, encode_lvds_brightness_cmd,
-        execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
-        load_recovery_journal, parse_elf_pt_interp, probe_scratch_directory,
-        resolve_ext4_module_paths, resolve_mmc_module_paths, resolve_modules_dep_chain,
-        resolve_relfs_module_paths, resolve_spidev_module_path, resolve_sysfs_gpio_dir,
-        resolve_under_root, validate_vip_spi_dev,
+        ProgressEmitThrottle, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
+        RELFS_BULK_RESTORE_MOUNT_OPTS, RecoveryOperation, RecoveryStage, RootfsSource,
+        ScratchMediaKind, ShrinkPolicy, SlotBootMode, SlotOsInstallSpec, USB_HOST1_PWR_ALIAS,
+        USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIAS, USB_OTG_PWR_GPIO,
+        USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS, VIP_FRAME_LEN,
+        VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ, VipKeepaliveStats, VipLinkMini,
+        WriteSafetyAuth, blkpg, build_fsck_relfs_args, build_mkfs_ext4_args, build_mkfs_relfs_args,
+        encode_lvds_brightness_cmd, execute_path_a_install_or_resume,
+        execute_path_a_uninstall_or_resume, load_recovery_journal, parse_elf_pt_interp,
+        probe_scratch_directory, resolve_ext4_module_paths, resolve_mmc_module_paths,
+        resolve_modules_dep_chain, resolve_relfs_module_paths, resolve_spidev_module_path,
+        resolve_sysfs_gpio_dir, resolve_under_root, validate_relfs_mount_opts,
+        validate_vip_spi_dev,
     };
     use std::ffi::{CString, c_char, c_int, c_long, c_ulong, c_void};
     use std::fs::{File, OpenOptions};
@@ -2527,7 +2531,16 @@ mod linux_sys {
                 tools.run_tool(&["/sbin/mkfs.relfs"], &mkfs_args, "pid1-mkfs.relfs")?;
             }
             let _ = std::fs::create_dir_all(&self.p1_dir);
-            mount_fs("/dev/mmcblk0p1", &p1_str, "relfs", 0, "").map_err(OptionA2Error::Io)
+            validate_relfs_mount_opts(RELFS_BULK_RESTORE_MOUNT_OPTS)
+                .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+            mount_fs(
+                "/dev/mmcblk0p1",
+                &p1_str,
+                "relfs",
+                MS_NOATIME,
+                RELFS_BULK_RESTORE_MOUNT_OPTS,
+            )
+            .map_err(OptionA2Error::Io)
         }
 
         fn fsck_p1(&mut self) -> Result<(), OptionA2Error> {
