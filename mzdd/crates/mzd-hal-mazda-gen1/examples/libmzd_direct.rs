@@ -19,7 +19,10 @@
 //!
 //! NEVER pass `--live` while `mzdd` is running — hardware buses strictly require a single writer.
 
+#[cfg(target_os = "linux")]
+use mzd_hal_mazda_gen1::core::engine::EngineStepOutput;
 use mzd_hal_mazda_gen1::core::engine::{EngineConfig, MzdCoreEngine};
+use mzd_hal_mazda_gen1::core::power::ACC_OFF_DEBOUNCE_MS;
 use mzd_hal_mazda_gen1::core::reverse::DualSourceReverse;
 use mzd_hal_mazda_gen1::lvds_uart::{decode_touch_frame, encode_brightness_cmd};
 use mzd_hal_mazda_gen1::protocol::{HalEvent, HEALTHY_FILE};
@@ -29,7 +32,8 @@ use mzd_hal_mazda_gen1::sdlp::{
 use mzd_hal_mazda_gen1::vip::{
     encode_hw_command, VipFrame, VipLinkState, VipMessage, VipSpiFramer,
     MSG_ENGINE_VEHICLE_THROTTLE, MSG_EPAS_CONTROL, MSG_GCC_TELEMETRY, MSG_GPIO_STATUS,
-    MSG_HEC_MULTI_SWITCH_FUEL, MSG_POWERTRAIN_DATA, MSG_SYS_HELLO, MSG_WHEEL_SPEED,
+    MSG_HEC_MULTI_SWITCH_FUEL, MSG_POWERTRAIN_DATA, MSG_SYS_HELLO, MSG_SYS_POWER_STATE,
+    MSG_WHEEL_SPEED,
 };
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -197,7 +201,16 @@ fn run_portable_self_test() {
     assert_eq!(rds_groups.len(), 1);
     let _ = engine.on_rds_groups(&rds_groups);
 
-    // 6. Demonstrate atomic healthy settle marker in a scratch directory.
+    // 6. Verify ACC-OFF crank-sag debounce emits HalEvent::ShutdownRequested inside engine.tick().
+    let acc_off_evs = vip_link.handle_rx(VipMessage::new(MSG_SYS_POWER_STATE, &[0x02]), now_ms);
+    let _ = engine.on_bus_events(&acc_off_evs, now_ms);
+    let shutdown_tick = engine.tick(now_ms + ACC_OFF_DEBOUNCE_MS);
+    assert!(shutdown_tick
+        .hal_events
+        .iter()
+        .any(|e| matches!(e, HalEvent::ShutdownRequested { .. })));
+
+    // 7. Demonstrate atomic healthy settle marker in a scratch directory.
     let tmp_run = std::env::temp_dir().join(format!("libmzd-direct-{}", std::process::id()));
     settle_healthy_marker(&tmp_run).expect("write healthy marker");
     let content = fs::read_to_string(tmp_run.join(HEALTHY_FILE)).expect("read healthy marker");
@@ -218,14 +231,50 @@ fn run_portable_self_test() {
 }
 
 #[cfg(target_os = "linux")]
+fn apply_step_output(
+    step: EngineStepOutput,
+    framer: &mut VipSpiFramer,
+    lvds: &mut Option<mzd_hal_mazda_gen1::lvds_uart::linux::LvdsUart>,
+    powerdown_sent: &mut bool,
+) {
+    use mzd_hal_mazda_gen1::vip::MSG_MAP_POWERDOWN_READY;
+
+    for cmd in step.bus_tx {
+        framer.enqueue(encode_hw_command(cmd));
+    }
+    if let Some(disp) = lvds.as_mut() {
+        if step.lvds_wake_requested {
+            disp.send_cold_wake();
+        }
+        if let Some(pwm) = step.desired_pwm {
+            let _ = disp.set_brightness(pwm);
+        }
+    }
+    for ev in step.hal_events {
+        match ev {
+            HalEvent::Power { acc_on: true, .. } => {
+                *powerdown_sent = false;
+            }
+            HalEvent::ShutdownRequested { .. } if !*powerdown_sent => {
+                // `PowerSupervisor` emits `ShutdownRequested` inside `engine.tick(now_ms)` after the
+                // 6 s ACC-OFF crank-sag debounce (or 30 s prewake timeout). Flush persistent state
+                // within 250 ms, then tell VIP we are ready for powerdown.
+                *powerdown_sent = true;
+                framer.enqueue(VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, true));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_live_mazda_gen1() -> io::Result<()> {
     use mzd_hal_mazda_gen1::linux_hw::{LinuxReverseGpio, Rs485RdsPort};
     use mzd_hal_mazda_gen1::lvds_uart::{linux::LvdsUart, LVDS_UART_DEV};
     use mzd_hal_mazda_gen1::protocol::DEFAULT_RUN_DIR;
     use mzd_hal_mazda_gen1::vip::{
         linux::{probe_acc_on, VipSpiBus, WdiKicker},
-        ATOD_BATTERY_CHANNEL, MSG_ATOD_REQUEST_1, MSG_HB_RESP, MSG_MAP_POWERDOWN_READY,
-        VIP_IRQ_GPIO, VIP_SPI_DEV,
+        ATOD_BATTERY_CHANNEL, MSG_ATOD_REQUEST_1, MSG_HB_RESP, VIP_IRQ_GPIO, VIP_SPI_DEV,
     };
     use std::time::{Duration, Instant};
 
@@ -241,6 +290,9 @@ fn run_live_mazda_gen1() -> io::Result<()> {
     let mut vip_bus = VipSpiBus::open(VIP_SPI_DEV, VIP_IRQ_GPIO)
         .map_err(|e| io::Error::other(format!("open VIP SPI {VIP_SPI_DEV}: {e}")))?;
     let mut lvds = LvdsUart::open(LVDS_UART_DEV).ok();
+    // On cold boot with a DRM/KMS compositor, the Mazda3 Display MCU ignores `send_cold_wake()`
+    // and brightness PWM frames sent before `drmModeSetCrtc` establishes LVDS pixel-clock lock:
+    // invoke `send_cold_wake()` + `set_brightness()` *after* your initial KMS modeset / Frame 0 flip.
     if let Some(ref mut disp) = lvds {
         disp.send_cold_wake();
         let _ = disp.set_brightness(engine.effective_lvds_pwm());
@@ -260,6 +312,7 @@ fn run_live_mazda_gen1() -> io::Result<()> {
     let mut last_rev = rev_gpio.poll();
     let mut touch_seq = 0u32;
     let mut rds_buf = Vec::with_capacity(8);
+    let mut powerdown_sent = false;
 
     loop {
         let now_ms = started.elapsed().as_millis() as u64;
@@ -272,12 +325,7 @@ fn run_live_mazda_gen1() -> io::Result<()> {
         if cur_rev != last_rev {
             last_rev = cur_rev;
             let step = engine.on_gpio43_edge(cur_rev, now_ms);
-            for cmd in step.bus_tx {
-                framer.enqueue(encode_hw_command(cmd));
-            }
-            if let (Some(pwm), Some(disp)) = (step.desired_pwm, lvds.as_mut()) {
-                let _ = disp.set_brightness(pwm);
-            }
+            apply_step_output(step, &mut framer, &mut lvds, &mut powerdown_sent);
         }
 
         // Periodic 900 ms VIP heartbeat (0x0030) and 5 s ATOD channel-3 battery poll (0x0080 [0x03]).
@@ -303,29 +351,20 @@ fn run_live_mazda_gen1() -> io::Result<()> {
                         framer.enqueue(reply);
                     }
                     let step = engine.on_bus_events(&bus_evs, now_ms);
-                    for cmd in step.bus_tx {
-                        framer.enqueue(encode_hw_command(cmd));
-                    }
-                    if let (Some(pwm), Some(disp)) = (step.desired_pwm, lvds.as_mut()) {
-                        let _ = disp.set_brightness(pwm);
-                    }
-                    for ev in step.hal_events {
-                        if matches!(ev, HalEvent::ShutdownRequested { .. }) {
-                            // Flush your OS state within 250 ms, then tell VIP we are ready for powerdown.
-                            framer.enqueue(VipMessage::ascii_bool(MSG_MAP_POWERDOWN_READY, true));
-                        }
-                    }
+                    apply_step_output(step, &mut framer, &mut lvds, &mut powerdown_sent);
                 }
             }
         }
 
         // Poll 7" LVDS touch controller & optional UART5 RS-485 RDS-TMC stream.
-        if let Some(ref mut disp) = lvds {
-            if let Some(batch) = disp.poll_touch_frame(now_ms as u32, &mut touch_seq) {
-                for ev in batch.as_slice() {
-                    let mut step = mzd_hal_mazda_gen1::core::engine::EngineStepOutput::default();
-                    engine.process_input(*ev, now_ms, &mut step);
-                }
+        let touch_batch = lvds
+            .as_mut()
+            .and_then(|disp| disp.poll_touch_frame(now_ms as u32, &mut touch_seq));
+        if let Some(batch) = touch_batch {
+            for ev in batch.as_slice() {
+                let mut step = EngineStepOutput::default();
+                engine.process_input(*ev, now_ms, &mut step);
+                apply_step_output(step, &mut framer, &mut lvds, &mut powerdown_sent);
             }
         }
         if let Some(ref mut rds) = rds_port {
@@ -334,14 +373,9 @@ fn run_live_mazda_gen1() -> io::Result<()> {
             }
         }
 
-        // Advance deterministic timers (VIP reverse debounce, ACC-OFF quiesce, backlight scrim).
+        // Advance deterministic timers (VIP reverse debounce, ACC-OFF 6 s quiesce -> ShutdownRequested, backlight scrim).
         let tick = engine.tick(now_ms);
-        for cmd in tick.bus_tx {
-            framer.enqueue(encode_hw_command(cmd));
-        }
-        if let (Some(pwm), Some(disp)) = (tick.desired_pwm, lvds.as_mut()) {
-            let _ = disp.set_brightness(pwm);
-        }
+        apply_step_output(tick, &mut framer, &mut lvds, &mut powerdown_sent);
     }
 }
 
