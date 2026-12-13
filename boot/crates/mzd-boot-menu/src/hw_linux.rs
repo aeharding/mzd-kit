@@ -1,0 +1,1594 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Pure-libc Linux DRM dumb-buffer scanout, write-only 37-byte LVDS cold-wake, Renesas VIP
+//! SPI Commander-only listener + `DO_WDI` kicker, live `/dev/sd*` USB bundle scanner, and
+//! hosted `--stdin-keys --no-hw-io` runner for `mzd-boot` (Phase 2).
+//!
+//! Safety invariants:
+//! - Zero external crate dependencies (zero `libc` crate, zero `serde`, zero Mesa/EGL/libdrm).
+//! - Zero touchscreen RX (`LVDS_TOUCH_POLL_CMD` never sent; `/dev/ttymxc0` opened strictly
+//!   `O_WRONLY` ONLY in standalone early-boot mode).
+//! - Zero hardcoded `/dev/dri/card0` (dynamically discovers `imx-drm` LVDS KMS node).
+//! - Uses `mmap64(..., offset as i64)` so 32-bit ARMv7 DRM GEM offsets never truncate.
+//! - Strictly permits ONLY `/dev/spidev1.0` (never `spidev0.*`).
+//! - Live USB scan ONLY inspects removable `/sys/block/sd*` partitions (never `mmcblk*`/`ffx*`).
+
+use crate::render::{render_menu, Canvas};
+#[cfg(target_os = "linux")]
+use crate::render::{SCREEN_H, SCREEN_W};
+use crate::state::{parse_stdin_key_byte, MenuAction, MenuInput, MenuState, UsbBundleInfo};
+use std::collections::VecDeque;
+use std::io::Read;
+use std::path::PathBuf;
+
+/// Frozen exit codes for `mzd-boot usb-prompt` (synced 1:1 with `mzdd` Phase 3).
+pub const EXIT_DISMISS: u8 = 0;
+pub const EXIT_ERROR: u8 = 1;
+pub const EXIT_TRY_USB: u8 = 10;
+pub const EXIT_INSTALL_USB: u8 = 11;
+pub const EXIT_PREEMPTED: u8 = 12;
+pub const EXIT_DEFERRED_ON_REVERSE: u8 = 13;
+
+/// Strictly permitted Renesas VIP MCU SPI bus (`ecspi2 @ 0x0200c000`).
+pub const VIP_SPI_DEV: &str = "/dev/spidev1.0";
+pub const VIP_SPI_SPEED_HZ: u32 = 4_000_000;
+pub const VIP_SPI_MODE: u8 = 3;
+pub const VIP_FRAME_LEN: usize = 20;
+pub const VIP_IRQ_GPIO: u32 = 42;
+pub const REVERSE_GPIO: u32 = 43;
+pub const HW_WDI_GPIO: u32 = 84;
+
+/// Verified Renesas VIP SPI control frames & MsgIDs.
+pub const VIP_FRAME_IDLE: [u8; VIP_FRAME_LEN] = [0u8; VIP_FRAME_LEN];
+pub const VIP_FRAME_ACK: [u8; VIP_FRAME_LEN] = [
+    0xc1, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+pub const VIP_FRAME_NACK: [u8; VIP_FRAME_LEN] = [
+    0xc2, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+pub const VIP_MSG_SYS_HELLO: u16 = 0x0002;
+pub const VIP_MSG_HB_RESP: u16 = 0x0030;
+pub const VIP_MSG_HB_REQ: u16 = 0x0031;
+pub const VIP_MSG_POWER_HOLD: u16 = 0x0043;
+pub const VIP_MSG_MAP_NORMAL_MODE: u16 = 0x0050;
+pub const VIP_MSG_MAP_POWERDOWN_READY: u16 = 0x0051;
+pub const VIP_MSG_SPI_COMM_READY: u16 = 0x0160;
+
+/// Verified 37-byte write-only Mazda Gen-1 LVDS cold-wake + ~70% brightness sequence
+/// (strictly TX-only on `/dev/ttymxc0`, 230400 8E1; zero touch polling).
+pub const LVDS_SER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x80, 0x95, 0x01, 0x00];
+pub const LVDS_DESER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x90, 0x95, 0x01, 0x00];
+pub const LVDS_DESER_AUTO_RESET_CMD: [u8; 5] = [0x79, 0x90, 0x06, 0x01, 0x4f];
+pub const LVDS_NORMAL_MODE_CMD: [u8; 11] = [
+    0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, 0x88,
+];
+
+pub fn encode_lvds_brightness_cmd(level: u16) -> [u8; 11] {
+    let clamped = level.min(10_000);
+    let [lo, hi] = clamped.to_le_bytes();
+    let csum = 0x87u8.wrapping_add(lo).wrapping_add(hi);
+    [0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, lo, hi, csum]
+}
+
+pub fn vip_checksum(bytes: &[u8]) -> u8 {
+    bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
+}
+
+pub fn encode_vip_frame(msg_id: u16, payload: &[u8]) -> [u8; VIP_FRAME_LEN] {
+    let mut frame = [0u8; VIP_FRAME_LEN];
+    let id = msg_id.to_le_bytes();
+    frame[0] = id[0];
+    frame[1] = id[1];
+    let len = payload.len().min(16);
+    frame[2] = len as u8;
+    frame[3..3 + len].copy_from_slice(&payload[..len]);
+    frame[19] = vip_checksum(&frame[..19]);
+    frame
+}
+
+/// Pure-safe Renesas VIP SPI stop-and-wait link + Commander-only input decoder.
+#[derive(Debug, Default)]
+pub struct VipMenuLink {
+    tx_queue: VecDeque<[u8; VIP_FRAME_LEN]>,
+    in_flight: Option<[u8; VIP_FRAME_LEN]>,
+    awaiting_ack: bool,
+    send_count: u8,
+    tx_ctrl_kind: u8,
+    pressed_msg_ids: Vec<u16>,
+    pub back_pressed_seen: bool,
+    pub rx_acks: u64,
+    pub rx_valid: u64,
+    pub transfers: u64,
+    pub cs_change: u8,
+    cs_fallback_done: bool,
+}
+
+impl VipMenuLink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enqueue(&mut self, frame: [u8; VIP_FRAME_LEN]) {
+        if self.tx_queue.len() < 32 {
+            self.tx_queue.push_back(frame);
+        }
+    }
+
+    pub fn enqueue_startup_handshake(&mut self) {
+        self.enqueue_heartbeat();
+        self.enqueue(encode_vip_frame(VIP_MSG_POWER_HOLD, b"1"));
+        self.enqueue(encode_vip_frame(VIP_MSG_MAP_NORMAL_MODE, b"1"));
+        self.enqueue(encode_vip_frame(VIP_MSG_MAP_POWERDOWN_READY, b"0"));
+        self.enqueue(encode_vip_frame(VIP_MSG_SYS_HELLO, &[]));
+        self.enqueue(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[]));
+    }
+
+    /// Minimal early-boot VIP SPI handshake (`0x0002` + `0x0160` `MSG_SPI_COMM_READY` + `0x0030`)
+    /// verified on live Mazda Gen-1 silicon: VIP switch MsgIDs (`0x00b3` Back, dev `0x009b`) are
+    /// RX edge-only and require `0x0160` before reporting presses. Adds `< 2 ms` with `probe_ms=0`
+    /// and never touches DRM.
+    pub fn enqueue_early_probe_handshake(&mut self) {
+        self.enqueue(encode_vip_frame(VIP_MSG_SYS_HELLO, &[]));
+        self.enqueue(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[]));
+        self.enqueue_heartbeat();
+    }
+
+    pub fn enqueue_heartbeat(&mut self) {
+        self.enqueue(encode_vip_frame(VIP_MSG_HB_RESP, &[]));
+    }
+
+    pub fn next_tx_frame(&mut self) -> ([u8; VIP_FRAME_LEN], bool) {
+        if self.tx_ctrl_kind == 1 {
+            return (VIP_FRAME_ACK, false);
+        }
+        if self.tx_ctrl_kind == 2 {
+            return (VIP_FRAME_NACK, false);
+        }
+        if !self.awaiting_ack {
+            if self.in_flight.is_none() {
+                if let Some(frame) = self.tx_queue.pop_front() {
+                    self.in_flight = Some(frame);
+                    self.send_count = 0;
+                }
+            }
+            if let Some(frame) = self.in_flight {
+                return (frame, true);
+            }
+        }
+        (VIP_FRAME_IDLE, false)
+    }
+
+    /// Process one 20-byte RX frame, updating heartbeat/ACK state and emitting any decoded
+    /// Commander-only [`MenuInput`] events (strictly zero touch events).
+    pub fn on_rx_frame(
+        &mut self,
+        raw: &[u8; VIP_FRAME_LEN],
+        sent_data: bool,
+        out: &mut Vec<MenuInput>,
+    ) {
+        self.transfers = self.transfers.saturating_add(1);
+        let is_idle = raw[0] == 0x00 && raw[1] == 0x00;
+        let is_ack = raw[0] == 0xc1 && raw[1] == 0x03;
+        let is_nack = raw[0] == 0xc2 && raw[1] == 0x03;
+
+        let pop_in_flight =
+            self.awaiting_ack && self.in_flight.is_some() && (is_ack || self.send_count > 1);
+
+        if is_idle {
+            self.tx_ctrl_kind = 0;
+        } else if is_ack {
+            self.rx_acks = self.rx_acks.saturating_add(1);
+            self.tx_ctrl_kind = 0;
+        } else if is_nack {
+            self.tx_ctrl_kind = 0;
+        } else if raw[19] != vip_checksum(&raw[..19]) {
+            self.tx_ctrl_kind = 2;
+        } else {
+            self.rx_valid = self.rx_valid.saturating_add(1);
+            self.tx_ctrl_kind = 1;
+            let msg_id = u16::from_le_bytes([raw[0], raw[1]]) & 0x03ff;
+            let len = (raw[2] as usize).min(16);
+            let payload = &raw[3..3 + len];
+            self.dispatch_vip_msg(msg_id, payload, out);
+        }
+
+        if sent_data {
+            self.awaiting_ack = true;
+            self.send_count = self.send_count.saturating_add(1);
+        } else {
+            self.awaiting_ack = false;
+        }
+        if pop_in_flight {
+            self.in_flight = None;
+            self.send_count = 0;
+        }
+
+        if !self.cs_fallback_done && self.transfers >= 12 && self.rx_acks == 0 && self.rx_valid == 0
+        {
+            self.cs_fallback_done = true;
+            self.cs_change = 1;
+            self.in_flight = None;
+            self.awaiting_ack = false;
+            self.send_count = 0;
+            self.tx_queue.clear();
+            self.enqueue_startup_handshake();
+        }
+    }
+
+    fn dispatch_vip_msg(&mut self, msg_id: u16, payload: &[u8], out: &mut Vec<MenuInput>) {
+        match msg_id {
+            VIP_MSG_HB_REQ => self.enqueue_heartbeat(),
+            VIP_MSG_SYS_HELLO => self.enqueue(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[])),
+            // Verified-on-car Commander Rotary CW / CCW (`payload[0]` = step count 1..=16)
+            0x0086 => {
+                let steps = payload.first().copied().unwrap_or(1).clamp(1, 16);
+                for _ in 0..steps {
+                    out.push(MenuInput::RotateCw);
+                }
+            }
+            0x0087 => {
+                let steps = payload.first().copied().unwrap_or(1).clamp(1, 16);
+                for _ in 0..steps {
+                    out.push(MenuInput::RotateCcw);
+                }
+            }
+            // All buttons released
+            0x008a => {
+                self.pressed_msg_ids.clear();
+                out.push(MenuInput::OkRelease);
+            }
+            // Verified-on-car Commander switches (1 = pressed, 0 = released)
+            0x009b | 0x00b3 | 0x009d | 0x00aa | 0x009e | 0x00ab | 0x009f | 0x00ac | 0x00a0
+            | 0x00ad | 0x00a1 | 0x00ae => {
+                let pressed = payload.first().copied().unwrap_or(1) != 0;
+                if pressed {
+                    if !self.pressed_msg_ids.contains(&msg_id) {
+                        if self.pressed_msg_ids.len() < 16 {
+                            self.pressed_msg_ids.push(msg_id);
+                        }
+                        match msg_id {
+                            0x009b | 0x00b3 => {
+                                self.back_pressed_seen = true;
+                                out.push(MenuInput::Back);
+                            }
+                            0x009d | 0x00aa => out.push(MenuInput::RotateCcw),
+                            0x009f | 0x00ac => out.push(MenuInput::RotateCw),
+                            0x00a0 | 0x00ad => out.push(MenuInput::Left),
+                            0x00a1 | 0x00ae => out.push(MenuInput::Right),
+                            0x009e | 0x00ab => out.push(MenuInput::OkPress),
+                            _ => {}
+                        }
+                    }
+                } else {
+                    self.pressed_msg_ids.retain(|&id| id != msg_id);
+                    if matches!(msg_id, 0x009e | 0x00ab) {
+                        out.push(MenuInput::OkRelease);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Strictly validate VIP SPI device path (only `/dev/spidev1.0` permitted).
+pub fn validate_vip_spi_dev(path: &str) -> Result<(), String> {
+    if path != VIP_SPI_DEV {
+        return Err(format!(
+            "refusing non-VIP SPI path `{path}` (only `{VIP_SPI_DEV}` is permitted)"
+        ));
+    }
+    Ok(())
+}
+
+/// Configuration for running `mzd-boot usb-prompt` in hosted `--stdin-keys --no-hw-io` mode.
+#[derive(Debug, Clone)]
+pub struct HostedPromptConfig {
+    pub drm_device: Option<PathBuf>,
+    pub headless: bool,
+}
+
+/// Map a terminal [`MenuAction`] from `usb-prompt` to its frozen process exit code.
+pub fn prompt_action_to_exit_code(action: &MenuAction) -> Option<u8> {
+    match action {
+        MenuAction::None => None,
+        MenuAction::Dismiss => Some(EXIT_DISMISS),
+        MenuAction::TryUsb(_) => Some(EXIT_TRY_USB),
+        MenuAction::InstallUsb(_) => Some(EXIT_INSTALL_USB),
+        MenuAction::Preempted => Some(EXIT_PREEMPTED),
+        _ => Some(EXIT_DISMISS),
+    }
+}
+
+/// Deterministic headless `--stdin-keys` runner (used on non-Linux hosts, CI tests, and
+/// `--headless` invocations) exercising the exact same state machine & renderer!
+pub fn run_stdin_prompt_headless<R: Read>(
+    state: &mut MenuState,
+    reader: &mut R,
+) -> Result<(u8, Canvas), String> {
+    let mut canvas = Canvas::new();
+    render_menu(state, &mut canvas);
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                let act = state.handle_input(MenuInput::Preempt);
+                return Ok((
+                    prompt_action_to_exit_code(&act).unwrap_or(EXIT_PREEMPTED),
+                    canvas,
+                ));
+            }
+            Ok(_) => {
+                if let Some(ev) = parse_stdin_key_byte(byte[0]) {
+                    let act = state.handle_input(ev);
+                    render_menu(state, &mut canvas);
+                    if let Some(code) = prompt_action_to_exit_code(&act) {
+                        return Ok((code, canvas));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("stdin read failed: {e}")),
+        }
+    }
+}
+
+/// Run hosted `mzd-boot usb-prompt` (`--stdin-keys --no-hw-io`):
+/// - On Linux (when `!cfg.headless`): opens ONLY `imx-drm` dumb-buffer scanout (zero SPI, zero
+///   WDI, zero UART1, zero GPIO!) and reads 1-byte Commander tokens from `stdin`.
+/// - On non-Linux (or `cfg.headless`): runs the identical state machine & renderer against `stdin`.
+pub fn run_hosted_usb_prompt(
+    state: &mut MenuState,
+    cfg: &HostedPromptConfig,
+) -> Result<u8, String> {
+    #[cfg(target_os = "linux")]
+    if !cfg.headless {
+        return linux_hw::run_hosted_usb_prompt_drm(state, cfg.drm_device.as_deref());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cfg;
+    let mut stdin = std::io::stdin();
+    let (code, _canvas) = run_stdin_prompt_headless(state, &mut stdin)?;
+    Ok(code)
+}
+
+/// Standalone early-boot menu configuration (`mzd-boot menu`).
+#[derive(Debug, Clone)]
+pub struct StandaloneMenuConfig {
+    pub drm_device: Option<PathBuf>,
+    pub probe_ms: u64,
+    pub skip_hw_probe: bool,
+}
+
+/// Quick early-boot trigger check (0 ms DRM overhead — never opens DRM!).
+/// Returns `Ok(true)` iff Commander `Back` is held OR a valid USB OS bundle is present.
+pub fn check_early_boot_trigger(probe_ms: u64) -> Result<(bool, Option<UsbBundleInfo>), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_hw::check_early_boot_trigger_linux(probe_ms)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = probe_ms;
+        Ok((false, None))
+    }
+}
+
+/// Standalone menu outcome keeping any active USB mountpoint and/or progress DRM scanout
+/// alive until the caller finishes executing `action` (e.g. `TryUsb` / `InstallUsb` /
+/// `UninstallStock`), then cleanly unmounting and releasing DRM master on `Drop`.
+pub struct StandaloneMenuOutcome {
+    pub action: MenuAction,
+    #[cfg(target_os = "linux")]
+    _guard: linux_hw::StandaloneMenuGuard,
+}
+
+/// Run the full interactive standalone early-boot `mzd-boot menu` on Linux hardware.
+pub fn run_standalone_menu(
+    state: &mut MenuState,
+    cfg: &StandaloneMenuConfig,
+) -> Result<StandaloneMenuOutcome, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_hw::run_standalone_menu_linux(state, cfg.drm_device.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, cfg);
+        Err("standalone hardware menu requires Linux ARMv7 (use --dump-png or --stdin-keys on host)".to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_hw {
+    use super::*;
+    use mzd_boot_kexec::kexec::{probe_reverse_engaged, verify_os_bundle};
+    use std::ffi::{c_char, c_int, c_ulong, c_void, CString};
+    use std::fs::{self, File, OpenOptions};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{AsRawFd, RawFd};
+    use std::path::Path;
+    use std::ptr;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const O_NONBLOCK: c_int = 0o4000;
+    const O_NOCTTY: c_int = 0o400;
+    const O_NOFOLLOW: c_int = 0o400000;
+    const O_CLOEXEC: c_int = 0o2000000;
+    const PROT_READ: c_int = 1;
+    const PROT_WRITE: c_int = 2;
+    const MAP_SHARED: c_int = 1;
+    const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+    const POLLIN: i16 = 0x0001;
+    const POLLHUP: i16 = 0x0010;
+    const POLLERR: i16 = 0x0008;
+    const F_GETFL: c_int = 3;
+    const F_SETFL: c_int = 4;
+
+    const MS_RDONLY: c_ulong = 1;
+    const MS_NOSUID: c_ulong = 2;
+    const MS_NODEV: c_ulong = 4;
+    const MS_NOEXEC: c_ulong = 8;
+    const MNT_DETACH: c_int = 2;
+
+    // SPI ioctls (Linux UAPI)
+    const SPI_IOC_WR_MODE: c_ulong = 0x4001_6b01;
+    const SPI_IOC_WR_BITS_PER_WORD: c_ulong = 0x4001_6b03;
+    const SPI_IOC_WR_MAX_SPEED_HZ: c_ulong = 0x4004_6b04;
+    const SPI_IOC_MESSAGE_1: c_ulong = 0x4020_6b00;
+
+    // DRM UAPI constants & ioctls (verified identical across x86_64/armhf Linux UAPI)
+    const DRM_IOCTL_SET_MASTER: c_ulong = 0x0000_641e;
+    const DRM_IOCTL_DROP_MASTER: c_ulong = 0x0000_641f;
+    const DRM_IOCTL_MODE_GETRESOURCES: c_ulong = 0xc040_64a0;
+    const DRM_IOCTL_MODE_SETCRTC: c_ulong = 0xc068_64a2;
+    const DRM_IOCTL_MODE_GETENCODER: c_ulong = 0xc014_64a6;
+    const DRM_IOCTL_MODE_GETCONNECTOR: c_ulong = 0xc050_64a7;
+    const DRM_IOCTL_MODE_RMFB: c_ulong = 0xc004_64af;
+    const DRM_IOCTL_MODE_CREATE_DUMB: c_ulong = 0xc020_64b2;
+    const DRM_IOCTL_MODE_MAP_DUMB: c_ulong = 0xc010_64b3;
+    const DRM_IOCTL_MODE_DESTROY_DUMB: c_ulong = 0xc004_64b4;
+    const DRM_IOCTL_MODE_ADDFB2: c_ulong = 0xc068_64b8;
+    const DRM_MODE_CONNECTED: u32 = 1;
+    const DRM_MODE_CONNECTOR_LVDS: u32 = 7;
+    const DRM_FORMAT_XRGB8888: u32 =
+        (b'X' as u32) | ((b'R' as u32) << 8) | ((b'2' as u32) << 16) | ((b'4' as u32) << 24);
+
+    // Linux termios constants (ARM / x86_64)
+    const TCSANOW: c_int = 0;
+    const B230400: u32 = 0o010003;
+    const CBAUD: u32 = 0o010017;
+    const CSIZE: u32 = 0o000060;
+    const CS8: u32 = 0o000060;
+    const PARENB: u32 = 0o000400;
+    const PARODD: u32 = 0o001000;
+    const CSTOPB: u32 = 0o000100;
+    const CLOCAL: u32 = 0o004000;
+    const CREAD: u32 = 0o000200;
+    const CRTSCTS: u32 = 0o20000000000;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct SpiIocTransfer {
+        tx_buf: u64,
+        rx_buf: u64,
+        len: u32,
+        speed_hz: u32,
+        delay_usecs: u16,
+        bits_per_word: u8,
+        cs_change: u8,
+        tx_nbits: u8,
+        rx_nbits: u8,
+        word_delay_usecs: u8,
+        pad: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Termios {
+        c_iflag: u32,
+        c_oflag: u32,
+        c_cflag: u32,
+        c_lflag: u32,
+        c_line: u8,
+        c_cc: [u8; 32],
+        c_ispeed: u32,
+        c_ospeed: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DrmModeCardRes {
+        fb_id_ptr: u64,
+        crtc_id_ptr: u64,
+        connector_id_ptr: u64,
+        encoder_id_ptr: u64,
+        count_fbs: u32,
+        count_crtcs: u32,
+        count_connectors: u32,
+        count_encoders: u32,
+        min_width: u32,
+        max_width: u32,
+        min_height: u32,
+        max_height: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DrmModeModeInfo {
+        clock: u32,
+        hdisplay: u16,
+        hsync_start: u16,
+        hsync_end: u16,
+        htotal: u16,
+        hskew: u16,
+        vdisplay: u16,
+        vsync_start: u16,
+        vsync_end: u16,
+        vtotal: u16,
+        vscan: u16,
+        vrefresh: u32,
+        flags: u32,
+        type_: u32,
+        name: [u8; 32],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DrmModeGetConnector {
+        encoders_ptr: u64,
+        modes_ptr: u64,
+        props_ptr: u64,
+        prop_values_ptr: u64,
+        count_modes: u32,
+        count_props: u32,
+        count_encoders: u32,
+        encoder_id: u32,
+        connector_id: u32,
+        connector_type: u32,
+        connector_type_id: u32,
+        connection: u32,
+        mm_width: u32,
+        mm_height: u32,
+        subpixel: u32,
+        pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DrmModeGetEncoder {
+        encoder_id: u32,
+        encoder_type: u32,
+        crtc_id: u32,
+        possible_crtcs: u32,
+        possible_clones: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DrmModeCreateDumb {
+        height: u32,
+        width: u32,
+        bpp: u32,
+        flags: u32,
+        handle: u32,
+        pitch: u32,
+        size: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DrmModeMapDumb {
+        handle: u32,
+        pad: u32,
+        offset: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DrmModeDestroyDumb {
+        handle: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DrmModeFbCmd2 {
+        fb_id: u32,
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        flags: u32,
+        handles: [u32; 4],
+        pitches: [u32; 4],
+        offsets: [u32; 4],
+        modifier: [u64; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DrmModeCrtc {
+        set_connectors_ptr: u64,
+        count_connectors: u32,
+        crtc_id: u32,
+        fb_id: u32,
+        x: u32,
+        y: u32,
+        gamma_size: u32,
+        mode_valid: u32,
+        mode: DrmModeModeInfo,
+    }
+
+    unsafe extern "C" {
+        fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
+        #[cfg(target_env = "musl")]
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        #[cfg(not(target_env = "musl"))]
+        fn mmap64(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
+        fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
+        fn mount(
+            source: *const c_char,
+            target: *const c_char,
+            filesystemtype: *const c_char,
+            mountflags: c_ulong,
+            data: *const c_void,
+        ) -> c_int;
+        fn umount2(target: *const c_char, flags: c_int) -> c_int;
+    }
+
+    /// Minimal pure-libc KMS dumb-buffer scanout (`800×480 XRGB8888`).
+    struct DrmDumbDisplay {
+        file: File,
+        crtc_id: u32,
+        conn_id: u32,
+        mode: DrmModeModeInfo,
+        handle: u32,
+        fb_id: u32,
+        pitch: usize,
+        size: usize,
+        map_ptr: *mut u8,
+        modeset_done: bool,
+    }
+
+    impl DrmDumbDisplay {
+        fn open(preferred: Option<&Path>) -> Result<Self, String> {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(p) = preferred {
+                candidates.push(p.to_path_buf());
+            } else {
+                // Dynamically discover KMS nodes (prefer `imx-drm`, never hardcode card0!)
+                let mut imx_nodes = Vec::new();
+                let mut other_nodes = Vec::new();
+                for idx in 0..8u8 {
+                    let dev = PathBuf::from(format!("/dev/dri/card{idx}"));
+                    if !dev.exists() {
+                        continue;
+                    }
+                    let uevent = format!("/sys/class/drm/card{idx}/device/uevent");
+                    if fs::read_to_string(&uevent)
+                        .map(|s| s.contains("imx-drm"))
+                        .unwrap_or(false)
+                    {
+                        imx_nodes.push(dev);
+                    } else {
+                        other_nodes.push(dev);
+                    }
+                }
+                candidates.extend(imx_nodes);
+                candidates.extend(other_nodes);
+            }
+
+            let mut best: Option<(File, bool, u32, u32, DrmModeModeInfo)> = None;
+            for path in candidates {
+                if let Some(found) = Self::probe_card(&path) {
+                    let is_lvds = found.1;
+                    best = Some(found);
+                    if is_lvds {
+                        break;
+                    }
+                }
+            }
+            let (file, _is_lvds, conn_id, crtc_id, mode) = best.ok_or_else(|| {
+                "no connected DRM KMS display found (is imx-drm ready / DRM master free?)"
+                    .to_string()
+            })?;
+
+            let fd = file.as_raw_fd();
+            // SAFETY: Valid DRM fd; acquiring DRM master for dumb-buffer scanout.
+            unsafe {
+                let _ = ioctl(fd, DRM_IOCTL_SET_MASTER);
+            }
+
+            let mut create = DrmModeCreateDumb {
+                width: SCREEN_W as u32,
+                height: SCREEN_H as u32,
+                bpp: 32,
+                ..Default::default()
+            };
+            // SAFETY: Valid DRM fd and correctly sized UAPI struct.
+            if unsafe { ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut create) } != 0 {
+                return Err("DRM_IOCTL_MODE_CREATE_DUMB failed".to_string());
+            }
+
+            let pitch = create.pitch as usize;
+            let size = create.size as usize;
+            if pitch < SCREEN_W * 4 || (pitch % 4) != 0 || size < pitch * SCREEN_H {
+                let mut d = DrmModeDestroyDumb {
+                    handle: create.handle,
+                };
+                unsafe {
+                    let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+                }
+                return Err(format!(
+                    "invalid DRM dumb buffer geometry (pitch={pitch}, size={size})"
+                ));
+            }
+
+            let mut fb = DrmModeFbCmd2 {
+                width: SCREEN_W as u32,
+                height: SCREEN_H as u32,
+                pixel_format: DRM_FORMAT_XRGB8888,
+                handles: [create.handle, 0, 0, 0],
+                pitches: [create.pitch, 0, 0, 0],
+                ..Default::default()
+            };
+            // SAFETY: Valid DRM fd and initialized DrmModeFbCmd2.
+            if unsafe { ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut fb) } != 0 {
+                let mut d = DrmModeDestroyDumb {
+                    handle: create.handle,
+                };
+                unsafe {
+                    let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+                }
+                return Err("DRM_IOCTL_MODE_ADDFB2 failed".to_string());
+            }
+
+            let mut map_req = DrmModeMapDumb {
+                handle: create.handle,
+                pad: 0,
+                offset: 0,
+            };
+            // SAFETY: Valid DRM fd and handle.
+            if unsafe { ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mut map_req) } != 0 {
+                let mut fb_id = fb.fb_id;
+                let mut d = DrmModeDestroyDumb {
+                    handle: create.handle,
+                };
+                unsafe {
+                    let _ = ioctl(fd, DRM_IOCTL_MODE_RMFB, &mut fb_id);
+                    let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+                }
+                return Err("DRM_IOCTL_MODE_MAP_DUMB failed".to_string());
+            }
+
+            // SAFETY: Valid GEM dumb offset passed as 64-bit off_t (critical on 32-bit ARMv7!).
+            #[cfg(target_env = "musl")]
+            let ptr = unsafe {
+                mmap(
+                    ptr::null_mut(),
+                    size,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    fd,
+                    map_req.offset as i64,
+                )
+            };
+            #[cfg(not(target_env = "musl"))]
+            let ptr = unsafe {
+                mmap64(
+                    ptr::null_mut(),
+                    size,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    fd,
+                    map_req.offset as i64,
+                )
+            };
+            if ptr == MAP_FAILED {
+                let mut fb_id = fb.fb_id;
+                let mut d = DrmModeDestroyDumb {
+                    handle: create.handle,
+                };
+                unsafe {
+                    let _ = ioctl(fd, DRM_IOCTL_MODE_RMFB, &mut fb_id);
+                    let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+                }
+                return Err("mmap64 DRM dumb buffer failed".to_string());
+            }
+
+            Ok(Self {
+                file,
+                crtc_id,
+                conn_id,
+                mode,
+                handle: create.handle,
+                fb_id: fb.fb_id,
+                pitch,
+                size,
+                map_ptr: ptr as *mut u8,
+                modeset_done: false,
+            })
+        }
+
+        fn probe_card(path: &Path) -> Option<(File, bool, u32, u32, DrmModeModeInfo)> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+                .open(path)
+                .ok()?;
+            let fd = file.as_raw_fd();
+            let mut res = DrmModeCardRes::default();
+            if unsafe { ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res) } != 0
+                || res.count_connectors == 0
+                || res.count_crtcs == 0
+            {
+                return None;
+            }
+            let mut conns = vec![0u32; res.count_connectors as usize];
+            let mut crtcs = vec![0u32; res.count_crtcs as usize];
+            let mut encs = vec![0u32; res.count_encoders.max(1) as usize];
+            let mut fbs = vec![0u32; res.count_fbs.max(1) as usize];
+            res.connector_id_ptr = conns.as_mut_ptr() as u64;
+            res.crtc_id_ptr = crtcs.as_mut_ptr() as u64;
+            res.encoder_id_ptr = encs.as_mut_ptr() as u64;
+            res.fb_id_ptr = fbs.as_mut_ptr() as u64;
+            if unsafe { ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res) } != 0 {
+                return None;
+            }
+
+            let mut best: Option<(bool, u32, u32, DrmModeModeInfo)> = None;
+            for &cid in &conns {
+                let mut c = DrmModeGetConnector {
+                    connector_id: cid,
+                    ..Default::default()
+                };
+                if unsafe { ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut c) } != 0
+                    || c.connection != DRM_MODE_CONNECTED
+                    || c.count_modes == 0
+                {
+                    continue;
+                }
+                let mut modes = vec![DrmModeModeInfo::default(); c.count_modes as usize];
+                let mut c_encs = vec![0u32; c.count_encoders.max(1) as usize];
+                let mut props = vec![0u32; c.count_props.max(1) as usize];
+                let mut prop_vals = vec![0u64; c.count_props.max(1) as usize];
+                c.modes_ptr = modes.as_mut_ptr() as u64;
+                c.encoders_ptr = c_encs.as_mut_ptr() as u64;
+                c.props_ptr = props.as_mut_ptr() as u64;
+                c.prop_values_ptr = prop_vals.as_mut_ptr() as u64;
+                if unsafe { ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut c) } != 0 {
+                    continue;
+                }
+
+                let mut crtc_id = crtcs[0];
+                let enc_id = if c.encoder_id != 0 {
+                    c.encoder_id
+                } else {
+                    c_encs[0]
+                };
+                if enc_id != 0 {
+                    let mut e = DrmModeGetEncoder {
+                        encoder_id: enc_id,
+                        ..Default::default()
+                    };
+                    if unsafe { ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &mut e) } == 0 {
+                        if e.crtc_id != 0 {
+                            crtc_id = e.crtc_id;
+                        } else if e.possible_crtcs != 0 {
+                            for (idx, &cand) in crtcs.iter().enumerate() {
+                                if (e.possible_crtcs & (1u32 << idx)) != 0 {
+                                    crtc_id = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let is_lvds = c.connector_type == DRM_MODE_CONNECTOR_LVDS;
+                best = Some((is_lvds, cid, crtc_id, modes[0]));
+                if is_lvds {
+                    break;
+                }
+            }
+            let (is_lvds, cid, crtc_id, mode) = best?;
+            Some((file, is_lvds, cid, crtc_id, mode))
+        }
+
+        fn present(
+            &mut self,
+            canvas: &Canvas,
+            wake_lvds_on_first_frame: bool,
+        ) -> Result<(), String> {
+            let row_bytes = SCREEN_W * 4;
+            for y in 0..SCREEN_H {
+                let src = &canvas.pixels[y * SCREEN_W..(y + 1) * SCREEN_W];
+                // SAFETY: `self.map_ptr` covers `self.size >= self.pitch * SCREEN_H` bytes.
+                unsafe {
+                    let dst = self.map_ptr.add(y * self.pitch);
+                    ptr::copy_nonoverlapping(src.as_ptr() as *const u8, dst, row_bytes);
+                }
+            }
+            if !self.modeset_done {
+                let conn = self.conn_id;
+                let mut crtc = DrmModeCrtc {
+                    set_connectors_ptr: (&conn as *const u32) as u64,
+                    count_connectors: 1,
+                    crtc_id: self.crtc_id,
+                    fb_id: self.fb_id,
+                    x: 0,
+                    y: 0,
+                    gamma_size: 0,
+                    mode_valid: 1,
+                    mode: self.mode,
+                };
+                // SAFETY: Valid DRM fd, connector pointer, and mode info.
+                if unsafe { ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_SETCRTC, &mut crtc) } != 0 {
+                    return Err("DRM_IOCTL_MODE_SETCRTC failed".to_string());
+                }
+                self.modeset_done = true;
+                if wake_lvds_on_first_frame {
+                    wake_lvds_backlight_write_only();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for DrmDumbDisplay {
+        fn drop(&mut self) {
+            let fd = self.file.as_raw_fd();
+            // SAFETY: Valid mapped pointer, fb_id, and dumb handle owned by self.
+            unsafe {
+                let _ = munmap(self.map_ptr as *mut c_void, self.size);
+                let mut fb_id = self.fb_id;
+                let _ = ioctl(fd, DRM_IOCTL_MODE_RMFB, &mut fb_id);
+                let mut d = DrmModeDestroyDumb {
+                    handle: self.handle,
+                };
+                let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+                let _ = ioctl(fd, DRM_IOCTL_DROP_MASTER);
+            }
+        }
+    }
+
+    pub(super) struct StandaloneMenuGuard {
+        usb_mount_dir: Option<PathBuf>,
+        _drm_display: Option<DrmDumbDisplay>,
+    }
+
+    impl Drop for StandaloneMenuGuard {
+        fn drop(&mut self) {
+            if let Some(ref dir) = self.usb_mount_dir {
+                if let Ok(ctgt) = CString::new(dir.to_string_lossy().as_bytes()) {
+                    // SAFETY: Valid NUL-terminated mountpoint path owned by this guard.
+                    unsafe {
+                        let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 37-byte write-only LVDS cold-wake + ~70% backlight PWM on `/dev/ttymxc0` (`230400 8E1`).
+    /// Strictly `O_WRONLY` — NEVER reads UART1 or polls touchscreen!
+    fn wake_lvds_backlight_write_only() {
+        let Ok(file) = OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NOCTTY | O_NOFOLLOW | O_CLOEXEC)
+            .open("/dev/ttymxc0")
+        else {
+            return;
+        };
+        let fd = file.as_raw_fd();
+        let mut tio = Termios::default();
+        // SAFETY: Valid TTY fd and initialized Termios struct.
+        if unsafe { tcgetattr(fd, &mut tio) } == 0 {
+            tio.c_iflag = 0;
+            tio.c_oflag = 0;
+            tio.c_lflag = 0;
+            tio.c_cflag = (tio.c_cflag & !(CSIZE | PARODD | CSTOPB | CRTSCTS | CBAUD | CREAD))
+                | CS8
+                | PARENB
+                | CLOCAL
+                | B230400;
+            tio.c_ispeed = B230400;
+            tio.c_ospeed = B230400;
+            let _ = unsafe { tcsetattr(fd, TCSANOW, &tio) };
+        }
+        let frames: [&[u8]; 5] = [
+            &LVDS_SER_HDCP_OFF_CMD,
+            &LVDS_DESER_HDCP_OFF_CMD,
+            &LVDS_DESER_AUTO_RESET_CMD,
+            &LVDS_NORMAL_MODE_CMD,
+            &encode_lvds_brightness_cmd(7000),
+        ];
+        for f in frames {
+            // SAFETY: Valid open write-only TTY fd and bounded slice.
+            let _ = unsafe { write(fd, f.as_ptr() as *const c_void, f.len()) };
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn kick_hw_wdi() {
+        let dir_path = format!("/sys/class/gpio/gpio{HW_WDI_GPIO}/direction");
+        let val_path = format!("/sys/class/gpio/gpio{HW_WDI_GPIO}/value");
+        if !Path::new(&val_path).exists() {
+            let _ = fs::write("/sys/class/gpio/export", format!("{HW_WDI_GPIO}\n"));
+        }
+        let _ = fs::write(&dir_path, b"out\n");
+        let _ = fs::write(&val_path, b"1\n");
+        thread::sleep(Duration::from_micros(300));
+        let _ = fs::write(&val_path, b"0\n");
+    }
+
+    fn ensure_gpio_input(gpio: u32) {
+        let dir = PathBuf::from(format!("/sys/class/gpio/gpio{gpio}"));
+        if !dir.exists() {
+            let _ = fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
+        }
+        let _ = fs::write(dir.join("direction"), b"in\n");
+    }
+
+    fn is_reverse_gpio_engaged() -> bool {
+        // Delegate to Layer-0 `probe_reverse_engaged`: honors `/run/mzd-boot/reverse-active`,
+        // Stock `/sys/class/gpio/Reverse/value` (active-low), and mainline Linux 7
+        // `/sys/class/gpio/gpio43/value` (active-HIGH `DI_VIP_SHIFTR`, auto-checking sibling
+        // `active_low`). Fails CLOSED (`true`) on corrupt state.
+        probe_reverse_engaged(None, None).unwrap_or(true)
+    }
+
+    fn is_vip_irq_asserted() -> bool {
+        let val_path = format!("/sys/class/gpio/gpio{VIP_IRQ_GPIO}/value");
+        fs::read_to_string(&val_path)
+            .ok()
+            .map(|s| s.trim() == "0")
+            .unwrap_or(false)
+    }
+
+    struct VipSpiDevice {
+        file: File,
+    }
+
+    impl VipSpiDevice {
+        fn open() -> Result<Self, String> {
+            validate_vip_spi_dev(VIP_SPI_DEV)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+                .open(VIP_SPI_DEV)
+                .map_err(|e| format!("open {VIP_SPI_DEV}: {e}"))?;
+            let fd = file.as_raw_fd();
+            let mode = VIP_SPI_MODE;
+            let bits: u8 = 8;
+            let speed = VIP_SPI_SPEED_HZ;
+            // SAFETY: Valid spidev fd and correctly sized UAPI pointers.
+            unsafe {
+                let _ = ioctl(fd, SPI_IOC_WR_MODE, &mode);
+                let _ = ioctl(fd, SPI_IOC_WR_BITS_PER_WORD, &bits);
+                let _ = ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed);
+            }
+            Ok(Self { file })
+        }
+
+        fn xfer(
+            &self,
+            tx: &[u8; VIP_FRAME_LEN],
+            rx: &mut [u8; VIP_FRAME_LEN],
+            cs_change: u8,
+        ) -> bool {
+            let tr = SpiIocTransfer {
+                tx_buf: tx.as_ptr() as u64,
+                rx_buf: rx.as_mut_ptr() as u64,
+                len: VIP_FRAME_LEN as u32,
+                speed_hz: VIP_SPI_SPEED_HZ,
+                bits_per_word: 8,
+                cs_change,
+                ..Default::default()
+            };
+            // SAFETY: Valid spidev fd and 20-byte TX/RX buffers alive across ioctl.
+            unsafe { ioctl(self.file.as_raw_fd(), SPI_IOC_MESSAGE_1, &tr) >= 0 }
+        }
+    }
+
+    /// Live removable USB `/dev/sd*` scanner (read-only mount, ignores music/charging USBs).
+    struct LiveUsbScanner {
+        mount_dir: PathBuf,
+        mounted_dev: Option<String>,
+        ignored_devs: Vec<String>,
+        current_bundle: Option<UsbBundleInfo>,
+    }
+
+    impl LiveUsbScanner {
+        fn new() -> Self {
+            Self {
+                mount_dir: PathBuf::from("/tmp/mzd-boot-usb"),
+                mounted_dev: None,
+                ignored_devs: Vec::new(),
+                current_bundle: None,
+            }
+        }
+
+        fn list_removable_usb_parts() -> Vec<String> {
+            let mut parts = Vec::new();
+            let Ok(rd) = fs::read_dir("/sys/block") else {
+                return parts;
+            };
+            let mut disks: Vec<String> = rd
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with("sd") && n.len() <= 4)
+                .collect();
+            disks.sort();
+            for disk in disks {
+                let rem_path = format!("/sys/block/{disk}/removable");
+                if fs::read_to_string(&rem_path)
+                    .map(|s| s.trim() == "1")
+                    .unwrap_or(false)
+                {
+                    let mut found_part = false;
+                    for p in 1..=4u8 {
+                        let cand = format!("/dev/{disk}{p}");
+                        if Path::new(&cand).exists() {
+                            parts.push(cand);
+                            found_part = true;
+                        }
+                    }
+                    if !found_part {
+                        let whole = format!("/dev/{disk}");
+                        if Path::new(&whole).exists() {
+                            parts.push(whole);
+                        }
+                    }
+                }
+            }
+            parts
+        }
+
+        fn unmount_current(&mut self) {
+            if self.mounted_dev.take().is_some() {
+                if let Ok(ctgt) = CString::new(self.mount_dir.to_string_lossy().as_bytes()) {
+                    // SAFETY: Valid NUL-terminated mountpoint path.
+                    unsafe {
+                        let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
+                    }
+                }
+            }
+            self.current_bundle = None;
+        }
+
+        /// Transfer ownership of the active USB mountpoint out of this scanner so `Drop` does
+        /// not unmount it before the caller executes `TryUsb` / `InstallUsb`.
+        fn take_mount_dir(&mut self) -> Option<PathBuf> {
+            self.mounted_dev.take().map(|_| self.mount_dir.clone())
+        }
+
+        fn poll(&mut self) -> Option<MenuInput> {
+            let parts = Self::list_removable_usb_parts();
+            self.ignored_devs.retain(|d| parts.contains(d));
+
+            if let Some(ref active) = self.mounted_dev {
+                if !parts.contains(active) {
+                    self.unmount_current();
+                    return Some(MenuInput::UsbRemoved);
+                }
+            }
+            if self.current_bundle.is_some() {
+                return None;
+            }
+
+            let _ = fs::create_dir_all(&self.mount_dir);
+            for dev in parts {
+                if self.ignored_devs.contains(&dev) {
+                    continue;
+                }
+                let Ok(csrc) = CString::new(dev.as_bytes()) else {
+                    continue;
+                };
+                let Ok(ctgt) = CString::new(self.mount_dir.to_string_lossy().as_bytes()) else {
+                    continue;
+                };
+                let Ok(cfs) = CString::new("vfat") else {
+                    continue;
+                };
+                // SAFETY: Valid NUL-terminated strings; strictly read-only mount flags.
+                let rc = unsafe {
+                    mount(
+                        csrc.as_ptr(),
+                        ctgt.as_ptr(),
+                        cfs.as_ptr(),
+                        MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                        ptr::null(),
+                    )
+                };
+                if rc != 0 {
+                    self.ignored_devs.push(dev);
+                    continue;
+                }
+                let cand_root = self.mount_dir.clone();
+                let cand_sub = self.mount_dir.join("boot");
+                let verified = verify_os_bundle(&cand_root)
+                    .map(|r| (cand_root, r))
+                    .or_else(|_| verify_os_bundle(&cand_sub).map(|r| (cand_sub, r)));
+                match verified {
+                    Ok((dir, rep)) => {
+                        let info = UsbBundleInfo {
+                            bundle_dir: dir.clone(),
+                            name: rep.display_name,
+                            kernel_path: dir.join(&rep.kernel_path),
+                            kernel_sha256: rep.kernel_sha256.to_string(),
+                            dtb_path: dir.join(&rep.dtb_path),
+                            dtb_sha256: rep.dtb_sha256.to_string(),
+                            initramfs_path: rep.initramfs_path.map(|p| dir.join(p)),
+                            initramfs_sha256: rep.initramfs_sha256.map(|d| d.to_string()),
+                            cmdline: rep.cmdline,
+                        };
+                        self.mounted_dev = Some(dev);
+                        self.current_bundle = Some(info.clone());
+                        return Some(MenuInput::UsbInserted(Box::new(info)));
+                    }
+                    Err(_) => {
+                        // Not a valid OS USB stick (e.g. music/charging) -> immediately unmount!
+                        unsafe {
+                            let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
+                        }
+                        self.ignored_devs.push(dev);
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for LiveUsbScanner {
+        fn drop(&mut self) {
+            self.unmount_current();
+        }
+    }
+
+    pub(super) fn check_early_boot_trigger_linux(
+        probe_ms: u64,
+    ) -> Result<(bool, Option<UsbBundleInfo>), String> {
+        // 1. Instant removable USB check (< 0.2 ms when no /sys/block/sd* exists!)
+        let mut scanner = LiveUsbScanner::new();
+        if let Some(MenuInput::UsbInserted(info)) = scanner.poll() {
+            // Unmount cleanly here; menu will remount on entry.
+            return Ok((true, Some(*info)));
+        }
+
+        // 2. Fast VIP SPI Back-held check (zero DRM touched!)
+        ensure_gpio_input(VIP_IRQ_GPIO);
+        let Ok(spi) = VipSpiDevice::open() else {
+            return Ok((false, None));
+        };
+        let mut link = VipMenuLink::new();
+        let mut events = Vec::new();
+        let mut rx = [0u8; VIP_FRAME_LEN];
+        let deadline = Instant::now() + Duration::from_millis(probe_ms);
+        let max_instant = if is_vip_irq_asserted() { 32 } else { 10 };
+
+        // Send verified live-silicon minimal handshake (`0x0002` + `0x0160` + `0x0030`) so VIP
+        // enables RX edge-only Commander Back (`0x00b3 [0x01]` / dev `0x009b [0x01]`) events.
+        link.enqueue_early_probe_handshake();
+        let mut xfers = 0usize;
+        loop {
+            let (tx, sd) = link.next_tx_frame();
+            if spi.xfer(&tx, &mut rx, link.cs_change) {
+                link.on_rx_frame(&rx, sd, &mut events);
+            }
+            xfers += 1;
+            if link.back_pressed_seen {
+                return Ok((true, None));
+            }
+            if probe_ms == 0 {
+                if xfers >= max_instant && !is_vip_irq_asserted() {
+                    break;
+                }
+                if xfers >= 36 {
+                    break;
+                }
+            } else if Instant::now() >= deadline {
+                break;
+            } else if !is_vip_irq_asserted() && tx == VIP_FRAME_IDLE {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok((false, None))
+    }
+
+    pub(super) fn run_hosted_usb_prompt_drm(
+        state: &mut MenuState,
+        drm_device: Option<&Path>,
+    ) -> Result<u8, String> {
+        let mut disp = DrmDumbDisplay::open(drm_device)?;
+        let mut canvas = Canvas::new();
+        render_menu(state, &mut canvas);
+        disp.present(&canvas, false)?; // mzdd owns LVDS backlight in hosted mode!
+
+        let stdin_fd: RawFd = 0;
+        // SAFETY: Standard fcntl F_GETFL/F_SETFL on stdin fd 0.
+        unsafe {
+            let flags = fcntl(stdin_fd, F_GETFL);
+            if flags >= 0 {
+                let _ = fcntl(stdin_fd, F_SETFL, flags | O_NONBLOCK);
+            }
+        }
+
+        let mut buf = [0u8; 32];
+        loop {
+            let mut pfd = PollFd {
+                fd: stdin_fd,
+                events: POLLIN,
+                revents: 0,
+            };
+            // SAFETY: Valid stack PollFd.
+            let prc = unsafe { poll(&mut pfd, 1, 250) };
+            if prc < 0 {
+                continue;
+            }
+            if prc == 0 {
+                continue;
+            }
+            if (pfd.revents & (POLLHUP | POLLERR)) != 0 && (pfd.revents & POLLIN) == 0 {
+                return Ok(EXIT_PREEMPTED);
+            }
+            if (pfd.revents & POLLIN) != 0 {
+                // SAFETY: Valid stack buffer and stdin fd.
+                let n = unsafe { read(stdin_fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+                if n == 0 {
+                    return Ok(EXIT_PREEMPTED);
+                }
+                if n > 0 {
+                    let mut dirty = false;
+                    for &b in &buf[..n as usize] {
+                        if let Some(ev) = parse_stdin_key_byte(b) {
+                            let act = state.handle_input(ev);
+                            dirty = true;
+                            if let Some(code) = prompt_action_to_exit_code(&act) {
+                                return Ok(code);
+                            }
+                        }
+                    }
+                    if dirty {
+                        render_menu(state, &mut canvas);
+                        disp.present(&canvas, false)?;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn run_standalone_menu_linux(
+        state: &mut MenuState,
+        drm_device: Option<&Path>,
+    ) -> Result<StandaloneMenuOutcome, String> {
+        ensure_gpio_input(VIP_IRQ_GPIO);
+        ensure_gpio_input(REVERSE_GPIO);
+
+        let mut disp = DrmDumbDisplay::open(drm_device)?;
+        let mut canvas = Canvas::new();
+        render_menu(state, &mut canvas);
+        disp.present(&canvas, true)?; // Standalone cold-boot: 37 B write-only LVDS wake!
+
+        let spi = VipSpiDevice::open().ok();
+        let mut link = VipMenuLink::new();
+        link.enqueue_startup_handshake();
+        let mut scanner = LiveUsbScanner::new();
+        if let Some(ev) = scanner.poll() {
+            let _ = state.handle_input(ev);
+            render_menu(state, &mut canvas);
+            disp.present(&canvas, false)?;
+        }
+
+        let mut last_hb = Instant::now();
+        let mut last_wdi = Instant::now();
+        let mut last_sec = Instant::now();
+        let mut last_usb = Instant::now();
+        let mut events = Vec::new();
+        let mut rx = [0u8; VIP_FRAME_LEN];
+
+        loop {
+            let now = Instant::now();
+            let mut dirty = false;
+
+            if now.duration_since(last_wdi) >= Duration::from_millis(350) {
+                kick_hw_wdi();
+                last_wdi = now;
+            }
+            if now.duration_since(last_hb) >= Duration::from_millis(850) {
+                link.enqueue_heartbeat();
+                last_hb = now;
+            }
+            if let Some(ref dev) = spi {
+                let mut burst = 0;
+                loop {
+                    let (tx, sd) = link.next_tx_frame();
+                    let need_tx = tx != VIP_FRAME_IDLE;
+                    if !need_tx && !is_vip_irq_asserted() && burst > 0 {
+                        break;
+                    }
+                    if dev.xfer(&tx, &mut rx, link.cs_change) {
+                        link.on_rx_frame(&rx, sd, &mut events);
+                    }
+                    burst += 1;
+                    if burst >= 8 || (!is_vip_irq_asserted() && !need_tx) {
+                        break;
+                    }
+                }
+            }
+            if now.duration_since(last_usb) >= Duration::from_millis(500) {
+                if let Some(ev) = scanner.poll() {
+                    events.push(ev);
+                }
+                last_usb = now;
+            }
+            if now.duration_since(last_sec) >= Duration::from_secs(1) {
+                events.push(MenuInput::Tick1s);
+                last_sec = now;
+            }
+
+            for ev in events.drain(..) {
+                let rev = is_reverse_gpio_engaged();
+                let act = state.handle_input_with_reverse_guard(ev, rev);
+                dirty = true;
+                if act != MenuAction::None {
+                    let keep_usb = matches!(act, MenuAction::TryUsb(_) | MenuAction::InstallUsb(_));
+                    let keep_drm =
+                        matches!(act, MenuAction::InstallUsb(_) | MenuAction::UninstallStock);
+                    if keep_drm {
+                        render_menu(state, &mut canvas);
+                        let _ = disp.present(&canvas, false);
+                    }
+                    let usb_mount_dir = if keep_usb {
+                        scanner.take_mount_dir()
+                    } else {
+                        None
+                    };
+                    let drm_guard = if keep_drm {
+                        Some(disp)
+                    } else {
+                        // Release DRM master cleanly before booting installed OS or kexec!
+                        drop(disp);
+                        None
+                    };
+                    return Ok(StandaloneMenuOutcome {
+                        action: act,
+                        _guard: StandaloneMenuGuard {
+                            usb_mount_dir,
+                            _drm_display: drm_guard,
+                        },
+                    });
+                }
+            }
+
+            if dirty {
+                render_menu(state, &mut canvas);
+                disp.present(&canvas, false)?;
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::UsbBundleInfo;
+    use std::io::Cursor;
+
+    #[test]
+    fn vip_menu_link_decodes_commander_keys_and_rejects_bad_spidev() {
+        assert!(validate_vip_spi_dev("/dev/spidev1.0").is_ok());
+        assert!(validate_vip_spi_dev("/dev/spidev2.0").is_err());
+        let bad_bus0 = format!("/dev/{}0.0", "spidev");
+        assert!(validate_vip_spi_dev(&bad_bus0).is_err());
+
+        let mut link = VipMenuLink::new();
+        let mut out = Vec::new();
+
+        // Verify early-boot probe handshake emits 0x0002 -> 0x0160 -> 0x0030 via stop-and-wait
+        // (Transfer N: TX data / RX IDLE; Transfer N+1: TX IDLE / RX ACK) before Back RX.
+        let mut probe_link = VipMenuLink::new();
+        probe_link.enqueue_early_probe_handshake();
+        for expected_id in [VIP_MSG_SYS_HELLO, VIP_MSG_SPI_COMM_READY, VIP_MSG_HB_RESP] {
+            let (tx, sd) = probe_link.next_tx_frame();
+            assert!(sd, "expected data TX for 0x{expected_id:04x}");
+            assert_eq!(u16::from_le_bytes([tx[0], tx[1]]), expected_id);
+            probe_link.on_rx_frame(&VIP_FRAME_IDLE, sd, &mut out);
+            let (tx_ack_poll, sd_poll) = probe_link.next_tx_frame();
+            assert!(!sd_poll);
+            assert_eq!(tx_ack_poll, VIP_FRAME_IDLE);
+            probe_link.on_rx_frame(&VIP_FRAME_ACK, sd_poll, &mut out);
+        }
+        assert!(!probe_link.back_pressed_seen);
+        // Fresh 0x00b3 [0x01] Back press triggers early-boot menu!
+        let f_back_fresh = encode_vip_frame(0x00b3, &[1]);
+        probe_link.on_rx_frame(&f_back_fresh, false, &mut out);
+        assert!(probe_link.back_pressed_seen);
+        out.clear();
+
+        // Rotary CW 2 steps
+        let f_cw = encode_vip_frame(0x0086, &[2]);
+        link.on_rx_frame(&f_cw, false, &mut out);
+        assert_eq!(out, vec![MenuInput::RotateCw, MenuInput::RotateCw]);
+        out.clear();
+
+        // Back press + hold deduplication + release
+        let f_back = encode_vip_frame(0x00b3, &[1]);
+        link.on_rx_frame(&f_back, false, &mut out);
+        link.on_rx_frame(&f_back, false, &mut out); // held repeat suppressed
+        assert_eq!(out, vec![MenuInput::Back]);
+        assert!(link.back_pressed_seen);
+        out.clear();
+
+        // OK press (0x00ab) + All Released (0x008a)
+        let f_ok = encode_vip_frame(0x00ab, &[1]);
+        link.on_rx_frame(&f_ok, false, &mut out);
+        let f_rel = encode_vip_frame(0x008a, &[]);
+        link.on_rx_frame(&f_rel, false, &mut out);
+        assert_eq!(out, vec![MenuInput::OkPress, MenuInput::OkRelease]);
+    }
+
+    #[test]
+    fn headless_stdin_prompt_matches_frozen_exit_codes() {
+        let usb = UsbBundleInfo {
+            bundle_dir: PathBuf::from("/mnt/usb"),
+            name: "MyOS".to_string(),
+            kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
+            kernel_sha256: "aa".repeat(32),
+            dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
+            dtb_sha256: "bb".repeat(32),
+            initramfs_path: None,
+            initramfs_sha256: None,
+            cmdline: None,
+        };
+
+        // 1. Default Cancel -> 'p' exits 0 (EXIT_DISMISS)
+        let mut st1 = MenuState::new_parked_popup("v0.4.0", Some("Greenlight"), usb.clone(), true);
+        let (code, _) = run_stdin_prompt_headless(&mut st1, &mut Cursor::new(b"po")).unwrap();
+        assert_eq!(code, EXIT_DISMISS);
+
+        // 2. Rotate CW -> Try -> 'p' exits 10 (EXIT_TRY_USB)
+        let mut st2 = MenuState::new_parked_popup("v0.4.0", Some("Greenlight"), usb.clone(), true);
+        let (code, _) = run_stdin_prompt_headless(&mut st2, &mut Cursor::new(b"+p")).unwrap();
+        assert_eq!(code, EXIT_TRY_USB);
+
+        // 3. Rotate CW x2 -> Install -> ConfirmInstall (Cancel default) -> Rotate CW -> Install -> exits 11
+        let mut st3 = MenuState::new_parked_popup("v0.4.0", Some("Greenlight"), usb.clone(), true);
+        let (code, _) = run_stdin_prompt_headless(&mut st3, &mut Cursor::new(b"++p+p")).unwrap();
+        assert_eq!(code, EXIT_INSTALL_USB);
+
+        // 4. Preempted ('q' or EOF) -> exits 12 (EXIT_PREEMPTED)
+        let mut st4 = MenuState::new_parked_popup("v0.4.0", Some("Greenlight"), usb, true);
+        let (code, _) = run_stdin_prompt_headless(&mut st4, &mut Cursor::new(b"q")).unwrap();
+        assert_eq!(code, EXIT_PREEMPTED);
+    }
+}

@@ -155,10 +155,11 @@ while IFS= read -r f; do
   fi
 done < <(find "${ROOT_DIR}/boot/crates/mzd-boot-layout" \
               "${ROOT_DIR}/boot/crates/mzd-boot-kexec" \
+              "${ROOT_DIR}/boot/crates/mzd-boot-menu" \
               "${ROOT_DIR}/boot/crates/mzd-boot-cli" \
               -type f -name '*.rs' | sort)
 if [[ -z "${CODE_HITS}" ]]; then
-  pass "Zero SPI-NOR/MTD/OCOTP/boot0/rpmb write primitives in mzd-boot-{layout,kexec,cli}"
+  pass "Zero SPI-NOR/MTD/OCOTP/boot0/rpmb write primitives in mzd-boot-{layout,kexec,menu,cli}"
 else
   fail "Forbidden hardware write primitive detected in mzd-boot crates:"
   printf '%s\n' "${CODE_HITS}" >&2
@@ -1023,11 +1024,12 @@ for block in text.split("[[package]]")[1:]:
 boot_crates = (
     "mzd-boot-layout",
     "mzd-boot-kexec",
+    "mzd-boot-menu",
     "mzd-boot-cli",
     "mzd-carrier",
     "mzd-option-a2-ffx00",
 )
-zero_ext_crates = ("mzd-boot-layout", "mzd-boot-kexec", "mzd-boot-cli")
+zero_ext_crates = ("mzd-boot-layout", "mzd-boot-kexec", "mzd-boot-menu", "mzd-boot-cli")
 banned = {
     "mzdd", "mzdd-core", "mzdd-sim", "mzd-hal-mazda-gen1",
     "mzd-protocol", "mzd-display", "mzd-dmabuf-egl",
@@ -1074,7 +1076,12 @@ for safe_boot_src in \
   "boot/crates/mzd-boot-kexec/src/fdt.rs" \
   "boot/crates/mzd-boot-kexec/src/toob.rs" \
   "boot/crates/mzd-boot-kexec/src/zimage.rs" \
-  "boot/crates/mzd-boot-cli/src/main.rs"; do
+  "boot/crates/mzd-boot-menu/src/font_inter.rs" \
+  "boot/crates/mzd-boot-menu/src/png.rs" \
+  "boot/crates/mzd-boot-menu/src/state.rs" \
+  "boot/crates/mzd-boot-menu/src/render.rs" \
+  "boot/crates/mzd-boot-cli/src/main.rs" \
+  "boot/crates/mzd-option-a2-ffx00/src/fb_progress_font.rs"; do
   if ! grep -Fq '#![forbid(unsafe_code)]' "${ROOT_DIR}/${safe_boot_src}"; then
     fail "Layer-0 module ${safe_boot_src} missing mandatory #![forbid(unsafe_code)]"
     BOOT_DECOUPLE_BAD=$((BOOT_DECOUPLE_BAD + 1))
@@ -1133,7 +1140,7 @@ if [[ ${BOOT_RUNTIME_SCANNED} -eq 0 ]]; then
 fi
 
 if [[ ${BOOT_DECOUPLE_BAD} -eq 0 ]]; then
-  pass "All 5 Layer-0 boot/ crates & ${BOOT_RUNTIME_SCANNED} runtime file(s) have zero mzdd/libmzd/SDK coupling (mzd-boot-* zero-dep & #![forbid(unsafe_code)])"
+  pass "All 6 Layer-0 boot/ crates & ${BOOT_RUNTIME_SCANNED} runtime file(s) have zero mzdd/libmzd/SDK coupling (mzd-boot-* zero-dep & #![forbid(unsafe_code)])"
 fi
 
 # ---------------------------------------------------------------------------

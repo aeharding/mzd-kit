@@ -19,6 +19,8 @@ MZD_WIFI_AUTO_CHANNEL=0
 MZD_CAM_VDIC=1
 MZD_ENABLE_MZDD=1
 MZD_CMDLINE_MZDD=""
+MZD_SKIP_BOOT_MENU=0
+MZD_BOOT_MENU_PROBE_MS=0
 
 MZD_BOOT_DEV=""
 MZD_BOOT_DISK=""
@@ -127,6 +129,8 @@ parse_cmdline() {
     MZD_CAM_VDIC=1
     MZD_ENABLE_MZDD=1
     MZD_CMDLINE_MZDD=""
+    MZD_SKIP_BOOT_MENU=0
+    MZD_BOOT_MENU_PROBE_MS=0
 
     [ -r "$cmdline_file" ] || return 0
     raw_cmd=$(cat "$cmdline_file" 2>/dev/null || true)
@@ -164,6 +168,20 @@ parse_cmdline() {
             mzd.mzdd=1|MZD_MZDD=1)
                 MZD_ENABLE_MZDD=1
                 MZD_CMDLINE_MZDD="1"
+                ;;
+            mzd_boot.skip_menu=1)
+                MZD_SKIP_BOOT_MENU=1
+                ;;
+            mzd_boot.menu_probe_ms=*)
+                val="${tok#*=}"
+                case "$val" in
+                    ''|*[!0-9]*) ;;
+                    *)
+                        if [ "$val" -le 5000 ]; then
+                            MZD_BOOT_MENU_PROBE_MS="$val"
+                        fi
+                        ;;
+                esac
                 ;;
             mzd.tz=*|greenlight.tz=*)
                 val="${tok#*=}"
@@ -204,6 +222,41 @@ should_launch_mzdd() {
     if [ -f "$mzdd_marker" ] && [ ! -L "$mzdd_marker" ]; then
         return 1
     fi
+    return 0
+}
+
+# Early-boot Commander-only `mzd-boot menu` hook (0 ms DRM overhead on normal Fast-Boot).
+# Runs strictly BEFORE `mzdd` starts so there is zero SPI/WDI/LVDS/DRM contention.
+# Usage: maybe_run_early_boot_menu [mzd_boot_bin] [stock_img] [drm_node] [marker_dir]
+maybe_run_early_boot_menu() {
+    mb_bin="${1:-/bin/mzd-boot}"
+    mb_stock="${2:-/lib/stock/ffx00-stock.bin}"
+    mb_drm="${3:-}"
+    mb_run_dir="${4:-/run/mzd-boot}"
+
+    if [ "$MZD_SKIP_BOOT_MENU" = "1" ]; then
+        return 0
+    fi
+    if [ ! -x "$mb_bin" ] || [ -L "$mb_bin" ]; then
+        return 0
+    fi
+    if [ "$MZD_BOOT_MENU_PROBE_MS" -gt 0 ] 2>/dev/null; then
+        if ! "$mb_bin" menu --check-trigger --probe-ms "$MZD_BOOT_MENU_PROBE_MS" >/dev/null 2>&1; then
+            return 0
+        fi
+    else
+        if ! "$mb_bin" menu --check-trigger >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+
+    mkdir -p "$mb_run_dir" 2>/dev/null || true
+    if [ -n "$mb_drm" ]; then
+        "$mb_bin" menu --stock-toob "$mb_stock" --drm-device "$mb_drm" || true
+    else
+        "$mb_bin" menu --stock-toob "$mb_stock" || true
+    fi
+    : > "${mb_run_dir}/menu-ran" 2>/dev/null || true
     return 0
 }
 

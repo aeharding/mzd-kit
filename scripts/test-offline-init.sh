@@ -2761,6 +2761,75 @@ else
     fail "Optional mzdd: /init missing should_launch_mzdd gate or guest launch"
 fi
 
+# 20l: Early-boot Commander-only mzd-boot menu trigger (0 ms normal boot) & supervise.sh recovery menu handoff
+BM_DIR="${TMP_ROOT}/boot-menu-init"
+mkdir -p "$BM_DIR"
+BM_LOG="${BM_DIR}/mzd-boot.log"
+BM_MOCK="${BM_DIR}/mock-mzd-boot"
+cat > "$BM_MOCK" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$BM_LOG"
+if [ "\$1" = "menu" ] && [ "\$2" = "--check-trigger" ]; then
+    exit \${MOCK_TRIGGER_RC:-1}
+fi
+exit \${MOCK_MENU_RC:-0}
+EOF
+chmod 755 "$BM_MOCK"
+printf 'TOOB' > "${BM_DIR}/stock.bin"
+
+# 1. Normal Fast-Boot (--check-trigger rc=1): zero interactive menu launch, zero marker
+rm -f "$BM_LOG"
+rm -rf "${BM_DIR}/run1"
+MOCK_TRIGGER_RC=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; maybe_run_early_boot_menu '${BM_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${BM_DIR}/run1'"
+assert_eq "$(cat "$BM_LOG" 2>/dev/null || echo none)" "menu --check-trigger" \
+    "Phase 2 init: normal boot checks trigger once and skips interactive menu (0 ms DRM overhead)"
+if [ ! -e "${BM_DIR}/run1/menu-ran" ]; then
+    pass "Phase 2 init: normal boot writes zero menu-ran marker"
+else
+    fail "Phase 2 init: normal boot unexpectedly wrote menu-ran marker"
+fi
+
+# 2. Triggered (--check-trigger rc=0): runs interactive menu before mzdd and writes menu-ran
+rm -f "$BM_LOG"
+rm -rf "${BM_DIR}/run2"
+MOCK_TRIGGER_RC=0 sh -c ". '${INIT_DIR}/lib-runtime.sh'; maybe_run_early_boot_menu '${BM_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${BM_DIR}/run2'"
+if grep -Fq "menu --stock-toob ${BM_DIR}/stock.bin --drm-device /dev/dri/card1" "$BM_LOG" \
+    && [ -f "${BM_DIR}/run2/menu-ran" ]; then
+    pass "Phase 2 init: triggered boot runs interactive mzd-boot menu and stamps menu-ran"
+else
+    fail "Phase 2 init: triggered boot did not run interactive menu ($(cat "$BM_LOG" 2>/dev/null || echo none))"
+fi
+
+# 3. Cmdline mzd_boot.skip_menu=1 bypasses even --check-trigger
+printf 'console=ttymxc1,115200 mzd_boot.skip_menu=1\n' > "${BM_DIR}/cmd-skip"
+rm -f "$BM_LOG"
+MOCK_TRIGGER_RC=0 sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${BM_DIR}/cmd-skip'; maybe_run_early_boot_menu '${BM_MOCK}' '${BM_DIR}/stock.bin' '/dev/dri/card1' '${BM_DIR}/run3'"
+if [ ! -e "$BM_LOG" ]; then
+    pass "Phase 2 init: cmdline mzd_boot.skip_menu=1 bypasses early-boot menu trigger cleanly"
+else
+    fail "Phase 2 init: mzd_boot.skip_menu=1 still invoked mzd-boot"
+fi
+
+# 4. supervise.sh 3 crashes in <=30s invokes MZD_MENU_BIN --recovery first, and falls back to kexec-stock on menu error
+rm -f "$BM_LOG" "$RESCUE_BOOT_LOG"
+MZD_SUPERVISE_RUN_DIR="${BM_DIR}/sup-m1" MZD_SUPERVISE_MAX_RESTARTS=3 MZD_SUPERVISE_BACKOFF_MAX=0 \
+    MZD_MENU_BIN="$BM_MOCK" MOCK_MENU_RC=0 MZD_BOOT_BIN="$RESCUE_MOCK_BOOT" \
+    sh "${INIT_DIR}/supervise.sh" mzdd "${BM_DIR}/sup-m1.log" 65536 --crash-rescue-stock "${BM_DIR}/stock.bin" 30 -- /bin/sh -c 'exit 1' >/dev/null 2>&1
+assert_eq "$(cat "$BM_LOG" 2>/dev/null || echo none)" "menu --recovery --stock-toob ${BM_DIR}/stock.bin" \
+    "Phase 2 supervise: 3x crash loop invokes mzd-boot menu --recovery"
+if [ ! -e "$RESCUE_BOOT_LOG" ]; then
+    pass "Phase 2 supervise: successful recovery menu skips duplicate kexec-stock fallback"
+else
+    fail "Phase 2 supervise: unexpectedly ran kexec-stock after recovery menu succeeded"
+fi
+
+rm -f "$BM_LOG" "$RESCUE_BOOT_LOG"
+MZD_SUPERVISE_RUN_DIR="${BM_DIR}/sup-m2" MZD_SUPERVISE_MAX_RESTARTS=3 MZD_SUPERVISE_BACKOFF_MAX=0 \
+    MZD_MENU_BIN="$BM_MOCK" MOCK_MENU_RC=1 MZD_BOOT_BIN="$RESCUE_MOCK_BOOT" \
+    sh "${INIT_DIR}/supervise.sh" mzdd "${BM_DIR}/sup-m2.log" 65536 --crash-rescue-stock "${BM_DIR}/stock.bin" 30 -- /bin/sh -c 'exit 1' >/dev/null 2>&1
+assert_eq "$(cat "$RESCUE_BOOT_LOG" 2>/dev/null || echo none)" "kexec-stock --ffx00-image ${BM_DIR}/stock.bin" \
+    "Phase 2 supervise: falls back cleanly to kexec-stock if recovery menu returns non-zero"
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

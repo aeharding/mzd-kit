@@ -8,7 +8,7 @@
 
 `boot/` has **zero** compile-time, runtime, or operational dependency on `mzdd`, `libmzd`, `mzd-protocol`, `mzd-pack`, Wayland, or any specific guest OS:
 
-- `mzd-boot-layout`, `mzd-boot-kexec`, and `mzd-boot-cli` (`mzd-boot`) carry **zero external crate dependencies** and enforce `#![forbid(unsafe_code)]` across all planning, SHA-256, manifest, FDT, TOOB, and zImage validation modules.
+- `mzd-boot-layout`, `mzd-boot-kexec`, `mzd-boot-menu`, and `mzd-boot-cli` (`mzd-boot`) carry **zero external crate dependencies** and enforce `#![forbid(unsafe_code)]` across all planning, SHA-256, manifest, FDT, TOOB, zImage, proportional Inter UI renderer, and PNG validation modules.
 - `mzd-carrier` (Stock Linux 3.0.35 static musl carrier) and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Split-TOOB tool) depend only on `libc` and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
 - `boot/usb-bootstrapper/` (`mzd-bootstrap.sh`, `mzd-bootstrap-hook.sh`, `build-usb-bootstrapper.sh`, `serial-install.sh`) is pure POSIX `/bin/sh` (BusyBox 1.20 safe) and knows only the `cmu-boot.toml` + `mzd-carrier` bundle boundary.
 
@@ -22,7 +22,8 @@ Any OS image can boot in **Mode A (Live USB / SD, zero internal flash writes)** 
 
 ```toml
 schema = 1
-name = "My Custom CMU Linux"
+name = "My Custom CMU Linux"             # optional (falls back to "<unnamed>" when omitted/blank)
+version = "0.5.0"                        # optional short ASCII <= 24 chars (formats as "<Name> <Version>")
 board = "mazda-gen1-imx6q"
 kexec_module = "boot/oc_kexec_jump.ko"   # required for Stock 3.0.35 carrier; optional for Linux-to-Linux kexec
 kernel = "boot/zImage"
@@ -119,7 +120,7 @@ Reverting a Mazda Connect Gen-1 head unit to **100% bit-exact factory stock (0 b
 | Mode | Footprint Touched | Trigger (Zero Guest-OS Dependence) | Atomic 0-Byte-Diff Restoration |
 | --- | --- | --- | --- |
 | **Mode A (Live USB + `mzd-bootstrap`)** | `/jci/scripts/stage_1.sh` isolated marker block + `/jci/scripts/mzd-bootstrap-hook.sh` + `.mzd-boot-orig` backup (zero raw flash / eMMC partition writes) | Pull USB/SD (immediate Stock boot), then insert FAT32 Uninstall USB (`build-usb-bootstrapper.sh --uninstall-mode` -> 0-byte `UNINSTALL_MZD_BOOTSTRAP`; legacy `UNINSTALL_GREENLIGHT_BOOTSTRAP` also honored) or run `mzd-bootstrap.sh uninstall` | Strips `# BEGIN MZD-BOOT BOOTSTRAP` (and any legacy `# BEGIN GREENLIGHT BOOTSTRAP` / `# BEGIN GREENLIGHT CARRIER HOOK` blocks), removes hook + backup files, and restores `/jci/scripts/stage_1.sh` **0 bytes different** from factory backup (preserving co-resident Open Connect / AIO edits if present). |
-| **Mode B — Silicon-Proven Fast-Boot (Split-TOOB)** | `/dev/ffx00` Sector 0 + unused tail sectors `8,192..44,680` + `mmcblk0boot1` (`mmcblk0p1` & `mmcblk0p2` **100% untouched**; SPI-NOR read-only) | Drop 0-byte `boot-stock` on FAT32 USB -> one-shot warm `kexec` straight into preserved Stock `3.0.35` (or crash-loop rescue / standalone Recovery USB via `mzd-boot live-usb-boot`), then run `option-a2-ffx00 revert --target /dev/ffx00 --factory-sector0 <backup> --restore-erased-fill` + scrub `mmcblk0boot1` (`PARTITION_ACCESS=0`) | Restores factory `/dev/ffx00` Sector 0 **first** (power-cut safe: unit boots bone-stock immediately), refills tail sectors `8,192..44,680` back to factory `0xFE` erased fill, and scrubs `mmcblk0boot1` (restoring `PARTITION_ACCESS=0`) -> **0 bytes different** across every flash chip. |
+| **Mode B — Silicon-Proven Fast-Boot (Split-TOOB)** | `/dev/ffx00` Sector 0 + unused tail sectors `8,192..44,680` + `mmcblk0boot1` (incl. mirrored write-once `MZF1` factory Sector-0 anchor at `0x00400`/`0x00C00`, with read-only fallback to embedded `/lib/stock/ffx00-stock.bin[0..512]`; `mmcblk0p1` & `mmcblk0p2` **100% untouched**; SPI-NOR read-only) | Zero-USB Uninstall directly from Commander-only `mzd-boot menu` (hold Back on power-on or 3× crash recovery), working OS Settings (`CmdUninstall`), OR drop 0-byte `boot-stock` on FAT32 USB -> `~4 s` Stock `3.0.35` PID-1 flash helper (`option-a2-ffx00 revert --restore-erased-fill --scrub-boot1`) | Restores factory `/dev/ffx00` Sector 0 **first** (power-cut safe: unit boots bone-stock immediately), refills tail sectors `8,192..44,680` back to factory `0xFE` erased fill, and scrubs `mmcblk0boot1` back to its recorded `MZF1` factory fill byte (`PARTITION_ACCESS=0`) -> **0 bytes different** across every flash chip. |
 | **Mode B — Planned Internal A/B Slots (`mmcblk0p3`)** | Adds `mmcblk0p1` tail shrink + `mmcblk0p3` ext4 A/B slots (`mmcblk0p2` remains bit-identical; dry-run verifiable via `mzd-boot plan` / `mzd-boot verify-revert`) | Same Stock `3.0.35` escape path (`boot-stock` / `mzd-boot reboot-stock`) completely outside the guest OS | Restores factory `/dev/ffx00` Sector 0 first, restores bit-exact 512 B factory MBR (`p1` expanded & verified with Stock `mkfs.relfs`/`fsck.relfs`, `p3` removed, `p2` untouched), and wipes `/dev/ffx00` tail to `0xFE`. |
 
 ---

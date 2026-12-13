@@ -15,6 +15,28 @@ use std::path::{Component, Path, PathBuf};
 /// Supported `cmu-boot.toml` schema version.
 pub const SUPPORTED_SCHEMA: u32 = 1;
 
+/// Default display label when optional `name` is omitted or blank in `cmu-boot.toml`.
+pub const DEFAULT_UNNAMED_OS: &str = "<unnamed>";
+/// Alias retained for compatibility.
+pub const DEFAULT_USB_OS_NAME: &str = DEFAULT_UNNAMED_OS;
+/// Maximum length of optional short ASCII `version` in `cmu-boot.toml`.
+pub const MAX_VERSION_BYTES: usize = 24;
+
+/// Format `<Name> <Version>` when `version` is non-empty, or `<Name>` (or `<unnamed>`) with
+/// zero trailing whitespace when `version` is omitted or blank.
+pub fn format_os_display_name(name: &str, version: Option<&str>) -> String {
+    let base = name.trim();
+    let base = if base.is_empty() {
+        DEFAULT_UNNAMED_OS
+    } else {
+        base
+    };
+    match version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => format!("{base} {v}"),
+        None => base.to_string(),
+    }
+}
+
 /// Maximum permitted `cmu-boot.toml` size (`64 KiB`).
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
@@ -41,6 +63,7 @@ impl Default for ManifestSafety {
 pub struct LiveUsbManifest {
     pub schema: u32,
     pub name: String,
+    pub version: Option<String>,
     pub board: String,
     pub kexec_module: Option<PathBuf>,
     pub kernel: PathBuf,
@@ -52,6 +75,14 @@ pub struct LiveUsbManifest {
     pub dtb_sha256: Digest,
     pub initramfs_sha256: Option<Digest>,
     pub safety: ManifestSafety,
+}
+
+impl LiveUsbManifest {
+    /// Display label formatted as `<Name> <Version>` when `version` is present, else `<Name>`
+    /// (or `<unnamed>` when `name` was omitted/blank).
+    pub fn display_name(&self) -> String {
+        format_os_display_name(&self.name, self.version.as_deref())
+    }
 }
 
 /// Manifest parsing or validation error.
@@ -194,6 +225,7 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
 
     let mut schema: Option<u32> = None;
     let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
     let mut board: Option<String> = None;
     let mut kexec_module: Option<PathBuf> = None;
     let mut kernel: Option<PathBuf> = None;
@@ -255,6 +287,18 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
                 schema = Some(n);
             }
             (Section::Root, "name") => name = Some(parse_quoted_string(val, line_no, key)?),
+            (Section::Root, "version") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    if !trimmed.is_ascii() || trimmed.len() > MAX_VERSION_BYTES {
+                        return Err(ManifestError(format!(
+                            "line {line_no}: `version` must be printable ASCII <= {MAX_VERSION_BYTES} bytes"
+                        )));
+                    }
+                    version = Some(trimmed.to_string());
+                }
+            }
             (Section::Root, "board") => board = Some(parse_quoted_string(val, line_no, key)?),
             (Section::Root, "kexec_mode") => {
                 // Validated for compatibility with Stock carrier manifests (`staged` or `direct`).
@@ -353,7 +397,10 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
 
     let schema =
         schema.ok_or_else(|| ManifestError("missing required `schema = 1`".to_string()))?;
-    let name = name.ok_or_else(|| ManifestError("missing required `name`".to_string()))?;
+    let name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_UNNAMED_OS.to_string());
     let board = board.ok_or_else(|| ManifestError("missing required `board`".to_string()))?;
     let kernel = kernel.ok_or_else(|| ManifestError("missing required `kernel`".to_string()))?;
     let dtb = dtb.ok_or_else(|| ManifestError("missing required `dtb`".to_string()))?;
@@ -379,6 +426,7 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
     Ok(LiveUsbManifest {
         schema,
         name,
+        version,
         board,
         kexec_module,
         kernel,
@@ -436,5 +484,42 @@ escape_hatch = "hold-back"
         );
         assert!(parse_manifest(&format!("{VALID_DRIVE10_TOML}\nevil = \"1\"\n")).is_err());
         assert!(parse_manifest(&VALID_DRIVE10_TOML.replace("schema = 1", "schema = 2")).is_err());
+    }
+
+    #[test]
+    fn optional_name_falls_back_to_unnamed_and_formats_optional_version() {
+        let without_name = VALID_DRIVE10_TOML.replace("name = \"Greenlight OS 2.0.0\"\n", "");
+        let m = parse_manifest(&without_name).expect("manifest without name");
+        assert_eq!(m.name, DEFAULT_UNNAMED_OS);
+        assert_eq!(m.version, None);
+        assert_eq!(m.display_name(), "<unnamed>");
+
+        let blank_name = VALID_DRIVE10_TOML.replace("Greenlight OS 2.0.0", "   ");
+        let m2 = parse_manifest(&blank_name).expect("manifest with blank name");
+        assert_eq!(m2.name, DEFAULT_UNNAMED_OS);
+        assert_eq!(m2.display_name(), "<unnamed>");
+
+        let with_ver = VALID_DRIVE10_TOML.replace(
+            "name = \"Greenlight OS 2.0.0\"",
+            "name = \"Greenlight\"\nversion = \"0.5.0\"",
+        );
+        let m3 = parse_manifest(&with_ver).expect("manifest with name + version");
+        assert_eq!(m3.name, "Greenlight");
+        assert_eq!(m3.version.as_deref(), Some("0.5.0"));
+        assert_eq!(m3.display_name(), "Greenlight 0.5.0");
+
+        let blank_ver = VALID_DRIVE10_TOML.replace(
+            "name = \"Greenlight OS 2.0.0\"",
+            "name = \"Greenlight\"\nversion = \"   \"",
+        );
+        let m4 = parse_manifest(&blank_ver).expect("manifest with blank version");
+        assert_eq!(m4.version, None);
+        assert_eq!(m4.display_name(), "Greenlight");
+
+        let too_long_ver = VALID_DRIVE10_TOML.replace(
+            "name = \"Greenlight OS 2.0.0\"",
+            "name = \"Greenlight\"\nversion = \"01234567890123456789012345\"",
+        );
+        assert!(parse_manifest(&too_long_ver).is_err());
     }
 }

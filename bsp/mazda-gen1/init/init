@@ -227,6 +227,9 @@ MZD_DRM_NODE=$(discover_imx_drm_node /sys/class/drm /dev/dri 2>/dev/null || true
 if [ -n "$MZD_DRM_NODE" ]; then
     export MZD_DRM_DEVICE="$MZD_DRM_NODE"
 fi
+# 0c. Early-boot Commander-only `mzd-boot menu` check (0 ms DRM overhead on normal Fast-Boot;
+#     only opens DRM if Back is held on power-on or a valid OS USB stick is plugged at boot).
+maybe_run_early_boot_menu /bin/mzd-boot /lib/stock/ffx00-stock.bin "$MZD_DRM_NODE"
 if should_launch_mzdd /etc/mzd/mzdd-disabled; then
     "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 --crash-rescue-stock /lib/stock/ffx00-stock.bin -- /bin/mzdd --cmu &
     boot_stage "mzdd_spawned"
@@ -238,15 +241,19 @@ if should_launch_mzdd /etc/mzd/mzdd-disabled; then
         usleep 5000
         mzd_w=$((mzd_w + 1))
     done
+    MZD_GUEST_RESCUE_ARGS=""
 else
     echo "MZD_MZDD_DISABLED: skipping /bin/mzdd (user OS owns DO_WDI 400ms + VIP 0x0030, Reverse camera, LVDS backlight & ACC-OFF; boot/USB recovery remains intact)"
     boot_stage "mzdd_skipped"
+    MZD_GUEST_RESCUE_ARGS="--crash-rescue-stock /lib/stock/ffx00-stock.bin"
 fi
 if [ -x /etc/mzd/guest-start.sh ] && [ ! -L /etc/mzd/guest-start.sh ]; then
-    "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 524288 -- /etc/mzd/guest-start.sh &
+    # shellcheck disable=SC2086
+    "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 524288 $MZD_GUEST_RESCUE_ARGS -- /etc/mzd/guest-start.sh &
     boot_stage "mzd_guest_spawned"
 elif [ -x /bin/mzd-guest ] && [ ! -L /bin/mzd-guest ]; then
-    "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 524288 -- /bin/mzd-guest &
+    # shellcheck disable=SC2086
+    "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 524288 $MZD_GUEST_RESCUE_ARGS -- /bin/mzd-guest &
     boot_stage "mzd_guest_spawned"
 fi
 

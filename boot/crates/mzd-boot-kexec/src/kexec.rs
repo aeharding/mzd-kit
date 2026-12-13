@@ -1273,6 +1273,8 @@ const MAX_KEXEC_MODULE_BYTES: u64 = 16 * 1024 * 1024;
 pub struct VerifiedBundleReport {
     pub schema: u32,
     pub name: String,
+    pub version: Option<String>,
+    pub display_name: String,
     pub board: String,
     pub kexec_module_path: Option<PathBuf>,
     pub kexec_module_bytes: Option<usize>,
@@ -1377,9 +1379,12 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
             _ => (None, None),
         };
 
+    let display_name = manifest.display_name();
     Ok(VerifiedBundleReport {
         schema: manifest.schema,
         name: manifest.name,
+        version: manifest.version,
+        display_name,
         board: manifest.board,
         kexec_module_path: manifest.kexec_module,
         kexec_module_bytes,

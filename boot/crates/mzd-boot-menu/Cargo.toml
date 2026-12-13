@@ -1,0 +1,11 @@
+[package]
+name = "mzd-boot-menu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Minimalist Commander-only 800x480 DRM dumb-buffer UI and state machine for mzd-boot (zero external deps)"
+
+[dependencies]
+mzd-boot-kexec = { path = "../mzd-boot-kexec" }

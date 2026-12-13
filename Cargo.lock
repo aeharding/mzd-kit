@@ -1502,6 +1502,7 @@ version = "0.4.0"
 dependencies = [
  "mzd-boot-kexec",
  "mzd-boot-layout",
+ "mzd-boot-menu",
 ]
 
 [[package]]
@@ -1514,6 +1515,13 @@ dependencies = [
 [[package]]
 name = "mzd-boot-layout"
 version = "0.4.0"
+
+[[package]]
+name = "mzd-boot-menu"
+version = "0.4.0"
+dependencies = [
+ "mzd-boot-kexec",
+]
 
 [[package]]
 name = "mzd-carrier"

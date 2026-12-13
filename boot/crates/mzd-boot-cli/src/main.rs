@@ -11,16 +11,30 @@ use mzd_boot_kexec::kexec::{
     run_live_usb_override, verify_os_bundle, KexecPlan, LiveUsbOptions, LiveUsbOutcome,
     VerifiedBundleReport, DEFAULT_STOCK_TOOB_PATH,
 };
+use mzd_boot_kexec::sha256::Sha256;
 use mzd_boot_kexec::toob::{
-    parse_mbr_sector0, read_ro_prefix_exact, verify_bootloader_preflight_ro, TOOB_SECTOR_SIZE,
+    parse_mbr_sector0, read_regular_bounded, read_ro_prefix_exact, verify_bootloader_preflight_ro,
+    TOOB_SECTOR_SIZE,
 };
+use mzd_boot_kexec::zimage::splice_zimage_with_dtb;
 use mzd_boot_layout::{
     plan_factory_revert, plan_install, FactoryMbrLayout, InstallPlan, RegionProfile, RevertPlan,
     ShrinkPolicy, HARDWARE_EMMC_TOTAL_SECTORS, MIB, SECTOR_SIZE,
 };
+use mzd_boot_menu::hw_linux::{
+    check_early_boot_trigger, run_hosted_usb_prompt, run_standalone_menu, HostedPromptConfig,
+    StandaloneMenuConfig,
+};
+use mzd_boot_menu::png::write_xrgb8888_png;
+use mzd_boot_menu::render::{render_menu, Canvas, SCREEN_H, SCREEN_W};
+use mzd_boot_menu::state::{
+    format_os_label, MenuAction, MenuState, ProgressKind, ReturnScreen, Screen, UsbBundleInfo,
+    DEFAULT_RECOVERY_COUNTDOWN_S,
+};
 use std::env;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
 
 /// Exit code matching FMVSS 111 Reverse-gear kexec deferral.
 const EXIT_DEFERRED_ON_REVERSE: u8 = 13;
@@ -34,6 +48,13 @@ fn print_usage() {
            mzd-boot plan [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--min-p3-mib <MiB>] [--json]\n\
            mzd-boot verify-revert [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--json]\n\
            mzd-boot verify-bundle --boot-dir <DIR> [--json]\n\
+           mzd-boot menu [--check-trigger] [--probe-ms <MS>] [--recovery [--countdown <S>]]\n\
+                         [--installed-name <NAME>] [--installed-version <VER>] [--usb-name <NAME>] [--usb-version <VER>]\n\
+                         [--stock-toob <PATH>] [--carrier-bin <PATH>] [--option-a2-bin <PATH>] [--drm-device <PATH>]\n\
+                         [--dump-png <PATH> --screen <main|recovery|usb|confirm-uninstall|confirm-install|popup|installing|uninstalling> [--focus <N>] [--step <N>] [--paused]]\n\
+           mzd-boot usb-prompt --stdin-keys --no-hw-io --bundle-dir <DIR> [--os-name <NAME>] [--os-version <VER>]\n\
+                               [--installed-name <NAME>] [--installed-version <VER>] [--stock-toob <PATH>] [--drm-device <PATH>]\n\
+                               [--allow-install | --no-install] [--headless] [--dump-png <PATH>]\n\
            mzd-boot live-usb-boot (--usb-dir <DIR> | --scan-dev) [--poll-ms <MS>] [--cmdline-file <PATH>]\n\
                                   [--stock-toob <PATH>] [--reverse-gpio <PATH>] [--reverse-active-low|--reverse-active-high]\n\
                                   [--escape-flag <PATH>] [--no-evdev] [--dry-run] [--load-only] [--json]\n\
@@ -620,11 +641,17 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
             Some(s) => format!("\"{}\"", json_escape(s)),
             None => "null".to_string(),
         };
+        let version_json = match &report.version {
+            Some(v) => format!("\"{}\"", json_escape(v)),
+            None => "null".to_string(),
+        };
         format!(
             "{{\n\
              \x20 \"status\": \"BUNDLE_VERIFY_OK\",\n\
              \x20 \"schema\": {},\n\
              \x20 \"name\": \"{}\",\n\
+             \x20 \"version\": {version_json},\n\
+             \x20 \"display_name\": \"{}\",\n\
              \x20 \"board\": \"{}\",\n\
              \x20 \"kexec_module\": {kexec_module_json},\n\
              \x20 \"kernel\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}},\n\
@@ -635,6 +662,7 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
              }}",
             report.schema,
             json_escape(&report.name),
+            json_escape(&report.display_name),
             json_escape(&report.board),
             json_escape(&report.kernel_path.display().to_string()),
             report.kernel_bytes,
@@ -649,7 +677,7 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
     } else {
         let mut lines = vec![format!(
             "BUNDLE_VERIFY_OK: name=\"{}\" board={} schema={}",
-            report.name, report.board, report.schema
+            report.display_name, report.board, report.schema
         )];
         if let (Some(p), Some(bytes), Some(sha)) = (
             &report.kexec_module_path,
@@ -769,6 +797,622 @@ fn run_reboot_stock(args: &[String]) -> Result<CmdResult, String> {
     Ok(CmdResult::ok(format_kexec_plan(tag, &plan, json)))
 }
 
+fn read_installed_os_label(explicit_name: Option<&str>, explicit_ver: Option<&str>) -> String {
+    let from_name = if explicit_name.is_some() {
+        None
+    } else {
+        fs::read_to_string("/etc/mzd/os-name").ok()
+    };
+    let from_ver = if explicit_ver.is_some() {
+        None
+    } else {
+        fs::read_to_string("/etc/mzd/os-version").ok()
+    };
+    format_os_label(
+        explicit_name.or(from_name.as_deref()),
+        explicit_ver.or(from_ver.as_deref()),
+    )
+}
+
+fn version_badge() -> String {
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn run_menu(args: &[String]) -> Result<CmdResult, String> {
+    let mut check_trigger = false;
+    let mut probe_ms: u64 = 0;
+    let mut recovery = false;
+    let mut countdown_s: u8 = DEFAULT_RECOVERY_COUNTDOWN_S;
+    let mut paused = false;
+    let mut installed_name_arg: Option<String> = None;
+    let mut installed_ver_arg: Option<String> = None;
+    let mut usb_name_arg: Option<String> = None;
+    let mut usb_ver_arg: Option<String> = None;
+    let mut stock_toob = PathBuf::from(DEFAULT_STOCK_TOOB_PATH);
+    let mut carrier_bin = PathBuf::from("/bin/mzd-carrier");
+    let mut option_a2_bin = PathBuf::from("/bin/option-a2-ffx00");
+    let mut drm_device: Option<PathBuf> = None;
+    let mut dump_png: Option<PathBuf> = None;
+    let mut dump_screen = String::from("main");
+    let mut dump_focus: usize = 0;
+    let mut dump_step: usize = 1;
+    let mut allow_install_override: Option<bool> = None;
+    let mut allow_uninstall_override: Option<bool> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check-trigger" => {
+                check_trigger = true;
+                i += 1;
+            }
+            "--probe-ms" => {
+                probe_ms = parse_u64_flag("--probe-ms", args.get(i + 1))?;
+                i += 2;
+            }
+            "--recovery" => {
+                recovery = true;
+                i += 1;
+            }
+            "--countdown" => {
+                let n = parse_u64_flag("--countdown", args.get(i + 1))?;
+                countdown_s = n.clamp(1, 99) as u8;
+                i += 2;
+            }
+            "--paused" => {
+                paused = true;
+                i += 1;
+            }
+            "--installed-name" => {
+                installed_name_arg =
+                    Some(require_str("--installed-name", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--installed-version" => {
+                installed_ver_arg =
+                    Some(require_str("--installed-version", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--usb-name" => {
+                usb_name_arg = Some(require_str("--usb-name", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--usb-version" => {
+                usb_ver_arg = Some(require_str("--usb-version", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--stock-toob" => {
+                stock_toob = PathBuf::from(require_str("--stock-toob", args.get(i + 1))?);
+                i += 2;
+            }
+            "--carrier-bin" => {
+                carrier_bin = PathBuf::from(require_str("--carrier-bin", args.get(i + 1))?);
+                i += 2;
+            }
+            "--option-a2-bin" => {
+                option_a2_bin = PathBuf::from(require_str("--option-a2-bin", args.get(i + 1))?);
+                i += 2;
+            }
+            "--drm-device" => {
+                drm_device = Some(PathBuf::from(require_str("--drm-device", args.get(i + 1))?));
+                i += 2;
+            }
+            "--dump-png" => {
+                dump_png = Some(PathBuf::from(require_str("--dump-png", args.get(i + 1))?));
+                i += 2;
+            }
+            "--screen" => {
+                dump_screen = require_str("--screen", args.get(i + 1))?.to_string();
+                i += 2;
+            }
+            "--focus" => {
+                dump_focus = parse_u64_flag("--focus", args.get(i + 1))? as usize;
+                i += 2;
+            }
+            "--step" => {
+                dump_step = parse_u64_flag("--step", args.get(i + 1))? as usize;
+                i += 2;
+            }
+            "--allow-install" => {
+                allow_install_override = Some(true);
+                i += 1;
+            }
+            "--no-install" => {
+                allow_install_override = Some(false);
+                i += 1;
+            }
+            "--no-uninstall" => {
+                allow_uninstall_override = Some(false);
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(CmdResult::ok(String::new()));
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+
+    if check_trigger {
+        let (triggered, usb_opt) = check_early_boot_trigger(probe_ms)?;
+        return if triggered {
+            let reason = match usb_opt {
+                Some(u) => format!("MENU_TRIGGERED: usb={}", u.name),
+                None => "MENU_TRIGGERED: back_held".to_string(),
+            };
+            Ok(CmdResult::ok(reason))
+        } else {
+            Ok(CmdResult {
+                code: ExitCode::from(1),
+                output: String::new(),
+            })
+        };
+    }
+
+    let installed_name =
+        read_installed_os_label(installed_name_arg.as_deref(), installed_ver_arg.as_deref());
+    let has_stock = stock_toob.is_file();
+    let allow_install = allow_install_override.unwrap_or(has_stock || dump_png.is_some());
+    let allow_uninstall = allow_uninstall_override.unwrap_or(has_stock || dump_png.is_some());
+
+    if let Some(png_path) = dump_png {
+        let usb_name = format_os_label(usb_name_arg.as_deref(), usb_ver_arg.as_deref());
+        let dummy_usb = UsbBundleInfo {
+            bundle_dir: PathBuf::from("/mnt/usb"),
+            name: usb_name,
+            kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
+            kernel_sha256: "00".repeat(32),
+            dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
+            dtb_sha256: "22".repeat(32),
+            initramfs_path: None,
+            initramfs_sha256: None,
+            cmdline: None,
+        };
+        let (screen, usb) = match dump_screen.as_str() {
+            "main" => (Screen::Main { focus: dump_focus }, None),
+            "recovery" => (
+                Screen::Recovery {
+                    focus: dump_focus,
+                    countdown_s,
+                    paused,
+                },
+                None,
+            ),
+            "usb" => (Screen::MainWithUsb { focus: dump_focus }, Some(dummy_usb)),
+            "confirm-uninstall" => (
+                Screen::ConfirmUninstall {
+                    focus: dump_focus,
+                    return_to: ReturnScreen::Main,
+                },
+                None,
+            ),
+            "confirm-install" => (
+                Screen::ConfirmInstall {
+                    focus: dump_focus,
+                    return_to: ReturnScreen::MainWithUsb,
+                },
+                Some(dummy_usb),
+            ),
+            "popup" => (Screen::ParkedPopup { focus: dump_focus }, Some(dummy_usb)),
+            "installing" => (
+                Screen::Progress {
+                    kind: ProgressKind::Installing,
+                    step_idx: dump_step,
+                },
+                Some(dummy_usb),
+            ),
+            "uninstalling" => (
+                Screen::Progress {
+                    kind: ProgressKind::Uninstalling,
+                    step_idx: dump_step,
+                },
+                None,
+            ),
+            other => {
+                return Err(format!(
+                    "unknown --screen '{other}' (expected main, recovery, usb, confirm-uninstall, confirm-install, popup, installing, or uninstalling)"
+                ));
+            }
+        };
+        let state = MenuState {
+            version: version_badge(),
+            installed_name,
+            allow_install,
+            allow_uninstall,
+            usb,
+            screen,
+        };
+        let mut canvas = Canvas::new();
+        render_menu(&state, &mut canvas);
+        write_xrgb8888_png(&png_path, &canvas.pixels, SCREEN_W as u32, SCREEN_H as u32)
+            .map_err(|e| format!("write PNG {}: {e}", png_path.display()))?;
+        return Ok(CmdResult::ok(format!(
+            "DUMP_PNG_OK: screen={dump_screen} path={}",
+            png_path.display()
+        )));
+    }
+
+    let mut state = if recovery {
+        MenuState::new_recovery(
+            version_badge(),
+            Some(&installed_name),
+            countdown_s,
+            allow_install,
+            allow_uninstall,
+        )
+    } else {
+        MenuState::new_main(
+            version_badge(),
+            Some(&installed_name),
+            None,
+            allow_install,
+            allow_uninstall,
+        )
+    };
+    let cfg = StandaloneMenuConfig {
+        drm_device,
+        probe_ms,
+        skip_hw_probe: false,
+    };
+    // Keep `_outcome` alive across `execute_standalone_menu_action` so any active USB mountpoint
+    // (for TryUsb / InstallUsb) and progress DRM scanout stay intact until action execution ends!
+    let outcome = run_standalone_menu(&mut state, &cfg)?;
+    execute_standalone_menu_action(
+        outcome.action.clone(),
+        &installed_name,
+        &stock_toob,
+        &carrier_bin,
+        &option_a2_bin,
+    )
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct StagedInstallBundle {
+    kernel_guard: TempFileGuard,
+    kernel_sha256: String,
+    initramfs: Option<(PathBuf, String)>,
+    cmdline: Option<String>,
+}
+
+/// Bounded read caps matching `mzd-boot-kexec` & `mzd-carrier` flash-helper limits.
+const MAX_INSTALL_KERNEL_BYTES: u64 = 18 * 1024 * 1024;
+const MAX_INSTALL_DTB_BYTES: u64 = 1024 * 1024;
+
+/// Re-verify a USB OS bundle right before flashing (eliminating TOCTOU swap/tamper), splice
+/// `zImage + DTB` cleanly for Mazda IBC Split-TOOB `type=0`, and stage the spliced kernel into
+/// `stage_dir` with its exact SHA-256 digest.
+fn stage_spliced_install_kernel(
+    usb: &UsbBundleInfo,
+    stage_dir: &Path,
+) -> Result<StagedInstallBundle, String> {
+    let rep = verify_os_bundle(&usb.bundle_dir)
+        .map_err(|e| format!("re-verify USB bundle before install: {e}"))?;
+    if rep.kernel_sha256 != usb.kernel_sha256 {
+        return Err(
+            "USB bundle kernel SHA-256 changed since menu opened (refusing install)".to_string(),
+        );
+    }
+    if rep.dtb_sha256 != usb.dtb_sha256 {
+        return Err(
+            "USB bundle DTB SHA-256 changed since menu opened (refusing install)".to_string(),
+        );
+    }
+    let rep_ir_sha = rep.initramfs_sha256.clone();
+    if rep_ir_sha != usb.initramfs_sha256 {
+        return Err(
+            "USB bundle initramfs SHA-256 changed since menu opened (refusing install)".to_string(),
+        );
+    }
+
+    let kernel_path = usb.bundle_dir.join(&rep.kernel_path);
+    let dtb_path = usb.bundle_dir.join(&rep.dtb_path);
+    let kernel_bytes = read_regular_bounded(&kernel_path, MAX_INSTALL_KERNEL_BYTES)
+        .map_err(|e| format!("read verified USB kernel {}: {e}", kernel_path.display()))?;
+    let dtb_bytes = read_regular_bounded(&dtb_path, MAX_INSTALL_DTB_BYTES)
+        .map_err(|e| format!("read verified USB DTB {}: {e}", dtb_path.display()))?;
+    // Re-check exact hashes on the bytes we just read before splicing.
+    if Sha256::hash_bytes(&kernel_bytes).to_string() != usb.kernel_sha256 {
+        return Err("USB kernel bytes changed during read (refusing install)".to_string());
+    }
+    if Sha256::hash_bytes(&dtb_bytes).to_string() != usb.dtb_sha256 {
+        return Err("USB DTB bytes changed during read (refusing install)".to_string());
+    }
+
+    let prepared = splice_zimage_with_dtb(&kernel_bytes, &dtb_bytes)
+        .map_err(|e| format!("splice USB zImage+DTB for Split-TOOB install: {e}"))?;
+    let spliced_sha = Sha256::hash_bytes(&prepared.bytes).to_string();
+
+    fs::create_dir_all(stage_dir)
+        .map_err(|e| format!("create install stage dir {}: {e}", stage_dir.display()))?;
+    let staged_path = stage_dir.join(format!(
+        "mzd-boot-install-kernel-{}.dtb",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&staged_path);
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_path)
+            .map_err(|e| {
+                format!(
+                    "create spliced install kernel {}: {e}",
+                    staged_path.display()
+                )
+            })?;
+        f.write_all(&prepared.bytes).map_err(|e| {
+            format!(
+                "write spliced install kernel {}: {e}",
+                staged_path.display()
+            )
+        })?;
+    }
+
+    let initramfs = match (rep.initramfs_path, rep_ir_sha) {
+        (Some(p), Some(sha)) => Some((usb.bundle_dir.join(p), sha)),
+        _ => None,
+    };
+
+    Ok(StagedInstallBundle {
+        kernel_guard: TempFileGuard(staged_path),
+        kernel_sha256: spliced_sha,
+        initramfs,
+        cmdline: rep.cmdline,
+    })
+}
+
+fn execute_standalone_menu_action(
+    action: MenuAction,
+    installed_name: &str,
+    stock_toob: &Path,
+    carrier_bin: &Path,
+    option_a2_bin: &Path,
+) -> Result<CmdResult, String> {
+    match action {
+        MenuAction::None | MenuAction::BootInstalled | MenuAction::Dismiss => {
+            Ok(CmdResult::ok("MENU_ACTION: boot_installed".to_string()))
+        }
+        MenuAction::Preempted => Ok(CmdResult {
+            code: ExitCode::from(12),
+            output: "MENU_ACTION: preempted".to_string(),
+        }),
+        MenuAction::BootStock => {
+            let plan = plan_stock_kexec_from_toob_file(stock_toob).map_err(|e| e.to_string())?;
+            let mut transport = native_kexec_transport();
+            execute_kexec_plan(&plan, transport.as_mut(), false).map_err(|e| e.to_string())?;
+            Ok(CmdResult::ok("MENU_ACTION: boot_stock".to_string()))
+        }
+        MenuAction::TryUsb(usb) => {
+            let opts = LiveUsbOptions {
+                usb_dir: Some(usb.bundle_dir),
+                cmdline_path: PathBuf::from("/dev/null"),
+                stock_toob_path: stock_toob.to_path_buf(),
+                probe_evdev: false,
+                ..LiveUsbOptions::default()
+            };
+            let mut transport = native_kexec_transport();
+            let outcome =
+                run_live_usb_override(&opts, transport.as_mut()).map_err(|e| e.to_string())?;
+            if matches!(outcome, LiveUsbOutcome::DeferredOnReverse { .. }) {
+                return Ok(CmdResult {
+                    code: ExitCode::from(EXIT_DEFERRED_ON_REVERSE),
+                    output: "MENU_ACTION: deferred_on_reverse".to_string(),
+                });
+            }
+            Ok(CmdResult::ok("MENU_ACTION: try_usb".to_string()))
+        }
+        MenuAction::InstallUsb(usb) => {
+            let staged = stage_spliced_install_kernel(&usb, Path::new("/tmp"))?;
+            let mut cmd = Command::new(carrier_bin);
+            cmd.args([
+                "kexec-stock",
+                "--ffx00-image",
+                &stock_toob.to_string_lossy(),
+                "--flash-helper-action",
+                "update",
+                "--option-a2-bin",
+                &option_a2_bin.to_string_lossy(),
+                "--os-name",
+                &usb.name,
+                "--kernel",
+                &staged.kernel_guard.0.to_string_lossy(),
+                "--expected-kernel-sha256",
+                &staged.kernel_sha256,
+            ]);
+            if let Some((ref ir, ref ir_sha)) = staged.initramfs {
+                cmd.args([
+                    "--initramfs",
+                    &ir.to_string_lossy(),
+                    "--expected-initramfs-sha256",
+                    ir_sha,
+                ]);
+            }
+            if let Some(ref cl) = staged.cmdline {
+                cmd.args(["--cmdline", cl]);
+            }
+            let status = cmd
+                .status()
+                .map_err(|e| format!("spawn {}: {e}", carrier_bin.display()))?;
+            if !status.success() {
+                return Err(format!("carrier update kexec failed with status {status}"));
+            }
+            Ok(CmdResult::ok("MENU_ACTION: install_usb".to_string()))
+        }
+        MenuAction::UninstallStock => {
+            let status = Command::new(carrier_bin)
+                .args([
+                    "kexec-stock",
+                    "--ffx00-image",
+                    &stock_toob.to_string_lossy(),
+                    "--flash-helper-action",
+                    "uninstall",
+                    "--restore-erased-fill",
+                    "--scrub-boot1",
+                    "--option-a2-bin",
+                    &option_a2_bin.to_string_lossy(),
+                    "--os-name",
+                    installed_name,
+                ])
+                .status()
+                .map_err(|e| format!("spawn {}: {e}", carrier_bin.display()))?;
+            if !status.success() {
+                return Err(format!(
+                    "carrier uninstall kexec failed with status {status}"
+                ));
+            }
+            Ok(CmdResult::ok("MENU_ACTION: uninstall_stock".to_string()))
+        }
+    }
+}
+
+fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
+    let mut bundle_dir: Option<PathBuf> = None;
+    let mut stdin_keys = false;
+    let mut no_hw_io = false;
+    let mut headless = false;
+    let mut os_name_arg: Option<String> = None;
+    let mut os_ver_arg: Option<String> = None;
+    let mut installed_name_arg: Option<String> = None;
+    let mut installed_ver_arg: Option<String> = None;
+    let mut stock_toob = PathBuf::from(DEFAULT_STOCK_TOOB_PATH);
+    let mut drm_device: Option<PathBuf> = None;
+    let mut allow_install_override: Option<bool> = None;
+    let mut dump_png: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bundle-dir" => {
+                bundle_dir = Some(PathBuf::from(require_str("--bundle-dir", args.get(i + 1))?));
+                i += 2;
+            }
+            "--stdin-keys" => {
+                stdin_keys = true;
+                i += 1;
+            }
+            "--no-hw-io" => {
+                no_hw_io = true;
+                i += 1;
+            }
+            "--headless" => {
+                headless = true;
+                i += 1;
+            }
+            "--os-name" => {
+                os_name_arg = Some(require_str("--os-name", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--os-version" => {
+                os_ver_arg = Some(require_str("--os-version", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--installed-name" => {
+                installed_name_arg =
+                    Some(require_str("--installed-name", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--installed-version" => {
+                installed_ver_arg =
+                    Some(require_str("--installed-version", args.get(i + 1))?.to_string());
+                i += 2;
+            }
+            "--stock-toob" => {
+                stock_toob = PathBuf::from(require_str("--stock-toob", args.get(i + 1))?);
+                i += 2;
+            }
+            "--drm-device" => {
+                drm_device = Some(PathBuf::from(require_str("--drm-device", args.get(i + 1))?));
+                i += 2;
+            }
+            "--allow-install" => {
+                allow_install_override = Some(true);
+                i += 1;
+            }
+            "--no-install" => {
+                allow_install_override = Some(false);
+                i += 1;
+            }
+            "--dump-png" => {
+                dump_png = Some(PathBuf::from(require_str("--dump-png", args.get(i + 1))?));
+                i += 2;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(CmdResult::ok(String::new()));
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+
+    let dir = bundle_dir.ok_or_else(|| "usb-prompt requires --bundle-dir <DIR>".to_string())?;
+    let report = verify_os_bundle(&dir).map_err(|e| e.to_string())?;
+    let usb_name = if let Some(ref explicit_name) = os_name_arg {
+        format_os_label(
+            Some(explicit_name.as_str()),
+            os_ver_arg.as_deref().or(report.version.as_deref()),
+        )
+    } else if os_ver_arg.is_some() {
+        format_os_label(Some(report.name.as_str()), os_ver_arg.as_deref())
+    } else {
+        format_os_label(Some(report.name.as_str()), report.version.as_deref())
+    };
+    let installed_name =
+        read_installed_os_label(installed_name_arg.as_deref(), installed_ver_arg.as_deref());
+    let allow_install = allow_install_override.unwrap_or_else(|| stock_toob.is_file());
+
+    let usb = UsbBundleInfo {
+        bundle_dir: dir.clone(),
+        name: usb_name,
+        kernel_path: dir.join(&report.kernel_path),
+        kernel_sha256: report.kernel_sha256.to_string(),
+        dtb_path: dir.join(&report.dtb_path),
+        dtb_sha256: report.dtb_sha256.to_string(),
+        initramfs_path: report.initramfs_path.map(|p| dir.join(p)),
+        initramfs_sha256: report.initramfs_sha256.map(|d| d.to_string()),
+        cmdline: report.cmdline,
+    };
+
+    let mut state =
+        MenuState::new_parked_popup(version_badge(), Some(&installed_name), usb, allow_install);
+
+    if let Some(png_path) = dump_png {
+        let mut canvas = Canvas::new();
+        render_menu(&state, &mut canvas);
+        write_xrgb8888_png(&png_path, &canvas.pixels, SCREEN_W as u32, SCREEN_H as u32)
+            .map_err(|e| format!("write PNG {}: {e}", png_path.display()))?;
+        return Ok(CmdResult::ok(format!(
+            "DUMP_PNG_OK: screen=popup path={}",
+            png_path.display()
+        )));
+    }
+
+    if !stdin_keys || !no_hw_io {
+        return Err(
+            "usb-prompt requires `--stdin-keys --no-hw-io` (hosted mode leaves SPI/WDI/LVDS exclusively to the caller)".to_string(),
+        );
+    }
+
+    let code = run_hosted_usb_prompt(
+        &mut state,
+        &HostedPromptConfig {
+            drm_device,
+            headless,
+        },
+    )?;
+    Ok(CmdResult {
+        code: ExitCode::from(code),
+        output: String::new(),
+    })
+}
+
 fn run(args: &[String]) -> Result<CmdResult, String> {
     if args.len() < 2 {
         print_usage();
@@ -781,11 +1425,13 @@ fn run(args: &[String]) -> Result<CmdResult, String> {
         }
         "plan" | "verify-revert" => run_plan_or_revert(&args[1], &args[2..]),
         "verify-bundle" => run_verify_bundle(&args[2..]),
+        "menu" => run_menu(&args[2..]),
+        "usb-prompt" => run_usb_prompt(&args[2..]),
         "preflight" => run_preflight(&args[2..]),
         "live-usb-boot" => run_live_usb_boot(&args[2..]),
         "reboot-stock" => run_reboot_stock(&args[2..]),
         other => Err(format!(
-            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, live-usb-boot, or reboot-stock)"
+            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, menu, usb-prompt, live-usb-boot, or reboot-stock)"
         )),
     }
 }
@@ -1215,6 +1861,161 @@ mod tests {
             .expect("symlinked kernel must fail");
             assert!(err_sym.contains("symlink"));
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_menu_dump_png_all_screens_and_usb_prompt_contract() {
+        let dir = mktemp("menu-cli");
+        fs::create_dir_all(dir.join("boot")).unwrap();
+        let mut z = vec![0x00u8; 4096];
+        z[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+        z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        let zlen = z.len() as u32;
+        z[0x2c..0x30].copy_from_slice(&zlen.to_le_bytes());
+        let dtb = minimal_dtb();
+        let k_sha = Sha256::hash_bytes(&z);
+        let d_sha = Sha256::hash_bytes(&dtb);
+        fs::write(dir.join("boot/zImage"), &z).unwrap();
+        fs::write(dir.join("boot/cmu.dtb"), &dtb).unwrap();
+        // Omit `name` intentionally to verify optional `name` -> "<unnamed>" fallback!
+        fs::write(
+            dir.join("cmu-boot.toml"),
+            format!(
+                "schema = 1\nboard = \"mazda-gen1-imx6q\"\n\
+                 kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
+                 [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let vb = run(&s(&[
+            "mzd-boot",
+            "verify-bundle",
+            "--boot-dir",
+            dir.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("verify-bundle with omitted name");
+        assert!(vb.output.contains("\"name\": \"<unnamed>\""));
+        assert!(vb.output.contains("\"version\": null"));
+        assert!(vb.output.contains("\"display_name\": \"<unnamed>\""));
+
+        // Verify optional `name` + `version` formatting (`<Name> <Version>`)
+        fs::write(
+            dir.join("cmu-boot.toml"),
+            format!(
+                "schema = 1\nname = \"Greenlight\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1-imx6q\"\n\
+                 kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
+                 [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
+            ),
+        )
+        .unwrap();
+        let vb2 = run(&s(&[
+            "mzd-boot",
+            "verify-bundle",
+            "--boot-dir",
+            dir.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("verify-bundle with name + version");
+        assert!(vb2.output.contains("\"name\": \"Greenlight\""));
+        assert!(vb2.output.contains("\"version\": \"0.5.0\""));
+        assert!(vb2
+            .output
+            .contains("\"display_name\": \"Greenlight 0.5.0\""));
+
+        for screen in [
+            "main",
+            "recovery",
+            "usb",
+            "confirm-uninstall",
+            "confirm-install",
+            "popup",
+            "installing",
+            "uninstalling",
+        ] {
+            let png = dir.join(format!("{screen}.png"));
+            let res = run(&s(&[
+                "mzd-boot",
+                "menu",
+                "--dump-png",
+                png.to_str().unwrap(),
+                "--screen",
+                screen,
+                "--installed-name",
+                "Greenlight",
+                "--usb-name",
+                "MyOS",
+            ]))
+            .expect("dump-png");
+            assert_eq!(res.code, ExitCode::SUCCESS);
+            let raw = fs::read(&png).unwrap();
+            assert!(raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+            // Verify 800x480 IHDR dimensions
+            assert_eq!(&raw[16..20], &800u32.to_be_bytes());
+            assert_eq!(&raw[20..24], &480u32.to_be_bytes());
+        }
+
+        // usb-prompt --dump-png verifies bundle + writes valid 800x480 PNG
+        let pop_png = dir.join("usb-prompt.png");
+        let pop_res = run(&s(&[
+            "mzd-boot",
+            "usb-prompt",
+            "--bundle-dir",
+            dir.to_str().unwrap(),
+            "--dump-png",
+            pop_png.to_str().unwrap(),
+            "--installed-name",
+            "Greenlight",
+            "--allow-install",
+        ]))
+        .expect("usb-prompt dump-png");
+        assert_eq!(pop_res.code, ExitCode::SUCCESS);
+        assert!(fs::read(&pop_png).unwrap().len() > 1000);
+
+        // usb-prompt without --stdin-keys --no-hw-io fails closed
+        assert!(run(&s(&[
+            "mzd-boot",
+            "usb-prompt",
+            "--bundle-dir",
+            dir.to_str().unwrap(),
+        ]))
+        .is_err());
+
+        // stage_spliced_install_kernel splices plain zImage + DTB cleanly with exact SHA-256
+        // and rejects TOCTOU hash changes fail-closed!
+        let usb_info = UsbBundleInfo {
+            bundle_dir: dir.clone(),
+            name: "Greenlight 0.5.0".to_string(),
+            kernel_path: dir.join("boot/zImage"),
+            kernel_sha256: k_sha.to_string(),
+            dtb_path: dir.join("boot/cmu.dtb"),
+            dtb_sha256: d_sha.to_string(),
+            initramfs_path: None,
+            initramfs_sha256: None,
+            cmdline: None,
+        };
+        let stage_dir = dir.join("stage");
+        let staged =
+            stage_spliced_install_kernel(&usb_info, &stage_dir).expect("splice zImage+DTB");
+        let spliced_bytes = fs::read(&staged.kernel_guard.0).unwrap();
+        assert_eq!(spliced_bytes.len(), z.len() + dtb.len());
+        assert_eq!(&spliced_bytes[..z.len()], z.as_slice());
+        assert_eq!(&spliced_bytes[z.len()..], dtb.as_slice());
+        assert_eq!(
+            staged.kernel_sha256,
+            Sha256::hash_bytes(&spliced_bytes).to_string()
+        );
+        let staged_path_copy = staged.kernel_guard.0.clone();
+        drop(staged);
+        assert!(!staged_path_copy.exists());
+
+        // TOCTOU mismatch: expected kernel hash differs from on-disk bundle -> fail closed!
+        let mut stale_usb = usb_info;
+        stale_usb.kernel_sha256 = "00".repeat(32);
+        assert!(stage_spliced_install_kernel(&stale_usb, &stage_dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
