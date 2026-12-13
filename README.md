@@ -38,7 +38,7 @@ Paste into **Claude Code**, **Codex**, or **Antigravity**:
 | --- | --- |
 | **[Live Docs & Showcase](https://aeharding.github.io/mzd-kit/)** | Interactive overview, supported cars, Car OS showcase, human capability catalog, and browsable API reference |
 | **[`docs/ONBOARDING.md`](docs/ONBOARDING.md)** | **Start here (4 Human Stories):** plain-English zero-brick guide, **Try** from USB vs. ~2.0 s `mmcblk0p3` **Install**, **Hold `Back`** recovery, and 0-byte-diff **Uninstall** |
-| **[`docs/MZD_BOOT_GUIDE.md`](docs/MZD_BOOT_GUIDE.md)** | Standalone OS-agnostic `mzd-boot` guide (`Hold Back`, `★` default OS, live USB hotplug, ~5–15 s A/B swaps, Option 2A Uninstall & `MZD_RECOVERY/` power-cut safety) |
+| **[`docs/MZD_BOOT_GUIDE.md`](docs/MZD_BOOT_GUIDE.md)** | Standalone OS-agnostic `mzd-boot` guide (`Hold Back`, `★` default OS, live USB hotplug, `~55 s` A/B swaps, Option 2A Uninstall & `MZD_RECOVERY/` power-cut safety) |
 | **[`docs/CAPABILITIES.md`](docs/CAPABILITIES.md)** | Plain-English capability catalog — what your OS and your Mazda can exchange, with honest verification status and known gaps |
 | **[`docs/BUILD_AN_OS.md`](docs/BUILD_AN_OS.md)** | Single entry point for humans & AI agents (starter template, capability map, `mzd-vm` → `mzd-check` → `mzd-pack`) |
 | **[`docs/PROTOCOL_V1.md`](docs/PROTOCOL_V1.md)** | Exact zero-JSON binary `/run/mzd/*` C-ABI (`sdk/include/mzd.h` & `mzd-protocol`) |
