@@ -48,8 +48,11 @@ const PAD_X: i32 = 32;
 const ROW_W: i32 = SCREEN_W as i32 - 2 * PAD_X; // 736
 const ROW_TEXT_PAD: i32 = 22;
 const INLINE_VER_GAP: i32 = 10;
+const INLINE_QUESTION_GAP: i32 = 1;
 const CMP_KEY_W: i32 = 128;
 const CMP_KEY_GAP: i32 = 14;
+/// Amber scratch-drive guidance line shown on `ConfirmUninstall` when no 3 GB USB drive is plugged.
+pub const UNINSTALL_NEED_USB_TEXT: &str = "Plug in a USB drive (3 GB free) for temporary backup.";
 
 const FOOTER_TEXT: &str = "Rotate  \u{00b7}  OK  \u{00b7}  Back";
 const FOOTER_FAV_LEFT: &str = "Rotate  \u{00b7}  OK  \u{00b7}  ";
@@ -502,6 +505,44 @@ fn draw_os_inline_center(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_os_question_title_vcenter(
+    c: &mut Canvas,
+    x: i32,
+    y0: i32,
+    h: i32,
+    max_w: i32,
+    verb: &str,
+    base_name: &str,
+    version: Option<&str>,
+) {
+    let font = &INTER_BOLD_28;
+    let ver = version.map(str::trim).filter(|s| !s.is_empty());
+    let Some(v) = ver else {
+        let full = format!("{verb} {base_name}?");
+        let fitted = Canvas::fit_text(font, &full, max_w);
+        c.draw_text_vcenter(font, x, y0, h, COL_FG, &fitted);
+        return;
+    };
+    let head = format!("{verb} {base_name}");
+    let q_w = Canvas::measure_text(font, "?");
+    let q_reserve = INLINE_QUESTION_GAP + q_w;
+    let ver_budget = (max_w - q_reserve - 80).max(40);
+    let ver_fit = Canvas::fit_text(&INTER_REG_22, v, ver_budget);
+    let ver_w = Canvas::measure_text(&INTER_REG_22, &ver_fit);
+    let head_budget = (max_w - INLINE_VER_GAP - ver_w - q_reserve).max(40);
+    let head_fit = Canvas::fit_text(font, &head, head_budget);
+
+    let cap_h = ((i32::from(font.px) * 73) + 50) / 100;
+    let baseline = y0 + (h + cap_h) / 2;
+    let mut pen_x = x;
+    c.draw_text_baseline(font, pen_x, baseline, COL_FG, &head_fit);
+    pen_x += Canvas::measure_text(font, &head_fit) + INLINE_VER_GAP;
+    c.draw_text_baseline(&INTER_REG_22, pen_x, baseline, COL_MUTED, &ver_fit);
+    pen_x += ver_w + INLINE_QUESTION_GAP;
+    c.draw_text_baseline(font, pen_x, baseline, COL_FG, "?");
+}
+
 #[inline]
 fn point_in_star_24(x: f32, y: f32) -> bool {
     let mut inside = false;
@@ -800,7 +841,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
         } => {
             draw_header(c, &state.version);
             draw_footer(c, true, false);
-            let inst_base = state.installed_base_name();
+            let (inst_base, inst_ver) = state.installed_name_and_version();
             let mut y = BODY_Y + 22;
             let warn_msg = if paused {
                 format!("{inst_base} couldn't start. Countdown paused.")
@@ -831,7 +872,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 "Boot Mazda Connect",
             );
             y += h + 4;
-            draw_row(
+            draw_row_os_inline(
                 c,
                 PAD_X,
                 y,
@@ -841,6 +882,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 focus == 1,
                 false,
                 &format!("Retry {inst_base}"),
+                inst_ver,
             );
             if state.allow_uninstall {
                 y += h + 10;
@@ -1126,34 +1168,31 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
 }
 
 fn render_confirm_uninstall(c: &mut Canvas, state: &MenuState, focus: usize) {
-    let title = format!("Uninstall {}?", state.installed_base_name());
+    let (inst_base, inst_ver) = state.installed_name_and_version();
     let sub = "Restores stock Mazda Connect.";
     if !state.require_scratch_for_uninstall {
-        render_confirm(c, &title, sub, "Uninstall", RowKind::Danger, focus);
+        render_confirm_legacy_uninstall(c, inst_base, inst_ver, sub, focus);
         return;
     }
     let h = RowDensity::Compact.height();
     let (bar_col, text_col, gate_msg) = match state.scratch_media {
         Some(media) => (COL_DISABLED, COL_MUTED, media.ready_text()),
-        None => (
-            COL_AMBER_BAR,
-            COL_AMBER,
-            "Plug in a USB drive or SD card (3 GB free) to continue.",
-        ),
+        None => (COL_AMBER_BAR, COL_AMBER, UNINSTALL_NEED_USB_TEXT),
     };
     let gate_lines = wrap_lines(&INTER_REG_22, gate_msg, ROW_W - 2 * ROW_TEXT_PAD - 19);
     let gate_h = (gate_lines.len() as i32 * 29).max(29) + 2;
     let total_h = 34 + 6 + 26 + 16 + gate_h + 20 + h + 4 + h;
     let mut y = BODY_Y + (BODY_H - total_h) / 2;
 
-    let fitted_title = Canvas::fit_text(&INTER_BOLD_28, &title, ROW_W - 2 * ROW_TEXT_PAD);
-    c.draw_text_vcenter(
-        &INTER_BOLD_28,
+    draw_os_question_title_vcenter(
+        c,
         PAD_X + ROW_TEXT_PAD,
         y,
         34,
-        COL_FG,
-        &fitted_title,
+        ROW_W - 2 * ROW_TEXT_PAD,
+        "Uninstall",
+        inst_base,
+        inst_ver,
     );
     y += 34 + 6;
     c.draw_text_vcenter(&INTER_REG_22, PAD_X + ROW_TEXT_PAD, y, 26, COL_MUTED, sub);
@@ -1200,12 +1239,11 @@ fn render_confirm_uninstall(c: &mut Canvas, state: &MenuState, focus: usize) {
     );
 }
 
-fn render_confirm(
+fn render_confirm_legacy_uninstall(
     c: &mut Canvas,
-    title: &str,
+    inst_base: &str,
+    inst_ver: Option<&str>,
     sub: &str,
-    confirm_label: &str,
-    confirm_kind: RowKind,
     focus: usize,
 ) {
     let h = RowDensity::Regular.height();
@@ -1213,14 +1251,15 @@ fn render_confirm(
     let total_h = head_h + h + 4 + h;
     let mut y = BODY_Y + (BODY_H - total_h) / 2;
 
-    let fitted_title = Canvas::fit_text(&INTER_BOLD_28, title, ROW_W - 2 * ROW_TEXT_PAD);
-    c.draw_text_vcenter(
-        &INTER_BOLD_28,
+    draw_os_question_title_vcenter(
+        c,
         PAD_X + ROW_TEXT_PAD,
         y,
         34,
-        COL_FG,
-        &fitted_title,
+        ROW_W - 2 * ROW_TEXT_PAD,
+        "Uninstall",
+        inst_base,
+        inst_ver,
     );
     y += 34 + 6;
     let fitted_sub = Canvas::fit_text(&INTER_REG_22, sub, ROW_W - 2 * ROW_TEXT_PAD);
@@ -1252,14 +1291,63 @@ fn render_confirm(
         y,
         ROW_W,
         RowDensity::Regular,
-        confirm_kind,
+        RowKind::Danger,
         focus == 1,
         false,
-        confirm_label,
+        "Uninstall",
     );
 }
 
 fn render_confirm_install(c: &mut Canvas, state: &MenuState, focus: usize) {
+    let (usb_base, usb_ver) = state.usb_name_and_version();
+    if state.is_first_time_install {
+        // First-time install (no custom OS installed yet): simple `Install <Name> <Ver>?`
+        // + `Cancel` / `Install` with zero mention of Mazda Connect.
+        let h = RowDensity::Regular.height();
+        let title_h = 34;
+        let title_gap = 24;
+        let total_h = title_h + title_gap + h + 4 + h;
+        let mut y = BODY_Y + (BODY_H - total_h) / 2;
+
+        draw_os_question_title_vcenter(
+            c,
+            PAD_X + ROW_TEXT_PAD,
+            y,
+            title_h,
+            ROW_W - 2 * ROW_TEXT_PAD,
+            "Install",
+            usb_base,
+            usb_ver,
+        );
+        y += title_h + title_gap;
+
+        let safe_focus = focus.min(1);
+        draw_row(
+            c,
+            PAD_X,
+            y,
+            ROW_W,
+            RowDensity::Regular,
+            RowKind::Normal,
+            safe_focus == 0,
+            false,
+            "Cancel",
+        );
+        y += h + 4;
+        draw_row(
+            c,
+            PAD_X,
+            y,
+            ROW_W,
+            RowDensity::Regular,
+            RowKind::Normal,
+            safe_focus == 1,
+            false,
+            "Install",
+        );
+        return;
+    }
+
     let mb_transition = state.mzd_boot_transition_labels();
     let has_diff_boot = mb_transition.is_some();
     let density = if has_diff_boot {
@@ -1291,29 +1379,24 @@ fn render_confirm_install(c: &mut Canvas, state: &MenuState, focus: usize) {
 
     // Row 1: Current
     c.draw_text_vcenter(&INTER_REG_22, key_x, y, cmp_row_h, COL_MUTED, "Current");
-    if state.is_first_time_install {
-        c.draw_text_vcenter(&INTER_REG_22, val_x, y, cmp_row_h, COL_FG, "Mazda Connect");
-    } else {
-        let (inst_base, inst_ver) = state.installed_name_and_version();
-        draw_os_inline_vcenter(
-            c,
-            &INTER_REG_22,
-            val_x,
-            y,
-            cmp_row_h,
-            val_max_w,
-            COL_FG,
-            COL_MUTED,
-            inst_base,
-            inst_ver,
-            None,
-        );
-    }
+    let (inst_base, inst_ver) = state.installed_name_and_version();
+    draw_os_inline_vcenter(
+        c,
+        &INTER_REG_22,
+        val_x,
+        y,
+        cmp_row_h,
+        val_max_w,
+        COL_FG,
+        COL_MUTED,
+        inst_base,
+        inst_ver,
+        None,
+    );
     y += cmp_row_h + cmp_row_gap;
 
     // Row 2: New
     c.draw_text_vcenter(&INTER_REG_22, key_x, y, cmp_row_h, COL_MUTED, "New");
-    let (usb_base, usb_ver) = state.usb_name_and_version();
     draw_os_inline_vcenter(
         c,
         &INTER_REG_22,
@@ -1786,5 +1869,90 @@ mod tests {
         render_menu(&st_main, &mut c_main);
         assert!(c_main.pixels.contains(&COL_FG));
         assert!(c_main.pixels.contains(&COL_DISABLED));
+    }
+
+    #[test]
+    fn polish_single_line_backup_notices_recovery_retry_and_question_titles() {
+        let callout_w = ROW_W - 2 * ROW_TEXT_PAD - 19; // 673 px inside 800x480
+        for msg in [
+            UNINSTALL_NEED_USB_TEXT,
+            ScratchMedia::UsbDrive.ready_text(),
+            ScratchMedia::SdCard.ready_text(),
+        ] {
+            let lines = wrap_lines(&INTER_REG_22, msg, callout_w);
+            assert_eq!(
+                lines.len(),
+                1,
+                "uninstall notice must fit cleanly on 1 line at 22 px Inter: {msg:?} -> {lines:?}"
+            );
+            assert!(
+                Canvas::measure_text(&INTER_REG_22, msg) <= callout_w,
+                "message exceeds callout width ({callout_w} px): {msg:?}"
+            );
+        }
+
+        // Recovery `Retry Greenlight 0.4.0` renders inline muted version (differs from version-free)
+        let mut st_rec_ver = MenuState::new_recovery("v0.4.0", Some("Greenlight"), 12, true, true);
+        st_rec_ver.installed_version = Some("0.4.0".to_string());
+        st_rec_ver.screen = Screen::Recovery {
+            focus: 1,
+            countdown_s: 12,
+            paused: true,
+        };
+        let mut st_rec_nover = st_rec_ver.clone();
+        st_rec_nover.installed_version = None;
+        let mut c_rec_ver = Canvas::new();
+        let mut c_rec_nover = Canvas::new();
+        render_menu(&st_rec_ver, &mut c_rec_ver);
+        render_menu(&st_rec_nover, &mut c_rec_nover);
+        assert_ne!(c_rec_ver.pixels, c_rec_nover.pixels);
+        assert!(c_rec_ver.pixels.contains(&COL_DISABLED));
+
+        // Uninstall Confirm title `Uninstall Greenlight 0.4.0?` renders inline muted version
+        let mut st_u_ver = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
+        st_u_ver.installed_version = Some("0.4.0".to_string());
+        st_u_ver.screen = Screen::ConfirmUninstall {
+            focus: 0,
+            return_to: ReturnScreen::Main,
+        };
+        let mut st_u_nover = st_u_ver.clone();
+        st_u_nover.installed_version = None;
+        let mut c_u_ver = Canvas::new();
+        let mut c_u_nover = Canvas::new();
+        render_menu(&st_u_ver, &mut c_u_ver);
+        render_menu(&st_u_nover, &mut c_u_nover);
+        assert_ne!(c_u_ver.pixels, c_u_nover.pixels);
+
+        // First-time Install Confirm `Install Greenlight 0.5.0?` vs versionless `Install <unnamed>?`
+        let usb_ver = UsbBundleInfo {
+            bundle_dir: PathBuf::from("/mnt/usb"),
+            name: "Greenlight".to_string(),
+            version: Some("0.5.0".to_string()),
+            kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
+            kernel_sha256: "00".repeat(32),
+            dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
+            dtb_sha256: "22".repeat(32),
+            initramfs_path: None,
+            initramfs_sha256: None,
+            cmdline: None,
+            bundled_mzd_boot_sha256: None,
+            bundled_mzd_boot_version: None,
+        };
+        let mut st_f_ver = MenuState::new_main("v0.4.0", None, Some(usb_ver.clone()), true, true);
+        st_f_ver.is_first_time_install = true;
+        st_f_ver.screen = Screen::ConfirmInstall {
+            focus: 0,
+            return_to: ReturnScreen::MainWithUsb,
+        };
+        let mut usb_unnamed = usb_ver;
+        usb_unnamed.name = "<unnamed>".to_string();
+        usb_unnamed.version = None;
+        let mut st_f_unnamed = st_f_ver.clone();
+        st_f_unnamed.usb = Some(usb_unnamed);
+        let mut c_f_ver = Canvas::new();
+        let mut c_f_unnamed = Canvas::new();
+        render_menu(&st_f_ver, &mut c_f_ver);
+        render_menu(&st_f_unnamed, &mut c_f_unnamed);
+        assert_ne!(c_f_ver.pixels, c_f_unnamed.pixels);
     }
 }

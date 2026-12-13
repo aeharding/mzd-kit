@@ -144,8 +144,8 @@ pub enum ScratchMedia {
 impl ScratchMedia {
     pub const fn ready_text(self) -> &'static str {
         match self {
-            Self::UsbDrive => "USB drive ready (will not erase your files)",
-            Self::SdCard => "SD card ready (will not erase your files)",
+            Self::UsbDrive => "USB drive ready for temporary backup.",
+            Self::SdCard => "SD card ready for temporary backup.",
         }
     }
 }
@@ -405,8 +405,8 @@ pub struct MenuState {
     /// Recorded SHA-256 (`MZD_BOOT_SPLIT_V1`) of currently installed `/dev/ffx00` `mzd-boot`
     /// from `boot-state.toml` (`None` on first-time install or legacy non-`p3` setups).
     pub installed_mzd_boot_sha256: Option<String>,
-    /// True when installing onto Stock Mazda Connect for the first time (`Current` displays
-    /// `"Mazda Connect"` and install always writes both `mzd-boot` and `mmcblk0p3`).
+    /// True when no custom OS is installed yet (first-time install shows simple
+    /// `Install <Name> <Ver>?` + `Cancel` / `Install`, writing both `mzd-boot` and `mmcblk0p3`).
     pub is_first_time_install: bool,
     /// True when the caller can distinguish `Install OS only` vs `Install OS + mzd-boot`
     /// (`true` in standalone `mzd-boot menu`, `false` in hosted `usb-prompt` with 4 frozen exit codes).
