@@ -243,15 +243,22 @@ pub fn validate_factory_sector0_for_helper(sector0: &[u8; 512]) -> Result<(), Ke
 }
 
 /// Patch Stock 3.0.35's `ATAG_CMDLINE` to launch `/gl-flash-helper` directly as PID 1,
-/// stripping any existing `rdinit=` or `init=` tokens while preserving `console=` / `lpj=` / etc.
+/// stripping any existing `rdinit=`, `init=`, or `usbcore.authorized_default=` tokens (Stock
+/// 74.00.324A factory `TOOB` sets `usbcore.authorized_default=0`, which blocks USB scratch
+/// drives in PID-1 without `usbmgr`/`udev`) while preserving `console=` / `lpj=` / etc.
 pub fn patch_cmdline_for_flash_helper(stock_cmdline: &str) -> String {
     let mut tokens: Vec<&str> = stock_cmdline
         .split_whitespace()
-        .filter(|tok| !tok.starts_with("rdinit=") && !tok.starts_with("init="))
+        .filter(|tok| {
+            !tok.starts_with("rdinit=")
+                && !tok.starts_with("init=")
+                && !tok.starts_with("usbcore.authorized_default=")
+        })
         .collect();
     if !tokens.iter().any(|t| t.starts_with("console=")) {
         tokens.push("console=ttymxc1,115200");
     }
+    tokens.push("usbcore.authorized_default=1");
     tokens.push("rdinit=/gl-flash-helper");
     tokens.join(" ")
 }

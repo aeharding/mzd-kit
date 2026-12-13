@@ -330,6 +330,18 @@ impl Fb0ProgressPresenter {
         }
     }
 
+    /// Return `true` iff `/dev/fb0` was opened and mapped cleanly on Linux.
+    pub fn is_active(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     pub fn present(&mut self, kind: FbProgressKind, os_name: &str, step_idx: usize) {
         #[cfg(target_os = "linux")]
         if let Some(ref mut fb) = self.inner {

@@ -1991,7 +1991,7 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     );
     let cfg_i = parse_action_env(&raw_install).expect("parse path-a-install");
     assert!(requires_vip_keepalive(&cfg_i));
-    match cfg_i {
+    match &cfg_i {
         FlashHelperConfig::PathAInstall {
             rootfs_rel,
             os_name,
@@ -2147,4 +2147,67 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     assert!(option_a2_ffx00::pid1_helper::build_mkfs_ext4_args("/dev/mmcblk0p1").is_err());
     assert!(option_a2_ffx00::pid1_helper::build_mkfs_ext4_args("/dev/mmcblk0p2").is_err());
     assert!(option_a2_ffx00::pid1_helper::build_mkfs_ext4_args("/dev/mmcblk0").is_err());
+
+    // Stock 3.0.35 eMMC 4-module dependency stack (`mmc_core -> sdhci -> sdhci-platform -> mmc_block`)
+    fs::create_dir_all(base.join("kernel/drivers/mmc/core")).unwrap();
+    fs::create_dir_all(base.join("kernel/drivers/mmc/host")).unwrap();
+    fs::create_dir_all(base.join("kernel/drivers/mmc/card")).unwrap();
+    fs::write(base.join("kernel/drivers/mmc/core/mmc_core.ko"), b"ko").unwrap();
+    fs::write(base.join("kernel/drivers/mmc/host/sdhci.ko"), b"ko").unwrap();
+    fs::write(
+        base.join("kernel/drivers/mmc/host/sdhci-platform.ko"),
+        b"ko",
+    )
+    .unwrap();
+    fs::write(base.join("kernel/drivers/mmc/card/mmc_block.ko"), b"ko").unwrap();
+    let mmc_mods =
+        option_a2_ffx00::pid1_helper::resolve_mmc_module_paths(tmp.path(), "3.0.35-mazda");
+    assert_eq!(mmc_mods.len(), 4);
+    assert!(mmc_mods[0].ends_with("kernel/drivers/mmc/core/mmc_core.ko"));
+    assert!(mmc_mods[1].ends_with("kernel/drivers/mmc/host/sdhci.ko"));
+    assert!(mmc_mods[2].ends_with("kernel/drivers/mmc/host/sdhci-platform.ko"));
+    assert!(mmc_mods[3].ends_with("kernel/drivers/mmc/card/mmc_block.ko"));
+    assert!(option_a2_ffx00::pid1_helper::needs_mmc_modules(&cfg_i));
+    assert!(option_a2_ffx00::pid1_helper::needs_mmc_modules(&cfg_u));
+
+    // Stock 3.0.35 pre-exported named sysfs GPIO aliases with spaces (`Watchdog Disable`,
+    // `Watchdog Interrupt`, `DO_HOST1_PWR`, `DO_OTG_PWR`) take priority over numeric gpioN!
+    let gpio_root = TempDir::new("sys-gpio-named");
+    let wdi_named = gpio_root.path().join("Watchdog Interrupt");
+    fs::create_dir_all(&wdi_named).unwrap();
+    fs::write(wdi_named.join("value"), "0\n").unwrap();
+    let (resolved_wdi, needs_exp) = option_a2_ffx00::pid1_helper::resolve_sysfs_gpio_dir(
+        gpio_root.path(),
+        Some(option_a2_ffx00::pid1_helper::HW_WDI_ALIAS),
+        option_a2_ffx00::pid1_helper::HW_WDI_GPIO,
+    );
+    assert_eq!(resolved_wdi, wdi_named);
+    assert!(!needs_exp);
+    // Unexported gpio148 falls back to numeric gpio148 with needs_export=true
+    let (resolved_lvds, lvds_exp) = option_a2_ffx00::pid1_helper::resolve_sysfs_gpio_dir(
+        gpio_root.path(),
+        Some(option_a2_ffx00::pid1_helper::LVDS_PWRDWN_ALIAS),
+        option_a2_ffx00::pid1_helper::LVDS_PWRDWN_GPIO,
+    );
+    assert_eq!(resolved_lvds, gpio_root.path().join("gpio148"));
+    assert!(lvds_exp);
+
+    // 37-byte write-only LVDS wake sequence checksum parity (4500 = 0x1194 -> 0x87+0x94+0x11 = 0x2c)
+    let bright = option_a2_ffx00::pid1_helper::encode_lvds_brightness_cmd(
+        option_a2_ffx00::pid1_helper::LVDS_BRIGHTNESS_WAKE_SAFE,
+    );
+    assert_eq!(
+        bright,
+        [
+            0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, 0x94, 0x11, 0x2c
+        ]
+    );
+    assert_eq!(
+        option_a2_ffx00::pid1_helper::LVDS_SER_HDCP_OFF_CMD.len()
+            + option_a2_ffx00::pid1_helper::LVDS_DESER_HDCP_OFF_CMD.len()
+            + option_a2_ffx00::pid1_helper::LVDS_DESER_AUTO_RESET_CMD.len()
+            + option_a2_ffx00::pid1_helper::LVDS_NORMAL_MODE_CMD.len()
+            + bright.len(),
+        37
+    );
 }

@@ -5328,15 +5328,16 @@ fn phase2b_clean_room_flash_helper_initrd_uninstall_update_and_cli_e2e() {
     validate_factory_sector0_for_helper(&extracted.factory_sector0).expect("valid Stock s0");
     assert_eq!(extracted.initrd.as_deref(), Some(stock_initrd.as_slice()));
 
-    // Cmdline patcher strips old rdinit=/init= and appends rdinit=/gl-flash-helper.
+    // Cmdline patcher strips old rdinit=/init=/usbcore.authorized_default=* and appends
+    // usbcore.authorized_default=1 + rdinit=/gl-flash-helper.
     let patched = patch_cmdline_for_flash_helper(&extracted.cmdline);
     assert_eq!(
         patched,
-        "console=ttymxc1,115200 lpj=8495104 ldb=sin0 rdinit=/gl-flash-helper"
+        "console=ttymxc1,115200 lpj=8495104 ldb=sin0 usbcore.authorized_default=1 rdinit=/gl-flash-helper"
     );
     assert_eq!(
-        patch_cmdline_for_flash_helper("quiet"),
-        "quiet console=ttymxc1,115200 rdinit=/gl-flash-helper"
+        patch_cmdline_for_flash_helper("quiet usbcore.authorized_default=0"),
+        "quiet console=ttymxc1,115200 usbcore.authorized_default=1 rdinit=/gl-flash-helper"
     );
 
     // Fake static ARMv7 ELF for option-a2-ffx00
