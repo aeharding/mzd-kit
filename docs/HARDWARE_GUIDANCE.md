@@ -75,13 +75,13 @@ Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Rev
   - **You own 100% of FMVSS 111 compliance and crash recovery:** Preempt every UI, projection, and screen-off state at `0 ms` when `MZD_FLAG_REVERSE_ACTIVE` is set, display real live `/run/mzd/camera.sock` DMABUF frames within the `2.0 s` federal ceiling, clear to black immediately on `no_signal` (never show stale frozen video or demo/synthetic imagery on a real car), never let unrelated inputs overwrite steering-angle guides, and supervise/recover your own Reverse pipeline if your UI crashes.
 - **Opting out of the parked USB OS prompt (`GUEST_CAP_BOOT_UI = 1`):**
   - By default (`GUEST_CAP_BOOT_UI = 0`), plugging a verified OS USB stick while parked requests a **non-lethal** cooperative display yield (`500 ms`; never kills an app that ignores it) and hosts the Commander-only `<Name> on USB` (`Cancel` / `Try` / `Install`) popup, preempted in `<= 15 ms` by Reverse, motion, `ACC_OFF`, or USB unplug.
-  - Passing `MZD_GUEST_CAP_BOOT_UI` (`1 << 1`) in `CmdGuestReady` opts out with zero DRM interference while continuing to deliver `EvtUsbBundleReady` (`0x0015`) metadata; your OS owns rendering its own Try/Install/Uninstall UX (invoking `CmdUsbUpdate` `0x0167` / `CmdUninstall` `0x0166`, which remain hardware-interlock guarded by `mzdd`).
+  - Passing `MZD_GUEST_CAP_BOOT_UI` (`1 << 1`) in `CmdGuestReady` opts out with zero DRM interference while continuing to deliver `EvtUsbBundleReady` (`0x0015`) metadata; your OS owns rendering its own Try/Install/Restore Factory UX (invoking `CmdUsbUpdate` `0x0167` / `CmdUninstall` `0x0166`, which remain hardware-interlock guarded by `mzdd` and reboot cleanly into standalone `mzd-boot`'s confirm screen).
 - **Disabling `mzdd` completely (direct hardware via `libmzd`):**
   - `mzdd` is an optional default system daemon. Power users can disable `mzdd` and drive Mazda hardware directly through the clean `libmzd` boundary (`mzd-hal-mazda-gen1` / `mzdd-core`) with full Linux root freedom (boot/USB Stock recovery remains unbrickable).
   - **You own every baseline hardware loop:** feeding `DO_WDI` (`400 ms`) + VIP `0x0030` watchdog keepalive (otherwise the Renesas VIP MCU resets the CPU), Reverse camera presentation, LVDS brightness control, and clean ACC-OFF shutdown inside the `410 ms` USB rail drop.
 - **Brightness & screen-off overrides:**
   - Never blank the 7″ TN-LVDS backlight to `0` while Reverse is active, and respect off-axis daytime glare / night contrast floors (see [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md)).
-- **Universal bootloader recovery stays unbreakable:** **Hold `Back` while booting** (from key-on, or right after Mazda's 10-second `Back + Nav + Mute` hard reset) opens Commander-only `mzd-boot` (`0 ms` overhead on normal boot, 100% ghost-touch immune, physical `★` Favorites default OS toggle, 3× A/B auto-rollback & Recovery, live USB hotplug, and Option 2A 0-byte-diff Uninstall with any ordinary `>= 3 GB` USB/SD — even if `mzdd` is disabled or your OS crashed / ran `rm -rf /`). See [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md). Unplugging a Try USB stick or dropping a 0-byte `boot-stock` file on any FAT32 USB stick also boots **Mazda Connect** directly.
+- **Universal bootloader recovery stays unbreakable:** **Hold `Back` while booting** (from key-on, or right after Mazda's 10-second `Back + Nav + Mute` hard reset) opens standalone Commander-only `mzd-boot` (`0 ms` overhead on normal boot, 100% ghost-touch immune, physical `★` Favorites default toggle, 3× A/B auto-rollback & Recovery, live USB hotplug, and 0-byte-diff **Restore Factory** with any ordinary `>= 3 GB` USB/SD — even if `mzdd` is disabled or your OS crashed / ran `rm -rf /`). See [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md). Unplugging a Try USB stick or dropping a 0-byte `boot-stock` file on any FAT32 USB stick also boots **Mazda Connect** directly.
 
 ---
 
@@ -99,7 +99,7 @@ Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Rev
 
 ## Related Guides
 
-- [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md) — Standalone `mzd-boot` user guide (`Hold Back`, `★` default OS, Option 2A Uninstall, `MZD_RECOVERY/` power-cut safety)
+- [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md) — Standalone `mzd-boot` user guide (`Hold Back`, `★` default, `Restore Factory`, `MZD_RECOVERY/` power-cut safety)
 - [`docs/CAPABILITIES.md`](CAPABILITIES.md) — Plain-English capability catalog with honest verification status and known Gen-1 gaps
 - [`docs/NORTH_STAR.md`](NORTH_STAR.md) — Mission, three-repo architecture, and the 7 Design Principles
 - [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) — Quickstart, simulator loop, and packaging guide
