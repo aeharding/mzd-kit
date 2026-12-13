@@ -463,7 +463,7 @@ has_unfinished_recovery_journal() {
             s = $0
             sub(/^[[:space:]]*stage[[:space:]]*=[[:space:]]*"/, "", s)
             sub(/".*/, "", s)
-            if (s != "" && s != "completed") found = 1
+            if (s ~ /^(install|uninstall)_[a-z0-9_]+$/) found = 1
             exit
         }
         END { exit(found ? 0 : 1) }

@@ -725,8 +725,7 @@ if [ -f "$JOURNAL_FILE" ] && [ ! -L "$JOURNAL_FILE" ]; then
         J_STAGE=$(parse_toml_string_from_file "$JOURNAL_FILE" "stage")
         J_OS=$(parse_toml_string_from_file "$JOURNAL_FILE" "os_name")
         case "$J_OP:$J_STAGE" in
-            install:completed|uninstall:completed) ;;
-            install:?*|uninstall:?*)
+            install:install_backup_p1_started|install:install_backup_p1_verified|install:install_mbr_patched|install:install_p1_restored_verified|install:install_p3_populated|install:install_mzd_boot_flashed|uninstall:uninstall_backup_p1_started|uninstall:uninstall_backup_p1_verified|uninstall:uninstall_sector0_restored|uninstall:uninstall_ffx_tail_cleared|uninstall:uninstall_mbr_restored|uninstall:uninstall_p1_restored_verified|uninstall:uninstall_boot1_scrubbed)
                 RESUME_MODE=1
                 RESUME_OP="$J_OP"
                 RESUME_STAGE="$J_STAGE"
@@ -889,8 +888,9 @@ fi
 
 OS_LABEL_JSON=$(json_escape "$OS_LABEL")
 if [ "$RESUME_MODE" -eq 1 ]; then
+    RESUME_STAGE_JSON=$(json_escape "$RESUME_STAGE")
     printf '{"token":"%s","port":%s,"osName":"%s","allowInstall":true,"mode":"resume","resumeOp":"%s","resumeStage":"%s","installMode":"resume"}\n' \
-        "$TOKEN" "$PORT" "$OS_LABEL_JSON" "$RESUME_OP" "$RESUME_STAGE" > "$WORK_DIR/prompt.cfg.json"
+        "$TOKEN" "$PORT" "$OS_LABEL_JSON" "$RESUME_OP" "$RESUME_STAGE_JSON" > "$WORK_DIR/prompt.cfg.json"
 else
     printf '{"token":"%s","port":%s,"osName":"%s","allowInstall":%s,"mode":"usb","installMode":"%s"}\n' \
         "$TOKEN" "$PORT" "$OS_LABEL_JSON" "$ALLOW_INSTALL_JS" "$INSTALL_MODE" > "$WORK_DIR/prompt.cfg.json"
@@ -1137,10 +1137,12 @@ case "$CHOICE" in
             exit 13
         fi
         log_msg "OEM_TRY_EXEC: mzd-carrier boot --boot-dir ${USB_DIR}"
-        : > "$WORK_DIR/rebooting" 2>/dev/null || true
         flush_usb_log
         # Stock 74.00.324A automounts FAT32 USB sticks read-only; remount RW so `mzd-carrier boot`
         # can persist `cmu-boot.state` atomically before kexec (restored to RO in cleanup if it returns).
+        # NOTE: Do NOT create `$WORK_DIR/rebooting` here — `mzd-carrier boot` performs an atomic
+        # in-kernel kexec on success, whereas latching `rebooting:true` before remount/verify/kexec
+        # would permanently lock the Opera overlay if `Try` fails or defers (e.g. rc=13/15).
         if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && mount_has_opt "$USB_DIR" "ro"; then
             if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
                 USB_TRY_REMOUNTED=1
@@ -1154,7 +1156,6 @@ case "$CHOICE" in
             exit 0
         else
             trc=$?
-            rm -f "$WORK_DIR/rebooting" 2>/dev/null || true
             log_msg "OEM_PROMPT_DONE: action=try status=error rc=${trc} writes=0"
             exit "$trc"
         fi

@@ -970,14 +970,38 @@ fn find_mkfs_ext4_bin() -> &'static str {
     "mkfs.ext4"
 }
 
+fn normalize_mount_path(dir: &Path) -> String {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() && raw.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn is_path_mounted(dir: &Path) -> bool {
     let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
         return false;
     };
-    let needle = dir.to_string_lossy();
-    mounts
-        .lines()
-        .any(|line| line.split_whitespace().nth(1) == Some(needle.as_ref()))
+    let needle = normalize_mount_path(dir);
+    mounts.lines().any(|line| {
+        line.split_whitespace()
+            .nth(1)
+            .map(|mp| normalize_mount_path(Path::new(mp)) == needle)
+            .unwrap_or(false)
+    })
+}
+
+fn uninstall_needs_p3_mount(journal_path: &Path) -> bool {
+    if !journal_path.is_file() {
+        return true;
+    }
+    matches!(
+        load_recovery_journal(journal_path),
+        Ok(j) if j.operation == RecoveryOperation::Uninstall
+            && j.stage == RecoveryStage::UninstallBackupP1Started
+    )
 }
 
 fn mount_ext4_partition(dev: &Path, dir: &Path, ro: bool, ctx: &str) -> Result<(), OptionA2Error> {
@@ -1676,7 +1700,7 @@ fn cmd_path_a_uninstall(args: &[String]) -> i32 {
             .scratch_dir
             .join(RECOVERY_DIR_NAME)
             .join(RECOVERY_JOURNAL_FILE);
-        if !jpath.is_file()
+        if uninstall_needs_p3_mount(&jpath)
             && !is_path_mounted(&ops.p3_dir)
             && ops.p3_dev.exists()
             && let Err(e) =
@@ -1712,5 +1736,70 @@ fn cmd_path_a_uninstall(args: &[String]) -> i32 {
             eprintln!("PATH_A_UNINSTALL_FAIL: {e}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_mount_path, uninstall_needs_p3_mount};
+    use mzd_boot_layout::recovery::{
+        RecoveryJournal, RecoveryOperation, RecoveryStage, save_recovery_journal_atomic,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn normalize_mount_path_strips_trailing_slashes_and_preserves_root() {
+        assert_eq!(
+            normalize_mount_path(Path::new("/tmp/mnt/resources/")),
+            "/tmp/mnt/resources"
+        );
+        assert_eq!(
+            normalize_mount_path(Path::new("/tmp/mnt/resources///")),
+            "/tmp/mnt/resources"
+        );
+        assert_eq!(
+            normalize_mount_path(Path::new("/tmp/mnt/resources")),
+            "/tmp/mnt/resources"
+        );
+        assert_eq!(normalize_mount_path(Path::new("/")), "/");
+        assert_eq!(normalize_mount_path(Path::new("///")), "/");
+    }
+
+    #[test]
+    fn uninstall_needs_p3_mount_covers_fresh_and_backup_started_resume() {
+        let dir = std::env::temp_dir().join(format!("mzd-main-p3-need-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpath = dir.join("journal.toml");
+
+        // Fresh uninstall (no journal yet) needs p3 mounted RO to read factory backups.
+        assert!(uninstall_needs_p3_mount(&jpath));
+
+        // Power cut during UninstallBackupP1Started still needs p3 mounted RO on resume!
+        let mut j = RecoveryJournal::new(RecoveryOperation::Uninstall, "Greenlight 0.4.0");
+        assert_eq!(j.stage, RecoveryStage::UninstallBackupP1Started);
+        save_recovery_journal_atomic(&jpath, &j).unwrap();
+        assert!(uninstall_needs_p3_mount(&jpath));
+
+        // Once backup is verified on USB/SD, p3 is no longer needed.
+        let dummy_sha = "a".repeat(64);
+        j.p1_tar_sha256 = Some(dummy_sha.clone());
+        j.p1_tree_sha256 = Some(dummy_sha.clone());
+        j.mbr_factory_sha256 = Some(dummy_sha.clone());
+        j.ffx00_sector0_sha256 = Some(dummy_sha);
+        j.stage = RecoveryStage::UninstallBackupP1Verified;
+        save_recovery_journal_atomic(&jpath, &j).unwrap();
+        assert!(!uninstall_needs_p3_mount(&jpath));
+
+        j.stage = RecoveryStage::UninstallSector0Restored;
+        save_recovery_journal_atomic(&jpath, &j).unwrap();
+        assert!(!uninstall_needs_p3_mount(&jpath));
+
+        // Wrong operation (Install) does not request uninstall p3 mount.
+        let j_inst = RecoveryJournal::new(RecoveryOperation::Install, "Greenlight 0.5.0");
+        save_recovery_journal_atomic(&jpath, &j_inst).unwrap();
+        assert!(!uninstall_needs_p3_mount(&jpath));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

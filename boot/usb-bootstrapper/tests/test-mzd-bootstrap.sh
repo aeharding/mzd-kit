@@ -2158,7 +2158,66 @@ if printf '%s' "$OUT_P4_RES_DONE" | grep -Fq "OEM_RECOVERY_DETECTED:"; then
 else
     pass "Phase 4 Resume: completed journal (stage=completed) stays in normal USB prompt"
 fi
+
+# P2-1: Malformed/corrupt `stage` in `journal.toml` is strictly rejected (never interpolated into JSON)
+cat > "$P4_USB/MZD_RECOVERY/journal.toml" << 'EOF'
+schema = 1
+operation = "uninstall"
+stage = "bad\stage_unknown"
+os_name = "Greenlight 0.4.0"
+EOF
+OUT_P4_RES_BAD=$(
+    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-res-bad" \
+    MZD_USB_PROMPT_MODE=oem \
+    MZD_USB_PROMPT_FOREGROUND=1 \
+    MZD_OEM_MOCK_CHOICE=cancel \
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
+)
+if printf '%s' "$OUT_P4_RES_BAD" | grep -Fq "OEM_RECOVERY_DETECTED:"; then
+    fail "Phase 4 Resume (P2-1): malformed stage unexpectedly triggered resume!"
+else
+    pass "Phase 4 Resume (P2-1): malformed/unknown journal stage strictly ignored"
+fi
 rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs"
+
+# P1-1: Failing `Try` MUST NOT create `$WORK_DIR/rebooting` (would permanently lock Opera overlay!)
+P4_TRY_FAIL_WORK="$TMP_ROOT/p4-try-fail-work"
+mkdir -p "$P4_TRY_FAIL_WORK"
+P4_TRY_FAIL_MARKER="$TMP_ROOT/p4-try-saw-rebooting"
+rm -f "$P4_TRY_FAIL_MARKER"
+cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier.bak"
+cat > "$P4_USB/mzd-carrier" << EOF
+#!/bin/sh
+if [ "\$1" = "verify" ]; then
+    echo "CARRIER_VERIFY_OK"
+    exit 0
+fi
+if [ "\$1" = "boot" ]; then
+    if [ -e "${P4_TRY_FAIL_WORK}/rebooting" ]; then
+        echo "SAW_REBOOTING" > "${P4_TRY_FAIL_MARKER}"
+    fi
+    echo "CARRIER_BOOT_DEFERRED_REVERSE"
+    exit 13
+fi
+exit 1
+EOF
+chmod +x "$P4_USB/mzd-carrier"
+TRY_FAIL_RC=0
+OUT_P4_TRY_FAIL=$(
+    MZD_OEM_MOCK_CHOICE=try \
+    MZD_OEM_MOCK_MOVING=0 \
+    sh "$OEM_SH" \
+        --usb-dir "$P4_USB" \
+        --root "$P4_ROOT_E2E" \
+        --work-dir "$P4_TRY_FAIL_WORK" \
+        --prompt-js "$OEM_JS" 2>&1
+) || TRY_FAIL_RC=$?
+mv -f "$TMP_ROOT/p4-carrier.bak" "$P4_USB/mzd-carrier"
+if [ "$TRY_FAIL_RC" -eq 13 ] && [ ! -e "$P4_TRY_FAIL_MARKER" ]; then
+    pass "Phase 4 Try (P1-1): failing/deferred Try never stamps rebooting (no Opera overlay deadlock)"
+else
+    fail "Phase 4 Try (P1-1): rc=$TRY_FAIL_RC saw_rebooting=$([ -e "$P4_TRY_FAIL_MARKER" ] && echo yes || echo no)"
+fi
 
 # Live `/ping` streams `progress.json` cleanly when present
 printf '{"phase":"Backing up Mazda system","pct":42,"eta":"About 2 min remaining","multiMinute":true}\n' > "$P4_HTTP_WORK/progress.json"
