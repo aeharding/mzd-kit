@@ -1414,9 +1414,9 @@ pub fn run_as_pid1() -> ! {
         linux_sys::enable_usb_hub_power_best_effort();
     }
 
-    // Best-effort MAX9259 LVDS wake (gpio148 + write-only 37 B on /dev/ttymxc0, zero touch RX)
-    // followed by calm proportional-Inter `/dev/fb0` progress (step 0: Verifying 25%).
-    linux_sys::wake_lvds_display_best_effort();
+    // Open & unblank `/dev/fb0` and blit the calm initial Step-0 frame BEFORE releasing MAX9259
+    // `gpio148` (`DO_LVDS_PWRDWN`) and sending the 37 B `/dev/ttymxc0` LVDS wake/PWM sequence so
+    // the IPU/LDB pixel clock is already locked and the panel never flashes an uninitialized frame.
     let _ = linux_sys::wait_char_dev(
         Path::new("/dev/fb0"),
         "/sys/class/graphics/fb0/dev",
@@ -1429,6 +1429,7 @@ pub fn run_as_pid1() -> ! {
         if fb_prog.is_active() { "ok" } else { "none" }
     );
     fb_prog.present(fb_kind, fb_os_name, 0);
+    linux_sys::wake_lvds_display_best_effort();
 
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .ok()
