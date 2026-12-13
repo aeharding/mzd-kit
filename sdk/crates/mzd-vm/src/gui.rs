@@ -12,7 +12,9 @@
 
 use crate::render::{
     CMU_H, CMU_W, FrameSource, capture_screenshot, compose_from_snapshot, read_state_or_default,
+    render_stopped_screen,
 };
+use crate::{DiagnosticLogContext, GuestController, GuestProcessState, dump_diagnostic_log};
 use iced::advanced::graphics::core::Bytes;
 use iced::border::{self, Radius};
 use iced::font::{Family, Weight};
@@ -59,18 +61,15 @@ const FPS_WINDOW: Duration = Duration::from_secs(1);
 const FPS_DECAY_DELAY: Duration = Duration::from_millis(1100);
 const FPS_MAX_SAMPLES: usize = 256;
 const RGBA_POOL_MAX_SLOTS: usize = 6;
+const MAX_UI_LOG_ENTRIES: usize = 128;
 const SHM_POLL_INTERVAL: Duration = Duration::from_millis(4);
-/// Consecutive display frames arriving faster than this enter active-motion mode (switching the
-/// `800×480` blit to `Nearest` and coalescing HeaderBar/Telemetry counter text to ~6 Hz so
-/// `iced_tiny_skia` stays locked at 60 fps even at fractional HiDPI). `1 Hz` idle clock ticks
-/// (`1000 ms` apart) never enter motion mode and remain `FilterMethod::Linear` continuously.
-const MOTION_ENTER_WINDOW: Duration = Duration::from_millis(120);
-/// Once display frames pause for this duration, a single-shot wakeup restores `FilterMethod::Linear`
-/// and flushes exact final `Frame #N` / `State #N` counters.
-const MOTION_SETTLE_DELAY: Duration = Duration::from_millis(150);
 /// Minimum interval between HeaderBar (`Frame #N` / `fps`) & Telemetry (`State #N`) text redraws
 /// while actively streaming at high FPS, avoiding 60 Hz `cosmic-text` shaping and dual damage rects.
+/// Single interactions and `1 Hz` idle ticks (`> 160 ms` apart) update immediately.
 const HUD_COALESCE_INTERVAL: Duration = Duration::from_millis(160);
+/// Always use bilinear filtering for the `800×480` CMU display viewport so fractional HiDPI scales
+/// (`125%–150%`) render smooth Inter stems continuously without motion-to-rest filter shimmer.
+pub(crate) const DISPLAY_FILTER: image::FilterMethod = image::FilterMethod::Linear;
 
 const FONT_REGULAR: Font = Font::DEFAULT;
 
@@ -441,6 +440,7 @@ pub struct GuiOptions<'a> {
     pub run_dir: &'a Path,
     pub display_host: &'a DisplayShmHost,
     pub guest_id: &'a str,
+    pub guest_controller: Option<Arc<Mutex<GuestController>>>,
 }
 
 /// Persistent non-blocking `hal.sock` client for zero-stall 60–100 Hz GUI event injection.
@@ -533,6 +533,11 @@ enum FrameCacheKey {
         camera_sig_state: u8,
         steering_deg: i32,
     },
+    Stopped {
+        acc_on: bool,
+        exit_code: i32,
+        night_mode: bool,
+    },
     Guest {
         display_seq: u32,
         optics: DisplayOpticsKey,
@@ -549,7 +554,7 @@ enum FrameCacheKey {
 }
 
 impl FrameCacheKey {
-    fn from_state(display_seq: u32, s: &MzdStateShm) -> Self {
+    fn from_state(display_seq: u32, s: &MzdStateShm, guest_state: GuestProcessState) -> Self {
         if s.is_drm_failover() {
             let steering_deg = (f32::from(s.steering_deg_x10) * 0.1)
                 .round()
@@ -557,6 +562,12 @@ impl FrameCacheKey {
             Self::ReverseFailover {
                 camera_sig_state: s.camera_sig_state,
                 steering_deg,
+            }
+        } else if let Some(exit_code) = guest_state.exit_code() {
+            Self::Stopped {
+                acc_on: s.is_acc_on(),
+                exit_code,
+                night_mode: s.is_night_mode(),
             }
         } else if display_seq != 0 {
             Self::Guest {
@@ -574,19 +585,6 @@ impl FrameCacheKey {
                 optics: DisplayOpticsKey::from_state(s),
             }
         }
-    }
-}
-
-/// Choose `FilterMethod::Linear` for crisp fractional-HiDPI Inter stems at rest (`1 Hz` clock,
-/// Reverse camera, settled UI) and `FilterMethod::Nearest` during active `>= 10 fps` bursts so
-/// `tiny-skia` software blitting uses `Stage::Gather` instead of 4-tap `Stage::Bilinear` (~2x
-/// lower CPU at `1.25x–1.5x` HiDPI).
-#[inline]
-pub(crate) const fn select_display_filter(high_rate_motion: bool) -> image::FilterMethod {
-    if high_rate_motion {
-        image::FilterMethod::Nearest
-    } else {
-        image::FilterMethod::Linear
     }
 }
 
@@ -899,6 +897,8 @@ enum Message {
     CycleCamera,
     SetSteering(i32),
     ResetSteering,
+    RestartGuest,
+    SaveLogs,
     SaveScreenshot,
     SaveBenchScreenshot,
     BenchScreenshotCaptured(window::Screenshot),
@@ -916,6 +916,10 @@ struct MzdVmGui {
     run_dir: PathBuf,
     guest_id: String,
     boot_at: Instant,
+    guest_controller: Option<Arc<Mutex<GuestController>>>,
+    has_managed_guest: bool,
+    guest_state: GuestProcessState,
+    prev_acc_on: bool,
     injector: Arc<Mutex<FastInjector>>,
     state_reader: Option<StateShmReader>,
     display_reader: Option<DisplayShmHost>,
@@ -926,8 +930,6 @@ struct MzdVmGui {
     last_source: FrameSource,
     fps_meter: FpsMeter,
     displayed_fps: u32,
-    last_frame_at: Option<Instant>,
-    high_rate_motion: bool,
     hud_fps: u32,
     hud_source: FrameSource,
     hud_state_seq: u32,
@@ -939,8 +941,10 @@ struct MzdVmGui {
     cmd_scroll_accum: f32,
     vol_scroll_accum: f32,
     shot_counter: u32,
+    log_counter: u32,
     bench_shot_counter: u32,
     pending_bench_shot: bool,
+    ui_events: VecDeque<String>,
     toast: Option<(String, ToastTone, Instant)>,
     next_wake_ms: Arc<AtomicU64>,
     env_light_override: Option<bool>,
@@ -948,7 +952,11 @@ struct MzdVmGui {
 }
 
 impl MzdVmGui {
-    fn boot(run_dir: PathBuf, guest_id: String) -> (Self, Task<Message>) {
+    fn boot(
+        run_dir: PathBuf,
+        guest_id: String,
+        guest_controller: Option<Arc<Mutex<GuestController>>>,
+    ) -> (Self, Task<Message>) {
         let boot_at = Instant::now();
         let state_path = endpoint_path(&run_dir, STATE_SHM_FILE);
         let disp_path = endpoint_path(&run_dir, DISPLAY_SHM_FILE);
@@ -958,25 +966,48 @@ impl MzdVmGui {
             .as_ref()
             .and_then(StateShmReader::try_read)
             .unwrap_or_else(|| read_state_or_default(&run_dir));
-        let healthy = check_healthy_file(&run_dir);
+        let (has_managed_guest, guest_state) = match guest_controller.as_ref() {
+            Some(ctrl) => ctrl
+                .lock()
+                .map(|mut g| (g.is_managed(), g.poll_state()))
+                .unwrap_or((false, GuestProcessState::Standalone)),
+            None => (false, GuestProcessState::Standalone),
+        };
+        let healthy = guest_state.exit_code().is_none() && check_healthy_file(&run_dir);
         let mut screen_xrgb = vec![0u32; CMU_W * CMU_H];
-        let source =
-            compose_from_snapshot(&run_dir, display_reader.as_ref(), &snap, &mut screen_xrgb);
+        let source = if !snap.is_drm_failover()
+            && let Some(code) = guest_state.exit_code()
+        {
+            render_stopped_screen(&mut screen_xrgb, &snap, code);
+            FrameSource::Stopped
+        } else {
+            compose_from_snapshot(&run_dir, display_reader.as_ref(), &snap, &mut screen_xrgb)
+        };
         let disp_seq = display_reader
             .as_ref()
             .map_or(0, DisplayShmHost::current_seq);
         let mut rgba_pool = RgbaBufferPool::new();
         let rgba_bytes = rgba_pool.encode_xrgb(&screen_xrgb);
         let display_handle = image::Handle::from_rgba(CMU_W as u32, CMU_H as u32, rgba_bytes);
-        let last_frame_key = Some(FrameCacheKey::from_state(disp_seq, &snap));
+        let last_frame_key = Some(FrameCacheKey::from_state(disp_seq, &snap, guest_state));
         let env_light_override = resolve_env_theme_override();
         let is_light = env_light_override.unwrap_or(false);
+        let mut ui_events = VecDeque::with_capacity(MAX_UI_LOG_ENTRIES);
+        ui_events.push_back(format!(
+            "[       0ms] [gui] booted (guest={}, state={})",
+            guest_id,
+            guest_state.describe()
+        ));
 
         let app = Self {
             injector: Arc::new(Mutex::new(FastInjector::new(&run_dir))),
             run_dir,
             guest_id,
             boot_at,
+            guest_controller,
+            has_managed_guest,
+            guest_state,
+            prev_acc_on: snap.is_acc_on(),
             state_reader,
             display_reader,
             screen_xrgb,
@@ -986,8 +1017,6 @@ impl MzdVmGui {
             last_source: source,
             fps_meter: FpsMeter::new(),
             displayed_fps: 0,
-            last_frame_at: None,
-            high_rate_motion: false,
             hud_fps: 0,
             hud_source: source,
             hud_state_seq: snap.seq,
@@ -999,8 +1028,10 @@ impl MzdVmGui {
             cmd_scroll_accum: 0.0,
             vol_scroll_accum: 0.0,
             shot_counter: 0,
+            log_counter: 0,
             bench_shot_counter: 0,
             pending_bench_shot: false,
+            ui_events,
             toast: None,
             next_wake_ms: Arc::new(AtomicU64::new(0)),
             env_light_override,
@@ -1035,9 +1066,8 @@ impl MzdVmGui {
     }
 
     /// Schedule the single earliest deadline (in monotonic ms since `boot_at`) when the UI needs
-    /// a timer wakeup (toast expiration, motion settle back to `Linear`, coalesced HUD flush, or
-    /// FPS decay to `0`). Stores `0` when completely idle so `shm_watch_stream` never triggers
-    /// redundant redraws.
+    /// a timer wakeup (toast expiration, coalesced HUD flush, or FPS decay to `0`). Stores `0`
+    /// when completely idle so `shm_watch_stream` never triggers redundant redraws.
     fn sync_next_wake(&self) {
         let mut earliest: Option<Instant> = None;
         let mut push_deadline = |deadline: Instant| {
@@ -1045,11 +1075,6 @@ impl MzdVmGui {
         };
         if let Some((_, _, at)) = self.toast {
             push_deadline(at + TOAST_DURATION);
-        }
-        if self.high_rate_motion
-            && let Some(at) = self.last_frame_at
-        {
-            push_deadline(at + MOTION_SETTLE_DELAY);
         }
         if self.hud_dirty {
             push_deadline(self.last_hud_sync + HUD_COALESCE_INTERVAL);
@@ -1074,7 +1099,6 @@ impl MzdVmGui {
             || self.hud_state_seq != self.snap.seq;
         if force
             || source_kind_changed
-            || !self.high_rate_motion
             || now.saturating_duration_since(self.last_hud_sync) >= HUD_COALESCE_INTERVAL
         {
             self.hud_fps = self.displayed_fps;
@@ -1092,12 +1116,6 @@ impl MzdVmGui {
         let rgba_bytes = self.rgba_pool.encode_xrgb(&self.screen_xrgb);
         self.display_handle = image::Handle::from_rgba(CMU_W as u32, CMU_H as u32, rgba_bytes);
         self.last_frame_key = Some(key);
-        if let Some(prev) = self.last_frame_at
-            && now.saturating_duration_since(prev) <= MOTION_ENTER_WINDOW
-        {
-            self.high_rate_motion = true;
-        }
-        self.last_frame_at = Some(now);
         self.displayed_fps = self.fps_meter.record(now);
     }
 
@@ -1108,6 +1126,75 @@ impl MzdVmGui {
     fn set_toast(&mut self, msg: impl Into<String>, tone: ToastTone) {
         self.toast = Some((msg.into(), tone, Instant::now()));
         self.sync_next_wake();
+    }
+
+    fn log_ui_event(&mut self, msg: impl AsRef<str>) {
+        let elapsed_ms = Instant::now()
+            .saturating_duration_since(self.boot_at)
+            .as_millis();
+        if self.ui_events.len() >= MAX_UI_LOG_ENTRIES {
+            self.ui_events.pop_front();
+        }
+        self.ui_events
+            .push_back(format!("[{elapsed_ms:>8}ms] [gui] {}", msg.as_ref()));
+    }
+
+    fn poll_guest_state(&self) -> GuestProcessState {
+        match self.guest_controller.as_ref() {
+            Some(ctrl) => ctrl
+                .lock()
+                .map(|mut g| g.poll_state())
+                .unwrap_or(self.guest_state),
+            None => GuestProcessState::Standalone,
+        }
+    }
+
+    fn restart_guest(&mut self, reason: &str, auto_triggered: bool) {
+        if !self.has_managed_guest {
+            self.set_toast("No managed OS configured to restart", ToastTone::Info);
+            return;
+        }
+        if !self.snap.is_acc_on() {
+            self.send_inject(SimInject::Acc {
+                on: true,
+                ignition: IgnitionState::Run,
+            });
+            self.prev_acc_on = true;
+        }
+        let res = self
+            .guest_controller
+            .as_ref()
+            .ok_or_else(|| "guest controller unavailable".to_string())
+            .and_then(|ctrl| {
+                ctrl.lock()
+                    .map_err(|_| "guest controller mutex poisoned".to_string())
+                    .and_then(|mut g| g.restart())
+            });
+        match res {
+            Ok(new_state) => {
+                self.guest_state = new_state;
+                self.healthy = false;
+                self.last_frame_key = None;
+                self.log_ui_event(format!(
+                    "restarted OS ({reason}) -> {}",
+                    new_state.describe()
+                ));
+                self.set_toast(
+                    if auto_triggered {
+                        "ACC on — restarting OS"
+                    } else {
+                        "Restarting OS..."
+                    },
+                    ToastTone::Success,
+                );
+                self.poll_shm_and_refresh_display();
+            }
+            Err(e) => {
+                self.log_ui_event(format!("restart OS ({reason}) failed: {e}"));
+                eprintln!("mzd-vm: restart OS failed: {e}");
+                self.set_toast("Restart OS failed", ToastTone::Alert);
+            }
+        }
     }
 
     fn poll_shm_and_refresh_display(&mut self) {
@@ -1130,10 +1217,28 @@ impl MzdVmGui {
             .as_ref()
             .and_then(StateShmReader::try_read)
             .unwrap_or_else(|| read_state_or_default(&self.run_dir));
+        let acc_turned_on = !self.prev_acc_on && snap.is_acc_on();
+        self.prev_acc_on = snap.is_acc_on();
         self.snap = snap;
 
+        let polled_guest = self.poll_guest_state();
+        if polled_guest != self.guest_state {
+            self.guest_state = polled_guest;
+            self.log_ui_event(format!("guest -> {}", polled_guest.describe()));
+            if polled_guest.exit_code().is_some() {
+                self.healthy = false;
+            }
+        }
+
+        if acc_turned_on && self.has_managed_guest && self.guest_state.exit_code().is_some() {
+            self.restart_guest("ACC On", true);
+            return;
+        }
+
         self.healthy_poll_counter = self.healthy_poll_counter.wrapping_add(1);
-        if !self.healthy || self.healthy_poll_counter.is_multiple_of(15) {
+        if self.guest_state.exit_code().is_some() {
+            self.healthy = false;
+        } else if !self.healthy || self.healthy_poll_counter.is_multiple_of(15) {
             self.healthy =
                 snap.has_flag(MzdFlags::GUEST_READY) || check_healthy_file(&self.run_dir);
         }
@@ -1148,27 +1253,62 @@ impl MzdVmGui {
             .display_reader
             .as_ref()
             .map_or(0, DisplayShmHost::current_seq);
-        let key = FrameCacheKey::from_state(disp_seq, &snap);
+        let key = FrameCacheKey::from_state(disp_seq, &snap, self.guest_state);
         if self.last_frame_key != Some(key) {
-            let source = compose_from_snapshot(
-                &self.run_dir,
-                self.display_reader.as_ref(),
-                &snap,
-                &mut self.screen_xrgb,
-            );
+            let source = if !snap.is_drm_failover()
+                && let Some(code) = self.guest_state.exit_code()
+            {
+                render_stopped_screen(&mut self.screen_xrgb, &snap, code);
+                FrameSource::Stopped
+            } else {
+                compose_from_snapshot(
+                    &self.run_dir,
+                    self.display_reader.as_ref(),
+                    &snap,
+                    &mut self.screen_xrgb,
+                )
+            };
             self.record_display_frame(now, key, source);
         } else {
             self.displayed_fps = self.fps_meter.prune(now);
-            if self.high_rate_motion
-                && self
-                    .last_frame_at
-                    .is_none_or(|at| now.saturating_duration_since(at) >= MOTION_SETTLE_DELAY)
-            {
-                self.high_rate_motion = false;
-            }
         }
         self.sync_hud_counters(now, false);
         self.sync_next_wake();
+    }
+
+    fn save_diagnostic_logs(&mut self) {
+        self.log_counter = self.log_counter.saturating_add(1);
+        let disp_seq = self
+            .display_reader
+            .as_ref()
+            .map_or(0, DisplayShmHost::current_seq);
+        self.log_ui_event("saving diagnostic log");
+        let ui_events: Vec<String> = self.ui_events.iter().cloned().collect();
+        let ctx = DiagnosticLogContext {
+            run_dir: &self.run_dir,
+            guest_id: &self.guest_id,
+            guest_state: self.guest_state,
+            healthy: self.healthy,
+            frame_source: self.last_source,
+            display_seq: disp_seq,
+            measured_fps: self.displayed_fps,
+            snap: &self.snap,
+            ui_events: &ui_events,
+        };
+        match dump_diagnostic_log(&ctx, self.log_counter) {
+            Ok(out_path) => {
+                let name = out_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("mzd-vm-diag.log");
+                eprintln!("mzd-vm: saved diagnostic log -> {}", out_path.display());
+                self.set_toast(format!("Saved {name}"), ToastTone::Success);
+            }
+            Err(e) => {
+                eprintln!("mzd-vm: save logs failed: {e}");
+                self.set_toast("Save logs failed", ToastTone::Alert);
+            }
+        }
     }
 
     fn save_hotkey_screenshot(&mut self) {
@@ -1176,13 +1316,28 @@ impl MzdVmGui {
         let out_path = self
             .run_dir
             .join(format!("screenshot-{:03}.png", self.shot_counter));
-        match capture_screenshot(&self.run_dir, self.display_reader.as_ref(), &out_path) {
+        let res = if !self.snap.is_drm_failover()
+            && let Some(code) = self.guest_state.exit_code()
+        {
+            let mut fb = vec![0u32; CMU_W * CMU_H];
+            render_stopped_screen(&mut fb, &self.snap, code);
+            crate::png::write_xrgb_png(&out_path, CMU_W as u32, CMU_H as u32, &fb)
+                .map(|()| FrameSource::Stopped)
+        } else {
+            capture_screenshot(&self.run_dir, self.display_reader.as_ref(), &out_path)
+        };
+        match res {
             Ok(src) => {
                 eprintln!(
                     "mzd-vm: saved 800x480 PNG -> {} (source={})",
                     out_path.display(),
                     src.label()
                 );
+                self.log_ui_event(format!(
+                    "saved screenshot-{:03}.png ({})",
+                    self.shot_counter,
+                    src.label()
+                ));
                 self.set_toast(
                     format!("Saved screenshot-{:03}.png", self.shot_counter),
                     ToastTone::Success,
@@ -1200,6 +1355,7 @@ impl MzdVmGui {
             engaged,
             source: ReverseSource::Sim,
         });
+        self.log_ui_event(if engaged { "Reverse on" } else { "Reverse off" });
         self.set_toast(
             if engaged {
                 "Reverse engaged (FMVSS 111)"
@@ -1238,6 +1394,16 @@ impl MzdVmGui {
                 IgnitionState::Off
             },
         });
+        self.log_ui_event(if on {
+            "ACC ignition on"
+        } else {
+            "ACC ignition off"
+        });
+        if on && self.has_managed_guest && self.poll_guest_state().exit_code().is_some() {
+            self.prev_acc_on = true;
+            self.restart_guest("ACC On", true);
+            return;
+        }
         self.set_toast(
             if on {
                 "ACC ignition on"
@@ -1293,7 +1459,7 @@ impl MzdVmGui {
         // Steering slider tracks at 60 fps and skips duplicate recomposition when state.shm echoes.
         if self.snap.is_drm_failover() {
             let now = Instant::now();
-            let key = FrameCacheKey::from_state(0, &self.snap);
+            let key = FrameCacheKey::from_state(0, &self.snap, self.guest_state);
             if self.last_frame_key != Some(key) {
                 let source = compose_from_snapshot(
                     &self.run_dir,
@@ -1387,9 +1553,10 @@ impl MzdVmGui {
                 self.set_steering_deg(0);
                 self.set_toast("Steering centered (0°)", ToastTone::Info);
             }
+            Message::RestartGuest => self.restart_guest("Restart OS button", false),
+            Message::SaveLogs => self.save_diagnostic_logs(),
             Message::SaveScreenshot => self.save_hotkey_screenshot(),
             Message::SaveBenchScreenshot => {
-                self.high_rate_motion = false;
                 self.sync_hud_counters(Instant::now(), true);
                 self.pending_bench_shot = true;
             }
@@ -1434,6 +1601,7 @@ impl MzdVmGui {
                 self.run_dir.clone(),
                 self.boot_at,
                 Arc::clone(&self.next_wake_ms),
+                self.guest_controller.clone(),
             ),
             keyboard::listen().map(Message::KeyEvent),
             iced::system::theme_changes().map(Message::SystemTheme),
@@ -1496,9 +1664,18 @@ impl MzdVmGui {
                 tok.pill_neutral_bg,
             ),
             FrameSource::ReverseFailover => {
-                ("DRM Failover".to_string(), tok.danger_fg, tok.danger_bg)
+                ("Backup Cam".to_string(), tok.danger_fg, tok.danger_bg)
             }
             FrameSource::Waiting => ("Standby".to_string(), tok.text_muted, tok.pill_neutral_bg),
+            FrameSource::Stopped => (
+                if self.snap.is_acc_on() {
+                    "Offline".to_string()
+                } else {
+                    "ACC Off".to_string()
+                },
+                tok.text_muted,
+                tok.pill_neutral_bg,
+            ),
         };
 
         let (fps_fg, fps_bg) = if self.hud_fps >= 50 {
@@ -1520,11 +1697,31 @@ impl MzdVmGui {
         .padding(Padding::from([4.0, 8.0]))
         .style(status_pill_style(fps_bg));
 
-        let (health_label, health_fg, health_bg) = if self.healthy {
+        let (health_label, health_fg, health_bg) = if let Some(code) = self.guest_state.exit_code()
+        {
+            if code != 0 && self.snap.is_acc_on() {
+                ("Stopped", tok.danger_fg, tok.danger_bg)
+            } else {
+                ("Stopped", tok.text_muted, tok.pill_neutral_bg)
+            }
+        } else if self.healthy {
             ("Healthy", tok.success_fg, tok.success_bg)
         } else {
             ("Booting", tok.warning_fg, tok.warning_bg)
         };
+
+        let logs_btn = button(
+            text("Save Logs")
+                .size(12.5)
+                .font(FONT_MEDIUM)
+                .wrapping(text::Wrapping::None)
+                .height(Length::Fill)
+                .center(),
+        )
+        .height(Length::Fixed(30.0))
+        .padding(Padding::from([0.0, 12.0]))
+        .style(adw_button_style(tok))
+        .on_press(Message::SaveLogs);
 
         let save_btn = button(
             text("Save PNG")
@@ -1539,33 +1736,50 @@ impl MzdVmGui {
         .style(adw_suggested_button_style(tok))
         .on_press(Message::SaveScreenshot);
 
-        container(
-            row![
-                text("Mazda Connect Gen-1")
-                    .size(14.0)
-                    .font(FONT_SEMIBOLD)
-                    .wrapping(text::Wrapping::None)
-                    .color(tok.text),
-                text(format!("800×480  ·  {}", self.guest_id))
+        let mut header_row = row![
+            text("Mazda Connect Gen-1")
+                .size(14.0)
+                .font(FONT_SEMIBOLD)
+                .wrapping(text::Wrapping::None)
+                .color(tok.text),
+            text(format!("800×480  ·  {}", self.guest_id))
+                .size(12.5)
+                .font(FONT_REGULAR)
+                .wrapping(text::Wrapping::None)
+                .color(tok.text_muted),
+            space::horizontal(),
+            fps_pill,
+            status_pill(src_label, src_fg, src_bg),
+            status_pill(health_label.to_string(), health_fg, health_bg),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if self.has_managed_guest {
+            let restart_btn = button(
+                text("Restart OS")
                     .size(12.5)
-                    .font(FONT_REGULAR)
+                    .font(FONT_MEDIUM)
                     .wrapping(text::Wrapping::None)
-                    .color(tok.text_muted),
-                space::horizontal(),
-                fps_pill,
-                status_pill(src_label, src_fg, src_bg),
-                status_pill(health_label.to_string(), health_fg, health_bg),
-                save_btn,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(HEADER_H))
-        .padding(Padding::from([0.0, 16.0]))
-        .align_y(iced::alignment::Vertical::Center)
-        .style(headerbar_style(tok))
-        .into()
+                    .height(Length::Fill)
+                    .center(),
+            )
+            .height(Length::Fixed(30.0))
+            .padding(Padding::from([0.0, 12.0]))
+            .style(adw_button_style(tok))
+            .on_press(Message::RestartGuest);
+            header_row = header_row.push(restart_btn);
+        }
+
+        header_row = header_row.push(logs_btn).push(save_btn);
+
+        container(header_row)
+            .width(Length::Fill)
+            .height(Length::Fixed(HEADER_H))
+            .padding(Padding::from([0.0, 16.0]))
+            .align_y(iced::alignment::Vertical::Center)
+            .style(headerbar_style(tok))
+            .into()
     }
 
     fn view_display_viewport(&self, tok: NativeTokens) -> Element<'_, Message> {
@@ -1573,7 +1787,7 @@ impl MzdVmGui {
             .width(Length::Fixed(DISPLAY_W))
             .height(Length::Fixed(DISPLAY_H))
             .content_fit(ContentFit::Fill)
-            .filter_method(select_display_filter(self.high_rate_motion));
+            .filter_method(DISPLAY_FILTER);
 
         let touch_overlay = canvas(ScreenTouchOverlay {
             injector: Arc::clone(&self.injector),
@@ -2118,6 +2332,7 @@ fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> {
         key::Code::Escape => Some(Message::Quit),
         key::Code::KeyS if modifiers.shift() => Some(Message::SaveBenchScreenshot),
         key::Code::KeyS => Some(Message::SaveScreenshot),
+        key::Code::KeyL => Some(Message::SaveLogs),
         key::Code::KeyR => Some(Message::ToggleReverse),
         key::Code::KeyN => Some(Message::ToggleNight),
         key::Code::KeyA => Some(Message::ToggleAcc),
@@ -2146,6 +2361,7 @@ struct ShmWatchConfig {
     run_dir: PathBuf,
     boot_at: Instant,
     next_wake_ms: Arc<AtomicU64>,
+    guest_controller: Option<Arc<Mutex<GuestController>>>,
 }
 
 impl std::hash::Hash for ShmWatchConfig {
@@ -2158,12 +2374,14 @@ fn shm_watch_subscription(
     run_dir: PathBuf,
     boot_at: Instant,
     next_wake_ms: Arc<AtomicU64>,
+    guest_controller: Option<Arc<Mutex<GuestController>>>,
 ) -> Subscription<Message> {
     Subscription::run_with(
         ShmWatchConfig {
             run_dir,
             boot_at,
             next_wake_ms,
+            guest_controller,
         },
         shm_watch_stream,
     )
@@ -2171,12 +2389,13 @@ fn shm_watch_subscription(
 
 /// Event-driven SHM watcher: checks lock-free `state.shm` / `display.shm` sequence counters
 /// every 4 ms (~5 ns atomic loads -> zero beat-frequency jitter at 60 fps and near-0% idle CPU)
-/// and ONLY wakes `iced` when SHM state, guest framebuffer, `healthy` status, or a single
-/// scheduled toast/FPS-decay deadline fires.
+/// and ONLY wakes `iced` when SHM state, guest framebuffer, guest process lifecycle, `healthy`
+/// status, or a single scheduled toast/HUD/FPS-decay deadline fires.
 fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<> {
     let run_dir = cfg.run_dir.clone();
     let boot_at = cfg.boot_at;
     let next_wake_ms = Arc::clone(&cfg.next_wake_ms);
+    let guest_controller = cfg.guest_controller.clone();
     iced::stream::channel(
         2,
         move |mut tx: iced::futures::channel::mpsc::Sender<Message>| async move {
@@ -2193,6 +2412,10 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
                     let mut last_state_seq: Option<u32> = None;
                     let mut last_disp_seq: Option<u32> = None;
                     let mut last_healthy = check_healthy_file(&run_dir);
+                    let mut last_guest_state = guest_controller
+                        .as_ref()
+                        .and_then(|c| c.try_lock().ok().map(|mut g| g.poll_state()))
+                        .unwrap_or(GuestProcessState::Standalone);
                     let mut poll_count: u8 = 0;
 
                     while !stop_bg.load(Ordering::Acquire) {
@@ -2218,10 +2441,19 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
                         } else {
                             last_healthy
                         };
+                        let guest_state = if poll_count.is_multiple_of(25) {
+                            guest_controller
+                                .as_ref()
+                                .and_then(|c| c.try_lock().ok().map(|mut g| g.poll_state()))
+                                .unwrap_or(last_guest_state)
+                        } else {
+                            last_guest_state
+                        };
 
                         let changed = s_seq != last_state_seq
                             || d_seq != last_disp_seq
-                            || healthy != last_healthy;
+                            || healthy != last_healthy
+                            || guest_state != last_guest_state;
                         let wake_at = next_wake_ms.load(Ordering::Acquire);
                         let timer_due = wake_at != 0 && {
                             let now_ms = Instant::now()
@@ -2238,6 +2470,7 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
                             last_state_seq = s_seq;
                             last_disp_seq = d_seq;
                             last_healthy = healthy;
+                            last_guest_state = guest_state;
                             let _ = tx.try_send(Message::Tick);
                         }
                     }
@@ -2259,10 +2492,11 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
 pub fn run_gui(opts: GuiOptions<'_>) -> Result<(), String> {
     let run_dir = opts.run_dir.to_path_buf();
     let guest_id = opts.guest_id.to_string();
+    let guest_controller = opts.guest_controller;
     let _display_host_ref = opts.display_host;
 
     iced::application(
-        move || MzdVmGui::boot(run_dir.clone(), guest_id.clone()),
+        move || MzdVmGui::boot(run_dir.clone(), guest_id.clone(), guest_controller.clone()),
         MzdVmGui::update,
         MzdVmGui::view,
     )
@@ -2319,7 +2553,8 @@ mod tests {
             steering_deg_x10: 0,
             ..MzdStateShm::default()
         };
-        let k1 = FrameCacheKey::from_state(42, &s1);
+        let running = GuestProcessState::Running { generation: 1 };
+        let k1 = FrameCacheKey::from_state(42, &s1, running);
 
         // Changing volume, state_seq, steering, or non-zero backlight must NOT invalidate
         // the Guest framebuffer cache when display.shm seq is unchanged.
@@ -2327,18 +2562,48 @@ mod tests {
         s1.volume = 35;
         s1.backlight_pct = 80;
         s1.steering_deg_x10 = 180;
-        assert_eq!(FrameCacheKey::from_state(42, &s1), k1);
+        assert_eq!(FrameCacheKey::from_state(42, &s1, running), k1);
 
         // A new display.shm frame or screen-off/scrim change MUST invalidate it.
-        assert_ne!(FrameCacheKey::from_state(44, &s1), k1);
+        assert_ne!(FrameCacheKey::from_state(44, &s1, running), k1);
         s1.scrim_alpha = 64;
-        assert_ne!(FrameCacheKey::from_state(42, &s1), k1);
+        assert_ne!(FrameCacheKey::from_state(42, &s1, running), k1);
     }
 
     #[test]
-    fn adaptive_display_filter_uses_linear_at_rest_and_nearest_during_motion() {
-        assert_eq!(select_display_filter(false), image::FilterMethod::Linear);
-        assert_eq!(select_display_filter(true), image::FilterMethod::Nearest);
+    fn frame_cache_key_switches_to_stopped_on_guest_exit_while_preserving_reverse_failover() {
+        let exited = GuestProcessState::Exited {
+            code: 0,
+            generation: 1,
+        };
+        let acc_off = MzdStateShm {
+            flags: MzdFlags::HAL_READY,
+            ..MzdStateShm::default()
+        };
+        // Even if display.shm seq is stale/non-zero, an exited Guest MUST show Stopped, not stale Guest pixels.
+        assert!(matches!(
+            FrameCacheKey::from_state(42, &acc_off, exited),
+            FrameCacheKey::Stopped {
+                acc_on: false,
+                exit_code: 0,
+                ..
+            }
+        ));
+
+        // FMVSS 111 Reverse failover MUST still take priority even when the Guest is stopped.
+        let reverse_on = MzdStateShm {
+            flags: MzdFlags::HAL_READY | MzdFlags::REVERSE_ACTIVE | MzdFlags::DRM_FAILOVER,
+            ..MzdStateShm::default()
+        };
+        assert!(matches!(
+            FrameCacheKey::from_state(42, &reverse_on, exited),
+            FrameCacheKey::ReverseFailover { .. }
+        ));
+    }
+
+    #[test]
+    fn display_viewport_always_uses_linear_filter() {
+        assert_eq!(DISPLAY_FILTER, image::FilterMethod::Linear);
     }
 
     #[test]
@@ -2443,6 +2708,10 @@ mod tests {
         assert!(matches!(
             map_keyboard_shortcut(&key_press(key::Code::KeyS, keyboard::Modifiers::SHIFT)),
             Some(Message::SaveBenchScreenshot)
+        ));
+        assert!(matches!(
+            map_keyboard_shortcut(&key_press(key::Code::KeyL, keyboard::Modifiers::empty())),
+            Some(Message::SaveLogs)
         ));
         assert!(matches!(
             map_keyboard_shortcut(&key_press(key::Code::KeyR, keyboard::Modifiers::empty())),

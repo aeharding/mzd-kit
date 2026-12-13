@@ -5,6 +5,7 @@
 //! `--mzdd-sim`) or inside a Cortex-A9 cgroup Docker container (`--memory=1024m --cpus=2`),
 //! exporting the exact `MZD_RUN_DIR` / `MZD_GUEST_ID` / `MZD_GUEST_DIR` / `MZD_DRM_DEVICE`
 //! environment contract that guests receive on real car hardware.
+
 pub mod docker;
 #[cfg(feature = "gui")]
 pub mod gui;
@@ -19,20 +20,24 @@ use docker::{
 };
 use inject::{parse_command, parse_script, run_actions, run_actions_cancelable, send_action};
 use mzd_protocol::{
-    DISPLAY_SHM_FILE, DisplayShmHost, ENV_SIM_DISPLAY_SHM, MzdFlags, MzdStateShm, StateShmReader,
+    AckStatus, DISPLAY_SHM_FILE, DisplayShmHost, ENV_SIM_DISPLAY_SHM, HAL_SOCK_FILE, HEALTHY_FILE,
+    HalClient, HalCommand, HalEvent, HalFrame, MzdFlags, MzdStateShm, StateShmReader,
     endpoint_path,
 };
-use render::capture_screenshot;
+use render::{FrameSource, capture_screenshot};
 use sim_server::SimServerHandle;
+use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
+#[cfg(feature = "gui")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct VmConfig {
@@ -127,6 +132,190 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Live lifecycle state of the Guest process managed by `mzd-vm --gui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestProcessState {
+    /// Standalone `--gui` session (no Guest command or container configured).
+    Standalone,
+    /// Managed Guest process or container is currently running.
+    Running { generation: u32 },
+    /// Managed Guest process or container exited (`code = 0` on clean ACC shutdown).
+    Exited { code: i32, generation: u32 },
+}
+
+impl GuestProcessState {
+    #[inline]
+    pub const fn exit_code(self) -> Option<i32> {
+        match self {
+            Self::Exited { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    pub fn describe(self) -> String {
+        match self {
+            Self::Standalone => "standalone (no managed guest)".to_string(),
+            Self::Running { generation } => format!("running (generation {generation})"),
+            Self::Exited { code, generation } => {
+                format!("exited (code={code}, generation {generation})")
+            }
+        }
+    }
+}
+
+/// Owns and supervises the spawned native or Docker Guest for `--gui` sessions so the UI can
+/// detect exits immediately (never displaying stale frozen Guest pixels), clear `display.shm`,
+/// and cleanly restart the OS on `Restart OS` or `ACC Off -> On`.
+pub struct GuestController {
+    plan: GuiLaunchPlan,
+    run_dir: PathBuf,
+    data_dir: PathBuf,
+    guest_id: String,
+    display_shm_path: PathBuf,
+    child: Option<ChildGuard>,
+    docker_container_name: Option<String>,
+    generation: u32,
+    last_exit_code: Option<i32>,
+}
+
+impl GuestController {
+    pub fn start(
+        plan: GuiLaunchPlan,
+        run_dir: PathBuf,
+        data_dir: PathBuf,
+        guest_id: String,
+        display_shm_path: PathBuf,
+    ) -> Result<Self, String> {
+        let mut ctrl = Self {
+            plan,
+            run_dir,
+            data_dir,
+            guest_id,
+            display_shm_path,
+            child: None,
+            docker_container_name: None,
+            generation: 0,
+            last_exit_code: None,
+        };
+        if ctrl.is_managed() {
+            ctrl.spawn_inner()?;
+        }
+        Ok(ctrl)
+    }
+
+    #[inline]
+    pub fn is_managed(&self) -> bool {
+        !matches!(self.plan, GuiLaunchPlan::Standalone)
+    }
+
+    fn spawn_inner(&mut self) -> Result<(), String> {
+        match &self.plan {
+            GuiLaunchPlan::Standalone => Ok(()),
+            GuiLaunchPlan::NativeGuest(cmd_argv) => {
+                let mut cmd = Command::new(&cmd_argv[0]);
+                cmd.args(&cmd_argv[1..])
+                    .env("MZD_RUN_DIR", &self.run_dir)
+                    .env("MZD_GUEST_ID", &self.guest_id)
+                    .env("MZD_GUEST_DIR", &self.data_dir)
+                    .env("MZD_DRM_DEVICE", "virtual:800x480@60")
+                    .env(ENV_SIM_DISPLAY_SHM, &self.display_shm_path);
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| format!("failed to launch guest '{}': {e}", cmd_argv[0]))?;
+                self.child = Some(ChildGuard::new(child));
+                self.docker_container_name = None;
+                self.generation = self.generation.saturating_add(1);
+                self.last_exit_code = None;
+                Ok(())
+            }
+            GuiLaunchPlan::DockerContainer {
+                container_name,
+                docker_args,
+            } => {
+                let child = Command::new("docker")
+                    .args(docker_args)
+                    .spawn()
+                    .map_err(|e| format!("failed to launch docker: {e}"))?;
+                self.child = Some(ChildGuard::new(child));
+                self.docker_container_name = Some(container_name.clone());
+                self.generation = self.generation.saturating_add(1);
+                self.last_exit_code = None;
+                Ok(())
+            }
+        }
+    }
+
+    /// Non-blocking lifecycle check; clears stale `display.shm` pixels upon Guest exit.
+    pub fn poll_state(&mut self) -> GuestProcessState {
+        if !self.is_managed() {
+            return GuestProcessState::Standalone;
+        }
+        if let Some(ref mut guard) = self.child {
+            if let Some(code) = guard.try_exit_code() {
+                self.child = None;
+                self.docker_container_name = None;
+                self.last_exit_code = Some(code);
+                // Clear stale Guest pixels in place so neither GUI nor external screenshot tools
+                // see a frozen zombie frame after the Guest process exits.
+                let _ = DisplayShmHost::create(&self.display_shm_path);
+                return GuestProcessState::Exited {
+                    code,
+                    generation: self.generation,
+                };
+            }
+            return GuestProcessState::Running {
+                generation: self.generation,
+            };
+        }
+        GuestProcessState::Exited {
+            code: self.last_exit_code.unwrap_or(0),
+            generation: self.generation,
+        }
+    }
+
+    /// Stop any running Guest cleanly, clear stale SHM/healthy state, and spawn a fresh instance.
+    pub fn restart(&mut self) -> Result<GuestProcessState, String> {
+        if !self.is_managed() {
+            return Err("no managed guest configured to restart".to_string());
+        }
+        self.stop_active_child();
+        let _ = fs::remove_file(endpoint_path(&self.run_dir, HEALTHY_FILE));
+        let _ = DisplayShmHost::create(&self.display_shm_path);
+        self.spawn_inner()?;
+        Ok(GuestProcessState::Running {
+            generation: self.generation,
+        })
+    }
+
+    fn stop_active_child(&mut self) -> Option<i32> {
+        let mut exited = None;
+        if let Some(mut guard) = self.child.take() {
+            if let Some(rc) = guard.try_exit_code() {
+                exited = Some(rc);
+            } else if let Some(ref cname) = self.docker_container_name {
+                stop_docker_container(cname);
+            }
+            drop(guard);
+        }
+        self.docker_container_name = None;
+        exited
+    }
+
+    /// Stop & reap any running child/container and return the Guest's observed exit code (or `0`).
+    pub fn shutdown(&mut self) -> i32 {
+        if let Some(rc) = self.stop_active_child() {
+            self.last_exit_code = Some(rc);
+        }
+        self.last_exit_code.unwrap_or(0)
+    }
+}
+
+impl Drop for GuestController {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
 enum SimBackend {
     Builtin(#[allow(dead_code)] SimServerHandle),
     External(#[allow(dead_code)] ChildGuard),
@@ -215,33 +404,14 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
         }
         #[cfg(feature = "gui")]
         {
-            let (mut guest_guard, mut docker_guard, docker_container_name) =
-                match plan_gui_launch(cfg)? {
-                    GuiLaunchPlan::Standalone => (None, None, None),
-                    GuiLaunchPlan::NativeGuest(cmd_argv) => {
-                        let mut cmd = Command::new(&cmd_argv[0]);
-                        cmd.args(&cmd_argv[1..])
-                            .env("MZD_RUN_DIR", &cfg.run_dir)
-                            .env("MZD_GUEST_ID", &cfg.guest_id)
-                            .env("MZD_GUEST_DIR", &cfg.data_dir)
-                            .env("MZD_DRM_DEVICE", "virtual:800x480@60")
-                            .env(ENV_SIM_DISPLAY_SHM, &display_shm_path);
-                        let child = cmd.spawn().map_err(|e| {
-                            format!("failed to launch guest '{}': {e}", cmd_argv[0])
-                        })?;
-                        (Some(ChildGuard::new(child)), None, None)
-                    }
-                    GuiLaunchPlan::DockerContainer {
-                        container_name,
-                        docker_args,
-                    } => {
-                        let child = Command::new("docker")
-                            .args(&docker_args)
-                            .spawn()
-                            .map_err(|e| format!("failed to launch docker: {e}"))?;
-                        (None, Some(ChildGuard::new(child)), Some(container_name))
-                    }
-                };
+            let launch_plan = plan_gui_launch(cfg)?;
+            let guest_ctrl = Arc::new(Mutex::new(GuestController::start(
+                launch_plan,
+                cfg.run_dir.clone(),
+                cfg.data_dir.clone(),
+                cfg.guest_id.clone(),
+                display_shm_path.clone(),
+            )?));
 
             let script_thread = script_actions.map(|actions| {
                 let rd = cfg.run_dir.clone();
@@ -252,29 +422,17 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
                 run_dir: &cfg.run_dir,
                 display_host: &display_host,
                 guest_id: &cfg.guest_id,
+                guest_controller: Some(Arc::clone(&guest_ctrl)),
             });
 
             // Capture screenshot before tearing down guest/container/display.shm.
             let shot_res = capture_end_shot(&display_host);
 
-            // Reap native guest cleanly on GUI exit.
-            let mut exit_code = 0;
-            if let Some(mut gg) = guest_guard.take() {
-                if let Some(rc) = gg.try_exit_code() {
-                    exit_code = rc;
-                }
-                drop(gg);
-            }
-
-            // Stop & reap containerized guest cleanly on GUI exit so closing the window never hangs.
-            if let Some(mut dg) = docker_guard.take() {
-                if let Some(rc) = dg.try_exit_code() {
-                    exit_code = rc;
-                } else if let Some(ref cname) = docker_container_name {
-                    stop_docker_container(cname);
-                }
-                drop(dg);
-            }
+            // Reap native guest or stop & reap Docker container cleanly on GUI exit.
+            let exit_code = guest_ctrl
+                .lock()
+                .map(|mut ctrl| ctrl.shutdown())
+                .unwrap_or(0);
 
             if let Some(handle) = script_thread {
                 let _ = handle.join();
@@ -518,4 +676,339 @@ pub fn format_state_summary(s: &MzdStateShm, healthy: bool) -> String {
         s.boot_phase,
         if healthy { "yes" } else { "no" },
     )
+}
+
+/// Snapshot of runtime & GUI metadata included in `mzd-vm-diag-*.log` dumps.
+pub struct DiagnosticLogContext<'a> {
+    pub run_dir: &'a Path,
+    pub guest_id: &'a str,
+    pub guest_state: GuestProcessState,
+    pub healthy: bool,
+    pub frame_source: FrameSource,
+    pub display_seq: u32,
+    pub measured_fps: u32,
+    pub snap: &'a MzdStateShm,
+    pub ui_events: &'a [String],
+}
+
+/// Fetch the chronological HAL flight recorder over `<run_dir>/hal.sock` (`DumpFlightRecorder`).
+pub fn fetch_flight_recorder(
+    run_dir: &Path,
+    timeout: Duration,
+) -> Result<(u32, u32, String), String> {
+    let hal_path = endpoint_path(run_dir, HAL_SOCK_FILE);
+    let mut cli = HalClient::connect(&hal_path)
+        .map_err(|e| format!("connect {}: {e}", hal_path.display()))?;
+    cli.set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking: {e}"))?;
+    let cmd_id: u32 = 9_001;
+    cli.send_cmd(cmd_id, true, HalCommand::DumpFlightRecorder)
+        .map_err(|e| format!("send DumpFlightRecorder: {e:?}"))?;
+
+    let deadline = Instant::now() + timeout;
+    let mut text = String::new();
+    let mut total_entries = 0u32;
+    let mut dropped_entries = 0u32;
+    let mut got_chunk = false;
+
+    while Instant::now() < deadline {
+        match cli.try_recv() {
+            Ok(Some(HalFrame::Event(HalEvent::FlightRecorder {
+                total_entries: te,
+                dropped_entries: de,
+                text: chunk,
+                ..
+            }))) => {
+                total_entries = te;
+                dropped_entries = de;
+                text.push_str(&chunk);
+                got_chunk = true;
+            }
+            Ok(Some(HalFrame::Ack { id, ack })) if id == cmd_id => {
+                if got_chunk || ack.status == AckStatus::Ok {
+                    return Ok((total_entries, dropped_entries, text));
+                }
+                return Err(format!(
+                    "DumpFlightRecorder rejected: {:?} ({})",
+                    ack.status, ack.detail
+                ));
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Err(e) => return Err(format!("hal.sock recv failed: {e:?}")),
+        }
+    }
+    if got_chunk {
+        Ok((total_entries, dropped_entries, text))
+    } else {
+        Err("timed out waiting for HAL flight recorder".to_string())
+    }
+}
+
+fn utc_timestamp_parts(unix_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = (unix_secs % 86_400) as u32;
+    let hour = secs_of_day / 3_600;
+    let min = (secs_of_day % 3_600) / 60;
+    let sec = secs_of_day % 60;
+    // Howard Hinnant's civil-from-days algorithm (Gregorian UTC calendar, zero external crates).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day, hour, min, sec)
+}
+
+fn decode_state_flags(flags: u32) -> String {
+    const NAMES: &[(u32, &str)] = &[
+        (MzdFlags::REVERSE_GPIO, "REVERSE_GPIO"),
+        (MzdFlags::REVERSE_VIP, "REVERSE_VIP"),
+        (MzdFlags::REVERSE_ACTIVE, "REVERSE_ACTIVE"),
+        (MzdFlags::ACC_ON, "ACC_ON"),
+        (MzdFlags::STEALTH_DARK, "STEALTH_DARK"),
+        (MzdFlags::NIGHT_MODE, "NIGHT_MODE"),
+        (MzdFlags::SCREEN_OFF, "SCREEN_OFF"),
+        (MzdFlags::MUTED, "MUTED"),
+        (MzdFlags::BOSE_AMP, "BOSE_AMP"),
+        (MzdFlags::DRM_FAILOVER, "DRM_FAILOVER"),
+        (MzdFlags::PREWAKE_ACTIVE, "PREWAKE_ACTIVE"),
+        (MzdFlags::QUIESCING, "QUIESCING"),
+        (MzdFlags::HAL_READY, "HAL_READY"),
+        (MzdFlags::PARKING_BRAKE, "PARKING_BRAKE"),
+        (MzdFlags::DUCKED, "DUCKED"),
+        (MzdFlags::CAMERA_LOCKED, "CAMERA_LOCKED"),
+        (MzdFlags::GUEST_READY, "GUEST_READY"),
+        (MzdFlags::BT_PAIRING_ACTIVE, "BT_PAIRING_ACTIVE"),
+        (MzdFlags::CRASH_RECOVERY, "CRASH_RECOVERY"),
+        (MzdFlags::POWER_HOLD_ACTIVE, "POWER_HOLD_ACTIVE"),
+        (MzdFlags::BATTERY_FRESH, "BATTERY_FRESH"),
+    ];
+    let active: Vec<&str> = NAMES
+        .iter()
+        .filter_map(|&(mask, name)| ((flags & mask) != 0).then_some(name))
+        .collect();
+    if active.is_empty() {
+        "NONE".to_string()
+    } else {
+        active.join(" | ")
+    }
+}
+
+/// Dump current `MzdStateShm` flags/counters, Guest lifecycle status, GUI event ring, and
+/// `hal.sock` flight recorder to `<run_dir>/mzd-vm-diag-<YYYYMMDD-HHMMSS>-<seq>.log`.
+pub fn dump_diagnostic_log(
+    ctx: &DiagnosticLogContext<'_>,
+    seq_num: u32,
+) -> Result<PathBuf, String> {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (yr, mo, dy, hh, mm, ss) = utc_timestamp_parts(unix_secs);
+    let stamp = format!("{yr:04}{mo:02}{dy:02}-{hh:02}{mm:02}{ss:02}");
+    let out_path = ctx
+        .run_dir
+        .join(format!("mzd-vm-diag-{stamp}-{seq_num:02}.log"));
+
+    let flight = fetch_flight_recorder(ctx.run_dir, Duration::from_millis(500));
+    let mut out = String::with_capacity(4096);
+    let _ = writeln!(out, "=== mzd-vm Diagnostic Report ===");
+    let _ = writeln!(
+        out,
+        "timestamp_utc : {yr:04}-{mo:02}-{dy:02}T{hh:02}:{mm:02}:{ss:02}Z"
+    );
+    let _ = writeln!(
+        out,
+        "platform      : {}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let _ = writeln!(out, "guest_id      : {}", ctx.guest_id);
+    let _ = writeln!(out, "run_dir       : {}", ctx.run_dir.display());
+    let _ = writeln!(out, "guest_process : {}", ctx.guest_state.describe());
+    let _ = writeln!(out, "healthy       : {}", ctx.healthy);
+    let _ = writeln!(out, "frame_source  : {}", ctx.frame_source.label());
+    let _ = writeln!(
+        out,
+        "display_shm   : seq={} (frame #{}) | measured_fps={}",
+        ctx.display_seq,
+        ctx.display_seq / 2,
+        ctx.measured_fps
+    );
+
+    let s = ctx.snap;
+    let _ = writeln!(out, "\n=== MzdStateShm Snapshot ===");
+    let _ = writeln!(
+        out,
+        "summary       : {}",
+        format_state_summary(s, ctx.healthy)
+    );
+    let _ = writeln!(
+        out,
+        "flags         : 0x{:08x} ({})",
+        s.flags,
+        decode_state_flags(s.flags)
+    );
+    let _ = writeln!(
+        out,
+        "counters      : seq={} mono_ms={} boot_phase={} power_phase={} ignition={}",
+        s.seq, s.mono_ms, s.boot_phase, s.power_phase, s.ignition
+    );
+    let _ = writeln!(
+        out,
+        "vehicle       : gear={} speed={:.1} kph steering={:+.1} deg battery={:.2} V",
+        s.gear,
+        f64::from(s.speed_kph_x10) / 10.0,
+        f64::from(s.steering_deg_x10) / 10.0,
+        f64::from(s.battery_mv) / 1000.0
+    );
+    let _ = writeln!(
+        out,
+        "media_display : vol={}/{} active_stream={} backlight={}% scrim_alpha={} camera_sig={}",
+        s.volume, s.max_volume, s.active_stream, s.backlight_pct, s.scrim_alpha, s.camera_sig_state
+    );
+
+    let _ = writeln!(
+        out,
+        "\n=== GUI Lifecycle & Event Log ({} entries) ===",
+        ctx.ui_events.len()
+    );
+    if ctx.ui_events.is_empty() {
+        let _ = writeln!(out, "(none)");
+    } else {
+        for line in ctx.ui_events {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+
+    let _ = writeln!(out, "\n=== HAL Flight Recorder (hal.sock) ===");
+    match flight {
+        Ok((total, dropped, text)) => {
+            let _ = writeln!(out, "entries={total} dropped={dropped}");
+            if text.trim().is_empty() {
+                let _ = writeln!(out, "(empty)");
+            } else {
+                out.push_str(&text);
+                if !text.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(out, "(unavailable: {err})");
+        }
+    }
+
+    fs::write(&out_path, out).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    Ok(out_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mzd_protocol::{DISPLAY_SHM_PIXEL_COUNT, DisplayShmGuest};
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::AtomicU32;
+        static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/mzd-vm-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn guest_controller_detects_exit_clears_display_shm_and_restarts() {
+        let dir = unique_temp_dir("lifecycle");
+        let disp_path = endpoint_path(&dir, DISPLAY_SHM_FILE);
+        let disp_host = DisplayShmHost::create(&disp_path).expect("create display.shm");
+
+        // Publish a simulated frame so display.shm starts non-zero (simulating prior Guest output).
+        let mut guest_disp = DisplayShmGuest::open(&disp_path).expect("open guest display.shm");
+        let frame = vec![0x0012_3456u32; DISPLAY_SHM_PIXEL_COUNT];
+        let _ = guest_disp.present_xrgb8888(&frame).expect("present frame");
+        assert_eq!(disp_host.current_seq(), 2);
+
+        let plan = GuiLaunchPlan::NativeGuest(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exit 7".to_string(),
+        ]);
+        let mut ctrl = GuestController::start(
+            plan,
+            dir.clone(),
+            dir.join("data"),
+            "test-guest".to_string(),
+            disp_path.clone(),
+        )
+        .expect("start guest");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut observed = ctrl.poll_state();
+        while !matches!(observed, GuestProcessState::Exited { .. }) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            observed = ctrl.poll_state();
+        }
+        assert_eq!(
+            observed,
+            GuestProcessState::Exited {
+                code: 7,
+                generation: 1
+            }
+        );
+        assert_eq!(
+            disp_host.current_seq(),
+            0,
+            "exiting Guest must clear stale display.shm sequence back to 0"
+        );
+        let mut probe = vec![0x00FF_FFFFu32; DISPLAY_SHM_PIXEL_COUNT];
+        assert!(
+            disp_host.read_latest_xrgb(&mut probe).is_none(),
+            "stale pixels must not be readable once Guest exits"
+        );
+
+        let restarted = ctrl.restart().expect("restart guest");
+        assert_eq!(restarted, GuestProcessState::Running { generation: 2 });
+        let _ = ctrl.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dump_diagnostic_log_writes_state_and_flight_recorder() {
+        let dir = unique_temp_dir("diag");
+        let _sim = SimServerHandle::start(&dir).expect("start built-in sim server");
+        let snap = render::read_state_or_default(&dir);
+        let ui_events = vec!["[     12ms] [gui] booted".to_string()];
+        let ctx = DiagnosticLogContext {
+            run_dir: &dir,
+            guest_id: "hello-cmu",
+            guest_state: GuestProcessState::Exited {
+                code: 0,
+                generation: 1,
+            },
+            healthy: false,
+            frame_source: FrameSource::Stopped,
+            display_seq: 0,
+            measured_fps: 0,
+            snap: &snap,
+            ui_events: &ui_events,
+        };
+        let log_path = dump_diagnostic_log(&ctx, 1).expect("dump diagnostic log");
+        let content = fs::read_to_string(&log_path).expect("read diagnostic log");
+        assert!(content.contains("mzd-vm Diagnostic Report"));
+        assert!(content.contains("guest_process : exited (code=0, generation 1)"));
+        assert!(content.contains("ACC_ON"));
+        assert!(content.contains("[gui] booted"));
+        assert!(
+            content.contains("mzd-vm API mock ready"),
+            "diagnostic log must include live hal.sock flight recorder entries:\n{content}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

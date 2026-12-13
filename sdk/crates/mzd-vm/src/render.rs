@@ -34,6 +34,8 @@ pub enum FrameSource {
     ReverseFailover,
     /// Virtual CMU splash shown before the Guest presents Frame 0 into `display.shm`.
     Waiting,
+    /// Managed Guest process exited (clean ACC-Off shutdown or crash/evict).
+    Stopped,
 }
 
 impl FrameSource {
@@ -42,6 +44,7 @@ impl FrameSource {
             FrameSource::Guest(seq) => format!("guest(seq={seq})"),
             FrameSource::ReverseFailover => "reverse-failover".to_string(),
             FrameSource::Waiting => "waiting".to_string(),
+            FrameSource::Stopped => "stopped".to_string(),
         }
     }
 }
@@ -638,8 +641,8 @@ fn draw_text_centered(
 
 /// Static pre-rendered `800×480` Reverse Camera base frame (7-bar SMPTE strip, pavement gradient,
 /// road distance ticks, anti-aliased OEM Gen-1 straight guidelines, crossbars, bottom safety
-/// banner, and left `"Reverse Camera · DRM Failover"` HUD). Cached once so live steering slider
-/// drags reduce to a `< 0.1 ms` slice copy plus drawing the single right-side HUD telemetry text.
+/// banner, and left `"Backup Camera"` HUD). Cached once so live steering slider drags reduce to
+/// a `< 0.1 ms` slice copy plus drawing the single right-side HUD telemetry text.
 fn cached_reverse_base_frame() -> &'static [u32] {
     static BASE: OnceLock<Vec<u32>> = OnceLock::new();
     BASE.get_or_init(|| {
@@ -717,21 +720,13 @@ fn cached_reverse_base_frame() -> &'static [u32] {
         // Top dark HUD strip (static left badge & title; right telemetry drawn per frame)
         fill_rect(&mut fb, 0, 0, CMU_W, 44, 0x10141C);
         fill_circle_aa(&mut fb, 22.0, 22.0, 5.5, 0xE53935);
-        let title_w = draw_text_left(
+        draw_text_left(
             &mut fb,
             36,
             14,
-            320,
-            "Reverse Camera",
+            360,
+            "Backup Camera",
             TextStyle::bold(16.0, 0xF3F6FA),
-        );
-        draw_text_left(
-            &mut fb,
-            36 + title_w.round() as usize + 10,
-            15,
-            460,
-            "· DRM Failover",
-            TextStyle::regular(14.0, 0x9AA8BC),
         );
 
         // Bottom FMVSS 111 safety banner
@@ -747,7 +742,7 @@ fn cached_reverse_base_frame() -> &'static [u32] {
     })
 }
 
-/// Static pre-rendered `800×480` Reverse Camera No-Signal fail-safe frame (mirrors ADV7182 CVBS loss).
+/// Static pre-rendered `800×480` Backup Camera No-Signal screen.
 fn cached_reverse_no_signal_frame() -> &'static [u32] {
     static NO_SIG: OnceLock<Vec<u32>> = OnceLock::new();
     NO_SIG.get_or_init(|| {
@@ -759,29 +754,23 @@ fn cached_reverse_no_signal_frame() -> &'static [u32] {
             42,
             15,
             CMU_W - 20,
-            "Reverse Camera Failover  ·  No Video Signal",
+            "Backup Camera",
             TextStyle::bold(17.0, 0xFFFFFF),
         );
 
-        fill_rounded_rect(&mut fb, 170, 152, 460, 168, 16.0, 0x161922);
-        stroke_rounded_rect(&mut fb, 170, 152, 460, 168, 16.0, 1.5, 0xC02A33);
+        fill_rounded_rect(&mut fb, 170, 156, 460, 160, 16.0, 0x161922);
+        stroke_rounded_rect(&mut fb, 170, 156, 460, 160, 16.0, 1.5, 0xC02A33);
         draw_text_centered(
             &mut fb,
-            (170, 184, 460, 34),
+            (170, 194, 460, 34),
             "No Camera Signal",
             TextStyle::bold(26.0, 0xFFCDD2),
         );
         draw_text_centered(
             &mut fb,
-            (170, 236, 460, 28),
-            "ADV7182 CVBS input is not locked",
-            TextStyle::regular(16.0, 0xB8C4D4),
-        );
-        draw_text_centered(
-            &mut fb,
-            (170, 274, 460, 24),
-            "Check surroundings for safety",
-            TextStyle::bold(16.0, 0xF5D042),
+            (170, 250, 460, 28),
+            "Check surroundings for safety.",
+            TextStyle::bold(16.5, 0xF5D042),
         );
         fb
     })
@@ -890,9 +879,72 @@ pub fn render_waiting_screen(fb: &mut [u32], snap: &MzdStateShm) {
     draw_text_centered(
         fb,
         (68, 314, 664, 24),
-        "Toggle Reverse to preview Layer-1 DRM failover camera",
+        "Toggle Reverse to preview Backup Camera",
         TextStyle::regular(15.5, 0xF5C25C),
     );
+}
+
+/// Render calm dark standby screen when the managed Guest OS has exited (ACC Off or stopped/crashed),
+/// preventing stale frozen Guest pixels from lingering in the virtual CMU viewport.
+pub fn render_stopped_screen(fb: &mut [u32], snap: &MzdStateShm, exit_code: i32) {
+    let night = snap.is_night_mode();
+    let bg = if night { 0x070709 } else { 0x09090B };
+    let card = if night { 0x101014 } else { 0x131317 };
+    let border = if !snap.is_acc_on() || exit_code == 0 {
+        0x27272A
+    } else {
+        0x7F1D1D
+    };
+
+    fb[..CMU_W * CMU_H].fill(bg);
+    fill_rounded_rect(fb, 150, 148, 500, 184, 14.0, card);
+    stroke_rounded_rect(fb, 150, 148, 500, 184, 14.0, 1.5, border);
+
+    if !snap.is_acc_on() {
+        draw_text_centered(
+            fb,
+            (150, 186, 500, 34),
+            "ACC Off",
+            TextStyle::bold(28.0, 0xF4F4F5),
+        );
+        draw_text_centered(
+            fb,
+            (150, 238, 500, 24),
+            "Turn ACC On or click Restart OS to start",
+            TextStyle::regular(16.0, 0x8E8E93),
+        );
+        draw_text_centered(
+            fb,
+            (150, 276, 500, 22),
+            "Reverse camera remains active",
+            TextStyle::regular(14.5, 0x71717A),
+        );
+    } else {
+        draw_text_centered(
+            fb,
+            (150, 182, 500, 34),
+            "OS Stopped",
+            TextStyle::bold(28.0, 0xF4F4F5),
+        );
+        let status_line = if exit_code == 0 {
+            "Guest process exited cleanly".to_string()
+        } else {
+            format!("Guest process exited with code {exit_code}")
+        };
+        let status_color = if exit_code == 0 { 0xA1A1AA } else { 0xF87171 };
+        draw_text_centered(
+            fb,
+            (150, 234, 500, 24),
+            &status_line,
+            TextStyle::regular(16.5, status_color),
+        );
+        draw_text_centered(
+            fb,
+            (150, 274, 500, 22),
+            "Click Restart OS to relaunch",
+            TextStyle::regular(15.0, 0x8E8E93),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -979,10 +1031,7 @@ mod tests {
     #[test]
     fn reverse_hud_labels_have_generous_separation_at_widest_values() {
         let eng = FontEngine::global();
-        let left_end = 36.0
-            + eng.measure_width("Reverse Camera", 16.0, FontWeight::Bold)
-            + 10.0
-            + eng.measure_width("· DRM Failover", 14.0, FontWeight::Regular);
+        let left_end = 36.0 + eng.measure_width("Backup Camera", 16.0, FontWeight::Bold);
         let right_w = eng.measure_width(
             "Camera: No Signal · Steering: -45°",
             14.5,
@@ -992,6 +1041,32 @@ mod tests {
         assert!(
             right_start - left_end >= 60.0,
             "Reverse HUD labels too close: left_end={left_end:.1}, right_start={right_start:.1}"
+        );
+    }
+
+    #[test]
+    fn stopped_screen_distinguishes_acc_off_and_os_stopped() {
+        let mut fb_acc_off = vec![0u32; CMU_W * CMU_H];
+        let snap_off = MzdStateShm {
+            flags: MzdFlags::HAL_READY,
+            ..MzdStateShm::default()
+        };
+        render_stopped_screen(&mut fb_acc_off, &snap_off, 0);
+
+        let mut fb_crashed = vec![0u32; CMU_W * CMU_H];
+        let snap_on = MzdStateShm {
+            flags: MzdFlags::HAL_READY | MzdFlags::ACC_ON,
+            ..MzdStateShm::default()
+        };
+        render_stopped_screen(&mut fb_crashed, &snap_on, 137);
+
+        assert_ne!(
+            fb_acc_off, fb_crashed,
+            "ACC Off and crashed OS Stopped screens must render distinct overlays"
+        );
+        assert!(
+            fb_acc_off.contains(&0xF4F4F5),
+            "stopped screen must render crisp Inter foreground typography"
         );
     }
 }
