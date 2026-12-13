@@ -6,24 +6,25 @@
 use mzd_check::runtime::{LiveCheckOptions, run_live_checks};
 use mzd_protocol::{
     CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_FILE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM,
-    CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_SLOT0_OFFSET,
-    CAM_SHM_TOTAL_BYTES, CameraSignalState, CarKey, DISPLAY_SHM_FILE, DISPLAY_SHM_HEIGHT,
-    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH, DisplayShmGuest, DisplayShmHost,
-    GUEST_CAP_REVERSE_RENDER, HAL_SOCK_FILE, HalClient, HalCommand, HalEvent, HalFrame,
-    INPUT_SOCK_FILE, InputClient, InputKind, InputPhase, MzdFlags, MzdInputEvent, STATE_SHM_FILE,
-    StateShmReader, endpoint_path,
+    CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING,
+    CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_SLOT0_OFFSET, CAM_SHM_TOTAL_BYTES, CameraSignalState,
+    CarKey, DISPLAY_SHM_FILE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH,
+    DisplayShmGuest, DisplayShmHost, GUEST_CAP_REVERSE_RENDER, HAL_SOCK_FILE, HalClient,
+    HalCommand, HalEvent, HalFrame, INPUT_SOCK_FILE, InputClient, InputKind, InputPhase, MzdFlags,
+    MzdInputEvent, STATE_SHM_FILE, StateShmReader, endpoint_path,
 };
 use mzd_vm::cam_shm::{CAM_SHM_SIM_H, CAM_SHM_SIM_W, xrgb8888_to_rgb565};
 use mzd_vm::docker::{DockerRunSpec, build_docker_args, validate_container_name};
 use mzd_vm::inject::{parse_script, run_actions};
 use mzd_vm::render::{FrameSource, capture_screenshot};
-use mzd_vm::sim_server::SimServerHandle;
+use mzd_vm::sim_server::{CAM_SHM_POST_REVERSE_COAST_MS, SimServerHandle};
 use mzd_vm::{GuiLaunchPlan, VmConfig, plan_gui_launch, read_state_summary, run_vm};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -724,7 +725,9 @@ fn script_wait_ready_and_exit_after_script_captures_live_screenshot_before_teard
 #[test]
 fn camera_shm_publishes_live_rgb565_ping_pong_and_handles_no_signal_and_demand() {
     let dir = temp_dir("cam-shm");
-    let _sim = SimServerHandle::start(&dir).expect("start built-in sim server");
+    let clock_offset_ms = Arc::new(AtomicU64::new(0));
+    let _sim = SimServerHandle::start_with_clock(&dir, Arc::clone(&clock_offset_ms))
+        .expect("start built-in sim server");
     let cam_path = endpoint_path(&dir, CAM_SHM_FILE);
     let shm_reader =
         StateShmReader::open(&endpoint_path(&dir, STATE_SHM_FILE)).expect("open state.shm");
@@ -862,13 +865,59 @@ fn camera_shm_publishes_live_rgb565_ping_pong_and_handles_no_signal_and_demand()
     assert_eq!(read_u32(&raw_rec, 36), CAM_SHM_SIGNAL_LOCKED);
     assert!(read_u32(&raw_rec, 8) > frozen_seq);
 
-    // 6. Disengage Reverse -> camera.shm idles (active=0, demand=0).
+    // 6. Disengage Reverse -> demand drops to 0 immediately while camera.shm coasts warm for
+    //    CAM_SHM_POST_REVERSE_COAST_MS (500 ms) so Guest Reverse->Home crossfades never flash black,
+    //    then transitions cleanly to idle (active=0, CAM_SHM_SIGNAL_UNKNOWN).
     let rev_off = parse_script("reverse off sim\n").expect("parse reverse off");
     run_actions(&dir, &rev_off, 2000).expect("reverse off");
-    let raw_idle = fs::read(&cam_path).expect("read camera.shm after Reverse off");
-    assert_eq!(read_u32(&raw_idle, 4), 0);
-    assert_eq!(read_u32(&raw_idle, 28), 0);
-    let idle_seq = read_u32(&raw_idle, 8);
+    let raw_coast = fs::read(&cam_path).expect("read camera.shm during post-Reverse coast");
+    assert_eq!(
+        read_u32(&raw_coast, 4),
+        1,
+        "camera.shm must stay active during post-Reverse warm coast"
+    );
+    assert_eq!(read_u32(&raw_coast, 28), 0, "demand must clear immediately");
+    assert_eq!(read_u32(&raw_coast, 36), CAM_SHM_SIGNAL_LOCKED);
+    let coast_seq_0 = read_u32(&raw_coast, 8);
+
+    // Advance mock clock 250 ms (mid-coast, covering ~250 ms exit crossfade) -> still warm and advancing.
+    clock_offset_ms.fetch_add(250, Ordering::Relaxed);
+    let mid_deadline = Instant::now() + Duration::from_millis(500);
+    let mut coast_seq_mid = coast_seq_0;
+    while Instant::now() < mid_deadline {
+        let raw = fs::read(&cam_path).expect("read camera.shm mid-coast");
+        assert_eq!(read_u32(&raw, 4), 1, "must stay active at +250 ms");
+        let seq = read_u32(&raw, 8);
+        if seq > coast_seq_0 {
+            coast_seq_mid = seq;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        coast_seq_mid > coast_seq_0,
+        "camera.shm must keep publishing during the post-Reverse coast window"
+    );
+
+    // Advance past the 500 ms coast window -> transitions cleanly to idle (active=0, signal=UNKNOWN).
+    clock_offset_ms.fetch_add(CAM_SHM_POST_REVERSE_COAST_MS, Ordering::Relaxed);
+    let coast_idle_deadline = Instant::now() + Duration::from_millis(500);
+    let mut idle_seq = coast_seq_mid;
+    let mut coast_idled = false;
+    while Instant::now() < coast_idle_deadline {
+        let raw = fs::read(&cam_path).expect("read camera.shm after coast expiry");
+        if read_u32(&raw, 4) == 0 && read_u32(&raw, 36) == CAM_SHM_SIGNAL_UNKNOWN {
+            assert_eq!(read_u32(&raw, 28), 0);
+            idle_seq = read_u32(&raw, 8);
+            coast_idled = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        coast_idled,
+        "camera.shm must transition to active=0 after the 500 ms post-Reverse coast expires"
+    );
 
     // 7. External demand=1 while Reverse is OFF still triggers live camera.shm publishing.
     let mut f = OpenOptions::new()

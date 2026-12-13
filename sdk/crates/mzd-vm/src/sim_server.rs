@@ -39,6 +39,10 @@ const MAX_HAL_CLIENTS: usize = 16;
 const MIN_SAFE_BATTERY_MV: u16 = 11_800;
 /// Simulated NTSC Backup Camera publish cadence (`33 ms` ≈ `30 fps`) into `/run/mzd/camera.shm`.
 const CAM_SHM_FRAME_INTERVAL_MS: u64 = 33;
+/// Post-Reverse warm camera coast window (`500 ms`): mirrors real `mzd-cam` warm camera power so
+/// `camera.shm` keeps publishing smoothly across a Guest's ~250 ms Reverse -> Home exit crossfade
+/// instead of flashing black (`active = 0`) on the exact millisecond Reverse toggles off.
+pub const CAM_SHM_POST_REVERSE_COAST_MS: u64 = 500;
 
 /// Handle to a running virtual CMU `PROTOCOL_V1` API-level mock thread.
 /// Automatically signals clean stop and joins on `Drop`.
@@ -1845,6 +1849,7 @@ struct CamShmDriverState {
     prev_signal: CameraSignalState,
     publishing: bool,
     last_publish_ms: Option<u64>,
+    coast_until_ms: Option<u64>,
 }
 
 impl CamShmDriverState {
@@ -1854,6 +1859,7 @@ impl CamShmDriverState {
             prev_signal: st.cam_signal,
             publishing: false,
             last_publish_ms: None,
+            coast_until_ms: None,
         }
     }
 
@@ -1862,10 +1868,27 @@ impl CamShmDriverState {
         if rev != self.prev_reverse {
             cam_shm.set_demand(rev);
             self.prev_reverse = rev;
+            if rev {
+                self.coast_until_ms = None;
+            } else if self.publishing && st.cam_signal != CameraSignalState::NoSignal {
+                self.coast_until_ms = Some(now_ms.saturating_add(CAM_SHM_POST_REVERSE_COAST_MS));
+            } else {
+                self.coast_until_ms = None;
+            }
         }
 
-        let want_publish = rev || cam_shm.demand() != 0;
+        let coasting = match self.coast_until_ms {
+            Some(until) if now_ms < until => true,
+            Some(_) => {
+                self.coast_until_ms = None;
+                false
+            }
+            None => false,
+        };
+
+        let want_publish = rev || coasting || cam_shm.demand() != 0;
         if st.cam_signal == CameraSignalState::NoSignal {
+            self.coast_until_ms = None;
             if self.publishing || self.prev_signal != CameraSignalState::NoSignal {
                 cam_shm.set_no_signal();
                 self.publishing = false;
@@ -2098,6 +2121,51 @@ fn err_ack(status: AckStatus, detail: &str) -> HalAck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mzd_protocol::CAM_SHM_SIGNAL_WARMING;
+    use std::sync::atomic::AtomicU64;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn test_cam_fixture(
+        tag: &str,
+    ) -> (PathBuf, ApiMockState, CameraShmPublisher, CamShmDriverState) {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/mzd-sim-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir test dir");
+        let st = ApiMockState::new(dir.clone());
+        let cam_shm = CameraShmPublisher::create(&endpoint_path(&dir, CAM_SHM_FILE))
+            .expect("create camera.shm");
+        let driver = CamShmDriverState::new(&st);
+        (dir, st, cam_shm, driver)
+    }
+
+    fn set_reverse(st: &mut ApiMockState, engaged: bool, now_ms: u64) {
+        let (ack, _) = st.handle_command(
+            HalCommand::SimInject(SimInject::Reverse {
+                engaged,
+                source: ReverseSource::Sim,
+            }),
+            1,
+            None,
+            now_ms,
+        );
+        assert_eq!(ack.status, AckStatus::Ok);
+    }
+
+    fn set_cam_signal(st: &mut ApiMockState, signal: CameraSignalState, now_ms: u64) {
+        let (ack, _) = st.handle_command(
+            HalCommand::SimInject(SimInject::CameraSignal {
+                signal,
+                standard: VideoStandard::Ntsc,
+                power_good: signal != CameraSignalState::NoSignal,
+            }),
+            1,
+            None,
+            now_ms,
+        );
+        assert_eq!(ack.status, AckStatus::Ok);
+    }
 
     #[test]
     fn acc_on_clears_screen_off_and_scrim_set_during_sleep_animation() {
@@ -2148,5 +2216,169 @@ mod tests {
             )),
             "ACC On must broadcast woke Display event"
         );
+    }
+
+    #[test]
+    fn cam_shm_post_reverse_coast_stays_warm_for_500ms_then_idles() {
+        let (dir, mut st, mut cam_shm, mut driver) = test_cam_fixture("coast-expire");
+
+        // Boot parked -> idle.
+        driver.sync(&st, &mut cam_shm, 0);
+        let h0 = cam_shm.read_header();
+        assert_eq!(h0.active, 0);
+        assert_eq!(h0.demand, 0);
+        assert_eq!(h0.frame_seq, 0);
+
+        // Engage Reverse -> active=1, demand=1, locked frame published.
+        set_reverse(&mut st, true, 100);
+        driver.sync(&st, &mut cam_shm, 100);
+        let h_rev = cam_shm.read_header();
+        assert_eq!(h_rev.active, 1);
+        assert_eq!(h_rev.demand, 1);
+        assert_eq!(h_rev.camera_signal_state, CAM_SHM_SIGNAL_LOCKED);
+        assert_eq!(h_rev.frame_seq, 1);
+
+        // Disengage Reverse at t=200 -> demand clears immediately, but camera.shm stays warm.
+        set_reverse(&mut st, false, 200);
+        driver.sync(&st, &mut cam_shm, 200);
+        let h_exit = cam_shm.read_header();
+        assert_eq!(h_exit.demand, 0);
+        assert_eq!(
+            h_exit.active, 1,
+            "camera.shm must stay active during post-Reverse exit crossfade"
+        );
+        assert_eq!(h_exit.camera_signal_state, CAM_SHM_SIGNAL_LOCKED);
+
+        // Mid-coast (t=450, +250 ms) -> still active and publishing fresh frames.
+        driver.sync(&st, &mut cam_shm, 450);
+        let h_mid = cam_shm.read_header();
+        assert_eq!(h_mid.active, 1);
+        assert_eq!(h_mid.demand, 0);
+        assert_eq!(h_mid.camera_signal_state, CAM_SHM_SIGNAL_LOCKED);
+        assert!(h_mid.frame_seq > h_exit.frame_seq);
+
+        // Last millisecond inside coast window (< 500 ms -> t=699) -> still warm.
+        driver.sync(&st, &mut cam_shm, 200 + CAM_SHM_POST_REVERSE_COAST_MS - 1);
+        let h_edge = cam_shm.read_header();
+        assert_eq!(h_edge.active, 1, "t=exit+499ms must still stay warm");
+        assert_eq!(h_edge.camera_signal_state, CAM_SHM_SIGNAL_LOCKED);
+        assert!(h_edge.frame_seq > h_mid.frame_seq);
+
+        // At exact coast expiry (>= 500 ms -> t=700) -> drops cleanly to idle with frozen seq.
+        driver.sync(&st, &mut cam_shm, 200 + CAM_SHM_POST_REVERSE_COAST_MS);
+        let h_idle = cam_shm.read_header();
+        assert_eq!(h_idle.active, 0, "t=exit+500ms must transition to idle");
+        assert_eq!(h_idle.demand, 0);
+        assert_eq!(h_idle.camera_signal_state, CAM_SHM_SIGNAL_UNKNOWN);
+        assert_eq!(h_idle.frame_seq, h_edge.frame_seq);
+
+        // Subsequent ticks remain idle.
+        driver.sync(&st, &mut cam_shm, 200 + CAM_SHM_POST_REVERSE_COAST_MS + 100);
+        let h_after = cam_shm.read_header();
+        assert_eq!(h_after.active, 0);
+        assert_eq!(h_after.frame_seq, h_edge.frame_seq);
+
+        drop(cam_shm);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cam_shm_post_reverse_coast_aborts_immediately_on_no_signal() {
+        let (dir, mut st, mut cam_shm, mut driver) = test_cam_fixture("coast-nosig");
+
+        set_reverse(&mut st, true, 100);
+        driver.sync(&st, &mut cam_shm, 100);
+        set_reverse(&mut st, false, 200);
+        driver.sync(&st, &mut cam_shm, 200);
+        assert_eq!(cam_shm.read_header().active, 1);
+
+        // NoSignal during coast must immediately drop active=0 and set_no_signal().
+        set_cam_signal(&mut st, CameraSignalState::NoSignal, 300);
+        driver.sync(&st, &mut cam_shm, 300);
+        let h_ns = cam_shm.read_header();
+        assert_eq!(h_ns.active, 0, "NoSignal must abort coast immediately");
+        assert_eq!(h_ns.camera_signal_state, CAM_SHM_SIGNAL_WARMING);
+
+        // Recovering to Locked while still parked (even inside the original 500 ms window)
+        // must remain idle instead of spuriously resuming coast publishing.
+        set_cam_signal(&mut st, CameraSignalState::Locked, 400);
+        driver.sync(&st, &mut cam_shm, 400);
+        let h_rec = cam_shm.read_header();
+        assert_eq!(h_rec.active, 0);
+        assert_eq!(h_rec.camera_signal_state, CAM_SHM_SIGNAL_UNKNOWN);
+        assert_eq!(h_rec.frame_seq, h_ns.frame_seq);
+
+        drop(cam_shm);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cam_shm_reverse_reentry_during_coast_cancels_coast_cleanly() {
+        let (dir, mut st, mut cam_shm, mut driver) = test_cam_fixture("coast-reenter");
+
+        // Reverse ON -> OFF (starts coast until t=700).
+        set_reverse(&mut st, true, 100);
+        driver.sync(&st, &mut cam_shm, 100);
+        set_reverse(&mut st, false, 200);
+        driver.sync(&st, &mut cam_shm, 200);
+        assert_eq!(cam_shm.read_header().active, 1);
+        assert_eq!(cam_shm.read_header().demand, 0);
+
+        // Re-enter Reverse mid-coast at t=400 -> cancels coast without dropping active=0.
+        set_reverse(&mut st, true, 400);
+        driver.sync(&st, &mut cam_shm, 400);
+        let h_re = cam_shm.read_header();
+        assert_eq!(h_re.active, 1);
+        assert_eq!(h_re.demand, 1);
+        assert_eq!(h_re.camera_signal_state, CAM_SHM_SIGNAL_LOCKED);
+
+        // Advance well past the original t=700 coast deadline -> remains live in Reverse.
+        driver.sync(&st, &mut cam_shm, 750);
+        let h_past = cam_shm.read_header();
+        assert_eq!(h_past.active, 1);
+        assert_eq!(h_past.demand, 1);
+        assert!(h_past.frame_seq > h_re.frame_seq);
+
+        // Second Reverse exit at t=1000 starts a fresh 500 ms coast (warm at 1499, idle at 1500).
+        set_reverse(&mut st, false, 1000);
+        driver.sync(&st, &mut cam_shm, 1000);
+        driver.sync(&st, &mut cam_shm, 1000 + CAM_SHM_POST_REVERSE_COAST_MS - 1);
+        assert_eq!(cam_shm.read_header().active, 1);
+        driver.sync(&st, &mut cam_shm, 1000 + CAM_SHM_POST_REVERSE_COAST_MS);
+        assert_eq!(cam_shm.read_header().active, 0);
+        assert_eq!(
+            cam_shm.read_header().camera_signal_state,
+            CAM_SHM_SIGNAL_UNKNOWN
+        );
+
+        drop(cam_shm);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cam_shm_exiting_reverse_while_no_signal_does_not_start_coast() {
+        let (dir, mut st, mut cam_shm, mut driver) = test_cam_fixture("coast-rev-nosig");
+
+        set_reverse(&mut st, true, 100);
+        driver.sync(&st, &mut cam_shm, 100);
+        set_cam_signal(&mut st, CameraSignalState::NoSignal, 150);
+        driver.sync(&st, &mut cam_shm, 150);
+        assert_eq!(cam_shm.read_header().active, 0);
+
+        set_reverse(&mut st, false, 200);
+        driver.sync(&st, &mut cam_shm, 200);
+        assert_eq!(cam_shm.read_header().active, 0);
+        assert_eq!(cam_shm.read_header().demand, 0);
+
+        set_cam_signal(&mut st, CameraSignalState::Locked, 300);
+        driver.sync(&st, &mut cam_shm, 300);
+        assert_eq!(cam_shm.read_header().active, 0);
+        assert_eq!(
+            cam_shm.read_header().camera_signal_state,
+            CAM_SHM_SIGNAL_UNKNOWN
+        );
+
+        drop(cam_shm);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
