@@ -72,3 +72,24 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ./scripts/check-safety-invariants.sh --strict
 ```
+
+---
+
+## 5. Zero-Footgun Build & Live-Silicon RC Rule
+
+1. **Fail Loudly — Never Silently Swallow Errors (`fail loud compile time >>>> fail loud runtime >>>> swallowing`):**
+   - Prefer **compile-time** enforcement first (`compile_error!`, type-system invariants, `_Static_assert`, mandatory feature/config guards), **loud runtime failure** second (non-OK `CmdAck`, clear UI error notice, non-zero exit + explicit diagnostic log line), and **silent swallowing NEVER**.
+   - Never use silent `return;`, `let _ = ...` on fallible hardware or lifecycle operations, `>/dev/null 2>&1` on detached services, or silent-degrade build defaults. Every user-triggered command, hardware probe, and build/pack gate must either succeed or emit a visible error.
+2. **No Ad-Hoc `cargo build` for Release / Bench `cprxd`:**
+   - **Never** build release or bench `cprxd` binaries with raw ad-hoc `cargo build --release` commands (which silently omit `--features bluez-dbus` and strip Wireless CarPlay EIR / BlueZ profile registration).
+   - **Always** use the canonical reproducible build script (`cprxd/scripts/build-armhf-repro.sh`).
+3. **Mandatory Pre-Flight Consumer Stick Verification:**
+   - **Always** run `./scripts/verify-consumer-stick.sh <USB_DIR>` and require exit `0` before declaring any USB stick or release image consumer-ready (verifies `cmu-boot.toml` + `SHA256SUMS`, zero `mzd.bench=1` / telnet flags in both manifest and raw DTB, stripped static ARMv7 musl `mzd-carrier` / `option-a2-ffx00`, Kenatia bootstrapper trigger integrity, Split-TOOB `17.808 MiB` IBC cap, and `cprxd` `libdbus-1.so.3` + `ec884348-cd41-40a2-9727-575d50bf1fd3` + `bluez_profiles_ready` presence).
+4. **Mandatory Zero-Manual-Command Live-Silicon RC Assertions:**
+   - Before calling any Release Candidate ready on real Mazda Connect Gen-1 hardware, every assertion below must pass **with zero manual SSH/serial intervention**:
+     - **Cold-boot auto-popup:** Stock `74.00.324A` cold-boot automatically presents the native OEM 3-button USB prompt (`Try` / `Install` / `Cancel`).
+     - **MFi hardware auth:** `MFI_READY` reached on boot and `--self-test-mfi` exits `PASS`.
+     - **BlueZ-DBus Wireless CarPlay:** `BOOT_STAGE stage=bluez_profiles_ready`, Bluetooth adapter advertises `UUID: ec884348-cd41-40a2-9727-575d50bf1fd3` with matching `Alias`, and live `Discoverable` / `Pairable` toggling succeeds.
+     - **Clean LVDS UART:** `0` ongoing `imx-uart` RX overrun/framing floods during steady-state driving & touch.
+     - **Clean Live-USB exit:** `Exit Try Mode` executes a real CMU reboot back into Stock Mazda Connect.
+     - **HDCP-clean warm kexec:** `3/3` consecutive warm-kexec boots into standalone `mzd-boot` render cleanly with zero RGB HDCP snow.

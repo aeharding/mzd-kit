@@ -1,0 +1,838 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Deterministic offline test suite for scripts/verify-consumer-stick.sh.
+#
+# Runs on both macOS and Linux with zero external fixtures or network access.
+# Synthesizes valid ARMv7 ELFs, FDT v17 DTBs, TARs, multi-member CPIO/gzip/zstd
+# initramfs images, and Kenatia bootstrapper trees, then verifies that valid
+# consumer sticks PASS and every injected footgun FAILS CLOSED.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+VERIFIER="${SCRIPT_DIR}/verify-consumer-stick.sh"
+
+if [ ! -x "${VERIFIER}" ]; then
+  echo "FAIL: ${VERIFIER} missing or not executable" >&2
+  exit 1
+fi
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mzd-stick-verifier-test.XXXXXX")"
+trap 'rm -rf "${TMP_ROOT}"' EXIT
+
+PASS_CNT=0
+FAIL_CNT=0
+
+pass() {
+  PASS_CNT=$((PASS_CNT + 1))
+  echo "  [PASS] $1"
+}
+
+fail() {
+  FAIL_CNT=$((FAIL_CNT + 1))
+  echo "  [FAIL] $1" >&2
+}
+
+expect_pass() {
+  local label="$1"
+  shift
+  local out
+  if out="$("${VERIFIER}" "$@" 2>&1)"; then
+    pass "${label}"
+  else
+    fail "${label} (expected exit 0, got non-zero)"
+    printf '%s\n' "${out}" >&2
+  fi
+}
+
+expect_fail() {
+  local label="$1"
+  local pattern="$2"
+  shift 2
+  local out rc=0
+  out="$("${VERIFIER}" "$@" 2>&1)" || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    fail "${label} (expected FAIL CLOSED, got exit 0)"
+    printf '%s\n' "${out}" >&2
+    return
+  fi
+  if printf '%s\n' "${out}" | grep -Fq -- "${pattern}"; then
+    pass "${label}"
+  else
+    fail "${label} (failed closed rc=${rc}, but missing expected diagnostic: ${pattern})"
+    printf '%s\n' "${out}" >&2
+  fi
+}
+
+echo "=== Generating deterministic synthetic consumer USB test fixtures ==="
+
+python3 - "${TMP_ROOT}" << 'PYEOF'
+import gzip
+import hashlib
+import io
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+
+root = sys.argv[1]
+
+V74_UP_TRIGGER = (
+    "$(S=${HOME%root}; N=0; for D in sda1 sdb1 sdc1 sdd1; do "
+    "P=${S}tmp${S}mnt${S}$D; I=$P${S}mzd-bootstrap${S}run.sh; "
+    "[ -f $I ] && { N=$((N+1)); F=$I; }; done; [ $N = 1 ] && sh $F).up"
+)
+
+EIR_UUID = b"ec884348-cd41-40a2-9727-575d50bf1fd3"
+STAGE_MARKER = b"bluez_profiles_ready"
+
+
+def sha256_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def align4(n):
+    return (n + 3) & ~3
+
+
+def build_fdt(bootargs):
+    """Synthesize a valid FDT v17 DTB with /chosen/bootargs."""
+    strings = b"bootargs\x00"
+    struct_buf = bytearray()
+    # FDT_BEGIN_NODE ""
+    struct_buf += struct.pack(">I", 1) + b"\x00\x00\x00\x00"
+    # FDT_BEGIN_NODE "chosen"
+    struct_buf += struct.pack(">I", 1) + b"chosen\x00\x00"
+    # FDT_PROP "bootargs"
+    if bootargs is not None:
+        val = bootargs.encode("utf-8") + b"\x00"
+        struct_buf += struct.pack(">III", 3, len(val), 0) + val
+        if len(val) % 4:
+            struct_buf += b"\x00" * (4 - (len(val) % 4))
+    # FDT_END_NODE chosen
+    struct_buf += struct.pack(">I", 2)
+    # FDT_END_NODE root
+    struct_buf += struct.pack(">I", 2)
+    # FDT_END
+    struct_buf += struct.pack(">I", 9)
+
+    rsvmap = struct.pack(">QQ", 0, 0)  # 16 B terminator
+    off_mem_rsvmap = 40
+    off_dt_struct = off_mem_rsvmap + len(rsvmap)
+    off_dt_strings = off_dt_struct + len(struct_buf)
+    totalsize = off_dt_strings + len(strings)
+    hdr = struct.pack(
+        ">10I",
+        0xD00DFEED,
+        totalsize,
+        off_dt_struct,
+        off_dt_strings,
+        off_mem_rsvmap,
+        17,
+        16,
+        0,
+        len(strings),
+        len(struct_buf),
+    )
+    return hdr + rsvmap + bytes(struct_buf) + strings
+
+
+def build_arm32_elf(
+    *,
+    pt_interp=False,
+    dt_needed=(),
+    extra_sections=(),
+    trailing_payload=b"",
+    e_machine=40,
+):
+    """Build a valid minimal 32-bit little-endian ARM ELF with exact headers."""
+    # Layout:
+    # 0x0000: ELF32 header (52 B)
+    # 0x0040: Program headers (32 B each)
+    # 0x0200: Optional PT_INTERP string
+    # 0x0240: Optional .dynstr (DT_STRTAB)
+    # 0x0400: Optional .dynamic (PT_DYNAMIC)
+    # 0x0600: Trailing payload (.rodata / strings)
+    # 0x1000: Optional section header string table & section headers
+    base_vaddr = 0x00010000
+    phdrs = []
+    img = bytearray(0x1000)
+
+    # Compute dynstr & dynamic if dt_needed is non-empty
+    dynstr_off = 0x0240
+    dyn_off = 0x0400
+    dynstr = bytearray(b"\x00")
+    needed_offs = []
+    for lib in dt_needed:
+        needed_offs.append(len(dynstr))
+        dynstr += lib.encode("utf-8") + b"\x00"
+
+    dyn_entries = bytearray()
+    if dt_needed:
+        for noff in needed_offs:
+            dyn_entries += struct.pack("<II", 1, noff)  # DT_NEEDED
+        dyn_entries += struct.pack("<II", 5, base_vaddr + dynstr_off)  # DT_STRTAB
+        dyn_entries += struct.pack("<II", 10, len(dynstr))  # DT_STRSZ
+        dyn_entries += struct.pack("<II", 0, 0)  # DT_NULL
+        img[dynstr_off : dynstr_off + len(dynstr)] = dynstr
+        img[dyn_off : dyn_off + len(dyn_entries)] = dyn_entries
+
+    if pt_interp:
+        interp = b"/lib/ld-linux-armhf.so.3\x00"
+        img[0x0200 : 0x0200 + len(interp)] = interp
+
+    payload_off = 0x0600
+    if payload_off + len(trailing_payload) > len(img):
+        img.extend(b"\x00" * (payload_off + len(trailing_payload) - len(img)))
+    img[payload_off : payload_off + len(trailing_payload)] = trailing_payload
+
+    load_size = len(img)
+    # PT_LOAD covering [0..load_size]
+    phdrs.append(struct.pack("<8I", 1, 0, base_vaddr, base_vaddr, load_size, load_size, 5, 0x1000))
+    if pt_interp:
+        phdrs.append(
+            struct.pack("<8I", 3, 0x0200, base_vaddr + 0x0200, base_vaddr + 0x0200, 25, 25, 4, 1)
+        )
+    if dt_needed:
+        phdrs.append(
+            struct.pack(
+                "<8I",
+                2,
+                dyn_off,
+                base_vaddr + dyn_off,
+                base_vaddr + dyn_off,
+                len(dyn_entries),
+                len(dyn_entries),
+                6,
+                4,
+            )
+        )
+
+    phoff = 0x0040
+    for i, ph in enumerate(phdrs):
+        img[phoff + i * 32 : phoff + (i + 1) * 32] = ph
+
+    shoff = 0
+    shnum = 0
+    shstrndx = 0
+    if extra_sections:
+        # Build .shstrtab + null section + extra sections + .shstrtab section
+        shstr = bytearray(b"\x00")
+        sec_defs = []
+        for sname, stype, scontent in extra_sections:
+            name_off = len(shstr)
+            shstr += sname.encode("utf-8") + b"\x00"
+            data_off = len(img)
+            img += scontent
+            sec_defs.append((name_off, stype, data_off, len(scontent)))
+        shstr_name_off = len(shstr)
+        shstr += b".shstrtab\x00"
+        shstr_off = len(img)
+        img += shstr
+        while len(img) % 4:
+            img += b"\x00"
+        shoff = len(img)
+        # SHT_NULL
+        img += struct.pack("<10I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        for name_off, stype, data_off, dlen in sec_defs:
+            img += struct.pack("<10I", name_off, stype, 0, 0, data_off, dlen, 0, 0, 1, 0)
+        # .shstrtab
+        img += struct.pack("<10I", shstr_name_off, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0)
+        shnum = 2 + len(sec_defs)
+        shstrndx = shnum - 1
+
+    ehdr = struct.pack(
+        "<16sHHIIIIIHHHHHH",
+        b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
+        2,  # ET_EXEC
+        e_machine,
+        1,
+        base_vaddr + 0x0600,
+        phoff,
+        shoff,
+        0x05000400,
+        52,
+        32,
+        len(phdrs),
+        40,
+        shnum,
+        shstrndx,
+    )
+    img[0:52] = ehdr
+    return bytes(img)
+
+
+def build_newc_cpio(entries):
+    """Build a Linux newc (070701) CPIO archive from [(path, mode, bytes), ...]."""
+    out = bytearray()
+    ino = 1
+    for path, mode, data in entries:
+        name_b = path.encode("utf-8") + b"\x00"
+        hdr = (
+            f"070701"
+            f"{ino:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{0:08x}"
+            f"{len(data):08x}{0:08x}{0:08x}{0:08x}{0:08x}{len(name_b):08x}{0:08x}"
+        ).encode("ascii")
+        out += hdr + name_b
+        while len(out) % 4:
+            out += b"\x00"
+        out += data
+        while len(out) % 4:
+            out += b"\x00"
+        ino += 1
+    tname = b"TRAILER!!!\x00"
+    thdr = (
+        f"070701"
+        f"{0:08x}{0:08x}{0:08x}{0:08x}{1:08x}{0:08x}"
+        f"{0:08x}{0:08x}{0:08x}{0:08x}{0:08x}{len(tname):08x}{0:08x}"
+    ).encode("ascii")
+    out += thdr + tname
+    while len(out) % 4:
+        out += b"\x00"
+    return bytes(out)
+
+
+def build_tar_bytes(entries):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:") as tf:
+        for path, data in entries:
+            ti = tarfile.TarInfo(name=path)
+            ti.size = len(data)
+            ti.mode = 0o755
+            tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def build_zimage(size=8192):
+    b = bytearray(size)
+    b[0x24:0x28] = struct.pack("<I", 0x016F2818)
+    return bytes(b)
+
+
+GOOD_STATIC_ELF = build_arm32_elf(trailing_payload=b"mzd-static-ok\x00")
+GOOD_CPRXD_ELF = build_arm32_elf(
+    pt_interp=True,
+    dt_needed=("libdbus-1.so.3", "libc.so.6"),
+    trailing_payload=b"\x00" + EIR_UUID + b"\x00" + STAGE_MARKER + b"\x00",
+)
+
+
+def write_stick(
+    dst,
+    *,
+    dtb_bootargs="console=ttymxc1,115200 rootwait",
+    toml_cmdline="greenlight.direct_ibc=1",
+    cprxd_tar=GOOD_CPRXD_ELF,
+    cprxd_ir=GOOD_CPRXD_ELF,
+    carrier_elf=GOOD_STATIC_ELF,
+    option_a2_elf=GOOD_STATIC_ELF,
+    include_bootstrap=True,
+    zimage_size=8192,
+    mb_ir_size=None,
+    ir_use_zstd_concat=False,
+    omit_rootfs_tar=False,
+    omit_cprxd=False,
+):
+    os.makedirs(os.path.join(dst, "boot"), exist_ok=True)
+    zimg = build_zimage(zimage_size)
+    dtb = build_fdt(dtb_bootargs)
+
+    # Slim mzd-boot initramfs
+    mb_cpio = build_newc_cpio([("init", 0o100755, b"#!/bin/sh\necho ok\n")])
+    mb_ir = gzip.compress(mb_cpio)
+    if mb_ir_size is not None and mb_ir_size > len(mb_ir):
+        mb_ir = mb_ir + (b"\x00" * (mb_ir_size - len(mb_ir)))
+
+    # Guest initramfs
+    base_cpio = build_newc_cpio([("init", 0o100755, b"#!/bin/sh\nexec /bin/mzdd\n")])
+    if omit_cprxd:
+        overlay_cpio = build_newc_cpio([("usr/bin/demo", 0o100755, b"#!/bin/sh\n")])
+    else:
+        overlay_cpio = build_newc_cpio([("usr/bin/cprxd", 0o100755, cprxd_ir)])
+
+    if ir_use_zstd_concat:
+        zbin = shutil.which("zstd")
+        assert zbin is not None
+        zbase = subprocess.run([zbin, "-q", "-c"], input=base_cpio, capture_output=True, check=True).stdout
+        pad = (4 - (len(zbase) % 4)) % 4
+        guest_ir = zbase + (b"\x00" * pad) + overlay_cpio
+        guest_ir_rel = "boot/guest-initramfs.cpio.zst"
+    else:
+        guest_ir = gzip.compress(base_cpio) + overlay_cpio
+        guest_ir_rel = "boot/guest-initramfs.cpio.gz"
+
+    files = {
+        "boot/zImage": zimg,
+        "boot/imx6q-mazda-cmu.dtb": dtb,
+        guest_ir_rel: guest_ir,
+        "boot/mzd-boot-initramfs.cpio.gz": mb_ir,
+    }
+    if not omit_rootfs_tar:
+        tar_entries = [("etc/os-release", b"NAME=Greenlight\n")]
+        if not omit_cprxd:
+            tar_entries.append(("usr/bin/cprxd", cprxd_tar))
+        files["rootfs.tar"] = build_tar_bytes(tar_entries)
+
+    if carrier_elf is not None:
+        files["mzd-carrier"] = carrier_elf
+    if option_a2_elf is not None:
+        files["option-a2-ffx00"] = option_a2_elf
+
+    for rel, blob in files.items():
+        full = os.path.join(dst, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as fh:
+            fh.write(blob)
+
+    toml_lines = [
+        "schema = 1",
+        'name = "Greenlight"',
+        'version = "0.5.0"',
+        'mzd_boot_version = "0.5.0"',
+        'board = "mazda-gen1-imx6q"',
+        'kernel = "boot/zImage"',
+        'dtb = "boot/imx6q-mazda-cmu.dtb"',
+        f'initramfs = "{guest_ir_rel}"',
+        'mzd_boot_initramfs = "boot/mzd-boot-initramfs.cpio.gz"',
+    ]
+    if toml_cmdline is not None:
+        toml_lines.append(f'cmdline = "{toml_cmdline}"')
+    toml_lines += [
+        "",
+        "[sha256]",
+        f'kernel = "{sha256_bytes(zimg)}"',
+        f'dtb = "{sha256_bytes(dtb)}"',
+        f'initramfs = "{sha256_bytes(guest_ir)}"',
+        f'mzd_boot_initramfs = "{sha256_bytes(mb_ir)}"',
+        "",
+        "[safety]",
+        "max_unsettled_boots = 2",
+        "defer_on_reverse = true",
+        'escape_hatch = "hold-back"',
+        "",
+    ]
+    toml_bytes = "\n".join(toml_lines).encode("utf-8")
+    with open(os.path.join(dst, "cmu-boot.toml"), "wb") as fh:
+        fh.write(toml_bytes)
+
+    sum_items = [
+        ("cmu-boot.toml", sha256_bytes(toml_bytes)),
+        ("boot/zImage", sha256_bytes(zimg)),
+        ("boot/imx6q-mazda-cmu.dtb", sha256_bytes(dtb)),
+        (guest_ir_rel, sha256_bytes(guest_ir)),
+        ("boot/mzd-boot-initramfs.cpio.gz", sha256_bytes(mb_ir)),
+    ]
+    if not omit_rootfs_tar:
+        sum_items.append(("rootfs.tar", sha256_bytes(files["rootfs.tar"])))
+    if carrier_elf is not None:
+        sum_items.append(("mzd-carrier", sha256_bytes(carrier_elf)))
+    if option_a2_elf is not None:
+        sum_items.append(("option-a2-ffx00", sha256_bytes(option_a2_elf)))
+    sum_items.sort()
+    with open(os.path.join(dst, "SHA256SUMS"), "wb") as fh:
+        for rel, hex_d in sum_items:
+            fh.write(f"{hex_d}  {rel}\n".encode("utf-8"))
+
+    if include_bootstrap:
+        bdir = os.path.join(dst, "mzd-bootstrap")
+        os.makedirs(bdir, exist_ok=True)
+        with open(os.path.join(bdir, "run.sh"), "wb") as fh:
+            fh.write(b"#!/bin/sh\necho bootstrap\n")
+        bscripts = {
+            "mzd-bootstrap.sh": b"#!/bin/sh\necho cli\n",
+            "mzd-bootstrap-hook.sh": b"#!/bin/sh\necho hook\n",
+            "mzd-oem-prompt.sh": b"#!/bin/sh\necho prompt\n",
+            "mzd-oem-prompt.js": b"// oem prompt js\n",
+        }
+        bsum_lines = []
+        for name, data in sorted(bscripts.items()):
+            with open(os.path.join(bdir, name), "wb") as fh:
+                fh.write(data)
+            bsum_lines.append(f"{sha256_bytes(data)}  {name}\n")
+        with open(os.path.join(bdir, "SHA256SUMS"), "wb") as fh:
+            fh.write("".join(bsum_lines).encode("utf-8"))
+        with open(os.path.join(dst, "jci-autoupdate"), "wb"):
+            pass
+        with open(os.path.join(dst, V74_UP_TRIGGER), "wb"):
+            pass
+
+
+# 1. Baseline valid consumer stick
+write_stick(os.path.join(root, "valid-consumer"))
+
+# 2. Valid non-CarPlay 3rd-party OS stick (no cprxd, no bootstrapper)
+write_stick(
+    os.path.join(root, "valid-non-carplay"),
+    include_bootstrap=False,
+    carrier_elf=None,
+    option_a2_elf=None,
+    omit_cprxd=True,
+)
+
+# 3. Bench flag leaked in raw DTB /chosen/bootargs
+write_stick(
+    os.path.join(root, "bad-dtb-bench"),
+    dtb_bootargs="console=ttymxc1,115200 mzd.bench=1 rootwait",
+)
+
+# 4. Bench flag leaked in cmu-boot.toml cmdline
+write_stick(
+    os.path.join(root, "bad-toml-bench"),
+    toml_cmdline="greenlight.direct_ibc=1 mzd.bench=1",
+)
+
+# 5. Telnet flag leaked in raw DTB
+write_stick(
+    os.path.join(root, "bad-dtb-telnet"),
+    dtb_bootargs="console=ttymxc1,115200 greenlight.telnet=1",
+)
+
+# 6. Lobotomized cprxd in rootfs.tar missing EIR UUID
+bad_cprxd_no_uuid = build_arm32_elf(
+    pt_interp=True,
+    dt_needed=("libdbus-1.so.3", "libc.so.6"),
+    trailing_payload=b"\x00" + STAGE_MARKER + b"\x00",
+)
+write_stick(os.path.join(root, "bad-cprxd-no-uuid"), cprxd_tar=bad_cprxd_no_uuid)
+
+# 7. Lobotomized cprxd in rootfs.tar missing bluez_profiles_ready
+bad_cprxd_no_stage = build_arm32_elf(
+    pt_interp=True,
+    dt_needed=("libdbus-1.so.3", "libc.so.6"),
+    trailing_payload=b"\x00" + EIR_UUID + b"\x00",
+)
+write_stick(os.path.join(root, "bad-cprxd-no-stage"), cprxd_tar=bad_cprxd_no_stage)
+
+# 8. Lobotomized cprxd missing DT_NEEDED libdbus-1.so.3 (even with spoofed string in .rodata!)
+bad_cprxd_no_dbus = build_arm32_elf(
+    pt_interp=True,
+    dt_needed=("libc.so.6",),
+    trailing_payload=b"\x00libdbus-1.so.3\x00" + EIR_UUID + b"\x00" + STAGE_MARKER + b"\x00",
+)
+write_stick(os.path.join(root, "bad-cprxd-no-dbus"), cprxd_tar=bad_cprxd_no_dbus)
+
+# 9. Lobotomized cprxd inside guest-initramfs (while rootfs.tar is clean!)
+write_stick(os.path.join(root, "bad-cprxd-initramfs"), cprxd_ir=bad_cprxd_no_uuid)
+
+# 10. Unstripped option-a2-ffx00 (.symtab present)
+unstripped_symtab = build_arm32_elf(
+    extra_sections=[(".symtab", 2, b"\x00" * 16)],
+    trailing_payload=b"mzd-a2\x00",
+)
+write_stick(os.path.join(root, "bad-a2-symtab"), option_a2_elf=unstripped_symtab)
+
+# 11. Unstripped option-a2-ffx00 (.debug_info present)
+unstripped_debug = build_arm32_elf(
+    extra_sections=[(".debug_info", 1, b"\x00" * 16)],
+    trailing_payload=b"mzd-a2\x00",
+)
+write_stick(os.path.join(root, "bad-a2-debug"), option_a2_elf=unstripped_debug)
+
+# 12. Dynamic mzd-carrier (PT_INTERP present)
+dyn_carrier_interp = build_arm32_elf(pt_interp=True, trailing_payload=b"carrier\x00")
+write_stick(os.path.join(root, "bad-carrier-interp"), carrier_elf=dyn_carrier_interp)
+
+# 13. Dynamic mzd-carrier (DT_NEEDED present, no PT_INTERP)
+dyn_carrier_needed = build_arm32_elf(dt_needed=("libc.so.6",), trailing_payload=b"carrier\x00")
+write_stick(os.path.join(root, "bad-carrier-needed"), carrier_elf=dyn_carrier_needed)
+
+# 14. option-a2-ffx00 referencing __atomic_load_8
+atomic8_a2 = build_arm32_elf(trailing_payload=b"\x00__atomic_load_8\x00")
+write_stick(os.path.join(root, "bad-a2-atomic8"), option_a2_elf=atomic8_a2)
+
+# 15. SHA256SUMS mismatch
+bad_sums = os.path.join(root, "bad-sha256sums")
+write_stick(bad_sums)
+with open(os.path.join(bad_sums, "SHA256SUMS"), "r", encoding="utf-8") as fh:
+    txt = fh.read()
+lines = txt.splitlines()
+tampered = []
+for ln in lines:
+    if ln.endswith("  rootfs.tar"):
+        tampered.append("0" * 64 + "  rootfs.tar")
+    else:
+        tampered.append(ln)
+with open(os.path.join(bad_sums, "SHA256SUMS"), "w", encoding="utf-8") as fh:
+    fh.write("\n".join(tampered) + "\n")
+
+# 16. rootfs.tar missing from SHA256SUMS
+missing_rf_sum = os.path.join(root, "bad-missing-rootfs-sum")
+write_stick(missing_rf_sum)
+with open(os.path.join(missing_rf_sum, "SHA256SUMS"), "r", encoding="utf-8") as fh:
+    kept = [ln for ln in fh.read().splitlines() if not ln.endswith("  rootfs.tar")]
+with open(os.path.join(missing_rf_sum, "SHA256SUMS"), "w", encoding="utf-8") as fh:
+    fh.write("\n".join(kept) + "\n")
+
+# 17. Symlinked boot/zImage
+bad_sym = os.path.join(root, "bad-symlink")
+write_stick(bad_sym)
+os.remove(os.path.join(bad_sym, "boot", "zImage"))
+os.symlink("/etc/hosts", os.path.join(bad_sym, "boot", "zImage"))
+
+# 18. Missing Kenatia 178-char .up trigger
+bad_no_up = os.path.join(root, "bad-missing-up")
+write_stick(bad_no_up)
+os.remove(os.path.join(bad_no_up, V74_UP_TRIGGER))
+
+# 19. Stray extra *.up file
+bad_stray_up = os.path.join(root, "bad-stray-up")
+write_stick(bad_stray_up)
+with open(os.path.join(bad_stray_up, "extra.up"), "wb"):
+    pass
+
+# 20. Tampered mzd-bootstrap/mzd-oem-prompt.sh (SHA256SUMS mismatch)
+bad_bs_sha = os.path.join(root, "bad-bootstrap-sha")
+write_stick(bad_bs_sha)
+with open(os.path.join(bad_bs_sha, "mzd-bootstrap", "mzd-oem-prompt.sh"), "ab") as fh:
+    fh.write(b"# tampered\n")
+
+# 21. Accidental UNINSTALL_MZD_BOOTSTRAP marker on consumer stick
+bad_uninst_marker = os.path.join(root, "bad-uninstall-marker")
+write_stick(bad_uninst_marker)
+with open(os.path.join(bad_uninst_marker, "UNINSTALL_MZD_BOOTSTRAP"), "wb"):
+    pass
+
+# 22. Oversized Split-TOOB combined zImage + DTB + mzd_boot_initramfs (> 18,673,664 B)
+write_stick(
+    os.path.join(root, "bad-oversize-ibc"),
+    zimage_size=8192,
+    mb_ir_size=18_673_664,
+)
+
+# 23. Oversized Split-TOOB type=0 zImage + DTB (> 8,355,840 B)
+write_stick(
+    os.path.join(root, "bad-oversize-type0"),
+    zimage_size=8_355_841,
+)
+
+# 24. Optional zstd multi-member concatenated initramfs (when zstd CLI is available)
+if shutil.which("zstd") is not None:
+    write_stick(os.path.join(root, "valid-zstd-concat"), ir_use_zstd_concat=True)
+    write_stick(
+        os.path.join(root, "bad-zstd-concat-cprxd"),
+        ir_use_zstd_concat=True,
+        cprxd_ir=bad_cprxd_no_uuid,
+    )
+    # Also test cprxd inside the zstd-compressed base frame itself
+    zbin = shutil.which("zstd")
+    bad_zstd_inner = os.path.join(root, "bad-zstd-inner-cprxd")
+    write_stick(bad_zstd_inner, ir_use_zstd_concat=True)
+    inner_cpio = build_newc_cpio([("usr/bin/cprxd", 0o100755, bad_cprxd_no_dbus)])
+    zframe = subprocess.run([zbin, "-q", "-c"], input=inner_cpio, capture_output=True, check=True).stdout
+    ir_path = os.path.join(bad_zstd_inner, "boot", "guest-initramfs.cpio.zst")
+    with open(ir_path, "wb") as fh:
+        fh.write(zframe)
+    # Update cmu-boot.toml ([sha256] only) & SHA256SUMS so only the inner zstd cprxd check fails
+    new_sha = sha256_bytes(zframe)
+    toml_p = os.path.join(bad_zstd_inner, "cmu-boot.toml")
+    in_sha = False
+    fixed_toml = []
+    with open(toml_p, "r", encoding="utf-8") as fh:
+        for ln in fh.read().splitlines():
+            if ln.strip() == "[sha256]":
+                in_sha = True
+            elif ln.strip().startswith("["):
+                in_sha = False
+            if in_sha and ln.startswith("initramfs = "):
+                fixed_toml.append(f'initramfs = "{new_sha}"')
+            else:
+                fixed_toml.append(ln)
+    new_toml = ("\n".join(fixed_toml) + "\n").encode("utf-8")
+    with open(toml_p, "wb") as fh:
+        fh.write(new_toml)
+    sums_p = os.path.join(bad_zstd_inner, "SHA256SUMS")
+    with open(sums_p, "r", encoding="utf-8") as fh:
+        slines = fh.read().splitlines()
+    fixed_sums = []
+    for ln in slines:
+        if ln.endswith("  boot/guest-initramfs.cpio.zst"):
+            fixed_sums.append(f"{new_sha}  boot/guest-initramfs.cpio.zst")
+        elif ln.endswith("  cmu-boot.toml"):
+            fixed_sums.append(f"{sha256_bytes(new_toml)}  cmu-boot.toml")
+        else:
+            fixed_sums.append(ln)
+    with open(sums_p, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(fixed_sums) + "\n")
+PYEOF
+
+echo "=== Running consumer stick verifier test cases ==="
+
+# Read-only guarantee check on valid stick
+BEFORE_SNAP="$(python3 - "${TMP_ROOT}/valid-consumer" << 'PYEOF'
+import hashlib, os, sys
+root = sys.argv[1]
+h = hashlib.sha256()
+for dp, dns, fns in os.walk(root):
+    dns.sort(); fns.sort()
+    for fn in fns:
+        p = os.path.join(dp, fn)
+        rel = os.path.relpath(p, root)
+        h.update(rel.encode() + b"\0")
+        with open(p, "rb") as f:
+            h.update(f.read())
+print(h.hexdigest())
+PYEOF
+)"
+
+expect_pass "1. Valid complete consumer Path A stick passes" "${TMP_ROOT}/valid-consumer"
+
+AFTER_SNAP="$(python3 - "${TMP_ROOT}/valid-consumer" << 'PYEOF'
+import hashlib, os, sys
+root = sys.argv[1]
+h = hashlib.sha256()
+for dp, dns, fns in os.walk(root):
+    dns.sort(); fns.sort()
+    for fn in fns:
+        p = os.path.join(dp, fn)
+        rel = os.path.relpath(p, root)
+        h.update(rel.encode() + b"\0")
+        with open(p, "rb") as f:
+            h.update(f.read())
+print(h.hexdigest())
+PYEOF
+)"
+if [ "${BEFORE_SNAP}" = "${AFTER_SNAP}" ]; then
+  pass "1b. Verifier is strictly read-only (0 bytes modified in <USB_DIR>)"
+else
+  fail "1b. Verifier modified <USB_DIR>!"
+fi
+
+expect_pass "2. Valid non-CarPlay 3rd-party OS stick passes (no cprxd, no bootstrapper)" "${TMP_ROOT}/valid-non-carplay"
+
+expect_fail "3a. Leaked mzd.bench=1 in raw DTB /chosen/bootargs FAILS CLOSED" \
+  "raw DTB" "${TMP_ROOT}/bad-dtb-bench"
+expect_pass "3b. Leaked mzd.bench=1 in raw DTB PASSES with explicit --allow-bench" \
+  --allow-bench "${TMP_ROOT}/bad-dtb-bench"
+
+expect_fail "4a. Leaked mzd.bench=1 in cmu-boot.toml cmdline FAILS CLOSED" \
+  "cmu-boot.toml cmdline contains forbidden bench/telnet" "${TMP_ROOT}/bad-toml-bench"
+expect_pass "4b. Leaked mzd.bench=1 in cmu-boot.toml cmdline PASSES with explicit --allow-bench" \
+  --allow-bench "${TMP_ROOT}/bad-toml-bench"
+
+expect_fail "5. Leaked greenlight.telnet=1 in raw DTB FAILS CLOSED" \
+  "greenlight.telnet=1" "${TMP_ROOT}/bad-dtb-telnet"
+
+expect_fail "6. Lobotomized cprxd in rootfs.tar missing EIR UUID FAILS CLOSED" \
+  "ec884348-cd41-40a2-9727-575d50bf1fd3" "${TMP_ROOT}/bad-cprxd-no-uuid"
+expect_fail "7. Lobotomized cprxd in rootfs.tar missing bluez_profiles_ready FAILS CLOSED" \
+  "bluez_profiles_ready" "${TMP_ROOT}/bad-cprxd-no-stage"
+expect_fail "8. Lobotomized cprxd missing DT_NEEDED libdbus-1.so.3 (even spoofed in .rodata) FAILS CLOSED" \
+  "missing DT_NEEDED \`libdbus-1.so.3\`" "${TMP_ROOT}/bad-cprxd-no-dbus"
+expect_fail "9. Lobotomized cprxd in guest-initramfs FAILS CLOSED even when rootfs.tar is clean" \
+  "boot/guest-initramfs.cpio.gz:/usr/bin/cprxd" "${TMP_ROOT}/bad-cprxd-initramfs"
+
+expect_fail "10. Unstripped option-a2-ffx00 (.symtab) FAILS CLOSED" \
+  "unstripped (.symtab present)" "${TMP_ROOT}/bad-a2-symtab"
+expect_fail "11. Unstripped option-a2-ffx00 (.debug_info) FAILS CLOSED" \
+  ".debug_info" "${TMP_ROOT}/bad-a2-debug"
+expect_fail "12. Dynamic mzd-carrier (PT_INTERP) FAILS CLOSED" \
+  "PT_INTERP count=1" "${TMP_ROOT}/bad-carrier-interp"
+expect_fail "13. Dynamic mzd-carrier (DT_NEEDED) FAILS CLOSED" \
+  "DT_NEEDED=['libc.so.6']" "${TMP_ROOT}/bad-carrier-needed"
+expect_fail "14. option-a2-ffx00 with __atomic_load_8 FAILS CLOSED" \
+  "__atomic_load_8" "${TMP_ROOT}/bad-a2-atomic8"
+
+expect_fail "15. Corrupted SHA256SUMS digest FAILS CLOSED" \
+  "SHA256SUMS mismatch for \`rootfs.tar\`" "${TMP_ROOT}/bad-sha256sums"
+expect_fail "16. rootfs.tar missing from SHA256SUMS FAILS CLOSED" \
+  "rootfs.tar is present on stick but missing from root SHA256SUMS" "${TMP_ROOT}/bad-missing-rootfs-sum"
+expect_fail "17. Symlinked payload (boot/zImage) FAILS CLOSED" \
+  "symlink forbidden: boot/zImage" "${TMP_ROOT}/bad-symlink"
+
+expect_fail "18. Missing exact 178-char Kenatia .up trigger FAILS CLOSED" \
+  "missing exact 178-char Kenatia .up trigger" "${TMP_ROOT}/bad-missing-up"
+expect_fail "19. Stray extra *.up file at USB root FAILS CLOSED" \
+  "unexpected stray *.up" "${TMP_ROOT}/bad-stray-up"
+expect_fail "20. Tampered mzd-bootstrap/mzd-oem-prompt.sh FAILS CLOSED" \
+  "mzd-bootstrap/mzd-oem-prompt.sh SHA-256 mismatch" "${TMP_ROOT}/bad-bootstrap-sha"
+expect_fail "21. Accidental UNINSTALL_MZD_BOOTSTRAP marker FAILS CLOSED" \
+  "UNINSTALL_MZD_BOOTSTRAP" "${TMP_ROOT}/bad-uninstall-marker"
+
+expect_fail "22. Oversized zImage+DTB+mzd_boot_initramfs (> 17.808 MiB) FAILS CLOSED" \
+  "exceeds SPLIT_TOOB_SAFE_IBC_CAP_BYTES" "${TMP_ROOT}/bad-oversize-ibc"
+expect_fail "23. Oversized Split-TOOB type=0 zImage+DTB (> 7.969 MiB) FAILS CLOSED" \
+  "exceeds Split-TOOB type=0 ceiling" "${TMP_ROOT}/bad-oversize-type0"
+
+if command -v zstd >/dev/null 2>&1; then
+  expect_pass "24a. Valid multi-member zstd+overlay guest-initramfs.cpio.zst PASSES" \
+    --require-zstd "${TMP_ROOT}/valid-zstd-concat"
+  expect_fail "24b. Lobotomized cprxd in overlay appended after zstd frame FAILS CLOSED" \
+    "boot/guest-initramfs.cpio.zst:/usr/bin/cprxd" --require-zstd "${TMP_ROOT}/bad-zstd-concat-cprxd"
+  expect_fail "24c. Lobotomized cprxd inside zstd-compressed base frame FAILS CLOSED" \
+    "missing DT_NEEDED \`libdbus-1.so.3\`" --require-zstd "${TMP_ROOT}/bad-zstd-inner-cprxd"
+  # 24d: Even if zstd is hidden from PATH, RFC 8878 frame skipping still catches appended overlays,
+  # and --require-zstd fails closed on un-decompressed zstd frames!
+  if [ ! -x /usr/bin/zstd ] && [ ! -x /bin/zstd ] && [ ! -x /usr/bin/unzstd ] && [ ! -x /bin/unzstd ]; then
+    OUT_NOZ=""
+    RC_NOZ=0
+    OUT_NOZ="$(PATH=/usr/bin:/bin "${VERIFIER}" "${TMP_ROOT}/bad-zstd-concat-cprxd" 2>&1)" || RC_NOZ=$?
+    if [ "${RC_NOZ}" -ne 0 ] && printf '%s\n' "${OUT_NOZ}" | grep -Fq -- "boot/guest-initramfs.cpio.zst:/usr/bin/cprxd"; then
+      pass "24d. Without zstd on PATH, RFC 8878 frame walk STILL catches lobotomized appended overlay cprxd"
+    else
+      fail "24d. Without zstd on PATH, failed to catch lobotomized appended overlay cprxd (rc=${RC_NOZ})"
+      printf '%s\n' "${OUT_NOZ}" >&2
+    fi
+    OUT_REQZ=""
+    RC_REQZ=0
+    OUT_REQZ="$(PATH=/usr/bin:/bin "${VERIFIER}" --require-zstd "${TMP_ROOT}/valid-zstd-concat" 2>&1)" || RC_REQZ=$?
+    if [ "${RC_REQZ}" -ne 0 ] && printf '%s\n' "${OUT_REQZ}" | grep -Fq -- "zstd decompressor not installed"; then
+      pass "24e. --require-zstd FAILS CLOSED when zstd is missing from PATH"
+    else
+      fail "24e. --require-zstd did not fail closed without zstd (rc=${RC_REQZ})"
+      printf '%s\n' "${OUT_REQZ}" >&2
+    fi
+  fi
+else
+  echo "  [INFO] zstd CLI not installed in container; skipping zstd-specific tests (24a-24e)"
+fi
+
+# 27. Live integration with real boot/usb-bootstrapper/build-usb-bootstrapper.sh
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+BS_BUILDER="${REPO_DIR}/boot/usb-bootstrapper/build-usb-bootstrapper.sh"
+if [ -x "${BS_BUILDER}" ]; then
+  REAL_BS_STICK="${TMP_ROOT}/real-bootstrapper-stick"
+  cp -R "${TMP_ROOT}/valid-non-carplay" "${REAL_BS_STICK}"
+  cp -f "${TMP_ROOT}/valid-consumer/mzd-carrier" "${REAL_BS_STICK}/mzd-carrier"
+  "${BS_BUILDER}" --out-dir "${REAL_BS_STICK}" >/dev/null
+  expect_pass "27. Real build-usb-bootstrapper.sh output integrated on consumer stick PASSES" "${REAL_BS_STICK}"
+fi
+
+# 25. Explicit --mzd-pack / --mzd-boot cross-check flags
+MOCK_OK="${TMP_ROOT}/mock-ok.sh"
+MOCK_FAIL="${TMP_ROOT}/mock-fail.sh"
+cat > "${MOCK_OK}" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "${MOCK_FAIL}" << 'EOF'
+#!/usr/bin/env bash
+echo "simulated verifier error" >&2
+exit 1
+EOF
+chmod +x "${MOCK_OK}" "${MOCK_FAIL}"
+
+expect_pass "25a. Explicit --mzd-pack & --mzd-boot passing hooks PASS" \
+  --mzd-pack "${MOCK_OK}" --mzd-boot "${MOCK_OK}" "${TMP_ROOT}/valid-consumer"
+expect_fail "25b. Explicit --mzd-pack failing hook FAILS CLOSED" \
+  "mzd-pack verify --dir failed" \
+  --mzd-pack "${MOCK_FAIL}" "${TMP_ROOT}/valid-consumer"
+expect_fail "25c. Explicit --mzd-boot failing hook FAILS CLOSED" \
+  "mzd-boot verify-bundle --boot-dir --json failed" \
+  --mzd-boot "${MOCK_FAIL}" "${TMP_ROOT}/valid-consumer"
+expect_fail "25d. Non-executable --mzd-pack path FAILS CLOSED" \
+  "--mzd-pack binary not executable" \
+  --mzd-pack "${TMP_ROOT}/does-not-exist" "${TMP_ROOT}/valid-consumer"
+
+# 26. Symlinked <USB_DIR> itself must fail closed
+ln -s "${TMP_ROOT}/valid-consumer" "${TMP_ROOT}/symlink-root"
+expect_fail "26. Symlinked <USB_DIR> FAILS CLOSED" \
+  "<USB_DIR> must not be a symlink" "${TMP_ROOT}/symlink-root"
+
+echo ""
+echo "=== Summary: ${PASS_CNT} passed, ${FAIL_CNT} failed ==="
+if [ "${FAIL_CNT}" -ne 0 ]; then
+  exit 1
+fi
+exit 0
