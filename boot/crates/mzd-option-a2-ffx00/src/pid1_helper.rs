@@ -2510,10 +2510,7 @@ mod linux_sys {
         let disk_sys = scratch_dev
             .and_then(scratch_disk_sysfs_path)
             .or_else(find_present_removable_usb_sysfs_path);
-        let mut media_removed = match disk_sys.as_ref() {
-            Some(p) => !p.exists(),
-            None => scratch_dev.is_none(),
-        };
+        let mut media_removed = disk_sys.as_ref().is_some_and(|p| !p.exists());
         fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
             kind,
             media_removed,

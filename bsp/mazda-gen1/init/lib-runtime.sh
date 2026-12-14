@@ -319,10 +319,16 @@ prepare_p3_switch_root_handoff() {
             && mv -f "${psh_dir}/ffx00-stock.bin.tmp" "${psh_dir}/ffx00-stock.bin" 2>/dev/null || true
     fi
     {
-        printf 'slot=%s\n' "$psh_slot"
-        [ -n "$psh_os_id" ] && printf 'OS_ID=%s\n' "$psh_os_id"
-        [ -n "$psh_os_ver" ] && printf 'OS_VERSION=%s\n' "$psh_os_ver"
-        [ -n "$psh_rf_sha" ] && printf 'ROOTFS_TAR_SHA256=%s\n' "$psh_rf_sha"
+        printf 'slot=%s\n' "$psh_slot" || return 1
+        if [ -n "$psh_os_id" ]; then
+            printf 'OS_ID=%s\n' "$psh_os_id" || return 1
+        fi
+        if [ -n "$psh_os_ver" ]; then
+            printf 'OS_VERSION=%s\n' "$psh_os_ver" || return 1
+        fi
+        if [ -n "$psh_rf_sha" ]; then
+            printf 'ROOTFS_TAR_SHA256=%s\n' "$psh_rf_sha" || return 1
+        fi
     } > "${psh_dir}/p3-booted.tmp" 2>/dev/null \
         && mv -f "${psh_dir}/p3-booted.tmp" "${psh_dir}/p3-booted" 2>/dev/null || return 1
     return 0

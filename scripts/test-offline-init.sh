@@ -3093,6 +3093,20 @@ else
     fail "Path A p3 (P0-1/P1-2): prepare_p3_switch_root_handoff failed"
 fi
 
+# Legacy 3-arg call (empty OS_ID/OS_VERSION/ROOTFS_TAR_SHA256) MUST still exit 0, create p3-booted,
+# and leave zero leftover p3-booted.tmp (POSIX `if` exit status regression check)!
+P3_SR_EMPTY="${P3_DIR}/p3-switch-root-empty-id"
+mkdir -p "${P3_SR_EMPTY}/run-boot"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; prepare_p3_switch_root_handoff '' '${P3_SR_EMPTY}/run-boot' 'a'" \
+    && [ -f "${P3_SR_EMPTY}/run-boot/p3-booted" ] \
+    && [ ! -e "${P3_SR_EMPTY}/run-boot/p3-booted.tmp" ] \
+    && grep -Fxq 'slot=a' "${P3_SR_EMPTY}/run-boot/p3-booted" \
+    && ! grep -q '^OS_ID=\|^OS_VERSION=\|^ROOTFS_TAR_SHA256=' "${P3_SR_EMPTY}/run-boot/p3-booted"; then
+    pass "Path A p3 (P0-1/P1-2): prepare_p3_switch_root_handoff 3-arg empty-identity call exits 0 and creates clean p3-booted"
+else
+    fail "Path A p3 (P0-1/P1-2): prepare_p3_switch_root_handoff 3-arg empty-identity call failed"
+fi
+
 # Fallback stock resolution when /lib/stock/ffx00-stock.bin was wiped by switch_root
 resolved_stock=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_stock_toob_path '${P3_SR_DIR}/nonexistent/ffx00-stock.bin' '${P3_SR_DIR}/run-boot/ffx00-stock.bin'")
 assert_eq "$resolved_stock" "${P3_SR_DIR}/run-boot/ffx00-stock.bin" "Path A p3 (P0-1): resolve_stock_toob_path falls back to /run/mzd-boot/ffx00-stock.bin post-switch_root"
