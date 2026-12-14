@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Ultra-minimal standalone U-Boot Stage 1 device tree for Mazda Connect Gen-1
+ * CMU (i.MX6Q). Intentionally omits imx6q.dtsi to keep the compiled DTB < 1 KiB
+ * and omits ALL Zero-Brick / unneeded peripherals (SPI NOR ecspi1, GPMI NAND,
+ * OCOTP, USB, Ethernet, IPU, I2C, pinctrl).
+ *
+ * IBC 1.68.21 leaves UART2 and all 11 SD3_* eMMC pads muxed with verified
+ * 3.3V LVE=0 drive strengths; omitting pinctrl preserves them untouched.
+ *
+ * CRITICAL: aliases { mmc2 = &usdhc3; } is required by U-Boot's fsl_esdhc_imx
+ * driver when CONFIG_CLK=n so dev_seq(dev) == 2 selects MXC_ESDHC3_CLK and
+ * init_clk_usdhc(2) ungates CCM_CCGR6[7:6].
+ */
+/dts-v1/;
+
+/ {
+	model = "Mazda Connect Gen-1 CMU (Stage 1)";
+	compatible = "mazda,cmu-gen1", "fsl,imx6q";
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	aliases {
+		serial1 = &uart2;
+		mmc2 = &usdhc3;
+	};
+
+	chosen {
+		stdout-path = &uart2;
+	};
+
+	memory@10000000 {
+		device_type = "memory";
+		reg = <0x10000000 0x40000000>;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		bootph-all;
+
+		uart2: serial@21e8000 {
+			compatible = "fsl,imx6q-uart", "fsl,imx21-uart";
+			reg = <0x021e8000 0x4000>;
+			bootph-all;
+			status = "okay";
+		};
+
+		usdhc3: mmc@2198000 {
+			compatible = "fsl,imx6q-usdhc";
+			reg = <0x02198000 0x4000>;
+			bus-width = <8>;
+			non-removable;
+			no-1-8-v;
+			status = "okay";
+		};
+	};
+};

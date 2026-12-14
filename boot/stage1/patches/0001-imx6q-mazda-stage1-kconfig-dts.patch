@@ -1,0 +1,51 @@
+From: mzd-kit <dev@mzd-kit.org>
+Subject: [PATCH 1/3] imx6q: register TARGET_MAZDA_CMU_STAGE1 board and minimal DTB
+
+Registers the Mazda Connect Gen-1 Stage 1 target in arch/arm/mach-imx/mx6/Kconfig
+and its <1 KiB standalone DTB in arch/arm/dts/Makefile.
+---
+ arch/arm/dts/Makefile         |  1 +
+ arch/arm/mach-imx/mx6/Kconfig | 12 ++++++++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/arch/arm/dts/Makefile b/arch/arm/dts/Makefile
+index 1111111..2222222 100644
+--- a/arch/arm/dts/Makefile
++++ b/arch/arm/dts/Makefile
+@@ -850,6 +850,7 @@ dtb-y += \
+ 	imx6q-logicpd.dtb \
+ 	imx6q-lxr.dtb \
+ 	imx6q-marsboard.dtb \
++	imx6q-mazda-cmu-stage1.dtb \
+ 	imx6q-mccmon6.dtb\
+ 	imx6q-nitrogen6x.dtb \
+ 	imx6q-novena.dtb \
+diff --git a/arch/arm/mach-imx/mx6/Kconfig b/arch/arm/mach-imx/mx6/Kconfig
+index 1111111..2222222 100644
+--- a/arch/arm/mach-imx/mx6/Kconfig
++++ b/arch/arm/mach-imx/mx6/Kconfig
+@@ -693,6 +693,17 @@ config TARGET_O4_IMX6ULL_NANO
+ 	  Support for www.out4.ru O4-iMX6UL-NANO platform
+ 	  based on Freescale's i.MX6UL/i.MX6ULL SoC.
+ 
++config TARGET_MAZDA_CMU_STAGE1
++	bool "Mazda Connect Gen-1 CMU (mzd-boot Stage 1)"
++	depends on MX6Q
++	select BOARD_LATE_INIT
++	select DM
++	select DM_MMC
++	select DM_SERIAL
++	help
++	  Minimal zero-brick Stage 1 fast-boot loader for Mazda Connect
++	  Gen-1 (i.MX6Q) CMU.
++
+ endchoice
+ 
+ config SYS_SOC
+@@ -747,5 +758,6 @@ source "board/udoo/neo/Kconfig"
+ source "board/wandboard/Kconfig"
+ source "board/BuR/brppt2/Kconfig"
+ source "board/out4/o4-imx6ull-nano/Kconfig"
++source "board/mazda/cmu_gen1/Kconfig"
+ 
+ endif

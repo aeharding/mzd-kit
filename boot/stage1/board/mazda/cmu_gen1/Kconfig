@@ -1,0 +1,12 @@
+if TARGET_MAZDA_CMU_STAGE1
+
+config SYS_BOARD
+	default "cmu_gen1"
+
+config SYS_VENDOR
+	default "mazda"
+
+config SYS_CONFIG_NAME
+	default "mazda_cmu_stage1"
+
+endif

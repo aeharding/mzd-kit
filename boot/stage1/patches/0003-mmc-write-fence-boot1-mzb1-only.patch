@@ -1,0 +1,82 @@
+From: mzd-kit <dev@mzd-kit.org>
+Subject: [PATCH 3/3] mmc: hard Zero-Brick write fence for TARGET_MAZDA_CMU_STAGE1 (boot1 MZB1 sectors 1 & 5 only)
+
+Enforces a compile-time and driver-level write fence for Mazda Connect Gen-1
+Stage 1 so U-Boot can NEVER erase any eMMC blocks and can NEVER write anywhere
+except single 512-byte sectors 1 or 5 inside mmcblk0boot1 (hwpart == 2).
+All writes to User Area (MBR, p1, p2, p3, p4), boot0, GLC1 (sectors 0/4),
+MZF1 (sectors 2..3/6..7), and all multi-block writes are physically rejected.
+---
+ drivers/mmc/mmc_write.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/drivers/mmc/mmc_write.c b/drivers/mmc/mmc_write.c
+index 1111111..2222222 100644
+--- a/drivers/mmc/mmc_write.c
++++ b/drivers/mmc/mmc_write.c
+@@ -14,6 +14,7 @@
+ #include <linux/math64.h>
+ #include "mmc_private.h"
+ 
++#ifndef CONFIG_TARGET_MAZDA_CMU_STAGE1
+ static ulong mmc_erase_t(struct mmc *mmc, ulong start, lbaint_t blkcnt, u32 args)
+ {
+ 	struct mmc_cmd cmd;
+@@ -64,6 +65,7 @@ err_out:
+ 	puts("mmc erase failed\n");
+ 	return err;
+ }
++#endif
+ 
+ #if CONFIG_IS_ENABLED(BLK)
+ ulong mmc_berase(struct udevice *dev, lbaint_t start, lbaint_t blkcnt)
+@@ -71,6 +73,10 @@ ulong mmc_berase(struct udevice *dev, lbaint_t start, lbaint_t blkcnt)
+ ulong mmc_berase(struct blk_desc *block_dev, lbaint_t start, lbaint_t blkcnt)
+ #endif
+ {
++#ifdef CONFIG_TARGET_MAZDA_CMU_STAGE1
++	/* Hard Zero-Brick fence: Stage 1 NEVER erases any eMMC blocks. */
++	return 0;
++#else
+ #if CONFIG_IS_ENABLED(BLK)
+ 	struct blk_desc *block_dev = dev_get_uclass_plat(dev);
+ #endif
+@@ -136,6 +142,7 @@ ulong mmc_berase(struct blk_desc *block_dev, lbaint_t start, lbaint_t blkcnt)
+ 	}
+ 
+ 	return blk;
++#endif
+ }
+ 
+ static ulong mmc_write_blocks(struct mmc *mmc, lbaint_t start,
+@@ -151,6 +158,12 @@ static ulong mmc_write_blocks(struct mmc *mmc, lbaint_t start,
+ 		return 0;
+ 	}
+ 
++#ifdef CONFIG_TARGET_MAZDA_CMU_STAGE1
++	/* Hard Zero-Brick fence: Stage 1 only emits single-sector writes. */
++	if (blkcnt != 1)
++		return 0;
++#endif
++
+ 	if (blkcnt == 0)
+ 		return 0;
+ 	else if (blkcnt == 1)
+@@ -210,6 +223,17 @@ ulong mmc_bwrite(struct blk_desc *block_dev, lbaint_t start, lbaint_t blkcnt,
+ 	lbaint_t cur, blocks_todo = blkcnt;
+ 	int err;
+ 
++#ifdef CONFIG_TARGET_MAZDA_CMU_STAGE1
++	/* Hard Zero-Brick Stage 1 write fence: allow ONLY single-sector writes
++	 * to mmcblk0boot1 (hwpart == 2) MZB1 sectors 1 or 5. Reject User Area
++	 * (hwpart 0), boot0 (hwpart 1), GLC1 (0/4), MZF1 (2..3/6..7), and all
++	 * multi-sector writes unconditionally before issuing any hardware cmd.
++	 */
++	if (block_dev->hwpart != 2 || blkcnt != 1 ||
++	    (start != 1 && start != 5))
++		return 0;
++#endif
++
+ 	struct mmc *mmc = find_mmc_device(dev_num);
+ 	if (!mmc)
+ 		return 0;

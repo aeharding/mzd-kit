@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod boot_state;
+pub mod mzb1;
 pub mod recovery;
 
 use std::fmt;
