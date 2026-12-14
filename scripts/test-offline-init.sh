@@ -3132,7 +3132,7 @@ fi
 # Verify /init mounts writable tmpfs for /run, /tmp, /var, /mnt on ro rootfs, moves /run across
 # switch_root, unmounts $p3_mnt before switch_root, and defers run_early_wdi_kicker after p3 boot.
 wdi_line=$(grep -n 'run_early_wdi_kicker /sys/class/gpio /run/mzd/healthy' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-p3_line=$(grep -n 'try_path_a_mmcblk0p3_boot /dev/mmcblk0p3' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+p3_line=$(grep -n 'try_path_a_mmcblk0p3_boot ' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 if [ -n "$wdi_line" ] && [ -n "$p3_line" ] && [ "$wdi_line" -gt "$p3_line" ] \
     && grep -Fq 'tmpfs /run' "${INIT_DIR}/init" \
     && grep -Fq 'tmpfs /tmp' "${INIT_DIR}/init" \
@@ -4295,13 +4295,76 @@ if [ "$P3P_TRY_SETTLE_RC" -eq 0 ] \
     && printf '%s\n' "$P3P_TRY_SETTLE_OUT" | grep -Fq 'BOOT_SETTLE_SKIPPED: live_usb_zero_write' \
     && grep -Fq 'export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache' "${INIT_DIR}/init" \
     && grep -Fq 'export XDG_CACHE_HOME=/var/cache' "${INIT_DIR}/init" \
-    && grep -Fq 'init_path_a_p3_persistence /dev/mmcblk0p3 /mnt/p3-persist' "${INIT_DIR}/init" \
+    && grep -Fq 'MZD_PATH_A_DEV=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3' "${INIT_DIR}/init" \
+    && grep -Fq 'init_path_a_p3_persistence "$MZD_PATH_A_DEV" /mnt/p3-persist' "${INIT_DIR}/init" \
     && grep -Fq 'MZD_LIVE_USB_ZERO_WRITE:' "${INIT_DIR}/init" \
     && grep -Fq 'if [ "$MZD_P3_PERSIST_ACTIVE" -eq 0 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]' "${INIT_DIR}/init" \
     && grep -Fq 'if [ "$path_a_settle_spawned" -eq 0 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]' "${INIT_DIR}/init"; then
-    pass "Path A p3-persist (19g): settle-boot.sh skips Live-USB Try (0 writes) and /init wires p3-persist + zero-write Try cleanly"
+    pass "Path A p3-persist (19g): settle-boot.sh skips Live-USB Try (0 writes) and /init wires p4/p3 persist + zero-write Try cleanly"
 else
     fail "Path A p3-persist (19g): Live-USB zero-write or /init p3-persist wiring failed (rc=${P3P_TRY_SETTLE_RC} out=${P3P_TRY_SETTLE_OUT})"
+fi
+
+echo ""
+echo "[20/20] Two-Stage 4-Partition p4 awareness (p4 preference, symlink rejection, legacy p3 fallback)"
+
+P4_DIR="${TMP_ROOT}/p4-awareness-test"
+mkdir -p "${P4_DIR}/dev" "${P4_DIR}/live-p4/mzd-boot"
+: > "${P4_DIR}/dev/mmcblk0p3"
+: > "${P4_DIR}/dev/mmcblk0p4"
+
+# 20a. Prefers p4 when both p4 and p3 exist
+P4_GOT=$(MZD_P3_DEV="" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' '${P4_DIR}/dev/mmcblk0p3' 1")
+if [ "$P4_GOT" = "${P4_DIR}/dev/mmcblk0p4" ]; then
+    pass "Two-Stage p4 (20a): resolve_path_a_data_dev prefers mmcblk0p4 over mmcblk0p3 when p4 exists"
+else
+    fail "Two-Stage p4 (20a): expected p4, got '${P4_GOT}'"
+fi
+
+# 20b. Falls back cleanly to legacy p3 when p4 is absent
+rm -f "${P4_DIR}/dev/mmcblk0p4"
+P4_FB=$(MZD_P3_DEV="" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' '${P4_DIR}/dev/mmcblk0p3' 1")
+if [ "$P4_FB" = "${P4_DIR}/dev/mmcblk0p3" ]; then
+    pass "Two-Stage p4 (20b): resolve_path_a_data_dev falls back to legacy mmcblk0p3 when p4 is absent"
+else
+    fail "Two-Stage p4 (20b): expected legacy p3 fallback, got '${P4_FB}'"
+fi
+
+# 20c. Rejects symlinked p4 (falls back to non-symlink p3) & honors explicit MZD_P3_DEV
+ln -s "${P4_DIR}/dev/mmcblk0p3" "${P4_DIR}/dev/mmcblk0p4"
+P4_SYM=$(MZD_P3_DEV="" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' '${P4_DIR}/dev/mmcblk0p3' 1")
+P4_OVR=$(MZD_P3_DEV="/dev/custom-p4" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' '${P4_DIR}/dev/mmcblk0p3' 1")
+if [ "$P4_SYM" = "${P4_DIR}/dev/mmcblk0p3" ] && [ "$P4_OVR" = "/dev/custom-p4" ]; then
+    pass "Two-Stage p4 (20c): symlinked p4 rejected & explicit MZD_P3_DEV override honored"
+else
+    fail "Two-Stage p4 (20c): symlink/override check failed (sym='${P4_SYM}' ovr='${P4_OVR}')"
+fi
+
+# 20d. Live RW /dev/mmcblk0p4 persistence mount & settle_path_a_boot_state
+printf '/dev/mmcblk0p4 %s ext4 rw,nosuid,nodev,noexec,noatime 0 0\n' "${P4_DIR}/live-p4" > "${P4_DIR}/mounts"
+printf 'schema = 1\n' > "${P4_DIR}/live-p4/mzd-boot/boot-state.toml"
+P4_SET_LOG="${P4_DIR}/settle-p4.log"
+if sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    is_p3_persist_mounted_rw '${P4_DIR}/live-p4' '${P4_DIR}/mounts' /dev/mmcblk0p4 \
+        && ! is_p3_persist_mounted_rw '${P4_DIR}/live-p4' '${P4_DIR}/mounts' /dev/mmcblk0p3
+"; then
+    pass "Two-Stage p4 (20d): is_p3_persist_mounted_rw enforces exact /dev/mmcblk0p4 device match"
+else
+    fail "Two-Stage p4 (20d): is_p3_persist_mounted_rw device match failed for p4"
+fi
+
+if sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    mount() { printf 'UNEXPECTED_MOUNT\n' >> '${P4_SET_LOG}'; return 0; }
+    umount() { printf 'UNEXPECTED_UMOUNT\n' >> '${P4_SET_LOG}'; return 0; }
+    sync() { printf 'sync\n' >> '${P4_SET_LOG}'; return 0; }
+    settle_path_a_boot_state /dev/mmcblk0p4 '${P4_DIR}/unused' '${P3P_SET_BIN}' '${P4_DIR}/live-p4' '${P4_DIR}/mounts'
+" && grep -Fxq 'sync' "$P4_SET_LOG" \
+  && ! grep -Fq 'UNEXPECTED_MOUNT' "$P4_SET_LOG"; then
+    pass "Two-Stage p4 (20e): settle_path_a_boot_state settles directly on live RW /dev/mmcblk0p4 with zero remount,ro"
+else
+    fail "Two-Stage p4 (20e): settle_path_a_boot_state failed on /dev/mmcblk0p4"
 fi
 
 echo ""

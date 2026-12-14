@@ -269,11 +269,40 @@ resolve_stock_toob_path() {
     return 1
 }
 
-# Return 0 iff this boot entered via Path A `mmcblk0p3` internal slot (`p3-booted` stamp present).
+# Return 0 iff this boot entered via Path A internal slot (`p3-booted` stamp present).
 # Usage: is_path_a_p3_booted [run_boot_dir]
 is_path_a_p3_booted() {
     ip3_dir="${1:-/run/mzd-boot}"
     [ -f "${ip3_dir}/p3-booted" ] && [ ! -L "${ip3_dir}/p3-booted" ]
+}
+
+# Resolve the active Path A writable OS/persist ext4 block device:
+# - Two-stage 4-partition MBR (p3=16 MiB kernel-RO Stage 2, p4=~1.97 GiB OS/persist):
+#   prefers `/dev/mmcblk0p4` whenever it exists as a non-symlink block device.
+# - Legacy 3-partition Path A MBR (p1+p2+p3, no p4): falls back seamlessly to `/dev/mmcblk0p3`.
+# - Honors explicit `MZD_P3_DEV` override when set (offline unit tests / custom paths).
+# Usage: resolve_path_a_data_dev [p4_dev] [p3_dev] [test_allow_nonblock]
+resolve_path_a_data_dev() {
+    rpd_p4="${1:-/dev/mmcblk0p4}"
+    rpd_p3="${2:-/dev/mmcblk0p3}"
+    rpd_allow_nb="${3:-0}"
+    if [ -n "${MZD_P3_DEV:-}" ]; then
+        printf '%s\n' "$MZD_P3_DEV"
+        return 0
+    fi
+    if [ -n "$rpd_p4" ] && [ ! -L "$rpd_p4" ]; then
+        if [ -b "$rpd_p4" ] || { [ "$rpd_allow_nb" = "1" ] && [ -e "$rpd_p4" ]; }; then
+            printf '%s\n' "$rpd_p4"
+            return 0
+        fi
+    fi
+    if [ -n "$rpd_p3" ] && [ ! -L "$rpd_p3" ]; then
+        if [ -b "$rpd_p3" ] || { [ "$rpd_allow_nb" = "1" ] && [ -e "$rpd_p3" ]; }; then
+            printf '%s\n' "$rpd_p3"
+            return 0
+        fi
+    fi
+    return 1
 }
 
 # Decide whether background legacy Split-TOOB Live-USB Dev Override (`mzd-boot live-usb-boot --scan-dev`)
@@ -693,7 +722,10 @@ maybe_run_early_boot_menu() {
     mb_stock="${2:-/lib/stock/ffx00-stock.bin}"
     mb_drm="${3:-}"
     mb_run_dir="${4:-/run/mzd-boot}"
-    mb_p3_dev="${5:-/dev/mmcblk0p3}"
+    mb_p3_dev="${5:-}"
+    if [ -z "$mb_p3_dev" ]; then
+        mb_p3_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+    fi
     mb_p3_mnt_cfg="${6:-/mnt/p3}"
     mb_cmdline="${7:-/proc/cmdline}"
     mb_p3_dir_mode="${MZD_P3_DIR_MODE:-0}"
@@ -830,7 +862,10 @@ maybe_run_early_boot_menu() {
 #   exact dispatch decision `PATH_A_DISPATCH: ...` for deterministic unit testing).
 # Usage: try_path_a_mmcblk0p3_boot [p3_dev] [p3_mnt] [mzd_boot_bin] [stock_toob] [drm_node] [menu_run_dir] [cmdline_file]
 try_path_a_mmcblk0p3_boot() {
-    p3_dev="${1:-/dev/mmcblk0p3}"
+    p3_dev="${1:-}"
+    if [ -z "$p3_dev" ]; then
+        p3_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+    fi
     p3_mnt="${2:-/mnt/p3}"
     p3_bin="${3:-/bin/mzd-boot}"
     p3_stock="${4:-/lib/stock/ffx00-stock.bin}"
@@ -1017,7 +1052,10 @@ EOF_P3_SEL
 is_p3_persist_mounted_rw() {
     pm_mnt="${1:-${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}}"
     pm_proc="${2:-${MZD_PROC_MOUNTS:-/proc/mounts}}"
-    pm_dev="${3:-${MZD_P3_DEV:-/dev/mmcblk0p3}}"
+    pm_dev="${3:-}"
+    if [ -z "$pm_dev" ]; then
+        pm_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+    fi
     while [ "$pm_mnt" != "/" ]; do
         case "$pm_mnt" in
             */) pm_mnt="${pm_mnt%/}" ;;
@@ -1164,7 +1202,10 @@ _p3_persist_unwind() {
 # empty, and pins a stable per-car CSPRNG Wi-Fi PSK + timezone under `p3:/mzd-boot/persist/init/`.
 # Usage: init_path_a_p3_persistence [p3_dev] [p3_mnt] [run_boot_dir] [run_init_dir] [bt_dir] [cp_dir] [mzd_dir] [shader_dir] [boot1_dev] [persist_bin]
 init_path_a_p3_persistence() {
-    p3p_dev="${1:-/dev/mmcblk0p3}"
+    p3p_dev="${1:-}"
+    if [ -z "$p3p_dev" ]; then
+        p3p_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+    fi
     p3p_mnt="${2:-/mnt/p3-persist}"
     p3p_run_boot="${3:-/run/mzd-boot}"
     p3p_run_init="${4:-/run/mzd-init}"
@@ -1439,7 +1480,10 @@ mount_ext4_p3_rw_for_settle() {
 # `/var/lib/bluetooth`, `/var/lib/greenlight/carplay`, `/var/lib/mzd`, and shaders `EROFS`!).
 # Usage: settle_path_a_boot_state [p3_dev] [p3_mnt] [mzd_boot_bin] [persist_mnt] [proc_mounts]
 settle_path_a_boot_state() {
-    sp3_dev="${1:-/dev/mmcblk0p3}"
+    sp3_dev="${1:-}"
+    if [ -z "$sp3_dev" ]; then
+        sp3_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+    fi
     sp3_mnt="${2:-/mnt/p3-settle}"
     sp3_bin="${3:-/bin/mzd-boot}"
     sp3_persist_mnt="${4:-${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}}"

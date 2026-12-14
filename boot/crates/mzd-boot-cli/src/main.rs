@@ -1566,6 +1566,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         bench_stdin,
         watch_removed_dev: None,
         skip_initial_screen_override: false,
+        ..StandaloneMenuConfig::default()
     };
     let stock_toob = resolve_stock_toob_default(&stock_toob);
     loop {
@@ -1614,6 +1615,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                     bench_stdin,
                     watch_removed_dev: outcome_usb_dev,
                     skip_initial_screen_override: true,
+                    ..StandaloneMenuConfig::default()
                 };
                 match run_standalone_menu(&mut done_state, &done_cfg, |_| Ok(())) {
                     Ok(done_outcome) => match resolve_post_swap_complete_step(&done_outcome.action)

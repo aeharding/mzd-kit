@@ -201,6 +201,18 @@ impl Fb0ProgressPresenter {
         }
     }
 
+    /// Wrap an already-open [`Fb0Display`] (used by Stage 2 interactive menu to transition
+    /// directly from Confirm -> Progress -> Complete/Error on the exact same `/dev/fb0` handle
+    /// with zero reopen or flicker).
+    pub fn from_display(display: Fb0Display) -> Self {
+        Self { display }
+    }
+
+    /// Release ownership of the underlying [`Fb0Display`] back to the Stage 2 menu loop.
+    pub fn into_display(self) -> Fb0Display {
+        self.display
+    }
+
     /// Return `true` iff `/dev/fb0` was opened and mapped cleanly on Linux.
     pub fn is_active(&self) -> bool {
         self.display.is_active()

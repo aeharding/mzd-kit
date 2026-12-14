@@ -18,6 +18,7 @@
 pub mod boot_state;
 pub mod mzb1;
 pub mod recovery;
+pub mod two_stage_mbr;
 
 use std::fmt;
 

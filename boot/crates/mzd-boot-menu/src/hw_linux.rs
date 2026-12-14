@@ -680,7 +680,17 @@ pub fn stage_usb_stock_toob_fallback(bundle_dir: &Path, dst: &Path) -> Option<Pa
     Some(dst.to_path_buf())
 }
 
-/// Standalone early-boot menu configuration (`mzd-boot menu`).
+/// Hardware display scanout backend for [`run_standalone_menu`] / [`run_standalone_menu_with_fb0`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuDisplayBackend {
+    /// Mainline Linux 7 `imx-drm` dumb-buffer KMS scanout (default).
+    #[default]
+    Drm,
+    /// Stock `3.0.35` `/dev/fb0` (`mxc_ipuv3_fb`) scanout via [`crate::fbdev::Fb0Display`].
+    Fb0,
+}
+
+/// Standalone early-boot menu configuration (`mzd-boot menu` & Stage 2 Stock `3.0.35` menu).
 #[derive(Debug, Clone)]
 pub struct StandaloneMenuConfig {
     pub drm_device: Option<PathBuf>,
@@ -701,6 +711,11 @@ pub struct StandaloneMenuConfig {
     /// When `true`, preserve the caller-supplied `state.screen` (e.g. `ActionComplete` or `Error`)
     /// instead of running `apply_initial_screen()` on entry.
     pub skip_initial_screen_override: bool,
+    /// Hardware scanout backend (`Drm` on Linux 7; `Fb0` on Pure-Stock-3.0.35 Stage 2).
+    pub display_backend: MenuDisplayBackend,
+    /// When `true`, skip initial LVDS cold-wake & Pass 2 retry (used when re-entering Stage 2
+    /// menu on an already-awake continuous `/dev/fb0` session with zero flicker).
+    pub lvds_already_awake: bool,
 }
 
 impl Default for StandaloneMenuConfig {
@@ -715,6 +730,8 @@ impl Default for StandaloneMenuConfig {
             bench_stdin: false,
             watch_removed_dev: None,
             skip_initial_screen_override: false,
+            display_backend: MenuDisplayBackend::Drm,
+            lvds_already_awake: false,
         }
     }
 }
@@ -749,10 +766,26 @@ pub struct StandaloneMenuOutcome {
     _guard: linux_hw::StandaloneMenuGuard,
 }
 
+impl StandaloneMenuOutcome {
+    /// Take ownership of the live `/dev/fb0` display handle (if running on
+    /// [`MenuDisplayBackend::Fb0`]) so Stage 2 can seamlessly drive Progress / ActionComplete /
+    /// Error screens on the exact same framebuffer with zero reopen or flicker.
+    pub fn take_fb0_display(&mut self) -> Option<crate::fbdev::Fb0Display> {
+        #[cfg(target_os = "linux")]
+        {
+            self._guard.fb0_display.take()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+}
+
 /// Run the full interactive standalone early-boot `mzd-boot menu` on Linux hardware.
-/// `on_default_changed` is invoked live whenever the user presses `★` Favorites (`VIP 0x00b6`)
-/// so `boot-state.toml` persists atomically while keeping the menu open; returning `Err(msg)`
-/// logs loudly to `stderr`, reverts the star, and shows an inline amber notice!
+/// `on_default_changed` is invoked live whenever the user presses `★` Favorites (`VIP 0x00a9`)
+/// so `boot-state.toml` / `MZB1` persists atomically while keeping the menu open; returning
+/// `Err(msg)` logs loudly to `stderr`, reverts the star, and shows an inline amber notice!
 pub fn run_standalone_menu<F>(
     state: &mut MenuState,
     cfg: &StandaloneMenuConfig,
@@ -761,13 +794,28 @@ pub fn run_standalone_menu<F>(
 where
     F: FnMut(DefaultOsChoice) -> Result<(), String>,
 {
+    run_standalone_menu_with_fb0(state, cfg, None, on_default_changed)
+}
+
+/// Run the full interactive standalone menu while optionally reusing an already-open
+/// [`crate::fbdev::Fb0Display`] (used by Pure-Stock-3.0.35 Stage 2 for one continuous
+/// zero-flicker `/dev/fb0` session across menu, progress, complete, and error screens).
+pub fn run_standalone_menu_with_fb0<F>(
+    state: &mut MenuState,
+    cfg: &StandaloneMenuConfig,
+    existing_fb0: Option<crate::fbdev::Fb0Display>,
+    on_default_changed: F,
+) -> Result<StandaloneMenuOutcome, String>
+where
+    F: FnMut(DefaultOsChoice) -> Result<(), String>,
+{
     #[cfg(target_os = "linux")]
     {
-        linux_hw::run_standalone_menu_linux(state, cfg, on_default_changed)
+        linux_hw::run_standalone_menu_linux(state, cfg, existing_fb0, on_default_changed)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (state, cfg, on_default_changed);
+        let _ = (state, cfg, existing_fb0, on_default_changed);
         Err("standalone hardware menu requires Linux ARMv7 (use --dump-png or --stdin-keys on host)".to_string())
     }
 }
@@ -1443,6 +1491,77 @@ mod linux_hw {
     pub(super) struct StandaloneMenuGuard {
         usb_mount_dir: Option<PathBuf>,
         _drm_display: Option<DrmDumbDisplay>,
+        pub(super) fb0_display: Option<crate::fbdev::Fb0Display>,
+    }
+
+    enum StandaloneDisplay {
+        Drm(DrmDumbDisplay),
+        Fb0 {
+            display: crate::fbdev::Fb0Display,
+            modeset_at: Option<Instant>,
+        },
+    }
+
+    impl StandaloneDisplay {
+        fn open(
+            cfg: &StandaloneMenuConfig,
+            existing_fb0: Option<crate::fbdev::Fb0Display>,
+        ) -> Result<Self, String> {
+            match cfg.display_backend {
+                MenuDisplayBackend::Drm => {
+                    Ok(Self::Drm(DrmDumbDisplay::open(cfg.drm_device.as_deref())?))
+                }
+                MenuDisplayBackend::Fb0 => {
+                    let disp = match existing_fb0 {
+                        Some(d) if d.is_active() => d,
+                        _ => crate::fbdev::Fb0Display::open_best_effort(),
+                    };
+                    if !disp.is_active() {
+                        return Err(
+                            "failed to open /dev/fb0 for Stage 2 menu (device absent or unsupported geometry)"
+                                .to_string(),
+                        );
+                    }
+                    Ok(Self::Fb0 {
+                        display: disp,
+                        modeset_at: None,
+                    })
+                }
+            }
+        }
+
+        fn modeset_at(&self) -> Option<Instant> {
+            match self {
+                Self::Drm(d) => d.modeset_at(),
+                Self::Fb0 { modeset_at, .. } => *modeset_at,
+            }
+        }
+
+        fn present(
+            &mut self,
+            canvas: &Canvas,
+            wake_lvds_on_first_frame: bool,
+        ) -> Result<(), String> {
+            match self {
+                Self::Drm(d) => d.present(canvas, wake_lvds_on_first_frame),
+                Self::Fb0 {
+                    display,
+                    modeset_at,
+                } => {
+                    display.present_canvas(canvas);
+                    if wake_lvds_on_first_frame && modeset_at.is_none() {
+                        // Match silicon-proven Stock 3.0.35 IPU1/LDB clock settle + MAX9259
+                        // DO_LVDS_PWRDWN release + 50 ms GMSL lock before Pass 1 37 B wake.
+                        thread::sleep(Duration::from_millis(120));
+                        release_lvds_pwrdwn_gpio_best_effort();
+                        thread::sleep(Duration::from_millis(LVDS_GMSL_SETTLE_MS));
+                        wake_lvds_backlight_write_only(LVDS_BRIGHTNESS_WAKE_SAFE);
+                        *modeset_at = Some(Instant::now());
+                    }
+                    Ok(())
+                }
+            }
+        }
     }
 
     impl Drop for StandaloneMenuGuard {
@@ -1570,7 +1689,66 @@ mod linux_hw {
         }
     }
 
+    fn write_sysfs_gpio_out_best_effort(named_alias: &str, gpio: u32, high: bool) {
+        let val = if high { b"1\n" } else { b"0\n" };
+        let named_dir = PathBuf::from(format!("/sys/class/gpio/{named_alias}"));
+        if named_dir.join("value").exists() {
+            let _ = fs::write(
+                named_dir.join("direction"),
+                if high {
+                    b"high\n".as_slice()
+                } else {
+                    b"low\n".as_slice()
+                },
+            );
+            let _ = fs::write(named_dir.join("value"), val);
+            return;
+        }
+        let num_dir = PathBuf::from(format!("/sys/class/gpio/gpio{gpio}"));
+        if !num_dir.join("value").exists() {
+            let _ = fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
+        }
+        let _ = fs::write(num_dir.join("direction"), b"out\n");
+        let _ = fs::write(num_dir.join("value"), val);
+    }
+
+    fn release_lvds_pwrdwn_gpio_best_effort() {
+        write_sysfs_gpio_out_best_effort("DO_LVDS_PWRDWN", 148, true);
+    }
+
+    fn ensure_stock_wdi_disable_high_best_effort() {
+        write_sysfs_gpio_out_best_effort("Watchdog Disable", 87, true);
+    }
+
+    fn authorize_usb_devices_best_effort() {
+        let Ok(rd) = fs::read_dir("/sys/bus/usb/devices") else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            for fname in ["authorized_default", "authorized"] {
+                let p = dir.join(fname);
+                if p.exists()
+                    && fs::read_to_string(&p)
+                        .map(|s| s.trim() != "1")
+                        .unwrap_or(true)
+                {
+                    let _ = fs::write(&p, b"1\n");
+                }
+            }
+        }
+    }
+
     fn kick_hw_wdi() {
+        // Stock 3.0.35 pre-exports `gpio84` as `/sys/class/gpio/Watchdog Interrupt` with
+        // `direction_may_change=0` (where `direction` is read-only/absent while `value` is writable).
+        let named_val = Path::new("/sys/class/gpio/Watchdog Interrupt/value");
+        if named_val.exists() {
+            let _ = fs::write(named_val, b"1\n");
+            thread::sleep(Duration::from_micros(300));
+            let _ = fs::write(named_val, b"0\n");
+            return;
+        }
         let dir_path = format!("/sys/class/gpio/gpio{HW_WDI_GPIO}/direction");
         let val_path = format!("/sys/class/gpio/gpio{HW_WDI_GPIO}/value");
         if !Path::new(&val_path).exists() {
@@ -1800,20 +1978,27 @@ mod linux_hw {
                 let Ok(ctgt) = CString::new(self.mount_dir.to_string_lossy().as_bytes()) else {
                     continue;
                 };
-                let Ok(cfs) = CString::new("vfat") else {
-                    continue;
-                };
-                // SAFETY: Valid NUL-terminated strings; strictly read-only mount flags.
-                let rc = unsafe {
-                    mount(
-                        csrc.as_ptr(),
-                        ctgt.as_ptr(),
-                        cfs.as_ptr(),
-                        MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
-                        ptr::null(),
-                    )
-                };
-                if rc != 0 {
+                let mut mounted = false;
+                for fstype in ["vfat", "ext4"] {
+                    let Ok(cfs) = CString::new(fstype) else {
+                        continue;
+                    };
+                    // SAFETY: Valid NUL-terminated strings; strictly read-only mount flags.
+                    let rc = unsafe {
+                        mount(
+                            csrc.as_ptr(),
+                            ctgt.as_ptr(),
+                            cfs.as_ptr(),
+                            MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                            ptr::null(),
+                        )
+                    };
+                    if rc == 0 {
+                        mounted = true;
+                        break;
+                    }
+                }
+                if !mounted {
                     self.ignored_devs.push(dev);
                     continue;
                 }
@@ -2446,6 +2631,7 @@ mod linux_hw {
     pub(super) fn run_standalone_menu_linux<F>(
         state: &mut MenuState,
         cfg: &StandaloneMenuConfig,
+        existing_fb0: Option<crate::fbdev::Fb0Display>,
         mut on_default_changed: F,
     ) -> Result<StandaloneMenuOutcome, String>
     where
@@ -2453,6 +2639,10 @@ mod linux_hw {
     {
         ensure_gpio_input(VIP_IRQ_GPIO);
         ensure_gpio_input(REVERSE_GPIO);
+        if cfg.display_backend == MenuDisplayBackend::Fb0 {
+            ensure_stock_wdi_disable_high_best_effort();
+            authorize_usb_devices_best_effort();
+        }
 
         // Open VIP SPI + kick DO_WDI BEFORE any USB settle wait or DRM modeset so warm-Stock
         // active-mode (~7 s) watchdog stays continuously fed from t=0!
@@ -2587,13 +2777,16 @@ mod linux_hw {
             }
         }
 
-        let mut disp = DrmDumbDisplay::open(cfg.drm_device.as_deref())?;
+        let mut disp = StandaloneDisplay::open(cfg, existing_fb0)?;
         let mut canvas = Canvas::new();
         render_menu(state, &mut canvas);
-        disp.present(&canvas, true)?; // Standalone cold-boot: 50 ms GMSL settle + 37 B write-only LVDS wake at ~45%!
+        let wake_lvds = !cfg.lvds_already_awake;
+        disp.present(&canvas, wake_lvds)?;
         let mut last_sent_brightness: u16 = LVDS_BRIGHTNESS_WAKE_SAFE;
         let mut lvds_wake_retry = LvdsWakeRetry::new();
-        lvds_wake_retry.arm(disp.modeset_at().unwrap_or_else(Instant::now));
+        if wake_lvds {
+            lvds_wake_retry.arm(disp.modeset_at().unwrap_or_else(Instant::now));
+        }
 
         // Strictly opt-in HIL/bench serial stdin input (`--bench-stdin`, ONLY passed by init when
         // `/proc/cmdline` contains `mzd.bench=1`). On every production boot (`bench_stdin == false`),
@@ -2632,6 +2825,9 @@ mod linux_hw {
                 wake_lvds_backlight_write_only(last_sent_brightness);
             }
             if now.saturating_duration_since(last_usb) >= Duration::from_millis(250) {
+                if cfg.display_backend == MenuDisplayBackend::Fb0 {
+                    authorize_usb_devices_best_effort();
+                }
                 if !watched_media_removed {
                     if let Some(ref disk) = watched_disk {
                         if !Path::new(&format!("/sys/block/{disk}")).exists() {
@@ -2687,9 +2883,9 @@ mod linux_hw {
                 }
                 if act != MenuAction::None {
                     let keep_usb = matches!(act, MenuAction::TryUsb(_) | MenuAction::InstallUsb(_));
-                    let keep_drm =
+                    let keep_progress_display =
                         matches!(act, MenuAction::InstallUsb(_) | MenuAction::UninstallStock);
-                    if keep_drm {
+                    if keep_progress_display {
                         render_menu(state, &mut canvas);
                         let _ = disp.present(&canvas, false);
                     }
@@ -2701,17 +2897,35 @@ mod linux_hw {
                     } else {
                         (None, None)
                     };
-                    let drm_guard = if keep_drm {
-                        Some(disp)
-                    } else {
-                        if matches!(
-                            act,
-                            MenuAction::BootStock | MenuAction::TryUsb(_) | MenuAction::Restart
-                        ) {
-                            blank_lvds_backlight_write_only_linux();
+                    let (drm_guard, fb0_guard) = match disp {
+                        StandaloneDisplay::Drm(drm) => {
+                            if keep_progress_display {
+                                (Some(drm), None)
+                            } else {
+                                if matches!(
+                                    act,
+                                    MenuAction::BootStock
+                                        | MenuAction::TryUsb(_)
+                                        | MenuAction::Restart
+                                ) {
+                                    blank_lvds_backlight_write_only_linux();
+                                }
+                                drop(drm);
+                                (None, None)
+                            }
                         }
-                        drop(disp);
-                        None
+                        StandaloneDisplay::Fb0 { display, .. } => {
+                            if matches!(
+                                act,
+                                MenuAction::BootStock
+                                    | MenuAction::BootInstalled
+                                    | MenuAction::TryUsb(_)
+                                    | MenuAction::Restart
+                            ) {
+                                blank_lvds_backlight_write_only_linux();
+                            }
+                            (None, Some(display))
+                        }
                     };
                     let scratch_dev = scratch_scanner.active_dev().map(PathBuf::from);
                     return Ok(StandaloneMenuOutcome {
@@ -2722,6 +2936,7 @@ mod linux_hw {
                         _guard: StandaloneMenuGuard {
                             usb_mount_dir,
                             _drm_display: drm_guard,
+                            fb0_display: fb0_guard,
                         },
                     });
                 }

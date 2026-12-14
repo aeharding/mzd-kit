@@ -65,6 +65,7 @@ fn main() -> ExitCode {
         "path-a-install" => cmd_path_a_install(&args[1..]),
         "path-a-swap" => cmd_path_a_swap(&args[1..]),
         "path-a-uninstall" => cmd_path_a_uninstall(&args[1..]),
+        "stage2-menu" => cmd_stage2_menu(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
             print_usage();
@@ -110,7 +111,10 @@ USAGE:
   option-a2-ffx00 path-a-uninstall --target <FFX00> --mbr-dev <MMCBLK0> --p1-dev <P1_DEV> --p1-dir <DIR>
                             --p3-dir <DIR> --scratch-dir <DIR> --os-name <NAME> [--boot1 <PATH>]
                             [--stock-toob-fallback <FILE>] [--min-scratch-bytes <N>] [--progress-file <PATH>]
-                            [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]"
+                            [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
+  option-a2-ffx00 stage2-menu [--initial-screen menu|confirm-install|confirm-restore|recovery]
+                            [--p3-dir <DIR>] [--data-dir <DIR>] [--target <FFX00>] [--boot1 <PATH>]
+                            [--carrier-bin <PATH>] [--kexec-module <PATH>] [--bench-stdin] [--dry-run]"
     );
 }
 
@@ -1837,6 +1841,119 @@ fn cmd_path_a_uninstall(args: &[String]) -> i32 {
             eprintln!("PATH_A_UNINSTALL_FAIL: {e}");
             2
         }
+    }
+}
+
+fn cmd_stage2_menu(args: &[String]) -> i32 {
+    use option_a2_ffx00::stage2_menu::{
+        BootStateTomlStore, Stage2InitialScreen, Stage2SessionConfig, build_initial_menu_state,
+    };
+
+    let mut initial_screen = Stage2InitialScreen::Menu;
+    let mut p3_dir = PathBuf::from("/tmp/mzd-p3");
+    let mut data_dir = PathBuf::from("/tmp/mzd-data");
+    let mut ffx00_path = PathBuf::from("/dev/ffx00");
+    let mut boot1_path: Option<PathBuf> = None;
+    let mut carrier_bin = PathBuf::from("/bin/mzd-carrier");
+    let mut kexec_module = PathBuf::from("/lib/mzd-boot/oc_kexec_jump.ko");
+    let mut bench_stdin = false;
+    let mut dry_run = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let step: Result<(), String> = (|| {
+            match args[i].as_str() {
+                "--initial-screen" => {
+                    let raw = next_val(args, &mut i, "--initial-screen")?;
+                    initial_screen = Stage2InitialScreen::parse(&raw).ok_or_else(|| {
+                        format!(
+                            "invalid --initial-screen `{raw}` (expected menu|confirm-install|confirm-restore|recovery)"
+                        )
+                    })?;
+                }
+                "--p3-dir" => p3_dir = PathBuf::from(next_val(args, &mut i, "--p3-dir")?),
+                "--data-dir" => data_dir = PathBuf::from(next_val(args, &mut i, "--data-dir")?),
+                "--target" => ffx00_path = PathBuf::from(next_val(args, &mut i, "--target")?),
+                "--boot1" => boot1_path = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?)),
+                "--carrier-bin" => {
+                    carrier_bin = PathBuf::from(next_val(args, &mut i, "--carrier-bin")?);
+                }
+                "--kexec-module" => {
+                    kexec_module = PathBuf::from(next_val(args, &mut i, "--kexec-module")?);
+                }
+                "--bench-stdin" => bench_stdin = true,
+                "--dry-run" => dry_run = true,
+                other => return Err(format!("unknown argument `{other}`")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = step {
+            eprintln!("STAGE2_MENU_FAIL: {e}");
+            return 1;
+        }
+        i += 1;
+    }
+
+    let cfg = Stage2SessionConfig {
+        initial_screen,
+        bench_stdin,
+        ..Stage2SessionConfig::default()
+    };
+    let mut store = BootStateTomlStore::new(&data_dir, !dry_run);
+
+    if dry_run {
+        let state = build_initial_menu_state(&store, &cfg);
+        println!(
+            "STAGE2_MENU_DRY_RUN_OK: initial_screen={} installed={} first_time={} default_os={:?} bench_stdin={}",
+            initial_screen.as_str(),
+            state.installed_name,
+            usize::from(state.is_first_time_install),
+            state.default_os,
+            usize::from(bench_stdin),
+        );
+        return 0;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use option_a2_ffx00::stage2_menu::linux_stage2::{LinuxStage2Hardware, LinuxStage2Paths};
+        use option_a2_ffx00::stage2_menu::run_stage2_session;
+
+        let paths = LinuxStage2Paths {
+            ffx00_path,
+            boot1_path,
+            p3_dir,
+            data_dir,
+            carrier_bin,
+            kexec_module,
+            ..LinuxStage2Paths::default()
+        };
+        let mut hw = LinuxStage2Hardware::new(paths, cfg.clone(), None, false);
+        match run_stage2_session(&cfg, &mut store, &mut hw) {
+            Ok(reason) => {
+                println!("STAGE2_MENU_OK: exit={reason:?}");
+                0
+            }
+            Err(e) => {
+                eprintln!("STAGE2_MENU_FAIL: {e}");
+                2
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (
+            &mut store,
+            p3_dir,
+            ffx00_path,
+            boot1_path,
+            carrier_bin,
+            kexec_module,
+        );
+        eprintln!(
+            "STAGE2_MENU_FAIL: live /dev/fb0 Stage 2 menu requires Linux ARMv7 (pass --dry-run on host)"
+        );
+        2
     }
 }
 

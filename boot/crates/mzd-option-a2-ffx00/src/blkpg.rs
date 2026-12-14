@@ -70,23 +70,31 @@ fn decode_mbr_lba(entry: &[u8]) -> (u64, u64) {
     (start, count)
 }
 
-/// Update ONLY `mmcblk0p1` and `mmcblk0p3` partition geometry in the live kernel via
-/// `BLKPG_DEL_PARTITION` + `BLKPG_ADD_PARTITION` without disturbing mounted `/dev/mmcblk0p2`.
-/// Returns `(p1_sectors, p3_sectors)` synced to the kernel.
-pub fn sync_p1_p3_from_mbr(file: &File, mbr: &[u8; 512]) -> Result<(u64, u64), OptionA2Error> {
+/// Update ONLY `mmcblk0p1`, `mmcblk0p3`, and `mmcblk0p4` partition geometry in the live kernel
+/// via `BLKPG_DEL_PARTITION` + `BLKPG_ADD_PARTITION` without disturbing mounted `/dev/mmcblk0p2`.
+/// Returns `(p1_sectors, p3_sectors, p4_sectors)` synced to the kernel.
+pub fn sync_p1_p3_p4_from_mbr(
+    file: &File,
+    mbr: &[u8; 512],
+) -> Result<(u64, u64, u64), OptionA2Error> {
     let (p1_start, p1_count) = decode_mbr_lba(&mbr[446..462]);
     let (p3_start, p3_count) = decode_mbr_lba(&mbr[478..494]);
+    let (p4_start, p4_count) = decode_mbr_lba(&mbr[494..510]);
     if p1_count == 0 {
         return Err(OptionA2Error::SafetyInterlock(
             "refusing BLKPG sync with empty MBR p1".to_string(),
         ));
     }
 
-    // Remove stale p3 (ignore ONLY ENXIO when p3 did not exist before install; fail closed on EBUSY/etc.)
-    if blkpg_op(file, BLKPG_DEL_PARTITION, 3, 0, 0) != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(ENXIO_ERRNO) {
-            return Err(OptionA2Error::Io(format!("BLKPG_DEL_PARTITION(p3): {err}")));
+    // Remove stale p4 and p3 (ignore ONLY ENXIO when absent; fail closed on EBUSY/etc.)
+    for pno in [4i32, 3i32] {
+        if blkpg_op(file, BLKPG_DEL_PARTITION, pno, 0, 0) != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ENXIO_ERRNO) {
+                return Err(OptionA2Error::Io(format!(
+                    "BLKPG_DEL_PARTITION(p{pno}): {err}"
+                )));
+            }
         }
     }
 
@@ -120,5 +128,24 @@ pub fn sync_p1_p3_from_mbr(file: &File, mbr: &[u8; 512]) -> Result<(u64, u64), O
             )));
         }
     }
-    Ok((p1_count, p3_count))
+
+    if p4_count > 0 {
+        let p4_start_b = i64::try_from(p4_start.saturating_mul(512))
+            .map_err(|_| OptionA2Error::InvalidInput("p4 start overflow".to_string()))?;
+        let p4_len_b = i64::try_from(p4_count.saturating_mul(512))
+            .map_err(|_| OptionA2Error::InvalidInput("p4 len overflow".to_string()))?;
+        if blkpg_op(file, BLKPG_ADD_PARTITION, 4, p4_start_b, p4_len_b) != 0 {
+            return Err(OptionA2Error::Io(format!(
+                "BLKPG_ADD_PARTITION(p4): {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok((p1_count, p3_count, p4_count))
+}
+
+/// Backwards-compatible wrapper over [`sync_p1_p3_p4_from_mbr`] returning `(p1_sectors, p3_sectors)`.
+pub fn sync_p1_p3_from_mbr(file: &File, mbr: &[u8; 512]) -> Result<(u64, u64), OptionA2Error> {
+    let (p1, p3, _p4) = sync_p1_p3_p4_from_mbr(file, mbr)?;
+    Ok((p1, p3))
 }

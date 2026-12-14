@@ -137,6 +137,16 @@ pub enum FlashHelperConfig {
         boot1_path: Option<PathBuf>,
         expected_stock_sha256: Option<Digest>,
     },
+    /// Pure-Stock-3.0.35 Stage 2 interactive `mzd-boot` menu session on `/dev/fb0` (`#37`).
+    Stage2Menu {
+        initial_screen: crate::stage2_menu::Stage2InitialScreen,
+        factory_sector0_path: Option<PathBuf>,
+        boot1_path: Option<PathBuf>,
+        expected_stock_sha256: Option<Digest>,
+        carrier_bin_path: Option<PathBuf>,
+        kexec_module_path: Option<PathBuf>,
+        bench_stdin: bool,
+    },
 }
 
 /// Outcome summary returned by [`execute_flash_helper_action`].
@@ -217,6 +227,11 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
     let mut expected_initramfs_sha256: Option<Digest> = None;
     let mut cmdline = DEFAULT_LINUX7_CMDLINE.to_string();
     let mut embed_stock_cpio = true;
+    let mut initial_screen = crate::stage2_menu::Stage2InitialScreen::Menu;
+    let mut carrier_bin_path: Option<PathBuf> = None;
+    let mut kexec_module_path: Option<PathBuf> = None;
+    let mut bench_stdin = false;
+    let mut factory_sector0_explicit = false;
 
     for (line_idx, raw_line) in raw.lines().enumerate() {
         let line = raw_line.trim();
@@ -240,6 +255,7 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
                     ));
                 }
                 factory_sector0 = PathBuf::from(val);
+                factory_sector0_explicit = true;
             }
             "GL_FH_RESTORE_ERASED_FILL" => {
                 restore_erased_fill = parse_bool01(val, key)?;
@@ -337,6 +353,27 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
                         "GL_FH_EMBED_STOCK=0 is forbidden: Split-TOOB updates MUST preserve embedded Stock 3.0.35".to_string(),
                     ));
                 }
+            }
+            "GL_FH_INITIAL_SCREEN" => {
+                initial_screen =
+                    crate::stage2_menu::Stage2InitialScreen::parse(val).ok_or_else(|| {
+                        OptionA2Error::InvalidInput(format!(
+                            "invalid GL_FH_INITIAL_SCREEN `{val}` (expected menu, confirm-install, confirm-restore, or recovery)"
+                        ))
+                    })?;
+            }
+            "GL_FH_CARRIER_BIN" => {
+                if !val.is_empty() {
+                    carrier_bin_path = Some(PathBuf::from(val));
+                }
+            }
+            "GL_FH_KEXEC_MODULE" => {
+                if !val.is_empty() {
+                    kexec_module_path = Some(PathBuf::from(val));
+                }
+            }
+            "GL_FH_BENCH_STDIN" => {
+                bench_stdin = parse_bool01(val, key)?;
             }
             other => {
                 return Err(OptionA2Error::InvalidInput(format!(
@@ -441,8 +478,17 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
             boot1_path,
             expected_stock_sha256,
         }),
+        Some("stage2-menu") => Ok(FlashHelperConfig::Stage2Menu {
+            initial_screen,
+            factory_sector0_path: factory_sector0_explicit.then_some(factory_sector0),
+            boot1_path,
+            expected_stock_sha256,
+            carrier_bin_path,
+            kexec_module_path,
+            bench_stdin,
+        }),
         Some(other) => Err(OptionA2Error::InvalidInput(format!(
-            "unsupported GL_FH_ACTION `{other}` (expected uninstall, update, path-a-install, or path-a-uninstall)"
+            "unsupported GL_FH_ACTION `{other}` (expected uninstall, update, path-a-install, path-a-uninstall, or stage2-menu)"
         ))),
         None => Err(OptionA2Error::InvalidInput(
             "action.env missing GL_FH_ACTION".to_string(),
@@ -615,16 +661,18 @@ pub fn execute_flash_helper_action(
                 })
             }
         }
-        FlashHelperConfig::PathAInstall { .. } | FlashHelperConfig::PathAUninstall { .. } => {
+        FlashHelperConfig::PathAInstall { .. }
+        | FlashHelperConfig::PathAUninstall { .. }
+        | FlashHelperConfig::Stage2Menu { .. } => {
             Err(OptionA2Error::SafetyInterlock(
-                "Path A actions must execute via PID-1 flash-helper or `option-a2-ffx00 path-a-{install,uninstall}`".to_string(),
+                "Path A and Stage 2 menu actions must execute via PID-1 flash-helper or `option-a2-ffx00 {path-a-install,path-a-uninstall,stage2-menu}`".to_string(),
             ))
         }
     }
 }
 
 /// Return `true` iff this process was invoked directly as Stock 3.0.35 PID 1 via
-/// `rdinit=/gl-flash-helper` (basename `gl-flash-helper` AND Linux `getpid() == 1`).
+/// `rdinit=/gl-flash-helper` or `rdinit=/mzd-boot` (Linux `getpid() == 1`).
 pub fn should_auto_run_pid1(argv0: Option<&str>) -> bool {
     let Some(a0) = argv0 else {
         return false;
@@ -633,7 +681,7 @@ pub fn should_auto_run_pid1(argv0: Option<&str>) -> bool {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if base != "gl-flash-helper" {
+    if base != "gl-flash-helper" && base != "mzd-boot" {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -960,7 +1008,8 @@ pub fn needs_mmc_modules(cfg: &FlashHelperConfig) -> bool {
     match cfg {
         FlashHelperConfig::PathAInstall { .. }
         | FlashHelperConfig::PathAUninstall { .. }
-        | FlashHelperConfig::Update { .. } => true,
+        | FlashHelperConfig::Update { .. }
+        | FlashHelperConfig::Stage2Menu { .. } => true,
         FlashHelperConfig::Uninstall { scrub_boot1, .. } => *scrub_boot1,
     }
 }
@@ -1016,7 +1065,8 @@ pub fn requires_vip_keepalive(cfg: &FlashHelperConfig) -> bool {
     match cfg {
         FlashHelperConfig::Update { .. }
         | FlashHelperConfig::PathAInstall { .. }
-        | FlashHelperConfig::PathAUninstall { .. } => true,
+        | FlashHelperConfig::PathAUninstall { .. }
+        | FlashHelperConfig::Stage2Menu { .. } => true,
         FlashHelperConfig::Uninstall {
             restore_erased_fill,
             ..
@@ -1527,14 +1577,30 @@ pub fn run_as_pid1() -> ! {
     println!("GL_FLASH_HELPER_START: pid=1");
 
     // Parse and validate action.env up front before mounting/loading extra modules.
-    let cfg = match load_action_env(Path::new(DEFAULT_ACTION_ENV_PATH)) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("GL_FLASH_HELPER_FAIL: {e}");
-            linux_sys::sync_and_reboot();
+    // When invoked as `rdinit=/mzd-boot` without `/gl-fh/action.env`, enter interactive Pure-Stock
+    // Stage 2 `mzd-boot` menu directly!
+    let action_env_path = Path::new(DEFAULT_ACTION_ENV_PATH);
+    let cfg = if action_env_path.exists() {
+        match load_action_env(action_env_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("GL_FLASH_HELPER_FAIL: {e}");
+                linux_sys::sync_and_reboot();
+            }
+        }
+    } else {
+        FlashHelperConfig::Stage2Menu {
+            initial_screen: crate::stage2_menu::Stage2InitialScreen::Menu,
+            factory_sector0_path: None,
+            boot1_path: None,
+            expected_stock_sha256: None,
+            carrier_bin_path: None,
+            kexec_module_path: None,
+            bench_stdin: false,
         }
     };
 
+    let is_stage2_menu = matches!(&cfg, FlashHelperConfig::Stage2Menu { .. });
     let (fb_kind, fb_os_name) = match &cfg {
         FlashHelperConfig::Uninstall { os_name, .. }
         | FlashHelperConfig::PathAUninstall { os_name, .. } => {
@@ -1544,26 +1610,28 @@ pub fn run_as_pid1() -> ! {
         | FlashHelperConfig::PathAInstall { os_name, .. } => {
             (FbProgressKind::Installing, os_name.as_str())
         }
+        FlashHelperConfig::Stage2Menu { .. } => (FbProgressKind::Installing, "mzd-boot"),
     };
     let is_path_a = matches!(
         &cfg,
         FlashHelperConfig::PathAInstall { .. } | FlashHelperConfig::PathAUninstall { .. }
     );
+    let need_storage_mods = is_path_a || is_stage2_menu;
     let need_mmc = needs_mmc_modules(&cfg);
 
     // Match Stock `/init` (`0x8c1c`): trigger deferred platform device init before loading FlashFX.
     let _ = std::fs::write("/proc/deferred_init", b"1");
 
-    // Raise Stock 3.0.35 USB hub VBUS power rails early when Path A needs USB scratch media
-    // (`kexec_stock_shim.S` deliberately drops DO_HOST1_PWR/DO_OTG_PWR=0 to reset hubs).
-    if is_path_a {
+    // Raise Stock 3.0.35 USB hub VBUS power rails early when Path A or Stage 2 menu needs USB media
+    // (`kexec_stock_shim.S` / `oc_kexec_jump_tramp.S` drops DO_HOST1_PWR/DO_OTG_PWR=0 to reset hubs).
+    if need_storage_mods {
         linux_sys::enable_usb_hub_power_best_effort();
     }
 
-    // Open & unblank `/dev/fb0` and blit the calm initial 0% "Preparing" frame BEFORE releasing
-    // MAX9259 `gpio148` (`DO_LVDS_PWRDWN`) and sending the 37 B `/dev/ttymxc0` LVDS wake/PWM
-    // sequence so the IPU/LDB pixel clock is already locked and the progress layout matches Linux 7
-    // DRM 1:1 (zero 22% -> 25% -> 9% jump or layout shift!).
+    // Open & unblank `/dev/fb0`. For batch flash-helper actions, immediately blit 0% "Preparing"
+    // and wake MAX9259 LVDS; for interactive Stage 2 Menu, let the menu paint its exact first
+    // screen (MainMenu / ConfirmInstall / Recovery) BEFORE waking MAX9259 LVDS so the driver sees
+    // zero intermediate flash!
     let _ = linux_sys::wait_char_dev(
         Path::new("/dev/fb0"),
         "/sys/class/graphics/fb0/dev",
@@ -1575,22 +1643,21 @@ pub fn run_as_pid1() -> ! {
         "GL_FLASH_HELPER_FB0: {}",
         if fb_prog.is_active() { "ok" } else { "none" }
     );
-    fb_prog.present_detailed(&crate::fb_progress::FbProgressSpec {
-        kind: fb_kind,
-        os_name: fb_os_name,
-        pct: 0,
-        step_label: "Preparing",
-        eta_label: None,
-        multi_minute_p1_copy: is_path_a,
-        done: false,
-    });
-    // Give i.MX6Q IPU1 DI0 + LDB pixel clock a brief settle window after forced `mxcfb_set_par`
-    // modeset + first-frame blit so MAX9259 locks cleanly before backlight wake (eliminates LVDS
-    // snow when kexec'd from a headless Linux 7 handoff).
-    if fb_prog.is_active() {
-        std::thread::sleep(Duration::from_millis(120));
+    if !is_stage2_menu {
+        fb_prog.present_detailed(&crate::fb_progress::FbProgressSpec {
+            kind: fb_kind,
+            os_name: fb_os_name,
+            pct: 0,
+            step_label: "Preparing",
+            eta_label: None,
+            multi_minute_p1_copy: is_path_a,
+            done: false,
+        });
+        if fb_prog.is_active() {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        linux_sys::wake_lvds_display_best_effort();
     }
-    linux_sys::wake_lvds_display_best_effort();
 
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .ok()
@@ -1605,6 +1672,9 @@ pub fn run_as_pid1() -> ! {
         if let Err(e) = linux_sys::insmod_file(mpath) {
             let err_msg = format!("insmod {}: {e}", mpath.display());
             eprintln!("GL_FLASH_HELPER_FAIL: {err_msg}");
+            if is_stage2_menu {
+                linux_sys::wake_lvds_display_best_effort();
+            }
             let copy = crate::fb_progress::classify_pid1_error(fb_kind, &err_msg, false);
             linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy);
         }
@@ -1621,6 +1691,9 @@ pub fn run_as_pid1() -> ! {
     ) {
         let err_msg = "/dev/ffx00 did not appear within 5 s";
         eprintln!("GL_FLASH_HELPER_FAIL: {err_msg}");
+        if is_stage2_menu {
+            linux_sys::wake_lvds_display_best_effort();
+        }
         let copy = crate::fb_progress::classify_pid1_error(fb_kind, err_msg, false);
         linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy);
     }
@@ -1633,15 +1706,44 @@ pub fn run_as_pid1() -> ! {
     //            unconditionally unmount `/newroot` BEFORE any `/dev/ffx00` write!
     let need_vip = requires_vip_keepalive(&cfg);
     let vip_guard = match linux_sys::load_stock_modules_and_start_vip(
-        &release, need_mmc, is_path_a, need_vip,
+        &release,
+        need_mmc,
+        need_storage_mods,
+        need_vip,
     ) {
         Ok(g) => g,
         Err((maybe_guard, e)) => {
             eprintln!("GL_FLASH_HELPER_FAIL: {e}");
+            if is_stage2_menu {
+                linux_sys::wake_lvds_display_best_effort();
+            }
             let copy = crate::fb_progress::classify_pid1_error(fb_kind, &e, false);
             linux_sys::wait_error_and_reboot(&mut fb_prog, maybe_guard, &copy);
         }
     };
+
+    if let FlashHelperConfig::Stage2Menu {
+        initial_screen,
+        factory_sector0_path,
+        boot1_path,
+        expected_stock_sha256,
+        carrier_bin_path,
+        kexec_module_path,
+        bench_stdin,
+    } = cfg
+    {
+        linux_sys::run_pid1_stage2_menu(
+            fb_prog,
+            vip_guard,
+            initial_screen,
+            factory_sector0_path,
+            boot1_path,
+            expected_stock_sha256,
+            carrier_bin_path,
+            kexec_module_path,
+            bench_stdin,
+        );
+    }
 
     let auth = WriteSafetyAuth {
         allow_regular_file: false,
@@ -1708,7 +1810,7 @@ pub fn run_as_pid1() -> ! {
 }
 
 #[cfg(target_os = "linux")]
-mod linux_sys {
+pub(crate) mod linux_sys {
     use super::{
         DEFAULT_BOOT1_DEVICE, DiskGeometry, Fb0ProgressPresenter, FbProgressKind,
         FlashHelperConfig, FlashHelperExecReport, HW_WDI_ALIAS, HW_WDI_DISABLE_ALIAS,
@@ -1852,7 +1954,7 @@ mod linux_sys {
         v as c_ulong
     }
 
-    pub(super) fn mount_fs(
+    pub(crate) fn mount_fs(
         source: &str,
         target: &str,
         fstype: &str,
@@ -1887,7 +1989,7 @@ mod linux_sys {
         }
     }
 
-    fn umount_path(target: &str) {
+    pub(crate) fn umount_path(target: &str) {
         let Ok(c_tgt) = CString::new(target) else {
             return;
         };
@@ -1914,7 +2016,7 @@ mod linux_sys {
         Some((maj_s.parse::<u32>().ok()?, min_s.parse::<u32>().ok()?))
     }
 
-    pub(super) fn wait_block_dev(
+    pub(crate) fn wait_block_dev(
         dev_path: &Path,
         sysfs_dev_path: &str,
         attempts: usize,
@@ -2777,7 +2879,7 @@ mod linux_sys {
         ))
     }
 
-    pub(super) fn sync_all_filesystems() {
+    pub(crate) fn sync_all_filesystems() {
         // SAFETY: POSIX `sync(2)` takes no arguments and synchronously flushes all dirty kernel
         // VFS superblocks, FAT32 directory/FAT tables, and block-layer buffers.
         unsafe {
@@ -2785,7 +2887,7 @@ mod linux_sys {
         }
     }
 
-    struct Pid1PathAOps<'a> {
+    pub(crate) struct Pid1PathAOps<'a> {
         scratch_dev: PathBuf,
         p1_dir: PathBuf,
         p3_dir: PathBuf,
@@ -2796,6 +2898,34 @@ mod linux_sys {
         fb_kind: FbProgressKind,
         os_name: String,
         progress_throttle: ProgressEmitThrottle,
+    }
+
+    impl<'a> Pid1PathAOps<'a> {
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn new(
+            scratch_dev: PathBuf,
+            p1_dir: PathBuf,
+            p3_dir: PathBuf,
+            ffx00_path: PathBuf,
+            boot1_path: Option<PathBuf>,
+            auth: WriteSafetyAuth,
+            fb_prog: &'a mut Fb0ProgressPresenter,
+            fb_kind: FbProgressKind,
+            os_name: String,
+        ) -> Self {
+            Self {
+                scratch_dev,
+                p1_dir,
+                p3_dir,
+                ffx00_path,
+                boot1_path,
+                auth,
+                fb_prog,
+                fb_kind,
+                os_name,
+                progress_throttle: ProgressEmitThrottle::new(),
+            }
+        }
     }
 
     impl PathAOps for Pid1PathAOps<'_> {
@@ -2820,6 +2950,8 @@ mod linux_sys {
             let p3_str = self.p3_dir.to_string_lossy().to_string();
             umount_strict(&p1_str, "pid1-pre-mbr-p1")?;
             umount_strict(&p3_str, "pid1-pre-mbr-p3")?;
+            umount_strict("/tmp/mzd-data", "pid1-pre-mbr-data")?;
+            umount_strict("/tmp/mzd-p4", "pid1-pre-mbr-p4")?;
 
             let f = OpenOptions::new()
                 .read(true)
@@ -2839,7 +2971,7 @@ mod linux_sys {
                     "512-byte MBR readback mismatch after PID-1 write".to_string(),
                 ));
             }
-            let (_p1_sec, p3_sec) = blkpg::sync_p1_p3_from_mbr(&f, mbr)?;
+            let (_p1_sec, p3_sec, p4_sec) = blkpg::sync_p1_p3_p4_from_mbr(&f, mbr)?;
             drop(f);
 
             if !wait_block_dev(
@@ -2862,6 +2994,18 @@ mod linux_sys {
             {
                 return Err(OptionA2Error::Io(
                     "/dev/mmcblk0p3 did not appear after BLKPG sync".to_string(),
+                ));
+            }
+            if p4_sec > 0
+                && !wait_block_dev(
+                    Path::new("/dev/mmcblk0p4"),
+                    "/sys/block/mmcblk0/mmcblk0p4/dev",
+                    30,
+                    Duration::from_millis(100),
+                )
+            {
+                return Err(OptionA2Error::Io(
+                    "/dev/mmcblk0p4 did not appear after BLKPG sync".to_string(),
                 ));
             }
             Ok(())
@@ -3510,7 +3654,7 @@ mod linux_sys {
     /// Background Renesas VIP SPI + `DO_WDI` keepalive guard (joined cleanly before reboot).
     /// Also tracks Commander `OK` (`0x009e`/`0x00ab`) edge presses so post-install Complete and
     /// Error screens wait safely for user confirmation without starving the 20 s VIP watchdog.
-    pub(super) struct VipKeepaliveGuard {
+    pub(crate) struct VipKeepaliveGuard {
         stop: Arc<AtomicBool>,
         ok_presses: Arc<AtomicU32>,
         handle: Option<std::thread::JoinHandle<VipKeepaliveStats>>,
@@ -3521,7 +3665,7 @@ mod linux_sys {
             self.ok_presses.load(Ordering::Acquire)
         }
 
-        pub(super) fn start() -> Result<Self, String> {
+        pub(crate) fn start() -> Result<Self, String> {
             validate_vip_spi_dev(VIP_SPI_DEV).map_err(|e| e.to_string())?;
             let sym = std::fs::symlink_metadata(VIP_SPI_DEV)
                 .map_err(|e| format!("lstat {VIP_SPI_DEV}: {e}"))?;
@@ -3665,7 +3809,7 @@ mod linux_sys {
             })
         }
 
-        pub(super) fn stop_and_join(mut self) -> VipKeepaliveStats {
+        pub(crate) fn stop_and_join(mut self) -> VipKeepaliveStats {
             self.stop.store(true, Ordering::Release);
             if let Some(h) = self.handle.take() {
                 h.join().unwrap_or_default()
@@ -3750,7 +3894,7 @@ mod linux_sys {
         Err(format!("SYS_init_module failed: {err}"))
     }
 
-    pub(super) fn sync_and_reboot() -> ! {
+    pub(crate) fn sync_and_reboot() -> ! {
         // SAFETY: Standard Linux sync() + reboot(LINUX_REBOOT_CMD_RESTART) as PID 1.
         unsafe {
             sync();
@@ -3764,5 +3908,111 @@ mod linux_sys {
         loop {
             std::thread::sleep(Duration::from_secs(10));
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_pid1_stage2_menu(
+        fb_prog: Fb0ProgressPresenter,
+        vip_guard: Option<VipKeepaliveGuard>,
+        initial_screen: crate::stage2_menu::Stage2InitialScreen,
+        factory_sector0_path: Option<PathBuf>,
+        boot1_path: Option<PathBuf>,
+        expected_stock_sha256: Option<crate::sha256::Digest>,
+        carrier_bin_path: Option<PathBuf>,
+        kexec_module_path: Option<PathBuf>,
+        bench_stdin_cfg: bool,
+    ) -> ! {
+        use crate::stage2_menu::linux_stage2::{LinuxStage2Hardware, LinuxStage2Paths};
+        use crate::stage2_menu::{
+            BootStateTomlStore, Stage2SessionConfig, run_stage2_session, select_stage2_os_data_dev,
+        };
+
+        let _ = wait_block_dev(
+            Path::new("/dev/mmcblk0"),
+            "/sys/block/mmcblk0/dev",
+            50,
+            Duration::from_millis(100),
+        );
+        let has_p4 = wait_block_dev(
+            Path::new("/dev/mmcblk0p4"),
+            "/sys/block/mmcblk0/mmcblk0p4/dev",
+            10,
+            Duration::from_millis(50),
+        );
+        let has_p3 = wait_block_dev(
+            Path::new("/dev/mmcblk0p3"),
+            "/sys/block/mmcblk0/mmcblk0p3/dev",
+            10,
+            Duration::from_millis(50),
+        );
+        let has_boot1 = wait_block_dev(
+            Path::new(DEFAULT_BOOT1_DEVICE),
+            "/sys/block/mmcblk0boot1/dev",
+            10,
+            Duration::from_millis(50),
+        );
+
+        let p3_dir = PathBuf::from("/tmp/mzd-p3");
+        let data_dir = PathBuf::from("/tmp/mzd-data");
+        let _ = std::fs::create_dir_all(&p3_dir);
+        let _ = std::fs::create_dir_all(&data_dir);
+
+        if let Some(data_dev) = select_stage2_os_data_dev(has_p4, has_p3) {
+            let data_str = data_dir.to_string_lossy().to_string();
+            if let Err(e) = mount_fs(data_dev, &data_str, "ext4", MS_NOATIME, "") {
+                eprintln!("STAGE2_MOUNT_DATA_WARN: mount {data_dev} -> {data_str}: {e}");
+            }
+            if has_p4 && has_p3 {
+                let p3_str = p3_dir.to_string_lossy().to_string();
+                if let Err(e) = mount_fs(
+                    "/dev/mmcblk0p3",
+                    &p3_str,
+                    "ext4",
+                    MS_RDONLY | MS_NOATIME,
+                    "",
+                ) {
+                    eprintln!("STAGE2_MOUNT_P3_RO_WARN: {e}");
+                }
+            }
+        }
+
+        // Release initial bring-up VipKeepaliveGuard cleanly BEFORE handing `/dev/spidev1.0`
+        // to the interactive Stage 2 `/dev/fb0` menu loop (so there is zero SPI contention!).
+        stop_vip_and_log(vip_guard);
+
+        let mut paths = LinuxStage2Paths {
+            p3_dir: if has_p4 { p3_dir } else { data_dir.clone() },
+            data_dir: data_dir.clone(),
+            boot1_path: boot1_path
+                .or_else(|| has_boot1.then(|| PathBuf::from(DEFAULT_BOOT1_DEVICE))),
+            factory_sector0_fallback: factory_sector0_path,
+            expected_stock_sha256,
+            ..LinuxStage2Paths::default()
+        };
+        if let Some(cb) = carrier_bin_path {
+            paths.carrier_bin = cb;
+        }
+        if let Some(km) = kexec_module_path {
+            paths.kexec_module = km;
+        }
+
+        let cfg = Stage2SessionConfig {
+            initial_screen,
+            bench_stdin: bench_stdin_cfg || is_bench_cmdline(),
+            ..Stage2SessionConfig::default()
+        };
+
+        let mut store = BootStateTomlStore::new(&data_dir, true);
+        let mut hw =
+            LinuxStage2Hardware::new(paths, cfg.clone(), Some(fb_prog.into_display()), false);
+        match run_stage2_session(&cfg, &mut store, &mut hw) {
+            Ok(reason) => println!("STAGE2_MENU_EXIT: {reason:?}"),
+            Err(e) => eprintln!("STAGE2_MENU_FAIL: {e}"),
+        }
+
+        umount_path("/tmp/mzd-p3");
+        umount_path("/tmp/mzd-data");
+        blank_lvds_display_best_effort();
+        sync_and_reboot();
     }
 }

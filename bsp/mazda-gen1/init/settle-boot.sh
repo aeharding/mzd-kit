@@ -91,15 +91,17 @@ if [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
     fi
 fi
 
-# 1b. Path A internal `mmcblk0p3` A/B boot-state settle (no-op when `/dev/mmcblk0p3` is absent;
-#     reuses live RW `/mnt/p3-persist` directly when mounted so `SB_RDONLY` is never re-enabled).
+# 1b. Path A internal (`mmcblk0p4` two-stage or legacy `mmcblk0p3`) A/B boot-state settle
+#     (no-op when absent; reuses live RW `/mnt/p3-persist` directly when mounted so `SB_RDONLY`
+#     is never re-enabled).
+PATH_A_DEV=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '%s\n' "${MZD_P3_DEV:-/dev/mmcblk0p3}")
 if [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ] \
-    && { [ "${MZD_P3_DIR_MODE:-0}" = "1" ] || [ -b "${MZD_P3_DEV:-/dev/mmcblk0p3}" ] || is_p3_persist_mounted_rw "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS" "${MZD_P3_DEV:-/dev/mmcblk0p3}"; }; then
-    if settle_path_a_boot_state "${MZD_P3_DEV:-/dev/mmcblk0p3}" "${MZD_P3_SETTLE_MNT:-/mnt/p3-settle}" "${MZD_MENU_BIN:-/bin/mzd-boot}" "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS"; then
+    && { [ "${MZD_P3_DIR_MODE:-0}" = "1" ] || [ -b "$PATH_A_DEV" ] || is_p3_persist_mounted_rw "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS" "$PATH_A_DEV"; }; then
+    if settle_path_a_boot_state "$PATH_A_DEV" "${MZD_P3_SETTLE_MNT:-/mnt/p3-settle}" "${MZD_MENU_BIN:-/bin/mzd-boot}" "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS"; then
         mkdir -p "$(dirname "$SETTLED_STAMP")" 2>/dev/null || true
-        printf 'status=settled\np3_dev=%s\n' "${MZD_P3_DEV:-/dev/mmcblk0p3}" > "$SETTLED_STAMP"
+        printf 'status=settled\np3_dev=%s\n' "$PATH_A_DEV" > "$SETTLED_STAMP"
         boot_stage "path_a_boot_settled"
-        echo "PATH_A_BOOT_SETTLE_OK: dev=${MZD_P3_DEV:-/dev/mmcblk0p3}"
+        echo "PATH_A_BOOT_SETTLE_OK: dev=$PATH_A_DEV"
         if [ -z "$BOOT_DEV" ] || is_path_a_p3_booted "${MZD_BOOT_RUN_DIR:-/run/mzd-boot}"; then
             exit 0
         fi

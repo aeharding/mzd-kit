@@ -625,12 +625,14 @@ else
         '^\+.*of_property_read_bool\(.*"mazda,boot1-only-rw"\)|mazda,boot1-only-rw DT property gate' \
         '^\+.*EXT_CSD_PART_CONFIG_ACC_BOOT0 \+ 1|boot1 partition selector' \
         '^\+#define MAZDA_BOOT1_MIN_SECTORS|dynamic >= 512 KiB boot1 floor' \
-        '^\+#define MAZDA_P3_MIN_SECTORS|Path A >= 256 MiB mmcblk0p3 floor' \
-        '^\+.*mmc_blk_mazda_init_p3_guard|Path A mmcblk0p3 probe validator and non-p3 BD_READ_ONLY lock' \
-        '^\+.*mmc_blk_mazda_req_write_allowed|immutable boot-time mmcblk0p3 LBA hardware fence' \
-        '^\+.*xa_for_each_start\(&disk->part_tbl, idx, part, 1\)|non-p3 partition loop skips part0 so get_disk_ro stays 0 for p3' \
-        '^\+.*bdev_set_flag\(part, BD_READ_ONLY\)|non-p3 partition BD_READ_ONLY lock' \
-        '^\+.*bdev_partno\(part\) != 3|strict partno==3 write gate' \
+        '^\+#define MAZDA_P3_MIN_SECTORS|Path A >= 256 MiB legacy mmcblk0p3 floor' \
+        '^\+#define MAZDA_P4_MIN_SECTORS|Two-stage >= 256 MiB mmcblk0p4 floor' \
+        '^\+.*mmc_blk_mazda_init_p3_guard|Path A/two-stage probe validator and non-target BD_READ_ONLY lock' \
+        '^\+.*mmc_blk_mazda_req_write_allowed|immutable boot-time p4/legacy-p3 LBA hardware fence' \
+        '^\+.*xa_for_each_start\(&disk->part_tbl, idx, part, 1\)|non-target partition loop skips part0 so get_disk_ro stays 0' \
+        '^\+.*bdev_set_flag\(part, BD_READ_ONLY\)|non-target partition BD_READ_ONLY lock (including Stage 2 p3 when p4 exists)' \
+        '^\+.*bdev_partno\(part\) != md->mazda_rw_partno|strict partno==mazda_rw_partno write gate' \
+        '^\+.*MBR/p1/p2/p3/p5\+ kernel-enforced RO|two-stage p3 hard-RO guarantee when p4 exists' \
         '^\+.*md->read_only = 1;|un-bypassable md->read_only = 1 lock' \
         '^\+.*\.set_read_only[[:space:]]*=[[:space:]]*mmc_blk_set_read_only|BLKROSET rejection hook' \
         '^\+.*skipping RPMB partition|RPMB allocation skip' \
@@ -1083,6 +1085,7 @@ for safe_boot_src in \
   "boot/crates/mzd-boot-layout/src/lib.rs" \
   "boot/crates/mzd-boot-layout/src/boot_state.rs" \
   "boot/crates/mzd-boot-layout/src/recovery.rs" \
+  "boot/crates/mzd-boot-layout/src/two_stage_mbr.rs" \
   "boot/crates/mzd-boot-kexec/src/sha256.rs" \
   "boot/crates/mzd-boot-kexec/src/manifest.rs" \
   "boot/crates/mzd-boot-kexec/src/fdt.rs" \

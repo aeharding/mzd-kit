@@ -29,6 +29,7 @@ pub mod pid1_helper;
 pub mod preflight;
 pub mod scratch;
 pub mod sha256;
+pub mod stage2_menu;
 pub mod tar_stream;
 
 use crate::sha256::{Digest, Sha256};

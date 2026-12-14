@@ -74,6 +74,11 @@ impl Fb0Display {
         let _ = frame;
     }
 
+    /// Blit a canonical [`crate::render::Canvas`] directly to `/dev/fb0`.
+    pub fn present_canvas(&mut self, canvas: &crate::render::Canvas) {
+        self.present(&canvas.pixels);
+    }
+
     /// Re-expose `SCREEN_W` / `SCREEN_H` geometry expected by [`Self::present`].
     pub const fn expected_len() -> usize {
         SCREEN_W * SCREEN_H

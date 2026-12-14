@@ -46,6 +46,7 @@ use mzd_boot_layout::recovery::{
     ResumeStep, load_recovery_journal, plan_mzd_boot_overwrite, plan_resume_steps,
     save_recovery_journal_atomic,
 };
+use mzd_boot_layout::two_stage_mbr::restore_factory_mbr_sector_from_two_stage;
 use mzd_boot_layout::{
     DiskGeometry, ShrinkPolicy, parse_factory_mbr_sector, patch_mbr_sector, plan_factory_revert,
     plan_install,
@@ -1138,10 +1139,23 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                     .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
 
                 // Validate current installed MBR cleanly reverts to `factory_mbr` bit-for-bit!
+                // Supports BOTH two-stage 4-partition MBR (p1+p2+p3+p4 -> factory p1+p2) AND
+                // legacy 3-partition Path A MBR (p1+p2+p3 -> factory p1+p2).
                 let cur_mbr = ops.read_mbr()?;
-                let cur_installed = parse_installed_mbr_for_revert(&cur_mbr, ops.disk_geometry())?;
-                plan_factory_revert(&factory_mbr, &cur_installed)
+                let p4_nonzero = cur_mbr[494..510].iter().any(|&b| b != 0);
+                if p4_nonzero {
+                    restore_factory_mbr_sector_from_two_stage(
+                        &cur_mbr,
+                        &raw_factory_mbr,
+                        ops.disk_geometry(),
+                    )
                     .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                } else {
+                    let cur_installed =
+                        parse_installed_mbr_for_revert(&cur_mbr, ops.disk_geometry())?;
+                    plan_factory_revert(&factory_mbr, &cur_installed)
+                        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                }
 
                 // Resolve factory Sector 0 (p3 backup -> MZF1 on boot1 -> embedded Stock fallback)
                 let p3_s0_path = ops.p3_dir().join(FACTORY_SECTOR0_REL_PATH);
@@ -2920,5 +2934,104 @@ mod tests {
             PathBuf::from("/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3")
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn option_2a_uninstall_reverts_four_partition_two_stage_mbr_bit_exact_with_inv05_order() {
+        use mzd_boot_layout::two_stage_mbr::{patch_two_stage_mbr_sector, plan_two_stage_install};
+
+        let root =
+            std::env::temp_dir().join(format!("mzd-path-a-4part-revert-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let factory_layout = FactoryMbrLayout::hardware_factory();
+        let factory_mbr = make_synthetic_factory_mbr(&factory_layout);
+        let two_stage_plan = plan_two_stage_install(
+            &factory_layout,
+            mzd_boot_layout::RegionProfile::Na.typical_resources_used_bytes(),
+            &ShrinkPolicy::default(),
+        )
+        .expect("4-partition two-stage plan");
+        let patched_4part_mbr =
+            patch_two_stage_mbr_sector(&factory_mbr, &two_stage_plan, &ShrinkPolicy::default())
+                .expect("patch 4-partition MBR");
+        assert!(patched_4part_mbr[494..510].iter().any(|&b| b != 0));
+
+        let mbr_file = root.join("mmcblk0.mbr");
+        fs::write(&mbr_file, patched_4part_mbr).unwrap();
+
+        let ffx00 = root.join("ffx00.img");
+        let (factory_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
+
+        let boot1 = root.join("mmcblk0boot1.img");
+        fs::write(&boot1, vec![0x5Au8; 512 * 1024]).unwrap();
+
+        let p1_dir = root.join("p1_resources");
+        fs::create_dir_all(p1_dir.join("jci/fonts")).unwrap();
+        fs::write(p1_dir.join("jci/fonts/mazda.ttf"), vec![0x42u8; 32 * 1024]).unwrap();
+        let orig_p1_hash = hash_dir_tree(&p1_dir, |_, _| {}).unwrap();
+
+        let p3_dir = root.join("p3_stage2");
+        fs::create_dir_all(p3_dir.join("mzd-boot/factory")).unwrap();
+        write_atomic_regular_backup(&p3_dir.join(FACTORY_MBR_REL_PATH), &factory_mbr).unwrap();
+        write_atomic_regular_backup(&p3_dir.join(FACTORY_SECTOR0_REL_PATH), &factory_s0).unwrap();
+
+        let scratch_dir = root.join("usb_scratch");
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let mut ops = MockPathAOps {
+            disk: factory_layout.disk,
+            scratch_dir: scratch_dir.clone(),
+            mbr_file: mbr_file.clone(),
+            p1_dir: p1_dir.clone(),
+            p3_dir: p3_dir.clone(),
+            ffx00: ffx00.clone(),
+            boot1: boot1.clone(),
+            p1_format_calls: 0,
+            p1_fsck_calls: 0,
+            p3_format_calls: 0,
+            progress_events: Vec::new(),
+            events: std::cell::RefCell::new(Vec::new()),
+            fail_sync_on_stage: None,
+        };
+
+        let rep = execute_path_a_uninstall_or_resume(
+            &mut ops,
+            &PathAUninstallOptions {
+                scratch_dir: scratch_dir.clone(),
+                scratch_kind: ScratchMediaKind::UsbDrive,
+                min_scratch_free_bytes: 1024 * 1024,
+                os_name: "Greenlight".to_string(),
+                expected_stock_sha256: Some(stock_sha),
+                stock_toob_fallback: None,
+                stop_after_stage_for_test: None,
+            },
+        )
+        .expect("4-partition Option 2A uninstall must succeed");
+
+        // Exact 512-byte factory MBR restored (both p3 & p4 zeroed!), INV-05 Sector 0 BEFORE MBR!
+        let final_mbr = read_prefix_512(&mbr_file).unwrap();
+        assert_eq!(final_mbr, factory_mbr);
+        assert!(final_mbr[478..510].iter().all(|&b| b == 0));
+        assert_eq!(rep.restored_p1_tree_sha256, orig_p1_hash.tree_sha256);
+        assert!(rep.boot1_scrubbed);
+        assert!(rep.recovery_cleaned);
+        assert!(!scratch_dir.join(RECOVERY_DIR_NAME).exists());
+
+        let evs = ops.events.borrow();
+        let first_ffx = evs
+            .iter()
+            .position(|e| matches!(e, MockOpEvent::Ffx00PathRequested { .. }))
+            .expect("ffx00 Sector 0 restore event");
+        let write_mbr = evs
+            .iter()
+            .position(|e| matches!(e, MockOpEvent::WriteMbr))
+            .expect("MBR restore event");
+        assert!(
+            first_ffx < write_mbr,
+            "INV-05 violated: /dev/ffx00 Sector 0 MUST be restored BEFORE writing factory MBR"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
