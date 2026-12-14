@@ -371,9 +371,9 @@ impl ConformanceBackend for RealMzddBackend {
                 let msg_id = match key {
                     CarKey::Home => 0x00b2,
                     CarKey::Back => 0x00b3,
-                    CarKey::Nav => 0x00b4,
-                    CarKey::Music => 0x00b5,
-                    CarKey::Favorites => 0x00b6,
+                    CarKey::Nav => 0x00a8,
+                    CarKey::Music => 0x00a7,
+                    CarKey::Favorites => 0x00a9,
                     CarKey::CommanderPush => 0x00ab,
                     other => panic!("unmapped VIP button in conformance trace: {other:?}"),
                 };

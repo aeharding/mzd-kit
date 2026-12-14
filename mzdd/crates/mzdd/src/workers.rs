@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Background Linux hardware worker threads (`mzd-rev-gpio`, `mzd-vip`, `mzd-lvds`, `mzd-rds`,
+//! `mzd-usb-probe`) plus portable post-DRM LVDS cold-wake synchronization state.
+
+#[cfg(target_os = "linux")]
+use crate::inbox::{push_hw_event, push_hw_fault, should_log_drop, HwEvent, PriorityHwInbox};
+#[cfg(target_os = "linux")]
+use crate::usb_probe;
+#[cfg(target_os = "linux")]
+use mzd_hal_mazda_gen1::vip::VipMessage;
+#[cfg(target_os = "linux")]
+use mzd_hal_mazda_gen1::vip_capture::VipCaptureConfig;
+#[cfg(target_os = "linux")]
+use mzdd_core::reverse::DualSourceReverse;
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
+
+/// Post-DRM LVDS cold-wake & brightness synchronization state used by `mzd-lvds`.
+///
+/// The Mazda3 7" LVDS Display MCU ignores UART1 wake & PWM commands received before the i.MX6Q
+/// LDB pixel clock is locked by `drmModeSetCrtc`. Gating `send_cold_wake()` + initial PWM on
+/// `wake_gen` bumps (emitted strictly after `CmdGuestReady` or `DRM_FAILOVER` `SETCRTC`)
+/// guarantees zero pre-Frame-0 flashes and deterministic bright-from-cold-boot illumination!
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct LvdsSyncState {
+    seen_wake_gen: u32,
+    has_modeset: bool,
+    pending_wake: bool,
+    last_pwm: Option<u16>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LvdsSyncAction {
+    None,
+    ColdWakeAndSetBrightness(u16),
+    SetBrightness(u16),
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl LvdsSyncState {
+    pub(crate) fn next_action(&mut self, target_pwm: u16, wake_gen: u32) -> LvdsSyncAction {
+        if wake_gen != self.seen_wake_gen {
+            self.seen_wake_gen = wake_gen;
+            self.has_modeset = true;
+            self.pending_wake = true;
+        }
+        if !self.has_modeset {
+            return LvdsSyncAction::None;
+        }
+        if target_pwm > 0 && (self.pending_wake || self.last_pwm.unwrap_or(0) == 0) {
+            return LvdsSyncAction::ColdWakeAndSetBrightness(target_pwm);
+        }
+        if self.last_pwm != Some(target_pwm) && (target_pwm > 0 || self.last_pwm.is_some()) {
+            return LvdsSyncAction::SetBrightness(target_pwm);
+        }
+        LvdsSyncAction::None
+    }
+
+    pub(crate) fn record_brightness_applied(&mut self, pwm: u16) {
+        self.last_pwm = Some(pwm);
+        if pwm > 0 {
+            self.pending_wake = false;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct LinuxWorkerArgs {
+    pub(crate) dual_rev: Arc<DualSourceReverse>,
+    pub(crate) desired_pwm: Arc<AtomicU16>,
+    pub(crate) lvds_wake_gen: Arc<AtomicU32>,
+    pub(crate) inbox: Arc<PriorityHwInbox>,
+    pub(crate) vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
+    pub(crate) vip_capture: Option<VipCaptureConfig>,
+    pub(crate) stock_backup: PathBuf,
+    pub(crate) live_usb: bool,
+    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) wake: mzdd_core::server::WakeupHandle,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>> {
+    let LinuxWorkerArgs {
+        dual_rev,
+        desired_pwm,
+        lvds_wake_gen,
+        inbox,
+        vip_tx_queue,
+        vip_capture,
+        stock_backup,
+        live_usb,
+        stop,
+        wake,
+    } = args;
+    use mzd_hal_mazda_gen1::linux_hw::{LinuxReverseGpio, Rs485RdsPort, UART5_RDS_DEV};
+    use mzd_hal_mazda_gen1::lvds_uart::{linux::LvdsUart, LvdsTouchTracker, LVDS_UART_DEV};
+    use mzd_hal_mazda_gen1::vip::{
+        linux::{VipSpiBus, WdiKicker},
+        VipFrame, VipSpiFramer, ATOD_BATTERY_CHANNEL, MSG_ATOD_REQUEST_1, MSG_HB_RESP,
+        VIP_IRQ_GPIO, VIP_SPI_DEV,
+    };
+    use mzd_hal_mazda_gen1::vip_capture::{VipCaptureDir, VipCaptureWriter};
+    use mzdd_core::reverse::GPIO43_POLL_INTERVAL_MS;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let mut handles = Vec::with_capacity(5);
+
+    // 1. GPIO43 Reverse 5 ms pre-opened FD `pread` poller (0 heap allocs/tick!)
+    {
+        let stop_bg = Arc::clone(&stop);
+        let inbox_bg = Arc::clone(&inbox);
+        let wake_bg = wake.clone();
+        match thread::Builder::new()
+            .name("mzd-rev-gpio".into())
+            .spawn(move || {
+                let mut gpio = LinuxReverseGpio::open_default();
+                if !gpio.is_open() {
+                    push_hw_fault(
+                        &inbox_bg,
+                        &wake_bg,
+                        "reverse",
+                        "GPIO43 open failed at startup (retrying)".to_owned(),
+                    );
+                }
+                let mut last = dual_rev.is_gpio_reverse();
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let cur = gpio.poll();
+                    if cur != last {
+                        last = cur;
+                        let _ = dual_rev.set_gpio(cur);
+                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::Gpio43Reverse(cur));
+                    }
+                    thread::sleep(Duration::from_millis(GPIO43_POLL_INTERVAL_MS));
+                }
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-rev-gpio worker: {e}");
+                push_hw_fault(
+                    &inbox,
+                    &wake,
+                    "reverse",
+                    format!("spawn mzd-rev-gpio failed: {e}"),
+                );
+            }
+        }
+    }
+
+    // 2. Renesas VIP SPI + 400 ms DO_WDI watchdog + cold-boot handshake + 5 s `0x0080 [0x03]` ATOD poll
+    {
+        let stop_bg = Arc::clone(&stop);
+        let inbox_bg = Arc::clone(&inbox);
+        let wake_bg = wake.clone();
+        match thread::Builder::new()
+            .name("mzd-vip".into())
+            .spawn(move || {
+                let mut wdi = WdiKicker::open();
+                let mut bus = match VipSpiBus::open(VIP_SPI_DEV, VIP_IRQ_GPIO) {
+                    Ok(spi) => {
+                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::VipBusReady);
+                        Some(spi)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "mzdd: failed to open VIP SPI {VIP_SPI_DEV} / IRQ gpio{VIP_IRQ_GPIO}: {e} (HAL_READY remains 0; keeping DO_WDI alive)"
+                        );
+                        push_hw_fault(
+                            &inbox_bg,
+                            &wake_bg,
+                            "vip",
+                            format!("VipSpiBus::open({VIP_SPI_DEV}) failed: {e}"),
+                        );
+                        None
+                    }
+                };
+
+                let mut framer = VipSpiFramer::new();
+                framer.enqueue_startup_handshake();
+
+                let mut capture =
+                    vip_capture
+                        .as_ref()
+                        .and_then(|cfg| match VipCaptureWriter::open(cfg) {
+                            Ok(w) => Some(w),
+                            Err(e) => {
+                                eprintln!(
+                                    "mzdd: failed to open vip capture '{}': {e}",
+                                    cfg.path.display()
+                                );
+                                None
+                            }
+                        });
+                let vip_started = Instant::now();
+                let mut initial_pending = bus.as_ref().is_some_and(|s| s.is_irq_low());
+                let mut last_hb = Instant::now();
+                let mut last_atod: Option<Instant> = None;
+                let mut last_alive_push: Option<Instant> = None;
+                let mut spi_err_count: u64 = 0;
+
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if let Some(seq) = wdi.kick_if_due() {
+                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::WdiTick(seq));
+                    }
+                    let Some(ref mut spi) = bus else {
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    };
+
+                    if let Ok(mut q) = vip_tx_queue.lock() {
+                        while let Some(msg) = q.pop_front() {
+                            framer.enqueue(msg);
+                        }
+                    }
+
+                    if last_hb.elapsed() >= Duration::from_millis(900) && framer.tx_queue_len() < 8
+                    {
+                        last_hb = Instant::now();
+                        framer.enqueue(VipMessage::empty(MSG_HB_RESP));
+                    }
+                    if framer.is_link_ready()
+                        && framer.tx_queue_len() < 8
+                        && last_atod.map_or(true, |t| t.elapsed() >= Duration::from_secs(5))
+                    {
+                        last_atod = Some(Instant::now());
+                        // Bench-verified Mazda Gen-1 12 V battery ADC channel poll: `0x0080 [0x03]`.
+                        framer
+                            .enqueue(VipMessage::new(MSG_ATOD_REQUEST_1, &[ATOD_BATTERY_CHANNEL]));
+                    }
+
+                    let got_irq = if initial_pending {
+                        initial_pending = false;
+                        true
+                    } else {
+                        spi.wait_irq(50)
+                    };
+
+                    if got_irq {
+                        let (wire, sent_data) = framer.next_tx_frame();
+                        match spi.transfer(&wire) {
+                            Ok(rx) => {
+                                let ts_ms = vip_started.elapsed().as_millis() as u64;
+                                if sent_data {
+                                    if let Some(ref mut cap) = capture {
+                                        if let VipFrame::Data(tx_msg) = VipFrame::decode(&wire) {
+                                            cap.record(ts_ms, VipCaptureDir::Tx, &tx_msg);
+                                        }
+                                    }
+                                }
+                                match framer.on_rx_frame(&rx, sent_data) {
+                                    VipFrame::Data(msg) => {
+                                        if let Some(ref mut cap) = capture {
+                                            cap.record(ts_ms, VipCaptureDir::Rx, &msg);
+                                        }
+                                        last_alive_push = Some(Instant::now());
+                                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::VipRx(msg));
+                                    }
+                                    VipFrame::Ack
+                                        if last_alive_push.map_or(true, |t| {
+                                            t.elapsed() >= Duration::from_secs(1)
+                                        }) =>
+                                    {
+                                        last_alive_push = Some(Instant::now());
+                                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::VipAlive);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Err(e) => {
+                                spi_err_count = spi_err_count.saturating_add(1);
+                                if should_log_drop(spi_err_count) {
+                                    eprintln!(
+                                        "mzdd: VIP SPI transfer failed (count={spi_err_count}): {e}"
+                                    );
+                                    push_hw_fault(
+                                        &inbox_bg,
+                                        &wake_bg,
+                                        "vip",
+                                        format!("SPI transfer failed count={spi_err_count}: {e}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref mut cap) = capture {
+                    cap.flush();
+                }
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-vip worker: {e}");
+                push_hw_fault(&inbox, &wake, "vip", format!("spawn mzd-vip failed: {e}"));
+            }
+        }
+    }
+
+    // 3. LVDS UART1 100 Hz RT multi-touch & hardware brightness thread
+    {
+        let stop_bg = Arc::clone(&stop);
+        let inbox_bg = Arc::clone(&inbox);
+        let wake_bg = wake.clone();
+        match thread::Builder::new()
+            .name("mzd-lvds".into())
+            .spawn(move || {
+                let mut lvds = match LvdsUart::open(LVDS_UART_DEV) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        eprintln!(
+                            "mzdd: failed to open LVDS UART {LVDS_UART_DEV}: {e} (touchscreen & backlight control unavailable)"
+                        );
+                        push_hw_fault(
+                            &inbox_bg,
+                            &wake_bg,
+                            "lvds",
+                            format!("LvdsUart::open({LVDS_UART_DEV}) failed: {e}"),
+                        );
+                        return;
+                    }
+                };
+                lvds.enable_realtime_priority();
+                // Do NOT call `send_cold_wake()` before DRM modeset (`drmModeSetCrtc`): the
+                // Mazda3 Display MCU ignores wake/PWM frames received prior to LVDS pixel-clock
+                // lock. `LvdsSyncState` waits for `lvds_wake_gen` (bumped on `CmdGuestReady` or
+                // `DRM_FAILOVER` first `SETCRTC`) before running `send_cold_wake()` + PWM.
+                let mut sync = LvdsSyncState::default();
+                let mut touch_tracker = LvdsTouchTracker::new();
+                let mut raw_seq = 0u32;
+                let mut seq = 0u32;
+                let mut pwm_err_count: u64 = 0;
+                let started = Instant::now();
+                while !stop_bg.load(Ordering::Relaxed) {
+                    lvds.wait_next_poll_slot();
+                    // Load `lvds_wake_gen` FIRST (Acquire) then `desired_pwm` (Acquire) to pair
+                    // with reactor `desired_pwm.store(Release)` -> `lvds_wake_gen.fetch_add(Release)`.
+                    let gen = lvds_wake_gen.load(Ordering::Acquire);
+                    let cur = desired_pwm.load(Ordering::Acquire);
+                    match sync.next_action(cur, gen) {
+                        LvdsSyncAction::None => {}
+                        LvdsSyncAction::ColdWakeAndSetBrightness(pwm) => {
+                            lvds.send_cold_wake();
+                            match lvds.set_brightness(pwm) {
+                                Ok(()) => sync.record_brightness_applied(pwm),
+                                Err(e) => {
+                                    pwm_err_count = pwm_err_count.saturating_add(1);
+                                    if should_log_drop(pwm_err_count) {
+                                        eprintln!(
+                                            "mzdd: LVDS set_brightness({pwm}) failed (count={pwm_err_count}): {e}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        LvdsSyncAction::SetBrightness(pwm) => match lvds.set_brightness(pwm) {
+                            Ok(()) => sync.record_brightness_applied(pwm),
+                            Err(e) => {
+                                pwm_err_count = pwm_err_count.saturating_add(1);
+                                if should_log_drop(pwm_err_count) {
+                                    eprintln!(
+                                        "mzdd: LVDS set_brightness({pwm}) failed (count={pwm_err_count}): {e}"
+                                    );
+                                }
+                            }
+                        },
+                    }
+                    let ts_ms = started.elapsed().as_millis() as u32;
+                    let transitions = match lvds.poll_touch_frame(ts_ms, &mut raw_seq) {
+                        Some(batch) => touch_tracker.process_frame(&batch, ts_ms, &mut seq),
+                        None => touch_tracker.poll_timeout_release(ts_ms, &mut seq),
+                    };
+                    for &ev in transitions.as_slice() {
+                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::LvdsTouch(ev));
+                    }
+                }
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-lvds worker: {e}");
+                push_hw_fault(&inbox, &wake, "lvds", format!("spawn mzd-lvds failed: {e}"));
+            }
+        }
+    }
+
+    // 4. UART5 RS-485 `jciTds` SDLP background reader (optional when /dev/ttymxc4 is present)
+    {
+        let stop_bg = Arc::clone(&stop);
+        let inbox_bg = Arc::clone(&inbox);
+        let wake_bg = wake.clone();
+        match thread::Builder::new()
+            .name("mzd-rds".into())
+            .spawn(move || {
+                let mut port = match Rs485RdsPort::open_default_result() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("mzdd: UART5 RS-485 RDS port {UART5_RDS_DEV} unavailable: {e}");
+                        push_hw_fault(
+                            &inbox_bg,
+                            &wake_bg,
+                            "rds",
+                            format!("Rs485RdsPort::open({UART5_RDS_DEV}) failed: {e}"),
+                        );
+                        return;
+                    }
+                };
+                let mut groups = Vec::with_capacity(16);
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let read_bytes = port.poll_rds_groups_into(&mut groups);
+                    if !groups.is_empty() {
+                        push_hw_event(
+                            &inbox_bg,
+                            &wake_bg,
+                            HwEvent::RdsGroups(std::mem::take(&mut groups)),
+                        );
+                    } else if read_bytes == 0 {
+                        // Guard against tight busy-spin if the TTY returns immediate EOF/error.
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-rds worker: {e}");
+                push_hw_fault(&inbox, &wake, "rds", format!("spawn mzd-rds failed: {e}"));
+            }
+        }
+    }
+
+    // 5. Removable-only `/dev/sd*` USB OS bundle probe (`verify-bundle --json`, zero mmcblk/mtd).
+    //    Suppressed in Live-USB Try mode (`mzd_boot.live_usb=1`) so no OS ever prompts to Try or
+    //    Install from the stick it is currently booted from.
+    if !live_usb {
+        let stop_bg = Arc::clone(&stop);
+        let inbox_bg = Arc::clone(&inbox);
+        let wake_bg = wake.clone();
+        match thread::Builder::new()
+            .name("mzd-usb-probe".into())
+            .spawn(move || {
+                let mut probe = usb_probe::UsbBundleProbe::new(stock_backup);
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if let Some(change) = probe.poll_once() {
+                        push_hw_event(
+                            &inbox_bg,
+                            &wake_bg,
+                            HwEvent::UsbBundleChanged(change.map(Box::new)),
+                        );
+                    }
+                    // Poll every 100 ms when an OS bundle is mounted (fast unplug preemption),
+                    // or 500 ms when idle, waking every 50 ms on stop.
+                    let steps = if probe.has_active_bundle() { 2 } else { 10 };
+                    for _ in 0..steps {
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-usb-probe worker: {e}");
+                push_hw_fault(
+                    &inbox,
+                    &wake,
+                    "usb",
+                    format!("spawn mzd-usb-probe failed: {e}"),
+                );
+            }
+        }
+    }
+
+    handles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lvds_sync_state_waits_for_post_drm_wake_gen_and_forces_cold_wake() {
+        let mut sync = LvdsSyncState::default();
+
+        // Pre-modeset (wake_gen == 0): stay silent even if target_pwm is non-zero.
+        assert_eq!(sync.next_action(0, 0), LvdsSyncAction::None);
+        assert_eq!(sync.next_action(5_000, 0), LvdsSyncAction::None);
+
+        // Post-DRM modeset (CmdGuestReady or DRM_FAILOVER SETCRTC bumps wake_gen 0 -> 1):
+        // must trigger ColdWakeAndSetBrightness(5000)!
+        assert_eq!(
+            sync.next_action(5_000, 1),
+            LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
+        );
+        sync.record_brightness_applied(5_000);
+
+        // Steady state sends nothing; subsequent brightness change sends SetBrightness only.
+        assert_eq!(sync.next_action(5_000, 1), LvdsSyncAction::None);
+        assert_eq!(
+            sync.next_action(7_500, 1),
+            LvdsSyncAction::SetBrightness(7_500)
+        );
+        sync.record_brightness_applied(7_500);
+
+        // Screen off -> back on forces ColdWakeAndSetBrightness again.
+        assert_eq!(sync.next_action(0, 1), LvdsSyncAction::SetBrightness(0));
+        sync.record_brightness_applied(0);
+        assert_eq!(
+            sync.next_action(5_000, 1),
+            LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
+        );
+        sync.record_brightness_applied(5_000);
+
+        // Guest restart / DRM failover bumping wake_gen 1 -> 2 forces ColdWakeAndSetBrightness
+        // even when target_pwm is unchanged (5000 == last_pwm)!
+        assert_eq!(
+            sync.next_action(5_000, 2),
+            LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
+        );
+        sync.record_brightness_applied(5_000);
+        assert_eq!(sync.next_action(5_000, 2), LvdsSyncAction::None);
+
+        // Stealth pre-wake: wake_gen bumps while target_pwm == 0 -> stays dark, then wakes
+        // with ColdWakeAndSetBrightness the moment ACC turns ON (target_pwm > 0)!
+        let mut stealth = LvdsSyncState::default();
+        assert_eq!(stealth.next_action(0, 1), LvdsSyncAction::None);
+        assert_eq!(
+            stealth.next_action(5_000, 1),
+            LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
+        );
+    }
+}

@@ -310,6 +310,26 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         summary: "1 B press/release (1/0) for steering-wheel Track Next / Seek Up button",
     },
     VipMsgEntry {
+        msg_id: 0x0090,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: false,
+        name: "SwcMute",
+        summary: "1 B press/release (1/0) for steering-wheel Mute button (SW1Button6, L1-consumed)",
+    },
+    VipMsgEntry {
+        msg_id: 0x0094,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: false,
+        name: "VolumeKnobMute",
+        summary: "1 B press/release (1/0) for center-console Volume-Knob Mute push (SW1Button10 / KEY_SLASH, L1-consumed)",
+    },
+    VipMsgEntry {
         msg_id: 0x0098,
         dir: VipDirection::Rx,
         domain: VipDomain::Input,
@@ -320,6 +340,16 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         summary: "1 B press/release (1/0) for steering-wheel Voice / Push-to-Talk button",
     },
     VipMsgEntry {
+        msg_id: 0x00a7,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: false,
+        name: "KeyMusic",
+        summary: "1 B press/release (1/0) for center-console Music hardkey (SW3Button3 / KEY_E)",
+    },
+    VipMsgEntry {
         msg_id: 0x00a8,
         dir: VipDirection::Rx,
         domain: VipDomain::Input,
@@ -328,6 +358,16 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         car_observed: true,
         name: "KeyNavAlt",
         summary: "1 B press/release (1/0) for center console Navigation hardkey",
+    },
+    VipMsgEntry {
+        msg_id: 0x00a9,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::VerifiedOnCar,
+        car_observed: false,
+        name: "KeyFavorites",
+        summary: "1 B press/release (1/0) for center-console ★ Favorites hardkey (SW3Button5 / KEY_T)",
     },
     VipMsgEntry {
         msg_id: 0x00ab,
@@ -368,6 +408,16 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         car_observed: true,
         name: "KeyBack",
         summary: "1 B press/release (1/0) for center console Back hardkey (5 s escape hatch)",
+    },
+    VipMsgEntry {
+        msg_id: 0x00b6,
+        dir: VipDirection::Rx,
+        domain: VipDomain::Input,
+        framing: VipFraming::Raw,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "KeyFavoritesCompat",
+        summary: "1 B legacy SW4Button5 (KEY_F3) compat alias mapped to Favorites alongside 0x00a9",
     },
     VipMsgEntry {
         msg_id: 0x00c0,
@@ -2767,5 +2817,12 @@ mod tests {
         );
         assert_eq!(lookup_vip_msg(0x0131).unwrap().dir, VipDirection::BiDi);
         assert_eq!(lookup_vip_msg(0x0145).unwrap().dir, VipDirection::Tx);
+
+        // Proven Stock 74.00.324A Commander / console switches:
+        assert_eq!(VIP_MSG_CATALOG.len(), 263);
+        assert_eq!(lookup_vip_msg(0x0094).unwrap().name, "VolumeKnobMute");
+        assert_eq!(lookup_vip_msg(0x00a7).unwrap().name, "KeyMusic");
+        assert_eq!(lookup_vip_msg(0x00a9).unwrap().name, "KeyFavorites");
+        assert_eq!(lookup_vip_msg(0x00b6).unwrap().name, "KeyFavoritesCompat");
     }
 }

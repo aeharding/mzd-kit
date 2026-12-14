@@ -108,6 +108,7 @@ Every entry in this document and in [`vip_catalog.rs`](../mzdd/crates/mzd-hal-ma
 | MsgID | Framing | Provenance | Live-Verified Fields |
 |---|---|---|---|
 | `0x0080` / `0x0081` | `Raw` | Verified on car | TX `[0x03]` polls 12 V battery ADC; RX `u16 LE` scales via `18.367 mV/LSB + 186 mV`. |
+| `0x0094` / `0x00A7` / `0x00A9` | `Raw` | Verified on car | Center-console hardkeys proven against Stock `74.00.324A` (`TUIMAPPER_CheckCMU3Buttons` 3-button diagnostic chord): `0x0094` = Volume-Knob Mute push (`SW1Button10` -> L1 `SwcMute`), `0x00A7` = Music `♪` (`SW3Button3`), `0x00A9` = Favorites `★` (`SW3Button5`; `0x00B6` kept as compat alias). |
 | `0x00C0` | `Raw` | Verified on car | 8 B discrete GPIO snapshot: `byte[1] = cam_pg`, `byte[3] = debounced reverse`. |
 | `0x00E0` | `Raw` | Verified on car | 1 B authoritative day/night illumination bit. |
 | `0x00E2` | `Raw` | Verified on car | 1 B CAN ignition state (`0=Off, 1=Acc, 2=Run, 3=Start`); separate from ACC rail (`0x0041`). |
@@ -247,9 +248,9 @@ mzdd --vip-capture /tmp/vip-full-burst.jsonl \
 
 ---
 
-## 8. Bus Domain Summary (Full 258-Entry Catalog)
+## 8. Bus Domain Summary (Full 263-Entry Catalog)
 
-The complete sorted 258-entry RX/TX/BiDi catalog (`0x0002..=0x0245`) is maintained as a single
+The complete sorted 263-entry RX/TX/BiDi catalog (`0x0002..=0x0245`) is maintained as a single
 source of truth in [`mzdd/crates/mzd-hal-mazda-gen1/src/vip_catalog.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip_catalog.rs)
 and enforced by unit tests (strict ascending order, 10-bit bounds, coverage of all core `vip.rs`
 constants, and explicit `ObservedUnknown` marking for `0x0039`, `0x0153`, `0x01AF`):

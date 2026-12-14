@@ -1035,6 +1035,9 @@ pub struct VipLinkState {
     door_rule: Option<DoorUnlockRule>,
     input_seq: u32,
     last_dimmer_level: u8,
+    /// Bitmask covering `0x008b..=0x00bb` (49 IDs) for once-per-ID loud logging of
+    /// unmapped VIP switch / resistor-ladder fault MsgIDs (zero heap allocations).
+    unmapped_switch_logged_mask: u64,
 }
 
 impl Default for VipLinkState {
@@ -1052,7 +1055,15 @@ impl VipLinkState {
             door_rule: None,
             input_seq: 0,
             last_dimmer_level: 0,
+            unmapped_switch_logged_mask: 0,
         }
+    }
+
+    /// Bitmask of unrecognized/fault VIP switch MsgIDs (`0x008b..=0x00bb`) already logged
+    /// since startup (`bit = 1u64 << (msg_id - 0x008b)`).
+    #[inline]
+    pub const fn unmapped_switch_seen_mask(&self) -> u64 {
+        self.unmapped_switch_logged_mask
     }
 
     pub fn enqueue(&mut self, msg: VipMessage) {
@@ -1292,6 +1303,22 @@ impl VipLinkState {
                             seq,
                         )));
                     }
+                } else {
+                    let bit = 1u64 << (msg.msg_id - 0x008b);
+                    if (self.unmapped_switch_logged_mask & bit) == 0 {
+                        self.unmapped_switch_logged_mask |= bit;
+                        if is_vip_switch_fault_msgid(msg.msg_id) {
+                            eprintln!(
+                                "mzd-vip: switch resistor-ladder fault/reserved MsgID 0x{:04x} (len={} payload={:02x?})",
+                                msg.msg_id, msg.len, p
+                            );
+                        } else {
+                            eprintln!(
+                                "mzd-vip: unrecognized VIP switch MsgID 0x{:04x} (len={} payload={:02x?}); unmapped to CarKey",
+                                msg.msg_id, msg.len, p
+                            );
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1300,7 +1327,28 @@ impl VipLinkState {
     }
 }
 
+/// Returns `true` for Mazda Gen-1 SW1..SW3 resistor-ladder fault/gap MsgIDs (`0x0095..=0x0097`,
+/// `0x00a2..=0x00a4`, `0x00af..=0x00b1`) inside the `0x008b..=0x00bb` switch range.
+#[inline]
+pub const fn is_vip_switch_fault_msgid(msg_id: u16) -> bool {
+    matches!(
+        msg_id,
+        0x0095..=0x0097 | 0x00a2..=0x00a4 | 0x00af..=0x00b1
+    )
+}
+
 /// Live-verified Mazda Gen-1 SW1..SW4 resistor-ladder MsgID map (fault IDs stay `None`).
+///
+/// Key provenance verified against Stock `74.00.324A` (`TUIMAPPER_CheckCMU3Buttons` 3-button
+/// diagnostic chord `Music + Favorites + Mute` + `libjciuiasystem.so::buttonList` + live car logs):
+/// - `0x0090` (`SW1Button6`): steering-wheel Mute (`CarKey::SwcMute`)
+/// - `0x0094` (`SW1Button10`, `KEY_SLASH`): center-console Volume-Knob Mute push (`CarKey::SwcMute`)
+/// - `0x00a7` (`SW3Button3`, `KEY_E`): center-console Music `♪` (`CarKey::Music`)
+/// - `0x00a8` (`SW3Button4`, `KEY_R`): center-console Nav `▲` (`CarKey::Nav`)
+/// - `0x00a9` (`SW3Button5`, `KEY_T`): center-console Favorites `★` (`CarKey::Favorites`; `0x00b6`
+///   retained as a backwards-compatibility alias)
+/// - `0x00b2` (`SW4Button1`, `KEY_HOME`): center-console Home (`CarKey::Home`)
+/// - `0x00b3` (`SW4Button2`, `KEY_BACKSPACE`): center-console Back (`CarKey::Back`)
 pub const fn map_vip_switch_msgid(msg_id: u16) -> Option<CarKey> {
     match msg_id {
         0x008b => Some(CarKey::SwcVolDown),
@@ -1308,7 +1356,7 @@ pub const fn map_vip_switch_msgid(msg_id: u16) -> Option<CarKey> {
         0x008d => Some(CarKey::SwcTrackNext),
         0x008e => Some(CarKey::SwcTrackPrev),
         0x008f => Some(CarKey::Music),
-        0x0090 => Some(CarKey::SwcMute),
+        0x0090 | 0x0094 => Some(CarKey::SwcMute),
         0x0098 => Some(CarKey::SwcVoice),
         0x0099 => Some(CarKey::SwcCallAnswer),
         0x009a => Some(CarKey::SwcCallHangup),
@@ -1320,6 +1368,7 @@ pub const fn map_vip_switch_msgid(msg_id: u16) -> Option<CarKey> {
         0x00a1 => Some(CarKey::CommanderRight),
         0x00a7 => Some(CarKey::Music),
         0x00a8 => Some(CarKey::Nav),
+        0x00a9 | 0x00b6 => Some(CarKey::Favorites),
         0x00aa => Some(CarKey::CommanderUp),
         0x00ab => Some(CarKey::CommanderPush),
         0x00ac => Some(CarKey::CommanderDown),
@@ -1329,7 +1378,6 @@ pub const fn map_vip_switch_msgid(msg_id: u16) -> Option<CarKey> {
         0x00b3 => Some(CarKey::Back),
         0x00b4 => Some(CarKey::Nav),
         0x00b5 => Some(CarKey::Music),
-        0x00b6 => Some(CarKey::Favorites),
         _ => None,
     }
 }
@@ -3044,5 +3092,98 @@ mod tests {
                 epas_assist_power: Some(6),
             })
         );
+    }
+
+    #[test]
+    fn stock_proven_favorites_0x00a9_vol_knob_mute_0x0094_and_unmapped_switch_tracking() {
+        use mzd_protocol::{HalEvent, InputKind, InputPhase, VolumeEventOrigin};
+        use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+        use mzdd_core::reverse::DualSourceReverse;
+        use std::sync::Arc;
+
+        fn roundtrip_wire(msg_id: u16, payload: &[u8]) -> VipMessage {
+            let wire = VipMessage::new(msg_id, payload).encode();
+            match VipFrame::decode(&wire) {
+                VipFrame::Data(m) => m,
+                other => panic!("expected VipFrame::Data for 0x{msg_id:04x}, got {other:?}"),
+            }
+        }
+
+        // Direct const-map assertions for Stock 74.00.324A proven MsgIDs + compat aliases.
+        assert_eq!(map_vip_switch_msgid(0x00a9), Some(CarKey::Favorites));
+        assert_eq!(map_vip_switch_msgid(0x00b6), Some(CarKey::Favorites));
+        assert_eq!(map_vip_switch_msgid(0x0094), Some(CarKey::SwcMute));
+        assert_eq!(map_vip_switch_msgid(0x0090), Some(CarKey::SwcMute));
+        assert_eq!(map_vip_switch_msgid(0x00a5), None);
+        assert_eq!(map_vip_switch_msgid(0x0095), None);
+        assert!(is_vip_switch_fault_msgid(0x0095));
+        assert!(is_vip_switch_fault_msgid(0x00a2));
+        assert!(is_vip_switch_fault_msgid(0x00af));
+        assert!(!is_vip_switch_fault_msgid(0x00a5));
+        assert!(!is_vip_switch_fault_msgid(0x00a9));
+
+        let mut link = VipLinkState::new();
+        let rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+
+        // 1. Physical center-console ★ Favorites (0x00a9) press + 0x008a release -> Down + Up on input.sock
+        let fav_down_evs = link.handle_rx(roundtrip_wire(0x00a9, &[1]), 1_000);
+        let fav_down_out = eng.on_bus_events(&fav_down_evs, 1_000);
+        assert_eq!(fav_down_out.input_events.len(), 1);
+        assert_eq!(fav_down_out.input_events[0].kind, InputKind::Button as u8);
+        assert_eq!(fav_down_out.input_events[0].code, CarKey::Favorites as u8);
+        assert_eq!(fav_down_out.input_events[0].phase, InputPhase::Down as u8);
+
+        let fav_up_evs = link.handle_rx(roundtrip_wire(MSG_ALL_BUTTONS_RELEASED, &[]), 1_060);
+        let fav_up_out = eng.on_bus_events(&fav_up_evs, 1_060);
+        assert_eq!(fav_up_out.input_events.len(), 1);
+        assert_eq!(fav_up_out.input_events[0].code, CarKey::Favorites as u8);
+        assert_eq!(fav_up_out.input_events[0].phase, InputPhase::Up as u8);
+
+        // 2. Backwards-compat Favorites alias (0x00b6) continues emitting CarKey::Favorites cleanly.
+        let compat_evs = link.handle_rx(roundtrip_wire(0x00b6, &[1]), 1_100);
+        let compat_out = eng.on_bus_events(&compat_evs, 1_100);
+        assert_eq!(compat_out.input_events.len(), 1);
+        assert_eq!(compat_out.input_events[0].code, CarKey::Favorites as u8);
+        assert_eq!(compat_out.input_events[0].phase, InputPhase::Down as u8);
+        let _ = link.handle_rx(roundtrip_wire(MSG_ALL_BUTTONS_RELEASED, &[]), 1_150);
+
+        // 3. Center-console Volume-Knob Mute Push (0x0094) -> L1-consumed CarKey::SwcMute!
+        //    MUST toggle mute + emit EvtVolumeUi(UserMute) and NEVER leak onto input.sock!
+        assert!(!eng.audio.is_music_muted());
+        let mute_evs = link.handle_rx(roundtrip_wire(0x0094, &[1]), 1_200);
+        let mute_out = eng.on_bus_events(&mute_evs, 1_200);
+        assert!(
+            mute_out.input_events.is_empty(),
+            "0x0094 console volume-knob mute MUST be consumed in L1 and never emitted on input.sock"
+        );
+        assert!(eng.audio.is_music_muted());
+        assert!(mute_out.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VolumeUi(u)
+                if u.user_initiated
+                    && u.event_origin == VolumeEventOrigin::UserMute
+                    && u.music_muted
+        )));
+        let _ = link.handle_rx(roundtrip_wire(MSG_ALL_BUTTONS_RELEASED, &[]), 1_250);
+
+        // 4. Unrecognized switch MsgIDs in 0x008b..=0x00bb emit 0 events & set once-per-ID log mask.
+        assert_eq!(link.unmapped_switch_seen_mask(), 0);
+        let unmapped_evs = link.handle_rx(roundtrip_wire(0x00a5, &[1]), 1_300);
+        assert!(unmapped_evs.is_empty());
+        let bit_a5 = 1u64 << (0x00a5 - 0x008b);
+        assert_eq!(link.unmapped_switch_seen_mask(), bit_a5);
+        // Repeated frame stays idempotent (no duplicate bit mutation).
+        assert!(link
+            .handle_rx(roundtrip_wire(0x00a5, &[1]), 1_320)
+            .is_empty());
+        assert_eq!(link.unmapped_switch_seen_mask(), bit_a5);
+
+        // Ladder fault MsgID (0x0095) also tracked distinctly without emitting spurious input.
+        assert!(link
+            .handle_rx(roundtrip_wire(0x0095, &[1]), 1_340)
+            .is_empty());
+        let bit_95 = 1u64 << (0x0095 - 0x008b);
+        assert_eq!(link.unmapped_switch_seen_mask(), bit_a5 | bit_95);
     }
 }
