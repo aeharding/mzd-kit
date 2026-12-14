@@ -276,28 +276,28 @@ pub mod linux {
         )
     }
 
-    /// Linux `/dev/ttymxc0` 230400 8E1 Display MCU transport (100 Hz half-duplex touch + brightness PWM).
-    pub struct LvdsUart {
-        file: File,
-        tio_rx_off: libc::termios,
-        tio_rx_on: libc::termios,
-        rx_enabled: bool,
+    /// RAII guard for optional i.MX6Q `/dev/mem` mappings (`IOMUXC`, `GPIO5`, `UART1`) so early
+    /// `open()` errors (`OpenOptions::open`, `tcgetattr`, `tcsetattr`) never leak `mmap` pages.
+    struct LvdsMmio {
         iomux_page: *mut u32,
         gpio5_page: *const u32,
         uart1_page: *const u32,
-        pulse_anchor: Option<Instant>,
-        pulse_period_us: u64,
-        next_slot_b: bool,
-        resync_countdown: u32,
-        active_touch: bool,
-        is_hw_uart: bool,
-        last_slot: Instant,
     }
 
-    // SAFETY: `LvdsUart` owns its optional i.MX6 `/dev/mem` mappings and stays on one thread at a time.
-    unsafe impl Send for LvdsUart {}
+    // SAFETY: `LvdsMmio` owns its optional i.MX6 `/dev/mem` mappings and stays on one thread at a time.
+    unsafe impl Send for LvdsMmio {}
 
-    impl Drop for LvdsUart {
+    impl LvdsMmio {
+        fn empty() -> Self {
+            Self {
+                iomux_page: std::ptr::null_mut(),
+                gpio5_page: std::ptr::null(),
+                uart1_page: std::ptr::null(),
+            }
+        }
+    }
+
+    impl Drop for LvdsMmio {
         fn drop(&mut self) {
             unsafe {
                 if !self.iomux_page.is_null() {
@@ -313,11 +313,27 @@ pub mod linux {
         }
     }
 
+    /// Linux `/dev/ttymxc0` 230400 8E1 Display MCU transport (100 Hz half-duplex touch + brightness PWM).
+    pub struct LvdsUart {
+        file: File,
+        tio_rx_off: libc::termios,
+        tio_rx_on: libc::termios,
+        rx_enabled: bool,
+        mmio: LvdsMmio,
+        pulse_anchor: Option<Instant>,
+        pulse_period_us: u64,
+        next_slot_b: bool,
+        resync_countdown: u32,
+        active_touch: bool,
+        is_hw_uart: bool,
+        last_slot: Instant,
+    }
+
     impl LvdsUart {
         #[cfg(target_arch = "arm")]
-        fn open_mmio() -> (*mut u32, *const u32, *const u32) {
+        fn open_mmio() -> LvdsMmio {
             let Ok(f) = OpenOptions::new().read(true).write(true).open("/dev/mem") else {
-                return (std::ptr::null_mut(), std::ptr::null(), std::ptr::null());
+                return LvdsMmio::empty();
             };
             let map_rw = |base: libc::off_t| -> *mut u32 {
                 let ptr = unsafe {
@@ -353,27 +369,31 @@ pub mod linux {
                     ptr as *const u32
                 }
             };
-            (map_rw(IOMUXC_BASE), map_ro(GPIO5_BASE), map_ro(UART1_BASE))
+            LvdsMmio {
+                iomux_page: map_rw(IOMUXC_BASE),
+                gpio5_page: map_ro(GPIO5_BASE),
+                uart1_page: map_ro(UART1_BASE),
+            }
         }
 
         #[cfg(not(target_arch = "arm"))]
-        fn open_mmio() -> (*mut u32, *const u32, *const u32) {
-            (std::ptr::null_mut(), std::ptr::null(), std::ptr::null())
+        fn open_mmio() -> LvdsMmio {
+            LvdsMmio::empty()
         }
 
         pub fn open(dev: &str) -> Result<Self, HalError> {
             let is_hw_uart = dev == LVDS_UART_DEV;
-            let (iomux_page, gpio5_page, uart1_page) = if is_hw_uart {
+            let mmio = if is_hw_uart {
                 Self::open_mmio()
             } else {
-                (std::ptr::null_mut(), std::ptr::null(), std::ptr::null())
+                LvdsMmio::empty()
             };
             #[cfg(target_arch = "arm")]
-            if !iomux_page.is_null() {
+            if !mmio.iomux_page.is_null() {
                 unsafe {
                     // Configure 100k pull-up on CSI0_DAT11 and park it at ALT5 (GPIO5_IO29) while idle.
-                    std::ptr::write_volatile(iomux_page.add(UART1_RX_PAD_OFF), 0x0001_b040);
-                    std::ptr::write_volatile(iomux_page.add(UART1_RX_MUX_OFF), 5);
+                    std::ptr::write_volatile(mmio.iomux_page.add(UART1_RX_PAD_OFF), 0x0001_b040);
+                    std::ptr::write_volatile(mmio.iomux_page.add(UART1_RX_MUX_OFF), 5);
                 }
             }
 
@@ -415,9 +435,7 @@ pub mod linux {
                 tio_rx_off,
                 tio_rx_on,
                 rx_enabled: false,
-                iomux_page,
-                gpio5_page,
-                uart1_page,
+                mmio,
                 pulse_anchor: None,
                 pulse_period_us: DEFAULT_DISPLAY_PERIOD_US,
                 next_slot_b: false,
@@ -426,7 +444,7 @@ pub mod linux {
                 is_hw_uart,
                 last_slot: Instant::now(),
             };
-            if !this.gpio5_page.is_null() {
+            if !this.mmio.gpio5_page.is_null() {
                 let _ = this.detect_display_pulse(Duration::from_millis(24));
             }
             Ok(this)
@@ -452,20 +470,21 @@ pub mod linux {
 
         #[inline]
         fn set_rx_mux(&self, alt: u32) {
-            if !self.iomux_page.is_null() {
+            if !self.mmio.iomux_page.is_null() {
                 unsafe {
-                    std::ptr::write_volatile(self.iomux_page.add(UART1_RX_MUX_OFF), alt);
+                    std::ptr::write_volatile(self.mmio.iomux_page.add(UART1_RX_MUX_OFF), alt);
                 }
             }
         }
 
         #[inline]
         fn read_rx_pin(&self) -> bool {
-            if self.gpio5_page.is_null() {
+            if self.mmio.gpio5_page.is_null() {
                 true
             } else {
                 unsafe {
-                    (std::ptr::read_volatile(self.gpio5_page.add(GPIO5_PSR_OFF)) & GPIO5_RX_BIT)
+                    (std::ptr::read_volatile(self.mmio.gpio5_page.add(GPIO5_PSR_OFF))
+                        & GPIO5_RX_BIT)
                         != 0
                 }
             }
@@ -473,11 +492,12 @@ pub mod linux {
 
         #[inline]
         fn tx_complete(&self) -> bool {
-            if self.uart1_page.is_null() {
+            if self.mmio.uart1_page.is_null() {
                 false
             } else {
                 unsafe {
-                    (std::ptr::read_volatile(self.uart1_page.add(UART1_USR2_OFF)) & USR2_TXDC) != 0
+                    (std::ptr::read_volatile(self.mmio.uart1_page.add(UART1_USR2_OFF)) & USR2_TXDC)
+                        != 0
                 }
             }
         }
@@ -486,7 +506,7 @@ pub mod linux {
         /// `~262 us` LOW reverse-channel pulse (`49.94 Hz` / `20.025 ms`), locking our touch
         /// polling phase cleanly outside the `1.7 ms` noisy pulse window.
         fn detect_display_pulse(&mut self, timeout: Duration) -> bool {
-            if self.gpio5_page.is_null() {
+            if self.mmio.gpio5_page.is_null() {
                 return false;
             }
             self.set_rx_enable(false);
@@ -537,7 +557,7 @@ pub mod linux {
         /// When GPIO5 MMIO is available on Mazda Gen-1 silicon, phase-locks strictly into the
         /// quiet `[+4.5 ms, +13.0 ms]` slots between the display's 49.94 Hz sync pulses.
         pub fn wait_next_poll_slot(&mut self) {
-            if self.gpio5_page.is_null() {
+            if self.mmio.gpio5_page.is_null() {
                 let target = Duration::from_micros(10_012);
                 let elapsed = self.last_slot.elapsed();
                 if elapsed < target {
@@ -616,7 +636,7 @@ pub mod linux {
             }
             let tx_start = Instant::now();
             self.file.write_all(frame)?;
-            if !self.uart1_page.is_null() {
+            if !self.mmio.uart1_page.is_null() {
                 let wire_yield_us = (frame.len() as u64).saturating_mul(41).max(160);
                 thread::sleep(Duration::from_micros(wire_yield_us));
                 let bound_us = wire_yield_us.saturating_add(1_100);
@@ -679,7 +699,7 @@ pub mod linux {
                 return None;
             }
 
-            if !self.uart1_page.is_null() {
+            if !self.mmio.uart1_page.is_null() {
                 // Yield CPU for most of the 525 us 11-byte 230400 8E1 TX shift, then wait for
                 // exact hardware UART1_USR2.TXDC == 1 (+ 45 us turnaround settle).
                 thread::sleep(Duration::from_micros(440));

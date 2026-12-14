@@ -3592,5 +3592,42 @@ mod tests {
         );
         let (_, out_clear) = eng.handle_command(HalCommand::BtClearAll, 123_000);
         assert_eq!(out_clear.bt_commands, vec![BtHwCommand::ClearAll]);
+
+        // Radio coex regression: after idle bootstrap AdapterState(false, false), SetRadioCoex
+        // wifi_priority=true takes effect cleanly; BtStartPairing overrides it to false; and
+        // BlueZ DiscoverableTimeout expiry clearing (false, false) immediately restores wifi_priority=true!
+        let _ = eng.on_bt_backend_update(
+            BtBackendUpdate::AdapterState {
+                discoverable: false,
+                pairable: false,
+            },
+            124_000,
+        );
+        let (ack_coex, out_coex) = eng.handle_command(
+            HalCommand::SetRadioCoex {
+                wifi_priority: true,
+            },
+            125_000,
+        );
+        assert_eq!(ack_coex.status, AckStatus::Ok);
+        assert_eq!(out_coex.radio_coex_wifi_priority, Some(true));
+        assert!(eng.effective_wifi_priority());
+        assert!(!eng.snapshot(125_000).is_bt_pairing_active());
+
+        let (_, out_pair2) = eng.handle_command(HalCommand::BtStartPairing, 126_000);
+        assert_eq!(out_pair2.radio_coex_wifi_priority, Some(false));
+        assert!(!eng.effective_wifi_priority());
+        assert!(eng.snapshot(126_000).is_bt_pairing_active());
+
+        let out_bluez_exp = eng.on_bt_backend_update(
+            BtBackendUpdate::AdapterState {
+                discoverable: false,
+                pairable: false,
+            },
+            130_000,
+        );
+        assert_eq!(out_bluez_exp.radio_coex_wifi_priority, Some(true));
+        assert!(eng.effective_wifi_priority());
+        assert!(!eng.snapshot(130_000).is_bt_pairing_active());
     }
 }

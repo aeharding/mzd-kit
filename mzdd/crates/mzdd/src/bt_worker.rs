@@ -376,6 +376,9 @@ pub mod linux {
                         if !discoverable {
                             self.desired_discoverable = false;
                         }
+                        if !pairable {
+                            self.desired_pairable = false;
+                        }
                         self.emit(BtBackendUpdate::AdapterState {
                             discoverable,
                             pairable,
@@ -524,8 +527,7 @@ pub mod linux {
                 BtHwCommand::CancelPairing => {
                     self.desired_discoverable = false;
                     self.desired_pairable = false;
-                    self.call_client("cancel_discoverable", |c| c.set_discoverable(false, 0));
-                    self.call_client("cancel_pairable", |c| c.set_pairable(false));
+                    self.call_client("cancel_pairing", |c| c.set_discoverable(false, 0));
                 }
                 BtHwCommand::RespondSsp { address, accepted } => {
                     if accepted && is_valid_bt_mac(&address) {
