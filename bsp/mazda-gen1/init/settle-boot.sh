@@ -205,7 +205,8 @@ REUSED_EXISTING_RW=0
 cleanup_cmuboot() {
     if [ "$REMOUNTED_EXISTING_RW" -eq 1 ] && [ -n "$ACTIVE_MNT" ]; then
         sync
-        mount -o remount,ro "$ACTIVE_MNT" 2>/dev/null || true
+        mount -o remount,ro,noatime,nosuid,nodev,noexec "$ACTIVE_MNT" 2>/dev/null \
+            || mount -o remount,ro "$ACTIVE_MNT" 2>/dev/null || true
         REMOUNTED_EXISTING_RW=0
     elif [ "$MOUNTED_BY_US" -eq 1 ] && [ -n "$ACTIVE_MNT" ]; then
         sync
@@ -227,7 +228,7 @@ try_reuse_existing_mount() {
     [ -n "$ex_mnt" ] && [ -d "$ex_mnt" ] && [ ! -L "$ex_mnt" ] || return 1
     ACTIVE_MNT="$ex_mnt"
     if [ "$ex_ro" = "1" ]; then
-        if ! mount -o remount,rw,sync "$ACTIVE_MNT" 2>/dev/null; then
+        if ! mount -o remount,rw,noatime,sync,nosuid,nodev,noexec "$ACTIVE_MNT" 2>/dev/null; then
             ACTIVE_MNT=""
             return 2
         fi

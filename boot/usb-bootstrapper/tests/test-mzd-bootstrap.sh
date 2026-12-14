@@ -1700,7 +1700,7 @@ OUT_P4_TRY=$(
 )
 P4_USB_CANON="$(cd "$P4_USB" && pwd -P)"
 assert_contains "$OUT_P4_TRY" "OEM_PROMPT_DONE: action=try status=ok writes=0" "Phase 4 Try: completes with writes=0"
-assert_contains "$(cat "$P4_CARRIER_LOG")" "CARRIER: boot --boot-dir $P4_USB_CANON --quiesce-mount $P4_USB_CANON --no-bootloop-track" "Phase 4 Try (Bug #8): invokes mzd-carrier boot with --quiesce-mount and --no-bootloop-track"
+assert_contains "$(cat "$P4_CARRIER_LOG")" "CARRIER: boot --boot-dir $P4_USB_CANON --quiesce-mount $P4_USB_CANON --no-bootloop-track --extra-cmdline mzd_boot.live_usb=1" "Phase 4 Try (Bug #1/#6/#8): invokes mzd-carrier boot with --quiesce-mount, --no-bootloop-track & --extra-cmdline mzd_boot.live_usb=1"
 if cmp -s "$TMP_ROOT/stock-orig-ref" "$P4_ROOT_E2E/jci/scripts/stage_1.sh"; then
     pass "Phase 4 Try: leaves /jci/scripts/stage_1.sh 0-byte-diff untouched"
 else
@@ -2664,6 +2664,7 @@ OUT_P4_POISON=$(
 )
 assert_contains "$OUT_P4_POISON" "OEM_BOOTLOOP_STATE_RESET:" "Bug #8: stale poisoned cmu-boot.state (remaining_attempts=0) auto-recovers on explicit user Try click"
 assert_contains "$(cat "$P4_CARRIER_LOG")" "--no-bootloop-track" "Bug #8: Try click passes --no-bootloop-track to mzd-carrier boot"
+assert_contains "$(cat "$P4_CARRIER_LOG")" "--extra-cmdline mzd_boot.live_usb=1" "P1-1: Try click passes --extra-cmdline mzd_boot.live_usb=1 to mzd-carrier boot"
 rm -f "$P4_USB/cmu-boot.state"
 
 rm -f "$P4_HTTP_WORK/error.json" "$P4_HTTP_WORK/error_ack"

@@ -483,6 +483,19 @@ fn is_path_a_p3_active() -> bool {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn path_a_p3_root_has_boot_state(p3_root: &Path) -> bool {
+    let mb_dir = p3_root.join("mzd-boot");
+    if !std::fs::symlink_metadata(&mb_dir)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+    {
+        return false;
+    }
+    let bs = mb_dir.join("boot-state.toml");
+    std::fs::symlink_metadata(&bs)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+}
+
 fn path_a_p3_has_boot_state() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -549,9 +562,7 @@ fn path_a_p3_has_boot_state() -> bool {
             }
         }
         let _guard = ProbeMountGuard(cmnt);
-        let bs = mnt_dir.join("mzd-boot").join("boot-state.toml");
-        std::fs::symlink_metadata(&bs)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        path_a_p3_root_has_boot_state(mnt_dir)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -831,7 +842,7 @@ fn invoke_reboot_stock(
     flight: &mut mzdd_core::flight::FlightRecorder,
     now_ms: u64,
 ) {
-    let p3_available = is_path_a_p3_active() || path_a_p3_has_boot_state();
+    let p3_available = path_a_p3_has_boot_state();
     let stock_ok = verify_stock_backup(stock_backup);
     match choose_reboot_stock_plan(p3_available, live_usb, stock_ok) {
         RebootStockPlan::PathANextAction => {
@@ -1029,8 +1040,7 @@ fn main() {
     let proc_cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let live_usb = cmdline_has_live_usb(&proc_cmdline);
     let stock_ok = verify_stock_backup(&cli.stock_backup);
-    let can_reboot_stock =
-        live_usb || is_path_a_p3_active() || path_a_p3_has_boot_state() || stock_ok;
+    let can_reboot_stock = live_usb || path_a_p3_has_boot_state() || stock_ok;
     let menu_already_ran =
         Path::new(BOOT_MENU_RAN_MARKER).exists() || cmdline_requests_skip_menu(&proc_cmdline);
     if live_usb {
@@ -2159,5 +2169,32 @@ mod tests {
             choose_reboot_stock_plan(false, false, false),
             RebootStockPlan::Unavailable
         );
+
+        // P1-2: `path_a_p3_root_has_boot_state` returns true ONLY for regular non-symlink
+        // `mzd-boot/boot-state.toml` (empty/partial p3 partition fails closed).
+        let base = std::env::temp_dir().join(format!(
+            "mzdd-p3-probe-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(!path_a_p3_root_has_boot_state(&base));
+        let mb = base.join("mzd-boot");
+        std::fs::create_dir_all(&mb).unwrap();
+        assert!(!path_a_p3_root_has_boot_state(&base));
+        #[cfg(unix)]
+        {
+            let target = base.join("outside.toml");
+            std::fs::write(&target, b"schema = 1\n").unwrap();
+            std::os::unix::fs::symlink(&target, mb.join("boot-state.toml")).unwrap();
+            assert!(!path_a_p3_root_has_boot_state(&base));
+            std::fs::remove_file(mb.join("boot-state.toml")).unwrap();
+        }
+        std::fs::write(mb.join("boot-state.toml"), b"schema = 1\n").unwrap();
+        assert!(path_a_p3_root_has_boot_state(&base));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

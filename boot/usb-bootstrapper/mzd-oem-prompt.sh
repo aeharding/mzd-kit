@@ -1688,7 +1688,7 @@ case "$CHOICE" in
             report_prompt_error "13" "Cannot start" "Shift out of Reverse and try again."
             exit 13
         fi
-        log_msg "OEM_TRY_EXEC: mzd-carrier boot --no-bootloop-track --boot-dir ${USB_DIR}"
+        log_msg "OEM_TRY_EXEC: mzd-carrier boot --no-bootloop-track --extra-cmdline mzd_boot.live_usb=1 --boot-dir ${USB_DIR}"
         flush_usb_log
         # Stock 74.00.324A automounts FAT32 USB sticks read-only; remount RW if needed so any stale
         # poisoned `cmu-boot.state` can be cleared automatically before kexec (restored RO on exit).
@@ -1705,7 +1705,7 @@ case "$CHOICE" in
             fi
         fi
         reset_stale_bootloop_state_if_present "$USB_DIR"
-        if "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR" --no-bootloop-track; then
+        if "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR" --no-bootloop-track --extra-cmdline "mzd_boot.live_usb=1"; then
             log_msg "OEM_PROMPT_DONE: action=try status=ok writes=0"
             exit 0
         else

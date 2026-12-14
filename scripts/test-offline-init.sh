@@ -582,15 +582,15 @@ if PATH="${REUSE_BIN}:$PATH" \
 else
     fail "settle-boot.sh failed to reuse already-mounted RO USB mountpoint"
 fi
-if grep -Fq "MOUNT: -o remount,rw,sync ${REUSE_MNT}" "$REUSE_MOUNT_LOG"; then
-    pass "settle-boot.sh remounts existing RO mountpoint RW before settle"
+if grep -Fq "MOUNT: -o remount,rw,noatime,sync,nosuid,nodev,noexec ${REUSE_MNT}" "$REUSE_MOUNT_LOG"; then
+    pass "settle-boot.sh remounts existing RO mountpoint RW (preserving nosuid,nodev,noexec) before settle"
 else
-    fail "settle-boot.sh did not remount existing RO mountpoint RW (log=$(cat "$REUSE_MOUNT_LOG" 2>/dev/null))"
+    fail "settle-boot.sh did not remount existing RO mountpoint RW with security flags (log=$(cat "$REUSE_MOUNT_LOG" 2>/dev/null))"
 fi
-if grep -Fq "MOUNT: -o remount,ro ${REUSE_MNT}" "$REUSE_MOUNT_LOG"; then
-    pass "settle-boot.sh restores existing RO mountpoint back to RO after settle"
+if grep -Fq "MOUNT: -o remount,ro,noatime,nosuid,nodev,noexec ${REUSE_MNT}" "$REUSE_MOUNT_LOG"; then
+    pass "settle-boot.sh restores existing RO mountpoint back to RO (preserving nosuid,nodev,noexec) after settle"
 else
-    fail "settle-boot.sh did not restore existing RO mountpoint RO (log=$(cat "$REUSE_MOUNT_LOG" 2>/dev/null))"
+    fail "settle-boot.sh did not restore existing RO mountpoint RO with security flags (log=$(cat "$REUSE_MOUNT_LOG" 2>/dev/null))"
 fi
 assert_eq "$(wc -l < "$REUSE_UMOUNT_LOG" | tr -d ' \t\r\n')" "0" "settle-boot.sh NEVER unmounts reused existing mountpoint"
 assert_eq "$(grep '^status=' "${REUSE_MNT}/cmu-boot.state")" "status=settled" "settle-boot.sh settled cmu-boot.state on reused mountpoint"
