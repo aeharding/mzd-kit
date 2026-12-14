@@ -17,6 +17,8 @@ use crate::render::{render_menu, Canvas};
 use crate::render::{SCREEN_H, SCREEN_W};
 #[cfg(target_os = "linux")]
 use crate::state::BenchStdinDecoder;
+#[cfg(target_os = "linux")]
+use crate::state::ScratchIssue;
 use crate::state::{
     parse_stdin_key_byte, DefaultOsChoice, InitialScreen, MenuAction, MenuInput, MenuState,
     ScratchMedia, UsbBundleInfo,
@@ -61,7 +63,10 @@ pub const VIP_MSG_MAP_POWERDOWN_READY: u16 = 0x0051;
 pub const VIP_MSG_CAN_DAY_MODE: u16 = 0x00e0;
 pub const VIP_MSG_HEC_ILLUMINATION_STATUS: u16 = 0x0118;
 pub const VIP_MSG_SPI_COMM_READY: u16 = 0x0160;
-pub const VIP_MSG_FAVORITES_BTN: u16 = 0x00b6;
+/// Verified Stock `74.00.324A` Mazda Gen-1 physical `★` Favorites button (`SW3Button5` = `KEY_T`).
+pub const VIP_MSG_FAVORITES_BTN: u16 = 0x00a9;
+/// Legacy `KEY_F3` switch ID accepted alongside `0x00a9` for backwards compatibility.
+pub const VIP_MSG_FAVORITES_BTN_LEGACY: u16 = 0x00b6;
 
 /// Safe cold-wake LVDS brightness (~45%): readable in sun, never blinding at night before `0x0118`.
 pub const LVDS_BRIGHTNESS_WAKE_SAFE: u16 = 4500;
@@ -161,6 +166,7 @@ pub fn classify_removable_scratch_kind(vendor: &str, model: &str) -> ScratchMedi
         || combined.contains("multi-card")
         || combined.contains("cf/sd")
         || combined.contains("mmc/sd")
+        || combined.contains("hs-combo")
         || combined
             .split_whitespace()
             .any(|tok| tok == "sd" || tok == "sdhc" || tok == "sdxc")
@@ -169,6 +175,82 @@ pub fn classify_removable_scratch_kind(vendor: &str, model: &str) -> ScratchMedi
     } else {
         ScratchMedia::UsbDrive
     }
+}
+
+/// Unsupported removable filesystem detected from sector 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedFsKind {
+    Exfat,
+    Ntfs,
+    Unformatted,
+}
+
+/// Pure-safe 512-byte boot-sector sniffer for exFAT / NTFS OEM IDs (offset `3..11`) and
+/// wiped/unformatted all-zero media (`0x00 * 512`).
+/// Stock Mazda 3.0.35 kernel only ships FAT32 (`vfat`) and `ext4` drivers, so identifying
+/// exFAT/NTFS/unformatted media lets `mzd-boot` show explicit amber guidance.
+pub fn sniff_unsupported_fs_magic(sector0: &[u8]) -> Option<UnsupportedFsKind> {
+    if sector0.len() >= 11 {
+        match &sector0[3..11] {
+            b"EXFAT   " => return Some(UnsupportedFsKind::Exfat),
+            b"NTFS    " => return Some(UnsupportedFsKind::Ntfs),
+            _ => {}
+        }
+    }
+    if sector0.len() >= 512 && sector0[..512].iter().all(|&b| b == 0) {
+        return Some(UnsupportedFsKind::Unformatted);
+    }
+    None
+}
+
+/// Extract base removable SCSI disk name (`"sda"`, `"sdb"`, ...) from a block device path
+/// like `"/dev/sda1"` or `"/dev/sdb"` so `/sys/block/<disk>` unplug polling works reliably.
+pub fn block_disk_name_from_dev_path(dev: &Path) -> Option<String> {
+    let name = dev.file_name()?.to_str()?;
+    if !name.starts_with("sd") {
+        return None;
+    }
+    let disk: String = name
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if disk.starts_with("sd") && disk.len() >= 3 && disk.len() <= 4 {
+        Some(disk)
+    } else {
+        None
+    }
+}
+
+/// Verified 11-byte write-only LVDS backlight-off command (`PWM = 0`).
+pub const LVDS_BACKLIGHT_BLANK_CMD: [u8; 11] = [
+    0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, 0x87,
+];
+
+/// Best-effort write-only LVDS backlight blank (`PWM = 0`) + 25 ms UART/MCU settle before
+/// tearing down DRM or kexecing into another kernel (eliminates pulsing static flicker!).
+pub fn blank_lvds_backlight_write_only() {
+    #[cfg(target_os = "linux")]
+    linux_hw::blank_lvds_backlight_write_only_linux();
+}
+
+/// Direct Linux `mount(NULL, mnt, NULL, MS_REMOUNT | ..., NULL)` helper for `mmcblk0p3`
+/// (bypasses BusyBox `/etc/fstab` lookup and preserves `exec` permissions — never sets `MS_NOEXEC`).
+pub fn remount_p3_mountpoint(mnt: &Path, rw: bool, sync_io: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_hw::remount_p3_mountpoint_linux(mnt, rw, sync_io)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (mnt, rw, sync_io);
+        Err("remount_p3_mountpoint requires Linux".to_string())
+    }
+}
+
+/// Flush kernel dirty buffers directly via libc `sync(2)` (no subprocess).
+pub fn sync_filesystems() {
+    #[cfg(target_os = "linux")]
+    linux_hw::sync_filesystems_linux();
 }
 
 /// Verified 37-byte write-only Mazda Gen-1 LVDS cold-wake + ~70% brightness sequence
@@ -212,6 +294,7 @@ pub struct VipMenuLink {
     send_count: u8,
     tx_ctrl_kind: u8,
     pressed_msg_ids: Vec<u16>,
+    logged_unknown_sw: Vec<u16>,
     pub back_pressed_seen: bool,
     pub last_dimmer_pct: u8,
     pub desired_lvds_brightness: Option<u16>,
@@ -382,7 +465,7 @@ impl VipMenuLink {
                 self.pressed_msg_ids.clear();
                 out.push(MenuInput::OkRelease);
             }
-            // Verified-on-car Commander switches + ★ Favorites (`0x00b6`) (1 = pressed, 0 = released)
+            // Verified-on-car Commander switches + ★ Favorites (`0x00a9`, legacy `0x00b6`) (1 = pressed, 0 = released)
             0x009b
             | 0x00b3
             | 0x009d
@@ -395,7 +478,8 @@ impl VipMenuLink {
             | 0x00ad
             | 0x00a1
             | 0x00ae
-            | VIP_MSG_FAVORITES_BTN => {
+            | VIP_MSG_FAVORITES_BTN
+            | VIP_MSG_FAVORITES_BTN_LEGACY => {
                 let pressed = payload.first().copied().unwrap_or(1) != 0;
                 if pressed {
                     if !self.pressed_msg_ids.contains(&msg_id) {
@@ -412,7 +496,9 @@ impl VipMenuLink {
                             0x00a0 | 0x00ad => out.push(MenuInput::Left),
                             0x00a1 | 0x00ae => out.push(MenuInput::Right),
                             0x009e | 0x00ab => out.push(MenuInput::OkPress),
-                            VIP_MSG_FAVORITES_BTN => out.push(MenuInput::Favorite),
+                            VIP_MSG_FAVORITES_BTN | VIP_MSG_FAVORITES_BTN_LEGACY => {
+                                out.push(MenuInput::Favorite)
+                            }
                             _ => {}
                         }
                     }
@@ -421,6 +507,21 @@ impl VipMenuLink {
                     if matches!(msg_id, 0x009e | 0x00ab) {
                         out.push(MenuInput::OkRelease);
                     }
+                }
+            }
+            // Log unrecognized VIP switch MsgIDs (`0x0088..=0x00bf`) once per ID on UART2
+            // to aid live-car diagnostics (e.g., trim-specific Favorites/switch IDs).
+            0x0088..=0x00bf => {
+                let b0 = payload.first().copied().unwrap_or(0);
+                if b0 != 0
+                    && self.logged_unknown_sw.len() < 32
+                    && !self.logged_unknown_sw.contains(&msg_id)
+                {
+                    self.logged_unknown_sw.push(msg_id);
+                    eprintln!(
+                        "MZD_BOOT_VIP_UNHANDLED_SW: msg_id=0x{msg_id:04x} len={} b0=0x{b0:02x}",
+                        payload.len()
+                    );
                 }
             }
             _ => {}
@@ -594,6 +695,12 @@ pub struct StandaloneMenuConfig {
     /// Strictly opt-in HIL/bench serial stdin input (`--bench-stdin`, ONLY passed by init when
     /// `/proc/cmdline` explicitly contains `mzd.bench=1`). Always `false` on production boots!
     pub bench_stdin: bool,
+    /// Optional removable block device (e.g. `/dev/sda1`) to monitor for physical unplug while
+    /// showing `Screen::ActionComplete` (updates `"Remove the USB drive..."` -> `"Drive removed."`).
+    pub watch_removed_dev: Option<PathBuf>,
+    /// When `true`, preserve the caller-supplied `state.screen` (e.g. `ActionComplete` or `Error`)
+    /// instead of running `apply_initial_screen()` on entry.
+    pub skip_initial_screen_override: bool,
 }
 
 impl Default for StandaloneMenuConfig {
@@ -606,6 +713,8 @@ impl Default for StandaloneMenuConfig {
             usb_settle_ms: DEFAULT_USB_SETTLE_MS,
             stock_toob_fallback_dst: None,
             bench_stdin: false,
+            watch_removed_dev: None,
+            skip_initial_screen_override: false,
         }
     }
 }
@@ -642,14 +751,15 @@ pub struct StandaloneMenuOutcome {
 
 /// Run the full interactive standalone early-boot `mzd-boot menu` on Linux hardware.
 /// `on_default_changed` is invoked live whenever the user presses `★` Favorites (`VIP 0x00b6`)
-/// so `boot-state.toml` persists atomically while keeping the menu open!
+/// so `boot-state.toml` persists atomically while keeping the menu open; returning `Err(msg)`
+/// logs loudly to `stderr`, reverts the star, and shows an inline amber notice!
 pub fn run_standalone_menu<F>(
     state: &mut MenuState,
     cfg: &StandaloneMenuConfig,
     on_default_changed: F,
 ) -> Result<StandaloneMenuOutcome, String>
 where
-    F: FnMut(DefaultOsChoice),
+    F: FnMut(DefaultOsChoice) -> Result<(), String>,
 {
     #[cfg(target_os = "linux")]
     {
@@ -697,7 +807,10 @@ mod linux_hw {
     const MS_NOSUID: c_ulong = 2;
     const MS_NODEV: c_ulong = 4;
     const MS_NOEXEC: c_ulong = 8;
+    const MS_SYNCHRONOUS: c_ulong = 16;
     pub(super) const MS_REMOUNT: c_ulong = 32;
+    const MS_NOATIME: c_ulong = 1024;
+    const MS_NODIRATIME: c_ulong = 2048;
     const MNT_DETACH: c_int = 2;
     const EINTR_ERRNO: i32 = 4;
     const EAGAIN_ERRNO: i32 = 11;
@@ -939,6 +1052,7 @@ mod linux_hw {
             mountflags: c_ulong,
             data: *const c_void,
         ) -> c_int;
+        fn sync();
         fn umount2(target: *const c_char, flags: c_int) -> c_int;
         #[cfg(not(all(target_pointer_width = "32", not(target_env = "musl"))))]
         fn statvfs(path: *const c_char, buf: *mut c_void) -> c_int;
@@ -1406,6 +1520,56 @@ mod linux_hw {
         let _ = unsafe { write(file.as_raw_fd(), cmd.as_ptr() as *const c_void, cmd.len()) };
     }
 
+    /// Blank LVDS backlight (`PWM = 0`) + 25 ms drain before DRM teardown / kexec handover
+    /// so the MAX9259/panel never flashes pulsing static while the next kernel initializes IPU.
+    pub(super) fn blank_lvds_backlight_write_only_linux() {
+        let Some(file) = open_lvds_tx_only() else {
+            return;
+        };
+        // SAFETY: Valid open write-only TTY fd and 11-byte backlight-off frame.
+        let _ = unsafe {
+            write(
+                file.as_raw_fd(),
+                LVDS_BACKLIGHT_BLANK_CMD.as_ptr() as *const c_void,
+                LVDS_BACKLIGHT_BLANK_CMD.len(),
+            )
+        };
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    pub(super) fn remount_p3_mountpoint_linux(
+        mnt: &Path,
+        rw: bool,
+        sync_io: bool,
+    ) -> Result<(), String> {
+        let ctgt = CString::new(mnt.to_string_lossy().as_bytes())
+            .map_err(|_| format!("invalid mountpoint path {}", mnt.display()))?;
+        let mut flags = MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOATIME | MS_NODIRATIME;
+        if !rw {
+            flags |= MS_RDONLY;
+        }
+        if sync_io {
+            flags |= MS_SYNCHRONOUS;
+        }
+        // SAFETY: Valid NUL-terminated target mountpoint path with MS_REMOUNT flag.
+        let rc = unsafe { mount(ptr::null(), ctgt.as_ptr(), ptr::null(), flags, ptr::null()) };
+        if rc != 0 {
+            return Err(format!(
+                "mount(MS_REMOUNT, {}, rw={rw}, sync={sync_io}) failed: {}",
+                mnt.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_filesystems_linux() {
+        // SAFETY: Standard POSIX/Linux sync(2) takes no arguments and cannot fail.
+        unsafe {
+            sync();
+        }
+    }
+
     fn kick_hw_wdi() {
         let dir_path = format!("/sys/class/gpio/gpio{HW_WDI_GPIO}/direction");
         let val_path = format!("/sys/class/gpio/gpio{HW_WDI_GPIO}/value");
@@ -1662,6 +1826,7 @@ mod linux_hw {
                     Ok((dir, rep)) => {
                         let info = UsbBundleInfo {
                             bundle_dir: dir.clone(),
+                            id: rep.id,
                             name: rep.name,
                             version: rep.version,
                             kernel_path: dir.join(&rep.kernel_path),
@@ -1674,6 +1839,7 @@ mod linux_hw {
                                 .mzd_boot_initramfs_path
                                 .map(|p| dir.join(p)),
                             mzd_boot_initramfs_sha256: rep.mzd_boot_initramfs_sha256,
+                            rootfs_tar_sha256: rep.rootfs_tar_sha256.map(|d| d.to_string()),
                             cmdline: rep.cmdline,
                             bundled_mzd_boot_sha256: rep.mzd_boot_payload_sha256,
                             bundled_mzd_boot_version: rep.mzd_boot_version,
@@ -1816,8 +1982,22 @@ mod linux_hw {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum ProbeScratchResult {
         Ready,
+        InsufficientSpace,
+        UnsupportedFs(UnsupportedFsKind),
+        WriteProtected,
         NotSuitable,
         Busy,
+    }
+
+    fn sniff_dev_unsupported_fs(dev: &str) -> Option<UnsupportedFsKind> {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+            .open(dev)
+            .ok()?;
+        let mut buf = [0u8; 512];
+        f.read_exact(&mut buf).ok()?;
+        sniff_unsupported_fs_magic(&buf)
     }
 
     pub(super) fn probe_dir_rw_min_bytes(dir: &Path, min_free_bytes: u64) -> bool {
@@ -1844,12 +2024,13 @@ mod linux_hw {
     }
 
     /// Live removable USB/SD scratch scanner for Option 2A Uninstall (`>= 3 GiB` free + write-test,
-    /// automatically ignoring RO Mazda OEM Nav SD cards via `/sys/block/<disk>/ro` and coordinating
-    /// cleanly with `LiveUsbScanner`'s RO mount so an inserted OS USB stick never hits `-EBUSY`).
+    /// detecting RO/exFAT/NTFS/low-space SD cards explicitly so the driver gets clear guidance and
+    /// coordinating cleanly with `LiveUsbScanner`'s RO mount so an inserted OS USB stick never hits `-EBUSY`).
     struct LiveScratchScanner {
         mount_dir: PathBuf,
         ready_dev: Option<(String, ScratchMedia)>,
-        rejected_devs: Vec<String>,
+        rejected_devs: Vec<(String, Option<ScratchIssue>)>,
+        last_issue: Option<ScratchIssue>,
     }
 
     impl LiveScratchScanner {
@@ -1865,6 +2046,7 @@ mod linux_hw {
                 mount_dir,
                 ready_dev: None,
                 rejected_devs: Vec::new(),
+                last_issue: None,
             }
         }
 
@@ -1887,7 +2069,7 @@ mod linux_hw {
                 .unwrap_or(false)
         }
 
-        fn list_writable_removable_parts() -> Vec<(String, ScratchMedia)> {
+        fn list_removable_parts() -> Vec<(String, ScratchMedia, bool)> {
             let mut out = Vec::new();
             let Ok(rd) = fs::read_dir("/sys/block") else {
                 return out;
@@ -1902,12 +2084,20 @@ mod linux_hw {
                 let rem = fs::read_to_string(format!("/sys/block/{disk}/removable"))
                     .map(|s| s.trim() == "1")
                     .unwrap_or(false);
+                if !rem {
+                    continue;
+                }
+                // Skip empty card-reader slots (e.g. `Generic Ultra HS-COMBO` with no SD inserted -> size == 0).
+                let size_sectors = fs::read_to_string(format!("/sys/block/{disk}/size"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                if size_sectors == 0 {
+                    continue;
+                }
                 let ro = fs::read_to_string(format!("/sys/block/{disk}/ro"))
                     .map(|s| s.trim() == "1")
                     .unwrap_or(true);
-                if !rem || ro {
-                    continue;
-                }
                 let vendor = fs::read_to_string(format!("/sys/block/{disk}/device/vendor"))
                     .unwrap_or_default();
                 let model = fs::read_to_string(format!("/sys/block/{disk}/device/model"))
@@ -1917,14 +2107,14 @@ mod linux_hw {
                 for p in 1..=4u8 {
                     let cand = format!("/dev/{disk}{p}");
                     if Path::new(&cand).exists() {
-                        out.push((cand, kind));
+                        out.push((cand, kind, ro));
                         found = true;
                     }
                 }
                 if !found {
                     let whole = format!("/dev/{disk}");
                     if Path::new(&whole).exists() {
-                        out.push((whole, kind));
+                        out.push((whole, kind, ro));
                     }
                 }
             }
@@ -1939,7 +2129,7 @@ mod linux_hw {
                 .map(|b| b >= Self::MIN_FREE_BYTES)
                 .unwrap_or(false);
             if !enough_space {
-                return ProbeScratchResult::NotSuitable;
+                return ProbeScratchResult::InsufficientSpace;
             }
             let Ok(ctgt) = CString::new(existing_mount.to_string_lossy().as_bytes()) else {
                 return ProbeScratchResult::NotSuitable;
@@ -1955,7 +2145,7 @@ mod linux_hw {
                 )
             };
             if rw_rc != 0 {
-                return ProbeScratchResult::NotSuitable;
+                return ProbeScratchResult::WriteProtected;
             }
             let ok = probe_dir_rw_min_bytes(existing_mount, Self::MIN_FREE_BYTES);
             // Always restore strictly read-only mount immediately!
@@ -1972,7 +2162,7 @@ mod linux_hw {
             if ok {
                 ProbeScratchResult::Ready
             } else {
-                ProbeScratchResult::NotSuitable
+                ProbeScratchResult::WriteProtected
             }
         }
 
@@ -2020,61 +2210,100 @@ mod linux_hw {
                 }
             }
             if !mounted {
-                return if saw_ebusy {
-                    ProbeScratchResult::Busy
-                } else {
-                    ProbeScratchResult::NotSuitable
-                };
+                if saw_ebusy {
+                    return ProbeScratchResult::Busy;
+                }
+                if let Some(fs_kind) = sniff_dev_unsupported_fs(dev) {
+                    return ProbeScratchResult::UnsupportedFs(fs_kind);
+                }
+                return ProbeScratchResult::NotSuitable;
             }
 
-            let ok = probe_dir_rw_min_bytes(&self.mount_dir, Self::MIN_FREE_BYTES);
+            let enough_space = statvfs_free_bytes(&self.mount_dir)
+                .map(|b| b >= Self::MIN_FREE_BYTES)
+                .unwrap_or(false);
+            let res = if !enough_space {
+                ProbeScratchResult::InsufficientSpace
+            } else if probe_dir_rw_min_bytes(&self.mount_dir, Self::MIN_FREE_BYTES) {
+                ProbeScratchResult::Ready
+            } else {
+                ProbeScratchResult::WriteProtected
+            };
 
             // Always unmount immediately so user files stay completely safe!
             unsafe {
                 let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
             }
-            if ok {
-                ProbeScratchResult::Ready
-            } else {
-                ProbeScratchResult::NotSuitable
-            }
+            res
         }
 
         fn active_dev(&self) -> Option<&str> {
             self.ready_dev.as_ref().map(|(d, _)| d.as_str())
         }
 
-        fn poll(&mut self, active_usb_mount: Option<(&str, &Path)>) -> Option<MenuInput> {
-            let parts = Self::list_writable_removable_parts();
+        fn poll(&mut self, active_usb_mount: Option<(&str, &Path)>, out: &mut Vec<MenuInput>) {
+            let parts = Self::list_removable_parts();
             self.rejected_devs
-                .retain(|d| parts.iter().any(|(p, _)| p == d));
+                .retain(|(d, _)| parts.iter().any(|(p, _, _)| p == d));
 
             if let Some((ref active_dev, _)) = self.ready_dev {
-                if !parts.iter().any(|(p, _)| p == active_dev) {
+                if !parts.iter().any(|(p, _, ro)| p == active_dev && !ro) {
                     self.ready_dev = None;
-                    return Some(MenuInput::ScratchMediaChanged(None));
+                    out.push(MenuInput::ScratchMediaChanged(None));
+                } else {
+                    return;
                 }
-                return None;
             }
 
-            for (dev, kind) in parts {
-                if self.rejected_devs.contains(&dev) {
+            for (dev, kind, ro) in &parts {
+                if self.rejected_devs.iter().any(|(d, _)| d == dev) {
                     continue;
                 }
-                match self.probe_rw_3gib(&dev, active_usb_mount) {
+                if *ro {
+                    let issue = (*kind == ScratchMedia::SdCard).then_some(ScratchIssue::ReadOnlySd);
+                    self.rejected_devs.push((dev.clone(), issue));
+                    continue;
+                }
+                match self.probe_rw_3gib(dev, active_usb_mount) {
                     ProbeScratchResult::Ready => {
-                        self.ready_dev = Some((dev, kind));
-                        return Some(MenuInput::ScratchMediaChanged(Some(kind)));
+                        self.ready_dev = Some((dev.clone(), *kind));
+                        self.last_issue = None;
+                        out.push(MenuInput::ScratchMediaChanged(Some(*kind)));
+                        return;
+                    }
+                    ProbeScratchResult::UnsupportedFs(fs_kind) => {
+                        let issue = (*kind == ScratchMedia::SdCard).then_some(match fs_kind {
+                            UnsupportedFsKind::Exfat => ScratchIssue::ExfatSd,
+                            UnsupportedFsKind::Ntfs => ScratchIssue::NtfsSd,
+                            UnsupportedFsKind::Unformatted => ScratchIssue::UnformattedSd,
+                        });
+                        self.rejected_devs.push((dev.clone(), issue));
+                    }
+                    ProbeScratchResult::InsufficientSpace => {
+                        let issue = (*kind == ScratchMedia::SdCard)
+                            .then_some(ScratchIssue::InsufficientSpaceSd);
+                        self.rejected_devs.push((dev.clone(), issue));
+                    }
+                    ProbeScratchResult::WriteProtected => {
+                        let issue =
+                            (*kind == ScratchMedia::SdCard).then_some(ScratchIssue::ReadOnlySd);
+                        self.rejected_devs.push((dev.clone(), issue));
                     }
                     ProbeScratchResult::NotSuitable => {
-                        self.rejected_devs.push(dev);
+                        self.rejected_devs.push((dev.clone(), None));
                     }
                     ProbeScratchResult::Busy => {
                         // Never permanently blacklist a busy device (e.g. transiently mounted)!
                     }
                 }
             }
-            None
+
+            // Pick the highest-priority SD card issue (if any) so ConfirmUninstall can explain why.
+            let next_issue = self.rejected_devs.iter().filter_map(|(_, iss)| *iss).next();
+            if next_issue != self.last_issue {
+                self.last_issue = next_issue;
+                out.push(MenuInput::ScratchIssueChanged(next_issue));
+            }
         }
     }
 
@@ -2220,7 +2449,7 @@ mod linux_hw {
         mut on_default_changed: F,
     ) -> Result<StandaloneMenuOutcome, String>
     where
-        F: FnMut(DefaultOsChoice),
+        F: FnMut(DefaultOsChoice) -> Result<(), String>,
     {
         ensure_gpio_input(VIP_IRQ_GPIO);
         ensure_gpio_input(REVERSE_GPIO);
@@ -2285,61 +2514,77 @@ mod linux_hw {
         );
         settle_discard_events.clear();
 
-        if cfg.initial_screen == InitialScreen::ConfirmInstall {
-            // Bounded USB enumeration settle (~2 s default) so newly-booted USB sticks appear
-            // before first paint (going directly to `Install <Name>?` without flashing Main Menu).
-            let settle_budget = Duration::from_millis(cfg.usb_settle_ms.min(5_000));
-            let settle_start = Instant::now();
-            loop {
-                if let Some(MenuInput::UsbInserted(info)) = scanner.poll() {
-                    if recovered_stock_toob.is_none() {
-                        if let Some(ref dst) = cfg.stock_toob_fallback_dst {
-                            if let Some(staged) =
-                                stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
-                            {
-                                recovered_stock_toob = Some(staged);
-                                state.allow_install = true;
+        if !cfg.skip_initial_screen_override {
+            if cfg.initial_screen == InitialScreen::ConfirmInstall {
+                // Bounded USB enumeration settle (~2 s default) so newly-booted USB sticks appear
+                // before first paint (going directly to `Install <Name>?` without flashing Main Menu).
+                let settle_budget = Duration::from_millis(cfg.usb_settle_ms.min(5_000));
+                let settle_start = Instant::now();
+                loop {
+                    if let Some(MenuInput::UsbInserted(info)) = scanner.poll() {
+                        if recovered_stock_toob.is_none() {
+                            if let Some(ref dst) = cfg.stock_toob_fallback_dst {
+                                if let Some(staged) =
+                                    stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
+                                {
+                                    recovered_stock_toob = Some(staged);
+                                    state.allow_install = true;
+                                }
+                            }
+                        }
+                        state.usb = Some(*info);
+                        break;
+                    }
+                    if Instant::now().saturating_duration_since(settle_start) >= settle_budget {
+                        break;
+                    }
+                    pump_vip(
+                        &spi,
+                        &mut link,
+                        &mut last_wdi,
+                        &mut last_hb,
+                        &mut settle_discard_events,
+                    );
+                    settle_discard_events.clear();
+                    thread::sleep(Duration::from_millis(40));
+                }
+                state.apply_initial_screen(InitialScreen::ConfirmInstall);
+            } else {
+                if let Some(ev) = scanner.poll() {
+                    if let MenuInput::UsbInserted(ref info) = ev {
+                        if recovered_stock_toob.is_none() {
+                            if let Some(ref dst) = cfg.stock_toob_fallback_dst {
+                                if let Some(staged) =
+                                    stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
+                                {
+                                    recovered_stock_toob = Some(staged);
+                                    state.allow_install = true;
+                                }
                             }
                         }
                     }
-                    state.usb = Some(*info);
-                    break;
+                    let _ = state.handle_input(ev);
                 }
-                if Instant::now().saturating_duration_since(settle_start) >= settle_budget {
-                    break;
+                let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
+                let mut init_scratch_events = Vec::new();
+                scratch_scanner.poll(active_usb, &mut init_scratch_events);
+                for ev in init_scratch_events {
+                    let _ = state.handle_input(ev);
                 }
-                pump_vip(
-                    &spi,
-                    &mut link,
-                    &mut last_wdi,
-                    &mut last_hb,
-                    &mut settle_discard_events,
-                );
-                settle_discard_events.clear();
-                thread::sleep(Duration::from_millis(40));
+                state.apply_initial_screen(cfg.initial_screen);
             }
-            state.apply_initial_screen(InitialScreen::ConfirmInstall);
-        } else {
-            if let Some(ev) = scanner.poll() {
-                if let MenuInput::UsbInserted(ref info) = ev {
-                    if recovered_stock_toob.is_none() {
-                        if let Some(ref dst) = cfg.stock_toob_fallback_dst {
-                            if let Some(staged) =
-                                stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
-                            {
-                                recovered_stock_toob = Some(staged);
-                                state.allow_install = true;
-                            }
-                        }
-                    }
-                }
-                let _ = state.handle_input(ev);
+        }
+
+        let watched_disk = cfg
+            .watch_removed_dev
+            .as_deref()
+            .and_then(block_disk_name_from_dev_path);
+        let mut watched_media_removed = false;
+        if let Some(ref disk) = watched_disk {
+            if !Path::new(&format!("/sys/block/{disk}")).exists() {
+                watched_media_removed = true;
+                let _ = state.handle_input(MenuInput::WatchedMediaRemoved);
             }
-            let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
-            if let Some(ev) = scratch_scanner.poll(active_usb) {
-                let _ = state.handle_input(ev);
-            }
-            state.apply_initial_screen(cfg.initial_screen);
         }
 
         let mut disp = DrmDumbDisplay::open(cfg.drm_device.as_deref())?;
@@ -2386,25 +2631,37 @@ mod linux_hw {
             if lvds_wake_retry.take_due(now) {
                 wake_lvds_backlight_write_only(last_sent_brightness);
             }
-            if now.saturating_duration_since(last_usb) >= Duration::from_millis(500) {
-                if let Some(ev) = scanner.poll() {
-                    if let MenuInput::UsbInserted(ref info) = ev {
-                        if recovered_stock_toob.is_none() {
-                            if let Some(ref dst) = cfg.stock_toob_fallback_dst {
-                                if let Some(staged) =
-                                    stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
-                                {
-                                    recovered_stock_toob = Some(staged);
-                                    state.allow_install = true;
+            if now.saturating_duration_since(last_usb) >= Duration::from_millis(250) {
+                if !watched_media_removed {
+                    if let Some(ref disk) = watched_disk {
+                        if !Path::new(&format!("/sys/block/{disk}")).exists() {
+                            watched_media_removed = true;
+                            events.push(MenuInput::WatchedMediaRemoved);
+                        }
+                    }
+                }
+                if !matches!(
+                    state.screen,
+                    crate::state::Screen::ActionComplete { .. }
+                        | crate::state::Screen::Error { .. }
+                ) {
+                    if let Some(ev) = scanner.poll() {
+                        if let MenuInput::UsbInserted(ref info) = ev {
+                            if recovered_stock_toob.is_none() {
+                                if let Some(ref dst) = cfg.stock_toob_fallback_dst {
+                                    if let Some(staged) =
+                                        stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
+                                    {
+                                        recovered_stock_toob = Some(staged);
+                                        state.allow_install = true;
+                                    }
                                 }
                             }
                         }
+                        events.push(ev);
                     }
-                    events.push(ev);
-                }
-                let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
-                if let Some(ev) = scratch_scanner.poll(active_usb) {
-                    events.push(ev);
+                    let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
+                    scratch_scanner.poll(active_usb, &mut events);
                 }
                 last_usb = now;
             }
@@ -2415,10 +2672,17 @@ mod linux_hw {
 
             for ev in events.drain(..) {
                 let rev = is_reverse_gpio_engaged();
+                let prev_default = state.default_os;
                 let act = state.handle_input_with_reverse_guard(ev, rev);
                 dirty = true;
                 if let MenuAction::PersistDefaultOs(choice) = act {
-                    on_default_changed(choice);
+                    if let Err(err) = on_default_changed(choice) {
+                        eprintln!("MZD_BOOT_DEFAULT_PERSIST_ERR: {err}");
+                        state.default_os = prev_default;
+                        state.status_notice = Some("Could not save default.".to_string());
+                    } else {
+                        state.status_notice = None;
+                    }
                     continue;
                 }
                 if act != MenuAction::None {
@@ -2440,6 +2704,12 @@ mod linux_hw {
                     let drm_guard = if keep_drm {
                         Some(disp)
                     } else {
+                        if matches!(
+                            act,
+                            MenuAction::BootStock | MenuAction::TryUsb(_) | MenuAction::Restart
+                        ) {
+                            blank_lvds_backlight_write_only_linux();
+                        }
                         drop(disp);
                         None
                     };
@@ -2565,6 +2835,7 @@ mod tests {
     fn headless_stdin_prompt_matches_frozen_exit_codes() {
         let usb = UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
+            id: Some("myos".to_string()),
             name: "MyOS".to_string(),
             version: Some("1.0".to_string()),
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
@@ -2575,6 +2846,7 @@ mod tests {
             initramfs_sha256: None,
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
@@ -2950,5 +3222,77 @@ mod tests {
         retry.arm(armed_at + Duration::from_millis(500));
         assert!(retry.second_pass_sent());
         assert!(!retry.take_due(armed_at + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn favorites_0x00a9_primary_and_0x00b6_legacy_sd_sniffing_and_lvds_blank_cmd() {
+        assert_eq!(VIP_MSG_FAVORITES_BTN, 0x00a9);
+        assert_eq!(VIP_MSG_FAVORITES_BTN_LEGACY, 0x00b6);
+        assert_eq!(LVDS_BACKLIGHT_BLANK_CMD, encode_lvds_brightness_cmd(0));
+
+        let mut link = VipMenuLink::new();
+        let mut out = Vec::new();
+        // Primary Stock 74.00.324A Favorites (`0x00a9`) emits MenuInput::Favorite (edge-deduped)
+        let f_fav_press = encode_vip_frame(0x00a9, &[1]);
+        link.on_rx_frame(&f_fav_press, false, &mut out);
+        link.on_rx_frame(&f_fav_press, false, &mut out);
+        assert_eq!(out, vec![MenuInput::Favorite]);
+        out.clear();
+        // Release `0x00a9` + press again fires once more
+        link.on_rx_frame(&encode_vip_frame(0x00a9, &[0]), false, &mut out);
+        link.on_rx_frame(&f_fav_press, false, &mut out);
+        assert_eq!(out, vec![MenuInput::Favorite]);
+        out.clear();
+        // Legacy `0x00b6` also emits MenuInput::Favorite
+        link.on_rx_frame(&encode_vip_frame(0x00b6, &[1]), false, &mut out);
+        assert_eq!(out, vec![MenuInput::Favorite]);
+        out.clear();
+        // Unrecognized switch MsgID (`0x00a5`) logs once and emits zero menu actions
+        link.on_rx_frame(&encode_vip_frame(0x00a5, &[1]), false, &mut out);
+        assert!(out.is_empty());
+
+        // Mazda built-in SD reader `Generic Ultra HS-COMBO` classifies as SdCard
+        assert_eq!(
+            classify_removable_scratch_kind("Generic", "Ultra HS-COMBO"),
+            ScratchMedia::SdCard
+        );
+
+        // Sector 0 sniffer detects exFAT, NTFS, and all-zero unformatted media
+        let mut exfat = [0u8; 512];
+        exfat[3..11].copy_from_slice(b"EXFAT   ");
+        assert_eq!(
+            sniff_unsupported_fs_magic(&exfat),
+            Some(UnsupportedFsKind::Exfat)
+        );
+        let mut ntfs = [0u8; 512];
+        ntfs[3..11].copy_from_slice(b"NTFS    ");
+        assert_eq!(
+            sniff_unsupported_fs_magic(&ntfs),
+            Some(UnsupportedFsKind::Ntfs)
+        );
+        let all_zero = [0u8; 512];
+        assert_eq!(
+            sniff_unsupported_fs_magic(&all_zero),
+            Some(UnsupportedFsKind::Unformatted)
+        );
+        let mut fat32 = [0u8; 512];
+        fat32[3..11].copy_from_slice(b"MSDOS5.0");
+        fat32[510] = 0x55;
+        fat32[511] = 0xAA;
+        assert_eq!(sniff_unsupported_fs_magic(&fat32), None);
+
+        // Block disk name extractor handles partitions and whole disks while rejecting non-sd*
+        assert_eq!(
+            block_disk_name_from_dev_path(Path::new("/dev/sda1")).as_deref(),
+            Some("sda")
+        );
+        assert_eq!(
+            block_disk_name_from_dev_path(Path::new("/dev/sdb")).as_deref(),
+            Some("sdb")
+        );
+        assert_eq!(
+            block_disk_name_from_dev_path(Path::new("/dev/mmcblk0p3")),
+            None
+        );
     }
 }

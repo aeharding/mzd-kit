@@ -5720,6 +5720,7 @@ fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
             expected_initramfs_sha256: ir_sha,
             rootfs_rel: "rootfs.tar".to_string(),
             expected_rootfs_sha256: Some(ir_sha),
+            os_id: Some("greenlight".to_string()),
             os_name: Some("Greenlight".to_string()),
             os_version: Some("0.5.0".to_string()),
             scratch_dev: Some("/dev/sda1".to_string()),
@@ -5731,6 +5732,7 @@ fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
     assert!(txt_i.contains("GL_FH_ACTION=path-a-install"));
     assert!(txt_i.contains("GL_FH_ROOTFS_REL=rootfs.tar"));
     assert!(txt_i.contains(&format!("GL_FH_ROOTFS_SHA256={ir_sha}")));
+    assert!(txt_i.contains("GL_FH_OS_ID=greenlight"));
     assert!(txt_i.contains("GL_FH_OS_VERSION=0.5.0"));
     assert!(txt_i.contains("GL_FH_SCRATCH_DEV=/dev/sda1"));
 
@@ -5748,6 +5750,7 @@ fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
                 expected_initramfs_sha256: ir_sha,
                 rootfs_rel: "../escape".to_string(),
                 expected_rootfs_sha256: None,
+                os_id: None,
                 os_name: None,
                 os_version: None,
                 scratch_dev: None,
@@ -5787,6 +5790,7 @@ fn flash_helper_initrd_builds_path_a_install_and_uninstall_overlays() {
             expected_initramfs_sha256: ir_sha,
             rootfs_rel: "rootfs".to_string(),
             expected_rootfs_sha256: None,
+            os_id: None,
             os_name: Some("Greenlight".to_string()),
             os_version: None,
             scratch_dev: None,

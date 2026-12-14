@@ -3,7 +3,7 @@
 //!
 //! Strictly matches the approved minimalist monochrome visual spec:
 //! - Standard `Cancel`-default 2-step confirmation screens (never accidental destructive clicks)
-//! - Mazda physical `★` Favorites button (`VIP 0x00b6`) toggles power-on default OS (`Custom`/`Stock`)
+//! - Mazda physical `★` Favorites button (`VIP 0x00a9`, legacy `0x00b6`) toggles power-on default OS (`Custom`/`Stock`)
 //! - Option 2A live USB/SD scratch gate (`>= 3 GiB` writable) on `ConfirmUninstall`
 //! - Clean 2-row `Cancel` / `Install` confirmation with `Install <Name>?` title and quiet `mzd-boot` version transition note
 //! - Live USB hotplug keeps `Restore Factory` visible
@@ -128,7 +128,7 @@ fn normalize_mzd_boot_version(raw: &str) -> &str {
     t
 }
 
-/// Power-on default OS selection toggled via the Mazda physical `★` Favorites button (`VIP 0x00b6`).
+/// Power-on default OS selection toggled via the Mazda physical `★` Favorites button (`VIP 0x00a9`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultOsChoice {
     Custom,
@@ -151,10 +151,97 @@ impl ScratchMedia {
     }
 }
 
+/// Specific reason an inserted removable SD card cannot serve as temporary backup storage
+/// during Option 2A Restore Factory (shown in amber instead of the generic USB prompt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScratchIssue {
+    /// SD card formatted with exFAT (Stock 3.0.35 lacks an exFAT kernel driver).
+    ExfatSd,
+    /// SD card formatted with NTFS (Stock 3.0.35 lacks an NTFS kernel driver).
+    NtfsSd,
+    /// SD card sector 0 is all zeros (unformatted / wiped media).
+    UnformattedSd,
+    /// Writable FAT32/ext4 SD card with less than 3 GiB free.
+    InsufficientSpaceSd,
+    /// Hardware write-protected (`/sys/block/sdX/ro == 1`) or write-locked SD card.
+    ReadOnlySd,
+}
+
+impl ScratchIssue {
+    pub const fn guidance_text(self) -> &'static str {
+        match self {
+            Self::ExfatSd => "SD card is exFAT. Use FAT32 SD or USB (3 GB free).",
+            Self::NtfsSd => "SD card is NTFS. Use FAT32 SD or USB (3 GB free).",
+            Self::UnformattedSd => "SD card is unformatted. Format as FAT32 (3 GB free).",
+            Self::InsufficientSpaceSd => "SD card needs 3 GB free for temporary backup.",
+            Self::ReadOnlySd => "SD card is read-only. Use another SD or USB drive.",
+        }
+    }
+}
+
+/// Completion screen kind shown after a successful Install or Restore Factory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompleteKind {
+    Install,
+    Restore,
+}
+
+impl CompleteKind {
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Install => "Install Complete",
+            Self::Restore => "Restore Complete",
+        }
+    }
+
+    pub const fn prompt_text(self, media_removed: bool) -> &'static str {
+        if media_removed {
+            "Drive removed. Press OK to restart."
+        } else {
+            "Remove the USB drive, then press OK to restart."
+        }
+    }
+}
+
+/// Calm, driver-safe error screen categories (zero raw errno or technical jargon).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorScreenKind {
+    InstallFailedPreWrite,
+    UpdateFailedPreWrite,
+    RestoreFailedPreWrite,
+    RecoverySafeToResume,
+}
+
+impl ErrorScreenKind {
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::InstallFailedPreWrite => "Install Failed",
+            Self::UpdateFailedPreWrite => "Update Failed",
+            Self::RestoreFailedPreWrite => "Restore Failed",
+            Self::RecoverySafeToResume => "Operation Interrupted",
+        }
+    }
+
+    pub const fn body(self) -> &'static str {
+        match self {
+            Self::InstallFailedPreWrite
+            | Self::UpdateFailedPreWrite
+            | Self::RestoreFailedPreWrite => {
+                "Your car was not modified. Check the USB drive and try again."
+            }
+            Self::RecoverySafeToResume => {
+                "Your backup is safe on the USB/SD drive. Leave the drive plugged in and restart to resume automatically."
+            }
+        }
+    }
+}
+
 /// Verified USB OS bundle currently plugged in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbBundleInfo {
     pub bundle_dir: PathBuf,
+    /// Optional stable slug identifier from `cmu-boot.toml` (`id = "greenlight"`).
+    pub id: Option<String>,
     pub name: String,
     pub version: Option<String>,
     pub kernel_path: PathBuf,
@@ -167,6 +254,8 @@ pub struct UsbBundleInfo {
     /// flashed into `/dev/ffx00` during Path A installs when `initramfs` is a larger Live-USB `Try` payload.
     pub mzd_boot_initramfs_path: Option<PathBuf>,
     pub mzd_boot_initramfs_sha256: Option<String>,
+    /// Optional precomputed SHA-256 of `rootfs.tar` from `cmu-boot.toml` / `SHA256SUMS`.
+    pub rootfs_tar_sha256: Option<String>,
     pub cmdline: Option<String>,
     /// Deterministic `MZD_BOOT_SPLIT_V1` SHA-256 of the standalone `mzd-boot` payload bundled on
     /// this USB stick (`None` if the bundle carries no standalone `mzd-boot` initramfs payload).
@@ -266,20 +355,20 @@ pub struct ProgressStep {
 
 pub const FIRST_INSTALL_STEPS: [ProgressStep; 3] = [
     ProgressStep {
-        pct: 22,
-        label: "Backing up Mazda system",
-        eta_secs: Some(150),
+        pct: 0,
+        label: "Preparing",
+        eta_secs: None,
         done: false,
     },
     ProgressStep {
-        pct: 64,
-        label: "Restoring Mazda system",
+        pct: 50,
+        label: "Restoring Mazda resources",
         eta_secs: Some(90),
         done: false,
     },
     ProgressStep {
         pct: 100,
-        label: "Restarting",
+        label: "Complete",
         eta_secs: None,
         done: true,
     },
@@ -287,20 +376,20 @@ pub const FIRST_INSTALL_STEPS: [ProgressStep; 3] = [
 
 pub const INSTALL_STEPS: [ProgressStep; 3] = [
     ProgressStep {
-        pct: 25,
-        label: "Verifying",
+        pct: 0,
+        label: "Preparing",
         eta_secs: None,
         done: false,
     },
     ProgressStep {
-        pct: 64,
+        pct: 50,
         label: "Installing",
         eta_secs: Some(15),
         done: false,
     },
     ProgressStep {
         pct: 100,
-        label: "Restarting",
+        label: "Complete",
         eta_secs: None,
         done: true,
     },
@@ -308,20 +397,20 @@ pub const INSTALL_STEPS: [ProgressStep; 3] = [
 
 pub const UNINSTALL_STEPS: [ProgressStep; 3] = [
     ProgressStep {
-        pct: 22,
-        label: "Backing up Mazda system",
-        eta_secs: Some(150),
+        pct: 0,
+        label: "Preparing",
+        eta_secs: None,
         done: false,
     },
     ProgressStep {
-        pct: 64,
-        label: "Restoring Mazda system",
+        pct: 50,
+        label: "Restoring Mazda resources",
         eta_secs: Some(90),
         done: false,
     },
     ProgressStep {
         pct: 100,
-        label: "Restarting",
+        label: "Complete",
         eta_secs: None,
         done: true,
     },
@@ -373,6 +462,16 @@ pub enum Screen {
         pct_override: Option<u8>,
         eta_secs_override: Option<u16>,
     },
+    /// Post-action completion screen prompting the driver to unplug USB and press OK to restart.
+    ActionComplete {
+        kind: CompleteKind,
+        media_removed: bool,
+    },
+    /// Calm error screen explaining safety state and offering Back to Menu or Restart.
+    Error {
+        kind: ErrorScreenKind,
+        can_return_to_menu: bool,
+    },
 }
 
 /// Strictly Commander-knob-only input events (zero touch events exist).
@@ -385,7 +484,7 @@ pub enum MenuInput {
     OkPress,
     OkRelease,
     Back,
-    /// Mazda physical `★` Favorites button (`VIP 0x00b6`, toggles default OS on bootable rows).
+    /// Mazda physical `★` Favorites button (`VIP 0x00a9`, legacy `0x00b6`), toggles default OS on bootable rows.
     Favorite,
     Preempt,
     Tick1s,
@@ -393,6 +492,10 @@ pub enum MenuInput {
     UsbRemoved,
     /// Live removable USB/SD (`>= 3 GiB` writable) scratch media change for Option 2A Uninstall.
     ScratchMediaChanged(Option<ScratchMedia>),
+    /// Specific SD scratch issue (exFAT / NTFS / <3 GB / read-only) detected when no scratch media is ready.
+    ScratchIssueChanged(Option<ScratchIssue>),
+    /// Watched removable drive was physically unplugged while on `Screen::ActionComplete`.
+    WatchedMediaRemoved,
 }
 
 /// Parse a single ASCII byte from `--stdin-keys` hosted mode.
@@ -592,6 +695,8 @@ pub enum MenuAction {
     UninstallStock,
     /// User toggled the power-on default OS via `★` Favorites; persist to `boot-state.toml` and stay in menu!
     PersistDefaultOs(DefaultOsChoice),
+    /// Driver confirmed `[Restart]` on `Screen::ActionComplete` or `Screen::Error`.
+    Restart,
     Dismiss,
     Preempted,
 }
@@ -617,6 +722,10 @@ pub struct MenuState {
     /// `mmcblk0p3` installs; false for legacy Split-TOOB installs without `mmcblk0p3`).
     pub require_scratch_for_uninstall: bool,
     pub scratch_media: Option<ScratchMedia>,
+    /// Specific amber guidance when an inserted SD card is unsuitable (exFAT / NTFS / <3 GB / RO).
+    pub scratch_issue: Option<ScratchIssue>,
+    /// Transient inline amber notice shown on Main/MainWithUsb (e.g. `"Could not save default."`).
+    pub status_notice: Option<String>,
     pub allow_install: bool,
     pub allow_uninstall: bool,
     pub usb: Option<UsbBundleInfo>,
@@ -646,6 +755,8 @@ impl MenuState {
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
+            scratch_issue: None,
+            status_notice: None,
             allow_install,
             allow_uninstall,
             usb,
@@ -670,6 +781,8 @@ impl MenuState {
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
+            scratch_issue: None,
+            status_notice: None,
             allow_install,
             allow_uninstall,
             usb: None,
@@ -697,10 +810,66 @@ impl MenuState {
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: false,
             scratch_media: None,
+            scratch_issue: None,
+            status_notice: None,
             allow_install,
             allow_uninstall: false,
             usb: Some(usb),
             screen: Screen::ParkedPopup { focus: 0 },
+        }
+    }
+
+    pub fn new_complete(
+        version: impl Into<String>,
+        kind: CompleteKind,
+        media_removed: bool,
+    ) -> Self {
+        Self {
+            version: version.into(),
+            installed_name: DEFAULT_INSTALLED_NAME.to_string(),
+            installed_version: None,
+            installed_mzd_boot_sha256: None,
+            is_first_time_install: false,
+            cancel_exits_to_stock: false,
+            default_os: DefaultOsChoice::Custom,
+            require_scratch_for_uninstall: false,
+            scratch_media: None,
+            scratch_issue: None,
+            status_notice: None,
+            allow_install: false,
+            allow_uninstall: false,
+            usb: None,
+            screen: Screen::ActionComplete {
+                kind,
+                media_removed,
+            },
+        }
+    }
+
+    pub fn new_error(
+        version: impl Into<String>,
+        kind: ErrorScreenKind,
+        can_return_to_menu: bool,
+    ) -> Self {
+        Self {
+            version: version.into(),
+            installed_name: DEFAULT_INSTALLED_NAME.to_string(),
+            installed_version: None,
+            installed_mzd_boot_sha256: None,
+            is_first_time_install: false,
+            cancel_exits_to_stock: false,
+            default_os: DefaultOsChoice::Custom,
+            require_scratch_for_uninstall: false,
+            scratch_media: None,
+            scratch_issue: None,
+            status_notice: None,
+            allow_install: false,
+            allow_uninstall: false,
+            usb: None,
+            screen: Screen::Error {
+                kind,
+                can_return_to_menu,
+            },
         }
     }
 
@@ -865,6 +1034,7 @@ impl MenuState {
                 }
             }
             Screen::Progress { .. } => 0,
+            Screen::ActionComplete { .. } | Screen::Error { .. } => 1,
         }
     }
 
@@ -958,6 +1128,9 @@ impl MenuState {
             MenuInput::OkRelease => MenuAction::None,
             MenuInput::ScratchMediaChanged(media) => {
                 self.scratch_media = media;
+                if media.is_some() {
+                    self.scratch_issue = None;
+                }
                 if let Screen::ConfirmUninstall { focus, return_to } = self.screen {
                     if !self.uninstall_ready() && focus > 0 {
                         // Immediately clamp focus back to Cancel if scratch drive is unplugged!
@@ -966,6 +1139,19 @@ impl MenuState {
                             return_to,
                         };
                     }
+                }
+                MenuAction::None
+            }
+            MenuInput::ScratchIssueChanged(issue) => {
+                self.scratch_issue = issue;
+                MenuAction::None
+            }
+            MenuInput::WatchedMediaRemoved => {
+                if let Screen::ActionComplete { kind, .. } = self.screen {
+                    self.screen = Screen::ActionComplete {
+                        kind,
+                        media_removed: true,
+                    };
                 }
                 MenuAction::None
             }
@@ -1027,16 +1213,27 @@ impl MenuState {
                 }
             }
             MenuInput::RotateCw | MenuInput::Right => {
+                self.status_notice = None;
                 self.rotate(1);
                 MenuAction::None
             }
             MenuInput::RotateCcw | MenuInput::Left => {
+                self.status_notice = None;
                 self.rotate(-1);
                 MenuAction::None
             }
-            MenuInput::Favorite => self.handle_favorite(),
-            MenuInput::Back => self.handle_back(),
-            MenuInput::OkPress => self.handle_ok(),
+            MenuInput::Favorite => {
+                self.status_notice = None;
+                self.handle_favorite()
+            }
+            MenuInput::Back => {
+                self.status_notice = None;
+                self.handle_back()
+            }
+            MenuInput::OkPress => {
+                self.status_notice = None;
+                self.handle_ok()
+            }
         }
     }
 
@@ -1098,7 +1295,9 @@ impl MenuState {
                 return_to,
             },
             Screen::ParkedPopup { focus } => Screen::ParkedPopup { focus: step(focus) },
-            Screen::Progress { .. } => self.screen,
+            Screen::Progress { .. } | Screen::ActionComplete { .. } | Screen::Error { .. } => {
+                self.screen
+            }
         };
     }
 
@@ -1121,7 +1320,19 @@ impl MenuState {
                 DefaultOsChoice::Custom => MenuAction::BootInstalled,
                 DefaultOsChoice::Stock => MenuAction::BootStock,
             },
-            Screen::Progress { .. } => MenuAction::None,
+            Screen::Error {
+                can_return_to_menu: true,
+                ..
+            } => {
+                self.return_to_screen(ReturnScreen::Main);
+                MenuAction::None
+            }
+            Screen::Progress { .. }
+            | Screen::ActionComplete { .. }
+            | Screen::Error {
+                can_return_to_menu: false,
+                ..
+            } => MenuAction::None,
         }
     }
 
@@ -1233,6 +1444,17 @@ impl MenuState {
                 _ => MenuAction::Dismiss,
             },
             Screen::Progress { .. } => MenuAction::None,
+            Screen::ActionComplete { .. } => MenuAction::Restart,
+            Screen::Error {
+                can_return_to_menu, ..
+            } => {
+                if can_return_to_menu {
+                    self.return_to_screen(ReturnScreen::Main);
+                    MenuAction::None
+                } else {
+                    MenuAction::Restart
+                }
+            }
         }
     }
 
@@ -1271,6 +1493,7 @@ mod tests {
     fn sample_usb(name: &str) -> UsbBundleInfo {
         UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
+            id: None,
             name: name.to_string(),
             version: None,
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
@@ -1281,6 +1504,7 @@ mod tests {
             initramfs_sha256: Some("11".repeat(32)),
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
@@ -2019,5 +2243,68 @@ mod tests {
             pop.handle_input(MenuInput::RotateCw);
         }
         assert_eq!(pop.screen, Screen::ParkedPopup { focus: 2 });
+    }
+
+    #[test]
+    fn progress_starts_at_zero_complete_error_and_scratch_issue_transitions() {
+        // Initial progress step MUST start at 0% "Preparing" (zero 22% -> 9% jump!)
+        assert_eq!(FIRST_INSTALL_STEPS[0].pct, 0);
+        assert_eq!(FIRST_INSTALL_STEPS[0].label, "Preparing");
+        assert_eq!(INSTALL_STEPS[0].pct, 0);
+        assert_eq!(INSTALL_STEPS[0].label, "Preparing");
+        assert_eq!(UNINSTALL_STEPS[0].pct, 0);
+        assert_eq!(UNINSTALL_STEPS[0].label, "Preparing");
+        assert_eq!(FIRST_INSTALL_STEPS[1].label, "Restoring Mazda resources");
+        assert_eq!(UNINSTALL_STEPS[1].label, "Restoring Mazda resources");
+
+        // ScratchIssue sets amber notice and clears once valid ScratchMedia arrives
+        let mut st = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
+        st.handle_input(MenuInput::ScratchIssueChanged(Some(
+            ScratchIssue::UnformattedSd,
+        )));
+        assert_eq!(st.scratch_issue, Some(ScratchIssue::UnformattedSd));
+        st.handle_input(MenuInput::ScratchMediaChanged(Some(ScratchMedia::SdCard)));
+        assert_eq!(st.scratch_issue, None);
+
+        // Status notice clears on next user navigation
+        st.status_notice = Some("Could not save default.".to_string());
+        st.handle_input(MenuInput::RotateCw);
+        assert!(st.status_notice.is_none());
+
+        // ActionComplete updates live on WatchedMediaRemoved & returns Restart (blocked in Reverse!)
+        let mut done = MenuState::new_complete("v0.4.0", CompleteKind::Install, false);
+        assert_eq!(done.handle_input(MenuInput::Back), MenuAction::None);
+        done.handle_input(MenuInput::WatchedMediaRemoved);
+        assert_eq!(
+            done.screen,
+            Screen::ActionComplete {
+                kind: CompleteKind::Install,
+                media_removed: true
+            }
+        );
+        assert_eq!(
+            done.handle_input_with_reverse_guard(MenuInput::OkPress, true),
+            MenuAction::None,
+            "FMVSS 111 Reverse interlock MUST block Restart while in Reverse"
+        );
+        assert_eq!(
+            done.handle_input_with_reverse_guard(MenuInput::OkPress, false),
+            MenuAction::Restart
+        );
+
+        // Error screen with can_return_to_menu=true returns to Main on OK or Back
+        let mut err_menu =
+            MenuState::new_error("v0.4.0", ErrorScreenKind::UpdateFailedPreWrite, true);
+        assert_eq!(err_menu.handle_input(MenuInput::OkPress), MenuAction::None);
+        assert_eq!(err_menu.screen, Screen::Main { focus: 0 });
+
+        // Error screen with can_return_to_menu=false triggers Restart on OK and ignores Back
+        let mut err_reboot =
+            MenuState::new_error("v0.4.0", ErrorScreenKind::RecoverySafeToResume, false);
+        assert_eq!(err_reboot.handle_input(MenuInput::Back), MenuAction::None);
+        assert_eq!(
+            err_reboot.handle_input(MenuInput::OkPress),
+            MenuAction::Restart
+        );
     }
 }

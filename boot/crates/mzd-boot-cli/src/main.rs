@@ -26,15 +26,16 @@ use mzd_boot_layout::{
     ShrinkPolicy, HARDWARE_EMMC_TOTAL_SECTORS, MIB, SECTOR_SIZE,
 };
 use mzd_boot_menu::hw_linux::{
-    check_early_boot_trigger, run_hosted_usb_prompt, run_standalone_menu, HostedPromptConfig,
-    StandaloneMenuConfig, DEFAULT_USB_SETTLE_MS,
+    check_early_boot_trigger, remount_p3_mountpoint, run_hosted_usb_prompt, run_standalone_menu,
+    sync_filesystems, HostedPromptConfig, StandaloneMenuConfig, DEFAULT_USB_SETTLE_MS,
 };
 use mzd_boot_menu::png::write_xrgb8888_png;
 use mzd_boot_menu::render::{render_menu, Canvas, SCREEN_H, SCREEN_W};
 use mzd_boot_menu::state::{
-    sanitize_os_label, sanitize_os_version, split_os_name_version, DefaultOsChoice, InitialScreen,
-    MenuAction, MenuState, ProgressKind, ReturnScreen, ScratchMedia, Screen, UsbBundleInfo,
-    DEFAULT_INSTALLED_NAME, DEFAULT_RECOVERY_COUNTDOWN_S, DEFAULT_USB_NAME,
+    sanitize_os_label, sanitize_os_version, split_os_name_version, CompleteKind, DefaultOsChoice,
+    ErrorScreenKind, InitialScreen, MenuAction, MenuState, ProgressKind, ReturnScreen,
+    ScratchIssue, ScratchMedia, Screen, UsbBundleInfo, DEFAULT_INSTALLED_NAME,
+    DEFAULT_RECOVERY_COUNTDOWN_S, DEFAULT_USB_NAME,
 };
 use std::env;
 use std::fs;
@@ -662,14 +663,23 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
             Some(s) => format!("\"{}\"", json_escape(s)),
             None => "null".to_string(),
         };
+        let id_json = match &report.id {
+            Some(v) => format!("\"{}\"", json_escape(v)),
+            None => "null".to_string(),
+        };
         let version_json = match &report.version {
             Some(v) => format!("\"{}\"", json_escape(v)),
+            None => "null".to_string(),
+        };
+        let rootfs_tar_sha_json = match &report.rootfs_tar_sha256 {
+            Some(s) => format!("\"{}\"", json_escape(s)),
             None => "null".to_string(),
         };
         format!(
             "{{\n\
              \x20 \"status\": \"BUNDLE_VERIFY_OK\",\n\
              \x20 \"schema\": {},\n\
+             \x20 \"id\": {id_json},\n\
              \x20 \"name\": \"{}\",\n\
              \x20 \"version\": {version_json},\n\
              \x20 \"display_name\": \"{}\",\n\
@@ -679,6 +689,7 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
              \x20 \"dtb\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\", \"bootargs\": {dtb_bootargs_json}}},\n\
              \x20 \"initramfs\": {initramfs_json},\n\
              \x20 \"mzd_boot_initramfs\": {mzd_boot_initramfs_json},\n\
+             \x20 \"rootfs_tar_sha256\": {rootfs_tar_sha_json},\n\
              \x20 \"cmdline\": {cmdline_json},\n\
              \x20 \"safety\": {{\"max_unsettled_boots\": {}, \"defer_on_reverse\": {}, \"escape_hatch\": \"{}\"}}\n\
              }}",
@@ -701,6 +712,9 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
             "BUNDLE_VERIFY_OK: name=\"{}\" board={} schema={}",
             report.display_name, report.board, report.schema
         )];
+        if let Some(ref id) = report.id {
+            lines.push(format!("  id        : {id}"));
+        }
         if let (Some(p), Some(bytes), Some(sha)) = (
             &report.kexec_module_path,
             report.kexec_module_bytes,
@@ -744,6 +758,9 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
                 "  mzd_boot  : {} ({bytes} B, sha256={sha})",
                 p.display()
             ));
+        }
+        if let Some(ref rf_sha) = report.rootfs_tar_sha256 {
+            lines.push(format!("  rootfs.tar: sha256={rf_sha}"));
         }
         lines.push(format!(
             "  safety    : max_unsettled_boots={} defer_on_reverse={} escape_hatch={}",
@@ -895,33 +912,42 @@ fn version_badge() -> String {
 }
 
 /// Atomically persist `default_os` (`★` Favorites toggle) to `boot-state.toml`.
-/// If the containing `mmcblk0p3` mount is currently read-only (`EROFS`), briefly remounts it
-/// `rw`, writes atomically (`tmp -> fsync -> rename`), and unconditionally remounts `ro`.
-fn persist_default_os_to_boot_state(path: &Path, choice: DefaultOsChoice) {
-    let Ok(mut bs) = load_boot_state(path) else {
-        return;
-    };
+/// If the containing `mmcblk0p3` mount is currently read-only (`EROFS`), uses direct Linux
+/// `mount(NULL, mnt, NULL, MS_REMOUNT | ...)` (never BusyBox `/etc/fstab` `mount -o remount`)
+/// to briefly remount `rw,sync`, writes atomically (`tmp -> fsync -> rename`), calls `sync(2)`,
+/// and unconditionally remounts `ro`. Fails loudly on any error instead of silently swallowing!
+fn persist_default_os_to_boot_state(path: &Path, choice: DefaultOsChoice) -> Result<(), String> {
+    let mut bs =
+        load_boot_state(path).map_err(|e| format!("load boot-state {}: {e}", path.display()))?;
     bs.set_default_os(match choice {
         DefaultOsChoice::Custom => DefaultOs::Custom,
         DefaultOsChoice::Stock => DefaultOs::Stock,
     });
-    if save_boot_state_atomic(path, &bs).is_ok() {
-        return;
-    }
-    // `<mnt>/mzd-boot/boot-state.toml` -> mountpoint is grandparent directory (`<mnt>`).
-    if let Some(mnt) = path.parent().and_then(|d| d.parent()) {
-        if Command::new("mount")
-            .args(["-o", "remount,rw"])
-            .arg(mnt)
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            let _ = save_boot_state_atomic(path, &bs);
-            let _ = Command::new("sync").status();
-            let _ = Command::new("mount")
-                .args(["-o", "remount,ro"])
-                .arg(mnt)
-                .status();
+    match save_boot_state_atomic(path, &bs) {
+        Ok(()) => {
+            sync_filesystems();
+            Ok(())
+        }
+        Err(first_err) => {
+            // `<mnt>/mzd-boot/boot-state.toml` -> mountpoint is grandparent directory (`<mnt>`).
+            let Some(mnt) = path.parent().and_then(|d| d.parent()) else {
+                return Err(format!("save boot-state {}: {first_err}", path.display()));
+            };
+            remount_p3_mountpoint(mnt, true, true).map_err(|rem_err| {
+                format!(
+                    "save boot-state {} failed ({first_err}); remount rw failed ({rem_err})",
+                    path.display()
+                )
+            })?;
+            let write_res = save_boot_state_atomic(path, &bs);
+            sync_filesystems();
+            if let Err(ro_err) = remount_p3_mountpoint(mnt, false, false) {
+                eprintln!(
+                    "MZD_BOOT_DEFAULT_PERSIST_WARN: remount {} ro failed: {ro_err}",
+                    mnt.display()
+                );
+            }
+            write_res.map_err(|e| format!("save boot-state {} after remount: {e}", path.display()))
         }
     }
 }
@@ -943,6 +969,9 @@ struct MenuCliArgs {
     boot_state_path: Option<PathBuf>,
     default_os_override: Option<DefaultOsChoice>,
     scratch_ready_override: Option<Option<ScratchMedia>>,
+    scratch_issue_override: Option<ScratchIssue>,
+    media_removed_override: bool,
+    status_notice_override: Option<String>,
     no_scratch_gate: bool,
     stock_toob: PathBuf,
     carrier_bin: PathBuf,
@@ -980,6 +1009,9 @@ fn parse_menu_args(args: &[String]) -> Result<MenuCliArgs, String> {
         boot_state_path: None,
         default_os_override: None,
         scratch_ready_override: None,
+        scratch_issue_override: None,
+        media_removed_override: false,
+        status_notice_override: None,
         no_scratch_gate: false,
         stock_toob: PathBuf::from(DEFAULT_STOCK_TOOB_PATH),
         carrier_bin: PathBuf::from("/bin/mzd-carrier"),
@@ -1111,6 +1143,31 @@ fn parse_menu_args(args: &[String]) -> Result<MenuCliArgs, String> {
                 });
                 i += 2;
             }
+            "--scratch-issue" => {
+                let raw = require_str("--scratch-issue", args.get(i + 1))?;
+                parsed.scratch_issue_override = Some(match raw {
+                    "exfat-sd" => ScratchIssue::ExfatSd,
+                    "ntfs-sd" => ScratchIssue::NtfsSd,
+                    "unformatted-sd" => ScratchIssue::UnformattedSd,
+                    "low-space-sd" => ScratchIssue::InsufficientSpaceSd,
+                    "ro-sd" => ScratchIssue::ReadOnlySd,
+                    other => {
+                        return Err(format!(
+                            "invalid --scratch-issue '{other}' (expected exfat-sd, ntfs-sd, unformatted-sd, low-space-sd, or ro-sd)"
+                        ));
+                    }
+                });
+                i += 2;
+            }
+            "--media-removed" => {
+                parsed.media_removed_override = true;
+                i += 1;
+            }
+            "--status-notice" => {
+                parsed.status_notice_override =
+                    Some(require_str("--status-notice", args.get(i + 1))?.to_string());
+                i += 2;
+            }
             "--no-scratch-gate" => {
                 parsed.no_scratch_gate = true;
                 i += 1;
@@ -1199,6 +1256,9 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         boot_state_path,
         default_os_override,
         scratch_ready_override,
+        scratch_issue_override,
+        media_removed_override,
+        status_notice_override,
         no_scratch_gate,
         stock_toob,
         carrier_bin,
@@ -1298,6 +1358,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         let usb_ver = sanitize_os_version(usb_ver_arg.as_deref());
         let dummy_usb = UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
+            id: None,
             name: usb_name,
             version: usb_ver,
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
@@ -1308,6 +1369,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             initramfs_sha256: None,
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: usb_boot_sha_override,
             bundled_mzd_boot_version: sanitize_os_version(usb_boot_ver_override.as_deref()),
@@ -1365,9 +1427,51 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                 },
                 None,
             ),
+            "complete-install" => (
+                Screen::ActionComplete {
+                    kind: CompleteKind::Install,
+                    media_removed: media_removed_override,
+                },
+                None,
+            ),
+            "complete-restore" => (
+                Screen::ActionComplete {
+                    kind: CompleteKind::Restore,
+                    media_removed: media_removed_override,
+                },
+                None,
+            ),
+            "error-install" => (
+                Screen::Error {
+                    kind: ErrorScreenKind::InstallFailedPreWrite,
+                    can_return_to_menu: true,
+                },
+                None,
+            ),
+            "error-update" => (
+                Screen::Error {
+                    kind: ErrorScreenKind::UpdateFailedPreWrite,
+                    can_return_to_menu: true,
+                },
+                None,
+            ),
+            "error-restore" => (
+                Screen::Error {
+                    kind: ErrorScreenKind::RestoreFailedPreWrite,
+                    can_return_to_menu: true,
+                },
+                None,
+            ),
+            "error-recovery" => (
+                Screen::Error {
+                    kind: ErrorScreenKind::RecoverySafeToResume,
+                    can_return_to_menu: false,
+                },
+                None,
+            ),
             other => {
                 return Err(format!(
-                    "unknown --screen '{other}' (expected main, recovery, usb, confirm-uninstall, confirm-install, popup, first-install, installing, or uninstalling)"
+                    "unknown --screen '{other}' (expected main, recovery, usb, confirm-uninstall, confirm-install, popup, first-install, installing, uninstalling, complete-install, complete-restore, error-install, error-update, error-restore, or error-recovery)"
                 ));
             }
         };
@@ -1381,6 +1485,8 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             default_os: initial_default_os,
             require_scratch_for_uninstall,
             scratch_media: initial_scratch,
+            scratch_issue: scratch_issue_override,
+            status_notice: status_notice_override,
             allow_install,
             allow_uninstall,
             usb,
@@ -1443,10 +1549,11 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     state.default_os = effective_default_os;
     state.require_scratch_for_uninstall = require_scratch_for_uninstall;
     state.scratch_media = initial_scratch;
+    state.scratch_issue = scratch_issue_override;
     let stock_toob_fallback_dst =
         resolve_usb_stock_toob_fallback_dst(has_stock, is_confirm_install_cmdline);
-    let cfg = StandaloneMenuConfig {
-        drm_device,
+    let mut cfg = StandaloneMenuConfig {
+        drm_device: drm_device.clone(),
         probe_ms,
         skip_hw_probe: false,
         initial_screen: if recovery {
@@ -1457,31 +1564,81 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         usb_settle_ms,
         stock_toob_fallback_dst,
         bench_stdin,
+        watch_removed_dev: None,
+        skip_initial_screen_override: false,
     };
-    let bs_path_for_cb = boot_state_path.clone();
-    // Keep `_outcome` alive across `execute_standalone_menu_action` so any active USB mountpoint
-    // (for TryUsb / InstallUsb) and progress DRM scanout stay intact until action execution ends!
     let stock_toob = resolve_stock_toob_default(&stock_toob);
-    let outcome = run_standalone_menu(&mut state, &cfg, move |choice| {
-        if let Some(ref p) = bs_path_for_cb {
-            persist_default_os_to_boot_state(p, choice);
+    loop {
+        let bs_path_for_cb = boot_state_path.clone();
+        // Keep `outcome` alive across `execute_standalone_menu_action` so any active USB mountpoint
+        // (for TryUsb / InstallUsb) and progress DRM scanout stay intact until action execution ends!
+        let outcome = run_standalone_menu(&mut state, &cfg, move |choice| {
+            if let Some(ref p) = bs_path_for_cb {
+                persist_default_os_to_boot_state(p, choice)
+            } else {
+                Err("no boot-state.toml path configured".to_string())
+            }
+        })?;
+        let action = outcome.action.clone();
+        let outcome_usb_dev = outcome.usb_dev.clone();
+        let effective_stock_toob = outcome
+            .recovered_stock_toob
+            .as_deref()
+            .unwrap_or(&stock_toob)
+            .to_path_buf();
+        let installed_base_name = state.installed_base_name().to_string();
+        let res = execute_standalone_menu_action(
+            action.clone(),
+            &installed_base_name,
+            boot_state_path.as_deref(),
+            &effective_stock_toob,
+            &carrier_bin,
+            &option_a2_bin,
+            outcome.scratch_dev.as_deref(),
+            outcome_usb_dev.as_deref(),
+        );
+        match res {
+            Ok(cmd_res) if cmd_res.output == "MENU_ACTION: install_usb_path_a_swap" => {
+                // Drop `outcome` FIRST so USB is cleanly unmounted & DRM master is released before
+                // presenting `"Install Complete — Remove the USB drive, then press OK to restart."`!
+                drop(outcome);
+                let mut done_state =
+                    MenuState::new_complete(version_badge(), CompleteKind::Install, false);
+                let done_cfg = StandaloneMenuConfig {
+                    drm_device: drm_device.clone(),
+                    probe_ms: 0,
+                    skip_hw_probe: true,
+                    initial_screen: InitialScreen::Menu,
+                    usb_settle_ms: 0,
+                    stock_toob_fallback_dst: None,
+                    bench_stdin,
+                    watch_removed_dev: outcome_usb_dev,
+                    skip_initial_screen_override: true,
+                };
+                if let Err(done_err) = run_standalone_menu(&mut done_state, &done_cfg, |_| Ok(())) {
+                    eprintln!("MZD_BOOT_COMPLETE_SCREEN_WARN: {done_err}");
+                }
+                return Ok(cmd_res);
+            }
+            Ok(cmd_res) => return Ok(cmd_res),
+            Err(err_msg) => {
+                eprintln!("MZD_BOOT_ACTION_ERROR: {err_msg}");
+                drop(outcome);
+                let err_kind = match action {
+                    MenuAction::UninstallStock => ErrorScreenKind::RestoreFailedPreWrite,
+                    MenuAction::InstallUsb(_) if !state.is_first_time_install => {
+                        ErrorScreenKind::UpdateFailedPreWrite
+                    }
+                    _ => ErrorScreenKind::InstallFailedPreWrite,
+                };
+                state.screen = Screen::Error {
+                    kind: err_kind,
+                    can_return_to_menu: true,
+                };
+                cfg.skip_initial_screen_override = true;
+            }
         }
-    })?;
-    let effective_stock_toob = outcome
-        .recovered_stock_toob
-        .as_deref()
-        .unwrap_or(&stock_toob);
-    let installed_base_name = state.installed_base_name().to_string();
-    execute_standalone_menu_action(
-        outcome.action.clone(),
-        &installed_base_name,
-        boot_state_path.as_deref(),
-        effective_stock_toob,
-        &carrier_bin,
-        &option_a2_bin,
-        outcome.scratch_dev.as_deref(),
-        outcome.usb_dev.as_deref(),
-    )
+    }
 }
 
 struct TempFileGuard(PathBuf);
@@ -1497,8 +1654,10 @@ struct StagedInstallBundle {
     kernel_sha256: String,
     initramfs: Option<(PathBuf, String)>,
     mzd_boot_payload_sha256: Option<String>,
+    os_id: Option<String>,
     os_name: String,
     os_version: Option<String>,
+    rootfs_tar_sha256: Option<String>,
     cmdline: String,
 }
 
@@ -1642,8 +1801,10 @@ fn stage_spliced_install_kernel(
         kernel_sha256: spliced_sha,
         initramfs,
         mzd_boot_payload_sha256,
+        os_id: rep.id,
         os_name: raw_os_name,
         os_version: raw_os_version,
+        rootfs_tar_sha256: rep.rootfs_tar_sha256,
         cmdline: effective_cmdline,
     })
 }
@@ -1702,6 +1863,12 @@ impl P3RwMountGuard {
         if let Some(bs_path) = boot_state_path {
             if let Some(mnt) = bs_path.parent().and_then(|d| d.parent()) {
                 if bs_path.is_file() {
+                    if remount_p3_mountpoint(mnt, true, false).is_ok() {
+                        return Ok(Self {
+                            dir: mnt.to_path_buf(),
+                            unmount_on_drop: false,
+                        });
+                    }
                     let st = Command::new("mount")
                         .args(["-o", P3_SWAP_REMOUNT_RW_OPTS])
                         .arg(mnt)
@@ -1763,11 +1930,14 @@ impl P3RwMountGuard {
 
 impl Drop for P3RwMountGuard {
     fn drop(&mut self) {
+        sync_filesystems();
         let _ = Command::new("sync").status();
-        let _ = Command::new("mount")
-            .args(["-o", P3_SWAP_REMOUNT_RO_OPTS])
-            .arg(&self.dir)
-            .status();
+        if remount_p3_mountpoint(&self.dir, false, true).is_err() {
+            let _ = Command::new("mount")
+                .args(["-o", P3_SWAP_REMOUNT_RO_OPTS])
+                .arg(&self.dir)
+                .status();
+        }
         if self.unmount_on_drop {
             let _ = Command::new("umount").arg(&self.dir).status();
         }
@@ -1862,7 +2032,10 @@ fn resolve_option_a2_for_usb(default_bin: &Path, bundle_dir: &Path) -> PathBuf {
     default_bin.to_path_buf()
 }
 
-fn detect_usb_rootfs(bundle_dir: &Path) -> Option<DetectedUsbRootfs> {
+fn detect_usb_rootfs(
+    bundle_dir: &Path,
+    manifest_rootfs_tar_sha256: Option<&str>,
+) -> Option<DetectedUsbRootfs> {
     for rel in ["rootfs.tar", "boot/rootfs.tar"] {
         let p = bundle_dir.join(rel);
         if matches!(fs::symlink_metadata(&p), Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file())
@@ -1870,7 +2043,9 @@ fn detect_usb_rootfs(bundle_dir: &Path) -> Option<DetectedUsbRootfs> {
             return Some(DetectedUsbRootfs {
                 rel,
                 is_tar: true,
-                expected_sha256: lookup_sha256sums_entry(bundle_dir, rel),
+                expected_sha256: manifest_rootfs_tar_sha256
+                    .map(ToString::to_string)
+                    .or_else(|| lookup_sha256sums_entry(bundle_dir, rel)),
             });
         }
     }
@@ -1910,6 +2085,23 @@ fn execute_standalone_menu_action(
             code: ExitCode::from(12),
             output: "MENU_ACTION: preempted".to_string(),
         }),
+        MenuAction::Restart => {
+            sync_filesystems();
+            let _ = Command::new("sync").status();
+            let rebooted = Command::new("/bin/busybox")
+                .args(["reboot", "-f"])
+                .status()
+                .is_ok_and(|s| s.success())
+                || Command::new("/sbin/reboot")
+                    .arg("-f")
+                    .status()
+                    .is_ok_and(|s| s.success());
+            if rebooted {
+                Ok(CmdResult::ok("MENU_ACTION: restart".to_string()))
+            } else {
+                Err("restart command failed".to_string())
+            }
+        }
         MenuAction::BootStock => {
             if !stock_toob.is_file() {
                 if !Path::new("/dev/mmcblk0p3").exists() {
@@ -1961,7 +2153,8 @@ fn execute_standalone_menu_action(
             let effective_option_a2 = resolve_option_a2_for_usb(option_a2_bin, &usb.bundle_dir);
             let option_a2_bin = effective_option_a2.as_path();
             let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
-            let rootfs_found = detect_usb_rootfs(&usb.bundle_dir);
+            let rootfs_found =
+                detect_usb_rootfs(&usb.bundle_dir, staged.rootfs_tar_sha256.as_deref());
             let pre_installed_mb_sha = boot_state_path
                 .and_then(|p| load_boot_state(p).ok())
                 .and_then(|bs| bs.mzd_boot_sha256);
@@ -2013,6 +2206,9 @@ fn execute_standalone_menu_action(
                     ]);
                     if let (true, Some(ref rf_sha)) = (rf.is_tar, &rf.expected_sha256) {
                         swap_cmd.args(["--rootfs-tar-sha256", rf_sha]);
+                    }
+                    if let Some(ref os_id) = staged.os_id {
+                        swap_cmd.args(["--os-id", os_id]);
                     }
                     if let Some(ref ver) = staged.os_version {
                         swap_cmd.args(["--os-version", ver]);
@@ -2095,6 +2291,9 @@ fn execute_standalone_menu_action(
                         &staged.cmdline,
                     ]);
                     if use_path_a_pid1 {
+                        if let Some(ref os_id) = staged.os_id {
+                            cmd.args(["--os-id", os_id]);
+                        }
                         if let Some(ref ver) = staged.os_version {
                             cmd.args(["--os-version", ver]);
                         }
@@ -2247,6 +2446,7 @@ fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
 
     let usb = UsbBundleInfo {
         bundle_dir: dir.clone(),
+        id: report.id,
         name: usb_name,
         version: usb_ver,
         kernel_path: dir.join(&report.kernel_path),
@@ -2257,6 +2457,7 @@ fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
         initramfs_sha256: report.initramfs_sha256.map(|d| d.to_string()),
         mzd_boot_initramfs_path: report.mzd_boot_initramfs_path.map(|p| dir.join(p)),
         mzd_boot_initramfs_sha256: report.mzd_boot_initramfs_sha256,
+        rootfs_tar_sha256: report.rootfs_tar_sha256,
         cmdline: report.cmdline,
         bundled_mzd_boot_sha256: report.mzd_boot_payload_sha256,
         bundled_mzd_boot_version: report.mzd_boot_version,
@@ -3098,6 +3299,7 @@ mod tests {
         // and rejects TOCTOU hash changes fail-closed!
         let usb_info = UsbBundleInfo {
             bundle_dir: dir.clone(),
+            id: None,
             name: "Greenlight".to_string(),
             version: Some("0.5.0".to_string()),
             kernel_path: dir.join("boot/zImage"),
@@ -3108,6 +3310,7 @@ mod tests {
             initramfs_sha256: None,
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
@@ -3397,26 +3600,32 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mzd-cli-rftar-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("rootfs")).unwrap();
-        let d_only = detect_usb_rootfs(&dir).expect("dir rootfs");
+        let d_only = detect_usb_rootfs(&dir, None).expect("dir rootfs");
         assert_eq!(d_only.rel, "rootfs");
         assert!(!d_only.is_tar);
         assert!(d_only.expected_sha256.is_none());
 
         // Adding rootfs.tar + SHA256SUMS prefers FAT32-safe rootfs.tar and picks up its digest!
         let fake_sha = "a".repeat(64);
+        let manifest_sha = "b".repeat(64);
         fs::write(dir.join("rootfs.tar"), b"USTAR-DATA").unwrap();
         fs::write(dir.join("SHA256SUMS"), format!("{fake_sha}  rootfs.tar\n")).unwrap();
-        let t_pref = detect_usb_rootfs(&dir).expect("tar rootfs");
+        let t_pref = detect_usb_rootfs(&dir, None).expect("tar rootfs");
         assert_eq!(t_pref.rel, "rootfs.tar");
         assert!(t_pref.is_tar);
         assert_eq!(t_pref.expected_sha256.as_deref(), Some(fake_sha.as_str()));
+        let t_manifest = detect_usb_rootfs(&dir, Some(&manifest_sha)).expect("tar manifest sha");
+        assert_eq!(
+            t_manifest.expected_sha256.as_deref(),
+            Some(manifest_sha.as_str())
+        );
 
         // Symlinked rootfs.tar MUST be ignored (falls back to real directory).
         fs::remove_file(dir.join("rootfs.tar")).unwrap();
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/etc/passwd", dir.join("rootfs.tar")).unwrap();
-            let fb = detect_usb_rootfs(&dir).expect("dir fallback");
+            let fb = detect_usb_rootfs(&dir, None).expect("dir fallback");
             assert_eq!(fb.rel, "rootfs");
             assert!(!fb.is_tar);
         }
@@ -3479,6 +3688,7 @@ mod tests {
 
         let usb_info = UsbBundleInfo {
             bundle_dir: dir.clone(),
+            id: None,
             name: "Greenlight".to_string(),
             version: Some("0.5.0".to_string()),
             kernel_path: dir.join("boot/zImage"),
@@ -3489,6 +3699,7 @@ mod tests {
             initramfs_sha256: Some(g_sha),
             mzd_boot_initramfs_path: Some(dir.join("boot/mzd-boot-initramfs.cpio.zst")),
             mzd_boot_initramfs_sha256: Some(mb_sha.clone()),
+            rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
@@ -3574,6 +3785,77 @@ mod tests {
         assert_eq!(bench_menu.initial_screen, InitialScreen::ConfirmInstall);
 
         assert!(parse_menu_args(&s(&["--bench-stdin=1"])).is_err());
+
+        // `verify-bundle --json` includes top-level `"id"` and `"rootfs_tar_sha256"` (zero unpack!)
+        let rf_sha = "5".repeat(64);
+        let with_id_toml = fs::read_to_string(dir.join("cmu-boot.toml"))
+            .unwrap()
+            .replace("schema = 1\n", "schema = 1\nid = \"greenlight\"\n")
+            + &format!("rootfs_tar = \"{rf_sha}\"\n");
+        fs::write(dir.join("cmu-boot.toml"), &with_id_toml).unwrap();
+        let verify_id = run_verify_bundle(&[
+            "--boot-dir".to_string(),
+            dir.to_string_lossy().into_owned(),
+            "--json".to_string(),
+        ])
+        .expect("verify-bundle --json with id + rootfs_tar_sha256");
+        assert!(verify_id.output.contains("\"id\": \"greenlight\""));
+        assert!(verify_id
+            .output
+            .contains(&format!("\"rootfs_tar_sha256\": \"{rf_sha}\"")));
+
+        // `persist_default_os_to_boot_state` persists atomically and fails loudly on bad path
+        let bs_dir = dir.join("p3/mzd-boot");
+        fs::create_dir_all(&bs_dir).unwrap();
+        let bs_path = bs_dir.join("boot-state.toml");
+        let mut bs = mzd_boot_layout::boot_state::BootState::new_empty();
+        let mut slot_a = mzd_boot_layout::boot_state::SlotMetadata::empty(
+            mzd_boot_layout::boot_state::SlotId::A,
+        );
+        slot_a.present = true;
+        slot_a.os_name = "Greenlight".to_string();
+        bs.commit_slot_install(mzd_boot_layout::boot_state::SlotId::A, slot_a, None)
+            .unwrap();
+        save_boot_state_atomic(&bs_path, &bs).unwrap();
+        persist_default_os_to_boot_state(&bs_path, DefaultOsChoice::Stock)
+            .expect("persist default=stock");
+        assert_eq!(
+            load_boot_state(&bs_path).unwrap().default_os,
+            DefaultOs::Stock
+        );
+        assert!(persist_default_os_to_boot_state(
+            &dir.join("missing/mzd-boot/boot-state.toml"),
+            DefaultOsChoice::Custom
+        )
+        .is_err());
+
+        // New `--dump-png` screens: complete-install, error-install, confirm-uninstall + --scratch-issue unformatted-sd
+        for (scr, extra) in [
+            ("complete-install", vec![]),
+            ("complete-restore", vec!["--media-removed"]),
+            ("error-install", vec![]),
+            ("error-recovery", vec![]),
+            (
+                "confirm-uninstall",
+                vec!["--scratch-issue", "unformatted-sd"],
+            ),
+        ] {
+            let png = dir.join(format!("{scr}.png"));
+            let mut argv = vec![
+                "mzd-boot".to_string(),
+                "menu".to_string(),
+                "--dump-png".to_string(),
+                png.to_string_lossy().into_owned(),
+                "--screen".to_string(),
+                scr.to_string(),
+            ];
+            for e in extra {
+                argv.push(e.to_string());
+            }
+            let r = run(&argv).expect("dump-png new screen");
+            assert_eq!(r.code, ExitCode::SUCCESS);
+            assert!(fs::read(&png).unwrap().len() > 1000);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

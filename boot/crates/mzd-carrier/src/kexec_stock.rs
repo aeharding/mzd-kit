@@ -1019,6 +1019,81 @@ struct RawKexecSegment {
     memsz: libc::size_t,
 }
 
+/// Mazda Gen-1 11-byte write-only LVDS backlight PWM=0 frame (`0..=10_000`, checksum `0x87`).
+pub const LVDS_BACKLIGHT_BLANK_CMD: [u8; 11] = [
+    0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, 0x87,
+];
+
+/// Best-effort write-only LVDS backlight PWM=0 blanking (`230400 8E1`, `CREAD=0`, zero touch RX)
+/// with 25 ms drain BEFORE `SYS_reboot(LINUX_REBOOT_CMD_KEXEC)` resets IPU1/2 and drops `GPIO5_IO20`
+/// (`DO_LVDS_PWRDWN`), eliminating pulsing static on Stock `3.0.35` handovers.
+#[cfg(target_os = "linux")]
+pub fn blank_lvds_backlight_best_effort() {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    use std::time::Duration;
+
+    const TCGETS: usize = 0x5401;
+    const TCSETS: usize = 0x5402;
+    const B230400: u32 = 0o010003;
+    const CBAUD: u32 = 0o010017;
+    const CSIZE: u32 = 0o000060;
+    const CS8: u32 = 0o000060;
+    const CREAD: u32 = 0o000200;
+    const PARENB: u32 = 0o000400;
+    const PARODD: u32 = 0o001000;
+    const CSTOPB: u32 = 0o000100;
+    const CLOCAL: u32 = 0o004000;
+    const CRTSCTS: u32 = 0o20000000000;
+
+    #[repr(C)]
+    struct KernelTermios {
+        c_iflag: u32,
+        c_oflag: u32,
+        c_cflag: u32,
+        c_lflag: u32,
+        c_line: u8,
+        c_cc: [u8; 19],
+    }
+    const _: () = assert!(std::mem::size_of::<KernelTermios>() == 36);
+
+    let Ok(file) = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/dev/ttymxc0")
+    else {
+        return;
+    };
+    let fd = file.as_raw_fd();
+    // SAFETY: Zeroed 36-byte Linux kernel UAPI `struct termios` matches glibc and musl on ARMv7/x86_64/AArch64.
+    let mut tio: KernelTermios = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid open write-only TTY fd and initialized KernelTermios pointer.
+    if unsafe { libc::ioctl(fd, TCGETS as _, &mut tio) } == 0 {
+        tio.c_iflag = 0;
+        tio.c_oflag = 0;
+        tio.c_lflag = 0;
+        tio.c_cflag = (tio.c_cflag & !(CSIZE | PARODD | CSTOPB | CRTSCTS | CBAUD | CREAD))
+            | CS8
+            | PARENB
+            | CLOCAL
+            | B230400;
+        let _ = unsafe { libc::ioctl(fd, TCSETS as _, &tio) };
+    }
+    // SAFETY: Valid open write-only TTY fd and 11-byte static PWM=0 command frame.
+    let _ = unsafe {
+        libc::write(
+            fd,
+            LVDS_BACKLIGHT_BLANK_CMD.as_ptr().cast::<libc::c_void>(),
+            LVDS_BACKLIGHT_BLANK_CMD.len(),
+        )
+    };
+    std::thread::sleep(Duration::from_millis(25));
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn blank_lvds_backlight_best_effort() {}
+
 #[cfg(target_os = "linux")]
 impl KexecTransport for LinuxKexecTransport {
     fn kexec_load(&mut self, plan: &KexecStockPlan) -> Result<(), KexecStockError> {
@@ -1066,6 +1141,7 @@ impl KexecTransport for LinuxKexecTransport {
     }
 
     fn reboot_kexec(&mut self) -> Result<(), KexecStockError> {
+        blank_lvds_backlight_best_effort();
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_reboot,

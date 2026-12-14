@@ -85,6 +85,7 @@ pub enum FlashHelperAction {
         expected_initramfs_sha256: Digest,
         rootfs_rel: String,
         expected_rootfs_sha256: Option<Digest>,
+        os_id: Option<String>,
         os_name: Option<String>,
         os_version: Option<String>,
         scratch_dev: Option<String>,
@@ -189,6 +190,23 @@ fn validate_safe_rel_dir(raw: &str, label: &str) -> Result<(), KexecStockError> 
         )));
     }
     Ok(())
+}
+
+fn validate_os_id_hint(raw: &str) -> Result<String, KexecStockError> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 48
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_');
+    if !valid {
+        return Err(KexecStockError::InvalidInput(format!(
+            "invalid --os-id `{trimmed}` (expected [a-z0-9][a-z0-9_-]{{0,47}})"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn validate_scratch_dev_hint(raw: &str) -> Result<(), KexecStockError> {
@@ -447,6 +465,7 @@ pub fn build_flash_helper_initrd(
             expected_initramfs_sha256,
             rootfs_rel,
             expected_rootfs_sha256,
+            os_id,
             os_name,
             os_version,
             scratch_dev,
@@ -503,6 +522,10 @@ pub fn build_flash_helper_initrd(
             env_lines.push(format!("GL_FH_ROOTFS_REL={rootfs_rel}"));
             if let Some(rf_sha) = expected_rootfs_sha256 {
                 env_lines.push(format!("GL_FH_ROOTFS_SHA256={rf_sha}"));
+            }
+            if let Some(raw_id) = os_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let valid_id = validate_os_id_hint(raw_id)?;
+                env_lines.push(format!("GL_FH_OS_ID={valid_id}"));
             }
             if let Some(name) = sanitize_os_name(os_name) {
                 env_lines.push(format!("GL_FH_OS_NAME={name}"));

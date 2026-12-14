@@ -21,6 +21,22 @@ pub const DEFAULT_UNNAMED_OS: &str = "<unnamed>";
 pub const DEFAULT_USB_OS_NAME: &str = DEFAULT_UNNAMED_OS;
 /// Maximum length of optional short ASCII `version` in `cmu-boot.toml`.
 pub const MAX_VERSION_BYTES: usize = 24;
+/// Maximum length of optional machine-stable `id` in `cmu-boot.toml`.
+pub const MAX_ID_BYTES: usize = 48;
+
+/// Validate an optional stable machine OS identifier (`[a-z0-9][a-z0-9_-]{0,47}`).
+pub fn is_valid_manifest_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_ID_BYTES {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+}
 
 /// Format `<Name> <Version>` when `version` is non-empty, or `<Name>` (or `<unnamed>`) with
 /// zero trailing whitespace when `version` is omitted or blank.
@@ -62,6 +78,7 @@ impl Default for ManifestSafety {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveUsbManifest {
     pub schema: u32,
+    pub id: Option<String>,
     pub name: String,
     pub version: Option<String>,
     pub mzd_boot_version: Option<String>,
@@ -80,6 +97,8 @@ pub struct LiveUsbManifest {
     pub dtb_sha256: Digest,
     pub initramfs_sha256: Option<Digest>,
     pub mzd_boot_initramfs_sha256: Option<Digest>,
+    /// Optional pack-time SHA-256 of `rootfs.tar` for zero-unpack OS identity matching.
+    pub rootfs_tar_sha256: Option<Digest>,
     pub safety: ManifestSafety,
 }
 
@@ -230,6 +249,7 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
     let mut seen_keys: HashSet<(u8, String)> = HashSet::new();
 
     let mut schema: Option<u32> = None;
+    let mut id: Option<String> = None;
     let mut name: Option<String> = None;
     let mut version: Option<String> = None;
     let mut mzd_boot_version: Option<String> = None;
@@ -245,6 +265,7 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
     let mut dtb_sha256: Option<Digest> = None;
     let mut initramfs_sha256: Option<Digest> = None;
     let mut mzd_boot_initramfs_sha256: Option<Digest> = None;
+    let mut rootfs_tar_sha256: Option<Digest> = None;
     let mut safety = ManifestSafety::default();
 
     for (idx, raw_line) in text.lines().enumerate() {
@@ -294,6 +315,19 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
                     )));
                 }
                 schema = Some(n);
+            }
+            (Section::Root, "id") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    if !is_valid_manifest_id(trimmed) {
+                        return Err(ManifestError(format!(
+                            "line {line_no}: `id` `{trimmed}` must match [a-z0-9][a-z0-9_-]{{0,{}}}",
+                            MAX_ID_BYTES - 1
+                        )));
+                    }
+                    id = Some(trimmed.to_string());
+                }
             }
             (Section::Root, "name") => name = Some(parse_quoted_string(val, line_no, key)?),
             (Section::Root, "version") => {
@@ -394,6 +428,19 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
                         ManifestError(format!("line {line_no}: sha256.{key}: {e}"))
                     })?);
             }
+            (Section::Sha256, "rootfs_tar" | "rootfs_tar_sha256")
+            | (Section::Root, "rootfs_tar_sha256") => {
+                if rootfs_tar_sha256.is_some() {
+                    return Err(ManifestError(format!(
+                        "line {line_no}: duplicate rootfs_tar SHA-256 definition (`{key}`)"
+                    )));
+                }
+                let s = parse_quoted_string(val, line_no, key)?;
+                rootfs_tar_sha256 = Some(
+                    Digest::from_hex(&s)
+                        .map_err(|e| ManifestError(format!("line {line_no}: {key}: {e}")))?,
+                );
+            }
             (Section::Safety, "max_unsettled_boots") => {
                 let n = val.parse::<u32>().map_err(|_| {
                     ManifestError(format!(
@@ -464,6 +511,7 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
 
     Ok(LiveUsbManifest {
         schema,
+        id,
         name,
         version,
         mzd_boot_version,
@@ -479,6 +527,7 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
         dtb_sha256,
         initramfs_sha256,
         mzd_boot_initramfs_sha256,
+        rootfs_tar_sha256,
         safety,
     })
 }
@@ -629,5 +678,49 @@ escape_hatch = "hold-back"
 
         // Traversal path MUST fail closed!
         assert!(parse_manifest(&paired.replace("boot/mzd-boot-initramfs", "../evil")).is_err());
+    }
+
+    #[test]
+    fn optional_id_and_rootfs_tar_sha256_parse_and_fail_closed_on_bad_values() {
+        let rf_sha = "4444444444444444444444444444444444444444444444444444444444444444";
+        let with_id_and_tar = VALID_DRIVE10_TOML
+            .replace("schema = 1\n", "schema = 1\nid = \"greenlight\"\n")
+            .replace(
+                "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"",
+                &format!(
+                    "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"\nrootfs_tar = \"{rf_sha}\""
+                ),
+            );
+        let parsed = parse_manifest(&with_id_and_tar).expect("valid id + rootfs_tar");
+        assert_eq!(parsed.id.as_deref(), Some("greenlight"));
+        assert_eq!(
+            parsed.rootfs_tar_sha256.map(|d| d.to_hex()),
+            Some(rf_sha.to_string())
+        );
+
+        // Alias `rootfs_tar_sha256` under [sha256] also parses cleanly
+        let with_alias = with_id_and_tar.replace("rootfs_tar =", "rootfs_tar_sha256 =");
+        let parsed_alias = parse_manifest(&with_alias).expect("alias rootfs_tar_sha256");
+        assert_eq!(
+            parsed_alias.rootfs_tar_sha256.map(|d| d.to_hex()),
+            Some(rf_sha.to_string())
+        );
+
+        // Duplicate rootfs_tar + rootfs_tar_sha256 MUST fail closed
+        let dup = with_id_and_tar.replace(
+            &format!("rootfs_tar = \"{rf_sha}\""),
+            &format!("rootfs_tar = \"{rf_sha}\"\nrootfs_tar_sha256 = \"{rf_sha}\""),
+        );
+        assert!(parse_manifest(&dup).is_err());
+
+        // Invalid id (uppercase / spaces / leading dash) MUST fail closed
+        assert!(parse_manifest(
+            &with_id_and_tar.replace("id = \"greenlight\"", "id = \"Greenlight\"")
+        )
+        .is_err());
+        assert!(
+            parse_manifest(&with_id_and_tar.replace("id = \"greenlight\"", "id = \"-bad\""))
+                .is_err()
+        );
     }
 }

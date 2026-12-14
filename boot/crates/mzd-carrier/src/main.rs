@@ -1088,6 +1088,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     let mut restore_erased_fill = false;
     let mut scrub_boot1 = false;
     let mut scrub_boot1_explicit = false;
+    let mut os_id: Option<String> = None;
     let mut os_name: Option<String> = None;
     let mut os_version: Option<String> = None;
     let mut rootfs_rel: Option<String> = None;
@@ -1155,6 +1156,9 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 "--scrub-boot1" => {
                     scrub_boot1 = true;
                     scrub_boot1_explicit = true;
+                }
+                "--os-id" => {
+                    os_id = Some(next_val(args, &mut i, "--os-id")?);
                 }
                 "--os-name" => {
                     os_name = Some(next_val(args, &mut i, "--os-name")?);
@@ -1256,6 +1260,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     if flash_helper_action.is_none() {
         if restore_erased_fill
             || scrub_boot1_explicit
+            || os_id.is_some()
             || os_name.is_some()
             || os_version.is_some()
             || rootfs_rel.is_some()
@@ -1572,6 +1577,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                     expected_initramfs_sha256: expected_update_initramfs_sha256.unwrap(),
                     rootfs_rel: rootfs_rel.unwrap(),
                     expected_rootfs_sha256,
+                    os_id: os_id.clone(),
                     os_name: os_name.clone(),
                     os_version: os_version.clone(),
                     scratch_dev: scratch_dev.clone(),

@@ -13,8 +13,8 @@ use crate::font_inter::{
     INTER_BOLD_28, INTER_REG_22, INTER_REG_24, INTER_REG_26,
 };
 use crate::state::{
-    format_eta_secs, DefaultOsChoice, MenuState, ProgressKind, Screen, DEFAULT_UNNAMED_OS,
-    FIRST_INSTALL_STEPS, INSTALL_STEPS, UNINSTALL_STEPS,
+    format_eta_secs, CompleteKind, DefaultOsChoice, ErrorScreenKind, MenuState, ProgressKind,
+    Screen, DEFAULT_UNNAMED_OS, FIRST_INSTALL_STEPS, INSTALL_STEPS, UNINSTALL_STEPS,
 };
 
 pub const SCREEN_W: usize = 800;
@@ -612,6 +612,28 @@ fn draw_footer(c: &mut Canvas, show: bool, show_favorite_hint: bool) {
     );
 }
 
+fn draw_footer_custom(c: &mut Canvas, text: &str) {
+    c.fill_rect(0, FOOTER_Y, SCREEN_W as i32, 1, COL_BORDER);
+    let fy = FOOTER_Y + 1;
+    let fh = SCREEN_H as i32 - fy;
+    c.draw_text_center(&INTER_REG_22, 0, SCREEN_W as i32, fy, fh, COL_MUTED, text);
+}
+
+fn draw_status_notice_if_any(c: &mut Canvas, notice: Option<&str>) {
+    if let Some(msg) = notice {
+        let fitted = Canvas::fit_text(&INTER_REG_22, msg, ROW_W - 2 * ROW_TEXT_PAD);
+        c.draw_text_center(
+            &INTER_REG_22,
+            0,
+            SCREEN_W as i32,
+            FOOTER_Y - 36,
+            28,
+            COL_AMBER,
+            &fitted,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_row(
     c: &mut Canvas,
@@ -785,6 +807,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     "Restore Factory",
                 );
             }
+            draw_status_notice_if_any(c, state.status_notice.as_deref());
         }
 
         Screen::Recovery {
@@ -954,6 +977,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                     "Restore Factory",
                 );
             }
+            draw_status_notice_if_any(c, state.status_notice.as_deref());
         }
 
         Screen::ConfirmUninstall { focus, .. } => {
@@ -1116,6 +1140,31 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 st.done,
             );
         }
+
+        Screen::ActionComplete {
+            kind,
+            media_removed,
+        } => {
+            draw_header(c, &state.version);
+            draw_footer_custom(c, "OK  \u{00b7}  Restart");
+            render_action_complete(c, kind, media_removed);
+        }
+
+        Screen::Error {
+            kind,
+            can_return_to_menu,
+        } => {
+            draw_header(c, &state.version);
+            draw_footer_custom(
+                c,
+                if can_return_to_menu {
+                    "OK  \u{00b7}  Back"
+                } else {
+                    "OK  \u{00b7}  Restart"
+                },
+            );
+            render_error_screen(c, kind, can_return_to_menu);
+        }
     }
 }
 
@@ -1149,7 +1198,10 @@ fn render_confirm_uninstall(c: &mut Canvas, state: &MenuState, focus: usize) {
     let h = RowDensity::Compact.height();
     let (text_col, gate_msg) = match state.scratch_media {
         Some(media) => (COL_MUTED, media.ready_text()),
-        None => (COL_AMBER, UNINSTALL_NEED_USB_TEXT),
+        None => match state.scratch_issue {
+            Some(issue) => (COL_AMBER, issue.guidance_text()),
+            None => (COL_AMBER, UNINSTALL_NEED_USB_TEXT),
+        },
     };
     let notice_max_w = ROW_W - 2 * ROW_TEXT_PAD;
     let gate_lines = wrap_lines(&INTER_REG_22, gate_msg, notice_max_w);
@@ -1492,19 +1544,33 @@ fn render_progress_body(
     }
     y += gap;
 
-    let track_w = 560;
-    let track_x = (SCREEN_W as i32 - track_w) / 2;
+    let track_w = 500;
+    let pct_gap = 14;
+    let pct_col_w = 56;
+    let total_bar_w = track_w + pct_gap + pct_col_w;
+    let track_x = (SCREEN_W as i32 - total_bar_w) / 2;
     c.fill_rounded_rect(track_x, y, track_w, bar_h, 6, COL_PROG_TRACK);
-    let fill_w = ((track_w * i32::from(pct.min(100))) / 100).max(12);
-    c.fill_rounded_rect(track_x, y, fill_w, bar_h, 6, COL_FG);
+    if pct > 0 {
+        let fill_w = ((track_w * i32::from(pct.min(100))) / 100).max(12);
+        c.fill_rounded_rect(track_x, y, fill_w, bar_h, 6, COL_FG);
+    }
+    let pct_text = format!("{}%", pct.min(100));
+    c.draw_text_vcenter(
+        &INTER_REG_22,
+        track_x + track_w + pct_gap,
+        y - 8,
+        28,
+        if done { COL_FG } else { COL_MUTED },
+        &pct_text,
+    );
     y += bar_h + gap;
 
     let status_line = if done {
         step_label.to_string()
     } else if let Some(eta) = eta_label {
-        format!("{step_label} ({pct}%)  \u{00b7}  {eta}")
+        format!("{step_label}  \u{00b7}  {eta}")
     } else {
-        format!("{step_label} ({pct}%)")
+        step_label.to_string()
     };
     let (s_font, s_col) = if done {
         (&INTER_BOLD_22, COL_FG)
@@ -1512,6 +1578,87 @@ fn render_progress_body(
         (&INTER_REG_22, COL_MUTED)
     };
     c.draw_text_center(s_font, 0, SCREEN_W as i32, y, step_h, s_col, &status_line);
+}
+
+fn render_action_complete(c: &mut Canvas, kind: CompleteKind, media_removed: bool) {
+    let h = RowDensity::Regular.height();
+    let title_h = 36;
+    let sub_h = 28;
+    let total_h = title_h + 12 + sub_h + 28 + h;
+    let mut y = BODY_Y + (BODY_H - total_h) / 2;
+
+    c.draw_text_vcenter(
+        &INTER_BOLD_28,
+        PAD_X + ROW_TEXT_PAD,
+        y,
+        title_h,
+        COL_FG,
+        kind.title(),
+    );
+    y += title_h + 12;
+
+    let prompt = kind.prompt_text(media_removed);
+    let fitted = Canvas::fit_text(&INTER_REG_22, prompt, ROW_W - 2 * ROW_TEXT_PAD);
+    c.draw_text_vcenter(
+        &INTER_REG_22,
+        PAD_X + ROW_TEXT_PAD,
+        y,
+        sub_h,
+        if media_removed { COL_FG } else { COL_MUTED },
+        &fitted,
+    );
+    y += sub_h + 28;
+
+    draw_row(
+        c,
+        PAD_X,
+        y,
+        ROW_W,
+        RowDensity::Regular,
+        RowKind::Normal,
+        true,
+        false,
+        "Restart",
+    );
+}
+
+fn render_error_screen(c: &mut Canvas, kind: ErrorScreenKind, can_return_to_menu: bool) {
+    let h = RowDensity::Regular.height();
+    let title_h = 36;
+    let body_max_w = ROW_W - 2 * ROW_TEXT_PAD;
+    let body_lines = wrap_lines(&INTER_REG_22, kind.body(), body_max_w);
+    let body_h = (body_lines.len() as i32 * 29).max(29);
+    let total_h = title_h + 14 + body_h + 28 + h;
+    let mut y = BODY_Y + (BODY_H - total_h) / 2;
+
+    c.draw_text_vcenter(
+        &INTER_BOLD_28,
+        PAD_X + ROW_TEXT_PAD,
+        y,
+        title_h,
+        COL_AMBER,
+        kind.title(),
+    );
+    y += title_h + 14;
+
+    let drawn_h = draw_notice_lines(c, PAD_X + ROW_TEXT_PAD, y, body_max_w, COL_FG, kind.body());
+    y += drawn_h + 28;
+
+    draw_row(
+        c,
+        PAD_X,
+        y,
+        ROW_W,
+        RowDensity::Regular,
+        RowKind::Normal,
+        true,
+        false,
+        if can_return_to_menu {
+            "Back to Menu"
+        } else {
+            "Restart"
+        },
+    );
 }
 
 #[cfg(test)]
@@ -1524,6 +1671,7 @@ mod tests {
     fn all_screens_render_distinct_non_blank_800x480_frames() {
         let usb = UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
+            id: Some("myos".to_string()),
             name: "MyOS".to_string(),
             version: Some("1.0".to_string()),
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
@@ -1534,6 +1682,7 @@ mod tests {
             initramfs_sha256: None,
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
@@ -1647,6 +1796,8 @@ mod tests {
                 default_os: def_os,
                 require_scratch_for_uninstall: true,
                 scratch_media: scratch,
+                scratch_issue: None,
+                status_notice: None,
                 allow_install: true,
                 allow_uninstall: true,
                 usb: u,
@@ -1674,6 +1825,8 @@ mod tests {
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
+            scratch_issue: None,
+            status_notice: None,
             allow_install: true,
             allow_uninstall: true,
             usb: None,
@@ -1721,6 +1874,7 @@ mod tests {
 
         let mut usb_same = UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
+            id: Some("greenlight".to_string()),
             name: "Greenlight".to_string(),
             version: Some("0.5.0".to_string()),
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
@@ -1731,6 +1885,7 @@ mod tests {
             initramfs_sha256: None,
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: Some(sha_a.clone()),
             bundled_mzd_boot_version: Some("0.4.0".to_string()),
@@ -1746,6 +1901,8 @@ mod tests {
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
+            scratch_issue: None,
+            status_notice: None,
             allow_install: true,
             allow_uninstall: true,
             usb: Some(usb_same.clone()),
@@ -1876,6 +2033,7 @@ mod tests {
         // First-time Install Confirm `Install Greenlight 0.5.0?` vs versionless `Install <unnamed>?`
         let usb_ver = UsbBundleInfo {
             bundle_dir: PathBuf::from("/mnt/usb"),
+            id: Some("greenlight".to_string()),
             name: "Greenlight".to_string(),
             version: Some("0.5.0".to_string()),
             kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
@@ -1886,6 +2044,7 @@ mod tests {
             initramfs_sha256: None,
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
@@ -1906,5 +2065,108 @@ mod tests {
         render_menu(&st_f_ver, &mut c_f_ver);
         render_menu(&st_f_unnamed, &mut c_f_unnamed);
         assert_ne!(c_f_ver.pixels, c_f_unnamed.pixels);
+    }
+
+    #[test]
+    fn pr2_complete_error_scratch_issues_atlas_glyphs_and_single_line_fit() {
+        use crate::state::{CompleteKind, ErrorScreenKind, ScratchIssue};
+
+        let notice_max_w = ROW_W - 2 * ROW_TEXT_PAD; // 692 px inside 800x480
+        let single_line_notices = [
+            UNINSTALL_NEED_USB_TEXT,
+            ScratchMedia::UsbDrive.ready_text(),
+            ScratchMedia::SdCard.ready_text(),
+            ScratchIssue::ExfatSd.guidance_text(),
+            ScratchIssue::NtfsSd.guidance_text(),
+            ScratchIssue::UnformattedSd.guidance_text(),
+            ScratchIssue::InsufficientSpaceSd.guidance_text(),
+            ScratchIssue::ReadOnlySd.guidance_text(),
+            CompleteKind::Install.prompt_text(false),
+            CompleteKind::Install.prompt_text(true),
+            "Could not save default.",
+        ];
+        for msg in single_line_notices {
+            // Every glyph MUST exist in Inter atlas (0x20..=0x7e or 0x00b7 — never fallback `?`!)
+            for ch in msg.chars() {
+                let cp = ch as u32;
+                assert!(
+                    (0x20..=0x7e).contains(&cp) || cp == 0x00b7,
+                    "unsupported Inter atlas glyph U+{cp:04X} ({ch:?}) in {msg:?}"
+                );
+            }
+            let lines = wrap_lines(&INTER_REG_22, msg, notice_max_w);
+            assert_eq!(
+                lines.len(),
+                1,
+                "notice must fit cleanly on 1 line ({notice_max_w} px): {msg:?} -> {lines:?}"
+            );
+        }
+
+        // Verify ErrorScreenKind copy uses only supported Inter atlas glyphs and zero raw "OS"
+        for kind in [
+            ErrorScreenKind::InstallFailedPreWrite,
+            ErrorScreenKind::UpdateFailedPreWrite,
+            ErrorScreenKind::RestoreFailedPreWrite,
+            ErrorScreenKind::RecoverySafeToResume,
+        ] {
+            for txt in [kind.title(), kind.body()] {
+                for ch in txt.chars() {
+                    let cp = ch as u32;
+                    assert!(
+                        (0x20..=0x7e).contains(&cp) || cp == 0x00b7,
+                        "unsupported glyph U+{cp:04X} in error text {txt:?}"
+                    );
+                }
+                assert!(!txt.contains(" OS"), "avoid jargon 'OS' in {txt:?}");
+            }
+        }
+
+        // Render ActionComplete (USB present vs removed), Error (Back to Menu vs Restart),
+        // ConfirmUninstall with ScratchIssue::UnformattedSd, and Progress 0% vs 50%!
+        let mut c1 = Canvas::new();
+        let mut c2 = Canvas::new();
+        render_menu(
+            &MenuState::new_complete("v0.4.0", CompleteKind::Install, false),
+            &mut c1,
+        );
+        render_menu(
+            &MenuState::new_complete("v0.4.0", CompleteKind::Install, true),
+            &mut c2,
+        );
+        assert_ne!(c1.pixels, c2.pixels);
+        assert!(c1.pixels.contains(&COL_FG));
+
+        let mut ce1 = Canvas::new();
+        let mut ce2 = Canvas::new();
+        render_menu(
+            &MenuState::new_error("v0.4.0", ErrorScreenKind::InstallFailedPreWrite, true),
+            &mut ce1,
+        );
+        render_menu(
+            &MenuState::new_error("v0.4.0", ErrorScreenKind::RecoverySafeToResume, false),
+            &mut ce2,
+        );
+        assert!(ce1.pixels.contains(&COL_AMBER));
+        assert_ne!(ce1.pixels, ce2.pixels);
+
+        // Progress 0% leaves track cleanly empty vs 50% fill
+        let mut cp0 = Canvas::new();
+        let mut cp50 = Canvas::new();
+        let mut sp = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
+        sp.screen = Screen::Progress {
+            kind: ProgressKind::Uninstalling,
+            step_idx: 0,
+            pct_override: Some(0),
+            eta_secs_override: None,
+        };
+        render_menu(&sp, &mut cp0);
+        sp.screen = Screen::Progress {
+            kind: ProgressKind::Uninstalling,
+            step_idx: 1,
+            pct_override: Some(50),
+            eta_secs_override: Some(90),
+        };
+        render_menu(&sp, &mut cp50);
+        assert_ne!(cp0.pixels, cp50.pixels);
     }
 }

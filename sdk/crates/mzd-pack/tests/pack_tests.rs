@@ -1564,6 +1564,15 @@ fn pack_guest_stages_separate_mzd_boot_initramfs_auto_and_explicit_and_enforces_
     let verified2 = verify_live_usb_dir(&live2).expect("verify_live_usb_dir auto mb_ir");
     assert!(verified2.mzd_boot_initramfs.is_some());
     assert_ne!(verified2.mzd_boot_initramfs, verified2.initramfs);
+    // PR-2 identity contract: `cmu-boot.toml` embeds `id` and `[sha256].rootfs_tar` matching `rootfs.tar`!
+    assert_eq!(verified2.id.as_deref(), Some("hello"));
+    assert_eq!(verified2.rootfs_tar_sha256, rep2.rootfs_tar_sha256);
+    let toml2 = fs::read_to_string(live2.join("cmu-boot.toml")).unwrap();
+    assert!(toml2.contains("id = \"hello\""));
+    assert!(toml2.contains(&format!(
+        "rootfs_tar = \"{}\"",
+        rep2.rootfs_tar_sha256.unwrap().to_hex()
+    )));
 
     // 3. Oversize `--mzd-boot-initramfs` (> SPLIT_TOOB_SAFE_IBC_CAP_BYTES) MUST fail closed!
     let huge_ir = tmp.path().join("huge.cpio.zst");

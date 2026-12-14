@@ -112,19 +112,36 @@ pub fn render_progress_frame_detailed(spec: &FbProgressSpec<'_>) -> Vec<u32> {
     }
     y += gap;
 
-    let track_w = 560;
-    let track_x = (FB_W as i32 - track_w) / 2;
+    let track_w = 500;
+    let pct_gap = 14;
+    let pct_col_w = 56;
+    let bar_row_w = track_w + pct_gap + pct_col_w;
+    let track_x = (FB_W as i32 - bar_row_w) / 2;
     fill_rounded_rect(&mut pixels, track_x, y, track_w, bar_h, 6, COL_TRACK);
-    let fill_w = ((track_w * i32::from(pct)) / 100).max(12);
-    fill_rounded_rect(&mut pixels, track_x, y, fill_w, bar_h, 6, COL_FG);
+    if pct > 0 {
+        let fill_w = ((track_w * i32::from(pct)) / 100).max(12);
+        fill_rounded_rect(&mut pixels, track_x, y, fill_w, bar_h, 6, COL_FG);
+    }
+    let pct_label = format!("{pct}%");
+    let pw = measure_text(&INTER_REG_22, &pct_label);
+    let pct_x = track_x + track_w + pct_gap + (pct_col_w - pw).max(0);
+    draw_text_vcenter(
+        &mut pixels,
+        &INTER_REG_22,
+        pct_x,
+        y - 8,
+        bar_h + 16,
+        COL_MUTED,
+        &pct_label,
+    );
     y += bar_h + gap;
 
     let status_line = if spec.done {
         spec.step_label.to_string()
     } else if let Some(eta) = spec.eta_label {
-        format!("{} ({pct}%)  \u{00b7}  {eta}", spec.step_label)
+        format!("{}  \u{00b7}  {eta}", spec.step_label)
     } else {
-        format!("{} ({pct}%)", spec.step_label)
+        spec.step_label.to_string()
     };
     let (s_font, s_col) = if spec.done {
         (&INTER_BOLD_22, COL_FG)
@@ -138,12 +155,12 @@ pub fn render_progress_frame_detailed(spec: &FbProgressSpec<'_>) -> Vec<u32> {
 /// Convenience wrapper for 3-step PID-1 progress screens (`step_idx` in `0..=2`).
 pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usize) -> Vec<u32> {
     let (pct, step_label, done) = match (kind, step_idx) {
-        (FbProgressKind::Installing, 0) => (25u8, "Verifying", false),
+        (FbProgressKind::Installing, 0) => (0u8, "Preparing", false),
         (FbProgressKind::Installing, 1) => (64u8, "Installing", false),
-        (FbProgressKind::Installing, _) => (100u8, "Restarting", true),
-        (FbProgressKind::Uninstalling, 0) => (25u8, "Verifying", false),
+        (FbProgressKind::Installing, _) => (100u8, "Complete", true),
+        (FbProgressKind::Uninstalling, 0) => (0u8, "Preparing", false),
         (FbProgressKind::Uninstalling, 1) => (64u8, "Restoring", false),
-        (FbProgressKind::Uninstalling, _) => (100u8, "Restarting", true),
+        (FbProgressKind::Uninstalling, _) => (100u8, "Complete", true),
     };
     render_progress_frame_detailed(&FbProgressSpec {
         kind,
@@ -154,6 +171,230 @@ pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usiz
         multi_minute_p1_copy: false,
         done,
     })
+}
+
+/// Completion confirm screen shown in Stock `3.0.35` PID-1 after Install or Restore Factory
+/// finishes so the driver removes the USB/SD drive BEFORE restarting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FbCompleteSpec {
+    pub kind: FbProgressKind,
+    pub media_removed: bool,
+}
+
+/// Calm driver-facing copy for a PID-1 Install or Restore Factory error screen (zero raw errno or
+/// low-level block/partition jargon; full technical detail stays on UART2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FbErrorCopy {
+    pub title: &'static str,
+    pub reassurance: &'static str,
+    pub detail: &'static str,
+    pub button_label: &'static str,
+}
+
+/// Classify a PID-1 failure into calm, honest recovery copy based on whether any car storage write
+/// has already begun (`recovery_in_progress == true` means `MZD_RECOVERY/` journal holds verified
+/// backups and will automatically resume on the next restart).
+pub fn classify_pid1_error(
+    kind: FbProgressKind,
+    err_text: &str,
+    recovery_in_progress: bool,
+) -> FbErrorCopy {
+    if recovery_in_progress {
+        return match kind {
+            FbProgressKind::Installing => FbErrorCopy {
+                title: "Install Interrupted",
+                reassurance: "Your backup is safe on the USB drive.",
+                detail: "Leave the USB drive plugged in and restart to resume automatically.",
+                button_label: "Restart",
+            },
+            FbProgressKind::Uninstalling => FbErrorCopy {
+                title: "Restore Interrupted",
+                reassurance: "Your backup is safe on the USB/SD drive.",
+                detail: "Leave the drive plugged in and restart to resume automatically.",
+                button_label: "Restart",
+            },
+        };
+    }
+
+    let low = err_text.to_ascii_lowercase();
+    let detail = if low.contains("free") || low.contains("space") || low.contains("enospc") {
+        "Not enough free space on the drive (3 GB required)."
+    } else if low.contains("sha-256")
+        || low.contains("mismatch")
+        || low.contains("corrupt")
+        || low.contains("magic")
+        || low.contains("integrity")
+    {
+        "Install files failed verification. Re-copy them to the USB drive."
+    } else if low.contains("scratch")
+        || low.contains("removable")
+        || low.contains("usb")
+        || low.contains("mount")
+    {
+        "USB/SD drive disconnected or unreadable. Try a FAT32 drive."
+    } else {
+        "Operation could not be completed. Restart and try again."
+    };
+
+    match kind {
+        FbProgressKind::Installing => FbErrorCopy {
+            title: "Install Canceled",
+            reassurance: "Your car was not modified.",
+            detail,
+            button_label: "Restart",
+        },
+        FbProgressKind::Uninstalling => FbErrorCopy {
+            title: "Restore Canceled",
+            reassurance: "Your car was not modified.",
+            detail,
+            button_label: "Restart",
+        },
+    }
+}
+
+fn draw_chrome_header_footer(pixels: &mut [u32], footer_hint: Option<&str>) {
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    draw_text_vcenter(pixels, &INTER_REG_22, 32, 0, 55, COL_MUTED, "mzd-boot");
+    let vw = measure_text(&INTER_REG_22, version);
+    draw_text_vcenter(
+        pixels,
+        &INTER_REG_22,
+        FB_W as i32 - 32 - vw,
+        0,
+        55,
+        COL_VER,
+        version,
+    );
+    fill_rect(pixels, 0, 55, FB_W as i32, 1, COL_BORDER);
+
+    if let Some(hint) = footer_hint {
+        let footer_y = FB_H as i32 - 52;
+        fill_rect(pixels, 0, footer_y, FB_W as i32, 1, COL_BORDER);
+        draw_text_vcenter(pixels, &INTER_REG_22, 32, footer_y + 1, 51, COL_MUTED, hint);
+    }
+}
+
+fn wrap_text_lines(font: &FontStrike, text: &str, max_w: i32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let cand = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if !cur.is_empty() && measure_text(font, &cand) > max_w {
+            lines.push(cur);
+            cur = word.to_string();
+        } else {
+            cur = cand;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn draw_focused_button_row(pixels: &mut [u32], y: i32, label: &str) {
+    let row_x = 32;
+    let row_w = FB_W as i32 - 64;
+    let row_h = 62;
+    fill_rounded_rect(pixels, row_x, y, row_w, row_h, 8, COL_FG);
+    draw_text_vcenter(pixels, &INTER_BOLD_22, row_x + 24, y, row_h, COL_BG, label);
+}
+
+/// Render the calm 800×480 `Install Complete` / `Restore Complete` screen prompting the driver to
+/// remove the USB/SD drive before pressing Commander OK on `[Restart]`.
+pub fn render_complete_frame(spec: &FbCompleteSpec) -> Vec<u32> {
+    let mut pixels = vec![COL_BG; FB_W * FB_H];
+    draw_chrome_header_footer(&mut pixels, Some("OK  Restart"));
+
+    let title = match spec.kind {
+        FbProgressKind::Installing => "Install Complete",
+        FbProgressKind::Uninstalling => "Restore Complete",
+    };
+    let subtitle = if spec.media_removed {
+        "Drive removed. Press OK to restart."
+    } else {
+        match spec.kind {
+            FbProgressKind::Installing => "Remove the USB drive, then press OK to restart.",
+            FbProgressKind::Uninstalling => "Remove the USB/SD drive, then press OK to restart.",
+        }
+    };
+
+    let pad_x = 56;
+    let max_w = FB_W as i32 - 2 * pad_x;
+    let sub_lines = wrap_text_lines(&INTER_REG_22, subtitle, max_w);
+    let sub_h = (sub_lines.len() as i32 * 29).max(29);
+    let total_h = 34 + 12 + sub_h + 28 + 62;
+    let mut y = 56 + (372 - total_h) / 2;
+
+    draw_text_vcenter(&mut pixels, &INTER_BOLD_28, pad_x, y, 34, COL_FG, title);
+    y += 34 + 12;
+    for (idx, ln) in sub_lines.iter().enumerate() {
+        draw_text_vcenter(
+            &mut pixels,
+            &INTER_REG_22,
+            pad_x,
+            y + (idx as i32) * 29,
+            29,
+            COL_MUTED,
+            ln,
+        );
+    }
+    y += sub_h + 28;
+    draw_focused_button_row(&mut pixels, y, "Restart");
+    pixels
+}
+
+/// Render a calm, explicit 800×480 error screen with clear reassurance and recovery guidance.
+pub fn render_error_frame(copy: &FbErrorCopy) -> Vec<u32> {
+    let mut pixels = vec![COL_BG; FB_W * FB_H];
+    let footer = format!("OK  {}", copy.button_label);
+    draw_chrome_header_footer(&mut pixels, Some(&footer));
+
+    let pad_x = 56;
+    let max_w = FB_W as i32 - 2 * pad_x;
+    let detail_lines = wrap_text_lines(&INTER_REG_22, copy.detail, max_w);
+    let detail_h = (detail_lines.len() as i32 * 29).max(29);
+    let total_h = 34 + 12 + 29 + 10 + detail_h + 26 + 62;
+    let mut y = 56 + (372 - total_h) / 2;
+
+    draw_text_vcenter(
+        &mut pixels,
+        &INTER_BOLD_28,
+        pad_x,
+        y,
+        34,
+        COL_FG,
+        copy.title,
+    );
+    y += 34 + 12;
+    draw_text_vcenter(
+        &mut pixels,
+        &INTER_REG_22,
+        pad_x,
+        y,
+        29,
+        COL_AMBER,
+        copy.reassurance,
+    );
+    y += 29 + 10;
+    for (idx, ln) in detail_lines.iter().enumerate() {
+        draw_text_vcenter(
+            &mut pixels,
+            &INTER_REG_22,
+            pad_x,
+            y + (idx as i32) * 29,
+            29,
+            COL_MUTED,
+            ln,
+        );
+    }
+    y += detail_h + 26;
+    draw_focused_button_row(&mut pixels, y, copy.button_label);
+    pixels
 }
 
 fn measure_text(font: &FontStrike, text: &str) -> i32 {
@@ -360,6 +601,26 @@ impl Fb0ProgressPresenter {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = spec;
+    }
+
+    pub fn present_complete(&mut self, spec: &FbCompleteSpec) {
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut fb) = self.inner {
+            let frame = render_complete_frame(spec);
+            fb.blit_xrgb8888(&frame);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = spec;
+    }
+
+    pub fn present_error(&mut self, copy: &FbErrorCopy) {
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut fb) = self.inner {
+            let frame = render_error_frame(copy);
+            fb.blit_xrgb8888(&frame);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = copy;
     }
 }
 
@@ -642,6 +903,58 @@ mod tests {
         }
         assert_eq!(xrgb8888_to_rgb565(0x00ff_ffff), 0xffff);
         assert_eq!(xrgb8888_to_rgb565(0x0000_0000), 0x0000);
+
+        // Step 0 starts cleanly at 0% "Preparing" (distinct from 50% fill!)
+        let f0 = render_progress_frame_detailed(&FbProgressSpec {
+            kind: FbProgressKind::Installing,
+            os_name: "Greenlight",
+            pct: 0,
+            step_label: "Preparing",
+            eta_label: None,
+            multi_minute_p1_copy: true,
+            done: false,
+        });
+        let f50 = render_progress_frame_detailed(&FbProgressSpec {
+            kind: FbProgressKind::Installing,
+            os_name: "Greenlight",
+            pct: 50,
+            step_label: "Backing up Mazda resources",
+            eta_label: Some("About 3 min remaining"),
+            multi_minute_p1_copy: true,
+            done: false,
+        });
+        assert_ne!(f0, f50);
+
+        // Complete screen renders distinct USB-present vs USB-removed frames for Install & Restore
+        let ci_wait = render_complete_frame(&FbCompleteSpec {
+            kind: FbProgressKind::Installing,
+            media_removed: false,
+        });
+        let ci_done = render_complete_frame(&FbCompleteSpec {
+            kind: FbProgressKind::Installing,
+            media_removed: true,
+        });
+        let cr_wait = render_complete_frame(&FbCompleteSpec {
+            kind: FbProgressKind::Uninstalling,
+            media_removed: false,
+        });
+        assert_eq!(ci_wait.len(), FB_W * FB_H);
+        assert_ne!(ci_wait, ci_done);
+        assert_ne!(ci_wait, cr_wait);
+
+        // Error screen classification: pre-write vs mid-write recovery guidance
+        let pre = classify_pid1_error(FbProgressKind::Installing, "not enough free space", false);
+        assert_eq!(pre.title, "Install Canceled");
+        assert!(pre.reassurance.contains("not modified"));
+        assert!(pre.detail.contains("3 GB required"));
+        let mid = classify_pid1_error(FbProgressKind::Uninstalling, "usb disconnect", true);
+        assert_eq!(mid.title, "Restore Interrupted");
+        assert!(mid.reassurance.contains("backup is safe"));
+        assert!(mid.detail.contains("resume automatically"));
+        let f_pre = render_error_frame(&pre);
+        let f_mid = render_error_frame(&mid);
+        assert!(f_pre.contains(&COL_AMBER));
+        assert_ne!(f_pre, f_mid);
     }
 
     #[cfg(target_os = "linux")]

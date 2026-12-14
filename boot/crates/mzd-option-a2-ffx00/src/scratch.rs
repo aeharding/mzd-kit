@@ -63,6 +63,7 @@ pub fn classify_removable_sd_kind(vendor: &str, model: &str) -> ScratchMediaKind
         || combined.contains("multi-card")
         || combined.contains("cf/sd")
         || combined.contains("mmc/sd")
+        || combined.contains("hs-combo")
         || combined
             .split_whitespace()
             .any(|tok| tok == "sd" || tok == "sdhc" || tok == "sdxc")
@@ -186,6 +187,12 @@ pub fn discover_writable_removable_candidates(
             .unwrap_or(true);
         if read_only {
             // Skip RO Mazda OEM Navigation SD card or physically write-protected media!
+            continue;
+        }
+        // Skip empty card-reader slots where `/sys/block/<disk>/size` explicitly reports `0`.
+        if let Ok(sz_raw) = fs::read_to_string(base.join("size"))
+            && sz_raw.trim() == "0"
+        {
             continue;
         }
         let vendor = fs::read_to_string(base.join("device/vendor")).unwrap_or_default();
@@ -361,6 +368,10 @@ mod tests {
         );
         assert_eq!(
             classify_removable_sd_kind("Generic", "SD/MMC Card Reader"),
+            ScratchMediaKind::SdCard
+        );
+        assert_eq!(
+            classify_removable_sd_kind("Generic", "Ultra HS-COMBO"),
             ScratchMediaKind::SdCard
         );
 

@@ -120,6 +120,7 @@ pub enum FlashHelperConfig {
         cmdline: String,
         rootfs_rel: String,
         expected_rootfs_sha256: Option<Digest>,
+        os_id: Option<String>,
         os_name: String,
         os_version: Option<String>,
         scratch_dev: Option<String>,
@@ -203,6 +204,7 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
     let mut scrub_boot1 = false;
     let mut scrub_boot1_explicit = false;
     let mut boot1_path: Option<PathBuf> = None;
+    let mut os_id: Option<String> = None;
     let mut os_name = DEFAULT_OS_DISPLAY_NAME.to_string();
     let mut os_version: Option<String> = None;
     let mut rootfs_rel: Option<String> = None;
@@ -249,6 +251,17 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
             "GL_FH_BOOT1_PATH" => {
                 if !val.is_empty() {
                     boot1_path = Some(PathBuf::from(val));
+                }
+            }
+            "GL_FH_OS_ID" => {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    if !mzd_boot_layout::boot_state::is_valid_os_id(trimmed) {
+                        return Err(OptionA2Error::InvalidInput(format!(
+                            "invalid GL_FH_OS_ID `{trimmed}`"
+                        )));
+                    }
+                    os_id = Some(trimmed.to_string());
                 }
             }
             "GL_FH_OS_NAME" => {
@@ -413,6 +426,7 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
                 cmdline,
                 rootfs_rel: rf_rel,
                 expected_rootfs_sha256,
+                os_id,
                 os_name,
                 os_version,
                 scratch_dev,
@@ -936,6 +950,9 @@ pub const VIP_MSG_HB_REQ: u16 = 0x0031;
 pub const VIP_MSG_POWER_HOLD: u16 = 0x0043;
 pub const VIP_MSG_MAP_NORMAL_MODE: u16 = 0x0050;
 pub const VIP_MSG_MAP_POWERDOWN_READY: u16 = 0x0051;
+pub const VIP_MSG_ALL_BUTTONS_RELEASED: u16 = 0x008a;
+pub const VIP_MSG_CMD_PUSH_ALT: u16 = 0x009e;
+pub const VIP_MSG_CMD_PUSH: u16 = 0x00ab;
 pub const VIP_MSG_SPI_COMM_READY: u16 = 0x0160;
 
 /// Enforce that VIP keepalive ONLY ever opens `/dev/spidev1.0` (`ecspi2`), never `spidev0.*` (SPI NOR).
@@ -1027,6 +1044,8 @@ pub struct VipLinkMini {
     pub transfers: u64,
     pub cs_change: u8,
     cs_fallback_done: bool,
+    ok_held: bool,
+    pub ok_presses: u64,
 }
 
 impl VipLinkMini {
@@ -1101,13 +1120,25 @@ impl VipLinkMini {
                 self.rx_bad_csum = self.rx_bad_csum.saturating_add(1);
                 self.tx_ctrl_kind = 2;
             }
-            VipRxFrame::Data { msg_id, .. } => {
+            VipRxFrame::Data { msg_id, len } => {
                 self.rx_valid = self.rx_valid.saturating_add(1);
                 self.tx_ctrl_kind = 1;
                 if msg_id == VIP_MSG_HB_REQ {
                     self.enqueue_heartbeat();
                 } else if msg_id == VIP_MSG_SYS_HELLO {
                     self.enqueue_frame(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[]));
+                } else if msg_id == VIP_MSG_ALL_BUTTONS_RELEASED {
+                    self.ok_held = false;
+                } else if msg_id == VIP_MSG_CMD_PUSH || msg_id == VIP_MSG_CMD_PUSH_ALT {
+                    let pressed = if len > 0 { raw[3] != 0 } else { true };
+                    if pressed {
+                        if !self.ok_held {
+                            self.ok_held = true;
+                            self.ok_presses = self.ok_presses.saturating_add(1);
+                        }
+                    } else {
+                        self.ok_held = false;
+                    }
                 }
             }
         }
@@ -1427,9 +1458,10 @@ pub fn run_as_pid1() -> ! {
         linux_sys::enable_usb_hub_power_best_effort();
     }
 
-    // Open & unblank `/dev/fb0` and blit the calm initial Step-0 frame BEFORE releasing MAX9259
-    // `gpio148` (`DO_LVDS_PWRDWN`) and sending the 37 B `/dev/ttymxc0` LVDS wake/PWM sequence so
-    // the IPU/LDB pixel clock is already locked and the panel never flashes an uninitialized frame.
+    // Open & unblank `/dev/fb0` and blit the calm initial 0% "Preparing" frame BEFORE releasing
+    // MAX9259 `gpio148` (`DO_LVDS_PWRDWN`) and sending the 37 B `/dev/ttymxc0` LVDS wake/PWM
+    // sequence so the IPU/LDB pixel clock is already locked and the progress layout matches Linux 7
+    // DRM 1:1 (zero 22% -> 25% -> 9% jump or layout shift!).
     let _ = linux_sys::wait_char_dev(
         Path::new("/dev/fb0"),
         "/sys/class/graphics/fb0/dev",
@@ -1441,7 +1473,15 @@ pub fn run_as_pid1() -> ! {
         "GL_FLASH_HELPER_FB0: {}",
         if fb_prog.is_active() { "ok" } else { "none" }
     );
-    fb_prog.present(fb_kind, fb_os_name, 0);
+    fb_prog.present_detailed(&crate::fb_progress::FbProgressSpec {
+        kind: fb_kind,
+        os_name: fb_os_name,
+        pct: 0,
+        step_label: "Preparing",
+        eta_label: None,
+        multi_minute_p1_copy: is_path_a,
+        done: false,
+    });
     // Give i.MX6Q IPU1 DI0 + LDB pixel clock a brief settle window after forced `mxcfb_set_par`
     // modeset + first-frame blit so MAX9259 locks cleanly before backlight wake (eliminates LVDS
     // snow when kexec'd from a headless Linux 7 handoff).
@@ -1461,8 +1501,10 @@ pub fn run_as_pid1() -> ! {
     let mods = resolve_flashfx_module_paths(Path::new("/lib/modules"), &release);
     for mpath in &mods {
         if let Err(e) = linux_sys::insmod_file(mpath) {
-            eprintln!("GL_FLASH_HELPER_FAIL: insmod {}: {e}", mpath.display());
-            linux_sys::sync_and_reboot();
+            let err_msg = format!("insmod {}: {e}", mpath.display());
+            eprintln!("GL_FLASH_HELPER_FAIL: {err_msg}");
+            let copy = crate::fb_progress::classify_pid1_error(fb_kind, &err_msg, false);
+            linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy);
         }
         println!("GL_FLASH_HELPER_INSMOD_OK: {}", mpath.display());
     }
@@ -1475,8 +1517,10 @@ pub fn run_as_pid1() -> ! {
         50,
         Duration::from_millis(100),
     ) {
-        eprintln!("GL_FLASH_HELPER_FAIL: /dev/ffx00 did not appear within 5 s");
-        linux_sys::sync_and_reboot();
+        let err_msg = "/dev/ffx00 did not appear within 5 s";
+        eprintln!("GL_FLASH_HELPER_FAIL: {err_msg}");
+        let copy = crate::fb_progress::classify_pid1_error(fb_kind, err_msg, false);
+        linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy);
     }
 
     // Two-phase Stock module bring-up via strictly read-only `/dev/ffx01p1` relfs mount:
@@ -1492,20 +1536,8 @@ pub fn run_as_pid1() -> ! {
         Ok(g) => g,
         Err((maybe_guard, e)) => {
             eprintln!("GL_FLASH_HELPER_FAIL: {e}");
-            if let Some(guard) = maybe_guard {
-                let stats = guard.stop_and_join();
-                println!(
-                    "GL_FLASH_HELPER_VIP: transfers={} acks={} valid={} nacks={} hb={} wdi={} cs_change={}",
-                    stats.transfers,
-                    stats.rx_acks,
-                    stats.rx_valid,
-                    stats.rx_nacks,
-                    stats.hb_queued,
-                    stats.wdi_kicks,
-                    stats.cs_change
-                );
-            }
-            linux_sys::sync_and_reboot();
+            let copy = crate::fb_progress::classify_pid1_error(fb_kind, &e, false);
+            linux_sys::wait_error_and_reboot(&mut fb_prog, maybe_guard, &copy);
         }
     };
 
@@ -1515,7 +1547,7 @@ pub fn run_as_pid1() -> ! {
         confirmed_device_size: Some(FFX00_TOTAL_BYTES),
     };
 
-    let run_res = if is_path_a {
+    let (run_res, scratch_dev_used, recovery_in_progress) = if is_path_a {
         linux_sys::execute_pid1_path_a(&cfg, ffx_path, auth, &mut fb_prog, fb_kind)
     } else {
         if need_mmc {
@@ -1527,8 +1559,7 @@ pub fn run_as_pid1() -> ! {
             );
         }
         // Keep VIP SPI 0x0030 + DO_WDI watchdogs fed continuously throughout multi-minute
-        // p1 copies / NAND writes: Step 1 (Verifying/Backing up) -> Step 2 (Flashing/Restoring)
-        // -> Step 3 (Done / Restarting) with calm proportional-Inter /dev/fb0 progress!
+        // p1 copies / NAND writes: calm proportional-Inter /dev/fb0 progress!
         fb_prog.present_detailed(&crate::fb_progress::FbProgressSpec {
             kind: fb_kind,
             os_name: fb_os_name,
@@ -1547,35 +1578,31 @@ pub fn run_as_pid1() -> ! {
             ),
             done: false,
         });
-        execute_flash_helper_action(&cfg, ffx_path, auth)
+        (
+            execute_flash_helper_action(&cfg, ffx_path, auth),
+            None,
+            false,
+        )
     };
 
     match run_res {
         Ok(rep) => {
-            // Calm `/dev/fb0` progress (step 2: Done. / Restarting 100%).
-            fb_prog.present(fb_kind, fb_os_name, 2);
             println!("GL_FLASH_HELPER_OK: action={} {}", rep.action, rep.detail);
+            linux_sys::wait_complete_and_reboot(
+                &mut fb_prog,
+                vip_guard,
+                fb_kind,
+                scratch_dev_used.as_deref(),
+            );
         }
         Err(e) => {
-            eprintln!("GL_FLASH_HELPER_FAIL: {e}");
+            let err_str = e.to_string();
+            eprintln!("GL_FLASH_HELPER_FAIL: {err_str}");
+            let copy =
+                crate::fb_progress::classify_pid1_error(fb_kind, &err_str, recovery_in_progress);
+            linux_sys::wait_error_and_reboot(&mut fb_prog, vip_guard, &copy);
         }
     }
-
-    if let Some(guard) = vip_guard {
-        let stats = guard.stop_and_join();
-        println!(
-            "GL_FLASH_HELPER_VIP: transfers={} acks={} valid={} nacks={} hb={} wdi={} cs_change={}",
-            stats.transfers,
-            stats.rx_acks,
-            stats.rx_valid,
-            stats.rx_nacks,
-            stats.hb_queued,
-            stats.wdi_kicks,
-            stats.cs_change
-        );
-    }
-
-    linux_sys::sync_and_reboot();
 }
 
 #[cfg(target_os = "linux")]
@@ -1609,7 +1636,7 @@ mod linux_sys {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
     const O_RDWR: c_int = 2;
@@ -1709,8 +1736,14 @@ mod linux_sys {
         fn ioctl(fd: c_int, request: usize, ...) -> c_int;
         fn sync();
         fn reboot(cmd: c_int) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn syscall(num: c_long, ...) -> c_long;
     }
+
+    const F_GETFL: c_int = 3;
+    const F_SETFL: c_int = 4;
+    const O_NONBLOCK: c_int = 0o4000;
 
     #[inline]
     fn encode_linux_dev(major: u32, minor: u32) -> c_ulong {
@@ -2345,6 +2378,178 @@ mod linux_sys {
         );
     }
 
+    /// Fade LVDS backlight cleanly to PWM=0 before rebooting so the panel never flashes static.
+    pub(super) fn blank_lvds_display_best_effort() {
+        let Ok(mut tty) = OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NOCTTY | crate::os_o_nofollow() | crate::os_o_cloexec())
+            .open("/dev/ttymxc0")
+        else {
+            return;
+        };
+        let fd = tty.as_raw_fd();
+        let mut tio: KernelTermios = unsafe { std::mem::zeroed() };
+        if unsafe { ioctl(fd, TCGETS, &mut tio) } == 0 {
+            tio.c_iflag = 0;
+            tio.c_oflag = 0;
+            tio.c_lflag = 0;
+            tio.c_cflag = (tio.c_cflag & !(CSIZE | PARODD | CSTOPB | CRTSCTS | CBAUD | CREAD))
+                | CS8
+                | PARENB
+                | CLOCAL
+                | B230400;
+            let _ = unsafe { ioctl(fd, TCSETS, &tio) };
+        }
+        let blank = encode_lvds_brightness_cmd(0);
+        let _ = tty.write_all(&blank);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    fn is_bench_cmdline() -> bool {
+        std::fs::read_to_string("/proc/cmdline")
+            .ok()
+            .is_some_and(|raw| raw.split_whitespace().any(|t| t == "mzd.bench=1"))
+    }
+
+    fn enable_bench_stdin_nonblock() -> bool {
+        if !is_bench_cmdline() {
+            return false;
+        }
+        unsafe {
+            let flags = fcntl(0, F_GETFL);
+            flags >= 0 && ((flags & O_NONBLOCK) != 0 || fcntl(0, F_SETFL, flags | O_NONBLOCK) == 0)
+        }
+    }
+
+    fn poll_bench_stdin_enter() -> bool {
+        let mut buf = [0u8; 32];
+        loop {
+            let n = unsafe { read(0, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+            if n <= 0 {
+                return false;
+            }
+            if buf[..n as usize]
+                .iter()
+                .any(|&b| b == b'\r' || b == b'\n' || b == b'p' || b == b'P')
+            {
+                return true;
+            }
+        }
+    }
+
+    fn scratch_disk_sysfs_path(dev_path: &str) -> Option<PathBuf> {
+        let name = dev_path.strip_prefix("/dev/")?;
+        let disk: String = name.chars().take_while(|c| !c.is_ascii_digit()).collect();
+        if disk.starts_with("sd") && disk.len() <= 4 {
+            Some(PathBuf::from(format!("/sys/block/{disk}")))
+        } else {
+            None
+        }
+    }
+
+    fn stop_vip_and_log(vip_guard: Option<VipKeepaliveGuard>) {
+        if let Some(guard) = vip_guard {
+            let stats = guard.stop_and_join();
+            println!(
+                "GL_FLASH_HELPER_VIP: transfers={} acks={} valid={} nacks={} hb={} wdi={} cs_change={}",
+                stats.transfers,
+                stats.rx_acks,
+                stats.rx_valid,
+                stats.rx_nacks,
+                stats.hb_queued,
+                stats.wdi_kicks,
+                stats.cs_change
+            );
+        }
+    }
+
+    pub(super) fn wait_complete_and_reboot(
+        fb_prog: &mut Fb0ProgressPresenter,
+        vip_guard: Option<VipKeepaliveGuard>,
+        kind: FbProgressKind,
+        scratch_dev: Option<&str>,
+    ) -> ! {
+        let disk_sys = scratch_dev.and_then(scratch_disk_sysfs_path);
+        let mut media_removed = disk_sys.as_ref().is_some_and(|p| !p.exists());
+        fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
+            kind,
+            media_removed,
+        });
+        println!("GL_FLASH_HELPER_WAIT_CONFIRM: kind=complete");
+
+        let bench_stdin = enable_bench_stdin_nonblock();
+        if let Some(ref guard) = vip_guard {
+            let baseline = guard.ok_press_count();
+            loop {
+                if guard.ok_press_count() > baseline || (bench_stdin && poll_bench_stdin_enter()) {
+                    break;
+                }
+                if !media_removed
+                    && let Some(ref p) = disk_sys
+                    && !p.exists()
+                {
+                    media_removed = true;
+                    fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
+                        kind,
+                        media_removed: true,
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        } else {
+            // No VIP keepalive thread (legacy fast single-sector path): keep readable briefly,
+            // well inside the 20 s cold-boot VIP watchdog window.
+            let started = Instant::now();
+            while Instant::now().saturating_duration_since(started) < Duration::from_secs(4) {
+                if bench_stdin && poll_bench_stdin_enter() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        blank_lvds_display_best_effort();
+        stop_vip_and_log(vip_guard);
+        sync_and_reboot();
+    }
+
+    pub(super) fn wait_error_and_reboot(
+        fb_prog: &mut Fb0ProgressPresenter,
+        vip_guard: Option<VipKeepaliveGuard>,
+        copy: &crate::fb_progress::FbErrorCopy,
+    ) -> ! {
+        fb_prog.present_error(copy);
+        println!(
+            "GL_FLASH_HELPER_WAIT_CONFIRM: kind=error title=\"{}\"",
+            copy.title
+        );
+
+        let bench_stdin = enable_bench_stdin_nonblock();
+        if let Some(ref guard) = vip_guard {
+            let baseline = guard.ok_press_count();
+            loop {
+                if guard.ok_press_count() > baseline || (bench_stdin && poll_bench_stdin_enter()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        } else {
+            // Failure happened before spidev/VIP started: show error screen for 8 s (safe inside
+            // 20 s cold-boot VIP WDT) so the driver can read it before restarting.
+            let started = Instant::now();
+            while Instant::now().saturating_duration_since(started) < Duration::from_secs(8) {
+                if bench_stdin && poll_bench_stdin_enter() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        blank_lvds_display_best_effort();
+        stop_vip_and_log(vip_guard);
+        sync_and_reboot();
+    }
+
     fn mount_pid1_scratch_media(
         hint_dev: Option<&str>,
         require_rootfs_rel: Option<&str>,
@@ -2613,10 +2818,9 @@ mod linux_sys {
             eta: Option<&str>,
             multi_minute_p1_copy: bool,
         ) {
-            let clamped = pct.min(100);
-            let kind = self.progress_throttle.classify(
+            let (kind, mono_pct) = self.progress_throttle.classify_monotonic(
                 phase,
-                clamped,
+                pct,
                 eta,
                 multi_minute_p1_copy,
                 Instant::now(),
@@ -2627,7 +2831,7 @@ mod linux_sys {
             println!(
                 "GL_FLASH_HELPER_PROGRESS: phase={} pct={} eta={}",
                 phase.label(),
-                clamped,
+                mono_pct,
                 eta.unwrap_or("")
             );
             if matches!(kind, ProgressEmitKind::FullUiAndSerial) {
@@ -2635,7 +2839,7 @@ mod linux_sys {
                     .present_detailed(&crate::fb_progress::FbProgressSpec {
                         kind: self.fb_kind,
                         os_name: &self.os_name,
-                        pct: clamped,
+                        pct: mono_pct,
                         step_label: phase.label(),
                         eta_label: eta,
                         multi_minute_p1_copy,
@@ -2645,22 +2849,46 @@ mod linux_sys {
         }
     }
 
+    fn journal_indicates_car_writes_started(jpath: &Path) -> bool {
+        if !jpath.is_file() {
+            return false;
+        }
+        load_recovery_journal(jpath).is_ok_and(|j| {
+            !matches!(
+                j.stage,
+                RecoveryStage::InstallBackupP1Started
+                    | RecoveryStage::InstallBackupP1Verified
+                    | RecoveryStage::UninstallBackupP1Started
+                    | RecoveryStage::UninstallBackupP1Verified
+                    | RecoveryStage::Completed
+            )
+        })
+    }
+
     pub(super) fn execute_pid1_path_a(
         cfg: &FlashHelperConfig,
         ffx_path: &Path,
         auth: WriteSafetyAuth,
         fb_prog: &mut Fb0ProgressPresenter,
         fb_kind: FbProgressKind,
-    ) -> Result<FlashHelperExecReport, OptionA2Error> {
+    ) -> (
+        Result<FlashHelperExecReport, OptionA2Error>,
+        Option<String>,
+        bool,
+    ) {
         if !wait_block_dev(
             Path::new("/dev/mmcblk0"),
             "/sys/block/mmcblk0/dev",
             50,
             Duration::from_millis(100),
         ) {
-            return Err(OptionA2Error::Io(
-                "/dev/mmcblk0 did not appear within 5 s in PID-1 helper".to_string(),
-            ));
+            return (
+                Err(OptionA2Error::Io(
+                    "/dev/mmcblk0 did not appear within 5 s in PID-1 helper".to_string(),
+                )),
+                None,
+                false,
+            );
         }
         let _ = wait_block_dev(
             Path::new("/dev/mmcblk0p1"),
@@ -2691,6 +2919,7 @@ mod linux_sys {
                 cmdline,
                 rootfs_rel,
                 expected_rootfs_sha256,
+                os_id,
                 os_name,
                 os_version,
                 scratch_dev,
@@ -2700,28 +2929,61 @@ mod linux_sys {
             } => {
                 // Defense-in-depth: verify RAM-staged mzd-boot kernel + initramfs SHA-256 before
                 // touching storage.
-                let k_bytes = std::fs::read(kernel_path).map_err(|e| {
-                    OptionA2Error::Io(format!("read {}: {e}", kernel_path.display()))
-                })?;
+                let k_bytes = match std::fs::read(kernel_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return (
+                            Err(OptionA2Error::Io(format!(
+                                "read {}: {e}",
+                                kernel_path.display()
+                            ))),
+                            None,
+                            false,
+                        );
+                    }
+                };
                 let got_k = crate::sha256::Sha256::hash_bytes(&k_bytes);
                 if got_k != *expected_kernel_sha256 {
-                    return Err(OptionA2Error::IntegrityMismatch(format!(
-                        "PID-1 path-a-install kernel SHA-256 mismatch (got {got_k}, expected {expected_kernel_sha256})"
-                    )));
+                    return (
+                        Err(OptionA2Error::IntegrityMismatch(format!(
+                            "PID-1 path-a-install kernel SHA-256 mismatch (got {got_k}, expected {expected_kernel_sha256})"
+                        ))),
+                        None,
+                        false,
+                    );
                 }
                 drop(k_bytes);
-                let ir_bytes = std::fs::read(initramfs_path).map_err(|e| {
-                    OptionA2Error::Io(format!("read {}: {e}", initramfs_path.display()))
-                })?;
+                let ir_bytes = match std::fs::read(initramfs_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return (
+                            Err(OptionA2Error::Io(format!(
+                                "read {}: {e}",
+                                initramfs_path.display()
+                            ))),
+                            None,
+                            false,
+                        );
+                    }
+                };
                 let got_ir = crate::sha256::Sha256::hash_bytes(&ir_bytes);
                 if got_ir != *expected_initramfs_sha256 {
-                    return Err(OptionA2Error::IntegrityMismatch(format!(
-                        "PID-1 path-a-install initramfs SHA-256 mismatch (got {got_ir}, expected {expected_initramfs_sha256})"
-                    )));
+                    return (
+                        Err(OptionA2Error::IntegrityMismatch(format!(
+                            "PID-1 path-a-install initramfs SHA-256 mismatch (got {got_ir}, expected {expected_initramfs_sha256})"
+                        ))),
+                        None,
+                        false,
+                    );
                 }
                 drop(ir_bytes);
                 let scratch_guard =
-                    mount_pid1_scratch_media(scratch_dev.as_deref(), Some(rootfs_rel), false)?;
+                    match mount_pid1_scratch_media(scratch_dev.as_deref(), Some(rootfs_rel), false)
+                    {
+                        Ok(g) => g,
+                        Err(e) => return (Err(e), None, false),
+                    };
+                let scratch_dev_used = scratch_guard.dev_path.clone();
                 let jpath = scratch_guard
                     .mount_dir
                     .join(RECOVERY_DIR_NAME)
@@ -2737,15 +2999,19 @@ mod linux_sys {
                     .as_ref()
                     .map(|j| j.stage == RecoveryStage::InstallBackupP1Started)
                     .unwrap_or(true);
-                if need_p1_ro && !is_mountpoint_active(&p1_str) {
-                    mount_fs(
+                if need_p1_ro
+                    && !is_mountpoint_active(&p1_str)
+                    && let Err(e) = mount_fs(
                         "/dev/mmcblk0p1",
                         &p1_str,
                         "relfs",
                         MS_RDONLY | MS_NOATIME,
                         "",
                     )
-                    .map_err(OptionA2Error::Io)?;
+                {
+                    let rec = journal_indicates_car_writes_started(&jpath);
+                    drop(scratch_guard);
+                    return (Err(OptionA2Error::Io(e)), Some(scratch_dev_used), rec);
                 }
 
                 // Mount p3 RW when resuming after p3 was already formatted/populated.
@@ -2762,8 +3028,12 @@ mod linux_sys {
                         30,
                         Duration::from_millis(100),
                     );
-                    mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", MS_NOATIME, "")
-                        .map_err(OptionA2Error::Io)?;
+                    if let Err(e) = mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", MS_NOATIME, "") {
+                        let rec = journal_indicates_car_writes_started(&jpath);
+                        umount_path(&p1_str);
+                        drop(scratch_guard);
+                        return (Err(OptionA2Error::Io(e)), Some(scratch_dev_used), rec);
+                    }
                 }
 
                 let effective_boot1 = boot1_path.clone().or_else(|| {
@@ -2800,6 +3070,7 @@ mod linux_sys {
                     min_scratch_free_bytes: MIN_SCRATCH_FREE_BYTES,
                     policy: ShrinkPolicy::default(),
                     os_spec: SlotOsInstallSpec {
+                        os_id: os_id.clone(),
                         os_name: os_name.clone(),
                         os_version: os_version.clone(),
                         boot_mode: SlotBootMode::SwitchRoot,
@@ -2819,30 +3090,36 @@ mod linux_sys {
                 };
 
                 let res = execute_path_a_install_or_resume(&mut ops, &opts);
+                let rec_in_prog = journal_indicates_car_writes_started(&jpath);
                 // SAFETY: Flush all eMMC/RelFS/ext4/scratch writes before clean unmount.
                 unsafe {
                     sync();
                 }
                 umount_path(&p3_str);
                 umount_path(&p1_str);
-                let scratch_dev_used = scratch_guard.dev_path.clone();
                 drop(scratch_guard);
 
-                let rep = res?;
-                Ok(FlashHelperExecReport {
-                    action: "path-a-install",
-                    detail: format!(
-                        "scratch={} resumed={} slot={} p3_start={} p3_sectors={} p1_tree_sha256={} mzd_boot_sha256={} recovery_cleaned={}",
-                        scratch_dev_used,
-                        rep.resumed_from.map(|s| s.as_str()).unwrap_or("none"),
-                        rep.slot_installed.as_str(),
-                        rep.p3_start_sector,
-                        rep.p3_sectors,
-                        rep.p1_tree_sha256,
-                        rep.mzd_boot_flash.mzd_boot_sha256,
-                        usize::from(rep.recovery_cleaned),
+                match res {
+                    Ok(rep) => (
+                        Ok(FlashHelperExecReport {
+                            action: "path-a-install",
+                            detail: format!(
+                                "scratch={} resumed={} slot={} p3_start={} p3_sectors={} p1_tree_sha256={} mzd_boot_sha256={} recovery_cleaned={}",
+                                scratch_dev_used,
+                                rep.resumed_from.map(|s| s.as_str()).unwrap_or("none"),
+                                rep.slot_installed.as_str(),
+                                rep.p3_start_sector,
+                                rep.p3_sectors,
+                                rep.p1_tree_sha256,
+                                rep.mzd_boot_flash.mzd_boot_sha256,
+                                usize::from(rep.recovery_cleaned),
+                            ),
+                        }),
+                        Some(scratch_dev_used),
+                        false,
                     ),
-                })
+                    Err(e) => (Err(e), Some(scratch_dev_used), rec_in_prog),
+                }
             }
             FlashHelperConfig::PathAUninstall {
                 factory_sector0_path,
@@ -2851,7 +3128,12 @@ mod linux_sys {
                 boot1_path,
                 expected_stock_sha256,
             } => {
-                let scratch_guard = mount_pid1_scratch_media(scratch_dev.as_deref(), None, true)?;
+                let scratch_guard =
+                    match mount_pid1_scratch_media(scratch_dev.as_deref(), None, true) {
+                        Ok(g) => g,
+                        Err(e) => return (Err(e), None, false),
+                    };
+                let scratch_dev_used = scratch_guard.dev_path.clone();
                 let jpath = scratch_guard
                     .mount_dir
                     .join(RECOVERY_DIR_NAME)
@@ -2865,15 +3147,18 @@ mod linux_sys {
                     })
                 };
                 if need_stage0_mounts {
-                    if !is_mountpoint_active(&p1_str) {
-                        mount_fs(
+                    if !is_mountpoint_active(&p1_str)
+                        && let Err(e) = mount_fs(
                             "/dev/mmcblk0p1",
                             &p1_str,
                             "relfs",
                             MS_RDONLY | MS_NOATIME,
                             "",
                         )
-                        .map_err(OptionA2Error::Io)?;
+                    {
+                        let rec = journal_indicates_car_writes_started(&jpath);
+                        drop(scratch_guard);
+                        return (Err(OptionA2Error::Io(e)), Some(scratch_dev_used), rec);
                     }
                     if !is_mountpoint_active(&p3_str)
                         && wait_block_dev(
@@ -2882,15 +3167,18 @@ mod linux_sys {
                             30,
                             Duration::from_millis(100),
                         )
-                    {
-                        mount_fs(
+                        && let Err(e) = mount_fs(
                             "/dev/mmcblk0p3",
                             &p3_str,
                             "ext4",
                             MS_RDONLY | MS_NOATIME,
                             "",
                         )
-                        .map_err(OptionA2Error::Io)?;
+                    {
+                        let rec = journal_indicates_car_writes_started(&jpath);
+                        umount_path(&p1_str);
+                        drop(scratch_guard);
+                        return (Err(OptionA2Error::Io(e)), Some(scratch_dev_used), rec);
                     }
                 }
 
@@ -2927,29 +3215,35 @@ mod linux_sys {
                 };
 
                 let res = execute_path_a_uninstall_or_resume(&mut ops, &opts);
+                let rec_in_prog = journal_indicates_car_writes_started(&jpath);
                 // SAFETY: Flush all eMMC/RelFS/scratch writes before clean unmount.
                 unsafe {
                     sync();
                 }
                 umount_path(&p3_str);
                 umount_path(&p1_str);
-                let scratch_dev_used = scratch_guard.dev_path.clone();
                 drop(scratch_guard);
 
-                let rep = res?;
-                Ok(FlashHelperExecReport {
-                    action: "path-a-uninstall",
-                    detail: format!(
-                        "scratch={} resumed={} p1_tree_sha256={} mbr_sha256={} sector0_sha256={} boot1_scrubbed={} recovery_cleaned={}",
-                        scratch_dev_used,
-                        rep.resumed_from.map(|s| s.as_str()).unwrap_or("none"),
-                        rep.restored_p1_tree_sha256,
-                        rep.restored_mbr_sha256,
-                        rep.restored_sector0_sha256,
-                        usize::from(rep.boot1_scrubbed),
-                        usize::from(rep.recovery_cleaned),
+                match res {
+                    Ok(rep) => (
+                        Ok(FlashHelperExecReport {
+                            action: "path-a-uninstall",
+                            detail: format!(
+                                "scratch={} resumed={} p1_tree_sha256={} mbr_sha256={} sector0_sha256={} boot1_scrubbed={} recovery_cleaned={}",
+                                scratch_dev_used,
+                                rep.resumed_from.map(|s| s.as_str()).unwrap_or("none"),
+                                rep.restored_p1_tree_sha256,
+                                rep.restored_mbr_sha256,
+                                rep.restored_sector0_sha256,
+                                usize::from(rep.boot1_scrubbed),
+                                usize::from(rep.recovery_cleaned),
+                            ),
+                        }),
+                        Some(scratch_dev_used),
+                        false,
                     ),
-                })
+                    Err(e) => (Err(e), Some(scratch_dev_used), rec_in_prog),
+                }
             }
             _ => unreachable!(),
         }
@@ -3063,12 +3357,19 @@ mod linux_sys {
     }
 
     /// Background Renesas VIP SPI + `DO_WDI` keepalive guard (joined cleanly before reboot).
+    /// Also tracks Commander `OK` (`0x009e`/`0x00ab`) edge presses so post-install Complete and
+    /// Error screens wait safely for user confirmation without starving the 20 s VIP watchdog.
     pub(super) struct VipKeepaliveGuard {
         stop: Arc<AtomicBool>,
+        ok_presses: Arc<AtomicU32>,
         handle: Option<std::thread::JoinHandle<VipKeepaliveStats>>,
     }
 
     impl VipKeepaliveGuard {
+        pub(super) fn ok_press_count(&self) -> u32 {
+            self.ok_presses.load(Ordering::Acquire)
+        }
+
         pub(super) fn start() -> Result<Self, String> {
             validate_vip_spi_dev(VIP_SPI_DEV).map_err(|e| e.to_string())?;
             let sym = std::fs::symlink_metadata(VIP_SPI_DEV)
@@ -3133,6 +3434,8 @@ mod linux_sys {
 
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
+            let ok_presses = Arc::new(AtomicU32::new(0));
+            let ok_presses_bg = Arc::clone(&ok_presses);
 
             let handle = std::thread::Builder::new()
                 .name("gl-vip-hb".to_string())
@@ -3145,6 +3448,7 @@ mod linux_sys {
                     let mut wdi_kicks: u64 = 0;
                     let mut initial_pending = is_irq_low(&mut irq_gpio);
                     let mut logged_cs_fallback = false;
+                    let mut last_ok_seen: u64 = 0;
 
                     while !stop_bg.load(Ordering::Acquire) {
                         let now = Instant::now();
@@ -3176,6 +3480,10 @@ mod linux_sys {
                             let (tx, sent_data) = link.next_tx_frame();
                             if let Ok(rx) = spi_transfer_20(&spi, &tx, link.cs_change) {
                                 link.on_rx_frame(&rx, sent_data);
+                                if link.ok_presses > last_ok_seen {
+                                    last_ok_seen = link.ok_presses;
+                                    ok_presses_bg.store(last_ok_seen as u32, Ordering::Release);
+                                }
                                 if link.cs_change == 1 && !logged_cs_fallback {
                                     logged_cs_fallback = true;
                                     println!(
@@ -3201,6 +3509,7 @@ mod linux_sys {
 
             Ok(Self {
                 stop,
+                ok_presses,
                 handle: Some(handle),
             })
         }

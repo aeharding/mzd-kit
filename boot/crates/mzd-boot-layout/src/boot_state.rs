@@ -128,10 +128,28 @@ impl SlotBootMode {
     }
 }
 
+/// Maximum permitted `os_id` length (`[a-z0-9][a-z0-9_-]{0,47}`).
+pub const MAX_OS_ID_BYTES: usize = 48;
+
+/// Validate an optional stable machine OS identifier (`[a-z0-9][a-z0-9_-]{0,47}`).
+pub fn is_valid_os_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_OS_ID_BYTES {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+}
+
 /// Per-slot OS metadata stored in `boot-state.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotMetadata {
     pub present: bool,
+    pub os_id: Option<String>,
     pub os_name: String,
     pub os_version: Option<String>,
     pub boot_mode: SlotBootMode,
@@ -142,12 +160,14 @@ pub struct SlotMetadata {
     pub cmdline: Option<String>,
     pub kernel_sha256: Option<String>,
     pub rootfs_sha256: Option<String>,
+    pub rootfs_tar_sha256: Option<String>,
 }
 
 impl SlotMetadata {
     pub fn empty(slot: SlotId) -> Self {
         Self {
             present: false,
+            os_id: None,
             os_name: DEFAULT_UNNAMED_OS.to_string(),
             os_version: None,
             boot_mode: SlotBootMode::SwitchRoot,
@@ -158,6 +178,7 @@ impl SlotMetadata {
             cmdline: None,
             kernel_sha256: None,
             rootfs_sha256: None,
+            rootfs_tar_sha256: None,
         }
     }
 
@@ -433,6 +454,9 @@ impl BootState {
         for (sec, meta) in [("slot_a", &self.slot_a), ("slot_b", &self.slot_b)] {
             out.push_str(&format!("\n[{sec}]\n"));
             out.push_str(&format!("present = {}\n", meta.present));
+            if let Some(ref id) = meta.os_id {
+                out.push_str(&format!("os_id = \"{}\"\n", escape_toml(id)));
+            }
             out.push_str(&format!("os_name = \"{}\"\n", escape_toml(&meta.os_name)));
             if let Some(ref ver) = meta.os_version {
                 out.push_str(&format!("os_version = \"{}\"\n", escape_toml(ver)));
@@ -459,6 +483,9 @@ impl BootState {
             }
             if let Some(ref sha) = meta.rootfs_sha256 {
                 out.push_str(&format!("rootfs_sha256 = \"{}\"\n", escape_toml(sha)));
+            }
+            if let Some(ref sha) = meta.rootfs_tar_sha256 {
+                out.push_str(&format!("rootfs_tar_sha256 = \"{}\"\n", escape_toml(sha)));
             }
         }
         out
@@ -569,6 +596,14 @@ impl BootState {
                     };
                     match key {
                         "present" => slot.present = parse_bool(val, line_no, key)?,
+                        "os_id" => {
+                            let s = parse_quoted(val, line_no, key)?;
+                            slot.os_id = if s.trim().is_empty() {
+                                None
+                            } else {
+                                Some(s.trim().to_string())
+                            };
+                        }
                         "os_name" => slot.os_name = parse_quoted(val, line_no, key)?,
                         "os_version" => {
                             let s = parse_quoted(val, line_no, key)?;
@@ -608,6 +643,14 @@ impl BootState {
                         "rootfs_sha256" => {
                             let s = parse_quoted(val, line_no, key)?;
                             slot.rootfs_sha256 = if s.is_empty() {
+                                None
+                            } else {
+                                Some(s.to_ascii_lowercase())
+                            };
+                        }
+                        "rootfs_tar_sha256" => {
+                            let s = parse_quoted(val, line_no, key)?;
+                            slot.rootfs_tar_sha256 = if s.is_empty() {
                                 None
                             } else {
                                 Some(s.to_ascii_lowercase())
@@ -739,6 +782,14 @@ pub(crate) fn validate_clean_relpath(raw: &str, field: &str) -> Result<(), BootS
 
 fn validate_slot_metadata(meta: &SlotMetadata, slot: SlotId) -> Result<(), BootStateError> {
     let prefix = format!("slot_{}", slot.as_str());
+    if let Some(ref id) = meta.os_id {
+        if !is_valid_os_id(id) {
+            return Err(BootStateError(format!(
+                "{prefix}.os_id `{id}` must match [a-z0-9][a-z0-9_-]{{0,{}}}",
+                MAX_OS_ID_BYTES - 1
+            )));
+        }
+    }
     if meta.os_name.len() > 64 || !meta.os_name.is_ascii() {
         return Err(BootStateError(format!(
             "{prefix}.os_name must be printable ASCII <= 64 bytes"
@@ -773,6 +824,9 @@ fn validate_slot_metadata(meta: &SlotMetadata, slot: SlotId) -> Result<(), BootS
     }
     if let Some(ref sha) = meta.rootfs_sha256 {
         validate_sha256_hex(sha, &format!("{prefix}.rootfs_sha256"))?;
+    }
+    if let Some(ref sha) = meta.rootfs_tar_sha256 {
+        validate_sha256_hex(sha, &format!("{prefix}.rootfs_tar_sha256"))?;
     }
     if meta.present
         && meta.boot_mode == SlotBootMode::Kexec
@@ -993,5 +1047,45 @@ mod tests {
                 failed_slot: SlotId::A
             }
         );
+    }
+
+    #[test]
+    fn slot_os_id_and_rootfs_tar_sha256_roundtrip_and_validation() {
+        assert!(is_valid_os_id("greenlight"));
+        assert!(is_valid_os_id("my_os-2"));
+        assert!(!is_valid_os_id(""));
+        assert!(!is_valid_os_id("-bad"));
+        assert!(!is_valid_os_id("BadCase"));
+        assert!(!is_valid_os_id("has space"));
+        assert!(!is_valid_os_id(&"a".repeat(MAX_OS_ID_BYTES + 1)));
+
+        let tar_sha = "d".repeat(64);
+        let mut meta = slot_meta(
+            "Greenlight",
+            Some("0.5.0"),
+            SlotBootMode::SwitchRoot,
+            SlotId::A,
+        );
+        meta.os_id = Some("greenlight".to_string());
+        meta.rootfs_tar_sha256 = Some(tar_sha.clone());
+
+        let mut st = BootState::new_empty();
+        st.commit_slot_install(SlotId::A, meta, None).unwrap();
+        let toml = st.to_toml_string();
+        assert!(toml.contains("os_id = \"greenlight\""));
+        assert!(toml.contains(&format!("rootfs_tar_sha256 = \"{tar_sha}\"")));
+
+        let reparsed = BootState::parse_toml(&toml).expect("roundtrip os_id + rootfs_tar_sha256");
+        assert_eq!(reparsed.slot_a.os_id.as_deref(), Some("greenlight"));
+        assert_eq!(
+            reparsed.slot_a.rootfs_tar_sha256.as_deref(),
+            Some(tar_sha.as_str())
+        );
+
+        // Invalid os_id or invalid rootfs_tar_sha256 MUST fail closed!
+        let bad_id = toml.replace("os_id = \"greenlight\"", "os_id = \"Bad ID\"");
+        assert!(BootState::parse_toml(&bad_id).is_err());
+        let bad_sha = toml.replace(&tar_sha, "not-hex");
+        assert!(BootState::parse_toml(&bad_sha).is_err());
     }
 }

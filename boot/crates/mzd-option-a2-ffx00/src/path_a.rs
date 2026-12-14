@@ -57,6 +57,7 @@ use std::time::Instant;
 /// High-level Path A progress phase reported to `/dev/fb0` or CLI callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathAProgressPhase {
+    Preparing,
     Verifying,
     BackingUpMazda,
     UpdatingStorage,
@@ -70,14 +71,15 @@ pub enum PathAProgressPhase {
 impl PathAProgressPhase {
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Preparing => "Preparing",
             Self::Verifying => "Verifying",
-            Self::BackingUpMazda => "Backing up Mazda system",
+            Self::BackingUpMazda => "Backing up Mazda resources",
             Self::UpdatingStorage => "Preparing storage",
-            Self::RestoringMazda => "Restoring Mazda system",
-            Self::InstallingOs => "Installing system",
+            Self::RestoringMazda => "Restoring Mazda resources",
+            Self::InstallingOs => "Installing",
             Self::UpdatingBootloader => "Updating bootloader",
             Self::Finalizing => "Finishing up",
-            Self::Done => "Restarting",
+            Self::Done => "Complete",
         }
     }
 }
@@ -170,6 +172,172 @@ impl EtaSmoother {
     }
 }
 
+/// Single overall weighted ETA tracker spanning an entire Path A Install or Restore Factory run
+/// (never resets between Backup and Restore phases!). Calibrates dynamically from live `p1` byte
+/// counts and measured read/write throughput, smoothing minute boundaries via [`EtaSmoother`].
+#[derive(Debug, Clone)]
+pub struct OverallEtaTracker {
+    is_install: bool,
+    p1_total_bytes: u64,
+    backup_rate_bps: Option<f64>,
+    restore_rate_bps: Option<f64>,
+    smoother: EtaSmoother,
+}
+
+impl OverallEtaTracker {
+    /// Conservative initial RelFS read throughput before live backup bytes flow (`~11 MB/s`).
+    const DEFAULT_BACKUP_BPS: f64 = 11.0 * 1024.0 * 1024.0;
+    /// Empirical RelFS `-B:4096` `trans=5020` write-to-read ratio (~0.45x of read rate).
+    const RESTORE_TO_BACKUP_RATIO: f64 = 0.45;
+    /// Empirical USB tar SHA-256 readback verify throughput (`~28 MB/s`).
+    const VERIFY_READ_BPS: f64 = 28.0 * 1024.0 * 1024.0;
+    const FSCK_SECS: f64 = 18.0;
+    const MBR_MKFS_SECS: f64 = 8.0;
+    const SLOT_INSTALL_SECS: f64 = 28.0;
+    const FLASH_BOOTLOADER_SECS: f64 = 36.0;
+    const UNINSTALL_FLASH_SECS: f64 = 28.0;
+
+    pub fn new(is_install: bool, p1_total_bytes: u64) -> Self {
+        Self {
+            is_install,
+            p1_total_bytes,
+            backup_rate_bps: None,
+            restore_rate_bps: None,
+            smoother: EtaSmoother::new(),
+        }
+    }
+
+    pub fn set_p1_total_bytes(&mut self, bytes: u64) {
+        if bytes > 0 {
+            self.p1_total_bytes = bytes;
+        }
+    }
+
+    fn effective_backup_bps(&self) -> f64 {
+        self.backup_rate_bps
+            .filter(|r| r.is_finite() && *r > 64.0 * 1024.0)
+            .unwrap_or(Self::DEFAULT_BACKUP_BPS)
+    }
+
+    fn effective_restore_bps(&self) -> f64 {
+        if let Some(r) = self
+            .restore_rate_bps
+            .filter(|r| r.is_finite() && *r > 64.0 * 1024.0)
+        {
+            return r;
+        }
+        (self.effective_backup_bps() * Self::RESTORE_TO_BACKUP_RATIO).max(2.0 * 1024.0 * 1024.0)
+    }
+
+    fn tail_after_restore_secs(&self) -> f64 {
+        if self.is_install {
+            Self::FSCK_SECS + Self::SLOT_INSTALL_SECS + Self::FLASH_BOOTLOADER_SECS
+        } else {
+            Self::FSCK_SECS + 8.0
+        }
+    }
+
+    fn tail_after_backup_secs(&self) -> f64 {
+        let p1_f = self.p1_total_bytes as f64;
+        let verify_s = p1_f / Self::VERIFY_READ_BPS;
+        let restore_s = p1_f / self.effective_restore_bps();
+        let mid_s = if self.is_install {
+            Self::MBR_MKFS_SECS
+        } else {
+            Self::UNINSTALL_FLASH_SECS + Self::MBR_MKFS_SECS
+        };
+        verify_s + mid_s + restore_s + self.tail_after_restore_secs()
+    }
+
+    /// Update live backup progress (`done / total` bytes in `phase_elapsed_secs`) and format ONE
+    /// overall remaining-time string across the entire Install or Restore Factory operation.
+    pub fn on_backup_progress(
+        &mut self,
+        done_bytes: u64,
+        total_bytes: u64,
+        phase_elapsed_secs: f64,
+    ) -> Option<String> {
+        if total_bytes > 0 {
+            self.p1_total_bytes = total_bytes;
+        }
+        if done_bytes == 0 || total_bytes == 0 || phase_elapsed_secs < 1.5 {
+            return None;
+        }
+        let rate = (done_bytes as f64) / phase_elapsed_secs;
+        if rate <= 1.0 {
+            return None;
+        }
+        self.backup_rate_bps = Some(rate);
+        let rem_backup_s = (total_bytes.saturating_sub(done_bytes) as f64) / rate;
+        let total_rem = (rem_backup_s + self.tail_after_backup_secs()).ceil() as u64;
+        Some(self.smoother.format_remaining_secs(total_rem))
+    }
+
+    /// Update live backup-tar SHA-256 verification progress (`done / total` bytes).
+    pub fn on_verify_backup_progress(
+        &mut self,
+        done_bytes: u64,
+        total_bytes: u64,
+        phase_elapsed_secs: f64,
+    ) -> Option<String> {
+        let rate = if done_bytes > 0 && phase_elapsed_secs >= 0.5 {
+            ((done_bytes as f64) / phase_elapsed_secs).max(Self::VERIFY_READ_BPS * 0.25)
+        } else {
+            Self::VERIFY_READ_BPS
+        };
+        let rem_verify_s = (total_bytes.saturating_sub(done_bytes) as f64) / rate;
+        let p1_f = self.p1_total_bytes.max(total_bytes) as f64;
+        let restore_s = p1_f / self.effective_restore_bps();
+        let mid_s = if self.is_install {
+            Self::MBR_MKFS_SECS
+        } else {
+            Self::UNINSTALL_FLASH_SECS + Self::MBR_MKFS_SECS
+        };
+        let total_rem =
+            (rem_verify_s + mid_s + restore_s + self.tail_after_restore_secs()).ceil() as u64;
+        Some(self.smoother.format_remaining_secs(total_rem))
+    }
+
+    /// Format remaining overall time for a milestone step (`rem_secs_from_here`).
+    pub fn on_milestone_remaining_secs(&mut self, rem_secs: u64) -> String {
+        self.smoother.format_remaining_secs(rem_secs)
+    }
+
+    /// Estimated remaining overall seconds right before `RestoringMazda` starts.
+    pub fn pre_restore_remaining_secs(&self) -> u64 {
+        let p1_f = self.p1_total_bytes as f64;
+        let restore_s = p1_f / self.effective_restore_bps();
+        (restore_s + self.tail_after_restore_secs()).ceil() as u64
+    }
+
+    /// Update live restore progress (`done / total` bytes in `phase_elapsed_secs`) and format ONE
+    /// continuous overall remaining-time string.
+    pub fn on_restore_progress(
+        &mut self,
+        done_bytes: u64,
+        total_bytes: u64,
+        phase_elapsed_secs: f64,
+    ) -> Option<String> {
+        if total_bytes > 0 && self.p1_total_bytes == 0 {
+            self.p1_total_bytes = total_bytes;
+        }
+        if done_bytes == 0 || total_bytes == 0 || phase_elapsed_secs < 1.5 {
+            return Some(
+                self.smoother
+                    .format_remaining_secs(self.pre_restore_remaining_secs()),
+            );
+        }
+        let rate = (done_bytes as f64) / phase_elapsed_secs;
+        if rate <= 1.0 {
+            return None;
+        }
+        self.restore_rate_bps = Some(rate);
+        let rem_restore_s = (total_bytes.saturating_sub(done_bytes) as f64) / rate;
+        let total_rem = (rem_restore_s + self.tail_after_restore_secs()).ceil() as u64;
+        Some(self.smoother.format_remaining_secs(total_rem))
+    }
+}
+
 /// Decision returned by [`ProgressEmitThrottle::classify`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressEmitKind {
@@ -185,10 +353,12 @@ pub enum ProgressEmitKind {
 /// `p1` backup/verify/restore cycle) so `/dev/fb0` redraws and blocking 115200-baud UART logs
 /// fire immediately on phase/boundary/`Done` transitions and at most once per `500 ms` on
 /// intra-phase `pct`/`eta` changes, with a 5-second serial liveness heartbeat during silent gaps.
+/// Also enforces a strict monotonic `max_pct` latch so displayed progress can never jump backward.
 #[derive(Debug, Default)]
 pub struct ProgressEmitThrottle {
     last_phase: Option<PathAProgressPhase>,
     last_pct: Option<u8>,
+    max_pct: u8,
     last_eta: Option<String>,
     last_multi_minute: Option<bool>,
     last_ui_emit: Option<Instant>,
@@ -205,15 +375,18 @@ impl ProgressEmitThrottle {
         Self::default()
     }
 
-    pub fn classify(
+    /// Classify emission cadence while clamping `pct` monotonically (`>= max_pct` seen so far).
+    /// Returns `(kind, monotonic_pct)`.
+    pub fn classify_monotonic(
         &mut self,
         phase: PathAProgressPhase,
         pct: u8,
         eta: Option<&str>,
         multi_minute: bool,
         now: Instant,
-    ) -> ProgressEmitKind {
-        let clamped = pct.min(100);
+    ) -> (ProgressEmitKind, u8) {
+        let clamped = pct.min(100).max(self.max_pct);
+        self.max_pct = clamped;
         let phase_or_mode_changed = self.last_phase != Some(phase)
             || self.last_multi_minute != Some(multi_minute)
             || matches!(phase, PathAProgressPhase::Done);
@@ -235,17 +408,29 @@ impl ProgressEmitThrottle {
                 self.last_multi_minute = Some(multi_minute);
                 self.last_ui_emit = Some(now);
                 self.last_serial_emit = Some(now);
-                return ProgressEmitKind::FullUiAndSerial;
+                return (ProgressEmitKind::FullUiAndSerial, clamped);
             }
-            return ProgressEmitKind::Skip;
+            return (ProgressEmitKind::Skip, clamped);
         }
         if self.last_serial_emit.is_none_or(|prev| {
             now.saturating_duration_since(prev) >= Self::SERIAL_HEARTBEAT_INTERVAL
         }) {
             self.last_serial_emit = Some(now);
-            return ProgressEmitKind::SerialHeartbeatOnly;
+            return (ProgressEmitKind::SerialHeartbeatOnly, clamped);
         }
-        ProgressEmitKind::Skip
+        (ProgressEmitKind::Skip, clamped)
+    }
+
+    pub fn classify(
+        &mut self,
+        phase: PathAProgressPhase,
+        pct: u8,
+        eta: Option<&str>,
+        multi_minute: bool,
+        now: Instant,
+    ) -> ProgressEmitKind {
+        self.classify_monotonic(phase, pct, eta, multi_minute, now)
+            .0
     }
 }
 
@@ -297,6 +482,7 @@ pub enum RootfsSource {
 /// OS payload to install into a `mmcblk0p3` A/B slot (`slots/a` or `slots/b`).
 #[derive(Debug, Clone)]
 pub struct SlotOsInstallSpec {
+    pub os_id: Option<String>,
     pub os_name: String,
     pub os_version: Option<String>,
     pub boot_mode: SlotBootMode,
@@ -503,6 +689,7 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
 
     let steps =
         plan_resume_steps(&journal).map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+    let mut overall_eta = OverallEtaTracker::new(true, journal.p1_total_bytes);
     let mut mzd_boot_flash = MzdBootFlashReport {
         skipped_identical: true,
         step1_reverted_to_stock_first: false,
@@ -512,11 +699,12 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
     for step in steps {
         match step {
             ResumeStep::BackupP1ToTarAndVerify => {
-                ops.on_progress(PathAProgressPhase::Verifying, 5, None, true);
+                ops.on_progress(PathAProgressPhase::Preparing, 0, None, true);
                 let raw_mbr = ops.read_mbr()?;
                 let factory_mbr = parse_factory_mbr_sector(&raw_mbr, ops.disk_geometry())
                     .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
                 let (_files, used_p1_bytes) = measure_dir_tree(ops.p1_dir())?;
+                overall_eta.set_p1_total_bytes(used_p1_bytes);
                 let plan = plan_install(&factory_mbr, used_p1_bytes.max(4096), &opts.policy)
                     .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
 
@@ -526,18 +714,18 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                 let mbr_sha = write_atomic_regular_backup(&mbr_bak_path, &raw_mbr)?;
                 let s0_sha = write_atomic_regular_backup(&s0_bak_path, &factory_s0)?;
 
-                // Stream p1 -> MZD_RECOVERY/p1-backup.tar with real % + hysteresis-smoothed ETA
+                // Stream p1 -> MZD_RECOVERY/p1-backup.tar with real overall % + single overall ETA
                 let p1_dir = ops.p1_dir().to_path_buf();
                 let t0 = Instant::now();
-                let mut eta_smoother = EtaSmoother::new();
                 let backup = archive_dir_to_tar(&p1_dir, &tar_path, |done, total| {
                     let frac = if total == 0 {
                         1.0
                     } else {
                         (done as f64 / total as f64).clamp(0.0, 1.0)
                     };
-                    let pct = (8.0 + frac * 24.0) as u8;
-                    let eta = eta_smoother.format(done, total, t0.elapsed().as_secs_f64());
+                    let pct = (2.0 + frac * 24.0) as u8;
+                    let eta =
+                        overall_eta.on_backup_progress(done, total, t0.elapsed().as_secs_f64());
                     ops.on_progress(
                         PathAProgressPhase::BackingUpMazda,
                         pct,
@@ -547,14 +735,20 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                 })?;
 
                 // Independent readback SHA-256 verification of tar BEFORE any car write!
+                let t_ver = Instant::now();
                 verify_tar_file_sha256(&tar_path, backup.tar_sha256, |done, total| {
                     let frac = if total == 0 {
                         1.0
                     } else {
                         (done as f64 / total as f64).clamp(0.0, 1.0)
                     };
-                    let pct = (32.0 + frac * 6.0) as u8;
-                    ops.on_progress(PathAProgressPhase::Verifying, pct, None, true);
+                    let pct = (26.0 + frac * 7.0) as u8;
+                    let eta = overall_eta.on_verify_backup_progress(
+                        done,
+                        total,
+                        t_ver.elapsed().as_secs_f64(),
+                    );
+                    ops.on_progress(PathAProgressPhase::Verifying, pct, eta.as_deref(), true);
                 })?;
 
                 journal.p1_tar_sha256 = Some(backup.tar_sha256.to_string());
@@ -571,7 +765,10 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     .map_err(|e| OptionA2Error::Io(e.to_string()))?;
             }
             ResumeStep::PatchMbrForP3 => {
-                ops.on_progress(PathAProgressPhase::UpdatingStorage, 40, None, true);
+                overall_eta.set_p1_total_bytes(journal.p1_total_bytes);
+                let eta = overall_eta
+                    .on_milestone_remaining_secs(overall_eta.pre_restore_remaining_secs() + 8);
+                ops.on_progress(PathAProgressPhase::UpdatingStorage, 34, Some(&eta), true);
                 let raw_factory_mbr = read_verified_512_backup(
                     &mbr_bak_path,
                     journal.mbr_factory_sha256.as_deref(),
@@ -604,19 +801,22 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     })?)
                     .map_err(OptionA2Error::InvalidInput)?;
 
-                ops.on_progress(PathAProgressPhase::RestoringMazda, 45, None, true);
+                overall_eta.set_p1_total_bytes(journal.p1_total_bytes);
+                let pre_eta = overall_eta
+                    .on_milestone_remaining_secs(overall_eta.pre_restore_remaining_secs());
+                ops.on_progress(PathAProgressPhase::RestoringMazda, 36, Some(&pre_eta), true);
                 ops.format_and_mount_p1(journal.target_p1_sectors)?;
                 let p1_dir = ops.p1_dir().to_path_buf();
                 let t0 = Instant::now();
-                let mut eta_smoother = EtaSmoother::new();
                 extract_tar_to_dir(&tar_path, &p1_dir, Some(expected_tar), |done, total| {
                     let frac = if total == 0 {
                         1.0
                     } else {
                         (done as f64 / total as f64).clamp(0.0, 1.0)
                     };
-                    let pct = (46.0 + frac * 24.0) as u8;
-                    let eta = eta_smoother.format(done, total, t0.elapsed().as_secs_f64());
+                    let pct = (36.0 + frac * 42.0) as u8;
+                    let eta =
+                        overall_eta.on_restore_progress(done, total, t0.elapsed().as_secs_f64());
                     ops.on_progress(
                         PathAProgressPhase::RestoringMazda,
                         pct,
@@ -628,7 +828,8 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                 // Pass #4: mandatory sync -> umount -> full /sbin/fsck.relfs -> remount ro,noatime,
                 // followed by fast exact post-fsck metadata commit verification (< 0.2 s) proving
                 // every file & exact byte length committed before MZD_RECOVERY/ can ever be cleaned.
-                ops.on_progress(PathAProgressPhase::Verifying, 71, None, true);
+                let fsck_eta = overall_eta.on_milestone_remaining_secs(82);
+                ops.on_progress(PathAProgressPhase::Verifying, 79, Some(&fsck_eta), true);
                 ops.fsck_p1()?;
                 verify_dir_tree_metadata_counts(
                     &p1_dir,
@@ -636,14 +837,16 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     journal.p1_file_count,
                     journal.p1_total_bytes,
                 )?;
-                ops.on_progress(PathAProgressPhase::Verifying, 74, None, true);
+                let verified_eta = overall_eta.on_milestone_remaining_secs(64);
+                ops.on_progress(PathAProgressPhase::Verifying, 83, Some(&verified_eta), true);
 
                 journal.stage = RecoveryStage::InstallP1RestoredVerified;
                 save_recovery_journal_atomic(&journal_path, &journal)
                     .map_err(|e| OptionA2Error::Io(e.to_string()))?;
             }
             ResumeStep::FormatAndPopulateP3SlotA => {
-                ops.on_progress(PathAProgressPhase::InstallingOs, 76, None, true);
+                let slot_eta = overall_eta.on_milestone_remaining_secs(64);
+                ops.on_progress(PathAProgressPhase::InstallingOs, 84, Some(&slot_eta), true);
                 ops.format_and_mount_p3(journal.target_p3_sectors)?;
                 let p3 = ops.p3_dir().to_path_buf();
                 fs::create_dir_all(p3.join("mzd-boot/factory"))
@@ -678,7 +881,13 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     .map_err(|e| OptionA2Error::Io(e.to_string()))?;
             }
             ResumeStep::FlashMzdBootThreeStep => {
-                ops.on_progress(PathAProgressPhase::UpdatingBootloader, 88, None, true);
+                let flash_eta = overall_eta.on_milestone_remaining_secs(36);
+                ops.on_progress(
+                    PathAProgressPhase::UpdatingBootloader,
+                    91,
+                    Some(&flash_eta),
+                    true,
+                );
                 let raw_s0 = read_verified_512_backup(
                     &s0_bak_path,
                     journal.ffx00_sector0_sha256.as_deref(),
@@ -891,12 +1100,13 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
 
     let steps =
         plan_resume_steps(&journal).map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+    let mut overall_eta = OverallEtaTracker::new(false, journal.p1_total_bytes);
     let mut boot1_scrubbed = false;
 
     for step in steps {
         match step {
             ResumeStep::UninstallBackupP1ToTarAndVerify => {
-                ops.on_progress(PathAProgressPhase::Verifying, 5, None, true);
+                ops.on_progress(PathAProgressPhase::Preparing, 0, None, true);
                 let p3_mbr_path = ops.p3_dir().join(FACTORY_MBR_REL_PATH);
                 let raw_factory_mbr = read_prefix_512(&p3_mbr_path)?;
                 let factory_mbr = parse_factory_mbr_sector(&raw_factory_mbr, ops.disk_geometry())
@@ -927,15 +1137,15 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
 
                 let p1_dir = ops.p1_dir().to_path_buf();
                 let t0 = Instant::now();
-                let mut eta_smoother = EtaSmoother::new();
                 let backup = archive_dir_to_tar(&p1_dir, &tar_path, |done, total| {
                     let frac = if total == 0 {
                         1.0
                     } else {
                         (done as f64 / total as f64).clamp(0.0, 1.0)
                     };
-                    let pct = (8.0 + frac * 26.0) as u8;
-                    let eta = eta_smoother.format(done, total, t0.elapsed().as_secs_f64());
+                    let pct = (2.0 + frac * 26.0) as u8;
+                    let eta =
+                        overall_eta.on_backup_progress(done, total, t0.elapsed().as_secs_f64());
                     ops.on_progress(
                         PathAProgressPhase::BackingUpMazda,
                         pct,
@@ -944,14 +1154,20 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                     );
                 })?;
 
+                let t_ver = Instant::now();
                 verify_tar_file_sha256(&tar_path, backup.tar_sha256, |done, total| {
                     let frac = if total == 0 {
                         1.0
                     } else {
                         (done as f64 / total as f64).clamp(0.0, 1.0)
                     };
-                    let pct = (34.0 + frac * 6.0) as u8;
-                    ops.on_progress(PathAProgressPhase::Verifying, pct, None, true);
+                    let pct = (28.0 + frac * 7.0) as u8;
+                    let eta = overall_eta.on_verify_backup_progress(
+                        done,
+                        total,
+                        t_ver.elapsed().as_secs_f64(),
+                    );
+                    ops.on_progress(PathAProgressPhase::Verifying, pct, eta.as_deref(), true);
                 })?;
 
                 journal.p1_tar_sha256 = Some(backup.tar_sha256.to_string());
@@ -967,7 +1183,10 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
             }
             ResumeStep::UninstallRestoreFactorySector0First => {
                 // STEP 2: Restore factory /dev/ffx00 Sector 0 FIRST (before tail/MBR/p1)!
-                ops.on_progress(PathAProgressPhase::UpdatingBootloader, 42, None, true);
+                overall_eta.set_p1_total_bytes(journal.p1_total_bytes);
+                let eta = overall_eta
+                    .on_milestone_remaining_secs(overall_eta.pre_restore_remaining_secs() + 36);
+                ops.on_progress(PathAProgressPhase::UpdatingBootloader, 36, Some(&eta), true);
                 let factory_s0 = read_verified_512_backup(
                     &s0_bak_path,
                     journal.ffx00_sector0_sha256.as_deref(),
@@ -991,7 +1210,10 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
             }
             ResumeStep::UninstallClearFfxTailToFe => {
                 // STEP 3a: Clear /dev/ffx00 tail 8,192..44,680 back to factory 0xFE fill
-                ops.on_progress(PathAProgressPhase::UpdatingBootloader, 48, None, true);
+                overall_eta.set_p1_total_bytes(journal.p1_total_bytes);
+                let eta = overall_eta
+                    .on_milestone_remaining_secs(overall_eta.pre_restore_remaining_secs() + 32);
+                ops.on_progress(PathAProgressPhase::UpdatingBootloader, 39, Some(&eta), true);
                 let factory_s0 = read_verified_512_backup(
                     &s0_bak_path,
                     journal.ffx00_sector0_sha256.as_deref(),
@@ -1015,7 +1237,10 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
             }
             ResumeStep::UninstallRestoreFactoryMbr => {
                 // STEP 3b: Restore exact 512 B factory MBR & readback-verify
-                ops.on_progress(PathAProgressPhase::UpdatingStorage, 54, None, true);
+                overall_eta.set_p1_total_bytes(journal.p1_total_bytes);
+                let eta = overall_eta
+                    .on_milestone_remaining_secs(overall_eta.pre_restore_remaining_secs() + 8);
+                ops.on_progress(PathAProgressPhase::UpdatingStorage, 45, Some(&eta), true);
                 let raw_factory_mbr = read_verified_512_backup(
                     &mbr_bak_path,
                     journal.mbr_factory_sha256.as_deref(),
@@ -1043,19 +1268,22 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                     })?)
                     .map_err(OptionA2Error::InvalidInput)?;
 
-                ops.on_progress(PathAProgressPhase::RestoringMazda, 58, None, true);
+                overall_eta.set_p1_total_bytes(journal.p1_total_bytes);
+                let pre_eta = overall_eta
+                    .on_milestone_remaining_secs(overall_eta.pre_restore_remaining_secs());
+                ops.on_progress(PathAProgressPhase::RestoringMazda, 48, Some(&pre_eta), true);
                 ops.format_and_mount_p1(journal.target_p1_sectors)?;
                 let p1_dir = ops.p1_dir().to_path_buf();
                 let t0 = Instant::now();
-                let mut eta_smoother = EtaSmoother::new();
                 extract_tar_to_dir(&tar_path, &p1_dir, Some(expected_tar), |done, total| {
                     let frac = if total == 0 {
                         1.0
                     } else {
                         (done as f64 / total as f64).clamp(0.0, 1.0)
                     };
-                    let pct = (60.0 + frac * 28.0) as u8;
-                    let eta = eta_smoother.format(done, total, t0.elapsed().as_secs_f64());
+                    let pct = (48.0 + frac * 42.0) as u8;
+                    let eta =
+                        overall_eta.on_restore_progress(done, total, t0.elapsed().as_secs_f64());
                     ops.on_progress(
                         PathAProgressPhase::RestoringMazda,
                         pct,
@@ -1064,7 +1292,8 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                     );
                 })?;
 
-                ops.on_progress(PathAProgressPhase::Verifying, 89, None, true);
+                let fsck_eta = overall_eta.on_milestone_remaining_secs(26);
+                ops.on_progress(PathAProgressPhase::Verifying, 91, Some(&fsck_eta), true);
                 ops.fsck_p1()?;
                 verify_dir_tree_metadata_counts(
                     &p1_dir,
@@ -1072,14 +1301,15 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                     journal.p1_file_count,
                     journal.p1_total_bytes,
                 )?;
-                ops.on_progress(PathAProgressPhase::Verifying, 92, None, true);
+                let done_ver_eta = overall_eta.on_milestone_remaining_secs(8);
+                ops.on_progress(PathAProgressPhase::Verifying, 95, Some(&done_ver_eta), true);
                 journal.stage = RecoveryStage::UninstallP1RestoredVerified;
                 save_recovery_journal_atomic(&journal_path, &journal)
                     .map_err(|e| OptionA2Error::Io(e.to_string()))?;
             }
             ResumeStep::UninstallScrubBoot1 => {
                 // STEP 3d: Scrub mmcblk0boot1 back to factory fill (restoring PARTITION_ACCESS=0)
-                ops.on_progress(PathAProgressPhase::Finalizing, 94, None, false);
+                ops.on_progress(PathAProgressPhase::Finalizing, 96, None, true);
                 if let Some(b1) = ops.boot1_path() {
                     let _ = scrub_boot1_to_factory_fill(
                         b1,
@@ -1303,7 +1533,7 @@ fn stage_os_into_slot(
     fs::create_dir_all(&rootfs_dst)
         .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", rootfs_dst.display())))?;
 
-    let rootfs_tree_sha = match &spec.rootfs_source {
+    let (rootfs_tree_sha, rootfs_tar_sha) = match &spec.rootfs_source {
         RootfsSource::Directory(src_dir) => {
             // Stream via tar into a temp archive and extract into `rootfs_dst` so permissions,
             // symlinks, and canonical `tree_sha256` verification are 100% uniform!
@@ -1336,7 +1566,7 @@ fn stage_os_into_slot(
                     slot.as_str()
                 )));
             }
-            verify.tree_sha256
+            (verify.tree_sha256, None)
         }
         RootfsSource::TarFile {
             path,
@@ -1359,18 +1589,20 @@ fn stage_os_into_slot(
             }
             let verify =
                 hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |_, _| {})?;
-            verify.tree_sha256
+            (verify.tree_sha256, Some(ext.tar_sha256))
         }
     };
 
     let mut meta = SlotMetadata::empty(slot);
     meta.present = true;
+    meta.os_id = spec.os_id.clone();
     meta.os_name = spec.os_name.clone();
     meta.os_version = spec.os_version.clone();
     meta.boot_mode = spec.boot_mode;
     meta.rootfs_dir = format!("{slot_rel}/rootfs");
     meta.cmdline = spec.cmdline.clone();
     meta.rootfs_sha256 = Some(rootfs_tree_sha.to_string());
+    meta.rootfs_tar_sha256 = rootfs_tar_sha.map(|d| d.to_string());
 
     if spec.boot_mode == SlotBootMode::Kexec {
         let boot_dir = slot_dir.join("boot");
@@ -1656,6 +1888,7 @@ mod tests {
             min_scratch_free_bytes: 1024 * 1024,
             policy: ShrinkPolicy::default(),
             os_spec: SlotOsInstallSpec {
+                os_id: Some("greenlight".to_string()),
                 os_name: "Greenlight".to_string(),
                 os_version: Some("0.4.0".to_string()),
                 boot_mode: SlotBootMode::SwitchRoot,
@@ -1718,6 +1951,7 @@ mod tests {
         let swap1 = execute_path_a_ab_swap(
             &p3_dir,
             &SlotOsInstallSpec {
+                os_id: Some("myos".to_string()),
                 os_name: "MyOS".to_string(),
                 os_version: Some("1.0".to_string()),
                 boot_mode: SlotBootMode::SwitchRoot,
@@ -1755,6 +1989,7 @@ mod tests {
         let swap2 = execute_path_a_ab_swap(
             &p3_dir,
             &SlotOsInstallSpec {
+                os_id: Some("greenlight".to_string()),
                 os_name: "Greenlight".to_string(),
                 os_version: Some("0.5.0".to_string()),
                 boot_mode: SlotBootMode::SwitchRoot,
@@ -1862,6 +2097,7 @@ mod tests {
         fs::write(&ir_path, &ir).unwrap();
 
         let spec = SlotOsInstallSpec {
+            os_id: Some("third-party-os".to_string()),
             os_name: "ThirdPartyOS".to_string(),
             os_version: Some("2.1.0".to_string()),
             boot_mode: SlotBootMode::Kexec,
@@ -2053,6 +2289,54 @@ mod tests {
         assert_eq!(sm.format_remaining_secs(44), "Less than 1 min remaining");
         assert_eq!(sm.format_remaining_secs(59), "Less than 1 min remaining");
         assert_eq!(sm.format_remaining_secs(60), "About 1 min remaining");
+
+        // Monotonic pct latch MUST prevent `22% -> 9%` backward percentage jumps!
+        let mut mono = ProgressEmitThrottle::new();
+        let (k1, p1) = mono.classify_monotonic(
+            PathAProgressPhase::BackingUpMazda,
+            22,
+            Some("About 3 min remaining"),
+            true,
+            t0,
+        );
+        assert_eq!(p1, 22);
+        assert_eq!(k1, ProgressEmitKind::FullUiAndSerial);
+        let (k2, p2) = mono.classify_monotonic(
+            PathAProgressPhase::BackingUpMazda,
+            9,
+            Some("About 3 min remaining"),
+            true,
+            t0 + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(p2, 22, "monotonic pct must never move backward");
+        assert_eq!(k2, ProgressEmitKind::Skip);
+
+        // OverallEtaTracker produces a single continuous remaining-time estimate across Backup -> Restore
+        let p1_bytes = 878 * 1024 * 1024u64;
+        let mut tracker = OverallEtaTracker::new(true, p1_bytes);
+        let eta_bak = tracker
+            .on_backup_progress(p1_bytes / 2, p1_bytes, 40.0)
+            .expect("calibrated overall ETA during backup");
+        assert!(eta_bak.contains("remaining"));
+        let eta_rest_start = tracker
+            .on_restore_progress(p1_bytes / 10, p1_bytes, 20.0)
+            .expect("calibrated overall ETA during restore");
+        assert!(eta_rest_start.contains("remaining"));
+        let eta_rest_end = tracker
+            .on_restore_progress(p1_bytes - 1024 * 1024, p1_bytes, 180.0)
+            .expect("overall ETA near end of restore");
+        assert!(eta_rest_end.contains("remaining"));
+
+        // Phase labels MUST use "Mazda resources" (never "Mazda system") and zero "OS"
+        assert_eq!(
+            PathAProgressPhase::BackingUpMazda.label(),
+            "Backing up Mazda resources"
+        );
+        assert_eq!(
+            PathAProgressPhase::RestoringMazda.label(),
+            "Restoring Mazda resources"
+        );
+        assert_eq!(PathAProgressPhase::InstallingOs.label(), "Installing");
     }
 
     #[test]
@@ -2100,6 +2384,7 @@ mod tests {
         // 1. Tampered expected_sha256 MUST fail closed without flipping boot-state.toml!
         let bad_sha = Digest([0x55; 32]);
         let bad_spec = SlotOsInstallSpec {
+            os_id: Some("fat32-os".to_string()),
             os_name: "Fat32OS".to_string(),
             os_version: Some("1.0.0".to_string()),
             boot_mode: SlotBootMode::SwitchRoot,
@@ -2120,6 +2405,7 @@ mod tests {
 
         // 2. Matching expected_sha256 succeeds and preserves POSIX permissions & symlinks!
         let ok_spec = SlotOsInstallSpec {
+            os_id: Some("fat32-os".to_string()),
             os_name: "Fat32OS".to_string(),
             os_version: Some("1.0.0".to_string()),
             boot_mode: SlotBootMode::SwitchRoot,
@@ -2135,6 +2421,12 @@ mod tests {
         let swap = execute_path_a_ab_swap(&p3_dir, &ok_spec, None).expect("swap from rootfs.tar");
         assert_eq!(swap.target_slot, SlotId::B);
         assert_eq!(swap.rootfs_sha256, rep.tree_sha256.to_string());
+        let bs_after = load_boot_state(&bs_path).unwrap();
+        assert_eq!(bs_after.slot_b.os_id.as_deref(), Some("fat32-os"));
+        assert_eq!(
+            bs_after.slot_b.rootfs_tar_sha256.as_deref(),
+            Some(rep.tar_sha256.to_string().as_str())
+        );
         let slot_b_root = p3_dir.join("mzd-boot/slots/b/rootfs");
         assert_eq!(
             fs::metadata(slot_b_root.join("init"))

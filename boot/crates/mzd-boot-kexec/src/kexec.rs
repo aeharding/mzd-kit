@@ -1272,6 +1272,7 @@ const MAX_KEXEC_MODULE_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedBundleReport {
     pub schema: u32,
+    pub id: Option<String>,
     pub name: String,
     pub version: Option<String>,
     pub display_name: String,
@@ -1294,10 +1295,32 @@ pub struct VerifiedBundleReport {
     pub mzd_boot_initramfs_sha256: Option<String>,
     pub mzd_boot_version: Option<String>,
     pub mzd_boot_payload_sha256: Option<String>,
+    pub rootfs_tar_sha256: Option<String>,
     pub cmdline: Option<String>,
     pub max_unsettled_boots: u32,
     pub defer_on_reverse: bool,
     pub escape_hatch: String,
+}
+
+fn lookup_bundle_sha256sums_entry(boot_dir: &Path, rel: &str) -> Option<String> {
+    let raw = read_artifact_under_root(boot_dir, Path::new("SHA256SUMS"), 64 * 1024).ok()?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(hex), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if name.trim_start_matches('*').trim_start_matches("./") == rel {
+            if let Ok(d) = Digest::from_hex(hex) {
+                return Some(d.to_hex());
+            }
+        }
+    }
+    None
 }
 
 /// Normalize target `/dev/ffx00` `type=2` internal Fast-Boot cmdline:
@@ -1475,8 +1498,14 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
         }
     });
 
+    let rootfs_tar_sha256 = manifest.rootfs_tar_sha256.map(|d| d.to_hex()).or_else(|| {
+        lookup_bundle_sha256sums_entry(boot_dir, "rootfs.tar")
+            .or_else(|| lookup_bundle_sha256sums_entry(boot_dir, "boot/rootfs.tar"))
+    });
+
     Ok(VerifiedBundleReport {
         schema: manifest.schema,
+        id: manifest.id,
         name: manifest.name,
         version: manifest.version,
         display_name,
@@ -1499,6 +1528,7 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
         mzd_boot_initramfs_sha256,
         mzd_boot_version,
         mzd_boot_payload_sha256,
+        rootfs_tar_sha256,
         cmdline: manifest.cmdline,
         max_unsettled_boots: manifest.safety.max_unsettled_boots,
         defer_on_reverse: manifest.safety.defer_on_reverse,
@@ -1705,6 +1735,34 @@ mod linux_ffi {
     pub const MS_NOEXEC: usize = 0x8;
     pub const MNT_DETACH: i32 = 0x2;
     pub const EVIOCGKEY_96: usize = 0x8060_4518;
+    pub const TCGETS: usize = 0x5401;
+    pub const TCSETS: usize = 0x5402;
+    pub const B230400: u32 = 0o010003;
+    pub const CBAUD: u32 = 0o010017;
+    pub const CSIZE: u32 = 0o000060;
+    pub const CS8: u32 = 0o000060;
+    pub const CREAD: u32 = 0o000200;
+    pub const PARENB: u32 = 0o000400;
+    pub const PARODD: u32 = 0o001000;
+    pub const CSTOPB: u32 = 0o000100;
+    pub const CLOCAL: u32 = 0o004000;
+    pub const CRTSCTS: u32 = 0o20000000000;
+    pub const O_NOCTTY_FLAG: i32 = 0o400;
+
+    /// Exact 36-byte Linux kernel `struct termios` UAPI (`TCGETS`/`TCSETS`, identical on
+    /// ARMv7/AArch64/x86_64 across glibc and musl).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct KernelTermios {
+        pub c_iflag: u32,
+        pub c_oflag: u32,
+        pub c_cflag: u32,
+        pub c_lflag: u32,
+        pub c_line: u8,
+        pub c_cc: [u8; 19],
+    }
+
+    const _: () = assert!(core::mem::size_of::<KernelTermios>() == 36);
 
     #[repr(C)]
     pub struct RawKexecSegment {
@@ -1718,6 +1776,7 @@ mod linux_ffi {
         pub fn syscall(num: isize, ...) -> isize;
         pub fn sync();
         pub fn ioctl(fd: i32, request: usize, ...) -> i32;
+        pub fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
         pub fn mount(
             source: *const u8,
             target: *const u8,
@@ -1728,6 +1787,62 @@ mod linux_ffi {
         pub fn umount2(target: *const u8, flags: i32) -> i32;
     }
 }
+
+/// Mazda Gen-1 11-byte write-only LVDS backlight PWM=0 frame (`0..=10_000`, checksum `0x87`).
+pub const LVDS_BACKLIGHT_BLANK_CMD: [u8; 11] = [
+    0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, 0x87,
+];
+
+/// Best-effort write-only LVDS backlight PWM=0 blanking (`230400 8E1`, `CREAD=0`, zero touch RX)
+/// with 25 ms drain/settle BEFORE tearing down DRM or resetting IPU/MAX9259 across `kexec`.
+/// Prevents pulsing static / unlocked GMSL snow when jumping back to Stock `3.0.35` or another OS.
+#[cfg(target_os = "linux")]
+pub fn blank_lvds_backlight_best_effort() {
+    use core::ffi::c_void;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let Ok(file) = OpenOptions::new()
+        .write(true)
+        .custom_flags(linux_ffi::O_NOCTTY_FLAG | O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG)
+        .open("/dev/ttymxc0")
+    else {
+        return;
+    };
+    let fd = file.as_raw_fd();
+    // SAFETY: Zeroed 36-byte Linux UAPI `struct termios` matches ARMv7/x86_64/AArch64.
+    let mut tio: linux_ffi::KernelTermios = unsafe { core::mem::zeroed() };
+    // SAFETY: Valid TTY fd and initialized KernelTermios pointer.
+    if unsafe { linux_ffi::ioctl(fd, linux_ffi::TCGETS, &mut tio) } == 0 {
+        tio.c_iflag = 0;
+        tio.c_oflag = 0;
+        tio.c_lflag = 0;
+        tio.c_cflag = (tio.c_cflag
+            & !(linux_ffi::CSIZE
+                | linux_ffi::PARODD
+                | linux_ffi::CSTOPB
+                | linux_ffi::CRTSCTS
+                | linux_ffi::CBAUD
+                | linux_ffi::CREAD))
+            | linux_ffi::CS8
+            | linux_ffi::PARENB
+            | linux_ffi::CLOCAL
+            | linux_ffi::B230400;
+        let _ = unsafe { linux_ffi::ioctl(fd, linux_ffi::TCSETS, &tio) };
+    }
+    // SAFETY: Valid open write-only TTY fd and 11-byte static PWM=0 command frame.
+    let _ = unsafe {
+        linux_ffi::write(
+            fd,
+            LVDS_BACKLIGHT_BLANK_CMD.as_ptr().cast::<c_void>(),
+            LVDS_BACKLIGHT_BLANK_CMD.len(),
+        )
+    };
+    std::thread::sleep(Duration::from_millis(25));
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn blank_lvds_backlight_best_effort() {}
 
 #[cfg(target_os = "linux")]
 fn linux_evdev_back_pressed() -> bool {
@@ -2076,6 +2191,9 @@ impl KexecTransport for LinuxKexecTransport {
 
     fn reboot_kexec(&mut self) -> Result<(), KexecError> {
         use core::ffi::c_void;
+        // Fade LVDS backlight PWM=0 cleanly BEFORE IPU/MAX9259 kexec reset so the LCD never
+        // flashes pulsing static during Stock 3.0.35 or OS handover.
+        blank_lvds_backlight_best_effort();
         let rc = unsafe {
             linux_ffi::syscall(
                 linux_ffi::SYS_REBOOT,

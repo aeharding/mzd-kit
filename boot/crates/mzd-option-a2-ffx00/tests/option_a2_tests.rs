@@ -2282,7 +2282,7 @@ fn cli_path_a_swap_and_pid1_env_support_fat32_rootfs_tar_with_sha256() {
         .unwrap();
     assert!(!bad_both.status.success());
 
-    // 3. PID-1 action.env parses `GL_FH_ROOTFS_REL=rootfs.tar` + `GL_FH_ROOTFS_SHA256=...`
+    // 3. PID-1 action.env parses `GL_FH_OS_ID` + `GL_FH_ROOTFS_REL=rootfs.tar` + `GL_FH_ROOTFS_SHA256=...`
     let env_txt = format!(
         "GL_FH_ACTION=path-a-install\n\
          GL_FH_KERNEL_PATH=/gl-fh/kernel.dtb\n\
@@ -2290,6 +2290,7 @@ fn cli_path_a_swap_and_pid1_env_support_fat32_rootfs_tar_with_sha256() {
          GL_FH_INITRAMFS_PATH=/gl-fh/initramfs.bin\n\
          GL_FH_INITRAMFS_SHA256={}\n\
          GL_FH_CMDLINE=mzd.direct_ibc=1\n\
+         GL_FH_OS_ID=greenlight\n\
          GL_FH_ROOTFS_REL=rootfs.tar\n\
          GL_FH_ROOTFS_SHA256={}\n",
         "1".repeat(64),
@@ -2300,11 +2301,35 @@ fn cli_path_a_swap_and_pid1_env_support_fat32_rootfs_tar_with_sha256() {
     assert!(matches!(
         parsed,
         FlashHelperConfig::PathAInstall {
+            ref os_id,
             ref rootfs_rel,
             expected_rootfs_sha256: Some(d),
             ..
-        } if rootfs_rel == "rootfs.tar" && d == rep.tar_sha256
+        } if os_id.as_deref() == Some("greenlight") && rootfs_rel == "rootfs.tar" && d == rep.tar_sha256
     ));
+    // Invalid GL_FH_OS_ID MUST fail closed!
+    assert!(
+        parse_action_env(&env_txt.replace("GL_FH_OS_ID=greenlight", "GL_FH_OS_ID=Bad ID")).is_err()
+    );
+
+    // 4. VipLinkMini tracks edge-deduped Commander OK (`0x009e` and `0x00ab`) for Complete/Error confirm!
+    {
+        use option_a2_ffx00::pid1_helper::{VipLinkMini, encode_vip_frame};
+        let mut link = VipLinkMini::new();
+        assert_eq!(link.ok_presses, 0);
+        // Press 0x009e twice without release -> counted ONCE
+        link.on_rx_frame(&encode_vip_frame(0x009e, &[1]), false);
+        link.on_rx_frame(&encode_vip_frame(0x009e, &[1]), false);
+        assert_eq!(link.ok_presses, 1);
+        // Release via 0x008a -> next press via 0x00ab increments to 2
+        link.on_rx_frame(&encode_vip_frame(0x008a, &[]), false);
+        link.on_rx_frame(&encode_vip_frame(0x00ab, &[1]), false);
+        assert_eq!(link.ok_presses, 2);
+        // Release via payload[0]=0 -> next press increments to 3
+        link.on_rx_frame(&encode_vip_frame(0x00ab, &[0]), false);
+        link.on_rx_frame(&encode_vip_frame(0x00ab, &[1]), false);
+        assert_eq!(link.ok_presses, 3);
+    }
 }
 
 #[test]

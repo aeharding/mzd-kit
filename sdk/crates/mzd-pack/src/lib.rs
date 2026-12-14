@@ -1194,12 +1194,53 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
             None
         };
 
+        // Stage `rootfs.tar` BEFORE generating `cmu-boot.toml` so `[sha256].rootfs_tar` can be
+        // embedded directly in the manifest for zero-unpack OS identity matching in `mzdd`.
+        if let Some(ref rf_dir) = opts.rootfs_dir {
+            let meta = fs::symlink_metadata(rf_dir)
+                .map_err(|e| PackError::Io(format!("stat {}: {e}", rf_dir.display())))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(PackError::Safety(format!(
+                    "--rootfs-dir {} must be a real non-symlink directory",
+                    rf_dir.display()
+                )));
+            }
+            let dst_tar = usb_dir.join("rootfs.tar");
+            let rep = archive_dir_to_tar_with_policy(
+                rf_dir,
+                &dst_tar,
+                TarTreePolicy::OsRootfs,
+                |_, _| {},
+            )
+            .map_err(|e| PackError::Safety(format!("archive rootfs.tar failed: {e}")))?;
+            if rep.file_count == 0 {
+                let _ = fs::remove_file(&dst_tar);
+                return Err(PackError::Safety(format!(
+                    "--rootfs-dir {} contains zero regular files",
+                    rf_dir.display()
+                )));
+            }
+            let rf_sha = Digest(rep.tar_sha256.0);
+            rootfs_tar_bytes = Some(rep.tar_bytes);
+            rootfs_tar_sha256 = Some(rf_sha);
+        } else if let Some(ref rf_tar) = opts.rootfs_tar {
+            validate_tar_file_header(rf_tar)
+                .map_err(|e| PackError::Safety(format!("invalid --rootfs-tar: {e}")))?;
+            let dst_tar = usb_dir.join("rootfs.tar");
+            let (sz, rf_sha) = stream_copy_regular_hashed(rf_tar, &dst_tar)?;
+            rootfs_tar_bytes = Some(sz);
+            rootfs_tar_sha256 = Some(rf_sha);
+        }
+
         let cmu_board = if guest.board == "mazda-gen1" {
             "mazda-gen1-imx6q"
         } else {
             guest.board.as_str()
         };
-        let mut toml = format!("schema = 1\nname = \"{}\"\n", guest.name);
+        let mut toml = format!(
+            "schema = 1\nid = \"{}\"\nname = \"{}\"\n",
+            guest.id, guest.name
+        );
         if let Some(ref ver) = guest.version {
             let v = ver.trim();
             if !v.is_empty() && v.is_ascii() && v.len() <= 24 {
@@ -1233,6 +1274,9 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         if let Some((_, mb_sha)) = mzd_boot_ir_staged {
             toml.push_str(&format!("mzd_boot_initramfs = \"{}\"\n", mb_sha.to_hex()));
         }
+        if let Some(rf_sha) = rootfs_tar_sha256 {
+            toml.push_str(&format!("rootfs_tar = \"{}\"\n", rf_sha.to_hex()));
+        }
         toml.push_str(
             "\n[safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n",
         );
@@ -1257,41 +1301,7 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         if let Some((ko_name, ko_sha)) = kexec_staged {
             sum_entries.push((ko_name, ko_sha));
         }
-        if let Some(ref rf_dir) = opts.rootfs_dir {
-            let meta = fs::symlink_metadata(rf_dir)
-                .map_err(|e| PackError::Io(format!("stat {}: {e}", rf_dir.display())))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(PackError::Safety(format!(
-                    "--rootfs-dir {} must be a real non-symlink directory",
-                    rf_dir.display()
-                )));
-            }
-            let dst_tar = usb_dir.join("rootfs.tar");
-            let rep = archive_dir_to_tar_with_policy(
-                rf_dir,
-                &dst_tar,
-                TarTreePolicy::OsRootfs,
-                |_, _| {},
-            )
-            .map_err(|e| PackError::Safety(format!("archive rootfs.tar failed: {e}")))?;
-            if rep.file_count == 0 {
-                let _ = fs::remove_file(&dst_tar);
-                return Err(PackError::Safety(format!(
-                    "--rootfs-dir {} contains zero regular files",
-                    rf_dir.display()
-                )));
-            }
-            let rf_sha = Digest(rep.tar_sha256.0);
-            rootfs_tar_bytes = Some(rep.tar_bytes);
-            rootfs_tar_sha256 = Some(rf_sha);
-            sum_entries.push(("rootfs.tar", rf_sha));
-        } else if let Some(ref rf_tar) = opts.rootfs_tar {
-            validate_tar_file_header(rf_tar)
-                .map_err(|e| PackError::Safety(format!("invalid --rootfs-tar: {e}")))?;
-            let dst_tar = usb_dir.join("rootfs.tar");
-            let (sz, rf_sha) = stream_copy_regular_hashed(rf_tar, &dst_tar)?;
-            rootfs_tar_bytes = Some(sz);
-            rootfs_tar_sha256 = Some(rf_sha);
+        if let Some(rf_sha) = rootfs_tar_sha256 {
             sum_entries.push(("rootfs.tar", rf_sha));
         }
         write_sha256sums(&usb_dir, &sum_entries)?;

@@ -1154,10 +1154,9 @@ impl PathAOps for StockPathAOps {
         eta: Option<&str>,
         multi_minute_p1_copy: bool,
     ) {
-        let clamped = pct.min(100);
-        let kind = self.progress_throttle.classify(
+        let (kind, mono_pct) = self.progress_throttle.classify_monotonic(
             phase,
-            clamped,
+            pct,
             eta,
             multi_minute_p1_copy,
             std::time::Instant::now(),
@@ -1169,7 +1168,7 @@ impl PathAOps for StockPathAOps {
         println!(
             "PATH_A_PROGRESS: phase={} pct={} eta={} multi_minute={}",
             phase.label(),
-            clamped,
+            mono_pct,
             eta_txt,
             usize::from(multi_minute_p1_copy)
         );
@@ -1182,7 +1181,7 @@ impl PathAOps for StockPathAOps {
             let payload = format!(
                 "{{\"phase\":\"{}\",\"pct\":{},\"eta\":\"{}\",\"multiMinute\":{}}}\n",
                 json_escape_cli(phase.label()),
-                clamped,
+                mono_pct,
                 json_escape_cli(eta_txt),
                 if multi_minute_p1_copy {
                     "true"
@@ -1217,6 +1216,7 @@ fn cmd_path_a_install(args: &[String]) -> i32 {
     let mut rootfs_dir: Option<PathBuf> = None;
     let mut rootfs_tar: Option<PathBuf> = None;
     let mut rootfs_tar_sha256: Option<Digest> = None;
+    let mut os_id: Option<String> = None;
     let mut os_name = String::from("<unnamed>");
     let mut os_version: Option<String> = None;
     let mut boot_mode = SlotBootMode::SwitchRoot;
@@ -1256,6 +1256,13 @@ fn cmd_path_a_install(args: &[String]) -> i32 {
                         Digest::from_hex(&raw)
                             .map_err(|e| format!("invalid --rootfs-tar-sha256: {e}"))?,
                     );
+                }
+                "--os-id" => {
+                    let raw = next_val(args, &mut i, "--os-id")?;
+                    if !mzd_boot_layout::boot_state::is_valid_os_id(&raw) {
+                        return Err(format!("invalid --os-id `{raw}`"));
+                    }
+                    os_id = Some(raw);
                 }
                 "--os-name" => os_name = next_val(args, &mut i, "--os-name")?,
                 "--os-version" => os_version = Some(next_val(args, &mut i, "--os-version")?),
@@ -1362,6 +1369,7 @@ fn cmd_path_a_install(args: &[String]) -> i32 {
         min_scratch_free_bytes: min_scratch_bytes,
         policy: ShrinkPolicy::default(),
         os_spec: SlotOsInstallSpec {
+            os_id,
             os_name,
             os_version,
             boot_mode,
@@ -1438,6 +1446,7 @@ fn cmd_path_a_swap(args: &[String]) -> i32 {
     let mut rootfs_dir: Option<PathBuf> = None;
     let mut rootfs_tar: Option<PathBuf> = None;
     let mut rootfs_tar_sha256: Option<Digest> = None;
+    let mut os_id: Option<String> = None;
     let mut os_name = String::from("<unnamed>");
     let mut os_version: Option<String> = None;
     let mut boot_mode = SlotBootMode::SwitchRoot;
@@ -1468,6 +1477,13 @@ fn cmd_path_a_swap(args: &[String]) -> i32 {
                         Digest::from_hex(&raw)
                             .map_err(|e| format!("invalid --rootfs-tar-sha256: {e}"))?,
                     );
+                }
+                "--os-id" => {
+                    let raw = next_val(args, &mut i, "--os-id")?;
+                    if !mzd_boot_layout::boot_state::is_valid_os_id(&raw) {
+                        return Err(format!("invalid --os-id `{raw}`"));
+                    }
+                    os_id = Some(raw);
                 }
                 "--os-name" => os_name = next_val(args, &mut i, "--os-name")?,
                 "--os-version" => os_version = Some(next_val(args, &mut i, "--os-version")?),
@@ -1545,6 +1561,7 @@ fn cmd_path_a_swap(args: &[String]) -> i32 {
     };
 
     let os_spec = SlotOsInstallSpec {
+        os_id,
         os_name,
         os_version,
         boot_mode,
@@ -1602,6 +1619,7 @@ fn cmd_path_a_uninstall(args: &[String]) -> i32 {
     let mut p1_dir = PathBuf::from("/tmp/mnt/resources");
     let mut p3_dir = PathBuf::from("/tmp/mzd-p3");
     let mut scratch_dir: Option<PathBuf> = None;
+    let mut os_id: Option<String> = None;
     let mut os_name = String::from("<unnamed>");
     let mut boot1: Option<PathBuf> = None;
     let mut stock_toob_fallback: Option<PathBuf> = None;
@@ -1620,6 +1638,13 @@ fn cmd_path_a_uninstall(args: &[String]) -> i32 {
                 "--p3-dir" => p3_dir = PathBuf::from(next_val(args, &mut i, "--p3-dir")?),
                 "--scratch-dir" => {
                     scratch_dir = Some(PathBuf::from(next_val(args, &mut i, "--scratch-dir")?))
+                }
+                "--os-id" => {
+                    let raw = next_val(args, &mut i, "--os-id")?;
+                    if !mzd_boot_layout::boot_state::is_valid_os_id(&raw) {
+                        return Err(format!("invalid --os-id `{raw}`"));
+                    }
+                    os_id = Some(raw);
                 }
                 "--os-name" => os_name = next_val(args, &mut i, "--os-name")?,
                 "--boot1" => boot1 = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?)),
