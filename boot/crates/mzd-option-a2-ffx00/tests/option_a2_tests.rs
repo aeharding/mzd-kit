@@ -2183,7 +2183,16 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     );
     assert_eq!(resolved_wdi, wdi_named);
     assert!(!needs_exp);
-    // Unexported gpio148 falls back to numeric gpio148 with needs_export=true
+    // Unexported gpio148 falls back to numeric gpio148 with needs_export=true; primary Stock
+    // 3.0.35 alias is "LVDS Powerdown" (with a space), single-sourced from mzd-boot-menu.
+    assert_eq!(
+        option_a2_ffx00::pid1_helper::LVDS_PWRDWN_ALIAS,
+        "LVDS Powerdown"
+    );
+    assert_eq!(
+        option_a2_ffx00::pid1_helper::LVDS_PWRDWN_ALIASES,
+        ["LVDS Powerdown", "DO_LVDS_PWRDWN", "gpio148"]
+    );
     let (resolved_lvds, lvds_exp) = option_a2_ffx00::pid1_helper::resolve_sysfs_gpio_dir(
         gpio_root.path(),
         Some(option_a2_ffx00::pid1_helper::LVDS_PWRDWN_ALIAS),
@@ -2211,8 +2220,13 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         37
     );
 
-    // Wave 5 P1-2: two-pass MAX9259/MAX9260 HDCP-off wake timing (50 ms settle + Pass 1 + 150 ms + Pass 2)
-    assert_eq!(option_a2_ffx00::pid1_helper::LVDS_GMSL_SETTLE_MS, 50);
+    // Wave 5/6: two-pass MAX9259/MAX9260 HDCP-off wake timing (100 ms GMSL settle + Pass 1 +
+    // 150 ms + Pass 2; single-sourced from mzd_boot_menu::hw_linux::LVDS_GMSL_SETTLE_MS).
+    assert_eq!(option_a2_ffx00::pid1_helper::LVDS_GMSL_SETTLE_MS, 100);
+    assert_eq!(
+        option_a2_ffx00::pid1_helper::LVDS_GMSL_SETTLE_MS,
+        mzd_boot_menu::hw_linux::LVDS_GMSL_SETTLE_MS
+    );
     assert_eq!(option_a2_ffx00::pid1_helper::LVDS_FRAME_GAP_MS, 10);
     assert_eq!(option_a2_ffx00::pid1_helper::LVDS_WAKE_RETRY_DELAY_MS, 150);
     assert_eq!(option_a2_ffx00::pid1_helper::LVDS_PWRDWN_RESET_PULSE_MS, 30);
@@ -2262,7 +2276,7 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     assert_eq!(sent_frames[4], bright);
     assert_eq!(
         sleeps,
-        vec![50, 10, 10, 10, 10, 10, 150, 10, 10, 10, 10, 10]
+        vec![100, 10, 10, 10, 10, 10, 150, 10, 10, 10, 10, 10]
     );
 
     // Fail-fast on write error (aborts before Pass 2 150 ms sleep).
@@ -2278,7 +2292,7 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     );
     assert!(!failed);
     assert_eq!(writes, 2);
-    assert_eq!(err_sleeps, vec![50, 10]);
+    assert_eq!(err_sleeps, vec![100, 10]);
 
     // Wave 5b P0: sync_scratch_media_device succeeds on regular file & fails closed on symlink/missing!
     {

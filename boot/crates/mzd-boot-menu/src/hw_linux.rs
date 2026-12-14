@@ -75,13 +75,146 @@ pub const LVDS_BRIGHTNESS_DAY: u16 = 8000;
 /// Nighttime LVDS brightness floor (~18%) and ceiling (~30%) scaled by HEC dimmer `payload[4]`.
 pub const LVDS_BRIGHTNESS_NIGHT_MIN: u16 = 1800;
 pub const LVDS_BRIGHTNESS_NIGHT_MAX: u16 = 3000;
-/// MAX9259 GMSL pixel-clock lock settle delay after `DRM_IOCTL_MODE_SETCRTC` before Pass 1 of the
-/// write-only LVDS HDCP-off / wake sequence (eliminates warm-kexec RGB HDCP confetti snow).
-pub const LVDS_GMSL_SETTLE_MS: u64 = 50;
+/// MAX9259 GMSL pixel-clock lock settle delay after `DRM_IOCTL_MODE_SETCRTC` or `LVDS Powerdown`
+/// (`gpio148`) HIGH release before Pass 1 of the write-only LVDS HDCP-off / wake sequence
+/// (silicon-proven `100 ms` settle eliminates warm-kexec RGB HDCP confetti snow).
+pub const LVDS_GMSL_SETTLE_MS: u64 = 100;
 /// Delay after initial `DRM_IOCTL_MODE_SETCRTC` for the single idempotent Pass 2 write-only LVDS
 /// HDCP-off / wake sequence inside `run_standalone_menu_linux` (matches `mzdd`'s 150 ms post-DRM
 /// wake window while keeping VIP SPI / `DO_WDI` heartbeats active in between).
 pub const LVDS_WAKE_RETRY_DELAY_MS: u64 = 150;
+/// MAX9259 LVDS serializer power-down release GPIO (`GPIO5_IO20`, active-HIGH).
+pub const LVDS_PWRDWN_GPIO: u32 = 148;
+/// Ordered `/sys/class/gpio/<name>` candidate directories for `LVDS_PWRDWN_GPIO` (`gpio148`).
+///
+/// Stock `3.0.35` `gpiolib` creates `/sys/class/gpio/LVDS Powerdown/` (with a space — verified
+/// from `/jci/lvds/lvds_service` `lvds_RestartSerializer` and live Mazda3 silicon) ONLY AFTER
+/// `"148\n"` is written to `/sys/class/gpio/export`. Linux `7.x` DT / generic kernels may expose
+/// `DO_LVDS_PWRDWN` or numeric `gpio148`.
+pub const LVDS_PWRDWN_ALIASES: [&str; 3] = ["LVDS Powerdown", "DO_LVDS_PWRDWN", "gpio148"];
+
+/// Find an already-exported sysfs GPIO directory under `sys_gpio_root`, checking each named
+/// alias in order and falling back to numeric `gpio{gpio}`.
+pub fn find_exported_sysfs_gpio_dir(
+    sys_gpio_root: &Path,
+    aliases: &[&str],
+    gpio: u32,
+) -> Option<PathBuf> {
+    for alias in aliases {
+        if alias.is_empty() {
+            continue;
+        }
+        let dir = sys_gpio_root.join(alias);
+        if dir.join("value").exists() {
+            return Some(dir);
+        }
+    }
+    let numeric = sys_gpio_root.join(format!("gpio{gpio}"));
+    if numeric.join("value").exists() {
+        return Some(numeric);
+    }
+    None
+}
+
+fn write_existing_sysfs_attr(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    f.write_all(data)
+}
+
+/// Export (if needed) and drive a sysfs GPIO output under `sys_gpio_root`, re-resolving ALL
+/// candidate `aliases` (plus numeric `gpio{gpio}`) **after** writing `{gpio}\n` to `export`.
+///
+/// Re-resolving aliases post-export is mandatory on Stock Mazda `3.0.35`, where writing `148` to
+/// `/sys/class/gpio/export` synchronously creates `/sys/class/gpio/LVDS Powerdown/` (with a space)
+/// rather than `/sys/class/gpio/gpio148/`.
+///
+/// `on_after_export` is invoked immediately after a successful `export` write (no-op in
+/// production; test hook in unit tests to simulate `gpiolib` creating the exported directory).
+pub fn set_sysfs_gpio_output_at<F>(
+    sys_gpio_root: &Path,
+    gpio: u32,
+    aliases: &[&str],
+    high: bool,
+    on_after_export: F,
+) -> Result<PathBuf, String>
+where
+    F: FnOnce(),
+{
+    let dir = match find_exported_sysfs_gpio_dir(sys_gpio_root, aliases, gpio) {
+        Some(existing) => existing,
+        None => {
+            let export_path = sys_gpio_root.join("export");
+            let payload = format!("{gpio}\n");
+            let export_err = write_existing_sysfs_attr(&export_path, payload.as_bytes()).err();
+            if export_err.is_none() {
+                on_after_export();
+            }
+            match find_exported_sysfs_gpio_dir(sys_gpio_root, aliases, gpio) {
+                Some(created) => created,
+                None => {
+                    let exp_detail = match export_err {
+                        Some(e) => format!("export write failed: {e}"),
+                        None => "export succeeded but no matching GPIO dir appeared".to_string(),
+                    };
+                    return Err(format!(
+                        "sysfs gpio {gpio} not found under {} (checked {:?} + gpio{gpio}; {exp_detail})",
+                        sys_gpio_root.display(),
+                        aliases,
+                    ));
+                }
+            }
+        }
+    };
+
+    let dir_path = dir.join("direction");
+    let val_path = dir.join("value");
+    let dir_bytes: &[u8] = if high { b"high\n" } else { b"low\n" };
+    let val_bytes: &[u8] = if high { b"1\n" } else { b"0\n" };
+
+    match write_existing_sysfs_attr(&dir_path, dir_bytes) {
+        Ok(()) => {
+            // Confirm/update `value` as well (idempotent on Linux gpiolib once direction is
+            // output, and keeps fake-sysfs tests consistent across both attributes).
+            write_existing_sysfs_attr(&val_path, val_bytes).map_err(|val_err| {
+                format!(
+                    "sysfs gpio {gpio} ({}) value write failed after direction set: {val_err}",
+                    dir.display()
+                )
+            })?;
+            Ok(dir)
+        }
+        Err(dir_err) => {
+            // Fallback for kernels rejecting "high"/"low" shorthand or pre-exported board GPIOs
+            // with `direction_may_change=0` (where `direction` is absent/unwritable while `value`
+            // is directly writable).
+            let _ = write_existing_sysfs_attr(&dir_path, b"out\n");
+            write_existing_sysfs_attr(&val_path, val_bytes).map_err(|val_err| {
+                format!(
+                    "sysfs gpio {gpio} ({}) write failed (direction: {dir_err}; value: {val_err})",
+                    dir.display()
+                )
+            })?;
+            Ok(dir)
+        }
+    }
+}
+
+/// Drive the MAX9259 LVDS serializer `PWDNB` GPIO (`GPIO5_IO20`, `gpio148`) LOW (`false`) or
+/// HIGH (`true`) using the shared `/sys/class/gpio` alias resolver (`LVDS Powerdown`,
+/// `DO_LVDS_PWRDWN`, `gpio148`).
+pub fn set_lvds_pwrdwn_gpio(high: bool) -> Result<PathBuf, String> {
+    set_sysfs_gpio_output_at(
+        Path::new("/sys/class/gpio"),
+        LVDS_PWRDWN_GPIO,
+        &LVDS_PWRDWN_ALIASES,
+        high,
+        || {},
+    )
+}
 
 /// Pure deterministic scheduler for the single idempotent post-modeset LVDS wake retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1555,7 +1688,7 @@ mod linux_hw {
                 self.modeset_done = true;
                 self.modeset_at = Some(Instant::now());
                 if wake_lvds_on_first_frame {
-                    // Wait 50 ms for MAX9259 GMSL pixel-clock lock after IPU/LDB modeset reset
+                    // Wait 100 ms for MAX9259 GMSL pixel-clock lock after IPU/LDB modeset reset
                     // before firing HDCP-off + wake (prevents warm-kexec RGB HDCP confetti snow).
                     thread::sleep(Duration::from_millis(LVDS_GMSL_SETTLE_MS));
                     wake_lvds_backlight_write_only(LVDS_BRIGHTNESS_WAKE_SAFE);
@@ -1645,7 +1778,8 @@ mod linux_hw {
                     display.present_canvas(canvas);
                     if wake_lvds_on_first_frame && modeset_at.is_none() {
                         // Match silicon-proven Stock 3.0.35 IPU1/LDB clock settle + MAX9259
-                        // DO_LVDS_PWRDWN release + 50 ms GMSL lock before Pass 1 37 B wake.
+                        // `LVDS Powerdown` (`gpio148`) HIGH release + 100 ms GMSL lock before
+                        // Pass 1 37 B wake.
                         thread::sleep(Duration::from_millis(120));
                         release_lvds_pwrdwn_gpio_best_effort();
                         thread::sleep(Duration::from_millis(LVDS_GMSL_SETTLE_MS));
@@ -1783,35 +1917,31 @@ mod linux_hw {
         }
     }
 
-    fn write_sysfs_gpio_out_best_effort(named_alias: &str, gpio: u32, high: bool) {
-        let val = if high { b"1\n" } else { b"0\n" };
-        let named_dir = PathBuf::from(format!("/sys/class/gpio/{named_alias}"));
-        if named_dir.join("value").exists() {
-            let _ = fs::write(
-                named_dir.join("direction"),
-                if high {
-                    b"high\n".as_slice()
-                } else {
-                    b"low\n".as_slice()
-                },
-            );
-            let _ = fs::write(named_dir.join("value"), val);
-            return;
-        }
-        let num_dir = PathBuf::from(format!("/sys/class/gpio/gpio{gpio}"));
-        if !num_dir.join("value").exists() {
-            let _ = fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
-        }
-        let _ = fs::write(num_dir.join("direction"), b"out\n");
-        let _ = fs::write(num_dir.join("value"), val);
-    }
-
     fn release_lvds_pwrdwn_gpio_best_effort() {
-        write_sysfs_gpio_out_best_effort("DO_LVDS_PWRDWN", 148, true);
+        match set_lvds_pwrdwn_gpio(true) {
+            Ok(dir) => {
+                let name = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("gpio148");
+                eprintln!("MZD_BOOT_LVDS_PWRDWN: high ({name})");
+            }
+            Err(e) => {
+                eprintln!("MZD_BOOT_LVDS_PWRDWN_WARN: high failed: {e}");
+            }
+        }
     }
 
     fn ensure_stock_wdi_disable_high_best_effort() {
-        write_sysfs_gpio_out_best_effort("Watchdog Disable", 87, true);
+        if let Err(e) = set_sysfs_gpio_output_at(
+            Path::new("/sys/class/gpio"),
+            87,
+            &["Watchdog Disable", "gpio87"],
+            true,
+            || {},
+        ) {
+            eprintln!("MZD_BOOT_WDI_DISABLE_WARN: high failed: {e}");
+        }
     }
 
     fn authorize_usb_devices_best_effort() {
@@ -3872,7 +4002,7 @@ mod tests {
 
     #[test]
     fn lvds_wake_retry_fires_once_after_delay_and_uses_saturating_time() {
-        assert_eq!(LVDS_GMSL_SETTLE_MS, 50);
+        assert_eq!(LVDS_GMSL_SETTLE_MS, 100);
         assert_eq!(LVDS_WAKE_RETRY_DELAY_MS, 150);
 
         let t0 = Instant::now();
@@ -4126,6 +4256,165 @@ mod tests {
                 assert!(e.contains("mknodat("), "unexpected error: {e}");
             }
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sysfs_lvds_pwrdwn_resolves_stock_space_alias_after_export_and_fails_loudly() {
+        assert_eq!(LVDS_PWRDWN_GPIO, 148);
+        assert_eq!(
+            LVDS_PWRDWN_ALIASES,
+            ["LVDS Powerdown", "DO_LVDS_PWRDWN", "gpio148"]
+        );
+        assert_eq!(LVDS_GMSL_SETTLE_MS, 100);
+
+        let tmp =
+            std::env::temp_dir().join(format!("mzd-boot-lvds-gpio-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Simulate Stock 3.0.35 gpiolib: writing "148\n" to `export` creates
+        //    `/sys/class/gpio/LVDS Powerdown/{direction,value}` (WITH A SPACE!),
+        //    NOT `gpio148/` and NOT `DO_LVDS_PWRDWN/`.
+        let stock_root = tmp.join("stock-3035");
+        std::fs::create_dir_all(&stock_root).unwrap();
+        let export_file = stock_root.join("export");
+        std::fs::write(&export_file, "").unwrap();
+        let mut export_hook_calls = 0usize;
+
+        let created = set_sysfs_gpio_output_at(
+            &stock_root,
+            LVDS_PWRDWN_GPIO,
+            &LVDS_PWRDWN_ALIASES,
+            false,
+            || {
+                export_hook_calls += 1;
+                assert_eq!(std::fs::read_to_string(&export_file).unwrap(), "148\n");
+                let alias_dir = stock_root.join("LVDS Powerdown");
+                std::fs::create_dir_all(&alias_dir).unwrap();
+                std::fs::write(alias_dir.join("direction"), "in\n").unwrap();
+                std::fs::write(alias_dir.join("value"), "1\n").unwrap();
+            },
+        )
+        .expect("Stock 3.0.35 post-export 'LVDS Powerdown' alias must resolve");
+
+        assert_eq!(export_hook_calls, 1);
+        assert_eq!(created, stock_root.join("LVDS Powerdown"));
+        assert_eq!(
+            std::fs::read_to_string(created.join("direction")).unwrap(),
+            "low\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(created.join("value")).unwrap(),
+            "0\n"
+        );
+
+        // 2. Subsequent call (releasing PWDNB HIGH) reuses `LVDS Powerdown` directly without
+        //    re-writing `export` (avoids EBUSY on real Linux).
+        std::fs::write(&export_file, "UNTOUCHED\n").unwrap();
+        let reused = set_sysfs_gpio_output_at(
+            &stock_root,
+            LVDS_PWRDWN_GPIO,
+            &LVDS_PWRDWN_ALIASES,
+            true,
+            || panic!("must not invoke export hook when alias already exists"),
+        )
+        .expect("already-exported 'LVDS Powerdown' must reuse cleanly");
+        assert_eq!(reused, stock_root.join("LVDS Powerdown"));
+        assert_eq!(
+            std::fs::read_to_string(&export_file).unwrap(),
+            "UNTOUCHED\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(reused.join("direction")).unwrap(),
+            "high\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(reused.join("value")).unwrap(),
+            "1\n"
+        );
+
+        // 3. Pre-exported `DO_LVDS_PWRDWN` with `direction_may_change=0` (only `value` exists,
+        //    no `direction` file) falls back cleanly to writing `value` without creating
+        //    a bogus `direction` file.
+        let fixed_dir_root = tmp.join("fixed-direction");
+        let fixed_alias = fixed_dir_root.join("DO_LVDS_PWRDWN");
+        std::fs::create_dir_all(&fixed_alias).unwrap();
+        std::fs::write(fixed_alias.join("value"), "0\n").unwrap();
+        let fixed_res = set_sysfs_gpio_output_at(
+            &fixed_dir_root,
+            LVDS_PWRDWN_GPIO,
+            &LVDS_PWRDWN_ALIASES,
+            true,
+            || panic!("must not export pre-exported DO_LVDS_PWRDWN"),
+        )
+        .expect("direction_may_change=0 value-only GPIO must succeed");
+        assert_eq!(fixed_res, fixed_alias);
+        assert!(!fixed_alias.join("direction").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixed_alias.join("value")).unwrap(),
+            "1\n"
+        );
+
+        // 4. Generic Linux kernel creating numeric `gpio148` after export resolves cleanly too.
+        let numeric_root = tmp.join("numeric-linux7");
+        std::fs::create_dir_all(&numeric_root).unwrap();
+        let num_export = numeric_root.join("export");
+        std::fs::write(&num_export, "").unwrap();
+        let num_res = set_sysfs_gpio_output_at(
+            &numeric_root,
+            LVDS_PWRDWN_GPIO,
+            &LVDS_PWRDWN_ALIASES,
+            true,
+            || {
+                let d = numeric_root.join("gpio148");
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("direction"), "in\n").unwrap();
+                std::fs::write(d.join("value"), "0\n").unwrap();
+            },
+        )
+        .expect("numeric gpio148 fallback must resolve");
+        assert_eq!(num_res, numeric_root.join("gpio148"));
+        assert_eq!(
+            std::fs::read_to_string(num_res.join("value")).unwrap(),
+            "1\n"
+        );
+
+        // 5. Missing `export` OR export succeeding without creating any matching alias fails
+        //    loudly with actionable diagnostics.
+        let missing_export_root = tmp.join("missing-export");
+        std::fs::create_dir_all(&missing_export_root).unwrap();
+        let err_no_export = set_sysfs_gpio_output_at(
+            &missing_export_root,
+            LVDS_PWRDWN_GPIO,
+            &LVDS_PWRDWN_ALIASES,
+            false,
+            || panic!("export failed so on_after_export must not run"),
+        )
+        .expect_err("missing export must fail loudly");
+        assert!(err_no_export.contains("sysfs gpio 148"), "{err_no_export}");
+        assert!(
+            err_no_export.contains("export write failed"),
+            "{err_no_export}"
+        );
+
+        let silent_export_root = tmp.join("silent-export");
+        std::fs::create_dir_all(&silent_export_root).unwrap();
+        std::fs::write(silent_export_root.join("export"), "").unwrap();
+        let err_no_dir = set_sysfs_gpio_output_at(
+            &silent_export_root,
+            LVDS_PWRDWN_GPIO,
+            &LVDS_PWRDWN_ALIASES,
+            false,
+            || {},
+        )
+        .expect_err("export without matching dir must fail loudly");
+        assert!(err_no_dir.contains("LVDS Powerdown"), "{err_no_dir}");
+        assert!(
+            err_no_dir.contains("no matching GPIO dir appeared"),
+            "{err_no_dir}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
