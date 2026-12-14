@@ -105,6 +105,34 @@ DECLARE_GLOBAL_DATA_PTR;
 #define MZD_MAX_DTB_BYTES		(512U * 1024U)
 #define MZD_MAX_CMDLINE_BYTES		768U
 
+/* Minimum DMA cacheline alignment enforced on every ext4 SDMA load destination */
+#define MZD_DMA_ALIGN			(ARCH_DMA_MINALIGN >= 64U ? ARCH_DMA_MINALIGN : 64U)
+
+_Static_assert((MZD_DMA_ALIGN & (MZD_DMA_ALIGN - 1U)) == 0,
+	       "MZD_DMA_ALIGN must be a power of two");
+_Static_assert((MZD_STOCK_ZIMAGE_ADDR & (MZD_DMA_ALIGN - 1U)) == 0 &&
+	       (MZD_MAX_STOCK_ZIMAGE_BYTES & (MZD_DMA_ALIGN - 1U)) == 0,
+	       "stock zImage region must be DMA cacheline aligned");
+_Static_assert((MZD_STOCK_INITRD_ADDR & (MZD_DMA_ALIGN - 1U)) == 0 &&
+	       (MZD_MAX_STOCK_INITRD_BYTES & (MZD_DMA_ALIGN - 1U)) == 0,
+	       "stock initrd region must be DMA cacheline aligned");
+_Static_assert((MZD_KERNEL_LOAD_ADDR & (MZD_DMA_ALIGN - 1U)) == 0 &&
+	       (MZD_MAX_KERNEL_BYTES & (MZD_DMA_ALIGN - 1U)) == 0,
+	       "kernel staging region must be DMA cacheline aligned");
+_Static_assert((MZD_DTB_LOAD_ADDR & (MZD_DMA_ALIGN - 1U)) == 0 &&
+	       (MZD_MAX_DTB_BYTES & (MZD_DMA_ALIGN - 1U)) == 0,
+	       "dtb staging region must be DMA cacheline aligned");
+_Static_assert((MZD_INITRD_LOAD_ADDR & (MZD_DMA_ALIGN - 1U)) == 0 &&
+	       (MZD_MAX_INITRD_BYTES & (MZD_DMA_ALIGN - 1U)) == 0,
+	       "initrd staging region must be DMA cacheline aligned");
+_Static_assert((MZD_MAX_CMDLINE_BYTES & (MZD_DMA_ALIGN - 1U)) == 0,
+	       "cmdline staging buffer must be a multiple of MZD_DMA_ALIGN");
+_Static_assert(MZD_STOCK_INITRD_ADDR + MZD_MAX_STOCK_INITRD_BYTES <= 0x18000000UL,
+	       "stock initrd must stay strictly below lvds_fb0");
+_Static_assert(MZD_INITRD_LOAD_ADDR >= 0x18300000UL &&
+	       MZD_INITRD_LOAD_ADDR + MZD_MAX_INITRD_BYTES <= 0x37FF2000UL,
+	       "initrd staging must stay strictly disjoint from lvds_fb0 and kexec_vault");
+
 /* ARM32 zImage, FDT, and IBC 1.68.21 ATAGS constants */
 #define ARM_ZIMAGE_MAGIC		0x016F2818U
 #define FDT_MAGIC_BE			0xEDFE0DD0U
@@ -869,10 +897,32 @@ static int mount_ext4_data_part(struct blk_desc *desc, u8 part_num,
 	return ext4fs_probe(desc, &pinfo);
 }
 
-static int try_load_ext4_file(const char *path, void *dst, loff_t max_bytes,
-			      loff_t *out_len)
+/*
+ * Fail-closed DMA-aligned ext4 loader:
+ *   - Rejects any destination pointer not aligned to MZD_DMA_ALIGN (>= 64 B)
+ *     and any buffer capacity not a multiple of MZD_DMA_ALIGN BEFORE touching
+ *     ext4 so uSDHC3 SDMA invalidate_dcache_range() can NEVER clobber an
+ *     adjacent dirty L1 cacheline.
+ *   - Verifies ALIGN(flen, MZD_DMA_ALIGN) <= buf_cap so trailing cacheline
+ *     invalidation can never straddle live memory past dst + buf_cap.
+ */
+static int try_load_ext4_file(const char *path, void *dst, loff_t buf_cap,
+			      loff_t max_bytes, loff_t *out_len)
 {
 	loff_t flen = 0, act = 0;
+	u64 aligned_end;
+
+	if (!path || !dst || !out_len || buf_cap <= 0 || max_bytes <= 0 ||
+	    max_bytes > buf_cap ||
+	    ((uintptr_t)dst & (MZD_DMA_ALIGN - 1U)) != 0 ||
+	    ((u64)buf_cap & (u64)(MZD_DMA_ALIGN - 1U)) != 0) {
+		unsilence_console();
+		printf("[MZD1_ERR] DMA alignment invariant failed: path=%s dst=%p cap=%lld max=%lld align=%u\n",
+		       path ? path : "(null)", dst,
+		       (long long)buf_cap, (long long)max_bytes,
+		       (unsigned int)MZD_DMA_ALIGN);
+		return -EINVAL;
+	}
 
 	if (!ext4fs_exists(path))
 		return -ENOENT;
@@ -882,9 +932,49 @@ static int try_load_ext4_file(const char *path, void *dst, loff_t max_bytes,
 		return -EINVAL;
 	if (flen > max_bytes)
 		return -EFBIG;
+
+	aligned_end = ((u64)flen + (u64)(MZD_DMA_ALIGN - 1U)) &
+		      ~(u64)(MZD_DMA_ALIGN - 1U);
+	if (aligned_end > (u64)buf_cap) {
+		unsilence_console();
+		printf("[MZD1_ERR] DMA tail alignment exceeds buffer: path=%s flen=%lld aligned=%llu cap=%lld\n",
+		       path, (long long)flen, (unsigned long long)aligned_end,
+		       (long long)buf_cap);
+		return -EFBIG;
+	}
+
 	if (ext4fs_read((char *)dst, 0, flen, &act) < 0 || act != flen)
 		return -EIO;
 	*out_len = act;
+	return 0;
+}
+
+static void trim_ascii_cmdline(char *buf, size_t len);
+
+/* Load a small ASCII cmdline file strictly via a cacheline-aligned static staging buffer */
+static int try_load_ext4_cmdline(const char *path, char *out_buf, size_t out_cap)
+{
+	static char dma_cmdline_buf[MZD_MAX_CMDLINE_BYTES] __aligned(MZD_DMA_ALIGN);
+	loff_t c_len = 0;
+	size_t max_copy;
+	int rc;
+
+	if (!out_buf || out_cap == 0)
+		return -EINVAL;
+	out_buf[0] = '\0';
+
+	max_copy = (out_cap - 1U) < sizeof(dma_cmdline_buf)
+		? (out_cap - 1U) : sizeof(dma_cmdline_buf);
+	if (max_copy == 0)
+		return -EINVAL;
+
+	rc = try_load_ext4_file(path, dma_cmdline_buf, (loff_t)sizeof(dma_cmdline_buf),
+				(loff_t)max_copy, &c_len);
+	if (rc != 0)
+		return rc;
+
+	memcpy(out_buf, dma_cmdline_buf, (size_t)c_len);
+	trim_ascii_cmdline(out_buf, (size_t)c_len);
 	return 0;
 }
 
@@ -1040,7 +1130,7 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 	};
 	char path[128];
 	char cmdline_buf[MZD_MAX_CMDLINE_BYTES + 1];
-	loff_t k_len = 0, d_len = 0, i_len = 0, c_len = 0;
+	loff_t k_len = 0, d_len = 0, i_len = 0;
 	u32 z_magic, z_start, z_end, f_magic, jump_us;
 	int rc, n;
 	size_t idx;
@@ -1051,7 +1141,7 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 	if (n < 0 || (size_t)n >= sizeof(path))
 		return -ENAMETOOLONG;
 	rc = try_load_ext4_file(path, (void *)MZD_KERNEL_LOAD_ADDR,
-				MZD_MAX_KERNEL_BYTES, &k_len);
+				MZD_MAX_KERNEL_BYTES, MZD_MAX_KERNEL_BYTES, &k_len);
 	if (rc != 0)
 		return rc;
 
@@ -1059,7 +1149,7 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 	if (n < 0 || (size_t)n >= sizeof(path))
 		return -ENAMETOOLONG;
 	rc = try_load_ext4_file(path, (void *)MZD_DTB_LOAD_ADDR,
-				MZD_MAX_DTB_BYTES, &d_len);
+				MZD_MAX_DTB_BYTES, MZD_MAX_DTB_BYTES, &d_len);
 	if (rc != 0)
 		return rc;
 
@@ -1085,22 +1175,20 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 		if (n < 0 || (size_t)n >= sizeof(path))
 			return -ENAMETOOLONG;
 		rc = try_load_ext4_file(path, (void *)MZD_INITRD_LOAD_ADDR,
-					MZD_MAX_INITRD_BYTES, &i_len);
+					MZD_MAX_INITRD_BYTES, MZD_MAX_INITRD_BYTES, &i_len);
 		if (rc == 0)
 			break;
 		if (rc != -ENOENT)
 			return rc;
 	}
 
-	/* Optional cmdline file: fail closed if present but unreadable/oversized */
+	/* Optional cmdline file: loaded via aligned staging buffer; fail closed on non-ENOENT */
 	cmdline_buf[0] = '\0';
 	n = snprintf(path, sizeof(path), "%s/cmdline", dir);
 	if (n < 0 || (size_t)n >= sizeof(path))
 		return -ENAMETOOLONG;
-	rc = try_load_ext4_file(path, cmdline_buf, MZD_MAX_CMDLINE_BYTES, &c_len);
-	if (rc == 0)
-		trim_ascii_cmdline(cmdline_buf, (size_t)c_len);
-	else if (rc != -ENOENT)
+	rc = try_load_ext4_cmdline(path, cmdline_buf, sizeof(cmdline_buf));
+	if (rc != 0 && rc != -ENOENT)
 		return rc;
 
 	/* Prevent stale appended DTB inside zImage from overriding patched r2 DTB */
@@ -1200,7 +1288,7 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 	char cmdline_file[MZD_MAX_CMDLINE_BYTES + 1];
 	char full_cmdline[1024];
 	const char *base_cmd;
-	loff_t k_len = 0, i_len = 0, ov_len = 0, c_len = 0;
+	loff_t k_len = 0, i_len = 0, ov_len = 0;
 	u32 total_initrd = 0, z_magic, z_start, z_end, jump_us;
 	int rc, n;
 	void (*stock_entry)(u32 r0, u32 r1, u32 r2) =
@@ -1208,6 +1296,7 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 
 	rc = try_load_ext4_file("/mzd-boot/factory/stock-zimage",
 				(void *)MZD_STOCK_ZIMAGE_ADDR,
+				MZD_MAX_STOCK_ZIMAGE_BYTES,
 				MZD_MAX_STOCK_ZIMAGE_BYTES, &k_len);
 	if (rc != 0)
 		return rc;
@@ -1223,6 +1312,7 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 
 	rc = try_load_ext4_file("/mzd-boot/factory/stock-initrd",
 				(void *)MZD_STOCK_INITRD_ADDR,
+				MZD_MAX_STOCK_INITRD_BYTES,
 				MZD_MAX_STOCK_INITRD_BYTES, &i_len);
 	if (rc == 0)
 		total_initrd = (u32)i_len;
@@ -1240,15 +1330,15 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 			return -ENOSPC;
 
 		/* Load overlay into disjoint 64 MiB-aligned MZD_INITRD_LOAD_ADDR (0x1C000000)
-		 * so uSDHC3 SDMA invalidate_dcache_range() never overlaps stock-initrd's
-		 * trailing L1 cacheline at MZD_STOCK_INITRD_ADDR + aligned, then memcpy. */
+		 * with full MZD_MAX_INITRD_BYTES DMA buffer capacity so uSDHC3 SDMA
+		 * invalidate_dcache_range() never overlaps stock-initrd's trailing L1 line. */
 		rc = try_load_ext4_file("/mzd-boot/factory/stage2-overlay.cpio.gz",
 					(void *)MZD_INITRD_LOAD_ADDR,
-					ov_max, &ov_len);
+					MZD_MAX_INITRD_BYTES, ov_max, &ov_len);
 		if (rc == -ENOENT)
 			rc = try_load_ext4_file("/mzd-boot/factory/stage2-overlay.cpio",
 						(void *)MZD_INITRD_LOAD_ADDR,
-						ov_max, &ov_len);
+						MZD_MAX_INITRD_BYTES, ov_max, &ov_len);
 		if (rc != 0)
 			return rc;
 		if ((u64)ov_len > (u64)avail)
@@ -1261,12 +1351,9 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 		total_initrd = aligned + (u32)ov_len;
 	}
 
-	cmdline_file[0] = '\0';
-	rc = try_load_ext4_file("/mzd-boot/factory/stock-cmdline",
-				cmdline_file, MZD_MAX_CMDLINE_BYTES, &c_len);
-	if (rc == 0)
-		trim_ascii_cmdline(cmdline_file, (size_t)c_len);
-	else if (rc != -ENOENT)
+	rc = try_load_ext4_cmdline("/mzd-boot/factory/stock-cmdline",
+				   cmdline_file, sizeof(cmdline_file));
+	if (rc != 0 && rc != -ENOENT)
 		return rc;
 
 	if (cmdline_file[0])
