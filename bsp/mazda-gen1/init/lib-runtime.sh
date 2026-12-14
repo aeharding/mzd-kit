@@ -1456,11 +1456,12 @@ settle_path_a_boot_state() {
             echo "PATH_A_BOOT_SETTLE_FAIL: live persist mount $sp3_persist_mnt missing valid boot-state.toml" >&2
             return 1
         fi
-        if "$sp3_bin" boot-state settle --state "$sp3_live_state" >/dev/null 2>&1; then
+        sp3_err=""
+        if sp3_err=$("$sp3_bin" boot-state settle --state "$sp3_live_state" 2>&1 >/dev/null); then
             sync
             return 0
         fi
-        echo "PATH_A_BOOT_SETTLE_FAIL: boot-state settle failed on live $sp3_live_state" >&2
+        echo "PATH_A_BOOT_SETTLE_FAIL: boot-state settle failed on live $sp3_live_state (${sp3_err:-no stderr})" >&2
         return 1
     fi
 
@@ -1477,8 +1478,11 @@ settle_path_a_boot_state() {
     sp3_state="${sp3_mnt}/mzd-boot/boot-state.toml"
     sp3_rc=1
     if [ -f "$sp3_state" ] && [ ! -L "$sp3_state" ]; then
-        if "$sp3_bin" boot-state settle --state "$sp3_state" >/dev/null 2>&1; then
+        sp3_err=""
+        if sp3_err=$("$sp3_bin" boot-state settle --state "$sp3_state" 2>&1 >/dev/null); then
             sp3_rc=0
+        else
+            echo "PATH_A_BOOT_SETTLE_FAIL: boot-state settle failed on $sp3_state (${sp3_err:-no stderr})" >&2
         fi
     fi
 

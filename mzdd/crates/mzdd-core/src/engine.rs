@@ -354,6 +354,11 @@ impl MzdCoreEngine {
         }
     }
 
+    /// True when guest storage is backed by durable storage (NOT Live-USB Try or volatile `Memory`).
+    pub fn is_guest_storage_persistent(&self) -> bool {
+        !self.cfg.live_usb && self.cfg.guest_storage_backing != GuestStorageBacking::Memory
+    }
+
     pub fn hw_prefs_path(&self) -> Option<&Path> {
         self.cfg.hw_prefs_path.as_deref()
     }
@@ -2371,8 +2376,13 @@ impl MzdCoreEngine {
                 }
             }
             HalCommand::SyncGuestStorage => {
-                out.sync_guest_storage = true;
-                ok_ack("guest storage sync queued", true)
+                let durable = self.is_guest_storage_persistent();
+                out.sync_guest_storage = durable;
+                if durable {
+                    ok_ack("guest storage synced", true)
+                } else {
+                    ok_ack("guest storage is volatile memory (not persisted)", false)
+                }
             }
             HalCommand::RebootStock => {
                 if !self.can_reboot_stock_available() {

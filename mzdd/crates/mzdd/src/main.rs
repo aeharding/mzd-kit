@@ -570,10 +570,21 @@ fn main() {
         if agg.lvds_wake_requested {
             lvds_wake_gen.fetch_add(1, Ordering::Release);
         }
-        // Flush pending `hw-prefs.cfg` and `syncfs` BEFORE enqueuing VIP TX frames so ACC-OFF
-        // `PowerdownReady` / `PowerHold(false)` NEVER reach the VIP MCU before ext4 commits!
-        if agg.persist_hw_prefs || agg.sync_guest_storage {
+        // Offload normal `hw-prefs.cfg` detents asynchronously (0 us reactor stall!).
+        // Strictly when ACC-OFF / powerdown / explicit sync is pending, run the synchronous
+        // durability barrier BEFORE enqueuing VIP TX frames so `PowerdownReady` / `PowerHold(false)`
+        // NEVER reach the VIP MCU before ext4 commits!
+        let powerdown_pending = agg.bus_tx.iter().any(|c| {
+            matches!(
+                c,
+                mzdd_core::bus::HwBusCommand::PowerdownReady
+                    | mzdd_core::bus::HwBusCommand::PowerHold(false)
+            )
+        });
+        if agg.sync_guest_storage || powerdown_pending {
             server.flush_persistence(&mut agg);
+        } else if agg.persist_hw_prefs {
+            server.submit_hw_prefs_async(&mut agg);
         }
         if !agg.bus_tx.is_empty() || !vip_direct_tx.is_empty() {
             if let Ok(mut txq) = vip_tx_queue.lock() {
@@ -710,6 +721,7 @@ fn main() {
         }
 
         if agg.request_boot_menu {
+            server.flush_hw_prefs_blocking();
             boot_prompt.preempt_now();
             drm_failover.stop();
             #[cfg(target_os = "linux")]
@@ -742,6 +754,7 @@ fn main() {
                 });
             }
         } else if agg.request_reboot_stock {
+            server.flush_hw_prefs_blocking();
             boot_prompt.preempt_now();
             drm_failover.stop();
             let ts_ms = server.monotonic_ms();
@@ -752,16 +765,19 @@ fn main() {
                 ts_ms,
             );
         } else if agg.request_uninstall {
+            server.flush_hw_prefs_blocking();
             boot_prompt.preempt_now();
             drm_failover.stop();
             invoke_uninstall(&cli.stock_backup);
         } else if let Some(ref req) = agg.request_usb_update {
+            server.flush_hw_prefs_blocking();
             boot_prompt.preempt_now();
             drm_failover.stop();
             invoke_usb_update(req, active_verified_bundle.as_ref(), &cli.stock_backup);
         }
     }
 
+    server.flush_hw_prefs_blocking();
     stop_workers.store(true, Ordering::Release);
     #[cfg(target_os = "linux")]
     {

@@ -15,6 +15,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 /// Hard size cap when reading `hw-prefs.cfg` (`16 KiB` — protects against malformed files).
 const MAX_PREFS_FILE_BYTES: u64 = 16 * 1024;
@@ -221,7 +223,23 @@ impl HwPrefs {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing symlinked or non-directory prefs parent {}",
+                            parent.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent)?;
+            }
+            Err(e) => return Err(e),
+        }
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -246,17 +264,144 @@ impl HwPrefs {
         }
         let dir = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(parent)?;
         dir.sync_all()?;
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::io::AsRawFd;
-            if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
-                return Err(io::Error::last_os_error());
+        Ok(())
+    }
+}
+
+struct PrefsWriterState {
+    pending: Option<(PathBuf, HwPrefs)>,
+    submitted_gen: u64,
+    completed_gen: u64,
+    stop: bool,
+}
+
+/// Non-blocking coalescing background writer for `hw-prefs.cfg` (mirrors `AsyncAlsaWorker`).
+///
+/// Rapid volume-knob detents, SWC presses, and EQ/brightness updates overwrite `pending` in
+/// `< 1 us` without ever stalling `mzdd`'s main `epoll` reactor (keeping Reverse failover,
+/// 100 Hz LVDS touch, and ALSA latency-free). The worker thread (`mzd-prefs`, spawned lazily on
+/// first submit) commits each coalesced snapshot atomically (`f.sync_all() + rename + dir.sync_all()`),
+/// and [`Self::flush_blocking`] provides a synchronous durability barrier strictly before ACC-OFF
+/// `PowerdownReady`/`PowerHold(false)`, reboots, or shutdown.
+pub struct AsyncHwPrefsWriter {
+    shared: Arc<(Mutex<PrefsWriterState>, Condvar)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Default for AsyncHwPrefsWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncHwPrefsWriter {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(PrefsWriterState {
+                    pending: None,
+                    submitted_gen: 0,
+                    completed_gen: 0,
+                    stop: false,
+                }),
+                Condvar::new(),
+            )),
+            handle: None,
+        }
+    }
+
+    fn ensure_worker_started(&mut self) -> bool {
+        if self.handle.is_some() {
+            return true;
+        }
+        let shared = Arc::clone(&self.shared);
+        match thread::Builder::new()
+            .name("mzd-prefs".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*shared;
+                loop {
+                    let (job, gen) = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.pending.is_none() && !st.stop {
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some((path, prefs)) = st.pending.take() {
+                            (Some((path, prefs)), st.submitted_gen)
+                        } else if st.stop {
+                            break;
+                        } else {
+                            continue;
+                        }
+                    };
+                    if let Some((path, prefs)) = job {
+                        if let Err(e) = prefs.save_file_atomic(&path) {
+                            eprintln!("mzdd: failed to persist hw-prefs {}: {e}", path.display());
+                        }
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if gen > st.completed_gen {
+                            st.completed_gen = gen;
+                        }
+                        cv.notify_all();
+                    }
+                }
+            }) {
+            Ok(h) => {
+                self.handle = Some(h);
+                true
+            }
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-prefs worker (falling back to sync): {e}");
+                false
             }
         }
-        Ok(())
+    }
+
+    /// Enqueue the latest `HwPrefs` snapshot for immediate coalesced background persistence.
+    pub fn submit(&mut self, path: PathBuf, prefs: HwPrefs) {
+        if !self.ensure_worker_started() {
+            if let Err(e) = prefs.save_file_atomic(&path) {
+                eprintln!("mzdd: failed to persist hw-prefs {}: {e}", path.display());
+            }
+            return;
+        }
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.submitted_gen = st.submitted_gen.saturating_add(1);
+        st.pending = Some((path, prefs));
+        cv.notify_one();
+    }
+
+    /// Block until every previously submitted `HwPrefs` snapshot has finished its atomic disk write.
+    pub fn flush_blocking(&self) {
+        if self.handle.is_none() {
+            return;
+        }
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let target = st.submitted_gen;
+        while st.completed_gen < target || st.pending.is_some() {
+            if st.stop && st.pending.is_none() {
+                break;
+            }
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for AsyncHwPrefsWriter {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let (lock, cv) = &*self.shared;
+            {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.stop = true;
+                cv.notify_all();
+            }
+            let _ = h.join();
+        }
     }
 }
 
@@ -317,5 +462,51 @@ mod tests {
         assert_eq!(bad_timeout.screen_off_timeout_s, 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_hw_prefs_writer_coalesces_burst_flushes_durably_and_rejects_symlink_parent() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("mzd-async-prefs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real_dir = base.join("system");
+        fs::create_dir_all(&real_dir).unwrap();
+        let path = real_dir.join("hw-prefs.cfg");
+
+        // Rapid burst of 20 volume detents coalesces onto background mzd-prefs writer;
+        // flush_blocking() guarantees the latest snapshot is durably on disk.
+        let mut writer = AsyncHwPrefsWriter::new();
+        for vol in 23..=42u8 {
+            let prefs = HwPrefs {
+                media_vol: vol,
+                day_pct: 80,
+                ..HwPrefs::default()
+            };
+            writer.submit(path.clone(), prefs);
+        }
+        writer.flush_blocking();
+        let loaded = HwPrefs::load_file(&path, 63).expect("load coalesced prefs");
+        assert_eq!(loaded.media_vol, 42);
+        assert_eq!(loaded.day_pct, 80);
+        drop(writer);
+
+        // P2-2: symlinked parent directory fails closed BEFORE writing or touching target!
+        let sym_parent = base.join("sym-system");
+        symlink(&real_dir, &sym_parent).unwrap();
+        let err = HwPrefs::default()
+            .save_file_atomic(&sym_parent.join("must-not-exist.cfg"))
+            .unwrap_err();
+        assert!(
+            err.raw_os_error() == Some(libc::ELOOP) || err.kind() == io::ErrorKind::InvalidInput,
+            "expected ELOOP/InvalidInput on symlink parent, got {err:?}"
+        );
+        assert!(
+            !real_dir.join("must-not-exist.cfg").exists(),
+            "symlinked parent must be rejected BEFORE creating any file"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

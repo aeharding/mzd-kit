@@ -13,6 +13,7 @@
 //!   `engine.on_guest_count_changed(...)` so FMVSS 111 DRM failover NEVER misses a crashed Guest!
 
 use crate::engine::{EngineStepOutput, MzdCoreEngine};
+use crate::prefs::AsyncHwPrefsWriter;
 use mzd_protocol::{
     AckStatus, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalServer, InputServer,
     MzdInputEvent, ProtocolError, StateShmWriter, HAL_SOCK_FILE, HEALTHY_FILE, INPUT_SOCK_FILE,
@@ -336,6 +337,7 @@ pub struct MzdRuntimeServer {
     epfd: RawFd,
     run_dir: PathBuf,
     guest_dir: PathBuf,
+    prefs_writer: AsyncHwPrefsWriter,
     started: Instant,
     clock_offset_ms: Arc<AtomicU64>,
 }
@@ -405,6 +407,7 @@ impl MzdRuntimeServer {
             epfd,
             run_dir: run_dir.to_path_buf(),
             guest_dir,
+            prefs_writer: AsyncHwPrefsWriter::new(),
             started: Instant::now(),
             clock_offset_ms: Arc::new(AtomicU64::new(0)),
         })
@@ -487,20 +490,29 @@ impl MzdRuntimeServer {
         self.input_server.broadcast(ev);
     }
 
-    /// Flush pending persistent state (`persist_hw_prefs` and `sync_guest_storage`) idempotently
-    /// and log any I/O failure loudly (never silently swallowed). Callers that transmit powerdown
-    /// VIP commands (`PowerdownReady` / `PowerHold(false)`) MUST call this BEFORE enqueuing
-    /// `bus_tx` so ext4 journal commits finish strictly before rail collapse.
-    pub fn flush_persistence(&mut self, out: &mut EngineStepOutput) {
+    /// Submit any pending `hw-prefs.cfg` update to the non-blocking coalescing background writer
+    /// (`mzd-prefs`), clearing `out.persist_hw_prefs` with zero reactor stall.
+    pub fn submit_hw_prefs_async(&mut self, out: &mut EngineStepOutput) {
         if out.persist_hw_prefs {
             out.persist_hw_prefs = false;
             if let Some(path) = self.engine.hw_prefs_path().map(Path::to_path_buf) {
                 let prefs = self.engine.export_hw_prefs();
-                if let Err(e) = prefs.save_file_atomic(&path) {
-                    eprintln!("mzdd: failed to persist hw-prefs {}: {e}", path.display());
-                }
+                self.prefs_writer.submit(path, prefs);
             }
         }
+    }
+
+    /// Block until any previously enqueued background `hw-prefs.cfg` write has completed on disk.
+    pub fn flush_hw_prefs_blocking(&self) {
+        self.prefs_writer.flush_blocking();
+    }
+
+    /// Synchronous durability barrier for ACC-OFF / powerdown / reboot / explicit storage sync:
+    /// submits any pending `hw-prefs.cfg`, waits for the background `mzd-prefs` writer to finish,
+    /// and runs `sync_guest_directory` (`fsync` + Linux `syncfs(2)`), logging any I/O error loudly.
+    pub fn flush_persistence(&mut self, out: &mut EngineStepOutput) {
+        self.submit_hw_prefs_async(out);
+        self.prefs_writer.flush_blocking();
         if out.sync_guest_storage {
             out.sync_guest_storage = false;
             if let Err(e) = sync_guest_directory(&self.guest_dir) {
@@ -514,6 +526,8 @@ impl MzdRuntimeServer {
 
     /// Dispatch and consume IPC-facing outputs (`input_events`, `hal_events`, `healthy_file_state`,
     /// `persist_hw_prefs`, `sync_guest_storage`) exactly ONCE and publish updated `state.shm`.
+    /// Normal `persist_hw_prefs` updates are offloaded asynchronously (zero reactor stall);
+    /// `sync_guest_storage` runs the synchronous durability barrier.
     pub fn dispatch_outputs(&mut self, out: &mut EngineStepOutput) {
         let now_ms = self.monotonic_ms();
         self.dispatch_outputs_at(out, now_ms);
@@ -528,7 +542,11 @@ impl MzdRuntimeServer {
                 );
             }
         }
-        self.flush_persistence(out);
+        if out.sync_guest_storage {
+            self.flush_persistence(out);
+        } else {
+            self.submit_hw_prefs_async(out);
+        }
         for ev in out.input_events.drain(..) {
             self.broadcast_input(&ev);
         }
@@ -613,9 +631,10 @@ impl MzdRuntimeServer {
                 match self.clients[idx].conn.try_recv() {
                     Ok(Some(HalFrame::Command { id, want_ack, cmd })) => {
                         let is_lifecycle = is_guest_lifecycle_command(&cmd);
+                        let is_sync_cmd = matches!(cmd, HalCommand::SyncGuestStorage);
                         let cid = self.clients[idx].id;
                         let peer_pid = self.clients[idx].peer_pid;
-                        let (ack, mut step) = self
+                        let (mut ack, mut step) = self
                             .engine
                             .handle_command_from_peer(cmd, peer_pid, cid, now_ms);
                         if is_lifecycle && ack.status == AckStatus::Ok {
@@ -628,7 +647,31 @@ impl MzdRuntimeServer {
                         }
                         // Sync `/run/mzd/healthy` & `state.shm` strictly BEFORE sending `Ack::Ok`!
                         if let Some(healthy) = step.healthy_file_state.take() {
-                            let _ = sync_healthy_sentinel(&self.run_dir, healthy);
+                            if let Err(e) = sync_healthy_sentinel(&self.run_dir, healthy) {
+                                eprintln!(
+                                    "mzdd: failed to update healthy sentinel in {}: {e}",
+                                    self.run_dir.display()
+                                );
+                            }
+                        }
+                        // Execute `sync_guest_directory` (+ pending `hw-prefs` barrier) strictly
+                        // BEFORE sending the client ACK so `CmdSyncGuestStorage` never falsely
+                        // confirms `AckStatus::Ok, persisted: true` before flush or on I/O error!
+                        if step.sync_guest_storage {
+                            step.sync_guest_storage = false;
+                            self.submit_hw_prefs_async(&mut step);
+                            self.prefs_writer.flush_blocking();
+                            if let Err(e) = sync_guest_directory(&self.guest_dir) {
+                                let detail = format!("guest storage sync failed: {e}");
+                                eprintln!("mzdd: {detail} ({})", self.guest_dir.display());
+                                if is_sync_cmd {
+                                    ack = HalAck {
+                                        status: AckStatus::Unsupported,
+                                        detail,
+                                        persisted: false,
+                                    };
+                                }
+                            }
                         }
                         self.publish_shm_at(now_ms);
                         let mut send_failed = false;
@@ -1284,6 +1327,138 @@ mod tests {
             prefs_path.is_file(),
             "hw-prefs.cfg must be persisted on flush"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_guest_storage_command_flushes_before_ack_fails_loudly_on_symlink_and_honors_volatile_memory(
+    ) {
+        use mzd_protocol::GuestStorageBacking;
+        use std::os::unix::fs::symlink;
+
+        let base = unique_tmp_dir("sync-cmd-ack");
+        let drain_initial = |cli: &mut HalClient| {
+            assert!(matches!(cli.recv().expect("hello"), HalFrame::Hello(_)));
+            for _ in 0..9 {
+                assert!(matches!(cli.recv().expect("init evt"), HalFrame::Event(_)));
+            }
+        };
+
+        // 1. Durable backing + valid guest_dir -> flushes strictly BEFORE Ack::Ok(persisted=true)
+        //    (verifies guest_dir is created & flushed BEFORE client receives Ack!).
+        let run1 = base.join("run-ok");
+        let guest1 = base.join("guest-ok");
+        let cfg1 = EngineConfig {
+            guest_storage_backing: GuestStorageBacking::Boot1,
+            guest_storage_path: guest1.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut srv1 = MzdRuntimeServer::bind(
+            &run1,
+            guest1.clone(),
+            MzdCoreEngine::new(cfg1, Arc::new(DualSourceReverse::new())),
+        )
+        .unwrap();
+        let mut cli1 = HalClient::connect(&run1.join(HAL_SOCK_FILE)).unwrap();
+        let _ = srv1.poll_sockets();
+        drain_initial(&mut cli1);
+        // Remove guest1 after bind() so we prove SyncGuestStorage creates & syncs it strictly
+        // BEFORE sending AckStatus::Ok (persisted=true).
+        fs::remove_dir(&guest1).unwrap();
+        assert!(!guest1.exists());
+        cli1.send_cmd(101, true, HalCommand::SyncGuestStorage)
+            .unwrap();
+        let _ = srv1.poll_sockets();
+        match cli1.recv().expect("ack1") {
+            HalFrame::Ack { id: 101, ack } => {
+                assert_eq!(ack.status, AckStatus::Ok);
+                assert!(ack.persisted, "durable sync must report persisted=true");
+                assert!(
+                    guest1.is_dir(),
+                    "sync_guest_directory must complete strictly BEFORE sending Ack"
+                );
+            }
+            other => panic!("expected ack 101, got {other:?}"),
+        }
+
+        // 2. Durable backing + symlinked guest_dir -> fails loudly (non-Ok, persisted=false)!
+        let run2 = base.join("run-fail");
+        let real_target = base.join("real-target");
+        fs::create_dir_all(&real_target).unwrap();
+        let sym_guest = base.join("guest-symlink");
+        symlink(&real_target, &sym_guest).unwrap();
+        let cfg2 = EngineConfig {
+            guest_storage_backing: GuestStorageBacking::Boot1,
+            guest_storage_path: sym_guest.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut srv2 = MzdRuntimeServer::bind(
+            &run2,
+            sym_guest.clone(),
+            MzdCoreEngine::new(cfg2, Arc::new(DualSourceReverse::new())),
+        )
+        .unwrap();
+        let mut cli2 = HalClient::connect(&run2.join(HAL_SOCK_FILE)).unwrap();
+        let _ = srv2.poll_sockets();
+        drain_initial(&mut cli2);
+        cli2.send_cmd(102, true, HalCommand::SyncGuestStorage)
+            .unwrap();
+        let _ = srv2.poll_sockets();
+        match cli2.recv().expect("ack2") {
+            HalFrame::Ack { id: 102, ack } => {
+                assert_ne!(
+                    ack.status,
+                    AckStatus::Ok,
+                    "failed guest storage sync must NEVER return AckStatus::Ok"
+                );
+                assert!(!ack.persisted);
+                assert!(
+                    ack.detail.contains("sync failed"),
+                    "expected loud error detail, got '{}'",
+                    ack.detail
+                );
+            }
+            other => panic!("expected ack 102, got {other:?}"),
+        }
+
+        // 3. Volatile Live-USB Try (`Memory` / `live_usb=true`) -> honest persisted=false, 0 writes!
+        let run3 = base.join("run-try");
+        let guest3 = base.join("guest-try-untouched");
+        let cfg3 = EngineConfig {
+            guest_storage_backing: GuestStorageBacking::Memory,
+            live_usb: true,
+            guest_storage_path: guest3.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut srv3 = MzdRuntimeServer::bind(
+            &run3,
+            guest3.clone(),
+            MzdCoreEngine::new(cfg3, Arc::new(DualSourceReverse::new())),
+        )
+        .unwrap();
+        let mut cli3 = HalClient::connect(&run3.join(HAL_SOCK_FILE)).unwrap();
+        let _ = srv3.poll_sockets();
+        drain_initial(&mut cli3);
+        fs::remove_dir(&guest3).unwrap();
+        assert!(!guest3.exists());
+        cli3.send_cmd(103, true, HalCommand::SyncGuestStorage)
+            .unwrap();
+        let _ = srv3.poll_sockets();
+        match cli3.recv().expect("ack3") {
+            HalFrame::Ack { id: 103, ack } => {
+                assert_eq!(ack.status, AckStatus::Ok);
+                assert!(
+                    !ack.persisted,
+                    "Live-USB Try / volatile Memory must honestly report persisted=false"
+                );
+                assert!(
+                    !guest3.exists(),
+                    "Live-USB Try must not create or touch guest_dir on disk"
+                );
+            }
+            other => panic!("expected ack 103, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

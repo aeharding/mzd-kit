@@ -4269,6 +4269,23 @@ else
     fail "Path A p3-persist (19f): missing boot-state.toml fell through to mount/remount,ro!"
 fi
 
+# P2-1: Failing `mzd-boot boot-state settle` MUST surface stderr diagnostics (never swallow silently!)
+printf 'schema = 1\n' > "${P3P_SET_LIVE}/mzd-boot/boot-state.toml"
+P3P_SET_ERR_BIN="${P3P_DIR}/mock-mzd-boot-err"
+cat > "$P3P_SET_ERR_BIN" << 'EOF'
+#!/bin/sh
+echo "mock-settle-io-error-detail" >&2
+exit 1
+EOF
+chmod 755 "$P3P_SET_ERR_BIN"
+P3P_SET_ERR_RC=0
+P3P_SET_ERR_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; settle_path_a_boot_state /dev/mmcblk0p3 '${P3P_DIR}/unused-settle' '${P3P_SET_ERR_BIN}' '${P3P_SET_LIVE}' '${P3P_SET_MOUNTS}'" 2>&1) || P3P_SET_ERR_RC=$?
+if [ "$P3P_SET_ERR_RC" -ne 0 ] && printf '%s\n' "$P3P_SET_ERR_OUT" | grep -Fq 'mock-settle-io-error-detail'; then
+    pass "Path A p3-persist (19f/P2-1): settle_path_a_boot_state surfaces mzd-boot stderr diagnostics on failure"
+else
+    fail "Path A p3-persist (19f/P2-1): settle_path_a_boot_state swallowed stderr (rc=${P3P_SET_ERR_RC} out=${P3P_SET_ERR_OUT})"
+fi
+
 # 19g. `settle-boot.sh` Live-USB Try zero-write refusal & `/init` Path A p3-persist + zero-write wiring
 P3P_CMD_TRY="${P3P_DIR}/cmdline-try"
 printf 'console=ttymxc1,115200 mzd_boot.live_usb=1\n' > "$P3P_CMD_TRY"
