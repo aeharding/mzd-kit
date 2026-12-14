@@ -6876,3 +6876,113 @@ fn manifest_two_stage_stage1_bin_and_stage2_overlay_must_be_paired() {
         "{err2}"
     );
 }
+
+#[test]
+fn pre_kexec_lvds_disarm_sequence_and_lvds_service_pause_guard() {
+    use mzd_carrier::kexec_stock::{
+        LVDS_BACKLIGHT_BLANK_CMD, LVDS_DESER_HDCP_OFF_CMD, LVDS_PRE_KEXEC_FRAME_GAP_MS,
+        LVDS_PRE_KEXEC_HDCP_OFF_PASSES, LVDS_SER_HDCP_OFF_CMD, LvdsServicePauseGuard,
+        STOCK_LVDS_SERVICE_COMM, discover_pids_by_comm, run_lvds_pre_kexec_disarm,
+    };
+    use mzd_carrier::platform::ProcessQuiesceOps;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // 1. Exact silicon-proven pre-kexec disarm bytes & 15 ms inter-frame timing (75 ms total):
+    //    PWM=0 -> (SER_HDCP_OFF -> DESER_HDCP_OFF) x 2
+    assert_eq!(LVDS_PRE_KEXEC_FRAME_GAP_MS, 15);
+    assert_eq!(LVDS_PRE_KEXEC_HDCP_OFF_PASSES, 2);
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let mut sleeps: Vec<u64> = Vec::new();
+    let ok = run_lvds_pre_kexec_disarm(
+        |f| {
+            frames.push(f.to_vec());
+            true
+        },
+        |ms| sleeps.push(ms),
+    );
+    assert!(ok);
+    assert_eq!(
+        frames,
+        vec![
+            LVDS_BACKLIGHT_BLANK_CMD.to_vec(),
+            LVDS_SER_HDCP_OFF_CMD.to_vec(),
+            LVDS_DESER_HDCP_OFF_CMD.to_vec(),
+            LVDS_SER_HDCP_OFF_CMD.to_vec(),
+            LVDS_DESER_HDCP_OFF_CMD.to_vec(),
+        ]
+    );
+    assert_eq!(sleeps, vec![15, 15, 15, 15, 15]);
+
+    // Fail-fast on UART write error
+    let mut err_frames = 0usize;
+    assert!(!run_lvds_pre_kexec_disarm(
+        |_| {
+            err_frames += 1;
+            err_frames < 2
+        },
+        |_| {}
+    ));
+    assert_eq!(err_frames, 2);
+
+    // 2. Fake /proc discovery & RAII SIGSTOP/SIGCONT guard (skips PID 1, self PID, other comms,
+    //    symlinks, and guards against PID reuse on Drop).
+    let tmp = TempDir::new("lvds-service-pause");
+    let fake_proc = tmp.path();
+    for (pid, comm, stat) in [
+        ("1", "lvds_service\n", "1 (lvds_service) S 0 0 0"),
+        ("42", "lvds_service\n", "42 (lvds_service) S 1 1 1"),
+        ("123", "lvds_service\n", "123 (lvds_service) T 1 1 1"),
+        ("456", "lvds_service\n", "456 (lvds_service) T 1 1 1"),
+        ("789", "opera\n", "789 (opera) S 1 1 1"),
+    ] {
+        let p = fake_proc.join(pid);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("comm"), comm).unwrap();
+        fs::write(p.join("stat"), stat).unwrap();
+    }
+    // Symlinked /proc/999/comm must be ignored fail-closed
+    #[cfg(unix)]
+    {
+        let p = fake_proc.join("999");
+        fs::create_dir_all(&p).unwrap();
+        std::os::unix::fs::symlink(fake_proc.join("123/comm"), p.join("comm")).unwrap();
+    }
+
+    assert_eq!(
+        discover_pids_by_comm(fake_proc, STOCK_LVDS_SERVICE_COMM, 42),
+        vec![123, 456]
+    );
+
+    #[derive(Clone, Default)]
+    struct MockOps {
+        stops: Rc<RefCell<Vec<u32>>>,
+        conts: Rc<RefCell<Vec<u32>>>,
+    }
+    impl ProcessQuiesceOps for MockOps {
+        fn sigstop(&mut self, pid: u32) -> Result<bool, std::io::Error> {
+            self.stops.borrow_mut().push(pid);
+            Ok(true)
+        }
+        fn sigcont(&mut self, pid: u32) {
+            self.conts.borrow_mut().push(pid);
+        }
+        fn sleep_ms(&mut self, _ms: u64) {}
+    }
+
+    let ops = MockOps::default();
+    let stops = Rc::clone(&ops.stops);
+    let conts = Rc::clone(&ops.conts);
+    {
+        let guard =
+            LvdsServicePauseGuard::pause_matching(fake_proc, STOCK_LVDS_SERVICE_COMM, 42, ops);
+        assert_eq!(guard.stopped_pids(), &[123, 456]);
+        assert_eq!(*stops.borrow(), vec![123, 456]);
+        assert!(conts.borrow().is_empty());
+
+        // Simulate PID 456 exiting & being reused by another process before Drop!
+        fs::write(fake_proc.join("456/comm"), "unrelated_proc\n").unwrap();
+    }
+    // Drop MUST resume only PID 123 (still lvds_service) and NEVER signal reused PID 456!
+    assert_eq!(*conts.borrow(), vec![123]);
+}

@@ -1001,7 +1001,7 @@ pub trait ProcessQuiesceOps {
 }
 
 #[cfg(target_os = "linux")]
-struct LinuxProcessQuiesceOps;
+pub(crate) struct LinuxProcessQuiesceOps;
 
 #[cfg(target_os = "linux")]
 impl ProcessQuiesceOps for LinuxProcessQuiesceOps {
@@ -1833,6 +1833,21 @@ impl ChainloadPlatform for LinuxPlatform {
             &self.cfg.proc_dir,
             &exclude_pids,
             LinuxProcessQuiesceOps,
+        );
+
+        // 1b. Pause Stock `74.00.324A`'s `lvds_service` (`SIGSTOP` -> RAII `SIGCONT` on error
+        //     rollback) and disarm BOTH MAX9259 (0x80) and MAX9260 (0x90) HDCP with PWM=0 over
+        //     `/dev/ttymxc0` BEFORE offlining CPUs or invoking `SYS_init_module(oc_kexec_jump.ko)`.
+        //     Covers BOTH warm-Stock `boot` (`Try`) AND `kexec-stock --via-kexec-module`
+        //     (`Install` / `Resume` / `Restore`) from a single choke point!
+        let _lvds_guard = crate::kexec_stock::LvdsServicePauseGuard::pause_matching(
+            &self.cfg.proc_dir,
+            crate::kexec_stock::STOCK_LVDS_SERVICE_COMM,
+            self_pid,
+            LinuxProcessQuiesceOps,
+        );
+        crate::kexec_stock::blank_lvds_backlight_with_stopped_count(
+            _lvds_guard.stopped_pids().len(),
         );
 
         // 2. Pin this thread strictly to CPU 0 BEFORE offlining secondary CPUs or invoking

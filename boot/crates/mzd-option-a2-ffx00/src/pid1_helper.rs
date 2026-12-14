@@ -907,27 +907,23 @@ pub const VIP_SPI_SPEED_HZ: u32 = 4_000_000;
 pub const VIP_SPI_MODE: u8 = 3;
 /// Renesas VIP SPI IRQ GPIO (`GPIO2_IO10`, falling-edge).
 pub const VIP_IRQ_GPIO: u32 = 42;
-/// External hardware watchdog kick GPIO (`GPIO3_IO20`, `DO_WDI`: `1 -> 300 us -> 0`).
-pub const HW_WDI_GPIO: u32 = 84;
-/// Stock 3.0.35 pre-exported sysfs GPIO link name for `HW_WDI_GPIO` (`gpio84`).
-pub const HW_WDI_ALIAS: &str = "Watchdog Interrupt";
-/// External hardware watchdog disable GPIO (`GPIO3_IO23`, `DO_WDI_DISABLE`: `1 = disabled`).
-pub const HW_WDI_DISABLE_GPIO: u32 = 87;
-/// Stock 3.0.35 pre-exported sysfs GPIO link name for `HW_WDI_DISABLE_GPIO` (`gpio87`).
-pub const HW_WDI_DISABLE_ALIAS: &str = "Watchdog Disable";
-/// Stock 3.0.35 USB Host1 hub VBUS enable GPIO (`GPIO3_IO31`, active-HIGH).
-pub const USB_HOST1_PWR_GPIO: u32 = 95;
-pub const USB_HOST1_PWR_ALIAS: &str = "DO_HOST1_PWR";
-/// Stock 3.0.35 USB OTG hub VBUS enable GPIO (`GPIO4_IO15`, active-HIGH).
-pub const USB_OTG_PWR_GPIO: u32 = 111;
-pub const USB_OTG_PWR_ALIAS: &str = "DO_OTG_PWR";
-/// MAX9259 LVDS serializer power-down release GPIO (`GPIO5_IO20`, active-HIGH), its ordered
-/// Stock `3.0.35` / Linux `7.x` `/sys/class/gpio/<name>` aliases (`LVDS Powerdown`,
-/// `DO_LVDS_PWRDWN`, `gpio148`), the shared post-export alias resolver, and the silicon-proven
-/// `100 ms` GMSL lock settle constant (single source of truth in `mzd-boot-menu::hw_linux`).
+/// Single-source Mazda Gen-1 Stock `3.0.35` / Linux `7.x` board GPIO definitions, post-export
+/// alias resolver, and silicon-proven `100 ms` GMSL lock settle constant (all owned by
+/// `mzd-boot-menu::hw_linux`).
 pub use mzd_boot_menu::hw_linux::{
-    LVDS_GMSL_SETTLE_MS, LVDS_PWRDWN_ALIASES, LVDS_PWRDWN_GPIO, set_lvds_pwrdwn_gpio,
+    HW_WDI_ALIASES, HW_WDI_DISABLE_ALIASES, HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, LVDS_GMSL_SETTLE_MS,
+    LVDS_PWRDWN_ALIASES, LVDS_PWRDWN_GPIO, USB_HOST1_PWR_ALIASES, USB_HOST1_PWR_GPIO,
+    USB_OTG_PWR_ALIASES, USB_OTG_PWR_GPIO, find_exported_sysfs_gpio_dir, set_lvds_pwrdwn_gpio,
+    set_sysfs_gpio_output, set_sysfs_gpio_output_at,
 };
+/// Stock `3.0.35` pre-exported sysfs GPIO link name for `HW_WDI_GPIO` (`gpio84`).
+pub const HW_WDI_ALIAS: &str = HW_WDI_ALIASES[0];
+/// Stock `3.0.35` pre-exported sysfs GPIO link name for `HW_WDI_DISABLE_GPIO` (`gpio87`).
+pub const HW_WDI_DISABLE_ALIAS: &str = HW_WDI_DISABLE_ALIASES[0];
+/// Stock `3.0.35` USB Host1 hub VBUS enable alias (`gpio95`).
+pub const USB_HOST1_PWR_ALIAS: &str = USB_HOST1_PWR_ALIASES[0];
+/// Stock `3.0.35` USB OTG hub VBUS enable alias (`gpio111`).
+pub const USB_OTG_PWR_ALIAS: &str = USB_OTG_PWR_ALIASES[0];
 /// Primary Stock `3.0.35` sysfs GPIO link name created when `148` is written to
 /// `/sys/class/gpio/export` (with a space; verified from `/jci/lvds/lvds_service`).
 pub const LVDS_PWRDWN_ALIAS: &str = LVDS_PWRDWN_ALIASES[0];
@@ -996,28 +992,6 @@ where
         }
     }
     true
-}
-
-/// Resolve a sysfs GPIO directory under `sys_gpio_root` (`/sys/class/gpio`), preferring Stock
-/// 3.0.35's pre-exported named alias (e.g. `Watchdog Interrupt`, `Watchdog Disable`,
-/// `DO_HOST1_PWR`, `DO_OTG_PWR`) before falling back to numeric `gpio<N>`.
-/// Returns `(dir_path, needs_export)`.
-pub fn resolve_sysfs_gpio_dir(
-    sys_gpio_root: &Path,
-    named_alias: Option<&str>,
-    gpio: u32,
-) -> (PathBuf, bool) {
-    if let Some(alias) = named_alias {
-        let named = sys_gpio_root.join(alias);
-        if named.join("value").exists() {
-            return (named, false);
-        }
-    }
-    let numeric = sys_gpio_root.join(format!("gpio{gpio}"));
-    if numeric.join("value").exists() {
-        return (numeric, false);
-    }
-    (numeric, true)
 }
 
 /// Return `true` when `cfg` needs `/dev/mmcblk0*` eMMC block devices in PID-1 (`PathAInstall`,
@@ -1830,23 +1804,26 @@ pub fn run_as_pid1() -> ! {
 pub(crate) mod linux_sys {
     use super::{
         DEFAULT_BOOT1_DEVICE, DiskGeometry, Fb0ProgressPresenter, FbProgressKind,
-        FlashHelperConfig, FlashHelperExecReport, HW_WDI_ALIAS, HW_WDI_DISABLE_ALIAS,
+        FlashHelperConfig, FlashHelperExecReport, HW_WDI_ALIASES, HW_WDI_DISABLE_ALIASES,
         HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_PWRDWN_RESET_PULSE_MS,
         LVDS_WAKE_PASSES, MIN_SCRATCH_FREE_BYTES, MzdBootPayloadSpec, OptionA2Error,
         PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions, ProgressEmitKind,
         ProgressEmitThrottle, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
         RELFS_BULK_RESTORE_MOUNT_OPTS, RecoveryOperation, RecoveryStage, RootfsSource,
-        ScratchMediaKind, ShrinkPolicy, SlotBootMode, SlotOsInstallSpec, USB_HOST1_PWR_ALIAS,
-        USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIAS, USB_OTG_PWR_GPIO,
+        ScratchMediaKind, ShrinkPolicy, SlotBootMode, SlotOsInstallSpec, USB_HOST1_PWR_ALIASES,
+        USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIASES, USB_OTG_PWR_GPIO,
         USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS, VIP_FRAME_LEN,
         VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ, VipKeepaliveStats, VipLinkMini,
         WriteSafetyAuth, blkpg, build_fsck_relfs_args, build_mkfs_ext4_args, build_mkfs_relfs_args,
         cpufreq_governor_supported, encode_lvds_brightness_cmd, execute_path_a_install_or_resume,
-        execute_path_a_uninstall_or_resume, load_recovery_journal, parse_elf_pt_interp,
-        probe_scratch_directory, resolve_ext4_module_paths, resolve_mmc_module_paths,
-        resolve_modules_dep_chain, resolve_relfs_module_paths, resolve_spidev_module_path,
-        resolve_sysfs_gpio_dir, resolve_under_root, run_lvds_wake_passes, set_lvds_pwrdwn_gpio,
-        validate_relfs_mount_opts, validate_vip_spi_dev,
+        execute_path_a_uninstall_or_resume, find_exported_sysfs_gpio_dir, load_recovery_journal,
+        parse_elf_pt_interp, probe_scratch_directory, resolve_ext4_module_paths,
+        resolve_mmc_module_paths, resolve_modules_dep_chain, resolve_relfs_module_paths,
+        resolve_spidev_module_path, resolve_under_root, run_lvds_wake_passes, set_lvds_pwrdwn_gpio,
+        set_sysfs_gpio_output, validate_relfs_mount_opts, validate_vip_spi_dev,
+    };
+    use mzd_boot_menu::hw_linux::{
+        SysfsDevKind, ensure_dev_node_major_minor, wait_dev_node_from_sysfs,
     };
     use std::ffi::{CString, c_char, c_int, c_long, c_ulong, c_void};
     use std::fs::{File, OpenOptions};
@@ -1861,9 +1838,6 @@ pub(crate) mod linux_sys {
 
     const O_RDWR: c_int = 2;
     const O_NOCTTY: c_int = 0o400;
-    const S_IFCHR: u32 = 0o020_000;
-    const S_IFBLK: u32 = 0o060_000;
-    const AT_FDCWD: c_int = -100;
     const EEXIST: i32 = 17;
     const LINUX_REBOOT_CMD_RESTART: c_int = 0x0123_4567;
     pub(crate) const MS_RDONLY: c_ulong = 0x0001;
@@ -1912,13 +1886,6 @@ pub(crate) mod linux_sys {
     #[cfg(target_arch = "aarch64")]
     const SYS_INIT_MODULE: c_long = 105;
 
-    #[cfg(target_arch = "arm")]
-    const SYS_MKNODAT: c_long = 324;
-    #[cfg(target_arch = "x86_64")]
-    const SYS_MKNODAT: c_long = 259;
-    #[cfg(target_arch = "aarch64")]
-    const SYS_MKNODAT: c_long = 33;
-
     #[repr(C)]
     struct PollFd {
         fd: c_int,
@@ -1965,12 +1932,6 @@ pub(crate) mod linux_sys {
     const F_GETFL: c_int = 3;
     const F_SETFL: c_int = 4;
     const O_NONBLOCK: c_int = 0o4000;
-
-    #[inline]
-    fn encode_linux_dev(major: u32, minor: u32) -> c_ulong {
-        let v = (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12);
-        v as c_ulong
-    }
 
     pub(crate) fn mount_fs(
         source: &str,
@@ -2019,65 +1980,25 @@ pub(crate) mod linux_sys {
         }
     }
 
-    fn mknod_dev(path: &CString, dev_kind: u32, major: u32, minor: u32) {
-        let mode: c_ulong = (dev_kind | 0o600) as c_ulong;
-        let dev = encode_linux_dev(major, minor);
-        // SAFETY: Valid AT_FDCWD + NUL-terminated path + kernel-encoded dev_t.
-        unsafe {
-            let _ = syscall(SYS_MKNODAT, AT_FDCWD as c_long, path.as_ptr(), mode, dev);
-        }
-    }
-
-    fn parse_sysfs_dev(sysfs_dev_path: &str) -> Option<(u32, u32)> {
-        let dev_txt = std::fs::read_to_string(sysfs_dev_path).ok()?;
-        let (maj_s, min_s) = dev_txt.trim().split_once(':')?;
-        Some((maj_s.parse::<u32>().ok()?, min_s.parse::<u32>().ok()?))
-    }
-
     pub(crate) fn wait_block_dev(
         dev_path: &Path,
         sysfs_dev_path: &str,
         attempts: usize,
         delay: Duration,
     ) -> bool {
-        use std::os::unix::fs::MetadataExt;
-
-        let cpath = dev_path.to_str().and_then(|s| CString::new(s).ok());
-        for _ in 0..attempts {
-            if let Some((maj, min)) = parse_sysfs_dev(sysfs_dev_path) {
-                let expected_dev = encode_linux_dev(maj, min) as u64;
-                match std::fs::symlink_metadata(dev_path) {
-                    Ok(m) => {
-                        if m.file_type().is_symlink() {
-                            return false;
-                        }
-                        if m.file_type().is_block_device() && m.rdev() == expected_dev {
-                            return true;
-                        }
-                        if m.file_type().is_block_device() {
-                            // Refresh stale CONFIG_DEVTMPFS=n node whose rdev drifted.
-                            let _ = std::fs::remove_file(dev_path);
-                        } else {
-                            return false;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return false,
-                }
-                if let Some(cp) = &cpath {
-                    mknod_dev(cp, S_IFBLK, maj, min);
-                    if let Ok(m) = std::fs::symlink_metadata(dev_path)
-                        && !m.file_type().is_symlink()
-                        && m.file_type().is_block_device()
-                        && m.rdev() == expected_dev
-                    {
-                        return true;
-                    }
-                }
+        match wait_dev_node_from_sysfs(
+            dev_path,
+            Path::new(sysfs_dev_path),
+            SysfsDevKind::Block,
+            attempts,
+            delay,
+        ) {
+            Ok(ready) => ready,
+            Err(e) => {
+                eprintln!("GL_FLASH_HELPER_DEV_ERR: {}: {e}", dev_path.display());
+                false
             }
-            std::thread::sleep(delay);
         }
-        false
     }
 
     pub(super) fn wait_char_dev(
@@ -2086,22 +2007,19 @@ pub(crate) mod linux_sys {
         attempts: usize,
         delay: Duration,
     ) -> bool {
-        let cpath = dev_path.to_str().and_then(|s| CString::new(s).ok());
-        for _ in 0..attempts {
-            if let Ok(m) = std::fs::symlink_metadata(dev_path) {
-                if m.file_type().is_symlink() {
-                    return false;
-                }
-                if m.file_type().is_char_device() {
-                    return true;
-                }
+        match wait_dev_node_from_sysfs(
+            dev_path,
+            Path::new(sysfs_dev_path),
+            SysfsDevKind::Char,
+            attempts,
+            delay,
+        ) {
+            Ok(ready) => ready,
+            Err(e) => {
+                eprintln!("GL_FLASH_HELPER_DEV_ERR: {}: {e}", dev_path.display());
+                false
             }
-            if let (Some(cp), Some((maj, min))) = (&cpath, parse_sysfs_dev(sysfs_dev_path)) {
-                mknod_dev(cp, S_IFCHR, maj, min);
-            }
-            std::thread::sleep(delay);
         }
-        false
     }
 
     fn is_fs_registered(fstype: &str) -> bool {
@@ -2508,12 +2426,6 @@ pub(crate) mod linux_sys {
 
     fn ensure_sd_block_node(dev: &str) -> bool {
         let p = Path::new(dev);
-        if let Ok(m) = std::fs::symlink_metadata(p)
-            && !m.file_type().is_symlink()
-            && m.file_type().is_block_device()
-        {
-            return true;
-        }
         let Some(name) = dev.strip_prefix("/dev/") else {
             return false;
         };
@@ -2534,21 +2446,16 @@ pub(crate) mod linux_sys {
         };
         for entry in rd.flatten() {
             let dir = entry.path();
-            let auth_def = dir.join("authorized_default");
-            if auth_def.exists()
-                && std::fs::read_to_string(&auth_def)
-                    .map(|s| s.trim() != "1")
-                    .unwrap_or(true)
-            {
-                let _ = std::fs::write(&auth_def, "1\n");
-            }
-            let auth = dir.join("authorized");
-            if auth.exists()
-                && std::fs::read_to_string(&auth)
-                    .map(|s| s.trim() != "1")
-                    .unwrap_or(true)
-            {
-                let _ = std::fs::write(&auth, "1\n");
+            for fname in ["authorized_default", "authorized"] {
+                let p = dir.join(fname);
+                if p.exists()
+                    && std::fs::read_to_string(&p)
+                        .map(|s| s.trim() != "1")
+                        .unwrap_or(true)
+                    && let Err(e) = std::fs::write(&p, "1\n")
+                {
+                    eprintln!("GL_FLASH_HELPER_USB_AUTH_WARN: {}: {e}", p.display());
+                }
             }
         }
     }
@@ -2583,14 +2490,23 @@ pub(crate) mod linux_sys {
     }
 
     pub(super) fn enable_usb_hub_power_best_effort() {
-        let h1 = setup_sysfs_gpio_out_named(Some(USB_HOST1_PWR_ALIAS), USB_HOST1_PWR_GPIO, true);
-        let otg = setup_sysfs_gpio_out_named(Some(USB_OTG_PWR_ALIAS), USB_OTG_PWR_GPIO, true);
-        authorize_usb_devices_best_effort();
-        println!(
-            "GL_FLASH_HELPER_USB_PWR: host1={} otg={}",
-            if h1.is_ok() { "ok" } else { "warn" },
-            if otg.is_ok() { "ok" } else { "warn" },
+        let fmt_res = |res: Result<PathBuf, String>, fallback: &str| match res {
+            Ok(dir) => {
+                let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or(fallback);
+                format!("ok({name})")
+            }
+            Err(e) => format!("warn({e})"),
+        };
+        let h1 = fmt_res(
+            set_sysfs_gpio_output(USB_HOST1_PWR_GPIO, &USB_HOST1_PWR_ALIASES, true),
+            "gpio95",
         );
+        let otg = fmt_res(
+            set_sysfs_gpio_output(USB_OTG_PWR_GPIO, &USB_OTG_PWR_ALIASES, true),
+            "gpio111",
+        );
+        authorize_usb_devices_best_effort();
+        println!("GL_FLASH_HELPER_USB_PWR: host1={h1} otg={otg}");
     }
 
     /// Best-effort MAX9259 LVDS wake (`gpio148` / `LVDS Powerdown` clean LOW->HIGH hardware reset
@@ -2626,13 +2542,16 @@ pub(crate) mod linux_sys {
             Duration::from_millis(20),
         );
 
-        let Ok(mut tty) = OpenOptions::new()
+        let mut tty = match OpenOptions::new()
             .write(true)
             .custom_flags(O_NOCTTY | crate::os_o_nofollow() | crate::os_o_cloexec())
             .open("/dev/ttymxc0")
-        else {
-            println!("GL_FLASH_HELPER_LVDS_WAKE: warn=open_ttymxc0");
-            return;
+        {
+            Ok(f) => f,
+            Err(e) => {
+                println!("GL_FLASH_HELPER_LVDS_WAKE: warn=open_ttymxc0({e})");
+                return;
+            }
         };
         let fd = tty.as_raw_fd();
         // SAFETY: Zeroed 36-byte Linux kernel `struct termios` matches ARM32/AArch64/x86_64 UAPI.
@@ -2694,11 +2613,14 @@ pub(crate) mod linux_sys {
                     let _ = unsafe { ioctl(fd, TCSETS, &tio) };
                 }
                 let blank = encode_lvds_brightness_cmd(0);
-                let ok = tty.write_all(&blank).is_ok();
+                let write_res = tty.write_all(&blank);
                 std::thread::sleep(Duration::from_millis(25));
-                if ok { "ok" } else { "warn=write" }
+                match write_res {
+                    Ok(()) => "ok".to_string(),
+                    Err(e) => format!("warn=write({e})"),
+                }
             }
-            Err(_) => "warn=open_ttymxc0",
+            Err(e) => format!("warn=open_ttymxc0({e})"),
         };
         // Drive `LVDS Powerdown` (`gpio148` = MAX9259 PWDNB) LOW while backlight is dark so
         // MAX9259 exits warm-Stock's latched HDCP encryption state before `/dev/fb0` modeset &
@@ -3722,31 +3644,6 @@ pub(crate) mod linux_sys {
         }
     }
 
-    fn setup_sysfs_gpio_out_named(
-        named_alias: Option<&str>,
-        gpio: u32,
-        high: bool,
-    ) -> std::io::Result<PathBuf> {
-        let (base, needs_export) =
-            resolve_sysfs_gpio_dir(Path::new("/sys/class/gpio"), named_alias, gpio);
-        if needs_export {
-            let _ = std::fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
-        }
-        if std::fs::write(
-            base.join("direction"),
-            if high { "high\n" } else { "low\n" },
-        )
-        .is_ok()
-        {
-            return Ok(base);
-        }
-        // Stock 3.0.35 pre-exports board GPIOs with `direction_may_change=0` (e.g.
-        // `/sys/class/gpio/Watchdog Disable`, `Watchdog Interrupt`, `DO_HOST1_PWR`, `DO_OTG_PWR`)
-        // so `direction` is absent/unwritable while `value` is directly writable!
-        std::fs::write(base.join("value"), if high { "1\n" } else { "0\n" })?;
-        Ok(base)
-    }
-
     fn kick_hw_wdi_dir(wdi_dir: &Path) -> std::io::Result<()> {
         let val_path = wdi_dir.join("value");
         std::fs::write(&val_path, "1\n")?;
@@ -3892,18 +3789,28 @@ pub(crate) mod linux_sys {
             // Belt-and-suspenders HW WDI safety: keep DO_WDI_DISABLE (`Watchdog Disable` / gpio87)
             // HIGH and pulse DO_WDI (`Watchdog Interrupt` / gpio84) every 400 ms alongside VIP SPI
             // 0x0030 heartbeats!
-            let _ =
-                setup_sysfs_gpio_out_named(Some(HW_WDI_DISABLE_ALIAS), HW_WDI_DISABLE_GPIO, true);
-            let wdi_dir = setup_sysfs_gpio_out_named(Some(HW_WDI_ALIAS), HW_WDI_GPIO, false)
-                .unwrap_or_else(|_| {
-                    resolve_sysfs_gpio_dir(
+            if let Err(e) =
+                set_sysfs_gpio_output(HW_WDI_DISABLE_GPIO, &HW_WDI_DISABLE_ALIASES, true)
+            {
+                eprintln!("GL_FLASH_HELPER_WDI_DISABLE_WARN: {e}");
+            }
+            let wdi_dir = set_sysfs_gpio_output(HW_WDI_GPIO, &HW_WDI_ALIASES, false)
+                .unwrap_or_else(|e| {
+                    eprintln!("GL_FLASH_HELPER_WDI_INIT_WARN: {e}");
+                    find_exported_sysfs_gpio_dir(
                         Path::new("/sys/class/gpio"),
-                        Some(HW_WDI_ALIAS),
+                        &HW_WDI_ALIASES,
                         HW_WDI_GPIO,
                     )
-                    .0
+                    .unwrap_or_else(|| PathBuf::from(format!("/sys/class/gpio/gpio{HW_WDI_GPIO}")))
                 });
-            let mut irq_gpio = setup_sysfs_gpio_falling_irq(VIP_IRQ_GPIO).ok();
+            let mut irq_gpio = match setup_sysfs_gpio_falling_irq(VIP_IRQ_GPIO) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    eprintln!("GL_FLASH_HELPER_VIP_IRQ_WARN: gpio{VIP_IRQ_GPIO}: {e}");
+                    None
+                }
+            };
 
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
@@ -4010,11 +3917,16 @@ pub(crate) mod linux_sys {
         let Ok(c_console) = CString::new("/dev/console") else {
             return;
         };
-        // SAFETY: NUL-terminated path, creates /dev/console (5,1) only if absent.
+        // SAFETY: NUL-terminated path; materializes /dev/console (5,1) via shared helper if absent.
         unsafe {
             let mut fd = open(c_console.as_ptr(), O_RDWR);
             if fd < 0 {
-                mknod_dev(&c_console, S_IFCHR, 5, 1);
+                let _ = ensure_dev_node_major_minor(
+                    Path::new("/dev/console"),
+                    SysfsDevKind::Char,
+                    5,
+                    1,
+                );
                 fd = open(c_console.as_ptr(), O_RDWR);
             }
             if fd >= 0 {

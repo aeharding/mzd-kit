@@ -3139,21 +3139,14 @@ if [ -n "$wdi_line" ] && [ -n "$p3_line" ] && [ "$wdi_line" -gt "$p3_line" ] \
     && grep -Fq 'tmpfs /var' "${INIT_DIR}/init" \
     && grep -Fq 'tmpfs /mnt' "${INIT_DIR}/init" \
     && grep -Fq 'mount --move /run /newroot/run' "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq 'maybe_run_pending_stock_pid1_helper' "${INIT_DIR}/init"; then
-    pass "Path A p3 (P0-1/P0-2): /init mounts ro-safe tmpfs, moves /run, defers WDI kicker, and wires PID-1 helper handoff"
+    && ! grep -Fq 'maybe_run_pending_stock_pid1_helper' "${INIT_DIR}/init" \
+    && ! grep -Fq 'maybe_run_pending_stock_pid1_helper' "${INIT_DIR}/lib-runtime.sh"; then
+    pass "Path A p3 (#37 PR-4): /init mounts ro-safe tmpfs, moves /run, defers WDI kicker, and retired legacy pending-pid1 juggling"
 else
-    fail "Path A p3 (P0-1/P0-2): /init missing ro-safe tmpfs, /run move, deferred WDI kicker (wdi=$wdi_line p3=$p3_line), or PID-1 helper handoff"
+    fail "Path A p3 (#37 PR-4): /init missing ro-safe tmpfs, /run move, deferred WDI kicker (wdi=$wdi_line p3=$p3_line), or legacy pending-pid1 juggling still present"
 fi
 
-# 10. P0-2 / P1-2: maybe_run_pending_stock_pid1_helper is 0 ms no-op on internal Direct-IBC Fast-Boot,
-#     while ensure_direct_ibc_cmdline guarantees direct_ibc=1 and strips transient Live-USB flags.
-printf 'greenlight.direct_ibc=1\n' > "${P3_SR_DIR}/cmdline-ibc"
-if sh -c ". '${INIT_DIR}/lib-runtime.sh'; maybe_run_pending_stock_pid1_helper '${P3_SR_DIR}/cmdline-ibc' '${P3_SR_DIR}/empty-dev' '${P3_SR_DIR}/mnt' '/bin/false' '/bin/false' '${P3_SR_DIR}/run-empty'"; then
-    pass "Path A p3 (P0-2): maybe_run_pending_stock_pid1_helper is 0 ms no-op on Direct-IBC Fast-Boot"
-else
-    fail "Path A p3 (P0-2): maybe_run_pending_stock_pid1_helper failed on Direct-IBC Fast-Boot"
-fi
-
+# 10. P1-2: ensure_direct_ibc_cmdline guarantees direct_ibc=1 and strips transient Live-USB flags.
 norm_cl=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; ensure_direct_ibc_cmdline 'console=ttymxc1,115200 mzd_boot.live_usb=1 mzd_boot.stock_pid1=1'")
 assert_eq "$norm_cl" "console=ttymxc1,115200 mzd.direct_ibc=1" "Path A p3 (P1-2): ensure_direct_ibc_cmdline strips live flags and appends mzd.direct_ibc=1"
 norm_cl2=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; ensure_direct_ibc_cmdline 'greenlight.direct_ibc=1 mzd.bench=1'")
@@ -3161,7 +3154,7 @@ assert_eq "$norm_cl2" "greenlight.direct_ibc=1 mzd.bench=1" "Path A p3 (P1-2): e
 
 # 11. Path A BusyBox applet guarantees: build-base-image.sh must stage & fail-closed verify
 #     switch_root and sha256sum symlinks, and lib-runtime.sh must guard switch_root before
-#     mount --move, move /run before /dev, and prefer /bin/busybox switch_root / sha256sum fallback.
+#     mount --move, move /run before /dev, and prefer /bin/busybox switch_root fallback.
 BUILD_IMG_SH="${REPO_DIR}/bsp/scripts/build-base-image.sh"
 bb_loop=$(sed -n '/for app in sh ash/,/ln -sf busybox "\$STAGE\/bin\/\$app"/p' "$BUILD_IMG_SH")
 sr_run_line=$(grep -n 'mount --move /run /newroot/run' "${INIT_DIR}/lib-runtime.sh" | head -n 1 | cut -d: -f1)
@@ -3171,7 +3164,6 @@ if printf '%s\n' "$bb_loop" | grep -Eq '(^|[[:space:]])switch_root([[:space:]]|;
     && grep -Fq 'REQ_APPLETS_PYEOF' "$BUILD_IMG_SH" \
     && grep -Fq 'exec /bin/busybox switch_root /newroot "$p3_init"' "${INIT_DIR}/lib-runtime.sh" \
     && grep -Fq 'PATH_A_DISPATCH_FAIL: switch_root unavailable' "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq '/bin/busybox sha256sum' "${INIT_DIR}/lib-runtime.sh" \
     && [ -n "$sr_run_line" ] && [ -n "$sr_dev_line" ] && [ "$sr_run_line" -lt "$sr_dev_line" ]; then
     pass "Path A p3: BusyBox stages & verifies switch_root + sha256sum and lib-runtime.sh guards exec switch_root cleanly"
 else
@@ -3254,81 +3246,13 @@ else
     fail "Bookworm sysroot: inner docker bash -c script contains embedded single quotes or fails bash -n"
 fi
 
-# 13. P0 fast PID-1 handoff: pre-verified KERNEL_DTB_SHA256 & INITRAMFS_SHA256 skip redundant
-#     BusyBox sha256sum passes (~2-3 s saved under warm-Stock active-mode ~7 s VIP WDT!), while
-#     omitting them cleanly falls back to sha256sum.
-P0_DIR="${TMP_ROOT}/p0-fast-pid1"
-P0_USB="${P0_DIR}/usb"
-P0_LOG="${P0_DIR}/carrier.log"
-P0_SHA_CALLED="${P0_DIR}/sha-called"
-mkdir -p "${P0_USB}/MZD_RECOVERY" "${P0_DIR}/run"
-printf 'mzd_boot.stock_pid1=1\n' > "${P0_DIR}/cmdline"
-printf 'TOOB_STOCK_BYTES' > "${P0_USB}/MZD_RECOVERY/stock-ffx00.bin"
-printf 'SPLICED_KERNEL_DTB' > "${P0_USB}/MZD_RECOVERY/install-zImage.dtb"
-printf 'RAW_KERNEL' > "${P0_USB}/zImage"
-printf 'RAW_DTB' > "${P0_USB}/cmu.dtb"
-printf 'SLIM_MZD_BOOT_INITRAMFS' > "${P0_USB}/mzd-boot-initramfs.cpio.zst"
-printf 'USTAR_ROOTFS' > "${P0_USB}/rootfs.tar"
-printf 'BIN' > "${P0_DIR}/option-a2-ffx00"
-cat > "${P0_DIR}/mock-carrier" << EOF
-#!/bin/sh
-printf '%s\n' "\$*" > "${P0_LOG}"
-exit 0
-EOF
-chmod +x "${P0_DIR}/mock-carrier"
-P0_K_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-P0_IR_SHA="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-cat > "${P0_USB}/MZD_RECOVERY/pending-pid1.env" << EOF
-ACTION=path-a-install
-OS_NAME=Greenlight
-OS_VERSION=0.5.0
-ROOTFS_REL=rootfs.tar
-KERNEL_DTB_REL=MZD_RECOVERY/install-zImage.dtb
-KERNEL_DTB_SHA256=${P0_K_SHA}
-KERNEL_REL=zImage
-DTB_REL=cmu.dtb
-INITRAMFS_REL=mzd-boot-initramfs.cpio.zst
-INITRAMFS_SHA256=${P0_IR_SHA}
-CMDLINE=console=ttymxc1,115200
-STOCK_IMG_REL=MZD_RECOVERY/stock-ffx00.bin
-EOF
-rm -f "$P0_LOG" "$P0_SHA_CALLED"
-if MZD_PID1_USB_DIR_MODE=1 sh -c "
-    sha256sum() { : > '${P0_SHA_CALLED}'; return 1; }
-    . '${INIT_DIR}/lib-runtime.sh'
-    maybe_run_pending_stock_pid1_helper '${P0_DIR}/cmdline' '${P0_DIR}/dev' '${P0_USB}' '${P0_DIR}/mock-carrier' '${P0_DIR}/option-a2-ffx00' '${P0_DIR}/run'
-" >/dev/null 2>&1 \
-    && [ ! -e "$P0_SHA_CALLED" ] \
-    && grep -Fq -- "--expected-kernel-sha256 ${P0_K_SHA}" "$P0_LOG" \
-    && grep -Fq -- "--expected-initramfs-sha256 ${P0_IR_SHA}" "$P0_LOG"; then
-    pass "Path A P0: pre-verified KERNEL_DTB_SHA256 + INITRAMFS_SHA256 skip redundant shell sha256sum"
+# 13. #37 PR-4: legacy Linux 7 <-> Stock 3.0.35 `pending-pid1.env` juggling is permanently retired
+#     (Pure-Stock-3.0.35 Stage 2 boots directly from Stock 3.0.35 via `oc_kexec_jump.ko`).
+if ! grep -Fq 'pending-pid1.env' "${INIT_DIR}/lib-runtime.sh" \
+    && ! grep -Fq 'PID1_HANDOFF_' "${INIT_DIR}/lib-runtime.sh"; then
+    pass "#37 PR-4: legacy pending-pid1.env Linux 7 <-> Stock 3.0.35 juggling retired from lib-runtime.sh"
 else
-    fail "Path A P0: fast pending-pid1.env digest reuse failed (sha_called=$([ -e "$P0_SHA_CALLED" ] && echo yes || echo no) log=$(cat "$P0_LOG" 2>/dev/null || echo none))"
-fi
-
-# Fallback when digests are omitted -> invokes sha256sum cleanly.
-cat > "${P0_USB}/MZD_RECOVERY/pending-pid1.env" << 'EOF'
-ACTION=path-a-install
-OS_NAME=Greenlight
-ROOTFS_REL=rootfs.tar
-KERNEL_DTB_REL=MZD_RECOVERY/install-zImage.dtb
-KERNEL_REL=zImage
-DTB_REL=cmu.dtb
-INITRAMFS_REL=mzd-boot-initramfs.cpio.zst
-CMDLINE=console=ttymxc1,115200
-STOCK_IMG_REL=MZD_RECOVERY/stock-ffx00.bin
-EOF
-rm -f "$P0_LOG" "$P0_SHA_CALLED"
-if MZD_PID1_USB_DIR_MODE=1 sh -c "
-    sha256sum() { : > '${P0_SHA_CALLED}'; printf 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  %s\n' \"\$1\"; }
-    . '${INIT_DIR}/lib-runtime.sh'
-    maybe_run_pending_stock_pid1_helper '${P0_DIR}/cmdline' '${P0_DIR}/dev' '${P0_USB}' '${P0_DIR}/mock-carrier' '${P0_DIR}/option-a2-ffx00' '${P0_DIR}/run'
-" >/dev/null 2>&1 \
-    && [ -e "$P0_SHA_CALLED" ] \
-    && grep -Fq -- "--expected-kernel-sha256 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" "$P0_LOG"; then
-    pass "Path A P0: omitting pending-pid1.env digests falls back to sha256sum cleanly"
-else
-    fail "Path A P0: fallback sha256sum failed when pending-pid1.env omits digests"
+    fail "#37 PR-4: stale pending-pid1.env juggling references remain in lib-runtime.sh"
 fi
 
 # 14. P1: init & supervise.sh pass --stock-backup /run/mzd-boot/ffx00-stock.bin to mzdd
@@ -3387,17 +3311,6 @@ printf 'console=ttymxc1,115200 mzd_boot.live_usb=1 mzd_boot.confirm_install=1\n'
 ci_stripped=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; ensure_direct_ibc_cmdline 'console=ttymxc1,115200 mzd_boot.confirm_install=1 mzd_boot.live_usb=1'")
 assert_eq "$ci_stripped" "console=ttymxc1,115200 mzd.direct_ibc=1" \
     "Reboot-to-mzd-boot: ensure_direct_ibc_cmdline strips mzd_boot.confirm_install=1"
-
-# 15b. `maybe_run_pending_stock_pid1_helper` returns 0 immediately on `mzd_boot.confirm_install=1`
-rm -f "$P0_LOG"
-printf 'ACTION=path-a-install\n' > "${P0_USB}/MZD_RECOVERY/pending-pid1.env"
-if MZD_PID1_USB_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; maybe_run_pending_stock_pid1_helper '${NA_DIR}/cmd-ci' '${P0_DIR}/dev' '${P0_USB}' '${P0_DIR}/mock-carrier' '${P0_DIR}/option-a2-ffx00' '${NA_DIR}/run'" \
-    && [ ! -e "$P0_LOG" ] && [ -f "${P0_USB}/MZD_RECOVERY/pending-pid1.env" ]; then
-    pass "Reboot-to-mzd-boot: confirm_install=1 skips pending-pid1 scan in 0 ms"
-else
-    fail "Reboot-to-mzd-boot: confirm_install=1 unexpectedly ran pending-pid1 helper"
-fi
-rm -f "${P0_USB}/MZD_RECOVERY/pending-pid1.env"
 
 # 15c. `mzd_boot.confirm_install=1` skips `--check-trigger`, launches `--initial-screen confirm-install`, and clears MZD_LIVE_USB_BOOT when p3 exists
 rm -f "$NA_LOG" "$NA_EXISTED" "${NA_DIR}/run/menu-ran"

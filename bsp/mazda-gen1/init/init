@@ -233,8 +233,6 @@ if [ -n "$MZD_DRM_NODE" ]; then
     export MZD_DRM_DEVICE="$MZD_DRM_NODE"
 fi
 MZD_STOCK_TOOB=$(resolve_stock_toob_path /lib/stock/ffx00-stock.bin /run/mzd-boot/ffx00-stock.bin || true)
-# 0b-1. One-shot Stock OEM -> PID-1 Flash-Helper handoff (0 ms no-op on internal Fast-Boot).
-maybe_run_pending_stock_pid1_helper /proc/cmdline /dev /mnt/pid1-usb /bin/mzd-carrier /bin/option-a2-ffx00 /run/mzd-boot
 # Resolve active Path A writable OS/persist ext4 partition: prefers `/dev/mmcblk0p4` on
 # two-stage 4-partition MBR (where `p3` is 16 MiB kernel-RO Stage 2), falling back seamlessly
 # to `/dev/mmcblk0p3` on legacy 3-partition Path A installs. On Stage 1 (`#38`) cold boots,

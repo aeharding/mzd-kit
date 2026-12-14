@@ -1320,32 +1320,6 @@ extract_mzf1_factory_sector0() {
     return 1
 }
 
-# Normalize internal `/dev/ffx00` `type=2` cmdline: strip transient Live-USB/PID-1 flags and
-# guarantee `mzd.direct_ibc=1` or `greenlight.direct_ibc=1` (P1-2 Trap B).
-ensure_direct_ibc_cmdline() {
-    edc_out=""
-    edc_has_ibc=0
-    for edc_tok in $1; do
-        case "$edc_tok" in
-            mzd_boot.live_usb=1|mzd_boot.stock_pid1=1|mzd_boot.skip_p3=1|mzd_boot.confirm_install=1) continue ;;
-            mzd.direct_ibc=1|greenlight.direct_ibc=1) edc_has_ibc=1 ;;
-        esac
-        if [ -n "$edc_out" ]; then
-            edc_out="${edc_out} ${edc_tok}"
-        else
-            edc_out="$edc_tok"
-        fi
-    done
-    if [ "$edc_has_ibc" -eq 0 ]; then
-        if [ -n "$edc_out" ]; then
-            edc_out="${edc_out} mzd.direct_ibc=1"
-        else
-            edc_out="mzd.direct_ibc=1"
-        fi
-    fi
-    printf '%s\n' "$edc_out"
-}
-
 # Clear/settle any stale unsettled or exhausted `cmu-boot.state` on explicit interactive user
 # clicks (`Try` / `Install` / `Resume`) so an already-poisoned USB stick recovers automatically.
 reset_stale_bootloop_state_if_present() {
@@ -1623,7 +1597,7 @@ stage_direct_stage2_handoff_and_kexec() {
 }
 
 # Snapshot read-only Stock 3.0.35 sectors 0..=7,783 onto USB (`MZD_RECOVERY/stock-ffx00.bin`,
-# ZERO car flash writes, zero `journal.toml`, zero `pending-pid1.env`) and jump cleanly via
+# ZERO car flash writes, zero `journal.toml`) and jump cleanly via
 # `mzd-carrier boot --extra-cmdline mzd_boot.confirm_install=1` straight into standalone
 # `mzd-boot`'s `Install <Name>?` confirm screen (~2.5 s, VIP SPI heartbeats owned by `mzd-boot`).
 stage_confirm_install_handoff_and_kexec() {
@@ -1751,178 +1725,6 @@ stage_confirm_install_handoff_and_kexec() {
     flush_usb_log
     [ "$USE_ROOT" -eq 0 ] && sync 2>/dev/null || true
     "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR" --no-bootloop-track --extra-cmdline "mzd_boot.confirm_install=1"
-}
-
-# Stage a one-shot Stock OEM -> Stock 3.0.35 PID-1 Flash-Helper handoff on the USB stick
-# (`MZD_RECOVERY/pending-pid1.env` + read-only Stock 0..=7,783 snapshot) and jump cleanly via
-# `mzd-carrier boot --extra-cmdline mzd_boot.stock_pid1=1` so Path A `mmcblk0p1` shrink / restore
-# executes completely outside Stock JCI/`sm`/`gracenote_server` (P0-2; zero car flash writes before
-# PID-1 takes over!).
-stage_pid1_helper_handoff_and_kexec() {
-    h_act="$1"
-    h_k_spliced="${2:-}"
-    if [ ! -x "$WORK_DIR/mzd-carrier" ] || [ -L "$WORK_DIR/mzd-carrier" ]; then
-        return 1
-    fi
-    if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && mount_has_opt "$USB_DIR" "ro"; then
-        if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
-            USB_TRY_REMOUNTED=1
-        else
-            log_msg "OEM_PID1_HANDOFF_ABORT: usb_remount_rw_failed"
-            return 15
-        fi
-    fi
-
-    if [ -z "$FFX00_DEV" ] || [ ! -e "$FFX00_DEV" ]; then
-        log_msg "OEM_PID1_HANDOFF_ABORT: missing_ffx00_dev"
-        return 1
-    fi
-    h_rec="${USB_DIR}/MZD_RECOVERY"
-    if [ -L "$h_rec" ]; then
-        log_msg "OEM_PID1_HANDOFF_ABORT: symlink_recovery_dir"
-        return 1
-    fi
-    mkdir -p "$h_rec" 2>/dev/null || { log_msg "OEM_PID1_HANDOFF_ABORT: mkdir_recovery_failed"; return 1; }
-
-    # Read-only snapshot of THIS car's Stock 3.0.35 sectors 0..=7,783 (3,985,408 B; 0 car writes)
-    # staged in RAM first so Resume on a dirty FAT32 stick reuses an already-verified USB
-    # `stock-ffx00.bin` in place with ZERO cluster frees/truncation!
-    h_stock_dst="${h_rec}/stock-ffx00.bin"
-    h_stock_ram="${WORK_DIR}/pid1-stock-ffx00.ram.bin"
-    if [ -L "$h_stock_dst" ]; then
-        log_msg "OEM_PID1_HANDOFF_ABORT: symlink_stock_dst"
-        return 1
-    fi
-    rm -f "$h_stock_ram" 2>/dev/null || true
-    dd if="$FFX00_DEV" of="$h_stock_ram" bs=512 count=7784 2>/dev/null || {
-        rm -f "$h_stock_ram" 2>/dev/null || true
-        log_msg "OEM_PID1_HANDOFF_ABORT: read_ffx00_stock_failed"
-        return 1
-    }
-    h_stock_sz=$(file_size_bytes "$h_stock_ram")
-    case "$h_stock_sz" in
-        ""|*[!0-9]*) h_stock_sz=0 ;;
-    esac
-    if [ "$USE_ROOT" -eq 0 ] && [ "$h_stock_sz" -ne 3985408 ]; then
-        rm -f "$h_stock_ram" 2>/dev/null || true
-        log_msg "OEM_PID1_HANDOFF_ABORT: truncated_ffx00_snapshot=${h_stock_sz}"
-        return 1
-    elif [ "$h_stock_sz" -lt 512 ]; then
-        rm -f "$h_stock_ram" 2>/dev/null || true
-        log_msg "OEM_PID1_HANDOFF_ABORT: truncated_ffx00_snapshot=${h_stock_sz}"
-        return 1
-    fi
-    # If Sector 0 already points to mzd-boot (e.g. uninstall resume), splice verified factory
-    # Sector 0 from (1) MZD_RECOVERY/ffx00-sector0.bin, (2) boot1 MZF1 anchor, or
-    # (3) USB factory-sector0.bin — failing closed BEFORE kexec if none is valid (P2-2).
-    h_insp=$("$WORK_DIR/option-a2-ffx00" inspect --target "$FFX00_DEV" 2>&1 || true)
-    if ! printf '%s\n' "$h_insp" | awk '
-        /end_excl=/ {
-            has_e = 1; s = $0; sub(/.*end_excl=/, "", s); sub(/[^0-9].*/, "", s)
-            if (s == "" || (s + 0) > 7789) bad = 1
-        }
-        END { exit((has_e && !bad) ? 0 : 1) }
-    '; then
-        h_s0=""
-        if [ -f "${h_rec}/ffx00-sector0.bin" ] && [ ! -L "${h_rec}/ffx00-sector0.bin" ] \
-            && [ "$(file_size_bytes "${h_rec}/ffx00-sector0.bin")" = "512" ]; then
-            h_s0_magic=$(dd if="${h_rec}/ffx00-sector0.bin" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
-            [ "$h_s0_magic" = "544f4f42" ] && h_s0="${h_rec}/ffx00-sector0.bin"
-        fi
-        if [ -z "$h_s0" ] && extract_mzf1_factory_sector0 "$BOOT1_DEV" "$WORK_DIR/handoff-mzf1-s0.bin"; then
-            h_s0="$WORK_DIR/handoff-mzf1-s0.bin"
-        fi
-        if [ -z "$h_s0" ] && [ -f "${USB_DIR}/factory-sector0.bin" ] && [ ! -L "${USB_DIR}/factory-sector0.bin" ] \
-            && [ "$(file_size_bytes "${USB_DIR}/factory-sector0.bin")" = "512" ]; then
-            h_s0_magic=$(dd if="${USB_DIR}/factory-sector0.bin" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
-            [ "$h_s0_magic" = "544f4f42" ] && h_s0="${USB_DIR}/factory-sector0.bin"
-        fi
-        if [ -z "$h_s0" ]; then
-            rm -f "$h_stock_ram" 2>/dev/null || true
-            log_msg "OEM_PID1_HANDOFF_ABORT: missing_factory_sector0_for_non_stock_ffx00"
-            return 1
-        fi
-        dd if="$h_s0" of="$h_stock_ram" bs=512 count=1 conv=notrunc 2>/dev/null || {
-            rm -f "$h_stock_ram" 2>/dev/null || true
-            log_msg "OEM_PID1_HANDOFF_ABORT: splice_factory_sector0_failed"
-            return 1
-        }
-    fi
-    h_stock_magic=$(dd if="$h_stock_ram" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
-    if [ "$h_stock_magic" != "544f4f42" ]; then
-        rm -f "$h_stock_ram" 2>/dev/null || true
-        log_msg "OEM_PID1_HANDOFF_ABORT: invalid_stock_snapshot_magic=${h_stock_magic}"
-        return 1
-    fi
-    if ! stage_file_reuse_if_matching "$h_stock_ram" "$h_stock_dst" "stock-ffx00.bin"; then
-        rm -f "$h_stock_ram" 2>/dev/null || true
-        log_msg "OEM_PID1_HANDOFF_ABORT: stage_stock_snapshot_failed"
-        return 1
-    fi
-    rm -f "$h_stock_ram" 2>/dev/null || true
-
-    h_kdtb_rel=""
-    h_kdtb_sha=""
-    if [ "$h_act" = "path-a-install" ] && [ -n "$h_k_spliced" ] && [ -f "$h_k_spliced" ]; then
-        if ! stage_file_reuse_if_matching "$h_k_spliced" "${h_rec}/install-zImage.dtb" "install-zImage.dtb"; then
-            log_msg "OEM_PID1_HANDOFF_ABORT: stage_kernel_dtb_failed"
-            return 1
-        fi
-        h_kdtb_rel="MZD_RECOVERY/install-zImage.dtb"
-        cand_k_sha=$(compute_sha256 "${h_rec}/install-zImage.dtb" 2>/dev/null | tr 'A-F' 'a-f' || true)
-        case "$cand_k_sha" in
-            *[!0-9a-f]*|"") ;;
-            *) [ "${#cand_k_sha}" -eq 64 ] && h_kdtb_sha="$cand_k_sha" ;;
-        esac
-    fi
-
-    h_rf_rel=""
-    case "$PATH_A_ROOTFS" in
-        "${USB_DIR}/"*) h_rf_rel="${PATH_A_ROOTFS#${USB_DIR}/}" ;;
-    esac
-
-    h_eff_cmd=$(ensure_direct_ibc_cmdline "$CMDLINE_VAL")
-
-    h_env="${h_rec}/pending-pid1.env"
-    h_env_ram="${WORK_DIR}/pending-pid1.env.ram"
-    if [ -L "$h_env" ]; then
-        log_msg "OEM_PID1_HANDOFF_ABORT: symlink_pending_env"
-        return 1
-    fi
-    rm -f "$h_env_ram" 2>/dev/null || true
-    {
-        printf 'ACTION=%s\n' "$h_act"
-        printf 'OS_NAME=%s\n' "$CLEAN_NAME"
-        if [ -n "$CLEAN_VER" ]; then printf 'OS_VERSION=%s\n' "$CLEAN_VER"; fi
-        if [ -n "$h_rf_rel" ]; then printf 'ROOTFS_REL=%s\n' "$h_rf_rel"; fi
-        if [ "$PATH_A_ROOTFS_IS_TAR" -eq 1 ] && [ -n "$PATH_A_ROOTFS_SHA256" ]; then
-            printf 'ROOTFS_SHA256=%s\n' "$PATH_A_ROOTFS_SHA256"
-        fi
-        if [ -n "$h_kdtb_rel" ]; then printf 'KERNEL_DTB_REL=%s\n' "$h_kdtb_rel"; fi
-        if [ -n "$h_kdtb_sha" ]; then printf 'KERNEL_DTB_SHA256=%s\n' "$h_kdtb_sha"; fi
-        if [ -n "$KERNEL_REL" ]; then printf 'KERNEL_REL=%s\n' "$KERNEL_REL"; fi
-        if [ -n "$DTB_REL" ]; then printf 'DTB_REL=%s\n' "$DTB_REL"; fi
-        if [ -n "$INSTALL_INITRAMFS_REL" ]; then printf 'INITRAMFS_REL=%s\n' "$INSTALL_INITRAMFS_REL"; fi
-        if [ -n "$INSTALL_INITRAMFS_SHA256" ]; then printf 'INITRAMFS_SHA256=%s\n' "$INSTALL_INITRAMFS_SHA256"; fi
-        if [ -n "$h_eff_cmd" ]; then printf 'CMDLINE=%s\n' "$h_eff_cmd"; fi
-        printf 'STOCK_IMG_REL=MZD_RECOVERY/stock-ffx00.bin\n'
-    } > "$h_env_ram" || {
-        rm -f "$h_env_ram" 2>/dev/null || true
-        log_msg "OEM_PID1_HANDOFF_ABORT: write_pending_env_failed"
-        return 1
-    }
-    if ! stage_file_reuse_if_matching "$h_env_ram" "$h_env" "pending-pid1.env"; then
-        rm -f "$h_env_ram" 2>/dev/null || true
-        log_msg "OEM_PID1_HANDOFF_ABORT: write_pending_env_failed"
-        return 1
-    fi
-    rm -f "$h_env_ram" 2>/dev/null || true
-
-    reset_stale_bootloop_state_if_present "$USB_DIR"
-    log_msg "OEM_PID1_HANDOFF_EXEC: action=${h_act} carrier=mzd-carrier"
-    flush_usb_log
-    [ "$USE_ROOT" -eq 0 ] && sync 2>/dev/null || true
-    "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR" --no-bootloop-track --extra-cmdline "mzd_boot.stock_pid1=1"
 }
 
 # Validate ARM zImage header (`0x016f2818` at offset 0x24) & FDT magic (`0xd00dfeed`),
@@ -2076,47 +1878,6 @@ case "$CHOICE" in
         fi
         cp -f "$OPTION_A2_SRC" "$WORK_DIR/option-a2-ffx00"
         chmod 700 "$WORK_DIR/option-a2-ffx00"
-
-        # P0-2: On live Stock 74.00.324A (`USE_ROOT=0`), `gracenote_server` holds open FDs on
-        # `/tmp/mnt/resources` with `sm.conf:234 reset_board="yes"`. Route Path A resume through
-        # Stock 3.0.35 PID-1 Flash-Helper via `mzd-carrier boot` whenever the USB carries the
-        # chainloader bundle (scratch-only uninstall sticks fall back cleanly below).
-        if { [ "$USE_ROOT" -eq 0 ] || [ "${MZD_OEM_PID1_HANDOFF:-0}" = "1" ]; } \
-            && [ -x "$WORK_DIR/mzd-carrier" ]; then
-            if [ "$RESUME_OP" = "uninstall" ]; then
-                if stage_pid1_helper_handoff_and_kexec "path-a-uninstall" ""; then
-                    log_msg "OEM_PROMPT_DONE: action=resume op=uninstall mode=pid1-handoff status=ok"
-                    exit 0
-                else
-                    hrc=$?
-                    log_msg "OEM_PROMPT_DONE: action=resume op=uninstall mode=pid1-handoff status=error rc=${hrc}"
-                    report_prompt_error "$hrc" "Action did not finish" "$(describe_carrier_error_message "$hrc")"
-                    exit "$hrc"
-                fi
-            else
-                for r_rel in "$KERNEL_REL" "$DTB_REL" "$INSTALL_INITRAMFS_REL"; do
-                    case "$r_rel" in
-                        ""|/*|*..*) log_msg "OEM_RESUME_ABORT: invalid_payload_rel"; exit 1 ;;
-                    esac
-                done
-                K_SRC="${USB_DIR}/${KERNEL_REL}"
-                D_SRC="${USB_DIR}/${DTB_REL}"
-                INSTALL_KERNEL="$WORK_DIR/install-zImage.dtb"
-                if ! prepare_install_kernel_dtb "$K_SRC" "$D_SRC" "$INSTALL_KERNEL"; then
-                    log_msg "OEM_RESUME_ABORT: kernel_dtb_splice_failed"
-                    exit 1
-                fi
-                if stage_pid1_helper_handoff_and_kexec "path-a-install" "$INSTALL_KERNEL"; then
-                    log_msg "OEM_PROMPT_DONE: action=resume op=install mode=pid1-handoff status=ok"
-                    exit 0
-                else
-                    hrc=$?
-                    log_msg "OEM_PROMPT_DONE: action=resume op=install mode=pid1-handoff status=error rc=${hrc}"
-                    report_prompt_error "$hrc" "Action did not finish" "$(describe_carrier_error_message "$hrc")"
-                    exit "$hrc"
-                fi
-            fi
-        fi
 
         # Remount RO USB RW so option-a2-ffx00 can advance MZD_RECOVERY/journal.toml & clean up on completion.
         if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && mount_has_opt "$USB_DIR" "ro"; then

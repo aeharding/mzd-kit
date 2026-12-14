@@ -43,7 +43,22 @@ pub const VIP_SPI_MODE: u8 = 3;
 pub const VIP_FRAME_LEN: usize = 20;
 pub const VIP_IRQ_GPIO: u32 = 42;
 pub const REVERSE_GPIO: u32 = 43;
+/// External hardware watchdog kick GPIO (`GPIO3_IO20`, `DO_WDI`: `1 -> 300 us -> 0`).
 pub const HW_WDI_GPIO: u32 = 84;
+/// Ordered `/sys/class/gpio/<name>` aliases for `HW_WDI_GPIO` (`gpio84`).
+pub const HW_WDI_ALIASES: [&str; 2] = ["Watchdog Interrupt", "gpio84"];
+/// External hardware watchdog disable GPIO (`GPIO3_IO23`, `DO_WDI_DISABLE`: `1 = disabled`).
+pub const HW_WDI_DISABLE_GPIO: u32 = 87;
+/// Ordered `/sys/class/gpio/<name>` aliases for `HW_WDI_DISABLE_GPIO` (`gpio87`).
+pub const HW_WDI_DISABLE_ALIASES: [&str; 2] = ["Watchdog Disable", "gpio87"];
+/// Stock `3.0.35` USB Host1 hub VBUS enable GPIO (`GPIO3_IO31`, active-HIGH).
+pub const USB_HOST1_PWR_GPIO: u32 = 95;
+/// Ordered `/sys/class/gpio/<name>` aliases for `USB_HOST1_PWR_GPIO` (`gpio95`).
+pub const USB_HOST1_PWR_ALIASES: [&str; 2] = ["DO_HOST1_PWR", "gpio95"];
+/// Stock `3.0.35` USB OTG hub VBUS enable GPIO (`GPIO4_IO15`, active-HIGH).
+pub const USB_OTG_PWR_GPIO: u32 = 111;
+/// Ordered `/sys/class/gpio/<name>` aliases for `USB_OTG_PWR_GPIO` (`gpio111`).
+pub const USB_OTG_PWR_ALIASES: [&str; 2] = ["DO_OTG_PWR", "gpio111"];
 
 /// Verified Renesas VIP SPI control frames & MsgIDs.
 pub const VIP_FRAME_IDLE: [u8; VIP_FRAME_LEN] = [0u8; VIP_FRAME_LEN];
@@ -203,17 +218,31 @@ where
     }
 }
 
+/// Export (if needed) and drive a sysfs GPIO output under `/sys/class/gpio` using the shared
+/// post-export alias resolver.
+pub fn set_sysfs_gpio_output(gpio: u32, aliases: &[&str], high: bool) -> Result<PathBuf, String> {
+    set_sysfs_gpio_output_at(Path::new("/sys/class/gpio"), gpio, aliases, high, || {})
+}
+
 /// Drive the MAX9259 LVDS serializer `PWDNB` GPIO (`GPIO5_IO20`, `gpio148`) LOW (`false`) or
 /// HIGH (`true`) using the shared `/sys/class/gpio` alias resolver (`LVDS Powerdown`,
 /// `DO_LVDS_PWRDWN`, `gpio148`).
 pub fn set_lvds_pwrdwn_gpio(high: bool) -> Result<PathBuf, String> {
-    set_sysfs_gpio_output_at(
-        Path::new("/sys/class/gpio"),
-        LVDS_PWRDWN_GPIO,
-        &LVDS_PWRDWN_ALIASES,
-        high,
-        || {},
-    )
+    set_sysfs_gpio_output(LVDS_PWRDWN_GPIO, &LVDS_PWRDWN_ALIASES, high)
+}
+
+/// Pulse the external hardware watchdog kick GPIO (`HW_WDI_GPIO` = `gpio84` /
+/// `"Watchdog Interrupt"`): `1 -> 300 us -> 0` under `sys_gpio_root`.
+pub fn kick_hw_wdi_at(sys_gpio_root: &Path) -> Result<PathBuf, String> {
+    let dir = set_sysfs_gpio_output_at(sys_gpio_root, HW_WDI_GPIO, &HW_WDI_ALIASES, true, || {})?;
+    std::thread::sleep(Duration::from_micros(300));
+    write_existing_sysfs_attr(&dir.join("value"), b"0\n").map_err(|e| {
+        format!(
+            "sysfs gpio {HW_WDI_GPIO} ({}) low pulse write failed: {e}",
+            dir.display()
+        )
+    })?;
+    Ok(dir)
 }
 
 /// Pure deterministic scheduler for the single idempotent post-modeset LVDS wake retry.
@@ -754,38 +783,95 @@ const MAX_USB_STOCK_TOOB_BYTES: u64 = 4 * 1024 * 1024;
 /// Best-effort fail-closed copy of a Bone-Stock USB handoff snapshot
 /// (`<usb_bundle_dir>/MZD_RECOVERY/stock-ffx00.bin`) into a RAM destination (e.g.
 /// `/run/mzd-boot/ffx00-stock.bin`) when no on-board `/lib/stock/ffx00-stock.bin` exists yet.
-/// Rejects symlinks, invalid sizes, and non-`TOOB` payloads.
+/// Rejects symlinks, invalid sizes, and non-`TOOB` payloads (logging loudly when a present
+/// snapshot is rejected or fails I/O).
 pub fn stage_usb_stock_toob_fallback(bundle_dir: &Path, dst: &Path) -> Option<PathBuf> {
     let rec_dir = bundle_dir.join("MZD_RECOVERY");
-    let rec_meta = std::fs::symlink_metadata(&rec_dir).ok()?;
+    let rec_meta = match std::fs::symlink_metadata(&rec_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            eprintln!(
+                "MZD_BOOT_STOCK_FALLBACK_SKIP: stat {}: {e}",
+                rec_dir.display()
+            );
+            return None;
+        }
+    };
     if rec_meta.file_type().is_symlink() || !rec_meta.file_type().is_dir() {
+        eprintln!(
+            "MZD_BOOT_STOCK_FALLBACK_SKIP: rejecting non-dir/symlink {}",
+            rec_dir.display()
+        );
         return None;
     }
     let src = rec_dir.join("stock-ffx00.bin");
-    let src_meta = std::fs::symlink_metadata(&src).ok()?;
+    let src_meta = match std::fs::symlink_metadata(&src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            eprintln!("MZD_BOOT_STOCK_FALLBACK_SKIP: stat {}: {e}", src.display());
+            return None;
+        }
+    };
     if src_meta.file_type().is_symlink()
         || !src_meta.file_type().is_file()
         || src_meta.len() < 512
         || src_meta.len() > MAX_USB_STOCK_TOOB_BYTES
     {
+        eprintln!(
+            "MZD_BOOT_STOCK_FALLBACK_SKIP: invalid source {} (symlink={}, file={}, len={})",
+            src.display(),
+            src_meta.file_type().is_symlink(),
+            src_meta.file_type().is_file(),
+            src_meta.len()
+        );
         return None;
     }
-    let bytes = std::fs::read(&src).ok()?;
+    let bytes = match std::fs::read(&src) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("MZD_BOOT_STOCK_FALLBACK_SKIP: read {}: {e}", src.display());
+            return None;
+        }
+    };
     if bytes.len() < 512 || bytes.len() as u64 > MAX_USB_STOCK_TOOB_BYTES || &bytes[..4] != b"TOOB"
     {
+        eprintln!(
+            "MZD_BOOT_STOCK_FALLBACK_SKIP: invalid TOOB header/len ({} B) in {}",
+            bytes.len(),
+            src.display()
+        );
         return None;
     }
     if let Some(parent) = dst.parent() {
-        if let Ok(pm) = std::fs::symlink_metadata(parent) {
-            if pm.file_type().is_symlink() || !pm.file_type().is_dir() {
-                return None;
+        match std::fs::symlink_metadata(parent) {
+            Ok(pm) => {
+                if pm.file_type().is_symlink() || !pm.file_type().is_dir() {
+                    eprintln!(
+                        "MZD_BOOT_STOCK_FALLBACK_SKIP: rejecting dst parent {}",
+                        parent.display()
+                    );
+                    return None;
+                }
             }
-        } else {
-            std::fs::create_dir_all(parent).ok()?;
+            Err(_) => {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!(
+                        "MZD_BOOT_STOCK_FALLBACK_SKIP: mkdir {}: {e}",
+                        parent.display()
+                    );
+                    return None;
+                }
+            }
         }
     }
     if let Ok(dm) = std::fs::symlink_metadata(dst) {
         if dm.file_type().is_symlink() {
+            eprintln!(
+                "MZD_BOOT_STOCK_FALLBACK_SKIP: rejecting symlink dst {}",
+                dst.display()
+            );
             return None;
         }
     }
@@ -793,20 +879,42 @@ pub fn stage_usb_stock_toob_fallback(bundle_dir: &Path, dst: &Path) -> Option<Pa
     let _ = std::fs::remove_file(&tmp);
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
+        let mut f = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
-            .ok()?;
-        f.write_all(&bytes).ok()?;
-        f.sync_all().ok()?;
+        {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!(
+                    "MZD_BOOT_STOCK_FALLBACK_SKIP: create {}: {e}",
+                    tmp.display()
+                );
+                return None;
+            }
+        };
+        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+            eprintln!(
+                "MZD_BOOT_STOCK_FALLBACK_SKIP: write/sync {}: {e}",
+                tmp.display()
+            );
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444));
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444)) {
+            eprintln!("MZD_BOOT_STOCK_FALLBACK_SKIP: chmod {}: {e}", tmp.display());
+        }
     }
-    if std::fs::rename(&tmp, dst).is_err() {
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        eprintln!(
+            "MZD_BOOT_STOCK_FALLBACK_SKIP: rename {} -> {}: {e}",
+            tmp.display(),
+            dst.display()
+        );
         let _ = std::fs::remove_file(&tmp);
         return None;
     }
@@ -953,6 +1061,22 @@ where
     }
 }
 
+/// Linux device node kind for `CONFIG_DEVTMPFS=n` `SYS_mknodat` materialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysfsDevKind {
+    Block,
+    Char,
+}
+
+impl SysfsDevKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Char => "char",
+        }
+    }
+}
+
 /// Parse a Linux sysfs `dev` attribute (`"<major>:<minor>\n"`) into validated `(major, minor)`.
 /// Enforces Linux 12-bit major (`1..=4095`) and 20-bit minor (`0..=1_048_575`) bounds.
 pub fn parse_sysfs_dev_major_minor(raw: &str) -> Result<(u32, u32), String> {
@@ -967,10 +1091,10 @@ pub fn parse_sysfs_dev_major_minor(raw: &str) -> Result<(u32, u32), String> {
         .parse::<u32>()
         .map_err(|e| format!("invalid sysfs minor {min_s:?}: {e}"))?;
     if major == 0 || major > 0x0fff {
-        return Err(format!("sysfs block major {major} outside 1..=4095"));
+        return Err(format!("sysfs dev major {major} outside 1..=4095"));
     }
     if minor > 0x000f_ffff {
-        return Err(format!("sysfs block minor {minor} outside 0..=1048575"));
+        return Err(format!("sysfs dev minor {minor} outside 0..=1048575"));
     }
     Ok((major, minor))
 }
@@ -982,6 +1106,148 @@ pub fn encode_linux_dev(major: u32, minor: u32) -> u64 {
     let min_lo = u64::from(minor & 0xff);
     let min_hi = u64::from(minor & !0xff);
     min_lo | (maj << 8) | (min_hi << 12)
+}
+
+/// Ensure `dev_path` exists as a verified non-symlink block or char device matching explicit
+/// `(major, minor)`. Shared by [`ensure_dev_node_from_sysfs`] and early PID-1 `/dev/console`
+/// (`5:1`) bring-up before `/sys` is mounted.
+pub fn ensure_dev_node_major_minor(
+    dev_path: &Path,
+    kind: SysfsDevKind,
+    major: u32,
+    minor: u32,
+) -> Result<(), String> {
+    if major == 0 || major > 0x0fff {
+        return Err(format!("sysfs dev major {major} outside 1..=4095"));
+    }
+    if minor > 0x000f_ffff {
+        return Err(format!("sysfs dev minor {minor} outside 0..=1048575"));
+    }
+    let expected_dev = encode_linux_dev(major, minor);
+    let kind_lbl = kind.label();
+
+    match std::fs::symlink_metadata(dev_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked {kind_lbl} device {}",
+                    dev_path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                let matches_kind = match kind {
+                    SysfsDevKind::Block => meta.file_type().is_block_device(),
+                    SysfsDevKind::Char => meta.file_type().is_char_device(),
+                };
+                if !matches_kind {
+                    return Err(format!(
+                        "{} exists but is not a {kind_lbl} device",
+                        dev_path.display()
+                    ));
+                }
+                if meta.rdev() == expected_dev {
+                    return Ok(());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // Stale CONFIG_DEVTMPFS=n node from a previous hotplug: replace cleanly.
+                    std::fs::remove_file(dev_path).map_err(|e| {
+                        format!(
+                            "remove stale {kind_lbl} node {} (rdev={:#x}, want {major}:{minor}): {e}",
+                            dev_path.display(),
+                            meta.rdev()
+                        )
+                    })?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return Err(format!(
+                        "stale {kind_lbl} node {} (rdev={:#x}, want {major}:{minor}) requires Linux mknodat",
+                        dev_path.display(),
+                        meta.rdev()
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(format!(
+                    "{} exists but device nodes require Linux",
+                    dev_path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("stat {}: {e}", dev_path.display()));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux_hw::mknodat_and_verify(dev_path, kind, major, minor, expected_dev)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(format!(
+            "mknodat({}, {kind_lbl} {major}:{minor}) requires Linux",
+            dev_path.display()
+        ))
+    }
+}
+
+/// Ensure `dev_path` exists as a verified non-symlink block or char device matching the
+/// `major:minor` published in `sysfs_dev_path`.
+///
+/// Single source of truth shared across `LiveUsbScanner`, `LiveScratchScanner`, and Stock `3.0.35`
+/// Stage 2 PID-1 (`option-a2-ffx00`):
+/// - Returns `Ok(false)` when `sysfs_dev_path` does not exist (device/partition absent).
+/// - On `CONFIG_DEVTMPFS=y` (Linux 7), verifies non-symlink + exact device kind + exact `rdev`
+///   and returns `Ok(true)` with zero `mknodat` syscalls.
+/// - On Stock `3.0.35` (`CONFIG_DEVTMPFS=n`, no `udev` in Stage 2 PID 1), materializes missing
+///   nodes via `SYS_mknodat(AT_FDCWD, path, S_IFBLK|S_IFCHR | 0o600, dev)` and refreshes stale
+///   `rdev` nodes on hotplug replug.
+/// - Fails closed (`Err`) on symlinks, wrong-type squatters (regular file or char-vs-block
+///   mismatch), malformed sysfs, or `mknodat`/`remove_file` errors.
+pub fn ensure_dev_node_from_sysfs(
+    dev_path: &Path,
+    sysfs_dev_path: &Path,
+    kind: SysfsDevKind,
+) -> Result<bool, String> {
+    let raw = match std::fs::read_to_string(sysfs_dev_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!("read {}: {e}", sysfs_dev_path.display()));
+        }
+    };
+    let (major, minor) = parse_sysfs_dev_major_minor(&raw)?;
+    ensure_dev_node_major_minor(dev_path, kind, major, minor)?;
+    Ok(true)
+}
+
+/// Poll [`ensure_dev_node_from_sysfs`] up to `attempts` times (sleeping `delay` between
+/// `Ok(false)` polls while the kernel probes the driver) until `dev_path` exists and matches
+/// `sysfs_dev_path`. Fails fast on the first `Err` (symlink, squatter, malformed sysfs, or
+/// `mknodat` failure).
+pub fn wait_dev_node_from_sysfs(
+    dev_path: &Path,
+    sysfs_dev_path: &Path,
+    kind: SysfsDevKind,
+    attempts: usize,
+    delay: Duration,
+) -> Result<bool, String> {
+    for attempt in 0..attempts {
+        if ensure_dev_node_from_sysfs(dev_path, sysfs_dev_path, kind)? {
+            return Ok(true);
+        }
+        if attempt + 1 < attempts && !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+    }
+    Ok(false)
 }
 
 /// Run a potentially slow blocking I/O closure (`work`) on a short-lived worker thread while
@@ -1045,8 +1311,35 @@ mod linux_hw {
     use std::os::unix::io::{AsRawFd, RawFd};
     use std::path::Path;
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    /// Compile-time capability token minted ONLY inside [`run_blocking_io_with_keepalive`].
+    /// Required by every blocking USB/scratch I/O primitive so calling any blocking USB/scratch
+    /// filesystem probe directly on the VIP SPI keepalive thread is a compile-time error.
+    struct KeepaliveWorkerToken(());
+
+    fn run_blocking_io_with_keepalive<T, W, K>(
+        tick: Duration,
+        work: W,
+        on_keepalive: K,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        W: FnOnce(KeepaliveWorkerToken) -> T + Send + 'static,
+        K: FnMut(),
+    {
+        run_with_keepalive(tick, move || work(KeepaliveWorkerToken(())), on_keepalive)
+    }
+
+    fn stage_usb_stock_toob_fallback_blocking(
+        _worker: KeepaliveWorkerToken,
+        bundle_dir: &Path,
+        dst: &Path,
+    ) -> Option<PathBuf> {
+        stage_usb_stock_toob_fallback(bundle_dir, dst)
+    }
 
     pub(super) const O_NONBLOCK: c_int = 0o4000;
     const O_NOCTTY: c_int = 0o400;
@@ -1282,6 +1575,7 @@ mod linux_hw {
     }
 
     const AT_FDCWD: c_int = -100;
+    const S_IFCHR: u32 = 0o020_000;
     const S_IFBLK: u32 = 0o060_000;
     const EEXIST: i32 = 17;
 
@@ -1291,6 +1585,64 @@ mod linux_hw {
     const SYS_MKNODAT: c_long = 259;
     #[cfg(target_arch = "aarch64")]
     const SYS_MKNODAT: c_long = 33;
+
+    pub(super) fn mknodat_and_verify(
+        dev_path: &Path,
+        kind: SysfsDevKind,
+        major: u32,
+        minor: u32,
+        expected_dev: u64,
+    ) -> Result<(), String> {
+        let kind_lbl = kind.label();
+        let cpath = CString::new(dev_path.to_string_lossy().as_bytes())
+            .map_err(|_| format!("invalid {kind_lbl} device path {}", dev_path.display()))?;
+        let type_bits = match kind {
+            SysfsDevKind::Block => S_IFBLK,
+            SysfsDevKind::Char => S_IFCHR,
+        };
+        let mode: c_ulong = (type_bits | 0o600) as c_ulong;
+        // SAFETY: Valid AT_FDCWD + NUL-terminated path + Linux-encoded dev_t.
+        let rc = unsafe {
+            syscall(
+                SYS_MKNODAT,
+                AT_FDCWD as c_long,
+                cpath.as_ptr(),
+                mode,
+                expected_dev as c_ulong,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(EEXIST) {
+                return Err(format!(
+                    "mknodat({}, {kind_lbl} {major}:{minor}) failed: {err}",
+                    dev_path.display()
+                ));
+            }
+        }
+
+        let meta = fs::symlink_metadata(dev_path)
+            .map_err(|e| format!("post-mknod stat {} failed: {e}", dev_path.display()))?;
+        let matches_kind = match kind {
+            SysfsDevKind::Block => meta.file_type().is_block_device(),
+            SysfsDevKind::Char => meta.file_type().is_char_device(),
+        };
+        if meta.file_type().is_symlink() || !matches_kind {
+            return Err(format!(
+                "{} is not a non-symlink {kind_lbl} device after mknodat",
+                dev_path.display()
+            ));
+        }
+        if meta.rdev() != expected_dev {
+            return Err(format!(
+                "{} rdev mismatch after mknodat (got {:#x}, expected {:#x} for {major}:{minor})",
+                dev_path.display(),
+                meta.rdev(),
+                expected_dev
+            ));
+        }
+        Ok(())
+    }
 
     unsafe extern "C" {
         fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
@@ -1806,12 +2158,12 @@ mod linux_hw {
     }
 
     /// Open `/dev/ttymxc0` strictly write-only (`230400 8E1`, `CREAD=0`) — NEVER polls touch!
-    fn open_lvds_tx_only() -> Option<File> {
+    fn open_lvds_tx_only() -> Result<File, String> {
         let file = OpenOptions::new()
             .write(true)
             .custom_flags(O_NOCTTY | O_NOFOLLOW | O_CLOEXEC)
             .open("/dev/ttymxc0")
-            .ok()?;
+            .map_err(|e| format!("open /dev/ttymxc0: {e}"))?;
         let fd = file.as_raw_fd();
         let mut tio = Termios::default();
         // SAFETY: Valid TTY fd and initialized Termios struct.
@@ -1826,9 +2178,30 @@ mod linux_hw {
                 | B230400;
             tio.c_ispeed = B230400;
             tio.c_ospeed = B230400;
-            let _ = unsafe { tcsetattr(fd, TCSANOW, &tio) };
+            if unsafe { tcsetattr(fd, TCSANOW, &tio) } != 0 {
+                eprintln!(
+                    "MZD_BOOT_LVDS_TTY_WARN: tcsetattr /dev/ttymxc0 failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
         }
-        Some(file)
+        Ok(file)
+    }
+
+    fn write_lvds_frame_best_effort(fd: RawFd, frame: &[u8], tag: &str) {
+        // SAFETY: Valid open write-only TTY fd and bounded slice.
+        let n = unsafe { write(fd, frame.as_ptr() as *const c_void, frame.len()) };
+        if n < 0 {
+            eprintln!(
+                "MZD_BOOT_LVDS_TX_WARN: {tag} write failed: {}",
+                std::io::Error::last_os_error()
+            );
+        } else if (n as usize) != frame.len() {
+            eprintln!(
+                "MZD_BOOT_LVDS_TX_WARN: {tag} short write ({n}/{})",
+                frame.len()
+            );
+        }
     }
 
     /// 37-byte write-only LVDS cold-wake + brightness on `/dev/ttymxc0` (`230400 8E1`).
@@ -1836,8 +2209,12 @@ mod linux_hw {
     /// Uses 4 × 10 ms inter-frame delays (40 ms total) so the VIP SPI / `DO_WDI` loop is never
     /// blocked > 50 ms.
     fn wake_lvds_backlight_write_only(brightness_level: u16) {
-        let Some(file) = open_lvds_tx_only() else {
-            return;
+        let file = match open_lvds_tx_only() {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("MZD_BOOT_LVDS_TTY_WARN: wake skipped ({e})");
+                return;
+            }
         };
         let fd = file.as_raw_fd();
         let brightness_cmd = encode_lvds_brightness_cmd(brightness_level);
@@ -1849,8 +2226,7 @@ mod linux_hw {
             &brightness_cmd,
         ];
         for (idx, f) in frames.iter().enumerate() {
-            // SAFETY: Valid open write-only TTY fd and bounded slice.
-            let _ = unsafe { write(fd, f.as_ptr() as *const c_void, f.len()) };
+            write_lvds_frame_best_effort(fd, f, "wake");
             if idx + 1 < frames.len() {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -1859,28 +2235,28 @@ mod linux_hw {
 
     /// Send an 11-byte write-only LVDS brightness adjustment frame (`0x0118` / `0x00e0` day/night).
     fn send_lvds_brightness_write_only(level: u16) {
-        let Some(file) = open_lvds_tx_only() else {
-            return;
+        let file = match open_lvds_tx_only() {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("MZD_BOOT_LVDS_TTY_WARN: brightness skipped ({e})");
+                return;
+            }
         };
         let cmd = encode_lvds_brightness_cmd(level);
-        // SAFETY: Valid open write-only TTY fd and 11-byte brightness frame.
-        let _ = unsafe { write(file.as_raw_fd(), cmd.as_ptr() as *const c_void, cmd.len()) };
+        write_lvds_frame_best_effort(file.as_raw_fd(), &cmd, "brightness");
     }
 
     /// Blank LVDS backlight (`PWM = 0`) + 25 ms drain before DRM teardown / kexec handover
     /// so the MAX9259/panel never flashes pulsing static while the next kernel initializes IPU.
     pub(super) fn blank_lvds_backlight_write_only_linux() {
-        let Some(file) = open_lvds_tx_only() else {
-            return;
+        let file = match open_lvds_tx_only() {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("MZD_BOOT_LVDS_TTY_WARN: blank skipped ({e})");
+                return;
+            }
         };
-        // SAFETY: Valid open write-only TTY fd and 11-byte backlight-off frame.
-        let _ = unsafe {
-            write(
-                file.as_raw_fd(),
-                LVDS_BACKLIGHT_BLANK_CMD.as_ptr() as *const c_void,
-                LVDS_BACKLIGHT_BLANK_CMD.len(),
-            )
-        };
+        write_lvds_frame_best_effort(file.as_raw_fd(), &LVDS_BACKLIGHT_BLANK_CMD, "blank");
         thread::sleep(Duration::from_millis(25));
     }
 
@@ -1933,13 +2309,7 @@ mod linux_hw {
     }
 
     fn ensure_stock_wdi_disable_high_best_effort() {
-        if let Err(e) = set_sysfs_gpio_output_at(
-            Path::new("/sys/class/gpio"),
-            87,
-            &["Watchdog Disable", "gpio87"],
-            true,
-            || {},
-        ) {
+        if let Err(e) = set_sysfs_gpio_output(HW_WDI_DISABLE_GPIO, &HW_WDI_DISABLE_ALIASES, true) {
             eprintln!("MZD_BOOT_WDI_DISABLE_WARN: high failed: {e}");
         }
     }
@@ -1957,39 +2327,42 @@ mod linux_hw {
                         .map(|s| s.trim() != "1")
                         .unwrap_or(true)
                 {
-                    let _ = fs::write(&p, b"1\n");
+                    if let Err(e) = fs::write(&p, b"1\n") {
+                        eprintln!("MZD_BOOT_USB_AUTH_WARN: {}: {e}", p.display());
+                    }
                 }
             }
         }
     }
 
     fn kick_hw_wdi() {
-        // Stock 3.0.35 pre-exports `gpio84` as `/sys/class/gpio/Watchdog Interrupt` with
-        // `direction_may_change=0` (where `direction` is read-only/absent while `value` is writable).
-        let named_val = Path::new("/sys/class/gpio/Watchdog Interrupt/value");
-        if named_val.exists() {
-            let _ = fs::write(named_val, b"1\n");
-            thread::sleep(Duration::from_micros(300));
-            let _ = fs::write(named_val, b"0\n");
-            return;
+        static LOGGED_WDI_WARN: AtomicBool = AtomicBool::new(false);
+        if let Err(e) = kick_hw_wdi_at(Path::new("/sys/class/gpio")) {
+            if !LOGGED_WDI_WARN.swap(true, Ordering::Relaxed) {
+                eprintln!("MZD_BOOT_WDI_WARN: {e}");
+            }
         }
-        let dir_path = format!("/sys/class/gpio/gpio{HW_WDI_GPIO}/direction");
-        let val_path = format!("/sys/class/gpio/gpio{HW_WDI_GPIO}/value");
-        if !Path::new(&val_path).exists() {
-            let _ = fs::write("/sys/class/gpio/export", format!("{HW_WDI_GPIO}\n"));
-        }
-        let _ = fs::write(&dir_path, b"out\n");
-        let _ = fs::write(&val_path, b"1\n");
-        thread::sleep(Duration::from_micros(300));
-        let _ = fs::write(&val_path, b"0\n");
     }
 
     fn ensure_gpio_input(gpio: u32) {
-        let dir = PathBuf::from(format!("/sys/class/gpio/gpio{gpio}"));
-        if !dir.exists() {
-            let _ = fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
+        let root = Path::new("/sys/class/gpio");
+        let dir = match find_exported_sysfs_gpio_dir(root, &[], gpio) {
+            Some(d) => d,
+            None => {
+                let payload = format!("{gpio}\n");
+                let _ = write_existing_sysfs_attr(&root.join("export"), payload.as_bytes());
+                match find_exported_sysfs_gpio_dir(root, &[], gpio) {
+                    Some(d) => d,
+                    None => {
+                        eprintln!("MZD_BOOT_GPIO_IN_WARN: gpio{gpio} missing after export");
+                        return;
+                    }
+                }
+            }
+        };
+        if let Err(e) = write_existing_sysfs_attr(&dir.join("direction"), b"in\n") {
+            eprintln!("MZD_BOOT_GPIO_IN_WARN: {}: {e}", dir.display());
         }
-        let _ = fs::write(dir.join("direction"), b"in\n");
     }
 
     fn is_reverse_gpio_engaged() -> bool {
@@ -2101,104 +2474,6 @@ mod linux_hw {
                 .unwrap_or(false)
         }
 
-        /// Ensure `dev_path` exists as a verified non-symlink block device matching the
-        /// `major:minor` published in `sysfs_dev_path`.
-        ///
-        /// On Linux kernels with `CONFIG_DEVTMPFS=y` (Linux 7), `dev_path` already exists with
-        /// matching `rdev` and returns `Ok(true)` with zero `mknodat` syscalls. On Stock `3.0.35`
-        /// (`CONFIG_DEVTMPFS=n`, no `udev` in Stage 2 PID 1), materializes `/dev/sd*` via
-        /// `SYS_mknodat(AT_FDCWD, path, S_IFBLK | 0o600, dev)` and refreshes stale `rdev` nodes on
-        /// hotplug replug. Fails closed (`Err`) on symlinks, non-block squatters, malformed sysfs,
-        /// or `mknodat` errors.
-        pub(super) fn ensure_block_dev_node_from_sysfs(
-            dev_path: &Path,
-            sysfs_dev_path: &Path,
-        ) -> Result<bool, String> {
-            let raw = match fs::read_to_string(sysfs_dev_path) {
-                Ok(s) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(e) => {
-                    return Err(format!("read {}: {e}", sysfs_dev_path.display()));
-                }
-            };
-            let (major, minor) = parse_sysfs_dev_major_minor(&raw)?;
-            let expected_dev = encode_linux_dev(major, minor);
-
-            match fs::symlink_metadata(dev_path) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "refusing symlinked block device {}",
-                            dev_path.display()
-                        ));
-                    }
-                    if meta.file_type().is_block_device() {
-                        if meta.rdev() == expected_dev {
-                            return Ok(true);
-                        }
-                        // Stale CONFIG_DEVTMPFS=n node from a previous hotplug: replace cleanly.
-                        fs::remove_file(dev_path).map_err(|e| {
-                            format!(
-                                "remove stale block node {} (rdev={:#x}, want {major}:{minor}): {e}",
-                                dev_path.display(),
-                                meta.rdev()
-                            )
-                        })?;
-                    } else {
-                        return Err(format!(
-                            "{} exists but is not a block device",
-                            dev_path.display()
-                        ));
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(format!("stat {}: {e}", dev_path.display()));
-                }
-            }
-
-            let cpath = CString::new(dev_path.to_string_lossy().as_bytes())
-                .map_err(|_| format!("invalid block device path {}", dev_path.display()))?;
-            let mode: c_ulong = (S_IFBLK | 0o600) as c_ulong;
-            // SAFETY: Valid AT_FDCWD + NUL-terminated path + Linux-encoded block dev_t.
-            let rc = unsafe {
-                syscall(
-                    SYS_MKNODAT,
-                    AT_FDCWD as c_long,
-                    cpath.as_ptr(),
-                    mode,
-                    expected_dev as c_ulong,
-                )
-            };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(EEXIST) {
-                    return Err(format!(
-                        "mknodat({}, {major}:{minor}) failed: {err}",
-                        dev_path.display()
-                    ));
-                }
-            }
-
-            let meta = fs::symlink_metadata(dev_path)
-                .map_err(|e| format!("post-mknod stat {} failed: {e}", dev_path.display()))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_block_device() {
-                return Err(format!(
-                    "{} is not a non-symlink block device after mknodat",
-                    dev_path.display()
-                ));
-            }
-            if meta.rdev() != expected_dev {
-                return Err(format!(
-                    "{} rdev mismatch after mknodat (got {:#x}, expected {:#x} for {major}:{minor})",
-                    dev_path.display(),
-                    meta.rdev(),
-                    expected_dev
-                ));
-            }
-            Ok(true)
-        }
-
         fn list_removable_usb_parts() -> Vec<String> {
             let mut parts = Vec::new();
             let Ok(rd) = fs::read_dir("/sys/block") else {
@@ -2228,9 +2503,10 @@ mod linux_hw {
                     for p in 1..=4u8 {
                         let cand = format!("/dev/{disk}{p}");
                         let sysfs_dev = format!("/sys/block/{disk}/{disk}{p}/dev");
-                        match Self::ensure_block_dev_node_from_sysfs(
+                        match ensure_dev_node_from_sysfs(
                             Path::new(&cand),
                             Path::new(&sysfs_dev),
+                            SysfsDevKind::Block,
                         ) {
                             Ok(true) => {
                                 parts.push(cand);
@@ -2245,9 +2521,10 @@ mod linux_hw {
                     if !found_part {
                         let whole = format!("/dev/{disk}");
                         let sysfs_dev = format!("/sys/block/{disk}/dev");
-                        match Self::ensure_block_dev_node_from_sysfs(
+                        match ensure_dev_node_from_sysfs(
                             Path::new(&whole),
                             Path::new(&sysfs_dev),
+                            SysfsDevKind::Block,
                         ) {
                             Ok(true) => parts.push(whole),
                             Ok(false) => {}
@@ -2299,14 +2576,21 @@ mod linux_hw {
             &self.mount_dir
         }
 
-        fn probe_usb_partition_blocking(dev: &str, mount_dir: &Path) -> Option<UsbBundleInfo> {
+        fn probe_usb_partition_blocking(
+            _worker: KeepaliveWorkerToken,
+            dev: &str,
+            mount_dir: &Path,
+        ) -> Option<UsbBundleInfo> {
             let Ok(csrc) = CString::new(dev.as_bytes()) else {
+                eprintln!("MZD_BOOT_USB_MOUNT_SKIP: dev={dev} (invalid device path)");
                 return None;
             };
             let Ok(ctgt) = CString::new(mount_dir.to_string_lossy().as_bytes()) else {
+                eprintln!("MZD_BOOT_USB_MOUNT_SKIP: dev={dev} (invalid mount dir)");
                 return None;
             };
             let mut mounted = false;
+            let mut mount_errs = Vec::new();
             for fstype in ["vfat", "ext4"] {
                 let Ok(cfs) = CString::new(fstype) else {
                     continue;
@@ -2325,8 +2609,13 @@ mod linux_hw {
                     mounted = true;
                     break;
                 }
+                mount_errs.push(format!("{fstype}={}", std::io::Error::last_os_error()));
             }
             if !mounted {
+                eprintln!(
+                    "MZD_BOOT_USB_MOUNT_SKIP: dev={dev} ({})",
+                    mount_errs.join(", ")
+                );
                 return None;
             }
             let cand_root = mount_dir.to_path_buf();
@@ -2425,9 +2714,11 @@ mod linux_hw {
                 }
                 let dev_owned = dev.clone();
                 let mount_dir_owned = self.mount_dir.clone();
-                match run_with_keepalive(
+                match run_blocking_io_with_keepalive(
                     Duration::from_millis(40),
-                    move || Self::probe_usb_partition_blocking(&dev_owned, &mount_dir_owned),
+                    move |worker| {
+                        Self::probe_usb_partition_blocking(worker, &dev_owned, &mount_dir_owned)
+                    },
                     &mut keepalive,
                 ) {
                     Ok(Some(info)) => {
@@ -2710,9 +3001,10 @@ mod linux_hw {
                 for p in 1..=4u8 {
                     let cand = format!("/dev/{disk}{p}");
                     let sysfs_dev = format!("/sys/block/{disk}/{disk}{p}/dev");
-                    match LiveUsbScanner::ensure_block_dev_node_from_sysfs(
+                    match ensure_dev_node_from_sysfs(
                         Path::new(&cand),
                         Path::new(&sysfs_dev),
+                        SysfsDevKind::Block,
                     ) {
                         Ok(true) => {
                             out.push((cand, kind, ro));
@@ -2727,9 +3019,10 @@ mod linux_hw {
                 if !found {
                     let whole = format!("/dev/{disk}");
                     let sysfs_dev = format!("/sys/block/{disk}/dev");
-                    match LiveUsbScanner::ensure_block_dev_node_from_sysfs(
+                    match ensure_dev_node_from_sysfs(
                         Path::new(&whole),
                         Path::new(&sysfs_dev),
+                        SysfsDevKind::Block,
                     ) {
                         Ok(true) => out.push((whole, kind, ro)),
                         Ok(false) => {}
@@ -2788,6 +3081,7 @@ mod linux_hw {
         }
 
         fn probe_rw_3gib_at(
+            _worker: KeepaliveWorkerToken,
             mount_dir: &Path,
             dev: &str,
             active_usb_mount: Option<(&str, &Path)>,
@@ -2898,13 +3192,13 @@ mod linux_hw {
                 let dev_owned = dev.clone();
                 let active_usb_owned =
                     active_usb_mount.map(|(d, p)| (d.to_string(), p.to_path_buf()));
-                let probe_res = match run_with_keepalive(
+                let probe_res = match run_blocking_io_with_keepalive(
                     Duration::from_millis(40),
-                    move || {
+                    move |worker| {
                         let active_ref = active_usb_owned
                             .as_ref()
                             .map(|(d, p)| (d.as_str(), p.as_path()));
-                        Self::probe_rw_3gib_at(&mount_dir_owned, &dev_owned, active_ref)
+                        Self::probe_rw_3gib_at(worker, &mount_dir_owned, &dev_owned, active_ref)
                     },
                     &mut keepalive,
                 ) {
@@ -3103,6 +3397,37 @@ mod linux_hw {
         }
     }
 
+    fn try_stage_usb_stock_toob_fallback_with_keepalive<K: FnMut()>(
+        bundle_dir: &Path,
+        fallback_dst: Option<&Path>,
+        recovered_stock_toob: &mut Option<PathBuf>,
+        state: &mut MenuState,
+        keepalive: K,
+    ) {
+        if recovered_stock_toob.is_some() {
+            return;
+        }
+        let Some(dst) = fallback_dst else {
+            return;
+        };
+        let bdir = bundle_dir.to_path_buf();
+        let dst_owned = dst.to_path_buf();
+        match run_blocking_io_with_keepalive(
+            Duration::from_millis(40),
+            move |worker| stage_usb_stock_toob_fallback_blocking(worker, &bdir, &dst_owned),
+            keepalive,
+        ) {
+            Ok(Some(staged)) => {
+                *recovered_stock_toob = Some(staged);
+                state.allow_install = true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("MZD_BOOT_STOCK_FALLBACK_WORKER_ERR: {e}");
+            }
+        }
+    }
+
     pub(super) fn run_standalone_menu_linux<F>(
         state: &mut MenuState,
         cfg: &StandaloneMenuConfig,
@@ -3211,35 +3536,22 @@ mod linux_hw {
                         settle_discard_events.clear();
                     });
                     if let Some(MenuInput::UsbInserted(info)) = usb_ev {
-                        if recovered_stock_toob.is_none() {
-                            if let Some(ref dst) = cfg.stock_toob_fallback_dst {
-                                let bdir = info.bundle_dir.clone();
-                                let dst_owned = dst.clone();
-                                match run_with_keepalive(
-                                    Duration::from_millis(40),
-                                    move || stage_usb_stock_toob_fallback(&bdir, &dst_owned),
-                                    || {
-                                        pump_vip(
-                                            &spi,
-                                            &mut link,
-                                            &mut last_wdi,
-                                            &mut last_hb,
-                                            &mut settle_discard_events,
-                                        );
-                                        settle_discard_events.clear();
-                                    },
-                                ) {
-                                    Ok(Some(staged)) => {
-                                        recovered_stock_toob = Some(staged);
-                                        state.allow_install = true;
-                                    }
-                                    Ok(None) => {}
-                                    Err(e) => {
-                                        eprintln!("MZD_BOOT_STOCK_FALLBACK_WORKER_ERR: {e}");
-                                    }
-                                }
-                            }
-                        }
+                        try_stage_usb_stock_toob_fallback_with_keepalive(
+                            &info.bundle_dir,
+                            cfg.stock_toob_fallback_dst.as_deref(),
+                            &mut recovered_stock_toob,
+                            state,
+                            || {
+                                pump_vip(
+                                    &spi,
+                                    &mut link,
+                                    &mut last_wdi,
+                                    &mut last_hb,
+                                    &mut settle_discard_events,
+                                );
+                                settle_discard_events.clear();
+                            },
+                        );
                         state.usb = Some(*info);
                         break;
                     }
@@ -3270,35 +3582,22 @@ mod linux_hw {
                 });
                 if let Some(ev) = usb_ev {
                     if let MenuInput::UsbInserted(ref info) = ev {
-                        if recovered_stock_toob.is_none() {
-                            if let Some(ref dst) = cfg.stock_toob_fallback_dst {
-                                let bdir = info.bundle_dir.clone();
-                                let dst_owned = dst.clone();
-                                match run_with_keepalive(
-                                    Duration::from_millis(40),
-                                    move || stage_usb_stock_toob_fallback(&bdir, &dst_owned),
-                                    || {
-                                        pump_vip(
-                                            &spi,
-                                            &mut link,
-                                            &mut last_wdi,
-                                            &mut last_hb,
-                                            &mut settle_discard_events,
-                                        );
-                                        settle_discard_events.clear();
-                                    },
-                                ) {
-                                    Ok(Some(staged)) => {
-                                        recovered_stock_toob = Some(staged);
-                                        state.allow_install = true;
-                                    }
-                                    Ok(None) => {}
-                                    Err(e) => {
-                                        eprintln!("MZD_BOOT_STOCK_FALLBACK_WORKER_ERR: {e}");
-                                    }
-                                }
-                            }
-                        }
+                        try_stage_usb_stock_toob_fallback_with_keepalive(
+                            &info.bundle_dir,
+                            cfg.stock_toob_fallback_dst.as_deref(),
+                            &mut recovered_stock_toob,
+                            state,
+                            || {
+                                pump_vip(
+                                    &spi,
+                                    &mut link,
+                                    &mut last_wdi,
+                                    &mut last_hb,
+                                    &mut settle_discard_events,
+                                );
+                                settle_discard_events.clear();
+                            },
+                        );
                     }
                     let _ = state.handle_input(ev);
                 }
@@ -3418,34 +3717,21 @@ mod linux_hw {
                     });
                     if let Some(ev) = usb_ev {
                         if let MenuInput::UsbInserted(ref info) = ev {
-                            if recovered_stock_toob.is_none() {
-                                if let Some(ref dst) = cfg.stock_toob_fallback_dst {
-                                    let bdir = info.bundle_dir.clone();
-                                    let dst_owned = dst.clone();
-                                    match run_with_keepalive(
-                                        Duration::from_millis(40),
-                                        move || stage_usb_stock_toob_fallback(&bdir, &dst_owned),
-                                        || {
-                                            pump_vip(
-                                                &spi,
-                                                &mut link,
-                                                &mut last_wdi,
-                                                &mut last_hb,
-                                                &mut events,
-                                            );
-                                        },
-                                    ) {
-                                        Ok(Some(staged)) => {
-                                            recovered_stock_toob = Some(staged);
-                                            state.allow_install = true;
-                                        }
-                                        Ok(None) => {}
-                                        Err(e) => {
-                                            eprintln!("MZD_BOOT_STOCK_FALLBACK_WORKER_ERR: {e}");
-                                        }
-                                    }
-                                }
-                            }
+                            try_stage_usb_stock_toob_fallback_with_keepalive(
+                                &info.bundle_dir,
+                                cfg.stock_toob_fallback_dst.as_deref(),
+                                &mut recovered_stock_toob,
+                                state,
+                                || {
+                                    pump_vip(
+                                        &spi,
+                                        &mut link,
+                                        &mut last_wdi,
+                                        &mut last_hb,
+                                        &mut events,
+                                    );
+                                },
+                            );
                         }
                         events.push(ev);
                     }
@@ -4178,84 +4464,367 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn linux_ensure_block_dev_node_from_sysfs_guards_symlinks_nonblock_and_errors() {
-        use std::os::unix::fs::{symlink, MetadataExt};
+    fn stock_3035_fake_sysfs_devtmpfs_contract_block_and_char_nodes() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
 
-        let tmp = std::env::temp_dir().join(format!("mzd-boot-mknod-test-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!(
+            "mzd-boot-stock3035-devtmpfs-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        // 1. Missing sysfs dev returns Ok(false) (partition absent)
-        let missing = linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(
-            &tmp.join("sdb2"),
-            &tmp.join("sysfs-missing"),
-        );
-        assert!(!missing.unwrap());
+        // 1. Missing sysfs `dev` returns Ok(false) across sd*, mmcblk0p*, and ttymxc0.
+        for (dev_name, kind) in [
+            ("sdb1", SysfsDevKind::Block),
+            ("mmcblk0p4", SysfsDevKind::Block),
+            ("ttymxc0", SysfsDevKind::Char),
+        ] {
+            let res = ensure_dev_node_from_sysfs(
+                &tmp.join(dev_name),
+                &tmp.join(format!("missing-{dev_name}-dev")),
+                kind,
+            )
+            .expect("missing sysfs dev must return Ok(false)");
+            assert!(!res);
+        }
 
-        // 2. Malformed sysfs dev fails closed (Err)
+        // 2. Malformed sysfs `dev` fails closed for both block and char devices.
         let bad_sysfs = tmp.join("sysfs-bad");
         std::fs::write(&bad_sysfs, "not-a-dev\n").unwrap();
-        assert!(linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(
-            &tmp.join("sdb1"),
-            &bad_sysfs,
+        assert!(
+            ensure_dev_node_from_sysfs(&tmp.join("sdb1"), &bad_sysfs, SysfsDevKind::Block).is_err()
+        );
+        assert!(
+            ensure_dev_node_from_sysfs(&tmp.join("ttymxc0"), &bad_sysfs, SysfsDevKind::Char)
+                .is_err()
+        );
+
+        // 3. Symlinked targets & regular-file squatters fail closed across sd*, mmcblk0p*, ttymxc0.
+        let sd_sysfs = tmp.join("sysfs-sdb1");
+        let mmc_sysfs = tmp.join("sysfs-mmcblk0p4");
+        let tty_sysfs = tmp.join("sysfs-ttymxc0");
+        std::fs::write(&sd_sysfs, "8:17\n").unwrap();
+        std::fs::write(&mmc_sysfs, "179:4\n").unwrap();
+        std::fs::write(&tty_sysfs, "207:16\n").unwrap();
+
+        #[cfg(unix)]
+        for (name, sysfs, kind, expected_word) in [
+            ("sdb1-sym", &sd_sysfs, SysfsDevKind::Block, "block"),
+            ("mmcblk0p4-sym", &mmc_sysfs, SysfsDevKind::Block, "block"),
+            ("ttymxc0-sym", &tty_sysfs, SysfsDevKind::Char, "char"),
+        ] {
+            let sym_dev = tmp.join(name);
+            symlink("/dev/null", &sym_dev).unwrap();
+            let err = ensure_dev_node_from_sysfs(&sym_dev, sysfs, kind)
+                .expect_err("symlinked device node must fail closed");
+            assert!(err.contains("symlink"), "{err}");
+            assert!(err.contains(expected_word), "{err}");
+            // wait_dev_node_from_sysfs must fail fast on attempt 0 (no multi-attempt sleep!)
+            let wait_err =
+                wait_dev_node_from_sysfs(&sym_dev, sysfs, kind, 5, Duration::from_secs(10))
+                    .expect_err("wait_dev_node_from_sysfs must propagate symlink error");
+            assert!(wait_err.contains("symlink"), "{wait_err}");
+        }
+
+        for (name, sysfs, kind, expected_phrase) in [
+            (
+                "sdb1-reg",
+                &sd_sysfs,
+                SysfsDevKind::Block,
+                "not a block device",
+            ),
+            (
+                "mmcblk0p4-reg",
+                &mmc_sysfs,
+                SysfsDevKind::Block,
+                "not a block device",
+            ),
+            (
+                "ttymxc0-reg",
+                &tty_sysfs,
+                SysfsDevKind::Char,
+                "not a char device",
+            ),
+        ] {
+            let reg_dev = tmp.join(name);
+            std::fs::write(&reg_dev, b"squatter").unwrap();
+            let err = ensure_dev_node_from_sysfs(&reg_dev, sysfs, kind)
+                .expect_err("regular file squatter must fail closed");
+            assert!(err.contains(expected_phrase), "{err}");
+        }
+
+        // 4. wait_dev_node_from_sysfs returns Ok(false) cleanly on 0 attempts or persistent absence.
+        assert!(!wait_dev_node_from_sysfs(
+            &tmp.join("absent"),
+            &tmp.join("absent-sysfs"),
+            SysfsDevKind::Block,
+            2,
+            Duration::from_millis(1),
         )
-        .is_err());
+        .unwrap());
 
-        // 3. Symlinked target path fails closed (Err)
-        let good_sysfs = tmp.join("sysfs-good");
-        std::fs::write(&good_sysfs, "8:17\n").unwrap();
-        let sym_dev = tmp.join("sdb1-sym");
-        symlink("/dev/null", &sym_dev).unwrap();
-        let sym_err =
-            linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(&sym_dev, &good_sysfs)
-                .expect_err("symlinked block device must fail closed");
-        assert!(sym_err.contains("symlink"), "{sym_err}");
+        // 5. Linux-specific real SYS_mknodat materialization, rdev drift refresh, and
+        //    cross-kind (char-at-block / block-at-char) squatter rejection!
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
 
-        // 4. Non-block regular file squatting at target fails closed (Err)
-        let reg_dev = tmp.join("sdb1-reg");
-        std::fs::write(&reg_dev, b"not-a-blkdev").unwrap();
-        let reg_err =
-            linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(&reg_dev, &good_sysfs)
-                .expect_err("regular file at block dev path must fail closed");
-        assert!(reg_err.contains("not a block device"), "{reg_err}");
+            if let Ok(meta) = std::fs::metadata("/dev/null") {
+                assert_eq!(meta.rdev(), encode_linux_dev(1, 3));
+            }
 
-        // 5. Verify encode_linux_dev matches real Linux kernel st_rdev on /dev/null (1:3)
-        if let Ok(meta) = std::fs::metadata("/dev/null") {
-            assert_eq!(meta.rdev(), encode_linux_dev(1, 3));
+            // Block node (/dev/sdb1 8:17 -> hotplug drift 8:33) + mmcblk0p4 (179:4)
+            let new_sd = tmp.join("sdb1-new");
+            match ensure_dev_node_from_sysfs(&new_sd, &sd_sysfs, SysfsDevKind::Block) {
+                Ok(true) => {
+                    assert_eq!(
+                        std::fs::symlink_metadata(&new_sd).unwrap().rdev(),
+                        encode_linux_dev(8, 17)
+                    );
+                    // Zero-syscall fast path on matching rdev
+                    assert!(
+                        ensure_dev_node_from_sysfs(&new_sd, &sd_sysfs, SysfsDevKind::Block)
+                            .unwrap()
+                    );
+                    // Hotplug rdev drift refresh: 8:17 -> 8:33
+                    let drifted_sd = tmp.join("sysfs-sdb1-drifted");
+                    std::fs::write(&drifted_sd, "8:33\n").unwrap();
+                    assert!(
+                        ensure_dev_node_from_sysfs(&new_sd, &drifted_sd, SysfsDevKind::Block)
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        std::fs::symlink_metadata(&new_sd).unwrap().rdev(),
+                        encode_linux_dev(8, 33)
+                    );
+                    // Cross-kind squatter: block node at char path MUST fail closed!
+                    let wrong_kind =
+                        ensure_dev_node_from_sysfs(&new_sd, &tty_sysfs, SysfsDevKind::Char)
+                            .expect_err("block node squatting at char path must fail closed");
+                    assert!(wrong_kind.contains("not a char device"), "{wrong_kind}");
+
+                    // mmcblk0p4 block node (179:4)
+                    let new_mmc = tmp.join("mmcblk0p4-new");
+                    assert!(
+                        ensure_dev_node_from_sysfs(&new_mmc, &mmc_sysfs, SysfsDevKind::Block)
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        std::fs::symlink_metadata(&new_mmc).unwrap().rdev(),
+                        encode_linux_dev(179, 4)
+                    );
+
+                    // Char node (/dev/ttymxc0 207:16 -> rdev drift 207:17)
+                    let new_tty = tmp.join("ttymxc0-new");
+                    assert!(
+                        ensure_dev_node_from_sysfs(&new_tty, &tty_sysfs, SysfsDevKind::Char)
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        std::fs::symlink_metadata(&new_tty).unwrap().rdev(),
+                        encode_linux_dev(207, 16)
+                    );
+                    let drifted_tty = tmp.join("sysfs-ttymxc0-drifted");
+                    std::fs::write(&drifted_tty, "207:17\n").unwrap();
+                    assert!(
+                        ensure_dev_node_from_sysfs(&new_tty, &drifted_tty, SysfsDevKind::Char)
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        std::fs::symlink_metadata(&new_tty).unwrap().rdev(),
+                        encode_linux_dev(207, 17)
+                    );
+                    // Cross-kind squatter: char node at block path MUST fail closed!
+                    let wrong_blk =
+                        ensure_dev_node_from_sysfs(&new_tty, &sd_sysfs, SysfsDevKind::Block)
+                            .expect_err("char node squatting at block path must fail closed");
+                    assert!(wrong_blk.contains("not a block device"), "{wrong_blk}");
+                }
+                Ok(false) => panic!("expected Ok(true) or Err on missing node with valid sysfs"),
+                Err(e) => {
+                    assert!(e.contains("mknodat("), "unexpected error: {e}");
+                }
+            }
         }
 
-        // 6. Verify mknodat behavior on missing node: fails loudly if unprivileged (EPERM),
-        //    or materializes a verified block node with exact rdev if privileged (CAP_MKNOD).
-        let new_dev = tmp.join("sdb1-new");
-        let res = linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(&new_dev, &good_sysfs);
-        match res {
-            Ok(true) => {
-                let meta = std::fs::symlink_metadata(&new_dev).unwrap();
-                assert_eq!(meta.rdev(), encode_linux_dev(8, 17));
-                // Repeat call hits 0-syscall matching-rdev fast path
-                assert!(linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(
-                    &new_dev,
-                    &good_sysfs
-                )
-                .unwrap());
-                // Changed major:minor in sysfs refreshes stale node cleanly!
-                let changed_sysfs = tmp.join("sysfs-changed");
-                std::fs::write(&changed_sysfs, "8:33\n").unwrap();
-                assert!(linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(
-                    &new_dev,
-                    &changed_sysfs
-                )
-                .unwrap());
-                let meta2 = std::fs::symlink_metadata(&new_dev).unwrap();
-                assert_eq!(meta2.rdev(), encode_linux_dev(8, 33));
-            }
-            Ok(false) => panic!("expected Ok(true) or Err on missing node with valid sysfs"),
-            Err(e) => {
-                assert!(e.contains("mknodat("), "unexpected error: {e}");
-            }
-        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stock_3035_fake_sysfs_gpio_aliases_wdi_usb_pwr_and_fail_loudly() {
+        assert_eq!(HW_WDI_GPIO, 84);
+        assert_eq!(HW_WDI_ALIASES, ["Watchdog Interrupt", "gpio84"]);
+        assert_eq!(HW_WDI_DISABLE_GPIO, 87);
+        assert_eq!(HW_WDI_DISABLE_ALIASES, ["Watchdog Disable", "gpio87"]);
+        assert_eq!(USB_HOST1_PWR_GPIO, 95);
+        assert_eq!(USB_HOST1_PWR_ALIASES, ["DO_HOST1_PWR", "gpio95"]);
+        assert_eq!(USB_OTG_PWR_GPIO, 111);
+        assert_eq!(USB_OTG_PWR_ALIASES, ["DO_OTG_PWR", "gpio111"]);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mzd-boot-stock3035-gpio-suite-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Pre-exported Stock 3.0.35 space-containing `Watchdog Disable` & `Watchdog Interrupt`
+        //    with `direction_may_change=0` (NO `direction` file, ONLY `value`).
+        let wdi_dis = tmp.join("Watchdog Disable");
+        let wdi_int = tmp.join("Watchdog Interrupt");
+        std::fs::create_dir_all(&wdi_dis).unwrap();
+        std::fs::create_dir_all(&wdi_int).unwrap();
+        std::fs::write(wdi_dis.join("value"), "0\n").unwrap();
+        std::fs::write(wdi_int.join("value"), "0\n").unwrap();
+
+        let dis_dir = set_sysfs_gpio_output_at(
+            &tmp,
+            HW_WDI_DISABLE_GPIO,
+            &HW_WDI_DISABLE_ALIASES,
+            true,
+            || panic!("must not export pre-exported Watchdog Disable"),
+        )
+        .expect("Watchdog Disable must drive HIGH via value-only fallback");
+        assert_eq!(dis_dir, wdi_dis);
+        assert!(!wdi_dis.join("direction").exists());
+        assert_eq!(
+            std::fs::read_to_string(wdi_dis.join("value")).unwrap(),
+            "1\n"
+        );
+
+        let kicked_dir =
+            kick_hw_wdi_at(&tmp).expect("kick_hw_wdi_at must pulse Watchdog Interrupt");
+        assert_eq!(kicked_dir, wdi_int);
+        assert!(!wdi_int.join("direction").exists());
+        // Final state after 1 -> 300 us -> 0 pulse is LOW ("0\n")!
+        assert_eq!(
+            std::fs::read_to_string(wdi_int.join("value")).unwrap(),
+            "0\n"
+        );
+
+        // 2. USB VBUS power GPIOs (`DO_HOST1_PWR` = 95, `DO_OTG_PWR` = 111) resolve both when
+        //    pre-exported with `direction_may_change=0` and when created post-export.
+        let h1_dir = tmp.join("DO_HOST1_PWR");
+        std::fs::create_dir_all(&h1_dir).unwrap();
+        std::fs::write(h1_dir.join("value"), "0\n").unwrap();
+        let h1_res = set_sysfs_gpio_output_at(
+            &tmp,
+            USB_HOST1_PWR_GPIO,
+            &USB_HOST1_PWR_ALIASES,
+            true,
+            || panic!("must not export pre-exported DO_HOST1_PWR"),
+        )
+        .expect("DO_HOST1_PWR must drive HIGH");
+        assert_eq!(h1_res, h1_dir);
+        assert_eq!(
+            std::fs::read_to_string(h1_dir.join("value")).unwrap(),
+            "1\n"
+        );
+
+        let export_file = tmp.join("export");
+        std::fs::write(&export_file, "").unwrap();
+        let otg_res =
+            set_sysfs_gpio_output_at(&tmp, USB_OTG_PWR_GPIO, &USB_OTG_PWR_ALIASES, true, || {
+                assert_eq!(std::fs::read_to_string(&export_file).unwrap(), "111\n");
+                let d = tmp.join("DO_OTG_PWR");
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("direction"), "in\n").unwrap();
+                std::fs::write(d.join("value"), "0\n").unwrap();
+            })
+            .expect("post-export DO_OTG_PWR must resolve");
+        assert_eq!(otg_res, tmp.join("DO_OTG_PWR"));
+        assert_eq!(
+            std::fs::read_to_string(otg_res.join("direction")).unwrap(),
+            "high\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(otg_res.join("value")).unwrap(),
+            "1\n"
+        );
+
+        // 3. kick_hw_wdi_at fails loudly when neither alias nor export exists.
+        let empty_root = tmp.join("empty-gpio");
+        std::fs::create_dir_all(&empty_root).unwrap();
+        let wdi_err = kick_hw_wdi_at(&empty_root).expect_err("missing gpio84 must fail loudly");
+        assert!(wdi_err.contains("sysfs gpio 84"), "{wdi_err}");
+        assert!(wdi_err.contains("Watchdog Interrupt"), "{wdi_err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn keepalive_fires_continuously_during_slow_simulated_usb_verify() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mzd-boot-keepalive-usb-verify-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let boot_dir = tmp.join("boot");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+
+        // Build a minimal real valid ARM zImage + FDT + cmu-boot.toml bundle.
+        let mut z = vec![0x5Au8; 4096];
+        z[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
+        z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        let zlen = z.len() as u32;
+        z[0x2c..0x30].copy_from_slice(&zlen.to_le_bytes());
+
+        // Minimal 64-byte valid FDT v17 header with empty root node.
+        let mut dtb = vec![0u8; 64];
+        dtb[0..4].copy_from_slice(&0xd00d_feedu32.to_be_bytes()); // magic
+        dtb[4..8].copy_from_slice(&64u32.to_be_bytes()); // totalsize
+        dtb[8..12].copy_from_slice(&40u32.to_be_bytes()); // off_dt_struct
+        dtb[12..16].copy_from_slice(&64u32.to_be_bytes()); // off_dt_strings
+        dtb[16..20].copy_from_slice(&40u32.to_be_bytes()); // off_mem_rsvmap
+        dtb[20..24].copy_from_slice(&17u32.to_be_bytes()); // version
+        dtb[24..28].copy_from_slice(&16u32.to_be_bytes()); // last_comp_version
+        dtb[32..36].copy_from_slice(&0u32.to_be_bytes()); // size_dt_strings
+        dtb[36..40].copy_from_slice(&24u32.to_be_bytes()); // size_dt_struct
+        dtb[40..44].copy_from_slice(&1u32.to_be_bytes()); // FDT_BEGIN_NODE
+        dtb[44..48].copy_from_slice(&0u32.to_be_bytes()); // "" + pad
+        dtb[48..52].copy_from_slice(&2u32.to_be_bytes()); // FDT_END_NODE
+        dtb[52..56].copy_from_slice(&9u32.to_be_bytes()); // FDT_END
+
+        let k_sha = mzd_boot_kexec::sha256::Sha256::hash_bytes(&z);
+        let d_sha = mzd_boot_kexec::sha256::Sha256::hash_bytes(&dtb);
+        std::fs::write(boot_dir.join("zImage"), &z).unwrap();
+        std::fs::write(boot_dir.join("cmu.dtb"), &dtb).unwrap();
+        std::fs::write(
+            tmp.join("cmu-boot.toml"),
+            format!(
+                "schema = 1\nname = \"Slow Stick OS\"\nboard = \"mazda-gen1-imx6q\"\n\
+                 kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
+                 [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n\
+                 [safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n"
+            ),
+        )
+        .unwrap();
+
+        let bundle_dir = tmp.clone();
+        let mut ticks = 0usize;
+        let rep = run_with_keepalive(
+            Duration::from_millis(15),
+            move || {
+                // Simulate a slow $3 USB 2.0 stick while verifying the real OS bundle.
+                std::thread::sleep(Duration::from_millis(120));
+                mzd_boot_kexec::kexec::verify_os_bundle(&bundle_dir).map_err(|e| e.to_string())
+            },
+            || {
+                ticks += 1;
+            },
+        )
+        .expect("keepalive worker must succeed")
+        .expect("real OS bundle must verify cleanly");
+
+        assert!(
+            ticks >= 4,
+            "keepalive must pump continuously during slow USB verify (got {ticks} ticks)"
+        );
+        assert_eq!(rep.name, "Slow Stick OS");
+        assert_eq!(rep.kernel_sha256.to_string(), k_sha.to_string());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

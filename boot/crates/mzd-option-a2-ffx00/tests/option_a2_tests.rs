@@ -2171,20 +2171,20 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     assert!(option_a2_ffx00::pid1_helper::needs_mmc_modules(&cfg_u));
 
     // Stock 3.0.35 pre-exported named sysfs GPIO aliases with spaces (`Watchdog Disable`,
-    // `Watchdog Interrupt`, `DO_HOST1_PWR`, `DO_OTG_PWR`) take priority over numeric gpioN!
+    // `Watchdog Interrupt`, `LVDS Powerdown`, `DO_HOST1_PWR`, `DO_OTG_PWR`) are single-sourced
+    // from `mzd-boot-menu::hw_linux` (zero duplicated resolver in `pid1_helper`)!
     let gpio_root = TempDir::new("sys-gpio-named");
     let wdi_named = gpio_root.path().join("Watchdog Interrupt");
     fs::create_dir_all(&wdi_named).unwrap();
     fs::write(wdi_named.join("value"), "0\n").unwrap();
-    let (resolved_wdi, needs_exp) = option_a2_ffx00::pid1_helper::resolve_sysfs_gpio_dir(
+    let resolved_wdi = option_a2_ffx00::pid1_helper::find_exported_sysfs_gpio_dir(
         gpio_root.path(),
-        Some(option_a2_ffx00::pid1_helper::HW_WDI_ALIAS),
+        &option_a2_ffx00::pid1_helper::HW_WDI_ALIASES,
         option_a2_ffx00::pid1_helper::HW_WDI_GPIO,
     );
-    assert_eq!(resolved_wdi, wdi_named);
-    assert!(!needs_exp);
-    // Unexported gpio148 falls back to numeric gpio148 with needs_export=true; primary Stock
-    // 3.0.35 alias is "LVDS Powerdown" (with a space), single-sourced from mzd-boot-menu.
+    assert_eq!(resolved_wdi.as_deref(), Some(wdi_named.as_path()));
+    // Unexported gpio148 returns None until exported; primary Stock 3.0.35 alias is
+    // "LVDS Powerdown" (with a space), single-sourced from mzd-boot-menu.
     assert_eq!(
         option_a2_ffx00::pid1_helper::LVDS_PWRDWN_ALIAS,
         "LVDS Powerdown"
@@ -2193,13 +2193,14 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         option_a2_ffx00::pid1_helper::LVDS_PWRDWN_ALIASES,
         ["LVDS Powerdown", "DO_LVDS_PWRDWN", "gpio148"]
     );
-    let (resolved_lvds, lvds_exp) = option_a2_ffx00::pid1_helper::resolve_sysfs_gpio_dir(
-        gpio_root.path(),
-        Some(option_a2_ffx00::pid1_helper::LVDS_PWRDWN_ALIAS),
-        option_a2_ffx00::pid1_helper::LVDS_PWRDWN_GPIO,
+    assert_eq!(
+        option_a2_ffx00::pid1_helper::find_exported_sysfs_gpio_dir(
+            gpio_root.path(),
+            &option_a2_ffx00::pid1_helper::LVDS_PWRDWN_ALIASES,
+            option_a2_ffx00::pid1_helper::LVDS_PWRDWN_GPIO,
+        ),
+        None
     );
-    assert_eq!(resolved_lvds, gpio_root.path().join("gpio148"));
-    assert!(lvds_exp);
 
     // 37-byte write-only LVDS wake sequence checksum parity (4500 = 0x1194 -> 0x87+0x94+0x11 = 0x2c)
     let bright = option_a2_ffx00::pid1_helper::encode_lvds_brightness_cmd(

@@ -2255,292 +2255,99 @@ else
     fail "Phase 4 Try (P1-1): rc=$TRY_FAIL_RC saw_rebooting=$([ -e "$P4_TRY_FAIL_MARKER" ] && echo yes || echo no)"
 fi
 
-# P0-2 / Phase 5 P1+P2: Interrupted `MZD_RECOVERY/journal.toml` Stock auto-resume routes via
-# Stock 3.0.35 PID-1 Flash-Helper (`mzd-carrier boot --extra-cmdline mzd_boot.stock_pid1=1`)
-# with FAT32 `rootfs.tar` + `SHA256SUMS` + dedicated slim `mzd_boot_initramfs` + pre-verified digests!
-P4_PID1_CARRIER_LOG="$TMP_ROOT/p4-pid1-carrier.log"
-P4_PID1_FFX="$TMP_ROOT/p4-pid1-ffx00.img"
-P4_PID1_MBR="$TMP_ROOT/p4-pid1-mbr.img"
-P4_PID1_P1="$TMP_ROOT/p4-pid1-p1"
-P4_PID1_P3="$TMP_ROOT/p4-pid1-p3"
-mkdir -p "$P4_PID1_P1" "$P4_PID1_P3"
-dd if=/dev/zero of="$P4_PID1_FFX" bs=512 count=7784 2>/dev/null
-printf 'TOOB' | dd of="$P4_PID1_FFX" bs=4 count=1 conv=notrunc 2>/dev/null
-dd if=/dev/zero of="$P4_PID1_MBR" bs=512 count=1 2>/dev/null
+# #37 PR-4: Legacy 2-hop Linux 7 <-> Stock 3.0.35 `pending-pid1.env` juggling is permanently
+# retired (Direct Stage 2 Resume is tested in 9d-3 below). Verify zero stale references remain
+# AND verify `stage_file_reuse_if_matching` reuses matching `stock-ffx00.bin` in place (same inode)
+# and atomically re-stages when 1 byte is corrupted (same size, mismatched SHA-256)!
+if ! grep -Fq 'stage_pid1_helper_handoff_and_kexec' "$OEM_SH" \
+    && ! grep -Fq 'pending-pid1.env' "$OEM_SH" \
+    && ! grep -Fq 'OEM_PID1_HANDOFF_' "$OEM_SH"; then
+    pass "#37 PR-4: legacy stage_pid1_helper_handoff_and_kexec / pending-pid1.env juggling retired from mzd-oem-prompt.sh"
+else
+    fail "#37 PR-4: stale stage_pid1_helper_handoff_and_kexec / pending-pid1.env references remain in mzd-oem-prompt.sh"
+fi
 
-printf 'USTAR-ROOTFS-PLACEHOLDER' > "$P4_USB/rootfs.tar"
-if command -v sha256sum >/dev/null 2>&1; then
-    P4_RFTAR_SHA=$(sha256sum "$P4_USB/rootfs.tar" | awk '{print $1}')
-else
-    P4_RFTAR_SHA=$(shasum -a 256 "$P4_USB/rootfs.tar" | awk '{print $1}')
-fi
-printf '%s  rootfs.tar\n' "$P4_RFTAR_SHA" > "$P4_USB/SHA256SUMS"
+P4_REUSE_FFX="$TMP_ROOT/p4-reuse-ffx00.img"
+dd if=/dev/zero of="$P4_REUSE_FFX" bs=512 count=7784 2>/dev/null
+printf 'TOOB' | dd of="$P4_REUSE_FFX" bs=4 count=1 conv=notrunc 2>/dev/null
 rm -rf "$P4_USB/MZD_RECOVERY"
-mkdir -p "$P4_USB/MZD_RECOVERY"
-cat > "$P4_USB/MZD_RECOVERY/journal.toml" << 'EOF'
-schema = 1
-operation = "install"
-stage = "install_mbr_patched"
-os_name = "Greenlight 0.5.0"
-EOF
-cp -f "$P4_USB/cmu-boot.toml" "$TMP_ROOT/p4-manifest-mbir.bak"
-printf 'SLIM_MZD_BOOT_INITRAMFS_BYTES' > "$P4_USB/boot/mzd-boot-initramfs.cpio.zst"
-if command -v sha256sum >/dev/null 2>&1; then
-    P4_MBIR_SHA=$(sha256sum "$P4_USB/boot/mzd-boot-initramfs.cpio.zst" | awk '{print $1}')
-else
-    P4_MBIR_SHA=$(shasum -a 256 "$P4_USB/boot/mzd-boot-initramfs.cpio.zst" | awk '{print $1}')
-fi
-awk -v mb_sha="$P4_MBIR_SHA" '
-    /^initramfs[[:space:]]*=/ && !in_sha {
-        print
-        print "mzd_boot_initramfs = \"boot/mzd-boot-initramfs.cpio.zst\""
-        next
-    }
-    /^\[sha256\]/ { in_sha = 1; saw_sha = 1; print; next }
-    /^initramfs[[:space:]]*=/ && in_sha {
-        print
-        print "mzd_boot_initramfs = \"" mb_sha "\""
-        wrote_mb_sha = 1
-        next
-    }
-    { print }
-    END {
-        if (!wrote_mb_sha) {
-            if (!saw_sha) print "\n[sha256]"
-            print "mzd_boot_initramfs = \"" mb_sha "\""
-        }
-    }
-' "$TMP_ROOT/p4-manifest-mbir.bak" > "$P4_USB/cmu-boot.toml"
-rm -f "$P4_PID1_CARRIER_LOG"
-cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-mbir.bak"
-cat > "$P4_USB/mzd-carrier" << EOF
+cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-reuse.bak"
+cat > "$P4_USB/mzd-carrier" << 'EOF'
 #!/bin/sh
-if [ "\$1" = "verify" ]; then
-    echo "CARRIER_VERIFY_OK"
-    exit 0
-fi
-if [ "\$1" = "boot" ]; then
-    echo "CARRIER_BOOT_RESUME_PID1: \$*" > "${P4_PID1_CARRIER_LOG}"
+if [ "$1" = "verify" ] || [ "$1" = "boot" ]; then
     exit 0
 fi
 exit 1
 EOF
 chmod +x "$P4_USB/mzd-carrier"
-OUT_P4_MBIR=$(
-    MZD_OEM_MOCK_CHOICE=resume \
+
+OUT_P4_STAGE1=$(
+    MZD_OEM_MOCK_CHOICE=install \
     MZD_OEM_MOCK_MOVING=0 \
-    MZD_OEM_PID1_HANDOFF=1 \
     MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
     MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
-    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
-    MZD_OEM_P1_DIR="$P4_PID1_P1" \
-    MZD_OEM_P3_DIR="$P4_PID1_P3" \
+    MZD_OEM_FFX00_TARGET="$P4_REUSE_FFX" \
     sh "$OEM_SH" \
         --usb-dir "$P4_USB" \
         --root "$P4_ROOT_E2E" \
         --prompt-js "$OEM_JS" 2>&1
 )
-if command -v sha256sum >/dev/null 2>&1; then
-    P4_KDTB_SHA=$(sha256sum "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
-else
-    P4_KDTB_SHA=$(shasum -a 256 "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
-fi
-assert_contains "$OUT_P4_MBIR" "OEM_PROMPT_DONE: action=resume op=install mode=pid1-handoff status=ok" "Phase 5 Resume PID-1: interrupted install journal routes via PID-1 handoff"
-if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
-    && grep -Fxq "ACTION=path-a-install" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Fxq "ROOTFS_REL=rootfs.tar" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Fxq "ROOTFS_SHA256=${P4_RFTAR_SHA}" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Fxq "INITRAMFS_REL=boot/mzd-boot-initramfs.cpio.zst" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Fxq "INITRAMFS_SHA256=${P4_MBIR_SHA}" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Fxq "KERNEL_DTB_SHA256=${P4_KDTB_SHA}" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Eq '^CMDLINE=.*direct_ibc=1' "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && [ -s "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] \
-    && grep -Fq -- "--quiesce-mount $P4_USB" "$P4_PID1_CARRIER_LOG" \
-    && grep -Fq -- "--extra-cmdline mzd_boot.stock_pid1=1" "$P4_PID1_CARRIER_LOG"; then
-    pass "Phase 5 Resume PID-1: pending-pid1.env stages rootfs.tar + mzd_boot_initramfs + pre-verified digests + mzd_boot.stock_pid1=1"
-else
-    fail "Phase 5 Resume PID-1: pending-pid1.env missing required fields ($(cat "$P4_USB/MZD_RECOVERY/pending-pid1.env" 2>/dev/null))"
-fi
-
-# Wave 5 P1-1: Dirty-FAT32 power-cut Resume MUST reuse matching `stock-ffx00.bin`,
-# `install-zImage.dtb`, and `pending-pid1.env` in place (identical inode, 0 writes/truncation),
-# and MUST fail-closed re-stage if a single byte is corrupted (same size, mismatched SHA-256)!
 if command -v sha256sum >/dev/null 2>&1; then
     P4_STOCK_SHA=$(sha256sum "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
 else
     P4_STOCK_SHA=$(shasum -a 256 "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
 fi
-P4_KDTB_INO_PRE=$(ls -i "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
 P4_STOCK_INO_PRE=$(ls -i "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
-P4_ENV_INO_PRE=$(ls -i "$P4_USB/MZD_RECOVERY/pending-pid1.env" | awk '{print $1}')
 
 OUT_P4_REUSE=$(
-    MZD_OEM_MOCK_CHOICE=resume \
+    MZD_OEM_MOCK_CHOICE=install \
     MZD_OEM_MOCK_MOVING=0 \
-    MZD_OEM_PID1_HANDOFF=1 \
     MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
     MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
-    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
-    MZD_OEM_P1_DIR="$P4_PID1_P1" \
-    MZD_OEM_P3_DIR="$P4_PID1_P3" \
+    MZD_OEM_FFX00_TARGET="$P4_REUSE_FFX" \
     sh "$OEM_SH" \
         --usb-dir "$P4_USB" \
         --root "$P4_ROOT_E2E" \
         --prompt-js "$OEM_JS" 2>&1
 )
-P4_KDTB_INO_POST=$(ls -i "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
 P4_STOCK_INO_POST=$(ls -i "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
-P4_ENV_INO_POST=$(ls -i "$P4_USB/MZD_RECOVERY/pending-pid1.env" | awk '{print $1}')
 if printf '%s\n' "$OUT_P4_REUSE" | grep -Fq "OEM_STAGE_REUSED: file=stock-ffx00.bin" \
-    && printf '%s\n' "$OUT_P4_REUSE" | grep -Fq "OEM_STAGE_REUSED: file=install-zImage.dtb" \
-    && printf '%s\n' "$OUT_P4_REUSE" | grep -Fq "OEM_STAGE_REUSED: file=pending-pid1.env" \
-    && [ "$P4_KDTB_INO_PRE" = "$P4_KDTB_INO_POST" ] \
-    && [ "$P4_STOCK_INO_PRE" = "$P4_STOCK_INO_POST" ] \
-    && [ "$P4_ENV_INO_PRE" = "$P4_ENV_INO_POST" ]; then
-    pass "Wave 5 P1-1: power-cut Resume reuses matching stock-ffx00.bin, install-zImage.dtb & pending-pid1.env in place (same inode, 0 cluster frees)"
+    && [ "$P4_STOCK_INO_PRE" = "$P4_STOCK_INO_POST" ]; then
+    pass "Wave 5 P1-1: stage_file_reuse_if_matching reuses matching stock-ffx00.bin in place (same inode, 0 cluster frees)"
 else
-    fail "Wave 5 P1-1: Resume failed to reuse matching staged files (k_ino=${P4_KDTB_INO_PRE}/${P4_KDTB_INO_POST} s_ino=${P4_STOCK_INO_PRE}/${P4_STOCK_INO_POST} e_ino=${P4_ENV_INO_PRE}/${P4_ENV_INO_POST})"
+    fail "Wave 5 P1-1: failed to reuse matching stock-ffx00.bin (ino=${P4_STOCK_INO_PRE}/${P4_STOCK_INO_POST})"
 fi
 
-# Corrupt 1 byte in both staged files (preserving exact byte size) -> MUST detect SHA-256 mismatch and re-stage!
-python3 -B - "$P4_USB/MZD_RECOVERY/install-zImage.dtb" "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" << 'PY'
+# Corrupt 1 byte in staged stock-ffx00.bin (preserving exact byte size) -> MUST detect SHA-256 mismatch and re-stage!
+python3 -B - "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" << 'PY'
 import sys
-for p in sys.argv[1:]:
-    data = bytearray(open(p, "rb").read())
-    data[-1] ^= 0xFF
-    open(p, "wb").write(data)
+p = sys.argv[1]
+data = bytearray(open(p, "rb").read())
+data[-1] ^= 0xFF
+open(p, "wb").write(data)
 PY
 OUT_P4_CORRUPT=$(
-    MZD_OEM_MOCK_CHOICE=resume \
+    MZD_OEM_MOCK_CHOICE=install \
     MZD_OEM_MOCK_MOVING=0 \
-    MZD_OEM_PID1_HANDOFF=1 \
     MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
     MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
-    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
-    MZD_OEM_P1_DIR="$P4_PID1_P1" \
-    MZD_OEM_P3_DIR="$P4_PID1_P3" \
+    MZD_OEM_FFX00_TARGET="$P4_REUSE_FFX" \
     sh "$OEM_SH" \
         --usb-dir "$P4_USB" \
         --root "$P4_ROOT_E2E" \
         --prompt-js "$OEM_JS" 2>&1
 )
-mv -f "$TMP_ROOT/p4-carrier-mbir.bak" "$P4_USB/mzd-carrier"
-mv -f "$TMP_ROOT/p4-manifest-mbir.bak" "$P4_USB/cmu-boot.toml"
+mv -f "$TMP_ROOT/p4-carrier-reuse.bak" "$P4_USB/mzd-carrier"
 if command -v sha256sum >/dev/null 2>&1; then
-    P4_KDTB_SHA_FIXED=$(sha256sum "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
     P4_STOCK_SHA_FIXED=$(sha256sum "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
 else
-    P4_KDTB_SHA_FIXED=$(shasum -a 256 "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
     P4_STOCK_SHA_FIXED=$(shasum -a 256 "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
 fi
 if ! printf '%s\n' "$OUT_P4_CORRUPT" | grep -Fq "OEM_STAGE_REUSED: file=stock-ffx00.bin" \
-    && ! printf '%s\n' "$OUT_P4_CORRUPT" | grep -Fq "OEM_STAGE_REUSED: file=install-zImage.dtb" \
-    && [ "$P4_KDTB_SHA_FIXED" = "$P4_KDTB_SHA" ] \
     && [ "$P4_STOCK_SHA_FIXED" = "$P4_STOCK_SHA" ]; then
-    pass "Wave 5 P1-1: Resume detects 1-byte SHA-256 mismatch (same size) and atomically re-stages verified files"
+    pass "Wave 5 P1-1: stage_file_reuse_if_matching detects 1-byte SHA-256 mismatch (same size) and atomically re-stages"
 else
-    fail "Wave 5 P1-1: Resume did not re-stage corrupted files (k=${P4_KDTB_SHA_FIXED} vs ${P4_KDTB_SHA}, s=${P4_STOCK_SHA_FIXED} vs ${P4_STOCK_SHA})"
-fi
-rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs.tar" "$P4_USB/SHA256SUMS" "$P4_USB/boot/mzd-boot-initramfs.cpio.zst"
-
-# P1-3: RESUME_OP=uninstall on an OS USB stick carrying cmu-boot.toml + mzd-carrier MUST verify
-# and stage mzd-carrier so live Stock routes uninstall resume through PID-1 Flash-Helper!
-mkdir -p "$P4_USB/MZD_RECOVERY"
-cat > "$P4_USB/MZD_RECOVERY/journal.toml" << 'EOF'
-schema = 1
-operation = "uninstall"
-stage = "uninstall_sector0_restored"
-os_name = "Greenlight 0.5.0"
-EOF
-rm -f "$P4_PID1_CARRIER_LOG"
-cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-p13.bak"
-cat > "$P4_USB/mzd-carrier" << EOF
-#!/bin/sh
-if [ "\$1" = "verify" ]; then
-    echo "CARRIER_VERIFY_OK"
-    exit 0
-fi
-if [ "\$1" = "boot" ]; then
-    echo "CARRIER_BOOT_UNINSTALL_RESUME: \$*" > "${P4_PID1_CARRIER_LOG}"
-    exit 0
-fi
-exit 1
-EOF
-chmod +x "$P4_USB/mzd-carrier"
-OUT_P4_P13=$(
-    MZD_OEM_MOCK_CHOICE=resume \
-    MZD_OEM_MOCK_MOVING=0 \
-    MZD_OEM_PID1_HANDOFF=1 \
-    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
-    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
-    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
-    MZD_OEM_P1_DIR="$P4_PID1_P1" \
-    MZD_OEM_P3_DIR="$P4_PID1_P3" \
-    sh "$OEM_SH" \
-        --usb-dir "$P4_USB" \
-        --root "$P4_ROOT_E2E" \
-        --prompt-js "$OEM_JS" 2>&1
-)
-mv -f "$TMP_ROOT/p4-carrier-p13.bak" "$P4_USB/mzd-carrier"
-assert_contains "$OUT_P4_P13" "OEM_RESUME_CARRIER_VERIFY: PASS" "Phase 4 Resume (P1-3): uninstall resume stages verified mzd-carrier on OS USB"
-assert_contains "$OUT_P4_P13" "OEM_PROMPT_DONE: action=resume op=uninstall mode=pid1-handoff status=ok" "Phase 4 Resume (P1-3): live uninstall resume routes through PID-1 Flash-Helper"
-if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
-    && grep -Fxq "ACTION=path-a-uninstall" "$P4_USB/MZD_RECOVERY/pending-pid1.env" \
-    && grep -Fq -- "--extra-cmdline mzd_boot.stock_pid1=1" "$P4_PID1_CARRIER_LOG"; then
-    pass "Phase 4 Resume (P1-3): uninstall resume staged ACTION=path-a-uninstall & passed --extra-cmdline mzd_boot.stock_pid1=1"
-else
-    fail "Phase 4 Resume (P1-3): uninstall resume pending-pid1.env or carrier extra-cmdline missing!"
-fi
-
-# P2-2: Non-Stock ffx00 Sector 0 without any valid factory Sector 0 (USB/MZD_RECOVERY/MZF1) MUST
-# fail closed BEFORE invoking mzd-carrier boot!
-rm -f "$P4_PID1_CARRIER_LOG" "$P4_USB/factory-sector0.bin" "$P4_USB/MZD_RECOVERY/ffx00-sector0.bin"
-cp -f "$P4_USB/option-a2-ffx00" "$TMP_ROOT/p4-a2-p22.bak"
-cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-p22.bak"
-cat > "$P4_USB/option-a2-ffx00" << 'EOF'
-#!/bin/sh
-if [ "$1" = "inspect" ]; then
-    echo "entry[0] end_excl=44680"
-    exit 0
-fi
-exit 0
-EOF
-cat > "$P4_USB/mzd-carrier" << EOF
-#!/bin/sh
-if [ "\$1" = "verify" ]; then exit 0; fi
-if [ "\$1" = "boot" ]; then echo "SHOULD_NOT_KEXEC" > "${P4_PID1_CARRIER_LOG}"; exit 0; fi
-exit 1
-EOF
-chmod +x "$P4_USB/option-a2-ffx00" "$P4_USB/mzd-carrier"
-P22_EMPTY_BOOT1="$TMP_ROOT/p4-p22-empty-boot1.img"
-dd if=/dev/zero of="$P22_EMPTY_BOOT1" bs=4096 count=1 2>/dev/null
-P22_RC=0
-OUT_P4_P22=$(
-    MZD_OEM_MOCK_CHOICE=resume \
-    MZD_OEM_MOCK_MOVING=0 \
-    MZD_OEM_PID1_HANDOFF=1 \
-    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
-    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
-    MZD_OEM_BOOT1_TARGET="$P22_EMPTY_BOOT1" \
-    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
-    MZD_OEM_P1_DIR="$P4_PID1_P1" \
-    MZD_OEM_P3_DIR="$P4_PID1_P3" \
-    sh "$OEM_SH" \
-        --usb-dir "$P4_USB" \
-        --root "$P4_ROOT_E2E" \
-        --prompt-js "$OEM_JS" 2>&1
-) || P22_RC=$?
-mv -f "$TMP_ROOT/p4-a2-p22.bak" "$P4_USB/option-a2-ffx00"
-mv -f "$TMP_ROOT/p4-carrier-p22.bak" "$P4_USB/mzd-carrier"
-if [ "$P22_RC" -ne 0 ] && printf '%s' "$OUT_P4_P22" | grep -Fq "OEM_PID1_HANDOFF_ABORT: missing_factory_sector0_for_non_stock_ffx00" && [ ! -e "$P4_PID1_CARRIER_LOG" ]; then
-    pass "Phase 4 Resume (P2-2): non-Stock ffx00 without valid factory Sector 0 fails closed before kexec"
-else
-    fail "Phase 4 Resume (P2-2): expected fail-closed abort before kexec (rc=$P22_RC log=$([ -e "$P4_PID1_CARRIER_LOG" ] && echo present || echo absent))"
+    fail "Wave 5 P1-1: did not re-stage corrupted stock-ffx00.bin (got=${P4_STOCK_SHA_FIXED} want=${P4_STOCK_SHA})"
 fi
 rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs"
 
