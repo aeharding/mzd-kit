@@ -880,6 +880,18 @@ pub const LVDS_NORMAL_MODE_CMD: [u8; 11] = [
     0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, 0x88,
 ];
 pub const LVDS_BRIGHTNESS_WAKE_SAFE: u16 = 4_500;
+/// GMSL serializer/deserializer pixel-clock lock settle delay after `DO_LVDS_PWRDWN` HIGH
+/// before issuing Pass 1 of the MAX9259/MAX9260 HDCP-off wake sequence (matches `mzd-boot`'s
+/// silicon-proven `50 ms` warm-kexec settle).
+pub const LVDS_GMSL_SETTLE_MS: u64 = 50;
+/// Inter-frame delay between individual UART frames on `/dev/ttymxc0` (`230400 8E1`).
+pub const LVDS_FRAME_GAP_MS: u64 = 10;
+/// Retry delay between Pass 1 and Pass 2 of the HDCP-off wake sequence (matches `mzd-boot`'s
+/// silicon-proven `150 ms` retry so direct `mzd_boot.stock_pid1=1` Resume from warm Stock
+/// `74.00.324A` (`HdcpModeStatus = 1`) never exhibits MAX9259 HDCP confetti snow).
+pub const LVDS_WAKE_RETRY_DELAY_MS: u64 = 150;
+/// Number of complete 37-byte LVDS wake passes sent after `DO_LVDS_PWRDWN` release.
+pub const LVDS_WAKE_PASSES: usize = 2;
 
 /// Encode the 11-byte Mazda Gen-1 write-only LVDS brightness frame (`0..=10_000`).
 pub fn encode_lvds_brightness_cmd(level: u16) -> [u8; 11] {
@@ -887,6 +899,37 @@ pub fn encode_lvds_brightness_cmd(level: u16) -> [u8; 11] {
     let [lo, hi] = clamped.to_le_bytes();
     let csum = 0x87u8.wrapping_add(lo).wrapping_add(hi);
     [0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, lo, hi, csum]
+}
+
+/// Execute the silicon-proven two-pass write-only MAX9259/MAX9260 LVDS HDCP-off + brightness
+/// wake sequence (`50 ms` GMSL lock settle -> Pass 1 `37 B` -> `150 ms` retry delay -> Pass 2
+/// `37 B`). Pure cross-platform helper so unit tests can assert exact bytes and timing.
+pub fn run_lvds_wake_passes<W, S>(brightness: u16, mut write_frame: W, mut sleep_ms: S) -> bool
+where
+    W: FnMut(&[u8]) -> bool,
+    S: FnMut(u64),
+{
+    let bright = encode_lvds_brightness_cmd(brightness);
+    let frames: [&[u8]; 5] = [
+        &LVDS_SER_HDCP_OFF_CMD,
+        &LVDS_DESER_HDCP_OFF_CMD,
+        &LVDS_DESER_AUTO_RESET_CMD,
+        &LVDS_NORMAL_MODE_CMD,
+        &bright,
+    ];
+    sleep_ms(LVDS_GMSL_SETTLE_MS);
+    for pass in 0..LVDS_WAKE_PASSES {
+        if pass > 0 {
+            sleep_ms(LVDS_WAKE_RETRY_DELAY_MS);
+        }
+        for frame in frames {
+            if !write_frame(frame) {
+                return false;
+            }
+            sleep_ms(LVDS_FRAME_GAP_MS);
+        }
+    }
+    true
 }
 
 /// Resolve a sysfs GPIO directory under `sys_gpio_root` (`/sys/class/gpio`), preferring Stock
@@ -1610,11 +1653,10 @@ mod linux_sys {
     use super::{
         DEFAULT_BOOT1_DEVICE, DiskGeometry, Fb0ProgressPresenter, FbProgressKind,
         FlashHelperConfig, FlashHelperExecReport, HW_WDI_ALIAS, HW_WDI_DISABLE_ALIAS,
-        HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_DESER_AUTO_RESET_CMD,
-        LVDS_DESER_HDCP_OFF_CMD, LVDS_NORMAL_MODE_CMD, LVDS_PWRDWN_ALIAS, LVDS_PWRDWN_GPIO,
-        LVDS_SER_HDCP_OFF_CMD, MIN_SCRATCH_FREE_BYTES, MzdBootPayloadSpec, OptionA2Error,
-        PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions, ProgressEmitKind,
-        ProgressEmitThrottle, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
+        HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_PWRDWN_ALIAS,
+        LVDS_PWRDWN_GPIO, LVDS_WAKE_PASSES, MIN_SCRATCH_FREE_BYTES, MzdBootPayloadSpec,
+        OptionA2Error, PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions,
+        ProgressEmitKind, ProgressEmitThrottle, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
         RELFS_BULK_RESTORE_MOUNT_OPTS, RecoveryOperation, RecoveryStage, RootfsSource,
         ScratchMediaKind, ShrinkPolicy, SlotBootMode, SlotOsInstallSpec, USB_HOST1_PWR_ALIAS,
         USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIAS, USB_OTG_PWR_GPIO,
@@ -1625,8 +1667,8 @@ mod linux_sys {
         execute_path_a_uninstall_or_resume, load_recovery_journal, parse_elf_pt_interp,
         probe_scratch_directory, resolve_ext4_module_paths, resolve_mmc_module_paths,
         resolve_modules_dep_chain, resolve_relfs_module_paths, resolve_spidev_module_path,
-        resolve_sysfs_gpio_dir, resolve_under_root, validate_relfs_mount_opts,
-        validate_vip_spi_dev,
+        resolve_sysfs_gpio_dir, resolve_under_root, run_lvds_wake_passes,
+        validate_relfs_mount_opts, validate_vip_spi_dev,
     };
     use std::ffi::{CString, c_char, c_int, c_long, c_ulong, c_void};
     use std::fs::{File, OpenOptions};
@@ -2321,11 +2363,14 @@ mod linux_sys {
         );
     }
 
-    /// Best-effort MAX9259 LVDS wake (`gpio148` HIGH + 30 ms lock + verified 37-byte write-only
-    /// wake sequence on `/dev/ttymxc0` `230400 8E1`, `CREAD=0`, zero touch RX!).
+    /// Best-effort MAX9259 LVDS wake (`gpio148` HIGH + `50 ms` GMSL lock settle + two-pass
+    /// verified 37-byte write-only HDCP-off & brightness sequence separated by `150 ms` on
+    /// `/dev/ttymxc0` `230400 8E1`, `CREAD=0`, zero touch RX!).
+    /// Mirrors `mzd-boot`'s silicon-proven warm-kexec settle + retry so direct
+    /// `mzd_boot.stock_pid1=1` Resume from running Stock `74.00.324A` (`HdcpModeStatus = 1`)
+    /// never exhibits MAX9259 HDCP confetti snow.
     pub(super) fn wake_lvds_display_best_effort() {
         let _ = setup_sysfs_gpio_out_named(Some(LVDS_PWRDWN_ALIAS), LVDS_PWRDWN_GPIO, true);
-        std::thread::sleep(Duration::from_millis(30));
         let _ = wait_char_dev(
             Path::new("/dev/ttymxc0"),
             "/sys/class/tty/ttymxc0/dev",
@@ -2356,26 +2401,16 @@ mod linux_sys {
                 | B230400;
             let _ = unsafe { ioctl(fd, TCSETS, &tio) };
         }
-        let bright = encode_lvds_brightness_cmd(LVDS_BRIGHTNESS_WAKE_SAFE);
-        let frames: [&[u8]; 5] = [
-            &LVDS_SER_HDCP_OFF_CMD,
-            &LVDS_DESER_HDCP_OFF_CMD,
-            &LVDS_DESER_AUTO_RESET_CMD,
-            &LVDS_NORMAL_MODE_CMD,
-            &bright,
-        ];
-        let mut ok = true;
-        for f in frames {
-            if tty.write_all(f).is_err() {
-                ok = false;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        println!(
-            "GL_FLASH_HELPER_LVDS_WAKE: {}",
-            if ok { "ok" } else { "warn=write" }
+        let ok = run_lvds_wake_passes(
+            LVDS_BRIGHTNESS_WAKE_SAFE,
+            |frame| tty.write_all(frame).is_ok(),
+            |ms| std::thread::sleep(Duration::from_millis(ms)),
         );
+        if ok {
+            println!("GL_FLASH_HELPER_LVDS_WAKE: ok (passes={LVDS_WAKE_PASSES})");
+        } else {
+            println!("GL_FLASH_HELPER_LVDS_WAKE: warn=write");
+        }
     }
 
     /// Fade LVDS backlight cleanly to PWM=0 before rebooting so the panel never flashes static.

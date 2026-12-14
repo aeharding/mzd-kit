@@ -95,12 +95,13 @@ Every millisecond of first-time Install, A/B Swap, and Restore Factory is design
    - If your car already has the exact same `mzd-boot` SHA-256, internal boot flash (`/dev/ffx00`) is **skipped completely** (zero flash wear).
    - Otherwise, `mzd-boot` **(1)** flips Sector 0 back to factory **Mazda Connect** first (~1 ms), **(2)** writes and SHA-256 verifies the new `mzd-boot` into unused tail space, and **(3)** flips Sector 0 to the new `mzd-boot` last (~1 ms) — **`~36 s` total** on real hardware. Even a power cut mid-flash lands straight in unmodified factory **Mazda Connect**!
 4. **Unbreakable even from a broken custom system:** During daily driving, your installed partition (`mmcblk0p3`) is mounted **read-only (`ro`)**, and Mazda's factory settings (`p2`), voice/media (`p1`), and partition table (MBR) are kernel-locked read-only forever. Even if a buggy system crashes or runs `rm -rf /`, holding **`Back`** while booting still opens standalone `mzd-boot` cleanly.
-5. **Ultimate nuclear fallback:** Because **Mazda's permanent factory bootloader chip** *(tech ref: SPI-NOR `mtd0..mtd8`)* and factory **Mazda Connect** kernel sectors are never overwritten, even if every removable drive were lost mid-transition, an official Mazda `.up` firmware update USB stick still restores factory **Mazda Connect** completely.
+5. **Ultimate nuclear fallback:** Because **Mazda's permanent factory bootloader chip** *(tech ref: SPI-NOR `mtd0..mtd8`)* and factory **Mazda Connect** kernel sectors are never overwritten, even if every removable drive were lost mid-transition, an official Mazda `.up` firmware update USB stick still restores factory **Mazda Connect** completely. See the step-by-step **[`docs/FACTORY_RECOVERY.md`](FACTORY_RECOVERY.md)** guide for the full stage-by-stage power-cut matrix and all three recovery paths (`MZD_RECOVERY/` Resume, `Hold Back` → `Restore Factory`, and official `.up` recovery).
 
 ---
 
 ## Related Guides
 
+- [`docs/FACTORY_RECOVERY.md`](FACTORY_RECOVERY.md) — Stage-by-stage power-cut safety matrix, `MZD_RECOVERY/` USB Resume, `Hold Back` recovery, and official Mazda `.up` firmware recovery
 - [`docs/ONBOARDING.md`](ONBOARDING.md) — The 4 real-world stories, supported Gen-1 Mazda models, and complete storage footprint table
 - [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) — Building & packing your own custom OS, regional `mmcblk0p3` space budgets, and `GUEST_CAP_BOOT_UI` opt-out
 - [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) — Protecting the soldered eMMC, regional `mmcblk0p3` limits, and hardware stewardship

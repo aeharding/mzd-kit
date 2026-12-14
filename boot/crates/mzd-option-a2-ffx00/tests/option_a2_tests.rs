@@ -2210,6 +2210,56 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
             + bright.len(),
         37
     );
+
+    // Wave 5 P1-2: two-pass MAX9259/MAX9260 HDCP-off wake timing (50 ms settle + Pass 1 + 150 ms + Pass 2)
+    assert_eq!(option_a2_ffx00::pid1_helper::LVDS_GMSL_SETTLE_MS, 50);
+    assert_eq!(option_a2_ffx00::pid1_helper::LVDS_FRAME_GAP_MS, 10);
+    assert_eq!(option_a2_ffx00::pid1_helper::LVDS_WAKE_RETRY_DELAY_MS, 150);
+    assert_eq!(option_a2_ffx00::pid1_helper::LVDS_WAKE_PASSES, 2);
+
+    let mut sent_frames: Vec<Vec<u8>> = Vec::new();
+    let mut sleeps: Vec<u64> = Vec::new();
+    let ok = option_a2_ffx00::pid1_helper::run_lvds_wake_passes(
+        option_a2_ffx00::pid1_helper::LVDS_BRIGHTNESS_WAKE_SAFE,
+        |f| {
+            sent_frames.push(f.to_vec());
+            true
+        },
+        |ms| sleeps.push(ms),
+    );
+    assert!(ok);
+    assert_eq!(sent_frames.len(), 10, "2 passes x 5 frames");
+    let total_bytes: usize = sent_frames.iter().map(Vec::len).sum();
+    assert_eq!(total_bytes, 74, "2 passes x 37 bytes");
+    assert_eq!(sent_frames[0..5], sent_frames[5..10]);
+    assert_eq!(
+        sent_frames[0],
+        option_a2_ffx00::pid1_helper::LVDS_SER_HDCP_OFF_CMD
+    );
+    assert_eq!(
+        sent_frames[1],
+        option_a2_ffx00::pid1_helper::LVDS_DESER_HDCP_OFF_CMD
+    );
+    assert_eq!(sent_frames[4], bright);
+    assert_eq!(
+        sleeps,
+        vec![50, 10, 10, 10, 10, 10, 150, 10, 10, 10, 10, 10]
+    );
+
+    // Fail-fast on write error (aborts before Pass 2 150 ms sleep).
+    let mut err_sleeps: Vec<u64> = Vec::new();
+    let mut writes = 0usize;
+    let failed = option_a2_ffx00::pid1_helper::run_lvds_wake_passes(
+        option_a2_ffx00::pid1_helper::LVDS_BRIGHTNESS_WAKE_SAFE,
+        |_| {
+            writes += 1;
+            writes < 2
+        },
+        |ms| err_sleeps.push(ms),
+    );
+    assert!(!failed);
+    assert_eq!(writes, 2);
+    assert_eq!(err_sleeps, vec![50, 10]);
 }
 
 #[test]

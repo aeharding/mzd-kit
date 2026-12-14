@@ -2265,6 +2265,7 @@ P4_PID1_P1="$TMP_ROOT/p4-pid1-p1"
 P4_PID1_P3="$TMP_ROOT/p4-pid1-p3"
 mkdir -p "$P4_PID1_P1" "$P4_PID1_P3"
 dd if=/dev/zero of="$P4_PID1_FFX" bs=512 count=7784 2>/dev/null
+printf 'TOOB' | dd of="$P4_PID1_FFX" bs=4 count=1 conv=notrunc 2>/dev/null
 dd if=/dev/zero of="$P4_PID1_MBR" bs=512 count=1 2>/dev/null
 
 printf 'USTAR-ROOTFS-PLACEHOLDER' > "$P4_USB/rootfs.tar"
@@ -2340,8 +2341,6 @@ OUT_P4_MBIR=$(
         --root "$P4_ROOT_E2E" \
         --prompt-js "$OEM_JS" 2>&1
 )
-mv -f "$TMP_ROOT/p4-carrier-mbir.bak" "$P4_USB/mzd-carrier"
-mv -f "$TMP_ROOT/p4-manifest-mbir.bak" "$P4_USB/cmu-boot.toml"
 if command -v sha256sum >/dev/null 2>&1; then
     P4_KDTB_SHA=$(sha256sum "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
 else
@@ -2362,6 +2361,88 @@ if [ -f "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] \
     pass "Phase 5 Resume PID-1: pending-pid1.env stages rootfs.tar + mzd_boot_initramfs + pre-verified digests + mzd_boot.stock_pid1=1"
 else
     fail "Phase 5 Resume PID-1: pending-pid1.env missing required fields ($(cat "$P4_USB/MZD_RECOVERY/pending-pid1.env" 2>/dev/null))"
+fi
+
+# Wave 5 P1-1: Dirty-FAT32 power-cut Resume MUST reuse matching `stock-ffx00.bin`,
+# `install-zImage.dtb`, and `pending-pid1.env` in place (identical inode, 0 writes/truncation),
+# and MUST fail-closed re-stage if a single byte is corrupted (same size, mismatched SHA-256)!
+if command -v sha256sum >/dev/null 2>&1; then
+    P4_STOCK_SHA=$(sha256sum "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
+else
+    P4_STOCK_SHA=$(shasum -a 256 "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
+fi
+P4_KDTB_INO_PRE=$(ls -i "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
+P4_STOCK_INO_PRE=$(ls -i "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
+P4_ENV_INO_PRE=$(ls -i "$P4_USB/MZD_RECOVERY/pending-pid1.env" | awk '{print $1}')
+
+OUT_P4_REUSE=$(
+    MZD_OEM_MOCK_CHOICE=resume \
+    MZD_OEM_MOCK_MOVING=0 \
+    MZD_OEM_PID1_HANDOFF=1 \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
+    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
+    MZD_OEM_P1_DIR="$P4_PID1_P1" \
+    MZD_OEM_P3_DIR="$P4_PID1_P3" \
+    sh "$OEM_SH" \
+        --usb-dir "$P4_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+P4_KDTB_INO_POST=$(ls -i "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
+P4_STOCK_INO_POST=$(ls -i "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
+P4_ENV_INO_POST=$(ls -i "$P4_USB/MZD_RECOVERY/pending-pid1.env" | awk '{print $1}')
+if printf '%s\n' "$OUT_P4_REUSE" | grep -Fq "OEM_STAGE_REUSED: file=stock-ffx00.bin" \
+    && printf '%s\n' "$OUT_P4_REUSE" | grep -Fq "OEM_STAGE_REUSED: file=install-zImage.dtb" \
+    && printf '%s\n' "$OUT_P4_REUSE" | grep -Fq "OEM_STAGE_REUSED: file=pending-pid1.env" \
+    && [ "$P4_KDTB_INO_PRE" = "$P4_KDTB_INO_POST" ] \
+    && [ "$P4_STOCK_INO_PRE" = "$P4_STOCK_INO_POST" ] \
+    && [ "$P4_ENV_INO_PRE" = "$P4_ENV_INO_POST" ]; then
+    pass "Wave 5 P1-1: power-cut Resume reuses matching stock-ffx00.bin, install-zImage.dtb & pending-pid1.env in place (same inode, 0 cluster frees)"
+else
+    fail "Wave 5 P1-1: Resume failed to reuse matching staged files (k_ino=${P4_KDTB_INO_PRE}/${P4_KDTB_INO_POST} s_ino=${P4_STOCK_INO_PRE}/${P4_STOCK_INO_POST} e_ino=${P4_ENV_INO_PRE}/${P4_ENV_INO_POST})"
+fi
+
+# Corrupt 1 byte in both staged files (preserving exact byte size) -> MUST detect SHA-256 mismatch and re-stage!
+python3 -B - "$P4_USB/MZD_RECOVERY/install-zImage.dtb" "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" << 'PY'
+import sys
+for p in sys.argv[1:]:
+    data = bytearray(open(p, "rb").read())
+    data[-1] ^= 0xFF
+    open(p, "wb").write(data)
+PY
+OUT_P4_CORRUPT=$(
+    MZD_OEM_MOCK_CHOICE=resume \
+    MZD_OEM_MOCK_MOVING=0 \
+    MZD_OEM_PID1_HANDOFF=1 \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$P4_PID1_FFX" \
+    MZD_OEM_MBR_TARGET="$P4_PID1_MBR" \
+    MZD_OEM_P1_DIR="$P4_PID1_P1" \
+    MZD_OEM_P3_DIR="$P4_PID1_P3" \
+    sh "$OEM_SH" \
+        --usb-dir "$P4_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+mv -f "$TMP_ROOT/p4-carrier-mbir.bak" "$P4_USB/mzd-carrier"
+mv -f "$TMP_ROOT/p4-manifest-mbir.bak" "$P4_USB/cmu-boot.toml"
+if command -v sha256sum >/dev/null 2>&1; then
+    P4_KDTB_SHA_FIXED=$(sha256sum "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
+    P4_STOCK_SHA_FIXED=$(sha256sum "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
+else
+    P4_KDTB_SHA_FIXED=$(shasum -a 256 "$P4_USB/MZD_RECOVERY/install-zImage.dtb" | awk '{print $1}')
+    P4_STOCK_SHA_FIXED=$(shasum -a 256 "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
+fi
+if ! printf '%s\n' "$OUT_P4_CORRUPT" | grep -Fq "OEM_STAGE_REUSED: file=stock-ffx00.bin" \
+    && ! printf '%s\n' "$OUT_P4_CORRUPT" | grep -Fq "OEM_STAGE_REUSED: file=install-zImage.dtb" \
+    && [ "$P4_KDTB_SHA_FIXED" = "$P4_KDTB_SHA" ] \
+    && [ "$P4_STOCK_SHA_FIXED" = "$P4_STOCK_SHA" ]; then
+    pass "Wave 5 P1-1: Resume detects 1-byte SHA-256 mismatch (same size) and atomically re-stages verified files"
+else
+    fail "Wave 5 P1-1: Resume did not re-stage corrupted files (k=${P4_KDTB_SHA_FIXED} vs ${P4_KDTB_SHA}, s=${P4_STOCK_SHA_FIXED} vs ${P4_STOCK_SHA})"
 fi
 rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs.tar" "$P4_USB/SHA256SUMS" "$P4_USB/boot/mzd-boot-initramfs.cpio.zst"
 
