@@ -42,8 +42,8 @@ use mzdd_core::server::{merge_step, MzdRuntimeServer};
 use mzdd_core::tuner::OemBusTxPolicy;
 use path_a::{
     cmdline_has_live_usb, cmdline_requests_skip_menu, invoke_boot_menu, invoke_reboot_stock,
-    invoke_uninstall, invoke_usb_update, path_a_p3_has_boot_state, wait_pid_gone,
-    BOOT_MENU_RAN_MARKER,
+    invoke_uninstall, invoke_usb_update, is_p3_persist_active, path_a_p3_has_boot_state,
+    query_p3_persist_avail_bytes, wait_pid_gone, BOOT_MENU_RAN_MARKER, PATH_A_PERSIST_MNT,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,37 @@ use usb_probe::VerifiedUsbBundle;
 use workers::{spawn_linux_workers, LinuxWorkerArgs};
 
 const RUNTIME_STOCK_BACKUP_FALLBACK: &str = "/run/mzd-boot/ffx00-stock.bin";
+const P3_GUEST_QUOTA_CAP_BYTES: u64 = 256 * 1024 * 1024;
+const P3_GUEST_QUOTA_FALLBACK_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_GUEST_QUOTA_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Resolve honest `GuestStorageInfo` backing & quota bytes:
+/// - Live-USB Try (`live_usb == true`): strictly volatile `Memory` (zero-write RAM-only).
+/// - Path A `mmcblk0p3` ext4 persistence: internal persistent eMMC (`Boot1` wire variant,
+///   preserving Protocol v1 ABI) with live `statvfs` available bytes capped at `256 MiB`.
+/// - Legacy non-Path-A: `Boot1` with probed `boot1_bytes` (or 16 MiB default).
+fn resolve_guest_storage_config(
+    live_usb: bool,
+    p3_persist_active: bool,
+    p3_avail_bytes: Option<u64>,
+    boot1_bytes: u64,
+) -> (GuestStorageBacking, u64) {
+    if live_usb {
+        return (GuestStorageBacking::Memory, DEFAULT_GUEST_QUOTA_BYTES);
+    }
+    if p3_persist_active {
+        let quota = p3_avail_bytes
+            .map(|b| b.min(P3_GUEST_QUOTA_CAP_BYTES))
+            .unwrap_or(P3_GUEST_QUOTA_FALLBACK_BYTES);
+        return (GuestStorageBacking::Boot1, quota);
+    }
+    let quota = if boot1_bytes > 0 {
+        boot1_bytes
+    } else {
+        DEFAULT_GUEST_QUOTA_BYTES
+    };
+    (GuestStorageBacking::Boot1, quota)
+}
 
 static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -300,13 +331,26 @@ fn main() {
 
     let proc_cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let live_usb = cmdline_has_live_usb(&proc_cmdline);
+    let p3_persist_active = !live_usb && is_p3_persist_active();
+    let p3_avail_bytes = if p3_persist_active {
+        query_p3_persist_avail_bytes()
+    } else {
+        None
+    };
+    let (guest_storage_backing, guest_storage_quota_bytes) =
+        resolve_guest_storage_config(live_usb, p3_persist_active, p3_avail_bytes, boot1_bytes);
     let stock_ok = verify_stock_backup(&cli.stock_backup);
     let can_reboot_stock = live_usb || path_a_p3_has_boot_state() || stock_ok;
     let menu_already_ran =
         Path::new(BOOT_MENU_RAN_MARKER).exists() || cmdline_requests_skip_menu(&proc_cmdline);
     if live_usb {
         eprintln!(
-            "mzdd: Live-USB Try mode active (MzdFlags::LIVE_USB=1; USB bundle probe suppressed)"
+            "mzdd: Live-USB Try mode active (MzdFlags::LIVE_USB=1; RAM-only zero-write; USB bundle probe suppressed)"
+        );
+    } else if p3_persist_active {
+        eprintln!(
+            "mzdd: Path A mmcblk0p3 ext4 persistence active at {PATH_A_PERSIST_MNT} (quota={} MiB)",
+            guest_storage_quota_bytes / (1024 * 1024)
         );
     }
     let cfg = EngineConfig {
@@ -319,12 +363,8 @@ fn main() {
         boot1_bytes,
         allow_sim_inject: false, // STRICT: 0x0F00 ALWAYS returns AckStatus::Unsupported on hardware!
         guest_storage_path: cli.guest_dir.to_string_lossy().into_owned(),
-        guest_storage_backing: GuestStorageBacking::Boot1,
-        guest_storage_quota_bytes: if boot1_bytes > 0 {
-            boot1_bytes
-        } else {
-            16 * 1024 * 1024
-        },
+        guest_storage_backing,
+        guest_storage_quota_bytes,
         hw_prefs_path: Some(cli.prefs_file.clone()),
         power: PowerConfig {
             prewake_enabled: cli.prewake,
@@ -389,6 +429,7 @@ fn main() {
         let wake_bt = wake.clone();
         match bt_worker::linux::spawn_bt_worker(
             cli.bt_adapter_name.clone(),
+            !live_usb,
             Arc::clone(&stop_bt),
             move |update| push_hw_event(&inbox_bt, &wake_bt, HwEvent::BtUpdate(update)),
         ) {
@@ -528,6 +569,11 @@ fn main() {
         desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
         if agg.lvds_wake_requested {
             lvds_wake_gen.fetch_add(1, Ordering::Release);
+        }
+        // Flush pending `hw-prefs.cfg` and `syncfs` BEFORE enqueuing VIP TX frames so ACC-OFF
+        // `PowerdownReady` / `PowerHold(false)` NEVER reach the VIP MCU before ext4 commits!
+        if agg.persist_hw_prefs || agg.sync_guest_storage {
+            server.flush_persistence(&mut agg);
         }
         if !agg.bus_tx.is_empty() || !vip_direct_tx.is_empty() {
             if let Ok(mut txq) = vip_tx_queue.lock() {
@@ -892,5 +938,38 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_guest_storage_config_distinguishes_live_usb_path_a_p3_and_legacy_boot1() {
+        // 1. Live-USB Try ALWAYS reports volatile Memory (even if p3 or boot1 exist!).
+        assert_eq!(
+            resolve_guest_storage_config(true, true, Some(1024 * 1024 * 1024), 4 * 1024 * 1024),
+            (GuestStorageBacking::Memory, DEFAULT_GUEST_QUOTA_BYTES)
+        );
+        // 2. Path A p3 persistence caps statvfs available bytes at 256 MiB.
+        assert_eq!(
+            resolve_guest_storage_config(false, true, Some(900 * 1024 * 1024), 4 * 1024 * 1024),
+            (GuestStorageBacking::Boot1, P3_GUEST_QUOTA_CAP_BYTES)
+        );
+        // 3. Path A p3 persistence reports exact lower free space honestly (no inflated floor).
+        assert_eq!(
+            resolve_guest_storage_config(false, true, Some(12 * 1024 * 1024), 4 * 1024 * 1024),
+            (GuestStorageBacking::Boot1, 12 * 1024 * 1024)
+        );
+        // 4. Path A p3 persistence falls back to 64 MiB if statvfs unavailable.
+        assert_eq!(
+            resolve_guest_storage_config(false, true, None, 4 * 1024 * 1024),
+            (GuestStorageBacking::Boot1, P3_GUEST_QUOTA_FALLBACK_BYTES)
+        );
+        // 5. Legacy non-Path-A uses probed boot1 size or 16 MiB default.
+        assert_eq!(
+            resolve_guest_storage_config(false, false, None, 4 * 1024 * 1024),
+            (GuestStorageBacking::Boot1, 4 * 1024 * 1024)
+        );
+        assert_eq!(
+            resolve_guest_storage_config(false, false, None, 0),
+            (GuestStorageBacking::Boot1, DEFAULT_GUEST_QUOTA_BYTES)
+        );
     }
 }

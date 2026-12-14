@@ -1010,6 +1010,408 @@ EOF_P3_SEL
     esac
 }
 
+# Check whether a Path A `mmcblk0p3` ext4 persistence mountpoint (default `/mnt/p3-persist`) is
+# currently mounted read-write from the expected block device in `/proc/mounts` (non-symlink
+# directory, exact device match, fstype `ext4`, exact `rw` option token).
+# Usage: is_p3_persist_mounted_rw [persist_mnt] [proc_mounts] [p3_dev]
+is_p3_persist_mounted_rw() {
+    pm_mnt="${1:-${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}}"
+    pm_proc="${2:-${MZD_PROC_MOUNTS:-/proc/mounts}}"
+    pm_dev="${3:-${MZD_P3_DEV:-/dev/mmcblk0p3}}"
+    while [ "$pm_mnt" != "/" ]; do
+        case "$pm_mnt" in
+            */) pm_mnt="${pm_mnt%/}" ;;
+            *) break ;;
+        esac
+    done
+    [ -n "$pm_mnt" ] && [ -n "$pm_dev" ] && [ ! -L "$pm_mnt" ] && [ -d "$pm_mnt" ] || return 1
+    [ -r "$pm_proc" ] || return 1
+    awk -v dev="$pm_dev" -v mnt="$pm_mnt" '
+        BEGIN { found = 0 }
+        $1 == dev && $2 == mnt && $3 == "ext4" {
+            n = split($4, opts, ",")
+            for (i = 1; i <= n; i++) {
+                if (opts[i] == "rw") { found = 1; exit }
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$pm_proc" 2>/dev/null
+}
+
+# Validate and create a non-symlink directory with strict permissions for Path A `p3` persistence.
+_p3_ensure_dir() {
+    ed_path="$1"
+    ed_mode="${2:-0700}"
+    if [ -L "$ed_path" ]; then
+        echo "MZD_P3_PERSIST_FAIL: refusing symlink directory $ed_path" >&2
+        return 1
+    fi
+    if [ -e "$ed_path" ] && [ ! -d "$ed_path" ]; then
+        echo "MZD_P3_PERSIST_FAIL: refusing non-directory $ed_path" >&2
+        return 1
+    fi
+    if [ ! -d "$ed_path" ]; then
+        if ! mkdir "$ed_path" 2>/dev/null; then
+            echo "MZD_P3_PERSIST_FAIL: mkdir failed for $ed_path" >&2
+            return 1
+        fi
+    fi
+    if [ -L "$ed_path" ] || [ ! -d "$ed_path" ]; then
+        echo "MZD_P3_PERSIST_FAIL: post-create validation failed for $ed_path" >&2
+        return 1
+    fi
+    chmod "$ed_mode" "$ed_path" 2>/dev/null || true
+    return 0
+}
+
+# Atomically write a small regular non-symlink file (`umask`, temp file + `mv -f`).
+_p3_write_file_atomic() {
+    wa_dst="$1"
+    wa_val="$2"
+    wa_umask="${3:-077}"
+    if [ -L "$wa_dst" ] || [ -d "$wa_dst" ]; then
+        echo "MZD_P3_PERSIST_FAIL: refusing non-regular target $wa_dst" >&2
+        return 1
+    fi
+    wa_parent=$(dirname "$wa_dst")
+    if [ -L "$wa_parent" ] || [ ! -d "$wa_parent" ]; then
+        echo "MZD_P3_PERSIST_FAIL: invalid parent directory for $wa_dst" >&2
+        return 1
+    fi
+    wa_tmp="${wa_dst}.tmp.$$"
+    rm -f "$wa_tmp" 2>/dev/null || true
+    if ! ( umask "$wa_umask" && printf '%s\n' "$wa_val" > "$wa_tmp" ) 2>/dev/null; then
+        rm -f "$wa_tmp" 2>/dev/null || true
+        echo "MZD_P3_PERSIST_FAIL: write failed for $wa_dst" >&2
+        return 1
+    fi
+    if ! mv -f "$wa_tmp" "$wa_dst" 2>/dev/null; then
+        rm -f "$wa_tmp" 2>/dev/null || true
+        echo "MZD_P3_PERSIST_FAIL: rename failed for $wa_dst" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Mount Path A `mmcblk0p3` ext4 read-write for persistent bind-mounts (`/mnt/p3-persist`).
+# After Path A `switch_root`, `/` is a `MNT_READONLY` bind-mount sharing `mmcblk0p3`'s `SB_RDONLY`
+# ext4 superblock, so a direct `rw` mount returns `-EBUSY`. Falling back to `ro` -> `remount,rw`
+# with `commit=1` clears `SB_RDONLY` while keeping `/` strictly read-only (`MNT_READONLY`).
+# Usage: mount_ext4_p3_rw_persist <dev> <mnt>
+mount_ext4_p3_rw_persist() {
+    mp_dev="$1"
+    mp_mnt="$2"
+    if mount -t ext4 -o rw,noatime,nodiratime,nosuid,nodev,noexec,commit=1 "$mp_dev" "$mp_mnt" 2>/dev/null; then
+        return 0
+    fi
+    if mount -t ext4 -o rw,noatime,nodiratime,nosuid,nodev,noexec "$mp_dev" "$mp_mnt" 2>/dev/null; then
+        return 0
+    fi
+    if mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev,noexec "$mp_dev" "$mp_mnt" 2>/dev/null; then
+        if mount -o remount,rw,noatime,nodiratime,nosuid,nodev,noexec,commit=1 "$mp_mnt" 2>/dev/null; then
+            return 0
+        fi
+        if mount -o remount,rw,noatime,nodiratime,nosuid,nodev,noexec "$mp_mnt" 2>/dev/null; then
+            return 0
+        fi
+        umount "$mp_mnt" 2>/dev/null || umount -l "$mp_mnt" 2>/dev/null || true
+    fi
+    return 1
+}
+
+# Unwind partial mounts on `init_path_a_p3_persistence` error (never leaves half-mounted state).
+_p3_persist_unwind() {
+    uw_mnt="$1"
+    uw_mounted="$2"
+    uw_bt="$3"
+    uw_bt_ok="$4"
+    uw_cp="$5"
+    uw_cp_ok="$6"
+    uw_mzd="$7"
+    uw_mzd_ok="$8"
+    uw_sh="$9"
+    shift 9
+    uw_sh_ok="${1:-0}"
+    if [ "$uw_sh_ok" -eq 1 ]; then
+        umount "$uw_sh" 2>/dev/null || umount -l "$uw_sh" 2>/dev/null || true
+    fi
+    if [ "$uw_mzd_ok" -eq 1 ]; then
+        umount "$uw_mzd" 2>/dev/null || umount -l "$uw_mzd" 2>/dev/null || true
+    fi
+    if [ "$uw_cp_ok" -eq 1 ]; then
+        umount "$uw_cp" 2>/dev/null || umount -l "$uw_cp" 2>/dev/null || true
+    fi
+    if [ "$uw_bt_ok" -eq 1 ]; then
+        umount "$uw_bt" 2>/dev/null || umount -l "$uw_bt" 2>/dev/null || true
+    fi
+    if [ "$uw_mounted" -eq 1 ]; then
+        sync
+        umount "$uw_mnt" 2>/dev/null || umount -l "$uw_mnt" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# Initialize Path A direct `mmcblk0p3:/mzd-boot/persist/` ext4 bind-mount persistence.
+# Strictly activates ONLY on internal Path A boots (`MZD_LIVE_USB_BOOT != 1`, valid non-symlink
+# `/run/mzd-boot/p3-booted`, and valid non-symlink `/dev/mmcblk0p3` block device — or
+# `MZD_P3_DIR_MODE=1` for unprivileged offline host tests).
+# Preserves `/` strictly `MNT_READONLY` while bind-mounting:
+#   - `p3:/mzd-boot/persist/bluetooth` -> `/var/lib/bluetooth`
+#   - `p3:/mzd-boot/persist/carplay`   -> `/var/lib/greenlight/carplay`
+#   - `p3:/mzd-boot/persist/mzd`       -> `/var/lib/mzd` (covers `system/hw-prefs.cfg` & `guest/`)
+#   - `p3:/mzd-boot/persist/shaders`   -> `/var/cache/mesa-shader-cache`
+# Also performs one-time upgrade migration from legacy `/dev/mmcblk0boot1` when `p3` persist is
+# empty, and pins a stable per-car CSPRNG Wi-Fi PSK + timezone under `p3:/mzd-boot/persist/init/`.
+# Usage: init_path_a_p3_persistence [p3_dev] [p3_mnt] [run_boot_dir] [run_init_dir] [bt_dir] [cp_dir] [mzd_dir] [shader_dir] [boot1_dev] [persist_bin]
+init_path_a_p3_persistence() {
+    p3p_dev="${1:-/dev/mmcblk0p3}"
+    p3p_mnt="${2:-/mnt/p3-persist}"
+    p3p_run_boot="${3:-/run/mzd-boot}"
+    p3p_run_init="${4:-/run/mzd-init}"
+    p3p_bt_dst="${5:-/var/lib/bluetooth}"
+    p3p_cp_dst="${6:-/var/lib/greenlight/carplay}"
+    p3p_mzd_dst="${7:-/var/lib/mzd}"
+    p3p_sh_dst="${8:-/var/cache/mesa-shader-cache}"
+    p3p_boot1_dev="${9:-/dev/mmcblk0boot1}"
+    p3p_persist_bin="${10:-}"
+    p3p_dir_mode="${MZD_P3_DIR_MODE:-0}"
+    p3p_proc_mounts="${MZD_PROC_MOUNTS:-/proc/mounts}"
+
+    # Hard fail-closed gate: NEVER touch mmcblk0p3 during Live-USB Try or non-Path-A boots!
+    if [ "${MZD_LIVE_USB_BOOT:-0}" = "1" ]; then
+        return 1
+    fi
+    if ! is_path_a_p3_booted "$p3p_run_boot"; then
+        return 1
+    fi
+
+    # Reject symlinked mountpoint or runtime destinations before touching anything.
+    for p3p_chk in "$p3p_mnt" "$p3p_run_init" "$p3p_bt_dst" "$p3p_cp_dst" "$p3p_mzd_dst" "$p3p_sh_dst"; do
+        if [ -L "$p3p_chk" ]; then
+            echo "MZD_P3_PERSIST_FAIL: refusing symlink path $p3p_chk" >&2
+            return 1
+        fi
+    done
+
+    p3p_mounted=0
+    p3p_bm_bt=0
+    p3p_bm_cp=0
+    p3p_bm_mzd=0
+    p3p_bm_sh=0
+
+    if [ "$p3p_dir_mode" != "1" ]; then
+        if [ ! -b "$p3p_dev" ] || [ -L "$p3p_dev" ]; then
+            echo "MZD_P3_PERSIST_FAIL: invalid block device $p3p_dev" >&2
+            return 1
+        fi
+        if ! _p3_ensure_dir "$p3p_mnt" 0700; then
+            return 1
+        fi
+        if ! is_p3_persist_mounted_rw "$p3p_mnt" "$p3p_proc_mounts" "$p3p_dev"; then
+            if ! mount_ext4_p3_rw_persist "$p3p_dev" "$p3p_mnt"; then
+                echo "MZD_P3_PERSIST_FAIL: mount RW failed for $p3p_dev on $p3p_mnt" >&2
+                return 1
+            fi
+            p3p_mounted=1
+        fi
+    else
+        if [ ! -d "$p3p_mnt" ]; then
+            echo "MZD_P3_PERSIST_FAIL: missing dir-mode root $p3p_mnt" >&2
+            return 1
+        fi
+    fi
+
+    # Verify genuine Path A partition (`/mzd-boot/boot-state.toml` must exist as regular non-symlink).
+    p3p_mb="${p3p_mnt}/mzd-boot"
+    p3p_state="${p3p_mb}/boot-state.toml"
+    if [ -L "$p3p_mb" ] || [ ! -d "$p3p_mb" ] || [ -L "$p3p_state" ] || [ ! -f "$p3p_state" ]; then
+        echo "MZD_P3_PERSIST_FAIL: missing valid Path A boot-state.toml under $p3p_mnt" >&2
+        _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
+        return 1
+    fi
+
+    p3p_root="${p3p_mb}/persist"
+    p3p_bt_src="${p3p_root}/bluetooth"
+    p3p_cp_src="${p3p_root}/carplay"
+    p3p_mzd_src="${p3p_root}/mzd"
+    p3p_mzd_sys="${p3p_mzd_src}/system"
+    p3p_mzd_guest="${p3p_mzd_src}/guest"
+    p3p_sh_src="${p3p_root}/shaders"
+    p3p_init_src="${p3p_root}/init"
+
+    if ! _p3_ensure_dir "$p3p_root" 0700 \
+        || ! _p3_ensure_dir "$p3p_bt_src" 0700 \
+        || ! _p3_ensure_dir "$p3p_cp_src" 0700 \
+        || ! _p3_ensure_dir "$p3p_mzd_src" 0700 \
+        || ! _p3_ensure_dir "$p3p_mzd_sys" 0700 \
+        || ! _p3_ensure_dir "$p3p_mzd_guest" 0700 \
+        || ! _p3_ensure_dir "$p3p_sh_src" 0700 \
+        || ! _p3_ensure_dir "$p3p_init_src" 0700; then
+        _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
+        return 1
+    fi
+
+    if ! mkdir -p "$p3p_run_init" "$p3p_bt_dst" "$p3p_cp_dst" "$p3p_mzd_dst" "$p3p_sh_dst" 2>/dev/null; then
+        echo "MZD_P3_PERSIST_FAIL: failed creating runtime mount destinations" >&2
+        _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
+        return 1
+    fi
+
+    # Bind-mount persistent ext4 subtrees directly onto volatile /var runtime targets.
+    if [ "$p3p_dir_mode" != "1" ]; then
+        if mount --bind "$p3p_bt_src" "$p3p_bt_dst" 2>/dev/null; then
+            p3p_bm_bt=1
+        else
+            echo "MZD_P3_PERSIST_FAIL: bind-mount $p3p_bt_src -> $p3p_bt_dst failed" >&2
+            _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
+            return 1
+        fi
+        if mount --bind "$p3p_cp_src" "$p3p_cp_dst" 2>/dev/null; then
+            p3p_bm_cp=1
+        else
+            echo "MZD_P3_PERSIST_FAIL: bind-mount $p3p_cp_src -> $p3p_cp_dst failed" >&2
+            _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
+            return 1
+        fi
+        if mount --bind "$p3p_mzd_src" "$p3p_mzd_dst" 2>/dev/null; then
+            p3p_bm_mzd=1
+        else
+            echo "MZD_P3_PERSIST_FAIL: bind-mount $p3p_mzd_src -> $p3p_mzd_dst failed" >&2
+            _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
+            return 1
+        fi
+        if mount --bind "$p3p_sh_src" "$p3p_sh_dst" 2>/dev/null; then
+            p3p_bm_sh=1
+        else
+            echo "MZD_P3_PERSIST_FAIL: bind-mount $p3p_sh_src -> $p3p_sh_dst failed" >&2
+            _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" 0
+            return 1
+        fi
+    fi
+
+    p3p_psk_persist="${p3p_init_src}/wifi-psk"
+    p3p_tz_persist="${p3p_init_src}/timezone"
+    p3p_migrated_stamp="${p3p_root}/.boot1-migrated"
+    if [ -L "$p3p_psk_persist" ] || [ -d "$p3p_psk_persist" ] \
+        || [ -L "$p3p_tz_persist" ] || [ -d "$p3p_tz_persist" ] \
+        || [ -L "$p3p_migrated_stamp" ] || [ -d "$p3p_migrated_stamp" ]; then
+        echo "MZD_P3_PERSIST_FAIL: refusing symlink or directory metadata under $p3p_root" >&2
+        _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" "$p3p_bm_sh"
+        return 1
+    fi
+
+    # One-time seamless upgrade migration from legacy mmcblk0boot1 -> p3:/mzd-boot/persist/.
+    p3p_migrated=0
+    if [ ! -f "$p3p_migrated_stamp" ]; then
+        p3p_has_data=0
+        if [ -s "$p3p_psk_persist" ]; then
+            p3p_has_data=1
+        fi
+        if [ -s "${p3p_cp_src}/homekit.bin" ] && [ ! -L "${p3p_cp_src}/homekit.bin" ]; then
+            p3p_has_data=1
+        fi
+        if [ "$p3p_has_data" -eq 0 ]; then
+            for p3p_info in "${p3p_bt_src}"/*/*/info; do
+                if [ -f "$p3p_info" ] && [ ! -L "$p3p_info" ]; then
+                    p3p_has_data=1
+                    break
+                fi
+            done
+        fi
+
+        if [ "$p3p_has_data" -eq 0 ] && [ -n "$p3p_boot1_dev" ]; then
+            p3p_tmp_psk="${p3p_run_init}/.boot1-migrate-psk.$$"
+            p3p_tmp_tz="${p3p_run_init}/.boot1-migrate-tz.$$"
+            rm -f "$p3p_tmp_psk" "$p3p_tmp_tz" 2>/dev/null || true
+            if restore_boot1_persistence "$p3p_boot1_dev" "$p3p_sh_src" "$p3p_tmp_psk" "$p3p_tmp_tz" "$p3p_persist_bin" "$p3p_bt_src" "$p3p_cp_src" >/dev/null 2>&1; then
+                p3p_migrated=1
+                if [ -f "$p3p_tmp_psk" ] && [ ! -L "$p3p_tmp_psk" ] && [ -r "$p3p_tmp_psk" ]; then
+                    p3p_m_psk=$(head -n 1 "$p3p_tmp_psk" 2>/dev/null | tr -d '\r\n')
+                    if validate_wifi_psk "$p3p_m_psk"; then
+                        _p3_write_file_atomic "$p3p_psk_persist" "$p3p_m_psk" 077 || true
+                    fi
+                fi
+                if [ -f "$p3p_tmp_tz" ] && [ ! -L "$p3p_tmp_tz" ] && [ -r "$p3p_tmp_tz" ]; then
+                    p3p_m_tz=$(head -n 1 "$p3p_tmp_tz" 2>/dev/null | tr -d '\r\n ')
+                    if validate_posix_tz "$p3p_m_tz"; then
+                        _p3_write_file_atomic "$p3p_tz_persist" "$p3p_m_tz" 022 || true
+                    fi
+                fi
+                echo "MZD_P3_BOOT1_MIGRATED_OK: dev=${p3p_boot1_dev}"
+            fi
+            rm -f "$p3p_tmp_psk" "$p3p_tmp_tz" 2>/dev/null || true
+        fi
+        _p3_write_file_atomic "$p3p_migrated_stamp" "migrated=${p3p_migrated}" 077 || true
+    fi
+
+    # Restore or permanently pin per-car CSPRNG Wi-Fi WPA2-PSK on p3 (never log the PSK value!).
+    p3p_psk_mode="generated"
+    p3p_psk_val=""
+    if [ -f "$p3p_psk_persist" ] && [ ! -L "$p3p_psk_persist" ] && [ -r "$p3p_psk_persist" ]; then
+        p3p_cand_psk=$(head -n 1 "$p3p_psk_persist" 2>/dev/null | tr -d '\r\n')
+        if validate_wifi_psk "$p3p_cand_psk"; then
+            p3p_psk_val="$p3p_cand_psk"
+            if [ "$p3p_migrated" -eq 1 ]; then
+                p3p_psk_mode="migrated"
+            else
+                p3p_psk_mode="restored"
+            fi
+        fi
+    fi
+    if [ -n "$p3p_psk_val" ]; then
+        if ! _p3_write_file_atomic "${p3p_run_init}/wifi-psk" "$p3p_psk_val" 077; then
+            _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" "$p3p_bm_sh"
+            return 1
+        fi
+    else
+        p3p_psk_val=$(ensure_atomic_wifi_psk "${p3p_run_init}/wifi-psk" "" "${p3p_run_init}/wifi-psk.lock" || true)
+        if validate_wifi_psk "$p3p_psk_val"; then
+            if ! _p3_write_file_atomic "$p3p_psk_persist" "$p3p_psk_val" 077; then
+                _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" "$p3p_bm_sh"
+                return 1
+            fi
+        else
+            echo "MZD_P3_PERSIST_FAIL: failed generating per-car CSPRNG Wi-Fi PSK" >&2
+            _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" "$p3p_bm_sh"
+            return 1
+        fi
+    fi
+
+    # Restore persisted POSIX timezone if present and valid.
+    if [ -f "$p3p_tz_persist" ] && [ ! -L "$p3p_tz_persist" ] && [ -r "$p3p_tz_persist" ]; then
+        p3p_tz_val=$(head -n 1 "$p3p_tz_persist" 2>/dev/null | tr -d '\r\n ')
+        if validate_posix_tz "$p3p_tz_val"; then
+            _p3_write_file_atomic "${p3p_run_init}/timezone" "$p3p_tz_val" 022 || true
+        fi
+    fi
+
+    if [ "$p3p_dir_mode" != "1" ]; then
+        sync
+    fi
+
+    # Publish active marker atomically for mzdd, settle-boot.sh, and diagnostics.
+    p3p_marker="${p3p_run_init}/p3-persist-active"
+    p3p_marker_tmp="${p3p_marker}.tmp.$$"
+    rm -f "$p3p_marker_tmp" 2>/dev/null || true
+    if [ -L "$p3p_marker" ] || [ -d "$p3p_marker" ]; then
+        echo "MZD_P3_PERSIST_FAIL: refusing non-regular marker $p3p_marker" >&2
+        _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" "$p3p_bm_sh"
+        return 1
+    fi
+    if ! (
+        umask 022
+        printf 'mnt=%s\npersist_dir=%s\ndev=%s\n' "$p3p_mnt" "$p3p_root" "$p3p_dev" > "$p3p_marker_tmp"
+    ) 2>/dev/null || ! mv -f "$p3p_marker_tmp" "$p3p_marker" 2>/dev/null; then
+        rm -f "$p3p_marker_tmp" 2>/dev/null || true
+        echo "MZD_P3_PERSIST_FAIL: failed stamping $p3p_marker" >&2
+        _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" "$p3p_bm_sh"
+        return 1
+    fi
+
+    echo "MZD_P3_PERSIST_OK: dev=${p3p_dev} mnt=${p3p_mnt} wifi_psk=${p3p_psk_mode} migrated=${p3p_migrated}"
+    return 0
+}
+
 # Mount an ext4 `mmcblk0p3` block device RW for atomic `boot-state settle`.
 # After Path A `switch_root`, `mmcblk0p3`'s ext4 superblock is already live as `/` with `SB_RDONLY`,
 # so a fresh direct `rw` mount returns `-EBUSY` (`sget_fc` RO mismatch). Falling back to a fresh
@@ -1032,14 +1434,36 @@ mount_ext4_p3_rw_for_settle() {
 }
 
 # Atomically settle Path A `mmcblk0p3:/mzd-boot/boot-state.toml` once `/run/mzd/healthy` is up.
-# Usage: settle_path_a_boot_state [p3_dev] [p3_mnt] [mzd_boot_bin]
+# When `/mnt/p3-persist` is already mounted RW (`ext4`), settles directly in-place (+ `sync`) and
+# NEVER remounts the shared `mmcblk0p3` ext4 superblock read-only (which would turn live
+# `/var/lib/bluetooth`, `/var/lib/greenlight/carplay`, `/var/lib/mzd`, and shaders `EROFS`!).
+# Usage: settle_path_a_boot_state [p3_dev] [p3_mnt] [mzd_boot_bin] [persist_mnt] [proc_mounts]
 settle_path_a_boot_state() {
     sp3_dev="${1:-/dev/mmcblk0p3}"
     sp3_mnt="${2:-/mnt/p3-settle}"
     sp3_bin="${3:-/bin/mzd-boot}"
+    sp3_persist_mnt="${4:-${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}}"
+    sp3_proc_mounts="${5:-${MZD_PROC_MOUNTS:-/proc/mounts}}"
     sp3_dir_mode="${MZD_P3_DIR_MODE:-0}"
 
     [ -x "$sp3_bin" ] && [ ! -L "$sp3_bin" ] || return 1
+
+    # Fast-path & shared-superblock safety: reuse live RW `/mnt/p3-persist` directly (ZERO remount,ro!).
+    if is_p3_persist_mounted_rw "$sp3_persist_mnt" "$sp3_proc_mounts" "$sp3_dev"; then
+        sp3_live_mb="${sp3_persist_mnt}/mzd-boot"
+        sp3_live_state="${sp3_live_mb}/boot-state.toml"
+        if [ -L "$sp3_live_mb" ] || [ ! -d "$sp3_live_mb" ] || [ -L "$sp3_live_state" ] || [ ! -f "$sp3_live_state" ]; then
+            echo "PATH_A_BOOT_SETTLE_FAIL: live persist mount $sp3_persist_mnt missing valid boot-state.toml" >&2
+            return 1
+        fi
+        if "$sp3_bin" boot-state settle --state "$sp3_live_state" >/dev/null 2>&1; then
+            sync
+            return 0
+        fi
+        echo "PATH_A_BOOT_SETTLE_FAIL: boot-state settle failed on live $sp3_live_state" >&2
+        return 1
+    fi
+
     sp3_mounted=0
     if [ "$sp3_dir_mode" != "1" ]; then
         [ -b "$sp3_dev" ] && [ ! -L "$sp3_dev" ] || return 1
@@ -2036,13 +2460,15 @@ unpack_cmuboot_vault_file() {
 # bring-up gets PSK/BlueZ/CarPlay/TZ with zero SD card wait.
 # Fail-closed: rejects any non-boot1 block device path (mmcblk0, mmcblk0p*, mmcblk0boot0,
 # mmcblk0rpmb, mtd*, ffx*) and is a 0-ns no-op on SD-only builds where boot1 does not exist.
-# Usage: restore_boot1_persistence [boot1_dev] [shader_dir] [wifi_psk_out] [timezone_out] [persist_bin]
+# Usage: restore_boot1_persistence [boot1_dev] [shader_dir] [wifi_psk_out] [timezone_out] [persist_bin] [bluez_dir] [carplay_dir]
 restore_boot1_persistence() {
     b1_dev="${1:-/dev/mmcblk0boot1}"
     b1_shader_dir="${2:-/var/cache/mesa-shader-cache}"
     b1_psk_out="${3:-/run/mzd-init/wifi-psk}"
     b1_tz_out="${4:-/run/mzd-init/timezone}"
     b1_bin="${5:-}"
+    b1_bluez_dir="${6:-}"
+    b1_carplay_dir="${7:-}"
     b1_flag="--boot1"
 
     case "$b1_dev" in
@@ -2070,7 +2496,14 @@ restore_boot1_persistence() {
     fi
     [ -n "$b1_bin" ] && [ -x "$b1_bin" ] || return 1
 
-    b1_out=$("$b1_bin" restore "$b1_flag" "$b1_dev" --shader-dir "$b1_shader_dir" --wifi-psk-out "$b1_psk_out" --timezone-out "$b1_tz_out" 2>"${TMPDIR:-/tmp}/boot1-restore.log" || true)
+    set -- "$b1_bin" restore "$b1_flag" "$b1_dev" --shader-dir "$b1_shader_dir" --wifi-psk-out "$b1_psk_out" --timezone-out "$b1_tz_out"
+    if [ -n "$b1_bluez_dir" ]; then
+        set -- "$@" --bluez-dir "$b1_bluez_dir"
+    fi
+    if [ -n "$b1_carplay_dir" ]; then
+        set -- "$@" --carplay-dir "$b1_carplay_dir"
+    fi
+    b1_out=$("$@" 2>"${TMPDIR:-/tmp}/boot1-restore.log" || true)
     case "$b1_out" in
         *BOOT1_RESTORE_OK*|*RESTORE_OK*|*BOOT1_RESTORED*)
             printf '%s\n' "$b1_out"

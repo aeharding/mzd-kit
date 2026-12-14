@@ -4018,6 +4018,275 @@ else
     fail "cprxd.sh fail-loudly check failed (nobin=${NOBIN_RC} symbin=${SYMBIN_RC} symv=${SYMV_RC} symhk=${SYMHK_RC} symrun=${SYMRUN_RC})"
 fi
 
+# =============================================================================
+# 19. Path A `mmcblk0p3:/mzd-boot/persist/` ext4 Persistence & Live-USB Zero-Write
+# =============================================================================
+P3P_DIR="${TMP_ROOT}/p3-persist-tests"
+mkdir -p "$P3P_DIR"
+
+# 19a. `is_p3_persist_mounted_rw` strict mountpoint/fstype/rw/symlink validation
+P3P_MNT_OK="${P3P_DIR}/mnt-rw"
+P3P_MNT_WRONGDEV="${P3P_DIR}/mnt-wrongdev"
+P3P_MNT_RO="${P3P_DIR}/mnt-ro"
+P3P_MNT_FAT="${P3P_DIR}/mnt-vfat"
+P3P_MNT_SYM="${P3P_DIR}/mnt-sym"
+mkdir -p "$P3P_MNT_OK" "$P3P_MNT_WRONGDEV" "$P3P_MNT_RO" "$P3P_MNT_FAT"
+ln -s "$P3P_MNT_OK" "$P3P_MNT_SYM"
+P3P_MOUNTS="${P3P_DIR}/proc-mounts"
+cat > "$P3P_MOUNTS" << EOF
+/dev/mmcblk0p3 / ext4 ro,noatime,nodiratime 0 0
+/dev/mmcblk0p3 ${P3P_MNT_OK} ext4 rw,nosuid,nodev,noexec,noatime,nodiratime,commit=1 0 0
+/dev/sda1 ${P3P_MNT_WRONGDEV} ext4 rw,nosuid,nodev,noexec,noatime 0 0
+/dev/mmcblk0p3 ${P3P_MNT_RO} ext4 ro,norw,noatime 0 0
+/dev/sda1 ${P3P_MNT_FAT} vfat rw,noatime 0 0
+EOF
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_OK}' '${P3P_MOUNTS}'" \
+    && sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_OK}/' '${P3P_MOUNTS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_WRONGDEV}' '${P3P_MOUNTS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_RO}' '${P3P_MOUNTS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_FAT}' '${P3P_MOUNTS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_SYM}' '${P3P_MOUNTS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_DIR}/missing' '${P3P_MOUNTS}'"; then
+    pass "Path A p3-persist (19a): is_p3_persist_mounted_rw enforces exact mmcblk0p3 ext4 rw & rejects wrong-dev/ro/vfat/norw/symlink"
+else
+    fail "Path A p3-persist (19a): is_p3_persist_mounted_rw validation matrix failed"
+fi
+
+# 19b. `mount_ext4_p3_rw_persist` falls back cleanly from -EBUSY rw to ro -> remount,rw,commit=1 & unwinds on remount error
+P3P_MOCK_MNT_LOG="${P3P_DIR}/mount-persist.log"
+if sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    mount() {
+        printf 'mount %s\n' \"\$*\" >> '${P3P_MOCK_MNT_LOG}'
+        case \"\$*\" in
+            *'-t ext4 -o rw,'*) return 1 ;;
+            *'-t ext4 -o ro,'*) return 0 ;;
+            *'-o remount,rw,'*commit=1*) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    umount() { printf 'umount %s\n' \"\$*\" >> '${P3P_MOCK_MNT_LOG}'; return 0; }
+    mount_ext4_p3_rw_persist /dev/mmcblk0p3 /mnt/p3-persist
+" && grep -Fq 'mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev,noexec /dev/mmcblk0p3 /mnt/p3-persist' "$P3P_MOCK_MNT_LOG" \
+  && grep -Fq 'mount -o remount,rw,noatime,nodiratime,nosuid,nodev,noexec,commit=1 /mnt/p3-persist' "$P3P_MOCK_MNT_LOG"; then
+    pass "Path A p3-persist (19b): mount_ext4_p3_rw_persist falls back from EBUSY rw to ro -> remount,rw,commit=1"
+else
+    fail "Path A p3-persist (19b): mount_ext4_p3_rw_persist fallback mismatch ($(cat "$P3P_MOCK_MNT_LOG" 2>/dev/null || true))"
+fi
+
+rm -f "$P3P_MOCK_MNT_LOG"
+if ! sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    mount() {
+        printf 'mount %s\n' \"\$*\" >> '${P3P_MOCK_MNT_LOG}'
+        case \"\$*\" in
+            *'-t ext4 -o ro,'*) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    umount() { printf 'umount %s\n' \"\$*\" >> '${P3P_MOCK_MNT_LOG}'; return 0; }
+    mount_ext4_p3_rw_persist /dev/mmcblk0p3 /mnt/p3-persist
+" && grep -Fq 'umount /mnt/p3-persist' "$P3P_MOCK_MNT_LOG"; then
+    pass "Path A p3-persist (19b): mount_ext4_p3_rw_persist unmounts cleanly when remount,rw fails"
+else
+    fail "Path A p3-persist (19b): mount_ext4_p3_rw_persist failed to unwind on remount error"
+fi
+
+# 19c. `init_path_a_p3_persistence` fresh Path A boot -> creates subdirs, pins CSPRNG PSK (never logged), Boot #2 reloads exact PSK + TZ
+P3P_FRESH="${P3P_DIR}/fresh"
+mkdir -p "${P3P_FRESH}/p3/mzd-boot" "${P3P_FRESH}/run-boot" "${P3P_FRESH}/run-init" \
+    "${P3P_FRESH}/bt" "${P3P_FRESH}/cp" "${P3P_FRESH}/mzd" "${P3P_FRESH}/sh"
+printf 'schema = 1\nactive_slot = "a"\n' > "${P3P_FRESH}/p3/mzd-boot/boot-state.toml"
+printf 'slot=a\nOS_ID=greenlight\n' > "${P3P_FRESH}/run-boot/p3-booted"
+
+P3P_OUT1=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_FRESH}/p3' '${P3P_FRESH}/run-boot' '${P3P_FRESH}/run-init' '${P3P_FRESH}/bt' '${P3P_FRESH}/cp' '${P3P_FRESH}/mzd' '${P3P_FRESH}/sh' ''" 2>&1)
+P3P_RC1=$?
+P3P_PSK1=$(cat "${P3P_FRESH}/p3/mzd-boot/persist/init/wifi-psk" 2>/dev/null || true)
+P3P_RUN_PSK1=$(cat "${P3P_FRESH}/run-init/wifi-psk" 2>/dev/null || true)
+
+# Seed persisted TZ and clear volatile run-init before Boot #2
+printf 'CST6CDT,M3.2.0,M11.1.0\n' > "${P3P_FRESH}/p3/mzd-boot/persist/init/timezone"
+rm -rf "${P3P_FRESH}/run-init"
+mkdir -p "${P3P_FRESH}/run-init"
+P3P_OUT2=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_FRESH}/p3' '${P3P_FRESH}/run-boot' '${P3P_FRESH}/run-init' '${P3P_FRESH}/bt' '${P3P_FRESH}/cp' '${P3P_FRESH}/mzd' '${P3P_FRESH}/sh' ''" 2>&1)
+P3P_RC2=$?
+P3P_RUN_PSK2=$(cat "${P3P_FRESH}/run-init/wifi-psk" 2>/dev/null || true)
+P3P_RUN_TZ2=$(cat "${P3P_FRESH}/run-init/timezone" 2>/dev/null || true)
+
+if [ "$P3P_RC1" -eq 0 ] && [ "$P3P_RC2" -eq 0 ] \
+    && [ -d "${P3P_FRESH}/p3/mzd-boot/persist/bluetooth" ] \
+    && [ -d "${P3P_FRESH}/p3/mzd-boot/persist/carplay" ] \
+    && [ -d "${P3P_FRESH}/p3/mzd-boot/persist/mzd/system" ] \
+    && [ -d "${P3P_FRESH}/p3/mzd-boot/persist/mzd/guest" ] \
+    && [ -d "${P3P_FRESH}/p3/mzd-boot/persist/shaders" ] \
+    && [ -f "${P3P_FRESH}/p3/mzd-boot/persist/.boot1-migrated" ] \
+    && [ -f "${P3P_FRESH}/run-init/p3-persist-active" ] \
+    && [ -n "$P3P_PSK1" ] && [ "$P3P_PSK1" = "$P3P_RUN_PSK1" ] && [ "$P3P_PSK1" = "$P3P_RUN_PSK2" ] \
+    && [ "$P3P_RUN_TZ2" = "CST6CDT,M3.2.0,M11.1.0" ] \
+    && printf '%s\n' "$P3P_OUT1" | grep -Fq 'MZD_P3_PERSIST_OK:' \
+    && printf '%s\n' "$P3P_OUT1" | grep -Fq 'wifi_psk=generated' \
+    && printf '%s\n' "$P3P_OUT2" | grep -Fq 'wifi_psk=restored' \
+    && ! printf '%s\n%s\n' "$P3P_OUT1" "$P3P_OUT2" | grep -Fq "$P3P_PSK1"; then
+    pass "Path A p3-persist (19c): fresh init creates subdirs, pins CSPRNG PSK (never logged), & Boot #2 reloads identical PSK + TZ"
+else
+    fail "Path A p3-persist (19c): fresh/reload init mismatch (rc1=${P3P_RC1} rc2=${P3P_RC2} psk1=${#P3P_PSK1} tz2=${P3P_RUN_TZ2} out1=${P3P_OUT1} out2=${P3P_OUT2})"
+fi
+
+# 19d. One-time legacy boot1 upgrade migration + idempotency + zero UTC0 poison when boot1 lacks TZ
+P3P_MIG="${P3P_DIR}/migrate"
+mkdir -p "${P3P_MIG}/p3/mzd-boot" "${P3P_MIG}/run-boot" "${P3P_MIG}/run-init" \
+    "${P3P_MIG}/bt" "${P3P_MIG}/cp" "${P3P_MIG}/mzd" "${P3P_MIG}/sh"
+printf 'schema = 1\nactive_slot = "a"\n' > "${P3P_MIG}/p3/mzd-boot/boot-state.toml"
+printf 'slot=a\n' > "${P3P_MIG}/run-boot/p3-booted"
+# Simulate init:220 pre-seeding UTC0 in /run/mzd-init/timezone before Step 0e!
+printf 'UTC0\n' > "${P3P_MIG}/run-init/timezone"
+: > "${P3P_MIG}/mmcblk0boot1.img"
+P3P_MIG_CALLS="${P3P_MIG}/boot1-calls.log"
+P3P_MIG_BIN="${P3P_MIG}/mock-mzd-persist"
+cat > "$P3P_MIG_BIN" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${P3P_MIG_CALLS}"
+psk_out=""
+bz_dir=""
+cp_dir=""
+while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+        --wifi-psk-out) psk_out="\$2"; shift 2 ;;
+        --bluez-dir) bz_dir="\$2"; shift 2 ;;
+        --carplay-dir) cp_dir="\$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+[ -n "\$psk_out" ] && printf 'MigratedLegacyPsk9901\n' > "\$psk_out"
+[ -n "\$bz_dir" ] && mkdir -p "\$bz_dir/0E:11:22:33:44:55/AA:BB:CC:DD:EE:FF" && printf '[LinkKey]\n' > "\$bz_dir/0E:11:22:33:44:55/AA:BB:CC:DD:EE:FF/info"
+[ -n "\$cp_dir" ] && mkdir -p "\$cp_dir" && printf 'HAPDATA' > "\$cp_dir/homekit.bin"
+echo "BOOT1_RESTORE_OK: bytes=4194304"
+exit 0
+EOF
+chmod 755 "$P3P_MIG_BIN"
+
+P3P_MIG_OUT1=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_MIG}/p3' '${P3P_MIG}/run-boot' '${P3P_MIG}/run-init' '${P3P_MIG}/bt' '${P3P_MIG}/cp' '${P3P_MIG}/mzd' '${P3P_MIG}/sh' '${P3P_MIG}/mmcblk0boot1.img' '${P3P_MIG_BIN}'" 2>&1)
+P3P_MIG_RC1=$?
+P3P_MIG_OUT2=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_MIG}/p3' '${P3P_MIG}/run-boot' '${P3P_MIG}/run-init' '${P3P_MIG}/bt' '${P3P_MIG}/cp' '${P3P_MIG}/mzd' '${P3P_MIG}/sh' '${P3P_MIG}/mmcblk0boot1.img' '${P3P_MIG_BIN}'" 2>&1)
+P3P_MIG_RC2=$?
+P3P_MIG_CNT=$(wc -l < "$P3P_MIG_CALLS" 2>/dev/null | tr -d ' \t\r\n')
+
+if [ "$P3P_MIG_RC1" -eq 0 ] && [ "$P3P_MIG_RC2" -eq 0 ] \
+    && [ "$P3P_MIG_CNT" = "1" ] \
+    && [ "$(cat "${P3P_MIG}/p3/mzd-boot/persist/init/wifi-psk" 2>/dev/null)" = "MigratedLegacyPsk9901" ] \
+    && [ -f "${P3P_MIG}/p3/mzd-boot/persist/bluetooth/0E:11:22:33:44:55/AA:BB:CC:DD:EE:FF/info" ] \
+    && [ -f "${P3P_MIG}/p3/mzd-boot/persist/carplay/homekit.bin" ] \
+    && [ ! -e "${P3P_MIG}/p3/mzd-boot/persist/init/timezone" ] \
+    && printf '%s\n' "$P3P_MIG_OUT1" | grep -Fq 'MZD_P3_BOOT1_MIGRATED_OK:' \
+    && printf '%s\n' "$P3P_MIG_OUT1" | grep -Fq 'wifi_psk=migrated migrated=1' \
+    && printf '%s\n' "$P3P_MIG_OUT2" | grep -Fq 'wifi_psk=restored migrated=0'; then
+    pass "Path A p3-persist (19d): one-time boot1 migration transfers PSK/BlueZ/CarPlay, skips UTC0 poison, & never re-runs"
+else
+    fail "Path A p3-persist (19d): boot1 migration mismatch (rc1=${P3P_MIG_RC1} rc2=${P3P_MIG_RC2} calls=${P3P_MIG_CNT} out1=${P3P_MIG_OUT1} out2=${P3P_MIG_OUT2})"
+fi
+
+# 19e. Fail-closed guards: Live-USB Try zero-write, missing p3-booted, missing boot-state.toml, symlinked persist/dest
+P3P_GUARD_OK=1
+# (i) Live-USB Try (MZD_LIVE_USB_BOOT=1) MUST refuse with zero writes!
+P3P_TRY="${P3P_DIR}/try-zero-write"
+mkdir -p "${P3P_TRY}/p3/mzd-boot" "${P3P_TRY}/run-boot" "${P3P_TRY}/run-init" "${P3P_TRY}/bt" "${P3P_TRY}/cp" "${P3P_TRY}/mzd" "${P3P_TRY}/sh"
+printf 'schema = 1\n' > "${P3P_TRY}/p3/mzd-boot/boot-state.toml"
+printf 'slot=a\n' > "${P3P_TRY}/run-boot/p3-booted"
+if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; MZD_LIVE_USB_BOOT=1; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh' ''" >/dev/null 2>&1 \
+    || [ -e "${P3P_TRY}/p3/mzd-boot/persist" ] || [ -e "${P3P_TRY}/run-init/p3-persist-active" ]; then
+    P3P_GUARD_OK=0
+fi
+# (ii) Missing p3-booted guard MUST refuse!
+rm -f "${P3P_TRY}/run-boot/p3-booted"
+if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh' ''" >/dev/null 2>&1 \
+    || [ -e "${P3P_TRY}/p3/mzd-boot/persist" ]; then
+    P3P_GUARD_OK=0
+fi
+# (iii) Missing boot-state.toml MUST refuse loudly!
+printf 'slot=a\n' > "${P3P_TRY}/run-boot/p3-booted"
+rm -f "${P3P_TRY}/p3/mzd-boot/boot-state.toml"
+if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh' ''" >/dev/null 2>&1; then
+    P3P_GUARD_OK=0
+fi
+# (iv) Symlinked persist dir OR symlinked runtime destination MUST refuse loudly!
+printf 'schema = 1\n' > "${P3P_TRY}/p3/mzd-boot/boot-state.toml"
+mkdir -p "${P3P_TRY}/evil-target"
+ln -s "${P3P_TRY}/evil-target" "${P3P_TRY}/p3/mzd-boot/persist"
+if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh' ''" >/dev/null 2>&1; then
+    P3P_GUARD_OK=0
+fi
+rm -f "${P3P_TRY}/p3/mzd-boot/persist"
+rmdir "${P3P_TRY}/bt"
+ln -s "${P3P_TRY}/evil-target" "${P3P_TRY}/bt"
+if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh' ''" >/dev/null 2>&1; then
+    P3P_GUARD_OK=0
+fi
+if [ "$P3P_GUARD_OK" -eq 1 ]; then
+    pass "Path A p3-persist (19e): fails closed on Live-USB Try (0 writes), missing p3-booted, missing boot-state.toml, and symlinks"
+else
+    fail "Path A p3-persist (19e): fail-closed guard matrix failed"
+fi
+
+# 19f. `settle_path_a_boot_state` shared-superblock safety: reuses live RW `/mnt/p3-persist` directly with ZERO mount/remount,ro!
+P3P_SET_LIVE="${P3P_DIR}/live-settle"
+mkdir -p "${P3P_SET_LIVE}/mzd-boot"
+printf 'schema = 1\nactive_slot = "a"\nboot_attempts = 1\n' > "${P3P_SET_LIVE}/mzd-boot/boot-state.toml"
+P3P_SET_MOUNTS="${P3P_DIR}/live-settle-mounts"
+printf '/dev/mmcblk0p3 %s ext4 rw,nosuid,nodev,noexec,noatime,commit=1 0 0\n' "$P3P_SET_LIVE" > "$P3P_SET_MOUNTS"
+P3P_SET_LOG="${P3P_DIR}/live-settle.log"
+P3P_SET_BIN="${P3P_DIR}/mock-mzd-boot-live"
+cat > "$P3P_SET_BIN" << EOF
+#!/bin/sh
+printf 'mzd-boot %s\n' "\$*" >> "${P3P_SET_LOG}"
+[ "\$1" = "boot-state" ] && [ "\$2" = "settle" ] && exit 0
+exit 1
+EOF
+chmod 755 "$P3P_SET_BIN"
+if sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    mount() { printf 'UNEXPECTED_MOUNT %s\n' \"\$*\" >> '${P3P_SET_LOG}'; return 0; }
+    umount() { printf 'UNEXPECTED_UMOUNT %s\n' \"\$*\" >> '${P3P_SET_LOG}'; return 0; }
+    sync() { printf 'sync\n' >> '${P3P_SET_LOG}'; return 0; }
+    settle_path_a_boot_state /dev/mmcblk0p3 '${P3P_DIR}/unused-settle' '${P3P_SET_BIN}' '${P3P_SET_LIVE}' '${P3P_SET_MOUNTS}'
+" && grep -Fq "mzd-boot boot-state settle --state ${P3P_SET_LIVE}/mzd-boot/boot-state.toml" "$P3P_SET_LOG" \
+  && grep -Fxq 'sync' "$P3P_SET_LOG" \
+  && ! grep -Fq 'UNEXPECTED_MOUNT' "$P3P_SET_LOG" \
+  && ! grep -Fq 'UNEXPECTED_UMOUNT' "$P3P_SET_LOG"; then
+    pass "Path A p3-persist (19f): settle_path_a_boot_state reuses live RW /mnt/p3-persist directly with ZERO mount/remount,ro"
+else
+    fail "Path A p3-persist (19f): settle_path_a_boot_state did not safely reuse live persist mount ($(cat "$P3P_SET_LOG" 2>/dev/null || true))"
+fi
+
+# Missing boot-state.toml while p3-persist IS mounted RW MUST fail loudly without falling through to mount/remount,ro!
+rm -f "${P3P_SET_LIVE}/mzd-boot/boot-state.toml" "$P3P_SET_LOG"
+if ! sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    mount() { printf 'UNEXPECTED_MOUNT %s\n' \"\$*\" >> '${P3P_SET_LOG}'; return 0; }
+    settle_path_a_boot_state /dev/mmcblk0p3 '${P3P_DIR}/unused-settle' '${P3P_SET_BIN}' '${P3P_SET_LIVE}' '${P3P_SET_MOUNTS}'
+" 2>/dev/null && [ ! -e "$P3P_SET_LOG" ]; then
+    pass "Path A p3-persist (19f): missing boot-state.toml on live RW p3-persist fails closed without remount,ro fallback"
+else
+    fail "Path A p3-persist (19f): missing boot-state.toml fell through to mount/remount,ro!"
+fi
+
+# 19g. `settle-boot.sh` Live-USB Try zero-write refusal & `/init` Path A p3-persist + zero-write wiring
+P3P_CMD_TRY="${P3P_DIR}/cmdline-try"
+printf 'console=ttymxc1,115200 mzd_boot.live_usb=1\n' > "$P3P_CMD_TRY"
+P3P_TRY_SETTLE_OUT=$(MZD_PROC_CMDLINE="$P3P_CMD_TRY" MZD_HEALTH_FILE="${DP_DIR}/healthy-ready" MZD_SETTLE_TIMEOUT_S=1 sh "${INIT_DIR}/settle-boot.sh" "" 2>&1)
+P3P_TRY_SETTLE_RC=$?
+if [ "$P3P_TRY_SETTLE_RC" -eq 0 ] \
+    && printf '%s\n' "$P3P_TRY_SETTLE_OUT" | grep -Fq 'BOOT_SETTLE_SKIPPED: live_usb_zero_write' \
+    && grep -Fq 'export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache' "${INIT_DIR}/init" \
+    && grep -Fq 'export XDG_CACHE_HOME=/var/cache' "${INIT_DIR}/init" \
+    && grep -Fq 'init_path_a_p3_persistence /dev/mmcblk0p3 /mnt/p3-persist' "${INIT_DIR}/init" \
+    && grep -Fq 'MZD_LIVE_USB_ZERO_WRITE:' "${INIT_DIR}/init" \
+    && grep -Fq 'if [ "$MZD_P3_PERSIST_ACTIVE" -eq 0 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]' "${INIT_DIR}/init" \
+    && grep -Fq 'if [ "$path_a_settle_spawned" -eq 0 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]' "${INIT_DIR}/init"; then
+    pass "Path A p3-persist (19g): settle-boot.sh skips Live-USB Try (0 writes) and /init wires p3-persist + zero-write Try cleanly"
+else
+    fail "Path A p3-persist (19g): Live-USB zero-write or /init p3-persist wiring failed (rc=${P3P_TRY_SETTLE_RC} out=${P3P_TRY_SETTLE_OUT})"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

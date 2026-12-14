@@ -145,27 +145,87 @@ impl WakeupHandle {
     }
 }
 
-/// Crash-safe flush of `$MZD_GUEST_DIR` (regular non-symlink files + parent directory fsync).
-pub fn sync_guest_directory(dir: &Path) -> io::Result<()> {
-    if !dir.exists() {
-        fs::create_dir_all(dir)?;
+/// Crash-safe bounded flush of a directory tree (regular non-symlink files + directory fsyncs).
+fn sync_dir_tree_bounded(dir: &Path, depth: usize) -> io::Result<()> {
+    const MAX_SYNC_DEPTH: usize = 4;
+    if depth > MAX_SYNC_DEPTH {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing non-directory or symlink guest dir {}",
+                dir.display()
+            ),
+        ));
     }
     for entry in fs::read_dir(dir)? {
-        let Ok(ent) = entry else {
-            continue;
-        };
+        let ent = entry?;
         let path = ent.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+        let emeta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         };
-        if meta.file_type().is_file() {
-            if let Ok(f) = fs::File::open(&path) {
-                let _ = f.sync_data();
+        if emeta.file_type().is_symlink() {
+            continue;
+        }
+        if emeta.file_type().is_file() {
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+            {
+                Ok(f) => f.sync_data()?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
             }
+        } else if emeta.file_type().is_dir() && depth < MAX_SYNC_DEPTH {
+            sync_dir_tree_bounded(&path, depth + 1)?;
         }
     }
-    if let Ok(d) = fs::File::open(dir) {
-        let _ = d.sync_all();
+    let d = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    d.sync_all()?;
+    Ok(())
+}
+
+/// Crash-safe flush of `$MZD_GUEST_DIR` (regular non-symlink files, bounded subdirs, directory
+/// `fsync`, and Linux `syncfs(2)` committing the backing `mmcblk0p3` ext4 journal atomically
+/// while remaining a 0-write no-op on tmpfs in Live-USB Try mode).
+pub fn sync_guest_directory(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-directory or symlink guest dir {}",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    sync_dir_tree_bounded(dir, 0)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let d = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir)?;
+        if unsafe { libc::syncfs(d.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
 }
@@ -427,6 +487,31 @@ impl MzdRuntimeServer {
         self.input_server.broadcast(ev);
     }
 
+    /// Flush pending persistent state (`persist_hw_prefs` and `sync_guest_storage`) idempotently
+    /// and log any I/O failure loudly (never silently swallowed). Callers that transmit powerdown
+    /// VIP commands (`PowerdownReady` / `PowerHold(false)`) MUST call this BEFORE enqueuing
+    /// `bus_tx` so ext4 journal commits finish strictly before rail collapse.
+    pub fn flush_persistence(&mut self, out: &mut EngineStepOutput) {
+        if out.persist_hw_prefs {
+            out.persist_hw_prefs = false;
+            if let Some(path) = self.engine.hw_prefs_path().map(Path::to_path_buf) {
+                let prefs = self.engine.export_hw_prefs();
+                if let Err(e) = prefs.save_file_atomic(&path) {
+                    eprintln!("mzdd: failed to persist hw-prefs {}: {e}", path.display());
+                }
+            }
+        }
+        if out.sync_guest_storage {
+            out.sync_guest_storage = false;
+            if let Err(e) = sync_guest_directory(&self.guest_dir) {
+                eprintln!(
+                    "mzdd: failed to sync guest directory {}: {e}",
+                    self.guest_dir.display()
+                );
+            }
+        }
+    }
+
     /// Dispatch and consume IPC-facing outputs (`input_events`, `hal_events`, `healthy_file_state`,
     /// `persist_hw_prefs`, `sync_guest_storage`) exactly ONCE and publish updated `state.shm`.
     pub fn dispatch_outputs(&mut self, out: &mut EngineStepOutput) {
@@ -436,24 +521,19 @@ impl MzdRuntimeServer {
 
     pub fn dispatch_outputs_at(&mut self, out: &mut EngineStepOutput, now_ms: u64) {
         if let Some(healthy) = out.healthy_file_state.take() {
-            let _ = sync_healthy_sentinel(&self.run_dir, healthy);
-        }
-        if out.persist_hw_prefs {
-            out.persist_hw_prefs = false;
-            if let Some(path) = self.engine.hw_prefs_path().map(Path::to_path_buf) {
-                let prefs = self.engine.export_hw_prefs();
-                let _ = prefs.save_file_atomic(&path);
+            if let Err(e) = sync_healthy_sentinel(&self.run_dir, healthy) {
+                eprintln!(
+                    "mzdd: failed to update healthy sentinel in {}: {e}",
+                    self.run_dir.display()
+                );
             }
         }
+        self.flush_persistence(out);
         for ev in out.input_events.drain(..) {
             self.broadcast_input(&ev);
         }
         for ev in out.hal_events.drain(..) {
             self.broadcast_event(&ev);
-        }
-        if out.sync_guest_storage {
-            out.sync_guest_storage = false;
-            let _ = sync_guest_directory(&self.guest_dir);
         }
         self.publish_shm_at(now_ms);
     }
@@ -1154,6 +1234,57 @@ mod tests {
 
         drop(newcomer);
         drop(clients);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_guest_directory_flushes_nested_subdirs_rejects_symlinks_and_flush_persistence_is_idempotent(
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_tmp_dir("sync-p3");
+        let guest_dir = base.join("guest");
+        let nested = guest_dir.join("db").join("v1");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(guest_dir.join("settings.json"), b"{\"theme\":\"dark\"}\n").unwrap();
+        fs::write(nested.join("state.bin"), b"123456").unwrap();
+
+        // Symlink inside guest dir is safely skipped without error, while symlinked root fails closed.
+        let outside = base.join("outside.txt");
+        fs::write(&outside, b"do-not-follow").unwrap();
+        symlink(&outside, guest_dir.join("link-file")).unwrap();
+        sync_guest_directory(&guest_dir).expect("nested guest dir sync succeeds");
+
+        let sym_root = base.join("sym-guest");
+        symlink(&guest_dir, &sym_root).unwrap();
+        let err = sync_guest_directory(&sym_root).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // flush_persistence writes hw-prefs atomically and clears both flags so subsequent
+        // dispatch_outputs never double-writes or double-syncs.
+        let run_dir = base.join("run");
+        let prefs_path = base.join("system").join("hw-prefs.cfg");
+        let rev = Arc::new(DualSourceReverse::new());
+        let cfg = EngineConfig {
+            guest_storage_path: guest_dir.to_string_lossy().into_owned(),
+            hw_prefs_path: Some(prefs_path.clone()),
+            ..Default::default()
+        };
+        let eng = MzdCoreEngine::new(cfg, rev);
+        let mut srv = MzdRuntimeServer::bind(&run_dir, guest_dir.clone(), eng).unwrap();
+        let mut out = EngineStepOutput {
+            persist_hw_prefs: true,
+            sync_guest_storage: true,
+            ..Default::default()
+        };
+        srv.flush_persistence(&mut out);
+        assert!(!out.persist_hw_prefs);
+        assert!(!out.sync_guest_storage);
+        assert!(
+            prefs_path.is_file(),
+            "hw-prefs.cfg must be persisted on flush"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }

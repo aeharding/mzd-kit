@@ -218,6 +218,134 @@ const PATH_A_INTENT_MNT: &str = "/run/mzd-boot/p3-intent";
 const PATH_A_P3_BOOTED_MARKER: &str = "/run/mzd-boot/p3-booted";
 #[cfg(target_os = "linux")]
 const PATH_A_PROBE_MNT: &str = "/run/mzd-boot/p3-probe";
+pub(crate) const PATH_A_PERSIST_MNT: &str = "/mnt/p3-persist";
+#[cfg(target_os = "linux")]
+pub(crate) const PATH_A_PERSIST_ACTIVE_MARKER: &str = "/run/mzd-init/p3-persist-active";
+
+/// Parse `/proc/mounts` text and verify whether `mount_point` is currently mounted `ext4` with
+/// the `rw` option (exact comma-delimited option token) from `expected_dev`. Pure cross-platform helper.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn proc_mounts_has_ext4_rw(
+    proc_mounts: &str,
+    expected_dev: &str,
+    mount_point: &str,
+) -> bool {
+    let target = if mount_point.len() > 1 {
+        mount_point.trim_end_matches('/')
+    } else {
+        mount_point
+    };
+    if expected_dev.is_empty() || target.is_empty() {
+        return false;
+    }
+    for line in proc_mounts.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(dev) = fields.next() else {
+            continue;
+        };
+        let Some(mnt) = fields.next() else {
+            continue;
+        };
+        let Some(fstype) = fields.next() else {
+            continue;
+        };
+        let Some(opts) = fields.next() else {
+            continue;
+        };
+        if dev == expected_dev
+            && mnt == target
+            && fstype == "ext4"
+            && opts.split(',').any(|o| o == "rw")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when Path A `mmcblk0p3` persistence is currently mounted read-write at `/mnt/p3-persist`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_p3_persist_mounted_rw() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mnt_ok = std::fs::symlink_metadata(PATH_A_PERSIST_MNT)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
+        if !mnt_ok {
+            return false;
+        }
+        std::fs::read_to_string("/proc/mounts")
+            .map(|raw| proc_mounts_has_ext4_rw(&raw, PATH_A_P3_DEV, PATH_A_PERSIST_MNT))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// True when `/init` initialized Path A `mmcblk0p3` ext4 persistence (`/run/mzd-init/p3-persist-active`
+/// regular non-symlink AND `/mnt/p3-persist` is live ext4 RW).
+pub(crate) fn is_p3_persist_active() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let marker_ok = std::fs::symlink_metadata(PATH_A_PERSIST_ACTIVE_MARKER)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+        marker_ok && is_p3_persist_mounted_rw()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Query available bytes on `/mnt/p3-persist` via `statvfs(2)` for honest `GuestStorageInfo.quota_bytes`.
+pub(crate) fn query_p3_persist_avail_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        let cpath = CString::new(PATH_A_PERSIST_MNT).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let avail = (st.f_bavail as u64).checked_mul(st.f_frsize as u64);
+        avail
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Crash-safe non-symlink directory `fsync` + Linux `syncfs(2)` committing the backing filesystem
+/// journal immediately (used for `next-action` handoff and BlueZ pairing durability).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn syncfs_dir(path: &Path) -> std::io::Result<()> {
+    use std::io;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-directory or symlink path {}", path.display()),
+        ));
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    dir.sync_all()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 #[cfg(target_os = "linux")]
 fn is_path_a_p3_active() -> bool {
@@ -245,6 +373,10 @@ pub(crate) fn path_a_p3_has_boot_state() -> bool {
         use std::ffi::CString;
         if !is_path_a_p3_active() {
             return false;
+        }
+        // Fast 0-ms check when Path A ext4 persistence is live RW at `/mnt/p3-persist`.
+        if is_p3_persist_mounted_rw() {
+            return path_a_p3_root_has_boot_state(Path::new(PATH_A_PERSIST_MNT));
         }
         // Fast 0-ms check when already booted from internal Path A `mmcblk0p3`.
         if std::fs::symlink_metadata(PATH_A_P3_BOOTED_MARKER)
@@ -384,6 +516,35 @@ fn request_path_a_next_action(action: &str) -> Result<(), String> {
         .map_err(|e| format!("stat {PATH_A_P3_DEV}: {e}"))?;
     if dev_meta.file_type().is_symlink() || !dev_meta.file_type().is_block_device() {
         return Err(format!("{PATH_A_P3_DEV} is not a non-symlink block device"));
+    }
+
+    // Shared-superblock safety: when `/mnt/p3-persist` is already mounted ext4 RW, write
+    // `next-action` directly in-place + `syncfs` and NEVER issue `MS_REMOUNT | MS_RDONLY`
+    // (which would flip `SB_RDONLY` across all live bind-mounted `/var` persist directories).
+    if is_p3_persist_mounted_rw() {
+        let persist_root = Path::new(PATH_A_PERSIST_MNT);
+        if !path_a_p3_root_has_boot_state(persist_root) {
+            return Err(format!(
+                "live persist mount {PATH_A_PERSIST_MNT} is missing /mzd-boot/boot-state.toml"
+            ));
+        }
+        write_path_a_next_action_atomic(persist_root, valid)?;
+        syncfs_dir(persist_root)
+            .map_err(|e| format!("syncfs {PATH_A_PERSIST_MNT} after next-action={valid}: {e}"))?;
+        eprintln!(
+            "mzdd: wrote /mzd-boot/next-action={valid} via {PATH_A_PERSIST_MNT}; rebooting into standalone mzd-boot"
+        );
+        unsafe {
+            libc::sync();
+            let rc = libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+            if rc != 0 {
+                return Err(format!(
+                    "reboot(LINUX_REBOOT_CMD_RESTART) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        return Ok(());
     }
 
     let mnt_dir = Path::new(PATH_A_INTENT_MNT);
@@ -1056,6 +1217,86 @@ mod tests {
         }
         std::fs::write(mb.join("boot-state.toml"), b"schema = 1\n").unwrap();
         assert!(path_a_p3_root_has_boot_state(&base));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proc_mounts_has_ext4_rw_and_syncfs_dir_enforce_strict_guards() {
+        let sample = "\
+/dev/mmcblk0p3 / ext4 ro,noatime,nodiratime 0 0
+tmpfs /var tmpfs rw,relatime,size=65536k 0 0
+/dev/mmcblk0p3 /mnt/p3-persist ext4 rw,nosuid,nodev,noexec,noatime,nodiratime,commit=1 0 0
+/dev/sda1 /mnt/p3-wrong-dev ext4 rw,nosuid,nodev,noexec,noatime 0 0
+/dev/mmcblk0p3 /mnt/p3-ro ext4 ro,nosuid,nodev,noexec,noatime 0 0
+/dev/sda1 /mnt/p3-vfat vfat rw,noatime 0 0
+";
+        assert!(proc_mounts_has_ext4_rw(
+            sample,
+            "/dev/mmcblk0p3",
+            "/mnt/p3-persist"
+        ));
+        assert!(proc_mounts_has_ext4_rw(
+            sample,
+            "/dev/mmcblk0p3",
+            "/mnt/p3-persist/"
+        ));
+        // Wrong backing block device MUST be rejected fail-closed!
+        assert!(!proc_mounts_has_ext4_rw(
+            sample,
+            "/dev/mmcblk0p3",
+            "/mnt/p3-wrong-dev"
+        ));
+        assert!(!proc_mounts_has_ext4_rw(sample, "/dev/mmcblk0p3", "/"));
+        assert!(!proc_mounts_has_ext4_rw(
+            sample,
+            "/dev/mmcblk0p3",
+            "/mnt/p3-ro"
+        ));
+        assert!(!proc_mounts_has_ext4_rw(
+            sample,
+            "/dev/mmcblk0p3",
+            "/mnt/p3-vfat"
+        ));
+        assert!(!proc_mounts_has_ext4_rw(sample, "/dev/mmcblk0p3", "/var"));
+        assert!(!proc_mounts_has_ext4_rw(
+            sample,
+            "/dev/mmcblk0p3",
+            "/mnt/missing"
+        ));
+        assert!(!proc_mounts_has_ext4_rw(
+            "",
+            "/dev/mmcblk0p3",
+            "/mnt/p3-persist"
+        ));
+        // Substring option like `erw` or `norw` must NOT falsely match `rw`!
+        assert!(!proc_mounts_has_ext4_rw(
+            "/dev/mmcblk0p3 /mnt/p3-persist ext4 ro,norw,errors=remount-ro 0 0\n",
+            "/dev/mmcblk0p3",
+            "/mnt/p3-persist"
+        ));
+
+        let base = std::env::temp_dir().join(format!(
+            "mzdd-syncfs-dir-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        syncfs_dir(&real).expect("syncfs_dir on regular directory");
+
+        let file_p = base.join("not-a-dir");
+        std::fs::write(&file_p, b"x").unwrap();
+        assert!(syncfs_dir(&file_p).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_p = base.join("sym-dir");
+            std::os::unix::fs::symlink(&real, &link_p).unwrap();
+            assert!(syncfs_dir(&link_p).is_err());
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

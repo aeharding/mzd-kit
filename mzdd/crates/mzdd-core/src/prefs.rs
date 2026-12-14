@@ -11,7 +11,7 @@ use mzd_protocol::{
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -244,8 +244,17 @@ impl HwPrefs {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(parent)?;
+        dir.sync_all()?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(())
     }

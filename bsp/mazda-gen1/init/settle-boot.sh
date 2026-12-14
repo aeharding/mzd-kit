@@ -25,6 +25,7 @@ HEALTH_FILE="${MZD_HEALTH_FILE:-/run/mzd/healthy}"
 SETTLED_STAMP="${MZD_SETTLED_STAMP:-/run/mzd-init/settled}"
 MNT_DIR="${MZD_CMUBOOT_MNT:-/mnt/cmuboot}"
 PROC_MOUNTS="${MZD_PROC_MOUNTS:-/proc/mounts}"
+PROC_CMDLINE="${MZD_PROC_CMDLINE:-/proc/cmdline}"
 TIMEOUT_S="${MZD_SETTLE_TIMEOUT_S:-60}"
 BOOT_BIN_OVERRIDE="${MZD_BOOT_BIN:-}"
 
@@ -45,6 +46,15 @@ elif [ "${1:-}" = "--locked-mount" ]; then
     BOOT_DEV="${2:-}"
 else
     BOOT_DEV="${1:-}"
+fi
+
+# 0. Fail-closed zero-write Live-USB Try guard: NEVER mutate mmcblk0p3 or USB in Try mode.
+if [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ] && [ -r "$PROC_CMDLINE" ]; then
+    parse_cmdline "$PROC_CMDLINE"
+    if [ "${MZD_LIVE_USB_BOOT:-0}" = "1" ]; then
+        echo "BOOT_SETTLE_SKIPPED: live_usb_zero_write"
+        exit 0
+    fi
 fi
 
 # 1. Fail-closed wait for mzdd/OS healthy marker (regular non-symlink file containing
@@ -81,10 +91,11 @@ if [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
     fi
 fi
 
-# 1b. Path A internal `mmcblk0p3` A/B boot-state settle (no-op when `/dev/mmcblk0p3` is absent).
+# 1b. Path A internal `mmcblk0p3` A/B boot-state settle (no-op when `/dev/mmcblk0p3` is absent;
+#     reuses live RW `/mnt/p3-persist` directly when mounted so `SB_RDONLY` is never re-enabled).
 if [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ] \
-    && { [ "${MZD_P3_DIR_MODE:-0}" = "1" ] || [ -b "${MZD_P3_DEV:-/dev/mmcblk0p3}" ]; }; then
-    if settle_path_a_boot_state "${MZD_P3_DEV:-/dev/mmcblk0p3}" "${MZD_P3_SETTLE_MNT:-/mnt/p3-settle}" "${MZD_MENU_BIN:-/bin/mzd-boot}"; then
+    && { [ "${MZD_P3_DIR_MODE:-0}" = "1" ] || [ -b "${MZD_P3_DEV:-/dev/mmcblk0p3}" ] || is_p3_persist_mounted_rw "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS" "${MZD_P3_DEV:-/dev/mmcblk0p3}"; }; then
+    if settle_path_a_boot_state "${MZD_P3_DEV:-/dev/mmcblk0p3}" "${MZD_P3_SETTLE_MNT:-/mnt/p3-settle}" "${MZD_MENU_BIN:-/bin/mzd-boot}" "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS"; then
         mkdir -p "$(dirname "$SETTLED_STAMP")" 2>/dev/null || true
         printf 'status=settled\np3_dev=%s\n' "${MZD_P3_DEV:-/dev/mmcblk0p3}" > "$SETTLED_STAMP"
         boot_stage "path_a_boot_settled"

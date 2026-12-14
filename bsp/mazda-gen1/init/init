@@ -45,9 +45,9 @@ if [ ! -w /tmp ] || [ ! -w /var ] || [ -f /run/mzd-boot/p3-booted ]; then
         mount -t tmpfs -o size=4M,mode=0755 tmpfs /mnt 2>/dev/null || true
     fi
 fi
-mkdir -p /dev/pts /dev/shm /run/mzd /run/mzd-init /run/mzd-boot /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/mzd/guest /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/liveusb /mnt/usb
+mkdir -p /dev/pts /dev/shm /run/mzd /run/mzd-init /run/mzd-boot /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/mzd/guest /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/liveusb /mnt/usb /mnt/p3-persist
 chmod 750 /run/mzd 2>/dev/null || true
-chmod 700 /run/mzd-init /var/lib/bluetooth /var/lib/greenlight /var/lib/greenlight/carplay /var/lib/mzd /var/lib/mzd/guest /var/cache/mesa-shader-cache 2>/dev/null || true
+chmod 700 /run/mzd-init /var/lib/bluetooth /var/lib/greenlight /var/lib/greenlight/carplay /var/lib/mzd /var/lib/mzd/guest /var/cache/mesa-shader-cache /mnt/p3-persist 2>/dev/null || true
 chmod 755 /mnt/cmuboot /mnt/liveusb /mnt/usb 2>/dev/null || true
 if [ ! -L /tmp/mzd-guest-logs ]; then
     mkdir -p /tmp/mzd-guest-logs 2>/dev/null || true
@@ -67,6 +67,7 @@ export LD_LIBRARY_PATH=/lib/arm-linux-gnueabihf:/usr/lib/arm-linux-gnueabihf
 export LIBGL_DRIVERS_PATH=/usr/lib/arm-linux-gnueabihf/dri
 export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache
 export MESA_SHADER_CACHE_MAX_SIZE=32M
+export XDG_CACHE_HOME=/var/cache
 export MZD_GUEST_LOG_DIR=/tmp/mzd-guest-logs
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
@@ -248,11 +249,41 @@ try_path_a_mmcblk0p3_boot /dev/mmcblk0p3 /mnt/p3 /bin/mzd-boot "$MZD_STOCK_TOOB"
 # Start background DO_WDI safety kicker inside the active OS PID-1 (yields once /run/mzd/healthy appears).
 run_early_wdi_kicker /sys/class/gpio /run/mzd/healthy 1000000 0 500 &
 
-# 0e. Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore:
-#     Strictly no-op on default SD-only builds (where usdhc3 is disabled and /dev/mmcblk0boot1
-#     does not exist). Restores GLC1/GLB1 vault + GLM1 Mesa shader cache into writable `/var` in ~5-15 ms.
+# 0e. Persistence initialization:
+#     1. Live-USB Try (`mzd_boot.live_usb=1`): strictly 100% RAM-only zero-write (never mounts
+#        `mmcblk0p3` RW, never touches `mmcblk0boot1`, never writes USB).
+#     2. Path A internal boot (`p3-booted` + `/dev/mmcblk0p3`): direct journaling `ext4` bind-mounts
+#        from `mmcblk0p3:/mzd-boot/persist/{bluetooth,carplay,mzd,shaders}` while `/` stays `MNT_READONLY`,
+#        with one-time upgrade migration from legacy `mmcblk0boot1` and permanent per-car Wi-Fi PSK.
+#     3. Legacy non-Path-A Fast-Boot (`mmcblk0boot1`): read-only GLC1/GLB1/GLM1 restore fallback.
+MZD_P3_PERSIST_ACTIVE=0
 MZD_VAULT_PRESTAGED=0
-if [ -b /dev/mmcblk0boot1 ] && restore_boot1_persistence /dev/mmcblk0boot1 /var/cache/mesa-shader-cache /run/mzd-init/wifi-psk /run/mzd-init/timezone; then
+if [ "$MZD_LIVE_USB_BOOT" = "1" ]; then
+    echo "MZD_LIVE_USB_ZERO_WRITE: RAM-only Try mode (skipping p3, boot1, and USB persistence)"
+    ensure_shared_wifi_psk >/dev/null 2>&1 || true
+    MZD_VAULT_PRESTAGED=1
+    : > /run/mzd-init/persist-ready 2>/dev/null || true
+elif is_path_a_p3_booted /run/mzd-boot && [ -b /dev/mmcblk0p3 ] && [ ! -L /dev/mmcblk0p3 ]; then
+    if init_path_a_p3_persistence /dev/mmcblk0p3 /mnt/p3-persist /run/mzd-boot /run/mzd-init /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/mzd /var/cache/mesa-shader-cache /dev/mmcblk0boot1; then
+        MZD_P3_PERSIST_ACTIVE=1
+        MZD_VAULT_PRESTAGED=1
+        boot_stage "p3_persist_mounted"
+        if [ -z "$MZD_TZ_CMDLINE" ] && [ -f /run/mzd-init/timezone ] && [ ! -L /run/mzd-init/timezone ] && [ -r /run/mzd-init/timezone ]; then
+            p3_tz=$(head -n 1 /run/mzd-init/timezone 2>/dev/null | tr -d '\r\n ')
+            if validate_posix_tz "$p3_tz" && [ "$p3_tz" != "$TZ" ]; then
+                TZ="$p3_tz"
+                export TZ
+                printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+                echo "TZ_UPDATED_FROM_P3_PERSIST: tz=$TZ"
+            fi
+        fi
+        : > /run/mzd-init/persist-ready 2>/dev/null || true
+    else
+        echo "MZD_P3_PERSIST_FALLBACK: Path A ext4 persistence failed; falling back to boot1/RAM" >&2
+    fi
+fi
+if [ "$MZD_P3_PERSIST_ACTIVE" -eq 0 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ] \
+    && [ -b /dev/mmcblk0boot1 ] && restore_boot1_persistence /dev/mmcblk0boot1 /var/cache/mesa-shader-cache /run/mzd-init/wifi-psk /run/mzd-init/timezone; then
     boot_stage "boot1_restored"
     echo "MZD_BOOT1_RESTORED_OK: dev=/dev/mmcblk0boot1"
     if [ -z "$MZD_TZ_CMDLINE" ] && [ -f /run/mzd-init/timezone ] && [ ! -L /run/mzd-init/timezone ] && [ -r /run/mzd-init/timezone ]; then
@@ -720,14 +751,15 @@ HEOF
         fi
     fi
 
-    # 5b. On-demand 1-partition FAT32 Live-USB persistence bootstrap (strictly skipped on Phase 2B
-    #     fastboot-emmc-boot1 where /dev/mmcblk0boot1 owns persistence).
+    # 5b. On-demand 1-partition FAT32 Live-USB persistence bootstrap (strictly skipped on Path A
+    #     p3 persistence, RAM-only Live-USB Try `mzd_boot.live_usb=1`, and Phase 2B boot1 builds).
     vault_complete=0
     if [ "$MZD_VAULT_PRESTAGED" -eq 1 ] && [ -s /var/lib/greenlight/carplay/homekit.bin ] \
         && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
         vault_complete=1
     fi
-    if [ ! -b /dev/mmcblk0boot1 ] && [ -n "$MZD_BOOT_DEV" ] && [ -b "$MZD_BOOT_DEV" ]; then
+    if [ "$MZD_P3_PERSIST_ACTIVE" -eq 0 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ] \
+        && [ ! -b /dev/mmcblk0boot1 ] && [ -n "$MZD_BOOT_DEV" ] && [ -b "$MZD_BOOT_DEV" ]; then
         if init_live_usb_persistence "$MZD_BOOT_DEV" /run/mzd-init /var/lib/bluetooth /var/lib/greenlight/carplay /mnt/liveusb /run/mzd-init/usb-fat32.lock "$vault_complete"; then
             if [ -z "$MZD_TZ_CMDLINE" ] && [ -f /run/mzd-init/timezone ] && [ ! -L /run/mzd-init/timezone ] && [ -r /run/mzd-init/timezone ]; then
                 lu_tz=$(head -n 1 /run/mzd-init/timezone 2>/dev/null | tr -d '\r\n ')
@@ -787,8 +819,9 @@ HEOF
     fi
 
     # 5f. Legacy non-Path-A CMUBOOT healthy-boot settle (skipped when Path A settle already
-    #     launched in Step 1b so `settle-boot.sh` never runs twice).
-    if [ "$path_a_settle_spawned" -eq 0 ] && [ -x "$INIT_DIR/settle-boot.sh" ] && [ ! -L "$INIT_DIR/settle-boot.sh" ]; then
+    #     launched in Step 1b or on zero-write Live-USB Try boots).
+    if [ "$path_a_settle_spawned" -eq 0 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ] \
+        && [ -x "$INIT_DIR/settle-boot.sh" ] && [ ! -L "$INIT_DIR/settle-boot.sh" ]; then
         "$INIT_DIR/settle-boot.sh" "$MZD_BOOT_DEV" >/tmp/boot-settle.log 2>&1 &
     fi
 

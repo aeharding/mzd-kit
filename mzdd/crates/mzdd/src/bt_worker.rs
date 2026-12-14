@@ -307,6 +307,7 @@ pub mod linux {
     use std::time::{Duration, Instant};
 
     const BT_UNAVAILABLE_FAULT: &str = "Bluetooth D-Bus service unavailable";
+    const BLUEZ_PERSIST_DIR: &str = "/var/lib/bluetooth";
 
     /// Non-blocking handle for sending [`BtHwCommand`]s to the background BlueZ 5 D-Bus worker.
     #[derive(Clone)]
@@ -323,8 +324,12 @@ pub mod linux {
     }
 
     /// Spawn the background `"mzd-bt"` thread driving BlueZ 5 directly over D-Bus 1.0.
+    /// When `sync_on_pair_change` is true (non-Live-USB boots), flushes `/var/lib/bluetooth` via
+    /// `syncfs(2)` immediately on pairing/trust/remove mutations so brand-new iPhone `[LinkKey]`
+    /// files survive instant hard reset (`Back+Nav+Mute`) without waiting for ext4's commit timer.
     pub fn spawn_bt_worker<F>(
         adapter_name: String,
+        sync_on_pair_change: bool,
         stop: Arc<AtomicBool>,
         on_update: F,
     ) -> io::Result<(BtWorkerHandle, JoinHandle<()>)>
@@ -332,7 +337,7 @@ pub mod linux {
         F: Fn(BtBackendUpdate) + Send + 'static,
     {
         let (tx, rx) = mpsc::sync_channel::<BtHwCommand>(64);
-        let worker = DbusWorker::new(adapter_name, rx, stop, on_update);
+        let worker = DbusWorker::new(adapter_name, sync_on_pair_change, rx, stop, on_update);
         let handle = thread::Builder::new()
             .name("mzd-bt".into())
             .spawn(move || worker.run())?;
@@ -353,6 +358,7 @@ pub mod linux {
 
     struct DbusWorker<F: Fn(BtBackendUpdate)> {
         adapter_name: String,
+        sync_on_pair_change: bool,
         cmd_rx: Receiver<BtHwCommand>,
         stop: Arc<AtomicBool>,
         on_update: F,
@@ -372,6 +378,7 @@ pub mod linux {
     impl<F: Fn(BtBackendUpdate)> DbusWorker<F> {
         fn new(
             adapter_name: String,
+            sync_on_pair_change: bool,
             cmd_rx: Receiver<BtHwCommand>,
             stop: Arc<AtomicBool>,
             on_update: F,
@@ -379,6 +386,7 @@ pub mod linux {
             let now = Instant::now();
             Self {
                 adapter_name,
+                sync_on_pair_change,
                 cmd_rx,
                 stop,
                 on_update,
@@ -393,6 +401,22 @@ pub mod linux {
                 pending_connect_addr: None,
                 last_unavail_notice_at: None,
                 last_bootstrap_warn_at: None,
+            }
+        }
+
+        fn sync_bluez_persist_now(&self, reason: &str) {
+            if !self.sync_on_pair_change {
+                return;
+            }
+            let dir = Path::new(BLUEZ_PERSIST_DIR);
+            if !dir.exists() {
+                return;
+            }
+            if let Err(e) = crate::path_a::syncfs_dir(dir) {
+                eprintln!(
+                    "mzdd: bluez persist syncfs failed ({reason}, {}): {e}",
+                    dir.display()
+                );
             }
         }
 
@@ -461,6 +485,9 @@ pub mod linux {
                         });
                     }
                     BluezDbusEvent::PairedDevicesChanged(devices) => {
+                        if self.bootstrapped {
+                            self.sync_bluez_persist_now("paired_devices_changed");
+                        }
                         self.emit(BtBackendUpdate::Devices(devices));
                     }
                     BluezDbusEvent::DeviceConnectedChanged { address, connected } => {
@@ -641,6 +668,9 @@ pub mod linux {
                 BtHwCommand::RespondSsp { address, accepted } => {
                     if accepted && is_valid_bt_mac(&address) {
                         self.call_client("respond_ssp", |c| c.set_device_trusted(&address, true));
+                        if self.bootstrapped {
+                            self.sync_bluez_persist_now("respond_ssp_trusted");
+                        }
                     }
                 }
                 BtHwCommand::Connect { address } => {
@@ -663,6 +693,9 @@ pub mod linux {
                     self.clear_pending_connect(&address);
                     if is_valid_bt_mac(&address) {
                         self.call_client("forget", |c| c.forget_device(&address));
+                        if self.bootstrapped {
+                            self.sync_bluez_persist_now("forget_device");
+                        }
                     }
                 }
                 BtHwCommand::ClearAll => {
@@ -676,6 +709,7 @@ pub mod linux {
                         });
                         self.call_client("clear_all_pairable", |c| c.set_pairable(false));
                         self.call_client("clear_all_remove", |c| c.remove_all_devices());
+                        self.sync_bluez_persist_now("clear_all_devices");
                     }
                     self.emit(BtBackendUpdate::Devices(Vec::new()));
                     self.emit(BtBackendUpdate::Fault(None));
