@@ -26,7 +26,8 @@
 #
 # Usage:
 #   drive-diag.sh <BOOT_DEV>
-#   drive-diag.sh --dir <MOCK_USB_DIR> [--once]   # offline unit-test mode (no mount)
+#   drive-diag.sh --auto-scan                    # Path A hotplug USB/SD flight-recorder mode
+#   drive-diag.sh --dir <MOCK_USB_DIR> [--once] [--auto-scan]  # offline unit-test mode (no mount)
 
 set -u
 
@@ -36,6 +37,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
 BOOT_DEV=""
 DIR_MODE=0
+AUTO_SCAN=0
 LOCKED_ACTION=""
 USB_DIR=""
 RUN_ONCE="${MZD_DIAG_ONCE:-0}"
@@ -46,6 +48,10 @@ while [ "$#" -gt 0 ]; do
             DIR_MODE=1
             USB_DIR="$2"
             shift 2
+            ;;
+        --auto-scan)
+            AUTO_SCAN=1
+            shift
             ;;
         --once)
             RUN_ONCE=1
@@ -76,6 +82,9 @@ done
 
 MNT_DIR="${MZD_DIAG_MNT_DIR:-/tmp/cmuboot-diag}"
 STAGE_DIR="${MZD_DIAG_STAGE_DIR:-/tmp/drive-diag-stage}"
+DEV_DIR="${MZD_DIAG_DEV_DIR:-/dev}"
+SYS_BLOCK_DIR="${MZD_DIAG_SYS_BLOCK_DIR:-/sys/block}"
+PROBE_SEEN_FILE="${STAGE_DIR}.probe-seen.$$"
 ADV_LOG="${MZD_DIAG_ADV_LOG:-/tmp/drive-diag-adv7180.log}"
 HEAVY_CAM_CACHE="${MZD_DIAG_HEAVY_CAM:-/tmp/drive-diag-heavy-cam.txt}"
 HEAVY_HW_CACHE="${MZD_DIAG_HEAVY_HW:-/tmp/drive-diag-heavy-hw.txt}"
@@ -122,6 +131,7 @@ fi
 
 POLL_INTERVAL_US="${MZD_DIAG_POLL_US:-250000}"
 TELEM_TICKS="${MZD_DIAG_TELEM_TICKS:-40}"   # 40 * 250ms = 10s
+SCAN_TICKS="${MZD_DIAG_SCAN_TICKS:-12}"     # 12 * 250ms = 3s hotplug scan cadence when unarmed
 if [ -n "${MZD_DIAG_FLUSH_TICKS:-}" ]; then
     FLUSH_TICKS="$MZD_DIAG_FLUSH_TICKS"
     ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-$FLUSH_TICKS}"
@@ -130,9 +140,11 @@ else
     ACTIVE_FLUSH_TICKS="${MZD_DIAG_ACTIVE_FLUSH_TICKS:-720}"  # 720 * 250ms = 180s (active audio)
 fi
 case "$TELEM_TICKS" in ''|*[!0-9]*) TELEM_TICKS=40 ;; esac
+case "$SCAN_TICKS" in ''|*[!0-9]*) SCAN_TICKS=12 ;; esac
 case "$FLUSH_TICKS" in ''|*[!0-9]*) FLUSH_TICKS=480 ;; esac
 case "$ACTIVE_FLUSH_TICKS" in ''|*[!0-9]*) ACTIVE_FLUSH_TICKS="$FLUSH_TICKS" ;; esac
 [ "$TELEM_TICKS" -lt 1 ] && TELEM_TICKS=1
+[ "$SCAN_TICKS" -lt 1 ] && SCAN_TICKS=1
 [ "$FLUSH_TICKS" -lt 1 ] && FLUSH_TICKS=1
 [ "$ACTIVE_FLUSH_TICKS" -lt 1 ] && ACTIVE_FLUSH_TICKS=1
 
@@ -166,7 +178,15 @@ STOP_REQ=0
 LOCK_HELD=0
 MOUNTED_BY_US=0
 MOUNTED_RW=0
+DIAG_ATTACHED=0
 BOOT_SESSION_DIR=""
+
+cleanup_stage_dir() {
+    case "$STAGE_DIR" in
+        ''|'/') ;;
+        *) rm -rf "$STAGE_DIR" 2>/dev/null || true ;;
+    esac
+}
 
 is_mountpoint_active() {
     mp="$1"
@@ -201,6 +221,12 @@ cleanup_mount() {
     fi
     if [ -z "$LOCKED_ACTION" ] && [ "$EPHEMERAL_SESSION_FILE" -eq 1 ] && [ -n "$SESSION_FILE" ]; then
         rm -f "$SESSION_FILE" 2>/dev/null || true
+    fi
+    if [ -z "$LOCKED_ACTION" ] && [ -n "$PROBE_SEEN_FILE" ]; then
+        rm -f "$PROBE_SEEN_FILE" 2>/dev/null || true
+    fi
+    if [ -z "$LOCKED_ACTION" ]; then
+        cleanup_stage_dir
     fi
 }
 
@@ -812,6 +838,7 @@ stage_ram_snapshot() {
         boot-settle.log \
         dbus.log \
         vpu-daemon.log \
+        vpu-daemon.log.prev \
         persist-init.log; do
         copy_bounded_log "$LOG_SRC_DIR/$lf" "$STAGE_DIR/logs/$lf" "$LOG_COPY_MAX_BYTES"
     done
@@ -968,36 +995,155 @@ flush_snapshot_to_dir() {
 flush_snapshot() {
     stage_ram_snapshot || return 1
 
+    fl_rc=0
     if [ "$DIR_MODE" -eq 1 ]; then
         if [ -n "${MZD_USB_FAT32_LOCK:-}" ]; then
             if ! MZD_DIAG_SESSION_FILE="$SESSION_FILE" \
                 run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-dir-flush "$USB_DIR"; then
                 echo "DRIVE_DIAG_WARN: locked dir flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
-                return 1
+                fl_rc=1
             fi
         else
             if ! acquire_cmuboot_rw_lock "$LOCK_DIR" 50; then
                 echo "DRIVE_DIAG_WARN: lock busy ($LOCK_DIR), skipping flush" >&2
-                return 1
+                fl_rc=1
+            else
+                LOCK_HELD=1
+                dir_rc=0
+                MZD_DIAG_SESSION_FILE="$SESSION_FILE" sh "$0" --locked-dir-flush "$USB_DIR" || dir_rc=$?
+                release_cmuboot_rw_lock "$LOCK_DIR"
+                LOCK_HELD=0
+                [ "$dir_rc" -eq 0 ] || fl_rc="$dir_rc"
             fi
-            LOCK_HELD=1
-            dir_rc=0
-            MZD_DIAG_SESSION_FILE="$SESSION_FILE" sh "$0" --locked-dir-flush "$USB_DIR" || dir_rc=$?
-            release_cmuboot_rw_lock "$LOCK_DIR"
-            LOCK_HELD=0
-            [ "$dir_rc" -eq 0 ] || return "$dir_rc"
         fi
-        load_boot_session_id || true
-        return 0
+        if [ "$fl_rc" -eq 0 ]; then
+            load_boot_session_id || true
+        fi
+        cleanup_stage_dir
+        return "$fl_rc"
     fi
 
-    [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] || return 1
+    if [ -z "$BOOT_DEV" ] || [ ! -b "$BOOT_DEV" ]; then
+        cleanup_stage_dir
+        return 1
+    fi
     if ! MZD_DIAG_SESSION_FILE="$SESSION_FILE" \
         run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-flush "$BOOT_DEV"; then
         echo "DRIVE_DIAG_WARN: locked flush failed or lock busy ($USB_FAT32_LOCK), skipping flush" >&2
+        fl_rc=1
+    else
+        load_boot_session_id || true
+    fi
+    cleanup_stage_dir
+    return "$fl_rc"
+}
+
+is_diag_target_present() {
+    if [ "$DIR_MODE" -eq 1 ]; then
+        has_diag_marker "$USB_DIR"
+        return $?
+    fi
+    [ -n "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] && [ ! -L "$BOOT_DEV" ]
+}
+
+detach_diag_target() {
+    dt_reason="${1:-unplugged}"
+    echo "DRIVE_DIAG_DETACHED: target=${USB_DIR:-${BOOT_DEV:-none}} reason=${dt_reason}"
+    DIAG_ATTACHED=0
+    BOOT_SESSION_DIR=""
+    if [ "$DIR_MODE" -eq 0 ]; then
+        BOOT_DEV=""
+    fi
+    if [ -n "$SESSION_FILE" ] && [ ! -L "$SESSION_FILE" ]; then
+        rm -f "$SESSION_FILE" 2>/dev/null || true
+    fi
+    if [ -n "$PROBE_SEEN_FILE" ]; then
+        rm -f "$PROBE_SEEN_FILE" 2>/dev/null || true
+    fi
+}
+
+# Scan removable, writable `/dev/sd*` FAT16/FAT32 partitions strictly read-only for a regular
+# non-symlink `MZD_DRIVE_DIAG` marker at root (NEVER touches `mmcblk*`/`ffx*`/`mtd*`, skips
+# read-only OEM Mazda Nav SD cards, and negative-caches non-diag sticks until unplugged/swapped).
+scan_removable_diag_dev() {
+    if [ -f "$PROBE_SEEN_FILE" ]; then
+        ps_tmp="${PROBE_SEEN_FILE}.tmp.$$"
+        : > "$ps_tmp" 2>/dev/null || true
+        while IFS= read -r seen_line; do
+            [ -n "$seen_line" ] || continue
+            seen_dev="${seen_line%%|*}"
+            if [ -b "$seen_dev" ] && [ ! -L "$seen_dev" ]; then
+                printf '%s\n' "$seen_line" >> "$ps_tmp" 2>/dev/null || true
+            fi
+        done < "$PROBE_SEEN_FILE"
+        mv -f "$ps_tmp" "$PROBE_SEEN_FILE" 2>/dev/null || rm -f "$ps_tmp" 2>/dev/null || true
+    fi
+
+    for cand in "$DEV_DIR"/sd[a-z][0-9]* "$DEV_DIR"/sd[a-z]; do
+        [ -b "$cand" ] && [ ! -L "$cand" ] || continue
+        c_base=$(basename "$cand")
+        case "$c_base" in
+            sd[a-z])
+                [ -e "${cand}1" ] && continue
+                c_disk="$c_base"
+                ;;
+            sd[a-z][0-9]*)
+                c_disk=$(disk_name_of_part "$cand") || continue
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        is_removable_writable_sd_disk "$c_disk" "$c_base" "$SYS_BLOCK_DIR" || continue
+
+        c_sz=""
+        if [ -r "${SYS_BLOCK_DIR}/${c_disk}/${c_base}/size" ]; then
+            c_sz=$(head -n 1 "${SYS_BLOCK_DIR}/${c_disk}/${c_base}/size" 2>/dev/null | tr -d '\r\n ')
+        elif [ -r "${SYS_BLOCK_DIR}/${c_disk}/size" ]; then
+            c_sz=$(head -n 1 "${SYS_BLOCK_DIR}/${c_disk}/size" 2>/dev/null | tr -d '\r\n ')
+        fi
+        c_mod=""
+        if [ -r "${SYS_BLOCK_DIR}/${c_disk}/device/model" ]; then
+            c_mod=$(head -n 1 "${SYS_BLOCK_DIR}/${c_disk}/device/model" 2>/dev/null | tr -d '\r\n|')
+        fi
+        c_key="${cand}|${c_sz}|${c_mod}"
+        if [ -f "$PROBE_SEEN_FILE" ] && grep -Fxq "$c_key" "$PROBE_SEEN_FILE" 2>/dev/null; then
+            continue
+        fi
+        if ! read_fat_label "$cand" >/dev/null 2>&1; then
+            printf '%s\n' "$c_key" >> "$PROBE_SEEN_FILE" 2>/dev/null || true
+            continue
+        fi
+        probe_rc=0
+        run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-probe "$cand" || probe_rc=$?
+        if [ "$probe_rc" -eq 0 ]; then
+            BOOT_DEV="$cand"
+            return 0
+        fi
+        # Keep transient lock contention (rc=75) retryable; negative-cache absent-marker sticks.
+        if [ "$probe_rc" -ne 75 ]; then
+            printf '%s\n' "$c_key" >> "$PROBE_SEEN_FILE" 2>/dev/null || true
+        fi
+    done
+    return 1
+}
+
+try_attach_diag_target() {
+    if [ "$DIR_MODE" -eq 1 ]; then
+        has_diag_marker "$USB_DIR"
+        return $?
+    fi
+    scan_removable_diag_dev
+}
+
+flush_if_attached() {
+    [ "$DIAG_ATTACHED" -eq 1 ] || return 0
+    if ! flush_snapshot; then
+        if [ "$AUTO_SCAN" -eq 1 ] && ! is_diag_target_present; then
+            detach_diag_target "io_error"
+        fi
         return 1
     fi
-    load_boot_session_id || true
     return 0
 }
 
@@ -1031,9 +1177,22 @@ elif [ "$LOCKED_ACTION" = "flush" ]; then
         umount "$MNT_DIR" 2>/dev/null || exit 1
     fi
     flush_rc=1
+    mount_rw_ok=0
     if mount -t vfat -o rw,noatime,sync,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
         MOUNTED_BY_US=1
         MOUNTED_RW=1
+        mount_rw_ok=1
+    elif mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
+        # Handle `-EBUSY` (`SB_RDONLY`) when BOOT_DEV is already mounted RO elsewhere (e.g. /mnt/usb):
+        # mount RO, briefly remount RW+sync for the <100 ms copy, then restore RO in cleanup_mount.
+        MOUNTED_BY_US=1
+        MOUNTED_RW=0
+        if mount -o remount,rw,noatime,sync,nosuid,nodev,noexec "$MNT_DIR" 2>/dev/null; then
+            MOUNTED_RW=1
+            mount_rw_ok=1
+        fi
+    fi
+    if [ "$mount_rw_ok" -eq 1 ]; then
         # Re-verify regular marker before writing (fail-closed if drive swapped!)
         if has_diag_marker "$MNT_DIR"; then
             if flush_snapshot_to_dir "$MNT_DIR"; then
@@ -1060,33 +1219,47 @@ elif [ "$LOCKED_ACTION" = "dir-flush" ]; then
     exit 1
 fi
 
-# 1. Fail-closed marker check (strictly RO once; zero writes if MZD_DRIVE_DIAG absent!)
-if [ "$DIR_MODE" -eq 1 ]; then
-    if ! has_diag_marker "$USB_DIR"; then
-        echo "DRIVE_DIAG_SKIPPED: marker MZD_DRIVE_DIAG absent in $USB_DIR"
-        exit 0
+# 1. Fail-closed marker check:
+#    - Fixed-target mode (AUTO_SCAN=0): strictly RO once; exits 0 with ZERO writes if absent!
+#    - Hotplug mode (AUTO_SCAN=1, Path A): stays resident running lightweight RAM telemetry with
+#      ZERO storage writes until a removable FAT32 USB/SD carrying regular `MZD_DRIVE_DIAG` is
+#      plugged in at boot OR mid-drive!
+if [ "$AUTO_SCAN" -eq 0 ]; then
+    if [ "$DIR_MODE" -eq 1 ]; then
+        if ! has_diag_marker "$USB_DIR"; then
+            echo "DRIVE_DIAG_SKIPPED: marker MZD_DRIVE_DIAG absent in $USB_DIR"
+            exit 0
+        fi
+    else
+        if [ -z "$BOOT_DEV" ] || [ ! -b "$BOOT_DEV" ]; then
+            echo "DRIVE_DIAG_SKIPPED: no boot block device"
+            exit 0
+        fi
+        if ! run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-probe "$BOOT_DEV"; then
+            echo "DRIVE_DIAG_SKIPPED: marker MZD_DRIVE_DIAG absent or lock busy on $BOOT_DEV"
+            exit 0
+        fi
     fi
+    DIAG_ATTACHED=1
+    echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS max_boots=$MAX_BOOT_DIRS"
 else
-    if [ -z "$BOOT_DEV" ] || [ ! -b "$BOOT_DEV" ]; then
-        echo "DRIVE_DIAG_SKIPPED: no boot block device"
-        exit 0
-    fi
-    if ! run_with_usb_fat32_lock "$USB_FAT32_LOCK" "$LOCK_TIMEOUT_S" sh "$0" --locked-probe "$BOOT_DEV"; then
-        echo "DRIVE_DIAG_SKIPPED: marker MZD_DRIVE_DIAG absent or lock busy on $BOOT_DEV"
-        exit 0
-    fi
+    echo "DRIVE_DIAG_AUTOSCAN_START: poll_us=$POLL_INTERVAL_US scan_ticks=$SCAN_TICKS telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS max_boots=$MAX_BOOT_DIRS"
 fi
 
-echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} poll_us=$POLL_INTERVAL_US telem_ticks=$TELEM_TICKS flush_ticks=$FLUSH_TICKS active_flush_ticks=$ACTIVE_FLUSH_TICKS max_boots=$MAX_BOOT_DIRS"
-
-# 2. Startup ADV7180 + heavy hardware snapshot + initial telemetry row + initial USB flush
+# 2. Startup ADV7180 + heavy hardware snapshot + initial RAM telemetry row (+ initial flush if armed)
 prev_rev=$(read_reverse_state)
 audio_heavy_done=0
 last_crash_cnt=$(count_crash_files)
 capture_adv7180 "startup"
 capture_heavy_snapshot "startup"
 append_telemetry_sample
-flush_snapshot || true
+if [ "$AUTO_SCAN" -eq 1 ] && [ "$prev_rev" = "0" ]; then
+    if try_attach_diag_target; then
+        DIAG_ATTACHED=1
+        echo "DRIVE_DIAG_ARMED: target=${USB_DIR:-$BOOT_DEV} mode=auto-scan"
+    fi
+fi
+flush_if_attached || true
 
 if [ "$RUN_ONCE" = "1" ]; then
     echo "DRIVE_DIAG_ONCE_DONE"
@@ -1094,9 +1267,11 @@ if [ "$RUN_ONCE" = "1" ]; then
 fi
 
 # 3. Continuous 250ms Reverse-edge + crash + first-audio watcher, 10s RAM telemetry,
+#    3s unarmed hotplug USB/SD probe (AUTO_SCAN=1, deferred while Reverse active), and
 #    120s idle / 180s active-audio USB flush (periodic flushes deferred while Reverse active).
 telem_ticks=0
 flush_ticks=0
+scan_ticks=0
 while [ "$STOP_REQ" -eq 0 ]; do
     usleep "$POLL_INTERVAL_US" 2>/dev/null || sleep 1
     force_flush=0
@@ -1133,9 +1308,29 @@ while [ "$STOP_REQ" -eq 0 ]; do
         force_flush=1
     fi
 
+    # Hotplug USB/SD attach & mid-drive unplug handling (AUTO_SCAN=1 only)
+    if [ "$AUTO_SCAN" -eq 1 ]; then
+        if [ "$DIAG_ATTACHED" -eq 1 ]; then
+            if ! is_diag_target_present; then
+                detach_diag_target "unplugged"
+                scan_ticks=0
+            fi
+        else
+            scan_ticks=$((scan_ticks + 1))
+            if [ "$cur_rev" -eq 0 ] && [ "$scan_ticks" -ge "$SCAN_TICKS" ]; then
+                scan_ticks=0
+                if try_attach_diag_target; then
+                    DIAG_ATTACHED=1
+                    echo "DRIVE_DIAG_HOTPLUG_ARMED: target=${USB_DIR:-$BOOT_DEV}"
+                    force_flush=1
+                fi
+            fi
+        fi
+    fi
+
     if [ "$force_flush" -eq 1 ]; then
         append_telemetry_sample
-        flush_snapshot || true
+        flush_if_attached || true
         telem_ticks=0
         flush_ticks=0
         continue
@@ -1152,8 +1347,8 @@ while [ "$STOP_REQ" -eq 0 ]; do
     if [ "$audio_running" -eq 1 ] && [ "$ACTIVE_FLUSH_TICKS" -gt "$eff_flush_ticks" ]; then
         eff_flush_ticks="$ACTIVE_FLUSH_TICKS"
     fi
-    if [ "$cur_rev" -eq 0 ] && [ "$flush_ticks" -ge "$eff_flush_ticks" ]; then
-        flush_snapshot || true
+    if [ "$DIAG_ATTACHED" -eq 1 ] && [ "$cur_rev" -eq 0 ] && [ "$flush_ticks" -ge "$eff_flush_ticks" ]; then
+        flush_if_attached || true
         flush_ticks=0
     fi
 done
@@ -1161,5 +1356,5 @@ done
 capture_adv7180 "shutdown"
 capture_heavy_snapshot "shutdown"
 append_telemetry_sample
-flush_snapshot || true
+flush_if_attached || true
 exit 0

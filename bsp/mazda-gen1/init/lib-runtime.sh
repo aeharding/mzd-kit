@@ -266,6 +266,37 @@ resolve_stock_toob_path() {
     return 1
 }
 
+# Return 0 iff this boot entered via Path A `mmcblk0p3` internal slot (`p3-booted` stamp present).
+# Usage: is_path_a_p3_booted [run_boot_dir]
+is_path_a_p3_booted() {
+    ip3_dir="${1:-/run/mzd-boot}"
+    [ -f "${ip3_dir}/p3-booted" ] && [ ! -L "${ip3_dir}/p3-booted" ]
+}
+
+# Decide whether background legacy Split-TOOB Live-USB Dev Override (`mzd-boot live-usb-boot --scan-dev`)
+# should launch. Strictly disabled on Path A `mmcblk0p3` boots (`p3-booted` present) and on
+# `mzd_boot.live_usb=1` boots so leaving an install USB stick plugged in after `path-a-install` /
+# `path-a-swap` never hijacks internal boot into Live-USB Try mode!
+# Usage: should_run_legacy_live_usb_override [cmdline_file] [run_boot_dir]
+should_run_legacy_live_usb_override() {
+    sl_cmd="${1:-/proc/cmdline}"
+    sl_run="${2:-/run/mzd-boot}"
+    if is_path_a_p3_booted "$sl_run"; then
+        return 1
+    fi
+    [ -r "$sl_cmd" ] && [ ! -L "$sl_cmd" ] || return 1
+    sl_raw=$(tr '\t\r\n' '   ' < "$sl_cmd" 2>/dev/null || true)
+    case " ${sl_raw} " in
+        *" mzd.direct_ibc=1 "*|*" greenlight.direct_ibc=1 "*)
+            case " ${sl_raw} " in
+                *" mzd_boot.live_usb=1 "*) return 1 ;;
+                *) return 0 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 # Preserve embedded Stock 3.0.35 image and stamp post-switch_root guard onto writable `/run`
 # BEFORE `exec switch_root` wipes the initramfs (P0-1).
 # Usage: prepare_p3_switch_root_handoff <stock_toob> <run_boot_dir> <slot_name>
@@ -1643,6 +1674,36 @@ disk_name_of_part() {
             return 1
             ;;
     esac
+}
+
+# Fail-closed check whether a disk basename is a removable, writable USB/SD mass-storage disk
+# (`sd[a-z]` ONLY — strictly rejects internal `mmcblk*`/`ffx*`/`mtd*`, non-removable disks,
+# and read-only Mazda OEM Nav SD cards via `/sys/block/<disk>/{removable,ro}`).
+# Usage: is_removable_writable_sd_disk <disk_name> [part_name] [sys_block_dir]
+is_removable_writable_sd_disk() {
+    rw_disk="$1"
+    rw_part="${2:-}"
+    rw_sys="${3:-/sys/block}"
+    case "$rw_disk" in
+        sd[a-z]) ;;
+        *) return 1 ;;
+    esac
+    [ -d "${rw_sys}/${rw_disk}" ] || return 1
+    if [ -r "${rw_sys}/${rw_disk}/removable" ]; then
+        rw_rem=$(head -n 1 "${rw_sys}/${rw_disk}/removable" 2>/dev/null | tr -d '\r\n ')
+        [ "$rw_rem" = "1" ] || return 1
+    else
+        return 1
+    fi
+    if [ -r "${rw_sys}/${rw_disk}/ro" ]; then
+        rw_ro=$(head -n 1 "${rw_sys}/${rw_disk}/ro" 2>/dev/null | tr -d '\r\n ')
+        [ "$rw_ro" = "1" ] && return 1
+    fi
+    if [ -n "$rw_part" ] && [ -r "${rw_sys}/${rw_disk}/${rw_part}/ro" ]; then
+        rw_pro=$(head -n 1 "${rw_sys}/${rw_disk}/${rw_part}/ro" 2>/dev/null | tr -d '\r\n ')
+        [ "$rw_pro" = "1" ] && return 1
+    fi
+    return 0
 }
 
 # Read ext4 volume label (s_volume_name[16]) using sector-aligned dd (zero blkid dependency).

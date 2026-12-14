@@ -81,12 +81,16 @@ if [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
 fi
 
 # 1b. Path A internal `mmcblk0p3` A/B boot-state settle (no-op when `/dev/mmcblk0p3` is absent).
-if [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ] && [ -b "${MZD_P3_DEV:-/dev/mmcblk0p3}" ]; then
+if [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ] \
+    && { [ "${MZD_P3_DIR_MODE:-0}" = "1" ] || [ -b "${MZD_P3_DEV:-/dev/mmcblk0p3}" ]; }; then
     if settle_path_a_boot_state "${MZD_P3_DEV:-/dev/mmcblk0p3}" "${MZD_P3_SETTLE_MNT:-/mnt/p3-settle}" "${MZD_MENU_BIN:-/bin/mzd-boot}"; then
         mkdir -p "$(dirname "$SETTLED_STAMP")" 2>/dev/null || true
         printf 'status=settled\np3_dev=%s\n' "${MZD_P3_DEV:-/dev/mmcblk0p3}" > "$SETTLED_STAMP"
         boot_stage "path_a_boot_settled"
         echo "PATH_A_BOOT_SETTLE_OK: dev=${MZD_P3_DEV:-/dev/mmcblk0p3}"
+        if [ -z "$BOOT_DEV" ] || is_path_a_p3_booted "${MZD_BOOT_RUN_DIR:-/run/mzd-boot}"; then
+            exit 0
+        fi
     fi
 fi
 

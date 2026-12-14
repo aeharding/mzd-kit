@@ -36,7 +36,7 @@ fi
 # overlays on `/tmp`, `/var`, and `/mnt` before creating runtime directories (P0-1).
 if [ ! -w /tmp ] || [ ! -w /var ] || [ -f /run/mzd-boot/p3-booted ]; then
     if ! awk '$2 == "/tmp" { f=1; exit } END { exit(f?0:1) }' /proc/mounts 2>/dev/null; then
-        mount -t tmpfs -o size=64M,mode=1777 tmpfs /tmp 2>/dev/null || true
+        mount -t tmpfs -o size=128M,mode=1777 tmpfs /tmp 2>/dev/null || true
     fi
     if ! awk '$2 == "/var" { f=1; exit } END { exit(f?0:1) }' /proc/mounts 2>/dev/null; then
         mount -t tmpfs -o size=64M,mode=0755 tmpfs /var 2>/dev/null || true
@@ -99,7 +99,7 @@ apply_irq_affinity() {
 # Idempotent RAM-first VPU daemon launch.
 launch_vpu() {
     if [ -x /usr/bin/mzd-vpu ] && [ ! -L /usr/bin/mzd-vpu ] && mkdir /run/mzd-init/vpu.lock 2>/dev/null; then
-        "$INIT_DIR/supervise.sh" mzd-vpu /tmp/vpu-daemon.log 262144 -- \
+        "$INIT_DIR/supervise.sh" mzd-vpu /tmp/vpu-daemon.log 1048576 -- \
             /usr/bin/mzd-vpu --video-sock /run/mzd/video.sock --stream-sock /run/mzd/vpu-stream.sock &
         boot_stage "vpu_daemon_spawned"
     fi
@@ -149,7 +149,7 @@ launch_alsa_and_camera() {
             echo "=== CAMERA_INIT_PRE: i2cdump -y -f 1 0x20 b ==="
             i2cdump -y -f 1 0x20 b 2>&1 || true
         } >> /tmp/v4l2_cam.log 2>&1
-        MZD_CAM_MODE_FILE="$cam_mode_out" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 131072 -- \
+        MZD_CAM_MODE_FILE="$cam_mode_out" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
             /usr/bin/mzd-cam --camera-sock /run/mzd/camera.sock /dev/video6 &
         usleep 1000000
         {
@@ -275,9 +275,9 @@ fi
 #    30 s -> kexec-stock into factory Mazda Connect whenever Stock backup image is present.
 if should_launch_mzdd /etc/mzd/mzdd-disabled; then
     if [ -n "$MZD_STOCK_TOOB" ]; then
-        "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 --crash-rescue-stock "$MZD_STOCK_TOOB" -- /bin/mzdd --cmu --stock-backup "$MZD_STOCK_TOOB" &
+        "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 4194304 --crash-rescue-stock "$MZD_STOCK_TOOB" -- /bin/mzdd --cmu --stock-backup "$MZD_STOCK_TOOB" &
     else
-        "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 524288 -- /bin/mzdd --cmu &
+        "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 4194304 -- /bin/mzdd --cmu &
     fi
     boot_stage "mzdd_spawned"
     # Bounded <= 200 ms wait (5 ms poll; < 5 ms typical) for mzdd to publish state.shm + hal/input
@@ -300,12 +300,22 @@ else
 fi
 if [ -x /etc/mzd/guest-start.sh ] && [ ! -L /etc/mzd/guest-start.sh ]; then
     # shellcheck disable=SC2086
-    "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 524288 $MZD_GUEST_RESCUE_ARGS -- /etc/mzd/guest-start.sh &
+    "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 4194304 $MZD_GUEST_RESCUE_ARGS -- /etc/mzd/guest-start.sh &
     boot_stage "mzd_guest_spawned"
 elif [ -x /bin/mzd-guest ] && [ ! -L /bin/mzd-guest ]; then
     # shellcheck disable=SC2086
-    "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 524288 $MZD_GUEST_RESCUE_ARGS -- /bin/mzd-guest &
+    "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 4194304 $MZD_GUEST_RESCUE_ARGS -- /bin/mzd-guest &
     boot_stage "mzd_guest_spawned"
+fi
+
+# 1b. Immediate async Path A `mmcblk0p3` healthy-boot settle (~2 s, independent of USB discovery
+#     and wireless bring-up so short USB-less drives always settle `boot_attempts = 0`!).
+path_a_settle_spawned=0
+if [ "$MZD_LIVE_USB_BOOT" != "1" ] && { is_path_a_p3_booted /run/mzd-boot || [ -b /dev/mmcblk0p3 ]; }; then
+    if [ -x "$INIT_DIR/settle-boot.sh" ] && [ ! -L "$INIT_DIR/settle-boot.sh" ]; then
+        "$INIT_DIR/settle-boot.sh" "" >/tmp/boot-settle.log 2>&1 &
+        path_a_settle_spawned=1
+    fi
 fi
 
 # 2. Unpack & scrub pre-staged Stage-1 RAM vault (0x37ff2000) if handed off by carrier
@@ -605,28 +615,20 @@ HEOF
 
 # 5. Background Live-USB Storage, Persistent Data, Settle, Auto-Diag & Opt-In Bench
 (
-    # 5a-0. mzd-boot Fast USB Live-CD Dev Boot override (#65): on internal Direct-IBC
-    #       boots (greenlight.direct_ibc=1, without mzd_boot.live_usb=1), scan removable
-    #       FAT32 USB sticks in parallel so a plain Drive #10 Live-CD stick kexecs directly
-    #       in ~3.5-4s with 0 ms overhead when no USB stick is plugged in.
-    if [ -x /bin/mzd-boot ] && [ ! -L /bin/mzd-boot ]; then
-        mzd_cmdline=$(cat /proc/cmdline 2>/dev/null || true)
-        case " $mzd_cmdline " in
-            *" mzd.direct_ibc=1 "*|*" greenlight.direct_ibc=1 "*)
-                case " $mzd_cmdline " in
-                    *" mzd_boot.live_usb=1 "*) ;;
-                    *)
-                        if [ ! -L /tmp/mzd-boot-liveusb.log ] && [ ! -d /tmp/mzd-boot-liveusb.log ]; then
-                            /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
-                                --stock-toob "$MZD_STOCK_TOOB" >/tmp/mzd-boot-liveusb.log 2>&1 &
-                        else
-                            /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
-                                --stock-toob "$MZD_STOCK_TOOB" >/dev/null 2>&1 &
-                        fi
-                        ;;
-                esac
-                ;;
-        esac
+    # 5a-0. Legacy non-Path-A Fast USB Live-CD Dev Boot override (#65): strictly gated OFF
+    #       on Path A `mmcblk0p3` boots (`/run/mzd-boot/p3-booted` present) so leaving an
+    #       install USB stick plugged in after install/swap never hijacks internal boot into
+    #       Live-USB Try mode (live `mzdd` + Guest USB prompt handle USB interactively instead!).
+    if [ -x /bin/mzd-boot ] && [ ! -L /bin/mzd-boot ] \
+        && [ ! -f /run/mzd-boot/p3-booted ] \
+        && should_run_legacy_live_usb_override /proc/cmdline /run/mzd-boot; then
+        if [ ! -L /tmp/mzd-boot-liveusb.log ] && [ ! -d /tmp/mzd-boot-liveusb.log ]; then
+            /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
+                --stock-toob "$MZD_STOCK_TOOB" >/tmp/mzd-boot-liveusb.log 2>&1 &
+        else
+            /bin/mzd-boot live-usb-boot --scan-dev --poll-ms 4500 \
+                --stock-toob "$MZD_STOCK_TOOB" >/dev/null 2>&1 &
+        fi
     fi
 
     # 5a. Discover removable 1-partition FAT32 Live USB + external USB media (20 ms poll, max 5 s)
@@ -769,13 +771,23 @@ HEOF
         fi
     fi
 
-    # 5f. Automatic healthy-boot settle (runs async; waits for DRM+VIP+WDI healthy before brief CMUBOOT RW settle)
-    "$INIT_DIR/settle-boot.sh" "$MZD_BOOT_DEV" >/tmp/boot-settle.log 2>&1 &
+    # 5f. Legacy non-Path-A CMUBOOT healthy-boot settle (skipped when Path A settle already
+    #     launched in Step 1b so `settle-boot.sh` never runs twice).
+    if [ "$path_a_settle_spawned" -eq 0 ] && [ -x "$INIT_DIR/settle-boot.sh" ] && [ ! -L "$INIT_DIR/settle-boot.sh" ]; then
+        "$INIT_DIR/settle-boot.sh" "$MZD_BOOT_DEV" >/tmp/boot-settle.log 2>&1 &
+    fi
 
-    # 5f-2. Opt-in Single-USB Auto-Diag Collector (strictly armed ONLY when MZD_BOOT_DEV has regular
-    #       0-byte MZD_DRIVE_DIAG marker; zero writes on normal Phase 2B / production drives!)
-    if [ -n "$MZD_BOOT_DEV" ] && [ -x "$INIT_DIR/drive-diag.sh" ]; then
-        "$INIT_DIR/drive-diag.sh" "$MZD_BOOT_DEV" >/tmp/drive-diag.log 2>&1 &
+    # 5f-2. Opt-in Flight-Recorder & Hotplug USB/SD Auto-Diag Collector:
+    #       - On Path A boots, ALWAYS runs in `--auto-scan` hotplug mode (continuous 10 s RAM
+    #         telemetry with zero storage writes until a removable FAT32 USB/SD carrying regular
+    #         non-symlink `MZD_DRIVE_DIAG` is plugged in at boot OR mid-drive!).
+    #       - On legacy non-Path-A CMUBOOT boots, keeps fixed-device single-USB probing.
+    if [ -x "$INIT_DIR/drive-diag.sh" ] && [ ! -L "$INIT_DIR/drive-diag.sh" ]; then
+        if is_path_a_p3_booted /run/mzd-boot || [ -b /dev/mmcblk0p3 ]; then
+            "$INIT_DIR/drive-diag.sh" --auto-scan >/tmp/drive-diag.log 2>&1 &
+        elif [ -n "$MZD_BOOT_DEV" ]; then
+            "$INIT_DIR/drive-diag.sh" "$MZD_BOOT_DEV" >/tmp/drive-diag.log 2>&1 &
+        fi
     fi
 
     # 5g. Start secondary/fallback services not already started at T=0 (idempotent locks)

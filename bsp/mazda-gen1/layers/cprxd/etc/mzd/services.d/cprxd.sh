@@ -101,7 +101,7 @@ export CPRX_PASS="$cp_psk"
 export CPRX_PRIMARY_INPUT=knob
 export CPRX_OEM_RETURN_TAKE_SCREEN=0
 
-exec "$INIT_DIR/supervise.sh" cprxd /tmp/cprxd.log 524288 -- \
+exec "$INIT_DIR/supervise.sh" cprxd /tmp/cprxd.log 4194304 -- \
     "$CPRXD_BIN" \
     --run-dir /run/cprxd \
     --vpu-sock /run/mzd/vpu-stream.sock \

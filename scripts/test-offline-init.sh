@@ -3452,6 +3452,234 @@ else
     fail "Bench stdin gate: mzd.bench=1 menu argv mismatch (log=$(cat "$NA_LOG" 2>/dev/null))"
 fi
 
+# 17. Real-Driver Polish Pass:
+#     (1) Path A Live-USB Dev Override hijack prevention
+#     (2) Immediate ~2 s Path A settle-boot.sh with NO USB stick
+#     (3) 2-Hour Hotplug USB/SD Flight-Recorder Logging + 4 MiB RAM log caps + .prev coverage
+DP_DIR="${TMP_ROOT}/init-drive-polish"
+mkdir -p "${DP_DIR}/run-p3" "${DP_DIR}/run-legacy" "${DP_DIR}/run-sym"
+printf 'slot=a\n' > "${DP_DIR}/run-p3/p3-booted"
+ln -s "${DP_DIR}/run-p3/p3-booted" "${DP_DIR}/run-sym/p3-booted"
+printf 'console=ttymxc1,115200 mzd.direct_ibc=1\n' > "${DP_DIR}/cmd-ibc"
+printf 'console=ttymxc1,115200 greenlight.direct_ibc=1\n' > "${DP_DIR}/cmd-gl-ibc"
+printf 'console=ttymxc1,115200 mzd.direct_ibc=1 mzd_boot.live_usb=1\n' > "${DP_DIR}/cmd-liveusb"
+printf 'console=ttymxc1,115200\n' > "${DP_DIR}/cmd-plain"
+
+# 17a. Item 1: `should_run_legacy_live_usb_override` blocks hijack on Path A `p3-booted` & `live_usb=1`,
+#      while keeping legacy Split-TOOB `direct_ibc=1` intact, and `/init` wires the guard.
+if ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; should_run_legacy_live_usb_override '${DP_DIR}/cmd-ibc' '${DP_DIR}/run-p3'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; should_run_legacy_live_usb_override '${DP_DIR}/cmd-gl-ibc' '${DP_DIR}/run-p3'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; should_run_legacy_live_usb_override '${DP_DIR}/cmd-liveusb' '${DP_DIR}/run-legacy'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; should_run_legacy_live_usb_override '${DP_DIR}/cmd-plain' '${DP_DIR}/run-legacy'" \
+    && sh -c ". '${INIT_DIR}/lib-runtime.sh'; should_run_legacy_live_usb_override '${DP_DIR}/cmd-ibc' '${DP_DIR}/run-legacy'" \
+    && sh -c ". '${INIT_DIR}/lib-runtime.sh'; should_run_legacy_live_usb_override '${DP_DIR}/cmd-gl-ibc' '${DP_DIR}/run-legacy'" \
+    && sh -c ". '${INIT_DIR}/lib-runtime.sh'; should_run_legacy_live_usb_override '${DP_DIR}/cmd-ibc' '${DP_DIR}/run-sym'" \
+    && grep -Fq '[ ! -f /run/mzd-boot/p3-booted ]' "${INIT_DIR}/init" \
+    && grep -Fq 'should_run_legacy_live_usb_override /proc/cmdline /run/mzd-boot' "${INIT_DIR}/init"; then
+    pass "Drive polish (Item 1): Path A p3-booted suppresses background live-usb-boot --scan-dev hijack"
+else
+    fail "Drive polish (Item 1): Live-USB hijack guard failed"
+fi
+
+# 17b. Item 2: Immediate Path A `settle-boot.sh ""` runs in Step 1b (before Step 5 USB discovery),
+#      never runs twice in Step 5f, and exits 0 cleanly with NO USB stick plugged in!
+DP_S1B_LINE=$(grep -n 'settle-boot.sh" ""' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+DP_DISC_LINE=$(grep -n 'discover_storage_partitions /dev' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+DP_S5F_LINE=$(grep -n 'if \[ "\$path_a_settle_spawned" -eq 0 \]' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+if [ -n "$DP_S1B_LINE" ] && [ -n "$DP_DISC_LINE" ] && [ -n "$DP_S5F_LINE" ] \
+    && [ "$DP_S1B_LINE" -lt "$DP_DISC_LINE" ] && [ "$DP_DISC_LINE" -lt "$DP_S5F_LINE" ]; then
+    pass "Drive polish (Item 2): /init spawns Path A settle-boot.sh before USB discovery and guards Step 5f against duplicate launch"
+else
+    fail "Drive polish (Item 2): /init Path A settle ordering/dedup failed (s1b=${DP_S1B_LINE} disc=${DP_DISC_LINE} s5f=${DP_S5F_LINE})"
+fi
+
+DP_P3_MNT="${DP_DIR}/p3-settle-mnt"
+DP_P3_EMPTY_DEV="${DP_DIR}/empty-dev"
+mkdir -p "${DP_P3_MNT}/mzd-boot" "${DP_P3_EMPTY_DEV}"
+printf 'schema = 1\nactive_slot = "a"\nboot_attempts = 1\n' > "${DP_P3_MNT}/mzd-boot/boot-state.toml"
+printf 'ready\n' > "${DP_DIR}/healthy-ready"
+cat > "${DP_DIR}/mock-mzd-boot-settle" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "${DP_DIR}/settle-args.log"
+[ "\$1" = "boot-state" ] && [ "\$2" = "settle" ] && exit 0
+exit 1
+EOF
+chmod +x "${DP_DIR}/mock-mzd-boot-settle"
+DP_SETTLE_OUT=$(MZD_P3_DIR_MODE=1 \
+    MZD_P3_DEV=/dev/mmcblk0p3 \
+    MZD_P3_SETTLE_MNT="${DP_P3_MNT}" \
+    MZD_MENU_BIN="${DP_DIR}/mock-mzd-boot-settle" \
+    MZD_HEALTH_FILE="${DP_DIR}/healthy-ready" \
+    MZD_SETTLED_STAMP="${DP_DIR}/settled-stamp" \
+    MZD_BOOT_RUN_DIR="${DP_DIR}/run-p3" \
+    MZD_DEV_DIR="${DP_P3_EMPTY_DEV}" \
+    MZD_SETTLE_TIMEOUT_S=2 \
+    sh "${INIT_DIR}/settle-boot.sh" "" 2>&1)
+DP_SETTLE_RC=$?
+if [ "$DP_SETTLE_RC" -eq 0 ] \
+    && printf '%s\n' "$DP_SETTLE_OUT" | grep -Fq 'PATH_A_BOOT_SETTLE_OK:' \
+    && ! printf '%s\n' "$DP_SETTLE_OUT" | grep -Fq 'BOOT_SETTLE_SKIPPED' \
+    && [ -f "${DP_DIR}/settled-stamp" ] \
+    && grep -Fq "boot-state settle --state ${DP_P3_MNT}/mzd-boot/boot-state.toml" "${DP_DIR}/settle-args.log"; then
+    pass "Drive polish (Item 2): settle-boot.sh \"\" settles Path A immediately on ready and exits 0 with zero USB sticks"
+else
+    fail "Drive polish (Item 2): USB-less Path A settle failed (rc=${DP_SETTLE_RC} out=${DP_SETTLE_OUT})"
+fi
+
+# 17c. Item 3 static wiring: 4 MiB supervise log caps (mzdd, mzd-guest, cprxd), 128M /tmp tmpfs,
+#      and unconditional Path A `drive-diag.sh --auto-scan` launch (independent of MZD_BOOT_DEV).
+CPRXD_HOOK="${REPO_DIR}/bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh"
+if grep -Fq 'supervise.sh" mzdd /tmp/mzdd.log 4194304' "${INIT_DIR}/init" \
+    && grep -Fq 'supervise.sh" mzd-guest /tmp/mzd-guest.log 4194304' "${INIT_DIR}/init" \
+    && ! grep -Fq '524288' "${INIT_DIR}/init" \
+    && grep -Fq 'supervise.sh" cprxd /tmp/cprxd.log 4194304' "$CPRXD_HOOK" \
+    && grep -Fq 'size=128M,mode=1777 tmpfs /tmp' "${INIT_DIR}/init" \
+    && grep -Fq 'drive-diag.sh" --auto-scan' "${INIT_DIR}/init"; then
+    pass "Drive polish (Item 3): 4 MiB RAM log rotation caps, 128M /tmp tmpfs & unconditional Path A drive-diag --auto-scan wired"
+else
+    fail "Drive polish (Item 3): missing 4 MiB supervise caps, 128M /tmp tmpfs, or --auto-scan wiring"
+fi
+
+# 17d. Item 3 device-filter safety: `is_removable_writable_sd_disk` strictly allows ONLY removable
+#      writable `sd[a-z]` disks (NEVER `mmcblk0`, `ffx00`, `mtd0`, non-removable, or RO OEM Nav SD!).
+DP_SYS="${DP_DIR}/sys-block"
+mkdir -p "${DP_SYS}/sda/sda1" "${DP_SYS}/sdb/sdb1" "${DP_SYS}/sdc/sdc1" "${DP_SYS}/sdd/sdd1" "${DP_SYS}/mmcblk0"
+printf '1\n' > "${DP_SYS}/sda/removable"; printf '0\n' > "${DP_SYS}/sda/ro"; printf '0\n' > "${DP_SYS}/sda/sda1/ro"
+printf '1\n' > "${DP_SYS}/sdb/removable"; printf '1\n' > "${DP_SYS}/sdb/ro"
+printf '0\n' > "${DP_SYS}/sdc/removable"; printf '0\n' > "${DP_SYS}/sdc/ro"
+printf '1\n' > "${DP_SYS}/sdd/removable"; printf '0\n' > "${DP_SYS}/sdd/ro"; printf '1\n' > "${DP_SYS}/sdd/sdd1/ro"
+printf '0\n' > "${DP_SYS}/mmcblk0/removable"; printf '0\n' > "${DP_SYS}/mmcblk0/ro"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_removable_writable_sd_disk sda sda1 '${DP_SYS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_removable_writable_sd_disk sdb sdb1 '${DP_SYS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_removable_writable_sd_disk sdc sdc1 '${DP_SYS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_removable_writable_sd_disk sdd sdd1 '${DP_SYS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_removable_writable_sd_disk mmcblk0 mmcblk0p3 '${DP_SYS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_removable_writable_sd_disk ffx00 '' '${DP_SYS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_removable_writable_sd_disk mtd0 '' '${DP_SYS}'"; then
+    pass "Drive polish (Item 3): is_removable_writable_sd_disk allows writable USB/SD only & blocks eMMC/NAND/RO OEM Nav SD"
+else
+    fail "Drive polish (Item 3): is_removable_writable_sd_disk filter matrix failed"
+fi
+
+# 17e. Item 3 hotplug flight-recorder behavioral proof:
+#      (a) Starts unarmed with NO MZD_DRIVE_DIAG -> accumulates RAM telemetry with ZERO USB writes
+#      (b) Mid-drive hotplug of regular MZD_DRIVE_DIAG -> detects & immediately flushes full RAM
+#          snapshot (telemetry + 4 MiB logs + .prev rotated logs, ZERO secrets) to boot-001/ & latest/
+#      (c) Mid-drive unplug -> detaches gracefully while RAM telemetry keeps running (ZERO writes)
+#      (d) Mid-drive replug -> re-arms cleanly and flushes updated logs to boot-002/ & latest/
+#      (e) Symlinked MZD_DRIVE_DIAG on hotplug -> rejected fail-closed (no boot-003/)
+HP_USB="${DP_DIR}/hp-usb"
+HP_LOGS="${DP_DIR}/hp-logs"
+HP_RUN="${DP_DIR}/hp-run"
+HP_TELEM="${DP_DIR}/hp-telem.jsonl"
+HP_OUT_LOG="${DP_DIR}/hp-diag.log"
+mkdir -p "$HP_USB" "$HP_LOGS" "$HP_RUN"
+printf 'MZDD_CURRENT_LINE\n' > "${HP_LOGS}/mzdd.log"
+printf 'MZDD_PREV_ROTATED_HOUR_1\n' > "${HP_LOGS}/mzdd.log.prev"
+printf 'GUEST_PREV_ROTATED_HOUR_1\n' > "${HP_LOGS}/mzd-guest.log.prev"
+printf 'CPRXD_PREV_ROTATED_HOUR_1\n' > "${HP_LOGS}/cprxd.log.prev"
+printf 'VPU_PREV_ROTATED_HOUR_1\n' > "${HP_LOGS}/vpu-daemon.log.prev"
+printf 'wpa_passphrase=HOTPLUG_SECRET_NEVER_COPY\n' > "${HP_LOGS}/hostapd.conf"
+printf 'HOTPLUG_SECRET_PSK\n' > "${HP_LOGS}/wifi-psk"
+printf 'HOTPLUG_SECRET_HOMEKIT\n' > "${HP_LOGS}/homekit.bin"
+
+PATH="${TMP_ROOT}/d7-bin:${PATH}" \
+MZD_CMUBOOT_LOCK_DIR="${DP_DIR}/hp.lock" \
+MZD_DIAG_STAGE_DIR="${DP_DIR}/hp-stage" \
+MZD_DIAG_ADV_LOG="${DP_DIR}/hp-adv.log" \
+MZD_DIAG_HEAVY_CAM="${DP_DIR}/hp-hcam.txt" \
+MZD_DIAG_HEAVY_HW="${DP_DIR}/hp-hhw.txt" \
+MZD_DIAG_TELEM_LOG="$HP_TELEM" \
+MZD_DIAG_SESSION_FILE="${DP_DIR}/hp-session-id" \
+MZD_DIAG_REVERSE_FILE="${DP_DIR}/hp-no-rev" \
+MZD_DIAG_GPIO43_FILE="${DP_DIR}/hp-no-g43" \
+MZD_DIAG_SHM_CAM="${DP_DIR}/hp-no-shm" \
+MZD_DIAG_LOG_SRC_DIR="$HP_LOGS" \
+MZD_DIAG_RUN_DIR="$HP_RUN" \
+MZD_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+MZD_DIAG_POLL_US=50000 \
+MZD_DIAG_SCAN_TICKS=2 \
+MZD_DIAG_TELEM_TICKS=2 \
+MZD_DIAG_FLUSH_TICKS=200 \
+    sh "${INIT_DIR}/drive-diag.sh" --dir "$HP_USB" --auto-scan >"$HP_OUT_LOG" 2>&1 &
+HP_PID=$!
+
+# (a) Wait for >= 3 RAM telemetry rows with NO MZD_DRIVE_DIAG -> verify ZERO writes to HP_USB!
+HP_ROWS_PRE=0
+for _w in $(seq 1 40); do
+    if [ -f "$HP_TELEM" ]; then
+        HP_ROWS_PRE=$(wc -l < "$HP_TELEM" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        [ "${HP_ROWS_PRE:-0}" -ge 3 ] && break
+    fi
+    sleep 0.05
+done
+HP_ZERO_WRITE_PRE=0
+[ "${HP_ROWS_PRE:-0}" -ge 3 ] && [ ! -e "${HP_USB}/mzd-drive-logs" ] && HP_ZERO_WRITE_PRE=1
+
+# (b) Mid-drive hotplug: create regular MZD_DRIVE_DIAG -> expect immediate flush of boot-001/ & latest/!
+: > "${HP_USB}/MZD_DRIVE_DIAG"
+for _w in $(seq 1 40); do
+    [ -f "${HP_USB}/mzd-drive-logs/boot-001/telemetry.jsonl" ] \
+        && [ -f "${HP_USB}/mzd-drive-logs/latest/logs/vpu-daemon.log.prev" ] && break
+    sleep 0.05
+done
+HP_B1_ROWS=$(wc -l < "${HP_USB}/mzd-drive-logs/boot-001/telemetry.jsonl" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+
+# (c) Mid-drive unplug: remove MZD_DRIVE_DIAG -> expect graceful detach & continued RAM telemetry!
+rm -f "${HP_USB}/MZD_DRIVE_DIAG"
+for _w in $(seq 1 40); do
+    grep -Fq 'DRIVE_DIAG_DETACHED:' "$HP_OUT_LOG" 2>/dev/null && break
+    sleep 0.05
+done
+HP_ROWS_DETACHED_START=$(wc -l < "$HP_TELEM" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+printf 'MZDD_AFTER_UNPLUG_MARKER\n' >> "${HP_LOGS}/mzdd.log"
+for _w in $(seq 1 40); do
+    HP_ROWS_DETACHED_NOW=$(wc -l < "$HP_TELEM" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+    [ "${HP_ROWS_DETACHED_NOW:-0}" -gt "${HP_ROWS_DETACHED_START:-0}" ] && break
+    sleep 0.05
+done
+HP_NO_WRITE_WHILE_DETACHED=0
+[ "${HP_ROWS_DETACHED_NOW:-0}" -gt "${HP_ROWS_DETACHED_START:-0}" ] \
+    && ! grep -Fq 'MZDD_AFTER_UNPLUG_MARKER' "${HP_USB}/mzd-drive-logs/latest/logs/mzdd.log" 2>/dev/null \
+    && HP_NO_WRITE_WHILE_DETACHED=1
+
+# (d) Mid-drive replug: re-create regular MZD_DRIVE_DIAG -> expect clean re-arm & boot-002/ flush!
+: > "${HP_USB}/MZD_DRIVE_DIAG"
+for _w in $(seq 1 40); do
+    grep -Fq 'MZDD_AFTER_UNPLUG_MARKER' "${HP_USB}/mzd-drive-logs/boot-002/logs/mzdd.log" 2>/dev/null && break
+    sleep 0.05
+done
+
+# (e) Unplug again & place a SYMLINK MZD_DRIVE_DIAG -> must stay detached (no boot-003/)!
+rm -f "${HP_USB}/MZD_DRIVE_DIAG"
+sleep 0.25
+printf 'decoy\n' > "${DP_DIR}/hp-sym-target"
+ln -s "${DP_DIR}/hp-sym-target" "${HP_USB}/MZD_DRIVE_DIAG"
+sleep 0.35
+
+kill -TERM "$HP_PID" 2>/dev/null || true
+wait "$HP_PID" 2>/dev/null || true
+
+if [ "$HP_ZERO_WRITE_PRE" -eq 1 ] \
+    && [ "${HP_B1_ROWS:-0}" -ge 3 ] \
+    && grep -Fq 'DRIVE_DIAG_HOTPLUG_ARMED:' "$HP_OUT_LOG" \
+    && grep -Fq 'MZDD_PREV_ROTATED_HOUR_1' "${HP_USB}/mzd-drive-logs/boot-001/logs/mzdd.log.prev" 2>/dev/null \
+    && grep -Fq 'GUEST_PREV_ROTATED_HOUR_1' "${HP_USB}/mzd-drive-logs/boot-001/logs/mzd-guest.log.prev" 2>/dev/null \
+    && grep -Fq 'CPRXD_PREV_ROTATED_HOUR_1' "${HP_USB}/mzd-drive-logs/boot-001/logs/cprxd.log.prev" 2>/dev/null \
+    && grep -Fq 'VPU_PREV_ROTATED_HOUR_1' "${HP_USB}/mzd-drive-logs/boot-001/logs/vpu-daemon.log.prev" 2>/dev/null \
+    && [ ! -e "${HP_USB}/mzd-drive-logs/boot-001/logs/hostapd.conf" ] \
+    && [ ! -e "${HP_USB}/mzd-drive-logs/boot-001/logs/wifi-psk" ] \
+    && [ ! -e "${HP_USB}/mzd-drive-logs/boot-001/logs/homekit.bin" ] \
+    && [ "$HP_NO_WRITE_WHILE_DETACHED" -eq 1 ] \
+    && grep -Fq 'MZDD_AFTER_UNPLUG_MARKER' "${HP_USB}/mzd-drive-logs/boot-002/logs/mzdd.log" 2>/dev/null \
+    && grep -Fq 'MZDD_AFTER_UNPLUG_MARKER' "${HP_USB}/mzd-drive-logs/latest/logs/mzdd.log" 2>/dev/null \
+    && [ ! -e "${HP_USB}/mzd-drive-logs/boot-003" ] \
+    && [ ! -e "${DP_DIR}/hp-stage" ]; then
+    pass "Drive polish (Item 3): hotplug auto-scan keeps zero writes unarmed, flushes full 2h RAM+.prev snapshot on hotplug, survives unplug/replug, rejects symlinks & excludes secrets"
+else
+    fail "Drive polish (Item 3): hotplug flight-recorder test failed (zero_pre=${HP_ZERO_WRITE_PRE} b1_rows=${HP_B1_ROWS} no_wr_det=${HP_NO_WRITE_WHILE_DETACHED} log=$(cat "$HP_OUT_LOG" 2>/dev/null))"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then
