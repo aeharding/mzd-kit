@@ -64,9 +64,10 @@ expect_fail() {
   fi
 }
 
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 echo "=== Generating deterministic synthetic consumer USB test fixtures ==="
 
-python3 - "${TMP_ROOT}" << 'PYEOF'
+python3 - "${TMP_ROOT}" "${REPO_DIR}" << 'PYEOF'
 import gzip
 import hashlib
 import io
@@ -78,6 +79,7 @@ import sys
 import tarfile
 
 root = sys.argv[1]
+repo_dir = sys.argv[2]
 
 V74_UP_TRIGGER = (
     "$(S=${HOME%root}; N=0; for D in sda1 sdb1 sdc1 sdd1; do "
@@ -326,6 +328,8 @@ def write_stick(
     toml_cmdline="greenlight.direct_ibc=1",
     cprxd_tar=GOOD_CPRXD_ELF,
     cprxd_ir=GOOD_CPRXD_ELF,
+    cprxd_hook_tar=None,
+    cprxd_hook_ir=None,
     carrier_elf=GOOD_STATIC_ELF,
     option_a2_elf=GOOD_STATIC_ELF,
     include_bootstrap=True,
@@ -347,10 +351,14 @@ def write_stick(
 
     # Guest initramfs
     base_cpio = build_newc_cpio([("init", 0o100755, b"#!/bin/sh\nexec /bin/mzdd\n")])
+    overlay_entries = []
     if omit_cprxd:
-        overlay_cpio = build_newc_cpio([("usr/bin/demo", 0o100755, b"#!/bin/sh\n")])
+        overlay_entries.append(("usr/bin/demo", 0o100755, b"#!/bin/sh\n"))
     else:
-        overlay_cpio = build_newc_cpio([("usr/bin/cprxd", 0o100755, cprxd_ir)])
+        overlay_entries.append(("usr/bin/cprxd", 0o100755, cprxd_ir))
+    if cprxd_hook_ir is not None:
+        overlay_entries.append(("etc/mzd/services.d/cprxd.sh", 0o100755, cprxd_hook_ir))
+    overlay_cpio = build_newc_cpio(overlay_entries)
 
     if ir_use_zstd_concat:
         zbin = shutil.which("zstd")
@@ -373,6 +381,8 @@ def write_stick(
         tar_entries = [("etc/os-release", b"NAME=Greenlight\n")]
         if not omit_cprxd:
             tar_entries.append(("usr/bin/cprxd", cprxd_tar))
+        if cprxd_hook_tar is not None:
+            tar_entries.append(("etc/mzd/services.d/cprxd.sh", cprxd_hook_tar))
         files["rootfs.tar"] = build_tar_bytes(tar_entries)
 
     if carrier_elf is not None:
@@ -719,6 +729,64 @@ os.remove(os.path.join(bad_sym_rf_nosums, "SHA256SUMS"))
 os.remove(os.path.join(bad_sym_rf_nosums, "rootfs.tar"))
 os.symlink("/etc/hosts", os.path.join(bad_sym_rf_nosums, "rootfs.tar"))
 
+# 30. cprxd.sh service hook vault + CPRX_NAME + fail-loudly fixtures
+real_cprxd_hook_path = os.path.join(
+    repo_dir, "bsp", "mazda-gen1", "layers", "cprxd", "etc", "mzd", "services.d", "cprxd.sh"
+)
+with open(real_cprxd_hook_path, "rb") as fh:
+    real_cprxd_hook_bytes = fh.read()
+
+write_stick(
+    os.path.join(root, "valid-with-cprxd-hook"),
+    cprxd_hook_tar=real_cprxd_hook_bytes,
+    cprxd_hook_ir=real_cprxd_hook_bytes,
+)
+
+stale_unpersisted_hook = (
+    b"#!/bin/sh\n"
+    b"mkdir -p /run/cprxd /var/lib/mzd/cprxd\n"
+    b"STATE_DIR=/var/lib/mzd/cprxd\n"
+    b"export CPRX_HOMEKIT=\"$STATE_DIR/homekit.bin\"\n"
+    b"export CPRX_NAME=\"Mazda Greenlight\"\n"
+)
+write_stick(
+    os.path.join(root, "bad-cprxd-hook-unpersisted-tar"),
+    cprxd_hook_tar=stale_unpersisted_hook,
+    cprxd_hook_ir=real_cprxd_hook_bytes,
+)
+write_stick(
+    os.path.join(root, "bad-cprxd-hook-unpersisted-ir"),
+    cprxd_hook_tar=real_cprxd_hook_bytes,
+    cprxd_hook_ir=stale_unpersisted_hook,
+)
+
+no_name_hook = (
+    b"#!/bin/sh\n"
+    b"STATE_DIR=/var/lib/greenlight/carplay\n"
+    b"export CPRX_HOMEKIT=\"$STATE_DIR/homekit.bin\"\n"
+)
+write_stick(
+    os.path.join(root, "bad-cprxd-hook-no-name"),
+    cprxd_hook_tar=no_name_hook,
+    cprxd_hook_ir=real_cprxd_hook_bytes,
+)
+
+silent_exit0_hook = (
+    b"#!/bin/sh\n"
+    b"if [ -x /usr/bin/cprxd ]; then CPRXD_BIN=/usr/bin/cprxd\n"
+    b"else\n"
+    b"    exit 0\n"
+    b"fi\n"
+    b"STATE_DIR=/var/lib/greenlight/carplay\n"
+    b"export CPRX_HOMEKIT=\"$STATE_DIR/homekit.bin\"\n"
+    b"export CPRX_NAME=\"Mazda Greenlight\"\n"
+)
+write_stick(
+    os.path.join(root, "bad-cprxd-hook-silent-exit0"),
+    cprxd_hook_tar=silent_exit0_hook,
+    cprxd_hook_ir=real_cprxd_hook_bytes,
+)
+
 # 24-cli: Optional zstd CLI multi-member concatenated initramfs (when zstd CLI is available)
 if shutil.which("zstd") is not None:
     write_stick(os.path.join(root, "valid-zstd-concat"), ir_use_zstd_concat=True)
@@ -931,8 +999,19 @@ expect_fail "28. P2-1: Truncated gzip initramfs member (missing EOF/trailer) FAI
 expect_fail "29. P2-2: Symlinked rootfs.tar reported visibly even when SHA256SUMS is missing" \
   "rootfs.tar: symlink forbidden: rootfs.tar" "${TMP_ROOT}/bad-symlink-rootfs-nosums"
 
+# 30: cprxd.sh service hook vaulted CarPlay dir + CPRX_NAME + fail-loudly checks
+expect_pass "30a. Real repo cprxd.sh hook inside rootfs.tar & guest-initramfs PASSES" \
+  "${TMP_ROOT}/valid-with-cprxd-hook"
+expect_fail "30b. Stale cprxd.sh with unpersisted /var/lib/mzd/cprxd in rootfs.tar FAILS CLOSED" \
+  "unpersisted /var/lib/mzd/cprxd" "${TMP_ROOT}/bad-cprxd-hook-unpersisted-tar"
+expect_fail "30c. Stale cprxd.sh with unpersisted /var/lib/mzd/cprxd in guest-initramfs FAILS CLOSED" \
+  "boot/guest-initramfs.cpio.gz:/etc/mzd/services.d/cprxd.sh" "${TMP_ROOT}/bad-cprxd-hook-unpersisted-ir"
+expect_fail "30d. cprxd.sh missing CPRX_NAME export FAILS CLOSED" \
+  "missing \`export CPRX_NAME=...\`" "${TMP_ROOT}/bad-cprxd-hook-no-name"
+expect_fail "30e. cprxd.sh silently exiting 0 on missing binary FAILS CLOSED" \
+  "silently exits 0" "${TMP_ROOT}/bad-cprxd-hook-silent-exit0"
+
 # 27. Live integration with real boot/usb-bootstrapper/build-usb-bootstrapper.sh
-REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BS_BUILDER="${REPO_DIR}/boot/usb-bootstrapper/build-usb-bootstrapper.sh"
 if [ -x "${BS_BUILDER}" ]; then
   REAL_BS_STICK="${TMP_ROOT}/real-bootstrapper-stick"

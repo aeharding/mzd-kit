@@ -3754,6 +3754,269 @@ else
 fi
 
 echo ""
+echo "[18/18] cprxd.sh vaulted CarPlay state dir, legacy migration, BT alias parity & fail-loudly hygiene"
+
+CPRXD_HOOK="${REPO_DIR}/bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh"
+CP_DIR="${TMP_ROOT}/cprxd-hook-test"
+mkdir -p "$CP_DIR"
+
+# 18a. Static contract check
+if grep -Fq 'STATE_DIR="${CPRX_ROOT}/var/lib/greenlight/carplay"' "$CPRXD_HOOK" \
+    && grep -Fq 'export CPRX_HOMEKIT="$STATE_DIR/homekit.bin"' "$CPRXD_HOOK" \
+    && grep -Fq 'export CPRX_BT_CACHE="$STATE_DIR/bt-last.txt"' "$CPRXD_HOOK" \
+    && grep -Fq 'export CPRX_NAME="$cp_bt_alias"' "$CPRXD_HOOK" \
+    && grep -Fq 'export CPRX_BT_ALIAS="$cp_bt_alias"' "$CPRXD_HOOK" \
+    && grep -Fq -- '--name "$cp_bt_alias"' "$CPRXD_HOOK" \
+    && ! grep -Ev '^[[:space:]]*#' "$CPRXD_HOOK" | grep -Eq '(^|[[:space:];])STATE_DIR=.*(/var/lib/mzd/cprxd)|mkdir.*/var/lib/mzd/cprxd|export[[:space:]]+CPRX_BOSE_SPLIT='; then
+    pass "cprxd.sh static contract: defaults to vaulted /var/lib/greenlight/carplay, exports CPRX_NAME/CPRX_BT_ALIAS/--name, keeps CPRX_BOSE_SPLIT default false"
+else
+    fail "cprxd.sh static contract violated"
+fi
+
+# 18b. Fresh install behavioral proof (empty vaulted dir, NO pre-existing homekit.bin)
+CP_MOCK_INIT="${CP_DIR}/mock-init"
+mkdir -p "$CP_MOCK_INIT"
+cp -f "${INIT_DIR}/lib-runtime.sh" "${CP_MOCK_INIT}/lib-runtime.sh"
+cat > "${CP_MOCK_INIT}/supervise.sh" << 'SUP_EOF'
+#!/bin/sh
+env_out="${CPRX_ROOT}/captured.env"
+argv_out="${CPRX_ROOT}/captured.argv"
+{
+    printf 'CPRX_RUN_DIR=%s\n' "${CPRX_RUN_DIR:-}"
+    printf 'CPRX_HOMEKIT=%s\n' "${CPRX_HOMEKIT:-}"
+    printf 'CPRX_BT_CACHE=%s\n' "${CPRX_BT_CACHE:-}"
+    printf 'CPRX_NAME=%s\n' "${CPRX_NAME:-}"
+    printf 'CPRX_BT_ALIAS=%s\n' "${CPRX_BT_ALIAS:-}"
+    printf 'CPRX_BOSE_SPLIT=%s\n' "${CPRX_BOSE_SPLIT:-<unset>}"
+} > "$env_out"
+: > "$argv_out"
+for a in "$@"; do
+    printf '%s\n' "$a" >> "$argv_out"
+done
+exit 0
+SUP_EOF
+chmod +x "${CP_MOCK_INIT}/supervise.sh"
+
+CP_FRESH="${CP_DIR}/fresh"
+mkdir -p "${CP_FRESH}/usr/bin" "${CP_FRESH}/tmp" "${CP_FRESH}/etc/mzd" \
+    "${CP_FRESH}/run/mzd-init" "${CP_FRESH}/sys/class/net/wlan0" "${CP_FRESH}/var/lib/bluetooth/AA:BB:CC:DD:EE:01/11:22:33:44:55:66"
+printf '#!/bin/sh\nexit 0\n' > "${CP_FRESH}/usr/bin/cprxd"
+chmod +x "${CP_FRESH}/usr/bin/cprxd"
+printf 'aa:bb:cc:dd:ee:02\n' > "${CP_FRESH}/sys/class/net/wlan0/address"
+printf '[LinkKey]\nKey=00112233\n' > "${CP_FRESH}/var/lib/bluetooth/AA:BB:CC:DD:EE:01/11:22:33:44:55:66/info"
+cat > "${CP_FRESH}/etc/mzd/guest.toml" << 'GT_EOF'
+# comment
+[other]
+name = "Wrong Section"
+
+[guest]
+id = "greenlight"
+name = "Greenlight OS 2.0.0" # inline comment
+
+[runtime]
+name = "Also Wrong"
+GT_EOF
+
+CP_FRESH_RC=0
+MZD_INIT_DIR="$CP_MOCK_INIT" \
+MZD_INIT_RUN_DIR="${CP_FRESH}/run/mzd-init" \
+CPRX_ROOT="$CP_FRESH" \
+CPRX_WLAN_WAIT_TICKS=1 \
+MZD_BT_NAME="" \
+MZD_INSTALLED_OS_NAME="" \
+sh "$CPRXD_HOOK" >/dev/null 2>&1 || CP_FRESH_RC=$?
+
+CP_FRESH_MODE=$(ls -ld "${CP_FRESH}/var/lib/greenlight/carplay" | awk '{print substr($1, 1, 10)}')
+if [ "$CP_FRESH_RC" -eq 0 ] \
+    && [ -d "${CP_FRESH}/var/lib/greenlight/carplay" ] \
+    && [ "$CP_FRESH_MODE" = "drwx------" ] \
+    && [ ! -e "${CP_FRESH}/var/lib/mzd/cprxd" ] \
+    && grep -Fxq "CPRX_HOMEKIT=${CP_FRESH}/var/lib/greenlight/carplay/homekit.bin" "${CP_FRESH}/captured.env" \
+    && grep -Fxq "CPRX_BT_CACHE=${CP_FRESH}/var/lib/greenlight/carplay/bt-last.txt" "${CP_FRESH}/captured.env" \
+    && grep -Fxq "CPRX_NAME=Mazda Greenlight" "${CP_FRESH}/captured.env" \
+    && grep -Fxq "CPRX_BT_ALIAS=Mazda Greenlight" "${CP_FRESH}/captured.env" \
+    && grep -Fxq "CPRX_BOSE_SPLIT=<unset>" "${CP_FRESH}/captured.env" \
+    && grep -Fxq -- "--name" "${CP_FRESH}/captured.argv" \
+    && grep -Fxq "Mazda Greenlight" "${CP_FRESH}/captured.argv" \
+    && grep -Fxq "11:22:33:44:55:66" "${CP_FRESH}/var/lib/greenlight/carplay/bt-last.txt"; then
+    pass "cprxd.sh fresh install: uses vaulted /var/lib/greenlight/carplay (never creates /var/lib/mzd/cprxd), seeds bt-last.txt & syncs Mazda Greenlight alias"
+else
+    fail "cprxd.sh fresh install failed (rc=${CP_FRESH_RC} env=$(cat "${CP_FRESH}/captured.env" 2>/dev/null) argv=$(cat "${CP_FRESH}/captured.argv" 2>/dev/null))"
+fi
+
+# 18c. Legacy migration from /var/lib/mzd/cprxd -> /var/lib/greenlight/carplay (plus no-clobber & symlink reject)
+CP_MIG="${CP_DIR}/migrate"
+mkdir -p "${CP_MIG}/usr/bin" "${CP_MIG}/tmp" "${CP_MIG}/etc/mzd" \
+    "${CP_MIG}/run/mzd-init" "${CP_MIG}/sys/class/net/wlan0" "${CP_MIG}/var/lib/mzd/cprxd"
+printf '#!/bin/sh\nexit 0\n' > "${CP_MIG}/usr/bin/cprxd"
+chmod +x "${CP_MIG}/usr/bin/cprxd"
+printf 'aa:bb:cc:dd:ee:02\n' > "${CP_MIG}/sys/class/net/wlan0/address"
+printf 'LEGACY_HAP_PAIRING_BLOB_V1' > "${CP_MIG}/var/lib/mzd/cprxd/homekit.bin"
+printf '22:33:44:55:66:77\n' > "${CP_MIG}/var/lib/mzd/cprxd/bt-last.txt"
+
+CP_MIG_RC=0
+MZD_INIT_DIR="$CP_MOCK_INIT" \
+MZD_INIT_RUN_DIR="${CP_MIG}/run/mzd-init" \
+CPRX_ROOT="$CP_MIG" \
+CPRX_WLAN_WAIT_TICKS=1 \
+MZD_BT_NAME="" \
+MZD_INSTALLED_OS_NAME="" \
+sh "$CPRXD_HOOK" >/dev/null 2>&1 || CP_MIG_RC=$?
+
+CP_MIG_MODE=$(ls -l "${CP_MIG}/var/lib/greenlight/carplay/homekit.bin" 2>/dev/null | awk '{print substr($1, 1, 10)}')
+MIG_OK=0
+if [ "$CP_MIG_RC" -eq 0 ] \
+    && [ "$CP_MIG_MODE" = "-rw-------" ] \
+    && [ "$(cat "${CP_MIG}/var/lib/greenlight/carplay/homekit.bin" 2>/dev/null)" = "LEGACY_HAP_PAIRING_BLOB_V1" ] \
+    && [ "$(cat "${CP_MIG}/var/lib/greenlight/carplay/bt-last.txt" 2>/dev/null)" = "22:33:44:55:66:77" ] \
+    && grep -Fq 'CPRXD_VAULT_MIGRATE: migrated legacy homekit.bin' "${CP_MIG}/tmp/cprxd.log"; then
+    MIG_OK=1
+fi
+
+# Re-run after modifying vaulted homekit.bin -> legacy file must NEVER clobber existing vaulted file!
+printf 'VAULTED_NEWER_PAIRING_V2' > "${CP_MIG}/var/lib/greenlight/carplay/homekit.bin"
+printf 'OLD_STALE_LEGACY_V0' > "${CP_MIG}/var/lib/mzd/cprxd/homekit.bin"
+MZD_INIT_DIR="$CP_MOCK_INIT" \
+MZD_INIT_RUN_DIR="${CP_MIG}/run/mzd-init" \
+CPRX_ROOT="$CP_MIG" \
+CPRX_WLAN_WAIT_TICKS=1 \
+MZD_BT_NAME="" \
+MZD_INSTALLED_OS_NAME="" \
+sh "$CPRXD_HOOK" >/dev/null 2>&1 || MIG_OK=0
+
+# Symlinked legacy homekit.bin must NEVER be migrated!
+CP_MIG_SYM="${CP_DIR}/migrate-sym"
+mkdir -p "${CP_MIG_SYM}/usr/bin" "${CP_MIG_SYM}/tmp" "${CP_MIG_SYM}/etc/mzd" \
+    "${CP_MIG_SYM}/run/mzd-init" "${CP_MIG_SYM}/sys/class/net/wlan0" "${CP_MIG_SYM}/var/lib/mzd/cprxd"
+printf '#!/bin/sh\nexit 0\n' > "${CP_MIG_SYM}/usr/bin/cprxd"
+chmod +x "${CP_MIG_SYM}/usr/bin/cprxd"
+printf 'aa:bb:cc:dd:ee:02\n' > "${CP_MIG_SYM}/sys/class/net/wlan0/address"
+printf 'SECRET_HOST_FILE' > "${CP_DIR}/legacy-sym-target"
+ln -s "${CP_DIR}/legacy-sym-target" "${CP_MIG_SYM}/var/lib/mzd/cprxd/homekit.bin"
+MZD_INIT_DIR="$CP_MOCK_INIT" \
+MZD_INIT_RUN_DIR="${CP_MIG_SYM}/run/mzd-init" \
+CPRX_ROOT="$CP_MIG_SYM" \
+CPRX_WLAN_WAIT_TICKS=1 \
+sh "$CPRXD_HOOK" >/dev/null 2>&1 || MIG_OK=0
+
+if [ "$MIG_OK" -eq 1 ] \
+    && [ "$(cat "${CP_MIG}/var/lib/greenlight/carplay/homekit.bin" 2>/dev/null)" = "VAULTED_NEWER_PAIRING_V2" ] \
+    && [ ! -e "${CP_MIG_SYM}/var/lib/greenlight/carplay/homekit.bin" ]; then
+    pass "cprxd.sh legacy migration: atomically migrates legacy homekit.bin/bt-last.txt, never clobbers vaulted files & ignores legacy symlinks"
+else
+    fail "cprxd.sh legacy migration test failed (rc=${CP_MIG_RC} mig_ok=${MIG_OK})"
+fi
+
+# 18d. BT alias derivation & priority matrix (1:1 parity with mzdd/crates/mzdd/src/bt_worker.rs)
+CP_ALIAS_DIR="${CP_DIR}/alias-etc"
+mkdir -p "$CP_ALIAS_DIR"
+
+a_fallback=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" sh -c "CPRXD_SOURCE_ONLY=1 . '$CPRXD_HOOK'; resolve_cprx_bt_alias '$CP_ALIAS_DIR'")
+printf '[guest]\nname = "Greenlight OS"\n' > "${CP_ALIAS_DIR}/guest.toml"
+a_gl=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" sh -c "CPRXD_SOURCE_ONLY=1 . '$CPRXD_HOOK'; resolve_cprx_bt_alias '$CP_ALIAS_DIR'")
+printf "[guest]\nname = 'Hello CMU v0.1.0-rc1'\n" > "${CP_ALIAS_DIR}/guest.toml"
+a_hc=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" sh -c "CPRXD_SOURCE_ONLY=1 . '$CPRXD_HOOK'; resolve_cprx_bt_alias '$CP_ALIAS_DIR'")
+printf '[guest]\nname = "Mazda OpenDash 1.2.3"\n' > "${CP_ALIAS_DIR}/guest.toml"
+a_mo=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" sh -c "CPRXD_SOURCE_ONLY=1 . '$CPRXD_HOOK'; resolve_cprx_bt_alias '$CP_ALIAS_DIR'")
+printf '[guest]\nname = "Mazda"\n' > "${CP_ALIAS_DIR}/guest.toml"
+a_mz=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" sh -c "CPRXD_SOURCE_ONLY=1 . '$CPRXD_HOOK'; resolve_cprx_bt_alias '$CP_ALIAS_DIR'")
+printf 'Custom OS 3.4\n' > "${CP_ALIAS_DIR}/os-name"
+a_os=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" sh -c "CPRXD_SOURCE_ONLY=1 . '$CPRXD_HOOK'; resolve_cprx_bt_alias '$CP_ALIAS_DIR'")
+printf '[guest]\nname = "Greenlight OS"\n' > "${CP_ALIAS_DIR}/guest.toml"
+rm -f "${CP_ALIAS_DIR}/os-name"
+printf 'Symlink OS\n' > "${CP_DIR}/sym-os-target"
+ln -s "${CP_DIR}/sym-os-target" "${CP_ALIAS_DIR}/os-name"
+a_os_sym=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" sh -c "CPRXD_SOURCE_ONLY=1 . '$CPRXD_HOOK'; resolve_cprx_bt_alias '$CP_ALIAS_DIR'")
+rm -f "${CP_ALIAS_DIR}/os-name"
+printf 'Custom OS 3.4\n' > "${CP_ALIAS_DIR}/os-name"
+a_env_os=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="Env OS 1.0" sh -c "CPRXD_SOURCE_ONLY=1 . '$CPRXD_HOOK'; resolve_cprx_bt_alias '$CP_ALIAS_DIR'")
+printf 'My Custom Roadster\n' > "${CP_ALIAS_DIR}/bt-name"
+a_bt=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="Env OS 1.0" sh -c "CPRXD_SOURCE_ONLY=1 . '$CPRXD_HOOK'; resolve_cprx_bt_alias '$CP_ALIAS_DIR'")
+rm -f "${CP_ALIAS_DIR}/bt-name"
+printf 'Symlink BT\n' > "${CP_DIR}/sym-bt-target"
+ln -s "${CP_DIR}/sym-bt-target" "${CP_ALIAS_DIR}/bt-name"
+a_bt_sym=$(MZD_BT_NAME="" MZD_INSTALLED_OS_NAME="" sh -c "CPRXD_SOURCE_ONLY=1 . '$CPRXD_HOOK'; resolve_cprx_bt_alias '$CP_ALIAS_DIR'")
+rm -f "${CP_ALIAS_DIR}/bt-name"
+printf 'My Custom Roadster\n' > "${CP_ALIAS_DIR}/bt-name"
+a_env_bt=$(MZD_BT_NAME="Env Mazda" MZD_INSTALLED_OS_NAME="Env OS 1.0" sh -c "CPRXD_SOURCE_ONLY=1 . '$CPRXD_HOOK'; resolve_cprx_bt_alias '$CP_ALIAS_DIR'")
+
+if [ "$a_fallback" = "Mazda Connect" ] \
+    && [ "$a_gl" = "Mazda Greenlight" ] \
+    && [ "$a_hc" = "Mazda Hello CMU" ] \
+    && [ "$a_mo" = "Mazda OpenDash" ] \
+    && [ "$a_mz" = "Mazda Connect" ] \
+    && [ "$a_os" = "Mazda Custom" ] \
+    && [ "$a_os_sym" = "Mazda Greenlight" ] \
+    && [ "$a_env_os" = "Mazda Env" ] \
+    && [ "$a_bt" = "My Custom Roadster" ] \
+    && [ "$a_bt_sym" = "Mazda Custom" ] \
+    && [ "$a_env_bt" = "Env Mazda" ]; then
+    pass "cprxd.sh BT alias resolver matches mzdd priority, semver/OS stripping, symlink rejection & Mazda Connect fallback (11/11 cases)"
+else
+    fail "cprxd.sh BT alias parity mismatch (fb='$a_fallback' gl='$a_gl' hc='$a_hc' mo='$a_mo' mz='$a_mz' os='$a_os' os_sym='$a_os_sym' env_os='$a_env_os' bt='$a_bt' bt_sym='$a_bt_sym' env_bt='$a_env_bt')"
+fi
+
+# 18e. Fail-loudly hygiene (missing binary, symlinked binary, symlinked vault dir, symlinked homekit.bin, symlinked run dir)
+CP_FAIL_OK=1
+# (i) Missing cprxd binary MUST exit non-zero and emit CPRXD_FATAL (never silent exit 0!)
+CP_NOBIN="${CP_DIR}/nobin"
+mkdir -p "${CP_NOBIN}/tmp"
+NOBIN_RC=0
+NOBIN_OUT=$(MZD_INIT_DIR="$CP_MOCK_INIT" CPRX_ROOT="$CP_NOBIN" sh "$CPRXD_HOOK" 2>&1) || NOBIN_RC=$?
+if [ "$NOBIN_RC" -eq 0 ] || ! printf '%s\n' "$NOBIN_OUT" | grep -Fq 'CPRXD_FATAL: cprxd binary missing'; then
+    CP_FAIL_OK=0
+fi
+
+# (ii) Symlinked /usr/bin/cprxd MUST fail loudly!
+CP_SYMBIN="${CP_DIR}/symbin"
+mkdir -p "${CP_SYMBIN}/usr/bin" "${CP_SYMBIN}/tmp"
+ln -s "${CP_FRESH}/usr/bin/cprxd" "${CP_SYMBIN}/usr/bin/cprxd"
+SYMBIN_RC=0
+SYMBIN_OUT=$(MZD_INIT_DIR="$CP_MOCK_INIT" CPRX_ROOT="$CP_SYMBIN" sh "$CPRXD_HOOK" 2>&1) || SYMBIN_RC=$?
+if [ "$SYMBIN_RC" -eq 0 ] || ! printf '%s\n' "$SYMBIN_OUT" | grep -Fq 'CPRXD_FATAL: refusing symlinked cprxd binary'; then
+    CP_FAIL_OK=0
+fi
+
+# (iii) Symlinked /var/lib/greenlight/carplay MUST fail loudly!
+CP_SYMV="${CP_DIR}/symvault"
+mkdir -p "${CP_SYMV}/usr/bin" "${CP_SYMV}/tmp" "${CP_SYMV}/var/lib/greenlight" "${CP_DIR}/real-target-dir"
+cp -f "${CP_FRESH}/usr/bin/cprxd" "${CP_SYMV}/usr/bin/cprxd"
+ln -s "${CP_DIR}/real-target-dir" "${CP_SYMV}/var/lib/greenlight/carplay"
+SYMV_RC=0
+SYMV_OUT=$(MZD_INIT_DIR="$CP_MOCK_INIT" CPRX_ROOT="$CP_SYMV" sh "$CPRXD_HOOK" 2>&1) || SYMV_RC=$?
+if [ "$SYMV_RC" -eq 0 ] || ! printf '%s\n' "$SYMV_OUT" | grep -Fq 'CPRXD_FATAL: refusing symlinked or non-directory vaulted CarPlay dir'; then
+    CP_FAIL_OK=0
+fi
+
+# (iv) Symlinked homekit.bin inside vaulted dir MUST fail loudly!
+CP_SYMHK="${CP_DIR}/symhk"
+mkdir -p "${CP_SYMHK}/usr/bin" "${CP_SYMHK}/tmp" "${CP_SYMHK}/var/lib/greenlight/carplay"
+cp -f "${CP_FRESH}/usr/bin/cprxd" "${CP_SYMHK}/usr/bin/cprxd"
+ln -s "${CP_DIR}/legacy-sym-target" "${CP_SYMHK}/var/lib/greenlight/carplay/homekit.bin"
+SYMHK_RC=0
+SYMHK_OUT=$(MZD_INIT_DIR="$CP_MOCK_INIT" CPRX_ROOT="$CP_SYMHK" sh "$CPRXD_HOOK" 2>&1) || SYMHK_RC=$?
+if [ "$SYMHK_RC" -eq 0 ] || ! printf '%s\n' "$SYMHK_OUT" | grep -Fq 'CPRXD_FATAL: refusing symlinked or non-regular state file'; then
+    CP_FAIL_OK=0
+fi
+
+# (v) Symlinked /run/cprxd MUST fail loudly!
+CP_SYMRUN="${CP_DIR}/symrun"
+mkdir -p "${CP_SYMRUN}/usr/bin" "${CP_SYMRUN}/tmp" "${CP_SYMRUN}/run"
+cp -f "${CP_FRESH}/usr/bin/cprxd" "${CP_SYMRUN}/usr/bin/cprxd"
+ln -s "${CP_DIR}/real-target-dir" "${CP_SYMRUN}/run/cprxd"
+SYMRUN_RC=0
+SYMRUN_OUT=$(MZD_INIT_DIR="$CP_MOCK_INIT" CPRX_ROOT="$CP_SYMRUN" sh "$CPRXD_HOOK" 2>&1) || SYMRUN_RC=$?
+if [ "$SYMRUN_RC" -eq 0 ] || ! printf '%s\n' "$SYMRUN_OUT" | grep -Fq 'CPRXD_FATAL: refusing symlinked or non-directory socket dir'; then
+    CP_FAIL_OK=0
+fi
+
+if [ "$CP_FAIL_OK" -eq 1 ]; then
+    pass "cprxd.sh fail-loudly hygiene: missing binary, symlinked binary, symlinked vault dir, symlinked homekit.bin & symlinked /run/cprxd all fail loudly (rc!=0 + CPRXD_FATAL)"
+else
+    fail "cprxd.sh fail-loudly check failed (nobin=${NOBIN_RC} symbin=${SYMBIN_RC} symv=${SYMV_RC} symhk=${SYMHK_RC} symrun=${SYMRUN_RC})"
+fi
+
+echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then
     exit 1

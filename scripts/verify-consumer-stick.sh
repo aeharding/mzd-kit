@@ -204,6 +204,7 @@ FORBIDDEN_BENCH_RAW_RE = re.compile(
 CPRXD_REQUIRED_UUID = b"ec884348-cd41-40a2-9727-575d50bf1fd3"
 CPRXD_REQUIRED_STAGE = b"bluez_profiles_ready"
 CPRXD_REQUIRED_NEEDED = "libdbus-1.so.3"
+CPRXD_HOOK_PATH = "etc/mzd/services.d/cprxd.sh"
 CPRXD_CANONICAL_PATHS = frozenset((
     "usr/bin/cprxd",
     "bin/cprxd",
@@ -1011,7 +1012,11 @@ def parse_newc_cpio_member(data, start, files_map, symlinks_map, label, extra_ta
         if extra_targets is not None:
             wanted = norm in extra_targets
         else:
-            wanted = norm in CPRXD_CANONICAL_PATHS or posixpath.basename(norm) == "cprxd"
+            wanted = (
+                norm in CPRXD_CANONICAL_PATHS
+                or norm == CPRXD_HOOK_PATH
+                or posixpath.basename(norm) == "cprxd"
+            )
         if ftype == 0o100000:  # regular file
             if wanted:
                 if filesize > MAX_ARCHIVE_MEMBER_BYTES:
@@ -1161,6 +1166,77 @@ def resolve_archive_cprxd_candidates(files_map, symlinks_map, archive_label):
     return resolved
 
 
+def validate_cprxd_hook_script(files_map, symlinks_map, archive_label):
+    """Fail-closed validation of `/etc/mzd/services.d/cprxd.sh` when present in an archive."""
+    if CPRXD_HOOK_PATH in symlinks_map:
+        fail(
+            f"{archive_label}:/{CPRXD_HOOK_PATH} must be a regular file, not a symlink "
+            f"(init launch_mzd_services skips symlinked hooks)"
+        )
+        return
+    if CPRXD_HOOK_PATH not in files_map:
+        return
+    src = f"{archive_label}:/{CPRXD_HOOK_PATH}"
+    try:
+        text = files_map[CPRXD_HOOK_PATH].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        fail(f"{src}: invalid UTF-8 ({exc})")
+        return
+
+    active_lines = [
+        ln for ln in text.splitlines() if not ln.lstrip().startswith("#")
+    ]
+    active = "\n".join(active_lines)
+    errs = []
+
+    if re.search(
+        r'(?:^|[;\s])STATE_DIR\s*=\s*["\']?(?:\$\{?CPRX_ROOT\}?)?/var/lib/mzd/cprxd\b',
+        active,
+        re.M,
+    ):
+        errs.append(
+            "assigns STATE_DIR to unpersisted /var/lib/mzd/cprxd "
+            "(wipes CarPlay HAP pairings on cold reboot)"
+        )
+    if re.search(r'\bCPRX_(?:HOMEKIT|BT_CACHE)\s*=[^\n]*/var/lib/mzd/cprxd\b', active):
+        errs.append("points CPRX_HOMEKIT or CPRX_BT_CACHE into unpersisted /var/lib/mzd/cprxd")
+    if re.search(r'\bmkdir\b[^\n]*/var/lib/mzd/cprxd\b', active):
+        errs.append("creates unpersisted /var/lib/mzd/cprxd directory")
+
+    direct_vault_hk = re.search(
+        r'\bexport\s+CPRX_HOMEKIT\s*=\s*["\']?(?:\$\{?CPRX_ROOT\}?)?/var/lib/greenlight/carplay/homekit\.bin["\']?',
+        active,
+    )
+    state_dir_vault = re.search(
+        r'(?:^|[;\s])STATE_DIR\s*=\s*["\']?(?:\$\{?CPRX_ROOT\}?)?/var/lib/greenlight/carplay["\']?(?:$|[;\s])',
+        active,
+        re.M,
+    )
+    state_dir_hk = re.search(
+        r'\bexport\s+CPRX_HOMEKIT\s*=\s*["\']?\$\{?STATE_DIR\}?/homekit\.bin["\']?',
+        active,
+    )
+    if not (direct_vault_hk or (state_dir_vault and state_dir_hk)):
+        errs.append(
+            "CPRX_HOMEKIT must point inside vaulted /var/lib/greenlight/carplay "
+            "(matching init and mzd-persist)"
+        )
+
+    if not re.search(r'\bexport\s+CPRX_NAME\s*=', active):
+        errs.append("missing `export CPRX_NAME=...` to sync AirPlay /info & BlueZ alias with mzdd")
+
+    if re.search(r'\belse\s*\n\s*exit\s+0\b', active):
+        errs.append("silently exits 0 on missing/symlinked cprxd binary (must fail loudly)")
+
+    if errs:
+        fail(f"{src}: invalid cprxd service hook: {'; '.join(errs)}")
+    else:
+        ok(
+            f"{src}: verified vaulted CarPlay state dir (/var/lib/greenlight/carplay), "
+            f"CPRX_NAME sync & fail-loudly binary check"
+        )
+
+
 def inspect_rootfs_tar(tar_path, rel_label):
     files_map = {}
     symlinks_map = {}
@@ -1175,7 +1251,11 @@ def inspect_rootfs_tar(tar_path, rel_label):
                 if extra_targets is not None:
                     wanted = norm in extra_targets
                 else:
-                    wanted = norm in CPRXD_CANONICAL_PATHS or posixpath.basename(norm) == "cprxd"
+                    wanted = (
+                        norm in CPRXD_CANONICAL_PATHS
+                        or norm == CPRXD_HOOK_PATH
+                        or posixpath.basename(norm) == "cprxd"
+                    )
                 if not wanted:
                     continue
                 if member.isfile():
@@ -1198,6 +1278,8 @@ def inspect_rootfs_tar(tar_path, rel_label):
         for _hop in range(4):
             needed = set()
             for sp, raw_tgt in symlinks_map.items():
+                if sp == CPRXD_HOOK_PATH:
+                    continue
                 tgt = resolve_link_target(sp, raw_tgt)
                 if tgt and tgt not in files_map and tgt not in symlinks_map and tgt not in tried:
                     needed.add(tgt)
@@ -1218,6 +1300,7 @@ def inspect_rootfs_tar(tar_path, rel_label):
         else:
             fail(f"{rel_label}:/{hpath} hardlink target `/{tgt}` missing in archive")
 
+    validate_cprxd_hook_script(files_map, symlinks_map, rel_label)
     candidates = resolve_archive_cprxd_candidates(files_map, symlinks_map, rel_label)
     for desc, blob in candidates:
         validate_cprxd_binary(blob, desc)
@@ -1241,6 +1324,8 @@ def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, allow_missing_zstd):
         for _hop in range(4):
             needed = set()
             for sp, raw_tgt in symlinks_map.items():
+                if sp == CPRXD_HOOK_PATH:
+                    continue
                 tgt = resolve_link_target(sp, raw_tgt)
                 if tgt and tgt not in files_map and tgt not in symlinks_map and tgt not in tried:
                     needed.add(tgt)
@@ -1268,6 +1353,7 @@ def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, allow_missing_zstd):
                 f"{skipped} zstd frame(s) (install zstd or pass --allow-missing-zstd)"
             )
 
+    validate_cprxd_hook_script(files_map, symlinks_map, rel_label)
     candidates = resolve_archive_cprxd_candidates(files_map, symlinks_map, rel_label)
     for desc, blob in candidates:
         validate_cprxd_binary(blob, desc)
