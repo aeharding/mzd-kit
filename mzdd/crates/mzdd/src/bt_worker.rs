@@ -1,0 +1,759 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Non-blocking BlueZ 5 D-Bus worker & systemic OS Bluetooth adapter name resolution for `mzdd`.
+//!
+//! Adapter name resolution priority (NEVER `"Mazda mzd-kit"`):
+//! 1. CLI `--bt-name <STR>` or env `MZD_BT_NAME`
+//! 2. `/etc/mzd/bt-name` (trimmed single line, regular non-symlink)
+//! 3. Derived from installed Guest OS name (`MZD_INSTALLED_OS_NAME` -> `/etc/mzd/os-name` ->
+//!    `/etc/mzd/guest.toml` `[guest] name`): strips trailing semver & trailing `" OS"`, keeps
+//!    existing `"Mazda "` prefix verbatim or formats `"Mazda <BaseName>"` (so Greenlight OS ->
+//!    `"Mazda Greenlight"`, Hello CMU -> `"Mazda Hello CMU"`, and any 3rd-party OS ->
+//!    `"Mazda <Name>"`).
+//! 4. Fallback: `"Mazda Connect"`.
+
+use mzdd_core::engine::DEFAULT_BT_ADAPTER_NAME;
+use std::path::Path;
+
+pub const BT_NAME_FILE: &str = "/etc/mzd/bt-name";
+pub const OS_NAME_FILE: &str = "/etc/mzd/os-name";
+pub const GUEST_TOML_FILE: &str = "/etc/mzd/guest.toml";
+const MAX_BT_ADAPTER_NAME_BYTES: usize = 64;
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn read_regular_file(path: &Path) -> Option<String> {
+    if !is_regular_non_symlink(path) {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn sanitize_single_line(raw: &str) -> Option<String> {
+    let first = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut out = String::with_capacity(first.len().min(MAX_BT_ADAPTER_NAME_BYTES));
+    let mut prev_space = false;
+    for ch in first.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_utf8(trimmed, MAX_BT_ADAPTER_NAME_BYTES).to_string())
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].trim_end()
+}
+
+/// Extract `[guest]` -> `name = "..."` from `/etc/mzd/guest.toml` without `serde` or `toml`.
+pub fn parse_guest_toml_name(raw: &str) -> Option<String> {
+    let mut in_guest = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let header = trimmed.split('#').next().unwrap_or("").trim();
+            in_guest = header == "[guest]";
+            continue;
+        }
+        if !in_guest {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "name" {
+            continue;
+        }
+        let val = val.trim();
+        let extracted = if let Some(rest) = val.strip_prefix('"') {
+            let mut s = String::new();
+            let mut escaped = false;
+            for ch in rest.chars() {
+                if escaped {
+                    s.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    break;
+                } else {
+                    s.push(ch);
+                }
+            }
+            s
+        } else if let Some(rest) = val.strip_prefix('\'') {
+            rest.split('\'').next().unwrap_or("").to_string()
+        } else {
+            val.split('#').next().unwrap_or("").trim().to_string()
+        };
+        if let Some(clean) = sanitize_single_line(&extracted) {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+fn is_semver_token(tok: &str) -> bool {
+    let core = tok
+        .strip_prefix('v')
+        .or_else(|| tok.strip_prefix('V'))
+        .unwrap_or(tok);
+    let mut parts = core.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor_rest) = parts.next() else {
+        return false;
+    };
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let minor_digits: String = minor_rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    !minor_digits.is_empty()
+}
+
+/// Derive a clean Bluetooth adapter name from an installed OS name:
+/// - Strips trailing semver token(s) (`"Greenlight 2.0.0"` -> `"Greenlight"`).
+/// - Strips a trailing `" OS"` suffix when preceded by a non-empty base name
+///   (`"Greenlight OS"` -> `"Greenlight"`, while `"Hello CMU"` stays `"Hello CMU"`).
+/// - Preserves an existing `"Mazda "` prefix verbatim; otherwise prefixes `"Mazda "`.
+pub fn derive_bt_name_from_os_name(raw: &str) -> Option<String> {
+    let clean = sanitize_single_line(raw)?;
+    let mut tokens: Vec<&str> = clean.split_whitespace().collect();
+    while tokens.len() > 1 && is_semver_token(tokens[tokens.len() - 1]) {
+        tokens.pop();
+    }
+    if tokens.len() > 1 && tokens[tokens.len() - 1].eq_ignore_ascii_case("os") {
+        tokens.pop();
+    }
+    let base = tokens.join(" ");
+    let base = base.trim();
+    if base.is_empty() || base.eq_ignore_ascii_case("mazda") {
+        return None;
+    }
+    let full = if base.len() >= 6 && base[..6].eq_ignore_ascii_case("mazda ") {
+        format!("Mazda {}", base[6..].trim())
+    } else {
+        format!("Mazda {base}")
+    };
+    Some(truncate_utf8(&full, MAX_BT_ADAPTER_NAME_BYTES).to_string())
+}
+
+/// Deterministic, testable systemic Bluetooth adapter name resolver.
+pub fn resolve_bt_adapter_name_from_sources(
+    cli_override: Option<&str>,
+    env_bt_name: Option<&str>,
+    bt_name_file: &Path,
+    env_os_name: Option<&str>,
+    os_name_file: &Path,
+    guest_toml_file: &Path,
+) -> String {
+    if let Some(name) = cli_override.and_then(sanitize_single_line) {
+        return name;
+    }
+    if let Some(name) = env_bt_name.and_then(sanitize_single_line) {
+        return name;
+    }
+    if let Some(raw) = read_regular_file(bt_name_file) {
+        if let Some(name) = sanitize_single_line(&raw) {
+            return name;
+        }
+    }
+    let os_candidate = env_os_name
+        .and_then(sanitize_single_line)
+        .or_else(|| read_regular_file(os_name_file).and_then(|raw| sanitize_single_line(&raw)))
+        .or_else(|| read_regular_file(guest_toml_file).and_then(|raw| parse_guest_toml_name(&raw)));
+    if let Some(derived) = os_candidate
+        .as_deref()
+        .and_then(derive_bt_name_from_os_name)
+    {
+        return derived;
+    }
+    DEFAULT_BT_ADAPTER_NAME.to_string()
+}
+
+/// Resolve the Bluetooth adapter name using standard `mzdd` priority order.
+pub fn resolve_bt_adapter_name(cli_override: Option<&str>) -> String {
+    let env_bt = std::env::var("MZD_BT_NAME").ok();
+    let env_os = std::env::var("MZD_INSTALLED_OS_NAME").ok();
+    resolve_bt_adapter_name_from_sources(
+        cli_override,
+        env_bt.as_deref(),
+        Path::new(BT_NAME_FILE),
+        env_os.as_deref(),
+        Path::new(OS_NAME_FILE),
+        Path::new(GUEST_TOML_FILE),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use crate::bluez_dbus::{
+        is_valid_bt_mac, BluezDbusClient, BluezDbusEvent, DbusError, UnixDbusTransport,
+        DBUS_SYSTEM_SOCKET_PATHS,
+    };
+    use mzdd_core::engine::{BtBackendUpdate, BtHwCommand};
+    use std::io;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    const BT_UNAVAILABLE_FAULT: &str = "Bluetooth D-Bus service unavailable";
+
+    /// Non-blocking handle for sending [`BtHwCommand`]s to the background BlueZ 5 D-Bus worker.
+    #[derive(Clone)]
+    pub struct BtWorkerHandle {
+        tx: SyncSender<BtHwCommand>,
+    }
+
+    impl BtWorkerHandle {
+        pub fn submit(&self, cmd: BtHwCommand) {
+            let _ = self.tx.try_send(cmd);
+        }
+    }
+
+    /// Spawn the background `"mzd-bt"` thread driving BlueZ 5 directly over D-Bus 1.0.
+    pub fn spawn_bt_worker<F>(
+        adapter_name: String,
+        stop: Arc<AtomicBool>,
+        on_update: F,
+    ) -> io::Result<(BtWorkerHandle, JoinHandle<()>)>
+    where
+        F: Fn(BtBackendUpdate) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel::<BtHwCommand>(64);
+        let worker = DbusWorker::new(adapter_name, rx, stop, on_update);
+        let handle = thread::Builder::new()
+            .name("mzd-bt".into())
+            .spawn(move || worker.run())?;
+        Ok((BtWorkerHandle { tx }, handle))
+    }
+
+    fn dbus_socket_present() -> bool {
+        DBUS_SYSTEM_SOCKET_PATHS
+            .iter()
+            .any(|p| Path::new(p).exists())
+    }
+
+    fn dbus_daemon_installed() -> bool {
+        ["/usr/bin/dbus-daemon", "/bin/dbus-daemon"]
+            .iter()
+            .any(|p| Path::new(p).exists())
+    }
+
+    struct DbusWorker<F: Fn(BtBackendUpdate)> {
+        adapter_name: String,
+        cmd_rx: Receiver<BtHwCommand>,
+        stop: Arc<AtomicBool>,
+        on_update: F,
+        client: Option<BluezDbusClient<UnixDbusTransport>>,
+        bootstrapped: bool,
+        next_connect_at: Instant,
+        next_bootstrap_at: Instant,
+        backoff_ms: u64,
+        desired_discoverable: bool,
+        desired_pairable: bool,
+        desired_timeout_s: u16,
+        pending_connect_addr: Option<String>,
+        last_unavail_notice_at: Option<Instant>,
+    }
+
+    impl<F: Fn(BtBackendUpdate)> DbusWorker<F> {
+        fn new(
+            adapter_name: String,
+            cmd_rx: Receiver<BtHwCommand>,
+            stop: Arc<AtomicBool>,
+            on_update: F,
+        ) -> Self {
+            let now = Instant::now();
+            Self {
+                adapter_name,
+                cmd_rx,
+                stop,
+                on_update,
+                client: None,
+                bootstrapped: false,
+                next_connect_at: now,
+                next_bootstrap_at: now,
+                backoff_ms: 250,
+                desired_discoverable: false,
+                desired_pairable: false,
+                desired_timeout_s: 120,
+                pending_connect_addr: None,
+                last_unavail_notice_at: None,
+            }
+        }
+
+        fn emit(&self, update: BtBackendUpdate) {
+            (self.on_update)(update);
+        }
+
+        fn bump_connect_backoff(&mut self, now: Instant) {
+            self.next_connect_at = now + Duration::from_millis(self.backoff_ms);
+            self.backoff_ms = (self.backoff_ms * 2).min(2_000);
+        }
+
+        fn on_err(&mut self, ctx: &str, err: DbusError) {
+            if err.is_transport_fatal() {
+                eprintln!("mzdd: bluez dbus disconnected ({ctx}): {err}");
+                self.client = None;
+                self.bootstrapped = false;
+                self.bump_connect_backoff(Instant::now());
+            } else {
+                eprintln!("mzdd: bluez dbus warn ({ctx}): {err}");
+            }
+        }
+
+        fn call_client<R>(
+            &mut self,
+            ctx: &str,
+            f: impl FnOnce(&mut BluezDbusClient<UnixDbusTransport>) -> Result<R, DbusError>,
+        ) {
+            if !self.bootstrapped {
+                return;
+            }
+            let res = match self.client.as_mut() {
+                Some(c) => f(c),
+                None => return,
+            };
+            if let Err(e) = res {
+                self.on_err(ctx, e);
+            }
+        }
+
+        fn clear_pending_connect(&mut self, addr: &str) {
+            if self
+                .pending_connect_addr
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(addr))
+            {
+                self.pending_connect_addr = None;
+            }
+        }
+
+        fn forward_events(&mut self, events: Vec<BluezDbusEvent>) {
+            for ev in events {
+                match ev {
+                    BluezDbusEvent::AdapterAliasChanged(alias) => {
+                        self.emit(BtBackendUpdate::AdapterName(alias));
+                    }
+                    BluezDbusEvent::AdapterStateChanged {
+                        discoverable,
+                        pairable,
+                    } => {
+                        if !discoverable {
+                            self.desired_discoverable = false;
+                        }
+                        self.emit(BtBackendUpdate::AdapterState {
+                            discoverable,
+                            pairable,
+                        });
+                    }
+                    BluezDbusEvent::PairedDevicesChanged(devices) => {
+                        self.emit(BtBackendUpdate::Devices(devices));
+                    }
+                    BluezDbusEvent::DeviceConnectedChanged { address, connected } => {
+                        self.emit(BtBackendUpdate::DeviceConnected { address, connected });
+                    }
+                    BluezDbusEvent::DeviceConnectFailed { address, .. } => {
+                        self.emit(BtBackendUpdate::DeviceConnected {
+                            address,
+                            connected: false,
+                        });
+                    }
+                    BluezDbusEvent::DiscoverableFailed(reason) => {
+                        self.desired_discoverable = false;
+                        self.desired_pairable = false;
+                        self.emit(BtBackendUpdate::AdapterState {
+                            discoverable: false,
+                            pairable: false,
+                        });
+                        self.emit(BtBackendUpdate::Fault(Some(reason)));
+                    }
+                    BluezDbusEvent::AgentAuthorized { .. } => {}
+                    BluezDbusEvent::AgentCancelled => {
+                        self.emit(BtBackendUpdate::SspCancelled);
+                    }
+                    BluezDbusEvent::BluezOwnerChanged { online } => {
+                        eprintln!("mzdd: bluez owner changed online={online}");
+                        self.bootstrapped = false;
+                        if online {
+                            self.next_bootstrap_at = Instant::now();
+                        }
+                    }
+                }
+            }
+        }
+
+        fn connect_and_bootstrap(&mut self, now: Instant) {
+            if self.client.is_none() && now >= self.next_connect_at {
+                if dbus_socket_present() {
+                    match BluezDbusClient::connect_system_bus() {
+                        Ok(c) => {
+                            eprintln!("mzdd: bluez dbus connected unique={}", c.unique_name());
+                            self.client = Some(c);
+                            self.bootstrapped = false;
+                            self.backoff_ms = 250;
+                            self.next_bootstrap_at = now;
+                        }
+                        Err(e) => {
+                            eprintln!("mzdd: bluez dbus connect warn: {e}");
+                            self.bump_connect_backoff(now);
+                        }
+                    }
+                } else {
+                    self.bump_connect_backoff(now);
+                }
+            }
+            if !self.bootstrapped && now >= self.next_bootstrap_at {
+                let alias = self.adapter_name.clone();
+                let res = match self.client.as_mut() {
+                    Some(c) => c.bootstrap_bluez(&alias),
+                    None => return,
+                };
+                match res {
+                    Ok(true) => {
+                        self.bootstrapped = true;
+                        self.emit(BtBackendUpdate::Fault(None));
+                        if let Some(ref mut c) = self.client {
+                            let adapter_path = c.adapter().map(|a| a.path.as_str()).unwrap_or("");
+                            let paired_len = c.paired_devices().len();
+                            eprintln!(
+                                "mzdd: bluez ready adapter={adapter_path} alias=\"{}\" paired={paired_len}",
+                                self.adapter_name
+                            );
+                            if self.desired_discoverable {
+                                let _ = c.set_discoverable(true, self.desired_timeout_s);
+                            } else if self.desired_pairable {
+                                let _ = c.set_pairable(true);
+                            }
+                            if let Some(addr) = self.pending_connect_addr.take() {
+                                let _ = c.connect_device(&addr);
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        self.next_bootstrap_at = now + Duration::from_millis(250);
+                    }
+                    Err(e) if e.is_transport_fatal() => self.on_err("bootstrap", e),
+                    Err(_) => {
+                        self.next_bootstrap_at = now + Duration::from_millis(250);
+                    }
+                }
+            }
+        }
+
+        fn poll_bus(&mut self) {
+            let (res, has_adapter) = match self.client.as_mut() {
+                Some(c) => (c.poll(), c.adapter().is_some()),
+                None => return,
+            };
+            match res {
+                Ok(evs) => {
+                    self.forward_events(evs);
+                    if !self.bootstrapped && has_adapter {
+                        self.next_bootstrap_at = Instant::now();
+                    }
+                }
+                Err(e) => self.on_err("poll", e),
+            }
+        }
+
+        fn handle_cmd(&mut self, cmd: BtHwCommand) {
+            match cmd {
+                BtHwCommand::StartPairing { timeout_s } => {
+                    // Drain any pre-command D-Bus signals before applying Discoverable=true so
+                    // stale Discoverable=false properties cannot race with the new pairing window.
+                    self.poll_bus();
+                    self.desired_discoverable = true;
+                    self.desired_pairable = true;
+                    self.desired_timeout_s = timeout_s;
+                    if self.client.is_none() && !dbus_socket_present() && !dbus_daemon_installed() {
+                        let should_emit = self
+                            .last_unavail_notice_at
+                            .map_or(true, |ts| ts.elapsed() >= Duration::from_secs(2));
+                        if should_emit {
+                            self.last_unavail_notice_at = Some(Instant::now());
+                            eprintln!("mzdd: bluez unavailable (no system_bus_socket/dbus-daemon)");
+                        }
+                        self.desired_discoverable = false;
+                        self.desired_pairable = false;
+                        self.emit(BtBackendUpdate::AdapterState {
+                            discoverable: false,
+                            pairable: false,
+                        });
+                        self.emit(BtBackendUpdate::Fault(Some(
+                            BT_UNAVAILABLE_FAULT.to_string(),
+                        )));
+                        return;
+                    }
+                    self.call_client("start_pairing", |c| c.set_discoverable(true, timeout_s));
+                }
+                BtHwCommand::CancelPairing => {
+                    self.desired_discoverable = false;
+                    self.desired_pairable = false;
+                    self.call_client("cancel_discoverable", |c| c.set_discoverable(false, 0));
+                    self.call_client("cancel_pairable", |c| c.set_pairable(false));
+                }
+                BtHwCommand::RespondSsp { address, accepted } => {
+                    if accepted && is_valid_bt_mac(&address) {
+                        self.call_client("respond_ssp", |c| c.set_device_trusted(&address, true));
+                    }
+                }
+                BtHwCommand::Connect { address } => {
+                    if !is_valid_bt_mac(&address) {
+                        return;
+                    }
+                    if self.bootstrapped && self.client.is_some() {
+                        self.call_client("connect", |c| c.connect_device(&address));
+                    } else {
+                        self.pending_connect_addr = Some(address);
+                    }
+                }
+                BtHwCommand::Disconnect { address } => {
+                    self.clear_pending_connect(&address);
+                    if is_valid_bt_mac(&address) {
+                        self.call_client("disconnect", |c| c.disconnect_device(&address));
+                    }
+                }
+                BtHwCommand::Forget { address } => {
+                    self.clear_pending_connect(&address);
+                    if is_valid_bt_mac(&address) {
+                        self.call_client("forget", |c| c.forget_device(&address));
+                    }
+                }
+                BtHwCommand::ClearAll => {
+                    self.desired_discoverable = false;
+                    self.desired_pairable = false;
+                    self.pending_connect_addr = None;
+                    if self.bootstrapped {
+                        if let Some(ref mut c) = self.client {
+                            let _ = c.set_discoverable(false, 0);
+                            let _ = c.set_pairable(false);
+                            if let Err(e) = c.remove_all_devices() {
+                                self.on_err("clear_all", e);
+                            }
+                        }
+                    }
+                    self.emit(BtBackendUpdate::Devices(Vec::new()));
+                    self.emit(BtBackendUpdate::Fault(None));
+                }
+            }
+        }
+
+        fn run(mut self) {
+            while !self.stop.load(Ordering::Relaxed) {
+                self.connect_and_bootstrap(Instant::now());
+                self.poll_bus();
+                let wait = if self.client.is_some() {
+                    Duration::from_millis(25)
+                } else {
+                    Duration::from_millis(200)
+                };
+                match self.cmd_rx.recv_timeout(wait) {
+                    Ok(cmd) => {
+                        self.handle_cmd(cmd);
+                        // Drain any immediately queued commands before returning to poll().
+                        while let Ok(more) = self.cmd_rx.try_recv() {
+                            self.handle_cmd(more);
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("mzd-bt-name-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn guest_toml_parser_extracts_guest_name_and_ignores_other_sections() {
+        let toml = r#"
+# comment
+[other]
+name = "Wrong Section"
+
+[guest]
+id = "greenlight"
+name = "Greenlight OS" # inline comment
+version = "2.0.0"
+
+[runtime]
+name = "Also Wrong"
+"#;
+        assert_eq!(
+            parse_guest_toml_name(toml).as_deref(),
+            Some("Greenlight OS")
+        );
+        assert_eq!(
+            parse_guest_toml_name("[guest]\nname = 'Hello CMU'\n").as_deref(),
+            Some("Hello CMU")
+        );
+        assert_eq!(parse_guest_toml_name("[runtime]\nmzdd = true\n"), None);
+    }
+
+    #[test]
+    fn derive_bt_name_handles_greenlight_hello_cmu_semver_and_existing_mazda_prefix() {
+        assert_eq!(
+            derive_bt_name_from_os_name("Greenlight OS").as_deref(),
+            Some("Mazda Greenlight")
+        );
+        assert_eq!(
+            derive_bt_name_from_os_name("Greenlight OS 2.0.0").as_deref(),
+            Some("Mazda Greenlight")
+        );
+        assert_eq!(
+            derive_bt_name_from_os_name("Greenlight 2.0.0").as_deref(),
+            Some("Mazda Greenlight")
+        );
+        assert_eq!(
+            derive_bt_name_from_os_name("Hello CMU").as_deref(),
+            Some("Mazda Hello CMU")
+        );
+        assert_eq!(
+            derive_bt_name_from_os_name("Hello CMU v0.1.0-rc1").as_deref(),
+            Some("Mazda Hello CMU")
+        );
+        assert_eq!(
+            derive_bt_name_from_os_name("Mazda OpenDash 1.2.3").as_deref(),
+            Some("Mazda OpenDash")
+        );
+        assert_eq!(derive_bt_name_from_os_name("Mazda"), None);
+    }
+
+    #[test]
+    fn bt_adapter_name_resolution_priority_symlink_rejection_and_fallback() {
+        let dir = unique_tmp_dir("prio");
+        let bt_file = dir.join("bt-name");
+        let os_file = dir.join("os-name");
+        let guest_toml = dir.join("guest.toml");
+        let missing = dir.join("missing");
+
+        // Fallback when nothing is present: "Mazda Connect" (NEVER "Mazda mzd-kit").
+        assert_eq!(
+            resolve_bt_adapter_name_from_sources(None, None, &missing, None, &missing, &missing),
+            "Mazda Connect"
+        );
+
+        // 3c. /etc/mzd/guest.toml `[guest] name` -> "Mazda Greenlight"
+        fs::write(
+            &guest_toml,
+            "[guest]\nid = \"greenlight\"\nname = \"Greenlight OS\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_bt_adapter_name_from_sources(None, None, &missing, None, &missing, &guest_toml),
+            "Mazda Greenlight"
+        );
+
+        // 3b. /etc/mzd/os-name overrides guest.toml
+        fs::write(&os_file, "Hello CMU 0.1.0\n").unwrap();
+        assert_eq!(
+            resolve_bt_adapter_name_from_sources(None, None, &missing, None, &os_file, &guest_toml),
+            "Mazda Hello CMU"
+        );
+
+        // 2. /etc/mzd/bt-name overrides OS name (when regular non-symlink)
+        fs::write(&bt_file, "My Custom Roadster\n").unwrap();
+        assert_eq!(
+            resolve_bt_adapter_name_from_sources(None, None, &bt_file, None, &os_file, &guest_toml),
+            "My Custom Roadster"
+        );
+
+        // Symlink at /etc/mzd/bt-name MUST be rejected and fall through to OS name!
+        #[cfg(unix)]
+        {
+            let link_bt = dir.join("bt-name-link");
+            std::os::unix::fs::symlink(&bt_file, &link_bt).unwrap();
+            assert_eq!(
+                resolve_bt_adapter_name_from_sources(
+                    None,
+                    None,
+                    &link_bt,
+                    None,
+                    &os_file,
+                    &guest_toml
+                ),
+                "Mazda Hello CMU"
+            );
+        }
+
+        // 1b. MZD_BT_NAME overrides /etc/mzd/bt-name
+        assert_eq!(
+            resolve_bt_adapter_name_from_sources(
+                None,
+                Some("Env Mazda"),
+                &bt_file,
+                None,
+                &os_file,
+                &guest_toml
+            ),
+            "Env Mazda"
+        );
+
+        // 1a. CLI --bt-name overrides everything
+        assert_eq!(
+            resolve_bt_adapter_name_from_sources(
+                Some("CLI Mazda"),
+                Some("Env Mazda"),
+                &bt_file,
+                None,
+                &os_file,
+                &guest_toml
+            ),
+            "CLI Mazda"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

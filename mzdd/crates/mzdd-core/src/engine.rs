@@ -66,6 +66,45 @@ pub struct UsbUpdateRequest {
     pub bundle: UsbBundleInfo,
 }
 
+/// Default Bluetooth adapter alias when no CLI/env/file/OS name override is configured.
+pub const DEFAULT_BT_ADAPTER_NAME: &str = "Mazda Connect";
+
+/// Asynchronous Bluetooth controller command emitted by [`MzdCoreEngine`] for the host BlueZ
+/// D-Bus worker (ignored in pure in-memory / simulator harnesses without a live BT backend).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtHwCommand {
+    StartPairing { timeout_s: u16 },
+    CancelPairing,
+    RespondSsp { address: String, accepted: bool },
+    Connect { address: String },
+    Disconnect { address: String },
+    Forget { address: String },
+    ClearAll,
+}
+
+/// Authoritative Bluetooth adapter/device state update pushed from the host BlueZ D-Bus worker
+/// into [`MzdCoreEngine::on_bt_backend_update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtBackendUpdate {
+    AdapterName(String),
+    AdapterState {
+        discoverable: bool,
+        pairable: bool,
+    },
+    Devices(Vec<BluetoothDevice>),
+    DeviceConnected {
+        address: String,
+        connected: bool,
+    },
+    SspRequested {
+        address: String,
+        name: String,
+        passkey: u32,
+    },
+    SspCancelled,
+    Fault(Option<String>),
+}
+
 /// Side effects requested by [`MzdCoreEngine`] for the host server & Linux I/O workers.
 #[derive(Debug, Default)]
 pub struct EngineStepOutput {
@@ -74,6 +113,7 @@ pub struct EngineStepOutput {
     pub unicast_events: Vec<HalEvent>,
     pub input_events: Vec<MzdInputEvent>,
     pub bus_tx: Vec<HwBusCommand>,
+    pub bt_commands: Vec<BtHwCommand>,
     pub audio_hw: Option<AudioHwTarget>,
     pub desired_pwm: Option<u16>,
     pub lvds_wake_requested: bool,
@@ -97,6 +137,7 @@ pub struct EngineStepOutput {
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub board_id: String,
+    pub bt_adapter_name: String,
     pub bose_amp: bool,
     pub has_backup_camera: bool,
     pub has_hud: bool,
@@ -119,6 +160,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             board_id: "mazda-gen1-cmu".to_string(),
+            bt_adapter_name: DEFAULT_BT_ADAPTER_NAME.to_string(),
             bose_amp: true,
             has_backup_camera: true,
             has_hud: false,
@@ -238,6 +280,14 @@ impl MzdCoreEngine {
         let power = PowerSupervisor::new(cfg.power);
         let tuner = TunerController::with_region(cfg.region);
         let early_boot_back = EarlyBootBackTrigger::new(cfg.boot_menu_already_ran);
+        let bt_adapter_name = {
+            let trimmed = cfg.bt_adapter_name.trim();
+            if trimmed.is_empty() {
+                DEFAULT_BT_ADAPTER_NAME.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
         Self {
             cfg,
             dual_rev,
@@ -263,7 +313,7 @@ impl MzdCoreEngine {
             boot_phase: 0,
             hal_ready: false,
             wdi_seq: 0,
-            bt_adapter_name: "Mazda mzd-kit".to_string(),
+            bt_adapter_name,
             bt_discoverable: false,
             bt_pairable: false,
             bt_remaining_s: 0,
@@ -1684,6 +1734,7 @@ impl MzdCoreEngine {
                 self.bt_pairable = false;
                 self.bt_remaining_s = 0;
                 self.sync_radio_coex(now_ms, &mut out);
+                out.bt_commands.push(BtHwCommand::CancelPairing);
                 out.hal_events.push(self.bluetooth_event());
             } else {
                 let rem_s = (deadline.saturating_sub(now_ms) / 1_000) as u16;
@@ -1735,6 +1786,112 @@ impl MzdCoreEngine {
         }
 
         self.evaluate_drm_failover(now_ms, &mut out);
+        out
+    }
+
+    pub fn bt_adapter_name(&self) -> &str {
+        &self.bt_adapter_name
+    }
+
+    /// Apply an authoritative update from the host BlueZ 5 D-Bus worker and emit `HalEvent::Bluetooth`
+    /// / `HalEvent::BtSspRequest` / `HalEvent::BtSspCleared` whenever observable state changes.
+    pub fn on_bt_backend_update(
+        &mut self,
+        update: BtBackendUpdate,
+        now_ms: u64,
+    ) -> EngineStepOutput {
+        let mut out = EngineStepOutput::default();
+        match update {
+            BtBackendUpdate::AdapterName(name) => {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && self.bt_adapter_name != trimmed {
+                    self.bt_adapter_name = trimmed.to_string();
+                    out.hal_events.push(self.bluetooth_event());
+                }
+            }
+            BtBackendUpdate::AdapterState {
+                discoverable,
+                pairable,
+            } => {
+                let mut changed = false;
+                if self.bt_discoverable != discoverable {
+                    self.bt_discoverable = discoverable;
+                    changed = true;
+                }
+                if self.bt_pairable != pairable {
+                    self.bt_pairable = pairable;
+                    changed = true;
+                }
+                if !discoverable {
+                    if self.bt_remaining_s != 0 {
+                        self.bt_remaining_s = 0;
+                        changed = true;
+                    }
+                    self.bt_pairing_deadline_ms = None;
+                }
+                self.sync_radio_coex(now_ms, &mut out);
+                if changed {
+                    out.hal_events.push(self.bluetooth_event());
+                }
+            }
+            BtBackendUpdate::Devices(mut devices) => {
+                for d in &mut devices {
+                    if !d.connected {
+                        if let Some(prev) = self
+                            .bt_devices
+                            .iter()
+                            .find(|p| p.address.eq_ignore_ascii_case(&d.address))
+                        {
+                            d.connecting = prev.connecting;
+                        }
+                    } else {
+                        d.connecting = false;
+                    }
+                }
+                if self.bt_devices != devices {
+                    self.bt_devices = devices;
+                    out.hal_events.push(self.bluetooth_event());
+                }
+            }
+            BtBackendUpdate::DeviceConnected { address, connected } => {
+                let mut changed = false;
+                for d in &mut self.bt_devices {
+                    if d.address.eq_ignore_ascii_case(&address)
+                        && (d.connected != connected || d.connecting)
+                    {
+                        d.connected = connected;
+                        d.connecting = false;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    out.hal_events.push(self.bluetooth_event());
+                }
+            }
+            BtBackendUpdate::SspRequested {
+                address,
+                name,
+                passkey,
+            } => {
+                self.bt_ssp_active = Some((address.clone(), name.clone(), passkey));
+                out.hal_events.push(HalEvent::BtSspRequest {
+                    address,
+                    name,
+                    passkey,
+                });
+            }
+            BtBackendUpdate::SspCancelled => {
+                if self.bt_ssp_active.take().is_some() {
+                    out.hal_events.push(HalEvent::BtSspCleared);
+                }
+            }
+            BtBackendUpdate::Fault(fault) => {
+                if self.bt_fault != fault {
+                    self.bt_fault = fault;
+                    out.hal_events.push(self.bluetooth_event());
+                }
+            }
+        }
         out
     }
 
@@ -2004,6 +2161,8 @@ impl MzdCoreEngine {
                 self.bt_pairing_deadline_ms = Some(now_ms.saturating_add(120_000));
                 self.bt_fault = None;
                 self.sync_radio_coex(now_ms, &mut out);
+                out.bt_commands
+                    .push(BtHwCommand::StartPairing { timeout_s: 120 });
                 out.hal_events.push(self.bluetooth_event());
                 self.flight.record(now_ms, "bt", "pairing started (120s)");
                 ok_ack("bluetooth pairing started", false)
@@ -2014,13 +2173,24 @@ impl MzdCoreEngine {
                 self.bt_remaining_s = 0;
                 self.bt_pairing_deadline_ms = None;
                 self.sync_radio_coex(now_ms, &mut out);
+                out.bt_commands.push(BtHwCommand::CancelPairing);
                 out.hal_events.push(self.bluetooth_event());
                 self.flight.record(now_ms, "bt", "pairing cancelled");
                 ok_ack("bluetooth pairing cancelled", false)
             }
-            HalCommand::BtRespondSsp { accepted, .. } => {
+            HalCommand::BtRespondSsp { address, accepted } => {
+                out.bt_commands.push(BtHwCommand::RespondSsp {
+                    address: address.clone(),
+                    accepted,
+                });
                 if let Some((addr, name, _)) = self.bt_ssp_active.take() {
-                    if accepted && !self.bt_devices.iter().any(|d| d.address == addr) {
+                    if self.cfg.allow_sim_inject
+                        && accepted
+                        && !self
+                            .bt_devices
+                            .iter()
+                            .any(|d| d.address.eq_ignore_ascii_case(&addr))
+                    {
                         self.bt_devices.push(BluetoothDevice {
                             address: addr,
                             name,
@@ -2034,16 +2204,30 @@ impl MzdCoreEngine {
                 ok_ack("ssp response handled", false)
             }
             HalCommand::BtConnect { address } => {
-                for d in &mut self.bt_devices {
-                    d.connected = d.address == address;
-                    d.connecting = false;
+                out.bt_commands.push(BtHwCommand::Connect {
+                    address: address.clone(),
+                });
+                if self.cfg.allow_sim_inject {
+                    for d in &mut self.bt_devices {
+                        d.connected = d.address.eq_ignore_ascii_case(&address);
+                        d.connecting = false;
+                    }
+                } else {
+                    for d in &mut self.bt_devices {
+                        if d.address.eq_ignore_ascii_case(&address) && !d.connected {
+                            d.connecting = true;
+                        }
+                    }
                 }
                 out.hal_events.push(self.bluetooth_event());
                 ok_ack("bt connect requested", false)
             }
             HalCommand::BtDisconnect { address } => {
+                out.bt_commands.push(BtHwCommand::Disconnect {
+                    address: address.clone(),
+                });
                 for d in &mut self.bt_devices {
-                    if d.address == address {
+                    if d.address.eq_ignore_ascii_case(&address) {
                         d.connected = false;
                         d.connecting = false;
                     }
@@ -2052,7 +2236,11 @@ impl MzdCoreEngine {
                 ok_ack("bt disconnect requested", false)
             }
             HalCommand::BtForget { address } => {
-                self.bt_devices.retain(|d| d.address != address);
+                out.bt_commands.push(BtHwCommand::Forget {
+                    address: address.clone(),
+                });
+                self.bt_devices
+                    .retain(|d| !d.address.eq_ignore_ascii_case(&address));
                 out.hal_events.push(self.bluetooth_event());
                 ok_ack("bt device forgotten", true)
             }
@@ -2062,7 +2250,9 @@ impl MzdCoreEngine {
                 self.bt_pairable = false;
                 self.bt_remaining_s = 0;
                 self.bt_pairing_deadline_ms = None;
+                self.bt_fault = None;
                 self.sync_radio_coex(now_ms, &mut out);
+                out.bt_commands.push(BtHwCommand::ClearAll);
                 out.hal_events.push(self.bluetooth_event());
                 ok_ack("all bt pairings cleared", true)
             }
@@ -3312,5 +3502,95 @@ mod tests {
         let tick_out = eng2.tick(12_000);
         assert!(!tick_out.request_reboot_stock);
         assert!(!tick_out.request_boot_menu);
+    }
+
+    #[test]
+    fn bluetooth_commands_emit_hw_ops_and_backend_updates_drive_authoritative_state() {
+        // Default adapter name is "Mazda Connect" (never "Mazda mzd-kit").
+        let rev = Arc::new(DualSourceReverse::new());
+        let eng_default = MzdCoreEngine::new(EngineConfig::default(), Arc::clone(&rev));
+        assert_eq!(eng_default.bt_adapter_name(), "Mazda Connect");
+
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bt_adapter_name: "Mazda Greenlight".to_string(),
+                ..EngineConfig::default()
+            },
+            rev,
+        );
+        assert_eq!(eng.bt_adapter_name(), "Mazda Greenlight");
+
+        // StartPairing emits BtHwCommand::StartPairing and sets BT_PAIRING_ACTIVE.
+        let (ack, out) = eng.handle_command(HalCommand::BtStartPairing, 1_000);
+        assert_eq!(ack.status, AckStatus::Ok);
+        assert_eq!(
+            out.bt_commands,
+            vec![BtHwCommand::StartPairing { timeout_s: 120 }]
+        );
+
+        // Backend pushes real paired device from BlueZ ObjectManager.
+        let dev = BluetoothDevice {
+            address: "02:00:00:00:00:11".to_string(),
+            name: "Test Phone".to_string(),
+            connected: false,
+            connecting: false,
+        };
+        let out_dev = eng.on_bt_backend_update(BtBackendUpdate::Devices(vec![dev]), 2_000);
+        assert!(out_dev.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth { adapter_name, devices, .. }
+                if adapter_name == "Mazda Greenlight" && devices.len() == 1 && !devices[0].connected
+        )));
+
+        // Connect marks connecting=true optimistically and emits BtHwCommand::Connect;
+        // backend DeviceConnected clears connecting and flips connected=true.
+        let (_, out_conn) = eng.handle_command(
+            HalCommand::BtConnect {
+                address: "02:00:00:00:00:11".to_string(),
+            },
+            3_000,
+        );
+        assert_eq!(
+            out_conn.bt_commands,
+            vec![BtHwCommand::Connect {
+                address: "02:00:00:00:00:11".to_string()
+            }]
+        );
+        assert!(out_conn.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth { devices, .. } if devices[0].connecting && !devices[0].connected
+        )));
+        let out_live = eng.on_bt_backend_update(
+            BtBackendUpdate::DeviceConnected {
+                address: "02:00:00:00:00:11".to_string(),
+                connected: true,
+            },
+            3_500,
+        );
+        assert!(out_live.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth { devices, .. } if devices[0].connected && !devices[0].connecting
+        )));
+
+        // Pairing timeout expiry emits BtHwCommand::CancelPairing and clears pairing state.
+        let out_exp = eng.tick(121_000);
+        assert_eq!(out_exp.bt_commands, vec![BtHwCommand::CancelPairing]);
+        assert!(!eng.snapshot(121_000).is_bt_pairing_active());
+
+        // Forget & ClearAll emit exact BtHwCommand variants.
+        let (_, out_forget) = eng.handle_command(
+            HalCommand::BtForget {
+                address: "02:00:00:00:00:11".to_string(),
+            },
+            122_000,
+        );
+        assert_eq!(
+            out_forget.bt_commands,
+            vec![BtHwCommand::Forget {
+                address: "02:00:00:00:00:11".to_string()
+            }]
+        );
+        let (_, out_clear) = eng.handle_command(HalCommand::BtClearAll, 123_000);
+        assert_eq!(out_clear.bt_commands, vec![BtHwCommand::ClearAll]);
     }
 }

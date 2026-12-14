@@ -64,8 +64,9 @@ pub fn build_usb_prompt_args(
 }
 
 /// Detect the currently installed OS display name (`MZD_INSTALLED_OS_NAME` -> `/etc/mzd/os-name`
-/// -> `/etc/os-release` `PRETTY_NAME`) so `mzd-boot usb-prompt` and `mzd-carrier` can show
-/// `"Overwrites <InstalledName>."` / `"Uninstalling <InstalledName>..."`.
+/// -> `/etc/mzd/guest.toml` `[guest] name` -> `/etc/os-release` `PRETTY_NAME`) so
+/// `mzd-boot usb-prompt` and `mzd-carrier` can show `"Overwrites <InstalledName>."` /
+/// `"Uninstalling <InstalledName>..."`.
 pub fn detect_installed_os_name() -> Option<String> {
     if let Ok(v) = std::env::var("MZD_INSTALLED_OS_NAME") {
         let trimmed = v.trim();
@@ -73,16 +74,31 @@ pub fn detect_installed_os_name() -> Option<String> {
             return Some(trimmed.to_owned());
         }
     }
-    detect_installed_os_name_from_paths(Path::new("/etc/mzd/os-name"), Path::new("/etc/os-release"))
+    detect_installed_os_name_from_paths(
+        Path::new("/etc/mzd/os-name"),
+        Path::new("/etc/mzd/guest.toml"),
+        Path::new("/etc/os-release"),
+    )
 }
 
 fn detect_installed_os_name_from_paths(
     mzd_name_path: &Path,
+    guest_toml_path: &Path,
     os_release_path: &Path,
 ) -> Option<String> {
     if let Ok(raw) = std::fs::read_to_string(mzd_name_path) {
         if let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty()) {
             return Some(line.to_owned());
+        }
+    }
+    if std::fs::symlink_metadata(guest_toml_path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+    {
+        if let Ok(raw) = std::fs::read_to_string(guest_toml_path) {
+            if let Some(name) = crate::bt_worker::parse_guest_toml_name(&raw) {
+                return Some(name);
+            }
         }
     }
     if let Ok(raw) = std::fs::read_to_string(os_release_path) {

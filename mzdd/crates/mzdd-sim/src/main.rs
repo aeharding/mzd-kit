@@ -207,6 +207,7 @@ fn main() {
         },
         stock_backup_verified: true,
         boot_menu_already_ran: false,
+        ..EngineConfig::default()
     };
 
     let mut engine = MzdCoreEngine::new(cfg, dual_rev);

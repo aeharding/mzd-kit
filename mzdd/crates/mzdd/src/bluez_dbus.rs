@@ -1,0 +1,2457 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Direct pure-Rust BlueZ 5 D-Bus 1.0 client & headless `NoInputNoOutput` Agent1.
+//!
+//! Zero external crates (pure `std` + `libc`), zero `bluetoothctl` PTY scraping, and zero new
+//! `DT_NEEDED` shared libraries in ARMv7 `mzdd`. Speaks binary D-Bus 1.0 directly over
+//! `/run/dbus/system_bus_socket` / `/var/run/dbus/system_bus_socket`:
+//! - `org.freedesktop.DBus.ObjectManager.GetManagedObjects` (adapter & device enumeration)
+//! - `org.bluez.Adapter1` (`Powered`, `Alias`, `Discoverable`, `Pairable`, `PairableTimeout`,
+//!   `DiscoverableTimeout`, `RemoveDevice`, `StartDiscovery`, `StopDiscovery`)
+//! - `org.bluez.Device1` (`Connect`, `Disconnect`, `Pair`, `Trusted`, `Paired`, `Connected`,
+//!   `Address`, `Name`)
+//! - `org.bluez.AgentManager1` + `org.bluez.Agent1` (`NoInputNoOutput` headless auto-accept for
+//!   1-tap Wireless CarPlay & iAP2 `AuthorizeService`, plus bounded 5x 500 ms `Discoverable` retry
+//!   for transient TI WL1285Q `HCI_Write_Current_IAC_LAP` `-EINVAL`).
+
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use mzd_protocol::BluetoothDevice;
+use mzdd_core::engine::DEFAULT_BT_ADAPTER_NAME;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub const DBUS_SYSTEM_SOCKET_PATHS: &[&str] = &[
+    "/run/dbus/system_bus_socket",
+    "/var/run/dbus/system_bus_socket",
+];
+pub const BLUEZ_SERVICE: &str = "org.bluez";
+pub const BLUEZ_AGENT_PATH: &str = "/org/mzd/bt_agent";
+pub const BLUEZ_AGENT_CAPABILITY: &str = "NoInputNoOutput";
+pub const DISCOVERABLE_RETRY_BACKOFF_MS: u64 = 500;
+pub const DISCOVERABLE_MAX_RETRIES: u8 = 5;
+
+const DBUS_SERVICE: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
+const DBUS_IFACE_PROPS: &str = "org.freedesktop.DBus.Properties";
+const DBUS_IFACE_OBJMGR: &str = "org.freedesktop.DBus.ObjectManager";
+const DBUS_IFACE_PEER: &str = "org.freedesktop.DBus.Peer";
+const BLUEZ_IFACE_ADAPTER: &str = "org.bluez.Adapter1";
+const BLUEZ_IFACE_DEVICE: &str = "org.bluez.Device1";
+const BLUEZ_IFACE_AGENT_MGR: &str = "org.bluez.AgentManager1";
+const BLUEZ_IFACE_AGENT: &str = "org.bluez.Agent1";
+
+const MSG_METHOD_CALL: u8 = 1;
+const MSG_METHOD_RETURN: u8 = 2;
+const MSG_ERROR: u8 = 3;
+const MSG_SIGNAL: u8 = 4;
+const FLAG_NO_REPLY_EXPECTED: u8 = 1;
+const HDR_PATH: u8 = 1;
+const HDR_INTERFACE: u8 = 2;
+const HDR_MEMBER: u8 = 3;
+const HDR_ERROR_NAME: u8 = 4;
+const HDR_REPLY_SERIAL: u8 = 5;
+const HDR_DESTINATION: u8 = 6;
+const HDR_SENDER: u8 = 7;
+const HDR_SIGNATURE: u8 = 8;
+
+const MAX_HEADER_FIELDS_BYTES: usize = 65_536;
+const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SIG_DEPTH: usize = 32;
+const SYNC_CALL_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Strict `XX:XX:XX:XX:XX:XX` ASCII hex Bluetooth MAC validator.
+pub fn is_valid_bt_mac(mac: &str) -> bool {
+    let b = mac.as_bytes();
+    if b.len() != 17 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if idx % 3 == 2 {
+            if ch != b':' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strict BlueZ device object path builder (`<adapter_path>/dev_XX_XX_XX_XX_XX_XX`).
+pub fn device_object_path(adapter_path: &str, mac: &str) -> Option<String> {
+    if !is_valid_bt_mac(mac) || !adapter_path.starts_with('/') {
+        return None;
+    }
+    Some(format!(
+        "{}/dev_{}",
+        adapter_path.trim_end_matches('/'),
+        mac.to_ascii_uppercase().replace(':', "_")
+    ))
+}
+
+/// Extract a normalized `XX:XX:XX:XX:XX:XX` MAC from a BlueZ device object path.
+pub fn mac_from_device_path(path: &str) -> Option<String> {
+    let mac = path
+        .rsplit('/')
+        .next()?
+        .strip_prefix("dev_")?
+        .replace('_', ":")
+        .to_ascii_uppercase();
+    is_valid_bt_mac(&mac).then_some(mac)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbusError {
+    Io(String),
+    Disconnected,
+    Auth(String),
+    Protocol(String),
+    Timeout,
+    Remote { name: String, message: String },
+    NoAdapter,
+    InvalidArg(String),
+}
+
+impl std::fmt::Display for DbusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "dbus io: {e}"),
+            Self::Disconnected => write!(f, "dbus disconnected"),
+            Self::Auth(e) => write!(f, "dbus auth: {e}"),
+            Self::Protocol(e) => write!(f, "dbus protocol: {e}"),
+            Self::Timeout => write!(f, "dbus timeout"),
+            Self::Remote { name, message } => write!(f, "dbus error {name}: {message}"),
+            Self::NoAdapter => write!(f, "no bluez adapter"),
+            Self::InvalidArg(e) => write!(f, "invalid arg: {e}"),
+        }
+    }
+}
+
+impl DbusError {
+    pub fn is_transport_fatal(&self) -> bool {
+        matches!(self, Self::Disconnected | Self::Io(_) | Self::Protocol(_))
+    }
+
+    fn is_remote(&self, names: &[&str]) -> bool {
+        matches!(self, Self::Remote { name, .. } if names.contains(&name.as_str()))
+    }
+}
+
+// ============================================================================
+// Pure-Rust D-Bus 1.0 Binary Wire Codec (LE TX, LE/BE RX)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DbusValue {
+    Bool(bool),
+    Uint32(u32),
+    String(String),
+    ObjectPath(String),
+    Signature(String),
+    Variant(Box<DbusValue>),
+    Array(String, Vec<DbusValue>),
+    Dict(String, String, Vec<(DbusValue, DbusValue)>),
+    Ignored,
+}
+
+impl DbusValue {
+    pub fn signature(&self) -> String {
+        match self {
+            Self::Bool(_) => "b".into(),
+            Self::Uint32(_) => "u".into(),
+            Self::String(_) => "s".into(),
+            Self::ObjectPath(_) => "o".into(),
+            Self::Signature(_) => "g".into(),
+            Self::Variant(_) => "v".into(),
+            Self::Array(e, _) => format!("a{e}"),
+            Self::Dict(k, v, _) => format!("a{{{k}{v}}}"),
+            Self::Ignored => "y".into(),
+        }
+    }
+
+    pub fn unwrap_variant(&self) -> &Self {
+        match self {
+            Self::Variant(i) => i.unwrap_variant(),
+            o => o,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self.unwrap_variant() {
+            Self::String(s) | Self::ObjectPath(s) | Self::Signature(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self.unwrap_variant() {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_u32(&self) -> Option<u32> {
+        match self.unwrap_variant() {
+            Self::Uint32(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_dict(&self) -> Option<&[(DbusValue, DbusValue)]> {
+        match self.unwrap_variant() {
+            Self::Dict(_, _, e) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[DbusValue]> {
+        match self.unwrap_variant() {
+            Self::Array(_, items) => Some(items),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DbusMessage {
+    pub msg_type: u8,
+    pub flags: u8,
+    pub serial: u32,
+    pub path: Option<String>,
+    pub interface: Option<String>,
+    pub member: Option<String>,
+    pub error_name: Option<String>,
+    pub reply_serial: Option<u32>,
+    pub destination: Option<String>,
+    pub sender: Option<String>,
+    pub body: Vec<DbusValue>,
+}
+
+impl DbusMessage {
+    fn call(
+        serial: u32,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        member: &str,
+        body: Vec<DbusValue>,
+    ) -> Self {
+        Self {
+            msg_type: MSG_METHOD_CALL,
+            serial,
+            path: Some(path.into()),
+            interface: Some(iface.into()),
+            member: Some(member.into()),
+            destination: Some(dest.into()),
+            body,
+            ..Self::default()
+        }
+    }
+
+    fn reply(
+        serial: u32,
+        reply_serial: u32,
+        dest: Option<String>,
+        err: Option<String>,
+        body: Vec<DbusValue>,
+    ) -> Self {
+        Self {
+            msg_type: if err.is_some() {
+                MSG_ERROR
+            } else {
+                MSG_METHOD_RETURN
+            },
+            serial,
+            error_name: err,
+            reply_serial: Some(reply_serial),
+            destination: dest,
+            body,
+            ..Self::default()
+        }
+    }
+}
+
+fn align_up(offset: usize, align: usize) -> usize {
+    if align <= 1 {
+        offset
+    } else {
+        (offset + align - 1) & !(align - 1)
+    }
+}
+
+fn align_of_sig_byte(b: u8) -> Result<usize, DbusError> {
+    match b {
+        b'y' | b'g' | b'v' => Ok(1),
+        b'n' | b'q' => Ok(2),
+        b'b' | b'i' | b'u' | b'h' | b's' | b'o' | b'a' => Ok(4),
+        b'x' | b't' | b'd' | b'(' | b'{' => Ok(8),
+        _ => Err(DbusError::Protocol(format!("unsupported type 0x{b:02x}"))),
+    }
+}
+
+fn split_complete_type(sig: &str, depth: usize) -> Result<(&str, &str), DbusError> {
+    if depth > MAX_SIG_DEPTH || sig.is_empty() {
+        return Err(DbusError::Protocol(
+            "invalid or deeply nested signature".into(),
+        ));
+    }
+    let bytes = sig.as_bytes();
+    match bytes[0] {
+        b'y' | b'b' | b'n' | b'q' | b'i' | b'u' | b'x' | b't' | b'd' | b'h' | b's' | b'o'
+        | b'g' | b'v' => Ok((&sig[..1], &sig[1..])),
+        b'a' => {
+            let (e, r) = split_complete_type(&sig[1..], depth + 1)?;
+            Ok((&sig[..1 + e.len()], r))
+        }
+        b'(' | b'{' => {
+            let open = bytes[0];
+            let close = if open == b'(' { b')' } else { b'}' };
+            let mut nesting = 0usize;
+            for (idx, &ch) in bytes.iter().enumerate() {
+                if ch == open {
+                    nesting += 1;
+                } else if ch == close {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        return Ok((&sig[..=idx], &sig[idx + 1..]));
+                    }
+                }
+            }
+            Err(DbusError::Protocol(format!(
+                "unterminated container in {sig}"
+            )))
+        }
+        other => Err(DbusError::Protocol(format!(
+            "invalid sig token 0x{other:02x}"
+        ))),
+    }
+}
+
+struct WireWriter {
+    buf: Vec<u8>,
+}
+
+impl WireWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(128),
+        }
+    }
+
+    fn pad(&mut self, align: usize) {
+        self.buf.resize(align_up(self.buf.len(), align), 0);
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.pad(4);
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn str(&mut self, s: &str) {
+        self.u32(s.len() as u32);
+        self.buf.extend_from_slice(s.as_bytes());
+        self.buf.push(0);
+    }
+
+    fn sig(&mut self, s: &str) {
+        self.buf.push(s.len() as u8);
+        self.buf.extend_from_slice(s.as_bytes());
+        self.buf.push(0);
+    }
+
+    fn len_prefixed(
+        &mut self,
+        elem_align: usize,
+        f: impl FnOnce(&mut Self) -> Result<(), DbusError>,
+    ) -> Result<(), DbusError> {
+        self.pad(4);
+        let len_pos = self.buf.len();
+        self.buf.extend_from_slice(&0u32.to_le_bytes());
+        self.pad(elem_align);
+        let start = self.buf.len();
+        f(self)?;
+        let n = (self.buf.len() - start) as u32;
+        self.buf[len_pos..len_pos + 4].copy_from_slice(&n.to_le_bytes());
+        Ok(())
+    }
+
+    fn value(&mut self, val: &DbusValue) -> Result<(), DbusError> {
+        match val {
+            DbusValue::Ignored => self.buf.push(0),
+            DbusValue::Bool(v) => self.u32(u32::from(*v)),
+            DbusValue::Uint32(v) => self.u32(*v),
+            DbusValue::String(s) | DbusValue::ObjectPath(s) => self.str(s),
+            DbusValue::Signature(s) => self.sig(s),
+            DbusValue::Variant(inner) => {
+                self.sig(&inner.signature());
+                self.value(inner)?;
+            }
+            DbusValue::Array(elem_sig, items) => {
+                let first = *elem_sig
+                    .as_bytes()
+                    .first()
+                    .ok_or_else(|| DbusError::Protocol("empty array sig".into()))?;
+                self.len_prefixed(align_of_sig_byte(first)?, |w| {
+                    for item in items {
+                        w.value(item)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            DbusValue::Dict(_, _, entries) => {
+                self.len_prefixed(8, |w| {
+                    for (k, v) in entries {
+                        w.pad(8);
+                        w.value(k)?;
+                        w.value(v)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn hdr(&mut self, code: u8, val: &DbusValue) -> Result<(), DbusError> {
+        self.pad(8);
+        self.buf.push(code);
+        self.sig(&val.signature());
+        self.value(val)
+    }
+}
+
+struct WireReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    le: bool,
+}
+
+impl<'a> WireReader<'a> {
+    fn new(data: &'a [u8], le: bool) -> Self {
+        Self { data, pos: 0, le }
+    }
+
+    fn pad(&mut self, align: usize) -> Result<(), DbusError> {
+        let next = align_up(self.pos, align);
+        if next > self.data.len() {
+            return Err(DbusError::Protocol("truncated padding".into()));
+        }
+        self.pos = next;
+        Ok(())
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], DbusError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| DbusError::Protocol("overflow".into()))?;
+        if end > self.data.len() {
+            return Err(DbusError::Protocol("truncated payload".into()));
+        }
+        let s = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> Result<u8, DbusError> {
+        Ok(self.bytes(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, DbusError> {
+        self.pad(4)?;
+        let b: [u8; 4] = self.bytes(4)?.try_into().unwrap();
+        Ok(if self.le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    }
+
+    fn utf8(&mut self, len: usize) -> Result<String, DbusError> {
+        let b = self.bytes(len)?;
+        if self.u8()? != 0 {
+            return Err(DbusError::Protocol("missing NUL".into()));
+        }
+        String::from_utf8(b.to_vec()).map_err(|_| DbusError::Protocol("invalid UTF-8".into()))
+    }
+
+    fn value(&mut self, sig: &str, depth: usize) -> Result<DbusValue, DbusError> {
+        if depth > MAX_SIG_DEPTH || sig.is_empty() {
+            return Err(DbusError::Protocol("sig depth".into()));
+        }
+        match sig.as_bytes()[0] {
+            b'y' => {
+                let _ = self.u8()?;
+                Ok(DbusValue::Ignored)
+            }
+            b'n' | b'q' => {
+                self.pad(2)?;
+                let _ = self.bytes(2)?;
+                Ok(DbusValue::Ignored)
+            }
+            b'i' => {
+                let _ = self.u32()?;
+                Ok(DbusValue::Ignored)
+            }
+            b'x' | b't' | b'd' => {
+                self.pad(8)?;
+                let _ = self.bytes(8)?;
+                Ok(DbusValue::Ignored)
+            }
+            b'b' => Ok(DbusValue::Bool(self.u32()? != 0)),
+            b'u' | b'h' => Ok(DbusValue::Uint32(self.u32()?)),
+            b's' => {
+                let n = self.u32()? as usize;
+                Ok(DbusValue::String(self.utf8(n)?))
+            }
+            b'o' => {
+                let n = self.u32()? as usize;
+                Ok(DbusValue::ObjectPath(self.utf8(n)?))
+            }
+            b'g' => {
+                let n = self.u8()? as usize;
+                Ok(DbusValue::Signature(self.utf8(n)?))
+            }
+            b'v' => {
+                let n = self.u8()? as usize;
+                let inner = self.utf8(n)?;
+                let (one, rest) = split_complete_type(&inner, depth + 1)?;
+                if !rest.is_empty() {
+                    return Err(DbusError::Protocol("variant must be single type".into()));
+                }
+                Ok(DbusValue::Variant(Box::new(self.value(one, depth + 1)?)))
+            }
+            b'a' => {
+                let elem_sig = &sig[1..];
+                let first = *elem_sig
+                    .as_bytes()
+                    .first()
+                    .ok_or_else(|| DbusError::Protocol("dangling array".into()))?;
+                let byte_len = self.u32()? as usize;
+                self.pad(align_of_sig_byte(first)?)?;
+                let end = self
+                    .pos
+                    .checked_add(byte_len)
+                    .ok_or_else(|| DbusError::Protocol("array overflow".into()))?;
+                if end > self.data.len() {
+                    return Err(DbusError::Protocol("truncated array".into()));
+                }
+                if first == b'{' {
+                    let inner = elem_sig
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        .ok_or_else(|| DbusError::Protocol("malformed dict".into()))?;
+                    let (key_sig, val_sig) = split_complete_type(inner, depth + 1)?;
+                    let mut entries = Vec::new();
+                    while self.pos < end {
+                        self.pad(8)?;
+                        let k = self.value(key_sig, depth + 1)?;
+                        let v = self.value(val_sig, depth + 1)?;
+                        entries.push((k, v));
+                    }
+                    if self.pos != end {
+                        return Err(DbusError::Protocol("dict overrun".into()));
+                    }
+                    Ok(DbusValue::Dict(key_sig.into(), val_sig.into(), entries))
+                } else if first == b'y' {
+                    self.pos = end;
+                    Ok(DbusValue::Array("y".into(), Vec::new()))
+                } else {
+                    let mut items = Vec::new();
+                    while self.pos < end {
+                        items.push(self.value(elem_sig, depth + 1)?);
+                    }
+                    if self.pos != end {
+                        return Err(DbusError::Protocol("array overrun".into()));
+                    }
+                    Ok(DbusValue::Array(elem_sig.into(), items))
+                }
+            }
+            b'(' => {
+                let mut rem = sig
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .ok_or_else(|| DbusError::Protocol("malformed struct".into()))?;
+                self.pad(8)?;
+                while !rem.is_empty() {
+                    let (one, next) = split_complete_type(rem, depth + 1)?;
+                    let _ = self.value(one, depth + 1)?;
+                    rem = next;
+                }
+                Ok(DbusValue::Ignored)
+            }
+            other => Err(DbusError::Protocol(format!(
+                "unsupported decode 0x{other:02x}"
+            ))),
+        }
+    }
+}
+
+pub fn encode_message(msg: &DbusMessage) -> Result<Vec<u8>, DbusError> {
+    let mut body_w = WireWriter::new();
+    let mut body_sig = String::new();
+    for val in &msg.body {
+        body_sig.push_str(&val.signature());
+        body_w.value(val)?;
+    }
+    let mut w = WireWriter::new();
+    w.buf.extend_from_slice(&[b'l', msg.msg_type, msg.flags, 1]);
+    w.u32(body_w.buf.len() as u32);
+    w.u32(msg.serial);
+    w.len_prefixed(8, |w| {
+        if let Some(ref p) = msg.path {
+            w.hdr(HDR_PATH, &DbusValue::ObjectPath(p.clone()))?;
+        }
+        if let Some(ref i) = msg.interface {
+            w.hdr(HDR_INTERFACE, &DbusValue::String(i.clone()))?;
+        }
+        if let Some(ref m) = msg.member {
+            w.hdr(HDR_MEMBER, &DbusValue::String(m.clone()))?;
+        }
+        if let Some(ref e) = msg.error_name {
+            w.hdr(HDR_ERROR_NAME, &DbusValue::String(e.clone()))?;
+        }
+        if let Some(rs) = msg.reply_serial {
+            w.hdr(HDR_REPLY_SERIAL, &DbusValue::Uint32(rs))?;
+        }
+        if let Some(ref d) = msg.destination {
+            w.hdr(HDR_DESTINATION, &DbusValue::String(d.clone()))?;
+        }
+        if let Some(ref s) = msg.sender {
+            w.hdr(HDR_SENDER, &DbusValue::String(s.clone()))?;
+        }
+        if !body_sig.is_empty() {
+            w.hdr(HDR_SIGNATURE, &DbusValue::Signature(body_sig))?;
+        }
+        Ok(())
+    })?;
+    w.pad(8);
+    w.buf.extend_from_slice(&body_w.buf);
+    Ok(w.buf)
+}
+
+fn peek_message_len(buf: &[u8]) -> Result<Option<usize>, DbusError> {
+    if buf.len() < 16 {
+        return Ok(None);
+    }
+    let le = match buf[0] {
+        b'l' => true,
+        b'B' => false,
+        o => return Err(DbusError::Protocol(format!("endian 0x{o:02x}"))),
+    };
+    if buf[3] != 1 {
+        return Err(DbusError::Protocol(format!("version {}", buf[3])));
+    }
+    let u32_at = |off: usize| {
+        let b: [u8; 4] = buf[off..off + 4].try_into().unwrap();
+        if le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }
+    };
+    let body_len = u32_at(4) as usize;
+    let fields_len = u32_at(12) as usize;
+    if fields_len > MAX_HEADER_FIELDS_BYTES {
+        return Err(DbusError::Protocol("header > 64 KiB".into()));
+    }
+    let total = align_up(16 + fields_len, 8)
+        .checked_add(body_len)
+        .ok_or_else(|| DbusError::Protocol("len overflow".into()))?;
+    if total > MAX_MESSAGE_BYTES {
+        return Err(DbusError::Protocol("msg > 2 MiB".into()));
+    }
+    Ok((buf.len() >= total).then_some(total))
+}
+
+pub fn decode_message(frame: &[u8]) -> Result<DbusMessage, DbusError> {
+    let total =
+        peek_message_len(frame)?.ok_or_else(|| DbusError::Protocol("incomplete frame".into()))?;
+    let le = frame[0] == b'l';
+    let mut hdr = WireReader::new(&frame[..total], le);
+    hdr.pos = 4;
+    let body_len = hdr.u32()? as usize;
+    let serial = hdr.u32()?;
+    let fields_len = hdr.u32()? as usize;
+    let fields_end = 16 + fields_len;
+
+    let mut msg = DbusMessage {
+        msg_type: frame[1],
+        flags: frame[2],
+        serial,
+        ..DbusMessage::default()
+    };
+    let mut signature = String::new();
+    while hdr.pos < fields_end {
+        hdr.pad(8)?;
+        let code = hdr.u8()?;
+        let val = hdr.value("v", 0)?;
+        match code {
+            HDR_PATH => msg.path = val.as_str().map(str::to_string),
+            HDR_INTERFACE => msg.interface = val.as_str().map(str::to_string),
+            HDR_MEMBER => msg.member = val.as_str().map(str::to_string),
+            HDR_ERROR_NAME => msg.error_name = val.as_str().map(str::to_string),
+            HDR_REPLY_SERIAL => msg.reply_serial = val.as_u32(),
+            HDR_DESTINATION => msg.destination = val.as_str().map(str::to_string),
+            HDR_SENDER => msg.sender = val.as_str().map(str::to_string),
+            HDR_SIGNATURE => {
+                if let Some(s) = val.as_str() {
+                    signature = s.into();
+                }
+            }
+            _ => {}
+        }
+    }
+    let header_end = align_up(fields_end, 8);
+    if !signature.is_empty() {
+        let mut br = WireReader::new(&frame[header_end..header_end + body_len], le);
+        let mut rem = signature.as_str();
+        while !rem.is_empty() {
+            let (one, next) = split_complete_type(rem, 0)?;
+            msg.body.push(br.value(one, 0)?);
+            rem = next;
+        }
+    }
+    Ok(msg)
+}
+
+// ============================================================================
+// Transport Abstraction & SASL EXTERNAL Handshake
+// ============================================================================
+
+pub trait DbusTransport: Send {
+    fn write_all_bytes(&mut self, data: &[u8]) -> Result<(), DbusError>;
+    fn read_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    fn read_blocking_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
+}
+
+pub struct UnixDbusTransport {
+    stream: UnixStream,
+}
+
+impl UnixDbusTransport {
+    pub fn connect_system_bus() -> Result<Self, DbusError> {
+        for path in DBUS_SYSTEM_SOCKET_PATHS {
+            if Path::new(path).exists() {
+                return Self::connect_path(Path::new(path));
+            }
+        }
+        Err(DbusError::Io("system_bus_socket not found".into()))
+    }
+
+    pub fn connect_path(path: &Path) -> Result<Self, DbusError> {
+        let stream = UnixStream::connect(path).map_err(|e| DbusError::Io(e.to_string()))?;
+        stream
+            .set_nonblocking(true)
+            .map_err(|e| DbusError::Io(e.to_string()))?;
+        Ok(Self { stream })
+    }
+}
+
+impl DbusTransport for UnixDbusTransport {
+    fn write_all_bytes(&mut self, data: &[u8]) -> Result<(), DbusError> {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut written = 0usize;
+        while written < data.len() {
+            match self.stream.write(&data[written..]) {
+                Ok(0) => return Err(DbusError::Disconnected),
+                Ok(n) => written += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(DbusError::Timeout);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(DbusError::Io(e.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buf)
+    }
+
+    fn read_blocking_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.stream.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "dbus timeout"));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+fn read_sasl_line<T: DbusTransport>(
+    transport: &mut T,
+    timeout: Duration,
+) -> Result<String, DbusError> {
+    let mut line = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(DbusError::Timeout);
+        }
+        match transport.read_blocking_timeout(&mut byte, rem) {
+            Ok(0) => return Err(DbusError::Disconnected),
+            Ok(_) => {
+                line.push(byte[0]);
+                if line.len() > 512 {
+                    return Err(DbusError::Auth("SASL line too long".into()));
+                }
+                if line.ends_with(b"\r\n") {
+                    line.truncate(line.len() - 2);
+                    return String::from_utf8(line)
+                        .map_err(|_| DbusError::Auth("invalid SASL".into()));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(DbusError::Timeout),
+            Err(e) => return Err(DbusError::Io(e.to_string())),
+        }
+    }
+}
+
+fn sasl_auth_external<T: DbusTransport>(transport: &mut T, uid: u32) -> Result<(), DbusError> {
+    let hex: String = uid
+        .to_string()
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    transport.write_all_bytes(format!("\0AUTH EXTERNAL {hex}\r\n").as_bytes())?;
+    let resp = read_sasl_line(transport, Duration::from_secs(2))?;
+    if resp.starts_with("OK ") {
+        return transport.write_all_bytes(b"BEGIN\r\n");
+    }
+    transport.write_all_bytes(b"AUTH EXTERNAL\r\n")?;
+    let resp2 = read_sasl_line(transport, Duration::from_secs(2))?;
+    let ok = if resp2.starts_with("DATA") {
+        transport.write_all_bytes(b"DATA\r\n")?;
+        read_sasl_line(transport, Duration::from_secs(2))?.starts_with("OK ")
+    } else {
+        resp2.starts_with("OK ")
+    };
+    if ok {
+        transport.write_all_bytes(b"BEGIN\r\n")
+    } else {
+        Err(DbusError::Auth(format!("SASL rejected: {resp}/{resp2}")))
+    }
+}
+
+// ============================================================================
+// BlueZ 5 High-Level State & D-Bus Client
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluezDeviceInfo {
+    pub path: String,
+    pub address: String,
+    pub name: String,
+    pub paired: bool,
+    pub trusted: bool,
+    pub connected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluezAdapterInfo {
+    pub path: String,
+    pub address: String,
+    pub alias: String,
+    pub powered: bool,
+    pub discoverable: bool,
+    pub pairable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BluezDbusEvent {
+    AdapterAliasChanged(String),
+    AdapterStateChanged {
+        discoverable: bool,
+        pairable: bool,
+    },
+    PairedDevicesChanged(Vec<BluetoothDevice>),
+    DeviceConnectedChanged {
+        address: String,
+        connected: bool,
+    },
+    DeviceConnectFailed {
+        address: String,
+        reason: String,
+    },
+    DiscoverableFailed(String),
+    AgentAuthorized {
+        device_path: String,
+        uuid: Option<String>,
+    },
+    AgentCancelled,
+    BluezOwnerChanged {
+        online: bool,
+    },
+}
+
+struct PendingAsyncCall {
+    member: &'static str,
+    address: String,
+}
+
+pub struct BluezDbusClient<T: DbusTransport> {
+    transport: T,
+    next_serial: u32,
+    unique_name: String,
+    rx_buf: Vec<u8>,
+    deferred: VecDeque<DbusMessage>,
+    adapter: Option<BluezAdapterInfo>,
+    devices: BTreeMap<String, BluezDeviceInfo>,
+    agent_registered: bool,
+    last_emitted_paired: Option<Vec<BluetoothDevice>>,
+    last_emitted_alias: Option<String>,
+    last_emitted_adapter_state: Option<(bool, bool)>,
+    pending_events: VecDeque<BluezDbusEvent>,
+    pending_trust_paths: VecDeque<String>,
+    pending_async_calls: BTreeMap<u32, PendingAsyncCall>,
+    discoverable_retry_at: Option<Instant>,
+    discoverable_retries_used: u8,
+    desired_discoverable: bool,
+    desired_discoverable_timeout_s: u16,
+}
+
+impl BluezDbusClient<UnixDbusTransport> {
+    pub fn connect_system_bus() -> Result<Self, DbusError> {
+        Self::from_transport(UnixDbusTransport::connect_system_bus()?, unsafe {
+            libc::geteuid()
+        })
+    }
+}
+
+impl<T: DbusTransport> BluezDbusClient<T> {
+    pub fn from_transport(mut transport: T, uid: u32) -> Result<Self, DbusError> {
+        sasl_auth_external(&mut transport, uid)?;
+        let mut client = Self {
+            transport,
+            next_serial: 1,
+            unique_name: String::new(),
+            rx_buf: Vec::with_capacity(4096),
+            deferred: VecDeque::new(),
+            adapter: None,
+            devices: BTreeMap::new(),
+            agent_registered: false,
+            last_emitted_paired: None,
+            last_emitted_alias: None,
+            last_emitted_adapter_state: None,
+            pending_events: VecDeque::new(),
+            pending_trust_paths: VecDeque::new(),
+            pending_async_calls: BTreeMap::new(),
+            discoverable_retry_at: None,
+            discoverable_retries_used: 0,
+            desired_discoverable: false,
+            desired_discoverable_timeout_s: 120,
+        };
+        let hello = client.call_sync(DBUS_SERVICE, DBUS_PATH, DBUS_SERVICE, "Hello", vec![])?;
+        client.unique_name = hello
+            .first()
+            .and_then(DbusValue::as_str)
+            .unwrap_or_default()
+            .into();
+        for rule in [
+            "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'",
+            "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'",
+            "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Device1'",
+            "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Adapter1'",
+            "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'",
+        ] {
+            client.call_sync(
+                DBUS_SERVICE,
+                DBUS_PATH,
+                DBUS_SERVICE,
+                "AddMatch",
+                vec![DbusValue::String(rule.into())],
+            )?;
+        }
+        Ok(client)
+    }
+
+    pub fn unique_name(&self) -> &str {
+        &self.unique_name
+    }
+
+    pub fn adapter(&self) -> Option<&BluezAdapterInfo> {
+        self.adapter.as_ref()
+    }
+
+    #[allow(dead_code)]
+    pub fn agent_registered(&self) -> bool {
+        self.agent_registered
+    }
+
+    #[cfg(test)]
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    pub fn paired_devices(&self) -> Vec<BluetoothDevice> {
+        let mut out: Vec<BluetoothDevice> = self
+            .devices
+            .values()
+            .filter(|d| d.paired && is_valid_bt_mac(&d.address))
+            .map(|d| BluetoothDevice {
+                address: d.address.clone(),
+                name: d.name.clone(),
+                connected: d.connected,
+                connecting: false,
+            })
+            .collect();
+        out.sort_by(|a, b| a.address.cmp(&b.address));
+        out
+    }
+
+    /// Bootstrap BlueZ `hci0`: enumerate managed objects, register headless `NoInputNoOutput`
+    /// Agent1, power adapter on, set `Adapter1.Alias` to `adapter_alias`, and set
+    /// `PairableTimeout = 0`.
+    pub fn bootstrap_bluez(&mut self, adapter_alias: &str) -> Result<bool, DbusError> {
+        let alias = {
+            let t = adapter_alias.trim();
+            if t.is_empty() {
+                DEFAULT_BT_ADAPTER_NAME
+            } else {
+                t
+            }
+        };
+        self.refresh_managed_objects()?;
+        let Some(p) = self.adapter.as_ref().map(|a| a.path.clone()) else {
+            return Ok(false);
+        };
+        self.register_default_agent()?;
+        self.set_property(&p, BLUEZ_IFACE_ADAPTER, "Powered", DbusValue::Bool(true))?;
+        self.set_property(
+            &p,
+            BLUEZ_IFACE_ADAPTER,
+            "Alias",
+            DbusValue::String(alias.into()),
+        )?;
+        let _ = self.set_property(
+            &p,
+            BLUEZ_IFACE_ADAPTER,
+            "PairableTimeout",
+            DbusValue::Uint32(0),
+        );
+        if let Some(ref mut a) = self.adapter {
+            a.powered = true;
+            a.alias = alias.into();
+        }
+        self.emit_snapshot_diffs();
+        Ok(true)
+    }
+
+    pub fn register_default_agent(&mut self) -> Result<(), DbusError> {
+        if let Err(e) = self.call_sync(
+            BLUEZ_SERVICE,
+            "/org/bluez",
+            BLUEZ_IFACE_AGENT_MGR,
+            "RegisterAgent",
+            vec![
+                DbusValue::ObjectPath(BLUEZ_AGENT_PATH.into()),
+                DbusValue::String(BLUEZ_AGENT_CAPABILITY.into()),
+            ],
+        ) {
+            if !e.is_remote(&["org.bluez.Error.AlreadyExists"]) {
+                return Err(e);
+            }
+        }
+        self.call_sync(
+            BLUEZ_SERVICE,
+            "/org/bluez",
+            BLUEZ_IFACE_AGENT_MGR,
+            "RequestDefaultAgent",
+            vec![DbusValue::ObjectPath(BLUEZ_AGENT_PATH.into())],
+        )?;
+        self.agent_registered = true;
+        Ok(())
+    }
+
+    pub fn refresh_managed_objects(&mut self) -> Result<(), DbusError> {
+        let reply = self.call_sync(
+            BLUEZ_SERVICE,
+            "/",
+            DBUS_IFACE_OBJMGR,
+            "GetManagedObjects",
+            vec![],
+        )?;
+        self.adapter = None;
+        self.devices.clear();
+        if let Some(objects) = reply.first().and_then(DbusValue::as_dict) {
+            for (pv, iv) in objects {
+                if let (Some(path), Some(ifaces)) = (pv.as_str(), iv.as_dict()) {
+                    self.ingest_interfaces(path, ifaces, false);
+                }
+            }
+        }
+        self.emit_snapshot_diffs();
+        Ok(())
+    }
+
+    pub fn set_pairable(&mut self, enabled: bool) -> Result<(), DbusError> {
+        let p = self.adapter_path_or_err()?;
+        if enabled {
+            let _ = self.set_property(
+                &p,
+                BLUEZ_IFACE_ADAPTER,
+                "PairableTimeout",
+                DbusValue::Uint32(0),
+            );
+        }
+        self.set_property(
+            &p,
+            BLUEZ_IFACE_ADAPTER,
+            "Pairable",
+            DbusValue::Bool(enabled),
+        )?;
+        if let Some(ref mut a) = self.adapter {
+            a.pairable = enabled;
+        }
+        Ok(())
+    }
+
+    pub fn set_discoverable(&mut self, enabled: bool, timeout_s: u16) -> Result<(), DbusError> {
+        self.desired_discoverable = enabled;
+        if enabled {
+            self.desired_discoverable_timeout_s = timeout_s;
+        }
+        self.discoverable_retry_at = None;
+        self.discoverable_retries_used = 0;
+        let p = self.adapter_path_or_err()?;
+        if enabled {
+            let _ = self.set_pairable(true);
+            self.apply_discoverable_on(&p, timeout_s)
+        } else {
+            self.set_property(
+                &p,
+                BLUEZ_IFACE_ADAPTER,
+                "Discoverable",
+                DbusValue::Bool(false),
+            )?;
+            if let Some(ref mut a) = self.adapter {
+                a.discoverable = false;
+            }
+            self.emit_adapter_state_if_changed();
+            Ok(())
+        }
+    }
+
+    fn apply_discoverable_on(
+        &mut self,
+        adapter_path: &str,
+        timeout_s: u16,
+    ) -> Result<(), DbusError> {
+        let _ = self.set_property(
+            adapter_path,
+            BLUEZ_IFACE_ADAPTER,
+            "DiscoverableTimeout",
+            DbusValue::Uint32(u32::from(timeout_s)),
+        );
+        match self.set_property(
+            adapter_path,
+            BLUEZ_IFACE_ADAPTER,
+            "Discoverable",
+            DbusValue::Bool(true),
+        ) {
+            Ok(()) => {
+                if let Some(ref mut a) = self.adapter {
+                    a.discoverable = true;
+                }
+                self.discoverable_retries_used = 0;
+                self.emit_adapter_state_if_changed();
+                Ok(())
+            }
+            Err(DbusError::Remote { name, message }) => {
+                eprintln!("mzdd: bluez Discoverable=true failed: {name}: {message}");
+                if self.discoverable_retries_used < DISCOVERABLE_MAX_RETRIES {
+                    self.discoverable_retry_at =
+                        Some(Instant::now() + Duration::from_millis(DISCOVERABLE_RETRY_BACKOFF_MS));
+                } else {
+                    self.desired_discoverable = false;
+                    self.pending_events
+                        .push_back(BluezDbusEvent::DiscoverableFailed(format!(
+                            "{name}: {message}"
+                        )));
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn adapter_call(&mut self, member: &str) -> Result<(), DbusError> {
+        let p = self.adapter_path_or_err()?;
+        self.call_sync(BLUEZ_SERVICE, &p, BLUEZ_IFACE_ADAPTER, member, vec![])?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn start_discovery(&mut self) -> Result<(), DbusError> {
+        self.adapter_call("StartDiscovery")
+    }
+
+    #[allow(dead_code)]
+    pub fn stop_discovery(&mut self) -> Result<(), DbusError> {
+        self.adapter_call("StopDiscovery")
+    }
+
+    fn device_async_call(&mut self, mac: &str, member: &'static str) -> Result<u32, DbusError> {
+        let p = self.resolve_device_path(mac)?;
+        let serial = self.send_call(BLUEZ_SERVICE, &p, BLUEZ_IFACE_DEVICE, member, vec![])?;
+        self.pending_async_calls.insert(
+            serial,
+            PendingAsyncCall {
+                member,
+                address: mac.to_ascii_uppercase(),
+            },
+        );
+        Ok(serial)
+    }
+
+    pub fn connect_device(&mut self, mac: &str) -> Result<u32, DbusError> {
+        self.device_async_call(mac, "Connect")
+    }
+
+    #[allow(dead_code)]
+    pub fn pair_device(&mut self, mac: &str) -> Result<u32, DbusError> {
+        self.device_async_call(mac, "Pair")
+    }
+
+    pub fn disconnect_device(&mut self, mac: &str) -> Result<(), DbusError> {
+        let p = self.resolve_device_path(mac)?;
+        if let Err(e) = self.call_sync(BLUEZ_SERVICE, &p, BLUEZ_IFACE_DEVICE, "Disconnect", vec![])
+        {
+            if !e.is_remote(&[
+                "org.bluez.Error.NotConnected",
+                "org.freedesktop.DBus.Error.UnknownObject",
+            ]) {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_device_trusted(&mut self, mac: &str, trusted: bool) -> Result<(), DbusError> {
+        let p = self.resolve_device_path(mac)?;
+        self.set_property(&p, BLUEZ_IFACE_DEVICE, "Trusted", DbusValue::Bool(trusted))?;
+        if let Some(d) = self.devices.get_mut(&p) {
+            d.trusted = trusted;
+        }
+        Ok(())
+    }
+
+    fn remove_device_path(&mut self, adapter_path: &str, dev_path: &str) -> Result<(), DbusError> {
+        let _ = self.call_sync(
+            BLUEZ_SERVICE,
+            dev_path,
+            BLUEZ_IFACE_DEVICE,
+            "Disconnect",
+            vec![],
+        );
+        let _ = self.set_property(
+            dev_path,
+            BLUEZ_IFACE_DEVICE,
+            "Trusted",
+            DbusValue::Bool(false),
+        );
+        if let Err(e) = self.call_sync(
+            BLUEZ_SERVICE,
+            adapter_path,
+            BLUEZ_IFACE_ADAPTER,
+            "RemoveDevice",
+            vec![DbusValue::ObjectPath(dev_path.into())],
+        ) {
+            if !e.is_remote(&[
+                "org.bluez.Error.DoesNotExist",
+                "org.freedesktop.DBus.Error.UnknownObject",
+            ]) {
+                return Err(e);
+            }
+        }
+        self.devices.remove(dev_path);
+        Ok(())
+    }
+
+    pub fn forget_device(&mut self, mac: &str) -> Result<(), DbusError> {
+        let adapter_path = self.adapter_path_or_err()?;
+        let dev_path = self.resolve_device_path(mac)?;
+        self.remove_device_path(&adapter_path, &dev_path)?;
+        self.emit_snapshot_diffs();
+        Ok(())
+    }
+
+    pub fn remove_all_devices(&mut self) -> Result<usize, DbusError> {
+        let adapter_path = self.adapter_path_or_err()?;
+        let _ = self.refresh_managed_objects();
+        let paths: Vec<String> = self.devices.keys().cloned().collect();
+        let removed = paths
+            .iter()
+            .filter(|p| self.remove_device_path(&adapter_path, p).is_ok())
+            .count();
+        self.emit_snapshot_diffs();
+        Ok(removed)
+    }
+
+    pub fn poll(&mut self) -> Result<Vec<BluezDbusEvent>, DbusError> {
+        self.drain_socket_nonblocking()?;
+        while let Some(msg) = self.deferred.pop_front() {
+            self.handle_incoming(msg)?;
+        }
+        while let Some(path) = self.pending_trust_paths.pop_front() {
+            if let Err(e) =
+                self.set_property(&path, BLUEZ_IFACE_DEVICE, "Trusted", DbusValue::Bool(true))
+            {
+                if e.is_transport_fatal() {
+                    return Err(e);
+                }
+                eprintln!("mzdd: bluez trust warn {path}: {e}");
+            } else if let Some(d) = self.devices.get_mut(&path) {
+                d.trusted = true;
+            }
+        }
+        if !self.desired_discoverable {
+            self.discoverable_retry_at = None;
+            self.discoverable_retries_used = 0;
+        } else if let Some(due) = self.discoverable_retry_at {
+            if Instant::now() >= due {
+                self.discoverable_retry_at = None;
+                if self.discoverable_retries_used < DISCOVERABLE_MAX_RETRIES {
+                    if let Ok(p) = self.adapter_path_or_err() {
+                        self.discoverable_retries_used += 1;
+                        eprintln!(
+                            "mzdd: bluez retrying Discoverable=true ({}/{DISCOVERABLE_MAX_RETRIES})",
+                            self.discoverable_retries_used
+                        );
+                        self.apply_discoverable_on(&p, self.desired_discoverable_timeout_s)?;
+                    }
+                }
+            }
+        }
+        Ok(self.pending_events.drain(..).collect())
+    }
+
+    fn adapter_path_or_err(&self) -> Result<String, DbusError> {
+        self.adapter
+            .as_ref()
+            .map(|a| a.path.clone())
+            .ok_or(DbusError::NoAdapter)
+    }
+
+    fn resolve_device_path(&self, mac: &str) -> Result<String, DbusError> {
+        if !is_valid_bt_mac(mac) {
+            return Err(DbusError::InvalidArg(format!("invalid MAC: {mac}")));
+        }
+        if let Some(d) = self
+            .devices
+            .values()
+            .find(|d| d.address.eq_ignore_ascii_case(mac))
+        {
+            return Ok(d.path.clone());
+        }
+        let adapter_path = self.adapter_path_or_err()?;
+        device_object_path(&adapter_path, mac).ok_or_else(|| DbusError::InvalidArg(mac.into()))
+    }
+
+    fn set_property(
+        &mut self,
+        path: &str,
+        iface: &str,
+        prop: &str,
+        value: DbusValue,
+    ) -> Result<(), DbusError> {
+        self.call_sync(
+            BLUEZ_SERVICE,
+            path,
+            DBUS_IFACE_PROPS,
+            "Set",
+            vec![
+                DbusValue::String(iface.into()),
+                DbusValue::String(prop.into()),
+                DbusValue::Variant(Box::new(value)),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn alloc_serial(&mut self) -> u32 {
+        let s = self.next_serial;
+        self.next_serial = self.next_serial.wrapping_add(1).max(1);
+        s
+    }
+
+    fn send_call(
+        &mut self,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        member: &str,
+        body: Vec<DbusValue>,
+    ) -> Result<u32, DbusError> {
+        let serial = self.alloc_serial();
+        let bytes = encode_message(&DbusMessage::call(serial, dest, path, iface, member, body))?;
+        self.transport.write_all_bytes(&bytes)?;
+        Ok(serial)
+    }
+
+    fn call_sync(
+        &mut self,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        member: &str,
+        body: Vec<DbusValue>,
+    ) -> Result<Vec<DbusValue>, DbusError> {
+        let serial = self.send_call(dest, path, iface, member, body)?;
+        let deadline = Instant::now() + SYNC_CALL_TIMEOUT;
+        loop {
+            if let Some(msg) = self.pop_buffered()? {
+                if msg.reply_serial == Some(serial)
+                    && (msg.msg_type == MSG_METHOD_RETURN || msg.msg_type == MSG_ERROR)
+                {
+                    return match msg.msg_type {
+                        MSG_METHOD_RETURN => Ok(msg.body),
+                        _ => Err(DbusError::Remote {
+                            name: msg
+                                .error_name
+                                .unwrap_or_else(|| "org.freedesktop.DBus.Error.Failed".into()),
+                            message: msg
+                                .body
+                                .first()
+                                .and_then(DbusValue::as_str)
+                                .unwrap_or_default()
+                                .into(),
+                        }),
+                    };
+                }
+                if msg.msg_type == MSG_METHOD_CALL {
+                    self.handle_incoming(msg)?;
+                } else {
+                    self.deferred.push_back(msg);
+                }
+                continue;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(DbusError::Timeout);
+            }
+            let mut tmp = [0u8; 4096];
+            match self.transport.read_blocking_timeout(&mut tmp, rem) {
+                Ok(0) => return Err(DbusError::Disconnected),
+                Ok(n) => self.rx_buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(DbusError::Timeout),
+                Err(e) => return Err(DbusError::Io(e.to_string())),
+            }
+        }
+    }
+
+    fn drain_socket_nonblocking(&mut self) -> Result<(), DbusError> {
+        let mut tmp = [0u8; 4096];
+        for _ in 0..16 {
+            match self.transport.read_nonblocking(&mut tmp) {
+                Ok(0) => return Err(DbusError::Disconnected),
+                Ok(n) => self.rx_buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(DbusError::Io(e.to_string())),
+            }
+        }
+        while let Some(msg) = self.pop_buffered()? {
+            self.deferred.push_back(msg);
+        }
+        Ok(())
+    }
+
+    fn pop_buffered(&mut self) -> Result<Option<DbusMessage>, DbusError> {
+        let Some(total) = peek_message_len(&self.rx_buf)? else {
+            return Ok(None);
+        };
+        let frame: Vec<u8> = self.rx_buf.drain(..total).collect();
+        Ok(Some(decode_message(&frame)?))
+    }
+
+    fn handle_incoming(&mut self, msg: DbusMessage) -> Result<(), DbusError> {
+        match msg.msg_type {
+            MSG_METHOD_CALL => self.handle_agent_call(msg)?,
+            MSG_SIGNAL => self.handle_signal(msg),
+            MSG_METHOD_RETURN | MSG_ERROR => {
+                if let Some(rs) = msg.reply_serial {
+                    if let Some(call) = self.pending_async_calls.remove(&rs) {
+                        if msg.msg_type == MSG_ERROR {
+                            let err_name = msg.error_name.as_deref().unwrap_or("Error");
+                            let err_msg = msg
+                                .body
+                                .first()
+                                .and_then(DbusValue::as_str)
+                                .unwrap_or_default();
+                            eprintln!(
+                                "mzdd: bluez async {}({}) failed: {}: {}",
+                                call.member, call.address, err_name, err_msg
+                            );
+                            if call.member == "Connect" {
+                                self.pending_events.push_back(
+                                    BluezDbusEvent::DeviceConnectFailed {
+                                        address: call.address,
+                                        reason: format!("{err_name}: {err_msg}"),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_agent_call(&mut self, msg: DbusMessage) -> Result<(), DbusError> {
+        let iface = msg.interface.as_deref().unwrap_or_default();
+        let member = msg.member.as_deref().unwrap_or_default();
+        let path = msg.path.as_deref().unwrap_or_default();
+        let reply_body = if iface == DBUS_IFACE_PEER && member == "Ping" {
+            Some(vec![])
+        } else if path == BLUEZ_AGENT_PATH && (iface == BLUEZ_IFACE_AGENT || iface.is_empty()) {
+            let dev = msg.body.first().and_then(DbusValue::as_str).unwrap_or("");
+            match member {
+                "AuthorizeService" | "RequestAuthorization" | "RequestConfirmation" => {
+                    let uuid = (member == "AuthorizeService").then(|| {
+                        msg.body
+                            .get(1)
+                            .and_then(DbusValue::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    });
+                    if !dev.is_empty() {
+                        self.pending_trust_paths.push_back(dev.into());
+                        self.pending_events
+                            .push_back(BluezDbusEvent::AgentAuthorized {
+                                device_path: dev.into(),
+                                uuid,
+                            });
+                    }
+                    Some(vec![])
+                }
+                "RequestPinCode" => {
+                    if !dev.is_empty() {
+                        self.pending_trust_paths.push_back(dev.into());
+                    }
+                    Some(vec![DbusValue::String("0000".into())])
+                }
+                "RequestPasskey" => {
+                    if !dev.is_empty() {
+                        self.pending_trust_paths.push_back(dev.into());
+                    }
+                    Some(vec![DbusValue::Uint32(0)])
+                }
+                "DisplayPinCode" | "DisplayPasskey" => Some(vec![]),
+                "Cancel" => {
+                    self.pending_events
+                        .push_back(BluezDbusEvent::AgentCancelled);
+                    Some(vec![])
+                }
+                "Release" => {
+                    self.agent_registered = false;
+                    Some(vec![])
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if (msg.flags & FLAG_NO_REPLY_EXPECTED) == 0 {
+            let serial = self.alloc_serial();
+            let reply = match reply_body {
+                Some(body) => DbusMessage::reply(serial, msg.serial, msg.sender, None, body),
+                None => DbusMessage::reply(
+                    serial,
+                    msg.serial,
+                    msg.sender,
+                    Some("org.freedesktop.DBus.Error.UnknownMethod".into()),
+                    vec![DbusValue::String(member.into())],
+                ),
+            };
+            self.transport.write_all_bytes(&encode_message(&reply)?)?;
+        }
+        Ok(())
+    }
+
+    fn handle_signal(&mut self, msg: DbusMessage) {
+        let iface = msg.interface.as_deref().unwrap_or_default();
+        let member = msg.member.as_deref().unwrap_or_default();
+        match (iface, member) {
+            (DBUS_IFACE_OBJMGR, "InterfacesAdded") => {
+                if let (Some(p), Some(i)) = (
+                    msg.body.first().and_then(DbusValue::as_str),
+                    msg.body.get(1).and_then(DbusValue::as_dict),
+                ) {
+                    self.ingest_interfaces(p, i, true);
+                    self.emit_snapshot_diffs();
+                }
+            }
+            (DBUS_IFACE_OBJMGR, "InterfacesRemoved") => {
+                if let (Some(p), Some(rem)) = (
+                    msg.body.first().and_then(DbusValue::as_str),
+                    msg.body.get(1).and_then(DbusValue::as_array),
+                ) {
+                    for iv in rem {
+                        if iv.as_str() == Some(BLUEZ_IFACE_DEVICE) {
+                            self.devices.remove(p);
+                        } else if iv.as_str() == Some(BLUEZ_IFACE_ADAPTER)
+                            && self.adapter.as_ref().is_some_and(|a| a.path == p)
+                        {
+                            self.adapter = None;
+                            self.devices.clear();
+                        }
+                    }
+                    self.emit_snapshot_diffs();
+                }
+            }
+            (DBUS_IFACE_PROPS, "PropertiesChanged") => {
+                let (Some(p), Some(ci), Some(props)) = (
+                    msg.path.as_deref(),
+                    msg.body.first().and_then(DbusValue::as_str),
+                    msg.body.get(1).and_then(DbusValue::as_dict),
+                ) else {
+                    return;
+                };
+                if ci == BLUEZ_IFACE_ADAPTER {
+                    self.apply_adapter_props(p, props);
+                    self.emit_snapshot_diffs();
+                    self.emit_adapter_state_if_changed();
+                } else if ci == BLUEZ_IFACE_DEVICE {
+                    self.apply_device_props(p, props, true);
+                    self.emit_snapshot_diffs();
+                }
+            }
+            (DBUS_SERVICE, "NameOwnerChanged")
+                if msg.body.first().and_then(DbusValue::as_str) == Some(BLUEZ_SERVICE) =>
+            {
+                let online = !msg
+                    .body
+                    .get(2)
+                    .and_then(DbusValue::as_str)
+                    .unwrap_or("")
+                    .is_empty();
+                self.agent_registered = false;
+                self.pending_async_calls.clear();
+                if !online {
+                    self.adapter = None;
+                    self.devices.clear();
+                }
+                self.pending_events
+                    .push_back(BluezDbusEvent::BluezOwnerChanged { online });
+            }
+            _ => {}
+        }
+    }
+
+    fn ingest_interfaces(&mut self, path: &str, ifaces: &[(DbusValue, DbusValue)], live: bool) {
+        for (iv, pv) in ifaces {
+            if let (Some(iface), Some(props)) = (iv.as_str(), pv.as_dict()) {
+                match iface {
+                    BLUEZ_IFACE_ADAPTER
+                        if self.adapter.is_none()
+                            || self.adapter.as_ref().is_some_and(|a| a.path == path) =>
+                    {
+                        self.apply_adapter_props(path, props);
+                    }
+                    BLUEZ_IFACE_DEVICE => self.apply_device_props(path, props, live),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn apply_adapter_props(&mut self, path: &str, props: &[(DbusValue, DbusValue)]) {
+        let a = self.adapter.get_or_insert_with(|| BluezAdapterInfo {
+            path: path.into(),
+            address: String::new(),
+            alias: DEFAULT_BT_ADAPTER_NAME.into(),
+            powered: false,
+            discoverable: false,
+            pairable: false,
+        });
+        if a.path != path {
+            return;
+        }
+        for (k, v) in props {
+            match k.as_str() {
+                Some("Address") => {
+                    if let Some(s) = v.as_str() {
+                        a.address = s.to_ascii_uppercase();
+                    }
+                }
+                Some("Alias") => {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        a.alias = s.into();
+                    }
+                }
+                Some("Powered") => {
+                    if let Some(b) = v.as_bool() {
+                        a.powered = b;
+                    }
+                }
+                Some("Discoverable") => {
+                    if let Some(b) = v.as_bool() {
+                        a.discoverable = b;
+                        if b {
+                            self.discoverable_retry_at = None;
+                            self.discoverable_retries_used = 0;
+                        }
+                    }
+                }
+                Some("Pairable") => {
+                    if let Some(b) = v.as_bool() {
+                        a.pairable = b;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_device_props(&mut self, path: &str, props: &[(DbusValue, DbusValue)], live: bool) {
+        let e = self
+            .devices
+            .entry(path.into())
+            .or_insert_with(|| BluezDeviceInfo {
+                path: path.into(),
+                address: mac_from_device_path(path).unwrap_or_default(),
+                name: "Bluetooth Device".into(),
+                paired: false,
+                trusted: false,
+                connected: false,
+            });
+        let was_paired = e.paired;
+        let was_conn = e.connected;
+        let mut name_p = None;
+        let mut alias_p = None;
+        for (k, v) in props {
+            match k.as_str() {
+                Some("Address") => {
+                    if let Some(s) = v.as_str().filter(|s| is_valid_bt_mac(s)) {
+                        e.address = s.to_ascii_uppercase();
+                    }
+                }
+                Some("Name") => {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        name_p = Some(s.to_string());
+                    }
+                }
+                Some("Alias") => {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        alias_p = Some(s.to_string());
+                    }
+                }
+                Some("Paired") => {
+                    if let Some(b) = v.as_bool() {
+                        e.paired = b;
+                    }
+                }
+                Some("Trusted") => {
+                    if let Some(b) = v.as_bool() {
+                        e.trusted = b;
+                    }
+                }
+                Some("Connected") => {
+                    if let Some(b) = v.as_bool() {
+                        e.connected = b;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(n) = name_p {
+            e.name = n;
+        } else if let Some(a) = alias_p {
+            if e.name == "Bluetooth Device" || !is_valid_bt_mac(&a.replace('-', ":")) {
+                e.name = a;
+            }
+        }
+        let newly_paired = live && !was_paired && e.paired && !e.trusted;
+        let conn_changed = live && was_conn != e.connected;
+        let addr = e.address.clone();
+        let conn = e.connected;
+        if newly_paired {
+            self.pending_trust_paths.push_back(path.into());
+        }
+        if conn_changed && is_valid_bt_mac(&addr) {
+            self.pending_events
+                .push_back(BluezDbusEvent::DeviceConnectedChanged {
+                    address: addr,
+                    connected: conn,
+                });
+        }
+    }
+
+    fn emit_adapter_state_if_changed(&mut self) {
+        if let Some(ref a) = self.adapter {
+            // Suppress transient discoverable=false while a 5x 500 ms WL1285Q retry is pending.
+            if self.desired_discoverable && self.discoverable_retry_at.is_some() && !a.discoverable
+            {
+                return;
+            }
+            let state = (a.discoverable, a.pairable);
+            if self.last_emitted_adapter_state != Some(state) {
+                self.last_emitted_adapter_state = Some(state);
+                self.pending_events
+                    .push_back(BluezDbusEvent::AdapterStateChanged {
+                        discoverable: state.0,
+                        pairable: state.1,
+                    });
+            }
+        }
+    }
+
+    fn emit_snapshot_diffs(&mut self) {
+        if let Some(ref a) = self.adapter {
+            if self.last_emitted_alias.as_deref() != Some(a.alias.as_str()) {
+                self.last_emitted_alias = Some(a.alias.clone());
+                self.pending_events
+                    .push_back(BluezDbusEvent::AdapterAliasChanged(a.alias.clone()));
+            }
+        }
+        let paired = self.paired_devices();
+        if self.last_emitted_paired.as_ref() != Some(&paired) {
+            self.last_emitted_paired = Some(paired.clone());
+            self.pending_events
+                .push_back(BluezDbusEvent::PairedDevicesChanged(paired));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pv(k: &str, v: DbusValue) -> (DbusValue, DbusValue) {
+        (DbusValue::String(k.into()), DbusValue::Variant(Box::new(v)))
+    }
+
+    fn dict_sv(e: Vec<(DbusValue, DbusValue)>) -> DbusValue {
+        DbusValue::Dict("s".into(), "v".into(), e)
+    }
+
+    fn obj_entry(
+        path: &str,
+        iface: &str,
+        props: Vec<(DbusValue, DbusValue)>,
+    ) -> (DbusValue, DbusValue) {
+        (
+            DbusValue::ObjectPath(path.into()),
+            DbusValue::Dict(
+                "s".into(),
+                "a{sv}".into(),
+                vec![(DbusValue::String(iface.into()), dict_sv(props))],
+            ),
+        )
+    }
+
+    fn dev_info(mac: &str, name: &str, paired: bool, trusted: bool) -> BluezDeviceInfo {
+        BluezDeviceInfo {
+            path: device_object_path("/org/bluez/hci0", mac).unwrap(),
+            address: mac.into(),
+            name: name.into(),
+            paired,
+            trusted,
+            connected: false,
+        }
+    }
+
+    struct MockDbusTransport {
+        sasl_done: bool,
+        in_buf: Vec<u8>,
+        out_buf: VecDeque<u8>,
+        disconnected: bool,
+        next_serial: u32,
+        powered: bool,
+        alias: String,
+        discoverable: bool,
+        discoverable_timeout: u32,
+        pairable: bool,
+        discovering: bool,
+        agent: Option<(String, String)>,
+        default_agent: Option<String>,
+        devices: BTreeMap<String, BluezDeviceInfo>,
+        fail_discoverable_times: u32,
+        fail_connect: bool,
+        agent_replies: Vec<u32>,
+    }
+
+    impl MockDbusTransport {
+        fn new(initial: Vec<BluezDeviceInfo>) -> Self {
+            Self {
+                sasl_done: false,
+                in_buf: Vec::new(),
+                out_buf: VecDeque::new(),
+                disconnected: false,
+                next_serial: 100,
+                powered: false,
+                alias: "BlueZ 5.66".into(),
+                discoverable: false,
+                discoverable_timeout: 180,
+                pairable: false,
+                discovering: false,
+                agent: None,
+                default_agent: None,
+                devices: initial.into_iter().map(|d| (d.path.clone(), d)).collect(),
+                fail_discoverable_times: 0,
+                fail_connect: false,
+                agent_replies: Vec::new(),
+            }
+        }
+
+        fn alloc(&mut self) -> u32 {
+            let s = self.next_serial;
+            self.next_serial += 1;
+            s
+        }
+
+        fn push(&mut self, msg: DbusMessage) {
+            self.out_buf.extend(encode_message(&msg).unwrap());
+        }
+
+        fn reply(&mut self, rs: u32, err: Option<&str>, body: Vec<DbusValue>) {
+            let s = self.alloc();
+            self.push(DbusMessage::reply(
+                s,
+                rs,
+                Some(":1.42".into()),
+                err.map(str::to_string),
+                body,
+            ));
+        }
+
+        fn emit_signal(&mut self, path: &str, iface: &str, member: &str, body: Vec<DbusValue>) {
+            let s = self.alloc();
+            self.push(DbusMessage {
+                msg_type: MSG_SIGNAL,
+                serial: s,
+                path: Some(path.into()),
+                interface: Some(iface.into()),
+                member: Some(member.into()),
+                body,
+                ..DbusMessage::default()
+            });
+        }
+
+        fn invoke_agent(&mut self, member: &str, body: Vec<DbusValue>) -> u32 {
+            let s = self.alloc();
+            self.push(DbusMessage::call(
+                s,
+                ":1.42",
+                BLUEZ_AGENT_PATH,
+                BLUEZ_IFACE_AGENT,
+                member,
+                body,
+            ));
+            s
+        }
+
+        fn managed_objects(&self) -> DbusValue {
+            let mut objs = vec![obj_entry(
+                "/org/bluez/hci0",
+                BLUEZ_IFACE_ADAPTER,
+                vec![
+                    pv("Address", DbusValue::String("02:00:00:00:00:01".into())),
+                    pv("Alias", DbusValue::String(self.alias.clone())),
+                    pv("Powered", DbusValue::Bool(self.powered)),
+                    pv("Discoverable", DbusValue::Bool(self.discoverable)),
+                    pv("Pairable", DbusValue::Bool(self.pairable)),
+                    pv("UUIDs", DbusValue::Array("s".into(), vec![])),
+                ],
+            )];
+            for d in self.devices.values() {
+                objs.push(obj_entry(
+                    &d.path,
+                    BLUEZ_IFACE_DEVICE,
+                    vec![
+                        pv("Address", DbusValue::String(d.address.clone())),
+                        pv("Name", DbusValue::String(d.name.clone())),
+                        pv("Paired", DbusValue::Bool(d.paired)),
+                        pv("Trusted", DbusValue::Bool(d.trusted)),
+                        pv("Connected", DbusValue::Bool(d.connected)),
+                    ],
+                ));
+            }
+            DbusValue::Dict("o".into(), "a{sa{sv}}".into(), objs)
+        }
+
+        fn process(&mut self) {
+            while let Ok(Some(total)) = peek_message_len(&self.in_buf) {
+                let frame: Vec<u8> = self.in_buf.drain(..total).collect();
+                let msg = decode_message(&frame).expect("valid client dbus frame");
+                if msg.msg_type == MSG_METHOD_RETURN {
+                    if let Some(rs) = msg.reply_serial {
+                        self.agent_replies.push(rs);
+                    }
+                    continue;
+                }
+                if msg.msg_type != MSG_METHOD_CALL {
+                    continue;
+                }
+                let iface = msg.interface.as_deref().unwrap_or("");
+                let member = msg.member.as_deref().unwrap_or("");
+                let path = msg.path.as_deref().unwrap_or("");
+                match (iface, member) {
+                    (DBUS_SERVICE, "Hello") => {
+                        self.reply(msg.serial, None, vec![DbusValue::String(":1.42".into())]);
+                    }
+                    (DBUS_SERVICE, "AddMatch") => self.reply(msg.serial, None, vec![]),
+                    (DBUS_IFACE_OBJMGR, "GetManagedObjects") => {
+                        let o = self.managed_objects();
+                        self.reply(msg.serial, None, vec![o]);
+                    }
+                    (BLUEZ_IFACE_AGENT_MGR, "RegisterAgent") => {
+                        self.agent = Some((
+                            msg.body[0].as_str().unwrap().into(),
+                            msg.body[1].as_str().unwrap().into(),
+                        ));
+                        self.reply(msg.serial, None, vec![]);
+                    }
+                    (BLUEZ_IFACE_AGENT_MGR, "RequestDefaultAgent") => {
+                        self.default_agent = msg.body[0].as_str().map(str::to_string);
+                        self.reply(msg.serial, None, vec![]);
+                    }
+                    (DBUS_IFACE_PROPS, "Set") => {
+                        let ti = msg.body[0].as_str().unwrap_or("");
+                        let prop = msg.body[1].as_str().unwrap_or("");
+                        let val = &msg.body[2];
+                        if ti == BLUEZ_IFACE_ADAPTER {
+                            match prop {
+                                "Powered" => self.powered = val.as_bool().unwrap(),
+                                "Alias" => self.alias = val.as_str().unwrap().into(),
+                                "Pairable" => self.pairable = val.as_bool().unwrap(),
+                                "DiscoverableTimeout" => {
+                                    self.discoverable_timeout = val.as_u32().unwrap();
+                                }
+                                "Discoverable" => {
+                                    let want = val.as_bool().unwrap();
+                                    if want && self.fail_discoverable_times > 0 {
+                                        self.fail_discoverable_times -= 1;
+                                        self.reply(
+                                            msg.serial,
+                                            Some("org.bluez.Error.Failed"),
+                                            vec![DbusValue::String(
+                                                "Invalid Parameters (0x0d)".into(),
+                                            )],
+                                        );
+                                        continue;
+                                    }
+                                    self.discoverable = want;
+                                }
+                                _ => {}
+                            }
+                        } else if ti == BLUEZ_IFACE_DEVICE && prop == "Trusted" {
+                            if let Some(d) = self.devices.get_mut(path) {
+                                d.trusted = val.as_bool().unwrap();
+                            }
+                        }
+                        self.reply(msg.serial, None, vec![]);
+                    }
+                    (BLUEZ_IFACE_ADAPTER, "StartDiscovery") => {
+                        self.discovering = true;
+                        self.reply(msg.serial, None, vec![]);
+                    }
+                    (BLUEZ_IFACE_ADAPTER, "StopDiscovery") => {
+                        self.discovering = false;
+                        self.reply(msg.serial, None, vec![]);
+                    }
+                    (BLUEZ_IFACE_ADAPTER, "RemoveDevice") => {
+                        let target = msg.body[0].as_str().unwrap().to_string();
+                        self.devices.remove(&target);
+                        self.reply(msg.serial, None, vec![]);
+                        self.emit_signal(
+                            "/",
+                            DBUS_IFACE_OBJMGR,
+                            "InterfacesRemoved",
+                            vec![
+                                DbusValue::ObjectPath(target),
+                                DbusValue::Array(
+                                    "s".into(),
+                                    vec![DbusValue::String(BLUEZ_IFACE_DEVICE.into())],
+                                ),
+                            ],
+                        );
+                    }
+                    (BLUEZ_IFACE_DEVICE, "Connect") | (BLUEZ_IFACE_DEVICE, "Disconnect") => {
+                        let conn = member == "Connect";
+                        if conn && self.fail_connect {
+                            self.reply(
+                                msg.serial,
+                                Some("org.bluez.Error.Failed"),
+                                vec![DbusValue::String("Host is down".into())],
+                            );
+                            continue;
+                        }
+                        if let Some(d) = self.devices.get_mut(path) {
+                            d.connected = conn;
+                        }
+                        self.reply(msg.serial, None, vec![]);
+                        self.emit_signal(
+                            path,
+                            DBUS_IFACE_PROPS,
+                            "PropertiesChanged",
+                            vec![
+                                DbusValue::String(BLUEZ_IFACE_DEVICE.into()),
+                                dict_sv(vec![pv("Connected", DbusValue::Bool(conn))]),
+                                DbusValue::Array("s".into(), vec![]),
+                            ],
+                        );
+                    }
+                    (BLUEZ_IFACE_DEVICE, "Pair") => {
+                        if let Some(d) = self.devices.get_mut(path) {
+                            d.paired = true;
+                        }
+                        self.reply(msg.serial, None, vec![]);
+                    }
+                    _ => self.reply(
+                        msg.serial,
+                        Some("org.freedesktop.DBus.Error.UnknownMethod"),
+                        vec![DbusValue::String(member.into())],
+                    ),
+                }
+            }
+        }
+    }
+
+    impl DbusTransport for MockDbusTransport {
+        fn write_all_bytes(&mut self, data: &[u8]) -> Result<(), DbusError> {
+            if self.disconnected {
+                return Err(DbusError::Disconnected);
+            }
+            self.in_buf.extend_from_slice(data);
+            if !self.sasl_done {
+                while let Some(pos) = self.in_buf.windows(2).position(|w| w == b"\r\n") {
+                    let line = String::from_utf8_lossy(&self.in_buf[..pos]).to_string();
+                    self.in_buf.drain(..pos + 2);
+                    if line.contains("AUTH EXTERNAL") {
+                        self.out_buf
+                            .extend(b"OK 0123456789abcdef0123456789abcdef\r\n");
+                    } else if line == "BEGIN" {
+                        self.sasl_done = true;
+                        break;
+                    }
+                }
+            }
+            if self.sasl_done {
+                self.process();
+            }
+            Ok(())
+        }
+
+        fn read_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.out_buf.is_empty() {
+                return if self.disconnected {
+                    Ok(0)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::WouldBlock, "empty"))
+                };
+            }
+            let n = buf.len().min(self.out_buf.len());
+            for slot in &mut buf[..n] {
+                *slot = self.out_buf.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+
+        fn read_blocking_timeout(&mut self, buf: &mut [u8], _: Duration) -> io::Result<usize> {
+            self.read_nonblocking(buf)
+        }
+    }
+
+    #[test]
+    fn dbus_wire_codec_roundtrips_nested_object_manager_and_empty_containers() {
+        let msg = DbusMessage::reply(
+            7,
+            3,
+            Some(":1.4".into()),
+            None,
+            vec![DbusValue::Dict(
+                "o".into(),
+                "a{sa{sv}}".into(),
+                vec![obj_entry(
+                    "/org/bluez/hci0",
+                    BLUEZ_IFACE_ADAPTER,
+                    vec![
+                        pv("EmptyBytes", DbusValue::Array("y".into(), vec![])),
+                        pv("EmptyDict", DbusValue::Dict("q".into(), "v".into(), vec![])),
+                        pv("Powered", DbusValue::Bool(true)),
+                        pv("Class", DbusValue::Uint32(0x2c0408)),
+                    ],
+                )],
+            )],
+        );
+        let decoded = decode_message(&encode_message(&msg).unwrap()).unwrap();
+        assert_eq!(
+            (decoded.serial, decoded.reply_serial, decoded.body),
+            (7, Some(3), msg.body)
+        );
+        assert_eq!(
+            device_object_path("/org/bluez/hci0", "02:aa:bb:cc:dd:ee").as_deref(),
+            Some("/org/bluez/hci0/dev_02_AA_BB_CC_DD_EE")
+        );
+        assert_eq!(device_object_path("/org/bluez/hci0", "not-a-mac"), None);
+        assert_eq!(
+            mac_from_device_path("/org/bluez/hci0/dev_02_11_22_33_44_55").as_deref(),
+            Some("02:11:22:33:44:55")
+        );
+    }
+
+    #[test]
+    fn dbus_boot_power_on_agent_registration_paired_discovery_and_headless_authorize() {
+        let mut client = BluezDbusClient::from_transport(
+            MockDbusTransport::new(vec![
+                dev_info("02:00:00:00:00:11", "Test Phone A", true, true),
+                dev_info("02:00:00:00:00:99", "Unpaired Nearby", false, false),
+            ]),
+            0,
+        )
+        .unwrap();
+        assert_eq!(client.unique_name(), ":1.42");
+        assert!(client.bootstrap_bluez("Mazda Greenlight").unwrap() && client.agent_registered());
+        assert!(client.transport.powered && client.transport.alias == "Mazda Greenlight");
+        assert_eq!(
+            client.transport.agent,
+            Some((BLUEZ_AGENT_PATH.into(), BLUEZ_AGENT_CAPABILITY.into()))
+        );
+        assert_eq!(
+            client.transport.default_agent.as_deref(),
+            Some(BLUEZ_AGENT_PATH)
+        );
+        assert_eq!(
+            client.paired_devices(),
+            vec![BluetoothDevice {
+                address: "02:00:00:00:00:11".into(),
+                name: "Test Phone A".into(),
+                connected: false,
+                connecting: false,
+            }]
+        );
+
+        let new_dev = dev_info("02:00:00:00:00:33", "Test Phone C", false, false);
+        client
+            .transport_mut()
+            .devices
+            .insert(new_dev.path.clone(), new_dev.clone());
+        let auth_serial = client.transport_mut().invoke_agent(
+            "AuthorizeService",
+            vec![
+                DbusValue::ObjectPath(new_dev.path.clone()),
+                DbusValue::String("00000000-deca-fade-deca-deafdecacaff".into()),
+            ],
+        );
+        assert!(client
+            .poll()
+            .unwrap()
+            .contains(&BluezDbusEvent::AgentAuthorized {
+                device_path: new_dev.path.clone(),
+                uuid: Some("00000000-deca-fade-deca-deafdecacaff".into()),
+            }));
+        assert!(
+            client.transport.agent_replies.contains(&auth_serial)
+                && client.transport.devices[&new_dev.path].trusted
+        );
+
+        client.pair_device("02:00:00:00:00:33").unwrap();
+        assert!(client.transport.devices[&new_dev.path].paired);
+        client.start_discovery().unwrap();
+        assert!(client.transport.discovering);
+        client.stop_discovery().unwrap();
+        assert!(!client.transport.discovering);
+    }
+
+    #[test]
+    fn dbus_multi_phone_switch_forget_connect_failure_and_discoverable_retry() {
+        let mut mock = MockDbusTransport::new(vec![
+            dev_info("02:00:00:00:00:11", "Test Phone A", true, true),
+            dev_info("02:00:00:00:00:22", "Test Phone B", true, true),
+        ]);
+        mock.fail_discoverable_times = 1;
+        let mut client = BluezDbusClient::from_transport(mock, 0).unwrap();
+        assert!(client.bootstrap_bluez("Mazda Connect").unwrap());
+
+        client.set_discoverable(true, 120).unwrap();
+        assert!(!client.transport.discoverable);
+        client.discoverable_retry_at = Instant::now().checked_sub(Duration::from_millis(1));
+        let _ = client.poll().unwrap();
+        assert!(client.transport.discoverable && client.transport.discoverable_timeout == 120);
+        client.set_discoverable(false, 0).unwrap();
+        assert!(!client.transport.discoverable);
+
+        client.connect_device("02:00:00:00:00:11").unwrap();
+        let evs = client.poll().unwrap();
+        assert!(evs.contains(&BluezDbusEvent::DeviceConnectedChanged {
+            address: "02:00:00:00:00:11".into(),
+            connected: true,
+        }));
+        client.disconnect_device("02:00:00:00:00:11").unwrap();
+        client.connect_device("02:00:00:00:00:22").unwrap();
+        assert!(client
+            .poll()
+            .unwrap()
+            .contains(&BluezDbusEvent::DeviceConnectedChanged {
+                address: "02:00:00:00:00:22".into(),
+                connected: true,
+            }));
+        assert!(!client.transport.devices["/org/bluez/hci0/dev_02_00_00_00_00_11"].connected);
+        assert!(client.transport.devices["/org/bluez/hci0/dev_02_00_00_00_00_22"].connected);
+
+        // Async Connect failure emits DeviceConnectFailed so UI clears connecting spinner.
+        client.transport_mut().fail_connect = true;
+        client.connect_device("02:00:00:00:00:11").unwrap();
+        let fail_evs = client.poll().unwrap();
+        assert!(fail_evs.iter().any(|e| matches!(
+            e,
+            BluezDbusEvent::DeviceConnectFailed { address, .. } if address == "02:00:00:00:00:11"
+        )));
+
+        client.forget_device("02:00:00:00:00:11").unwrap();
+        assert_eq!(client.paired_devices().len(), 1);
+        assert_eq!(client.paired_devices()[0].address, "02:00:00:00:00:22");
+        assert!(!client
+            .transport
+            .devices
+            .contains_key("/org/bluez/hci0/dev_02_00_00_00_00_11"));
+        assert!(
+            client.forget_device("02:00:00:00:00:11\nremove").is_err()
+                && client.connect_device("not-a-mac").is_err()
+        );
+    }
+
+    #[test]
+    fn dbus_disconnect_and_bluetoothd_restart_recovery() {
+        let mut client = BluezDbusClient::from_transport(
+            MockDbusTransport::new(vec![dev_info(
+                "02:00:00:00:00:11",
+                "Test Phone A",
+                true,
+                true,
+            )]),
+            0,
+        )
+        .unwrap();
+        assert!(client.bootstrap_bluez("Mazda Greenlight").unwrap());
+
+        client.transport_mut().emit_signal(
+            DBUS_PATH,
+            DBUS_SERVICE,
+            "NameOwnerChanged",
+            vec![
+                DbusValue::String(BLUEZ_SERVICE.into()),
+                DbusValue::String(":1.2".into()),
+                DbusValue::String(String::new()),
+            ],
+        );
+        assert!(client
+            .poll()
+            .unwrap()
+            .contains(&BluezDbusEvent::BluezOwnerChanged { online: false }));
+        assert!(!client.agent_registered() && client.adapter().is_none());
+
+        client.transport_mut().powered = false;
+        client.transport_mut().agent = None;
+        client.transport_mut().emit_signal(
+            DBUS_PATH,
+            DBUS_SERVICE,
+            "NameOwnerChanged",
+            vec![
+                DbusValue::String(BLUEZ_SERVICE.into()),
+                DbusValue::String(String::new()),
+                DbusValue::String(":1.9".into()),
+            ],
+        );
+        assert!(client
+            .poll()
+            .unwrap()
+            .contains(&BluezDbusEvent::BluezOwnerChanged { online: true }));
+        assert!(
+            client.bootstrap_bluez("Mazda Greenlight").unwrap()
+                && client.agent_registered()
+                && client.transport.powered
+                && client.transport.alias == "Mazda Greenlight"
+        );
+        assert_eq!(client.paired_devices().len(), 1);
+
+        client.transport_mut().disconnected = true;
+        assert!(client.poll().unwrap_err().is_transport_fatal());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dbus_live_daemon_wire_interop_when_installed() {
+        if !Path::new("/usr/bin/dbus-daemon").exists() {
+            return;
+        }
+        struct ChildGuard(Option<std::process::Child>, std::path::PathBuf);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                let _ = std::fs::remove_file(&self.1);
+            }
+        }
+        let sock = std::env::temp_dir().join(format!("mzd_dbus_wire_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let child = std::process::Command::new("/usr/bin/dbus-daemon")
+            .args([
+                "--session",
+                &format!("--address=unix:path={}", sock.display()),
+                "--nofork",
+                "--nopidfile",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn dbus-daemon");
+        let mut guard = ChildGuard(Some(child), sock.clone());
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let transport = UnixDbusTransport::connect_path(&sock).expect("connect real dbus-daemon");
+        let mut client = BluezDbusClient::from_transport(transport, unsafe { libc::geteuid() })
+            .expect("SASL EXTERNAL + Hello + 5x AddMatch against real dbus-daemon");
+        assert!(
+            client.unique_name().starts_with(":1."),
+            "unique={}",
+            client.unique_name()
+        );
+        let names = client
+            .call_sync(DBUS_SERVICE, DBUS_PATH, DBUS_SERVICE, "ListNames", vec![])
+            .expect("ListNames against real dbus-daemon");
+        assert!(names[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(DBUS_SERVICE)));
+        let err = client.refresh_managed_objects().unwrap_err();
+        assert!(
+            matches!(err, DbusError::Remote { .. }),
+            "expected real D-Bus Remote error, got {err:?}"
+        );
+        if let Some(mut c) = guard.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert!(client.poll().unwrap_err().is_transport_fatal());
+    }
+}

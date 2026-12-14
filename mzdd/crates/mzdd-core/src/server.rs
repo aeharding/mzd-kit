@@ -702,6 +702,7 @@ pub fn merge_step(dst: &mut EngineStepOutput, mut src: EngineStepOutput) {
     dst.unicast_events.append(&mut src.unicast_events);
     dst.input_events.append(&mut src.input_events);
     dst.bus_tx.append(&mut src.bus_tx);
+    dst.bt_commands.append(&mut src.bt_commands);
     if src.audio_hw.is_some() {
         dst.audio_hw = src.audio_hw;
     }

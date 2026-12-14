@@ -12,11 +12,14 @@
 //!    `mzd-drm-failover`) waking the persistent 1-syscall `epoll` reactor via `eventfd`.
 //! 4. `0x0F00 CmdSimInject` ALWAYS fails closed with `AckStatus::Unsupported`.
 
+mod bluez_dbus;
 mod boot_prompt;
+mod bt_worker;
 mod drm_failover;
 mod usb_probe;
 
 use boot_prompt::{detect_installed_os_name, BootPromptHost};
+use bt_worker::resolve_bt_adapter_name;
 use drm_failover::{CamDemandDriver, DrmFailoverController};
 use mzd_hal_mazda_gen1::vip::{encode_hw_command, VipLinkState, VipMessage};
 use mzd_hal_mazda_gen1::vip_capture::{
@@ -28,7 +31,8 @@ use mzd_protocol::{
     ENV_DRM_DEVICE, ENV_GUEST_DIR,
 };
 use mzdd_core::engine::{
-    BootPromptOutcome, DrmFailoverMode, EngineConfig, MzdCoreEngine, UsbUpdateRequest,
+    BootPromptOutcome, BtBackendUpdate, DrmFailoverMode, EngineConfig, MzdCoreEngine,
+    UsbUpdateRequest,
 };
 use mzdd_core::power::{
     verify_stock_backup, PowerConfig, DEFAULT_STOCK_BACKUP_PATH, PREWAKE_DEFAULT_HOLD_MS,
@@ -120,6 +124,7 @@ enum HwEvent {
     LvdsTouch(MzdInputEvent),
     RdsGroups(Vec<RdsRawGroup>),
     UsbBundleChanged(Option<Box<VerifiedUsbBundle>>),
+    BtUpdate(BtBackendUpdate),
 }
 
 struct CliArgs {
@@ -131,6 +136,7 @@ struct CliArgs {
     region: VehicleRegion,
     stock_backup: PathBuf,
     vip_capture: Option<VipCaptureConfig>,
+    bt_adapter_name: String,
 }
 
 fn build_vip_capture_config(
@@ -225,6 +231,7 @@ fn parse_args() -> CliArgs {
     let mut vip_capture_throttle_ms = std::env::var("MZD_VIP_CAPTURE_THROTTLE_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok());
+    let mut bt_name_cli: Option<String> = None;
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -285,6 +292,13 @@ fn parse_args() -> CliArgs {
                     }
                 }
             }
+            "--bt-name" => {
+                if let Some(v) = it.next() {
+                    if !v.trim().is_empty() {
+                        bt_name_cli = Some(v);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -300,6 +314,7 @@ fn parse_args() -> CliArgs {
         vip_capture_max_bytes,
         vip_capture_throttle_ms,
     );
+    let bt_adapter_name = resolve_bt_adapter_name(bt_name_cli.as_deref());
 
     CliArgs {
         run_dir,
@@ -310,6 +325,7 @@ fn parse_args() -> CliArgs {
         region,
         stock_backup,
         vip_capture,
+        bt_adapter_name,
     }
 }
 
@@ -794,6 +810,7 @@ fn main() {
         || std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| cmdline_requests_skip_menu(&c));
     let cfg = EngineConfig {
         board_id: "mazda-gen1-cmu".to_string(),
+        bt_adapter_name: cli.bt_adapter_name.clone(),
         bose_amp: cli.bose_amp,
         has_backup_camera: true,
         has_hud: false,
@@ -845,6 +862,25 @@ fn main() {
     // Step 3: spawn lean Linux hardware worker threads
     #[cfg(target_os = "linux")]
     let alsa_worker = mzd_hal_mazda_gen1::linux_hw::AsyncAlsaWorker::spawn();
+
+    #[cfg(target_os = "linux")]
+    let stop_bt = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let (bt_worker, bt_thread) = {
+        let inbox_bt = Arc::clone(&hw_inbox);
+        let wake_bt = wake.clone();
+        match bt_worker::linux::spawn_bt_worker(
+            cli.bt_adapter_name.clone(),
+            Arc::clone(&stop_bt),
+            move |update| push_hw_event(&inbox_bt, &wake_bt, HwEvent::BtUpdate(update)),
+        ) {
+            Ok((handle, thread)) => (Some(handle), Some(thread)),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-bt worker: {e}");
+                (None, None)
+            }
+        }
+    };
 
     #[cfg(target_os = "linux")]
     let mut worker_handles = spawn_linux_workers(LinuxWorkerArgs {
@@ -944,6 +980,9 @@ fn main() {
                             .on_usb_bundle_changed(verified.map(|v| v.info), now_ms),
                     );
                 }
+                HwEvent::BtUpdate(update) => {
+                    merge_step(&mut agg, server.engine.on_bt_backend_update(update, now_ms));
+                }
             }
         }
 
@@ -983,6 +1022,16 @@ fn main() {
         #[cfg(target_os = "linux")]
         if let Some(hw) = agg.audio_hw {
             alsa_worker.submit(hw);
+        }
+        #[cfg(target_os = "linux")]
+        if !agg.bt_commands.is_empty() {
+            if let Some(ref bt) = bt_worker {
+                for cmd in agg.bt_commands.drain(..) {
+                    bt.submit(cmd);
+                }
+            } else {
+                agg.bt_commands.clear();
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(wifi_priority) = agg.radio_coex_wifi_priority.take() {
@@ -1092,12 +1141,33 @@ fn main() {
 
     stop_workers.store(true, Ordering::Release);
     #[cfg(target_os = "linux")]
-    for h in worker_handles {
-        let _ = h.join();
+    {
+        stop_bt.store(true, Ordering::Release);
+        drop(bt_worker);
+        if let Some(h) = bt_thread {
+            let _ = h.join();
+        }
+        for h in worker_handles {
+            let _ = h.join();
+        }
     }
     let _ = cam_demand.sync(false);
     boot_prompt.preempt_now();
     drm_failover.stop();
+}
+
+#[cfg(target_os = "linux")]
+fn push_hw_event(
+    q: &Arc<Mutex<VecDeque<HwEvent>>>,
+    w: &mzdd_core::server::WakeupHandle,
+    ev: HwEvent,
+) {
+    if let Ok(mut g) = q.lock() {
+        if g.len() < 256 {
+            g.push_back(ev);
+        }
+    }
+    w.wake();
 }
 
 #[cfg(target_os = "linux")]
