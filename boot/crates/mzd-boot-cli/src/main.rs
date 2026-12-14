@@ -1615,10 +1615,34 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                     watch_removed_dev: outcome_usb_dev,
                     skip_initial_screen_override: true,
                 };
-                if let Err(done_err) = run_standalone_menu(&mut done_state, &done_cfg, |_| Ok(())) {
-                    eprintln!("MZD_BOOT_COMPLETE_SCREEN_WARN: {done_err}");
+                match run_standalone_menu(&mut done_state, &done_cfg, |_| Ok(())) {
+                    Ok(done_outcome) => match resolve_post_swap_complete_step(&done_outcome.action)
+                    {
+                        PostSwapCompleteStep::Restart => {
+                            return execute_standalone_menu_action(
+                                MenuAction::Restart,
+                                &installed_base_name,
+                                boot_state_path.as_deref(),
+                                &effective_stock_toob,
+                                &carrier_bin,
+                                &option_a2_bin,
+                                None,
+                                None,
+                            );
+                        }
+                        PostSwapCompleteStep::Preempted => {
+                            return Ok(CmdResult {
+                                code: ExitCode::from(12),
+                                output: "MENU_ACTION: preempted".to_string(),
+                            });
+                        }
+                        PostSwapCompleteStep::ReturnSwapOk => return Ok(cmd_res),
+                    },
+                    Err(done_err) => {
+                        eprintln!("MZD_BOOT_COMPLETE_SCREEN_WARN: {done_err}");
+                        return Ok(cmd_res);
+                    }
                 }
-                return Ok(cmd_res);
             }
             Ok(cmd_res) => return Ok(cmd_res),
             Err(err_msg) => {
@@ -1638,6 +1662,21 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
                 cfg.skip_initial_screen_override = true;
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostSwapCompleteStep {
+    Restart,
+    Preempted,
+    ReturnSwapOk,
+}
+
+fn resolve_post_swap_complete_step(done_action: &MenuAction) -> PostSwapCompleteStep {
+    match done_action {
+        MenuAction::Restart => PostSwapCompleteStep::Restart,
+        MenuAction::Preempted => PostSwapCompleteStep::Preempted,
+        _ => PostSwapCompleteStep::ReturnSwapOk,
     }
 }
 
@@ -2645,13 +2684,28 @@ fn run_boot_state(args: &[String]) -> Result<CmdResult, String> {
                     meta,
                 } => {
                     let label = meta.display_label();
+                    let os_id = meta.os_id.as_deref().unwrap_or("");
+                    let os_ver = meta.os_version.as_deref().unwrap_or("");
+                    let rf_tar_sha = meta.rootfs_tar_sha256.as_deref().unwrap_or("");
                     let k = meta.kernel_relpath.as_deref().unwrap_or("");
                     let d = meta.dtb_relpath.as_deref().unwrap_or("");
                     let ir = meta.initramfs_relpath.as_deref().unwrap_or("");
                     let cl = meta.cmdline.as_deref().unwrap_or("");
                     if json {
+                        let os_id_json = match &meta.os_id {
+                            Some(s) => format!("\"{}\"", json_escape(s)),
+                            None => "null".to_string(),
+                        };
+                        let os_ver_json = match &meta.os_version {
+                            Some(s) => format!("\"{}\"", json_escape(s)),
+                            None => "null".to_string(),
+                        };
+                        let rf_sha_json = match &meta.rootfs_tar_sha256 {
+                            Some(s) => format!("\"{}\"", json_escape(s)),
+                            None => "null".to_string(),
+                        };
                         format!(
-                            "{{\"action\": \"boot_slot\", \"slot\": \"{}\", \"boot_mode\": \"{}\", \"rootfs_dir\": \"{}\", \"os_label\": \"{}\", \"attempt\": {attempt}, \"max_attempts\": {max_attempts}}}",
+                            "{{\"action\": \"boot_slot\", \"slot\": \"{}\", \"boot_mode\": \"{}\", \"rootfs_dir\": \"{}\", \"os_id\": {os_id_json}, \"os_version\": {os_ver_json}, \"rootfs_tar_sha256\": {rf_sha_json}, \"os_label\": \"{}\", \"attempt\": {attempt}, \"max_attempts\": {max_attempts}}}",
                             slot.as_str(),
                             meta.boot_mode.as_str(),
                             json_escape(&meta.rootfs_dir),
@@ -2663,6 +2717,9 @@ fn run_boot_state(args: &[String]) -> Result<CmdResult, String> {
                             format!("SLOT={}", slot.as_str()),
                             format!("BOOT_MODE={}", meta.boot_mode.as_str()),
                             format!("ROOTFS_DIR={}", meta.rootfs_dir),
+                            format!("OS_ID={os_id}"),
+                            format!("OS_VERSION={os_ver}"),
+                            format!("ROOTFS_TAR_SHA256={rf_tar_sha}"),
                             format!("OS_LABEL={label}"),
                             format!("ATTEMPT={attempt}"),
                             format!("MAX_ATTEMPTS={max_attempts}"),
@@ -2682,13 +2739,28 @@ fn run_boot_state(args: &[String]) -> Result<CmdResult, String> {
                     meta,
                 } => {
                     let label = meta.display_label();
+                    let os_id = meta.os_id.as_deref().unwrap_or("");
+                    let os_ver = meta.os_version.as_deref().unwrap_or("");
+                    let rf_tar_sha = meta.rootfs_tar_sha256.as_deref().unwrap_or("");
                     let k = meta.kernel_relpath.as_deref().unwrap_or("");
                     let d = meta.dtb_relpath.as_deref().unwrap_or("");
                     let ir = meta.initramfs_relpath.as_deref().unwrap_or("");
                     let cl = meta.cmdline.as_deref().unwrap_or("");
                     if json {
+                        let os_id_json = match &meta.os_id {
+                            Some(s) => format!("\"{}\"", json_escape(s)),
+                            None => "null".to_string(),
+                        };
+                        let os_ver_json = match &meta.os_version {
+                            Some(s) => format!("\"{}\"", json_escape(s)),
+                            None => "null".to_string(),
+                        };
+                        let rf_sha_json = match &meta.rootfs_tar_sha256 {
+                            Some(s) => format!("\"{}\"", json_escape(s)),
+                            None => "null".to_string(),
+                        };
                         format!(
-                            "{{\"action\": \"rolled_back\", \"failed_slot\": \"{}\", \"slot\": \"{}\", \"boot_mode\": \"{}\", \"rootfs_dir\": \"{}\", \"os_label\": \"{}\"}}",
+                            "{{\"action\": \"rolled_back\", \"failed_slot\": \"{}\", \"slot\": \"{}\", \"boot_mode\": \"{}\", \"rootfs_dir\": \"{}\", \"os_id\": {os_id_json}, \"os_version\": {os_ver_json}, \"rootfs_tar_sha256\": {rf_sha_json}, \"os_label\": \"{}\"}}",
                             failed_slot.as_str(),
                             fallback_slot.as_str(),
                             meta.boot_mode.as_str(),
@@ -2702,6 +2774,9 @@ fn run_boot_state(args: &[String]) -> Result<CmdResult, String> {
                             format!("SLOT={}", fallback_slot.as_str()),
                             format!("BOOT_MODE={}", meta.boot_mode.as_str()),
                             format!("ROOTFS_DIR={}", meta.rootfs_dir),
+                            format!("OS_ID={os_id}"),
+                            format!("OS_VERSION={os_ver}"),
+                            format!("ROOTFS_TAR_SHA256={rf_tar_sha}"),
                             format!("OS_LABEL={label}"),
                         ];
                         if meta.boot_mode == SlotBootMode::Kexec {
@@ -3352,6 +3427,10 @@ mod tests {
         save_boot_state_atomic(&st_path, &st).unwrap();
 
         // 1. `show --json` reports Slot A, default=custom, label="Greenlight 0.4.0"
+        let mut st_a_id = load_boot_state(&st_path).unwrap();
+        st_a_id.slot_a.os_id = Some("greenlight".to_string());
+        st_a_id.slot_a.rootfs_tar_sha256 = Some("c".repeat(64));
+        save_boot_state_atomic(&st_path, &st_a_id).unwrap();
         let show1 = run(&s(&[
             "mzd-boot",
             "boot-state",
@@ -3401,7 +3480,30 @@ mod tests {
         assert!(sel_forced.output.contains("ACTION=boot_slot"));
         assert!(sel_forced.output.contains("SLOT=a"));
         assert!(sel_forced.output.contains("BOOT_MODE=switch_root"));
+        assert!(sel_forced.output.contains("OS_ID=greenlight"));
+        assert!(sel_forced.output.contains("OS_VERSION=0.4.0"));
+        assert!(sel_forced
+            .output
+            .contains(&format!("ROOTFS_TAR_SHA256={}", "c".repeat(64))));
         assert!(sel_forced.output.contains("OS_LABEL=Greenlight 0.4.0"));
+
+        // Verify `--json` boot-state select also emits os_id, os_version, rootfs_tar_sha256
+        let sel_json = run(&s(&[
+            "mzd-boot",
+            "boot-state",
+            "select",
+            "--state",
+            st_path.to_str().unwrap(),
+            "--force-custom",
+            "--dry-run",
+            "--json",
+        ]))
+        .expect("select --json");
+        assert!(sel_json.output.contains("\"os_id\": \"greenlight\""));
+        assert!(sel_json.output.contains("\"os_version\": \"0.4.0\""));
+        assert!(sel_json
+            .output
+            .contains(&format!("\"rootfs_tar_sha256\": \"{}\"", "c".repeat(64))));
 
         // 3. Stage Slot B (kexec OS) -> pending_slot=b & default_os automatically reset to custom!
         let mut st2 = load_boot_state(&st_path).unwrap();
@@ -3442,6 +3544,25 @@ mod tests {
         assert!(rb.output.contains("FAILED_SLOT=b"));
         assert!(rb.output.contains("SLOT=a"));
         assert!(rb.output.contains("BOOT_MODE=switch_root"));
+        assert!(rb.output.contains("OS_ID=greenlight"));
+        assert!(rb.output.contains("OS_VERSION=0.4.0"));
+        assert!(rb
+            .output
+            .contains(&format!("ROOTFS_TAR_SHA256={}", "c".repeat(64))));
+
+        // P1-1: Post-A/B-swap Complete screen action resolution dispatches Restart & Preempted!
+        assert_eq!(
+            resolve_post_swap_complete_step(&MenuAction::Restart),
+            PostSwapCompleteStep::Restart
+        );
+        assert_eq!(
+            resolve_post_swap_complete_step(&MenuAction::Preempted),
+            PostSwapCompleteStep::Preempted
+        );
+        assert_eq!(
+            resolve_post_swap_complete_step(&MenuAction::Dismiss),
+            PostSwapCompleteStep::ReturnSwapOk
+        );
 
         // 4. `settle` resets boot_attempts to 0 cleanly
         let settled = run(&s(&[

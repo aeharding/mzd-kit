@@ -253,6 +253,9 @@ pub struct Sha256Manifest {
     /// Optional slim standalone `mzd-boot` initramfs digest for `/dev/ffx00` Path A installs.
     /// Must be paired with `manifest.mzd_boot_initramfs`.
     pub mzd_boot_initramfs: Option<Digest>,
+    /// Optional precomputed `rootfs.tar` SHA-256 digest (`[sha256].rootfs_tar` or
+    /// `[sha256].rootfs_tar_sha256`) used for zero-unpack OS identity matching.
+    pub rootfs_tar: Option<Digest>,
 }
 
 impl Sha256Manifest {
@@ -289,6 +292,8 @@ impl Default for SafetyPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootManifest {
     pub schema: u32,
+    /// Optional stable slug identifier (`[a-z0-9][a-z0-9_-]{0,47}`, e.g. `"greenlight"`).
+    pub id: Option<String>,
     pub name: String,
     pub version: Option<String>,
     pub mzd_boot_version: Option<String>,
@@ -380,6 +385,7 @@ impl BootManifest {
         let mut seen_keys = BTreeSet::new();
 
         let mut schema: Option<u32> = None;
+        let mut id: Option<String> = None;
         let mut name: Option<String> = None;
         let mut version: Option<String> = None;
         let mut mzd_boot_version: Option<String> = None;
@@ -397,6 +403,7 @@ impl BootManifest {
         let mut sha_dtb: Option<Digest> = None;
         let mut sha_initramfs: Option<Digest> = None;
         let mut sha_mzd_boot_initramfs: Option<Digest> = None;
+        let mut sha_rootfs_tar: Option<Digest> = None;
 
         let mut safety = SafetyPolicy::default();
 
@@ -473,6 +480,19 @@ impl BootManifest {
                         });
                     }
                     schema = Some(v);
+                }
+                (Section::Root, "id") => {
+                    let s = parse_string(val_str, line_no, "id")?;
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        if !mzd_boot_kexec::manifest::is_valid_manifest_id(trimmed) {
+                            return Err(ManifestError::InvalidValue {
+                                field: "id".to_string(),
+                                reason: "id must match [a-z0-9][a-z0-9_-]{0,47}".to_string(),
+                            });
+                        }
+                        id = Some(trimmed.to_string());
+                    }
                 }
                 (Section::Root, "name") => {
                     let s = parse_string(val_str, line_no, "name")?;
@@ -574,6 +594,15 @@ impl BootManifest {
                         "sha256.mzd_boot_initramfs",
                     )?);
                 }
+                (Section::Sha256, "rootfs_tar" | "rootfs_tar_sha256") => {
+                    if sha_rootfs_tar.is_some() {
+                        return Err(ManifestError::DuplicateKey {
+                            line: line_no,
+                            key: full_key,
+                        });
+                    }
+                    sha_rootfs_tar = Some(parse_digest_field(val_str, line_no, &full_key)?);
+                }
                 (Section::Safety, "max_unsettled_boots") => {
                     let v = parse_u32(val_str, line_no, "safety.max_unsettled_boots")?;
                     if v == 0 || v > MAX_UNSETTLED_BOOTS_LIMIT {
@@ -633,10 +662,12 @@ impl BootManifest {
             dtb: sha_dtb.ok_or(ManifestError::MissingField("sha256.dtb"))?,
             initramfs: sha_initramfs,
             mzd_boot_initramfs: sha_mzd_boot_initramfs,
+            rootfs_tar: sha_rootfs_tar,
         };
 
         Ok(Self {
             schema,
+            id,
             name,
             version,
             mzd_boot_version,
@@ -704,6 +735,9 @@ impl BootManifest {
         let mut out = String::new();
         out.push_str("# mzd-boot SD-Card Chainload Descriptor (schema v1)\n");
         out.push_str(&format!("schema = {}\n", self.schema));
+        if let Some(ref id) = self.id {
+            out.push_str(&format!("id = {}\n", toml_quote(id)));
+        }
         out.push_str(&format!("name = {}\n", toml_quote(&self.name)));
         if let Some(ref version) = self.version {
             out.push_str(&format!("version = {}\n", toml_quote(version)));
@@ -763,6 +797,12 @@ impl BootManifest {
             out.push_str(&format!(
                 "mzd_boot_initramfs = {}\n",
                 toml_quote(&sha_mb_initramfs.to_hex())
+            ));
+        }
+        if let Some(ref sha_rootfs_tar) = self.sha256.rootfs_tar {
+            out.push_str(&format!(
+                "rootfs_tar = {}\n",
+                toml_quote(&sha_rootfs_tar.to_hex())
             ));
         }
         out.push('\n');

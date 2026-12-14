@@ -316,6 +316,7 @@ pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
 
     let manifest = BootManifest {
         schema: MANIFEST_SCHEMA_V1,
+        id: None,
         name: opts.name.clone(),
         version: None,
         mzd_boot_version: None,
@@ -333,6 +334,7 @@ pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
             dtb: dtb_sha,
             initramfs: initramfs_sha,
             mzd_boot_initramfs: None,
+            rootfs_tar: None,
         },
         safety: opts.safety.clone(),
     };

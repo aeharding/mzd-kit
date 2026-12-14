@@ -300,13 +300,17 @@ should_run_legacy_live_usb_override() {
     esac
 }
 
-# Preserve embedded Stock 3.0.35 image and stamp post-switch_root guard onto writable `/run`
-# BEFORE `exec switch_root` wipes the initramfs (P0-1).
-# Usage: prepare_p3_switch_root_handoff <stock_toob> <run_boot_dir> <slot_name>
+# Preserve embedded Stock 3.0.35 image and stamp post-switch_root guard + booted OS identity
+# (`slot`, `OS_ID`, `OS_VERSION`, `ROOTFS_TAR_SHA256`) onto writable `/run` BEFORE
+# `exec switch_root` wipes the initramfs (P0-1 / P1-2).
+# Usage: prepare_p3_switch_root_handoff <stock_toob> <run_boot_dir> <slot_name> [os_id] [os_version] [rootfs_tar_sha256]
 prepare_p3_switch_root_handoff() {
     psh_stock="$1"
     psh_dir="$2"
     psh_slot="$3"
+    psh_os_id="${4:-}"
+    psh_os_ver="${5:-}"
+    psh_rf_sha="${6:-}"
     mkdir -p "$psh_dir" 2>/dev/null || return 1
     if [ -n "$psh_stock" ] && [ -f "$psh_stock" ] && [ ! -L "$psh_stock" ] \
         && [ ! -e "${psh_dir}/ffx00-stock.bin" ]; then
@@ -314,7 +318,12 @@ prepare_p3_switch_root_handoff() {
             && chmod 444 "${psh_dir}/ffx00-stock.bin.tmp" 2>/dev/null \
             && mv -f "${psh_dir}/ffx00-stock.bin.tmp" "${psh_dir}/ffx00-stock.bin" 2>/dev/null || true
     fi
-    printf 'slot=%s\n' "$psh_slot" > "${psh_dir}/p3-booted.tmp" 2>/dev/null \
+    {
+        printf 'slot=%s\n' "$psh_slot"
+        [ -n "$psh_os_id" ] && printf 'OS_ID=%s\n' "$psh_os_id"
+        [ -n "$psh_os_ver" ] && printf 'OS_VERSION=%s\n' "$psh_os_ver"
+        [ -n "$psh_rf_sha" ] && printf 'ROOTFS_TAR_SHA256=%s\n' "$psh_rf_sha"
+    } > "${psh_dir}/p3-booted.tmp" 2>/dev/null \
         && mv -f "${psh_dir}/p3-booted.tmp" "${psh_dir}/p3-booted" 2>/dev/null || return 1
     return 0
 }
@@ -865,6 +874,9 @@ try_path_a_mmcblk0p3_boot() {
     p3_slot=""
     p3_mode=""
     p3_rootfs_rel=""
+    p3_os_id=""
+    p3_os_version=""
+    p3_rootfs_tar_sha256=""
     p3_os_label=""
     p3_failed_slot=""
     p3_kernel_rel=""
@@ -878,6 +890,9 @@ try_path_a_mmcblk0p3_boot() {
             SLOT) p3_slot="$v" ;;
             BOOT_MODE) p3_mode="$v" ;;
             ROOTFS_DIR) p3_rootfs_rel="$v" ;;
+            OS_ID) p3_os_id="$v" ;;
+            OS_VERSION) p3_os_version="$v" ;;
+            ROOTFS_TAR_SHA256) p3_rootfs_tar_sha256="$v" ;;
             OS_LABEL) p3_os_label="$v" ;;
             FAILED_SLOT) p3_failed_slot="$v" ;;
             KERNEL) p3_kernel_rel="$v" ;;
@@ -958,9 +973,12 @@ EOF_P3_SEL
                     [ "$p3_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
                     return 1
                 fi
-                # Preserve embedded Stock 3.0.35 backup & stamp post-switch_root guard onto
-                # writable `/run` BEFORE `switch_root` destroys the initramfs (P0-1)!
-                prepare_p3_switch_root_handoff "$p3_stock" "$p3_menu_run_dir" "$p3_slot" || true
+                # Preserve embedded Stock 3.0.35 backup & stamp post-switch_root guard + booted OS
+                # identity (`OS_ID`, `OS_VERSION`, `ROOTFS_TAR_SHA256`) onto writable `/run` BEFORE
+                # `switch_root` destroys the initramfs (P0-1 / P1-2)!
+                prepare_p3_switch_root_handoff \
+                    "$p3_stock" "$p3_menu_run_dir" "$p3_slot" \
+                    "$p3_os_id" "$p3_os_version" "$p3_rootfs_tar_sha256" || true
                 # Release `/mnt/p3` before switch_root (`/newroot` owns its own bind mount).
                 if [ "$p3_mounted" -eq 1 ]; then
                     umount "$p3_mnt" 2>/dev/null || umount -l "$p3_mnt" 2>/dev/null || true

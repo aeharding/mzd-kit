@@ -6149,3 +6149,72 @@ fn no_bootloop_track_skips_state_checks_and_writes_while_enforcing_reverse_and_s
         }
     ));
 }
+
+#[test]
+fn p0_1_carrier_and_kexec_both_parse_mzd_pack_id_and_rootfs_tar_sha256() {
+    let rf_sha = "5555555555555555555555555555555555555555555555555555555555555555";
+    let k_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    let d_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+    let ir_sha = "3333333333333333333333333333333333333333333333333333333333333333";
+    let ko_sha = "4444444444444444444444444444444444444444444444444444444444444444";
+
+    let toml = format!(
+        "schema = 1\n\
+         id = \"greenlight\"\n\
+         name = \"Greenlight\"\n\
+         version = \"0.5.0\"\n\
+         board = \"mazda-gen1-imx6q\"\n\
+         kexec_module = \"oc_kexec_jump.ko\"\n\
+         kernel = \"zImage\"\n\
+         dtb = \"imx6q-mazda-cmu.dtb\"\n\
+         initramfs = \"guest-initramfs.cpio.zst\"\n\
+         \n\
+         [sha256]\n\
+         kexec_module = \"{ko_sha}\"\n\
+         kernel = \"{k_sha}\"\n\
+         dtb = \"{d_sha}\"\n\
+         initramfs = \"{ir_sha}\"\n\
+         rootfs_tar = \"{rf_sha}\"\n\
+         \n\
+         [safety]\n\
+         max_unsettled_boots = 2\n\
+         defer_on_reverse = true\n\
+         escape_hatch = \"hold-back\"\n"
+    );
+
+    // 1. Both mzd-carrier AND mzd-boot-kexec MUST accept the exact mzd-pack manifest schema!
+    let c_manifest = BootManifest::parse(&toml).expect("mzd-carrier parses mzd-pack manifest");
+    assert_eq!(c_manifest.id.as_deref(), Some("greenlight"));
+    assert_eq!(
+        c_manifest.sha256.rootfs_tar.map(|d| d.to_hex()),
+        Some(rf_sha.to_string())
+    );
+    let k_manifest =
+        mzd_boot_kexec::manifest::parse_manifest(&toml).expect("mzd-boot-kexec parses manifest");
+    assert_eq!(k_manifest.id, c_manifest.id);
+    assert_eq!(
+        k_manifest.rootfs_tar_sha256.map(|d| d.to_hex()),
+        c_manifest.sha256.rootfs_tar.map(|d| d.to_hex())
+    );
+
+    // Round-trip via BootManifest::to_toml_string() preserves both fields cleanly!
+    let rt = BootManifest::parse(&c_manifest.to_toml_string()).expect("roundtrip to_toml_string");
+    assert_eq!(rt, c_manifest);
+
+    // Alias `rootfs_tar_sha256` also accepted; duplicate fails closed; invalid id fails closed!
+    let alias_toml = toml.replace("rootfs_tar =", "rootfs_tar_sha256 =");
+    assert_eq!(
+        BootManifest::parse(&alias_toml)
+            .expect("alias")
+            .sha256
+            .rootfs_tar
+            .map(|d| d.to_hex()),
+        Some(rf_sha.to_string())
+    );
+    let dup_toml = toml.replace(
+        &format!("rootfs_tar = \"{rf_sha}\""),
+        &format!("rootfs_tar = \"{rf_sha}\"\nrootfs_tar_sha256 = \"{rf_sha}\""),
+    );
+    assert!(BootManifest::parse(&dup_toml).is_err());
+    assert!(BootManifest::parse(&toml.replace("id = \"greenlight\"", "id = \"Bad ID\"")).is_err());
+}

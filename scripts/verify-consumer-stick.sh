@@ -378,6 +378,7 @@ def parse_cmu_boot_toml(text):
 
     allowed_root = frozenset((
         "schema",
+        "id",
         "name",
         "version",
         "mzd_boot_version",
@@ -396,6 +397,8 @@ def parse_cmu_boot_toml(text):
         "dtb",
         "initramfs",
         "mzd_boot_initramfs",
+        "rootfs_tar",
+        "rootfs_tar_sha256",
     ))
     allowed_safety = frozenset((
         "max_unsettled_boots",
@@ -438,6 +441,13 @@ def parse_cmu_boot_toml(text):
                 root_kv[key] = n
             else:
                 s = parse_toml_string(val, line_no, key)
+                if key == "id":
+                    trimmed_id = s.strip()
+                    if trimmed_id and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", trimmed_id):
+                        raise ValueError(
+                            f"line {line_no}: invalid id {s!r} (must match [a-z0-9][a-z0-9_-]{{0,47}})"
+                        )
+                    s = trimmed_id
                 if key == "kexec_mode" and s not in ("staged", "direct"):
                     raise ValueError(f"line {line_no}: unsupported kexec_mode {s!r}")
                 if key in ("kernel", "dtb", "initramfs", "mzd_boot_initramfs", "kexec_module"):
@@ -453,7 +463,12 @@ def parse_cmu_boot_toml(text):
             s = parse_toml_string(val, line_no, key)
             if not HEX64_RE.match(s):
                 raise ValueError(f"line {line_no}: invalid SHA-256 hex for sha256.{key}")
-            sha_kv[key] = s.lower()
+            norm_key = "rootfs_tar" if key in ("rootfs_tar", "rootfs_tar_sha256") else key
+            if norm_key in sha_kv:
+                raise ValueError(
+                    f"line {line_no}: duplicate [sha256] rootfs_tar / rootfs_tar_sha256 key"
+                )
+            sha_kv[norm_key] = s.lower()
         elif section == "safety":
             if key not in allowed_safety:
                 raise ValueError(f"line {line_no}: unknown [safety] key `{key}`")
@@ -1463,16 +1478,29 @@ def main():
                     elif root_sums[prel] != sha_kv.get(pkey):
                         fail(f"SHA256SUMS digest for `{prel}` disagrees with cmu-boot.toml [sha256].{pkey}")
 
-            # If rootfs.tar (or boot/rootfs.tar) exists on the stick, require SHA256SUMS coverage.
+            # If rootfs.tar (or boot/rootfs.tar) exists on the stick, require SHA256SUMS coverage
+            # and cross-check optional `[sha256].rootfs_tar` from `cmu-boot.toml`.
+            found_rootfs_rels = []
             for rf_rel in ("rootfs.tar", "boot/rootfs.tar"):
                 rf_probe = os.path.join(usb_dir, rf_rel)
                 if os.path.lexists(rf_probe):
+                    found_rootfs_rels.append(rf_rel)
                     _rfp, _rfst, rferr = resolve_no_symlink(usb_dir, rf_rel)
                     if rferr is not None:
                         fail(f"{rf_rel}: {rferr}")
                         reported_rootfs_errors.add(rf_rel)
                     elif rf_rel not in root_sums:
                         fail(f"{rf_rel} is present on stick but missing from root SHA256SUMS")
+                    elif "rootfs_tar" in sha_kv and root_sums[rf_rel] != sha_kv["rootfs_tar"]:
+                        fail(
+                            f"cmu-boot.toml [sha256].rootfs_tar ({sha_kv['rootfs_tar']}) "
+                            f"disagrees with {rf_rel} in SHA256SUMS ({root_sums[rf_rel]})"
+                        )
+            if "rootfs_tar" in sha_kv and not found_rootfs_rels:
+                fail(
+                    "cmu-boot.toml declares [sha256].rootfs_tar but neither rootfs.tar nor "
+                    "boot/rootfs.tar exists on stick"
+                )
 
     # ------------------------------------------------------------------
     # 2. Zero bench/telnet flags in cmu-boot.toml AND raw DTB

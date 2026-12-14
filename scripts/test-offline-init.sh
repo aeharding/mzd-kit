@@ -3081,12 +3081,16 @@ fi
 P3_SR_DIR="${P3_DIR}/p3-switch-root-p0-1"
 mkdir -p "${P3_SR_DIR}/lib/stock" "${P3_SR_DIR}/run-boot"
 printf 'TOOB_STOCK_3035_BYTES' > "${P3_SR_DIR}/lib/stock/ffx00-stock.bin"
-if sh -c ". '${INIT_DIR}/lib-runtime.sh'; prepare_p3_switch_root_handoff '${P3_SR_DIR}/lib/stock/ffx00-stock.bin' '${P3_SR_DIR}/run-boot' 'a'" \
+P3_RF_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+if sh -c ". '${INIT_DIR}/lib-runtime.sh'; prepare_p3_switch_root_handoff '${P3_SR_DIR}/lib/stock/ffx00-stock.bin' '${P3_SR_DIR}/run-boot' 'a' 'greenlight' '0.5.0' '${P3_RF_SHA}'" \
     && cmp -s "${P3_SR_DIR}/lib/stock/ffx00-stock.bin" "${P3_SR_DIR}/run-boot/ffx00-stock.bin" \
-    && grep -Fxq 'slot=a' "${P3_SR_DIR}/run-boot/p3-booted"; then
-    pass "Path A p3 (P0-1): prepare_p3_switch_root_handoff preserves ffx00-stock.bin and stamps p3-booted"
+    && grep -Fxq 'slot=a' "${P3_SR_DIR}/run-boot/p3-booted" \
+    && grep -Fxq 'OS_ID=greenlight' "${P3_SR_DIR}/run-boot/p3-booted" \
+    && grep -Fxq 'OS_VERSION=0.5.0' "${P3_SR_DIR}/run-boot/p3-booted" \
+    && grep -Fxq "ROOTFS_TAR_SHA256=${P3_RF_SHA}" "${P3_SR_DIR}/run-boot/p3-booted"; then
+    pass "Path A p3 (P0-1/P1-2): prepare_p3_switch_root_handoff preserves ffx00-stock.bin and stamps slot + OS_ID/OS_VERSION/ROOTFS_TAR_SHA256 in p3-booted"
 else
-    fail "Path A p3 (P0-1): prepare_p3_switch_root_handoff failed"
+    fail "Path A p3 (P0-1/P1-2): prepare_p3_switch_root_handoff failed"
 fi
 
 # Fallback stock resolution when /lib/stock/ffx00-stock.bin was wiped by switch_root

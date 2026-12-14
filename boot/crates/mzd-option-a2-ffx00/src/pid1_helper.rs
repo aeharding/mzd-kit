@@ -2463,14 +2463,57 @@ mod linux_sys {
         }
     }
 
+    /// Best-effort fallback for `FlashHelperConfig::Update` (when `scratch_dev` is `None`):
+    /// locate the first currently-inserted removable USB flash drive (`/sys/block/sd*`, skipping
+    /// empty `size == 0` slots and dash SD readers like `Generic Ultra HS-COMBO`) so pulling the
+    /// install USB stick updates `"Remove the USB drive..."` -> `"Drive removed."` live!
+    fn find_present_removable_usb_sysfs_path() -> Option<PathBuf> {
+        let rd = std::fs::read_dir("/sys/block").ok()?;
+        let mut disks: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("sd") && n.len() <= 4)
+            .collect();
+        disks.sort();
+        for disk in disks {
+            let base = PathBuf::from(format!("/sys/block/{disk}"));
+            let rem = std::fs::read_to_string(base.join("removable"))
+                .map(|s| s.trim() == "1")
+                .unwrap_or(false);
+            if !rem {
+                continue;
+            }
+            let sz = std::fs::read_to_string(base.join("size"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if sz == 0 {
+                continue;
+            }
+            let vendor = std::fs::read_to_string(base.join("device/vendor")).unwrap_or_default();
+            let model = std::fs::read_to_string(base.join("device/model")).unwrap_or_default();
+            if crate::scratch::classify_removable_sd_kind(&vendor, &model)
+                == crate::scratch::ScratchMediaKind::UsbDrive
+            {
+                return Some(base);
+            }
+        }
+        None
+    }
+
     pub(super) fn wait_complete_and_reboot(
         fb_prog: &mut Fb0ProgressPresenter,
         vip_guard: Option<VipKeepaliveGuard>,
         kind: FbProgressKind,
         scratch_dev: Option<&str>,
     ) -> ! {
-        let disk_sys = scratch_dev.and_then(scratch_disk_sysfs_path);
-        let mut media_removed = disk_sys.as_ref().is_some_and(|p| !p.exists());
+        let disk_sys = scratch_dev
+            .and_then(scratch_disk_sysfs_path)
+            .or_else(find_present_removable_usb_sysfs_path);
+        let mut media_removed = match disk_sys.as_ref() {
+            Some(p) => !p.exists(),
+            None => scratch_dev.is_none(),
+        };
         fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
             kind,
             media_removed,

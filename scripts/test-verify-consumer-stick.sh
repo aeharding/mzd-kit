@@ -787,6 +787,68 @@ write_stick(
     cprxd_hook_ir=real_cprxd_hook_bytes,
 )
 
+# 31: mzd-pack PR-2 identity fields (`id` + `[sha256].rootfs_tar`) validation & cross-check
+def rewrite_toml_and_sums(stick_dir, mutate_fn):
+    toml_p = os.path.join(stick_dir, "cmu-boot.toml")
+    with open(toml_p, "r", encoding="utf-8") as fh:
+        new_toml = mutate_fn(fh.read())
+    with open(toml_p, "w", encoding="utf-8") as fh:
+        fh.write(new_toml)
+    new_toml_sha = sha256_bytes(new_toml.encode("utf-8"))
+    sums_p = os.path.join(stick_dir, "SHA256SUMS")
+    with open(sums_p, "r", encoding="utf-8") as fh:
+        sum_lines = fh.read().splitlines()
+    out_lines = []
+    for ln in sum_lines:
+        if ln.endswith("  cmu-boot.toml"):
+            out_lines.append(f"{new_toml_sha}  cmu-boot.toml")
+        else:
+            out_lines.append(ln)
+    with open(sums_p, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out_lines) + "\n")
+
+valid_id_stick = os.path.join(root, "valid-with-id-and-rootfs-sha")
+write_stick(valid_id_stick)
+with open(os.path.join(valid_id_stick, "rootfs.tar"), "rb") as fh:
+    rf_actual_sha = sha256_bytes(fh.read())
+rewrite_toml_and_sums(
+    valid_id_stick,
+    lambda t: t.replace("schema = 1\n", 'schema = 1\nid = "greenlight"\n', 1).replace(
+        "[safety]\n",
+        f'rootfs_tar = "{rf_actual_sha}"\n\n[safety]\n',
+        1,
+    ),
+)
+
+bad_id_stick = os.path.join(root, "bad-manifest-id")
+write_stick(bad_id_stick)
+rewrite_toml_and_sums(
+    bad_id_stick,
+    lambda t: t.replace("schema = 1\n", 'schema = 1\nid = "Bad ID"\n', 1),
+)
+
+bad_rf_sha_stick = os.path.join(root, "bad-manifest-rootfs-sha")
+write_stick(bad_rf_sha_stick)
+rewrite_toml_and_sums(
+    bad_rf_sha_stick,
+    lambda t: t.replace("schema = 1\n", 'schema = 1\nid = "greenlight"\n', 1).replace(
+        "[safety]\n",
+        f'rootfs_tar = "{"0" * 64}"\n\n[safety]\n',
+        1,
+    ),
+)
+
+dup_rf_sha_stick = os.path.join(root, "bad-manifest-dup-rootfs-sha")
+write_stick(dup_rf_sha_stick)
+rewrite_toml_and_sums(
+    dup_rf_sha_stick,
+    lambda t: t.replace(
+        "[safety]\n",
+        f'rootfs_tar = "{rf_actual_sha}"\nrootfs_tar_sha256 = "{rf_actual_sha}"\n\n[safety]\n',
+        1,
+    ),
+)
+
 # 24-cli: Optional zstd CLI multi-member concatenated initramfs (when zstd CLI is available)
 if shutil.which("zstd") is not None:
     write_stick(os.path.join(root, "valid-zstd-concat"), ir_use_zstd_concat=True)
@@ -1010,6 +1072,16 @@ expect_fail "30d. cprxd.sh missing CPRX_NAME export FAILS CLOSED" \
   "missing \`export CPRX_NAME=...\`" "${TMP_ROOT}/bad-cprxd-hook-no-name"
 expect_fail "30e. cprxd.sh silently exiting 0 on missing binary FAILS CLOSED" \
   "silently exits 0" "${TMP_ROOT}/bad-cprxd-hook-silent-exit0"
+
+# 31: mzd-pack PR-2 `id` + `[sha256].rootfs_tar` acceptance & fail-closed checks
+expect_pass "31a. cmu-boot.toml with valid id + matching [sha256].rootfs_tar PASSES" \
+  "${TMP_ROOT}/valid-with-id-and-rootfs-sha"
+expect_fail "31b. cmu-boot.toml with invalid id slug FAILS CLOSED" \
+  "invalid id" "${TMP_ROOT}/bad-manifest-id"
+expect_fail "31c. cmu-boot.toml [sha256].rootfs_tar disagreeing with SHA256SUMS FAILS CLOSED" \
+  "disagrees with rootfs.tar" "${TMP_ROOT}/bad-manifest-rootfs-sha"
+expect_fail "31d. cmu-boot.toml duplicate rootfs_tar + rootfs_tar_sha256 FAILS CLOSED" \
+  "duplicate [sha256] rootfs_tar" "${TMP_ROOT}/bad-manifest-dup-rootfs-sha"
 
 # 27. Live integration with real boot/usb-bootstrapper/build-usb-bootstrapper.sh
 BS_BUILDER="${REPO_DIR}/boot/usb-bootstrapper/build-usb-bootstrapper.sh"
