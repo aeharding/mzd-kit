@@ -18,3 +18,6 @@ path = "src/main.rs"
 [dependencies]
 libc.workspace = true
 mzd-boot-kexec = { path = "../mzd-boot-kexec" }
+
+[dev-dependencies]
+mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00" }

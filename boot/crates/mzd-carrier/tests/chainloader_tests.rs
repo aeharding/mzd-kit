@@ -6431,3 +6431,186 @@ fn glkx_flag_stock_pid1_sp1h_layout_flags_and_via_kexec_module_handoff() {
         .expect("run --via-kexec-module --load-only");
     assert!(!out_conflict.status.success());
 }
+
+#[test]
+fn stage2_carrier_cli_contract_accepted_by_real_mzd_carrier_binary() {
+    use option_a2_ffx00::stage2_menu::{
+        StockCmdlineSource, build_stage2_boot_installed_args, build_stage2_boot_stock_args,
+        build_stage2_try_usb_args, sanitize_stock_cmdline_fallback,
+    };
+
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
+    let src = TempDir::new("stage2-cli-src");
+    let out = TempDir::new("stage2-cli-out");
+
+    // 1. Pack a valid GLK2 staged OS bundle (both Try <OS> and Boot <OS> paths)
+    let kexec_src = src.path().join("oc_kexec_jump.ko");
+    let kernel_src = src.path().join("zImage-7.3.7");
+    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
+    let initramfs_src = src.path().join("initramfs.cpio.gz");
+    let mut new_ko = synthetic_glk2_jump_module_bytes(b"STAGE2_CLI");
+    new_ko.extend_from_slice(b"\0glkx_stock_pid1=1\0");
+    fs::write(&kexec_src, &new_ko).unwrap();
+    fs::write(&kernel_src, synthetic_zimage_with_end_header(8192, b"")).unwrap();
+    let mut dtb_bytes = FDT_MAGIC.to_vec();
+    dtb_bytes.extend_from_slice(&[0x5au8; 512]);
+    fs::write(&dtb_src, &dtb_bytes).unwrap();
+    fs::write(&initramfs_src, synthetic_initramfs_bytes(b"INIT")).unwrap();
+
+    pack_boot_dir(&PackOptions {
+        out_dir: out.path().to_path_buf(),
+        name: "Stage2 TestOS".to_string(),
+        board: "mazda-gen1-imx6q".to_string(),
+        cmdline: None,
+        kexec_mode: Some(KexecMode::Staged),
+        safety: SafetyPolicy::default(),
+        kexec_module_src: kexec_src.clone(),
+        kernel_src,
+        dtb_src,
+        initramfs_src: PathBuf::new(),
+        boot_subdir: "boot".to_string(),
+        in_place: false,
+    })
+    .expect("pack stage2 CLI bundle");
+
+    // Remove any initial state created by `pack_boot_dir` so we prove `--no-bootloop-track` never writes it.
+    let _ = fs::remove_file(out.path().join("cmu-boot.state"));
+
+    let rev_gpio = src.path().join("rev-gpio");
+    fs::write(&rev_gpio, "1\n").unwrap(); // active-low disengaged
+
+    // 2. Verify build_stage2_try_usb_args() is accepted verbatim by real `mzd-carrier` (`dry-run`
+    //    uses the exact same `parse_common_boot_args(args, true, ...)` flag parser as `boot`!)
+    let mut try_args = build_stage2_try_usb_args(out.path(), None);
+    assert_eq!(try_args[0], "boot");
+    try_args[0] = "dry-run".to_string();
+    try_args.push("--reverse-gpio".to_string());
+    try_args.push(rev_gpio.to_str().unwrap().to_string());
+    let try_out = Command::new(bin)
+        .args(&try_args)
+        .output()
+        .expect("run mzd-carrier with build_stage2_try_usb_args");
+    assert!(
+        try_out.status.success(),
+        "try_args={try_args:?} stderr={}",
+        String::from_utf8_lossy(&try_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&try_out.stdout).contains("DRY_RUN: WOULD_CHAINLOAD"),
+        "{}",
+        String::from_utf8_lossy(&try_out.stdout)
+    );
+    assert!(!out.path().join("cmu-boot.state").exists());
+
+    // 3. Verify build_stage2_boot_installed_args() is accepted verbatim by real `mzd-carrier`
+    let mut boot_args = build_stage2_boot_installed_args(out.path(), None);
+    assert_eq!(boot_args[0], "boot");
+    boot_args[0] = "dry-run".to_string();
+    boot_args.push("--reverse-gpio".to_string());
+    boot_args.push(rev_gpio.to_str().unwrap().to_string());
+    let boot_out = Command::new(bin)
+        .args(&boot_args)
+        .output()
+        .expect("run mzd-carrier with build_stage2_boot_installed_args");
+    assert!(
+        boot_out.status.success(),
+        "boot_args={boot_args:?} stderr={}",
+        String::from_utf8_lossy(&boot_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&boot_out.stdout).contains("DRY_RUN: WOULD_CHAINLOAD"),
+        "{}",
+        String::from_utf8_lossy(&boot_out.stdout)
+    );
+    assert!(!out.path().join("cmu-boot.state").exists());
+
+    // 4. Verify build_stage2_boot_stock_args() (BOTH --cmdline-file AND sanitized --cmdline)
+    //    is accepted verbatim by real `mzd-carrier kexec-stock --dry-run` AND emits ATAG_CMDLINE!
+    let stock_z = src.path().join("stock-zimage");
+    let stock_i = src.path().join("stock-initrd");
+    let stock_cmd = src.path().join("stock-cmdline");
+    let stock_cmdline_str =
+        "console=ttymxc1,115200 video=mxcfb0:dev=ldb,LDB-WVGA,if=RGB24 gpumem=128M dmfc=3";
+    fs::write(&stock_z, synthetic_zimage_with_end_header(16_384, b"")).unwrap();
+    fs::write(&stock_i, b"070701SYNTHETIC_STOCK_INITRD").unwrap();
+    fs::write(&stock_cmd, format!("{stock_cmdline_str}\n")).unwrap();
+
+    let parse_sp1h_fnv1a = |stdout: &str| -> String {
+        for tok in stdout.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("sp1h_fnv1a=") {
+                return v.to_string();
+            }
+        }
+        panic!("missing `sp1h_fnv1a=` token in stdout:\n{stdout}");
+    };
+
+    // Baseline empty cmdline SP1H hash to prove non-empty ATAG_CMDLINE is populated!
+    let empty_out = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--zimage",
+            stock_z.to_str().unwrap(),
+            "--initrd",
+            stock_i.to_str().unwrap(),
+            "--via-kexec-module",
+            kexec_src.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("baseline empty-cmdline kexec-stock dry-run");
+    assert!(empty_out.status.success());
+    let bare_fnv1a = parse_sp1h_fnv1a(&String::from_utf8_lossy(&empty_out.stdout));
+
+    let mut file_args = build_stage2_boot_stock_args(
+        &stock_z,
+        &stock_i,
+        &kexec_src,
+        StockCmdlineSource::File(&stock_cmd),
+    );
+    file_args.push("--dry-run".to_string());
+    let file_out = Command::new(bin)
+        .args(&file_args)
+        .output()
+        .expect("run mzd-carrier with build_stage2_boot_stock_args(File)");
+    assert!(
+        file_out.status.success(),
+        "file_args={file_args:?} stderr={}",
+        String::from_utf8_lossy(&file_out.stderr)
+    );
+    let file_stdout = String::from_utf8_lossy(&file_out.stdout);
+    assert!(file_stdout.contains("via_kexec_module=glkx_stock_pid1"));
+    let file_fnv1a = parse_sp1h_fnv1a(&file_stdout);
+    assert_ne!(
+        file_fnv1a, bare_fnv1a,
+        "expected non-empty ATAG_CMDLINE in --cmdline-file SP1H payload"
+    );
+
+    let sanitized = sanitize_stock_cmdline_fallback(&format!(
+        "{stock_cmdline_str} rdinit=/mzd-boot usbcore.authorized_default=1 mzd_boot.stock_pid1=1 mzd.bench=1"
+    ))
+    .expect("sanitized fallback");
+    assert_eq!(sanitized, stock_cmdline_str);
+    let mut inline_args = build_stage2_boot_stock_args(
+        &stock_z,
+        &stock_i,
+        &kexec_src,
+        StockCmdlineSource::Inline(&sanitized),
+    );
+    inline_args.push("--dry-run".to_string());
+    let inline_out = Command::new(bin)
+        .args(&inline_args)
+        .output()
+        .expect("run mzd-carrier with build_stage2_boot_stock_args(Inline)");
+    assert!(
+        inline_out.status.success(),
+        "inline_args={inline_args:?} stderr={}",
+        String::from_utf8_lossy(&inline_out.stderr)
+    );
+    let inline_stdout = String::from_utf8_lossy(&inline_out.stdout);
+    assert!(inline_stdout.contains("via_kexec_module=glkx_stock_pid1"));
+    assert_eq!(
+        parse_sp1h_fnv1a(&inline_stdout),
+        file_fnv1a,
+        "expected bit-exact SP1H payload between --cmdline-file and sanitized --cmdline"
+    );
+}

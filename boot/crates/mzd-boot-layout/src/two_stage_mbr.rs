@@ -37,6 +37,7 @@ pub const STAGE2_P3_SECTORS: u64 = STAGE2_P3_MIB * SECTORS_PER_MIB;
 pub const STAGE2_FACTORY_DIR_REL: &str = "mzd-boot/factory";
 pub const STAGE2_STOCK_ZIMAGE_REL: &str = "mzd-boot/factory/stock-zimage";
 pub const STAGE2_STOCK_INITRD_REL: &str = "mzd-boot/factory/stock-initrd";
+pub const STAGE2_STOCK_CMDLINE_REL: &str = "mzd-boot/factory/stock-cmdline";
 pub const STAGE2_OVERLAY_CPIO_REL: &str = "mzd-boot/factory/stage2-overlay.cpio";
 pub const STAGE2_FACTORY_MBR_REL: &str = "mzd-boot/factory/mbr-factory.bin";
 pub const STAGE2_FACTORY_SECTOR0_REL: &str = "mzd-boot/factory/ffx00-sector0.bin";

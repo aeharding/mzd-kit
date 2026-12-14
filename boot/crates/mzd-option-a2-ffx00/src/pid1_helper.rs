@@ -1672,11 +1672,8 @@ pub fn run_as_pid1() -> ! {
         if let Err(e) = linux_sys::insmod_file(mpath) {
             let err_msg = format!("insmod {}: {e}", mpath.display());
             eprintln!("GL_FLASH_HELPER_FAIL: {err_msg}");
-            if is_stage2_menu {
-                linux_sys::wake_lvds_display_best_effort();
-            }
             let copy = crate::fb_progress::classify_pid1_error(fb_kind, &err_msg, false);
-            linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy);
+            linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy, is_stage2_menu);
         }
         println!("GL_FLASH_HELPER_INSMOD_OK: {}", mpath.display());
     }
@@ -1691,11 +1688,8 @@ pub fn run_as_pid1() -> ! {
     ) {
         let err_msg = "/dev/ffx00 did not appear within 5 s";
         eprintln!("GL_FLASH_HELPER_FAIL: {err_msg}");
-        if is_stage2_menu {
-            linux_sys::wake_lvds_display_best_effort();
-        }
         let copy = crate::fb_progress::classify_pid1_error(fb_kind, err_msg, false);
-        linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy);
+        linux_sys::wait_error_and_reboot(&mut fb_prog, None, &copy, is_stage2_menu);
     }
 
     // Two-phase Stock module bring-up via strictly read-only `/dev/ffx01p1` relfs mount:
@@ -1714,11 +1708,8 @@ pub fn run_as_pid1() -> ! {
         Ok(g) => g,
         Err((maybe_guard, e)) => {
             eprintln!("GL_FLASH_HELPER_FAIL: {e}");
-            if is_stage2_menu {
-                linux_sys::wake_lvds_display_best_effort();
-            }
             let copy = crate::fb_progress::classify_pid1_error(fb_kind, &e, false);
-            linux_sys::wait_error_and_reboot(&mut fb_prog, maybe_guard, &copy);
+            linux_sys::wait_error_and_reboot(&mut fb_prog, maybe_guard, &copy, is_stage2_menu);
         }
     };
 
@@ -1804,7 +1795,7 @@ pub fn run_as_pid1() -> ! {
             eprintln!("GL_FLASH_HELPER_FAIL: {err_str}");
             let copy =
                 crate::fb_progress::classify_pid1_error(fb_kind, &err_str, recovery_in_progress);
-            linux_sys::wait_error_and_reboot(&mut fb_prog, vip_guard, &copy);
+            linux_sys::wait_error_and_reboot(&mut fb_prog, vip_guard, &copy, false);
         }
     }
 }
@@ -1849,8 +1840,8 @@ pub(crate) mod linux_sys {
     const AT_FDCWD: c_int = -100;
     const EEXIST: i32 = 17;
     const LINUX_REBOOT_CMD_RESTART: c_int = 0x0123_4567;
-    const MS_RDONLY: c_ulong = 0x0001;
-    const MS_NOATIME: c_ulong = 0x0400;
+    pub(crate) const MS_RDONLY: c_ulong = 0x0001;
+    pub(crate) const MS_NOATIME: c_ulong = 0x0400;
     const MNT_DETACH: c_int = 2;
     const POLLPRI: i16 = 0x0002;
     const POLLERR: i16 = 0x0008;
@@ -2575,7 +2566,7 @@ pub(crate) mod linux_sys {
     }
 
     /// Fade LVDS backlight cleanly to PWM=0 before rebooting so the panel never flashes static.
-    pub(super) fn blank_lvds_display_best_effort() {
+    pub(crate) fn blank_lvds_display_best_effort() {
         let Ok(mut tty) = OpenOptions::new()
             .write(true)
             .custom_flags(O_NOCTTY | crate::os_o_nofollow() | crate::os_o_cloexec())
@@ -2753,8 +2744,17 @@ pub(crate) mod linux_sys {
         fb_prog: &mut Fb0ProgressPresenter,
         vip_guard: Option<VipKeepaliveGuard>,
         copy: &crate::fb_progress::FbErrorCopy,
+        wake_lvds_after_blit: bool,
     ) -> ! {
+        // Always blit the error frame BEFORE waking MAX9259 LVDS (with 120 ms IPU1/LDB clock
+        // settle) so Stage 2 early errors never flash unblitted framebuffer garbage or HDCP snow!
         fb_prog.present_error(copy);
+        if wake_lvds_after_blit {
+            if fb_prog.is_active() {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            wake_lvds_display_best_effort();
+        }
         println!(
             "GL_FLASH_HELPER_WAIT_CONFIRM: kind=error title=\"{}\"",
             copy.title

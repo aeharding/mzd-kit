@@ -207,7 +207,14 @@ impl BootControlStore for BootStateTomlStore {
             None
         };
         // Unlink unconditionally BEFORE acting so a power cut can never boot-loop!
-        let _ = fs::remove_file(&p);
+        if let Err(e) = fs::remove_file(&p)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "STAGE2_NEXT_ACTION_UNLINK_WARN: failed to remove {}: {e}",
+                p.display()
+            );
+        }
         if self.sync_on_write {
             mzd_boot_menu::hw_linux::sync_filesystems();
         }
@@ -612,13 +619,10 @@ pub fn select_stage2_os_data_dev(p4_exists: bool, p3_exists: bool) -> Option<&'s
     }
 }
 
-/// Build the `mzd-carrier boot` CLI argument list for Live-USB `Try <OS>` via `oc_kexec_jump.ko`
-/// (zero flash writes, `MzdFlags::LIVE_USB` enabled, FMVSS 111 Reverse check intact).
-pub fn build_stage2_try_usb_args(
-    bundle_dir: &Path,
-    kexec_module: &Path,
-    extra_cmdline: Option<&str>,
-) -> Vec<String> {
+/// Build the `mzd-carrier boot` CLI argument list for Live-USB `Try <OS>` (uses the bundle's
+/// own SHA-256-verified `kexec_module` from `cmu-boot.toml`, zero flash writes, `MzdFlags::LIVE_USB`
+/// enabled, FMVSS 111 Reverse check intact).
+pub fn build_stage2_try_usb_args(bundle_dir: &Path, extra_cmdline: Option<&str>) -> Vec<String> {
     let mut cmdline = String::from("mzd_boot.live_usb=1");
     if let Some(extra) = extra_cmdline {
         let trimmed = extra.trim();
@@ -631,22 +635,77 @@ pub fn build_stage2_try_usb_args(
         "boot".to_string(),
         "--boot-dir".to_string(),
         bundle_dir.to_string_lossy().to_string(),
-        "--kexec-module".to_string(),
-        kexec_module.to_string_lossy().to_string(),
         "--extra-cmdline".to_string(),
         cmdline,
         "--no-bootloop-track".to_string(),
     ]
 }
 
+/// Build the `mzd-carrier boot` CLI argument list for booting an installed OS slot from Stage 2
+/// (uses the slot's own verified `cmu-boot.toml` `kexec_module` and skips `cmu-boot.state`
+/// writes because Stage 2 `BootControlStore` owns boot-attempt tracking).
+pub fn build_stage2_boot_installed_args(
+    boot_dir: &Path,
+    extra_cmdline: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "boot".to_string(),
+        "--boot-dir".to_string(),
+        boot_dir.to_string_lossy().to_string(),
+        "--no-bootloop-track".to_string(),
+    ];
+    if let Some(extra) = extra_cmdline {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            args.push("--extra-cmdline".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
+    args
+}
+
+/// Mandatory Stock `3.0.35` `ATAG_CMDLINE` source for [`build_stage2_boot_stock_args`], ensuring
+/// at compile time that Stage 2 never boots Stock Mazda Connect with an empty `ATAG_CMDLINE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StockCmdlineSource<'a> {
+    File(&'a Path),
+    Inline(&'a str),
+}
+
+/// Sanitize the currently running Stock `3.0.35` `/proc/cmdline` as a fallback `ATAG_CMDLINE`
+/// when `p3:/mzd-boot/factory/stock-cmdline` is absent: strips Stage 2 / PID-1 / bench tokens
+/// (`rdinit=*`, `usbcore.authorized_default=*`, `mzd_boot.*`, `mzd.bench=*`, `gl_fh.*`) while
+/// preserving Mazda's factory `console=`, `video=mxcfb0:...`, `gpumem`, `dmfc=3`, etc.
+pub fn sanitize_stock_cmdline_fallback(raw_proc_cmdline: &str) -> Option<String> {
+    let kept: Vec<&str> = raw_proc_cmdline
+        .split_whitespace()
+        .filter(|tok| {
+            !tok.is_empty()
+                && tok.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                && !tok.starts_with("rdinit=")
+                && !tok.starts_with("usbcore.authorized_default=")
+                && !tok.starts_with("mzd_boot.")
+                && !tok.starts_with("mzd.bench=")
+                && !tok.starts_with("gl_fh.")
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(" "))
+    }
+}
+
 /// Build the `mzd-carrier kexec-stock --via-kexec-module` CLI argument list for booting factory
-/// Stock Mazda Connect from verified Stage 2 factory backups (`p3:/mzd-boot/factory/`).
+/// Stock Mazda Connect from verified Stage 2 factory backups (`p3:/mzd-boot/factory/`), always
+/// supplying Stock's `ATAG_CMDLINE` (`--cmdline-file` or sanitized `--cmdline`).
 pub fn build_stage2_boot_stock_args(
     stock_zimage: &Path,
     stock_initrd: &Path,
     kexec_module: &Path,
+    cmdline: StockCmdlineSource<'_>,
 ) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "kexec-stock".to_string(),
         "--zimage".to_string(),
         stock_zimage.to_string_lossy().to_string(),
@@ -654,7 +713,76 @@ pub fn build_stage2_boot_stock_args(
         stock_initrd.to_string_lossy().to_string(),
         "--via-kexec-module".to_string(),
         kexec_module.to_string_lossy().to_string(),
-    ]
+    ];
+    match cmdline {
+        StockCmdlineSource::File(path) => {
+            args.push("--cmdline-file".to_string());
+            args.push(path.to_string_lossy().to_string());
+        }
+        StockCmdlineSource::Inline(raw) => {
+            args.push("--cmdline".to_string());
+            args.push(raw.to_string());
+        }
+    }
+    args
+}
+
+/// Resolve an OS USB bundle's rootfs payload (`rootfs.tar` or `rootfs/` directory, rejecting
+/// symlinks), checking `bundle_root`, its parent mount root when `bundle_root` ends with `boot/`
+/// (standard `<usb>/boot/cmu-boot.toml` + `<usb>/rootfs.tar` layout), `bundle_root/boot/`, and an
+/// optional secondary mount root fallback.
+pub fn resolve_bundle_rootfs_source(
+    bundle_root: &Path,
+    bundle: &UsbBundleInfo,
+    extra_fallback_root: Option<&Path>,
+) -> Result<crate::path_a::RootfsSource, String> {
+    let mut candidates: Vec<PathBuf> = vec![bundle_root.to_path_buf()];
+    if bundle_root.file_name().and_then(|n| n.to_str()) == Some("boot")
+        && let Some(parent) = bundle_root.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        candidates.push(parent.to_path_buf());
+    }
+    candidates.push(bundle_root.join("boot"));
+    if let Some(extra) = extra_fallback_root {
+        if !candidates.iter().any(|c| c == extra) {
+            candidates.push(extra.to_path_buf());
+        }
+        let extra_boot = extra.join("boot");
+        if !candidates.iter().any(|c| c == &extra_boot) {
+            candidates.push(extra_boot);
+        }
+    }
+
+    for dir in &candidates {
+        let tar_cand = dir.join("rootfs.tar");
+        if let Ok(m) = fs::symlink_metadata(&tar_cand)
+            && !m.file_type().is_symlink()
+            && m.file_type().is_file()
+        {
+            let sha = bundle
+                .rootfs_tar_sha256
+                .as_deref()
+                .map(crate::sha256::Digest::from_hex)
+                .transpose()
+                .map_err(|e| format!("invalid rootfs.tar SHA-256: {e}"))?;
+            return Ok(crate::path_a::RootfsSource::TarFile {
+                path: tar_cand,
+                expected_sha256: sha,
+            });
+        }
+        let dir_cand = dir.join("rootfs");
+        if let Ok(m) = fs::symlink_metadata(&dir_cand)
+            && !m.file_type().is_symlink()
+            && m.file_type().is_dir()
+        {
+            return Ok(crate::path_a::RootfsSource::Directory(dir_cand));
+        }
+    }
+    Err(format!(
+        "USB bundle {} missing rootfs.tar or rootfs/ directory",
+        bundle_root.display()
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -664,13 +792,13 @@ pub mod linux_stage2 {
     use crate::WriteSafetyAuth;
     use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind, FbProgressSpec};
     use crate::path_a::{
-        MzdBootPayloadSpec, PathAInstallOptions, PathAUninstallOptions, RootfsSource,
-        SlotOsInstallSpec, execute_path_a_ab_swap, execute_path_a_install_or_resume,
+        MzdBootPayloadSpec, PathAInstallOptions, PathAUninstallOptions, SlotOsInstallSpec,
+        execute_path_a_ab_swap, execute_path_a_install_or_resume,
         execute_path_a_uninstall_or_resume,
     };
     use crate::pid1_helper::linux_sys::{
-        Pid1PathAOps, VipKeepaliveGuard, mount_fs, sync_all_filesystems, sync_and_reboot,
-        umount_path, wait_block_dev,
+        MS_NOATIME, MS_RDONLY, Pid1PathAOps, VipKeepaliveGuard, blank_lvds_display_best_effort,
+        mount_fs, sync_all_filesystems, sync_and_reboot, umount_path, wait_block_dev,
     };
     use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind};
     use crate::sha256::Digest;
@@ -680,7 +808,8 @@ pub mod linux_stage2 {
         RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryStage, load_recovery_journal,
     };
     use mzd_boot_layout::two_stage_mbr::{
-        STAGE2_FACTORY_SECTOR0_REL, STAGE2_STOCK_INITRD_REL, STAGE2_STOCK_ZIMAGE_REL,
+        STAGE2_FACTORY_SECTOR0_REL, STAGE2_STOCK_CMDLINE_REL, STAGE2_STOCK_INITRD_REL,
+        STAGE2_STOCK_ZIMAGE_REL,
     };
     use mzd_boot_menu::fbdev::Fb0Display;
     use mzd_boot_menu::hw_linux::{
@@ -790,51 +919,51 @@ pub mod linux_stage2 {
             })
         }
 
-        fn resolve_rootfs_source(
-            bundle_dir: &Path,
-            bundle: &UsbBundleInfo,
-        ) -> Result<RootfsSource, String> {
-            let tar_cand = bundle_dir.join("rootfs.tar");
-            if let Ok(m) = fs::symlink_metadata(&tar_cand)
-                && !m.file_type().is_symlink()
-                && m.file_type().is_file()
-            {
-                let sha = bundle
-                    .rootfs_tar_sha256
-                    .as_deref()
-                    .map(Digest::from_hex)
-                    .transpose()
-                    .map_err(|e| format!("invalid rootfs.tar SHA-256: {e}"))?;
-                return Ok(RootfsSource::TarFile {
-                    path: tar_cand,
-                    expected_sha256: sha,
-                });
+        fn mount_scratch_rw(dev: &str, mnt: &str) -> Result<(), String> {
+            match mount_fs(dev, mnt, "vfat", MS_NOATIME, "") {
+                Ok(()) => Ok(()),
+                Err(vfat_err) => match mount_fs(dev, mnt, "ext4", MS_NOATIME, "") {
+                    Ok(()) => Ok(()),
+                    Err(ext4_err) => Err(format!(
+                        "failed to mount scratch device {dev} RW (vfat: {vfat_err}; ext4: {ext4_err})"
+                    )),
+                },
             }
-            let dir_cand = bundle_dir.join("rootfs");
-            if let Ok(m) = fs::symlink_metadata(&dir_cand)
-                && !m.file_type().is_symlink()
-                && m.file_type().is_dir()
-            {
-                return Ok(RootfsSource::Directory(dir_cand));
-            }
-            Err(format!(
-                "USB bundle {} missing rootfs.tar or rootfs/ directory",
-                bundle_dir.display()
-            ))
         }
 
         fn remount_stage2_partitions_best_effort(&self) {
             let p3_str = self.paths.p3_dir.to_string_lossy().to_string();
             let data_str = self.paths.data_dir.to_string_lossy().to_string();
-            if self.paths.data_dir != self.paths.p3_dir {
-                let _ = mount_fs("/dev/mmcblk0p4", &data_str, "ext4", 0x0400, "");
-                let _ = mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", 0x0401, "");
-            } else {
-                let _ = mount_fs("/dev/mmcblk0p3", &data_str, "ext4", 0x0400, "");
+            let has_p4 = Path::new("/dev/mmcblk0p4").exists();
+            let has_p3 = Path::new("/dev/mmcblk0p3").exists();
+            if self.paths.data_dir != self.paths.p3_dir && has_p4 {
+                if let Err(e) = mount_fs("/dev/mmcblk0p4", &data_str, "ext4", MS_NOATIME, "") {
+                    eprintln!("STAGE2_REMOUNT_WARN: /dev/mmcblk0p4 -> {data_str}: {e}");
+                }
+                if has_p3
+                    && let Err(e) = mount_fs(
+                        "/dev/mmcblk0p3",
+                        &p3_str,
+                        "ext4",
+                        MS_RDONLY | MS_NOATIME,
+                        "",
+                    )
+                {
+                    eprintln!("STAGE2_REMOUNT_WARN: /dev/mmcblk0p3 -> {p3_str}: {e}");
+                }
+            } else if has_p3
+                && let Err(e) = mount_fs("/dev/mmcblk0p3", &data_str, "ext4", MS_NOATIME, "")
+            {
+                eprintln!("STAGE2_REMOUNT_WARN: /dev/mmcblk0p3 -> {data_str}: {e}");
             }
         }
 
-        fn run_carrier(&self, args: &[String], ctx: &str) -> Result<(), String> {
+        fn run_carrier(
+            &self,
+            args: &[String],
+            require_kexec_module: bool,
+            ctx: &str,
+        ) -> Result<(), String> {
             let bin_ok = fs::symlink_metadata(&self.paths.carrier_bin)
                 .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
                 .unwrap_or(false);
@@ -844,14 +973,16 @@ pub mod linux_stage2 {
                     self.paths.carrier_bin.display()
                 ));
             }
-            let kmod_ok = fs::symlink_metadata(&self.paths.kexec_module)
-                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-                .unwrap_or(false);
-            if !kmod_ok {
-                return Err(format!(
-                    "{ctx}: non-symlink oc_kexec_jump.ko missing at {}",
-                    self.paths.kexec_module.display()
-                ));
+            if require_kexec_module {
+                let kmod_ok = fs::symlink_metadata(&self.paths.kexec_module)
+                    .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                    .unwrap_or(false);
+                if !kmod_ok {
+                    return Err(format!(
+                        "{ctx}: non-symlink oc_kexec_jump.ko missing at {}",
+                        self.paths.kexec_module.display()
+                    ));
+                }
             }
             sync_all_filesystems();
             let out = Command::new(&self.paths.carrier_bin)
@@ -983,12 +1114,10 @@ pub mod linux_stage2 {
             let _ = fs::create_dir_all(&scratch_mnt);
             let scratch_str = scratch_mnt.to_string_lossy().to_string();
             let dev_str = scratch_dev_path.to_string_lossy().to_string();
-            let mounted = mount_fs(&dev_str, &scratch_str, "vfat", 0x0400, "").is_ok()
-                || mount_fs(&dev_str, &scratch_str, "ext4", 0x0400, "").is_ok();
-            if !mounted {
+            if let Err(err) = Self::mount_scratch_rw(&dev_str, &scratch_str) {
                 let _ = vip_guard.stop_and_join();
                 return Stage2ActionOutcome::Failed {
-                    err: format!("failed to mount scratch device {dev_str} RW"),
+                    err,
                     recovery_in_progress: false,
                 };
             }
@@ -1009,10 +1138,11 @@ pub mod linux_stage2 {
                 orig_initramfs_path.clone()
             };
 
-            let rootfs_source = match Self::resolve_rootfs_source(&effective_bundle_root, bundle)
-                .or_else(|_| Self::resolve_rootfs_source(&scratch_mnt, bundle))
-                .or_else(|_| Self::resolve_rootfs_source(&scratch_mnt.join("boot"), bundle))
-            {
+            let rootfs_source = match resolve_bundle_rootfs_source(
+                &effective_bundle_root,
+                bundle,
+                Some(&scratch_mnt),
+            ) {
                 Ok(s) => s,
                 Err(e) => {
                     umount_path(&scratch_str);
@@ -1028,7 +1158,13 @@ pub mod linux_stage2 {
             let _ = fs::create_dir_all(&self.paths.p3_dir);
             let p1_str = self.paths.p1_dir.to_string_lossy().to_string();
             let p3_str = self.paths.p3_dir.to_string_lossy().to_string();
-            if let Err(e) = mount_fs("/dev/mmcblk0p1", &p1_str, "relfs", 0x0401, "") {
+            if let Err(e) = mount_fs(
+                "/dev/mmcblk0p1",
+                &p1_str,
+                "relfs",
+                MS_RDONLY | MS_NOATIME,
+                "",
+            ) {
                 umount_path(&scratch_str);
                 let _ = vip_guard.stop_and_join();
                 return Stage2ActionOutcome::Failed {
@@ -1086,6 +1222,11 @@ pub mod linux_stage2 {
             umount_path(&p1_str);
             umount_path(&scratch_str);
             self.active_usb_guard = None;
+            // Remount OS data partition on success (so `refresh_menu_state_from_store` reads the
+            // newly written `boot-state.toml`) AND on pre-write failure (if partitions existed).
+            if res.is_ok() || !rec_in_prog {
+                self.remount_stage2_partitions_best_effort();
+            }
             let _ = vip_guard.stop_and_join();
 
             match res {
@@ -1105,7 +1246,8 @@ pub mod linux_stage2 {
             usb_dev: Option<&Path>,
             _store: &mut dyn BootControlStore,
         ) -> Stage2ActionOutcome {
-            let rootfs_source = match Self::resolve_rootfs_source(&bundle.bundle_dir, bundle) {
+            let rootfs_source = match resolve_bundle_rootfs_source(&bundle.bundle_dir, bundle, None)
+            {
                 Ok(s) => s,
                 Err(e) => {
                     return Stage2ActionOutcome::Failed {
@@ -1201,12 +1343,10 @@ pub mod linux_stage2 {
             let _ = fs::create_dir_all(&scratch_mnt);
             let scratch_str = scratch_mnt.to_string_lossy().to_string();
             let dev_str = scratch_dev_path.to_string_lossy().to_string();
-            let mounted = mount_fs(&dev_str, &scratch_str, "vfat", 0x0400, "").is_ok()
-                || mount_fs(&dev_str, &scratch_str, "ext4", 0x0400, "").is_ok();
-            if !mounted {
+            if let Err(err) = Self::mount_scratch_rw(&dev_str, &scratch_str) {
                 let _ = vip_guard.stop_and_join();
                 return Stage2ActionOutcome::Failed {
-                    err: format!("failed to mount scratch device {dev_str} RW"),
+                    err,
                     recovery_in_progress: false,
                 };
             }
@@ -1221,7 +1361,13 @@ pub mod linux_stage2 {
                 sync_all_filesystems();
                 umount_path(&data_str);
             }
-            if let Err(e) = mount_fs("/dev/mmcblk0p1", &p1_str, "relfs", 0x0401, "") {
+            if let Err(e) = mount_fs(
+                "/dev/mmcblk0p1",
+                &p1_str,
+                "relfs",
+                MS_RDONLY | MS_NOATIME,
+                "",
+            ) {
                 umount_path(&scratch_str);
                 self.remount_stage2_partitions_best_effort();
                 let _ = vip_guard.stop_and_join();
@@ -1235,8 +1381,15 @@ pub mod linux_stage2 {
                 "/sys/block/mmcblk0/mmcblk0p3/dev",
                 20,
                 Duration::from_millis(50),
+            ) && let Err(e) = mount_fs(
+                "/dev/mmcblk0p3",
+                &p3_str,
+                "ext4",
+                MS_RDONLY | MS_NOATIME,
+                "",
             ) {
-                let _ = mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", 0x0401, "");
+                // Harmless if already mounted RO/RW; log loudly on any unexpected failure.
+                eprintln!("STAGE2_RESTORE_P3_MOUNT_NOTE: {e}");
             }
 
             let s0_fallback = self.paths.factory_sector0_fallback.clone().or_else(|| {
@@ -1313,14 +1466,8 @@ pub mod linux_stage2 {
                     boot_dir.display()
                 ));
             }
-            let args = vec![
-                "boot".to_string(),
-                "--boot-dir".to_string(),
-                boot_dir.to_string_lossy().to_string(),
-                "--kexec-module".to_string(),
-                self.paths.kexec_module.to_string_lossy().to_string(),
-            ];
-            self.run_carrier(&args, "stage2-boot-installed")
+            let args = build_stage2_boot_installed_args(&boot_dir, None);
+            self.run_carrier(&args, false, "stage2-boot-installed")
         }
 
         fn boot_stock_mazda_connect(&mut self) -> Result<(), String> {
@@ -1333,8 +1480,38 @@ pub mod linux_stage2 {
                     initrd.display()
                 ));
             }
-            let args = build_stage2_boot_stock_args(&zimg, &initrd, &self.paths.kexec_module);
-            self.run_carrier(&args, "stage2-boot-stock")
+            let cmdline_file = self.paths.p3_dir.join(STAGE2_STOCK_CMDLINE_REL);
+            let cmdline_file_ok = fs::symlink_metadata(&cmdline_file)
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file() && m.len() > 0)
+                .unwrap_or(false);
+            let args = if cmdline_file_ok {
+                build_stage2_boot_stock_args(
+                    &zimg,
+                    &initrd,
+                    &self.paths.kexec_module,
+                    StockCmdlineSource::File(&cmdline_file),
+                )
+            } else {
+                let raw = fs::read_to_string("/proc/cmdline").map_err(|e| {
+                    format!(
+                        "Stage 2 factory Stock cmdline missing at {} and failed to read /proc/cmdline: {e}",
+                        cmdline_file.display()
+                    )
+                })?;
+                let sanitized = sanitize_stock_cmdline_fallback(&raw).ok_or_else(|| {
+                    format!(
+                        "Stage 2 factory Stock cmdline missing at {} and sanitized /proc/cmdline is empty",
+                        cmdline_file.display()
+                    )
+                })?;
+                build_stage2_boot_stock_args(
+                    &zimg,
+                    &initrd,
+                    &self.paths.kexec_module,
+                    StockCmdlineSource::Inline(&sanitized),
+                )
+            };
+            self.run_carrier(&args, true, "stage2-boot-stock")
         }
 
         fn try_usb_bundle(
@@ -1342,9 +1519,8 @@ pub mod linux_stage2 {
             bundle: &UsbBundleInfo,
             _usb_dev: Option<&Path>,
         ) -> Result<(), String> {
-            let args =
-                build_stage2_try_usb_args(&bundle.bundle_dir, &self.paths.kexec_module, None);
-            self.run_carrier(&args, "stage2-try-usb")
+            let args = build_stage2_try_usb_args(&bundle.bundle_dir, None);
+            self.run_carrier(&args, false, "stage2-try-usb")
         }
 
         fn is_media_removed(&self, dev: &Path) -> bool {
@@ -1354,6 +1530,13 @@ pub mod linux_stage2 {
         }
 
         fn reboot_system(&mut self) -> Result<(), String> {
+            self.active_usb_guard = None;
+            sync_all_filesystems();
+            umount_path(&self.paths.data_dir.to_string_lossy());
+            if self.paths.p3_dir != self.paths.data_dir {
+                umount_path(&self.paths.p3_dir.to_string_lossy());
+            }
+            blank_lvds_display_best_effort();
             sync_and_reboot();
         }
     }
@@ -1879,22 +2062,66 @@ mod tests {
         );
         assert_eq!(select_stage2_os_data_dev(false, false), None);
 
-        let try_args = build_stage2_try_usb_args(
-            Path::new("/run/mzd-boot/usb"),
-            Path::new("/lib/mzd-boot/oc_kexec_jump.ko"),
-            None,
-        );
+        let try_args = build_stage2_try_usb_args(Path::new("/run/mzd-boot/usb"), None);
+        assert_eq!(try_args[0], "boot");
         assert!(try_args.contains(&"mzd_boot.live_usb=1".to_string()));
         assert!(try_args.contains(&"--no-bootloop-track".to_string()));
-        assert!(try_args.contains(&"--kexec-module".to_string()));
+        assert!(!try_args.contains(&"--kexec-module".to_string()));
 
-        let stock_args = build_stage2_boot_stock_args(
+        let boot_args = build_stage2_boot_installed_args(
+            Path::new("/tmp/mzd-data/mzd-boot/slots/a/boot"),
+            None,
+        );
+        assert_eq!(boot_args[0], "boot");
+        assert!(boot_args.contains(&"--no-bootloop-track".to_string()));
+        assert!(!boot_args.contains(&"--kexec-module".to_string()));
+
+        let stock_file_args = build_stage2_boot_stock_args(
             Path::new("/tmp/p3/mzd-boot/factory/stock-zimage"),
             Path::new("/tmp/p3/mzd-boot/factory/stock-initrd"),
             Path::new("/lib/mzd-boot/oc_kexec_jump.ko"),
+            StockCmdlineSource::File(Path::new("/tmp/p3/mzd-boot/factory/stock-cmdline")),
         );
-        assert_eq!(stock_args[0], "kexec-stock");
-        assert!(stock_args.contains(&"--via-kexec-module".to_string()));
+        assert_eq!(stock_file_args[0], "kexec-stock");
+        assert!(stock_file_args.contains(&"--via-kexec-module".to_string()));
+        assert!(stock_file_args.contains(&"--cmdline-file".to_string()));
+
+        let sanitized = sanitize_stock_cmdline_fallback(
+            "console=ttymxc1,115200 video=mxcfb0:dev=ldb,LDB-WVGA rdinit=/mzd-boot usbcore.authorized_default=1 mzd_boot.stock_pid1=1 mzd.bench=1 gl_fh.x=1 dmfc=3",
+        )
+        .expect("sanitized fallback cmdline");
+        assert_eq!(
+            sanitized,
+            "console=ttymxc1,115200 video=mxcfb0:dev=ldb,LDB-WVGA dmfc=3"
+        );
+        assert_eq!(
+            sanitize_stock_cmdline_fallback("rdinit=/mzd-boot mzd.bench=1"),
+            None
+        );
+
+        let stock_inline_args = build_stage2_boot_stock_args(
+            Path::new("/tmp/p3/mzd-boot/factory/stock-zimage"),
+            Path::new("/tmp/p3/mzd-boot/factory/stock-initrd"),
+            Path::new("/lib/mzd-boot/oc_kexec_jump.ko"),
+            StockCmdlineSource::Inline(&sanitized),
+        );
+        assert!(stock_inline_args.contains(&"--cmdline".to_string()));
+        assert!(stock_inline_args.contains(&sanitized));
+
+        // P1-4: root-level `rootfs.tar` alongside `boot/cmu-boot.toml` resolves cleanly!
+        let usb_tmp = TempDir::new("ab-root-tar");
+        let usb_boot = usb_tmp.path().join("boot");
+        fs::create_dir_all(&usb_boot).unwrap();
+        let root_tar = usb_tmp.path().join("rootfs.tar");
+        fs::write(&root_tar, b"tar-bytes").unwrap();
+        let mut usb_bundle = sample_usb_bundle("Greenlight", "2.2.0");
+        usb_bundle.bundle_dir = usb_boot.clone();
+        match resolve_bundle_rootfs_source(&usb_boot, &usb_bundle, None)
+            .expect("resolve root-level rootfs.tar from boot/ bundle_dir")
+        {
+            crate::path_a::RootfsSource::TarFile { path, .. } => assert_eq!(path, root_tar),
+            other => panic!("expected root-level TarFile, got {other:?}"),
+        }
 
         // PID-1 action.env parser accepts GL_FH_ACTION=stage2-menu & options
         let parsed = crate::pid1_helper::parse_action_env(

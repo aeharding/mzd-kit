@@ -1529,6 +1529,7 @@ version = "0.4.0"
 dependencies = [
  "libc",
  "mzd-boot-kexec",
+ "mzd-option-a2-ffx00",
 ]
 
 [[package]]
