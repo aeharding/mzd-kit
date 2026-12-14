@@ -240,7 +240,9 @@ pub mod linux {
 
     impl BtWorkerHandle {
         pub fn submit(&self, cmd: BtHwCommand) {
-            let _ = self.tx.try_send(cmd);
+            if let Err(e) = self.tx.try_send(cmd) {
+                eprintln!("mzdd: bluez worker command enqueue failed: {e}");
+            }
         }
     }
 
@@ -288,6 +290,7 @@ pub mod linux {
         desired_timeout_s: u16,
         pending_connect_addr: Option<String>,
         last_unavail_notice_at: Option<Instant>,
+        last_bootstrap_warn_at: Option<Instant>,
     }
 
     impl<F: Fn(BtBackendUpdate)> DbusWorker<F> {
@@ -313,6 +316,7 @@ pub mod linux {
                 desired_timeout_s: 120,
                 pending_connect_addr: None,
                 last_unavail_notice_at: None,
+                last_bootstrap_warn_at: None,
             }
         }
 
@@ -373,12 +377,8 @@ pub mod linux {
                         discoverable,
                         pairable,
                     } => {
-                        if !discoverable {
-                            self.desired_discoverable = false;
-                        }
-                        if !pairable {
-                            self.desired_pairable = false;
-                        }
+                        self.desired_discoverable = discoverable;
+                        self.desired_pairable = pairable;
                         self.emit(BtBackendUpdate::AdapterState {
                             discoverable,
                             pairable,
@@ -443,35 +443,66 @@ pub mod linux {
             if !self.bootstrapped && now >= self.next_bootstrap_at {
                 let alias = self.adapter_name.clone();
                 let res = match self.client.as_mut() {
-                    Some(c) => c.bootstrap_bluez(&alias),
+                    Some(c) => {
+                        c.set_initial_pairing_intent(
+                            self.desired_discoverable,
+                            self.desired_timeout_s,
+                        );
+                        c.bootstrap_bluez(&alias)
+                    }
                     None => return,
                 };
                 match res {
                     Ok(true) => {
                         self.bootstrapped = true;
+                        self.last_bootstrap_warn_at = None;
                         self.emit(BtBackendUpdate::Fault(None));
-                        if let Some(ref mut c) = self.client {
-                            let adapter_path = c.adapter().map(|a| a.path.as_str()).unwrap_or("");
-                            let paired_len = c.paired_devices().len();
-                            eprintln!(
-                                "mzdd: bluez ready adapter={adapter_path} alias=\"{}\" paired={paired_len}",
-                                self.adapter_name
-                            );
-                            if self.desired_discoverable {
-                                let _ = c.set_discoverable(true, self.desired_timeout_s);
-                            } else if self.desired_pairable {
-                                let _ = c.set_pairable(true);
-                            }
-                            if let Some(addr) = self.pending_connect_addr.take() {
-                                let _ = c.connect_device(&addr);
-                            }
+                        let (adapter_path, paired_len) = self
+                            .client
+                            .as_ref()
+                            .map(|c| {
+                                (
+                                    c.adapter().map(|a| a.path.clone()).unwrap_or_default(),
+                                    c.paired_devices().len(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        eprintln!(
+                            "mzdd: bluez ready adapter={adapter_path} alias=\"{}\" paired={paired_len}",
+                            self.adapter_name
+                        );
+                        if self.desired_discoverable {
+                            let timeout_s = self.desired_timeout_s;
+                            self.call_client("bootstrap_start_pairing", |c| {
+                                c.set_discoverable(true, timeout_s)
+                            });
+                        } else if self.desired_pairable {
+                            self.call_client("bootstrap_pairable", |c| c.set_pairable(true));
+                        }
+                        if let Some(addr) = self.pending_connect_addr.take() {
+                            self.call_client("bootstrap_connect", |c| c.connect_device(&addr));
                         }
                     }
                     Ok(false) => {
                         self.next_bootstrap_at = now + Duration::from_millis(250);
                     }
                     Err(e) if e.is_transport_fatal() => self.on_err("bootstrap", e),
-                    Err(_) => {
+                    Err(e) => {
+                        let expected_boot_wait = matches!(
+                            &e,
+                            DbusError::Remote { name, .. }
+                                if name == "org.freedesktop.DBus.Error.ServiceUnknown"
+                                    || name == "org.freedesktop.DBus.Error.NameHasNoOwner"
+                                    || name.starts_with("org.freedesktop.DBus.Error.Spawn.")
+                        );
+                        if !expected_boot_wait
+                            && self
+                                .last_bootstrap_warn_at
+                                .map_or(true, |ts| ts.elapsed() >= Duration::from_secs(2))
+                        {
+                            self.last_bootstrap_warn_at = Some(now);
+                            eprintln!("mzdd: bluez bootstrap warn: {e}");
+                        }
                         self.next_bootstrap_at = now + Duration::from_millis(250);
                     }
                 }
@@ -522,9 +553,11 @@ pub mod linux {
                         )));
                         return;
                     }
+                    eprintln!("mzdd: bluez start pairing timeout_s={timeout_s}");
                     self.call_client("start_pairing", |c| c.set_discoverable(true, timeout_s));
                 }
                 BtHwCommand::CancelPairing => {
+                    eprintln!("mzdd: bluez cancel pairing");
                     self.desired_discoverable = false;
                     self.desired_pairable = false;
                     self.call_client("cancel_pairing", |c| c.set_discoverable(false, 0));
@@ -557,17 +590,16 @@ pub mod linux {
                     }
                 }
                 BtHwCommand::ClearAll => {
+                    eprintln!("mzdd: bluez clear all paired devices");
                     self.desired_discoverable = false;
                     self.desired_pairable = false;
                     self.pending_connect_addr = None;
                     if self.bootstrapped {
-                        if let Some(ref mut c) = self.client {
-                            let _ = c.set_discoverable(false, 0);
-                            let _ = c.set_pairable(false);
-                            if let Err(e) = c.remove_all_devices() {
-                                self.on_err("clear_all", e);
-                            }
-                        }
+                        self.call_client("clear_all_discoverable", |c| {
+                            c.set_discoverable(false, 0)
+                        });
+                        self.call_client("clear_all_pairable", |c| c.set_pairable(false));
+                        self.call_client("clear_all_remove", |c| c.remove_all_devices());
                     }
                     self.emit(BtBackendUpdate::Devices(Vec::new()));
                     self.emit(BtBackendUpdate::Fault(None));

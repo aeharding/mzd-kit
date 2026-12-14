@@ -27,6 +27,8 @@ use std::time::Duration;
 pub const LVDS_UART_DEV: &str = "/dev/ttymxc0";
 pub const LVDS_INT_GPIO: u32 = 164; // GPIO6_IO04 (DI_LVDS_INT)
 pub const LVDS_POLL_DEADLINE: Duration = Duration::from_micros(4_500);
+/// Failsafe lift release timeout (ms) when UART polls drop/time out while any touch slot is held.
+pub const LVDS_TOUCH_FAILSAFE_RELEASE_MS: u32 = 250;
 
 pub const LVDS_SER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x80, 0x95, 0x01, 0x00];
 pub const LVDS_DESER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x90, 0x95, 0x01, 0x00];
@@ -81,6 +83,161 @@ impl TouchFrameBatch {
     #[inline]
     pub fn as_slice(&self) -> &[MzdInputEvent] {
         &self.events[..self.len]
+    }
+}
+
+/// Zero-allocation stack batch of normalized touch transitions (`Down`/`Move`/`Up`) emitted by
+/// [`LvdsTouchTracker`] for one LVDS poll cycle (up to 4 active contacts + 4 synthesized lifts).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TouchTransitionBatch {
+    pub len: usize,
+    pub events: [MzdInputEvent; 8],
+}
+
+impl TouchTransitionBatch {
+    #[inline]
+    pub fn as_slice(&self) -> &[MzdInputEvent] {
+        &self.events[..self.len]
+    }
+
+    #[inline]
+    fn push(&mut self, ev: MzdInputEvent) {
+        if self.len < self.events.len() {
+            self.events[self.len] = ev;
+            self.len += 1;
+        }
+    }
+}
+
+/// Zero-allocation 4-slot stateful LVDS touch lift tracker.
+///
+/// On Mazda Connect Gen-1 hardware, lifting a finger causes the 7" Display MCU to return a valid
+/// checksummed frame with zero active contacts (`raw_id < 2` -> `TouchFrameBatch { len: 0 }`)
+/// rather than an explicit `state == 0x20` lift record. `LvdsTouchTracker` tracks all 4 slots so:
+/// - Every valid `Some(batch)` (including `batch.len == 0`) synthesizes `InputPhase::Up` for any
+///   previously active slot absent from the frame (zero frozen drags / zero blocked Commander focus).
+/// - Active contacts are normalized strictly to `InputPhase::Down` on first appearance and
+///   `InputPhase::Move` while held; explicit `Up`/`Cancel` emits at most one `Up` (zero duplicates).
+/// - If UART polls return `None` for `>= 250 ms` while any slot is held, `poll_timeout_release()`
+///   synthesizes `InputPhase::Up` for all held slots so a dropped poll at lift can never glue a
+///   finger down permanently.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LvdsTouchTracker {
+    active: [Option<(i16, i16)>; 4],
+    last_valid_ms: Option<u32>,
+}
+
+impl LvdsTouchTracker {
+    pub const fn new() -> Self {
+        Self {
+            active: [None; 4],
+            last_valid_ms: None,
+        }
+    }
+
+    #[inline]
+    pub fn any_active(&self) -> bool {
+        self.active.iter().any(Option::is_some)
+    }
+
+    /// Process a valid decoded `TouchFrameBatch` (MUST be called for `batch.len == 0` too!).
+    pub fn process_frame(
+        &mut self,
+        batch: &TouchFrameBatch,
+        ts_ms: u32,
+        seq_counter: &mut u32,
+    ) -> TouchTransitionBatch {
+        self.last_valid_ms = Some(ts_ms);
+        let mut seen = [false; 4];
+        let mut out = TouchTransitionBatch::default();
+
+        for &ev in batch.as_slice() {
+            let slot = ev.code as usize;
+            if slot >= self.active.len() {
+                continue;
+            }
+            seen[slot] = true;
+            if ev.phase == InputPhase::Up as u8 || ev.phase == InputPhase::Cancel as u8 {
+                if self.active[slot].take().is_some() {
+                    *seq_counter = seq_counter.wrapping_add(1);
+                    out.push(MzdInputEvent::touch(
+                        ts_ms,
+                        slot as u8,
+                        InputPhase::Up,
+                        ev.x,
+                        ev.y,
+                        *seq_counter,
+                    ));
+                }
+            } else {
+                let phase = if self.active[slot].is_some() {
+                    InputPhase::Move
+                } else {
+                    InputPhase::Down
+                };
+                self.active[slot] = Some((ev.x, ev.y));
+                *seq_counter = seq_counter.wrapping_add(1);
+                out.push(MzdInputEvent::touch(
+                    ts_ms,
+                    slot as u8,
+                    phase,
+                    ev.x,
+                    ev.y,
+                    *seq_counter,
+                ));
+            }
+        }
+
+        for slot in 0..self.active.len() {
+            if !seen[slot] {
+                if let Some((lx, ly)) = self.active[slot].take() {
+                    *seq_counter = seq_counter.wrapping_add(1);
+                    out.push(MzdInputEvent::touch(
+                        ts_ms,
+                        slot as u8,
+                        InputPhase::Up,
+                        lx,
+                        ly,
+                        *seq_counter,
+                    ));
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Failsafe lift release when `poll_touch_frame()` returns `None` for `>= 250 ms` since the
+    /// last valid frame while any slot is still held.
+    pub fn poll_timeout_release(
+        &mut self,
+        now_ms: u32,
+        seq_counter: &mut u32,
+    ) -> TouchTransitionBatch {
+        let mut out = TouchTransitionBatch::default();
+        if !self.any_active() {
+            return out;
+        }
+        let Some(last_ms) = self.last_valid_ms else {
+            return out;
+        };
+        if now_ms.wrapping_sub(last_ms) < LVDS_TOUCH_FAILSAFE_RELEASE_MS {
+            return out;
+        }
+        for slot in 0..self.active.len() {
+            if let Some((lx, ly)) = self.active[slot].take() {
+                *seq_counter = seq_counter.wrapping_add(1);
+                out.push(MzdInputEvent::touch(
+                    now_ms,
+                    slot as u8,
+                    InputPhase::Up,
+                    lx,
+                    ly,
+                    *seq_counter,
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -790,6 +947,209 @@ mod tests {
         assert_eq!(batch.events[0].x, 400);
         assert_eq!(batch.events[0].y, 240);
         assert_eq!(seq, 1);
+    }
+
+    fn build_wire_contacts(contacts: &[(u8, u8, u16, u16)]) -> Vec<u8> {
+        let count = contacts.len().max(1);
+        let body_len = 1 + count * 7;
+        let mut pkt = vec![0u8; 4 + body_len + 1];
+        pkt[0..5].copy_from_slice(&[0x79, 0x02, 0x00, body_len as u8, 0x03]);
+        if contacts.is_empty() {
+            // Mazda3 idle/finger-lift frame: valid checksummed 13 B frame with raw_id=0 (< 2).
+            pkt[5] = 0;
+        } else {
+            for (i, &(raw_id, state, x, y_inv)) in contacts.iter().enumerate() {
+                let rec = &mut pkt[5 + i * 7..5 + (i + 1) * 7];
+                rec[0] = raw_id;
+                rec[1] = state;
+                rec[2] = (x >> 2) as u8;
+                rec[3] = (y_inv >> 2) as u8;
+                rec[4] = (((x & 0x03) << 6) | ((y_inv & 0x03) << 2)) as u8;
+            }
+        }
+        let csum_idx = 4 + body_len;
+        pkt[csum_idx] = pkt[..csum_idx]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        pkt
+    }
+
+    #[test]
+    fn touch_tracker_single_tap_and_drag_emit_up_on_empty_mazda_frame() {
+        let mut tracker = LvdsTouchTracker::new();
+        let mut raw_seq = 0u32;
+        let mut seq = 0u32;
+
+        // 1. Single tap: Down -> empty checksummed frame (len==0) synthesizes Up at exact coords.
+        let down_pkt = build_wire_contacts(&[(2, 0x01, 400, 239)]);
+        let down_batch = decode_touch_frame(&down_pkt, 100, &mut raw_seq).expect("down frame");
+        let t1 = tracker.process_frame(&down_batch, 100, &mut seq);
+        assert_eq!(t1.len, 1);
+        assert_eq!(t1.events[0].phase, InputPhase::Down as u8);
+        assert_eq!(
+            (t1.events[0].code, t1.events[0].x, t1.events[0].y),
+            (0, 400, 240)
+        );
+        assert!(tracker.any_active());
+
+        let empty_pkt = build_wire_contacts(&[]);
+        let empty_batch = decode_touch_frame(&empty_pkt, 120, &mut raw_seq).expect("empty lift");
+        assert_eq!(empty_batch.len, 0);
+        let t2 = tracker.process_frame(&empty_batch, 120, &mut seq);
+        assert_eq!(t2.len, 1);
+        assert_eq!(t2.events[0].phase, InputPhase::Up as u8);
+        assert_eq!(
+            (t2.events[0].code, t2.events[0].x, t2.events[0].y),
+            (0, 400, 240)
+        );
+        assert!(!tracker.any_active());
+
+        // Subsequent empty frames emit zero duplicate Up events.
+        let t3 = tracker.process_frame(&empty_batch, 130, &mut seq);
+        assert_eq!(t3.len, 0);
+
+        // 2. Drag: Down -> Move -> Move (even if MCU repeats state=0x01) -> Up at last drag point.
+        let f1 = decode_touch_frame(
+            &build_wire_contacts(&[(2, 0x01, 100, 200)]),
+            200,
+            &mut raw_seq,
+        )
+        .unwrap();
+        let f2 = decode_touch_frame(
+            &build_wire_contacts(&[(2, 0x01, 150, 200)]),
+            210,
+            &mut raw_seq,
+        )
+        .unwrap();
+        let f3 = decode_touch_frame(
+            &build_wire_contacts(&[(2, 0x02, 220, 180)]),
+            220,
+            &mut raw_seq,
+        )
+        .unwrap();
+        let f4 = decode_touch_frame(&empty_pkt, 230, &mut raw_seq).unwrap();
+
+        let d1 = tracker.process_frame(&f1, 200, &mut seq);
+        let d2 = tracker.process_frame(&f2, 210, &mut seq);
+        let d3 = tracker.process_frame(&f3, 220, &mut seq);
+        let d4 = tracker.process_frame(&f4, 230, &mut seq);
+        assert_eq!(d1.events[0].phase, InputPhase::Down as u8);
+        assert_eq!(d2.events[0].phase, InputPhase::Move as u8);
+        assert_eq!(d3.events[0].phase, InputPhase::Move as u8);
+        assert_eq!(d4.len, 1);
+        assert_eq!(d4.events[0].phase, InputPhase::Up as u8);
+        assert_eq!((d4.events[0].x, d4.events[0].y), (220, 299));
+    }
+
+    #[test]
+    fn touch_tracker_explicit_up_no_duplicate_two_finger_pinch_and_failsafe_timeout() {
+        let mut tracker = LvdsTouchTracker::new();
+        let mut raw_seq = 0u32;
+        let mut seq = 0u32;
+        let empty_batch =
+            decode_touch_frame(&build_wire_contacts(&[]), 10, &mut raw_seq).expect("empty");
+
+        // 1. Explicit state==0x20 lift emits exactly one Up; next empty frame emits zero events.
+        let down = decode_touch_frame(
+            &build_wire_contacts(&[(2, 0x01, 300, 100)]),
+            50,
+            &mut raw_seq,
+        )
+        .unwrap();
+        let up_explicit = decode_touch_frame(
+            &build_wire_contacts(&[(2, 0x20, 305, 100)]),
+            60,
+            &mut raw_seq,
+        )
+        .unwrap();
+        assert_eq!(
+            tracker.process_frame(&down, 50, &mut seq).events[0].phase,
+            InputPhase::Down as u8
+        );
+        let u1 = tracker.process_frame(&up_explicit, 60, &mut seq);
+        assert_eq!(u1.len, 1);
+        assert_eq!(u1.events[0].phase, InputPhase::Up as u8);
+        assert_eq!(u1.events[0].x, 305);
+        assert_eq!(tracker.process_frame(&empty_batch, 70, &mut seq).len, 0);
+
+        // 2. 2-finger pinch: lift slot 1 while slot 0 held -> only slot 1 gets Up, then lift slot 0.
+        let both_down = decode_touch_frame(
+            &build_wire_contacts(&[(2, 0x01, 200, 200), (3, 0x01, 500, 200)]),
+            100,
+            &mut raw_seq,
+        )
+        .unwrap();
+        let p1 = tracker.process_frame(&both_down, 100, &mut seq);
+        assert_eq!(p1.len, 2);
+        assert_eq!(p1.events[0].phase, InputPhase::Down as u8);
+        assert_eq!(p1.events[1].phase, InputPhase::Down as u8);
+
+        let only_slot0 = decode_touch_frame(
+            &build_wire_contacts(&[(2, 0x02, 210, 200)]),
+            110,
+            &mut raw_seq,
+        )
+        .unwrap();
+        let p2 = tracker.process_frame(&only_slot0, 110, &mut seq);
+        assert_eq!(p2.len, 2);
+        assert_eq!(
+            (p2.events[0].code, p2.events[0].phase, p2.events[0].x),
+            (0, InputPhase::Move as u8, 210)
+        );
+        assert_eq!(
+            (p2.events[1].code, p2.events[1].phase, p2.events[1].x),
+            (1, InputPhase::Up as u8, 500)
+        );
+
+        let p3 = tracker.process_frame(&empty_batch, 120, &mut seq);
+        assert_eq!(p3.len, 1);
+        assert_eq!(
+            (p3.events[0].code, p3.events[0].phase, p3.events[0].x),
+            (0, InputPhase::Up as u8, 210)
+        );
+        assert!(!tracker.any_active());
+
+        // 3. 250 ms failsafe release on dropped UART polls (including u32 millisecond wraparound).
+        let near_wrap = u32::MAX - 100;
+        let held = decode_touch_frame(
+            &build_wire_contacts(&[(2, 0x01, 610, 120), (3, 0x01, 650, 120)]),
+            near_wrap,
+            &mut raw_seq,
+        )
+        .unwrap();
+        assert_eq!(tracker.process_frame(&held, near_wrap, &mut seq).len, 2);
+        // +249 ms: still inside failsafe window -> no premature release.
+        assert_eq!(
+            tracker
+                .poll_timeout_release(
+                    near_wrap.wrapping_add(LVDS_TOUCH_FAILSAFE_RELEASE_MS - 1),
+                    &mut seq
+                )
+                .len,
+            0
+        );
+        // +250 ms (wrapped past u32::MAX): synthesizes Up for both held slots and clears them.
+        let rel = tracker.poll_timeout_release(
+            near_wrap.wrapping_add(LVDS_TOUCH_FAILSAFE_RELEASE_MS),
+            &mut seq,
+        );
+        assert_eq!(rel.len, 2);
+        assert_eq!(
+            (rel.events[0].code, rel.events[0].phase, rel.events[0].x),
+            (0, InputPhase::Up as u8, 610)
+        );
+        assert_eq!(
+            (rel.events[1].code, rel.events[1].phase, rel.events[1].x),
+            (1, InputPhase::Up as u8, 650)
+        );
+        assert!(!tracker.any_active());
+        // No duplicate release on subsequent polls.
+        assert_eq!(
+            tracker
+                .poll_timeout_release(near_wrap.wrapping_add(300), &mut seq)
+                .len,
+            0
+        );
     }
 
     #[cfg(target_os = "linux")]

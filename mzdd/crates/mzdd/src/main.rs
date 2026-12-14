@@ -1451,7 +1451,7 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
         wake,
     } = args;
     use mzd_hal_mazda_gen1::linux_hw::{LinuxReverseGpio, Rs485RdsPort};
-    use mzd_hal_mazda_gen1::lvds_uart::{linux::LvdsUart, LVDS_UART_DEV};
+    use mzd_hal_mazda_gen1::lvds_uart::{linux::LvdsUart, LvdsTouchTracker, LVDS_UART_DEV};
     use mzd_hal_mazda_gen1::vip::{
         linux::{VipSpiBus, WdiKicker},
         VipFrame, VipSpiFramer, ATOD_BATTERY_CHANNEL, MSG_ATOD_REQUEST_1, MSG_HB_RESP,
@@ -1628,6 +1628,8 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
                 // lock. `LvdsSyncState` waits for `lvds_wake_gen` (bumped on `CmdGuestReady` or
                 // `DRM_FAILOVER` first `SETCRTC`) before running `send_cold_wake()` + PWM.
                 let mut sync = LvdsSyncState::default();
+                let mut touch_tracker = LvdsTouchTracker::new();
+                let mut raw_seq = 0u32;
                 let mut seq = 0u32;
                 let started = Instant::now();
                 while !stop_bg.load(Ordering::Relaxed) {
@@ -1651,10 +1653,12 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
                         }
                     }
                     let ts_ms = started.elapsed().as_millis() as u32;
-                    if let Some(batch) = lvds.poll_touch_frame(ts_ms, &mut seq) {
-                        for &ev in batch.as_slice() {
-                            push_event(&inbox_bg, &wake_bg, HwEvent::LvdsTouch(ev));
-                        }
+                    let transitions = match lvds.poll_touch_frame(ts_ms, &mut raw_seq) {
+                        Some(batch) => touch_tracker.process_frame(&batch, ts_ms, &mut seq),
+                        None => touch_tracker.poll_timeout_release(ts_ms, &mut seq),
+                    };
+                    for &ev in transitions.as_slice() {
+                        push_event(&inbox_bg, &wake_bg, HwEvent::LvdsTouch(ev));
                     }
                 }
             })

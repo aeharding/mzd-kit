@@ -3737,4 +3737,74 @@ mod tests {
         assert!(ack_unsup.detail.contains("stock reboot unavailable"));
         assert!(!out_unsup.request_reboot_stock);
     }
+
+    #[test]
+    fn post_pair_adapter_autoclose_clears_deadline_and_flushes_pending_wifi_coex() {
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bt_adapter_name: "Mazda Greenlight".to_string(),
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // 1. Open 120 s pairing window.
+        let (ack_pair, out_pair) = eng.handle_command(HalCommand::BtStartPairing, 5_000);
+        assert_eq!(ack_pair.status, AckStatus::Ok);
+        assert_eq!(
+            out_pair.bt_commands,
+            vec![BtHwCommand::StartPairing { timeout_s: 120 }]
+        );
+        assert!(eng.snapshot(5_000).is_bt_pairing_active());
+
+        // 2. CarPlay requests Wi-Fi priority while pairing is still open -> deferred by override.
+        let (ack_coex, out_coex) = eng.handle_command(
+            HalCommand::SetRadioCoex {
+                wifi_priority: true,
+            },
+            13_500,
+        );
+        assert_eq!(ack_coex.status, AckStatus::Ok);
+        assert_eq!(out_coex.radio_coex_wifi_priority, None);
+        assert!(!eng.effective_wifi_priority());
+
+        // 3. BlueZ worker delivers newly paired phone + auto-closed AdapterState(false, false).
+        let phone = BluetoothDevice {
+            address: "02:00:00:00:00:17".to_string(),
+            name: "Test Phone".to_string(),
+            connected: true,
+            connecting: false,
+        };
+        let out_devs =
+            eng.on_bt_backend_update(BtBackendUpdate::Devices(vec![phone.clone()]), 13_600);
+        assert!(out_devs.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth { devices, .. } if devices == &vec![phone.clone()]
+        )));
+
+        let out_closed = eng.on_bt_backend_update(
+            BtBackendUpdate::AdapterState {
+                discoverable: false,
+                pairable: false,
+            },
+            13_610,
+        );
+        assert!(!eng.snapshot(13_610).is_bt_pairing_active());
+        assert_eq!(out_closed.radio_coex_wifi_priority, Some(true));
+        assert!(eng.effective_wifi_priority());
+        assert!(out_closed.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                discoverable: false,
+                remaining_s: 0,
+                devices,
+                ..
+            } if devices == &vec![phone.clone()]
+        )));
+
+        // 4. Pairing deadline must already be cleared: ticking past 125 s emits zero CancelPairing.
+        let out_late = eng.tick(130_000);
+        assert!(out_late.bt_commands.is_empty());
+        assert!(!eng.snapshot(130_000).is_bt_pairing_active());
+    }
 }
