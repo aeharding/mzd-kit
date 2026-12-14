@@ -851,6 +851,57 @@ pub fn encode_linux_dev(major: u32, minor: u32) -> u64 {
     min_lo | (maj << 8) | (min_hi << 12)
 }
 
+/// Run a potentially slow blocking I/O closure (`work`) on a short-lived worker thread while
+/// repeatedly invoking `on_keepalive` on the caller thread every `tick` until completion.
+///
+/// Guarantees Renesas VIP SPI `0x0030` heartbeats and hardware `DO_WDI` kicks NEVER stall > ~40 ms
+/// during slow USB 2.0 `mount()` / `verify_os_bundle()` / `stage_usb_stock_toob_fallback()` /
+/// `probe_rw_3gib()` operations — even on 1–2 MiB/s USB sticks!
+///
+/// Always joins the worker thread before returning and fails loudly (`Err`) if thread spawn fails
+/// or the worker panics.
+pub fn run_with_keepalive<T, W, K>(
+    tick: Duration,
+    work: W,
+    mut on_keepalive: K,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    W: FnOnce() -> T + Send + 'static,
+    K: FnMut(),
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel::<T>(1);
+    let handle = std::thread::Builder::new()
+        .name("mzd-usb-io".to_string())
+        .spawn(move || {
+            let val = work();
+            let _ = tx.send(val);
+        })
+        .map_err(|e| format!("spawn mzd-usb-io worker thread failed: {e}"))?;
+
+    let step = if tick.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        tick
+    };
+
+    let res = loop {
+        on_keepalive();
+        match rx.recv_timeout(step) {
+            Ok(val) => break Ok(val),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break Err("mzd-usb-io worker terminated without returning a result".to_string());
+            }
+        }
+    };
+
+    match handle.join() {
+        Ok(()) => res,
+        Err(_) => Err("mzd-usb-io worker thread panicked".to_string()),
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_hw {
     use super::*;
@@ -2118,7 +2169,110 @@ mod linux_hw {
             &self.mount_dir
         }
 
-        fn poll(&mut self) -> Option<MenuInput> {
+        fn probe_usb_partition_blocking(dev: &str, mount_dir: &Path) -> Option<UsbBundleInfo> {
+            let Ok(csrc) = CString::new(dev.as_bytes()) else {
+                return None;
+            };
+            let Ok(ctgt) = CString::new(mount_dir.to_string_lossy().as_bytes()) else {
+                return None;
+            };
+            let mut mounted = false;
+            for fstype in ["vfat", "ext4"] {
+                let Ok(cfs) = CString::new(fstype) else {
+                    continue;
+                };
+                // SAFETY: Valid NUL-terminated strings; strictly read-only mount flags.
+                let rc = unsafe {
+                    mount(
+                        csrc.as_ptr(),
+                        ctgt.as_ptr(),
+                        cfs.as_ptr(),
+                        MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                        ptr::null(),
+                    )
+                };
+                if rc == 0 {
+                    mounted = true;
+                    break;
+                }
+            }
+            if !mounted {
+                return None;
+            }
+            let cand_root = mount_dir.to_path_buf();
+            let cand_sub = mount_dir.join("boot");
+            let t0 = Instant::now();
+            let verified = verify_os_bundle(&cand_root)
+                .map(|r| (cand_root, r))
+                .or_else(|root_err| {
+                    if cand_sub.join("cmu-boot.toml").is_file() {
+                        verify_os_bundle(&cand_sub).map(|r| (cand_sub, r))
+                    } else {
+                        Err(root_err)
+                    }
+                });
+            let elapsed_ms = t0.elapsed().as_millis();
+            match verified {
+                Ok((dir, rep)) => {
+                    eprintln!(
+                        "MZD_BOOT_USB_VERIFIED: dev={} name={} ms={}",
+                        dev, rep.name, elapsed_ms
+                    );
+                    let two_stage = match (
+                        rep.stage1_bin_path,
+                        rep.stage1_bin_sha256,
+                        rep.stage1_version,
+                        rep.stage2_overlay_path,
+                        rep.stage2_overlay_sha256,
+                    ) {
+                        (Some(s1_rel), Some(s1_sha), Some(s1_ver), Some(s2_rel), Some(s2_sha)) => {
+                            Some(crate::state::TwoStageBundleInfo {
+                                stage1_bin_path: dir.join(s1_rel),
+                                stage1_bin_sha256: s1_sha,
+                                stage1_version: s1_ver,
+                                stage2_overlay_path: dir.join(s2_rel),
+                                stage2_overlay_sha256: s2_sha,
+                                slot_initramfs_path: rep.slot_initramfs_path.map(|p| dir.join(p)),
+                                slot_initramfs_sha256: rep.slot_initramfs_sha256,
+                            })
+                        }
+                        _ => None,
+                    };
+                    Some(UsbBundleInfo {
+                        bundle_dir: dir.clone(),
+                        id: rep.id,
+                        name: rep.name,
+                        version: rep.version,
+                        kernel_path: dir.join(&rep.kernel_path),
+                        kernel_sha256: rep.kernel_sha256.to_string(),
+                        dtb_path: dir.join(&rep.dtb_path),
+                        dtb_sha256: rep.dtb_sha256.to_string(),
+                        initramfs_path: rep.initramfs_path.map(|p| dir.join(p)),
+                        initramfs_sha256: rep.initramfs_sha256.map(|d| d.to_string()),
+                        mzd_boot_initramfs_path: rep.mzd_boot_initramfs_path.map(|p| dir.join(p)),
+                        mzd_boot_initramfs_sha256: rep.mzd_boot_initramfs_sha256,
+                        two_stage,
+                        rootfs_tar_sha256: rep.rootfs_tar_sha256.map(|d| d.to_string()),
+                        cmdline: rep.cmdline,
+                        bundled_mzd_boot_sha256: rep.mzd_boot_payload_sha256,
+                        bundled_mzd_boot_version: rep.mzd_boot_version,
+                    })
+                }
+                Err(err) => {
+                    eprintln!(
+                        "MZD_BOOT_USB_VERIFY_ERR: dev={} ms={} err={}",
+                        dev, elapsed_ms, err
+                    );
+                    // Not a valid OS USB stick (e.g. music/charging) -> immediately unmount!
+                    unsafe {
+                        let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
+                    }
+                    None
+                }
+            }
+        }
+
+        fn poll_with_keepalive<K: FnMut()>(&mut self, mut keepalive: K) -> Option<MenuInput> {
             let parts = Self::list_removable_usb_parts();
             self.ignored_devs.retain(|d| parts.contains(d));
 
@@ -2139,96 +2293,29 @@ mod linux_hw {
                 if self.ignored_devs.contains(&dev) {
                     continue;
                 }
-                let Ok(csrc) = CString::new(dev.as_bytes()) else {
-                    continue;
-                };
-                let Ok(ctgt) = CString::new(self.mount_dir.to_string_lossy().as_bytes()) else {
-                    continue;
-                };
-                let mut mounted = false;
-                for fstype in ["vfat", "ext4"] {
-                    let Ok(cfs) = CString::new(fstype) else {
-                        continue;
-                    };
-                    // SAFETY: Valid NUL-terminated strings; strictly read-only mount flags.
-                    let rc = unsafe {
-                        mount(
-                            csrc.as_ptr(),
-                            ctgt.as_ptr(),
-                            cfs.as_ptr(),
-                            MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
-                            ptr::null(),
-                        )
-                    };
-                    if rc == 0 {
-                        mounted = true;
-                        break;
-                    }
-                }
-                if !mounted {
-                    self.ignored_devs.push(dev);
-                    continue;
-                }
-                let cand_root = self.mount_dir.clone();
-                let cand_sub = self.mount_dir.join("boot");
-                let verified = verify_os_bundle(&cand_root)
-                    .map(|r| (cand_root, r))
-                    .or_else(|_| verify_os_bundle(&cand_sub).map(|r| (cand_sub, r)));
-                match verified {
-                    Ok((dir, rep)) => {
-                        let two_stage = match (
-                            rep.stage1_bin_path,
-                            rep.stage1_bin_sha256,
-                            rep.stage1_version,
-                            rep.stage2_overlay_path,
-                            rep.stage2_overlay_sha256,
-                        ) {
-                            (
-                                Some(s1_rel),
-                                Some(s1_sha),
-                                Some(s1_ver),
-                                Some(s2_rel),
-                                Some(s2_sha),
-                            ) => Some(crate::state::TwoStageBundleInfo {
-                                stage1_bin_path: dir.join(s1_rel),
-                                stage1_bin_sha256: s1_sha,
-                                stage1_version: s1_ver,
-                                stage2_overlay_path: dir.join(s2_rel),
-                                stage2_overlay_sha256: s2_sha,
-                                slot_initramfs_path: rep.slot_initramfs_path.map(|p| dir.join(p)),
-                                slot_initramfs_sha256: rep.slot_initramfs_sha256,
-                            }),
-                            _ => None,
-                        };
-                        let info = UsbBundleInfo {
-                            bundle_dir: dir.clone(),
-                            id: rep.id,
-                            name: rep.name,
-                            version: rep.version,
-                            kernel_path: dir.join(&rep.kernel_path),
-                            kernel_sha256: rep.kernel_sha256.to_string(),
-                            dtb_path: dir.join(&rep.dtb_path),
-                            dtb_sha256: rep.dtb_sha256.to_string(),
-                            initramfs_path: rep.initramfs_path.map(|p| dir.join(p)),
-                            initramfs_sha256: rep.initramfs_sha256.map(|d| d.to_string()),
-                            mzd_boot_initramfs_path: rep
-                                .mzd_boot_initramfs_path
-                                .map(|p| dir.join(p)),
-                            mzd_boot_initramfs_sha256: rep.mzd_boot_initramfs_sha256,
-                            two_stage,
-                            rootfs_tar_sha256: rep.rootfs_tar_sha256.map(|d| d.to_string()),
-                            cmdline: rep.cmdline,
-                            bundled_mzd_boot_sha256: rep.mzd_boot_payload_sha256,
-                            bundled_mzd_boot_version: rep.mzd_boot_version,
-                        };
+                let dev_owned = dev.clone();
+                let mount_dir_owned = self.mount_dir.clone();
+                match run_with_keepalive(
+                    Duration::from_millis(40),
+                    move || Self::probe_usb_partition_blocking(&dev_owned, &mount_dir_owned),
+                    &mut keepalive,
+                ) {
+                    Ok(Some(info)) => {
                         self.mounted_dev = Some(dev);
                         self.current_bundle = Some(info.clone());
                         return Some(MenuInput::UsbInserted(Box::new(info)));
                     }
-                    Err(_) => {
-                        // Not a valid OS USB stick (e.g. music/charging) -> immediately unmount!
-                        unsafe {
-                            let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
+                    Ok(None) => {
+                        self.ignored_devs.push(dev);
+                    }
+                    Err(worker_err) => {
+                        eprintln!("MZD_BOOT_USB_VERIFY_WORKER_ERR: dev={dev} err={worker_err}");
+                        if let Ok(ctgt) = CString::new(self.mount_dir.to_string_lossy().as_bytes())
+                        {
+                            // SAFETY: Valid NUL-terminated mountpoint path; clean up if worker panicked post-mount.
+                            unsafe {
+                                let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
+                            }
                         }
                         self.ignored_devs.push(dev);
                     }
@@ -2247,9 +2334,18 @@ mod linux_hw {
     pub(super) fn check_early_boot_trigger_linux(
         probe_ms: u64,
     ) -> Result<(bool, Option<UsbBundleInfo>), String> {
-        // 1. Instant removable USB check (< 0.2 ms when no /sys/block/sd* exists!)
+        // 1. Instant removable USB check (< 0.2 ms when no /sys/block/sd* exists; keeps DO_WDI fed
+        //    on slow USB sticks while verifying!)
         let mut scanner = LiveUsbScanner::new();
-        if let Some(MenuInput::UsbInserted(info)) = scanner.poll() {
+        let mut last_wdi = Instant::now();
+        let usb_ev = scanner.poll_with_keepalive(|| {
+            let now = Instant::now();
+            if now.saturating_duration_since(last_wdi) >= Duration::from_millis(350) {
+                kick_hw_wdi();
+                last_wdi = now;
+            }
+        });
+        if let Some(MenuInput::UsbInserted(info)) = usb_ev {
             // Unmount cleanly here; menu will remount on entry.
             return Ok((true, Some(*info)));
         }
@@ -2561,8 +2657,8 @@ mod linux_hw {
             }
         }
 
-        fn probe_rw_3gib(
-            &self,
+        fn probe_rw_3gib_at(
+            mount_dir: &Path,
             dev: &str,
             active_usb_mount: Option<(&str, &Path)>,
         ) -> ProbeScratchResult {
@@ -2571,13 +2667,10 @@ mod linux_hw {
                     return Self::probe_already_mounted_ro_3gib(usb_dir);
                 }
             }
-            if !self.prepare_mount_dir() {
-                return ProbeScratchResult::NotSuitable;
-            }
             let Ok(csrc) = CString::new(dev.as_bytes()) else {
                 return ProbeScratchResult::NotSuitable;
             };
-            let Ok(ctgt) = CString::new(self.mount_dir.to_string_lossy().as_bytes()) else {
+            let Ok(ctgt) = CString::new(mount_dir.to_string_lossy().as_bytes()) else {
                 return ProbeScratchResult::NotSuitable;
             };
             let mut mounted = false;
@@ -2614,12 +2707,12 @@ mod linux_hw {
                 return ProbeScratchResult::NotSuitable;
             }
 
-            let enough_space = statvfs_free_bytes(&self.mount_dir)
+            let enough_space = statvfs_free_bytes(mount_dir)
                 .map(|b| b >= Self::MIN_FREE_BYTES)
                 .unwrap_or(false);
             let res = if !enough_space {
                 ProbeScratchResult::InsufficientSpace
-            } else if probe_dir_rw_min_bytes(&self.mount_dir, Self::MIN_FREE_BYTES) {
+            } else if probe_dir_rw_min_bytes(mount_dir, Self::MIN_FREE_BYTES) {
                 ProbeScratchResult::Ready
             } else {
                 ProbeScratchResult::WriteProtected
@@ -2636,7 +2729,12 @@ mod linux_hw {
             self.ready_dev.as_ref().map(|(d, _)| d.as_str())
         }
 
-        fn poll(&mut self, active_usb_mount: Option<(&str, &Path)>, out: &mut Vec<MenuInput>) {
+        fn poll_with_keepalive<K: FnMut()>(
+            &mut self,
+            active_usb_mount: Option<(&str, &Path)>,
+            out: &mut Vec<MenuInput>,
+            mut keepalive: K,
+        ) {
             let parts = Self::list_removable_parts();
             self.rejected_devs
                 .retain(|(d, _)| parts.iter().any(|(p, _, _)| p == d));
@@ -2659,7 +2757,44 @@ mod linux_hw {
                     self.rejected_devs.push((dev.clone(), issue));
                     continue;
                 }
-                match self.probe_rw_3gib(dev, active_usb_mount) {
+                let is_active_usb = active_usb_mount
+                    .map(|(usb_dev, _)| usb_dev == dev.as_str())
+                    .unwrap_or(false);
+                if !is_active_usb && !self.prepare_mount_dir() {
+                    self.rejected_devs.push((dev.clone(), None));
+                    continue;
+                }
+                let mount_dir_owned = self.mount_dir.clone();
+                let dev_owned = dev.clone();
+                let active_usb_owned =
+                    active_usb_mount.map(|(d, p)| (d.to_string(), p.to_path_buf()));
+                let probe_res = match run_with_keepalive(
+                    Duration::from_millis(40),
+                    move || {
+                        let active_ref = active_usb_owned
+                            .as_ref()
+                            .map(|(d, p)| (d.as_str(), p.as_path()));
+                        Self::probe_rw_3gib_at(&mount_dir_owned, &dev_owned, active_ref)
+                    },
+                    &mut keepalive,
+                ) {
+                    Ok(res) => res,
+                    Err(worker_err) => {
+                        eprintln!("MZD_BOOT_SCRATCH_PROBE_WORKER_ERR: dev={dev} err={worker_err}");
+                        if !is_active_usb {
+                            if let Ok(ctgt) =
+                                CString::new(self.mount_dir.to_string_lossy().as_bytes())
+                            {
+                                // SAFETY: Valid NUL-terminated mountpoint path.
+                                unsafe {
+                                    let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
+                                }
+                            }
+                        }
+                        ProbeScratchResult::NotSuitable
+                    }
+                };
+                match probe_res {
                     ProbeScratchResult::Ready => {
                         self.ready_dev = Some((dev.clone(), *kind));
                         self.last_issue = None;
@@ -2935,14 +3070,43 @@ mod linux_hw {
                         authorize_usb_devices_best_effort();
                         last_usb_auth = now;
                     }
-                    if let Some(MenuInput::UsbInserted(info)) = scanner.poll() {
+                    let usb_ev = scanner.poll_with_keepalive(|| {
+                        pump_vip(
+                            &spi,
+                            &mut link,
+                            &mut last_wdi,
+                            &mut last_hb,
+                            &mut settle_discard_events,
+                        );
+                        settle_discard_events.clear();
+                    });
+                    if let Some(MenuInput::UsbInserted(info)) = usb_ev {
                         if recovered_stock_toob.is_none() {
                             if let Some(ref dst) = cfg.stock_toob_fallback_dst {
-                                if let Some(staged) =
-                                    stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
-                                {
-                                    recovered_stock_toob = Some(staged);
-                                    state.allow_install = true;
+                                let bdir = info.bundle_dir.clone();
+                                let dst_owned = dst.clone();
+                                match run_with_keepalive(
+                                    Duration::from_millis(40),
+                                    move || stage_usb_stock_toob_fallback(&bdir, &dst_owned),
+                                    || {
+                                        pump_vip(
+                                            &spi,
+                                            &mut link,
+                                            &mut last_wdi,
+                                            &mut last_hb,
+                                            &mut settle_discard_events,
+                                        );
+                                        settle_discard_events.clear();
+                                    },
+                                ) {
+                                    Ok(Some(staged)) => {
+                                        recovered_stock_toob = Some(staged);
+                                        state.allow_install = true;
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        eprintln!("MZD_BOOT_STOCK_FALLBACK_WORKER_ERR: {e}");
+                                    }
                                 }
                             }
                         }
@@ -2964,15 +3128,44 @@ mod linux_hw {
                 }
                 state.apply_initial_screen(InitialScreen::ConfirmInstall);
             } else {
-                if let Some(ev) = scanner.poll() {
+                let usb_ev = scanner.poll_with_keepalive(|| {
+                    pump_vip(
+                        &spi,
+                        &mut link,
+                        &mut last_wdi,
+                        &mut last_hb,
+                        &mut settle_discard_events,
+                    );
+                    settle_discard_events.clear();
+                });
+                if let Some(ev) = usb_ev {
                     if let MenuInput::UsbInserted(ref info) = ev {
                         if recovered_stock_toob.is_none() {
                             if let Some(ref dst) = cfg.stock_toob_fallback_dst {
-                                if let Some(staged) =
-                                    stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
-                                {
-                                    recovered_stock_toob = Some(staged);
-                                    state.allow_install = true;
+                                let bdir = info.bundle_dir.clone();
+                                let dst_owned = dst.clone();
+                                match run_with_keepalive(
+                                    Duration::from_millis(40),
+                                    move || stage_usb_stock_toob_fallback(&bdir, &dst_owned),
+                                    || {
+                                        pump_vip(
+                                            &spi,
+                                            &mut link,
+                                            &mut last_wdi,
+                                            &mut last_hb,
+                                            &mut settle_discard_events,
+                                        );
+                                        settle_discard_events.clear();
+                                    },
+                                ) {
+                                    Ok(Some(staged)) => {
+                                        recovered_stock_toob = Some(staged);
+                                        state.allow_install = true;
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        eprintln!("MZD_BOOT_STOCK_FALLBACK_WORKER_ERR: {e}");
+                                    }
                                 }
                             }
                         }
@@ -2981,7 +3174,16 @@ mod linux_hw {
                 }
                 let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
                 let mut init_scratch_events = Vec::new();
-                scratch_scanner.poll(active_usb, &mut init_scratch_events);
+                scratch_scanner.poll_with_keepalive(active_usb, &mut init_scratch_events, || {
+                    pump_vip(
+                        &spi,
+                        &mut link,
+                        &mut last_wdi,
+                        &mut last_hb,
+                        &mut settle_discard_events,
+                    );
+                    settle_discard_events.clear();
+                });
                 for ev in init_scratch_events {
                     let _ = state.handle_input(ev);
                 }
@@ -3001,11 +3203,27 @@ mod linux_hw {
             }
         }
 
+        pump_vip(
+            &spi,
+            &mut link,
+            &mut last_wdi,
+            &mut last_hb,
+            &mut settle_discard_events,
+        );
+        settle_discard_events.clear();
         let mut disp = StandaloneDisplay::open(cfg, existing_fb0)?;
         let mut canvas = Canvas::new();
         render_menu(state, &mut canvas);
         let wake_lvds = !cfg.lvds_already_awake;
         disp.present(&canvas, wake_lvds)?;
+        pump_vip(
+            &spi,
+            &mut link,
+            &mut last_wdi,
+            &mut last_hb,
+            &mut settle_discard_events,
+        );
+        settle_discard_events.clear();
         let mut last_sent_brightness: u16 = LVDS_BRIGHTNESS_WAKE_SAFE;
         let mut lvds_wake_retry = LvdsWakeRetry::new();
         if wake_lvds {
@@ -3065,15 +3283,36 @@ mod linux_hw {
                     crate::state::Screen::ActionComplete { .. }
                         | crate::state::Screen::Error { .. }
                 ) {
-                    if let Some(ev) = scanner.poll() {
+                    let usb_ev = scanner.poll_with_keepalive(|| {
+                        pump_vip(&spi, &mut link, &mut last_wdi, &mut last_hb, &mut events);
+                    });
+                    if let Some(ev) = usb_ev {
                         if let MenuInput::UsbInserted(ref info) = ev {
                             if recovered_stock_toob.is_none() {
                                 if let Some(ref dst) = cfg.stock_toob_fallback_dst {
-                                    if let Some(staged) =
-                                        stage_usb_stock_toob_fallback(&info.bundle_dir, dst)
-                                    {
-                                        recovered_stock_toob = Some(staged);
-                                        state.allow_install = true;
+                                    let bdir = info.bundle_dir.clone();
+                                    let dst_owned = dst.clone();
+                                    match run_with_keepalive(
+                                        Duration::from_millis(40),
+                                        move || stage_usb_stock_toob_fallback(&bdir, &dst_owned),
+                                        || {
+                                            pump_vip(
+                                                &spi,
+                                                &mut link,
+                                                &mut last_wdi,
+                                                &mut last_hb,
+                                                &mut events,
+                                            );
+                                        },
+                                    ) {
+                                        Ok(Some(staged)) => {
+                                            recovered_stock_toob = Some(staged);
+                                            state.allow_install = true;
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            eprintln!("MZD_BOOT_STOCK_FALLBACK_WORKER_ERR: {e}");
+                                        }
                                     }
                                 }
                             }
@@ -3081,9 +3320,13 @@ mod linux_hw {
                         events.push(ev);
                     }
                     let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
-                    scratch_scanner.poll(active_usb, &mut events);
+                    let mut scratch_events = Vec::new();
+                    scratch_scanner.poll_with_keepalive(active_usb, &mut scratch_events, || {
+                        pump_vip(&spi, &mut link, &mut last_wdi, &mut last_hb, &mut events);
+                    });
+                    events.extend(scratch_events);
                 }
-                last_usb = now;
+                last_usb = Instant::now();
             }
             if now.saturating_duration_since(last_sec) >= Duration::from_secs(1) {
                 events.push(MenuInput::Tick1s);
@@ -3765,6 +4008,44 @@ mod tests {
         assert!(parse_sysfs_dev_major_minor("abc:1").is_err());
         assert!(parse_sysfs_dev_major_minor("8:def").is_err());
         assert!(parse_sysfs_dev_major_minor("-1:1").is_err());
+    }
+
+    #[test]
+    fn run_with_keepalive_pumps_repeatedly_during_slow_work_and_surfaces_panics() {
+        let mut ticks = 0usize;
+        let out = run_with_keepalive(
+            Duration::from_millis(15),
+            || {
+                std::thread::sleep(Duration::from_millis(120));
+                42u32
+            },
+            || {
+                ticks += 1;
+            },
+        )
+        .expect("worker result returned cleanly");
+        assert_eq!(out, 42);
+        assert!(
+            ticks >= 3,
+            "expected >= 3 keepalive ticks during 120 ms slow work, got {ticks}"
+        );
+
+        let mut panic_ticks = 0usize;
+        let err = run_with_keepalive(
+            Duration::from_millis(10),
+            || -> u32 {
+                panic!("simulated worker failure");
+            },
+            || {
+                panic_ticks += 1;
+            },
+        )
+        .expect_err("panicking worker must fail loudly");
+        assert!(panic_ticks >= 1);
+        assert!(
+            err.contains("panicked"),
+            "expected panic diagnostic, got: {err}"
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -50,6 +50,12 @@ strip = true
 opt-level = 3
 strip = true
 
+# Accelerate Layer-0 `verify_os_bundle` SHA-256 (~29 MiB on Two-Stage USB sticks) at full
+# Cortex-A9 speed instead of `opt-level = "z"`. Explicitly repeat `strip = true`.
+[profile.release.package.mzd-boot-kexec]
+opt-level = 3
+strip = true
+
 # Keep desktop `mzd-vm --gui` software HiDPI rendering fast under `--release` (strictly host-only
 # crates; zero effect on ARMv7 Layer-1 or Guest `opt-level = "z"` binaries).
 [profile.release.package.tiny-skia]

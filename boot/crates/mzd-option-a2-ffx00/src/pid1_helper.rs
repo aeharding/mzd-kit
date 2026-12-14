@@ -1627,6 +1627,9 @@ pub fn run_as_pid1() -> ! {
     // Match Stock `/init` (`0x8c1c`): trigger deferred platform device init before loading FlashFX.
     let _ = std::fs::write("/proc/deferred_init", b"1");
 
+    // Request `performance` cpufreq governor (996 MHz vs 396 MHz) early if exposed by Stock 3.0.35.
+    linux_sys::set_cpu_performance_governor_best_effort();
+
     // Raise Stock 3.0.35 USB hub VBUS power rails early when Path A or Stage 2 menu needs USB media
     // (`kexec_stock_shim.S` / `oc_kexec_jump_tramp.S` drops DO_HOST1_PWR/DO_OTG_PWR=0 to reset hubs).
     if need_storage_mods {
@@ -2533,6 +2536,21 @@ pub(crate) mod linux_sys {
                     .unwrap_or(true)
             {
                 let _ = std::fs::write(&auth, "1\n");
+            }
+        }
+    }
+
+    /// Best-effort switch i.MX6Q cpufreq to `performance` (996 MHz vs 396 MHz) early in
+    /// Stock `3.0.35` PID 1 so SHA-256 verification and RelFS backup/restore run at full clock.
+    pub(super) fn set_cpu_performance_governor_best_effort() {
+        const GOV_PATH: &str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
+        match std::fs::write(GOV_PATH, b"performance\n") {
+            Ok(()) => println!("GL_FLASH_HELPER_CPUFREQ: performance"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                println!("GL_FLASH_HELPER_CPUFREQ: none");
+            }
+            Err(e) => {
+                println!("GL_FLASH_HELPER_CPUFREQ: warn={e}");
             }
         }
     }
