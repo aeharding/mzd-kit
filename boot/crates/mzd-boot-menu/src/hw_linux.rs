@@ -24,6 +24,7 @@ use crate::state::{
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Frozen exit codes for `mzd-boot usb-prompt` (synced 1:1 with `mzdd` Phase 3).
 pub const EXIT_DISMISS: u8 = 0;
@@ -69,6 +70,74 @@ pub const LVDS_BRIGHTNESS_DAY: u16 = 8000;
 /// Nighttime LVDS brightness floor (~18%) and ceiling (~30%) scaled by HEC dimmer `payload[4]`.
 pub const LVDS_BRIGHTNESS_NIGHT_MIN: u16 = 1800;
 pub const LVDS_BRIGHTNESS_NIGHT_MAX: u16 = 3000;
+/// MAX9259 GMSL pixel-clock lock settle delay after `DRM_IOCTL_MODE_SETCRTC` before Pass 1 of the
+/// write-only LVDS HDCP-off / wake sequence (eliminates warm-kexec RGB HDCP confetti snow).
+pub const LVDS_GMSL_SETTLE_MS: u64 = 50;
+/// Delay after initial `DRM_IOCTL_MODE_SETCRTC` for the single idempotent Pass 2 write-only LVDS
+/// HDCP-off / wake sequence inside `run_standalone_menu_linux` (matches `mzdd`'s 150 ms post-DRM
+/// wake window while keeping VIP SPI / `DO_WDI` heartbeats active in between).
+pub const LVDS_WAKE_RETRY_DELAY_MS: u64 = 150;
+
+/// Pure deterministic scheduler for the single idempotent post-modeset LVDS wake retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LvdsWakeRetry {
+    modeset_at: Option<Instant>,
+    delay: Duration,
+    second_pass_sent: bool,
+}
+
+impl LvdsWakeRetry {
+    pub const fn new() -> Self {
+        Self::with_delay(Duration::from_millis(LVDS_WAKE_RETRY_DELAY_MS))
+    }
+
+    pub const fn with_delay(delay: Duration) -> Self {
+        Self {
+            modeset_at: None,
+            delay,
+            second_pass_sent: false,
+        }
+    }
+
+    /// Arm the one-shot retry timer when initial `DRM_IOCTL_MODE_SETCRTC` completes.
+    /// Subsequent calls are ignored so the second pass fires at most once per menu session.
+    pub fn arm(&mut self, modeset_at: Instant) {
+        if self.modeset_at.is_none() {
+            self.modeset_at = Some(modeset_at);
+            self.second_pass_sent = false;
+        }
+    }
+
+    /// Returns `true` at most once when `now >= modeset_at + delay`, consuming the retry.
+    pub fn take_due(&mut self, now: Instant) -> bool {
+        if self.second_pass_sent {
+            return false;
+        }
+        let Some(armed_at) = self.modeset_at else {
+            return false;
+        };
+        if now.saturating_duration_since(armed_at) >= self.delay {
+            self.second_pass_sent = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub const fn is_armed(&self) -> bool {
+        self.modeset_at.is_some()
+    }
+
+    pub const fn second_pass_sent(&self) -> bool {
+        self.second_pass_sent
+    }
+}
+
+impl Default for LvdsWakeRetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Compute LVDS backlight PWM (`0..=10000`) from Mazda CAN illumination (`0x0118` / `0x00e0`).
 /// Daytime returns ~80% (`8000`); nighttime scales HEC cluster dimmer `28..=100` into `1800..=3000`
@@ -943,6 +1012,7 @@ mod linux_hw {
         size: usize,
         map_ptr: *mut u8,
         modeset_done: bool,
+        modeset_at: Option<Instant>,
     }
 
     impl DrmDumbDisplay {
@@ -1102,7 +1172,12 @@ mod linux_hw {
                 size,
                 map_ptr: ptr as *mut u8,
                 modeset_done: false,
+                modeset_at: None,
             })
+        }
+
+        fn modeset_at(&self) -> Option<Instant> {
+            self.modeset_at
         }
 
         fn probe_card(path: &Path) -> Option<(File, bool, u32, u32, DrmModeModeInfo)> {
@@ -1222,8 +1297,12 @@ mod linux_hw {
                     return Err("DRM_IOCTL_MODE_SETCRTC failed".to_string());
                 }
                 self.modeset_done = true;
+                self.modeset_at = Some(Instant::now());
                 if wake_lvds_on_first_frame {
-                    wake_lvds_backlight_write_only();
+                    // Wait 50 ms for MAX9259 GMSL pixel-clock lock after IPU/LDB modeset reset
+                    // before firing HDCP-off + wake (prevents warm-kexec RGB HDCP confetti snow).
+                    thread::sleep(Duration::from_millis(LVDS_GMSL_SETTLE_MS));
+                    wake_lvds_backlight_write_only(LVDS_BRIGHTNESS_WAKE_SAFE);
                 }
             }
             Ok(())
@@ -1291,24 +1370,29 @@ mod linux_hw {
         Some(file)
     }
 
-    /// 37-byte write-only LVDS cold-wake + safe ~45% initial brightness on `/dev/ttymxc0` (`230400 8E1`).
-    /// Strictly `O_WRONLY` — NEVER reads UART1 or polls touchscreen!
-    fn wake_lvds_backlight_write_only() {
+    /// 37-byte write-only LVDS cold-wake + brightness on `/dev/ttymxc0` (`230400 8E1`).
+    /// Strictly `O_WRONLY` (`CREAD=0`) — NEVER reads UART1 or polls touchscreen!
+    /// Uses 4 × 10 ms inter-frame delays (40 ms total) so the VIP SPI / `DO_WDI` loop is never
+    /// blocked > 50 ms.
+    fn wake_lvds_backlight_write_only(brightness_level: u16) {
         let Some(file) = open_lvds_tx_only() else {
             return;
         };
         let fd = file.as_raw_fd();
+        let brightness_cmd = encode_lvds_brightness_cmd(brightness_level);
         let frames: [&[u8]; 5] = [
             &LVDS_SER_HDCP_OFF_CMD,
             &LVDS_DESER_HDCP_OFF_CMD,
             &LVDS_DESER_AUTO_RESET_CMD,
             &LVDS_NORMAL_MODE_CMD,
-            &encode_lvds_brightness_cmd(LVDS_BRIGHTNESS_WAKE_SAFE),
+            &brightness_cmd,
         ];
-        for f in frames {
+        for (idx, f) in frames.iter().enumerate() {
             // SAFETY: Valid open write-only TTY fd and bounded slice.
             let _ = unsafe { write(fd, f.as_ptr() as *const c_void, f.len()) };
-            thread::sleep(Duration::from_millis(10));
+            if idx + 1 < frames.len() {
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -2261,8 +2345,10 @@ mod linux_hw {
         let mut disp = DrmDumbDisplay::open(cfg.drm_device.as_deref())?;
         let mut canvas = Canvas::new();
         render_menu(state, &mut canvas);
-        disp.present(&canvas, true)?; // Standalone cold-boot: 37 B write-only LVDS wake at ~45%!
+        disp.present(&canvas, true)?; // Standalone cold-boot: 50 ms GMSL settle + 37 B write-only LVDS wake at ~45%!
         let mut last_sent_brightness: u16 = LVDS_BRIGHTNESS_WAKE_SAFE;
+        let mut lvds_wake_retry = LvdsWakeRetry::new();
+        lvds_wake_retry.arm(disp.modeset_at().unwrap_or_else(Instant::now));
 
         // Strictly opt-in HIL/bench serial stdin input (`--bench-stdin`, ONLY passed by init when
         // `/proc/cmdline` contains `mzd.bench=1`). On every production boot (`bench_stdin == false`),
@@ -2293,6 +2379,12 @@ mod linux_hw {
                     send_lvds_brightness_write_only(target_lvl);
                     last_sent_brightness = target_lvl;
                 }
+            }
+            // Single idempotent Pass 2 LVDS HDCP-off + wake ~150 ms after first modeset so even
+            // slow warm-kexec MAX9259 GMSL pixel-clock relocks always clear RGB HDCP snow while
+            // preserving the current Day/Night brightness level.
+            if lvds_wake_retry.take_due(now) {
+                wake_lvds_backlight_write_only(last_sent_brightness);
             }
             if now.saturating_duration_since(last_usb) >= Duration::from_millis(500) {
                 if let Some(ev) = scanner.poll() {
@@ -2821,5 +2913,42 @@ mod tests {
 
         drop(slave_file);
         assert_eq!(unsafe { close(master_fd) }, 0);
+    }
+
+    #[test]
+    fn lvds_wake_retry_fires_once_after_delay_and_uses_saturating_time() {
+        assert_eq!(LVDS_GMSL_SETTLE_MS, 50);
+        assert_eq!(LVDS_WAKE_RETRY_DELAY_MS, 150);
+
+        let t0 = Instant::now();
+        let mut retry = LvdsWakeRetry::new();
+        assert!(!retry.is_armed());
+        assert!(!retry.second_pass_sent());
+        assert!(!retry.take_due(t0));
+        assert!(!retry.take_due(t0 + Duration::from_secs(1)));
+
+        // Arm at t0 + 10 ms so we can also test an earlier timestamp (saturating_duration_since).
+        let armed_at = t0 + Duration::from_millis(10);
+        retry.arm(armed_at);
+        assert!(retry.is_armed());
+        assert!(!retry.second_pass_sent());
+
+        // Earlier / before-deadline timestamps never fire and never panic.
+        assert!(!retry.take_due(t0));
+        assert!(!retry.take_due(armed_at));
+        assert!(!retry.take_due(armed_at + Duration::from_millis(50)));
+        assert!(!retry.take_due(armed_at + Duration::from_millis(149)));
+        assert!(!retry.second_pass_sent());
+
+        // Fires exactly once at >= 150 ms after modeset.
+        assert!(retry.take_due(armed_at + Duration::from_millis(150)));
+        assert!(retry.second_pass_sent());
+
+        // Subsequent polls and duplicate arm() calls NEVER fire a third pass.
+        assert!(!retry.take_due(armed_at + Duration::from_millis(150)));
+        assert!(!retry.take_due(armed_at + Duration::from_millis(300)));
+        retry.arm(armed_at + Duration::from_millis(500));
+        assert!(retry.second_pass_sent());
+        assert!(!retry.take_due(armed_at + Duration::from_secs(5)));
     }
 }
