@@ -1451,6 +1451,65 @@ pub fn resolve_spidev_module_path(rootfs_root: &Path, osrelease: &str) -> Option
     None
 }
 
+/// Synchronously flush kernel VFS/FAT32 metadata caches (`sync(2)` on Linux) and, when a scratch
+/// block device path is known, open it `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` and execute `fsync(fd)`
+/// (`blkdev_fsync` -> `blkdev_issue_flush` / USB SCSI `SYNCHRONIZE CACHE`).
+///
+/// Mandatory on Stock Linux `3.0.35` `vfat`: `fsync(dir_fd)` does NOT flush renamed FAT32
+/// directory entries, FAT allocation tables, or USB SCSI write caches within `vm.dirty_expire_centisecs`
+/// (30 s). Failing to flush before mutating eMMC MBR or `/dev/ffx00` allows a hard power cut to
+/// commit eMMC while rolling `MZD_RECOVERY/journal.toml` backward on USB.
+pub fn sync_scratch_media_device(scratch_dev: Option<&Path>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    linux_sys::sync_all_filesystems();
+
+    let Some(dev) = scratch_dev else {
+        return Ok(());
+    };
+    let meta = std::fs::symlink_metadata(dev).map_err(|e| {
+        let msg = format!("lstat scratch device {}: {e}", dev.display());
+        eprintln!("GL_SCRATCH_SYNC_ERR: {msg}");
+        msg
+    })?;
+    if meta.file_type().is_symlink() {
+        let msg = format!("refusing symlinked scratch device {}", dev.display());
+        eprintln!("GL_SCRATCH_SYNC_ERR: {msg}");
+        return Err(msg);
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+        .open(dev)
+        .map_err(|e| {
+            let msg = format!("open scratch device {} O_RDONLY: {e}", dev.display());
+            eprintln!("GL_SCRATCH_SYNC_ERR: {msg}");
+            msg
+        })?;
+    if let Err(e) = f.sync_all() {
+        // EINVAL (22) or EOPNOTSUPP (95 on Linux, 45 on macOS) means the underlying device does
+        // not support explicit flush ioctls; log loudly while preserving `sync()`'s flush. Real
+        // I/O or disconnect errors (EIO, ENODEV, ENXIO, EROFS, etc.) MUST fail closed!
+        let raw = e.raw_os_error();
+        let unsupported = if cfg!(target_os = "linux") {
+            matches!(raw, Some(22) | Some(95))
+        } else {
+            matches!(raw, Some(22) | Some(45))
+        };
+        if unsupported {
+            eprintln!(
+                "GL_SCRATCH_SYNC_WARN: fsync({}) unsupported (errno={:?}): {e} (kernel sync() completed)",
+                dev.display(),
+                raw
+            );
+            return Ok(());
+        }
+        let msg = format!("fsync scratch device {}: {e}", dev.display());
+        eprintln!("GL_SCRATCH_SYNC_ERR: {msg}");
+        return Err(msg);
+    }
+    Ok(())
+}
+
 /// Execute the full Stock 3.0.35 PID-1 clean-room Flash-Helper sequence on Linux.
 #[cfg(target_os = "linux")]
 pub fn run_as_pid1() -> ! {
@@ -2718,7 +2777,16 @@ mod linux_sys {
         ))
     }
 
+    pub(super) fn sync_all_filesystems() {
+        // SAFETY: POSIX `sync(2)` takes no arguments and synchronously flushes all dirty kernel
+        // VFS superblocks, FAT32 directory/FAT tables, and block-layer buffers.
+        unsafe {
+            sync();
+        }
+    }
+
     struct Pid1PathAOps<'a> {
+        scratch_dev: PathBuf,
         p1_dir: PathBuf,
         p3_dir: PathBuf,
         ffx00_path: PathBuf,
@@ -2884,6 +2952,10 @@ mod linux_sys {
 
         fn write_auth(&self) -> WriteSafetyAuth {
             self.auth
+        }
+
+        fn sync_scratch_media(&mut self) -> Result<(), String> {
+            super::sync_scratch_media_device(Some(&self.scratch_dev))
         }
 
         fn on_progress(
@@ -3120,6 +3192,7 @@ mod linux_sys {
                 });
 
                 let mut ops = Pid1PathAOps {
+                    scratch_dev: PathBuf::from(&scratch_dev_used),
                     p1_dir: p1_dir.clone(),
                     p3_dir: p3_dir.clone(),
                     ffx00_path: ffx_path.to_path_buf(),
@@ -3166,9 +3239,10 @@ mod linux_sys {
 
                 let res = execute_path_a_install_or_resume(&mut ops, &opts);
                 let rec_in_prog = journal_indicates_car_writes_started(&jpath);
-                // SAFETY: Flush all eMMC/RelFS/ext4/scratch writes before clean unmount.
-                unsafe {
-                    sync();
+                if let Err(sync_err) =
+                    super::sync_scratch_media_device(Some(Path::new(&scratch_dev_used)))
+                {
+                    eprintln!("GL_FLASH_HELPER_FINAL_SYNC_WARN: {sync_err}");
                 }
                 umount_path(&p3_str);
                 umount_path(&p1_str);
@@ -3265,6 +3339,7 @@ mod linux_sys {
                     }
                 });
                 let mut ops = Pid1PathAOps {
+                    scratch_dev: PathBuf::from(&scratch_dev_used),
                     p1_dir: p1_dir.clone(),
                     p3_dir: p3_dir.clone(),
                     ffx00_path: ffx_path.to_path_buf(),
@@ -3291,9 +3366,10 @@ mod linux_sys {
 
                 let res = execute_path_a_uninstall_or_resume(&mut ops, &opts);
                 let rec_in_prog = journal_indicates_car_writes_started(&jpath);
-                // SAFETY: Flush all eMMC/RelFS/scratch writes before clean unmount.
-                unsafe {
-                    sync();
+                if let Err(sync_err) =
+                    super::sync_scratch_media_device(Some(Path::new(&scratch_dev_used)))
+                {
+                    eprintln!("GL_FLASH_HELPER_FINAL_SYNC_WARN: {sync_err}");
                 }
                 umount_path(&p3_str);
                 umount_path(&p1_str);

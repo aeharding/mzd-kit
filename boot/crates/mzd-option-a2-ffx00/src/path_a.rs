@@ -447,6 +447,11 @@ pub trait PathAOps {
     fn ffx00_path(&self) -> &Path;
     fn boot1_path(&self) -> Option<&Path>;
     fn write_auth(&self) -> WriteSafetyAuth;
+    /// Synchronously flush removable scratch media (kernel VFS/FAT32 tables, renamed directory
+    /// entries, and block-device write cache) to physical flash before mutating eMMC MBR or
+    /// `/dev/ffx00`. Mandatory on Stock Linux `3.0.35` `vfat` where `fsync(dir_fd)` alone does
+    /// not flush FAT32 directory renames or USB SCSI write caches within the 30 s dirty window.
+    fn sync_scratch_media(&mut self) -> Result<(), String>;
     fn on_progress(
         &mut self,
         _phase: PathAProgressPhase,
@@ -649,6 +654,25 @@ pub struct PathAInstallOptions {
     pub stop_after_stage_for_test: Option<RecoveryStage>,
 }
 
+/// Execute `ops.sync_scratch_media()` and map failures loudly into [`OptionA2Error::Io`].
+fn sync_scratch_media_checked<O: PathAOps>(ops: &mut O, ctx: &str) -> Result<(), OptionA2Error> {
+    ops.sync_scratch_media()
+        .map_err(|e| OptionA2Error::Io(format!("sync scratch media ({ctx}): {e}")))
+}
+
+/// Atomically write `MZD_RECOVERY/journal.toml` AND synchronously flush scratch media (VFS +
+/// FAT32 metadata + USB/SD block device cache) so a hard power cut milliseconds later can never
+/// roll the journal backward past an already-committed eMMC MBR or `/dev/ffx00` transition.
+fn save_journal_durable<O: PathAOps>(
+    ops: &mut O,
+    journal_path: &Path,
+    journal: &RecoveryJournal,
+) -> Result<(), OptionA2Error> {
+    save_recovery_journal_atomic(journal_path, journal)
+        .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+    sync_scratch_media_checked(ops, journal.stage.as_str())
+}
+
 /// Execute first-time Path A `mmcblk0p1` shrink + `mmcblk0p3` creation + OS Slot A install +
 /// standalone `mzd-boot` 3-step flash, OR automatically resume from `MZD_RECOVERY/journal.toml`!
 pub fn execute_path_a_install_or_resume<O: PathAOps>(
@@ -682,8 +706,7 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
             opts.min_scratch_free_bytes,
         )?;
         let j = RecoveryJournal::new(RecoveryOperation::Install, &opts.os_spec.os_name);
-        save_recovery_journal_atomic(&journal_path, &j)
-            .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+        save_journal_durable(ops, &journal_path, &j)?;
         (j, None)
     };
 
@@ -751,6 +774,12 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     ops.on_progress(PathAProgressPhase::Verifying, pct, eta.as_deref(), true);
                 })?;
 
+                // Barrier #1: flush verified backup artifacts (`mbr-factory.bin`,
+                // `ffx00-sector0.bin`, `p1-backup.tar`) to physical USB/SD flash BEFORE bumping
+                // `journal.toml` to `InstallBackupP1Verified` so a power cut can never leave a
+                // Verified journal referencing unflushed FAT32 directory entries.
+                sync_scratch_media_checked(ops, "install_backup_artifacts")?;
+
                 journal.p1_tar_sha256 = Some(backup.tar_sha256.to_string());
                 journal.p1_tree_sha256 = Some(backup.tree_sha256.to_string());
                 journal.p1_file_count = backup.file_count;
@@ -761,8 +790,9 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                 journal.target_p3_start = plan.installed.p3.start_sector;
                 journal.target_p3_sectors = plan.installed.p3.sector_count;
                 journal.stage = RecoveryStage::InstallBackupP1Verified;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                // Barrier #2: durably flush `InstallBackupP1Verified` strictly BEFORE
+                // `write_mbr_and_verify()` touches eMMC!
+                save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::PatchMbrForP3 => {
                 overall_eta.set_p1_total_bytes(journal.p1_total_bytes);
@@ -786,8 +816,7 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                 journal.target_p3_start = plan.installed.p3.start_sector;
                 journal.target_p3_sectors = plan.installed.p3.sector_count;
                 journal.stage = RecoveryStage::InstallMbrPatched;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::FormatAndRestoreShrunkP1WithFsckAndHash => {
                 let expected_tar =
@@ -841,8 +870,7 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                 ops.on_progress(PathAProgressPhase::Verifying, 83, Some(&verified_eta), true);
 
                 journal.stage = RecoveryStage::InstallP1RestoredVerified;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::FormatAndPopulateP3SlotA => {
                 let slot_eta = overall_eta.on_milestone_remaining_secs(64);
@@ -877,8 +905,7 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     .map_err(|e| OptionA2Error::Io(e.to_string()))?;
 
                 journal.stage = RecoveryStage::InstallP3Populated;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::FlashMzdBootThreeStep => {
                 let flash_eta = overall_eta.on_milestone_remaining_secs(36);
@@ -910,18 +937,17 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     .map_err(|e| OptionA2Error::Io(e.to_string()))?;
 
                 journal.stage = RecoveryStage::InstallMzdBootFlashed;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::CleanupRecoveryDir => {
                 ops.on_progress(PathAProgressPhase::Finalizing, 98, None, false);
                 journal.stage = RecoveryStage::Completed;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                save_journal_durable(ops, &journal_path, &journal)?;
                 if journal.stage.safe_to_cleanup_recovery_dir() && rec_dir.exists() {
                     fs::remove_dir_all(&rec_dir).map_err(|e| {
                         OptionA2Error::Io(format!("cleanup {}: {e}", rec_dir.display()))
                     })?;
+                    sync_scratch_media_checked(ops, "install_cleanup_recovery_dir")?;
                 }
                 ops.on_progress(PathAProgressPhase::Done, 100, None, false);
             }
@@ -1093,8 +1119,7 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
             opts.min_scratch_free_bytes,
         )?;
         let j = RecoveryJournal::new(RecoveryOperation::Uninstall, &opts.os_name);
-        save_recovery_journal_atomic(&journal_path, &j)
-            .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+        save_journal_durable(ops, &journal_path, &j)?;
         (j, None)
     };
 
@@ -1170,6 +1195,11 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                     ops.on_progress(PathAProgressPhase::Verifying, pct, eta.as_deref(), true);
                 })?;
 
+                // Barrier #1: flush verified backup artifacts (`mbr-factory.bin`,
+                // `ffx00-sector0.bin`, `p1-backup.tar`) to physical USB/SD flash BEFORE bumping
+                // `journal.toml` to `UninstallBackupP1Verified`.
+                sync_scratch_media_checked(ops, "uninstall_backup_artifacts")?;
+
                 journal.p1_tar_sha256 = Some(backup.tar_sha256.to_string());
                 journal.p1_tree_sha256 = Some(backup.tree_sha256.to_string());
                 journal.p1_file_count = backup.file_count;
@@ -1178,8 +1208,9 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                 journal.ffx00_sector0_sha256 = Some(s0_sha.to_string());
                 journal.target_p1_sectors = factory_mbr.p1.sector_count;
                 journal.stage = RecoveryStage::UninstallBackupP1Verified;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                // Barrier #2: durably flush `UninstallBackupP1Verified` strictly BEFORE
+                // reverting `/dev/ffx00` Sector 0 or mutating eMMC!
+                save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::UninstallRestoreFactorySector0First => {
                 // STEP 2: Restore factory /dev/ffx00 Sector 0 FIRST (before tail/MBR/p1)!
@@ -1205,8 +1236,7 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                     },
                 )?;
                 journal.stage = RecoveryStage::UninstallSector0Restored;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::UninstallClearFfxTailToFe => {
                 // STEP 3a: Clear /dev/ffx00 tail 8,192..44,680 back to factory 0xFE fill
@@ -1232,8 +1262,7 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                     },
                 )?;
                 journal.stage = RecoveryStage::UninstallFfxTailCleared;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::UninstallRestoreFactoryMbr => {
                 // STEP 3b: Restore exact 512 B factory MBR & readback-verify
@@ -1251,8 +1280,7 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                 ops.write_mbr_and_verify(&raw_factory_mbr)?;
                 journal.target_p1_sectors = parsed.p1.sector_count;
                 journal.stage = RecoveryStage::UninstallMbrRestored;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::UninstallFormatAndRestoreFullP1WithFsckAndHash => {
                 // STEP 3c: mkfs.relfs full p1 + extract .tar (in-flight SHA-256) + fsck.relfs +
@@ -1304,8 +1332,7 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                 let done_ver_eta = overall_eta.on_milestone_remaining_secs(8);
                 ops.on_progress(PathAProgressPhase::Verifying, 95, Some(&done_ver_eta), true);
                 journal.stage = RecoveryStage::UninstallP1RestoredVerified;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::UninstallScrubBoot1 => {
                 // STEP 3d: Scrub mmcblk0boot1 back to factory fill (restoring PARTITION_ACCESS=0)
@@ -1320,18 +1347,17 @@ pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
                     boot1_scrubbed = true;
                 }
                 journal.stage = RecoveryStage::UninstallBoot1Scrubbed;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::CleanupRecoveryDir => {
                 ops.on_progress(PathAProgressPhase::Finalizing, 98, None, false);
                 journal.stage = RecoveryStage::Completed;
-                save_recovery_journal_atomic(&journal_path, &journal)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                save_journal_durable(ops, &journal_path, &journal)?;
                 if journal.stage.safe_to_cleanup_recovery_dir() && rec_dir.exists() {
                     fs::remove_dir_all(&rec_dir).map_err(|e| {
                         OptionA2Error::Io(format!("cleanup {}: {e}", rec_dir.display()))
                     })?;
+                    sync_scratch_media_checked(ops, "uninstall_cleanup_recovery_dir")?;
                 }
                 ops.on_progress(PathAProgressPhase::Done, 100, None, false);
             }
@@ -1735,8 +1761,25 @@ mod tests {
         fs::write(path, &buf).unwrap();
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum MockOpEvent {
+        SyncScratchMedia {
+            stage: Option<RecoveryStage>,
+            rec_dir_exists: bool,
+            has_backup_artifacts: bool,
+        },
+        WriteMbr,
+        FormatP1,
+        FsckP1,
+        FormatP3,
+        Ffx00PathRequested {
+            stage: Option<RecoveryStage>,
+        },
+    }
+
     struct MockPathAOps {
         disk: DiskGeometry,
+        scratch_dir: PathBuf,
         mbr_file: PathBuf,
         p1_dir: PathBuf,
         p3_dir: PathBuf,
@@ -1746,6 +1789,21 @@ mod tests {
         p1_fsck_calls: usize,
         p3_format_calls: usize,
         progress_events: Vec<(PathAProgressPhase, u8, bool)>,
+        events: std::cell::RefCell<Vec<MockOpEvent>>,
+        fail_sync_on_stage: Option<RecoveryStage>,
+    }
+
+    impl MockPathAOps {
+        fn current_journal_stage(&self) -> Option<RecoveryStage> {
+            let jpath = self
+                .scratch_dir
+                .join(RECOVERY_DIR_NAME)
+                .join(RECOVERY_JOURNAL_FILE);
+            if !jpath.is_file() {
+                return None;
+            }
+            load_recovery_journal(&jpath).ok().map(|j| j.stage)
+        }
     }
 
     impl PathAOps for MockPathAOps {
@@ -1756,6 +1814,7 @@ mod tests {
             read_prefix_512(&self.mbr_file)
         }
         fn write_mbr_and_verify(&mut self, mbr: &[u8; 512]) -> Result<(), OptionA2Error> {
+            self.events.borrow_mut().push(MockOpEvent::WriteMbr);
             write_atomic_regular_backup(&self.mbr_file, mbr)?;
             let rb = read_prefix_512(&self.mbr_file)?;
             assert_eq!(&rb, mbr);
@@ -1769,6 +1828,7 @@ mod tests {
         }
         fn format_and_mount_p1(&mut self, _new_p1_sectors: u64) -> Result<(), OptionA2Error> {
             self.p1_format_calls += 1;
+            self.events.borrow_mut().push(MockOpEvent::FormatP1);
             if self.p1_dir.exists() {
                 fs::remove_dir_all(&self.p1_dir).unwrap();
             }
@@ -1777,10 +1837,12 @@ mod tests {
         }
         fn fsck_p1(&mut self) -> Result<(), OptionA2Error> {
             self.p1_fsck_calls += 1;
+            self.events.borrow_mut().push(MockOpEvent::FsckP1);
             Ok(())
         }
         fn format_and_mount_p3(&mut self, _p3_sectors: u64) -> Result<(), OptionA2Error> {
             self.p3_format_calls += 1;
+            self.events.borrow_mut().push(MockOpEvent::FormatP3);
             if self.p3_dir.exists() {
                 fs::remove_dir_all(&self.p3_dir).unwrap();
             }
@@ -1788,6 +1850,10 @@ mod tests {
             Ok(())
         }
         fn ffx00_path(&self) -> &Path {
+            let stage = self.current_journal_stage();
+            self.events
+                .borrow_mut()
+                .push(MockOpEvent::Ffx00PathRequested { stage });
             &self.ffx00
         }
         fn boot1_path(&self) -> Option<&Path> {
@@ -1799,6 +1865,24 @@ mod tests {
                 human_signoff_and_backup: false,
                 confirmed_device_size: None,
             }
+        }
+        fn sync_scratch_media(&mut self) -> Result<(), String> {
+            let rec_dir = self.scratch_dir.join(RECOVERY_DIR_NAME);
+            let stage = self.current_journal_stage();
+            let has_backup_artifacts = rec_dir.join(RECOVERY_MBR_FILE).is_file()
+                && rec_dir.join(RECOVERY_SECTOR0_FILE).is_file()
+                && rec_dir.join(RECOVERY_P1_TAR_FILE).is_file();
+            self.events
+                .borrow_mut()
+                .push(MockOpEvent::SyncScratchMedia {
+                    stage,
+                    rec_dir_exists: rec_dir.exists(),
+                    has_backup_artifacts,
+                });
+            if self.fail_sync_on_stage.is_some() && self.fail_sync_on_stage == stage {
+                return Err("injected EIO: USB scratch media disconnected".to_string());
+            }
+            Ok(())
         }
         fn on_progress(
             &mut self,
@@ -1870,6 +1954,7 @@ mod tests {
 
         let mut ops = MockPathAOps {
             disk: factory_layout.disk,
+            scratch_dir: scratch_dir.clone(),
             mbr_file: mbr_file.clone(),
             p1_dir: p1_dir.clone(),
             p3_dir: p3_dir.clone(),
@@ -1879,6 +1964,8 @@ mod tests {
             p1_fsck_calls: 0,
             p3_format_calls: 0,
             progress_events: Vec::new(),
+            events: std::cell::RefCell::new(Vec::new()),
+            fail_sync_on_stage: None,
         };
 
         // --- 1. FIRST-TIME INSTALL WITH SIMULATED POWER CUT RIGHT AFTER MBR PATCH! ---
@@ -1939,6 +2026,126 @@ mod tests {
         let installed_mbr = read_prefix_512(&mbr_file).unwrap();
         assert_eq!(&installed_mbr[462..478], &factory_mbr[462..478]);
         assert_ne!(installed_mbr, factory_mbr);
+
+        // Verify strict durable USB sync barrier ordering across Install + Resume:
+        // 1. Backup artifacts flushed BEFORE InstallBackupP1Verified journal flush;
+        // 2. InstallBackupP1Verified flushed STRICTLY BEFORE WriteMbr;
+        // 3. InstallMbrPatched flushed STRICTLY BEFORE FormatP1;
+        // 4. InstallP3Populated flushed STRICTLY BEFORE /dev/ffx00 3-step flash;
+        // 5. Completed + post-cleanup MZD_RECOVERY removal both flushed!
+        {
+            let ev = ops.events.borrow();
+            let pos_art = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: Some(RecoveryStage::InstallBackupP1Started),
+                            has_backup_artifacts: true,
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after writing install backup artifacts");
+            let pos_ver = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: Some(RecoveryStage::InstallBackupP1Verified),
+                            has_backup_artifacts: true,
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after InstallBackupP1Verified");
+            let pos_mbr = ev
+                .iter()
+                .position(|e| matches!(e, MockOpEvent::WriteMbr))
+                .expect("install WriteMbr");
+            let pos_mbr_sync = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: Some(RecoveryStage::InstallMbrPatched),
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after InstallMbrPatched");
+            let pos_fmt_p1 = ev
+                .iter()
+                .position(|e| matches!(e, MockOpEvent::FormatP1))
+                .expect("install FormatP1");
+            let pos_p3_sync = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: Some(RecoveryStage::InstallP3Populated),
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after InstallP3Populated");
+            let pos_flash = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::Ffx00PathRequested {
+                            stage: Some(RecoveryStage::InstallP3Populated)
+                        }
+                    )
+                })
+                .expect("install 3-step mzd-boot flash");
+            let pos_done_sync = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: Some(RecoveryStage::Completed),
+                            rec_dir_exists: true,
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after Completed journal");
+            let pos_clean_sync = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: None,
+                            rec_dir_exists: false,
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after MZD_RECOVERY cleanup");
+            assert!(
+                pos_art < pos_ver,
+                "backup artifacts must sync before InstallBackupP1Verified"
+            );
+            assert!(
+                pos_ver < pos_mbr,
+                "InstallBackupP1Verified must sync strictly before WriteMbr"
+            );
+            assert!(pos_mbr < pos_mbr_sync && pos_mbr_sync < pos_fmt_p1);
+            assert!(
+                pos_p3_sync < pos_flash,
+                "InstallP3Populated must sync strictly before /dev/ffx00 flash"
+            );
+            assert!(pos_flash < pos_done_sync && pos_done_sync < pos_clean_sync);
+        }
+        ops.events.borrow_mut().clear();
 
         // --- 3. THRASH-FREE A/B OS SWAP (IDENTICAL mzd-boot -> 0 /dev/ffx00 WRITES & 0 p1 TOUCHES!) ---
         let p1_fmts_before_swap = ops.p1_format_calls;
@@ -2064,6 +2271,274 @@ mod tests {
         assert_eq!(final_p1.tree_sha256, orig_p1_hash.tree_sha256);
         assert_eq!(final_p1.file_count, orig_p1_hash.file_count);
         assert_eq!(final_p1.total_bytes, orig_p1_hash.total_bytes);
+
+        // Verify strict durable USB sync barrier ordering across Uninstall + Resume:
+        // 1. UninstallBackupP1Verified synced strictly BEFORE /dev/ffx00 Sector 0 restore;
+        // 2. UninstallSector0Restored synced strictly BEFORE /dev/ffx00 tail clear;
+        // 3. UninstallFfxTailCleared synced strictly BEFORE factory WriteMbr;
+        // 4. UninstallMbrRestored synced strictly BEFORE FormatP1;
+        // 5. Completed + post-cleanup removal synced!
+        {
+            let ev = ops.events.borrow();
+            let pos_art = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: Some(RecoveryStage::UninstallBackupP1Started),
+                            has_backup_artifacts: true,
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after writing uninstall backup artifacts");
+            let pos_ver = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: Some(RecoveryStage::UninstallBackupP1Verified),
+                            has_backup_artifacts: true,
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after UninstallBackupP1Verified");
+            let pos_s0 = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::Ffx00PathRequested {
+                            stage: Some(RecoveryStage::UninstallBackupP1Verified)
+                        }
+                    )
+                })
+                .expect("uninstall Sector 0 restore");
+            let pos_s0_sync = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: Some(RecoveryStage::UninstallSector0Restored),
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after UninstallSector0Restored");
+            let pos_tail = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::Ffx00PathRequested {
+                            stage: Some(RecoveryStage::UninstallSector0Restored)
+                        }
+                    )
+                })
+                .expect("uninstall tail clear");
+            let pos_tail_sync = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: Some(RecoveryStage::UninstallFfxTailCleared),
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after UninstallFfxTailCleared");
+            let pos_mbr = ev
+                .iter()
+                .position(|e| matches!(e, MockOpEvent::WriteMbr))
+                .expect("uninstall factory WriteMbr");
+            let pos_mbr_sync = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: Some(RecoveryStage::UninstallMbrRestored),
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after UninstallMbrRestored");
+            let pos_fmt_p1 = ev
+                .iter()
+                .position(|e| matches!(e, MockOpEvent::FormatP1))
+                .expect("uninstall FormatP1");
+            let pos_clean_sync = ev
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        MockOpEvent::SyncScratchMedia {
+                            stage: None,
+                            rec_dir_exists: false,
+                            ..
+                        }
+                    )
+                })
+                .expect("sync after uninstall MZD_RECOVERY cleanup");
+            assert!(pos_art < pos_ver);
+            assert!(
+                pos_ver < pos_s0,
+                "UninstallBackupP1Verified must sync before Sector 0 restore"
+            );
+            assert!(pos_s0 < pos_s0_sync && pos_s0_sync < pos_tail);
+            assert!(pos_tail < pos_tail_sync && pos_tail_sync < pos_mbr);
+            assert!(pos_mbr < pos_mbr_sync && pos_mbr_sync < pos_fmt_p1);
+            assert!(pos_fmt_p1 < pos_clean_sync);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_from_install_backup_p1_verified_with_already_patched_mbr_and_fail_closed_sync_barrier()
+     {
+        let root = std::env::temp_dir().join(format!("mzd-path-a-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let factory_layout = FactoryMbrLayout::hardware_factory();
+        let factory_mbr = make_synthetic_factory_mbr(&factory_layout);
+        let mbr_file = root.join("mmcblk0.mbr");
+        fs::write(&mbr_file, factory_mbr).unwrap();
+
+        let ffx00 = root.join("ffx00.img");
+        let (_factory_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
+
+        let boot1 = root.join("mmcblk0boot1.img");
+        fs::write(&boot1, vec![0x00u8; 512 * 1024]).unwrap();
+
+        let p1_dir = root.join("p1_resources");
+        fs::create_dir_all(p1_dir.join("jci/fonts")).unwrap();
+        fs::write(p1_dir.join("jci/fonts/mazda.ttf"), vec![0x7Au8; 32 * 1024]).unwrap();
+        let orig_p1_hash = hash_dir_tree(&p1_dir, |_, _| {}).unwrap();
+
+        let p3_dir = root.join("p3_ext4");
+        let scratch_dir = root.join("usb_scratch");
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let os_dir = root.join("os_src");
+        fs::create_dir_all(os_dir.join("bin")).unwrap();
+        fs::write(os_dir.join("bin/init"), b"#!/bin/sh\necho OS\n").unwrap();
+
+        let mb_k = root.join("mzd-boot.zimage-dtb");
+        let mb_ir = root.join("mzd-boot.cpio.zst");
+        make_synthetic_zimage_dtb(&mb_k, 0x33);
+        let mut ir_bytes = vec![0x44u8; 32 * 1024];
+        ir_bytes[0..4].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+        fs::write(&mb_ir, &ir_bytes).unwrap();
+
+        let mut install_opts = PathAInstallOptions {
+            scratch_dir: scratch_dir.clone(),
+            scratch_kind: ScratchMediaKind::UsbDrive,
+            min_scratch_free_bytes: 1024 * 1024,
+            policy: ShrinkPolicy::default(),
+            os_spec: SlotOsInstallSpec {
+                os_id: Some("greenlight".to_string()),
+                os_name: "Greenlight".to_string(),
+                os_version: Some("0.5.0".to_string()),
+                boot_mode: SlotBootMode::SwitchRoot,
+                rootfs_source: RootfsSource::Directory(os_dir),
+                kexec_kernel: None,
+                kexec_dtb: None,
+                kexec_initramfs: None,
+                cmdline: None,
+            },
+            mzd_boot_payload: MzdBootPayloadSpec {
+                kernel_zimage_dtb: mb_k,
+                initramfs_cpio: mb_ir,
+                cmdline: "greenlight.direct_ibc=1".to_string(),
+                expected_stock_sha256: Some(stock_sha),
+            },
+            stop_after_stage_for_test: None,
+        };
+
+        // 1. Fail-closed sync barrier: if `sync_scratch_media` fails at `InstallBackupP1Verified`
+        //    (e.g. USB stick yanked or EIO), we MUST abort BEFORE `write_mbr_and_verify()` touches eMMC!
+        let mut ops = MockPathAOps {
+            disk: factory_layout.disk,
+            scratch_dir: scratch_dir.clone(),
+            mbr_file: mbr_file.clone(),
+            p1_dir: p1_dir.clone(),
+            p3_dir: p3_dir.clone(),
+            ffx00: ffx00.clone(),
+            boot1: boot1.clone(),
+            p1_format_calls: 0,
+            p1_fsck_calls: 0,
+            p3_format_calls: 0,
+            progress_events: Vec::new(),
+            events: std::cell::RefCell::new(Vec::new()),
+            fail_sync_on_stage: Some(RecoveryStage::InstallBackupP1Verified),
+        };
+        let sync_err = execute_path_a_install_or_resume(&mut ops, &install_opts)
+            .expect_err("failed scratch sync MUST abort before eMMC MBR write");
+        assert!(matches!(sync_err, OptionA2Error::Io(_)));
+        assert!(
+            !ops.events
+                .borrow()
+                .iter()
+                .any(|e| matches!(e, MockOpEvent::WriteMbr)),
+            "WriteMbr MUST NOT execute when pre-MBR scratch sync fails!"
+        );
+        assert_eq!(
+            read_prefix_512(&mbr_file).unwrap(),
+            factory_mbr,
+            "eMMC MBR must remain 100% untouched factory bytes when sync barrier fails"
+        );
+
+        // 2. Power cut 1 ms AFTER `write_mbr_and_verify()` committed p3 to eMMC while USB journal
+        //    is guaranteed >= `InstallBackupP1Verified` by our pre-MBR barrier:
+        //    PatchMbrForP3 MUST succeed idempotently without refusing already-populated p3!
+        let _ = fs::remove_dir_all(scratch_dir.join(RECOVERY_DIR_NAME));
+        ops.fail_sync_on_stage = None;
+        ops.events.borrow_mut().clear();
+        install_opts.stop_after_stage_for_test = Some(RecoveryStage::InstallMbrPatched);
+        execute_path_a_install_or_resume(&mut ops, &install_opts).unwrap();
+
+        // Confirm eMMC MBR already has p3 populated, then simulate power cut right before
+        // `InstallMbrPatched` reached USB (leaving durable `InstallBackupP1Verified` on USB).
+        let patched_mbr = read_prefix_512(&mbr_file).unwrap();
+        assert_ne!(patched_mbr, factory_mbr);
+        assert!(
+            parse_factory_mbr_sector(&patched_mbr, factory_layout.disk).is_err(),
+            "eMMC MBR already has p3 populated"
+        );
+        let jpath = scratch_dir
+            .join(RECOVERY_DIR_NAME)
+            .join(RECOVERY_JOURNAL_FILE);
+        let mut j = load_recovery_journal(&jpath).unwrap();
+        assert_eq!(j.stage, RecoveryStage::InstallMbrPatched);
+        j.stage = RecoveryStage::InstallBackupP1Verified;
+        save_recovery_journal_atomic(&jpath, &j).unwrap();
+
+        // Simulate empty/corrupted p1 after mid-transition power loss, then Resume!
+        fs::remove_dir_all(&p1_dir).unwrap();
+        fs::create_dir_all(&p1_dir).unwrap();
+        install_opts.stop_after_stage_for_test = None;
+        let resumed = execute_path_a_install_or_resume(&mut ops, &install_opts)
+            .expect("resuming from InstallBackupP1Verified with already-patched MBR must succeed idempotently");
+        assert_eq!(
+            resumed.resumed_from,
+            Some(RecoveryStage::InstallBackupP1Verified)
+        );
+        assert!(resumed.recovery_cleaned);
+        assert_eq!(resumed.p1_tree_sha256, orig_p1_hash.tree_sha256);
+        assert_eq!(
+            hash_dir_tree(&p1_dir, |_, _| {}).unwrap().tree_sha256,
+            orig_p1_hash.tree_sha256
+        );
+        let final_mbr = read_prefix_512(&mbr_file).unwrap();
+        assert_eq!(final_mbr, patched_mbr);
+        assert_eq!(&final_mbr[462..478], &factory_mbr[462..478]);
 
         let _ = fs::remove_dir_all(&root);
     }

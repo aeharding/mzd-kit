@@ -906,6 +906,62 @@ fn normalize_mount_path(dir: &Path) -> String {
     }
 }
 
+fn unescape_proc_mount_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let v =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_mount_source_from_mounts(mounts_text: &str, dir: &Path) -> Option<PathBuf> {
+    let needle = normalize_mount_path(dir);
+    let mut best: Option<(usize, PathBuf)> = None;
+    for line in mounts_text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(src_raw), Some(mp_raw)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let src = unescape_proc_mount_field(src_raw);
+        let mp = normalize_mount_path(Path::new(&unescape_proc_mount_field(mp_raw)));
+        let matches = mp == needle
+            || (mp == "/" && needle.starts_with('/'))
+            || (needle.len() > mp.len()
+                && needle.starts_with(&mp)
+                && needle.as_bytes()[mp.len()] == b'/');
+        if matches
+            && best
+                .as_ref()
+                .is_none_or(|(best_len, _)| mp.len() >= *best_len)
+        {
+            best = Some((mp.len(), PathBuf::from(src)));
+        }
+    }
+    best.map(|(_, src)| src)
+        .filter(|src| src.to_string_lossy().starts_with("/dev/"))
+}
+
+fn resolve_mount_source(dir: &Path) -> Option<PathBuf> {
+    let mounts = fs::read_to_string("/proc/mounts").ok()?;
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    resolve_mount_source_from_mounts(&mounts, &canon)
+}
+
 fn is_path_mounted(dir: &Path) -> bool {
     let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
         return false;
@@ -968,6 +1024,7 @@ fn ensure_unmounted(dir: &Path, ctx: &str) -> Result<(), OptionA2Error> {
 }
 
 struct StockPathAOps {
+    scratch_dir: PathBuf,
     mbr_dev: PathBuf,
     p1_dev: PathBuf,
     p1_dir: PathBuf,
@@ -1145,6 +1202,32 @@ impl PathAOps for StockPathAOps {
 
     fn write_auth(&self) -> WriteSafetyAuth {
         self.auth
+    }
+
+    fn sync_scratch_media(&mut self) -> Result<(), String> {
+        if self.auth.allow_regular_file {
+            // Offline host/CI test mode: fsync the scratch directory directly without stalling
+            // the host with a global kernel `sync()`.
+            let f = fs::File::open(&self.scratch_dir)
+                .map_err(|e| format!("open scratch dir {}: {e}", self.scratch_dir.display()))?;
+            if let Err(e) = f.sync_all()
+                && !matches!(e.raw_os_error(), Some(22) | Some(45) | Some(95))
+            {
+                return Err(format!(
+                    "fsync scratch dir {}: {e}",
+                    self.scratch_dir.display()
+                ));
+            }
+            return Ok(());
+        }
+        let dev = resolve_mount_source(&self.scratch_dir);
+        if dev.is_none() {
+            eprintln!(
+                "GL_SCRATCH_SYNC_WARN: could not resolve /dev/* block device for {} from /proc/mounts; running kernel sync() barrier only",
+                self.scratch_dir.display()
+            );
+        }
+        option_a2_ffx00::pid1_helper::sync_scratch_media_device(dev.as_deref())
     }
 
     fn on_progress(
@@ -1352,6 +1435,7 @@ fn cmd_path_a_install(args: &[String]) -> i32 {
     };
 
     let mut ops = StockPathAOps {
+        scratch_dir: scratch_dir.clone(),
         mbr_dev,
         p1_dev,
         p1_dir,
@@ -1690,6 +1774,7 @@ fn cmd_path_a_uninstall(args: &[String]) -> i32 {
     };
 
     let mut ops = StockPathAOps {
+        scratch_dir: scratch_dir.clone(),
         mbr_dev,
         p1_dev,
         p1_dir,
@@ -1757,11 +1842,37 @@ fn cmd_path_a_uninstall(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_mount_path, uninstall_needs_p3_mount};
+    use super::{normalize_mount_path, resolve_mount_source_from_mounts, uninstall_needs_p3_mount};
     use mzd_boot_layout::recovery::{
         RecoveryJournal, RecoveryOperation, RecoveryStage, save_recovery_journal_atomic,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn resolve_mount_source_picks_longest_dev_mount_and_unescapes_spaces() {
+        let mounts = "\
+/dev/root / relfs ro 0 0\n\
+tmpfs /tmp tmpfs rw 0 0\n\
+/dev/sdb1 /tmp/mnt/sda1 vfat rw,noatime 0 0\n\
+/dev/sdc1 /tmp/mnt/My\\040USB vfat rw,noatime 0 0\n";
+        assert_eq!(
+            resolve_mount_source_from_mounts(mounts, Path::new("/tmp/mnt/sda1")),
+            Some(PathBuf::from("/dev/sdb1"))
+        );
+        assert_eq!(
+            resolve_mount_source_from_mounts(mounts, Path::new("/tmp/mnt/sda1/MZD_RECOVERY")),
+            Some(PathBuf::from("/dev/sdb1"))
+        );
+        assert_eq!(
+            resolve_mount_source_from_mounts(mounts, Path::new("/tmp/mnt/My USB/MZD_RECOVERY")),
+            Some(PathBuf::from("/dev/sdc1"))
+        );
+        // Non-/dev/ tmpfs mount must NOT be returned as a block device.
+        assert_eq!(
+            resolve_mount_source_from_mounts(mounts, Path::new("/tmp/some-scratch")),
+            None
+        );
+    }
 
     #[test]
     fn normalize_mount_path_strips_trailing_slashes_and_preserves_root() {

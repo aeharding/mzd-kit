@@ -6,7 +6,7 @@
 
 ## 1. What Happens If Power Cuts Out? (Stage-by-Stage Matrix)
 
-Every multi-minute transition (`Install` and `Restore Factory`) writes a SHA-256-verified backup (`MZD_RECOVERY/p1-backup.tar`), your car's exact `512 B` factory partition table (`MZD_RECOVERY/mbr-factory.bin`), your exact `512 B` factory boot pointer (`MZD_RECOVERY/ffx00-sector0.bin`), and a monotone checkpoint journal (`MZD_RECOVERY/journal.toml`) to your USB/SD drive **before modifying a single byte on internal storage**. `MZD_RECOVERY/` is **never deleted** until `fsck.relfs`, SHA-256 readback, and committed filesystem verification all pass.
+Every multi-minute transition (`Install` and `Restore Factory`) writes a SHA-256-verified backup (`MZD_RECOVERY/p1-backup.tar`), your car's exact `512 B` factory partition table (`MZD_RECOVERY/mbr-factory.bin`), your exact `512 B` factory boot pointer (`MZD_RECOVERY/ffx00-sector0.bin`), and a monotone checkpoint journal (`MZD_RECOVERY/journal.toml`) to your USB/SD drive — and executes a synchronous kernel + block-device cache flush barrier to physical USB/SD flash at every checkpoint **before modifying a single byte on internal eMMC or `/dev/ffx00`**. `MZD_RECOVERY/` is **never deleted** until `fsck.relfs`, SHA-256 readback, and committed filesystem verification all pass.
 
 The table below reflects behavior empirically verified under controlled hard power-cut testing on real Gen-1 Mazda3 (`74.00.324A` NA) hardware:
 

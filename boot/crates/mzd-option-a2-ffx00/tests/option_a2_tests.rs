@@ -2260,6 +2260,30 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     assert!(!failed);
     assert_eq!(writes, 2);
     assert_eq!(err_sleeps, vec![50, 10]);
+
+    // Wave 5b P0: sync_scratch_media_device succeeds on regular file & fails closed on symlink/missing!
+    {
+        let sync_dir = TempDir::new("pid1-scratch-sync");
+        let scratch_file = sync_dir.path().join("mock-usb-blk.img");
+        fs::write(&scratch_file, b"USB-SCRATCH-SYNC-TEST").unwrap();
+        assert!(
+            option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(&scratch_file)).is_ok()
+        );
+
+        let sym_dev = sync_dir.path().join("mock-usb-symlink");
+        std::os::unix::fs::symlink(&scratch_file, &sym_dev).unwrap();
+        assert!(
+            option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(&sym_dev)).is_err(),
+            "sync_scratch_media_device must reject symlinked device path fail-closed"
+        );
+        assert!(
+            option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(
+                &sync_dir.path().join("does-not-exist-dev")
+            ))
+            .is_err(),
+            "sync_scratch_media_device must fail closed on missing device path"
+        );
+    }
 }
 
 #[test]
