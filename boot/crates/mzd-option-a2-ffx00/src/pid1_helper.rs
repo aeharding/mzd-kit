@@ -943,8 +943,18 @@ pub const LVDS_FRAME_GAP_MS: u64 = 10;
 /// silicon-proven `150 ms` retry so direct `mzd_boot.stock_pid1=1` Resume from warm Stock
 /// `74.00.324A` (`HdcpModeStatus = 1`) never exhibits MAX9259 HDCP confetti snow).
 pub const LVDS_WAKE_RETRY_DELAY_MS: u64 = 150;
+/// Minimum `DO_LVDS_PWRDWN` (`gpio148` = MAX9259 `PWDNB`) LOW reset pulse duration (ms) used when
+/// `wake_lvds_display_best_effort()` was not preceded by `blank_lvds_display_best_effort()`,
+/// ensuring MAX9259 hardware-resets cleanly out of Stock `74.00.324A`'s latched HDCP cipher state.
+pub const LVDS_PWRDWN_RESET_PULSE_MS: u64 = 30;
 /// Number of complete 37-byte LVDS wake passes sent after `DO_LVDS_PWRDWN` release.
 pub const LVDS_WAKE_PASSES: usize = 2;
+
+/// Return `true` iff `wanted` appears as an exact whitespace-delimited token in
+/// `/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors`.
+pub fn cpufreq_governor_supported(available_raw: &str, wanted: &str) -> bool {
+    available_raw.split_whitespace().any(|tok| tok == wanted)
+}
 
 /// Encode the 11-byte Mazda Gen-1 write-only LVDS brightness frame (`0..=10_000`).
 pub fn encode_lvds_brightness_cmd(level: u16) -> [u8; 11] {
@@ -1819,16 +1829,16 @@ pub(crate) mod linux_sys {
         DEFAULT_BOOT1_DEVICE, DiskGeometry, Fb0ProgressPresenter, FbProgressKind,
         FlashHelperConfig, FlashHelperExecReport, HW_WDI_ALIAS, HW_WDI_DISABLE_ALIAS,
         HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_PWRDWN_ALIAS,
-        LVDS_PWRDWN_GPIO, LVDS_WAKE_PASSES, MIN_SCRATCH_FREE_BYTES, MzdBootPayloadSpec,
-        OptionA2Error, PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions,
-        ProgressEmitKind, ProgressEmitThrottle, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
-        RELFS_BULK_RESTORE_MOUNT_OPTS, RecoveryOperation, RecoveryStage, RootfsSource,
-        ScratchMediaKind, ShrinkPolicy, SlotBootMode, SlotOsInstallSpec, USB_HOST1_PWR_ALIAS,
-        USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIAS, USB_OTG_PWR_GPIO,
+        LVDS_PWRDWN_GPIO, LVDS_PWRDWN_RESET_PULSE_MS, LVDS_WAKE_PASSES, MIN_SCRATCH_FREE_BYTES,
+        MzdBootPayloadSpec, OptionA2Error, PathAInstallOptions, PathAOps, PathAProgressPhase,
+        PathAUninstallOptions, ProgressEmitKind, ProgressEmitThrottle, RECOVERY_DIR_NAME,
+        RECOVERY_JOURNAL_FILE, RELFS_BULK_RESTORE_MOUNT_OPTS, RecoveryOperation, RecoveryStage,
+        RootfsSource, ScratchMediaKind, ShrinkPolicy, SlotBootMode, SlotOsInstallSpec,
+        USB_HOST1_PWR_ALIAS, USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIAS, USB_OTG_PWR_GPIO,
         USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS, VIP_FRAME_LEN,
         VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ, VipKeepaliveStats, VipLinkMini,
         WriteSafetyAuth, blkpg, build_fsck_relfs_args, build_mkfs_ext4_args, build_mkfs_relfs_args,
-        encode_lvds_brightness_cmd, execute_path_a_install_or_resume,
+        cpufreq_governor_supported, encode_lvds_brightness_cmd, execute_path_a_install_or_resume,
         execute_path_a_uninstall_or_resume, load_recovery_journal, parse_elf_pt_interp,
         probe_scratch_directory, resolve_ext4_module_paths, resolve_mmc_module_paths,
         resolve_modules_dep_chain, resolve_relfs_module_paths, resolve_spidev_module_path,
@@ -2540,10 +2550,24 @@ pub(crate) mod linux_sys {
         }
     }
 
+    /// Tracks whether `blank_lvds_display_best_effort()` already drove `DO_LVDS_PWRDWN` (`gpio148`)
+    /// LOW so `wake_lvds_display_best_effort()` only inserts an extra 30 ms reset pulse when needed.
+    static LVDS_PWRDWN_HELD_LOW: AtomicBool = AtomicBool::new(false);
+
     /// Best-effort switch i.MX6Q cpufreq to `performance` (996 MHz vs 396 MHz) early in
     /// Stock `3.0.35` PID 1 so SHA-256 verification and RelFS backup/restore run at full clock.
     pub(super) fn set_cpu_performance_governor_best_effort() {
+        const AVAIL_PATH: &str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors";
         const GOV_PATH: &str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
+        if let Ok(avail) = std::fs::read_to_string(AVAIL_PATH)
+            && !cpufreq_governor_supported(&avail, "performance")
+        {
+            println!(
+                "GL_FLASH_HELPER_CPUFREQ: none (unsupported; available={})",
+                avail.trim()
+            );
+            return;
+        }
         match std::fs::write(GOV_PATH, b"performance\n") {
             Ok(()) => println!("GL_FLASH_HELPER_CPUFREQ: performance"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2566,13 +2590,18 @@ pub(crate) mod linux_sys {
         );
     }
 
-    /// Best-effort MAX9259 LVDS wake (`gpio148` HIGH + `50 ms` GMSL lock settle + two-pass
-    /// verified 37-byte write-only HDCP-off & brightness sequence separated by `150 ms` on
-    /// `/dev/ttymxc0` `230400 8E1`, `CREAD=0`, zero touch RX!).
+    /// Best-effort MAX9259 LVDS wake (`gpio148` clean LOW->HIGH hardware reset edge + `50 ms` GMSL
+    /// lock settle + two-pass verified 37-byte write-only HDCP-off & brightness sequence separated
+    /// by `150 ms` on `/dev/ttymxc0` `230400 8E1`, `CREAD=0`, zero touch RX!).
     /// Mirrors `mzd-boot`'s silicon-proven warm-kexec settle + retry so direct
-    /// `mzd_boot.stock_pid1=1` Resume from running Stock `74.00.324A` (`HdcpModeStatus = 1`)
-    /// never exhibits MAX9259 HDCP confetti snow.
+    /// `mzd_boot.stock_pid1=1` / Stage 2 from running Stock `74.00.324A` (`HdcpModeStatus = 1`)
+    /// hardware-resets MAX9259 out of Stock's HDCP cipher latch and never exhibits HDCP snow.
     pub(super) fn wake_lvds_display_best_effort() {
+        let was_held_low = LVDS_PWRDWN_HELD_LOW.swap(false, Ordering::Relaxed);
+        if !was_held_low {
+            let _ = setup_sysfs_gpio_out_named(Some(LVDS_PWRDWN_ALIAS), LVDS_PWRDWN_GPIO, false);
+            std::thread::sleep(Duration::from_millis(LVDS_PWRDWN_RESET_PULSE_MS));
+        }
         let _ = setup_sysfs_gpio_out_named(Some(LVDS_PWRDWN_ALIAS), LVDS_PWRDWN_GPIO, true);
         let _ = wait_char_dev(
             Path::new("/dev/ttymxc0"),
@@ -2616,8 +2645,9 @@ pub(crate) mod linux_sys {
         }
     }
 
-    /// Fade LVDS backlight cleanly to PWM=0 (at PID-1 entry before `/dev/fb0` unblank, and before
-    /// rebooting) so the panel never flashes warm-kexec HDCP confetti snow or static.
+    /// Fade LVDS backlight cleanly to PWM=0 and drive `DO_LVDS_PWRDWN` (`gpio148` = MAX9259
+    /// `PWDNB`) LOW (at PID-1 entry before `/dev/fb0` open, and before rebooting) so MAX9259
+    /// hardware-resets cleanly out of warm-Stock `HdcpModeStatus = 1` cipher state while dark!
     /// Materializes `/dev/ttymxc0` via `wait_char_dev` first so this works at PID-1 start on
     /// Stock `3.0.35` (`CONFIG_DEVTMPFS=n`).
     pub(crate) fn blank_lvds_display_best_effort() {
@@ -2627,34 +2657,44 @@ pub(crate) mod linux_sys {
             5,
             Duration::from_millis(20),
         );
-        let Ok(mut tty) = OpenOptions::new()
+        let tty_status = match OpenOptions::new()
             .write(true)
             .custom_flags(O_NOCTTY | crate::os_o_nofollow() | crate::os_o_cloexec())
             .open("/dev/ttymxc0")
-        else {
-            println!("GL_FLASH_HELPER_LVDS_BLANK: warn=open_ttymxc0");
-            return;
+        {
+            Ok(mut tty) => {
+                let fd = tty.as_raw_fd();
+                let mut tio: KernelTermios = unsafe { std::mem::zeroed() };
+                if unsafe { ioctl(fd, TCGETS, &mut tio) } == 0 {
+                    tio.c_iflag = 0;
+                    tio.c_oflag = 0;
+                    tio.c_lflag = 0;
+                    tio.c_cflag = (tio.c_cflag
+                        & !(CSIZE | PARODD | CSTOPB | CRTSCTS | CBAUD | CREAD))
+                        | CS8
+                        | PARENB
+                        | CLOCAL
+                        | B230400;
+                    let _ = unsafe { ioctl(fd, TCSETS, &tio) };
+                }
+                let blank = encode_lvds_brightness_cmd(0);
+                let ok = tty.write_all(&blank).is_ok();
+                std::thread::sleep(Duration::from_millis(25));
+                if ok { "ok" } else { "warn=write" }
+            }
+            Err(_) => "warn=open_ttymxc0",
         };
-        let fd = tty.as_raw_fd();
-        let mut tio: KernelTermios = unsafe { std::mem::zeroed() };
-        if unsafe { ioctl(fd, TCGETS, &mut tio) } == 0 {
-            tio.c_iflag = 0;
-            tio.c_oflag = 0;
-            tio.c_lflag = 0;
-            tio.c_cflag = (tio.c_cflag & !(CSIZE | PARODD | CSTOPB | CRTSCTS | CBAUD | CREAD))
-                | CS8
-                | PARENB
-                | CLOCAL
-                | B230400;
-            let _ = unsafe { ioctl(fd, TCSETS, &tio) };
-        }
-        let blank = encode_lvds_brightness_cmd(0);
-        if tty.write_all(&blank).is_ok() {
-            println!("GL_FLASH_HELPER_LVDS_BLANK: ok");
-        } else {
-            println!("GL_FLASH_HELPER_LVDS_BLANK: warn=write");
-        }
-        std::thread::sleep(Duration::from_millis(25));
+        // Drive DO_LVDS_PWRDWN (gpio148 = MAX9259 PWDNB) LOW while backlight is dark so MAX9259
+        // exits warm-Stock's latched HDCP encryption state before `/dev/fb0` modeset & wake!
+        let pwrdwn_status =
+            match setup_sysfs_gpio_out_named(Some(LVDS_PWRDWN_ALIAS), LVDS_PWRDWN_GPIO, false) {
+                Ok(_) => {
+                    LVDS_PWRDWN_HELD_LOW.store(true, Ordering::Relaxed);
+                    "low"
+                }
+                Err(_) => "warn",
+            };
+        println!("GL_FLASH_HELPER_LVDS_BLANK: {tty_status} pwrdwn={pwrdwn_status}");
     }
 
     fn is_bench_cmdline() -> bool {

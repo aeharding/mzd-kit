@@ -2215,7 +2215,26 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     assert_eq!(option_a2_ffx00::pid1_helper::LVDS_GMSL_SETTLE_MS, 50);
     assert_eq!(option_a2_ffx00::pid1_helper::LVDS_FRAME_GAP_MS, 10);
     assert_eq!(option_a2_ffx00::pid1_helper::LVDS_WAKE_RETRY_DELAY_MS, 150);
+    assert_eq!(option_a2_ffx00::pid1_helper::LVDS_PWRDWN_RESET_PULSE_MS, 30);
     assert_eq!(option_a2_ffx00::pid1_helper::LVDS_WAKE_PASSES, 2);
+
+    // Wave 6 cpufreq governor support check (exact token matching)
+    assert!(option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
+        "interactive conservative ondemand userspace performance\n",
+        "performance"
+    ));
+    assert!(!option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
+        "interactive userspace\n",
+        "performance"
+    ));
+    assert!(!option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
+        "performance2\n",
+        "performance"
+    ));
+    assert!(!option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
+        "",
+        "performance"
+    ));
 
     let mut sent_frames: Vec<Vec<u8>> = Vec::new();
     let mut sleeps: Vec<u64> = Vec::new();
