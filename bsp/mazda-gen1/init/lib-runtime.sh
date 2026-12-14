@@ -666,8 +666,8 @@ cmdline_has_mzd_bench() {
 # Runs strictly BEFORE `mzdd` starts so there is zero SPI/WDI/LVDS/DRM contention.
 # Supports three explicit triggers in priority order:
 #   1. `/proc/cmdline` `mzd_boot.confirm_install=1` (Stock Mazda Connect 1-screen Install handoff)
-#   2. One-shot `mmcblk0p3:/mzd-boot/next-action` (`menu` | `confirm-install` | `confirm-restore`,
-#      immediately unlinked + synced BEFORE launching `mzd-boot` so power cuts never boot-loop!)
+#   2. One-shot `mmcblk0p3:/mzd-boot/next-action` (`boot-stock` | `menu` | `confirm-install` |
+#      `confirm-restore`, immediately unlinked + synced BEFORE acting so power cuts never boot-loop!)
 #   3. Normal early-boot `--check-trigger` (Commander `Back` held or Live-USB bundle)
 # Usage: maybe_run_early_boot_menu [mzd_boot_bin] [stock_img] [drm_node] [marker_dir] [p3_dev] [p3_mnt] [cmdline_file]
 maybe_run_early_boot_menu() {
@@ -734,6 +734,20 @@ maybe_run_early_boot_menu() {
             fi
             if [ -z "$mb_initial_screen" ]; then
                 case "$mb_next_val" in
+                    boot-stock)
+                        echo "MZD_BOOT_NEXT_ACTION: boot-stock"
+                        [ "$mb_p3_mounted" -eq 1 ] && umount "$mb_p3_mnt" 2>/dev/null || true
+                        if [ -f "$mb_stock" ] && [ ! -L "$mb_stock" ]; then
+                            if ! "$mb_bin" reboot-stock --stock-toob "$mb_stock"; then
+                                if [ -x /bin/mzd-carrier ] && [ ! -L /bin/mzd-carrier ]; then
+                                    /bin/mzd-carrier kexec-stock --ffx00-image "$mb_stock" || true
+                                fi
+                            fi
+                        else
+                            echo "MZD_BOOT_NEXT_ACTION_FAIL: boot-stock missing stock backup ($mb_stock)" >&2
+                        fi
+                        return 0
+                        ;;
                     menu|confirm-install|confirm-restore)
                         mb_initial_screen="$mb_next_val"
                         ;;

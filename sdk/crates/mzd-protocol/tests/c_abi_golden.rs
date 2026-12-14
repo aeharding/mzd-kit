@@ -374,6 +374,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_FLAG_CRASH_RECOVERY", MZD_FLAG_CRASH_RECOVERY);
     ADD_U64("MZD_FLAG_POWER_HOLD_ACTIVE", MZD_FLAG_POWER_HOLD_ACTIVE);
     ADD_U64("MZD_FLAG_BATTERY_FRESH", MZD_FLAG_BATTERY_FRESH);
+    ADD_U64("MZD_FLAG_LIVE_USB", MZD_FLAG_LIVE_USB);
     ADD_U64("MZD_POWER_PHASE_RUNNING", MZD_POWER_PHASE_RUNNING);
     ADD_U64("MZD_POWER_PHASE_PREWAKE", MZD_POWER_PHASE_PREWAKE);
     ADD_U64("MZD_POWER_PHASE_ACC_OFF_DEBOUNCE", MZD_POWER_PHASE_ACC_OFF_DEBOUNCE);
@@ -699,7 +700,8 @@ static void emit_raw_structs(const char *live_shm_path, const char *live_disp_pa
     shm.seq = 42u;
     shm.flags = MZD_FLAG_REVERSE_ACTIVE | MZD_FLAG_ACC_ON | MZD_FLAG_BOSE_AMP
               | MZD_FLAG_HAL_READY | MZD_FLAG_GUEST_READY | MZD_FLAG_BT_PAIRING_ACTIVE
-              | MZD_FLAG_CRASH_RECOVERY | MZD_FLAG_POWER_HOLD_ACTIVE | MZD_FLAG_BATTERY_FRESH;
+              | MZD_FLAG_CRASH_RECOVERY | MZD_FLAG_POWER_HOLD_ACTIVE | MZD_FLAG_BATTERY_FRESH
+              | MZD_FLAG_LIVE_USB;
     shm.mono_ms = UINT64_C(0x0102030405060708);
     shm.battery_mv = 14125u;
     shm.speed_kph_x10 = 645u;
@@ -1698,6 +1700,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             u64::from(MzdFlags::POWER_HOLD_ACTIVE),
         ),
         ("MZD_FLAG_BATTERY_FRESH", u64::from(MzdFlags::BATTERY_FRESH)),
+        ("MZD_FLAG_LIVE_USB", u64::from(MzdFlags::LIVE_USB)),
         ("MZD_POWER_PHASE_RUNNING", PowerPhase::Running as u64),
         ("MZD_POWER_PHASE_PREWAKE", PowerPhase::PreWake as u64),
         (
@@ -2343,7 +2346,8 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             | MzdFlags::BT_PAIRING_ACTIVE
             | MzdFlags::CRASH_RECOVERY
             | MzdFlags::POWER_HOLD_ACTIVE
-            | MzdFlags::BATTERY_FRESH,
+            | MzdFlags::BATTERY_FRESH
+            | MzdFlags::LIVE_USB,
         mono_ms: 0x0102_0304_0506_0708,
         battery_mv: 14_125,
         speed_kph_x10: 645,

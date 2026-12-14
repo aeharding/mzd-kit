@@ -6009,3 +6009,139 @@ fn minimal_valid_fdt_with_chosen_bootargs(bootargs: &str) -> Vec<u8> {
     out.extend_from_slice(&strings);
     out
 }
+
+#[test]
+fn no_bootloop_track_skips_state_checks_and_writes_while_enforcing_reverse_and_sha() {
+    let fix = Fixture::create(
+        "no-bootloop-track",
+        SafetyPolicy {
+            max_unsettled_boots: 2,
+            defer_on_reverse: true,
+            escape_hatch: EscapeHatch::HoldBack,
+        },
+    );
+    let state_path = state_file_path(fix.boot_dir());
+
+    // 1. Fresh bundle with skip_bootloop_tracking=true NEVER creates cmu-boot.state.
+    let mut mock_fresh = MockPlatform {
+        skip_bootloop_tracking: true,
+        ..MockPlatform::default()
+    };
+    let out_fresh = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_fresh);
+    assert!(matches!(out_fresh, BootOutcome::Chainloaded { .. }));
+    assert!(
+        !state_path.exists(),
+        "--no-bootloop-track must never create cmu-boot.state"
+    );
+
+    // 2. Exhausted cmu-boot.state (remaining_attempts=0): default cold-boot STILL fails closed (rc=12),
+    //    while --no-bootloop-track succeeds and leaves cmu-boot.state untouched.
+    let exhausted = BootState {
+        schema: 1,
+        status: BootStatus::Unsettled,
+        remaining_attempts: 0,
+        max_attempts: 2,
+        boot_count: 2,
+        manifest_sha256: Some(
+            BootManifest::from_file(&fix.manifest_path)
+                .unwrap()
+                .fingerprint(),
+        ),
+        skip_next_boot: false,
+    };
+    save_state_atomic(fix.boot_dir(), &exhausted).unwrap();
+    let raw_before = fs::read_to_string(&state_path).unwrap();
+
+    let mut mock_strict = MockPlatform::default();
+    let out_strict = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_strict);
+    assert!(matches!(
+        out_strict,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::AttemptsExhausted { .. }
+        }
+    ));
+
+    let mut mock_interactive = MockPlatform {
+        skip_bootloop_tracking: true,
+        ..MockPlatform::default()
+    };
+    let out_int = execute_boot(
+        fix.boot_dir(),
+        &fix.manifest_path,
+        "",
+        &mut mock_interactive,
+    );
+    assert!(matches!(out_int, BootOutcome::Chainloaded { .. }));
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap(),
+        raw_before,
+        "--no-bootloop-track must never mutate cmu-boot.state"
+    );
+
+    // 3. CLI `dry-run --no-bootloop-track` also succeeds on exhausted state (rc=0),
+    //    whereas default `dry-run` returns rc=12.
+    let rev_clear = fix.dir.path().join("rev_clear");
+    fs::write(&rev_clear, "1\n").unwrap();
+    let cli_strict = Command::new(env!("CARGO_BIN_EXE_mzd-carrier"))
+        .args([
+            "dry-run",
+            "--boot-dir",
+            fix.boot_dir().to_str().unwrap(),
+            "--reverse-gpio",
+            rev_clear.to_str().unwrap(),
+            "--reverse-active-low",
+        ])
+        .output()
+        .expect("run strict dry-run");
+    assert_eq!(cli_strict.status.code(), Some(12));
+
+    let cli_skip = Command::new(env!("CARGO_BIN_EXE_mzd-carrier"))
+        .args([
+            "dry-run",
+            "--boot-dir",
+            fix.boot_dir().to_str().unwrap(),
+            "--reverse-gpio",
+            rev_clear.to_str().unwrap(),
+            "--reverse-active-low",
+            "--no-bootloop-track",
+        ])
+        .output()
+        .expect("run --no-bootloop-track dry-run");
+    assert_eq!(
+        cli_skip.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&cli_skip.stderr)
+    );
+
+    // 4. Reverse gear (FMVSS 111) & SHA-256 verification remain strictly enforced!
+    let mut mock_rev = MockPlatform {
+        skip_bootloop_tracking: true,
+        reverse_result: Ok(true),
+        ..MockPlatform::default()
+    };
+    let out_rev = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_rev);
+    assert!(matches!(
+        out_rev,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::ReverseEngaged
+        }
+    ));
+
+    fs::write(
+        fix.boot_dir().join("boot/zImage-7.3.7-greenlight"),
+        b"corrupted",
+    )
+    .unwrap();
+    let mut mock_sha = MockPlatform {
+        skip_bootloop_tracking: true,
+        ..MockPlatform::default()
+    };
+    let out_sha = execute_boot(fix.boot_dir(), &fix.manifest_path, "", &mut mock_sha);
+    assert!(matches!(
+        out_sha,
+        BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::Integrity(_)
+        }
+    ));
+}

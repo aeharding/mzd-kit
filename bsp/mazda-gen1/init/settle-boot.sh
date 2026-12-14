@@ -24,6 +24,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HEALTH_FILE="${MZD_HEALTH_FILE:-/run/mzd/healthy}"
 SETTLED_STAMP="${MZD_SETTLED_STAMP:-/run/mzd-init/settled}"
 MNT_DIR="${MZD_CMUBOOT_MNT:-/mnt/cmuboot}"
+PROC_MOUNTS="${MZD_PROC_MOUNTS:-/proc/mounts}"
 TIMEOUT_S="${MZD_SETTLE_TIMEOUT_S:-60}"
 BOOT_BIN_OVERRIDE="${MZD_BOOT_BIN:-}"
 
@@ -149,7 +150,7 @@ if [ -z "$BOOT_DEV" ]; then
     BOOT_DEV="$MZD_BOOT_DEV"
 fi
 
-if [ -z "$BOOT_DEV" ] || [ ! -b "$BOOT_DEV" ]; then
+if [ -z "$BOOT_DEV" ] || { [ ! -b "$BOOT_DEV" ] && [ "${MZD_SETTLE_TEST_ALLOW_NONBLOCK:-0}" != "1" ]; }; then
     echo "BOOT_SETTLE_SKIPPED: no CMUBOOT block device found"
     exit 1
 fi
@@ -173,35 +174,102 @@ if [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
     exit "$rc"
 fi
 
+# Inspect /proc/mounts for an existing non-root mount of $BOOT_DEV (e.g. RO /run/mzd/usb-bundle/sdb1)
+# so we reuse it via temporary `remount,rw` -> `settle` -> `remount,ro` instead of failing EBUSY.
+find_existing_mount_for_dev() {
+    fm_dev="$1"
+    fm_mounts="$2"
+    [ -r "$fm_mounts" ] || return 1
+    awk -v dev="$fm_dev" '
+        $1 == dev && $2 != "/" {
+            is_ro = 0
+            n = split($4, a, ",")
+            for (i = 1; i <= n; i++) {
+                if (a[i] == "ro") {
+                    is_ro = 1
+                    break
+                }
+            }
+            print $2 " " is_ro
+            found = 1
+            exit
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$fm_mounts" 2>/dev/null
+}
+
+ACTIVE_MNT=""
 MOUNTED_BY_US=0
+REMOUNTED_EXISTING_RW=0
+REUSED_EXISTING_RW=0
 cleanup_cmuboot() {
-    if [ "$MOUNTED_BY_US" -eq 1 ]; then
+    if [ "$REMOUNTED_EXISTING_RW" -eq 1 ] && [ -n "$ACTIVE_MNT" ]; then
         sync
-        mount -o remount,ro "$MNT_DIR" 2>/dev/null || true
-        umount "$MNT_DIR" 2>/dev/null || true
+        mount -o remount,ro "$ACTIVE_MNT" 2>/dev/null || true
+        REMOUNTED_EXISTING_RW=0
+    elif [ "$MOUNTED_BY_US" -eq 1 ] && [ -n "$ACTIVE_MNT" ]; then
+        sync
+        mount -o remount,ro "$ACTIVE_MNT" 2>/dev/null || true
+        umount "$ACTIVE_MNT" 2>/dev/null || true
         MOUNTED_BY_US=0
+    elif [ "$REUSED_EXISTING_RW" -eq 1 ]; then
+        sync
+        REUSED_EXISTING_RW=0
     fi
 }
 trap cleanup_cmuboot EXIT TERM INT HUP
 
-mkdir -p "$MNT_DIR" 2>/dev/null || true
-if ! mount -t vfat -o rw,noatime,sync,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
-    echo "BOOT_SETTLE_FAIL: unable to mount $BOOT_DEV RW at $MNT_DIR" >&2
-    exit 15
-fi
-MOUNTED_BY_US=1
+try_reuse_existing_mount() {
+    ex_info=$(find_existing_mount_for_dev "$BOOT_DEV" "$PROC_MOUNTS" 2>/dev/null || true)
+    [ -n "$ex_info" ] || return 1
+    ex_mnt="${ex_info% *}"
+    ex_ro="${ex_info##* }"
+    [ -n "$ex_mnt" ] && [ -d "$ex_mnt" ] && [ ! -L "$ex_mnt" ] || return 1
+    ACTIVE_MNT="$ex_mnt"
+    if [ "$ex_ro" = "1" ]; then
+        if ! mount -o remount,rw,sync "$ACTIVE_MNT" 2>/dev/null; then
+            ACTIVE_MNT=""
+            return 2
+        fi
+        REMOUNTED_EXISTING_RW=1
+    else
+        REUSED_EXISTING_RW=1
+    fi
+    return 0
+}
 
-if [ ! -f "$MNT_DIR/cmu-boot.toml" ] || [ -L "$MNT_DIR/cmu-boot.toml" ]; then
+reuse_rc=0
+try_reuse_existing_mount || reuse_rc=$?
+if [ "$reuse_rc" -eq 2 ]; then
+    echo "BOOT_SETTLE_FAIL: unable to remount existing $BOOT_DEV RW" >&2
+    exit 15
+elif [ "$reuse_rc" -ne 0 ]; then
+    mkdir -p "$MNT_DIR" 2>/dev/null || true
+    if mount -t vfat -o rw,noatime,sync,nosuid,nodev,noexec "$BOOT_DEV" "$MNT_DIR" 2>/dev/null; then
+        ACTIVE_MNT="$MNT_DIR"
+        MOUNTED_BY_US=1
+    else
+        # Handle race where another process mounted $BOOT_DEV between /proc/mounts check and mount().
+        reuse_rc2=0
+        try_reuse_existing_mount || reuse_rc2=$?
+        if [ "$reuse_rc2" -ne 0 ]; then
+            echo "BOOT_SETTLE_FAIL: unable to mount $BOOT_DEV RW at $MNT_DIR" >&2
+            exit 15
+        fi
+    fi
+fi
+
+if [ ! -f "$ACTIVE_MNT/cmu-boot.toml" ] || [ -L "$ACTIVE_MNT/cmu-boot.toml" ]; then
     echo "BOOT_SETTLE_SKIPPED: $BOOT_DEV has no regular cmu-boot.toml"
     exit 10
 fi
 
-BOOT_BIN=$(resolve_boot_bin "$MNT_DIR") || {
+BOOT_BIN=$(resolve_boot_bin "$ACTIVE_MNT") || {
     echo "BOOT_SETTLE_FAIL: mzd-carrier binary not found" >&2
     exit 15
 }
 
-"$BOOT_BIN" settle --boot-dir "$MNT_DIR"
+"$BOOT_BIN" settle --boot-dir "$ACTIVE_MNT"
 rc=$?
 cleanup_cmuboot
 exit "$rc"

@@ -795,6 +795,7 @@ fn decode_state_flags(flags: u32) -> String {
         (MzdFlags::CRASH_RECOVERY, "CRASH_RECOVERY"),
         (MzdFlags::POWER_HOLD_ACTIVE, "POWER_HOLD_ACTIVE"),
         (MzdFlags::BATTERY_FRESH, "BATTERY_FRESH"),
+        (MzdFlags::LIVE_USB, "LIVE_USB"),
     ];
     let active: Vec<&str> = NAMES
         .iter()

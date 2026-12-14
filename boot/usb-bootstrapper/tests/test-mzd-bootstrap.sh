@@ -1700,7 +1700,7 @@ OUT_P4_TRY=$(
 )
 P4_USB_CANON="$(cd "$P4_USB" && pwd -P)"
 assert_contains "$OUT_P4_TRY" "OEM_PROMPT_DONE: action=try status=ok writes=0" "Phase 4 Try: completes with writes=0"
-assert_contains "$(cat "$P4_CARRIER_LOG")" "CARRIER: boot --boot-dir $P4_USB_CANON --quiesce-mount $P4_USB_CANON" "Phase 4 Try (P1-4c): invokes mzd-carrier boot with --quiesce-mount on USB dir"
+assert_contains "$(cat "$P4_CARRIER_LOG")" "CARRIER: boot --boot-dir $P4_USB_CANON --quiesce-mount $P4_USB_CANON --no-bootloop-track" "Phase 4 Try (Bug #8): invokes mzd-carrier boot with --quiesce-mount and --no-bootloop-track"
 if cmp -s "$TMP_ROOT/stock-orig-ref" "$P4_ROOT_E2E/jci/scripts/stage_1.sh"; then
     pass "Phase 4 Try: leaves /jci/scripts/stage_1.sh 0-byte-diff untouched"
 else
@@ -1797,6 +1797,7 @@ OUT_P4_INST_B=$(
 assert_contains "$OUT_P4_INST_B" "OEM_STOCK_SNAPSHOT: captured_ro_0_7783" "Phase 4 Install: snapshots read-only Stock 0..=7,783 image before kexec"
 assert_contains "$OUT_P4_INST_B" "OEM_PROMPT_DONE: action=install mode=mzd-boot-confirm status=ok writes=0" "Phase 4 Install: routes directly to standalone mzd-boot confirm (0 car writes)"
 assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--extra-cmdline mzd_boot.confirm_install=1" "Phase 4 Install: passes --extra-cmdline mzd_boot.confirm_install=1 to mzd-carrier boot"
+assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--no-bootloop-track" "Phase 4 Install (Bug #8): passes --no-bootloop-track on user-clicked Install handoff"
 assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--quiesce-mount " "Phase 4 Install: passes --quiesce-mount on USB dir"
 if [ -f "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] && [ ! -e "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] && [ ! -e "$P4_USB/MZD_RECOVERY/journal.toml" ]; then
     pass "Phase 4 Install: stages stock-ffx00.bin only (zero journal.toml, zero pending-pid1.env)"
@@ -2642,6 +2643,37 @@ assert_contains "$OUT_P4_FETCH_RETRY" "OEM_PROMPT_RETRY: navigate_accepted_no_js
 assert_contains "$OUT_P4_FETCH_RETRY" "attempts=2" "Cold-boot Opera fetch retry: completes cleanly once /prompt.js fetch is observed"
 assert_contains "$OUT_P4_FETCH_RETRY" "OEM_PROMPT_CHOICE: cancel" "Cold-boot Opera fetch retry: proceeds cleanly into choice loop"
 
+# 9c-14: Bug #8 — stale poisoned cmu-boot.state (remaining_attempts=0) auto-recovers on explicit user Try click,
+#        and `/ping` surfaces `status=error` + `error` JSON with `error_ack` stamping!
+cat > "$P4_USB/cmu-boot.state" << 'EOF'
+schema=1
+status=unsettled
+remaining_attempts=0
+max_attempts=2
+boot_count=2
+skip_next_boot=false
+EOF
+: > "$P4_CARRIER_LOG"
+OUT_P4_POISON=$(
+    MZD_OEM_MOCK_CHOICE=try \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    sh "$OEM_SH" \
+        --usb-dir "$P4_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+assert_contains "$OUT_P4_POISON" "OEM_BOOTLOOP_STATE_RESET:" "Bug #8: stale poisoned cmu-boot.state (remaining_attempts=0) auto-recovers on explicit user Try click"
+assert_contains "$(cat "$P4_CARRIER_LOG")" "--no-bootloop-track" "Bug #8: Try click passes --no-bootloop-track to mzd-carrier boot"
+rm -f "$P4_USB/cmu-boot.state"
+
+rm -f "$P4_HTTP_WORK/error.json" "$P4_HTTP_WORK/error_ack"
+printf '{"code":"12","title":"Could not start Greenlight","message":"Boot attempts limit reached on USB stick."}\n' > "$P4_HTTP_WORK/error.json"
+RESP_PING_ERR=$(printf 'GET /ping?t=%s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_PING_ERR" '"status":"error"' "Bug #8c HTTP: /ping surfaces status=error when error.json is present"
+assert_contains "$RESP_PING_ERR" '"code":"12"' "Bug #8c HTTP: /ping includes structured error code"
+assert_eq "$([ -f "$P4_HTTP_WORK/error_ack" ] && echo 1 || echo 0)" "1" "Bug #8c HTTP: /ping stamps error_ack after delivering error payload"
+rm -f "$P4_HTTP_WORK/error.json" "$P4_HTTP_WORK/error_ack"
+
 # 9d. Behavioral execution of mzd-oem-prompt.js inside Node against mock Mazda Opera framework
 if command -v node >/dev/null 2>&1; then
     if node - "$OEM_JS" << 'NODE_EOF'
@@ -2866,7 +2898,7 @@ reb.pump();
 assert.strictEqual(reb.getActive().props.contentStyle, "style27");
 assert.strictEqual(reb.getActive().props.text1, "Starting installer...");
 
-// 6 (P2-4): Dead backend without rebooting:true shows error notice, and OK closes cleanly (never flashes dead menu)!
+// 6 (P2-4 + Bug #8c): Dead backend without rebooting:true shows error notice, repeated ping ticks NEVER flash it away, and OK closes cleanly!
 const deadS = runScenario({
   installMode: "mzd-boot-confirm",
   httpReply: (url) => (url.includes("/choose") ? { ok: true, choice: "install" } : null)
@@ -2878,9 +2910,49 @@ deadS.tickPing();
 deadS.tickPing();
 deadS.pump();
 assert.strictEqual(deadS.getActive().props.title, "Action did not finish");
+// Subsequent ping ticks while reading the error MUST NOT dismiss it!
+deadS.tickPing();
+deadS.tickPing();
+deadS.pump();
+assert.strictEqual(deadS.getActive().props.title, "Action did not finish");
 deadS.fw.common.handleControllerEvent("select"); // OK -> cleanup("session_ended")
 deadS.pump();
 assert.strictEqual(deadS.getActive(), null);
+
+// 6b (Bug #8c): Backend status=error surfaces clear title + message + code, resists early suspend/ping ticks, and closes on OK!
+const errS = runScenario({
+  installMode: "mzd-boot-confirm",
+  httpReply: (url) => {
+    if (url.includes("/choose")) return { ok: true, choice: "try" };
+    return {
+      ok: true,
+      alive: true,
+      rebooting: false,
+      status: "error",
+      error: {
+        code: "12",
+        title: "Could not start Greenlight 0.5.0",
+        message: "Boot attempts limit reached on USB stick."
+      }
+    };
+  }
+});
+errS.fw.common.handleControllerEvent("cw"); // Try
+errS.fw.common.handleControllerEvent("select");
+errS.tickPing();
+errS.pump();
+assert.strictEqual(errS.getActive().props.title, "Could not start Greenlight 0.5.0");
+assert(errS.getActive().props.text1.includes("Boot attempts limit reached on USB stick."));
+assert(errS.getActive().props.text1.includes("(code 12)"));
+// Repeated ping ticks and premature suspend before 5 s MUST keep the error readable!
+errS.tickPing();
+errS.tickPing();
+errS.fw.common.getCommonTransitionData();
+errS.pump();
+assert.strictEqual(errS.getActive().props.title, "Could not start Greenlight 0.5.0");
+errS.fw.common.handleControllerEvent("select"); // Explicit OK closes cleanly
+errS.pump();
+assert.strictEqual(errS.getActive(), null);
 
 // 7 (MZD_RECOVERY Resume): ACC-shutoff guidance + live /ping progress.json updates setText2!
 const pa = runScenario({

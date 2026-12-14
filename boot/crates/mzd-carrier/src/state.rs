@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 /// State file stored at the root of the boot partition alongside `cmu-boot.toml`.
 pub const DEFAULT_STATE_FILENAME: &str = "cmu-boot.state";
 const TMP_STATE_FILENAME: &str = "cmu-boot.state.tmp";
-const STATE_SCHEMA_V1: u32 = 1;
+pub const STATE_SCHEMA_V1: u32 = 1;
 const MAX_STATE_BYTES: u64 = 4096;
 
 /// Lifecycle state of the most recent chainload attempt.

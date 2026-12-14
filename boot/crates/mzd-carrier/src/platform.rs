@@ -157,6 +157,14 @@ pub trait ChainloadPlatform {
     fn extra_cmdline(&self) -> Option<&str> {
         None
     }
+
+    /// When `true` (`--no-bootloop-track`), bypass reading, checking, and mutating
+    /// `cmu-boot.state` so explicit interactive user launches (`Try` / `Install` clicks from
+    /// Stock OEM prompt) never trigger or burn anti-bootloop attempts. Unattended cold-boot
+    /// chainloading MUST leave this `false`.
+    fn skip_bootloop_tracking(&self) -> bool {
+        false
+    }
 }
 
 /// Configuration for the platform hardware probe paths (used by both Linux and host stub).
@@ -225,6 +233,9 @@ pub struct PlatformConfig {
     pub ibc_emu_mode: IbcEmuMode,
     /// Optional extra kernel cmdline tokens appended into staged DTB `/chosen/bootargs` in RAM.
     pub extra_cmdline: Option<String>,
+    /// Bypass `cmu-boot.state` anti-bootloop checks and writes (opt-in `--no-bootloop-track` for
+    /// explicit interactive user clicks; always `false` for unattended cold-boot hooks).
+    pub skip_bootloop_tracking: bool,
 }
 
 impl Default for PlatformConfig {
@@ -259,6 +270,7 @@ impl Default for PlatformConfig {
             vault_phys_offset: PHYS_VAULT,
             ibc_emu_mode: IbcEmuMode::Disabled,
             extra_cmdline: None,
+            skip_bootloop_tracking: false,
         }
     }
 }
@@ -1850,6 +1862,10 @@ impl ChainloadPlatform for LinuxPlatform {
     fn extra_cmdline(&self) -> Option<&str> {
         self.cfg.extra_cmdline.as_deref()
     }
+
+    fn skip_bootloop_tracking(&self) -> bool {
+        self.cfg.skip_bootloop_tracking
+    }
 }
 
 /// Non-Linux host stub (macOS/desktop): allows `dry-run` testing against local files
@@ -1940,6 +1956,10 @@ impl ChainloadPlatform for HostStubPlatform {
 
     fn extra_cmdline(&self) -> Option<&str> {
         self.cfg.extra_cmdline.as_deref()
+    }
+
+    fn skip_bootloop_tracking(&self) -> bool {
+        self.cfg.skip_bootloop_tracking
     }
 }
 
@@ -2298,6 +2318,8 @@ pub struct MockPlatform {
     pub ibc_emu_mode: IbcEmuMode,
     /// Optional extra kernel cmdline tokens appended into staged DTB `/chosen/bootargs` in RAM.
     pub extra_cmdline: Option<String>,
+    /// Bypass `cmu-boot.state` checks/writes (`--no-bootloop-track`) for mock testing.
+    pub skip_bootloop_tracking: bool,
 }
 
 impl Default for MockPlatform {
@@ -2324,6 +2346,7 @@ impl Default for MockPlatform {
             v2_payload_live_at_kexec: false,
             ibc_emu_mode: IbcEmuMode::Disabled,
             extra_cmdline: None,
+            skip_bootloop_tracking: false,
         }
     }
 }
@@ -2468,5 +2491,9 @@ impl ChainloadPlatform for MockPlatform {
 
     fn extra_cmdline(&self) -> Option<&str> {
         self.extra_cmdline.as_deref()
+    }
+
+    fn skip_bootloop_tracking(&self) -> bool {
+        self.skip_bootloop_tracking
     }
 }

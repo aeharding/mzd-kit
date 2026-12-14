@@ -142,6 +142,7 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_FLAG_CRASH_RECOVERY    (1u << 18)
 #define MZD_FLAG_POWER_HOLD_ACTIVE (1u << 19)
 #define MZD_FLAG_BATTERY_FRESH     (1u << 20)
+#define MZD_FLAG_LIVE_USB          (1u << 21)
 
 #define MZD_STREAM_MEDIA     0u
 #define MZD_STREAM_NAV       1u

@@ -151,6 +151,14 @@ pub struct EngineConfig {
     pub power: PowerConfig,
     pub oem_policy: OemBusTxPolicy,
     pub stock_backup_verified: bool,
+    /// Set `true` when any valid Stock reboot path exists (`live_usb`, Path A `mmcblk0p3`, or
+    /// verified Split-TOOB `stock_backup`). `HalCommand::RebootStock` fails closed with
+    /// `AckStatus::Unsupported` when neither `can_reboot_stock`, `stock_backup_verified`, nor
+    /// `live_usb` is true.
+    pub can_reboot_stock: bool,
+    /// Set `true` when `/proc/cmdline` contains exact `mzd_boot.live_usb=1` (Live-USB `Try` mode).
+    /// Publishes `MzdFlags::LIVE_USB` (`1 << 21`) and suppresses USB bundle detection/prompts.
+    pub live_usb: bool,
     /// Set `true` when `/run/mzd-boot/menu-ran` exists at startup so `mzdd` never double-runs
     /// `mzd-boot menu`.
     pub boot_menu_already_ran: bool,
@@ -174,6 +182,8 @@ impl Default for EngineConfig {
             power: PowerConfig::default(),
             oem_policy: OemBusTxPolicy::default(),
             stock_backup_verified: false,
+            can_reboot_stock: false,
+            live_usb: false,
             boot_menu_already_ran: false,
         }
     }
@@ -731,6 +741,9 @@ impl MzdCoreEngine {
         if self.power.is_battery_fresh(now_ms) {
             flags |= MzdFlags::BATTERY_FRESH;
         }
+        if self.cfg.live_usb {
+            flags |= MzdFlags::LIVE_USB;
+        }
 
         let latched = self.audio.latched_stream(now_ms);
         StateSnapshot {
@@ -805,9 +818,19 @@ impl MzdCoreEngine {
         }
     }
 
+    fn can_reboot_stock_available(&self) -> bool {
+        self.cfg.can_reboot_stock || self.cfg.stock_backup_verified || self.cfg.live_usb
+    }
+
+    fn reboot_stock_interlock(&self, now_ms: u64) -> InterlockBlock {
+        let mut inp = self.interlock_inputs(now_ms);
+        inp.stock_backup_ok = self.can_reboot_stock_available();
+        evaluate_lifecycle_interlock(inp, false)
+    }
+
     fn lifecycle_event(&self, now_ms: u64) -> HalEvent {
         let inp = self.interlock_inputs(now_ms);
-        let reboot_block = evaluate_lifecycle_interlock(inp, false);
+        let reboot_block = self.reboot_stock_interlock(now_ms);
         let flash_block = evaluate_lifecycle_interlock(inp, true);
         let block = if reboot_block != InterlockBlock::None {
             reboot_block
@@ -816,7 +839,8 @@ impl MzdCoreEngine {
         };
         HalEvent::Lifecycle {
             storage: self.cfg.guest_storage_backing,
-            can_reboot_stock: reboot_block == InterlockBlock::None,
+            can_reboot_stock: self.can_reboot_stock_available()
+                && reboot_block == InterlockBlock::None,
             can_uninstall: flash_block == InterlockBlock::None,
             usb_update_ready: self.usb_bundle.is_some(),
             first_boot_notice: false,
@@ -1060,6 +1084,11 @@ impl MzdCoreEngine {
         now_ms: u64,
         out: &mut EngineStepOutput,
     ) {
+        if self.cfg.live_usb {
+            // Never emit EvtUsbBundleReady or launch hosted mzd-boot usb-prompt in Live-USB Try
+            // mode — the car is already running from the inserted USB OS stick.
+            return;
+        }
         let next = bundle.filter(|b| b.present);
         if next == self.usb_bundle {
             return;
@@ -2346,7 +2375,21 @@ impl MzdCoreEngine {
                 ok_ack("guest storage sync queued", true)
             }
             HalCommand::RebootStock => {
-                let block = evaluate_lifecycle_interlock(self.interlock_inputs(now_ms), false);
+                if !self.can_reboot_stock_available() {
+                    self.flight.record(
+                        now_ms,
+                        "lifecycle",
+                        "CmdRebootStock unsupported (no stock reboot path)",
+                    );
+                    return (
+                        err_ack(
+                            AckStatus::Unsupported,
+                            "stock reboot unavailable: missing stock backup",
+                        ),
+                        out,
+                    );
+                }
+                let block = self.reboot_stock_interlock(now_ms);
                 if block == InterlockBlock::None {
                     self.flight.record(now_ms, "lifecycle", "CmdRebootStock ok");
                     out.request_reboot_stock = true;
@@ -3629,5 +3672,69 @@ mod tests {
         assert_eq!(out_bluez_exp.radio_coex_wifi_priority, Some(true));
         assert!(eng.effective_wifi_priority());
         assert!(!eng.snapshot(130_000).is_bt_pairing_active());
+    }
+
+    #[test]
+    fn live_usb_flag_suppresses_usb_bundle_detection_and_enables_reboot_stock() {
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                stock_backup_verified: false,
+                can_reboot_stock: true,
+                live_usb: true,
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        // 1. LIVE_USB bit (1 << 21) is exposed in state.shm snapshot.
+        let snap = eng.snapshot(100);
+        assert!(snap.is_live_usb());
+        assert_ne!(snap.flags & MzdFlags::LIVE_USB, 0);
+
+        // 2. USB bundle insertions are completely suppressed in Live-USB Try mode
+        //    (zero EvtUsbBundleReady, zero hosted usb-prompt, usb_update_ready=false).
+        let usb_out = eng.on_usb_bundle_changed(Some(sample_usb_bundle()), 200);
+        assert!(usb_out.hal_events.is_empty());
+        assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
+        assert!(eng.current_usb_bundle().is_none());
+        assert!(matches!(
+            eng.lifecycle_event(200),
+            HalEvent::Lifecycle {
+                can_reboot_stock: true,
+                can_uninstall: false,
+                usb_update_ready: false,
+                ..
+            }
+        ));
+
+        // 3. RebootStock succeeds in Live-USB Try mode even without stock_backup_verified!
+        let (ack_ok, out_ok) = eng.handle_command(HalCommand::RebootStock, 250);
+        assert_eq!(ack_ok.status, AckStatus::Ok);
+        assert!(out_ok.request_reboot_stock);
+
+        // 4. RebootStock fails closed with explicit Unsupported (never silent Ok!) when no
+        //    stock reboot path is configured (not live_usb, no Path A p3, no stock backup).
+        let mut no_stock = MzdCoreEngine::new(
+            EngineConfig {
+                allow_sim_inject: true,
+                stock_backup_verified: false,
+                can_reboot_stock: false,
+                live_usb: false,
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        assert!(!no_stock.snapshot(100).is_live_usb());
+        assert!(matches!(
+            no_stock.lifecycle_event(100),
+            HalEvent::Lifecycle {
+                can_reboot_stock: false,
+                ..
+            }
+        ));
+        let (ack_unsup, out_unsup) = no_stock.handle_command(HalCommand::RebootStock, 150);
+        assert_eq!(ack_unsup.status, AckStatus::Unsupported);
+        assert!(ack_unsup.detail.contains("stock reboot unavailable"));
+        assert!(!out_unsup.request_reboot_stock);
     }
 }

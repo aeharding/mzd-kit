@@ -108,6 +108,7 @@ PLATFORM OPTIONS (dry-run / boot):
   --ibc-emu                 Gate 2A RAM emulation: emulate IBC 1.68.21 @ 0x10008000 + ATAGS + SCTLR
   --ibc-cold-gpio           Gate 2A: with --ibc-emu, also reset Stock-vs-IBC diff GPIOs before jump
   --extra-cmdline <STR>     Append extra bootargs token(s) to staged DTB /chosen/bootargs in RAM
+  --no-bootloop-track       Skip cmu-boot.state anti-bootloop checks/writes (interactive user clicks only)
 
 PACK OPTIONS:
   --out-dir <DIR>                 Destination FAT32 CMUBOOT directory (required)
@@ -230,6 +231,9 @@ fn parse_common_boot_args(
                     );
                 }
                 platform_cfg.extra_cmdline = Some(extra);
+            }
+            "--no-bootloop-track" if allow_platform => {
+                platform_cfg.skip_bootloop_tracking = true;
             }
             "--module-params" if allow_params => {
                 module_params = next_val(args, &mut i, "--module-params")?;

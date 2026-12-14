@@ -267,6 +267,7 @@ pub fn active_flag_names(flags: u32) -> Vec<&'static str> {
         (MzdFlags::CRASH_RECOVERY, "crash_recovery"),
         (MzdFlags::POWER_HOLD_ACTIVE, "power_hold_active"),
         (MzdFlags::BATTERY_FRESH, "battery_fresh"),
+        (MzdFlags::LIVE_USB, "live_usb"),
     ];
     TABLE
         .iter()

@@ -55,6 +55,8 @@
   var lastReclaim = 0;
   var noticeTitle = "";
   var noticeText = "";
+  var noticeHoldUntil = 0;
+  var ERROR_NOTICE_HOLD_MS = 5000;
   var activeProgressTitle = "";
   var activeProgressSub = "";
   var missedPings = 0;
@@ -564,11 +566,17 @@
         noticeText,
         { button1: { label: "OK", appData: "ok" } },
         false,
-        function () {
+        function (action) {
           if (dead) {
             return;
           }
           if (sessionDead) {
+            // Keep terminal error notices readable for at least ERROR_NOTICE_HOLD_MS (~5 s)
+            // against transient Opera focus/suspend glitches while letting explicit OK close cleanly.
+            if (action !== "ok" && Date.now() < noticeHoldUntil) {
+              scheduleWake(250);
+              return;
+            }
             cleanup("session_ended");
             return;
           }
@@ -632,20 +640,57 @@
   };
   win.__mzdBootPrompt = api;
 
+  function enterTerminalErrorNotice(title, text) {
+    busy = false;
+    sessionDead = true;
+    stage = "notice";
+    noticeTitle =
+      typeof title === "string" && title.length > 0 ? title : "Action did not finish";
+    noticeText =
+      typeof text === "string" && text.length > 0
+        ? text
+        : "No changes were applied. Check the USB log and try again.";
+    noticeHoldUntil = Date.now() + ERROR_NOTICE_HOLD_MS;
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    destroyActiveDialog();
+    scheduleWake(50);
+  }
+
   // Poll shell session liveness even during progress so USB unplug or preflight abort
   // cleanly releases the modal instead of leaving a stuck progress overlay, while latching
   // `rebooting` so Stock init shutdown never flashes a false error dialog.
   pingTimer = setInterval(function () {
-    if (dead || rebooting) {
+    if (dead || rebooting || (stage === "notice" && sessionDead)) {
       return;
     }
     sendSimpleGet("/ping?t=" + token, function (res) {
-      if (dead || rebooting) {
+      if (dead || rebooting || (stage === "notice" && sessionDead)) {
         return;
       }
       if (res && res.ok === true && res.rebooting === true) {
         rebooting = true;
         missedPings = 0;
+        return;
+      }
+      if (res && res.ok === true && res.status === "error") {
+        var errObj = res.error && typeof res.error === "object" ? res.error : {};
+        var eTitle =
+          typeof errObj.title === "string" && errObj.title.length > 0
+            ? errObj.title
+            : "Action did not finish";
+        var eMsg =
+          typeof errObj.message === "string" && errObj.message.length > 0
+            ? errObj.message
+            : "No changes were applied. Check the USB log and try again.";
+        var eCode =
+          errObj.code !== undefined && errObj.code !== null ? String(errObj.code) : "";
+        if (eCode.length > 0 && eMsg.indexOf(eCode) === -1) {
+          eMsg = eMsg + " (code " + eCode + ")";
+        }
+        enterTerminalErrorNotice(eTitle, eMsg);
         return;
       }
       if (res && res.ok === true && res.alive === true) {
@@ -671,13 +716,10 @@
       if (busy) {
         missedPings += 1;
         if (missedPings >= 2) {
-          busy = false;
-          sessionDead = true;
-          destroyActiveDialog();
-          stage = "notice";
-          noticeTitle = "Action did not finish";
-          noticeText = "No changes were applied. Check the USB log and try again.";
-          scheduleWake(50);
+          enterTerminalErrorNotice(
+            "Action did not finish",
+            "No changes were applied. Check the USB log and try again."
+          );
         }
         return;
       }

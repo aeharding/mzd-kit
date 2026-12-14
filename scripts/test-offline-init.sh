@@ -541,6 +541,61 @@ fi
 assert_eq "$(grep '^status=' "${CMUBOOT_MOCK}/cmu-boot.state")" "status=settled" "cmu-boot.state status reset to settled on mzdd ready"
 assert_eq "$(grep '^remaining_attempts=' "${CMUBOOT_MOCK}/cmu-boot.state")" "remaining_attempts=2" "cmu-boot.state remaining_attempts restored to 2 on mzdd ready"
 
+# 7e: settle-boot.sh reuses already-mounted RO USB block device via remount,rw -> settle -> remount,ro
+#     instead of failing EBUSY (rc=15) when /dev/sdb1 is already mounted RO at /run/mzd/usb-bundle/sdb1!
+REUSE_TMP="${TMP_ROOT}/settle-reuse"
+REUSE_BIN="${REUSE_TMP}/bin"
+REUSE_MNT="${REUSE_TMP}/usb-bundle-sdb1"
+REUSE_MOUNTS="${REUSE_TMP}/proc-mounts"
+REUSE_MOUNT_LOG="${REUSE_TMP}/mount.log"
+REUSE_UMOUNT_LOG="${REUSE_TMP}/umount.log"
+mkdir -p "$REUSE_BIN" "$REUSE_MNT"
+cp -R "${CMUBOOT_MOCK}/." "$REUSE_MNT/"
+cat > "${REUSE_MNT}/cmu-boot.state" << 'EOF'
+schema=1
+status=unsettled
+remaining_attempts=1
+max_attempts=2
+boot_count=1
+skip_next_boot=false
+EOF
+printf '/dev/sdb1 %s vfat ro,nosuid,nodev,noexec,relatime 0 0\n' "$REUSE_MNT" > "$REUSE_MOUNTS"
+cat > "${REUSE_BIN}/mount" << EOF
+#!/bin/sh
+printf 'MOUNT: %s\n' "\$*" >> "${REUSE_MOUNT_LOG}"
+exit 0
+EOF
+cat > "${REUSE_BIN}/umount" << EOF
+#!/bin/sh
+printf 'UMOUNT: %s\n' "\$*" >> "${REUSE_UMOUNT_LOG}"
+exit 0
+EOF
+chmod +x "${REUSE_BIN}/mount" "${REUSE_BIN}/umount"
+: > "$REUSE_MOUNT_LOG"
+: > "$REUSE_UMOUNT_LOG"
+if PATH="${REUSE_BIN}:$PATH" \
+    MZD_PROC_MOUNTS="$REUSE_MOUNTS" \
+    MZD_BOOT_BIN="$BOOT_BIN" \
+    MZD_SETTLE_TEST_ALLOW_NONBLOCK=1 \
+    sh "${INIT_DIR}/settle-boot.sh" --locked-mount /dev/sdb1 >/dev/null 2>&1; then
+    pass "settle-boot.sh reuses already-mounted RO USB mountpoint without EBUSY"
+else
+    fail "settle-boot.sh failed to reuse already-mounted RO USB mountpoint"
+fi
+if grep -Fq "MOUNT: -o remount,rw,sync ${REUSE_MNT}" "$REUSE_MOUNT_LOG"; then
+    pass "settle-boot.sh remounts existing RO mountpoint RW before settle"
+else
+    fail "settle-boot.sh did not remount existing RO mountpoint RW (log=$(cat "$REUSE_MOUNT_LOG" 2>/dev/null))"
+fi
+if grep -Fq "MOUNT: -o remount,ro ${REUSE_MNT}" "$REUSE_MOUNT_LOG"; then
+    pass "settle-boot.sh restores existing RO mountpoint back to RO after settle"
+else
+    fail "settle-boot.sh did not restore existing RO mountpoint RO (log=$(cat "$REUSE_MOUNT_LOG" 2>/dev/null))"
+fi
+assert_eq "$(wc -l < "$REUSE_UMOUNT_LOG" | tr -d ' \t\r\n')" "0" "settle-boot.sh NEVER unmounts reused existing mountpoint"
+assert_eq "$(grep '^status=' "${REUSE_MNT}/cmu-boot.state")" "status=settled" "settle-boot.sh settled cmu-boot.state on reused mountpoint"
+assert_eq "$(grep '^remaining_attempts=' "${REUSE_MNT}/cmu-boot.state")" "remaining_attempts=2" "settle-boot.sh restored remaining_attempts=2 on reused mountpoint"
+
 # ---------------------------------------------------------------------------
 # 7. supervise.sh Crash-Restart, Log Rotation & Clean SIGTERM
 # ---------------------------------------------------------------------------
@@ -3354,6 +3409,24 @@ for na_val in menu confirm-install confirm-restore; do
         fail "Reboot-to-mzd-boot: next-action=${na_val} failed (log=$(cat "$NA_LOG" 2>/dev/null) existed=$([ -e "$NA_EXISTED" ] && echo yes || echo no))"
     fi
 done
+
+# 15d-2. One-shot `p3:/mzd-boot/next-action` (`boot-stock`) deletes intent BEFORE jumping straight to Stock without showing menu
+rm -f "$NA_LOG" "$NA_EXISTED" "${NA_DIR}/run/menu-ran"
+printf 'boot-stock\n' > "${NA_P3}/mzd-boot/next-action"
+NA_BS_OUT=$(MZD_P3_DIR_MODE=1 MOCK_TRIGGER_RC=1 sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    maybe_run_early_boot_menu '${NA_DIR}/mock-mzd-boot' '${NA_DIR}/stock.bin' '/dev/dri/card1' '${NA_DIR}/run' /dev/null '${NA_P3}'
+")
+if grep -Fq "reboot-stock --stock-toob ${NA_DIR}/stock.bin" "$NA_LOG" \
+    && ! grep -Fq "menu " "$NA_LOG" \
+    && printf '%s\n' "$NA_BS_OUT" | grep -Fq "MZD_BOOT_NEXT_ACTION: boot-stock" \
+    && [ ! -e "${NA_P3}/mzd-boot/next-action" ] \
+    && [ ! -e "$NA_EXISTED" ] \
+    && [ ! -e "${NA_DIR}/run/menu-ran" ]; then
+    pass "Reboot-to-mzd-boot: one-shot next-action=boot-stock deletes intent and jumps straight to reboot-stock without menu"
+else
+    fail "Reboot-to-mzd-boot: next-action=boot-stock failed (out=${NA_BS_OUT} log=$(cat "$NA_LOG" 2>/dev/null) existed=$([ -e "$NA_EXISTED" ] && echo yes || echo no))"
+fi
 
 # 15e. Invalid or symlinked `next-action` is unlinked fail-closed and falls through to normal --check-trigger
 rm -f "$NA_LOG" "${NA_DIR}/run/menu-ran"

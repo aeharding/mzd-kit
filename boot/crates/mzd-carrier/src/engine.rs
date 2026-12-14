@@ -21,7 +21,7 @@ use crate::stager::{
     StagedSummary, module_supports_glk2_cached, module_supports_glk2_dtb_r2,
     module_supports_ibc_emu, prepare_cached_stage_payload_with_initramfs,
 };
-use crate::state::{self, BootState, StateError};
+use crate::state::{self, BootState, BootStatus, STATE_SCHEMA_V1, StateError};
 use crate::verify::{self, VerificationReport, VerifyError};
 use std::fmt;
 use std::path::Path;
@@ -175,32 +175,50 @@ pub fn dry_run(
         };
     }
 
-    let existing_state = match state::load_state(boot_dir) {
-        Ok(st) => st,
-        Err(e) => {
-            return DryRunOutcome::WouldFallthrough {
-                reason: map_state_error(e),
-                manifest: Some(Box::new(manifest)),
+    let (existing_state, planned_state, reset_for_new_manifest) =
+        if platform.skip_bootloop_tracking() {
+            (
+                None,
+                BootState {
+                    schema: STATE_SCHEMA_V1,
+                    status: BootStatus::Settled,
+                    remaining_attempts: manifest.safety.max_unsettled_boots,
+                    max_attempts: manifest.safety.max_unsettled_boots,
+                    boot_count: 0,
+                    manifest_sha256: Some(manifest.fingerprint()),
+                    skip_next_boot: false,
+                },
+                false,
+            )
+        } else {
+            let existing_state = match state::load_state(boot_dir) {
+                Ok(st) => st,
+                Err(e) => {
+                    return DryRunOutcome::WouldFallthrough {
+                        reason: map_state_error(e),
+                        manifest: Some(Box::new(manifest)),
+                    };
+                }
             };
-        }
-    };
 
-    if existing_state.as_ref().is_some_and(|st| st.skip_next_boot) {
-        return DryRunOutcome::WouldFallthrough {
-            reason: FallthroughReason::SkipOnceRequested,
-            manifest: Some(Box::new(manifest)),
+            if existing_state.as_ref().is_some_and(|st| st.skip_next_boot) {
+                return DryRunOutcome::WouldFallthrough {
+                    reason: FallthroughReason::SkipOnceRequested,
+                    manifest: Some(Box::new(manifest)),
+                };
+            }
+
+            let plan = match state::plan_next_attempt(existing_state.as_ref(), &manifest) {
+                Ok(p) => p,
+                Err(e) => {
+                    return DryRunOutcome::WouldFallthrough {
+                        reason: map_state_error(e),
+                        manifest: Some(Box::new(manifest)),
+                    };
+                }
+            };
+            (existing_state, plan.next_state, plan.reset_for_new_manifest)
         };
-    }
-
-    let plan = match state::plan_next_attempt(existing_state.as_ref(), &manifest) {
-        Ok(p) => p,
-        Err(e) => {
-            return DryRunOutcome::WouldFallthrough {
-                reason: map_state_error(e),
-                manifest: Some(Box::new(manifest)),
-            };
-        }
-    };
 
     let report = match verify::verify_all_streaming(boot_dir, &manifest) {
         Ok(r) => r,
@@ -216,8 +234,8 @@ pub fn dry_run(
         manifest: Box::new(manifest),
         report,
         existing_state,
-        planned_state: plan.next_state,
-        reset_for_new_manifest: plan.reset_for_new_manifest,
+        planned_state,
+        reset_for_new_manifest,
     }
 }
 
@@ -243,33 +261,47 @@ pub fn execute_boot(
         return BootOutcome::FallthroughToStock { reason };
     }
 
-    // 3. Check persisted anti-bootloop attempt budget & one-shot `skip_next_boot` flag (#29).
-    let existing_state = match state::load_state(boot_dir) {
-        Ok(st) => st,
-        Err(e) => {
-            return BootOutcome::FallthroughToStock {
-                reason: map_state_error(e),
-            };
+    // 3. Check persisted anti-bootloop attempt budget & one-shot `skip_next_boot` flag (#29),
+    //    unless explicitly disabled for interactive user launches (`--no-bootloop-track`).
+    let skip_bootloop = platform.skip_bootloop_tracking();
+    let next_state = if skip_bootloop {
+        BootState {
+            schema: STATE_SCHEMA_V1,
+            status: BootStatus::Settled,
+            remaining_attempts: manifest.safety.max_unsettled_boots,
+            max_attempts: manifest.safety.max_unsettled_boots,
+            boot_count: 0,
+            manifest_sha256: Some(manifest.fingerprint()),
+            skip_next_boot: false,
         }
-    };
-    if let Some(ref st) = existing_state
-        && st.skip_next_boot
-    {
-        if let Err(e) = state::clear_skip_once(boot_dir, st) {
-            return BootOutcome::FallthroughToStock {
-                reason: FallthroughReason::StatePersistFailed(e.to_string()),
-            };
-        }
-        return BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::SkipOnceRequested,
+    } else {
+        let existing_state = match state::load_state(boot_dir) {
+            Ok(st) => st,
+            Err(e) => {
+                return BootOutcome::FallthroughToStock {
+                    reason: map_state_error(e),
+                };
+            }
         };
-    }
-    let plan = match state::plan_next_attempt(existing_state.as_ref(), &manifest) {
-        Ok(p) => p,
-        Err(e) => {
+        if let Some(ref st) = existing_state
+            && st.skip_next_boot
+        {
+            if let Err(e) = state::clear_skip_once(boot_dir, st) {
+                return BootOutcome::FallthroughToStock {
+                    reason: FallthroughReason::StatePersistFailed(e.to_string()),
+                };
+            }
             return BootOutcome::FallthroughToStock {
-                reason: map_state_error(e),
+                reason: FallthroughReason::SkipOnceRequested,
             };
+        }
+        match state::plan_next_attempt(existing_state.as_ref(), &manifest) {
+            Ok(p) => p.next_state,
+            Err(e) => {
+                return BootOutcome::FallthroughToStock {
+                    reason: map_state_error(e),
+                };
+            }
         }
     };
 
@@ -314,8 +346,9 @@ pub fn execute_boot(
         return BootOutcome::FallthroughToStock { reason };
     }
 
-    // 5. ATOMIC COMMIT POINT: decrement & fsync (file + parent dir) BEFORE quiesce & kexec!
-    if let Err(e) = state::save_state_atomic(boot_dir, &plan.next_state) {
+    // 5. ATOMIC COMMIT POINT: decrement & fsync (file + parent dir) BEFORE quiesce & kexec
+    //    (skipped for explicit interactive `--no-bootloop-track` launches).
+    if !skip_bootloop && let Err(e) = state::save_state_atomic(boot_dir, &next_state) {
         return BootOutcome::FallthroughToStock {
             reason: FallthroughReason::StatePersistFailed(e.to_string()),
         };
@@ -444,7 +477,7 @@ pub fn execute_boot(
     BootOutcome::Chainloaded {
         manifest: Box::new(manifest),
         report,
-        persisted_state: plan.next_state,
+        persisted_state: next_state,
         staged_summary,
     }
 }

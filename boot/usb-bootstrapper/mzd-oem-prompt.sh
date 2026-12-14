@@ -291,7 +291,17 @@ run_http_handler() {
                     \{*\}) prog_frag=",\"progress\":${p_line}" ;;
                 esac
             fi
-            http_reply 200 "OK" "application/json" "{\"ok\":true,\"alive\":${alive},\"rebooting\":${rebooting}${prog_frag}}"
+            err_frag=""
+            if [ -f "$h_work/error.json" ] && [ ! -L "$h_work/error.json" ]; then
+                e_line=$(head -n 1 "$h_work/error.json" 2>/dev/null | tr -d '\r\n' || true)
+                case "$e_line" in
+                    \{*\})
+                        err_frag=",\"status\":\"error\",\"error\":${e_line}"
+                        : > "$h_work/error_ack" 2>/dev/null || true
+                        ;;
+                esac
+            fi
+            http_reply 200 "OK" "application/json" "{\"ok\":true,\"alive\":${alive},\"rebooting\":${rebooting}${prog_frag}${err_frag}}"
             ;;
         /choose)
             case "$q_mov" in
@@ -495,6 +505,7 @@ if [ "$USE_ROOT" -eq 0 ]; then
     REBOOT_CMD=""
     OPERA_WAIT_S=60
     OPERA_FETCH_WAIT_S=4
+    ERROR_HOLD_S=3
     REV_FAIL_CLOSED="1"
     LAST_RAM_LOG="/tmp/mzd-oem-prompt-last.log"
 else
@@ -517,6 +528,7 @@ else
     REBOOT_CMD="${MZD_USB_REBOOT_CMD:-}"
     OPERA_WAIT_S="${MZD_OEM_OPERA_WAIT_S:-0}"
     OPERA_FETCH_WAIT_S="${MZD_OEM_FETCH_WAIT_S:-0}"
+    ERROR_HOLD_S="${MZD_OEM_ERROR_HOLD_S:-0}"
     REV_FAIL_CLOSED="${MZD_OEM_REV_FAIL_CLOSED:-0}"
     LAST_RAM_LOG="${MZD_OEM_LAST_LOG:-}"
 fi
@@ -525,6 +537,9 @@ case "$OPERA_WAIT_S" in
 esac
 case "$OPERA_FETCH_WAIT_S" in
     ""|*[!0-9]*) OPERA_FETCH_WAIT_S=0 ;;
+esac
+case "$ERROR_HOLD_S" in
+    ""|*[!0-9]*) ERROR_HOLD_S=0 ;;
 esac
 
 LOG_FILE=""
@@ -1285,6 +1300,64 @@ ensure_direct_ibc_cmdline() {
     printf '%s\n' "$edc_out"
 }
 
+# Clear/settle any stale unsettled or exhausted `cmu-boot.state` on explicit interactive user
+# clicks (`Try` / `Install` / `Resume`) so an already-poisoned USB stick recovers automatically.
+reset_stale_bootloop_state_if_present() {
+    r_dir="$1"
+    r_st="${r_dir}/cmu-boot.state"
+    [ -f "$r_st" ] && [ ! -L "$r_st" ] || return 0
+    if grep -q '^status=settled$' "$r_st" 2>/dev/null \
+        && ! grep -q '^remaining_attempts=0$' "$r_st" 2>/dev/null \
+        && ! grep -q '^skip_next_boot=true$' "$r_st" 2>/dev/null; then
+        return 0
+    fi
+    if [ -x "$WORK_DIR/mzd-carrier" ] && [ ! -L "$WORK_DIR/mzd-carrier" ] \
+        && "$WORK_DIR/mzd-carrier" settle --boot-dir "$r_dir" >/dev/null 2>&1; then
+        log_msg "OEM_BOOTLOOP_STATE_RESET: settled_via_carrier"
+        return 0
+    fi
+    rm -f "$r_st" 2>/dev/null || true
+    log_msg "OEM_BOOTLOOP_STATE_RESET: removed_stale_state"
+    return 0
+}
+
+describe_carrier_error_message() {
+    case "$1" in
+        10) printf '%s' "USB manifest is missing or invalid." ;;
+        11) printf '%s' "USB files failed integrity verification." ;;
+        12) printf '%s' "Boot attempts limit reached on USB stick." ;;
+        13) printf '%s' "Shift out of Reverse and try again." ;;
+        14) printf '%s' "Boot was canceled." ;;
+        15) printf '%s' "USB drive could not be prepared." ;;
+        *) printf '%s' "No changes were applied. Check the USB log and try again." ;;
+    esac
+}
+
+# Publish a structured `status=error` payload for Opera `/ping` and keep `tcpsvd` alive briefly
+# (until Opera acknowledges via `/ping` or ERROR_HOLD_S elapses) so the error overlay displays
+# the exact message and code instead of flashing away on immediate socket teardown.
+report_prompt_error() {
+    e_code="$1"
+    e_title="$2"
+    e_msg="$3"
+    [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ] && [ ! -L "$WORK_DIR" ] || return 0
+    e_code_j=$(json_escape "$e_code")
+    e_title_j=$(json_escape "$e_title")
+    e_msg_j=$(json_escape "$e_msg")
+    printf '{"code":"%s","title":"%s","message":"%s"}\n' \
+        "$e_code_j" "$e_title_j" "$e_msg_j" > "$WORK_DIR/error.json.tmp" 2>/dev/null \
+        && mv -f "$WORK_DIR/error.json.tmp" "$WORK_DIR/error.json" 2>/dev/null || true
+    if [ -n "$TCPSVD_PID" ] && [ "$ERROR_HOLD_S" -gt 0 ]; then
+        eh_w=0
+        while [ "$eh_w" -lt "$ERROR_HOLD_S" ]; do
+            [ -f "$WORK_DIR/error_ack" ] && break
+            pid_alive "$TCPSVD_PID" || break
+            sleep 1
+            eh_w=$((eh_w + 1))
+        done
+    fi
+}
+
 # Snapshot read-only Stock 3.0.35 sectors 0..=7,783 onto USB (`MZD_RECOVERY/stock-ffx00.bin`,
 # ZERO car flash writes, zero `journal.toml`, zero `pending-pid1.env`) and jump cleanly via
 # `mzd-carrier boot --extra-cmdline mzd_boot.confirm_install=1` straight into standalone
@@ -1407,10 +1480,11 @@ stage_confirm_install_handoff_and_kexec() {
         return 1
     fi
 
-    log_msg "OEM_CONFIRM_HANDOFF_EXEC: mzd-carrier boot --extra-cmdline mzd_boot.confirm_install=1"
+    reset_stale_bootloop_state_if_present "$USB_DIR"
+    log_msg "OEM_CONFIRM_HANDOFF_EXEC: mzd-carrier boot --no-bootloop-track --extra-cmdline mzd_boot.confirm_install=1"
     flush_usb_log
     [ "$USE_ROOT" -eq 0 ] && sync 2>/dev/null || true
-    "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR" --extra-cmdline "mzd_boot.confirm_install=1"
+    "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR" --no-bootloop-track --extra-cmdline "mzd_boot.confirm_install=1"
 }
 
 # Stage a one-shot Stock OEM -> Stock 3.0.35 PID-1 Flash-Helper handoff on the USB stick
@@ -1531,10 +1605,11 @@ stage_pid1_helper_handoff_and_kexec() {
         return 1
     }
 
+    reset_stale_bootloop_state_if_present "$USB_DIR"
     log_msg "OEM_PID1_HANDOFF_EXEC: action=${h_act} carrier=mzd-carrier"
     flush_usb_log
     [ "$USE_ROOT" -eq 0 ] && sync 2>/dev/null || true
-    "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR" --extra-cmdline "mzd_boot.stock_pid1=1"
+    "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR" --no-bootloop-track --extra-cmdline "mzd_boot.stock_pid1=1"
 }
 
 # Validate ARM zImage header (`0x016f2818` at offset 0x24) & FDT magic (`0xd00dfeed`),
@@ -1610,12 +1685,13 @@ case "$CHOICE" in
     try)
         if is_reverse_engaged "$REV_OVERRIDE" "$ROOT_DIR" "$REV_FAIL_CLOSED"; then
             log_msg "OEM_TRY_REFUSED: reverse_engaged"
+            report_prompt_error "13" "Cannot start" "Shift out of Reverse and try again."
             exit 13
         fi
-        log_msg "OEM_TRY_EXEC: mzd-carrier boot --boot-dir ${USB_DIR}"
+        log_msg "OEM_TRY_EXEC: mzd-carrier boot --no-bootloop-track --boot-dir ${USB_DIR}"
         flush_usb_log
-        # Stock 74.00.324A automounts FAT32 USB sticks read-only; remount RW so `mzd-carrier boot`
-        # can persist `cmu-boot.state` atomically before kexec (restored to RO in cleanup if it returns).
+        # Stock 74.00.324A automounts FAT32 USB sticks read-only; remount RW if needed so any stale
+        # poisoned `cmu-boot.state` can be cleared automatically before kexec (restored RO on exit).
         # NOTE: Do NOT create `$WORK_DIR/rebooting` here — `mzd-carrier boot` performs an atomic
         # in-kernel kexec on success, whereas latching `rebooting:true` before remount/verify/kexec
         # would permanently lock the Opera overlay if `Try` fails or defers (e.g. rc=13/15).
@@ -1624,15 +1700,18 @@ case "$CHOICE" in
                 USB_TRY_REMOUNTED=1
             else
                 log_msg "OEM_PROMPT_DONE: action=try status=error reason=usb_remount_rw_failed writes=0"
+                report_prompt_error "15" "Cannot start" "USB drive could not be prepared."
                 exit 15
             fi
         fi
-        if "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR"; then
+        reset_stale_bootloop_state_if_present "$USB_DIR"
+        if "$WORK_DIR/mzd-carrier" boot --boot-dir "$USB_DIR" --quiesce-mount "$USB_DIR" --no-bootloop-track; then
             log_msg "OEM_PROMPT_DONE: action=try status=ok writes=0"
             exit 0
         else
             trc=$?
             log_msg "OEM_PROMPT_DONE: action=try status=error rc=${trc} writes=0"
+            report_prompt_error "$trc" "Could not start ${OS_LABEL}" "$(describe_carrier_error_message "$trc")"
             exit "$trc"
         fi
         ;;
@@ -1673,6 +1752,7 @@ case "$CHOICE" in
                 else
                     hrc=$?
                     log_msg "OEM_PROMPT_DONE: action=resume op=uninstall mode=pid1-handoff status=error rc=${hrc}"
+                    report_prompt_error "$hrc" "Action did not finish" "$(describe_carrier_error_message "$hrc")"
                     exit "$hrc"
                 fi
             else
@@ -1694,6 +1774,7 @@ case "$CHOICE" in
                 else
                     hrc=$?
                     log_msg "OEM_PROMPT_DONE: action=resume op=install mode=pid1-handoff status=error rc=${hrc}"
+                    report_prompt_error "$hrc" "Action did not finish" "$(describe_carrier_error_message "$hrc")"
                     exit "$hrc"
                 fi
             fi
@@ -1795,16 +1876,19 @@ case "$CHOICE" in
             rrc=$?
             log_msg "$RES_OUT"
             log_msg "OEM_PROMPT_DONE: action=resume op=${RESUME_OP} status=error rc=${rrc}"
+            report_prompt_error "$rrc" "Action did not finish" "No changes were applied. Check the USB log and try again."
             exit "$rrc"
         fi
         ;;
     install)
         if is_reverse_engaged "$REV_OVERRIDE" "$ROOT_DIR" "$REV_FAIL_CLOSED"; then
             log_msg "OEM_INSTALL_REFUSED: reverse_engaged"
+            report_prompt_error "13" "Cannot continue" "Shift out of Reverse and into Park before continuing."
             exit 13
         fi
         if ! check_battery_voltage "$VOLT_OVERRIDE" "$ROOT_DIR"; then
             log_msg "OEM_INSTALL_REFUSED: low_battery_voltage"
+            report_prompt_error "1" "Battery voltage too low" "Start the engine and try again."
             exit 1
         fi
         if [ "$INSTALL_MODE" = "mzd-boot-confirm" ]; then
@@ -1816,6 +1900,7 @@ case "$CHOICE" in
             else
                 hrc=$?
                 log_msg "OEM_PROMPT_DONE: action=install mode=mzd-boot-confirm status=error rc=${hrc} writes=0"
+                report_prompt_error "$hrc" "Could not start installer" "$(describe_carrier_error_message "$hrc")"
                 exit "$hrc"
             fi
         elif [ -n "$BOOTSTRAP_CLI" ] && [ -f "$BOOTSTRAP_CLI" ] && [ ! -L "$BOOTSTRAP_CLI" ]; then
@@ -1840,12 +1925,14 @@ case "$CHOICE" in
                     vrc=$?
                     log_msg "$VOUT"
                     log_msg "OEM_PROMPT_DONE: action=install mode=live-usb status=verify_failed rc=${vrc}"
+                    report_prompt_error "$vrc" "Action did not finish" "Verification failed. Check the USB log and try again."
                     exit "$vrc"
                 fi
             else
                 irc=$?
                 log_msg "$OUT"
                 log_msg "OEM_PROMPT_DONE: action=install mode=live-usb status=error rc=${irc}"
+                report_prompt_error "$irc" "Action did not finish" "No changes were applied. Check the USB log and try again."
                 exit "$irc"
             fi
         else

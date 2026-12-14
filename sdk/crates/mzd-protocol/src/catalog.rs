@@ -1490,6 +1490,7 @@ pub enum StateShmFlag {
     CrashRecovery,
     PowerHoldActive,
     BatteryFresh,
+    LiveUsb,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1523,6 +1524,7 @@ pub const ALL_STATE_SHM_FLAGS: &[StateShmFlag] = &[
     StateShmFlag::CrashRecovery,
     StateShmFlag::PowerHoldActive,
     StateShmFlag::BatteryFresh,
+    StateShmFlag::LiveUsb,
 ];
 
 pub const fn state_shm_flag_meta(flag: StateShmFlag) -> StateShmFlagMeta {
@@ -1674,6 +1676,13 @@ pub const fn state_shm_flag_meta(flag: StateShmFlag) -> StateShmFlagMeta {
             note: None,
             capability: CapabilityId::PowerBatteryVoltage,
         },
+        StateShmFlag::LiveUsb => StateShmFlagMeta {
+            flag,
+            bit: 21,
+            name: "LIVE_USB",
+            note: Some("Live-USB Try mode"),
+            capability: CapabilityId::LifecycleStockRevertAndUpdate,
+        },
     }
 }
 
@@ -1718,6 +1727,7 @@ const _: () = {
     assert!(
         (1u32 << state_shm_flag_meta(StateShmFlag::BatteryFresh).bit) == MzdFlags::BATTERY_FRESH
     );
+    assert!((1u32 << state_shm_flag_meta(StateShmFlag::LiveUsb).bit) == MzdFlags::LIVE_USB);
 };
 
 // ── 2. Exhaustive `input.sock` Mapping ───────────────────────────────────────

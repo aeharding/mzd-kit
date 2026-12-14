@@ -47,6 +47,8 @@ impl MzdFlags {
     pub const POWER_HOLD_ACTIVE: u32 = 1 << 19;
     /// `battery_mv` was observed within `BATTERY_FRESH_TTL_MS` (valid & fresh).
     pub const BATTERY_FRESH: u32 = 1 << 20;
+    /// Booted in Live-USB `Try` mode (`mzd_boot.live_usb=1` in `/proc/cmdline`).
+    pub const LIVE_USB: u32 = 1 << 21;
 }
 
 /// Exact 64-byte shared-memory C-ABI layout (`struct mzd_state_shm`).
@@ -192,6 +194,11 @@ impl MzdStateShm {
     #[inline]
     pub fn is_battery_fresh(&self) -> bool {
         self.has_flag(MzdFlags::BATTERY_FRESH)
+    }
+
+    #[inline]
+    pub fn is_live_usb(&self) -> bool {
+        self.has_flag(MzdFlags::LIVE_USB)
     }
 
     #[inline]

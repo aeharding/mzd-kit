@@ -206,6 +206,8 @@ fn main() {
             bcm_live_tx: false,
         },
         stock_backup_verified: true,
+        can_reboot_stock: true,
+        live_usb: false,
         boot_menu_already_ran: false,
         ..EngineConfig::default()
     };

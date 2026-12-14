@@ -1070,7 +1070,11 @@ impl MenuState {
         if n == 0 {
             return;
         }
-        let step = |f: usize| -> usize { ((f as isize + delta).rem_euclid(n as isize)) as usize };
+        let step = |f: usize| -> usize {
+            (f as isize)
+                .saturating_add(delta)
+                .clamp(0, (n - 1) as isize) as usize
+        };
         self.screen = match self.screen {
             Screen::Main { focus } => Screen::Main { focus: step(focus) },
             Screen::Recovery {
@@ -1304,8 +1308,14 @@ mod tests {
         assert_eq!(st.handle_input(MenuInput::Favorite), MenuAction::None);
         assert_eq!(st.default_os, DefaultOsChoice::Stock);
 
-        // Focus 0 = Boot Greenlight -> ★ switches default back to Custom
+        // Focus 2 = Restore Factory -> extra RotateCw clamps at bottom (no wrap)
         st.handle_input(MenuInput::RotateCw);
+        assert_eq!(st.screen, Screen::Main { focus: 2 });
+
+        // Rotate back up to Focus 0 = Boot Greenlight -> ★ switches default back to Custom
+        st.handle_input(MenuInput::RotateCcw);
+        st.handle_input(MenuInput::RotateCcw);
+        assert_eq!(st.screen, Screen::Main { focus: 0 });
         assert_eq!(
             st.handle_input(MenuInput::Favorite),
             MenuAction::PersistDefaultOs(DefaultOsChoice::Custom)
@@ -1316,7 +1326,8 @@ mod tests {
     #[test]
     fn confirm_uninstall_gates_on_3gb_scratch_media_and_unlocks_live() {
         let mut st = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
-        st.handle_input(MenuInput::RotateCcw); // focus 2 (Uninstall)
+        st.handle_input(MenuInput::RotateCw); // focus 1 (Boot Mazda Connect)
+        st.handle_input(MenuInput::RotateCw); // focus 2 (Restore Factory)
         st.handle_input(MenuInput::OkPress);
         assert_eq!(
             st.screen,
@@ -1380,7 +1391,8 @@ mod tests {
         // Zero-USB uninstall stays immediately unlocked without needing a 3 GB scratch drive!
         let mut legacy = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
         legacy.require_scratch_for_uninstall = false;
-        legacy.handle_input(MenuInput::RotateCcw); // Uninstall
+        legacy.handle_input(MenuInput::RotateCw); // Boot Mazda Connect
+        legacy.handle_input(MenuInput::RotateCw); // Restore Factory
         legacy.handle_input(MenuInput::OkPress);
         assert_eq!(legacy.row_count(), 2);
         legacy.handle_input(MenuInput::RotateCw);
@@ -1891,5 +1903,121 @@ mod tests {
         assert_eq!(parse_stdin_key_byte(b'q'), Some(MenuInput::Preempt));
         assert_eq!(parse_stdin_key_byte(b'\r'), None);
         assert_eq!(parse_stdin_key_byte(b'\n'), None);
+    }
+
+    #[test]
+    fn rotate_clamps_at_top_and_bottom_across_all_screens() {
+        // 1. Main (3 rows: 0..=2)
+        let mut main = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
+        main.handle_input(MenuInput::RotateCcw);
+        assert_eq!(main.screen, Screen::Main { focus: 0 });
+        for _ in 0..5 {
+            main.handle_input(MenuInput::RotateCw);
+        }
+        assert_eq!(main.screen, Screen::Main { focus: 2 });
+        main.handle_input(MenuInput::RotateCcw);
+        assert_eq!(main.screen, Screen::Main { focus: 1 });
+
+        // 2. MainWithUsb (5 rows: 0..=4)
+        let mut usb = MenuState::new_main(
+            "v0.4.0",
+            Some("Greenlight"),
+            Some(sample_usb("MyOS")),
+            true,
+            true,
+        );
+        usb.handle_input(MenuInput::RotateCcw);
+        assert_eq!(usb.screen, Screen::MainWithUsb { focus: 0 });
+        for _ in 0..8 {
+            usb.handle_input(MenuInput::RotateCw);
+        }
+        assert_eq!(usb.screen, Screen::MainWithUsb { focus: 4 });
+
+        // 3. Recovery (3 rows: 0..=2)
+        let mut rec = MenuState::new_recovery("v0.4.0", Some("Greenlight"), 5, true, true);
+        rec.handle_input(MenuInput::RotateCcw);
+        assert_eq!(
+            rec.screen,
+            Screen::Recovery {
+                focus: 0,
+                countdown_s: 5,
+                paused: true
+            }
+        );
+        for _ in 0..5 {
+            rec.handle_input(MenuInput::RotateCw);
+        }
+        assert_eq!(
+            rec.screen,
+            Screen::Recovery {
+                focus: 2,
+                countdown_s: 5,
+                paused: true
+            }
+        );
+
+        // 4. ConfirmInstall (2 rows: 0..=1)
+        let mut ci = MenuState::new_main(
+            "v0.4.0",
+            Some("Greenlight"),
+            Some(sample_usb("MyOS")),
+            true,
+            true,
+        );
+        ci.handle_input(MenuInput::RotateCw); // row 1 = Install
+        ci.handle_input(MenuInput::OkPress);
+        ci.handle_input(MenuInput::RotateCcw);
+        assert_eq!(
+            ci.screen,
+            Screen::ConfirmInstall {
+                focus: 0,
+                return_to: ReturnScreen::MainWithUsb
+            }
+        );
+        for _ in 0..4 {
+            ci.handle_input(MenuInput::RotateCw);
+        }
+        assert_eq!(
+            ci.screen,
+            Screen::ConfirmInstall {
+                focus: 1,
+                return_to: ReturnScreen::MainWithUsb
+            }
+        );
+
+        // 5. ConfirmUninstall (2 rows unlocked: 0..=1)
+        let mut cu = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
+        cu.require_scratch_for_uninstall = false;
+        cu.handle_input(MenuInput::RotateCw);
+        cu.handle_input(MenuInput::RotateCw);
+        cu.handle_input(MenuInput::OkPress);
+        cu.handle_input(MenuInput::RotateCcw);
+        assert_eq!(
+            cu.screen,
+            Screen::ConfirmUninstall {
+                focus: 0,
+                return_to: ReturnScreen::Main
+            }
+        );
+        for _ in 0..4 {
+            cu.handle_input(MenuInput::RotateCw);
+        }
+        assert_eq!(
+            cu.screen,
+            Screen::ConfirmUninstall {
+                focus: 1,
+                return_to: ReturnScreen::Main
+            }
+        );
+
+        // 6. ParkedPopup (3 rows: 0..=2)
+        let mut pop =
+            MenuState::new_parked_popup("v0.4.0", Some("Greenlight"), sample_usb("MyOS"), true);
+        pop.handle_input(MenuInput::RotateCcw);
+        assert_eq!(pop.screen, Screen::ParkedPopup { focus: 0 });
+        for _ in 0..5 {
+            pop.handle_input(MenuInput::RotateCw);
+        }
+        assert_eq!(pop.screen, Screen::ParkedPopup { focus: 2 });
     }
 }

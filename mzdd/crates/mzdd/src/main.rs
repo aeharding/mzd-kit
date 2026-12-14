@@ -354,6 +354,12 @@ fn cmdline_requests_skip_menu(cmdline: &str) -> bool {
         .any(|tok| tok == "mzd_boot.skip_menu=1")
 }
 
+fn cmdline_has_live_usb(cmdline: &str) -> bool {
+    cmdline
+        .split_ascii_whitespace()
+        .any(|tok| tok == "mzd_boot.live_usb=1")
+}
+
 fn build_boot_menu_args(
     stock_backup: &Path,
     installed_name: Option<&str>,
@@ -459,6 +465,10 @@ fn wait_pid_gone(pid: libc::pid_t, timeout_ms: u64) {
 const PATH_A_P3_DEV: &str = "/dev/mmcblk0p3";
 #[cfg(target_os = "linux")]
 const PATH_A_INTENT_MNT: &str = "/run/mzd-boot/p3-intent";
+#[cfg(target_os = "linux")]
+const PATH_A_P3_BOOTED_MARKER: &str = "/run/mzd-boot/p3-booted";
+#[cfg(target_os = "linux")]
+const PATH_A_PROBE_MNT: &str = "/run/mzd-boot/p3-probe";
 
 fn is_path_a_p3_active() -> bool {
     #[cfg(target_os = "linux")]
@@ -473,13 +483,90 @@ fn is_path_a_p3_active() -> bool {
     }
 }
 
+fn path_a_p3_has_boot_state() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        if !is_path_a_p3_active() {
+            return false;
+        }
+        // Fast 0-ms check when already booted from internal Path A `mmcblk0p3`.
+        if std::fs::symlink_metadata(PATH_A_P3_BOOTED_MARKER)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        {
+            return true;
+        }
+        // Live-USB Try mode on a Path A car: briefly mount `/dev/mmcblk0p3` strictly read-only
+        // to check for `/mzd-boot/boot-state.toml`, then unconditionally unmount.
+        let mnt_dir = Path::new(PATH_A_PROBE_MNT);
+        if let Some(parent) = mnt_dir.parent() {
+            if let Ok(pm) = std::fs::symlink_metadata(parent) {
+                if pm.file_type().is_symlink() || !pm.file_type().is_dir() {
+                    return false;
+                }
+            } else if std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        if let Ok(mm) = std::fs::symlink_metadata(mnt_dir) {
+            if mm.file_type().is_symlink() || !mm.file_type().is_dir() {
+                return false;
+            }
+        } else if std::fs::create_dir(mnt_dir).is_err() {
+            return false;
+        }
+        let Ok(cdev) = CString::new(PATH_A_P3_DEV) else {
+            return false;
+        };
+        let Ok(cmnt) = CString::new(PATH_A_PROBE_MNT) else {
+            return false;
+        };
+        let Ok(cfs) = CString::new("ext4") else {
+            return false;
+        };
+        let ro_flags =
+            libc::MS_RDONLY | libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        let rc = unsafe {
+            libc::mount(
+                cdev.as_ptr(),
+                cmnt.as_ptr(),
+                cfs.as_ptr(),
+                ro_flags,
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        struct ProbeMountGuard(CString);
+        impl Drop for ProbeMountGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if libc::umount2(self.0.as_ptr(), 0) != 0 {
+                        let _ = libc::umount2(self.0.as_ptr(), libc::MNT_DETACH);
+                    }
+                }
+            }
+        }
+        let _guard = ProbeMountGuard(cmnt);
+        let bs = mnt_dir.join("mzd-boot").join("boot-state.toml");
+        std::fs::symlink_metadata(&bs)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 fn validate_path_a_next_action(action: &str) -> Result<&'static str, String> {
     match action {
         "menu" => Ok("menu"),
         "confirm-install" => Ok("confirm-install"),
         "confirm-restore" => Ok("confirm-restore"),
+        "boot-stock" => Ok("boot-stock"),
         other => Err(format!(
-            "unsupported Path A next-action '{other}' (expected menu, confirm-install, or confirm-restore)"
+            "unsupported Path A next-action '{other}' (expected menu, confirm-install, confirm-restore, or boot-stock)"
         )),
     }
 }
@@ -693,16 +780,150 @@ fn invoke_boot_menu(stock_backup: &Path) {
     spawn_and_wait_quiet(MZD_BOOT_BIN, &args);
 }
 
-fn invoke_reboot_stock(stock_backup: &Path) {
-    if !verify_stock_backup(stock_backup) {
-        return;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RebootStockPlan {
+    PathANextAction,
+    LiveUsbHardwareRestart,
+    LegacySplitToob,
+    Unavailable,
+}
+
+fn choose_reboot_stock_plan(
+    path_a_available: bool,
+    live_usb: bool,
+    stock_backup_ok: bool,
+) -> RebootStockPlan {
+    if path_a_available {
+        RebootStockPlan::PathANextAction
+    } else if live_usb {
+        RebootStockPlan::LiveUsbHardwareRestart
+    } else if stock_backup_ok {
+        RebootStockPlan::LegacySplitToob
+    } else {
+        RebootStockPlan::Unavailable
     }
-    let args = vec![
-        "reboot-stock".to_owned(),
-        "--stock-toob".to_owned(),
-        stock_backup.to_string_lossy().into_owned(),
-    ];
-    spawn_and_wait_quiet(MZD_BOOT_BIN, &args);
+}
+
+fn hardware_reboot_restart() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe {
+            libc::sync();
+            let rc = libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+            if rc != 0 {
+                return Err(format!(
+                    "reboot(LINUX_REBOOT_CMD_RESTART) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("hardware reboot requires Linux".to_owned())
+    }
+}
+
+fn invoke_reboot_stock(
+    stock_backup: &Path,
+    live_usb: bool,
+    flight: &mut mzdd_core::flight::FlightRecorder,
+    now_ms: u64,
+) {
+    let p3_available = is_path_a_p3_active() || path_a_p3_has_boot_state();
+    let stock_ok = verify_stock_backup(stock_backup);
+    match choose_reboot_stock_plan(p3_available, live_usb, stock_ok) {
+        RebootStockPlan::PathANextAction => {
+            eprintln!("mzdd: reboot-stock via Path A next-action=boot-stock (live_usb={live_usb})");
+            flight.record(
+                now_ms,
+                "lifecycle",
+                "reboot-stock: path_a next-action=boot-stock",
+            );
+            match request_path_a_next_action("boot-stock") {
+                Ok(()) => {}
+                Err(e) => {
+                    eprintln!("mzdd: Path A next-action=boot-stock failed: {e}");
+                    flight.record(
+                        now_ms,
+                        "lifecycle",
+                        &format!("reboot-stock: path_a failed ({e})"),
+                    );
+                    if stock_ok {
+                        eprintln!(
+                            "mzdd: falling back to mzd-boot reboot-stock --stock-toob {}",
+                            stock_backup.display()
+                        );
+                        flight.record(now_ms, "lifecycle", "reboot-stock: fallback mzd-boot");
+                        let args = vec![
+                            "reboot-stock".to_owned(),
+                            "--stock-toob".to_owned(),
+                            stock_backup.to_string_lossy().into_owned(),
+                        ];
+                        spawn_and_wait_quiet(MZD_BOOT_BIN, &args);
+                        return;
+                    }
+                    if live_usb {
+                        eprintln!(
+                            "mzdd: Path A next-action failed in Live-USB Try mode; issuing hardware restart"
+                        );
+                        flight.record(
+                            now_ms,
+                            "lifecycle",
+                            "reboot-stock: fallback live_usb hardware restart",
+                        );
+                        if let Err(re) = hardware_reboot_restart() {
+                            eprintln!("mzdd: hardware restart failed: {re}");
+                            flight.record(
+                                now_ms,
+                                "lifecycle",
+                                &format!("reboot-stock: hardware restart failed ({re})"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        RebootStockPlan::LiveUsbHardwareRestart => {
+            eprintln!(
+                "mzdd: reboot-stock via Live-USB Try hardware restart (Bone-Stock /dev/ffx00)"
+            );
+            flight.record(
+                now_ms,
+                "lifecycle",
+                "reboot-stock: live_usb hardware restart",
+            );
+            if let Err(e) = hardware_reboot_restart() {
+                eprintln!("mzdd: Live-USB reboot-stock hardware restart failed: {e}");
+                flight.record(
+                    now_ms,
+                    "lifecycle",
+                    &format!("reboot-stock: live_usb restart failed ({e})"),
+                );
+            }
+        }
+        RebootStockPlan::LegacySplitToob => {
+            eprintln!(
+                "mzdd: reboot-stock via legacy Split-TOOB mzd-boot reboot-stock --stock-toob {}",
+                stock_backup.display()
+            );
+            flight.record(now_ms, "lifecycle", "reboot-stock: legacy split-toob");
+            let args = vec![
+                "reboot-stock".to_owned(),
+                "--stock-toob".to_owned(),
+                stock_backup.to_string_lossy().into_owned(),
+            ];
+            spawn_and_wait_quiet(MZD_BOOT_BIN, &args);
+        }
+        RebootStockPlan::Unavailable => {
+            eprintln!(
+                "mzdd: reboot-stock unavailable (no Path A p3, live_usb=false, unverified stock backup {})",
+                stock_backup.display()
+            );
+            flight.record(now_ms, "lifecycle", "reboot-stock: unavailable");
+        }
+    }
 }
 
 fn invoke_uninstall(stock_backup: &Path) {
@@ -805,9 +1026,18 @@ fn main() {
         dual_rev.set_gpio(true);
     }
 
+    let proc_cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let live_usb = cmdline_has_live_usb(&proc_cmdline);
     let stock_ok = verify_stock_backup(&cli.stock_backup);
-    let menu_already_ran = Path::new(BOOT_MENU_RAN_MARKER).exists()
-        || std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| cmdline_requests_skip_menu(&c));
+    let can_reboot_stock =
+        live_usb || is_path_a_p3_active() || path_a_p3_has_boot_state() || stock_ok;
+    let menu_already_ran =
+        Path::new(BOOT_MENU_RAN_MARKER).exists() || cmdline_requests_skip_menu(&proc_cmdline);
+    if live_usb {
+        eprintln!(
+            "mzdd: Live-USB Try mode active (MzdFlags::LIVE_USB=1; USB bundle probe suppressed)"
+        );
+    }
     let cfg = EngineConfig {
         board_id: "mazda-gen1-cmu".to_string(),
         bt_adapter_name: cli.bt_adapter_name.clone(),
@@ -832,6 +1062,8 @@ fn main() {
         },
         oem_policy: OemBusTxPolicy::default(),
         stock_backup_verified: stock_ok,
+        can_reboot_stock,
+        live_usb,
         boot_menu_already_ran: menu_already_ran,
     };
 
@@ -891,6 +1123,7 @@ fn main() {
         vip_tx_queue: Arc::clone(&vip_tx_queue),
         vip_capture: cli.vip_capture.clone(),
         stock_backup: cli.stock_backup.clone(),
+        live_usb,
         stop: Arc::clone(&stop_workers),
         wake: wake.clone(),
     });
@@ -972,13 +1205,15 @@ fn main() {
                     }
                 }
                 HwEvent::UsbBundleChanged(verified) => {
-                    active_verified_bundle = verified.as_deref().cloned();
-                    merge_step(
-                        &mut agg,
-                        server
-                            .engine
-                            .on_usb_bundle_changed(verified.map(|v| v.info), now_ms),
-                    );
+                    if !live_usb {
+                        active_verified_bundle = verified.as_deref().cloned();
+                        merge_step(
+                            &mut agg,
+                            server
+                                .engine
+                                .on_usb_bundle_changed(verified.map(|v| v.info), now_ms),
+                        );
+                    }
                 }
                 HwEvent::BtUpdate(update) => {
                     merge_step(&mut agg, server.engine.on_bt_backend_update(update, now_ms));
@@ -1120,6 +1355,7 @@ fn main() {
                     vip_tx_queue: Arc::clone(&vip_tx_queue),
                     vip_capture: cli.vip_capture.clone(),
                     stock_backup: cli.stock_backup.clone(),
+                    live_usb,
                     stop: Arc::clone(&stop_workers),
                     wake: wake.clone(),
                 });
@@ -1127,7 +1363,13 @@ fn main() {
         } else if agg.request_reboot_stock {
             boot_prompt.preempt_now();
             drm_failover.stop();
-            invoke_reboot_stock(&cli.stock_backup);
+            let ts_ms = server.monotonic_ms();
+            invoke_reboot_stock(
+                &cli.stock_backup,
+                live_usb,
+                &mut server.engine.flight,
+                ts_ms,
+            );
         } else if agg.request_uninstall {
             boot_prompt.preempt_now();
             drm_failover.stop();
@@ -1179,6 +1421,7 @@ struct LinuxWorkerArgs {
     vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
     vip_capture: Option<VipCaptureConfig>,
     stock_backup: PathBuf,
+    live_usb: bool,
     stop: Arc<AtomicBool>,
     wake: mzdd_core::server::WakeupHandle,
 }
@@ -1193,6 +1436,7 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
         vip_tx_queue,
         vip_capture,
         stock_backup,
+        live_usb,
         stop,
         wake,
     } = args;
@@ -1440,8 +1684,10 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
         }
     }
 
-    // 5. Removable-only `/dev/sd*` USB OS bundle probe (`verify-bundle --json`, zero mmcblk/mtd)
-    {
+    // 5. Removable-only `/dev/sd*` USB OS bundle probe (`verify-bundle --json`, zero mmcblk/mtd).
+    //    Suppressed in Live-USB Try mode (`mzd_boot.live_usb=1`) so no OS ever prompts to Try or
+    //    Install from the stick it is currently booted from.
+    if !live_usb {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
         let wake_bg = wake;
@@ -1824,6 +2070,10 @@ mod tests {
             validate_path_a_next_action("confirm-restore").unwrap(),
             "confirm-restore"
         );
+        assert_eq!(
+            validate_path_a_next_action("boot-stock").unwrap(),
+            "boot-stock"
+        );
         assert!(validate_path_a_next_action("").is_err());
         assert!(validate_path_a_next_action("reboot").is_err());
         assert!(validate_path_a_next_action("confirm-install\n").is_err());
@@ -1854,9 +2104,11 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["next-action"]);
 
-        // Overwrite with `"confirm-restore"` replaces cleanly
+        // Overwrite with `"confirm-restore"` and `"boot-stock"` replaces cleanly
         let dst2 = write_path_a_next_action_atomic(&base, "confirm-restore").unwrap();
         assert_eq!(std::fs::read_to_string(&dst2).unwrap(), "confirm-restore\n");
+        let dst3 = write_path_a_next_action_atomic(&base, "boot-stock").unwrap();
+        assert_eq!(std::fs::read_to_string(&dst3).unwrap(), "boot-stock\n");
 
         // Symlinked target file fails closed
         #[cfg(unix)]
@@ -1870,5 +2122,42 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cmdline_live_usb_and_reboot_stock_plan_cover_all_boot_modes() {
+        assert!(cmdline_has_live_usb(
+            "console=ttymxc1,115200 mzd_boot.live_usb=1 direct_ibc=1"
+        ));
+        assert!(cmdline_has_live_usb("mzd_boot.live_usb=1"));
+        assert!(!cmdline_has_live_usb("mzd_boot.live_usb=0"));
+        assert!(!cmdline_has_live_usb("mzd_boot.live_usb=10"));
+        assert!(!cmdline_has_live_usb("xmzd_boot.live_usb=1"));
+        assert!(!cmdline_has_live_usb(""));
+
+        // Path A p3 takes priority even while running Live-USB Try on a Path A car.
+        assert_eq!(
+            choose_reboot_stock_plan(true, true, false),
+            RebootStockPlan::PathANextAction
+        );
+        assert_eq!(
+            choose_reboot_stock_plan(true, false, true),
+            RebootStockPlan::PathANextAction
+        );
+        // Bone-Stock car running Live-USB Try (no p3, no stock backup): clean hardware restart.
+        assert_eq!(
+            choose_reboot_stock_plan(false, true, false),
+            RebootStockPlan::LiveUsbHardwareRestart
+        );
+        // Legacy Split-TOOB (no p3, not live_usb, verified stock backup): mzd-boot reboot-stock.
+        assert_eq!(
+            choose_reboot_stock_plan(false, false, true),
+            RebootStockPlan::LegacySplitToob
+        );
+        // None available: explicit Unavailable (never silent Ok).
+        assert_eq!(
+            choose_reboot_stock_plan(false, false, false),
+            RebootStockPlan::Unavailable
+        );
     }
 }
