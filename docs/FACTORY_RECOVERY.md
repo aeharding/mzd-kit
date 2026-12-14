@@ -116,6 +116,7 @@ If an install or recovery stopped with an error screen and you want to inspect w
 
 ## Related Guides
 
+- [`docs/SAFETY_AND_RELIABILITY.md`](SAFETY_AND_RELIABILITY.md) — Brick-risk engineering, atomic 3-step `/dev/ffx00` cutover, kernel `0010` + Stage 1 U-Boot write fences, honest verified hardware matrix & empirical DPS-150 power-cut testing receipts
 - [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md) — Day-to-day `mzd-boot` controls (`Hold Back`, `★` default, live USB hotplug, `~10–25 s` A/B swaps, and `Restore Factory`)
 - [`docs/ONBOARDING.md`](ONBOARDING.md) — Plain-English zero-brick overview, supported Gen-1 Mazda models, and full storage map
 - [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) — Protecting the soldered eMMC, regional `mmcblk0p3` space limits, and power-rail safety

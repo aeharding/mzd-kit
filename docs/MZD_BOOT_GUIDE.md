@@ -101,6 +101,7 @@ Every millisecond of first-time Install, A/B Swap, and Restore Factory is design
 
 ## Related Guides
 
+- [`docs/SAFETY_AND_RELIABILITY.md`](SAFETY_AND_RELIABILITY.md) — Deep engineering reference: atomic 3-step `/dev/ffx00` cutover (`1.85 s` Stage 1), Linux `7.3.7` `0010` + Stage 1 write fences, honest verified hardware matrix & DPS-150 bench power-cut receipts
 - [`docs/FACTORY_RECOVERY.md`](FACTORY_RECOVERY.md) — Stage-by-stage power-cut safety matrix, `MZD_RECOVERY/` USB Resume, `Hold Back` recovery, and official Mazda `.up` firmware recovery
 - [`docs/ONBOARDING.md`](ONBOARDING.md) — The 4 real-world stories, supported Gen-1 Mazda models, and complete storage footprint table
 - [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) — Building & packing your own custom OS, regional `mmcblk0p3` space budgets, and `GUEST_CAP_BOOT_UI` opt-out

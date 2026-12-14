@@ -1699,6 +1699,160 @@
       text-transform: uppercase;
       color: #8496ae;
     }
+    /* ============================================================
+       VIEW: SAFETY & RELIABILITY ENGINEERING
+       ============================================================ */
+    .safety-metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin: 20px 0 26px;
+    }
+    .cutover-pipeline {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin: 16px 0 18px;
+    }
+    .cutover-step {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .cutover-step.atomic {
+      border-color: rgba(34, 197, 94, 0.36);
+      background: linear-gradient(180deg, rgba(34, 197, 94, 0.08), var(--bg-card));
+    }
+    .cutover-tag {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 650;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--accent-ice);
+    }
+    .cutover-step.atomic .cutover-tag { color: var(--green); }
+    .cutover-step h4 {
+      margin: 0;
+      font-size: 13.8px;
+      font-weight: 650;
+      color: #f8fafc;
+    }
+    .cutover-step p {
+      margin: 0;
+      font-size: 12.6px;
+      line-height: 1.5;
+      color: var(--muted);
+    }
+    .cutover-foot {
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #93c5fd;
+    }
+    .cutover-step.atomic .cutover-foot { color: #86efac; }
+    .flash-map {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin: 16px 0 18px;
+    }
+    .flash-map-title {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 0 0 10px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .flash-map-title strong { color: #f8fafc; font-size: 13px; }
+    .flash-bar {
+      display: grid;
+      grid-template-columns: 1.2fr 3fr 0.65fr 1.1fr 2.4fr;
+      gap: 4px;
+      margin-bottom: 8px;
+    }
+    .flash-seg {
+      border-radius: 7px;
+      padding: 9px 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-card);
+      min-width: 0;
+    }
+    .flash-seg b {
+      display: block;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #f8fafc;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .flash-seg span {
+      display: block;
+      font-size: 10.5px;
+      color: var(--muted);
+      margin-top: 2px;
+      line-height: 1.35;
+    }
+    .flash-seg.ro {
+      border-color: rgba(34, 197, 94, 0.34);
+      background: rgba(34, 197, 94, 0.08);
+    }
+    .flash-seg.ro b { color: #86efac; }
+    .flash-seg.s1 {
+      border-color: rgba(56, 189, 248, 0.42);
+      background: rgba(56, 189, 248, 0.10);
+    }
+    .flash-seg.s1 b { color: var(--accent-ice); }
+    .flash-seg.rw {
+      border-color: rgba(245, 158, 11, 0.42);
+      background: rgba(245, 158, 11, 0.10);
+    }
+    .flash-seg.rw b { color: #fcd34d; }
+    .flash-seg.dim {
+      border-style: dashed;
+      opacity: 0.78;
+    }
+    .emmc-bar {
+      display: grid;
+      grid-template-columns: 0.7fr 1.6fr 2.1fr 1.25fr 2.5fr 1.15fr;
+      gap: 4px;
+      margin-bottom: 8px;
+    }
+    .lock-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 10px 0 4px;
+    }
+    .lock-chip {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      color: #cbd5e1;
+    }
+    .lock-chip.off {
+      border-color: rgba(244, 63, 94, 0.32);
+      color: #fda4af;
+    }
+    .lock-chip.ok {
+      border-color: rgba(34, 197, 94, 0.32);
+      color: #86efac;
+    }
+
     .mode-label-short { display: none; }
 
     @media (max-width: 960px) {
@@ -1706,6 +1860,8 @@
       .topbar-meta { display: none; }
       .overview-wrap { padding: 40px 18px 64px; }
       .benefit-grid, .steps-grid, .screen-check-grid, .os-grid, .grid-2, .grid-3 { grid-template-columns: 1fr; }
+      .cutover-pipeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .flash-bar, .emmc-bar { grid-template-columns: 1fr; }
       .os-lb-bezel { padding: 8px 9px 10px; border-radius: 12px; }
       .repo-row { grid-template-columns: 1fr; gap: 4px; }
       .api-shell, .cap-shell { grid-template-columns: 1fr; }
@@ -1728,10 +1884,10 @@
       .cap-nav-link { flex-shrink: 0; padding: 5px 10px; border: 1px solid var(--border); background: var(--bg-card); }
       .cap-main { padding: 28px 18px 72px; }
       .api-main { padding: 24px 18px 60px; }
-      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .metrics, .safety-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     @media (max-width: 760px) {
-      .cap-grid, .mental-grid { grid-template-columns: 1fr; }
+      .cap-grid, .mental-grid, .cutover-pipeline { grid-template-columns: 1fr; }
     }
     @media (max-width: 640px) {
       .topbar-inner { padding: 0 12px; gap: 8px; }
@@ -1753,7 +1909,8 @@
 
     <nav class="mode-switch" role="tablist" aria-label="Documentation view">
       <button id="mode-btn-overview" class="mode-btn active" role="tab" aria-selected="true" data-view="overview">Overview</button>
-      <button id="mode-btn-capabilities" class="mode-btn" role="tab" aria-selected="false" data-view="capabilities">Capabilities</button>
+      <button id="mode-btn-capabilities" class="mode-btn" role="tab" aria-selected="false" data-view="capabilities"><span class="mode-label-full">Capabilities</span><span class="mode-label-short">Caps</span></button>
+      <button id="mode-btn-safety" class="mode-btn" role="tab" aria-selected="false" data-view="safety"><span class="mode-label-full">Safety &amp; Reliability</span><span class="mode-label-short">Safety</span></button>
       <button id="mode-btn-api" class="mode-btn" role="tab" aria-selected="false" data-view="api"><span class="mode-label-full">API Reference</span><span class="mode-label-short">API</span></button>
     </nav>
 
@@ -1777,10 +1934,11 @@
       <div class="cta-row">
         <a class="btn btn-primary" href="#how-it-works">Start in 5 Minutes</a>
         <button class="btn btn-secondary" type="button" data-goto-view="capabilities">What the Car Exposes &rarr;</button>
+        <button class="btn btn-secondary" type="button" data-goto-view="safety">Safety &amp; Reliability &rarr;</button>
         <button class="btn btn-secondary" type="button" data-goto-view="api">API Reference &rarr;</button>
         <a class="cta-link" href="https://github.com/aeharding/greenlight" target="_blank" rel="noopener">See Greenlight OS &rarr;</a>
       </div>
-      <p class="hero-reassure">Unbrickable boot/USB boundary &middot; Hold Back recovery &middot; <a href="#mzd-boot" style="color:inherit;text-decoration:underline;text-underline-offset:3px;"><code>mzd-boot</code> guide</a> &middot; 0-byte-diff Restore Factory</p>
+      <p class="hero-reassure">Unbrickable boot/USB boundary &middot; <a href="#safety" style="color:inherit;text-decoration:underline;text-underline-offset:3px;">Safety &amp; Reliability proofs</a> &middot; <a href="#mzd-boot" style="color:inherit;text-decoration:underline;text-underline-offset:3px;"><code>mzd-boot</code> guide</a> &middot; 0-byte-diff Restore Factory</p>
     </section>
 
     <!-- Visual 1: 2x2 Diverse Ground-Up Car OS Showcase Grid -->
@@ -2049,7 +2207,7 @@ cargo run --release --bin mzd-pack -- pack \
             </svg>
           </div>
           <h3>Install (~2.0&ndash;3.0&nbsp;s cold boot) &mdash; your real daily driver</h3>
-          <p>Puts tiny standalone <code>mzd-boot</code> in unused boot flash (never running inside an active system) and your system in dedicated read-only A/B slots on <code>mmcblk0p3</code> (<code>~2.0&ndash;3.0 s</code> cold boot via <code>switch_root</code>, or <code>+1&ndash;1.5 s</code> warm <code>kexec</code> for custom kernels). Mazda&rsquo;s permanent factory bootloader chip, factory Mazda Connect kernel, and car settings (<code>p2</code>) stay <strong>0 bytes changed</strong>.</p>
+          <p>Installs tiny <code>77.1 KiB</code> standalone Stage&nbsp;1 <code>mzd-boot</code> in unused boot flash (<code>1.85 s</code> flash), a <code>16 MiB</code> kernel-RO Stage&nbsp;2 rescue partition (<code>p3</code>), and your system in dedicated A/B slots on <code>mmcblk0p4</code> (<code>~2.0&ndash;3.0 s</code> cold boot). Mazda&rsquo;s permanent factory bootloader chip, factory Mazda Connect kernel, and car settings (<code>p2</code>) stay <strong>0 bytes changed</strong>.</p>
         </div>
       </div>
     </section>
@@ -2067,7 +2225,7 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="journey-step">
           <span class="journey-pct">02 &middot; INSTALL</span>
           <h4>Install (~2.0&ndash;3.0&nbsp;s boot)</h4>
-          <p>First install carves dedicated A/B slots (<code>mmcblk0p3</code>) once (~6&ndash;7&nbsp;min NA); later A/B swaps take ~10&ndash;25&nbsp;s with 0 Mazda <code>p1</code>/NAND writes.</p>
+          <p>First install carves RO Stage&nbsp;2 (<code>p3</code>) + A/B slots (<code>p4</code>) once (~6&ndash;7&nbsp;min NA); later A/B swaps take ~10&ndash;25&nbsp;s with 0 Mazda <code>p1</code>/NAND writes.</p>
         </div>
         <div class="journey-step">
           <span class="journey-pct">03 &middot; RECOVER</span>
@@ -2087,7 +2245,7 @@ cargo run --release --bin mzd-pack -- pack \
             <tr>
               <th>Car Storage Area</th>
               <th>Try (from USB)</th>
-              <th>Install (<code>mzd-boot</code> + <code>mmcblk0p3</code>)</th>
+              <th>Install (Two-Stage <code>mzd-boot</code> + <code>p3</code>/<code>p4</code>)</th>
               <th>After Restore Factory</th>
             </tr>
           </thead>
@@ -2113,19 +2271,19 @@ cargo run --release --bin mzd-pack -- pack \
             <tr>
               <td><strong>Mazda Connect voice/media &amp; partition table</strong><br><span style="color:#93a3b8;font-size:12px;">eMMC <code>p1</code> + 512 B MBR (kernel hard-RO during driving)</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
-              <td><span class="fp-rev">Unused slack reclaimed once; 100% SHA-256 verified</span> <span style="color:#93a3b8;font-size:12px;">(+230&ndash;371 MiB free kept)</span></td>
+              <td><span class="fp-rev">Unused slack reclaimed once; 100% SHA-256 verified</span> <span style="color:#93a3b8;font-size:12px;">(+214&ndash;373 MiB free kept)</span></td>
               <td>Exact 512 B factory MBR &amp; full <code>p1</code> restored</td>
             </tr>
             <tr>
-              <td><strong>Dedicated Custom OS partition (<code>mmcblk0p3</code>)</strong><br><span style="color:#93a3b8;font-size:12px;">512&ndash;1,985 MiB by region (ext4, mounted <code>ro</code> while driving)</span></td>
+              <td><strong>Stage&nbsp;2 rescue &amp; Custom OS slots (<code>p3</code> RO + <code>p4</code>)</strong><br><span style="color:#93a3b8;font-size:12px;"><code>p3</code> 16 MiB kernel-RO Stage&nbsp;2 + <code>p4</code> 512&ndash;1,968 MiB by region</span></td>
               <td><span class="fp-zero">Not created</span></td>
-              <td><span class="fp-rev">Symmetric A/B OS slots + <code>persist/</code></span> <span style="color:#93a3b8;font-size:12px;">(kernel LBA fence)</span></td>
+              <td><span class="fp-rev">RO Stage&nbsp;2 (<code>p3</code>) + symmetric A/B OS &amp; <code>persist/</code> (<code>p4</code>)</span> <span style="color:#93a3b8;font-size:12px;">(Patch <code>0010</code> LBA fence)</span></td>
               <td>Removed completely</td>
             </tr>
             <tr>
               <td><strong>Unused eMMC auxiliary slot (<code>boot1</code>)</strong><br><span style="color:#93a3b8;font-size:12px;">1&ndash;4 MiB hardware slot untouched by Mazda Connect</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
-              <td><span class="fp-rev"><code>MZF1</code> factory anchor + settings &amp; shader cache</span></td>
+              <td><span class="fp-rev"><code>MZB1</code> A/B control + <code>MZF1</code> factory anchor + settings</span></td>
               <td>Scrubbed to factory fill (<code>0x00</code>/<code>0xFF</code>), <code>PART=0</code></td>
             </tr>
             <tr>
@@ -2137,7 +2295,7 @@ cargo run --release --bin mzd-pack -- pack \
             <tr>
               <td><strong>Boot pointer &amp; unused flash tail</strong><br><span style="color:#93a3b8;font-size:12px;">512 B Sector 0 + 17.8 MiB empty <code>0xFE</code> space</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
-              <td><span class="fp-rev">Tiny standalone <code>mzd-boot</code> ONLY (~5.5&ndash;6 MiB)</span></td>
+              <td><span class="fp-rev">Tiny <code>77.1 KiB</code> Stage&nbsp;1 <code>mzd-boot</code> ONLY (<code>1.85 s</code> flash)</span></td>
               <td>Sector 0 restored <strong>first</strong>; tail back to <code>0xFE</code></td>
             </tr>
             <tr>
@@ -2151,7 +2309,7 @@ cargo run --release --bin mzd-pack -- pack \
       </div>
 
       <div class="callout green" style="margin-top:18px;">
-        <strong>Read the complete step-by-step guide:</strong> <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/ONBOARDING.md" target="_blank" rel="noopener"><strong><code>docs/ONBOARDING.md</code></strong></a> walks through all 4 human stories &mdash; Try from USB, ~2.0&ndash;3.0&nbsp;s cold-boot Install on <code>mmcblk0p3</code>, <strong>Hold Back</strong> recovery, and 0-byte-diff <strong>Restore Factory</strong>.
+        <strong>Deep dive &amp; step-by-step guides:</strong> Inspect our full <a href="#safety"><strong>Safety &amp; Reliability Engineering</strong></a> page (atomic <code>1.85 s</code> Stage&nbsp;1 cutover, kernel <code>0010</code> write fences, honest hardware matrix &amp; DPS-150 hard power-cut receipts), or read <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/ONBOARDING.md" target="_blank" rel="noopener"><strong><code>docs/ONBOARDING.md</code></strong></a> for all 4 human stories.
       </div>
     </section>
 
@@ -2179,7 +2337,7 @@ cargo run --release --bin mzd-pack -- pack \
       </div>
 
       <div class="callout" style="margin-top:18px;">
-        <strong>Power-cut safe at every millisecond (<code>MZD_RECOVERY/</code>):</strong> Before changing a single byte on the car, <code>mzd-boot</code> streams Mazda Connect&rsquo;s <code>p1</code> files to a SHA-256-verified <code>MZD_RECOVERY/p1-backup.tar</code> archive alongside your exact factory MBR and Sector&nbsp;0 &mdash; and <strong>never deletes <code>MZD_RECOVERY/</code> until <code>fsck.relfs</code> + committed verification pass</strong>. Updating <code>mzd-boot</code> itself uses a 3-step Stock-first overwrite (skipping flash completely if the hash already matches), and an official Mazda <code>.up</code> firmware USB always remains an ultimate fallback. Full reference: <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/MZD_BOOT_GUIDE.md" target="_blank" rel="noopener"><strong><code>docs/MZD_BOOT_GUIDE.md</code></strong></a>.
+        <strong>Power-cut safe at every millisecond (<code>MZD_RECOVERY/</code>):</strong> Before changing a single byte on the car, <code>mzd-boot</code> streams Mazda Connect&rsquo;s <code>p1</code> files to a SHA-256-verified <code>MZD_RECOVERY/p1-backup.tar</code> archive alongside your exact factory MBR and Sector&nbsp;0 &mdash; flushed synchronously to physical USB/SD flash before any internal write &mdash; and <strong>never deletes <code>MZD_RECOVERY/</code> until <code>fsck.relfs</code> + committed verification pass</strong>. See <a href="#safety"><strong>Safety &amp; Reliability</strong></a>, <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/FACTORY_RECOVERY.md" target="_blank" rel="noopener"><strong><code>docs/FACTORY_RECOVERY.md</code></strong></a>, and <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/MZD_BOOT_GUIDE.md" target="_blank" rel="noopener"><strong><code>docs/MZD_BOOT_GUIDE.md</code></strong></a>.
       </div>
     </section>
 
@@ -3130,7 +3288,443 @@ cargo run --release --bin mzd-pack -- pack \
 </div>
 
 <!-- ======================================================================
-     VIEW 3: TECHNICAL API REFERENCE (ENGINEERS & CODING AGENTS)
+     VIEW 3: SAFETY & RELIABILITY ENGINEERING
+     ====================================================================== -->
+<div id="view-safety" class="view">
+  <div class="api-shell">
+    <aside class="api-sidebar safety-sidebar">
+      <nav class="nav-group">
+        <div class="nav-label">Safety &amp; Reliability</div>
+        <a class="nav-link safety-nav-link active" href="#safety">Engineering Overview</a>
+        <a class="nav-link safety-nav-link" href="#safety-cutover">1. Atomic Sector-0 Cutover</a>
+        <a class="nav-link safety-nav-link" href="#safety-fences">2. Defense-in-Depth Fences</a>
+        <a class="nav-link safety-nav-link" href="#safety-hardware">3. Verified Hardware Matrix</a>
+        <a class="nav-link safety-nav-link" href="#safety-testing">4. Bench Power-Cut Proofs</a>
+      </nav>
+
+      <nav class="nav-group">
+        <div class="nav-label">Markdown References</div>
+        <a class="nav-link" href="https://github.com/aeharding/mzd-kit/blob/main/docs/SAFETY_AND_RELIABILITY.md" target="_blank" rel="noopener">SAFETY_AND_RELIABILITY.md &nearr;</a>
+        <a class="nav-link" href="https://github.com/aeharding/mzd-kit/blob/main/docs/FACTORY_RECOVERY.md" target="_blank" rel="noopener">FACTORY_RECOVERY.md &nearr;</a>
+        <a class="nav-link" href="https://github.com/aeharding/mzd-kit/blob/main/docs/MZD_BOOT_GUIDE.md" target="_blank" rel="noopener">MZD_BOOT_GUIDE.md &nearr;</a>
+        <a class="nav-link" href="https://github.com/aeharding/mzd-kit/blob/main/boot/docs/safety-invariants.md" target="_blank" rel="noopener">safety-invariants.md &nearr;</a>
+      </nav>
+
+      <div class="sidebar-foot">
+        Two-Stage <code>#37</code> + <code>#38</code><br>
+        20/20 CI safety gates<br>
+        Zero OEM blobs in git
+      </div>
+    </aside>
+
+    <main class="api-main">
+      <section id="safety">
+        <div class="api-back-bar">
+          <a class="api-back-link" href="#overview" data-goto-view="overview">&larr; Back to Overview</a>
+          <span>Full Markdown report: <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/SAFETY_AND_RELIABILITY.md" target="_blank" rel="noopener"><code>docs/SAFETY_AND_RELIABILITY.md</code></a></span>
+        </div>
+
+        <h1>Safety &amp; Reliability Engineering</h1>
+        <p style="font-size:15.5px;color:#cbd5e1;max-width:740px;">
+          <code>mzd-kit</code> is engineered so that <strong>a power cut at any millisecond, a crashing custom OS, or a failed update cannot brick your Gen-1 Mazda Connect head unit</strong>. Factory boot firmware, silicon fuses, Stock rootfs, and factory car settings are never overwritten &mdash; enforced across compile-time locks, Linux kernel block fences, bare-metal Stage&nbsp;1 firmware, and controlled bench power-cut fault injection.
+        </p>
+
+        <div class="safety-metrics">
+          <div class="metric">
+            <div class="metric-val green">0 B</div>
+            <div class="metric-lbl">Written to SPI-NOR, OCOTP, <code>ffx01</code> &amp; <code>p2</code></div>
+          </div>
+          <div class="metric">
+            <div class="metric-val cyan">1.85 s</div>
+            <div class="metric-lbl"><code>77.1 KiB</code> Stage&nbsp;1 flash (<code>19.2&times;</code> faster)</div>
+          </div>
+          <div class="metric">
+            <div class="metric-val green">4 / 4</div>
+            <div class="metric-lbl">Kernel <code>0010</code> RO writes blocked live</div>
+          </div>
+          <div class="metric">
+            <div class="metric-val cyan">0-byte</div>
+            <div class="metric-lbl">Diff back to bone-stock Restore Factory</div>
+          </div>
+        </div>
+
+        <div class="callout green">
+          <strong>Need recovery instructions right now?</strong> Follow the step-by-step <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/FACTORY_RECOVERY.md" target="_blank" rel="noopener"><strong><code>docs/FACTORY_RECOVERY.md</code></strong></a> guide (automatic <code>MZD_RECOVERY/</code> USB Resume, <strong>Hold Back</strong> &rarr; <strong>Restore Factory</strong>, or official Mazda <code>.up</code> reinstall &mdash; zero serial cable required).
+        </div>
+      </section>
+
+      <!-- PILLAR 1: ATOMIC 3-STEP CUTOVER -->
+      <section id="safety-cutover">
+        <h2>1. Brick-Risk Engineering &amp; Atomic 3-Step FlashFX Pro Cutover</h2>
+        <p>
+          A true brick happens when early boot firmware, hardware fuses, or factory recovery media are corrupted. <code>mzd-boot</code> <strong>never writes a single byte</strong> to Mazda&rsquo;s SPI-NOR factory bootloader chip (<code>IBS 1.68.10</code> / <code>IBC 1.68.21</code>, <code>mtd0..mtd8</code>), i.MX6Q <code>OCOTP</code> eFuses / HAB, Stock rootfs (<code>/dev/ffx01</code>), Stock kernel/initrd sectors (<code>/dev/ffx00</code> <code>1..=7,788</code>), or factory car settings (<code>mmcblk0p2</code>).
+        </p>
+
+        <div class="flash-map" aria-label="NAND /dev/ffx00 sector layout showing protected Stock kernel and tiny 77.1 KiB Stage 1 in unused tail">
+          <div class="flash-map-title">
+            <strong>NAND <code>/dev/ffx00</code> Layout (<code>22.91 MB</code> = <code>44,744</code> sectors)</strong>
+            <span><code>77.1 KiB</code> Stage&nbsp;1 flashes in <strong><code>1.85&ndash;2.06 s</code></strong> &mdash; <code>19.2&times;</code> faster than old <code>35.55 s</code> Split-TOOB</span>
+          </div>
+          <div class="flash-bar">
+            <div class="flash-seg rw">
+              <b>Sector 0 (512 B)</b>
+              <span>Atomic FlashFX CoW <code>TOOB</code> flip (last!)</span>
+            </div>
+            <div class="flash-seg ro">
+              <b>1 .. 7,788 (3.99 MiB)</b>
+              <span>Stock <code>3.0.35</code> kernel + initrd &mdash; 0 B written, SHA-256 verified</span>
+            </div>
+            <div class="flash-seg dim">
+              <b>8,192</b>
+              <span>1-sec cmdline</span>
+            </div>
+            <div class="flash-seg s1">
+              <b>8,208 .. N (77.1 KiB)</b>
+              <span>Stage&nbsp;1 U-Boot SPL (<code>MZD1</code> CRC-32)</span>
+            </div>
+            <div class="flash-seg dim">
+              <b>Remaining Tail (0xFE)</b>
+              <span>Unused erased fill + <code>&ge; 64</code>-sector IBC read-bug headroom</span>
+            </div>
+          </div>
+          <p style="margin:0;font-size:12px;color:var(--dim);">
+            Every flash passes an instruction-exact simulator of <code>IBC 1.68.21</code>&rsquo;s FlashFX reader (including the <code>0x00912af8</code> bulk-loop off-by-one bug across <code>spp &isin; {1, 2, 4, 8, 16}</code>) and stores a write-once mirrored <code>MZF1</code> factory Sector-0 anchor in <code>mmcblk0boot1</code> before touching <code>/dev/ffx00</code>.
+          </p>
+        </div>
+
+        <div class="cutover-pipeline" aria-label="Four stages of atomic /dev/ffx00 cutover">
+          <div class="cutover-step">
+            <span class="cutover-tag">Step 0 &middot; Upgrades Only</span>
+            <h4>Stock-First Revert</h4>
+            <p>Flips Sector&nbsp;0 back to the car&rsquo;s verified factory Stock <code>TOOB</code> first + <code>BLKFLSBUF</code> readback, guaranteeing Stock boots before any tail byte changes.</p>
+            <span class="cutover-foot">Power cut &rarr; Stock Mazda Connect</span>
+          </div>
+          <div class="cutover-step">
+            <span class="cutover-tag">Step 1 &middot; Stage A</span>
+            <h4>Write Unused Tail</h4>
+            <p>Writes cmdline sector <code>8,192</code> and <code>77.1 KiB</code> Stage&nbsp;1 <code>MZD1</code> at <code>8,208..N</code> (<code>1.85&ndash;2.06 s</code>) while Sector&nbsp;0 still points to unmodified Stock <code>zImage</code>.</p>
+            <span class="cutover-foot">Power cut &rarr; Stock Mazda Connect</span>
+          </div>
+          <div class="cutover-step">
+            <span class="cutover-tag">Step 2 &middot; Physical Verify</span>
+            <h4><code>BLKFLSBUF</code> SHA-256</h4>
+            <p>Calls <code>fsync</code> + Linux <code>ioctl(BLKFLSBUF)</code> to bypass page cache and re-hashes tail AND Stock <code>1..=7,788</code> straight off physical NAND. Any mismatch aborts.</p>
+            <span class="cutover-foot">Power cut &rarr; Stock Mazda Connect</span>
+          </div>
+          <div class="cutover-step atomic">
+            <span class="cutover-tag">Step 3 &middot; Stage B</span>
+            <h4>Atomic 512 B Flip</h4>
+            <p>Commits the 512&nbsp;B <code>TOOB</code> table via FlashFX Pro&rsquo;s single-sector copy-on-write FTL, then verifies Sector&nbsp;0 + Stock <code>1..=7,788</code> readback.</p>
+            <span class="cutover-foot">Pre: Stock &middot; Post: Verified Stage&nbsp;1</span>
+          </div>
+        </div>
+
+        <h3>What Happens on a Power Cut at Every Millisecond</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Operation &amp; Exact Window</th>
+                <th>Internal State on Hard Cut</th>
+                <th>Next Power-On &amp; Recovery</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Install &mdash; Pre-Write Backup</strong><br><span style="color:var(--dim);font-size:12px;"><code>0%..~30%</code> (<code>p1</code> &rarr; USB + <code>sync(2)+fsync(blkdev)</code>)</span></td>
+                <td><span class="fp-zero">0 bytes written to car</span></td>
+                <td>Boots 100% bone-stock <strong>Mazda Connect</strong>. Re-plug USB to <strong>Resume</strong> or delete <code>MZD_RECOVERY/</code> to cancel cleanly.</td>
+              </tr>
+              <tr>
+                <td><strong>Install &mdash; eMMC Split &amp; Verify</strong><br><span style="color:var(--dim);font-size:12px;"><code>~30%..~95%</code> (<code>p1</code> shrink, <code>p3</code> RO, <code>p4</code> OS, <code>fsck.relfs</code>)</span></td>
+                <td>Sector&nbsp;0 still points to Stock; <code>p2</code> untouched; verified <code>MZD_RECOVERY/</code> synced on USB</td>
+                <td>Boots factory <strong>Mazda Connect</strong>. Plug the same USB in &rarr; auto-detects <code>journal.toml</code> &rarr; <strong>Resume</strong> finishes cleanly.</td>
+              </tr>
+              <tr>
+                <td><strong>Install / Update &mdash; Stage&nbsp;A &amp; B</strong><br><span style="color:var(--dim);font-size:12px;"><code>77.1 KiB</code> tail write (<code>1.85&ndash;2.06 s</code>) &rarr; atomic <code>512 B</code> flip</span></td>
+                <td>Tail verified off NAND before Sector&nbsp;0 ever changes; FlashFX CoW commits Sector&nbsp;0 atomically</td>
+                <td>Before flip: boots Stock (<strong>Resume</strong> finishes). After flip: boots verified Stage&nbsp;1 straight into <code>p4</code> Slot&nbsp;A.</td>
+              </tr>
+              <tr>
+                <td><strong>A/B OS Swap or Update</strong><br><span style="color:var(--dim);font-size:12px;"><code>~10&ndash;25 s</code> (0 writes to <code>p1</code>, <code>p2</code>, <code>p3</code>, or <code>ffx00</code>)</span></td>
+                <td>Only inactive <code>p4</code> slot written; active slot &amp; previous <code>MZB1</code> sector intact</td>
+                <td>Boots previous working slot normally; new slot has 3-strike automatic rollback if it fails to start.</td>
+              </tr>
+              <tr>
+                <td><strong>Restore Factory</strong><br><span style="color:var(--dim);font-size:12px;">Restores Stock Sector&nbsp;0 <strong>first</strong>, then MBR/<code>p1</code>/<code>boot1</code></span></td>
+                <td>Car is already bootable into bone-stock Mazda Connect from Phase&nbsp;2 onward</td>
+                <td>Boots factory <strong>Mazda Connect</strong>; re-plugging USB runs <strong>Resume</strong> to finish full 0-byte-diff <code>p1</code> &amp; <code>boot1</code> restore.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- PILLAR 2: DEFENSE-IN-DEPTH FENCES -->
+      <section id="safety-fences">
+        <h2>2. Defense-in-Depth Write Fences (Compile-Time, Kernel &amp; Runtime)</h2>
+        <p>
+          Custom OSes have full Linux <code>root</code> freedom above the hardware boundary &mdash; yet even <code>rm -rf /</code> or a malicious root script cannot touch Mazda&rsquo;s factory storage or <code>mzd-boot</code>&rsquo;s rescue environment.
+        </p>
+
+        <div class="flash-map" aria-label="4-partition internal eMMC map showing Linux 7.3.7 Patch 0010 read-only fences">
+          <div class="flash-map-title">
+            <strong>Internal eMMC <code>MMC04G</code> 4-Partition Map (<code>3,752 MiB</code>) under Linux <code>7.3.7</code> Patch <code>0010</code></strong>
+            <span>Un-bypassable block-layer LBA fence &mdash; <code>BLKROSET(0)</code> &amp; <code>MMC_IOC_CMD</code> blocked</span>
+          </div>
+          <div class="emmc-bar">
+            <div class="flash-seg ro">
+              <b>MBR (LBA 0)</b>
+              <span>Hard-RO (<code>-EROFS</code>)</span>
+            </div>
+            <div class="flash-seg ro">
+              <b><code>p2</code> (572 MiB)</b>
+              <span>Stock <code>data_persist</code> &mdash; untouched forever</span>
+            </div>
+            <div class="flash-seg ro">
+              <b><code>p1</code> (Stock <code>relfs</code>)</b>
+              <span>Shrunk cleanly &mdash; Hard-RO (<code>-EROFS</code>)</span>
+            </div>
+            <div class="flash-seg ro">
+              <b><code>p3</code> (16 MiB)</b>
+              <span>Stage&nbsp;2 + Car&rsquo;s Stock backups &mdash; Hard-RO</span>
+            </div>
+            <div class="flash-seg rw">
+              <b><code>p4</code> (OS Sandbox)</b>
+              <span>ONLY writable user partition (A/B + <code>persist/</code>)</span>
+            </div>
+            <div class="flash-seg s1">
+              <b><code>boot1</code></b>
+              <span><code>MZB1</code>/<code>MZF1</code>/<code>GLC1</code> (<code>PART=0</code> on exit)</span>
+            </div>
+          </div>
+          <p style="margin:0;font-size:12px;color:var(--dim);">
+            <code>mmcblk0boot0</code> is locked RO, <code>mmcblk0rpmb</code> is omitted from allocation, and SPI-NOR (<code>&amp;ecspi1</code>), <code>OCOTP</code> eFuses (<code>&amp;ocotp</code>), <code>CONFIG_MTD</code>, and <code>CONFIG_NVMEM</code> do not exist in the Linux <code>7.3.7</code> kernel.
+          </p>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h4><span class="badge b-green">KERNEL PATCH 0010</span> Immutable Hardware LBA Fence</h4>
+            <p>
+              <code>0010-mmc-block-mazda-boot1-only-rw.patch</code> validates the 4-partition MBR at probe time and snapshots an immutable <code>[mazda_rw_start, mazda_rw_end)</code> + <code>partno == 4</code> hardware fence checked inside both <code>mmc_blk_mq_issue_rq</code> and <code>mmc_blk_rw_rq_prep</code>. Whenever <code>p4</code> exists, <code>p1</code>, <code>p2</code>, <strong>and <code>p3</code></strong> are unconditionally locked <code>-EROFS</code> (failing closed RO if <code>p4</code> fails validation &mdash; never unlocking <code>p3</code>). Raw <code>MMC_IOC_CMD</code> / <code>power_ro_lock</code> return <code>-EPERM</code>; <code>BLKROSET(0)</code> returns <code>-EROFS</code>.
+            </p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-cyan">STAGE 1 U-BOOT</span> Compile-Time, <code>nm</code> &amp; Runtime Locks</h4>
+            <p>
+              Mainline U-Boot <code>v2025.01</code> (<code>77.1 KiB</code> PIC, <code>ARCH_DMA_MINALIGN</code> guarded) enforces a 4-gate build audit (<code>.config</code> audit, ELF <code>nm</code> forbidden-symbol regex, <code>R_ARM_RELATIVE</code>-only PIC check, <code>&le; 96 KiB</code> cap + dual-address QEMU smoke) plus a <strong>double-fenced runtime write barrier</strong>: <code>mzb1_write_sector()</code> AND <code>drivers/mmc/mmc_write.c</code> patch <code>0003</code> compile out <code>mmc_berase</code> and reject every <code>mmc_bwrite</code> unless <code>hwpart == 2 &amp;&amp; blkcnt == 1 &amp;&amp; lba &isin; {1, 5}</code>.
+            </p>
+            <div class="lock-chips" aria-label="Disabled Stage 1 Kconfig hardware locks">
+              <span class="lock-chip off">CONFIG_NAND=n</span>
+              <span class="lock-chip off">CONFIG_SPI_FLASH=n</span>
+              <span class="lock-chip off">CONFIG_MTD=n</span>
+              <span class="lock-chip off">CONFIG_MXC_OCOTP=n</span>
+              <span class="lock-chip off">CONFIG_EXT4_WRITE=n</span>
+              <span class="lock-chip off">CONFIG_MMC_HW_PARTITIONING=n</span>
+              <span class="lock-chip ok">nm symbol gate: CLEAN</span>
+            </div>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-purple">MZB1 CONTROL BLOCK</span> Dual-Sector CRC-32 &amp; 3-Strike Rollback</h4>
+            <p>
+              512&nbsp;B packed LE struct (21 C11 <code>_Static_assert</code>s, IEEE 802.3 CRC-32, strictly monotonic <code>seq</code>) ping-ponged across <code>boot1</code> sectors <code>1</code> (<code>0x0200</code>) and <code>5</code> (<code>0x0A00</code>) &mdash; disjoint from <code>GLC1</code> (<code>0/4</code>) and <code>MZF1</code> (<code>2..3/6..7</code>). If a newly flashed <code>pending_slot</code> fails to confirm healthy <strong>3 times</strong>, Stage&nbsp;1 rolls back automatically to the previous <code>active_slot</code>; if <code>active_slot</code> also hits 3 strikes, Stage&nbsp;1 boots Stage&nbsp;2 Recovery (12&nbsp;s auto-boot to Stock Mazda Connect).
+            </p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-green">ESCAPE HATCHES</span> Hold Back, Boot Options &amp; Unbrickable <code>p3</code></h4>
+            <p>
+              Holding <strong>Back</strong> at power-on (or right after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> hard reset) is polled directly over VIP SPI (<code>0x00B3</code>/<code>0x009B</code>) with <strong>0 eMMC writes</strong> and launches Commander-only Stage&nbsp;2 straight from kernel-RO <code>p3</code>. In-OS <strong>Boot Options&hellip;</strong> (<code>CmdEnterBootMenu</code> <code>0x0169</code>) sets a one-shot <code>MZB1</code> boot-menu intent atomically. Even wiping <code>p4</code> leaves <code>p3</code> Stage&nbsp;2 and Stock Mazda Connect 100% intact.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- PILLAR 3: HONEST VERIFIED HARDWARE MATRIX & MITIGATIONS -->
+      <section id="safety-hardware">
+        <h2>3. Honest Verified Hardware Matrix &amp; Unseen-Car Mitigations</h2>
+        <p>
+          We draw a strict line between hardware proven on live silicon and variants that still require community testing.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Hardware / Firmware Layer</th>
+                <th>Bench- &amp; Car-Proven Today</th>
+                <th>Untested / Community-Validation Targets</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Vehicle &amp; Board</strong></td>
+                <td><span class="badge b-green">PROVEN</span> <strong>2016 Mazda3 NA</strong> &middot; <code>HW11</code> &middot; i.MX6Q Quad-Core</td>
+                <td><span class="badge b-amber">COMMUNITY</span> <code>HW09</code> / <code>HW10</code> board revs; Mazda6, CX-3, CX-5, CX-9, MX-5 Miata, Mazda2 / Scion iA</td>
+              </tr>
+              <tr>
+                <td><strong>Internal eMMC</strong></td>
+                <td><span class="badge b-green">PROVEN</span> <strong>Toshiba <code>MMC04G</code></strong> 4&nbsp;GB (<code>7,684,096</code> sectors, <code>21.58 MiB/s</code> DDR52)</td>
+                <td><span class="badge b-amber">COMMUNITY</span> Non-Toshiba 4&nbsp;GB eMMC silicon variants (if fitted in other years)</td>
+              </tr>
+              <tr>
+                <td><strong>SPI-NOR Bootloader</strong></td>
+                <td><span class="badge b-green">PROVEN</span> <strong><code>IBS 1.68.10</code></strong> (<code>mtd0</code>) + <strong><code>IBC 1.68.21</code></strong> (<code>mtd2/3</code>)<br><span style="color:var(--dim);font-size:12px;">Also SHA-256 bit-identical in 4A ADR <code>74.00.333A</code> <code>.up</code></span></td>
+                <td><span class="badge b-amber">FAIL-CLOSED</span> Unrecognized SPI-NOR bootloader hashes are rejected cleanly with 0 writes</td>
+              </tr>
+              <tr>
+                <td><strong>Stock Firmware &amp; Region</strong></td>
+                <td><span class="badge b-green">PROVEN</span> <strong>NA <code>74.00.324A</code></strong> (<code>~878 MiB</code> <code>p1</code>)</td>
+                <td><span class="badge b-amber">COMMUNITY</span> <strong>EU</strong> (<code>~2,437 MiB</code> <code>p1</code>), <strong>4A ADR</strong> (<code>~1,979 MiB</code> <code>p1</code>), <strong>JP</strong> trims; older <code>70.00.xxx</code> / <code>v55&ndash;v59</code> branches</td>
+              </tr>
+              <tr>
+                <td><strong>Display &amp; GMSL</strong></td>
+                <td><span class="badge b-green">PROVEN</span> <strong><code>MAX9259</code> + <code>MAX9260</code></strong> 7&Prime; <code>800&times;480</code> LVDS + <code>GPIO148</code> hardware reset</td>
+                <td><span class="badge b-amber">COMMUNITY</span> Alternate panel/touch revisions on other Gen-1 models (Gen-2 8.8&Prime;/10.25&Prime; unsupported)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Six Concrete Mitigations Engineered for Unseen Cars</h3>
+        <div class="grid-3">
+          <div class="card">
+            <h4><span class="badge b-green">01</span> Zero-Write Live-USB Try Mode</h4>
+            <p>Test display, Commander knob, audio, and backup camera straight from a FAT32 USB stick (<strong>0 bytes</strong> written internally) before ever installing.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-green">02</span> <code>O_RDONLY</code> Bootloader Allowlist</h4>
+            <p>Reads <code>mtd0</code>/<code>mtd2</code>/<code>mtd3</code> strictly read-only and aborts fail-closed if an unknown bootloader digest is encountered.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-cyan">03</span> Dynamic <code>p1</code> RelFS Shrink Sizing</h4>
+            <p>Measures live <code>/tmp/mnt/resources</code> usage per car &mdash; never hardcodes NA sizes &mdash; keeping <code>+5%</code> + <code>16 MiB</code> metadata + up to <code>256 MiB</code> update cushion.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-cyan">04</span> Car-Specific Stock Backups First</h4>
+            <p>Extracts that car&rsquo;s <em>own</em> Stock <code>zImage</code>, <code>initrd</code>, <code>cmdline</code>, MBR &amp; Sector&nbsp;0 into synced USB <code>MZD_RECOVERY/</code> and kernel-RO <code>p3:/mzd-boot/factory/</code> before any mutation.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-purple">05</span> Pure-Stock-<code>3.0.35</code> Stage&nbsp;2</h4>
+            <p>Runs install, rescue, and Restore Factory on the car&rsquo;s <em>own native</em> Stock <code>3.0.35</code> kernel &amp; OEM eMMC/FlashFX/RelFS drivers &mdash; zero Linux-7 driver mismatch risk.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-purple">06</span> 7-Stage Cryptographic USB Gate</h4>
+            <p><code>verify-consumer-stick.sh</code> audits <code>SHA256SUMS</code>, zero bench flags in TOML &amp; raw DTB, static ARMv7 ELF ABI, <code>cprxd</code> BlueZ-DBus, and IBC size caps read-only.</p>
+          </div>
+        </div>
+
+        <h3>Dynamic 4-Partition Regional Space Budgets (<code>MMC04G</code>, <code>ShrinkPolicy::default()</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Region Profile</th>
+                <th>Live Stock <code>p1</code> Used</th>
+                <th>Shrunk <code>p1</code> (Free Kept)</th>
+                <th><code>p2</code> (<code>data_persist</code>)</th>
+                <th><code>p3</code> (Stage&nbsp;2 RO)</th>
+                <th><code>p4</code> (A/B OS + <code>persist/</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>NA</strong> <code>74.00.324A</code></td>
+                <td class="num">~878 MiB</td>
+                <td class="num">1,195 MiB <span style="color:var(--green);">(+317)</span></td>
+                <td class="num">572 MiB <em>(0 B)</em></td>
+                <td class="num">16 MiB <em>(RO)</em></td>
+                <td class="num">1,968 MiB <span style="color:var(--dim);">(792/792 + 256)</span></td>
+              </tr>
+              <tr>
+                <td><strong>4A ADR</strong> <code>74.00.333A</code></td>
+                <td class="num">~1,979 MiB</td>
+                <td class="num">2,351 MiB <span style="color:var(--green);">(+373)</span></td>
+                <td class="num">572 MiB <em>(0 B)</em></td>
+                <td class="num">16 MiB <em>(RO)</em></td>
+                <td class="num">812 MiB <span style="color:var(--dim);">(302/302 + 151)</span></td>
+              </tr>
+              <tr>
+                <td><strong>EU</strong> <code>74.00.324A</code></td>
+                <td class="num">~2,437 MiB</td>
+                <td class="num">2,651 MiB <span style="color:var(--green);">(+214)</span></td>
+                <td class="num">572 MiB <em>(0 B)</em></td>
+                <td class="num">16 MiB <em>(RO)</em></td>
+                <td class="num">512 MiB <span style="color:var(--dim);">(192/192 + 89)</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- PILLAR 4: EMPIRICAL BENCH POWER-CUT TESTING RECEIPTS -->
+      <section id="safety-testing">
+        <h2>4. Empirical Bench Power-Cut Fault-Injection Testing Receipts</h2>
+        <p>
+          Every resilience claim is exercised on live Gen-1 Mazda3 silicon (<code>HW11</code>, <code>74.00.324A</code> NA, Toshiba <code>MMC04G</code>) using a programmable <strong>DPS-150</strong> power supply executing instantaneous hard <strong><code>0.000 W</code></strong> B+ cuts mid-write.
+        </p>
+
+        <h3>Real Hardware Bugs Caught &amp; Fixed Before Release</h3>
+        <div class="grid-3">
+          <div class="card">
+            <h4><span class="badge b-amber">CAUGHT &amp; FIXED</span> <code>3.0.35</code> VFAT 30&nbsp;s Flush Gap</h4>
+            <p>Hard <code>0.000 W</code> cut right after MBR write proved Stock <code>vfat</code> <code>fsync(dir_fd)</code> leaves renamed journal entries dirty for up to 30&nbsp;s. Fixed permanently via mandatory <code>sync(2) + fsync(blkdev)</code> across all 15 checkpoints (<code>440e3ae</code>).</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-amber">CAUGHT &amp; FIXED</span> Warm-Stock LVDS HDCP Snow</h4>
+            <p>Live Stock &rarr; Stage&nbsp;2 handoff uncovered Stock&rsquo;s <code>/sys/class/gpio/LVDS Powerdown/</code> alias (with a space). Fixed with post-export alias resolution, dark <code>PWDNB</code> hardware reset, <code>100 ms</code> settle, and pre-kexec MAX9259/MAX9260 HDCP-off disarm (<code>29788ad</code>, <code>2f4dd96</code>, <code>17c31ca</code>) &mdash; <strong>0&nbsp;ms snow</strong> across <strong>14/14</strong> LCD photos.</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-amber">CAUGHT &amp; FIXED</span> DMA Alignment &amp; VIP Watchdog</h4>
+            <p>Live Two-Stage bring-up caught Stage&nbsp;2 initrd DMA clobber, <code>~20 s</code> VIP watchdog timeout during USB SHA-256 checks, and missing <code>devtmpfs</code> USB nodes &mdash; permanently fixed with compile-time <code>ARCH_DMA_MINALIGN</code> invariants &amp; <code>KeepaliveWorkerToken</code> guards (<code>47e407d</code>, <code>a998297</code>, <code>beab5e6</code>, <code>17c31ca</code>).</p>
+          </div>
+        </div>
+
+        <h3>Controlled DPS-150 Hard <code>0.000 W</code> Bench Campaigns (<code>17c31ca</code> + <code>beab5e6</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Bench Campaign</th>
+                <th>Fault / Verification Applied</th>
+                <th>Measured Silicon Outcome</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Wave&nbsp;6 Phase&nbsp;1 &mdash; Direct Stage&nbsp;2 Install (<code>17c31ca</code>)</strong></td>
+                <td>Zero-manual cold-boot Stock popup (<code>T+48.72 s</code>) &rarr; direct 1-hop Pure-Stock-<code>3.0.35</code> Stage&nbsp;2 installing NA <code>877 MiB</code> <code>p1</code> + <code>p3</code> + <code>p4</code> + <code>77.11 KiB</code> Stage&nbsp;1</td>
+                <td><span class="badge b-green">PASS</span> <strong><code>5m 43.7s</code></strong> (<code>343.70 s</code>) total &middot; <strong><code>1.85 s</code></strong> Stage&nbsp;1 flash (<strong><code>19.2&times;</code></strong> faster than legacy <code>35.55 s</code>) &middot; <strong>0&nbsp;ms snow</strong> &middot; <code>verify-consumer-stick.sh</code> <strong>29/29 + 2/2 PASS</strong></td>
+              </tr>
+              <tr>
+                <td><strong>Wave&nbsp;6 Phase&nbsp;2 &mdash; Cold Boot, <code>0010</code> RO &amp; Dual-Boot Stock</strong></td>
+                <td>Real IBC cold boot, live <code>root</code> negative-write probes on MBR/<code>p1</code>/<code>p2</code>/<code>p3</code>, <code>16 s</code> hard <code>0.000 W</code> <code>p4</code> cut, <code>Boot Options&hellip;</code> &rarr; <code>&#9733;</code> &rarr; Dual-Boot Stock</td>
+                <td><span class="badge b-green">PASS</span> Stage&nbsp;1 &rarr; OS <strong><code>1.483 s</code></strong> (<code>59.5 fps</code>) &middot; <strong>4/4</strong> <code>0010</code> RO writes blocked (<code>MBR_PRE == MBR_POST</code>) &middot; <code>p4</code> <code>16 s</code> cut survived &middot; Stage&nbsp;1 &rarr; Stock <strong><code>691.64 ms</code></strong> (<code>21.58 MiB/s</code> DDR52, <code>1,184/1,184</code> files)</td>
+              </tr>
+              <tr>
+                <td><strong>Wave&nbsp;6 Phase&nbsp;3 &mdash; 7.0&nbsp;s Post-MBR Cut &rarr; Resume &rarr; Revert</strong></td>
+                <td>Hard DPS-150 <strong><code>0.000 W</code> &times; <code>16.0 s</code></strong> cut at <code>+134.62 s</code> (<strong><code>7.0 s</code></strong> into <code>p1</code> restore, inside Stock <code>vfat</code>&rsquo;s 30&nbsp;s cache window) &rarr; USB Resume &rarr; Restore Factory</td>
+                <td><span class="badge b-green">PASS</span> <code>journal.toml</code> (<code>install_mbr_patched</code>) + <code>920.5 MB</code> backup 100% intact &middot; <strong>Attempt #1 Resume PASS</strong> in <strong><code>3m 50.5s</code></strong> (<code>230.50 s</code>, <code>2.06 s</code> Stage&nbsp;1 flash, <strong>0&nbsp;ms snow</strong>) &middot; Restore Factory in <strong><code>5m 38.7s</code></strong> (<code>338.71 s</code>) &rarr; <strong><code>BONE_STOCK_FLASH_EXACT_MATCH=3/3</code></strong></td>
+              </tr>
+              <tr>
+                <td><strong>Wave 4 / 5b Earlier FI Campaigns (<code>#35</code>)</strong></td>
+                <td>Hard <code>0.000 W</code> cuts across backup, post-MBR split, and restore stages</td>
+                <td><span class="badge b-green">PASS</span> Caught &amp; fixed <code>440e3ae</code>; <strong>14/14</strong> cryptographic 0-byte-diff Restore Factory (<code>5m 48s</code> NA)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout" style="margin-top:18px;">
+          <strong>Full step-by-step recovery &amp; engineering docs:</strong> Read <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/SAFETY_AND_RELIABILITY.md" target="_blank" rel="noopener"><strong><code>docs/SAFETY_AND_RELIABILITY.md</code></strong></a> for the complete engineering report and <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/FACTORY_RECOVERY.md" target="_blank" rel="noopener"><strong><code>docs/FACTORY_RECOVERY.md</code></strong></a> for all 3 user recovery paths (including official Mazda <code>.up</code> firmware recovery).
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- ======================================================================
+     VIEW 4: TECHNICAL API REFERENCE (ENGINEERS & CODING AGENTS)
      ====================================================================== -->
 <div id="view-api" class="view">
   <div class="api-shell">
@@ -3844,12 +4438,12 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
 
         <div class="grid-2">
           <div class="card">
-            <h4><span class="badge b-cyan">TRY OR INSTALL</span> USB Try &amp; ~2.0&ndash;3.0&nbsp;s <code>mmcblk0p3</code> A/B Install</h4>
-            <p>Try from a FAT32 USB stick (zero internal writes), or install standalone <code>mzd-boot</code> + dedicated <code>ro</code> A/B slots on <code>mmcblk0p3</code> (<code>~2.0&ndash;3.0 s</code> cold boot via <code>switch_root</code>, or <code>+1&ndash;1.5 s</code> warm <code>kexec</code> for custom kernels; measured <code>~10&ndash;25 s</code> A/B swaps with 0 Mazda <code>p1</code>/NAND writes, <code>~6&ndash;7 min</code> NA first install).</p>
+            <h4><span class="badge b-cyan">TRY OR INSTALL</span> USB Try &amp; ~2.0&ndash;3.0&nbsp;s Two-Stage <code>p3</code>/<code>p4</code> Install</h4>
+            <p>Try from a FAT32 USB stick (zero internal writes), or install <code>77.1 KiB</code> Stage&nbsp;1 <code>mzd-boot</code> (<code>1.85 s</code> flash) + <code>16 MiB</code> kernel-RO Stage&nbsp;2 (<code>p3</code>) + dedicated A/B slots on <code>mmcblk0p4</code> (<code>~2.0&ndash;3.0 s</code> cold boot; measured <code>~10&ndash;25 s</code> A/B swaps with 0 Mazda <code>p1</code>/NAND writes, <code>5m 44s</code> NA first install).</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-green">PERMANENT</span> Factory Boot Chip, Fuses &amp; <code>p2</code> Locked RO</h4>
-            <p>Mazda&rsquo;s permanent factory bootloader chip (tech ref: SPI-NOR <code>mtd0..mtd8</code> / <code>ecspi1</code>), raw <code>gpmi</code> NAND, processor <code>ocotp</code> eFuses, and factory settings (<code>mmcblk0p2</code>) stay strictly read-only forever, with an immutable kernel LBA fence around <code>mmcblk0p3</code>.</p>
+            <h4><span class="badge b-green">PERMANENT</span> Factory Boot Chip, Fuses, <code>p1</code>/<code>p2</code> &amp; <code>p3</code> Locked RO</h4>
+            <p>Mazda&rsquo;s permanent factory bootloader chip (SPI-NOR <code>mtd0..mtd8</code> / <code>ecspi1</code>), raw <code>gpmi</code> NAND, processor <code>ocotp</code> eFuses, factory settings (<code>p2</code>), Stock <code>p1</code>, and <code>16 MiB</code> Stage&nbsp;2 (<code>p3</code>) stay strictly read-only forever under Patch <code>0010</code>&rsquo;s immutable LBA fence around <code>mmcblk0p4</code> (<a href="#safety"><code>#safety</code></a>).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">RECOVERY</span> Hold Back Menu, &#9733; Default &amp; Restore Factory</h4>
@@ -3862,7 +4456,7 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
         </div>
 
         <div class="callout green" style="margin-top:16px;">
-          <strong>Fail-closed by default:</strong> Unverified vehicle features (ADD HUD, experimental EQ/settings) report <code>CapabilitySupport::Unsupported</code>, and <code>0x0F00 CmdSimInject</code> is unconditionally rejected with <code>AckStatus::Unsupported</code> on real in-car <code>mzdd</code>.
+          <strong>Fail-closed by default:</strong> Unverified vehicle features (ADD HUD, experimental EQ/settings) report <code>CapabilitySupport::Unsupported</code>, and <code>0x0F00 CmdSimInject</code> is unconditionally rejected with <code>AckStatus::Unsupported</code> on real in-car <code>mzdd</code>. For the complete atomic cutover, Patch <code>0010</code> / Stage&nbsp;1 write fences, verified hardware matrix, and DPS-150 bench power-cut proofs, see <a href="#safety"><strong>Safety &amp; Reliability</strong></a>.
         </div>
       </section>
     </main>
@@ -3876,6 +4470,11 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
     '#timing': true, '#examples': true, '#ux-invariants': true, '#zero-brick': true
   };
 
+  var SAFETY_HASHES = {
+    '#safety': true, '#safety-cutover': true, '#safety-fences': true,
+    '#safety-hardware': true, '#safety-testing': true
+  };
+
   function isApiHash(h) {
     if (!h) return false;
     var key = h.toLowerCase();
@@ -3883,6 +4482,17 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
     try {
       var target = document.querySelector('#view-api ' + h);
       return Boolean(target);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isSafetyHash(h) {
+    if (!h) return false;
+    var key = h.toLowerCase();
+    if (SAFETY_HASHES[key] || key.indexOf('#safety-') === 0) return true;
+    try {
+      return Boolean(document.querySelector('#view-safety ' + h));
     } catch (_) {
       return false;
     }
@@ -3900,10 +4510,11 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
   }
 
   function setView(viewName, updateHash) {
-    var mode = (viewName === 'api' || viewName === 'capabilities') ? viewName : 'overview';
+    var mode = (viewName === 'api' || viewName === 'capabilities' || viewName === 'safety') ? viewName : 'overview';
     var views = {
       overview: document.getElementById('view-overview'),
       capabilities: document.getElementById('view-capabilities'),
+      safety: document.getElementById('view-safety'),
       api: document.getElementById('view-api')
     };
     Object.keys(views).forEach(function (k) {
@@ -3918,7 +4529,7 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
     }
     if (updateHash) {
-      var targetHash = mode === 'api' ? '#api' : (mode === 'capabilities' ? '#capabilities' : '#overview');
+      var targetHash = mode === 'api' ? '#api' : (mode === 'capabilities' ? '#capabilities' : (mode === 'safety' ? '#safety' : '#overview'));
       if (window.location.hash !== targetHash) {
         history.replaceState(null, '', targetHash);
       }
@@ -3937,6 +4548,18 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
           setTimeout(function () { el.scrollIntoView({ behavior: 'auto' }); }, 10);
         }
       } catch (_) {}
+    } else if (isSafetyHash(h)) {
+      setView('safety', false);
+      if (h && h.toLowerCase() !== '#safety') {
+        try {
+          var safeEl = document.querySelector(h);
+          if (safeEl) {
+            setTimeout(function () { safeEl.scrollIntoView({ behavior: 'auto' }); }, 10);
+          }
+        } catch (_) {}
+      } else {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
     } else if (isCapabilitiesHash(h)) {
       setView('capabilities', false);
       if (h && h.toLowerCase() !== '#capabilities') {
@@ -4213,21 +4836,27 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
     });
   });
 
-  // Scroll-spy inside API Reference view
-  var links = Array.prototype.slice.call(document.querySelectorAll('.api-sidebar .nav-link'));
-  var sections = links.map(function (a) { return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
-  window.addEventListener('scroll', function () {
-    if (!document.getElementById('view-api').classList.contains('active')) return;
-    var pos = window.scrollY + 110;
-    var current = sections[0];
-    for (var i = 0; i < sections.length; i++) {
-      if (sections[i].offsetTop <= pos) current = sections[i];
-    }
-    if (!current) return;
-    links.forEach(function (a) {
-      a.classList.toggle('active', a.getAttribute('href') === '#' + current.id);
-    });
-  }, { passive: true });
+  // Scroll-spy inside API Reference and Safety & Reliability views
+  function bindSidebarScrollSpy(viewId, linkSelector) {
+    var viewEl = document.getElementById(viewId);
+    if (!viewEl) return;
+    var navLinks = Array.prototype.slice.call(viewEl.querySelectorAll(linkSelector));
+    var navSections = navLinks.map(function (a) { return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
+    window.addEventListener('scroll', function () {
+      if (!viewEl.classList.contains('active')) return;
+      var pos = window.scrollY + 110;
+      var current = navSections[0];
+      for (var i = 0; i < navSections.length; i++) {
+        if (navSections[i].offsetTop <= pos) current = navSections[i];
+      }
+      if (!current) return;
+      navLinks.forEach(function (a) {
+        a.classList.toggle('active', a.getAttribute('href') === '#' + current.id);
+      });
+    }, { passive: true });
+  }
+  bindSidebarScrollSpy('view-api', '.api-sidebar .nav-link');
+  bindSidebarScrollSpy('view-safety', '.safety-nav-link');
 </script>
 </body>
 </html>
