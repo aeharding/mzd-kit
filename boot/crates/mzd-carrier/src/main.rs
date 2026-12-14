@@ -26,7 +26,8 @@ use mzd_carrier::flash_helper::{
 use mzd_carrier::kexec_stock::{
     DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, MAX_STOCK_CMDLINE_BYTES,
     MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_SOLO, StockKexecInputs, execute_stock_kexec,
-    extract_stock_from_toob_image, native_kexec_transport, plan_stock_kexec, read_regular_bounded,
+    execute_stock_pid1_via_module, extract_stock_from_toob_image, native_kexec_transport,
+    plan_stock_kexec, read_regular_bounded,
 };
 use mzd_carrier::manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, SafetyPolicy,
@@ -34,7 +35,10 @@ use mzd_carrier::manifest::{
 use mzd_carrier::pack::{PackOptions, discover_artifacts_optional, pack_boot_dir};
 use mzd_carrier::platform::{PlatformConfig, native_platform, read_vault_handoff_mem};
 use mzd_carrier::sha256::{Digest, Sha256};
-use mzd_carrier::stager::{GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, IbcEmuMode};
+use mzd_carrier::stager::{
+    GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, IbcEmuMode, MAX_STAGED_JUMP_MODULE_BYTES,
+    module_supports_glk2_cached, module_supports_stock_pid1, prepare_stock_pid1_stage_payload,
+};
 use mzd_carrier::vault::{
     PHYS_VAULT, VaultBundle, VaultHandoffError, VaultPackSources, VaultPackWriteOutcome,
     VaultUnpackPaths, collect_vault_bundle, unpack_bundle_to_roots, write_vault_cache_guarded,
@@ -95,7 +99,7 @@ USAGE:
   mzd-carrier vault-pack   --out <FILE> [--data-dir <DIR>] [--wifi-psk <FILE>] [--bluez-dir <DIR>] [--carplay-dir <DIR>] [--allow-empty]
   mzd-carrier vault-unpack [--phys 0x37ff2000] [--dev <PATH>] [--scrub] [--run-dir <DIR>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
   mzd-carrier bt-addr      [--index 0] [--timeout-ms 3000] [--info | [--set] <XX:XX:XX:XX:XX:XX>] [--power on|off] [--connectable on|off] [--fast-conn on|off]
-  mzd-carrier kexec-stock  (--ffx00-image <FILE> | --zimage <FILE> [--initrd <FILE>]) [--cmdline <STR> | --cmdline-file <FILE>] [--zimage-sha256 <HEX>] [--initrd-sha256 <HEX>] [--mach-type 0x0efd] [--revision 0x63000] [--mem-size-mib 1024] [--flash-helper-action <uninstall|update> [--restore-erased-fill] [--scrub-boot1] [--os-name <STR>] [--kernel <FILE> --expected-kernel-sha256 <HEX> [--initramfs <FILE> --expected-initramfs-sha256 <HEX>]] [--option-a2-bin <FILE>] [--expected-stock-sha256 <HEX>] [--stock-cmdline <STR>]] [--dry-run | --load-only]
+  mzd-carrier kexec-stock  (--ffx00-image <FILE> | --zimage <FILE> [--initrd <FILE>]) [--cmdline <STR> | --cmdline-file <FILE>] [--zimage-sha256 <HEX>] [--initrd-sha256 <HEX>] [--mach-type 0x0efd] [--revision 0x63000] [--mem-size-mib 1024] [--via-kexec-module <oc_kexec_jump.ko>] [--flash-helper-action <uninstall|update> [--restore-erased-fill] [--scrub-boot1] [--os-name <STR>] [--kernel <FILE> --expected-kernel-sha256 <HEX> [--initramfs <FILE> --expected-initramfs-sha256 <HEX>]] [--option-a2-bin <FILE>] [--expected-stock-sha256 <HEX>] [--stock-cmdline <STR>]] [--dry-run | --load-only]
 
 PLATFORM OPTIONS (dry-run / boot):
   --reverse-gpio <PATH>     Override sysfs Reverse GPIO path (default: /sys/class/gpio/Reverse/value)
@@ -1079,6 +1083,8 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     let mut mem_size_mib: u32 = 1024;
     let mut dry_run_only = false;
     let mut load_only = false;
+    let mut via_kexec_module: Option<PathBuf> = None;
+    let mut quiesce_mount: Option<PathBuf> = None;
     let mut reverse_gpio: Option<PathBuf> = None;
     let mut reverse_active_low = false; // Linux 7 raw gpio43 is active-HIGH by default
     let mut explicit_reverse_polarity = false;
@@ -1242,6 +1248,13 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 "--load-only" => {
                     load_only = true;
                 }
+                "--via-kexec-module" => {
+                    via_kexec_module =
+                        Some(PathBuf::from(next_val(args, &mut i, "--via-kexec-module")?));
+                }
+                "--quiesce-mount" => {
+                    quiesce_mount = Some(PathBuf::from(next_val(args, &mut i, "--quiesce-mount")?));
+                }
                 other => return Err(format!("unknown argument `{other}`")),
             }
             Ok(())
@@ -1255,6 +1268,12 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
 
     if dry_run_only && load_only {
         eprintln!("KEXEC_STOCK_FAIL: `--dry-run` and `--load-only` are mutually exclusive");
+        return 1;
+    }
+    if via_kexec_module.is_some() && load_only {
+        eprintln!(
+            "KEXEC_STOCK_FAIL: `--via-kexec-module` cannot be combined with `--load-only` (oc_kexec_jump.ko executes immediately)"
+        );
         return 1;
     }
     if flash_helper_action.is_none() {
@@ -1626,9 +1645,46 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
         }
     };
 
+    let via_module_bytes = if let Some(ref ko_path) = via_kexec_module {
+        let bytes = match read_regular_bounded(ko_path, MAX_STAGED_JUMP_MODULE_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "KEXEC_STOCK_FAIL: read --via-kexec-module {}: {e}",
+                    ko_path.display()
+                );
+                return 11;
+            }
+        };
+        if !module_supports_glk2_cached(&bytes) || !module_supports_stock_pid1(&bytes) {
+            eprintln!(
+                "KEXEC_STOCK_FAIL: {} lacks required glkx_abi=v2_cached / glkx_stock_pid1=1 ABI markers",
+                ko_path.display()
+            );
+            return 11;
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+
     if dry_run_only {
+        let sp1h_note = if via_module_bytes.is_some() {
+            match prepare_stock_pid1_stage_payload(&plan) {
+                Ok((sp_plan, sp_prep)) => format!(
+                    " via_kexec_module=glkx_stock_pid1 sp1h_payload_bytes={} sp1h_fnv1a=0x{:08x}",
+                    sp_plan.payload_aligned_bytes, sp_prep.fnv1a
+                ),
+                Err(e) => {
+                    eprintln!("KEXEC_STOCK_FAIL: prepare SP1H payload: {e}");
+                    return 11;
+                }
+            }
+        } else {
+            String::new()
+        };
         println!(
-            "KEXEC_STOCK_DRY_RUN: entry=0x{:08x} mach_type=0x{:04x} atags=0x{:08x} zimage=0x{:08x} segments={} zimage_sha256={}{}{}",
+            "KEXEC_STOCK_DRY_RUN: entry=0x{:08x} mach_type=0x{:04x} atags=0x{:08x} zimage=0x{:08x} segments={} zimage_sha256={}{}{}{}",
             plan.entry_phys,
             plan.mach_type,
             plan.atags_phys,
@@ -1644,7 +1700,8 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                     " flash_helper_action={a} overlay_bytes={}",
                     helper_overlay_bytes.unwrap_or(0)
                 ))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            sp1h_note
         );
         for seg in &plan.segments {
             println!(
@@ -1659,7 +1716,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     }
 
     // Strictly stop and join the VIP SPI keepalive thread (flushing a final `0x0030` heartbeat
-    // and closing `/dev/spidev1.0`) BEFORE `SYS_kexec_load` / `reboot(LINUX_REBOOT_CMD_KEXEC)`.
+    // and closing `/dev/spidev1.0`) BEFORE `SYS_kexec_load` / `SYS_init_module` jump.
     if let Some(guard) = vip_guard {
         let stats = guard.stop_and_join();
         println!(
@@ -1672,6 +1729,34 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
             stats.wdi_kicks,
             stats.cs_change
         );
+    }
+
+    if let Some(ref ko_bytes) = via_module_bytes {
+        let mut cfg = PlatformConfig::default();
+        if let Some(ref qm) = quiesce_mount {
+            cfg.quiesce_mount_path = qm.clone();
+        }
+        let mut plat = native_platform(cfg);
+        return match execute_stock_pid1_via_module(&plan, ko_bytes, plat.as_mut()) {
+            Ok(summary) => {
+                println!(
+                    "KEXEC_STOCK_OK: mode=glkx_stock_pid1 mach_type=0x{:04x} payload_bytes={} fnv1a=0x{:08x} zimage_sha256={}{}",
+                    plan.mach_type,
+                    summary.payload_aligned_bytes,
+                    summary.fnv1a,
+                    plan.zimage_sha256,
+                    flash_helper_action
+                        .as_deref()
+                        .map(|a| format!(" flash_helper_action={a}"))
+                        .unwrap_or_default()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("KEXEC_STOCK_FAIL: {e}");
+                15
+            }
+        };
     }
 
     let mut transport = native_kexec_transport();

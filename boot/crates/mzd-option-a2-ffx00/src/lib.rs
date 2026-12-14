@@ -23,7 +23,6 @@
 pub mod blkpg;
 pub mod cpio;
 pub mod fb_progress;
-pub mod fb_progress_font;
 pub mod mzf1;
 pub mod path_a;
 pub mod pid1_helper;

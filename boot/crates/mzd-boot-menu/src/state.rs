@@ -198,7 +198,10 @@ impl CompleteKind {
         if media_removed {
             "Drive removed. Press OK to restart."
         } else {
-            "Remove the USB drive, then press OK to restart."
+            match self {
+                Self::Install => "Remove the USB drive, then press OK to restart.",
+                Self::Restore => "Remove the USB/SD drive, then press OK to restart.",
+            }
         }
     }
 }

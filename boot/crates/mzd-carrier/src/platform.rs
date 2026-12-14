@@ -17,9 +17,9 @@
 use crate::manifest::EscapeHatch;
 use crate::sha256::{Digest, Sha256};
 use crate::stager::{
-    AlignedStagePayload, IbcEmuMode, MockStagingRegion, PHYS_TRAMP, PreparedCachedPayload,
-    StagedPayloadPlan, StagedSummary, clear_handoff_header, resolve_glk2_flags,
-    write_glk2_handoff_header_with_flags,
+    AlignedStagePayload, GLKX_FLAG_STOCK_PID1, IbcEmuMode, MockStagingRegion, PHYS_TRAMP,
+    PreparedCachedPayload, StagedPayloadPlan, StagedSummary, clear_handoff_header,
+    resolve_glk2_flags, write_glk2_handoff_header_with_flags,
 };
 #[cfg(target_os = "linux")]
 use crate::stager::{HDR_MAP_BYTES, StagingRegion, USER_VADDR_LIMIT_32};
@@ -1693,7 +1693,18 @@ impl ChainloadPlatform for LinuxPlatform {
             HDR_MAP_BYTES,
         )?;
         self.staged_in_ram = true;
-        let flags = resolve_glk2_flags(prepared.in_place_boot, self.cfg.ibc_emu_mode);
+        if prepared.stock_pid1 && self.cfg.ibc_emu_mode.is_enabled() {
+            clear_handoff_header(&mut mapped);
+            self.staged_in_ram = false;
+            return Err(PlatformError::KernelStaging(
+                "GLKX_FLAG_STOCK_PID1 is mutually exclusive with IBC emulation".to_string(),
+            ));
+        }
+        let flags = if prepared.stock_pid1 {
+            GLKX_FLAG_STOCK_PID1
+        } else {
+            resolve_glk2_flags(prepared.in_place_boot, self.cfg.ibc_emu_mode)
+        };
         let summary = write_glk2_handoff_header_with_flags(
             &mut mapped,
             plan,
@@ -2409,7 +2420,16 @@ impl ChainloadPlatform for MockPlatform {
         // Only map header pages (8 KiB), never full payload DDR3!
         let mut region = MockStagingRegion::for_header();
         let synthetic_vaddr: u32 = 0x1000_4000;
-        let flags = resolve_glk2_flags(prepared.in_place_boot, self.ibc_emu_mode);
+        if prepared.stock_pid1 && self.ibc_emu_mode.is_enabled() {
+            return Err(PlatformError::KernelStaging(
+                "GLKX_FLAG_STOCK_PID1 is mutually exclusive with IBC emulation".to_string(),
+            ));
+        }
+        let flags = if prepared.stock_pid1 {
+            GLKX_FLAG_STOCK_PID1
+        } else {
+            resolve_glk2_flags(prepared.in_place_boot, self.ibc_emu_mode)
+        };
         let summary = write_glk2_handoff_header_with_flags(
             &mut region,
             plan,

@@ -63,10 +63,21 @@ typedef void (*setup_mm_fn)(char mode);
 #define GLKX_FLAG_INPLACE_BOOT  0x00000001u /* Jump directly to 0x38000000 (0 ms copy) */
 #define GLKX_FLAG_IBC_EMU       0x00000002u /* Gate 2A: emulate IBC 1.68.21 @ 0x10008000 + ATAGS + SCTLR */
 #define GLKX_FLAG_IBC_COLD_GPIO 0x00000004u /* Gate 2A: also reset Stock-vs-IBC diff GPIOs (requires IBC_EMU) */
-#define GLKX_FLAGS_ALLOWED      (GLKX_FLAG_INPLACE_BOOT | GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO)
+#define GLKX_FLAG_STOCK_PID1    0x00000008u /* Stage 2 (#37): direct Stock 3.0.35 -> Stock 3.0.35 PID-1 jump */
+#define GLKX_FLAGS_ALLOWED \
+    (GLKX_FLAG_INPLACE_BOOT | GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO | GLKX_FLAG_STOCK_PID1)
 #define ZIMAGE_MAGIC            0x016f2818u
+#define SP1H_MAGIC              0x53503148u /* "SP1H" Stock PID-1 Page-0 handoff descriptor */
+#define SP1H_HDR_XOR_MASK       0x5a5aa5a5u
+#define SP1H_ATAGS_OFF          0x0100u
+#define SP1H_MAX_ATAGS_BYTES    0x0f00u
+#define SP1H_ZIMAGE_OFF         0x1000u
+#define ATAG_CORE_MAGIC         0x54410001u
 #define MAX_PAYLOAD             (64u * 1024u * 1024u)
 #define MAX_IBC_EMU_PAYLOAD     (32u * 1024u * 1024u) /* 0x10008000 + 32 MiB << 0x37ff0000 */
+#define MAX_STOCK_PID1_PAYLOAD  (40u * 1024u * 1024u) /* 4 KiB SP1H/ATAGS + <=8 MiB zImage + <=32 MiB initrd */
+#define MAX_STOCK_ZIMAGE_BYTES  (0x10800000u - 0x10008000u)
+#define MAX_STOCK_INITRD_BYTES  (32u * 1024u * 1024u)
 #define USER_VADDR_LIMIT        0x7f000000u /* VMSPLIT_2G strict userspace ceiling */
 #define L1_CHUNK_BYTES          (32u * 1024u) /* Fits inside Cortex-A9 32 KiB L1 D-cache */
 
@@ -139,11 +150,15 @@ int init_module(void) {
     uint32_t expect_check =
         magic ^ pay_sz ^ expect_hash ^ zmagic_hdr ^ user_vaddr ^ flags ^ caller_pid ^
         GLK2_HDR_XOR_MASK;
+    int want_stock_pid1 = (flags & GLKX_FLAG_STOCK_PID1) != 0u;
     int bad_flags = ((flags & ~GLKX_FLAGS_ALLOWED) != 0u) ||
                     (((flags & GLKX_FLAG_INPLACE_BOOT) != 0u) && ((flags & GLKX_FLAG_IBC_EMU) != 0u)) ||
-                    (((flags & GLKX_FLAG_IBC_COLD_GPIO) != 0u) && ((flags & GLKX_FLAG_IBC_EMU) == 0u));
+                    (((flags & GLKX_FLAG_IBC_COLD_GPIO) != 0u) && ((flags & GLKX_FLAG_IBC_EMU) == 0u)) ||
+                    (want_stock_pid1 && (flags != GLKX_FLAG_STOCK_PID1));
     int bad_ibc_size = ((flags & GLKX_FLAG_IBC_EMU) != 0u) && (pay_aligned > MAX_IBC_EMU_PAYLOAD);
-    if (hdr_check != expect_check || bad_flags || bad_ibc_size ||
+    int bad_sp1_size = want_stock_pid1 &&
+                       (pay_aligned < (SP1H_ZIMAGE_OFF + 48u) || pay_aligned > MAX_STOCK_PID1_PAYLOAD);
+    if (hdr_check != expect_check || bad_flags || bad_ibc_size || bad_sp1_size ||
         user_vaddr == 0u || (user_vaddr & 3u) != 0u || user_vaddr >= USER_VADDR_LIMIT ||
         pay_aligned > (USER_VADDR_LIMIT - user_vaddr)) {
         KSYM_PRINTK(
@@ -204,15 +219,6 @@ int init_module(void) {
         off += chunk;
     }
 
-    uint32_t staged_zmagic = ((const uint32_t *)(const void *)stage_cached)[0x24u / 4u];
-    if (staged_zmagic != ZIMAGE_MAGIC) {
-        KSYM_PRINTK("oc_kexec_jump: cached DDR3 zImage magic mismatch 0x%08x\n", staged_zmagic);
-        hdr[0] = 0u;
-        __asm__ volatile("dsb" ::: "memory");
-        KSYM_IOUNMAP(stage_cached);
-        KSYM_IOUNMAP(tramp_page);
-        return -5;
-    }
     if (hash != expect_hash) {
         KSYM_PRINTK("oc_kexec_jump: cached DDR3 checksum mismatch got=0x%08x exp=0x%08x\n",
                     hash, expect_hash);
@@ -221,6 +227,68 @@ int init_module(void) {
         KSYM_IOUNMAP(stage_cached);
         KSYM_IOUNMAP(tramp_page);
         return -5;
+    }
+
+    const uint32_t *stage_words = (const uint32_t *)(const void *)stage_cached;
+    if (want_stock_pid1) {
+        uint32_t sp_magic = stage_words[0];
+        uint32_t sp_zoff = stage_words[1];
+        uint32_t sp_zlen = stage_words[2];
+        uint32_t sp_ioff = stage_words[3];
+        uint32_t sp_ilen = stage_words[4];
+        uint32_t sp_alen = stage_words[5];
+        uint32_t sp_mach = stage_words[6];
+        uint32_t sp_chk = stage_words[7];
+        uint32_t sp_exp_chk =
+            sp_magic ^ sp_zoff ^ sp_zlen ^ sp_ioff ^ sp_ilen ^ sp_alen ^ sp_mach ^
+            SP1H_HDR_XOR_MASK;
+
+        int bad_sp1 =
+            (sp_magic != SP1H_MAGIC) || (sp_chk != sp_exp_chk) ||
+            (sp_zoff != SP1H_ZIMAGE_OFF) ||
+            ((sp_zlen & 31u) != 0u) || (sp_zlen < 48u) ||
+            (sp_zlen > MAX_STOCK_ZIMAGE_BYTES) ||
+            (sp_zlen > (pay_aligned - sp_zoff)) ||
+            ((sp_ioff & 31u) != 0u) || ((sp_ilen & 31u) != 0u) ||
+            (sp_ilen > MAX_STOCK_INITRD_BYTES) ||
+            (sp_ilen == 0u && sp_ioff != 0u) ||
+            (sp_ilen != 0u &&
+             (sp_ioff < (sp_zoff + sp_zlen) || sp_ioff > pay_aligned ||
+              sp_ilen > (pay_aligned - sp_ioff))) ||
+            ((sp_alen & 3u) != 0u) || (sp_alen < 8u) || (sp_alen > SP1H_MAX_ATAGS_BYTES) ||
+            (sp_mach == 0u);
+        if (!bad_sp1) {
+            uint32_t atag_sz0 = stage_words[SP1H_ATAGS_OFF / 4u];
+            uint32_t atag_tag0 = stage_words[(SP1H_ATAGS_OFF + 4u) / 4u];
+            uint32_t atag_end0 = stage_words[(SP1H_ATAGS_OFF + sp_alen - 8u) / 4u];
+            uint32_t atag_end1 = stage_words[(SP1H_ATAGS_OFF + sp_alen - 4u) / 4u];
+            uint32_t staged_zmagic = stage_words[(sp_zoff + 0x24u) / 4u];
+            if (atag_sz0 != 5u || atag_tag0 != ATAG_CORE_MAGIC ||
+                atag_end0 != 0u || atag_end1 != 0u ||
+                staged_zmagic != ZIMAGE_MAGIC) {
+                bad_sp1 = 1;
+            }
+        }
+        if (bad_sp1) {
+            KSYM_PRINTK(
+                "oc_kexec_jump: bad SP1H hdr magic=0x%08x zoff=0x%x zlen=%u ioff=0x%x ilen=%u alen=%u mach=0x%x\n",
+                sp_magic, sp_zoff, sp_zlen, sp_ioff, sp_ilen, sp_alen, sp_mach);
+            hdr[0] = 0u;
+            __asm__ volatile("dsb" ::: "memory");
+            KSYM_IOUNMAP(stage_cached);
+            KSYM_IOUNMAP(tramp_page);
+            return -22;
+        }
+    } else {
+        uint32_t staged_zmagic = stage_words[0x24u / 4u];
+        if (staged_zmagic != ZIMAGE_MAGIC) {
+            KSYM_PRINTK("oc_kexec_jump: cached DDR3 zImage magic mismatch 0x%08x\n", staged_zmagic);
+            hdr[0] = 0u;
+            __asm__ volatile("dsb" ::: "memory");
+            KSYM_IOUNMAP(stage_cached);
+            KSYM_IOUNMAP(tramp_page);
+            return -5;
+        }
     }
 
     /* Unmap vmalloc window before mapping MMIO; dirty WB lines for 0x38000000+ remain
@@ -357,13 +425,18 @@ int init_module(void) {
                 if ((src[0] & pu_rst) == 0u) break;
             }
 
-            gpc[0x260 / 4] |= 1u;
-            gpc[0x000 / 4] |= 1u;
-            __asm__ volatile("dsb" ::: "memory");
-            for (volatile unsigned i = 0; i < 200000u; ++i) {
-                if ((gpc[0x000 / 4] & 1u) == 0u) break;
+            /* For Linux 7 handoffs, power-gate VDDPU down cleanly via GPC PGC.
+             * For Stock 3.0.35 PID-1 handoffs, leave VDDPU ON (matching IBC/kexec_stock_shim.S)
+             * after asserting the GPU/VPU/VG SRC resets so Stock 3.0.35 probes cleanly. */
+            if (!want_stock_pid1) {
+                gpc[0x260 / 4] |= 1u;
+                gpc[0x000 / 4] |= 1u;
+                __asm__ volatile("dsb" ::: "memory");
+                for (volatile unsigned i = 0; i < 200000u; ++i) {
+                    if ((gpc[0x000 / 4] & 1u) == 0u) break;
+                }
+                for (volatile unsigned i = 0; i < 50000u; ++i) {}
             }
-            for (volatile unsigned i = 0; i < 50000u; ++i) {}
         }
         uart2_putc_mapped(uart2, 'Q');
     }
@@ -407,7 +480,9 @@ int init_module(void) {
 
     uint32_t jump_dst = (flags & GLKX_FLAG_INPLACE_BOOT)
         ? PHYS_STAGING
-        : ((flags & GLKX_FLAG_IBC_EMU) ? PHYS_IBC_ZIMAGE : PHYS_ZIMAGE);
+        : (((flags & (GLKX_FLAG_IBC_EMU | GLKX_FLAG_STOCK_PID1)) != 0u)
+               ? PHYS_IBC_ZIMAGE
+               : PHYS_ZIMAGE);
     register uint32_t r0 __asm__("r0") = PHYS_STAGING;
     register uint32_t r1 __asm__("r1") = jump_dst;
     register uint32_t r2 __asm__("r2") = pay_aligned;
@@ -457,3 +532,5 @@ __attribute__((section(".modinfo"), used))
 static const char modinfo_glkx_ibc_emu[] = "glkx_ibc_emu=1";
 __attribute__((section(".modinfo"), used))
 static const char modinfo_glkx_dtb_r2[] = "glkx_dtb_r2=1";
+__attribute__((section(".modinfo"), used))
+static const char modinfo_glkx_stock_pid1[] = "glkx_stock_pid1=1";

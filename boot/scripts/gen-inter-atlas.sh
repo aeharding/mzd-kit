@@ -216,8 +216,8 @@ static int emit_file(FT_Library lib, const char *out_path, const StrikeSpec *spe
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5) {
-        fprintf(stderr, "usage: %s <Inter-Regular.ttf> <Inter-Bold.ttf> <menu_out.rs> <pid1_out.rs>\n", argv[0]);
+    if (argc != 4) {
+        fprintf(stderr, "usage: %s <Inter-Regular.ttf> <Inter-Bold.ttf> <menu_out.rs>\n", argv[0]);
         return 2;
     }
     FT_Library lib;
@@ -235,16 +235,8 @@ int main(int argc, char **argv) {
         {"INTER_BOLD_26", argv[2], 26},
         {"INTER_BOLD_28", argv[2], 28},
     };
-    const StrikeSpec pid1_specs[] = {
-        {"INTER_REG_22",  argv[1], 22},
-        {"INTER_BOLD_22", argv[2], 22},
-        {"INTER_BOLD_28", argv[2], 28},
-    };
 
     int rc = emit_file(lib, argv[3], menu_specs, (int)(sizeof(menu_specs) / sizeof(menu_specs[0])));
-    if (rc == 0) {
-        rc = emit_file(lib, argv[4], pid1_specs, (int)(sizeof(pid1_specs) / sizeof(pid1_specs[0])));
-    }
     FT_Done_FreeType(lib);
     return rc;
 }
@@ -257,5 +249,4 @@ mkdir -p "${ROOT_DIR}/boot/crates/mzd-boot-menu/src"
 "${TMP_DIR}/gen" \
   "${FONT_REG}" \
   "${FONT_BOLD}" \
-  "${ROOT_DIR}/boot/crates/mzd-boot-menu/src/font_inter.rs" \
-  "${ROOT_DIR}/boot/crates/mzd-option-a2-ffx00/src/fb_progress_font.rs"
+  "${ROOT_DIR}/boot/crates/mzd-boot-menu/src/font_inter.rs"

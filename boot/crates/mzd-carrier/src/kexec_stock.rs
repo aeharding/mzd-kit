@@ -1006,6 +1006,68 @@ pub fn execute_stock_kexec(
     Ok(())
 }
 
+/// Execute a validated [`KexecStockPlan`] directly from Stock Linux `3.0.35` (`CONFIG_KEXEC=n`)
+/// via `oc_kexec_jump.ko` (`GLKX_FLAG_STOCK_PID1` + Page-0 `"SP1H"` handoff) with zero Linux `7`
+/// hop in between.
+///
+/// Enforces fail-closed `.modinfo` capability verification (`glkx_abi=v2_cached` +
+/// `glkx_stock_pid1=1`), storage quiesce, LVDS PWM=0 blanking (on Linux), and automatic `GLK2`
+/// header scrubbing + RW mount restore if `SYS_init_module` returns an error.
+pub fn execute_stock_pid1_via_module(
+    plan: &KexecStockPlan,
+    module_bytes: &[u8],
+    platform: &mut dyn crate::platform::ChainloadPlatform,
+) -> Result<crate::stager::StagedSummary, KexecStockError> {
+    validate_kexec_segments(&plan.segments)?;
+    if !crate::stager::module_supports_glk2_cached(module_bytes)
+        || !crate::stager::module_supports_stock_pid1(module_bytes)
+    {
+        return Err(KexecStockError::InvalidInput(
+            "oc_kexec_jump.ko lacks required glkx_abi=v2_cached / glkx_stock_pid1=1 ABI markers"
+                .to_string(),
+        ));
+    }
+    let (staged_plan, prepared) = crate::stager::prepare_stock_pid1_stage_payload(plan)
+        .map_err(|e| KexecStockError::InvalidInput(format!("prepare SP1H payload: {e}")))?;
+
+    platform
+        .quiesce_storage()
+        .map_err(|e| KexecStockError::Syscall(format!("quiesce storage: {e}")))?;
+
+    let summary = match platform.stage_kernel_cached_v2(prepared, &staged_plan) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = platform.clear_staged_kernel();
+            let _ = platform.restore_storage();
+            return Err(KexecStockError::Syscall(format!(
+                "stage GLKX_FLAG_STOCK_PID1 header: {e}"
+            )));
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    blank_lvds_backlight_best_effort();
+
+    let empty_path = Path::new("");
+    let req = crate::platform::KexecRequest {
+        module_bytes,
+        module_path: empty_path,
+        kernel_path: empty_path,
+        dtb_path: empty_path,
+        initramfs_path: None,
+        cmdline: None,
+        module_params: "",
+    };
+    if let Err(e) = platform.kexec_load_module(&req) {
+        let _ = platform.clear_staged_kernel();
+        let _ = platform.restore_storage();
+        return Err(KexecStockError::Syscall(format!(
+            "oc_kexec_jump.ko GLKX_FLAG_STOCK_PID1 load failed: {e}"
+        )));
+    }
+    Ok(summary)
+}
+
 /// Native Linux `SYS_kexec_load` + `SYS_reboot(LINUX_REBOOT_CMD_KEXEC)` transport.
 #[cfg(target_os = "linux")]
 pub struct LinuxKexecTransport;

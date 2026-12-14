@@ -1093,7 +1093,6 @@ for safe_boot_src in \
   "boot/crates/mzd-boot-menu/src/state.rs" \
   "boot/crates/mzd-boot-menu/src/render.rs" \
   "boot/crates/mzd-boot-cli/src/main.rs" \
-  "boot/crates/mzd-option-a2-ffx00/src/fb_progress_font.rs" \
   "boot/crates/mzd-option-a2-ffx00/src/tar_stream.rs"; do
   if ! grep -Fq '#![forbid(unsafe_code)]' "${ROOT_DIR}/${safe_boot_src}"; then
     fail "Layer-0 module ${safe_boot_src} missing mandatory #![forbid(unsafe_code)]"

@@ -59,9 +59,13 @@ pub const GLKX_FLAG_IBC_EMU: u32 = 0x0000_0002;
 /// `DO_CODEC_RESET=0`, `DO_LVDS_PWRDWN=0`, `DI_ACC_SENSE=out 0`, `DO_BT_EN=0`, `DO_WDI=0`,
 /// `DO_WDI_DISABLE=1`; requires `GLKX_FLAG_IBC_EMU`).
 pub const GLKX_FLAG_IBC_COLD_GPIO: u32 = 0x0000_0004;
+/// `GLK2` header flag (bit 3): Stage 2 (#37) direct Stock `3.0.35` -> Stock `3.0.35` PID-1 jump
+/// via a Page-0 `"SP1H"` descriptor + pre-built ATAGS + Stock `zImage` + optional Stage 2 `initrd`.
+/// Mutually exclusive with `INPLACE_BOOT`, `IBC_EMU`, and `IBC_COLD_GPIO`.
+pub const GLKX_FLAG_STOCK_PID1: u32 = 0x0000_0008;
 /// Union of all valid `GLK2` descriptor flag bits accepted by `oc_kexec_jump.ko`.
 pub const GLKX_FLAGS_ALLOWED: u32 =
-    GLKX_FLAG_INPLACE_BOOT | GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO;
+    GLKX_FLAG_INPLACE_BOOT | GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO | GLKX_FLAG_STOCK_PID1;
 /// `.modinfo` capability marker embedded in `oc_kexec_jump.ko` when `GLK2` cached staging is supported.
 pub const GLKX_V2_ABI_MARKER: &[u8] = b"glkx_abi=v2_cached\0";
 /// `.modinfo` capability marker embedded in `oc_kexec_jump.ko` when `GLKX_FLAG_IBC_EMU` is supported.
@@ -70,9 +74,24 @@ pub const GLKX_IBC_EMU_ABI_MARKER: &[u8] = b"glkx_ibc_emu=1\0";
 /// `r2 = appended_dtb_phys` (skipping stale Stock `0x10000100` ATAG fallback on
 /// `CONFIG_ARM_ATAG_DTB_COMPAT=y` kernels).
 pub const GLKX_DTB_R2_ABI_MARKER: &[u8] = b"glkx_dtb_r2=1\0";
+/// `.modinfo` capability marker embedded in `oc_kexec_jump.ko` when `GLKX_FLAG_STOCK_PID1` is supported.
+pub const GLKX_STOCK_PID1_ABI_MARKER: &[u8] = b"glkx_stock_pid1=1\0";
+/// Page-0 `"SP1H"` descriptor magic inside `GLKX_FLAG_STOCK_PID1` payloads (`0x53503148`).
+pub const SP1H_MAGIC: u32 = 0x5350_3148;
+/// XOR mask mixed into `sp1h[7]` matching `oc_kexec_jump.c`.
+pub const SP1H_HDR_XOR_MASK: u32 = 0x5a5a_a5a5;
+/// Byte offset of pre-built ATAGS inside the `SP1H` Page-0 header (`0x0100`).
+pub const SP1H_ATAGS_OFF: usize = 0x0100;
+/// Maximum ATAGS byte length inside the `SP1H` Page-0 header (`3,840 B`).
+pub const SP1H_MAX_ATAGS_BYTES: usize = 0x0f00;
+/// Fixed 4 KiB offset of Stock `3.0.35` `zImage` inside a `GLKX_FLAG_STOCK_PID1` payload (`0x1000`).
+pub const SP1H_ZIMAGE_OFF: usize = 0x1000;
 /// Maximum staged payload size permitted in `GLKX_FLAG_IBC_EMU` mode (`32 MiB`, keeping
 /// `0x10008000 + size << 0x37ff0000` trampoline!).
 pub const MAX_IBC_EMU_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum staged payload size permitted in `GLKX_FLAG_STOCK_PID1` mode (`40 MiB`:
+/// `4 KiB` SP1H/ATAGS + `<= 8 MiB` Stock `zImage` + `<= 32 MiB` Stock/Stage 2 `initrd`).
+pub const MAX_STOCK_PID1_PAYLOAD_BYTES: usize = 40 * 1024 * 1024;
 /// Authoritative DTB boolean property under `/chosen` advertising zero-copy `0x38000000` zImage boot.
 pub const DTB_INPLACE_ZRELADDR_PROP: &str = "greenlight,inplace-zreladdr";
 /// Strict Stock Linux 3.0.35 `VMSPLIT_2G` userspace virtual address ceiling (`0x7f000000`).
@@ -347,6 +366,14 @@ pub fn module_supports_glk2_dtb_r2(module_bytes: &[u8]) -> bool {
         .any(|w| w == GLKX_DTB_R2_ABI_MARKER)
 }
 
+/// Return `true` iff `module_bytes` advertises `glkx_stock_pid1=1\0` in `.modinfo` (supports
+/// direct Stock `3.0.35` -> Stock `3.0.35` PID-1 handoff via `GLKX_FLAG_STOCK_PID1` + `SP1H`).
+pub fn module_supports_stock_pid1(module_bytes: &[u8]) -> bool {
+    module_bytes
+        .windows(GLKX_STOCK_PID1_ABI_MARKER.len())
+        .any(|w| w == GLKX_STOCK_PID1_ABI_MARKER)
+}
+
 /// Resolve the exact `GLK2` `hdr[5]` flags word from DTB in-place support and opt-in `IbcEmuMode`.
 ///
 /// When `ibc_emu` is enabled, `GLKX_FLAG_INPLACE_BOOT` is strictly cleared (mutually exclusive:
@@ -378,11 +405,26 @@ pub fn validate_glk2_flags(flags: u32, payload_aligned_bytes: usize) -> Result<(
             "GLKX_FLAG_IBC_COLD_GPIO requires GLKX_FLAG_IBC_EMU".to_string(),
         ));
     }
+    if (flags & GLKX_FLAG_STOCK_PID1) != 0 && flags != GLKX_FLAG_STOCK_PID1 {
+        return Err(StageError::IntegrityMismatch(
+            "GLKX_FLAG_STOCK_PID1 is mutually exclusive with INPLACE_BOOT and IBC_EMU flags"
+                .to_string(),
+        ));
+    }
     if (flags & GLKX_FLAG_IBC_EMU) != 0 && payload_aligned_bytes > MAX_IBC_EMU_PAYLOAD_BYTES {
         return Err(StageError::InvalidSize {
             payload_bytes: payload_aligned_bytes as u64,
             min: MIN_STAGED_PAYLOAD_BYTES,
             max: MAX_IBC_EMU_PAYLOAD_BYTES,
+        });
+    }
+    if (flags & GLKX_FLAG_STOCK_PID1) != 0
+        && !(SP1H_ZIMAGE_OFF + 48..=MAX_STOCK_PID1_PAYLOAD_BYTES).contains(&payload_aligned_bytes)
+    {
+        return Err(StageError::InvalidSize {
+            payload_bytes: payload_aligned_bytes as u64,
+            min: SP1H_ZIMAGE_OFF + 48,
+            max: MAX_STOCK_PID1_PAYLOAD_BYTES,
         });
     }
     Ok(())
@@ -391,6 +433,11 @@ pub fn validate_glk2_flags(flags: u32, payload_aligned_bytes: usize) -> Result<(
 /// Compute the `GLK2` header integrity check word (`hdr[7]`) matching `oc_kexec_jump.c`.
 pub const fn compute_glk2_header_check(hdr: [u32; 7]) -> u32 {
     hdr[0] ^ hdr[1] ^ hdr[2] ^ hdr[3] ^ hdr[4] ^ hdr[5] ^ hdr[6] ^ GLK2_HDR_XOR_MASK
+}
+
+/// Compute the `SP1H` Stock PID-1 Page-0 descriptor check word (`sp1h[7]`) matching `oc_kexec_jump.c`.
+pub const fn compute_sp1h_header_check(hdr: [u32; 7]) -> u32 {
+    hdr[0] ^ hdr[1] ^ hdr[2] ^ hdr[3] ^ hdr[4] ^ hdr[5] ^ hdr[6] ^ SP1H_HDR_XOR_MASK
 }
 
 /// Guaranteed 4-byte-aligned, 32-byte-padded contiguous `zImage || dtb || zero_pad` buffer
@@ -434,6 +481,8 @@ pub struct PreparedCachedPayload {
     pub buffer: AlignedStagePayload,
     pub fnv1a: u32,
     pub in_place_boot: bool,
+    /// `true` when payload carries an `"SP1H"` Page-0 descriptor for `GLKX_FLAG_STOCK_PID1`.
+    pub stock_pid1: bool,
 }
 
 /// Assemble a single contiguous, 4-byte-aligned, 32-byte-padded `zImage || dtb || zero_pad`
@@ -518,6 +567,7 @@ pub fn prepare_cached_stage_payload(
         buffer,
         fnv1a: hash,
         in_place_boot,
+        stock_pid1: false,
     })
 }
 
@@ -746,6 +796,250 @@ pub fn prepare_cached_stage_payload_with_initramfs(
             buffer,
             fnv1a: hash,
             in_place_boot,
+            stock_pid1: false,
+        },
+    ))
+}
+
+/// Walk and validate an ARM ATAGS stream inside `page[SP1H_ATAGS_OFF..]` and return its exact
+/// 4-byte-aligned length including the terminating 8-byte `ATAG_NONE` (`[0, 0]`).
+fn extract_validated_atags_slice(atags_page: &[u8]) -> Result<&[u8], StageError> {
+    if atags_page.len() < SP1H_ATAGS_OFF + 8 {
+        return Err(StageError::IntegrityMismatch(
+            "ATAGS page too small for SP1H handoff".to_string(),
+        ));
+    }
+    let avail = (atags_page.len() - SP1H_ATAGS_OFF).min(SP1H_MAX_ATAGS_BYTES);
+    let region = &atags_page[SP1H_ATAGS_OFF..SP1H_ATAGS_OFF + avail];
+    if region.len() < 8 {
+        return Err(StageError::IntegrityMismatch(
+            "ATAGS region truncated".to_string(),
+        ));
+    }
+    let sz0 = u32::from_le_bytes(region[0..4].try_into().unwrap());
+    let tag0 = u32::from_le_bytes(region[4..8].try_into().unwrap());
+    if sz0 != 5 || tag0 != crate::kexec_stock::ATAG_CORE {
+        return Err(StageError::IntegrityMismatch(format!(
+            "ATAGS missing ATAG_CORE header (size={sz0}, tag=0x{tag0:08x})"
+        )));
+    }
+    let mut off = 0usize;
+    loop {
+        if off + 8 > region.len() {
+            return Err(StageError::IntegrityMismatch(
+                "ATAGS stream missing terminating ATAG_NONE within 3,840 B Page-0 budget"
+                    .to_string(),
+            ));
+        }
+        let sz_words = u32::from_le_bytes(region[off..off + 4].try_into().unwrap()) as usize;
+        let tag = u32::from_le_bytes(region[off + 4..off + 8].try_into().unwrap());
+        if sz_words == 0 {
+            if tag != 0 {
+                return Err(StageError::IntegrityMismatch(format!(
+                    "malformed ATAG_NONE with non-zero tag 0x{tag:08x}"
+                )));
+            }
+            return Ok(&region[..off + 8]);
+        }
+        if sz_words < 2 {
+            return Err(StageError::IntegrityMismatch(format!(
+                "invalid ATAG size {sz_words} words (< 2) at offset {off}"
+            )));
+        }
+        let step = sz_words
+            .checked_mul(4)
+            .ok_or_else(|| StageError::IntegrityMismatch("ATAG step overflow".to_string()))?;
+        off = off
+            .checked_add(step)
+            .ok_or_else(|| StageError::IntegrityMismatch("ATAG offset overflow".to_string()))?;
+    }
+}
+
+/// Assemble a contiguous, 4-byte-aligned, 32-byte-padded `GLKX_FLAG_STOCK_PID1` userspace buffer
+/// (`[ SP1H @ +0x00 | ATAGS @ +0x100 | Stock zImage @ +0x1000 | Stock+Stage2 initrd ]`) from a
+/// validated [`crate::kexec_stock::KexecStockPlan`] for direct Stock `3.0.35` -> Stock `3.0.35`
+/// PID-1 handoff via `oc_kexec_jump.ko`.
+pub fn prepare_stock_pid1_stage_payload(
+    plan: &crate::kexec_stock::KexecStockPlan,
+) -> Result<(StagedPayloadPlan, PreparedCachedPayload), StageError> {
+    let atags_seg = plan
+        .segments
+        .iter()
+        .find(|s| s.name == "ibc-atags" && s.phys_addr == crate::kexec_stock::PHYS_ATAGS_PAGE)
+        .ok_or_else(|| {
+            StageError::IntegrityMismatch("KexecStockPlan missing `ibc-atags` segment".to_string())
+        })?;
+    let zimage_seg = plan
+        .segments
+        .iter()
+        .find(|s| s.name == "stock-zimage" && s.phys_addr == crate::kexec_stock::PHYS_STOCK_ZIMAGE)
+        .ok_or_else(|| {
+            StageError::IntegrityMismatch(
+                "KexecStockPlan missing `stock-zimage` segment".to_string(),
+            )
+        })?;
+    let initrd_seg = plan
+        .segments
+        .iter()
+        .find(|s| s.name == "stock-initrd" && s.phys_addr == crate::kexec_stock::PHYS_STOCK_INITRD);
+
+    let atags_slice = extract_validated_atags_slice(&atags_seg.data)?;
+    let zimage = &zimage_seg.data;
+    if zimage.len() < 48
+        || zimage[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4] != ARM_ZIMAGE_MAGIC_LE
+    {
+        return Err(StageError::InvalidZimageHeader(
+            "Stock zImage missing ARM zImage magic 0x016f2818 at offset 0x24".to_string(),
+        ));
+    }
+    let zimage_aligned = align_up_32(zimage.len()).ok_or(StageError::InvalidSize {
+        payload_bytes: zimage.len() as u64,
+        min: 48,
+        max: crate::kexec_stock::MAX_STOCK_ZIMAGE_WITH_INITRD,
+    })?;
+    if zimage_aligned > crate::kexec_stock::MAX_STOCK_ZIMAGE_WITH_INITRD {
+        return Err(StageError::InvalidSize {
+            payload_bytes: zimage_aligned as u64,
+            min: 48,
+            max: crate::kexec_stock::MAX_STOCK_ZIMAGE_WITH_INITRD,
+        });
+    }
+
+    let (initrd_off, initrd_aligned, initrd_raw_len) = match initrd_seg {
+        Some(seg) if !seg.data.is_empty() => {
+            let ial = align_up_32(seg.data.len()).ok_or(StageError::InvalidSize {
+                payload_bytes: seg.data.len() as u64,
+                min: 1,
+                max: crate::kexec_stock::MAX_STOCK_INITRD_BYTES,
+            })?;
+            if ial > crate::kexec_stock::MAX_STOCK_INITRD_BYTES {
+                return Err(StageError::InvalidSize {
+                    payload_bytes: ial as u64,
+                    min: 1,
+                    max: crate::kexec_stock::MAX_STOCK_INITRD_BYTES,
+                });
+            }
+            let ioff =
+                SP1H_ZIMAGE_OFF
+                    .checked_add(zimage_aligned)
+                    .ok_or(StageError::InvalidSize {
+                        payload_bytes: u64::MAX,
+                        min: SP1H_ZIMAGE_OFF + 48,
+                        max: MAX_STOCK_PID1_PAYLOAD_BYTES,
+                    })?;
+            (ioff, ial, seg.data.len())
+        }
+        _ => (0usize, 0usize, 0usize),
+    };
+
+    if plan.mach_type == 0 {
+        return Err(StageError::IntegrityMismatch(
+            "Stock PID-1 mach_type must be non-zero".to_string(),
+        ));
+    }
+
+    let payload_aligned_bytes = if initrd_aligned > 0 {
+        initrd_off
+            .checked_add(initrd_aligned)
+            .ok_or(StageError::InvalidSize {
+                payload_bytes: u64::MAX,
+                min: SP1H_ZIMAGE_OFF + 48,
+                max: MAX_STOCK_PID1_PAYLOAD_BYTES,
+            })?
+    } else {
+        SP1H_ZIMAGE_OFF
+            .checked_add(zimage_aligned)
+            .ok_or(StageError::InvalidSize {
+                payload_bytes: u64::MAX,
+                min: SP1H_ZIMAGE_OFF + 48,
+                max: MAX_STOCK_PID1_PAYLOAD_BYTES,
+            })?
+    };
+
+    validate_glk2_flags(GLKX_FLAG_STOCK_PID1, payload_aligned_bytes)?;
+
+    let sp1h_words = [
+        SP1H_MAGIC,
+        SP1H_ZIMAGE_OFF as u32,
+        zimage_aligned as u32,
+        initrd_off as u32,
+        initrd_aligned as u32,
+        atags_slice.len() as u32,
+        plan.mach_type,
+    ];
+    let sp1h_check = compute_sp1h_header_check(sp1h_words);
+
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(payload_aligned_bytes).map_err(|e| {
+        StageError::Io(format!(
+            "reserve {payload_aligned_bytes} bytes for GLKX_FLAG_STOCK_PID1 staging: {e}"
+        ))
+    })?;
+    buf.resize(payload_aligned_bytes, 0u8);
+
+    for (idx, word) in sp1h_words.iter().enumerate() {
+        buf[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    buf[28..32].copy_from_slice(&sp1h_check.to_le_bytes());
+    buf[SP1H_ATAGS_OFF..SP1H_ATAGS_OFF + atags_slice.len()].copy_from_slice(atags_slice);
+    buf[SP1H_ZIMAGE_OFF..SP1H_ZIMAGE_OFF + zimage.len()].copy_from_slice(zimage);
+    if let Some(seg) = initrd_seg
+        && initrd_raw_len > 0
+    {
+        buf[initrd_off..initrd_off + initrd_raw_len].copy_from_slice(&seg.data);
+    }
+
+    let buffer = if (buf.as_ptr() as usize).is_multiple_of(4) {
+        AlignedStagePayload::Bytes(buf)
+    } else {
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(payload_aligned_bytes / 4)
+            .map_err(|e| StageError::Io(format!("reserve aligned SP1H words buffer: {e}")))?;
+        for chunk in buf.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(*chunk));
+        }
+        AlignedStagePayload::Words(words)
+    };
+
+    let raw = buffer.as_bytes();
+    let mut hash = FNV1A_OFFSET_BASIS;
+    let (word_chunks, rem) = raw.as_chunks::<4>();
+    debug_assert!(rem.is_empty());
+    let (quads, tail) = word_chunks.as_chunks::<4>();
+    for q in quads {
+        hash ^= u32::from_le_bytes(q[0]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+        hash ^= u32::from_le_bytes(q[1]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+        hash ^= u32::from_le_bytes(q[2]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+        hash ^= u32::from_le_bytes(q[3]);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    for w in tail {
+        hash ^= u32::from_le_bytes(*w);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+
+    let staged_plan = StagedPayloadPlan {
+        kernel_staged_len: zimage.len(),
+        kernel_file_len: zimage.len(),
+        replaced_embedded_dtb: false,
+        dtb_len: 0,
+        initrd_offset: (initrd_raw_len > 0).then_some(initrd_off),
+        initrd_len: initrd_raw_len,
+        payload_bytes: payload_aligned_bytes,
+        payload_aligned_bytes,
+    };
+
+    Ok((
+        staged_plan,
+        PreparedCachedPayload {
+            buffer,
+            fnv1a: hash,
+            in_place_boot: false,
+            stock_pid1: true,
         },
     ))
 }

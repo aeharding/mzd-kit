@@ -1515,8 +1515,10 @@ fn render_progress_body(
 
     let (caution, c_col) = if done {
         ("Done.", COL_MUTED)
-    } else {
+    } else if multi_minute_p1_copy {
         ("Do not turn off the car or remove USB/SD.", COL_AMBER)
+    } else {
+        ("Do not turn off the car.", COL_AMBER)
     };
     c.draw_text_center(
         &INTER_REG_22,
@@ -1659,6 +1661,124 @@ fn render_error_screen(c: &mut Canvas, kind: ErrorScreenKind, can_return_to_menu
             "Restart"
         },
     );
+}
+
+/// Standalone progress frame specification shared by Linux DRM `mzd-boot` and Stock `3.0.35`
+/// `/dev/fb0` Stage 2 / PID-1 flash-helper (zero duplicated font or renderer code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandaloneProgressFrame<'a> {
+    pub kind: ProgressKind,
+    pub os_name: &'a str,
+    pub pct: u8,
+    pub step_label: &'a str,
+    pub eta_label: Option<&'a str>,
+    pub multi_minute_p1_copy: bool,
+    pub done: bool,
+    pub version: &'a str,
+}
+
+/// Render a standalone 800×480 `XRGB8888` progress screen via the single canonical `Canvas` +
+/// `font_inter` renderer.
+pub fn render_standalone_progress(spec: &StandaloneProgressFrame<'_>) -> Canvas {
+    let mut c = Canvas::new();
+    draw_header(&mut c, spec.version);
+    let title_head = match spec.kind {
+        ProgressKind::FirstTimeInstall | ProgressKind::Installing => {
+            format!("Installing {}...", spec.os_name)
+        }
+        ProgressKind::Uninstalling => "Restoring Factory".to_string(),
+    };
+    render_progress_body(
+        &mut c,
+        &title_head,
+        None,
+        spec.pct,
+        spec.step_label,
+        spec.eta_label,
+        spec.multi_minute_p1_copy,
+        spec.done,
+    );
+    c
+}
+
+/// Render a standalone 800×480 `XRGB8888` Install/Restore Complete screen (`OK  Restart` footer).
+pub fn render_standalone_complete(
+    kind: CompleteKind,
+    media_removed: bool,
+    version: &str,
+) -> Canvas {
+    let mut c = Canvas::new();
+    draw_header(&mut c, version);
+    draw_footer_custom(&mut c, "OK  Restart");
+    render_action_complete(&mut c, kind, media_removed);
+    c
+}
+
+/// Standalone calm error screen copy shared by Stock `3.0.35` `/dev/fb0` Stage 2 / PID-1 helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StandaloneErrorFrame<'a> {
+    pub title: &'a str,
+    pub reassurance: &'a str,
+    pub detail: &'a str,
+    pub button_label: &'a str,
+    pub version: &'a str,
+}
+
+/// Render a standalone 800×480 `XRGB8888` calm error screen with reassurance + recovery guidance.
+pub fn render_standalone_error(spec: &StandaloneErrorFrame<'_>) -> Canvas {
+    let mut c = Canvas::new();
+    draw_header(&mut c, spec.version);
+    let footer = format!("OK  {}", spec.button_label);
+    draw_footer_custom(&mut c, &footer);
+
+    let h = RowDensity::Regular.height();
+    let title_h = 34;
+    let reass_h = 29;
+    let body_max_w = ROW_W - 2 * ROW_TEXT_PAD;
+    let detail_lines = wrap_lines(&INTER_REG_22, spec.detail, body_max_w);
+    let detail_h = (detail_lines.len() as i32 * 29).max(29);
+    let total_h = title_h + 12 + reass_h + 10 + detail_h + 26 + h;
+    let mut y = BODY_Y + (BODY_H - total_h) / 2;
+
+    c.draw_text_vcenter(
+        &INTER_BOLD_28,
+        PAD_X + ROW_TEXT_PAD,
+        y,
+        title_h,
+        COL_FG,
+        spec.title,
+    );
+    y += title_h + 12;
+    c.draw_text_vcenter(
+        &INTER_REG_22,
+        PAD_X + ROW_TEXT_PAD,
+        y,
+        reass_h,
+        COL_AMBER,
+        spec.reassurance,
+    );
+    y += reass_h + 10;
+    let drawn_h = draw_notice_lines(
+        &mut c,
+        PAD_X + ROW_TEXT_PAD,
+        y,
+        body_max_w,
+        COL_MUTED,
+        spec.detail,
+    );
+    y += drawn_h + 26;
+    draw_row(
+        &mut c,
+        PAD_X,
+        y,
+        ROW_W,
+        RowDensity::Regular,
+        RowKind::Normal,
+        true,
+        false,
+        spec.button_label,
+    );
+    c
 }
 
 #[cfg(test)]
@@ -2168,5 +2288,61 @@ mod tests {
         };
         render_menu(&sp, &mut cp50);
         assert_ne!(cp0.pixels, cp50.pixels);
+    }
+
+    #[test]
+    fn standalone_fb0_helpers_render_distinct_progress_complete_and_error_frames() {
+        let p0 = render_standalone_progress(&StandaloneProgressFrame {
+            kind: ProgressKind::Installing,
+            os_name: "Greenlight",
+            pct: 0,
+            step_label: "Preparing",
+            eta_label: None,
+            multi_minute_p1_copy: true,
+            done: false,
+            version: "v0.4.0",
+        });
+        let p50 = render_standalone_progress(&StandaloneProgressFrame {
+            kind: ProgressKind::Installing,
+            os_name: "Greenlight",
+            pct: 50,
+            step_label: "Backing up Mazda resources",
+            eta_label: Some("About 3 min remaining"),
+            multi_minute_p1_copy: true,
+            done: false,
+            version: "v0.4.0",
+        });
+        let p_fast = render_standalone_progress(&StandaloneProgressFrame {
+            kind: ProgressKind::Uninstalling,
+            os_name: "Greenlight",
+            pct: 64,
+            step_label: "Restoring",
+            eta_label: None,
+            multi_minute_p1_copy: false,
+            done: false,
+            version: "v0.4.0",
+        });
+        assert_eq!(p0.pixels.len(), SCREEN_PIXELS);
+        assert!(p0.pixels.contains(&COL_FG));
+        assert!(p0.pixels.contains(&COL_AMBER));
+        assert_ne!(p0.pixels, p50.pixels);
+        assert_ne!(p50.pixels, p_fast.pixels);
+
+        let c_inst = render_standalone_complete(CompleteKind::Install, false, "v0.4.0");
+        let c_rest = render_standalone_complete(CompleteKind::Restore, false, "v0.4.0");
+        let c_rem = render_standalone_complete(CompleteKind::Restore, true, "v0.4.0");
+        assert_ne!(c_inst.pixels, c_rest.pixels);
+        assert_ne!(c_rest.pixels, c_rem.pixels);
+
+        let err = render_standalone_error(&StandaloneErrorFrame {
+            title: "Install Interrupted",
+            reassurance: "Your backup is safe on the USB drive.",
+            detail: "Leave the USB drive plugged in and restart to resume automatically.",
+            button_label: "Restart",
+            version: "v0.4.0",
+        });
+        assert_eq!(err.pixels.len(), SCREEN_PIXELS);
+        assert!(err.pixels.contains(&COL_AMBER));
+        assert!(err.pixels.contains(&COL_FG));
     }
 }

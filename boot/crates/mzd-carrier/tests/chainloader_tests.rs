@@ -6218,3 +6218,215 @@ fn p0_1_carrier_and_kexec_both_parse_mzd_pack_id_and_rootfs_tar_sha256() {
     assert!(BootManifest::parse(&dup_toml).is_err());
     assert!(BootManifest::parse(&toml.replace("id = \"greenlight\"", "id = \"Bad ID\"")).is_err());
 }
+
+#[test]
+fn glkx_flag_stock_pid1_sp1h_layout_flags_and_via_kexec_module_handoff() {
+    use mzd_carrier::{
+        ATAG_CORE, DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE,
+        DEFAULT_STOCK_MEM_SIZE_BYTES, GLK2_MAGIC, GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU,
+        GLKX_FLAG_INPLACE_BOOT, GLKX_FLAG_STOCK_PID1, GLKX_STOCK_PID1_ABI_MARKER,
+        GLKX_V2_ABI_MARKER, MAX_STOCK_PID1_PAYLOAD_BYTES, SP1H_ATAGS_OFF, SP1H_MAGIC,
+        SP1H_ZIMAGE_OFF, StockKexecInputs, ZIMAGE_MAGIC, compute_glk2_header_check,
+        compute_sp1h_header_check, execute_stock_pid1_via_module, module_supports_stock_pid1,
+        plan_stock_kexec, prepare_stock_pid1_stage_payload, validate_glk2_flags,
+    };
+
+    // 1. Flag mutual exclusion & size bounds match oc_kexec_jump.c fail-closed rules.
+    assert!(validate_glk2_flags(GLKX_FLAG_STOCK_PID1, SP1H_ZIMAGE_OFF + 64).is_ok());
+    assert!(validate_glk2_flags(GLKX_FLAG_STOCK_PID1, MAX_STOCK_PID1_PAYLOAD_BYTES).is_ok());
+    assert!(validate_glk2_flags(GLKX_FLAG_STOCK_PID1, SP1H_ZIMAGE_OFF).is_err());
+    assert!(validate_glk2_flags(GLKX_FLAG_STOCK_PID1, MAX_STOCK_PID1_PAYLOAD_BYTES + 32).is_err());
+    assert!(
+        validate_glk2_flags(GLKX_FLAG_STOCK_PID1 | GLKX_FLAG_INPLACE_BOOT, 8192).is_err(),
+        "STOCK_PID1 + INPLACE_BOOT must be rejected"
+    );
+    assert!(
+        validate_glk2_flags(GLKX_FLAG_STOCK_PID1 | GLKX_FLAG_IBC_EMU, 8192).is_err(),
+        "STOCK_PID1 + IBC_EMU must be rejected"
+    );
+    assert!(
+        validate_glk2_flags(
+            GLKX_FLAG_STOCK_PID1 | GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO,
+            8192
+        )
+        .is_err()
+    );
+
+    // 2. Build a realistic Stock 3.0.35 zImage + Stage 2 initrd plan and assemble SP1H buffer.
+    let mut zimg = vec![0xaa_u8; 8192];
+    let zlen = zimg.len() as u32;
+    zimg[0x24..0x28].copy_from_slice(&ZIMAGE_MAGIC.to_le_bytes());
+    zimg[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+    zimg[0x2c..0x30].copy_from_slice(&zlen.to_le_bytes());
+    let initrd = b"070701-stage2-stock-pid1-initrd-payload-bytes".to_vec();
+
+    let plan = plan_stock_kexec(StockKexecInputs {
+        zimage: zimg.clone(),
+        initrd: Some(initrd.clone()),
+        cmdline: "console=ttymxc1,115200 rdinit=/mzd-boot".to_string(),
+        mach_type: DEFAULT_STOCK_MACH_TYPE,
+        revision: DEFAULT_STOCK_ATAG_REVISION,
+        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+        expected_zimage_sha256: Some(Sha256::hash_bytes(&zimg)),
+        expected_initrd_sha256: Some(Sha256::hash_bytes(&initrd)),
+    })
+    .expect("plan_stock_kexec");
+
+    let (sp_plan, sp_prep) =
+        prepare_stock_pid1_stage_payload(&plan).expect("prepare_stock_pid1_stage_payload");
+    assert!(sp_prep.stock_pid1);
+    assert!(!sp_prep.in_place_boot);
+    assert_eq!(sp_plan.payload_aligned_bytes % 32, 0);
+    assert_eq!(sp_plan.initrd_len, initrd.len());
+
+    let raw = sp_prep.buffer.as_bytes();
+    assert_eq!(raw.len(), sp_plan.payload_aligned_bytes);
+    let w = |idx: usize| u32::from_le_bytes(raw[idx * 4..idx * 4 + 4].try_into().unwrap());
+    let sp1h = [w(0), w(1), w(2), w(3), w(4), w(5), w(6)];
+    assert_eq!(sp1h[0], SP1H_MAGIC);
+    assert_eq!(sp1h[1], SP1H_ZIMAGE_OFF as u32);
+    assert_eq!(sp1h[2], zimg.len() as u32);
+    assert_eq!(sp1h[3], (SP1H_ZIMAGE_OFF + zimg.len()) as u32);
+    assert_eq!(sp1h[4], ((initrd.len() + 31) & !31) as u32);
+    assert!(sp1h[5] >= 8 && sp1h[5] <= 0x0f00 && sp1h[5] % 4 == 0);
+    assert_eq!(sp1h[6], DEFAULT_STOCK_MACH_TYPE);
+    assert_eq!(w(7), compute_sp1h_header_check(sp1h));
+
+    // ATAG_CORE at +0x100, ATAG_NONE at end of ATAGS, ZIMAGE_MAGIC at +0x1024, initrd at initrd_off
+    assert_eq!(w(SP1H_ATAGS_OFF / 4), 5);
+    assert_eq!(w(SP1H_ATAGS_OFF / 4 + 1), ATAG_CORE);
+    let atag_end = (SP1H_ATAGS_OFF + sp1h[5] as usize) / 4;
+    assert_eq!(w(atag_end - 2), 0);
+    assert_eq!(w(atag_end - 1), 0);
+    assert_eq!(w((SP1H_ZIMAGE_OFF + 0x24) / 4), ZIMAGE_MAGIC);
+    let ioff = sp1h[3] as usize;
+    assert_eq!(&raw[ioff..ioff + initrd.len()], initrd.as_slice());
+
+    // 3. Also verify solo (no initrd) SP1H sets initrd_off=0, initrd_len=0 cleanly.
+    let solo_plan = plan_stock_kexec(StockKexecInputs {
+        zimage: zimg.clone(),
+        initrd: None,
+        cmdline: "console=ttymxc1,115200".to_string(),
+        mach_type: DEFAULT_STOCK_MACH_TYPE,
+        revision: DEFAULT_STOCK_ATAG_REVISION,
+        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+        expected_zimage_sha256: None,
+        expected_initrd_sha256: None,
+    })
+    .expect("solo plan");
+    let (_solo_sp, solo_prep) =
+        prepare_stock_pid1_stage_payload(&solo_plan).expect("solo SP1H payload");
+    let sraw = solo_prep.buffer.as_bytes();
+    assert_eq!(u32::from_le_bytes(sraw[12..16].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(sraw[16..20].try_into().unwrap()), 0);
+
+    // 4. execute_stock_pid1_via_module fails closed on old .ko lacking glkx_stock_pid1=1!
+    let mut legacy_ko = Vec::new();
+    legacy_ko.extend_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1, 0]);
+    legacy_ko.extend_from_slice(GLKX_V2_ABI_MARKER);
+    assert!(!module_supports_stock_pid1(&legacy_ko));
+    let mut mock_old = MockPlatform::default();
+    assert!(execute_stock_pid1_via_module(&plan, &legacy_ko, &mut mock_old).is_err());
+    assert!(
+        mock_old.events.is_empty(),
+        "old .ko must fail closed BEFORE quiescing storage or touching GLK2 header"
+    );
+
+    // 5. execute_stock_pid1_via_module succeeds with glkx_stock_pid1=1 and emits GLK2 flags=0x8!
+    let mut new_ko = legacy_ko.clone();
+    new_ko.extend_from_slice(GLKX_STOCK_PID1_ABI_MARKER);
+    assert!(module_supports_stock_pid1(&new_ko));
+    let mut mock_ok = MockPlatform::default();
+    let summary = execute_stock_pid1_via_module(&plan, &new_ko, &mut mock_ok)
+        .expect("execute_stock_pid1_via_module");
+    assert_eq!(summary.flags, GLKX_FLAG_STOCK_PID1);
+    assert!(!summary.in_place_boot);
+    let hdr = mock_ok.mock_ddr3.as_ref().expect("GLK2 hdr").header_v2();
+    assert_eq!(hdr[0], GLK2_MAGIC);
+    assert_eq!(hdr[1], sp_plan.payload_aligned_bytes as u32);
+    assert_eq!(hdr[2], sp_prep.fnv1a);
+    assert_eq!(hdr[3], ZIMAGE_MAGIC);
+    assert_eq!(hdr[5], GLKX_FLAG_STOCK_PID1);
+    assert_eq!(
+        hdr[7],
+        compute_glk2_header_check([hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]])
+    );
+    assert!(mock_ok.events.contains(&PlatformEvent::QuiesceStorage));
+    assert!(mock_ok.events.contains(&PlatformEvent::KexecLoadModule {
+        module_len: new_ko.len(),
+        module_sha256: Sha256::hash_bytes(&new_ko),
+    }));
+
+    // 6. Failure during SYS_init_module scrubs GLK2 header & restores storage RW!
+    let mut mock_fail = MockPlatform {
+        kexec_result: Err(PlatformError::KexecFailed("simulated EINVAL".to_string())),
+        ..MockPlatform::default()
+    };
+    assert!(execute_stock_pid1_via_module(&plan, &new_ko, &mut mock_fail).is_err());
+    assert!(mock_fail.events.contains(&PlatformEvent::ClearStagedKernel));
+    assert!(mock_fail.events.contains(&PlatformEvent::RestoreStorage));
+
+    // 7. CLI `mzd-carrier kexec-stock --via-kexec-module <ko> --dry-run` validates SP1H + rejects legacy .ko!
+    let tmp = TempDir::new("cli-via-ko");
+    let zpath = tmp.path().join("zImage");
+    let ipath = tmp.path().join("initrd.cpio");
+    let kopath = tmp.path().join("oc_kexec_jump.ko");
+    let old_kopath = tmp.path().join("old_kexec.ko");
+    fs::write(&zpath, &zimg).unwrap();
+    fs::write(&ipath, &initrd).unwrap();
+    fs::write(&kopath, &new_ko).unwrap();
+    fs::write(&old_kopath, &legacy_ko).unwrap();
+
+    let out_ok = Command::new(env!("CARGO_BIN_EXE_mzd-carrier"))
+        .args([
+            "kexec-stock",
+            "--zimage",
+            zpath.to_str().unwrap(),
+            "--initrd",
+            ipath.to_str().unwrap(),
+            "--cmdline",
+            "console=ttymxc1,115200 rdinit=/mzd-boot",
+            "--via-kexec-module",
+            kopath.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run mzd-carrier kexec-stock --via-kexec-module --dry-run");
+    assert!(
+        out_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(
+        stdout.contains("via_kexec_module=glkx_stock_pid1"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("sp1h_payload_bytes="), "{stdout}");
+
+    let out_bad_ko = Command::new(env!("CARGO_BIN_EXE_mzd-carrier"))
+        .args([
+            "kexec-stock",
+            "--zimage",
+            zpath.to_str().unwrap(),
+            "--via-kexec-module",
+            old_kopath.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run with legacy .ko");
+    assert!(!out_bad_ko.status.success());
+
+    let out_conflict = Command::new(env!("CARGO_BIN_EXE_mzd-carrier"))
+        .args([
+            "kexec-stock",
+            "--zimage",
+            zpath.to_str().unwrap(),
+            "--via-kexec-module",
+            kopath.to_str().unwrap(),
+            "--load-only",
+        ])
+        .output()
+        .expect("run --via-kexec-module --load-only");
+    assert!(!out_conflict.status.success());
+}
