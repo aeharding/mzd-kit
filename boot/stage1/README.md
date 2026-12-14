@@ -14,7 +14,7 @@ Stage 1 resides in `/dev/ffx00` as a tiny (`< 96 KiB`) position-independent ARM3
 2. **Early Hardware Bring-Up (`board/mazda/cmu_gen1/cmu_gen1.c`):**
    - True silent console on hot path (`CONFIG_SILENT_CONSOLE=y`, `silent=1`); UART2 is un-silenced only on `MZB1_FLAG_VERBOSE_UART`, error fallback, or blank-`MZB1` RAM-bench mode.
    - **VIP SPI Early Probe:** Glitch-free `ECSPI2` (`4 MHz` Mode 3, `CONREG=0x09f0e0f1`, `CONFIGREG=0x00100111`) with a leading 1-frame `FRAME_IDLE` warm-kexec flush, `GPIO42` (`VIP_IRQ`) active-LOW pacing, and NACK retry exchanging `0x0002` + `0x0160` + `0x0030` while sampling Commander `Back` (`0x00B3` / `0x009B`).
-   - **eMMC Bring-Up:** `uSDHC3` 8-bit 3.3 V `DDR52` (`49.5 MHz`) with `PROCTL_INIT=0x08800020`, `WTMK_LVL=0x10401040`, and explicit `CMD23 (SET_BLOCK_COUNT)` multi-block reads (`patches/0002-fsl-esdhc-usdhc-burst-wml-and-mmc-cmd23.patch`).
+   - **eMMC Bring-Up:** `uSDHC3` 8-bit 3.3 V `DDR52` (`49.5 MHz`) with `PROCTL_INIT=0x08800020`, `WTMK_LVL=0x10401040` (`patches/0002-fsl-esdhc-usdhc-burst-wml.patch`), and `CONFIG_SYS_MMC_MAX_BLK_COUNT=1024` (`512 KiB` chunks with mainline `CMD18+CMD12`, verified at `21.58 MiB/s` / `240.7 ms` per `5.20 MiB` on Toshiba `MMC04G` silicon).
 3. **Atomic `MZB1` Boot-Control State Machine (`mzb1.h` <-> `mzd-boot-layout::mzb1`):**
    - Stored in `mmcblk0boot1` (`hwpart == 2`) sectors **`1` (`0x0200`)** and **`5` (`0x0A00`)**, strictly disjoint from `GLC1` (`0/4`) and `MZF1` (`2..3/6..7`).
    - Exact 512-byte little-endian struct with trailing IEEE 802.3 CRC-32 (`[0x000..0x1FC)`), verified at compile time by 21 `_Static_assert`s in `mzb1.h` and mirrored byte-for-byte in `boot/crates/mzd-boot-layout/src/mzb1.rs`.

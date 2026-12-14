@@ -25,7 +25,7 @@ STUB_OFF = 0x80
 #   bit2: ECSPI2 VIP Back-key probe
 #   bit3: MZB1 dual-sector atomic A/B + 3-strike rollback
 #   bit4: PMCCNTR + 3MHz GPT1 telemetry
-#   bit5: CMD23 multi-block eMMC read + ATAGS Stock/Stage2 handoff
+#   bit5: 512 KiB chunked DDR52 eMMC read + ATAGS Stock/Stage2 handoff
 MZD1_CAPS_DEFAULT = 0x0000003F
 MZD1_BACKEND_UBOOT = 0x0001
 

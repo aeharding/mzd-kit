@@ -96,6 +96,7 @@ DECLARE_GLOBAL_DATA_PTR;
 #define MZD_STAGE1_CAPS			0x0000003FU
 
 /* Image staging ceilings (strictly disjoint from lvds_fb0 @ 0x1800_0000 & kexec_vault @ 0x37FF_2000) */
+#define MZD_RAW_BENCH_START_LBA		8192UL		/* 4 MiB aligned, past MMC04G boot/MBR zone */
 #define MZD_RAW_BENCH_SECTORS		10650UL		/* 5.20 MiB raw DDR52 benchmark */
 #define MZD_MAX_KERNEL_BYTES		(24U * 1024U * 1024U)
 #define MZD_MAX_STOCK_ZIMAGE_BYTES	(MZD_STOCK_INITRD_ADDR - MZD_STOCK_ZIMAGE_ADDR)
@@ -1509,7 +1510,11 @@ int board_late_init(void)
 	if (!mzb.valid) {
 		gpt_raw_s = read_gpt1();
 		if (mmc && desc && mmc_ret == 0) {
-			raw_blks_read = blk_dread(desc, 0, MZD_RAW_BENCH_SECTORS,
+			lbaint_t bench_lba =
+				(desc->lba > (MZD_RAW_BENCH_START_LBA + MZD_RAW_BENCH_SECTORS))
+				? MZD_RAW_BENCH_START_LBA : 0UL;
+
+			raw_blks_read = blk_dread(desc, bench_lba, MZD_RAW_BENCH_SECTORS,
 						  (void *)MZD_KERNEL_LOAD_ADDR);
 			sdhc_prot = readl(MZD_USDHC3_PROT_CTRL);
 			sdhc_sys = readl(MZD_USDHC3_SYSCTL);
@@ -1600,10 +1605,11 @@ int board_late_init(void)
 	printf("]\n");
 
 	if (mmc && mmc_ret == 0) {
-		printf("[MZD1_MMC] ok mode=%s width=%u clk=%uMHz cap_user=%lluMiB cap_boot=%lluKiB prot=0x%08x sys=0x%08x wml=0x%08x mix=0x%08x vend=0x%08x\n",
+		printf("[MZD1_MMC] ok mode=%s width=%u clk=%uMHz b_max=%u cap_user=%lluMiB cap_boot=%lluKiB prot=0x%08x sys=0x%08x wml=0x%08x mix=0x%08x vend=0x%08x\n",
 		       mmc_mode_name(mmc->selected_mode),
 		       mmc->bus_width,
 		       mmc->clock / 1000000U,
+		       mmc->cfg ? mmc->cfg->b_max : 0U,
 		       (unsigned long long)(mmc->capacity_user >> 20),
 		       (unsigned long long)(mmc->capacity_boot >> 10),
 		       sdhc_prot, sdhc_sys, sdhc_wml, sdhc_mix, sdhc_vend);
