@@ -1767,6 +1767,15 @@ pub fn execute_two_stage_ab_swap(
 
     let mut mzd_boot_flash = None;
     let mut new_mb_sha = None;
+    if opts.allow_p3_overlay_refresh
+        && opts.stage2_overlay_path.is_some()
+        && opts.stage1_bin_path.is_none()
+    {
+        return Err(OptionA2Error::InvalidInput(
+            "stage2_overlay_path requires paired stage1_bin_path during two-stage A/B swap"
+                .to_string(),
+        ));
+    }
     if let Some(ref s1_path) = opts.stage1_bin_path {
         let factory_s0 = read_prefix_512(&opts.p3_dir.join(FACTORY_SECTOR0_REL_PATH))?;
         let ov_arg = if opts.allow_p3_overlay_refresh {
@@ -1798,6 +1807,13 @@ pub fn execute_two_stage_ab_swap(
         });
     }
 
+    // Synchronize authoritative active slot from MZB1 BEFORE `commit_slot_install`: if a prior
+    // Stage 1 3-strike rollback reverted MZB1 to `prev_active` without touching ext4, stale
+    // `boot-state.toml` active/pending fields must NEVER trick `commit_slot_install` into thinking
+    // `target == active_slot`!
+    state.active_slot = prev_active;
+    state.pending_slot = None;
+    state.boot_attempts = 0;
     // Update boot-state.toml first, then commit atomic MZB1 pending_slot flip on boot1 LAST!
     state
         .commit_slot_install(target, slot_meta, new_mb_sha)
@@ -4028,7 +4044,7 @@ mod tests {
             slot_cmdline: Some("console=ttymxc1,115200".to_string()),
             stage1_bin_path: Some(s1_v1_path),
             expected_stage1_sha256: Some(s1_v1_sha),
-            stage2_overlay_path: Some(ov_v1_path),
+            stage2_overlay_path: Some(ov_v1_path.clone()),
             expected_stage2_overlay_sha256: Some(ov_v1_sha),
             expected_stock_sha256: Some(stock_sha),
             allow_p3_overlay_refresh: true,
@@ -4041,6 +4057,92 @@ mod tests {
         let mzb_swap = read_mzb1_from_boot1(&boot1, true).unwrap().unwrap();
         assert_eq!(mzb_swap.block.active_slot, SlotId::A);
         assert_eq!(mzb_swap.block.pending_slot, Some(SlotId::B));
+
+        // 2b (P1-1 & P1-2 regression): Simulate Stage 1 3-strike rollback on boot1 (`active=A,
+        // pending=None`) while `boot-state.toml` still holds stale `active=B` — next A/B swap MUST
+        // sync authoritative `active_slot` from MZB1, target `B`, and set `pending_slot = Some(B)`!
+        // Also verify unpaired `stage2_overlay_path` with `stage1_bin_path = None` fails loudly.
+        update_mzb1_atomic_on_boot1(&boot1, true, |cur| {
+            let mut rolled = cur.clone();
+            rolled.active_slot = SlotId::A;
+            rolled.pending_slot = None;
+            rolled.boot_attempts = 0;
+            Ok(rolled)
+        })
+        .unwrap();
+        let mut stale_bs = load_boot_state(&p4_dir.join(BOOT_STATE_REL_PATH)).unwrap();
+        stale_bs.active_slot = SlotId::B;
+        stale_bs.pending_slot = None;
+        save_boot_state_atomic(&p4_dir.join(BOOT_STATE_REL_PATH), &stale_bs).unwrap();
+
+        let unpaired_err = execute_two_stage_ab_swap(&TwoStageSwapOptions {
+            p4_dir: p4_dir.clone(),
+            p3_dir: p3_dir.clone(),
+            ffx00_path: ffx00.clone(),
+            boot1_path: boot1.clone(),
+            auth: ops.write_auth(),
+            os_spec: SlotOsInstallSpec {
+                os_id: Some("greenlight".to_string()),
+                os_name: "Greenlight".to_string(),
+                os_version: Some("1.1.1".to_string()),
+                boot_mode: SlotBootMode::SwitchRoot,
+                rootfs_source: RootfsSource::Directory(os_v2_dir.clone()),
+                kexec_kernel: None,
+                kexec_dtb: None,
+                kexec_initramfs: None,
+                cmdline: Some("console=ttymxc1,115200".to_string()),
+            },
+            slot_kernel_path: slot_k.clone(),
+            slot_dtb_path: slot_dtb.clone(),
+            slot_initramfs_path: Some(slot_ir.clone()),
+            slot_cmdline: Some("console=ttymxc1,115200".to_string()),
+            stage1_bin_path: None,
+            expected_stage1_sha256: None,
+            stage2_overlay_path: Some(ov_v1_path.clone()),
+            expected_stage2_overlay_sha256: Some(ov_v1_sha),
+            expected_stock_sha256: Some(stock_sha),
+            allow_p3_overlay_refresh: true,
+        })
+        .expect_err("unpaired stage2_overlay_path must fail loudly");
+        assert!(
+            unpaired_err.to_string().contains("stage1_bin_path"),
+            "{unpaired_err}"
+        );
+
+        let swap_after_rb = execute_two_stage_ab_swap(&TwoStageSwapOptions {
+            p4_dir: p4_dir.clone(),
+            p3_dir: p3_dir.clone(),
+            ffx00_path: ffx00.clone(),
+            boot1_path: boot1.clone(),
+            auth: ops.write_auth(),
+            os_spec: SlotOsInstallSpec {
+                os_id: Some("greenlight".to_string()),
+                os_name: "Greenlight".to_string(),
+                os_version: Some("1.1.2".to_string()),
+                boot_mode: SlotBootMode::SwitchRoot,
+                rootfs_source: RootfsSource::Directory(os_v2_dir.clone()),
+                kexec_kernel: None,
+                kexec_dtb: None,
+                kexec_initramfs: None,
+                cmdline: Some("console=ttymxc1,115200".to_string()),
+            },
+            slot_kernel_path: slot_k.clone(),
+            slot_dtb_path: slot_dtb.clone(),
+            slot_initramfs_path: Some(slot_ir.clone()),
+            slot_cmdline: Some("console=ttymxc1,115200".to_string()),
+            stage1_bin_path: None,
+            expected_stage1_sha256: None,
+            stage2_overlay_path: None,
+            expected_stage2_overlay_sha256: None,
+            expected_stock_sha256: Some(stock_sha),
+            allow_p3_overlay_refresh: false,
+        })
+        .expect("post-rollback swap recovers stale boot-state.toml from MZB1");
+        assert_eq!(swap_after_rb.previous_active_slot, SlotId::A);
+        assert_eq!(swap_after_rb.target_slot, SlotId::B);
+        let synced_bs = load_boot_state(&p4_dir.join(BOOT_STATE_REL_PATH)).unwrap();
+        assert_eq!(synced_bs.active_slot, SlotId::A);
+        assert_eq!(synced_bs.pending_slot, Some(SlotId::B));
 
         // 3. Stage 1 Bootloader Update v1.0.0 -> v1.2.0 + refreshed raw CPIO Stage 2 overlay!
         let s1_v2 = build_synthetic_mzd1_image(1, 2, 0, 1, &vec![0xccu8; 78 * 1024]);

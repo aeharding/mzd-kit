@@ -1863,18 +1863,18 @@ fn two_stage_pack_verifies_mzd1_stage2_overlay_slot_initramfs_and_fails_closed()
     fs::write(&bad_ov_path, b"NOT_GZIP_OR_CPIO_ARCHIVE").unwrap();
     assert!(
         pack_guest(&PackOptions {
-            guest_dir,
-            guest_manifest_path: guest_toml,
-            lock_path: lock,
+            guest_dir: guest_dir.clone(),
+            guest_manifest_path: guest_toml.clone(),
+            lock_path: lock.clone(),
             binary_override: None,
-            base_bundle_override: Some(base_tar),
+            base_bundle_override: Some(base_tar.clone()),
             layer_overrides: BTreeMap::new(),
             out_dir: tmp.path().join("out-bad-ov"),
             format: OutputFormat::LiveUsb,
             rootfs_dir: None,
             rootfs_tar: None,
             mzd_boot_initramfs: None,
-            stage1_bin: Some(s1_path),
+            stage1_bin: Some(s1_path.clone()),
             stage2_overlay: Some(bad_ov_path),
             slot_initramfs: None,
             allow_host_binary: false,
@@ -1882,4 +1882,30 @@ fn two_stage_pack_verifies_mzd1_stage2_overlay_slot_initramfs_and_fails_closed()
         })
         .is_err()
     );
+
+    // Fail-closed 4 (P1-3): `.cpio.xz` slot_initramfs MUST fail closed (Stage 1 only supports zstd/gzip/newc)!
+    let xz_slot_ir_path = tmp.path().join("slot-initramfs.cpio.xz");
+    let mut xz_bytes = vec![0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00];
+    xz_bytes.extend_from_slice(&[0u8; 32]);
+    fs::write(&xz_slot_ir_path, &xz_bytes).unwrap();
+    let xz_err = pack_guest(&PackOptions {
+        guest_dir,
+        guest_manifest_path: guest_toml,
+        lock_path: lock,
+        binary_override: None,
+        base_bundle_override: Some(base_tar),
+        layer_overrides: BTreeMap::new(),
+        out_dir: tmp.path().join("out-bad-xz-slot-ir"),
+        format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
+        mzd_boot_initramfs: None,
+        stage1_bin: Some(s1_path),
+        stage2_overlay: Some(tmp.path().join("stage2-overlay.cpio.gz")),
+        slot_initramfs: Some(xz_slot_ir_path),
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .expect_err("xz-compressed slot_initramfs must fail closed");
+    assert!(xz_err.to_string().contains("xz is unsupported"), "{xz_err}");
 }

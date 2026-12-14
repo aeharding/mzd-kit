@@ -368,7 +368,8 @@ impl BootControlStore for Mzb1BootControlStore {
         };
         if let Some(ref mut st) = st_opt {
             if let Some(arb) = mzb_opt {
-                st.active_slot = arb.block.pending_slot.unwrap_or(arb.block.active_slot);
+                st.active_slot = arb.block.active_slot;
+                st.pending_slot = arb.block.pending_slot;
                 st.default_os = arb.block.default_os;
                 st.boot_attempts = u32::from(arb.block.boot_attempts);
                 st.max_attempts = u32::from(arb.block.max_attempts).max(1);
@@ -418,7 +419,7 @@ impl BootControlStore for Mzb1BootControlStore {
             update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
                 let mut next = cur.clone();
                 next.active_slot = state.active_slot;
-                next.pending_slot = None;
+                next.pending_slot = state.pending_slot;
                 next.default_os = state.default_os;
                 next.boot_attempts = state.boot_attempts.min(u32::from(u8::MAX)) as u8;
                 next.max_attempts = state.max_attempts.clamp(1, u32::from(u8::MAX)) as u8;
@@ -478,20 +479,34 @@ impl BootControlStore for Mzb1BootControlStore {
         if self.read_mzb1()?.is_none() {
             return Ok(false);
         }
-        update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
+        let updated = update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
             let mut next = cur.clone();
-            next.active_slot = slot;
-            next.pending_slot = None;
+            if cur.pending_slot == Some(slot) && slot != cur.active_slot {
+                // Preserve unsettled `pending_slot` so Stage 1 boots `slot` with a fresh 3-strike
+                // budget while keeping automatic rollback to known-good `cur.active_slot`!
+                next.active_slot = cur.active_slot;
+                next.pending_slot = Some(slot);
+            } else {
+                next.active_slot = slot;
+                next.pending_slot = None;
+            }
             next.boot_attempts = 0;
             next.next_action = Mzb1NextAction::BootCustomOnce;
             next.last_stage1_rc = 0;
             Ok(next)
         })
         .map_err(|e| format!("arm MZB1 BootCustomOnce: {e}"))?;
-        if let Ok(Some(mut st)) = self.inner.load() {
-            st.active_slot = slot;
-            st.boot_attempts = 0;
-            let _ = self.inner.save_boot_state(&st);
+        match self.inner.load() {
+            Ok(Some(mut st)) => {
+                st.active_slot = updated.block.active_slot;
+                st.pending_slot = updated.block.pending_slot;
+                st.boot_attempts = 0;
+                if let Err(e) = self.inner.save_boot_state(&st) {
+                    eprintln!("STAGE2_BOOT_STATE_SYNC_WARN: {e}");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("STAGE2_BOOT_STATE_LOAD_WARN: {e}"),
         }
         if self.sync_on_write {
             mzd_boot_menu::hw_linux::sync_filesystems();
@@ -636,7 +651,7 @@ pub fn build_initial_menu_state(
 
     let (installed_meta, default_os, mzd_boot_sha, failed_boot_loop) = match loaded {
         Some(ref st) => {
-            let meta = st.slot(st.active_slot);
+            let meta = st.slot(st.effective_slot());
             let active_present = meta.present;
             let boot_loop = active_present && st.boot_attempts >= st.max_attempts;
             (
@@ -690,7 +705,7 @@ pub fn build_initial_menu_state(
 
 fn refresh_menu_state_from_store(state: &mut MenuState, store: &dyn BootControlStore) {
     if let Ok(Some(st)) = store.load() {
-        let meta = st.slot(st.active_slot);
+        let meta = st.slot(st.effective_slot());
         if meta.present {
             state.installed_name = mzd_boot_menu::state::sanitize_os_label(
                 Some(&meta.os_name),
@@ -770,7 +785,7 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
             MenuAction::BootInstalled => {
                 let target = match store.load() {
                     Ok(Some(st)) => {
-                        let slot = st.active_slot;
+                        let slot = st.effective_slot();
                         let meta = st.slot(slot).clone();
                         if meta.present {
                             Ok((slot, meta))
@@ -1101,8 +1116,8 @@ pub mod linux_stage2 {
     };
     use crate::pid1_helper::linux_sys::{
         MS_NOATIME, MS_RDONLY, MS_REMOUNT, Pid1PathAOps, VipKeepaliveGuard,
-        blank_lvds_display_best_effort, mount_fs, sync_all_filesystems, sync_and_reboot,
-        umount_path, wait_block_dev,
+        blank_lvds_display_best_effort, is_mountpoint_active, mount_fs, sync_all_filesystems,
+        sync_and_reboot, umount_path, wait_block_dev,
     };
     use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind};
     use crate::sha256::Digest;
@@ -1543,23 +1558,69 @@ pub mod linux_stage2 {
                 )
             });
             if need_ext4_rw {
-                if wait_block_dev(
+                if !wait_block_dev(
                     Path::new("/dev/mmcblk0p3"),
                     "/sys/block/mmcblk0/mmcblk0p3/dev",
                     30,
                     Duration::from_millis(100),
                 ) {
-                    let _ = mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", MS_NOATIME, "");
+                    umount_path(&p1_str);
+                    umount_path(&scratch_str);
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: "resume install failed: /dev/mmcblk0p3 block device not found"
+                            .to_string(),
+                        recovery_in_progress: true,
+                    };
                 }
-                if two_stage_spec.is_some()
-                    && wait_block_dev(
+                let p3_flags = if is_mountpoint_active(&p3_str) {
+                    MS_REMOUNT | MS_NOATIME
+                } else {
+                    MS_NOATIME
+                };
+                if let Err(e) = mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", p3_flags, "") {
+                    eprintln!("STAGE2_RESUME_MOUNT_FAIL: /dev/mmcblk0p3 -> {p3_str}: {e}");
+                    umount_path(&p1_str);
+                    umount_path(&scratch_str);
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: format!("resume install failed: mount RW /dev/mmcblk0p3: {e}"),
+                        recovery_in_progress: true,
+                    };
+                }
+                if two_stage_spec.is_some() && self.paths.data_dir != self.paths.p3_dir {
+                    if !wait_block_dev(
                         Path::new("/dev/mmcblk0p4"),
                         "/sys/block/mmcblk0/mmcblk0p4/dev",
                         30,
                         Duration::from_millis(100),
-                    )
-                {
-                    let _ = mount_fs("/dev/mmcblk0p4", &data_str, "ext4", MS_NOATIME, "");
+                    ) {
+                        umount_path(&p3_str);
+                        umount_path(&p1_str);
+                        umount_path(&scratch_str);
+                        let _ = vip_guard.stop_and_join();
+                        return Stage2ActionOutcome::Failed {
+                            err: "resume install failed: /dev/mmcblk0p4 block device not found"
+                                .to_string(),
+                            recovery_in_progress: true,
+                        };
+                    }
+                    let p4_flags = if is_mountpoint_active(&data_str) {
+                        MS_REMOUNT | MS_NOATIME
+                    } else {
+                        MS_NOATIME
+                    };
+                    if let Err(e) = mount_fs("/dev/mmcblk0p4", &data_str, "ext4", p4_flags, "") {
+                        eprintln!("STAGE2_RESUME_MOUNT_FAIL: /dev/mmcblk0p4 -> {data_str}: {e}");
+                        umount_path(&p3_str);
+                        umount_path(&p1_str);
+                        umount_path(&scratch_str);
+                        let _ = vip_guard.stop_and_join();
+                        return Stage2ActionOutcome::Failed {
+                            err: format!("resume install failed: mount RW /dev/mmcblk0p4: {e}"),
+                            recovery_in_progress: true,
+                        };
+                    }
                 }
             }
 
@@ -1701,8 +1762,30 @@ pub mod linux_stage2 {
                 };
                 let (s1_path, s1_sha, ov_path, ov_sha, slot_ir) = match bundle.two_stage {
                     Some(ref ts) => {
-                        let s1_d = Digest::from_hex(&ts.stage1_bin_sha256).ok();
-                        let ov_d = Digest::from_hex(&ts.stage2_overlay_sha256).ok();
+                        let s1_d = match Digest::from_hex(&ts.stage1_bin_sha256) {
+                            Ok(d) => Some(d),
+                            Err(e) => {
+                                self.reclaim_fb0_presenter(fb_prog);
+                                self.active_usb_guard = None;
+                                let _ = vip_guard.stop_and_join();
+                                return Stage2ActionOutcome::Failed {
+                                    err: format!("invalid stage1_bin SHA-256: {e}"),
+                                    recovery_in_progress: false,
+                                };
+                            }
+                        };
+                        let ov_d = match Digest::from_hex(&ts.stage2_overlay_sha256) {
+                            Ok(d) => Some(d),
+                            Err(e) => {
+                                self.reclaim_fb0_presenter(fb_prog);
+                                self.active_usb_guard = None;
+                                let _ = vip_guard.stop_and_join();
+                                return Stage2ActionOutcome::Failed {
+                                    err: format!("invalid stage2_overlay SHA-256: {e}"),
+                                    recovery_in_progress: false,
+                                };
+                            }
+                        };
                         (
                             Some(ts.stage1_bin_path.clone()),
                             s1_d,
@@ -1716,25 +1799,46 @@ pub mod linux_stage2 {
                     None => (None, None, None, None, bundle.initramfs_path.clone()),
                 };
 
-                // Remount p3 RW ONLY when a new stage2-overlay actually differs from on-disk p3.
+                // Remount/mount p3 RW ONLY when a new stage2-overlay actually differs from on-disk
+                // p3; FAIL LOUDLY if p3 cannot be made writable before flashing Stage 1 or MZB1!
+                #[derive(Copy, Clone, PartialEq, Eq)]
+                enum P3RwCleanup {
+                    None,
+                    RemountRo,
+                    Umount,
+                }
                 let p3_str = self.paths.p3_dir.to_string_lossy().to_string();
                 let need_p3_rw = ov_sha.is_some_and(|d| {
                     self.paths.p3_dir != self.paths.data_dir
                         && !p3_stage2_overlay_matches_sha256(&self.paths.p3_dir, d)
                 });
-                let mut remounted_p3_rw = false;
+                let mut p3_cleanup = P3RwCleanup::None;
                 if need_p3_rw {
-                    if let Err(e) = mount_fs(
-                        "/dev/mmcblk0p3",
-                        &p3_str,
-                        "ext4",
-                        MS_REMOUNT | MS_NOATIME,
-                        "",
-                    ) {
-                        eprintln!("STAGE2_P3_REMOUNT_RW_WARN: {e}");
-                    } else {
-                        remounted_p3_rw = true;
+                    let was_mounted = is_mountpoint_active(&p3_str);
+                    if !was_mounted {
+                        let _ = fs::create_dir_all(&self.paths.p3_dir);
                     }
+                    let flags = if was_mounted {
+                        MS_REMOUNT | MS_NOATIME
+                    } else {
+                        MS_NOATIME
+                    };
+                    if let Err(e) = mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", flags, "") {
+                        self.reclaim_fb0_presenter(fb_prog);
+                        self.active_usb_guard = None;
+                        let _ = vip_guard.stop_and_join();
+                        return Stage2ActionOutcome::Failed {
+                            err: format!(
+                                "failed to mount /dev/mmcblk0p3 RW for stage2-overlay refresh: {e}"
+                            ),
+                            recovery_in_progress: false,
+                        };
+                    }
+                    p3_cleanup = if was_mounted {
+                        P3RwCleanup::RemountRo
+                    } else {
+                        P3RwCleanup::Umount
+                    };
                 }
 
                 let swap_res = execute_two_stage_ab_swap(&TwoStageSwapOptions {
@@ -1753,21 +1857,28 @@ pub mod linux_stage2 {
                     stage2_overlay_path: ov_path,
                     expected_stage2_overlay_sha256: ov_sha,
                     expected_stock_sha256: self.paths.expected_stock_sha256,
-                    allow_p3_overlay_refresh: remounted_p3_rw
+                    allow_p3_overlay_refresh: p3_cleanup != P3RwCleanup::None
                         || self.paths.p3_dir == self.paths.data_dir,
                 });
 
-                if remounted_p3_rw {
-                    sync_all_filesystems();
-                    if let Err(e) = mount_fs(
-                        "/dev/mmcblk0p3",
-                        &p3_str,
-                        "ext4",
-                        MS_REMOUNT | MS_RDONLY | MS_NOATIME,
-                        "",
-                    ) {
-                        eprintln!("STAGE2_P3_REMOUNT_RO_WARN: {e}");
+                match p3_cleanup {
+                    P3RwCleanup::RemountRo => {
+                        sync_all_filesystems();
+                        if let Err(e) = mount_fs(
+                            "/dev/mmcblk0p3",
+                            &p3_str,
+                            "ext4",
+                            MS_REMOUNT | MS_RDONLY | MS_NOATIME,
+                            "",
+                        ) {
+                            eprintln!("STAGE2_P3_REMOUNT_RO_WARN: {e}");
+                        }
                     }
+                    P3RwCleanup::Umount => {
+                        sync_all_filesystems();
+                        umount_path(&p3_str);
+                    }
+                    P3RwCleanup::None => {}
                 }
                 swap_res
             } else {
@@ -2759,8 +2870,43 @@ mod tests {
         assert!(store.prepare_stage1_boot_custom(SlotId::B).unwrap());
         let arb_c = store.read_mzb1().unwrap().unwrap();
         assert_eq!(arb_c.block.active_slot, SlotId::B);
+        assert_eq!(arb_c.block.pending_slot, None);
         assert_eq!(arb_c.block.boot_attempts, 0);
         assert_eq!(arb_c.block.next_action, Mzb1NextAction::BootCustomOnce);
+
+        // P1-1 regression: when MZB1 has an unsettled `pending_slot = Some(B)` while `active_slot = A`,
+        // `load()` MUST preserve BOTH `active_slot = A` and `pending_slot = Some(B)` (`effective_slot() == B`),
+        // AND `prepare_stage1_boot_custom(SlotId::B)` MUST NOT permanently promote `B` (must preserve
+        // `active_slot = A`, `pending_slot = Some(B)` so 3-strike rollback to `A` stays intact!).
+        let mzb_pending = Mzb1ControlBlock {
+            active_slot: SlotId::A,
+            pending_slot: Some(SlotId::B),
+            boot_attempts: 1,
+            max_attempts: 3,
+            next_action: Mzb1NextAction::BootMenu,
+            ..arb_c.block.clone()
+        };
+        store
+            .write_mzb1_block(&mzb_pending)
+            .expect("write unsettled pending MZB1");
+        let loaded_pending = store.load().unwrap().unwrap();
+        assert_eq!(loaded_pending.active_slot, SlotId::A);
+        assert_eq!(loaded_pending.pending_slot, Some(SlotId::B));
+        assert_eq!(loaded_pending.effective_slot(), SlotId::B);
+        assert_eq!(loaded_pending.boot_attempts, 1);
+
+        assert!(store.prepare_stage1_boot_custom(SlotId::B).unwrap());
+        let arb_keep_pending = store.read_mzb1().unwrap().unwrap();
+        assert_eq!(arb_keep_pending.block.active_slot, SlotId::A);
+        assert_eq!(arb_keep_pending.block.pending_slot, Some(SlotId::B));
+        assert_eq!(arb_keep_pending.block.boot_attempts, 0);
+        assert_eq!(
+            arb_keep_pending.block.next_action,
+            Mzb1NextAction::BootCustomOnce
+        );
+        let synced_bs = store.load().unwrap().unwrap();
+        assert_eq!(synced_bs.active_slot, SlotId::A);
+        assert_eq!(synced_bs.pending_slot, Some(SlotId::B));
 
         // prepare_stage1_boot_stock sets BootStock
         assert!(store.prepare_stage1_boot_stock().unwrap());

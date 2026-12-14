@@ -2993,29 +2993,18 @@ if [ -n "$BASE_BUNDLE_OUT" ]; then
   [ -f "$GREENLIGHT_OUT_DIR/oc_kexec_jump-${IMAGE_TAG}.ko" ] && BUNDLE_KEXEC="$GREENLIGHT_OUT_DIR/oc_kexec_jump-${IMAGE_TAG}.ko"
   BUNDLE_STAGE1="$MZD_STAGE1_BIN"
   BUNDLE_STAGE2_OV="$MZD_STAGE2_OVERLAY"
-  if [ -z "$BUNDLE_STAGE2_OV" ] && [ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ] \
+  if [ -z "$BUNDLE_STAGE2_OV" ] && [ -n "$BUNDLE_STAGE1" ] && [ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ] \
     && [ -f "$GREENLIGHT_OUT_DIR/option-a2-ffx00" ] && [ -f "$GREENLIGHT_OUT_DIR/mzd-carrier" ] \
     && [ -n "$BUNDLE_KEXEC" ]; then
     AUTO_S2_OV="$GREENLIGHT_OUT_DIR/stage2-overlay-${IMAGE_TAG}.cpio.gz"
-    if [ -n "$BUNDLE_STAGE1" ]; then
-      build_stage2_overlay_cpio_gz \
-        "$GREENLIGHT_OUT_DIR/option-a2-ffx00" \
-        "$GREENLIGHT_OUT_DIR/mzd-carrier" \
-        "$BUNDLE_KEXEC" \
-        "$AUTO_S2_OV"
-      BUNDLE_STAGE2_OV="$AUTO_S2_OV"
-    elif build_stage2_overlay_cpio_gz \
+    build_stage2_overlay_cpio_gz \
       "$GREENLIGHT_OUT_DIR/option-a2-ffx00" \
       "$GREENLIGHT_OUT_DIR/mzd-carrier" \
       "$BUNDLE_KEXEC" \
-      "$AUTO_S2_OV"; then
-      BUNDLE_STAGE2_OV="$AUTO_S2_OV"
-    else
-      echo "WARN: skipped optional auto stage2-overlay generation (static musl binaries required)" >&2
-    fi
-  fi
-  if [ -z "$BUNDLE_STAGE1" ]; then
-    # Only include stage2_overlay in base tarball when paired with a verified MZD1 Stage 1 binary.
+      "$AUTO_S2_OV"
+    BUNDLE_STAGE2_OV="$AUTO_S2_OV"
+  elif [ -z "$BUNDLE_STAGE1" ] && [ -n "$BUNDLE_STAGE2_OV" ]; then
+    echo "INFO: --stage2-overlay provided without --stage1-bin; omitting unpaired stage2_overlay from base tarball" >&2
     BUNDLE_STAGE2_OV=""
   fi
   pack_mzd_kit_base_tarball \

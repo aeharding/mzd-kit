@@ -106,7 +106,11 @@ fi
 
 PATH_A_DEV=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '%s\n' "${MZD_P3_DEV:-/dev/mmcblk0p3}")
 PATH_A_SETTLED=0
-if [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ] \
+# On Two-Stage (`#37 + #38`) cars, `MZB1` on `/dev/mmcblk0boot1` is the single mutable
+# boot-control authority: skip legacy `boot-state settle` when `MZB1` settled (`MZB1_SETTLE_RC=0`)
+# so a Stage 1 3-strike rollback (which never writes ext4) cannot have its stale `pending_slot`
+# in `boot-state.toml` mistakenly promoted!
+if [ "$MZB1_SETTLE_RC" -ne 0 ] && [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ] \
     && { [ "${MZD_P3_DIR_MODE:-0}" = "1" ] || [ -b "$PATH_A_DEV" ] || is_p3_persist_mounted_rw "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS" "$PATH_A_DEV"; }; then
     if settle_path_a_boot_state "$PATH_A_DEV" "${MZD_P3_SETTLE_MNT:-/mnt/p3-settle}" "${MZD_MENU_BIN:-/bin/mzd-boot}" "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS"; then
         PATH_A_SETTLED=1

@@ -82,7 +82,9 @@ impl Boot1ForceRoGuard {
 impl Drop for Boot1ForceRoGuard {
     fn drop(&mut self) {
         if self.should_relock {
-            let _ = fs::write(BOOT1_FORCE_RO_SYSFS, b"1\n");
+            if let Err(e) = fs::write(BOOT1_FORCE_RO_SYSFS, b"1\n") {
+                eprintln!("MZB1_BOOT1_RELOCK_WARN: failed to relock {BOOT1_FORCE_RO_SYSFS}: {e}");
+            }
         }
     }
 }

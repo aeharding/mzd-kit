@@ -1358,8 +1358,6 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
                 "slot-initramfs.cpio.zst".to_string()
             } else if bytes.starts_with(&[0x1f, 0x8b]) {
                 "slot-initramfs.cpio.gz".to_string()
-            } else if bytes.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
-                "slot-initramfs.cpio.xz".to_string()
             } else {
                 "slot-initramfs.cpio".to_string()
             };
@@ -1376,12 +1374,11 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
             }
             let valid_magic = bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
                 || bytes.starts_with(&[0x1f, 0x8b])
-                || bytes.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
                 || bytes.starts_with(b"070701")
                 || bytes.starts_with(b"070702");
             if !valid_magic {
                 return Err(PackError::Safety(
-                    "slot_initramfs must be a zstd/gzip/xz compressed or newc CPIO archive"
+                    "slot_initramfs must be a zstd/gzip compressed or uncompressed SVR4 newc CPIO archive (xz is unsupported by Stage 1)"
                         .to_string(),
                 ));
             }
@@ -1785,6 +1782,16 @@ pub fn verify_live_usb_dir(dir: &Path) -> Result<LiveUsbManifest, PackError> {
         if sha256_bytes(&si_bytes) != expected {
             return Err(PackError::Integrity(
                 "slot_initramfs SHA-256 mismatch".to_string(),
+            ));
+        }
+        let valid_magic = si_bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+            || si_bytes.starts_with(&[0x1f, 0x8b])
+            || si_bytes.starts_with(b"070701")
+            || si_bytes.starts_with(b"070702");
+        if !valid_magic {
+            return Err(PackError::Integrity(
+                "slot_initramfs must be a zstd/gzip compressed or uncompressed SVR4 newc CPIO archive (xz is unsupported by Stage 1)"
+                    .to_string(),
             ));
         }
     }

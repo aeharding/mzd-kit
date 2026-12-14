@@ -1020,6 +1020,15 @@ attach_two_stage_files(bad_ts_missing_bin, good_s1, bad_s2_ov_no_bin)
 bad_ts_nosums = os.path.join(root, "bad-two-stage-missing-sums")
 write_stick(bad_ts_nosums)
 attach_two_stage_files(bad_ts_nosums, good_s1, good_s2_ov, omit_sums_entry=True)
+
+bad_ts_xz_slot = os.path.join(root, "bad-two-stage-xz-slot-ir")
+write_stick(bad_ts_xz_slot)
+attach_two_stage_files(
+    bad_ts_xz_slot,
+    good_s1,
+    good_s2_ov,
+    slot_ir_bytes=b"\xfd7zXZ\x00" + b"\x00" * 32,
+)
 PYEOF
 
 echo "=== Running consumer stick verifier test cases ==="
@@ -1255,6 +1264,8 @@ expect_fail "32e. stage2_overlay missing /mzd-boot PID-1 binary FAILS CLOSED" \
   "missing required \`/mzd-boot\` PID-1 binary" "${TMP_ROOT}/bad-two-stage-missing-mzd-boot"
 expect_fail "32f. stage1_bin missing from root SHA256SUMS FAILS CLOSED" \
   "SHA256SUMS missing manifest \`stage1_bin\` entry" "${TMP_ROOT}/bad-two-stage-missing-sums"
+expect_fail "32g. P1-3: xz-compressed slot_initramfs FAILS CLOSED" \
+  "xz is unsupported by Stage 1" "${TMP_ROOT}/bad-two-stage-xz-slot-ir"
 
 # 26. Symlinked <USB_DIR> itself must fail closed
 ln -s "${TMP_ROOT}/valid-consumer" "${TMP_ROOT}/symlink-root"

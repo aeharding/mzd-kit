@@ -2069,7 +2069,7 @@ pub(crate) mod linux_sys {
             .any(|line| line.split_whitespace().last() == Some(fstype))
     }
 
-    fn is_mountpoint_active(target: &str) -> bool {
+    pub(crate) fn is_mountpoint_active(target: &str) -> bool {
         let Ok(txt) = std::fs::read_to_string("/proc/mounts") else {
             return false;
         };

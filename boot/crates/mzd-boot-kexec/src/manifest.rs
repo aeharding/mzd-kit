@@ -573,6 +573,12 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
         ));
     }
 
+    if stage1_bin.is_some() != stage2_overlay.is_some() {
+        return Err(ManifestError(
+            "`stage1_bin` and `stage2_overlay` must either both be set or both omitted".to_string(),
+        ));
+    }
+
     if slot_initramfs.is_some() != slot_initramfs_sha256.is_some() {
         return Err(ManifestError(
             "`slot_initramfs` and `[sha256].slot_initramfs` must either both be set or both omitted"
@@ -799,5 +805,59 @@ escape_hatch = "hold-back"
             parse_manifest(&with_id_and_tar.replace("id = \"greenlight\"", "id = \"-bad\""))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn two_stage_stage1_bin_and_stage2_overlay_must_be_paired() {
+        let s1_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let ov_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+        let paired = VALID_DRIVE10_TOML
+            .replace(
+                "dtb = \"boot/imx6q-mazda-cmu.dtb\"",
+                "dtb = \"boot/imx6q-mazda-cmu.dtb\"\nstage1_bin = \"mzd-stage1.bin\"\nstage2_overlay = \"stage2-overlay.cpio.gz\"",
+            )
+            .replace(
+                "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"",
+                &format!(
+                    "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"\nstage1_bin = \"{s1_sha}\"\nstage2_overlay = \"{ov_sha}\""
+                ),
+            );
+        let parsed = parse_manifest(&paired).expect("paired two-stage manifest parses");
+        assert_eq!(
+            parsed.stage1_bin.as_deref(),
+            Some(std::path::Path::new("mzd-stage1.bin"))
+        );
+        assert_eq!(
+            parsed.stage2_overlay.as_deref(),
+            Some(std::path::Path::new("stage2-overlay.cpio.gz"))
+        );
+
+        let only_stage1 = VALID_DRIVE10_TOML
+            .replace(
+                "dtb = \"boot/imx6q-mazda-cmu.dtb\"",
+                "dtb = \"boot/imx6q-mazda-cmu.dtb\"\nstage1_bin = \"mzd-stage1.bin\"",
+            )
+            .replace(
+                "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"",
+                &format!(
+                    "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"\nstage1_bin = \"{s1_sha}\""
+                ),
+            );
+        let err1 = parse_manifest(&only_stage1).expect_err("stage1_bin without stage2_overlay");
+        assert!(err1.0.contains("stage1_bin"), "{}", err1.0);
+
+        let only_overlay = VALID_DRIVE10_TOML
+            .replace(
+                "dtb = \"boot/imx6q-mazda-cmu.dtb\"",
+                "dtb = \"boot/imx6q-mazda-cmu.dtb\"\nstage2_overlay = \"stage2-overlay.cpio.gz\"",
+            )
+            .replace(
+                "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"",
+                &format!(
+                    "dtb = \"fa8c090a5c08e35099743c0bc9f0875567c30b46bc0eb5897040d52ba0d7635a\"\nstage2_overlay = \"{ov_sha}\""
+                ),
+            );
+        let err2 = parse_manifest(&only_overlay).expect_err("stage2_overlay without stage1_bin");
+        assert!(err2.0.contains("stage2_overlay"), "{}", err2.0);
     }
 }

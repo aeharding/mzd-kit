@@ -6825,3 +6825,54 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
         .expect("conflict run");
     assert_eq!(conflict.status.code(), Some(1));
 }
+
+#[test]
+fn manifest_two_stage_stage1_bin_and_stage2_overlay_must_be_paired() {
+    let base = concat!(
+        "schema = 1\n",
+        "name = \"Greenlight\"\n",
+        "board = \"mazda-cmu-gen1\"\n",
+        "kexec_mode = \"staged\"\n",
+        "kexec_module = \"boot/oc_kexec_jump.ko\"\n",
+        "kernel = \"boot/zImage\"\n",
+        "dtb = \"boot/board.dtb\"\n",
+    );
+    let sha_base = concat!(
+        "\n[sha256]\n",
+        "kexec_module = \"1111111111111111111111111111111111111111111111111111111111111111\"\n",
+        "kernel = \"2222222222222222222222222222222222222222222222222222222222222222\"\n",
+        "dtb = \"3333333333333333333333333333333333333333333333333333333333333333\"\n",
+    );
+    let s1_sha = "4444444444444444444444444444444444444444444444444444444444444444";
+    let ov_sha = "5555555555555555555555555555555555555555555555555555555555555555";
+
+    let paired = format!(
+        "{base}stage1_bin = \"mzd-stage1.bin\"\nstage2_overlay = \"stage2-overlay.cpio.gz\"\n{sha_base}stage1_bin = \"{s1_sha}\"\nstage2_overlay = \"{ov_sha}\"\n"
+    );
+    let parsed = BootManifest::parse(&paired).expect("paired two-stage manifest parses");
+    assert_eq!(
+        parsed.stage1_bin.as_ref().map(|p| p.as_str()),
+        Some("mzd-stage1.bin")
+    );
+    assert_eq!(
+        parsed.stage2_overlay.as_ref().map(|p| p.as_str()),
+        Some("stage2-overlay.cpio.gz")
+    );
+
+    let only_s1 =
+        format!("{base}stage1_bin = \"mzd-stage1.bin\"\n{sha_base}stage1_bin = \"{s1_sha}\"\n");
+    let err1 = BootManifest::parse(&only_s1).expect_err("stage1_bin without stage2_overlay");
+    assert!(
+        err1.to_string().contains("stage1_bin and stage2_overlay"),
+        "{err1}"
+    );
+
+    let only_ov = format!(
+        "{base}stage2_overlay = \"stage2-overlay.cpio.gz\"\n{sha_base}stage2_overlay = \"{ov_sha}\"\n"
+    );
+    let err2 = BootManifest::parse(&only_ov).expect_err("stage2_overlay without stage1_bin");
+    assert!(
+        err2.to_string().contains("stage1_bin and stage2_overlay"),
+        "{err2}"
+    );
+}

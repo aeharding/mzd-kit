@@ -722,6 +722,17 @@ impl BootManifest {
             (None, Some(_)) => return Err(ManifestError::MissingField("stage2_overlay")),
             (path, digest) => (path, digest),
         };
+        if stage1_bin.is_some() != stage2_overlay.is_some() {
+            return Err(ManifestError::InvalidValue {
+                field: if stage1_bin.is_none() {
+                    "stage1_bin".to_string()
+                } else {
+                    "stage2_overlay".to_string()
+                },
+                reason: "stage1_bin and stage2_overlay must either both be set or both omitted"
+                    .to_string(),
+            });
+        }
         let (slot_initramfs, sha_slot_initramfs) = match (slot_initramfs, sha_slot_initramfs) {
             (Some(_), None) => return Err(ManifestError::MissingField("sha256.slot_initramfs")),
             (None, Some(_)) => return Err(ManifestError::MissingField("slot_initramfs")),

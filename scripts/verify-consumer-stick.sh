@@ -1550,11 +1550,13 @@ def verify_slot_initramfs_file(path, label):
     valid_magic = (
         head[:4] == b"\x28\xb5\x2f\xfd"
         or head[:2] == b"\x1f\x8b"
-        or head[:6] == b"\xfd7zXZ\x00"
         or head[:6] in (b"070701", b"070702")
     )
     if not valid_magic:
-        fail(f"{label}: slot_initramfs bad archive magic {head[:6]!r}")
+        fail(
+            f"{label}: slot_initramfs bad archive magic {head[:6]!r} "
+            f"(expected zstd, gzip, or uncompressed newc CPIO; xz is unsupported by Stage 1)"
+        )
         return
     ok(f"{label}: verified Stage 1 slot_initramfs ({sz} B, valid archive magic)")
 

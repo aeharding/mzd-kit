@@ -317,6 +317,93 @@ resolve_path_a_data_dev() {
     return 1
 }
 
+# Bounded wait for the active Path A eMMC data partition on Stage 1 (`#38`) cold boots.
+# Stage 1 quiesces uSDHC3 (`CMD0 + RSTA`), so Linux 7's `sdhci-esdhc-imx` probes eMMC
+# asynchronously while a compact `slot_initramfs` runs `/init` immediately:
+# - Strictly 0 ms fast-path when `MZD_P3_DEV` is set or `/dev/mmcblk0p4` is already present.
+# - If `/dev/mmcblk0p3` appears before `/dev/mmcblk0p4`, waits a short grace window (and keeps
+#   waiting whenever `/sys/block/mmcblk0/mmcblk0p4` is present) so `p3` (16 MiB factory Stage 2)
+#   can NEVER hijack a 4-partition Two-Stage boot!
+# - Emits an explicit `PATH_A_DISPATCH_FAIL` log and returns 1 on timeout (fail loud!).
+# Usage: wait_for_stage1_data_dev [p4_dev] [p3_dev] [max_ticks] [tick_us] [p3_grace_ticks] [sys_mmc0_dir] [test_allow_nonblock]
+wait_for_stage1_data_dev() {
+    w_p4="${1:-/dev/mmcblk0p4}"
+    w_p3="${2:-/dev/mmcblk0p3}"
+    w_max_ticks="${3:-${MZD_STAGE1_DEV_WAIT_TICKS:-150}}"
+    w_tick_us="${4:-${MZD_STAGE1_DEV_WAIT_US:-20000}}"
+    w_p3_grace="${5:-${MZD_STAGE1_P3_GRACE_TICKS:-10}}"
+    w_sys_mmc0="${6:-${MZD_SYS_MMC0_DIR:-/sys/block/mmcblk0}}"
+    w_allow_nb="${7:-0}"
+
+    if [ -n "${MZD_P3_DEV:-}" ]; then
+        printf '%s\n' "$MZD_P3_DEV"
+        return 0
+    fi
+    # 0 ms fast-path when p4 is already enumerated.
+    if [ -n "$w_p4" ] && [ ! -L "$w_p4" ]; then
+        if [ -b "$w_p4" ] || { [ "$w_allow_nb" = "1" ] && [ -e "$w_p4" ]; }; then
+            printf '%s\n' "$w_p4"
+            return 0
+        fi
+    fi
+
+    w_tick=0
+    w_p3_seen=0
+    while [ "$w_tick" -lt "$w_max_ticks" ]; do
+        if [ -n "$w_p4" ] && [ ! -L "$w_p4" ]; then
+            if [ -b "$w_p4" ] || { [ "$w_allow_nb" = "1" ] && [ -e "$w_p4" ]; }; then
+                printf '%s\n' "$w_p4"
+                return 0
+            fi
+        fi
+        w_p3_ready=0
+        if [ -n "$w_p3" ] && [ ! -L "$w_p3" ]; then
+            if [ -b "$w_p3" ] || { [ "$w_allow_nb" = "1" ] && [ -e "$w_p3" ]; }; then
+                w_p3_ready=1
+            fi
+        fi
+        if [ "$w_p3_ready" -eq 1 ]; then
+            if [ -e "${w_sys_mmc0}/mmcblk0p4" ]; then
+                # Partition 4 is already registered in sysfs; keep waiting for its device node.
+                w_p3_seen=0
+            elif [ "$w_p3_seen" -ge "$w_p3_grace" ]; then
+                printf '%s\n' "$w_p3"
+                return 0
+            fi
+        fi
+
+        w_step=1
+        if command -v usleep >/dev/null 2>&1; then
+            usleep "$w_tick_us" 2>/dev/null || { sleep 1; w_step=50; }
+        elif sleep 0.02 2>/dev/null; then
+            w_step=1
+        else
+            sleep 1
+            w_step=50
+        fi
+        w_tick=$((w_tick + w_step))
+        if [ "$w_p3_ready" -eq 1 ] && [ ! -e "${w_sys_mmc0}/mmcblk0p4" ]; then
+            w_p3_seen=$((w_p3_seen + w_step))
+        fi
+    done
+
+    if [ -n "$w_p4" ] && [ ! -L "$w_p4" ]; then
+        if [ -b "$w_p4" ] || { [ "$w_allow_nb" = "1" ] && [ -e "$w_p4" ]; }; then
+            printf '%s\n' "$w_p4"
+            return 0
+        fi
+    fi
+    if [ -n "$w_p3" ] && [ ! -L "$w_p3" ] && [ ! -e "${w_sys_mmc0}/mmcblk0p4" ]; then
+        if [ -b "$w_p3" ] || { [ "$w_allow_nb" = "1" ] && [ -e "$w_p3" ]; }; then
+            printf '%s\n' "$w_p3"
+            return 0
+        fi
+    fi
+
+    echo "PATH_A_DISPATCH_FAIL: stage1 timed out waiting for eMMC data partition (${w_p4} / ${w_p3})" >&2
+    return 1
+}
+
 # Decide whether background legacy Split-TOOB Live-USB Dev Override (`mzd-boot live-usb-boot --scan-dev`)
 # should launch. Strictly disabled on Path A `mmcblk0p3` boots (`p3-booted` present) and on
 # `mzd_boot.live_usb=1` boots so leaving an install USB stick plugged in after `path-a-install` /
@@ -904,7 +991,15 @@ try_path_a_mmcblk0p3_boot() {
     if [ -n "${MZD_STAGE1_VER:-}" ] && { [ "${MZD_STAGE1_SLOT:-}" = "a" ] || [ "${MZD_STAGE1_SLOT:-}" = "b" ]; }; then
         s1_mounted=0
         if [ "$p3_dir_mode" != "1" ]; then
-            [ -b "$p3_dev" ] && [ ! -L "$p3_dev" ] || return 1
+            if { [ -z "$p3_dev" ] || [ ! -b "$p3_dev" ] || [ -L "$p3_dev" ]; } \
+                && [ "${MZD_STAGE1_DEV_WAITED:-0}" != "1" ] && [ -z "${MZD_P3_DEV:-}" ]; then
+                s1_waited=$(wait_for_stage1_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 || true)
+                [ -n "$s1_waited" ] && p3_dev="$s1_waited"
+            fi
+            if [ -z "$p3_dev" ] || [ ! -b "$p3_dev" ] || [ -L "$p3_dev" ]; then
+                echo "PATH_A_DISPATCH_FAIL: stage1 eMMC data device unavailable (${p3_dev:-<empty>})" >&2
+                return 1
+            fi
             mkdir -p "$p3_mnt" 2>/dev/null || return 1
             if ! mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev "$p3_dev" "$p3_mnt" 2>/dev/null; then
                 echo "PATH_A_DISPATCH_FAIL: stage1 mount RO $p3_dev failed" >&2

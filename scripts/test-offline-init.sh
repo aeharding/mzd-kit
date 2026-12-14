@@ -4512,14 +4512,60 @@ S1_TRY_RC=$?
 if [ "$S1_SETTLE_RC" -eq 0 ] \
     && printf '%s\n' "$S1_SETTLE_OUT" | grep -Fq "MZB1_BOOT_SETTLE_OK" \
     && grep -Fq "mzb1 settle" "$S1_MZB1_LOG" \
+    && ! grep -Fq "boot-state settle" "$S1_MZB1_LOG" \
     && grep -Fxq "mzb1=1" "${S1_DIR}/settled-ok" \
     && [ "$S1_FAIL_RC" -ne 0 ] \
     && [ "$S1_TRY_RC" -eq 0 ] \
     && printf '%s\n' "$S1_TRY_OUT" | grep -Fq "BOOT_SETTLE_SKIPPED: live_usb_zero_write" \
     && [ ! -s "$S1_TRY_LOG" ]; then
-    pass "Stage 1 runtime (21d): settle-boot.sh atomically settles MZB1, fails loudly on write error, and enforces zero-write on Live-USB Try"
+    pass "Stage 1 runtime (21d): settle-boot.sh atomically settles MZB1 without invoking legacy boot-state settle (P1-1), fails loudly on error, and enforces zero-write on Live-USB Try"
 else
-    fail "Stage 1 runtime (21d): MZB1 settle check failed (rc=${S1_SETTLE_RC} fail_rc=${S1_FAIL_RC} try_rc=${S1_TRY_RC} out='${S1_SETTLE_OUT}')"
+    fail "Stage 1 runtime (21d): MZB1 settle check failed (rc=${S1_SETTLE_RC} fail_rc=${S1_FAIL_RC} try_rc=${S1_TRY_RC} log='$(cat "$S1_MZB1_LOG" 2>/dev/null)' out='${S1_SETTLE_OUT}')"
+fi
+
+# 21e (P1-4): wait_for_stage1_data_dev handles async eMMC probe, p3-before-p4 grace preference,
+#             legacy 3-partition fallback, and loud PATH_A_DISPATCH_FAIL timeout!
+S1_WAIT_DIR="${S1_DIR}/wait-dev"
+mkdir -p "${S1_WAIT_DIR}/sys-empty" "${S1_WAIT_DIR}/sys-has-p4/mmcblk0p4"
+
+# Case 1: 0 ms fast-path when p4 already exists
+: > "${S1_WAIT_DIR}/p4-fast"
+S1_W_FAST=$(sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    wait_for_stage1_data_dev '${S1_WAIT_DIR}/p4-fast' '${S1_WAIT_DIR}/p3-fast' 10 10000 3 '${S1_WAIT_DIR}/sys-empty' 1
+")
+
+# Case 2: p3 appears FIRST, then p4 arrives 40 ms later -> MUST prefer p4 (never hijacked by p3!)
+: > "${S1_WAIT_DIR}/p3-race"
+( sleep 0.04; : > "${S1_WAIT_DIR}/p4-race" ) &
+S1_W_RACE=$(sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    wait_for_stage1_data_dev '${S1_WAIT_DIR}/p4-race' '${S1_WAIT_DIR}/p3-race' 50 10000 8 '${S1_WAIT_DIR}/sys-empty' 1
+")
+wait
+
+# Case 3: legacy 3-partition (only p3 exists, no sysfs mmcblk0p4) -> falls back to p3 after grace window
+: > "${S1_WAIT_DIR}/p3-legacy"
+S1_W_LEG=$(sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    wait_for_stage1_data_dev '${S1_WAIT_DIR}/p4-missing' '${S1_WAIT_DIR}/p3-legacy' 20 10000 2 '${S1_WAIT_DIR}/sys-empty' 1
+")
+
+# Case 4: p3 present while sysfs reports mmcblk0p4 exists, but p4 dev node never arrives -> MUST fail loudly (never mount 16 MiB p3!)
+S1_W_TO_RC=0
+S1_W_TO_OUT=$(sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    wait_for_stage1_data_dev '${S1_WAIT_DIR}/p4-never' '${S1_WAIT_DIR}/p3-legacy' 3 10000 1 '${S1_WAIT_DIR}/sys-has-p4' 1
+" 2>&1) || S1_W_TO_RC=$?
+
+if [ "$S1_W_FAST" = "${S1_WAIT_DIR}/p4-fast" ] \
+    && [ "$S1_W_RACE" = "${S1_WAIT_DIR}/p4-race" ] \
+    && [ "$S1_W_LEG" = "${S1_WAIT_DIR}/p3-legacy" ] \
+    && [ "$S1_W_TO_RC" -ne 0 ] \
+    && printf '%s\n' "$S1_W_TO_OUT" | grep -Fq "PATH_A_DISPATCH_FAIL: stage1 timed out"; then
+    pass "Stage 1 runtime (21e): wait_for_stage1_data_dev handles 0ms fast-path, p3-before-p4 race, legacy p3 fallback, and loud timeout failure"
+else
+    fail "Stage 1 runtime (21e): wait_for_stage1_data_dev failed (fast='${S1_W_FAST}' race='${S1_W_RACE}' leg='${S1_W_LEG}' to_rc=${S1_W_TO_RC} to_out='${S1_W_TO_OUT}')"
 fi
 
 echo ""
