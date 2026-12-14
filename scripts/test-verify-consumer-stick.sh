@@ -607,7 +607,119 @@ write_stick(
     zimage_size=8_355_841,
 )
 
-# 24. Optional zstd multi-member concatenated initramfs (when zstd CLI is available)
+# 24. Pure-Python RFC 8878 raw Zstd frame helper (works even on hosts without `zstd` CLI!)
+def build_raw_zstd_frame(payload):
+    """Build a valid RFC 8878 single-segment Raw_Block Zstd frame (payload <= 128 KiB)."""
+    assert len(payload) <= 65535
+    # Magic + FHD (FCS_Flag=1 -> 2-byte FCS, Single_Segment=1, no dict, no checksum) = 0x60
+    # Wait: FCS_Flag=1 with Single_Segment=1 adds 256 to FCS per RFC 8878 Sec 3.1.1.1.4;
+    # use FCS_Flag=2 (4-byte exact FCS) + Single_Segment=1 => FHD = (2 << 6) | (1 << 5) = 0xA0.
+    hdr = b"\x28\xb5\x2f\xfd" + bytes([0xA0]) + struct.pack("<I", len(payload))
+    bh = (len(payload) << 3) | (0 << 1) | 1  # Raw_Block (0), Last_Block (1)
+    bh_bytes = bytes([bh & 0xFF, (bh >> 8) & 0xFF, (bh >> 16) & 0xFF])
+    return hdr + bh_bytes + payload
+
+
+# 24-synth: Stick with raw RFC 8878 zstd initramfs (no rootfs.tar, no cprxd in overlay)
+# Tests P1-1 fail-closed without zstd on EVERY platform (macOS and zstd-less Docker)!
+def write_synth_zstd_stick(dst, overlay_entries):
+    write_stick(dst, include_bootstrap=False, carrier_elf=None, option_a2_elf=None, omit_rootfs_tar=True, omit_cprxd=True)
+    inner = build_newc_cpio([("init", 0o100755, b"#!/bin/sh\n")])
+    zframe = build_raw_zstd_frame(inner)
+    pad = (4 - (len(zframe) % 4)) % 4
+    ir_bytes = zframe + (b"\x00" * pad) + build_newc_cpio(overlay_entries) if overlay_entries else zframe
+    old_ir = os.path.join(dst, "boot", "guest-initramfs.cpio.gz")
+    if os.path.exists(old_ir):
+        os.remove(old_ir)
+    new_rel = "boot/guest-initramfs.cpio.zst"
+    with open(os.path.join(dst, new_rel), "wb") as fh:
+        fh.write(ir_bytes)
+    new_sha = sha256_bytes(ir_bytes)
+    toml_p = os.path.join(dst, "cmu-boot.toml")
+    in_sha = False
+    fixed_toml = []
+    with open(toml_p, "r", encoding="utf-8") as fh:
+        for ln in fh.read().splitlines():
+            if ln.strip() == "[sha256]":
+                in_sha = True
+            elif ln.strip().startswith("["):
+                in_sha = False
+            if not in_sha and ln.startswith("initramfs = "):
+                fixed_toml.append(f'initramfs = "{new_rel}"')
+            elif in_sha and ln.startswith("initramfs = "):
+                fixed_toml.append(f'initramfs = "{new_sha}"')
+            else:
+                fixed_toml.append(ln)
+    new_toml = ("\n".join(fixed_toml) + "\n").encode("utf-8")
+    with open(toml_p, "wb") as fh:
+        fh.write(new_toml)
+    sums_p = os.path.join(dst, "SHA256SUMS")
+    with open(sums_p, "r", encoding="utf-8") as fh:
+        slines = fh.read().splitlines()
+    fixed_sums = []
+    for ln in slines:
+        if ln.endswith("  boot/guest-initramfs.cpio.gz"):
+            fixed_sums.append(f"{new_sha}  {new_rel}")
+        elif ln.endswith("  cmu-boot.toml"):
+            fixed_sums.append(f"{sha256_bytes(new_toml)}  cmu-boot.toml")
+        else:
+            fixed_sums.append(ln)
+    with open(sums_p, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(fixed_sums) + "\n")
+
+
+write_synth_zstd_stick(os.path.join(root, "synth-zstd-only"), [])
+write_synth_zstd_stick(
+    os.path.join(root, "synth-zstd-bad-overlay"),
+    [("usr/bin/cprxd", 0o100755, bad_cprxd_no_uuid)],
+)
+
+# 28. P2-1: Truncated gzip member (valid CPIO payload inside, missing last 4 bytes of gzip trailer)
+bad_trunc_gz = os.path.join(root, "bad-trunc-gzip")
+write_stick(bad_trunc_gz, omit_rootfs_tar=True, omit_cprxd=True)
+trunc_cpio = build_newc_cpio([("init", 0o100755, b"#!/bin/sh\n")])
+trunc_gz = gzip.compress(trunc_cpio)[:-4]
+with open(os.path.join(bad_trunc_gz, "boot", "guest-initramfs.cpio.gz"), "wb") as fh:
+    fh.write(trunc_gz)
+tsha = sha256_bytes(trunc_gz)
+toml_p = os.path.join(bad_trunc_gz, "cmu-boot.toml")
+in_sha = False
+fixed_toml = []
+with open(toml_p, "r", encoding="utf-8") as fh:
+    for ln in fh.read().splitlines():
+        if ln.strip() == "[sha256]":
+            in_sha = True
+        elif ln.strip().startswith("["):
+            in_sha = False
+        if in_sha and ln.startswith("initramfs = "):
+            fixed_toml.append(f'initramfs = "{tsha}"')
+        else:
+            fixed_toml.append(ln)
+new_toml = ("\n".join(fixed_toml) + "\n").encode("utf-8")
+with open(toml_p, "wb") as fh:
+    fh.write(new_toml)
+sums_p = os.path.join(bad_trunc_gz, "SHA256SUMS")
+with open(sums_p, "r", encoding="utf-8") as fh:
+    slines = fh.read().splitlines()
+fixed_sums = []
+for ln in slines:
+    if ln.endswith("  boot/guest-initramfs.cpio.gz"):
+        fixed_sums.append(f"{tsha}  boot/guest-initramfs.cpio.gz")
+    elif ln.endswith("  cmu-boot.toml"):
+        fixed_sums.append(f"{sha256_bytes(new_toml)}  cmu-boot.toml")
+    else:
+        fixed_sums.append(ln)
+with open(sums_p, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(fixed_sums) + "\n")
+
+# 29. P2-2: Symlinked rootfs.tar when SHA256SUMS is missing must still report rootfs.tar symlink
+bad_sym_rf_nosums = os.path.join(root, "bad-symlink-rootfs-nosums")
+write_stick(bad_sym_rf_nosums)
+os.remove(os.path.join(bad_sym_rf_nosums, "SHA256SUMS"))
+os.remove(os.path.join(bad_sym_rf_nosums, "rootfs.tar"))
+os.symlink("/etc/hosts", os.path.join(bad_sym_rf_nosums, "rootfs.tar"))
+
+# 24-cli: Optional zstd CLI multi-member concatenated initramfs (when zstd CLI is available)
 if shutil.which("zstd") is not None:
     write_stick(os.path.join(root, "valid-zstd-concat"), ir_use_zstd_concat=True)
     write_stick(
@@ -618,7 +730,7 @@ if shutil.which("zstd") is not None:
     # Also test cprxd inside the zstd-compressed base frame itself
     zbin = shutil.which("zstd")
     bad_zstd_inner = os.path.join(root, "bad-zstd-inner-cprxd")
-    write_stick(bad_zstd_inner, ir_use_zstd_concat=True)
+    write_stick(bad_zstd_inner, ir_use_zstd_concat=True, omit_rootfs_tar=True)
     inner_cpio = build_newc_cpio([("usr/bin/cprxd", 0o100755, bad_cprxd_no_dbus)])
     zframe = subprocess.run([zbin, "-q", "-c"], input=inner_cpio, capture_output=True, check=True).stdout
     ir_path = os.path.join(bad_zstd_inner, "boot", "guest-initramfs.cpio.zst")
@@ -757,36 +869,67 @@ expect_fail "23. Oversized Split-TOOB type=0 zImage+DTB (> 7.969 MiB) FAILS CLOS
 
 if command -v zstd >/dev/null 2>&1; then
   expect_pass "24a. Valid multi-member zstd+overlay guest-initramfs.cpio.zst PASSES" \
-    --require-zstd "${TMP_ROOT}/valid-zstd-concat"
+    "${TMP_ROOT}/valid-zstd-concat"
   expect_fail "24b. Lobotomized cprxd in overlay appended after zstd frame FAILS CLOSED" \
-    "boot/guest-initramfs.cpio.zst:/usr/bin/cprxd" --require-zstd "${TMP_ROOT}/bad-zstd-concat-cprxd"
+    "boot/guest-initramfs.cpio.zst:/usr/bin/cprxd" "${TMP_ROOT}/bad-zstd-concat-cprxd"
   expect_fail "24c. Lobotomized cprxd inside zstd-compressed base frame FAILS CLOSED" \
-    "missing DT_NEEDED \`libdbus-1.so.3\`" --require-zstd "${TMP_ROOT}/bad-zstd-inner-cprxd"
-  # 24d: Even if zstd is hidden from PATH, RFC 8878 frame skipping still catches appended overlays,
-  # and --require-zstd fails closed on un-decompressed zstd frames!
-  if [ ! -x /usr/bin/zstd ] && [ ! -x /bin/zstd ] && [ ! -x /usr/bin/unzstd ] && [ ! -x /bin/unzstd ]; then
-    OUT_NOZ=""
-    RC_NOZ=0
-    OUT_NOZ="$(PATH=/usr/bin:/bin "${VERIFIER}" "${TMP_ROOT}/bad-zstd-concat-cprxd" 2>&1)" || RC_NOZ=$?
-    if [ "${RC_NOZ}" -ne 0 ] && printf '%s\n' "${OUT_NOZ}" | grep -Fq -- "boot/guest-initramfs.cpio.zst:/usr/bin/cprxd"; then
-      pass "24d. Without zstd on PATH, RFC 8878 frame walk STILL catches lobotomized appended overlay cprxd"
-    else
-      fail "24d. Without zstd on PATH, failed to catch lobotomized appended overlay cprxd (rc=${RC_NOZ})"
-      printf '%s\n' "${OUT_NOZ}" >&2
-    fi
-    OUT_REQZ=""
-    RC_REQZ=0
-    OUT_REQZ="$(PATH=/usr/bin:/bin "${VERIFIER}" --require-zstd "${TMP_ROOT}/valid-zstd-concat" 2>&1)" || RC_REQZ=$?
-    if [ "${RC_REQZ}" -ne 0 ] && printf '%s\n' "${OUT_REQZ}" | grep -Fq -- "zstd decompressor not installed"; then
-      pass "24e. --require-zstd FAILS CLOSED when zstd is missing from PATH"
-    else
-      fail "24e. --require-zstd did not fail closed without zstd (rc=${RC_REQZ})"
-      printf '%s\n' "${OUT_REQZ}" >&2
-    fi
-  fi
+    "missing DT_NEEDED \`libdbus-1.so.3\`" "${TMP_ROOT}/bad-zstd-inner-cprxd"
+  expect_pass "24c2. Backwards-compatible --require-zstd alias PASSES on valid zstd stick" \
+    --require-zstd "${TMP_ROOT}/valid-zstd-concat"
 else
-  echo "  [INFO] zstd CLI not installed in container; skipping zstd-specific tests (24a-24e)"
+  echo "  [INFO] zstd CLI not installed in container; skipping zstd-decompression tests (24a-24c2)"
 fi
+
+# 24d-24f (P1-1): Verify missing-zstd behavior on EVERY platform (by hiding brew zstd when absent
+# from /usr/bin:/bin, or directly in containers without zstd!)
+if [ ! -x /usr/bin/zstd ] && [ ! -x /bin/zstd ] && [ ! -x /usr/bin/unzstd ] && [ ! -x /bin/unzstd ]; then
+  ZSTD_FAIL_TARGET="${TMP_ROOT}/synth-zstd-only"
+  if [ -d "${TMP_ROOT}/bad-zstd-inner-cprxd" ]; then
+    ZSTD_FAIL_TARGET="${TMP_ROOT}/bad-zstd-inner-cprxd"
+  fi
+  OUT_DEFZ=""
+  RC_DEFZ=0
+  OUT_DEFZ="$(PATH=/usr/bin:/bin "${VERIFIER}" "${ZSTD_FAIL_TARGET}" 2>&1)" || RC_DEFZ=$?
+  if [ "${RC_DEFZ}" -ne 0 ] \
+     && printf '%s\n' "${OUT_DEFZ}" | grep -Fq -- "zstd decompressor not installed" \
+     && ! printf '%s\n' "${OUT_DEFZ}" | grep -Fq -- "[PASS] No cprxd binary present"; then
+    pass "24d. P1-1: Default invocation FAILS CLOSED on .cpio.zst when zstd is missing (never false-passes)"
+  else
+    fail "24d. P1-1: Default invocation failed to fail closed cleanly without zstd (rc=${RC_DEFZ})"
+    printf '%s\n' "${OUT_DEFZ}" >&2
+  fi
+
+  OUT_ALLOW_BAD=""
+  RC_ALLOW_BAD=0
+  OUT_ALLOW_BAD="$(PATH=/usr/bin:/bin "${VERIFIER}" --allow-missing-zstd "${TMP_ROOT}/synth-zstd-bad-overlay" 2>&1)" || RC_ALLOW_BAD=$?
+  if [ "${RC_ALLOW_BAD}" -ne 0 ] \
+     && printf '%s\n' "${OUT_ALLOW_BAD}" | grep -Fq -- "boot/guest-initramfs.cpio.zst:/usr/bin/cprxd"; then
+    pass "24e. P1-1: --allow-missing-zstd STILL walks RFC 8878 frame boundary and catches lobotomized appended overlay cprxd"
+  else
+    fail "24e. P1-1: --allow-missing-zstd failed to catch lobotomized appended overlay cprxd (rc=${RC_ALLOW_BAD})"
+    printf '%s\n' "${OUT_ALLOW_BAD}" >&2
+  fi
+
+  OUT_ALLOW_OK=""
+  RC_ALLOW_OK=0
+  OUT_ALLOW_OK="$(PATH=/usr/bin:/bin "${VERIFIER}" --allow-missing-zstd "${TMP_ROOT}/synth-zstd-only" 2>&1)" || RC_ALLOW_OK=$?
+  if [ "${RC_ALLOW_OK}" -eq 0 ] \
+     && printf '%s\n' "${OUT_ALLOW_OK}" | grep -Fq -- "[WARN] No cprxd binary verified" \
+     && ! printf '%s\n' "${OUT_ALLOW_OK}" | grep -Fq -- "[PASS] No cprxd binary present"; then
+    pass "24f. P1-1: --allow-missing-zstd emits [WARN] (never [PASS] No cprxd binary present) when zstd frames were skipped"
+  else
+    fail "24f. P1-1: --allow-missing-zstd did not warn cleanly (rc=${RC_ALLOW_OK})"
+    printf '%s\n' "${OUT_ALLOW_OK}" >&2
+  fi
+fi
+
+# 28 (P2-1): Truncated gzip member fails closed even when inner CPIO reached TRAILER!!!
+expect_fail "28. P2-1: Truncated gzip initramfs member (missing EOF/trailer) FAILS CLOSED" \
+  "truncated gzip member" "${TMP_ROOT}/bad-trunc-gzip"
+
+# 29 (P2-2): Symlinked rootfs.tar still reported visibly when root SHA256SUMS is missing
+expect_fail "29. P2-2: Symlinked rootfs.tar reported visibly even when SHA256SUMS is missing" \
+  "rootfs.tar: symlink forbidden: rootfs.tar" "${TMP_ROOT}/bad-symlink-rootfs-nosums"
 
 # 27. Live integration with real boot/usb-bootstrapper/build-usb-bootstrapper.sh
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"

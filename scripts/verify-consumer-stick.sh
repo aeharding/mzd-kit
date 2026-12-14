@@ -7,7 +7,7 @@
 # bootstrapper, and cprxd BlueZ-DBus invariant passes!
 #
 # Usage:
-#   scripts/verify-consumer-stick.sh <USB_DIR> [--allow-bench] [--require-zstd]
+#   scripts/verify-consumer-stick.sh <USB_DIR> [--allow-bench] [--allow-missing-zstd]
 #                                    [--mzd-pack <BIN>] [--mzd-boot <BIN>]
 #
 # Checks enforced (fail-closed):
@@ -23,9 +23,10 @@
 #      trigger, zero stray *.up files, and no UNINSTALL_MZD_BOOTSTRAP marker.
 #   5. cprxd BlueZ-DBus footgun killer: inspects rootfs.tar (and boot/rootfs.tar) and
 #      initramfs / guest-initramfs*.cpio* (supporting multi-member concatenated CPIO +
-#      gzip + xz + RFC 8878 zstd frames when zstd is available). If cprxd is present,
-#      FAILS CLOSED unless it is an ARMv7 LE ELF with DT_NEEDED libdbus-1.so.3 AND
-#      embeds BOTH ec884348-cd41-40a2-9727-575d50bf1fd3 AND bluez_profiles_ready.
+#      gzip + xz + RFC 8878 zstd frames; fails closed if a zstd frame is encountered
+#      and zstd is not installed, unless --allow-missing-zstd is passed). If cprxd is
+#      present, FAILS CLOSED unless it is an ARMv7 LE ELF with DT_NEEDED libdbus-1.so.3
+#      AND embeds BOTH ec884348-cd41-40a2-9727-575d50bf1fd3 AND bluez_profiles_ready.
 #   6. Split-TOOB safe IBC /dev/ffx00 cap: zImage + DTB <= 8,355,840 B (when split) and
 #      zImage + DTB + mzd_boot_initramfs <= 18,673,664 B (17.808 MiB).
 #   7. Cross-checks via `mzd-pack verify --dir` and `mzd-boot verify-bundle --boot-dir --json`
@@ -39,17 +40,18 @@ Usage:
   scripts/verify-consumer-stick.sh <USB_DIR> [OPTIONS]
 
 Options:
-  --allow-bench       Allow bench/telnet kernel cmdline tokens (mzd.bench=1, etc.)
-  --require-zstd      Fail closed if a zstd-compressed initramfs is present and zstd is missing
-  --mzd-pack <BIN>    Explicit mzd-pack binary to run `mzd-pack verify --dir <USB_DIR>`
-  --mzd-boot <BIN>    Explicit mzd-boot binary to run `mzd-boot verify-bundle --boot-dir <USB_DIR> --json`
-  -h, --help          Show this help text
+  --allow-bench          Allow bench/telnet kernel cmdline tokens (mzd.bench=1, etc.)
+  --allow-missing-zstd   Bypass fail-closed check when zstd is missing for .cpio.zst frames
+  --require-zstd         Backwards-compatible alias for the default fail-closed zstd check
+  --mzd-pack <BIN>       Explicit mzd-pack binary to run `mzd-pack verify --dir <USB_DIR>`
+  --mzd-boot <BIN>       Explicit mzd-boot binary to run `mzd-boot verify-bundle --boot-dir <USB_DIR> --json`
+  -h, --help             Show this help text
 EOF
 }
 
 USB_DIR=""
 ALLOW_BENCH=0
-REQUIRE_ZSTD=0
+ALLOW_MISSING_ZSTD=0
 MZD_PACK_BIN=""
 MZD_PACK_EXPLICIT=0
 MZD_BOOT_BIN=""
@@ -61,8 +63,12 @@ while [ $# -gt 0 ]; do
       ALLOW_BENCH=1
       shift
       ;;
+    --allow-missing-zstd)
+      ALLOW_MISSING_ZSTD=1
+      shift
+      ;;
     --require-zstd)
-      REQUIRE_ZSTD=1
+      ALLOW_MISSING_ZSTD=0
       shift
       ;;
     --mzd-pack)
@@ -133,7 +139,7 @@ echo "=== mzd-kit Consumer USB Stick Verifier (read-only) ==="
 echo "Target: ${USB_DIR}"
 
 PY_RC=0
-python3 - "${USB_DIR}" "${ALLOW_BENCH}" "${REQUIRE_ZSTD}" << 'PYEOF' || PY_RC=$?
+python3 - "${USB_DIR}" "${ALLOW_BENCH}" "${ALLOW_MISSING_ZSTD}" << 'PYEOF' || PY_RC=$?
 import hashlib
 import lzma
 import os
@@ -1046,6 +1052,10 @@ def walk_initramfs_stream(data, files_map, symlinks_map, label, zstd_cmd, state,
                 out += decomp.flush()
             except zlib.error as exc:
                 raise ValueError(f"{label}: corrupt gzip member at offset {pos}: {exc}")
+            if not decomp.eof:
+                raise ValueError(
+                    f"{label}: truncated gzip member at offset {pos} (missing EOF/trailer)"
+                )
             consumed = (n - pos) - len(decomp.unused_data)
             if consumed <= 0:
                 raise ValueError(f"{label}: gzip member at offset {pos} made zero progress")
@@ -1068,6 +1078,10 @@ def walk_initramfs_stream(data, files_map, symlinks_map, label, zstd_cmd, state,
                     raise ValueError(f"{label}: xz member exceeds {MAX_DECOMPRESSED_BYTES} B cap")
             except lzma.LZMAError as exc:
                 raise ValueError(f"{label}: corrupt xz member at offset {pos}: {exc}")
+            if not decomp.eof:
+                raise ValueError(
+                    f"{label}: truncated xz member at offset {pos} (missing EOF/trailer)"
+                )
             consumed = (n - pos) - len(decomp.unused_data)
             if consumed <= 0:
                 raise ValueError(f"{label}: xz member at offset {pos} made zero progress")
@@ -1210,13 +1224,13 @@ def inspect_rootfs_tar(tar_path, rel_label):
     return len(candidates)
 
 
-def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, require_zstd):
+def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, allow_missing_zstd):
     try:
         with open(ir_path, "rb") as fh:
             raw = fh.read()
     except OSError as exc:
         fail(f"{rel_label}: unreadable initramfs: {exc}")
-        return 0
+        return 0, 0
 
     files_map = {}
     symlinks_map = {}
@@ -1239,28 +1253,31 @@ def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, require_zstd):
             )
     except ValueError as exc:
         fail(str(exc))
-        return 0
+        return 0, state["skipped_zstd_frames"]
 
-    if state["skipped_zstd_frames"] > 0:
-        msg = (
-            f"{rel_label}: zstd decompressor not installed on host; skipped "
-            f"{state['skipped_zstd_frames']} zstd frame(s) (uncompressed overlays still inspected)"
-        )
-        if require_zstd:
-            fail(msg)
+    skipped = state["skipped_zstd_frames"]
+    if skipped > 0:
+        if allow_missing_zstd:
+            warn(
+                f"{rel_label}: --allow-missing-zstd enabled; skipped {skipped} zstd frame(s) "
+                f"without decompression (uncompressed overlays still inspected)"
+            )
         else:
-            warn(msg)
+            fail(
+                f"{rel_label}: zstd decompressor not installed on host; cannot inspect "
+                f"{skipped} zstd frame(s) (install zstd or pass --allow-missing-zstd)"
+            )
 
     candidates = resolve_archive_cprxd_candidates(files_map, symlinks_map, rel_label)
     for desc, blob in candidates:
         validate_cprxd_binary(blob, desc)
-    return len(candidates)
+    return len(candidates), skipped
 
 
 def main():
     usb_dir = sys.argv[1]
     allow_bench = sys.argv[2] == "1"
-    require_zstd = sys.argv[3] == "1"
+    allow_missing_zstd = sys.argv[3] == "1"
 
     # 0. Root directory must exist, be a real directory, and not a symlink.
     try:
@@ -1325,6 +1342,7 @@ def main():
 
     sums_path, _sums_st, sums_err = resolve_no_symlink(usb_dir, "SHA256SUMS")
     root_sums = {}
+    reported_rootfs_errors = set()
     if sums_err is not None:
         fail(f"SHA256SUMS: {sums_err}")
     else:
@@ -1366,6 +1384,7 @@ def main():
                     _rfp, _rfst, rferr = resolve_no_symlink(usb_dir, rf_rel)
                     if rferr is not None:
                         fail(f"{rf_rel}: {rferr}")
+                        reported_rootfs_errors.add(rf_rel)
                     elif rf_rel not in root_sums:
                         fail(f"{rf_rel} is present on stick but missing from root SHA256SUMS")
 
@@ -1538,12 +1557,16 @@ def main():
     print("\n[5/6] cprxd BlueZ-DBus & CarPlay EIR UUID inspection")
     zstd_cmd = find_zstd_cli()
     cprxd_checked = 0
+    total_skipped_zstd_frames = 0
 
     for rf_rel in ("rootfs.tar", "boot/rootfs.tar"):
         if os.path.lexists(os.path.join(usb_dir, rf_rel)):
             rf_path, _rfst, rferr = resolve_no_symlink(usb_dir, rf_rel)
             if rferr is None:
                 cprxd_checked += inspect_rootfs_tar(rf_path, rf_rel)
+            elif rf_rel not in reported_rootfs_errors:
+                fail(f"{rf_rel}: {rferr}")
+                reported_rootfs_errors.add(rf_rel)
 
     # Collect declared initramfs plus any guest-initramfs*.cpio* at root or boot/
     ir_rels = []
@@ -1563,10 +1586,18 @@ def main():
         if irerr is not None:
             fail(f"initramfs `{ir_rel}`: {irerr}")
             continue
-        cprxd_checked += inspect_initramfs_file(ir_path, ir_rel, zstd_cmd, require_zstd)
+        checked_n, skipped_n = inspect_initramfs_file(ir_path, ir_rel, zstd_cmd, allow_missing_zstd)
+        cprxd_checked += checked_n
+        total_skipped_zstd_frames += skipped_n
 
     if cprxd_checked == 0:
-        ok("No cprxd binary present in rootfs.tar or initramfs archives (non-CarPlay OS; N/A)")
+        if total_skipped_zstd_frames > 0:
+            warn(
+                f"No cprxd binary verified, and {total_skipped_zstd_frames} zstd frame(s) "
+                f"were not decompressed (install zstd for full cprxd coverage)"
+            )
+        else:
+            ok("No cprxd binary present in rootfs.tar or initramfs archives (non-CarPlay OS; N/A)")
 
     # ------------------------------------------------------------------
     # 6. Split-TOOB safe IBC /dev/ffx00 size cap
