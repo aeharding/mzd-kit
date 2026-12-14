@@ -300,6 +300,12 @@ mod linux_fb0 {
             if ptr == MAP_FAILED {
                 return None;
             }
+            // Clear framebuffer to solid black immediately on open so unblanked scanout
+            // never displays stale DDR3 contents prior to the first `present()`.
+            // SAFETY: `ptr` is valid for `smem_len` writable bytes from `mmap_offset`.
+            unsafe {
+                ptr::write_bytes(ptr as *mut u8, 0, smem_len);
+            }
             Some(Self {
                 file,
                 ptr: ptr as *mut u8,

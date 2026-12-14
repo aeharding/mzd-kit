@@ -1633,10 +1633,15 @@ pub fn run_as_pid1() -> ! {
         linux_sys::enable_usb_hub_power_best_effort();
     }
 
-    // Open & unblank `/dev/fb0`. For batch flash-helper actions, immediately blit 0% "Preparing"
-    // and wake MAX9259 LVDS; for interactive Stage 2 Menu, let the menu paint its exact first
-    // screen (MainMenu / ConfirmInstall / Recovery) BEFORE waking MAX9259 LVDS so the driver sees
-    // zero intermediate flash!
+    // Blank MAX9259 LVDS backlight (PWM=0) BEFORE opening/unblanking `/dev/fb0` so warm kexec
+    // from Stock 74.00.324A (`HdcpModeStatus=1` + 50% backlight) transitions cleanly
+    // `Stock -> solid black -> crisp Stage 2 UI` with 0 ms of HDCP confetti snow!
+    linux_sys::blank_lvds_display_best_effort();
+
+    // Open, zero-fill black, and unblank `/dev/fb0`. For batch flash-helper actions, immediately
+    // blit 0% "Preparing" and wake MAX9259 LVDS; for interactive Stage 2 Menu, keep LVDS dark
+    // until the menu paints its exact first screen (MainMenu / ConfirmInstall / Recovery) so the
+    // driver sees zero intermediate flash or HDCP snow!
     let _ = linux_sys::wait_char_dev(
         Path::new("/dev/fb0"),
         "/sys/class/graphics/fb0/dev",
@@ -2019,18 +2024,40 @@ pub(crate) mod linux_sys {
         attempts: usize,
         delay: Duration,
     ) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
         let cpath = dev_path.to_str().and_then(|s| CString::new(s).ok());
         for _ in 0..attempts {
-            if let Ok(m) = std::fs::symlink_metadata(dev_path) {
-                if m.file_type().is_symlink() {
-                    return false;
+            if let Some((maj, min)) = parse_sysfs_dev(sysfs_dev_path) {
+                let expected_dev = encode_linux_dev(maj, min) as u64;
+                match std::fs::symlink_metadata(dev_path) {
+                    Ok(m) => {
+                        if m.file_type().is_symlink() {
+                            return false;
+                        }
+                        if m.file_type().is_block_device() && m.rdev() == expected_dev {
+                            return true;
+                        }
+                        if m.file_type().is_block_device() {
+                            // Refresh stale CONFIG_DEVTMPFS=n node whose rdev drifted.
+                            let _ = std::fs::remove_file(dev_path);
+                        } else {
+                            return false;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return false,
                 }
-                if m.file_type().is_block_device() {
-                    return true;
+                if let Some(cp) = &cpath {
+                    mknod_dev(cp, S_IFBLK, maj, min);
+                    if let Ok(m) = std::fs::symlink_metadata(dev_path)
+                        && !m.file_type().is_symlink()
+                        && m.file_type().is_block_device()
+                        && m.rdev() == expected_dev
+                    {
+                        return true;
+                    }
                 }
-            }
-            if let (Some(cp), Some((maj, min))) = (&cpath, parse_sysfs_dev(sysfs_dev_path)) {
-                mknod_dev(cp, S_IFBLK, maj, min);
             }
             std::thread::sleep(delay);
         }
@@ -2571,13 +2598,23 @@ pub(crate) mod linux_sys {
         }
     }
 
-    /// Fade LVDS backlight cleanly to PWM=0 before rebooting so the panel never flashes static.
+    /// Fade LVDS backlight cleanly to PWM=0 (at PID-1 entry before `/dev/fb0` unblank, and before
+    /// rebooting) so the panel never flashes warm-kexec HDCP confetti snow or static.
+    /// Materializes `/dev/ttymxc0` via `wait_char_dev` first so this works at PID-1 start on
+    /// Stock `3.0.35` (`CONFIG_DEVTMPFS=n`).
     pub(crate) fn blank_lvds_display_best_effort() {
+        let _ = wait_char_dev(
+            Path::new("/dev/ttymxc0"),
+            "/sys/class/tty/ttymxc0/dev",
+            5,
+            Duration::from_millis(20),
+        );
         let Ok(mut tty) = OpenOptions::new()
             .write(true)
             .custom_flags(O_NOCTTY | crate::os_o_nofollow() | crate::os_o_cloexec())
             .open("/dev/ttymxc0")
         else {
+            println!("GL_FLASH_HELPER_LVDS_BLANK: warn=open_ttymxc0");
             return;
         };
         let fd = tty.as_raw_fd();
@@ -2594,7 +2631,11 @@ pub(crate) mod linux_sys {
             let _ = unsafe { ioctl(fd, TCSETS, &tio) };
         }
         let blank = encode_lvds_brightness_cmd(0);
-        let _ = tty.write_all(&blank);
+        if tty.write_all(&blank).is_ok() {
+            println!("GL_FLASH_HELPER_LVDS_BLANK: ok");
+        } else {
+            println!("GL_FLASH_HELPER_LVDS_BLANK: warn=write");
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
 
@@ -3993,6 +4034,14 @@ pub(crate) mod linux_sys {
             50,
             Duration::from_millis(100),
         );
+        if !wait_block_dev(
+            Path::new("/dev/mmcblk0p1"),
+            "/sys/block/mmcblk0/mmcblk0p1/dev",
+            20,
+            Duration::from_millis(50),
+        ) {
+            eprintln!("STAGE2_MMC_P1_WARN: /dev/mmcblk0p1 did not appear via sysfs");
+        }
         let has_p4 = wait_block_dev(
             Path::new("/dev/mmcblk0p4"),
             "/sys/block/mmcblk0/mmcblk0p4/dev",

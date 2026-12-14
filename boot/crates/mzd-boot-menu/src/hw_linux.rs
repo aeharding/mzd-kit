@@ -820,13 +820,44 @@ where
     }
 }
 
+/// Parse a Linux sysfs `dev` attribute (`"<major>:<minor>\n"`) into validated `(major, minor)`.
+/// Enforces Linux 12-bit major (`1..=4095`) and 20-bit minor (`0..=1_048_575`) bounds.
+pub fn parse_sysfs_dev_major_minor(raw: &str) -> Result<(u32, u32), String> {
+    let trimmed = raw.trim();
+    let (maj_s, min_s) = trimmed
+        .split_once(':')
+        .ok_or_else(|| format!("malformed sysfs dev string {trimmed:?} (expected major:minor)"))?;
+    let major = maj_s
+        .parse::<u32>()
+        .map_err(|e| format!("invalid sysfs major {maj_s:?}: {e}"))?;
+    let minor = min_s
+        .parse::<u32>()
+        .map_err(|e| format!("invalid sysfs minor {min_s:?}: {e}"))?;
+    if major == 0 || major > 0x0fff {
+        return Err(format!("sysfs block major {major} outside 1..=4095"));
+    }
+    if minor > 0x000f_ffff {
+        return Err(format!("sysfs block minor {minor} outside 0..=1048575"));
+    }
+    Ok((major, minor))
+}
+
+/// Encode `(major, minor)` into Linux kernel `dev_t` format (`<linux/kdev_t.h>` `new_encode_dev` /
+/// glibc `makedev` for 12-bit major and 20-bit minor).
+pub fn encode_linux_dev(major: u32, minor: u32) -> u64 {
+    let maj = u64::from(major & 0x0fff);
+    let min_lo = u64::from(minor & 0xff);
+    let min_hi = u64::from(minor & !0xff);
+    min_lo | (maj << 8) | (min_hi << 12)
+}
+
 #[cfg(target_os = "linux")]
 mod linux_hw {
     use super::*;
     use mzd_boot_kexec::kexec::{probe_reverse_engaged, verify_os_bundle};
-    use std::ffi::{c_char, c_int, c_ulong, c_void, CString};
+    use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
     use std::fs::{self, File, OpenOptions};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
     use std::os::unix::io::{AsRawFd, RawFd};
     use std::path::Path;
     use std::ptr;
@@ -1066,8 +1097,20 @@ mod linux_hw {
         mode: DrmModeModeInfo,
     }
 
+    const AT_FDCWD: c_int = -100;
+    const S_IFBLK: u32 = 0o060_000;
+    const EEXIST: i32 = 17;
+
+    #[cfg(target_arch = "arm")]
+    const SYS_MKNODAT: c_long = 324;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_MKNODAT: c_long = 259;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_MKNODAT: c_long = 33;
+
     unsafe extern "C" {
         fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
+        fn syscall(num: c_long, ...) -> c_long;
         #[cfg(target_env = "musl")]
         fn mmap(
             addr: *mut c_void,
@@ -1877,6 +1920,104 @@ mod linux_hw {
                 .unwrap_or(false)
         }
 
+        /// Ensure `dev_path` exists as a verified non-symlink block device matching the
+        /// `major:minor` published in `sysfs_dev_path`.
+        ///
+        /// On Linux kernels with `CONFIG_DEVTMPFS=y` (Linux 7), `dev_path` already exists with
+        /// matching `rdev` and returns `Ok(true)` with zero `mknodat` syscalls. On Stock `3.0.35`
+        /// (`CONFIG_DEVTMPFS=n`, no `udev` in Stage 2 PID 1), materializes `/dev/sd*` via
+        /// `SYS_mknodat(AT_FDCWD, path, S_IFBLK | 0o600, dev)` and refreshes stale `rdev` nodes on
+        /// hotplug replug. Fails closed (`Err`) on symlinks, non-block squatters, malformed sysfs,
+        /// or `mknodat` errors.
+        pub(super) fn ensure_block_dev_node_from_sysfs(
+            dev_path: &Path,
+            sysfs_dev_path: &Path,
+        ) -> Result<bool, String> {
+            let raw = match fs::read_to_string(sysfs_dev_path) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => {
+                    return Err(format!("read {}: {e}", sysfs_dev_path.display()));
+                }
+            };
+            let (major, minor) = parse_sysfs_dev_major_minor(&raw)?;
+            let expected_dev = encode_linux_dev(major, minor);
+
+            match fs::symlink_metadata(dev_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing symlinked block device {}",
+                            dev_path.display()
+                        ));
+                    }
+                    if meta.file_type().is_block_device() {
+                        if meta.rdev() == expected_dev {
+                            return Ok(true);
+                        }
+                        // Stale CONFIG_DEVTMPFS=n node from a previous hotplug: replace cleanly.
+                        fs::remove_file(dev_path).map_err(|e| {
+                            format!(
+                                "remove stale block node {} (rdev={:#x}, want {major}:{minor}): {e}",
+                                dev_path.display(),
+                                meta.rdev()
+                            )
+                        })?;
+                    } else {
+                        return Err(format!(
+                            "{} exists but is not a block device",
+                            dev_path.display()
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("stat {}: {e}", dev_path.display()));
+                }
+            }
+
+            let cpath = CString::new(dev_path.to_string_lossy().as_bytes())
+                .map_err(|_| format!("invalid block device path {}", dev_path.display()))?;
+            let mode: c_ulong = (S_IFBLK | 0o600) as c_ulong;
+            // SAFETY: Valid AT_FDCWD + NUL-terminated path + Linux-encoded block dev_t.
+            let rc = unsafe {
+                syscall(
+                    SYS_MKNODAT,
+                    AT_FDCWD as c_long,
+                    cpath.as_ptr(),
+                    mode,
+                    expected_dev as c_ulong,
+                )
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(EEXIST) {
+                    return Err(format!(
+                        "mknodat({}, {major}:{minor}) failed: {err}",
+                        dev_path.display()
+                    ));
+                }
+            }
+
+            let meta = fs::symlink_metadata(dev_path)
+                .map_err(|e| format!("post-mknod stat {} failed: {e}", dev_path.display()))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_block_device() {
+                return Err(format!(
+                    "{} is not a non-symlink block device after mknodat",
+                    dev_path.display()
+                ));
+            }
+            if meta.rdev() != expected_dev {
+                return Err(format!(
+                    "{} rdev mismatch after mknodat (got {:#x}, expected {:#x} for {major}:{minor})",
+                    dev_path.display(),
+                    meta.rdev(),
+                    expected_dev
+                ));
+            }
+            Ok(true)
+        }
+
         fn list_removable_usb_parts() -> Vec<String> {
             let mut parts = Vec::new();
             let Ok(rd) = fs::read_dir("/sys/block") else {
@@ -1894,18 +2035,44 @@ mod linux_hw {
                     .map(|s| s.trim() == "1")
                     .unwrap_or(false)
                 {
+                    // Skip empty card-reader slots (e.g., `Generic Ultra HS-COMBO` with size == 0)
+                    // so we never materialize or cache-ignore empty slots on CONFIG_DEVTMPFS=n.
+                    let size_sectors = fs::read_to_string(format!("/sys/block/{disk}/size"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok());
+                    if size_sectors == Some(0) {
+                        continue;
+                    }
                     let mut found_part = false;
                     for p in 1..=4u8 {
                         let cand = format!("/dev/{disk}{p}");
-                        if Path::new(&cand).exists() {
-                            parts.push(cand);
-                            found_part = true;
+                        let sysfs_dev = format!("/sys/block/{disk}/{disk}{p}/dev");
+                        match Self::ensure_block_dev_node_from_sysfs(
+                            Path::new(&cand),
+                            Path::new(&sysfs_dev),
+                        ) {
+                            Ok(true) => {
+                                parts.push(cand);
+                                found_part = true;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                eprintln!("MZD_BOOT_USB_DEV_ERR: {cand}: {e}");
+                            }
                         }
                     }
                     if !found_part {
                         let whole = format!("/dev/{disk}");
-                        if Path::new(&whole).exists() {
-                            parts.push(whole);
+                        let sysfs_dev = format!("/sys/block/{disk}/dev");
+                        match Self::ensure_block_dev_node_from_sysfs(
+                            Path::new(&whole),
+                            Path::new(&sysfs_dev),
+                        ) {
+                            Ok(true) => parts.push(whole),
+                            Ok(false) => {}
+                            Err(e) => {
+                                eprintln!("MZD_BOOT_USB_DEV_ERR: {whole}: {e}");
+                            }
                         }
                     }
                 }
@@ -2316,15 +2483,33 @@ mod linux_hw {
                 let mut found = false;
                 for p in 1..=4u8 {
                     let cand = format!("/dev/{disk}{p}");
-                    if Path::new(&cand).exists() {
-                        out.push((cand, kind, ro));
-                        found = true;
+                    let sysfs_dev = format!("/sys/block/{disk}/{disk}{p}/dev");
+                    match LiveUsbScanner::ensure_block_dev_node_from_sysfs(
+                        Path::new(&cand),
+                        Path::new(&sysfs_dev),
+                    ) {
+                        Ok(true) => {
+                            out.push((cand, kind, ro));
+                            found = true;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            eprintln!("MZD_BOOT_SCRATCH_DEV_ERR: {cand}: {e}");
+                        }
                     }
                 }
                 if !found {
                     let whole = format!("/dev/{disk}");
-                    if Path::new(&whole).exists() {
-                        out.push((whole, kind, ro));
+                    let sysfs_dev = format!("/sys/block/{disk}/dev");
+                    match LiveUsbScanner::ensure_block_dev_node_from_sysfs(
+                        Path::new(&whole),
+                        Path::new(&sysfs_dev),
+                    ) {
+                        Ok(true) => out.push((whole, kind, ro)),
+                        Ok(false) => {}
+                        Err(e) => {
+                            eprintln!("MZD_BOOT_SCRATCH_DEV_ERR: {whole}: {e}");
+                        }
                     }
                 }
             }
@@ -2731,11 +2916,25 @@ mod linux_hw {
 
         if !cfg.skip_initial_screen_override {
             if cfg.initial_screen == InitialScreen::ConfirmInstall {
-                // Bounded USB enumeration settle (~2 s default) so newly-booted USB sticks appear
-                // before first paint (going directly to `Install <Name>?` without flashing Main Menu).
+                // Bounded USB enumeration settle (~2 s default, up to 5 s) so newly-booted USB
+                // sticks appear before first paint (going directly to `Install <Name>?` without
+                // flashing Main Menu). Periodically re-authorize USB devices (~200 ms) on Stock
+                // 3.0.35 Fb0 so hubs that finish enumerating mid-settle get authorized immediately!
                 let settle_budget = Duration::from_millis(cfg.usb_settle_ms.min(5_000));
                 let settle_start = Instant::now();
+                let mut last_usb_auth = Instant::now();
+                if cfg.display_backend == MenuDisplayBackend::Fb0 {
+                    authorize_usb_devices_best_effort();
+                }
                 loop {
+                    let now = Instant::now();
+                    if cfg.display_backend == MenuDisplayBackend::Fb0
+                        && now.saturating_duration_since(last_usb_auth)
+                            >= Duration::from_millis(200)
+                    {
+                        authorize_usb_devices_best_effort();
+                        last_usb_auth = now;
+                    }
                     if let Some(MenuInput::UsbInserted(info)) = scanner.poll() {
                         if recovered_stock_toob.is_none() {
                             if let Some(ref dst) = cfg.stock_toob_fallback_dst {
@@ -2750,7 +2949,7 @@ mod linux_hw {
                         state.usb = Some(*info);
                         break;
                     }
-                    if Instant::now().saturating_duration_since(settle_start) >= settle_budget {
+                    if now.saturating_duration_since(settle_start) >= settle_budget {
                         break;
                     }
                     pump_vip(
@@ -3535,5 +3734,118 @@ mod tests {
             block_disk_name_from_dev_path(Path::new("/dev/mmcblk0p3")),
             None
         );
+    }
+
+    #[test]
+    fn sysfs_dev_major_minor_parser_and_linux_dev_encoding() {
+        assert_eq!(parse_sysfs_dev_major_minor("8:1\n").unwrap(), (8, 1));
+        assert_eq!(parse_sysfs_dev_major_minor("8:17").unwrap(), (8, 17));
+        assert_eq!(parse_sysfs_dev_major_minor("179:0\n").unwrap(), (179, 0));
+        assert_eq!(
+            parse_sysfs_dev_major_minor("4095:1048575").unwrap(),
+            (4095, 1_048_575)
+        );
+
+        // Linux new_encode_dev(maj, min) == (min & 0xff) | ((maj & 0xfff) << 8) | ((min & !0xff) << 12)
+        assert_eq!(encode_linux_dev(1, 3), 0x0103);
+        assert_eq!(encode_linux_dev(8, 17), (8 << 8) | 17);
+        assert_eq!(encode_linux_dev(179, 4), (179 << 8) | 4);
+        assert_eq!(encode_linux_dev(8, 256), (8 << 8) | (256 << 12));
+        assert_eq!(
+            encode_linux_dev(4095, 0x000f_ffff),
+            0xff | (0x0fff << 8) | (0x000f_ff00 << 12)
+        );
+
+        // Fail-closed bounds & syntax checks
+        assert!(parse_sysfs_dev_major_minor("").is_err());
+        assert!(parse_sysfs_dev_major_minor("8").is_err());
+        assert!(parse_sysfs_dev_major_minor("0:1").is_err());
+        assert!(parse_sysfs_dev_major_minor("4096:0").is_err());
+        assert!(parse_sysfs_dev_major_minor("8:1048576").is_err());
+        assert!(parse_sysfs_dev_major_minor("abc:1").is_err());
+        assert!(parse_sysfs_dev_major_minor("8:def").is_err());
+        assert!(parse_sysfs_dev_major_minor("-1:1").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ensure_block_dev_node_from_sysfs_guards_symlinks_nonblock_and_errors() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let tmp = std::env::temp_dir().join(format!("mzd-boot-mknod-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Missing sysfs dev returns Ok(false) (partition absent)
+        let missing = linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(
+            &tmp.join("sdb2"),
+            &tmp.join("sysfs-missing"),
+        );
+        assert!(!missing.unwrap());
+
+        // 2. Malformed sysfs dev fails closed (Err)
+        let bad_sysfs = tmp.join("sysfs-bad");
+        std::fs::write(&bad_sysfs, "not-a-dev\n").unwrap();
+        assert!(linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(
+            &tmp.join("sdb1"),
+            &bad_sysfs,
+        )
+        .is_err());
+
+        // 3. Symlinked target path fails closed (Err)
+        let good_sysfs = tmp.join("sysfs-good");
+        std::fs::write(&good_sysfs, "8:17\n").unwrap();
+        let sym_dev = tmp.join("sdb1-sym");
+        symlink("/dev/null", &sym_dev).unwrap();
+        let sym_err =
+            linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(&sym_dev, &good_sysfs)
+                .expect_err("symlinked block device must fail closed");
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+
+        // 4. Non-block regular file squatting at target fails closed (Err)
+        let reg_dev = tmp.join("sdb1-reg");
+        std::fs::write(&reg_dev, b"not-a-blkdev").unwrap();
+        let reg_err =
+            linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(&reg_dev, &good_sysfs)
+                .expect_err("regular file at block dev path must fail closed");
+        assert!(reg_err.contains("not a block device"), "{reg_err}");
+
+        // 5. Verify encode_linux_dev matches real Linux kernel st_rdev on /dev/null (1:3)
+        if let Ok(meta) = std::fs::metadata("/dev/null") {
+            assert_eq!(meta.rdev(), encode_linux_dev(1, 3));
+        }
+
+        // 6. Verify mknodat behavior on missing node: fails loudly if unprivileged (EPERM),
+        //    or materializes a verified block node with exact rdev if privileged (CAP_MKNOD).
+        let new_dev = tmp.join("sdb1-new");
+        let res = linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(&new_dev, &good_sysfs);
+        match res {
+            Ok(true) => {
+                let meta = std::fs::symlink_metadata(&new_dev).unwrap();
+                assert_eq!(meta.rdev(), encode_linux_dev(8, 17));
+                // Repeat call hits 0-syscall matching-rdev fast path
+                assert!(linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(
+                    &new_dev,
+                    &good_sysfs
+                )
+                .unwrap());
+                // Changed major:minor in sysfs refreshes stale node cleanly!
+                let changed_sysfs = tmp.join("sysfs-changed");
+                std::fs::write(&changed_sysfs, "8:33\n").unwrap();
+                assert!(linux_hw::LiveUsbScanner::ensure_block_dev_node_from_sysfs(
+                    &new_dev,
+                    &changed_sysfs
+                )
+                .unwrap());
+                let meta2 = std::fs::symlink_metadata(&new_dev).unwrap();
+                assert_eq!(meta2.rdev(), encode_linux_dev(8, 33));
+            }
+            Ok(false) => panic!("expected Ok(true) or Err on missing node with valid sysfs"),
+            Err(e) => {
+                assert!(e.contains("mknodat("), "unexpected error: {e}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

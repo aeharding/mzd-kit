@@ -1253,8 +1253,20 @@ pub mod linux_stage2 {
         fn remount_stage2_partitions_best_effort(&self) {
             let p3_str = self.paths.p3_dir.to_string_lossy().to_string();
             let data_str = self.paths.data_dir.to_string_lossy().to_string();
-            let has_p4 = Path::new("/dev/mmcblk0p4").exists();
-            let has_p3 = Path::new("/dev/mmcblk0p3").exists();
+            // Materialize newly partitioned `/dev/mmcblk0p{3,4}` nodes via sysfs on Stock 3.0.35
+            // (`CONFIG_DEVTMPFS=n`) instead of bare `Path::exists()`.
+            let has_p4 = wait_block_dev(
+                Path::new("/dev/mmcblk0p4"),
+                "/sys/block/mmcblk0/mmcblk0p4/dev",
+                10,
+                Duration::from_millis(20),
+            );
+            let has_p3 = wait_block_dev(
+                Path::new("/dev/mmcblk0p3"),
+                "/sys/block/mmcblk0/mmcblk0p3/dev",
+                10,
+                Duration::from_millis(20),
+            );
             if self.paths.data_dir != self.paths.p3_dir && has_p4 {
                 if let Err(e) = mount_fs("/dev/mmcblk0p4", &data_str, "ext4", MS_NOATIME, "") {
                     eprintln!("STAGE2_REMOUNT_WARN: /dev/mmcblk0p4 -> {data_str}: {e}");
@@ -1534,22 +1546,36 @@ pub mod linux_stage2 {
                 .as_ref()
                 .map(|j| j.stage == RecoveryStage::InstallBackupP1Started)
                 .unwrap_or(true);
-            if need_p1_ro
-                && let Err(e) = mount_fs(
+            if need_p1_ro {
+                if !wait_block_dev(
+                    Path::new("/dev/mmcblk0p1"),
+                    "/sys/block/mmcblk0/mmcblk0p1/dev",
+                    20,
+                    Duration::from_millis(50),
+                ) {
+                    let rec = Self::journal_writes_started(&scratch_mnt);
+                    umount_path(&scratch_str);
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: "block device /dev/mmcblk0p1 not found".to_string(),
+                        recovery_in_progress: rec,
+                    };
+                }
+                if let Err(e) = mount_fs(
                     "/dev/mmcblk0p1",
                     &p1_str,
                     "relfs",
                     MS_RDONLY | MS_NOATIME,
                     "",
-                )
-            {
-                let rec = Self::journal_writes_started(&scratch_mnt);
-                umount_path(&scratch_str);
-                let _ = vip_guard.stop_and_join();
-                return Stage2ActionOutcome::Failed {
-                    err: format!("mount RO /dev/mmcblk0p1: {e}"),
-                    recovery_in_progress: rec,
-                };
+                ) {
+                    let rec = Self::journal_writes_started(&scratch_mnt);
+                    umount_path(&scratch_str);
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: format!("mount RO /dev/mmcblk0p1: {e}"),
+                        recovery_in_progress: rec,
+                    };
+                }
             }
             let need_ext4_rw = journal_opt.as_ref().is_some_and(|j| {
                 matches!(
@@ -1817,6 +1843,21 @@ pub mod linux_stage2 {
                     let was_mounted = is_mountpoint_active(&p3_str);
                     if !was_mounted {
                         let _ = fs::create_dir_all(&self.paths.p3_dir);
+                        if !wait_block_dev(
+                            Path::new("/dev/mmcblk0p3"),
+                            "/sys/block/mmcblk0/mmcblk0p3/dev",
+                            10,
+                            Duration::from_millis(20),
+                        ) {
+                            self.reclaim_fb0_presenter(fb_prog);
+                            self.active_usb_guard = None;
+                            let _ = vip_guard.stop_and_join();
+                            return Stage2ActionOutcome::Failed {
+                                err: "failed to materialize /dev/mmcblk0p3 for stage2-overlay refresh"
+                                    .to_string(),
+                                recovery_in_progress: false,
+                            };
+                        }
                     }
                     let flags = if was_mounted {
                         MS_REMOUNT | MS_NOATIME
@@ -1970,23 +2011,38 @@ pub mod linux_stage2 {
                 .as_ref()
                 .map(|j| j.stage == RecoveryStage::UninstallBackupP1Started)
                 .unwrap_or(true);
-            if need_p1_ro
-                && let Err(e) = mount_fs(
+            if need_p1_ro {
+                if !wait_block_dev(
+                    Path::new("/dev/mmcblk0p1"),
+                    "/sys/block/mmcblk0/mmcblk0p1/dev",
+                    20,
+                    Duration::from_millis(50),
+                ) {
+                    let rec = Self::journal_writes_started(&scratch_mnt);
+                    umount_path(&scratch_str);
+                    self.remount_stage2_partitions_best_effort();
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: "block device /dev/mmcblk0p1 not found".to_string(),
+                        recovery_in_progress: rec,
+                    };
+                }
+                if let Err(e) = mount_fs(
                     "/dev/mmcblk0p1",
                     &p1_str,
                     "relfs",
                     MS_RDONLY | MS_NOATIME,
                     "",
-                )
-            {
-                let rec = Self::journal_writes_started(&scratch_mnt);
-                umount_path(&scratch_str);
-                self.remount_stage2_partitions_best_effort();
-                let _ = vip_guard.stop_and_join();
-                return Stage2ActionOutcome::Failed {
-                    err: format!("mount RO /dev/mmcblk0p1: {e}"),
-                    recovery_in_progress: rec,
-                };
+                ) {
+                    let rec = Self::journal_writes_started(&scratch_mnt);
+                    umount_path(&scratch_str);
+                    self.remount_stage2_partitions_best_effort();
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: format!("mount RO /dev/mmcblk0p1: {e}"),
+                        recovery_in_progress: rec,
+                    };
+                }
             }
             if wait_block_dev(
                 Path::new("/dev/mmcblk0p3"),
@@ -2118,7 +2174,11 @@ pub mod linux_stage2 {
             if !zimg.is_file() || !initrd.is_file() {
                 // On a Bone-Stock car (first-time ConfirmInstall Cancel before any partitions exist),
                 // `/dev/ffx00` still holds untouched factory Stock Mazda Connect -> clean reboot!
-                if !Path::new("/dev/mmcblk0p3").exists() && !Path::new("/dev/mmcblk0p4").exists() {
+                // Check live kernel sysfs (not `/dev/` tmpfs, which can hold stale nodes under
+                // Stock 3.0.35 `CONFIG_DEVTMPFS=n`).
+                if !Path::new("/sys/block/mmcblk0/mmcblk0p3/dev").exists()
+                    && !Path::new("/sys/block/mmcblk0/mmcblk0p4/dev").exists()
+                {
                     return self.reboot_system();
                 }
                 return Err(format!(
