@@ -137,6 +137,8 @@ parse_cmdline() {
     MZD_LIVE_USB_BOOT=0
     MZD_SKIP_P3_BOOT=0
     MZD_CONFIRM_INSTALL=0
+    MZD_STAGE1_VER=""
+    MZD_STAGE1_SLOT=""
 
     [ -r "$cmdline_file" ] || return 0
     raw_cmd=$(cat "$cmdline_file" 2>/dev/null || true)
@@ -183,6 +185,16 @@ parse_cmdline() {
                 ;;
             mzd_boot.live_usb=1)
                 MZD_LIVE_USB_BOOT=1
+                ;;
+            mzd_boot.stage1_ver=*)
+                val="${tok#*=}"
+                if [ -n "$val" ] && [ "${#val}" -le 32 ]; then
+                    cleaned=$(printf '%s' "$val" | tr -cd '0-9A-Za-z._+-')
+                    [ "$cleaned" = "$val" ] && MZD_STAGE1_VER="$val"
+                fi
+                ;;
+            mzd_boot.slot=a|mzd_boot.slot=b)
+                MZD_STAGE1_SLOT="${tok#*=}"
                 ;;
             mzd_boot.skip_p3=1)
                 MZD_SKIP_P3_BOOT=1
@@ -733,6 +745,10 @@ maybe_run_early_boot_menu() {
     if [ "$MZD_SKIP_BOOT_MENU" = "1" ]; then
         return 0
     fi
+    # Stage 1 (#38) already handled Back-key & MZB1 next_action before jumping directly into Linux 7.
+    if [ -n "${MZD_STAGE1_VER:-}" ] && { [ "${MZD_STAGE1_SLOT:-}" = "a" ] || [ "${MZD_STAGE1_SLOT:-}" = "b" ]; }; then
+        return 0
+    fi
     if [ -f "${mb_run_dir}/p3-booted" ] && [ ! -L "${mb_run_dir}/p3-booted" ]; then
         return 0
     fi
@@ -880,6 +896,119 @@ try_path_a_mmcblk0p3_boot() {
     if [ -f "${p3_menu_run_dir}/p3-booted" ] && [ ! -L "${p3_menu_run_dir}/p3-booted" ]; then
         return 1
     fi
+
+    # Stage 1 (#38) fast-path: Stage 1 ALREADY selected slot `a`/`b` and atomically updated
+    # `MZB1.boot_attempts` in `/dev/mmcblk0boot1` -> mount `p4` strictly READ-ONLY (zero ext4
+    # writes on boot!), read optional OS identity from `boot-state.toml`, stamp `p3-booted`, and
+    # `exec switch_root` straight into `p4:/mzd-boot/slots/{a|b}/rootfs`!
+    if [ -n "${MZD_STAGE1_VER:-}" ] && { [ "${MZD_STAGE1_SLOT:-}" = "a" ] || [ "${MZD_STAGE1_SLOT:-}" = "b" ]; }; then
+        s1_mounted=0
+        if [ "$p3_dir_mode" != "1" ]; then
+            [ -b "$p3_dev" ] && [ ! -L "$p3_dev" ] || return 1
+            mkdir -p "$p3_mnt" 2>/dev/null || return 1
+            if ! mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev "$p3_dev" "$p3_mnt" 2>/dev/null; then
+                echo "PATH_A_DISPATCH_FAIL: stage1 mount RO $p3_dev failed" >&2
+                return 1
+            fi
+            s1_mounted=1
+        fi
+        s1_rootfs="${p3_mnt}/mzd-boot/slots/${MZD_STAGE1_SLOT}/rootfs"
+        if [ -L "$s1_rootfs" ] || [ ! -d "$s1_rootfs" ]; then
+            echo "PATH_A_DISPATCH_FAIL: stage1 missing slot rootfs ${s1_rootfs}" >&2
+            [ "$s1_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+            return 1
+        fi
+        s1_init=""
+        for cand in /sbin/init /init; do
+            if [ -x "${s1_rootfs}${cand}" ] && [ ! -L "${s1_rootfs}${cand}" ]; then
+                s1_init="$cand"
+                break
+            fi
+        done
+        if [ -z "$s1_init" ]; then
+            echo "PATH_A_DISPATCH_FAIL: stage1 missing executable init under ${s1_rootfs}" >&2
+            [ "$s1_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+            return 1
+        fi
+        s1_os_id=""
+        s1_os_version=""
+        s1_rf_sha=""
+        s1_os_label=""
+        s1_state="${p3_mnt}/mzd-boot/boot-state.toml"
+        if [ -f "$s1_state" ] && [ ! -L "$s1_state" ] && [ -r "$s1_state" ]; then
+            s1_meta=$(awk -v target="slot_${MZD_STAGE1_SLOT}" '
+                /^[[:space:]]*\[/ {
+                    sec = $0
+                    gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", sec)
+                    next
+                }
+                sec == target {
+                    line = $0
+                    sub(/[[:space:]]*#.*$/, "", line)
+                    eq = index(line, "=")
+                    if (eq == 0) next
+                    k = substr(line, 1, eq - 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                    v = substr(line, eq + 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                    if (substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") {
+                        v = substr(v, 2, length(v) - 2)
+                    }
+                    if (k == "os_id") print "OS_ID=" v
+                    else if (k == "os_version") print "OS_VERSION=" v
+                    else if (k == "rootfs_tar_sha256") print "ROOTFS_TAR_SHA256=" v
+                    else if (k == "os_name") print "OS_LABEL=" v
+                }
+            ' "$s1_state" 2>/dev/null || true)
+            while IFS='=' read -r sk sv; do
+                case "$sk" in
+                    OS_ID) s1_os_id="$sv" ;;
+                    OS_VERSION) s1_os_version="$sv" ;;
+                    ROOTFS_TAR_SHA256) s1_rf_sha="$sv" ;;
+                    OS_LABEL) s1_os_label="$sv" ;;
+                esac
+            done <<EOF_S1_META
+$s1_meta
+EOF_S1_META
+        fi
+        echo "PATH_A_DISPATCH: action=stage1_boot_slot slot=${MZD_STAGE1_SLOT} stage1_ver=${MZD_STAGE1_VER} mode=switch_root rootfs=${s1_rootfs} init=${s1_init} os=${s1_os_label}"
+        if [ "$p3_dir_mode" = "1" ]; then
+            prepare_p3_switch_root_handoff \
+                "$p3_stock" "$p3_menu_run_dir" "$MZD_STAGE1_SLOT" \
+                "$s1_os_id" "$s1_os_version" "$s1_rf_sha" || true
+            return 0
+        fi
+        mkdir -p /newroot 2>/dev/null || {
+            [ "$s1_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+            return 1
+        }
+        if mount --bind "$s1_rootfs" /newroot 2>/dev/null \
+            && mount -o remount,ro,bind /newroot 2>/dev/null; then
+            if [ ! -x /bin/busybox ] && ! command -v switch_root >/dev/null 2>&1; then
+                echo "PATH_A_DISPATCH_FAIL: switch_root unavailable (no /bin/busybox or switch_root in PATH)" >&2
+                umount /newroot 2>/dev/null || umount -l /newroot 2>/dev/null || true
+                [ "$s1_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+                return 1
+            fi
+            prepare_p3_switch_root_handoff \
+                "$p3_stock" "$p3_menu_run_dir" "$MZD_STAGE1_SLOT" \
+                "$s1_os_id" "$s1_os_version" "$s1_rf_sha" || true
+            if [ "$s1_mounted" -eq 1 ]; then
+                umount "$p3_mnt" 2>/dev/null || umount -l "$p3_mnt" 2>/dev/null || true
+                s1_mounted=0
+            fi
+            mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run 2>/dev/null || true
+            mount --move /proc /newroot/proc 2>/dev/null || umount /proc 2>/dev/null || true
+            mount --move /sys /newroot/sys 2>/dev/null || umount /sys 2>/dev/null || true
+            mount --move /run /newroot/run 2>/dev/null || true
+            mount --move /dev /newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
+            if [ -x /bin/busybox ]; then
+                exec /bin/busybox switch_root /newroot "$s1_init"
+            fi
+            exec switch_root /newroot "$s1_init"
+        fi
+        [ "$s1_mounted" -eq 1 ] && umount "$p3_mnt" 2>/dev/null || true
+        return 1
+    fi
+
     if [ ! -x "$p3_bin" ] || [ -L "$p3_bin" ]; then
         return 1
     fi
@@ -1536,6 +1665,51 @@ settle_path_a_boot_state() {
         umount "$sp3_mnt" 2>/dev/null || true
     fi
     return "$sp3_rc"
+}
+
+# Atomically settle `#38` Stage 1 `MZB1` boot-control state in `/dev/mmcblk0boot1` (sectors 1/5):
+# promotes `pending_slot -> active_slot` and resets `boot_attempts = 0`.
+# Returns:
+#   0 = MZB1 was present and settled cleanly
+#   2 = MZB1 not present (legacy pre-Two-Stage install; caller should fall through cleanly)
+#   1 = MZB1 present but settle failed loudly
+# Usage: settle_mzb1_boot_state [mzd_boot_bin] [boot1_dev] [allow_regular_file]
+settle_mzb1_boot_state() {
+    sm_bin="${1:-/bin/mzd-boot}"
+    sm_boot1="${2:-/dev/mmcblk0boot1}"
+    sm_allow_reg="${3:-0}"
+
+    [ -x "$sm_bin" ] && [ ! -L "$sm_bin" ] || return 2
+    if [ "$sm_allow_reg" = "1" ]; then
+        [ -f "$sm_boot1" ] && [ ! -L "$sm_boot1" ] || return 2
+    else
+        [ -b "$sm_boot1" ] && [ ! -L "$sm_boot1" ] || return 2
+    fi
+
+    if [ "$sm_allow_reg" = "1" ]; then
+        if ! "$sm_bin" mzb1 read --boot1 "$sm_boot1" --allow-regular-file >/dev/null 2>&1; then
+            return 2
+        fi
+        sm_err=""
+        if sm_err=$("$sm_bin" mzb1 settle --boot1 "$sm_boot1" --allow-regular-file 2>&1 >/dev/null); then
+            sync
+            echo "MZB1_BOOT_SETTLE_OK: boot1=$sm_boot1"
+            return 0
+        fi
+    else
+        if ! "$sm_bin" mzb1 read --boot1 "$sm_boot1" >/dev/null 2>&1; then
+            return 2
+        fi
+        sm_err=""
+        if sm_err=$("$sm_bin" mzb1 settle --boot1 "$sm_boot1" 2>&1 >/dev/null); then
+            sync
+            echo "MZB1_BOOT_SETTLE_OK: boot1=$sm_boot1"
+            return 0
+        fi
+    fi
+
+    echo "MZB1_BOOT_SETTLE_FAIL: mzb1 settle failed on $sm_boot1 (${sm_err:-no stderr})" >&2
+    return 1
 }
 
 # Resolve POSIX TZ cleanly: cmdline -> persisted data_dir file -> UTC0.

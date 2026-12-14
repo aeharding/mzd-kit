@@ -409,6 +409,18 @@ fn verifier_detects_bad_hash_on_every_payload() {
                 .mzd_boot_initramfs
                 .as_ref()
                 .expect("fixture includes mzd_boot_initramfs"),
+            PayloadKind::Stage1Bin => manifest
+                .stage1_bin
+                .as_ref()
+                .expect("fixture includes stage1_bin"),
+            PayloadKind::Stage2Overlay => manifest
+                .stage2_overlay
+                .as_ref()
+                .expect("fixture includes stage2_overlay"),
+            PayloadKind::SlotInitramfs => manifest
+                .slot_initramfs
+                .as_ref()
+                .expect("fixture includes slot_initramfs"),
         };
         let target = rel.join_under(fix.boot_dir());
         let mut bytes = fs::read(&target).unwrap();
@@ -6613,4 +6625,203 @@ fn stage2_carrier_cli_contract_accepted_by_real_mzd_carrier_binary() {
         file_fnv1a,
         "expected bit-exact SP1H payload between --cmdline-file and sanitized --cmdline"
     );
+}
+
+#[test]
+fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
+    use mzd_carrier::flash_helper::{
+        Stage2OverlayAction, Stage2OverlayBuildInputs, build_stage2_overlay_initrd,
+        patch_cmdline_for_stage2_menu,
+    };
+    use mzd_carrier::{KexecStockError, Sha256, extract_stock_from_toob_bytes};
+    use std::process::Command;
+
+    // 1. Build synthetic Stock 3.0.35 TOOB image (sector 0 + zImage + cmdline + gzip initrd)
+    let stock_zimg = synthetic_zimage_bytes(b"STOCK-3.0.35-ZIMAGE-S2");
+    let stock_cmd = b"console=ttymxc1,115200 usbcore.authorized_default=0 init=/old rdinit=/legacy";
+    let mut stock_initrd = vec![0x1f, 0x8b, 0x08, 0x00];
+    stock_initrd.extend((0..1021).map(|i| (i as u8).wrapping_mul(17))); // intentionally non-4B aligned
+
+    let z_secs = stock_zimg.len().div_ceil(512);
+    let c_start = 1 + z_secs;
+    let i_start = c_start + 1;
+    let i_secs = stock_initrd.len().div_ceil(512);
+    let mut toob_img = vec![0u8; (i_start + i_secs) * 512];
+    toob_img[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+    toob_img[4..8].copy_from_slice(&3u32.to_le_bytes());
+    let mut put_entry = |idx: usize, kind: u32, pbytes: usize, start: usize, nsec: usize| {
+        let off = 0x40 + idx * 20;
+        toob_img[off..off + 4].copy_from_slice(&kind.to_le_bytes());
+        toob_img[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
+        toob_img[off + 8..off + 12].copy_from_slice(&(pbytes as u32).to_le_bytes());
+        toob_img[off + 12..off + 16].copy_from_slice(&(start as u32).to_le_bytes());
+        toob_img[off + 16..off + 20].copy_from_slice(&(nsec as u32).to_le_bytes());
+    };
+    put_entry(0, 0, stock_zimg.len(), 1, z_secs);
+    put_entry(1, 2, stock_cmd.len(), c_start, 1);
+    put_entry(2, 1, stock_initrd.len(), i_start, i_secs);
+    toob_img[512..512 + stock_zimg.len()].copy_from_slice(&stock_zimg);
+    toob_img[c_start * 512..c_start * 512 + stock_cmd.len()].copy_from_slice(stock_cmd);
+    toob_img[i_start * 512..i_start * 512 + stock_initrd.len()].copy_from_slice(&stock_initrd);
+
+    let extracted = extract_stock_from_toob_bytes(&toob_img).expect("extract Stock TOOB");
+
+    // 2. Cmdline patching: strips rdinit=/init=/usbcore.authorized_default=*, enforces rdinit=/mzd-boot,
+    //    and adds mzd.bench=1 STRICTLY when bench_stdin == true.
+    assert_eq!(
+        patch_cmdline_for_stage2_menu(&extracted.cmdline, false),
+        "console=ttymxc1,115200 usbcore.authorized_default=1 rdinit=/mzd-boot"
+    );
+    assert_eq!(
+        patch_cmdline_for_stage2_menu(&extracted.cmdline, true),
+        "console=ttymxc1,115200 usbcore.authorized_default=1 rdinit=/mzd-boot mzd.bench=1"
+    );
+
+    // 3. Gzip stage2-overlay: action_overlay || pad4 || stock_initrd || pad4 || stage2_overlay
+    let mut gz_overlay = vec![0x1f, 0x8b, 0x08, 0x00];
+    gz_overlay.extend_from_slice(&[0x55; 256]);
+    let res_gz = build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
+        stock_initrd: &stock_initrd,
+        factory_sector0: &extracted.factory_sector0,
+        stage2_overlay: &gz_overlay,
+        action: Stage2OverlayAction::Menu {
+            initial_screen: "confirm-install".to_string(),
+            bench_stdin: false,
+        },
+        expected_stock_sha256: None,
+    })
+    .expect("build gzip stage2 overlay initrd");
+    assert!(res_gz.initrd.starts_with(b"070701"));
+    assert!(res_gz.initrd.ends_with(&gz_overlay));
+    let env_text = String::from_utf8_lossy(&res_gz.initrd[..res_gz.action_overlay_bytes]);
+    assert!(env_text.contains("GL_FH_ACTION=stage2-menu\n"));
+    assert!(env_text.contains("GL_FH_INITIAL_SCREEN=confirm-install\n"));
+    assert!(!env_text.contains("GL_FH_BENCH_STDIN"));
+
+    // 4. Uncompressed newc stage2-overlay: action_overlay || pad4 || stage2_overlay || pad4 || stock_initrd
+    let mut raw_overlay = b"070701".to_vec();
+    raw_overlay.extend_from_slice(&[0x30; 128]);
+    let res_raw = build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
+        stock_initrd: &stock_initrd,
+        factory_sector0: &extracted.factory_sector0,
+        stage2_overlay: &raw_overlay,
+        action: Stage2OverlayAction::PathAUninstall {
+            os_name: Some("Greenlight".to_string()),
+            scratch_dev: Some("/dev/sdb1".to_string()),
+        },
+        expected_stock_sha256: None,
+    })
+    .expect("build newc stage2 overlay initrd");
+    assert!(res_raw.initrd.ends_with(&stock_initrd));
+    let raw_env = String::from_utf8_lossy(&res_raw.initrd[..res_raw.action_overlay_bytes]);
+    assert!(raw_env.contains("GL_FH_ACTION=path-a-uninstall\n"));
+    assert!(raw_env.contains("GL_FH_OS_NAME=Greenlight\n"));
+    assert!(raw_env.contains("GL_FH_SCRATCH_DEV=/dev/sdb1\n"));
+
+    // 5. Fail-closed rejections: invalid overlay magic & invalid initial screen
+    assert!(matches!(
+        build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
+            stock_initrd: &stock_initrd,
+            factory_sector0: &extracted.factory_sector0,
+            stage2_overlay: b"NOT_A_VALID_ARCHIVE_BYTES",
+            action: Stage2OverlayAction::Menu {
+                initial_screen: "menu".to_string(),
+                bench_stdin: false,
+            },
+            expected_stock_sha256: None,
+        }),
+        Err(KexecStockError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
+            stock_initrd: &stock_initrd,
+            factory_sector0: &extracted.factory_sector0,
+            stage2_overlay: &gz_overlay,
+            action: Stage2OverlayAction::Menu {
+                initial_screen: "bogus-screen".to_string(),
+                bench_stdin: false,
+            },
+            expected_stock_sha256: None,
+        }),
+        Err(KexecStockError::InvalidInput(_))
+    ));
+
+    // 6. Real CLI E2E (`mzd-carrier kexec-stock --stage2-overlay ... --via-kexec-module ... --dry-run`)
+    let tmp = TempDir::new("stage2-overlay-cli");
+    let toob_path = tmp.path().join("stock-ffx00.bin");
+    let ov_path = tmp.path().join("stage2-overlay.cpio.gz");
+    let ko_path = tmp.path().join("oc_kexec_jump.ko");
+    fs::write(&toob_path, &toob_img).unwrap();
+    fs::write(&ov_path, &gz_overlay).unwrap();
+    let mut ko_bytes = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0];
+    ko_bytes.extend_from_slice(b"glkx_abi=v2_cached\0glkx_stock_pid1=1\0");
+    ko_bytes.resize(1024, 0);
+    fs::write(&ko_path, &ko_bytes).unwrap();
+    let ov_sha = Sha256::hash_bytes(&gz_overlay).to_hex();
+
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
+    let ok_out = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            toob_path.to_str().unwrap(),
+            "--via-kexec-module",
+            ko_path.to_str().unwrap(),
+            "--stage2-overlay",
+            ov_path.to_str().unwrap(),
+            "--expected-stage2-overlay-sha256",
+            &ov_sha,
+            "--initial-screen",
+            "confirm-install",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run mzd-carrier kexec-stock --stage2-overlay --dry-run");
+    assert!(
+        ok_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(ok_stdout.contains("KEXEC_STOCK_DRY_RUN:"), "{ok_stdout}");
+    assert!(
+        ok_stdout.contains("stage2_action=stage2-menu"),
+        "{ok_stdout}"
+    );
+    assert!(
+        ok_stdout.contains("via_kexec_module=glkx_stock_pid1"),
+        "{ok_stdout}"
+    );
+
+    // SHA-256 mismatch must fail closed with exit 11
+    let bad_sha = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            toob_path.to_str().unwrap(),
+            "--stage2-overlay",
+            ov_path.to_str().unwrap(),
+            "--expected-stage2-overlay-sha256",
+            &"0".repeat(64),
+            "--dry-run",
+        ])
+        .output()
+        .expect("bad sha run");
+    assert_eq!(bad_sha.status.code(), Some(11));
+
+    // Mutually exclusive --stage2-overlay + --flash-helper-action must fail closed
+    let conflict = Command::new(bin)
+        .args([
+            "kexec-stock",
+            "--ffx00-image",
+            toob_path.to_str().unwrap(),
+            "--stage2-overlay",
+            ov_path.to_str().unwrap(),
+            "--flash-helper-action",
+            "uninstall",
+            "--dry-run",
+        ])
+        .output()
+        .expect("conflict run");
+    assert_eq!(conflict.status.code(), Some(1));
 }

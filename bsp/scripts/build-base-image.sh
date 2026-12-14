@@ -38,7 +38,15 @@ PACK_BUNDLE_ZIMAGE=""
 PACK_BUNDLE_DTB=""
 PACK_BUNDLE_INITRAMFS=""
 PACK_BUNDLE_KEXEC_KO=""
+PACK_BUNDLE_STAGE1_BIN=""
+PACK_BUNDLE_STAGE2_OVERLAY=""
+PACK_BUNDLE_SLOT_INITRAMFS=""
 PACK_BUNDLE_OUT=""
+EMIT_STAGE2_OVERLAY_ONLY=0
+EMIT_STAGE2_OVERLAY_OUT=""
+MZD_STAGE1_BIN="${MZD_STAGE1_BIN:-}"
+MZD_STAGE2_OVERLAY="${MZD_STAGE2_OVERLAY:-}"
+MZD_SLOT_INITRAMFS="${MZD_SLOT_INITRAMFS:-}"
 GREENLIGHT_SYSROOT_DIR="${GREENLIGHT_SYSROOT_DIR:-${SCRATCH_DIR:-$REPO_DIR/work/sysroot}}"
 GREENLIGHT_KEXEC_DIR="${GREENLIGHT_KEXEC_DIR:-${KEXEC_DIR:-$REPO_DIR/work/kexec}}"
 GREENLIGHT_OUT_DIR="${GREENLIGHT_OUT_DIR:-${OUT_DIR:-$REPO_DIR/dist}}"
@@ -194,6 +202,50 @@ while [ $# -gt 0 ]; do
       PACK_BUNDLE_KEXEC_KO="$2"
       shift
       ;;
+    --carrier-bin)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --carrier-bin requires a file path" >&2
+        exit 2
+      fi
+      MZD_CARRIER_BIN="$2"
+      shift
+      ;;
+    --stage1-bin)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --stage1-bin requires a file path" >&2
+        exit 2
+      fi
+      PACK_BUNDLE_STAGE1_BIN="$2"
+      MZD_STAGE1_BIN="$2"
+      shift
+      ;;
+    --stage2-overlay)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --stage2-overlay requires a file path" >&2
+        exit 2
+      fi
+      PACK_BUNDLE_STAGE2_OVERLAY="$2"
+      MZD_STAGE2_OVERLAY="$2"
+      shift
+      ;;
+    --slot-initramfs)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --slot-initramfs requires a file path" >&2
+        exit 2
+      fi
+      PACK_BUNDLE_SLOT_INITRAMFS="$2"
+      MZD_SLOT_INITRAMFS="$2"
+      shift
+      ;;
+    --emit-stage2-overlay)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --emit-stage2-overlay requires an output path" >&2
+        exit 2
+      fi
+      EMIT_STAGE2_OVERLAY_ONLY=1
+      EMIT_STAGE2_OVERLAY_OUT="$2"
+      shift
+      ;;
     --out-bundle)
       if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
         echo "Error: --out-bundle requires an output path" >&2
@@ -230,7 +282,14 @@ Options:
   --kit-version <VER>          mzd-kit base release version tag (default: 0.2.0).
   --emit-base-tarball <PATH>   Emit reproducible mzd-kit-base-<ver>.tar.zst (or .tar.gz) bundle at end of build.
   --pack-base-bundle           Offline reproducible pack mode: bundle existing --zimage, --dtb, --initramfs,
-                               optional --kexec-ko, manifest.json & SHA256SUMS into --out-bundle (0 kernel compile).
+                               optional --kexec-ko, --stage1-bin, --stage2-overlay, --slot-initramfs,
+                               manifest.json & SHA256SUMS into --out-bundle (0 kernel compile).
+  --emit-stage2-overlay <OUT>  Offline reproducible Stage 2 overlay pack mode: package static ARMv7 musl
+                               --option-a2-bin (/mzd-boot), --carrier-bin (/bin/mzd-carrier), and --kexec-ko
+                               (/lib/mzd-boot/oc_kexec_jump.ko) into deterministic stage2-overlay.cpio.gz.
+  --stage1-bin <PATH>          Optional verified MZD1 Stage 1 binary (paired with --stage2-overlay).
+  --stage2-overlay <PATH>      Optional verified Pure-Stock-3.0.35 Stage 2 overlay (.cpio.gz or .cpio).
+  --slot-initramfs <PATH>      Optional minimal Stage 1 slot initramfs (.cpio.zst/.gz/.cpio).
   --kernel-comp <COMP>         Kernel piggy compressor: 'lz4' (default) or 'gzip' (Split-TOOB comparison).
   --sysroot-profile <PROFILE>  Userspace sysroot & Mesa profile: 'bookworm' (default, v1.0 baseline:
                                Debian 12 + Mesa 22.3.6) or 'trixie' (opt-in Post-1.0 evergreen:
@@ -287,9 +346,120 @@ if [ -z "$ETNAVIV_OVERLAY_DIR" ]; then
   fi
 fi
 
+# Reproducible Pure-Stock-3.0.35 Stage 2 overlay builder (`#37 + #38`):
+# Packs static ARMv7 musl `option-a2-ffx00` (/mzd-boot), static ARMv7 musl `mzd-carrier`
+# (/bin/mzd-carrier), and `oc_kexec_jump.ko` (/lib/mzd-boot/oc_kexec_jump.ko) into a deterministic
+# uid=0/gid=0/mtime=0 SVR4 newc CPIO compressed with gzip mtime=0 (`<= 12 MiB`).
+build_stage2_overlay_cpio_gz() {
+  local opt_a2="$1"
+  local carrier="$2"
+  local kexec_ko="$3"
+  local out_path="$4"
+
+  for req_f in "$opt_a2" "$carrier" "$kexec_ko"; do
+    if [ -z "$req_f" ] || [ ! -f "$req_f" ] || [ -L "$req_f" ] || [ ! -s "$req_f" ]; then
+      echo "ERROR: stage2-overlay input must be an existing non-empty regular non-symlink file: ${req_f:-<empty>}" >&2
+      return 2
+    fi
+  done
+  if [ -z "$out_path" ]; then
+    echo "ERROR: stage2-overlay output path is required" >&2
+    return 2
+  fi
+  mkdir -p "$(dirname "$out_path")"
+  local tmp_out="${out_path}.tmp.$$"
+  rm -f "$tmp_out"
+
+  python3 - "$opt_a2" "$carrier" "$kexec_ko" "$tmp_out" "$out_path" << 'S2_OVL_PYEOF'
+import gzip, hashlib, os, struct, sys
+
+opt_a2_p, carrier_p, kexec_p, out_p, final_p = sys.argv[1:6]
+MAX_OVERLAY_BYTES = 12 * 1024 * 1024
+
+def verify_static_arm32_elf(data: bytes, label: str):
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        raise SystemExit(f"ERROR: {label} is not a 32-bit little-endian ELF")
+    e_type, e_machine, _, _, e_phoff, _, _, _, e_phentsize, e_phnum = struct.unpack_from("<HHIIIIIHHH", data, 16)
+    if e_machine != 40 or e_type not in (2, 3):
+        raise SystemExit(f"ERROR: {label} is not an ARMv7 executable/PIE ELF (e_machine={e_machine}, e_type={e_type})")
+    if e_phnum > 0 and e_phoff + e_phnum * e_phentsize <= len(data):
+        for i in range(e_phnum):
+            p_type = struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0]
+            if p_type == 3:
+                raise SystemExit(f"ERROR: {label} has PT_INTERP (must be static ARMv7 musl ELF)")
+            if p_type == 2:
+                # PT_DYNAMIC: check DT_NEEDED == 0
+                _, p_off, _, _, p_fsz = struct.unpack_from("<5I", data, e_phoff + i * e_phentsize)
+                pos = p_off
+                end = min(len(data), p_off + p_fsz)
+                while pos + 8 <= end:
+                    d_tag, _ = struct.unpack_from("<II", data, pos)
+                    pos += 8
+                    if d_tag == 0:
+                        break
+                    if d_tag == 1:
+                        raise SystemExit(f"ERROR: {label} has DT_NEEDED (must be static ARMv7 musl ELF)")
+
+with open(opt_a2_p, "rb") as fh:
+    opt_a2 = fh.read()
+with open(carrier_p, "rb") as fh:
+    carrier = fh.read()
+with open(kexec_p, "rb") as fh:
+    kexec_ko = fh.read()
+
+verify_static_arm32_elf(opt_a2, "option-a2-ffx00 (/mzd-boot)")
+verify_static_arm32_elf(carrier, "mzd-carrier (/bin/mzd-carrier)")
+if len(kexec_ko) < 52 or kexec_ko[:4] != b"\x7fELF":
+    raise SystemExit("ERROR: oc_kexec_jump.ko is not an ELF object")
+if b"glkx_abi=v2_cached" not in kexec_ko or b"glkx_stock_pid1=1" not in kexec_ko:
+    raise SystemExit("ERROR: oc_kexec_jump.ko missing required glkx_abi=v2_cached / glkx_stock_pid1=1 ABI markers")
+
+buf = bytearray()
+ino = 1
+def add_entry(name: str, mode: int, nlink: int, data: bytes):
+    global ino
+    nb = name.encode("ascii") + b"\x00"
+    hdr = (
+        f"070701{ino:08x}{mode:08x}{0:08x}{0:08x}{nlink:08x}{0:08x}"
+        f"{len(data):08x}{0:08x}{0:08x}{0:08x}{0:08x}{len(nb):08x}{0:08x}"
+    ).encode("ascii")
+    ino += 1
+    buf.extend(hdr)
+    buf.extend(nb)
+    while len(buf) % 4:
+        buf.append(0)
+    buf.extend(data)
+    while len(buf) % 4:
+        buf.append(0)
+
+add_entry("bin", 0o040755, 2, b"")
+add_entry("bin/mzd-carrier", 0o100755, 1, carrier)
+add_entry("lib", 0o040755, 2, b"")
+add_entry("lib/mzd-boot", 0o040755, 2, b"")
+add_entry("lib/mzd-boot/oc_kexec_jump.ko", 0o100644, 1, kexec_ko)
+add_entry("mzd-boot", 0o100755, 1, opt_a2)
+ino = 0
+add_entry("TRAILER!!!", 0, 1, b"")
+
+if final_p.endswith(".cpio"):
+    final_bytes = bytes(buf)
+else:
+    final_bytes = gzip.compress(bytes(buf), compresslevel=9, mtime=0)
+
+if len(final_bytes) > MAX_OVERLAY_BYTES:
+    raise SystemExit(f"ERROR: stage2-overlay ({len(final_bytes)} B) exceeds 12 MiB cap")
+
+with open(out_p, "wb") as fh:
+    fh.write(final_bytes)
+
+print(f"MZD_STAGE2_OVERLAY_OK: bytes={len(final_bytes)} raw_cpio={len(buf)} sha256={hashlib.sha256(final_bytes).hexdigest()}")
+S2_OVL_PYEOF
+  mv -f "$tmp_out" "$out_path"
+}
+
 # Reproducible mzd-kit-base-<ver>.tar.zst (or .tar.gz / .tar) packager:
-# Bundles kernel zImage + DTB + base initramfs + optional kexec .ko + manifest.json + SHA256SUMS
-# with deterministic uid/gid=0, mtime=0, sorted order so mzd-pack can assemble any guest image in ~2 s!
+# Bundles kernel zImage + DTB + base initramfs + optional kexec .ko + optional Two-Stage Stage 1/2
+# payloads + manifest.json + SHA256SUMS with deterministic uid/gid=0, mtime=0, sorted order.
 pack_mzd_kit_base_tarball() {
   local kit_ver="$1"
   local profile="$2"
@@ -298,6 +468,9 @@ pack_mzd_kit_base_tarball() {
   local initramfs="$5"
   local kexec_ko="$6"
   local out_bundle="$7"
+  local stage1_bin="${8:-}"
+  local stage2_overlay="${9:-}"
+  local slot_initramfs="${10:-}"
 
   case "$kit_ver" in
     ""|*[!A-Za-z0-9._+-]*)
@@ -322,6 +495,16 @@ pack_mzd_kit_base_tarball() {
     echo "ERROR: --kexec-ko must be an existing non-empty regular non-symlink file: $kexec_ko" >&2
     return 2
   fi
+  if { [ -n "$stage1_bin" ] && [ -z "$stage2_overlay" ]; } || { [ -z "$stage1_bin" ] && [ -n "$stage2_overlay" ]; }; then
+    echo "ERROR: --stage1-bin and --stage2-overlay must be supplied together" >&2
+    return 2
+  fi
+  for opt_f in "$stage1_bin" "$stage2_overlay" "$slot_initramfs"; do
+    if [ -n "$opt_f" ] && { [ ! -f "$opt_f" ] || [ -L "$opt_f" ] || [ ! -s "$opt_f" ]; }; then
+      echo "ERROR: optional Two-Stage component must be an existing non-empty regular non-symlink file: $opt_f" >&2
+      return 2
+    fi
+  done
   if [ -z "$out_bundle" ]; then
     echo "ERROR: --out-bundle path is required" >&2
     return 2
@@ -353,10 +536,10 @@ pack_mzd_kit_base_tarball() {
       ;;
   esac
 
-  python3 - "$kit_ver" "$profile" "$zimage" "$dtb" "$initramfs" "$kexec_ko" "$tmp_tar" "${MZD_ALLOW_NO_PROPRIETARY_FIRMWARE:-0}" << 'PACK_BASE_PYEOF'
-import hashlib, io, json, os, sys, tarfile
+  python3 - "$kit_ver" "$profile" "$zimage" "$dtb" "$initramfs" "$kexec_ko" "$tmp_tar" "${MZD_ALLOW_NO_PROPRIETARY_FIRMWARE:-0}" "$stage1_bin" "$stage2_overlay" "$slot_initramfs" << 'PACK_BASE_PYEOF'
+import hashlib, io, json, os, struct, sys, tarfile, zlib
 
-kit_ver, profile, zimage, dtb, initramfs, kexec_ko, out_tar, no_prop_fw = sys.argv[1:9]
+kit_ver, profile, zimage, dtb, initramfs, kexec_ko, out_tar, no_prop_fw, stage1_bin, stage2_overlay, slot_initramfs = sys.argv[1:12]
 prefix = f"mzd-kit-base-{kit_ver}"
 
 def sha256_bytes(b: bytes) -> str:
@@ -366,11 +549,32 @@ def load_file(path: str) -> bytes:
     with open(path, "rb") as fh:
         return fh.read()
 
+def verify_mzd1_stage1(data: bytes):
+    n = len(data)
+    if n < 0x240 or n > 256 * 1024 or (n % 4) != 0:
+        raise SystemExit(f"ERROR: stage1_bin invalid MZD1 length {n}")
+    zmagic, zstart, zend = struct.unpack_from("<III", data, 0x24)
+    if zmagic != 0x016F2818 or zstart != 0 or zend != n:
+        raise SystemExit("ERROR: stage1_bin invalid ARM32 zImage preamble")
+    hdr = data[0x40:0x80]
+    if hdr[:4] != b"MZD1":
+        raise SystemExit("ERROR: stage1_bin missing MZD1 magic at 0x40")
+    abi_ver, hdr_len, _, _, _, _, _, payload_len, payload_crc = struct.unpack_from("<HHHHHHIII", hdr, 4)
+    hdr_crc = struct.unpack_from("<I", hdr, 60)[0]
+    if hdr_len != 64 or abi_ver == 0 or payload_len != n:
+        raise SystemExit("ERROR: stage1_bin invalid MZD1 header fields")
+    if (zlib.crc32(hdr[:60]) & 0xFFFFFFFF) != hdr_crc:
+        raise SystemExit("ERROR: stage1_bin MZD1 hdr_crc32 mismatch")
+    if (zlib.crc32(data[0x80:]) & 0xFFFFFFFF) != payload_crc:
+        raise SystemExit("ERROR: stage1_bin MZD1 payload_crc32 mismatch")
+
 entries = []
 components = {}
 
 def add_component(key: str, rel_subpath: str, src_path: str):
     data = load_file(src_path)
+    if key == "stage1_bin":
+        verify_mzd1_stage1(data)
     digest = sha256_bytes(data)
     components[key] = {
         "path": rel_subpath,
@@ -384,6 +588,13 @@ add_component("dtb", f"dtb/{os.path.basename(dtb)}", dtb)
 add_component("initramfs", f"initramfs/{os.path.basename(initramfs)}", initramfs)
 if kexec_ko:
     add_component("kexec_ko", f"kexec/{os.path.basename(kexec_ko)}", kexec_ko)
+if stage1_bin:
+    add_component("stage1_bin", "stage1/mzd-stage1.bin", stage1_bin)
+if stage2_overlay:
+    ov_name = "stage2-overlay.cpio.gz" if stage2_overlay.endswith(".gz") else "stage2-overlay.cpio"
+    add_component("stage2_overlay", f"stage2/{ov_name}", stage2_overlay)
+if slot_initramfs:
+    add_component("slot_initramfs", f"stage2/{os.path.basename(slot_initramfs)}", slot_initramfs)
 
 manifest = {
     "schema_version": 1,
@@ -433,6 +644,15 @@ PACK_BASE_PYEOF
   echo "MZD_KIT_BASE_BUNDLE_OK: out=${out_bundle} ver=${kit_ver} profile=${profile}"
 }
 
+if [ "$EMIT_STAGE2_OVERLAY_ONLY" = "1" ]; then
+  build_stage2_overlay_cpio_gz \
+    "$GREENLIGHT_OPTION_A2_BIN" \
+    "$MZD_CARRIER_BIN" \
+    "$PACK_BUNDLE_KEXEC_KO" \
+    "$EMIT_STAGE2_OVERLAY_OUT"
+  exit $?
+fi
+
 if [ "$PACK_BASE_BUNDLE_ONLY" = "1" ]; then
   pack_mzd_kit_base_tarball \
     "$MZD_KIT_VERSION" \
@@ -441,7 +661,10 @@ if [ "$PACK_BASE_BUNDLE_ONLY" = "1" ]; then
     "$PACK_BUNDLE_DTB" \
     "$PACK_BUNDLE_INITRAMFS" \
     "$PACK_BUNDLE_KEXEC_KO" \
-    "$PACK_BUNDLE_OUT"
+    "$PACK_BUNDLE_OUT" \
+    "$PACK_BUNDLE_STAGE1_BIN" \
+    "$PACK_BUNDLE_STAGE2_OVERLAY" \
+    "$PACK_BUNDLE_SLOT_INITRAMFS"
   exit $?
 fi
 
@@ -2768,7 +2991,36 @@ if [ -n "$BASE_BUNDLE_OUT" ]; then
   fi
   BUNDLE_KEXEC=""
   [ -f "$GREENLIGHT_OUT_DIR/oc_kexec_jump-${IMAGE_TAG}.ko" ] && BUNDLE_KEXEC="$GREENLIGHT_OUT_DIR/oc_kexec_jump-${IMAGE_TAG}.ko"
-  pack_mzd_kit_base_tarball "$MZD_KIT_VERSION" "$BUNDLE_PROF" "$BUNDLE_ZIMG" "$BUNDLE_DTB" "$BUNDLE_INITRD" "$BUNDLE_KEXEC" "$BASE_BUNDLE_OUT"
+  BUNDLE_STAGE1="$MZD_STAGE1_BIN"
+  BUNDLE_STAGE2_OV="$MZD_STAGE2_OVERLAY"
+  if [ -z "$BUNDLE_STAGE2_OV" ] && [ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ] \
+    && [ -f "$GREENLIGHT_OUT_DIR/option-a2-ffx00" ] && [ -f "$GREENLIGHT_OUT_DIR/mzd-carrier" ] \
+    && [ -n "$BUNDLE_KEXEC" ]; then
+    AUTO_S2_OV="$GREENLIGHT_OUT_DIR/stage2-overlay-${IMAGE_TAG}.cpio.gz"
+    if [ -n "$BUNDLE_STAGE1" ]; then
+      build_stage2_overlay_cpio_gz \
+        "$GREENLIGHT_OUT_DIR/option-a2-ffx00" \
+        "$GREENLIGHT_OUT_DIR/mzd-carrier" \
+        "$BUNDLE_KEXEC" \
+        "$AUTO_S2_OV"
+      BUNDLE_STAGE2_OV="$AUTO_S2_OV"
+    elif build_stage2_overlay_cpio_gz \
+      "$GREENLIGHT_OUT_DIR/option-a2-ffx00" \
+      "$GREENLIGHT_OUT_DIR/mzd-carrier" \
+      "$BUNDLE_KEXEC" \
+      "$AUTO_S2_OV"; then
+      BUNDLE_STAGE2_OV="$AUTO_S2_OV"
+    else
+      echo "WARN: skipped optional auto stage2-overlay generation (static musl binaries required)" >&2
+    fi
+  fi
+  if [ -z "$BUNDLE_STAGE1" ]; then
+    # Only include stage2_overlay in base tarball when paired with a verified MZD1 Stage 1 binary.
+    BUNDLE_STAGE2_OV=""
+  fi
+  pack_mzd_kit_base_tarball \
+    "$MZD_KIT_VERSION" "$BUNDLE_PROF" "$BUNDLE_ZIMG" "$BUNDLE_DTB" "$BUNDLE_INITRD" \
+    "$BUNDLE_KEXEC" "$BASE_BUNDLE_OUT" "$BUNDLE_STAGE1" "$BUNDLE_STAGE2_OV" "$MZD_SLOT_INITRAMFS"
 fi
 
 echo "=== [3/3] DONE (profile=$([ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ] && echo fastboot-${GREENLIGHT_KERNEL_COMP} || echo live-usb), kexec_mode=${GREENLIGHT_KEXEC_MODE}, initramfs=${GREENLIGHT_INITRAMFS_COMPRESS}, bench=${GREENLIGHT_BENCH_MODE}): $GREENLIGHT_OUT_DIR ==="

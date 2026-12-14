@@ -20,8 +20,10 @@ use mzd_carrier::bt_mgmt::{
 };
 use mzd_carrier::flash_helper::{
     DEFAULT_OPTION_A2_BIN_PATH, DEFAULT_UPDATE_CMDLINE, FlashHelperAction, FlashHelperBuildInputs,
-    MAX_OPTION_A2_BIN_BYTES, MAX_UPDATE_INITRAMFS_BYTES, MAX_UPDATE_KERNEL_BYTES,
-    build_flash_helper_initrd, patch_cmdline_for_flash_helper,
+    MAX_OPTION_A2_BIN_BYTES, MAX_STAGE2_OVERLAY_BYTES, MAX_UPDATE_INITRAMFS_BYTES,
+    MAX_UPDATE_KERNEL_BYTES, Stage2OverlayAction, Stage2OverlayBuildInputs,
+    build_flash_helper_initrd, build_stage2_overlay_initrd, patch_cmdline_for_flash_helper,
+    patch_cmdline_for_stage2_menu,
 };
 use mzd_carrier::kexec_stock::{
     DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, MAX_STOCK_CMDLINE_BYTES,
@@ -1108,6 +1110,13 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     let mut embed_stock_cpio = true;
     let mut option_a2_bin_path = PathBuf::from(DEFAULT_OPTION_A2_BIN_PATH);
 
+    // Direct Pure-Stock-3.0.35 Stage 2 overlay entry (`#37 + #38`)
+    let mut stage2_overlay_path: Option<PathBuf> = None;
+    let mut expected_stage2_overlay_sha256: Option<Digest> = None;
+    let mut stage2_initial_screen: Option<String> = None;
+    let mut stage2_action: Option<String> = None;
+    let mut stage2_bench_stdin = false;
+
     let mut i = 0;
     while i < args.len() {
         let step: Result<(), String> = (|| {
@@ -1219,6 +1228,41 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 "--option-a2-bin" => {
                     option_a2_bin_path = PathBuf::from(next_val(args, &mut i, "--option-a2-bin")?);
                 }
+                "--stage2-overlay" => {
+                    stage2_overlay_path =
+                        Some(PathBuf::from(next_val(args, &mut i, "--stage2-overlay")?));
+                }
+                "--expected-stage2-overlay-sha256" => {
+                    let raw = next_val(args, &mut i, "--expected-stage2-overlay-sha256")?;
+                    expected_stage2_overlay_sha256 =
+                        Some(Digest::from_hex(&raw).map_err(|e| {
+                            format!("invalid --expected-stage2-overlay-sha256: {e}")
+                        })?);
+                }
+                "--initial-screen" => {
+                    let raw = next_val(args, &mut i, "--initial-screen")?;
+                    if !matches!(
+                        raw.as_str(),
+                        "menu" | "confirm-install" | "confirm-restore" | "recovery"
+                    ) {
+                        return Err(format!(
+                            "invalid --initial-screen `{raw}` (expected menu, confirm-install, confirm-restore, or recovery)"
+                        ));
+                    }
+                    stage2_initial_screen = Some(raw);
+                }
+                "--stage2-action" => {
+                    let raw = next_val(args, &mut i, "--stage2-action")?;
+                    if !matches!(raw.as_str(), "stage2-menu" | "path-a-uninstall") {
+                        return Err(format!(
+                            "invalid --stage2-action `{raw}` (expected stage2-menu or path-a-uninstall)"
+                        ));
+                    }
+                    stage2_action = Some(raw);
+                }
+                "--bench-stdin" => {
+                    stage2_bench_stdin = true;
+                }
                 "--mach-type" => {
                     let raw = next_val(args, &mut i, "--mach-type")?;
                     mach_type = parse_u32_hex_or_dec(&raw, "--mach-type")?;
@@ -1276,7 +1320,61 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
         );
         return 1;
     }
-    if flash_helper_action.is_none() {
+    if stage2_overlay_path.is_some() && flash_helper_action.is_some() {
+        eprintln!(
+            "KEXEC_STOCK_FAIL: `--stage2-overlay` and `--flash-helper-action` are mutually exclusive"
+        );
+        return 1;
+    }
+    if stage2_overlay_path.is_none()
+        && (expected_stage2_overlay_sha256.is_some()
+            || stage2_initial_screen.is_some()
+            || stage2_action.is_some()
+            || stage2_bench_stdin)
+    {
+        eprintln!(
+            "KEXEC_STOCK_FAIL: `--expected-stage2-overlay-sha256`, `--initial-screen`, `--stage2-action`, and `--bench-stdin` require `--stage2-overlay <FILE>`"
+        );
+        return 1;
+    }
+    if stage2_overlay_path.is_some() {
+        if ffx00_image.is_none() {
+            eprintln!(
+                "KEXEC_STOCK_FAIL: `--stage2-overlay` requires `--ffx00-image <FILE>` (provides factory Sector 0 + Stock initrd)"
+            );
+            return 1;
+        }
+        if stock_cmdline_arg.is_some() && cmdline_file.is_some() {
+            eprintln!(
+                "KEXEC_STOCK_FAIL: `--stock-cmdline` and `--cmdline-file` are mutually exclusive"
+            );
+            return 1;
+        }
+        if cmdline_arg.is_some()
+            || restore_erased_fill
+            || scrub_boot1_explicit
+            || os_id.is_some()
+            || os_version.is_some()
+            || rootfs_rel.is_some()
+            || expected_rootfs_sha256.is_some()
+            || update_kernel_path.is_some()
+            || update_initramfs_path.is_some()
+            || expected_update_kernel_sha256.is_some()
+            || expected_update_initramfs_sha256.is_some()
+            || !embed_stock_cpio
+        {
+            eprintln!(
+                "KEXEC_STOCK_FAIL: `--stage2-overlay` cannot be combined with flash-helper update/install flags"
+            );
+            return 1;
+        }
+        if stage2_action.as_deref() == Some("path-a-uninstall") && stage2_initial_screen.is_some() {
+            eprintln!(
+                "KEXEC_STOCK_FAIL: `--initial-screen` cannot be combined with `--stage2-action path-a-uninstall`"
+            );
+            return 1;
+        }
+    } else if flash_helper_action.is_none() {
         if restore_erased_fill
             || scrub_boot1_explicit
             || os_id.is_some()
@@ -1477,7 +1575,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
             (zbytes, ibytes, String::new(), None)
         };
 
-    if flash_helper_action.is_none() {
+    if flash_helper_action.is_none() && stage2_overlay_path.is_none() {
         if let Some(c) = cmdline_arg.clone() {
             cmdline = c;
         }
@@ -1504,7 +1602,81 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     }
 
     let mut helper_overlay_bytes: Option<usize> = None;
-    if let Some(ref action_name) = flash_helper_action {
+    let mut stage2_overlay_summary: Option<(String, usize, usize)> = None;
+    if let Some(ref ov_path) = stage2_overlay_path {
+        let Some(ref stock_initrd) = initrd else {
+            eprintln!(
+                "KEXEC_STOCK_FAIL: Stock TOOB image has no type=1 initrd for Stage 2 overlay"
+            );
+            return 11;
+        };
+        if let Some(exp_stock_initrd) = expected_initrd_sha256 {
+            let actual = Sha256::hash_bytes(stock_initrd);
+            if actual != exp_stock_initrd {
+                eprintln!(
+                    "KEXEC_STOCK_FAIL: Stock initrd SHA-256 mismatch before Stage 2 overlay: got {actual}, expected {exp_stock_initrd}"
+                );
+                return 11;
+            }
+        }
+        let ov_bytes = match read_regular_bounded(ov_path, MAX_STAGE2_OVERLAY_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "KEXEC_STOCK_FAIL: read --stage2-overlay {}: {e}",
+                    ov_path.display()
+                );
+                return 11;
+            }
+        };
+        if let Some(exp_ov_sha) = expected_stage2_overlay_sha256 {
+            let got = Sha256::hash_bytes(&ov_bytes);
+            if got != exp_ov_sha {
+                eprintln!(
+                    "KEXEC_STOCK_FAIL: --stage2-overlay SHA-256 mismatch: got {got}, expected {exp_ov_sha}"
+                );
+                return 11;
+            }
+        }
+        let action_label = stage2_action
+            .as_deref()
+            .unwrap_or("stage2-menu")
+            .to_string();
+        let action = match action_label.as_str() {
+            "stage2-menu" => Stage2OverlayAction::Menu {
+                initial_screen: stage2_initial_screen
+                    .clone()
+                    .unwrap_or_else(|| "menu".to_string()),
+                bench_stdin: stage2_bench_stdin,
+            },
+            "path-a-uninstall" => Stage2OverlayAction::PathAUninstall {
+                os_name: os_name.clone(),
+                scratch_dev: scratch_dev.clone(),
+            },
+            _ => unreachable!(),
+        };
+        let s2_res = match build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
+            stock_initrd,
+            factory_sector0: factory_sector0_opt.as_ref().unwrap(),
+            stage2_overlay: &ov_bytes,
+            action,
+            expected_stock_sha256,
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("KEXEC_STOCK_FAIL: {e}");
+                return 11;
+            }
+        };
+        stage2_overlay_summary = Some((
+            action_label,
+            s2_res.action_overlay_bytes,
+            s2_res.stage2_overlay_bytes,
+        ));
+        expected_initrd_sha256 = Some(s2_res.initrd_sha256);
+        initrd = Some(s2_res.initrd);
+        cmdline = patch_cmdline_for_stage2_menu(&cmdline, stage2_bench_stdin);
+    } else if let Some(ref action_name) = flash_helper_action {
         let Some(ref stock_initrd) = initrd else {
             eprintln!("KEXEC_STOCK_FAIL: Stock TOOB image has no type=1 initrd for flash-helper");
             return 11;
@@ -1684,7 +1856,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
             String::new()
         };
         println!(
-            "KEXEC_STOCK_DRY_RUN: entry=0x{:08x} mach_type=0x{:04x} atags=0x{:08x} zimage=0x{:08x} segments={} zimage_sha256={}{}{}{}",
+            "KEXEC_STOCK_DRY_RUN: entry=0x{:08x} mach_type=0x{:04x} atags=0x{:08x} zimage=0x{:08x} segments={} zimage_sha256={}{}{}{}{}",
             plan.entry_phys,
             plan.mach_type,
             plan.atags_phys,
@@ -1699,6 +1871,12 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                 .map(|a| format!(
                     " flash_helper_action={a} overlay_bytes={}",
                     helper_overlay_bytes.unwrap_or(0)
+                ))
+                .unwrap_or_default(),
+            stage2_overlay_summary
+                .as_ref()
+                .map(|(act, a_bytes, ov_bytes)| format!(
+                    " stage2_action={act} action_overlay_bytes={a_bytes} stage2_overlay_bytes={ov_bytes}"
                 ))
                 .unwrap_or_default(),
             sp1h_note
@@ -1743,7 +1921,7 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
         return match execute_stock_pid1_via_module(&plan, ko_path, ko_bytes, plat.as_mut()) {
             Ok(summary) => {
                 println!(
-                    "KEXEC_STOCK_OK: mode=glkx_stock_pid1 mach_type=0x{:04x} payload_bytes={} fnv1a=0x{:08x} zimage_sha256={}{}",
+                    "KEXEC_STOCK_OK: mode=glkx_stock_pid1 mach_type=0x{:04x} payload_bytes={} fnv1a=0x{:08x} zimage_sha256={}{}{}",
                     plan.mach_type,
                     summary.payload_aligned_bytes,
                     summary.fnv1a,
@@ -1751,6 +1929,10 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
                     flash_helper_action
                         .as_deref()
                         .map(|a| format!(" flash_helper_action={a}"))
+                        .unwrap_or_default(),
+                    stage2_overlay_summary
+                        .as_ref()
+                        .map(|(act, _, _)| format!(" stage2_action={act}"))
                         .unwrap_or_default()
                 );
                 0

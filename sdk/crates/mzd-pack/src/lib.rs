@@ -29,6 +29,7 @@ use crate::manifest::{
 use crate::tar::{TarError, TarFile, parse_base_tarball_bytes, parse_tarball_files_bytes};
 use mzd_boot_kexec::manifest::{LiveUsbManifest, parse_manifest};
 use mzd_boot_kexec::sha256::{Digest, Sha256};
+use mzd_boot_layout::mzd1::{MZD1_MAX_BYTES, parse_and_verify_mzd1};
 use option_a2_ffx00::cpio::{
     CPIO_MODE_REG_EXEC, CPIO_MODE_REG_RO, CpioEntry, build_newc_archive, concat_pad_len,
 };
@@ -52,6 +53,10 @@ pub const SPLIT_TOOB_TYPE0_MAX_BYTES: usize = 8_355_840;
 pub const MAX_GUEST_OVERLAY_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum number of asset files inside a single guest overlay.
 pub const MAX_GUEST_ASSET_FILES: usize = 1024;
+/// Maximum size of a Pure-Stock-`3.0.35` Stage 2 overlay CPIO archive (`12 MiB`).
+pub const MAX_STAGE2_OVERLAY_BYTES: usize = 12 * 1024 * 1024;
+/// Maximum size of an optional minimal Stage 1 `slot-initramfs` (`64 MiB`).
+pub const MAX_SLOT_INITRAMFS_BYTES: usize = 64 * 1024 * 1024;
 
 /// Output artifact format emitted by `mzd-pack`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +90,15 @@ pub struct PackOptions {
     /// `--rootfs-tar` is set, the clean base `mzd-kit` initramfs (without guest/layer overlays)
     /// is automatically staged as `mzd_boot_initramfs`.
     pub mzd_boot_initramfs: Option<PathBuf>,
+    /// Optional `#38` bare-metal Stage 1 bootloader (`mzd-stage1.bin`, `MZD1` header + CRC-32
+    /// verified). Must be paired with `stage2_overlay` (or auto-discovered from the base tarball).
+    pub stage1_bin: Option<PathBuf>,
+    /// Optional `#37` Pure-Stock-`3.0.35` Stage 2 overlay (`stage2-overlay.cpio.gz` or `.cpio`).
+    /// Must be paired with `stage1_bin` (or auto-discovered from the base tarball).
+    pub stage2_overlay: Option<PathBuf>,
+    /// Optional minimal Stage 1 slot initramfs (`slot-initramfs.cpio.zst` / `.gz` / `.cpio`)
+    /// staged into `p4:/mzd-boot/slots/{a|b}/boot/` for fast `switch_root`.
+    pub slot_initramfs: Option<PathBuf>,
     pub allow_host_binary: bool,
     pub allow_bench_cmdline: bool,
 }
@@ -101,6 +115,10 @@ pub struct PackReport {
     pub guest_overlay_cpio_bytes: usize,
     pub final_initramfs_bytes: usize,
     pub mzd_boot_initramfs_bytes: Option<usize>,
+    pub stage1_bin_bytes: Option<usize>,
+    pub stage1_version: Option<String>,
+    pub stage2_overlay_bytes: Option<usize>,
+    pub slot_initramfs_bytes: Option<usize>,
     pub zimage_bytes: usize,
     pub dtb_bytes: usize,
     pub rootfs_tar_bytes: Option<u64>,
@@ -191,6 +209,9 @@ struct ExtractedBase {
     initramfs_name: String,
     initramfs: Vec<u8>,
     kexec_ko: Option<(String, Vec<u8>)>,
+    stage1_bin: Option<(String, Vec<u8>)>,
+    stage2_overlay: Option<(String, Vec<u8>)>,
+    slot_initramfs: Option<(String, Vec<u8>)>,
     base_meta: BaseManifestMeta,
 }
 
@@ -349,6 +370,63 @@ fn extract_and_verify_base(bundle_path: &Path, lock: &KitLock) -> Result<Extract
         None
     };
 
+    let stage1_bin = if let Some(s1_key) = normalized
+        .keys()
+        .find(|k| k.starts_with("stage1/") && k.ends_with(".bin"))
+        .cloned()
+    {
+        let name = s1_key
+            .rsplit('/')
+            .next()
+            .unwrap_or("mzd-stage1.bin")
+            .to_string();
+        let bytes = normalized
+            .remove(&s1_key)
+            .ok_or_else(|| PackError::Integrity("failed to extract stage1_bin".to_string()))?;
+        Some((name, bytes))
+    } else {
+        None
+    };
+
+    let stage2_overlay = if let Some(ov_key) = normalized
+        .keys()
+        .find(|k| {
+            k.starts_with("stage2/")
+                && (k.ends_with("stage2-overlay.cpio.gz") || k.ends_with("stage2-overlay.cpio"))
+        })
+        .cloned()
+    {
+        let name = ov_key
+            .rsplit('/')
+            .next()
+            .unwrap_or("stage2-overlay.cpio.gz")
+            .to_string();
+        let bytes = normalized
+            .remove(&ov_key)
+            .ok_or_else(|| PackError::Integrity("failed to extract stage2_overlay".to_string()))?;
+        Some((name, bytes))
+    } else {
+        None
+    };
+
+    let slot_initramfs = if let Some(si_key) = normalized
+        .keys()
+        .find(|k| k.starts_with("stage2/") && k.contains("slot-initramfs"))
+        .cloned()
+    {
+        let name = si_key
+            .rsplit('/')
+            .next()
+            .unwrap_or("slot-initramfs.cpio.zst")
+            .to_string();
+        let bytes = normalized
+            .remove(&si_key)
+            .ok_or_else(|| PackError::Integrity("failed to extract slot_initramfs".to_string()))?;
+        Some((name, bytes))
+    } else {
+        None
+    };
+
     Ok(ExtractedBase {
         zimage,
         dtb_name,
@@ -356,6 +434,9 @@ fn extract_and_verify_base(bundle_path: &Path, lock: &KitLock) -> Result<Extract
         initramfs_name,
         initramfs,
         kexec_ko,
+        stage1_bin,
+        stage2_overlay,
+        slot_initramfs,
         base_meta,
     })
 }
@@ -1091,6 +1172,19 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
     let mut mzd_boot_initramfs_bytes = None;
     let mut rootfs_tar_bytes = None;
     let mut rootfs_tar_sha256 = None;
+    let mut stage1_bin_bytes = None;
+    let mut stage1_version = None;
+    let mut stage2_overlay_bytes = None;
+    let mut slot_initramfs_bytes = None;
+
+    // Fail loud on half-paired CLI Two-Stage options regardless of OutputFormat.
+    if opts.stage1_bin.is_some() != opts.stage2_overlay.is_some()
+        && (base.stage1_bin.is_none() || base.stage2_overlay.is_none())
+    {
+        return Err(PackError::Safety(
+            "--stage1-bin and --stage2-overlay must be supplied together".to_string(),
+        ));
+    }
 
     if matches!(opts.format, OutputFormat::LiveUsb | OutputFormat::Both) {
         let usb_dir = if opts.format == OutputFormat::Both {
@@ -1194,6 +1288,111 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
             None
         };
 
+        // Resolve optional Two-Stage (`#37 + #38`) payloads: CLI overrides base tarball entries.
+        let stage1_raw: Option<(String, Vec<u8>)> = if let Some(ref s1_path) = opts.stage1_bin {
+            let bytes = read_regular_no_symlink(s1_path, MZD1_MAX_BYTES)?;
+            Some(("mzd-stage1.bin".to_string(), bytes))
+        } else {
+            base.stage1_bin.clone()
+        };
+        let stage2_ov_raw: Option<(String, Vec<u8>)> =
+            if let Some(ref ov_path) = opts.stage2_overlay {
+                let bytes = read_regular_no_symlink(ov_path, MAX_STAGE2_OVERLAY_BYTES)?;
+                let out_name = if bytes.starts_with(&[0x1f, 0x8b]) {
+                    "stage2-overlay.cpio.gz".to_string()
+                } else {
+                    "stage2-overlay.cpio".to_string()
+                };
+                Some((out_name, bytes))
+            } else {
+                base.stage2_overlay.clone()
+            };
+        if stage1_raw.is_some() != stage2_ov_raw.is_some() {
+            return Err(PackError::Safety(
+                "stage1_bin and stage2_overlay must be supplied together (cannot pack only one half of Two-Stage mzd-boot)".to_string(),
+            ));
+        }
+
+        let stage1_staged: Option<(String, Digest)> = if let Some((name, bytes)) = stage1_raw {
+            let hdr = parse_and_verify_mzd1(&bytes).map_err(|e| {
+                PackError::Integrity(format!("stage1_bin failed MZD1 verification: {e}"))
+            })?;
+            let digest = sha256_bytes(&bytes);
+            write_file_strict(&usb_dir.join(&name), &bytes)?;
+            stage1_bin_bytes = Some(bytes.len());
+            stage1_version = Some(hdr.semver_string());
+            Some((name, digest))
+        } else {
+            None
+        };
+
+        let stage2_ov_staged: Option<(String, Digest)> = if let Some((name, bytes)) = stage2_ov_raw
+        {
+            if bytes.len() < 16 || bytes.len() > MAX_STAGE2_OVERLAY_BYTES {
+                return Err(PackError::Safety(format!(
+                    "stage2_overlay size {} outside [16, {MAX_STAGE2_OVERLAY_BYTES}]",
+                    bytes.len()
+                )));
+            }
+            let valid_magic = bytes.starts_with(&[0x1f, 0x8b])
+                || bytes.starts_with(b"070701")
+                || bytes.starts_with(b"070702");
+            if !valid_magic {
+                return Err(PackError::Safety(
+                    "stage2_overlay must be a gzipped or uncompressed SVR4 newc CPIO archive"
+                        .to_string(),
+                ));
+            }
+            let digest = sha256_bytes(&bytes);
+            write_file_strict(&usb_dir.join(&name), &bytes)?;
+            stage2_overlay_bytes = Some(bytes.len());
+            Some((name, digest))
+        } else {
+            None
+        };
+
+        let slot_ir_raw: Option<(String, Vec<u8>)> = if let Some(ref si_path) = opts.slot_initramfs
+        {
+            let bytes = read_regular_no_symlink(si_path, MAX_SLOT_INITRAMFS_BYTES)?;
+            let out_name = if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                "slot-initramfs.cpio.zst".to_string()
+            } else if bytes.starts_with(&[0x1f, 0x8b]) {
+                "slot-initramfs.cpio.gz".to_string()
+            } else if bytes.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
+                "slot-initramfs.cpio.xz".to_string()
+            } else {
+                "slot-initramfs.cpio".to_string()
+            };
+            Some((out_name, bytes))
+        } else {
+            base.slot_initramfs.clone()
+        };
+        let slot_ir_staged: Option<(String, Digest)> = if let Some((name, bytes)) = slot_ir_raw {
+            if bytes.len() < 16 || bytes.len() > MAX_SLOT_INITRAMFS_BYTES {
+                return Err(PackError::Safety(format!(
+                    "slot_initramfs size {} outside [16, {MAX_SLOT_INITRAMFS_BYTES}]",
+                    bytes.len()
+                )));
+            }
+            let valid_magic = bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+                || bytes.starts_with(&[0x1f, 0x8b])
+                || bytes.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
+                || bytes.starts_with(b"070701")
+                || bytes.starts_with(b"070702");
+            if !valid_magic {
+                return Err(PackError::Safety(
+                    "slot_initramfs must be a zstd/gzip/xz compressed or newc CPIO archive"
+                        .to_string(),
+                ));
+            }
+            let digest = sha256_bytes(&bytes);
+            write_file_strict(&usb_dir.join(&name), &bytes)?;
+            slot_initramfs_bytes = Some(bytes.len());
+            Some((name, digest))
+        } else {
+            None
+        };
+
         // Stage `rootfs.tar` BEFORE generating `cmu-boot.toml` so `[sha256].rootfs_tar` can be
         // embedded directly in the manifest for zero-unpack OS identity matching in `mzdd`.
         if let Some(ref rf_dir) = opts.rootfs_dir {
@@ -1258,6 +1457,18 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         if let Some((ref mb_name, _)) = mzd_boot_ir_staged {
             toml.push_str(&format!("mzd_boot_initramfs = \"{}\"\n", mb_name));
         }
+        if let Some((ref s1_name, _)) = stage1_staged {
+            toml.push_str(&format!("stage1_bin = \"{}\"\n", s1_name));
+        }
+        if let Some((ref ov_name, _)) = stage2_ov_staged {
+            toml.push_str(&format!("stage2_overlay = \"{}\"\n", ov_name));
+        }
+        if let Some((ref si_name, _)) = slot_ir_staged {
+            toml.push_str(&format!("slot_initramfs = \"{}\"\n", si_name));
+        }
+        if let Some(ref s1_ver) = stage1_version {
+            toml.push_str(&format!("mzd_boot_version = \"{}\"\n", s1_ver));
+        }
         if let Some(ref extra) = guest.cmdline_extra {
             toml.push_str(&format!("cmdline = \"{}\"\n", extra));
         }
@@ -1273,6 +1484,15 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         ));
         if let Some((_, mb_sha)) = mzd_boot_ir_staged {
             toml.push_str(&format!("mzd_boot_initramfs = \"{}\"\n", mb_sha.to_hex()));
+        }
+        if let Some((_, s1_sha)) = stage1_staged {
+            toml.push_str(&format!("stage1_bin = \"{}\"\n", s1_sha.to_hex()));
+        }
+        if let Some((_, ov_sha)) = stage2_ov_staged {
+            toml.push_str(&format!("stage2_overlay = \"{}\"\n", ov_sha.to_hex()));
+        }
+        if let Some((_, si_sha)) = slot_ir_staged {
+            toml.push_str(&format!("slot_initramfs = \"{}\"\n", si_sha.to_hex()));
         }
         if let Some(rf_sha) = rootfs_tar_sha256 {
             toml.push_str(&format!("rootfs_tar = \"{}\"\n", rf_sha.to_hex()));
@@ -1297,6 +1517,15 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         ];
         if let Some((ref mb_name, mb_sha)) = mzd_boot_ir_staged {
             sum_entries.push((mb_name.as_str(), mb_sha));
+        }
+        if let Some((ref s1_name, s1_sha)) = stage1_staged {
+            sum_entries.push((s1_name.as_str(), s1_sha));
+        }
+        if let Some((ref ov_name, ov_sha)) = stage2_ov_staged {
+            sum_entries.push((ov_name.as_str(), ov_sha));
+        }
+        if let Some((ref si_name, si_sha)) = slot_ir_staged {
+            sum_entries.push((si_name.as_str(), si_sha));
         }
         if let Some((ko_name, ko_sha)) = kexec_staged {
             sum_entries.push((ko_name, ko_sha));
@@ -1378,6 +1607,10 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         guest_overlay_cpio_bytes: overlay_cpio.len(),
         final_initramfs_bytes: final_initramfs.len(),
         mzd_boot_initramfs_bytes,
+        stage1_bin_bytes,
+        stage1_version,
+        stage2_overlay_bytes,
+        slot_initramfs_bytes,
         zimage_bytes: base.zimage.len(),
         dtb_bytes: base.dtb.len(),
         rootfs_tar_bytes,
@@ -1516,6 +1749,42 @@ pub fn verify_live_usb_dir(dir: &Path) -> Result<LiveUsbManifest, PackError> {
         if sha256_bytes(&ko_bytes) != expected {
             return Err(PackError::Integrity(
                 "kexec_module SHA-256 mismatch".to_string(),
+            ));
+        }
+    }
+    if manifest.stage1_bin.is_some() != manifest.stage2_overlay.is_some() {
+        return Err(PackError::Integrity(
+            "cmu-boot.toml must pair stage1_bin and stage2_overlay together".to_string(),
+        ));
+    }
+    if let (Some(s1_path), Some(expected)) = (&manifest.stage1_bin, manifest.stage1_bin_sha256) {
+        let s1_bytes = read_regular_no_symlink(&dir.join(s1_path), MZD1_MAX_BYTES)?;
+        if sha256_bytes(&s1_bytes) != expected {
+            return Err(PackError::Integrity(
+                "stage1_bin SHA-256 mismatch".to_string(),
+            ));
+        }
+        parse_and_verify_mzd1(&s1_bytes).map_err(|e| {
+            PackError::Integrity(format!("stage1_bin failed MZD1 verification: {e}"))
+        })?;
+    }
+    if let (Some(ov_path), Some(expected)) =
+        (&manifest.stage2_overlay, manifest.stage2_overlay_sha256)
+    {
+        let ov_bytes = read_regular_no_symlink(&dir.join(ov_path), MAX_STAGE2_OVERLAY_BYTES)?;
+        if sha256_bytes(&ov_bytes) != expected {
+            return Err(PackError::Integrity(
+                "stage2_overlay SHA-256 mismatch".to_string(),
+            ));
+        }
+    }
+    if let (Some(si_path), Some(expected)) =
+        (&manifest.slot_initramfs, manifest.slot_initramfs_sha256)
+    {
+        let si_bytes = read_regular_no_symlink(&dir.join(si_path), MAX_SLOT_INITRAMFS_BYTES)?;
+        if sha256_bytes(&si_bytes) != expected {
+            return Err(PackError::Integrity(
+                "slot_initramfs SHA-256 mismatch".to_string(),
             ));
         }
     }

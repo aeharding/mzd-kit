@@ -750,17 +750,22 @@ pub const USB_STORAGE_OPTIONAL_MODULE_REL_PATHS: [&str; 5] = [
     "kernel/drivers/usb/storage/usb-storage.ko",
 ];
 
-/// Build fail-closed `mkfs.ext4` argument list for Path A `/dev/mmcblk0p3`.
+/// Build fail-closed `mkfs.ext4` argument list for Path A `/dev/mmcblk0p3` or Two-Stage
+/// `/dev/mmcblk0p4`.
 ///
 /// Disables `huge_file` (`-O ^huge_file`) because Stock Mazda Connect Linux `3.0.35` is compiled
 /// with `CONFIG_LBDAF=n` and rejects RW mounts of default `/etc/mke2fs.conf` `huge_file` ext4
 /// filesystems with `EINVAL` (`Filesystem with huge files cannot be mounted RDWR without CONFIG_LBDAF`).
 pub fn build_mkfs_ext4_args(dev: &str) -> Result<Vec<String>, OptionA2Error> {
-    if dev != "/dev/mmcblk0p3" {
-        return Err(OptionA2Error::ForbiddenTarget(format!(
-            "refusing mkfs.ext4 target outside /dev/mmcblk0p3 (got {dev})"
-        )));
-    }
+    let label = match dev {
+        "/dev/mmcblk0p3" => "MZD_BOOT",
+        "/dev/mmcblk0p4" => "MZD_OS",
+        _ => {
+            return Err(OptionA2Error::ForbiddenTarget(format!(
+                "refusing mkfs.ext4 target outside /dev/mmcblk0p3 or /dev/mmcblk0p4 (got {dev})"
+            )));
+        }
+    };
     Ok(vec![
         "-t".to_string(),
         "ext4".to_string(),
@@ -768,7 +773,7 @@ pub fn build_mkfs_ext4_args(dev: &str) -> Result<Vec<String>, OptionA2Error> {
         "^huge_file".to_string(),
         "-F".to_string(),
         "-L".to_string(),
-        "MZD_BOOT".to_string(),
+        label.to_string(),
         dev.to_string(),
     ])
 }
@@ -1841,6 +1846,7 @@ pub(crate) mod linux_sys {
     const EEXIST: i32 = 17;
     const LINUX_REBOOT_CMD_RESTART: c_int = 0x0123_4567;
     pub(crate) const MS_RDONLY: c_ulong = 0x0001;
+    pub(crate) const MS_REMOUNT: c_ulong = 0x0020;
     pub(crate) const MS_NOATIME: c_ulong = 0x0400;
     const MNT_DETACH: c_int = 2;
     const POLLPRI: i16 = 0x0002;
@@ -2891,6 +2897,7 @@ pub(crate) mod linux_sys {
         scratch_dev: PathBuf,
         p1_dir: PathBuf,
         p3_dir: PathBuf,
+        p4_dir: Option<PathBuf>,
         ffx00_path: PathBuf,
         boot1_path: Option<PathBuf>,
         auth: WriteSafetyAuth,
@@ -2906,6 +2913,7 @@ pub(crate) mod linux_sys {
             scratch_dev: PathBuf,
             p1_dir: PathBuf,
             p3_dir: PathBuf,
+            p4_dir: Option<PathBuf>,
             ffx00_path: PathBuf,
             boot1_path: Option<PathBuf>,
             auth: WriteSafetyAuth,
@@ -2917,6 +2925,7 @@ pub(crate) mod linux_sys {
                 scratch_dev,
                 p1_dir,
                 p3_dir,
+                p4_dir,
                 ffx00_path,
                 boot1_path,
                 auth,
@@ -3084,6 +3093,53 @@ pub(crate) mod linux_sys {
             }
             let _ = std::fs::create_dir_all(&self.p3_dir);
             mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", MS_NOATIME, "").map_err(OptionA2Error::Io)
+        }
+
+        fn p4_dir(&self) -> Option<&Path> {
+            self.p4_dir.as_deref()
+        }
+
+        fn format_and_mount_p4(&mut self, _p4_sectors: u64) -> Result<(), OptionA2Error> {
+            let p4_dir = self.p4_dir.clone().ok_or_else(|| {
+                OptionA2Error::InvalidInput("Pid1PathAOps missing p4_dir".to_string())
+            })?;
+            let p4_str = p4_dir.to_string_lossy().to_string();
+            umount_strict(&p4_str, "pid1-format-p4-umount")?;
+            let mkfs_args = build_mkfs_ext4_args("/dev/mmcblk0p4")?;
+            {
+                let tools = RoStockRootGuard::mount()?;
+                tools.run_tool(
+                    &[
+                        "/sbin/mkfs.ext4",
+                        "/sbin/mkfs.ext4.e2fsprogs",
+                        "/usr/sbin/mkfs.ext4",
+                        "/sbin/mke2fs",
+                        "/sbin/mke2fs.e2fsprogs",
+                    ],
+                    &mkfs_args,
+                    "pid1-mkfs.ext4-p4",
+                )?;
+            }
+            let _ = std::fs::create_dir_all(&p4_dir);
+            mount_fs("/dev/mmcblk0p4", &p4_str, "ext4", MS_NOATIME, "").map_err(OptionA2Error::Io)
+        }
+
+        fn mount_existing_p4_rw(&mut self) -> Result<(), OptionA2Error> {
+            let Some(ref p4_dir) = self.p4_dir else {
+                return Ok(());
+            };
+            let p4_str = p4_dir.to_string_lossy().to_string();
+            if is_mountpoint_active(&p4_str) {
+                return Ok(());
+            }
+            let _ = wait_block_dev(
+                Path::new("/dev/mmcblk0p4"),
+                "/sys/block/mmcblk0/mmcblk0p4/dev",
+                30,
+                Duration::from_millis(100),
+            );
+            let _ = std::fs::create_dir_all(p4_dir);
+            mount_fs("/dev/mmcblk0p4", &p4_str, "ext4", MS_NOATIME, "").map_err(OptionA2Error::Io)
         }
 
         fn ffx00_path(&self) -> &Path {
@@ -3339,6 +3395,7 @@ pub(crate) mod linux_sys {
                     scratch_dev: PathBuf::from(&scratch_dev_used),
                     p1_dir: p1_dir.clone(),
                     p3_dir: p3_dir.clone(),
+                    p4_dir: None,
                     ffx00_path: ffx_path.to_path_buf(),
                     boot1_path: effective_boot1,
                     auth,
@@ -3378,6 +3435,7 @@ pub(crate) mod linux_sys {
                         cmdline: cmdline.clone(),
                         expected_stock_sha256: *expected_stock_sha256,
                     },
+                    two_stage: None,
                     stop_after_stage_for_test: None,
                 };
 
@@ -3486,6 +3544,7 @@ pub(crate) mod linux_sys {
                     scratch_dev: PathBuf::from(&scratch_dev_used),
                     p1_dir: p1_dir.clone(),
                     p3_dir: p3_dir.clone(),
+                    p4_dir: None,
                     ffx00_path: ffx_path.to_path_buf(),
                     boot1_path: effective_boot1,
                     auth,
@@ -3924,7 +3983,8 @@ pub(crate) mod linux_sys {
     ) -> ! {
         use crate::stage2_menu::linux_stage2::{LinuxStage2Hardware, LinuxStage2Paths};
         use crate::stage2_menu::{
-            BootStateTomlStore, Stage2SessionConfig, run_stage2_session, select_stage2_os_data_dev,
+            Mzb1BootControlStore, Stage2InitialScreen, Stage2SessionConfig,
+            cmdline_indicates_stage1_recovery, run_stage2_session, select_stage2_os_data_dev,
         };
 
         let _ = wait_block_dev(
@@ -3980,11 +4040,16 @@ pub(crate) mod linux_sys {
         // to the interactive Stage 2 `/dev/fb0` menu loop (so there is zero SPI contention!).
         stop_vip_and_log(vip_guard);
 
+        let effective_boot1 =
+            boot1_path.or_else(|| has_boot1.then(|| PathBuf::from(DEFAULT_BOOT1_DEVICE)));
         let mut paths = LinuxStage2Paths {
-            p3_dir: if has_p4 { p3_dir } else { data_dir.clone() },
+            p3_dir: if has_p3 && !has_p4 {
+                data_dir.clone()
+            } else {
+                p3_dir
+            },
             data_dir: data_dir.clone(),
-            boot1_path: boot1_path
-                .or_else(|| has_boot1.then(|| PathBuf::from(DEFAULT_BOOT1_DEVICE))),
+            boot1_path: effective_boot1.clone(),
             factory_sector0_fallback: factory_sector0_path,
             expected_stock_sha256,
             ..LinuxStage2Paths::default()
@@ -3996,13 +4061,28 @@ pub(crate) mod linux_sys {
             paths.kexec_module = km;
         }
 
+        let effective_initial = if initial_screen == Stage2InitialScreen::Menu
+            && std::fs::read_to_string("/proc/cmdline")
+                .is_ok_and(|c| cmdline_indicates_stage1_recovery(&c))
+        {
+            Stage2InitialScreen::Recovery
+        } else {
+            initial_screen
+        };
+
         let cfg = Stage2SessionConfig {
-            initial_screen,
+            initial_screen: effective_initial,
             bench_stdin: bench_stdin_cfg || is_bench_cmdline(),
             ..Stage2SessionConfig::default()
         };
 
-        let mut store = BootStateTomlStore::new(&data_dir, true);
+        let mut store = Mzb1BootControlStore::new(
+            &data_dir,
+            effective_boot1,
+            Some(paths.ffx00_path.clone()),
+            false,
+            true,
+        );
         let mut hw =
             LinuxStage2Hardware::new(paths, cfg.clone(), Some(fb_prog.into_display()), false);
         match run_stage2_session(&cfg, &mut store, &mut hw) {

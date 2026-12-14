@@ -897,6 +897,129 @@ if shutil.which("zstd") is not None:
             fixed_sums.append(ln)
     with open(sums_p, "w", encoding="utf-8") as fh:
         fh.write("\n".join(fixed_sums) + "\n")
+
+# 32: Two-Stage (#37 + #38) stage1_bin (MZD1) + stage2_overlay + slot_initramfs fixtures
+import zlib
+
+def build_synthetic_mzd1(ver_maj=0, ver_min=4, ver_pat=0, payload=b"STAGE1_TEST_PAYLOAD"):
+    total = ((0x200 + max(64, len(payload)) + 3) // 4) * 4
+    img = bytearray(total)
+    # ARM32 zImage header at 0x24..0x30
+    struct.pack_into("<III", img, 0x24, 0x016F2818, 0, total)
+    # Early PIC stub + payload at 0x80..
+    img[0x200 : 0x200 + len(payload)] = payload
+    payload_crc = zlib.crc32(bytes(img[0x80:])) & 0xFFFFFFFF
+    hdr = bytearray(64)
+    hdr[0:4] = b"MZD1"
+    struct.pack_into("<HHHHHHIII", hdr, 4, 1, 64, ver_maj, ver_min, ver_pat, 1, 0x3F, total, payload_crc)
+    hdr_crc = zlib.crc32(bytes(hdr[:60])) & 0xFFFFFFFF
+    struct.pack_into("<I", hdr, 60, hdr_crc)
+    img[0x40:0x80] = hdr
+    return bytes(img)
+
+def attach_two_stage_files(stick_dir, stage1_bytes, stage2_ov_bytes, slot_ir_bytes=None,
+                           omit_stage2_in_toml=False, omit_sums_entry=False):
+    s1_rel = "boot/mzd-stage1.bin"
+    ov_rel = "boot/stage2-overlay.cpio.gz"
+    si_rel = "boot/slot-initramfs.cpio.gz"
+    os.makedirs(os.path.join(stick_dir, "boot"), exist_ok=True)
+    with open(os.path.join(stick_dir, s1_rel), "wb") as fh:
+        fh.write(stage1_bytes)
+    with open(os.path.join(stick_dir, ov_rel), "wb") as fh:
+        fh.write(stage2_ov_bytes)
+    s1_sha = sha256_bytes(stage1_bytes)
+    ov_sha = sha256_bytes(stage2_ov_bytes)
+    si_sha = None
+    if slot_ir_bytes is not None:
+        with open(os.path.join(stick_dir, si_rel), "wb") as fh:
+            fh.write(slot_ir_bytes)
+        si_sha = sha256_bytes(slot_ir_bytes)
+
+    extra_root = f'stage1_bin = "{s1_rel}"\n'
+    extra_sha = f'stage1_bin = "{s1_sha}"\n'
+    if not omit_stage2_in_toml:
+        extra_root += f'stage2_overlay = "{ov_rel}"\n'
+        extra_sha += f'stage2_overlay = "{ov_sha}"\n'
+    if si_sha is not None:
+        extra_root += f'slot_initramfs = "{si_rel}"\n'
+        extra_sha += f'slot_initramfs = "{si_sha}"\n'
+
+    toml_p = os.path.join(stick_dir, "cmu-boot.toml")
+    with open(toml_p, "r", encoding="utf-8") as fh:
+        txt = fh.read()
+    txt = txt.replace("\n[sha256]\n", f"\n{extra_root}\n[sha256]\n", 1)
+    txt = txt.replace("\n[safety]\n", f"\n{extra_sha}\n[safety]\n", 1)
+    new_toml = txt.encode("utf-8")
+    with open(toml_p, "wb") as fh:
+        fh.write(new_toml)
+
+    sums_p = os.path.join(stick_dir, "SHA256SUMS")
+    with open(sums_p, "r", encoding="utf-8") as fh:
+        lines = [ln for ln in fh.read().splitlines() if not ln.endswith("  cmu-boot.toml")]
+    lines.append(f"{sha256_bytes(new_toml)}  cmu-boot.toml")
+    if not omit_sums_entry:
+        lines.append(f"{s1_sha}  {s1_rel}")
+    if not omit_stage2_in_toml:
+        lines.append(f"{ov_sha}  {ov_rel}")
+    if si_sha is not None:
+        lines.append(f"{si_sha}  {si_rel}")
+    with open(sums_p, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(sorted(lines)) + "\n")
+
+good_s1 = build_synthetic_mzd1(0, 4, 0)
+bad_s1_crc = bytearray(good_s1)
+bad_s1_crc[0x210] ^= 0xFF
+bad_s1_crc = bytes(bad_s1_crc)
+
+good_s2_static_elf = build_arm32_elf(trailing_payload=b"mzd-boot\x00")
+bad_s2_glibc_elf = build_arm32_elf(pt_interp=True, dt_needed=("libc.so.6",), trailing_payload=b"mzd-boot\x00")
+good_s2_ov = gzip.compress(
+    build_newc_cpio([
+        ("mzd-boot", 0o100755, good_s2_static_elf),
+        ("bin/mzd-carrier", 0o100755, good_s2_static_elf),
+    ]),
+    mtime=0,
+)
+bad_s2_ov_glibc = gzip.compress(
+    build_newc_cpio([
+        ("mzd-boot", 0o100755, bad_s2_glibc_elf),
+    ]),
+    mtime=0,
+)
+bad_s2_ov_no_bin = gzip.compress(
+    build_newc_cpio([
+        ("etc/readme", 0o100644, b"no mzd-boot here\n"),
+    ]),
+    mtime=0,
+)
+good_slot_ir = gzip.compress(
+    build_newc_cpio([("etc/mzd/slot-marker", 0o100644, b"ok\n")]),
+    mtime=0,
+)
+
+valid_ts_stick = os.path.join(root, "valid-two-stage")
+write_stick(valid_ts_stick)
+attach_two_stage_files(valid_ts_stick, good_s1, good_s2_ov, good_slot_ir)
+
+bad_ts_crc = os.path.join(root, "bad-two-stage-mzd1-crc")
+write_stick(bad_ts_crc)
+attach_two_stage_files(bad_ts_crc, bad_s1_crc, good_s2_ov)
+
+bad_ts_unpaired = os.path.join(root, "bad-two-stage-unpaired")
+write_stick(bad_ts_unpaired)
+attach_two_stage_files(bad_ts_unpaired, good_s1, good_s2_ov, omit_stage2_in_toml=True)
+
+bad_ts_glibc = os.path.join(root, "bad-two-stage-glibc-mzd-boot")
+write_stick(bad_ts_glibc)
+attach_two_stage_files(bad_ts_glibc, good_s1, bad_s2_ov_glibc)
+
+bad_ts_missing_bin = os.path.join(root, "bad-two-stage-missing-mzd-boot")
+write_stick(bad_ts_missing_bin)
+attach_two_stage_files(bad_ts_missing_bin, good_s1, bad_s2_ov_no_bin)
+
+bad_ts_nosums = os.path.join(root, "bad-two-stage-missing-sums")
+write_stick(bad_ts_nosums)
+attach_two_stage_files(bad_ts_nosums, good_s1, good_s2_ov, omit_sums_entry=True)
 PYEOF
 
 echo "=== Running consumer stick verifier test cases ==="
@@ -1118,6 +1241,20 @@ expect_fail "25c. Explicit --mzd-boot failing hook FAILS CLOSED" \
 expect_fail "25d. Non-executable --mzd-pack path FAILS CLOSED" \
   "--mzd-pack binary not executable" \
   --mzd-pack "${TMP_ROOT}/does-not-exist" "${TMP_ROOT}/valid-consumer"
+
+# 32: Two-Stage (#37 + #38) Stage 1 MZD1 + Stage 2 overlay + slot_initramfs verification
+expect_pass "32a. Valid Two-Stage consumer stick (MZD1 + gzip stage2-overlay + slot_initramfs) PASSES" \
+  "${TMP_ROOT}/valid-two-stage"
+expect_fail "32b. Tampered MZD1 payload CRC-32 in stage1_bin FAILS CLOSED" \
+  "MZD1 payload_crc32 mismatch" "${TMP_ROOT}/bad-two-stage-mzd1-crc"
+expect_fail "32c. Unpaired stage1_bin without stage2_overlay FAILS CLOSED" \
+  "must declare \`stage1_bin\` and \`stage2_overlay\` together" "${TMP_ROOT}/bad-two-stage-unpaired"
+expect_fail "32d. Dynamically-linked /mzd-boot inside stage2_overlay FAILS CLOSED" \
+  "failed stripped static ARMv7 musl ELF check" "${TMP_ROOT}/bad-two-stage-glibc-mzd-boot"
+expect_fail "32e. stage2_overlay missing /mzd-boot PID-1 binary FAILS CLOSED" \
+  "missing required \`/mzd-boot\` PID-1 binary" "${TMP_ROOT}/bad-two-stage-missing-mzd-boot"
+expect_fail "32f. stage1_bin missing from root SHA256SUMS FAILS CLOSED" \
+  "SHA256SUMS missing manifest \`stage1_bin\` entry" "${TMP_ROOT}/bad-two-stage-missing-sums"
 
 # 26. Symlinked <USB_DIR> itself must fail closed
 ln -s "${TMP_ROOT}/valid-consumer" "${TMP_ROOT}/symlink-root"

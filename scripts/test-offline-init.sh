@@ -4368,6 +4368,161 @@ else
 fi
 
 echo ""
+echo "[21/21] Stage 1 (#38) runtime integration (stage1_ver/slot switch_root + MZB1 settle + Live-USB guard)"
+
+S1_DIR="${TMP_ROOT}/stage1-runtime-test"
+mkdir -p "${S1_DIR}/p4/mzd-boot/slots/b/rootfs/sbin" "${S1_DIR}/run"
+printf '#!/bin/sh\nexit 0\n' > "${S1_DIR}/p4/mzd-boot/slots/b/rootfs/sbin/init"
+chmod +x "${S1_DIR}/p4/mzd-boot/slots/b/rootfs/sbin/init"
+cat > "${S1_DIR}/p4/mzd-boot/boot-state.toml" <<'S1_BS_EOF'
+schema = 1
+active_slot = "b"
+default_os = "custom"
+
+[slot_b]
+present = true
+os_id = "greenlight"
+os_name = "Greenlight"
+os_version = "2.5.0"
+rootfs_tar_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+S1_BS_EOF
+printf 'console=ttymxc1,115200 mzd_boot.stage1_ver=1.0.0 mzd_boot.slot=b mzd_boot.attempt=1/3\n' > "${S1_DIR}/cmdline-s1"
+printf 'console=ttymxc1,115200 mzd_boot.stage1_ver=1.0.0 mzd_boot.slot=z\n' > "${S1_DIR}/cmdline-badslot"
+
+# 21a. parse_cmdline extracts stage1_ver & slot=a|b and rejects invalid slot
+S1_PARSE=$(sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    parse_cmdline '${S1_DIR}/cmdline-s1'
+    printf 'ver=%s slot=%s\n' \"\$MZD_STAGE1_VER\" \"\$MZD_STAGE1_SLOT\"
+")
+S1_BAD=$(sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    parse_cmdline '${S1_DIR}/cmdline-badslot'
+    printf 'ver=%s slot=%s\n' \"\$MZD_STAGE1_VER\" \"\$MZD_STAGE1_SLOT\"
+")
+if [ "$S1_PARSE" = "ver=1.0.0 slot=b" ] && [ "$S1_BAD" = "ver=1.0.0 slot=" ]; then
+    pass "Stage 1 runtime (21a): parse_cmdline extracts mzd_boot.stage1_ver & slot=a|b while rejecting invalid slot"
+else
+    fail "Stage 1 runtime (21a): parse_cmdline mismatch (ok='${S1_PARSE}' bad='${S1_BAD}')"
+fi
+
+# 21b. maybe_run_early_boot_menu is a 0-ms no-op when Stage 1 already dispatched slot a|b
+S1_MOCK_MENU="${S1_DIR}/mock-mzd-boot-no-call"
+cat > "$S1_MOCK_MENU" <<'S1_MC_EOF'
+#!/bin/sh
+echo "UNEXPECTED_MENU_CALL:$*" >> "$S1_CALL_LOG"
+exit 1
+S1_MC_EOF
+chmod +x "$S1_MOCK_MENU"
+S1_CALL_LOG="${S1_DIR}/menu-calls.log"
+: > "$S1_CALL_LOG"
+S1_CALL_LOG="$S1_CALL_LOG" MZD_P3_DIR_MODE=1 sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    parse_cmdline '${S1_DIR}/cmdline-s1'
+    maybe_run_early_boot_menu '${S1_MOCK_MENU}' '' '' '${S1_DIR}/run' '' '${S1_DIR}/p4' '${S1_DIR}/cmdline-s1'
+"
+if [ ! -s "$S1_CALL_LOG" ]; then
+    pass "Stage 1 runtime (21b): maybe_run_early_boot_menu skips legacy DRM probe on Stage 1 boots"
+else
+    fail "Stage 1 runtime (21b): maybe_run_early_boot_menu unexpectedly invoked mzd-boot ($(cat "$S1_CALL_LOG"))"
+fi
+
+# 21c. try_path_a_mmcblk0p3_boot dispatches Stage 1 slot directly (zero boot-state select!) & stamps p3-booted
+S1_DISP_OUT=$(S1_CALL_LOG="$S1_CALL_LOG" MZD_P3_DIR_MODE=1 sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    parse_cmdline '${S1_DIR}/cmdline-s1'
+    try_path_a_mmcblk0p3_boot /dev/mmcblk0p4 '${S1_DIR}/p4' '${S1_MOCK_MENU}' '' '' '${S1_DIR}/run' '${S1_DIR}/cmdline-s1'
+")
+if printf '%s\n' "$S1_DISP_OUT" | grep -Fq "PATH_A_DISPATCH: action=stage1_boot_slot slot=b stage1_ver=1.0.0 mode=switch_root" \
+    && [ ! -s "$S1_CALL_LOG" ] \
+    && grep -Fxq "slot=b" "${S1_DIR}/run/p3-booted" \
+    && grep -Fxq "OS_ID=greenlight" "${S1_DIR}/run/p3-booted" \
+    && grep -Fxq "OS_VERSION=2.5.0" "${S1_DIR}/run/p3-booted" \
+    && grep -Fxq "ROOTFS_TAR_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "${S1_DIR}/run/p3-booted"; then
+    pass "Stage 1 runtime (21c): try_path_a_mmcblk0p3_boot dispatches Stage 1 slot b read-only and stamps full p3-booted identity"
+else
+    fail "Stage 1 runtime (21c): Stage 1 slot dispatch failed (out='${S1_DISP_OUT}' p3-booted='$(cat "${S1_DIR}/run/p3-booted" 2>/dev/null)')"
+fi
+
+# 21d. settle-boot.sh settles MZB1 on healthy boot, fails loudly on settle error, and skips on Live-USB Try
+S1_MZB1_BIN="${S1_DIR}/mock-mzb1-bin"
+S1_MZB1_LOG="${S1_DIR}/mzb1-settle.log"
+S1_BOOT1_IMG="${S1_DIR}/boot1.img"
+: > "$S1_BOOT1_IMG"
+printf 'ready\n' > "${S1_DIR}/healthy"
+cat > "$S1_MZB1_BIN" <<'S1_MB_EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$S1_MZB1_LOG"
+case "${1:-}:${2:-}" in
+    mzb1:read) exit 0 ;;
+    mzb1:settle) exit "${S1_MZB1_SETTLE_RC:-0}" ;;
+    boot-state:settle) exit 0 ;;
+esac
+exit 1
+S1_MB_EOF
+chmod +x "$S1_MZB1_BIN"
+
+: > "$S1_MZB1_LOG"
+S1_SETTLE_OUT=$(
+    S1_MZB1_LOG="$S1_MZB1_LOG" \
+    MZD_HEALTH_FILE="${S1_DIR}/healthy" \
+    MZD_SETTLED_STAMP="${S1_DIR}/settled-ok" \
+    MZD_PROC_CMDLINE="${S1_DIR}/cmdline-s1" \
+    MZD_MENU_BIN="$S1_MZB1_BIN" \
+    MZD_BOOT1_DEV="$S1_BOOT1_IMG" \
+    MZD_MZB1_ALLOW_REGULAR=1 \
+    MZD_P3_DIR_MODE=1 \
+    MZD_P3_SETTLE_MNT="${S1_DIR}/p4" \
+    MZD_BOOT_RUN_DIR="${S1_DIR}/run" \
+    MZD_SETTLE_TIMEOUT_S=2 \
+    sh "${INIT_DIR}/settle-boot.sh" "" 2>&1
+)
+S1_SETTLE_RC=$?
+
+# Fail-loudly check: MZB1 settle error MUST return non-zero!
+S1_FAIL_RC=0
+S1_MZB1_LOG="$S1_MZB1_LOG" \
+S1_MZB1_SETTLE_RC=1 \
+MZD_HEALTH_FILE="${S1_DIR}/healthy" \
+MZD_SETTLED_STAMP="${S1_DIR}/settled-fail" \
+MZD_PROC_CMDLINE="${S1_DIR}/cmdline-s1" \
+MZD_MENU_BIN="$S1_MZB1_BIN" \
+MZD_BOOT1_DEV="$S1_BOOT1_IMG" \
+MZD_MZB1_ALLOW_REGULAR=1 \
+MZD_SETTLE_TIMEOUT_S=2 \
+sh "${INIT_DIR}/settle-boot.sh" "" >/dev/null 2>&1 || S1_FAIL_RC=$?
+
+# Zero-write Live-USB Try guard: NEVER invoke mzb1 settle!
+printf 'console=ttymxc1,115200 mzd_boot.live_usb=1\n' > "${S1_DIR}/cmdline-try"
+S1_TRY_LOG="${S1_DIR}/mzb1-try.log"
+: > "$S1_TRY_LOG"
+S1_TRY_OUT=$(
+    S1_MZB1_LOG="$S1_TRY_LOG" \
+    MZD_HEALTH_FILE="${S1_DIR}/healthy" \
+    MZD_SETTLED_STAMP="${S1_DIR}/settled-try" \
+    MZD_PROC_CMDLINE="${S1_DIR}/cmdline-try" \
+    MZD_MENU_BIN="$S1_MZB1_BIN" \
+    MZD_BOOT1_DEV="$S1_BOOT1_IMG" \
+    MZD_MZB1_ALLOW_REGULAR=1 \
+    MZD_SETTLE_TIMEOUT_S=2 \
+    sh "${INIT_DIR}/settle-boot.sh" "" 2>&1
+)
+S1_TRY_RC=$?
+
+if [ "$S1_SETTLE_RC" -eq 0 ] \
+    && printf '%s\n' "$S1_SETTLE_OUT" | grep -Fq "MZB1_BOOT_SETTLE_OK" \
+    && grep -Fq "mzb1 settle" "$S1_MZB1_LOG" \
+    && grep -Fxq "mzb1=1" "${S1_DIR}/settled-ok" \
+    && [ "$S1_FAIL_RC" -ne 0 ] \
+    && [ "$S1_TRY_RC" -eq 0 ] \
+    && printf '%s\n' "$S1_TRY_OUT" | grep -Fq "BOOT_SETTLE_SKIPPED: live_usb_zero_write" \
+    && [ ! -s "$S1_TRY_LOG" ]; then
+    pass "Stage 1 runtime (21d): settle-boot.sh atomically settles MZB1, fails loudly on write error, and enforces zero-write on Live-USB Try"
+else
+    fail "Stage 1 runtime (21d): MZB1 settle check failed (rc=${S1_SETTLE_RC} fail_rc=${S1_FAIL_RC} try_rc=${S1_TRY_RC} out='${S1_SETTLE_OUT}')"
+fi
+
+echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then
     exit 1

@@ -22,6 +22,7 @@ USAGE:
                   [--format live-usb|split-toob|both]
                   [--rootfs-dir <DIR> | --rootfs-tar <FILE>]
                   [--mzd-boot-initramfs <FILE>]
+                  [--stage1-bin <FILE> --stage2-overlay <FILE> [--slot-initramfs <FILE>]]
                   [--allow-host-binary] [--allow-bench-cmdline]
   mzd-pack lock   --base <mzd-kit-base.tar.zst> --kit-version <VER>
                   [--profile sd-only|fastboot-emmc-boot1]
@@ -62,6 +63,9 @@ fn cmd_pack(args: &[String]) -> i32 {
     let mut rootfs_dir: Option<PathBuf> = None;
     let mut rootfs_tar: Option<PathBuf> = None;
     let mut mzd_boot_initramfs: Option<PathBuf> = None;
+    let mut stage1_bin: Option<PathBuf> = None;
+    let mut stage2_overlay: Option<PathBuf> = None;
+    let mut slot_initramfs: Option<PathBuf> = None;
     let mut allow_host_binary = false;
     let mut allow_bench_cmdline = false;
 
@@ -170,6 +174,39 @@ fn cmd_pack(args: &[String]) -> i32 {
                     return 2;
                 }
             },
+            "--stage1-bin" => match next_val(args, &mut i, "--stage1-bin") {
+                Ok(v) if !v.is_empty() => stage1_bin = Some(PathBuf::from(v)),
+                Ok(_) => {
+                    eprintln!("error: --stage1-bin requires a non-empty path");
+                    return 2;
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--stage2-overlay" => match next_val(args, &mut i, "--stage2-overlay") {
+                Ok(v) if !v.is_empty() => stage2_overlay = Some(PathBuf::from(v)),
+                Ok(_) => {
+                    eprintln!("error: --stage2-overlay requires a non-empty path");
+                    return 2;
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+            "--slot-initramfs" => match next_val(args, &mut i, "--slot-initramfs") {
+                Ok(v) if !v.is_empty() => slot_initramfs = Some(PathBuf::from(v)),
+                Ok(_) => {
+                    eprintln!("error: --slot-initramfs requires a non-empty path");
+                    return 2;
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
             "--allow-host-binary" => allow_host_binary = true,
             "--allow-bench-cmdline" => allow_bench_cmdline = true,
             other => {
@@ -202,6 +239,9 @@ fn cmd_pack(args: &[String]) -> i32 {
         rootfs_dir,
         rootfs_tar,
         mzd_boot_initramfs,
+        stage1_bin,
+        stage2_overlay,
+        slot_initramfs,
         allow_host_binary,
         allow_bench_cmdline,
     };
@@ -219,8 +259,20 @@ fn cmd_pack(args: &[String]) -> i32 {
                 Some(b) => format!(" rootfs_tar={b}B"),
                 None => String::new(),
             };
+            let s1_part = match (rep.stage1_bin_bytes, rep.stage1_version.as_deref()) {
+                (Some(b), Some(v)) => format!(" stage1={b}B({v})"),
+                _ => String::new(),
+            };
+            let ov_part = match rep.stage2_overlay_bytes {
+                Some(b) => format!(" stage2_overlay={b}B"),
+                None => String::new(),
+            };
+            let si_part = match rep.slot_initramfs_bytes {
+                Some(b) => format!(" slot_initramfs={b}B"),
+                None => String::new(),
+            };
             println!(
-                "MZD_PACK_OK: guest={} kit={} profile={} format={:?} layers={} layer_cpio={}B overlay_cpio={}B initramfs={}B{}{} elapsed_ms={}",
+                "MZD_PACK_OK: guest={} kit={} profile={} format={:?} layers={} layer_cpio={}B overlay_cpio={}B initramfs={}B{}{}{}{}{} elapsed_ms={}",
                 rep.guest_id,
                 rep.kit_version,
                 rep.profile,
@@ -231,6 +283,9 @@ fn cmd_pack(args: &[String]) -> i32 {
                 rep.final_initramfs_bytes,
                 mb_part,
                 rf_part,
+                s1_part,
+                ov_part,
+                si_part,
                 rep.elapsed.as_millis()
             );
             0

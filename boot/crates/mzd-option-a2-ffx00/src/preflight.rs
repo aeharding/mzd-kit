@@ -246,6 +246,12 @@ pub fn verify_boot1_clean_canvas(
                 Boot1CanvasState::ExistingGreenlight(crate::mzf1::MZF1_MAGIC),
             ));
         }
+        if let Ok(Some(_mzb1)) = mzd_boot_layout::mzb1_io::read_mzb1_from_boot1(boot1_path, true) {
+            return Ok((
+                total,
+                Boot1CanvasState::ExistingGreenlight(mzd_boot_layout::mzb1::MZB1_MAGIC),
+            ));
+        }
     }
 
     Err(OptionA2Error::SafetyInterlock(format!(

@@ -39,10 +39,14 @@ pub const DEFAULT_EMBEDDED_STOCK_PATH: &str = "/lib/stock/ffx00-stock.bin";
 pub const DEFAULT_UPDATE_CMDLINE: &str = "greenlight.direct_ibc=1";
 /// PID-1 executable path invoked via `rdinit=/gl-flash-helper`.
 pub const FLASH_HELPER_INIT_PATH: &str = "/gl-flash-helper";
+/// Stage 2 interactive PID-1 executable path inside `stage2-overlay.cpio[.gz]`.
+pub const STAGE2_INIT_PATH: &str = "/mzd-boot";
 /// Dedicated overlay directory (disjoint from all 55 entries in Stock 3.0.35's initrd).
 pub const FLASH_HELPER_DATA_DIR: &str = "/gl-fh";
 /// Maximum bounded size for `/bin/option-a2-ffx00` (`4 MiB`).
 pub const MAX_OPTION_A2_BIN_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum bounded size for `stage2-overlay.cpio[.gz]` (`12 MiB`).
+pub const MAX_STAGE2_OVERLAY_BYTES: u64 = 12 * 1024 * 1024;
 /// Maximum bounded size for an update kernel payload (`18 MiB`).
 pub const MAX_UPDATE_KERNEL_BYTES: u64 = 18 * 1024 * 1024;
 /// Maximum bounded size for an update initramfs payload (`16 MiB`).
@@ -618,5 +622,230 @@ pub fn build_flash_helper_initrd(
         initrd_sha256,
         factory_sector0_sha256,
         option_a2_sha256,
+    })
+}
+
+/// Requested direct Pure-Stock-`3.0.35` Stage 2 overlay action (`#37 + #38`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stage2OverlayAction {
+    /// Launch interactive `/mzd-boot` Stage 2 UI on Stock `3.0.35` `/dev/fb0`.
+    Menu {
+        initial_screen: String,
+        bench_stdin: bool,
+    },
+    /// Directly resume/execute `path-a-uninstall` via `/mzd-boot` inside Stock `3.0.35` PID 1.
+    PathAUninstall {
+        os_name: Option<String>,
+        scratch_dev: Option<String>,
+    },
+}
+
+/// Inputs to [`build_stage2_overlay_initrd`].
+#[derive(Debug)]
+pub struct Stage2OverlayBuildInputs<'a> {
+    pub stock_initrd: &'a [u8],
+    pub factory_sector0: &'a [u8; 512],
+    pub stage2_overlay: &'a [u8],
+    pub action: Stage2OverlayAction,
+    pub expected_stock_sha256: Option<Digest>,
+}
+
+/// Verified direct Stage 2 initrd + metadata ready for `plan_stock_kexec` + `oc_kexec_jump.ko`.
+#[derive(Debug, Clone)]
+pub struct Stage2OverlayBuildResult {
+    pub initrd: Vec<u8>,
+    pub action_overlay_bytes: usize,
+    pub stage2_overlay_bytes: usize,
+    pub total_bytes: usize,
+    pub initrd_sha256: Digest,
+    pub stage2_overlay_sha256: Digest,
+    pub factory_sector0_sha256: Digest,
+}
+
+fn sanitize_stage2_os_name(raw: Option<&str>) -> Option<String> {
+    raw.and_then(|s| {
+        let cleaned: String = s
+            .trim()
+            .chars()
+            .filter(|c| {
+                c.is_ascii()
+                    && (0x20..=0x7e).contains(&(*c as u32))
+                    && !matches!(c, '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&')
+            })
+            .take(40)
+            .collect();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    })
+}
+
+/// Patch Stock `3.0.35`'s `ATAG_CMDLINE` to launch `/mzd-boot` directly as PID 1, stripping any
+/// existing `rdinit=`, `init=`, or `usbcore.authorized_default=` tokens and appending
+/// `usbcore.authorized_default=1 rdinit=/mzd-boot` (plus `mzd.bench=1` strictly when explicit
+/// `bench_stdin` is requested for bench HIL).
+pub fn patch_cmdline_for_stage2_menu(stock_cmdline: &str, bench_stdin: bool) -> String {
+    let mut tokens: Vec<&str> = stock_cmdline
+        .split_whitespace()
+        .filter(|tok| {
+            !tok.starts_with("rdinit=")
+                && !tok.starts_with("init=")
+                && !tok.starts_with("usbcore.authorized_default=")
+        })
+        .collect();
+    if !tokens.iter().any(|t| t.starts_with("console=")) {
+        tokens.push("console=ttymxc1,115200");
+    }
+    tokens.push("usbcore.authorized_default=1");
+    tokens.push("rdinit=/mzd-boot");
+    if bench_stdin && !tokens.contains(&"mzd.bench=1") {
+        tokens.push("mzd.bench=1");
+    }
+    tokens.join(" ")
+}
+
+/// Build the direct Bone-Stock `74.00.324A` -> Pure-Stock-`3.0.35` Stage 2 initrd combining:
+/// 1. Tiny uncompressed `newc` action overlay (`/gl-fh/factory-sector0.bin` + `/gl-fh/action.env`)
+/// 2. Verified Stock `3.0.35` `stock_initrd` (carrying the vehicle's own FlashFX modules)
+/// 3. Verified `stage2-overlay.cpio[.gz]` (carrying `/mzd-boot`, `/bin/mzd-carrier`, and
+///    `/lib/mzd-boot/oc_kexec_jump.ko`)
+///
+/// Ordering honors Linux `3.0.35` `init/initramfs.c::unpack_to_rootfs`: uncompressed `newc`
+/// segments precede gzip streams whenever possible, and gzipped `stage2-overlay.cpio.gz` follows
+/// `stock_initrd` with 4-byte zero padding (matching `#38` Stage 1's exact concatenation order).
+pub fn build_stage2_overlay_initrd(
+    inputs: &Stage2OverlayBuildInputs<'_>,
+) -> Result<Stage2OverlayBuildResult, KexecStockError> {
+    if inputs.stock_initrd.len() < 16 {
+        return Err(KexecStockError::InvalidInput(
+            "stock_initrd is empty or too small for Stage 2 overlay".to_string(),
+        ));
+    }
+    validate_factory_sector0_for_helper(inputs.factory_sector0)?;
+
+    if inputs.stage2_overlay.len() < 16
+        || inputs.stage2_overlay.len() as u64 > MAX_STAGE2_OVERLAY_BYTES
+    {
+        return Err(KexecStockError::InvalidInput(format!(
+            "stage2_overlay size {} outside [16, {MAX_STAGE2_OVERLAY_BYTES}]",
+            inputs.stage2_overlay.len()
+        )));
+    }
+    let overlay_is_newc = inputs.stage2_overlay.starts_with(b"070701")
+        || inputs.stage2_overlay.starts_with(b"070702");
+    let overlay_is_gzip = inputs.stage2_overlay.starts_with(&[0x1f, 0x8b]);
+    if !overlay_is_newc && !overlay_is_gzip {
+        return Err(KexecStockError::InvalidInput(
+            "stage2_overlay must be a gzipped or uncompressed SVR4 newc CPIO archive".to_string(),
+        ));
+    }
+
+    let factory_sector0_sha256 = Sha256::hash_bytes(inputs.factory_sector0);
+    let stage2_overlay_sha256 = Sha256::hash_bytes(inputs.stage2_overlay);
+
+    let mut env_lines = vec![format!(
+        "GL_FH_FACTORY_SECTOR0={FLASH_HELPER_DATA_DIR}/factory-sector0.bin"
+    )];
+    if let Some(stock_sha) = inputs.expected_stock_sha256 {
+        env_lines.push(format!("GL_FH_EXPECTED_STOCK_SHA256={stock_sha}"));
+    }
+    match &inputs.action {
+        Stage2OverlayAction::Menu {
+            initial_screen,
+            bench_stdin,
+        } => {
+            if !matches!(
+                initial_screen.as_str(),
+                "menu" | "confirm-install" | "confirm-restore" | "recovery"
+            ) {
+                return Err(KexecStockError::InvalidInput(format!(
+                    "invalid --initial-screen `{initial_screen}` (expected menu, confirm-install, confirm-restore, or recovery)"
+                )));
+            }
+            env_lines.push("GL_FH_ACTION=stage2-menu".to_string());
+            env_lines.push(format!("GL_FH_INITIAL_SCREEN={initial_screen}"));
+            if *bench_stdin {
+                env_lines.push("GL_FH_BENCH_STDIN=1".to_string());
+            }
+        }
+        Stage2OverlayAction::PathAUninstall {
+            os_name,
+            scratch_dev,
+        } => {
+            if let Some(dev) = scratch_dev {
+                validate_scratch_dev_hint(dev)?;
+            }
+            env_lines.push("GL_FH_ACTION=path-a-uninstall".to_string());
+            if let Some(name) = sanitize_stage2_os_name(os_name.as_deref()) {
+                env_lines.push(format!("GL_FH_OS_NAME={name}"));
+            }
+            if let Some(dev) = scratch_dev {
+                env_lines.push(format!("GL_FH_SCRATCH_DEV={dev}"));
+            }
+        }
+    }
+    let action_env = format!("{}\n", env_lines.join("\n"));
+
+    let mut action_overlay = Vec::with_capacity(2048);
+    let mut ino = 1u32;
+    let mut add = |mode: u32, nlink: u32, name: &str, data: &[u8]| {
+        append_newc_entry(&mut action_overlay, ino, mode, nlink, name, data);
+        ino = ino.wrapping_add(1);
+    };
+    add(CPIO_MODE_DIR, 2, "gl-fh", &[]);
+    add(
+        CPIO_MODE_REG_RO,
+        1,
+        "gl-fh/factory-sector0.bin",
+        inputs.factory_sector0,
+    );
+    add(
+        CPIO_MODE_REG_RO,
+        1,
+        "gl-fh/action.env",
+        action_env.as_bytes(),
+    );
+    append_newc_entry(&mut action_overlay, 0, 0, 1, "TRAILER!!!", &[]);
+
+    let pad1 = align4(action_overlay.len()) - action_overlay.len();
+    let (second, third) = if overlay_is_newc {
+        (inputs.stage2_overlay, inputs.stock_initrd)
+    } else {
+        (inputs.stock_initrd, inputs.stage2_overlay)
+    };
+    let pad2 = align4(second.len()) - second.len();
+    let total_bytes = action_overlay
+        .len()
+        .checked_add(pad1)
+        .and_then(|n| n.checked_add(second.len()))
+        .and_then(|n| n.checked_add(pad2))
+        .and_then(|n| n.checked_add(third.len()))
+        .ok_or_else(|| {
+            KexecStockError::InvalidInput("Stage 2 overlay initrd size overflow".to_string())
+        })?;
+    if total_bytes > MAX_STOCK_INITRD_BYTES {
+        return Err(KexecStockError::InvalidInput(format!(
+            "Stage 2 overlay initrd {total_bytes} bytes exceeds max {MAX_STOCK_INITRD_BYTES}"
+        )));
+    }
+
+    let mut initrd = Vec::with_capacity(total_bytes);
+    initrd.extend_from_slice(&action_overlay);
+    initrd.resize(initrd.len() + pad1, 0);
+    initrd.extend_from_slice(second);
+    initrd.resize(initrd.len() + pad2, 0);
+    initrd.extend_from_slice(third);
+
+    let initrd_sha256 = Sha256::hash_bytes(&initrd);
+    Ok(Stage2OverlayBuildResult {
+        initrd,
+        action_overlay_bytes: action_overlay.len(),
+        stage2_overlay_bytes: inputs.stage2_overlay.len(),
+        total_bytes,
+        initrd_sha256,
+        stage2_overlay_sha256,
+        factory_sector0_sha256,
     })
 }

@@ -17,6 +17,8 @@
 
 pub mod boot_state;
 pub mod mzb1;
+pub mod mzb1_io;
+pub mod mzd1;
 pub mod recovery;
 pub mod two_stage_mbr;
 

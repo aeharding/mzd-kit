@@ -21,6 +21,10 @@ use mzd_boot_kexec::zimage::splice_zimage_with_dtb;
 use mzd_boot_layout::boot_state::{
     load_boot_state, save_boot_state_atomic, BootSelection, DefaultOs, SlotBootMode,
 };
+use mzd_boot_layout::mzb1::{Mzb1Arbitration, Mzb1NextAction};
+use mzd_boot_layout::mzb1_io::{
+    read_mzb1_from_boot1, update_mzb1_atomic_on_boot1, DEFAULT_BOOT1_DEV,
+};
 use mzd_boot_layout::{
     plan_factory_revert, plan_install, FactoryMbrLayout, InstallPlan, RegionProfile, RevertPlan,
     ShrinkPolicy, HARDWARE_EMMC_TOTAL_SECTORS, MIB, SECTOR_SIZE,
@@ -55,6 +59,8 @@ fn print_usage() {
            mzd-boot verify-revert [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--json]\n\
            mzd-boot verify-bundle --boot-dir <DIR> [--json]\n\
            mzd-boot boot-state <show|select|settle|set-default> --state <PATH> [--default custom|stock] [--force-custom] [--dry-run] [--json]\n\
+           mzd-boot mzb1 <read|settle|set-next-action> [--boot1 <PATH>] [--allow-regular-file]\n\
+                         [--action none|boot-menu|boot-stock|boot-custom-once|install-complete] [--dry-run] [--json]\n\
            mzd-boot menu [--check-trigger] [--probe-ms <MS>] [--recovery [--countdown <S>]] [--boot-state <PATH>]\n\
                          [--initial-screen <menu|confirm-install|confirm-restore>] [--usb-settle-ms <MS>] [--bench-stdin]\n\
                          [--installed-name <NAME>] [--installed-version <VER>] [--usb-name <NAME>] [--usb-version <VER>]\n\
@@ -671,6 +677,45 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
             Some(v) => format!("\"{}\"", json_escape(v)),
             None => "null".to_string(),
         };
+        let stage1_bin_json = match (
+            &report.stage1_bin_path,
+            report.stage1_bin_bytes,
+            &report.stage1_bin_sha256,
+        ) {
+            (Some(p), Some(bytes), Some(sha)) => {
+                let ver = match &report.stage1_version {
+                    Some(v) => format!("\"{}\"", json_escape(v)),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"path\": \"{}\", \"bytes\": {bytes}, \"sha256\": \"{sha}\", \"version\": {ver}}}",
+                    json_escape(&p.display().to_string())
+                )
+            }
+            _ => "null".to_string(),
+        };
+        let stage2_overlay_json = match (
+            &report.stage2_overlay_path,
+            report.stage2_overlay_bytes,
+            &report.stage2_overlay_sha256,
+        ) {
+            (Some(p), Some(bytes), Some(sha)) => format!(
+                "{{\"path\": \"{}\", \"bytes\": {bytes}, \"sha256\": \"{sha}\"}}",
+                json_escape(&p.display().to_string())
+            ),
+            _ => "null".to_string(),
+        };
+        let slot_initramfs_json = match (
+            &report.slot_initramfs_path,
+            report.slot_initramfs_bytes,
+            &report.slot_initramfs_sha256,
+        ) {
+            (Some(p), Some(bytes), Some(sha)) => format!(
+                "{{\"path\": \"{}\", \"bytes\": {bytes}, \"sha256\": \"{sha}\"}}",
+                json_escape(&p.display().to_string())
+            ),
+            _ => "null".to_string(),
+        };
         let rootfs_tar_sha_json = match &report.rootfs_tar_sha256 {
             Some(s) => format!("\"{}\"", json_escape(s)),
             None => "null".to_string(),
@@ -689,6 +734,9 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
              \x20 \"dtb\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\", \"bootargs\": {dtb_bootargs_json}}},\n\
              \x20 \"initramfs\": {initramfs_json},\n\
              \x20 \"mzd_boot_initramfs\": {mzd_boot_initramfs_json},\n\
+             \x20 \"stage1_bin\": {stage1_bin_json},\n\
+             \x20 \"stage2_overlay\": {stage2_overlay_json},\n\
+             \x20 \"slot_initramfs\": {slot_initramfs_json},\n\
              \x20 \"rootfs_tar_sha256\": {rootfs_tar_sha_json},\n\
              \x20 \"cmdline\": {cmdline_json},\n\
              \x20 \"safety\": {{\"max_unsettled_boots\": {}, \"defer_on_reverse\": {}, \"escape_hatch\": \"{}\"}}\n\
@@ -756,6 +804,37 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
         ) {
             lines.push(format!(
                 "  mzd_boot  : {} ({bytes} B, sha256={sha})",
+                p.display()
+            ));
+        }
+        if let (Some(p), Some(bytes), Some(sha)) = (
+            &report.stage1_bin_path,
+            report.stage1_bin_bytes,
+            &report.stage1_bin_sha256,
+        ) {
+            let ver = report.stage1_version.as_deref().unwrap_or("unknown");
+            lines.push(format!(
+                "  stage1    : {} ({bytes} B, v{ver}, sha256={sha})",
+                p.display()
+            ));
+        }
+        if let (Some(p), Some(bytes), Some(sha)) = (
+            &report.stage2_overlay_path,
+            report.stage2_overlay_bytes,
+            &report.stage2_overlay_sha256,
+        ) {
+            lines.push(format!(
+                "  stage2_ov : {} ({bytes} B, sha256={sha})",
+                p.display()
+            ));
+        }
+        if let (Some(p), Some(bytes), Some(sha)) = (
+            &report.slot_initramfs_path,
+            report.slot_initramfs_bytes,
+            &report.slot_initramfs_sha256,
+        ) {
+            lines.push(format!(
+                "  slot_ir   : {} ({bytes} B, sha256={sha})",
                 p.display()
             ));
         }
@@ -1369,6 +1448,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             initramfs_sha256: None,
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            two_stage: None,
             rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: usb_boot_sha_override,
@@ -2498,6 +2578,26 @@ fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
         initramfs_sha256: report.initramfs_sha256.map(|d| d.to_string()),
         mzd_boot_initramfs_path: report.mzd_boot_initramfs_path.map(|p| dir.join(p)),
         mzd_boot_initramfs_sha256: report.mzd_boot_initramfs_sha256,
+        two_stage: match (
+            report.stage1_bin_path,
+            report.stage1_bin_sha256,
+            report.stage1_version,
+            report.stage2_overlay_path,
+            report.stage2_overlay_sha256,
+        ) {
+            (Some(s1_rel), Some(s1_sha), Some(s1_ver), Some(s2_rel), Some(s2_sha)) => {
+                Some(mzd_boot_menu::state::TwoStageBundleInfo {
+                    stage1_bin_path: dir.join(s1_rel),
+                    stage1_bin_sha256: s1_sha,
+                    stage1_version: s1_ver,
+                    stage2_overlay_path: dir.join(s2_rel),
+                    stage2_overlay_sha256: s2_sha,
+                    slot_initramfs_path: report.slot_initramfs_path.map(|p| dir.join(p)),
+                    slot_initramfs_sha256: report.slot_initramfs_sha256,
+                })
+            }
+            _ => None,
+        },
         rootfs_tar_sha256: report.rootfs_tar_sha256,
         cmdline: report.cmdline,
         bundled_mzd_boot_sha256: report.mzd_boot_payload_sha256,
@@ -2799,6 +2899,239 @@ fn run_boot_state(args: &[String]) -> Result<CmdResult, String> {
     }
 }
 
+fn parse_mzb1_action_flag(raw: &str) -> Result<Mzb1NextAction, String> {
+    match raw.trim() {
+        "none" => Ok(Mzb1NextAction::None),
+        "boot-menu" | "menu" => Ok(Mzb1NextAction::BootMenu),
+        "boot-stock" => Ok(Mzb1NextAction::BootStock),
+        "boot-custom-once" => Ok(Mzb1NextAction::BootCustomOnce),
+        "install-complete" => Ok(Mzb1NextAction::InstallComplete),
+        other => Err(format!(
+            "invalid --action '{other}' (expected none, boot-menu, boot-stock, boot-custom-once, or install-complete)"
+        )),
+    }
+}
+
+fn mzb1_action_str(a: Mzb1NextAction) -> &'static str {
+    match a {
+        Mzb1NextAction::None => "none",
+        Mzb1NextAction::BootMenu => "boot-menu",
+        Mzb1NextAction::BootStock => "boot-stock",
+        Mzb1NextAction::BootCustomOnce => "boot-custom-once",
+        Mzb1NextAction::InstallComplete => "install-complete",
+    }
+}
+
+fn format_mzb1_output(status: &str, arb: &Mzb1Arbitration, json: bool) -> String {
+    let b = &arb.block;
+    let pending_str = match b.pending_slot {
+        Some(s) => s.as_str(),
+        None => "none",
+    };
+    let pending_json = match b.pending_slot {
+        Some(s) => format!("\"{}\"", s.as_str()),
+        None => "null".to_string(),
+    };
+    let action_s = mzb1_action_str(b.next_action);
+    if json {
+        format!(
+            "{{\n\
+             \x20 \"status\": \"{status}\",\n\
+             \x20 \"seq\": {},\n\
+             \x20 \"active_sector\": {},\n\
+             \x20 \"next_write_sector\": {},\n\
+             \x20 \"copy_a_valid\": {},\n\
+             \x20 \"copy_b_valid\": {},\n\
+             \x20 \"active_slot\": \"{}\",\n\
+             \x20 \"pending_slot\": {pending_json},\n\
+             \x20 \"default_os\": \"{}\",\n\
+             \x20 \"next_action\": \"{action_s}\",\n\
+             \x20 \"boot_attempts\": {},\n\
+             \x20 \"max_attempts\": {},\n\
+             \x20 \"stage2_part_num\": {},\n\
+             \x20 \"os_part_num\": {},\n\
+             \x20 \"p3_start_lba\": {},\n\
+             \x20 \"p3_sectors\": {},\n\
+             \x20 \"p4_start_lba\": {},\n\
+             \x20 \"p4_sectors\": {},\n\
+             \x20 \"last_stage1_rc\": {}\n\
+             }}",
+            b.seq,
+            arb.active_sector,
+            arb.next_write_sector,
+            arb.copy_a_valid,
+            arb.copy_b_valid,
+            b.active_slot.as_str(),
+            b.default_os.as_str(),
+            b.boot_attempts,
+            b.max_attempts,
+            b.stage2_part_num,
+            b.os_part_num,
+            b.p3_start_lba,
+            b.p3_sectors,
+            b.p4_start_lba,
+            b.p4_sectors,
+            b.last_stage1_rc,
+        )
+    } else {
+        format!(
+            "STATUS={status}\n\
+             SEQ={}\n\
+             ACTIVE_SECTOR={}\n\
+             ACTIVE_SLOT={}\n\
+             PENDING_SLOT={pending_str}\n\
+             DEFAULT_OS={}\n\
+             NEXT_ACTION={action_s}\n\
+             BOOT_ATTEMPTS={}\n\
+             MAX_ATTEMPTS={}\n\
+             STAGE2_PART={}\n\
+             OS_PART={}\n\
+             P3_START_LBA={}\n\
+             P3_SECTORS={}\n\
+             P4_START_LBA={}\n\
+             P4_SECTORS={}\n\
+             LAST_STAGE1_RC={}",
+            b.seq,
+            arb.active_sector,
+            b.active_slot.as_str(),
+            b.default_os.as_str(),
+            b.boot_attempts,
+            b.max_attempts,
+            b.stage2_part_num,
+            b.os_part_num,
+            b.p3_start_lba,
+            b.p3_sectors,
+            b.p4_start_lba,
+            b.p4_sectors,
+            b.last_stage1_rc,
+        )
+    }
+}
+
+fn run_mzb1(args: &[String]) -> Result<CmdResult, String> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        print_usage();
+        return Ok(CmdResult::ok(String::new()));
+    }
+    let sub = args[0].as_str();
+    let mut boot1_path = PathBuf::from(DEFAULT_BOOT1_DEV);
+    let mut allow_regular = false;
+    let mut action_opt: Option<Mzb1NextAction> = None;
+    let mut dry_run = false;
+    let mut json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--boot1" => {
+                boot1_path = PathBuf::from(require_str("--boot1", args.get(i + 1))?);
+                i += 2;
+            }
+            "--allow-regular-file" => {
+                allow_regular = true;
+                i += 1;
+            }
+            "--action" => {
+                let raw = require_str("--action", args.get(i + 1))?;
+                action_opt = Some(parse_mzb1_action_flag(raw)?);
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(CmdResult::ok(String::new()));
+            }
+            other => return Err(format!("unknown flag '{other}' for mzb1 {sub}")),
+        }
+    }
+
+    match sub {
+        "read" => {
+            let arb = read_mzb1_from_boot1(&boot1_path, allow_regular)?.ok_or_else(|| {
+                format!(
+                    "no valid MZB1 control block found on {}",
+                    boot1_path.display()
+                )
+            })?;
+            Ok(CmdResult::ok(format_mzb1_output(
+                "MZB1_READ_OK",
+                &arb,
+                json,
+            )))
+        }
+        "settle" => {
+            if dry_run {
+                let mut arb =
+                    read_mzb1_from_boot1(&boot1_path, allow_regular)?.ok_or_else(|| {
+                        format!(
+                            "no valid MZB1 control block found on {}",
+                            boot1_path.display()
+                        )
+                    })?;
+                arb.block = arb.block.mark_boot_settled().map_err(|e| e.to_string())?;
+                return Ok(CmdResult::ok(format_mzb1_output(
+                    "MZB1_SETTLE_DRY_RUN",
+                    &arb,
+                    json,
+                )));
+            }
+            let arb = update_mzb1_atomic_on_boot1(&boot1_path, allow_regular, |cur| {
+                cur.mark_boot_settled().map_err(|e| e.to_string())
+            })?;
+            sync_filesystems();
+            Ok(CmdResult::ok(format_mzb1_output(
+                "MZB1_SETTLED_OK",
+                &arb,
+                json,
+            )))
+        }
+        "set-next-action" => {
+            let target_action = action_opt.ok_or_else(|| {
+                "mzb1 set-next-action requires --action <none|boot-menu|boot-stock|boot-custom-once|install-complete>"
+                    .to_string()
+            })?;
+            if dry_run {
+                let mut arb =
+                    read_mzb1_from_boot1(&boot1_path, allow_regular)?.ok_or_else(|| {
+                        format!(
+                            "no valid MZB1 control block found on {}",
+                            boot1_path.display()
+                        )
+                    })?;
+                arb.block.next_action = target_action;
+                arb.block.last_stage1_rc = 0;
+                return Ok(CmdResult::ok(format_mzb1_output(
+                    "MZB1_ACTION_DRY_RUN",
+                    &arb,
+                    json,
+                )));
+            }
+            let arb = update_mzb1_atomic_on_boot1(&boot1_path, allow_regular, |cur| {
+                let mut next = cur.clone();
+                next.next_action = target_action;
+                next.last_stage1_rc = 0;
+                Ok(next)
+            })?;
+            sync_filesystems();
+            Ok(CmdResult::ok(format_mzb1_output(
+                "MZB1_NEXT_ACTION_OK",
+                &arb,
+                json,
+            )))
+        }
+        other => Err(format!(
+            "unknown mzb1 subcommand '{other}' (expected read, settle, or set-next-action)"
+        )),
+    }
+}
+
 fn run(args: &[String]) -> Result<CmdResult, String> {
     if args.len() < 2 {
         print_usage();
@@ -2812,13 +3145,14 @@ fn run(args: &[String]) -> Result<CmdResult, String> {
         "plan" | "verify-revert" => run_plan_or_revert(&args[1], &args[2..]),
         "verify-bundle" => run_verify_bundle(&args[2..]),
         "boot-state" => run_boot_state(&args[2..]),
+        "mzb1" => run_mzb1(&args[2..]),
         "menu" => run_menu(&args[2..]),
         "usb-prompt" => run_usb_prompt(&args[2..]),
         "preflight" => run_preflight(&args[2..]),
         "live-usb-boot" => run_live_usb_boot(&args[2..]),
         "reboot-stock" => run_reboot_stock(&args[2..]),
         other => Err(format!(
-            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, boot-state, menu, usb-prompt, live-usb-boot, or reboot-stock)"
+            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, boot-state, mzb1, menu, usb-prompt, live-usb-boot, or reboot-stock)"
         )),
     }
 }
@@ -3387,6 +3721,7 @@ mod tests {
             initramfs_sha256: None,
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            two_stage: None,
             rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,
@@ -3822,6 +4157,7 @@ mod tests {
             initramfs_sha256: Some(g_sha),
             mzd_boot_initramfs_path: Some(dir.join("boot/mzd-boot-initramfs.cpio.zst")),
             mzd_boot_initramfs_sha256: Some(mb_sha.clone()),
+            two_stage: None,
             rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,
@@ -3979,6 +4315,121 @@ mod tests {
             assert_eq!(r.code, ExitCode::SUCCESS);
             assert!(fs::read(&png).unwrap().len() > 1000);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_mzb1_read_settle_set_next_action_and_fail_closed() {
+        use mzd_boot_layout::boot_state::SlotId;
+        use mzd_boot_layout::mzb1::Mzb1ControlBlock;
+        use mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1;
+
+        let dir = mktemp("cli-mzb1");
+        let boot1 = dir.join("boot1.img");
+        fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
+        let b1_s = boot1.to_string_lossy().into_owned();
+
+        // 1. Blank boot1 fails closed on read/settle/set-next-action!
+        assert!(run(&s(&[
+            "mzd-boot",
+            "mzb1",
+            "read",
+            "--boot1",
+            &b1_s,
+            "--allow-regular-file"
+        ]))
+        .is_err());
+        assert!(run(&s(&[
+            "mzd-boot",
+            "mzb1",
+            "settle",
+            "--boot1",
+            &b1_s,
+            "--allow-regular-file"
+        ]))
+        .is_err());
+
+        // 2. Seed MZB1 with pending_slot = B, boot_attempts = 2
+        let init_blk = Mzb1ControlBlock {
+            seq: 1,
+            active_slot: SlotId::A,
+            pending_slot: Some(SlotId::B),
+            default_os: DefaultOs::Custom,
+            next_action: Mzb1NextAction::None,
+            boot_attempts: 2,
+            max_attempts: 3,
+            stage2_part_num: 3,
+            os_part_num: 4,
+            p3_start_lba: 2_500_000,
+            p3_sectors: 32_768,
+            p4_start_lba: 2_532_768,
+            p4_sectors: 4_000_000,
+            ..Mzb1ControlBlock::default()
+        };
+        write_mzb1_atomic_to_boot1(&boot1, &init_blk, true).unwrap();
+
+        let rd = run(&s(&[
+            "mzd-boot",
+            "mzb1",
+            "read",
+            "--boot1",
+            &b1_s,
+            "--allow-regular-file",
+            "--json",
+        ]))
+        .expect("mzb1 read");
+        assert!(rd.output.contains("\"status\": \"MZB1_READ_OK\""));
+        assert!(rd.output.contains("\"pending_slot\": \"b\""));
+        assert!(rd.output.contains("\"boot_attempts\": 2"));
+
+        // 3. Settle promotes pending_slot B -> active_slot B and clears boot_attempts = 0!
+        let st = run(&s(&[
+            "mzd-boot",
+            "mzb1",
+            "settle",
+            "--boot1",
+            &b1_s,
+            "--allow-regular-file",
+        ]))
+        .expect("mzb1 settle");
+        assert!(st.output.contains("ACTIVE_SLOT=b"));
+        assert!(st.output.contains("PENDING_SLOT=none"));
+        assert!(st.output.contains("BOOT_ATTEMPTS=0"));
+        assert!(st.output.contains("SEQ=2"));
+
+        // 4. set-next-action boot-menu -> boot-stock alternates sectors cleanly!
+        let act1 = run(&s(&[
+            "mzd-boot",
+            "mzb1",
+            "set-next-action",
+            "--boot1",
+            &b1_s,
+            "--allow-regular-file",
+            "--action",
+            "boot-menu",
+        ]))
+        .expect("set-next-action boot-menu");
+        assert!(act1.output.contains("NEXT_ACTION=boot-menu"));
+        assert!(act1.output.contains("SEQ=3"));
+
+        let act2 = run(&s(&[
+            "mzd-boot",
+            "mzb1",
+            "set-next-action",
+            "--boot1",
+            &b1_s,
+            "--allow-regular-file",
+            "--action",
+            "boot-stock",
+            "--json",
+        ]))
+        .expect("set-next-action boot-stock");
+        assert!(act2.output.contains("\"next_action\": \"boot-stock\""));
+        assert!(act2.output.contains("\"seq\": 4"));
+
+        // 5. Hardware mode rejects non-/dev/mmcblk0boot1 path fail-closed!
+        assert!(run(&s(&["mzd-boot", "mzb1", "read", "--boot1", &b1_s])).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

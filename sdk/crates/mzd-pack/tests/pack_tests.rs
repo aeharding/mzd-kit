@@ -91,6 +91,17 @@ fn make_mock_base_tar(dir: &Path, initramfs_payload_bytes: usize) -> PathBuf {
     let dtb_len = dtb.len() as u32;
     dtb[0..4].copy_from_slice(&0xD00D_FEEDu32.to_be_bytes());
     dtb[4..8].copy_from_slice(&dtb_len.to_be_bytes());
+    dtb[8..12].copy_from_slice(&40u32.to_be_bytes()); // off_dt_struct
+    dtb[12..16].copy_from_slice(&56u32.to_be_bytes()); // off_dt_strings
+    dtb[16..20].copy_from_slice(&40u32.to_be_bytes()); // off_mem_rsvmap
+    dtb[20..24].copy_from_slice(&17u32.to_be_bytes()); // version = 17
+    dtb[24..28].copy_from_slice(&16u32.to_be_bytes()); // last_comp_version = 16
+    dtb[32..36].copy_from_slice(&0u32.to_be_bytes()); // size_dt_strings
+    dtb[36..40].copy_from_slice(&16u32.to_be_bytes()); // size_dt_struct
+    dtb[40..44].copy_from_slice(&1u32.to_be_bytes()); // FDT_BEGIN_NODE ""
+    dtb[44..48].copy_from_slice(&0u32.to_be_bytes());
+    dtb[48..52].copy_from_slice(&2u32.to_be_bytes()); // FDT_END_NODE
+    dtb[52..56].copy_from_slice(&9u32.to_be_bytes()); // FDT_END
     let base_blob = vec![0x5Au8; initramfs_payload_bytes];
     let base_cpio = build_newc_archive(&[CpioEntry {
         name: "etc/mzd/base-marker",
@@ -242,6 +253,9 @@ fn pack_both_live_usb_and_split_toob_fast_and_verifiable() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -318,6 +332,9 @@ fn pack_fails_closed_on_lock_sha_mismatch_and_non_arm_elf() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -340,6 +357,9 @@ fn pack_fails_closed_on_lock_sha_mismatch_and_non_arm_elf() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: true,
         allow_bench_cmdline: false,
     })
@@ -379,6 +399,9 @@ fn pack_real_hello_cmu_template_manifest_end_to_end() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -484,6 +507,9 @@ fn pack_composable_sidecar_layer_and_multi_file_rootfs_under_500ms() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -610,6 +636,9 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -654,6 +683,9 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
             rootfs_dir: None,
             rootfs_tar: None,
             mzd_boot_initramfs: None,
+            stage1_bin: None,
+            stage2_overlay: None,
+            slot_initramfs: None,
             allow_host_binary: false,
             allow_bench_cmdline: false,
         })
@@ -689,6 +721,9 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -714,6 +749,9 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -736,6 +774,17 @@ fn make_mock_base_tar_with_manifest(
     let dtb_len = dtb.len() as u32;
     dtb[0..4].copy_from_slice(&0xD00D_FEEDu32.to_be_bytes());
     dtb[4..8].copy_from_slice(&dtb_len.to_be_bytes());
+    dtb[8..12].copy_from_slice(&40u32.to_be_bytes()); // off_dt_struct
+    dtb[12..16].copy_from_slice(&56u32.to_be_bytes()); // off_dt_strings
+    dtb[16..20].copy_from_slice(&40u32.to_be_bytes()); // off_mem_rsvmap
+    dtb[20..24].copy_from_slice(&17u32.to_be_bytes()); // version = 17
+    dtb[24..28].copy_from_slice(&16u32.to_be_bytes()); // last_comp_version = 16
+    dtb[32..36].copy_from_slice(&0u32.to_be_bytes()); // size_dt_strings
+    dtb[36..40].copy_from_slice(&16u32.to_be_bytes()); // size_dt_struct
+    dtb[40..44].copy_from_slice(&1u32.to_be_bytes()); // FDT_BEGIN_NODE ""
+    dtb[44..48].copy_from_slice(&0u32.to_be_bytes());
+    dtb[48..52].copy_from_slice(&2u32.to_be_bytes()); // FDT_END_NODE
+    dtb[52..56].copy_from_slice(&9u32.to_be_bytes()); // FDT_END
     let base_cpio = build_newc_archive(&[CpioEntry {
         name: "etc/mzd/base-marker",
         mode: CPIO_MODE_REG_RO,
@@ -811,6 +860,9 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -833,6 +885,9 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -863,6 +918,9 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -892,6 +950,9 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -933,6 +994,9 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -1009,6 +1073,9 @@ fn version_compatibility_matrix_and_mismatch_warnings() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -1048,6 +1115,9 @@ fn version_compatibility_matrix_and_mismatch_warnings() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -1325,6 +1395,9 @@ fn p1_6_pack_live_usb_emits_kexec_module_version_and_canonical_board() {
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -1396,6 +1469,9 @@ fn pack_guest_and_verify_single_fat32_rootfs_tar_dir_and_tar_modes() {
         rootfs_dir: Some(rf_dir.clone()),
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -1423,6 +1499,9 @@ fn pack_guest_and_verify_single_fat32_rootfs_tar_dir_and_tar_modes() {
         rootfs_dir: None,
         rootfs_tar: Some(packed_tar.clone()),
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -1452,6 +1531,9 @@ fn pack_guest_and_verify_single_fat32_rootfs_tar_dir_and_tar_modes() {
             rootfs_dir: Some(rf_dir.clone()),
             rootfs_tar: Some(packed_tar.clone()),
             mzd_boot_initramfs: None,
+            stage1_bin: None,
+            stage2_overlay: None,
+            slot_initramfs: None,
             allow_host_binary: false,
             allow_bench_cmdline: false,
         })
@@ -1470,6 +1552,9 @@ fn pack_guest_and_verify_single_fat32_rootfs_tar_dir_and_tar_modes() {
             rootfs_dir: Some(rf_dir),
             rootfs_tar: None,
             mzd_boot_initramfs: None,
+            stage1_bin: None,
+            stage2_overlay: None,
+            slot_initramfs: None,
             allow_host_binary: false,
             allow_bench_cmdline: false,
         })
@@ -1511,6 +1596,9 @@ fn pack_guest_stages_separate_mzd_boot_initramfs_auto_and_explicit_and_enforces_
         rootfs_dir: None,
         rootfs_tar: None,
         mzd_boot_initramfs: Some(slim_ir_path.clone()),
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -1549,6 +1637,9 @@ fn pack_guest_stages_separate_mzd_boot_initramfs_auto_and_explicit_and_enforces_
         rootfs_dir: Some(rf_dir),
         rootfs_tar: None,
         mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
@@ -1594,6 +1685,9 @@ fn pack_guest_stages_separate_mzd_boot_initramfs_auto_and_explicit_and_enforces_
             rootfs_dir: None,
             rootfs_tar: None,
             mzd_boot_initramfs: Some(huge_ir),
+            stage1_bin: None,
+            stage2_overlay: None,
+            slot_initramfs: None,
             allow_host_binary: false,
             allow_bench_cmdline: false,
         })
@@ -1614,6 +1708,175 @@ fn pack_guest_stages_separate_mzd_boot_initramfs_auto_and_explicit_and_enforces_
             rootfs_dir: None,
             rootfs_tar: None,
             mzd_boot_initramfs: Some(slim_ir_path),
+            stage1_bin: None,
+            stage2_overlay: None,
+            slot_initramfs: None,
+            allow_host_binary: false,
+            allow_bench_cmdline: false,
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn two_stage_pack_verifies_mzd1_stage2_overlay_slot_initramfs_and_fails_closed() {
+    use mzd_boot_kexec::kexec::verify_os_bundle;
+    use mzd_boot_layout::mzd1::build_synthetic_mzd1_image;
+    use std::path::Path;
+
+    let tmp = TempDir::new("two-stage-pack");
+    let base_tar = make_mock_base_tar(tmp.path(), 1024);
+
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(&guest_dir).unwrap();
+    fs::write(guest_dir.join("app.arm"), make_arm32_elf(256)).unwrap();
+    let guest_toml = guest_dir.join("mzd-guest.toml");
+    fs::write(
+        &guest_toml,
+        "[guest]\nid = \"greenlight\"\nname = \"Greenlight\"\nversion = \"2.0.0\"\nboard = \"mazda-gen1\"\nentrypoint = \"app.arm\"\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let lock = tmp.path().join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.4.0", "fastboot-emmc-boot1", &lock).unwrap();
+
+    // Valid synthetic MZD1 Stage 1 + gzip Stage 2 overlay + zstd slot-initramfs
+    let stage1_bytes = build_synthetic_mzd1_image(0, 4, 0, 1, b"STAGE1_PAYLOAD_OK");
+    let s1_path = tmp.path().join("mzd-stage1.bin");
+    fs::write(&s1_path, &stage1_bytes).unwrap();
+
+    let mut ov_bytes = vec![0x1f, 0x8b, 0x08, 0x00];
+    ov_bytes.extend_from_slice(&[0x42u8; 256]);
+    let ov_path = tmp.path().join("stage2-overlay.cpio.gz");
+    fs::write(&ov_path, &ov_bytes).unwrap();
+
+    let mut slot_ir_bytes = vec![0x28, 0xb5, 0x2f, 0xfd];
+    slot_ir_bytes.extend_from_slice(&[0x24u8; 256]);
+    let si_path = tmp.path().join("slot-initramfs.cpio.zst");
+    fs::write(&si_path, &slot_ir_bytes).unwrap();
+
+    let out_ok = tmp.path().join("out-two-stage");
+    let rep = pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml.clone(),
+        lock_path: lock.clone(),
+        binary_override: None,
+        base_bundle_override: Some(base_tar.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: out_ok.clone(),
+        format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
+        mzd_boot_initramfs: None,
+        stage1_bin: Some(s1_path.clone()),
+        stage2_overlay: Some(ov_path.clone()),
+        slot_initramfs: Some(si_path.clone()),
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .expect("two-stage pack must succeed");
+
+    assert_eq!(rep.stage1_bin_bytes, Some(stage1_bytes.len()));
+    assert_eq!(rep.stage1_version.as_deref(), Some("0.4.0"));
+    assert_eq!(rep.stage2_overlay_bytes, Some(ov_bytes.len()));
+    assert_eq!(rep.slot_initramfs_bytes, Some(slot_ir_bytes.len()));
+
+    // Verify round-trip via BOTH mzd-pack::verify_live_usb_dir AND mzd-boot-kexec::verify_os_bundle!
+    let verified = verify_live_usb_dir(&out_ok).expect("mzd-pack verify");
+    assert_eq!(
+        verified.stage1_bin.as_deref(),
+        Some(Path::new("mzd-stage1.bin"))
+    );
+    assert_eq!(
+        verified.stage2_overlay.as_deref(),
+        Some(Path::new("stage2-overlay.cpio.gz"))
+    );
+    assert_eq!(
+        verified.slot_initramfs.as_deref(),
+        Some(Path::new("slot-initramfs.cpio.zst"))
+    );
+    assert_eq!(verified.mzd_boot_version.as_deref(), Some("0.4.0"));
+
+    let kexec_rep = verify_os_bundle(&out_ok).expect("mzd-boot-kexec verify_os_bundle");
+    assert_eq!(kexec_rep.stage1_version.as_deref(), Some("0.4.0"));
+    assert!(kexec_rep.stage1_bin_sha256.is_some());
+    assert!(kexec_rep.stage2_overlay_sha256.is_some());
+    assert!(kexec_rep.slot_initramfs_sha256.is_some());
+
+    // SHA256SUMS covers all 3 Two-Stage files
+    let sums = fs::read_to_string(out_ok.join("SHA256SUMS")).unwrap();
+    assert!(sums.contains("  mzd-stage1.bin\n"), "{sums}");
+    assert!(sums.contains("  stage2-overlay.cpio.gz\n"), "{sums}");
+    assert!(sums.contains("  slot-initramfs.cpio.zst\n"), "{sums}");
+
+    // Fail-closed 1: unpaired --stage1-bin without --stage2-overlay MUST fail!
+    assert!(
+        pack_guest(&PackOptions {
+            guest_dir: guest_dir.clone(),
+            guest_manifest_path: guest_toml.clone(),
+            lock_path: lock.clone(),
+            binary_override: None,
+            base_bundle_override: Some(base_tar.clone()),
+            layer_overrides: BTreeMap::new(),
+            out_dir: tmp.path().join("out-unpaired"),
+            format: OutputFormat::LiveUsb,
+            rootfs_dir: None,
+            rootfs_tar: None,
+            mzd_boot_initramfs: None,
+            stage1_bin: Some(s1_path.clone()),
+            stage2_overlay: None,
+            slot_initramfs: None,
+            allow_host_binary: false,
+            allow_bench_cmdline: false,
+        })
+        .is_err()
+    );
+
+    // Fail-closed 2: tampered MZD1 CRC in stage1_bin MUST fail!
+    let mut bad_s1 = stage1_bytes.clone();
+    bad_s1[0x88] ^= 0xFF;
+    let bad_s1_path = tmp.path().join("bad-stage1.bin");
+    fs::write(&bad_s1_path, &bad_s1).unwrap();
+    assert!(
+        pack_guest(&PackOptions {
+            guest_dir: guest_dir.clone(),
+            guest_manifest_path: guest_toml.clone(),
+            lock_path: lock.clone(),
+            binary_override: None,
+            base_bundle_override: Some(base_tar.clone()),
+            layer_overrides: BTreeMap::new(),
+            out_dir: tmp.path().join("out-bad-s1"),
+            format: OutputFormat::LiveUsb,
+            rootfs_dir: None,
+            rootfs_tar: None,
+            mzd_boot_initramfs: None,
+            stage1_bin: Some(bad_s1_path),
+            stage2_overlay: Some(ov_path),
+            slot_initramfs: None,
+            allow_host_binary: false,
+            allow_bench_cmdline: false,
+        })
+        .is_err()
+    );
+
+    // Fail-closed 3: bad magic in stage2_overlay MUST fail!
+    let bad_ov_path = tmp.path().join("bad-overlay.bin");
+    fs::write(&bad_ov_path, b"NOT_GZIP_OR_CPIO_ARCHIVE").unwrap();
+    assert!(
+        pack_guest(&PackOptions {
+            guest_dir,
+            guest_manifest_path: guest_toml,
+            lock_path: lock,
+            binary_override: None,
+            base_bundle_override: Some(base_tar),
+            layer_overrides: BTreeMap::new(),
+            out_dir: tmp.path().join("out-bad-ov"),
+            format: OutputFormat::LiveUsb,
+            rootfs_dir: None,
+            rootfs_tar: None,
+            mzd_boot_initramfs: None,
+            stage1_bin: Some(s1_path),
+            stage2_overlay: Some(bad_ov_path),
+            slot_initramfs: None,
             allow_host_binary: false,
             allow_bench_cmdline: false,
         })

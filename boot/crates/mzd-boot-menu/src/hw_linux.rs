@@ -2009,6 +2009,30 @@ mod linux_hw {
                     .or_else(|_| verify_os_bundle(&cand_sub).map(|r| (cand_sub, r)));
                 match verified {
                     Ok((dir, rep)) => {
+                        let two_stage = match (
+                            rep.stage1_bin_path,
+                            rep.stage1_bin_sha256,
+                            rep.stage1_version,
+                            rep.stage2_overlay_path,
+                            rep.stage2_overlay_sha256,
+                        ) {
+                            (
+                                Some(s1_rel),
+                                Some(s1_sha),
+                                Some(s1_ver),
+                                Some(s2_rel),
+                                Some(s2_sha),
+                            ) => Some(crate::state::TwoStageBundleInfo {
+                                stage1_bin_path: dir.join(s1_rel),
+                                stage1_bin_sha256: s1_sha,
+                                stage1_version: s1_ver,
+                                stage2_overlay_path: dir.join(s2_rel),
+                                stage2_overlay_sha256: s2_sha,
+                                slot_initramfs_path: rep.slot_initramfs_path.map(|p| dir.join(p)),
+                                slot_initramfs_sha256: rep.slot_initramfs_sha256,
+                            }),
+                            _ => None,
+                        };
                         let info = UsbBundleInfo {
                             bundle_dir: dir.clone(),
                             id: rep.id,
@@ -2024,6 +2048,7 @@ mod linux_hw {
                                 .mzd_boot_initramfs_path
                                 .map(|p| dir.join(p)),
                             mzd_boot_initramfs_sha256: rep.mzd_boot_initramfs_sha256,
+                            two_stage,
                             rootfs_tar_sha256: rep.rootfs_tar_sha256.map(|d| d.to_string()),
                             cmdline: rep.cmdline,
                             bundled_mzd_boot_sha256: rep.mzd_boot_payload_sha256,
@@ -3061,6 +3086,7 @@ mod tests {
             initramfs_sha256: None,
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            two_stage: None,
             rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,

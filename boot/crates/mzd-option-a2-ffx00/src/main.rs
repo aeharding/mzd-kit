@@ -1473,6 +1473,7 @@ fn cmd_path_a_install(args: &[String]) -> i32 {
             cmdline,
             expected_stock_sha256: None,
         },
+        two_stage: None,
         stop_after_stage_for_test: None,
     };
 

@@ -18,6 +18,15 @@ use mzd_boot_layout::boot_state::{
     BOOT_STATE_REL_PATH, BootState, DefaultOs, SlotId, SlotMetadata, load_boot_state,
     save_boot_state_atomic,
 };
+use mzd_boot_layout::mzb1::{
+    MZB1_RC_STRIKE_EXHAUSTED, Mzb1Arbitration, Mzb1ControlBlock, Mzb1NextAction,
+};
+use mzd_boot_layout::mzb1_io::{
+    read_mzb1_from_boot1, update_mzb1_atomic_on_boot1, write_mzb1_atomic_to_boot1,
+};
+use mzd_boot_layout::recovery::{
+    RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation, load_recovery_journal,
+};
 use mzd_boot_menu::state::{
     CompleteKind, DEFAULT_RECOVERY_COUNTDOWN_S, DefaultOsChoice, ErrorScreenKind, InitialScreen,
     MenuAction, MenuState, Screen, UsbBundleInfo,
@@ -106,11 +115,24 @@ pub const fn choice_to_default_os(c: DefaultOsChoice) -> DefaultOs {
     }
 }
 
+/// Parse exact `mzd_boot.stage1_rc=<N>` token from `/proc/cmdline`.
+pub fn parse_stage1_cmdline_rc(cmdline: &str) -> Option<u32> {
+    cmdline
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("mzd_boot.stage1_rc="))
+        .and_then(|val| val.parse::<u32>().ok())
+}
+
+/// Return `true` when Stage 1 passed `mzd_boot.stage1_rc=2` (`MZB1_RC_STRIKE_EXHAUSTED`).
+pub fn cmdline_indicates_stage1_recovery(cmdline: &str) -> bool {
+    parse_stage1_cmdline_rc(cmdline) == Some(MZB1_RC_STRIKE_EXHAUSTED)
+}
+
 /// Abstract boot-control persistence store for Stage 2 `mzd-boot`.
 ///
-/// Implemented today by [`BootStateTomlStore`] (`boot-state.toml` on `mmcblk0p4` or legacy
-/// `mmcblk0p3`), and designed so `#38` Stage 1 `MZB1` (in `mmcblk0boot1`) plugs straight in
-/// without modifying Stage 2 menu orchestration.
+/// Implemented by [`Mzb1BootControlStore`] (`mmcblk0boot1` atomic alternating `MZB1` sectors `1`/`5`
+/// paired with `boot-state.toml` slot metadata on `mmcblk0p4`) and [`BootStateTomlStore`] (legacy
+/// 3-partition `boot-state.toml`-only fallback).
 pub trait BootControlStore {
     /// Load the current [`BootState`] (`Ok(None)` when no custom OS has been installed yet).
     fn load(&self) -> Result<Option<BootState>, String>;
@@ -125,6 +147,29 @@ pub trait BootControlStore {
 
     /// Atomically read & remove any one-shot `next-action` boot intent before acting on it.
     fn consume_next_action(&mut self) -> Option<Stage2BootIntent>;
+
+    /// Optional live installed Stage 1 `MZD1` version string (e.g. `"1.0.0"`) read from `/dev/ffx00`.
+    fn installed_mzd_boot_version(&self) -> Option<String> {
+        None
+    }
+
+    /// Return `true` when a valid Stage 1 `MZB1` control block is present in `mmcblk0boot1`.
+    fn has_valid_mzb1(&self) -> bool {
+        false
+    }
+
+    /// Arm Stage 1 `MZB1` to cold-boot the specified OS slot once (clearing `boot_attempts = 0` so
+    /// Recovery `Retry <OS>` works cleanly). Returns `Ok(true)` if `MZB1` was updated, `Ok(false)`
+    /// when `MZB1` is absent (legacy 3-partition mode).
+    fn prepare_stage1_boot_custom(&mut self, _slot: SlotId) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Arm Stage 1 `MZB1` to cold-boot factory Stock Mazda Connect once (`Mzb1NextAction::BootStock`).
+    /// Returns `Ok(true)` if `MZB1` was updated, `Ok(false)` when `MZB1` is absent.
+    fn prepare_stage1_boot_stock(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// Atomic `boot-state.toml` implementation of [`BootControlStore`] rooted on the active OS data
@@ -219,6 +264,243 @@ impl BootControlStore for BootStateTomlStore {
             mzd_boot_menu::hw_linux::sync_filesystems();
         }
         parsed
+    }
+}
+
+/// Atomic `#38` Stage 1 `MZB1` (`mmcblk0boot1` sectors `1` & `5`) + `boot-state.toml` slot metadata
+/// implementation of [`BootControlStore`].
+///
+/// - When a valid `MZB1` control block exists in `mmcblk0boot1`, `MZB1` is the authoritative
+///   source of truth for `active_slot` / `pending_slot`, `default_os`, `boot_attempts`,
+///   `max_attempts`, and `next_action`, and every `★` toggle writes the opposite `MZB1` sector
+///   with CRC-32 + `fsync` + byte-exact readback FIRST (fail-closed!).
+/// - When `MZB1` is absent (pre-Two-Stage legacy 3-partition installs or Bone-Stock cars),
+///   transparently falls back to `inner` ([`BootStateTomlStore`]).
+#[derive(Debug, Clone)]
+pub struct Mzb1BootControlStore {
+    inner: BootStateTomlStore,
+    boot1_path: Option<PathBuf>,
+    ffx00_path: Option<PathBuf>,
+    allow_regular_boot1: bool,
+    sync_on_write: bool,
+}
+
+impl Mzb1BootControlStore {
+    pub fn new(
+        data_root: impl Into<PathBuf>,
+        boot1_path: Option<PathBuf>,
+        ffx00_path: Option<PathBuf>,
+        allow_regular_boot1: bool,
+        sync_on_write: bool,
+    ) -> Self {
+        Self {
+            inner: BootStateTomlStore::new(data_root, sync_on_write),
+            boot1_path,
+            ffx00_path,
+            allow_regular_boot1,
+            sync_on_write,
+        }
+    }
+
+    pub fn boot1_path(&self) -> Option<&Path> {
+        self.boot1_path.as_deref()
+    }
+
+    pub fn read_mzb1(&self) -> Result<Option<Mzb1Arbitration>, String> {
+        let Some(ref boot1) = self.boot1_path else {
+            return Ok(None);
+        };
+        if !boot1.exists() {
+            return Ok(None);
+        }
+        read_mzb1_from_boot1(boot1, self.allow_regular_boot1).map_err(|e| e.to_string())
+    }
+
+    pub fn write_mzb1_block(
+        &mut self,
+        block: &Mzb1ControlBlock,
+    ) -> Result<Mzb1Arbitration, String> {
+        let boot1 = self
+            .boot1_path
+            .as_deref()
+            .ok_or_else(|| "boot1 path not configured for MZB1 write".to_string())?;
+        let out = write_mzb1_atomic_to_boot1(boot1, block, self.allow_regular_boot1)?;
+        if self.sync_on_write {
+            mzd_boot_menu::hw_linux::sync_filesystems();
+        }
+        Ok(out)
+    }
+
+    pub fn set_mzb1_next_action(&mut self, action: Mzb1NextAction) -> Result<bool, String> {
+        let Some(ref boot1) = self.boot1_path else {
+            return Ok(false);
+        };
+        if self.read_mzb1()?.is_none() {
+            return Ok(false);
+        }
+        update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
+            let mut next = cur.clone();
+            next.next_action = action;
+            next.last_stage1_rc = 0;
+            Ok(next)
+        })?;
+        if self.sync_on_write {
+            mzd_boot_menu::hw_linux::sync_filesystems();
+        }
+        Ok(true)
+    }
+
+    pub fn inspect_installed_stage1(&self) -> Option<crate::InstalledStage1Info> {
+        let ffx00 = self.ffx00_path.as_deref()?;
+        crate::inspect_installed_stage1_mzd1(ffx00).ok().flatten()
+    }
+}
+
+impl BootControlStore for Mzb1BootControlStore {
+    fn load(&self) -> Result<Option<BootState>, String> {
+        let mut st_opt = self.inner.load()?;
+        let mzb_opt = match self.read_mzb1() {
+            Ok(opt) => opt,
+            Err(e) => {
+                eprintln!("STAGE2_MZB1_READ_WARN: {e}");
+                None
+            }
+        };
+        if let Some(ref mut st) = st_opt {
+            if let Some(arb) = mzb_opt {
+                st.active_slot = arb.block.pending_slot.unwrap_or(arb.block.active_slot);
+                st.default_os = arb.block.default_os;
+                st.boot_attempts = u32::from(arb.block.boot_attempts);
+                st.max_attempts = u32::from(arb.block.max_attempts).max(1);
+            }
+            if let Some(s1_info) = self.inspect_installed_stage1() {
+                st.mzd_boot_sha256 = Some(s1_info.sha256.to_string());
+            }
+        }
+        Ok(st_opt)
+    }
+
+    fn save_default_os(&mut self, choice: DefaultOsChoice) -> Result<(), String> {
+        let has_mzb1 = self.read_mzb1()?.is_some();
+        if has_mzb1 {
+            let boot1 = self
+                .boot1_path
+                .as_deref()
+                .ok_or_else(|| "boot1 path missing for MZB1 default_os update".to_string())?;
+            update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
+                let mut next = cur.clone();
+                next.default_os = choice_to_default_os(choice);
+                Ok(next)
+            })
+            .map_err(|e| format!("persist MZB1 default_os: {e}"))?;
+            if self.sync_on_write {
+                mzd_boot_menu::hw_linux::sync_filesystems();
+            }
+            // Keep boot-state.toml in sync when present, without hiding MZB1 success on RO fallback.
+            if self.inner.boot_state_path().is_file()
+                && let Err(e) = self.inner.save_default_os(choice)
+            {
+                eprintln!("STAGE2_BOOT_STATE_DEFAULT_SYNC_WARN: {e}");
+            }
+            Ok(())
+        } else {
+            self.inner.save_default_os(choice)
+        }
+    }
+
+    fn save_boot_state(&mut self, state: &BootState) -> Result<(), String> {
+        self.inner.save_boot_state(state)?;
+        if self.read_mzb1()?.is_some() {
+            let boot1 = self
+                .boot1_path
+                .as_deref()
+                .ok_or_else(|| "boot1 path missing for MZB1 state sync".to_string())?;
+            update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
+                let mut next = cur.clone();
+                next.active_slot = state.active_slot;
+                next.pending_slot = None;
+                next.default_os = state.default_os;
+                next.boot_attempts = state.boot_attempts.min(u32::from(u8::MAX)) as u8;
+                next.max_attempts = state.max_attempts.clamp(1, u32::from(u8::MAX)) as u8;
+                Ok(next)
+            })
+            .map_err(|e| format!("sync MZB1 boot_state: {e}"))?;
+            if self.sync_on_write {
+                mzd_boot_menu::hw_linux::sync_filesystems();
+            }
+        }
+        Ok(())
+    }
+
+    fn consume_next_action(&mut self) -> Option<Stage2BootIntent> {
+        let file_intent = self.inner.consume_next_action();
+        let mut mzb_intent = None;
+        if let Ok(Some(arb)) = self.read_mzb1() {
+            match arb.block.next_action {
+                Mzb1NextAction::BootStock => {
+                    mzb_intent = Some(Stage2BootIntent::BootStock);
+                    if let Err(e) = self.set_mzb1_next_action(Mzb1NextAction::None) {
+                        eprintln!("STAGE2_MZB1_CLEAR_ACTION_WARN: {e}");
+                    }
+                }
+                Mzb1NextAction::BootMenu => {
+                    mzb_intent = Some(Stage2BootIntent::Menu);
+                    if let Err(e) = self.set_mzb1_next_action(Mzb1NextAction::None) {
+                        eprintln!("STAGE2_MZB1_CLEAR_ACTION_WARN: {e}");
+                    }
+                }
+                Mzb1NextAction::None
+                | Mzb1NextAction::BootCustomOnce
+                | Mzb1NextAction::InstallComplete => {}
+            }
+        }
+        match file_intent {
+            Some(Stage2BootIntent::ConfirmInstall | Stage2BootIntent::ConfirmRestore) => {
+                file_intent
+            }
+            _ => mzb_intent.or(file_intent),
+        }
+    }
+
+    fn installed_mzd_boot_version(&self) -> Option<String> {
+        self.inspect_installed_stage1()
+            .map(|info| info.header.semver_string())
+    }
+
+    fn has_valid_mzb1(&self) -> bool {
+        matches!(self.read_mzb1(), Ok(Some(_)))
+    }
+
+    fn prepare_stage1_boot_custom(&mut self, slot: SlotId) -> Result<bool, String> {
+        let Some(ref boot1) = self.boot1_path else {
+            return Ok(false);
+        };
+        if self.read_mzb1()?.is_none() {
+            return Ok(false);
+        }
+        update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
+            let mut next = cur.clone();
+            next.active_slot = slot;
+            next.pending_slot = None;
+            next.boot_attempts = 0;
+            next.next_action = Mzb1NextAction::BootCustomOnce;
+            next.last_stage1_rc = 0;
+            Ok(next)
+        })
+        .map_err(|e| format!("arm MZB1 BootCustomOnce: {e}"))?;
+        if let Ok(Some(mut st)) = self.inner.load() {
+            st.active_slot = slot;
+            st.boot_attempts = 0;
+            let _ = self.inner.save_boot_state(&st);
+        }
+        if self.sync_on_write {
+            mzd_boot_menu::hw_linux::sync_filesystems();
+        }
+        Ok(true)
+    }
+
+    fn prepare_stage1_boot_stock(&mut self) -> Result<bool, String> {
+        self.set_mzb1_next_action(Mzb1NextAction::BootStock)
     }
 }
 
@@ -318,9 +600,14 @@ pub trait Stage2HardwareOps {
         scratch_dev: Option<&Path>,
     ) -> Stage2ActionOutcome;
 
-    fn boot_installed_slot(&mut self, slot: SlotId, meta: &SlotMetadata) -> Result<(), String>;
+    fn boot_installed_slot(
+        &mut self,
+        slot: SlotId,
+        meta: &SlotMetadata,
+        store: &mut dyn BootControlStore,
+    ) -> Result<(), String>;
 
-    fn boot_stock_mazda_connect(&mut self) -> Result<(), String>;
+    fn boot_stock_mazda_connect(&mut self, store: &mut dyn BootControlStore) -> Result<(), String>;
 
     fn try_usb_bundle(
         &mut self,
@@ -369,10 +656,14 @@ pub fn build_initial_menu_state(
     let installed_name_opt = installed_meta.as_ref().map(|m| m.os_name.as_str());
     let installed_version = installed_meta.as_ref().and_then(|m| m.os_version.clone());
     let is_first_time = installed_meta.is_none();
+    let effective_version = store
+        .installed_mzd_boot_version()
+        .map(|v| format!("v{v}"))
+        .unwrap_or_else(|| cfg.version.clone());
 
     let mut state = if cfg.initial_screen == Stage2InitialScreen::Recovery || failed_boot_loop {
         MenuState::new_recovery(
-            &cfg.version,
+            &effective_version,
             installed_name_opt,
             cfg.recovery_countdown_s,
             cfg.allow_install,
@@ -380,7 +671,7 @@ pub fn build_initial_menu_state(
         )
     } else {
         MenuState::new_main(
-            &cfg.version,
+            &effective_version,
             installed_name_opt,
             None,
             cfg.allow_install,
@@ -414,6 +705,16 @@ fn refresh_menu_state_from_store(state: &mut MenuState, store: &dyn BootControlS
     }
 }
 
+fn usb_bundle_has_install_resume_journal(bundle_dir: &Path) -> bool {
+    let jpath = bundle_dir
+        .join(RECOVERY_DIR_NAME)
+        .join(RECOVERY_JOURNAL_FILE);
+    std::fs::symlink_metadata(&jpath)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+        && load_recovery_journal(&jpath).is_ok_and(|j| j.operation == RecoveryOperation::Install)
+}
+
 /// Drive the full interactive Pure-Stock-`3.0.35` Stage 2 `mzd-boot` session across all screens
 /// (`ConfirmInstall`, `MainMenu`, `MainWithUsb`, `ConfirmUninstall`, `Progress`, `ActionComplete`,
 /// `Recovery`, `Error`) in ONE continuous `/dev/fb0` session.
@@ -425,7 +726,7 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
     let mut effective_initial = cfg.initial_screen;
     if let Some(intent) = store.consume_next_action() {
         match intent {
-            Stage2BootIntent::BootStock => match hw.boot_stock_mazda_connect() {
+            Stage2BootIntent::BootStock => match hw.boot_stock_mazda_connect(store) {
                 Ok(()) => return Ok(Stage2ExitReason::BootedStock),
                 Err(e) => {
                     eprintln!("STAGE2_NEXT_ACTION_BOOT_STOCK_FAIL: {e}");
@@ -480,9 +781,9 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                     Ok(None) => Err("no installed OS found in boot-state.toml".to_string()),
                     Err(e) => Err(e),
                 };
-                match target
-                    .and_then(|(slot, meta)| hw.boot_installed_slot(slot, &meta).map(|()| slot))
-                {
+                match target.and_then(|(slot, meta)| {
+                    hw.boot_installed_slot(slot, &meta, store).map(|()| slot)
+                }) {
                     Ok(slot) => return Ok(Stage2ExitReason::BootedInstalled { slot }),
                     Err(e) => {
                         eprintln!("STAGE2_BOOT_INSTALLED_FAIL: {e}");
@@ -494,7 +795,7 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                     }
                 }
             }
-            MenuAction::BootStock => match hw.boot_stock_mazda_connect() {
+            MenuAction::BootStock => match hw.boot_stock_mazda_connect(store) {
                 Ok(()) => return Ok(Stage2ExitReason::BootedStock),
                 Err(e) => {
                     eprintln!("STAGE2_BOOT_STOCK_FAIL: {e}");
@@ -520,7 +821,8 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                 }
             }
             MenuAction::InstallUsb(bundle) => {
-                let is_first_time = state.is_first_time_install;
+                let is_first_time = state.is_first_time_install
+                    || usb_bundle_has_install_resume_journal(&bundle.bundle_dir);
                 let outcome = if is_first_time {
                     hw.execute_first_time_install(
                         &bundle,
@@ -793,12 +1095,14 @@ pub mod linux_stage2 {
     use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind, FbProgressSpec};
     use crate::path_a::{
         MzdBootPayloadSpec, PathAInstallOptions, PathAUninstallOptions, SlotOsInstallSpec,
-        execute_path_a_ab_swap, execute_path_a_install_or_resume,
-        execute_path_a_uninstall_or_resume,
+        TwoStagePayloadSpec, TwoStageSwapOptions, execute_path_a_ab_swap,
+        execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
+        execute_two_stage_ab_swap, p3_stage2_overlay_matches_sha256,
     };
     use crate::pid1_helper::linux_sys::{
-        MS_NOATIME, MS_RDONLY, Pid1PathAOps, VipKeepaliveGuard, blank_lvds_display_best_effort,
-        mount_fs, sync_all_filesystems, sync_and_reboot, umount_path, wait_block_dev,
+        MS_NOATIME, MS_RDONLY, MS_REMOUNT, Pid1PathAOps, VipKeepaliveGuard,
+        blank_lvds_display_best_effort, mount_fs, sync_all_filesystems, sync_and_reboot,
+        umount_path, wait_block_dev,
     };
     use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind};
     use crate::sha256::Digest;
@@ -1072,16 +1376,16 @@ pub mod linux_stage2 {
                     };
                 }
             };
-            let Some(orig_initramfs_path) = bundle
+            let orig_initramfs_path = bundle
                 .mzd_boot_initramfs_path
                 .as_ref()
-                .or(bundle.initramfs_path.as_ref())
-            else {
+                .or(bundle.initramfs_path.as_ref());
+            if bundle.two_stage.is_none() && orig_initramfs_path.is_none() {
                 return Stage2ActionOutcome::Failed {
                     err: "USB OS bundle missing initramfs payload".to_string(),
                     recovery_in_progress: false,
                 };
-            };
+            }
 
             let single_stick = usb_dev.is_some_and(|u| u == scratch_dev_path.as_path());
             // Find the RO mount root so single-stick installs can remap kernel/initramfs onto RW mount.
@@ -1122,20 +1426,60 @@ pub mod linux_stage2 {
                 };
             }
 
-            let effective_bundle_root = if single_stick {
-                Self::remap_under_mount(&bundle.bundle_dir, &old_ro_root, &scratch_mnt)
-            } else {
-                bundle.bundle_dir.clone()
+            let remap = |p: &Path| -> PathBuf {
+                if single_stick {
+                    Self::remap_under_mount(p, &old_ro_root, &scratch_mnt)
+                } else {
+                    p.to_path_buf()
+                }
             };
-            let kernel_path = if single_stick {
-                Self::remap_under_mount(&bundle.kernel_path, &old_ro_root, &scratch_mnt)
-            } else {
-                bundle.kernel_path.clone()
-            };
-            let initramfs_path = if single_stick {
-                Self::remap_under_mount(orig_initramfs_path, &old_ro_root, &scratch_mnt)
-            } else {
-                orig_initramfs_path.clone()
+            let effective_bundle_root = remap(&bundle.bundle_dir);
+            let kernel_path = remap(&bundle.kernel_path);
+            let dtb_path = remap(&bundle.dtb_path);
+            let initramfs_path = orig_initramfs_path.map(|p| remap(p));
+
+            let two_stage_spec = match bundle.two_stage {
+                Some(ref ts) => {
+                    let s1_sha = match Digest::from_hex(&ts.stage1_bin_sha256) {
+                        Ok(d) => Some(d),
+                        Err(e) => {
+                            umount_path(&scratch_str);
+                            let _ = vip_guard.stop_and_join();
+                            return Stage2ActionOutcome::Failed {
+                                err: format!("invalid stage1_bin SHA-256: {e}"),
+                                recovery_in_progress: false,
+                            };
+                        }
+                    };
+                    let ov_sha = match Digest::from_hex(&ts.stage2_overlay_sha256) {
+                        Ok(d) => Some(d),
+                        Err(e) => {
+                            umount_path(&scratch_str);
+                            let _ = vip_guard.stop_and_join();
+                            return Stage2ActionOutcome::Failed {
+                                err: format!("invalid stage2_overlay SHA-256: {e}"),
+                                recovery_in_progress: false,
+                            };
+                        }
+                    };
+                    let slot_ir = ts
+                        .slot_initramfs_path
+                        .as_deref()
+                        .or(bundle.initramfs_path.as_deref())
+                        .map(&remap);
+                    Some(TwoStagePayloadSpec {
+                        stage1_bin_path: remap(&ts.stage1_bin_path),
+                        expected_stage1_sha256: s1_sha,
+                        stage2_overlay_path: remap(&ts.stage2_overlay_path),
+                        expected_stage2_overlay_sha256: ov_sha,
+                        slot_kernel_path: kernel_path.clone(),
+                        slot_dtb_path: dtb_path,
+                        slot_initramfs_path: slot_ir,
+                        slot_cmdline: bundle.cmdline.clone(),
+                        expected_stock_sha256: self.paths.expected_stock_sha256,
+                    })
+                }
+                None => None,
             };
 
             let rootfs_source = match resolve_bundle_rootfs_source(
@@ -1156,28 +1500,80 @@ pub mod linux_stage2 {
 
             let _ = fs::create_dir_all(&self.paths.p1_dir);
             let _ = fs::create_dir_all(&self.paths.p3_dir);
+            let _ = fs::create_dir_all(&self.paths.data_dir);
             let p1_str = self.paths.p1_dir.to_string_lossy().to_string();
             let p3_str = self.paths.p3_dir.to_string_lossy().to_string();
-            if let Err(e) = mount_fs(
-                "/dev/mmcblk0p1",
-                &p1_str,
-                "relfs",
-                MS_RDONLY | MS_NOATIME,
-                "",
-            ) {
+            let data_str = self.paths.data_dir.to_string_lossy().to_string();
+            let jpath = scratch_mnt
+                .join(RECOVERY_DIR_NAME)
+                .join(RECOVERY_JOURNAL_FILE);
+            let journal_opt = if fs::symlink_metadata(&jpath)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+            {
+                load_recovery_journal(&jpath).ok()
+            } else {
+                None
+            };
+            let need_p1_ro = journal_opt
+                .as_ref()
+                .map(|j| j.stage == RecoveryStage::InstallBackupP1Started)
+                .unwrap_or(true);
+            if need_p1_ro
+                && let Err(e) = mount_fs(
+                    "/dev/mmcblk0p1",
+                    &p1_str,
+                    "relfs",
+                    MS_RDONLY | MS_NOATIME,
+                    "",
+                )
+            {
+                let rec = Self::journal_writes_started(&scratch_mnt);
                 umount_path(&scratch_str);
                 let _ = vip_guard.stop_and_join();
                 return Stage2ActionOutcome::Failed {
                     err: format!("mount RO /dev/mmcblk0p1: {e}"),
-                    recovery_in_progress: false,
+                    recovery_in_progress: rec,
                 };
             }
+            let need_ext4_rw = journal_opt.as_ref().is_some_and(|j| {
+                matches!(
+                    j.stage,
+                    RecoveryStage::InstallP3Populated | RecoveryStage::InstallMzdBootFlashed
+                )
+            });
+            if need_ext4_rw {
+                if wait_block_dev(
+                    Path::new("/dev/mmcblk0p3"),
+                    "/sys/block/mmcblk0/mmcblk0p3/dev",
+                    30,
+                    Duration::from_millis(100),
+                ) {
+                    let _ = mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", MS_NOATIME, "");
+                }
+                if two_stage_spec.is_some()
+                    && wait_block_dev(
+                        Path::new("/dev/mmcblk0p4"),
+                        "/sys/block/mmcblk0/mmcblk0p4/dev",
+                        30,
+                        Duration::from_millis(100),
+                    )
+                {
+                    let _ = mount_fs("/dev/mmcblk0p4", &data_str, "ext4", MS_NOATIME, "");
+                }
+            }
 
+            let p4_mount_opt = if two_stage_spec.is_some() {
+                Some(self.paths.data_dir.clone())
+            } else {
+                None
+            };
             let mut fb_prog = self.ensure_fb0_presenter();
             let mut ops = Pid1PathAOps::new(
                 scratch_dev_path.clone(),
                 self.paths.p1_dir.clone(),
                 self.paths.p3_dir.clone(),
+                p4_mount_opt,
                 self.paths.ffx00_path.clone(),
                 self.paths.boot1_path.clone(),
                 self.paths.auth,
@@ -1203,13 +1599,14 @@ pub mod linux_stage2 {
                 },
                 mzd_boot_payload: MzdBootPayloadSpec {
                     kernel_zimage_dtb: kernel_path,
-                    initramfs_cpio: initramfs_path,
+                    initramfs_cpio: initramfs_path.unwrap_or_default(),
                     cmdline: bundle
                         .cmdline
                         .clone()
                         .unwrap_or_else(|| crate::DEFAULT_LINUX7_CMDLINE.to_string()),
                     expected_stock_sha256: self.paths.expected_stock_sha256,
                 },
+                two_stage: two_stage_spec,
                 stop_after_stage_for_test: None,
             };
 
@@ -1218,6 +1615,9 @@ pub mod linux_stage2 {
             let _ = crate::pid1_helper::sync_scratch_media_device(Some(&scratch_dev_path));
             drop(ops);
             self.reclaim_fb0_presenter(fb_prog);
+            if self.paths.data_dir != self.paths.p3_dir {
+                umount_path(&data_str);
+            }
             umount_path(&p3_str);
             umount_path(&p1_str);
             umount_path(&scratch_str);
@@ -1244,7 +1644,7 @@ pub mod linux_stage2 {
             &mut self,
             bundle: &UsbBundleInfo,
             usb_dev: Option<&Path>,
-            _store: &mut dyn BootControlStore,
+            store: &mut dyn BootControlStore,
         ) -> Stage2ActionOutcome {
             let rootfs_source = match resolve_bundle_rootfs_source(&bundle.bundle_dir, bundle, None)
             {
@@ -1289,7 +1689,90 @@ pub mod linux_stage2 {
                 cmdline: bundle.cmdline.clone(),
             };
 
-            let res = execute_path_a_ab_swap(&self.paths.data_dir, &os_spec, None);
+            let res = if store.has_valid_mzb1() {
+                let Some(ref boot1_path) = self.paths.boot1_path else {
+                    self.reclaim_fb0_presenter(fb_prog);
+                    self.active_usb_guard = None;
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: "Two-Stage A/B swap requires /dev/mmcblk0boot1".to_string(),
+                        recovery_in_progress: false,
+                    };
+                };
+                let (s1_path, s1_sha, ov_path, ov_sha, slot_ir) = match bundle.two_stage {
+                    Some(ref ts) => {
+                        let s1_d = Digest::from_hex(&ts.stage1_bin_sha256).ok();
+                        let ov_d = Digest::from_hex(&ts.stage2_overlay_sha256).ok();
+                        (
+                            Some(ts.stage1_bin_path.clone()),
+                            s1_d,
+                            Some(ts.stage2_overlay_path.clone()),
+                            ov_d,
+                            ts.slot_initramfs_path
+                                .clone()
+                                .or_else(|| bundle.initramfs_path.clone()),
+                        )
+                    }
+                    None => (None, None, None, None, bundle.initramfs_path.clone()),
+                };
+
+                // Remount p3 RW ONLY when a new stage2-overlay actually differs from on-disk p3.
+                let p3_str = self.paths.p3_dir.to_string_lossy().to_string();
+                let need_p3_rw = ov_sha.is_some_and(|d| {
+                    self.paths.p3_dir != self.paths.data_dir
+                        && !p3_stage2_overlay_matches_sha256(&self.paths.p3_dir, d)
+                });
+                let mut remounted_p3_rw = false;
+                if need_p3_rw {
+                    if let Err(e) = mount_fs(
+                        "/dev/mmcblk0p3",
+                        &p3_str,
+                        "ext4",
+                        MS_REMOUNT | MS_NOATIME,
+                        "",
+                    ) {
+                        eprintln!("STAGE2_P3_REMOUNT_RW_WARN: {e}");
+                    } else {
+                        remounted_p3_rw = true;
+                    }
+                }
+
+                let swap_res = execute_two_stage_ab_swap(&TwoStageSwapOptions {
+                    p4_dir: self.paths.data_dir.clone(),
+                    p3_dir: self.paths.p3_dir.clone(),
+                    ffx00_path: self.paths.ffx00_path.clone(),
+                    boot1_path: boot1_path.clone(),
+                    auth: self.paths.auth,
+                    os_spec,
+                    slot_kernel_path: bundle.kernel_path.clone(),
+                    slot_dtb_path: bundle.dtb_path.clone(),
+                    slot_initramfs_path: slot_ir,
+                    slot_cmdline: bundle.cmdline.clone(),
+                    stage1_bin_path: s1_path,
+                    expected_stage1_sha256: s1_sha,
+                    stage2_overlay_path: ov_path,
+                    expected_stage2_overlay_sha256: ov_sha,
+                    expected_stock_sha256: self.paths.expected_stock_sha256,
+                    allow_p3_overlay_refresh: remounted_p3_rw
+                        || self.paths.p3_dir == self.paths.data_dir,
+                });
+
+                if remounted_p3_rw {
+                    sync_all_filesystems();
+                    if let Err(e) = mount_fs(
+                        "/dev/mmcblk0p3",
+                        &p3_str,
+                        "ext4",
+                        MS_REMOUNT | MS_RDONLY | MS_NOATIME,
+                        "",
+                    ) {
+                        eprintln!("STAGE2_P3_REMOUNT_RO_WARN: {e}");
+                    }
+                }
+                swap_res
+            } else {
+                execute_path_a_ab_swap(&self.paths.data_dir, &os_spec, None)
+            };
             sync_all_filesystems();
             if res.is_ok() {
                 fb_prog.present_detailed(&FbProgressSpec {
@@ -1361,19 +1844,37 @@ pub mod linux_stage2 {
                 sync_all_filesystems();
                 umount_path(&data_str);
             }
-            if let Err(e) = mount_fs(
-                "/dev/mmcblk0p1",
-                &p1_str,
-                "relfs",
-                MS_RDONLY | MS_NOATIME,
-                "",
-            ) {
+            let jpath = scratch_mnt
+                .join(RECOVERY_DIR_NAME)
+                .join(RECOVERY_JOURNAL_FILE);
+            let journal_opt = if fs::symlink_metadata(&jpath)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+            {
+                load_recovery_journal(&jpath).ok()
+            } else {
+                None
+            };
+            let need_p1_ro = journal_opt
+                .as_ref()
+                .map(|j| j.stage == RecoveryStage::UninstallBackupP1Started)
+                .unwrap_or(true);
+            if need_p1_ro
+                && let Err(e) = mount_fs(
+                    "/dev/mmcblk0p1",
+                    &p1_str,
+                    "relfs",
+                    MS_RDONLY | MS_NOATIME,
+                    "",
+                )
+            {
+                let rec = Self::journal_writes_started(&scratch_mnt);
                 umount_path(&scratch_str);
                 self.remount_stage2_partitions_best_effort();
                 let _ = vip_guard.stop_and_join();
                 return Stage2ActionOutcome::Failed {
                     err: format!("mount RO /dev/mmcblk0p1: {e}"),
-                    recovery_in_progress: false,
+                    recovery_in_progress: rec,
                 };
             }
             if wait_block_dev(
@@ -1402,6 +1903,7 @@ pub mod linux_stage2 {
                 scratch_dev_path.clone(),
                 self.paths.p1_dir.clone(),
                 self.paths.p3_dir.clone(),
+                None,
                 self.paths.ffx00_path.clone(),
                 self.paths.boot1_path.clone(),
                 self.paths.auth,
@@ -1444,7 +1946,28 @@ pub mod linux_stage2 {
             }
         }
 
-        fn boot_installed_slot(&mut self, slot: SlotId, meta: &SlotMetadata) -> Result<(), String> {
+        fn boot_installed_slot(
+            &mut self,
+            slot: SlotId,
+            meta: &SlotMetadata,
+            store: &mut dyn BootControlStore,
+        ) -> Result<(), String> {
+            // Two-Stage #38 Stage 1 cold-boot handoff: when valid MZB1 exists and the canonical
+            // Stage 1 slot boot directory has zImage + board.dtb, arm MZB1 BootCustomOnce (with
+            // boot_attempts = 0 so Recovery Retry works cleanly) and cold-reboot into Stage 1!
+            let stage1_boot_dir = self
+                .paths
+                .data_dir
+                .join(format!("mzd-boot/slots/{}/boot", slot.as_str()));
+            let has_stage1_slot_boot = stage1_boot_dir.join("zImage").is_file()
+                && stage1_boot_dir.join("board.dtb").is_file();
+            if store.has_valid_mzb1()
+                && has_stage1_slot_boot
+                && store.prepare_stage1_boot_custom(slot)?
+            {
+                return self.reboot_system();
+            }
+
             let slot_root = self.paths.data_dir.join(&meta.rootfs_dir);
             let boot_dir = if slot_root.join("cmu-boot.toml").is_file() {
                 slot_root
@@ -1470,10 +1993,23 @@ pub mod linux_stage2 {
             self.run_carrier(&args, false, "stage2-boot-installed")
         }
 
-        fn boot_stock_mazda_connect(&mut self) -> Result<(), String> {
+        fn boot_stock_mazda_connect(
+            &mut self,
+            store: &mut dyn BootControlStore,
+        ) -> Result<(), String> {
+            // When Stage 1 MZB1 is active, prefer clean 150 ms Stage 1 cold-boot into Stock!
+            if store.prepare_stage1_boot_stock()? {
+                return self.reboot_system();
+            }
+
             let zimg = self.paths.p3_dir.join(STAGE2_STOCK_ZIMAGE_REL);
             let initrd = self.paths.p3_dir.join(STAGE2_STOCK_INITRD_REL);
             if !zimg.is_file() || !initrd.is_file() {
+                // On a Bone-Stock car (first-time ConfirmInstall Cancel before any partitions exist),
+                // `/dev/ffx00` still holds untouched factory Stock Mazda Connect -> clean reboot!
+                if !Path::new("/dev/mmcblk0p3").exists() && !Path::new("/dev/mmcblk0p4").exists() {
+                    return self.reboot_system();
+                }
                 return Err(format!(
                     "Stage 2 factory Stock images missing ({}, {})",
                     zimg.display(),
@@ -1617,6 +2153,7 @@ mod tests {
             initramfs_sha256: Some("d".repeat(64)),
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            two_stage: None,
             rootfs_tar_sha256: Some("e".repeat(64)),
             cmdline: Some("console=ttymxc1,115200".to_string()),
             bundled_mzd_boot_sha256: None,
@@ -1814,13 +2351,21 @@ mod tests {
             self.restore_outcome.take().unwrap()
         }
 
-        fn boot_installed_slot(&mut self, slot: SlotId, meta: &SlotMetadata) -> Result<(), String> {
+        fn boot_installed_slot(
+            &mut self,
+            slot: SlotId,
+            meta: &SlotMetadata,
+            _store: &mut dyn BootControlStore,
+        ) -> Result<(), String> {
             self.actions_log
                 .push(format!("boot_installed:{}:{}", slot.as_str(), meta.os_name));
             self.boot_installed_result.clone()
         }
 
-        fn boot_stock_mazda_connect(&mut self) -> Result<(), String> {
+        fn boot_stock_mazda_connect(
+            &mut self,
+            _store: &mut dyn BootControlStore,
+        ) -> Result<(), String> {
             self.actions_log.push("boot_stock".to_string());
             self.boot_stock_result.clone()
         }
@@ -2148,5 +2693,92 @@ mod tests {
             }
             other => panic!("unexpected parsed variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn mzb1_boot_control_store_alternates_boot1_sectors_and_bridges_stage1_intents() {
+        let tmp = TempDir::new("mzb1-store");
+        let data_root = tmp.path().join("p4");
+        fs::create_dir_all(&data_root).unwrap();
+        let boot1 = tmp.path().join("boot1.img");
+        fs::write(&boot1, vec![0u8; 4 * 1024 * 1024]).unwrap();
+
+        // Seed boot-state.toml + MZB1 on boot1
+        let st = sample_installed_boot_state("Greenlight", "2.3.0", 0);
+        save_boot_state_atomic(&data_root.join(BOOT_STATE_REL_PATH), &st).unwrap();
+
+        let mut store =
+            Mzb1BootControlStore::new(&data_root, Some(boot1.clone()), None, true, false);
+        assert!(!store.has_valid_mzb1());
+
+        let mzb_init = Mzb1ControlBlock {
+            seq: 1,
+            active_slot: SlotId::A,
+            pending_slot: None,
+            default_os: DefaultOs::Custom,
+            next_action: Mzb1NextAction::BootMenu,
+            boot_attempts: 0,
+            max_attempts: 3,
+            stage2_part_num: 3,
+            os_part_num: 4,
+            p3_start_lba: 2_500_000,
+            p3_sectors: 32_768,
+            p4_start_lba: 2_532_768,
+            p4_sectors: 4_000_000,
+            ..Mzb1ControlBlock::default()
+        };
+        store
+            .write_mzb1_block(&mzb_init)
+            .expect("write initial MZB1");
+        assert!(store.has_valid_mzb1());
+
+        // ★ toggle persists atomically to opposite boot1 sector!
+        store
+            .save_default_os(DefaultOsChoice::Stock)
+            .expect("save ★ default Stock");
+        let arb = store.read_mzb1().unwrap().unwrap();
+        assert_eq!(arb.block.default_os, DefaultOs::Stock);
+        assert_eq!(arb.block.seq, 2);
+        assert_eq!(store.load().unwrap().unwrap().default_os, DefaultOs::Stock);
+
+        // When both MZB1=BootMenu and p4/mzd-boot/next-action=confirm-install exist,
+        // consume_next_action returns ConfirmInstall AND clears both!
+        fs::create_dir_all(data_root.join("mzd-boot")).unwrap();
+        fs::write(data_root.join(NEXT_ACTION_REL_PATH), "confirm-install\n").unwrap();
+        assert_eq!(
+            store.consume_next_action(),
+            Some(Stage2BootIntent::ConfirmInstall)
+        );
+        assert!(!data_root.join(NEXT_ACTION_REL_PATH).exists());
+        assert_eq!(
+            store.read_mzb1().unwrap().unwrap().block.next_action,
+            Mzb1NextAction::None
+        );
+
+        // prepare_stage1_boot_custom clears boot_attempts=0 & sets BootCustomOnce
+        assert!(store.prepare_stage1_boot_custom(SlotId::B).unwrap());
+        let arb_c = store.read_mzb1().unwrap().unwrap();
+        assert_eq!(arb_c.block.active_slot, SlotId::B);
+        assert_eq!(arb_c.block.boot_attempts, 0);
+        assert_eq!(arb_c.block.next_action, Mzb1NextAction::BootCustomOnce);
+
+        // prepare_stage1_boot_stock sets BootStock
+        assert!(store.prepare_stage1_boot_stock().unwrap());
+        assert_eq!(
+            store.read_mzb1().unwrap().unwrap().block.next_action,
+            Mzb1NextAction::BootStock
+        );
+
+        // parse_stage1_cmdline_rc detects strike exhaustion (rc=2)
+        assert_eq!(
+            parse_stage1_cmdline_rc("console=ttymxc1,115200 mzd_boot.stage1_rc=2"),
+            Some(2)
+        );
+        assert!(cmdline_indicates_stage1_recovery(
+            "rdinit=/mzd-boot mzd_boot.stage1_ver=1.0.0 mzd_boot.stage1_rc=2"
+        ));
+        assert!(!cmdline_indicates_stage1_recovery(
+            "rdinit=/mzd-boot mzd_boot.stage1_rc=0"
+        ));
     }
 }

@@ -239,6 +239,18 @@ impl ErrorScreenKind {
     }
 }
 
+/// Verified `#38` Stage 1 + `#37` Stage 2 two-stage bootloader payloads bundled on a USB stick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwoStageBundleInfo {
+    pub stage1_bin_path: PathBuf,
+    pub stage1_bin_sha256: String,
+    pub stage1_version: String,
+    pub stage2_overlay_path: PathBuf,
+    pub stage2_overlay_sha256: String,
+    pub slot_initramfs_path: Option<PathBuf>,
+    pub slot_initramfs_sha256: Option<String>,
+}
+
 /// Verified USB OS bundle currently plugged in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbBundleInfo {
@@ -257,13 +269,15 @@ pub struct UsbBundleInfo {
     /// flashed into `/dev/ffx00` during Path A installs when `initramfs` is a larger Live-USB `Try` payload.
     pub mzd_boot_initramfs_path: Option<PathBuf>,
     pub mzd_boot_initramfs_sha256: Option<String>,
+    /// Optional verified `#37 + #38` Two-Stage bootloader payloads (`stage1_bin` + `stage2_overlay`).
+    pub two_stage: Option<TwoStageBundleInfo>,
     /// Optional precomputed SHA-256 of `rootfs.tar` from `cmu-boot.toml` / `SHA256SUMS`.
     pub rootfs_tar_sha256: Option<String>,
     pub cmdline: Option<String>,
-    /// Deterministic `MZD_BOOT_SPLIT_V1` SHA-256 of the standalone `mzd-boot` payload bundled on
-    /// this USB stick (`None` if the bundle carries no standalone `mzd-boot` initramfs payload).
+    /// Deterministic SHA-256 of the standalone `mzd-boot` payload bundled on this USB stick
+    /// (Stage 1 `MZD1` SHA-256 for Two-Stage bundles, or `MZD_BOOT_SPLIT_V1` for legacy bundles).
     pub bundled_mzd_boot_sha256: Option<String>,
-    /// Optional short ASCII version of the bundled `mzd-boot` (e.g. `"0.5.0"`).
+    /// Optional short ASCII version of the bundled `mzd-boot` (e.g. `"1.0.0"`).
     pub bundled_mzd_boot_version: Option<String>,
 }
 
@@ -1507,6 +1521,7 @@ mod tests {
             initramfs_sha256: Some("11".repeat(32)),
             mzd_boot_initramfs_path: None,
             mzd_boot_initramfs_sha256: None,
+            two_stage: None,
             rootfs_tar_sha256: None,
             cmdline: None,
             bundled_mzd_boot_sha256: None,

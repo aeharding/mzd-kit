@@ -164,6 +164,14 @@ MAX_SUMS_BYTES = 1024 * 1024
 MAX_ARCHIVE_MEMBER_BYTES = 64 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024
 MAX_INITRAMFS_DEPTH = 4
+MZD1_MIN_BYTES = 0x200 + 64
+MZD1_MAX_BYTES = 256 * 1024
+MZD1_HDR_OFF = 0x40
+MZD1_HDR_LEN = 64
+MZD1_STUB_OFF = 0x80
+MZD1_ZIMAGE_MAGIC = 0x016F2818
+MAX_STAGE2_OVERLAY_BYTES = 12 * 1024 * 1024
+MAX_SLOT_INITRAMFS_BYTES = 64 * 1024 * 1024
 
 # Exact 178-char Kenatia zero-serial 74.00.324A+ jci-autoupdate trigger filename.
 V74_UP_TRIGGER = (
@@ -389,6 +397,9 @@ def parse_cmu_boot_toml(text):
         "dtb",
         "initramfs",
         "mzd_boot_initramfs",
+        "stage1_bin",
+        "stage2_overlay",
+        "slot_initramfs",
         "cmdline",
     ))
     allowed_sha = frozenset((
@@ -397,6 +408,9 @@ def parse_cmu_boot_toml(text):
         "dtb",
         "initramfs",
         "mzd_boot_initramfs",
+        "stage1_bin",
+        "stage2_overlay",
+        "slot_initramfs",
         "rootfs_tar",
         "rootfs_tar_sha256",
     ))
@@ -450,7 +464,16 @@ def parse_cmu_boot_toml(text):
                     s = trimmed_id
                 if key == "kexec_mode" and s not in ("staged", "direct"):
                     raise ValueError(f"line {line_no}: unsupported kexec_mode {s!r}")
-                if key in ("kernel", "dtb", "initramfs", "mzd_boot_initramfs", "kexec_module"):
+                if key in (
+                    "kernel",
+                    "dtb",
+                    "initramfs",
+                    "mzd_boot_initramfs",
+                    "kexec_module",
+                    "stage1_bin",
+                    "stage2_overlay",
+                    "slot_initramfs",
+                ):
                     perr = validate_rel_path(s)
                     if perr is not None:
                         raise ValueError(f"line {line_no}: invalid path for `{key}`: {perr}")
@@ -500,7 +523,16 @@ def parse_cmu_boot_toml(text):
             raise ValueError(f"missing required non-empty top-level key `{req}`")
 
     # Enforce 1:1 pairing between declared payload keys and [sha256] keys.
-    payload_keys = ("kernel", "dtb", "kexec_module", "initramfs", "mzd_boot_initramfs")
+    payload_keys = (
+        "kernel",
+        "dtb",
+        "kexec_module",
+        "initramfs",
+        "mzd_boot_initramfs",
+        "stage1_bin",
+        "stage2_overlay",
+        "slot_initramfs",
+    )
     for pk in payload_keys:
         has_path = pk in root_kv
         has_sha = pk in sha_kv
@@ -508,6 +540,10 @@ def parse_cmu_boot_toml(text):
             raise ValueError(f"declared payload `{pk}` missing [sha256].{pk} digest")
         if has_sha and not has_path:
             raise ValueError(f"orphan [sha256].{pk} digest with no top-level `{pk}` path")
+    if ("stage1_bin" in root_kv) != ("stage2_overlay" in root_kv):
+        raise ValueError(
+            "cmu-boot.toml must declare `stage1_bin` and `stage2_overlay` together"
+        )
 
     return root_kv, sha_kv, safety_kv
 
@@ -837,14 +873,12 @@ def parse_elf32_arm(data, label):
     }
 
 
-def verify_static_musl_arm_elf(path, label):
-    with open(path, "rb") as fh:
-        data = fh.read()
+def verify_static_musl_arm_elf_bytes(data, label):
     try:
         info = parse_elf32_arm(data, label)
     except ValueError as exc:
         fail(str(exc))
-        return
+        return False
     errs = []
     if info["pt_interp_count"] != 0:
         errs.append(f"PT_INTERP count={info['pt_interp_count']} (must be 0)")
@@ -858,11 +892,18 @@ def verify_static_musl_arm_elf(path, label):
         errs.append(f"forbidden 64-bit software atomic symbols: {info['atomic8_hits']}")
     if errs:
         fail(f"{label} failed stripped static ARMv7 musl ELF check: {'; '.join(errs)}")
-    else:
-        ok(
-            f"{label}: stripped static ARMv7 LE ELF verified "
-            f"({len(data)} B, 0 PT_INTERP, 0 DT_NEEDED, 0 .symtab/.debug_*, 0 __atomic_*_8)"
-        )
+        return False
+    ok(
+        f"{label}: stripped static ARMv7 LE ELF verified "
+        f"({len(data)} B, 0 PT_INTERP, 0 DT_NEEDED, 0 .symtab/.debug_*, 0 __atomic_*_8)"
+    )
+    return True
+
+
+def verify_static_musl_arm_elf(path, label):
+    with open(path, "rb") as fh:
+        data = fh.read()
+    return verify_static_musl_arm_elf_bytes(data, label)
 
 
 def normalize_archive_path(raw_name):
@@ -1375,6 +1416,149 @@ def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, allow_missing_zstd):
     return len(candidates), skipped
 
 
+def verify_mzd1_stage1_file(path, label):
+    """Exact 1:1 pure-Python verifier matching boot/crates/mzd-boot-layout/src/mzd1.rs."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(MZD1_MAX_BYTES + 1)
+    except OSError as exc:
+        fail(f"{label}: unreadable MZD1 image: {exc}")
+        return
+    n = len(data)
+    if n < MZD1_MIN_BYTES or n > MZD1_MAX_BYTES:
+        fail(f"{label}: MZD1 size {n} B outside [{MZD1_MIN_BYTES}, {MZD1_MAX_BYTES}]")
+        return
+    if (n % 4) != 0:
+        fail(f"{label}: MZD1 length {n} is not 4-byte aligned")
+        return
+    zmagic, zstart, zend = struct.unpack_from("<III", data, 0x24)
+    if zmagic != MZD1_ZIMAGE_MAGIC:
+        fail(f"{label}: bad ARM32 zImage magic 0x{zmagic:08x} at 0x24")
+        return
+    if zstart != 0 or zend != n:
+        fail(f"{label}: ARM32 zImage bounds [{zstart}..{zend}) do not match file length {n}")
+        return
+    hdr = data[MZD1_HDR_OFF : MZD1_HDR_OFF + MZD1_HDR_LEN]
+    if hdr[:4] != b"MZD1":
+        fail(f"{label}: bad MZD1 magic at 0x40: {hdr[:4]!r}")
+        return
+    abi_ver, hdr_len, ver_maj, ver_min, ver_pat, _backend, _caps, payload_len, payload_crc = (
+        struct.unpack_from("<HHHHHHIII", hdr, 4)
+    )
+    hdr_crc = struct.unpack_from("<I", hdr, 60)[0]
+    if hdr_len != MZD1_HDR_LEN:
+        fail(f"{label}: MZD1 bad hdr_len={hdr_len} (expected {MZD1_HDR_LEN})")
+        return
+    if abi_ver == 0:
+        fail(f"{label}: MZD1 invalid abi_ver=0")
+        return
+    if payload_len != n:
+        fail(f"{label}: MZD1 payload_len={payload_len} != image length {n}")
+        return
+    calc_hdr_crc = zlib.crc32(hdr[:60]) & 0xFFFFFFFF
+    if calc_hdr_crc != hdr_crc:
+        fail(f"{label}: MZD1 hdr_crc32 mismatch (expected 0x{calc_hdr_crc:08x}, got 0x{hdr_crc:08x})")
+        return
+    calc_payload_crc = zlib.crc32(data[MZD1_STUB_OFF:]) & 0xFFFFFFFF
+    if calc_payload_crc != payload_crc:
+        fail(
+            f"{label}: MZD1 payload_crc32 mismatch "
+            f"(expected 0x{calc_payload_crc:08x}, got 0x{payload_crc:08x})"
+        )
+        return
+    ok(
+        f"{label}: valid MZD1 Stage 1 v{ver_maj}.{ver_min}.{ver_pat} "
+        f"(abi={abi_ver}, {n} B, header+payload CRC-32 verified)"
+    )
+
+
+def verify_stage2_overlay_file(path, label):
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_STAGE2_OVERLAY_BYTES + 1)
+    except OSError as exc:
+        fail(f"{label}: unreadable stage2_overlay: {exc}")
+        return
+    sz = len(raw)
+    if sz < 16 or sz > MAX_STAGE2_OVERLAY_BYTES:
+        fail(f"{label}: stage2_overlay size {sz} B outside [16, {MAX_STAGE2_OVERLAY_BYTES}]")
+        return
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            cpio_bytes = decomp.decompress(raw, MAX_DECOMPRESSED_BYTES + 1)
+            cpio_bytes += decomp.flush()
+            if not decomp.eof:
+                raise ValueError("truncated gzip member")
+            if len(cpio_bytes) > MAX_DECOMPRESSED_BYTES:
+                raise ValueError("decompressed stage2_overlay exceeds cap")
+        except (zlib.error, ValueError) as exc:
+            fail(f"{label}: stage2_overlay gzip decompression failed: {exc}")
+            return
+    elif raw[:6] in (b"070701", b"070702"):
+        cpio_bytes = raw
+    else:
+        fail(f"{label}: stage2_overlay must be gzip or SVR4 newc CPIO (bad magic {raw[:6]!r})")
+        return
+
+    files_map = {}
+    symlinks_map = {}
+    try:
+        parse_newc_cpio_member(
+            cpio_bytes,
+            0,
+            files_map,
+            symlinks_map,
+            label,
+            extra_targets=frozenset(("mzd-boot", "bin/mzd-carrier")),
+        )
+    except ValueError as exc:
+        fail(str(exc))
+        return
+
+    if "mzd-boot" in symlinks_map:
+        fail(f"{label}:/mzd-boot must be a regular static ARMv7 musl ELF, not a symlink")
+        return
+    if "mzd-boot" not in files_map:
+        fail(f"{label}: stage2_overlay missing required `/mzd-boot` PID-1 binary")
+        return
+    if not verify_static_musl_arm_elf_bytes(files_map["mzd-boot"], f"{label}:/mzd-boot"):
+        return
+    if "bin/mzd-carrier" in symlinks_map:
+        fail(f"{label}:/bin/mzd-carrier must be a regular static ARMv7 musl ELF, not a symlink")
+        return
+    if "bin/mzd-carrier" in files_map:
+        if not verify_static_musl_arm_elf_bytes(
+            files_map["bin/mzd-carrier"], f"{label}:/bin/mzd-carrier"
+        ):
+            return
+    ok(f"{label}: verified Stage 2 overlay ({sz} B <= 12 MiB, /mzd-boot static musl verified)")
+
+
+def verify_slot_initramfs_file(path, label):
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+            fh.seek(0, os.SEEK_END)
+            sz = fh.tell()
+    except OSError as exc:
+        fail(f"{label}: unreadable slot_initramfs: {exc}")
+        return
+    if sz < 16 or sz > MAX_SLOT_INITRAMFS_BYTES:
+        fail(f"{label}: slot_initramfs size {sz} B outside [16, {MAX_SLOT_INITRAMFS_BYTES}]")
+        return
+    valid_magic = (
+        head[:4] == b"\x28\xb5\x2f\xfd"
+        or head[:2] == b"\x1f\x8b"
+        or head[:6] == b"\xfd7zXZ\x00"
+        or head[:6] in (b"070701", b"070702")
+    )
+    if not valid_magic:
+        fail(f"{label}: slot_initramfs bad archive magic {head[:6]!r}")
+        return
+    ok(f"{label}: verified Stage 1 slot_initramfs ({sz} B, valid archive magic)")
+
+
 def main():
     usb_dir = sys.argv[1]
     allow_bench = sys.argv[2] == "1"
@@ -1421,7 +1605,16 @@ def main():
                 f"cmu-boot.toml schema=1 valid "
                 f"(name={root_kv.get('name', '<unnamed>')!r}, board={root_kv['board']!r})"
             )
-            for pkey in ("kernel", "dtb", "kexec_module", "initramfs", "mzd_boot_initramfs"):
+            for pkey in (
+                "kernel",
+                "dtb",
+                "kexec_module",
+                "initramfs",
+                "mzd_boot_initramfs",
+                "stage1_bin",
+                "stage2_overlay",
+                "slot_initramfs",
+            ):
                 if pkey not in root_kv:
                     continue
                 prel = root_kv[pkey]
@@ -1440,6 +1633,12 @@ def main():
                     if pkey == "dtb":
                         dtb_full_path = pfull
                     ok(f"manifest `{pkey}` ({prel}): {psz} B, SHA-256 verified")
+                    if pkey == "stage1_bin":
+                        verify_mzd1_stage1_file(pfull, prel)
+                    elif pkey == "stage2_overlay":
+                        verify_stage2_overlay_file(pfull, prel)
+                    elif pkey == "slot_initramfs":
+                        verify_slot_initramfs_file(pfull, prel)
 
     sums_path, _sums_st, sums_err = resolve_no_symlink(usb_dir, "SHA256SUMS")
     root_sums = {}
@@ -1470,7 +1669,16 @@ def main():
                 ok(f"SHA256SUMS: all {verified_count}/{len(root_sums)} entries verified")
 
             # Cross-check that every declared manifest payload is also covered by SHA256SUMS.
-            for pkey in ("kernel", "dtb", "kexec_module", "initramfs", "mzd_boot_initramfs"):
+            for pkey in (
+                "kernel",
+                "dtb",
+                "kexec_module",
+                "initramfs",
+                "mzd_boot_initramfs",
+                "stage1_bin",
+                "stage2_overlay",
+                "slot_initramfs",
+            ):
                 if pkey in root_kv:
                     prel = root_kv[pkey]
                     if prel not in root_sums:
@@ -1682,10 +1890,12 @@ def main():
                 fail(f"{rf_rel}: {rferr}")
                 reported_rootfs_errors.add(rf_rel)
 
-    # Collect declared initramfs plus any guest-initramfs*.cpio* at root or boot/
+    # Collect declared initramfs / slot_initramfs plus any guest-initramfs*.cpio* at root or boot/
     ir_rels = []
     if "initramfs" in root_kv:
         ir_rels.append(root_kv["initramfs"])
+    if "slot_initramfs" in root_kv and root_kv["slot_initramfs"] not in ir_rels:
+        ir_rels.append(root_kv["slot_initramfs"])
     for base_sub in ("", "boot"):
         scan_dir = usb_dir if not base_sub else os.path.join(usb_dir, base_sub)
         if os.path.isdir(scan_dir) and not os.path.islink(scan_dir):
@@ -1714,10 +1924,36 @@ def main():
             ok("No cprxd binary present in rootfs.tar or initramfs archives (non-CarPlay OS; N/A)")
 
     # ------------------------------------------------------------------
-    # 6. Split-TOOB safe IBC /dev/ffx00 size cap
+    # 6. /dev/ffx00 size cap (Two-Stage Stage 1 MZD1 or Legacy Split-TOOB)
     # ------------------------------------------------------------------
-    print("\n[6/6] Split-TOOB safe IBC /dev/ffx00 size cap")
-    if "kernel" in payload_sizes and "dtb" in payload_sizes:
+    print("\n[6/6] /dev/ffx00 size cap (Two-Stage Stage 1 / Split-TOOB)")
+    if "stage1_bin" in payload_sizes and "stage2_overlay" in payload_sizes:
+        s1_sz = payload_sizes["stage1_bin"]
+        ov_sz = payload_sizes["stage2_overlay"]
+        ok(
+            f"Two-Stage #37/#38 active: Stage 1 ({s1_sz} B <= {MZD1_MAX_BYTES} B in /dev/ffx00) + "
+            f"Stage 2 overlay ({ov_sz} B <= {MAX_STAGE2_OVERLAY_BYTES} B on 16 MiB p3)"
+        )
+        # If legacy mzd_boot_initramfs is ALSO declared on the same stick, verify Split-TOOB cap too.
+        if "mzd_boot_initramfs" in payload_sizes and "kernel" in payload_sizes and "dtb" in payload_sizes:
+            type0_bytes = payload_sizes["kernel"] + payload_sizes["dtb"]
+            combined = type0_bytes + payload_sizes["mzd_boot_initramfs"]
+            if type0_bytes > SPLIT_KERNEL_MAX_BYTES:
+                fail(
+                    f"zImage+DTB ({type0_bytes} B) exceeds Split-TOOB type=0 ceiling "
+                    f"({SPLIT_KERNEL_MAX_BYTES} B = 7.96875 MiB)"
+                )
+            elif combined > SPLIT_TOOB_SAFE_IBC_CAP_BYTES:
+                fail(
+                    f"zImage+DTB+mzd_boot_initramfs ({combined} B) exceeds "
+                    f"SPLIT_TOOB_SAFE_IBC_CAP_BYTES ({SPLIT_TOOB_SAFE_IBC_CAP_BYTES} B)"
+                )
+            else:
+                ok(
+                    f"Legacy fallback Split-TOOB zImage+DTB+mzd_boot_initramfs = {combined} B "
+                    f"(<= 17.808 MiB safe IBC cap)"
+                )
+    elif "kernel" in payload_sizes and "dtb" in payload_sizes:
         type0_bytes = payload_sizes["kernel"] + payload_sizes["dtb"]
         # mzd-boot installs `mzd_boot_initramfs` into /dev/ffx00 when declared, falling back
         # to `initramfs` when omitted (boot/crates/mzd-boot-cli/src/main.rs).

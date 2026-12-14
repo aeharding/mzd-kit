@@ -3084,5 +3084,168 @@ NODE_EOF
 fi
 
 echo ""
+echo "[9d] Direct Bone-Stock -> Pure-Stock-3.0.35 Stage 2 handoff (#37 + #38)"
+
+S2D_USB="$TMP_ROOT/s2-direct-usb"
+S2D_LOG="$TMP_ROOT/s2-direct-carrier.log"
+S2D_FFX="$TMP_ROOT/s2-direct-ffx00.img"
+S2D_FFX_NONSTOCK="$TMP_ROOT/s2-direct-ffx00-nonstock.img"
+S2D_S0_GOOD="$TMP_ROOT/s2-direct-factory-s0.bin"
+mkdir -p "$S2D_USB/boot"
+printf 'FAKE_KO_BYTES_FOR_DIRECT_STAGE2\n' > "$S2D_USB/boot/oc_kexec_jump.ko"
+printf 'FAKE_STAGE1_BIN\n' > "$S2D_USB/boot/mzd-stage1.bin"
+printf '070701FAKE_STAGE2_OVERLAY\n' > "$S2D_USB/boot/stage2-overlay.cpio"
+S2D_KO_SHA=$(shasum -a 256 "$S2D_USB/boot/oc_kexec_jump.ko" 2>/dev/null | awk '{print $1}' || sha256sum "$S2D_USB/boot/oc_kexec_jump.ko" | awk '{print $1}')
+S2D_S1_SHA=$(shasum -a 256 "$S2D_USB/boot/mzd-stage1.bin" 2>/dev/null | awk '{print $1}' || sha256sum "$S2D_USB/boot/mzd-stage1.bin" | awk '{print $1}')
+S2D_OV_SHA=$(shasum -a 256 "$S2D_USB/boot/stage2-overlay.cpio" 2>/dev/null | awk '{print $1}' || sha256sum "$S2D_USB/boot/stage2-overlay.cpio" | awk '{print $1}')
+cat > "$S2D_USB/cmu-boot.toml" << EOF
+schema = 1
+name = "Greenlight"
+version = "0.5.0"
+kernel = "boot/zImage"
+dtb = "boot/board.dtb"
+initramfs = "boot/initramfs.cpio.zst"
+kexec_module = "boot/oc_kexec_jump.ko"
+stage1_bin = "boot/mzd-stage1.bin"
+stage2_overlay = "boot/stage2-overlay.cpio"
+cmdline = "mzd.direct_ibc=1"
+
+[sha256]
+kernel = "$(printf 'a%.0s' $(seq 1 64))"
+dtb = "$(printf 'b%.0s' $(seq 1 64))"
+initramfs = "$(printf 'c%.0s' $(seq 1 64))"
+kexec_module = "${S2D_KO_SHA}"
+stage1_bin = "${S2D_S1_SHA}"
+stage2_overlay = "${S2D_OV_SHA}"
+EOF
+
+cat > "$S2D_USB/mzd-carrier" << EOF
+#!/bin/sh
+if [ "\$1" = "verify" ]; then
+    echo "CARRIER_VERIFY_OK"
+    exit 0
+fi
+printf '%s\n' "\$*" >> "$S2D_LOG"
+exit 0
+EOF
+chmod 755 "$S2D_USB/mzd-carrier"
+
+# Build synthetic 512 B Stock TOOB sector 0 (entry 0: type=0, esz=20, start=1, nsec=100) + non-Stock sector 0 (start=8208)
+python3 - "$S2D_FFX" "$S2D_FFX_NONSTOCK" "$S2D_S0_GOOD" << 'PY_S2D'
+import struct, sys
+s0 = bytearray(512)
+struct.pack_into("<II", s0, 0, 0x424F4F54, 1)
+struct.pack_into("<IIIII", s0, 0x40, 0, 20, 4096, 1, 100)
+with open(sys.argv[3], "wb") as f:
+    f.write(s0)
+with open(sys.argv[1], "wb") as f:
+    f.write(s0 + b"\x00" * 4096)
+
+ns0 = bytearray(512)
+struct.pack_into("<II", ns0, 0, 0x424F4F54, 1)
+struct.pack_into("<IIIII", ns0, 0x40, 0, 20, 4096, 8208, 100)
+with open(sys.argv[2], "wb") as f:
+    f.write(ns0 + b"\x00" * 4096)
+PY_S2D
+
+# 9d-1: Fresh Install on Two-Stage stick -> 1-hop `kexec-stock --via-kexec-module --stage2-overlay --initial-screen confirm-install`, ZERO MZD_RECOVERY USB writes!
+: > "$S2D_LOG"
+OUT_S2D_IN=$(
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$S2D_FFX" \
+    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
+    sh "$OEM_SH" \
+        --usb-dir "$S2D_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+S2D_CALL=$(cat "$S2D_LOG")
+assert_contains "$OUT_S2D_IN" "OEM_STAGE2_DIRECT_EXEC: mode=confirm-install" "Direct Stage 2 Install: routes straight to Stock 3.0.35 Stage 2 (zero Linux 7 hop)"
+assert_contains "$OUT_S2D_IN" "OEM_PROMPT_DONE: action=install mode=stage2-direct status=ok writes=0" "Direct Stage 2 Install: completes with 0 car writes"
+assert_contains "$S2D_CALL" "kexec-stock --ffx00-image " "Direct Stage 2 Install: invokes mzd-carrier kexec-stock"
+assert_contains "$S2D_CALL" "--via-kexec-module " "Direct Stage 2 Install: passes RAM-staged oc_kexec_jump.ko"
+assert_contains "$S2D_CALL" "--stage2-overlay " "Direct Stage 2 Install: passes RAM-staged stage2-overlay"
+assert_contains "$S2D_CALL" "--expected-stage2-overlay-sha256 ${S2D_OV_SHA}" "Direct Stage 2 Install: pins stage2-overlay SHA-256"
+assert_contains "$S2D_CALL" "--initial-screen confirm-install" "Direct Stage 2 Install: opens confirm-install directly"
+assert_eq "$([ -d "$S2D_USB/MZD_RECOVERY" ] && echo 1 || echo 0)" "0" "Direct Stage 2 Install: writes ZERO MZD_RECOVERY files to USB before user confirms!"
+
+# 9d-2: Non-Stock /dev/ffx00 without factory Sector 0 backup fails closed (zero kexec)!
+: > "$S2D_LOG"
+S2D_NS_RC=0
+OUT_S2D_NS=$(
+    MZD_OEM_MOCK_CHOICE=install \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$S2D_FFX_NONSTOCK" \
+    MZD_OEM_BOOT1_TARGET="/nonexistent-boot1" \
+    sh "$OEM_SH" \
+        --usb-dir "$S2D_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+) || S2D_NS_RC=$?
+assert_eq "$([ "$S2D_NS_RC" -ne 0 ] && echo 1 || echo 0)" "1" "Direct Stage 2 Install: non-Stock ffx00 without factory Sector 0 fails closed"
+assert_contains "$OUT_S2D_NS" "OEM_STAGE2_DIRECT_ABORT: missing_factory_sector0_for_non_stock_ffx00" "Direct Stage 2 Install: emits explicit missing_factory_sector0 abort"
+assert_eq "$(wc -l < "$S2D_LOG" | tr -d ' \t\r\n')" "0" "Direct Stage 2 Install: fail-closed non-Stock never executes kexec"
+
+# 9d-3: Resume Install & Resume Uninstall on Two-Stage stick (even WITHOUT loose option-a2-ffx00 on USB!) -> 1-hop direct Stage 2!
+mkdir -p "$S2D_USB/MZD_RECOVERY"
+cp -f "$S2D_S0_GOOD" "$S2D_USB/MZD_RECOVERY/ffx00-sector0.bin"
+cat > "$S2D_USB/MZD_RECOVERY/journal.toml" << 'EOF'
+schema = 1
+operation = "uninstall"
+stage = "uninstall_mbr_restored"
+os_name = "Greenlight"
+EOF
+: > "$S2D_LOG"
+OUT_S2D_RES_UN=$(
+    MZD_OEM_MOCK_CHOICE=resume \
+    MZD_OEM_PID1_HANDOFF=1 \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$S2D_FFX_NONSTOCK" \
+    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
+    MZD_OEM_MBR_TARGET="$P4_MBR_IMG" \
+    MZD_OEM_P1_DIR="$P4_P1_DIR" \
+    MZD_OEM_P3_DIR="$P4_P3_DIR" \
+    sh "$OEM_SH" \
+        --usb-dir "$S2D_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+S2D_RES_UN_CALL=$(cat "$S2D_LOG")
+assert_contains "$OUT_S2D_RES_UN" "OEM_PROMPT_DONE: action=resume op=uninstall mode=stage2-direct status=ok" "Direct Stage 2 Resume Uninstall: succeeds without loose option-a2-ffx00 and splices factory Sector 0"
+assert_contains "$S2D_RES_UN_CALL" "--stage2-action path-a-uninstall" "Direct Stage 2 Resume Uninstall: routes directly to PID-1 path-a-uninstall (zero Linux 7 hop)"
+assert_eq "$([ -e "$S2D_USB/MZD_RECOVERY/pending-pid1.env" ] && echo 1 || echo 0)" "0" "Direct Stage 2 Resume Uninstall: never writes legacy pending-pid1.env"
+
+cat > "$S2D_USB/MZD_RECOVERY/journal.toml" << 'EOF'
+schema = 1
+operation = "install"
+stage = "install_p3_populated"
+os_name = "Greenlight"
+EOF
+: > "$S2D_LOG"
+OUT_S2D_RES_IN=$(
+    MZD_OEM_MOCK_CHOICE=resume \
+    MZD_OEM_PID1_HANDOFF=1 \
+    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
+    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
+    MZD_OEM_FFX00_TARGET="$S2D_FFX" \
+    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
+    MZD_OEM_MBR_TARGET="$P4_MBR_IMG" \
+    MZD_OEM_P1_DIR="$P4_P1_DIR" \
+    MZD_OEM_P3_DIR="$P4_P3_DIR" \
+    sh "$OEM_SH" \
+        --usb-dir "$S2D_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+S2D_RES_IN_CALL=$(cat "$S2D_LOG")
+assert_contains "$OUT_S2D_RES_IN" "OEM_PROMPT_DONE: action=resume op=install mode=stage2-direct status=ok" "Direct Stage 2 Resume Install: routes straight to Stage 2 confirm-install"
+assert_contains "$S2D_RES_IN_CALL" "--initial-screen confirm-install" "Direct Stage 2 Resume Install: passes --initial-screen confirm-install"
+assert_eq "$([ -e "$S2D_USB/MZD_RECOVERY/pending-pid1.env" ] && echo 1 || echo 0)" "0" "Direct Stage 2 Resume Install: never writes legacy pending-pid1.env"
+
+echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 [ "$FAIL_COUNT" -eq 0 ]

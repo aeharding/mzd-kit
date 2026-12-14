@@ -32,6 +32,10 @@ pub const MAX_KERNEL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_DTB_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum `initramfs.cpio.gz` / `initramfs.cpio.xz` size (256 MiB).
 pub const MAX_INITRAMFS_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum `#38` Stage 1 bare-metal SPL size (256 KiB).
+pub const MAX_STAGE1_BIN_BYTES: u64 = 256 * 1024;
+/// Maximum `#37` Stock-`3.0.35` Stage 2 overlay size (12 MiB).
+pub const MAX_STAGE2_OVERLAY_BYTES: u64 = 12 * 1024 * 1024;
 
 /// ELF magic (`\x7fELF`) required at offset 0 for `kexec_module` (`oc_kexec.ko`).
 pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -88,7 +92,37 @@ pub fn validate_payload_magic(
                 })
             }
         }
-        PayloadKind::Initramfs | PayloadKind::MzdBootInitramfs => Ok(()),
+        PayloadKind::Stage1Bin => {
+            let is_arm_zimage = header.len() >= ARM_ZIMAGE_MAGIC_OFFSET + 4
+                && header[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4]
+                    == ARM_ZIMAGE_MAGIC_LE;
+            if is_arm_zimage {
+                Ok(())
+            } else {
+                Err(VerifyError::InvalidMagic {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                    expected: "Stage 1 ARM zImage header (0x016f2818 @ 0x24)",
+                })
+            }
+        }
+        PayloadKind::Stage2Overlay => {
+            let is_gzip = header.len() >= 2 && header[0] == 0x1f && header[1] == 0x8b;
+            let is_cpio =
+                header.len() >= 6 && (&header[..6] == b"070701" || &header[..6] == b"070702");
+            if is_gzip || is_cpio {
+                Ok(())
+            } else {
+                Err(VerifyError::InvalidMagic {
+                    kind,
+                    rel_path: rel.as_str().to_string(),
+                    expected: "gzip (1f 8b) or newc CPIO (070701/070702)",
+                })
+            }
+        }
+        PayloadKind::Initramfs | PayloadKind::MzdBootInitramfs | PayloadKind::SlotInitramfs => {
+            Ok(())
+        }
     }
 }
 
@@ -127,7 +161,11 @@ pub fn max_bytes_for_manifest_payload(kind: PayloadKind, _mode: KexecMode) -> u6
         PayloadKind::KexecModule => MAX_STAGED_JUMP_MODULE_BYTES,
         PayloadKind::Kernel => MAX_KERNEL_BYTES,
         PayloadKind::Dtb => MAX_DTB_BYTES,
-        PayloadKind::Initramfs | PayloadKind::MzdBootInitramfs => MAX_INITRAMFS_BYTES,
+        PayloadKind::Stage1Bin => MAX_STAGE1_BIN_BYTES,
+        PayloadKind::Stage2Overlay => MAX_STAGE2_OVERLAY_BYTES,
+        PayloadKind::Initramfs | PayloadKind::MzdBootInitramfs | PayloadKind::SlotInitramfs => {
+            MAX_INITRAMFS_BYTES
+        }
     }
 }
 
@@ -585,9 +623,15 @@ pub fn verify_and_load_boot_payloads(
             });
         }
 
-        // `mzd_boot_initramfs` is for Path A `/dev/ffx00` flashing (not `GLK2` Live-USB Try):
-        // stream-verify its SHA-256 in a 64 KiB heap buffer without retaining multi-MiB RAM!
-        if kind == PayloadKind::MzdBootInitramfs {
+        // Install/Two-Stage-only payloads are not loaded into `GLK2` Live-USB Try RAM:
+        // stream-verify their SHA-256 & header magic in a 64 KiB heap buffer!
+        if matches!(
+            kind,
+            PayloadKind::MzdBootInitramfs
+                | PayloadKind::Stage1Bin
+                | PayloadKind::Stage2Overlay
+                | PayloadKind::SlotInitramfs
+        ) {
             let mut bounded = file.take(limit + 1);
             let (actual, size_bytes, header, header_len) = hash_reader_with_header(&mut bounded)
                 .map_err(|e| VerifyError::Io {
@@ -678,7 +722,10 @@ pub fn verify_and_load_boot_payloads(
                 initramfs_path = Some(resolved.clone());
                 initramfs_bytes = Some(buf);
             }
-            PayloadKind::MzdBootInitramfs => unreachable!("handled via streaming path above"),
+            PayloadKind::MzdBootInitramfs
+            | PayloadKind::Stage1Bin
+            | PayloadKind::Stage2Overlay
+            | PayloadKind::SlotInitramfs => unreachable!("handled via streaming path above"),
         }
 
         total_bytes = total_bytes.saturating_add(size_bytes);

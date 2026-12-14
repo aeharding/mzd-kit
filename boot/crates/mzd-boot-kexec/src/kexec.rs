@@ -1267,6 +1267,18 @@ fn trigger_stock_escape(
 
 /// Maximum bounded size for an optional Stock 3.0.35 `kexec_module` (`.ko`, 16 MiB).
 const MAX_KEXEC_MODULE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STAGE2_OVERLAY_BYTES: u64 = 12 * 1024 * 1024;
+
+/// Validate gzip (`1f 8b`), zstd (`28 b5 2f fd`), or SVR4 newc/crc CPIO (`070701`/`070702`) magic.
+fn has_valid_initramfs_magic(buf: &[u8], allow_zstd: bool) -> bool {
+    if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b {
+        return true;
+    }
+    if allow_zstd && buf.len() >= 4 && buf[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        return true;
+    }
+    buf.len() >= 6 && (&buf[..6] == b"070701" || &buf[..6] == b"070702")
+}
 
 /// Verified read-only summary of an OS-agnostic `cmu-boot.toml` bundle directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1293,6 +1305,16 @@ pub struct VerifiedBundleReport {
     pub mzd_boot_initramfs_path: Option<PathBuf>,
     pub mzd_boot_initramfs_bytes: Option<usize>,
     pub mzd_boot_initramfs_sha256: Option<String>,
+    pub stage1_bin_path: Option<PathBuf>,
+    pub stage1_bin_bytes: Option<usize>,
+    pub stage1_bin_sha256: Option<String>,
+    pub stage1_version: Option<String>,
+    pub stage2_overlay_path: Option<PathBuf>,
+    pub stage2_overlay_bytes: Option<usize>,
+    pub stage2_overlay_sha256: Option<String>,
+    pub slot_initramfs_path: Option<PathBuf>,
+    pub slot_initramfs_bytes: Option<usize>,
+    pub slot_initramfs_sha256: Option<String>,
     pub mzd_boot_version: Option<String>,
     pub mzd_boot_payload_sha256: Option<String>,
     pub rootfs_tar_sha256: Option<String>,
@@ -1470,33 +1492,111 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
         _ => (None, None, None),
     };
 
-    // Fingerprint the standalone `mzd-boot` initramfs destined for `/dev/ffx00` (preferring
-    // dedicated `mzd_boot_initramfs`, falling back to `initramfs` when omitted).
-    let mzd_boot_payload_sha256 = mb_initramfs_buf
-        .as_deref()
-        .or(initramfs_buf.as_deref())
-        .and_then(|ir_bytes| {
-            let eff_cmdline = ensure_internal_fastboot_cmdline(manifest.cmdline.as_deref());
-            splice_zimage_with_dtb(&kernel, &dtb).ok().map(|spliced| {
-                compute_mzd_boot_payload_sha256_bytes(&spliced.bytes, ir_bytes, &eff_cmdline)
-                    .to_hex()
+    let (stage1_bin_bytes, stage1_bin_sha256, stage1_version) =
+        match (&manifest.stage1_bin, &manifest.stage1_bin_sha256) {
+            (Some(rel), Some(expected)) => {
+                let buf = read_artifact_under_root(
+                    boot_dir,
+                    rel,
+                    mzd_boot_layout::mzd1::MZD1_MAX_BYTES as u64,
+                )?;
+                let actual_s1 = Sha256::hash_bytes(&buf);
+                if actual_s1 != *expected {
+                    return Err(KexecError::IntegrityMismatch(format!(
+                        "stage1_bin SHA-256 mismatch: got {actual_s1}, expected {expected}"
+                    )));
+                }
+                let hdr = mzd_boot_layout::mzd1::parse_and_verify_mzd1(&buf).map_err(|e| {
+                    KexecError::InvalidInput(format!("stage1_bin MZD1 verification failed: {e}"))
+                })?;
+                (
+                    Some(buf.len()),
+                    Some(actual_s1.to_hex()),
+                    Some(hdr.semver_string()),
+                )
+            }
+            _ => (None, None, None),
+        };
+
+    let (stage2_overlay_bytes, stage2_overlay_sha256) = match (
+        &manifest.stage2_overlay,
+        &manifest.stage2_overlay_sha256,
+    ) {
+        (Some(rel), Some(expected)) => {
+            let buf = read_artifact_under_root(boot_dir, rel, MAX_STAGE2_OVERLAY_BYTES)?;
+            let actual_ov = Sha256::hash_bytes(&buf);
+            if actual_ov != *expected {
+                return Err(KexecError::IntegrityMismatch(format!(
+                    "stage2_overlay SHA-256 mismatch: got {actual_ov}, expected {expected}"
+                )));
+            }
+            if !has_valid_initramfs_magic(&buf, false) {
+                return Err(KexecError::InvalidInput(format!(
+                    "stage2_overlay {} must be gzip or uncompressed newc CPIO (Stock 3.0.35 compatible)",
+                    rel.display()
+                )));
+            }
+            (Some(buf.len()), Some(actual_ov.to_hex()))
+        }
+        _ => (None, None),
+    };
+
+    let (slot_initramfs_bytes, slot_initramfs_sha256) =
+        match (&manifest.slot_initramfs, &manifest.slot_initramfs_sha256) {
+            (Some(rel), Some(expected)) => {
+                let buf = read_artifact_under_root(boot_dir, rel, MAX_LINUX_INITRD_BYTES as u64)?;
+                let actual_si = Sha256::hash_bytes(&buf);
+                if actual_si != *expected {
+                    return Err(KexecError::IntegrityMismatch(format!(
+                        "slot_initramfs SHA-256 mismatch: got {actual_si}, expected {expected}"
+                    )));
+                }
+                if !has_valid_initramfs_magic(&buf, true) {
+                    return Err(KexecError::InvalidInput(format!(
+                        "slot_initramfs {} missing zstd/gzip/newc CPIO magic",
+                        rel.display()
+                    )));
+                }
+                (Some(buf.len()), Some(actual_si.to_hex()))
+            }
+            _ => (None, None),
+        };
+
+    // Fingerprint the standalone `mzd-boot` payload destined for `/dev/ffx00`:
+    // For Two-Stage bundles (`stage1_bin` present), use the verified Stage 1 `MZD1` SHA-256;
+    // for legacy Split-TOOB bundles, hash `zImage+DTB || initramfs || cmdline`.
+    let mzd_boot_payload_sha256 = if stage1_bin_sha256.is_some() {
+        stage1_bin_sha256.clone()
+    } else {
+        mb_initramfs_buf
+            .as_deref()
+            .or(initramfs_buf.as_deref())
+            .and_then(|ir_bytes| {
+                let eff_cmdline = ensure_internal_fastboot_cmdline(manifest.cmdline.as_deref());
+                splice_zimage_with_dtb(&kernel, &dtb).ok().map(|spliced| {
+                    compute_mzd_boot_payload_sha256_bytes(&spliced.bytes, ir_bytes, &eff_cmdline)
+                        .to_hex()
+                })
             })
-        });
+    };
 
     let display_name = manifest.display_name();
-    let mzd_boot_version = manifest.mzd_boot_version.or_else(|| {
-        let ver_path = Path::new("mzd-boot-version");
-        let raw = read_artifact_under_root(boot_dir, ver_path, 64).ok()?;
-        let s = std::str::from_utf8(&raw).ok()?.trim();
-        if !s.is_empty()
-            && s.len() <= crate::manifest::MAX_VERSION_BYTES
-            && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
-        {
-            Some(s.to_string())
-        } else {
-            None
-        }
-    });
+    let mzd_boot_version = stage1_version
+        .clone()
+        .or(manifest.mzd_boot_version)
+        .or_else(|| {
+            let ver_path = Path::new("mzd-boot-version");
+            let raw = read_artifact_under_root(boot_dir, ver_path, 64).ok()?;
+            let s = std::str::from_utf8(&raw).ok()?.trim();
+            if !s.is_empty()
+                && s.len() <= crate::manifest::MAX_VERSION_BYTES
+                && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            {
+                Some(s.to_string())
+            } else {
+                None
+            }
+        });
 
     let rootfs_tar_sha256 = manifest.rootfs_tar_sha256.map(|d| d.to_hex()).or_else(|| {
         lookup_bundle_sha256sums_entry(boot_dir, "rootfs.tar")
@@ -1526,6 +1626,16 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
         mzd_boot_initramfs_path: manifest.mzd_boot_initramfs,
         mzd_boot_initramfs_bytes,
         mzd_boot_initramfs_sha256,
+        stage1_bin_path: manifest.stage1_bin,
+        stage1_bin_bytes,
+        stage1_bin_sha256,
+        stage1_version,
+        stage2_overlay_path: manifest.stage2_overlay,
+        stage2_overlay_bytes,
+        stage2_overlay_sha256,
+        slot_initramfs_path: manifest.slot_initramfs,
+        slot_initramfs_bytes,
+        slot_initramfs_sha256,
         mzd_boot_version,
         mzd_boot_payload_sha256,
         rootfs_tar_sha256,

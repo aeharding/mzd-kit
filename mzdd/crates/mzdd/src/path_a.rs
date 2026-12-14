@@ -211,6 +211,8 @@ pub(crate) fn wait_pid_gone(pid: libc::pid_t, timeout_ms: u64) {
 }
 
 #[cfg(target_os = "linux")]
+const PATH_A_P4_DEV: &str = "/dev/mmcblk0p4";
+#[cfg(target_os = "linux")]
 const PATH_A_P3_DEV: &str = "/dev/mmcblk0p3";
 #[cfg(target_os = "linux")]
 const PATH_A_INTENT_MNT: &str = "/run/mzd-boot/p3-intent";
@@ -221,6 +223,76 @@ const PATH_A_PROBE_MNT: &str = "/run/mzd-boot/p3-probe";
 pub(crate) const PATH_A_PERSIST_MNT: &str = "/mnt/p3-persist";
 #[cfg(target_os = "linux")]
 pub(crate) const PATH_A_PERSIST_ACTIVE_MARKER: &str = "/run/mzd-init/p3-persist-active";
+
+/// Pure selector preferring two-stage 4-partition `/dev/mmcblk0p4` over legacy `/dev/mmcblk0p3`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const fn select_path_a_data_dev(
+    p4_is_block: bool,
+    p3_is_block: bool,
+) -> Option<&'static str> {
+    if p4_is_block {
+        Some("/dev/mmcblk0p4")
+    } else if p3_is_block {
+        Some("/dev/mmcblk0p3")
+    } else {
+        None
+    }
+}
+
+/// Planned `#38` Stage 1 `MZB1` handoff for a Path A `next-action` request:
+/// - `menu` and `boot-stock` write ONLY `MZB1.next_action` on `boot1` (ZERO `p4` remount!).
+/// - `confirm-install` and `confirm-restore` write `p4:/mzd-boot/next-action` AND arm
+///   `MZB1.next_action = boot-menu` so Stage 1 enters Stage 2 directly on the requested confirm screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct Mzb1HandoffPlan {
+    pub mzb1_action: &'static str,
+    pub write_data_file_action: Option<&'static str>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn plan_mzb1_next_action(action: &str) -> Result<Mzb1HandoffPlan, String> {
+    match validate_path_a_next_action(action)? {
+        "menu" => Ok(Mzb1HandoffPlan {
+            mzb1_action: "boot-menu",
+            write_data_file_action: None,
+        }),
+        "boot-stock" => Ok(Mzb1HandoffPlan {
+            mzb1_action: "boot-stock",
+            write_data_file_action: None,
+        }),
+        "confirm-install" => Ok(Mzb1HandoffPlan {
+            mzb1_action: "boot-menu",
+            write_data_file_action: Some("confirm-install"),
+        }),
+        "confirm-restore" => Ok(Mzb1HandoffPlan {
+            mzb1_action: "boot-menu",
+            write_data_file_action: Some("confirm-restore"),
+        }),
+        _ => unreachable!("validate_path_a_next_action covers all 4 actions"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_non_symlink_block_dev(path: &str) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_block_device())
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_active_path_a_dev() -> Option<&'static str> {
+    select_path_a_data_dev(
+        is_non_symlink_block_dev(PATH_A_P4_DEV),
+        is_non_symlink_block_dev(PATH_A_P3_DEV),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn is_mzb1_active() -> bool {
+    let args = vec!["mzb1".to_owned(), "read".to_owned()];
+    spawn_and_wait_logged(MZD_BOOT_BIN, &args).is_ok()
+}
 
 /// Parse `/proc/mounts` text and verify whether `mount_point` is currently mounted `ext4` with
 /// the `rw` option (exact comma-delimited option token) from `expected_dev`. Pure cross-platform helper.
@@ -263,7 +335,8 @@ pub(crate) fn proc_mounts_has_ext4_rw(
     false
 }
 
-/// True when Path A `mmcblk0p3` persistence is currently mounted read-write at `/mnt/p3-persist`.
+/// True when Path A (`mmcblk0p4` two-stage or legacy `mmcblk0p3`) persistence is currently
+/// mounted read-write at `/mnt/p3-persist`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn is_p3_persist_mounted_rw() -> bool {
     #[cfg(target_os = "linux")]
@@ -273,8 +346,11 @@ pub(crate) fn is_p3_persist_mounted_rw() -> bool {
         if !mnt_ok {
             return false;
         }
+        let Some(dev) = resolve_active_path_a_dev() else {
+            return false;
+        };
         std::fs::read_to_string("/proc/mounts")
-            .map(|raw| proc_mounts_has_ext4_rw(&raw, PATH_A_P3_DEV, PATH_A_PERSIST_MNT))
+            .map(|raw| proc_mounts_has_ext4_rw(&raw, dev, PATH_A_PERSIST_MNT))
             .unwrap_or(false)
     }
     #[cfg(not(target_os = "linux"))]
@@ -347,13 +423,6 @@ pub(crate) fn syncfs_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn is_path_a_p3_active() -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    std::fs::symlink_metadata(PATH_A_P3_DEV)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_block_device())
-}
-
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn path_a_p3_root_has_boot_state(p3_root: &Path) -> bool {
     let mb_dir = p3_root.join("mzd-boot");
@@ -371,20 +440,24 @@ pub(crate) fn path_a_p3_has_boot_state() -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::ffi::CString;
-        if !is_path_a_p3_active() {
+        let Some(data_dev) = resolve_active_path_a_dev() else {
             return false;
-        }
+        };
         // Fast 0-ms check when Path A ext4 persistence is live RW at `/mnt/p3-persist`.
         if is_p3_persist_mounted_rw() {
             return path_a_p3_root_has_boot_state(Path::new(PATH_A_PERSIST_MNT));
         }
-        // Fast 0-ms check when already booted from internal Path A `mmcblk0p3`.
+        // Fast 0-ms check when already booted from internal Path A `mmcblk0p4`/`mmcblk0p3`.
         if std::fs::symlink_metadata(PATH_A_P3_BOOTED_MARKER)
             .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
         {
             return true;
         }
-        // Live-USB Try mode on a Path A car: briefly mount `/dev/mmcblk0p3` strictly read-only
+        // Two-Stage #38: valid MZB1 on boot1 confirms installed Path A / Stage 1 even in Try mode.
+        if is_mzb1_active() {
+            return true;
+        }
+        // Live-USB Try mode on a Path A car: briefly mount active data partition strictly read-only
         // to check for `/mzd-boot/boot-state.toml`, then unconditionally unmount.
         let mnt_dir = Path::new(PATH_A_PROBE_MNT);
         if let Some(parent) = mnt_dir.parent() {
@@ -403,7 +476,7 @@ pub(crate) fn path_a_p3_has_boot_state() -> bool {
         } else if std::fs::create_dir(mnt_dir).is_err() {
             return false;
         }
-        let Ok(cdev) = CString::new(PATH_A_P3_DEV) else {
+        let Ok(cdev) = CString::new(data_dev) else {
             return false;
         };
         let Ok(cmnt) = CString::new(PATH_A_PROBE_MNT) else {
@@ -507,15 +580,14 @@ pub(crate) fn write_path_a_next_action_atomic(
 }
 
 #[cfg(target_os = "linux")]
-fn request_path_a_next_action(action: &str) -> Result<(), String> {
+fn write_next_action_on_data_partition(data_dev: &str, valid: &str) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::unix::fs::FileTypeExt;
 
-    let valid = validate_path_a_next_action(action)?;
-    let dev_meta = std::fs::symlink_metadata(PATH_A_P3_DEV)
-        .map_err(|e| format!("stat {PATH_A_P3_DEV}: {e}"))?;
+    let dev_meta =
+        std::fs::symlink_metadata(data_dev).map_err(|e| format!("stat {data_dev}: {e}"))?;
     if dev_meta.file_type().is_symlink() || !dev_meta.file_type().is_block_device() {
-        return Err(format!("{PATH_A_P3_DEV} is not a non-symlink block device"));
+        return Err(format!("{data_dev} is not a non-symlink block device"));
     }
 
     // Shared-superblock safety: when `/mnt/p3-persist` is already mounted ext4 RW, write
@@ -531,19 +603,6 @@ fn request_path_a_next_action(action: &str) -> Result<(), String> {
         write_path_a_next_action_atomic(persist_root, valid)?;
         syncfs_dir(persist_root)
             .map_err(|e| format!("syncfs {PATH_A_PERSIST_MNT} after next-action={valid}: {e}"))?;
-        eprintln!(
-            "mzdd: wrote /mzd-boot/next-action={valid} via {PATH_A_PERSIST_MNT}; rebooting into standalone mzd-boot"
-        );
-        unsafe {
-            libc::sync();
-            let rc = libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
-            if rc != 0 {
-                return Err(format!(
-                    "reboot(LINUX_REBOOT_CMD_RESTART) failed: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-        }
         return Ok(());
     }
 
@@ -572,17 +631,13 @@ fn request_path_a_next_action(action: &str) -> Result<(), String> {
         std::fs::create_dir(mnt_dir).map_err(|e| format!("create {}: {e}", mnt_dir.display()))?;
     }
 
-    let cdev = CString::new(PATH_A_P3_DEV).map_err(|e| e.to_string())?;
+    let cdev = CString::new(data_dev).map_err(|e| e.to_string())?;
     let cmnt = CString::new(PATH_A_INTENT_MNT).map_err(|e| e.to_string())?;
     let cfs = CString::new("ext4").map_err(|e| e.to_string())?;
     let base_flags = libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     let rw_flags = base_flags | libc::MS_SYNCHRONOUS;
     let ro_flags = base_flags | libc::MS_RDONLY;
 
-    // Mount the true root of `/dev/mmcblk0p3` at `/run/mzd-boot/p3-intent`. After Path A
-    // `switch_root`, `/` is a `ro,bind` mount of `slots/<slot>/rootfs` with `SB_RDONLY`, so a
-    // direct RW mount returns `-EBUSY`. Falling back to `ro` mount -> `MS_REMOUNT` RW exposes
-    // the real `mmcblk0p3:/mzd-boot/` while keeping `/` strictly `MNT_READONLY`.
     let rc = unsafe {
         libc::mount(
             cdev.as_ptr(),
@@ -595,7 +650,7 @@ fn request_path_a_next_action(action: &str) -> Result<(), String> {
     if rc != 0 {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() != Some(libc::EBUSY) {
-            return Err(format!("mount {PATH_A_P3_DEV} rw: {err}"));
+            return Err(format!("mount {data_dev} rw: {err}"));
         }
         let ro_rc = unsafe {
             libc::mount(
@@ -608,7 +663,7 @@ fn request_path_a_next_action(action: &str) -> Result<(), String> {
         };
         if ro_rc != 0 {
             let ro_err = std::io::Error::last_os_error();
-            return Err(format!("mount {PATH_A_P3_DEV} ro fallback: {ro_err}"));
+            return Err(format!("mount {data_dev} ro fallback: {ro_err}"));
         }
         let rem_rc = unsafe {
             libc::mount(
@@ -658,19 +713,44 @@ fn request_path_a_next_action(action: &str) -> Result<(), String> {
 
     write_path_a_next_action_atomic(mnt_dir, valid)?;
     drop(guard);
-
-    eprintln!("mzdd: wrote /mzd-boot/next-action={valid}; rebooting into standalone mzd-boot");
-    unsafe {
-        libc::sync();
-        let rc = libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
-        if rc != 0 {
-            return Err(format!(
-                "reboot(LINUX_REBOOT_CMD_RESTART) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-    }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn request_path_a_next_action(action: &str) -> Result<(), String> {
+    let valid = validate_path_a_next_action(action)?;
+    let data_dev = resolve_active_path_a_dev().ok_or_else(|| {
+        format!("neither {PATH_A_P4_DEV} nor {PATH_A_P3_DEV} block device is present")
+    })?;
+
+    // Two-Stage #38 Stage 1 path: when MZB1 is valid on boot1, use atomic `mzd-boot mzb1
+    // set-next-action` (ZERO p4 remount for `menu` & `boot-stock`; writes `p4/mzd-boot/next-action`
+    // + arms `MZB1.next_action = boot-menu` for `confirm-install` / `confirm-restore`).
+    if is_mzb1_active() {
+        let plan = plan_mzb1_next_action(valid)?;
+        if let Some(file_action) = plan.write_data_file_action {
+            write_next_action_on_data_partition(data_dev, file_action)?;
+        }
+        let args = vec![
+            "mzb1".to_owned(),
+            "set-next-action".to_owned(),
+            "--action".to_owned(),
+            plan.mzb1_action.to_owned(),
+        ];
+        spawn_and_wait_logged(MZD_BOOT_BIN, &args)?;
+        eprintln!(
+            "mzdd: armed MZB1 next-action={} (file_action={:?}); rebooting into Stage 1",
+            plan.mzb1_action, plan.write_data_file_action
+        );
+        return hardware_reboot_restart();
+    }
+
+    // Legacy 3-partition Path A fallback (pre-Two-Stage installs without MZB1).
+    write_next_action_on_data_partition(data_dev, valid)?;
+    eprintln!(
+        "mzdd: wrote /mzd-boot/next-action={valid} on {data_dev}; rebooting into standalone mzd-boot"
+    );
+    hardware_reboot_restart()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1298,5 +1378,48 @@ tmpfs /var tmpfs rw,relatime,size=65536k 0 0
             assert!(syncfs_dir(&link_p).is_err());
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_stage_p4_device_selection_and_mzb1_handoff_plan_are_exact() {
+        assert_eq!(select_path_a_data_dev(true, true), Some("/dev/mmcblk0p4"));
+        assert_eq!(select_path_a_data_dev(true, false), Some("/dev/mmcblk0p4"));
+        assert_eq!(select_path_a_data_dev(false, true), Some("/dev/mmcblk0p3"));
+        assert_eq!(select_path_a_data_dev(false, false), None);
+
+        assert_eq!(
+            plan_mzb1_next_action("menu").unwrap(),
+            Mzb1HandoffPlan {
+                mzb1_action: "boot-menu",
+                write_data_file_action: None,
+            }
+        );
+        assert_eq!(
+            plan_mzb1_next_action("boot-stock").unwrap(),
+            Mzb1HandoffPlan {
+                mzb1_action: "boot-stock",
+                write_data_file_action: None,
+            }
+        );
+        assert_eq!(
+            plan_mzb1_next_action("confirm-install").unwrap(),
+            Mzb1HandoffPlan {
+                mzb1_action: "boot-menu",
+                write_data_file_action: Some("confirm-install"),
+            }
+        );
+        assert_eq!(
+            plan_mzb1_next_action("confirm-restore").unwrap(),
+            Mzb1HandoffPlan {
+                mzb1_action: "boot-menu",
+                write_data_file_action: Some("confirm-restore"),
+            }
+        );
+        assert!(plan_mzb1_next_action("bogus").is_err());
+        assert!(proc_mounts_has_ext4_rw(
+            "/dev/mmcblk0p4 /mnt/p3-persist ext4 rw,nosuid,nodev,noexec,noatime,commit=1 0 0\n",
+            "/dev/mmcblk0p4",
+            "/mnt/p3-persist"
+        ));
     }
 }

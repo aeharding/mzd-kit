@@ -2266,3 +2266,596 @@ pub fn revert_to_factory_from_bytes(
         boot1_scrub,
     })
 }
+
+/// Extracted per-vehicle Stock `3.0.35` components read strictly from `/dev/ffx00` sectors
+/// `1..=7,788` using the validated factory Sector 0 `TOOB` (zero proprietary blobs in git!).
+#[derive(Debug, Clone)]
+pub struct ExtractedStockComponents {
+    pub stock_zimage: Vec<u8>,
+    pub stock_initrd: Vec<u8>,
+    pub stock_cmdline: String,
+    pub stock_protected_sha256: Digest,
+}
+
+/// Read the vehicle's own Stock `3.0.35` `type=0` (`stock-zimage`), `type=1` (`stock-initrd`),
+/// and `type=2` (`stock-cmdline`) strictly from live `/dev/ffx00` sectors `1..=7,788` so Stage 2
+/// can populate kernel-RO `mmcblk0p3:/mzd-boot/factory/` without redistributing any OEM image.
+pub fn extract_stock_components_from_ffx00(
+    target_path: &Path,
+    factory_sec0: &[u8; SECTOR_SIZE],
+) -> Result<ExtractedStockComponents, OptionA2Error> {
+    let table = validate_factory_sector0(factory_sec0)?;
+    let opened = open_target(target_path, false, None)?;
+    let stock_protected_sha256 = hash_stock_protected(&opened.file)?;
+
+    let k_entry = table
+        .entries
+        .iter()
+        .find(|e| e.kind == TOOB_TYPE_KERNEL)
+        .ok_or_else(|| {
+            OptionA2Error::InvalidInput("factory TOOB missing type=0 Stock kernel".to_string())
+        })?;
+    let i_entry = table
+        .entries
+        .iter()
+        .find(|e| e.kind == TOOB_TYPE_INITRD)
+        .ok_or_else(|| {
+            OptionA2Error::InvalidInput("factory TOOB missing type=1 Stock initrd".to_string())
+        })?;
+    let c_entry = table.entries.iter().find(|e| e.kind == TOOB_TYPE_CMDLINE);
+
+    let read_entry = |entry: &ToobEntry, label: &str| -> Result<Vec<u8>, OptionA2Error> {
+        let end_excl = entry
+            .end_sector_excl()
+            .ok_or_else(|| OptionA2Error::InvalidInput(format!("{label} sector overflow")))?;
+        if entry.start_sector < STOCK_PROTECTED_FIRST_SECTOR
+            || end_excl > STOCK_PROTECTED_LAST_SECTOR_INCL + 1
+        {
+            return Err(OptionA2Error::SafetyInterlock(format!(
+                "{label} sectors {}..{end_excl} lie outside protected Stock range 1..={STOCK_PROTECTED_LAST_SECTOR_INCL}",
+                entry.start_sector
+            )));
+        }
+        let max_len = (entry.num_sectors as usize) * SECTOR_SIZE;
+        let payload_len = entry.payload_bytes as usize;
+        if payload_len == 0 || payload_len > max_len {
+            return Err(OptionA2Error::InvalidInput(format!(
+                "{label} payload_bytes={payload_len} outside 1..={max_len}"
+            )));
+        }
+        let mut buf = vec![0u8; payload_len];
+        read_exact_at_offset(
+            &opened.file,
+            &mut buf,
+            (entry.start_sector as u64) * (SECTOR_SIZE as u64),
+        )?;
+        Ok(buf)
+    };
+
+    let stock_zimage = read_entry(k_entry, "Stock zImage")?;
+    if stock_zimage.len() < ARM_ZIMAGE_MAGIC_OFFSET + 4
+        || stock_zimage[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4] != ARM_ZIMAGE_MAGIC_LE
+    {
+        return Err(OptionA2Error::IntegrityMismatch(
+            "extracted Stock zImage missing ARM32 zImage magic 0x016f2818".to_string(),
+        ));
+    }
+    let stock_initrd = read_entry(i_entry, "Stock initrd")?;
+    let stock_cmdline = if let Some(ce) = c_entry {
+        let raw = read_entry(ce, "Stock cmdline")?;
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let s = std::str::from_utf8(&raw[..end]).map_err(|e| {
+            OptionA2Error::IntegrityMismatch(format!("extracted Stock cmdline non-UTF-8: {e}"))
+        })?;
+        s.trim_end_matches(['\r', '\n', ' ']).to_string()
+    } else {
+        "console=ttymxc1,115200".to_string()
+    };
+
+    Ok(ExtractedStockComponents {
+        stock_zimage,
+        stock_initrd,
+        stock_cmdline,
+        stock_protected_sha256,
+    })
+}
+
+/// Default 1-sector NUL-terminated `type=2` cmdline written alongside Stage 1 in `/dev/ffx00`
+/// (defeats IBC `0x00915890 -> 0x00918928` `strlen(NULL)` bug; Stage 1 reads Stock's factory
+/// cmdline from `p3:/mzd-boot/factory/stock-cmdline` or falls back to this ATAG_CMDLINE).
+pub const DEFAULT_STAGE1_CMDLINE: &str = "console=ttymxc1,115200";
+
+/// Options for [`install_stage1_toob`] (`#38` Two-Stage bare-metal Stage 1 SPL in `/dev/ffx00`).
+#[derive(Debug, Clone)]
+pub struct Stage1InstallOptions {
+    /// 1-sector NUL-terminated `type=2` cmdline at sector `8,192` (non-empty ASCII).
+    pub cmdline: String,
+    pub expected_stock_sha256: Option<Digest>,
+    pub expected_stage1_sha256: Option<Digest>,
+    /// Optional `/dev/mmcblk0boot1` (or offline mock) path to write/verify the immutable `MZF1`
+    /// mirrored factory Sector-0 anchor (`0x00400` / `0x00C00`).
+    pub boot1_path: Option<std::path::PathBuf>,
+    /// Require clean-canvas `0xFE` tail on fresh Stock installs (default `true`).
+    pub require_clean_canvas: bool,
+    /// Permit upgrading from an existing valid Option A2 / Split-TOOB / Stage 1 `/dev/ffx00`
+    /// via Layer 6 Stage-0 Stock-First sector-0 safety revert.
+    pub allow_upgrade_from_option_a2: bool,
+    pub dry_run: bool,
+    pub auth: WriteSafetyAuth,
+}
+
+impl Default for Stage1InstallOptions {
+    fn default() -> Self {
+        Self {
+            cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
+            expected_stock_sha256: None,
+            expected_stage1_sha256: None,
+            boot1_path: None,
+            require_clean_canvas: true,
+            allow_upgrade_from_option_a2: true,
+            dry_run: true,
+            auth: WriteSafetyAuth::default(),
+        }
+    }
+}
+
+/// Summary returned by [`install_stage1_toob`].
+#[derive(Debug, Clone)]
+pub struct Stage1InstallReport {
+    pub dry_run: bool,
+    pub sector0_flipped: bool,
+    pub stage0_reverted_stock: bool,
+    pub stage1_header: mzd_boot_layout::mzd1::Mzd1Header,
+    pub stage1_bytes: usize,
+    pub stage1_sectors: u32,
+    pub tail_margin_sectors: u32,
+    pub stage1_sha256: Digest,
+    pub cmdline_sector_sha256: Digest,
+    pub stock_protected_sha256: Digest,
+    pub old_sector0_sha256: Digest,
+    pub new_sector0_sha256: Digest,
+    pub mzf1_outcome: Option<mzf1::Mzf1AnchorOutcome>,
+}
+
+/// Flash a verified `MZD1` Stage 1 SPL (`mzd-stage1.bin`, `~77 KiB`) into `/dev/ffx00` using
+/// Stage 1's mandatory 2-entry `TOOB` (`type=0` @ sector `8,208` + 1-sector NUL `type=2` @ sector
+/// `8,192`, leaving `>= 64` tail sectors and preserving Stock `1..=7,788` 100% untouched!).
+///
+/// Enforces ALL 6 zero-brick armor layers: `MZD1` header + payload CRC-32 validation, clean-canvas
+/// check on fresh Stock, immutable `MZF1` anchor on `boot1`, Layer-6 Stage-0 Stock-first revert on
+/// upgrades, Stage-A SHA-256 readback before touching Sector 0, and Stage-B atomic 512 B Sector 0
+/// flip with `BLKFLSBUF` readback verification.
+pub fn install_stage1_toob(
+    target_path: &Path,
+    stage1_bin_path: &Path,
+    factory_sec0: &[u8; SECTOR_SIZE],
+    opts: &Stage1InstallOptions,
+) -> Result<Stage1InstallReport, OptionA2Error> {
+    validate_factory_sector0(factory_sec0)?;
+
+    let stage1_bytes = read_bounded_regular(
+        stage1_bin_path,
+        mzd_boot_layout::mzd1::MZD1_MAX_BYTES as u64,
+    )?;
+    let stage1_header = mzd_boot_layout::mzd1::parse_and_verify_mzd1(&stage1_bytes)
+        .map_err(|e| OptionA2Error::IntegrityMismatch(format!("MZD1 verify failed: {e}")))?;
+    let stage1_sha256 = Sha256::hash_bytes(&stage1_bytes);
+    if let Some(expected) = opts.expected_stage1_sha256
+        && stage1_sha256 != expected
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "Stage 1 SHA-256 mismatch: got {stage1_sha256}, expected {expected}"
+        )));
+    }
+
+    let stage1_sectors = stage1_bytes.len().div_ceil(SECTOR_SIZE) as u32;
+    let (cmdline_sec, cmdline_payload_bytes) = build_cmdline_sector(&opts.cmdline)?;
+    let cmdline_sector_sha256 = Sha256::hash_bytes(&cmdline_sec);
+    let new_sec0 = build_option_a2_toob_sector(
+        stage1_bytes.len() as u32,
+        stage1_sectors,
+        cmdline_payload_bytes,
+    )?;
+    let new_sector0_sha256 = Sha256::hash_bytes(&new_sec0);
+    let tail_margin_sectors = FFX00_TOTAL_SECTORS - (LINUX7_KERNEL_START_SECTOR + stage1_sectors);
+    if tail_margin_sectors < IBC_TAIL_HEADROOM_SECTORS {
+        return Err(OptionA2Error::IbcReadBugRisk(format!(
+            "Stage 1 tail margin {tail_margin_sectors} < required {IBC_TAIL_HEADROOM_SECTORS}"
+        )));
+    }
+
+    let opened = open_target(
+        target_path,
+        !opts.dry_run,
+        (!opts.dry_run).then_some(opts.auth),
+    )?;
+
+    let mut cur_sec0 = [0u8; SECTOR_SIZE];
+    read_exact_at_offset(&opened.file, &mut cur_sec0, 0)?;
+    let old_sector0_sha256 = Sha256::hash_bytes(&cur_sec0);
+
+    let is_fresh_stock = cur_sec0 == *factory_sec0;
+    if !is_fresh_stock && !(opts.allow_upgrade_from_option_a2 && is_valid_option_a2_toob(&cur_sec0))
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "live target sector 0 ({old_sector0_sha256}) does not match factory Sector 0 ({}) and upgrade is disallowed",
+            Sha256::hash_bytes(factory_sec0)
+        )));
+    }
+
+    if is_fresh_stock && opts.require_clean_canvas {
+        let tail_start = ((STOCK_PROTECTED_LAST_SECTOR_INCL + 1) as u64) * (SECTOR_SIZE as u64);
+        let tail_len = opened.size_bytes - tail_start;
+        let tail_clean =
+            check_range_is_all_byte(&opened.file, tail_start, tail_len, FFX_ERASED_FILL_BYTE)?;
+        if !tail_clean {
+            return Err(OptionA2Error::SafetyInterlock(format!(
+                "Layer 2 REFUSED: {} tail sectors {}..{} are not pure 0x{:02x} on fresh install",
+                target_path.display(),
+                STOCK_PROTECTED_LAST_SECTOR_INCL + 1,
+                FFX00_TOTAL_SECTORS - 1,
+                FFX_ERASED_FILL_BYTE
+            )));
+        }
+    }
+
+    let stock_before_sha256 = hash_stock_protected(&opened.file)?;
+    if let Some(expected) = opts.expected_stock_sha256
+        && stock_before_sha256 != expected
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "Stock protected sectors 1..={STOCK_PROTECTED_LAST_SECTOR_INCL} SHA-256 mismatch before write: got {stock_before_sha256}, expected {expected}"
+        )));
+    }
+
+    let mzf1_outcome = if let Some(ref b1_path) = opts.boot1_path {
+        Some(mzf1::ensure_mzf1_anchor(
+            b1_path,
+            factory_sec0,
+            stock_before_sha256,
+            opts.auth.allow_regular_file,
+            opts.dry_run,
+        )?)
+    } else {
+        None
+    };
+
+    if opts.dry_run {
+        return Ok(Stage1InstallReport {
+            dry_run: true,
+            sector0_flipped: false,
+            stage0_reverted_stock: false,
+            stage1_header,
+            stage1_bytes: stage1_bytes.len(),
+            stage1_sectors,
+            tail_margin_sectors,
+            stage1_sha256,
+            cmdline_sector_sha256,
+            stock_protected_sha256: stock_before_sha256,
+            old_sector0_sha256,
+            new_sector0_sha256,
+            mzf1_outcome,
+        });
+    }
+
+    // STAGE 0 (Layer 6 Safe Update): revert Sector 0 to Stock BEFORE overwriting 8,192 / 8,208+
+    let mut stage0_reverted_stock = false;
+    if !is_fresh_stock {
+        let factory_s0_sha = Sha256::hash_bytes(factory_sec0);
+        write_all_at_offset(&opened.file, factory_sec0, 0)?;
+        flush_and_drop_cache(&opened)?;
+        let mut s0_check = [0u8; SECTOR_SIZE];
+        read_exact_at_offset(&opened.file, &mut s0_check, 0)?;
+        if Sha256::hash_bytes(&s0_check) != factory_s0_sha {
+            return Err(OptionA2Error::IntegrityMismatch(
+                "ABORTED BEFORE STAGE A: Stage-0 sector-0 revert to Stock failed readback"
+                    .to_string(),
+            ));
+        }
+        stage0_reverted_stock = true;
+    }
+
+    // STAGE A: write cmdline (8,192) + Stage 1 MZD1 image (8,208..), flush & SHA-256 readback verify!
+    write_all_at_offset(
+        &opened.file,
+        &cmdline_sec,
+        (LINUX7_CMDLINE_SECTOR as u64) * (SECTOR_SIZE as u64),
+    )?;
+    write_sector_aligned_chunks(
+        &opened.file,
+        (LINUX7_KERNEL_START_SECTOR as u64) * (SECTOR_SIZE as u64),
+        &[&stage1_bytes],
+    )?;
+    flush_and_drop_cache(&opened)?;
+
+    let mut cmd_readback = [0u8; SECTOR_SIZE];
+    read_exact_at_offset(
+        &opened.file,
+        &mut cmd_readback,
+        (LINUX7_CMDLINE_SECTOR as u64) * (SECTOR_SIZE as u64),
+    )?;
+    if Sha256::hash_bytes(&cmd_readback) != cmdline_sector_sha256 {
+        return Err(OptionA2Error::IntegrityMismatch(
+            "ABORTED BEFORE SECTOR-0 FLIP: Stage 1 cmdline sector 8,192 readback mismatch"
+                .to_string(),
+        ));
+    }
+    let stage1_readback_sha = hash_range(
+        &opened.file,
+        (LINUX7_KERNEL_START_SECTOR as u64) * (SECTOR_SIZE as u64),
+        stage1_bytes.len() as u64,
+    )?;
+    if stage1_readback_sha != stage1_sha256 {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "ABORTED BEFORE SECTOR-0 FLIP: Stage 1 readback SHA-256 mismatch (got {stage1_readback_sha}, expected {stage1_sha256})"
+        )));
+    }
+    let stock_after_a = hash_stock_protected(&opened.file)?;
+    if stock_after_a != stock_before_sha256 {
+        return Err(OptionA2Error::IntegrityMismatch(
+            "ABORTED BEFORE SECTOR-0 FLIP: protected Stock 1..=7,788 changed during Stage A"
+                .to_string(),
+        ));
+    }
+
+    // STAGE B: atomic 512 B Sector 0 commit + readback verify!
+    write_all_at_offset(&opened.file, &new_sec0, 0)?;
+    flush_and_drop_cache(&opened)?;
+    let mut final_sec0 = [0u8; SECTOR_SIZE];
+    read_exact_at_offset(&opened.file, &mut final_sec0, 0)?;
+    if Sha256::hash_bytes(&final_sec0) != new_sector0_sha256 {
+        return Err(OptionA2Error::IntegrityMismatch(
+            "Stage 1 Sector 0 readback SHA-256 mismatch after atomic flip".to_string(),
+        ));
+    }
+    let stock_final = hash_stock_protected(&opened.file)?;
+    if stock_final != stock_before_sha256 {
+        return Err(OptionA2Error::IntegrityMismatch(
+            "protected Stock 1..=7,788 changed after Stage B".to_string(),
+        ));
+    }
+
+    Ok(Stage1InstallReport {
+        dry_run: false,
+        sector0_flipped: true,
+        stage0_reverted_stock,
+        stage1_header,
+        stage1_bytes: stage1_bytes.len(),
+        stage1_sectors,
+        tail_margin_sectors,
+        stage1_sha256,
+        cmdline_sector_sha256,
+        stock_protected_sha256: stock_final,
+        old_sector0_sha256,
+        new_sector0_sha256,
+        mzf1_outcome,
+    })
+}
+
+/// Verified live Stage 1 `MZD1` SPL currently installed in `/dev/ffx00`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledStage1Info {
+    pub header: mzd_boot_layout::mzd1::Mzd1Header,
+    pub sha256: Digest,
+}
+
+/// Read-only inspection of `/dev/ffx00` returning the installed Stage 1 [`InstalledStage1Info`]
+/// when Sector 0 points to a valid `MZD1` Stage 1 SPL (`Ok(None)` for factory Stock or legacy
+/// Split-TOOB).
+pub fn inspect_installed_stage1_mzd1(
+    target_path: &Path,
+) -> Result<Option<InstalledStage1Info>, OptionA2Error> {
+    let opened = open_target(target_path, false, None)?;
+    let mut sec0 = [0u8; SECTOR_SIZE];
+    read_exact_at_offset(&opened.file, &mut sec0, 0)?;
+    let Ok(table) = parse_toob_sector(&sec0) else {
+        return Ok(None);
+    };
+    if table.entries.len() != 2 {
+        return Ok(None);
+    }
+    let Some(k) = table.entries.iter().find(|e| e.kind == TOOB_TYPE_KERNEL) else {
+        return Ok(None);
+    };
+    if k.start_sector != LINUX7_KERNEL_START_SECTOR
+        || (k.payload_bytes as usize) < mzd_boot_layout::mzd1::MZD1_MIN_BYTES
+        || (k.payload_bytes as usize) > mzd_boot_layout::mzd1::MZD1_MAX_BYTES
+    {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; k.payload_bytes as usize];
+    read_exact_at_offset(
+        &opened.file,
+        &mut buf,
+        (k.start_sector as u64) * (SECTOR_SIZE as u64),
+    )?;
+    match mzd_boot_layout::mzd1::parse_and_verify_mzd1(&buf) {
+        Ok(header) => Ok(Some(InstalledStage1Info {
+            header,
+            sha256: Sha256::hash_bytes(&buf),
+        })),
+        Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod stage1_tests {
+    use super::*;
+    use mzd_boot_layout::mzd1::build_synthetic_mzd1_image;
+    use std::fs;
+
+    fn make_synthetic_factory_ffx00(path: &Path) -> [u8; SECTOR_SIZE] {
+        let mut img = vec![0xfeu8; FFX00_TOTAL_BYTES as usize];
+        // Synthetic Stock kernel (sectors 1..=32), initrd (33..=40), cmdline (41..=41)
+        let mut k = vec![0x11u8; 16 * 1024];
+        let k_len = k.len() as u32;
+        k[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+        k[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        k[0x2c..0x30].copy_from_slice(&k_len.to_le_bytes());
+        let initrd = b"070701synthetic-stock-initrd-bytes".to_vec();
+        let cmd = b"console=ttymxc1,115200 video=mxcfb0:dev=ldb\0";
+
+        let mut sec0 = [0u8; SECTOR_SIZE];
+        sec0[0..4].copy_from_slice(&TOOB_MAGIC.to_le_bytes());
+        sec0[4..8].copy_from_slice(&3u32.to_le_bytes());
+        let rows: [(u32, u32, u32, u32); 3] = [
+            (
+                TOOB_TYPE_KERNEL,
+                k.len() as u32,
+                1,
+                (k.len() / SECTOR_SIZE) as u32,
+            ),
+            (TOOB_TYPE_INITRD, initrd.len() as u32, 33, 1),
+            (TOOB_TYPE_CMDLINE, cmd.len() as u32, 41, 1),
+        ];
+        for (idx, (kind, payload_bytes, start_sector, num_sectors)) in rows.iter().enumerate() {
+            let off = TOOB_ENTRIES_OFFSET + idx * (TOOB_ENTRY_SIZE as usize);
+            sec0[off..off + 4].copy_from_slice(&kind.to_le_bytes());
+            sec0[off + 4..off + 8].copy_from_slice(&TOOB_ENTRY_SIZE.to_le_bytes());
+            sec0[off + 8..off + 12].copy_from_slice(&payload_bytes.to_le_bytes());
+            sec0[off + 12..off + 16].copy_from_slice(&start_sector.to_le_bytes());
+            sec0[off + 16..off + 20].copy_from_slice(&num_sectors.to_le_bytes());
+        }
+        img[0..SECTOR_SIZE].copy_from_slice(&sec0);
+        img[SECTOR_SIZE..SECTOR_SIZE + k.len()].copy_from_slice(&k);
+        img[33 * SECTOR_SIZE..33 * SECTOR_SIZE + initrd.len()].copy_from_slice(&initrd);
+        img[41 * SECTOR_SIZE..41 * SECTOR_SIZE + cmd.len()].copy_from_slice(cmd);
+        fs::write(path, &img).unwrap();
+        sec0
+    }
+
+    #[test]
+    fn stage1_toob_install_upgrade_inspect_and_stock_extract_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("mzd-stage1-toob-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ffx = dir.join("ffx00.img");
+        let boot1 = dir.join("boot1.img");
+        fs::write(&boot1, vec![0u8; 4 * 1024 * 1024]).unwrap();
+        let factory_sec0 = make_synthetic_factory_ffx00(&ffx);
+
+        // 1. Extract Stock components directly from live ffx00 (zero redistribution!)
+        let stock = extract_stock_components_from_ffx00(&ffx, &factory_sec0)
+            .expect("extract stock components");
+        assert_eq!(stock.stock_zimage.len(), 16 * 1024);
+        assert!(stock.stock_initrd.starts_with(b"070701"));
+        assert_eq!(
+            stock.stock_cmdline,
+            "console=ttymxc1,115200 video=mxcfb0:dev=ldb"
+        );
+        assert!(inspect_installed_stage1_mzd1(&ffx).unwrap().is_none());
+
+        // 2. Install Stage 1 v1.0.0 into ffx00
+        let s1_v1 = build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0xaau8; 76 * 1024]);
+        let s1_v1_path = dir.join("mzd-stage1-v1.bin");
+        fs::write(&s1_v1_path, &s1_v1).unwrap();
+        let s1_v1_sha = Sha256::hash_bytes(&s1_v1);
+
+        let rep1 = install_stage1_toob(
+            &ffx,
+            &s1_v1_path,
+            &factory_sec0,
+            &Stage1InstallOptions {
+                cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
+                expected_stock_sha256: None,
+                expected_stage1_sha256: Some(s1_v1_sha),
+                boot1_path: Some(boot1.clone()),
+                require_clean_canvas: true,
+                allow_upgrade_from_option_a2: false,
+                dry_run: false,
+                auth: WriteSafetyAuth {
+                    allow_regular_file: true,
+                    human_signoff_and_backup: false,
+                    confirmed_device_size: None,
+                },
+            },
+        )
+        .expect("install Stage 1 v1.0.0");
+        assert!(rep1.sector0_flipped);
+        assert!(!rep1.stage0_reverted_stock);
+        assert_eq!(rep1.stage1_header.semver_string(), "1.0.0");
+        assert!(rep1.tail_margin_sectors >= 64);
+
+        // Live inspect reads MZD1 v1.0.0 + exact SHA-256!
+        let info1 = inspect_installed_stage1_mzd1(&ffx)
+            .unwrap()
+            .expect("Stage 1 detected");
+        assert_eq!(info1.header.semver_string(), "1.0.0");
+        assert_eq!(info1.sha256, s1_v1_sha);
+
+        // Protected Stock 1..=7,788 can STILL be extracted via factory_sec0 even after Stage 1 flash!
+        let stock_after = extract_stock_components_from_ffx00(&ffx, &factory_sec0)
+            .expect("extract stock after Stage 1 install");
+        assert_eq!(stock_after.stock_zimage, stock.stock_zimage);
+        assert_eq!(stock_after.stock_initrd, stock.stock_initrd);
+
+        // 3. Upgrade to Stage 1 v1.1.0 triggers Stage-0 Stock-first revert!
+        let s1_v2 = build_synthetic_mzd1_image(1, 1, 0, 1, &vec![0xbbu8; 79 * 1024]);
+        let s1_v2_path = dir.join("mzd-stage1-v2.bin");
+        fs::write(&s1_v2_path, &s1_v2).unwrap();
+        let s1_v2_sha = Sha256::hash_bytes(&s1_v2);
+
+        let rep2 = install_stage1_toob(
+            &ffx,
+            &s1_v2_path,
+            &factory_sec0,
+            &Stage1InstallOptions {
+                cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
+                expected_stock_sha256: Some(rep1.stock_protected_sha256),
+                expected_stage1_sha256: Some(s1_v2_sha),
+                boot1_path: Some(boot1.clone()),
+                require_clean_canvas: true,
+                allow_upgrade_from_option_a2: true,
+                dry_run: false,
+                auth: WriteSafetyAuth {
+                    allow_regular_file: true,
+                    human_signoff_and_backup: false,
+                    confirmed_device_size: None,
+                },
+            },
+        )
+        .expect("upgrade Stage 1 v1.1.0");
+        assert!(rep2.stage0_reverted_stock);
+        assert_eq!(rep2.stage1_header.semver_string(), "1.1.0");
+        let info2 = inspect_installed_stage1_mzd1(&ffx)
+            .unwrap()
+            .expect("Stage 1 v1.1.0 detected");
+        assert_eq!(info2.header.semver_string(), "1.1.0");
+        assert_eq!(info2.sha256, s1_v2_sha);
+
+        // 4. Tampered MZD1 CRC fails closed BEFORE touching Sector 0!
+        let mut bad_s1 = s1_v2;
+        bad_s1[0x90] ^= 0x55;
+        let bad_path = dir.join("mzd-stage1-bad.bin");
+        fs::write(&bad_path, &bad_s1).unwrap();
+        assert!(
+            install_stage1_toob(
+                &ffx,
+                &bad_path,
+                &factory_sec0,
+                &Stage1InstallOptions {
+                    cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
+                    expected_stock_sha256: None,
+                    expected_stage1_sha256: None,
+                    boot1_path: Some(boot1),
+                    require_clean_canvas: true,
+                    allow_upgrade_from_option_a2: true,
+                    dry_run: false,
+                    auth: WriteSafetyAuth {
+                        allow_regular_file: true,
+                        human_signoff_and_backup: false,
+                        confirmed_device_size: None,
+                    },
+                },
+            )
+            .is_err()
+        );
+        // Live ffx00 remains untouched on v1.1.0!
+        assert_eq!(
+            inspect_installed_stage1_mzd1(&ffx).unwrap().unwrap().sha256,
+            s1_v2_sha
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

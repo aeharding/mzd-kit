@@ -32,13 +32,22 @@ use crate::tar_stream::{
     verify_dir_tree_metadata_counts, verify_tar_file_sha256,
 };
 use crate::{
-    OptionA2Error, RevertOptions, SECTOR_SIZE, SplitInstallOptions, WriteSafetyAuth,
-    install_split_toob, revert_to_factory_from_bytes, validate_factory_sector0,
-    write_atomic_regular_backup,
+    ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, DEFAULT_STAGE1_CMDLINE, FDT_MAGIC_BE,
+    OptionA2Error, RevertOptions, SECTOR_SIZE, SplitInstallOptions, Stage1InstallOptions,
+    WriteSafetyAuth, extract_stock_components_from_ffx00, inspect_installed_stage1_mzd1,
+    install_split_toob, install_stage1_toob, revert_to_factory_from_bytes,
+    validate_factory_sector0, write_atomic_regular_backup,
 };
 use mzd_boot_layout::boot_state::{
     BOOT_STATE_REL_PATH, BootState, DefaultOs, FACTORY_MBR_REL_PATH, FACTORY_SECTOR0_REL_PATH,
     SlotBootMode, SlotId, SlotMetadata, load_boot_state, save_boot_state_atomic,
+};
+use mzd_boot_layout::mzb1::{
+    MZB1_DEFAULT_MAX_ATTEMPTS, MZB1_DEFAULT_OS_PART, MZB1_DEFAULT_STAGE2_PART, Mzb1ControlBlock,
+    Mzb1NextAction,
+};
+use mzd_boot_layout::mzb1_io::{
+    read_mzb1_from_boot1, update_mzb1_atomic_on_boot1, write_mzb1_atomic_to_boot1,
 };
 use mzd_boot_layout::recovery::{
     MzdBootOverwritePlan, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RECOVERY_MBR_FILE,
@@ -46,7 +55,10 @@ use mzd_boot_layout::recovery::{
     ResumeStep, load_recovery_journal, plan_mzd_boot_overwrite, plan_resume_steps,
     save_recovery_journal_atomic,
 };
-use mzd_boot_layout::two_stage_mbr::restore_factory_mbr_sector_from_two_stage;
+use mzd_boot_layout::two_stage_mbr::{
+    STAGE2_STOCK_CMDLINE_REL, STAGE2_STOCK_INITRD_REL, STAGE2_STOCK_ZIMAGE_REL,
+    patch_two_stage_mbr_sector, plan_two_stage_install, restore_factory_mbr_sector_from_two_stage,
+};
 use mzd_boot_layout::{
     DiskGeometry, ShrinkPolicy, parse_factory_mbr_sector, patch_mbr_sector, plan_factory_revert,
     plan_install,
@@ -445,6 +457,21 @@ pub trait PathAOps {
     fn format_and_mount_p1(&mut self, new_p1_sectors: u64) -> Result<(), OptionA2Error>;
     fn fsck_p1(&mut self) -> Result<(), OptionA2Error>;
     fn format_and_mount_p3(&mut self, p3_sectors: u64) -> Result<(), OptionA2Error>;
+    /// Optional `mmcblk0p4` mountpoint for Two-Stage 4-partition installs (`p3` = 16 MiB Stage 2
+    /// + factory backups; `p4` = ~1.97 GiB OS sandbox).
+    fn p4_dir(&self) -> Option<&Path> {
+        None
+    }
+    /// Format (`mkfs.ext4 -O ^huge_file -L MZD_OS`) and mount `mmcblk0p4` RW for Two-Stage installs.
+    fn format_and_mount_p4(&mut self, _p4_sectors: u64) -> Result<(), OptionA2Error> {
+        Err(OptionA2Error::InvalidInput(
+            "two-stage p4 formatting is not supported by this PathAOps backend".to_string(),
+        ))
+    }
+    /// Mount an already-formatted `mmcblk0p4` RW when resuming a Two-Stage install after `InstallP3Populated`.
+    fn mount_existing_p4_rw(&mut self) -> Result<(), OptionA2Error> {
+        Ok(())
+    }
     fn ffx00_path(&self) -> &Path;
     fn boot1_path(&self) -> Option<&Path>;
     fn write_auth(&self) -> WriteSafetyAuth;
@@ -470,6 +497,56 @@ pub struct MzdBootPayloadSpec {
     pub initramfs_cpio: PathBuf,
     pub cmdline: String,
     pub expected_stock_sha256: Option<Digest>,
+}
+
+/// Verified `#37 + #38` Two-Stage 4-partition install payload (`p3` 16 MiB Stage 2 + factory
+/// backups, `p4` ~1.97 GiB writable OS sandbox, `MZB1` on `boot1`, and `~77 KiB` `MZD1` Stage 1
+/// SPL in `/dev/ffx00`).
+#[derive(Debug, Clone)]
+pub struct TwoStagePayloadSpec {
+    pub stage1_bin_path: PathBuf,
+    pub expected_stage1_sha256: Option<Digest>,
+    pub stage2_overlay_path: PathBuf,
+    pub expected_stage2_overlay_sha256: Option<Digest>,
+    pub slot_kernel_path: PathBuf,
+    pub slot_dtb_path: PathBuf,
+    pub slot_initramfs_path: Option<PathBuf>,
+    pub slot_cmdline: Option<String>,
+    pub expected_stock_sha256: Option<Digest>,
+}
+
+/// Summary report returned by [`update_stage1_bootloader`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage1UpdateReport {
+    pub skipped_identical: bool,
+    pub stage0_reverted_stock: bool,
+    pub stage1_version: String,
+    pub stage1_sha256: String,
+    pub stage2_overlay_updated: bool,
+}
+
+/// Options for Two-Stage A/B OS swap (`p4:/mzd-boot/slots/{a|b}` + atomic `MZB1` pending-slot
+/// flip + optional Stage 1 `MZD1` & `p3` Stage 2 overlay refresh).
+#[derive(Debug, Clone)]
+pub struct TwoStageSwapOptions {
+    pub p4_dir: PathBuf,
+    pub p3_dir: PathBuf,
+    pub ffx00_path: PathBuf,
+    pub boot1_path: PathBuf,
+    pub auth: WriteSafetyAuth,
+    pub os_spec: SlotOsInstallSpec,
+    pub slot_kernel_path: PathBuf,
+    pub slot_dtb_path: PathBuf,
+    pub slot_initramfs_path: Option<PathBuf>,
+    pub slot_cmdline: Option<String>,
+    pub stage1_bin_path: Option<PathBuf>,
+    pub expected_stage1_sha256: Option<Digest>,
+    pub stage2_overlay_path: Option<PathBuf>,
+    pub expected_stage2_overlay_sha256: Option<Digest>,
+    pub expected_stock_sha256: Option<Digest>,
+    /// When `true` and `stage2_overlay_path` differs from `p3:/mzd-boot/factory/stage2-overlay.*`,
+    /// writes the refreshed overlay into `p3_dir` (caller must mount `p3_dir` RW only when updating).
+    pub allow_p3_overlay_refresh: bool,
 }
 
 /// Source of the OS rootfs payload staged into a `mmcblk0p3` A/B slot (`slots/{a,b}/rootfs`).
@@ -650,6 +727,10 @@ pub struct PathAInstallOptions {
     pub policy: ShrinkPolicy,
     pub os_spec: SlotOsInstallSpec,
     pub mzd_boot_payload: MzdBootPayloadSpec,
+    /// When `Some`, executes the full `#37 + #38` Two-Stage 4-partition install (`p3` 16 MiB
+    /// kernel-RO Stage 2 + factory backups, `p4` ~1.97 GiB OS sandbox, `MZB1` on `boot1`, and
+    /// `MZD1` Stage 1 SPL in `/dev/ffx00`) instead of the legacy 3-partition Split-TOOB layout.
+    pub two_stage: Option<TwoStagePayloadSpec>,
     /// Optional fault-injection hook for offline power-cut tests: stops cleanly right AFTER
     /// committing the specified journal stage (leaving `MZD_RECOVERY/` intact for resume proof!).
     pub stop_after_stage_for_test: Option<RecoveryStage>,
@@ -724,13 +805,46 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
         match step {
             ResumeStep::BackupP1ToTarAndVerify => {
                 ops.on_progress(PathAProgressPhase::Preparing, 0, None, true);
+                if let Some(ref ts) = opts.two_stage {
+                    validate_two_stage_payload_upfront(ts)?;
+                    if ops.p4_dir().is_none() {
+                        return Err(OptionA2Error::InvalidInput(
+                            "two-stage 4-partition install requires ops.p4_dir()".to_string(),
+                        ));
+                    }
+                    if ops.boot1_path().is_none() {
+                        return Err(OptionA2Error::SafetyInterlock(
+                            "two-stage install requires /dev/mmcblk0boot1 for MZB1 + MZF1"
+                                .to_string(),
+                        ));
+                    }
+                }
                 let raw_mbr = ops.read_mbr()?;
                 let factory_mbr = parse_factory_mbr_sector(&raw_mbr, ops.disk_geometry())
                     .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
                 let (_files, used_p1_bytes) = measure_dir_tree(ops.p1_dir())?;
                 overall_eta.set_p1_total_bytes(used_p1_bytes);
-                let plan = plan_install(&factory_mbr, used_p1_bytes.max(4096), &opts.policy)
-                    .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                let (target_p1_sectors, target_p3_start, target_p3_sectors) = if opts
+                    .two_stage
+                    .is_some()
+                {
+                    let plan =
+                        plan_two_stage_install(&factory_mbr, used_p1_bytes.max(4096), &opts.policy)
+                            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                    (
+                        plan.installed.p1.sector_count,
+                        plan.installed.p3.start_sector,
+                        plan.installed.p3.sector_count,
+                    )
+                } else {
+                    let plan = plan_install(&factory_mbr, used_p1_bytes.max(4096), &opts.policy)
+                        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                    (
+                        plan.installed.p1.sector_count,
+                        plan.installed.p3.start_sector,
+                        plan.installed.p3.sector_count,
+                    )
+                };
 
                 let factory_s0 = read_prefix_512(ops.ffx00_path())?;
                 validate_factory_sector0(&factory_s0)?;
@@ -787,9 +901,9 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                 journal.p1_total_bytes = backup.total_bytes;
                 journal.mbr_factory_sha256 = Some(mbr_sha.to_string());
                 journal.ffx00_sector0_sha256 = Some(s0_sha.to_string());
-                journal.target_p1_sectors = plan.installed.p1.sector_count;
-                journal.target_p3_start = plan.installed.p3.start_sector;
-                journal.target_p3_sectors = plan.installed.p3.sector_count;
+                journal.target_p1_sectors = target_p1_sectors;
+                journal.target_p3_start = target_p3_start;
+                journal.target_p3_sectors = target_p3_sectors;
                 journal.stage = RecoveryStage::InstallBackupP1Verified;
                 // Barrier #2: durably flush `InstallBackupP1Verified` strictly BEFORE
                 // `write_mbr_and_verify()` touches eMMC!
@@ -807,15 +921,41 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                 )?;
                 let factory_mbr = parse_factory_mbr_sector(&raw_factory_mbr, ops.disk_geometry())
                     .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-                let plan =
-                    plan_install(&factory_mbr, journal.p1_total_bytes.max(4096), &opts.policy)
-                        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-                let patched_mbr = patch_mbr_sector(&raw_factory_mbr, &plan, &opts.policy)
+                let (patched_mbr, target_p1_sectors, target_p3_start, target_p3_sectors) = if opts
+                    .two_stage
+                    .is_some()
+                {
+                    let plan = plan_two_stage_install(
+                        &factory_mbr,
+                        journal.p1_total_bytes.max(4096),
+                        &opts.policy,
+                    )
                     .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                    let mbr = patch_two_stage_mbr_sector(&raw_factory_mbr, &plan, &opts.policy)
+                        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                    (
+                        mbr,
+                        plan.installed.p1.sector_count,
+                        plan.installed.p3.start_sector,
+                        plan.installed.p3.sector_count,
+                    )
+                } else {
+                    let plan =
+                        plan_install(&factory_mbr, journal.p1_total_bytes.max(4096), &opts.policy)
+                            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                    let mbr = patch_mbr_sector(&raw_factory_mbr, &plan, &opts.policy)
+                        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                    (
+                        mbr,
+                        plan.installed.p1.sector_count,
+                        plan.installed.p3.start_sector,
+                        plan.installed.p3.sector_count,
+                    )
+                };
                 ops.write_mbr_and_verify(&patched_mbr)?;
-                journal.target_p1_sectors = plan.installed.p1.sector_count;
-                journal.target_p3_start = plan.installed.p3.start_sector;
-                journal.target_p3_sectors = plan.installed.p3.sector_count;
+                journal.target_p1_sectors = target_p1_sectors;
+                journal.target_p3_start = target_p3_start;
+                journal.target_p3_sectors = target_p3_sectors;
                 journal.stage = RecoveryStage::InstallMbrPatched;
                 save_journal_durable(ops, &journal_path, &journal)?;
             }
@@ -876,14 +1016,6 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
             ResumeStep::FormatAndPopulateP3SlotA => {
                 let slot_eta = overall_eta.on_milestone_remaining_secs(64);
                 ops.on_progress(PathAProgressPhase::InstallingOs, 84, Some(&slot_eta), true);
-                ops.format_and_mount_p3(journal.target_p3_sectors)?;
-                let p3 = ops.p3_dir().to_path_buf();
-                fs::create_dir_all(p3.join("mzd-boot/factory"))
-                    .and_then(|()| fs::create_dir_all(p3.join("mzd-boot/slots/a")))
-                    .and_then(|()| fs::create_dir_all(p3.join("mzd-boot/slots/b")))
-                    .and_then(|()| fs::create_dir_all(p3.join("mzd-boot/persist")))
-                    .map_err(|e| OptionA2Error::Io(format!("create p3 tree: {e}")))?;
-
                 let raw_mbr = read_verified_512_backup(
                     &mbr_bak_path,
                     journal.mbr_factory_sha256.as_deref(),
@@ -894,22 +1026,81 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     journal.ffx00_sector0_sha256.as_deref(),
                     "ffx00-sector0.bin",
                 )?;
-                write_atomic_regular_backup(&p3.join(FACTORY_MBR_REL_PATH), &raw_mbr)?;
-                write_atomic_regular_backup(&p3.join(FACTORY_SECTOR0_REL_PATH), &raw_s0)?;
 
-                let slot_meta = stage_os_into_slot(&p3, SlotId::A, &opts.os_spec)?;
-                let mut boot_state = BootState::new_empty();
-                boot_state
-                    .commit_slot_install(SlotId::A, slot_meta, None)
-                    .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
-                save_boot_state_atomic(&p3.join(BOOT_STATE_REL_PATH), &boot_state)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                if let Some(ref ts) = opts.two_stage {
+                    let factory_mbr = parse_factory_mbr_sector(&raw_mbr, ops.disk_geometry())
+                        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                    let plan = plan_two_stage_install(
+                        &factory_mbr,
+                        journal.p1_total_bytes.max(4096),
+                        &opts.policy,
+                    )
+                    .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+
+                    ops.format_and_mount_p3(plan.installed.p3.sector_count)?;
+                    ops.format_and_mount_p4(plan.installed.p4.sector_count)?;
+                    let p3 = ops.p3_dir().to_path_buf();
+                    let p4 = ops
+                        .p4_dir()
+                        .ok_or_else(|| {
+                            OptionA2Error::InvalidInput(
+                                "two-stage install missing ops.p4_dir()".to_string(),
+                            )
+                        })?
+                        .to_path_buf();
+
+                    // Populate 16 MiB kernel-RO Stage 2 + factory partition (`p3`)
+                    stage_two_stage_p3_factory_files(
+                        &p3,
+                        &raw_mbr,
+                        &raw_s0,
+                        ops.ffx00_path(),
+                        &ts.stage2_overlay_path,
+                        ts.expected_stage2_overlay_sha256,
+                    )?;
+
+                    // Populate ~1.97 GiB OS sandbox partition (`p4`)
+                    ensure_persist_dirs(&p4)?;
+                    let mut slot_meta = stage_os_into_slot(&p4, SlotId::A, &opts.os_spec)?;
+                    stage_two_stage_slot_boot_files(
+                        &p4,
+                        SlotId::A,
+                        &mut slot_meta,
+                        &ts.slot_kernel_path,
+                        &ts.slot_dtb_path,
+                        ts.slot_initramfs_path.as_deref(),
+                        ts.slot_cmdline.as_deref(),
+                    )?;
+                    let mut boot_state = BootState::new_empty();
+                    boot_state
+                        .commit_slot_install(SlotId::A, slot_meta, None)
+                        .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+                    save_boot_state_atomic(&p4.join(BOOT_STATE_REL_PATH), &boot_state)
+                        .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                } else {
+                    ops.format_and_mount_p3(journal.target_p3_sectors)?;
+                    let p3 = ops.p3_dir().to_path_buf();
+                    ensure_persist_dirs(&p3)?;
+                    fs::create_dir_all(p3.join("mzd-boot/factory"))
+                        .map_err(|e| OptionA2Error::Io(format!("create p3 factory dir: {e}")))?;
+                    write_atomic_regular_backup(&p3.join(FACTORY_MBR_REL_PATH), &raw_mbr)?;
+                    write_atomic_regular_backup(&p3.join(FACTORY_SECTOR0_REL_PATH), &raw_s0)?;
+
+                    let slot_meta = stage_os_into_slot(&p3, SlotId::A, &opts.os_spec)?;
+                    let mut boot_state = BootState::new_empty();
+                    boot_state
+                        .commit_slot_install(SlotId::A, slot_meta, None)
+                        .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+                    save_boot_state_atomic(&p3.join(BOOT_STATE_REL_PATH), &boot_state)
+                        .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                }
 
                 journal.stage = RecoveryStage::InstallP3Populated;
                 save_journal_durable(ops, &journal_path, &journal)?;
             }
             ResumeStep::FlashMzdBootThreeStep => {
-                let flash_eta = overall_eta.on_milestone_remaining_secs(36);
+                let flash_eta = overall_eta
+                    .on_milestone_remaining_secs(if opts.two_stage.is_some() { 6 } else { 36 });
                 ops.on_progress(
                     PathAProgressPhase::UpdatingBootloader,
                     91,
@@ -921,21 +1112,106 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                     journal.ffx00_sector0_sha256.as_deref(),
                     "ffx00-sector0.bin",
                 )?;
-                let p3_state_path = ops.p3_dir().join(BOOT_STATE_REL_PATH);
-                let mut boot_state = load_boot_state(&p3_state_path)
-                    .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
-                mzd_boot_flash = install_mzd_boot_three_step_stock_first(
-                    ops.ffx00_path(),
-                    &raw_s0,
-                    boot_state.mzd_boot_sha256.as_deref(),
-                    &opts.mzd_boot_payload,
-                    ops.boot1_path(),
-                    ops.write_auth(),
-                )?;
-                boot_state.mzd_boot_sha256 = Some(mzd_boot_flash.mzd_boot_sha256.clone());
-                boot_state.default_os = DefaultOs::Custom;
-                save_boot_state_atomic(&p3_state_path, &boot_state)
-                    .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+
+                if let Some(ref ts) = opts.two_stage {
+                    ops.mount_existing_p4_rw()?;
+                    let raw_mbr = read_verified_512_backup(
+                        &mbr_bak_path,
+                        journal.mbr_factory_sha256.as_deref(),
+                        "mbr-factory.bin",
+                    )?;
+                    let factory_mbr = parse_factory_mbr_sector(&raw_mbr, ops.disk_geometry())
+                        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                    let plan = plan_two_stage_install(
+                        &factory_mbr,
+                        journal.p1_total_bytes.max(4096),
+                        &opts.policy,
+                    )
+                    .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+                    let boot1 = ops.boot1_path().ok_or_else(|| {
+                        OptionA2Error::SafetyInterlock(
+                            "two-stage install requires /dev/mmcblk0boot1 for MZB1".to_string(),
+                        )
+                    })?;
+                    let p4 = ops
+                        .p4_dir()
+                        .ok_or_else(|| {
+                            OptionA2Error::InvalidInput(
+                                "two-stage install missing ops.p4_dir()".to_string(),
+                            )
+                        })?
+                        .to_path_buf();
+                    let p4_state_path = p4.join(BOOT_STATE_REL_PATH);
+                    let mut boot_state = load_boot_state(&p4_state_path)
+                        .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+
+                    // Commit MZB1 to boot1 sectors 1 & 5 STRICTLY BEFORE flipping /dev/ffx00 Sector 0
+                    // so Stage 1 has exact verified p3/p4 LBAs on the very first cold boot!
+                    let init_mzb1 = Mzb1ControlBlock {
+                        seq: 1,
+                        active_slot: SlotId::A,
+                        pending_slot: None,
+                        default_os: DefaultOs::Custom,
+                        next_action: Mzb1NextAction::InstallComplete,
+                        boot_attempts: 0,
+                        max_attempts: MZB1_DEFAULT_MAX_ATTEMPTS,
+                        stage2_part_num: MZB1_DEFAULT_STAGE2_PART,
+                        os_part_num: MZB1_DEFAULT_OS_PART,
+                        p3_start_lba: plan.installed.p3.start_sector,
+                        p3_sectors: plan.installed.p3.sector_count,
+                        p4_start_lba: plan.installed.p4.start_sector,
+                        p4_sectors: plan.installed.p4.sector_count,
+                        ..Mzb1ControlBlock::default()
+                    };
+                    write_mzb1_atomic_to_boot1(
+                        boot1,
+                        &init_mzb1,
+                        ops.write_auth().allow_regular_file,
+                    )
+                    .map_err(OptionA2Error::Io)?;
+
+                    // Flash ~77 KiB MZD1 Stage 1 SPL into /dev/ffx00 (2-entry TOOB + MZF1 anchor)!
+                    let s1_rep = install_stage1_toob(
+                        ops.ffx00_path(),
+                        &ts.stage1_bin_path,
+                        &raw_s0,
+                        &Stage1InstallOptions {
+                            cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
+                            expected_stock_sha256: ts.expected_stock_sha256,
+                            expected_stage1_sha256: ts.expected_stage1_sha256,
+                            boot1_path: Some(boot1.to_path_buf()),
+                            require_clean_canvas: false,
+                            allow_upgrade_from_option_a2: true,
+                            dry_run: false,
+                            auth: ops.write_auth(),
+                        },
+                    )?;
+                    mzd_boot_flash = MzdBootFlashReport {
+                        skipped_identical: false,
+                        step1_reverted_to_stock_first: s1_rep.stage0_reverted_stock,
+                        mzd_boot_sha256: s1_rep.stage1_sha256.to_string(),
+                    };
+                    boot_state.mzd_boot_sha256 = Some(s1_rep.stage1_sha256.to_string());
+                    boot_state.default_os = DefaultOs::Custom;
+                    save_boot_state_atomic(&p4_state_path, &boot_state)
+                        .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                } else {
+                    let p3_state_path = ops.p3_dir().join(BOOT_STATE_REL_PATH);
+                    let mut boot_state = load_boot_state(&p3_state_path)
+                        .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+                    mzd_boot_flash = install_mzd_boot_three_step_stock_first(
+                        ops.ffx00_path(),
+                        &raw_s0,
+                        boot_state.mzd_boot_sha256.as_deref(),
+                        &opts.mzd_boot_payload,
+                        ops.boot1_path(),
+                        ops.write_auth(),
+                    )?;
+                    boot_state.mzd_boot_sha256 = Some(mzd_boot_flash.mzd_boot_sha256.clone());
+                    boot_state.default_os = DefaultOs::Custom;
+                    save_boot_state_atomic(&p3_state_path, &boot_state)
+                        .map_err(|e| OptionA2Error::Io(e.to_string()))?;
+                }
 
                 journal.stage = RecoveryStage::InstallMzdBootFlashed;
                 save_journal_durable(ops, &journal_path, &journal)?;
@@ -1054,6 +1330,498 @@ pub fn execute_path_a_ab_swap(
         rootfs_sha256: rootfs_sha,
         mzd_boot_flash,
         default_os: state.default_os,
+    })
+}
+
+/// Sanitize a Two-Stage OS slot `cmdline` file written to `p4:/mzd-boot/slots/{a|b}/boot/cmdline`:
+/// removes transient Live-USB, PID-1, and Stage 1 handoff tokens (Stage 1 appends fresh
+/// `mzd_boot.stage1_*` and `mzd_boot.slot={a|b}` tokens dynamically at boot).
+pub fn sanitize_two_stage_slot_cmdline(raw: &str) -> String {
+    raw.split_whitespace()
+        .filter(|tok| {
+            !tok.is_empty()
+                && tok.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                && !tok.starts_with("mzd_boot.live_usb=")
+                && !tok.starts_with("mzd_boot.stock_pid1=")
+                && !tok.starts_with("mzd_boot.skip_p3=")
+                && !tok.starts_with("mzd_boot.confirm_install=")
+                && !tok.starts_with("mzd_boot.initial_screen=")
+                && !tok.starts_with("mzd_boot.stage1_")
+                && !tok.starts_with("mzd_boot.slot=")
+                && !tok.starts_with("mzd_boot.attempt=")
+                && !tok.starts_with("rdinit=")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn ensure_persist_dirs(root: &Path) -> Result<(), OptionA2Error> {
+    for rel in [
+        "mzd-boot/slots/a",
+        "mzd-boot/slots/b",
+        "mzd-boot/persist",
+        "mzd-boot/persist/bluetooth",
+        "mzd-boot/persist/carplay",
+        "mzd-boot/persist/mzd",
+        "mzd-boot/persist/shaders",
+        "mzd-boot/persist/init",
+    ] {
+        fs::create_dir_all(root.join(rel))
+            .map_err(|e| OptionA2Error::Io(format!("create {rel}: {e}")))?;
+    }
+    Ok(())
+}
+
+fn classify_stage2_overlay_filename(bytes: &[u8]) -> Result<&'static str, OptionA2Error> {
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        Ok("stage2-overlay.cpio.gz")
+    } else if bytes.len() >= 6 && (&bytes[..6] == b"070701" || &bytes[..6] == b"070702") {
+        Ok("stage2-overlay.cpio")
+    } else {
+        Err(OptionA2Error::InvalidInput(
+            "stage2-overlay must be gzip (1f 8b) or uncompressed newc CPIO (070701/070702)"
+                .to_string(),
+        ))
+    }
+}
+
+fn classify_slot_initramfs_filename(bytes: &[u8]) -> Result<&'static str, OptionA2Error> {
+    if bytes.len() >= 4 && bytes[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        Ok("initramfs.cpio.zst")
+    } else if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        Ok("initramfs.cpio.gz")
+    } else if bytes.len() >= 6 && (&bytes[..6] == b"070701" || &bytes[..6] == b"070702") {
+        Ok("initrd.cpio")
+    } else {
+        Err(OptionA2Error::InvalidInput(
+            "slot initramfs missing zstd (28 b5 2f fd), gzip (1f 8b), or newc CPIO magic"
+                .to_string(),
+        ))
+    }
+}
+
+fn validate_zimage_bytes(bytes: &[u8], label: &str) -> Result<(), OptionA2Error> {
+    if bytes.len() < 0x30
+        || bytes[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4] != ARM_ZIMAGE_MAGIC_LE
+    {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "{label} missing ARM32 zImage magic (0x016f2818 @ 0x24)"
+        )));
+    }
+    let start = u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap());
+    let end = u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap());
+    if end <= start || (end - start) as usize > bytes.len() {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "{label} invalid zImage bounds (_start={start}, _end={end}, len={})",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_dtb_bytes(bytes: &[u8], label: &str) -> Result<(), OptionA2Error> {
+    if bytes.len() < 40 || bytes[0..4] != FDT_MAGIC_BE {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "{label} missing FDT magic (0xd00dfeed)"
+        )));
+    }
+    let totalsize = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    if totalsize < 40 || totalsize > bytes.len() {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "{label} truncated FDT (totalsize={totalsize}, len={})",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_two_stage_payload_upfront(ts: &TwoStagePayloadSpec) -> Result<(), OptionA2Error> {
+    let s1 = fs::read(&ts.stage1_bin_path).map_err(|e| {
+        OptionA2Error::Io(format!(
+            "read stage1_bin {}: {e}",
+            ts.stage1_bin_path.display()
+        ))
+    })?;
+    mzd_boot_layout::mzd1::parse_and_verify_mzd1(&s1)
+        .map_err(|e| OptionA2Error::IntegrityMismatch(format!("stage1_bin MZD1 verify: {e}")))?;
+    if let Some(exp) = ts.expected_stage1_sha256 {
+        let actual = Sha256::hash_bytes(&s1);
+        if actual != exp {
+            return Err(OptionA2Error::IntegrityMismatch(format!(
+                "stage1_bin SHA-256 mismatch (expected {exp}, got {actual})"
+            )));
+        }
+    }
+
+    let ov = fs::read(&ts.stage2_overlay_path).map_err(|e| {
+        OptionA2Error::Io(format!(
+            "read stage2_overlay {}: {e}",
+            ts.stage2_overlay_path.display()
+        ))
+    })?;
+    let _ = classify_stage2_overlay_filename(&ov)?;
+    if let Some(exp) = ts.expected_stage2_overlay_sha256 {
+        let actual = Sha256::hash_bytes(&ov);
+        if actual != exp {
+            return Err(OptionA2Error::IntegrityMismatch(format!(
+                "stage2_overlay SHA-256 mismatch (expected {exp}, got {actual})"
+            )));
+        }
+    }
+
+    let k = fs::read(&ts.slot_kernel_path).map_err(|e| {
+        OptionA2Error::Io(format!(
+            "read slot kernel {}: {e}",
+            ts.slot_kernel_path.display()
+        ))
+    })?;
+    validate_zimage_bytes(&k, "slot zImage")?;
+
+    let d = fs::read(&ts.slot_dtb_path).map_err(|e| {
+        OptionA2Error::Io(format!("read slot dtb {}: {e}", ts.slot_dtb_path.display()))
+    })?;
+    validate_dtb_bytes(&d, "slot board.dtb")?;
+
+    if let Some(ref ir_path) = ts.slot_initramfs_path {
+        let ir = fs::read(ir_path).map_err(|e| {
+            OptionA2Error::Io(format!("read slot initramfs {}: {e}", ir_path.display()))
+        })?;
+        let _ = classify_slot_initramfs_filename(&ir)?;
+    }
+    Ok(())
+}
+
+/// Populate `p3:/mzd-boot/factory/` with this vehicle's own extracted Stock `3.0.35` boot images
+/// (`stock-zimage`, `stock-initrd`, `stock-cmdline` from `/dev/ffx00` `1..=7,788` — zero
+/// redistribution!), factory backups (`mbr-factory.bin`, `ffx00-sector0.bin`), and the verified
+/// Stage 2 overlay (`stage2-overlay.cpio.gz` or `stage2-overlay.cpio`).
+pub fn stage_two_stage_p3_factory_files(
+    p3_dir: &Path,
+    raw_mbr: &[u8; SECTOR_SIZE],
+    raw_s0: &[u8; SECTOR_SIZE],
+    ffx00_path: &Path,
+    stage2_overlay_path: &Path,
+    expected_stage2_overlay_sha256: Option<Digest>,
+) -> Result<(), OptionA2Error> {
+    let factory_dir = p3_dir.join("mzd-boot/factory");
+    fs::create_dir_all(&factory_dir)
+        .map_err(|e| OptionA2Error::Io(format!("create {}: {e}", factory_dir.display())))?;
+
+    write_atomic_regular_backup(&p3_dir.join(FACTORY_MBR_REL_PATH), raw_mbr)?;
+    write_atomic_regular_backup(&p3_dir.join(FACTORY_SECTOR0_REL_PATH), raw_s0)?;
+
+    let stock = extract_stock_components_from_ffx00(ffx00_path, raw_s0)?;
+    write_atomic_regular_backup(&p3_dir.join(STAGE2_STOCK_ZIMAGE_REL), &stock.stock_zimage)?;
+    write_atomic_regular_backup(&p3_dir.join(STAGE2_STOCK_INITRD_REL), &stock.stock_initrd)?;
+    let cmd_bytes = format!("{}\n", stock.stock_cmdline.trim());
+    write_atomic_regular_backup(&p3_dir.join(STAGE2_STOCK_CMDLINE_REL), cmd_bytes.as_bytes())?;
+
+    let ov_bytes = fs::read(stage2_overlay_path).map_err(|e| {
+        OptionA2Error::Io(format!(
+            "read stage2_overlay {}: {e}",
+            stage2_overlay_path.display()
+        ))
+    })?;
+    let target_name = classify_stage2_overlay_filename(&ov_bytes)?;
+    let actual_ov_sha = Sha256::hash_bytes(&ov_bytes);
+    if let Some(exp) = expected_stage2_overlay_sha256
+        && actual_ov_sha != exp
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "stage2_overlay SHA-256 mismatch (expected {exp}, got {actual_ov_sha})"
+        )));
+    }
+    let sibling = if target_name == "stage2-overlay.cpio.gz" {
+        "stage2-overlay.cpio"
+    } else {
+        "stage2-overlay.cpio.gz"
+    };
+    let _ = fs::remove_file(factory_dir.join(sibling));
+    let written_sha = write_atomic_regular_backup(&factory_dir.join(target_name), &ov_bytes)?;
+    if written_sha != actual_ov_sha {
+        return Err(OptionA2Error::IntegrityMismatch(
+            "stage2_overlay write SHA-256 mismatch".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Stage Stage 1's canonical per-slot Linux boot files under `p4:/mzd-boot/slots/{a|b}/boot/`:
+/// `zImage`, `board.dtb`, optional `initramfs.cpio.{zst,gz}` / `initrd.cpio`, and sanitized
+/// `cmdline` — 100% matching `boot/stage1/board/mazda/cmu_gen1/cmu_gen1.c::try_boot_linux_dir`.
+pub fn stage_two_stage_slot_boot_files(
+    p4_dir: &Path,
+    slot: SlotId,
+    slot_meta: &mut SlotMetadata,
+    kernel_path: &Path,
+    dtb_path: &Path,
+    initramfs_path: Option<&Path>,
+    cmdline: Option<&str>,
+) -> Result<(), OptionA2Error> {
+    let slot_rel = format!("mzd-boot/slots/{}", slot.as_str());
+    let boot_dir = p4_dir.join(&slot_rel).join("boot");
+    fs::create_dir_all(&boot_dir)
+        .map_err(|e| OptionA2Error::Io(format!("create {}: {e}", boot_dir.display())))?;
+
+    let k_bytes = fs::read(kernel_path)
+        .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", kernel_path.display())))?;
+    validate_zimage_bytes(&k_bytes, "slot zImage")?;
+    let k_sha = write_atomic_regular_backup(&boot_dir.join("zImage"), &k_bytes)?;
+
+    let d_bytes = fs::read(dtb_path)
+        .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", dtb_path.display())))?;
+    validate_dtb_bytes(&d_bytes, "slot board.dtb")?;
+    let _ = write_atomic_regular_backup(&boot_dir.join("board.dtb"), &d_bytes)?;
+
+    slot_meta.kernel_relpath = Some(format!("{slot_rel}/boot/zImage"));
+    slot_meta.dtb_relpath = Some(format!("{slot_rel}/boot/board.dtb"));
+    slot_meta.kernel_sha256 = Some(k_sha.to_string());
+
+    // Remove all known initrd filenames first so Stage 1 can never pick a stale older format.
+    for old_name in [
+        "initramfs.cpio.zst",
+        "initramfs.cpio.gz",
+        "initrd.cpio.gz",
+        "initrd.cpio",
+    ] {
+        let _ = fs::remove_file(boot_dir.join(old_name));
+    }
+    if let Some(ir_path) = initramfs_path {
+        let ir_bytes = fs::read(ir_path)
+            .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", ir_path.display())))?;
+        let ir_name = classify_slot_initramfs_filename(&ir_bytes)?;
+        let _ = write_atomic_regular_backup(&boot_dir.join(ir_name), &ir_bytes)?;
+        slot_meta.initramfs_relpath = Some(format!("{slot_rel}/boot/{ir_name}"));
+    } else {
+        slot_meta.initramfs_relpath = None;
+    }
+
+    let cmd_file = boot_dir.join("cmdline");
+    if let Some(raw_cmd) = cmdline {
+        let clean = sanitize_two_stage_slot_cmdline(raw_cmd);
+        if !clean.is_empty() {
+            write_atomic_regular_backup(&cmd_file, format!("{clean}\n").as_bytes())?;
+            slot_meta.cmdline = Some(clean);
+        } else {
+            let _ = fs::remove_file(&cmd_file);
+            slot_meta.cmdline = None;
+        }
+    } else {
+        let _ = fs::remove_file(&cmd_file);
+        slot_meta.cmdline = None;
+    }
+
+    Ok(())
+}
+
+/// Check if an existing `p3:/mzd-boot/factory/stage2-overlay.{cpio.gz,cpio}` already matches
+/// `expected_sha256` (strictly read-only — lets Stage 2 avoid unnecessary RW remount of `p3`).
+pub fn p3_stage2_overlay_matches_sha256(p3_dir: &Path, expected_sha256: Digest) -> bool {
+    let factory_dir = p3_dir.join("mzd-boot/factory");
+    for name in ["stage2-overlay.cpio.gz", "stage2-overlay.cpio"] {
+        let p = factory_dir.join(name);
+        if let Ok(bytes) = fs::read(&p)
+            && Sha256::hash_bytes(&bytes) == expected_sha256
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Update Stage 1 `mzd-stage1.bin` in `/dev/ffx00` (~2 s via Stage-0 Stock-first 2-entry TOOB),
+/// performing **zero NAND writes** when the live installed Stage 1 SHA-256 already matches!
+/// Optionally refreshes `p3:/mzd-boot/factory/stage2-overlay.cpio[.gz]` when `p3_rw_overlay` is
+/// provided and its SHA-256 changed.
+#[allow(clippy::too_many_arguments)]
+pub fn update_stage1_bootloader(
+    ffx00_target: &Path,
+    factory_sector0: &[u8; SECTOR_SIZE],
+    stage1_bin_path: &Path,
+    expected_stage1_sha256: Option<Digest>,
+    expected_stock_sha256: Option<Digest>,
+    boot1_path: Option<&Path>,
+    p3_rw_overlay: Option<(&Path, &Path, Option<Digest>)>,
+    auth: WriteSafetyAuth,
+) -> Result<Stage1UpdateReport, OptionA2Error> {
+    validate_factory_sector0(factory_sector0)?;
+    let s1_bytes = fs::read(stage1_bin_path).map_err(|e| {
+        OptionA2Error::Io(format!(
+            "read stage1_bin {}: {e}",
+            stage1_bin_path.display()
+        ))
+    })?;
+    let s1_hdr = mzd_boot_layout::mzd1::parse_and_verify_mzd1(&s1_bytes)
+        .map_err(|e| OptionA2Error::IntegrityMismatch(format!("MZD1 verify failed: {e}")))?;
+    let target_sha = Sha256::hash_bytes(&s1_bytes);
+    if let Some(exp) = expected_stage1_sha256
+        && target_sha != exp
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "stage1_bin SHA-256 mismatch (expected {exp}, got {target_sha})"
+        )));
+    }
+
+    let mut stage2_overlay_updated = false;
+    if let Some((p3_rw_dir, ov_path, exp_ov_sha)) = p3_rw_overlay {
+        let ov_bytes = fs::read(ov_path).map_err(|e| {
+            OptionA2Error::Io(format!("read stage2_overlay {}: {e}", ov_path.display()))
+        })?;
+        let target_name = classify_stage2_overlay_filename(&ov_bytes)?;
+        let actual_ov_sha = Sha256::hash_bytes(&ov_bytes);
+        if let Some(exp) = exp_ov_sha
+            && actual_ov_sha != exp
+        {
+            return Err(OptionA2Error::IntegrityMismatch(format!(
+                "stage2_overlay SHA-256 mismatch (expected {exp}, got {actual_ov_sha})"
+            )));
+        }
+        if !p3_stage2_overlay_matches_sha256(p3_rw_dir, actual_ov_sha) {
+            let factory_dir = p3_rw_dir.join("mzd-boot/factory");
+            fs::create_dir_all(&factory_dir)
+                .map_err(|e| OptionA2Error::Io(format!("create {}: {e}", factory_dir.display())))?;
+            let sibling = if target_name == "stage2-overlay.cpio.gz" {
+                "stage2-overlay.cpio"
+            } else {
+                "stage2-overlay.cpio.gz"
+            };
+            let _ = fs::remove_file(factory_dir.join(sibling));
+            write_atomic_regular_backup(&factory_dir.join(target_name), &ov_bytes)?;
+            stage2_overlay_updated = true;
+        }
+    }
+
+    if let Some(installed) = inspect_installed_stage1_mzd1(ffx00_target)?
+        && installed.sha256 == target_sha
+    {
+        return Ok(Stage1UpdateReport {
+            skipped_identical: true,
+            stage0_reverted_stock: false,
+            stage1_version: installed.header.semver_string(),
+            stage1_sha256: target_sha.to_string(),
+            stage2_overlay_updated,
+        });
+    }
+
+    let rep = install_stage1_toob(
+        ffx00_target,
+        stage1_bin_path,
+        factory_sector0,
+        &Stage1InstallOptions {
+            cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
+            expected_stock_sha256,
+            expected_stage1_sha256: Some(target_sha),
+            boot1_path: boot1_path.map(Path::to_path_buf),
+            require_clean_canvas: false,
+            allow_upgrade_from_option_a2: true,
+            dry_run: false,
+            auth,
+        },
+    )?;
+    Ok(Stage1UpdateReport {
+        skipped_identical: false,
+        stage0_reverted_stock: rep.stage0_reverted_stock,
+        stage1_version: s1_hdr.semver_string(),
+        stage1_sha256: rep.stage1_sha256.to_string(),
+        stage2_overlay_updated,
+    })
+}
+
+/// Two-Stage `#37 + #38` thrash-free A/B OS swap on `mmcblk0p4`:
+/// - Reads authoritative `active_slot` from `MZB1` on `boot1` (so a rolled-back live slot can
+///   never be clobbered) and writes strictly to the inactive slot `p4:/mzd-boot/slots/{a|b}/`
+///   (`rootfs/` + canonical Stage 1 `boot/{zImage,board.dtb,initramfs...,cmdline}`).
+/// - Optionally runs ~2 s [`update_stage1_bootloader`] (`0` NAND writes when Stage 1 SHA-256
+///   already matches!).
+/// - Atomically flips `MZB1` (`pending_slot = Some(target)`, `boot_attempts = 0`,
+///   `default_os = Custom`, `next_action = InstallComplete`) and saves `p4/mzd-boot/boot-state.toml`.
+pub fn execute_two_stage_ab_swap(
+    opts: &TwoStageSwapOptions,
+) -> Result<PathASwapReport, OptionA2Error> {
+    let state_path = opts.p4_dir.join(BOOT_STATE_REL_PATH);
+    let mut state =
+        load_boot_state(&state_path).map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+
+    let mzb_arb = read_mzb1_from_boot1(&opts.boot1_path, opts.auth.allow_regular_file)
+        .map_err(OptionA2Error::Io)?
+        .ok_or_else(|| {
+            OptionA2Error::SafetyInterlock(format!(
+                "two-stage A/B swap requires a valid MZB1 control block on {}",
+                opts.boot1_path.display()
+            ))
+        })?;
+    let prev_active = mzb_arb.block.active_slot;
+    let target = prev_active.other();
+
+    let mut slot_meta = stage_os_into_slot(&opts.p4_dir, target, &opts.os_spec)?;
+    stage_two_stage_slot_boot_files(
+        &opts.p4_dir,
+        target,
+        &mut slot_meta,
+        &opts.slot_kernel_path,
+        &opts.slot_dtb_path,
+        opts.slot_initramfs_path.as_deref(),
+        opts.slot_cmdline.as_deref(),
+    )?;
+    let rootfs_sha = slot_meta.rootfs_sha256.clone().unwrap_or_default();
+
+    let mut mzd_boot_flash = None;
+    let mut new_mb_sha = None;
+    if let Some(ref s1_path) = opts.stage1_bin_path {
+        let factory_s0 = read_prefix_512(&opts.p3_dir.join(FACTORY_SECTOR0_REL_PATH))?;
+        let ov_arg = if opts.allow_p3_overlay_refresh {
+            opts.stage2_overlay_path.as_deref().map(|ov| {
+                (
+                    opts.p3_dir.as_path(),
+                    ov,
+                    opts.expected_stage2_overlay_sha256,
+                )
+            })
+        } else {
+            None
+        };
+        let upd = update_stage1_bootloader(
+            &opts.ffx00_path,
+            &factory_s0,
+            s1_path,
+            opts.expected_stage1_sha256,
+            opts.expected_stock_sha256,
+            Some(&opts.boot1_path),
+            ov_arg,
+            opts.auth,
+        )?;
+        new_mb_sha = Some(upd.stage1_sha256.clone());
+        mzd_boot_flash = Some(MzdBootFlashReport {
+            skipped_identical: upd.skipped_identical,
+            step1_reverted_to_stock_first: upd.stage0_reverted_stock,
+            mzd_boot_sha256: upd.stage1_sha256,
+        });
+    }
+
+    // Update boot-state.toml first, then commit atomic MZB1 pending_slot flip on boot1 LAST!
+    state
+        .commit_slot_install(target, slot_meta, new_mb_sha)
+        .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
+    save_boot_state_atomic(&state_path, &state).map_err(|e| OptionA2Error::Io(e.to_string()))?;
+
+    update_mzb1_atomic_on_boot1(&opts.boot1_path, opts.auth.allow_regular_file, |cur| {
+        let mut next = cur.clone();
+        next.active_slot = prev_active;
+        next.pending_slot = Some(target);
+        next.boot_attempts = 0;
+        next.default_os = DefaultOs::Custom;
+        next.next_action = Mzb1NextAction::InstallComplete;
+        next.last_stage1_rc = 0;
+        Ok(next)
+    })
+    .map_err(OptionA2Error::Io)?;
+
+    Ok(PathASwapReport {
+        previous_active_slot: prev_active,
+        target_slot: target,
+        rootfs_sha256: rootfs_sha,
+        mzd_boot_flash,
+        default_os: DefaultOs::Custom,
     })
 }
 
@@ -1797,11 +2565,13 @@ mod tests {
         mbr_file: PathBuf,
         p1_dir: PathBuf,
         p3_dir: PathBuf,
+        p4_dir: Option<PathBuf>,
         ffx00: PathBuf,
         boot1: PathBuf,
         p1_format_calls: usize,
         p1_fsck_calls: usize,
         p3_format_calls: usize,
+        p4_format_calls: usize,
         progress_events: Vec<(PathAProgressPhase, u8, bool)>,
         events: std::cell::RefCell<Vec<MockOpEvent>>,
         fail_sync_on_stage: Option<RecoveryStage>,
@@ -1861,6 +2631,21 @@ mod tests {
                 fs::remove_dir_all(&self.p3_dir).unwrap();
             }
             fs::create_dir_all(&self.p3_dir).unwrap();
+            Ok(())
+        }
+        fn p4_dir(&self) -> Option<&Path> {
+            self.p4_dir.as_deref()
+        }
+        fn format_and_mount_p4(&mut self, _p4_sectors: u64) -> Result<(), OptionA2Error> {
+            self.p4_format_calls += 1;
+            let p4 = self
+                .p4_dir
+                .as_ref()
+                .ok_or_else(|| OptionA2Error::InvalidInput("mock missing p4_dir".into()))?;
+            if p4.exists() {
+                fs::remove_dir_all(p4).unwrap();
+            }
+            fs::create_dir_all(p4).unwrap();
             Ok(())
         }
         fn ffx00_path(&self) -> &Path {
@@ -1972,11 +2757,13 @@ mod tests {
             mbr_file: mbr_file.clone(),
             p1_dir: p1_dir.clone(),
             p3_dir: p3_dir.clone(),
+            p4_dir: None,
             ffx00: ffx00.clone(),
             boot1: boot1.clone(),
             p1_format_calls: 0,
             p1_fsck_calls: 0,
             p3_format_calls: 0,
+            p4_format_calls: 0,
             progress_events: Vec::new(),
             events: std::cell::RefCell::new(Vec::new()),
             fail_sync_on_stage: None,
@@ -2005,6 +2792,7 @@ mod tests {
                 cmdline: "greenlight.direct_ibc=1".to_string(),
                 expected_stock_sha256: Some(stock_sha),
             },
+            two_stage: None,
             stop_after_stage_for_test: Some(RecoveryStage::InstallMbrPatched),
         };
         let cut_rep = execute_path_a_install_or_resume(&mut ops, &install_opts).unwrap();
@@ -2473,6 +3261,7 @@ mod tests {
                 cmdline: "greenlight.direct_ibc=1".to_string(),
                 expected_stock_sha256: Some(stock_sha),
             },
+            two_stage: None,
             stop_after_stage_for_test: None,
         };
 
@@ -2484,11 +3273,13 @@ mod tests {
             mbr_file: mbr_file.clone(),
             p1_dir: p1_dir.clone(),
             p3_dir: p3_dir.clone(),
+            p4_dir: None,
             ffx00: ffx00.clone(),
             boot1: boot1.clone(),
             p1_format_calls: 0,
             p1_fsck_calls: 0,
             p3_format_calls: 0,
+            p4_format_calls: 0,
             progress_events: Vec::new(),
             events: std::cell::RefCell::new(Vec::new()),
             fail_sync_on_stage: Some(RecoveryStage::InstallBackupP1Verified),
@@ -2986,11 +3777,13 @@ mod tests {
             mbr_file: mbr_file.clone(),
             p1_dir: p1_dir.clone(),
             p3_dir: p3_dir.clone(),
+            p4_dir: None,
             ffx00: ffx00.clone(),
             boot1: boot1.clone(),
             p1_format_calls: 0,
             p1_fsck_calls: 0,
             p3_format_calls: 0,
+            p4_format_calls: 0,
             progress_events: Vec::new(),
             events: std::cell::RefCell::new(Vec::new()),
             fail_sync_on_stage: None,
@@ -3032,6 +3825,277 @@ mod tests {
             first_ffx < write_mbr,
             "INV-05 violated: /dev/ffx00 Sector 0 MUST be restored BEFORE writing factory MBR"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_stage_four_partition_install_ab_swap_bootloader_update_resume_and_0byte_uninstall() {
+        use mzd_boot_layout::mzd1::build_synthetic_mzd1_image;
+
+        let root = std::env::temp_dir().join(format!("mzd-two-stage-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let factory_layout = FactoryMbrLayout::hardware_factory();
+        let factory_mbr = make_synthetic_factory_mbr(&factory_layout);
+        let mbr_file = root.join("mmcblk0.mbr");
+        fs::write(&mbr_file, factory_mbr).unwrap();
+
+        let ffx00 = root.join("ffx00.img");
+        let (factory_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
+
+        let boot1 = root.join("mmcblk0boot1.img");
+        fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
+
+        let p1_dir = root.join("p1_resources");
+        fs::create_dir_all(p1_dir.join("jci/fonts")).unwrap();
+        fs::write(p1_dir.join("jci/fonts/mazda.ttf"), vec![0x42u8; 32 * 1024]).unwrap();
+        let orig_p1_hash = hash_dir_tree(&p1_dir, |_, _| {}).unwrap();
+
+        let p3_dir = root.join("p3_stage2");
+        let p4_dir = root.join("p4_os");
+        let scratch_dir = root.join("usb_scratch");
+        fs::create_dir_all(&p3_dir).unwrap();
+        fs::create_dir_all(&p4_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        // Build synthetic Two-Stage bundle v1 (Stage 1 v1.0.0 + gzipped Stage 2 overlay + slot kernel/dtb/zstd initramfs + rootfs)
+        let s1_v1 = build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0xaau8; 76 * 1024]);
+        let s1_v1_path = root.join("mzd-stage1-v1.bin");
+        fs::write(&s1_v1_path, &s1_v1).unwrap();
+        let s1_v1_sha = Sha256::hash_bytes(&s1_v1);
+
+        let mut ov_v1 = vec![0x1fu8, 0x8bu8, 0x08u8, 0x00u8];
+        ov_v1.extend_from_slice(b"synthetic-stage2-overlay-v1");
+        let ov_v1_path = root.join("stage2-overlay-v1.cpio.gz");
+        fs::write(&ov_v1_path, &ov_v1).unwrap();
+        let ov_v1_sha = Sha256::hash_bytes(&ov_v1);
+
+        let slot_k = root.join("zImage-slot");
+        make_synthetic_zimage_dtb(&slot_k, 0x55);
+        let slot_dtb = root.join("board.dtb");
+        let mut dtb_bytes = vec![0u8; 4096];
+        dtb_bytes[0..4].copy_from_slice(&FDT_MAGIC_BE);
+        dtb_bytes[4..8].copy_from_slice(&(4096u32).to_be_bytes());
+        fs::write(&slot_dtb, &dtb_bytes).unwrap();
+        let slot_ir = root.join("slot-initramfs.cpio.zst");
+        let mut zst_ir = vec![0x28u8, 0xb5u8, 0x2fu8, 0xfdu8];
+        zst_ir.extend_from_slice(b"synthetic-zstd-slot-initramfs");
+        fs::write(&slot_ir, &zst_ir).unwrap();
+
+        let os_v1_dir = root.join("os_v1_rootfs");
+        fs::create_dir_all(os_v1_dir.join("bin")).unwrap();
+        fs::write(os_v1_dir.join("init"), b"#!/bin/sh\n").unwrap();
+        fs::write(os_v1_dir.join("bin/os-daemon"), b"daemon-v1").unwrap();
+
+        let mut ops = MockPathAOps {
+            disk: factory_layout.disk,
+            scratch_dir: scratch_dir.clone(),
+            mbr_file: mbr_file.clone(),
+            p1_dir: p1_dir.clone(),
+            p3_dir: p3_dir.clone(),
+            p4_dir: Some(p4_dir.clone()),
+            ffx00: ffx00.clone(),
+            boot1: boot1.clone(),
+            p1_format_calls: 0,
+            p1_fsck_calls: 0,
+            p3_format_calls: 0,
+            p4_format_calls: 0,
+            progress_events: Vec::new(),
+            events: std::cell::RefCell::new(Vec::new()),
+            fail_sync_on_stage: None,
+        };
+
+        // 1. Power-cut fault injection right after InstallP3Populated, then clean Resume!
+        let mut inst_opts = PathAInstallOptions {
+            scratch_dir: scratch_dir.clone(),
+            scratch_kind: ScratchMediaKind::UsbDrive,
+            min_scratch_free_bytes: 1024 * 1024,
+            policy: ShrinkPolicy::default(),
+            os_spec: SlotOsInstallSpec {
+                os_id: Some("greenlight".to_string()),
+                os_name: "Greenlight".to_string(),
+                os_version: Some("1.0.0".to_string()),
+                boot_mode: SlotBootMode::SwitchRoot,
+                rootfs_source: RootfsSource::Directory(os_v1_dir),
+                kexec_kernel: None,
+                kexec_dtb: None,
+                kexec_initramfs: None,
+                cmdline: Some("console=ttymxc1,115200 mzd_boot.live_usb=1".to_string()),
+            },
+            mzd_boot_payload: MzdBootPayloadSpec {
+                kernel_zimage_dtb: PathBuf::new(),
+                initramfs_cpio: PathBuf::new(),
+                cmdline: String::new(),
+                expected_stock_sha256: Some(stock_sha),
+            },
+            two_stage: Some(TwoStagePayloadSpec {
+                stage1_bin_path: s1_v1_path.clone(),
+                expected_stage1_sha256: Some(s1_v1_sha),
+                stage2_overlay_path: ov_v1_path.clone(),
+                expected_stage2_overlay_sha256: Some(ov_v1_sha),
+                slot_kernel_path: slot_k.clone(),
+                slot_dtb_path: slot_dtb.clone(),
+                slot_initramfs_path: Some(slot_ir.clone()),
+                slot_cmdline: Some("console=ttymxc1,115200 mzd_boot.live_usb=1 quiet".to_string()),
+                expected_stock_sha256: Some(stock_sha),
+            }),
+            stop_after_stage_for_test: Some(RecoveryStage::InstallP3Populated),
+        };
+        let cut = execute_path_a_install_or_resume(&mut ops, &inst_opts)
+            .expect("stop after InstallP3Populated");
+        assert!(!cut.recovery_cleaned);
+        assert!(inspect_installed_stage1_mzd1(&ffx00).unwrap().is_none());
+
+        // Resume completes MZB1 + Stage 1 flash + cleanup!
+        inst_opts.stop_after_stage_for_test = None;
+        let rep = execute_path_a_install_or_resume(&mut ops, &inst_opts)
+            .expect("resume two-stage install");
+        assert_eq!(rep.resumed_from, Some(RecoveryStage::InstallP3Populated));
+        assert!(rep.recovery_cleaned);
+        assert_eq!(ops.p3_format_calls, 1);
+        assert_eq!(ops.p4_format_calls, 1);
+
+        // Verify 4-partition MBR (p3 16 MiB + p4 OS!), p3 factory files, p4 Slot A canonical paths, MZB1, & Stage 1 MZD1!
+        let cur_mbr = read_prefix_512(&mbr_file).unwrap();
+        assert!(cur_mbr[494..510].iter().any(|&b| b != 0));
+        assert!(p3_dir.join(FACTORY_MBR_REL_PATH).is_file());
+        assert!(p3_dir.join(FACTORY_SECTOR0_REL_PATH).is_file());
+        assert!(p3_dir.join(STAGE2_STOCK_ZIMAGE_REL).is_file());
+        assert!(p3_dir.join(STAGE2_STOCK_INITRD_REL).is_file());
+        assert!(p3_dir.join(STAGE2_STOCK_CMDLINE_REL).is_file());
+        assert!(
+            p3_dir
+                .join("mzd-boot/factory/stage2-overlay.cpio.gz")
+                .is_file()
+        );
+
+        assert!(p4_dir.join("mzd-boot/slots/a/boot/zImage").is_file());
+        assert!(p4_dir.join("mzd-boot/slots/a/boot/board.dtb").is_file());
+        assert!(
+            p4_dir
+                .join("mzd-boot/slots/a/boot/initramfs.cpio.zst")
+                .is_file()
+        );
+        let staged_cmd = fs::read_to_string(p4_dir.join("mzd-boot/slots/a/boot/cmdline")).unwrap();
+        assert_eq!(staged_cmd.trim(), "console=ttymxc1,115200 quiet");
+        assert!(p4_dir.join("mzd-boot/persist/carplay").is_dir());
+        assert!(p4_dir.join("mzd-boot/persist/shaders").is_dir());
+
+        let mzb1 = read_mzb1_from_boot1(&boot1, true)
+            .unwrap()
+            .expect("MZB1 written");
+        assert_eq!(mzb1.block.stage2_part_num, 3);
+        assert_eq!(mzb1.block.os_part_num, 4);
+        assert_eq!(mzb1.block.active_slot, SlotId::A);
+        assert_eq!(mzb1.block.pending_slot, None);
+        assert_eq!(mzb1.block.default_os, DefaultOs::Custom);
+        assert_eq!(mzb1.block.next_action, Mzb1NextAction::InstallComplete);
+        assert!(mzb1.block.p3_sectors > 0 && mzb1.block.p4_sectors > 0);
+
+        let s1_live = inspect_installed_stage1_mzd1(&ffx00)
+            .unwrap()
+            .expect("Stage 1 installed");
+        assert_eq!(s1_live.header.semver_string(), "1.0.0");
+        assert_eq!(s1_live.sha256, s1_v1_sha);
+
+        // 2. Two-Stage A/B Swap to Slot B with IDENTICAL Stage 1 (0 NAND writes!)
+        let os_v2_dir = root.join("os_v2_rootfs");
+        fs::create_dir_all(os_v2_dir.join("bin")).unwrap();
+        fs::write(os_v2_dir.join("init"), b"#!/bin/sh\n").unwrap();
+        fs::write(os_v2_dir.join("bin/os-daemon"), b"daemon-v2").unwrap();
+
+        let swap1 = execute_two_stage_ab_swap(&TwoStageSwapOptions {
+            p4_dir: p4_dir.clone(),
+            p3_dir: p3_dir.clone(),
+            ffx00_path: ffx00.clone(),
+            boot1_path: boot1.clone(),
+            auth: ops.write_auth(),
+            os_spec: SlotOsInstallSpec {
+                os_id: Some("greenlight".to_string()),
+                os_name: "Greenlight".to_string(),
+                os_version: Some("1.1.0".to_string()),
+                boot_mode: SlotBootMode::SwitchRoot,
+                rootfs_source: RootfsSource::Directory(os_v2_dir.clone()),
+                kexec_kernel: None,
+                kexec_dtb: None,
+                kexec_initramfs: None,
+                cmdline: Some("console=ttymxc1,115200".to_string()),
+            },
+            slot_kernel_path: slot_k.clone(),
+            slot_dtb_path: slot_dtb.clone(),
+            slot_initramfs_path: Some(slot_ir.clone()),
+            slot_cmdline: Some("console=ttymxc1,115200".to_string()),
+            stage1_bin_path: Some(s1_v1_path),
+            expected_stage1_sha256: Some(s1_v1_sha),
+            stage2_overlay_path: Some(ov_v1_path),
+            expected_stage2_overlay_sha256: Some(ov_v1_sha),
+            expected_stock_sha256: Some(stock_sha),
+            allow_p3_overlay_refresh: true,
+        })
+        .expect("two-stage A/B swap with identical Stage 1");
+        assert_eq!(swap1.previous_active_slot, SlotId::A);
+        assert_eq!(swap1.target_slot, SlotId::B);
+        assert!(swap1.mzd_boot_flash.as_ref().unwrap().skipped_identical);
+        assert!(p4_dir.join("mzd-boot/slots/b/boot/zImage").is_file());
+        let mzb_swap = read_mzb1_from_boot1(&boot1, true).unwrap().unwrap();
+        assert_eq!(mzb_swap.block.active_slot, SlotId::A);
+        assert_eq!(mzb_swap.block.pending_slot, Some(SlotId::B));
+
+        // 3. Stage 1 Bootloader Update v1.0.0 -> v1.2.0 + refreshed raw CPIO Stage 2 overlay!
+        let s1_v2 = build_synthetic_mzd1_image(1, 2, 0, 1, &vec![0xccu8; 78 * 1024]);
+        let s1_v2_path = root.join("mzd-stage1-v2.bin");
+        fs::write(&s1_v2_path, &s1_v2).unwrap();
+        let s1_v2_sha = Sha256::hash_bytes(&s1_v2);
+        let ov_v2 = b"070701synthetic-stage2-overlay-v2-raw-cpio".to_vec();
+        let ov_v2_path = root.join("stage2-overlay-v2.cpio");
+        fs::write(&ov_v2_path, &ov_v2).unwrap();
+        let ov_v2_sha = Sha256::hash_bytes(&ov_v2);
+
+        let upd = update_stage1_bootloader(
+            &ffx00,
+            &factory_s0,
+            &s1_v2_path,
+            Some(s1_v2_sha),
+            Some(stock_sha),
+            Some(&boot1),
+            Some((&p3_dir, &ov_v2_path, Some(ov_v2_sha))),
+            ops.write_auth(),
+        )
+        .expect("update Stage 1 to v1.2.0");
+        assert!(!upd.skipped_identical);
+        assert!(upd.stage0_reverted_stock);
+        assert_eq!(upd.stage1_version, "1.2.0");
+        assert!(upd.stage2_overlay_updated);
+        assert!(
+            p3_dir
+                .join("mzd-boot/factory/stage2-overlay.cpio")
+                .is_file()
+        );
+        assert!(
+            !p3_dir
+                .join("mzd-boot/factory/stage2-overlay.cpio.gz")
+                .exists()
+        );
+
+        // 4. Option 2A 0-byte-diff Factory Uninstall restores factory MBR, Sector 0, p1, & scrubs boot1!
+        let un_rep = execute_path_a_uninstall_or_resume(
+            &mut ops,
+            &PathAUninstallOptions {
+                scratch_dir: scratch_dir.clone(),
+                scratch_kind: ScratchMediaKind::UsbDrive,
+                min_scratch_free_bytes: 1024 * 1024,
+                os_name: "Greenlight".to_string(),
+                expected_stock_sha256: Some(stock_sha),
+                stock_toob_fallback: None,
+                stop_after_stage_for_test: None,
+            },
+        )
+        .expect("0-byte-diff uninstall from Two-Stage 4-part layout");
+        assert_eq!(read_prefix_512(&mbr_file).unwrap(), factory_mbr);
+        assert_eq!(read_prefix_512(&ffx00).unwrap(), factory_s0);
+        assert_eq!(un_rep.restored_p1_tree_sha256, orig_p1_hash.tree_sha256);
+        assert!(read_mzb1_from_boot1(&boot1, true).unwrap().is_none());
         let _ = fs::remove_dir_all(&root);
     }
 }

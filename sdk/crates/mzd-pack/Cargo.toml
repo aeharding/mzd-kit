@@ -21,4 +21,5 @@ path = "src/main.rs"
 
 [dependencies]
 mzd-boot-kexec = { path = "../../../boot/crates/mzd-boot-kexec", version = "0.4.0" }
+mzd-boot-layout = { path = "../../../boot/crates/mzd-boot-layout", version = "0.4.0" }
 mzd-option-a2-ffx00 = { path = "../../../boot/crates/mzd-option-a2-ffx00", version = "0.4.0" }

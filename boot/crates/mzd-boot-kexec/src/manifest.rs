@@ -91,12 +91,23 @@ pub struct LiveUsbManifest {
     /// flashed into `/dev/ffx00` during Path A installs/bootloader updates when `initramfs` is a
     /// larger Live-USB `Try` guest initramfs. Falls back to `initramfs` when omitted.
     pub mzd_boot_initramfs: Option<PathBuf>,
+    /// Optional `#38` Stage 1 bare-metal SPL image (`MZD1` header + CRC-32 verified, `<= 256 KiB`)
+    /// flashed into `/dev/ffx00` during Two-Stage 4-partition installs and bootloader updates.
+    pub stage1_bin: Option<PathBuf>,
+    /// Optional `#37` Pure-Stock-`3.0.35` Stage 2 overlay (`stage2-overlay.cpio.gz` or `.cpio`)
+    /// installed into `p3:/mzd-boot/factory/` and used for direct Bone-Stock OEM -> Stage 2 entry.
+    pub stage2_overlay: Option<PathBuf>,
+    /// Optional minimal slot switch-root initramfs staged into `p4:/mzd-boot/slots/{a|b}/boot/`.
+    pub slot_initramfs: Option<PathBuf>,
     pub cmdline: Option<String>,
     pub kexec_module_sha256: Option<Digest>,
     pub kernel_sha256: Digest,
     pub dtb_sha256: Digest,
     pub initramfs_sha256: Option<Digest>,
     pub mzd_boot_initramfs_sha256: Option<Digest>,
+    pub stage1_bin_sha256: Option<Digest>,
+    pub stage2_overlay_sha256: Option<Digest>,
+    pub slot_initramfs_sha256: Option<Digest>,
     /// Optional pack-time SHA-256 of `rootfs.tar` for zero-unpack OS identity matching.
     pub rootfs_tar_sha256: Option<Digest>,
     pub safety: ManifestSafety,
@@ -259,12 +270,18 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
     let mut dtb: Option<PathBuf> = None;
     let mut initramfs: Option<PathBuf> = None;
     let mut mzd_boot_initramfs: Option<PathBuf> = None;
+    let mut stage1_bin: Option<PathBuf> = None;
+    let mut stage2_overlay: Option<PathBuf> = None;
+    let mut slot_initramfs: Option<PathBuf> = None;
     let mut cmdline: Option<String> = None;
     let mut kexec_module_sha256: Option<Digest> = None;
     let mut kernel_sha256: Option<Digest> = None;
     let mut dtb_sha256: Option<Digest> = None;
     let mut initramfs_sha256: Option<Digest> = None;
     let mut mzd_boot_initramfs_sha256: Option<Digest> = None;
+    let mut stage1_bin_sha256: Option<Digest> = None;
+    let mut stage2_overlay_sha256: Option<Digest> = None;
+    let mut slot_initramfs_sha256: Option<Digest> = None;
     let mut rootfs_tar_sha256: Option<Digest> = None;
     let mut safety = ManifestSafety::default();
 
@@ -384,6 +401,18 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
                 let s = parse_quoted_string(val, line_no, key)?;
                 mzd_boot_initramfs = Some(validate_relative_artifact_path(&s, line_no, key)?);
             }
+            (Section::Root, "stage1_bin") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                stage1_bin = Some(validate_relative_artifact_path(&s, line_no, key)?);
+            }
+            (Section::Root, "stage2_overlay") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                stage2_overlay = Some(validate_relative_artifact_path(&s, line_no, key)?);
+            }
+            (Section::Root, "slot_initramfs") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                slot_initramfs = Some(validate_relative_artifact_path(&s, line_no, key)?);
+            }
             (Section::Root, "cmdline") => {
                 let s = parse_quoted_string(val, line_no, key)?;
                 if s.len() > 512 {
@@ -424,6 +453,27 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
             (Section::Sha256, "mzd_boot_initramfs") => {
                 let s = parse_quoted_string(val, line_no, key)?;
                 mzd_boot_initramfs_sha256 =
+                    Some(Digest::from_hex(&s).map_err(|e| {
+                        ManifestError(format!("line {line_no}: sha256.{key}: {e}"))
+                    })?);
+            }
+            (Section::Sha256, "stage1_bin") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                stage1_bin_sha256 =
+                    Some(Digest::from_hex(&s).map_err(|e| {
+                        ManifestError(format!("line {line_no}: sha256.{key}: {e}"))
+                    })?);
+            }
+            (Section::Sha256, "stage2_overlay") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                stage2_overlay_sha256 =
+                    Some(Digest::from_hex(&s).map_err(|e| {
+                        ManifestError(format!("line {line_no}: sha256.{key}: {e}"))
+                    })?);
+            }
+            (Section::Sha256, "slot_initramfs") => {
+                let s = parse_quoted_string(val, line_no, key)?;
+                slot_initramfs_sha256 =
                     Some(Digest::from_hex(&s).map_err(|e| {
                         ManifestError(format!("line {line_no}: sha256.{key}: {e}"))
                     })?);
@@ -509,6 +559,27 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
         ));
     }
 
+    if stage1_bin.is_some() != stage1_bin_sha256.is_some() {
+        return Err(ManifestError(
+            "`stage1_bin` and `[sha256].stage1_bin` must either both be set or both omitted"
+                .to_string(),
+        ));
+    }
+
+    if stage2_overlay.is_some() != stage2_overlay_sha256.is_some() {
+        return Err(ManifestError(
+            "`stage2_overlay` and `[sha256].stage2_overlay` must either both be set or both omitted"
+                .to_string(),
+        ));
+    }
+
+    if slot_initramfs.is_some() != slot_initramfs_sha256.is_some() {
+        return Err(ManifestError(
+            "`slot_initramfs` and `[sha256].slot_initramfs` must either both be set or both omitted"
+                .to_string(),
+        ));
+    }
+
     Ok(LiveUsbManifest {
         schema,
         id,
@@ -521,12 +592,18 @@ pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
         dtb,
         initramfs,
         mzd_boot_initramfs,
+        stage1_bin,
+        stage2_overlay,
+        slot_initramfs,
         cmdline,
         kexec_module_sha256,
         kernel_sha256,
         dtb_sha256,
         initramfs_sha256,
         mzd_boot_initramfs_sha256,
+        stage1_bin_sha256,
+        stage2_overlay_sha256,
+        slot_initramfs_sha256,
         rootfs_tar_sha256,
         safety,
     })
