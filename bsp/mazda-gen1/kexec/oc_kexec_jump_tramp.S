@@ -332,6 +332,33 @@ sp1_pll_wait:
 	subs	r2, r2, #1
 	bne	sp1_pll_wait
 sp1_pll_ok:
+	/* Quiesce & reset USB OTG (+0x140) and H1 (+0x340) AFTER PHCD=0 + PLL_USB1/2 lock,
+	 * strictly BEFORE USBPHY1/2 SFTRST=1 kills the 480 MHz PHY clock (matches kexec_stock_shim.S). */
+	ldr	r3, [r5, #0x140]
+	bic	r3, r3, #1		/* OTG USBCMD.RS = 0 */
+	str	r3, [r5, #0x140]
+	ldr	r3, [r5, #0x340]
+	bic	r3, r3, #1		/* H1 USBCMD.RS = 0 */
+	str	r3, [r5, #0x340]
+	dsb
+	ldr	r2, =50000
+sp1_usb_stop_wait:
+	subs	r2, r2, #1
+	bne	sp1_usb_stop_wait
+	mov	r3, #2			/* USBCMD.RST = 1 */
+	str	r3, [r5, #0x140]
+	str	r3, [r5, #0x340]
+	dsb
+	ldr	r2, =100000
+sp1_usb_rst_wait:
+	ldr	r3, [r5, #0x140]
+	ldr	r1, [r5, #0x340]
+	orr	r3, r3, r1
+	tst	r3, #2
+	beq	sp1_usb_rst_ok
+	subs	r2, r2, #1
+	bne	sp1_usb_rst_wait
+sp1_usb_rst_ok:
 	movw	r3, #0x1280
 	str	r3, [r5, #0x800]	/* USBNC_OTG_CTRL */
 	str	r3, [r5, #0x804]	/* USBNC_UH1_CTRL */

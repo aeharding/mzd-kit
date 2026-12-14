@@ -6326,7 +6326,8 @@ fn glkx_flag_stock_pid1_sp1h_layout_flags_and_via_kexec_module_handoff() {
     legacy_ko.extend_from_slice(GLKX_V2_ABI_MARKER);
     assert!(!module_supports_stock_pid1(&legacy_ko));
     let mut mock_old = MockPlatform::default();
-    assert!(execute_stock_pid1_via_module(&plan, &legacy_ko, &mut mock_old).is_err());
+    let ko_path = Path::new("oc_kexec_jump.ko");
+    assert!(execute_stock_pid1_via_module(&plan, ko_path, &legacy_ko, &mut mock_old).is_err());
     assert!(
         mock_old.events.is_empty(),
         "old .ko must fail closed BEFORE quiescing storage or touching GLK2 header"
@@ -6337,7 +6338,7 @@ fn glkx_flag_stock_pid1_sp1h_layout_flags_and_via_kexec_module_handoff() {
     new_ko.extend_from_slice(GLKX_STOCK_PID1_ABI_MARKER);
     assert!(module_supports_stock_pid1(&new_ko));
     let mut mock_ok = MockPlatform::default();
-    let summary = execute_stock_pid1_via_module(&plan, &new_ko, &mut mock_ok)
+    let summary = execute_stock_pid1_via_module(&plan, ko_path, &new_ko, &mut mock_ok)
         .expect("execute_stock_pid1_via_module");
     assert_eq!(summary.flags, GLKX_FLAG_STOCK_PID1);
     assert!(!summary.in_place_boot);
@@ -6362,7 +6363,7 @@ fn glkx_flag_stock_pid1_sp1h_layout_flags_and_via_kexec_module_handoff() {
         kexec_result: Err(PlatformError::KexecFailed("simulated EINVAL".to_string())),
         ..MockPlatform::default()
     };
-    assert!(execute_stock_pid1_via_module(&plan, &new_ko, &mut mock_fail).is_err());
+    assert!(execute_stock_pid1_via_module(&plan, ko_path, &new_ko, &mut mock_fail).is_err());
     assert!(mock_fail.events.contains(&PlatformEvent::ClearStagedKernel));
     assert!(mock_fail.events.contains(&PlatformEvent::RestoreStorage));
 

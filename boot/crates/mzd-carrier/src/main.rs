@@ -1732,12 +1732,15 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
     }
 
     if let Some(ref ko_bytes) = via_module_bytes {
+        let ko_path = via_kexec_module
+            .as_deref()
+            .unwrap_or_else(|| Path::new("oc_kexec_jump.ko"));
         let mut cfg = PlatformConfig::default();
         if let Some(ref qm) = quiesce_mount {
             cfg.quiesce_mount_path = qm.clone();
         }
         let mut plat = native_platform(cfg);
-        return match execute_stock_pid1_via_module(&plan, ko_bytes, plat.as_mut()) {
+        return match execute_stock_pid1_via_module(&plan, ko_path, ko_bytes, plat.as_mut()) {
             Ok(summary) => {
                 println!(
                     "KEXEC_STOCK_OK: mode=glkx_stock_pid1 mach_type=0x{:04x} payload_bytes={} fnv1a=0x{:08x} zimage_sha256={}{}",

@@ -368,8 +368,8 @@ int init_module(void) {
     hdr[0] = 0u;
     __asm__ volatile("dsb" ::: "memory");
 
-    KSYM_PRINTK("oc_kexec_jump: verified %u bytes in DDR3 (GLK2 fnv=0x%08x flags=0x%x), jumping to Linux 7!\n",
-                pay_sz, hash, flags);
+    KSYM_PRINTK("oc_kexec_jump: verified %u bytes in DDR3 (GLK2 fnv=0x%08x flags=0x%x), jumping to %s!\n",
+                pay_sz, hash, flags, want_stock_pid1 ? "Stock 3.0.35 PID-1" : "Linux 7");
     uart2_putc_mapped(uart2, '\r');
     uart2_putc_mapped(uart2, '\n');
     uart2_putc_mapped(uart2, '[');

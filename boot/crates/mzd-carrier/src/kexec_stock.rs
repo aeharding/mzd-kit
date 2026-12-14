@@ -1015,6 +1015,7 @@ pub fn execute_stock_kexec(
 /// header scrubbing + RW mount restore if `SYS_init_module` returns an error.
 pub fn execute_stock_pid1_via_module(
     plan: &KexecStockPlan,
+    module_path: &Path,
     module_bytes: &[u8],
     platform: &mut dyn crate::platform::ChainloadPlatform,
 ) -> Result<crate::stager::StagedSummary, KexecStockError> {
@@ -1051,7 +1052,7 @@ pub fn execute_stock_pid1_via_module(
     let empty_path = Path::new("");
     let req = crate::platform::KexecRequest {
         module_bytes,
-        module_path: empty_path,
+        module_path,
         kernel_path: empty_path,
         dtb_path: empty_path,
         initramfs_path: None,
