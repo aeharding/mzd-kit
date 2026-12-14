@@ -681,6 +681,11 @@ mod tests {
             Action::Commands(vec![HalCommand::RebootStock])
         );
         assert_eq!(
+            parse_args(&svec(&["enter-boot-menu"])).unwrap().action,
+            Action::Commands(vec![HalCommand::EnterBootMenu])
+        );
+        assert!(parse_args(&svec(&["enter-boot-menu", "extra"])).is_err());
+        assert_eq!(
             parse_args(&svec(&["uninstall"])).unwrap().action,
             Action::Commands(vec![HalCommand::Uninstall])
         );

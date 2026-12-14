@@ -14,8 +14,8 @@ MZD_VERBOSE=0
 MZD_TZ_CMDLINE=""
 MZD_BENCH_IP=""
 MZD_BENCH_GW=""
-MZD_WIFI_CHANNEL="6"
-MZD_WIFI_AUTO_CHANNEL=0
+MZD_WIFI_CHANNEL="11"
+MZD_WIFI_AUTO_CHANNEL=1
 MZD_CAM_VDIC=1
 MZD_ENABLE_MZDD=1
 MZD_CMDLINE_MZDD=""
@@ -127,8 +127,8 @@ parse_cmdline() {
     MZD_TZ_CMDLINE=""
     MZD_BENCH_IP=""
     MZD_BENCH_GW=""
-    MZD_WIFI_CHANNEL="6"
-    MZD_WIFI_AUTO_CHANNEL=0
+    MZD_WIFI_CHANNEL="11"
+    MZD_WIFI_AUTO_CHANNEL=1
     MZD_CAM_VDIC=1
     MZD_ENABLE_MZDD=1
     MZD_CMDLINE_MZDD=""
@@ -154,6 +154,9 @@ parse_cmdline() {
                 ;;
             mzd.wifi_auto_channel=1|greenlight.wifi_auto_channel=1|MZD_WIFI_AUTO_CHANNEL=1)
                 MZD_WIFI_AUTO_CHANNEL=1
+                ;;
+            mzd.wifi_auto_channel=0|greenlight.wifi_auto_channel=0|MZD_WIFI_AUTO_CHANNEL=0)
+                MZD_WIFI_AUTO_CHANNEL=0
                 ;;
             mzd.wifi_channel=*|greenlight.wifi_channel=*|MZD_WIFI_CHANNEL=*)
                 val="${tok#*=}"
@@ -2227,15 +2230,15 @@ select_quiet_wifi_channel() {
         }
         END {
             flush_bss()
-            best = 6
-            best_score = score[6]
-            if (score[11] < best_score) {
-                best = 11
-                best_score = score[11]
-            }
+            best = 11
+            best_score = score[11]
             if (score[1] < best_score) {
                 best = 1
                 best_score = score[1]
+            }
+            if (score[6] < best_score) {
+                best = 6
+                best_score = score[6]
             }
             s1  = cnt[1]  "/" (has_max[1]  ? sprintf("%.0f", max_dbm[1])  : "none")
             s6  = cnt[6]  "/" (has_max[6]  ? sprintf("%.0f", max_dbm[6])  : "none")
@@ -2245,12 +2248,12 @@ select_quiet_wifi_channel() {
     '
     if [ -n "$sq_src" ]; then
         if [ -f "$sq_src" ] && [ -r "$sq_src" ]; then
-            awk "$sq_awk" "$sq_src" 2>/dev/null || echo "selected=6 ch1=0/none ch6=0/none ch11=0/none"
+            awk "$sq_awk" "$sq_src" 2>/dev/null || echo "selected=11 ch1=0/none ch6=0/none ch11=0/none"
         else
-            echo "selected=6 ch1=0/none ch6=0/none ch11=0/none"
+            echo "selected=11 ch1=0/none ch6=0/none ch11=0/none"
         fi
     else
-        awk "$sq_awk" 2>/dev/null || echo "selected=6 ch1=0/none ch6=0/none ch11=0/none"
+        awk "$sq_awk" 2>/dev/null || echo "selected=11 ch1=0/none ch6=0/none ch11=0/none"
     fi
 }
 

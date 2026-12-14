@@ -15,9 +15,14 @@ use mzdd_core::engine::DEFAULT_BT_ADAPTER_NAME;
 use std::path::Path;
 
 pub const BT_NAME_FILE: &str = "/etc/mzd/bt-name";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const RUNTIME_BT_NAME_FILE: &str = "/run/mzd-init/bt-name";
 pub const OS_NAME_FILE: &str = "/etc/mzd/os-name";
 pub const GUEST_TOML_FILE: &str = "/etc/mzd/guest.toml";
 const MAX_BT_ADAPTER_NAME_BYTES: usize = 64;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+static EXPORT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn is_regular_non_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
@@ -213,6 +218,77 @@ pub fn resolve_bt_adapter_name(cli_override: Option<&str>) -> String {
         Path::new(OS_NAME_FILE),
         Path::new(GUEST_TOML_FILE),
     )
+}
+
+/// Atomically export the canonical resolved Bluetooth adapter name (`tmp -> fsync -> chmod 0644 ->
+/// rename -> dir fsync`, rejecting symlinked parent or target via `O_NOFOLLOW`) so optional
+/// sidecars (e.g. `cprxd.sh`) consume `mzdd`'s single source of truth instead of re-parsing
+/// `/etc/mzd/guest.toml`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn export_bt_adapter_name_atomic(path: &Path, adapter_name: &str) -> std::io::Result<()> {
+    use std::io::{self, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let clean = sanitize_single_line(adapter_name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty BT adapter name"))?;
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "BT alias path has no parent")
+    })?;
+
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlinked or non-directory parent {}",
+                        parent.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(parent)?;
+        }
+        Err(e) => return Err(e),
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlinked or non-regular target {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".bt-name.tmp.{}.{seq}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)?;
+        f.write_all(format!("{clean}\n").as_bytes())?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        f.sync_all()?;
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Ok(dir_f) = std::fs::File::open(parent) {
+        let _ = dir_f.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -787,6 +863,46 @@ name = "Also Wrong"
             ),
             "CLI Mazda"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_bt_adapter_name_writes_atomically_0644_and_rejects_symlinks() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mzd-bt-export-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("bt-name");
+        export_bt_adapter_name_atomic(&target, "  Mazda   Greenlight\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "Mazda Greenlight\n");
+        let mode = fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+
+        // Clean overwrite of an existing regular file
+        export_bt_adapter_name_atomic(&target, "Mazda Hello CMU").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "Mazda Hello CMU\n");
+
+        // Reject symlinked target fail-closed
+        let decoy = dir.join("decoy");
+        fs::write(&decoy, "do-not-touch\n").unwrap();
+        let link_target = dir.join("bt-name-link");
+        std::os::unix::fs::symlink(&decoy, &link_target).unwrap();
+        assert!(export_bt_adapter_name_atomic(&link_target, "Mazda Bad").is_err());
+        assert_eq!(fs::read_to_string(&decoy).unwrap(), "do-not-touch\n");
+
+        // Reject symlinked parent directory fail-closed
+        let real_sub = dir.join("real-sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let link_dir = dir.join("link-sub");
+        std::os::unix::fs::symlink(&real_sub, &link_dir).unwrap();
+        assert!(export_bt_adapter_name_atomic(&link_dir.join("bt-name"), "Mazda Bad").is_err());
+
+        // Reject blank name
+        assert!(export_bt_adapter_name_atomic(&target, "   \r\n").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

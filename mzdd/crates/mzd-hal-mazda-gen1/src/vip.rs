@@ -1420,20 +1420,26 @@ pub mod linux {
         value_path: PathBuf,
         last_kick: Option<Instant>,
         seq: u32,
+        write_failed: bool,
     }
 
     impl WdiKicker {
         pub fn open() -> Self {
             let dir = PathBuf::from(format!("/sys/class/gpio/gpio{HW_WDI_GPIO}"));
             if !dir.exists() {
-                let _ = fs::write("/sys/class/gpio/export", format!("{HW_WDI_GPIO}\n"));
+                if let Err(e) = fs::write("/sys/class/gpio/export", format!("{HW_WDI_GPIO}\n")) {
+                    eprintln!("mzd-vip: DO_WDI gpio{HW_WDI_GPIO} export failed: {e}");
+                }
             }
-            let _ = fs::write(dir.join("direction"), "out\n");
+            if let Err(e) = fs::write(dir.join("direction"), "out\n") {
+                eprintln!("mzd-vip: DO_WDI gpio{HW_WDI_GPIO} direction=out failed: {e}");
+            }
             let value_path = dir.join("value");
             let mut k = Self {
                 value_path,
                 last_kick: None,
                 seq: 0,
+                write_failed: false,
             };
             let _ = k.kick_if_due();
             k
@@ -1446,9 +1452,29 @@ pub mod linux {
             if !due {
                 return None;
             }
-            let _ = fs::write(&self.value_path, "1\n");
+            let r1 = fs::write(&self.value_path, "1\n");
             thread::sleep(Duration::from_micros(300));
-            let _ = fs::write(&self.value_path, "0\n");
+            let r0 = fs::write(&self.value_path, "0\n");
+            match (r1, r0) {
+                (Ok(()), Ok(())) => {
+                    if self.write_failed {
+                        eprintln!(
+                            "mzd-vip: DO_WDI {} writes recovered",
+                            self.value_path.display()
+                        );
+                        self.write_failed = false;
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    if !self.write_failed {
+                        eprintln!(
+                            "mzd-vip: DO_WDI {} pulse failed: {e}",
+                            self.value_path.display()
+                        );
+                        self.write_failed = true;
+                    }
+                }
+            }
             self.last_kick = Some(Instant::now());
             self.seq = self.seq.wrapping_add(1);
             Some(self.seq)

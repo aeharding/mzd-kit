@@ -211,6 +211,7 @@ pub enum HalOpcode {
     CmdUninstall = 0x0166,
     CmdUsbUpdate = 0x0167,
     CmdDumpFlightRecorder = 0x0168,
+    CmdEnterBootMenu = 0x0169,
     CmdCameraTestPattern = 0x0170,
 
     // Simulator-only injection (real `mzdd` ALWAYS returns `AckStatus::Unsupported`)
@@ -281,6 +282,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0166 => Ok(Self::CmdUninstall),
             0x0167 => Ok(Self::CmdUsbUpdate),
             0x0168 => Ok(Self::CmdDumpFlightRecorder),
+            0x0169 => Ok(Self::CmdEnterBootMenu),
             0x0170 => Ok(Self::CmdCameraTestPattern),
             0x0F00 => Ok(Self::CmdSimInject),
             other => Err(other),
@@ -1657,6 +1659,7 @@ pub enum HalCommand {
         mode: UsbUpdateMode,
     },
     DumpFlightRecorder,
+    EnterBootMenu,
     CameraTestPattern {
         enabled: bool,
     },
@@ -3194,6 +3197,7 @@ fn encode_command(id: u32, want_ack: bool, cmd: &HalCommand) -> Result<Vec<u8>, 
         HalCommand::DumpFlightRecorder => {
             finish_frame(HalOpcode::CmdDumpFlightRecorder, flags, 0, id, &[])
         }
+        HalCommand::EnterBootMenu => finish_frame(HalOpcode::CmdEnterBootMenu, flags, 0, id, &[]),
         HalCommand::CameraTestPattern { enabled } => finish_frame(
             HalOpcode::CmdCameraTestPattern,
             flags,
@@ -3671,6 +3675,7 @@ fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolE
             _ => Err(ProtocolError::InvalidField("usb_update.len")),
         },
         HalOpcode::CmdDumpFlightRecorder => Ok(HalCommand::DumpFlightRecorder),
+        HalOpcode::CmdEnterBootMenu => Ok(HalCommand::EnterBootMenu),
         HalOpcode::CmdCameraTestPattern => {
             if payload.len() < 4 {
                 return Err(ProtocolError::Truncated);
@@ -4676,6 +4681,11 @@ mod tests {
                 id: 31,
                 want_ack: true,
                 cmd: HalCommand::RebootStock,
+            },
+            HalFrame::Command {
+                id: 133,
+                want_ack: true,
+                cmd: HalCommand::EnterBootMenu,
             },
             HalFrame::Command {
                 id: 32,

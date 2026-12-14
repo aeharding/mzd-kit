@@ -2398,6 +2398,32 @@ impl MzdCoreEngine {
                     err_ack(AckStatus::BlockedByInterlock, "reboot_stock blocked")
                 }
             }
+            HalCommand::EnterBootMenu => {
+                if !self.can_reboot_stock_available() {
+                    self.flight.record(
+                        now_ms,
+                        "lifecycle",
+                        "CmdEnterBootMenu unsupported (no boot menu path)",
+                    );
+                    return (
+                        err_ack(
+                            AckStatus::Unsupported,
+                            "boot menu unavailable: missing Path A boot-state or stock backup",
+                        ),
+                        out,
+                    );
+                }
+                let block = self.reboot_stock_interlock(now_ms);
+                if block == InterlockBlock::None {
+                    self.flight
+                        .record(now_ms, "lifecycle", "CmdEnterBootMenu ok");
+                    out.sync_guest_storage = true;
+                    self.request_or_arm_boot_menu(now_ms, &mut out);
+                    ok_ack("entering boot menu", false)
+                } else {
+                    err_ack(AckStatus::BlockedByInterlock, "enter_boot_menu blocked")
+                }
+            }
             HalCommand::Uninstall => {
                 let block = evaluate_lifecycle_interlock(self.interlock_inputs(now_ms), true);
                 if block == InterlockBlock::None {
@@ -3806,5 +3832,74 @@ mod tests {
         let out_late = eng.tick(130_000);
         assert!(out_late.bt_commands.is_empty());
         assert!(!eng.snapshot(130_000).is_bt_pairing_active());
+    }
+
+    #[test]
+    fn enter_boot_menu_enforces_availability_interlocks_and_drm_handover() {
+        // 1. Fail closed with Unsupported when neither Path A boot-state, stock backup, nor live_usb exists.
+        let mut eng_unavail =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let _ = eng_unavail.on_bus_alive(100);
+        let (ack_unavail, out_unavail) = eng_unavail.handle_command(HalCommand::EnterBootMenu, 200);
+        assert_eq!(ack_unavail.status, AckStatus::Unsupported);
+        assert!(!out_unavail.request_boot_menu);
+
+        // 2. When available, enforce moving & Reverse interlocks fail-closed.
+        let rev = Arc::new(DualSourceReverse::new());
+        let cfg = EngineConfig {
+            can_reboot_stock: true,
+            ..EngineConfig::default()
+        };
+        let mut eng = MzdCoreEngine::new(cfg, rev);
+        let _ = eng.on_bus_alive(100);
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 120,
+                gear: VehicleGear::Drive,
+            }],
+            200,
+        );
+        let (ack_moving, out_moving) = eng.handle_command(HalCommand::EnterBootMenu, 250);
+        assert_eq!(ack_moving.status, AckStatus::BlockedByInterlock);
+        assert!(!out_moving.request_boot_menu);
+
+        // Stop moving, engage Reverse -> still blocked.
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 0,
+                gear: VehicleGear::Park,
+            }],
+            300,
+        );
+        let _ = eng.on_gpio43_edge(true, 350);
+        let (ack_rev, out_rev) = eng.handle_command(HalCommand::EnterBootMenu, 400);
+        assert_eq!(ack_rev.status, AckStatus::BlockedByInterlock);
+        assert!(!out_rev.request_boot_menu);
+
+        // Exit Reverse -> parked with connected Guest: syncs storage + emits YieldDrmMaster(Recovery).
+        let _ = eng.on_gpio43_edge(false, 450);
+        eng.guest_connected_count = 1;
+        let (ack_ready, _) =
+            eng.handle_command_from_peer(HalCommand::GuestReady { caps: 0 }, Some(4242), 1, 460);
+        assert_eq!(ack_ready.status, AckStatus::Ok);
+
+        let (ack_ok, out_ok) =
+            eng.handle_command_from_peer(HalCommand::EnterBootMenu, Some(4242), 1, 500);
+        assert_eq!(ack_ok.status, AckStatus::Ok);
+        assert!(out_ok.sync_guest_storage);
+        assert!(!out_ok.request_boot_menu);
+        assert!(out_ok.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::YieldDrmMaster {
+                reason: DrmYieldReason::Recovery,
+                ..
+            }
+        )));
+
+        // Cooperative CmdDrmYielded immediately triggers boot menu handover.
+        let (ack_yield, out_yield) =
+            eng.handle_command_from_peer(HalCommand::DrmYielded, Some(4242), 1, 520);
+        assert_eq!(ack_yield.status, AckStatus::Ok);
+        assert!(out_yield.request_boot_menu);
     }
 }

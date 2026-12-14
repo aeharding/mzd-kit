@@ -25,6 +25,10 @@ pub const DEFAULT_SYS_BLOCK_DIR: &str = "/sys/block";
 pub const DEFAULT_MZD_BOOT_BIN: &str = "/bin/mzd-boot";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const DEFAULT_USB_MOUNT_ROOT: &str = "/run/mzd/usb-bundle";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const DEFAULT_P3_BOOTED_FILE: &str = "/run/mzd-boot/p3-booted";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const DEFAULT_GUEST_TOML_FILE: &str = "/etc/mzd/guest.toml";
 
 const MAX_VERIFY_JSON_BYTES: usize = 64 * 1024;
 const MAX_JSON_DEPTH: usize = 8;
@@ -47,6 +51,10 @@ static STAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedUsbBundle {
     pub info: UsbBundleInfo,
+    /// Optional canonical OS identifier (`id`) reported by `mzd-boot verify-bundle --json`.
+    pub id: Option<String>,
+    /// Optional `rootfs.tar` SHA-256 hex digest reported by `mzd-boot verify-bundle --json`.
+    pub rootfs_tar_sha256: Option<String>,
     pub kernel_rel_path: String,
     pub dtb_rel_path: String,
     pub dtb_sha256: String,
@@ -56,6 +64,175 @@ pub struct VerifiedUsbBundle {
     pub mzd_boot_initramfs_rel_path: Option<String>,
     pub mzd_boot_initramfs_sha256: Option<String>,
     pub cmdline: Option<String>,
+}
+
+/// Cryptographic identity of the currently booted installed OS used to suppress redundant USB
+/// prompts when the attached USB stick matches the exact OS already running (`id`, `version`,
+/// `rootfs_tar_sha256`). Missing or incomplete metadata always fails open to prompting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootedOsIdentity {
+    pub id: Option<String>,
+    pub version: Option<String>,
+    pub rootfs_tar_sha256: Option<String>,
+}
+
+impl BootedOsIdentity {
+    pub fn load_default() -> Self {
+        Self::load_from_paths(
+            Path::new(DEFAULT_P3_BOOTED_FILE),
+            Path::new(DEFAULT_GUEST_TOML_FILE),
+        )
+    }
+
+    pub fn load_from_paths(p3_booted_path: &Path, guest_toml_path: &Path) -> Self {
+        let mut out = Self::default();
+        if let Ok(raw) = read_regular_text_bounded(p3_booted_path, 8 * 1024) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let Some((key, val)) = trimmed.split_once('=') else {
+                    continue;
+                };
+                let key = key.trim();
+                let val = unquote_simple(val.trim());
+                if val.is_empty() {
+                    continue;
+                }
+                match key {
+                    "OS_ID" | "os_id" => out.id = Some(val.to_owned()),
+                    "OS_VERSION" | "os_version" => out.version = Some(val.to_owned()),
+                    "ROOTFS_TAR_SHA256" | "rootfs_tar_sha256" if is_valid_sha256_hex(val) => {
+                        out.rootfs_tar_sha256 = Some(val.to_ascii_lowercase());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if out.id.is_none() || out.version.is_none() {
+            if let Ok(raw) = read_regular_text_bounded(guest_toml_path, 32 * 1024) {
+                let (gid, gver) = parse_guest_toml_id_and_version(&raw);
+                if out.id.is_none() {
+                    out.id = gid;
+                }
+                if out.version.is_none() {
+                    out.version = gver;
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `true` ONLY when all three fields (`id`, `version`, `rootfs_tar_sha256`) are
+    /// non-empty on both the booted OS and the verified USB bundle and match exactly.
+    pub fn matches_bundle(&self, bundle: &VerifiedUsbBundle) -> bool {
+        let (Some(boot_id), Some(boot_ver), Some(boot_sha)) = (
+            self.id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            self.version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            self.rootfs_tar_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_sha256_hex(s)),
+        ) else {
+            return false;
+        };
+        let (Some(usb_id), Some(usb_ver), Some(usb_sha)) = (
+            bundle
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            Some(bundle.info.version.trim()).filter(|s| !s.is_empty()),
+            bundle
+                .rootfs_tar_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_sha256_hex(s)),
+        ) else {
+            return false;
+        };
+        boot_id == usb_id && boot_ver == usb_ver && boot_sha.eq_ignore_ascii_case(usb_sha)
+    }
+}
+
+fn read_regular_text_bounded(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let bytes = read_regular_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
+}
+
+fn unquote_simple(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn parse_guest_toml_id_and_version(raw: &str) -> (Option<String>, Option<String>) {
+    let mut in_guest = false;
+    let mut id: Option<String> = None;
+    let mut version: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let header = trimmed.split('#').next().unwrap_or("").trim();
+            in_guest = header == "[guest]";
+            continue;
+        }
+        if !in_guest {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key != "id" && key != "version" {
+            continue;
+        }
+        let val = val.trim();
+        let extracted = if let Some(rest) = val.strip_prefix('"') {
+            let mut s = String::new();
+            let mut esc = false;
+            for ch in rest.chars() {
+                if esc {
+                    s.push(ch);
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    break;
+                } else {
+                    s.push(ch);
+                }
+            }
+            s
+        } else if let Some(rest) = val.strip_prefix('\'') {
+            rest.split('\'').next().unwrap_or("").to_owned()
+        } else {
+            val.split('#').next().unwrap_or("").trim().to_owned()
+        };
+        let clean = extracted.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if key == "id" && id.is_none() {
+            id = Some(clean.to_owned());
+        } else if key == "version" && version.is_none() {
+            version = Some(clean.to_owned());
+        }
+    }
+    (id, version)
 }
 
 impl VerifiedUsbBundle {
@@ -278,10 +455,23 @@ pub fn parse_verify_bundle_json(
             raw
         }
     };
+    let id = root
+        .get_str("id")
+        .or_else(|| root.get_str("os_id"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let version = root
         .get_str("version")
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
+    let rootfs_tar_sha256 = root
+        .get_str("rootfs_tar_sha256")
+        .or_else(|| root.get("rootfs_tar").and_then(|v| v.get_str("sha256")))
+        .or_else(|| root.get_str("rootfs_sha256"))
+        .map(str::trim)
+        .filter(|s| is_valid_sha256_hex(s))
+        .map(str::to_ascii_lowercase);
     let board = root.get_str("board")?.trim().to_owned();
     if board.is_empty() {
         return None;
@@ -375,6 +565,8 @@ pub fn parse_verify_bundle_json(
     };
     Some(VerifiedUsbBundle {
         info,
+        id,
+        rootfs_tar_sha256,
         kernel_rel_path,
         dtb_rel_path,
         dtb_sha256,
@@ -723,6 +915,7 @@ pub struct UsbBundleProbe {
     mount_root: PathBuf,
     mzd_boot_bin: PathBuf,
     stock_backup: PathBuf,
+    booted_os: BootedOsIdentity,
     negative_cache: HashSet<String>,
     active: Option<ActiveUsbMount>,
 }
@@ -739,11 +932,16 @@ struct ActiveUsbMount {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl UsbBundleProbe {
     pub fn new(stock_backup: PathBuf) -> Self {
+        Self::with_booted_os(stock_backup, BootedOsIdentity::load_default())
+    }
+
+    pub fn with_booted_os(stock_backup: PathBuf, booted_os: BootedOsIdentity) -> Self {
         Self {
             sys_block_dir: PathBuf::from(DEFAULT_SYS_BLOCK_DIR),
             mount_root: PathBuf::from(DEFAULT_USB_MOUNT_ROOT),
             mzd_boot_bin: PathBuf::from(DEFAULT_MZD_BOOT_BIN),
             stock_backup,
+            booted_os,
             negative_cache: HashSet::new(),
             active: None,
         }
@@ -809,6 +1007,20 @@ impl UsbBundleProbe {
                 .and_then(|dir| verify_bundle_dir(&self.mzd_boot_bin, &dir, can_install));
 
             if let Some(bundle) = verified {
+                if self.booted_os.matches_bundle(&bundle) {
+                    eprintln!(
+                        "mzdd: suppressing USB bundle prompt (matches booted OS id={} version={} rootfs_tar_sha256={})",
+                        bundle.id.as_deref().unwrap_or(""),
+                        bundle.info.version,
+                        bundle.rootfs_tar_sha256.as_deref().unwrap_or(""),
+                    );
+                    if owned_mount {
+                        #[cfg(target_os = "linux")]
+                        linux_umount_clean(&mount_point);
+                    }
+                    self.negative_cache.insert(cand.device_key);
+                    continue;
+                }
                 self.active = Some(ActiveUsbMount {
                     dev_name: cand.dev_name,
                     device_key: cand.device_key,
@@ -1482,6 +1694,94 @@ tmpfs /run tmpfs rw 0 0\n";
             &bundle_dir.join("boot/mzd-boot-initramfs.cpio.zst")
         );
         assert_eq!(ir_sha, &mb_sha);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn booted_os_identity_suppresses_only_exact_triple_match_and_fails_open() {
+        let root = mktemp("booted-os-match");
+        fs::create_dir_all(&root).unwrap();
+
+        let sha = "a1b2c3d4".repeat(8);
+        let sha_upper = sha.to_ascii_uppercase();
+        let other_sha = "f0e1d2c3".repeat(8);
+        let k_sha = "11".repeat(32);
+        let d_sha = "22".repeat(32);
+
+        let p3_booted = root.join("p3-booted");
+        let guest_toml = root.join("guest.toml");
+        fs::write(
+            &p3_booted,
+            format!("slot=a\nOS_ID=greenlight\nOS_VERSION=0.5.0\nROOTFS_TAR_SHA256={sha_upper}\n"),
+        )
+        .unwrap();
+        fs::write(
+            &guest_toml,
+            "[guest]\nid = \"fallback-id\"\nversion = \"9.9.9\"\n",
+        )
+        .unwrap();
+
+        let booted = BootedOsIdentity::load_from_paths(&p3_booted, &guest_toml);
+        assert_eq!(booted.id.as_deref(), Some("greenlight"));
+        assert_eq!(booted.version.as_deref(), Some("0.5.0"));
+        assert_eq!(booted.rootfs_tar_sha256.as_deref(), Some(sha.as_str()));
+
+        // Nested `rootfs_tar.sha256` + `id` + `version` exact match -> suppressed.
+        let json_nested = format!(
+            r#"{{"status":"BUNDLE_VERIFY_OK","schema":1,"id":"greenlight","name":"Greenlight","version":"0.5.0","board":"mazda-gen1-imx6q","kernel":{{"path":"boot/zImage","bytes":100,"sha256":"{k_sha}"}},"dtb":{{"path":"boot/cmu.dtb","bytes":50,"sha256":"{d_sha}"}},"rootfs_tar":{{"path":"rootfs.tar","bytes":2048,"sha256":"{sha}"}}}}"#
+        );
+        let b_nested = parse_verify_bundle_json(&json_nested, &root, true).expect("parse nested");
+        assert!(booted.matches_bundle(&b_nested));
+
+        // Top-level `rootfs_tar_sha256` exact match -> suppressed.
+        let json_top = format!(
+            r#"{{"status":"BUNDLE_VERIFY_OK","schema":1,"id":"greenlight","name":"Greenlight","version":"0.5.0","board":"mazda-gen1-imx6q","rootfs_tar_sha256":"{sha}","kernel":{{"path":"boot/zImage","bytes":100,"sha256":"{k_sha}"}},"dtb":{{"path":"boot/cmu.dtb","bytes":50,"sha256":"{d_sha}"}}}}"#
+        );
+        let b_top = parse_verify_bundle_json(&json_top, &root, true).expect("parse top");
+        assert!(booted.matches_bundle(&b_top));
+
+        // Differing id, version, or sha256 -> MUST NOT suppress (fail open to prompt).
+        let mut b_diff_id = b_nested.clone();
+        b_diff_id.id = Some("other-os".to_owned());
+        assert!(!booted.matches_bundle(&b_diff_id));
+
+        let mut b_diff_ver = b_nested.clone();
+        b_diff_ver.info.version = "0.5.1".to_owned();
+        assert!(!booted.matches_bundle(&b_diff_ver));
+
+        let mut b_diff_sha = b_nested.clone();
+        b_diff_sha.rootfs_tar_sha256 = Some(other_sha);
+        assert!(!booted.matches_bundle(&b_diff_sha));
+
+        // Missing any of the 3 fields on USB bundle or booted OS -> MUST NOT suppress.
+        let mut b_no_id = b_nested.clone();
+        b_no_id.id = None;
+        assert!(!booted.matches_bundle(&b_no_id));
+
+        let mut b_no_sha = b_nested.clone();
+        b_no_sha.rootfs_tar_sha256 = None;
+        assert!(!booted.matches_bundle(&b_no_sha));
+
+        // Fallback to `/etc/mzd/guest.toml` when `p3-booted` only stamps `ROOTFS_TAR_SHA256`.
+        fs::write(&p3_booted, format!("slot=a\nROOTFS_TAR_SHA256={sha}\n")).unwrap();
+        fs::write(
+            &guest_toml,
+            "[guest]\nid = \"greenlight\"\nversion = \"0.5.0\"\n",
+        )
+        .unwrap();
+        let booted_fb = BootedOsIdentity::load_from_paths(&p3_booted, &guest_toml);
+        assert!(booted_fb.matches_bundle(&b_nested));
+
+        // Symlinked `p3-booted` must be ignored fail-closed -> missing rootfs_tar_sha256 -> fails open to prompt.
+        #[cfg(unix)]
+        {
+            let link_p3 = root.join("p3-booted-link");
+            std::os::unix::fs::symlink(&p3_booted, &link_p3).unwrap();
+            let booted_sym = BootedOsIdentity::load_from_paths(&link_p3, &guest_toml);
+            assert!(booted_sym.rootfs_tar_sha256.is_none());
+            assert!(!booted_sym.matches_bundle(&b_nested));
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

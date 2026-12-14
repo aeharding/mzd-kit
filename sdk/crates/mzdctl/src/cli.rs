@@ -85,6 +85,7 @@ COMMANDS:
                                       Control Bluetooth pairing/devices
   coex <wifi|bt>                      Set WL1285Q radio coex priority
   reboot-stock                        Request safe reboot to Stock OS
+  enter-boot-menu                     Request safe entry into standalone mzd-boot menu
   uninstall                           Request interlock-guarded uninstall to Stock OS
   usb-update [install|try]            Request USB OS install (default) or try-live
   inject <target> [args...]           Simulator injection (0x0F00, mzd-vm / simulator only):
@@ -204,6 +205,15 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, ParseError> {
                 )));
             }
             Action::Commands(vec![HalCommand::RebootStock])
+        }
+        "enter-boot-menu" => {
+            if !sub.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument for enter-boot-menu: {}",
+                    sub[0]
+                )));
+            }
+            Action::Commands(vec![HalCommand::EnterBootMenu])
         }
         "uninstall" => {
             if !sub.is_empty() {

@@ -183,10 +183,12 @@ launch_mzd_services() {
 boot_stage "init_start"
 parse_cmdline /proc/cmdline
 
-# Default fast boot (MZD_WIFI_AUTO_CHANNEL=0): pin Ch 6 (or explicit MZD_WIFI_CHANNEL) at T=0 so
-# sidecars never block on a 1.16 s Wi-Fi scan and iOS hits its cached Ch 6 fast join!
+# Default quiet-channel auto-scan (MZD_WIFI_AUTO_CHANNEL=1) runs in Step 4a (overlapped with
+# persist-ready wait, avoiding Apple 2.4 GHz AWDL social Ch 6 and preferring Ch 11 -> Ch 1 -> Ch 6).
+# When explicitly disabled (`mzd.wifi_auto_channel=0` / `MZD_WIFI_AUTO_CHANNEL=0`), publish the
+# fixed channel (default Ch 11) immediately at T=0.
 if [ "$MZD_WIFI_AUTO_CHANNEL" != "1" ]; then
-    WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-6}"
+    WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-11}"
     printf '%s\n' "$WIFI_INIT_CH" > /run/mzd-init/wifi-channel.tmp 2>/dev/null \
         && mv -f /run/mzd-init/wifi-channel.tmp /run/mzd-init/wifi-channel 2>/dev/null || true
     printf 'WIFI_AUTO_CHANNEL: selected=%s mode=fixed_default elapsed_ms=0\n' "$WIFI_INIT_CH" \
@@ -352,10 +354,11 @@ launch_dbus
 launch_alsa_and_camera &
 
 # 4. Parallel Wireless AP + BlueZ + CarPlay Bring-Up (ZERO /dev/sda2 wait!)
-#    Default fast path starts hostapd IMMEDIATELY on Ch 6 (single WL1285Q firmware boot, zero
-#    1.16 s blocking scan, preserves iOS cached Ch 6 fast association). Opt-in quiet-channel scan
-#    remains available via `mzd.wifi_auto_channel=1` / `MZD_WIFI_AUTO_CHANNEL=1`.
-# 4a. Wi-Fi AP bring-up (Ch 6 default, or opt-in Ch 1 / 6 / 11 quiet-channel scan) + udhcpd
+#    Default path runs a fast 2.4 GHz quiet-channel scan BEFORE persist-ready wait (overlapped
+#    with USB/vault bring-up) preferring Ch 11 -> Ch 1 -> Ch 6 so iPhones never land on Apple's
+#    mandatory 2.4 GHz AWDL social channel (Ch 6). Fixed-channel opt-out (`mzd.wifi_auto_channel=0`)
+#    defaults to Ch 11 (or explicit `mzd.wifi_channel=1|6|11`).
+# 4a. Wi-Fi AP bring-up (default Ch 11 -> 1 -> 6 quiet-channel scan, fallback Ch 11) + udhcpd
 (
     i=0
     while [ "$i" -lt 500 ]; do
@@ -368,13 +371,13 @@ launch_alsa_and_camera &
         # wlan0 BEFORE bringing the link UP so fe80:: is non-tentative in <1 ms (saves 1.0-1.5 s!).
         configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
 
-        WIFI_CH="6"
-        case "${MZD_WIFI_CHANNEL:-6}" in
+        WIFI_CH="11"
+        case "${MZD_WIFI_CHANNEL:-11}" in
             1|6|11) WIFI_CH="$MZD_WIFI_CHANNEL" ;;
         esac
         WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=${WIFI_CH} mode=fixed_default elapsed_ms=0"
         if [ "$MZD_WIFI_AUTO_CHANNEL" = "1" ]; then
-            # Opt-in 2.4 GHz pre-hostapd quiet-channel scan (runs before persist-ready wait).
+            # Default 2.4 GHz pre-hostapd quiet-channel scan (overlaps persist-ready wait, prefers 11 -> 1 -> 6).
             scan_t0=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0)
             if [ -x /usr/bin/iw ]; then
                 /usr/bin/iw dev wlan0 set type managed 2>/dev/null || true
@@ -405,16 +408,17 @@ launch_alsa_and_camera &
                     cand_ch=$(printf '%s\n' "$sel_summary" | awk '{ for (k = 1; k <= NF; k++) if ($k ~ /^selected=/) { sub(/^selected=/, "", $k); print $k; exit } }')
                     case "$cand_ch" in
                         1|6|11) WIFI_CH="$cand_ch" ;;
-                        *) WIFI_CH="6" ;;
+                        *) WIFI_CH="11" ;;
                     esac
                     WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: ${sel_summary} elapsed_ms=${scan_ms}"
                 else
-                    WIFI_CH="6"
-                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=6 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=${scan_ms} fallback=scan_rc_${scan_rc}"
+                    WIFI_CH="11"
+                    WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=11 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=${scan_ms} fallback=scan_rc_${scan_rc}"
                 fi
                 rm -f "$scan_out" 2>/dev/null || true
             else
-                WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=6 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=0 fallback=no_iw"
+                WIFI_CH="11"
+                WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=11 ch1=err/none ch6=err/none ch11=err/none elapsed_ms=0 fallback=no_iw"
             fi
             printf '%s\n' "$WIFI_CH" > /run/mzd-init/wifi-channel.tmp 2>/dev/null \
                 && mv -f /run/mzd-init/wifi-channel.tmp /run/mzd-init/wifi-channel 2>/dev/null || true
@@ -460,9 +464,12 @@ launch_alsa_and_camera &
             if [ -n "$EXP_BMAC" ] && validate_bt_mac "$EXP_BMAC"; then
                 BMAC=$(printf '%s' "$EXP_BMAC" | tr -d ":" | tr "A-F" "a-f")
             else
+                # Match hci0 deterministic locally-administered unicast BD_ADDR (0c -> 0e) on fresh boots.
+                FIRST_HEX=$(printf '%s' "$WMAC" | cut -c1-2)
+                BT_FIRST=$(printf "%02x" $(( (0x$FIRST_HEX | 0x02) & 0xfe )) 2>/dev/null || echo "$FIRST_HEX")
                 LAST_HEX=$(printf '%s' "$WMAC" | cut -c11-12)
                 BT_LAST=$(printf "%02x" $(( (0x$LAST_HEX - 1) & 0xff )) 2>/dev/null || echo "$LAST_HEX")
-                BMAC="$(printf '%s' "$WMAC" | cut -c1-10)$BT_LAST"
+                BMAC="${BT_FIRST}$(printf '%s' "$WMAC" | cut -c3-10)${BT_LAST}"
             fi
             VENDOR_IE=""
             if [ -f /etc/mzd/services.d/cprxd.sh ] && [ ! -L /etc/mzd/services.d/cprxd.sh ]; then
@@ -490,6 +497,14 @@ wpa_pairwise=CCMP
 wpa_group_rekey=86400
 max_num_sta=7
 dtim_period=1
+interworking=1
+internet=0
+asra=0
+esr=0
+uesa=0
+venue_group=10
+venue_type=1
+access_network_type=4
 beacon_int=40
 uapsd_advertisement_enabled=0
 rts_threshold=2347

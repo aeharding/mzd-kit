@@ -2381,6 +2381,43 @@ conformance_test!(
     scenario_powertrain_telemetry_merge_replay_and_steering_angle
 );
 
+/// Scenario 12: Additive `CmdEnterBootMenu` (`0x0169`) fails closed when moving or in Reverse and
+/// succeeds cleanly when parked with ACC ON.
+fn scenario_enter_boot_menu_interlock_and_parked_handover<B: ConformanceBackend>(b: &mut B) {
+    let ctx = b.name();
+    let (mut hal, _, _) = connect_hal(b.run_dir());
+
+    // Moving -> blocked by interlock.
+    b.stimulate(CarStimulus::WheelSpeed(150));
+    send_cmd_expect(
+        &mut hal,
+        1,
+        HalCommand::EnterBootMenu,
+        AckStatus::BlockedByInterlock,
+        ctx,
+    );
+
+    // Stopped but in Reverse -> blocked by interlock.
+    b.stimulate(CarStimulus::WheelSpeed(0));
+    b.stimulate(CarStimulus::Reverse(true));
+    send_cmd_expect(
+        &mut hal,
+        2,
+        HalCommand::EnterBootMenu,
+        AckStatus::BlockedByInterlock,
+        ctx,
+    );
+
+    // Parked & non-Reverse -> accepted cleanly.
+    b.stimulate(CarStimulus::Reverse(false));
+    send_cmd_expect(&mut hal, 3, HalCommand::EnterBootMenu, AckStatus::Ok, ctx);
+}
+
+conformance_test!(
+    enter_boot_menu_interlock_and_parked_handover,
+    scenario_enter_boot_menu_interlock_and_parked_handover
+);
+
 // ── Hardware-Specific Trace Proof: Mazda Quirks Are Absorbed Below `/run/mzd/*` ──────────────
 
 #[test]

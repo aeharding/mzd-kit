@@ -27,8 +27,8 @@ use mzd_hal_mazda_gen1::vip_capture::{
     DEFAULT_VIP_CAPTURE_THROTTLE_MS,
 };
 use mzd_protocol::{
-    runtime_dir, GuestStorageBacking, MzdInputEvent, UsbUpdateMode, VehicleRegion, CAM_SHM_FILE,
-    ENV_DRM_DEVICE, ENV_GUEST_DIR,
+    runtime_dir, GuestStorageBacking, InputPhase, MzdInputEvent, UsbUpdateMode, VehicleRegion,
+    CAM_SHM_FILE, ENV_DRM_DEVICE, ENV_GUEST_DIR,
 };
 use mzdd_core::engine::{
     BootPromptOutcome, BtBackendUpdate, DrmFailoverMode, EngineConfig, MzdCoreEngine,
@@ -125,6 +125,205 @@ enum HwEvent {
     RdsGroups(Vec<RdsRawGroup>),
     UsbBundleChanged(Option<Box<VerifiedUsbBundle>>),
     BtUpdate(BtBackendUpdate),
+    HwFault(&'static str, String),
+}
+
+const BT_UPDATE_QUEUE_CAP: usize = 64;
+const HW_FAULT_QUEUE_CAP: usize = 32;
+const VIP_RX_QUEUE_CAP: usize = 256;
+const LVDS_TOUCH_QUEUE_CAP: usize = 128;
+const RDS_GROUP_QUEUE_CAP: usize = 64;
+const VIP_TX_QUEUE_CAP: usize = 64;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Default)]
+struct PriorityHwInboxState {
+    // Lane 0 (Safety / Lifecycle — NEVER dropped; coalesced latest-wins slots + bounded critical queues)
+    gpio43_reverse: Option<bool>,
+    wdi_tick: Option<u32>,
+    vip_bus_ready: bool,
+    usb_bundle: Option<Option<Box<VerifiedUsbBundle>>>,
+    bt_updates: VecDeque<BtBackendUpdate>,
+    hw_faults: VecDeque<(&'static str, String)>,
+    // Lane 1 (VIP Bus — bounded FIFO + coalesced liveness)
+    vip_rx: VecDeque<VipMessage>,
+    vip_alive: bool,
+    // Lane 2 (Input / Best-Effort — touch prefers dropping Move while preserving Down/Up/Cancel)
+    lvds_touch: VecDeque<MzdInputEvent>,
+    rds_groups: VecDeque<RdsRawGroup>,
+    // Overflow telemetry counters (rate-limited loud logging)
+    bt_drops: u64,
+    vip_rx_drops: u64,
+    touch_move_drops: u64,
+    touch_critical_drops: u64,
+    rds_drops: u64,
+}
+
+/// Three-lane priority hardware inbox separating safety/lifecycle events (Lane 0) from VIP bus
+/// frames (Lane 1) and high-rate touch/RDS input (Lane 2) so bursts of 100 Hz touch or RDS data
+/// can NEVER silently drop Reverse GPIO edges, DO_WDI ticks, BlueZ updates, or USB bundle state.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Default)]
+struct PriorityHwInbox {
+    inner: Mutex<PriorityHwInboxState>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+fn should_log_drop(count: u64) -> bool {
+    count == 1 || count.is_power_of_two() || count % 64 == 0
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl PriorityHwInbox {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push(&self, ev: HwEvent) {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                eprintln!("mzdd: PriorityHwInbox mutex poisoned; recovering");
+                poisoned.into_inner()
+            }
+        };
+        match ev {
+            HwEvent::Gpio43Reverse(engaged) => {
+                g.gpio43_reverse = Some(engaged);
+            }
+            HwEvent::WdiTick(seq) => {
+                g.wdi_tick = Some(seq);
+            }
+            HwEvent::VipBusReady => {
+                g.vip_bus_ready = true;
+            }
+            HwEvent::UsbBundleChanged(bundle) => {
+                g.usb_bundle = Some(bundle);
+            }
+            HwEvent::BtUpdate(update) => {
+                if g.bt_updates.len() >= BT_UPDATE_QUEUE_CAP {
+                    g.bt_updates.pop_front();
+                    g.bt_drops = g.bt_drops.saturating_add(1);
+                    if should_log_drop(g.bt_drops) {
+                        eprintln!(
+                            "mzdd: Lane-0 BtUpdate queue overflow (cap={BT_UPDATE_QUEUE_CAP}, drops={})",
+                            g.bt_drops
+                        );
+                    }
+                }
+                g.bt_updates.push_back(update);
+            }
+            HwEvent::HwFault(tag, detail) => {
+                if g.hw_faults.len() >= HW_FAULT_QUEUE_CAP {
+                    g.hw_faults.pop_front();
+                }
+                g.hw_faults.push_back((tag, detail));
+            }
+            HwEvent::VipRx(msg) => {
+                if g.vip_rx.len() >= VIP_RX_QUEUE_CAP {
+                    g.vip_rx.pop_front();
+                    g.vip_rx_drops = g.vip_rx_drops.saturating_add(1);
+                    if should_log_drop(g.vip_rx_drops) {
+                        eprintln!(
+                            "mzdd: Lane-1 VipRx queue overflow (cap={VIP_RX_QUEUE_CAP}, drops={})",
+                            g.vip_rx_drops
+                        );
+                    }
+                }
+                g.vip_rx.push_back(msg);
+            }
+            HwEvent::VipAlive => {
+                g.vip_alive = true;
+            }
+            HwEvent::LvdsTouch(inp) => {
+                let is_move = inp.phase == InputPhase::Move as u8;
+                if g.lvds_touch.len() >= LVDS_TOUCH_QUEUE_CAP {
+                    if is_move {
+                        g.touch_move_drops = g.touch_move_drops.saturating_add(1);
+                        if should_log_drop(g.touch_move_drops) {
+                            eprintln!(
+                                "mzdd: Lane-2 LvdsTouch Move dropped under saturation (cap={LVDS_TOUCH_QUEUE_CAP}, move_drops={})",
+                                g.touch_move_drops
+                            );
+                        }
+                        return;
+                    }
+                    // Critical Down/Up/Cancel transition: evict oldest redundant Move to preserve lift/tap!
+                    if let Some(move_idx) = g
+                        .lvds_touch
+                        .iter()
+                        .position(|e| e.phase == InputPhase::Move as u8)
+                    {
+                        g.lvds_touch.remove(move_idx);
+                        g.touch_move_drops = g.touch_move_drops.saturating_add(1);
+                    } else {
+                        g.lvds_touch.pop_front();
+                        g.touch_critical_drops = g.touch_critical_drops.saturating_add(1);
+                        if should_log_drop(g.touch_critical_drops) {
+                            eprintln!(
+                                "mzdd: Lane-2 LvdsTouch critical transition evicted (cap={LVDS_TOUCH_QUEUE_CAP}, critical_drops={})",
+                                g.touch_critical_drops
+                            );
+                        }
+                    }
+                }
+                g.lvds_touch.push_back(inp);
+            }
+            HwEvent::RdsGroups(groups) => {
+                for grp in groups {
+                    if g.rds_groups.len() >= RDS_GROUP_QUEUE_CAP {
+                        g.rds_groups.pop_front();
+                        g.rds_drops = g.rds_drops.saturating_add(1);
+                    }
+                    g.rds_groups.push_back(grp);
+                }
+            }
+        }
+    }
+
+    fn drain_prioritized(&self, out: &mut Vec<HwEvent>) {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // Lane 0: Safety / Lifecycle strictly first
+        if let Some(engaged) = g.gpio43_reverse.take() {
+            out.push(HwEvent::Gpio43Reverse(engaged));
+        }
+        if let Some(seq) = g.wdi_tick.take() {
+            out.push(HwEvent::WdiTick(seq));
+        }
+        if g.vip_bus_ready {
+            g.vip_bus_ready = false;
+            out.push(HwEvent::VipBusReady);
+        }
+        if let Some(bundle) = g.usb_bundle.take() {
+            out.push(HwEvent::UsbBundleChanged(bundle));
+        }
+        while let Some(u) = g.bt_updates.pop_front() {
+            out.push(HwEvent::BtUpdate(u));
+        }
+        while let Some((tag, detail)) = g.hw_faults.pop_front() {
+            out.push(HwEvent::HwFault(tag, detail));
+        }
+        // Lane 1: VIP Bus
+        while let Some(msg) = g.vip_rx.pop_front() {
+            out.push(HwEvent::VipRx(msg));
+        }
+        if g.vip_alive {
+            g.vip_alive = false;
+            out.push(HwEvent::VipAlive);
+        }
+        // Lane 2: Input / Best-Effort
+        while let Some(inp) = g.lvds_touch.pop_front() {
+            out.push(HwEvent::LvdsTouch(inp));
+        }
+        if !g.rds_groups.is_empty() {
+            let groups: Vec<RdsRawGroup> = g.rds_groups.drain(..).collect();
+            out.push(HwEvent::RdsGroups(groups));
+        }
+    }
 }
 
 struct CliArgs {
@@ -470,17 +669,11 @@ const PATH_A_P3_BOOTED_MARKER: &str = "/run/mzd-boot/p3-booted";
 #[cfg(target_os = "linux")]
 const PATH_A_PROBE_MNT: &str = "/run/mzd-boot/p3-probe";
 
+#[cfg(target_os = "linux")]
 fn is_path_a_p3_active() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::FileTypeExt;
-        std::fs::symlink_metadata(PATH_A_P3_DEV)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_block_device())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::symlink_metadata(PATH_A_P3_DEV)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_block_device())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -773,7 +966,7 @@ fn request_path_a_next_action(action: &str) -> Result<(), String> {
 }
 
 fn invoke_boot_menu(stock_backup: &Path) {
-    if is_path_a_p3_active() {
+    if path_a_p3_has_boot_state() {
         if let Err(e) = request_path_a_next_action("menu") {
             eprintln!("mzdd: Path A boot menu handoff failed (refusing inline fallback): {e}");
         }
@@ -938,7 +1131,7 @@ fn invoke_reboot_stock(
 }
 
 fn invoke_uninstall(stock_backup: &Path) {
-    if is_path_a_p3_active() {
+    if path_a_p3_has_boot_state() {
         if let Err(e) = request_path_a_next_action("confirm-restore") {
             eprintln!(
                 "mzdd: Path A restore-factory handoff failed (refusing inline fallback): {e}"
@@ -969,7 +1162,7 @@ fn invoke_usb_update(
             spawn_and_wait_quiet(MZD_BOOT_BIN, &args);
         }
         UsbUpdateMode::Install => {
-            if is_path_a_p3_active() {
+            if path_a_p3_has_boot_state() {
                 if let Err(e) = request_path_a_next_action("confirm-install") {
                     eprintln!(
                         "mzdd: Path A confirm-install handoff failed (refusing inline fallback): {e}"
@@ -1022,7 +1215,9 @@ fn main() {
     // Step 1 (< 1 ms): synchronous hardware GPIO43 Reverse + GPIO106 ACC probe + boot1 size + coex reset
     #[cfg(target_os = "linux")]
     let (init_rev, init_acc, boot1_bytes) = {
-        let _ = mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(false);
+        if !mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(false) {
+            eprintln!("mzdd: startup wl12xx bt_coex_state=1 reset failed (node unavailable)");
+        }
         (
             mzd_hal_mazda_gen1::vip::linux::probe_reverse_gpio(),
             mzd_hal_mazda_gen1::vip::linux::probe_acc_on(),
@@ -1077,6 +1272,20 @@ fn main() {
         boot_menu_already_ran: menu_already_ran,
     };
 
+    // Export canonical BT alias BEFORE binding state.shm/hal.sock so `/etc/mzd/init` readiness
+    // barrier guarantees `/run/mzd-init/bt-name` exists before optional sidecars (`cprxd.sh`) start.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = bt_worker::export_bt_adapter_name_atomic(
+        Path::new(bt_worker::RUNTIME_BT_NAME_FILE),
+        &cli.bt_adapter_name,
+    ) {
+        eprintln!(
+            "mzdd: failed to export canonical BT alias '{}' to {}: {e}",
+            cli.bt_adapter_name,
+            bt_worker::RUNTIME_BT_NAME_FILE
+        );
+    }
+
     // Step 2 (< 5 ms): map state.shm (0640) + bind input.sock + hal.sock BEFORE VIP/LVDS settle!
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut engine = MzdCoreEngine::new(cfg, Arc::clone(&dual_rev));
@@ -1095,9 +1304,10 @@ fn main() {
         }
     };
 
-    let hw_inbox: Arc<Mutex<VecDeque<HwEvent>>> = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+    let hw_inbox = Arc::new(PriorityHwInbox::new());
     let vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>> =
-        Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+        Arc::new(Mutex::new(VecDeque::with_capacity(VIP_TX_QUEUE_CAP)));
+    let mut vip_tx_drops: u64 = 0;
     let stop_workers = Arc::new(AtomicBool::new(false));
     let wake = server.wakeup_handle();
 
@@ -1119,6 +1329,10 @@ fn main() {
             Ok((handle, thread)) => (Some(handle), Some(thread)),
             Err(e) => {
                 eprintln!("mzdd: failed to spawn mzd-bt worker: {e}");
+                server
+                    .engine
+                    .flight
+                    .record(0, "bt", &format!("spawn mzd-bt failed: {e}"));
                 (None, None)
             }
         }
@@ -1178,11 +1392,7 @@ fn main() {
         }
 
         let mut batch = Vec::new();
-        if let Ok(mut q) = hw_inbox.lock() {
-            while let Some(ev) = q.pop_front() {
-                batch.push(ev);
-            }
-        }
+        hw_inbox.drain_prioritized(&mut batch);
         let mut vip_direct_tx = Vec::new();
         for ev in batch {
             match ev {
@@ -1228,6 +1438,9 @@ fn main() {
                 HwEvent::BtUpdate(update) => {
                     merge_step(&mut agg, server.engine.on_bt_backend_update(update, now_ms));
                 }
+                HwEvent::HwFault(tag, detail) => {
+                    server.engine.flight.record(now_ms, tag, &detail);
+                }
             }
         }
 
@@ -1253,13 +1466,46 @@ fn main() {
         if !agg.bus_tx.is_empty() || !vip_direct_tx.is_empty() {
             if let Ok(mut txq) = vip_tx_queue.lock() {
                 for m in vip_direct_tx {
-                    if txq.len() < 64 {
+                    if txq.len() < VIP_TX_QUEUE_CAP {
                         txq.push_back(m);
+                    } else {
+                        vip_tx_drops = vip_tx_drops.saturating_add(1);
+                        if should_log_drop(vip_tx_drops) {
+                            eprintln!(
+                                "mzdd: vip_tx_queue full (cap={VIP_TX_QUEUE_CAP}, drops={vip_tx_drops}); dropped direct VIP reply 0x{:04x}",
+                                m.msg_id
+                            );
+                            server.engine.flight.record(
+                                now_ms,
+                                "vip",
+                                &format!(
+                                    "vip_tx_queue overflow drops={vip_tx_drops} msg=0x{:04x}",
+                                    m.msg_id
+                                ),
+                            );
+                        }
                     }
                 }
                 for cmd in agg.bus_tx.drain(..) {
-                    if txq.len() < 64 {
-                        txq.push_back(encode_hw_command(cmd));
+                    let encoded = encode_hw_command(cmd);
+                    if txq.len() < VIP_TX_QUEUE_CAP {
+                        txq.push_back(encoded);
+                    } else {
+                        vip_tx_drops = vip_tx_drops.saturating_add(1);
+                        if should_log_drop(vip_tx_drops) {
+                            eprintln!(
+                                "mzdd: vip_tx_queue full (cap={VIP_TX_QUEUE_CAP}, drops={vip_tx_drops}); dropped VIP cmd 0x{:04x}",
+                                encoded.msg_id
+                            );
+                            server.engine.flight.record(
+                                now_ms,
+                                "vip",
+                                &format!(
+                                    "vip_tx_queue overflow drops={vip_tx_drops} cmd=0x{:04x}",
+                                    encoded.msg_id
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -1275,12 +1521,25 @@ fn main() {
                     bt.submit(cmd);
                 }
             } else {
+                eprintln!(
+                    "mzdd: dropping {} BT command(s) because mzd-bt worker is unavailable",
+                    agg.bt_commands.len()
+                );
                 agg.bt_commands.clear();
             }
         }
         #[cfg(target_os = "linux")]
         if let Some(wifi_priority) = agg.radio_coex_wifi_priority.take() {
-            let _ = mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(wifi_priority);
+            if !mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(wifi_priority) {
+                eprintln!(
+                    "mzdd: failed to write wl12xx bt_coex_state for wifi_priority={wifi_priority}"
+                );
+                server.engine.flight.record(
+                    now_ms,
+                    "coex",
+                    &format!("write bt_coex_state failed wifi_priority={wifi_priority}"),
+                );
+            }
         }
         if let Some(pid) = agg.evict_guest_pid.take() {
             let own_pid = unsafe { libc::getpid() };
@@ -1342,7 +1601,7 @@ fn main() {
             boot_prompt.preempt_now();
             drm_failover.stop();
             #[cfg(target_os = "linux")]
-            if !is_path_a_p3_active() {
+            if !path_a_p3_has_boot_state() {
                 stop_workers.store(true, Ordering::Release);
                 for h in worker_handles.drain(..) {
                     let _ = h.join();
@@ -1409,17 +1668,19 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
-fn push_hw_event(
-    q: &Arc<Mutex<VecDeque<HwEvent>>>,
-    w: &mzdd_core::server::WakeupHandle,
-    ev: HwEvent,
-) {
-    if let Ok(mut g) = q.lock() {
-        if g.len() < 256 {
-            g.push_back(ev);
-        }
-    }
+fn push_hw_event(q: &Arc<PriorityHwInbox>, w: &mzdd_core::server::WakeupHandle, ev: HwEvent) {
+    q.push(ev);
     w.wake();
+}
+
+#[cfg(target_os = "linux")]
+fn push_hw_fault(
+    q: &Arc<PriorityHwInbox>,
+    w: &mzdd_core::server::WakeupHandle,
+    tag: &'static str,
+    detail: String,
+) {
+    push_hw_event(q, w, HwEvent::HwFault(tag, detail));
 }
 
 #[cfg(target_os = "linux")]
@@ -1427,7 +1688,7 @@ struct LinuxWorkerArgs {
     dual_rev: Arc<DualSourceReverse>,
     desired_pwm: Arc<AtomicU16>,
     lvds_wake_gen: Arc<AtomicU32>,
-    inbox: Arc<Mutex<VecDeque<HwEvent>>>,
+    inbox: Arc<PriorityHwInbox>,
     vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
     vip_capture: Option<VipCaptureConfig>,
     stock_backup: PathBuf,
@@ -1450,7 +1711,7 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
         stop,
         wake,
     } = args;
-    use mzd_hal_mazda_gen1::linux_hw::{LinuxReverseGpio, Rs485RdsPort};
+    use mzd_hal_mazda_gen1::linux_hw::{LinuxReverseGpio, Rs485RdsPort, UART5_RDS_DEV};
     use mzd_hal_mazda_gen1::lvds_uart::{linux::LvdsUart, LvdsTouchTracker, LVDS_UART_DEV};
     use mzd_hal_mazda_gen1::vip::{
         linux::{VipSpiBus, WdiKicker},
@@ -1464,38 +1725,44 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
 
     let mut handles = Vec::with_capacity(5);
 
-    let push_event =
-        |q: &Arc<Mutex<VecDeque<HwEvent>>>, w: &mzdd_core::server::WakeupHandle, ev: HwEvent| {
-            if let Ok(mut g) = q.lock() {
-                if g.len() < 256 {
-                    g.push_back(ev);
-                }
-            }
-            w.wake();
-        };
-
     // 1. GPIO43 Reverse 5 ms pre-opened FD `pread` poller (0 heap allocs/tick!)
     {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
         let wake_bg = wake.clone();
-        if let Ok(h) = thread::Builder::new()
+        match thread::Builder::new()
             .name("mzd-rev-gpio".into())
             .spawn(move || {
                 let mut gpio = LinuxReverseGpio::open_default();
+                if !gpio.is_open() {
+                    push_hw_fault(
+                        &inbox_bg,
+                        &wake_bg,
+                        "reverse",
+                        "GPIO43 open failed at startup (retrying)".to_owned(),
+                    );
+                }
                 let mut last = dual_rev.is_gpio_reverse();
                 while !stop_bg.load(Ordering::Relaxed) {
                     let cur = gpio.poll();
                     if cur != last {
                         last = cur;
                         let _ = dual_rev.set_gpio(cur);
-                        push_event(&inbox_bg, &wake_bg, HwEvent::Gpio43Reverse(cur));
+                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::Gpio43Reverse(cur));
                     }
                     thread::sleep(Duration::from_millis(GPIO43_POLL_INTERVAL_MS));
                 }
-            })
-        {
-            handles.push(h);
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-rev-gpio worker: {e}");
+                push_hw_fault(
+                    &inbox,
+                    &wake,
+                    "reverse",
+                    format!("spawn mzd-rev-gpio failed: {e}"),
+                );
+            }
         }
     }
 
@@ -1504,12 +1771,28 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
         let wake_bg = wake.clone();
-        if let Ok(h) = thread::Builder::new()
+        match thread::Builder::new()
             .name("mzd-vip".into())
             .spawn(move || {
                 let mut wdi = WdiKicker::open();
-                let mut bus = VipSpiBus::open(VIP_SPI_DEV, VIP_IRQ_GPIO).ok();
-                push_event(&inbox_bg, &wake_bg, HwEvent::VipBusReady);
+                let mut bus = match VipSpiBus::open(VIP_SPI_DEV, VIP_IRQ_GPIO) {
+                    Ok(spi) => {
+                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::VipBusReady);
+                        Some(spi)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "mzdd: failed to open VIP SPI {VIP_SPI_DEV} / IRQ gpio{VIP_IRQ_GPIO}: {e} (HAL_READY remains 0; keeping DO_WDI alive)"
+                        );
+                        push_hw_fault(
+                            &inbox_bg,
+                            &wake_bg,
+                            "vip",
+                            format!("VipSpiBus::open({VIP_SPI_DEV}) failed: {e}"),
+                        );
+                        None
+                    }
+                };
 
                 let mut framer = VipSpiFramer::new();
                 framer.enqueue_startup_handshake();
@@ -1532,10 +1815,11 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
                 let mut last_hb = Instant::now();
                 let mut last_atod: Option<Instant> = None;
                 let mut last_alive_push: Option<Instant> = None;
+                let mut spi_err_count: u64 = 0;
 
                 while !stop_bg.load(Ordering::Relaxed) {
                     if let Some(seq) = wdi.kick_if_due() {
-                        push_event(&inbox_bg, &wake_bg, HwEvent::WdiTick(seq));
+                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::WdiTick(seq));
                     }
                     let Some(ref mut spi) = bus else {
                         thread::sleep(Duration::from_millis(50));
@@ -1572,32 +1856,48 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
 
                     if got_irq {
                         let (wire, sent_data) = framer.next_tx_frame();
-                        if let Ok(rx) = spi.transfer(&wire) {
-                            let ts_ms = vip_started.elapsed().as_millis() as u64;
-                            if sent_data {
-                                if let Some(ref mut cap) = capture {
-                                    if let VipFrame::Data(tx_msg) = VipFrame::decode(&wire) {
-                                        cap.record(ts_ms, VipCaptureDir::Tx, &tx_msg);
+                        match spi.transfer(&wire) {
+                            Ok(rx) => {
+                                let ts_ms = vip_started.elapsed().as_millis() as u64;
+                                if sent_data {
+                                    if let Some(ref mut cap) = capture {
+                                        if let VipFrame::Data(tx_msg) = VipFrame::decode(&wire) {
+                                            cap.record(ts_ms, VipCaptureDir::Tx, &tx_msg);
+                                        }
                                     }
+                                }
+                                match framer.on_rx_frame(&rx, sent_data) {
+                                    VipFrame::Data(msg) => {
+                                        if let Some(ref mut cap) = capture {
+                                            cap.record(ts_ms, VipCaptureDir::Rx, &msg);
+                                        }
+                                        last_alive_push = Some(Instant::now());
+                                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::VipRx(msg));
+                                    }
+                                    VipFrame::Ack
+                                        if last_alive_push.map_or(true, |t| {
+                                            t.elapsed() >= Duration::from_secs(1)
+                                        }) =>
+                                    {
+                                        last_alive_push = Some(Instant::now());
+                                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::VipAlive);
+                                    }
+                                    _ => {}
                                 }
                             }
-                            match framer.on_rx_frame(&rx, sent_data) {
-                                VipFrame::Data(msg) => {
-                                    if let Some(ref mut cap) = capture {
-                                        cap.record(ts_ms, VipCaptureDir::Rx, &msg);
-                                    }
-                                    last_alive_push = Some(Instant::now());
-                                    push_event(&inbox_bg, &wake_bg, HwEvent::VipRx(msg));
+                            Err(e) => {
+                                spi_err_count = spi_err_count.saturating_add(1);
+                                if should_log_drop(spi_err_count) {
+                                    eprintln!(
+                                        "mzdd: VIP SPI transfer failed (count={spi_err_count}): {e}"
+                                    );
+                                    push_hw_fault(
+                                        &inbox_bg,
+                                        &wake_bg,
+                                        "vip",
+                                        format!("SPI transfer failed count={spi_err_count}: {e}"),
+                                    );
                                 }
-                                VipFrame::Ack
-                                    if last_alive_push.map_or(true, |t| {
-                                        t.elapsed() >= Duration::from_secs(1)
-                                    }) =>
-                                {
-                                    last_alive_push = Some(Instant::now());
-                                    push_event(&inbox_bg, &wake_bg, HwEvent::VipAlive);
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -1605,9 +1905,12 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
                 if let Some(ref mut cap) = capture {
                     cap.flush();
                 }
-            })
-        {
-            handles.push(h);
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-vip worker: {e}");
+                push_hw_fault(&inbox, &wake, "vip", format!("spawn mzd-vip failed: {e}"));
+            }
         }
     }
 
@@ -1616,11 +1919,23 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
         let wake_bg = wake.clone();
-        if let Ok(h) = thread::Builder::new()
+        match thread::Builder::new()
             .name("mzd-lvds".into())
             .spawn(move || {
-                let Ok(mut lvds) = LvdsUart::open(LVDS_UART_DEV) else {
-                    return;
+                let mut lvds = match LvdsUart::open(LVDS_UART_DEV) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        eprintln!(
+                            "mzdd: failed to open LVDS UART {LVDS_UART_DEV}: {e} (touchscreen & backlight control unavailable)"
+                        );
+                        push_hw_fault(
+                            &inbox_bg,
+                            &wake_bg,
+                            "lvds",
+                            format!("LvdsUart::open({LVDS_UART_DEV}) failed: {e}"),
+                        );
+                        return;
+                    }
                 };
                 lvds.enable_realtime_priority();
                 // Do NOT call `send_cold_wake()` before DRM modeset (`drmModeSetCrtc`): the
@@ -1631,6 +1946,7 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
                 let mut touch_tracker = LvdsTouchTracker::new();
                 let mut raw_seq = 0u32;
                 let mut seq = 0u32;
+                let mut pwm_err_count: u64 = 0;
                 let started = Instant::now();
                 while !stop_bg.load(Ordering::Relaxed) {
                     lvds.wait_next_poll_slot();
@@ -1642,15 +1958,29 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
                         LvdsSyncAction::None => {}
                         LvdsSyncAction::ColdWakeAndSetBrightness(pwm) => {
                             lvds.send_cold_wake();
-                            if lvds.set_brightness(pwm).is_ok() {
-                                sync.record_brightness_applied(pwm);
+                            match lvds.set_brightness(pwm) {
+                                Ok(()) => sync.record_brightness_applied(pwm),
+                                Err(e) => {
+                                    pwm_err_count = pwm_err_count.saturating_add(1);
+                                    if should_log_drop(pwm_err_count) {
+                                        eprintln!(
+                                            "mzdd: LVDS set_brightness({pwm}) failed (count={pwm_err_count}): {e}"
+                                        );
+                                    }
+                                }
                             }
                         }
-                        LvdsSyncAction::SetBrightness(pwm) => {
-                            if lvds.set_brightness(pwm).is_ok() {
-                                sync.record_brightness_applied(pwm);
+                        LvdsSyncAction::SetBrightness(pwm) => match lvds.set_brightness(pwm) {
+                            Ok(()) => sync.record_brightness_applied(pwm),
+                            Err(e) => {
+                                pwm_err_count = pwm_err_count.saturating_add(1);
+                                if should_log_drop(pwm_err_count) {
+                                    eprintln!(
+                                        "mzdd: LVDS set_brightness({pwm}) failed (count={pwm_err_count}): {e}"
+                                    );
+                                }
                             }
-                        }
+                        },
                     }
                     let ts_ms = started.elapsed().as_millis() as u32;
                     let transitions = match lvds.poll_touch_frame(ts_ms, &mut raw_seq) {
@@ -1658,12 +1988,15 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
                         None => touch_tracker.poll_timeout_release(ts_ms, &mut seq),
                     };
                     for &ev in transitions.as_slice() {
-                        push_event(&inbox_bg, &wake_bg, HwEvent::LvdsTouch(ev));
+                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::LvdsTouch(ev));
                     }
                 }
-            })
-        {
-            handles.push(h);
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-lvds worker: {e}");
+                push_hw_fault(&inbox, &wake, "lvds", format!("spawn mzd-lvds failed: {e}"));
+            }
         }
     }
 
@@ -1672,17 +2005,27 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
         let wake_bg = wake.clone();
-        if let Ok(h) = thread::Builder::new()
+        match thread::Builder::new()
             .name("mzd-rds".into())
             .spawn(move || {
-                let Some(mut port) = Rs485RdsPort::open_default() else {
-                    return;
+                let mut port = match Rs485RdsPort::open_default_result() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("mzdd: UART5 RS-485 RDS port {UART5_RDS_DEV} unavailable: {e}");
+                        push_hw_fault(
+                            &inbox_bg,
+                            &wake_bg,
+                            "rds",
+                            format!("Rs485RdsPort::open({UART5_RDS_DEV}) failed: {e}"),
+                        );
+                        return;
+                    }
                 };
                 let mut groups = Vec::with_capacity(16);
                 while !stop_bg.load(Ordering::Relaxed) {
                     let read_bytes = port.poll_rds_groups_into(&mut groups);
                     if !groups.is_empty() {
-                        push_event(
+                        push_hw_event(
                             &inbox_bg,
                             &wake_bg,
                             HwEvent::RdsGroups(std::mem::take(&mut groups)),
@@ -1692,9 +2035,12 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
                         thread::sleep(Duration::from_millis(20));
                     }
                 }
-            })
-        {
-            handles.push(h);
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-rds worker: {e}");
+                push_hw_fault(&inbox, &wake, "rds", format!("spawn mzd-rds failed: {e}"));
+            }
         }
     }
 
@@ -1704,14 +2050,14 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
     if !live_usb {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
-        let wake_bg = wake;
-        if let Ok(h) = thread::Builder::new()
+        let wake_bg = wake.clone();
+        match thread::Builder::new()
             .name("mzd-usb-probe".into())
             .spawn(move || {
                 let mut probe = usb_probe::UsbBundleProbe::new(stock_backup);
                 while !stop_bg.load(Ordering::Relaxed) {
                     if let Some(change) = probe.poll_once() {
-                        push_event(
+                        push_hw_event(
                             &inbox_bg,
                             &wake_bg,
                             HwEvent::UsbBundleChanged(change.map(Box::new)),
@@ -1727,9 +2073,17 @@ fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>
                         thread::sleep(Duration::from_millis(50));
                     }
                 }
-            })
-        {
-            handles.push(h);
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-usb-probe worker: {e}");
+                push_hw_fault(
+                    &inbox,
+                    &wake,
+                    "usb",
+                    format!("spawn mzd-usb-probe failed: {e}"),
+                );
+            }
         }
     }
 
@@ -2200,5 +2554,97 @@ mod tests {
         std::fs::write(mb.join("boot-state.toml"), b"schema = 1\n").unwrap();
         assert!(path_a_p3_root_has_boot_state(&base));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn priority_hw_inbox_preserves_safety_lane_and_touch_lift_under_flood() {
+        let inbox = PriorityHwInbox::new();
+
+        // Saturate Lane 2 with 200 Touch Move events and Lane 1 with 300 VIP frames.
+        for i in 0..200u32 {
+            inbox.push(HwEvent::LvdsTouch(MzdInputEvent::touch(
+                i,
+                0,
+                InputPhase::Move,
+                (i as i16) % 800,
+                200,
+                i,
+            )));
+        }
+        for i in 0..300u16 {
+            inbox.push(HwEvent::VipRx(VipMessage::empty(0x0100 + (i % 16))));
+        }
+        // Push critical finger-lift Up event into the already-saturated Lane 2!
+        inbox.push(HwEvent::LvdsTouch(MzdInputEvent::touch(
+            999,
+            0,
+            InputPhase::Up,
+            400,
+            200,
+            999,
+        )));
+        // Push Lane 0 safety/lifecycle events AFTER the floods.
+        inbox.push(HwEvent::Gpio43Reverse(true));
+        inbox.push(HwEvent::Gpio43Reverse(false));
+        inbox.push(HwEvent::Gpio43Reverse(true));
+        inbox.push(HwEvent::WdiTick(1));
+        inbox.push(HwEvent::WdiTick(42));
+        inbox.push(HwEvent::VipBusReady);
+        inbox.push(HwEvent::BtUpdate(BtBackendUpdate::AdapterState {
+            discoverable: false,
+            pairable: false,
+        }));
+        inbox.push(HwEvent::HwFault("vip", "test fault".to_owned()));
+
+        let mut drained = Vec::new();
+        inbox.drain_prioritized(&mut drained);
+
+        // Verify Lane 0 drained FIRST with coalesced latest state.
+        assert!(matches!(drained[0], HwEvent::Gpio43Reverse(true)));
+        assert!(matches!(drained[1], HwEvent::WdiTick(42)));
+        assert!(matches!(drained[2], HwEvent::VipBusReady));
+        assert!(matches!(
+            drained[3],
+            HwEvent::BtUpdate(BtBackendUpdate::AdapterState {
+                discoverable: false,
+                pairable: false
+            })
+        ));
+        assert!(matches!(drained[4], HwEvent::HwFault("vip", _)));
+
+        // Lane 1 bounded at VIP_RX_QUEUE_CAP (256), strictly before Lane 2!
+        let vip_count = drained
+            .iter()
+            .filter(|e| matches!(e, HwEvent::VipRx(_)))
+            .count();
+        assert_eq!(vip_count, VIP_RX_QUEUE_CAP);
+        let first_touch_idx = drained
+            .iter()
+            .position(|e| matches!(e, HwEvent::LvdsTouch(_)))
+            .expect("touch events present");
+        let last_vip_idx = drained
+            .iter()
+            .rposition(|e| matches!(e, HwEvent::VipRx(_)))
+            .expect("vip events present");
+        assert!(last_vip_idx < first_touch_idx);
+
+        // Critical Touch Up MUST have survived saturation by displacing a stale Move!
+        let touch_events: Vec<MzdInputEvent> = drained
+            .iter()
+            .filter_map(|e| match e {
+                HwEvent::LvdsTouch(ev) => Some(*ev),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(touch_events.len(), LVDS_TOUCH_QUEUE_CAP);
+        assert!(touch_events
+            .iter()
+            .any(|ev| ev.phase == InputPhase::Up as u8 && ev.seq == 999));
+
+        // Drop counters accurately recorded overflows without dropping critical touch transitions.
+        let st = inbox.inner.lock().unwrap();
+        assert!(st.vip_rx_drops > 0);
+        assert!(st.touch_move_drops > 0);
+        assert_eq!(st.touch_critical_drops, 0);
     }
 }

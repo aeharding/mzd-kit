@@ -1124,9 +1124,9 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnBench,
             notes: "Reboot back to Stock Mazda Connect, try or install a verified OS bundle from a USB drive, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up.",
-            tech_note: "`EvtLifecycle` (`0x0010`), `EvtUsbBundleReady` (`0x0015`), and `CmdRebootStock`/`CmdUninstall`/`CmdUsbUpdate` (`0x0165..0x0167`, `0`=Install / `1`=Try) enforce parked, `ACC_ON`, `>= 11.8 V` (flash), non-Reverse, and backup interlocks; default Guests (`GUEST_CAP_BOOT_UI=0`) yield non-lethally (`500 ms`) for hosted `mzd-boot usb-prompt`, while `GUEST_CAP_BOOT_UI=1` opts out with zero DRM interference.",
+            tech_note: "`EvtLifecycle` (`0x0010`), `EvtUsbBundleReady` (`0x0015`), and `CmdRebootStock`/`CmdUninstall`/`CmdUsbUpdate`/`CmdEnterBootMenu` (`0x0165..0x0167`, `0x0169`; `CmdUsbUpdate` `0`=Install / `1`=Try) enforce parked, `ACC_ON`, `>= 11.8 V` (flash), non-Reverse, and backup interlocks; default Guests (`GUEST_CAP_BOOT_UI=0`) yield non-lethally (`500 ms`) for hosted `mzd-boot usb-prompt`, while `GUEST_CAP_BOOT_UI=1` opts out with zero DRM interference.",
             wire_ref: WireRef::Protocol {
-                label: "PROTOCOL_V1 §6.9 & §6.3 (0x0165..67)",
+                label: "PROTOCOL_V1 §6.9 & §6.3 (0x0165..69)",
                 protocol_anchor: "69-usb-os-bundle-prompt--boot-ui",
                 site_anchor: "hal-sock",
             },
@@ -1839,6 +1839,7 @@ pub const fn hal_command_opcode(cmd: &HalCommand) -> HalOpcode {
         HalCommand::Uninstall => HalOpcode::CmdUninstall,
         HalCommand::UsbUpdate { .. } => HalOpcode::CmdUsbUpdate,
         HalCommand::DumpFlightRecorder => HalOpcode::CmdDumpFlightRecorder,
+        HalCommand::EnterBootMenu => HalOpcode::CmdEnterBootMenu,
         HalCommand::CameraTestPattern { .. } => HalOpcode::CmdCameraTestPattern,
         HalCommand::SimInject(_) => HalOpcode::CmdSimInject,
     }
@@ -1923,6 +1924,7 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::CmdUninstall,
     HalOpcode::CmdUsbUpdate,
     HalOpcode::CmdDumpFlightRecorder,
+    HalOpcode::CmdEnterBootMenu,
     HalOpcode::CmdCameraTestPattern,
     HalOpcode::CmdSimInject,
 ];
@@ -2472,6 +2474,15 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_details: "Streams bounded `64 KiB` flight-recorder ring via `EvtFlightRecorder` (`0x0013`)",
             site_brief: "stream 64 KiB flight-recorder ring (0x0013)",
             capability: CapabilityId::DiagnosticsFlightRecorder,
+        },
+        HalOpcode::CmdEnterBootMenu => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdEnterBootMenu",
+            is_command: true,
+            payload_spec: "`0 B`",
+            wire_details: "Interlock-guarded reboot/handover into standalone `mzd-boot` menu (stationary `0 km/h`, `ACC ON`, not Reverse)",
+            site_brief: "interlock-guarded entry into standalone mzd-boot menu",
+            capability: CapabilityId::LifecycleStockRevertAndUpdate,
         },
         HalOpcode::CmdCameraTestPattern => HalOpcodeMeta {
             opcode: op,

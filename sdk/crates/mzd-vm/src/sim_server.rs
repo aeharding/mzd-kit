@@ -1477,6 +1477,13 @@ impl ApiMockState {
                     err_ack(AckStatus::BlockedByInterlock, "reboot_stock blocked")
                 }
             }
+            HalCommand::EnterBootMenu => {
+                if self.interlock_block(false) == InterlockBlock::None {
+                    ok_ack("entering boot menu", false)
+                } else {
+                    err_ack(AckStatus::BlockedByInterlock, "enter_boot_menu blocked")
+                }
+            }
             HalCommand::Uninstall => {
                 if self.interlock_block(true) == InterlockBlock::None {
                     ok_ack("uninstall scheduled", false)

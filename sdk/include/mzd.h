@@ -337,6 +337,7 @@ struct mzd_input_event {
 #define MZD_OP_CMD_UNINSTALL          0x0166u
 #define MZD_OP_CMD_USB_UPDATE         0x0167u
 #define MZD_OP_CMD_DUMP_FLIGHT_REC    0x0168u
+#define MZD_OP_CMD_ENTER_BOOT_MENU    0x0169u
 #define MZD_OP_CMD_CAM_TEST_PATTERN   0x0170u
 /* Simulator-only inject (real mzdd ALWAYS replies MZD_STATUS_UNSUPPORTED) */
 #define MZD_OP_CMD_SIM_INJECT         0x0F00u

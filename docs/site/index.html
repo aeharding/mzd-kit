@@ -2891,7 +2891,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §9 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="bench" data-search="power &amp; storage safe stock revert &amp; usb os install verified on bench verified on bench reboot back to stock mazda connect, try or install a verified os bundle from a usb drive, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up. `evtlifecycle` (`0x0010`), `evtusbbundleready` (`0x0015`), and `cmdrebootstock`/`cmduninstall`/`cmdusbupdate` (`0x0165..0x0167`, `0`=install / `1`=try) enforce parked, `acc_on`, `&gt;= 11.8 v` (flash), non-reverse, and backup interlocks; default guests (`guest_cap_boot_ui=0`) yield non-lethally (`500 ms`) for hosted `mzd-boot usb-prompt`, while `guest_cap_boot_ui=1` opts out with zero drm interference. car ↔ os">
+            <article class="cap-card" data-status="bench" data-search="power &amp; storage safe stock revert &amp; usb os install verified on bench verified on bench reboot back to stock mazda connect, try or install a verified os bundle from a usb drive, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up. `evtlifecycle` (`0x0010`), `evtusbbundleready` (`0x0015`), and `cmdrebootstock`/`cmduninstall`/`cmdusbupdate`/`cmdenterbootmenu` (`0x0165..0x0167`, `0x0169`; `cmdusbupdate` `0`=install / `1`=try) enforce parked, `acc_on`, `&gt;= 11.8 v` (flash), non-reverse, and backup interlocks; default guests (`guest_cap_boot_ui=0`) yield non-lethally (`500 ms`) for hosted `mzd-boot usb-prompt`, while `guest_cap_boot_ui=1` opts out with zero drm interference. car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-bench" title="Verified on bench"><span class="cap-dot" aria-hidden="true"></span>Verified on bench</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
@@ -2901,9 +2901,9 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>EvtLifecycle</code> (<code>0x0010</code>), <code>EvtUsbBundleReady</code> (<code>0x0015</code>), and <code>CmdRebootStock</code>/<code>CmdUninstall</code>/<code>CmdUsbUpdate</code> (<code>0x0165..0x0167</code>, <code>0</code>=Install / <code>1</code>=Try) enforce parked, <code>ACC_ON</code>, <code>&gt;= 11.8 V</code> (flash), non-Reverse, and backup interlocks; default Guests (<code>GUEST_CAP_BOOT_UI=0</code>) yield non-lethally (<code>500 ms</code>) for hosted <code>mzd-boot usb-prompt</code>, while <code>GUEST_CAP_BOOT_UI=1</code> opts out with zero DRM interference.</p>
+                  <p class="cap-tech-body"><code>EvtLifecycle</code> (<code>0x0010</code>), <code>EvtUsbBundleReady</code> (<code>0x0015</code>), and <code>CmdRebootStock</code>/<code>CmdUninstall</code>/<code>CmdUsbUpdate</code>/<code>CmdEnterBootMenu</code> (<code>0x0165..0x0167</code>, <code>0x0169</code>; <code>CmdUsbUpdate</code> <code>0</code>=Install / <code>1</code>=Try) enforce parked, <code>ACC_ON</code>, <code>&gt;= 11.8 V</code> (flash), non-Reverse, and backup interlocks; default Guests (<code>GUEST_CAP_BOOT_UI=0</code>) yield non-lethally (<code>500 ms</code>) for hosted <code>mzd-boot usb-prompt</code>, while <code>GUEST_CAP_BOOT_UI=1</code> opts out with zero DRM interference.</p>
                 </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §6.9 &amp; §6.3 (0x0165..67) in API Reference">Wire spec &rarr;</a>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §6.9 &amp; §6.3 (0x0165..69) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="bench" data-search="power &amp; storage drive flight recorder verified on bench verified on bench capture compact drive diagnostics and hardware logs onto a plain fat32 usb stick so you can debug issues after a drive without cables or laptops in the car. streams bounded `64 kib` layer-1 ring via chunked `evtflightrecorder` (`cmddumpflightrecorder` `0x0168` / `mzdctl diag`) and sweeps `$mzd_guest_log_dir` when `mzd_drive_diag` is present. car ↔ os">
@@ -3613,6 +3613,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0166</td><td><code>CmdUninstall</code> &mdash; interlock-guarded bit-exact factory uninstall</td></tr>
                 <tr><td class="num">0x0167</td><td><code>CmdUsbUpdate</code> &mdash; interlock-guarded USB OS install (0) or try-live (1)</td></tr>
                 <tr><td class="num">0x0168</td><td><code>CmdDumpFlightRecorder</code> &mdash; stream 64 KiB flight-recorder ring (0x0013)</td></tr>
+                <tr><td class="num">0x0169</td><td><code>CmdEnterBootMenu</code> &mdash; interlock-guarded entry into standalone mzd-boot menu</td></tr>
                 <tr><td class="num">0x0170</td><td><code>CmdCameraTestPattern</code> &mdash; bench diagnostic camera test pattern</td></tr>
                 <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code> &mdash; simulator-only inject (real mzdd -&gt; Unsupported)</td></tr>
                 <!-- generated:site-hal-commands:end -->

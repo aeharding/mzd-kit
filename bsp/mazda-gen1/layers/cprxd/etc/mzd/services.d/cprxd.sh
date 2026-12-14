@@ -13,7 +13,7 @@
 #   matching `init`, `mzd-carrier`, and `mzd-persist`), migrating any legacy `/var/lib/mzd/cprxd`
 #   files on upgrade rather than writing fresh pairings to unpersisted RAM.
 # - Synchronizes `cprxd`'s AirPlay `/info` & BlueZ friendly name (`CPRX_NAME` / `--name` /
-#   `CPRX_BT_ALIAS`) with `mzdd`'s exact systemic Bluetooth adapter name resolution.
+#   `CPRX_BT_ALIAS`) with `mzdd`'s canonical `/run/mzd-init/bt-name` export (single source of truth).
 # - Feeds raw H.264 directly into Layer-1 `mzd-vpu` via `--vpu-sock /run/mzd/vpu-stream.sock`.
 # - Passes `--bt-coex-path=none` so Layer-1 `mzdd` remains sole writer of `wl12xx/bt_coex_state`.
 # - Leaves `CPRX_BOSE_SPLIT` (`bose_nav_split`) at `cprxd`'s safe default `false` (opt-in only).
@@ -40,8 +40,8 @@ cprxd_fatal() {
     exit 1
 }
 
-# Sanitize a single-line BT/OS display name matching `mzdd/crates/mzdd/src/bt_worker.rs`:
-# first non-empty trimmed line, strip ASCII control chars, collapse whitespace, <= 64 bytes.
+# Sanitize a single-line BT alias: first non-empty trimmed line, strip ASCII control chars,
+# collapse runs of spaces/tabs, bounded to <= 64 bytes.
 cprxd_sanitize_single_line() {
     printf '%s\n' "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C awk '
         {
@@ -67,157 +67,19 @@ cprxd_sanitize_single_line() {
 cprxd_read_regular_single_line() {
     _f="$1"
     [ -f "$_f" ] && [ ! -L "$_f" ] && [ -r "$_f" ] || return 1
-    _raw=$(LC_ALL=C tr -d '\000-\010\013-\037\177' < "$_f" 2>/dev/null | LC_ALL=C awk '
-        {
-            s = $0
-            gsub(/[ \t]+/, " ", s)
-            sub(/^ /, "", s)
-            sub(/ $/, "", s)
-            if (s != "") {
-                if (length(s) > 64) {
-                    s = substr(s, 1, 64)
-                    sub(/ +$/, "", s)
-                }
-                if (s != "") {
-                    print s
-                    exit
-                }
-            }
-        }
-    ')
+    _raw=$(cprxd_sanitize_single_line "$(head -n 8 "$_f" 2>/dev/null || true)")
     [ -n "$_raw" ] || return 1
     printf '%s\n' "$_raw"
 }
 
-# Extract `[guest]` -> `name = ...` from regular non-symlink `/etc/mzd/guest.toml`,
-# matching `mzdd/crates/mzdd/src/bt_worker.rs::parse_guest_toml_name`.
-cprxd_parse_guest_toml_name() {
-    _f="$1"
-    [ -f "$_f" ] && [ ! -L "$_f" ] && [ -r "$_f" ] || return 1
-    _raw=$(LC_ALL=C tr -d '\000-\010\013-\037\177' < "$_f" 2>/dev/null | LC_ALL=C awk '
-        BEGIN { in_guest = 0; sq = sprintf("%c", 39) }
-        {
-            line = $0
-            sub(/^[ \t]+/, "", line)
-            sub(/[ \t]+$/, "", line)
-            if (line == "" || substr(line, 1, 1) == "#") next
-            if (substr(line, 1, 1) == "[") {
-                hdr = line
-                sub(/#.*/, "", hdr)
-                sub(/[ \t]+$/, "", hdr)
-                in_guest = (hdr == "[guest]") ? 1 : 0
-                next
-            }
-            if (!in_guest) next
-            eq = index(line, "=")
-            if (eq == 0) next
-            key = substr(line, 1, eq - 1)
-            sub(/[ \t]+$/, "", key)
-            if (key != "name") next
-            val = substr(line, eq + 1)
-            sub(/^[ \t]+/, "", val)
-            extracted = ""
-            c1 = substr(val, 1, 1)
-            if (c1 == "\"") {
-                esc = 0
-                n = length(val)
-                for (i = 2; i <= n; i++) {
-                    ch = substr(val, i, 1)
-                    if (esc) {
-                        extracted = extracted ch
-                        esc = 0
-                    } else if (ch == "\\") {
-                        esc = 1
-                    } else if (ch == "\"") {
-                        break
-                    } else {
-                        extracted = extracted ch
-                    }
-                }
-            } else if (c1 == sq) {
-                rest = substr(val, 2)
-                q2 = index(rest, sq)
-                extracted = (q2 > 0) ? substr(rest, 1, q2 - 1) : rest
-            } else {
-                extracted = val
-                sub(/#.*/, "", extracted)
-                sub(/[ \t]+$/, "", extracted)
-            }
-            gsub(/[ \t]+/, " ", extracted)
-            sub(/^ /, "", extracted)
-            sub(/ $/, "", extracted)
-            if (length(extracted) > 64) {
-                extracted = substr(extracted, 1, 64)
-                sub(/ +$/, "", extracted)
-            }
-            if (extracted != "") {
-                print extracted
-                exit
-            }
-        }
-    ')
-    [ -n "$_raw" ] || return 1
-    printf '%s\n' "$_raw"
-}
-
-# Derive `"Mazda <BaseName>"` from an installed OS name, matching
-# `mzdd/crates/mzdd/src/bt_worker.rs::derive_bt_name_from_os_name`.
-cprxd_derive_bt_name_from_os_name() {
-    printf '%s\n' "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C awk '
-        function is_semver(tok, core) {
-            core = tok
-            if (substr(core, 1, 1) == "v" || substr(core, 1, 1) == "V") {
-                core = substr(core, 2)
-            }
-            return (core ~ /^[0-9]+\.[0-9]/)
-        }
-        {
-            s = $0
-            gsub(/[ \t]+/, " ", s)
-            sub(/^ /, "", s)
-            sub(/ $/, "", s)
-            if (s == "") exit 1
-            n = split(s, toks, " ")
-            while (n > 1 && is_semver(toks[n])) {
-                n--
-            }
-            if (n > 1 && tolower(toks[n]) == "os") {
-                n--
-            }
-            base = ""
-            for (i = 1; i <= n; i++) {
-                base = (i == 1) ? toks[i] : (base " " toks[i])
-            }
-            sub(/^ +/, "", base)
-            sub(/ +$/, "", base)
-            if (base == "" || tolower(base) == "mazda") exit 1
-            if (length(base) >= 6 && tolower(substr(base, 1, 6)) == "mazda ") {
-                rest = substr(base, 7)
-                sub(/^ +/, "", rest)
-                sub(/ +$/, "", rest)
-                if (rest == "") exit 1
-                full = "Mazda " rest
-            } else {
-                full = "Mazda " base
-            }
-            if (length(full) > 64) {
-                full = substr(full, 1, 64)
-                sub(/ +$/, "", full)
-            }
-            print full
-            exit 0
-        }
-    '
-}
-
-# Resolve systemic BT / AirPlay friendly alias matching `mzdd` priority order:
+# Resolve canonical BT / AirPlay friendly alias using `mzdd`'s single source of truth:
 #   1. env `MZD_BT_NAME`
-#   2. `/etc/mzd/bt-name` (regular non-symlink)
-#   3. Installed Guest OS name (`MZD_INSTALLED_OS_NAME` -> `/etc/mzd/os-name` ->
-#      `/etc/mzd/guest.toml` `[guest] name`) with trailing semver/` OS` stripped & `"Mazda "` prefix
+#   2. `/run/mzd-init/bt-name` (exported atomically by `mzdd` before binding `/run/mzd/state.shm`)
+#   3. `/etc/mzd/bt-name` (explicit override when `mzdd` is disabled)
 #   4. Fallback: `"Mazda Connect"`
 resolve_cprx_bt_alias() {
-    _etc_mzd="${1:-${CPRX_ROOT}/etc/mzd}"
+    _run_init="${1:-${MZD_INIT_RUN_DIR:-${CPRX_ROOT}/run/mzd-init}}"
+    _etc_mzd="${2:-${CPRX_ROOT}/etc/mzd}"
 
     if [ -n "${MZD_BT_NAME:-}" ]; then
         _cand=$(cprxd_sanitize_single_line "$MZD_BT_NAME")
@@ -227,28 +89,14 @@ resolve_cprx_bt_alias() {
         fi
     fi
 
-    if _cand=$(cprxd_read_regular_single_line "${_etc_mzd}/bt-name"); then
+    if _cand=$(cprxd_read_regular_single_line "${_run_init}/bt-name"); then
         printf '%s\n' "$_cand"
         return 0
     fi
 
-    _os_cand=""
-    if [ -n "${MZD_INSTALLED_OS_NAME:-}" ]; then
-        _os_cand=$(cprxd_sanitize_single_line "$MZD_INSTALLED_OS_NAME")
-    fi
-    if [ -z "$_os_cand" ]; then
-        _os_cand=$(cprxd_read_regular_single_line "${_etc_mzd}/os-name" || true)
-    fi
-    if [ -z "$_os_cand" ]; then
-        _os_cand=$(cprxd_parse_guest_toml_name "${_etc_mzd}/guest.toml" || true)
-    fi
-    if [ -n "$_os_cand" ]; then
-        if _derived=$(cprxd_derive_bt_name_from_os_name "$_os_cand"); then
-            if [ -n "$_derived" ]; then
-                printf '%s\n' "$_derived"
-                return 0
-            fi
-        fi
+    if _cand=$(cprxd_read_regular_single_line "${_etc_mzd}/bt-name"); then
+        printf '%s\n' "$_cand"
+        return 0
     fi
 
     printf '%s\n' "Mazda Connect"
@@ -383,14 +231,23 @@ done
 cp_bt_mac=$(find_expected_bt_adapter_mac "$BLUEZ_DIR" "$WLAN_ADDR_PATH" 2>/dev/null || true)
 validate_bt_mac "$cp_bt_mac" || cp_bt_mac=""
 
-cp_channel="6"
+cp_channel="11"
 WIFI_CH_PATH="${CPRX_ROOT}/run/mzd-init/wifi-channel"
-if [ -f "$WIFI_CH_PATH" ] && [ ! -L "$WIFI_CH_PATH" ] && [ -r "$WIFI_CH_PATH" ]; then
-    cand_ch=$(head -n 1 "$WIFI_CH_PATH" 2>/dev/null | tr -d '\r\n ')
-    case "$cand_ch" in
-        1|6|11) cp_channel="$cand_ch" ;;
-    esac
-fi
+WIFI_CH_WAIT_TICKS="${CPRX_WIFI_CH_WAIT_TICKS:-$WLAN_WAIT_TICKS}"
+ch_i=0
+while [ "$ch_i" -lt "$WIFI_CH_WAIT_TICKS" ]; do
+    if [ -f "$WIFI_CH_PATH" ] && [ ! -L "$WIFI_CH_PATH" ] && [ -r "$WIFI_CH_PATH" ]; then
+        cand_ch=$(head -n 1 "$WIFI_CH_PATH" 2>/dev/null | tr -d '\r\n ')
+        case "$cand_ch" in
+            1|6|11)
+                cp_channel="$cand_ch"
+                break
+                ;;
+        esac
+    fi
+    usleep 10000 2>/dev/null || sleep 1
+    ch_i=$((ch_i + 1))
+done
 
 cp_psk=$(ensure_atomic_wifi_psk "${CPRX_ROOT}/run/mzd-init/wifi-psk" "" "${CPRX_ROOT}/run/mzd-init/wifi-psk.lock" 2>/dev/null || true)
 cp_ssid=""
@@ -405,7 +262,7 @@ for ssid_file in "${CPRX_ROOT}/tmp/mzd-wifi-ssid" "${CPRX_ROOT}/etc/mzd/wifi-ssi
 done
 [ -n "$cp_ssid" ] || cp_ssid="MZD-AP"
 
-cp_bt_alias=$(resolve_cprx_bt_alias "${CPRX_ROOT}/etc/mzd")
+cp_bt_alias=$(resolve_cprx_bt_alias "${CPRX_ROOT}/run/mzd-init" "${CPRX_ROOT}/etc/mzd")
 [ -n "$cp_bt_alias" ] || cp_bt_alias="Mazda Connect"
 
 if [ -z "$CPRX_ROOT" ]; then

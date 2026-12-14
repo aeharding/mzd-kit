@@ -821,7 +821,9 @@ pub mod linux {
                 }
             }
             for (idx, frame) in LVDS_COLD_WAKE_FRAMES.iter().enumerate() {
-                let _ = self.write_guarded_frame(frame);
+                if let Err(e) = self.write_guarded_frame(frame) {
+                    eprintln!("mzd-lvds: cold-wake frame #{idx} write failed: {e}");
+                }
                 let settle_ms = if idx + 1 < LVDS_COLD_WAKE_FRAMES.len() {
                     8
                 } else {

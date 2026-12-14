@@ -94,6 +94,9 @@ impl LinuxReverseGpio {
 
     pub fn open(gpio: u32) -> Self {
         let file = open_gpio_input_file(gpio);
+        if file.is_none() {
+            eprintln!("mzd-rev-gpio: failed to open /sys/class/gpio/gpio{gpio}/value (will retry)");
+        }
         let initial = file
             .as_ref()
             .and_then(|f| pread_gpio_bool(f.as_raw_fd()))
@@ -106,16 +109,28 @@ impl LinuxReverseGpio {
     }
 
     #[inline]
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
+    #[inline]
     pub fn poll(&mut self) -> bool {
         if self.file.is_none() {
             self.file = open_gpio_input_file(self.gpio);
+            if self.file.is_some() {
+                eprintln!(
+                    "mzd-rev-gpio: recovered /sys/class/gpio/gpio{}/value",
+                    self.gpio
+                );
+            }
         }
         let reading = self
             .file
             .as_ref()
             .and_then(|f| pread_gpio_bool(f.as_raw_fd()))
             .ok_or(());
-        if reading.is_err() {
+        if reading.is_err() && self.file.is_some() {
+            eprintln!("mzd-rev-gpio: pread failed on gpio{}; reopening", self.gpio);
             self.file = None;
         }
         self.filter.sample(reading)
@@ -137,7 +152,7 @@ impl AsyncAlsaWorker {
     pub fn spawn() -> Self {
         let shared = Arc::new((Mutex::new(AlsaQueueState::default()), Condvar::new()));
         let bg = Arc::clone(&shared);
-        let _ = thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("mzd-alsa".into())
             .spawn(move || {
                 let mut last: Option<AudioHwTarget> = None;
@@ -167,7 +182,10 @@ impl AsyncAlsaWorker {
                         last = Some(t);
                     }
                 }
-            });
+            })
+        {
+            eprintln!("mzd-alsa: failed to spawn ALSA worker thread: {e}");
+        }
         Self { shared }
     }
 
@@ -180,14 +198,25 @@ impl AsyncAlsaWorker {
     }
 
     fn run_amixer(args: &[&str]) {
-        if let Ok(mut child) = Command::new("amixer")
+        match Command::new("amixer")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
         {
-            let _ = child.wait();
+            Ok(mut child) => match child.wait() {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    eprintln!("mzd-alsa: amixer {:?} exited with {status}", args);
+                }
+                Err(e) => {
+                    eprintln!("mzd-alsa: amixer {:?} wait failed: {e}", args);
+                }
+            },
+            Err(e) => {
+                eprintln!("mzd-alsa: failed to spawn amixer {:?}: {e}", args);
+            }
         }
     }
 
@@ -233,6 +262,10 @@ pub struct Rs485RdsPort {
 
 impl Rs485RdsPort {
     pub fn open_default() -> Option<Self> {
+        Self::open_default_result().ok()
+    }
+
+    pub fn open_default_result() -> io::Result<Self> {
         let dir = PathBuf::from(format!("/sys/class/gpio/gpio{HW_RS485_BUF_EN_GPIO}"));
         if !dir.exists() {
             let _ = fs::write(
@@ -248,13 +281,12 @@ impl Rs485RdsPort {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(UART5_RDS_DEV)
-            .ok()?;
+            .open(UART5_RDS_DEV)?;
         let fd = file.as_raw_fd();
         unsafe {
             let mut tio: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(fd, &mut tio) != 0 {
-                return None;
+                return Err(io::Error::last_os_error());
             }
             libc::cfmakeraw(&mut tio);
             tio.c_cflag |= libc::CS8 | libc::CLOCAL | libc::CREAD;
@@ -262,15 +294,15 @@ impl Rs485RdsPort {
             if libc::cfsetispeed(&mut tio, libc::B500000) != 0
                 || libc::cfsetospeed(&mut tio, libc::B500000) != 0
             {
-                return None;
+                return Err(io::Error::last_os_error());
             }
             tio.c_cc[libc::VMIN] = 0;
             tio.c_cc[libc::VTIME] = 1; // 100 ms read timeout for clean thread exit on shutdown
             if libc::tcsetattr(fd, libc::TCSAFLUSH, &tio) != 0 {
-                return None;
+                return Err(io::Error::last_os_error());
             }
         }
-        Some(Self::from_file(file))
+        Ok(Self::from_file(file))
     }
 
     /// Wrap an already-opened readable file/pipe/PTY for deterministic SDLP decode testing.
