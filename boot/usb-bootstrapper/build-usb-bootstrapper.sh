@@ -385,11 +385,13 @@ LOCK_ACQUIRED=0
 RUN_TMP=""
 RAM_LOG=""
 
+# BusyBox 1.19.2 `/usr/bin/printf ... >/dev/null` on Stock 74.00.324A returns exit code 1!
+# Always persist to `$RAM_LOG` FIRST and guard stdout with `|| true` so `set -e` never aborts.
 log_msg() {
-    printf '%s\n' "$1"
     if [ -n "$RAM_LOG" ] && [ ! -L "$RAM_LOG" ]; then
         printf '%s\n' "$1" >> "$RAM_LOG" 2>/dev/null || true
     fi
+    printf '%s\n' "$1" || true
 }
 
 # Flush buffered RAM log to USB stick. On Stock 74.00.324A, FAT32 USB drives automount
@@ -742,15 +744,18 @@ if should_launch_oem_prompt; then
         rm -f "$RAM_LOG" 2>/dev/null || true
         RAM_LOG=""
     fi
-    # Hand off RUN_TMP & LOCK_DIR ownership to detached child; return immediately to jci-autoupdate!
+    # Redirect detached child to a regular 0600 file inside $RUN_TMP (NOT >/dev/null, where
+    # Stock BusyBox 1.19.2 `printf` returns rc=1!) and hand off RUN_TMP & LOCK_DIR ownership.
+    DETACHED_OUT="${RUN_TMP}/detached.out"
+    ( umask 077 && : > "$DETACHED_OUT" ) 2>/dev/null || true
     RUN_TMP=""
     LOCK_ACQUIRED=0
     trap - EXIT
     trap ':' HUP INT TERM
     if command -v setsid >/dev/null 2>&1; then
-        setsid sh "$@" </dev/null >/dev/null 2>&1 &
+        setsid sh "$@" </dev/null >"$DETACHED_OUT" 2>&1 &
     else
-        sh "$@" </dev/null >/dev/null 2>&1 &
+        sh "$@" </dev/null >"$DETACHED_OUT" 2>&1 &
     fi
     exit 0
 fi
@@ -891,10 +896,10 @@ BOOTSTRAP_HOOK="${BOOTSTRAP_DIR}/mzd-bootstrap-hook.sh"
 SUMS_FILE="${BOOTSTRAP_DIR}/SHA256SUMS"
 
 log_msg() {
-    printf '%s\n' "$1"
     if [ ! -L "$LOG_FILE" ] && [ ! -d "$LOG_FILE" ]; then
         printf '%s\n' "$1" >> "$LOG_FILE" 2>/dev/null || true
     fi
+    printf '%s\n' "$1" || true
 }
 
 notify_cmu() {

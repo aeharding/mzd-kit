@@ -2468,6 +2468,180 @@ RESP_PING_PROG=$(printf 'GET /ping?t=%s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P
 assert_contains "$RESP_PING_PROG" '"progress":{"phase":"Backing up Mazda system","pct":42,"eta":"About 2 min remaining","multiMinute":true}' "Phase 4 HTTP: /ping streams live progress.json to Opera Dialog3Ctrl"
 rm -f "$P4_HTTP_WORK/progress.json"
 
+# 9c-11: BusyBox 1.19 `printf >/dev/null == 1` resilience across log_msg, run.sh, mzd-bootstrap.sh & hook
+rm -f "$P4_HTTP_WORK/js_fetched"
+RESP_JS_BAD=$(printf 'GET /prompt.js?t=00000000000000000000000000000000 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_JS_BAD" "403 Forbidden" "Phase 4 HTTP: /prompt.js bad token returns 403"
+assert_eq "$([ -e "$P4_HTTP_WORK/js_fetched" ] && echo 1 || echo 0)" "0" "Phase 4 HTTP: bad-token /prompt.js never stamps js_fetched"
+RESP_JS_OK=$(printf 'GET /prompt.js?t=%s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_JS_OK" "200 OK" "Phase 4 HTTP: valid /prompt.js returns 200 OK"
+assert_eq "$([ -f "$P4_HTTP_WORK/js_fetched" ] && echo 1 || echo 0)" "1" "Phase 4 HTTP: valid /prompt.js stamps js_fetched"
+rm -f "$P4_HTTP_WORK/js_fetched"
+
+P4_BB_LOG="$TMP_ROOT/p4-bb119-ram.log"
+P4_BB_LAST_LOG="$TMP_ROOT/p4-bb119-last.log"
+rm -f "$P4_BB_LOG" "$P4_BB_LAST_LOG"
+P4_BB_OEM_FN=$(awk '/^log_msg\(\)/{p=1} p{print} p && /^\}/{exit}' "$OEM_SH")
+P4_BB_RUN_FN=$(awk '/^log_msg\(\)/{p=1} p{print} p && /^\}/{exit}' "$P4_USB/mzd-bootstrap/run.sh")
+if sh -c "
+    set -eu
+    RAM_LOG='${P4_BB_LOG}'
+    LAST_RAM_LOG='${P4_BB_LAST_LOG}'
+    printf() { command printf \"\$@\"; return 1; }
+    ${P4_BB_OEM_FN}
+    log_msg 'BB119_OEM_SURVIVED'
+" >/dev/null 2>&1 \
+    && grep -Fxq "BB119_OEM_SURVIVED" "$P4_BB_LOG" \
+    && grep -Fxq "BB119_OEM_SURVIVED" "$P4_BB_LAST_LOG" \
+    && sh -c "
+    set -eu
+    RAM_LOG='${P4_BB_LOG}'
+    printf() { command printf \"\$@\"; return 1; }
+    ${P4_BB_RUN_FN}
+    log_msg 'BB119_RUN_SURVIVED'
+" >/dev/null 2>&1 \
+    && grep -Fxq "BB119_RUN_SURVIVED" "$P4_BB_LOG"; then
+    pass "BusyBox 1.19 guard: log_msg in mzd-oem-prompt.sh & run.sh persists to RAM_LOG/LAST_RAM_LOG and survives printf rc=1 under set -eu"
+else
+    fail "BusyBox 1.19 guard: log_msg aborted or lost RAM_LOG/LAST_RAM_LOG under printf rc=1"
+fi
+
+P4_BB_BAK_FN=$(awk '/^resolve_existing_backup\(\)/{p=1} p{print} p && /^\}/{exit}' "$CLI")
+P4_BB_CAR_FN=$(awk '/^resolve_usb_carrier_bin\(\)/{p=1} p{print} p && /^\}/{exit}' "$HOOK")
+P4_BB_TMPD="$TMP_ROOT/p4-bb119-fns"
+mkdir -p "$P4_BB_TMPD"
+: > "$P4_BB_TMPD/stage_1.sh.bak"
+: > "$P4_BB_TMPD/mzd-carrier"
+if sh -c "
+    set -eu
+    BACKUP='${P4_BB_TMPD}/stage_1.sh.bak'
+    LEGACY_BS_BACKUP='/nonexistent'
+    LEGACY_BACKUP='/nonexistent'
+    printf() { command printf \"\$@\"; return 1; }
+    ${P4_BB_BAK_FN}
+    resolve_existing_backup >/dev/null 2>&1
+" && sh -c "
+    set -eu
+    printf() { command printf \"\$@\"; return 1; }
+    ${P4_BB_CAR_FN}
+    resolve_usb_carrier_bin '${P4_BB_TMPD}' >/dev/null 2>&1
+"; then
+    pass "BusyBox 1.19 guard: resolve_existing_backup & resolve_usb_carrier_bin return 0 under >/dev/null printf rc=1"
+else
+    fail "BusyBox 1.19 guard: resolve_existing_backup or resolve_usb_carrier_bin failed under printf rc=1"
+fi
+
+if grep -Fq 'DETACHED_OUT="${RUN_TMP}/detached.out"' "$P4_USB/mzd-bootstrap/run.sh" \
+    && grep -Fq 'setsid sh "$@" </dev/null >"$DETACHED_OUT" 2>&1 &' "$P4_USB/mzd-bootstrap/run.sh" \
+    && ! grep -Fq 'setsid sh "$@" </dev/null >/dev/null 2>&1 &' "$P4_USB/mzd-bootstrap/run.sh" \
+    && grep -Fq 'OPERA_WAIT_S=60' "$OEM_SH" \
+    && grep -Fq '/tmp/mzd-oem-prompt-last.log' "$OEM_SH"; then
+    pass "BusyBox 1.19 guard: run.sh redirects setsid to regular detached.out, OPERA_WAIT_S=60 & /tmp/mzd-oem-prompt-last.log wired"
+else
+    fail "BusyBox 1.19 guard: run.sh detached redirect or OPERA_WAIT_S=60 / last-log wiring missing"
+fi
+
+# 9c-12: Cold-boot Opera DBus registration retry (fails attempts 1 & 2, succeeds on attempt 3)
+P4_RETRY_CNT="$TMP_ROOT/p4-dbus-retry-cnt"
+P4_RETRY_LOG="$TMP_ROOT/p4-dbus-retry.log"
+P4_RETRY_DBUS="$TMP_ROOT/p4-mock-dbus-retry"
+P4_RETRY_TCPSVD="$TMP_ROOT/p4-mock-tcpsvd-retry"
+printf '0\n' > "$P4_RETRY_CNT"
+: > "$P4_RETRY_LOG"
+cat > "$P4_RETRY_TCPSVD" << 'EOF'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--http-handler-only" ] && [ -d "${2:-}" ]; then
+        printf 'cancel\n' > "$2/choice"
+        break
+    fi
+    shift
+done
+sleep 10
+exit 0
+EOF
+cat > "$P4_RETRY_DBUS" << EOF
+#!/bin/sh
+n=\$(head -n 1 "$P4_RETRY_CNT" 2>/dev/null || echo 0)
+n=\$((n + 1))
+printf '%s\n' "\$n" > "$P4_RETRY_CNT"
+printf 'ATTEMPT=%s %s\n' "\$n" "\$*" >> "$P4_RETRY_LOG"
+if [ "\$n" -lt 3 ]; then
+    exit 1
+fi
+exit 0
+EOF
+chmod 755 "$P4_RETRY_DBUS" "$P4_RETRY_TCPSVD"
+
+P4_RETRY_LAST_LOG="$TMP_ROOT/p4-retry-last.log"
+rm -f "$P4_RETRY_LAST_LOG"
+OUT_P4_RETRY=$(
+    MZD_OEM_DBUS_SEND="$P4_RETRY_DBUS" \
+    MZD_OEM_DBUS_SOCKET="$P4_MOCK_SOCK" \
+    MZD_OEM_TCPSVD="$P4_RETRY_TCPSVD" \
+    MZD_OEM_OPERA_WAIT_S=6 \
+    MZD_OEM_FETCH_WAIT_S=0 \
+    MZD_OEM_LAST_LOG="$P4_RETRY_LAST_LOG" \
+    sh "$OEM_SH" \
+        --usb-dir "$P4_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+assert_contains "$OUT_P4_RETRY" "OEM_PROMPT_RETRY: opera_dbus_not_ready attempt=1" "Cold-boot Opera retry: logs DBus not-ready retry on attempt 1"
+assert_contains "$OUT_P4_RETRY" "OEM_PROMPT_SHOWN:" "Cold-boot Opera retry: succeeds once Opera registers on DBus"
+assert_contains "$OUT_P4_RETRY" "attempts=3" "Cold-boot Opera retry: completes cleanly on attempt 3"
+assert_eq "$(wc -l < "$P4_RETRY_LOG" | tr -d ' \t\r\n')" "3" "Cold-boot Opera retry: invoked dbus-send exactly 3 times"
+assert_contains "$(cat "$P4_RETRY_LAST_LOG" 2>/dev/null || true)" "OEM_PROMPT_SHOWN:" "Cold-boot Opera retry: persists diagnostics to LAST_RAM_LOG"
+
+# 9c-13: Cold-boot Opera Navigate-accepted-but-no-js_fetched retry (re-invokes Navigate until /prompt.js is fetched)
+P4_FETCH_CNT="$TMP_ROOT/p4-fetch-retry-cnt"
+P4_FETCH_WD="$TMP_ROOT/p4-fetch-workdir"
+P4_FETCH_TCPSVD="$TMP_ROOT/p4-mock-fetch-tcpsvd"
+P4_FETCH_DBUS="$TMP_ROOT/p4-mock-fetch-dbus"
+printf '0\n' > "$P4_FETCH_CNT"
+rm -f "$P4_FETCH_WD"
+cat > "$P4_FETCH_TCPSVD" << EOF
+#!/bin/sh
+while [ \$# -gt 0 ]; do
+    if [ "\$1" = "--http-handler-only" ] && [ -d "\${2:-}" ]; then
+        printf '%s\n' "\$2" > "$P4_FETCH_WD"
+        break
+    fi
+    shift
+done
+sleep 10
+exit 0
+EOF
+cat > "$P4_FETCH_DBUS" << EOF
+#!/bin/sh
+n=\$(head -n 1 "$P4_FETCH_CNT" 2>/dev/null || echo 0)
+n=\$((n + 1))
+printf '%s\n' "\$n" > "$P4_FETCH_CNT"
+if [ "\$n" -ge 2 ] && [ -f "$P4_FETCH_WD" ]; then
+    wd=\$(head -n 1 "$P4_FETCH_WD")
+    tok=\$(head -n 1 "\$wd/token")
+    printf 'GET /prompt.js?t=%s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "\$tok" | sh "$OEM_SH" --http-handler-only "\$wd" >/dev/null 2>&1
+    printf 'cancel\n' > "\$wd/choice"
+fi
+exit 0
+EOF
+chmod 755 "$P4_FETCH_TCPSVD" "$P4_FETCH_DBUS"
+
+OUT_P4_FETCH_RETRY=$(
+    MZD_OEM_DBUS_SEND="$P4_FETCH_DBUS" \
+    MZD_OEM_DBUS_SOCKET="$P4_MOCK_SOCK" \
+    MZD_OEM_TCPSVD="$P4_FETCH_TCPSVD" \
+    MZD_OEM_OPERA_WAIT_S=6 \
+    MZD_OEM_FETCH_WAIT_S=1 \
+    sh "$OEM_SH" \
+        --usb-dir "$P4_USB" \
+        --root "$P4_ROOT_E2E" \
+        --prompt-js "$OEM_JS" 2>&1
+)
+assert_contains "$OUT_P4_FETCH_RETRY" "OEM_PROMPT_RETRY: navigate_accepted_no_js_fetch attempt=1" "Cold-boot Opera fetch retry: re-invokes Navigate when Opera didn't fetch /prompt.js yet"
+assert_contains "$OUT_P4_FETCH_RETRY" "attempts=2" "Cold-boot Opera fetch retry: completes cleanly once /prompt.js fetch is observed"
+assert_contains "$OUT_P4_FETCH_RETRY" "OEM_PROMPT_CHOICE: cancel" "Cold-boot Opera fetch retry: proceeds cleanly into choice loop"
+
 # 9d. Behavioral execution of mzd-oem-prompt.js inside Node against mock Mazda Opera framework
 if command -v node >/dev/null 2>&1; then
     if node - "$OEM_JS" << 'NODE_EOF'

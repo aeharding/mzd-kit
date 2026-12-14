@@ -397,11 +397,11 @@ acquire_defer_lock() {
 resolve_usb_carrier_bin() {
     d="$1"
     if [ -f "$d/mzd-carrier" ] && [ ! -L "$d/mzd-carrier" ]; then
-        printf '%s\n' "$d/mzd-carrier"
+        printf '%s\n' "$d/mzd-carrier" || true
         return 0
     fi
     if [ -f "$d/greenlight-boot" ] && [ ! -L "$d/greenlight-boot" ]; then
-        printf '%s\n' "$d/greenlight-boot"
+        printf '%s\n' "$d/greenlight-boot" || true
         return 0
     fi
     return 1

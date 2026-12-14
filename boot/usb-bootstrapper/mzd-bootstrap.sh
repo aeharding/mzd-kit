@@ -330,11 +330,14 @@ insert_bootstrap_block() {
 
 resolve_existing_backup() {
     if [ -f "$BACKUP" ] && [ ! -L "$BACKUP" ]; then
-        printf '%s\n' "$BACKUP"
+        printf '%s\n' "$BACKUP" || true
+        return 0
     elif [ -f "$LEGACY_BS_BACKUP" ] && [ ! -L "$LEGACY_BS_BACKUP" ]; then
-        printf '%s\n' "$LEGACY_BS_BACKUP"
+        printf '%s\n' "$LEGACY_BS_BACKUP" || true
+        return 0
     elif [ -f "$LEGACY_BACKUP" ] && [ ! -L "$LEGACY_BACKUP" ]; then
-        printf '%s\n' "$LEGACY_BACKUP"
+        printf '%s\n' "$LEGACY_BACKUP" || true
+        return 0
     else
         return 1
     fi

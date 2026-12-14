@@ -180,7 +180,7 @@ http_reply() {
     ctype="$3"
     body="$4"
     printf 'HTTP/1.0 %s %s\r\nContent-Type: %s\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n%s' \
-        "$code" "$status_txt" "$ctype" "$body"
+        "$code" "$status_txt" "$ctype" "$body" || true
 }
 
 run_http_handler() {
@@ -260,11 +260,12 @@ run_http_handler() {
                 http_reply 500 "Internal Server Error" "application/json" '{"ok":false,"error":"missing_js"}'
                 return 0
             fi
-            printf 'HTTP/1.0 200 OK\r\nContent-Type: application/javascript\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n'
-            printf 'window.__mzdBootPromptCfg = '
-            tr -d '\r\n' < "$h_work/prompt.cfg.json"
-            printf ';\n'
-            cat "$h_work/mzd-oem-prompt.js"
+            : > "$h_work/js_fetched" 2>/dev/null || true
+            printf 'HTTP/1.0 200 OK\r\nContent-Type: application/javascript\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n' || true
+            printf 'window.__mzdBootPromptCfg = ' || true
+            tr -d '\r\n' < "$h_work/prompt.cfg.json" || true
+            printf ';\n' || true
+            cat "$h_work/mzd-oem-prompt.js" || true
             ;;
         /ping)
             alive="true"
@@ -492,8 +493,10 @@ if [ "$USE_ROOT" -eq 0 ]; then
     MOCK_CHOICE=""
     MOCK_MOVING="0"
     REBOOT_CMD=""
-    OPERA_WAIT_S=30
+    OPERA_WAIT_S=60
+    OPERA_FETCH_WAIT_S=4
     REV_FAIL_CLOSED="1"
+    LAST_RAM_LOG="/tmp/mzd-oem-prompt-last.log"
 else
     DBUS_SEND_BIN="${MZD_OEM_DBUS_SEND:-}"
     DBUS_SOCKET="${MZD_OEM_DBUS_SOCKET:-${ROOT_PREFIX}/tmp/dbus_hmi_socket}"
@@ -513,8 +516,16 @@ else
     MOCK_MOVING="${MZD_OEM_MOCK_MOVING:-0}"
     REBOOT_CMD="${MZD_USB_REBOOT_CMD:-}"
     OPERA_WAIT_S="${MZD_OEM_OPERA_WAIT_S:-0}"
+    OPERA_FETCH_WAIT_S="${MZD_OEM_FETCH_WAIT_S:-0}"
     REV_FAIL_CLOSED="${MZD_OEM_REV_FAIL_CLOSED:-0}"
+    LAST_RAM_LOG="${MZD_OEM_LAST_LOG:-}"
 fi
+case "$OPERA_WAIT_S" in
+    ""|*[!0-9]*) OPERA_WAIT_S=0 ;;
+esac
+case "$OPERA_FETCH_WAIT_S" in
+    ""|*[!0-9]*) OPERA_FETCH_WAIT_S=0 ;;
+esac
 
 LOG_FILE=""
 RAM_LOG=""
@@ -535,42 +546,48 @@ mount_has_opt() {
     ' /proc/mounts 2>/dev/null
 }
 
+# BusyBox 1.19.2 `/usr/bin/printf ... >/dev/null` on Stock 74.00.324A returns exit code 1!
+# Always persist to `$RAM_LOG` (and `$LAST_RAM_LOG` on live CMU) FIRST and guard stdout
+# with `|| true` so `set -e` never aborts.
 log_msg() {
-    printf '%s\n' "$1"
-    if [ -n "$RAM_LOG" ] && [ ! -L "$RAM_LOG" ]; then
+    if [ -n "$RAM_LOG" ] && [ ! -L "$RAM_LOG" ] && [ ! -d "$RAM_LOG" ]; then
         printf '%s\n' "$1" >> "$RAM_LOG" 2>/dev/null || true
     fi
+    if [ -n "$LAST_RAM_LOG" ] && [ ! -L "$LAST_RAM_LOG" ] && [ ! -d "$LAST_RAM_LOG" ]; then
+        printf '%s\n' "$1" >> "$LAST_RAM_LOG" 2>/dev/null || true
+    fi
+    printf '%s\n' "$1" || true
 }
 
 flush_usb_log() {
     [ -n "$RAM_LOG" ] && [ -s "$RAM_LOG" ] && [ ! -L "$RAM_LOG" ] || return 0
-    [ -n "$USB_DIR" ] && [ -d "$USB_DIR" ] && [ ! -L "$USB_DIR" ] || return 0
-    [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ ! -d "$LOG_FILE" ] || return 0
-
-    usb_remounted=0
-    usb_is_ro=0
-    if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && [ -r /proc/mounts ]; then
-        case "$USB_DIR" in
-            /tmp/mnt/sd[a-d]1)
-                if mount_has_opt "$USB_DIR" "ro"; then
-                    usb_is_ro=1
-                fi
-                ;;
-        esac
-    fi
-    if [ "$usb_is_ro" -eq 1 ]; then
-        if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
-            usb_remounted=1
+    if [ -n "$USB_DIR" ] && [ -d "$USB_DIR" ] && [ ! -L "$USB_DIR" ] \
+        && [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ ! -d "$LOG_FILE" ]; then
+        usb_remounted=0
+        usb_is_ro=0
+        if [ "$USE_ROOT" -eq 0 ] && [ "$NO_REMOUNT" -eq 0 ] && [ -r /proc/mounts ]; then
+            case "$USB_DIR" in
+                /tmp/mnt/sd[a-d]1)
+                    if mount_has_opt "$USB_DIR" "ro"; then
+                        usb_is_ro=1
+                    fi
+                    ;;
+            esac
         fi
-    fi
-    if [ ! -L "$LOG_FILE" ] && [ ! -d "$LOG_FILE" ]; then
-        { cat "$RAM_LOG" >> "$LOG_FILE"; } 2>/dev/null || true
-    fi
-    if [ "$USE_ROOT" -eq 0 ]; then
-        sync 2>/dev/null || true
-    fi
-    if [ "$usb_remounted" -eq 1 ]; then
-        mount -o remount,ro "$USB_DIR" 2>/dev/null || true
+        if [ "$usb_is_ro" -eq 1 ]; then
+            if mount -o remount,rw "$USB_DIR" 2>/dev/null; then
+                usb_remounted=1
+            fi
+        fi
+        if [ ! -L "$LOG_FILE" ] && [ ! -d "$LOG_FILE" ]; then
+            { cat "$RAM_LOG" >> "$LOG_FILE"; } 2>/dev/null || true
+        fi
+        if [ "$USE_ROOT" -eq 0 ]; then
+            sync 2>/dev/null || true
+        fi
+        if [ "$usb_remounted" -eq 1 ]; then
+            mount -o remount,ro "$USB_DIR" 2>/dev/null || true
+        fi
     fi
     : > "$RAM_LOG" 2>/dev/null || true
 }
@@ -643,7 +660,10 @@ fi
 
 LOG_FILE="${USB_DIR}/mzd-bootstrap-install.log"
 RAM_LOG="${WORK_DIR}/oem-prompt.log"
-: > "$RAM_LOG" 2>/dev/null || true
+( umask 077 && : > "$RAM_LOG" ) 2>/dev/null || true
+if [ -n "$LAST_RAM_LOG" ] && [ ! -L "$LAST_RAM_LOG" ] && [ ! -d "$LAST_RAM_LOG" ]; then
+    ( umask 077 && : > "$LAST_RAM_LOG" ) 2>/dev/null || true
+fi
 
 # ---------------------------------------------------------------------------
 # 1. Auto-detect interrupted Path A `MZD_RECOVERY/journal.toml` OR verify OS bundle
@@ -998,6 +1018,16 @@ fi
 # ---------------------------------------------------------------------------
 # 3. Deliver Opera Dialog3Ctrl prompt & wait for choice (`cancel`|`try`|`install`)
 # ---------------------------------------------------------------------------
+is_usb_present() {
+    [ -d "$USB_DIR" ] || return 1
+    if [ "$RESUME_MODE" -eq 0 ]; then
+        [ -f "$MANIFEST_FILE" ] || return 1
+    else
+        [ -f "$JOURNAL_FILE" ] || return 1
+    fi
+    return 0
+}
+
 CHOICE=""
 if [ "$USE_ROOT" -eq 1 ] && [ -n "$MOCK_CHOICE" ]; then
     # Offline deterministic harness: exercise the EXACT real HTTP handler with a valid token!
@@ -1013,6 +1043,10 @@ else
     # Wait bounded time for Opera DBus socket (real CMU may still be finishing GUI startup).
     waited=0
     while [ ! -e "$DBUS_SOCKET" ] && [ "$waited" -lt "$OPERA_WAIT_S" ]; do
+        if ! is_usb_present; then
+            log_msg "OEM_PROMPT_CLOSED: usb_unplugged_before_dbus"
+            exit 0
+        fi
         sleep 1
         waited=$((waited + 1))
     done
@@ -1070,15 +1104,87 @@ else
         exit 0
     fi
 
+    # Cold-boot race guard: at t~12-15 s, /tmp/dbus_hmi_socket may already exist BEFORE Opera
+    # finishes registering com.jci.OPERA_IHU_PRIMARY on DBus (t~20-35 s) or loading index.html.
+    # Retry Navigate up to OPERA_WAIT_S seconds (and verify /prompt.js fetch on live CMU),
+    # aborting immediately if USB is unplugged or tcpsvd dies.
     JS_NAV="javascript:void(setTimeout(function(){var old=document.getElementById('mzd-boot-oem-prompt');if(old&&old.parentNode)old.parentNode.removeChild(old);var s=document.createElement('script');s.id='mzd-boot-oem-prompt';s.src='http://127.0.0.1:${PORT}/prompt.js?t=${TOKEN}';(document.head||document.body).appendChild(s);},0))"
-    if ! "$DBUS_SEND_BIN" --address="unix:path=${DBUS_SOCKET}" --type=method_call \
-        --print-reply --reply-timeout=3000 --dest=com.jci.OPERA_IHU_PRIMARY \
-        /com/jci/OPERA_IHU_PRIMARY com.jci.opera_IHU_PRIMARY.Navigate \
-        "string:${JS_NAV}" >/dev/null 2>&1; then
-        log_msg "OEM_PROMPT_ABORT: opera_navigate_failed"
+    nav_ok=0
+    nav_dbus_ok=0
+    nav_elapsed=0
+    nav_attempt=0
+    while :; do
+        if ! is_usb_present; then
+            log_msg "OEM_PROMPT_CLOSED: usb_unplugged_before_navigate"
+            exit 0
+        fi
+        if ! pid_alive "$TCPSVD_PID"; then
+            wait "$TCPSVD_PID" 2>/dev/null || true
+            log_msg "OEM_PROMPT_ABORT: tcpsvd_exited_before_navigate"
+            TCPSVD_PID=""
+            exit 0
+        fi
+        nav_attempt=$((nav_attempt + 1))
+        if "$DBUS_SEND_BIN" --address="unix:path=${DBUS_SOCKET}" --type=method_call \
+            --print-reply --reply-timeout=3000 --dest=com.jci.OPERA_IHU_PRIMARY \
+            /com/jci/OPERA_IHU_PRIMARY com.jci.opera_IHU_PRIMARY.Navigate \
+            "string:${JS_NAV}" >/dev/null 2>&1; then
+            nav_dbus_ok=1
+            if [ "$OPERA_FETCH_WAIT_S" -le 0 ]; then
+                nav_ok=1
+                break
+            fi
+            fetch_w=0
+            while [ "$fetch_w" -lt "$OPERA_FETCH_WAIT_S" ]; do
+                if { [ -f "$WORK_DIR/js_fetched" ] && [ ! -L "$WORK_DIR/js_fetched" ]; } \
+                    || { [ -f "$WORK_DIR/choice" ] && [ ! -L "$WORK_DIR/choice" ]; }; then
+                    nav_ok=1
+                    break
+                fi
+                if ! is_usb_present; then
+                    log_msg "OEM_PROMPT_CLOSED: usb_unplugged_before_navigate"
+                    exit 0
+                fi
+                if ! pid_alive "$TCPSVD_PID"; then
+                    wait "$TCPSVD_PID" 2>/dev/null || true
+                    log_msg "OEM_PROMPT_ABORT: tcpsvd_exited_before_navigate"
+                    TCPSVD_PID=""
+                    exit 0
+                fi
+                sleep 1
+                fetch_w=$((fetch_w + 1))
+                nav_elapsed=$((nav_elapsed + 1))
+            done
+            if [ "$nav_ok" -eq 1 ] \
+                || { [ -f "$WORK_DIR/js_fetched" ] && [ ! -L "$WORK_DIR/js_fetched" ]; } \
+                || { [ -f "$WORK_DIR/choice" ] && [ ! -L "$WORK_DIR/choice" ]; }; then
+                nav_ok=1
+                break
+            fi
+            if [ "$nav_elapsed" -ge "$OPERA_WAIT_S" ]; then
+                break
+            fi
+            log_msg "OEM_PROMPT_RETRY: navigate_accepted_no_js_fetch attempt=${nav_attempt} elapsed=${nav_elapsed}s"
+        else
+            if [ "$nav_elapsed" -ge "$OPERA_WAIT_S" ]; then
+                break
+            fi
+            if [ "$nav_attempt" -eq 1 ] || [ "$((nav_attempt % 5))" -eq 0 ]; then
+                log_msg "OEM_PROMPT_RETRY: opera_dbus_not_ready attempt=${nav_attempt} elapsed=${nav_elapsed}s"
+            fi
+            sleep 1
+            nav_elapsed=$((nav_elapsed + 1))
+        fi
+    done
+    if [ "$nav_ok" -ne 1 ]; then
+        if [ "$nav_dbus_ok" -eq 1 ]; then
+            log_msg "OEM_PROMPT_ABORT: opera_js_fetch_timeout attempts=${nav_attempt}"
+        else
+            log_msg "OEM_PROMPT_ABORT: opera_navigate_failed attempts=${nav_attempt}"
+        fi
         exit 0
     fi
-    log_msg "OEM_PROMPT_SHOWN: label=${OS_LABEL} port=${PORT}"
+    log_msg "OEM_PROMPT_SHOWN: label=${OS_LABEL} port=${PORT} attempts=${nav_attempt}"
 
     elapsed=0
     while [ "$elapsed" -lt "$WAIT_TIMEOUT_S" ]; do
@@ -1086,8 +1192,7 @@ else
             CHOICE=$(head -n 1 "$WORK_DIR/choice" 2>/dev/null | tr -d '\r\n' || true)
             break
         fi
-        if [ ! -d "$USB_DIR" ] || { [ "$RESUME_MODE" -eq 0 ] && [ ! -f "$MANIFEST_FILE" ]; } \
-            || { [ "$RESUME_MODE" -eq 1 ] && [ ! -f "$JOURNAL_FILE" ]; }; then
+        if ! is_usb_present; then
             log_msg "OEM_PROMPT_CLOSED: usb_unplugged"
             CHOICE="cancel"
             break
