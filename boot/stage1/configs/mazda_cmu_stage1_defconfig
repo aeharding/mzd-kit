@@ -38,6 +38,7 @@ CONFIG_SILENT_CONSOLE_UNTIL_ENV=y
 CONFIG_BOARD_LATE_INIT=y
 # Strict Zero-Brick hardware locks (driver-fenced MMC_WRITE allows ONLY boot1 sectors 1 & 5)
 # CONFIG_EXT4_WRITE is not set
+# CONFIG_MMC_HW_PARTITIONING is not set
 # CONFIG_MMC_IO_VOLTAGE is not set
 # CONFIG_MMC_UHS_SUPPORT is not set
 # CONFIG_MMC_HS200_SUPPORT is not set

@@ -407,6 +407,7 @@ static void vip_early_probe(struct vip_probe_result *res)
 	u8 in_flight[VIP_FRAME_LEN];
 	bool has_in_flight = false;
 	bool awaiting_ack = false;
+	bool back_acked = false;
 	u8 send_count = 0;
 	u8 tx_ctrl_kind = 0; /* 0=none, 1=ACK, 2=NACK */
 	u32 base_conreg, max_instant, xfer, probe_t0;
@@ -495,9 +496,12 @@ static void vip_early_probe(struct vip_probe_result *res)
 			else if (msg_id == VIP_MSG_SYS_HELLO && (q_tail - q_head) < 8)
 				vip_encode_frame(tx_queue[q_tail++ & 7], VIP_MSG_SPI_COMM_READY);
 			else if ((msg_id == VIP_MSG_BACK_CMD || msg_id == VIP_MSG_BACK_DEV) &&
-				 plen >= 1 && rx[3] != 0)
+				 (plen == 0 || rx[3] != 0))
 				res->back_seen = true;
 		}
+
+		if (res->back_seen && tx_ptr == frame_ack)
+			back_acked = true;
 
 		if (sent_data) {
 			awaiting_ack = true;
@@ -510,7 +514,8 @@ static void vip_early_probe(struct vip_probe_result *res)
 			send_count = 0;
 		}
 
-		if (res->back_seen)
+		/* Once Back is detected, send one final FRAME_ACK to VIP before breaking */
+		if (back_acked || (res->back_seen && tx_ctrl_kind == 0))
 			break;
 
 		/* Hard 15 ms ceiling so cold-boot latency stays deterministic */
@@ -863,21 +868,23 @@ static int mount_ext4_data_part(struct blk_desc *desc, u8 part_num,
 	return ext4fs_probe(desc, &pinfo);
 }
 
-static bool try_load_ext4_file(const char *path, void *dst, loff_t max_bytes,
-			       loff_t *out_len)
+static int try_load_ext4_file(const char *path, void *dst, loff_t max_bytes,
+			      loff_t *out_len)
 {
 	loff_t flen = 0, act = 0;
 
 	if (!ext4fs_exists(path))
-		return false;
+		return -ENOENT;
 	if (ext4fs_open(path, &flen) < 0)
-		return false;
-	if (flen <= 0 || flen > max_bytes)
-		return false;
+		return -EIO;
+	if (flen <= 0)
+		return -EINVAL;
+	if (flen > max_bytes)
+		return -EFBIG;
 	if (ext4fs_read((char *)dst, 0, flen, &act) < 0 || act != flen)
-		return false;
+		return -EIO;
 	*out_len = act;
-	return true;
+	return 0;
 }
 
 static void trim_ascii_cmdline(char *buf, size_t len)
@@ -941,7 +948,7 @@ static int patch_linux_fdt(void *dtb, size_t max_size, u32 stage1_us,
 			   u32 stage1_rc, const char *cmdline_override,
 			   u32 initrd_start, u32 initrd_size)
 {
-	int ret, chosen;
+	int ret, chosen, n;
 	const char *base_args = NULL;
 	int base_len = 0;
 	char new_args[1024];
@@ -957,24 +964,44 @@ static int patch_linux_fdt(void *dtb, size_t max_size, u32 stage1_us,
 	if (chosen < 0)
 		return chosen;
 
-	fdt_setprop_string(dtb, chosen, "mzd,stage1-ver", MZD_STAGE1_VER_STR);
-	fdt_setprop_u32(dtb, chosen, "mzd,stage1-abi", MZD_STAGE1_ABI);
-	fdt_setprop_u32(dtb, chosen, "mzd,stage1-caps", MZD_STAGE1_CAPS);
-	fdt_setprop_u32(dtb, chosen, "mzd,stage1-us", stage1_us);
-	fdt_setprop_u32(dtb, chosen, "mzd,stage1-rc", stage1_rc);
-	fdt_setprop_string(dtb, chosen, "mzd,slot", slot_name);
-	fdt_setprop_u32(dtb, chosen, "mzd,attempt", attempt);
+	ret = fdt_setprop_string(dtb, chosen, "mzd,stage1-ver", MZD_STAGE1_VER_STR);
+	if (ret < 0)
+		return ret;
+	ret = fdt_setprop_u32(dtb, chosen, "mzd,stage1-abi", MZD_STAGE1_ABI);
+	if (ret < 0)
+		return ret;
+	ret = fdt_setprop_u32(dtb, chosen, "mzd,stage1-caps", MZD_STAGE1_CAPS);
+	if (ret < 0)
+		return ret;
+	ret = fdt_setprop_u32(dtb, chosen, "mzd,stage1-us", stage1_us);
+	if (ret < 0)
+		return ret;
+	ret = fdt_setprop_u32(dtb, chosen, "mzd,stage1-rc", stage1_rc);
+	if (ret < 0)
+		return ret;
+	ret = fdt_setprop_string(dtb, chosen, "mzd,slot", slot_name);
+	if (ret < 0)
+		return ret;
+	ret = fdt_setprop_u32(dtb, chosen, "mzd,attempt", attempt);
+	if (ret < 0)
+		return ret;
 
 	if (initrd_size > 0) {
-		fdt_setprop_u32(dtb, chosen, "linux,initrd-start", initrd_start);
-		fdt_setprop_u32(dtb, chosen, "linux,initrd-end", initrd_start + initrd_size);
+		ret = fdt_setprop_u32(dtb, chosen, "linux,initrd-start", initrd_start);
+		if (ret < 0)
+			return ret;
+		ret = fdt_setprop_u32(dtb, chosen, "linux,initrd-end", initrd_start + initrd_size);
+		if (ret < 0)
+			return ret;
 	}
 
-	snprintf(extra, sizeof(extra),
-		 "mzd_boot.stage1_ver=%s mzd_boot.stage1_abi=%u mzd_boot.stage1_caps=0x%x "
-		 "mzd_boot.stage1_us=%u mzd_boot.stage1_rc=%u mzd_boot.slot=%s mzd_boot.attempt=%u/%u",
-		 MZD_STAGE1_VER_STR, MZD_STAGE1_ABI, MZD_STAGE1_CAPS,
-		 stage1_us, stage1_rc, slot_name, attempt, max_attempts);
+	n = snprintf(extra, sizeof(extra),
+		     "mzd_boot.stage1_ver=%s mzd_boot.stage1_abi=%u mzd_boot.stage1_caps=0x%x "
+		     "mzd_boot.stage1_us=%u mzd_boot.stage1_rc=%u mzd_boot.slot=%s mzd_boot.attempt=%u/%u",
+		     MZD_STAGE1_VER_STR, MZD_STAGE1_ABI, MZD_STAGE1_CAPS,
+		     stage1_us, stage1_rc, slot_name, attempt, max_attempts);
+	if (n < 0 || (size_t)n >= sizeof(extra))
+		return -ENOSPC;
 
 	if (cmdline_override && cmdline_override[0] != '\0') {
 		base_args = cmdline_override;
@@ -985,9 +1012,11 @@ static int patch_linux_fdt(void *dtb, size_t max_size, u32 stage1_us,
 	}
 
 	if (base_args)
-		snprintf(new_args, sizeof(new_args), "%s %s", base_args, extra);
+		n = snprintf(new_args, sizeof(new_args), "%s %s", base_args, extra);
 	else
-		snprintf(new_args, sizeof(new_args), "%s", extra);
+		n = snprintf(new_args, sizeof(new_args), "%s", extra);
+	if (n < 0 || (size_t)n >= sizeof(new_args))
+		return -ENOSPC;
 
 	ret = fdt_setprop_string(dtb, chosen, "bootargs", new_args);
 	if (ret < 0)
@@ -1002,67 +1031,90 @@ static int try_boot_linux_dir(struct mmc *mmc, struct blk_desc *desc,
 			      u8 attempt, u8 max_attempts, u32 stage1_rc,
 			      bool verbose)
 {
+	static const char * const initrd_names[] = {
+		"initramfs.cpio.zst",
+		"initramfs.cpio.gz",
+		"initrd.cpio.gz",
+		"initrd.cpio",
+	};
 	char path[128];
 	char cmdline_buf[MZD_MAX_CMDLINE_BYTES + 1];
 	loff_t k_len = 0, d_len = 0, i_len = 0, c_len = 0;
 	u32 z_magic, z_start, z_end, f_magic, jump_us;
-	int fdt_rc;
+	int rc, n;
+	size_t idx;
 	void (*linux_entry)(u32 r0, u32 r1, u32 r2) =
 		(void (*)(u32, u32, u32))MZD_KERNEL_LOAD_ADDR;
 
-	snprintf(path, sizeof(path), "%s/zImage", dir);
-	if (!try_load_ext4_file(path, (void *)MZD_KERNEL_LOAD_ADDR,
-				MZD_MAX_KERNEL_BYTES, &k_len))
-		return -ENOENT;
+	n = snprintf(path, sizeof(path), "%s/zImage", dir);
+	if (n < 0 || (size_t)n >= sizeof(path))
+		return -ENAMETOOLONG;
+	rc = try_load_ext4_file(path, (void *)MZD_KERNEL_LOAD_ADDR,
+				MZD_MAX_KERNEL_BYTES, &k_len);
+	if (rc != 0)
+		return rc;
 
-	snprintf(path, sizeof(path), "%s/board.dtb", dir);
-	if (!try_load_ext4_file(path, (void *)MZD_DTB_LOAD_ADDR,
-				MZD_MAX_DTB_BYTES, &d_len))
-		return -ENOENT;
+	n = snprintf(path, sizeof(path), "%s/board.dtb", dir);
+	if (n < 0 || (size_t)n >= sizeof(path))
+		return -ENAMETOOLONG;
+	rc = try_load_ext4_file(path, (void *)MZD_DTB_LOAD_ADDR,
+				MZD_MAX_DTB_BYTES, &d_len);
+	if (rc != 0)
+		return rc;
+
+	if (k_len < 0x30 || d_len < (loff_t)sizeof(struct fdt_header))
+		return -EINVAL;
 
 	z_magic = readl(MZD_KERNEL_LOAD_ADDR + 0x24);
 	z_start = readl(MZD_KERNEL_LOAD_ADDR + 0x28);
 	z_end = readl(MZD_KERNEL_LOAD_ADDR + 0x2C);
-	f_magic = readl(MZD_DTB_LOAD_ADDR);
-	if (z_magic != ARM_ZIMAGE_MAGIC || f_magic != FDT_MAGIC_BE)
+	if (z_magic != ARM_ZIMAGE_MAGIC || z_end <= z_start ||
+	    (u64)(z_end - z_start) > (u64)k_len)
 		return -EINVAL;
 
-	/* Optional initramfs (check standard names in priority order) */
-	snprintf(path, sizeof(path), "%s/initramfs.cpio.zst", dir);
-	if (!try_load_ext4_file(path, (void *)MZD_INITRD_LOAD_ADDR,
-				MZD_MAX_INITRD_BYTES, &i_len)) {
-		snprintf(path, sizeof(path), "%s/initramfs.cpio.gz", dir);
-		if (!try_load_ext4_file(path, (void *)MZD_INITRD_LOAD_ADDR,
-					MZD_MAX_INITRD_BYTES, &i_len)) {
-			snprintf(path, sizeof(path), "%s/initrd.cpio.gz", dir);
-			if (!try_load_ext4_file(path, (void *)MZD_INITRD_LOAD_ADDR,
-						MZD_MAX_INITRD_BYTES, &i_len)) {
-				snprintf(path, sizeof(path), "%s/initrd.cpio", dir);
-				(void)try_load_ext4_file(path, (void *)MZD_INITRD_LOAD_ADDR,
-							 MZD_MAX_INITRD_BYTES, &i_len);
-			}
-		}
+	f_magic = readl(MZD_DTB_LOAD_ADDR);
+	if (f_magic != FDT_MAGIC_BE ||
+	    fdt_totalsize((const void *)MZD_DTB_LOAD_ADDR) > (u32)d_len)
+		return -EINVAL;
+
+	/* Optional initramfs: missing (-ENOENT) is OK, but an existing corrupt/oversized
+	 * initramfs MUST fail closed rather than booting with initrd_size=0. */
+	for (idx = 0; idx < ARRAY_SIZE(initrd_names); idx++) {
+		n = snprintf(path, sizeof(path), "%s/%s", dir, initrd_names[idx]);
+		if (n < 0 || (size_t)n >= sizeof(path))
+			return -ENAMETOOLONG;
+		rc = try_load_ext4_file(path, (void *)MZD_INITRD_LOAD_ADDR,
+					MZD_MAX_INITRD_BYTES, &i_len);
+		if (rc == 0)
+			break;
+		if (rc != -ENOENT)
+			return rc;
 	}
 
-	/* Optional cmdline file */
+	/* Optional cmdline file: fail closed if present but unreadable/oversized */
 	cmdline_buf[0] = '\0';
-	snprintf(path, sizeof(path), "%s/cmdline", dir);
-	if (try_load_ext4_file(path, cmdline_buf, MZD_MAX_CMDLINE_BYTES, &c_len))
+	n = snprintf(path, sizeof(path), "%s/cmdline", dir);
+	if (n < 0 || (size_t)n >= sizeof(path))
+		return -ENAMETOOLONG;
+	rc = try_load_ext4_file(path, cmdline_buf, MZD_MAX_CMDLINE_BYTES, &c_len);
+	if (rc == 0)
 		trim_ascii_cmdline(cmdline_buf, (size_t)c_len);
+	else if (rc != -ENOENT)
+		return rc;
 
 	/* Prevent stale appended DTB inside zImage from overriding patched r2 DTB */
-	if (z_end > z_start && (z_end - z_start) < (u32)MZD_MAX_KERNEL_BYTES - 4U)
+	if ((z_end - z_start) < (u32)MZD_MAX_KERNEL_BYTES - 4U)
 		writel(0, MZD_KERNEL_LOAD_ADDR + (z_end - z_start));
 
 	jump_us = pm_delta_to_us(read_pmccntr());
-	fdt_rc = patch_linux_fdt((void *)MZD_DTB_LOAD_ADDR, MZD_MAX_DTB_BYTES,
-				 jump_us, slot_name, attempt, max_attempts,
-				 stage1_rc,
-				 cmdline_buf[0] ? cmdline_buf : NULL,
-				 i_len > 0 ? MZD_INITRD_LOAD_ADDR : 0U,
-				 (u32)i_len);
-	if (fdt_rc != 0)
-		return fdt_rc;
+	rc = patch_linux_fdt((void *)MZD_DTB_LOAD_ADDR, MZD_MAX_DTB_BYTES,
+			     jump_us, slot_name, attempt, max_attempts,
+			     stage1_rc,
+			     cmdline_buf[0] ? cmdline_buf : NULL,
+			     i_len > 0 ? MZD_INITRD_LOAD_ADDR : 0U,
+			     (u32)i_len);
+	if (rc != 0)
+		return rc;
 
 	ext4fs_close();
 	quiesce_usdhc3_for_linux(mmc, desc);
@@ -1148,24 +1200,33 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 	char full_cmdline[1024];
 	const char *base_cmd;
 	loff_t k_len = 0, i_len = 0, ov_len = 0, c_len = 0;
-	u32 total_initrd = 0, z_magic, jump_us;
+	u32 total_initrd = 0, z_magic, z_start, z_end, jump_us;
+	int rc, n;
 	void (*stock_entry)(u32 r0, u32 r1, u32 r2) =
 		(void (*)(u32, u32, u32))MZD_STOCK_ZIMAGE_ADDR;
 
-	if (!try_load_ext4_file("/mzd-boot/factory/stock-zimage",
+	rc = try_load_ext4_file("/mzd-boot/factory/stock-zimage",
 				(void *)MZD_STOCK_ZIMAGE_ADDR,
-				MZD_MAX_STOCK_ZIMAGE_BYTES, &k_len))
-		return -ENOENT;
+				MZD_MAX_STOCK_ZIMAGE_BYTES, &k_len);
+	if (rc != 0)
+		return rc;
 
+	if (k_len < 0x30)
+		return -EINVAL;
 	z_magic = readl(MZD_STOCK_ZIMAGE_ADDR + 0x24);
-	if (z_magic != ARM_ZIMAGE_MAGIC)
+	z_start = readl(MZD_STOCK_ZIMAGE_ADDR + 0x28);
+	z_end = readl(MZD_STOCK_ZIMAGE_ADDR + 0x2C);
+	if (z_magic != ARM_ZIMAGE_MAGIC || z_end <= z_start ||
+	    (u64)(z_end - z_start) > (u64)k_len)
 		return -EINVAL;
 
-	if (try_load_ext4_file("/mzd-boot/factory/stock-initrd",
-			       (void *)MZD_STOCK_INITRD_ADDR,
-			       MZD_MAX_STOCK_INITRD_BYTES, &i_len)) {
+	rc = try_load_ext4_file("/mzd-boot/factory/stock-initrd",
+				(void *)MZD_STOCK_INITRD_ADDR,
+				MZD_MAX_STOCK_INITRD_BYTES, &i_len);
+	if (rc == 0)
 		total_initrd = (u32)i_len;
-	}
+	else if (rc != -ENOENT)
+		return rc;
 
 	if (is_stage2_overlay) {
 		u32 aligned = (total_initrd + 3U) & ~3U;
@@ -1178,22 +1239,25 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 			memset((void *)(MZD_STOCK_INITRD_ADDR + total_initrd), 0,
 			       aligned - total_initrd);
 
-		if (try_load_ext4_file("/mzd-boot/factory/stage2-overlay.cpio.gz",
-				       (void *)(MZD_STOCK_INITRD_ADDR + aligned),
-				       avail, &ov_len) ||
-		    try_load_ext4_file("/mzd-boot/factory/stage2-overlay.cpio",
-				       (void *)(MZD_STOCK_INITRD_ADDR + aligned),
-				       avail, &ov_len)) {
-			total_initrd = aligned + (u32)ov_len;
-		} else {
-			return -ENOENT;
-		}
+		rc = try_load_ext4_file("/mzd-boot/factory/stage2-overlay.cpio.gz",
+					(void *)(MZD_STOCK_INITRD_ADDR + aligned),
+					avail, &ov_len);
+		if (rc == -ENOENT)
+			rc = try_load_ext4_file("/mzd-boot/factory/stage2-overlay.cpio",
+						(void *)(MZD_STOCK_INITRD_ADDR + aligned),
+						avail, &ov_len);
+		if (rc != 0)
+			return rc;
+		total_initrd = aligned + (u32)ov_len;
 	}
 
 	cmdline_file[0] = '\0';
-	if (try_load_ext4_file("/mzd-boot/factory/stock-cmdline",
-			       cmdline_file, MZD_MAX_CMDLINE_BYTES, &c_len))
+	rc = try_load_ext4_file("/mzd-boot/factory/stock-cmdline",
+				cmdline_file, MZD_MAX_CMDLINE_BYTES, &c_len);
+	if (rc == 0)
 		trim_ascii_cmdline(cmdline_file, (size_t)c_len);
+	else if (rc != -ENOENT)
+		return rc;
 
 	if (cmdline_file[0])
 		base_cmd = cmdline_file;
@@ -1203,12 +1267,14 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 		base_cmd = "console=ttymxc1,115200";
 
 	jump_us = pm_delta_to_us(read_pmccntr());
-	snprintf(full_cmdline, sizeof(full_cmdline),
-		 "%s%s mzd_boot.stage1_ver=%s mzd_boot.stage1_abi=%u mzd_boot.stage1_caps=0x%x "
-		 "mzd_boot.stage1_us=%u mzd_boot.stage1_rc=%u",
-		 base_cmd, is_stage2_overlay ? " rdinit=/mzd-boot" : "",
-		 MZD_STAGE1_VER_STR, MZD_STAGE1_ABI, MZD_STAGE1_CAPS,
-		 jump_us, stage1_rc);
+	n = snprintf(full_cmdline, sizeof(full_cmdline),
+		     "%s%s mzd_boot.stage1_ver=%s mzd_boot.stage1_abi=%u mzd_boot.stage1_caps=0x%x "
+		     "mzd_boot.stage1_us=%u mzd_boot.stage1_rc=%u",
+		     base_cmd, is_stage2_overlay ? " rdinit=/mzd-boot" : "",
+		     MZD_STAGE1_VER_STR, MZD_STAGE1_ABI, MZD_STAGE1_CAPS,
+		     jump_us, stage1_rc);
+	if (n < 0 || (size_t)n >= sizeof(full_cmdline))
+		return -ENOSPC;
 
 	ext4fs_close();
 	write_ibc_atags(ibc_rev,
@@ -1437,43 +1503,47 @@ int board_late_init(void)
 
 	/* ====================================================================
 	 * Blank/Absent MZB1 Path (ZERO eMMC writes): RAM-Bench & Stage 2 Probe
+	 * Only runs when MZB1 is absent; if MZB1 was valid and all boot targets
+	 * failed, fall straight through to emergency diagnostics + 'r' prompt.
 	 * ==================================================================== */
-	gpt_raw_s = read_gpt1();
-	if (mmc && desc && mmc_ret == 0) {
-		raw_blks_read = blk_dread(desc, 0, MZD_RAW_BENCH_SECTORS,
-					  (void *)MZD_KERNEL_LOAD_ADDR);
-		sdhc_prot = readl(MZD_USDHC3_PROT_CTRL);
-		sdhc_sys = readl(MZD_USDHC3_SYSCTL);
-		sdhc_wml = readl(MZD_USDHC3_WTMK_LVL);
-		sdhc_mix = readl(MZD_USDHC3_MIX_CTRL);
-		sdhc_vend = readl(MZD_USDHC3_VEND_SPEC);
-	}
-	gpt_raw_e = read_gpt1();
+	if (!mzb.valid) {
+		gpt_raw_s = read_gpt1();
+		if (mmc && desc && mmc_ret == 0) {
+			raw_blks_read = blk_dread(desc, 0, MZD_RAW_BENCH_SECTORS,
+						  (void *)MZD_KERNEL_LOAD_ADDR);
+			sdhc_prot = readl(MZD_USDHC3_PROT_CTRL);
+			sdhc_sys = readl(MZD_USDHC3_SYSCTL);
+			sdhc_wml = readl(MZD_USDHC3_WTMK_LVL);
+			sdhc_mix = readl(MZD_USDHC3_MIX_CTRL);
+			sdhc_vend = readl(MZD_USDHC3_VEND_SPEC);
+		}
+		gpt_raw_e = read_gpt1();
 
-	gpt_ext4_s = read_gpt1();
-	if (mmc && desc && mmc_ret == 0) {
-		struct disk_partition p3_info;
+		gpt_ext4_s = read_gpt1();
+		if (mmc && desc && mmc_ret == 0) {
+			struct disk_partition p3_info;
 
-		p3_ret = part_get_info(desc, 3, &p3_info);
-		if (p3_ret == 0) {
-			ext4_ret = ext4fs_probe(desc, &p3_info);
-			if (ext4_ret == 0) {
-				bench_only = ext4fs_exists("/mzd-boot/stage1-bench/bench-only") != 0;
-				have_bench_kernel =
-					ext4fs_exists("/mzd-boot/stage1-bench/zImage") &&
-					ext4fs_exists("/mzd-boot/stage1-bench/board.dtb");
+			p3_ret = part_get_info(desc, 3, &p3_info);
+			if (p3_ret == 0) {
+				ext4_ret = ext4fs_probe(desc, &p3_info);
+				if (ext4_ret == 0) {
+					bench_only = ext4fs_exists("/mzd-boot/stage1-bench/bench-only") != 0;
+					have_bench_kernel =
+						ext4fs_exists("/mzd-boot/stage1-bench/zImage") &&
+						ext4fs_exists("/mzd-boot/stage1-bench/board.dtb");
 
-				if (have_bench_kernel && !bench_only && !vip.back_seen) {
-					(void)try_boot_linux_dir(mmc, desc,
-								 "/mzd-boot/stage1-bench",
-								 "bench", 0, 0,
-								 MZB1_RC_OK, true);
+					if (have_bench_kernel && !bench_only && !vip.back_seen) {
+						(void)try_boot_linux_dir(mmc, desc,
+									 "/mzd-boot/stage1-bench",
+									 "bench", 0, 0,
+									 MZB1_RC_OK, true);
+					}
+					ext4fs_close();
 				}
-				ext4fs_close();
 			}
 		}
+		gpt_ext4_e = read_gpt1();
 	}
-	gpt_ext4_e = read_gpt1();
 	pm_bench_end = read_pmccntr();
 
 	/* Calibrate PMCCNTR strictly AFTER all timed phases complete (0.000 ms boot cost) */

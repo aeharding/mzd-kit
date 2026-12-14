@@ -100,16 +100,24 @@ stub_entry:
 	orr	r0, r0, #0x00900000
 	str	r0, [r9, #4]
 
-	/* Emit "[MZD1]\r\n" breadcrumb directly to UART2 (0x021E8000) */
+	/* Emit "[MZD1]\r\n" breadcrumb directly to UART2 (0x021E8000) ONLY if UARTEN=1,
+	 * with a finite TXFULL poll ceiling so a stalled/disabled UART can never hang boot. */
 	ldr	r9, =0x021E8000
+	ldr	r11, [r9, #0x80]	/* UCR1 */
+	tst	r11, #0x01		/* UARTEN */
+	beq	3f
 	adr	r10, stub_banner
 1:	ldrb	r0, [r10], #1
 	cmp	r0, #0
 	beq	3f
+	mov	r12, #0x10000		/* bounded TXFULL wait */
 2:	ldr	r11, [r9, #0xB4]	/* UTS */
 	tst	r11, #0x10		/* TXFULL */
+	beq	4f
+	subs	r12, r12, #1
 	bne	2b
-	str	r0, [r9, #0x40]		/* UTXD */
+	b	3f
+4:	str	r0, [r9, #0x40]		/* UTXD */
 	b	1b
 3:
 	/* Restore canonical ARM boot registers and jump PC-relatively to U-Boot _start (+0x200) */

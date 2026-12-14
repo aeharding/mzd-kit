@@ -26,7 +26,7 @@ index 1111111..2222222 100644
 +		/* Match Linux 7 i.MX6Q sdhci-esdhc-imx (WTMK_LVL=0x10401040 on 512 B blocks):
 +		 * 64-word (256 B) watermark + 16-word (64 B) AHB burst length. */
 +		u32 wml = (wml_value > 0x40) ? 0x40 : wml_value;
-+		u32 brst = (wml >= 0x10) ? 0x10 : 0x08;
++		u32 brst = (wml >= 0x10) ? 0x10 : (wml ? wml : 1);
 +		u32 field = (brst << 8) | (wml & 0xff);
 +
 +		if (data->flags & MMC_DATA_READ)
