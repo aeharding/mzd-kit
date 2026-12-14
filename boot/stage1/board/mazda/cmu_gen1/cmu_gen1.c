@@ -1233,22 +1233,31 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 		u32 aligned = (total_initrd + 3U) & ~3U;
 		u32 avail = (aligned < MZD_MAX_STOCK_INITRD_BYTES)
 			? (MZD_MAX_STOCK_INITRD_BYTES - aligned) : 0U;
+		u32 ov_max = (avail < MZD_MAX_INITRD_BYTES)
+			? avail : MZD_MAX_INITRD_BYTES;
 
-		if (avail == 0)
+		if (ov_max == 0)
 			return -ENOSPC;
+
+		/* Load overlay into disjoint 64 MiB-aligned MZD_INITRD_LOAD_ADDR (0x1C000000)
+		 * so uSDHC3 SDMA invalidate_dcache_range() never overlaps stock-initrd's
+		 * trailing L1 cacheline at MZD_STOCK_INITRD_ADDR + aligned, then memcpy. */
+		rc = try_load_ext4_file("/mzd-boot/factory/stage2-overlay.cpio.gz",
+					(void *)MZD_INITRD_LOAD_ADDR,
+					ov_max, &ov_len);
+		if (rc == -ENOENT)
+			rc = try_load_ext4_file("/mzd-boot/factory/stage2-overlay.cpio",
+						(void *)MZD_INITRD_LOAD_ADDR,
+						ov_max, &ov_len);
+		if (rc != 0)
+			return rc;
+		if ((u64)ov_len > (u64)avail)
+			return -EFBIG;
 		if (aligned > total_initrd)
 			memset((void *)(MZD_STOCK_INITRD_ADDR + total_initrd), 0,
 			       aligned - total_initrd);
-
-		rc = try_load_ext4_file("/mzd-boot/factory/stage2-overlay.cpio.gz",
-					(void *)(MZD_STOCK_INITRD_ADDR + aligned),
-					avail, &ov_len);
-		if (rc == -ENOENT)
-			rc = try_load_ext4_file("/mzd-boot/factory/stage2-overlay.cpio",
-						(void *)(MZD_STOCK_INITRD_ADDR + aligned),
-						avail, &ov_len);
-		if (rc != 0)
-			return rc;
+		memcpy((void *)(MZD_STOCK_INITRD_ADDR + aligned),
+		       (void *)MZD_INITRD_LOAD_ADDR, (size_t)ov_len);
 		total_initrd = aligned + (u32)ov_len;
 	}
 
