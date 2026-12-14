@@ -1268,10 +1268,14 @@ static int try_boot_stock_atags(struct mmc *mmc, struct blk_desc *desc,
 		base_cmd = "console=ttymxc1,115200";
 
 	jump_us = pm_delta_to_us(read_pmccntr());
+	/* Stock 3.0.35 factory ATAG_CMDLINE sets usbcore.authorized_default=0; override to 1
+	 * for Stage 2 PID-1 overlay (where Stock usbmgr/udev does not run) while leaving plain
+	 * Stock Mazda Connect boot cmdline untouched. */
 	n = snprintf(full_cmdline, sizeof(full_cmdline),
 		     "%s%s mzd_boot.stage1_ver=%s mzd_boot.stage1_abi=%u mzd_boot.stage1_caps=0x%x "
 		     "mzd_boot.stage1_us=%u mzd_boot.stage1_rc=%u",
-		     base_cmd, is_stage2_overlay ? " rdinit=/mzd-boot" : "",
+		     base_cmd,
+		     is_stage2_overlay ? " usbcore.authorized_default=1 rdinit=/mzd-boot" : "",
 		     MZD_STAGE1_VER_STR, MZD_STAGE1_ABI, MZD_STAGE1_CAPS,
 		     jump_us, stage1_rc);
 	if (n < 0 || (size_t)n >= sizeof(full_cmdline))
