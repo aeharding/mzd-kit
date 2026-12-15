@@ -490,6 +490,18 @@ capture_heavy_snapshot() {
         else
             echo "(iw not present)"
         fi
+        echo "=== iw dev wlan0 get power_save ==="
+        if [ -x "$IW_CMD" ]; then
+            "$IW_CMD" dev wlan0 get power_save 2>&1 || true
+        else
+            echo "(iw not present)"
+        fi
+        echo "=== iw reg get ==="
+        if [ -x "$IW_CMD" ]; then
+            "$IW_CMD" reg get 2>&1 || true
+        else
+            echo "(iw not present)"
+        fi
         echo "=== iw dev wlan0 station dump ==="
         if [ -x "$IW_CMD" ]; then
             "$IW_CMD" dev wlan0 station dump 2>&1 || true
@@ -502,13 +514,21 @@ capture_heavy_snapshot() {
             [ -d "$wl_dir" ] || continue
             wlcore_found=1
             echo "--- $wl_dir ---"
+            if [ -f "$wl_dir/sleep_auth" ] && [ ! -L "$wl_dir/sleep_auth" ] && [ -r "$wl_dir/sleep_auth" ]; then
+                printf 'sleep_auth = %s\n' "$(head -n 1 "$wl_dir/sleep_auth" 2>/dev/null | tr -d '\r\n ')"
+            fi
             if [ -f "$wl_dir/retry_count" ] && [ ! -L "$wl_dir/retry_count" ] && [ -r "$wl_dir/retry_count" ]; then
                 printf 'retry_count = %s\n' "$(head -n 1 "$wl_dir/retry_count" 2>/dev/null | tr -d '\r\n ')"
             fi
             if [ -f "$wl_dir/excessive_retries" ] && [ ! -L "$wl_dir/excessive_retries" ] && [ -r "$wl_dir/excessive_retries" ]; then
                 printf 'excessive_retries = %s\n' "$(head -n 1 "$wl_dir/excessive_retries" 2>/dev/null | tr -d '\r\n ')"
             fi
+            if [ -f "$wl_dir/vifs_state" ] && [ ! -L "$wl_dir/vifs_state" ] && [ -r "$wl_dir/vifs_state" ]; then
+                echo "--- $wl_dir/vifs_state ---"
+                cat "$wl_dir/vifs_state" 2>&1 || true
+            fi
             if [ -f "$wl_dir/driver_state" ] && [ ! -L "$wl_dir/driver_state" ] && [ -r "$wl_dir/driver_state" ]; then
+                echo "--- $wl_dir/driver_state ---"
                 cat "$wl_dir/driver_state" 2>&1 || true
             fi
         done

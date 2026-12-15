@@ -2395,7 +2395,7 @@ grep -Fq "wl1271_acx_sleep_auth(wl, WL1271_PSM_CAM);" drivers/net/wireless/ti/wl
 grep -Fq "preserve live PLL5_VIDEO / LVDS display" drivers/clk/imx/clk-imx6q.c && grep -Fq "preserved for live LVDS:" drivers/clk/imx/clk-imx6q.c || { echo "PATCH_GATE_VIOLATION: 0015 clk-imx6q.c live LVDS PLL5 preservation marker missing!" >&2; exit 1; }
 grep -Fq "writel_relaxed(0xffffffff, sdma->regs + SDMA_H_STATSTOP);" drivers/dma/imx-sdma.c && grep -Fq "writel_relaxed(1, sdma->regs + SDMA_H_RESET);" drivers/dma/imx-sdma.c || { echo "PATCH_GATE_VIOLATION: 0016 imx-sdma.c soft-kexec reset marker missing!" >&2; exit 1; }
 grep -Fq "hdev->manufacturer == 13 && lmp_bredr_capable(hdev)" net/bluetooth/hci_sync.c && grep -Fq "if (err == -ENOSYS || err == -EILSEQ)" net/bluetooth/hci_sync.c || { echo "PATCH_GATE_VIOLATION: 0017 hci_sync.c TI WL1285Q BR/EDR-only marker missing!" >&2; exit 1; }
-grep -Fq "if (eid != 0x7f && eid != 0x3b)" drivers/net/wireless/ti/wlcore/cmd.c && grep -Fq "wiphy->extended_capabilities_len = 0;" net/mac80211/main.c || { echo "PATCH_GATE_VIOLATION: 0018 wlcore/mac80211 ext_capa/IE strip marker missing!" >&2; exit 1; }
+grep -Fq "if (eid != 0x3b)" drivers/net/wireless/ti/wlcore/cmd.c && ! grep -Fq "if (eid != 0x7f && eid != 0x3b)" drivers/net/wireless/ti/wlcore/cmd.c && grep -Fq "wiphy->extended_capabilities_len = 0;" net/mac80211/main.c || { echo "PATCH_GATE_VIOLATION: 0018 wlcore/mac80211 ext_capa/IE strip marker missing or stale 0x7f strip present!" >&2; exit 1; }
 
 # Preserve any existing .config so a failed Kconfig gate never leaves a polluted .config behind.
 # Reset to clean imx_v6_v7_defconfig whenever switching between sd-only and fastboot profiles so

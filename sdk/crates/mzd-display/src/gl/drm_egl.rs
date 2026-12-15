@@ -356,7 +356,10 @@ fn dlopen_any(candidates: &[&str]) -> Result<*mut c_void, String> {
     let mut errors = Vec::with_capacity(candidates.len());
     for &name in candidates {
         let cname = CString::new(name).map_err(|_| format!("invalid soname: {name}"))?;
-        let handle = unsafe { libc::dlopen(cname.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        // Use RTLD_LAZY to avoid eagerly paging in unused Mesa/etnaviv PLT relocations from
+        // cold eMMC during boot; load_platform_libs() still validates every required symbol
+        // eagerly via dlsym_req().
+        let handle = unsafe { libc::dlopen(cname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
         if !handle.is_null() {
             return Ok(handle);
         }

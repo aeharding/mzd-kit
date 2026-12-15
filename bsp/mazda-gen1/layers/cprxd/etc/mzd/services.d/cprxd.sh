@@ -232,8 +232,17 @@ cp_bt_mac=$(find_expected_bt_adapter_mac "$BLUEZ_DIR" "$WLAN_ADDR_PATH" 2>/dev/n
 validate_bt_mac "$cp_bt_mac" || cp_bt_mac=""
 
 cp_channel="11"
+cp_channel_src="default"
 WIFI_CH_PATH="${CPRX_ROOT}/run/mzd-init/wifi-channel"
-WIFI_CH_WAIT_TICKS="${CPRX_WIFI_CH_WAIT_TICKS:-$WLAN_WAIT_TICKS}"
+HOSTAPD_CONF_PATH="${CPRX_ROOT}/tmp/hostapd.conf"
+if [ -n "${CPRX_WIFI_CH_WAIT_TICKS:-}" ]; then
+    WIFI_CH_WAIT_TICKS="$CPRX_WIFI_CH_WAIT_TICKS"
+elif [ -n "${CPRX_WLAN_WAIT_TICKS:-}" ]; then
+    WIFI_CH_WAIT_TICKS="$CPRX_WLAN_WAIT_TICKS"
+else
+    # Cover worst-case 2x 3 s WIFI_AUTO_CHANNEL scan retries before falling back.
+    WIFI_CH_WAIT_TICKS="700"
+fi
 ch_i=0
 while [ "$ch_i" -lt "$WIFI_CH_WAIT_TICKS" ]; do
     if [ -f "$WIFI_CH_PATH" ] && [ ! -L "$WIFI_CH_PATH" ] && [ -r "$WIFI_CH_PATH" ]; then
@@ -241,6 +250,17 @@ while [ "$ch_i" -lt "$WIFI_CH_WAIT_TICKS" ]; do
         case "$cand_ch" in
             1|6|11)
                 cp_channel="$cand_ch"
+                cp_channel_src="wifi-channel"
+                break
+                ;;
+        esac
+    fi
+    if [ -f "$HOSTAPD_CONF_PATH" ] && [ ! -L "$HOSTAPD_CONF_PATH" ] && [ -r "$HOSTAPD_CONF_PATH" ]; then
+        cand_ch=$(awk -F= '/^channel=[0-9]+$/ { print $2; exit }' "$HOSTAPD_CONF_PATH" 2>/dev/null | tr -d '\r\n ')
+        case "$cand_ch" in
+            1|6|11)
+                cp_channel="$cand_ch"
+                cp_channel_src="hostapd.conf"
                 break
                 ;;
         esac
@@ -287,6 +307,8 @@ export CPRX_SSID="$cp_ssid"
 export CPRX_PASS="$cp_psk"
 export CPRX_PRIMARY_INPUT=knob
 export CPRX_OEM_RETURN_TAKE_SCREEN=0
+
+cprxd_log "CPRXD_LAUNCH: ssid=${cp_ssid} channel=${cp_channel} source=${cp_channel_src} bssid=${cp_bssid:-none} bt_mac=${cp_bt_mac:-none} alias=${cp_bt_alias}"
 
 if [ -z "$CPRX_ROOT" ]; then
     exec "$INIT_DIR/supervise.sh" cprxd /tmp/cprxd.log 4194304 -- \

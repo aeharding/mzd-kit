@@ -1,17 +1,21 @@
 From: mzd-kit <mzd-kit@local>
-Subject: [PATCH] wifi: wlcore/mac80211: suppress ext_capa and strip 0x7f/0x3b IEs in AP templates
+Subject: [PATCH] wifi: wlcore/mac80211: suppress default ext_capa bits and strip 0x3b IE in AP templates
 
 Mainline Linux 7.x mac80211 advertises 8-byte Extended Capabilities
 (WLAN_EXT_CAPA8_OPMODE_NOTIF / WLAN_EXT_CAPA1_EXT_CHANNEL_SWITCHING) by
-default, causing nl80211/hostapd to inject IE 0x7f (Extended Capabilities)
-and IE 0x3b (Supported Operating Classes) into AP beacons and probe responses.
+default, causing nl80211/hostapd to inject VHT operating-mode notification
+and eCSA flags plus IE 0x3b (Supported Operating Classes) into AP beacons
+and probe responses.
 
 The TI WL1285Q 802.11n 2.4 GHz AP firmware (wl128x-fw-5-sr.bin) does not
-implement VHT operating-mode notifications or eCSA, and matching Stock Mazda
-AP beacon/probe-response IEs improves iOS wireless projection association
-stability. Suppress mac80211 default extended capabilities and strip IEs 0x7f
-and 0x3b when programming WL128x CMD_TEMPL_AP_BEACON and
-CMD_TEMPL_AP_PROBE_RESPONSE templates.
+implement VHT operating-mode notifications or eCSA, whereas hostapd's
+IEEE 802.11u interworking=1 relies on IE 0x7f (Extended Capabilities, bit 31
+WLAN_EXT_CAPA4_INTERWORKING_ENABLED) alongside IE 0x6b so iOS wireless
+projection recognizes the isolated in-vehicle AP and avoids periodic 160 ms
+off-channel roaming/PS blackouts. Suppress mac80211 default extended
+capabilities (OPMODE_NOTIF / eCSA) and strip only IE 0x3b when programming
+WL128x CMD_TEMPL_AP_BEACON and CMD_TEMPL_AP_PROBE_RESPONSE templates,
+preserving hostapd-emitted IE 0x7f intact on the wire.
 ---
 diff --git a/drivers/net/wireless/ti/wlcore/cmd.c b/drivers/net/wireless/ti/wlcore/cmd.c
 --- a/drivers/net/wireless/ti/wlcore/cmd.c
@@ -32,7 +36,7 @@ diff --git a/drivers/net/wireless/ti/wlcore/cmd.c b/drivers/net/wireless/ti/wlco
 +			u8 elen = src[pos + 1];
 +			if (pos + 2 + elen > buf_len)
 +				break;
-+			if (eid != 0x7f && eid != 0x3b) {
++			if (eid != 0x3b) {
 +				memcpy(dst + out_len, src + pos, 2 + elen);
 +				out_len += 2 + elen;
 +			}
