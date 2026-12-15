@@ -34,6 +34,10 @@ pub const DRM_YIELD_TIMEOUT_MS: u64 = PROTO_DRM_YIELD_MS as u64;
 pub const BOOT_PROMPT_YIELD_TIMEOUT_MS: u64 = PROTO_BOOT_PROMPT_YIELD_MS as u64;
 /// Consecutive crashes without `CmdGuestReady` (outside Reverse) before showing recovery banner.
 pub const CRASH_LOOP_BANNER_THRESHOLD: u8 = PROTO_CRASH_THRESH;
+/// Maximum wait (`3.0 s`) for BlueZ to confirm `Powered && Pairable && Discoverable` after
+/// `CmdBtStartPairing` before failing loud with an explicit Bluetooth fault instead of faking a
+/// 120 s countdown.
+pub const BT_PAIRING_CONFIRM_TIMEOUT_MS: u64 = 3_000;
 
 /// Active rendering mode for `mzdd`'s DRM-master failover / hosted prompt ownership.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -95,6 +99,12 @@ pub enum BtBackendUpdate {
     DeviceConnected {
         address: String,
         connected: bool,
+    },
+    /// BlueZ `Agent1` authorized a pairing/service request (including same-phone re-pairing for an
+    /// already-known MAC via `JustWorksRepairing`).
+    DeviceAuthorized {
+        address: String,
+        name: String,
     },
     SspRequested {
         address: String,
@@ -222,6 +232,7 @@ pub struct MzdCoreEngine {
     bt_pairable: bool,
     bt_remaining_s: u16,
     bt_pairing_deadline_ms: Option<u64>,
+    bt_pairing_pending_deadline_ms: Option<u64>,
     bt_devices: Vec<BluetoothDevice>,
     bt_fault: Option<String>,
     bt_ssp_active: Option<(String, String, u32)>,
@@ -328,6 +339,7 @@ impl MzdCoreEngine {
             bt_pairable: false,
             bt_remaining_s: 0,
             bt_pairing_deadline_ms: None,
+            bt_pairing_pending_deadline_ms: None,
             bt_devices: Vec::new(),
             bt_fault: None,
             bt_ssp_active: None,
@@ -505,6 +517,7 @@ impl MzdCoreEngine {
             self.drm_yield_deadline_ms,
             self.boot_prompt_yield_deadline_ms,
             self.boot_menu_yield_deadline_ms,
+            self.bt_pairing_pending_deadline_ms,
             self.early_boot_back.hold_deadline_ms(),
         ]
         .into_iter()
@@ -731,7 +744,7 @@ impl MzdCoreEngine {
         if self.guest_ready {
             flags |= MzdFlags::GUEST_READY;
         }
-        if self.bt_discoverable || self.bt_pairable {
+        if self.is_bt_pairing_active_or_pending() {
             flags |= MzdFlags::BT_PAIRING_ACTIVE;
         }
         if matches!(
@@ -1006,14 +1019,22 @@ impl MzdCoreEngine {
         out
     }
 
+    fn is_bt_pairing_active_or_pending(&self) -> bool {
+        self.bt_discoverable || self.bt_pairable || self.bt_pairing_pending_deadline_ms.is_some()
+    }
+
     fn sync_radio_coex(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
-        let pairing = self.bt_discoverable || self.bt_pairable;
+        self.sync_radio_coex_with_force(now_ms, false, out);
+    }
+
+    fn sync_radio_coex_with_force(&mut self, now_ms: u64, force: bool, out: &mut EngineStepOutput) {
+        let pairing = self.is_bt_pairing_active_or_pending();
         let want_wifi_prio = if pairing {
             false
         } else {
             self.requested_wifi_priority
         };
-        if want_wifi_prio != self.effective_wifi_priority {
+        if force || want_wifi_prio != self.effective_wifi_priority {
             self.effective_wifi_priority = want_wifi_prio;
             out.radio_coex_wifi_priority = Some(want_wifi_prio);
             self.flight.record(
@@ -1761,6 +1782,25 @@ impl MzdCoreEngine {
                 .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
         }
 
+        if let Some(pending_dl) = self.bt_pairing_pending_deadline_ms {
+            if now_ms >= pending_dl {
+                self.bt_pairing_pending_deadline_ms = None;
+                self.bt_discoverable = false;
+                self.bt_pairable = false;
+                self.bt_remaining_s = 0;
+                self.bt_pairing_deadline_ms = None;
+                self.bt_fault = Some("Bluetooth adapter unavailable".to_string());
+                self.sync_radio_coex(now_ms, &mut out);
+                out.bt_commands.push(BtHwCommand::CancelPairing);
+                out.hal_events.push(self.bluetooth_event());
+                self.flight.record(
+                    now_ms,
+                    "bt",
+                    "pairing confirm timed out (3s) — adapter not discoverable",
+                );
+            }
+        }
+
         if let Some(deadline) = self.bt_pairing_deadline_ms {
             if now_ms >= deadline {
                 self.bt_pairing_deadline_ms = None;
@@ -1848,22 +1888,42 @@ impl MzdCoreEngine {
                 pairable,
             } => {
                 let mut changed = false;
-                if self.bt_discoverable != discoverable {
-                    self.bt_discoverable = discoverable;
-                    changed = true;
-                }
-                if self.bt_pairable != pairable {
-                    self.bt_pairable = pairable;
-                    changed = true;
-                }
-                if !discoverable {
+                let was_pending = self.bt_pairing_pending_deadline_ms.is_some();
+                let confirmed_on = discoverable && pairable;
+                if confirmed_on {
+                    self.bt_pairing_pending_deadline_ms = None;
+                    if self.bt_fault.take().is_some() {
+                        changed = true;
+                    }
+                    if !self.bt_discoverable || was_pending || self.bt_pairing_deadline_ms.is_none()
+                    {
+                        self.bt_remaining_s = 120;
+                        self.bt_pairing_deadline_ms = Some(now_ms.saturating_add(120_000));
+                        changed = true;
+                        self.flight
+                            .record(now_ms, "bt", "pairing confirmed discoverable (120s)");
+                    }
+                } else if !discoverable && !was_pending {
                     if self.bt_remaining_s != 0 {
                         self.bt_remaining_s = 0;
                         changed = true;
                     }
                     self.bt_pairing_deadline_ms = None;
                 }
-                self.sync_radio_coex(now_ms, &mut out);
+                // Ignore stale pre-command `(false, false)` adapter snapshots while `BtStartPairing`
+                // is awaiting BlueZ confirmation; real failures deliver `BtBackendUpdate::Fault` or
+                // hit the 3 s confirmation deadline cleanly.
+                if !(was_pending && !discoverable && !pairable) {
+                    if self.bt_discoverable != discoverable {
+                        self.bt_discoverable = discoverable;
+                        changed = true;
+                    }
+                    if self.bt_pairable != pairable {
+                        self.bt_pairable = pairable;
+                        changed = true;
+                    }
+                }
+                self.sync_radio_coex_with_force(now_ms, confirmed_on && was_pending, &mut out);
                 if changed {
                     out.hal_events.push(self.bluetooth_event());
                 }
@@ -1902,6 +1962,41 @@ impl MzdCoreEngine {
                     out.hal_events.push(self.bluetooth_event());
                 }
             }
+            BtBackendUpdate::DeviceAuthorized { address, name } => {
+                let norm = address.trim().to_ascii_uppercase();
+                if !norm.is_empty() {
+                    let display_name = if name.trim().is_empty() {
+                        "Bluetooth Device".to_string()
+                    } else {
+                        name.trim().to_string()
+                    };
+                    if let Some(existing) = self
+                        .bt_devices
+                        .iter_mut()
+                        .find(|d| d.address.eq_ignore_ascii_case(&norm))
+                    {
+                        if existing.name == "Bluetooth Device" && display_name != "Bluetooth Device"
+                        {
+                            existing.name = display_name;
+                        }
+                        existing.connected = true;
+                        existing.connecting = false;
+                    } else {
+                        self.bt_devices.push(BluetoothDevice {
+                            address: norm.clone(),
+                            name: display_name,
+                            connected: true,
+                            connecting: false,
+                        });
+                        self.bt_devices.sort_by(|a, b| a.address.cmp(&b.address));
+                    }
+                    self.flight
+                        .record(now_ms, "bt", &format!("agent authorized addr={norm}"));
+                    // Always emit a fresh HalEvent::Bluetooth (even when `norm` was already listed,
+                    // e.g. same-phone JustWorksRepairing after iPhone "Forget This Device").
+                    out.hal_events.push(self.bluetooth_event());
+                }
+            }
             BtBackendUpdate::SspRequested {
                 address,
                 name,
@@ -1920,8 +2015,25 @@ impl MzdCoreEngine {
                 }
             }
             BtBackendUpdate::Fault(fault) => {
-                if self.bt_fault != fault {
-                    self.bt_fault = fault;
+                let mut changed = self.bt_fault != fault;
+                let failed_pending = fault.is_some()
+                    && (self.bt_pairing_pending_deadline_ms.take().is_some()
+                        || self.bt_discoverable
+                        || self.bt_pairable);
+                if failed_pending {
+                    self.bt_discoverable = false;
+                    self.bt_pairable = false;
+                    self.bt_remaining_s = 0;
+                    self.bt_pairing_deadline_ms = None;
+                    self.sync_radio_coex(now_ms, &mut out);
+                    changed = true;
+                }
+                if let Some(ref reason) = fault {
+                    self.flight
+                        .record(now_ms, "bt", &format!("fault: {reason}"));
+                }
+                self.bt_fault = fault;
+                if changed {
                     out.hal_events.push(self.bluetooth_event());
                 }
             }
@@ -2189,19 +2301,38 @@ impl MzdCoreEngine {
                 }
             }
             HalCommand::BtStartPairing => {
-                self.bt_discoverable = true;
-                self.bt_pairable = true;
-                self.bt_remaining_s = 120;
-                self.bt_pairing_deadline_ms = Some(now_ms.saturating_add(120_000));
-                self.bt_fault = None;
-                self.sync_radio_coex(now_ms, &mut out);
-                out.bt_commands
-                    .push(BtHwCommand::StartPairing { timeout_s: 120 });
-                out.hal_events.push(self.bluetooth_event());
-                self.flight.record(now_ms, "bt", "pairing started (120s)");
+                let had_fault = self.bt_fault.take().is_some();
+                if self.cfg.allow_sim_inject {
+                    // Simulator mode (mzdd-sim / mzd-conformance) has no live BlueZ daemon.
+                    self.bt_pairing_pending_deadline_ms = None;
+                    self.bt_discoverable = true;
+                    self.bt_pairable = true;
+                    self.bt_remaining_s = 120;
+                    self.bt_pairing_deadline_ms = Some(now_ms.saturating_add(120_000));
+                    self.sync_radio_coex_with_force(now_ms, true, &mut out);
+                    out.bt_commands
+                        .push(BtHwCommand::StartPairing { timeout_s: 120 });
+                    out.hal_events.push(self.bluetooth_event());
+                    self.flight
+                        .record(now_ms, "bt", "pairing started (120s, sim)");
+                } else {
+                    // Hardware mode: NEVER fake a 120 s timer before BlueZ confirms
+                    // `Adapter1.Powered == true && Pairable == true && Discoverable == true`.
+                    self.bt_pairing_pending_deadline_ms =
+                        Some(now_ms.saturating_add(BT_PAIRING_CONFIRM_TIMEOUT_MS));
+                    self.sync_radio_coex_with_force(now_ms, true, &mut out);
+                    out.bt_commands
+                        .push(BtHwCommand::StartPairing { timeout_s: 120 });
+                    if had_fault {
+                        out.hal_events.push(self.bluetooth_event());
+                    }
+                    self.flight
+                        .record(now_ms, "bt", "pairing requested (awaiting BlueZ confirm)");
+                }
                 ok_ack("bluetooth pairing started", false)
             }
             HalCommand::BtCancelPairing => {
+                self.bt_pairing_pending_deadline_ms = None;
                 self.bt_discoverable = false;
                 self.bt_pairable = false;
                 self.bt_remaining_s = 0;
@@ -2280,6 +2411,7 @@ impl MzdCoreEngine {
             }
             HalCommand::BtClearAll => {
                 self.bt_devices.clear();
+                self.bt_pairing_pending_deadline_ms = None;
                 self.bt_discoverable = false;
                 self.bt_pairable = false;
                 self.bt_remaining_s = 0;
@@ -3429,7 +3561,7 @@ mod tests {
             .all(|e| !matches!(e, HalEvent::YieldDrmMaster { .. })));
         assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
 
-        // Try mode works even without stock_backup_verified or 11.8V flash gate!
+        // Try mode works even without stock_backup_verified or 11.0V flash gate!
         let (try_ack, try_out) = eng.handle_command(
             HalCommand::UsbUpdate {
                 mode: UsbUpdateMode::Try,
@@ -3442,7 +3574,7 @@ mod tests {
             Some(UsbUpdateMode::Try)
         );
 
-        // Install mode requires full flash interlock (11.8V + verified stock backup).
+        // Install mode requires full flash interlock (11.0V + verified stock backup).
         let (inst_blk, inst_out) = eng.handle_command(
             HalCommand::UsbUpdate {
                 mode: UsbUpdateMode::Install,
@@ -3599,13 +3731,33 @@ mod tests {
         );
         assert_eq!(eng.bt_adapter_name(), "Mazda Greenlight");
 
-        // StartPairing emits BtHwCommand::StartPairing and sets BT_PAIRING_ACTIVE.
+        // StartPairing emits BtHwCommand::StartPairing, forces bt_coex_state=1, sets BT_PAIRING_ACTIVE,
+        // and waits for BlueZ AdapterState(true, true) before starting the 120 s countdown.
         let (ack, out) = eng.handle_command(HalCommand::BtStartPairing, 1_000);
         assert_eq!(ack.status, AckStatus::Ok);
         assert_eq!(
             out.bt_commands,
             vec![BtHwCommand::StartPairing { timeout_s: 120 }]
         );
+        assert_eq!(out.radio_coex_wifi_priority, Some(false));
+        assert!(eng.snapshot(1_000).is_bt_pairing_active());
+        let out_confirm = eng.on_bt_backend_update(
+            BtBackendUpdate::AdapterState {
+                discoverable: true,
+                pairable: true,
+            },
+            1_050,
+        );
+        assert!(out_confirm.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                discoverable: true,
+                pairable: true,
+                remaining_s: 120,
+                fault: None,
+                ..
+            }
+        )));
 
         // Backend pushes real paired device from BlueZ ObjectManager.
         let dev = BluetoothDevice {
@@ -3651,10 +3803,10 @@ mod tests {
             HalEvent::Bluetooth { devices, .. } if devices[0].connected && !devices[0].connecting
         )));
 
-        // Pairing timeout expiry emits BtHwCommand::CancelPairing and clears pairing state.
-        let out_exp = eng.tick(121_000);
+        // Pairing timeout expiry (120 s after 1_050 confirm) emits BtHwCommand::CancelPairing.
+        let out_exp = eng.tick(121_050);
         assert_eq!(out_exp.bt_commands, vec![BtHwCommand::CancelPairing]);
-        assert!(!eng.snapshot(121_000).is_bt_pairing_active());
+        assert!(!eng.snapshot(121_050).is_bt_pairing_active());
 
         // Forget & ClearAll emit exact BtHwCommand variants.
         let (_, out_forget) = eng.handle_command(
@@ -3698,6 +3850,13 @@ mod tests {
         assert!(!eng.effective_wifi_priority());
         assert!(eng.snapshot(126_000).is_bt_pairing_active());
 
+        let _ = eng.on_bt_backend_update(
+            BtBackendUpdate::AdapterState {
+                discoverable: true,
+                pairable: true,
+            },
+            126_050,
+        );
         let out_bluez_exp = eng.on_bt_backend_update(
             BtBackendUpdate::AdapterState {
                 discoverable: false,
@@ -3784,7 +3943,7 @@ mod tests {
             Arc::new(DualSourceReverse::new()),
         );
 
-        // 1. Open 120 s pairing window.
+        // 1. Open 120 s pairing window and wait for BlueZ AdapterState(true, true) confirmation.
         let (ack_pair, out_pair) = eng.handle_command(HalCommand::BtStartPairing, 5_000);
         assert_eq!(ack_pair.status, AckStatus::Ok);
         assert_eq!(
@@ -3792,6 +3951,13 @@ mod tests {
             vec![BtHwCommand::StartPairing { timeout_s: 120 }]
         );
         assert!(eng.snapshot(5_000).is_bt_pairing_active());
+        let _ = eng.on_bt_backend_update(
+            BtBackendUpdate::AdapterState {
+                discoverable: true,
+                pairable: true,
+            },
+            5_050,
+        );
 
         // 2. CarPlay requests Wi-Fi priority while pairing is still open -> deferred by override.
         let (ack_coex, out_coex) = eng.handle_command(
@@ -3842,6 +4008,165 @@ mod tests {
         let out_late = eng.tick(130_000);
         assert!(out_late.bt_commands.is_empty());
         assert!(!eng.snapshot(130_000).is_bt_pairing_active());
+    }
+
+    #[test]
+    fn bt_start_pairing_never_fakes_120s_timer_and_fails_loud_on_timeout_or_fault() {
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bt_adapter_name: "Mazda Greenlight".to_string(),
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+
+        // Even when cached effective_wifi_priority is ALREADY false (e.g. startup wl12xx node
+        // wasn't probed yet), BtStartPairing MUST unconditionally emit radio_coex_wifi_priority=Some(false).
+        assert!(!eng.effective_wifi_priority());
+        let (ack, out) = eng.handle_command(HalCommand::BtStartPairing, 1_000);
+        assert_eq!(ack.status, AckStatus::Ok);
+        assert_eq!(out.radio_coex_wifi_priority, Some(false));
+        assert!(
+            out.hal_events.is_empty(),
+            "must NOT optimistically emit discoverable=true/120s before BlueZ confirms"
+        );
+        assert!(eng.snapshot(1_000).is_bt_pairing_active());
+        assert!(
+            eng.next_poll_timeout_ms(3_990) <= 20,
+            "reactor must wake promptly for 3 s pairing confirm deadline"
+        );
+
+        // Stale pre-command AdapterState(false, false) while pending must NOT cancel wait.
+        let stale = eng.on_bt_backend_update(
+            BtBackendUpdate::AdapterState {
+                discoverable: false,
+                pairable: false,
+            },
+            1_200,
+        );
+        assert!(stale.hal_events.is_empty());
+        assert!(eng.snapshot(1_200).is_bt_pairing_active());
+
+        // Still no fake 120 s countdown ticks before 3 s deadline.
+        let mid = eng.tick(3_999);
+        assert!(mid.hal_events.is_empty());
+        assert!(mid.bt_commands.is_empty());
+
+        // Request Wi-Fi priority while pending -> deferred until pairing fails or cancels.
+        let _ = eng.handle_command(
+            HalCommand::SetRadioCoex {
+                wifi_priority: true,
+            },
+            3_500,
+        );
+        assert!(!eng.effective_wifi_priority());
+
+        // At 3.0 s with no BlueZ confirmation -> fail loud with Fault, clear BT_PAIRING_ACTIVE,
+        // emit CancelPairing, and restore deferred Wi-Fi coex priority!
+        let timeout_out = eng.tick(1_000 + BT_PAIRING_CONFIRM_TIMEOUT_MS);
+        assert_eq!(timeout_out.bt_commands, vec![BtHwCommand::CancelPairing]);
+        assert_eq!(timeout_out.radio_coex_wifi_priority, Some(true));
+        assert!(eng.effective_wifi_priority());
+        assert!(!eng.snapshot(4_000).is_bt_pairing_active());
+        assert!(timeout_out.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                discoverable: false,
+                pairable: false,
+                remaining_s: 0,
+                fault: Some(msg),
+                ..
+            } if msg.contains("unavailable")
+        )));
+
+        // Starting pairing again clears the stale prior fault immediately, and an immediate worker
+        // Fault clears pending pairing atomically and restores Wi-Fi priority.
+        let (_, out_retry) = eng.handle_command(HalCommand::BtStartPairing, 5_000);
+        assert_eq!(out_retry.radio_coex_wifi_priority, Some(false));
+        assert!(out_retry.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                discoverable: false,
+                remaining_s: 0,
+                fault: None,
+                ..
+            }
+        )));
+        let fault_out = eng.on_bt_backend_update(
+            BtBackendUpdate::Fault(Some("Bluetooth adapter (hci0) unavailable".into())),
+            5_200,
+        );
+        assert!(!eng.snapshot(5_200).is_bt_pairing_active());
+        assert_eq!(fault_out.radio_coex_wifi_priority, Some(true));
+        assert!(fault_out.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                discoverable: false,
+                pairable: false,
+                remaining_s: 0,
+                fault: Some(msg),
+                ..
+            } if msg == "Bluetooth adapter (hci0) unavailable"
+        )));
+    }
+
+    #[test]
+    fn bt_same_phone_repairing_emits_fresh_event_without_closing_discoverable() {
+        let mut eng = MzdCoreEngine::new(
+            EngineConfig {
+                bt_adapter_name: "Mazda Greenlight".to_string(),
+                ..Default::default()
+            },
+            Arc::new(DualSourceReverse::new()),
+        );
+        let phone = BluetoothDevice {
+            address: "02:00:00:00:00:AA".to_string(),
+            name: "Test Phone".to_string(),
+            connected: false,
+            connecting: false,
+        };
+        let _ = eng.on_bt_backend_update(BtBackendUpdate::Devices(vec![phone]), 500);
+        let _ = eng.handle_command(HalCommand::BtStartPairing, 1_000);
+        let _ = eng.on_bt_backend_update(
+            BtBackendUpdate::AdapterState {
+                discoverable: true,
+                pairable: true,
+            },
+            1_050,
+        );
+
+        // Same-phone re-pair via JustWorksRepairing triggers Agent1 authorization for an already
+        // listed MAC -> MUST emit a fresh HalEvent::Bluetooth with connected=true while keeping
+        // Discoverable/Pairable open until Guest explicitly cancels!
+        let auth_out = eng.on_bt_backend_update(
+            BtBackendUpdate::DeviceAuthorized {
+                address: "02:00:00:00:00:aa".to_string(),
+                name: "Test Phone".to_string(),
+            },
+            2_000,
+        );
+        assert!(auth_out.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::Bluetooth {
+                discoverable: true,
+                pairable: true,
+                devices,
+                ..
+            } if devices.len() == 1
+                && devices[0].address == "02:00:00:00:00:AA"
+                && devices[0].connected
+                && !devices[0].connecting
+        )));
+
+        // Repeated authorization on the same already-connected MAC still emits a fresh event.
+        let auth_out2 = eng.on_bt_backend_update(
+            BtBackendUpdate::DeviceAuthorized {
+                address: "02:00:00:00:00:AA".to_string(),
+                name: "Test Phone".to_string(),
+            },
+            2_100,
+        );
+        assert_eq!(auth_out2.hal_events.len(), 1);
     }
 
     #[test]

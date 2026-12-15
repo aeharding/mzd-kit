@@ -309,20 +309,25 @@ fn main() {
 
     let cli = parse_args();
 
-    // Step 1 (< 1 ms): synchronous hardware GPIO43 Reverse + GPIO106 ACC probe + boot1 size + coex reset
+    // Step 1 (< 1 ms): synchronous hardware GPIO43 Reverse + GPIO106 ACC probe + boot1 size + best-effort coex reset.
+    // Note: `wl12xx.0.auto` typically probes ~0.8–1.2 s after `mzdd` starts; if unavailable at T=0,
+    // the reactor lazily syncs `bt_coex_state` as soon as the sysfs node appears.
     #[cfg(target_os = "linux")]
-    let (init_rev, init_acc, boot1_bytes) = {
-        if !mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(false) {
-            eprintln!("mzdd: startup wl12xx bt_coex_state=1 reset failed (node unavailable)");
-        }
+    let (init_rev, init_acc, boot1_bytes, mut bt_coex_synced) = {
+        let coex_ok = mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(false);
         (
             mzd_hal_mazda_gen1::vip::linux::probe_reverse_gpio(),
             mzd_hal_mazda_gen1::vip::linux::probe_acc_on(),
             mzd_hal_mazda_gen1::linux_hw::detect_boot1_bytes(),
+            coex_ok,
         )
     };
     #[cfg(not(target_os = "linux"))]
     let (init_rev, init_acc, boot1_bytes) = (false, true, 0u64);
+    #[cfg(target_os = "linux")]
+    let mut bt_coex_last_retry_ms: u64 = 0;
+    #[cfg(target_os = "linux")]
+    let mut bt_coex_missing_logged = false;
 
     let dual_rev = Arc::new(DualSourceReverse::new());
     if init_rev {
@@ -644,23 +649,73 @@ fn main() {
                     bt.submit(cmd);
                 }
             } else {
+                let had_start_pairing = agg
+                    .bt_commands
+                    .iter()
+                    .any(|c| matches!(c, mzdd_core::engine::BtHwCommand::StartPairing { .. }));
                 eprintln!(
                     "mzdd: dropping {} BT command(s) because mzd-bt worker is unavailable",
                     agg.bt_commands.len()
                 );
                 agg.bt_commands.clear();
+                if had_start_pairing {
+                    merge_step(
+                        &mut agg,
+                        server.engine.on_bt_backend_update(
+                            mzdd_core::engine::BtBackendUpdate::Fault(Some(
+                                "Bluetooth worker unavailable".to_string(),
+                            )),
+                            now_ms,
+                        ),
+                    );
+                }
             }
         }
         #[cfg(target_os = "linux")]
         if let Some(wifi_priority) = agg.radio_coex_wifi_priority.take() {
-            if !mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(wifi_priority) {
+            if mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(wifi_priority) {
+                bt_coex_synced = true;
+                bt_coex_missing_logged = false;
+            } else {
+                bt_coex_synced = false;
+                bt_coex_last_retry_ms = now_ms;
                 eprintln!(
-                    "mzdd: failed to write wl12xx bt_coex_state for wifi_priority={wifi_priority}"
+                    "mzdd: deferred wl12xx bt_coex_state={} (wifi_priority={wifi_priority}; node unavailable, will retry)",
+                    u8::from(!wifi_priority)
                 );
                 server.engine.flight.record(
                     now_ms,
                     "coex",
-                    &format!("write bt_coex_state failed wifi_priority={wifi_priority}"),
+                    &format!("deferred bt_coex_state write wifi_priority={wifi_priority}"),
+                );
+            }
+        } else if !bt_coex_synced && now_ms.saturating_sub(bt_coex_last_retry_ms) >= 500 {
+            bt_coex_last_retry_ms = now_ms;
+            let want_wifi_priority = server.engine.effective_wifi_priority();
+            if mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(want_wifi_priority) {
+                bt_coex_synced = true;
+                bt_coex_missing_logged = false;
+                eprintln!(
+                    "mzdd: lazy wl12xx bt_coex_state={} synced (wifi_priority={want_wifi_priority})",
+                    u8::from(!want_wifi_priority)
+                );
+                server.engine.flight.record(
+                    now_ms,
+                    "coex",
+                    &format!(
+                        "lazy synced bt_coex_state={} wifi_priority={want_wifi_priority}",
+                        u8::from(!want_wifi_priority)
+                    ),
+                );
+            } else if !bt_coex_missing_logged && now_ms >= 15_000 {
+                bt_coex_missing_logged = true;
+                eprintln!(
+                    "mzdd: wl12xx bt_coex_state node still unavailable after 15s (wifi_priority={want_wifi_priority})"
+                );
+                server.engine.flight.record(
+                    now_ms,
+                    "coex",
+                    "wl12xx bt_coex_state node unavailable after 15s",
                 );
             }
         }

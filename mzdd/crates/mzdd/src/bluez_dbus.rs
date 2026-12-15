@@ -30,8 +30,14 @@ pub const DBUS_SYSTEM_SOCKET_PATHS: &[&str] = &[
 pub const BLUEZ_SERVICE: &str = "org.bluez";
 pub const BLUEZ_AGENT_PATH: &str = "/org/mzd/bt_agent";
 pub const BLUEZ_AGENT_CAPABILITY: &str = "NoInputNoOutput";
-pub const DISCOVERABLE_RETRY_BACKOFF_MS: u64 = 500;
+pub const DISCOVERABLE_RETRY_BACKOFF_MS: u64 = 400;
 pub const DISCOVERABLE_MAX_RETRIES: u8 = 5;
+const DISCOVERABLE_STALE_SIGNAL_GRACE: Duration = Duration::from_millis(1_500);
+const BOOTSTRAP_BUSY_MAX_ATTEMPTS: u8 = 4;
+#[cfg(not(test))]
+const BOOTSTRAP_BUSY_BACKOFF_MS: u64 = 100;
+#[cfg(test)]
+const BOOTSTRAP_BUSY_BACKOFF_MS: u64 = 1;
 
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
@@ -940,8 +946,9 @@ pub struct BluezDbusClient<T: DbusTransport> {
     discoverable_retries_used: u8,
     desired_discoverable: bool,
     desired_discoverable_timeout_s: u16,
+    pairing_cmd_gen: u64,
+    discoverable_grace_until: Option<Instant>,
     pending_clear_pairable: bool,
-    pending_close_pairing: bool,
 }
 
 impl BluezDbusClient<UnixDbusTransport> {
@@ -974,8 +981,9 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             discoverable_retries_used: 0,
             desired_discoverable: false,
             desired_discoverable_timeout_s: 120,
+            pairing_cmd_gen: 0,
+            discoverable_grace_until: None,
             pending_clear_pairable: false,
-            pending_close_pairing: false,
         };
         let hello = client.call_sync(DBUS_SERVICE, DBUS_PATH, DBUS_SERVICE, "Hello", vec![])?;
         client.unique_name = hello
@@ -1010,6 +1018,22 @@ impl<T: DbusTransport> BluezDbusClient<T> {
 
     pub fn adapter(&self) -> Option<&BluezAdapterInfo> {
         self.adapter.as_ref()
+    }
+
+    pub fn device_name_for_path(&self, path: &str) -> Option<&str> {
+        self.devices.get(path).map(|d| d.name.as_str())
+    }
+
+    pub fn is_device_connected(&self, mac: &str) -> bool {
+        self.devices
+            .values()
+            .find(|d| d.address.eq_ignore_ascii_case(mac))
+            .is_some_and(|d| d.connected)
+    }
+
+    #[allow(dead_code)]
+    pub fn pairing_cmd_gen(&self) -> u64 {
+        self.pairing_cmd_gen
     }
 
     #[allow(dead_code)]
@@ -1058,10 +1082,38 @@ impl<T: DbusTransport> BluezDbusClient<T> {
         }
     }
 
+    fn is_busy_err(err: &DbusError) -> bool {
+        err.is_remote(&[
+            "org.bluez.Error.Busy",
+            "org.bluez.Error.InProgress",
+            "org.bluez.Error.NotReady",
+        ])
+    }
+
+    fn set_property_retry_busy(
+        &mut self,
+        path: &str,
+        iface: &str,
+        prop: &str,
+        value: DbusValue,
+    ) -> Result<(), DbusError> {
+        for attempt in 0..BOOTSTRAP_BUSY_MAX_ATTEMPTS {
+            match self.set_property(path, iface, prop, value.clone()) {
+                Ok(()) => return Ok(()),
+                Err(e) if Self::is_busy_err(&e) && attempt + 1 < BOOTSTRAP_BUSY_MAX_ATTEMPTS => {
+                    std::thread::sleep(Duration::from_millis(BOOTSTRAP_BUSY_BACKOFF_MS));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// Bootstrap BlueZ `hci0`: enumerate managed objects (deferring snapshot emission until after
     /// `Alias` override to avoid a pre-override `"BlueZ 5.66"` flicker), register headless
-    /// `NoInputNoOutput` Agent1, power adapter on, set `Adapter1.Alias` to `adapter_alias`, and
-    /// explicitly clear `Pairable = false` & `Discoverable = false` when idle so BlueZ's default
+    /// `NoInputNoOutput` Agent1, power adapter on (retrying transient `org.bluez.Error.Busy` while
+    /// `bluetoothd` AutoEnable completes), set `Adapter1.Alias` to `adapter_alias`, and explicitly
+    /// clear `Pairable = false` & `Discoverable = false` when idle so BlueZ's default
     /// `Pairable = true` never latches `BT_PAIRING_ACTIVE` or blocks CarPlay Wi-Fi radio coex.
     pub fn bootstrap_bluez(&mut self, adapter_alias: &str) -> Result<bool, DbusError> {
         let alias = {
@@ -1077,8 +1129,8 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             return Ok(false);
         };
         self.register_default_agent()?;
-        self.set_property(&p, BLUEZ_IFACE_ADAPTER, "Powered", DbusValue::Bool(true))?;
-        self.set_property(
+        self.set_property_retry_busy(&p, BLUEZ_IFACE_ADAPTER, "Powered", DbusValue::Bool(true))?;
+        self.set_property_retry_busy(
             &p,
             BLUEZ_IFACE_ADAPTER,
             "Alias",
@@ -1087,11 +1139,16 @@ impl<T: DbusTransport> BluezDbusClient<T> {
         if !self.desired_discoverable {
             Self::warn_or_fatal(
                 "bootstrap Pairable=false",
-                self.set_property(&p, BLUEZ_IFACE_ADAPTER, "Pairable", DbusValue::Bool(false)),
+                self.set_property_retry_busy(
+                    &p,
+                    BLUEZ_IFACE_ADAPTER,
+                    "Pairable",
+                    DbusValue::Bool(false),
+                ),
             )?;
             Self::warn_or_fatal(
                 "bootstrap Discoverable=false",
-                self.set_property(
+                self.set_property_retry_busy(
                     &p,
                     BLUEZ_IFACE_ADAPTER,
                     "Discoverable",
@@ -1099,7 +1156,6 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                 ),
             )?;
             self.pending_clear_pairable = false;
-            self.pending_close_pairing = false;
         }
         if let Some(ref mut a) = self.adapter {
             a.powered = true;
@@ -1214,22 +1270,21 @@ impl<T: DbusTransport> BluezDbusClient<T> {
     }
 
     pub fn set_discoverable(&mut self, enabled: bool, timeout_s: u16) -> Result<(), DbusError> {
+        self.pairing_cmd_gen = self.pairing_cmd_gen.wrapping_add(1);
         self.desired_discoverable = enabled;
         if enabled {
             self.desired_discoverable_timeout_s = timeout_s;
+            self.discoverable_grace_until = Some(Instant::now() + DISCOVERABLE_STALE_SIGNAL_GRACE);
+        } else {
+            self.discoverable_grace_until = None;
         }
         self.discoverable_retry_at = None;
         self.discoverable_retries_used = 0;
         self.pending_clear_pairable = false;
-        self.pending_close_pairing = false;
-        let p = self.adapter_path_or_err()?;
         if enabled {
-            Self::warn_or_fatal(
-                "enable Pairable",
-                self.set_pairable_internal(true, timeout_s, false),
-            )?;
-            self.apply_discoverable_on(&p, timeout_s)
+            self.apply_discoverable_on(timeout_s)
         } else {
+            let p = self.adapter_path_or_err()?;
             // Clear Pairable BEFORE Discoverable so we never emit a transient
             // `{ discoverable: false, pairable: true }` blip that would keep BT_PAIRING_ACTIVE set.
             Self::warn_or_fatal(
@@ -1251,54 +1306,119 @@ impl<T: DbusTransport> BluezDbusClient<T> {
         }
     }
 
-    fn apply_discoverable_on(
+    fn handle_discoverable_step_err(
         &mut self,
-        adapter_path: &str,
-        timeout_s: u16,
+        step: &str,
+        err: DbusError,
     ) -> Result<(), DbusError> {
+        if err.is_transport_fatal() {
+            return Err(err);
+        }
+        eprintln!("mzdd: bluez {step} failed: {err}");
+        if self.discoverable_retries_used < DISCOVERABLE_MAX_RETRIES {
+            self.discoverable_retry_at =
+                Some(Instant::now() + Duration::from_millis(DISCOVERABLE_RETRY_BACKOFF_MS));
+            Ok(())
+        } else {
+            self.desired_discoverable = false;
+            self.discoverable_retry_at = None;
+            self.discoverable_grace_until = None;
+            self.pending_clear_pairable = false;
+            let _ = self.set_pairable_internal(false, 0, false);
+            if let Some(ref mut a) = self.adapter {
+                a.discoverable = false;
+                a.pairable = false;
+            }
+            self.last_emitted_adapter_state = Some((false, false));
+            self.pending_events
+                .push_back(BluezDbusEvent::DiscoverableFailed(err.to_string()));
+            Ok(())
+        }
+    }
+
+    fn apply_discoverable_on(&mut self, timeout_s: u16) -> Result<(), DbusError> {
+        let adapter_path = match self.adapter_path_or_err() {
+            Ok(p) => p,
+            Err(DbusError::NoAdapter) => {
+                if let Err(e) = self.refresh_managed_objects_internal(false) {
+                    if e.is_transport_fatal() {
+                        return Err(e);
+                    }
+                }
+                match self.adapter_path_or_err() {
+                    Ok(p) => p,
+                    Err(e) => return self.handle_discoverable_step_err("adapter_lookup", e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        // Always assert Powered=true FIRST before enabling Pairable / Discoverable.
+        if let Err(e) = self.set_property(
+            &adapter_path,
+            BLUEZ_IFACE_ADAPTER,
+            "Powered",
+            DbusValue::Bool(true),
+        ) {
+            return self.handle_discoverable_step_err("Powered=true", e);
+        }
+        if let Some(ref mut a) = self.adapter {
+            a.powered = true;
+        }
+        Self::warn_or_fatal(
+            "PairableTimeout",
+            self.set_property(
+                &adapter_path,
+                BLUEZ_IFACE_ADAPTER,
+                "PairableTimeout",
+                DbusValue::Uint32(u32::from(timeout_s)),
+            ),
+        )?;
+        if let Err(e) = self.set_property(
+            &adapter_path,
+            BLUEZ_IFACE_ADAPTER,
+            "Pairable",
+            DbusValue::Bool(true),
+        ) {
+            return self.handle_discoverable_step_err("Pairable=true", e);
+        }
+        if let Some(ref mut a) = self.adapter {
+            a.pairable = true;
+        }
         Self::warn_or_fatal(
             "DiscoverableTimeout",
             self.set_property(
-                adapter_path,
+                &adapter_path,
                 BLUEZ_IFACE_ADAPTER,
                 "DiscoverableTimeout",
                 DbusValue::Uint32(u32::from(timeout_s)),
             ),
         )?;
-        match self.set_property(
-            adapter_path,
+        if let Err(e) = self.set_property(
+            &adapter_path,
             BLUEZ_IFACE_ADAPTER,
             "Discoverable",
             DbusValue::Bool(true),
         ) {
-            Ok(()) => {
-                if let Some(ref mut a) = self.adapter {
-                    a.discoverable = true;
-                }
-                self.discoverable_retries_used = 0;
-                self.emit_adapter_state_if_changed();
-                Ok(())
-            }
-            Err(DbusError::Remote { name, message }) => {
-                eprintln!("mzdd: bluez Discoverable=true failed: {name}: {message}");
-                if self.discoverable_retries_used < DISCOVERABLE_MAX_RETRIES {
-                    self.discoverable_retry_at =
-                        Some(Instant::now() + Duration::from_millis(DISCOVERABLE_RETRY_BACKOFF_MS));
-                } else {
-                    self.desired_discoverable = false;
-                    Self::warn_or_fatal(
-                        "rollback Pairable=false",
-                        self.set_pairable_internal(false, 0, false),
-                    )?;
-                    self.pending_events
-                        .push_back(BluezDbusEvent::DiscoverableFailed(format!(
-                            "{name}: {message}"
-                        )));
-                }
-                Ok(())
-            }
-            Err(e) => Err(e),
+            return self.handle_discoverable_step_err("Discoverable=true", e);
         }
+        if let Some(ref mut a) = self.adapter {
+            a.powered = true;
+            a.pairable = true;
+            a.discoverable = true;
+        }
+        self.discoverable_retries_used = 0;
+        self.discoverable_retry_at = None;
+        self.discoverable_grace_until = Some(Instant::now() + DISCOVERABLE_STALE_SIGNAL_GRACE);
+        self.pending_clear_pairable = false;
+        // Always emit confirmed `(true, true)` after all three properties succeed so `mzdd-core`
+        // starts (or refreshes) the 120 s countdown strictly upon BlueZ confirmation.
+        self.last_emitted_adapter_state = Some((true, true));
+        self.pending_events
+            .push_back(BluezDbusEvent::AdapterStateChanged {
+                discoverable: true,
+                pairable: true,
+            });
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -1332,6 +1452,17 @@ impl<T: DbusTransport> BluezDbusClient<T> {
     }
 
     pub fn connect_device(&mut self, mac: &str) -> Result<u32, DbusError> {
+        if !is_valid_bt_mac(mac) {
+            return Err(DbusError::InvalidArg(format!("invalid MAC: {mac}")));
+        }
+        if self.is_device_connected(mac) {
+            self.pending_events
+                .push_back(BluezDbusEvent::DeviceConnectedChanged {
+                    address: mac.to_ascii_uppercase(),
+                    connected: true,
+                });
+            return Ok(0);
+        }
         self.device_async_call(mac, "Connect")
     }
 
@@ -1435,27 +1566,10 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                 eprintln!("mzdd: bluez device trusted path={path}");
             }
         }
-        if self.pending_close_pairing {
-            self.pending_close_pairing = false;
-            if self.desired_discoverable {
-                eprintln!("mzdd: bluez pairing complete -> closing Discoverable/Pairable");
-                if let Err(e) = self.set_discoverable(false, 0) {
-                    if e.is_transport_fatal() {
-                        return Err(e);
-                    }
-                    eprintln!("mzdd: bluez close pairing warn: {e}");
-                    self.desired_discoverable = false;
-                    if let Some(ref mut a) = self.adapter {
-                        a.pairable = false;
-                        a.discoverable = false;
-                    }
-                    self.emit_adapter_state_if_changed();
-                }
-            }
-        }
         if self.pending_clear_pairable {
             self.pending_clear_pairable = false;
             self.desired_discoverable = false;
+            self.discoverable_grace_until = None;
             if let Err(e) = self.set_pairable_internal(false, 0, true) {
                 if e.is_transport_fatal() {
                     return Err(e);
@@ -1474,14 +1588,12 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             if Instant::now() >= due {
                 self.discoverable_retry_at = None;
                 if self.discoverable_retries_used < DISCOVERABLE_MAX_RETRIES {
-                    if let Ok(p) = self.adapter_path_or_err() {
-                        self.discoverable_retries_used += 1;
-                        eprintln!(
-                            "mzdd: bluez retrying Discoverable=true ({}/{DISCOVERABLE_MAX_RETRIES})",
-                            self.discoverable_retries_used
-                        );
-                        self.apply_discoverable_on(&p, self.desired_discoverable_timeout_s)?;
-                    }
+                    self.discoverable_retries_used += 1;
+                    eprintln!(
+                        "mzdd: bluez retrying Discoverable=true ({}/{DISCOVERABLE_MAX_RETRIES})",
+                        self.discoverable_retries_used
+                    );
+                    self.apply_discoverable_on(self.desired_discoverable_timeout_s)?;
                 }
             }
         }
@@ -1646,12 +1758,21 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                                 call.member, call.address, err_name, err_msg
                             );
                             if call.member == "Connect" {
-                                self.pending_events.push_back(
-                                    BluezDbusEvent::DeviceConnectFailed {
-                                        address: call.address,
-                                        reason: format!("{err_name}: {err_msg}"),
-                                    },
-                                );
+                                if err_name == "org.bluez.Error.AlreadyConnected" {
+                                    self.pending_events.push_back(
+                                        BluezDbusEvent::DeviceConnectedChanged {
+                                            address: call.address,
+                                            connected: true,
+                                        },
+                                    );
+                                } else {
+                                    self.pending_events.push_back(
+                                        BluezDbusEvent::DeviceConnectFailed {
+                                            address: call.address,
+                                            reason: format!("{err_name}: {err_msg}"),
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -1697,6 +1818,11 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                     eprintln!("mzdd: bluez agent RequestPinCode dev={dev}");
                     if !dev.is_empty() {
                         self.pending_trust_paths.push_back(dev.into());
+                        self.pending_events
+                            .push_back(BluezDbusEvent::AgentAuthorized {
+                                device_path: dev.into(),
+                                uuid: None,
+                            });
                     }
                     Some(vec![DbusValue::String("0000".into())])
                 }
@@ -1704,6 +1830,11 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                     eprintln!("mzdd: bluez agent RequestPasskey dev={dev}");
                     if !dev.is_empty() {
                         self.pending_trust_paths.push_back(dev.into());
+                        self.pending_events
+                            .push_back(BluezDbusEvent::AgentAuthorized {
+                                device_path: dev.into(),
+                                uuid: None,
+                            });
                     }
                     Some(vec![DbusValue::Uint32(0)])
                 }
@@ -1791,11 +1922,24 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                     return;
                 }
                 if ci == BLUEZ_IFACE_ADAPTER {
-                    self.apply_adapter_props(p, props);
+                    let protect_pairing = self.desired_discoverable
+                        && (self.discoverable_retry_at.is_some()
+                            || self
+                                .discoverable_grace_until
+                                .is_some_and(|until| Instant::now() < until));
+                    self.apply_adapter_props(p, props, protect_pairing);
                     if let Some(ref a) = self.adapter {
-                        let retrying =
-                            self.desired_discoverable && self.discoverable_retry_at.is_some();
-                        if !a.discoverable && a.pairable && !retrying {
+                        if !a.powered && self.desired_discoverable && !protect_pairing {
+                            self.desired_discoverable = false;
+                            self.discoverable_retry_at = None;
+                            self.discoverable_grace_until = None;
+                            self.pending_clear_pairable = false;
+                            self.last_emitted_adapter_state = Some((false, false));
+                            self.pending_events
+                                .push_back(BluezDbusEvent::DiscoverableFailed(
+                                    "Bluetooth adapter powered off".into(),
+                                ));
+                        } else if !a.discoverable && a.pairable && !protect_pairing {
                             self.pending_clear_pairable = true;
                         }
                     }
@@ -1817,7 +1961,7 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                     .is_empty();
                 self.agent_registered = false;
                 self.pending_async_calls.clear();
-                self.pending_close_pairing = false;
+                self.discoverable_grace_until = None;
                 if !online {
                     self.adapter = None;
                     self.devices.clear();
@@ -1837,7 +1981,7 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                         if self.adapter.is_none()
                             || self.adapter.as_ref().is_some_and(|a| a.path == path) =>
                     {
-                        self.apply_adapter_props(path, props);
+                        self.apply_adapter_props(path, props, false);
                     }
                     BLUEZ_IFACE_DEVICE => self.apply_device_props(path, props, live),
                     _ => {}
@@ -1846,7 +1990,12 @@ impl<T: DbusTransport> BluezDbusClient<T> {
         }
     }
 
-    fn apply_adapter_props(&mut self, path: &str, props: &[(DbusValue, DbusValue)]) {
+    fn apply_adapter_props(
+        &mut self,
+        path: &str,
+        props: &[(DbusValue, DbusValue)],
+        protect_pairing: bool,
+    ) {
         let a = self.adapter.get_or_insert_with(|| BluezAdapterInfo {
             path: path.into(),
             address: String::new(),
@@ -1872,21 +2021,27 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                 }
                 Some("Powered") => {
                     if let Some(b) = v.as_bool() {
-                        a.powered = b;
+                        if b || !protect_pairing {
+                            a.powered = b;
+                        }
                     }
                 }
                 Some("Discoverable") => {
                     if let Some(b) = v.as_bool() {
-                        a.discoverable = b;
                         if b {
+                            a.discoverable = true;
                             self.discoverable_retry_at = None;
                             self.discoverable_retries_used = 0;
+                        } else if !protect_pairing {
+                            a.discoverable = false;
                         }
                     }
                 }
                 Some("Pairable") => {
                     if let Some(b) = v.as_bool() {
-                        a.pairable = b;
+                        if b || !protect_pairing {
+                            a.pairable = b;
+                        }
                     }
                 }
                 _ => {}
@@ -1985,9 +2140,9 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             if !trusted_now {
                 self.pending_trust_paths.push_back(path.into());
             }
-            if self.desired_discoverable {
-                self.pending_close_pairing = true;
-            }
+            // Do NOT prematurely slam Discoverable=false / Pairable=false on bare `Bonded=true`
+            // before iAP2/CarPlay connects — the Guest closes the pairing window via
+            // `CmdBtCancelPairing` once handoff completes (or the 120 s timer expires).
         }
         if conn_changed && is_valid_bt_mac(&addr) {
             self.pending_events
@@ -2000,16 +2155,22 @@ impl<T: DbusTransport> BluezDbusClient<T> {
 
     fn emit_adapter_state_if_changed(&mut self) {
         if let Some(ref a) = self.adapter {
-            // Suppress transient discoverable=false while a 5x 500 ms WL1285Q retry is pending
-            // or while poll() is about to clear Pairable=false right after Discoverable expiry.
-            if self.pending_clear_pairable
-                || (self.desired_discoverable
-                    && self.discoverable_retry_at.is_some()
-                    && !a.discoverable)
+            // Suppress transient discoverable=false while bounded WL1285Q retries / start grace
+            // are active or while poll() is about to clear Pairable=false after expiry.
+            let protect_pairing = self.desired_discoverable
+                && (self.discoverable_retry_at.is_some()
+                    || self
+                        .discoverable_grace_until
+                        .is_some_and(|until| Instant::now() < until));
+            if self.pending_clear_pairable || (protect_pairing && (!a.discoverable || !a.pairable))
             {
                 return;
             }
-            let state = (a.discoverable, a.pairable);
+            let state = if a.powered {
+                (a.discoverable, a.pairable)
+            } else {
+                (false, false)
+            };
             if self.last_emitted_adapter_state != Some(state) {
                 self.last_emitted_adapter_state = Some(state);
                 self.pending_events
@@ -2093,8 +2254,12 @@ mod tests {
         agent: Option<(String, String)>,
         default_agent: Option<String>,
         devices: BTreeMap<String, BluezDeviceInfo>,
+        no_adapter: bool,
+        fail_powered_busy_times: u32,
+        fail_pairable_times: u32,
         fail_discoverable_times: u32,
         fail_connect: bool,
+        connect_already_connected: bool,
         agent_replies: Vec<u32>,
         trust_set_calls: u32,
     }
@@ -2117,8 +2282,12 @@ mod tests {
                 agent: None,
                 default_agent: None,
                 devices: initial.into_iter().map(|d| (d.path.clone(), d)).collect(),
+                no_adapter: false,
+                fail_powered_busy_times: 0,
+                fail_pairable_times: 0,
                 fail_discoverable_times: 0,
                 fail_connect: false,
+                connect_already_connected: false,
                 agent_replies: Vec::new(),
                 trust_set_calls: 0,
             }
@@ -2172,6 +2341,9 @@ mod tests {
         }
 
         fn managed_objects(&self) -> DbusValue {
+            if self.no_adapter {
+                return DbusValue::Dict("o".into(), "a{sa{sv}}".into(), vec![]);
+            }
             let mut objs = vec![obj_entry(
                 "/org/bluez/hci0",
                 BLUEZ_IFACE_ADAPTER,
@@ -2242,9 +2414,33 @@ mod tests {
                         let val = &msg.body[2];
                         if ti == BLUEZ_IFACE_ADAPTER {
                             match prop {
-                                "Powered" => self.powered = val.as_bool().unwrap(),
+                                "Powered" => {
+                                    let want = val.as_bool().unwrap();
+                                    if want && self.fail_powered_busy_times > 0 {
+                                        self.fail_powered_busy_times -= 1;
+                                        self.reply(
+                                            msg.serial,
+                                            Some("org.bluez.Error.Busy"),
+                                            vec![DbusValue::String("".into())],
+                                        );
+                                        continue;
+                                    }
+                                    self.powered = want;
+                                }
                                 "Alias" => self.alias = val.as_str().unwrap().into(),
-                                "Pairable" => self.pairable = val.as_bool().unwrap(),
+                                "Pairable" => {
+                                    let want = val.as_bool().unwrap();
+                                    if want && self.fail_pairable_times > 0 {
+                                        self.fail_pairable_times -= 1;
+                                        self.reply(
+                                            msg.serial,
+                                            Some("org.bluez.Error.Busy"),
+                                            vec![DbusValue::String("Adapter busy".into())],
+                                        );
+                                        continue;
+                                    }
+                                    self.pairable = want;
+                                }
                                 "PairableTimeout" => {
                                     self.pairable_timeout = val.as_u32().unwrap();
                                 }
@@ -2317,6 +2513,14 @@ mod tests {
                     }
                     (BLUEZ_IFACE_DEVICE, "Connect") | (BLUEZ_IFACE_DEVICE, "Disconnect") => {
                         let conn = member == "Connect";
+                        if conn && self.connect_already_connected {
+                            self.reply(
+                                msg.serial,
+                                Some("org.bluez.Error.AlreadyConnected"),
+                                vec![DbusValue::String("Already Connected".into())],
+                            );
+                            continue;
+                        }
                         if conn && self.fail_connect {
                             self.reply(
                                 msg.serial,
@@ -2536,8 +2740,10 @@ mod tests {
         client.discoverable_retry_at = Instant::now().checked_sub(Duration::from_millis(1));
         let _ = client.poll().unwrap();
         assert!(client.transport.discoverable && client.transport.discoverable_timeout == 120);
-        // Simulate BlueZ DiscoverableTimeout expiring while Pairable is still true:
+        // Advance past post-start stale-signal grace window before simulating BlueZ's
+        // 120 s DiscoverableTimeout expiry while Pairable is still true:
         // poll() must clear Pairable=false and emit atomic (false, false) without leaking Pairable=true!
+        client.discoverable_grace_until = Instant::now().checked_sub(Duration::from_millis(1));
         client.transport_mut().discoverable = false;
         client.transport_mut().emit_signal(
             "/org/bluez/hci0",
@@ -2813,35 +3019,34 @@ mod tests {
             "newly bonded phone must be trusted immediately"
         );
         assert!(
-            !client.transport.discoverable && !client.transport.pairable,
-            "active pairing window must auto-close immediately on Bonded=true"
+            client.transport.discoverable && client.transport.pairable,
+            "bare Bonded=true must NOT prematurely slam Discoverable=false before iAP2/CarPlay connects"
         );
-        let idx_devs = pair_evs
-            .iter()
-            .position(|e| {
+        assert!(
+            pair_evs.iter().any(|e| {
                 matches!(
                     e,
                     BluezDbusEvent::PairedDevicesChanged(devs)
                         if devs.iter().any(|d| d.address == "02:00:00:00:00:17")
                 )
-            })
-            .expect("PairedDevicesChanged with new phone");
-        let idx_closed = pair_evs
-            .iter()
-            .position(|e| {
-                matches!(
-                    e,
-                    BluezDbusEvent::AdapterStateChanged {
-                        discoverable: false,
-                        pairable: false,
-                    }
-                )
-            })
-            .expect("AdapterStateChanged(false, false) emitted on auto-close");
-        assert!(
-            idx_devs < idx_closed,
-            "PairedDevicesChanged must precede AdapterStateChanged(false, false): {pair_evs:?}"
+            }),
+            "PairedDevicesChanged must be emitted immediately on Bonded=true: {pair_evs:?}"
         );
+        assert!(
+            !pair_evs.contains(&BluezDbusEvent::AdapterStateChanged {
+                discoverable: false,
+                pairable: false,
+            }),
+            "must not emit closed AdapterStateChanged on bare Bonded=true: {pair_evs:?}"
+        );
+        // Explicit Guest cancel after handoff closes Discoverable/Pairable cleanly.
+        client.set_discoverable(false, 0).unwrap();
+        let close_evs = client.poll().unwrap();
+        assert!(!client.transport.discoverable && !client.transport.pairable);
+        assert!(close_evs.contains(&BluezDbusEvent::AdapterStateChanged {
+            discoverable: false,
+            pairable: false,
+        }));
 
         // Late BlueZ reverse-SDP PropertiesChanged("Paired": true) must be a clean no-op
         // (zero duplicate Trusted=true RPCs and zero duplicate events).
@@ -3279,11 +3484,7 @@ mod tests {
                         if devs.iter().any(|d| d.address == "02:00:00:00:00:17")
                 )
             });
-            let has_closed = all_evs.contains(&BluezDbusEvent::AdapterStateChanged {
-                discoverable: false,
-                pairable: false,
-            });
-            if has_dev && has_closed {
+            if has_dev {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -3311,16 +3512,190 @@ mod tests {
             "trusted={trusted} calls={trust_calls}"
         );
         assert!(
-            !discoverable && !pairable,
-            "pairing window must auto-close: discoverable={discoverable} pairable={pairable}"
+            discoverable && pairable,
+            "bare Bonded=true must keep pairing open until Guest cancels: discoverable={discoverable} pairable={pairable}"
         );
-        assert!(all_evs.contains(&BluezDbusEvent::AdapterStateChanged {
-            discoverable: false,
-            pairable: false,
-        }));
+        assert!(
+            !all_evs.contains(&BluezDbusEvent::AdapterStateChanged {
+                discoverable: false,
+                pairable: false,
+            }),
+            "must not auto-close on bare Bonded=true: {all_evs:?}"
+        );
         assert!(
             late_evs.is_empty(),
             "late Paired=true emitted duplicates: {late_evs:?}"
+        );
+    }
+
+    #[test]
+    fn dbus_bootstrap_retries_transient_busy_on_powered_cleanly() {
+        let mut mock = MockDbusTransport::new(vec![]);
+        mock.fail_powered_busy_times = 2;
+        let mut client = BluezDbusClient::from_transport(mock, 0).unwrap();
+        assert!(
+            client.bootstrap_bluez("Mazda Greenlight").unwrap(),
+            "bootstrap must retry transient org.bluez.Error.Busy on Powered=true cleanly"
+        );
+        assert!(client.transport.powered);
+        assert_eq!(client.transport.alias, "Mazda Greenlight");
+        assert!(!client.transport.discoverable && !client.transport.pairable);
+    }
+
+    #[test]
+    fn dbus_set_discoverable_asserts_powered_and_ignores_stale_discoverable_false_during_grace() {
+        let mut client =
+            BluezDbusClient::from_transport(MockDbusTransport::new(vec![]), 0).unwrap();
+        assert!(client.bootstrap_bluez("Mazda Greenlight").unwrap());
+        let _ = client.poll().unwrap();
+
+        // Simulate adapter powered off externally before StartPairing.
+        client.transport_mut().powered = false;
+        if let Some(ref mut a) = client.adapter {
+            a.powered = false;
+        }
+        let gen_before = client.pairing_cmd_gen();
+        client.set_discoverable(true, 120).unwrap();
+        assert_eq!(client.pairing_cmd_gen(), gen_before + 1);
+        assert!(
+            client.transport.powered && client.transport.pairable && client.transport.discoverable,
+            "set_discoverable(true) must assert Powered=true -> Pairable=true -> Discoverable=true"
+        );
+        let confirm_evs = client.poll().unwrap();
+        assert!(confirm_evs.contains(&BluezDbusEvent::AdapterStateChanged {
+            discoverable: true,
+            pairable: true,
+        }));
+
+        // Inject a stale pre-command PropertiesChanged(Discoverable=false) (e.g. from ClearAll)
+        // immediately after StartPairing: MUST NOT trip pending_clear_pairable or kill pairing!
+        client.transport_mut().emit_signal(
+            "/org/bluez/hci0",
+            DBUS_IFACE_PROPS,
+            "PropertiesChanged",
+            vec![
+                DbusValue::String(BLUEZ_IFACE_ADAPTER.into()),
+                dict_sv(vec![pv("Discoverable", DbusValue::Bool(false))]),
+                DbusValue::Array("s".into(), vec![]),
+            ],
+        );
+        let stale_evs = client.poll().unwrap();
+        assert!(
+            client.transport.discoverable && client.transport.pairable,
+            "stale Discoverable=false during grace must NOT clear Pairable or kill pairing"
+        );
+        assert!(
+            !stale_evs.contains(&BluezDbusEvent::AdapterStateChanged {
+                discoverable: false,
+                pairable: false,
+            }),
+            "stale signal must not emit closed adapter state: {stale_evs:?}"
+        );
+    }
+
+    #[test]
+    fn dbus_set_discoverable_exhausted_retries_and_missing_adapter_emit_fault() {
+        // Case A: Discoverable=true fails persistently -> retries bounded then emits DiscoverableFailed.
+        let mut mock = MockDbusTransport::new(vec![]);
+        mock.fail_discoverable_times = 10;
+        let mut client = BluezDbusClient::from_transport(mock, 0).unwrap();
+        assert!(client.bootstrap_bluez("Mazda Greenlight").unwrap());
+        let _ = client.poll().unwrap();
+
+        client.set_discoverable(true, 120).unwrap();
+        let mut all_evs = client.poll().unwrap();
+        for _ in 0..DISCOVERABLE_MAX_RETRIES {
+            client.discoverable_retry_at = Instant::now().checked_sub(Duration::from_millis(1));
+            all_evs.extend(client.poll().unwrap());
+        }
+        assert!(
+            !all_evs.contains(&BluezDbusEvent::AdapterStateChanged {
+                discoverable: true,
+                pairable: true,
+            }),
+            "must NEVER emit confirmed discoverable=true when BlueZ fails"
+        );
+        assert!(
+            all_evs
+                .iter()
+                .any(|e| matches!(e, BluezDbusEvent::DiscoverableFailed(_))),
+            "must emit DiscoverableFailed after bounded retries: {all_evs:?}"
+        );
+        assert!(!client.transport.pairable && !client.transport.discoverable);
+
+        // Case B: Missing adapter (`hci0` never appeared, exact Walk-Up #4 boot-002) -> emits DiscoverableFailed.
+        let mut no_hci = MockDbusTransport::new(vec![]);
+        no_hci.no_adapter = true;
+        let mut client2 = BluezDbusClient::from_transport(no_hci, 0).unwrap();
+        assert!(!client2.bootstrap_bluez("Mazda Greenlight").unwrap());
+        client2.set_discoverable(true, 120).unwrap();
+        let mut no_hci_evs = client2.poll().unwrap();
+        for _ in 0..DISCOVERABLE_MAX_RETRIES {
+            client2.discoverable_retry_at = Instant::now().checked_sub(Duration::from_millis(1));
+            no_hci_evs.extend(client2.poll().unwrap());
+        }
+        assert!(
+            no_hci_evs
+                .iter()
+                .any(|e| matches!(e, BluezDbusEvent::DiscoverableFailed(r) if r.contains("no bluez adapter"))),
+            "missing hci0 must emit DiscoverableFailed: {no_hci_evs:?}"
+        );
+    }
+
+    #[test]
+    fn dbus_same_phone_repair_agent_authorized_and_already_connected_handling() {
+        let existing = dev_info("02:00:00:00:00:55", "Test Phone", true, false);
+        let mut client =
+            BluezDbusClient::from_transport(MockDbusTransport::new(vec![existing.clone()]), 0)
+                .unwrap();
+        assert!(client.bootstrap_bluez("Mazda Greenlight").unwrap());
+        let _ = client.poll().unwrap();
+
+        client.set_discoverable(true, 120).unwrap();
+        let _ = client.poll().unwrap();
+
+        // Same-phone re-pairing via JustWorksRepairing invokes Agent1.RequestConfirmation on an
+        // ALREADY-known MAC -> emits AgentAuthorized, trusts device, keeps pairing open.
+        let auth_serial = client.transport_mut().invoke_agent(
+            "RequestConfirmation",
+            vec![
+                DbusValue::ObjectPath(existing.path.clone()),
+                DbusValue::Uint32(123456),
+            ],
+        );
+        let auth_evs = client.poll().unwrap();
+        assert!(client.transport.agent_replies.contains(&auth_serial));
+        assert!(client.transport.devices[&existing.path].trusted);
+        assert!(auth_evs.contains(&BluezDbusEvent::AgentAuthorized {
+            device_path: existing.path.clone(),
+            uuid: None,
+        }));
+        assert!(
+            client.transport.discoverable && client.transport.pairable,
+            "same-phone re-pair auth must keep Discoverable/Pairable open until Guest closes"
+        );
+        assert_eq!(
+            client.device_name_for_path(&existing.path),
+            Some("Test Phone")
+        );
+
+        // Async Connect returning org.bluez.Error.AlreadyConnected must report connected=true
+        // (NEVER DeviceConnectFailed -> connected=false!).
+        client.transport_mut().connect_already_connected = true;
+        client.connect_device("02:00:00:00:00:55").unwrap();
+        let already_evs = client.poll().unwrap();
+        assert!(
+            already_evs.contains(&BluezDbusEvent::DeviceConnectedChanged {
+                address: "02:00:00:00:00:55".into(),
+                connected: true,
+            }),
+            "AlreadyConnected must emit DeviceConnectedChanged(true): {already_evs:?}"
+        );
+        assert!(
+            !already_evs
+                .iter()
+                .any(|e| matches!(e, BluezDbusEvent::DeviceConnectFailed { .. })),
+            "AlreadyConnected must NEVER emit DeviceConnectFailed: {already_evs:?}"
         );
     }
 }

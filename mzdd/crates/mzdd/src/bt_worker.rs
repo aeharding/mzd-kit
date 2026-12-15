@@ -294,8 +294,8 @@ pub fn export_bt_adapter_name_atomic(path: &Path, adapter_name: &str) -> std::io
 #[cfg(target_os = "linux")]
 pub mod linux {
     use crate::bluez_dbus::{
-        is_valid_bt_mac, BluezDbusClient, BluezDbusEvent, DbusError, UnixDbusTransport,
-        DBUS_SYSTEM_SOCKET_PATHS,
+        is_valid_bt_mac, mac_from_device_path, BluezDbusClient, BluezDbusEvent, DbusError,
+        UnixDbusTransport, DBUS_SYSTEM_SOCKET_PATHS,
     };
     use mzdd_core::engine::{BtBackendUpdate, BtHwCommand};
     use std::io;
@@ -307,6 +307,10 @@ pub mod linux {
     use std::time::{Duration, Instant};
 
     const BT_UNAVAILABLE_FAULT: &str = "Bluetooth D-Bus service unavailable";
+    const BT_ADAPTER_UNAVAILABLE_FAULT: &str = "Bluetooth adapter (hci0) unavailable";
+    const BT_ADAPTER_NOT_READY_FAULT: &str = "Bluetooth adapter not ready";
+    const PAIRING_BOOTSTRAP_WAIT_MAX: Duration = Duration::from_millis(2_500);
+    const CPRXD_CONTROL_SOCK: &str = "/run/cprxd/control.sock";
     const BLUEZ_PERSIST_DIR: &str = "/var/lib/bluetooth";
 
     /// Non-blocking handle for sending [`BtHwCommand`]s to the background BlueZ 5 D-Bus worker.
@@ -370,6 +374,7 @@ pub mod linux {
         desired_discoverable: bool,
         desired_pairable: bool,
         desired_timeout_s: u16,
+        pairing_start_requested_at: Option<Instant>,
         pending_connect_addr: Option<String>,
         last_unavail_notice_at: Option<Instant>,
         last_bootstrap_warn_at: Option<Instant>,
@@ -398,6 +403,7 @@ pub mod linux {
                 desired_discoverable: false,
                 desired_pairable: false,
                 desired_timeout_s: 120,
+                pairing_start_requested_at: None,
                 pending_connect_addr: None,
                 last_unavail_notice_at: None,
                 last_bootstrap_warn_at: None,
@@ -477,6 +483,9 @@ pub mod linux {
                         discoverable,
                         pairable,
                     } => {
+                        if discoverable && pairable {
+                            self.pairing_start_requested_at = None;
+                        }
                         self.desired_discoverable = discoverable;
                         self.desired_pairable = pairable;
                         self.emit(BtBackendUpdate::AdapterState {
@@ -500,15 +509,29 @@ pub mod linux {
                         });
                     }
                     BluezDbusEvent::DiscoverableFailed(reason) => {
+                        self.pairing_start_requested_at = None;
                         self.desired_discoverable = false;
                         self.desired_pairable = false;
+                        self.emit(BtBackendUpdate::Fault(Some(reason)));
                         self.emit(BtBackendUpdate::AdapterState {
                             discoverable: false,
                             pairable: false,
                         });
-                        self.emit(BtBackendUpdate::Fault(Some(reason)));
                     }
-                    BluezDbusEvent::AgentAuthorized { .. } => {}
+                    BluezDbusEvent::AgentAuthorized { device_path, .. } => {
+                        if self.bootstrapped {
+                            self.sync_bluez_persist_now("agent_authorized");
+                        }
+                        if let Some(address) = mac_from_device_path(&device_path) {
+                            let name = self
+                                .client
+                                .as_ref()
+                                .and_then(|c| c.device_name_for_path(&device_path))
+                                .unwrap_or("Bluetooth Device")
+                                .to_string();
+                            self.emit(BtBackendUpdate::DeviceAuthorized { address, name });
+                        }
+                    }
                     BluezDbusEvent::AgentCancelled => {
                         self.emit(BtBackendUpdate::SspCancelled);
                     }
@@ -579,15 +602,21 @@ pub mod linux {
                             self.call_client("bootstrap_start_pairing", |c| {
                                 c.set_discoverable(true, timeout_s)
                             });
+                            self.poll_bus();
                         } else if self.desired_pairable {
                             self.call_client("bootstrap_pairable", |c| c.set_pairable(true));
                         }
                         if let Some(addr) = self.pending_connect_addr.take() {
-                            self.call_client("bootstrap_connect", |c| c.connect_device(&addr));
+                            self.handle_connect_cmd(addr);
                         }
                     }
                     Ok(false) => {
-                        self.next_bootstrap_at = now + Duration::from_millis(250);
+                        let retry_ms = if self.pairing_start_requested_at.is_some() {
+                            150
+                        } else {
+                            250
+                        };
+                        self.next_bootstrap_at = now + Duration::from_millis(retry_ms);
                     }
                     Err(e) if e.is_transport_fatal() => self.on_err("bootstrap", e),
                     Err(e) => {
@@ -596,6 +625,8 @@ pub mod linux {
                             DbusError::Remote { name, .. }
                                 if name == "org.freedesktop.DBus.Error.ServiceUnknown"
                                     || name == "org.freedesktop.DBus.Error.NameHasNoOwner"
+                                    || name == "org.bluez.Error.Busy"
+                                    || name == "org.bluez.Error.InProgress"
                                     || name.starts_with("org.freedesktop.DBus.Error.Spawn.")
                         );
                         if !expected_boot_wait
@@ -606,7 +637,12 @@ pub mod linux {
                             self.last_bootstrap_warn_at = Some(now);
                             eprintln!("mzdd: bluez bootstrap warn: {e}");
                         }
-                        self.next_bootstrap_at = now + Duration::from_millis(250);
+                        let retry_ms = if self.pairing_start_requested_at.is_some() {
+                            150
+                        } else {
+                            250
+                        };
+                        self.next_bootstrap_at = now + Duration::from_millis(retry_ms);
                     }
                 }
             }
@@ -628,6 +664,51 @@ pub mod linux {
             }
         }
 
+        fn check_pending_pairing_timeout(&mut self, now: Instant) {
+            let Some(t0) = self.pairing_start_requested_at else {
+                return;
+            };
+            if self.bootstrapped || now.saturating_duration_since(t0) < PAIRING_BOOTSTRAP_WAIT_MAX {
+                return;
+            }
+            self.pairing_start_requested_at = None;
+            self.desired_discoverable = false;
+            self.desired_pairable = false;
+            let reason = if self.client.is_none() {
+                BT_UNAVAILABLE_FAULT
+            } else if self.client.as_ref().and_then(|c| c.adapter()).is_none() {
+                BT_ADAPTER_UNAVAILABLE_FAULT
+            } else {
+                BT_ADAPTER_NOT_READY_FAULT
+            };
+            eprintln!(
+                "mzdd: bluez start pairing failed after {}ms: {reason}",
+                now.saturating_duration_since(t0).as_millis()
+            );
+            self.emit(BtBackendUpdate::Fault(Some(reason.to_string())));
+        }
+
+        fn handle_connect_cmd(&mut self, address: String) {
+            // When `cprxd` owns Wireless CarPlay iAP2 RFCOMM (`ConnectProfile(IAP2_PHONE_UUID)`),
+            // never issue a competing generic `Device1.Connect()` from `mzdd`.
+            if Path::new(CPRXD_CONTROL_SOCK).exists() {
+                let connected = self
+                    .client
+                    .as_ref()
+                    .is_some_and(|c| c.is_device_connected(&address));
+                eprintln!(
+                    "mzdd: bluez skipping generic Device1.Connect({address}) while cprxd owns profile connect (connected={connected})"
+                );
+                self.emit(BtBackendUpdate::DeviceConnected { address, connected });
+                return;
+            }
+            if self.bootstrapped && self.client.is_some() {
+                self.call_client("connect", |c| c.connect_device(&address));
+            } else {
+                self.pending_connect_addr = Some(address);
+            }
+        }
+
         fn handle_cmd(&mut self, cmd: BtHwCommand) {
             match cmd {
                 BtHwCommand::StartPairing { timeout_s } => {
@@ -637,6 +718,7 @@ pub mod linux {
                     self.desired_discoverable = true;
                     self.desired_pairable = true;
                     self.desired_timeout_s = timeout_s;
+                    self.pairing_start_requested_at = Some(Instant::now());
                     if self.client.is_none() && !dbus_socket_present() && !dbus_daemon_installed() {
                         let should_emit = self
                             .last_unavail_notice_at
@@ -645,25 +727,35 @@ pub mod linux {
                             self.last_unavail_notice_at = Some(Instant::now());
                             eprintln!("mzdd: bluez unavailable (no system_bus_socket/dbus-daemon)");
                         }
+                        self.pairing_start_requested_at = None;
                         self.desired_discoverable = false;
                         self.desired_pairable = false;
+                        self.emit(BtBackendUpdate::Fault(Some(
+                            BT_UNAVAILABLE_FAULT.to_string(),
+                        )));
                         self.emit(BtBackendUpdate::AdapterState {
                             discoverable: false,
                             pairable: false,
                         });
-                        self.emit(BtBackendUpdate::Fault(Some(
-                            BT_UNAVAILABLE_FAULT.to_string(),
-                        )));
                         return;
                     }
                     eprintln!("mzdd: bluez start pairing timeout_s={timeout_s}");
-                    self.call_client("start_pairing", |c| c.set_discoverable(true, timeout_s));
+                    if self.bootstrapped && self.client.is_some() {
+                        self.call_client("start_pairing", |c| c.set_discoverable(true, timeout_s));
+                        self.poll_bus();
+                    } else {
+                        let now = Instant::now();
+                        self.next_connect_at = now;
+                        self.next_bootstrap_at = now;
+                    }
                 }
                 BtHwCommand::CancelPairing => {
                     eprintln!("mzdd: bluez cancel pairing");
+                    self.pairing_start_requested_at = None;
                     self.desired_discoverable = false;
                     self.desired_pairable = false;
                     self.call_client("cancel_pairing", |c| c.set_discoverable(false, 0));
+                    self.poll_bus();
                 }
                 BtHwCommand::RespondSsp { address, accepted } => {
                     if accepted && is_valid_bt_mac(&address) {
@@ -677,11 +769,7 @@ pub mod linux {
                     if !is_valid_bt_mac(&address) {
                         return;
                     }
-                    if self.bootstrapped && self.client.is_some() {
-                        self.call_client("connect", |c| c.connect_device(&address));
-                    } else {
-                        self.pending_connect_addr = Some(address);
-                    }
+                    self.handle_connect_cmd(address);
                 }
                 BtHwCommand::Disconnect { address } => {
                     self.clear_pending_connect(&address);
@@ -700,6 +788,7 @@ pub mod linux {
                 }
                 BtHwCommand::ClearAll => {
                     eprintln!("mzdd: bluez clear all paired devices");
+                    self.pairing_start_requested_at = None;
                     self.desired_discoverable = false;
                     self.desired_pairable = false;
                     self.pending_connect_addr = None;
@@ -719,9 +808,11 @@ pub mod linux {
 
         fn run(mut self) {
             while !self.stop.load(Ordering::Relaxed) {
-                self.connect_and_bootstrap(Instant::now());
+                let now = Instant::now();
+                self.connect_and_bootstrap(now);
                 self.poll_bus();
-                let wait = if self.client.is_some() {
+                self.check_pending_pairing_timeout(Instant::now());
+                let wait = if self.client.is_some() || self.pairing_start_requested_at.is_some() {
                     Duration::from_millis(25)
                 } else {
                     Duration::from_millis(200)

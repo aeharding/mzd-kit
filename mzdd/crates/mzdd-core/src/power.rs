@@ -22,8 +22,8 @@ pub const LOW_BATTERY_DEBOUNCE_SAMPLES: u8 = 2;
 /// Conservative ACC-OFF power-hold ceiling (`45 s`) when calibrated ATOD telemetry has not been
 /// observed (strictly inside Mazda Gen-1's `53 s` VIP hardware power-cut ceiling).
 pub const UNCALIBRATED_POWER_HOLD_MS: u64 = PROTO_UNCALIBRATED_POWER_HOLD_MS as u64;
-/// Minimum safe battery voltage (`11.8 V`) required for flash-writing lifecycle interlocks.
-pub const MIN_SAFE_BATTERY_MV: u16 = 11_800;
+/// Minimum safe battery voltage (`11.0 V`) required for flash-writing lifecycle interlocks.
+pub const MIN_SAFE_BATTERY_MV: u16 = 11_000;
 pub const VIP_ALIVE_MAX_AGE_MS: u64 = 5_000;
 pub const BATTERY_MAX_AGE_MS: u64 = BATTERY_FRESH_TTL_MS as u64;
 
@@ -327,7 +327,7 @@ impl PowerSupervisor {
             return Vec::new();
         }
         if let Some(mv) = self.battery_mv {
-            if mv < MIN_SAFE_BATTERY_MV {
+            if mv < LOW_BATTERY_CUTOFF_MV {
                 return Vec::new();
             }
         }
@@ -573,7 +573,7 @@ impl PowerSupervisor {
                 .prewake_timeout_ms
                 .min(u64::from(MAX_POWER_HOLD_MS))
                 .min(u64::from(VIP_POWER_CUT_CEILING_MS));
-            let low_batt = self.battery_mv.is_some_and(|mv| mv < MIN_SAFE_BATTERY_MV);
+            let low_batt = self.battery_mv.is_some_and(|mv| mv < LOW_BATTERY_CUTOFF_MV);
             let expired = self
                 .prewake_since_ms
                 .is_some_and(|t0| now_ms.saturating_sub(t0) >= cap);
@@ -868,7 +868,7 @@ pub const fn evaluate_lifecycle_interlock(
 /// Fail-closed interlock for non-flash-writing Live-USB kexec (`CmdUsbUpdate { mode: Try }`).
 ///
 /// Requires stationary (`0 km/h`), `ACC ON`, live VIP link, and non-Reverse, without requiring
-/// `>= 11.8 V` flash voltage or an internal `/lib/stock/ffx00-stock.bin` backup.
+/// `>= 11.0 V` flash voltage or an internal `/lib/stock/ffx00-stock.bin` backup.
 pub const fn evaluate_usb_try_interlock(inp: InterlockInputs) -> InterlockBlock {
     if inp.reverse_active {
         return InterlockBlock::Reverse;
@@ -945,7 +945,7 @@ mod tests {
         assert_eq!(
             evaluate_usb_try_interlock(no_backup),
             InterlockBlock::None,
-            "Try Live must not require internal stock backup or 11.8V flash gate"
+            "Try Live must not require internal stock backup or 11.0V flash gate"
         );
 
         // Early-boot Back hold trigger: fail-closed in Reverse/motion, ignores brief taps,
@@ -1027,5 +1027,31 @@ mod tests {
         assert_eq!(p.ignition, IgnitionState::Run);
         assert!(!p.quiescing);
         assert!(wake.contains(&PowerAction::SetPowerHold(true)));
+    }
+
+    #[test]
+    fn flash_battery_guard_is_11v_while_acc_off_cutoffs_stay_unchanged() {
+        assert_eq!(MIN_SAFE_BATTERY_MV, 11_000);
+        assert_eq!(LOW_BATTERY_CUTOFF_MV, 11_900);
+        assert_eq!(CRITICAL_BATTERY_MV, 11_500);
+
+        let mut p = PowerSupervisor::new(PowerConfig::default());
+        assert!(!p.is_battery_fresh_and_safe(1_000));
+
+        assert_eq!(p.on_battery_mv(10_999, 1_000), Some(10_999));
+        assert!(
+            !p.is_battery_fresh_and_safe(1_000),
+            "10.999 V must stay fail-closed below 11.0 V flash guard"
+        );
+
+        assert_eq!(p.on_battery_mv(11_000, 2_000), Some(11_000));
+        assert!(
+            p.is_battery_fresh_and_safe(2_000),
+            "11.0 V must satisfy flash-writing lifecycle interlock"
+        );
+        assert!(
+            !p.is_battery_fresh_and_safe(2_000 + BATTERY_MAX_AGE_MS + 1),
+            "stale 11.0 V reading must fail closed"
+        );
     }
 }
