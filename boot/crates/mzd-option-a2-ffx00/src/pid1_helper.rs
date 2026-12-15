@@ -1997,19 +1997,15 @@ pub(crate) mod linux_sys {
 
     pub(crate) fn umount_path(target: &str) {
         let path = Path::new(target);
-        if let Err(err) = mzd_boot_menu::hw_linux::umount2_rcu_safe(path, 0) {
-            if !matches!(err.raw_os_error(), Some(ENOENT_ERRNO | EINVAL_ERRNO)) {
-                if let Err(det_err) = mzd_boot_menu::hw_linux::umount2_rcu_safe(
-                    path,
-                    mzd_boot_menu::hw_linux::MNT_DETACH,
-                ) {
-                    if !matches!(det_err.raw_os_error(), Some(ENOENT_ERRNO | EINVAL_ERRNO)) {
-                        eprintln!(
-                            "GL_FLASH_HELPER_UMOUNT_WARN: umount({target}) failed: {err}; MNT_DETACH failed: {det_err}"
-                        );
-                    }
-                }
-            }
+        if let Err(err) = mzd_boot_menu::hw_linux::umount2_rcu_safe(path, 0)
+            && !matches!(err.raw_os_error(), Some(ENOENT_ERRNO | EINVAL_ERRNO))
+            && let Err(det_err) =
+                mzd_boot_menu::hw_linux::umount2_rcu_safe(path, mzd_boot_menu::hw_linux::MNT_DETACH)
+            && !matches!(det_err.raw_os_error(), Some(ENOENT_ERRNO | EINVAL_ERRNO))
+        {
+            eprintln!(
+                "GL_FLASH_HELPER_UMOUNT_WARN: umount({target}) failed: {err}; MNT_DETACH failed: {det_err}"
+            );
         }
     }
 
