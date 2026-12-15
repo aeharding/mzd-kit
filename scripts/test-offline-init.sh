@@ -4616,6 +4616,148 @@ else
     fail "Stage 1 fast init (21f-6): hostapd/wifi-channel atomic ordering check failed (wch=${INIT_WCH_LN} hap=${INIT_HAP_LN})"
 fi
 
+# 21f-7 (P2-2): --emit-slot-initramfs MUST reject any firmware symlink escaping lib/firmware/
+printf 'BT_INIT_DATA' > "${SI_EMIT}/fw/ti-connectivity/TI128x_INIT.bts"
+rm -f "${SI_EMIT}/fw/vpu_fw_imx6q.bin"
+ln -s "../../bin/busybox" "${SI_EMIT}/fw/vpu_fw_imx6q.bin"
+SI_ESC_OUT=$("${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    --emit-slot-initramfs "${SI_EMIT}/slot-initramfs-esc.cpio.gz" \
+    --busybox-bin "${SI_EMIT}/busybox-static-arm" \
+    --firmware-dir "${SI_EMIT}/fw" 2>&1) || SI_ESC_RC=$?
+if [ "${SI_ESC_RC:-0}" -ne 0 ] && printf '%s\n' "$SI_ESC_OUT" | grep -Fq "firmware symlink escapes lib/firmware/"; then
+    pass "Stage 1 slot-initramfs (21f-7 P2-2): rejects firmware symlink escaping lib/firmware/ (../../bin/busybox)"
+else
+    fail "Stage 1 slot-initramfs (21f-7 P2-2): failed to reject escaping firmware symlink (rc=${SI_ESC_RC:-0} out='${SI_ESC_OUT}')"
+fi
+
+# 21f-8 (W7B): slot-init mounts p4 strictly RO (zero RW mount) and keeps p4-root mounted across switch_root
+SI_UMOUNT_P4_CNT=$(grep -Fc 'umount "$S1_P4_MNT"' "${INIT_DIR}/slot-init" || true)
+if grep -Fq 'mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev "$S1_DATA_DEV" "$S1_P4_MNT"' "${INIT_DIR}/slot-init" \
+    && ! grep -Fq 'mount -t ext4 -o rw,' "${INIT_DIR}/slot-init" \
+    && ! grep -Fq 'S1_MOUNTED_RW' "${INIT_DIR}/slot-init" \
+    && grep -Fq 'mount -o remount,ro,bind,noatime,nodiratime,nosuid,nodev /newroot' "${INIT_DIR}/slot-init" \
+    && [ "${SI_UMOUNT_P4_CNT:-0}" -eq 1 ]; then
+    pass "Stage 1 slot-init (21f-8 W7B): mounts p4 strictly RO with noatime,nodiratime and preserves p4-root across switch_root"
+else
+    fail "Stage 1 slot-init (21f-8 W7B): RO p4 handoff invariant check failed (umount_cnt=${SI_UMOUNT_P4_CNT:-0})"
+fi
+
+# 21f-9 (W7B + P2-1): lib-runtime.sh preserves noatime,nodiratime on bind-remount, supports
+# is_p3_persist_mounted (RO & RW), and wait_for_p4_rw_ready rejects symlinks & logs loud timeout!
+W7B_TMP="${TMP_ROOT}/w7b-persist"
+mkdir -p "${W7B_TMP}/mnt-ro" "${W7B_TMP}/mnt-rw" "${W7B_TMP}/run-init"
+cat > "${W7B_TMP}/proc-mounts" << EOF
+/dev/mmcblk0p4 ${W7B_TMP}/mnt-ro ext4 ro,nosuid,nodev,noexec,noatime,nodiratime 0 0
+/dev/mmcblk0p4 ${W7B_TMP}/mnt-rw ext4 rw,nosuid,nodev,noexec,noatime,nodiratime,commit=1 0 0
+/dev/sda1 ${W7B_TMP}/mnt-wrong ext4 ro,noatime 0 0
+EOF
+mkdir -p "${W7B_TMP}/mnt-wrong"
+if is_p3_persist_mounted "${W7B_TMP}/mnt-ro" "${W7B_TMP}/proc-mounts" "/dev/mmcblk0p4" \
+    && ! is_p3_persist_mounted_rw "${W7B_TMP}/mnt-ro" "${W7B_TMP}/proc-mounts" "/dev/mmcblk0p4" \
+    && is_p3_persist_mounted "${W7B_TMP}/mnt-rw" "${W7B_TMP}/proc-mounts" "/dev/mmcblk0p4" \
+    && is_p3_persist_mounted_rw "${W7B_TMP}/mnt-rw" "${W7B_TMP}/proc-mounts" "/dev/mmcblk0p4" \
+    && ! is_p3_persist_mounted "${W7B_TMP}/mnt-wrong" "${W7B_TMP}/proc-mounts" "/dev/mmcblk0p4" \
+    && grep -Fq 'remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$p3p_mnt"' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq 'remount,bind,noatime,nodiratime,nosuid,nodev,noexec "$p3p_mnt"' "${INIT_DIR}/lib-runtime.sh" \
+    && ! grep -Eq 'remount,ro,bind[^#]*"\$p3p_mnt"' "${INIT_DIR}/lib-runtime.sh"; then
+    pass "Wave 7B persist (21f-9 P2-1): is_p3_persist_mounted matches RO+RW safely, preserves noatime,nodiratime, and never sticks MNT_READONLY on p3-persist"
+else
+    fail "Wave 7B persist (21f-9 P2-1): is_p3_persist_mounted or noatime,nodiratime / MNT_READONLY check failed"
+fi
+
+# 21f-10 (W7B): wait_for_p4_rw_ready accepts regular marker, rejects symlink, and fails loud on timeout
+printf 'dev=/dev/mmcblk0p4\n' > "${W7B_TMP}/run-init/p4-rw-ready"
+ln -s "${W7B_TMP}/run-init/p4-rw-ready" "${W7B_TMP}/run-init/p4-rw-sym"
+W7B_SYM_RC=0
+W7B_SYM_OUT=$(wait_for_p4_rw_ready "${W7B_TMP}/run-init/p4-rw-sym" 1 2>&1) || W7B_SYM_RC=$?
+W7B_MISS_RC=0
+W7B_MISS_OUT=$(wait_for_p4_rw_ready "${W7B_TMP}/run-init/p4-rw-missing" 1 2>&1) || W7B_MISS_RC=$?
+if wait_for_p4_rw_ready "${W7B_TMP}/run-init/p4-rw-ready" 1 >/dev/null 2>&1 \
+    && [ "$W7B_SYM_RC" -ne 0 ] && printf '%s\n' "$W7B_SYM_OUT" | grep -Fq 'MZD_P4_RW_WAIT_TIMEOUT:' \
+    && [ "$W7B_MISS_RC" -ne 0 ] && printf '%s\n' "$W7B_MISS_OUT" | grep -Fq 'MZD_P4_RW_WAIT_TIMEOUT:'; then
+    pass "Wave 7B persist (21f-10): wait_for_p4_rw_ready accepts regular marker, rejects symlink, and fails loud on timeout"
+else
+    fail "Wave 7B persist (21f-10): wait_for_p4_rw_ready check failed (sym_rc=${W7B_SYM_RC} miss_rc=${W7B_MISS_RC})"
+fi
+
+# 21f-11 (W7B): main /init gates promote_p3_persist_rw_async + vpu/dbus/camera/wireless behind wait_for_guest_first_frame after mzd_guest_spawned, and gates bluetoothd + launch_mzd_services on wait_for_p4_rw_ready
+INIT_FRAME1_GATE_LN=$(grep -n 'wait_for_guest_first_frame' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_PROMOTE_LN=$(grep -n 'promote_p3_persist_rw_async' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_VPU_LN=$(grep -n '^launch_vpu$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_WAIT_RW_LN=$(grep -n 'wait_for_p4_rw_ready' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_BTD_LN=$(grep -n '/usr/libexec/bluetooth/bluetoothd -n' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_SVC_LN=$(grep -n 'launch_mzd_services$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+if [ -n "$INIT_FRAME1_GATE_LN" ] && [ -n "$INIT_PROMOTE_LN" ] && [ -n "$INIT_VPU_LN" ] \
+    && [ -n "$INIT_WAIT_RW_LN" ] && [ -n "$INIT_BTD_LN" ] && [ -n "$INIT_SVC_LN" ] \
+    && [ "$INIT_FRAME1_GATE_LN" -gt "$INIT_GUEST_LN" ] \
+    && [ "$INIT_PROMOTE_LN" -gt "$INIT_FRAME1_GATE_LN" ] \
+    && [ "$INIT_VPU_LN" -gt "$INIT_FRAME1_GATE_LN" ] \
+    && [ "$INIT_WAIT_RW_LN" -lt "$INIT_BTD_LN" ] \
+    && [ "$INIT_WAIT_RW_LN" -lt "$INIT_SVC_LN" ]; then
+    pass "Wave 7B fast init (21f-11): Guest Frame-1 gate runs after mzd_guest_spawned before async p4 RW promote/VPU, and wait_for_p4_rw_ready gates bluetoothd + cprxd"
+else
+    fail "Wave 7B fast init (21f-11): ordering check failed (guest=${INIT_GUEST_LN} gate=${INIT_FRAME1_GATE_LN} promote=${INIT_PROMOTE_LN} vpu=${INIT_VPU_LN} wait_rw=${INIT_WAIT_RW_LN} btd=${INIT_BTD_LN} svc=${INIT_SVC_LN})"
+fi
+
+# 21f-12 (W7B P0 live-silicon Live-USB Try regression): init MUST mount devtmpfs/sysfs via pure-shell
+# _is_mounted reading /proc/mounts — NEVER via [ -c /dev/null ] or [ -d /sys/class ] shortcuts that
+# static CPIO initramfs entries fool!
+W7B_MOUNT_LOG="${W7B_TMP}/early-mounts.log"
+W7B_FAKE_PM="${W7B_TMP}/fake-proc-mounts"
+printf 'rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\n' > "$W7B_FAKE_PM"
+rm -f "$W7B_MOUNT_LOG"
+sh -c "
+    _is_mounted() {
+        [ -r '${W7B_FAKE_PM}' ] || return 1
+        while read -r _ _mp _; do
+            [ \"\$_mp\" = \"\$1\" ] && return 0
+        done < '${W7B_FAKE_PM}'
+        return 1
+    }
+    mount() { printf 'mount %s\n' \"\$*\" >> '${W7B_MOUNT_LOG}'; return 0; }
+    # Even though host /dev/null IS a char dev and /sys/class may exist, _is_mounted MUST still mount both!
+    _is_mounted /sys || mount -t sysfs sysfs /sys
+    _is_mounted /dev || mount -t devtmpfs devtmpfs /dev
+"
+if ! grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq '[ -c /dev/null ]' \
+    && ! grep -Ev '^[[:space:]]*#' "${INIT_DIR}/init" | grep -Fq '[ -d /sys/class ]' \
+    && ! grep -Ev '^[[:space:]]*#' "${INIT_DIR}/slot-init" | grep -Fq '[ -c /dev/null ]' \
+    && ! grep -Ev '^[[:space:]]*#' "${INIT_DIR}/slot-init" | grep -Fq '[ -d /sys/class ]' \
+    && grep -Fq '_is_mounted /sys || mount -t sysfs sysfs /sys' "${INIT_DIR}/init" \
+    && grep -Fq '_is_mounted /dev || mount -t devtmpfs devtmpfs /dev' "${INIT_DIR}/init" \
+    && grep -Fq '_slot_mounted /sys || mount -t sysfs sysfs /sys' "${INIT_DIR}/slot-init" \
+    && grep -Fq '_slot_mounted /dev || mount -t devtmpfs devtmpfs /dev' "${INIT_DIR}/slot-init" \
+    && grep -Fxq 'mount -t sysfs sysfs /sys' "$W7B_MOUNT_LOG" \
+    && grep -Fxq 'mount -t devtmpfs devtmpfs /dev' "$W7B_MOUNT_LOG"; then
+    pass "Wave 7B Live-USB Try P0 (21f-12): init & slot-init mount /sys and /dev strictly via /proc/mounts (never fooled by static CPIO /dev/null or /sys/class)"
+else
+    fail "Wave 7B Live-USB Try P0 (21f-12): early devtmpfs/sysfs mount regression check failed (log=$(cat "$W7B_MOUNT_LOG" 2>/dev/null || true))"
+fi
+
+# 21f-13 (W7B): wait_for_guest_first_frame wakes on guest-ready / healthy / reverse-early, rejects symlinks, and bounds timeout loudly
+W7B_G1="${W7B_TMP}/gate"
+mkdir -p "$W7B_G1"
+: > "${W7B_G1}/guest-ready"
+: > "${W7B_G1}/healthy"
+: > "${W7B_G1}/reverse-early"
+ln -s "${W7B_G1}/guest-ready" "${W7B_G1}/sym-ready"
+WG_O1=$(wait_for_guest_first_frame "${W7B_G1}/guest-ready" "${W7B_G1}/none1" "${W7B_G1}/none2" 2 2>&1)
+WG_R1=$?
+WG_O2=$(wait_for_guest_first_frame "${W7B_G1}/none1" "${W7B_G1}/healthy" "${W7B_G1}/none2" 2 2>&1)
+WG_R2=$?
+WG_O3=$(wait_for_guest_first_frame "${W7B_G1}/none1" "${W7B_G1}/none2" "${W7B_G1}/reverse-early" 2 2>&1)
+WG_R3=$?
+WG_R4=0
+WG_O4=$(wait_for_guest_first_frame "${W7B_G1}/sym-ready" "${W7B_G1}/none1" "${W7B_G1}/none2" 1 2>&1) || WG_R4=$?
+if [ "$WG_R1" -eq 0 ] && printf '%s\n' "$WG_O1" | grep -Fq 'reason=guest_ready' \
+    && [ "$WG_R2" -eq 0 ] && printf '%s\n' "$WG_O2" | grep -Fq 'reason=healthy' \
+    && [ "$WG_R3" -eq 0 ] && printf '%s\n' "$WG_O3" | grep -Fq 'reason=reverse_early' \
+    && [ "$WG_R4" -ne 0 ] && printf '%s\n' "$WG_O4" | grep -Fq 'reason=timeout'; then
+    pass "Wave 7B Frame-1 gate (21f-13): wait_for_guest_first_frame wakes on guest-ready/healthy/reverse-early, rejects symlinks, and bounds timeout loudly"
+else
+    fail "Wave 7B Frame-1 gate (21f-13): check failed (r1=${WG_R1} r2=${WG_R2} r3=${WG_R3} r4=${WG_R4})"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

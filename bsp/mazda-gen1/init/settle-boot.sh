@@ -111,7 +111,7 @@ PATH_A_SETTLED=0
 # so a Stage 1 3-strike rollback (which never writes ext4) cannot have its stale `pending_slot`
 # in `boot-state.toml` mistakenly promoted!
 if [ "$MZB1_SETTLE_RC" -ne 0 ] && [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ] \
-    && { [ "${MZD_P3_DIR_MODE:-0}" = "1" ] || [ -b "$PATH_A_DEV" ] || is_p3_persist_mounted_rw "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS" "$PATH_A_DEV"; }; then
+    && { [ "${MZD_P3_DIR_MODE:-0}" = "1" ] || [ -b "$PATH_A_DEV" ] || is_p3_persist_mounted "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS" "$PATH_A_DEV"; }; then
     if settle_path_a_boot_state "$PATH_A_DEV" "${MZD_P3_SETTLE_MNT:-/mnt/p3-settle}" "${MZD_MENU_BIN:-/bin/mzd-boot}" "${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}" "$PROC_MOUNTS"; then
         PATH_A_SETTLED=1
     fi

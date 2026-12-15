@@ -1271,9 +1271,14 @@ pub mod linux_stage2 {
             }
         }
 
-        fn remount_stage2_partitions_best_effort(&self) {
+        fn remount_stage2_partitions_best_effort(&self, data_ro: bool) {
             let p3_str = self.paths.p3_dir.to_string_lossy().to_string();
             let data_str = self.paths.data_dir.to_string_lossy().to_string();
+            let data_flags = if data_ro {
+                MS_RDONLY | MS_NOATIME
+            } else {
+                MS_NOATIME
+            };
             // Materialize newly partitioned `/dev/mmcblk0p{3,4}` nodes via sysfs on Stock 3.0.35
             // (`CONFIG_DEVTMPFS=n`) instead of bare `Path::exists()`.
             let has_p4 = wait_block_dev(
@@ -1289,7 +1294,7 @@ pub mod linux_stage2 {
                 Duration::from_millis(20),
             );
             if self.paths.data_dir != self.paths.p3_dir && has_p4 {
-                if let Err(e) = mount_fs("/dev/mmcblk0p4", &data_str, "ext4", MS_NOATIME, "") {
+                if let Err(e) = mount_fs("/dev/mmcblk0p4", &data_str, "ext4", data_flags, "") {
                     eprintln!("STAGE2_REMOUNT_WARN: /dev/mmcblk0p4 -> {data_str}: {e}");
                 }
                 if has_p3
@@ -1304,7 +1309,7 @@ pub mod linux_stage2 {
                     eprintln!("STAGE2_REMOUNT_WARN: /dev/mmcblk0p3 -> {p3_str}: {e}");
                 }
             } else if has_p3
-                && let Err(e) = mount_fs("/dev/mmcblk0p3", &data_str, "ext4", MS_NOATIME, "")
+                && let Err(e) = mount_fs("/dev/mmcblk0p3", &data_str, "ext4", data_flags, "")
             {
                 eprintln!("STAGE2_REMOUNT_WARN: /dev/mmcblk0p3 -> {data_str}: {e}");
             }
@@ -1735,10 +1740,15 @@ pub mod linux_stage2 {
             umount_path(&p1_str);
             umount_path(&scratch_str);
             self.active_usb_guard = None;
-            // Remount OS data partition on success (so `refresh_menu_state_from_store` reads the
-            // newly written `boot-state.toml`) AND on pre-write failure (if partitions existed).
-            if res.is_ok() || !rec_in_prog {
-                self.remount_stage2_partitions_best_effort();
+            // On success (`ActionComplete`), remount `p4`/`p3` strictly READ-ONLY so
+            // `refresh_menu_state_from_store` can read `boot-state.toml` while leaving ext4
+            // 100% clean (`EXT4_VALID_FS=1`, zero dirty journal!) if the user power-cycles before
+            // pressing Restart. On pre-write failure returning to MainMenu, remount RW so
+            // interactive `★` default / Update actions remain usable.
+            if res.is_ok() {
+                self.remount_stage2_partitions_best_effort(true);
+            } else if !rec_in_prog {
+                self.remount_stage2_partitions_best_effort(false);
             }
             let _ = vip_guard.stop_and_join();
 
@@ -1958,6 +1968,25 @@ pub mod linux_stage2 {
             };
             sync_all_filesystems();
             if res.is_ok() {
+                // Entering `ActionComplete`: remount OS data partition strictly RO so ext4 clears
+                // `needs_recovery` (`EXT4_VALID_FS=1`) immediately before post-Update reboot/power-off!
+                let data_str = self.paths.data_dir.to_string_lossy().to_string();
+                let data_dev = if self.paths.data_dir != self.paths.p3_dir {
+                    "/dev/mmcblk0p4"
+                } else {
+                    "/dev/mmcblk0p3"
+                };
+                if is_mountpoint_active(&data_str)
+                    && let Err(e) = mount_fs(
+                        data_dev,
+                        &data_str,
+                        "ext4",
+                        MS_REMOUNT | MS_RDONLY | MS_NOATIME,
+                        "",
+                    )
+                {
+                    eprintln!("STAGE2_ACTION_COMPLETE_DATA_RO_WARN: {data_dev} -> {data_str}: {e}");
+                }
                 fb_prog.present_detailed(&FbProgressSpec {
                     kind: FbProgressKind::Installing,
                     os_name: &os_label,
@@ -2052,7 +2081,7 @@ pub mod linux_stage2 {
                 ) {
                     let rec = Self::journal_writes_started(&scratch_mnt);
                     umount_path(&scratch_str);
-                    self.remount_stage2_partitions_best_effort();
+                    self.remount_stage2_partitions_best_effort(false);
                     let _ = vip_guard.stop_and_join();
                     return Stage2ActionOutcome::Failed {
                         err: "block device /dev/mmcblk0p1 not found".to_string(),
@@ -2068,7 +2097,7 @@ pub mod linux_stage2 {
                 ) {
                     let rec = Self::journal_writes_started(&scratch_mnt);
                     umount_path(&scratch_str);
-                    self.remount_stage2_partitions_best_effort();
+                    self.remount_stage2_partitions_best_effort(false);
                     let _ = vip_guard.stop_and_join();
                     return Stage2ActionOutcome::Failed {
                         err: format!("mount RO /dev/mmcblk0p1: {e}"),
@@ -2130,7 +2159,7 @@ pub mod linux_stage2 {
             umount_path(&scratch_str);
             if res.is_err() && !rec_in_prog {
                 // Pre-write failure returns to MainMenu: restore Stage 2 mounts so Boot/★/Update stay usable!
-                self.remount_stage2_partitions_best_effort();
+                self.remount_stage2_partitions_best_effort(false);
             }
             let _ = vip_guard.stop_and_join();
 

@@ -18,9 +18,12 @@
 #   upon `CmdGuestReady`, or directly by the user OS when `mzdd` is disabled).
 # - Clean separation of Live USB boot stick (/mnt/cmuboot, /mnt/liveusb) vs external USB music drives (/mnt/usb RO).
 
-[ -d /proc/1 ] || mount -t proc proc /proc
+[ -r /proc/mounts ] || mount -t proc proc /proc
 
 # Zero-fork `/proc/mounts` mountpoint probe (replaces 6+ early `awk` forks before `mzdd`!).
+# NEVER substitute `[ -c /dev/null ]` or `[ -d /sys/class ]` shortcuts: static CPIO initramfs
+# archives carry static `/dev/null` nodes (and may contain `/sys/class`), which fools path
+# tests into skipping `devtmpfs`/`sysfs` mount on Live-USB Try boots!
 _is_mounted() {
     [ -r /proc/mounts ] || return 1
     while read -r _ _mp _; do
@@ -29,8 +32,8 @@ _is_mounted() {
     return 1
 }
 
-[ -d /sys/class ] || _is_mounted /sys || mount -t sysfs sysfs /sys
-[ -c /dev/null ] || _is_mounted /dev || mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+_is_mounted /sys || mount -t sysfs sysfs /sys 2>/dev/null || true
+_is_mounted /dev || mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 # Always ensure `/run` is a dedicated writable tmpfs (moved across Path A `switch_root` so
 # `/run/mzd-boot/p3-booted`, `/run/mzd-boot/p4-root`, and `/run/mzd-boot/ffx00-stock.bin` survive intact!).
 if ! _is_mounted /run; then
@@ -328,19 +331,43 @@ else
         MZD_GUEST_RESCUE_ARGS=""
     fi
 fi
+MZD_GUEST_LAUNCHED=0
 if [ -x /etc/mzd/guest-start.sh ] && [ ! -L /etc/mzd/guest-start.sh ]; then
     # shellcheck disable=SC2086
     "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 4194304 $MZD_GUEST_RESCUE_ARGS -- /etc/mzd/guest-start.sh &
+    MZD_GUEST_LAUNCHED=1
     boot_stage "mzd_guest_spawned"
 elif [ -x /bin/mzd-guest ] && [ ! -L /bin/mzd-guest ]; then
     # shellcheck disable=SC2086
     "$INIT_DIR/supervise.sh" mzd-guest /tmp/mzd-guest.log 4194304 $MZD_GUEST_RESCUE_ARGS -- /bin/mzd-guest &
+    MZD_GUEST_LAUNCHED=1
     boot_stage "mzd_guest_spawned"
 fi
 
-# 1b. Deferred non-critical early bring-up (loopback, debugfs, I2C RTC hwclock) strictly AFTER
-#     `mzdd` + `mzd-guest` spawn so EGL/Kodo UI bring-up never waits on I2C RTC or debugfs!
+# 1a. Zero-I/O kernel tuning + uncontested Guest Frame-1 gate (<= 1.2 s max!):
+#     Gives `mzdd` + `mzd-guest` 100% uncontested single-eMMC + 2-core CPU bandwidth while
+#     demand-paging `etnaviv_dri.so` + compiling the 2 Frame-1 shaders (~500-800 ms vs 2,596 ms
+#     under contention!). Releases immediately on `CmdGuestReady` (`/run/mzd/guest-ready` or
+#     `/run/mzd/healthy`), immediately on cold-boot Reverse (`/run/mzd/reverse-early`, FMVSS 111!),
+#     or cleanly at the 1.2 s ceiling if the Guest is slow/crashed.
 ip link set lo up 2>/dev/null || true
+write_sysctl /proc/sys/kernel/printk "2 4 1 3"
+write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1
+if [ "$MZD_GUEST_LAUNCHED" -eq 1 ]; then
+    wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 || true
+fi
+
+# 1b. Parallel background `p4` RO -> RW promotion on steady-state Path A boots: starts with
+#     0 ms delay immediately after Frame-1 release, absorbing Toshiba MMC04G's cold-12V first-write
+#     FTL stall off the UI critical path and stamping `/run/mzd-init/p4-rw-ready` for `bluetoothd`,
+#     `cprxd`, and `mzdd` while `/` stays kernel-locked `MNT_READONLY`!
+if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "${MZD_P3_PERSIST_DEFERRED_RW:-0}" -eq 1 ]; then
+    promote_p3_persist_rw_async "$MZD_PATH_A_DEV" /mnt/p3-persist /run/mzd-init \
+        /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/mzd /var/cache/mesa-shader-cache \
+        /proc/mounts 0 &
+fi
+
+# 1c. Deferred non-critical bring-up (debugfs, I2C RTC hwclock) strictly AFTER Frame-1 release!
 (
     mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
     if [ -c /dev/rtc0 ] && command -v hwclock >/dev/null 2>&1; then
@@ -356,9 +383,9 @@ ip link set lo up 2>/dev/null || true
     fi
 ) &
 
-# 1c. Immediate async Path A (`mmcblk0p4` or legacy `mmcblk0p3`) healthy-boot settle (~2 s,
-#     independent of USB discovery and wireless bring-up so short USB-less drives always settle
-#     `boot_attempts = 0`!).
+# 1d. Immediate async Path A (`mmcblk0p4` or legacy `mmcblk0p3`) healthy-boot settle (~20 ms once
+#     `/run/mzd/healthy` is up, independent of USB discovery and wireless bring-up so short
+#     USB-less drives always settle `boot_attempts = 0`!).
 path_a_settle_spawned=0
 if [ "$MZD_LIVE_USB_BOOT" != "1" ] && { is_path_a_p3_booted /run/mzd-boot || [ -n "$MZD_PATH_A_DEV" ]; }; then
     if [ -x "$INIT_DIR/settle-boot.sh" ] && [ ! -L "$INIT_DIR/settle-boot.sh" ]; then
@@ -391,9 +418,7 @@ if [ "$MZD_VAULT_PRESTAGED" -eq 0 ] && [ -x /bin/mzd-carrier ] && [ -c /dev/mem 
     fi
 fi
 
-# 3. Early kernel tuning, IRQ affinity, VPU daemon, BT HCI attach, D-Bus & ALSA at T=0!
-write_sysctl /proc/sys/kernel/printk "2 4 1 3"
-write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1
+# 3. Parallel IRQ affinity, VPU daemon, D-Bus, ALSA & backup camera (strictly post Frame-1 gate!)
 apply_irq_affinity &
 
 launch_vpu
@@ -659,6 +684,12 @@ HEOF
     # Native mzd-carrier bt-addr handles absent hci0, HCI_UNCONFIGURED serdev,
     # and HCI_AUTO_OFF so WL1285Q adopts Mazda's paired BD_ADDR BEFORE bluetoothd starts.
     sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
+
+    # Ensure Path A ext4 persistence (`/var/lib/bluetooth` + `/var/lib/greenlight/carplay`) is
+    # RW before launching `bluetoothd` and declarative sidecar services (`cprxd.sh`).
+    if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ]; then
+        wait_for_p4_rw_ready /run/mzd-init/p4-rw-ready 800 || true
+    fi
 
     if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
         if [ ! -S /run/dbus/system_bus_socket ] && [ -x /usr/bin/dbus-daemon ]; then

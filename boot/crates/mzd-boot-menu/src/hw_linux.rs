@@ -83,6 +83,21 @@ pub const VIP_MSG_FAVORITES_BTN: u16 = 0x00a9;
 /// Legacy `KEY_F3` switch ID accepted alongside `0x00a9` for backwards compatibility.
 pub const VIP_MSG_FAVORITES_BTN_LEGACY: u16 = 0x00b6;
 
+/// Safe inter-frame pacing delay (ms) between consecutive blind VIP SPI frames when `VIP_IRQ`
+/// (`gpio42`) is unexported (e.g., Stock `3.0.35` Stage 2), preventing 50 us back-to-back SPI
+/// bursts from outrunning Renesas VIP MCU DMA re-arm after `VIP_FRAME_ACK`.
+pub const VIP_BLIND_POLL_INTER_FRAME_DELAY_MS: u64 = 2;
+
+/// Return the inter-frame pacing delay between consecutive frames in a single `pump_vip` burst:
+/// `None` when hardware `VIP_IRQ` paces transfers, `Some(2 ms)` under blind polling.
+pub const fn vip_blind_poll_inter_frame_delay(vip_irq_asserted: bool) -> Option<Duration> {
+    if vip_irq_asserted {
+        None
+    } else {
+        Some(Duration::from_millis(VIP_BLIND_POLL_INTER_FRAME_DELAY_MS))
+    }
+}
+
 /// Safe cold-wake LVDS brightness (~45%): readable in sun, never blinding at night before `0x0118`.
 pub const LVDS_BRIGHTNESS_WAKE_SAFE: u16 = 4500;
 /// Daytime LVDS brightness (~80%).
@@ -1371,6 +1386,7 @@ mod linux_hw {
     const EINTR_ERRNO: i32 = 4;
     const EAGAIN_ERRNO: i32 = 11;
     pub(super) const EBUSY_ERRNO: i32 = 16;
+    const ENOTTY_ERRNO: i32 = 25;
 
     // SPI ioctls (Linux UAPI)
     const SPI_IOC_WR_MODE: c_ulong = 0x4001_6b01;
@@ -1397,9 +1413,12 @@ mod linux_hw {
 
     // Linux termios constants (verified identical across ARM32/AArch64/x86_64 Linux UAPI)
     pub(super) const TCSANOW: c_int = 0;
+    pub(super) const TCSAFLUSH: c_int = 2;
     pub(super) const INLCR: u32 = 0o000100;
     pub(super) const IGNCR: u32 = 0o000200;
     pub(super) const ICRNL: u32 = 0o000400;
+    pub(super) const IXON: u32 = 0o002000;
+    pub(super) const ISIG: u32 = 0o000001;
     pub(super) const ICANON: u32 = 0o000002;
     pub(super) const ECHO: u32 = 0o000010;
     pub(super) const ECHONL: u32 = 0o000100;
@@ -1417,10 +1436,10 @@ mod linux_hw {
     const CRTSCTS: u32 = 0o20000000000;
 
     #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: i16,
-        revents: i16,
+    pub(super) struct PollFd {
+        pub(super) fd: c_int,
+        pub(super) events: i16,
+        pub(super) revents: i16,
     }
 
     #[repr(C)]
@@ -1666,7 +1685,7 @@ mod linux_hw {
             offset: i64,
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, length: usize) -> c_int;
-        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+        pub(super) fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
@@ -3294,12 +3313,20 @@ mod linux_hw {
             let (nonblocking_ready, restore_flags) = unsafe {
                 let flags = fcntl(fd, F_GETFL);
                 if flags < 0 {
+                    eprintln!(
+                        "MZD_BOOT_BENCH_STDIN_ERR: fcntl(fd={fd}, F_GETFL) failed: {}",
+                        std::io::Error::last_os_error()
+                    );
                     (false, None)
                 } else if (flags & O_NONBLOCK) != 0 {
                     (true, None)
                 } else if fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 {
                     (true, Some(flags))
                 } else {
+                    eprintln!(
+                        "MZD_BOOT_BENCH_STDIN_ERR: fcntl(fd={fd}, F_SETFL, O_NONBLOCK) failed: {}",
+                        std::io::Error::last_os_error()
+                    );
                     (false, None)
                 }
             };
@@ -3317,24 +3344,35 @@ mod linux_hw {
 
             let mut tio = Termios::default();
             // SAFETY: Valid Termios pointer; non-TTY fds (pipes/devnull) cleanly return -1 ENOTTY.
-            let is_tty = unsafe { tcgetattr(fd, &mut tio) } == 0;
+            let tcget_rc = unsafe { tcgetattr(fd, &mut tio) };
+            let is_tty = tcget_rc == 0;
             let orig_termios = if is_tty {
                 let orig = tio;
-                // Disable kernel CR/NL translation so `\r\n` reaches BenchStdinDecoder intact
-                // (instead of `ICRNL` turning `\r\n` into `\n\n` and double-firing OkPress!).
+                // Disable kernel CR/NL translation + software flow control (`IXON`, so stray 0x13
+                // XOFF warm-kexec UART noise can never pause console TX!) and disable canonical /
+                // echo / signal processing (`ISIG`). Use `TCSAFLUSH` to discard any stale pre-entry
+                // UART RX noise bytes before entering the interactive menu.
                 // Keep `VMIN = 1, VTIME = 0` so Linux `n_tty_read()` with `O_NONBLOCK` returns
                 // `-1 EAGAIN` (never `0`) when the TTY buffer is empty.
-                tio.c_iflag &= !(INLCR | IGNCR | ICRNL);
-                tio.c_lflag &= !(ICANON | ECHO | ECHONL);
+                tio.c_iflag &= !(INLCR | IGNCR | ICRNL | IXON);
+                tio.c_lflag &= !(ICANON | ECHO | ECHONL | ISIG);
                 tio.c_cc[VMIN] = 1;
                 tio.c_cc[VTIME] = 0;
                 // SAFETY: Valid fd and modified copy of retrieved Termios (c_oflag preserved).
-                if unsafe { tcsetattr(fd, TCSANOW, &tio) } == 0 {
+                if unsafe { tcsetattr(fd, TCSAFLUSH, &tio) } == 0 {
                     Some(orig)
                 } else {
+                    eprintln!(
+                        "MZD_BOOT_BENCH_STDIN_ERR: tcsetattr(fd={fd}, TCSAFLUSH) failed: {}",
+                        std::io::Error::last_os_error()
+                    );
                     None
                 }
             } else {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(ENOTTY_ERRNO) {
+                    eprintln!("MZD_BOOT_BENCH_STDIN_WARN: tcgetattr(fd={fd}) failed: {err}");
+                }
                 None
             };
 
@@ -3346,6 +3384,11 @@ mod linux_hw {
                 decoder: BenchStdinDecoder::new(),
                 eof: false,
             }
+        }
+
+        /// True iff non-blocking input succeeded AND (for TTYs) raw `TCSAFLUSH` termios succeeded.
+        pub(super) fn is_ready(&self) -> bool {
+            !self.eof && (!self.is_tty || self.orig_termios.is_some())
         }
 
         pub(super) fn poll(&mut self, out: &mut Vec<MenuInput>, now: Instant) {
@@ -3452,8 +3495,15 @@ mod linux_hw {
         }
 
         // Open VIP SPI + kick DO_WDI BEFORE any USB settle wait or DRM modeset so warm-Stock
-        // active-mode (~7 s) watchdog stays continuously fed from t=0!
-        let spi = VipSpiDevice::open().ok();
+        // active-mode (~7 s) watchdog stays continuously fed from t=0! Fail loudly on open error
+        // (never silently swallow `/dev/spidev1.0` errors!).
+        let spi = match VipSpiDevice::open() {
+            Ok(dev) => Some(dev),
+            Err(e) => {
+                eprintln!("MZD_BOOT_VIP_OPEN_ERR: {e}");
+                None
+            }
+        };
         let mut link = VipMenuLink::new();
         link.enqueue_startup_handshake();
         link.enqueue_heartbeat();
@@ -3490,8 +3540,12 @@ mod linux_hw {
                         link.on_rx_frame(&rx, sd, out_events);
                     }
                     burst += 1;
-                    if burst >= 8 || (!is_vip_irq_asserted() && !need_tx) {
+                    let irq_now = is_vip_irq_asserted();
+                    if burst >= 8 || (!irq_now && !need_tx) {
                         break;
+                    }
+                    if let Some(gap) = vip_blind_poll_inter_frame_delay(irq_now) {
+                        thread::sleep(gap);
                     }
                 }
             }
@@ -3677,7 +3731,16 @@ mod linux_hw {
         // fd 0 is NEVER touched (zero tcgetattr/tcsetattr/fcntl/read calls).
         let mut bench_stdin = if cfg.bench_stdin {
             let guard = BenchStdinGuard::enter_stdin();
-            eprintln!("MZD_BOOT_BENCH_STDIN: ready");
+            if guard.is_ready() {
+                eprintln!("MZD_BOOT_BENCH_STDIN: ready");
+            } else {
+                eprintln!(
+                    "MZD_BOOT_BENCH_STDIN_ERR: stdin not ready (eof={} is_tty={} termios_ok={})",
+                    guard.eof,
+                    guard.is_tty,
+                    guard.orig_termios.is_some()
+                );
+            }
             Some(guard)
         } else {
             None
@@ -3780,9 +3843,17 @@ mod linux_hw {
             for ev in events.drain(..) {
                 let rev = is_reverse_gpio_engaged();
                 let prev_default = state.default_os;
-                let act = state.handle_input_with_reverse_guard(ev, rev);
+                let (act, suppressed) = state.handle_input_with_reverse_guard_report(ev, rev);
+                if let Some(ref sup) = suppressed {
+                    eprintln!(
+                        "MZD_BOOT_REVERSE_SUPPRESSED: action={} screen={:?}",
+                        sup.log_label(),
+                        state.screen
+                    );
+                }
                 dirty = true;
                 if let MenuAction::PersistDefaultOs(choice) = act {
+                    eprintln!("MZD_BOOT_MENU_ACTION: {}", act.log_label());
                     if let Err(err) = on_default_changed(choice) {
                         eprintln!("MZD_BOOT_DEFAULT_PERSIST_ERR: {err}");
                         state.default_os = prev_default;
@@ -3793,6 +3864,7 @@ mod linux_hw {
                     continue;
                 }
                 if act != MenuAction::None {
+                    eprintln!("MZD_BOOT_MENU_ACTION: {}", act.log_label());
                     let keep_usb = matches!(act, MenuAction::TryUsb(_) | MenuAction::InstallUsb(_));
                     let keep_progress_display =
                         matches!(act, MenuAction::InstallUsb(_) | MenuAction::UninstallStock);
@@ -4238,12 +4310,12 @@ mod tests {
             .expect("open PTY slave");
         let slave_fd = slave_file.as_raw_fd();
 
-        // Seed realistic Linux serial console defaults (ICRNL + ICANON + ECHO) with distinct
-        // VMIN/VTIME so Drop restoration proves VMIN=1/VTIME=0 are genuinely undone.
+        // Seed realistic Linux serial console defaults (ICRNL + IXON + ICANON + ECHO + ISIG) with
+        // distinct VMIN/VTIME so Drop restoration proves all modified flags are genuinely undone.
         let mut orig_tio = linux_hw::Termios::default();
         assert_eq!(unsafe { tcgetattr(slave_fd, &mut orig_tio) }, 0);
-        orig_tio.c_iflag |= linux_hw::ICRNL;
-        orig_tio.c_lflag |= linux_hw::ICANON | linux_hw::ECHO;
+        orig_tio.c_iflag |= linux_hw::ICRNL | linux_hw::IXON;
+        orig_tio.c_lflag |= linux_hw::ICANON | linux_hw::ECHO | linux_hw::ISIG;
         orig_tio.c_cc[linux_hw::VMIN] = 0;
         orig_tio.c_cc[linux_hw::VTIME] = 2;
         assert_eq!(
@@ -4255,26 +4327,51 @@ mod tests {
         let orig_flags = unsafe { fcntl(slave_fd, linux_hw::F_GETFL) };
         assert_eq!(orig_flags & linux_hw::O_NONBLOCK, 0);
 
+        // Pre-stuff stale warm-kexec UART noise bytes (including XOFF `0x13` + CR line terminator)
+        // and wait until Linux's async PTY `flush_to_ldisc` kworker actually delivers them into
+        // `slave_fd`'s `n_tty` input queue (`POLLIN`) BEFORE calling `enter_fd()`, so `TCSAFLUSH`
+        // is deterministically proven to discard already-queued pre-entry input!
+        let stale = b"q\x13\r";
+        assert_eq!(
+            unsafe { write(master_fd, stale.as_ptr() as *const c_void, stale.len()) },
+            stale.len() as isize
+        );
+        let mut pfd = linux_hw::PollFd {
+            fd: slave_fd,
+            events: 0x0001, // POLLIN
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { linux_hw::poll(&mut pfd, 1, 500) },
+            1,
+            "PTY slave must receive stale pre-entry line before TCSAFLUSH test"
+        );
+        assert_ne!(pfd.revents & 0x0001, 0);
+
         {
             let mut guard = linux_hw::BenchStdinGuard::enter_fd(slave_fd);
+            assert!(guard.is_ready(), "valid PTY must report is_ready() == true");
 
-            // Active TTY must have INLCR/IGNCR/ICRNL and ICANON/ECHO/ECHONL cleared, c_oflag intact,
-            // and VMIN=1/VTIME=0 so empty O_NONBLOCK reads return EAGAIN (never 0 EOF).
+            // Active TTY must have INLCR/IGNCR/ICRNL/IXON and ICANON/ECHO/ECHONL/ISIG cleared,
+            // c_oflag intact, and VMIN=1/VTIME=0 so empty O_NONBLOCK reads return EAGAIN (never 0 EOF).
             let mut raw_tio = linux_hw::Termios::default();
             assert_eq!(unsafe { tcgetattr(slave_fd, &mut raw_tio) }, 0);
             assert_eq!(
-                raw_tio.c_iflag & (linux_hw::INLCR | linux_hw::IGNCR | linux_hw::ICRNL),
+                raw_tio.c_iflag
+                    & (linux_hw::INLCR | linux_hw::IGNCR | linux_hw::ICRNL | linux_hw::IXON),
                 0
             );
             assert_eq!(
-                raw_tio.c_lflag & (linux_hw::ICANON | linux_hw::ECHO | linux_hw::ECHONL),
+                raw_tio.c_lflag
+                    & (linux_hw::ICANON | linux_hw::ECHO | linux_hw::ECHONL | linux_hw::ISIG),
                 0
             );
             assert_eq!(raw_tio.c_oflag, orig_tio.c_oflag);
             assert_eq!(raw_tio.c_cc[linux_hw::VMIN], 1);
             assert_eq!(raw_tio.c_cc[linux_hw::VTIME], 0);
 
-            // Regression: polling an EMPTY PTY first must return cleanly without latching EOF!
+            // Regression: polling an EMPTY PTY first (after TCSAFLUSH dropped stale noise!) must
+            // return cleanly without latching EOF!
             let mut events = Vec::new();
             let t0 = Instant::now();
             for tick in 0..3u64 {
@@ -4283,9 +4380,9 @@ mod tests {
                 assert!(!guard.is_eof());
             }
 
-            // Subsequent `j\r\n` over real PTY MUST decode cleanly to `[RotateCw, OkPress]`
-            // (both post-empty-poll input AND single-OkPress CRLF dedup)!
-            let payload = b"j\r\n";
+            // Subsequent `\x13j\r\n` over real PTY MUST ignore XOFF and decode cleanly to
+            // `[RotateCw, OkPress]` (both post-empty-poll input AND single-OkPress CRLF dedup)!
+            let payload = b"\x13j\r\n";
             assert_eq!(
                 unsafe { write(master_fd, payload.as_ptr() as *const c_void, payload.len()) },
                 payload.len() as isize
@@ -5026,5 +5123,65 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vip_blind_poll_pacing_and_reverse_suppression_reporting_work() {
+        assert_eq!(vip_blind_poll_inter_frame_delay(true), None);
+        assert_eq!(
+            vip_blind_poll_inter_frame_delay(false),
+            Some(Duration::from_millis(VIP_BLIND_POLL_INTER_FRAME_DELAY_MS))
+        );
+
+        let mut st = MenuState::new_main("v1.0.0", Some("Greenlight"), None, true, true);
+        st.is_first_time_install = true;
+        st.cancel_exits_to_stock = true;
+        st.usb = Some(UsbBundleInfo {
+            bundle_dir: PathBuf::from("/mnt/usb"),
+            id: Some("greenlight".to_string()),
+            name: "Greenlight".to_string(),
+            version: Some("2.0.0".to_string()),
+            kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
+            kernel_sha256: "aa".repeat(32),
+            dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
+            dtb_sha256: "bb".repeat(32),
+            initramfs_path: None,
+            initramfs_sha256: None,
+            mzd_boot_initramfs_path: None,
+            mzd_boot_initramfs_sha256: None,
+            two_stage: None,
+            rootfs_tar_sha256: None,
+            cmdline: None,
+            bundled_mzd_boot_sha256: None,
+            bundled_mzd_boot_version: None,
+        });
+        st.apply_initial_screen(InitialScreen::ConfirmInstall);
+
+        // Tick1s in Reverse produces no action and MUST NOT report a false suppression.
+        let (act_tick, sup_tick) =
+            st.handle_input_with_reverse_guard_report(MenuInput::Tick1s, true);
+        assert_eq!(act_tick, MenuAction::None);
+        assert_eq!(sup_tick, None);
+
+        // OkPress on ConfirmInstall Exit (focus=0) in Reverse MUST suppress BootStock and report it!
+        let (act_rev, sup_rev) =
+            st.handle_input_with_reverse_guard_report(MenuInput::OkPress, true);
+        assert_eq!(act_rev, MenuAction::None);
+        assert_eq!(sup_rev, Some(MenuAction::BootStock));
+        assert_eq!(sup_rev.unwrap().log_label(), "boot-stock");
+
+        // Outside Reverse, OkPress immediately emits BootStock with zero suppression.
+        let (act_ok, sup_ok) = st.handle_input_with_reverse_guard_report(MenuInput::OkPress, false);
+        assert_eq!(act_ok, MenuAction::BootStock);
+        assert_eq!(act_ok.log_label(), "boot-stock");
+        assert_eq!(sup_ok, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bench_stdin_guard_bad_fd_fails_closed_not_ready() {
+        let guard = linux_hw::BenchStdinGuard::enter_fd(-1);
+        assert!(!guard.is_ready(), "invalid fd must never report ready");
+        assert!(guard.is_eof(), "invalid fd must fail closed with eof=true");
     }
 }

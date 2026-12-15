@@ -963,6 +963,33 @@ EOF_P3_SEL
     esac
 }
 
+# Check whether a Path A `mmcblk0p4`/`mmcblk0p3` ext4 persistence mountpoint (default
+# `/mnt/p3-persist`) is currently mounted as `ext4` (either `ro` or `rw`) from the expected block
+# device in `/proc/mounts` (non-symlink directory, exact device match, fstype `ext4`).
+# Usage: is_p3_persist_mounted [persist_mnt] [proc_mounts] [p3_dev]
+is_p3_persist_mounted() {
+    pm_mnt="${1:-${MZD_P3_PERSIST_MNT:-/mnt/p3-persist}}"
+    pm_proc="${2:-${MZD_PROC_MOUNTS:-/proc/mounts}}"
+    pm_dev="${3:-}"
+    if [ -z "$pm_dev" ]; then
+        pm_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+    fi
+    while [ "$pm_mnt" != "/" ]; do
+        case "$pm_mnt" in
+            */) pm_mnt="${pm_mnt%/}" ;;
+            *) break ;;
+        esac
+    done
+    [ -n "$pm_mnt" ] && [ -n "$pm_dev" ] && [ ! -L "$pm_mnt" ] && [ -d "$pm_mnt" ] || return 1
+    [ -r "$pm_proc" ] || return 1
+    while read -r _pm_d _pm_m _pm_fs _pm_opts _; do
+        if [ "$_pm_d" = "$pm_dev" ] && [ "$_pm_m" = "$pm_mnt" ] && [ "$_pm_fs" = "ext4" ]; then
+            return 0
+        fi
+    done < "$pm_proc"
+    return 1
+}
+
 # Check whether a Path A `mmcblk0p3` ext4 persistence mountpoint (default `/mnt/p3-persist`) is
 # currently mounted read-write from the expected block device in `/proc/mounts` (non-symlink
 # directory, exact device match, fstype `ext4`, exact `rw` option token).
@@ -1050,6 +1077,156 @@ _p3_write_file_atomic() {
         return 1
     fi
     return 0
+}
+
+# Mount Path A `mmcblk0p4`/`mmcblk0p3` ext4 strictly read-only for zero-write steady-state boot.
+# Usage: mount_ext4_p3_ro_persist <dev> <mnt>
+mount_ext4_p3_ro_persist() {
+    mp_dev="$1"
+    mp_mnt="$2"
+    mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev,noexec "$mp_dev" "$mp_mnt" 2>/dev/null
+}
+
+# Remount an already-mounted `/mnt/p3-persist` ext4 superblock read-write (`commit=1` with
+# fallback), preserving `noatime,nodiratime,nosuid,nodev,noexec` while keeping `/` `MNT_READONLY`.
+# Usage: remount_ext4_p3_persist_rw <mnt>
+remount_ext4_p3_persist_rw() {
+    rm_mnt="$1"
+    if mount -o remount,rw,noatime,nodiratime,nosuid,nodev,noexec,commit=1 "$rm_mnt" 2>/dev/null; then
+        return 0
+    fi
+    mount -o remount,rw,noatime,nodiratime,nosuid,nodev,noexec "$rm_mnt" 2>/dev/null
+}
+
+# Promote `/mnt/p3-persist` AND its 4 `/var` persist bind mounts from `ro` -> `rw` while keeping
+# `/` strictly kernel-locked `MNT_READONLY`.
+# On Linux 6.x/7.x, bind mounts cloned from an `ro` mount inherit their own per-vfsmount
+# `MNT_READONLY` flag, so clearing `SB_RDONLY` on `/mnt/p3-persist` MUST be followed by clearing
+# `MNT_READONLY` on each of the 4 persist bind mounts (`remount,rw,bind,noatime,nodiratime,...`).
+# Usage: promote_p3_persist_bind_mounts_rw <dev> <mnt> <bt_dst> <cp_dst> <mzd_dst> <sh_dst> [proc_mounts]
+promote_p3_persist_bind_mounts_rw() {
+    pr_dev="$1"
+    pr_mnt="$2"
+    pr_bt="$3"
+    pr_cp="$4"
+    pr_mzd="$5"
+    pr_sh="$6"
+    pr_proc="${7:-${MZD_PROC_MOUNTS:-/proc/mounts}}"
+
+    if ! is_p3_persist_mounted_rw "$pr_mnt" "$pr_proc" "$pr_dev"; then
+        if ! remount_ext4_p3_persist_rw "$pr_mnt"; then
+            echo "MZD_P4_RW_PROMOTE_FAIL: superblock remount RW failed for $pr_dev on $pr_mnt" >&2
+            return 1
+        fi
+    fi
+    if ! is_p3_persist_mounted_rw "$pr_mnt" "$pr_proc" "$pr_dev"; then
+        echo "MZD_P4_RW_PROMOTE_FAIL: $pr_mnt not RW in $pr_proc after remount" >&2
+        return 1
+    fi
+
+    for _pr_bm in "$pr_bt" "$pr_cp" "$pr_mzd" "$pr_sh"; do
+        [ -n "$_pr_bm" ] || continue
+        if [ -L "$_pr_bm" ] || [ ! -d "$_pr_bm" ]; then
+            echo "MZD_P4_RW_PROMOTE_FAIL: refusing non-directory/symlink bind mount $_pr_bm" >&2
+            return 1
+        fi
+        if ! is_p3_persist_mounted_rw "$_pr_bm" "$pr_proc" "$pr_dev"; then
+            if ! mount -o remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$_pr_bm" 2>/dev/null; then
+                echo "MZD_P4_RW_PROMOTE_FAIL: bind remount RW failed for $_pr_bm" >&2
+                return 1
+            fi
+        fi
+    done
+    return 0
+}
+
+# Background worker spawned after `mzdd` + `mzd-guest` launch on steady-state RO `p4` boots:
+# waits briefly (`delay_us`, default 200 ms) so Guest ELF/shared-lib page-in reads uncontested
+# DDR52 eMMC bandwidth, then promotes `/mnt/p3-persist` + 4 bind mounts RW (absorbing Toshiba
+# MMC04G's ~600 ms cold-12V first-write FTL stall 100% off the UI critical path!) and atomically
+# stamps `/run/mzd-init/p4-rw-ready`. Fails loudly (NEVER stamps marker on failure!).
+# Usage: promote_p3_persist_rw_async <dev> <mnt> <run_init> <bt_dst> <cp_dst> <mzd_dst> <sh_dst> [proc_mounts] [delay_us]
+promote_p3_persist_rw_async() {
+    pa_dev="$1"
+    pa_mnt="$2"
+    pa_run_init="$3"
+    pa_bt="$4"
+    pa_cp="$5"
+    pa_mzd="$6"
+    pa_sh="$7"
+    pa_proc="${8:-${MZD_PROC_MOUNTS:-/proc/mounts}}"
+    pa_delay_us="${9:-200000}"
+
+    if [ -n "$pa_delay_us" ] && [ "$pa_delay_us" -gt 0 ] 2>/dev/null; then
+        usleep "$pa_delay_us" 2>/dev/null || true
+    fi
+
+    if ! promote_p3_persist_bind_mounts_rw "$pa_dev" "$pa_mnt" "$pa_bt" "$pa_cp" "$pa_mzd" "$pa_sh" "$pa_proc"; then
+        return 1
+    fi
+
+    pa_ready="${pa_run_init}/p4-rw-ready"
+    if ! _p3_write_file_atomic "$pa_ready" "dev=${pa_dev} mnt=${pa_mnt}" 022; then
+        echo "MZD_P4_RW_PROMOTE_FAIL: failed stamping $pa_ready" >&2
+        return 1
+    fi
+    boot_stage "p4_rw_ready"
+    echo "MZD_P4_RW_PROMOTED_OK: dev=${pa_dev} mnt=${pa_mnt}"
+    return 0
+}
+
+# Bounded wait for Guest Frame-1 (`/run/mzd/guest-ready` or `/run/mzd/healthy`) or cold-boot
+# Reverse (`/run/mzd/reverse-early`, preserving FMVSS 111 zero-delay camera bring-up) so
+# `mzdd` + `mzd-guest` own 100% of single-eMMC + 2-core CPU bandwidth until Frame 1 paints.
+# Rejects symlinks and caps strictly at `max_ticks * 25 ms` (default 48 = 1,200 ms) so a slow or
+# crashed Guest can NEVER stall wireless / background service bring-up!
+# Usage: wait_for_guest_first_frame [guest_ready_path] [healthy_path] [reverse_early_path] [max_ticks_25ms]
+wait_for_guest_first_frame() {
+    wg_ready="${1:-/run/mzd/guest-ready}"
+    wg_healthy="${2:-/run/mzd/healthy}"
+    wg_rev="${3:-/run/mzd/reverse-early}"
+    wg_max="${4:-48}"
+    wg_i=0
+    while [ "$wg_i" -lt "$wg_max" ]; do
+        if [ -f "$wg_ready" ] && [ ! -L "$wg_ready" ]; then
+            boot_stage "guest_first_frame_gate_ready"
+            echo "MZD_GUEST_FIRST_FRAME_GATE: reason=guest_ready wait_ms=$((wg_i * 25))"
+            return 0
+        fi
+        if [ -f "$wg_healthy" ] && [ ! -L "$wg_healthy" ]; then
+            boot_stage "guest_first_frame_gate_ready"
+            echo "MZD_GUEST_FIRST_FRAME_GATE: reason=healthy wait_ms=$((wg_i * 25))"
+            return 0
+        fi
+        if [ -f "$wg_rev" ] && [ ! -L "$wg_rev" ]; then
+            boot_stage "guest_first_frame_gate_reverse"
+            echo "MZD_GUEST_FIRST_FRAME_GATE: reason=reverse_early wait_ms=$((wg_i * 25))"
+            return 0
+        fi
+        usleep 25000 2>/dev/null || sleep 1
+        wg_i=$((wg_i + 1))
+    done
+    boot_stage "guest_first_frame_gate_timeout"
+    echo "MZD_GUEST_FIRST_FRAME_GATE: reason=timeout wait_ms=$((wg_max * 25)) (continuing background bring-up)" >&2
+    return 1
+}
+
+# Bounded wait for `/run/mzd-init/p4-rw-ready` before starting RW-requiring services
+# (`bluetoothd`, `cprxd`). Rejects symlinks and logs a loud timeout diagnostic (NEVER silent!).
+# Usage: wait_for_p4_rw_ready [marker_path] [max_ticks_10ms]
+wait_for_p4_rw_ready() {
+    wr_marker="${1:-/run/mzd-init/p4-rw-ready}"
+    wr_max="${2:-800}"
+    wr_i=0
+    while [ "$wr_i" -lt "$wr_max" ]; do
+        if [ -f "$wr_marker" ] && [ ! -L "$wr_marker" ]; then
+            return 0
+        fi
+        usleep 10000 2>/dev/null || sleep 1
+        wr_i=$((wr_i + 1))
+    done
+    echo "MZD_P4_RW_WAIT_TIMEOUT: ${wr_marker} not ready after $((wr_max * 10)) ms; continuing with current mount state" >&2
+    return 1
 }
 
 # Mount Path A `mmcblk0p3` ext4 read-write for persistent bind-mounts (`/mnt/p3-persist`).
@@ -1161,6 +1338,8 @@ init_path_a_p3_persistence() {
     p3p_bm_cp=0
     p3p_bm_mzd=0
     p3p_bm_sh=0
+    p3p_is_rw=0
+    MZD_P3_PERSIST_DEFERRED_RW=0
 
     if [ "$p3p_dir_mode" != "1" ]; then
         if [ ! -b "$p3p_dev" ] || [ -L "$p3p_dev" ]; then
@@ -1170,25 +1349,61 @@ init_path_a_p3_persistence() {
         if ! _p3_ensure_dir "$p3p_mnt" 0700; then
             return 1
         fi
-        if ! is_p3_persist_mounted_rw "$p3p_mnt" "$p3p_proc_mounts" "$p3p_dev"; then
-            # Fast-path: adopt `/run/mzd-boot/p4-root` pre-mounted RW by `slot-init` (< 1 ms,
-            # zero ext4 remount / `-EBUSY` retries!), applying `noexec` strictly on `/mnt/p3-persist`.
+        if is_p3_persist_mounted_rw "$p3p_mnt" "$p3p_proc_mounts" "$p3p_dev"; then
+            p3p_is_rw=1
+        elif is_p3_persist_mounted "$p3p_mnt" "$p3p_proc_mounts" "$p3p_dev"; then
+            p3p_is_rw=0
+        else
+            # Fast-path: adopt `/run/mzd-boot/p4-root` pre-mounted by `slot-init` (< 1 ms,
+            # zero duplicate ext4 mount / `-EBUSY` retries!), applying `noexec` while preserving
+            # `noatime,nodiratime` (and cleanly unmounting `$p3p_mnt` if remount fails!).
             p3p_handoff="${p3p_run_boot}/p4-root"
-            if is_p3_persist_mounted_rw "$p3p_handoff" "$p3p_proc_mounts" "$p3p_dev" \
-                && mount --bind "$p3p_handoff" "$p3p_mnt" 2>/dev/null \
-                && mount -o remount,rw,bind,nosuid,nodev,noexec "$p3p_mnt" 2>/dev/null; then
-                umount "$p3p_handoff" 2>/dev/null || umount -l "$p3p_handoff" 2>/dev/null || true
-                rmdir "$p3p_handoff" 2>/dev/null || true
-                p3p_mounted=1
-            else
+            p3p_adopted=0
+            if is_p3_persist_mounted_rw "$p3p_handoff" "$p3p_proc_mounts" "$p3p_dev"; then
+                if mount --bind "$p3p_handoff" "$p3p_mnt" 2>/dev/null; then
+                    if mount -o remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$p3p_mnt" 2>/dev/null; then
+                        umount "$p3p_handoff" 2>/dev/null || umount -l "$p3p_handoff" 2>/dev/null || true
+                        rmdir "$p3p_handoff" 2>/dev/null || true
+                        p3p_mounted=1
+                        p3p_is_rw=1
+                        p3p_adopted=1
+                    else
+                        umount "$p3p_mnt" 2>/dev/null || umount -l "$p3p_mnt" 2>/dev/null || true
+                    fi
+                fi
+            elif is_p3_persist_mounted "$p3p_handoff" "$p3p_proc_mounts" "$p3p_dev"; then
+                # IMPORTANT (Linux VFS): DO NOT pass `ro` on `remount,bind` here!
+                # The shared ext4 superblock ALREADY has `SB_RDONLY=1` (keeping `$p3p_mnt`
+                # strictly EROFS), whereas passing `ro` on `remount,bind` sets per-vfsmount
+                # `MNT_READONLY=1`, which causes Linux `do_remount()` to reject the later
+                # `remount,rw` with `-EROFS` ("cannot remount read-write, is write-protected")!
+                if mount --bind "$p3p_handoff" "$p3p_mnt" 2>/dev/null; then
+                    if mount -o remount,bind,noatime,nodiratime,nosuid,nodev,noexec "$p3p_mnt" 2>/dev/null; then
+                        umount "$p3p_handoff" 2>/dev/null || umount -l "$p3p_handoff" 2>/dev/null || true
+                        rmdir "$p3p_handoff" 2>/dev/null || true
+                        p3p_mounted=1
+                        p3p_is_rw=0
+                        p3p_adopted=1
+                    else
+                        umount "$p3p_mnt" 2>/dev/null || umount -l "$p3p_mnt" 2>/dev/null || true
+                    fi
+                fi
+            fi
+
+            if [ "$p3p_adopted" -eq 0 ]; then
                 if [ -d "$p3p_handoff" ] && [ ! -L "$p3p_handoff" ]; then
                     umount "$p3p_handoff" 2>/dev/null || umount -l "$p3p_handoff" 2>/dev/null || true
                 fi
-                if ! mount_ext4_p3_rw_persist "$p3p_dev" "$p3p_mnt"; then
-                    echo "MZD_P3_PERSIST_FAIL: mount RW failed for $p3p_dev on $p3p_mnt" >&2
+                if mount_ext4_p3_ro_persist "$p3p_dev" "$p3p_mnt"; then
+                    p3p_mounted=1
+                    p3p_is_rw=0
+                elif mount_ext4_p3_rw_persist "$p3p_dev" "$p3p_mnt"; then
+                    p3p_mounted=1
+                    p3p_is_rw=1
+                else
+                    echo "MZD_P3_PERSIST_FAIL: mount failed for $p3p_dev on $p3p_mnt" >&2
                     return 1
                 fi
-                p3p_mounted=1
             fi
         fi
     else
@@ -1196,6 +1411,7 @@ init_path_a_p3_persistence() {
             echo "MZD_P3_PERSIST_FAIL: missing dir-mode root $p3p_mnt" >&2
             return 1
         fi
+        p3p_is_rw=1
     fi
 
     # Verify genuine Path A partition (`/mzd-boot/boot-state.toml` must exist as regular non-symlink).
@@ -1215,14 +1431,65 @@ init_path_a_p3_persistence() {
     p3p_mzd_guest="${p3p_mzd_src}/guest"
     p3p_sh_src="${p3p_root}/shaders"
     p3p_init_src="${p3p_root}/init"
+    p3p_psk_persist="${p3p_init_src}/wifi-psk"
+    p3p_tz_persist="${p3p_init_src}/timezone"
+    p3p_migrated_stamp="${p3p_root}/.boot1-migrated"
 
+    # Pre-check symlink/type safety and determine whether early RW writes are required (e.g.
+    # Boot #1 creating persist dirs, migrating boot1, or generating permanent Wi-Fi PSK).
+    # Steady-state Boot #2+ needs ZERO writes on `p4` before `mzdd` + `mzd-guest` spawn!
+    p3p_need_early_rw=0
     for _p3p_d in "$p3p_root" "$p3p_bt_src" "$p3p_cp_src" "$p3p_mzd_src" "$p3p_mzd_sys" "$p3p_mzd_guest" "$p3p_sh_src" "$p3p_init_src"; do
-        if ! _p3_ensure_dir "$_p3p_d" 0700; then
+        if [ -L "$_p3p_d" ] || { [ -e "$_p3p_d" ] && [ ! -d "$_p3p_d" ]; }; then
+            echo "MZD_P3_PERSIST_FAIL: refusing symlink or non-directory $_p3p_d" >&2
             _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
             return 1
         fi
-        [ "$P3_ENSURE_DIR_CREATED" -eq 1 ] && p3p_dirty=1
+        if [ ! -d "$_p3p_d" ]; then
+            p3p_need_early_rw=1
+        fi
     done
+    if [ -L "$p3p_psk_persist" ] || [ -d "$p3p_psk_persist" ] \
+        || [ -L "$p3p_tz_persist" ] || [ -d "$p3p_tz_persist" ] \
+        || [ -L "$p3p_migrated_stamp" ] || [ -d "$p3p_migrated_stamp" ]; then
+        echo "MZD_P3_PERSIST_FAIL: refusing symlink or directory metadata under $p3p_root" >&2
+        _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
+        return 1
+    fi
+    if [ ! -f "$p3p_migrated_stamp" ]; then
+        p3p_need_early_rw=1
+    fi
+    p3p_psk_val=""
+    if [ -f "$p3p_psk_persist" ] && [ -r "$p3p_psk_persist" ]; then
+        p3p_cand_psk=$(head -n 1 "$p3p_psk_persist" 2>/dev/null | tr -d '\r\n')
+        if validate_wifi_psk "$p3p_cand_psk"; then
+            p3p_psk_val="$p3p_cand_psk"
+        fi
+    fi
+    if [ -z "$p3p_psk_val" ]; then
+        p3p_need_early_rw=1
+    fi
+
+    # Boot #1 (or missing persist metadata): synchronously promote RW before creating dirs /
+    # migrating boot1 / pinning Wi-Fi PSK so bind mounts inherit RW immediately.
+    if [ "$p3p_dir_mode" != "1" ] && [ "$p3p_is_rw" -eq 0 ] && [ "$p3p_need_early_rw" -eq 1 ]; then
+        if ! remount_ext4_p3_persist_rw "$p3p_mnt"; then
+            echo "MZD_P3_PERSIST_FAIL: early remount RW failed for $p3p_dev on $p3p_mnt" >&2
+            _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
+            return 1
+        fi
+        p3p_is_rw=1
+    fi
+
+    if [ "$p3p_is_rw" -eq 1 ]; then
+        for _p3p_d in "$p3p_root" "$p3p_bt_src" "$p3p_cp_src" "$p3p_mzd_src" "$p3p_mzd_sys" "$p3p_mzd_guest" "$p3p_sh_src" "$p3p_init_src"; do
+            if ! _p3_ensure_dir "$_p3p_d" 0700; then
+                _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
+                return 1
+            fi
+            [ "$P3_ENSURE_DIR_CREATED" -eq 1 ] && p3p_dirty=1
+        done
+    fi
 
     if ! mkdir -p "$p3p_run_init" "$p3p_bt_dst" "$p3p_cp_dst" "$p3p_mzd_dst" "$p3p_sh_dst" 2>/dev/null; then
         echo "MZD_P3_PERSIST_FAIL: failed creating runtime mount destinations" >&2
@@ -1260,17 +1527,6 @@ init_path_a_p3_persistence() {
             _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" 0
             return 1
         fi
-    fi
-
-    p3p_psk_persist="${p3p_init_src}/wifi-psk"
-    p3p_tz_persist="${p3p_init_src}/timezone"
-    p3p_migrated_stamp="${p3p_root}/.boot1-migrated"
-    if [ -L "$p3p_psk_persist" ] || [ -d "$p3p_psk_persist" ] \
-        || [ -L "$p3p_tz_persist" ] || [ -d "$p3p_tz_persist" ] \
-        || [ -L "$p3p_migrated_stamp" ] || [ -d "$p3p_migrated_stamp" ]; then
-        echo "MZD_P3_PERSIST_FAIL: refusing symlink or directory metadata under $p3p_root" >&2
-        _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" "$p3p_bm_sh"
-        return 1
     fi
 
     # One-time seamless upgrade migration from legacy mmcblk0boot1 -> p3:/mzd-boot/persist/.
@@ -1320,19 +1576,18 @@ init_path_a_p3_persistence() {
 
     # Restore or permanently pin per-car CSPRNG Wi-Fi WPA2-PSK on p3 (never log the PSK value!).
     p3p_psk_mode="generated"
-    p3p_psk_val=""
-    if [ -f "$p3p_psk_persist" ] && [ ! -L "$p3p_psk_persist" ] && [ -r "$p3p_psk_persist" ]; then
+    if [ -z "$p3p_psk_val" ] && [ -f "$p3p_psk_persist" ] && [ ! -L "$p3p_psk_persist" ] && [ -r "$p3p_psk_persist" ]; then
         p3p_cand_psk=$(head -n 1 "$p3p_psk_persist" 2>/dev/null | tr -d '\r\n')
         if validate_wifi_psk "$p3p_cand_psk"; then
             p3p_psk_val="$p3p_cand_psk"
-            if [ "$p3p_migrated" -eq 1 ]; then
-                p3p_psk_mode="migrated"
-            else
-                p3p_psk_mode="restored"
-            fi
         fi
     fi
     if [ -n "$p3p_psk_val" ]; then
+        if [ "$p3p_migrated" -eq 1 ]; then
+            p3p_psk_mode="migrated"
+        else
+            p3p_psk_mode="restored"
+        fi
         if ! _p3_write_file_atomic "${p3p_run_init}/wifi-psk" "$p3p_psk_val" 077; then
             _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" "$p3p_bm_sh"
             return 1
@@ -1385,7 +1640,16 @@ init_path_a_p3_persistence() {
         return 1
     fi
 
-    echo "MZD_P3_PERSIST_OK: dev=${p3p_dev} mnt=${p3p_mnt} wifi_psk=${p3p_psk_mode} migrated=${p3p_migrated}"
+    if [ "$p3p_is_rw" -eq 1 ]; then
+        _p3_write_file_atomic "${p3p_run_init}/p4-rw-ready" "dev=${p3p_dev} mnt=${p3p_mnt}" 022 || true
+        MZD_P3_PERSIST_DEFERRED_RW=0
+        p3p_mode_lbl="rw"
+    else
+        MZD_P3_PERSIST_DEFERRED_RW=1
+        p3p_mode_lbl="ro_deferred_rw"
+    fi
+
+    echo "MZD_P3_PERSIST_OK: dev=${p3p_dev} mnt=${p3p_mnt} mode=${p3p_mode_lbl} wifi_psk=${p3p_psk_mode} migrated=${p3p_migrated}"
     return 0
 }
 
@@ -1428,8 +1692,16 @@ settle_path_a_boot_state() {
 
     [ -x "$sp3_bin" ] && [ ! -L "$sp3_bin" ] || return 1
 
-    # Fast-path & shared-superblock safety: reuse live RW `/mnt/p3-persist` directly (ZERO remount,ro!).
-    if is_p3_persist_mounted_rw "$sp3_persist_mnt" "$sp3_proc_mounts" "$sp3_dev"; then
+    # Fast-path & shared-superblock safety: whenever `/mnt/p3-persist` is mounted (RW, or RO
+    # awaiting async promotion), settle directly in-place (promoting RW if needed) and NEVER
+    # mount a second copy + `remount,ro` (which would flip `SB_RDONLY` across `/var`!).
+    if is_p3_persist_mounted "$sp3_persist_mnt" "$sp3_proc_mounts" "$sp3_dev"; then
+        if ! is_p3_persist_mounted_rw "$sp3_persist_mnt" "$sp3_proc_mounts" "$sp3_dev"; then
+            if ! remount_ext4_p3_persist_rw "$sp3_persist_mnt"; then
+                echo "PATH_A_BOOT_SETTLE_FAIL: remount RW failed on live persist mount $sp3_persist_mnt" >&2
+                return 1
+            fi
+        fi
         sp3_live_mb="${sp3_persist_mnt}/mzd-boot"
         sp3_live_state="${sp3_live_mb}/boot-state.toml"
         if [ -L "$sp3_live_mb" ] || [ ! -d "$sp3_live_mb" ] || [ -L "$sp3_live_state" ] || [ ! -f "$sp3_live_state" ]; then

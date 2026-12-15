@@ -42,8 +42,10 @@ use mzdd_core::server::{merge_step, MzdRuntimeServer};
 use mzdd_core::tuner::OemBusTxPolicy;
 use path_a::{
     cmdline_has_live_usb, cmdline_requests_skip_menu, invoke_boot_menu, invoke_reboot_stock,
-    invoke_uninstall, invoke_usb_update, is_p3_persist_active, path_a_p3_has_boot_state,
-    query_p3_persist_avail_bytes, wait_pid_gone, BOOT_MENU_RAN_MARKER, PATH_A_PERSIST_MNT,
+    invoke_uninstall, invoke_usb_update, is_p3_persist_active, is_p3_persist_rw_ready,
+    path_a_p3_has_boot_state, query_p3_persist_avail_bytes, quiesce_p3_persist_ro_for_powerdown,
+    resume_p3_persist_rw_after_cancelled_powerdown, wait_pid_gone, BOOT_MENU_RAN_MARKER,
+    PATH_A_P4_RW_READY_MARKER, PATH_A_PERSIST_MNT,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -56,6 +58,67 @@ use workers::{spawn_linux_workers, LinuxWorkerArgs};
 const RUNTIME_STOCK_BACKUP_FALLBACK: &str = "/run/mzd-boot/ffx00-stock.bin";
 const P3_GUEST_QUOTA_CAP_BYTES: u64 = 256 * 1024 * 1024;
 const P3_GUEST_QUOTA_FALLBACK_BYTES: u64 = 64 * 1024 * 1024;
+const GUEST_READY_MARKER_NAME: &str = "guest-ready";
+const REVERSE_EARLY_MARKER_NAME: &str = "reverse-early";
+const P3_DEFERRED_HW_PREFS_TIMEOUT_MS: u64 = 10_000;
+
+/// Atomically stamp a 0-byte marker file inside `run_dir` (rejecting symlinked `run_dir` or
+/// symlink/non-regular destination paths) so `/init` can gate background services behind Guest
+/// Frame-1 (`CmdGuestReady`) or cold-boot Reverse (`FMVSS 111`) with zero IPC overhead.
+fn write_runtime_marker_atomic(run_dir: &Path, name: &str) -> std::io::Result<()> {
+    let dir_meta = std::fs::symlink_metadata(run_dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(std::io::Error::other(format!(
+            "refusing non-directory run_dir {}",
+            run_dir.display()
+        )));
+    }
+    let dst = run_dir.join(name);
+    if let Ok(m) = std::fs::symlink_metadata(&dst) {
+        if m.file_type().is_symlink() || !m.file_type().is_file() {
+            return Err(std::io::Error::other(format!(
+                "refusing non-regular marker path {}",
+                dst.display()
+            )));
+        }
+    }
+    let tmp = run_dir.join(format!(".{name}.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Remove a stale regular non-symlink marker from `run_dir` on daemon startup.
+fn clear_runtime_marker_if_regular(run_dir: &Path, name: &str) {
+    let dst = run_dir.join(name);
+    if let Ok(m) = std::fs::symlink_metadata(&dst) {
+        if !m.file_type().is_symlink() && m.file_type().is_file() {
+            if let Err(e) = std::fs::remove_file(&dst) {
+                eprintln!("mzdd: failed to clear stale marker {}: {e}", dst.display());
+            }
+        }
+    }
+}
 const DEFAULT_GUEST_QUOTA_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Resolve honest `GuestStorageInfo` backing & quota bytes:
@@ -419,6 +482,23 @@ fn main() {
     let vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>> =
         Arc::new(Mutex::new(VecDeque::with_capacity(VIP_TX_QUEUE_CAP)));
     let mut vip_tx_drops: u64 = 0;
+    let mut p3_quiesced_ro = false;
+    let mut p3_rw_ready = !is_p3_persist_active() || is_p3_persist_rw_ready();
+    let mut deferred_hw_prefs = false;
+    let mut last_rw_ready_check_ms: u64 = 0;
+    clear_runtime_marker_if_regular(&cli.run_dir, GUEST_READY_MARKER_NAME);
+    clear_runtime_marker_if_regular(&cli.run_dir, REVERSE_EARLY_MARKER_NAME);
+    let mut guest_ready_marker_written = false;
+    let mut reverse_early_marker_written = false;
+    if server.engine.dual_rev.is_effective_reverse() {
+        reverse_early_marker_written = true;
+        if let Err(e) = write_runtime_marker_atomic(&cli.run_dir, REVERSE_EARLY_MARKER_NAME) {
+            eprintln!(
+                "mzdd: failed to stamp {}/{REVERSE_EARLY_MARKER_NAME}: {e}",
+                cli.run_dir.display()
+            );
+        }
+    }
     let stop_workers = Arc::new(AtomicBool::new(false));
     let wake = server.wakeup_handle();
 
@@ -567,7 +647,30 @@ fn main() {
         // Drive `/run/mzd/camera.shm` `demand` directly from fused `REVERSE_ACTIVE`, independent
         // of `drm_failover` mode, so `CAP_REVERSE_RENDER=1` Guests receive zero-copy DMABUF frames
         // immediately while `mzd-cam` stays at 0% idle outside Reverse.
-        let _ = cam_demand.sync(server.engine.dual_rev.is_effective_reverse());
+        let eff_reverse = server.engine.dual_rev.is_effective_reverse();
+        let _ = cam_demand.sync(eff_reverse);
+
+        // One-shot `/init` uncontested Frame-1 gate release markers:
+        // - `guest-ready` the microsecond `CmdGuestReady` arrives (after Guest Frame-1 swap)
+        // - `reverse-early` immediately if shifted into Reverse during cold boot (FMVSS 111!)
+        if !guest_ready_marker_written && server.engine.is_guest_ready() {
+            guest_ready_marker_written = true;
+            if let Err(e) = write_runtime_marker_atomic(&cli.run_dir, GUEST_READY_MARKER_NAME) {
+                eprintln!(
+                    "mzdd: failed to stamp {}/{GUEST_READY_MARKER_NAME}: {e}",
+                    cli.run_dir.display()
+                );
+            }
+        }
+        if !reverse_early_marker_written && eff_reverse {
+            reverse_early_marker_written = true;
+            if let Err(e) = write_runtime_marker_atomic(&cli.run_dir, REVERSE_EARLY_MARKER_NAME) {
+                eprintln!(
+                    "mzdd: failed to stamp {}/{REVERSE_EARLY_MARKER_NAME}: {e}",
+                    cli.run_dir.display()
+                );
+            }
+        }
 
         // Store post-DRM-gated PWM BEFORE bumping `lvds_wake_gen` so `mzd-lvds` observes the
         // target PWM via Release-Acquire ordering on the very same wake transition.
@@ -577,8 +680,9 @@ fn main() {
         }
         // Offload normal `hw-prefs.cfg` detents asynchronously (0 us reactor stall!).
         // Strictly when ACC-OFF / powerdown / explicit sync is pending, run the synchronous
-        // durability barrier BEFORE enqueuing VIP TX frames so `PowerdownReady` / `PowerHold(false)`
-        // NEVER reach the VIP MCU before ext4 commits!
+        // durability barrier + clean RO ext4 quiesce BEFORE enqueuing VIP TX frames so
+        // `PowerdownReady` / `PowerHold(false)` NEVER reach the VIP MCU before ext4 commits
+        // and clears `needs_recovery` (saving ~1.1 s on the next cold boot!).
         let powerdown_pending = agg.bus_tx.iter().any(|c| {
             matches!(
                 c,
@@ -586,10 +690,58 @@ fn main() {
                     | mzdd_core::bus::HwBusCommand::PowerHold(false)
             )
         });
+        let power_hold_resumed = agg
+            .bus_tx
+            .iter()
+            .any(|c| matches!(c, mzdd_core::bus::HwBusCommand::PowerHold(true)));
+        if p3_quiesced_ro
+            && !powerdown_pending
+            && (power_hold_resumed || agg.persist_hw_prefs || agg.sync_guest_storage)
+            && resume_p3_persist_rw_after_cancelled_powerdown()
+        {
+            p3_quiesced_ro = false;
+        }
+        // On steady-state Path A RO-boot, defer early `hw-prefs.cfg` writes in RAM while `/init`
+        // finishes background `p4` RO -> RW promotion (typically ~0.5 s after Frame-1) so startup
+        // `SetBrightness`/`SetNightMode` commands never hit spurious `EROFS`, then flush the
+        // coalesced snapshot immediately once `/run/mzd-init/p4-rw-ready` appears (bounded to
+        // 10 s fail-loud ceiling so errors are never swallowed silently).
+        if !p3_rw_ready {
+            let check_due =
+                deferred_hw_prefs && now_ms.saturating_sub(last_rw_ready_check_ms) >= 50;
+            if agg.persist_hw_prefs || check_due || agg.sync_guest_storage || powerdown_pending {
+                last_rw_ready_check_ms = now_ms;
+                if is_p3_persist_rw_ready() {
+                    p3_rw_ready = true;
+                } else if now_ms >= P3_DEFERRED_HW_PREFS_TIMEOUT_MS
+                    || agg.sync_guest_storage
+                    || powerdown_pending
+                {
+                    p3_rw_ready = true;
+                    eprintln!(
+                        "mzdd: WARNING: {PATH_A_P4_RW_READY_MARKER} not present at {now_ms}ms; attempting hw-prefs write without deferral"
+                    );
+                }
+            }
+            if p3_rw_ready && deferred_hw_prefs {
+                deferred_hw_prefs = false;
+                agg.persist_hw_prefs = true;
+            } else if !p3_rw_ready && agg.persist_hw_prefs {
+                deferred_hw_prefs = true;
+                agg.persist_hw_prefs = false;
+            }
+        }
         if agg.sync_guest_storage || powerdown_pending {
             server.flush_persistence(&mut agg);
         } else if agg.persist_hw_prefs {
             server.submit_hw_prefs_async(&mut agg);
+        }
+        if powerdown_pending
+            && !live_usb
+            && !p3_quiesced_ro
+            && quiesce_p3_persist_ro_for_powerdown()
+        {
+            p3_quiesced_ro = true;
         }
         if !agg.bus_tx.is_empty() || !vip_direct_tx.is_empty() {
             if let Ok(mut txq) = vip_tx_queue.lock() {
@@ -1042,5 +1194,46 @@ mod tests {
             resolve_guest_storage_config(false, false, None, 0),
             (GuestStorageBacking::Boot1, DEFAULT_GUEST_QUOTA_BYTES)
         );
+    }
+
+    #[test]
+    fn runtime_marker_atomic_creates_clears_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "mzdd-marker-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        write_runtime_marker_atomic(&base, GUEST_READY_MARKER_NAME).expect("write marker");
+        assert!(base.join(GUEST_READY_MARKER_NAME).is_file());
+        // Overwriting existing regular marker succeeds atomically.
+        write_runtime_marker_atomic(&base, GUEST_READY_MARKER_NAME).expect("rewrite marker");
+
+        clear_runtime_marker_if_regular(&base, GUEST_READY_MARKER_NAME);
+        assert!(!base.join(GUEST_READY_MARKER_NAME).exists());
+
+        #[cfg(unix)]
+        {
+            let decoy = base.join("decoy");
+            std::fs::write(&decoy, b"keep").unwrap();
+            let sym = base.join(GUEST_READY_MARKER_NAME);
+            std::os::unix::fs::symlink(&decoy, &sym).unwrap();
+            assert!(
+                write_runtime_marker_atomic(&base, GUEST_READY_MARKER_NAME).is_err(),
+                "must refuse symlink destination"
+            );
+            clear_runtime_marker_if_regular(&base, GUEST_READY_MARKER_NAME);
+            assert!(
+                std::fs::symlink_metadata(&sym).is_ok(),
+                "must refuse to unlink symlink"
+            );
+            assert_eq!(std::fs::read(&decoy).unwrap(), b"keep");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

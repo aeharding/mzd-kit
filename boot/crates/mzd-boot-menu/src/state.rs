@@ -716,6 +716,25 @@ pub enum MenuAction {
     Preempted,
 }
 
+impl MenuAction {
+    /// Concise, log-safe static label for structured `MZD_BOOT_MENU_ACTION` / Reverse-interlock
+    /// telemetry (never dumps raw paths or multi-line debug state).
+    pub const fn log_label(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::BootInstalled => "boot-installed",
+            Self::BootStock => "boot-stock",
+            Self::TryUsb(_) => "try-usb",
+            Self::InstallUsb(_) => "install-usb",
+            Self::UninstallStock => "uninstall-stock",
+            Self::PersistDefaultOs(_) => "persist-default",
+            Self::Restart => "restart",
+            Self::Dismiss => "dismiss",
+            Self::Preempted => "preempted",
+        }
+    }
+}
+
 /// Complete `mzd-boot` UI state.
 #[derive(Debug, Clone)]
 pub struct MenuState {
@@ -1473,15 +1492,15 @@ impl MenuState {
         }
     }
 
-    /// Apply one input event while enforcing the FMVSS 111 Reverse interlock:
-    /// if Reverse gear is engaged and the event would trigger a flash or kexec action
-    /// (`BootStock`, `TryUsb`, `InstallUsb`, `UninstallStock`), roll back any transition into
-    /// input-locked `Screen::Progress` and suppress the action so the menu remains responsive.
-    pub fn handle_input_with_reverse_guard(
+    /// Apply one input event while enforcing the FMVSS 111 Reverse interlock, returning
+    /// `(effective_action, suppressed_action)` so callers can log explicit
+    /// `MZD_BOOT_REVERSE_SUPPRESSED` diagnostics strictly when an action was actually blocked
+    /// (without spamming on `Tick1s` or navigation events while parked in Reverse).
+    pub fn handle_input_with_reverse_guard_report(
         &mut self,
         input: MenuInput,
         reverse_engaged: bool,
-    ) -> MenuAction {
+    ) -> (MenuAction, Option<MenuAction>) {
         let prev_screen = self.screen;
         let act = self.handle_input(input);
         if reverse_engaged
@@ -1495,9 +1514,22 @@ impl MenuState {
             )
         {
             self.screen = prev_screen;
-            return MenuAction::None;
+            return (MenuAction::None, Some(act));
         }
-        act
+        (act, None)
+    }
+
+    /// Apply one input event while enforcing the FMVSS 111 Reverse interlock:
+    /// if Reverse gear is engaged and the event would trigger a flash or kexec action
+    /// (`BootStock`, `TryUsb`, `InstallUsb`, `UninstallStock`), roll back any transition into
+    /// input-locked `Screen::Progress` and suppress the action so the menu remains responsive.
+    pub fn handle_input_with_reverse_guard(
+        &mut self,
+        input: MenuInput,
+        reverse_engaged: bool,
+    ) -> MenuAction {
+        self.handle_input_with_reverse_guard_report(input, reverse_engaged)
+            .0
     }
 }
 

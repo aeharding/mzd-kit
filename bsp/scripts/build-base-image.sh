@@ -801,9 +801,11 @@ if has_entry("lib/firmware/ti-connectivity/wl1271-nvs.bin") and not has_entry("l
 if has_entry("lib/firmware/ti-connectivity/TI128x_INIT.bts") and not has_entry("lib/firmware/ti-connectivity/TIInit_10.6.15.bts"):
     symlinks["lib/firmware/ti-connectivity/TIInit_10.6.15.bts"] = "TI128x_INIT.bts"
 
-def resolve_in_archive(rel: str):
+def resolve_in_archive(rel: str, required_prefix: str = ""):
     cur = rel
     for _ in range(8):
+        if required_prefix and not cur.startswith(required_prefix):
+            return None, None
         if cur in files:
             return cur, files[cur][1]
         if cur not in symlinks:
@@ -817,6 +819,20 @@ def resolve_in_archive(rel: str):
             return None, None
     return None, None
 
+# Confine every staged `lib/firmware/` symlink strictly inside `lib/firmware/` so a rogue
+# symlink (e.g. `../../bin/busybox` or `/init`) can never escape the firmware tree (`P2-2`).
+for sym_rel, sym_tgt in sorted(symlinks.items()):
+    if not sym_rel.startswith("lib/firmware/"):
+        continue
+    if sym_tgt.startswith("/"):
+        next_rel = norm_rel(sym_tgt)
+    else:
+        next_rel = norm_rel(posixpath.join(posixpath.dirname(sym_rel), sym_tgt))
+    if not next_rel or not next_rel.startswith("lib/firmware/"):
+        raise SystemExit(
+            f"ERROR: slot-initramfs firmware symlink escapes lib/firmware/: {sym_rel} -> {sym_tgt}"
+        )
+
 REQUIRED_FW = (
     "lib/firmware/ti-connectivity/wl128x-nvs.bin",
     "lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin",
@@ -826,7 +842,7 @@ REQUIRED_FW = (
 )
 missing_fw = []
 for req in REQUIRED_FW:
-    tgt, blob = resolve_in_archive(req)
+    tgt, blob = resolve_in_archive(req, required_prefix="lib/firmware/")
     if tgt is None or not blob:
         missing_fw.append(req)
 if missing_fw:

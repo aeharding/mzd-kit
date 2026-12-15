@@ -9,11 +9,13 @@
 #   2. Parses `mzd_boot.slot={a|b}` & `mzd_boot.stage1_ver=` from `/proc/cmdline`.
 #   3. Waits for `/dev/mmcblk0p4` at 5 ms cadence (0 ms when already ready; `p3` fallback ONLY
 #      if `/sys/block/mmcblk0/mmcblk0p4` is absent after 100 ms grace).
-#   4. Mounts the OS/persist partition ONCE at `/run/mzd-boot/p4-root` (`rw,commit=1`),
+#   4. Mounts the OS/persist partition ONCE strictly READ-ONLY at `/run/mzd-boot/p4-root`
+#      (`ro,noatime,nodiratime,nosuid,nodev` — 0 eMMC writes, ~15 ms on clean ACC-OFF!),
 #      bind-mounts `slots/<slot>/rootfs` strictly READ-ONLY (`MNT_READONLY`) onto `/newroot`,
 #      stamps `/run/mzd-boot/p3-booted`, moves `/proc /sys /run /dev` into `/newroot/*`, and
-#      `exec switch_root`s directly into the slot's `/init` (which moves `/run/mzd-boot/p4-root`
-#      to `/mnt/p3-persist` with `noexec` and zero remount/EBUSY retries!).
+#      `exec switch_root`s directly into the slot's `/init` (which adopts `/run/mzd-boot/p4-root`
+#      RO at `/mnt/p3-persist`, launches `mzdd` + `mzd-guest` immediately, and promotes `p4`
+#      + persist bind mounts RW asynchronously in parallel with EGL bring-up!).
 
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
@@ -80,10 +82,10 @@ _slot_pulse_wdi_once() {
 }
 
 if [ "$S1_TEST_MODE" != "1" ]; then
-    [ -d /proc/1 ] || mount -t proc proc /proc
+    [ -r /proc/mounts ] || mount -t proc proc /proc
     _slot_boot_stage "init_start"
-    [ -d /sys/class ] || mount -t sysfs sysfs /sys
-    [ -c /dev/null ] || mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+    _slot_mounted /sys || mount -t sysfs sysfs /sys 2>/dev/null || true
+    _slot_mounted /dev || mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
     mkdir -p /run /newroot 2>/dev/null || true
     _slot_mounted /run || mount -t tmpfs -o size=32M,mode=0755 tmpfs /run 2>/dev/null || true
 fi
@@ -142,14 +144,13 @@ fi
 mkdir -p "$S1_RUN_BOOT" "$S1_P4_MNT" 2>/dev/null || _slot_fail "mkdir ${S1_P4_MNT} failed"
 chmod 700 "$S1_P4_MNT" 2>/dev/null || true
 
-S1_MOUNTED_RW=0
 if [ "$S1_TEST_MODE" != "1" ]; then
-    if mount -t ext4 -o rw,noatime,nodiratime,nosuid,nodev,commit=1 "$S1_DATA_DEV" "$S1_P4_MNT" 2>/dev/null; then
-        S1_MOUNTED_RW=1
-    elif mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev "$S1_DATA_DEV" "$S1_P4_MNT" 2>/dev/null; then
-        S1_MOUNTED_RW=0
-    else
-        _slot_fail "stage1 mount ${S1_DATA_DEV} -> ${S1_P4_MNT} failed"
+    # Mount strictly READ-ONLY so clean ACC-OFF boots perform ZERO eMMC writes in `slot-init`
+    # (~15 ms vs ~1.15 s Toshiba FTL first-write + JBD2 replay); dirty hard-12V cuts still replay
+    # the 4 MiB ext4 journal safely. Main `/init` adopts `/run/mzd-boot/p4-root` RO and promotes
+    # `/mnt/p3-persist` + bind mounts RW asynchronously in parallel with Guest bring-up!
+    if ! mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev "$S1_DATA_DEV" "$S1_P4_MNT" 2>/dev/null; then
+        _slot_fail "stage1 mount RO ${S1_DATA_DEV} -> ${S1_P4_MNT} failed"
     fi
 fi
 
@@ -228,17 +229,12 @@ if [ "$S1_TEST_MODE" = "1" ]; then
 fi
 
 if ! mount --bind "$S1_ROOTFS" /newroot 2>/dev/null \
-    || ! mount -o remount,ro,bind,nosuid,nodev /newroot 2>/dev/null; then
+    || ! mount -o remount,ro,bind,noatime,nodiratime,nosuid,nodev /newroot 2>/dev/null; then
     _slot_fail "bind-mount RO /newroot from ${S1_ROOTFS} failed"
 fi
 
-# If p4 could only be mounted RO, unmount p4-root now so main /init handles remount cleanly;
-# when mounted RW (standard Two-Stage boot), KEEP `/run/mzd-boot/p4-root` mounted across
-# `mount --move /run /newroot/run` so main /init adopts it in < 1 ms with ZERO EBUSY/re-mount!
-if [ "$S1_MOUNTED_RW" -ne 1 ]; then
-    umount "$S1_P4_MNT" 2>/dev/null || umount -l "$S1_P4_MNT" 2>/dev/null || true
-fi
-
+# ALWAYS keep `/run/mzd-boot/p4-root` mounted across `mount --move /run /newroot/run` so main
+# `/init` adopts it onto `/mnt/p3-persist` in < 1 ms with ZERO duplicate ext4 mount/EBUSY retries!
 mount --move /proc /newroot/proc 2>/dev/null || umount /proc 2>/dev/null || true
 mount --move /sys /newroot/sys 2>/dev/null || umount /sys 2>/dev/null || true
 mount --move /run /newroot/run 2>/dev/null || true
