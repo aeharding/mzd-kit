@@ -1963,38 +1963,34 @@ impl MzdCoreEngine {
                 }
             }
             BtBackendUpdate::DeviceAuthorized { address, name } => {
+                // Only update & emit for devices ALREADY in `bt_devices` (same-phone re-pairing
+                // via `JustWorksRepairing`). Never push unbonded/unknown MACs on `Agent1` calls,
+                // because `RequestConfirmation` fires mid-SSP BEFORE the user accepts on iPhone!
                 let norm = address.trim().to_ascii_uppercase();
                 if !norm.is_empty() {
-                    let display_name = if name.trim().is_empty() {
-                        "Bluetooth Device".to_string()
-                    } else {
-                        name.trim().to_string()
-                    };
                     if let Some(existing) = self
                         .bt_devices
                         .iter_mut()
                         .find(|d| d.address.eq_ignore_ascii_case(&norm))
                     {
-                        if existing.name == "Bluetooth Device" && display_name != "Bluetooth Device"
+                        let trimmed = name.trim();
+                        if existing.name == "Bluetooth Device"
+                            && !trimmed.is_empty()
+                            && trimmed != "Bluetooth Device"
                         {
-                            existing.name = display_name;
+                            existing.name = trimmed.to_string();
                         }
                         existing.connected = true;
                         existing.connecting = false;
-                    } else {
-                        self.bt_devices.push(BluetoothDevice {
-                            address: norm.clone(),
-                            name: display_name,
-                            connected: true,
-                            connecting: false,
-                        });
-                        self.bt_devices.sort_by(|a, b| a.address.cmp(&b.address));
+                        self.flight.record(
+                            now_ms,
+                            "bt",
+                            &format!("agent re-authorized paired addr={norm}"),
+                        );
+                        // Always emit a fresh HalEvent::Bluetooth (even when `norm` was already
+                        // listed) so Layer-2 Guests observe same-phone re-pairing immediately.
+                        out.hal_events.push(self.bluetooth_event());
                     }
-                    self.flight
-                        .record(now_ms, "bt", &format!("agent authorized addr={norm}"));
-                    // Always emit a fresh HalEvent::Bluetooth (even when `norm` was already listed,
-                    // e.g. same-phone JustWorksRepairing after iPhone "Forget This Device").
-                    out.hal_events.push(self.bluetooth_event());
                 }
             }
             BtBackendUpdate::SspRequested {
@@ -4134,6 +4130,24 @@ mod tests {
             },
             1_050,
         );
+
+        // Unpaired/unknown MAC firing DeviceAuthorized mid-SSP (before user accepts on phone)
+        // MUST NOT insert a phantom unpaired device or emit HalEvent::Bluetooth!
+        let unbonded_out = eng.on_bt_backend_update(
+            BtBackendUpdate::DeviceAuthorized {
+                address: "02:00:00:00:00:BB".to_string(),
+                name: "Unbonded Phone".to_string(),
+            },
+            1_500,
+        );
+        assert!(
+            unbonded_out.hal_events.is_empty(),
+            "DeviceAuthorized for unknown/unpaired MAC must not emit HalEvent::Bluetooth"
+        );
+        assert!(matches!(
+            eng.bluetooth_event(),
+            HalEvent::Bluetooth { devices, .. } if devices.len() == 1 && devices[0].address == "02:00:00:00:00:AA"
+        ));
 
         // Same-phone re-pair via JustWorksRepairing triggers Agent1 authorization for an already
         // listed MAC -> MUST emit a fresh HalEvent::Bluetooth with connected=true while keeping

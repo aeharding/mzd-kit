@@ -1031,6 +1031,12 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             .is_some_and(|d| d.connected)
     }
 
+    pub fn is_device_paired_or_bonded(&self, path: &str) -> bool {
+        self.devices
+            .get(path)
+            .is_some_and(BluezDeviceInfo::is_paired_or_bonded)
+    }
+
     #[allow(dead_code)]
     pub fn pairing_cmd_gen(&self) -> u64 {
         self.pairing_cmd_gen
@@ -1063,11 +1069,17 @@ impl<T: DbusTransport> BluezDbusClient<T> {
     }
 
     /// Record a pairing window requested before `bootstrap_bluez()` completes so bootstrap does
-    /// not emit a transient `(false, false)` adapter state flicker right before enabling pairing.
+    /// not emit a transient `(false, false)` adapter state flicker right before enabling pairing,
+    /// and pre-bootstrap stale `Adapter1` `PropertiesChanged(Discoverable=false)` signals cannot
+    /// clear `desired_discoverable` or trip `pending_clear_pairable`.
     pub fn set_initial_pairing_intent(&mut self, discoverable: bool, timeout_s: u16) {
         self.desired_discoverable = discoverable;
         if discoverable {
             self.desired_discoverable_timeout_s = timeout_s;
+            self.discoverable_grace_until = Some(Instant::now() + DISCOVERABLE_STALE_SIGNAL_GRACE);
+            self.pending_clear_pairable = false;
+        } else {
+            self.discoverable_grace_until = None;
         }
     }
 
@@ -1939,8 +1951,12 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                                 .push_back(BluezDbusEvent::DiscoverableFailed(
                                     "Bluetooth adapter powered off".into(),
                                 ));
-                        } else if !a.discoverable && a.pairable && !protect_pairing {
-                            self.pending_clear_pairable = true;
+                        } else if !a.discoverable && !protect_pairing {
+                            self.desired_discoverable = false;
+                            self.discoverable_grace_until = None;
+                            if a.pairable {
+                                self.pending_clear_pairable = true;
+                            }
                         }
                     }
                     self.emit_snapshot_diffs();
@@ -3678,6 +3694,15 @@ mod tests {
             client.device_name_for_path(&existing.path),
             Some("Test Phone")
         );
+        assert!(client.is_device_paired_or_bonded(&existing.path));
+
+        // Unbonded device path must report is_device_paired_or_bonded == false so bt_worker
+        // never emits DeviceAuthorized mid-SSP before the user accepts pairing on their phone.
+        let unbonded = dev_info("02:00:00:00:00:66", "Brand New Phone", false, false);
+        client
+            .devices
+            .insert(unbonded.path.clone(), unbonded.clone());
+        assert!(!client.is_device_paired_or_bonded(&unbonded.path));
 
         // Async Connect returning org.bluez.Error.AlreadyConnected must report connected=true
         // (NEVER DeviceConnectFailed -> connected=false!).
@@ -3696,6 +3721,89 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, BluezDbusEvent::DeviceConnectFailed { .. })),
             "AlreadyConnected must NEVER emit DeviceConnectFailed: {already_evs:?}"
+        );
+    }
+
+    #[test]
+    fn dbus_pre_bootstrap_pairing_intent_and_simultaneous_expiry_behave_cleanly() {
+        let mut client =
+            BluezDbusClient::from_transport(MockDbusTransport::new(vec![]), 0).unwrap();
+        // Simulate StartPairing arriving BEFORE bootstrap completes, followed by stale Adapter1
+        // PropertiesChanged(Discoverable=false, Pairable=true) while bluetoothd AutoEnable settles.
+        client.set_initial_pairing_intent(true, 120);
+        client.transport_mut().emit_signal(
+            "/org/bluez/hci0",
+            DBUS_IFACE_PROPS,
+            "PropertiesChanged",
+            vec![
+                DbusValue::String(BLUEZ_IFACE_ADAPTER.into()),
+                dict_sv(vec![
+                    pv("Powered", DbusValue::Bool(true)),
+                    pv("Discoverable", DbusValue::Bool(false)),
+                    pv("Pairable", DbusValue::Bool(true)),
+                ]),
+                DbusValue::Array("s".into(), vec![]),
+            ],
+        );
+        let pre_evs = client.poll().unwrap();
+        assert!(
+            client.desired_discoverable && !client.pending_clear_pairable,
+            "pre-bootstrap stale Discoverable=false must preserve desired_discoverable and not trip pending_clear_pairable"
+        );
+        assert!(
+            !pre_evs.contains(&BluezDbusEvent::AdapterStateChanged {
+                discoverable: false,
+                pairable: false,
+            }),
+            "must not emit premature (false, false) while pairing intent is active: {pre_evs:?}"
+        );
+
+        // Now bootstrap completes and pairing activates cleanly.
+        assert!(client.bootstrap_bluez("Mazda Greenlight").unwrap());
+        client.set_discoverable(true, 120).unwrap();
+        let _ = client.poll().unwrap();
+        assert!(client.transport.discoverable && client.transport.pairable);
+
+        // Expire grace window and deliver simultaneous Discoverable=false + Pairable=false
+        // expiry -> must clear desired_discoverable so a later idle Powered=false does NOT
+        // emit a spurious DiscoverableFailed("Bluetooth adapter powered off").
+        client.discoverable_grace_until = Instant::now().checked_sub(Duration::from_millis(1));
+        client.transport_mut().emit_signal(
+            "/org/bluez/hci0",
+            DBUS_IFACE_PROPS,
+            "PropertiesChanged",
+            vec![
+                DbusValue::String(BLUEZ_IFACE_ADAPTER.into()),
+                dict_sv(vec![
+                    pv("Discoverable", DbusValue::Bool(false)),
+                    pv("Pairable", DbusValue::Bool(false)),
+                ]),
+                DbusValue::Array("s".into(), vec![]),
+            ],
+        );
+        let exp_evs = client.poll().unwrap();
+        assert!(!client.desired_discoverable);
+        assert!(exp_evs.contains(&BluezDbusEvent::AdapterStateChanged {
+            discoverable: false,
+            pairable: false,
+        }));
+
+        client.transport_mut().emit_signal(
+            "/org/bluez/hci0",
+            DBUS_IFACE_PROPS,
+            "PropertiesChanged",
+            vec![
+                DbusValue::String(BLUEZ_IFACE_ADAPTER.into()),
+                dict_sv(vec![pv("Powered", DbusValue::Bool(false))]),
+                DbusValue::Array("s".into(), vec![]),
+            ],
+        );
+        let idle_off_evs = client.poll().unwrap();
+        assert!(
+            !idle_off_evs
+                .iter()
+                .any(|e| matches!(e, BluezDbusEvent::DiscoverableFailed(_))),
+            "idle Powered=false after expiry must not emit spurious DiscoverableFailed: {idle_off_evs:?}"
         );
     }
 }

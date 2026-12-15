@@ -310,7 +310,6 @@ pub mod linux {
     const BT_ADAPTER_UNAVAILABLE_FAULT: &str = "Bluetooth adapter (hci0) unavailable";
     const BT_ADAPTER_NOT_READY_FAULT: &str = "Bluetooth adapter not ready";
     const PAIRING_BOOTSTRAP_WAIT_MAX: Duration = Duration::from_millis(2_500);
-    const CPRXD_CONTROL_SOCK: &str = "/run/cprxd/control.sock";
     const BLUEZ_PERSIST_DIR: &str = "/var/lib/bluetooth";
 
     /// Non-blocking handle for sending [`BtHwCommand`]s to the background BlueZ 5 D-Bus worker.
@@ -485,9 +484,14 @@ pub mod linux {
                     } => {
                         if discoverable && pairable {
                             self.pairing_start_requested_at = None;
+                            self.desired_discoverable = true;
+                            self.desired_pairable = true;
+                        } else if self.pairing_start_requested_at.is_none() {
+                            // Preserve pending StartPairing intent if a stale pre-bootstrap
+                            // `(false, false)` signal arrives before bootstrap completes.
+                            self.desired_discoverable = discoverable;
+                            self.desired_pairable = pairable;
                         }
-                        self.desired_discoverable = discoverable;
-                        self.desired_pairable = pairable;
                         self.emit(BtBackendUpdate::AdapterState {
                             discoverable,
                             pairable,
@@ -519,17 +523,27 @@ pub mod linux {
                         });
                     }
                     BluezDbusEvent::AgentAuthorized { device_path, .. } => {
-                        if self.bootstrapped {
-                            self.sync_bluez_persist_now("agent_authorized");
-                        }
-                        if let Some(address) = mac_from_device_path(&device_path) {
-                            let name = self
-                                .client
-                                .as_ref()
-                                .and_then(|c| c.device_name_for_path(&device_path))
-                                .unwrap_or("Bluetooth Device")
-                                .to_string();
-                            self.emit(BtBackendUpdate::DeviceAuthorized { address, name });
+                        // Only flush & emit DeviceAuthorized for ALREADY-paired/bonded devices
+                        // (same-phone JustWorksRepairing). Brand-new pairings call
+                        // `RequestConfirmation` mid-SSP BEFORE the user taps "Pair" on iPhone and
+                        // authoritatively complete via `Bonded=true` -> `PairedDevicesChanged`.
+                        let already_paired = self
+                            .client
+                            .as_ref()
+                            .is_some_and(|c| c.is_device_paired_or_bonded(&device_path));
+                        if already_paired {
+                            if self.bootstrapped {
+                                self.sync_bluez_persist_now("agent_authorized");
+                            }
+                            if let Some(address) = mac_from_device_path(&device_path) {
+                                let name = self
+                                    .client
+                                    .as_ref()
+                                    .and_then(|c| c.device_name_for_path(&device_path))
+                                    .unwrap_or("Bluetooth Device")
+                                    .to_string();
+                                self.emit(BtBackendUpdate::DeviceAuthorized { address, name });
+                            }
                         }
                     }
                     BluezDbusEvent::AgentCancelled => {
@@ -689,21 +703,9 @@ pub mod linux {
         }
 
         fn handle_connect_cmd(&mut self, address: String) {
-            // When `cprxd` owns Wireless CarPlay iAP2 RFCOMM (`ConnectProfile(IAP2_PHONE_UUID)`),
-            // never issue a competing generic `Device1.Connect()` from `mzdd`.
-            if Path::new(CPRXD_CONTROL_SOCK).exists() {
-                let connected = self
-                    .client
-                    .as_ref()
-                    .is_some_and(|c| c.is_device_connected(&address));
-                eprintln!(
-                    "mzdd: bluez skipping generic Device1.Connect({address}) while cprxd owns profile connect (connected={connected})"
-                );
-                self.emit(BtBackendUpdate::DeviceConnected { address, connected });
-                return;
-            }
             if self.bootstrapped && self.client.is_some() {
                 self.call_client("connect", |c| c.connect_device(&address));
+                self.poll_bus();
             } else {
                 self.pending_connect_addr = Some(address);
             }
