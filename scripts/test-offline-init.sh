@@ -4896,6 +4896,33 @@ else
     fail "Mesa overlay gate (21g-3): override check failed (ovr_rc=${MESA_OVR_RC} sym_rc=${MESA_OVR_SYM_RC})"
 fi
 
+# 21g-4 (P0-1 + P2-1): reject spoofed duplicate mesa_ver lines (22.3.6 followed by 24.0.9) AND
+# verify the Docker stage delegates to --check-mesa-overlay with valid inner bash syntax!
+mkdir -p "${MESA_G}/dup-ver/usr/share/mzd"
+printf 'profile=bookworm\nmesa_ver=22.3.6\nmesa_ver=24.0.9\nshader_cache=enabled\n' > "${MESA_G}/dup-ver/usr/share/mzd/mesa-profile.txt"
+MESA_DUP_RC=0
+MESA_DUP_OUT=$("${REPO_DIR}/bsp/scripts/build-base-image.sh" --check-mesa-overlay "${MESA_G}/dup-ver" 2>&1) || MESA_DUP_RC=$?
+DOCKER_INNER_RC=0
+python3 - "${REPO_DIR}/bsp/scripts/build-base-image.sh" << 'PYEOF' | bash -n 2>&1 || DOCKER_INNER_RC=$?
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    src = fh.read()
+marker = '"$GREENLIGHT_KERNEL_IMAGE" bash -c \'\n'
+i = src.index(marker) + len(marker)
+# Extract up to the matching closing single quote at column 0 of the docker run block.
+end = src.index("\n'\n", i)
+# Unescape '\'' sequences exactly as outer bash does for single-quoted strings.
+inner = src[i:end].replace("'\\''", "'")
+sys.stdout.write(inner + "\n")
+PYEOF
+if [ "$MESA_DUP_RC" -ne 0 ] && printf '%s\n' "$MESA_DUP_OUT" | grep -Fq "stale mesa_ver='22.3.6'" \
+    && [ "$DOCKER_INNER_RC" -eq 0 ] \
+    && grep -Fq 'bash /gl/bsp/scripts/build-base-image.sh --check-mesa-overlay /etnaviv' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
+    pass "Mesa overlay gate (21g-4 P0-1 + P2-1): rejects spoofed duplicate mesa_ver=22.3.6 and Docker inner bash -c passes bash -n via single-source --check-mesa-overlay"
+else
+    fail "Mesa overlay gate (21g-4 P0-1 + P2-1): failed (dup_rc=${MESA_DUP_RC} inner_rc=${DOCKER_INNER_RC} dup_out='${MESA_DUP_OUT}')"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then
