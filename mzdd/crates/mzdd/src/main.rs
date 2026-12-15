@@ -483,7 +483,7 @@ fn main() {
         Arc::new(Mutex::new(VecDeque::with_capacity(VIP_TX_QUEUE_CAP)));
     let mut vip_tx_drops: u64 = 0;
     let mut p3_quiesced_ro = false;
-    let mut p3_rw_ready = !is_p3_persist_active() || is_p3_persist_rw_ready();
+    let mut p3_rw_ready = !p3_persist_active || is_p3_persist_rw_ready();
     let mut deferred_hw_prefs = false;
     let mut last_rw_ready_check_ms: u64 = 0;
     clear_runtime_marker_if_regular(&cli.run_dir, GUEST_READY_MARKER_NAME);
@@ -927,6 +927,19 @@ fn main() {
             drm_failover.set_mode(final_mode);
         }
 
+        if deferred_hw_prefs
+            && (agg.request_boot_menu
+                || agg.request_reboot_stock
+                || agg.request_uninstall
+                || agg.request_usb_update.is_some())
+            && is_p3_persist_rw_ready()
+        {
+            deferred_hw_prefs = false;
+            p3_rw_ready = true;
+            agg.persist_hw_prefs = true;
+            server.submit_hw_prefs_async(&mut agg);
+        }
+
         if agg.request_boot_menu {
             server.flush_hw_prefs_blocking();
             boot_prompt.preempt_now();
@@ -984,6 +997,13 @@ fn main() {
         }
     }
 
+    if deferred_hw_prefs && is_p3_persist_rw_ready() {
+        let mut final_out = mzdd_core::engine::EngineStepOutput {
+            persist_hw_prefs: true,
+            ..Default::default()
+        };
+        server.submit_hw_prefs_async(&mut final_out);
+    }
     server.flush_hw_prefs_blocking();
     stop_workers.store(true, Ordering::Release);
     #[cfg(target_os = "linux")]

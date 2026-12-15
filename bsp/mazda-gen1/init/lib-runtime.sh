@@ -1119,6 +1119,14 @@ promote_p3_persist_bind_mounts_rw() {
             return 1
         fi
     fi
+    # Defense-in-depth: if `$pr_mnt` ever carried per-vfsmount `MNT_READONLY=1`, clearing
+    # `SB_RDONLY` above still leaves it `ro` until `MS_REMOUNT|MS_BIND` with `MS_RDONLY=0` runs.
+    if ! is_p3_persist_mounted_rw "$pr_mnt" "$pr_proc" "$pr_dev"; then
+        if ! mount -o remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$pr_mnt" 2>/dev/null; then
+            echo "MZD_P4_RW_PROMOTE_FAIL: bind remount RW failed for $pr_dev on $pr_mnt" >&2
+            return 1
+        fi
+    fi
     if ! is_p3_persist_mounted_rw "$pr_mnt" "$pr_proc" "$pr_dev"; then
         echo "MZD_P4_RW_PROMOTE_FAIL: $pr_mnt not RW in $pr_proc after remount" >&2
         return 1
@@ -1372,13 +1380,16 @@ init_path_a_p3_persistence() {
                     fi
                 fi
             elif is_p3_persist_mounted "$p3p_handoff" "$p3p_proc_mounts" "$p3p_dev"; then
-                # IMPORTANT (Linux VFS): DO NOT pass `ro` on `remount,bind` here!
-                # The shared ext4 superblock ALREADY has `SB_RDONLY=1` (keeping `$p3p_mnt`
-                # strictly EROFS), whereas passing `ro` on `remount,bind` sets per-vfsmount
-                # `MNT_READONLY=1`, which causes Linux `do_remount()` to reject the later
-                # `remount,rw` with `-EROFS` ("cannot remount read-write, is write-protected")!
+                # IMPORTANT (BusyBox `mount` + Linux VFS): MUST pass explicit `rw` alongside `bind`!
+                # BusyBox `mount` reads existing `/proc/mounts` options (which show `ro` whenever
+                # `SB_RDONLY=1`) and prepends them before `-o`. Omitting `rw` causes BusyBox to
+                # re-inject `MS_RDONLY=1` into `mount(2)`, setting per-vfsmount `MNT_READONLY=1`
+                # on `$p3p_mnt` and breaking subsequent non-bind `remount,rw`! Passing explicit
+                # `remount,rw,bind,...` sends `MS_REMOUNT|MS_BIND` with `MS_RDONLY=0`, which
+                # routes strictly to Linux `do_reconfigure_mnt()` — preventing `MNT_READONLY=1`
+                # while leaving `SB_RDONLY=1` completely untouched (0 eMMC writes, still EROFS!).
                 if mount --bind "$p3p_handoff" "$p3p_mnt" 2>/dev/null; then
-                    if mount -o remount,bind,noatime,nodiratime,nosuid,nodev,noexec "$p3p_mnt" 2>/dev/null; then
+                    if mount -o remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$p3p_mnt" 2>/dev/null; then
                         umount "$p3p_handoff" 2>/dev/null || umount -l "$p3p_handoff" 2>/dev/null || true
                         rmdir "$p3p_handoff" 2>/dev/null || true
                         p3p_mounted=1
@@ -1477,6 +1488,15 @@ init_path_a_p3_persistence() {
             echo "MZD_P3_PERSIST_FAIL: early remount RW failed for $p3p_dev on $p3p_mnt" >&2
             _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
             return 1
+        fi
+        # Defense-in-depth: also clear any pre-existing per-vfsmount `MNT_READONLY=1` on `$p3p_mnt`.
+        if ! is_p3_persist_mounted_rw "$p3p_mnt" "$p3p_proc_mounts" "$p3p_dev"; then
+            if ! mount -o remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$p3p_mnt" 2>/dev/null \
+                || ! is_p3_persist_mounted_rw "$p3p_mnt" "$p3p_proc_mounts" "$p3p_dev"; then
+                echo "MZD_P3_PERSIST_FAIL: early bind remount RW failed for $p3p_dev on $p3p_mnt" >&2
+                _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
+                return 1
+            fi
         fi
         p3p_is_rw=1
     fi
@@ -1700,6 +1720,12 @@ settle_path_a_boot_state() {
             if ! remount_ext4_p3_persist_rw "$sp3_persist_mnt"; then
                 echo "PATH_A_BOOT_SETTLE_FAIL: remount RW failed on live persist mount $sp3_persist_mnt" >&2
                 return 1
+            fi
+            if ! is_p3_persist_mounted_rw "$sp3_persist_mnt" "$sp3_proc_mounts" "$sp3_dev"; then
+                if ! mount -o remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$sp3_persist_mnt" 2>/dev/null; then
+                    echo "PATH_A_BOOT_SETTLE_FAIL: bind remount RW failed on live persist mount $sp3_persist_mnt" >&2
+                    return 1
+                fi
             fi
         fi
         sp3_live_mb="${sp3_persist_mnt}/mzd-boot"

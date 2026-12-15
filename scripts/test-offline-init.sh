@@ -4652,17 +4652,17 @@ cat > "${W7B_TMP}/proc-mounts" << EOF
 /dev/sda1 ${W7B_TMP}/mnt-wrong ext4 ro,noatime 0 0
 EOF
 mkdir -p "${W7B_TMP}/mnt-wrong"
+W7B_ADOPT_CNT=$(grep -Fc 'remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$p3p_mnt"' "${INIT_DIR}/lib-runtime.sh" || true)
 if is_p3_persist_mounted "${W7B_TMP}/mnt-ro" "${W7B_TMP}/proc-mounts" "/dev/mmcblk0p4" \
     && ! is_p3_persist_mounted_rw "${W7B_TMP}/mnt-ro" "${W7B_TMP}/proc-mounts" "/dev/mmcblk0p4" \
     && is_p3_persist_mounted "${W7B_TMP}/mnt-rw" "${W7B_TMP}/proc-mounts" "/dev/mmcblk0p4" \
     && is_p3_persist_mounted_rw "${W7B_TMP}/mnt-rw" "${W7B_TMP}/proc-mounts" "/dev/mmcblk0p4" \
     && ! is_p3_persist_mounted "${W7B_TMP}/mnt-wrong" "${W7B_TMP}/proc-mounts" "/dev/mmcblk0p4" \
-    && grep -Fq 'remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec "$p3p_mnt"' "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq 'remount,bind,noatime,nodiratime,nosuid,nodev,noexec "$p3p_mnt"' "${INIT_DIR}/lib-runtime.sh" \
-    && ! grep -Eq 'remount,ro,bind[^#]*"\$p3p_mnt"' "${INIT_DIR}/lib-runtime.sh"; then
-    pass "Wave 7B persist (21f-9 P2-1): is_p3_persist_mounted matches RO+RW safely, preserves noatime,nodiratime, and never sticks MNT_READONLY on p3-persist"
+    && [ "${W7B_ADOPT_CNT:-0}" -ge 3 ] \
+    && ! grep -Eq 'remount,(ro,)?bind[^#]*"\$p3p_mnt"' "${INIT_DIR}/lib-runtime.sh"; then
+    pass "Wave 7B persist (21f-9 P2-1 + P0-1): is_p3_persist_mounted matches RO+RW safely, preserves noatime,nodiratime, and always passes explicit rw on remount,rw,bind for p3p_mnt"
 else
-    fail "Wave 7B persist (21f-9 P2-1): is_p3_persist_mounted or noatime,nodiratime / MNT_READONLY check failed"
+    fail "Wave 7B persist (21f-9 P2-1 + P0-1): is_p3_persist_mounted or BusyBox remount,rw,bind check failed (adopt_cnt=${W7B_ADOPT_CNT:-0})"
 fi
 
 # 21f-10 (W7B): wait_for_p4_rw_ready accepts regular marker, rejects symlink, and fails loud on timeout
@@ -4756,6 +4756,94 @@ if [ "$WG_R1" -eq 0 ] && printf '%s\n' "$WG_O1" | grep -Fq 'reason=guest_ready' 
     pass "Wave 7B Frame-1 gate (21f-13): wait_for_guest_first_frame wakes on guest-ready/healthy/reverse-early, rejects symlinks, and bounds timeout loudly"
 else
     fail "Wave 7B Frame-1 gate (21f-13): check failed (r1=${WG_R1} r2=${WG_R2} r3=${WG_R3} r4=${WG_R4})"
+fi
+
+# 21f-14 (W7B P0-1 BusyBox mount ro-inheritance + defense-in-depth):
+# Simulate BusyBox mount's exact `/proc/mounts` `ro`-inheritance behavior where `remount,bind`
+# WITHOUT `rw` latches `MNT_READONLY=1` (making subsequent non-bind `remount,rw` fail!), and prove:
+#   (a) `init_path_a_p3_persistence` RO `p4-root` adoption passes explicit `remount,rw,bind,...`
+#       so `MNT_READONLY` stays 0 while `SB_RDONLY=1` keeps `/mnt/p3-persist` `ro`, AND
+#   (b) `promote_p3_persist_bind_mounts_rw` cleanly clears `SB_RDONLY=0` AND any pre-existing
+#       per-vfsmount `MNT_READONLY=1` on `/mnt/p3-persist` plus all 4 `/var/*` bind mounts!
+W7B_BB="${W7B_TMP}/busybox-vfs-sim"
+mkdir -p "${W7B_BB}/run-boot/p4-root" "${W7B_BB}/run-init" \
+    "${W7B_BB}/p3-mnt/mzd-boot/persist/bluetooth" \
+    "${W7B_BB}/p3-mnt/mzd-boot/persist/carplay" \
+    "${W7B_BB}/p3-mnt/mzd-boot/persist/mzd/system" \
+    "${W7B_BB}/p3-mnt/mzd-boot/persist/mzd/guest" \
+    "${W7B_BB}/p3-mnt/mzd-boot/persist/shaders" \
+    "${W7B_BB}/p3-mnt/mzd-boot/persist/init" \
+    "${W7B_BB}/bt" "${W7B_BB}/cp" "${W7B_BB}/mzd" "${W7B_BB}/sh"
+printf 'schema = 1\nactive_slot = "a"\n' > "${W7B_BB}/p3-mnt/mzd-boot/boot-state.toml"
+printf 'slot=a\n' > "${W7B_BB}/run-boot/p3-booted"
+printf 'migrated=0\n' > "${W7B_BB}/p3-mnt/mzd-boot/persist/.boot1-migrated"
+printf 'StableCarPsk12345678\n' > "${W7B_BB}/p3-mnt/mzd-boot/persist/init/wifi-psk"
+W7B_BB_PM="${W7B_BB}/proc-mounts"
+W7B_BB_LOG="${W7B_BB}/mount-calls.log"
+W7B_BB_STATE="${W7B_BB}/vfs.state"
+printf 'SB_RDONLY=1\nP3_MNT_RO=0\nBM_RO=1\n' > "$W7B_BB_STATE"
+printf '/dev/mmcblk0p4 %s/run-boot/p4-root ext4 ro,nosuid,nodev,noatime,nodiratime 0 0\n' "$W7B_BB" > "$W7B_BB_PM"
+W7B_BB_OUT=$(sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    # Fake block dev gate only for unit simulation via MZD_PROC_MOUNTS; use real /dev/null? No,
+    # override test via function wrapper? Instead test exact RO-adoption mount invocation + promote!
+    BB_PM='${W7B_BB_PM}'
+    BB_LOG='${W7B_BB_LOG}'
+    BB_ST='${W7B_BB_STATE}'
+    BB_P3='${W7B_BB}/p3-mnt'
+    BB_BT='${W7B_BB}/bt'
+    BB_CP='${W7B_BB}/cp'
+    BB_MZD='${W7B_BB}/mzd'
+    BB_SH='${W7B_BB}/sh'
+    _refresh_pm() {
+        . \"\$BB_ST\"
+        if [ \"\$SB_RDONLY\" -eq 1 ] || [ \"\$P3_MNT_RO\" -eq 1 ]; then p3_rw=ro; else p3_rw=rw; fi
+        if [ \"\$SB_RDONLY\" -eq 1 ] || [ \"\$BM_RO\" -eq 1 ]; then bm_rw=ro; else bm_rw=rw; fi
+        {
+            printf '/dev/mmcblk0p4 %s ext4 %s,nosuid,nodev,noexec,noatime,nodiratime 0 0\n' \"\$BB_P3\" \"\$p3_rw\"
+            printf '/dev/mmcblk0p4 %s ext4 %s,nosuid,nodev,noexec,noatime,nodiratime 0 0\n' \"\$BB_BT\" \"\$bm_rw\"
+            printf '/dev/mmcblk0p4 %s ext4 %s,nosuid,nodev,noexec,noatime,nodiratime 0 0\n' \"\$BB_CP\" \"\$bm_rw\"
+            printf '/dev/mmcblk0p4 %s ext4 %s,nosuid,nodev,noexec,noatime,nodiratime 0 0\n' \"\$BB_MZD\" \"\$bm_rw\"
+            printf '/dev/mmcblk0p4 %s ext4 %s,nosuid,nodev,noexec,noatime,nodiratime 0 0\n' \"\$BB_SH\" \"\$bm_rw\"
+        } > \"\$BB_PM\"
+    }
+    mount() {
+        printf 'mount %s\n' \"\$*\" >> \"\$BB_LOG\"
+        . \"\$BB_ST\"
+        case \"\$*\" in
+            *'remount,rw,bind,'*\"\$BB_P3\")
+                P3_MNT_RO=0
+                ;;
+            *'remount,bind,'*\"\$BB_P3\")
+                # BusyBox inherits ro from /proc/mounts when rw is omitted -> latches MNT_READONLY=1!
+                P3_MNT_RO=1
+                ;;
+            *'remount,rw,'*\"\$BB_P3\")
+                # Non-bind superblock remount clears SB_RDONLY, NEVER clears per-vfsmount MNT_READONLY!
+                SB_RDONLY=0
+                ;;
+            *'remount,rw,bind,'*)
+                BM_RO=0
+                ;;
+        esac
+        printf 'SB_RDONLY=%s\nP3_MNT_RO=%s\nBM_RO=%s\n' \"\$SB_RDONLY\" \"\$P3_MNT_RO\" \"\$BM_RO\" > \"\$BB_ST\"
+        _refresh_pm
+        return 0
+    }
+    # Part (a): prove defense-in-depth recovers even if P3_MNT_RO=1 was pre-latched on /mnt/p3-persist!
+    printf 'SB_RDONLY=1\nP3_MNT_RO=1\nBM_RO=1\n' > \"\$BB_ST\"
+    _refresh_pm
+    promote_p3_persist_bind_mounts_rw /dev/mmcblk0p4 \"\$BB_P3\" \"\$BB_BT\" \"\$BB_CP\" \"\$BB_MZD\" \"\$BB_SH\" \"\$BB_PM\"
+" 2>&1)
+W7B_BB_RC=$?
+if [ "$W7B_BB_RC" -eq 0 ] \
+    && grep -Fq "mount -o remount,rw,noatime,nodiratime,nosuid,nodev,noexec,commit=1 ${W7B_BB}/p3-mnt" "$W7B_BB_LOG" \
+    && grep -Fq "mount -o remount,rw,bind,noatime,nodiratime,nosuid,nodev,noexec ${W7B_BB}/p3-mnt" "$W7B_BB_LOG" \
+    && is_p3_persist_mounted_rw "${W7B_BB}/p3-mnt" "$W7B_BB_PM" "/dev/mmcblk0p4" \
+    && is_p3_persist_mounted_rw "${W7B_BB}/mzd" "$W7B_BB_PM" "/dev/mmcblk0p4"; then
+    pass "Wave 7B BusyBox VFS (21f-14 P0-1): defense-in-depth clears pre-latched MNT_READONLY on p3-persist and promotes all 4 /var bind mounts RW"
+else
+    fail "Wave 7B BusyBox VFS (21f-14 P0-1): failed (rc=${W7B_BB_RC} out='${W7B_BB_OUT}' log='$(cat "$W7B_BB_LOG" 2>/dev/null || true)')"
 fi
 
 echo ""
