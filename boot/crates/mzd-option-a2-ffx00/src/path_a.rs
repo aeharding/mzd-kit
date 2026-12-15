@@ -1146,11 +1146,14 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
                         .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
 
                     // Commit MZB1 to boot1 sectors 1 & 5 STRICTLY BEFORE flipping /dev/ffx00 Sector 0
-                    // so Stage 1 has exact verified p3/p4 LBAs on the very first cold boot!
+                    // so Stage 1 has exact verified p3/p4 LBAs on the very first cold boot.
+                    // Mark `pending_slot = Some(SlotId::A)` so the very first boot after install
+                    // receives full 3-strike trial protection before `settle-boot` transitions to
+                    // zero-write steady-state boots (`pending_slot = None, boot_attempts = 0`).
                     let init_mzb1 = Mzb1ControlBlock {
                         seq: 1,
                         active_slot: SlotId::A,
-                        pending_slot: None,
+                        pending_slot: Some(SlotId::A),
                         default_os: DefaultOs::Custom,
                         next_action: Mzb1NextAction::InstallComplete,
                         boot_attempts: 0,
@@ -4004,7 +4007,7 @@ mod tests {
         assert_eq!(mzb1.block.stage2_part_num, 3);
         assert_eq!(mzb1.block.os_part_num, 4);
         assert_eq!(mzb1.block.active_slot, SlotId::A);
-        assert_eq!(mzb1.block.pending_slot, None);
+        assert_eq!(mzb1.block.pending_slot, Some(SlotId::A));
         assert_eq!(mzb1.block.default_os, DefaultOs::Custom);
         assert_eq!(mzb1.block.next_action, Mzb1NextAction::InstallComplete);
         assert!(mzb1.block.p3_sectors > 0 && mzb1.block.p4_sectors > 0);

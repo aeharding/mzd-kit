@@ -3082,6 +3082,22 @@ fn run_mzb1(args: &[String]) -> Result<CmdResult, String> {
                     json,
                 )));
             }
+            // Steady-state fast-path: if MZB1 is already settled AND both redundant boot1
+            // sectors are intact (no torn sibling to heal), skip the redundant ~160 ms
+            // mmcblk0boot1 flash write and force_ro unlock completely.
+            let current = read_mzb1_from_boot1(&boot1_path, allow_regular)?.ok_or_else(|| {
+                format!(
+                    "no valid MZB1 control block found on {}",
+                    boot1_path.display()
+                )
+            })?;
+            if current.block.is_settled() && !current.has_torn_sibling() {
+                return Ok(CmdResult::ok(format_mzb1_output(
+                    "MZB1_SETTLED_OK",
+                    &current,
+                    json,
+                )));
+            }
             let arb = update_mzb1_atomic_on_boot1(&boot1_path, allow_regular, |cur| {
                 cur.mark_boot_settled().map_err(|e| e.to_string())
             })?;
@@ -4398,6 +4414,39 @@ mod tests {
         assert!(st.output.contains("BOOT_ATTEMPTS=0"));
         assert!(st.output.contains("SEQ=2"));
 
+        // 3b. Second settle on an already-settled intact pair is a zero-write no-op (SEQ stays 2)!
+        let st_noop = run(&s(&[
+            "mzd-boot",
+            "mzb1",
+            "settle",
+            "--boot1",
+            &b1_s,
+            "--allow-regular-file",
+        ]))
+        .expect("idempotent zero-write mzb1 settle");
+        assert!(st_noop.output.contains("MZB1_SETTLED_OK"));
+        assert!(st_noop.output.contains("SEQ=2"));
+
+        // 3c. Corrupting the inactive sibling sector forces settle to self-heal (SEQ=3)!
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = fs::OpenOptions::new().write(true).open(&b1_s).unwrap();
+            // Active is sector 5 (seq=2); zero out sibling sector 1 (0x0200).
+            f.seek(SeekFrom::Start(512)).unwrap();
+            f.write_all(&[0u8; 512]).unwrap();
+        }
+        let st_heal = run(&s(&[
+            "mzd-boot",
+            "mzb1",
+            "settle",
+            "--boot1",
+            &b1_s,
+            "--allow-regular-file",
+        ]))
+        .expect("torn-sibling self-heal mzb1 settle");
+        assert!(st_heal.output.contains("MZB1_SETTLED_OK"));
+        assert!(st_heal.output.contains("SEQ=3"));
+
         // 4. set-next-action boot-menu -> boot-stock alternates sectors cleanly!
         let act1 = run(&s(&[
             "mzd-boot",
@@ -4411,7 +4460,7 @@ mod tests {
         ]))
         .expect("set-next-action boot-menu");
         assert!(act1.output.contains("NEXT_ACTION=boot-menu"));
-        assert!(act1.output.contains("SEQ=3"));
+        assert!(act1.output.contains("SEQ=4"));
 
         let act2 = run(&s(&[
             "mzd-boot",
@@ -4426,7 +4475,7 @@ mod tests {
         ]))
         .expect("set-next-action boot-stock");
         assert!(act2.output.contains("\"next_action\": \"boot-stock\""));
-        assert!(act2.output.contains("\"seq\": 4"));
+        assert!(act2.output.contains("\"seq\": 5"));
 
         // 5. Hardware mode rejects non-/dev/mmcblk0boot1 path fail-closed!
         assert!(run(&s(&["mzd-boot", "mzb1", "read", "--boot1", &b1_s])).is_err());
