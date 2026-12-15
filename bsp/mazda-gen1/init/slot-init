@@ -1,0 +1,250 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# mzd-kit — Minimal Stage 1 (#38) `slot-initramfs` PID-1 handoff (< 50 ms).
+#
+# Runs strictly inside `slot-initramfs.cpio.zst` (which bundles static `/bin/busybox` +
+# early-probe `/lib/firmware/**` for WL1285Q Wi-Fi/BT, CODA960 VPU, SDMA, and regulatory.db).
+# Zero `lib-runtime.sh` sourcing, zero `awk` forks, zero `hwclock`/`debugfs`/`ip link`:
+#   1. Mounts `/proc`, `/sys`, `/dev`, `/run` (tmpfs).
+#   2. Parses `mzd_boot.slot={a|b}` & `mzd_boot.stage1_ver=` from `/proc/cmdline`.
+#   3. Waits for `/dev/mmcblk0p4` at 5 ms cadence (0 ms when already ready; `p3` fallback ONLY
+#      if `/sys/block/mmcblk0/mmcblk0p4` is absent after 100 ms grace).
+#   4. Mounts the OS/persist partition ONCE at `/run/mzd-boot/p4-root` (`rw,commit=1`),
+#      bind-mounts `slots/<slot>/rootfs` strictly READ-ONLY (`MNT_READONLY`) onto `/newroot`,
+#      stamps `/run/mzd-boot/p3-booted`, moves `/proc /sys /run /dev` into `/newroot/*`, and
+#      `exec switch_root`s directly into the slot's `/init` (which moves `/run/mzd-boot/p4-root`
+#      to `/mnt/p3-persist` with `noexec` and zero remount/EBUSY retries!).
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+S1_TEST_MODE="${MZD_SLOT_INIT_TEST_MODE:-0}"
+S1_PROC_CMDLINE="${MZD_SLOT_PROC_CMDLINE:-/proc/cmdline}"
+S1_P4_DEV="${MZD_SLOT_P4_DEV:-/dev/mmcblk0p4}"
+S1_P3_DEV="${MZD_SLOT_P3_DEV:-/dev/mmcblk0p3}"
+S1_SYS_MMC0="${MZD_SLOT_SYS_MMC0:-/sys/block/mmcblk0}"
+S1_RUN_BOOT="${MZD_SLOT_RUN_BOOT:-/run/mzd-boot}"
+S1_P4_MNT="${MZD_SLOT_P4_MNT:-${S1_RUN_BOOT}/p4-root}"
+
+_slot_mounted() {
+    [ -r /proc/mounts ] || return 1
+    while read -r _ mp _; do
+        [ "$mp" = "$1" ] && return 0
+    done < /proc/mounts
+    return 1
+}
+
+_slot_boot_stage() {
+    if [ -r /proc/uptime ]; then
+        IFS='. ' read -r _bs_s _bs_cs _ < /proc/uptime 2>/dev/null || { _bs_s=0; _bs_cs=0; }
+        case "$_bs_s" in ''|*[!0-9]*) _bs_s=0 ;; esac
+        case "$_bs_cs" in ''|*[!0-9]*) _bs_cs=0 ;; esac
+        _bs_cs="${_bs_cs#0}"
+        [ -n "$_bs_cs" ] || _bs_cs=0
+        echo "BOOT_STAGE $1 $((_bs_s * 1000000 + _bs_cs * 10000))"
+    fi
+}
+
+_slot_fail() {
+    echo "PATH_A_DISPATCH_FAIL: $1" >&2
+    if [ "$S1_TEST_MODE" = "1" ]; then
+        exit 1
+    fi
+    umount /newroot 2>/dev/null || umount -l /newroot 2>/dev/null || true
+    umount "$S1_P4_MNT" 2>/dev/null || umount -l "$S1_P4_MNT" 2>/dev/null || true
+    sync 2>/dev/null || true
+    if [ -x /bin/busybox ]; then
+        /bin/busybox reboot -f 2>/dev/null || true
+    fi
+    reboot -f 2>/dev/null || true
+    while true; do sleep 60; done
+}
+
+_slot_dev_ready() {
+    [ -n "$1" ] && [ ! -L "$1" ] || return 1
+    if [ "$S1_TEST_MODE" = "1" ]; then
+        [ -e "$1" ]
+    else
+        [ -b "$1" ]
+    fi
+}
+
+_slot_pulse_wdi_once() {
+    _g="/sys/class/gpio"
+    [ -d "${_g}/gpio84" ] || { [ -w "${_g}/export" ] && printf '84\n' > "${_g}/export" 2>/dev/null || true; }
+    [ -w "${_g}/gpio84/direction" ] && printf 'low\n' > "${_g}/gpio84/direction" 2>/dev/null || true
+    if [ -w "${_g}/gpio84/value" ]; then
+        printf '1\n' > "${_g}/gpio84/value" 2>/dev/null || true
+        usleep 500 2>/dev/null || true
+        printf '0\n' > "${_g}/gpio84/value" 2>/dev/null || true
+    fi
+}
+
+if [ "$S1_TEST_MODE" != "1" ]; then
+    [ -d /proc/1 ] || mount -t proc proc /proc
+    _slot_boot_stage "init_start"
+    [ -d /sys/class ] || mount -t sysfs sysfs /sys
+    [ -c /dev/null ] || mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+    mkdir -p /run /newroot 2>/dev/null || true
+    _slot_mounted /run || mount -t tmpfs -o size=32M,mode=0755 tmpfs /run 2>/dev/null || true
+fi
+
+S1_SLOT=""
+S1_VER=""
+if [ -r "$S1_PROC_CMDLINE" ]; then
+    IFS= read -r S1_CMDLINE < "$S1_PROC_CMDLINE" || S1_CMDLINE=""
+    for _tok in $S1_CMDLINE; do
+        case "$_tok" in
+            mzd_boot.slot=a|mzd_boot.slot=b) S1_SLOT="${_tok#mzd_boot.slot=}" ;;
+            mzd_boot.stage1_ver=*) S1_VER="${_tok#mzd_boot.stage1_ver=}" ;;
+        esac
+    done
+fi
+[ -n "$S1_SLOT" ] || S1_SLOT="a"
+
+# 0 ms fast-path when p4 is already enumerated; else 5 ms poll up to 3 s (with p3 grace).
+S1_DATA_DEV=""
+if _slot_dev_ready "$S1_P4_DEV"; then
+    S1_DATA_DEV="$S1_P4_DEV"
+else
+    _t=0
+    _p3_ticks=0
+    _max_ticks="${MZD_SLOT_WAIT_TICKS:-600}"
+    _grace_ticks="${MZD_SLOT_P3_GRACE_TICKS:-20}"
+    while [ "$_t" -lt "$_max_ticks" ]; do
+        if _slot_dev_ready "$S1_P4_DEV"; then
+            S1_DATA_DEV="$S1_P4_DEV"
+            break
+        fi
+        if _slot_dev_ready "$S1_P3_DEV"; then
+            if [ -e "${S1_SYS_MMC0}/mmcblk0p4" ]; then
+                _p3_ticks=0
+            else
+                _p3_ticks=$((_p3_ticks + 1))
+                if [ "$_p3_ticks" -ge "$_grace_ticks" ]; then
+                    S1_DATA_DEV="$S1_P3_DEV"
+                    break
+                fi
+            fi
+        fi
+        if [ "$_t" -eq 200 ] && [ "$S1_TEST_MODE" != "1" ]; then
+            _slot_pulse_wdi_once
+        fi
+        if [ "$S1_TEST_MODE" = "1" ]; then
+            _t=$((_t + 1))
+        else
+            usleep 5000 2>/dev/null || sleep 1
+            _t=$((_t + 1))
+        fi
+    done
+fi
+[ -n "$S1_DATA_DEV" ] || _slot_fail "stage1 eMMC data device unavailable (${S1_P4_DEV})"
+
+mkdir -p "$S1_RUN_BOOT" "$S1_P4_MNT" 2>/dev/null || _slot_fail "mkdir ${S1_P4_MNT} failed"
+chmod 700 "$S1_P4_MNT" 2>/dev/null || true
+
+S1_MOUNTED_RW=0
+if [ "$S1_TEST_MODE" != "1" ]; then
+    if mount -t ext4 -o rw,noatime,nodiratime,nosuid,nodev,commit=1 "$S1_DATA_DEV" "$S1_P4_MNT" 2>/dev/null; then
+        S1_MOUNTED_RW=1
+    elif mount -t ext4 -o ro,noatime,nodiratime,nosuid,nodev "$S1_DATA_DEV" "$S1_P4_MNT" 2>/dev/null; then
+        S1_MOUNTED_RW=0
+    else
+        _slot_fail "stage1 mount ${S1_DATA_DEV} -> ${S1_P4_MNT} failed"
+    fi
+fi
+
+S1_ROOTFS="${S1_P4_MNT}/mzd-boot/slots/${S1_SLOT}/rootfs"
+if [ -L "$S1_ROOTFS" ] || [ ! -d "$S1_ROOTFS" ]; then
+    _slot_fail "stage1 missing slot rootfs ${S1_ROOTFS}"
+fi
+
+S1_INIT=""
+for _cand in /sbin/init /init; do
+    if [ -x "${S1_ROOTFS}${_cand}" ] && [ ! -L "${S1_ROOTFS}${_cand}" ]; then
+        S1_INIT="$_cand"
+        break
+    fi
+done
+[ -n "$S1_INIT" ] || _slot_fail "stage1 missing executable init under ${S1_ROOTFS}"
+
+# Pure POSIX shell parse of `[slot_<a|b>]` OS identity from boot-state.toml (0 forks!).
+S1_OS_ID=""
+S1_OS_VER=""
+S1_RF_SHA=""
+S1_OS_LABEL=""
+S1_STATE="${S1_P4_MNT}/mzd-boot/boot-state.toml"
+if [ -f "$S1_STATE" ] && [ ! -L "$S1_STATE" ] && [ -r "$S1_STATE" ]; then
+    _sec=""
+    _target="slot_${S1_SLOT}"
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _line="${_line%%#*}"
+        # Trim leading/trailing whitespace
+        _line="${_line#"${_line%%[! 	]*}"}"
+        _line="${_line%"${_line##*[! 	]}"}"
+        case "$_line" in
+            "") continue ;;
+            \[*\])
+                _sec="${_line#\[}"
+                _sec="${_sec%\]}"
+                continue
+                ;;
+        esac
+        [ "$_sec" = "$_target" ] || continue
+        case "$_line" in
+            *=*)
+                _k="${_line%%=*}"
+                _v="${_line#*=}"
+                _k="${_k%"${_k##*[! 	]}"}"
+                _v="${_v#"${_v%%[! 	]*}"}"
+                case "$_v" in
+                    \"*\") _v="${_v#\"}"; _v="${_v%\"}" ;;
+                esac
+                case "$_k" in
+                    os_id) S1_OS_ID="$_v" ;;
+                    os_version) S1_OS_VER="$_v" ;;
+                    rootfs_tar_sha256) S1_RF_SHA="$_v" ;;
+                    os_name) S1_OS_LABEL="$_v" ;;
+                esac
+                ;;
+        esac
+    done < "$S1_STATE"
+fi
+
+echo "PATH_A_DISPATCH: action=stage1_boot_slot slot=${S1_SLOT} stage1_ver=${S1_VER} mode=switch_root rootfs=${S1_ROOTFS} init=${S1_INIT} os=${S1_OS_LABEL}"
+
+# Atomically stamp `/run/mzd-boot/p3-booted` before switch_root.
+S1_BOOTED_TMP="${S1_RUN_BOOT}/p3-booted.tmp"
+rm -f "$S1_BOOTED_TMP" 2>/dev/null || true
+{
+    printf 'slot=%s\n' "$S1_SLOT"
+    if [ -n "$S1_OS_ID" ]; then printf 'OS_ID=%s\n' "$S1_OS_ID"; fi
+    if [ -n "$S1_OS_VER" ]; then printf 'OS_VERSION=%s\n' "$S1_OS_VER"; fi
+    if [ -n "$S1_RF_SHA" ]; then printf 'ROOTFS_TAR_SHA256=%s\n' "$S1_RF_SHA"; fi
+} > "$S1_BOOTED_TMP" && mv -f "$S1_BOOTED_TMP" "${S1_RUN_BOOT}/p3-booted" \
+    || _slot_fail "failed writing ${S1_RUN_BOOT}/p3-booted"
+
+if [ "$S1_TEST_MODE" = "1" ]; then
+    exit 0
+fi
+
+if ! mount --bind "$S1_ROOTFS" /newroot 2>/dev/null \
+    || ! mount -o remount,ro,bind,nosuid,nodev /newroot 2>/dev/null; then
+    _slot_fail "bind-mount RO /newroot from ${S1_ROOTFS} failed"
+fi
+
+# If p4 could only be mounted RO, unmount p4-root now so main /init handles remount cleanly;
+# when mounted RW (standard Two-Stage boot), KEEP `/run/mzd-boot/p4-root` mounted across
+# `mount --move /run /newroot/run` so main /init adopts it in < 1 ms with ZERO EBUSY/re-mount!
+if [ "$S1_MOUNTED_RW" -ne 1 ]; then
+    umount "$S1_P4_MNT" 2>/dev/null || umount -l "$S1_P4_MNT" 2>/dev/null || true
+fi
+
+mount --move /proc /newroot/proc 2>/dev/null || umount /proc 2>/dev/null || true
+mount --move /sys /newroot/sys 2>/dev/null || umount /sys 2>/dev/null || true
+mount --move /run /newroot/run 2>/dev/null || true
+mount --move /dev /newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
+
+if [ -x /bin/busybox ]; then
+    exec /bin/busybox switch_root /newroot "$S1_INIT"
+fi
+exec switch_root /newroot "$S1_INIT"

@@ -504,7 +504,7 @@
         ? "Uninstalling " + osName + "..."
         : "Installing " + osName + "...";
       var rProgSub =
-        "Do not turn off the car or remove USB/SD.\nKeep engine running, or press brake / open door every 5 min.";
+        "Do not turn off the car or remove USB/SD.\nPress brake or open driver door every 5 mins.";
       openDialog(
         fw,
         rTitle,
@@ -537,7 +537,7 @@
         ? "Prepares internal storage and installs " + osName + ".\nOriginal Mazda system stays backed up on USB."
         : "Replaces Mazda Connect at startup.\nOriginal system stays backed up.";
       var pSub = isFirstPathA
-        ? "Do not turn off the car or remove USB/SD.\nKeep engine running, or press brake / open door every 5 min."
+        ? "Do not turn off the car or remove USB/SD.\nPress brake or open driver door every 5 mins."
         : "Do not turn off the car or remove USB/SD.";
       openDialog(
         fw,
@@ -702,7 +702,7 @@
             : "";
           var pLine = (pPhase ? pPhase + " (" : "(") + String(Math.floor(res.progress.pct)) + "%)" + pEta;
           var caution = res.progress.multiMinute
-            ? "Do not turn off the car or remove USB/SD.\nKeep engine running, or press brake / open door every 5 min.\n" + pLine
+            ? "Do not turn off the car or remove USB/SD.\nPress brake or open driver door every 5 mins.\n" + pLine
             : "Do not turn off the car or remove USB/SD.\n" + pLine;
           activeProgressSub = caution;
           if (activeDialog && typeof activeDialog.setText2 === "function") {

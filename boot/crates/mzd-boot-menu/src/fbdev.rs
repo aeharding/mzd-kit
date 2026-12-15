@@ -79,6 +79,16 @@ impl Fb0Display {
         self.present(&canvas.pixels);
     }
 
+    /// Clear `/dev/fb0` to solid black, pan to page 0, and issue `FBIOBLANK(FB_BLANK_POWERDOWN)`
+    /// cleanly before LVDS blanking + reboot/kexec handoff so stale framebuffer pixels never
+    /// linger across reset.
+    pub fn blank_black(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut fb) = self.inner {
+            fb.blank_black();
+        }
+    }
+
     /// Re-expose `SCREEN_W` / `SCREEN_H` geometry expected by [`Self::present`].
     pub const fn expected_len() -> usize {
         SCREEN_W * SCREEN_H
@@ -363,6 +373,16 @@ mod linux_fb0 {
             // SAFETY: Valid `/dev/fb0` fd and UAPI-matching `self.var`.
             unsafe {
                 let _ = ioctl(self.file.as_raw_fd(), FBIOPAN_DISPLAY, &mut self.var);
+            }
+        }
+
+        pub(super) fn blank_black(&mut self) {
+            // SAFETY: `self.ptr` is valid for `self.smem_len` writable bytes from `mmap_offset`,
+            // and `self.file` is a valid open `/dev/fb0` fd.
+            unsafe {
+                ptr::write_bytes(self.ptr, 0, self.smem_len);
+                let _ = ioctl(self.file.as_raw_fd(), FBIOPAN_DISPLAY, &mut self.var);
+                let _ = ioctl(self.file.as_raw_fd(), FBIOBLANK, FB_BLANK_POWERDOWN);
             }
         }
     }

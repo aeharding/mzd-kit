@@ -982,22 +982,24 @@ is_p3_persist_mounted_rw() {
     done
     [ -n "$pm_mnt" ] && [ -n "$pm_dev" ] && [ ! -L "$pm_mnt" ] && [ -d "$pm_mnt" ] || return 1
     [ -r "$pm_proc" ] || return 1
-    awk -v dev="$pm_dev" -v mnt="$pm_mnt" '
-        BEGIN { found = 0 }
-        $1 == dev && $2 == mnt && $3 == "ext4" {
-            n = split($4, opts, ",")
-            for (i = 1; i <= n; i++) {
-                if (opts[i] == "rw") { found = 1; exit }
-            }
-        }
-        END { exit(found ? 0 : 1) }
-    ' "$pm_proc" 2>/dev/null
+    # Zero-fork pure POSIX shell scan of `/proc/mounts`.
+    while read -r _pm_d _pm_m _pm_fs _pm_opts _; do
+        if [ "$_pm_d" = "$pm_dev" ] && [ "$_pm_m" = "$pm_mnt" ] && [ "$_pm_fs" = "ext4" ]; then
+            case ",${_pm_opts}," in
+                *,rw,*) return 0 ;;
+            esac
+        fi
+    done < "$pm_proc"
+    return 1
 }
 
 # Validate and create a non-symlink directory with strict permissions for Path A `p3` persistence.
+# Sets `P3_ENSURE_DIR_CREATED=1` when `mkdir` actually created the directory (so steady-state
+# boots can skip redundant blocking `sync` calls).
 _p3_ensure_dir() {
     ed_path="$1"
     ed_mode="${2:-0700}"
+    P3_ENSURE_DIR_CREATED=0
     if [ -L "$ed_path" ]; then
         echo "MZD_P3_PERSIST_FAIL: refusing symlink directory $ed_path" >&2
         return 1
@@ -1011,6 +1013,7 @@ _p3_ensure_dir() {
             echo "MZD_P3_PERSIST_FAIL: mkdir failed for $ed_path" >&2
             return 1
         fi
+        P3_ENSURE_DIR_CREATED=1
     fi
     if [ -L "$ed_path" ] || [ ! -d "$ed_path" ]; then
         echo "MZD_P3_PERSIST_FAIL: post-create validation failed for $ed_path" >&2
@@ -1153,6 +1156,7 @@ init_path_a_p3_persistence() {
     done
 
     p3p_mounted=0
+    p3p_dirty=0
     p3p_bm_bt=0
     p3p_bm_cp=0
     p3p_bm_mzd=0
@@ -1167,11 +1171,25 @@ init_path_a_p3_persistence() {
             return 1
         fi
         if ! is_p3_persist_mounted_rw "$p3p_mnt" "$p3p_proc_mounts" "$p3p_dev"; then
-            if ! mount_ext4_p3_rw_persist "$p3p_dev" "$p3p_mnt"; then
-                echo "MZD_P3_PERSIST_FAIL: mount RW failed for $p3p_dev on $p3p_mnt" >&2
-                return 1
+            # Fast-path: adopt `/run/mzd-boot/p4-root` pre-mounted RW by `slot-init` (< 1 ms,
+            # zero ext4 remount / `-EBUSY` retries!), applying `noexec` strictly on `/mnt/p3-persist`.
+            p3p_handoff="${p3p_run_boot}/p4-root"
+            if is_p3_persist_mounted_rw "$p3p_handoff" "$p3p_proc_mounts" "$p3p_dev" \
+                && mount --bind "$p3p_handoff" "$p3p_mnt" 2>/dev/null \
+                && mount -o remount,rw,bind,nosuid,nodev,noexec "$p3p_mnt" 2>/dev/null; then
+                umount "$p3p_handoff" 2>/dev/null || umount -l "$p3p_handoff" 2>/dev/null || true
+                rmdir "$p3p_handoff" 2>/dev/null || true
+                p3p_mounted=1
+            else
+                if [ -d "$p3p_handoff" ] && [ ! -L "$p3p_handoff" ]; then
+                    umount "$p3p_handoff" 2>/dev/null || umount -l "$p3p_handoff" 2>/dev/null || true
+                fi
+                if ! mount_ext4_p3_rw_persist "$p3p_dev" "$p3p_mnt"; then
+                    echo "MZD_P3_PERSIST_FAIL: mount RW failed for $p3p_dev on $p3p_mnt" >&2
+                    return 1
+                fi
+                p3p_mounted=1
             fi
-            p3p_mounted=1
         fi
     else
         if [ ! -d "$p3p_mnt" ]; then
@@ -1198,17 +1216,13 @@ init_path_a_p3_persistence() {
     p3p_sh_src="${p3p_root}/shaders"
     p3p_init_src="${p3p_root}/init"
 
-    if ! _p3_ensure_dir "$p3p_root" 0700 \
-        || ! _p3_ensure_dir "$p3p_bt_src" 0700 \
-        || ! _p3_ensure_dir "$p3p_cp_src" 0700 \
-        || ! _p3_ensure_dir "$p3p_mzd_src" 0700 \
-        || ! _p3_ensure_dir "$p3p_mzd_sys" 0700 \
-        || ! _p3_ensure_dir "$p3p_mzd_guest" 0700 \
-        || ! _p3_ensure_dir "$p3p_sh_src" 0700 \
-        || ! _p3_ensure_dir "$p3p_init_src" 0700; then
-        _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
-        return 1
-    fi
+    for _p3p_d in "$p3p_root" "$p3p_bt_src" "$p3p_cp_src" "$p3p_mzd_src" "$p3p_mzd_sys" "$p3p_mzd_guest" "$p3p_sh_src" "$p3p_init_src"; do
+        if ! _p3_ensure_dir "$_p3p_d" 0700; then
+            _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
+            return 1
+        fi
+        [ "$P3_ENSURE_DIR_CREATED" -eq 1 ] && p3p_dirty=1
+    done
 
     if ! mkdir -p "$p3p_run_init" "$p3p_bt_dst" "$p3p_cp_dst" "$p3p_mzd_dst" "$p3p_sh_dst" 2>/dev/null; then
         echo "MZD_P3_PERSIST_FAIL: failed creating runtime mount destinations" >&2
@@ -1301,6 +1315,7 @@ init_path_a_p3_persistence() {
             rm -f "$p3p_tmp_psk" "$p3p_tmp_tz" 2>/dev/null || true
         fi
         _p3_write_file_atomic "$p3p_migrated_stamp" "migrated=${p3p_migrated}" 077 || true
+        p3p_dirty=1
     fi
 
     # Restore or permanently pin per-car CSPRNG Wi-Fi WPA2-PSK on p3 (never log the PSK value!).
@@ -1329,6 +1344,7 @@ init_path_a_p3_persistence() {
                 _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" "$p3p_bm_sh"
                 return 1
             fi
+            p3p_dirty=1
         else
             echo "MZD_P3_PERSIST_FAIL: failed generating per-car CSPRNG Wi-Fi PSK" >&2
             _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" "$p3p_bm_sh"
@@ -1344,7 +1360,9 @@ init_path_a_p3_persistence() {
         fi
     fi
 
-    if [ "$p3p_dir_mode" != "1" ]; then
+    # Skip blocking whole-FS `sync` on clean steady-state boots (`migrated=0`, `wifi_psk=restored`,
+    # all persist directories already present — saves ~110 ms before `mzdd` + `mzd-guest`!).
+    if [ "$p3p_dir_mode" != "1" ] && [ "$p3p_dirty" -eq 1 ]; then
         sync
     fi
 
@@ -1715,10 +1733,14 @@ discover_imx_drm_node() {
         esac
         uevent="$card_dir/device/uevent"
         [ -r "$uevent" ] || continue
-        if grep -Eq '^(DRIVER=imx-drm|OF_COMPATIBLE_0=fsl,imx-drm)$' "$uevent" 2>/dev/null; then
-            printf '%s/%s\n' "$drm_dev" "$card_name"
-            return 0
-        fi
+        while IFS= read -r _drm_line || [ -n "$_drm_line" ]; do
+            case "$_drm_line" in
+                DRIVER=imx-drm|OF_COMPATIBLE_0=fsl,imx-drm)
+                    printf '%s/%s\n' "$drm_dev" "$card_name"
+                    return 0
+                    ;;
+            esac
+        done < "$uevent"
     done
     return 1
 }
@@ -2088,7 +2110,7 @@ find_expected_bt_adapter_mac() {
 
 # Deterministically program TI WL1285Q BD_ADDR via in-tree `mzd-carrier bt-addr` (#47/#50):
 #   1. Resolve expected Mazda adapter BD_ADDR (/var/lib/bluetooth bonded dir or wlan0 MAC - 1).
-#   2. Invoke pure-libc AF_BLUETOOTH MGMT helper `mzd-carrier bt-addr --index 0 --timeout-ms 3000 <MAC>`
+#   2. Invoke pure-libc AF_BLUETOOTH MGMT helper `mzd-carrier bt-addr --index 0 --timeout-ms 8000 <MAC>`
 #      (handles absent hci0 poll, HCI_UNCONFIGURED serdev, configured HCI_AUTO_OFF, and warm 0 ms no-op
 #      with zero btmgmt/libreadline/libtinfo/mkfifo dependencies!).
 sync_bt_public_addr() {
@@ -2096,6 +2118,7 @@ sync_bt_public_addr() {
     s_wlan_addr="${2:-/sys/class/net/wlan0/address}"
     s_boot_bin="${MZD_BOOT_BIN:-/bin/mzd-carrier}"
     s_no_sleep="${MZD_BT_TEST_NO_SLEEP:-0}"
+    s_bt_log="${TMPDIR:-/tmp}/bt-addr.log"
 
     [ -x "$s_boot_bin" ] || return 0
 
@@ -2112,16 +2135,22 @@ sync_bt_public_addr() {
     fi
 
     if [ -z "$s_target_bt" ] || ! validate_bt_mac "$s_target_bt"; then
+        echo "BT_ADDR_SYNC_WARN: target MAC unavailable (bluez=${s_bluez_dir} wlan_addr=${s_wlan_addr})" >&2
         return 0
     fi
 
-    if s_bt_out=$("$s_boot_bin" bt-addr --index 0 --timeout-ms 3000 "$s_target_bt" 2>"${TMPDIR:-/tmp}/bt-addr.log"); then
+    s_bt_rc=0
+    s_bt_out=$("$s_boot_bin" bt-addr --index 0 --timeout-ms 8000 "$s_target_bt" 2>"$s_bt_log") || s_bt_rc=$?
+    if [ "$s_bt_rc" -eq 0 ]; then
         [ -n "$s_bt_out" ] && printf '%s\n' "$s_bt_out"
         case "$s_bt_out" in
             *changed=1*)
                 echo "BT_BDADDR_PROGRAMMED: hci0 addr=${s_target_bt} target=${s_target_bt}"
                 ;;
         esac
+    else
+        s_bt_err=$(head -n 2 "$s_bt_log" 2>/dev/null | tr '\r\n' '  ' || true)
+        echo "BT_ADDR_SYNC_FAIL: target=${s_target_bt} rc=${s_bt_rc} detail=${s_bt_err:-<no stderr>}" >&2
     fi
     return 0
 }

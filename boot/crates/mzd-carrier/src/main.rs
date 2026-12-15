@@ -35,7 +35,9 @@ use mzd_carrier::manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, SafetyPolicy,
 };
 use mzd_carrier::pack::{PackOptions, discover_artifacts_optional, pack_boot_dir};
-use mzd_carrier::platform::{PlatformConfig, native_platform, read_vault_handoff_mem};
+use mzd_carrier::platform::{
+    PlatformConfig, native_platform, read_vault_handoff_mem, trigger_imx6q_wdog1_warm_reset,
+};
 use mzd_carrier::sha256::{Digest, Sha256};
 use mzd_carrier::stager::{
     GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, IbcEmuMode, MAX_STAGED_JUMP_MODULE_BYTES,
@@ -76,6 +78,7 @@ fn main() -> ExitCode {
         "vault-unpack" => cmd_vault_unpack(&args[1..]),
         "bt-addr" => cmd_bt_addr(&args[1..]),
         "kexec-stock" => cmd_kexec_stock(&args[1..]),
+        "wdog-reset" => cmd_wdog_reset(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`\n");
             print_usage();
@@ -102,6 +105,7 @@ USAGE:
   mzd-carrier vault-unpack [--phys 0x37ff2000] [--dev <PATH>] [--scrub] [--run-dir <DIR>] [--bluez-dir <DIR>] [--carplay-dir <DIR>]
   mzd-carrier bt-addr      [--index 0] [--timeout-ms 3000] [--info | [--set] <XX:XX:XX:XX:XX:XX>] [--power on|off] [--connectable on|off] [--fast-conn on|off]
   mzd-carrier kexec-stock  (--ffx00-image <FILE> | --zimage <FILE> [--initrd <FILE>]) [--cmdline <STR> | --cmdline-file <FILE>] [--zimage-sha256 <HEX>] [--initrd-sha256 <HEX>] [--mach-type 0x0efd] [--revision 0x63000] [--mem-size-mib 1024] [--via-kexec-module <oc_kexec_jump.ko>] [--flash-helper-action <uninstall|update> [--restore-erased-fill] [--scrub-boot1] [--os-name <STR>] [--kernel <FILE> --expected-kernel-sha256 <HEX> [--initramfs <FILE> --expected-initramfs-sha256 <HEX>]] [--option-a2-bin <FILE>] [--expected-stock-sha256 <HEX>] [--stock-cmdline <STR>]] [--dry-run | --load-only]
+  mzd-carrier wdog-reset   (--confirm-wdog1-warm-reset | --dry-run) [--dev-mem <PATH>]
 
 PLATFORM OPTIONS (dry-run / boot):
   --reverse-gpio <PATH>     Override sysfs Reverse GPIO path (default: /sys/class/gpio/Reverse/value)
@@ -1963,6 +1967,47 @@ fn cmd_kexec_stock(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("KEXEC_STOCK_FAIL: {e}");
+            15
+        }
+    }
+}
+
+fn cmd_wdog_reset(args: &[String]) -> i32 {
+    let mut confirm = false;
+    let mut dry_run = false;
+    let mut dev_mem: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--confirm-wdog1-warm-reset" => confirm = true,
+            "--dry-run" => dry_run = true,
+            "--dev-mem" => match next_val(args, &mut i, "--dev-mem") {
+                Ok(v) => dev_mem = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            },
+            other => {
+                eprintln!("error: unknown argument `{other}` for wdog-reset");
+                return 1;
+            }
+        }
+        i += 1;
+    }
+    if !confirm && !dry_run {
+        eprintln!(
+            "WDOG1_WARM_RESET_FAIL: explicit --confirm-wdog1-warm-reset or --dry-run is required"
+        );
+        return 1;
+    }
+    match trigger_imx6q_wdog1_warm_reset(dev_mem.as_deref(), dry_run) {
+        Ok(msg) => {
+            println!("{msg}");
+            0
+        }
+        Err(e) => {
+            eprintln!("WDOG1_WARM_RESET_FAIL: {e}");
             15
         }
     }

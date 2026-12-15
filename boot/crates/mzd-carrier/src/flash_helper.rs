@@ -766,6 +766,9 @@ pub fn build_stage2_overlay_initrd(
             }
             env_lines.push("GL_FH_ACTION=stage2-menu".to_string());
             env_lines.push(format!("GL_FH_INITIAL_SCREEN={initial_screen}"));
+            if initial_screen == "confirm-install" {
+                env_lines.push("GL_FH_CANCEL_EXITS_TO_STOCK=1".to_string());
+            }
             if *bench_stdin {
                 env_lines.push("GL_FH_BENCH_STDIN=1".to_string());
             }

@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import signal
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -43,6 +45,170 @@ from hil.safety import (  # noqa: E402
 )
 from hil.selftest import run_selftest  # noqa: E402
 from hil.target import SuiteConfig, build_phase_scripts  # noqa: E402
+
+
+# Fail-closed cold-boot regression budgets (ACC ON -> painted Home).
+# Walk-Up #4 baseline regressed to stage1_us=1,399,000 / mzd_guest_spawned_ms=2,310 /
+# first_painted_home_ms=7,030; these budgets catch boot regressions automatically in HIL.
+DEFAULT_COLD_BOOT_BUDGETS: Dict[str, int] = {
+    "stage1_us": 1_000_000,
+    "mzd_guest_spawned_ms": 1_500,
+    "first_painted_home_ms": 3_800,
+}
+
+
+def load_cold_boot_metrics_file(path: Path) -> Dict[str, Any]:
+    if path.is_symlink():
+        raise ValueError(f"refusing symlink cold-boot metrics file: {path}")
+    if not path.is_file():
+        raise ValueError(f"cold-boot metrics file not found: {path}")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"cold-boot metrics file must contain a JSON object: {path}")
+    nested = raw.get("cold_boot")
+    if isinstance(nested, dict):
+        return nested
+    return raw
+
+
+def evaluate_cold_boot_budgets(
+    metrics: Any,
+    budgets: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
+    eff_budgets = dict(DEFAULT_COLD_BOOT_BUDGETS)
+    if budgets:
+        for k, v in budgets.items():
+            if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
+                raise ValueError(f"cold-boot budget `{k}` must be a positive integer, got {v!r}")
+            eff_budgets[k] = v
+
+    if not isinstance(metrics, dict):
+        return {
+            "overall_pass": False,
+            "verdict": "FAIL",
+            "checks": {},
+            "failures": ["cold-boot metrics payload must be a JSON object"],
+        }
+
+    checks: Dict[str, Dict[str, Any]] = {}
+    failures: List[str] = []
+    for key, limit in eff_budgets.items():
+        if key not in metrics or metrics[key] is None:
+            msg = f"missing required cold-boot metric `{key}` (budget <= {limit})"
+            checks[key] = {"pass": False, "value": None, "budget": limit, "reason": msg}
+            failures.append(msg)
+            continue
+        val = metrics[key]
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(float(val))
+            or float(val) <= 0.0
+        ):
+            msg = f"invalid cold-boot metric `{key}`={val!r} (expected finite number > 0)"
+            checks[key] = {"pass": False, "value": val, "budget": limit, "reason": msg}
+            failures.append(msg)
+            continue
+        if float(val) > float(limit):
+            msg = f"cold-boot regression on `{key}`: {val} > budget {limit}"
+            checks[key] = {"pass": False, "value": val, "budget": limit, "reason": msg}
+            failures.append(msg)
+            continue
+        checks[key] = {"pass": True, "value": val, "budget": limit, "reason": "within budget"}
+
+    ok = len(failures) == 0
+    return {
+        "overall_pass": ok,
+        "verdict": "PASS" if ok else "FAIL",
+        "checks": checks,
+        "failures": failures,
+    }
+
+
+def apply_cold_boot_gate_to_report(
+    rep: Dict[str, Any],
+    metrics_path: Optional[Path],
+    budgets: Dict[str, int],
+    require_present: bool,
+) -> None:
+    if metrics_path is None:
+        if not require_present:
+            return
+        gate = {
+            "overall_pass": False,
+            "verdict": "FAIL",
+            "checks": {},
+            "failures": ["missing required cold_boot_metrics.json (--require-cold-boot-budget)"],
+        }
+    else:
+        try:
+            metrics = load_cold_boot_metrics_file(metrics_path)
+            gate = evaluate_cold_boot_budgets(metrics, budgets)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            gate = {
+                "overall_pass": False,
+                "verdict": "FAIL",
+                "checks": {},
+                "failures": [f"failed to load cold-boot metrics {metrics_path}: {exc}"],
+            }
+    rep["cold_boot_budget"] = gate
+    if not gate["overall_pass"]:
+        rep["overall_pass"] = False
+        rep["verdict"] = "FAIL"
+
+
+def run_cold_boot_budget_selftest() -> None:
+    healthy = {
+        "stage1_us": 720_000,
+        "mzd_guest_spawned_ms": 1_120,
+        "first_painted_home_ms": 3_250,
+    }
+    res_ok = evaluate_cold_boot_budgets(healthy)
+    assert res_ok["overall_pass"] is True and res_ok["verdict"] == "PASS", f"expected PASS: {res_ok}"
+
+    # Exact budget boundary passes cleanly.
+    res_eq = evaluate_cold_boot_budgets(dict(DEFAULT_COLD_BOOT_BUDGETS))
+    assert res_eq["overall_pass"] is True, f"exact boundary must PASS: {res_eq}"
+
+    # Individual regressions (including actual Walk-Up #4 measurements) MUST fail closed.
+    for key, bad_val in (
+        ("stage1_us", 1_399_000),
+        ("mzd_guest_spawned_ms", 2_310),
+        ("first_painted_home_ms", 7_030),
+    ):
+        reg = dict(healthy)
+        reg[key] = bad_val
+        r = evaluate_cold_boot_budgets(reg)
+        assert r["overall_pass"] is False and any(key in f for f in r["failures"]), (
+            f"expected fail on `{key}`={bad_val}: {r}"
+        )
+
+    # Missing, None, bool, zero, negative, NaN, and string inputs MUST fail closed.
+    for key in DEFAULT_COLD_BOOT_BUDGETS:
+        missing = dict(healthy)
+        missing.pop(key)
+        assert evaluate_cold_boot_budgets(missing)["overall_pass"] is False
+        for bad in (None, True, False, 0, -5, float("nan"), float("inf"), "900"):
+            corrupt = dict(healthy)
+            corrupt[key] = bad
+            assert evaluate_cold_boot_budgets(corrupt)["overall_pass"] is False, (
+                f"expected fail-closed for `{key}`={bad!r}"
+            )
+
+    # File loader supports nested {"cold_boot": {...}} and rejects symlinks fail-closed.
+    with tempfile.TemporaryDirectory(prefix="mzd-hil-boot-gate-") as td:
+        p = Path(td) / "cold_boot_metrics.json"
+        p.write_text(json.dumps({"cold_boot": healthy}), encoding="utf-8")
+        loaded = load_cold_boot_metrics_file(p)
+        assert evaluate_cold_boot_budgets(loaded)["overall_pass"] is True
+        sym = Path(td) / "link.json"
+        sym.symlink_to(p)
+        try:
+            load_cold_boot_metrics_file(sym)
+            raise AssertionError("symlink cold-boot metrics file must be rejected")
+        except ValueError:
+            pass
+    print("COLD_BOOT_BUDGET_SELFTEST_OK")
 
 
 def load_config_file(path: Path) -> Dict[str, Any]:
@@ -166,10 +332,70 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--expect-sha", action="append", default=[], help="Expected target binary SHA as /path=sha256 (repeatable)")
     ap.add_argument("--expect-homekit-sha", default=None)
     ap.add_argument("--expect-vault-sha", default=None)
+    ap.add_argument(
+        "--check-cold-boot-metrics",
+        default="",
+        help="Validate a cold-boot metrics JSON file against fail-closed boot budgets and exit",
+    )
+    ap.add_argument(
+        "--cold-boot-metrics",
+        default="",
+        help="Optional cold-boot metrics JSON file to enforce during --replay-dir or --live runs",
+    )
+    ap.add_argument(
+        "--require-cold-boot-budget",
+        action="store_true",
+        help="Fail closed in --replay-dir/--live unless cold-boot metrics are present and within budget",
+    )
+    ap.add_argument(
+        "--max-stage1-us",
+        type=int,
+        default=DEFAULT_COLD_BOOT_BUDGETS["stage1_us"],
+        help="Cold-boot regression budget for Stage 1 execution time in microseconds",
+    )
+    ap.add_argument(
+        "--max-guest-spawned-ms",
+        type=int,
+        default=DEFAULT_COLD_BOOT_BUDGETS["mzd_guest_spawned_ms"],
+        help="Cold-boot regression budget for Linux mono -> mzd_guest_spawned in milliseconds",
+    )
+    ap.add_argument(
+        "--max-first-painted-home-ms",
+        type=int,
+        default=DEFAULT_COLD_BOOT_BUDGETS["first_painted_home_ms"],
+        help="Cold-boot regression budget for ACC ON -> first painted Home UI in milliseconds",
+    )
     args = ap.parse_args(argv)
 
+    cold_boot_budgets = {
+        "stage1_us": args.max_stage1_us,
+        "mzd_guest_spawned_ms": args.max_guest_spawned_ms,
+        "first_painted_home_ms": args.max_first_painted_home_ms,
+    }
+    for k, v in cold_boot_budgets.items():
+        if v <= 0:
+            ap.error(f"cold-boot budget `{k}` must be > 0, got {v}")
+
     if args.selftest:
-        return run_selftest()
+        rc = run_selftest()
+        if rc != 0:
+            return rc
+        run_cold_boot_budget_selftest()
+        return 0
+
+    if args.check_cold_boot_metrics:
+        try:
+            metrics = load_cold_boot_metrics_file(Path(args.check_cold_boot_metrics))
+            gate = evaluate_cold_boot_budgets(metrics, cold_boot_budgets)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            gate = {
+                "overall_pass": False,
+                "verdict": "FAIL",
+                "checks": {},
+                "failures": [str(exc)],
+            }
+        print(json.dumps(gate, indent=2))
+        return 0 if gate["overall_pass"] else 1
 
     if args.render_report:
         src = Path(args.render_report)
@@ -188,7 +414,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     out_dir = Path(args.out_dir)
     if args.replay_dir:
-        rep = run_replay_dir(Path(args.replay_dir), cfg, out_dir)
+        replay_root = Path(args.replay_dir)
+        rep = run_replay_dir(replay_root, cfg, out_dir)
+        metrics_path: Optional[Path] = None
+        if args.cold_boot_metrics:
+            metrics_path = Path(args.cold_boot_metrics)
+        else:
+            auto_metrics = replay_root / "cold_boot_metrics.json"
+            if auto_metrics.exists() or auto_metrics.is_symlink():
+                metrics_path = auto_metrics
+        apply_cold_boot_gate_to_report(
+            rep, metrics_path, cold_boot_budgets, args.require_cold_boot_budget
+        )
+        (out_dir / "report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
         print(json.dumps({"verdict": rep["verdict"], "counts": rep["counts"], "out_dir": str(out_dir)}, indent=2))
         return 0 if rep["overall_pass"] else 1
 
@@ -254,6 +492,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         finished_at=utc_now_iso(),
         duration_s=time.monotonic() - t0,
         dry_run=False,
+    )
+    live_metrics_path = Path(args.cold_boot_metrics) if args.cold_boot_metrics else None
+    apply_cold_boot_gate_to_report(
+        rep, live_metrics_path, cold_boot_budgets, args.require_cold_boot_budget
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")

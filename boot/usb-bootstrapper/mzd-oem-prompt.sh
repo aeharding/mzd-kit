@@ -142,7 +142,7 @@ is_reverse_engaged() {
     return 1
 }
 
-# Battery voltage check (returns 0 = OK or unavailable, 1 = too low < 11.5 V).
+# Battery voltage check (returns 0 = OK or unavailable, 1 = too low < 11.0 V).
 check_battery_voltage() {
     v_override="${1:-}"
     v_root="${2:-/}"
@@ -164,8 +164,8 @@ check_battery_voltage() {
     case "$uv" in
         ""|*[!0-9]*) return 1 ;;
     esac
-    # Minimum 11.50 V (11500000 uV) for safe internal flash writes.
-    if [ "$uv" -lt 11500000 ]; then
+    # Minimum 11.00 V (11000000 uV) for safe internal flash writes.
+    if [ "$uv" -lt 11000000 ]; then
         return 1
     fi
     return 0

@@ -195,13 +195,11 @@ impl CompleteKind {
     }
 
     pub const fn prompt_text(self, media_removed: bool) -> &'static str {
-        if media_removed {
-            "Drive removed. Press OK to restart."
-        } else {
-            match self {
-                Self::Install => "Remove the USB drive, then press OK to restart.",
-                Self::Restore => "Remove the USB/SD drive, then press OK to restart.",
-            }
+        match (self, media_removed) {
+            (Self::Install, false) => "Unplug the USB drive before restarting.",
+            (Self::Restore, false) => "Unplug the USB/SD drive before restarting.",
+            (Self::Install, true) => "USB drive removed.",
+            (Self::Restore, true) => "Drive removed.",
         }
     }
 }

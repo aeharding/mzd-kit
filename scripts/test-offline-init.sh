@@ -672,8 +672,8 @@ sync_out="$(MOCK_BT_CHANGED=1 MZD_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" MZD
     sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'" </dev/null)"
 if printf '%s\n' "$sync_out" | grep -Fq "BT_ADDR_OK: index=0 addr=11:22:33:44:55:66 changed=1" \
     && printf '%s\n' "$sync_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=11:22:33:44:55:66 target=11:22:33:44:55:66" \
-    && grep -Fq "mzd-carrier bt-addr --index 0 --timeout-ms 3000 11:22:33:44:55:66" "$BT_ADDR_LOG"; then
-    pass "#47/#50: cold boot invokes mzd-carrier bt-addr with bonded adapter MAC and emits BT_BDADDR_PROGRAMMED"
+    && grep -Fq "mzd-carrier bt-addr --index 0 --timeout-ms 8000 11:22:33:44:55:66" "$BT_ADDR_LOG"; then
+    pass "#47/#50: cold boot invokes mzd-carrier bt-addr with 8000 ms timeout and emits BT_BDADDR_PROGRAMMED"
 else
     fail "#47/#50: unexpected cold bt-addr output='$sync_out' log='$(cat "$BT_ADDR_LOG")'"
 fi
@@ -693,11 +693,27 @@ fi
 : > "$BT_ADDR_LOG"
 fb_out="$(MOCK_BT_CHANGED=1 MZD_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr.sh" MZD_BT_TEST_NO_SLEEP=1 \
     sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'" </dev/null)"
-if grep -Fq "mzd-carrier bt-addr --index 0 --timeout-ms 3000 02:00:5E:00:53:37" "$BT_ADDR_LOG" \
+if grep -Fq "mzd-carrier bt-addr --index 0 --timeout-ms 8000 02:00:5E:00:53:37" "$BT_ADDR_LOG" \
     && printf '%s\n' "$fb_out" | grep -Fq "BT_BDADDR_PROGRAMMED: hci0 addr=02:00:5E:00:53:37 target=02:00:5E:00:53:37"; then
-    pass "#47/#50/Drive #2: empty BlueZ fallback passes dual-boot-isolated LAA wlan0 MAC - 1 to native mzd-carrier bt-addr"
+    pass "#47/#50/Drive #2: empty BlueZ fallback passes dual-boot-isolated LAA wlan0 MAC - 1 to native mzd-carrier bt-addr (8000 ms)"
 else
     fail "#47/#50/Drive #2: unexpected LAA wlan0-1 fallback output='$fb_out' log='$(cat "$BT_ADDR_LOG")'"
+fi
+
+# Loud failure check: when mzd-carrier bt-addr fails, sync_bt_public_addr MUST log BT_ADDR_SYNC_FAIL loudly
+cat > "${TMP_ROOT}/mock-boot-btaddr-fail.sh" << 'EOF'
+#!/bin/sh
+echo "BT_ADDR_FAIL: MGMT timeout: hci0 did not appear within 8000 ms" >&2
+exit 1
+EOF
+chmod +x "${TMP_ROOT}/mock-boot-btaddr-fail.sh"
+bt_fail_out="$(MZD_BOOT_BIN="${TMP_ROOT}/mock-boot-btaddr-fail.sh" MZD_BT_TEST_NO_SLEEP=1 \
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync_bt_public_addr '${BLUEZ_MOCK}' '${WLAN_ADDR_MOCK}'" </dev/null 2>&1)"
+if printf '%s\n' "$bt_fail_out" | grep -Fq "BT_ADDR_SYNC_FAIL: target=11:22:33:44:55:66 rc=1" \
+    && printf '%s\n' "$bt_fail_out" | grep -Fq "MGMT timeout"; then
+    pass "#47/#50/W7: sync_bt_public_addr logs BT_ADDR_SYNC_FAIL loudly on bt-addr error"
+else
+    fail "#47/#50/W7: sync_bt_public_addr swallowed bt-addr failure (out='$bt_fail_out')"
 fi
 
 # ---------------------------------------------------------------------------
@@ -4479,6 +4495,125 @@ if [ "$S1_W_FAST" = "${S1_WAIT_DIR}/p4-fast" ] \
     pass "Stage 1 runtime (21e): wait_for_stage1_data_dev handles 0ms fast-path, p3-before-p4 race, legacy p3 fallback, and loud timeout failure"
 else
     fail "Stage 1 runtime (21e): wait_for_stage1_data_dev failed (fast='${S1_W_FAST}' race='${S1_W_RACE}' leg='${S1_W_LEG}' to_rc=${S1_W_TO_RC} to_out='${S1_W_TO_OUT}')"
+fi
+
+# 21f: Minimal Stage 1 `slot-init` fast handoff + `--emit-slot-initramfs` fail-closed firmware check + init fast-boot invariants
+SI_MOCK="${TMP_ROOT}/slot-init-mock"
+mkdir -p "${SI_MOCK}/run" "${SI_MOCK}/p4/mzd-boot/slots/a/rootfs" "${SI_MOCK}/sys-empty"
+printf '#!/bin/sh\nexit 0\n' > "${SI_MOCK}/p4/mzd-boot/slots/a/rootfs/init"
+chmod +x "${SI_MOCK}/p4/mzd-boot/slots/a/rootfs/init"
+cat > "${SI_MOCK}/p4/mzd-boot/boot-state.toml" << 'EOF'
+active_slot = "a"
+[slot_a]
+present = true
+os_id = "greenlight"
+os_name = "Greenlight"
+os_version = "2.0.0"
+rootfs_tar_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+EOF
+printf 'console=ttymxc1,115200 rdinit=/init mzd_boot.stage1_ver=1.0.0 mzd_boot.slot=a\n' > "${SI_MOCK}/cmdline"
+: > "${SI_MOCK}/dev-p4"
+
+SI_OUT=$(MZD_SLOT_INIT_TEST_MODE=1 \
+    MZD_SLOT_PROC_CMDLINE="${SI_MOCK}/cmdline" \
+    MZD_SLOT_P4_DEV="${SI_MOCK}/dev-p4" \
+    MZD_SLOT_P3_DEV="${SI_MOCK}/dev-p3-absent" \
+    MZD_SLOT_SYS_MMC0="${SI_MOCK}/sys-empty" \
+    MZD_SLOT_RUN_BOOT="${SI_MOCK}/run" \
+    MZD_SLOT_P4_MNT="${SI_MOCK}/p4" \
+    sh "${INIT_DIR}/slot-init" 2>&1)
+SI_RC=$?
+if [ "$SI_RC" -eq 0 ] \
+    && printf '%s\n' "$SI_OUT" | grep -Fq "PATH_A_DISPATCH: action=stage1_boot_slot slot=a stage1_ver=1.0.0 mode=switch_root" \
+    && grep -Fxq "slot=a" "${SI_MOCK}/run/p3-booted" \
+    && grep -Fxq "OS_ID=greenlight" "${SI_MOCK}/run/p3-booted" \
+    && grep -Fxq "OS_VERSION=2.0.0" "${SI_MOCK}/run/p3-booted" \
+    && grep -Fxq "ROOTFS_TAR_SHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "${SI_MOCK}/run/p3-booted"; then
+    pass "Stage 1 slot-init (21f-1): parses cmdline + boot-state.toml with zero awk and stamps p3-booted atomically"
+else
+    fail "Stage 1 slot-init (21f-1): failed (rc=${SI_RC} out='${SI_OUT}')"
+fi
+
+SI_MISS_RC=0
+SI_MISS_OUT=$(MZD_SLOT_INIT_TEST_MODE=1 \
+    MZD_SLOT_WAIT_TICKS=3 \
+    MZD_SLOT_PROC_CMDLINE="${SI_MOCK}/cmdline" \
+    MZD_SLOT_P4_DEV="${SI_MOCK}/dev-p4-missing" \
+    MZD_SLOT_P3_DEV="${SI_MOCK}/dev-p3-missing" \
+    MZD_SLOT_SYS_MMC0="${SI_MOCK}/sys-empty" \
+    MZD_SLOT_RUN_BOOT="${SI_MOCK}/run2" \
+    MZD_SLOT_P4_MNT="${SI_MOCK}/p4" \
+    sh "${INIT_DIR}/slot-init" 2>&1) || SI_MISS_RC=$?
+if [ "$SI_MISS_RC" -ne 0 ] && printf '%s\n' "$SI_MISS_OUT" | grep -Fq "PATH_A_DISPATCH_FAIL:"; then
+    pass "Stage 1 slot-init (21f-2): fails loudly when eMMC data device is unavailable"
+else
+    fail "Stage 1 slot-init (21f-2): did not fail closed (rc=${SI_MISS_RC} out='${SI_MISS_OUT}')"
+fi
+
+# Verify --emit-slot-initramfs bundles required firmware + slot-init and fails closed when firmware missing
+SI_EMIT="${TMP_ROOT}/slot-ir-emit"
+mkdir -p "${SI_EMIT}/fw/ti-connectivity" "${SI_EMIT}/fw/imx/sdma"
+python3 - "${SI_EMIT}/busybox-static-arm" << 'PYEOF'
+import struct, sys
+# Minimal valid static ARMv7 PIE/EXEC ELF32 (e_machine=40, e_type=2, 1 PT_LOAD, 0 PT_INTERP/PT_DYNAMIC)
+elf = bytearray(52 + 32)
+elf[0:4] = b"\x7fELF"
+elf[4] = 1; elf[5] = 1; elf[6] = 1
+struct.pack_into("<HHIIIIIHHH", elf, 16, 2, 40, 1, 0x10000, 52, 0, 0, 52, 32, 1)
+struct.pack_into("<8I", elf, 52, 1, 0, 0x10000, 0x10000, len(elf), len(elf), 5, 0x1000)
+with open(sys.argv[1], "wb") as fh:
+    fh.write(elf)
+PYEOF
+printf 'NVS_DATA' > "${SI_EMIT}/fw/ti-connectivity/wl1271-nvs.bin"
+printf 'SR_FW_DATA' > "${SI_EMIT}/fw/ti-connectivity/wl128x-fw-5-sr.bin"
+printf 'BT_INIT_DATA' > "${SI_EMIT}/fw/ti-connectivity/TI128x_INIT.bts"
+printf 'VPU_FW_DATA' > "${SI_EMIT}/fw/vpu_fw_imx6q.bin"
+printf 'REGDB_DATA' > "${SI_EMIT}/fw/regulatory.db"
+printf 'REGDB_SIG' > "${SI_EMIT}/fw/regulatory.db.p7s"
+printf 'SDMA_FW' > "${SI_EMIT}/fw/imx/sdma/sdma-imx6q.bin"
+
+if "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    --emit-slot-initramfs "${SI_EMIT}/slot-initramfs.cpio.gz" \
+    --busybox-bin "${SI_EMIT}/busybox-static-arm" \
+    --firmware-dir "${SI_EMIT}/fw" >/dev/null 2>&1 \
+    && gzip -dc "${SI_EMIT}/slot-initramfs.cpio.gz" | grep -q "v4l-coda960-imx6q.bin" \
+    && gzip -dc "${SI_EMIT}/slot-initramfs.cpio.gz" | grep -q "wl128x-nvs.bin" \
+    && gzip -dc "${SI_EMIT}/slot-initramfs.cpio.gz" | grep -q "TIInit_10.6.15.bts"; then
+    pass "Stage 1 slot-initramfs (21f-3): --emit-slot-initramfs packs static busybox, minimal slot-init, and all early-probe firmware + symlinks"
+else
+    fail "Stage 1 slot-initramfs (21f-3): --emit-slot-initramfs failed on valid firmware dir"
+fi
+
+rm -f "${SI_EMIT}/fw/ti-connectivity/TI128x_INIT.bts"
+if ! "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    --emit-slot-initramfs "${SI_EMIT}/slot-initramfs-bad.cpio.gz" \
+    --busybox-bin "${SI_EMIT}/busybox-static-arm" \
+    --firmware-dir "${SI_EMIT}/fw" >/dev/null 2>&1; then
+    pass "Stage 1 slot-initramfs (21f-4): --emit-slot-initramfs fails closed when TIInit_10.6.15.bts firmware is missing"
+else
+    fail "Stage 1 slot-initramfs (21f-4): --emit-slot-initramfs unexpectedly succeeded without BT firmware!"
+fi
+
+# Verify main /init has zero early awk /proc/mounts forks and defers hwclock + debugfs strictly after mzd_guest_spawned
+INIT_GUEST_LN=$(grep -n 'boot_stage "mzd_guest_spawned"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_HWCLK_LN=$(grep -n 'hwclock -s -u' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_DBGFS_LN=$(grep -n 'mount -t debugfs' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+if ! grep -Fq "awk '\$2 ==" "${INIT_DIR}/init" \
+    && [ -n "$INIT_GUEST_LN" ] && [ -n "$INIT_HWCLK_LN" ] && [ -n "$INIT_DBGFS_LN" ] \
+    && [ "$INIT_HWCLK_LN" -gt "$INIT_GUEST_LN" ] && [ "$INIT_DBGFS_LN" -gt "$INIT_GUEST_LN" ]; then
+    pass "Stage 1 fast init (21f-5): main /init uses zero-fork mount checks and defers hwclock & debugfs strictly after mzd_guest_spawned"
+else
+    fail "Stage 1 fast init (21f-5): init fast-boot check failed (guest=${INIT_GUEST_LN} hwclock=${INIT_HWCLK_LN} debugfs=${INIT_DBGFS_LN})"
+fi
+
+# Verify /run/mzd-init/wifi-channel is written atomically before /tmp/hostapd.conf and hostapd.conf uses .tmp -> mv -f
+INIT_WCH_LN=$(grep -n 'mv -f /run/mzd-init/wifi-channel.tmp /run/mzd-init/wifi-channel' "${INIT_DIR}/init" | tail -n 1 | cut -d: -f1)
+INIT_HAP_LN=$(grep -n 'mv -f /tmp/hostapd.conf.tmp /tmp/hostapd.conf' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+if [ -n "$INIT_WCH_LN" ] && [ -n "$INIT_HAP_LN" ] && [ "$INIT_WCH_LN" -lt "$INIT_HAP_LN" ] \
+    && ! grep -Eq 'cat > /tmp/hostapd\.conf([[:space:]]|$)' "${INIT_DIR}/init"; then
+    pass "Stage 1 fast init (21f-6): /run/mzd-init/wifi-channel & /tmp/hostapd.conf are written atomically in strict order"
+else
+    fail "Stage 1 fast init (21f-6): hostapd/wifi-channel atomic ordering check failed (wch=${INIT_WCH_LN} hap=${INIT_HAP_LN})"
 fi
 
 echo ""

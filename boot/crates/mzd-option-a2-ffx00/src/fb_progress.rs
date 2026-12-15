@@ -52,6 +52,7 @@ pub struct FbProgressSpec<'a> {
     pub eta_label: Option<&'a str>,
     pub multi_minute_p1_copy: bool,
     pub done: bool,
+    pub tip: Option<&'a str>,
 }
 
 /// Render an 800×480 `XRGB8888` progress frame via the shared `mzd-boot-menu::render` engine.
@@ -65,6 +66,7 @@ pub fn render_progress_frame_detailed(spec: &FbProgressSpec<'_>) -> Vec<u32> {
         eta_label: spec.eta_label,
         multi_minute_p1_copy: spec.multi_minute_p1_copy,
         done: spec.done,
+        tip: spec.tip,
         version,
     })
     .pixels
@@ -88,6 +90,7 @@ pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usiz
         eta_label: None,
         multi_minute_p1_copy: false,
         done,
+        tip: None,
     })
 }
 
@@ -245,6 +248,10 @@ impl Fb0ProgressPresenter {
             self.display.present(&frame);
         }
     }
+
+    pub fn blank_black(&mut self) {
+        self.display.blank_black();
+    }
 }
 
 #[cfg(test)]
@@ -273,21 +280,23 @@ mod tests {
         // Step 0 starts cleanly at 0% "Preparing" (distinct from 50% fill!)
         let f0 = render_progress_frame_detailed(&FbProgressSpec {
             kind: FbProgressKind::Installing,
-            os_name: "Greenlight",
+            os_name: "Greenlight 2.0.0",
             pct: 0,
             step_label: "Preparing",
             eta_label: None,
             multi_minute_p1_copy: true,
             done: false,
+            tip: Some(mzd_boot_menu::render::INSTALL_PROGRESS_TIPS[0]),
         });
         let f50 = render_progress_frame_detailed(&FbProgressSpec {
             kind: FbProgressKind::Installing,
-            os_name: "Greenlight",
+            os_name: "Greenlight 2.0.0",
             pct: 50,
             step_label: "Backing up Mazda resources",
             eta_label: Some("About 3 min remaining"),
             multi_minute_p1_copy: true,
             done: false,
+            tip: Some(mzd_boot_menu::render::INSTALL_PROGRESS_TIPS[1]),
         });
         assert_ne!(f0, f50);
 

@@ -146,6 +146,7 @@ pub enum FlashHelperConfig {
         carrier_bin_path: Option<PathBuf>,
         kexec_module_path: Option<PathBuf>,
         bench_stdin: bool,
+        cancel_exits_to_stock: bool,
     },
 }
 
@@ -231,6 +232,7 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
     let mut carrier_bin_path: Option<PathBuf> = None;
     let mut kexec_module_path: Option<PathBuf> = None;
     let mut bench_stdin = false;
+    let mut cancel_exits_to_stock: Option<bool> = None;
     let mut factory_sector0_explicit = false;
 
     for (line_idx, raw_line) in raw.lines().enumerate() {
@@ -375,6 +377,9 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
             "GL_FH_BENCH_STDIN" => {
                 bench_stdin = parse_bool01(val, key)?;
             }
+            "GL_FH_CANCEL_EXITS_TO_STOCK" => {
+                cancel_exits_to_stock = Some(parse_bool01(val, key)?);
+            }
             other => {
                 return Err(OptionA2Error::InvalidInput(format!(
                     "unknown key `{other}` in action.env line {}",
@@ -486,6 +491,12 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
             carrier_bin_path,
             kexec_module_path,
             bench_stdin,
+            // `/gl-fh/action.env` is strictly written by Stock Mazda Connect's `mzd-oem-prompt.sh`
+            // direct Stage 2 launch, so `ConfirmInstall` Exit/Cancel defaults to returning to Stock
+            // Mazda Connect even when a previous install already exists on `p4`.
+            cancel_exits_to_stock: cancel_exits_to_stock.unwrap_or(
+                initial_screen == crate::stage2_menu::Stage2InitialScreen::ConfirmInstall,
+            ),
         }),
         Some(other) => Err(OptionA2Error::InvalidInput(format!(
             "unsupported GL_FH_ACTION `{other}` (expected uninstall, update, path-a-install, path-a-uninstall, or stage2-menu)"
@@ -756,26 +767,33 @@ pub const USB_STORAGE_OPTIONAL_MODULE_REL_PATHS: [&str; 5] = [
 /// Disables `huge_file` (`-O ^huge_file`) because Stock Mazda Connect Linux `3.0.35` is compiled
 /// with `CONFIG_LBDAF=n` and rejects RW mounts of default `/etc/mke2fs.conf` `huge_file` ext4
 /// filesystems with `EINVAL` (`Filesystem with huge files cannot be mounted RDWR without CONFIG_LBDAF`).
+/// On `/dev/mmcblk0p4` (~2 GiB writable OS/persist sandbox), trims the ext4 JBD2 journal to 4 MiB
+/// (`-J size=4`, instead of default 32–64 MiB) so post-power-cut journal replay finishes in < 100 ms!
 pub fn build_mkfs_ext4_args(dev: &str) -> Result<Vec<String>, OptionA2Error> {
-    let label = match dev {
-        "/dev/mmcblk0p3" => "MZD_BOOT",
-        "/dev/mmcblk0p4" => "MZD_OS",
+    let (label, small_journal) = match dev {
+        "/dev/mmcblk0p3" => ("MZD_BOOT", false),
+        "/dev/mmcblk0p4" => ("MZD_OS", true),
         _ => {
             return Err(OptionA2Error::ForbiddenTarget(format!(
                 "refusing mkfs.ext4 target outside /dev/mmcblk0p3 or /dev/mmcblk0p4 (got {dev})"
             )));
         }
     };
-    Ok(vec![
+    let mut args = vec![
         "-t".to_string(),
         "ext4".to_string(),
         "-O".to_string(),
         "^huge_file".to_string(),
-        "-F".to_string(),
-        "-L".to_string(),
-        label.to_string(),
-        dev.to_string(),
-    ])
+    ];
+    if small_journal {
+        args.push("-J".to_string());
+        args.push("size=4".to_string());
+    }
+    args.push("-F".to_string());
+    args.push("-L".to_string());
+    args.push(label.to_string());
+    args.push(dev.to_string());
+    Ok(args)
 }
 
 /// Resolve `target_path` inside an alternate root directory `root` (such as RO `/newroot`
@@ -1589,6 +1607,7 @@ pub fn run_as_pid1() -> ! {
             carrier_bin_path: None,
             kexec_module_path: None,
             bench_stdin: false,
+            cancel_exits_to_stock: false,
         }
     };
 
@@ -1652,6 +1671,11 @@ pub fn run_as_pid1() -> ! {
             eta_label: None,
             multi_minute_p1_copy: is_path_a,
             done: false,
+            tip: if fb_kind == FbProgressKind::Installing && is_path_a {
+                Some(mzd_boot_menu::render::INSTALL_PROGRESS_TIPS[0])
+            } else {
+                None
+            },
         });
         if fb_prog.is_active() {
             std::thread::sleep(Duration::from_millis(120));
@@ -1721,6 +1745,7 @@ pub fn run_as_pid1() -> ! {
         carrier_bin_path,
         kexec_module_path,
         bench_stdin,
+        cancel_exits_to_stock,
     } = cfg
     {
         linux_sys::run_pid1_stage2_menu(
@@ -1733,6 +1758,7 @@ pub fn run_as_pid1() -> ! {
             carrier_bin_path,
             kexec_module_path,
             bench_stdin,
+            cancel_exits_to_stock,
         );
     }
 
@@ -1772,6 +1798,7 @@ pub fn run_as_pid1() -> ! {
                 }
             ),
             done: false,
+            tip: None,
         });
         (
             execute_flash_helper_action(&cfg, ffx_path, auth),
@@ -2613,8 +2640,13 @@ pub(crate) mod linux_sys {
                     let _ = unsafe { ioctl(fd, TCSETS, &tio) };
                 }
                 let blank = encode_lvds_brightness_cmd(0);
-                let write_res = tty.write_all(&blank);
-                std::thread::sleep(Duration::from_millis(25));
+                let mut write_res = Ok(());
+                for _pass in 0..2 {
+                    if let Err(e) = tty.write_all(&blank) {
+                        write_res = Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
                 match write_res {
                     Ok(()) => "ok".to_string(),
                     Err(e) => format!("warn=write({e})"),
@@ -2782,6 +2814,7 @@ pub(crate) mod linux_sys {
             }
         }
 
+        fb_prog.blank_black();
         blank_lvds_display_best_effort();
         stop_vip_and_log(vip_guard);
         sync_and_reboot();
@@ -2828,6 +2861,7 @@ pub(crate) mod linux_sys {
             }
         }
 
+        fb_prog.blank_black();
         blank_lvds_display_best_effort();
         stop_vip_and_log(vip_guard);
         sync_and_reboot();
@@ -2946,6 +2980,8 @@ pub(crate) mod linux_sys {
         fb_kind: FbProgressKind,
         os_name: String,
         progress_throttle: ProgressEmitThrottle,
+        started_at: Instant,
+        last_tip_idx: Option<usize>,
     }
 
     impl<'a> Pid1PathAOps<'a> {
@@ -2974,6 +3010,8 @@ pub(crate) mod linux_sys {
                 fb_kind,
                 os_name,
                 progress_throttle: ProgressEmitThrottle::new(),
+                started_at: Instant::now(),
+                last_tip_idx: None,
             }
         }
     }
@@ -3206,14 +3244,29 @@ pub(crate) mod linux_sys {
             eta: Option<&str>,
             multi_minute_p1_copy: bool,
         ) {
+            let now = Instant::now();
+            let done = matches!(phase, PathAProgressPhase::Done);
+            let (tip_idx, tip_str) =
+                if self.fb_kind == FbProgressKind::Installing && multi_minute_p1_copy && !done {
+                    let elapsed_s = now.saturating_duration_since(self.started_at).as_secs();
+                    let idx = mzd_boot_menu::render::install_progress_tip_index(elapsed_s);
+                    (
+                        Some(idx),
+                        Some(mzd_boot_menu::render::INSTALL_PROGRESS_TIPS[idx]),
+                    )
+                } else {
+                    (None, None)
+                };
+            let tip_changed = tip_idx != self.last_tip_idx;
             let (kind, mono_pct) = self.progress_throttle.classify_monotonic(
                 phase,
                 pct,
                 eta,
                 multi_minute_p1_copy,
-                Instant::now(),
+                now,
             );
-            if matches!(kind, ProgressEmitKind::Skip) {
+            let emit_ui = matches!(kind, ProgressEmitKind::FullUiAndSerial) || tip_changed;
+            if !emit_ui && matches!(kind, ProgressEmitKind::Skip) {
                 return;
             }
             println!(
@@ -3222,7 +3275,8 @@ pub(crate) mod linux_sys {
                 mono_pct,
                 eta.unwrap_or("")
             );
-            if matches!(kind, ProgressEmitKind::FullUiAndSerial) {
+            if emit_ui {
+                self.last_tip_idx = tip_idx;
                 self.fb_prog
                     .present_detailed(&crate::fb_progress::FbProgressSpec {
                         kind: self.fb_kind,
@@ -3231,7 +3285,8 @@ pub(crate) mod linux_sys {
                         step_label: phase.label(),
                         eta_label: eta,
                         multi_minute_p1_copy,
-                        done: matches!(phase, PathAProgressPhase::Done),
+                        done,
+                        tip: tip_str,
                     });
             }
         }
@@ -3432,19 +3487,21 @@ pub(crate) mod linux_sys {
                     }
                 });
 
-                let mut ops = Pid1PathAOps {
-                    scratch_dev: PathBuf::from(&scratch_dev_used),
-                    p1_dir: p1_dir.clone(),
-                    p3_dir: p3_dir.clone(),
-                    p4_dir: None,
-                    ffx00_path: ffx_path.to_path_buf(),
-                    boot1_path: effective_boot1,
+                let mut ops = Pid1PathAOps::new(
+                    PathBuf::from(&scratch_dev_used),
+                    p1_dir.clone(),
+                    p3_dir.clone(),
+                    None,
+                    ffx_path.to_path_buf(),
+                    effective_boot1,
                     auth,
                     fb_prog,
                     fb_kind,
-                    os_name: os_name.clone(),
-                    progress_throttle: ProgressEmitThrottle::new(),
-                };
+                    mzd_boot_menu::state::format_os_label(
+                        Some(os_name.as_str()),
+                        os_version.as_deref(),
+                    ),
+                );
                 let rf_abs = scratch_guard.mount_dir.join(rootfs_rel);
                 let rootfs_source = if rootfs_rel.ends_with(".tar") {
                     RootfsSource::TarFile {
@@ -3581,19 +3638,18 @@ pub(crate) mod linux_sys {
                         None
                     }
                 });
-                let mut ops = Pid1PathAOps {
-                    scratch_dev: PathBuf::from(&scratch_dev_used),
-                    p1_dir: p1_dir.clone(),
-                    p3_dir: p3_dir.clone(),
-                    p4_dir: None,
-                    ffx00_path: ffx_path.to_path_buf(),
-                    boot1_path: effective_boot1,
+                let mut ops = Pid1PathAOps::new(
+                    PathBuf::from(&scratch_dev_used),
+                    p1_dir.clone(),
+                    p3_dir.clone(),
+                    None,
+                    ffx_path.to_path_buf(),
+                    effective_boot1,
                     auth,
                     fb_prog,
                     fb_kind,
-                    os_name: os_name.clone(),
-                    progress_throttle: ProgressEmitThrottle::new(),
-                };
+                    os_name.clone(),
+                );
                 let opts = PathAUninstallOptions {
                     scratch_dir: scratch_guard.mount_dir.clone(),
                     scratch_kind: ScratchMediaKind::UsbDrive,
@@ -3984,13 +4040,40 @@ pub(crate) mod linux_sys {
         Err(format!("SYS_init_module failed: {err}"))
     }
 
-    pub(crate) fn sync_and_reboot() -> ! {
-        // SAFETY: Standard Linux sync() + reboot(LINUX_REBOOT_CMD_RESTART) as PID 1.
+    pub(crate) fn sync_and_reboot_with_carrier(carrier_bin: Option<&Path>) -> ! {
+        // SAFETY: Standard Linux sync(2) flushes dirty VFS/block buffers before reset.
         unsafe {
             sync();
-            sync();
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(100));
+
+        // On Stock 3.0.35 PID 1 (`CONFIG_MAGIC_SYSRQ=n`, no JCI `sm`), `reboot(RESTART)` can
+        // stall 15–21 s waiting on the VIP hardware watchdog. Invoke `mzd-carrier wdog-reset`
+        // (isolated Layer-0 `/dev/mem` WDOG1_WCR @ 0x020bc000 = 0x0004 boundary) for an instant
+        // `< 100 ms` i.MX6Q warm reset, falling back cleanly to `reboot(RESTART)` if unavailable.
+        let carrier = carrier_bin.unwrap_or_else(|| Path::new("/bin/mzd-carrier"));
+        let carrier_ok = std::fs::symlink_metadata(carrier)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .unwrap_or(false);
+        if carrier_ok {
+            let args = crate::stage2_menu::build_stage2_wdog_reset_args();
+            match Command::new(carrier).args(&args).status() {
+                Ok(st) => {
+                    eprintln!(
+                        "GL_FLASH_HELPER_REBOOT_WARN: {} wdog-reset returned ({st}); falling back to reboot(RESTART)",
+                        carrier.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "GL_FLASH_HELPER_REBOOT_WARN: exec {} wdog-reset failed ({e}); falling back to reboot(RESTART)",
+                        carrier.display()
+                    );
+                }
+            }
+        }
+
+        // SAFETY: Standard Linux reboot(LINUX_REBOOT_CMD_RESTART) fallback as PID 1.
         unsafe {
             let _ = reboot(LINUX_REBOOT_CMD_RESTART);
         }
@@ -3998,6 +4081,10 @@ pub(crate) mod linux_sys {
         loop {
             std::thread::sleep(Duration::from_secs(10));
         }
+    }
+
+    pub(crate) fn sync_and_reboot() -> ! {
+        sync_and_reboot_with_carrier(None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4011,6 +4098,7 @@ pub(crate) mod linux_sys {
         carrier_bin_path: Option<PathBuf>,
         kexec_module_path: Option<PathBuf>,
         bench_stdin_cfg: bool,
+        cancel_exits_to_stock: bool,
     ) -> ! {
         use crate::stage2_menu::linux_stage2::{LinuxStage2Hardware, LinuxStage2Paths};
         use crate::stage2_menu::{
@@ -4112,6 +4200,7 @@ pub(crate) mod linux_sys {
         let cfg = Stage2SessionConfig {
             initial_screen: effective_initial,
             bench_stdin: bench_stdin_cfg || is_bench_cmdline(),
+            cancel_exits_to_stock,
             ..Stage2SessionConfig::default()
         };
 
@@ -4129,9 +4218,11 @@ pub(crate) mod linux_sys {
             Err(e) => eprintln!("STAGE2_MENU_FAIL: {e}"),
         }
 
+        let final_carrier = hw.carrier_bin_path().to_path_buf();
+        hw.blank_display_before_reboot();
         umount_path("/tmp/mzd-p3");
         umount_path("/tmp/mzd-data");
         blank_lvds_display_best_effort();
-        sync_and_reboot();
+        sync_and_reboot_with_carrier(Some(&final_carrier));
     }
 }

@@ -6986,3 +6986,107 @@ fn pre_kexec_lvds_disarm_sequence_and_lvds_service_pause_guard() {
     // Drop MUST resume only PID 123 (still lvds_service) and NEVER signal reused PID 456!
     assert_eq!(*conts.borrow(), vec![123]);
 }
+
+#[test]
+fn wdog_reset_cli_and_stage2_cancel_exits_to_stock_contract() {
+    use mzd_carrier::flash_helper::{
+        Stage2OverlayAction, Stage2OverlayBuildInputs, build_stage2_overlay_initrd,
+    };
+    use mzd_carrier::platform::{
+        IMX6Q_WDOG1_MAP_BYTES, IMX6Q_WDOG1_PHYS_BASE, IMX6Q_WDOG1_WCR_WARM_RESET,
+        trigger_imx6q_wdog1_warm_reset,
+    };
+
+    assert_eq!(IMX6Q_WDOG1_PHYS_BASE, 0x020B_C000);
+    assert_eq!(IMX6Q_WDOG1_MAP_BYTES, 4096);
+    assert_eq!(IMX6Q_WDOG1_WCR_WARM_RESET, 0x0004);
+
+    // 1. CLI contract: missing confirmation fails closed; --dry-run succeeds cleanly.
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
+    let no_confirm = Command::new(bin)
+        .args(["wdog-reset"])
+        .output()
+        .expect("run mzd-carrier wdog-reset without confirmation");
+    assert!(!no_confirm.status.success());
+
+    let dry = Command::new(bin)
+        .args(["wdog-reset", "--dry-run"])
+        .output()
+        .expect("run mzd-carrier wdog-reset --dry-run");
+    assert!(dry.status.success());
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("DRY_RUN: WOULD_WDOG1_WARM_RESET (0x020bc000=0x0004)"));
+
+    // 2. Symlink target rejected fail-closed even on --dry-run!
+    let tmp = TempDir::new("wdog-reset-contract");
+    let backing = tmp.path().join("wdog.bin");
+    fs::write(&backing, vec![0u8; IMX6Q_WDOG1_MAP_BYTES]).unwrap();
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("wdog-link");
+        std::os::unix::fs::symlink(&backing, &link).unwrap();
+        assert!(trigger_imx6q_wdog1_warm_reset(Some(&link), true).is_err());
+    }
+
+    // 3. On Linux, real mmap backing-file write proves exact 16-bit LE 0x0004 via CLI args
+    //    produced by `option_a2_ffx00::stage2_menu::build_stage2_wdog_reset_args()`!
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = option_a2_ffx00::stage2_menu::build_stage2_wdog_reset_args();
+        args.push("--dev-mem".to_string());
+        args.push(backing.to_string_lossy().to_string());
+        let out = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("run mzd-carrier wdog-reset against backing file");
+        assert!(
+            out.status.success(),
+            "wdog-reset backing file failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = fs::read(&backing).unwrap();
+        assert_eq!(&bytes[0..2], &IMX6Q_WDOG1_WCR_WARM_RESET.to_le_bytes());
+        assert!(bytes[2..].iter().all(|&b| b == 0));
+    }
+
+    // 4. `build_stage2_overlay_initrd` emits `GL_FH_CANCEL_EXITS_TO_STOCK=1` strictly on
+    //    `confirm-install` (and omits it on `menu`), matching Stock-launched Stage 2 Cancel contract.
+    let mut s0 = [0u8; 512];
+    s0[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+    s0[4..8].copy_from_slice(&1u32.to_le_bytes());
+    s0[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
+    s0[0x44..0x48].copy_from_slice(&20u32.to_le_bytes());
+    s0[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
+    s0[0x50..0x54].copy_from_slice(&1u32.to_le_bytes());
+    let fake_stock_initrd = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fake_overlay = b"07070100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000b00000000TRAILER!!!\0\0\0\0";
+
+    let ci = build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
+        stock_initrd: &fake_stock_initrd,
+        factory_sector0: &s0,
+        stage2_overlay: fake_overlay,
+        action: Stage2OverlayAction::Menu {
+            initial_screen: "confirm-install".to_string(),
+            bench_stdin: false,
+        },
+        expected_stock_sha256: None,
+    })
+    .expect("build confirm-install stage2 overlay");
+    let ci_txt = String::from_utf8_lossy(&ci.initrd);
+    assert!(ci_txt.contains("GL_FH_CANCEL_EXITS_TO_STOCK=1"));
+
+    let menu = build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
+        stock_initrd: &fake_stock_initrd,
+        factory_sector0: &s0,
+        stage2_overlay: fake_overlay,
+        action: Stage2OverlayAction::Menu {
+            initial_screen: "menu".to_string(),
+            bench_stdin: false,
+        },
+        expected_stock_sha256: None,
+    })
+    .expect("build menu stage2 overlay");
+    let menu_txt = String::from_utf8_lossy(&menu.initrd);
+    assert!(!menu_txt.contains("GL_FH_CANCEL_EXITS_TO_STOCK="));
+}

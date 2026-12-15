@@ -2246,8 +2246,9 @@ mod linux_hw {
         write_lvds_frame_best_effort(file.as_raw_fd(), &cmd, "brightness");
     }
 
-    /// Blank LVDS backlight (`PWM = 0`) + 25 ms drain before DRM teardown / kexec handover
-    /// so the MAX9259/panel never flashes pulsing static while the next kernel initializes IPU.
+    /// Two-pass blank LVDS backlight (`PWM = 0`, 15 ms spacing + 15 ms drain) before DRM teardown /
+    /// kexec handover so the MAX9259/panel never flashes pulsing static while the next kernel
+    /// initializes IPU.
     pub(super) fn blank_lvds_backlight_write_only_linux() {
         let file = match open_lvds_tx_only() {
             Ok(f) => f,
@@ -2256,8 +2257,11 @@ mod linux_hw {
                 return;
             }
         };
-        write_lvds_frame_best_effort(file.as_raw_fd(), &LVDS_BACKLIGHT_BLANK_CMD, "blank");
-        thread::sleep(Duration::from_millis(25));
+        let fd = file.as_raw_fd();
+        for _pass in 0..2 {
+            write_lvds_frame_best_effort(fd, &LVDS_BACKLIGHT_BLANK_CMD, "blank");
+            thread::sleep(Duration::from_millis(15));
+        }
     }
 
     pub(super) fn remount_p3_mountpoint_linux(
@@ -2344,14 +2348,14 @@ mod linux_hw {
         }
     }
 
-    fn ensure_gpio_input(gpio: u32) {
+    fn ensure_gpio_input(gpio: u32, aliases: &[&str]) {
         let root = Path::new("/sys/class/gpio");
-        let dir = match find_exported_sysfs_gpio_dir(root, &[], gpio) {
+        let dir = match find_exported_sysfs_gpio_dir(root, aliases, gpio) {
             Some(d) => d,
             None => {
                 let payload = format!("{gpio}\n");
                 let _ = write_existing_sysfs_attr(&root.join("export"), payload.as_bytes());
-                match find_exported_sysfs_gpio_dir(root, &[], gpio) {
+                match find_exported_sysfs_gpio_dir(root, aliases, gpio) {
                     Some(d) => d,
                     None => {
                         eprintln!("MZD_BOOT_GPIO_IN_WARN: gpio{gpio} missing after export");
@@ -2360,8 +2364,11 @@ mod linux_hw {
                 }
             }
         };
-        if let Err(e) = write_existing_sysfs_attr(&dir.join("direction"), b"in\n") {
-            eprintln!("MZD_BOOT_GPIO_IN_WARN: {}: {e}", dir.display());
+        let dir_attr = dir.join("direction");
+        if dir_attr.exists() {
+            if let Err(e) = write_existing_sysfs_attr(&dir_attr, b"in\n") {
+                eprintln!("MZD_BOOT_GPIO_IN_WARN: {}: {e}", dir.display());
+            }
         }
     }
 
@@ -2772,7 +2779,7 @@ mod linux_hw {
         }
 
         // 2. Fast VIP SPI Back-held check (zero DRM touched!)
-        ensure_gpio_input(VIP_IRQ_GPIO);
+        ensure_gpio_input(VIP_IRQ_GPIO, &[]);
         let Ok(spi) = VipSpiDevice::open() else {
             return Ok((false, None));
         };
@@ -3437,8 +3444,8 @@ mod linux_hw {
     where
         F: FnMut(DefaultOsChoice) -> Result<(), String>,
     {
-        ensure_gpio_input(VIP_IRQ_GPIO);
-        ensure_gpio_input(REVERSE_GPIO);
+        ensure_gpio_input(VIP_IRQ_GPIO, &[]);
+        ensure_gpio_input(REVERSE_GPIO, &["Reverse"]);
         if cfg.display_backend == MenuDisplayBackend::Fb0 {
             ensure_stock_wdi_disable_high_best_effort();
             authorize_usb_devices_best_effort();
@@ -3601,20 +3608,26 @@ mod linux_hw {
                     }
                     let _ = state.handle_input(ev);
                 }
-                let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
-                let mut init_scratch_events = Vec::new();
-                scratch_scanner.poll_with_keepalive(active_usb, &mut init_scratch_events, || {
-                    pump_vip(
-                        &spi,
-                        &mut link,
-                        &mut last_wdi,
-                        &mut last_hb,
-                        &mut settle_discard_events,
+                if state.allow_uninstall {
+                    let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
+                    let mut init_scratch_events = Vec::new();
+                    scratch_scanner.poll_with_keepalive(
+                        active_usb,
+                        &mut init_scratch_events,
+                        || {
+                            pump_vip(
+                                &spi,
+                                &mut link,
+                                &mut last_wdi,
+                                &mut last_hb,
+                                &mut settle_discard_events,
+                            );
+                            settle_discard_events.clear();
+                        },
                     );
-                    settle_discard_events.clear();
-                });
-                for ev in init_scratch_events {
-                    let _ = state.handle_input(ev);
+                    for ev in init_scratch_events {
+                        let _ = state.handle_input(ev);
+                    }
                 }
                 state.apply_initial_screen(cfg.initial_screen);
             }
@@ -3735,12 +3748,27 @@ mod linux_hw {
                         }
                         events.push(ev);
                     }
-                    let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
-                    let mut scratch_events = Vec::new();
-                    scratch_scanner.poll_with_keepalive(active_usb, &mut scratch_events, || {
-                        pump_vip(&spi, &mut link, &mut last_wdi, &mut last_hb, &mut events);
-                    });
-                    events.extend(scratch_events);
+                    // Skip LiveScratchScanner on ConfirmInstall so `ConfirmInstall -> Cancel`
+                    // performs strictly zero RW USB mounts or `.mzd-boot-probe` writes!
+                    if state.allow_uninstall
+                        && matches!(
+                            state.screen,
+                            crate::state::Screen::ConfirmUninstall { .. }
+                                | crate::state::Screen::Main { .. }
+                                | crate::state::Screen::MainWithUsb { .. }
+                        )
+                    {
+                        let active_usb = scanner.mounted_dev().map(|d| (d, scanner.mount_dir()));
+                        let mut scratch_events = Vec::new();
+                        scratch_scanner.poll_with_keepalive(
+                            active_usb,
+                            &mut scratch_events,
+                            || {
+                                pump_vip(&spi, &mut link, &mut last_wdi, &mut last_hb, &mut events);
+                            },
+                        );
+                        events.extend(scratch_events);
+                    }
                 }
                 last_usb = Instant::now();
             }
@@ -3768,9 +3796,24 @@ mod linux_hw {
                     let keep_usb = matches!(act, MenuAction::TryUsb(_) | MenuAction::InstallUsb(_));
                     let keep_progress_display =
                         matches!(act, MenuAction::InstallUsb(_) | MenuAction::UninstallStock);
+                    let transition_title: Option<String> = match &act {
+                        MenuAction::BootStock => Some("Returning to Mazda Connect...".to_string()),
+                        MenuAction::BootInstalled => {
+                            Some(format!("Starting {}...", state.installed_base_name()))
+                        }
+                        MenuAction::TryUsb(b) => {
+                            Some(format!("Starting {}...", b.name_and_version().0))
+                        }
+                        MenuAction::Restart => Some("Restarting...".to_string()),
+                        _ => None,
+                    };
                     if keep_progress_display {
                         render_menu(state, &mut canvas);
                         let _ = disp.present(&canvas, false);
+                    } else if let Some(ref title) = transition_title {
+                        let status_canvas =
+                            crate::render::render_standalone_status(title, None, &state.version);
+                        let _ = disp.present(&status_canvas, false);
                     }
                     let (usb_mount_dir, usb_dev) = if keep_usb {
                         match scanner.take_mount_dir_and_dev() {
@@ -3791,6 +3834,7 @@ mod linux_hw {
                                         | MenuAction::TryUsb(_)
                                         | MenuAction::Restart
                                 ) {
+                                    thread::sleep(Duration::from_millis(150));
                                     blank_lvds_backlight_write_only_linux();
                                 }
                                 drop(drm);
@@ -3798,15 +3842,11 @@ mod linux_hw {
                             }
                         }
                         StandaloneDisplay::Fb0 { display, .. } => {
-                            if matches!(
-                                act,
-                                MenuAction::BootStock
-                                    | MenuAction::BootInstalled
-                                    | MenuAction::TryUsb(_)
-                                    | MenuAction::Restart
-                            ) {
-                                blank_lvds_backlight_write_only_linux();
-                            }
+                            // Keep `/dev/fb0` and LVDS awake on handoff to `stage2_menu.rs` so the
+                            // painted transition screen stays visible for ~150 ms while mounts
+                            // unmount, then `stage2_menu.rs` clears `/dev/fb0` black, issues
+                            // `FBIOBLANK(POWERDOWN)` + 2-pass `PWM=0` + `LVDS Powerdown LOW`, and
+                            // triggers instant `WDOG1` warm reset / kexec!
                             (None, Some(display))
                         }
                     };

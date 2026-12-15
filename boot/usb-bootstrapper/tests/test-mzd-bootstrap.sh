@@ -1583,11 +1583,15 @@ RESP_REV_INST=$(printf 'GET /choose?t=%s&a=install&m=0 HTTP/1.0\r\nHost: 127.0.0
 assert_contains "$RESP_REV_INST" '"ok":false' "Phase 4 HTTP: Reverse engaged refused for install"
 printf '1\n' > "$P4_REV_FILE"
 
-# Low battery voltage (< 11.5 V) refused on install
-printf '11200000\n' > "$P4_VOLT_FILE"
+# Low battery voltage (< 11.0 V) refused on install; 11.2 V accepted!
+printf '10800000\n' > "$P4_VOLT_FILE"
 RESP_LOWV=$(printf 'GET /choose?t=%s&a=install&m=0 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
-assert_contains "$RESP_LOWV" '"ok":false' "Phase 4 HTTP: low battery voltage (<11.5V) refused for install"
+assert_contains "$RESP_LOWV" '"ok":false' "Phase 4 HTTP: low battery voltage (<11.0V) refused for install"
 assert_contains "$RESP_LOWV" "Battery voltage too low" "Phase 4 HTTP: low battery refusal returns voltage guidance"
+printf '11200000\n' > "$P4_VOLT_FILE"
+RESP_112V=$(printf 'GET /choose?t=%s&a=install&m=0 HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$P4_TOK" | sh "$OEM_SH" --http-handler-only "$P4_HTTP_WORK")
+assert_contains "$RESP_112V" '"ok":true,"choice":"install"' "Phase 4 HTTP: 11.2 V battery voltage accepted (>= 11.0 V guard)"
+rm -f "$P4_HTTP_WORK/choice" "$P4_HTTP_WORK/choice.lock"
 printf '12400000\n' > "$P4_VOLT_FILE"
 
 # Parked + non-Reverse + healthy voltage -> install accepted!
@@ -2859,7 +2863,7 @@ const pa = runScenario({
 });
 pa.fw.common.handleControllerEvent("cw");
 pa.fw.common.handleControllerEvent("select");
-assert(pa.getActive().props.text2.includes("Keep engine running, or press brake / open door every 5 min."));
+assert(pa.getActive().props.text2.includes("Press brake or open driver door every 5 mins."));
 pa.tickPing();
 assert(pa.getActive().lastText2.includes("Backing up Mazda system (42%) · About 2 min remaining"));
 
@@ -2873,7 +2877,7 @@ resU.fw.common.handleControllerEvent("cw");
 resU.fw.common.handleControllerEvent("select");
 assert.strictEqual(resU.getActive().props.contentStyle, "style27");
 assert.strictEqual(resU.getActive().props.text1, "Uninstalling Greenlight 0.4.0...");
-assert(resU.getActive().props.text2.includes("Keep engine running, or press brake / open door every 5 min."));
+assert(resU.getActive().props.text2.includes("Press brake or open driver door every 5 mins."));
 assert(resU.requests.some((u) => u.includes("&a=resume&m=0")));
 
 // 9 (MZD_RECOVERY Resume Install): opens Cancel-default "Resume Install?" cleanly!

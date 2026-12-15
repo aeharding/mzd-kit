@@ -2478,3 +2478,37 @@ fn relfs_fastpath_uses_4k_blocks_trans_5020_and_forbids_ignoresync_or_trans_zero
         );
     }
 }
+
+#[test]
+fn mkfs_ext4_p4_uses_4m_journal_p3_keeps_small_default_and_forbids_p1_p2() {
+    use option_a2_ffx00::pid1_helper::build_mkfs_ext4_args;
+
+    let p4 = build_mkfs_ext4_args("/dev/mmcblk0p4").expect("p4 mkfs.ext4 args");
+    assert!(p4.contains(&"-J".to_string()), "p4 must pass -J: {p4:?}");
+    assert!(
+        p4.contains(&"size=4".to_string()),
+        "p4 must cap ext4 journal to 4 MiB for <100 ms post-powercut replay: {p4:?}"
+    );
+    assert!(p4.contains(&"MZD_OS".to_string()));
+    assert_eq!(p4.last().map(String::as_str), Some("/dev/mmcblk0p4"));
+
+    let p3 = build_mkfs_ext4_args("/dev/mmcblk0p3").expect("p3 mkfs.ext4 args");
+    assert!(
+        !p3.contains(&"-J".to_string()),
+        "16 MiB p3 must not override default small journal: {p3:?}"
+    );
+    assert!(p3.contains(&"MZD_BOOT".to_string()));
+    assert_eq!(p3.last().map(String::as_str), Some("/dev/mmcblk0p3"));
+
+    for bad in [
+        "/dev/mmcblk0",
+        "/dev/mmcblk0p1",
+        "/dev/mmcblk0p2",
+        "/dev/sda1",
+    ] {
+        assert!(
+            build_mkfs_ext4_args(bad).is_err(),
+            "must refuse mkfs.ext4 on {bad}"
+        );
+    }
+}

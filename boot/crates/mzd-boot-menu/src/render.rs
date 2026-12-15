@@ -13,8 +13,9 @@ use crate::font_inter::{
     INTER_BOLD_28, INTER_REG_22, INTER_REG_24, INTER_REG_26,
 };
 use crate::state::{
-    format_eta_secs, CompleteKind, DefaultOsChoice, ErrorScreenKind, MenuState, ProgressKind,
-    Screen, DEFAULT_UNNAMED_OS, FIRST_INSTALL_STEPS, INSTALL_STEPS, UNINSTALL_STEPS,
+    format_eta_secs, split_os_name_version, CompleteKind, DefaultOsChoice, ErrorScreenKind,
+    MenuState, ProgressKind, ReturnScreen, Screen, DEFAULT_UNNAMED_OS, FIRST_INSTALL_STEPS,
+    INSTALL_STEPS, UNINSTALL_STEPS,
 };
 
 pub const SCREEN_W: usize = 800;
@@ -56,6 +57,32 @@ pub const UNINSTALL_NEED_USB_TEXT: &str = "Plug in a USB drive (3 GB free) for t
 const FOOTER_TEXT: &str = "Rotate  \u{00b7}  OK  \u{00b7}  Back";
 const FOOTER_FAV_LEFT: &str = "Rotate  \u{00b7}  OK  \u{00b7}  ";
 const FOOTER_FAV_RIGHT: &str = " Default  \u{00b7}  Back";
+
+/// Rotation interval for captive-attention install tips during multi-minute installs (seconds).
+pub const INSTALL_TIP_ROTATE_SECS: u64 = 15;
+
+/// Six captive-attention install tips displayed in the footer band (`FOOTER_Y = 424`) strictly
+/// during multi-minute Installing flows (never during Restore Factory).
+/// Verified 100% printable ASCII (`0x20..=0x7e`), single-line fit at 22 px Inter (`<= 736 px`),
+/// with zero hardware button shortcuts or mid-flash reboot mentions.
+pub const INSTALL_PROGRESS_TIPS: [&str; 6] = [
+    "Wireless CarPlay on stock hardware. No dongles, no hub swap.",
+    "Pair once in iPhone Bluetooth. CarPlay handles the rest.",
+    "Built for the Commander knob. Your smudged screen can rest.",
+    "Zero webviews, zero lag. Your stock dashboard finally woke up.",
+    "Miss Mazda Connect? Open Settings > System > Boot Options.",
+    "Factory Mazda Connect stays intact. Restore anytime, no laptop.",
+];
+
+/// Return the active [`INSTALL_PROGRESS_TIPS`] index for `elapsed_secs` (rotates every 15 s).
+pub const fn install_progress_tip_index(elapsed_secs: u64) -> usize {
+    ((elapsed_secs / INSTALL_TIP_ROTATE_SECS) % (INSTALL_PROGRESS_TIPS.len() as u64)) as usize
+}
+
+/// Return the active captive-attention install tip string for `elapsed_secs`.
+pub const fn install_progress_tip_for_elapsed(elapsed_secs: u64) -> &'static str {
+    INSTALL_PROGRESS_TIPS[install_progress_tip_index(elapsed_secs)]
+}
 
 /// Exact 10-vertex vector 5-point star polygon matching `mzd-boot-ui/index.html` `viewBox="0 0 24 24"`.
 const STAR_POLY_24: [(f32, f32); 10] = [
@@ -986,10 +1013,10 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             render_confirm_uninstall(c, state, focus);
         }
 
-        Screen::ConfirmInstall { focus, .. } => {
+        Screen::ConfirmInstall { focus, return_to } => {
             draw_header(c, &state.version);
             draw_footer(c, true, false);
-            render_confirm_install(c, state, focus);
+            render_confirm_install(c, state, focus, return_to);
         }
 
         Screen::ParkedPopup { focus } => {
@@ -1099,7 +1126,6 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             eta_secs_override,
         } => {
             draw_header(c, &state.version);
-            draw_footer(c, false, false);
             let (title_head, title_ver, steps, multi_minute) = match kind {
                 ProgressKind::FirstTimeInstall => {
                     let (usb_base, usb_ver) = state.usb_name_and_version();
@@ -1127,6 +1153,11 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
                 ),
             };
             let st = steps[step_idx.min(steps.len() - 1)];
+            if matches!(kind, ProgressKind::FirstTimeInstall) && multi_minute && !st.done {
+                draw_footer_custom(c, INSTALL_PROGRESS_TIPS[0]);
+            } else {
+                draw_footer(c, false, false);
+            }
             let pct = pct_override.unwrap_or(st.pct).min(100);
             let eta = format_eta_secs(eta_secs_override.or(st.eta_secs));
             render_progress_body(
@@ -1146,7 +1177,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             media_removed,
         } => {
             draw_header(c, &state.version);
-            draw_footer_custom(c, "OK  \u{00b7}  Restart");
+            draw_footer_custom(c, "OK  \u{00b7}  Select");
             render_action_complete(c, kind, media_removed);
         }
 
@@ -1165,15 +1196,6 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             );
             render_error_screen(c, kind, can_return_to_menu);
         }
-    }
-}
-
-fn format_confirm_title(verb: &str, name: &str) -> String {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed == DEFAULT_UNNAMED_OS {
-        format!("{verb}?")
-    } else {
-        format!("{verb} {trimmed}?")
     }
 }
 
@@ -1313,28 +1335,45 @@ fn render_confirm_legacy_uninstall(c: &mut Canvas, sub: &str, focus: usize) {
     );
 }
 
-fn render_confirm_install(c: &mut Canvas, state: &MenuState, focus: usize) {
+fn render_confirm_install(
+    c: &mut Canvas,
+    state: &MenuState,
+    focus: usize,
+    return_to: ReturnScreen,
+) {
     let (usb_base, usb_ver) = state.usb_name_and_version();
+    let cancel_label = if return_to == ReturnScreen::ExitToCaller {
+        "Exit"
+    } else {
+        "Cancel"
+    };
     if state.is_first_time_install {
-        // First-time install (no custom OS installed yet): `Install <Name>?` + `Cancel` /
-        // `Install <Name> <Ver>` with zero mention of Mazda Connect.
+        // First-time install (no custom OS installed yet): `Ready to Install` + calm reassurance
+        // subtitle + `Exit`/`Cancel` (safe default focus 0) / `Install <Name> <Ver>`.
         let h = RowDensity::Regular.height();
         let title_h = 34;
-        let title_gap = 24;
-        let total_h = title_h + title_gap + h + 4 + h;
+        let sub_h = 26;
+        let total_h = title_h + 6 + sub_h + 24 + h + 4 + h;
         let mut y = BODY_Y + (BODY_H - total_h) / 2;
 
-        let title = format_confirm_title("Install", usb_base);
-        let fitted_title = Canvas::fit_text(&INTER_BOLD_28, &title, ROW_W - 2 * ROW_TEXT_PAD);
         c.draw_text_vcenter(
             &INTER_BOLD_28,
             PAD_X + ROW_TEXT_PAD,
             y,
             title_h,
             COL_FG,
-            &fitted_title,
+            "Ready to Install",
         );
-        y += title_h + title_gap;
+        y += title_h + 6;
+        c.draw_text_vcenter(
+            &INTER_REG_22,
+            PAD_X + ROW_TEXT_PAD,
+            y,
+            sub_h,
+            COL_MUTED,
+            "Installs alongside Mazda Connect.",
+        );
+        y += sub_h + 24;
 
         let safe_focus = focus.min(1);
         draw_row(
@@ -1346,7 +1385,7 @@ fn render_confirm_install(c: &mut Canvas, state: &MenuState, focus: usize) {
             RowKind::Normal,
             safe_focus == 0,
             false,
-            "Cancel",
+            cancel_label,
         );
         y += h + 4;
         draw_row_os_inline(
@@ -1385,9 +1424,14 @@ fn render_confirm_install(c: &mut Canvas, state: &MenuState, focus: usize) {
     let val_x = key_x + CMP_KEY_W + CMP_KEY_GAP;
     let val_max_w = (PAD_X + ROW_W - ROW_TEXT_PAD) - val_x;
 
-    let title = format_confirm_title("Install", usb_base);
-    let fitted_title = Canvas::fit_text(&INTER_BOLD_28, &title, ROW_W - 2 * ROW_TEXT_PAD);
-    c.draw_text_vcenter(&INTER_BOLD_28, key_x, y, title_h, COL_FG, &fitted_title);
+    c.draw_text_vcenter(
+        &INTER_BOLD_28,
+        key_x,
+        y,
+        title_h,
+        COL_FG,
+        "Ready to Install",
+    );
     y += title_h + title_gap;
 
     // Row 1: Current
@@ -1454,7 +1498,7 @@ fn render_confirm_install(c: &mut Canvas, state: &MenuState, focus: usize) {
         RowKind::Normal,
         safe_focus == 0,
         false,
-        "Cancel",
+        cancel_label,
     );
     y += row_h + row_gap;
     draw_row(
@@ -1540,7 +1584,7 @@ fn render_progress_body(
             y,
             acc_h,
             COL_MUTED,
-            "Keep engine running, or press brake / open door every 5 min.",
+            "Press brake or open driver door every 5 mins.",
         );
         y += acc_h;
     }
@@ -1674,6 +1718,7 @@ pub struct StandaloneProgressFrame<'a> {
     pub eta_label: Option<&'a str>,
     pub multi_minute_p1_copy: bool,
     pub done: bool,
+    pub tip: Option<&'a str>,
     pub version: &'a str,
 }
 
@@ -1682,16 +1727,32 @@ pub struct StandaloneProgressFrame<'a> {
 pub fn render_standalone_progress(spec: &StandaloneProgressFrame<'_>) -> Canvas {
     let mut c = Canvas::new();
     draw_header(&mut c, spec.version);
-    let title_head = match spec.kind {
-        ProgressKind::FirstTimeInstall | ProgressKind::Installing => {
-            format!("Installing {}...", spec.os_name)
+    if matches!(
+        spec.kind,
+        ProgressKind::FirstTimeInstall | ProgressKind::Installing
+    ) && spec.multi_minute_p1_copy
+        && !spec.done
+    {
+        if let Some(tip) = spec.tip {
+            draw_footer_custom(&mut c, tip);
         }
-        ProgressKind::Uninstalling => "Restoring Factory".to_string(),
+    }
+    let (title_head, title_ver) = match spec.kind {
+        ProgressKind::FirstTimeInstall | ProgressKind::Installing => {
+            let (base, ver) = split_os_name_version(spec.os_name);
+            let head = if base.is_empty() {
+                "Installing".to_string()
+            } else {
+                format!("Installing {base}")
+            };
+            (head, ver)
+        }
+        ProgressKind::Uninstalling => ("Restoring Factory".to_string(), None),
     };
     render_progress_body(
         &mut c,
         &title_head,
-        None,
+        title_ver,
         spec.pct,
         spec.step_label,
         spec.eta_label,
@@ -1701,7 +1762,47 @@ pub fn render_standalone_progress(spec: &StandaloneProgressFrame<'_>) -> Canvas 
     c
 }
 
-/// Render a standalone 800×480 `XRGB8888` Install/Restore Complete screen (`OK  Restart` footer).
+/// Render a calm 800×480 `XRGB8888` transition status screen (e.g. `"Returning to Mazda Connect..."`,
+/// `"Starting Greenlight..."`, `"Restarting..."`) immediately on user exit actions so the screen
+/// never appears frozen while unmounting, blanking LVDS, or triggering reset/kexec.
+pub fn render_standalone_status(title: &str, subtitle: Option<&str>, version: &str) -> Canvas {
+    let mut c = Canvas::new();
+    draw_header(&mut c, version);
+    let title_h = 36;
+    let sub_h = 28;
+    let total_h = if subtitle.is_some() {
+        title_h + 10 + sub_h
+    } else {
+        title_h
+    };
+    let mut y = BODY_Y + (BODY_H - total_h) / 2;
+    let fitted_title = Canvas::fit_text(&INTER_BOLD_28, title, ROW_W);
+    c.draw_text_center(
+        &INTER_BOLD_28,
+        0,
+        SCREEN_W as i32,
+        y,
+        title_h,
+        COL_FG,
+        &fitted_title,
+    );
+    if let Some(sub) = subtitle {
+        y += title_h + 10;
+        let fitted_sub = Canvas::fit_text(&INTER_REG_22, sub, ROW_W);
+        c.draw_text_center(
+            &INTER_REG_22,
+            0,
+            SCREEN_W as i32,
+            y,
+            sub_h,
+            COL_MUTED,
+            &fitted_sub,
+        );
+    }
+    c
+}
+
+/// Render a standalone 800×480 `XRGB8888` Install/Restore Complete screen (`OK  ·  Select` footer).
 pub fn render_standalone_complete(
     kind: CompleteKind,
     media_removed: bool,
@@ -1709,7 +1810,7 @@ pub fn render_standalone_complete(
 ) -> Canvas {
     let mut c = Canvas::new();
     draw_header(&mut c, version);
-    draw_footer_custom(&mut c, "OK  Restart");
+    draw_footer_custom(&mut c, "OK  \u{00b7}  Select");
     render_action_complete(&mut c, kind, media_removed);
     c
 }
@@ -2114,14 +2215,47 @@ mod tests {
         assert_ne!(c_rec_ver.pixels, c_rec_nover.pixels);
         assert!(c_rec_ver.pixels.contains(&COL_DISABLED));
 
-        // Confirm title helper formats `<Verb> <Name>?` and falls back to `<Verb>?` when unnamed
-        assert_eq!(
-            format_confirm_title("Install", "Greenlight"),
-            "Install Greenlight?"
+        // ConfirmInstall renders distinct `Exit` (ExitToCaller) vs `Cancel` (MainWithUsb) labels
+        let mut st_ci_exit = MenuState::new_main(
+            "v0.4.0",
+            Some("Greenlight"),
+            Some(UsbBundleInfo {
+                bundle_dir: PathBuf::from("/mnt/usb"),
+                id: Some("greenlight".to_string()),
+                name: "Greenlight".to_string(),
+                version: Some("2.0.0".to_string()),
+                kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
+                kernel_sha256: "00".repeat(32),
+                dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
+                dtb_sha256: "22".repeat(32),
+                initramfs_path: None,
+                initramfs_sha256: None,
+                mzd_boot_initramfs_path: None,
+                mzd_boot_initramfs_sha256: None,
+                two_stage: None,
+                rootfs_tar_sha256: None,
+                cmdline: None,
+                bundled_mzd_boot_sha256: None,
+                bundled_mzd_boot_version: None,
+            }),
+            true,
+            true,
         );
-        assert_eq!(format_confirm_title("Install", "MyOS"), "Install MyOS?");
-        assert_eq!(format_confirm_title("Install", "<unnamed>"), "Install?");
-        assert_eq!(format_confirm_title("Install", "  "), "Install?");
+        st_ci_exit.is_first_time_install = true;
+        st_ci_exit.screen = Screen::ConfirmInstall {
+            focus: 0,
+            return_to: ReturnScreen::ExitToCaller,
+        };
+        let mut st_ci_cancel = st_ci_exit.clone();
+        st_ci_cancel.screen = Screen::ConfirmInstall {
+            focus: 0,
+            return_to: ReturnScreen::MainWithUsb,
+        };
+        let mut c_ci_exit = Canvas::new();
+        let mut c_ci_cancel = Canvas::new();
+        render_menu(&st_ci_exit, &mut c_ci_exit);
+        render_menu(&st_ci_cancel, &mut c_ci_cancel);
+        assert_ne!(c_ci_exit.pixels, c_ci_cancel.pixels);
 
         // Restore Factory subtitle covers versioned, unversioned, and empty-slot installs
         let mut st_u_ver = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
@@ -2206,6 +2340,9 @@ mod tests {
             ScratchIssue::ReadOnlySd.guidance_text(),
             CompleteKind::Install.prompt_text(false),
             CompleteKind::Install.prompt_text(true),
+            CompleteKind::Restore.prompt_text(false),
+            CompleteKind::Restore.prompt_text(true),
+            "Installs alongside Mazda Connect.",
             "Could not save default.",
         ];
         for msg in single_line_notices {
@@ -2297,22 +2434,24 @@ mod tests {
     fn standalone_fb0_helpers_render_distinct_progress_complete_and_error_frames() {
         let p0 = render_standalone_progress(&StandaloneProgressFrame {
             kind: ProgressKind::Installing,
-            os_name: "Greenlight",
+            os_name: "Greenlight 2.0.0",
             pct: 0,
             step_label: "Preparing",
             eta_label: None,
             multi_minute_p1_copy: true,
             done: false,
+            tip: Some(INSTALL_PROGRESS_TIPS[0]),
             version: "v0.4.0",
         });
         let p50 = render_standalone_progress(&StandaloneProgressFrame {
             kind: ProgressKind::Installing,
-            os_name: "Greenlight",
+            os_name: "Greenlight 2.0.0",
             pct: 50,
             step_label: "Backing up Mazda resources",
             eta_label: Some("About 3 min remaining"),
             multi_minute_p1_copy: true,
             done: false,
+            tip: Some(INSTALL_PROGRESS_TIPS[1]),
             version: "v0.4.0",
         });
         let p_fast = render_standalone_progress(&StandaloneProgressFrame {
@@ -2323,6 +2462,7 @@ mod tests {
             eta_label: None,
             multi_minute_p1_copy: false,
             done: false,
+            tip: None,
             version: "v0.4.0",
         });
         assert_eq!(p0.pixels.len(), SCREEN_PIXELS);
@@ -2330,6 +2470,93 @@ mod tests {
         assert!(p0.pixels.contains(&COL_AMBER));
         assert_ne!(p0.pixels, p50.pixels);
         assert_ne!(p50.pixels, p_fast.pixels);
+
+        // Rotating install tips: all 6 are printable ASCII, single-line <= 736 px, contain zero
+        // reboot/Back shortcuts, rotate every 15 s, and are strictly OMITTED on Uninstalling!
+        for tip in INSTALL_PROGRESS_TIPS {
+            for ch in tip.chars() {
+                let cp = ch as u32;
+                assert!(
+                    (0x20..=0x7e).contains(&cp),
+                    "non-ASCII glyph U+{cp:04X} ({ch:?}) in install tip {tip:?}"
+                );
+            }
+            let w = Canvas::measure_text(&INTER_REG_22, tip);
+            assert!(
+                w <= ROW_W,
+                "install tip exceeds {ROW_W} px ({w} px): {tip:?}"
+            );
+            let low = tip.to_ascii_lowercase();
+            for forbidden in ["back+", "mute", "nav", "reboot", "hold back"] {
+                assert!(
+                    !low.contains(forbidden),
+                    "install tip must not mention `{forbidden}`: {tip:?}"
+                );
+            }
+        }
+        assert_eq!(install_progress_tip_index(0), 0);
+        assert_eq!(install_progress_tip_index(14), 0);
+        assert_eq!(install_progress_tip_index(15), 1);
+        assert_eq!(install_progress_tip_index(90), 0);
+        assert_eq!(
+            install_progress_tip_for_elapsed(75),
+            INSTALL_PROGRESS_TIPS[5]
+        );
+
+        let p_inst_notip = render_standalone_progress(&StandaloneProgressFrame {
+            kind: ProgressKind::Installing,
+            os_name: "Greenlight 2.0.0",
+            pct: 25,
+            step_label: "Backing up Mazda resources",
+            eta_label: None,
+            multi_minute_p1_copy: true,
+            done: false,
+            tip: None,
+            version: "v0.4.0",
+        });
+        let p_inst_tip = render_standalone_progress(&StandaloneProgressFrame {
+            kind: ProgressKind::Installing,
+            os_name: "Greenlight 2.0.0",
+            pct: 25,
+            step_label: "Backing up Mazda resources",
+            eta_label: None,
+            multi_minute_p1_copy: true,
+            done: false,
+            tip: Some(INSTALL_PROGRESS_TIPS[2]),
+            version: "v0.4.0",
+        });
+        assert_ne!(p_inst_notip.pixels, p_inst_tip.pixels);
+
+        let p_uninst_notip = render_standalone_progress(&StandaloneProgressFrame {
+            kind: ProgressKind::Uninstalling,
+            os_name: "Greenlight",
+            pct: 25,
+            step_label: "Restoring Mazda resources",
+            eta_label: None,
+            multi_minute_p1_copy: true,
+            done: false,
+            tip: None,
+            version: "v0.4.0",
+        });
+        let p_uninst_suppressed = render_standalone_progress(&StandaloneProgressFrame {
+            kind: ProgressKind::Uninstalling,
+            os_name: "Greenlight",
+            pct: 25,
+            step_label: "Restoring Mazda resources",
+            eta_label: None,
+            multi_minute_p1_copy: true,
+            done: false,
+            tip: Some(INSTALL_PROGRESS_TIPS[0]),
+            version: "v0.4.0",
+        });
+        assert_eq!(
+            p_uninst_notip.pixels, p_uninst_suppressed.pixels,
+            "tips MUST be suppressed during Restore Factory"
+        );
+
+        let status = render_standalone_status("Returning to Mazda Connect...", None, "v0.4.0");
+        assert_eq!(status.pixels.len(), SCREEN_PIXELS);
+        assert!(status.pixels.contains(&COL_FG));
 
         let c_inst = render_standalone_complete(CompleteKind::Install, false, "v0.4.0");
         let c_rest = render_standalone_complete(CompleteKind::Restore, false, "v0.4.0");

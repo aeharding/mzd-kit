@@ -1027,7 +1027,9 @@ def find_zstd_cli():
     return None
 
 
-def parse_newc_cpio_member(data, start, files_map, symlinks_map, label, extra_targets=None):
+def parse_newc_cpio_member(
+    data, start, files_map, symlinks_map, label, extra_targets=None, extra_prefixes=None
+):
     """Parse one newc/crc CPIO archive starting at `start` until TRAILER!!!."""
     n = len(data)
     pos = start
@@ -1065,8 +1067,10 @@ def parse_newc_cpio_member(data, start, files_map, symlinks_map, label, extra_ta
         if not norm:
             continue
         ftype = mode & 0o170000
-        if extra_targets is not None:
-            wanted = norm in extra_targets
+        if extra_targets is not None or extra_prefixes is not None:
+            wanted = (extra_targets is not None and norm in extra_targets) or (
+                extra_prefixes is not None and any(norm.startswith(p) for p in extra_prefixes)
+            )
         else:
             wanted = (
                 norm in CPRXD_CANONICAL_PATHS
@@ -1076,7 +1080,7 @@ def parse_newc_cpio_member(data, start, files_map, symlinks_map, label, extra_ta
         if ftype == 0o100000:  # regular file
             if wanted:
                 if filesize > MAX_ARCHIVE_MEMBER_BYTES:
-                    raise ValueError(f"{label}: cprxd entry `{norm}` exceeds max size")
+                    raise ValueError(f"{label}: archive entry `{norm}` exceeds max size")
                 files_map[norm] = data[data_start:data_end]
                 symlinks_map.pop(norm, None)
         elif ftype == 0o120000:  # symlink
@@ -1090,7 +1094,18 @@ def parse_newc_cpio_member(data, start, files_map, symlinks_map, label, extra_ta
     return pos
 
 
-def walk_initramfs_stream(data, files_map, symlinks_map, label, zstd_cmd, state, depth=0, extra_targets=None):
+def walk_initramfs_stream(
+    data,
+    files_map,
+    symlinks_map,
+    label,
+    zstd_cmd,
+    state,
+    depth=0,
+    extra_targets=None,
+    extra_prefixes=None,
+    forbid_xz=False,
+):
     if depth > MAX_INITRAMFS_DEPTH:
         raise ValueError(f"{label}: initramfs nesting exceeded depth {MAX_INITRAMFS_DEPTH}")
     n = len(data)
@@ -1102,7 +1117,13 @@ def walk_initramfs_stream(data, files_map, symlinks_map, label, zstd_cmd, state,
             break
         if data[pos : pos + 6] in (b"070701", b"070702"):
             pos = parse_newc_cpio_member(
-                data, pos, files_map, symlinks_map, label, extra_targets=extra_targets
+                data,
+                pos,
+                files_map,
+                symlinks_map,
+                label,
+                extra_targets=extra_targets,
+                extra_prefixes=extra_prefixes,
             )
         elif data[pos : pos + 2] == b"\x1f\x8b":
             decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -1130,8 +1151,14 @@ def walk_initramfs_stream(data, files_map, symlinks_map, label, zstd_cmd, state,
                 state,
                 depth + 1,
                 extra_targets=extra_targets,
+                extra_prefixes=extra_prefixes,
+                forbid_xz=forbid_xz,
             )
         elif data[pos : pos + 6] == b"\xfd7zXZ\x00":
+            if forbid_xz:
+                raise ValueError(
+                    f"{label}: xz segment at offset {pos} is unsupported by Stage 1"
+                )
             decomp = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
             try:
                 out = decomp.decompress(data[pos:], max_length=MAX_DECOMPRESSED_BYTES + 1)
@@ -1156,6 +1183,8 @@ def walk_initramfs_stream(data, files_map, symlinks_map, label, zstd_cmd, state,
                 state,
                 depth + 1,
                 extra_targets=extra_targets,
+                extra_prefixes=extra_prefixes,
+                forbid_xz=forbid_xz,
             )
         elif data[pos : pos + 4] == b"\x28\xb5\x2f\xfd":
             frame_end = find_zstd_frame_end(data, pos)
@@ -1177,6 +1206,8 @@ def walk_initramfs_stream(data, files_map, symlinks_map, label, zstd_cmd, state,
                     state,
                     depth + 1,
                     extra_targets=extra_targets,
+                    extra_prefixes=extra_prefixes,
+                    forbid_xz=forbid_xz,
                 )
             else:
                 state["skipped_zstd_frames"] += 1
@@ -1535,36 +1566,122 @@ def verify_stage2_overlay_file(path, label):
     ok(f"{label}: verified Stage 2 overlay ({sz} B <= 12 MiB, /mzd-boot static musl verified)")
 
 
-def verify_slot_initramfs_file(path, label):
+SLOT_INITRAMFS_REQUIRED_FIRMWARE = (
+    "lib/firmware/ti-connectivity/wl128x-nvs.bin",
+    "lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin",
+    "lib/firmware/ti-connectivity/TIInit_10.6.15.bts",
+    "lib/firmware/v4l-coda960-imx6q.bin",
+    "lib/firmware/regulatory.db",
+)
+
+
+def verify_slot_initramfs_file(path, label, zstd_cmd, allow_missing_zstd):
     try:
         with open(path, "rb") as fh:
-            head = fh.read(16)
-            fh.seek(0, os.SEEK_END)
-            sz = fh.tell()
+            raw = fh.read(MAX_SLOT_INITRAMFS_BYTES + 1)
     except OSError as exc:
         fail(f"{label}: unreadable slot_initramfs: {exc}")
         return
+    sz = len(raw)
     if sz < 16 or sz > MAX_SLOT_INITRAMFS_BYTES:
         fail(f"{label}: slot_initramfs size {sz} B outside [16, {MAX_SLOT_INITRAMFS_BYTES}]")
         return
     valid_magic = (
-        head[:4] == b"\x28\xb5\x2f\xfd"
-        or head[:2] == b"\x1f\x8b"
-        or head[:6] in (b"070701", b"070702")
+        raw[:4] == b"\x28\xb5\x2f\xfd"
+        or raw[:2] == b"\x1f\x8b"
+        or raw[:6] in (b"070701", b"070702")
     )
     if not valid_magic:
         fail(
-            f"{label}: slot_initramfs bad archive magic {head[:6]!r} "
+            f"{label}: slot_initramfs bad archive magic {raw[:6]!r} "
             f"(expected zstd, gzip, or uncompressed newc CPIO; xz is unsupported by Stage 1)"
         )
         return
-    ok(f"{label}: verified Stage 1 slot_initramfs ({sz} B, valid archive magic)")
+
+    files_map = {}
+    symlinks_map = {}
+    state = {"skipped_zstd_frames": 0}
+    try:
+        walk_initramfs_stream(
+            raw,
+            files_map,
+            symlinks_map,
+            label,
+            zstd_cmd,
+            state,
+            0,
+            extra_prefixes=("lib/firmware/",),
+            forbid_xz=True,
+        )
+    except ValueError as exc:
+        fail(str(exc))
+        return
+
+    if state["skipped_zstd_frames"] > 0:
+        if allow_missing_zstd:
+            warn(
+                f"{label}: skipped {state['skipped_zstd_frames']} zstd frame(s) because `zstd` "
+                f"is unavailable (--allow-missing-zstd); /lib/firmware/ blobs NOT verified"
+            )
+        else:
+            fail(
+                f"{label}: zstd decompressor not installed; cannot verify required early-probe "
+                f"/lib/firmware/ blobs inside slot_initramfs (install `zstd` or pass --allow-missing-zstd)"
+            )
+        return
+
+    missing_or_bad = []
+    for req in SLOT_INITRAMFS_REQUIRED_FIRMWARE:
+        cur = req
+        hops = 0
+        seen = set()
+        while cur in symlinks_map and hops < 8:
+            if cur in seen:
+                missing_or_bad.append(f"/{req} (symlink cycle)")
+                cur = None
+                break
+            seen.add(cur)
+            nxt = resolve_link_target(cur, symlinks_map[cur])
+            if not nxt or not nxt.startswith("lib/firmware/"):
+                missing_or_bad.append(
+                    f"/{req} (symlink escapes /lib/firmware/: {symlinks_map[cur]!r})"
+                )
+                cur = None
+                break
+            cur = nxt
+            hops += 1
+        if cur is None:
+            continue
+        if cur in symlinks_map:
+            missing_or_bad.append(f"/{req} (symlink chain > 8 hops)")
+        elif cur not in files_map:
+            if req in symlinks_map:
+                missing_or_bad.append(f"/{req} (dangling symlink -> {symlinks_map[req]!r})")
+            else:
+                missing_or_bad.append(f"/{req} (missing)")
+        elif len(files_map[cur]) == 0:
+            missing_or_bad.append(f"/{req} (empty 0-byte firmware blob)")
+
+    if missing_or_bad:
+        fail(
+            f"{label}: slot_initramfs missing/invalid required early-probe firmware "
+            f"(wl12xx/hci-ti/coda960/cfg80211 fail -ENOENT before switch_root!): "
+            + ", ".join(missing_or_bad)
+        )
+        return
+
+    ok(
+        f"{label}: verified Stage 1 slot_initramfs ({sz} B, valid archive + "
+        f"{len(SLOT_INITRAMFS_REQUIRED_FIRMWARE)}/{len(SLOT_INITRAMFS_REQUIRED_FIRMWARE)} "
+        f"required early-probe /lib/firmware/ blobs)"
+    )
 
 
 def main():
     usb_dir = sys.argv[1]
     allow_bench = sys.argv[2] == "1"
     allow_missing_zstd = sys.argv[3] == "1"
+    zstd_cmd = find_zstd_cli()
 
     # 0. Root directory must exist, be a real directory, and not a symlink.
     try:
@@ -1640,7 +1757,7 @@ def main():
                     elif pkey == "stage2_overlay":
                         verify_stage2_overlay_file(pfull, prel)
                     elif pkey == "slot_initramfs":
-                        verify_slot_initramfs_file(pfull, prel)
+                        verify_slot_initramfs_file(pfull, prel, zstd_cmd, allow_missing_zstd)
 
     sums_path, _sums_st, sums_err = resolve_no_symlink(usb_dir, "SHA256SUMS")
     root_sums = {}
@@ -1879,7 +1996,6 @@ def main():
     # 5. cprxd BlueZ-DBus footgun killer (rootfs.tar + initramfs CPIO)
     # ------------------------------------------------------------------
     print("\n[5/6] cprxd BlueZ-DBus & CarPlay EIR UUID inspection")
-    zstd_cmd = find_zstd_cli()
     cprxd_checked = 0
     total_skipped_zstd_frames = 0
 

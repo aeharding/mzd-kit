@@ -992,8 +992,30 @@ bad_s2_ov_no_bin = gzip.compress(
     ]),
     mtime=0,
 )
-good_slot_ir = gzip.compress(
-    build_newc_cpio([("etc/mzd/slot-marker", 0o100644, b"ok\n")]),
+good_slot_ir_entries = [
+    ("etc/mzd/slot-marker", 0o100644, b"ok\n"),
+    ("lib/firmware/ti-connectivity/wl1271-nvs.bin", 0o100644, b"NVS_BLOB"),
+    ("lib/firmware/ti-connectivity/wl128x-nvs.bin", 0o120777, b"wl1271-nvs.bin"),
+    ("lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin", 0o100644, b"WL128X_FW"),
+    ("lib/firmware/ti-connectivity/TI128x_INIT.bts", 0o100644, b"BTS_BLOB"),
+    ("lib/firmware/ti-connectivity/TIInit_10.6.15.bts", 0o120777, b"TI128x_INIT.bts"),
+    ("lib/firmware/vpu_fw_imx6q.bin", 0o100644, b"VPU_FW_BLOB"),
+    ("lib/firmware/v4l-coda960-imx6q.bin", 0o120777, b"vpu_fw_imx6q.bin"),
+    ("lib/firmware/regulatory.db", 0o100644, b"REGDB_BLOB"),
+]
+good_slot_ir = gzip.compress(build_newc_cpio(good_slot_ir_entries), mtime=0)
+
+def slot_ir_without(drop_path):
+    return gzip.compress(
+        build_newc_cpio([e for e in good_slot_ir_entries if e[0] != drop_path]),
+        mtime=0,
+    )
+
+bad_slot_ir_dangling_nvs = gzip.compress(
+    build_newc_cpio([
+        e for e in good_slot_ir_entries
+        if e[0] != "lib/firmware/ti-connectivity/wl1271-nvs.bin"
+    ]),
     mtime=0,
 )
 
@@ -1029,6 +1051,17 @@ attach_two_stage_files(
     good_s2_ov,
     slot_ir_bytes=b"\xfd7zXZ\x00" + b"\x00" * 32,
 )
+
+for slug, ir_bytes in [
+    ("bad-two-stage-slot-no-wl-nvs", slot_ir_without("lib/firmware/ti-connectivity/wl128x-nvs.bin")),
+    ("bad-two-stage-slot-no-bts", slot_ir_without("lib/firmware/ti-connectivity/TIInit_10.6.15.bts")),
+    ("bad-two-stage-slot-no-vpu", slot_ir_without("lib/firmware/v4l-coda960-imx6q.bin")),
+    ("bad-two-stage-slot-no-regdb", slot_ir_without("lib/firmware/regulatory.db")),
+    ("bad-two-stage-slot-dangling-nvs", bad_slot_ir_dangling_nvs),
+]:
+    d = os.path.join(root, slug)
+    write_stick(d)
+    attach_two_stage_files(d, good_s1, good_s2_ov, slot_ir_bytes=ir_bytes)
 PYEOF
 
 echo "=== Running consumer stick verifier test cases ==="
@@ -1266,6 +1299,16 @@ expect_fail "32f. stage1_bin missing from root SHA256SUMS FAILS CLOSED" \
   "SHA256SUMS missing manifest \`stage1_bin\` entry" "${TMP_ROOT}/bad-two-stage-missing-sums"
 expect_fail "32g. P1-3: xz-compressed slot_initramfs FAILS CLOSED" \
   "xz is unsupported by Stage 1" "${TMP_ROOT}/bad-two-stage-xz-slot-ir"
+expect_fail "32h. slot_initramfs missing wl128x-nvs.bin FAILS CLOSED" \
+  "/lib/firmware/ti-connectivity/wl128x-nvs.bin (missing)" "${TMP_ROOT}/bad-two-stage-slot-no-wl-nvs"
+expect_fail "32i. slot_initramfs missing TIInit_10.6.15.bts FAILS CLOSED" \
+  "/lib/firmware/ti-connectivity/TIInit_10.6.15.bts (missing)" "${TMP_ROOT}/bad-two-stage-slot-no-bts"
+expect_fail "32j. slot_initramfs missing v4l-coda960-imx6q.bin FAILS CLOSED" \
+  "/lib/firmware/v4l-coda960-imx6q.bin (missing)" "${TMP_ROOT}/bad-two-stage-slot-no-vpu"
+expect_fail "32k. slot_initramfs missing regulatory.db FAILS CLOSED" \
+  "/lib/firmware/regulatory.db (missing)" "${TMP_ROOT}/bad-two-stage-slot-no-regdb"
+expect_fail "32l. slot_initramfs dangling wl128x-nvs.bin symlink FAILS CLOSED" \
+  "/lib/firmware/ti-connectivity/wl128x-nvs.bin (dangling symlink" "${TMP_ROOT}/bad-two-stage-slot-dangling-nvs"
 
 # 26. Symlinked <USB_DIR> itself must fail closed
 ln -s "${TMP_ROOT}/valid-consumer" "${TMP_ROOT}/symlink-root"

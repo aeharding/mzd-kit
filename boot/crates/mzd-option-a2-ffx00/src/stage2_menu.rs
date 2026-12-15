@@ -1013,6 +1013,16 @@ pub fn sanitize_stock_cmdline_fallback(raw_proc_cmdline: &str) -> Option<String>
     }
 }
 
+/// Build the `mzd-carrier wdog-reset` CLI argument list for triggering an instant `< 100 ms`
+/// i.MX6Q `WDOG1` warm reset (`WDOG1_WCR @ 0x020bc000 = 0x0004`) via the isolated Layer-0
+/// `/dev/mem` boundary in `mzd-carrier`.
+pub fn build_stage2_wdog_reset_args() -> Vec<String> {
+    vec![
+        "wdog-reset".to_string(),
+        "--confirm-wdog1-warm-reset".to_string(),
+    ]
+}
+
 /// Build the `mzd-carrier kexec-stock --via-kexec-module` CLI argument list for booting factory
 /// Stock Mazda Connect from verified Stage 2 factory backups (`p3:/mzd-boot/factory/`), always
 /// supplying Stock's `ATAG_CMDLINE` (`--cmdline-file` or sanitized `--cmdline`).
@@ -1117,7 +1127,7 @@ pub mod linux_stage2 {
     use crate::pid1_helper::linux_sys::{
         MS_NOATIME, MS_RDONLY, MS_REMOUNT, Pid1PathAOps, VipKeepaliveGuard,
         blank_lvds_display_best_effort, is_mountpoint_active, mount_fs, sync_all_filesystems,
-        sync_and_reboot, umount_path, wait_block_dev,
+        sync_and_reboot_with_carrier, umount_path, wait_block_dev,
     };
     use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind};
     use crate::sha256::Digest;
@@ -1200,6 +1210,17 @@ pub mod linux_stage2 {
                 lvds_awake,
                 active_usb_guard: None,
             }
+        }
+
+        pub fn carrier_bin_path(&self) -> &Path {
+            &self.paths.carrier_bin
+        }
+
+        pub fn blank_display_before_reboot(&mut self) {
+            if let Some(mut fb0) = self.fb0.take() {
+                fb0.blank_black();
+            }
+            self.lvds_awake = false;
         }
 
         fn remap_under_mount(path: &Path, old_mount_root: &Path, new_mount_root: &Path) -> PathBuf {
@@ -1290,7 +1311,7 @@ pub mod linux_stage2 {
         }
 
         fn run_carrier(
-            &self,
+            &mut self,
             args: &[String],
             require_kexec_module: bool,
             ctx: &str,
@@ -1315,7 +1336,13 @@ pub mod linux_stage2 {
                     ));
                 }
             }
+            // Keep painted transition screen ("Starting <OS>..." / "Returning to Mazda Connect...")
+            // visible briefly (~150 ms), then clear `/dev/fb0` black + powerdown + 2-pass PWM=0 +
+            // LVDS Powerdown LOW before kexec handoff.
+            std::thread::sleep(Duration::from_millis(150));
             sync_all_filesystems();
+            self.blank_display_before_reboot();
+            blank_lvds_display_best_effort();
             let out = Command::new(&self.paths.carrier_bin)
                 .args(args)
                 .output()
@@ -1363,13 +1390,9 @@ pub mod linux_stage2 {
                 store.save_default_os(c)
             })?;
             self.fb0 = outcome.take_fb0_display();
-            self.lvds_awake = !matches!(
-                outcome.action,
-                MenuAction::BootStock
-                    | MenuAction::BootInstalled
-                    | MenuAction::TryUsb(_)
-                    | MenuAction::Restart
-            );
+            // `run_standalone_menu_with_fb0` keeps `/dev/fb0` and LVDS awake so painted exit
+            // transition frames stay visible until `reboot_system()` / `run_carrier()` blanks cleanly.
+            self.lvds_awake = true;
             let res = Stage2MenuRunResult {
                 action: outcome.action.clone(),
                 usb_dev: outcome.usb_dev.clone(),
@@ -1666,7 +1689,10 @@ pub mod linux_stage2 {
                 self.paths.auth,
                 &mut fb_prog,
                 FbProgressKind::Installing,
-                bundle.name.clone(),
+                mzd_boot_menu::state::format_os_label(
+                    Some(&bundle.name),
+                    bundle.version.as_deref(),
+                ),
             );
             let opts = PathAInstallOptions {
                 scratch_dir: scratch_mnt.clone(),
@@ -1754,15 +1780,20 @@ pub mod linux_stage2 {
                 }
             };
 
+            let os_label = mzd_boot_menu::state::format_os_label(
+                Some(&bundle.name),
+                bundle.version.as_deref(),
+            );
             let mut fb_prog = self.ensure_fb0_presenter();
             fb_prog.present_detailed(&FbProgressSpec {
                 kind: FbProgressKind::Installing,
-                os_name: &bundle.name,
+                os_name: &os_label,
                 pct: 35,
                 step_label: "Installing",
                 eta_label: Some("Less than 1 min remaining"),
                 multi_minute_p1_copy: false,
                 done: false,
+                tip: None,
             });
             let os_spec = SlotOsInstallSpec {
                 os_id: bundle.id.clone(),
@@ -1929,12 +1960,13 @@ pub mod linux_stage2 {
             if res.is_ok() {
                 fb_prog.present_detailed(&FbProgressSpec {
                     kind: FbProgressKind::Installing,
-                    os_name: &bundle.name,
+                    os_name: &os_label,
                     pct: 100,
                     step_label: "Complete",
                     eta_label: None,
                     multi_minute_p1_copy: false,
                     done: true,
+                    tip: None,
                 });
             }
             self.reclaim_fb0_presenter(fb_prog);
@@ -2237,14 +2269,18 @@ pub mod linux_stage2 {
         }
 
         fn reboot_system(&mut self) -> Result<(), String> {
+            // Keep the painted transition screen ("Returning to Mazda Connect..." / "Starting..." /
+            // "Restarting...") visible briefly (~150 ms) before blanking `/dev/fb0` + LVDS cleanly.
+            std::thread::sleep(Duration::from_millis(150));
             self.active_usb_guard = None;
-            sync_all_filesystems();
             umount_path(&self.paths.data_dir.to_string_lossy());
             if self.paths.p3_dir != self.paths.data_dir {
                 umount_path(&self.paths.p3_dir.to_string_lossy());
             }
+            sync_all_filesystems();
+            self.blank_display_before_reboot();
             blank_lvds_display_best_effort();
-            sync_and_reboot();
+            sync_and_reboot_with_carrier(Some(&self.paths.carrier_bin));
         }
     }
 }
@@ -2852,6 +2888,7 @@ mod tests {
                 carrier_bin_path,
                 kexec_module_path,
                 bench_stdin,
+                cancel_exits_to_stock,
                 ..
             } => {
                 assert_eq!(initial_screen, Stage2InitialScreen::ConfirmInstall);
@@ -2861,9 +2898,73 @@ mod tests {
                     Some(PathBuf::from("/lib/mzd-boot/oc_kexec_jump.ko"))
                 );
                 assert!(bench_stdin);
+                assert!(cancel_exits_to_stock);
             }
             other => panic!("unexpected parsed variant: {other:?}"),
         }
+
+        // Explicit GL_FH_CANCEL_EXITS_TO_STOCK=0 overrides confirm-install default, and wdog-reset
+        // CLI args match mzd-carrier's confirmed warm-reset contract.
+        let parsed_override = crate::pid1_helper::parse_action_env(
+            "GL_FH_ACTION=stage2-menu\nGL_FH_INITIAL_SCREEN=confirm-install\nGL_FH_CANCEL_EXITS_TO_STOCK=0\n",
+        )
+        .expect("parse stage2-menu with explicit cancel_exits_to_stock=0");
+        match parsed_override {
+            crate::pid1_helper::FlashHelperConfig::Stage2Menu {
+                cancel_exits_to_stock,
+                ..
+            } => assert!(!cancel_exits_to_stock),
+            other => panic!("unexpected parsed variant: {other:?}"),
+        }
+        assert_eq!(
+            build_stage2_wdog_reset_args(),
+            vec![
+                "wdog-reset".to_string(),
+                "--confirm-wdog1-warm-reset".to_string()
+            ]
+        );
+
+        // Already-installed car launched from Stock Mazda Connect (`cancel_exits_to_stock = true`)
+        // with `--initial-screen confirm-install`: pressing Exit/Cancel returns to Mazda Connect!
+        let mut installed_store = InMemoryBootControlStore::with_state(
+            sample_installed_boot_state("Greenlight", "2.0.0", 0),
+        );
+        let mut hw_cancel_stock = ScriptedStage2Hw::new();
+        let usb_bundle_for_cancel = sample_usb_bundle("Greenlight", "2.1.0");
+        hw_cancel_stock
+            .steps
+            .push_back(Box::new(move |state, _store| {
+                // Simulate bounded USB settle before first paint on ConfirmInstall
+                state.usb = Some(usb_bundle_for_cancel.clone());
+                state.apply_initial_screen(InitialScreen::ConfirmInstall);
+                assert_eq!(
+                    state.screen,
+                    Screen::ConfirmInstall {
+                        focus: 0,
+                        return_to: mzd_boot_menu::state::ReturnScreen::ExitToCaller,
+                    }
+                );
+                let act = state.handle_input(MenuInput::OkPress); // focus 0 = Exit
+                Stage2MenuRunResult {
+                    action: act,
+                    usb_dev: Some(PathBuf::from("/dev/sdb1")),
+                    scratch_dev: None,
+                    recovered_stock_toob: None,
+                }
+            }));
+        let cfg_stock_cancel = Stage2SessionConfig {
+            initial_screen: Stage2InitialScreen::ConfirmInstall,
+            cancel_exits_to_stock: true,
+            ..Stage2SessionConfig::default()
+        };
+        let exit_reason = run_stage2_session(
+            &cfg_stock_cancel,
+            &mut installed_store,
+            &mut hw_cancel_stock,
+        )
+        .expect("stock-launched ConfirmInstall Cancel on installed car");
+        assert_eq!(exit_reason, Stage2ExitReason::BootedStock);
+        assert_eq!(hw_cancel_stock.actions_log, vec!["boot_stock"]);
     }
 
     #[test]
