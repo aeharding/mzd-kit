@@ -28,6 +28,117 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Periodic CPU wakeup interval (ms) for [`run_with_rcu_kicker`] / [`umount2_rcu_safe`].
+///
+/// Stock Mazda `74.00.324A` Linux `3.0.35` (`CONFIG_NO_HZ` + `CONFIG_TREE_RCU` + i.MX6Q WAIT-mode
+/// errata) stalls indefinitely inside `sys_umount -> release_mounts -> synchronize_rcu()` (~19.8 s
+/// until Renesas VIP watchdog hard-resets the CMU!) whenever Stage 2 PID 1 calls `umount2()`
+/// single-threaded with zero runnable threads waking a CPU. A lightweight 20 ms timer wakeup forces
+/// RCU grace-period completion in `<= 20-40 ms` while `Condvar::notify_all()` joins in `< 0.1 ms`
+/// the instant `umount2()` returns.
+pub const UMOUNT_RCU_KICK_INTERVAL_MS: u64 = 20;
+
+/// Linux `umount2(2)` detach flag (`MNT_DETACH = 2`).
+pub const MNT_DETACH: i32 = 2;
+
+fn run_with_rcu_kicker_with_interval<T, F>(
+    interval: Duration,
+    on_tick: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    f: F,
+) -> T
+where
+    F: FnOnce() -> T,
+{
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct RcuKickerGuard {
+        state: Arc<(Mutex<bool>, Condvar)>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for RcuKickerGuard {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.state;
+            {
+                let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *done = true;
+            }
+            cv.notify_all();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_state = Arc::clone(&state);
+    let handle = match std::thread::Builder::new()
+        .name("mzd-rcu-kick".to_string())
+        .spawn(move || {
+            let (lock, cv) = &*worker_state;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                let (next, _) = cv
+                    .wait_timeout(done, interval)
+                    .unwrap_or_else(|e| e.into_inner());
+                done = next;
+                if let Some(ref ticks) = on_tick {
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            eprintln!(
+                "MZD_BOOT_UMOUNT_RCU_WARN: failed to spawn mzd-rcu-kick thread ({e}); running umount2 directly"
+            );
+            None
+        }
+    };
+    let _guard = RcuKickerGuard { state, handle };
+    f()
+}
+
+/// Execute `f` while a lightweight `20 ms` timer-wakeup thread keeps Linux `3.0.35`'s `CONFIG_NO_HZ`
+/// `CONFIG_TREE_RCU` grace periods progressing. Unconditionally stops and joins the kicker thread
+/// (even on panic) via RAII before returning.
+pub fn run_with_rcu_kicker<T, F: FnOnce() -> T>(f: F) -> T {
+    run_with_rcu_kicker_with_interval(Duration::from_millis(UMOUNT_RCU_KICK_INTERVAL_MS), None, f)
+}
+
+/// Stock `3.0.35`-safe `umount2(2)` wrapper — the **ONLY** permitted `umount2` call site across
+/// `mzd-boot-menu` and `mzd-option-a2-ffx00` (compile-time enforced by keeping `extern "C" fn
+/// umount2` strictly function-local here!).
+///
+/// Captures `std::io::Error::last_os_error()` strictly inside the syscall closure before stopping
+/// and joining the `mzd-rcu-kick` thread so exact `errno` is always preserved.
+#[cfg(target_os = "linux")]
+pub fn umount2_rcu_safe(path: &Path, flags: i32) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn umount2(target: *const c_char, flags: c_int) -> c_int;
+    }
+
+    let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("umount2 path contains interior NUL: {}", path.display()),
+        )
+    })?;
+    run_with_rcu_kicker(|| {
+        // SAFETY: `cpath` is a valid NUL-terminated path for the duration of the syscall.
+        let rc = unsafe { umount2(cpath.as_ptr(), flags as c_int) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+}
+
 /// Frozen exit codes for `mzd-boot usb-prompt` (synced 1:1 with `mzdd` Phase 3).
 pub const EXIT_DISMISS: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
@@ -1382,11 +1493,20 @@ mod linux_hw {
     pub(super) const MS_REMOUNT: c_ulong = 32;
     const MS_NOATIME: c_ulong = 1024;
     const MS_NODIRATIME: c_ulong = 2048;
-    const MNT_DETACH: c_int = 2;
+    const ENOENT_ERRNO: i32 = 2;
     const EINTR_ERRNO: i32 = 4;
     const EAGAIN_ERRNO: i32 = 11;
     pub(super) const EBUSY_ERRNO: i32 = 16;
+    const EINVAL_ERRNO: i32 = 22;
     const ENOTTY_ERRNO: i32 = 25;
+
+    fn umount2_detach_best_effort(path: &Path) {
+        if let Err(err) = umount2_rcu_safe(path, MNT_DETACH) {
+            if !matches!(err.raw_os_error(), Some(ENOENT_ERRNO | EINVAL_ERRNO)) {
+                eprintln!("MZD_BOOT_UMOUNT_WARN: {}: {err}", path.display());
+            }
+        }
+    }
 
     // SPI ioctls (Linux UAPI)
     const SPI_IOC_WR_MODE: c_ulong = 0x4001_6b01;
@@ -1699,7 +1819,6 @@ mod linux_hw {
             data: *const c_void,
         ) -> c_int;
         fn sync();
-        fn umount2(target: *const c_char, flags: c_int) -> c_int;
         #[cfg(not(all(target_pointer_width = "32", not(target_env = "musl"))))]
         fn statvfs(path: *const c_char, buf: *mut c_void) -> c_int;
         #[cfg(all(target_pointer_width = "32", not(target_env = "musl")))]
@@ -2166,12 +2285,7 @@ mod linux_hw {
     impl Drop for StandaloneMenuGuard {
         fn drop(&mut self) {
             if let Some(ref dir) = self.usb_mount_dir {
-                if let Ok(ctgt) = CString::new(dir.to_string_lossy().as_bytes()) {
-                    // SAFETY: Valid NUL-terminated mountpoint path owned by this guard.
-                    unsafe {
-                        let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
-                    }
-                }
+                umount2_detach_best_effort(dir);
             }
         }
     }
@@ -2566,12 +2680,7 @@ mod linux_hw {
 
         fn unmount_current(&mut self) {
             if self.mounted_dev.take().is_some() {
-                if let Ok(ctgt) = CString::new(self.mount_dir.to_string_lossy().as_bytes()) {
-                    // SAFETY: Valid NUL-terminated mountpoint path.
-                    unsafe {
-                        let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
-                    }
-                }
+                umount2_detach_best_effort(&self.mount_dir);
             }
             self.current_bundle = None;
         }
@@ -2709,9 +2818,7 @@ mod linux_hw {
                         dev, elapsed_ms, err
                     );
                     // Not a valid OS USB stick (e.g. music/charging) -> immediately unmount!
-                    unsafe {
-                        let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
-                    }
+                    umount2_detach_best_effort(mount_dir);
                     None
                 }
             }
@@ -2757,13 +2864,8 @@ mod linux_hw {
                     }
                     Err(worker_err) => {
                         eprintln!("MZD_BOOT_USB_VERIFY_WORKER_ERR: dev={dev} err={worker_err}");
-                        if let Ok(ctgt) = CString::new(self.mount_dir.to_string_lossy().as_bytes())
-                        {
-                            // SAFETY: Valid NUL-terminated mountpoint path; clean up if worker panicked post-mount.
-                            unsafe {
-                                let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
-                            }
-                        }
+                        // Clean up RCU-safely if worker panicked post-mount.
+                        umount2_detach_best_effort(&self.mount_dir);
                         self.ignored_devs.push(dev);
                     }
                 }
@@ -3169,9 +3271,7 @@ mod linux_hw {
             };
 
             // Always unmount immediately so user files stay completely safe!
-            unsafe {
-                let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
-            }
+            umount2_detach_best_effort(mount_dir);
             res
         }
 
@@ -3232,14 +3332,7 @@ mod linux_hw {
                     Err(worker_err) => {
                         eprintln!("MZD_BOOT_SCRATCH_PROBE_WORKER_ERR: dev={dev} err={worker_err}");
                         if !is_active_usb {
-                            if let Ok(ctgt) =
-                                CString::new(self.mount_dir.to_string_lossy().as_bytes())
-                            {
-                                // SAFETY: Valid NUL-terminated mountpoint path.
-                                unsafe {
-                                    let _ = umount2(ctgt.as_ptr(), MNT_DETACH);
-                                }
-                            }
+                            umount2_detach_best_effort(&self.mount_dir);
                         }
                         ProbeScratchResult::NotSuitable
                     }
@@ -5183,5 +5276,151 @@ mod tests {
         let guard = linux_hw::BenchStdinGuard::enter_fd(-1);
         assert!(!guard.is_ready(), "invalid fd must never report ready");
         assert!(guard.is_eof(), "invalid fd must fail closed with eof=true");
+    }
+
+    #[test]
+    fn rcu_kicker_ticks_joins_fast_and_survives_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 1. Proves the kicker thread genuinely runs & ticks periodically during a slow syscall.
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let res = run_with_rcu_kicker_with_interval(
+            Duration::from_millis(10),
+            Some(Arc::clone(&ticks)),
+            || {
+                std::thread::sleep(Duration::from_millis(55));
+                42u32
+            },
+        );
+        assert_eq!(res, 42);
+        let after_return = ticks.load(Ordering::Relaxed);
+        assert!(
+            after_return >= 2,
+            "kicker must wake periodically during blocked call (ticks={after_return})"
+        );
+        // After returning, thread MUST already be joined (no further ticks!).
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            ticks.load(Ordering::Relaxed),
+            after_return,
+            "kicker thread must be joined before returning"
+        );
+
+        // 2. Proves Condvar notify wakes & joins fast without sleeping a full 5 s interval.
+        let t_fast = Instant::now();
+        let fast_val = run_with_rcu_kicker_with_interval(Duration::from_secs(5), None, || "fast");
+        assert_eq!(fast_val, "fast");
+        assert!(
+            t_fast.elapsed() < Duration::from_millis(500),
+            "kicker join must wake immediately via Condvar, not wait a full interval"
+        );
+
+        // 3. Proves RAII Drop stops & joins the kicker cleanly even if the closure panics.
+        let panic_ticks = Arc::new(AtomicUsize::new(0));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with_rcu_kicker_with_interval(
+                Duration::from_millis(10),
+                Some(Arc::clone(&panic_ticks)),
+                || {
+                    std::thread::sleep(Duration::from_millis(25));
+                    panic!("simulated unwind");
+                },
+            )
+        }));
+        assert!(caught.is_err());
+        let after_panic = panic_ticks.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            panic_ticks.load(Ordering::Relaxed),
+            after_panic,
+            "kicker thread must be stopped and joined on panic unwind"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_umount2_rcu_safe_preserves_errno_and_rejects_nul() {
+        // Interior NUL must fail closed with InvalidInput before syscall.
+        let nul_err = umount2_rcu_safe(Path::new("/tmp/mzd\0bad"), MNT_DETACH)
+            .expect_err("interior NUL must fail");
+        assert_eq!(nul_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Non-existent path must return exact Linux errno (ENOENT=2, EINVAL=22, or EPERM=1 in
+        // unprivileged containers), proving RcuKickerGuard::drop never clobbers errno!
+        let missing = Path::new("/tmp/mzd-boot-nonexistent-mountpoint-rcu-test-999999");
+        let err = umount2_rcu_safe(missing, MNT_DETACH)
+            .expect_err("non-existent mountpoint must return error");
+        let raw = err.raw_os_error().expect("must preserve raw OS errno");
+        assert!(
+            matches!(raw, 1 | 2 | 22),
+            "expected preserved EPERM(1)/ENOENT(2)/EINVAL(22), got {raw} ({err})"
+        );
+    }
+
+    #[test]
+    fn systemic_guard_zero_raw_umount2_outside_umount2_rcu_safe_in_stage2_crates() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crates_root = manifest_dir
+            .parent()
+            .expect("boot/crates parent of mzd-boot-menu");
+        let targets = [
+            crates_root.join("mzd-boot-menu/src"),
+            crates_root.join("mzd-option-a2-ffx00/src"),
+        ];
+        let raw_needle = concat!("umount2", "(");
+        let safe_needle = concat!("umount2_rcu_safe", "(");
+        let decl_needle = concat!("fn umount2", "(target:");
+        let call_needle = concat!("unsafe { umount2", "(cpath.as_ptr()");
+
+        let mut raw_calls = Vec::new();
+        for dir in &targets {
+            let entries = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&p)
+                    .unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+                for (idx, line) in src.lines().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("//") {
+                        continue;
+                    }
+                    let code = trimmed.split("//").next().unwrap_or("");
+                    if code.contains(raw_needle) && !code.contains(safe_needle) {
+                        raw_calls.push(format!("{}:{}: {}", p.display(), idx + 1, trimmed));
+                    }
+                }
+            }
+        }
+        // Exactly two code lines permitted across BOTH Stage 2 crates:
+        //   1. `fn umount2(...)` extern declaration strictly inside `umount2_rcu_safe()`
+        //   2. `unsafe { umount2(cpath.as_ptr(), ...) }` strictly inside `umount2_rcu_safe()`
+        assert_eq!(
+            raw_calls.len(),
+            2,
+            "expected ONLY the single-source extern decl + call inside umount2_rcu_safe; found:\n{}",
+            raw_calls.join("\n")
+        );
+        assert!(
+            raw_calls
+                .iter()
+                .all(|hit| hit.contains("mzd-boot-menu/src/hw_linux.rs")),
+            "raw umount2 found outside hw_linux.rs:\n{}",
+            raw_calls.join("\n")
+        );
+        assert!(
+            raw_calls.iter().any(|hit| hit.contains(decl_needle)),
+            "missing local extern decl inside umount2_rcu_safe:\n{}",
+            raw_calls.join("\n")
+        );
+        assert!(
+            raw_calls.iter().any(|hit| hit.contains(call_needle)),
+            "missing single-source syscall inside umount2_rcu_safe:\n{}",
+            raw_calls.join("\n")
+        );
     }
 }

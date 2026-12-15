@@ -1454,11 +1454,9 @@ pub mod linux_stage2 {
                 } else {
                     bundle.bundle_dir.clone()
                 };
-            if single_stick {
-                // Release RO mount FIRST so RW mount of the same partition never hits -EBUSY!
-                self.active_usb_guard = None;
-            }
-
+            // Start VIP SPI keepalive BEFORE releasing `active_usb_guard` (belt-and-suspenders
+            // alongside `umount2_rcu_safe` so Renesas VIP `0x0030` heartbeats stay continuous
+            // across single-stick RO -> RW remount handoff on Stock 3.0.35!).
             let vip_guard = match VipKeepaliveGuard::start() {
                 Ok(g) => g,
                 Err(e) => {
@@ -1468,6 +1466,10 @@ pub mod linux_stage2 {
                     };
                 }
             };
+            if single_stick {
+                // Release RO mount FIRST so RW mount of the same partition never hits -EBUSY!
+                self.active_usb_guard = None;
+            }
 
             let scratch_mnt = PathBuf::from("/mnt/stage2-scratch");
             let _ = fs::create_dir_all(&scratch_mnt);

@@ -1870,7 +1870,8 @@ pub(crate) mod linux_sys {
     pub(crate) const MS_RDONLY: c_ulong = 0x0001;
     pub(crate) const MS_REMOUNT: c_ulong = 0x0020;
     pub(crate) const MS_NOATIME: c_ulong = 0x0400;
-    const MNT_DETACH: c_int = 2;
+    const ENOENT_ERRNO: i32 = 2;
+    const EINVAL_ERRNO: i32 = 22;
     const POLLPRI: i16 = 0x0002;
     const POLLERR: i16 = 0x0008;
 
@@ -1943,7 +1944,6 @@ pub(crate) mod linux_sys {
             flags: c_ulong,
             data: *const c_void,
         ) -> c_int;
-        fn umount2(target: *const c_char, flags: c_int) -> c_int;
         fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
         fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
         fn close(fd: c_int) -> c_int;
@@ -1996,13 +1996,19 @@ pub(crate) mod linux_sys {
     }
 
     pub(crate) fn umount_path(target: &str) {
-        let Ok(c_tgt) = CString::new(target) else {
-            return;
-        };
-        // SAFETY: Valid NUL-terminated mountpoint path.
-        unsafe {
-            if umount2(c_tgt.as_ptr(), 0) != 0 {
-                let _ = umount2(c_tgt.as_ptr(), MNT_DETACH);
+        let path = Path::new(target);
+        if let Err(err) = mzd_boot_menu::hw_linux::umount2_rcu_safe(path, 0) {
+            if !matches!(err.raw_os_error(), Some(ENOENT_ERRNO | EINVAL_ERRNO)) {
+                if let Err(det_err) = mzd_boot_menu::hw_linux::umount2_rcu_safe(
+                    path,
+                    mzd_boot_menu::hw_linux::MNT_DETACH,
+                ) {
+                    if !matches!(det_err.raw_os_error(), Some(ENOENT_ERRNO | EINVAL_ERRNO)) {
+                        eprintln!(
+                            "GL_FLASH_HELPER_UMOUNT_WARN: umount({target}) failed: {err}; MNT_DETACH failed: {det_err}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -2073,16 +2079,8 @@ pub(crate) mod linux_sys {
         if !is_mountpoint_active(target) {
             return Ok(());
         }
-        let c_tgt = CString::new(target)
-            .map_err(|_| OptionA2Error::InvalidInput(format!("{ctx}: invalid mountpoint")))?;
-        // SAFETY: Valid NUL-terminated mountpoint path.
-        let rc = unsafe { umount2(c_tgt.as_ptr(), 0) };
-        if rc != 0 {
-            return Err(OptionA2Error::Io(format!(
-                "{ctx}: umount({target}) failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        mzd_boot_menu::hw_linux::umount2_rcu_safe(Path::new(target), 0)
+            .map_err(|e| OptionA2Error::Io(format!("{ctx}: umount({target}) failed: {e}")))?;
         if is_mountpoint_active(target) {
             return Err(OptionA2Error::SafetyInterlock(format!(
                 "{ctx}: {target} remained mounted after umount"
