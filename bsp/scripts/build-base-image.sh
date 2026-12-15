@@ -76,6 +76,9 @@ GREENLIGHT_FASTBOOT_PROFILE="${GREENLIGHT_FASTBOOT_PROFILE:-0}"
 GREENLIGHT_KERNEL_COMP="${GREENLIGHT_KERNEL_COMP:-lz4}"
 INCLUDE_ETNAVIV="${INCLUDE_ETNAVIV:-1}"
 ETNAVIV_OVERLAY_DIR="${ETNAVIV_OVERLAY_DIR:-}"
+ALLOW_STALE_MESA_NO_SHADER_CACHE="${ALLOW_STALE_MESA_NO_SHADER_CACHE:-0}"
+CHECK_MESA_OVERLAY_ONLY=0
+CHECK_MESA_OVERLAY_DIR=""
 INCLUDE_SLIM_RADIO="${INCLUDE_SLIM_RADIO:-1}"
 SLIM_RADIO_OVERLAY_DIR="${SLIM_RADIO_OVERLAY_DIR:-$REPO_DIR/build/slim-radio-overlay}"
 
@@ -261,6 +264,15 @@ while [ $# -gt 0 ]; do
       EMIT_SLOT_INITRAMFS_OUT="$2"
       shift
       ;;
+    --check-mesa-overlay)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "Error: --check-mesa-overlay requires an overlay directory path" >&2
+        exit 2
+      fi
+      CHECK_MESA_OVERLAY_ONLY=1
+      CHECK_MESA_OVERLAY_DIR="$2"
+      shift
+      ;;
     --base-initramfs)
       if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
         echo "Error: --base-initramfs requires a file path" >&2
@@ -370,6 +382,7 @@ Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_IMAGE_TAG     Output artifact tag                   (default: hw11)
   INCLUDE_ETNAVIV          Stage lean Mesa etnaviv GLES2 (1/0)   (default: 1)
   ETNAVIV_OVERLAY_DIR      Cached lean Mesa etnaviv overlay dir  (default: \$REPO_DIR/build/etnaviv-overlay-lean)
+  ALLOW_STALE_MESA_NO_SHADER_CACHE  Debug-only override (0/1) to allow Mesa 22.3.x or shader_cache!=enabled (default: 0)
   INCLUDE_SLIM_RADIO       Stage slim dbus/bluez/hostapd (1/0)   (default: 1; drops systemd/gcrypt/dw/OpenSSL deps)
   SLIM_RADIO_OVERLAY_DIR   Cached slim radio/dbus overlay dir    (default: \$REPO_DIR/build/slim-radio-overlay)
   GREENLIGHT_RUST_IMAGE    ARMv7 Rust builder image              (default: greenlight-rust-armhf:latest)
@@ -1125,6 +1138,94 @@ PACK_BASE_PYEOF
   echo "MZD_KIT_BASE_BUNDLE_OK: out=${out_bundle} ver=${kit_ver} profile=${profile}"
 }
 
+# Fail-loud Mesa shader-cache contract gate (`AGENTS.md §5`):
+# Refuses stale Mesa overlays (e.g. legacy Mesa 22.3.6 built with `-Dshader-cache=disabled` or
+# missing `mesa-profile.txt`) unless explicit debug escape hatch `ALLOW_STALE_MESA_NO_SHADER_CACHE=1`
+# is set. Always rejects symlinked `mesa-profile.txt` files.
+validate_mesa_overlay_dir() {
+  local ov_dir="$1"
+  local ctx="${2:-mesa-overlay}"
+  local allow_stale="${ALLOW_STALE_MESA_NO_SHADER_CACHE:-0}"
+
+  if [ -z "$ov_dir" ] || [ -L "$ov_dir" ] || [ ! -d "$ov_dir" ]; then
+    echo "ERROR (${ctx}): Mesa overlay dir must be an existing non-symlink directory: ${ov_dir:-<empty>}" >&2
+    return 1
+  fi
+
+  local prof=""
+  local cand=""
+  for cand in "$ov_dir/usr/share/mzd/mesa-profile.txt" "$ov_dir/usr/share/greenlight/mesa-profile.txt"; do
+    if [ -L "$cand" ]; then
+      echo "ERROR (${ctx}): refusing symlinked Mesa profile ${cand}" >&2
+      return 1
+    fi
+    if [ -e "$cand" ] && [ ! -f "$cand" ]; then
+      echo "ERROR (${ctx}): refusing non-regular Mesa profile ${cand}" >&2
+      return 1
+    fi
+    if [ -z "$prof" ] && [ -f "$cand" ]; then
+      prof="$cand"
+    fi
+  done
+
+  if [ -z "$prof" ]; then
+    if [ "$allow_stale" = "1" ]; then
+      echo "WARNING (${ctx}): ALLOW_STALE_MESA_NO_SHADER_CACHE=1 overriding missing usr/share/{mzd,greenlight}/mesa-profile.txt in ${ov_dir}!" >&2
+      return 0
+    fi
+    echo "ERROR (${ctx}): Mesa overlay at ${ov_dir} is missing usr/share/{mzd,greenlight}/mesa-profile.txt (stale/unverified Mesa without verified shader_cache=enabled!). Rebuild via bsp/scripts/build-etnaviv-userspace.sh or set ALLOW_STALE_MESA_NO_SHADER_CACHE=1 only for debugging." >&2
+    return 1
+  fi
+
+  local sc_val=""
+  local ver_val=""
+  local line=""
+  local sc_count=0
+  local ver_count=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      shader_cache=*)
+        sc_val="${line#shader_cache=}"
+        sc_count=$((sc_count + 1))
+        ;;
+      mesa_ver=*)
+        ver_val="${line#mesa_ver=}"
+        ver_count=$((ver_count + 1))
+        ;;
+    esac
+  done < "$prof"
+
+  local fail_reasons=()
+  if [ "$sc_count" -ne 1 ] || [ "$sc_val" != "enabled" ]; then
+    fail_reasons+=("shader_cache='${sc_val:-<missing>}' (must be exactly 'enabled')")
+  fi
+  case "$ver_val" in
+    22.3|22.3.*)
+      fail_reasons+=("stale mesa_ver='${ver_val}' (Mesa 22.3.x lacks verified etnaviv disk shader cache; require 24.0.9+)")
+      ;;
+  esac
+
+  if [ "${#fail_reasons[@]}" -gt 0 ]; then
+    local joined
+    joined=$(IFS='; '; echo "${fail_reasons[*]}")
+    if [ "$allow_stale" = "1" ]; then
+      echo "WARNING (${ctx}): ALLOW_STALE_MESA_NO_SHADER_CACHE=1 overriding Mesa gate on ${prof}: ${joined}" >&2
+      return 0
+    fi
+    echo "ERROR (${ctx}): Mesa overlay ${prof} failed shader-cache gate: ${joined}. Point ETNAVIV_OVERLAY_DIR at a Mesa 24.0.9+ build (or set ALLOW_STALE_MESA_NO_SHADER_CACHE=1 only for debugging)." >&2
+    return 1
+  fi
+
+  echo "MESA_OVERLAY_GATE_OK (${ctx}): profile=${prof} mesa_ver=${ver_val:-unknown} shader_cache=${sc_val}"
+  return 0
+}
+
+if [ "$CHECK_MESA_OVERLAY_ONLY" = "1" ]; then
+  validate_mesa_overlay_dir "$CHECK_MESA_OVERLAY_DIR" "cli --check-mesa-overlay"
+  exit $?
+fi
+
 if [ "$EMIT_STAGE2_OVERLAY_ONLY" = "1" ]; then
   build_stage2_overlay_cpio_gz \
     "$GREENLIGHT_OPTION_A2_BIN" \
@@ -1631,8 +1732,10 @@ if [ "$INCLUDE_ETNAVIV" = "1" ]; then
   if [ "$ETNAVIV_CACHED" -eq 0 ]; then
     echo "=== [0/3] Building lean Mesa etnaviv+kmsro userspace (profile: $GREENLIGHT_SYSROOT_PROFILE) ==="
     "$REPO_DIR/bsp/scripts/build-etnaviv-userspace.sh" --profile "$GREENLIGHT_SYSROOT_PROFILE" --mode lean --out "$ETNAVIV_OVERLAY_DIR"
+    validate_mesa_overlay_dir "$ETNAVIV_OVERLAY_DIR" "post-build"
   else
     echo "=== [0/3] Reusing cached lean Mesa etnaviv userspace ($GREENLIGHT_SYSROOT_PROFILE) at $ETNAVIV_OVERLAY_DIR ==="
+    validate_mesa_overlay_dir "$ETNAVIV_OVERLAY_DIR" "cached overlay pre-check"
   fi
   DOCKER_EXTRA_ARGS+=(-v "$ETNAVIV_OVERLAY_DIR:/etnaviv:ro")
 fi
@@ -1782,6 +1885,7 @@ docker run --rm \
   "${DOCKER_EXTRA_ARGS[@]}" \
   -e IMAGE_TAG="$IMAGE_TAG" \
   -e INCLUDE_ETNAVIV="$INCLUDE_ETNAVIV" \
+  -e ALLOW_STALE_MESA_NO_SHADER_CACHE="$ALLOW_STALE_MESA_NO_SHADER_CACHE" \
   -e INCLUDE_SLIM_RADIO="$INCLUDE_SLIM_RADIO" \
   -e GREENLIGHT_SYSROOT_PROFILE="$GREENLIGHT_SYSROOT_PROFILE" \
   -e GREENLIGHT_STAGE_POSTDRIVE_STA="$GREENLIGHT_STAGE_POSTDRIVE_STA" \
@@ -2416,12 +2520,57 @@ if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
   mkdir -p "$STAGE/usr/lib/arm-linux-gnueabihf"
   cp -a /etnaviv/lib/arm-linux-gnueabihf/. "$STAGE/lib/arm-linux-gnueabihf/" 2>/dev/null || true
   cp -a /etnaviv/usr/lib/arm-linux-gnueabihf/. "$STAGE/usr/lib/arm-linux-gnueabihf/"
-  if [ -f /etnaviv/usr/share/mzd/mesa-profile.txt ]; then
+  MESA_PROFILE_SRC=""
+  for _mp_cand in /etnaviv/usr/share/mzd/mesa-profile.txt /etnaviv/usr/share/greenlight/mesa-profile.txt; do
+    if [ -L "$_mp_cand" ]; then
+      echo "ERROR: refusing symlinked Mesa profile ${_mp_cand}!" >&2
+      exit 1
+    fi
+    if [ -e "$_mp_cand" ] && [ ! -f "$_mp_cand" ]; then
+      echo "ERROR: refusing non-regular Mesa profile ${_mp_cand}!" >&2
+      exit 1
+    fi
+    if [ -z "$MESA_PROFILE_SRC" ] && [ -f "$_mp_cand" ]; then
+      MESA_PROFILE_SRC="$_mp_cand"
+    fi
+  done
+  if [ -z "$MESA_PROFILE_SRC" ]; then
+    if [ "${ALLOW_STALE_MESA_NO_SHADER_CACHE:-0}" = "1" ]; then
+      echo "WARNING: ALLOW_STALE_MESA_NO_SHADER_CACHE=1 overriding missing /etnaviv/usr/share/{mzd,greenlight}/mesa-profile.txt!" >&2
+    else
+      echo "ERROR: INCLUDE_ETNAVIV=1 but /etnaviv/usr/share/{mzd,greenlight}/mesa-profile.txt is missing (refusing stale/unverified Mesa without shader_cache=enabled; set ALLOW_STALE_MESA_NO_SHADER_CACHE=1 only for debugging)!" >&2
+      exit 1
+    fi
+  else
+    _mp_sc=""
+    _mp_ver=""
+    _mp_sc_cnt=0
+    while IFS= read -r _mp_ln || [ -n "$_mp_ln" ]; do
+      _mp_ln="${_mp_ln%$'\r'}"
+      case "$_mp_ln" in
+        shader_cache=*) _mp_sc="${_mp_ln#shader_cache=}"; _mp_sc_cnt=$((_mp_sc_cnt + 1)) ;;
+        mesa_ver=*) _mp_ver="${_mp_ln#mesa_ver=}" ;;
+      esac
+    done < "$MESA_PROFILE_SRC"
+    _mp_bad=""
+    if [ "$_mp_sc_cnt" -ne 1 ] || [ "$_mp_sc" != "enabled" ]; then
+      _mp_bad="shader_cache=${_mp_sc:-<missing>} (expected enabled)"
+    fi
+    case "$_mp_ver" in
+      22.3|22.3.*)
+        _mp_bad="${_mp_bad:+${_mp_bad}; }stale mesa_ver=${_mp_ver} (require 24.0.9+)"
+        ;;
+    esac
+    if [ -n "$_mp_bad" ]; then
+      if [ "${ALLOW_STALE_MESA_NO_SHADER_CACHE:-0}" = "1" ]; then
+        echo "WARNING: ALLOW_STALE_MESA_NO_SHADER_CACHE=1 overriding Mesa gate on ${MESA_PROFILE_SRC}: ${_mp_bad}" >&2
+      else
+        echo "ERROR: ${MESA_PROFILE_SRC} failed Mesa shader-cache gate (${_mp_bad}); point ETNAVIV_OVERLAY_DIR at Mesa 24.0.9+ or set ALLOW_STALE_MESA_NO_SHADER_CACHE=1 only for debugging!" >&2
+        exit 1
+      fi
+    fi
     mkdir -p "$STAGE/usr/share/mzd"
-    cp -f /etnaviv/usr/share/mzd/mesa-profile.txt "$STAGE/usr/share/mzd/mesa-profile.txt"
-  elif [ -f /etnaviv/usr/share/greenlight/mesa-profile.txt ]; then
-    mkdir -p "$STAGE/usr/share/mzd"
-    cp -f /etnaviv/usr/share/greenlight/mesa-profile.txt "$STAGE/usr/share/mzd/mesa-profile.txt"
+    cp -f "$MESA_PROFILE_SRC" "$STAGE/usr/share/mzd/mesa-profile.txt"
   fi
   if [ -d /etnaviv/usr/share/drirc.d ]; then
     mkdir -p "$STAGE/usr/share/drirc.d"

@@ -4846,6 +4846,56 @@ else
     fail "Wave 7B BusyBox VFS (21f-14 P0-1): failed (rc=${W7B_BB_RC} out='${W7B_BB_OUT}' log='$(cat "$W7B_BB_LOG" 2>/dev/null || true)')"
 fi
 
+# 21g: Fail-loud Mesa shader-cache overlay gate in bsp/scripts/build-base-image.sh (--check-mesa-overlay)
+MESA_G="${TMP_ROOT}/mesa-gate"
+mkdir -p "${MESA_G}/ok-mzd/usr/share/mzd" \
+    "${MESA_G}/ok-gl/usr/share/greenlight" \
+    "${MESA_G}/missing/usr/lib/arm-linux-gnueabihf/dri" \
+    "${MESA_G}/disabled/usr/share/mzd" \
+    "${MESA_G}/stale22/usr/share/greenlight" \
+    "${MESA_G}/sym/usr/share/mzd"
+printf 'profile=bookworm\nmesa_ver=24.0.9\nshader_cache=enabled\n' > "${MESA_G}/ok-mzd/usr/share/mzd/mesa-profile.txt"
+printf 'profile=bookworm\nmesa_ver=24.0.9\nshader_cache=enabled\n' > "${MESA_G}/ok-gl/usr/share/greenlight/mesa-profile.txt"
+printf 'profile=bookworm\nmesa_ver=24.0.9\nshader_cache=disabled\n' > "${MESA_G}/disabled/usr/share/mzd/mesa-profile.txt"
+printf 'profile=bookworm\nmesa_ver=22.3.6\nshader_cache=enabled\n' > "${MESA_G}/stale22/usr/share/greenlight/mesa-profile.txt"
+ln -s "${MESA_G}/ok-mzd/usr/share/mzd/mesa-profile.txt" "${MESA_G}/sym/usr/share/mzd/mesa-profile.txt"
+
+if "${REPO_DIR}/bsp/scripts/build-base-image.sh" --check-mesa-overlay "${MESA_G}/ok-mzd" >/dev/null 2>&1 \
+    && "${REPO_DIR}/bsp/scripts/build-base-image.sh" --check-mesa-overlay "${MESA_G}/ok-gl" >/dev/null 2>&1; then
+    pass "Mesa overlay gate (21g-1): accepts valid Mesa 24.0.9 shader_cache=enabled under usr/share/{mzd,greenlight}"
+else
+    fail "Mesa overlay gate (21g-1): rejected valid Mesa 24.0.9 shader_cache=enabled overlay"
+fi
+
+MESA_MISS_RC=0
+MESA_MISS_OUT=$("${REPO_DIR}/bsp/scripts/build-base-image.sh" --check-mesa-overlay "${MESA_G}/missing" 2>&1) || MESA_MISS_RC=$?
+MESA_DIS_RC=0
+MESA_DIS_OUT=$("${REPO_DIR}/bsp/scripts/build-base-image.sh" --check-mesa-overlay "${MESA_G}/disabled" 2>&1) || MESA_DIS_RC=$?
+MESA_22_RC=0
+MESA_22_OUT=$("${REPO_DIR}/bsp/scripts/build-base-image.sh" --check-mesa-overlay "${MESA_G}/stale22" 2>&1) || MESA_22_RC=$?
+MESA_SYM_RC=0
+MESA_SYM_OUT=$("${REPO_DIR}/bsp/scripts/build-base-image.sh" --check-mesa-overlay "${MESA_G}/sym" 2>&1) || MESA_SYM_RC=$?
+
+if [ "$MESA_MISS_RC" -ne 0 ] && printf '%s\n' "$MESA_MISS_OUT" | grep -Fq "missing usr/share/{mzd,greenlight}/mesa-profile.txt" \
+    && [ "$MESA_DIS_RC" -ne 0 ] && printf '%s\n' "$MESA_DIS_OUT" | grep -Fq "shader_cache='disabled'" \
+    && [ "$MESA_22_RC" -ne 0 ] && printf '%s\n' "$MESA_22_OUT" | grep -Fq "stale mesa_ver='22.3.6'" \
+    && [ "$MESA_SYM_RC" -ne 0 ] && printf '%s\n' "$MESA_SYM_OUT" | grep -Fq "refusing symlinked Mesa profile"; then
+    pass "Mesa overlay gate (21g-2): fails loudly on missing mesa-profile.txt, shader_cache=disabled, stale Mesa 22.3.6, and symlinked profile"
+else
+    fail "Mesa overlay gate (21g-2): failed closed checks mismatch (miss=${MESA_MISS_RC} dis=${MESA_DIS_RC} v22=${MESA_22_RC} sym=${MESA_SYM_RC})"
+fi
+
+MESA_OVR_OUT=$(ALLOW_STALE_MESA_NO_SHADER_CACHE=1 "${REPO_DIR}/bsp/scripts/build-base-image.sh" --check-mesa-overlay "${MESA_G}/stale22" 2>&1)
+MESA_OVR_RC=$?
+MESA_OVR_SYM_RC=0
+ALLOW_STALE_MESA_NO_SHADER_CACHE=1 "${REPO_DIR}/bsp/scripts/build-base-image.sh" --check-mesa-overlay "${MESA_G}/sym" >/dev/null 2>&1 || MESA_OVR_SYM_RC=$?
+if [ "$MESA_OVR_RC" -eq 0 ] && printf '%s\n' "$MESA_OVR_OUT" | grep -Fq "WARNING" \
+    && [ "$MESA_OVR_SYM_RC" -ne 0 ]; then
+    pass "Mesa overlay gate (21g-3): explicit ALLOW_STALE_MESA_NO_SHADER_CACHE=1 emits loud WARNING while still refusing symlinks"
+else
+    fail "Mesa overlay gate (21g-3): override check failed (ovr_rc=${MESA_OVR_RC} sym_rc=${MESA_OVR_SYM_RC})"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

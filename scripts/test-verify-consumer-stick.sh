@@ -296,7 +296,7 @@ def build_newc_cpio(entries):
     return bytes(out)
 
 
-def build_tar_bytes(entries):
+def build_tar_bytes(entries, symlinks=None):
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:") as tf:
         for path, data in entries:
@@ -304,6 +304,12 @@ def build_tar_bytes(entries):
             ti.size = len(data)
             ti.mode = 0o755
             tf.addfile(ti, io.BytesIO(data))
+        for path, target in (symlinks or []):
+            ti = tarfile.TarInfo(name=path)
+            ti.type = tarfile.SYMTYPE
+            ti.linkname = target
+            ti.mode = 0o777
+            tf.addfile(ti)
     return buf.getvalue()
 
 
@@ -338,6 +344,9 @@ def write_stick(
     ir_use_zstd_concat=False,
     omit_rootfs_tar=False,
     omit_cprxd=False,
+    extra_tar_entries=None,
+    extra_tar_symlinks=None,
+    extra_ir_entries=None,
 ):
     os.makedirs(os.path.join(dst, "boot"), exist_ok=True)
     zimg = build_zimage(zimage_size)
@@ -358,6 +367,8 @@ def write_stick(
         overlay_entries.append(("usr/bin/cprxd", 0o100755, cprxd_ir))
     if cprxd_hook_ir is not None:
         overlay_entries.append(("etc/mzd/services.d/cprxd.sh", 0o100755, cprxd_hook_ir))
+    if extra_ir_entries:
+        overlay_entries.extend(extra_ir_entries)
     overlay_cpio = build_newc_cpio(overlay_entries)
 
     if ir_use_zstd_concat:
@@ -383,7 +394,9 @@ def write_stick(
             tar_entries.append(("usr/bin/cprxd", cprxd_tar))
         if cprxd_hook_tar is not None:
             tar_entries.append(("etc/mzd/services.d/cprxd.sh", cprxd_hook_tar))
-        files["rootfs.tar"] = build_tar_bytes(tar_entries)
+        if extra_tar_entries:
+            tar_entries.extend(extra_tar_entries)
+        files["rootfs.tar"] = build_tar_bytes(tar_entries, symlinks=extra_tar_symlinks)
 
     if carrier_elf is not None:
         files["mzd-carrier"] = carrier_elf
@@ -1062,6 +1075,89 @@ for slug, ir_bytes in [
     d = os.path.join(root, slug)
     write_stick(d)
     attach_two_stage_files(d, good_s1, good_s2_ov, slot_ir_bytes=ir_bytes)
+
+# 33: Fail-loud Mesa shader-cache contract fixtures (etnaviv_dri.so / libgallium-*.so)
+good_mesa24_prof = (
+    b"profile=bookworm\n"
+    b"mesa_ver=24.0.9\n"
+    b"layout=dri-megadriver\n"
+    b"opengl=false\n"
+    b"xmlconfig=disabled\n"
+    b"shader_cache=enabled\n"
+)
+good_mesa25_prof = (
+    b"profile=trixie\n"
+    b"mesa_ver=25.0.0\n"
+    b"layout=direct-gallium\n"
+    b"shader_cache=enabled\n"
+)
+bad_mesa_disabled_prof = (
+    b"profile=bookworm\n"
+    b"mesa_ver=24.0.9\n"
+    b"shader_cache=disabled\n"
+)
+bad_mesa22_prof = (
+    b"profile=bookworm\n"
+    b"mesa_ver=22.3.6\n"
+    b"shader_cache=enabled\n"
+)
+ETNA_SO = "usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so"
+GALLIUM_SO = "usr/lib/arm-linux-gnueabihf/libgallium-25.0.0.so"
+
+write_stick(
+    os.path.join(root, "valid-mesa24-shader-cache"),
+    extra_tar_entries=[
+        (ETNA_SO, b"FAKE_ETNAVIV_SO"),
+        ("usr/share/mzd/mesa-profile.txt", good_mesa24_prof),
+    ],
+    extra_ir_entries=[
+        (ETNA_SO, 0o100755, b"FAKE_ETNAVIV_SO"),
+        ("usr/share/mzd/mesa-profile.txt", 0o100644, good_mesa24_prof),
+    ],
+)
+write_stick(
+    os.path.join(root, "valid-mesa25-gallium-shader-cache"),
+    extra_tar_entries=[
+        (GALLIUM_SO, b"FAKE_GALLIUM_SO"),
+        ("usr/share/greenlight/mesa-profile.txt", good_mesa25_prof),
+    ],
+    extra_ir_entries=[
+        (GALLIUM_SO, 0o100755, b"FAKE_GALLIUM_SO"),
+        ("usr/share/greenlight/mesa-profile.txt", 0o100644, good_mesa25_prof),
+    ],
+)
+write_stick(
+    os.path.join(root, "bad-mesa-missing-profile-tar"),
+    extra_tar_entries=[(ETNA_SO, b"FAKE_ETNAVIV_SO")],
+)
+write_stick(
+    os.path.join(root, "bad-mesa-missing-profile-ir"),
+    extra_ir_entries=[(ETNA_SO, 0o100755, b"FAKE_ETNAVIV_SO")],
+)
+write_stick(
+    os.path.join(root, "bad-mesa-disabled-cache"),
+    extra_tar_entries=[
+        (ETNA_SO, b"FAKE_ETNAVIV_SO"),
+        ("usr/share/mzd/mesa-profile.txt", bad_mesa_disabled_prof),
+    ],
+)
+write_stick(
+    os.path.join(root, "bad-mesa-stale-22-3-6"),
+    extra_tar_entries=[
+        (ETNA_SO, b"FAKE_ETNAVIV_SO"),
+        ("usr/share/mzd/mesa-profile.txt", bad_mesa22_prof),
+    ],
+)
+write_stick(
+    os.path.join(root, "bad-mesa-symlink-profile"),
+    extra_tar_entries=[
+        (ETNA_SO, b"FAKE_ETNAVIV_SO"),
+        ("etc/fake-mesa.txt", good_mesa24_prof),
+    ],
+    extra_tar_symlinks=[
+        ("usr/share/mzd/mesa-profile.txt", "../../etc/fake-mesa.txt"),
+    ],
+)
 PYEOF
 
 echo "=== Running consumer stick verifier test cases ==="
@@ -1309,6 +1405,22 @@ expect_fail "32k. slot_initramfs missing regulatory.db FAILS CLOSED" \
   "/lib/firmware/regulatory.db (missing)" "${TMP_ROOT}/bad-two-stage-slot-no-regdb"
 expect_fail "32l. slot_initramfs dangling wl128x-nvs.bin symlink FAILS CLOSED" \
   "/lib/firmware/ti-connectivity/wl128x-nvs.bin (dangling symlink" "${TMP_ROOT}/bad-two-stage-slot-dangling-nvs"
+
+# 33: Fail-loud Mesa shader-cache contract checks (etnaviv_dri.so / libgallium-*.so)
+expect_pass "33a. Mesa 24.0.9 etnaviv_dri.so + usr/share/mzd/mesa-profile.txt (shader_cache=enabled) PASSES" \
+  "${TMP_ROOT}/valid-mesa24-shader-cache"
+expect_pass "33b. Mesa 25.0.0 libgallium-*.so + usr/share/greenlight/mesa-profile.txt (shader_cache=enabled) PASSES" \
+  "${TMP_ROOT}/valid-mesa25-gallium-shader-cache"
+expect_fail "33c. etnaviv_dri.so in rootfs.tar missing mesa-profile.txt FAILS CLOSED" \
+  "mesa-profile.txt is missing" "${TMP_ROOT}/bad-mesa-missing-profile-tar"
+expect_fail "33d. etnaviv_dri.so in guest-initramfs missing mesa-profile.txt FAILS CLOSED" \
+  "boot/guest-initramfs.cpio.gz: Mesa driver(s) present" "${TMP_ROOT}/bad-mesa-missing-profile-ir"
+expect_fail "33e. etnaviv_dri.so with shader_cache=disabled FAILS CLOSED" \
+  "shader_cache=disabled (must be exactly 'enabled')" "${TMP_ROOT}/bad-mesa-disabled-cache"
+expect_fail "33f. Stale Mesa 22.3.6 (even with shader_cache=enabled) FAILS CLOSED" \
+  "stale mesa_ver=22.3.6" "${TMP_ROOT}/bad-mesa-stale-22-3-6"
+expect_fail "33g. Symlinked mesa-profile.txt FAILS CLOSED" \
+  "must be a regular file, not a symlink" "${TMP_ROOT}/bad-mesa-symlink-profile"
 
 # 26. Symlinked <USB_DIR> itself must fail closed
 ln -s "${TMP_ROOT}/valid-consumer" "${TMP_ROOT}/symlink-root"

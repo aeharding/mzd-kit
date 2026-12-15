@@ -811,6 +811,7 @@ with open("/out/usr/share/greenlight/mesa-profile.txt", "w") as f:
     f.write(f"uncompressed_bytes={total_bytes}\n")
     f.write(f"min_glibc={max_glibc}\n")
     f.write(f"min_glibcxx={max_glibcxx}\n")
+    f.write("shader_cache=enabled\n")
 PYEOF
 
 (cd /out && find . -mindepth 1 -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 > "/cpio_out/${CPIO_NAME}")
@@ -841,7 +842,7 @@ for deb in *.deb; do dpkg-deb -x "$deb" /tmp/root; done
 rm -rf /out/*
 mkdir -p /out/usr/lib/arm-linux-gnueabihf /out/usr/share/greenlight
 cp -a /tmp/root/usr/lib/arm-linux-gnueabihf/. /out/usr/lib/arm-linux-gnueabihf/
-printf "profile=trixie\nmesa_ver=debian-trixie-deb\nlayout=trixie-deb\n" > /out/usr/share/greenlight/mesa-profile.txt
+printf "profile=trixie\nmesa_ver=debian-trixie-deb\nlayout=trixie-deb\nshader_cache=enabled\n" > /out/usr/share/greenlight/mesa-profile.txt
 (cd /out && find . -mindepth 1 -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 > "/cpio_out/${CPIO_NAME}")
 ls -lh "/cpio_out/${CPIO_NAME}"
 '

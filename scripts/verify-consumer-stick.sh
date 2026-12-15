@@ -213,6 +213,12 @@ CPRXD_REQUIRED_UUID = b"ec884348-cd41-40a2-9727-575d50bf1fd3"
 CPRXD_REQUIRED_STAGE = b"bluez_profiles_ready"
 CPRXD_REQUIRED_NEEDED = "libdbus-1.so.3"
 CPRXD_HOOK_PATH = "etc/mzd/services.d/cprxd.sh"
+MESA_PROFILE_PATHS = (
+    "usr/share/mzd/mesa-profile.txt",
+    "usr/share/greenlight/mesa-profile.txt",
+)
+MESA_PROFILE_PATH_SET = frozenset(MESA_PROFILE_PATHS)
+MAX_MESA_PROFILE_BYTES = 64 * 1024
 CPRXD_CANONICAL_PATHS = frozenset((
     "usr/bin/cprxd",
     "bin/cprxd",
@@ -1027,8 +1033,20 @@ def find_zstd_cli():
     return None
 
 
+def is_mesa_driver_path(norm):
+    base = posixpath.basename(norm)
+    return base == "etnaviv_dri.so" or (base.startswith("libgallium-") and base.endswith(".so"))
+
+
 def parse_newc_cpio_member(
-    data, start, files_map, symlinks_map, label, extra_targets=None, extra_prefixes=None
+    data,
+    start,
+    files_map,
+    symlinks_map,
+    label,
+    extra_targets=None,
+    extra_prefixes=None,
+    mesa_drivers=None,
 ):
     """Parse one newc/crc CPIO archive starting at `start` until TRAILER!!!."""
     n = len(data)
@@ -1067,6 +1085,8 @@ def parse_newc_cpio_member(
         if not norm:
             continue
         ftype = mode & 0o170000
+        if mesa_drivers is not None and ftype in (0o100000, 0o120000) and is_mesa_driver_path(norm):
+            mesa_drivers.add(norm)
         if extra_targets is not None or extra_prefixes is not None:
             wanted = (extra_targets is not None and norm in extra_targets) or (
                 extra_prefixes is not None and any(norm.startswith(p) for p in extra_prefixes)
@@ -1075,11 +1095,13 @@ def parse_newc_cpio_member(
             wanted = (
                 norm in CPRXD_CANONICAL_PATHS
                 or norm == CPRXD_HOOK_PATH
+                or norm in MESA_PROFILE_PATH_SET
                 or posixpath.basename(norm) == "cprxd"
             )
         if ftype == 0o100000:  # regular file
             if wanted:
-                if filesize > MAX_ARCHIVE_MEMBER_BYTES:
+                cap = MAX_MESA_PROFILE_BYTES if norm in MESA_PROFILE_PATH_SET else MAX_ARCHIVE_MEMBER_BYTES
+                if filesize > cap:
                     raise ValueError(f"{label}: archive entry `{norm}` exceeds max size")
                 files_map[norm] = data[data_start:data_end]
                 symlinks_map.pop(norm, None)
@@ -1105,6 +1127,7 @@ def walk_initramfs_stream(
     extra_targets=None,
     extra_prefixes=None,
     forbid_xz=False,
+    mesa_drivers=None,
 ):
     if depth > MAX_INITRAMFS_DEPTH:
         raise ValueError(f"{label}: initramfs nesting exceeded depth {MAX_INITRAMFS_DEPTH}")
@@ -1124,6 +1147,7 @@ def walk_initramfs_stream(
                 label,
                 extra_targets=extra_targets,
                 extra_prefixes=extra_prefixes,
+                mesa_drivers=mesa_drivers,
             )
         elif data[pos : pos + 2] == b"\x1f\x8b":
             decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -1153,6 +1177,7 @@ def walk_initramfs_stream(
                 extra_targets=extra_targets,
                 extra_prefixes=extra_prefixes,
                 forbid_xz=forbid_xz,
+                mesa_drivers=mesa_drivers,
             )
         elif data[pos : pos + 6] == b"\xfd7zXZ\x00":
             if forbid_xz:
@@ -1185,6 +1210,7 @@ def walk_initramfs_stream(
                 extra_targets=extra_targets,
                 extra_prefixes=extra_prefixes,
                 forbid_xz=forbid_xz,
+                mesa_drivers=mesa_drivers,
             )
         elif data[pos : pos + 4] == b"\x28\xb5\x2f\xfd":
             frame_end = find_zstd_frame_end(data, pos)
@@ -1208,6 +1234,7 @@ def walk_initramfs_stream(
                     extra_targets=extra_targets,
                     extra_prefixes=extra_prefixes,
                     forbid_xz=forbid_xz,
+                    mesa_drivers=mesa_drivers,
                 )
             else:
                 state["skipped_zstd_frames"] += 1
@@ -1324,10 +1351,62 @@ def validate_cprxd_hook_script(files_map, symlinks_map, archive_label):
         )
 
 
+def validate_mesa_shader_cache(files_map, symlinks_map, mesa_drivers, archive_label):
+    """Fail-closed Mesa shader-cache contract gate whenever etnaviv_dri.so or libgallium-*.so is present."""
+    if not mesa_drivers:
+        return
+    drv_desc = ", ".join(sorted(mesa_drivers))
+    symlink_hits = [p for p in MESA_PROFILE_PATHS if p in symlinks_map]
+    if symlink_hits:
+        fail(
+            f"{archive_label}: Mesa profile {', '.join('/' + p for p in symlink_hits)} must be a "
+            f"regular file, not a symlink (drivers: {drv_desc})"
+        )
+        return
+    present = [p for p in MESA_PROFILE_PATHS if p in files_map]
+    if not present:
+        fail(
+            f"{archive_label}: Mesa driver(s) present ({drv_desc}) but "
+            f"/usr/share/{{mzd,greenlight}}/mesa-profile.txt is missing — refuses stale/unverified "
+            f"Mesa without shader_cache=enabled"
+        )
+        return
+    for prof_path in present:
+        src = f"{archive_label}:/{prof_path}"
+        try:
+            text = files_map[prof_path].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            fail(f"{src}: invalid UTF-8 in mesa-profile.txt ({exc})")
+            continue
+        sc_vals = []
+        ver_vals = []
+        for raw_ln in text.splitlines():
+            ln = raw_ln.rstrip("\r")
+            if ln.startswith("shader_cache="):
+                sc_vals.append(ln[len("shader_cache=") :])
+            elif ln.startswith("mesa_ver="):
+                ver_vals.append(ln[len("mesa_ver=") :])
+        errs = []
+        if len(sc_vals) != 1 or sc_vals[0] != "enabled":
+            got = sc_vals[0] if len(sc_vals) == 1 else (repr(sc_vals) if sc_vals else "<missing>")
+            errs.append(f"shader_cache={got} (must be exactly 'enabled')")
+        ver_str = ver_vals[-1] if ver_vals else "unknown"
+        for v in ver_vals:
+            if v == "22.3" or v.startswith("22.3."):
+                errs.append(
+                    f"stale mesa_ver={v} (Mesa 22.3.x lacks verified etnaviv disk shader cache; require 24.0.9+)"
+                )
+        if errs:
+            fail(f"{src}: failed Mesa shader-cache gate ({'; '.join(errs)}; drivers: {drv_desc})")
+        else:
+            ok(f"{src}: verified Mesa {ver_str} shader_cache=enabled (drivers: {drv_desc})")
+
+
 def inspect_rootfs_tar(tar_path, rel_label):
     files_map = {}
     symlinks_map = {}
     hardlinks_map = {}
+    mesa_drivers = set()
 
     def scan_tar(extra_targets=None):
         with tarfile.open(tar_path, "r:") as tf:
@@ -1335,19 +1414,24 @@ def inspect_rootfs_tar(tar_path, rel_label):
                 norm = normalize_archive_path(member.name)
                 if not norm:
                     continue
+                if extra_targets is None and (member.isfile() or member.islnk() or member.issym()):
+                    if is_mesa_driver_path(norm):
+                        mesa_drivers.add(norm)
                 if extra_targets is not None:
                     wanted = norm in extra_targets
                 else:
                     wanted = (
                         norm in CPRXD_CANONICAL_PATHS
                         or norm == CPRXD_HOOK_PATH
+                        or norm in MESA_PROFILE_PATH_SET
                         or posixpath.basename(norm) == "cprxd"
                     )
                 if not wanted:
                     continue
                 if member.isfile():
-                    if member.size > MAX_ARCHIVE_MEMBER_BYTES:
-                        raise tarfile.TarError(f"/{norm} exceeds max cprxd size cap")
+                    cap = MAX_MESA_PROFILE_BYTES if norm in MESA_PROFILE_PATH_SET else MAX_ARCHIVE_MEMBER_BYTES
+                    if member.size > cap:
+                        raise tarfile.TarError(f"/{norm} exceeds max archive member size cap")
                     fobj = tf.extractfile(member)
                     if fobj is not None:
                         files_map[norm] = fobj.read()
@@ -1365,7 +1449,7 @@ def inspect_rootfs_tar(tar_path, rel_label):
         for _hop in range(4):
             needed = set()
             for sp, raw_tgt in symlinks_map.items():
-                if sp == CPRXD_HOOK_PATH:
+                if sp == CPRXD_HOOK_PATH or sp in MESA_PROFILE_PATH_SET:
                     continue
                 tgt = resolve_link_target(sp, raw_tgt)
                 if tgt and tgt not in files_map and tgt not in symlinks_map and tgt not in tried:
@@ -1388,6 +1472,7 @@ def inspect_rootfs_tar(tar_path, rel_label):
             fail(f"{rel_label}:/{hpath} hardlink target `/{tgt}` missing in archive")
 
     validate_cprxd_hook_script(files_map, symlinks_map, rel_label)
+    validate_mesa_shader_cache(files_map, symlinks_map, mesa_drivers, rel_label)
     candidates = resolve_archive_cprxd_candidates(files_map, symlinks_map, rel_label)
     for desc, blob in candidates:
         validate_cprxd_binary(blob, desc)
@@ -1404,14 +1489,17 @@ def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, allow_missing_zstd):
 
     files_map = {}
     symlinks_map = {}
+    mesa_drivers = set()
     state = {"skipped_zstd_frames": 0}
     try:
-        walk_initramfs_stream(raw, files_map, symlinks_map, rel_label, zstd_cmd, state, 0)
+        walk_initramfs_stream(
+            raw, files_map, symlinks_map, rel_label, zstd_cmd, state, 0, mesa_drivers=mesa_drivers
+        )
         tried = set()
         for _hop in range(4):
             needed = set()
             for sp, raw_tgt in symlinks_map.items():
-                if sp == CPRXD_HOOK_PATH:
+                if sp == CPRXD_HOOK_PATH or sp in MESA_PROFILE_PATH_SET:
                     continue
                 tgt = resolve_link_target(sp, raw_tgt)
                 if tgt and tgt not in files_map and tgt not in symlinks_map and tgt not in tried:
@@ -1441,6 +1529,7 @@ def inspect_initramfs_file(ir_path, rel_label, zstd_cmd, allow_missing_zstd):
             )
 
     validate_cprxd_hook_script(files_map, symlinks_map, rel_label)
+    validate_mesa_shader_cache(files_map, symlinks_map, mesa_drivers, rel_label)
     candidates = resolve_archive_cprxd_candidates(files_map, symlinks_map, rel_label)
     for desc, blob in candidates:
         validate_cprxd_binary(blob, desc)
