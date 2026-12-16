@@ -4861,14 +4861,14 @@ else
 fi
 
 # 21h-4: run_low_prio works with & without nice, /init wires tmpfs cache staging/sync-back,
-#        600 ms /run/mzd/guest-warmed gate, and run_low_prio strictly on background daemons (NEVER mzd-cam or launch_mzd_services!)
+#        1,100 ms /run/mzd/guest-warmed gate, and run_low_prio strictly on background daemons (NEVER mzd-cam or launch_mzd_services!)
 W8_PRIO_OK=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_low_prio echo low-prio-ok" 2>&1)
 W8_PRIO_NONICE=$(/bin/sh -c "PATH=/nonexistent; . '${INIT_DIR}/lib-runtime.sh'; run_low_prio /bin/echo fallback-ok" 2>&1)
 if [ "$W8_PRIO_OK" = "low-prio-ok" ] \
     && [ "$W8_PRIO_NONICE" = "fallback-ok" ] \
     && grep -Fq 'stage_mesa_shader_cache_tmpfs /mnt/p3-persist/mzd-boot/persist/shaders /tmp/mesa-shader-cache' "${INIT_DIR}/init" \
     && grep -Fq 'sync_mesa_shader_cache_to_persist /tmp/mesa-shader-cache /mnt/p3-persist/mzd-boot/persist/shaders' "${INIT_DIR}/init" \
-    && grep -Fq 'wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 600000 /run/mzd/guest-warmed' "${INIT_DIR}/init" \
+    && grep -Fq 'wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 1100000 /run/mzd/guest-warmed' "${INIT_DIR}/init" \
     && grep -Fq 'run_low_prio "$INIT_DIR/supervise.sh" mzd-vpu' "${INIT_DIR}/init" \
     && grep -Fq 'run_low_prio /usr/sbin/hostapd' "${INIT_DIR}/init" \
     && grep -Fq 'run_low_prio /usr/libexec/bluetooth/bluetoothd' "${INIT_DIR}/init" \
@@ -5078,8 +5078,8 @@ else
     fail "Wave 10 fork-storm killer (21j-1): failed (p1=${W10_DD_P1} p5=${W10_DD_P5} sdb=${W10_DD_SDB} swap='${W10_SWAP_OUT}' diag_t1=${W10_DIAG_DD_T1} diag_t2=${W10_DIAG_DD_T2} diag_sdb=${W10_DIAG_DD_SDB} spy=${W10_DIAG_SPY_CNT})"
 fi
 
-# 21j-2 (Wave 10): `/run/mzd/guest-warmed` startup butter gate:
-#   - releases immediately on regular `guest-warmed` stamp (well below 600 ms cap)
+# 21j-2 (Wave 10/10B): `/run/mzd/guest-warmed` startup butter gate:
+#   - releases immediately on regular `guest-warmed` stamp (well below 1,100 ms cap)
 #   - rejects symlinked `guest-warmed` and hits cap loudly (`reason=guest_warm_timeout`)
 #   - preempts within <= 25 ms on `reverse-early` mid-warm (`reason=reverse_during_reveal`)
 #   - 0 ms warm wait on `healthy`-only guests & cold `reverse-early`
@@ -5089,24 +5089,24 @@ mkdir -p "$W10_GATE"
 : > "${W10_GATE}/healthy"
 printf 'ok\n' > "${W10_GATE}/sym-target"
 ln -s "${W10_GATE}/sym-target" "${W10_GATE}/sym-warmed"
-# (a) Immediate stamp after 50 ms during a 600 ms cap -> reason=guest_warmed with hold < 400 ms!
+# (a) Immediate stamp after 50 ms during a 1,100 ms cap -> reason=guest_warmed with hold < 400 ms!
 ( sleep 0.05; : > "${W10_GATE}/guest-warmed" ) &
 W10_W_PID=$!
-W10_W_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W10_GATE}/guest-ready' '${W10_GATE}/none' '${W10_GATE}/rev' 2 600000 '${W10_GATE}/guest-warmed'" 2>&1)
+W10_W_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W10_GATE}/guest-ready' '${W10_GATE}/none' '${W10_GATE}/rev' 2 1100000 '${W10_GATE}/guest-warmed'" 2>&1)
 W10_W_RC=$?
 wait "$W10_W_PID" 2>/dev/null || true
 W10_W_MS=$(printf '%s\n' "$W10_W_OUT" | sed -n 's/.*reveal_hold_ms=\([0-9][0-9]*\).*/\1/p' | head -n 1)
 # (b) Symlinked guest-warmed rejected -> hits bounded cap loudly (`reason=guest_warm_timeout`)
 W10_CAP_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W10_GATE}/guest-ready' '${W10_GATE}/none' '${W10_GATE}/rev' 2 100000 '${W10_GATE}/sym-warmed'" 2>&1)
 W10_CAP_RC=$?
-# (c) Reverse preemption mid-warm (50 ms during 600 ms cap) -> reason=reverse_during_reveal
+# (c) Reverse preemption mid-warm (50 ms during 1,100 ms cap) -> reason=reverse_during_reveal
 ( sleep 0.05; : > "${W10_GATE}/rev-warm" ) &
 W10_RW_PID=$!
-W10_RW_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W10_GATE}/guest-ready' '${W10_GATE}/none' '${W10_GATE}/rev-warm' 2 600000 '${W10_GATE}/never-warmed'" 2>&1)
+W10_RW_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W10_GATE}/guest-ready' '${W10_GATE}/none' '${W10_GATE}/rev-warm' 2 1100000 '${W10_GATE}/never-warmed'" 2>&1)
 W10_RW_RC=$?
 wait "$W10_RW_PID" 2>/dev/null || true
 # (d) healthy-only guest (no guest-ready) -> 0 ms warm wait!
-W10_H_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W10_GATE}/no-ready' '${W10_GATE}/healthy' '${W10_GATE}/rev' 2 600000 '${W10_GATE}/never-warmed'" 2>&1)
+W10_H_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W10_GATE}/no-ready' '${W10_GATE}/healthy' '${W10_GATE}/rev' 2 1100000 '${W10_GATE}/never-warmed'" 2>&1)
 W10_H_RC=$?
 
 if [ "$W10_W_RC" -eq 0 ] \

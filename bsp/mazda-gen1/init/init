@@ -341,7 +341,7 @@ fi
 
 # 1a. Zero-I/O kernel tuning + uncontested Guest Frame-1 & `/run/mzd/guest-warmed` gate:
 #     Gives `mzdd` + `mzd-guest` 100% uncontested single-eMMC + 2-core CPU + CMA bandwidth through
-#     Frame 1 (`<= 1.2 s` max) PLUS bounded wait (`<= 600 ms` cap strictly on `reason=guest_ready`,
+#     Frame 1 (`<= 1.2 s` max) PLUS bounded wait (`<= 1,100 ms` cap strictly on `reason=guest_ready`,
 #     aborting within `<= 25 ms` on `/run/mzd/reverse-early` for FMVSS 111, and 0 ms hold on
 #     cold-boot Reverse, `healthy`-only guests, or timeout!) until `/run/mzd/guest-warmed` is
 #     stamped — finishing deferred shaders/FBOs/VBOs strictly BEFORE `p4 remount,rw` & `mzd-vpu`!
@@ -349,7 +349,7 @@ ip link set lo up 2>/dev/null || true
 write_sysctl /proc/sys/kernel/printk "2 4 1 3"
 write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1
 if [ "$MZD_GUEST_LAUNCHED" -eq 1 ]; then
-    wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 600000 /run/mzd/guest-warmed || true
+    wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 1100000 /run/mzd/guest-warmed || true
 fi
 
 # 1b. Parallel background `p4` RO -> RW promotion on steady-state Path A boots: starts strictly

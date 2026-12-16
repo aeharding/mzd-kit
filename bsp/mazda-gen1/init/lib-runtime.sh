@@ -1349,7 +1349,7 @@ sync_mesa_shader_cache_to_persist() {
 # `mzdd` + `mzd-guest` own 100% of single-eMMC + 2-core CPU bandwidth until Frame 1 paints.
 # - When `guest_warmed_path` (arg 6, e.g. `/run/mzd/guest-warmed`) is supplied and `guest_ready`
 #   triggered (NEVER on `reverse_early`, `healthy`, or `timeout`!), waits up to `reveal_hold_us`
-#   (`600000` us = `600 ms` cap) in 25 ms slices for the Guest to finish deferred shader/FBO/VBO
+#   (e.g. `1100000` us = `1,100 ms` cap) in 25 ms slices for the Guest to finish deferred shader/FBO/VBO
 #   warming and stamp `guest_warmed_path`, releasing immediately on stamp and strictly BEFORE
 #   `mmcblk0p4` `remount,rw` and `mzd-vpu` CMA prewarm start.
 # - When `guest_warmed_path` is omitted, preserves the fixed `reveal_hold_us` reveal quiet window.
