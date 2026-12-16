@@ -559,9 +559,17 @@ impl MzdRuntimeServer {
         }
     }
 
+    pub fn sync_input_clients(&mut self) {
+        let _ = self.input_server.accept_ready();
+        self.engine
+            .set_input_client_count(self.input_server.client_count());
+    }
+
     pub fn broadcast_input(&mut self, ev: &MzdInputEvent) {
         let _ = self.input_server.accept_ready();
         self.input_server.broadcast(ev);
+        self.engine
+            .set_input_client_count(self.input_server.client_count());
     }
 
     /// Defer async `hw-prefs.cfg` disk writes in RAM while Path A `/mnt/p3-persist` is still
@@ -888,7 +896,7 @@ impl MzdRuntimeServer {
         self.drain_and_reap_clients(0, now_ms, &mut agg, &mut on_yield_drm);
 
         // 2. Accept newly arriving input & HAL connections.
-        let _ = self.input_server.accept_ready();
+        self.sync_input_clients();
         let first_new_idx = self.clients.len();
         let mut count_changed = false;
         while let Ok(Some(conn)) = self.hal_server.accept_nonblocking() {
@@ -989,6 +997,7 @@ pub fn merge_step(dst: &mut EngineStepOutput, mut src: EngineStepOutput) {
     if src.drm_failover_mode.is_some() {
         dst.drm_failover_mode = src.drm_failover_mode;
     }
+    dst.first_commander_rx = dst.first_commander_rx.or(src.first_commander_rx);
 }
 
 #[cfg(test)]
@@ -1771,6 +1780,44 @@ mod tests {
 
         drop(cli2);
         drop(srv2);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn runtime_server_syncs_input_client_count_into_first_commander_rx() {
+        let base = unique_tmp_dir("cmd-rx-input-cnt");
+        let run_dir = base.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let rev = Arc::new(DualSourceReverse::new());
+        let eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        let mut srv = MzdRuntimeServer::bind(&run_dir, base.join("guest"), eng).unwrap();
+        assert_eq!(srv.engine.input_client_count(), 0);
+
+        let inp_cli = InputClient::connect(&run_dir.join(INPUT_SOCK_FILE)).unwrap();
+        srv.sync_input_clients();
+        assert_eq!(srv.engine.input_client_count(), 1);
+
+        let out = srv.engine.on_bus_events(
+            &[crate::bus::HwBusEvent::Input(MzdInputEvent::rotary(
+                2_100,
+                RotaryId::Commander,
+                -1,
+                1,
+            ))],
+            2_100,
+        );
+        let rec = out
+            .first_commander_rx
+            .expect("first Commander RX must latch");
+        assert!(rec.input_client_connected);
+        assert_eq!(
+            rec.kind,
+            crate::engine::FirstCommanderKind::Rotary { delta: -1 }
+        );
+
+        drop(inp_cli);
+        drop(srv);
         let _ = fs::remove_dir_all(&base);
     }
 }

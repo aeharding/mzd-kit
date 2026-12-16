@@ -734,6 +734,9 @@ fn main() {
                     merge_step(&mut agg, server.engine.on_gpio106_acc(acc_on, now_ms));
                 }
                 HwEvent::VipRx(msg) => {
+                    if server.engine.input_client_count() == 0 {
+                        server.sync_input_clients();
+                    }
                     let bus_events = vip_link.handle_rx(msg, now_ms);
                     while let Some(reply) = vip_link.next_tx_frame() {
                         vip_direct_tx.push(reply);
@@ -787,6 +790,14 @@ fn main() {
 
         let tick_out = server.engine.tick(now_ms);
         merge_step(&mut agg, tick_out);
+
+        if let Some(rec) = agg.first_commander_rx.take() {
+            eprintln!(
+                "MZDD_FIRST_COMMANDER_RX: t_mono_ms={} {}",
+                rec.mono_ms,
+                rec.format_summary()
+            );
+        }
 
         if !agg.boot_prompt_keys.is_empty() {
             boot_prompt.send_keys(&agg.boot_prompt_keys);

@@ -117,6 +117,73 @@ pub enum BtBackendUpdate {
 }
 
 /// Side effects requested by [`MzdCoreEngine`] for the host server & Linux I/O workers.
+/// Hardware source of the first VIP Commander event observed since `mzdd` boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstCommanderKind {
+    /// Center-console Commander rotary dial (`0x0086` CW / `0x0087` CCW).
+    Rotary { delta: i16 },
+    /// Center-console Commander cluster key (`CommanderPush`/`Up`/`Down`/`Left`/`Right`,
+    /// `Nav`, `Home`, `Music`, `Back`, `Favorites`).
+    Button { key: CarKey, pressed: bool },
+}
+
+/// One-shot diagnostic latch recording the first VIP Commander rotary or button event observed
+/// since `mzdd` boot, capturing exact `/run/mzd/input.sock` readiness and display stealth/blank
+/// state at arrival time (zero heap allocations on all subsequent frames).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirstCommanderRx {
+    pub mono_ms: u64,
+    pub kind: FirstCommanderKind,
+    pub input_client_connected: bool,
+    pub stealth_dark: bool,
+    pub screen_off: bool,
+}
+
+impl FirstCommanderRx {
+    pub fn format_summary(&self) -> String {
+        match self.kind {
+            FirstCommanderKind::Rotary { delta } => format!(
+                "first_commander_rx type=rotary delta={delta:+} input_connected={} stealth_dark={} screen_off={}",
+                self.input_client_connected, self.stealth_dark, self.screen_off
+            ),
+            FirstCommanderKind::Button { key, pressed } => format!(
+                "first_commander_rx type=button key={key:?} pressed={pressed} input_connected={} stealth_dark={} screen_off={}",
+                self.input_client_connected, self.stealth_dark, self.screen_off
+            ),
+        }
+    }
+}
+
+#[inline]
+fn classify_commander_input(ev: &MzdInputEvent) -> Option<FirstCommanderKind> {
+    match InputKind::try_from(ev.kind) {
+        Ok(InputKind::Rotary) if ev.code == RotaryId::Commander as u8 => {
+            Some(FirstCommanderKind::Rotary { delta: ev.x })
+        }
+        Ok(InputKind::Button) => {
+            let key = CarKey::try_from(ev.code).ok()?;
+            let is_commander_key = matches!(
+                key,
+                CarKey::CommanderPush
+                    | CarKey::CommanderUp
+                    | CarKey::CommanderDown
+                    | CarKey::CommanderLeft
+                    | CarKey::CommanderRight
+                    | CarKey::Nav
+                    | CarKey::Home
+                    | CarKey::Music
+                    | CarKey::Back
+                    | CarKey::Favorites
+            );
+            is_commander_key.then_some(FirstCommanderKind::Button {
+                key,
+                pressed: ev.phase == InputPhase::Down as u8,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EngineStepOutput {
     pub hal_events: Vec<HalEvent>,
@@ -142,6 +209,8 @@ pub struct EngineStepOutput {
     pub boot_prompt_keys: Vec<u8>,
     pub drm_failover_changed: Option<bool>,
     pub drm_failover_mode: Option<DrmFailoverMode>,
+    /// One-shot latch emitted strictly on the first VIP Commander rotary/button RX since boot.
+    pub first_commander_rx: Option<FirstCommanderRx>,
 }
 
 /// Configuration for [`MzdCoreEngine`].
@@ -245,6 +314,8 @@ pub struct MzdCoreEngine {
 
     // Fork A & Fork C: Guest readiness, SO_PEERCRED PID, cooperative DRM yield & crash recovery
     guest_connected_count: usize,
+    input_client_count: usize,
+    first_commander_rx: Option<FirstCommanderRx>,
     primary_guest_id: Option<u64>,
     primary_guest_pid: Option<libc::pid_t>,
     guest_ready: bool,
@@ -349,6 +420,8 @@ impl MzdCoreEngine {
             requested_wifi_priority: false,
             effective_wifi_priority: false,
             guest_connected_count: 0,
+            input_client_count: 0,
+            first_commander_rx: None,
             primary_guest_id: None,
             primary_guest_pid: None,
             guest_ready: false,
@@ -536,6 +609,18 @@ impl MzdCoreEngine {
 
     pub fn guest_connected_count(&self) -> usize {
         self.guest_connected_count
+    }
+
+    pub fn set_input_client_count(&mut self, count: usize) {
+        self.input_client_count = count;
+    }
+
+    pub fn input_client_count(&self) -> usize {
+        self.input_client_count
+    }
+
+    pub fn first_commander_rx(&self) -> Option<FirstCommanderRx> {
+        self.first_commander_rx
     }
 
     pub fn on_guest_count_changed(&mut self, count: usize, now_ms: u64) -> EngineStepOutput {
@@ -1393,6 +1478,22 @@ impl MzdCoreEngine {
         now_ms: u64,
         out: &mut EngineStepOutput,
     ) {
+        // One-shot VIP Commander RX diagnostic latch (0 heap allocs on all subsequent frames).
+        if self.first_commander_rx.is_none() {
+            if let Some(kind) = classify_commander_input(&ev) {
+                let rec = FirstCommanderRx {
+                    mono_ms: now_ms,
+                    kind,
+                    input_client_connected: self.input_client_count > 0,
+                    stealth_dark: self.power.stealth_dark,
+                    screen_off: self.backlight.is_screen_off(),
+                };
+                self.first_commander_rx = Some(rec);
+                out.first_commander_rx = Some(rec);
+                self.flight.record(now_ms, "input", &rec.format_summary());
+            }
+        }
+
         let rev = self.dual_rev.is_effective_reverse();
         if rev {
             ev.flags |= INPUT_FLAG_REVERSE_ACTIVE;
@@ -4464,5 +4565,152 @@ mod tests {
         assert!(eng.is_drm_failover_active());
         assert!(eng.effective_lvds_pwm() >= 2_500);
         assert!(t0.bus_tx.contains(&HwBusCommand::CameraPower(true)));
+    }
+
+    #[test]
+    fn first_commander_rx_latches_once_on_rotary_and_ignores_non_commander_and_repeats() {
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        eng.set_input_client_count(1);
+        assert!(eng.first_commander_rx().is_none());
+
+        // Non-Commander inputs (touch, volume knob, SWC keys) MUST NOT latch first_commander_rx.
+        for non_cmd in [
+            MzdInputEvent::touch(100, 0, InputPhase::Down, 400, 240, 1),
+            MzdInputEvent::rotary(110, RotaryId::Volume, 1, 2),
+            MzdInputEvent::button(120, CarKey::SwcVolUp, true, 3),
+            MzdInputEvent::button(130, CarKey::SwcTrackNext, true, 4),
+        ] {
+            let out = eng.on_bus_events(&[HwBusEvent::Input(non_cmd)], 500);
+            assert!(out.first_commander_rx.is_none());
+            assert!(eng.first_commander_rx().is_none());
+        }
+
+        // First Commander rotary event latches once with exact timestamp, delta, and live flags.
+        let first = eng.on_bus_events(
+            &[HwBusEvent::Input(MzdInputEvent::rotary(
+                3_450,
+                RotaryId::Commander,
+                2,
+                5,
+            ))],
+            3_450,
+        );
+        let expected = FirstCommanderRx {
+            mono_ms: 3_450,
+            kind: FirstCommanderKind::Rotary { delta: 2 },
+            input_client_connected: true,
+            stealth_dark: false,
+            screen_off: false,
+        };
+        assert_eq!(first.first_commander_rx, Some(expected));
+        assert_eq!(eng.first_commander_rx(), Some(expected));
+
+        // Subsequent Commander rotary and button events MUST NOT overwrite or re-emit.
+        let second = eng.on_bus_events(
+            &[HwBusEvent::Input(MzdInputEvent::rotary(
+                4_000,
+                RotaryId::Commander,
+                -3,
+                6,
+            ))],
+            4_000,
+        );
+        assert!(second.first_commander_rx.is_none());
+        let third = eng.on_bus_events(
+            &[HwBusEvent::Input(MzdInputEvent::button(
+                4_500,
+                CarKey::CommanderPush,
+                true,
+                7,
+            ))],
+            4_500,
+        );
+        assert!(third.first_commander_rx.is_none());
+        assert_eq!(eng.first_commander_rx(), Some(expected));
+
+        // Flight recorder dump contains exactly ONE `first_commander_rx` entry matching the latch.
+        let (_, dump) = eng.handle_command(HalCommand::DumpFlightRecorder, 4_600);
+        let log: String = dump
+            .unicast_events
+            .iter()
+            .filter_map(|e| match e {
+                HalEvent::FlightRecorder { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let matches: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("first_commander_rx"))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly 1 flight entry, got: {log}"
+        );
+        assert!(
+            matches[0].contains(
+                "[    3450ms] [input] first_commander_rx type=rotary delta=+2 input_connected=true stealth_dark=false screen_off=false"
+            ),
+            "unexpected flight entry: {}",
+            matches[0]
+        );
+    }
+
+    #[test]
+    fn first_commander_rx_captures_button_and_stealth_screen_off_disconnected_state() {
+        let cfg = EngineConfig {
+            power: crate::power::PowerConfig {
+                prewake_enabled: true,
+                prewake_timeout_ms: crate::power::PREWAKE_DEFAULT_HOLD_MS,
+                init_acc_on: false,
+            },
+            ..EngineConfig::default()
+        };
+        let mut eng = MzdCoreEngine::new(cfg, Arc::new(DualSourceReverse::new()));
+        assert_eq!(eng.input_client_count(), 0);
+        assert!(eng.power.stealth_dark);
+        assert!(eng.backlight.is_screen_off());
+
+        let first = eng.on_bus_events(
+            &[HwBusEvent::Input(MzdInputEvent::button(
+                1_200,
+                CarKey::CommanderPush,
+                true,
+                1,
+            ))],
+            1_200,
+        );
+        let expected = FirstCommanderRx {
+            mono_ms: 1_200,
+            kind: FirstCommanderKind::Button {
+                key: CarKey::CommanderPush,
+                pressed: true,
+            },
+            input_client_connected: false,
+            stealth_dark: true,
+            screen_off: true,
+        };
+        assert_eq!(first.first_commander_rx, Some(expected));
+        assert_eq!(eng.first_commander_rx(), Some(expected));
+        assert_eq!(
+            expected.format_summary(),
+            "first_commander_rx type=button key=CommanderPush pressed=true input_connected=false stealth_dark=true screen_off=true"
+        );
+
+        // Subsequent rotary after ACC wakes does NOT overwrite the latched button entry.
+        let _ = eng.on_gpio106_acc(true, 2_000);
+        eng.set_input_client_count(1);
+        let later = eng.on_bus_events(
+            &[HwBusEvent::Input(MzdInputEvent::rotary(
+                2_500,
+                RotaryId::Commander,
+                1,
+                2,
+            ))],
+            2_500,
+        );
+        assert!(later.first_commander_rx.is_none());
+        assert_eq!(eng.first_commander_rx(), Some(expected));
     }
 }
