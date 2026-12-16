@@ -1011,6 +1011,7 @@ bad_s2_ov_no_bin = gzip.compress(
     mtime=0,
 )
 good_slot_ir_entries = [
+    ("init", 0o100755, b"#!/bin/sh\nexit 0\n"),
     ("etc/mzd/slot-marker", 0o100644, b"ok\n"),
     ("lib/firmware/ti-connectivity/wl1271-nvs.bin", 0o100644, b"NVS_BLOB"),
     ("lib/firmware/ti-connectivity/wl128x-nvs.bin", 0o120777, b"wl1271-nvs.bin"),
@@ -1121,11 +1122,25 @@ bad_slot_ir_lz4_no_bts = encode_lz4_legacy_literal_block(
         if e[0] != "lib/firmware/ti-connectivity/TIInit_10.6.15.bts"
     ])
 )
+bad_slot_ir_lz4_empty_init = encode_lz4_legacy_literal_block(
+    build_newc_cpio([
+        ("init", 0o100755, b"") if e[0] == "init" else e
+        for e in good_slot_ir_lz4_entries
+    ])
+)
+bad_slot_ir_lz4_missing_init = encode_lz4_legacy_literal_block(
+    build_newc_cpio([
+        e for e in good_slot_ir_lz4_entries
+        if e[0] != "init"
+    ])
+)
 
 for slug, ir_bytes in [
     ("valid-two-stage-lz4-static-init", good_slot_ir_lz4),
     ("bad-two-stage-lz4-glibc-init", bad_slot_ir_lz4_glibc_init),
     ("bad-two-stage-lz4-no-bts", bad_slot_ir_lz4_no_bts),
+    ("bad-two-stage-lz4-empty-init", bad_slot_ir_lz4_empty_init),
+    ("bad-two-stage-lz4-missing-init", bad_slot_ir_lz4_missing_init),
 ]:
     d = os.path.join(root, slug)
     write_stick(d)
@@ -1496,6 +1511,10 @@ expect_fail "32o. LZ4-legacy slot_initramfs with dynamically-linked /init FAILS 
   "failed stripped static ARMv7 musl ELF check" "${TMP_ROOT}/bad-two-stage-lz4-glibc-init"
 expect_fail "32p. LZ4-legacy slot_initramfs missing TIInit_10.6.15.bts FAILS CLOSED" \
   "/lib/firmware/ti-connectivity/TIInit_10.6.15.bts (missing)" "${TMP_ROOT}/bad-two-stage-lz4-no-bts"
+expect_fail "32q. LZ4-legacy slot_initramfs with empty 0-byte /init FAILS CLOSED" \
+  "missing or empty /init inside slot_initramfs" "${TMP_ROOT}/bad-two-stage-lz4-empty-init"
+expect_fail "32r. LZ4-legacy slot_initramfs missing /init FAILS CLOSED" \
+  "missing or empty /init inside slot_initramfs" "${TMP_ROOT}/bad-two-stage-lz4-missing-init"
 
 # 33: Fail-loud Mesa shader-cache contract checks (etnaviv_dri.so / libgallium-*.so)
 expect_pass "33a. Mesa 24.0.9 etnaviv_dri.so + usr/share/mzd/mesa-profile.txt (shader_cache=enabled) PASSES" \

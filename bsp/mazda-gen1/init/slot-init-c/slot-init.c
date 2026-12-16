@@ -37,6 +37,9 @@
  */
 
 #ifndef MZD_SLOT_INIT_FREESTANDING
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
@@ -899,7 +902,7 @@ static void parse_meta_toml(const char *meta_path, struct os_meta *out)
  */
 static void clean_initramfs_dir(int dirfd, uint64_t root_dev, int depth)
 {
-	char dbuf[2048];
+	char dbuf[2048] __attribute__((aligned(8)));
 	long nread;
 
 	if (depth > 16)
@@ -913,11 +916,16 @@ static void clean_initramfs_dir(int dirfd, uint64_t root_dev, int depth)
 			break;
 
 		while (pos < nread) {
-			struct k_dirent64 *d = (struct k_dirent64 *)(dbuf + pos);
-			const char *name = d->d_name;
+			struct k_dirent64 *d;
+			const char *name;
 			struct stat64 st;
 
-			if (d->d_reclen == 0U)
+			if (pos + (long)offsetof(struct k_dirent64, d_name) >= nread)
+				return;
+			d = (struct k_dirent64 *)(dbuf + pos);
+			name = d->d_name;
+
+			if (d->d_reclen == 0U || pos + (long)d->d_reclen > nread)
 				return;
 			pos += d->d_reclen;
 
@@ -1155,7 +1163,8 @@ static int slot_init_run(void)
 			(void)sys_umount2("/proc", 0);
 		if (sys_mount("/sys", "/newroot/sys", NULL, MS_MOVE, NULL) != 0)
 			(void)sys_umount2("/sys", 0);
-		(void)sys_mount("/run", "/newroot/run", NULL, MS_MOVE, NULL);
+		if (sys_mount("/run", "/newroot/run", NULL, MS_MOVE, NULL) != 0)
+			slot_fail("MS_MOVE /run -> /newroot/run failed");
 		if (sys_mount("/dev", "/newroot/dev", NULL, MS_MOVE, NULL) != 0)
 			(void)sys_umount2("/dev", 0);
 

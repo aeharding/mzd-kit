@@ -366,9 +366,12 @@ static inline bool mzd_parse_bt_mac_le(const char *s, u8 out_le[6])
 
 	for (i = 0; i < 6; i++) {
 		int hi = mzd_hex_nibble(s[i * 3]);
-		int lo = mzd_hex_nibble(s[i * 3 + 1]);
+		int lo;
 
-		if (hi < 0 || lo < 0)
+		if (hi < 0)
+			return false;
+		lo = mzd_hex_nibble(s[i * 3 + 1]);
+		if (lo < 0)
 			return false;
 		if (i < 5) {
 			if (s[i * 3 + 2] != ':')

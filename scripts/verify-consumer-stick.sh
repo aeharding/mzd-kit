@@ -1820,7 +1820,10 @@ def verify_slot_initramfs_file(path, label, zstd_cmd, allow_missing_zstd):
     if "init" in symlinks_map:
         fail(f"{label}:/init must not be a symlink")
         return
-    if "init" in files_map and files_map["init"].startswith(b"\x7fELF"):
+    if "init" not in files_map or len(files_map["init"]) == 0:
+        fail(f"{label}: missing or empty /init inside slot_initramfs")
+        return
+    if files_map["init"].startswith(b"\x7fELF"):
         if not verify_static_musl_arm_elf_bytes(files_map["init"], f"{label}:/init"):
             return
 

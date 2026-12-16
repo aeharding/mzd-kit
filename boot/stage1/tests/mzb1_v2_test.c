@@ -412,6 +412,26 @@ static void test_bt_mac_le_parser(void)
 	EXPECT(!mzd_parse_bt_mac_le("0E-D9-C1-8D-89-37", le), "dash separator rejected");
 	EXPECT(!mzd_parse_bt_mac_le("0G:D9:C1:8D:89:37", le), "non-hex char rejected");
 	EXPECT(!mzd_parse_bt_mac_le("settings", le), "non-MAC filename rejected");
+
+	/* Exact-length heap allocations catch any 1-byte OOB read past NUL under ASan. */
+	{
+		static const char *const short_inputs[] = {
+			"", "0", "0E", "0E:", "0E:D9:", "0E:D9:C1:",
+			"0E:D9:C1:8D:", "0E:D9:C1:8D:89:", "0E:D9:C1:8D:89:3",
+		};
+		size_t k;
+
+		for (k = 0; k < sizeof(short_inputs) / sizeof(short_inputs[0]); k++) {
+			size_t len = strlen(short_inputs[k]);
+			char *heap_s = (char *)malloc(len + 1U);
+
+			EXPECT(heap_s != NULL, "malloc for short MAC test");
+			memcpy(heap_s, short_inputs[k], len + 1U);
+			EXPECT(!mzd_parse_bt_mac_le(heap_s, le),
+			       "short/truncated heap string rejected without OOB read");
+			free(heap_s);
+		}
+	}
 }
 
 int main(void)
