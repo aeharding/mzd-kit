@@ -1477,7 +1477,9 @@ A2_ELF_PYEOF
     "bsp/mazda-gen1/patches/0017-bluetooth-hci-sync-ti-wl1285-disable-le.patch" \
     "bsp/mazda-gen1/patches/0018-wifi-wlcore-mac80211-strip-ext-capa-ap-ies.patch" \
     "bsp/mazda-gen1/init/init" \
+    "bsp/mazda-gen1/init/lib-boot-fast.sh" \
     "bsp/mazda-gen1/init/lib-runtime.sh" \
+    "bsp/mazda-gen1/init/udhcpd-lease-sync.sh" \
     "bsp/mazda-gen1/init/supervise.sh" \
     "bsp/mazda-gen1/init/settle-boot.sh" \
     "bsp/mazda-gen1/init/drive-diag.sh" \
@@ -2314,7 +2316,7 @@ chmod 755 "$STAGE/bin/busybox"
 for app in sh ash ls cat echo printf date mount umount mkdir rm cp mv chmod chown ln sleep usleep \
            dmesg ps kill killall pidof grep head tail sed awk tr cut wc sort uniq sync dd hwclock \
            timeout touch stat readlink basename dirname env mktemp test \
-           ip ifconfig route ping udhcpd telnetd wget gunzip gzip zcat cpio httpd \
+           ip ifconfig route ping udhcpd dumpleases telnetd wget gunzip gzip zcat cpio httpd \
            uname devmem i2cdetect i2cget i2cset i2cdump poweroff reboot mknod df free top seq find strings xargs od \
            renice switch_root sha256sum; do
   ln -sf busybox "$STAGE/bin/$app"
@@ -2896,7 +2898,7 @@ touch "$STAGE/var/lib/misc/udhcpd.leases"
 # Install modular offline /init and runtime supervision/settle/fast-connect helpers
 cp -f /gl/bsp/mazda-gen1/init/init "$STAGE/init"
 chmod 755 "$STAGE/init"
-for helper in lib-runtime.sh supervise.sh settle-boot.sh drive-diag.sh; do
+for helper in lib-boot-fast.sh lib-runtime.sh udhcpd-lease-sync.sh supervise.sh settle-boot.sh drive-diag.sh; do
   cp -f "/gl/bsp/mazda-gen1/init/$helper" "$STAGE/etc/mzd/init/$helper"
   chmod 755 "$STAGE/etc/mzd/init/$helper"
 done

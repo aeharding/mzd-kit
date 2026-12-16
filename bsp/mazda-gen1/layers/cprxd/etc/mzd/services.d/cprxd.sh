@@ -5,13 +5,14 @@
 # Installed into `/etc/mzd/services.d/cprxd.sh` ONLY when a Guest composes the optional
 # `cprxd` sidecar layer via `mzd-pack` (NEVER bundled inside `mzd-kit-base`).
 #
-# Fork A / Fork B invariants:
+# Wave 13A ultra-lean self-contained launcher (ZERO 148 KiB `lib-runtime.sh` re-parse,
+# minimal forks, RO-`p4` zero-write steady-state fast path):
 # - Quarantines `cprxd` sockets inside `/run/cprxd` (`0750`, `CPRX_RUN_DIR=/run/cprxd`) so
 #   `/run/mzd` remains 100% pure zero-JSON Layer-1 binary C-ABI (`0750 root:mzd`).
 # - Persists CarPlay HAP pairings (`homekit.bin`) and fast-reconnect cache (`bt-last.txt`)
 #   strictly inside the vaulted CarPlay directory `/var/lib/greenlight/carplay` (`0700`,
-#   matching `init`, `mzd-carrier`, and `mzd-persist`), migrating any legacy `/var/lib/mzd/cprxd`
-#   files on upgrade rather than writing fresh pairings to unpersisted RAM.
+#   matching `init`, `mzd-carrier`, and `mzd-persist`), skipping redundant `mkdir`/`chmod`
+#   when already a non-symlink `0700` directory so steady-state RO `p4` boot performs 0 writes!
 # - Synchronizes `cprxd`'s AirPlay `/info` & BlueZ friendly name (`CPRX_NAME` / `--name` /
 #   `CPRX_BT_ALIAS`) with `mzdd`'s canonical `/run/mzd-init/bt-name` export (single source of truth).
 # - Feeds raw H.264 directly into Layer-1 `mzd-vpu` via `--vpu-sock /run/mzd/vpu-stream.sock`.
@@ -40,9 +41,45 @@ cprxd_fatal() {
     exit 1
 }
 
+# Pure-shell MAC syntax & non-zero/non-broadcast validation (0 forks).
+_cprx_validate_mac() {
+    case "$1" in
+        [0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        00:00:00:00:00:00|ff:ff:ff:ff:ff:ff|FF:FF:FF:FF:FF:FF) return 1 ;;
+    esac
+    return 0
+}
+
+# Pure-shell WPA2-PSK validation (8..63 printable ASCII chars; 0 forks on alphanumeric PSKs).
+_cprx_validate_psk() {
+    _vp_len=${#1}
+    [ "$_vp_len" -ge 8 ] && [ "$_vp_len" -le 63 ] || return 1
+    case "$1" in
+        *[!0-9A-Za-z_-]*)
+            _vp_clean=$(printf '%s' "$1" | tr -cd '\040-\176')
+            [ "$_vp_clean" = "$1" ] || return 1
+            ;;
+    esac
+    return 0
+}
+
 # Sanitize a single-line BT alias: first non-empty trimmed line, strip ASCII control chars,
-# collapse runs of spaces/tabs, bounded to <= 64 bytes.
+# collapse runs of spaces/tabs, bounded to <= 64 bytes. Fast zero-fork path for clean ASCII.
 cprxd_sanitize_single_line() {
+    _sl="$1"
+    case "$_sl" in
+        ""|*"  "*|" "*|*" "|*[!0-9A-Za-z' '_.,:+/@-]*)
+            ;;
+        *)
+            if [ "${#_sl}" -le 64 ]; then
+                printf '%s\n' "$_sl"
+                return 0
+            fi
+            ;;
+    esac
     printf '%s\n' "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C awk '
         {
             s = $0
@@ -63,11 +100,31 @@ cprxd_sanitize_single_line() {
     '
 }
 
+# Strip trailing CR / control chars only when present (0 forks on clean LF Linux files).
+_cprx_clean_line() {
+    case "$1" in
+        *[!0-9A-Za-z' ':._,@/+-]*) printf '%s' "$1" | tr -d '\r\n' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
 # Read a regular non-symlink file and return its sanitized first non-empty line.
 cprxd_read_regular_single_line() {
     _f="$1"
     [ -f "$_f" ] && [ ! -L "$_f" ] && [ -r "$_f" ] || return 1
-    _raw=$(cprxd_sanitize_single_line "$(head -n 8 "$_f" 2>/dev/null || true)")
+    _line=""
+    _n=0
+    while [ "$_n" -lt 8 ] && { IFS= read -r _cand_ln || [ -n "$_cand_ln" ]; }; do
+        _n=$((_n + 1))
+        case "$_cand_ln" in
+            *[!0-9A-Za-z' ':._,@/+-]*) _cand_ln=$(_cprx_clean_line "$_cand_ln") ;;
+        esac
+        [ -n "$_cand_ln" ] || continue
+        _line="$_cand_ln"
+        break
+    done < "$_f" 2>/dev/null || true
+    [ -n "$_line" ] || return 1
+    _raw=$(cprxd_sanitize_single_line "$_line")
     [ -n "$_raw" ] || return 1
     printf '%s\n' "$_raw"
 }
@@ -103,17 +160,78 @@ resolve_cprx_bt_alias() {
     return 0
 }
 
+# Check whether a non-symlink directory already has exact mode 0700 (avoids EROFS chmod on RO p4!).
+_cprx_dir_is_0700() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    _dm=$(stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null || true)
+    case "$_dm" in
+        700|0700) return 0 ;;
+    esac
+    return 1
+}
+
+# Pure-shell lookup of bonded adapter MAC in `/var/lib/bluetooth/<ADAPTER>` (0 forks on steady state!).
+_cprx_find_bt_adapter_mac() {
+    _fb_dir="$1"
+    _fb_wpath="$2"
+    if [ -d "$_fb_dir" ] && [ ! -L "$_fb_dir" ]; then
+        for _fb_ad in "$_fb_dir"/*; do
+            [ -d "$_fb_ad" ] && [ ! -L "$_fb_ad" ] || continue
+            _fb_bn="${_fb_ad##*/}"
+            if _cprx_validate_mac "$_fb_bn"; then
+                printf '%s\n' "$_fb_bn"
+                return 0
+            fi
+        done
+    fi
+    if [ -r "$_fb_wpath" ] && [ ! -L "$_fb_wpath" ]; then
+        IFS= read -r _fb_w < "$_fb_wpath" 2>/dev/null || _fb_w=""
+        case "$_fb_w" in *[!0-9A-Za-z:]*) _fb_w=$(_cprx_clean_line "$_fb_w") ;; esac
+        if _cprx_validate_mac "$_fb_w"; then
+            _o1="${_fb_w%%:*}"
+            _rest="${_fb_w#*:}"
+            _o6="${_fb_w##*:}"
+            _mid="${_rest%:*}"
+            _b1=$(( (0x$_o1 | 0x02) & 0xfe ))
+            _b6=$(( (0x$_o6 - 1) & 0xff ))
+            printf '%02X:%s:%02X\n' "$_b1" "$(printf '%s' "$_mid" | tr 'a-f' 'A-F')" "$_b6"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Pure-shell lookup of first bonded peer MAC in `/var/lib/bluetooth/<ADAPTER>/<PEER>/info` (0 forks!).
+_cprx_find_last_paired_bt_mac() {
+    _lp_dir="$1"
+    [ -d "$_lp_dir" ] && [ ! -L "$_lp_dir" ] || return 1
+    for _lp_ad in "$_lp_dir"/*; do
+        [ -d "$_lp_ad" ] && [ ! -L "$_lp_ad" ] || continue
+        for _lp_peer in "$_lp_ad"/*; do
+            [ -d "$_lp_peer" ] && [ ! -L "$_lp_peer" ] || continue
+            _lp_bn="${_lp_peer##*/}"
+            _cprx_validate_mac "$_lp_bn" || continue
+            _lp_info="${_lp_peer}/info"
+            [ -f "$_lp_info" ] && [ ! -L "$_lp_info" ] && [ -r "$_lp_info" ] || continue
+            while IFS= read -r _lp_ln || [ -n "$_lp_ln" ]; do
+                case "$_lp_ln" in
+                    "[LinkKey]"*)
+                        printf '%s\n' "$_lp_bn"
+                        return 0
+                        ;;
+                esac
+            done < "$_lp_info"
+        done
+    done
+    return 1
+}
+
 # Support unit-testing pure helper functions without launching `cprxd`.
 if [ "${CPRXD_SOURCE_ONLY:-0}" = "1" ]; then
     return 0 2>/dev/null || exit 0
 fi
 
 INIT_DIR="${MZD_INIT_DIR:-/etc/mzd/init}"
-if [ -L "$INIT_DIR/lib-runtime.sh" ] || [ ! -r "$INIT_DIR/lib-runtime.sh" ]; then
-    cprxd_fatal "missing or symlinked runtime library: $INIT_DIR/lib-runtime.sh"
-fi
-# shellcheck source=bsp/mazda-gen1/init/lib-runtime.sh
-. "$INIT_DIR/lib-runtime.sh"
 
 # Fail loudly if `cprxd` binary is missing, non-executable, or a symlink.
 CPRXD_BIN=""
@@ -138,8 +256,10 @@ RUN_DIR="${CPRX_ROOT}/run/cprxd"
 if [ -L "${CPRX_ROOT}/run" ] || [ -L "$RUN_DIR" ] || { [ -e "$RUN_DIR" ] && [ ! -d "$RUN_DIR" ]; }; then
     cprxd_fatal "refusing symlinked or non-directory socket dir: $RUN_DIR"
 fi
-if ! mkdir -p "$RUN_DIR"; then
-    cprxd_fatal "failed to create socket dir: $RUN_DIR"
+if [ ! -d "$RUN_DIR" ]; then
+    if ! mkdir -p "$RUN_DIR"; then
+        cprxd_fatal "failed to create socket dir: $RUN_DIR"
+    fi
 fi
 if ! chmod 750 "$RUN_DIR"; then
     cprxd_log "CPRXD_WARN: failed to chmod 750 $RUN_DIR"
@@ -148,16 +268,20 @@ fi
 # Always store CarPlay HAP pairings (`homekit.bin`) and fast-reconnect cache (`bt-last.txt`)
 # inside the vaulted CarPlay state directory `/var/lib/greenlight/carplay` (NEVER unpersisted
 # `/var/lib/mzd/cprxd`), rejecting any symlinks along the vault path fail-closed.
+# On steady-state RO `p4` boot where `$STATE_DIR` is already a non-symlink `0700` directory,
+# skip redundant `mkdir`/`chmod` so zero writes occur before `p4 remount,rw`!
 STATE_DIR="${CPRX_ROOT}/var/lib/greenlight/carplay"
 if [ -L "${CPRX_ROOT}/var" ] || [ -L "${CPRX_ROOT}/var/lib" ] || [ -L "${CPRX_ROOT}/var/lib/greenlight" ] \
     || [ -L "$STATE_DIR" ] || { [ -e "$STATE_DIR" ] && [ ! -d "$STATE_DIR" ]; }; then
     cprxd_fatal "refusing symlinked or non-directory vaulted CarPlay dir: $STATE_DIR"
 fi
-if ! mkdir -p "$STATE_DIR"; then
-    cprxd_fatal "failed to create vaulted CarPlay dir: $STATE_DIR"
-fi
-if ! chmod 700 "$STATE_DIR"; then
-    cprxd_fatal "failed to chmod 700 vaulted CarPlay dir: $STATE_DIR"
+if ! _cprx_dir_is_0700 "$STATE_DIR"; then
+    if ! mkdir -p "$STATE_DIR"; then
+        cprxd_fatal "failed to create vaulted CarPlay dir: $STATE_DIR"
+    fi
+    if ! chmod 700 "$STATE_DIR"; then
+        cprxd_fatal "failed to chmod 700 vaulted CarPlay dir: $STATE_DIR"
+    fi
 fi
 if [ -L "$STATE_DIR/homekit.bin" ] || [ -L "$STATE_DIR/bt-last.txt" ] \
     || { [ -e "$STATE_DIR/homekit.bin" ] && [ ! -f "$STATE_DIR/homekit.bin" ]; } \
@@ -165,44 +289,49 @@ if [ -L "$STATE_DIR/homekit.bin" ] || [ -L "$STATE_DIR/bt-last.txt" ] \
     cprxd_fatal "refusing symlinked or non-regular state file inside $STATE_DIR"
 fi
 
-# One-way upgrade migration: if a pre-fix install left non-empty regular files in legacy
-# `/var/lib/mzd/cprxd` and the vaulted file is absent/empty, migrate atomically (`0600`).
-LEGACY_STATE_DIR="${CPRX_ROOT}/var/lib/mzd/cprxd"
-if [ -d "$LEGACY_STATE_DIR" ] && [ ! -L "$LEGACY_STATE_DIR" ]; then
-    if [ ! -s "$STATE_DIR/homekit.bin" ] \
-        && [ -f "$LEGACY_STATE_DIR/homekit.bin" ] \
-        && [ ! -L "$LEGACY_STATE_DIR/homekit.bin" ] \
-        && [ -s "$LEGACY_STATE_DIR/homekit.bin" ]; then
-        _mig_tmp="$STATE_DIR/homekit.bin.mig.$$"
-        if ( umask 077 && cp "$LEGACY_STATE_DIR/homekit.bin" "$_mig_tmp" && chmod 600 "$_mig_tmp" && mv -f "$_mig_tmp" "$STATE_DIR/homekit.bin" ); then
-            cprxd_log "CPRXD_VAULT_MIGRATE: migrated legacy homekit.bin -> $STATE_DIR/homekit.bin"
-        else
-            rm -f "$_mig_tmp" 2>/dev/null || true
-            cprxd_fatal "failed to migrate legacy homekit.bin into $STATE_DIR"
-        fi
-    fi
-    if [ ! -s "$STATE_DIR/bt-last.txt" ] \
-        && [ -f "$LEGACY_STATE_DIR/bt-last.txt" ] \
-        && [ ! -L "$LEGACY_STATE_DIR/bt-last.txt" ] \
-        && [ -s "$LEGACY_STATE_DIR/bt-last.txt" ]; then
-        _leg_bt=$(head -n 1 "$LEGACY_STATE_DIR/bt-last.txt" 2>/dev/null | tr -d '\r\n ')
-        if [ -n "$_leg_bt" ] && validate_bt_mac "$_leg_bt"; then
-            _bt_tmp="$STATE_DIR/bt-last.txt.mig.$$"
-            if ( umask 077 && printf '%s\n' "$_leg_bt" > "$_bt_tmp" && chmod 600 "$_bt_tmp" && mv -f "$_bt_tmp" "$STATE_DIR/bt-last.txt" ); then
-                cprxd_log "CPRXD_VAULT_MIGRATE: migrated legacy bt-last.txt -> $STATE_DIR/bt-last.txt"
+# One-way upgrade migration: ONLY inspect legacy `/var/lib/mzd/cprxd` when a vaulted file is
+# absent/empty (0 checks & 0 writes on steady-state paired boots!).
+if [ ! -s "$STATE_DIR/homekit.bin" ] || [ ! -s "$STATE_DIR/bt-last.txt" ]; then
+    LEGACY_STATE_DIR="${CPRX_ROOT}/var/lib/mzd/cprxd"
+    if [ -d "$LEGACY_STATE_DIR" ] && [ ! -L "$LEGACY_STATE_DIR" ]; then
+        if [ ! -s "$STATE_DIR/homekit.bin" ] \
+            && [ -f "$LEGACY_STATE_DIR/homekit.bin" ] \
+            && [ ! -L "$LEGACY_STATE_DIR/homekit.bin" ] \
+            && [ -s "$LEGACY_STATE_DIR/homekit.bin" ]; then
+            _mig_tmp="$STATE_DIR/homekit.bin.mig.$$"
+            if ( umask 077 && cp "$LEGACY_STATE_DIR/homekit.bin" "$_mig_tmp" && chmod 600 "$_mig_tmp" && mv -f "$_mig_tmp" "$STATE_DIR/homekit.bin" ); then
+                cprxd_log "CPRXD_VAULT_MIGRATE: migrated legacy homekit.bin -> $STATE_DIR/homekit.bin"
             else
-                rm -f "$_bt_tmp" 2>/dev/null || true
-                cprxd_log "CPRXD_WARN: failed to migrate legacy bt-last.txt into $STATE_DIR"
+                rm -f "$_mig_tmp" 2>/dev/null || true
+                cprxd_fatal "failed to migrate legacy homekit.bin into $STATE_DIR"
+            fi
+        fi
+        if [ ! -s "$STATE_DIR/bt-last.txt" ] \
+            && [ -f "$LEGACY_STATE_DIR/bt-last.txt" ] \
+            && [ ! -L "$LEGACY_STATE_DIR/bt-last.txt" ] \
+            && [ -s "$LEGACY_STATE_DIR/bt-last.txt" ]; then
+            IFS= read -r _leg_bt < "$LEGACY_STATE_DIR/bt-last.txt" 2>/dev/null || _leg_bt=""
+            case "$_leg_bt" in *[!0-9A-Za-z:]*) _leg_bt=$(_cprx_clean_line "$_leg_bt") ;; esac
+            _leg_bt="${_leg_bt#"${_leg_bt%%[! ]*}"}"
+            _leg_bt="${_leg_bt%"${_leg_bt##*[! ]}"}"
+            if [ -n "$_leg_bt" ] && _cprx_validate_mac "$_leg_bt"; then
+                _bt_tmp="$STATE_DIR/bt-last.txt.mig.$$"
+                if ( umask 077 && printf '%s\n' "$_leg_bt" > "$_bt_tmp" && chmod 600 "$_bt_tmp" && mv -f "$_bt_tmp" "$STATE_DIR/bt-last.txt" ); then
+                    cprxd_log "CPRXD_VAULT_MIGRATE: migrated legacy bt-last.txt -> $STATE_DIR/bt-last.txt"
+                else
+                    rm -f "$_bt_tmp" 2>/dev/null || true
+                    cprxd_log "CPRXD_WARN: failed to migrate legacy bt-last.txt into $STATE_DIR"
+                fi
             fi
         fi
     fi
 fi
 
-# Seed BT fast-reconnect cache in the vaulted CarPlay dir if absent.
+# Seed BT fast-reconnect cache in the vaulted CarPlay dir only if absent (0 writes on steady state!).
 BLUEZ_DIR="${CPRX_ROOT}/var/lib/bluetooth"
 if [ ! -s "$STATE_DIR/bt-last.txt" ]; then
-    last_bt=$(find_last_paired_bt_mac "" "$BLUEZ_DIR" 2>/dev/null || true)
-    if [ -n "$last_bt" ] && validate_bt_mac "$last_bt"; then
+    last_bt=$(_cprx_find_last_paired_bt_mac "$BLUEZ_DIR" 2>/dev/null || true)
+    if [ -n "$last_bt" ] && _cprx_validate_mac "$last_bt"; then
         _seed_tmp="$STATE_DIR/bt-last.txt.seed.$$"
         if ! ( umask 077 && printf '%s\n' "$last_bt" > "$_seed_tmp" && chmod 600 "$_seed_tmp" && mv -f "$_seed_tmp" "$STATE_DIR/bt-last.txt" ); then
             rm -f "$_seed_tmp" 2>/dev/null || true
@@ -211,15 +340,18 @@ if [ ! -s "$STATE_DIR/bt-last.txt" ]; then
     fi
 fi
 
-# Bounded <= 3.0 s wait for wlan0 MAC (10 ms poll)
+# Bounded <= 3.0 s wait for wlan0 MAC (10 ms poll; 0 forks on steady state!).
 WLAN_ADDR_PATH="${CPRX_ROOT}/sys/class/net/wlan0/address"
 WLAN_WAIT_TICKS="${CPRX_WLAN_WAIT_TICKS:-300}"
 cp_bssid=""
 b_i=0
 while [ "$b_i" -lt "$WLAN_WAIT_TICKS" ]; do
     if [ -r "$WLAN_ADDR_PATH" ]; then
-        cand_bssid=$(tr -d '\r\n ' < "$WLAN_ADDR_PATH" 2>/dev/null || true)
-        if [ -n "$cand_bssid" ] && validate_bt_mac "$cand_bssid"; then
+        IFS= read -r cand_bssid < "$WLAN_ADDR_PATH" 2>/dev/null || cand_bssid=""
+        case "$cand_bssid" in *[!0-9A-Za-z:]*) cand_bssid=$(_cprx_clean_line "$cand_bssid") ;; esac
+        cand_bssid="${cand_bssid#"${cand_bssid%%[! ]*}"}"
+        cand_bssid="${cand_bssid%"${cand_bssid##*[! ]}"}"
+        if [ -n "$cand_bssid" ] && _cprx_validate_mac "$cand_bssid"; then
             cp_bssid="$cand_bssid"
             break
         fi
@@ -228,8 +360,8 @@ while [ "$b_i" -lt "$WLAN_WAIT_TICKS" ]; do
     b_i=$((b_i + 1))
 done
 
-cp_bt_mac=$(find_expected_bt_adapter_mac "$BLUEZ_DIR" "$WLAN_ADDR_PATH" 2>/dev/null || true)
-validate_bt_mac "$cp_bt_mac" || cp_bt_mac=""
+cp_bt_mac=$(_cprx_find_bt_adapter_mac "$BLUEZ_DIR" "$WLAN_ADDR_PATH" 2>/dev/null || true)
+_cprx_validate_mac "$cp_bt_mac" || cp_bt_mac=""
 
 cp_channel="11"
 cp_channel_src="default"
@@ -240,13 +372,16 @@ if [ -n "${CPRX_WIFI_CH_WAIT_TICKS:-}" ]; then
 elif [ -n "${CPRX_WLAN_WAIT_TICKS:-}" ]; then
     WIFI_CH_WAIT_TICKS="$CPRX_WLAN_WAIT_TICKS"
 else
-    # Cover worst-case 2x 3 s WIFI_AUTO_CHANNEL scan retries before falling back.
+    # Cover worst-case 2x 3 s opt-in WIFI_AUTO_CHANNEL scan retries before falling back.
     WIFI_CH_WAIT_TICKS="700"
 fi
 ch_i=0
 while [ "$ch_i" -lt "$WIFI_CH_WAIT_TICKS" ]; do
     if [ -f "$WIFI_CH_PATH" ] && [ ! -L "$WIFI_CH_PATH" ] && [ -r "$WIFI_CH_PATH" ]; then
-        cand_ch=$(head -n 1 "$WIFI_CH_PATH" 2>/dev/null | tr -d '\r\n ')
+        IFS= read -r cand_ch < "$WIFI_CH_PATH" 2>/dev/null || cand_ch=""
+        case "$cand_ch" in *[!0-9]*) cand_ch=$(_cprx_clean_line "$cand_ch") ;; esac
+        cand_ch="${cand_ch#"${cand_ch%%[! ]*}"}"
+        cand_ch="${cand_ch%"${cand_ch##*[! ]}"}"
         case "$cand_ch" in
             1|6|11)
                 cp_channel="$cand_ch"
@@ -256,7 +391,15 @@ while [ "$ch_i" -lt "$WIFI_CH_WAIT_TICKS" ]; do
         esac
     fi
     if [ -f "$HOSTAPD_CONF_PATH" ] && [ ! -L "$HOSTAPD_CONF_PATH" ] && [ -r "$HOSTAPD_CONF_PATH" ]; then
-        cand_ch=$(awk -F= '/^channel=[0-9]+$/ { print $2; exit }' "$HOSTAPD_CONF_PATH" 2>/dev/null | tr -d '\r\n ')
+        cand_ch=""
+        while IFS= read -r _hln || [ -n "$_hln" ]; do
+            case "$_hln" in
+                channel=1|channel=6|channel=11)
+                    cand_ch="${_hln#channel=}"
+                    break
+                    ;;
+            esac
+        done < "$HOSTAPD_CONF_PATH" 2>/dev/null || true
         case "$cand_ch" in
             1|6|11)
                 cp_channel="$cand_ch"
@@ -269,11 +412,32 @@ while [ "$ch_i" -lt "$WIFI_CH_WAIT_TICKS" ]; do
     ch_i=$((ch_i + 1))
 done
 
-cp_psk=$(ensure_atomic_wifi_psk "${CPRX_ROOT}/run/mzd-init/wifi-psk" "" "${CPRX_ROOT}/run/mzd-init/wifi-psk.lock" 2>/dev/null || true)
+# Fast zero-fork read of pre-staged `/run/mzd-init/wifi-psk`; lazy fallback only if missing!
+cp_psk=""
+WIFI_PSK_PATH="${CPRX_ROOT}/run/mzd-init/wifi-psk"
+if [ -f "$WIFI_PSK_PATH" ] && [ ! -L "$WIFI_PSK_PATH" ] && [ -r "$WIFI_PSK_PATH" ]; then
+    IFS= read -r _cand_psk < "$WIFI_PSK_PATH" 2>/dev/null || _cand_psk=""
+    case "$_cand_psk" in *[!0-9A-Za-z_-]*) _cand_psk=$(_cprx_clean_line "$_cand_psk") ;; esac
+    if _cprx_validate_psk "$_cand_psk"; then
+        cp_psk="$_cand_psk"
+    fi
+fi
+if [ -z "$cp_psk" ]; then
+    for _psk_lib in "$INIT_DIR/lib-boot-fast.sh" "$INIT_DIR/lib-runtime.sh"; do
+        if [ -r "$_psk_lib" ] && [ ! -L "$_psk_lib" ]; then
+            # shellcheck source=bsp/mazda-gen1/init/lib-boot-fast.sh
+            . "$_psk_lib"
+            cp_psk=$(ensure_atomic_wifi_psk "$WIFI_PSK_PATH" "" "${CPRX_ROOT}/run/mzd-init/wifi-psk.lock" 2>/dev/null || true)
+            break
+        fi
+    done
+fi
+
 cp_ssid=""
 for ssid_file in "${CPRX_ROOT}/tmp/mzd-wifi-ssid" "${CPRX_ROOT}/etc/mzd/wifi-ssid"; do
     if [ -f "$ssid_file" ] && [ ! -L "$ssid_file" ] && [ -r "$ssid_file" ]; then
-        cand_ssid=$(head -n 1 "$ssid_file" 2>/dev/null | tr -d '\r\n')
+        IFS= read -r cand_ssid < "$ssid_file" 2>/dev/null || cand_ssid=""
+        case "$cand_ssid" in *[!0-9A-Za-z' '._-]*) cand_ssid=$(_cprx_clean_line "$cand_ssid") ;; esac
         if [ -n "$cand_ssid" ]; then
             cp_ssid="$cand_ssid"
             break

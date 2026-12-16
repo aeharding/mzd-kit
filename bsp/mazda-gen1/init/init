@@ -73,8 +73,22 @@ export MZD_GUEST_LOG_DIR=/tmp/mzd-guest-logs
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
 INIT_DIR=/etc/mzd/init
-# shellcheck source=bsp/mazda-gen1/init/lib-runtime.sh
-. "$INIT_DIR/lib-runtime.sh"
+# Wave 13A: source lean hot-boot subset (`lib-boot-fast.sh`) at T=0; lazy-source full
+# `lib-runtime.sh` only on non-Path-A boots, opt-in Wi-Fi auto-scan, or after `guest_warmed`.
+if [ -r "$INIT_DIR/lib-boot-fast.sh" ] && [ ! -L "$INIT_DIR/lib-boot-fast.sh" ]; then
+    # shellcheck source=bsp/mazda-gen1/init/lib-boot-fast.sh
+    . "$INIT_DIR/lib-boot-fast.sh"
+else
+    # shellcheck source=bsp/mazda-gen1/init/lib-runtime.sh
+    . "$INIT_DIR/lib-runtime.sh"
+fi
+
+ensure_full_runtime_lib() {
+    if [ "${_MZD_LIB_RUNTIME_LOADED:-0}" != "1" ] && [ -r "$INIT_DIR/lib-runtime.sh" ] && [ ! -L "$INIT_DIR/lib-runtime.sh" ]; then
+        # shellcheck source=bsp/mazda-gen1/init/lib-runtime.sh
+        . "$INIT_DIR/lib-runtime.sh"
+    fi
+}
 
 # Guarded sysfs/sysctl writer: checks `[ -w ]` BEFORE redirecting so BusyBox sh
 # never prints `can't create ...: nonexistent directory` on absent kernel knobs.
@@ -173,18 +187,37 @@ ensure_shared_wifi_psk() {
 # Idempotent declarative sidecar runner for composable `mzd-pack` `[[layers]]`
 # (e.g., opt-in `cprxd` layer installing `/etc/mzd/services.d/cprxd.sh`).
 # Layer-1 `mzd-kit-base` ships `/etc/mzd/services.d` empty and 100% projection-free.
+# Optional arg `$1`: nice level (`0` normal default, or `5` during early parallel radio boot
+# before `guest_warmed`, promoted back to `0` by `promote_early_radio_nice0`).
 launch_mzd_services() {
+    _lms_nice="${1:-0}"
     [ -d /etc/mzd/services.d ] || return 0
     for svc_hook in /etc/mzd/services.d/*.sh; do
         [ -f "$svc_hook" ] && [ ! -L "$svc_hook" ] && [ -x "$svc_hook" ] || continue
         svc_name=$(basename "$svc_hook" .sh)
         if mkdir "/run/mzd-init/svc-${svc_name}.lock" 2>/dev/null; then
-            # Keep declarative sidecars (e.g. cprxd 100 Hz touch HID/RTSP/BT) at normal priority.
-            MZD_INIT_DIR="$INIT_DIR" MZD_RUN_DIR=/run/mzd "$svc_hook" &
+            if [ "$_lms_nice" = "0" ]; then
+                # Keep declarative sidecars (e.g. cprxd 100 Hz touch HID/RTSP/BT) at normal priority.
+                MZD_INIT_DIR="$INIT_DIR" MZD_RUN_DIR=/run/mzd "$svc_hook" &
+            else
+                MZD_INIT_DIR="$INIT_DIR" MZD_RUN_DIR=/run/mzd run_at_nice "$_lms_nice" "$svc_hook" &
+            fi
             boot_stage "svc_${svc_name}_spawned"
         fi
     done
     return 0
+}
+
+# Promote early steady-state `nice +5` radio daemons (`hostapd`, `udhcpd`, `cprxd`) back to
+# normal `nice 0` immediately on `guest_warmed`.
+promote_early_radio_nice0() {
+    # shellcheck disable=SC2046
+    promote_pids_nice0 \
+        /run/mzd-init/hostapd.pid \
+        /run/mzd-init/udhcpd.pid \
+        /run/mzd-init/cprxd.pid \
+        /run/mzd-init/supervise-cprxd.pid \
+        $(pidof hostapd udhcpd cprxd 2>/dev/null || true)
 }
 
 boot_stage "init_start"
@@ -195,7 +228,11 @@ parse_cmdline /proc/cmdline
 # RO `p4:/mzd-boot/persist/init/wifi-channel` once persistence adopts) so cold boot performs ONE
 # single WL1285Q firmware upload (~750 ms vs ~3.2 s double-boot scan). Opt-in quiet-channel scan
 # remains available via `mzd.wifi_auto_channel=1`.
-MZD_WIFI_CHANNEL_MODE="fixed_default"
+if [ "${MZD_WIFI_CHANNEL_EXPLICIT:-0}" = "1" ]; then
+    MZD_WIFI_CHANNEL_MODE="cmdline_explicit"
+else
+    MZD_WIFI_CHANNEL_MODE="fixed_default"
+fi
 if [ "$MZD_WIFI_AUTO_CHANNEL" != "1" ]; then
     WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-11}"
     printf '%s\n' "$WIFI_INIT_CH" > /run/mzd-init/wifi-channel.tmp 2>/dev/null \
@@ -233,6 +270,7 @@ MZD_STAGE1_DEV_WAITED=0
 if [ -f /run/mzd-boot/p3-booted ] && [ ! -L /run/mzd-boot/p3-booted ]; then
     MZD_PATH_A_DEV=$(resolve_path_a_data_dev /dev/mmcblk0p4 2>/dev/null || true)
 else
+    ensure_full_runtime_lib
     # Resolve active Two-Stage writable OS/persist ext4 partition (`/dev/mmcblk0p4`, where `p3`
     # is strictly 16 MiB kernel-RO Stage 2). On Stage 1 (`#38`) cold boots, perform a bounded wait
     # (0 ms when already ready) so asynchronous `sdhci-esdhc-imx` eMMC probe finishes before
@@ -266,7 +304,10 @@ run_early_wdi_kicker /sys/class/gpio /run/mzd/healthy 1000000 0 500 &
 #        `MNT_READONLY`, with permanent per-car Wi-Fi PSK.
 MZD_P3_PERSIST_ACTIVE=0
 MZD_VAULT_PRESTAGED=0
+MZD_EARLY_RADIO=0
 if [ "$MZD_LIVE_USB_BOOT" = "1" ]; then
+    export MZD_LIVE_USB_BOOT
+    : > /run/mzd-init/live-usb-zero-write 2>/dev/null || true
     echo "MZD_LIVE_USB_ZERO_WRITE: RAM-only Try mode (skipping p4, boot1, and USB persistence)"
     ensure_shared_wifi_psk >/dev/null 2>&1 || true
     MZD_VAULT_PRESTAGED=1
@@ -288,8 +329,8 @@ elif is_path_a_p3_booted /run/mzd-boot && [ -n "$MZD_PATH_A_DEV" ] && [ -b "$MZD
         if [ "$MZD_WIFI_AUTO_CHANNEL" != "1" ] && [ "${MZD_WIFI_CHANNEL_EXPLICIT:-0}" != "1" ] \
             && [ -f /mnt/p3-persist/mzd-boot/persist/init/wifi-channel ] \
             && [ ! -L /mnt/p3-persist/mzd-boot/persist/init/wifi-channel ] \
-            && [ -f /run/mzd-init/wifi-channel ] && [ ! -L /run/mzd-init/wifi-channel ] && [ -r /run/mzd-init/wifi-channel ]; then
-            p3_wch=$(head -n 1 /run/mzd-init/wifi-channel 2>/dev/null | tr -d '\r\n ')
+            && [ -r /mnt/p3-persist/mzd-boot/persist/init/wifi-channel ]; then
+            p3_wch=$(head -n 1 /mnt/p3-persist/mzd-boot/persist/init/wifi-channel 2>/dev/null | tr -d '\r\n ')
             case "$p3_wch" in
                 1|6|11)
                     MZD_WIFI_CHANNEL="$p3_wch"
@@ -299,6 +340,9 @@ elif is_path_a_p3_booted /run/mzd-boot && [ -n "$MZD_PATH_A_DEV" ] && [ -b "$MZD
                         && mv -f /run/mzd-init/wifi-auto-channel.tmp /run/mzd-init/wifi-auto-channel 2>/dev/null || true
                     ;;
             esac
+        fi
+        if is_steady_state_paired_boot /var/lib/bluetooth /var/lib/greenlight/carplay "$MZD_LIVE_USB_BOOT"; then
+            MZD_EARLY_RADIO=1
         fi
         : > /run/mzd-init/persist-ready 2>/dev/null || true
     else
@@ -362,62 +406,24 @@ elif [ -x /bin/mzd-guest ] && [ ! -L /bin/mzd-guest ]; then
     boot_stage "mzd_guest_spawned"
 fi
 
-# 1a. Zero-I/O kernel tuning + uncontested Guest Frame-1 & `/run/mzd/guest-warmed` gate:
-#     Gives `mzdd` + `mzd-guest` 100% uncontested single-eMMC + 2-core CPU + CMA bandwidth through
-#     Frame 1 (`<= 1.2 s` max) PLUS bounded wait (`<= 1,100 ms` cap strictly on `reason=guest_ready`,
-#     aborting within `<= 25 ms` on `/run/mzd/reverse-early` for FMVSS 111, and 0 ms hold on
-#     cold-boot Reverse, `healthy`-only guests, or timeout!) until `/run/mzd/guest-warmed` is
-#     stamped — finishing deferred shaders/FBOs/VBOs strictly BEFORE `p4 remount,rw` & `mzd-vpu`!
+# 1a. Zero-I/O kernel tuning + reusable Wi-Fi AP bring-up helper + Wave 13A early steady-state
+#     RO radio launch (`MZD_EARLY_RADIO=1`):
+#     - On steady-state paired boots (non-symlink `homekit.bin` + `bt-last.txt` + bonded BlueZ
+#       `[LinkKey]`), immediately launch `hostapd` + `udhcpd` (with persisted `static_lease` +
+#       `notify_file` hook) AND direct-MGMT `cprxd` at `nice +5` in parallel with `mzd-guest`
+#       (`nice -5`), ZERO wait for `kodo_warmed`, `p4_rw_ready`, or `dbus`/`bluetoothd`!
+#     - On unpaired Boot #1 / Live-USB Try (`MZD_EARLY_RADIO=0`), radio stays strictly after
+#       the Frame-1 / `guest-warmed` gate + `p4-rw-ready` so fresh pairing writes cleanly to RW `p4`.
 ip link set lo up 2>/dev/null || true
 write_sysctl /proc/sys/kernel/printk "2 4 1 3"
 write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1
-if [ "$MZD_GUEST_LAUNCHED" -eq 1 ]; then
-    wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 1100000 /run/mzd/guest-warmed || true
-fi
 
-# 2. Unpack & scrub pre-staged Stage-1 RAM vault (0x37ff2000) if handed off by carrier (0 ms no-op on Path A).
-if [ "$MZD_VAULT_PRESTAGED" -eq 0 ] && [ -x /bin/mzd-carrier ] && [ -c /dev/mem ]; then
-    vault_out=$(/bin/mzd-carrier vault-unpack --phys 0x37ff2000 --scrub --run-dir /run/mzd-init 2>/tmp/vault-unpack.log || true)
-    case "$vault_out" in
-        *VAULT_UNPACKED*) MZD_VAULT_PRESTAGED=1 ;;
-    esac
-    if [ -f /run/mzd-init/vault-unpacked ] && [ ! -L /run/mzd-init/vault-unpacked ]; then
-        MZD_VAULT_PRESTAGED=1
-    fi
-    if [ "$MZD_VAULT_PRESTAGED" -eq 1 ]; then
-        boot_stage "vault_unpacked"
-        echo "MZD_VAULT_PRESTAGED_OK: phys=0x37ff2000"
-        if [ -z "$MZD_TZ_CMDLINE" ] && [ -f /run/mzd-init/timezone ] && [ ! -L /run/mzd-init/timezone ] && [ -r /run/mzd-init/timezone ]; then
-            vault_tz=$(head -n 1 /run/mzd-init/timezone 2>/dev/null | tr -d '\r\n ')
-            if validate_posix_tz "$vault_tz" && [ "$vault_tz" != "$TZ" ]; then
-                TZ="$vault_tz"
-                export TZ
-                printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
-                echo "TZ_UPDATED_FROM_VAULT: tz=$TZ"
-            fi
-        fi
-    fi
-fi
-
-# 3. Mount debugfs (in-RAM pseudo-FS, <0.5 ms, strictly after `guest_warmed` so `wlcore/sleep_auth`
-#    is always writable before `hostapd` starts!) and launch RO radio/D-Bus bring-up IMMEDIATELY
-#    BEFORE staggered `p4 remount,rw`!
-#    `dbus-daemon`, `hostapd` + `udhcpd` (single WL1285Q firmware boot on saved/default Ch 11), and
-#    `mzd-carrier bt-addr` (TI UART4 `.bts` firmware) are 100% READ-ONLY (~1.5 MiB total); starting
-#    them first lets them fault into RAM in <100 ms and run their ~300-750 ms UART4 + SDIO hardware
-#    firmware uploads IN PARALLEL with Toshiba MMC04G's ~1.06 s cold-write FTL stall during `p4`
-#    `remount,rw` (staggered 150 ms below), saving ~1.4 s while keeping `wait_for_p4_rw_ready`
-#    strictly before `bluetoothd` and `cprxd` (zero `-EROFS` risk)!
-mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
-launch_dbus
-
-# 4. Parallel Wireless AP + BlueZ + CarPlay Bring-Up (ZERO /dev/sda2 wait!)
-#    Default path (`MZD_WIFI_AUTO_CHANNEL=0`) launches `hostapd` directly on the persisted/default
-#    channel (Ch 11 off Apple 2.4 GHz AWDL social Ch 6) with ONE single WL1285Q firmware upload
-#    (~750 ms vs ~3.2 s double-boot scan). Explicit opt-in quiet-channel scan (`mzd.wifi_auto_channel=1`)
-#    scans 2.4 GHz before persist-ready wait preferring Ch 11 -> Ch 1 -> Ch 6.
-# 4a. Wi-Fi AP bring-up (persisted/default Ch 11, opt-in quiet-channel scan) + udhcpd
-(
+# Idempotent Wi-Fi AP + udhcpd bring-up (default persisted/Ch 11 single WL1285Q firmware upload,
+# opt-in quiet-channel scan via `mzd.wifi_auto_channel=1`, IPv6 nodad before UP/hostapd, static_lease
+# + notify_file lease-sync hook). Optional arg `$1`: nice level (`0` normal, `5` early parallel).
+start_wifi_ap_stack() {
+    _wap_nice="${1:-0}"
+    mkdir /run/mzd-init/wifi-ap.lock 2>/dev/null || return 0
     i=0
     while [ "$i" -lt 500 ]; do
         [ -d /sys/class/net/wlan0 ] && break
@@ -436,6 +442,7 @@ launch_dbus
         esac
         WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=${WIFI_CH} mode=${MZD_WIFI_CHANNEL_MODE:-fixed_default} elapsed_ms=0"
         if [ "$MZD_WIFI_AUTO_CHANNEL" = "1" ]; then
+            ensure_full_runtime_lib
             # Opt-in 2.4 GHz pre-hostapd quiet-channel scan (overlaps persist-ready wait, prefers 11 -> 1 -> 6).
             scan_t0=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0)
             if [ -x /usr/bin/iw ]; then
@@ -510,10 +517,10 @@ launch_dbus
             fi
             WIFI_PSK=$(ensure_shared_wifi_psk || true)
 
-            # Prepare runtime udhcpd.conf with persisted static_lease entries BEFORE hostapd starts
-            # so udhcpd listens on wlan0:67 immediately (INIT-REBOOT -> <5 ms DHCP ACK!).
+            # Prepare runtime udhcpd.conf with persisted static_lease entries + notify_file lease
+            # persistence hook BEFORE hostapd starts (INIT-REBOOT -> ~30 ms DHCP ACK!).
             UDHCPD_CONF="/etc/udhcpd.conf"
-            if generate_udhcpd_conf /tmp/udhcpd.conf /var/lib/greenlight/carplay/dhcp-leases.txt /etc/udhcpd.conf; then
+            if generate_udhcpd_conf /tmp/udhcpd.conf /var/lib/greenlight/carplay/dhcp-leases.txt /etc/udhcpd.conf 8 "$INIT_DIR/udhcpd-lease-sync.sh"; then
                 UDHCPD_CONF="/tmp/udhcpd.conf"
             fi
 
@@ -619,21 +626,21 @@ HEOF
                 done
                 # Re-assert wlan0 IPv6 nodad (`dad_transmits=0`) strictly before hostapd raises wlan0 IFF_UP!
                 configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
-                # Run hostapd at normal nice 0 (matching cprxd; mzd-guest stays nice -5) so WPA2 4-way
-                # handshakes never starve behind nice +10 batch jobs.
+                # Launch hostapd (`nice +5` during early parallel boot -> promoted to `nice 0` at `guest_warmed`,
+                # or `nice 0` directly post-`guest_warmed` so WPA2 4-way handshakes never starve!).
                 if [ "$MZD_VERBOSE" = "1" ]; then
-                    /usr/sbin/hostapd -B -t /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+                    run_at_nice "$_wap_nice" /usr/sbin/hostapd -B -P /run/mzd-init/hostapd.pid -t /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
                 else
-                    /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+                    run_at_nice "$_wap_nice" /usr/sbin/hostapd -B -P /run/mzd-init/hostapd.pid /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
                 fi
             fi
             ip addr replace 192.168.100.1/24 dev wlan0 2>/dev/null || ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
             UDHCPD_ARP_OPT=$(udhcpd_fast_args /bin/udhcpd 2>/dev/null || true)
             if [ -n "$UDHCPD_ARP_OPT" ]; then
                 # shellcheck disable=SC2086
-                /bin/udhcpd $UDHCPD_ARP_OPT "$UDHCPD_CONF" >/tmp/udhcpd.log 2>&1 || true
+                run_at_nice "$_wap_nice" /bin/udhcpd $UDHCPD_ARP_OPT "$UDHCPD_CONF" >/tmp/udhcpd.log 2>&1 || true
             else
-                /bin/udhcpd "$UDHCPD_CONF" >/tmp/udhcpd.log 2>&1 || true
+                run_at_nice "$_wap_nice" /bin/udhcpd "$UDHCPD_CONF" >/tmp/udhcpd.log 2>&1 || true
             fi
             [ -x /usr/bin/iw ] && /usr/bin/iw dev wlan0 set power_save off 2>/dev/null || true
             for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
@@ -654,31 +661,108 @@ HEOF
             apply_irq_affinity
         fi
     fi
-) &
+}
 
-# 4b. Deterministic cold-boot WL1285Q BD_ADDR + BlueZ daemon + immediate CarPlay launch (ZERO PID_CAM / VPU wait!)
+# 1b. Wave 13A Early Direct-MGMT Steady-State RO Radio Launch (`MZD_EARLY_RADIO=1`):
+#     Mount debugfs (<0.5 ms so `wlcore/sleep_auth` is writable before `hostapd`) and launch
+#     `hostapd`+`udhcpd` AND `sync_bt_public_addr` + `cprxd` (`nice +5`, strictly below `mzd-guest`
+#     `nice -5`) IMMEDIATELY in parallel with Home EGL bring-up — ZERO wait for `guest_warmed`,
+#     `p4_rw_ready`, or `dbus-daemon`/`bluetoothd`!
+if [ "$MZD_EARLY_RADIO" -eq 1 ]; then
+    mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+    boot_stage "early_radio_spawned"
+    start_wifi_ap_stack 5 &
+    (
+        # 2 ms `changed=false` no-op once Stage 1 injects `local-bd-address`; full fallback on
+        # older Stage 1 so `hci0` always holds Mazda's paired BD_ADDR before `cprxd` pages!
+        sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
+        launch_mzd_services 5
+    ) &
+fi
+
+# 1c. Uncontested Guest Frame-1 & `/run/mzd/guest-warmed` gate (`<= 1.2 s` Frame 1 + bounded
+#     `<= 1,100 ms` warm hold, aborting within `<= 25 ms` on `/run/mzd/reverse-early` for FMVSS 111)
+#     strictly BEFORE `p4 remount,rw`, `mzd-vpu`, and `dbus`/`bluetoothd`!
+if [ "$MZD_GUEST_LAUNCHED" -eq 1 ]; then
+    wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 1100000 /run/mzd/guest-warmed || true
+fi
+
+# Promote early `nice +5` radio daemons (and all worker threads) immediately to normal `nice 0`
+# on `guest_warmed`, with +300 ms / +1000 ms follow-ups in case `hostapd` or `cprxd` finished
+# `exec`ing or spawning worker threads right after `guest_warmed`.
+if [ "$MZD_EARLY_RADIO" -eq 1 ]; then
+    promote_early_radio_nice0
+    ( usleep 300000 2>/dev/null || true; promote_early_radio_nice0; usleep 700000 2>/dev/null || true; promote_early_radio_nice0 ) &
+fi
+
+# Lazy-load deferred/Step-5 helpers from full `lib-runtime.sh` strictly AFTER `guest_warmed`.
+ensure_full_runtime_lib
+
+# 2. Unpack & scrub pre-staged Stage-1 RAM vault (0x37ff2000) if handed off by carrier (0 ms no-op on Path A).
+if [ "$MZD_VAULT_PRESTAGED" -eq 0 ] && [ -x /bin/mzd-carrier ] && [ -c /dev/mem ]; then
+    vault_out=$(/bin/mzd-carrier vault-unpack --phys 0x37ff2000 --scrub --run-dir /run/mzd-init 2>/tmp/vault-unpack.log || true)
+    case "$vault_out" in
+        *VAULT_UNPACKED*) MZD_VAULT_PRESTAGED=1 ;;
+    esac
+    if [ -f /run/mzd-init/vault-unpacked ] && [ ! -L /run/mzd-init/vault-unpacked ]; then
+        MZD_VAULT_PRESTAGED=1
+    fi
+    if [ "$MZD_VAULT_PRESTAGED" -eq 1 ]; then
+        boot_stage "vault_unpacked"
+        echo "MZD_VAULT_PRESTAGED_OK: phys=0x37ff2000"
+        if [ -z "$MZD_TZ_CMDLINE" ] && [ -f /run/mzd-init/timezone ] && [ ! -L /run/mzd-init/timezone ] && [ -r /run/mzd-init/timezone ]; then
+            vault_tz=$(head -n 1 /run/mzd-init/timezone 2>/dev/null | tr -d '\r\n ')
+            if validate_posix_tz "$vault_tz" && [ "$vault_tz" != "$TZ" ]; then
+                TZ="$vault_tz"
+                export TZ
+                printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
+                echo "TZ_UPDATED_FROM_VAULT: tz=$TZ"
+            fi
+        fi
+    fi
+fi
+
+# 3-4b. Wireless AP + BlueZ + Sidecar Bring-Up:
+#       - Unpaired Boot #1 / Live-USB Try (`MZD_EARLY_RADIO=0`): mount debugfs, launch RO `dbus`,
+#         `hostapd`+`udhcpd`, and `bt-addr` BEFORE 150 ms-staggered `p4 remount,rw`, then gate
+#         `bluetoothd` + `cprxd` strictly behind `p4-rw-ready`.
+#       - Steady-state paired boot (`MZD_EARLY_RADIO=1`): Wi-Fi AP + direct-MGMT `cprxd` are
+#         already live (and just promoted to `nice 0`); defer `dbus-daemon` + `bluetoothd` strictly
+#         behind `p4-rw-ready` (0 RO-BlueZ risk!) and flush any early RO DHCP lease!
+if [ "$MZD_EARLY_RADIO" -eq 0 ]; then
+    mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+    launch_dbus
+    start_wifi_ap_stack 0 &
+fi
+
 (
-    if [ "$MZD_VAULT_PRESTAGED" -eq 0 ]; then
-        i=0
-        while [ "$i" -lt 800 ]; do
-            [ -f /run/mzd-init/persist-ready ] && break
-            usleep 10000
-            i=$((i + 1))
-        done
+    if [ "$MZD_EARLY_RADIO" -eq 0 ]; then
+        if [ "$MZD_VAULT_PRESTAGED" -eq 0 ]; then
+            i=0
+            while [ "$i" -lt 800 ]; do
+                [ -f /run/mzd-init/persist-ready ] && break
+                usleep 10000
+                i=$((i + 1))
+            done
+        fi
+        launch_dbus
+        # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / #47 / #50):
+        # Runs RO before staggered `p4 remount,rw` so TI UART4 `.bts` upload overlaps with eMMC FTL!
+        sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
     fi
 
-    launch_dbus
-
-    # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / #47 / #50):
-    # Native mzd-carrier bt-addr handles absent hci0, HCI_UNCONFIGURED serdev,
-    # and HCI_AUTO_OFF so WL1285Q adopts Mazda's paired BD_ADDR BEFORE bluetoothd starts.
-    # Runs RO before staggered `p4 remount,rw` so TI UART4 `.bts` firmware upload overlaps with eMMC FTL!
-    sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
-
     # Ensure Path A ext4 persistence (`/var/lib/bluetooth` + `/var/lib/greenlight/carplay`) is
-    # RW before launching `bluetoothd` and declarative sidecar services (`cprxd.sh`).
+    # RW before launching `bluetoothd` (and `cprxd` on unpaired Boot #1) and before persisting leases!
     if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ]; then
         wait_for_p4_rw_ready /run/mzd-init/p4-rw-ready 800 || true
+    fi
+
+    # Flush any DHCP lease granted while `p4` was RO into `/var/lib/greenlight/carplay/dhcp-leases.txt`
+    # (0 eMMC writes on steady-state boots where `dhcp-leases.txt` is already identical!).
+    trigger_udhcpd_lease_sync /run/mzd-init/udhcpd.pid /var/lib/misc/udhcpd.leases "$INIT_DIR/udhcpd-lease-sync.sh" /var/lib/greenlight/carplay/dhcp-leases.txt
+
+    if [ "$MZD_EARLY_RADIO" -eq 1 ]; then
+        launch_dbus
     fi
 
     if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
@@ -690,14 +774,22 @@ HEOF
                 i=$((i + 1))
             done
         fi
-        # Run bluetoothd at normal nice 0 (matching cprxd; mzd-guest stays nice -5) so BT iAP2
-        # auth and post-creds ACL detach never starve behind nice +10 batch jobs.
+        # Run bluetoothd at normal nice 0 (matching cprxd; mzd-guest stays nice -5) so BT pairing,
+        # Settings UI, and Profile1 fallback never starve behind nice +10 batch jobs.
         /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
         boot_stage "bt_ready"
     fi
 
-    # Launch declarative opt-in sidecar services staged by composable `mzd-pack` layers
+    # Launch declarative opt-in sidecar services (idempotent lock: no-op if already launched early!)
     launch_mzd_services
+
+    # Follow-up lease flush 10 s after `p4-rw-ready` so first-boot iPhone DHCP leases persist cleanly.
+    if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]; then
+        (
+            sleep 10
+            trigger_udhcpd_lease_sync /run/mzd-init/udhcpd.pid /var/lib/misc/udhcpd.leases "$INIT_DIR/udhcpd-lease-sync.sh" /var/lib/greenlight/carplay/dhcp-leases.txt
+        ) &
+    fi
 ) &
 
 # 4c. Staggered background `p4` RO -> RW promotion (`150 ms` delay after RO radio bring-up above!):
