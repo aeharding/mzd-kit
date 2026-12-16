@@ -7,8 +7,8 @@
 # Zero `lib-runtime.sh` sourcing, zero `awk` forks, zero `hwclock`/`debugfs`/`ip link`:
 #   1. Mounts `/proc`, `/sys`, `/dev`, `/run` (tmpfs).
 #   2. Parses `mzd_boot.slot={a|b}` & `mzd_boot.stage1_ver=` from `/proc/cmdline`.
-#   3. Waits for `/dev/mmcblk0p4` at 5 ms cadence (0 ms when already ready; `p3` fallback ONLY
-#      if `/sys/block/mmcblk0/mmcblk0p4` is absent after 100 ms grace).
+#   3. Waits strictly for `/dev/mmcblk0p4` at 5 ms cadence (0 ms when already ready; never falls
+#      back to 16 MiB kernel-RO Stage 2 `/dev/mmcblk0p3`).
 #   4. Mounts the OS/persist partition ONCE strictly READ-ONLY at `/run/mzd-boot/p4-root`
 #      (`ro,noatime,nodiratime,nosuid,nodev` — 0 eMMC writes, ~15 ms on clean ACC-OFF!),
 #      bind-mounts `slots/<slot>/rootfs` strictly READ-ONLY (`MNT_READONLY`) onto `/newroot`,
@@ -22,8 +22,6 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 S1_TEST_MODE="${MZD_SLOT_INIT_TEST_MODE:-0}"
 S1_PROC_CMDLINE="${MZD_SLOT_PROC_CMDLINE:-/proc/cmdline}"
 S1_P4_DEV="${MZD_SLOT_P4_DEV:-/dev/mmcblk0p4}"
-S1_P3_DEV="${MZD_SLOT_P3_DEV:-/dev/mmcblk0p3}"
-S1_SYS_MMC0="${MZD_SLOT_SYS_MMC0:-/sys/block/mmcblk0}"
 S1_RUN_BOOT="${MZD_SLOT_RUN_BOOT:-/run/mzd-boot}"
 S1_P4_MNT="${MZD_SLOT_P4_MNT:-${S1_RUN_BOOT}/p4-root}"
 
@@ -103,30 +101,17 @@ if [ -r "$S1_PROC_CMDLINE" ]; then
 fi
 [ -n "$S1_SLOT" ] || S1_SLOT="a"
 
-# 0 ms fast-path when p4 is already enumerated; else 5 ms poll up to 3 s (with p3 grace).
+# 0 ms fast-path when p4 is already enumerated; else 5 ms poll up to 3 s (strictly p4-only).
 S1_DATA_DEV=""
 if _slot_dev_ready "$S1_P4_DEV"; then
     S1_DATA_DEV="$S1_P4_DEV"
 else
     _t=0
-    _p3_ticks=0
     _max_ticks="${MZD_SLOT_WAIT_TICKS:-600}"
-    _grace_ticks="${MZD_SLOT_P3_GRACE_TICKS:-20}"
     while [ "$_t" -lt "$_max_ticks" ]; do
         if _slot_dev_ready "$S1_P4_DEV"; then
             S1_DATA_DEV="$S1_P4_DEV"
             break
-        fi
-        if _slot_dev_ready "$S1_P3_DEV"; then
-            if [ -e "${S1_SYS_MMC0}/mmcblk0p4" ]; then
-                _p3_ticks=0
-            else
-                _p3_ticks=$((_p3_ticks + 1))
-                if [ "$_p3_ticks" -ge "$_grace_ticks" ]; then
-                    S1_DATA_DEV="$S1_P3_DEV"
-                    break
-                fi
-            fi
         fi
         if [ "$_t" -eq 200 ] && [ "$S1_TEST_MODE" != "1" ]; then
             _slot_pulse_wdi_once

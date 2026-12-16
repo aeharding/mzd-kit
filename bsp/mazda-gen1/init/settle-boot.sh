@@ -104,7 +104,7 @@ if [ "$DIR_MODE" -eq 0 ] && [ "$LOCKED_MOUNT_MODE" -eq 0 ]; then
     fi
 fi
 
-PATH_A_DEV=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '%s\n' "${MZD_P3_DEV:-/dev/mmcblk0p3}")
+PATH_A_DEV=$(resolve_path_a_data_dev /dev/mmcblk0p4 2>/dev/null || printf '%s\n' "${MZD_P3_DEV:-/dev/mmcblk0p4}")
 PATH_A_SETTLED=0
 # On Two-Stage (`#37 + #38`) cars, `MZB1` on `/dev/mmcblk0boot1` is the single mutable
 # boot-control authority: skip legacy `boot-state settle` when `MZB1` settled (`MZB1_SETTLE_RC=0`)

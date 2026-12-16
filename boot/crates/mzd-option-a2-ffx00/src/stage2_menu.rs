@@ -894,6 +894,27 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                 }
             };
         }
+        CmuStorageState::LegacyThreePartInstalled => {
+            let code = "CMU-LEG-01";
+            eprintln!(
+                "STAGE2_STORAGE_REFUSED: code={code} reason=legacy 3-partition Split-TOOB layout is retired; restore factory Mazda Connect with a legacy recovery build before reinstalling Two-Stage"
+            );
+            let mut refusal_state = MenuState::new_error(
+                &cfg.version,
+                ErrorScreenKind::UnsupportedStorage { code },
+                false,
+            );
+            let res =
+                hw.run_menu_step(&mut refusal_state, InitialScreen::Menu, true, None, store)?;
+            return match res.action {
+                MenuAction::Preempted => Ok(Stage2ExitReason::Preempted),
+                MenuAction::Dismiss => Ok(Stage2ExitReason::Dismissed),
+                _ => {
+                    hw.reboot_system()?;
+                    Ok(Stage2ExitReason::UnsupportedStorageRefused { code })
+                }
+            };
+        }
         CmuStorageState::IncompleteRecovery { ref detail } => {
             println!("STAGE2_STORAGE_CLASS: IncompleteRecovery detail={detail}");
         }
@@ -1116,13 +1137,11 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
     }
 }
 
-/// Pure helper selecting the active OS data block device on Stock `3.0.35`:
-/// prefers `mmcblk0p4` (two-stage 4-partition layout) over legacy `mmcblk0p3` when `p4` exists.
-pub fn select_stage2_os_data_dev(p4_exists: bool, p3_exists: bool) -> Option<&'static str> {
+/// Pure helper selecting the active Two-Stage OS data block device on Stock `3.0.35`
+/// (strictly `mmcblk0p4`; legacy 3-partition `p3`-as-OS-data is retired).
+pub fn select_stage2_os_data_dev(p4_exists: bool) -> Option<&'static str> {
     if p4_exists {
         Some("/dev/mmcblk0p4")
-    } else if p3_exists {
-        Some("/dev/mmcblk0p3")
     } else {
         None
     }
@@ -1310,9 +1329,8 @@ pub mod linux_stage2 {
     use crate::WriteSafetyAuth;
     use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind, FbProgressSpec};
     use crate::path_a::{
-        MzdBootPayloadSpec, PathAInstallOptions, PathAUninstallOptions, SlotOsInstallSpec,
-        TwoStagePayloadSpec, TwoStageSwapOptions, execute_path_a_ab_swap,
-        execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
+        PathAInstallOptions, PathAUninstallOptions, SlotOsInstallSpec, TwoStagePayloadSpec,
+        TwoStageSwapOptions, execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
         execute_two_stage_ab_swap, p3_stage2_overlay_matches_sha256,
     };
     use crate::pid1_helper::linux_sys::{
@@ -1333,7 +1351,6 @@ pub mod linux_stage2 {
     };
     use mzd_boot_layout::{
         DiskGeometry, SECTOR_SIZE as LAYOUT_SECTOR_SIZE, ShrinkPolicy, parse_factory_mbr_sector,
-        plan_install,
     };
     use mzd_boot_menu::fbdev::Fb0Display;
     use mzd_boot_menu::hw_linux::{
@@ -1685,16 +1702,13 @@ pub mod linux_stage2 {
                     };
                 }
             };
-            let orig_initramfs_path = bundle
-                .mzd_boot_initramfs_path
-                .as_ref()
-                .or(bundle.initramfs_path.as_ref());
-            if bundle.two_stage.is_none() && orig_initramfs_path.is_none() {
+            let Some(ref ts_bundle) = bundle.two_stage else {
                 return Stage2ActionOutcome::Failed {
-                    err: "USB OS bundle missing initramfs payload".to_string(),
+                    err: "USB OS bundle missing required Two-Stage bootloader payloads (stage1_bin + stage2_overlay)"
+                        .to_string(),
                     recovery_in_progress: false,
                 };
-            }
+            };
 
             let single_stick = usb_dev.is_some_and(|u| u == scratch_dev_path.as_path());
             // Find the RO mount root so single-stick installs can remap kernel/initramfs onto RW mount.
@@ -1809,15 +1823,9 @@ pub mod linux_stage2 {
                     let (_files, used_p1_bytes) =
                         measure_dir_tree(&self.paths.p1_dir).map_err(|e| e.to_string())?;
                     let policy = ShrinkPolicy::default();
-                    if bundle.two_stage.is_some() {
-                        plan_two_stage_install(&factory_mbr, used_p1_bytes.max(4096), &policy)
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    } else {
-                        plan_install(&factory_mbr, used_p1_bytes.max(4096), &policy)
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    }
+                    plan_two_stage_install(&factory_mbr, used_p1_bytes.max(4096), &policy)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
                 })();
                 if let Err(err) = upfront_p1_plan_res {
                     umount_path(&p1_str);
@@ -1859,56 +1867,50 @@ pub mod linux_stage2 {
             let effective_bundle_root = remap(&bundle.bundle_dir);
             let kernel_path = remap(&bundle.kernel_path);
             let dtb_path = remap(&bundle.dtb_path);
-            let initramfs_path = orig_initramfs_path.map(|p| remap(p));
 
-            let two_stage_spec = match bundle.two_stage {
-                Some(ref ts) => {
-                    let s1_sha = match Digest::from_hex(&ts.stage1_bin_sha256) {
-                        Ok(d) => Some(d),
-                        Err(e) => {
-                            if p1_mounted_ro_upfront {
-                                umount_path(&p1_str);
-                            }
-                            umount_path(&scratch_str);
-                            let _ = vip_guard.stop_and_join();
-                            return Stage2ActionOutcome::Failed {
-                                err: format!("invalid stage1_bin SHA-256: {e}"),
-                                recovery_in_progress: false,
-                            };
-                        }
+            let s1_sha = match Digest::from_hex(&ts_bundle.stage1_bin_sha256) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    if p1_mounted_ro_upfront {
+                        umount_path(&p1_str);
+                    }
+                    umount_path(&scratch_str);
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: format!("invalid stage1_bin SHA-256: {e}"),
+                        recovery_in_progress: false,
                     };
-                    let ov_sha = match Digest::from_hex(&ts.stage2_overlay_sha256) {
-                        Ok(d) => Some(d),
-                        Err(e) => {
-                            if p1_mounted_ro_upfront {
-                                umount_path(&p1_str);
-                            }
-                            umount_path(&scratch_str);
-                            let _ = vip_guard.stop_and_join();
-                            return Stage2ActionOutcome::Failed {
-                                err: format!("invalid stage2_overlay SHA-256: {e}"),
-                                recovery_in_progress: false,
-                            };
-                        }
-                    };
-                    let slot_ir = ts
-                        .slot_initramfs_path
-                        .as_deref()
-                        .or(bundle.initramfs_path.as_deref())
-                        .map(&remap);
-                    Some(TwoStagePayloadSpec {
-                        stage1_bin_path: remap(&ts.stage1_bin_path),
-                        expected_stage1_sha256: s1_sha,
-                        stage2_overlay_path: remap(&ts.stage2_overlay_path),
-                        expected_stage2_overlay_sha256: ov_sha,
-                        slot_kernel_path: kernel_path.clone(),
-                        slot_dtb_path: dtb_path,
-                        slot_initramfs_path: slot_ir,
-                        slot_cmdline: bundle.cmdline.clone(),
-                        expected_stock_sha256: self.paths.expected_stock_sha256,
-                    })
                 }
-                None => None,
+            };
+            let ov_sha = match Digest::from_hex(&ts_bundle.stage2_overlay_sha256) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    if p1_mounted_ro_upfront {
+                        umount_path(&p1_str);
+                    }
+                    umount_path(&scratch_str);
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: format!("invalid stage2_overlay SHA-256: {e}"),
+                        recovery_in_progress: false,
+                    };
+                }
+            };
+            let slot_ir = ts_bundle
+                .slot_initramfs_path
+                .as_deref()
+                .or(bundle.initramfs_path.as_deref())
+                .map(&remap);
+            let two_stage_spec = TwoStagePayloadSpec {
+                stage1_bin_path: remap(&ts_bundle.stage1_bin_path),
+                expected_stage1_sha256: s1_sha,
+                stage2_overlay_path: remap(&ts_bundle.stage2_overlay_path),
+                expected_stage2_overlay_sha256: ov_sha,
+                slot_kernel_path: kernel_path,
+                slot_dtb_path: dtb_path,
+                slot_initramfs_path: slot_ir,
+                slot_cmdline: bundle.cmdline.clone(),
+                expected_stock_sha256: self.paths.expected_stock_sha256,
             };
 
             let rootfs_source = match resolve_bundle_rootfs_source(
@@ -2015,7 +2017,7 @@ pub mod linux_stage2 {
                         recovery_in_progress: true,
                     };
                 }
-                if two_stage_spec.is_some() && self.paths.data_dir != self.paths.p3_dir {
+                if self.paths.data_dir != self.paths.p3_dir {
                     if !wait_block_dev(
                         Path::new("/dev/mmcblk0p4"),
                         "/sys/block/mmcblk0/mmcblk0p4/dev",
@@ -2051,11 +2053,7 @@ pub mod linux_stage2 {
                 }
             }
 
-            let p4_mount_opt = if two_stage_spec.is_some() {
-                Some(self.paths.data_dir.clone())
-            } else {
-                None
-            };
+            let p4_mount_opt = Some(self.paths.data_dir.clone());
             let mut fb_prog = self.ensure_fb0_presenter();
             let mut ops = Pid1PathAOps::new(
                 scratch_dev_path.clone(),
@@ -2088,15 +2086,6 @@ pub mod linux_stage2 {
                     kexec_dtb: None,
                     kexec_initramfs: None,
                     cmdline: bundle.cmdline.clone(),
-                },
-                mzd_boot_payload: MzdBootPayloadSpec {
-                    kernel_zimage_dtb: kernel_path,
-                    initramfs_cpio: initramfs_path.unwrap_or_default(),
-                    cmdline: bundle
-                        .cmdline
-                        .clone()
-                        .unwrap_or_else(|| crate::DEFAULT_LINUX7_CMDLINE.to_string()),
-                    expected_stock_sha256: self.paths.expected_stock_sha256,
                 },
                 two_stage: two_stage_spec,
                 stop_after_stage_for_test: None,
@@ -2191,165 +2180,167 @@ pub mod linux_stage2 {
                 cmdline: bundle.cmdline.clone(),
             };
 
-            let res = if store.has_valid_mzb1() {
-                let Some(ref boot1_path) = self.paths.boot1_path else {
-                    self.reclaim_fb0_presenter(fb_prog);
-                    self.active_usb_guard = None;
-                    let _ = vip_guard.stop_and_join();
-                    return Stage2ActionOutcome::Failed {
-                        err: "Two-Stage A/B swap requires /dev/mmcblk0boot1".to_string(),
-                        recovery_in_progress: false,
-                    };
+            if !store.has_valid_mzb1() {
+                self.reclaim_fb0_presenter(fb_prog);
+                self.active_usb_guard = None;
+                let _ = vip_guard.stop_and_join();
+                return Stage2ActionOutcome::Failed {
+                    err: "Two-Stage A/B swap requires valid MZB1 state on /dev/mmcblk0boot1"
+                        .to_string(),
+                    recovery_in_progress: false,
                 };
-                let (s1_path, s1_sha, ov_path, ov_sha, slot_ir) = match bundle.two_stage {
-                    Some(ref ts) => {
-                        let s1_d = match Digest::from_hex(&ts.stage1_bin_sha256) {
-                            Ok(d) => Some(d),
-                            Err(e) => {
-                                self.reclaim_fb0_presenter(fb_prog);
-                                self.active_usb_guard = None;
-                                let _ = vip_guard.stop_and_join();
-                                return Stage2ActionOutcome::Failed {
-                                    err: format!("invalid stage1_bin SHA-256: {e}"),
-                                    recovery_in_progress: false,
-                                };
-                            }
-                        };
-                        let ov_d = match Digest::from_hex(&ts.stage2_overlay_sha256) {
-                            Ok(d) => Some(d),
-                            Err(e) => {
-                                self.reclaim_fb0_presenter(fb_prog);
-                                self.active_usb_guard = None;
-                                let _ = vip_guard.stop_and_join();
-                                return Stage2ActionOutcome::Failed {
-                                    err: format!("invalid stage2_overlay SHA-256: {e}"),
-                                    recovery_in_progress: false,
-                                };
-                            }
-                        };
-                        (
-                            Some(ts.stage1_bin_path.clone()),
-                            s1_d,
-                            Some(ts.stage2_overlay_path.clone()),
-                            ov_d,
-                            ts.slot_initramfs_path
-                                .clone()
-                                .or_else(|| bundle.initramfs_path.clone()),
-                        )
-                    }
-                    None => (None, None, None, None, bundle.initramfs_path.clone()),
+            }
+            let Some(ref boot1_path) = self.paths.boot1_path else {
+                self.reclaim_fb0_presenter(fb_prog);
+                self.active_usb_guard = None;
+                let _ = vip_guard.stop_and_join();
+                return Stage2ActionOutcome::Failed {
+                    err: "Two-Stage A/B swap requires /dev/mmcblk0boot1".to_string(),
+                    recovery_in_progress: false,
                 };
-
-                // Remount/mount p3 RW ONLY when a new stage2-overlay actually differs from on-disk
-                // p3; FAIL LOUDLY if p3 cannot be made writable before flashing Stage 1 or MZB1!
-                #[derive(Copy, Clone, PartialEq, Eq)]
-                enum P3RwCleanup {
-                    None,
-                    RemountRo,
-                    Umount,
-                }
-                let p3_str = self.paths.p3_dir.to_string_lossy().to_string();
-                let need_p3_rw = ov_sha.is_some_and(|d| {
-                    self.paths.p3_dir != self.paths.data_dir
-                        && !p3_stage2_overlay_matches_sha256(&self.paths.p3_dir, d)
-                });
-                let mut p3_cleanup = P3RwCleanup::None;
-                if need_p3_rw {
-                    let was_mounted = is_mountpoint_active(&p3_str);
-                    if !was_mounted {
-                        let _ = fs::create_dir_all(&self.paths.p3_dir);
-                        if !wait_block_dev(
-                            Path::new("/dev/mmcblk0p3"),
-                            "/sys/block/mmcblk0/mmcblk0p3/dev",
-                            10,
-                            Duration::from_millis(20),
-                        ) {
+            };
+            let (s1_path, s1_sha, ov_path, ov_sha, slot_ir) = match bundle.two_stage {
+                Some(ref ts) => {
+                    let s1_d = match Digest::from_hex(&ts.stage1_bin_sha256) {
+                        Ok(d) => Some(d),
+                        Err(e) => {
                             self.reclaim_fb0_presenter(fb_prog);
                             self.active_usb_guard = None;
                             let _ = vip_guard.stop_and_join();
                             return Stage2ActionOutcome::Failed {
-                                err: "failed to materialize /dev/mmcblk0p3 for stage2-overlay refresh"
-                                    .to_string(),
+                                err: format!("invalid stage1_bin SHA-256: {e}"),
                                 recovery_in_progress: false,
                             };
                         }
-                    }
-                    let flags = if was_mounted {
-                        MS_REMOUNT | MS_NOATIME
-                    } else {
-                        MS_NOATIME
                     };
-                    if let Err(e) = mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", flags, "") {
+                    let ov_d = match Digest::from_hex(&ts.stage2_overlay_sha256) {
+                        Ok(d) => Some(d),
+                        Err(e) => {
+                            self.reclaim_fb0_presenter(fb_prog);
+                            self.active_usb_guard = None;
+                            let _ = vip_guard.stop_and_join();
+                            return Stage2ActionOutcome::Failed {
+                                err: format!("invalid stage2_overlay SHA-256: {e}"),
+                                recovery_in_progress: false,
+                            };
+                        }
+                    };
+                    (
+                        Some(ts.stage1_bin_path.clone()),
+                        s1_d,
+                        Some(ts.stage2_overlay_path.clone()),
+                        ov_d,
+                        ts.slot_initramfs_path
+                            .clone()
+                            .or_else(|| bundle.initramfs_path.clone()),
+                    )
+                }
+                None => (None, None, None, None, bundle.initramfs_path.clone()),
+            };
+
+            // Remount/mount p3 RW ONLY when a new stage2-overlay actually differs from on-disk
+            // p3; FAIL LOUDLY if p3 cannot be made writable before flashing Stage 1 or MZB1!
+            #[derive(Copy, Clone, PartialEq, Eq)]
+            enum P3RwCleanup {
+                None,
+                RemountRo,
+                Umount,
+            }
+            let p3_str = self.paths.p3_dir.to_string_lossy().to_string();
+            let need_p3_rw = ov_sha.is_some_and(|d| {
+                self.paths.p3_dir != self.paths.data_dir
+                    && !p3_stage2_overlay_matches_sha256(&self.paths.p3_dir, d)
+            });
+            let mut p3_cleanup = P3RwCleanup::None;
+            if need_p3_rw {
+                let was_mounted = is_mountpoint_active(&p3_str);
+                if !was_mounted {
+                    let _ = fs::create_dir_all(&self.paths.p3_dir);
+                    if !wait_block_dev(
+                        Path::new("/dev/mmcblk0p3"),
+                        "/sys/block/mmcblk0/mmcblk0p3/dev",
+                        10,
+                        Duration::from_millis(20),
+                    ) {
                         self.reclaim_fb0_presenter(fb_prog);
                         self.active_usb_guard = None;
                         let _ = vip_guard.stop_and_join();
                         return Stage2ActionOutcome::Failed {
-                            err: format!(
-                                "failed to mount /dev/mmcblk0p3 RW for stage2-overlay refresh: {e}"
-                            ),
+                            err: "failed to materialize /dev/mmcblk0p3 for stage2-overlay refresh"
+                                .to_string(),
                             recovery_in_progress: false,
                         };
                     }
-                    p3_cleanup = if was_mounted {
-                        P3RwCleanup::RemountRo
-                    } else {
-                        P3RwCleanup::Umount
+                }
+                let flags = if was_mounted {
+                    MS_REMOUNT | MS_NOATIME
+                } else {
+                    MS_NOATIME
+                };
+                if let Err(e) = mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", flags, "") {
+                    self.reclaim_fb0_presenter(fb_prog);
+                    self.active_usb_guard = None;
+                    let _ = vip_guard.stop_and_join();
+                    return Stage2ActionOutcome::Failed {
+                        err: format!(
+                            "failed to mount /dev/mmcblk0p3 RW for stage2-overlay refresh: {e}"
+                        ),
+                        recovery_in_progress: false,
                     };
                 }
+                p3_cleanup = if was_mounted {
+                    P3RwCleanup::RemountRo
+                } else {
+                    P3RwCleanup::Umount
+                };
+            }
 
-                let swap_res = execute_two_stage_ab_swap(&TwoStageSwapOptions {
-                    p4_dir: self.paths.data_dir.clone(),
-                    p3_dir: self.paths.p3_dir.clone(),
-                    ffx00_path: self.paths.ffx00_path.clone(),
-                    boot1_path: boot1_path.clone(),
-                    auth: self.paths.auth,
-                    os_spec,
-                    slot_kernel_path: bundle.kernel_path.clone(),
-                    slot_dtb_path: bundle.dtb_path.clone(),
-                    slot_initramfs_path: slot_ir,
-                    slot_cmdline: bundle.cmdline.clone(),
-                    stage1_bin_path: s1_path,
-                    expected_stage1_sha256: s1_sha,
-                    stage2_overlay_path: ov_path,
-                    expected_stage2_overlay_sha256: ov_sha,
-                    expected_stock_sha256: self.paths.expected_stock_sha256,
-                    allow_p3_overlay_refresh: p3_cleanup != P3RwCleanup::None
-                        || self.paths.p3_dir == self.paths.data_dir,
-                });
+            let res = execute_two_stage_ab_swap(&TwoStageSwapOptions {
+                p4_dir: self.paths.data_dir.clone(),
+                p3_dir: self.paths.p3_dir.clone(),
+                ffx00_path: self.paths.ffx00_path.clone(),
+                boot1_path: boot1_path.clone(),
+                auth: self.paths.auth,
+                os_spec,
+                slot_kernel_path: bundle.kernel_path.clone(),
+                slot_dtb_path: bundle.dtb_path.clone(),
+                slot_initramfs_path: slot_ir,
+                slot_cmdline: bundle.cmdline.clone(),
+                stage1_bin_path: s1_path,
+                expected_stage1_sha256: s1_sha,
+                stage2_overlay_path: ov_path,
+                expected_stage2_overlay_sha256: ov_sha,
+                expected_stock_sha256: self.paths.expected_stock_sha256,
+                allow_p3_overlay_refresh: p3_cleanup != P3RwCleanup::None
+                    || self.paths.p3_dir == self.paths.data_dir,
+            });
 
-                match p3_cleanup {
-                    P3RwCleanup::RemountRo => {
-                        sync_all_filesystems();
-                        if let Err(e) = mount_fs(
-                            "/dev/mmcblk0p3",
-                            &p3_str,
-                            "ext4",
-                            MS_REMOUNT | MS_RDONLY | MS_NOATIME,
-                            "",
-                        ) {
-                            eprintln!("STAGE2_P3_REMOUNT_RO_WARN: {e}");
-                        }
+            match p3_cleanup {
+                P3RwCleanup::RemountRo => {
+                    sync_all_filesystems();
+                    if let Err(e) = mount_fs(
+                        "/dev/mmcblk0p3",
+                        &p3_str,
+                        "ext4",
+                        MS_REMOUNT | MS_RDONLY | MS_NOATIME,
+                        "",
+                    ) {
+                        eprintln!("STAGE2_P3_REMOUNT_RO_WARN: {e}");
                     }
-                    P3RwCleanup::Umount => {
-                        sync_all_filesystems();
-                        umount_path(&p3_str);
-                    }
-                    P3RwCleanup::None => {}
                 }
-                swap_res
-            } else {
-                execute_path_a_ab_swap(&self.paths.data_dir, &os_spec, None)
-            };
+                P3RwCleanup::Umount => {
+                    sync_all_filesystems();
+                    umount_path(&p3_str);
+                }
+                P3RwCleanup::None => {}
+            }
             sync_all_filesystems();
             if res.is_ok() {
-                // Entering `ActionComplete`: remount OS data partition strictly RO so ext4 clears
-                // `needs_recovery` (`EXT4_VALID_FS=1`) immediately before post-Update reboot/power-off!
+                // Entering `ActionComplete`: remount OS data partition (`/dev/mmcblk0p4`) strictly
+                // RO so ext4 clears `needs_recovery` (`EXT4_VALID_FS=1`) immediately before
+                // post-Update reboot/power-off!
                 let data_str = self.paths.data_dir.to_string_lossy().to_string();
-                let data_dev = if self.paths.data_dir != self.paths.p3_dir {
-                    "/dev/mmcblk0p4"
-                } else {
-                    "/dev/mmcblk0p3"
-                };
+                let data_dev = "/dev/mmcblk0p4";
                 if is_mountpoint_active(&data_str)
                     && let Err(e) = mount_fs(
                         data_dev,
@@ -2759,8 +2750,6 @@ mod tests {
             dtb_sha256: "c".repeat(64),
             initramfs_path: Some(PathBuf::from("/run/mzd-boot/usb/initramfs.cpio")),
             initramfs_sha256: Some("d".repeat(64)),
-            mzd_boot_initramfs_path: None,
-            mzd_boot_initramfs_sha256: None,
             two_stage: None,
             rootfs_tar_sha256: Some("e".repeat(64)),
             cmdline: Some("console=ttymxc1,115200".to_string()),
@@ -3248,16 +3237,9 @@ mod tests {
         );
         assert_eq!(toml_store.consume_next_action(), None);
 
-        // Helper contracts
-        assert_eq!(
-            select_stage2_os_data_dev(true, true),
-            Some("/dev/mmcblk0p4")
-        );
-        assert_eq!(
-            select_stage2_os_data_dev(false, true),
-            Some("/dev/mmcblk0p3")
-        );
-        assert_eq!(select_stage2_os_data_dev(false, false), None);
+        // Helper contracts (Two-Stage p4-only; legacy 3-part p3-as-OS-data is retired!)
+        assert_eq!(select_stage2_os_data_dev(true), Some("/dev/mmcblk0p4"));
+        assert_eq!(select_stage2_os_data_dev(false), None);
 
         let try_args = build_stage2_try_usb_args(Path::new("/run/mzd-boot/usb"), None);
         assert_eq!(try_args[0], "boot");
@@ -3567,6 +3549,32 @@ mod tests {
             hw.screens_seen,
             vec![Screen::Error {
                 kind: ErrorScreenKind::UnsupportedStorage { code: "CMU-B1-01" },
+                can_return_to_menu: false,
+            }]
+        );
+
+        // Legacy 3-partition Split-TOOB layout MUST ALSO be refused upfront with calm CMU-LEG-01!
+        let mut legacy_store = InMemoryBootControlStore::empty();
+        legacy_store.next_action = Some(Stage2BootIntent::ConfirmInstall);
+        let mut legacy_hw = ScriptedStage2Hw::new();
+        legacy_hw.storage_state = CmuStorageState::LegacyThreePartInstalled;
+        legacy_hw.push_inputs(vec![MenuInput::OkPress], None, None);
+        let legacy_exit = run_stage2_session(&cfg, &mut legacy_store, &mut legacy_hw)
+            .expect("legacy 3-part refusal ok");
+        assert_eq!(
+            legacy_exit,
+            Stage2ExitReason::UnsupportedStorageRefused { code: "CMU-LEG-01" }
+        );
+        assert!(legacy_hw.rebooted);
+        assert_eq!(legacy_hw.actions_log, vec!["reboot"]);
+        assert_eq!(
+            legacy_store.next_action,
+            Some(Stage2BootIntent::ConfirmInstall)
+        );
+        assert_eq!(
+            legacy_hw.screens_seen,
+            vec![Screen::Error {
+                kind: ErrorScreenKind::UnsupportedStorage { code: "CMU-LEG-01" },
                 can_return_to_menu: false,
             }]
         );

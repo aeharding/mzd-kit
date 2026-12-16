@@ -36,7 +36,6 @@ pub enum PayloadKind {
     Kernel,
     Dtb,
     Initramfs,
-    MzdBootInitramfs,
     Stage1Bin,
     Stage2Overlay,
     SlotInitramfs,
@@ -51,7 +50,6 @@ impl PayloadKind {
             Self::Kernel => "kernel",
             Self::Dtb => "dtb",
             Self::Initramfs => "initramfs",
-            Self::MzdBootInitramfs => "mzd_boot_initramfs",
             Self::Stage1Bin => "stage1_bin",
             Self::Stage2Overlay => "stage2_overlay",
             Self::SlotInitramfs => "slot_initramfs",
@@ -256,9 +254,6 @@ pub struct Sha256Manifest {
     /// Optional (`None`) when initramfs is embedded directly inside `zImage`
     /// (`CONFIG_INITRAMFS_SOURCE`). Must be paired with `manifest.initramfs`.
     pub initramfs: Option<Digest>,
-    /// Optional slim standalone `mzd-boot` initramfs digest for `/dev/ffx00` Path A installs.
-    /// Must be paired with `manifest.mzd_boot_initramfs`.
-    pub mzd_boot_initramfs: Option<Digest>,
     /// Optional `#38` Stage 1 bare-metal SPL (`mzd-stage1.bin`) SHA-256 digest.
     pub stage1_bin: Option<Digest>,
     /// Optional `#37` Stock-`3.0.35` Stage 2 overlay (`stage2-overlay.cpio[.gz]`) SHA-256 digest.
@@ -277,7 +272,6 @@ impl Sha256Manifest {
             PayloadKind::Kernel => Some(self.kernel),
             PayloadKind::Dtb => Some(self.dtb),
             PayloadKind::Initramfs => self.initramfs,
-            PayloadKind::MzdBootInitramfs => self.mzd_boot_initramfs,
             PayloadKind::Stage1Bin => self.stage1_bin,
             PayloadKind::Stage2Overlay => self.stage2_overlay,
             PayloadKind::SlotInitramfs => self.slot_initramfs,
@@ -320,9 +314,6 @@ pub struct BootManifest {
     /// Optional legacy standalone initramfs path (omitted when initramfs is embedded inside
     /// the single-pass `zImage` to fit CMUBOOT FAT32).
     pub initramfs: Option<SafeRelPath>,
-    /// Optional slim standalone `mzd-boot` initramfs path (`zImage + dtb + mzd_boot_initramfs <= 17.808 MiB`)
-    /// used by Path A `/dev/ffx00` installation when `initramfs` is a larger Live-USB `Try` payload.
-    pub mzd_boot_initramfs: Option<SafeRelPath>,
     /// Optional `#38` Stage 1 bare-metal SPL (`mzd-stage1.bin`) path.
     pub stage1_bin: Option<SafeRelPath>,
     /// Optional `#37` Stock-`3.0.35` Stage 2 overlay (`stage2-overlay.cpio[.gz]`) path.
@@ -416,7 +407,6 @@ impl BootManifest {
         let mut kernel: Option<SafeRelPath> = None;
         let mut dtb: Option<SafeRelPath> = None;
         let mut initramfs: Option<SafeRelPath> = None;
-        let mut mzd_boot_initramfs: Option<SafeRelPath> = None;
         let mut stage1_bin: Option<SafeRelPath> = None;
         let mut stage2_overlay: Option<SafeRelPath> = None;
         let mut slot_initramfs: Option<SafeRelPath> = None;
@@ -426,7 +416,6 @@ impl BootManifest {
         let mut sha_kernel: Option<Digest> = None;
         let mut sha_dtb: Option<Digest> = None;
         let mut sha_initramfs: Option<Digest> = None;
-        let mut sha_mzd_boot_initramfs: Option<Digest> = None;
         let mut sha_stage1_bin: Option<Digest> = None;
         let mut sha_stage2_overlay: Option<Digest> = None;
         let mut sha_slot_initramfs: Option<Digest> = None;
@@ -587,10 +576,6 @@ impl BootManifest {
                     let s = parse_string(val_str, line_no, "initramfs")?;
                     initramfs = Some(SafeRelPath::parse(&s)?);
                 }
-                (Section::Root, "mzd_boot_initramfs") => {
-                    let s = parse_string(val_str, line_no, "mzd_boot_initramfs")?;
-                    mzd_boot_initramfs = Some(SafeRelPath::parse(&s)?);
-                }
                 (Section::Root, "stage1_bin") => {
                     let s = parse_string(val_str, line_no, "stage1_bin")?;
                     stage1_bin = Some(SafeRelPath::parse(&s)?);
@@ -625,13 +610,6 @@ impl BootManifest {
                 }
                 (Section::Sha256, "initramfs") => {
                     sha_initramfs = Some(parse_digest_field(val_str, line_no, "sha256.initramfs")?);
-                }
-                (Section::Sha256, "mzd_boot_initramfs") => {
-                    sha_mzd_boot_initramfs = Some(parse_digest_field(
-                        val_str,
-                        line_no,
-                        "sha256.mzd_boot_initramfs",
-                    )?);
                 }
                 (Section::Sha256, "stage1_bin") => {
                     sha_stage1_bin =
@@ -704,14 +682,6 @@ impl BootManifest {
             (None, Some(_)) => return Err(ManifestError::MissingField("initramfs")),
             (path, digest) => (path, digest),
         };
-        let (mzd_boot_initramfs, sha_mzd_boot_initramfs) =
-            match (mzd_boot_initramfs, sha_mzd_boot_initramfs) {
-                (Some(_), None) => {
-                    return Err(ManifestError::MissingField("sha256.mzd_boot_initramfs"));
-                }
-                (None, Some(_)) => return Err(ManifestError::MissingField("mzd_boot_initramfs")),
-                (path, digest) => (path, digest),
-            };
         let (stage1_bin, sha_stage1_bin) = match (stage1_bin, sha_stage1_bin) {
             (Some(_), None) => return Err(ManifestError::MissingField("sha256.stage1_bin")),
             (None, Some(_)) => return Err(ManifestError::MissingField("stage1_bin")),
@@ -744,7 +714,6 @@ impl BootManifest {
             kernel: sha_kernel.ok_or(ManifestError::MissingField("sha256.kernel"))?,
             dtb: sha_dtb.ok_or(ManifestError::MissingField("sha256.dtb"))?,
             initramfs: sha_initramfs,
-            mzd_boot_initramfs: sha_mzd_boot_initramfs,
             stage1_bin: sha_stage1_bin,
             stage2_overlay: sha_stage2_overlay,
             slot_initramfs: sha_slot_initramfs,
@@ -763,7 +732,6 @@ impl BootManifest {
             kernel,
             dtb,
             initramfs,
-            mzd_boot_initramfs,
             stage1_bin,
             stage2_overlay,
             slot_initramfs,
@@ -775,7 +743,7 @@ impl BootManifest {
 
     /// Return all declared payloads in canonical verification order.
     pub fn payloads(&self) -> Vec<(PayloadKind, &SafeRelPath, Digest)> {
-        let mut out = Vec::with_capacity(8);
+        let mut out = Vec::with_capacity(7);
         out.push((
             PayloadKind::KexecModule,
             &self.kexec_module,
@@ -785,11 +753,6 @@ impl BootManifest {
         out.push((PayloadKind::Dtb, &self.dtb, self.sha256.dtb));
         if let (Some(rel), Some(digest)) = (&self.initramfs, self.sha256.initramfs) {
             out.push((PayloadKind::Initramfs, rel, digest));
-        }
-        if let (Some(rel), Some(digest)) =
-            (&self.mzd_boot_initramfs, self.sha256.mzd_boot_initramfs)
-        {
-            out.push((PayloadKind::MzdBootInitramfs, rel, digest));
         }
         if let (Some(rel), Some(digest)) = (&self.stage1_bin, self.sha256.stage1_bin) {
             out.push((PayloadKind::Stage1Bin, rel, digest));
@@ -858,12 +821,6 @@ impl BootManifest {
         if let Some(ref initramfs) = self.initramfs {
             out.push_str(&format!("initramfs = {}\n", toml_quote(initramfs.as_str())));
         }
-        if let Some(ref mb_initramfs) = self.mzd_boot_initramfs {
-            out.push_str(&format!(
-                "mzd_boot_initramfs = {}\n",
-                toml_quote(mb_initramfs.as_str())
-            ));
-        }
         if let Some(ref s1) = self.stage1_bin {
             out.push_str(&format!("stage1_bin = {}\n", toml_quote(s1.as_str())));
         }
@@ -897,12 +854,6 @@ impl BootManifest {
             out.push_str(&format!(
                 "initramfs = {}\n",
                 toml_quote(&sha_initramfs.to_hex())
-            ));
-        }
-        if let Some(ref sha_mb_initramfs) = self.sha256.mzd_boot_initramfs {
-            out.push_str(&format!(
-                "mzd_boot_initramfs = {}\n",
-                toml_quote(&sha_mb_initramfs.to_hex())
             ));
         }
         if let Some(ref sha_s1) = self.sha256.stage1_bin {

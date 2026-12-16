@@ -120,9 +120,7 @@ pub fn validate_payload_magic(
                 })
             }
         }
-        PayloadKind::Initramfs | PayloadKind::MzdBootInitramfs | PayloadKind::SlotInitramfs => {
-            Ok(())
-        }
+        PayloadKind::Initramfs | PayloadKind::SlotInitramfs => Ok(()),
     }
 }
 
@@ -163,9 +161,7 @@ pub fn max_bytes_for_manifest_payload(kind: PayloadKind, _mode: KexecMode) -> u6
         PayloadKind::Dtb => MAX_DTB_BYTES,
         PayloadKind::Stage1Bin => MAX_STAGE1_BIN_BYTES,
         PayloadKind::Stage2Overlay => MAX_STAGE2_OVERLAY_BYTES,
-        PayloadKind::Initramfs | PayloadKind::MzdBootInitramfs | PayloadKind::SlotInitramfs => {
-            MAX_INITRAMFS_BYTES
-        }
+        PayloadKind::Initramfs | PayloadKind::SlotInitramfs => MAX_INITRAMFS_BYTES,
     }
 }
 
@@ -627,10 +623,7 @@ pub fn verify_and_load_boot_payloads(
         // stream-verify their SHA-256 & header magic in a 64 KiB heap buffer!
         if matches!(
             kind,
-            PayloadKind::MzdBootInitramfs
-                | PayloadKind::Stage1Bin
-                | PayloadKind::Stage2Overlay
-                | PayloadKind::SlotInitramfs
+            PayloadKind::Stage1Bin | PayloadKind::Stage2Overlay | PayloadKind::SlotInitramfs
         ) {
             let mut bounded = file.take(limit + 1);
             let (actual, size_bytes, header, header_len) = hash_reader_with_header(&mut bounded)
@@ -722,10 +715,9 @@ pub fn verify_and_load_boot_payloads(
                 initramfs_path = Some(resolved.clone());
                 initramfs_bytes = Some(buf);
             }
-            PayloadKind::MzdBootInitramfs
-            | PayloadKind::Stage1Bin
-            | PayloadKind::Stage2Overlay
-            | PayloadKind::SlotInitramfs => unreachable!("handled via streaming path above"),
+            PayloadKind::Stage1Bin | PayloadKind::Stage2Overlay | PayloadKind::SlotInitramfs => {
+                unreachable!("handled via streaming path above")
+            }
         }
 
         total_bytes = total_bytes.saturating_add(size_bytes);

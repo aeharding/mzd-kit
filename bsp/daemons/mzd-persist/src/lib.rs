@@ -14,26 +14,19 @@
 //!   power-drop window (#4)
 //! - Clean `InMemory` fallback for bench/simulator runs with no removable media attached
 
-pub mod boot1;
 pub mod integrity;
 pub mod live_usb;
 pub mod manager;
 pub mod schema;
+pub mod shader_archive;
 pub mod storage;
 pub mod vault;
 
-pub use boot1::{
-    BOOT1_CTRL_A_OFFSET, BOOT1_CTRL_B_OFFSET, BOOT1_CTRL_REGION_LEN, BOOT1_SHADER_OFFSET,
-    BOOT1_VAULT_A_OFFSET, BOOT1_VAULT_B_OFFSET, BOOT1_VAULT_SLOT_LEN, Boot1ControlBlock,
-    Boot1ControlLoad, Boot1Error, Boot1Policy, Boot1RestoreSummary, Boot1ShaderHeader, Boot1Slot,
-    Boot1Store, Boot1VaultBundle, Boot1VaultHeader, Boot1VaultLoad, DEFAULT_BOOT1_DEVICE,
-    DEFAULT_MESA_BUILD_ID, DEFAULT_MESA_SHADER_CACHE_DIR, GLB1_BUNDLE_SCHEMA_V1, GLB1_HEADER_LEN,
-    GLB1_MAGIC, GLB1_MAX_PAYLOAD_LEN, GLB1_VERSION, GLC1_FLAG_FIRST_BOOT_USB_NOTICE,
-    GLC1_FLAG_REBOOT_STOCK_ONCE, GLC1_FLAG_UNINSTALL_ONCE, GLC1_FLAG_USB_UPDATE, GLC1_HEADER_LEN,
-    GLC1_MAGIC, GLC1_VERSION, GLM1_HEADER_LEN, GLM1_MAGIC, GLM1_MAX_PAYLOAD_CAP, GLM1_VERSION,
-    MAX_BOOT1_DEVICE_BYTES, MIN_BOOT1_DEVICE_BYTES, ShaderCacheOutcome, encode_shader_cache_dir,
-    restore_shader_cache_archive, shader_build_id_hash, shader_payload_capacity,
-    validate_boot1_device_path,
+pub use shader_archive::{
+    DEFAULT_MESA_BUILD_ID, DEFAULT_MESA_SHADER_CACHE_DIR, GLM1_HEADER_LEN, GLM1_MAGIC,
+    GLM1_MAX_PAYLOAD_CAP, GLM1_VERSION, ShaderArchiveError, ShaderArchiveHeader,
+    ShaderCacheOutcome, encode_shader_cache_dir, restore_shader_cache_archive,
+    shader_build_id_hash,
 };
 
 pub use integrity::{

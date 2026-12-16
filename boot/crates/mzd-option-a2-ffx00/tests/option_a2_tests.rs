@@ -4,18 +4,16 @@
 
 use option_a2_ffx00::sha256::Sha256;
 use option_a2_ffx00::{
-    ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FDT_MAGIC_BE, FFX_ERASED_FILL_BYTE,
-    FFX00_TOTAL_BYTES, FFX00_TOTAL_SECTORS, InstallOptions, LINUX7_CMDLINE_SECTOR,
-    LINUX7_KERNEL_START_SECTOR, LINUX7_MAX_END_SECTOR_EXCL, LINUX7_MAX_KERNEL_BYTES,
-    LINUX7_MAX_KERNEL_SECTORS, OptionA2Error, RevertOptions, SECTOR_SIZE,
-    STOCK_PROTECTED_FIRST_SECTOR, STOCK_PROTECTED_LAST_SECTOR_INCL, TOOB_ENTRIES_OFFSET,
-    TOOB_ENTRY_SIZE, TOOB_MAGIC, TOOB_TYPE_CMDLINE, TOOB_TYPE_INITRD, TOOB_TYPE_KERNEL,
-    WriteSafetyAuth, build_cmdline_sector, build_option_a2_toob_sector, inspect_target,
-    install_option_a2, parse_toob_sector, revert_to_factory, simulate_ibc_ffx_read_ok,
-    validate_target_path, validate_zimage_dtb, verify_option_a2,
+    FFX_ERASED_FILL_BYTE, FFX00_TOTAL_BYTES, FFX00_TOTAL_SECTORS, LINUX7_CMDLINE_SECTOR,
+    LINUX7_KERNEL_START_SECTOR, LINUX7_MAX_END_SECTOR_EXCL, LINUX7_MAX_KERNEL_SECTORS,
+    OptionA2Error, RevertOptions, SECTOR_SIZE, STOCK_PROTECTED_FIRST_SECTOR,
+    STOCK_PROTECTED_LAST_SECTOR_INCL, Stage1InstallOptions, TOOB_ENTRIES_OFFSET, TOOB_ENTRY_SIZE,
+    TOOB_MAGIC, TOOB_TYPE_CMDLINE, TOOB_TYPE_INITRD, TOOB_TYPE_KERNEL, WriteSafetyAuth,
+    build_cmdline_sector, build_option_a2_toob_sector, inspect_installed_stage1_mzd1,
+    inspect_target, install_stage1_toob, parse_toob_sector, revert_to_factory,
+    simulate_ibc_ffx_read_ok, validate_target_path,
 };
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,22 +43,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-/// Build a valid synthetic ARM32 `zImage-dtb` (`zImage` header + appended FDT header).
-fn make_synthetic_zimage_dtb(zimage_len: usize, fdt_len: usize) -> Vec<u8> {
-    assert!(zimage_len >= 64 && fdt_len >= 40);
-    let mut buf = vec![0x5au8; zimage_len + fdt_len];
-    buf[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
-    buf[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes()); // _start = 0
-    buf[0x2c..0x30].copy_from_slice(&(zimage_len as u32).to_le_bytes()); // _end = zimage_len
-    buf[zimage_len..zimage_len + 4].copy_from_slice(&FDT_MAGIC_BE);
-    buf[zimage_len + 4..zimage_len + 8].copy_from_slice(&(fdt_len as u32).to_be_bytes());
-    // Deterministic non-trivial bytes for strong SHA-256 verification
-    for (i, b) in buf[0x40..zimage_len].iter_mut().enumerate() {
-        *b = ((i * 37 + 13) & 0xff) as u8;
-    }
-    buf
 }
 
 /// Build a realistic 22,908,928-byte (44,744-sector) synthetic factory `/dev/ffx00` image
@@ -169,435 +151,30 @@ fn forbidden_targets_and_safety_interlocks_fail_closed() {
     assert!(validate_target_path(Path::new("/dev/ffx00")).is_ok());
     assert!(validate_target_path(Path::new("/tmp/mock-ffx00.bin")).is_ok());
 
-    // zImage without appended DTB must fail closed!
-    let mut raw_z = vec![0u8; 8192];
-    raw_z[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4]
-        .copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
-    raw_z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
-    raw_z[0x2c..0x30].copy_from_slice(&8192u32.to_le_bytes());
-    assert!(matches!(
-        validate_zimage_dtb(&raw_z),
-        Err(OptionA2Error::InvalidInput(_))
-    ));
-
-    // Oversized zImage-dtb (> 17.808 MiB) must fail closed!
-    let oversized = make_synthetic_zimage_dtb(LINUX7_MAX_KERNEL_BYTES, 4096);
-    assert!(matches!(
-        validate_zimage_dtb(&oversized),
-        Err(OptionA2Error::InvalidInput(_))
-    ));
-
     // Empty cmdline must fail closed (prevents IBC strlen(NULL) trap)!
     assert!(matches!(
         build_cmdline_sector(""),
         Err(OptionA2Error::InvalidInput(_))
     ));
-}
 
-#[test]
-fn offline_22_9_mib_mock_install_verify_and_byte_identical_factory_revert() {
-    let dir = TempDir::new("full-22-9mib-roundtrip");
-    let target_path = dir.path().join("mock-ffx00.bin");
-    let factory_s0_path = dir.path().join("ffx00-sector0.bin");
-    let zimage_path = dir.path().join("zImage-7.3.7-dtb");
-
-    let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
-    let factory_full_sha = Sha256::hash_bytes(&factory_img);
-    let factory_s0_sha = Sha256::hash_bytes(&factory_s0);
-    let stock_start = (STOCK_PROTECTED_FIRST_SECTOR as usize) * SECTOR_SIZE;
-    let stock_end = ((STOCK_PROTECTED_LAST_SECTOR_INCL + 1) as usize) * SECTOR_SIZE;
-    let factory_stock_sha = Sha256::hash_bytes(&factory_img[stock_start..stock_end]);
-
-    fs::write(&target_path, &factory_img).unwrap();
-    fs::write(&factory_s0_path, factory_s0).unwrap();
-
-    // Realistic multi-MiB synthetic pure-LZ4 Linux 7 zImage-dtb (16.95 MiB = 17,774,080 B -> 34,715 sectors!)
-    let zimage_dtb = make_synthetic_zimage_dtb(17_733_120, 40_960);
-    assert_eq!(zimage_dtb.len(), 17_774_080);
-    let zimage_sha = Sha256::hash_bytes(&zimage_dtb);
-    fs::write(&zimage_path, &zimage_dtb).unwrap();
-
-    // 1. Read-only inspect on fresh factory mock
-    let insp = inspect_target(&target_path).expect("inspect factory");
-    assert_eq!(insp.size_bytes, FFX00_TOTAL_BYTES);
-    assert_eq!(insp.sector0_sha256, factory_s0_sha);
-    assert_eq!(insp.stock_protected_sha256, factory_stock_sha);
-    assert!(insp.tail_is_erased_fe);
-    assert!(insp.ibc_sim_all_ok);
-
-    // 2. Refuse writing to regular file without --allow-regular-file!
-    let refused = install_option_a2(
-        &target_path,
-        &zimage_path,
-        &factory_s0_path,
-        &InstallOptions {
-            dry_run: false,
-            auth: WriteSafetyAuth::default(),
-            ..InstallOptions::default()
-        },
-    );
-    assert!(matches!(refused, Err(OptionA2Error::SafetyInterlock(_))));
-
-    // 3. Dry-run mutates 0 bytes!
-    let dry = install_option_a2(
-        &target_path,
-        &zimage_path,
-        &factory_s0_path,
-        &InstallOptions {
-            expected_stock_sha256: Some(factory_stock_sha),
-            expected_zimage_sha256: Some(zimage_sha),
-            dry_run: true,
-            ..InstallOptions::default()
-        },
-    )
-    .expect("dry run");
-    assert!(dry.dry_run && !dry.sector0_flipped);
-    assert_eq!(dry.zimage_sectors, 34_715);
-    assert_eq!(dry.tail_margin_sectors, 1_821);
-    assert_eq!(
-        Sha256::hash_bytes(&fs::read(&target_path).unwrap()),
-        factory_full_sha
-    );
-
-    // 4. Stage-A-only writes Linux 7 payload while sector 0 STILL boots Stock 3.0.35!
-    let stage_a = install_option_a2(
-        &target_path,
-        &zimage_path,
-        &factory_s0_path,
-        &InstallOptions {
-            expected_stock_sha256: Some(factory_stock_sha),
-            expected_zimage_sha256: Some(zimage_sha),
-            stage_a_only: true,
-            dry_run: false,
-            auth: WriteSafetyAuth {
-                allow_regular_file: true,
-                ..WriteSafetyAuth::default()
-            },
-            ..InstallOptions::default()
-        },
-    )
-    .expect("stage-a-only");
-    assert!(!stage_a.sector0_flipped);
-    let after_a = fs::read(&target_path).unwrap();
-    assert_eq!(&after_a[0..SECTOR_SIZE], &factory_s0);
-    assert_eq!(
-        Sha256::hash_bytes(&after_a[stock_start..stock_end]),
-        factory_stock_sha
-    );
-
-    // 5. Full Stage A + Stage B install -> verify exact 2-entry TOOB & intact Stock sectors!
-    let inst = install_option_a2(
-        &target_path,
-        &zimage_path,
-        &factory_s0_path,
-        &InstallOptions {
-            cmdline: "greenlight.direct_ibc=1".to_string(),
-            expected_stock_sha256: Some(factory_stock_sha),
-            expected_zimage_sha256: Some(zimage_sha),
-            stage_a_only: false,
-            dry_run: false,
-            auth: WriteSafetyAuth {
-                allow_regular_file: true,
-                ..WriteSafetyAuth::default()
-            },
-            ..InstallOptions::default()
-        },
-    )
-    .expect("full option-a2 install");
-    assert!(inst.sector0_flipped);
-    assert_eq!(inst.stock_protected_sha256, factory_stock_sha);
-
-    let installed_bytes = fs::read(&target_path).unwrap();
-    let parsed_s0 = parse_toob_sector(&installed_bytes[0..SECTOR_SIZE]).unwrap();
-    assert_eq!(parsed_s0.entries.len(), 2);
-    assert_eq!(parsed_s0.entries[0].kind, TOOB_TYPE_KERNEL);
-    assert_eq!(
-        parsed_s0.entries[0].start_sector,
-        LINUX7_KERNEL_START_SECTOR
-    );
-    assert_eq!(parsed_s0.entries[0].num_sectors, 34_715);
-    assert_eq!(parsed_s0.entries[1].kind, TOOB_TYPE_CMDLINE);
-    assert_eq!(parsed_s0.entries[1].start_sector, LINUX7_CMDLINE_SECTOR);
-    assert_eq!(parsed_s0.entries[1].num_sectors, 1);
-
-    let ver = verify_option_a2(&target_path, &zimage_path, Some(factory_stock_sha))
-        .expect("verify installed Option A2");
-    assert_eq!(ver.zimage_sha256, zimage_sha);
-    assert_eq!(ver.stock_protected_sha256, factory_stock_sha);
-    assert_eq!(ver.cmdline, "greenlight.direct_ibc=1");
-    assert_eq!(ver.tail_margin_sectors, 1_821);
-
-    // Tail headroom sectors (42,923..44,744) must still be untouched 0xfe!
-    let tail_off = ((LINUX7_KERNEL_START_SECTOR + 34_715) as usize) * SECTOR_SIZE;
-    assert!(
-        installed_bytes[tail_off..]
-            .iter()
-            .all(|&b| b == FFX_ERASED_FILL_BYTE)
-    );
-
-    // 6. 1-command revert WITH --restore-erased-fill -> BYTE-IDENTICAL 22.9 MiB FACTORY SHA-256!!
-    let rev = revert_to_factory(
-        &target_path,
-        &factory_s0_path,
-        &RevertOptions {
-            expected_stock_sha256: Some(factory_stock_sha),
-            restore_erased_fill: true,
-            dry_run: false,
-            auth: WriteSafetyAuth {
-                allow_regular_file: true,
-                ..WriteSafetyAuth::default()
-            },
-            ..RevertOptions::default()
-        },
-    )
-    .expect("byte-identical factory revert");
-    assert!(rev.restored_erased_fill);
-    assert_eq!(rev.factory_sector0_sha256, factory_s0_sha);
-    assert_eq!(rev.stock_protected_sha256, factory_stock_sha);
-    assert_eq!(
-        rev.full_image_sha256, factory_full_sha,
-        "Full 22,908,928-byte mock image MUST revert byte-for-byte identical to factory SHA-256!"
-    );
-
-    // 7. Symlink target must be rejected fail-closed
-    let link_path = dir.path().join("sneaky-link.bin");
-    symlink(&target_path, &link_path).unwrap();
-    assert!(matches!(
-        inspect_target(&link_path),
-        Err(OptionA2Error::ForbiddenTarget(_))
-    ));
-
-    // 8. CLI E2E smoke (inspect -> install -> verify -> revert --restore-erased-fill)
-    let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
-    let run_cli = |args: &[&str]| {
-        let out = Command::new(bin).args(args).output().expect("run cli");
-        assert!(
-            out.status.success(),
-            "CLI {:?} failed: stdout={} stderr={}",
-            args,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    let s_t = target_path.to_str().unwrap();
-    let s_z = zimage_path.to_str().unwrap();
-    let s_f = factory_s0_path.to_str().unwrap();
-    let s_stk = factory_stock_sha.to_string();
-
-    let out_ins = run_cli(&[
-        "install",
-        "--target",
-        s_t,
-        "--zimage-dtb",
-        s_z,
-        "--factory-sector0",
-        s_f,
-        "--expected-stock-sha256",
-        &s_stk,
-        "--allow-regular-file",
-    ]);
-    assert!(out_ins.contains("INSTALL_OK:") && out_ins.contains("sector0_flipped=1"));
-
-    let out_ver = run_cli(&[
-        "verify",
-        "--target",
-        s_t,
-        "--zimage-dtb",
-        s_z,
-        "--expected-stock-sha256",
-        &s_stk,
-    ]);
-    assert!(out_ver.contains("VERIFY_OK:"));
-
-    let out_rev = run_cli(&[
-        "revert",
-        "--target",
-        s_t,
-        "--factory-sector0",
-        s_f,
-        "--expected-stock-sha256",
-        &s_stk,
-        "--restore-erased-fill",
-        "--allow-regular-file",
-    ]);
-    assert!(out_rev.contains(&format!("full_image_sha256={factory_full_sha}")));
-
-    // Verify helper self-check for build_option_a2_toob_sector
-    let built = build_option_a2_toob_sector(zimage_dtb.len() as u32, 34_715, 24).unwrap();
+    // Verify helper self-check for 2-entry Stage 1 TOOB builder
+    let built = build_option_a2_toob_sector(76 * 1024, 152, 24).unwrap();
     assert_eq!(parse_toob_sector(&built).unwrap().entries.len(), 2);
-}
 
-#[test]
-fn p1_2_allow_upgrade_reverts_sector0_before_stage_a_and_pads_final_sector() {
-    let dir = TempDir::new("p1-2-allow-upgrade");
-    let target_path = dir.path().join("mock-ffx00.bin");
-    let factory_s0_path = dir.path().join("ffx00-sector0.bin");
-    let v1_path = dir.path().join("zImage-v1-dtb");
-    let v2_path = dir.path().join("zImage-v2-dtb");
-
-    let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
-    let factory_full_sha = Sha256::hash_bytes(&factory_img);
-    let factory_s0_sha = Sha256::hash_bytes(&factory_s0);
-    let stock_start = (STOCK_PROTECTED_FIRST_SECTOR as usize) * SECTOR_SIZE;
-    let stock_end = ((STOCK_PROTECTED_LAST_SECTOR_INCL + 1) as usize) * SECTOR_SIZE;
-    let factory_stock_sha = Sha256::hash_bytes(&factory_img[stock_start..stock_end]);
-
-    fs::write(&target_path, &factory_img).unwrap();
-    fs::write(&factory_s0_path, factory_s0).unwrap();
-
-    // v1: non-512B-aligned size (65,536 + 137 B)
-    let v1 = make_synthetic_zimage_dtb(65_536, 137);
-    let v1_sha = Sha256::hash_bytes(&v1);
-    fs::write(&v1_path, &v1).unwrap();
-
-    // v2: different non-512B-aligned size (131,072 + 271 B) & distinct bytes
-    let mut v2 = make_synthetic_zimage_dtb(131_072, 271);
-    v2[0x80] ^= 0xff;
-    let v2_sha = Sha256::hash_bytes(&v2);
-    assert_ne!(v1_sha, v2_sha);
-    fs::write(&v2_path, &v2).unwrap();
-
-    let auth = WriteSafetyAuth {
-        allow_regular_file: true,
-        ..WriteSafetyAuth::default()
-    };
-
-    // 1. Install v1 cleanly
-    let r1 = install_option_a2(
-        &target_path,
-        &v1_path,
-        &factory_s0_path,
-        &InstallOptions {
-            cmdline: "greenlight.direct_ibc=1 ver=1".to_string(),
-            expected_stock_sha256: Some(factory_stock_sha),
-            expected_zimage_sha256: Some(v1_sha),
-            dry_run: false,
-            auth,
-            ..InstallOptions::default()
-        },
-    )
-    .expect("install v1");
-    assert!(r1.sector0_flipped);
-    assert_ne!(r1.new_sector0_sha256, factory_s0_sha);
-
-    // 2. Without --allow-upgrade, installing v2 over live v1 MUST fail closed!
-    let blocked = install_option_a2(
-        &target_path,
-        &v2_path,
-        &factory_s0_path,
-        &InstallOptions {
-            expected_stock_sha256: Some(factory_stock_sha),
-            allow_upgrade_from_option_a2: false,
-            dry_run: false,
-            auth,
-            ..InstallOptions::default()
-        },
-    );
-    assert!(matches!(blocked, Err(OptionA2Error::IntegrityMismatch(_))));
-
-    // 3. --allow-upgrade --stage-a-only MUST revert sector 0 to factory_s0 BEFORE writing v2!
-    let upg_a = install_option_a2(
-        &target_path,
-        &v2_path,
-        &factory_s0_path,
-        &InstallOptions {
-            cmdline: "greenlight.direct_ibc=1 ver=2".to_string(),
-            expected_stock_sha256: Some(factory_stock_sha),
-            expected_zimage_sha256: Some(v2_sha),
-            allow_upgrade_from_option_a2: true,
-            stage_a_only: true,
-            dry_run: false,
-            auth,
-        },
-    )
-    .expect("allow-upgrade stage-a-only");
-    assert!(!upg_a.sector0_flipped);
-    let after_upg_a = fs::read(&target_path).unwrap();
-    assert_eq!(
-        &after_upg_a[0..SECTOR_SIZE],
-        &factory_s0,
-        "P1-2: --allow-upgrade --stage-a-only MUST leave sector 0 safely reverted to factory Stock TOOB!"
-    );
-    assert_eq!(
-        Sha256::hash_bytes(&after_upg_a[stock_start..stock_end]),
-        factory_stock_sha
-    );
-    // Verify P2-1: final partial sector trailing bytes are strictly zero-padded on disk!
-    let kern_off = (LINUX7_KERNEL_START_SECTOR as usize) * SECTOR_SIZE;
-    assert_eq!(
-        Sha256::hash_bytes(&after_upg_a[kern_off..kern_off + v2.len()]),
-        v2_sha
-    );
-    let padded_end = kern_off + v2.len().div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
-    assert!(
-        after_upg_a[kern_off + v2.len()..padded_end]
-            .iter()
-            .all(|&b| b == 0)
-    );
-
-    // 4. Re-install v1, then execute FULL --allow-upgrade v1 -> v2 (Stage 0 -> Stage A -> Stage B)
-    install_option_a2(
-        &target_path,
-        &v1_path,
-        &factory_s0_path,
-        &InstallOptions {
-            expected_stock_sha256: Some(factory_stock_sha),
-            dry_run: false,
-            auth,
-            ..InstallOptions::default()
-        },
-    )
-    .expect("reinstall v1");
-
-    let upg_full = install_option_a2(
-        &target_path,
-        &v2_path,
-        &factory_s0_path,
-        &InstallOptions {
-            cmdline: "greenlight.direct_ibc=1 ver=2".to_string(),
-            expected_stock_sha256: Some(factory_stock_sha),
-            expected_zimage_sha256: Some(v2_sha),
-            allow_upgrade_from_option_a2: true,
-            stage_a_only: false,
-            dry_run: false,
-            auth,
-        },
-    )
-    .expect("full allow-upgrade v1 -> v2");
-    assert!(upg_full.sector0_flipped);
-    assert_eq!(upg_full.stock_protected_sha256, factory_stock_sha);
-
-    let ver2 =
-        verify_option_a2(&target_path, &v2_path, Some(factory_stock_sha)).expect("verify v2");
-    assert_eq!(ver2.zimage_sha256, v2_sha);
-    assert_eq!(ver2.cmdline, "greenlight.direct_ibc=1 ver=2");
-
-    // 5. Revert --restore-erased-fill STILL restores byte-identical 22.9 MiB factory SHA-256!
-    let rev = revert_to_factory(
-        &target_path,
-        &factory_s0_path,
-        &RevertOptions {
-            expected_stock_sha256: Some(factory_stock_sha),
-            restore_erased_fill: true,
-            dry_run: false,
-            auth,
-            ..RevertOptions::default()
-        },
-    )
-    .expect("revert after v1->v2 upgrade");
-    assert_eq!(rev.full_image_sha256, factory_full_sha);
+    // Verify pure-Rust CPIO helper rejects path traversal
+    assert!(option_a2_ffx00::cpio::build_stock_cpio_trailer(b"abc", "../etc/passwd").is_err());
+    assert!(option_a2_ffx00::cpio::build_stock_cpio_trailer(b"abc", "/abs/path").is_err());
 }
 
 #[test]
 fn stock_linux_3_0_35_128kib_stack_safety() {
     // Stock Mazda Linux 3.0.35 defaults to `ulimit -s 128` (128 KiB RLIMIT_STACK).
-    // Verify inspect, install, verify, and revert (including 0xfe refill) all complete cleanly
-    // inside a 128 KiB thread stack (and under real `ulimit -s 128` CLI execution on Linux).
+    // Verify inspect, Stage 1 install, MZD1 inspect, and revert (including 0xfe refill) all
+    // complete cleanly inside a 128 KiB thread stack (and under real `ulimit -s 128` CLI on Linux).
     let dir = TempDir::new("stock-128kib-stack");
     let target_path = dir.path().join("mock-ffx00.bin");
     let factory_s0_path = dir.path().join("ffx00-sector0.bin");
-    let zimage_path = dir.path().join("zImage-dtb");
+    let stage1_path = dir.path().join("mzd-stage1.bin");
 
     let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
     let factory_full_sha = Sha256::hash_bytes(&factory_img);
@@ -607,12 +184,13 @@ fn stock_linux_3_0_35_128kib_stack_safety() {
 
     fs::write(&target_path, &factory_img).unwrap();
     fs::write(&factory_s0_path, factory_s0).unwrap();
-    let zimage_dtb = make_synthetic_zimage_dtb(131_072, 4096);
-    let zimage_sha = Sha256::hash_bytes(&zimage_dtb);
-    fs::write(&zimage_path, &zimage_dtb).unwrap();
+    let stage1_img =
+        mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0x5au8; 76 * 1024]);
+    let stage1_sha = Sha256::hash_bytes(&stage1_img);
+    fs::write(&stage1_path, &stage1_img).unwrap();
 
     let t = target_path.clone();
-    let z = zimage_path.clone();
+    let s1 = stage1_path.clone();
     let f = factory_s0_path.clone();
     let handle = std::thread::Builder::new()
         .name("stock-128k-stack".to_string())
@@ -625,24 +203,25 @@ fn stock_linux_3_0_35_128kib_stack_safety() {
                 allow_regular_file: true,
                 ..WriteSafetyAuth::default()
             };
-            let inst = install_option_a2(
+            let inst = install_stage1_toob(
                 &t,
-                &z,
-                &f,
-                &InstallOptions {
+                &s1,
+                &factory_s0,
+                &Stage1InstallOptions {
                     expected_stock_sha256: Some(factory_stock_sha),
-                    expected_zimage_sha256: Some(zimage_sha),
+                    expected_stage1_sha256: Some(stage1_sha),
                     dry_run: false,
                     auth,
-                    ..InstallOptions::default()
+                    ..Stage1InstallOptions::default()
                 },
             )
-            .expect("install under 128 KiB stack");
+            .expect("install Stage 1 under 128 KiB stack");
             assert!(inst.sector0_flipped);
 
-            let ver = verify_option_a2(&t, &z, Some(factory_stock_sha))
-                .expect("verify under 128 KiB stack");
-            assert_eq!(ver.zimage_sha256, zimage_sha);
+            let ver = inspect_installed_stage1_mzd1(&t)
+                .expect("inspect installed MZD1 under 128 KiB stack")
+                .expect("installed MZD1 present");
+            assert_eq!(ver.sha256, stage1_sha);
 
             let rev = revert_to_factory(
                 &t,
@@ -665,7 +244,7 @@ fn stock_linux_3_0_35_128kib_stack_safety() {
     {
         let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
         let s_t = target_path.to_str().unwrap();
-        let s_z = zimage_path.to_str().unwrap();
+        let s_s1 = stage1_path.to_str().unwrap();
         let s_f = factory_s0_path.to_str().unwrap();
         let s_stk = factory_stock_sha.to_string();
 
@@ -692,30 +271,18 @@ fn stock_linux_3_0_35_128kib_stack_safety() {
         assert!(run_ulimit_128(&["inspect", "--target", s_t]).contains("INSPECT_OK:"));
         assert!(
             run_ulimit_128(&[
-                "install",
+                "install-stage1",
                 "--target",
                 s_t,
-                "--zimage-dtb",
-                s_z,
+                "--stage1-bin",
+                s_s1,
                 "--factory-sector0",
                 s_f,
                 "--expected-stock-sha256",
                 &s_stk,
                 "--allow-regular-file",
             ])
-            .contains("INSTALL_OK:")
-        );
-        assert!(
-            run_ulimit_128(&[
-                "verify",
-                "--target",
-                s_t,
-                "--zimage-dtb",
-                s_z,
-                "--expected-stock-sha256",
-                &s_stk,
-            ])
-            .contains("VERIFY_OK:")
+            .contains("STAGE1_INSTALL_OK:")
         );
         assert!(
             run_ulimit_128(&[
@@ -732,230 +299,6 @@ fn stock_linux_3_0_35_128kib_stack_safety() {
             .contains(&format!("full_image_sha256={factory_full_sha}"))
         );
     }
-}
-
-#[test]
-fn phase2b_split_toob_install_stage0_upgrade_verify_and_byte_identical_revert() {
-    use option_a2_ffx00::{
-        SPLIT_INITRD_ALIGN_SECTORS, SPLIT_KERNEL_MAX_BYTES, STOCK_EMBED_BYTES, SplitInstallOptions,
-        cpio, install_split_toob, verify_split_toob,
-    };
-
-    let dir = TempDir::new("phase2b-split-toob");
-    let target_path = dir.path().join("mock-ffx00.bin");
-    let factory_s0_path = dir.path().join("ffx00-sector0.bin");
-    let backup_stock_path = dir.path().join("usb-ffx00-stock.bin");
-    let kern_v1_path = dir.path().join("zImage-v1-dtb");
-    let initrd_v1_path = dir.path().join("initramfs-v1.cpio.zst");
-    let kern_v2_path = dir.path().join("zImage-v2-dtb");
-    let initrd_v2_path = dir.path().join("initramfs-v2.cpio.zst");
-
-    let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
-    let factory_full_sha = Sha256::hash_bytes(&factory_img);
-    let stock_start = (STOCK_PROTECTED_FIRST_SECTOR as usize) * SECTOR_SIZE;
-    let stock_end = ((STOCK_PROTECTED_LAST_SECTOR_INCL + 1) as usize) * SECTOR_SIZE;
-    let factory_stock_sha = Sha256::hash_bytes(&factory_img[stock_start..stock_end]);
-    let expected_stock_0_7783_sha = Sha256::hash_bytes(&factory_img[..STOCK_EMBED_BYTES]);
-
-    fs::write(&target_path, &factory_img).unwrap();
-    fs::write(&factory_s0_path, factory_s0).unwrap();
-
-    // Realistic Phase 2B Split-TOOB sizes:
-    //   kernel = 4.81 MiB (strictly < 7.968 MiB), initramfs = 8.81 MiB ZSTD (+3.80 MiB Stock = ~17.42 MiB <= 17.808 MiB!)
-    let kern_v1 = make_synthetic_zimage_dtb(4_990_000, 40_960);
-    let kern_v1_sha = Sha256::hash_bytes(&kern_v1);
-    fs::write(&kern_v1_path, &kern_v1).unwrap();
-
-    // Non-4-byte-aligned ZSTD length (exercises concat_pad_len 4-byte alignment!)
-    let mut initrd_v1 = vec![0x33u8; 9_236_481];
-    initrd_v1[..4].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]); // ZSTD magic
-    for (i, b) in initrd_v1[4..4096].iter_mut().enumerate() {
-        *b = ((i * 73 + 19) & 0xff) as u8;
-    }
-    let initrd_v1_sha = Sha256::hash_bytes(&initrd_v1);
-    fs::write(&initrd_v1_path, &initrd_v1).unwrap();
-
-    let auth = WriteSafetyAuth {
-        allow_regular_file: true,
-        ..WriteSafetyAuth::default()
-    };
-
-    // 1. Fresh Split-TOOB install with Layer-4 USB backup + embedded user Stock CPIO
-    let rep = install_split_toob(
-        &target_path,
-        &kern_v1_path,
-        &initrd_v1_path,
-        &factory_s0_path,
-        &SplitInstallOptions {
-            cmdline: "greenlight.direct_ibc=1 greenlight.split=1".to_string(),
-            expected_stock_sha256: Some(factory_stock_sha),
-            expected_kernel_sha256: Some(kern_v1_sha),
-            expected_initramfs_sha256: Some(initrd_v1_sha),
-            embed_stock_cpio: true,
-            backup_stock_out: Some(backup_stock_path.clone()),
-            boot1_path: None,
-            require_clean_canvas: true,
-            allow_upgrade_from_option_a2: false,
-            stage_a_only: false,
-            dry_run: false,
-            auth,
-        },
-    )
-    .expect("fresh Split-TOOB install");
-    assert!(rep.sector0_flipped);
-    assert!(!rep.stage0_reverted_stock);
-    assert!(rep.embedded_stock_cpio);
-    assert_eq!(rep.initrd_start_sector % SPLIT_INITRD_ALIGN_SECTORS, 0);
-    assert!(rep.tail_margin_sectors >= 64);
-    assert_eq!(rep.stock_protected_sha256, factory_stock_sha);
-
-    // Layer 4 USB backup must be bit-exact sectors 0..=7,783 (3,985,408 B)
-    let backup_bytes = fs::read(&backup_stock_path).unwrap();
-    assert_eq!(backup_bytes.len(), STOCK_EMBED_BYTES);
-    assert_eq!(Sha256::hash_bytes(&backup_bytes), expected_stock_0_7783_sha);
-
-    // Verify 3-entry Split-TOOB + bit-exact embedded /lib/stock/ffx00-stock.bin!
-    let ver = verify_split_toob(
-        &target_path,
-        &kern_v1_path,
-        &initrd_v1_path,
-        Some(&factory_s0_path),
-        Some(factory_stock_sha),
-    )
-    .expect("verify Split-TOOB");
-    assert!(ver.embedded_stock_verified);
-    assert_eq!(ver.kernel_sha256, kern_v1_sha);
-    assert_eq!(ver.base_initramfs_sha256, initrd_v1_sha);
-    assert_eq!(ver.cmdline, "greenlight.direct_ibc=1 greenlight.split=1");
-
-    // 2. Stage-0 Safe Update (Split v1 -> Split v2):
-    //    With --stage-a-only, sector 0 MUST revert to factory Stock BEFORE writing v2!
-    let mut kern_v2 = make_synthetic_zimage_dtb(3_500_000, 40_960);
-    kern_v2[0x100] ^= 0x55;
-    let kern_v2_sha = Sha256::hash_bytes(&kern_v2);
-    fs::write(&kern_v2_path, &kern_v2).unwrap();
-
-    let mut initrd_v2 = vec![0x44u8; 4_194_307];
-    initrd_v2[..4].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
-    let initrd_v2_sha = Sha256::hash_bytes(&initrd_v2);
-    fs::write(&initrd_v2_path, &initrd_v2).unwrap();
-
-    let st0_a = install_split_toob(
-        &target_path,
-        &kern_v2_path,
-        &initrd_v2_path,
-        &factory_s0_path,
-        &SplitInstallOptions {
-            cmdline: "greenlight.direct_ibc=1 ver=2".to_string(),
-            expected_stock_sha256: Some(factory_stock_sha),
-            expected_kernel_sha256: Some(kern_v2_sha),
-            expected_initramfs_sha256: Some(initrd_v2_sha),
-            allow_upgrade_from_option_a2: true,
-            stage_a_only: true,
-            dry_run: false,
-            auth,
-            ..SplitInstallOptions::default()
-        },
-    )
-    .expect("Stage-0 + Stage-A Split-TOOB upgrade");
-    assert!(st0_a.stage0_reverted_stock);
-    assert!(!st0_a.sector0_flipped);
-    let mid_img = fs::read(&target_path).unwrap();
-    assert_eq!(
-        &mid_img[..SECTOR_SIZE],
-        &factory_s0,
-        "Stage-0 MUST revert sector 0 to Stock BEFORE Stage A!"
-    );
-
-    // Complete v2 commit (now sector 0 is factory_s0, tail is dirty so require_clean_canvas=false or re-install v1 first)
-    let upg = install_split_toob(
-        &target_path,
-        &kern_v2_path,
-        &initrd_v2_path,
-        &factory_s0_path,
-        &SplitInstallOptions {
-            cmdline: "greenlight.direct_ibc=1 ver=2".to_string(),
-            expected_stock_sha256: Some(factory_stock_sha),
-            require_clean_canvas: false,
-            allow_upgrade_from_option_a2: true,
-            stage_a_only: false,
-            dry_run: false,
-            auth,
-            ..SplitInstallOptions::default()
-        },
-    )
-    .expect("commit Split-TOOB v2");
-    assert!(upg.sector0_flipped);
-    let ver2 = verify_split_toob(
-        &target_path,
-        &kern_v2_path,
-        &initrd_v2_path,
-        Some(&factory_s0_path),
-        Some(factory_stock_sha),
-    )
-    .expect("verify Split-TOOB v2");
-    assert!(ver2.embedded_stock_verified);
-    assert_eq!(ver2.kernel_sha256, kern_v2_sha);
-
-    // 3. Oversized Split-TOOB kernel (> 7.968 MiB) & overflowing total (> 44,680) MUST fail closed!
-    let too_big_kern = dir.path().join("oversized-split-kern");
-    fs::write(
-        &too_big_kern,
-        make_synthetic_zimage_dtb(SPLIT_KERNEL_MAX_BYTES, 4096),
-    )
-    .unwrap();
-    assert!(matches!(
-        install_split_toob(
-            &target_path,
-            &too_big_kern,
-            &initrd_v2_path,
-            &factory_s0_path,
-            &SplitInstallOptions {
-                allow_upgrade_from_option_a2: true,
-                dry_run: true,
-                ..SplitInstallOptions::default()
-            }
-        ),
-        Err(OptionA2Error::InvalidInput(_))
-    ));
-
-    let too_big_initrd = dir.path().join("oversized-split-initrd");
-    let mut big_i = vec![0x77u8; 12_000_000];
-    big_i[..4].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
-    fs::write(&too_big_initrd, &big_i).unwrap();
-    assert!(matches!(
-        install_split_toob(
-            &target_path,
-            &kern_v1_path,
-            &too_big_initrd,
-            &factory_s0_path,
-            &SplitInstallOptions {
-                allow_upgrade_from_option_a2: true,
-                dry_run: true,
-                ..SplitInstallOptions::default()
-            }
-        ),
-        Err(OptionA2Error::IbcReadBugRisk(_))
-    ));
-
-    // 4. Byte-identical 22.9 MiB factory revert (cmp=0 against factory SHA-256!)
-    let rev = revert_to_factory(
-        &target_path,
-        &factory_s0_path,
-        &RevertOptions {
-            expected_stock_sha256: Some(factory_stock_sha),
-            restore_erased_fill: true,
-            dry_run: false,
-            auth,
-            ..RevertOptions::default()
-        },
-    )
-    .expect("revert Split-TOOB to factory");
-    assert_eq!(rev.full_image_sha256, factory_full_sha);
-
-    // Verify pure-Rust CPIO helper rejects path traversal
-    assert!(cpio::build_stock_cpio_trailer(b"abc", "../etc/passwd").is_err());
-    assert!(cpio::build_stock_cpio_trailer(b"abc", "/abs/path").is_err());
 }
 
 #[test]
@@ -1103,17 +446,17 @@ fn phase2b_6layer_preflight_bootloader_allowlist_and_clean_canvas() {
 }
 
 #[test]
-fn phase2b_pid1_flash_helper_update_and_uninstall_round_trip() {
+fn phase2b_pid1_flash_helper_uninstall_and_backup_stock_round_trip() {
     use option_a2_ffx00::pid1_helper::{FlashHelperConfig, parse_action_env, should_auto_run_pid1};
-    use option_a2_ffx00::{SplitInstallOptions, install_split_toob, verify_split_toob};
 
     assert!(!should_auto_run_pid1(Some("option-a2-ffx00")));
     assert!(!should_auto_run_pid1(None));
 
-    // Parser fail-closed checks
+    // Parser fail-closed checks (retired Split-TOOB `update` & 3-part `path-a-install` MUST fail closed!)
     assert!(parse_action_env("GL_FH_ACTION=bogus\n").is_err());
     assert!(parse_action_env("GL_FH_ACTION=uninstall\nUNKNOWN_KEY=1\n").is_err());
     assert!(parse_action_env("GL_FH_ACTION=update\n").is_err());
+    assert!(parse_action_env("GL_FH_ACTION=path-a-install\n").is_err());
     assert!(matches!(
         parse_action_env("GL_FH_ACTION='uninstall'\nGL_FH_RESTORE_ERASED_FILL='1'\n").unwrap(),
         FlashHelperConfig::Uninstall {
@@ -1125,11 +468,7 @@ fn phase2b_pid1_flash_helper_update_and_uninstall_round_trip() {
     let dir = TempDir::new("pid1-flash-helper");
     let ffx = dir.path().join("mock-ffx00.bin");
     let factory_s0_path = dir.path().join("factory-sector0.bin");
-    let k1_path = dir.path().join("kernel-v1.dtb");
-    let ir1_path = dir.path().join("initramfs-v1.cpio.zst");
-    let k2_path = dir.path().join("kernel-v2.dtb");
-    let ir2_path = dir.path().join("initramfs-v2.cpio.zst");
-    let env_update = dir.path().join("action-update.env");
+    let s1_path = dir.path().join("mzd-stage1.bin");
     let env_uninstall = dir.path().join("action-uninstall.env");
 
     let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
@@ -1141,91 +480,30 @@ fn phase2b_pid1_flash_helper_update_and_uninstall_round_trip() {
     fs::write(&ffx, &factory_img).unwrap();
     fs::write(&factory_s0_path, factory_s0).unwrap();
 
-    let k1 = make_synthetic_zimage_dtb(98_304, 4096);
-    let mut ir1 = vec![0x28, 0xb5, 0x2f, 0xfd]; // zstd magic
-    ir1.extend((0..32_768).map(|i| (i as u8).wrapping_mul(13)));
-    fs::write(&k1_path, &k1).unwrap();
-    fs::write(&ir1_path, &ir1).unwrap();
+    let s1 =
+        mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0xaau8; 76 * 1024]);
+    fs::write(&s1_path, &s1).unwrap();
 
-    // Seed initial Split-TOOB v1 install
+    // Seed initial Stage 1 install via install_stage1_toob
     let auth = WriteSafetyAuth {
         allow_regular_file: true,
         ..WriteSafetyAuth::default()
     };
-    install_split_toob(
+    install_stage1_toob(
         &ffx,
-        &k1_path,
-        &ir1_path,
-        &factory_s0_path,
-        &SplitInstallOptions {
+        &s1_path,
+        &factory_s0,
+        &Stage1InstallOptions {
             expected_stock_sha256: Some(factory_stock_sha),
             dry_run: false,
             auth,
-            ..SplitInstallOptions::default()
+            ..Stage1InstallOptions::default()
         },
     )
-    .expect("seed Split-TOOB v1");
+    .expect("seed Stage 1 MZD1");
 
-    // 1. Execute Stage-0 Safe Update v1 -> v2 via `flash-helper-exec` CLI
-    let k2 = make_synthetic_zimage_dtb(114_688, 4096);
-    let mut ir2 = vec![0x28, 0xb5, 0x2f, 0xfd];
-    ir2.extend((0..40_960).map(|i| (i as u8).wrapping_mul(29).wrapping_add(7)));
-    let k2_sha = Sha256::hash_bytes(&k2);
-    let ir2_sha = Sha256::hash_bytes(&ir2);
-    fs::write(&k2_path, &k2).unwrap();
-    fs::write(&ir2_path, &ir2).unwrap();
-
-    fs::write(
-        &env_update,
-        format!(
-            "GL_FH_ACTION=update\n\
-             GL_FH_FACTORY_SECTOR0={}\n\
-             GL_FH_KERNEL_PATH={}\n\
-             GL_FH_KERNEL_SHA256={k2_sha}\n\
-             GL_FH_INITRAMFS_PATH={}\n\
-             GL_FH_INITRAMFS_SHA256={ir2_sha}\n\
-             GL_FH_CMDLINE=greenlight.direct_ibc=1 helper=v2\n\
-             GL_FH_EXPECTED_STOCK_SHA256={factory_stock_sha}\n",
-            factory_s0_path.display(),
-            k2_path.display(),
-            ir2_path.display(),
-        ),
-    )
-    .unwrap();
-
+    // 1. Execute Uninstall via `flash-helper-exec` CLI -> byte-identical 22.9 MiB factory image!
     let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
-    let out_upd = Command::new(bin)
-        .args([
-            "flash-helper-exec",
-            "--target",
-            ffx.to_str().unwrap(),
-            "--action-env",
-            env_update.to_str().unwrap(),
-            "--allow-regular-file",
-        ])
-        .output()
-        .expect("run flash-helper-exec update");
-    assert!(
-        out_upd.status.success(),
-        "flash-helper-exec update failed: {}",
-        String::from_utf8_lossy(&out_upd.stderr)
-    );
-    let upd_stdout = String::from_utf8_lossy(&out_upd.stdout);
-    assert!(upd_stdout.contains("GL_FLASH_HELPER_OK: action=update layout=split-toob"));
-
-    let ver = verify_split_toob(
-        &ffx,
-        &k2_path,
-        &ir2_path,
-        Some(&factory_s0_path),
-        Some(factory_stock_sha),
-    )
-    .expect("verify Split-TOOB after helper update");
-    assert_eq!(ver.kernel_sha256, k2_sha);
-    assert_eq!(ver.cmdline, "greenlight.direct_ibc=1 helper=v2");
-    assert!(ver.embedded_stock_verified);
-
-    // 2. Execute Uninstall via `flash-helper-exec` CLI -> byte-identical 22.9 MiB factory image!
     fs::write(
         &env_uninstall,
         format!(
@@ -1263,7 +541,7 @@ fn phase2b_pid1_flash_helper_update_and_uninstall_round_trip() {
         "flash-helper uninstall must restore byte-exact 22.9 MiB factory image (cmp=0)!"
     );
 
-    // 3. [P1-2] Verify `backup-stock --out <SYMLINK>` fails closed and does NOT clobber target!
+    // 2. [P1-2] Verify `backup-stock --out <SYMLINK>` fails closed and does NOT clobber target!
     let sentinel = dir.path().join("sentinel.bin");
     fs::write(&sentinel, b"DO-NOT-CLOBBER").unwrap();
     let sym_out = dir.path().join("symlink-backup.bin");
@@ -1450,18 +728,15 @@ fn phase2b_vip_keepalive_wire_protocol_spidev_guard_and_module_resolvers() {
     assert!(sd_re);
 
     // 5. requires_vip_keepalive policy
-    let dummy_sha = Sha256::hash_bytes(b"k");
-    assert!(requires_vip_keepalive(&FlashHelperConfig::Update {
-        factory_sector0_path: PathBuf::from("/gl-fh/factory-sector0.bin"),
-        kernel_path: PathBuf::from("/gl-fh/kernel.dtb"),
-        expected_kernel_sha256: dummy_sha,
-        initramfs_path: None,
-        expected_initramfs_sha256: None,
-        cmdline: "greenlight.direct_ibc=1".to_string(),
-        embed_stock_cpio: true,
+    assert!(requires_vip_keepalive(&FlashHelperConfig::Stage2Menu {
+        initial_screen: option_a2_ffx00::stage2_menu::Stage2InitialScreen::Menu,
+        factory_sector0_path: None,
         boot1_path: None,
-        os_name: "Custom OS".to_string(),
         expected_stock_sha256: None,
+        carrier_bin_path: None,
+        kexec_module_path: None,
+        bench_stdin: false,
+        cancel_exits_to_stock: false,
     }));
     assert!(requires_vip_keepalive(&FlashHelperConfig::Uninstall {
         factory_sector0_path: PathBuf::from("/gl-fh/factory-sector0.bin"),
@@ -1522,14 +797,10 @@ fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
         Mzf1AnchorOutcome, read_mzf1_anchor, resolve_factory_sector0_with_fallback,
         validate_boot1_target_path,
     };
-    use option_a2_ffx00::pid1_helper::parse_action_env;
     use option_a2_ffx00::preflight::{
         Boot1CanvasState, DEFAULT_GREENLIGHT_BOOT1_MAGICS, verify_boot1_clean_canvas,
     };
-    use option_a2_ffx00::{
-        SplitInstallOptions, extract_stock_toob_image, install_split_toob,
-        revert_to_factory_from_bytes,
-    };
+    use option_a2_ffx00::{extract_stock_toob_image, revert_to_factory_from_bytes};
 
     // 1. Forbidden boot1 paths MUST fail closed!
     for bad in [
@@ -1560,17 +831,9 @@ fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
     }
     assert!(validate_boot1_target_path(Path::new("/dev/mmcblk0boot1"), false).is_ok());
 
-    // 2. GL_FH_EMBED_STOCK=0 MUST fail closed!
-    assert!(matches!(
-        parse_action_env(
-            "GL_FH_ACTION=update\nGL_FH_KERNEL_PATH=/k\nGL_FH_KERNEL_SHA256=0000000000000000000000000000000000000000000000000000000000000000\nGL_FH_EMBED_STOCK=0\n"
-        ),
-        Err(OptionA2Error::SafetyInterlock(_))
-    ));
-
-    // 3. Full 0-byte-diff round-trip for BOTH 0x00 (MMC04G) and 0xFF blank factory boot1 fills:
-    //    Pristine factory -> Install OS-A -> Simulate mzd-persist GLC1/GLB1 writes ->
-    //    Overwrite OS-B (MZF1 preserved untouched!) -> Corrupt Slot A & verify self-heal ->
+    // 2. Full 0-byte-diff round-trip for BOTH 0x00 (MMC04G) and 0xFF blank factory boot1 fills:
+    //    Pristine factory -> Install Stage 1 v1 -> Simulate MZB1 + corrupt Slot A ->
+    //    Upgrade Stage 1 v2 (MZF1 preserved untouched & Slot A self-healed!) ->
     //    Zero-USB Uninstall (--restore-erased-fill --scrub-boot1) -> 0 bytes differ on BOTH chips!
     for fill_byte in [0x00u8, 0xffu8] {
         let dir = TempDir::new(&format!("mzf1-roundtrip-{fill_byte:02x}"));
@@ -1578,72 +841,47 @@ fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
         let boot1_path = dir.path().join("mock-boot1.bin");
         let factory_s0_path = dir.path().join("factory-sector0.bin");
         let stock_fallback_path = dir.path().join("ffx00-stock.bin");
-        let k_a_path = dir.path().join("os-a-kernel");
-        let ir_a_path = dir.path().join("os-a-initrd");
-        let k_b_path = dir.path().join("os-b-kernel");
-        let ir_b_path = dir.path().join("os-b-initrd");
+        let s1_a_path = dir.path().join("stage1-v1.bin");
+        let s1_b_path = dir.path().join("stage1-v2.bin");
 
         let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
         let factory_ffx_sha = Sha256::hash_bytes(&factory_img);
         let factory_stock_sha = Sha256::hash_bytes(&factory_img[512..(7789 * 512)]);
         fs::write(&ffx_path, &factory_img).unwrap();
         fs::write(&factory_s0_path, factory_s0).unwrap();
+        let (stock_bytes, _) = extract_stock_toob_image(&ffx_path, &factory_s0_path).unwrap();
+        fs::write(&stock_fallback_path, &stock_bytes).unwrap();
 
         let boot1_init = vec![fill_byte; 1024 * 1024]; // 1 MiB mock mmcblk0boot1
         let factory_boot1_sha = Sha256::hash_bytes(&boot1_init);
         fs::write(&boot1_path, &boot1_init).unwrap();
 
-        let k_a = make_synthetic_zimage_dtb(96 * 1024, 4096);
-        let mut ir_a = vec![0x28, 0xb5, 0x2f, 0xfd];
-        ir_a.extend((0..32_768).map(|i| (i as u8).wrapping_mul(13)));
-        fs::write(&k_a_path, &k_a).unwrap();
-        fs::write(&ir_a_path, &ir_a).unwrap();
-
-        let k_b = make_synthetic_zimage_dtb(104 * 1024, 4096);
-        let mut ir_b = vec![0x28, 0xb5, 0x2f, 0xfd];
-        ir_b.extend((0..40_960).map(|i| (i as u8).wrapping_mul(31).wrapping_add(9)));
-        fs::write(&k_b_path, &k_b).unwrap();
-        fs::write(&ir_b_path, &ir_b).unwrap();
+        let s1_a =
+            mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0x11u8; 76 * 1024]);
+        let s1_b =
+            mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 0, 1, 1, &vec![0x22u8; 76 * 1024]);
+        fs::write(&s1_a_path, &s1_a).unwrap();
+        fs::write(&s1_b_path, &s1_b).unwrap();
 
         let auth = WriteSafetyAuth {
             allow_regular_file: true,
             ..WriteSafetyAuth::default()
         };
 
-        // 3a. Refusing embed_stock_cpio = false MUST fail closed!
-        assert!(matches!(
-            install_split_toob(
-                &ffx_path,
-                &k_a_path,
-                &ir_a_path,
-                &factory_s0_path,
-                &SplitInstallOptions {
-                    embed_stock_cpio: false,
-                    boot1_path: Some(boot1_path.clone()),
-                    dry_run: false,
-                    auth,
-                    ..SplitInstallOptions::default()
-                }
-            ),
-            Err(OptionA2Error::SafetyInterlock(_))
-        ));
-
-        // 3b. Fresh install OS-A -> writes mirrored A/B MZF1 anchor with exact fill_byte!
-        let rep_a = install_split_toob(
+        // 2a. Fresh install Stage 1 v1 -> writes mirrored A/B MZF1 anchor with exact fill_byte!
+        let rep_a = install_stage1_toob(
             &ffx_path,
-            &k_a_path,
-            &ir_a_path,
-            &factory_s0_path,
-            &SplitInstallOptions {
+            &s1_a_path,
+            &factory_s0,
+            &Stage1InstallOptions {
                 expected_stock_sha256: Some(factory_stock_sha),
                 boot1_path: Some(boot1_path.clone()),
-                backup_stock_out: Some(stock_fallback_path.clone()),
                 dry_run: false,
                 auth,
-                ..SplitInstallOptions::default()
+                ..Stage1InstallOptions::default()
             },
         )
-        .expect("fresh OS-A Split-TOOB install with MZF1");
+        .expect("fresh Stage 1 install with MZF1");
         assert_eq!(
             rep_a.mzf1_outcome,
             Some(Mzf1AnchorOutcome::WrittenFresh {
@@ -1661,37 +899,37 @@ fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
             verify_boot1_clean_canvas(&boot1_path, true, DEFAULT_GREENLIGHT_BOOT1_MAGICS).unwrap();
         assert_eq!(st, Boot1CanvasState::ExistingGreenlight(*b"MZF1"));
 
-        // 3c. Simulate runtime mzd-persist writing GLC1 (0x00000/0x00800) + GLB1 (0x01000) + GLM1 (0x21000)
-        //     Verify ZERO overlap with MZF1 at 0x00400/0x00C00!
+        // 2b. Write MZB1 at sectors 1/5 (0x200 / 0xA00) and corrupt MZF1 Slot A to prove
+        //     ZERO overlap with MZF1 (0x400 / 0xC00) and Stage 1 upgrade self-heals Slot A!
+        mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1(
+            &boot1_path,
+            &mzd_boot_layout::mzb1::Mzb1ControlBlock::default(),
+            true,
+        )
+        .unwrap();
         {
             let mut raw = fs::read(&boot1_path).unwrap();
-            raw[0x00000..0x00004].copy_from_slice(b"GLC1");
-            raw[0x00800..0x00804].copy_from_slice(b"GLC1");
-            raw[0x01000..0x01004].copy_from_slice(b"GLB1");
-            raw[0x21000..0x21004].copy_from_slice(b"GLM1");
-            // Also corrupt MZF1 Slot A to prove OS-B upgrade self-heals Slot A from Slot B!
             raw[MZF1_SLOT_A_OFFSET as usize + 100] ^= 0x55;
             fs::write(&boot1_path, raw).unwrap();
         }
         let torn = read_mzf1_anchor(&boot1_path).unwrap().unwrap();
         assert!(!torn.slot_a_valid && torn.slot_b_valid);
 
-        // 3d. Overwrite OS-A -> OS-B: preserves MZF1 untouched & heals torn Slot A!
-        let rep_b = install_split_toob(
+        // 2c. Upgrade Stage 1 v1 -> v2: preserves MZF1 untouched & heals torn Slot A!
+        let rep_b = install_stage1_toob(
             &ffx_path,
-            &k_b_path,
-            &ir_b_path,
-            &factory_s0_path,
-            &SplitInstallOptions {
+            &s1_b_path,
+            &factory_s0,
+            &Stage1InstallOptions {
                 expected_stock_sha256: Some(factory_stock_sha),
                 boot1_path: Some(boot1_path.clone()),
                 allow_upgrade_from_option_a2: true,
                 dry_run: false,
                 auth,
-                ..SplitInstallOptions::default()
+                ..Stage1InstallOptions::default()
             },
         )
-        .expect("OS-A -> OS-B Split-TOOB overwrite");
+        .expect("Stage 1 v1 -> v2 upgrade");
         assert_eq!(
             rep_b.mzf1_outcome,
             Some(Mzf1AnchorOutcome::Preserved {
@@ -1703,7 +941,7 @@ fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
         assert!(healed.slot_a_valid && healed.slot_b_valid);
         assert_eq!(healed.anchor.boot1_factory_fill, fill_byte);
 
-        // 3e. Resolve factory Sector 0 purely from MZF1 (Zero-USB!) and execute full 0-byte-diff revert!
+        // 2d. Resolve factory Sector 0 purely from MZF1 (Zero-USB!) and execute full 0-byte-diff revert!
         let resolved =
             resolve_factory_sector0_with_fallback(Some(&boot1_path), Some(&stock_fallback_path))
                 .expect("resolve factory sector 0 from MZF1");
@@ -1740,8 +978,7 @@ fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
         assert_eq!(fs::read(&ffx_path).unwrap(), factory_img);
         assert_eq!(fs::read(&boot1_path).unwrap(), boot1_init);
 
-        // 3f. Even if boot1 is completely wiped (all zeros), fallback to /lib/stock/ffx00-stock.bin[0..512]
-        //     STILL resolves factory Sector 0 cleanly for Zero-USB Uninstall!
+        // 2e. Even if boot1 is completely wiped (all zeros), fallback to stock TOOB STILL resolves factory Sector 0!
         let wiped_b1 = dir.path().join("wiped-boot1.bin");
         fs::write(&wiped_b1, vec![0u8; 512 * 1024]).unwrap();
         let fb = resolve_factory_sector0_with_fallback(Some(&wiped_b1), Some(&stock_fallback_path))
@@ -1749,7 +986,7 @@ fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
         assert_eq!(fb.source, FactorySector0Source::StockToobFallback);
         assert_eq!(fb.factory_sector0, factory_s0);
 
-        // 3g. MZF1 codec rejects bit flips & disagreed A/B slots fail-closed!
+        // 2f. MZF1 codec rejects bit flips & disagreed A/B slots fail-closed!
         let enc = Mzf1Anchor::new(factory_s0, factory_stock_sha, fill_byte)
             .unwrap()
             .encode();
@@ -1785,231 +1022,15 @@ fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
 }
 
 #[test]
-fn path_a_cli_install_ab_swap_and_0byte_uninstall_e2e() {
-    use mzd_boot_layout::{
-        FactoryMbrLayout, MBR_SIG_OFFSET, MBR_SIGNATURE, MBR_TABLE_OFFSET, MbrPartition,
-    };
-
-    let dir = TempDir::new("path_a_cli_e2e");
-    let ffx = dir.path().join("ffx00.bin");
-    let boot1 = dir.path().join("boot1.bin");
-    let mbr = dir.path().join("mmcblk0.mbr");
-    let p1_dir = dir.path().join("p1");
-    let p3_dir = dir.path().join("p3");
-    let scratch_dir = dir.path().join("scratch");
-    let os_a_dir = dir.path().join("os-a");
-    let os_b_dir = dir.path().join("os-b");
-    let prog_json = dir.path().join("progress.json");
-
-    fs::create_dir_all(p1_dir.join("jci/resources")).unwrap();
-    fs::create_dir_all(&p3_dir).unwrap();
-    fs::create_dir_all(&scratch_dir).unwrap();
-    fs::create_dir_all(os_a_dir.join("sbin")).unwrap();
-    fs::create_dir_all(os_b_dir.join("sbin")).unwrap();
-
-    fs::write(p1_dir.join("jci/resources/map.dat"), vec![0x42u8; 32_768]).unwrap();
-    fs::write(os_a_dir.join("sbin/init"), b"#!/bin/sh\necho os-a\n").unwrap();
-    fs::write(os_b_dir.join("sbin/init"), b"#!/bin/sh\necho os-b\n").unwrap();
-
-    let (ffx_bytes, _factory_s0) = make_synthetic_factory_ffx00();
-    let factory_full_sha = Sha256::hash_bytes(&ffx_bytes);
-    fs::write(&ffx, &ffx_bytes).unwrap();
-    fs::write(&boot1, vec![0x00u8; 512 * 1024]).unwrap();
-
-    let factory = FactoryMbrLayout::hardware_factory();
-    let enc_part = |p: MbrPartition| -> [u8; 16] {
-        let mut e = [0u8; 16];
-        e[4] = p.partition_type;
-        e[8..12].copy_from_slice(&(p.start_sector as u32).to_le_bytes());
-        e[12..16].copy_from_slice(&(p.sector_count as u32).to_le_bytes());
-        e
-    };
-    let mut factory_mbr = [0u8; 512];
-    factory_mbr[MBR_TABLE_OFFSET..MBR_TABLE_OFFSET + 16].copy_from_slice(&enc_part(factory.p1));
-    factory_mbr[MBR_TABLE_OFFSET + 16..MBR_TABLE_OFFSET + 32]
-        .copy_from_slice(&enc_part(factory.p2));
-    factory_mbr[MBR_SIG_OFFSET..512].copy_from_slice(&MBR_SIGNATURE);
-    fs::write(&mbr, factory_mbr).unwrap();
-
-    let mb_k = dir.path().join("mzd-boot-zImage.dtb");
-    let mb_ir = dir.path().join("mzd-boot-initramfs.cpio.zst");
-    fs::write(&mb_k, make_synthetic_zimage_dtb(98_304, 4096)).unwrap();
-    let mut ir_bytes = vec![0x28, 0xb5, 0x2f, 0xfd];
-    ir_bytes.extend((0..32_768).map(|i| (i as u8).wrapping_mul(17)));
-    fs::write(&mb_ir, &ir_bytes).unwrap();
-
-    let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
-
-    // 1. First-time Path A install via CLI
-    let out_inst = Command::new(bin)
-        .args([
-            "path-a-install",
-            "--target",
-            ffx.to_str().unwrap(),
-            "--mbr-dev",
-            mbr.to_str().unwrap(),
-            "--p1-dir",
-            p1_dir.to_str().unwrap(),
-            "--p3-dir",
-            p3_dir.to_str().unwrap(),
-            "--scratch-dir",
-            scratch_dir.to_str().unwrap(),
-            "--rootfs-dir",
-            os_a_dir.to_str().unwrap(),
-            "--os-name",
-            "Greenlight",
-            "--os-version",
-            "0.4.0",
-            "--mzd-boot-kernel",
-            mb_k.to_str().unwrap(),
-            "--mzd-boot-initramfs",
-            mb_ir.to_str().unwrap(),
-            "--boot1",
-            boot1.to_str().unwrap(),
-            "--min-scratch-bytes",
-            "1048576",
-            "--progress-file",
-            prog_json.to_str().unwrap(),
-            "--allow-regular-file",
-        ])
-        .output()
-        .expect("run path-a-install");
-    assert!(
-        out_inst.status.success(),
-        "path-a-install failed: {}",
-        String::from_utf8_lossy(&out_inst.stderr)
-    );
-    let inst_out = String::from_utf8_lossy(&out_inst.stdout);
-    assert!(inst_out.contains("PATH_A_INSTALL_OK: resumed=none slot=a"));
-    assert!(inst_out.contains("recovery_cleaned=1"));
-    assert!(
-        fs::read_to_string(&prog_json)
-            .unwrap()
-            .contains("\"pct\":100")
-    );
-    assert_ne!(fs::read(&mbr).unwrap(), factory_mbr.to_vec());
-
-    // 2. Thrash-free A/B swap via CLI (identical mzd-boot -> skipped=1, Slot B pending!)
-    let out_swap = Command::new(bin)
-        .args([
-            "path-a-swap",
-            "--p3-dir",
-            p3_dir.to_str().unwrap(),
-            "--rootfs-dir",
-            os_b_dir.to_str().unwrap(),
-            "--os-name",
-            "MyOS",
-            "--os-version",
-            "1.0",
-            "--target",
-            ffx.to_str().unwrap(),
-            "--mzd-boot-kernel",
-            mb_k.to_str().unwrap(),
-            "--mzd-boot-initramfs",
-            mb_ir.to_str().unwrap(),
-            "--boot1",
-            boot1.to_str().unwrap(),
-            "--allow-regular-file",
-        ])
-        .output()
-        .expect("run path-a-swap");
-    assert!(
-        out_swap.status.success(),
-        "path-a-swap failed: {}",
-        String::from_utf8_lossy(&out_swap.stderr)
-    );
-    let swap_out = String::from_utf8_lossy(&out_swap.stdout);
-    assert!(
-        swap_out.contains("PATH_A_SWAP_OK: prev_slot=a target_slot=b default_os=custom")
-            && swap_out.contains("mzd_boot_skipped=1")
-    );
-
-    // 3. Full Option 2A Uninstall via CLI -> exact 512 B MBR + exact 22.9 MiB ffx00 + exact p1!
-    let out_un = Command::new(bin)
-        .args([
-            "path-a-uninstall",
-            "--target",
-            ffx.to_str().unwrap(),
-            "--mbr-dev",
-            mbr.to_str().unwrap(),
-            "--p1-dir",
-            p1_dir.to_str().unwrap(),
-            "--p3-dir",
-            p3_dir.to_str().unwrap(),
-            "--scratch-dir",
-            scratch_dir.to_str().unwrap(),
-            "--os-name",
-            "MyOS 1.0",
-            "--boot1",
-            boot1.to_str().unwrap(),
-            "--min-scratch-bytes",
-            "1048576",
-            "--allow-regular-file",
-        ])
-        .output()
-        .expect("run path-a-uninstall");
-    assert!(
-        out_un.status.success(),
-        "path-a-uninstall failed: {}",
-        String::from_utf8_lossy(&out_un.stderr)
-    );
-    let un_out = String::from_utf8_lossy(&out_un.stdout);
-    assert!(un_out.contains("PATH_A_UNINSTALL_OK: resumed=none"));
-    assert!(un_out.contains("boot1_scrubbed=1 recovery_cleaned=1"));
-    assert_eq!(fs::read(&mbr).unwrap(), factory_mbr.to_vec());
-    assert_eq!(
-        Sha256::hash_bytes(&fs::read(&ffx).unwrap()),
-        factory_full_sha
-    );
-    assert_eq!(
-        fs::read(p1_dir.join("jci/resources/map.dat")).unwrap(),
-        vec![0x42u8; 32_768]
-    );
-}
-
-#[test]
 fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     use option_a2_ffx00::pid1_helper::{
         FlashHelperConfig, parse_action_env, parse_elf_pt_interp, requires_vip_keepalive,
         resolve_ext4_module_paths,
     };
 
-    let ksha = "1".repeat(64);
-    let irsha = "2".repeat(64);
-    let raw_install = format!(
-        "GL_FH_ACTION=path-a-install\n\
-         GL_FH_FACTORY_SECTOR0=/gl-fh/factory-sector0.bin\n\
-         GL_FH_KERNEL_PATH=/gl-fh/kernel.dtb\n\
-         GL_FH_KERNEL_SHA256={ksha}\n\
-         GL_FH_INITRAMFS_PATH=/gl-fh/initramfs.bin\n\
-         GL_FH_INITRAMFS_SHA256={irsha}\n\
-         GL_FH_CMDLINE=mzd.direct_ibc=1\n\
-         GL_FH_ROOTFS_REL=boot/rootfs\n\
-         GL_FH_OS_NAME=Greenlight\n\
-         GL_FH_OS_VERSION=0.5.0\n\
-         GL_FH_SCRATCH_DEV=/dev/sda1\n"
-    );
-    let cfg_i = parse_action_env(&raw_install).expect("parse path-a-install");
-    assert!(requires_vip_keepalive(&cfg_i));
-    match &cfg_i {
-        FlashHelperConfig::PathAInstall {
-            rootfs_rel,
-            os_name,
-            os_version,
-            scratch_dev,
-            ..
-        } => {
-            assert_eq!(rootfs_rel, "boot/rootfs");
-            assert_eq!(os_name, "Greenlight");
-            assert_eq!(os_version.as_deref(), Some("0.5.0"));
-            assert_eq!(scratch_dev.as_deref(), Some("/dev/sda1"));
-        }
-        other => panic!("unexpected cfg: {other:?}"),
-    }
-
-    // Traversal rootfs_rel and non-removable scratch_dev MUST be rejected fail-closed!
-    assert!(parse_action_env(&raw_install.replace("boot/rootfs", "../etc")).is_err());
-    assert!(parse_action_env(&raw_install.replace("/dev/sda1", "/dev/mmcblk0p2")).is_err());
+    // Retired legacy `path-a-install` and `update` actions MUST fail closed!
+    assert!(parse_action_env("GL_FH_ACTION=path-a-install\n").is_err());
+    assert!(parse_action_env("GL_FH_ACTION=update\n").is_err());
 
     let raw_uninstall = "GL_FH_ACTION=path-a-uninstall\nGL_FH_OS_NAME=Greenlight 0.5.0\nGL_FH_SCRATCH_DEV=/dev/sdb1\n";
     let cfg_u = parse_action_env(raw_uninstall).expect("parse path-a-uninstall");
@@ -2021,6 +1042,8 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
             ..
         } if d == "/dev/sdb1"
     ));
+    // Non-removable scratch_dev MUST be rejected fail-closed!
+    assert!(parse_action_env(&raw_uninstall.replace("/dev/sdb1", "/dev/mmcblk0p2")).is_err());
 
     // P0-3: Verify Stock 3.0.35 ext4 module resolution order (`mbcache -> jbd2 -> ext4`)
     let tmp = TempDir::new("ext4-mods");
@@ -2167,7 +1190,6 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     assert!(mmc_mods[1].ends_with("kernel/drivers/mmc/host/sdhci.ko"));
     assert!(mmc_mods[2].ends_with("kernel/drivers/mmc/host/sdhci-platform.ko"));
     assert!(mmc_mods[3].ends_with("kernel/drivers/mmc/card/mmc_block.ko"));
-    assert!(option_a2_ffx00::pid1_helper::needs_mmc_modules(&cfg_i));
     assert!(option_a2_ffx00::pid1_helper::needs_mmc_modules(&cfg_u));
 
     // Stock 3.0.35 pre-exported named sysfs GPIO aliases with spaces (`Watchdog Disable`,
@@ -2321,123 +1343,22 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
 }
 
 #[test]
-fn cli_path_a_swap_and_pid1_env_support_fat32_rootfs_tar_with_sha256() {
-    use mzd_boot_layout::boot_state::{
-        BOOT_STATE_REL_PATH, BootState, SlotId, SlotMetadata, save_boot_state_atomic,
-    };
-    use option_a2_ffx00::pid1_helper::{FlashHelperConfig, parse_action_env};
-    use option_a2_ffx00::tar_stream::{TarTreePolicy, archive_dir_to_tar_with_policy};
-
-    let tmp = TempDir::new("cli-patha-rftar");
-    let p3_dir = tmp.path().join("p3");
-    let src_dir = tmp.path().join("os-src");
-    fs::create_dir_all(src_dir.join("bin")).unwrap();
-    fs::write(src_dir.join("init"), b"#!/bin/sh\necho ok\n").unwrap();
-    fs::write(src_dir.join("bin/app"), b"BIN").unwrap();
-    let tar_path = tmp.path().join("rootfs.tar");
-    let rep =
-        archive_dir_to_tar_with_policy(&src_dir, &tar_path, TarTreePolicy::OsRootfs, |_, _| {})
-            .expect("archive rootfs.tar");
-
-    let mut init_slot = SlotMetadata::empty(SlotId::A);
-    init_slot.present = true;
-    init_slot.os_name = "InitialOS".to_string();
-    init_slot.rootfs_sha256 = Some("a".repeat(64));
-    let mut bs = BootState::new_empty();
-    bs.commit_slot_install(SlotId::A, init_slot, Some("b".repeat(64)))
-        .unwrap();
-    save_boot_state_atomic(&p3_dir.join(BOOT_STATE_REL_PATH), &bs).unwrap();
-
-    // 1. CLI `path-a-swap --rootfs-tar` + matching `--rootfs-tar-sha256` succeeds!
-    let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
-    let out = Command::new(bin)
-        .args([
-            "path-a-swap",
-            "--p3-dir",
-            p3_dir.to_str().unwrap(),
-            "--rootfs-tar",
-            tar_path.to_str().unwrap(),
-            "--rootfs-tar-sha256",
-            &rep.tar_sha256.to_string(),
-            "--os-name",
-            "Fat32SwapOS",
-            "--os-version",
-            "2.0.0",
-        ])
-        .output()
-        .expect("run path-a-swap --rootfs-tar");
-    assert!(
-        out.status.success(),
-        "path-a-swap --rootfs-tar failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("PATH_A_SWAP_OK: prev_slot=a target_slot=b"));
-    assert!(p3_dir.join("mzd-boot/slots/b/rootfs/init").is_file());
-
-    // 2. CLI mutually exclusive `--rootfs-dir` + `--rootfs-tar` MUST fail closed!
-    let bad_both = Command::new(bin)
-        .args([
-            "path-a-swap",
-            "--p3-dir",
-            p3_dir.to_str().unwrap(),
-            "--rootfs-dir",
-            src_dir.to_str().unwrap(),
-            "--rootfs-tar",
-            tar_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!bad_both.status.success());
-
-    // 3. PID-1 action.env parses `GL_FH_OS_ID` + `GL_FH_ROOTFS_REL=rootfs.tar` + `GL_FH_ROOTFS_SHA256=...`
-    let env_txt = format!(
-        "GL_FH_ACTION=path-a-install\n\
-         GL_FH_KERNEL_PATH=/gl-fh/kernel.dtb\n\
-         GL_FH_KERNEL_SHA256={}\n\
-         GL_FH_INITRAMFS_PATH=/gl-fh/initramfs.bin\n\
-         GL_FH_INITRAMFS_SHA256={}\n\
-         GL_FH_CMDLINE=mzd.direct_ibc=1\n\
-         GL_FH_OS_ID=greenlight\n\
-         GL_FH_ROOTFS_REL=rootfs.tar\n\
-         GL_FH_ROOTFS_SHA256={}\n",
-        "1".repeat(64),
-        "2".repeat(64),
-        rep.tar_sha256
-    );
-    let parsed = parse_action_env(&env_txt).expect("parse rootfs.tar action.env");
-    assert!(matches!(
-        parsed,
-        FlashHelperConfig::PathAInstall {
-            ref os_id,
-            ref rootfs_rel,
-            expected_rootfs_sha256: Some(d),
-            ..
-        } if os_id.as_deref() == Some("greenlight") && rootfs_rel == "rootfs.tar" && d == rep.tar_sha256
-    ));
-    // Invalid GL_FH_OS_ID MUST fail closed!
-    assert!(
-        parse_action_env(&env_txt.replace("GL_FH_OS_ID=greenlight", "GL_FH_OS_ID=Bad ID")).is_err()
-    );
-
-    // 4. VipLinkMini tracks edge-deduped Commander OK (`0x009e` and `0x00ab`) for Complete/Error confirm!
-    {
-        use option_a2_ffx00::pid1_helper::{VipLinkMini, encode_vip_frame};
-        let mut link = VipLinkMini::new();
-        assert_eq!(link.ok_presses, 0);
-        // Press 0x009e twice without release -> counted ONCE
-        link.on_rx_frame(&encode_vip_frame(0x009e, &[1]), false);
-        link.on_rx_frame(&encode_vip_frame(0x009e, &[1]), false);
-        assert_eq!(link.ok_presses, 1);
-        // Release via 0x008a -> next press via 0x00ab increments to 2
-        link.on_rx_frame(&encode_vip_frame(0x008a, &[]), false);
-        link.on_rx_frame(&encode_vip_frame(0x00ab, &[1]), false);
-        assert_eq!(link.ok_presses, 2);
-        // Release via payload[0]=0 -> next press increments to 3
-        link.on_rx_frame(&encode_vip_frame(0x00ab, &[0]), false);
-        link.on_rx_frame(&encode_vip_frame(0x00ab, &[1]), false);
-        assert_eq!(link.ok_presses, 3);
-    }
+fn pid1_vip_link_mini_edge_dedupes_commander_ok() {
+    use option_a2_ffx00::pid1_helper::{VipLinkMini, encode_vip_frame};
+    let mut link = VipLinkMini::new();
+    assert_eq!(link.ok_presses, 0);
+    // Press 0x009e twice without release -> counted ONCE
+    link.on_rx_frame(&encode_vip_frame(0x009e, &[1]), false);
+    link.on_rx_frame(&encode_vip_frame(0x009e, &[1]), false);
+    assert_eq!(link.ok_presses, 1);
+    // Release via 0x008a -> next press via 0x00ab increments to 2
+    link.on_rx_frame(&encode_vip_frame(0x008a, &[]), false);
+    link.on_rx_frame(&encode_vip_frame(0x00ab, &[1]), false);
+    assert_eq!(link.ok_presses, 2);
+    // Release via payload[0]=0 -> next press increments to 3
+    link.on_rx_frame(&encode_vip_frame(0x00ab, &[0]), false);
+    link.on_rx_frame(&encode_vip_frame(0x00ab, &[1]), false);
+    assert_eq!(link.ok_presses, 3);
 }
 
 #[test]

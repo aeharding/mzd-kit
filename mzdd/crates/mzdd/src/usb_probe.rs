@@ -13,11 +13,10 @@
 use mzd_protocol::UsbBundleInfo;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const DEFAULT_SYS_BLOCK_DIR: &str = "/sys/block";
@@ -33,21 +32,8 @@ pub const DEFAULT_GUEST_TOML_FILE: &str = "/etc/mzd/guest.toml";
 const MAX_VERIFY_JSON_BYTES: usize = 64 * 1024;
 const MAX_JSON_DEPTH: usize = 8;
 
-/// ARM32 Linux `zImage` header magic offset (`0x24`) and little-endian value (`0x016f2818`).
-const ARM_ZIMAGE_MAGIC_OFFSET: usize = 0x24;
-const ARM_ZIMAGE_MAGIC_LE: [u8; 4] = [0x18, 0x28, 0x6f, 0x01];
-const MIN_ZIMAGE_BYTES: usize = 48;
-/// Maximum combined `zImage || dtb` payload accepted for Fast-Boot install (`96 MiB`).
-const MAX_ZIMAGE_BYTES: usize = 96 * 1024 * 1024;
-/// Flattened Device Tree (FDT) big-endian magic (`0xd00dfeed`).
-const FDT_MAGIC: [u8; 4] = [0xd0, 0x0d, 0xfe, 0xed];
-const MIN_DTB_BYTES: usize = 40;
-const MAX_DTB_BYTES: usize = 4 * 1024 * 1024;
-
-static STAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Verified removable USB OS bundle metadata combining the wire-facing [`UsbBundleInfo`] with
-/// relative artifact paths needed by `/bin/mzd-carrier kexec-stock --flash-helper-action update`.
+/// OS identity metadata for booted-OS self-popup suppression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedUsbBundle {
     pub info: UsbBundleInfo,
@@ -55,14 +41,17 @@ pub struct VerifiedUsbBundle {
     pub id: Option<String>,
     /// Optional `rootfs.tar` SHA-256 hex digest reported by `mzd-boot verify-bundle --json`.
     pub rootfs_tar_sha256: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub kernel_rel_path: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub dtb_rel_path: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub dtb_sha256: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub initramfs_rel_path: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub initramfs_sha256: Option<String>,
-    /// Optional slim standalone `mzd-boot` initramfs preferred for `/dev/ffx00` installs.
-    pub mzd_boot_initramfs_rel_path: Option<String>,
-    pub mzd_boot_initramfs_sha256: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub cmdline: Option<String>,
 }
 
@@ -233,36 +222,6 @@ fn parse_guest_toml_id_and_version(raw: &str) -> (Option<String>, Option<String>
         }
     }
     (id, version)
-}
-
-impl VerifiedUsbBundle {
-    /// Effective initramfs SHA-256 destined for `/dev/ffx00` flashing (prefers dedicated
-    /// `mzd_boot_initramfs`, falling back to `initramfs` when omitted).
-    pub fn install_initramfs_sha256(&self) -> Option<&str> {
-        self.mzd_boot_initramfs_sha256
-            .as_deref()
-            .or(self.initramfs_sha256.as_deref())
-    }
-}
-
-/// RAII temp-file guard ensuring staged spliced install kernels are always unlinked on exit/error.
-#[derive(Debug)]
-pub struct TempFileGuard(pub PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-/// Pre-flash re-verified & spliced Split-TOOB (`zImage || dtb`) payload staged for `mzd-carrier`.
-#[derive(Debug)]
-pub struct StagedInstallBundle {
-    pub kernel_guard: TempFileGuard,
-    pub kernel_sha256: String,
-    pub initramfs: Option<(PathBuf, String)>,
-    pub cmdline: Option<String>,
-    pub display_name: String,
 }
 
 /// Candidate removable USB block partition discovered under `/sys/block/sd*`.
@@ -527,22 +486,6 @@ pub fn parse_verify_bundle_json(
             _ => (false, 0u32, None, None),
         };
 
-    let (mzd_boot_initramfs_rel_path, mzd_boot_initramfs_sha256) =
-        match root.get("mzd_boot_initramfs") {
-            Some(v) if !v.is_null() => {
-                let rel = v.get_str("path")?.to_owned();
-                if !is_safe_bundle_rel_path(&rel) {
-                    return None;
-                }
-                let sha = v.get_str("sha256")?.to_ascii_lowercase();
-                if !is_valid_sha256_hex(&sha) {
-                    return None;
-                }
-                (Some(rel), Some(sha))
-            }
-            _ => (None, None),
-        };
-
     let total_u64 = u64::from(kernel_bytes)
         .saturating_add(u64::from(initramfs_bytes))
         .saturating_add(dtb_bytes)
@@ -572,157 +515,8 @@ pub fn parse_verify_bundle_json(
         dtb_sha256,
         initramfs_rel_path,
         initramfs_sha256,
-        mzd_boot_initramfs_rel_path,
-        mzd_boot_initramfs_sha256,
         cmdline,
     })
-}
-
-/// Pure-Rust zero-dependency FIPS 180-4 SHA-256 hex digest (preserves Layer-1 Gate `[12/20]`
-/// decoupling from `boot/` and Gate `[20/20]` `libc`-only hygiene).
-pub fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let compress = |state: &mut [u32; 8], block: &[u8; 64]| {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(hh);
-    };
-
-    let mut chunks = data.chunks_exact(64);
-    for chunk in &mut chunks {
-        let block: &[u8; 64] = chunk.try_into().expect("64-byte chunk");
-        compress(&mut h, block);
-    }
-
-    let rem = chunks.remainder();
-    let mut pad = [0u8; 128];
-    pad[..rem.len()].copy_from_slice(rem);
-    pad[rem.len()] = 0x80;
-    let total_bits = (data.len() as u64).wrapping_mul(8);
-    let pad_blocks = if rem.len() < 56 { 1 } else { 2 };
-    let len_off = pad_blocks * 64 - 8;
-    pad[len_off..len_off + 8].copy_from_slice(&total_bits.to_be_bytes());
-    let b0: &[u8; 64] = pad[..64].try_into().expect("first pad block");
-    compress(&mut h, b0);
-    if pad_blocks == 2 {
-        let b1: &[u8; 64] = pad[64..128].try_into().expect("second pad block");
-        compress(&mut h, b1);
-    }
-
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for word in h {
-        for byte in word.to_be_bytes() {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-/// Validate ARM32 `zImage` + FDT `dtb`, strip any stale appended DTB, and splice `raw_zimage || dtb`
-/// for Mazda Gen-1 Split-TOOB `CONFIG_ARM_APPENDED_DTB=y` flashing.
-pub fn splice_zimage_with_dtb(zimage: &[u8], dtb: &[u8]) -> Result<Vec<u8>, String> {
-    if zimage.len() < MIN_ZIMAGE_BYTES || zimage.len() > MAX_ZIMAGE_BYTES {
-        return Err(format!("zImage length {} out of bounds", zimage.len()));
-    }
-    if zimage[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4] != ARM_ZIMAGE_MAGIC_LE {
-        return Err("missing ARM32 zImage magic 0x016f2818 at offset 0x24".to_owned());
-    }
-    let z_start = u32::from_le_bytes([zimage[0x28], zimage[0x29], zimage[0x2a], zimage[0x2b]]);
-    let z_end = u32::from_le_bytes([zimage[0x2c], zimage[0x2d], zimage[0x2e], zimage[0x2f]]);
-    let raw_len = if z_end > z_start {
-        let zsz = (z_end - z_start) as usize;
-        if zsz >= MIN_ZIMAGE_BYTES
-            && zsz < zimage.len()
-            && zimage.len() - zsz >= 4
-            && zimage[zsz..zsz + 4] == FDT_MAGIC
-        {
-            zsz
-        } else {
-            zimage.len()
-        }
-    } else {
-        zimage.len()
-    };
-
-    if dtb.len() < MIN_DTB_BYTES || dtb.len() > MAX_DTB_BYTES || dtb[..4] != FDT_MAGIC {
-        return Err(format!(
-            "invalid DTB payload (len={}, expected FDT magic 0xd00dfeed)",
-            dtb.len()
-        ));
-    }
-    let total = raw_len
-        .checked_add(dtb.len())
-        .ok_or_else(|| "zImage + DTB length overflow".to_owned())?;
-    if total > MAX_ZIMAGE_BYTES {
-        return Err(format!(
-            "spliced zImage+DTB size {total} exceeds ceiling {MAX_ZIMAGE_BYTES}"
-        ));
-    }
-    let mut bytes = Vec::with_capacity(total);
-    bytes.extend_from_slice(&zimage[..raw_len]);
-    bytes.extend_from_slice(dtb);
-    Ok(bytes)
 }
 
 fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -752,116 +546,6 @@ fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String
         return Err(format!("{} grew past max size {max_bytes}", path.display()));
     }
     Ok(buf)
-}
-
-/// Always re-verify the USB bundle on disk immediately before flashing, confirm exact kernel/DTB
-/// SHA-256 digests on the in-memory bytes (zero TOCTOU), splice `raw_zimage || dtb` for Split-TOOB
-/// `CONFIG_ARM_APPENDED_DTB=y`, and stage into an RAII-guarded temp file under `stage_dir`.
-pub fn stage_spliced_install_kernel(
-    mzd_boot_bin: &Path,
-    bundle: &UsbBundleInfo,
-    expected_initramfs_sha: Option<&str>,
-    stage_dir: &Path,
-) -> Result<StagedInstallBundle, String> {
-    if bundle.bundle_dir.is_empty() {
-        return Err("empty bundle_dir".to_owned());
-    }
-    let bundle_dir = Path::new(&bundle.bundle_dir);
-    let verified = verify_bundle_dir(mzd_boot_bin, bundle_dir, true).ok_or_else(|| {
-        format!(
-            "pre-flash verify-bundle failed for {}",
-            bundle_dir.display()
-        )
-    })?;
-    if !bundle.sha256.is_empty() && verified.info.sha256 != bundle.sha256 {
-        return Err(
-            "USB bundle kernel SHA-256 changed since detection (refusing install)".to_owned(),
-        );
-    }
-    if let Some(exp_ir) = expected_initramfs_sha {
-        if verified.install_initramfs_sha256() != Some(exp_ir) {
-            return Err(
-                "USB bundle initramfs SHA-256 changed since detection (refusing install)"
-                    .to_owned(),
-            );
-        }
-    }
-
-    let kernel_path = bundle_dir.join(&verified.kernel_rel_path);
-    let dtb_path = bundle_dir.join(&verified.dtb_rel_path);
-    let kernel_bytes = read_regular_bounded(&kernel_path, MAX_ZIMAGE_BYTES)?;
-    let dtb_bytes = read_regular_bounded(&dtb_path, MAX_DTB_BYTES)?;
-    if sha256_hex(&kernel_bytes) != verified.info.sha256 {
-        return Err("USB kernel bytes changed during read (refusing install)".to_owned());
-    }
-    if sha256_hex(&dtb_bytes) != verified.dtb_sha256 {
-        return Err("USB DTB bytes changed during read (refusing install)".to_owned());
-    }
-
-    let spliced = splice_zimage_with_dtb(&kernel_bytes, &dtb_bytes)?;
-    let spliced_sha = sha256_hex(&spliced);
-
-    let chosen_ir = match (
-        verified.mzd_boot_initramfs_rel_path.as_deref(),
-        verified.mzd_boot_initramfs_sha256.as_deref(),
-    ) {
-        (Some(rel), Some(sha)) => (Some(rel), Some(sha)),
-        _ => (
-            verified.initramfs_rel_path.as_deref(),
-            verified.initramfs_sha256.as_deref(),
-        ),
-    };
-    let initramfs = match chosen_ir {
-        (Some(rel), Some(sha)) => {
-            if !is_safe_bundle_rel_path(rel) || !is_valid_sha256_hex(sha) {
-                return Err("unsafe initramfs path or digest".to_owned());
-            }
-            let ir_path = bundle_dir.join(rel);
-            let meta = fs::symlink_metadata(&ir_path)
-                .map_err(|e| format!("stat initramfs {}: {e}", ir_path.display()))?;
-            if !meta.file_type().is_file() {
-                return Err(format!(
-                    "initramfs {} is not a regular file",
-                    ir_path.display()
-                ));
-            }
-            Some((ir_path, sha.to_owned()))
-        }
-        _ => None,
-    };
-
-    fs::create_dir_all(stage_dir)
-        .map_err(|e| format!("create install stage dir {}: {e}", stage_dir.display()))?;
-    let seq = STAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staged_path = stage_dir.join(format!(
-        "mzd-install-kernel-{}-{seq}.dtb",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&staged_path);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&staged_path)
-        .map_err(|e| format!("create staged kernel {}: {e}", staged_path.display()))?;
-    let guard = TempFileGuard(staged_path);
-    f.write_all(&spliced)
-        .map_err(|e| format!("write staged kernel {}: {e}", guard.0.display()))?;
-
-    let display_name = if verified.info.name.is_empty() {
-        String::new()
-    } else {
-        verified.info.display_label()
-    };
-
-    Ok(StagedInstallBundle {
-        kernel_guard: guard,
-        kernel_sha256: spliced_sha,
-        initramfs,
-        cmdline: verified.cmdline,
-        display_name,
-    })
 }
 
 /// Parse `/proc/mounts` lines into `dev_path -> mount_point` (unescaping `\040` spaces).
@@ -1504,198 +1188,6 @@ tmpfs /run tmpfs rw 0 0\n";
             map.get("/dev/sda1").map(|p| p.as_path()),
             Some(Path::new("/media/My USB"))
         );
-    }
-
-    #[test]
-    fn sha256_matches_nist_vectors_and_splice_zimage_replaces_stale_dtb() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-
-        let mut plain = vec![0xAAu8; 128];
-        plain[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
-        plain[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
-        plain[0x2c..0x30].copy_from_slice(&128u32.to_le_bytes());
-
-        let mut dtb1 = vec![0x11u8; 64];
-        dtb1[..4].copy_from_slice(&FDT_MAGIC);
-        let spliced1 = splice_zimage_with_dtb(&plain, &dtb1).expect("splice plain");
-        assert_eq!(spliced1.len(), 192);
-        assert_eq!(&spliced1[128..], dtb1.as_slice());
-
-        let mut dtb2 = vec![0x22u8; 64];
-        dtb2[..4].copy_from_slice(&FDT_MAGIC);
-        let spliced2 = splice_zimage_with_dtb(&spliced1, &dtb2).expect("replace stale dtb");
-        assert_eq!(spliced2.len(), 192);
-        assert_eq!(&spliced2[128..], dtb2.as_slice());
-
-        let mut bad_magic = plain.clone();
-        bad_magic[0x24] = 0;
-        assert!(splice_zimage_with_dtb(&bad_magic, &dtb1).is_err());
-        assert!(splice_zimage_with_dtb(&plain, &[0u8; 64]).is_err());
-    }
-
-    #[test]
-    fn stage_spliced_install_kernel_reverifies_splices_cleans_up_and_rejects_tamper() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = mktemp("stage-install");
-        let bundle_dir = root.join("bundle");
-        let stage_dir = root.join("stage");
-        fs::create_dir_all(bundle_dir.join("boot")).unwrap();
-
-        let mut z = vec![0x5Au8; 256];
-        z[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
-        z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
-        z[0x2c..0x30].copy_from_slice(&256u32.to_le_bytes());
-        let mut dtb = vec![0x33u8; 64];
-        dtb[..4].copy_from_slice(&FDT_MAGIC);
-        let initrd = b"070701mock-initramfs";
-
-        fs::write(bundle_dir.join("cmu-boot.toml"), b"schema = 1\n").unwrap();
-        fs::write(bundle_dir.join("boot/zImage"), &z).unwrap();
-        fs::write(bundle_dir.join("boot/cmu.dtb"), &dtb).unwrap();
-        fs::write(bundle_dir.join("boot/initramfs.cpio.zst"), initrd).unwrap();
-
-        let k_sha = sha256_hex(&z);
-        let d_sha = sha256_hex(&dtb);
-        let i_sha = sha256_hex(initrd);
-
-        let mock_boot = root.join("mock-mzd-boot.sh");
-        let json_out = format!(
-            r#"{{"status":"BUNDLE_VERIFY_OK","schema":1,"name":"Greenlight","version":"0.5.0","board":"mazda-gen1-imx6q","kernel":{{"path":"boot/zImage","bytes":{},"sha256":"{k_sha}"}},"dtb":{{"path":"boot/cmu.dtb","bytes":{},"sha256":"{d_sha}"}},"initramfs":{{"path":"boot/initramfs.cpio.zst","bytes":{},"sha256":"{i_sha}"}},"cmdline":"console=ttymxc0,115200"}}"#,
-            z.len(),
-            dtb.len(),
-            initrd.len()
-        );
-        fs::write(
-            &mock_boot,
-            format!("#!/bin/sh\nprintf '%s\\n' '{json_out}'\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&mock_boot, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let info = UsbBundleInfo {
-            present: true,
-            can_install: true,
-            has_initramfs: true,
-            schema: 1,
-            kernel_bytes: z.len() as u32,
-            initramfs_bytes: initrd.len() as u32,
-            total_bytes: (z.len() + dtb.len() + initrd.len()) as u32,
-            name: "Greenlight".to_owned(),
-            version: "0.5.0".to_owned(),
-            board: "mazda-gen1-imx6q".to_owned(),
-            sha256: k_sha.clone(),
-            bundle_dir: bundle_dir.to_string_lossy().into_owned(),
-        };
-
-        let staged_path = {
-            let staged = stage_spliced_install_kernel(&mock_boot, &info, Some(&i_sha), &stage_dir)
-                .expect("stage valid bundle");
-            let staged_bytes = fs::read(&staged.kernel_guard.0).expect("read staged kernel");
-            assert_eq!(staged_bytes.len(), z.len() + dtb.len());
-            assert_eq!(&staged_bytes[..z.len()], z.as_slice());
-            assert_eq!(&staged_bytes[z.len()..], dtb.as_slice());
-            assert_eq!(staged.kernel_sha256, sha256_hex(&staged_bytes));
-            assert_eq!(staged.cmdline.as_deref(), Some("console=ttymxc0,115200"));
-            assert_eq!(staged.display_name, "Greenlight 0.5.0");
-            assert_eq!(
-                staged.initramfs.as_ref().map(|(_, s)| s.as_str()),
-                Some(i_sha.as_str())
-            );
-            staged.kernel_guard.0.clone()
-        };
-        assert!(
-            !staged_path.exists(),
-            "TempFileGuard must unlink staged kernel on Drop"
-        );
-
-        // Tampering with kernel bytes on disk MUST fail closed!
-        let mut tampered_z = z.clone();
-        tampered_z[80] ^= 0xFF;
-        fs::write(bundle_dir.join("boot/zImage"), &tampered_z).unwrap();
-        assert!(stage_spliced_install_kernel(&mock_boot, &info, Some(&i_sha), &stage_dir).is_err());
-
-        // Symlinked DTB MUST fail closed!
-        fs::write(bundle_dir.join("cmu-boot.toml"), b"schema = 1\n").unwrap();
-        fs::write(bundle_dir.join("boot/zImage"), &z).unwrap();
-        fs::write(bundle_dir.join("real.dtb"), &dtb).unwrap();
-        fs::remove_file(bundle_dir.join("boot/cmu.dtb")).unwrap();
-        std::os::unix::fs::symlink(bundle_dir.join("real.dtb"), bundle_dir.join("boot/cmu.dtb"))
-            .unwrap();
-        assert!(stage_spliced_install_kernel(&mock_boot, &info, Some(&i_sha), &stage_dir).is_err());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn parse_verify_bundle_json_and_stage_prefer_mzd_boot_initramfs() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = mktemp("stage-mb-ir");
-        let bundle_dir = root.join("bundle");
-        let stage_dir = root.join("stage");
-        fs::create_dir_all(bundle_dir.join("boot")).unwrap();
-
-        let mut z = vec![0x5Au8; 256];
-        z[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
-        z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
-        z[0x2c..0x30].copy_from_slice(&256u32.to_le_bytes());
-        let mut dtb = vec![0x33u8; 64];
-        dtb[..4].copy_from_slice(&FDT_MAGIC);
-        let guest_ir = b"070701-guest-live-usb-initramfs";
-        let mb_ir = b"070701-slim-mzd-boot-initramfs";
-
-        fs::write(bundle_dir.join("cmu-boot.toml"), b"schema = 1\n").unwrap();
-        fs::write(bundle_dir.join("boot/zImage"), &z).unwrap();
-        fs::write(bundle_dir.join("boot/cmu.dtb"), &dtb).unwrap();
-        fs::write(bundle_dir.join("boot/guest-initramfs.cpio.zst"), guest_ir).unwrap();
-        fs::write(bundle_dir.join("boot/mzd-boot-initramfs.cpio.zst"), mb_ir).unwrap();
-
-        let k_sha = sha256_hex(&z);
-        let d_sha = sha256_hex(&dtb);
-        let g_sha = sha256_hex(guest_ir);
-        let mb_sha = sha256_hex(mb_ir);
-
-        let json_out = format!(
-            r#"{{"status":"BUNDLE_VERIFY_OK","schema":1,"name":"Greenlight","version":"0.5.0","board":"mazda-gen1-imx6q","kernel":{{"path":"boot/zImage","bytes":{},"sha256":"{k_sha}"}},"dtb":{{"path":"boot/cmu.dtb","bytes":{},"sha256":"{d_sha}"}},"initramfs":{{"path":"boot/guest-initramfs.cpio.zst","bytes":{},"sha256":"{g_sha}"}},"mzd_boot_initramfs":{{"path":"boot/mzd-boot-initramfs.cpio.zst","bytes":{},"sha256":"{mb_sha}"}}}}"#,
-            z.len(),
-            dtb.len(),
-            guest_ir.len(),
-            mb_ir.len()
-        );
-        let parsed = parse_verify_bundle_json(&json_out, &bundle_dir, true).expect("parse json");
-        assert_eq!(parsed.install_initramfs_sha256(), Some(mb_sha.as_str()));
-
-        let mock_boot = root.join("mock-mzd-boot.sh");
-        fs::write(
-            &mock_boot,
-            format!("#!/bin/sh\nprintf '%s\\n' '{json_out}'\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&mock_boot, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let staged =
-            stage_spliced_install_kernel(&mock_boot, &parsed.info, Some(&mb_sha), &stage_dir)
-                .expect("stage separate mb_ir");
-        let (ir_path, ir_sha) = staged.initramfs.as_ref().expect("staged initramfs");
-        assert_eq!(
-            ir_path,
-            &bundle_dir.join("boot/mzd-boot-initramfs.cpio.zst")
-        );
-        assert_eq!(ir_sha, &mb_sha);
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

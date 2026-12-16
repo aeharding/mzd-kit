@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Path A (`mmcblk0p3:/mzd-boot/next-action`) and legacy Split-TOOB lifecycle handoff helpers:
+//! Two-Stage (`MZB1` on `boot1` + `mmcblk0p4:/mzd-boot/next-action`) lifecycle handoff helpers:
 //! boot menu, reboot-to-stock, factory restore, USB Try/Install, and bounded-stderr helper reaping.
 
 use crate::boot_prompt::detect_installed_os_name;
-use crate::usb_probe::{stage_spliced_install_kernel, StagedInstallBundle, VerifiedUsbBundle};
 use mzd_protocol::{UsbUpdateMode, ENV_DRM_DEVICE};
 use mzdd_core::engine::UsbUpdateRequest;
 use mzdd_core::power::verify_stock_backup;
@@ -14,9 +13,6 @@ use std::time::{Duration, Instant};
 
 pub(crate) const BOOT_MENU_RAN_MARKER: &str = "/run/mzd-boot/menu-ran";
 const MZD_BOOT_BIN: &str = "/bin/mzd-boot";
-const MZD_CARRIER_BIN: &str = "/bin/mzd-carrier";
-const OPTION_A2_BIN: &str = "/bin/option-a2-ffx00";
-const INSTALL_STAGE_DIR: &str = "/tmp";
 const MAX_HELPER_STDERR_BYTES: usize = 4096;
 
 /// Run a lifecycle helper binary (`mzd-boot` / `mzd-carrier`), drain stderr with a bounded 4 KiB
@@ -124,28 +120,6 @@ pub(crate) fn build_boot_menu_args(
     args
 }
 
-pub(crate) fn build_uninstall_args(
-    stock_backup: &Path,
-    installed_name: Option<&str>,
-) -> Vec<String> {
-    let mut args = vec![
-        "kexec-stock".to_owned(),
-        "--ffx00-image".to_owned(),
-        stock_backup.to_string_lossy().into_owned(),
-        "--flash-helper-action".to_owned(),
-        "uninstall".to_owned(),
-        "--restore-erased-fill".to_owned(),
-        "--scrub-boot1".to_owned(),
-        "--option-a2-bin".to_owned(),
-        OPTION_A2_BIN.to_owned(),
-    ];
-    if let Some(name) = installed_name.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--os-name".to_owned());
-        args.push(name.to_owned());
-    }
-    args
-}
-
 pub(crate) fn build_usb_try_args(bundle_dir: &str, stock_backup: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "live-usb-boot".to_owned(),
@@ -159,40 +133,6 @@ pub(crate) fn build_usb_try_args(bundle_dir: &str, stock_backup: Option<&Path>) 
     args.push("--cmdline-file".to_owned());
     args.push("/dev/null".to_owned());
     args.push("--no-evdev".to_owned());
-    args
-}
-
-pub(crate) fn build_usb_install_args(
-    staged: &StagedInstallBundle,
-    stock_backup: &Path,
-) -> Vec<String> {
-    let mut args = vec![
-        "kexec-stock".to_owned(),
-        "--ffx00-image".to_owned(),
-        stock_backup.to_string_lossy().into_owned(),
-        "--flash-helper-action".to_owned(),
-        "update".to_owned(),
-        "--option-a2-bin".to_owned(),
-        OPTION_A2_BIN.to_owned(),
-        "--kernel".to_owned(),
-        staged.kernel_guard.0.to_string_lossy().into_owned(),
-        "--expected-kernel-sha256".to_owned(),
-        staged.kernel_sha256.clone(),
-    ];
-    if let Some((ref initramfs_path, ref sha)) = staged.initramfs {
-        args.push("--initramfs".to_owned());
-        args.push(initramfs_path.to_string_lossy().into_owned());
-        args.push("--expected-initramfs-sha256".to_owned());
-        args.push(sha.clone());
-    }
-    if let Some(ref cmdline) = staged.cmdline {
-        args.push("--cmdline".to_owned());
-        args.push(cmdline.clone());
-    }
-    if !staged.display_name.is_empty() {
-        args.push("--os-name".to_owned());
-        args.push(staged.display_name.clone());
-    }
     args
 }
 
@@ -213,8 +153,6 @@ pub(crate) fn wait_pid_gone(pid: libc::pid_t, timeout_ms: u64) {
 #[cfg(target_os = "linux")]
 const PATH_A_P4_DEV: &str = "/dev/mmcblk0p4";
 #[cfg(target_os = "linux")]
-const PATH_A_P3_DEV: &str = "/dev/mmcblk0p3";
-#[cfg(target_os = "linux")]
 const PATH_A_INTENT_MNT: &str = "/run/mzd-boot/p3-intent";
 #[cfg(target_os = "linux")]
 const PATH_A_P3_BOOTED_MARKER: &str = "/run/mzd-boot/p3-booted";
@@ -225,16 +163,12 @@ pub(crate) const PATH_A_PERSIST_MNT: &str = "/mnt/p3-persist";
 pub(crate) const PATH_A_PERSIST_ACTIVE_MARKER: &str = "/run/mzd-init/p3-persist-active";
 pub(crate) const PATH_A_P4_RW_READY_MARKER: &str = "/run/mzd-init/p4-rw-ready";
 
-/// Pure selector preferring two-stage 4-partition `/dev/mmcblk0p4` over legacy `/dev/mmcblk0p3`.
+/// Pure selector strictly targeting Two-Stage 4-partition `/dev/mmcblk0p4`
+/// (`mmcblk0p3` is strictly the 16 MiB kernel-RO Stage 2 partition; legacy 3-part is retired).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) const fn select_path_a_data_dev(
-    p4_is_block: bool,
-    p3_is_block: bool,
-) -> Option<&'static str> {
+pub(crate) const fn select_path_a_data_dev(p4_is_block: bool) -> Option<&'static str> {
     if p4_is_block {
         Some("/dev/mmcblk0p4")
-    } else if p3_is_block {
-        Some("/dev/mmcblk0p3")
     } else {
         None
     }
@@ -283,10 +217,7 @@ fn is_non_symlink_block_dev(path: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn resolve_active_path_a_dev() -> Option<&'static str> {
-    select_path_a_data_dev(
-        is_non_symlink_block_dev(PATH_A_P4_DEV),
-        is_non_symlink_block_dev(PATH_A_P3_DEV),
-    )
+    select_path_a_data_dev(is_non_symlink_block_dev(PATH_A_P4_DEV))
 }
 
 #[cfg(target_os = "linux")]
@@ -930,36 +861,32 @@ fn write_next_action_on_data_partition(data_dev: &str, valid: &str) -> Result<()
 #[cfg(target_os = "linux")]
 fn request_path_a_next_action(action: &str) -> Result<(), String> {
     let valid = validate_path_a_next_action(action)?;
-    let data_dev = resolve_active_path_a_dev().ok_or_else(|| {
-        format!("neither {PATH_A_P4_DEV} nor {PATH_A_P3_DEV} block device is present")
-    })?;
+    let data_dev = resolve_active_path_a_dev()
+        .ok_or_else(|| format!("Two-Stage data partition {PATH_A_P4_DEV} is not present"))?;
 
-    // Two-Stage #38 Stage 1 path: when MZB1 is valid on boot1, use atomic `mzd-boot mzb1
+    // Two-Stage #38 Stage 1 path: requires valid MZB1 on boot1. Uses atomic `mzd-boot mzb1
     // set-next-action` (ZERO p4 remount for `menu` & `boot-stock`; writes `p4/mzd-boot/next-action`
     // + arms `MZB1.next_action = boot-menu` for `confirm-install` / `confirm-restore`).
-    if is_mzb1_active() {
-        let plan = plan_mzb1_next_action(valid)?;
-        if let Some(file_action) = plan.write_data_file_action {
-            write_next_action_on_data_partition(data_dev, file_action)?;
-        }
-        let args = vec![
-            "mzb1".to_owned(),
-            "set-next-action".to_owned(),
-            "--action".to_owned(),
-            plan.mzb1_action.to_owned(),
-        ];
-        spawn_and_wait_logged(MZD_BOOT_BIN, &args)?;
-        eprintln!(
-            "mzdd: armed MZB1 next-action={} (file_action={:?}); rebooting into Stage 1",
-            plan.mzb1_action, plan.write_data_file_action
+    if !is_mzb1_active() {
+        return Err(
+            "MZB1 control block on /dev/mmcblk0boot1 is missing or invalid (legacy non-MZB1 handoff retired)"
+                .to_owned(),
         );
-        return hardware_reboot_restart();
     }
-
-    // Legacy 3-partition Path A fallback (pre-Two-Stage installs without MZB1).
-    write_next_action_on_data_partition(data_dev, valid)?;
+    let plan = plan_mzb1_next_action(valid)?;
+    if let Some(file_action) = plan.write_data_file_action {
+        write_next_action_on_data_partition(data_dev, file_action)?;
+    }
+    let args = vec![
+        "mzb1".to_owned(),
+        "set-next-action".to_owned(),
+        "--action".to_owned(),
+        plan.mzb1_action.to_owned(),
+    ];
+    spawn_and_wait_logged(MZD_BOOT_BIN, &args)?;
     eprintln!(
-        "mzdd: wrote /mzd-boot/next-action={valid} on {data_dev}; rebooting into standalone mzd-boot"
+        "mzdd: armed MZB1 next-action={} (file_action={:?}); rebooting into Stage 1",
+        plan.mzb1_action, plan.write_data_file_action
     );
     hardware_reboot_restart()
 }
@@ -997,21 +924,14 @@ pub(crate) fn invoke_boot_menu(stock_backup: &Path) {
 pub(crate) enum RebootStockPlan {
     PathANextAction,
     LiveUsbHardwareRestart,
-    LegacySplitToob,
     Unavailable,
 }
 
-pub(crate) fn choose_reboot_stock_plan(
-    path_a_available: bool,
-    live_usb: bool,
-    stock_backup_ok: bool,
-) -> RebootStockPlan {
+pub(crate) fn choose_reboot_stock_plan(path_a_available: bool, live_usb: bool) -> RebootStockPlan {
     if path_a_available {
         RebootStockPlan::PathANextAction
     } else if live_usb {
         RebootStockPlan::LiveUsbHardwareRestart
-    } else if stock_backup_ok {
-        RebootStockPlan::LegacySplitToob
     } else {
         RebootStockPlan::Unavailable
     }
@@ -1039,63 +959,42 @@ fn hardware_reboot_restart() -> Result<(), String> {
 }
 
 pub(crate) fn invoke_reboot_stock(
-    stock_backup: &Path,
     live_usb: bool,
     flight: &mut mzdd_core::flight::FlightRecorder,
     now_ms: u64,
 ) {
-    let p3_available = path_a_p3_has_boot_state();
-    let stock_ok = verify_stock_backup(stock_backup);
-    match choose_reboot_stock_plan(p3_available, live_usb, stock_ok) {
+    let p4_available = path_a_p3_has_boot_state();
+    match choose_reboot_stock_plan(p4_available, live_usb) {
         RebootStockPlan::PathANextAction => {
-            eprintln!("mzdd: reboot-stock via Path A next-action=boot-stock (live_usb={live_usb})");
+            eprintln!("mzdd: reboot-stock via Two-Stage MZB1 next-action=boot-stock (live_usb={live_usb})");
             flight.record(
                 now_ms,
                 "lifecycle",
                 "reboot-stock: path_a next-action=boot-stock",
             );
-            match request_path_a_next_action("boot-stock") {
-                Ok(()) => {}
-                Err(e) => {
-                    eprintln!("mzdd: Path A next-action=boot-stock failed: {e}");
+            if let Err(e) = request_path_a_next_action("boot-stock") {
+                eprintln!("mzdd: Two-Stage next-action=boot-stock failed: {e}");
+                flight.record(
+                    now_ms,
+                    "lifecycle",
+                    &format!("reboot-stock: path_a failed ({e})"),
+                );
+                if live_usb {
+                    eprintln!(
+                        "mzdd: Two-Stage next-action failed in Live-USB Try mode; issuing hardware restart"
+                    );
                     flight.record(
                         now_ms,
                         "lifecycle",
-                        &format!("reboot-stock: path_a failed ({e})"),
+                        "reboot-stock: fallback live_usb hardware restart",
                     );
-                    if stock_ok {
-                        eprintln!(
-                            "mzdd: falling back to mzd-boot reboot-stock --stock-toob {}",
-                            stock_backup.display()
-                        );
-                        flight.record(now_ms, "lifecycle", "reboot-stock: fallback mzd-boot");
-                        let args = vec![
-                            "reboot-stock".to_owned(),
-                            "--stock-toob".to_owned(),
-                            stock_backup.to_string_lossy().into_owned(),
-                        ];
-                        if let Err(err) = spawn_and_wait_logged(MZD_BOOT_BIN, &args) {
-                            flight.record(now_ms, "lifecycle", &err);
-                        }
-                        return;
-                    }
-                    if live_usb {
-                        eprintln!(
-                            "mzdd: Path A next-action failed in Live-USB Try mode; issuing hardware restart"
-                        );
+                    if let Err(re) = hardware_reboot_restart() {
+                        eprintln!("mzdd: hardware restart failed: {re}");
                         flight.record(
                             now_ms,
                             "lifecycle",
-                            "reboot-stock: fallback live_usb hardware restart",
+                            &format!("reboot-stock: hardware restart failed ({re})"),
                         );
-                        if let Err(re) = hardware_reboot_restart() {
-                            eprintln!("mzdd: hardware restart failed: {re}");
-                            flight.record(
-                                now_ms,
-                                "lifecycle",
-                                &format!("reboot-stock: hardware restart failed ({re})"),
-                            );
-                        }
                     }
                 }
             }
@@ -1118,57 +1017,30 @@ pub(crate) fn invoke_reboot_stock(
                 );
             }
         }
-        RebootStockPlan::LegacySplitToob => {
-            eprintln!(
-                "mzdd: reboot-stock via legacy Split-TOOB mzd-boot reboot-stock --stock-toob {}",
-                stock_backup.display()
-            );
-            flight.record(now_ms, "lifecycle", "reboot-stock: legacy split-toob");
-            let args = vec![
-                "reboot-stock".to_owned(),
-                "--stock-toob".to_owned(),
-                stock_backup.to_string_lossy().into_owned(),
-            ];
-            if let Err(err) = spawn_and_wait_logged(MZD_BOOT_BIN, &args) {
-                flight.record(now_ms, "lifecycle", &err);
-            }
-        }
         RebootStockPlan::Unavailable => {
             eprintln!(
-                "mzdd: reboot-stock unavailable (no Path A p3, live_usb=false, unverified stock backup {})",
-                stock_backup.display()
+                "mzdd: reboot-stock unavailable (no Two-Stage /dev/mmcblk0p4 and live_usb=false)"
             );
             flight.record(now_ms, "lifecycle", "reboot-stock: unavailable");
         }
     }
 }
 
-pub(crate) fn invoke_uninstall(stock_backup: &Path) {
+pub(crate) fn invoke_uninstall() {
     if path_a_p3_has_boot_state() {
         if let Err(e) = request_path_a_next_action("confirm-restore") {
             eprintln!(
-                "mzdd: Path A restore-factory handoff failed (refusing inline fallback): {e}"
+                "mzdd: Two-Stage restore-factory handoff failed (refusing inline fallback): {e}"
             );
         }
         return;
     }
-    if !verify_stock_backup(stock_backup) {
-        eprintln!(
-            "mzdd: refusing legacy uninstall — stock backup {} failed verification",
-            stock_backup.display()
-        );
-        return;
-    }
-    let installed = detect_installed_os_name();
-    let args = build_uninstall_args(stock_backup, installed.as_deref());
-    let _ = spawn_and_wait_logged(MZD_CARRIER_BIN, &args);
+    eprintln!(
+        "mzdd: refusing restore-factory — Two-Stage /dev/mmcblk0p4 not installed (legacy Split-TOOB retired)"
+    );
 }
 
-pub(crate) fn invoke_usb_update(
-    req: &UsbUpdateRequest,
-    active_verified: Option<&VerifiedUsbBundle>,
-    stock_backup: &Path,
-) {
+pub(crate) fn invoke_usb_update(req: &UsbUpdateRequest, stock_backup: &Path) {
     if req.bundle.bundle_dir.is_empty() {
         return;
     }
@@ -1182,38 +1054,14 @@ pub(crate) fn invoke_usb_update(
             if path_a_p3_has_boot_state() {
                 if let Err(e) = request_path_a_next_action("confirm-install") {
                     eprintln!(
-                        "mzdd: Path A confirm-install handoff failed (refusing inline fallback): {e}"
+                        "mzdd: Two-Stage confirm-install handoff failed (refusing inline fallback): {e}"
                     );
                 }
                 return;
             }
-            if !verify_stock_backup(stock_backup) {
-                eprintln!(
-                    "mzdd: refusing legacy USB Install — stock backup {} failed verification",
-                    stock_backup.display()
-                );
-                return;
-            }
-            let expected_ir_sha = active_verified
-                .filter(|v| {
-                    v.info.bundle_dir == req.bundle.bundle_dir && v.info.sha256 == req.bundle.sha256
-                })
-                .and_then(|v| v.install_initramfs_sha256());
-            let staged = match stage_spliced_install_kernel(
-                Path::new(MZD_BOOT_BIN),
-                &req.bundle,
-                expected_ir_sha,
-                Path::new(INSTALL_STAGE_DIR),
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("mzdd: refusing USB Install — {e}");
-                    return;
-                }
-            };
-            let args = build_usb_install_args(&staged, stock_backup);
-            let _ = spawn_and_wait_logged(MZD_CARRIER_BIN, &args);
-            drop(staged);
+            eprintln!(
+                "mzdd: refusing USB Install — Two-Stage /dev/mmcblk0p4 not installed (install from Stock Mazda Connect)"
+            );
         }
     }
 }
@@ -1221,7 +1069,6 @@ pub(crate) fn invoke_usb_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usb_probe;
 
     #[test]
     fn spawn_and_wait_logged_reports_success_missing_and_stderr_failure() {
@@ -1288,36 +1135,6 @@ mod tests {
             "console=ttymxc0,115200 mzd_boot.skip_menu=0"
         ));
         assert_eq!(
-            build_uninstall_args(backup, Some("Greenlight 0.4.0")),
-            vec![
-                "kexec-stock",
-                "--ffx00-image",
-                "/lib/stock/ffx00-stock.bin",
-                "--flash-helper-action",
-                "uninstall",
-                "--restore-erased-fill",
-                "--scrub-boot1",
-                "--option-a2-bin",
-                "/bin/option-a2-ffx00",
-                "--os-name",
-                "Greenlight 0.4.0",
-            ]
-        );
-        assert_eq!(
-            build_uninstall_args(backup, None),
-            vec![
-                "kexec-stock",
-                "--ffx00-image",
-                "/lib/stock/ffx00-stock.bin",
-                "--flash-helper-action",
-                "uninstall",
-                "--restore-erased-fill",
-                "--scrub-boot1",
-                "--option-a2-bin",
-                "/bin/option-a2-ffx00",
-            ]
-        );
-        assert_eq!(
             build_usb_try_args("/run/mzd/usb-bundle/sda1", Some(backup)),
             vec![
                 "live-usb-boot",
@@ -1339,45 +1156,6 @@ mod tests {
                 "--cmdline-file",
                 "/dev/null",
                 "--no-evdev",
-            ]
-        );
-
-        let sha_k = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let sha_i = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-        let staged = StagedInstallBundle {
-            kernel_guard: usb_probe::TempFileGuard(PathBuf::from(
-                "/tmp/mzd-install-kernel-test-nonexistent.dtb",
-            )),
-            kernel_sha256: sha_k.to_owned(),
-            initramfs: Some((
-                PathBuf::from("/run/mzd/usb-bundle/sda1/boot/initramfs.cpio.zst"),
-                sha_i.to_owned(),
-            )),
-            cmdline: Some("console=ttymxc0,115200".to_owned()),
-            display_name: "Greenlight 0.5.0".to_owned(),
-        };
-        assert_eq!(
-            build_usb_install_args(&staged, backup),
-            vec![
-                "kexec-stock",
-                "--ffx00-image",
-                "/lib/stock/ffx00-stock.bin",
-                "--flash-helper-action",
-                "update",
-                "--option-a2-bin",
-                "/bin/option-a2-ffx00",
-                "--kernel",
-                "/tmp/mzd-install-kernel-test-nonexistent.dtb",
-                "--expected-kernel-sha256",
-                sha_k,
-                "--initramfs",
-                "/run/mzd/usb-bundle/sda1/boot/initramfs.cpio.zst",
-                "--expected-initramfs-sha256",
-                sha_i,
-                "--cmdline",
-                "console=ttymxc0,115200",
-                "--os-name",
-                "Greenlight 0.5.0",
             ]
         );
     }
@@ -1458,28 +1236,23 @@ mod tests {
         assert!(!cmdline_has_live_usb("xmzd_boot.live_usb=1"));
         assert!(!cmdline_has_live_usb(""));
 
-        // Path A p3 takes priority even while running Live-USB Try on a Path A car.
+        // Two-Stage p4 takes priority even while running Live-USB Try on an installed car.
         assert_eq!(
-            choose_reboot_stock_plan(true, true, false),
+            choose_reboot_stock_plan(true, true),
             RebootStockPlan::PathANextAction
         );
         assert_eq!(
-            choose_reboot_stock_plan(true, false, true),
+            choose_reboot_stock_plan(true, false),
             RebootStockPlan::PathANextAction
         );
-        // Bone-Stock car running Live-USB Try (no p3, no stock backup): clean hardware restart.
+        // Bone-Stock car running Live-USB Try (no p4): clean hardware restart.
         assert_eq!(
-            choose_reboot_stock_plan(false, true, false),
+            choose_reboot_stock_plan(false, true),
             RebootStockPlan::LiveUsbHardwareRestart
         );
-        // Legacy Split-TOOB (no p3, not live_usb, verified stock backup): mzd-boot reboot-stock.
+        // Neither installed p4 nor Live-USB Try: explicit Unavailable (legacy Split-TOOB retired!).
         assert_eq!(
-            choose_reboot_stock_plan(false, false, true),
-            RebootStockPlan::LegacySplitToob
-        );
-        // None available: explicit Unavailable (never silent Ok).
-        assert_eq!(
-            choose_reboot_stock_plan(false, false, false),
+            choose_reboot_stock_plan(false, false),
             RebootStockPlan::Unavailable
         );
 
@@ -1622,10 +1395,8 @@ tmpfs /var tmpfs rw,relatime,size=65536k 0 0
 
     #[test]
     fn two_stage_p4_device_selection_and_mzb1_handoff_plan_are_exact() {
-        assert_eq!(select_path_a_data_dev(true, true), Some("/dev/mmcblk0p4"));
-        assert_eq!(select_path_a_data_dev(true, false), Some("/dev/mmcblk0p4"));
-        assert_eq!(select_path_a_data_dev(false, true), Some("/dev/mmcblk0p3"));
-        assert_eq!(select_path_a_data_dev(false, false), None);
+        assert_eq!(select_path_a_data_dev(true), Some("/dev/mmcblk0p4"));
+        assert_eq!(select_path_a_data_dev(false), None);
 
         assert_eq!(
             plan_mzb1_next_action("menu").unwrap(),

@@ -51,7 +51,6 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use usb_probe::VerifiedUsbBundle;
 #[cfg(target_os = "linux")]
 use workers::{spawn_linux_workers, LinuxWorkerArgs};
 
@@ -556,7 +555,6 @@ fn main() {
     let _ = cam_demand.sync(server.engine.dual_rev.is_effective_reverse());
     let mut drm_failover = DrmFailoverController::new(Arc::clone(&lvds_wake_gen), cam_shm_path);
     let mut boot_prompt = BootPromptHost::default();
-    let mut active_verified_bundle: Option<VerifiedUsbBundle> = None;
 
     // Step 4: zero-polling-sleep persistent epoll/poll main reactor loop
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
@@ -622,7 +620,6 @@ fn main() {
                 }
                 HwEvent::UsbBundleChanged(verified) => {
                     if !live_usb {
-                        active_verified_bundle = verified.as_deref().cloned();
                         merge_step(
                             &mut agg,
                             server
@@ -975,22 +972,17 @@ fn main() {
             boot_prompt.preempt_now();
             drm_failover.stop();
             let ts_ms = server.monotonic_ms();
-            invoke_reboot_stock(
-                &cli.stock_backup,
-                live_usb,
-                &mut server.engine.flight,
-                ts_ms,
-            );
+            invoke_reboot_stock(live_usb, &mut server.engine.flight, ts_ms);
         } else if agg.request_uninstall {
             server.flush_hw_prefs_blocking();
             boot_prompt.preempt_now();
             drm_failover.stop();
-            invoke_uninstall(&cli.stock_backup);
+            invoke_uninstall();
         } else if let Some(ref req) = agg.request_usb_update {
             server.flush_hw_prefs_blocking();
             boot_prompt.preempt_now();
             drm_failover.stop();
-            invoke_usb_update(req, active_verified_bundle.as_ref(), &cli.stock_backup);
+            invoke_usb_update(req, &cli.stock_backup);
         }
     }
 

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit & integration tests for `mzd-pack` (including <2 s packing speed proof, Live-USB +
-//! Split-TOOB dual output, CPIO overlay verification, and fail-closed security guards).
+//! Two-Stage output, CPIO overlay verification, and fail-closed security guards).
 
 use mzd_boot_kexec::sha256::Sha256;
 use mzd_pack::manifest::{
     parse_guest_manifest, parse_guest_manifest_with_options, parse_kit_lock, validate_guest_id,
 };
 use mzd_pack::{
-    OutputFormat, PackOptions, SPLIT_TOOB_SAFE_IBC_CAP_BYTES, pack_guest, verify_live_usb_dir,
-    write_lock_for_bundle, write_lock_for_bundle_and_layers,
+    OutputFormat, PackOptions, pack_guest, verify_live_usb_dir, write_lock_for_bundle,
+    write_lock_for_bundle_and_layers,
 };
 use option_a2_ffx00::cpio::{
     CPIO_MODE_REG_EXEC, CPIO_MODE_REG_RO, CpioEntry, align4, build_newc_archive, parse_newc_entries,
@@ -221,7 +221,7 @@ fn manifest_and_lock_validation_rejects_unsafe_inputs() {
 }
 
 #[test]
-fn pack_both_live_usb_and_split_toob_fast_and_verifiable() {
+fn pack_live_usb_fast_and_verifiable() {
     let tmp = TempDir::new("e2e");
     // 4 MiB mock base initramfs -> verify sub-2-second zero-kernel-compile packing!
     let base_tar = make_mock_base_tar(tmp.path(), 4 * 1024 * 1024);
@@ -249,10 +249,9 @@ fn pack_both_live_usb_and_split_toob_fast_and_verifiable() {
         base_bundle_override: Some(base_tar),
         layer_overrides: BTreeMap::new(),
         out_dir: out_dir.clone(),
-        format: OutputFormat::Both,
+        format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -293,14 +292,6 @@ fn pack_both_live_usb_and_split_toob_fast_and_verifiable() {
     assert!(names.contains(&"etc/mzd/guest-start.sh"));
     assert!(names.contains(&"etc/mzd/guest.toml"));
     assert!(names.contains(&"usr/share/mzd/guest/hello-cmu/assets/icons/logo.txt"));
-
-    // 3. Split-TOOB verification
-    let toob_dir = report.split_toob_dir.as_ref().unwrap();
-    let zimg_dtb = fs::read(toob_dir.join("zImage-dtb")).unwrap();
-    let toob_ir = fs::read(toob_dir.join("guest-base.cpio")).unwrap();
-    assert!(zimg_dtb.len() + toob_ir.len() <= SPLIT_TOOB_SAFE_IBC_CAP_BYTES);
-    let update_manifest = fs::read_to_string(toob_dir.join("update-manifest.toml")).unwrap();
-    assert!(update_manifest.contains("initrd_load_addr = \"0x1C000000\""));
 }
 
 #[test]
@@ -331,7 +322,6 @@ fn pack_fails_closed_on_lock_sha_mismatch_and_non_arm_elf() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -356,7 +346,6 @@ fn pack_fails_closed_on_lock_sha_mismatch_and_non_arm_elf() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -398,7 +387,6 @@ fn pack_real_hello_cmu_template_manifest_end_to_end() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -503,10 +491,9 @@ fn pack_composable_sidecar_layer_and_multi_file_rootfs_under_500ms() {
         base_bundle_override: Some(base_tar),
         layer_overrides: overrides,
         out_dir: out_dir.clone(),
-        format: OutputFormat::Both,
+        format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -635,7 +622,6 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -682,7 +668,6 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
             format: OutputFormat::LiveUsb,
             rootfs_dir: None,
             rootfs_tar: None,
-            mzd_boot_initramfs: None,
             stage1_bin: None,
             stage2_overlay: None,
             slot_initramfs: None,
@@ -720,7 +705,6 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -748,7 +732,6 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -859,7 +842,6 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -884,7 +866,6 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -917,7 +898,6 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -949,7 +929,6 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -993,7 +972,6 @@ fn explicit_manifest_binary_and_cli_override_and_actionable_errors() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -1072,7 +1050,6 @@ fn version_compatibility_matrix_and_mismatch_warnings() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -1114,7 +1091,6 @@ fn version_compatibility_matrix_and_mismatch_warnings() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -1394,7 +1370,6 @@ fn p1_6_pack_live_usb_emits_kexec_module_version_and_canonical_board() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -1468,7 +1443,6 @@ fn pack_guest_and_verify_single_fat32_rootfs_tar_dir_and_tar_modes() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: Some(rf_dir.clone()),
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -1498,7 +1472,6 @@ fn pack_guest_and_verify_single_fat32_rootfs_tar_dir_and_tar_modes() {
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: Some(packed_tar.clone()),
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
@@ -1517,7 +1490,7 @@ fn pack_guest_and_verify_single_fat32_rootfs_tar_dir_and_tar_modes() {
     fs::write(live2.join("rootfs.tar"), &raw).unwrap();
     assert!(verify_live_usb_dir(&live2).is_err());
 
-    // 4. Both --rootfs-dir and --rootfs-tar, or --format split-toob, MUST fail closed!
+    // 4. Both --rootfs-dir and --rootfs-tar MUST fail closed!
     assert!(
         pack_guest(&PackOptions {
             guest_dir: guest_dir.clone(),
@@ -1528,30 +1501,8 @@ fn pack_guest_and_verify_single_fat32_rootfs_tar_dir_and_tar_modes() {
             layer_overrides: BTreeMap::new(),
             out_dir: tmp.path().join("out-both-err"),
             format: OutputFormat::LiveUsb,
-            rootfs_dir: Some(rf_dir.clone()),
-            rootfs_tar: Some(packed_tar.clone()),
-            mzd_boot_initramfs: None,
-            stage1_bin: None,
-            stage2_overlay: None,
-            slot_initramfs: None,
-            allow_host_binary: false,
-            allow_bench_cmdline: false,
-        })
-        .is_err()
-    );
-    assert!(
-        pack_guest(&PackOptions {
-            guest_dir,
-            guest_manifest_path: guest_toml,
-            lock_path: lock,
-            binary_override: None,
-            base_bundle_override: Some(base_tar),
-            layer_overrides: BTreeMap::new(),
-            out_dir: tmp.path().join("out-split-err"),
-            format: OutputFormat::SplitToob,
             rootfs_dir: Some(rf_dir),
-            rootfs_tar: None,
-            mzd_boot_initramfs: None,
+            rootfs_tar: Some(packed_tar),
             stage1_bin: None,
             stage2_overlay: None,
             slot_initramfs: None,
@@ -1563,8 +1514,8 @@ fn pack_guest_and_verify_single_fat32_rootfs_tar_dir_and_tar_modes() {
 }
 
 #[test]
-fn pack_guest_stages_separate_mzd_boot_initramfs_auto_and_explicit_and_enforces_ibc_cap() {
-    let tmp = TempDir::new("pack-mb-ir");
+fn pack_guest_never_emits_retired_mzd_boot_initramfs_and_cli_rejects_retired_flags() {
+    let tmp = TempDir::new("no-mb-ir");
     let base_tar = make_mock_base_tar(tmp.path(), 1024);
 
     let guest_dir = tmp.path().join("guest");
@@ -1579,143 +1530,71 @@ fn pack_guest_stages_separate_mzd_boot_initramfs_auto_and_explicit_and_enforces_
     let lock = guest_dir.join("mzd-kit.lock");
     write_lock_for_bundle(&base_tar, "0.4.0", "fastboot-emmc-boot1", &lock).unwrap();
 
-    // 1. Explicit `--mzd-boot-initramfs` stages slim file separately from `guest-initramfs`!
-    let slim_ir_path = tmp.path().join("slim-fastboot.cpio.zst");
-    let slim_ir_bytes = b"070701-slim-standalone-mzd-boot-initramfs";
-    fs::write(&slim_ir_path, slim_ir_bytes).unwrap();
-    let out1 = tmp.path().join("out-explicit");
-    let rep1 = pack_guest(&PackOptions {
-        guest_dir: guest_dir.clone(),
-        guest_manifest_path: guest_toml.clone(),
-        lock_path: lock.clone(),
-        binary_override: None,
-        base_bundle_override: Some(base_tar.clone()),
-        layer_overrides: BTreeMap::new(),
-        out_dir: out1.clone(),
-        format: OutputFormat::LiveUsb,
-        rootfs_dir: None,
-        rootfs_tar: None,
-        mzd_boot_initramfs: Some(slim_ir_path.clone()),
-        stage1_bin: None,
-        stage2_overlay: None,
-        slot_initramfs: None,
-        allow_host_binary: false,
-        allow_bench_cmdline: false,
-    })
-    .expect("pack_guest with explicit --mzd-boot-initramfs");
-    assert_eq!(rep1.mzd_boot_initramfs_bytes, Some(slim_ir_bytes.len()));
-    let live1 = rep1.live_usb_dir.expect("live1");
-    let expected_name = "mzd-boot-slim-fastboot.cpio.zst";
-    assert_eq!(fs::read(live1.join(expected_name)).unwrap(), slim_ir_bytes);
-    let verified1 = verify_live_usb_dir(&live1).expect("verify_live_usb_dir explicit mb_ir");
-    assert_eq!(
-        verified1.mzd_boot_initramfs.as_deref(),
-        Some(Path::new(expected_name))
-    );
-    assert_ne!(verified1.mzd_boot_initramfs, verified1.initramfs);
-    let sums1 = fs::read_to_string(live1.join("SHA256SUMS")).unwrap();
-    assert!(sums1.contains(expected_name));
-
-    // Tampering `mzd_boot_initramfs` MUST fail `verify_live_usb_dir` closed!
-    fs::write(live1.join(expected_name), b"tampered").unwrap();
-    assert!(verify_live_usb_dir(&live1).is_err());
-
-    // 2. Auto-stage clean `base.initramfs` as `mzd_boot_initramfs` when `--rootfs-dir` is passed!
+    // 1. Packing with `--rootfs-dir` MUST NOT emit any `mzd-boot-*` initramfs file (-8.35 MiB stick savings!).
     let rf_dir = tmp.path().join("os-rootfs");
     fs::create_dir_all(&rf_dir).unwrap();
     fs::write(rf_dir.join("init"), b"#!/bin/sh\n").unwrap();
-    let out2 = tmp.path().join("out-auto");
-    let rep2 = pack_guest(&PackOptions {
-        guest_dir: guest_dir.clone(),
-        guest_manifest_path: guest_toml.clone(),
-        lock_path: lock.clone(),
+    let out = tmp.path().join("out-rootfs");
+    let rep = pack_guest(&PackOptions {
+        guest_dir,
+        guest_manifest_path: guest_toml,
+        lock_path: lock,
         binary_override: None,
-        base_bundle_override: Some(base_tar.clone()),
+        base_bundle_override: Some(base_tar),
         layer_overrides: BTreeMap::new(),
-        out_dir: out2.clone(),
+        out_dir: out,
         format: OutputFormat::LiveUsb,
         rootfs_dir: Some(rf_dir),
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,
         allow_host_binary: false,
         allow_bench_cmdline: false,
     })
-    .expect("pack_guest auto-staging base mzd_boot_initramfs with rootfs_dir");
-    assert!(
-        rep2.mzd_boot_initramfs_bytes
-            .is_some_and(|b| b > 1024 && b < rep2.final_initramfs_bytes),
-        "expected slim auto-staged base initramfs < guest initramfs, got mb={:?} final={}",
-        rep2.mzd_boot_initramfs_bytes,
-        rep2.final_initramfs_bytes
-    );
-    let live2 = rep2.live_usb_dir.expect("live2");
-    let verified2 = verify_live_usb_dir(&live2).expect("verify_live_usb_dir auto mb_ir");
-    assert!(verified2.mzd_boot_initramfs.is_some());
-    assert_ne!(verified2.mzd_boot_initramfs, verified2.initramfs);
-    // PR-2 identity contract: `cmu-boot.toml` embeds `id` and `[sha256].rootfs_tar` matching `rootfs.tar`!
-    assert_eq!(verified2.id.as_deref(), Some("hello"));
-    assert_eq!(verified2.rootfs_tar_sha256, rep2.rootfs_tar_sha256);
-    let toml2 = fs::read_to_string(live2.join("cmu-boot.toml")).unwrap();
-    assert!(toml2.contains("id = \"hello\""));
-    assert!(toml2.contains(&format!(
+    .expect("pack_guest with rootfs_dir");
+    let live = rep.live_usb_dir.expect("live_usb_dir");
+    let verified = verify_live_usb_dir(&live).expect("verify_live_usb_dir");
+    assert_eq!(verified.id.as_deref(), Some("hello"));
+    assert_eq!(verified.rootfs_tar_sha256, rep.rootfs_tar_sha256);
+    let toml_txt = fs::read_to_string(live.join("cmu-boot.toml")).unwrap();
+    assert!(!toml_txt.contains("mzd_boot_initramfs"));
+    assert!(toml_txt.contains("id = \"hello\""));
+    assert!(toml_txt.contains(&format!(
         "rootfs_tar = \"{}\"",
-        rep2.rootfs_tar_sha256.unwrap().to_hex()
+        rep.rootfs_tar_sha256.unwrap().to_hex()
     )));
+    let sums = fs::read_to_string(live.join("SHA256SUMS")).unwrap();
+    assert!(!sums.contains("mzd-boot-"));
+    assert!(!live.join("mzd-boot-base.cpio").exists());
 
-    // 3. Oversize `--mzd-boot-initramfs` (> SPLIT_TOOB_SAFE_IBC_CAP_BYTES) MUST fail closed!
-    let huge_ir = tmp.path().join("huge.cpio.zst");
-    fs::write(
-        &huge_ir,
-        vec![0xAAu8; mzd_pack::SPLIT_TOOB_SAFE_IBC_CAP_BYTES],
-    )
-    .unwrap();
-    assert!(
-        pack_guest(&PackOptions {
-            guest_dir: guest_dir.clone(),
-            guest_manifest_path: guest_toml.clone(),
-            lock_path: lock.clone(),
-            binary_override: None,
-            base_bundle_override: Some(base_tar.clone()),
-            layer_overrides: BTreeMap::new(),
-            out_dir: tmp.path().join("out-huge"),
-            format: OutputFormat::LiveUsb,
-            rootfs_dir: None,
-            rootfs_tar: None,
-            mzd_boot_initramfs: Some(huge_ir),
-            stage1_bin: None,
-            stage2_overlay: None,
-            slot_initramfs: None,
-            allow_host_binary: false,
-            allow_bench_cmdline: false,
-        })
-        .is_err()
-    );
-
-    // 4. `--mzd-boot-initramfs` with `--format split-toob` MUST fail closed!
-    assert!(
-        pack_guest(&PackOptions {
-            guest_dir,
-            guest_manifest_path: guest_toml,
-            lock_path: lock,
-            binary_override: None,
-            base_bundle_override: Some(base_tar),
-            layer_overrides: BTreeMap::new(),
-            out_dir: tmp.path().join("out-split-mb-err"),
-            format: OutputFormat::SplitToob,
-            rootfs_dir: None,
-            rootfs_tar: None,
-            mzd_boot_initramfs: Some(slim_ir_path),
-            stage1_bin: None,
-            stage2_overlay: None,
-            slot_initramfs: None,
-            allow_host_binary: false,
-            allow_bench_cmdline: false,
-        })
-        .is_err()
-    );
+    // 2. CLI MUST reject retired `--format split-toob`, `--format both`, and `--mzd-boot-initramfs` fail-closed!
+    let pack_bin = env!("CARGO_BIN_EXE_mzd-pack");
+    for bad_args in [
+        vec!["pack", "--format", "split-toob", "--out", "/tmp/unused"],
+        vec!["pack", "--format", "both", "--out", "/tmp/unused"],
+        vec![
+            "pack",
+            "--mzd-boot-initramfs",
+            "/tmp/ir.cpio.zst",
+            "--out",
+            "/tmp/unused",
+        ],
+    ] {
+        let res = std::process::Command::new(pack_bin)
+            .args(&bad_args)
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "expected retired CLI args {bad_args:?} to fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("retired"),
+            "expected explicit retirement error for {bad_args:?}, got: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -1766,7 +1645,6 @@ fn two_stage_pack_verifies_mzd1_stage2_overlay_slot_initramfs_and_fails_closed()
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: Some(s1_path.clone()),
         stage2_overlay: Some(ov_path.clone()),
         slot_initramfs: Some(si_path.clone()),
@@ -1821,7 +1699,6 @@ fn two_stage_pack_verifies_mzd1_stage2_overlay_slot_initramfs_and_fails_closed()
             format: OutputFormat::LiveUsb,
             rootfs_dir: None,
             rootfs_tar: None,
-            mzd_boot_initramfs: None,
             stage1_bin: Some(s1_path.clone()),
             stage2_overlay: None,
             slot_initramfs: None,
@@ -1848,7 +1725,6 @@ fn two_stage_pack_verifies_mzd1_stage2_overlay_slot_initramfs_and_fails_closed()
             format: OutputFormat::LiveUsb,
             rootfs_dir: None,
             rootfs_tar: None,
-            mzd_boot_initramfs: None,
             stage1_bin: Some(bad_s1_path),
             stage2_overlay: Some(ov_path),
             slot_initramfs: None,
@@ -1873,7 +1749,6 @@ fn two_stage_pack_verifies_mzd1_stage2_overlay_slot_initramfs_and_fails_closed()
             format: OutputFormat::LiveUsb,
             rootfs_dir: None,
             rootfs_tar: None,
-            mzd_boot_initramfs: None,
             stage1_bin: Some(s1_path.clone()),
             stage2_overlay: Some(bad_ov_path),
             slot_initramfs: None,
@@ -1899,7 +1774,6 @@ fn two_stage_pack_verifies_mzd1_stage2_overlay_slot_initramfs_and_fails_closed()
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: Some(s1_path),
         stage2_overlay: Some(tmp.path().join("stage2-overlay.cpio.gz")),
         slot_initramfs: Some(xz_slot_ir_path),
@@ -1958,7 +1832,6 @@ protocol_version = 1
         format: OutputFormat::LiveUsb,
         rootfs_dir: None,
         rootfs_tar: None,
-        mzd_boot_initramfs: None,
         stage1_bin: None,
         stage2_overlay: None,
         slot_initramfs: None,

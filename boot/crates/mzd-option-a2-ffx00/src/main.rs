@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! CLI for isolated opt-in Option A2 / Split-TOOB `/dev/ffx00` tool (Gate 2A/2B, #46/#53).
 
-use mzd_boot_layout::boot_state::SlotBootMode;
 use mzd_boot_layout::recovery::{
     RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation, RecoveryStage,
     load_recovery_journal,
 };
 use mzd_boot_layout::{
-    DiskGeometry, FSCK_RELFS_BIN, MKFS_RELFS_BIN, RELFS_BULK_RESTORE_MOUNT_OPTS, ShrinkPolicy,
+    DiskGeometry, FSCK_RELFS_BIN, MKFS_RELFS_BIN, RELFS_BULK_RESTORE_MOUNT_OPTS,
     build_fsck_relfs_args, build_mkfs_relfs_args, validate_relfs_mount_opts,
 };
 #[cfg(target_os = "linux")]
@@ -16,9 +15,7 @@ use option_a2_ffx00::mzf1::{
     FactorySector0Source, Mzf1AnchorOutcome, resolve_factory_sector0_with_fallback,
 };
 use option_a2_ffx00::path_a::{
-    MzdBootPayloadSpec, PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions,
-    SlotOsInstallSpec, execute_path_a_ab_swap, execute_path_a_install_or_resume,
-    execute_path_a_uninstall_or_resume,
+    PathAOps, PathAProgressPhase, PathAUninstallOptions, execute_path_a_uninstall_or_resume,
 };
 use option_a2_ffx00::pid1_helper::{
     DEFAULT_ACTION_ENV_PATH, execute_flash_helper_action, load_action_env, should_auto_run_pid1,
@@ -30,10 +27,10 @@ use option_a2_ffx00::preflight::{
 use option_a2_ffx00::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind};
 use option_a2_ffx00::sha256::Digest;
 use option_a2_ffx00::{
-    DEFAULT_LINUX7_CMDLINE, FFX00_TOTAL_BYTES, InstallOptions, OptionA2Error, RevertOptions,
-    SplitInstallOptions, WriteSafetyAuth, extract_stock_toob_image, inspect_target,
-    install_option_a2, install_split_toob, revert_to_factory, revert_to_factory_from_bytes,
-    verify_option_a2, verify_split_toob, write_atomic_regular_backup,
+    DEFAULT_STAGE1_CMDLINE, FFX00_TOTAL_BYTES, OptionA2Error, RevertOptions, SECTOR_SIZE,
+    Stage1InstallOptions, WriteSafetyAuth, extract_stock_toob_image, inspect_target,
+    install_stage1_toob, read_bounded_regular, revert_to_factory, revert_to_factory_from_bytes,
+    write_atomic_regular_backup,
 };
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -58,12 +55,9 @@ fn main() -> ExitCode {
         "inspect" => cmd_inspect(&args[1..]),
         "preflight" => cmd_preflight(&args[1..]),
         "backup-stock" => cmd_backup_stock(&args[1..]),
-        "install" => cmd_install(&args[1..]),
-        "verify" => cmd_verify(&args[1..]),
+        "install-stage1" => cmd_install_stage1(&args[1..]),
         "revert" => cmd_revert(&args[1..]),
         "flash-helper-exec" => cmd_flash_helper_exec(&args[1..]),
-        "path-a-install" => cmd_path_a_install(&args[1..]),
-        "path-a-swap" => cmd_path_a_swap(&args[1..]),
         "path-a-uninstall" => cmd_path_a_uninstall(&args[1..]),
         "stage2-menu" => cmd_stage2_menu(&args[1..]),
         other => {
@@ -78,7 +72,7 @@ fn main() -> ExitCode {
 fn print_usage() {
     println!(
         "\
-option-a2-ffx00 — Isolated Opt-In Option A2 / Split-TOOB /dev/ffx00 Tool (#46/#53)
+option-a2-ffx00 — Isolated Opt-In Two-Stage /dev/ffx00 & Stage 2 Tool (#37/#38)
 
 USAGE:
   option-a2-ffx00 inspect   --target <PATH>
@@ -86,27 +80,14 @@ USAGE:
                             [--mtd0 <PATH> --mtd1 <PATH> --mtd2 <PATH>
                              --allow-mtd0-sha256 <HEX> --allow-mtd2-sha256 <HEX>]
   option-a2-ffx00 backup-stock --target <PATH> --factory-sector0 <FILE> --out <FILE>
-  option-a2-ffx00 install   --target <PATH> --zimage-dtb <FILE> --factory-sector0 <FILE>
-                            [--initramfs <FILE> [--boot1 <PATH>] [--expected-initramfs-sha256 <HEX>] [--backup-stock-out <FILE>]]
-                            [--cmdline <STR>] [--expected-stock-sha256 <HEX>] [--expected-zimage-sha256 <HEX>]
-                            [--allow-upgrade] [--stage-a-only] [--dry-run]
+  option-a2-ffx00 install-stage1 --target <PATH> --stage1-bin <FILE> --factory-sector0 <FILE>
+                            [--boot1 <PATH>] [--cmdline <STR>] [--expected-stock-sha256 <HEX>]
+                            [--expected-stage1-sha256 <HEX>] [--skip-clean-canvas] [--dry-run]
                             [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
-  option-a2-ffx00 verify    --target <PATH> --zimage-dtb <FILE> [--initramfs <FILE>] [--factory-sector0 <FILE>]
-                            [--expected-stock-sha256 <HEX>]
   option-a2-ffx00 revert    --target <PATH> [--factory-sector0 <FILE>] [--boot1 <PATH>] [--stock-toob-fallback <FILE>]
                             [--expected-stock-sha256 <HEX>] [--restore-erased-fill] [--scrub-boot1] [--dry-run]
                             [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
   option-a2-ffx00 flash-helper-exec --target <PATH> [--action-env <FILE>]
-                            [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
-  option-a2-ffx00 path-a-install --target <FFX00> --mbr-dev <MMCBLK0> --p1-dev <P1_DEV> --p1-dir <DIR>
-                            --p3-dev <P3_DEV> --p3-dir <DIR> --scratch-dir <DIR> (--rootfs-dir <DIR> | --rootfs-tar <FILE> [--rootfs-tar-sha256 <HEX>])
-                            --os-name <NAME> [--os-version <VER>] --mzd-boot-kernel <FILE> --mzd-boot-initramfs <FILE>
-                            [--cmdline <STR>] [--boot1 <PATH>] [--boot-mode switch_root|kexec [--kexec-kernel <F> --kexec-dtb <F> [--kexec-initramfs <F>]]]
-                            [--min-scratch-bytes <N>] [--progress-file <PATH>]
-                            [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
-  option-a2-ffx00 path-a-swap --p3-dir <DIR> (--rootfs-dir <DIR> | --rootfs-tar <FILE> [--rootfs-tar-sha256 <HEX>]) --os-name <NAME> [--os-version <VER>]
-                            [--boot-mode switch_root|kexec [--kexec-kernel <F> --kexec-dtb <F> [--kexec-initramfs <F>]]] [--cmdline <STR>]
-                            [--target <FFX00> --mzd-boot-kernel <FILE> --mzd-boot-initramfs <FILE> [--boot1 <PATH>]]
                             [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]
   option-a2-ffx00 path-a-uninstall --target <FFX00> --mbr-dev <MMCBLK0> --p1-dev <P1_DEV> --p1-dir <DIR>
                             --p3-dir <DIR> --scratch-dir <DIR> --os-name <NAME> [--boot1 <PATH>]
@@ -340,20 +321,14 @@ fn cmd_backup_stock(args: &[String]) -> i32 {
     }
 }
 
-fn cmd_install(args: &[String]) -> i32 {
+fn cmd_install_stage1(args: &[String]) -> i32 {
     let mut target: Option<PathBuf> = None;
-    let mut zimage: Option<PathBuf> = None;
-    let mut initramfs: Option<PathBuf> = None;
+    let mut stage1_bin: Option<PathBuf> = None;
     let mut factory_s0: Option<PathBuf> = None;
-    let mut expected_initramfs_sha256: Option<Digest> = None;
-    let mut embed_stock_cpio = true;
-    let mut backup_stock_out: Option<PathBuf> = None;
-    let mut boot1_path: Option<PathBuf> = None;
-    let mut require_clean_canvas = true;
-    let mut opts = InstallOptions {
-        cmdline: DEFAULT_LINUX7_CMDLINE.to_string(),
+    let mut opts = Stage1InstallOptions {
+        cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
         dry_run: false,
-        ..InstallOptions::default()
+        ..Stage1InstallOptions::default()
     };
 
     let mut i = 0;
@@ -361,37 +336,26 @@ fn cmd_install(args: &[String]) -> i32 {
         let step: Result<(), String> = (|| {
             match args[i].as_str() {
                 "--target" => target = Some(PathBuf::from(next_val(args, &mut i, "--target")?)),
-                "--zimage-dtb" | "--kernel" => {
-                    zimage = Some(PathBuf::from(next_val(args, &mut i, "--zimage-dtb")?))
-                }
-                "--initramfs" => {
-                    initramfs = Some(PathBuf::from(next_val(args, &mut i, "--initramfs")?))
+                "--stage1-bin" => {
+                    stage1_bin = Some(PathBuf::from(next_val(args, &mut i, "--stage1-bin")?))
                 }
                 "--factory-sector0" => {
                     factory_s0 = Some(PathBuf::from(next_val(args, &mut i, "--factory-sector0")?))
+                }
+                "--boot1" => {
+                    opts.boot1_path = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?))
                 }
                 "--cmdline" => opts.cmdline = next_val(args, &mut i, "--cmdline")?,
                 "--expected-stock-sha256" => {
                     let h = next_val(args, &mut i, "--expected-stock-sha256")?;
                     opts.expected_stock_sha256 = Some(Digest::from_hex(&h)?);
                 }
-                "--expected-zimage-sha256" | "--expected-kernel-sha256" => {
-                    let h = next_val(args, &mut i, "--expected-zimage-sha256")?;
-                    opts.expected_zimage_sha256 = Some(Digest::from_hex(&h)?);
+                "--expected-stage1-sha256" => {
+                    let h = next_val(args, &mut i, "--expected-stage1-sha256")?;
+                    opts.expected_stage1_sha256 = Some(Digest::from_hex(&h)?);
                 }
-                "--expected-initramfs-sha256" => {
-                    let h = next_val(args, &mut i, "--expected-initramfs-sha256")?;
-                    expected_initramfs_sha256 = Some(Digest::from_hex(&h)?);
-                }
-                "--no-embed-stock" => embed_stock_cpio = false,
-                "--boot1" => boot1_path = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?)),
-                "--backup-stock-out" => {
-                    backup_stock_out =
-                        Some(PathBuf::from(next_val(args, &mut i, "--backup-stock-out")?))
-                }
-                "--skip-clean-canvas" => require_clean_canvas = false,
-                "--allow-upgrade" => opts.allow_upgrade_from_option_a2 = true,
-                "--stage-a-only" => opts.stage_a_only = true,
+                "--skip-clean-canvas" => opts.require_clean_canvas = false,
+                "--no-upgrade" => opts.allow_upgrade_from_option_a2 = false,
                 "--dry-run" => opts.dry_run = true,
                 "--allow-regular-file" => opts.auth.allow_regular_file = true,
                 "--i-have-human-signoff-and-backup" => opts.auth.human_signoff_and_backup = true,
@@ -407,198 +371,78 @@ fn cmd_install(args: &[String]) -> i32 {
             Ok(())
         })();
         if let Err(e) = step {
-            eprintln!("INSTALL_FAIL: {e}");
+            eprintln!("STAGE1_INSTALL_FAIL: {e}");
             return 1;
         }
         i += 1;
     }
 
-    let (Some(target), Some(zimage), Some(factory_s0)) = (target, zimage, factory_s0) else {
+    let (Some(target), Some(stage1_bin), Some(factory_s0_path)) = (target, stage1_bin, factory_s0)
+    else {
         eprintln!(
-            "INSTALL_FAIL: `--target`, `--zimage-dtb`, and `--factory-sector0` are all required"
+            "STAGE1_INSTALL_FAIL: `--target`, `--stage1-bin`, and `--factory-sector0` are all required"
         );
         return 1;
     };
 
-    if let Some(initramfs_path) = initramfs {
-        let split_opts = SplitInstallOptions {
-            cmdline: opts.cmdline,
-            expected_stock_sha256: opts.expected_stock_sha256,
-            expected_kernel_sha256: opts.expected_zimage_sha256,
-            expected_initramfs_sha256,
-            embed_stock_cpio,
-            backup_stock_out,
-            boot1_path,
-            require_clean_canvas,
-            allow_upgrade_from_option_a2: opts.allow_upgrade_from_option_a2,
-            stage_a_only: opts.stage_a_only,
-            dry_run: opts.dry_run,
-            auth: opts.auth,
-        };
-        return match install_split_toob(&target, &zimage, &initramfs_path, &factory_s0, &split_opts)
-        {
-            Ok(rep) => {
-                let mzf1_tag = match rep.mzf1_outcome {
-                    None => "none".to_string(),
-                    Some(Mzf1AnchorOutcome::WrittenFresh { boot1_factory_fill }) => {
-                        format!("written_fill_0x{boot1_factory_fill:02x}")
-                    }
-                    Some(Mzf1AnchorOutcome::Preserved {
-                        boot1_factory_fill,
-                        healed_slot,
-                    }) => format!(
-                        "preserved_fill_0x{boot1_factory_fill:02x}_healed_{}",
-                        usize::from(healed_slot)
-                    ),
-                    Some(Mzf1AnchorOutcome::DryRun {
-                        already_present,
-                        boot1_factory_fill,
-                    }) => format!(
-                        "dryrun_present_{}_fill_0x{boot1_factory_fill:02x}",
-                        usize::from(already_present)
-                    ),
-                };
-                println!(
-                    "SPLIT_INSTALL_OK: dry_run={} stage_a_only={} sector0_flipped={} stage0_reverted_stock={} kernel_bytes={} kernel_sectors={} initrd_start={} initrd_bytes={} initrd_sectors={} embedded_stock_cpio={} tail_margin_sectors={} mzf1={mzf1_tag} kernel_sha256={} base_initramfs_sha256={} initrd_total_sha256={} stock_1_7788_sha256={} new_sector0_sha256={}",
-                    usize::from(rep.dry_run),
-                    usize::from(rep.stage_a_only),
-                    usize::from(rep.sector0_flipped),
-                    usize::from(rep.stage0_reverted_stock),
-                    rep.kernel_bytes,
-                    rep.kernel_sectors,
-                    rep.initrd_start_sector,
-                    rep.initrd_bytes,
-                    rep.initrd_sectors,
-                    usize::from(rep.embedded_stock_cpio),
-                    rep.tail_margin_sectors,
-                    rep.kernel_sha256,
-                    rep.base_initramfs_sha256,
-                    rep.initrd_total_sha256,
-                    rep.stock_protected_sha256,
-                    rep.new_sector0_sha256,
-                );
-                0
-            }
-            Err(e) => {
-                eprintln!("INSTALL_FAIL: {e}");
-                2
-            }
-        };
-    }
+    let s0_bytes = match read_bounded_regular(&factory_s0_path, SECTOR_SIZE as u64) {
+        Ok(b) if b.len() == SECTOR_SIZE => {
+            let mut arr = [0u8; SECTOR_SIZE];
+            arr.copy_from_slice(&b);
+            arr
+        }
+        Ok(b) => {
+            eprintln!(
+                "STAGE1_INSTALL_FAIL: factory-sector0 must be exactly {SECTOR_SIZE} bytes (got {})",
+                b.len()
+            );
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("STAGE1_INSTALL_FAIL: {e}");
+            return 1;
+        }
+    };
 
-    match install_option_a2(&target, &zimage, &factory_s0, &opts) {
+    match install_stage1_toob(&target, &stage1_bin, &s0_bytes, &opts) {
         Ok(rep) => {
+            let mzf1_tag = match rep.mzf1_outcome {
+                None => "none".to_string(),
+                Some(Mzf1AnchorOutcome::WrittenFresh { boot1_factory_fill }) => {
+                    format!("written_fill_0x{boot1_factory_fill:02x}")
+                }
+                Some(Mzf1AnchorOutcome::Preserved {
+                    boot1_factory_fill,
+                    healed_slot,
+                }) => format!(
+                    "preserved_fill_0x{boot1_factory_fill:02x}_healed_{}",
+                    usize::from(healed_slot)
+                ),
+                Some(Mzf1AnchorOutcome::DryRun {
+                    already_present,
+                    boot1_factory_fill,
+                }) => format!(
+                    "dryrun_present_{}_fill_0x{boot1_factory_fill:02x}",
+                    usize::from(already_present)
+                ),
+            };
             println!(
-                "INSTALL_OK: dry_run={} stage_a_only={} sector0_flipped={} zimage_bytes={} zimage_sectors={} tail_margin_sectors={} zimage_sha256={} stock_1_7788_sha256={} new_sector0_sha256={}",
+                "STAGE1_INSTALL_OK: dry_run={} sector0_flipped={} stage0_reverted_stock={} stage1_ver={} stage1_bytes={} stage1_sectors={} tail_margin_sectors={} mzf1={mzf1_tag} stage1_sha256={} stock_1_7788_sha256={} new_sector0_sha256={}",
                 usize::from(rep.dry_run),
-                usize::from(rep.stage_a_only),
                 usize::from(rep.sector0_flipped),
-                rep.zimage_bytes,
-                rep.zimage_sectors,
+                usize::from(rep.stage0_reverted_stock),
+                rep.stage1_header.semver_string(),
+                rep.stage1_bytes,
+                rep.stage1_sectors,
                 rep.tail_margin_sectors,
-                rep.zimage_sha256,
+                rep.stage1_sha256,
                 rep.stock_protected_sha256,
                 rep.new_sector0_sha256,
             );
             0
         }
         Err(e) => {
-            eprintln!("INSTALL_FAIL: {e}");
-            2
-        }
-    }
-}
-
-fn cmd_verify(args: &[String]) -> i32 {
-    let mut target: Option<PathBuf> = None;
-    let mut zimage: Option<PathBuf> = None;
-    let mut initramfs: Option<PathBuf> = None;
-    let mut factory_s0: Option<PathBuf> = None;
-    let mut expected_stock: Option<Digest> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        let step: Result<(), String> = (|| {
-            match args[i].as_str() {
-                "--target" => target = Some(PathBuf::from(next_val(args, &mut i, "--target")?)),
-                "--zimage-dtb" | "--kernel" => {
-                    zimage = Some(PathBuf::from(next_val(args, &mut i, "--zimage-dtb")?))
-                }
-                "--initramfs" => {
-                    initramfs = Some(PathBuf::from(next_val(args, &mut i, "--initramfs")?))
-                }
-                "--factory-sector0" => {
-                    factory_s0 = Some(PathBuf::from(next_val(args, &mut i, "--factory-sector0")?))
-                }
-                "--expected-stock-sha256" => {
-                    let h = next_val(args, &mut i, "--expected-stock-sha256")?;
-                    expected_stock = Some(Digest::from_hex(&h)?);
-                }
-                other => return Err(format!("unknown argument `{other}`")),
-            }
-            Ok(())
-        })();
-        if let Err(e) = step {
-            eprintln!("VERIFY_FAIL: {e}");
-            return 1;
-        }
-        i += 1;
-    }
-
-    let (Some(target), Some(zimage)) = (target, zimage) else {
-        eprintln!("VERIFY_FAIL: `--target` and `--zimage-dtb` are required");
-        return 1;
-    };
-
-    if let Some(initramfs_path) = initramfs {
-        return match verify_split_toob(
-            &target,
-            &zimage,
-            &initramfs_path,
-            factory_s0.as_deref(),
-            expected_stock,
-        ) {
-            Ok(rep) => {
-                println!(
-                    "SPLIT_VERIFY_OK: sector0_sha256={} stock_1_7788_sha256={} kernel_sha256={} base_initramfs_sha256={} initrd_total_sha256={} embedded_stock_ok={} kernel_bytes={} initrd_start={} initrd_bytes={} tail_margin_sectors={} cmdline={:?}",
-                    rep.sector0_sha256,
-                    rep.stock_protected_sha256,
-                    rep.kernel_sha256,
-                    rep.base_initramfs_sha256,
-                    rep.initrd_total_sha256,
-                    usize::from(rep.embedded_stock_verified),
-                    rep.kernel_bytes,
-                    rep.initrd_start_sector,
-                    rep.initrd_bytes,
-                    rep.tail_margin_sectors,
-                    rep.cmdline,
-                );
-                0
-            }
-            Err(e) => {
-                eprintln!("VERIFY_FAIL: {e}");
-                2
-            }
-        };
-    }
-
-    match verify_option_a2(&target, &zimage, expected_stock) {
-        Ok(rep) => {
-            println!(
-                "VERIFY_OK: sector0_sha256={} stock_1_7788_sha256={} zimage_sha256={} zimage_bytes={} start_sector={} sectors={} tail_margin_sectors={} cmdline={:?}",
-                rep.sector0_sha256,
-                rep.stock_protected_sha256,
-                rep.zimage_sha256,
-                rep.zimage_bytes,
-                rep.zimage_start_sector,
-                rep.zimage_sectors,
-                rep.tail_margin_sectors,
-                rep.cmdline,
-            );
-            0
-        }
-        Err(e) => {
-            eprintln!("VERIFY_FAIL: {e}");
+            eprintln!("STAGE1_INSTALL_FAIL: {e}");
             2
         }
     }
@@ -1289,415 +1133,6 @@ impl PathAOps for StockPathAOps {
                     let _ = fs::remove_file(&tmp);
                 }
             }
-        }
-    }
-}
-
-fn cmd_path_a_install(args: &[String]) -> i32 {
-    let mut target: Option<PathBuf> = None;
-    let mut mbr_dev = PathBuf::from("/dev/mmcblk0");
-    let mut p1_dev = PathBuf::from("/dev/mmcblk0p1");
-    let mut p1_dir = PathBuf::from("/tmp/mnt/resources");
-    let mut p3_dev = PathBuf::from("/dev/mmcblk0p3");
-    let mut p3_dir = PathBuf::from("/tmp/mzd-p3");
-    let mut scratch_dir: Option<PathBuf> = None;
-    let mut rootfs_dir: Option<PathBuf> = None;
-    let mut rootfs_tar: Option<PathBuf> = None;
-    let mut rootfs_tar_sha256: Option<Digest> = None;
-    let mut os_id: Option<String> = None;
-    let mut os_name = String::from("<unnamed>");
-    let mut os_version: Option<String> = None;
-    let mut boot_mode = SlotBootMode::SwitchRoot;
-    let mut kexec_kernel: Option<PathBuf> = None;
-    let mut kexec_dtb: Option<PathBuf> = None;
-    let mut kexec_initramfs: Option<PathBuf> = None;
-    let mut mb_kernel: Option<PathBuf> = None;
-    let mut mb_initramfs: Option<PathBuf> = None;
-    let mut cmdline = DEFAULT_LINUX7_CMDLINE.to_string();
-    let mut boot1: Option<PathBuf> = None;
-    let mut min_scratch_bytes = MIN_SCRATCH_FREE_BYTES;
-    let mut progress_file: Option<PathBuf> = None;
-    let mut auth = WriteSafetyAuth::default();
-
-    let mut i = 0;
-    while i < args.len() {
-        let step: Result<(), String> = (|| {
-            match args[i].as_str() {
-                "--target" => target = Some(PathBuf::from(next_val(args, &mut i, "--target")?)),
-                "--mbr-dev" => mbr_dev = PathBuf::from(next_val(args, &mut i, "--mbr-dev")?),
-                "--p1-dev" => p1_dev = PathBuf::from(next_val(args, &mut i, "--p1-dev")?),
-                "--p1-dir" => p1_dir = PathBuf::from(next_val(args, &mut i, "--p1-dir")?),
-                "--p3-dev" => p3_dev = PathBuf::from(next_val(args, &mut i, "--p3-dev")?),
-                "--p3-dir" => p3_dir = PathBuf::from(next_val(args, &mut i, "--p3-dir")?),
-                "--scratch-dir" => {
-                    scratch_dir = Some(PathBuf::from(next_val(args, &mut i, "--scratch-dir")?))
-                }
-                "--rootfs-dir" => {
-                    rootfs_dir = Some(PathBuf::from(next_val(args, &mut i, "--rootfs-dir")?))
-                }
-                "--rootfs-tar" => {
-                    rootfs_tar = Some(PathBuf::from(next_val(args, &mut i, "--rootfs-tar")?))
-                }
-                "--rootfs-tar-sha256" => {
-                    let raw = next_val(args, &mut i, "--rootfs-tar-sha256")?;
-                    rootfs_tar_sha256 = Some(
-                        Digest::from_hex(&raw)
-                            .map_err(|e| format!("invalid --rootfs-tar-sha256: {e}"))?,
-                    );
-                }
-                "--os-id" => {
-                    let raw = next_val(args, &mut i, "--os-id")?;
-                    if !mzd_boot_layout::boot_state::is_valid_os_id(&raw) {
-                        return Err(format!("invalid --os-id `{raw}`"));
-                    }
-                    os_id = Some(raw);
-                }
-                "--os-name" => os_name = next_val(args, &mut i, "--os-name")?,
-                "--os-version" => os_version = Some(next_val(args, &mut i, "--os-version")?),
-                "--boot-mode" => {
-                    let raw = next_val(args, &mut i, "--boot-mode")?;
-                    boot_mode = SlotBootMode::parse(&raw)
-                        .ok_or_else(|| format!("invalid --boot-mode `{raw}`"))?;
-                }
-                "--kexec-kernel" => {
-                    kexec_kernel = Some(PathBuf::from(next_val(args, &mut i, "--kexec-kernel")?))
-                }
-                "--kexec-dtb" => {
-                    kexec_dtb = Some(PathBuf::from(next_val(args, &mut i, "--kexec-dtb")?))
-                }
-                "--kexec-initramfs" => {
-                    kexec_initramfs =
-                        Some(PathBuf::from(next_val(args, &mut i, "--kexec-initramfs")?))
-                }
-                "--mzd-boot-kernel" => {
-                    mb_kernel = Some(PathBuf::from(next_val(args, &mut i, "--mzd-boot-kernel")?))
-                }
-                "--mzd-boot-initramfs" => {
-                    mb_initramfs = Some(PathBuf::from(next_val(
-                        args,
-                        &mut i,
-                        "--mzd-boot-initramfs",
-                    )?))
-                }
-                "--cmdline" => cmdline = next_val(args, &mut i, "--cmdline")?,
-                "--boot1" => boot1 = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?)),
-                "--min-scratch-bytes" => {
-                    let raw = next_val(args, &mut i, "--min-scratch-bytes")?;
-                    min_scratch_bytes = raw
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid --min-scratch-bytes `{raw}`"))?;
-                }
-                "--progress-file" => {
-                    progress_file = Some(PathBuf::from(next_val(args, &mut i, "--progress-file")?))
-                }
-                "--allow-regular-file" => auth.allow_regular_file = true,
-                "--i-have-human-signoff-and-backup" => auth.human_signoff_and_backup = true,
-                "--confirm-device-size" => {
-                    let raw = next_val(args, &mut i, "--confirm-device-size")?;
-                    auth.confirmed_device_size = Some(
-                        raw.parse::<u64>()
-                            .map_err(|_| format!("invalid --confirm-device-size `{raw}`"))?,
-                    );
-                }
-                other => return Err(format!("unknown argument `{other}`")),
-            }
-            Ok(())
-        })();
-        if let Err(e) = step {
-            eprintln!("PATH_A_INSTALL_FAIL: {e}");
-            return 1;
-        }
-        i += 1;
-    }
-
-    let rootfs_source = match (rootfs_dir, rootfs_tar, rootfs_tar_sha256) {
-        (Some(_), Some(_), _) => {
-            eprintln!("PATH_A_INSTALL_FAIL: --rootfs-dir and --rootfs-tar are mutually exclusive");
-            return 1;
-        }
-        (Some(_), None, Some(_)) => {
-            eprintln!("PATH_A_INSTALL_FAIL: --rootfs-tar-sha256 requires --rootfs-tar");
-            return 1;
-        }
-        (Some(d), None, None) => option_a2_ffx00::path_a::RootfsSource::Directory(d),
-        (None, Some(t), sha) => option_a2_ffx00::path_a::RootfsSource::TarFile {
-            path: t,
-            expected_sha256: sha,
-        },
-        (None, None, _) => {
-            eprintln!("PATH_A_INSTALL_FAIL: one of --rootfs-dir or --rootfs-tar is required");
-            return 1;
-        }
-    };
-
-    let (Some(ffx00_path), Some(scratch_dir), Some(mb_k), Some(mb_ir)) =
-        (target, scratch_dir, mb_kernel, mb_initramfs)
-    else {
-        eprintln!(
-            "PATH_A_INSTALL_FAIL: --target, --scratch-dir, --rootfs-dir|--rootfs-tar, --mzd-boot-kernel, and --mzd-boot-initramfs are required"
-        );
-        return 1;
-    };
-
-    let mut ops = StockPathAOps {
-        scratch_dir: scratch_dir.clone(),
-        mbr_dev,
-        p1_dev,
-        p1_dir,
-        p3_dev,
-        p3_dir,
-        ffx00_path,
-        boot1_path: boot1,
-        auth,
-        progress_file,
-        progress_throttle: option_a2_ffx00::path_a::ProgressEmitThrottle::new(),
-    };
-    let opts = PathAInstallOptions {
-        scratch_dir,
-        scratch_kind: ScratchMediaKind::UsbDrive,
-        min_scratch_free_bytes: min_scratch_bytes,
-        policy: ShrinkPolicy::default(),
-        os_spec: SlotOsInstallSpec {
-            os_id,
-            os_name,
-            os_version,
-            boot_mode,
-            rootfs_source,
-            kexec_kernel,
-            kexec_dtb,
-            kexec_initramfs,
-            cmdline: Some(cmdline.clone()),
-        },
-        mzd_boot_payload: MzdBootPayloadSpec {
-            kernel_zimage_dtb: mb_k,
-            initramfs_cpio: mb_ir,
-            cmdline,
-            expected_stock_sha256: None,
-        },
-        two_stage: None,
-        stop_after_stage_for_test: None,
-    };
-
-    if !auth.allow_regular_file {
-        let jpath = opts
-            .scratch_dir
-            .join(RECOVERY_DIR_NAME)
-            .join(RECOVERY_JOURNAL_FILE);
-        if jpath.is_file()
-            && let Ok(j) = load_recovery_journal(&jpath)
-            && j.operation == RecoveryOperation::Install
-            && matches!(
-                j.stage,
-                RecoveryStage::InstallP3Populated | RecoveryStage::InstallMzdBootFlashed
-            )
-            && !is_path_mounted(&ops.p3_dir)
-            && let Err(e) =
-                mount_ext4_partition(&ops.p3_dev, &ops.p3_dir, false, "resume-mount-p3-ext4-rw")
-        {
-            eprintln!("PATH_A_INSTALL_FAIL: {e}");
-            return 2;
-        }
-    }
-
-    match execute_path_a_install_or_resume(&mut ops, &opts) {
-        Ok(rep) => {
-            if !auth.allow_regular_file {
-                let _ = Command::new("sync").status();
-                if let Err(e) = ensure_unmounted(&ops.p3_dir, "post-install-p3-umount") {
-                    eprintln!("PATH_A_INSTALL_FAIL: {e}");
-                    return 2;
-                }
-            }
-            println!(
-                "PATH_A_INSTALL_OK: resumed={} slot={} p3_start={} p3_sectors={} p1_tree_sha256={} mzd_boot_sha256={} recovery_cleaned={}",
-                rep.resumed_from.map(|s| s.as_str()).unwrap_or("none"),
-                rep.slot_installed.as_str(),
-                rep.p3_start_sector,
-                rep.p3_sectors,
-                rep.p1_tree_sha256,
-                rep.mzd_boot_flash.mzd_boot_sha256,
-                usize::from(rep.recovery_cleaned),
-            );
-            0
-        }
-        Err(e) => {
-            if !auth.allow_regular_file {
-                let _ = Command::new("sync").status();
-                let _ = ensure_unmounted(&ops.p3_dir, "err-install-p3-umount");
-            }
-            eprintln!("PATH_A_INSTALL_FAIL: {e}");
-            2
-        }
-    }
-}
-
-fn cmd_path_a_swap(args: &[String]) -> i32 {
-    let mut p3_dir: Option<PathBuf> = None;
-    let mut rootfs_dir: Option<PathBuf> = None;
-    let mut rootfs_tar: Option<PathBuf> = None;
-    let mut rootfs_tar_sha256: Option<Digest> = None;
-    let mut os_id: Option<String> = None;
-    let mut os_name = String::from("<unnamed>");
-    let mut os_version: Option<String> = None;
-    let mut boot_mode = SlotBootMode::SwitchRoot;
-    let mut kexec_kernel: Option<PathBuf> = None;
-    let mut kexec_dtb: Option<PathBuf> = None;
-    let mut kexec_initramfs: Option<PathBuf> = None;
-    let mut cmdline: Option<String> = None;
-    let mut target: Option<PathBuf> = None;
-    let mut mb_kernel: Option<PathBuf> = None;
-    let mut mb_initramfs: Option<PathBuf> = None;
-    let mut boot1: Option<PathBuf> = None;
-    let mut auth = WriteSafetyAuth::default();
-
-    let mut i = 0;
-    while i < args.len() {
-        let step: Result<(), String> = (|| {
-            match args[i].as_str() {
-                "--p3-dir" => p3_dir = Some(PathBuf::from(next_val(args, &mut i, "--p3-dir")?)),
-                "--rootfs-dir" => {
-                    rootfs_dir = Some(PathBuf::from(next_val(args, &mut i, "--rootfs-dir")?))
-                }
-                "--rootfs-tar" => {
-                    rootfs_tar = Some(PathBuf::from(next_val(args, &mut i, "--rootfs-tar")?))
-                }
-                "--rootfs-tar-sha256" => {
-                    let raw = next_val(args, &mut i, "--rootfs-tar-sha256")?;
-                    rootfs_tar_sha256 = Some(
-                        Digest::from_hex(&raw)
-                            .map_err(|e| format!("invalid --rootfs-tar-sha256: {e}"))?,
-                    );
-                }
-                "--os-id" => {
-                    let raw = next_val(args, &mut i, "--os-id")?;
-                    if !mzd_boot_layout::boot_state::is_valid_os_id(&raw) {
-                        return Err(format!("invalid --os-id `{raw}`"));
-                    }
-                    os_id = Some(raw);
-                }
-                "--os-name" => os_name = next_val(args, &mut i, "--os-name")?,
-                "--os-version" => os_version = Some(next_val(args, &mut i, "--os-version")?),
-                "--boot-mode" => {
-                    let raw = next_val(args, &mut i, "--boot-mode")?;
-                    boot_mode = SlotBootMode::parse(&raw)
-                        .ok_or_else(|| format!("invalid --boot-mode `{raw}`"))?;
-                }
-                "--kexec-kernel" => {
-                    kexec_kernel = Some(PathBuf::from(next_val(args, &mut i, "--kexec-kernel")?))
-                }
-                "--kexec-dtb" => {
-                    kexec_dtb = Some(PathBuf::from(next_val(args, &mut i, "--kexec-dtb")?))
-                }
-                "--kexec-initramfs" => {
-                    kexec_initramfs =
-                        Some(PathBuf::from(next_val(args, &mut i, "--kexec-initramfs")?))
-                }
-                "--cmdline" => cmdline = Some(next_val(args, &mut i, "--cmdline")?),
-                "--target" => target = Some(PathBuf::from(next_val(args, &mut i, "--target")?)),
-                "--mzd-boot-kernel" => {
-                    mb_kernel = Some(PathBuf::from(next_val(args, &mut i, "--mzd-boot-kernel")?))
-                }
-                "--mzd-boot-initramfs" => {
-                    mb_initramfs = Some(PathBuf::from(next_val(
-                        args,
-                        &mut i,
-                        "--mzd-boot-initramfs",
-                    )?))
-                }
-                "--boot1" => boot1 = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?)),
-                "--allow-regular-file" => auth.allow_regular_file = true,
-                "--i-have-human-signoff-and-backup" => auth.human_signoff_and_backup = true,
-                "--confirm-device-size" => {
-                    let raw = next_val(args, &mut i, "--confirm-device-size")?;
-                    auth.confirmed_device_size = Some(
-                        raw.parse::<u64>()
-                            .map_err(|_| format!("invalid --confirm-device-size `{raw}`"))?,
-                    );
-                }
-                other => return Err(format!("unknown argument `{other}`")),
-            }
-            Ok(())
-        })();
-        if let Err(e) = step {
-            eprintln!("PATH_A_SWAP_FAIL: {e}");
-            return 1;
-        }
-        i += 1;
-    }
-
-    let rootfs_source = match (rootfs_dir, rootfs_tar, rootfs_tar_sha256) {
-        (Some(_), Some(_), _) => {
-            eprintln!("PATH_A_SWAP_FAIL: --rootfs-dir and --rootfs-tar are mutually exclusive");
-            return 1;
-        }
-        (Some(_), None, Some(_)) => {
-            eprintln!("PATH_A_SWAP_FAIL: --rootfs-tar-sha256 requires --rootfs-tar");
-            return 1;
-        }
-        (Some(d), None, None) => option_a2_ffx00::path_a::RootfsSource::Directory(d),
-        (None, Some(t), sha) => option_a2_ffx00::path_a::RootfsSource::TarFile {
-            path: t,
-            expected_sha256: sha,
-        },
-        (None, None, _) => {
-            eprintln!("PATH_A_SWAP_FAIL: one of --rootfs-dir or --rootfs-tar is required");
-            return 1;
-        }
-    };
-
-    let Some(p3_dir) = p3_dir else {
-        eprintln!("PATH_A_SWAP_FAIL: --p3-dir and --rootfs-dir|--rootfs-tar are required");
-        return 1;
-    };
-
-    let os_spec = SlotOsInstallSpec {
-        os_id,
-        os_name,
-        os_version,
-        boot_mode,
-        rootfs_source,
-        kexec_kernel,
-        kexec_dtb,
-        kexec_initramfs,
-        cmdline: cmdline.clone(),
-    };
-    let mb_spec_opt = match (target.as_ref(), mb_kernel, mb_initramfs) {
-        (Some(_), Some(k), Some(ir)) => Some(MzdBootPayloadSpec {
-            kernel_zimage_dtb: k,
-            initramfs_cpio: ir,
-            cmdline: cmdline.unwrap_or_else(|| DEFAULT_LINUX7_CMDLINE.to_string()),
-            expected_stock_sha256: None,
-        }),
-        _ => None,
-    };
-    let mb_tuple = match (target.as_deref(), mb_spec_opt.as_ref()) {
-        (Some(t), Some(spec)) => Some((t, spec, boot1.as_deref(), auth)),
-        _ => None,
-    };
-
-    match execute_path_a_ab_swap(&p3_dir, &os_spec, mb_tuple) {
-        Ok(rep) => {
-            if !auth.allow_regular_file {
-                let _ = Command::new("sync").status();
-            }
-            let mb_skipped = rep
-                .mzd_boot_flash
-                .as_ref()
-                .map(|f| usize::from(f.skipped_identical))
-                .unwrap_or(1);
-            println!(
-                "PATH_A_SWAP_OK: prev_slot={} target_slot={} default_os={} rootfs_sha256={} mzd_boot_skipped={}",
-                rep.previous_active_slot.as_str(),
-                rep.target_slot.as_str(),
-                rep.default_os.as_str(),
-                rep.rootfs_sha256,
-                mb_skipped,
-            );
-            0
-        }
-        Err(e) => {
-            eprintln!("PATH_A_SWAP_FAIL: {e}");
-            2
         }
     }
 }

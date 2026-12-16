@@ -564,7 +564,7 @@ pub struct DiscoveryConfig {
     /// Existing mountpoints checked in priority order under `RemovableOnly`.
     pub candidate_mounts: Vec<PathBuf>,
     /// Legacy auto-mount flag retained strictly for API compatibility (always ignored; Greenlight
-    /// mounts removable storage explicitly via `LiveUsbStore` / `Boot1Store` only).
+    /// mounts removable storage explicitly via `LiveUsbStore` only).
     pub allow_auto_mount: bool,
 }
 

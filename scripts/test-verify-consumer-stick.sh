@@ -340,7 +340,6 @@ def write_stick(
     option_a2_elf=GOOD_STATIC_ELF,
     include_bootstrap=True,
     zimage_size=8192,
-    mb_ir_size=None,
     ir_use_zstd_concat=False,
     omit_rootfs_tar=False,
     omit_cprxd=False,
@@ -351,12 +350,6 @@ def write_stick(
     os.makedirs(os.path.join(dst, "boot"), exist_ok=True)
     zimg = build_zimage(zimage_size)
     dtb = build_fdt(dtb_bootargs)
-
-    # Slim mzd-boot initramfs
-    mb_cpio = build_newc_cpio([("init", 0o100755, b"#!/bin/sh\necho ok\n")])
-    mb_ir = gzip.compress(mb_cpio)
-    if mb_ir_size is not None and mb_ir_size > len(mb_ir):
-        mb_ir = mb_ir + (b"\x00" * (mb_ir_size - len(mb_ir)))
 
     # Guest initramfs
     base_cpio = build_newc_cpio([("init", 0o100755, b"#!/bin/sh\nexec /bin/mzdd\n")])
@@ -386,7 +379,6 @@ def write_stick(
         "boot/zImage": zimg,
         "boot/imx6q-mazda-cmu.dtb": dtb,
         guest_ir_rel: guest_ir,
-        "boot/mzd-boot-initramfs.cpio.gz": mb_ir,
     }
     if not omit_rootfs_tar:
         tar_entries = [("etc/os-release", b"NAME=Greenlight\n")]
@@ -418,7 +410,6 @@ def write_stick(
         'kernel = "boot/zImage"',
         'dtb = "boot/imx6q-mazda-cmu.dtb"',
         f'initramfs = "{guest_ir_rel}"',
-        'mzd_boot_initramfs = "boot/mzd-boot-initramfs.cpio.gz"',
     ]
     if toml_cmdline is not None:
         toml_lines.append(f'cmdline = "{toml_cmdline}"')
@@ -428,7 +419,6 @@ def write_stick(
         f'kernel = "{sha256_bytes(zimg)}"',
         f'dtb = "{sha256_bytes(dtb)}"',
         f'initramfs = "{sha256_bytes(guest_ir)}"',
-        f'mzd_boot_initramfs = "{sha256_bytes(mb_ir)}"',
         "",
         "[safety]",
         "max_unsettled_boots = 2",
@@ -445,7 +435,6 @@ def write_stick(
         ("boot/zImage", sha256_bytes(zimg)),
         ("boot/imx6q-mazda-cmu.dtb", sha256_bytes(dtb)),
         (guest_ir_rel, sha256_bytes(guest_ir)),
-        ("boot/mzd-boot-initramfs.cpio.gz", sha256_bytes(mb_ir)),
     ]
     if not omit_rootfs_tar:
         sum_items.append(("rootfs.tar", sha256_bytes(files["rootfs.tar"])))
@@ -617,18 +606,33 @@ write_stick(bad_uninst_marker)
 with open(os.path.join(bad_uninst_marker, "UNINSTALL_MZD_BOOTSTRAP"), "wb"):
     pass
 
-# 22. Oversized Split-TOOB combined zImage + DTB + mzd_boot_initramfs (> 18,673,664 B)
-write_stick(
-    os.path.join(root, "bad-oversize-ibc"),
-    zimage_size=8192,
-    mb_ir_size=18_673_664,
-)
+# 22. Retired legacy `mzd_boot_initramfs` manifest key MUST fail closed!
+bad_retired_key = os.path.join(root, "bad-retired-mzd-boot-ir-key")
+write_stick(bad_retired_key)
+with open(os.path.join(bad_retired_key, "cmu-boot.toml"), "r", encoding="utf-8") as fh:
+    orig_toml = fh.read()
+patched_toml = orig_toml.replace(
+    'initramfs = "boot/guest-initramfs.cpio.gz"\n',
+    'initramfs = "boot/guest-initramfs.cpio.gz"\nmzd_boot_initramfs = "boot/mzd-boot-initramfs.cpio.gz"\n',
+    1,
+).encode("utf-8")
+with open(os.path.join(bad_retired_key, "cmu-boot.toml"), "wb") as fh:
+    fh.write(patched_toml)
+sums_p = os.path.join(bad_retired_key, "SHA256SUMS")
+with open(sums_p, "r", encoding="utf-8") as fh:
+    slines = fh.read().splitlines()
+with open(sums_p, "w", encoding="utf-8") as fh:
+    for ln in slines:
+        if ln.endswith("  cmu-boot.toml"):
+            fh.write(f"{sha256_bytes(patched_toml)}  cmu-boot.toml\n")
+        else:
+            fh.write(ln + "\n")
 
-# 23. Oversized Split-TOOB type=0 zImage + DTB (> 8,355,840 B)
-write_stick(
-    os.path.join(root, "bad-oversize-type0"),
-    zimage_size=8_355_841,
-)
+# 23. Retired stray `boot/mzd-boot-initramfs.cpio.zst` bloat file left on stick MUST fail closed!
+bad_stray_mb_ir = os.path.join(root, "bad-stray-mzd-boot-ir-file")
+write_stick(bad_stray_mb_ir)
+with open(os.path.join(bad_stray_mb_ir, "boot", "mzd-boot-initramfs.cpio.zst"), "wb") as fh:
+    fh.write(b"stale-8mb-legacy-initramfs")
 
 # 24. Pure-Python RFC 8878 raw Zstd frame helper (works even on hosts without `zstd` CLI!)
 def build_raw_zstd_frame(payload):
@@ -1270,10 +1274,10 @@ expect_fail "20. Tampered mzd-bootstrap/mzd-oem-prompt.sh FAILS CLOSED" \
 expect_fail "21. Accidental UNINSTALL_MZD_BOOTSTRAP marker FAILS CLOSED" \
   "UNINSTALL_MZD_BOOTSTRAP" "${TMP_ROOT}/bad-uninstall-marker"
 
-expect_fail "22. Oversized zImage+DTB+mzd_boot_initramfs (> 17.808 MiB) FAILS CLOSED" \
-  "exceeds SPLIT_TOOB_SAFE_IBC_CAP_BYTES" "${TMP_ROOT}/bad-oversize-ibc"
-expect_fail "23. Oversized Split-TOOB type=0 zImage+DTB (> 7.969 MiB) FAILS CLOSED" \
-  "exceeds Split-TOOB type=0 ceiling" "${TMP_ROOT}/bad-oversize-type0"
+expect_fail "22. Retired legacy mzd_boot_initramfs manifest key FAILS CLOSED" \
+  "unknown top-level key \`mzd_boot_initramfs\`" "${TMP_ROOT}/bad-retired-mzd-boot-ir-key"
+expect_fail "23. Retired stray boot/mzd-boot-initramfs.cpio.zst bloat file FAILS CLOSED" \
+  "retired legacy mzd-boot initramfs file found on stick" "${TMP_ROOT}/bad-stray-mzd-boot-ir-file"
 
 if command -v zstd >/dev/null 2>&1; then
   expect_pass "24a. Valid multi-member zstd+overlay guest-initramfs.cpio.zst PASSES" \

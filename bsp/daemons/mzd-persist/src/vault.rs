@@ -1150,8 +1150,8 @@ pub fn restore_vault_from_disk_on_dev(
 }
 
 /// Validate and restore an in-memory [`VaultSnapshot`] atomically into `binding.runtime_dir`
-/// with symlink rejection and `0700`/`0600` POSIX permissions preserved (shared by both SD
-/// `.vault` files and raw `/dev/mmcblk0boot1` `GLB1` A/B slots).
+/// with symlink rejection and `0700`/`0600` POSIX permissions preserved (shared by SD/Live-USB
+/// `.vault` files).
 pub fn restore_snapshot_to_runtime_dir(
     snapshot: &VaultSnapshot,
     binding: &VaultBinding,

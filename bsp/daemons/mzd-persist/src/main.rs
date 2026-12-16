@@ -11,13 +11,13 @@
 //!   settings reset   Reset UserSettings to clean defaults and persist atomically
 
 use mzd_persist::{
-    AccessMode, Boot1Policy, Boot1Store, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR,
+    AccessMode, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR,
     DEFAULT_CARPLAY_RUNTIME_DIR, DEFAULT_GUEST_RUNTIME_ROOT, DEFAULT_LIVE_USB_MOUNT,
     DEFAULT_MESA_BUILD_ID, DEFAULT_MESA_SHADER_CACHE_DIR, DEFAULT_USB_FAT32_LOCK_FILE,
     DEFAULT_USB_LOCK_TIMEOUT, DiscoveryConfig, LiveUsbBurstRequest, LiveUsbError, LiveUsbPolicy,
     LiveUsbStore, PersistConfig, PersistManager, StorageMode, StoragePolicy, UsbFat32Lock,
     VaultBinding, VaultRestoreOutcome, VaultSyncOutcome, atomic_write_file,
-    generate_wpa2_passphrase, native_storage_platform, validate_wpa2_passphrase, zeroize_string,
+    native_storage_platform, zeroize_string,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -54,7 +54,7 @@ fn main() -> ExitCode {
 fn print_usage() {
     println!(
         "\
-mzd-persist {} — Crash-Safe Removable SD/USB, Boot1 & Guest Persistence (Zero SPI-NOR Writes)
+mzd-persist {} — Crash-Safe Removable SD/USB & Guest Persistence (Zero SPI-NOR Writes)
 
 USAGE:
   mzd-persist status   [OPTIONS]
@@ -74,8 +74,6 @@ OPTIONS:
   --guest-root <DIR>     Guest state root dir (default: {DEFAULT_GUEST_RUNTIME_ROOT})
   --budget-ms <MS>       ACC-OFF quiesce flush budget in ms (default: 250; power cut at 410 ms)
   --out <FILE>           (wifi-psk) Atomically write 0600 passphrase file instead of stdout
-  --boot1 <DEV>          Raw /dev/mmcblk0boot1 A/B store (strict HardwareBoot1Only guard)
-  --boot1-image <FILE>   Explicit boot1 image file (tests/offline inspection only)
   --live-usb <DEV>       On-demand FAT32 Live-USB block device (e.g. /dev/sda1; strict USB guard)
   --live-usb-dir <DIR>   Explicit mock Live-USB root directory (tests/offline inspection only)
   --live-usb-mount <DIR> Transient Live-USB mountpoint (default: {DEFAULT_LIVE_USB_MOUNT})
@@ -96,7 +94,6 @@ struct CommonOpts {
     cfg: PersistConfig,
     budget: Duration,
     out_file: Option<PathBuf>,
-    boot1_target: Option<(PathBuf, Boot1Policy)>,
     live_usb_target: Option<(PathBuf, LiveUsbPolicy)>,
     live_usb_mount: PathBuf,
     usb_lock_file: PathBuf,
@@ -127,7 +124,6 @@ fn parse_common(
     let mut guest_ids: Vec<String> = Vec::new();
     let mut budget = DEFAULT_ACC_OFF_QUIESCE_BUDGET;
     let mut out_file = None;
-    let mut boot1_target: Option<(PathBuf, Boot1Policy)> = None;
     let mut live_usb_target: Option<(PathBuf, LiveUsbPolicy)> = None;
     let mut live_usb_mount = PathBuf::from(DEFAULT_LIVE_USB_MOUNT);
     let mut usb_lock_file = PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE);
@@ -152,13 +148,11 @@ fn parse_common(
             "--guest-root" => {
                 guest_root = PathBuf::from(next_val(args, &mut i, "--guest-root")?);
             }
-            "--boot1" => {
-                let dev = PathBuf::from(next_val(args, &mut i, "--boot1")?);
-                boot1_target = Some((dev, Boot1Policy::HardwareBoot1Only));
-            }
-            "--boot1-image" => {
-                let img = PathBuf::from(next_val(args, &mut i, "--boot1-image")?);
-                boot1_target = Some((img, Boot1Policy::ExplicitImageFile));
+            "--boot1" | "--boot1-image" => {
+                return Err(format!(
+                    "{} was retired with GLC1/boot1 persistence (installed cars use mmcblk0p4 ext4)",
+                    args[i]
+                ));
             }
             "--live-usb" => {
                 let dev = PathBuf::from(next_val(args, &mut i, "--live-usb")?);
@@ -236,7 +230,6 @@ fn parse_common(
         cfg,
         budget,
         out_file,
-        boot1_target,
         live_usb_target,
         live_usb_mount,
         usb_lock_file,
@@ -266,46 +259,6 @@ fn cmd_status(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Some((path, policy)) = opts.boot1_target {
-        let store = match Boot1Store::open(path, policy) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("BOOT1_STATUS_FAIL: {e}");
-                return 1;
-            }
-        };
-        let ctrl = match store.load_control() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("BOOT1_STATUS_FAIL: {e}");
-                return 1;
-            }
-        };
-        let vault = match store.load_vault() {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("BOOT1_STATUS_FAIL: {e}");
-                return 1;
-            }
-        };
-        println!("STORAGE_MODE: InternalPersistent (mmcblk0boot1)");
-        println!("  device:          {}", store.path().display());
-        println!("  device_bytes:    {}", store.device_bytes());
-        println!("  shader_capacity: {}", store.shader_capacity());
-        println!(
-            "  control:         initialized={} slot={:?} seq={} flags=0x{:08x}",
-            ctrl.initialized, ctrl.active_slot, ctrl.block.seq, ctrl.block.flags
-        );
-        println!(
-            "  vault:           slot={:?} seq={} recovered={} wifi_psk={} controllers={}",
-            vault.active_slot,
-            vault.seq,
-            vault.recovered_from_fallback,
-            vault.bundle.wifi_psk.is_some(),
-            vault.bundle.pairings.controllers.len()
-        );
-        return 0;
-    }
     if let Some((target, policy)) = opts.live_usb_target {
         let store =
             match LiveUsbStore::open(target, opts.live_usb_mount, opts.usb_lock_file, policy) {
@@ -401,47 +354,6 @@ fn cmd_restore(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Some((path, policy)) = opts.boot1_target {
-        let store = match Boot1Store::open(path, policy) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("BOOT1_RESTORE_FAIL: {e}");
-                return 1;
-            }
-        };
-        let shader_dir = opts
-            .shader_dir
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_MESA_SHADER_CACHE_DIR));
-        match store.restore_runtime(
-            Some(&opts.bluez_dir),
-            Some(&opts.carplay_dir),
-            opts.wifi_psk_out.as_deref(),
-            opts.timezone_out.as_deref(),
-            Some(&shader_dir),
-            &opts.mesa_build_id,
-        ) {
-            Ok(rep) => {
-                println!(
-                    "BOOT1_RESTORE_OK: bytes={} slot={:?} seq={} recovered={} flags=0x{:08x} bluez={} carplay={} wifi_psk={} tz={} shaders={:?}",
-                    rep.device_bytes,
-                    rep.vault_slot,
-                    rep.vault_seq,
-                    rep.vault_recovered_from_fallback,
-                    rep.control_flags,
-                    rep.bluez_files_restored,
-                    rep.carplay_files_restored,
-                    rep.wifi_psk_restored,
-                    rep.timezone_restored.as_deref().unwrap_or("none"),
-                    rep.shader_cache
-                );
-                return 0;
-            }
-            Err(e) => {
-                eprintln!("BOOT1_RESTORE_FAIL: {e}");
-                return 1;
-            }
-        }
-    }
     if let Some((target, policy)) = opts.live_usb_target {
         let store =
             match LiveUsbStore::open(target, opts.live_usb_mount, opts.usb_lock_file, policy) {
@@ -536,36 +448,6 @@ fn cmd_sync(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Some((path, policy)) = opts.boot1_target {
-        let store = match Boot1Store::open(path, policy) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("BOOT1_SYNC_FAIL: {e}");
-                return 1;
-            }
-        };
-        let (slot, seq) =
-            match store.sync_runtime_vaults(Some(&opts.bluez_dir), Some(&opts.carplay_dir), None) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("BOOT1_SYNC_FAIL: {e}");
-                    return 1;
-                }
-            };
-        let shader_out = if let Some(ref sdir) = opts.shader_dir {
-            match store.save_shader_cache(sdir, &opts.mesa_build_id) {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    eprintln!("BOOT1_SHADER_SYNC_WARN: {e}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        println!("BOOT1_SYNC_OK: slot={slot:?} seq={seq} shaders={shader_out:?}");
-        return 0;
-    }
     if let Some((target, policy)) = opts.live_usb_target {
         let store =
             match LiveUsbStore::open(target, opts.live_usb_mount, opts.usb_lock_file, policy) {
@@ -715,46 +597,6 @@ fn cmd_wifi_psk(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Some((path, policy)) = opts.boot1_target {
-        let store = match Boot1Store::open(path, policy) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("WIFI_PSK_FAIL: {e}");
-                return 1;
-            }
-        };
-        let mut loaded = match store.load_vault() {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("WIFI_PSK_FAIL: {e}");
-                return 1;
-            }
-        };
-        let (psk, persisted) = if let Some(existing) = loaded
-            .bundle
-            .wifi_psk
-            .take()
-            .filter(|p| validate_wpa2_passphrase(p).is_ok())
-        {
-            (existing, true)
-        } else {
-            let fresh = match generate_wpa2_passphrase() {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("WIFI_PSK_FAIL: csprng failed: {e}");
-                    return 1;
-                }
-            };
-            loaded.bundle.wifi_psk = Some(fresh.clone());
-            let saved = store.save_vault(&loaded.bundle, loaded.flags).is_ok();
-            (fresh, saved)
-        };
-        return write_or_print_wifi_psk(
-            psk,
-            opts.out_file,
-            &format!("persistent={persisted} backend=boot1"),
-        );
-    }
     if let Some((target, policy)) = opts.live_usb_target {
         let store =
             match LiveUsbStore::open(target, opts.live_usb_mount, opts.usb_lock_file, policy) {

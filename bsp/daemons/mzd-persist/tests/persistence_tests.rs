@@ -2277,139 +2277,28 @@ fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic_and_handle
 }
 
 #[test]
-fn phase2b_boot1_cli_sync_restore_status_and_wifi_psk_roundtrip() {
-    use mzd_persist::{Boot1Policy, Boot1Store, Boot1VaultBundle};
+fn retired_boot1_cli_flags_fail_closed() {
     let bin = env!("CARGO_BIN_EXE_mzd-persist");
-    let root = TempDir::new("p2b-boot1-cli");
-    let img = root.path().join("boot1-512k.img");
-    fs::write(&img, vec![0xFFu8; 512 * 1024]).unwrap();
-
-    let bt_src = root.path().join("bt-src");
-    let cp_src = root.path().join("cp-src");
-    let shader_src = root.path().join("shader-src");
-    fs::create_dir_all(bt_src.join("AA:BB:CC:DD:EE:FF")).unwrap();
-    fs::write(
-        bt_src.join("AA:BB:CC:DD:EE:FF/info"),
-        b"[LinkKey]\nKey=DEADBEEF\n",
-    )
-    .unwrap();
-    fs::create_dir_all(&cp_src).unwrap();
-    fs::write(cp_src.join("ltpk.bin"), b"HOMEKIT_LTPK_V1").unwrap();
-    fs::create_dir_all(shader_src.join("c0")).unwrap();
-    fs::write(shader_src.join("c0/prog.bin"), b"MESA_GC2000_SHADER_BLOB").unwrap();
-
-    // 1. Seed a Wi-Fi PSK + settings in boot1, then run `sync --boot1-image` to capture vaults + shaders.
-    {
-        let store = Boot1Store::open(&img, Boot1Policy::ExplicitImageFile).unwrap();
-        let mut bundle = Boot1VaultBundle::default();
-        bundle.settings.display.timezone = "America/Denver".to_string();
-        bundle.wifi_psk = Some("ZeroSdBoot1PerCarPsk2026".to_string());
-        store.save_vault(&bundle, 0).unwrap();
+    for args in [
+        vec!["status", "--boot1", "/dev/mmcblk0boot1"],
+        vec!["restore", "--boot1-image", "/tmp/boot1.img"],
+        vec!["sync", "--boot1", "/dev/mmcblk0boot1"],
+        vec!["wifi-psk", "--boot1-image", "/tmp/boot1.img"],
+    ] {
+        let out = std::process::Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("run mzd-persist with retired boot1 flag");
+        assert!(
+            !out.status.success(),
+            "retired boot1 flag {args:?} must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("retired"),
+            "expected explicit retirement error for {args:?}, got: {stderr}"
+        );
     }
-
-    let sync_out = std::process::Command::new(bin)
-        .args([
-            "sync",
-            "--boot1-image",
-            img.to_str().unwrap(),
-            "--bluez-dir",
-            bt_src.to_str().unwrap(),
-            "--carplay-dir",
-            cp_src.to_str().unwrap(),
-            "--shader-dir",
-            shader_src.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run greenlight-persist sync --boot1-image");
-    assert!(
-        sync_out.status.success(),
-        "boot1 sync failed: {}",
-        String::from_utf8_lossy(&sync_out.stderr)
-    );
-    let sync_stdout = String::from_utf8_lossy(&sync_out.stdout);
-    assert!(sync_stdout.contains("BOOT1_SYNC_OK"));
-
-    // 2. `status --boot1-image` reports dynamic size, active slot, and shaders cleanly.
-    let status_out = std::process::Command::new(bin)
-        .args(["status", "--boot1-image", img.to_str().unwrap()])
-        .output()
-        .expect("run greenlight-persist status --boot1-image");
-    assert!(status_out.status.success());
-    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
-    assert!(status_stdout.contains("STORAGE_MODE: InternalPersistent (mmcblk0boot1)"));
-    assert!(status_stdout.contains("524288"));
-
-    // 3. `restore --boot1-image` restores BlueZ, CarPlay, 0600 Wi-Fi PSK, timezone, & Mesa shaders!
-    let bt_dst = root.path().join("bt-dst");
-    let cp_dst = root.path().join("cp-dst");
-    let shader_dst = root.path().join("shader-dst");
-    let psk_dst = root.path().join("run-wifi-psk");
-    let tz_dst = root.path().join("run-tz");
-    let restore_out = std::process::Command::new(bin)
-        .args([
-            "restore",
-            "--boot1-image",
-            img.to_str().unwrap(),
-            "--bluez-dir",
-            bt_dst.to_str().unwrap(),
-            "--carplay-dir",
-            cp_dst.to_str().unwrap(),
-            "--shader-dir",
-            shader_dst.to_str().unwrap(),
-            "--wifi-psk-out",
-            psk_dst.to_str().unwrap(),
-            "--timezone-out",
-            tz_dst.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run greenlight-persist restore --boot1-image");
-    assert!(
-        restore_out.status.success(),
-        "boot1 restore failed: {}",
-        String::from_utf8_lossy(&restore_out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&restore_out.stdout).contains("BOOT1_RESTORE_OK"));
-    assert_eq!(
-        fs::read(bt_dst.join("AA:BB:CC:DD:EE:FF/info")).unwrap(),
-        b"[LinkKey]\nKey=DEADBEEF\n"
-    );
-    assert_eq!(
-        fs::read(cp_dst.join("ltpk.bin")).unwrap(),
-        b"HOMEKIT_LTPK_V1"
-    );
-    assert_eq!(
-        fs::read(shader_dst.join("c0/prog.bin")).unwrap(),
-        b"MESA_GC2000_SHADER_BLOB"
-    );
-    assert_eq!(
-        fs::read_to_string(&psk_dst).unwrap().trim(),
-        "ZeroSdBoot1PerCarPsk2026"
-    );
-    assert_eq!(
-        fs::read_to_string(&tz_dst).unwrap().trim(),
-        "America/Denver"
-    );
-
-    // 4. `wifi-psk --boot1-image` prints the persisted passphrase cleanly.
-    let psk_cmd = std::process::Command::new(bin)
-        .args(["wifi-psk", "--boot1-image", img.to_str().unwrap()])
-        .output()
-        .expect("run greenlight-persist wifi-psk --boot1-image");
-    assert!(psk_cmd.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&psk_cmd.stdout).trim(),
-        "ZeroSdBoot1PerCarPsk2026"
-    );
-
-    // 5. Production `--boot1 /dev/mmcblk0` MUST be rejected fail-closed!
-    let bad_dev = std::process::Command::new(bin)
-        .args(["status", "--boot1", "/dev/mmcblk0"])
-        .output()
-        .expect("run mzd-persist status --boot1 /dev/mmcblk0");
-    assert!(
-        !bad_dev.status.success(),
-        "--boot1 /dev/mmcblk0 must fail closed"
-    );
 }
 
 #[test]

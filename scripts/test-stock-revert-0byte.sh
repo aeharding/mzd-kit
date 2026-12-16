@@ -3,8 +3,8 @@
 # mzd-kit — Offline OS-Independent 0-Byte-Diff Stock Reversibility Proof (#31)
 #
 # Verifies end-to-end (with ZERO loaded third-party guest OS running) that both
-# Mode A (Live-USB bootstrap hook) and Mode B (Fast-Boot Split-TOOB + boot1)
-# revert to exact 0-byte-diff factory Stock state, plus regional MBR revert math.
+# Mode A (Live-USB bootstrap hook) and Mode B (Two-Stage Stage 1 /dev/ffx00 + boot1)
+# revert to exact 0-byte-diff factory Stock state, plus 4-partition regional MBR revert math.
 
 set -euo pipefail
 
@@ -125,9 +125,9 @@ fi
 echo "  [PASS] Mode A reverted canonical & legacy hooks to 0-byte-diff factory stage_1.sh (sha256=${REVERTED_STAGE1_SHA:0:16}..., UNINSTALL_MZD_BOOTSTRAP verified, 0 leftover files)"
 
 # ---------------------------------------------------------------------------
-# 2. Mode B (Fast-Boot Split-TOOB /dev/ffx00 + mmcblk0boot1): 0-Byte-Diff Stock Revert
+# 2. Mode B (Two-Stage Stage 1 /dev/ffx00 + mmcblk0boot1): 0-Byte-Diff Stock Revert
 # ---------------------------------------------------------------------------
-echo "[2/3] Mode B (Fast-Boot Split-TOOB /dev/ffx00 + mmcblk0boot1): install -> OS-independent revert -> 0-byte diff"
+echo "[2/3] Mode B (Two-Stage Stage 1 /dev/ffx00 + mmcblk0boot1): install-stage1 -> OS-independent revert -> 0-byte diff"
 (cd "${ROOT_DIR}" && cargo build --locked --quiet --bin option-a2-ffx00 --bin mzd-boot)
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 case "${TARGET_DIR}" in
@@ -142,13 +142,12 @@ FFX_FACTORY_COPY="${TMP_DIR}/factory-ffx00.img"
 SEC0_BACKUP="${TMP_DIR}/factory-sector0.bin"
 BOOT1_IMG="${TMP_DIR}/mock-mmcblk0boot1.img"
 BOOT1_FACTORY_COPY="${TMP_DIR}/factory-mmcblk0boot1.img"
-ZIMG_PATH="${TMP_DIR}/mock-zimage-dtb.bin"
-INITRD_PATH="${TMP_DIR}/mock-initramfs.cpio"
+STAGE1_PATH="${TMP_DIR}/mock-mzd-stage1.bin"
 
-python3 -B - "${FFX_IMG}" "${SEC0_BACKUP}" "${BOOT1_IMG}" "${ZIMG_PATH}" "${INITRD_PATH}" << 'PYEOF'
-import struct, sys
+python3 -B - "${FFX_IMG}" "${SEC0_BACKUP}" "${BOOT1_IMG}" "${STAGE1_PATH}" << 'PYEOF'
+import struct, sys, zlib
 
-ffx_path, sec0_path, boot1_path, zimg_path, initrd_path = sys.argv[1:6]
+ffx_path, sec0_path, boot1_path, stage1_path = sys.argv[1:5]
 SECTOR = 512
 TOTAL_SECTORS = 44744
 TOTAL_BYTES = TOTAL_SECTORS * SECTOR
@@ -186,27 +185,23 @@ with open(sec0_path, "wb") as f:
 with open(boot1_path, "wb") as f:
     f.write(bytes(1024 * 1024))
 
-# 3. Synthetic valid ARM32 zImage + appended FDT (8192 B body + 64 B DTB)
-zbody = bytearray(8192)
-struct.pack_into("<III", zbody, 0x24, 0x016F2818, 0, 8192)
-fdt = bytearray(64)
-struct.pack_into(">II", fdt, 0, 0xD00DFEED, 64)
-with open(zimg_path, "wb") as f:
-    f.write(zbody + fdt)
-
-# 4. Synthetic valid SVR4 newc CPIO initramfs (TRAILER!!!)
-trailer_name = b"TRAILER!!!\x00"
-hdr = (
-    "070701"
-    + "00000000" * 8
-    + f"{len(trailer_name):08x}"
-    + "00000000" * 3
-).encode("ascii")
-cpio = bytearray(hdr + trailer_name)
-while len(cpio) % 4 != 0:
-    cpio.append(0)
-with open(initrd_path, "wb") as f:
-    f.write(cpio)
+# 3. Synthetic valid MZD1 Stage 1 bootloader image (4096 B, IEEE CRC-32 verified)
+stage1 = bytearray(4096)
+struct.pack_into("<III", stage1, 0x24, 0x016F2818, 0, len(stage1))
+for i in range(0x80, len(stage1)):
+    stage1[i] = (i * 29 + 7) & 0xFF
+payload_crc = zlib.crc32(stage1[0x80:]) & 0xFFFFFFFF
+hdr = bytearray(64)
+hdr[0:4] = b"MZD1"
+struct.pack_into("<HHHHHHII", hdr, 4, 1, 64, 1, 0, 0, 1, 0x3F, len(stage1))
+struct.pack_into("<I", hdr, 24, payload_crc)
+hdr[28:44] = bytes(range(16))
+struct.pack_into("<Q", hdr, 44, 1700000000)
+hdr_crc = zlib.crc32(hdr[0:60]) & 0xFFFFFFFF
+struct.pack_into("<I", hdr, 60, hdr_crc)
+stage1[0x40:0x80] = hdr
+with open(stage1_path, "wb") as f:
+    f.write(stage1)
 PYEOF
 
 cp "${FFX_IMG}" "${FFX_FACTORY_COPY}"
@@ -215,45 +210,26 @@ FACTORY_FFX_SHA="$(sha256_file "${FFX_IMG}")"
 FACTORY_BOOT1_SHA="$(sha256_file "${BOOT1_IMG}")"
 
 "${A2_BIN}" inspect --target "${FFX_IMG}" >/dev/null
-"${A2_BIN}" install \
+"${A2_BIN}" install-stage1 \
   --target "${FFX_IMG}" \
-  --zimage-dtb "${ZIMG_PATH}" \
-  --initramfs "${INITRD_PATH}" \
+  --stage1-bin "${STAGE1_PATH}" \
   --factory-sector0 "${SEC0_BACKUP}" \
+  --boot1 "${BOOT1_IMG}" \
   --allow-regular-file >/dev/null
-"${A2_BIN}" verify \
-  --target "${FFX_IMG}" \
-  --zimage-dtb "${ZIMG_PATH}" \
-  --initramfs "${INITRD_PATH}" \
-  --factory-sector0 "${SEC0_BACKUP}" >/dev/null
-
-# Simulate dirty Fast-Boot mmcblk0boot1 vault + Mesa shader cache writes.
-python3 -B -c '
-p = __import__("sys").argv[1]
-with open(p, "r+b") as f:
-    f.write(b"GLC1" + b"\xA5" * 4092)
-' "${BOOT1_IMG}"
 
 if cmp -s "${FFX_FACTORY_COPY}" "${FFX_IMG}" || cmp -s "${BOOT1_FACTORY_COPY}" "${BOOT1_IMG}"; then
-  echo "  [FAIL] Mode B install/boot1 write did not mutate fixtures as expected" >&2
+  echo "  [FAIL] Mode B install-stage1 / MZF1 boot1 write did not mutate fixtures as expected" >&2
   exit 1
 fi
 
-# OS-independent revert: runs without booting any third-party OS!
+# OS-independent revert + boot1 scrub: runs without booting any third-party OS!
 "${A2_BIN}" revert \
   --target "${FFX_IMG}" \
   --factory-sector0 "${SEC0_BACKUP}" \
+  --boot1 "${BOOT1_IMG}" \
   --restore-erased-fill \
+  --scrub-boot1 \
   --allow-regular-file >/dev/null
-
-# Scrub mmcblk0boot1 back to clean factory zeros.
-python3 -B -c '
-import os, sys
-p = sys.argv[1]
-sz = os.path.getsize(p)
-with open(p, "wb") as f:
-    f.write(bytes(sz))
-' "${BOOT1_IMG}"
 
 REVERTED_FFX_SHA="$(sha256_file "${FFX_IMG}")"
 REVERTED_BOOT1_SHA="$(sha256_file "${BOOT1_IMG}")"
@@ -271,7 +247,7 @@ fi
 echo "  [PASS] Mode B reverted full 22,908,928 B /dev/ffx00 (sha256=${REVERTED_FFX_SHA:0:16}...) & 1 MiB boot1 to exact 0-byte diff"
 
 # ---------------------------------------------------------------------------
-# 3. Planned Optional mmcblk0p3 Regional MBR Bit-Exact Revert Math (NA / 4A / EU)
+# 3. Two-Stage 4-Partition Regional MBR Bit-Exact Revert Math (NA / 4A / EU)
 # ---------------------------------------------------------------------------
 echo "[3/3] Regional factory MBR bit-exact revert verification (NA / 4A ADR / EU)"
 for region in na 4a eu; do

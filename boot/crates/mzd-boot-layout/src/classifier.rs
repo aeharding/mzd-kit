@@ -579,10 +579,7 @@ pub fn classify_cmu_storage(snap: &CmuStorageSnapshot) -> CmuStorageState {
 mod tests {
     use super::*;
     use crate::two_stage_mbr::{patch_two_stage_mbr_sector, plan_two_stage_install};
-    use crate::{
-        patch_mbr_sector, plan_install, FactoryMbrLayout, RegionProfile, ShrinkPolicy,
-        HARDWARE_EMMC_TOTAL_SECTORS,
-    };
+    use crate::{FactoryMbrLayout, RegionProfile, ShrinkPolicy, HARDWARE_EMMC_TOTAL_SECTORS};
 
     fn build_mbr_from_parts(parts: [Option<MbrPartition>; 4]) -> [u8; 512] {
         let mut mbr = [0u8; 512];
@@ -726,9 +723,20 @@ mod tests {
             CmuStorageState::IncompleteRecovery { .. }
         ));
 
-        // 4. LegacyThreePartInstalled
-        let leg_plan = plan_install(&factory, na_used, &policy).unwrap();
-        let leg_mbr = patch_mbr_sector(&factory_mbr, &leg_plan, &policy).unwrap();
+        // 4. LegacyThreePartInstalled (read-only recognition preserved for calm refusal!)
+        let leg_p3 = MbrPartition {
+            index: 3,
+            start_sector: ts_plan.installed.p3.start_sector,
+            sector_count: ts_plan.installed.p3.sector_count + ts_plan.installed.p4.sector_count,
+            partition_type: MBR_TYPE_LINUX,
+            bootable: false,
+        };
+        let leg_mbr = build_mbr_from_parts([
+            Some(ts_plan.installed.p1),
+            Some(ts_plan.installed.p2),
+            Some(leg_p3),
+            None,
+        ]);
         let legacy = CmuStorageSnapshot {
             emmc_total_sectors: HARDWARE_EMMC_TOTAL_SECTORS,
             emmc_mbr: Some(leg_mbr),

@@ -3,7 +3,7 @@
 # Fail-closed consumer USB stick verifier for mzd-kit / Mazda Connect Gen-1.
 #
 # Strictly READ-ONLY: never creates, modifies, or deletes anything inside <USB_DIR>.
-# Exits 0 ONLY when every consumer-readiness, integrity, ELF ABI, Split-TOOB cap,
+# Exits 0 ONLY when every consumer-readiness, integrity, ELF ABI, payload cap,
 # bootstrapper, and cprxd BlueZ-DBus invariant passes!
 #
 # Usage:
@@ -27,8 +27,9 @@
 #      and zstd is not installed, unless --allow-missing-zstd is passed). If cprxd is
 #      present, FAILS CLOSED unless it is an ARMv7 LE ELF with DT_NEEDED libdbus-1.so.3
 #      AND embeds BOTH ec884348-cd41-40a2-9727-575d50bf1fd3 AND bluez_profiles_ready.
-#   6. Split-TOOB safe IBC /dev/ffx00 cap: zImage + DTB <= 8,355,840 B (when split) and
-#      zImage + DTB + mzd_boot_initramfs <= 18,673,664 B (17.808 MiB).
+#   6. Payload caps & retired-bloat guard: Two-Stage Stage 1 MZD1 <= 256 KiB +
+#      stage2-overlay <= 12 MiB (or Live-USB kernel+DTB <= 16 MiB, initramfs <= 64 MiB),
+#      and ZERO retired `mzd_boot_initramfs` manifest keys or `mzd-boot-*.cpio*` files.
 #   7. Cross-checks via `mzd-pack verify --dir` and `mzd-boot verify-bundle --boot-dir --json`
 #      when explicitly provided or discovered on PATH.
 
@@ -153,12 +154,10 @@ import sys
 import tarfile
 import zlib
 
-# Exact Split-TOOB / IBC /dev/ffx00 constants (boot/crates/mzd-option-a2-ffx00/src/lib.rs
-# and sdk/crates/mzd-pack/src/lib.rs).
+# Exact payload & Two-Stage /dev/ffx00 constants (boot/crates/mzd-carrier + mzd-option-a2-ffx00).
 SECTOR_SIZE = 512
-SPLIT_TOOB_SAFE_IBC_CAP_BYTES = 36_472 * SECTOR_SIZE  # 18,673,664 B (17.808 MiB)
-SPLIT_KERNEL_MAX_BYTES = 0x007F_8000                  #  8,355,840 B (7.96875 MiB)
-STOCK_EMBED_BYTES = 7_784 * SECTOR_SIZE               #  3,985,408 B (3.801 MiB)
+MAX_LIVE_KERNEL_BYTES = 16 * 1024 * 1024
+MAX_LIVE_INITRAMFS_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_SUMS_BYTES = 1024 * 1024
 MAX_ARCHIVE_MEMBER_BYTES = 64 * 1024 * 1024
@@ -402,7 +401,6 @@ def parse_cmu_boot_toml(text):
         "kernel",
         "dtb",
         "initramfs",
-        "mzd_boot_initramfs",
         "stage1_bin",
         "stage2_overlay",
         "slot_initramfs",
@@ -413,7 +411,6 @@ def parse_cmu_boot_toml(text):
         "kernel",
         "dtb",
         "initramfs",
-        "mzd_boot_initramfs",
         "stage1_bin",
         "stage2_overlay",
         "slot_initramfs",
@@ -474,7 +471,6 @@ def parse_cmu_boot_toml(text):
                     "kernel",
                     "dtb",
                     "initramfs",
-                    "mzd_boot_initramfs",
                     "kexec_module",
                     "stage1_bin",
                     "stage2_overlay",
@@ -534,7 +530,6 @@ def parse_cmu_boot_toml(text):
         "dtb",
         "kexec_module",
         "initramfs",
-        "mzd_boot_initramfs",
         "stage1_bin",
         "stage2_overlay",
         "slot_initramfs",
@@ -1818,7 +1813,6 @@ def main():
                 "dtb",
                 "kexec_module",
                 "initramfs",
-                "mzd_boot_initramfs",
                 "stage1_bin",
                 "stage2_overlay",
                 "slot_initramfs",
@@ -1882,7 +1876,6 @@ def main():
                 "dtb",
                 "kexec_module",
                 "initramfs",
-                "mzd_boot_initramfs",
                 "stage1_bin",
                 "stage2_overlay",
                 "slot_initramfs",
@@ -2131,9 +2124,20 @@ def main():
             ok("No cprxd binary present in rootfs.tar or initramfs archives (non-CarPlay OS; N/A)")
 
     # ------------------------------------------------------------------
-    # 6. /dev/ffx00 size cap (Two-Stage Stage 1 MZD1 or Legacy Split-TOOB)
+    # 6. Payload size caps & retired legacy initramfs bloat guard
     # ------------------------------------------------------------------
-    print("\n[6/6] /dev/ffx00 size cap (Two-Stage Stage 1 / Split-TOOB)")
+    print("\n[6/6] Payload size caps & Two-Stage /dev/ffx00 contract")
+    for base_sub in ("", "boot"):
+        scan_dir = usb_dir if not base_sub else os.path.join(usb_dir, base_sub)
+        if os.path.isdir(scan_dir) and not os.path.islink(scan_dir):
+            for name in sorted(os.listdir(scan_dir)):
+                if name.startswith("mzd-boot-") and ".cpio" in name:
+                    rel = name if not base_sub else f"{base_sub}/{name}"
+                    fail(
+                        f"retired legacy mzd-boot initramfs file found on stick: `{rel}` "
+                        f"(Two-Stage uses stage1_bin + stage2_overlay)"
+                    )
+
     if "stage1_bin" in payload_sizes and "stage2_overlay" in payload_sizes:
         s1_sz = payload_sizes["stage1_bin"]
         ov_sz = payload_sizes["stage2_overlay"]
@@ -2141,75 +2145,29 @@ def main():
             f"Two-Stage #37/#38 active: Stage 1 ({s1_sz} B <= {MZD1_MAX_BYTES} B in /dev/ffx00) + "
             f"Stage 2 overlay ({ov_sz} B <= {MAX_STAGE2_OVERLAY_BYTES} B on 16 MiB p3)"
         )
-        # If legacy mzd_boot_initramfs is ALSO declared on the same stick, verify Split-TOOB cap too.
-        if "mzd_boot_initramfs" in payload_sizes and "kernel" in payload_sizes and "dtb" in payload_sizes:
-            type0_bytes = payload_sizes["kernel"] + payload_sizes["dtb"]
-            combined = type0_bytes + payload_sizes["mzd_boot_initramfs"]
-            if type0_bytes > SPLIT_KERNEL_MAX_BYTES:
-                fail(
-                    f"zImage+DTB ({type0_bytes} B) exceeds Split-TOOB type=0 ceiling "
-                    f"({SPLIT_KERNEL_MAX_BYTES} B = 7.96875 MiB)"
-                )
-            elif combined > SPLIT_TOOB_SAFE_IBC_CAP_BYTES:
-                fail(
-                    f"zImage+DTB+mzd_boot_initramfs ({combined} B) exceeds "
-                    f"SPLIT_TOOB_SAFE_IBC_CAP_BYTES ({SPLIT_TOOB_SAFE_IBC_CAP_BYTES} B)"
-                )
-            else:
-                ok(
-                    f"Legacy fallback Split-TOOB zImage+DTB+mzd_boot_initramfs = {combined} B "
-                    f"(<= 17.808 MiB safe IBC cap)"
-                )
     elif "kernel" in payload_sizes and "dtb" in payload_sizes:
-        type0_bytes = payload_sizes["kernel"] + payload_sizes["dtb"]
-        # mzd-boot installs `mzd_boot_initramfs` into /dev/ffx00 when declared, falling back
-        # to `initramfs` when omitted (boot/crates/mzd-boot-cli/src/main.rs).
-        flash_ir_key = None
-        if "mzd_boot_initramfs" in payload_sizes:
-            flash_ir_key = "mzd_boot_initramfs"
-        elif "initramfs" in payload_sizes:
-            flash_ir_key = "initramfs"
-
-        if flash_ir_key is not None:
-            ir_bytes = payload_sizes[flash_ir_key]
-            combined = type0_bytes + ir_bytes
-            cap_ok = True
-            if type0_bytes > SPLIT_KERNEL_MAX_BYTES:
-                fail(
-                    f"zImage+DTB ({type0_bytes} B) exceeds Split-TOOB type=0 ceiling "
-                    f"({SPLIT_KERNEL_MAX_BYTES} B = 7.96875 MiB)"
-                )
-                cap_ok = False
-            if combined > SPLIT_TOOB_SAFE_IBC_CAP_BYTES:
-                fail(
-                    f"zImage+DTB+{flash_ir_key} ({combined} B = {combined / (1024 * 1024):.3f} MiB) "
-                    f"exceeds SPLIT_TOOB_SAFE_IBC_CAP_BYTES ({SPLIT_TOOB_SAFE_IBC_CAP_BYTES} B = 17.808 MiB)"
-                )
-                cap_ok = False
-            if cap_ok:
-                ok(
-                    f"Split-TOOB zImage+DTB+{flash_ir_key} = {combined} B "
-                    f"({combined / (1024 * 1024):.3f} MiB <= 17.808 MiB safe IBC cap; "
-                    f"type=0 {type0_bytes} B <= 7.969 MiB)"
-                )
-                if combined + STOCK_EMBED_BYTES > SPLIT_TOOB_SAFE_IBC_CAP_BYTES:
-                    warn(
-                        f"zImage+DTB+{flash_ir_key} + embedded Stock ({combined + STOCK_EMBED_BYTES} B) "
-                        f"exceeds {SPLIT_TOOB_SAFE_IBC_CAP_BYTES} B; slim {flash_ir_key} for Split-TOOB flash"
-                    )
-        else:
-            if type0_bytes > SPLIT_TOOB_SAFE_IBC_CAP_BYTES:
-                fail(
-                    f"zImage+DTB ({type0_bytes} B) exceeds SPLIT_TOOB_SAFE_IBC_CAP_BYTES "
-                    f"({SPLIT_TOOB_SAFE_IBC_CAP_BYTES} B = 17.808 MiB)"
-                )
-            else:
-                ok(
-                    f"zImage+DTB = {type0_bytes} B ({type0_bytes / (1024 * 1024):.3f} MiB <= 17.808 MiB cap; "
-                    f"embedded initramfs)"
-                )
+        k_plus_dtb = payload_sizes["kernel"] + payload_sizes["dtb"]
+        ir_bytes = payload_sizes.get("initramfs", 0)
+        cap_ok = True
+        if k_plus_dtb > MAX_LIVE_KERNEL_BYTES:
+            fail(
+                f"Live-USB zImage+DTB ({k_plus_dtb} B) exceeds Live-USB carrier ceiling "
+                f"({MAX_LIVE_KERNEL_BYTES} B = 16 MiB)"
+            )
+            cap_ok = False
+        if ir_bytes > MAX_LIVE_INITRAMFS_BYTES:
+            fail(
+                f"Live-USB initramfs ({ir_bytes} B) exceeds Live-USB carrier ceiling "
+                f"({MAX_LIVE_INITRAMFS_BYTES} B = 64 MiB)"
+            )
+            cap_ok = False
+        if cap_ok:
+            ok(
+                f"Live-USB payload caps verified (zImage+DTB = {k_plus_dtb} B <= 16 MiB, "
+                f"initramfs = {ir_bytes} B <= 64 MiB)"
+            )
     else:
-        fail("Split-TOOB IBC size check skipped because kernel or dtb payload is missing")
+        fail("Payload size check skipped because kernel or dtb payload is missing")
 
     if failures:
         print(

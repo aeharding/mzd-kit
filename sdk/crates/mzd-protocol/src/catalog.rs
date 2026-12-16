@@ -434,14 +434,14 @@ const EV_VPU_DMABUF: VerificationEvidence = VerificationEvidence {
     symbol: "fn e2e_stream_connects_registers_presents_releases_and_restarts_cleanly",
 };
 
-const EV_PERSIST_BOOT1: VerificationEvidence = VerificationEvidence {
-    file: "bsp/daemons/mzd-persist/src/boot1.rs",
-    symbol: "fn full_boot1_runtime_sync_and_zero_write_restore_preserves_vaults_psk_tz_and_shaders",
+const EV_PERSIST_STORAGE: VerificationEvidence = VerificationEvidence {
+    file: "bsp/daemons/mzd-persist/tests/persistence_tests.rs",
+    symbol: "fn atomic_bluez_and_carplay_vaults_sync_dedup_preserve_0600_and_recover_from_backup",
 };
 
 const EV_LIFECYCLE_REVERT: VerificationEvidence = VerificationEvidence {
     file: "boot/crates/mzd-option-a2-ffx00/tests/option_a2_tests.rs",
-    symbol: "fn phase2b_pid1_flash_helper_update_and_uninstall_round_trip",
+    symbol: "fn phase2b_pid1_flash_helper_uninstall_and_backup_stock_round_trip",
 };
 
 const EV_CPRXD_LAYER: VerificationEvidence = VerificationEvidence {
@@ -1108,13 +1108,13 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
             notes: "Save small preferences like themes and radio presets into a dedicated folder that survives sudden key-offs cleanly. Keep bulky logs, maps, and caches on a removable SD card or USB drive to protect internal flash.",
-            tech_note: "`mzd-persist` syncs `$MZD_GUEST_DIR` atomically to Live-USB or double-buffered CRC32 `mmcblk0boot1` (`CmdSyncGuestStorage` `0x0164`); see `docs/HARDWARE_GUIDANCE.md`.",
+            tech_note: "`mzd-persist` syncs `$MZD_GUEST_DIR` atomically on Live-USB, while installed Two-Stage cars persist directly to `mmcblk0p4` ext4 (`CmdSyncGuestStorage` `0x0164`); see `docs/HARDWARE_GUIDANCE.md`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §9",
                 protocol_anchor: "9-guest-storage-varlibmzdguestid--migration-map",
                 site_anchor: "endpoints",
             },
-            evidence: Some(EV_PERSIST_BOOT1),
+            evidence: Some(EV_PERSIST_STORAGE),
             conformance_scenario: None,
         },
         CapabilityId::LifecycleStockRevertAndUpdate => CapabilityEntry {

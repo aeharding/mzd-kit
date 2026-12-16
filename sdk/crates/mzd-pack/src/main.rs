@@ -19,9 +19,8 @@ mzd-pack {} — Zero-Kernel-Compile Guest & Composable Sidecar Packer for Mazda 
 USAGE:
   mzd-pack pack   --guest <mzd-guest.toml> --lock <mzd-kit.lock> --out <DIR>
                   [--binary <PATH>] [--base <mzd-kit-base.tar.zst>] [--layer <id>=<PATH>]...
-                  [--format live-usb|split-toob|both]
+                  [--format live-usb]
                   [--rootfs-dir <DIR> | --rootfs-tar <FILE>]
-                  [--mzd-boot-initramfs <FILE>]
                   [--stage1-bin <FILE> --stage2-overlay <FILE> [--slot-initramfs <FILE>]]
                   [--allow-host-binary] [--allow-bench-cmdline]
   mzd-pack lock   --base <mzd-kit-base.tar.zst> --kit-version <VER>
@@ -62,7 +61,6 @@ fn cmd_pack(args: &[String]) -> i32 {
     let mut format = OutputFormat::LiveUsb;
     let mut rootfs_dir: Option<PathBuf> = None;
     let mut rootfs_tar: Option<PathBuf> = None;
-    let mut mzd_boot_initramfs: Option<PathBuf> = None;
     let mut stage1_bin: Option<PathBuf> = None;
     let mut stage2_overlay: Option<PathBuf> = None;
     let mut slot_initramfs: Option<PathBuf> = None;
@@ -129,10 +127,14 @@ fn cmd_pack(args: &[String]) -> i32 {
             "--format" => match next_val(args, &mut i, "--format") {
                 Ok(v) => match v.as_str() {
                     "live-usb" => format = OutputFormat::LiveUsb,
-                    "split-toob" => format = OutputFormat::SplitToob,
-                    "both" => format = OutputFormat::Both,
+                    "split-toob" | "both" => {
+                        eprintln!(
+                            "error: --format `{v}` was retired with Split-TOOB; use `--format live-usb`"
+                        );
+                        return 2;
+                    }
                     other => {
-                        eprintln!("error: invalid --format `{other}`");
+                        eprintln!("error: invalid --format `{other}` (expected `live-usb`)");
                         return 2;
                     }
                 },
@@ -163,17 +165,12 @@ fn cmd_pack(args: &[String]) -> i32 {
                     return 2;
                 }
             },
-            "--mzd-boot-initramfs" => match next_val(args, &mut i, "--mzd-boot-initramfs") {
-                Ok(v) if !v.is_empty() => mzd_boot_initramfs = Some(PathBuf::from(v)),
-                Ok(_) => {
-                    eprintln!("error: --mzd-boot-initramfs requires a non-empty path");
-                    return 2;
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
+            "--mzd-boot-initramfs" => {
+                eprintln!(
+                    "error: --mzd-boot-initramfs was retired (Two-Stage mzd-boot uses --stage1-bin + --stage2-overlay)"
+                );
+                return 2;
+            }
             "--stage1-bin" => match next_val(args, &mut i, "--stage1-bin") {
                 Ok(v) if !v.is_empty() => stage1_bin = Some(PathBuf::from(v)),
                 Ok(_) => {
@@ -238,7 +235,6 @@ fn cmd_pack(args: &[String]) -> i32 {
         format,
         rootfs_dir,
         rootfs_tar,
-        mzd_boot_initramfs,
         stage1_bin,
         stage2_overlay,
         slot_initramfs,
@@ -251,10 +247,6 @@ fn cmd_pack(args: &[String]) -> i32 {
             for w in &rep.compat_warnings {
                 eprintln!("MZD_COMPAT_WARN: {w}");
             }
-            let mb_part = match rep.mzd_boot_initramfs_bytes {
-                Some(b) => format!(" mzd_boot_initramfs={b}B"),
-                None => String::new(),
-            };
             let rf_part = match rep.rootfs_tar_bytes {
                 Some(b) => format!(" rootfs_tar={b}B"),
                 None => String::new(),
@@ -272,7 +264,7 @@ fn cmd_pack(args: &[String]) -> i32 {
                 None => String::new(),
             };
             println!(
-                "MZD_PACK_OK: guest={} kit={} profile={} format={:?} layers={} layer_cpio={}B overlay_cpio={}B initramfs={}B{}{}{}{}{} elapsed_ms={}",
+                "MZD_PACK_OK: guest={} kit={} profile={} format={:?} layers={} layer_cpio={}B overlay_cpio={}B initramfs={}B{}{}{}{} elapsed_ms={}",
                 rep.guest_id,
                 rep.kit_version,
                 rep.profile,
@@ -281,7 +273,6 @@ fn cmd_pack(args: &[String]) -> i32 {
                 rep.layer_overlay_cpio_bytes,
                 rep.guest_overlay_cpio_bytes,
                 rep.final_initramfs_bytes,
-                mb_part,
                 rf_part,
                 s1_part,
                 ov_part,

@@ -235,13 +235,14 @@ fi
 # ---------------------------------------------------------------------------
 echo "[3/20] Safe Rust (#![forbid(unsafe_code)]), p2 immutability & RelFS safety margins"
 LAYOUT_RS="${ROOT_DIR}/boot/crates/mzd-boot-layout/src/lib.rs"
+TWO_STAGE_MBR_RS="${ROOT_DIR}/boot/crates/mzd-boot-layout/src/two_stage_mbr.rs"
 CLI_RS="${ROOT_DIR}/boot/crates/mzd-boot-cli/src/main.rs"
 if grep -Fq '#![forbid(unsafe_code)]' "${LAYOUT_RS}" && grep -Fq '#![forbid(unsafe_code)]' "${CLI_RS}"; then
   pass "Both mzd-boot-layout and mzd-boot-cli enforce #![forbid(unsafe_code)]"
 else
   fail "Missing #![forbid(unsafe_code)] in mzd-boot-layout or mzd-boot-cli"
 fi
-if grep -Fq 'inst.p2 != plan.factory.p2' "${LAYOUT_RS}" \
+if grep -Fq 'inst.p2 != plan.factory.p2' "${TWO_STAGE_MBR_RS}" \
    && grep -Fq 'relfs_safety_margin_mib < 16' "${LAYOUT_RS}" \
    && grep -Fq 'relfs_overhead_num < self.relfs_overhead_den' "${LAYOUT_RS}"; then
   pass "Layout invariant checks enforce p2 immutability & minimum RelFS safety margin"
@@ -625,14 +626,14 @@ else
         '^\+.*of_property_read_bool\(.*"mazda,boot1-only-rw"\)|mazda,boot1-only-rw DT property gate' \
         '^\+.*EXT_CSD_PART_CONFIG_ACC_BOOT0 \+ 1|boot1 partition selector' \
         '^\+#define MAZDA_BOOT1_MIN_SECTORS|dynamic >= 512 KiB boot1 floor' \
-        '^\+#define MAZDA_P3_MIN_SECTORS|Path A >= 256 MiB legacy mmcblk0p3 floor' \
+        '^\+#define MAZDA_P4_PARTNO[[:space:]]+4|compile-time p4-only partition constant' \
         '^\+#define MAZDA_P4_MIN_SECTORS|Two-stage >= 256 MiB mmcblk0p4 floor' \
-        '^\+.*mmc_blk_mazda_init_p3_guard|Path A/two-stage probe validator and non-target BD_READ_ONLY lock' \
-        '^\+.*mmc_blk_mazda_req_write_allowed|immutable boot-time p4/legacy-p3 LBA hardware fence' \
-        '^\+.*xa_for_each_start\(&disk->part_tbl, idx, part, 1\)|non-target partition loop skips part0 so get_disk_ro stays 0' \
-        '^\+.*bdev_set_flag\(part, BD_READ_ONLY\)|non-target partition BD_READ_ONLY lock (including Stage 2 p3 when p4 exists)' \
-        '^\+.*bdev_partno\(part\) != md->mazda_rw_partno|strict partno==mazda_rw_partno write gate' \
-        '^\+.*MBR/p1/p2/p3/p5\+ kernel-enforced RO|two-stage p3 hard-RO guarantee when p4 exists' \
+        '^\+.*mmc_blk_mazda_init_p3_guard|two-stage p4 probe validator and non-p4 BD_READ_ONLY lock' \
+        '^\+.*mmc_blk_mazda_req_write_allowed|immutable boot-time p4 LBA hardware fence' \
+        '^\+.*xa_for_each_start\(&disk->part_tbl, idx, part, 1\)|non-p4 partition loop skips part0 so get_disk_ro stays 0' \
+        '^\+.*bdev_set_flag\(part, BD_READ_ONLY\)|non-p4 partition BD_READ_ONLY lock (including Stage 2 p3 forever)' \
+        '^\+.*bdev_partno\(part\) != MAZDA_P4_PARTNO|strict compile-time partno==4 write gate' \
+        '^\+.*MBR/p1/p2/p3/p5\+ kernel-enforced RO|two-stage p3 permanent hard-RO guarantee' \
         '^\+.*md->read_only = 1;|un-bypassable md->read_only = 1 lock' \
         '^\+.*\.set_read_only[[:space:]]*=[[:space:]]*mmc_blk_set_read_only|BLKROSET rejection hook' \
         '^\+.*skipping RPMB partition|RPMB allocation skip' \
@@ -651,7 +652,11 @@ else
         fi
       done
       if grep -Eq '^\+.*bdev_set_flag\(disk->part0, BD_READ_ONLY\)' "${P_HARDRO}"; then
-        fail "Fast-Boot hard-RO patch 0010 must NOT set BD_READ_ONLY on disk->part0 (poisons get_disk_ro() and locks mmcblk0p3 RO!)"
+        fail "Fast-Boot hard-RO patch 0010 must NOT set BD_READ_ONLY on disk->part0 (poisons get_disk_ro() and locks mmcblk0p4 RO!)"
+        HARDRO_OK=0
+      fi
+      if grep -Eq '^\+.*MAZDA_P3_MIN_SECTORS' "${P_HARDRO}"; then
+        fail "Fast-Boot hard-RO patch 0010 must NOT reintroduce legacy 3-partition p3 RW unlock (p3 is permanently RO!)"
         HARDRO_OK=0
       fi
       if [[ "$(grep -cE '^\+.*return -EPERM;' "${P_HARDRO}" || true)" -lt 3 ]]; then

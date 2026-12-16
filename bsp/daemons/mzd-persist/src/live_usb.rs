@@ -30,10 +30,6 @@
 //!      (`allow_vault_shrink = true`) on **Forget** / **Clear All Pairings** so forgotten iPhones
 //!      never resurrect on reboot.
 
-use crate::boot1::{
-    Boot1ShaderHeader, GLM1_HEADER_LEN, GLM1_MAX_PAYLOAD_CAP, GLM1_VERSION, ShaderCacheOutcome,
-    encode_shader_cache_dir, restore_shader_cache_archive, shader_build_id_hash,
-};
 use crate::integrity::{
     DoubleBufferLoad, IntegrityError, ZeroizingBytes, atomic_write_file, atomic_write_file_on_dev,
     b64_decode, crc32, is_non_posix_chmod_error, load_double_buffered_validated, open_dir_nofollow,
@@ -46,6 +42,10 @@ use crate::manager::{
 use crate::schema::{
     CARPLAY_PAIRINGS_SCHEMA_V1, CarPlayPairingRegistry, SETTINGS_SCHEMA_V1, UserSettings,
     generate_wpa2_passphrase, sanitize_timezone, validate_wpa2_passphrase,
+};
+use crate::shader_archive::{
+    GLM1_HEADER_LEN, GLM1_MAX_PAYLOAD_CAP, GLM1_VERSION, ShaderArchiveHeader, ShaderCacheOutcome,
+    encode_shader_cache_dir, restore_shader_cache_archive, shader_build_id_hash,
 };
 use crate::storage::{
     CMUBOOT_MARKER_FILE, DATA_SUBDIR_NAME, DeviceSafety, StorageError, StoragePlatform,
@@ -1959,7 +1959,7 @@ impl PreencodedShader {
 
 /// Inspect `<data_dir>/mesa-shader-cache.glm1` and return its decoded header ONLY when the full
 /// on-disk file is intact (non-symlink, exact length, valid header CRC, valid payload CRC).
-fn read_valid_live_usb_shader_header(data_dir: &Path) -> Option<Boot1ShaderHeader> {
+fn read_valid_live_usb_shader_header(data_dir: &Path) -> Option<ShaderArchiveHeader> {
     let path = data_dir.join(LIVE_USB_SHADER_CACHE_FILENAME);
     let raw = read_regular_bounded(&path, LIVE_USB_SHADER_CACHE_MAX_FILE_BYTES)
         .ok()
@@ -1967,7 +1967,7 @@ fn read_valid_live_usb_shader_header(data_dir: &Path) -> Option<Boot1ShaderHeade
     if raw.len() < GLM1_HEADER_LEN {
         return None;
     }
-    let hdr = Boot1ShaderHeader::decode(&raw[..GLM1_HEADER_LEN], GLM1_MAX_PAYLOAD_CAP).ok()?;
+    let hdr = ShaderArchiveHeader::decode(&raw[..GLM1_HEADER_LEN], GLM1_MAX_PAYLOAD_CAP).ok()?;
     if raw.len() != GLM1_HEADER_LEN + hdr.payload_len as usize {
         return None;
     }
@@ -2007,7 +2007,7 @@ fn save_live_usb_shader_cache_on_dev(
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| LiveUsbError::Validation("GLM1 shader sequence overflow".to_string()))?;
-    let hdr = Boot1ShaderHeader {
+    let hdr = ShaderArchiveHeader {
         version: GLM1_VERSION,
         payload_len: pre.archive.len() as u32,
         payload_crc32: payload_crc,
@@ -2049,7 +2049,7 @@ fn restore_live_usb_shader_cache(
     if raw.len() < GLM1_HEADER_LEN {
         return ShaderCacheOutcome::CorruptIgnored("GLM1 file shorter than header".to_string());
     }
-    let hdr = match Boot1ShaderHeader::decode(&raw[..GLM1_HEADER_LEN], GLM1_MAX_PAYLOAD_CAP) {
+    let hdr = match ShaderArchiveHeader::decode(&raw[..GLM1_HEADER_LEN], GLM1_MAX_PAYLOAD_CAP) {
         Ok(h) => h,
         Err(e) => return ShaderCacheOutcome::CorruptIgnored(e.to_string()),
     };
@@ -2680,7 +2680,7 @@ mod tests {
 
     #[test]
     fn live_usb_mesa_shader_cache_roundtrip_zero_wear_build_id_and_corruption_healing() {
-        use crate::boot1::DEFAULT_MESA_BUILD_ID;
+        use crate::shader_archive::DEFAULT_MESA_BUILD_ID;
         use crate::storage::{MockStoragePlatform, StorageOp};
 
         let tmp = TestDir::new("liveusb-shaders");

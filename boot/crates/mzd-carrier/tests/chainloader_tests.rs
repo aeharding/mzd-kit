@@ -405,10 +405,6 @@ fn verifier_detects_bad_hash_on_every_payload() {
                 .initramfs
                 .as_ref()
                 .expect("embedded fixture includes initramfs"),
-            PayloadKind::MzdBootInitramfs => manifest
-                .mzd_boot_initramfs
-                .as_ref()
-                .expect("fixture includes mzd_boot_initramfs"),
             PayloadKind::Stage1Bin => manifest
                 .stage1_bin
                 .as_ref()
@@ -5873,25 +5869,12 @@ fn p1_2_carrier_extra_cmdline_patches_staged_dtb_bootargs_in_ram() {
 }
 
 #[test]
-fn manifest_and_verifier_support_separate_mzd_boot_initramfs_without_overwriting_live_try() {
-    let dir = TempDir::new("separate-mb-ir");
-    let boot = dir.path();
-
+fn manifest_rejects_retired_mzd_boot_initramfs_key_fail_closed() {
     let ko = [0x7f, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let mut kern = vec![0x55u8; 8192];
-    let kern_len = kern.len() as u32;
-    kern[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
-    kern[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
-    kern[0x2c..0x30].copy_from_slice(&kern_len.to_le_bytes());
+    let kern = vec![0x55u8; 64];
     let dtb = minimal_valid_fdt_with_chosen_bootargs("console=ttymxc1,115200");
-    let live_ir = b"070701-large-live-usb-guest-initramfs";
-    let slim_mb_ir = b"070701-slim-mzd-boot-initramfs";
-
-    fs::write(boot.join("oc_kexec_jump.ko"), ko).unwrap();
-    fs::write(boot.join("zImage"), &kern).unwrap();
-    fs::write(boot.join("board.dtb"), &dtb).unwrap();
-    fs::write(boot.join("guest-initramfs.cpio.zst"), live_ir).unwrap();
-    fs::write(boot.join("mzd-boot-initramfs.cpio.zst"), slim_mb_ir).unwrap();
+    let live_ir = b"070701-live-usb-guest-initramfs";
+    let slim_mb_ir = b"070701-retired-mzd-boot-initramfs";
 
     let manifest_txt = format!(
         "schema = 1\n\
@@ -5919,58 +5902,16 @@ fn manifest_and_verifier_support_separate_mzd_boot_initramfs_without_overwriting
         Sha256::hash_bytes(slim_mb_ir),
     );
 
-    let manifest = BootManifest::parse(&manifest_txt).expect("parse 5-payload manifest");
-    assert_eq!(manifest.mzd_boot_version.as_deref(), Some("0.4.0"));
-    assert_eq!(
-        manifest.mzd_boot_initramfs.as_ref().map(|p| p.as_str()),
-        Some("mzd-boot-initramfs.cpio.zst")
-    );
-    assert_eq!(manifest.payloads().len(), 5);
-    // Round-trip serializer preserves all optional fields cleanly.
-    let reparsed = BootManifest::parse(&manifest.to_toml_string()).expect("reparse serialized");
-    assert_eq!(reparsed, manifest);
+    assert!(matches!(
+        BootManifest::parse(&manifest_txt),
+        Err(ManifestError::UnknownKey { ref key, .. }) if key == "mzd_boot_initramfs"
+    ));
 
-    // Unpaired mzd_boot_initramfs MUST fail closed!
-    let unpaired =
+    let sha_only =
         manifest_txt.replace("mzd_boot_initramfs = \"mzd-boot-initramfs.cpio.zst\"\n", "");
     assert!(matches!(
-        BootManifest::parse(&unpaired),
-        Err(ManifestError::MissingField("mzd_boot_initramfs"))
-    ));
-
-    // Streaming verification verifies all 5 payloads.
-    let rep = verify_all_streaming(boot, &manifest).expect("verify_all_streaming 5 payloads");
-    assert_eq!(rep.payloads.len(), 5);
-    assert!(
-        rep.payloads
-            .iter()
-            .any(|p| p.kind == PayloadKind::MzdBootInitramfs)
-    );
-
-    // Boot payload loader stream-verifies `mzd_boot_initramfs` while keeping `staged_buffers.initramfs_bytes`
-    // strictly equal to `guest-initramfs.cpio.zst` (Live-USB Try)!
-    let loaded = mzd_carrier::verify::verify_and_load_boot_payloads(boot, &manifest)
-        .expect("verify_and_load_boot_payloads");
-    assert_eq!(
-        loaded.staged_buffers.initramfs_bytes.as_deref(),
-        Some(live_ir.as_slice())
-    );
-
-    // Tampering `mzd_boot_initramfs` MUST fail closed in both verify & boot loader!
-    fs::write(boot.join("mzd-boot-initramfs.cpio.zst"), b"corrupt").unwrap();
-    assert!(matches!(
-        verify_all_streaming(boot, &manifest),
-        Err(VerifyError::HashMismatch {
-            kind: PayloadKind::MzdBootInitramfs,
-            ..
-        })
-    ));
-    assert!(matches!(
-        mzd_carrier::verify::verify_and_load_boot_payloads(boot, &manifest),
-        Err(VerifyError::HashMismatch {
-            kind: PayloadKind::MzdBootInitramfs,
-            ..
-        })
+        BootManifest::parse(&sha_only),
+        Err(ManifestError::UnknownKey { ref key, .. }) if key == "sha256.mzd_boot_initramfs"
     ));
 }
 

@@ -1727,16 +1727,16 @@ OUT_P4_INST_A=$(
 assert_contains "$OUT_P4_INST_A" "OEM_PROMPT_DONE: action=install mode=live-usb status=ok" "Phase 4 Install (Mode A): installs hook & passes verify"
 assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Install (Mode A): triggers single reboot into OS"
 
-# 9c-6: Install (Stock -> standalone `mzd-boot` handoff with `option-a2-ffx00` / Path A payload):
-# ZERO car flash writes on Stock! Snapshots read-only `MZD_RECOVERY/stock-ffx00.bin` (0..=7,783),
-# writes NO `journal.toml` and NO `pending-pid1.env`, and boots straight into standalone `mzd-boot`'s
-# `Install <Name>?` confirm screen via `mzd-carrier boot --extra-cmdline mzd_boot.confirm_install=1`!
+# 9c-6: Install (Two-Stage stick -> Direct Stage 2 `kexec-stock --via-kexec-module --stage2-overlay`):
+# ZERO car flash writes and ZERO USB MZD_RECOVERY writes on Stock! Snapshots read-only Stock
+# sectors 0..=7,783 strictly in RAM and jumps straight into Pure-Stock-3.0.35 Stage 2!
 mkdir -p "$P4_USB/boot"
 P4_MOCK_FFX00="$TMP_ROOT/p4-mock-ffx00.bin"
+P4_MOCK_FFX00_NONSTOCK="$TMP_ROOT/p4-mock-ffx00-nonstock.bin"
 P4_MOCK_BOOT1="$TMP_ROOT/p4-mock-boot1.bin"
-python3 -B - "$P4_USB/boot/zImage" "$P4_USB/boot/imx6q-mazda-cmu.dtb" "$P4_USB/boot/initramfs.cpio.zst" "$P4_MOCK_FFX00" "$P4_MOCK_BOOT1" << 'PY'
+python3 -B - "$P4_USB/boot/zImage" "$P4_USB/boot/imx6q-mazda-cmu.dtb" "$P4_USB/boot/initramfs.cpio.zst" "$P4_USB/boot/oc_kexec_jump.ko" "$P4_USB/boot/mzd-stage1.bin" "$P4_USB/boot/stage2-overlay.cpio.gz" "$P4_MOCK_FFX00" "$P4_MOCK_FFX00_NONSTOCK" "$P4_MOCK_BOOT1" << 'PY'
 import struct, sys
-z_path, d_path, i_path, ffx_path, b1_path = sys.argv[1:6]
+z_path, d_path, i_path, ko_path, s1_path, ov_path, ffx_path, ffx_ns_path, b1_path = sys.argv[1:10]
 z = bytearray(128)
 z[0x24:0x28] = b"\x18\x28\x6f\x01"
 z[0x28:0x2c] = struct.pack("<I", 0)
@@ -1745,28 +1745,43 @@ open(z_path, "wb").write(z)
 dtb = struct.pack(">IIIIIIIIII", 0xd00dfeed, 40, 40, 40, 0, 17, 16, 0, 0, 0)
 open(d_path, "wb").write(dtb)
 open(i_path, "wb").write(b"\x28\xb5\x2f\xfd" + b"\x00" * 60)
+open(ko_path, "wb").write(b"\x7fELF-mock-oc-kexec-jump")
+open(s1_path, "wb").write(b"MZD1-mock-stage1")
+open(ov_path, "wb").write(b"\x1f\x8b-mock-stage2-overlay")
 s0 = bytearray(512)
-s0[0:4] = b"TOOB"
+struct.pack_into("<II", s0, 0, 0x424F4F54, 1)
+struct.pack_into("<IIIII", s0, 0x40, 0, 20, 4096, 1, 100)
 open(ffx_path, "wb").write(s0)
+ns0 = bytearray(512)
+struct.pack_into("<II", ns0, 0, 0x424F4F54, 1)
+struct.pack_into("<IIIII", ns0, 0x40, 0, 20, 4096, 8208, 100)
+open(ffx_ns_path, "wb").write(ns0)
 open(b1_path, "wb").write(b"\x00" * 4096)
 PY
+P4_KO_SHA=$(sha256sum "$P4_USB/boot/oc_kexec_jump.ko" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$P4_USB/boot/oc_kexec_jump.ko" | awk '{print $1}')
+P4_OV_SHA=$(sha256sum "$P4_USB/boot/stage2-overlay.cpio.gz" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$P4_USB/boot/stage2-overlay.cpio.gz" | awk '{print $1}')
+cp -f "$P4_USB/cmu-boot.toml" "$TMP_ROOT/p4-manifest-live.bak"
+cat > "$P4_USB/cmu-boot.toml" << EOF
+schema = 1
+name = "Greenlight"
+version = "0.5.0"
+board = "mazda-gen1-imx6q"
+kernel = "boot/zImage"
+dtb = "boot/imx6q-mazda-cmu.dtb"
+initramfs = "boot/initramfs.cpio.zst"
+kexec_module = "boot/oc_kexec_jump.ko"
+stage1_bin = "boot/mzd-stage1.bin"
+stage2_overlay = "boot/stage2-overlay.cpio.gz"
+cmdline = "mzd.direct_ibc=1"
 
-cat > "$P4_USB/option-a2-ffx00" << EOF
-#!/bin/sh
-printf 'A2: %s\n' "\$*" >> "$P4_A2_LOG"
-case "\${1:-}" in
-    inspect)
-        echo "INSPECT_OK: bytes=22908928 sectors=44744 block_dev=0"
-        echo "  entry[0]: type=0 payload_bytes=2000000 start_sector=1 num_sectors=4000 end_excl=4001"
-        exit 0
-        ;;
-esac
-exit 0
+[sha256]
+kexec_module = "${P4_KO_SHA}"
+stage2_overlay = "${P4_OV_SHA}"
 EOF
-chmod 755 "$P4_USB/option-a2-ffx00"
 
 P4_CONFIRM_CARRIER_LOG="$TMP_ROOT/p4-confirm-carrier.log"
-rm -f "$P4_CONFIRM_CARRIER_LOG"
+P4_CAPTURED_S0="$TMP_ROOT/p4-captured-s0.bin"
+rm -f "$P4_CONFIRM_CARRIER_LOG" "$P4_CAPTURED_S0"
 rm -rf "$P4_USB/MZD_RECOVERY"
 cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-confirm.bak"
 cat > "$P4_USB/mzd-carrier" << EOF
@@ -1775,8 +1790,15 @@ if [ "\$1" = "verify" ]; then
     echo "CARRIER_VERIFY_OK"
     exit 0
 fi
-if [ "\$1" = "boot" ]; then
-    printf 'CARRIER_BOOT: %s\n' "\$*" > "${P4_CONFIRM_CARRIER_LOG}"
+if [ "\$1" = "kexec-stock" ]; then
+    printf 'CARRIER_KEXEC_STOCK: %s\n' "\$*" > "${P4_CONFIRM_CARRIER_LOG}"
+    while [ \$# -gt 0 ]; do
+        if [ "\$1" = "--ffx00-image" ] && [ -f "\${2:-}" ]; then
+            dd if="\$2" of="${P4_CAPTURED_S0}" bs=512 count=1 2>/dev/null
+            break
+        fi
+        shift
+    done
     exit 0
 fi
 exit 1
@@ -1798,30 +1820,21 @@ OUT_P4_INST_B=$(
     MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
     sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
 )
-assert_contains "$OUT_P4_INST_B" "OEM_STOCK_SNAPSHOT: captured_ro_0_7783" "Phase 4 Install: snapshots read-only Stock 0..=7,783 image before kexec"
-assert_contains "$OUT_P4_INST_B" "OEM_PROMPT_DONE: action=install mode=mzd-boot-confirm status=ok writes=0" "Phase 4 Install: routes directly to standalone mzd-boot confirm (0 car writes)"
-assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--extra-cmdline mzd_boot.confirm_install=1" "Phase 4 Install: passes --extra-cmdline mzd_boot.confirm_install=1 to mzd-carrier boot"
-assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--no-bootloop-track" "Phase 4 Install (Bug #8): passes --no-bootloop-track on user-clicked Install handoff"
+assert_contains "$OUT_P4_INST_B" "OEM_STOCK_SNAPSHOT: captured_ram_ro_0_7783" "Phase 4 Install: snapshots read-only Stock 0..=7,783 image in RAM before kexec"
+assert_contains "$OUT_P4_INST_B" "OEM_PROMPT_DONE: action=install mode=stage2-direct status=ok writes=0" "Phase 4 Install: routes directly to Stage 2 confirm (0 car writes)"
+assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "kexec-stock --ffx00-image " "Phase 4 Install: invokes mzd-carrier kexec-stock"
+assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--initial-screen confirm-install" "Phase 4 Install: opens Stage 2 confirm-install directly"
 assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--quiesce-mount " "Phase 4 Install: passes --quiesce-mount on USB dir"
-if [ -f "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] && [ ! -e "$P4_USB/MZD_RECOVERY/pending-pid1.env" ] && [ ! -e "$P4_USB/MZD_RECOVERY/journal.toml" ]; then
-    pass "Phase 4 Install: stages stock-ffx00.bin only (zero journal.toml, zero pending-pid1.env)"
+if [ ! -e "$P4_USB/MZD_RECOVERY" ]; then
+    pass "Phase 4 Install: writes zero MZD_RECOVERY files to USB before user confirms"
 else
-    fail "Phase 4 Install: unexpected MZD_RECOVERY state after confirm handoff!"
+    fail "Phase 4 Install: unexpectedly created MZD_RECOVERY before Stage 2 confirm!"
 fi
 assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "0" "Phase 4 Install: atomic kexec skips separate Stock reboot"
 
-# 9c-6b (P1-1): Pre-existing stale Car-A `MZD_RECOVERY/stock-ffx00.bin` MUST be wiped and
-# handoff MUST abort fail-closed BEFORE `mzd-carrier boot` if Car B's ffx00 read is invalid/truncated!
+# 9c-6b (P1-1): Bad/truncated ffx00 read MUST abort fail-closed BEFORE kexec-stock!
 P4_BAD_FFX="$TMP_ROOT/p4-bad-ffx00.bin"
 printf 'NOT_TOOB_TRUNCATED' > "$P4_BAD_FFX"
-mkdir -p "$P4_USB/MZD_RECOVERY"
-python3 -B - "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" << 'PY'
-import sys
-b = bytearray(512)
-b[0:4] = b"TOOB"
-b[8:12] = b"CARA"
-open(sys.argv[1], "wb").write(b)
-PY
 rm -f "$P4_CONFIRM_CARRIER_LOG"
 P11_RC=0
 OUT_P4_P11=$(
@@ -1837,26 +1850,25 @@ OUT_P4_P11=$(
     sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E" 2>&1
 ) || P11_RC=$?
 if [ "$P11_RC" -ne 0 ] \
-    && printf '%s' "$OUT_P4_P11" | grep -Fq "OEM_CONFIRM_HANDOFF_ABORT: truncated_ffx00_snapshot=" \
-    && [ ! -e "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] \
+    && printf '%s' "$OUT_P4_P11" | grep -Fq "OEM_STAGE2_DIRECT_ABORT: truncated_ffx00_snapshot=" \
     && [ ! -e "$P4_CONFIRM_CARRIER_LOG" ]; then
-    pass "Phase 4 Install (P1-1): wipes stale Car-A stock-ffx00.bin and aborts fail-closed before kexec on bad ffx00 read"
+    pass "Phase 4 Install (P1-1): aborts fail-closed before kexec on bad ffx00 read"
 else
-    fail "Phase 4 Install (P1-1): expected fail-closed abort + stale stock-ffx00.bin wipe (rc=$P11_RC exists=$([ -e "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" ] && echo yes || echo no) carrier=$([ -e "$P4_CONFIRM_CARRIER_LOG" ] && echo ran || echo skipped))"
+    fail "Phase 4 Install (P1-1): expected fail-closed abort on bad ffx00 read (rc=$P11_RC carrier=$([ -e "$P4_CONFIRM_CARRIER_LOG" ] && echo ran || echo skipped))"
 fi
 rm -f "$P4_BAD_FFX"
 
 # 9c-6c (P1-1): Real MZF1 boot1 recovery (+76 offset + SHA-256 verification) with torn Slot A -> healthy Slot B
-# splices verified factory Sector 0 into MZD_RECOVERY/stock-ffx00.bin on non-Stock ffx00!
+# splices verified factory Sector 0 into RAM-staged stage2-stock-ffx00.ram.bin on non-Stock ffx00!
 P4_MZF1_REF="$TMP_ROOT/p4-mzf1-ref-sector0.bin"
 P4_MZF1_BOOT1="$TMP_ROOT/p4-mzf1-torn-boot1.bin"
 python3 -B - "$P4_MZF1_REF" "$P4_MZF1_BOOT1" << 'PY'
 import hashlib, struct, sys, zlib
 ref_path, b1_path = sys.argv[1:3]
 s0 = bytearray(512)
-s0[0:4] = b"TOOB"
-s0[4:8] = struct.pack("<I", 1)
+struct.pack_into("<II", s0, 0, 0x424F4F54, 1)
 s0[16:24] = b"MZF1REF!"
+struct.pack_into("<IIIII", s0, 0x40, 0, 20, 4096, 1, 100)
 open(ref_path, "wb").write(s0)
 stock_sha = hashlib.sha256(b"stock-protected").digest()
 s0_sha = hashlib.sha256(s0).digest()
@@ -1876,26 +1888,7 @@ boot1[1024:1024 + 592] = torn
 boot1[3072:3072 + 592] = rec
 open(b1_path, "wb").write(boot1)
 PY
-P4_A2_UPG="$TMP_ROOT/p4-a2-upgrade-flag"
-: > "$P4_A2_UPG"
-cat > "$P4_USB/option-a2-ffx00" << EOF
-#!/bin/sh
-printf 'A2: %s\n' "\$*" >> "$P4_A2_LOG"
-case "\${1:-}" in
-    inspect)
-        echo "INSPECT_OK: bytes=22908928 sectors=44744 block_dev=0"
-        if [ -f "$P4_A2_UPG" ]; then
-            echo "  entry[0]: type=0 payload_bytes=2000000 start_sector=8192 num_sectors=3808 end_excl=12000"
-        else
-            echo "  entry[0]: type=0 payload_bytes=2000000 start_sector=1 num_sectors=4000 end_excl=4001"
-        fi
-        exit 0
-        ;;
-esac
-exit 0
-EOF
-chmod 755 "$P4_USB/option-a2-ffx00"
-rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/factory-sector0.bin"
+rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/factory-sector0.bin" "$P4_CAPTURED_S0"
 OUT_P4_MZF1=$(
     MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-mzf1" \
     MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-mzf1" \
@@ -1904,20 +1897,20 @@ OUT_P4_MZF1=$(
     MZD_OEM_MOCK_CHOICE=install \
     MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
     MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00" \
+    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00_NONSTOCK" \
     MZD_OEM_BOOT1_TARGET="$P4_MZF1_BOOT1" \
     MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
     sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
 )
 assert_contains "$OUT_P4_MZF1" "OEM_FACTORY_BACKUP: recovered_from_mzf1" "Phase 4 Install (P1-1): recovers factory Sector 0 from healthy MZF1 Slot B when Slot A is torn"
-dd if="$P4_USB/MZD_RECOVERY/stock-ffx00.bin" of="$TMP_ROOT/p4-spliced-s0.bin" bs=512 count=1 2>/dev/null
-if cmp -s "$P4_MZF1_REF" "$TMP_ROOT/p4-spliced-s0.bin"; then
-    pass "Phase 4 Install (P1-1): spliced MZF1 factory Sector 0 into stock-ffx00.bin matches exact 512 B reference (+76 offset + SHA-256)"
+if cmp -s "$P4_MZF1_REF" "$P4_CAPTURED_S0"; then
+    pass "Phase 4 Install (P1-1): spliced MZF1 factory Sector 0 into RAM-staged ffx00 matches exact 512 B reference (+76 offset + SHA-256)"
 else
     fail "Phase 4 Install (P1-1): spliced MZF1 Sector 0 mismatch!"
 fi
-rm -f "$P4_A2_UPG"
+rm -f "$P4_CAPTURED_S0"
 rm -rf "$P4_USB/MZD_RECOVERY"
+mv -f "$TMP_ROOT/p4-manifest-live.bak" "$P4_USB/cmu-boot.toml"
 mv -f "$TMP_ROOT/p4-carrier-confirm.bak" "$P4_USB/mzd-carrier"
 
 # 9c-7: Detached setsid mode returns immediately without blocking jci-autoupdate & invokes Opera dbus-send!
@@ -1992,27 +1985,18 @@ assert_contains "$OUT_P4_BIND_FAIL" "OEM_PROMPT_ABORT: tcpsvd_failed_to_bind" "P
 assert_eq "$(wc -l < "$P4_DBUS_LOG" | tr -d ' \t\r\n')" "0" "Phase 4 (P1-3): dead tcpsvd never sends Opera Navigate"
 assert_eq "$([ -d "$TMP_ROOT/p4-lock-bfail" ] && echo 1 || echo 0)" "0" "Phase 4 (P1-3): dead tcpsvd releases lock immediately"
 
-# 9c-9 & 9c-10: Path A Install from Stock (BOTH first-time AND existing p3) routes cleanly to
-# standalone `mzd-boot` (`--extra-cmdline mzd_boot.confirm_install=1`) with ZERO flash writes on Stock!
+# 9c-9 & 9c-10: Legacy non-Two-Stage sticks (no stage1_bin/stage2_overlay/kexec_module) fall back
+# cleanly to Mode A Live-USB install (never invoke retired Split-TOOB `path-a-install` or
+# `mzd_boot.confirm_install=1` inside Stock)!
 P4_MBR_IMG="$TMP_ROOT/p4-mock-mbr.bin"
 P4_P1_DIR="$TMP_ROOT/p4-mock-p1"
 P4_P3_DIR="$TMP_ROOT/p4-mock-p3"
-mkdir -p "$P4_P1_DIR" "$P4_P3_DIR" "$P4_USB/rootfs/sbin"
-printf '#!/bin/sh\n' > "$P4_USB/rootfs/sbin/init"
+mkdir -p "$P4_P1_DIR" "$P4_P3_DIR"
 printf 'MBR512' > "$P4_MBR_IMG"
 cat > "$P4_USB/option-a2-ffx00" << EOF
 #!/bin/sh
 printf 'A2: %s\n' "\$*" >> "$P4_A2_LOG"
 case "\${1:-}" in
-    inspect)
-        echo "INSPECT_OK: bytes=22908928 sectors=44744 block_dev=0"
-        echo "  entry[0]: type=0 payload_bytes=2000000 start_sector=1 num_sectors=4000 end_excl=4001"
-        exit 0
-        ;;
-    path-a-install)
-        echo "PATH_A_INSTALL_OK: resumed=none slot=a p3_start=3618816 p3_sectors=4065280 recovery_cleaned=1"
-        exit 0
-        ;;
     path-a-uninstall)
         echo "PATH_A_UNINSTALL_OK: resumed=uninstall_sector0_restored boot1_scrubbed=1 recovery_cleaned=1"
         exit 0
@@ -2021,23 +2005,8 @@ esac
 exit 0
 EOF
 chmod 755 "$P4_USB/option-a2-ffx00"
-cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-pa.bak"
-cat > "$P4_USB/mzd-carrier" << EOF
-#!/bin/sh
-if [ "\$1" = "verify" ]; then
-    echo "CARRIER_VERIFY_OK"
-    exit 0
-fi
-if [ "\$1" = "boot" ]; then
-    printf 'CARRIER_BOOT: %s\n' "\$*" > "${P4_CONFIRM_CARRIER_LOG}"
-    exit 0
-fi
-exit 1
-EOF
-chmod +x "$P4_USB/mzd-carrier"
 : > "$P4_A2_LOG"
 : > "$P4_REBOOT_LOG"
-rm -f "$P4_CONFIRM_CARRIER_LOG"
 rm -rf "$P4_USB/MZD_RECOVERY"
 OUT_P4_PAI=$(
     MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-pai" \
@@ -2055,43 +2024,13 @@ OUT_P4_PAI=$(
     MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
     sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
 )
-assert_contains "$OUT_P4_PAI" "OEM_PROMPT_DONE: action=install mode=mzd-boot-confirm status=ok writes=0" "Phase 4 Path A: first-time Stock Install jumps straight to standalone mzd-boot (0 car writes)"
-assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--extra-cmdline mzd_boot.confirm_install=1" "Phase 4 Path A: passes mzd_boot.confirm_install=1 for standalone Install confirm"
+assert_contains "$OUT_P4_PAI" "OEM_PROMPT_DONE: action=install mode=live-usb status=ok" "Phase 4 non-Two-Stage stick: falls back cleanly to Mode A live-usb install"
 if ! grep -Fq "path-a-install" "$P4_A2_LOG"; then
     pass "Phase 4 Path A: never runs option-a2-ffx00 path-a-install inside live Stock"
 else
     fail "Phase 4 Path A: unexpectedly ran option-a2-ffx00 path-a-install inside Stock!"
 fi
-
-mkdir -p "$P4_P3_DIR/mzd-boot"
-printf 'schema = 1\nactive_slot = "a"\n' > "$P4_P3_DIR/mzd-boot/boot-state.toml"
-: > "$P4_A2_LOG"
-rm -f "$P4_CONFIRM_CARRIER_LOG"
-OUT_P4_PAS=$(
-    MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-pas" \
-    MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-pas" \
-    MZD_USB_PROMPT_MODE=oem \
-    MZD_USB_PROMPT_FOREGROUND=1 \
-    MZD_OEM_MOCK_CHOICE=install \
-    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
-    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_MOCK_FFX00" \
-    MZD_OEM_BOOT1_TARGET="$P4_MOCK_BOOT1" \
-    MZD_OEM_MBR_TARGET="$P4_MBR_IMG" \
-    MZD_OEM_P1_DIR="$P4_P1_DIR" \
-    MZD_OEM_P3_DIR="$P4_P3_DIR" \
-    MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
-    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
-)
-mv -f "$TMP_ROOT/p4-carrier-pa.bak" "$P4_USB/mzd-carrier"
 rm -rf "$P4_USB/MZD_RECOVERY"
-assert_contains "$OUT_P4_PAS" "OEM_PROMPT_DONE: action=install mode=mzd-boot-confirm status=ok writes=0" "Phase 4 Path A: existing mmcblk0p3 Stock Install also routes to standalone mzd-boot (0 Stock writes)"
-assert_contains "$(cat "$P4_CONFIRM_CARRIER_LOG")" "--extra-cmdline mzd_boot.confirm_install=1" "Phase 4 Path A: existing mmcblk0p3 passes mzd_boot.confirm_install=1"
-if ! grep -Fq "path-a-swap" "$P4_A2_LOG"; then
-    pass "Phase 4 Path A: never runs option-a2-ffx00 path-a-swap inside live Stock"
-else
-    fail "Phase 4 Path A: unexpectedly ran option-a2-ffx00 path-a-swap inside Stock!"
-fi
 
 # 9c-11: MZD_RECOVERY/ Stock automatic resume detection (both scratch-only Uninstall resume & Install resume + /ping progress!)
 P4_REC_USB="$TMP_ROOT/p4-recovery-only-usb"
@@ -2148,7 +2087,8 @@ assert_contains "$OUT_P4_RES_UN" "OEM_PROMPT_DONE: action=resume op=uninstall st
 assert_contains "$(cat "$P4_A2_LOG")" "A2: path-a-uninstall --target $P4_MOCK_FFX00 --mbr-dev $P4_MBR_IMG" "Phase 4 Resume: invokes option-a2-ffx00 path-a-uninstall"
 assert_eq "$(wc -l < "$P4_REBOOT_LOG" | tr -d ' \t\r\n')" "1" "Phase 4 Resume: triggers single reboot after uninstall resume"
 
-# Interrupted install journal on OS USB -> resumes path-a-install cleanly!
+# Interrupted install journal on a non-Two-Stage USB stick fails closed (legacy Split-TOOB inline
+# path-a-install is permanently retired; Two-Stage install resume is tested in 9d-3 below).
 mkdir -p "$P4_USB/MZD_RECOVERY"
 cat > "$P4_USB/MZD_RECOVERY/journal.toml" << 'EOF'
 schema = 1
@@ -2158,6 +2098,7 @@ os_name = "Greenlight 0.5.0"
 EOF
 : > "$P4_A2_LOG"
 : > "$P4_REBOOT_LOG"
+P4_RES_IN_RC=0
 OUT_P4_RES_IN=$(
     MZD_USB_LOCK_DIR="$TMP_ROOT/p4-lock-res-in" \
     MZD_USB_RUN_STAMP="$TMP_ROOT/p4-stamp-res-in" \
@@ -2172,11 +2113,11 @@ OUT_P4_RES_IN=$(
     MZD_OEM_P1_DIR="$P4_P1_DIR" \
     MZD_OEM_P3_DIR="$P4_P3_DIR" \
     MZD_USB_REBOOT_CMD="$P4_MOCK_REBOOT" \
-    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E"
-)
-assert_contains "$OUT_P4_RES_IN" "OEM_RECOVERY_DETECTED: op=install stage=install_mbr_patched" "Phase 4 Resume: auto-detects interrupted install journal"
-assert_contains "$OUT_P4_RES_IN" "OEM_PROMPT_DONE: action=resume op=install status=ok" "Phase 4 Resume: completes interrupted install via path-a-install"
-assert_contains "$(cat "$P4_A2_LOG")" "A2: path-a-install --target $P4_MOCK_FFX00" "Phase 4 Resume: install resume invokes path-a-install"
+    sh "$P4_USB/mzd-bootstrap/run.sh" --root "$P4_ROOT_E2E" 2>&1
+) || P4_RES_IN_RC=$?
+assert_eq "$([ "$P4_RES_IN_RC" -ne 0 ] && echo 1 || echo 0)" "1" "Phase 4 Resume: non-Two-Stage install resume fails closed (Split-TOOB retired)"
+assert_contains "$OUT_P4_RES_IN" "OEM_RESUME_ABORT: two_stage_payloads_required" "Phase 4 Resume: non-Two-Stage install resume emits explicit two_stage_payloads_required abort"
+assert_eq "$(wc -l < "$P4_A2_LOG" | tr -d ' \t\r\n')" "0" "Phase 4 Resume: non-Two-Stage install resume never invokes retired option-a2-ffx00 path-a-install"
 
 # Completed journal (`stage = "completed"`) is ignored cleanly (enters normal USB menu, not resume)!
 cat > "$P4_USB/MZD_RECOVERY/journal.toml" << 'EOF'
@@ -2259,101 +2200,21 @@ else
     fail "Phase 4 Try (P1-1): rc=$TRY_FAIL_RC saw_rebooting=$([ -e "$P4_TRY_FAIL_MARKER" ] && echo yes || echo no)"
 fi
 
-# #37 PR-4: Legacy 2-hop Linux 7 <-> Stock 3.0.35 `pending-pid1.env` juggling is permanently
-# retired (Direct Stage 2 Resume is tested in 9d-3 below). Verify zero stale references remain
-# AND verify `stage_file_reuse_if_matching` reuses matching `stock-ffx00.bin` in place (same inode)
-# and atomically re-stages when 1 byte is corrupted (same size, mismatched SHA-256)!
+# Legacy 2-hop Linux 7 <-> Stock 3.0.35 juggling & Split-TOOB confirm/inline-install are
+# permanently retired (Direct Stage 2 Install & Resume are verified in 9c-6 & 9d-1..3).
 if ! grep -Fq 'stage_pid1_helper_handoff_and_kexec' "$OEM_SH" \
     && ! grep -Fq 'pending-pid1.env' "$OEM_SH" \
-    && ! grep -Fq 'OEM_PID1_HANDOFF_' "$OEM_SH"; then
-    pass "#37 PR-4: legacy stage_pid1_helper_handoff_and_kexec / pending-pid1.env juggling retired from mzd-oem-prompt.sh"
+    && ! grep -Fq 'OEM_PID1_HANDOFF_' "$OEM_SH" \
+    && ! grep -Fq 'stage_confirm_install_handoff_and_kexec' "$OEM_SH" \
+    && ! grep -Fq 'stage_file_reuse_if_matching' "$OEM_SH" \
+    && ! grep -Fq 'prepare_install_kernel_dtb' "$OEM_SH" \
+    && ! grep -Fq 'mzd_boot_initramfs' "$OEM_SH" \
+    && ! grep -Fq 'path-a-install' "$OEM_SH"; then
+    pass "Wave 9B-1: legacy Split-TOOB/Linux-7-confirm/pending-pid1 juggling permanently retired from mzd-oem-prompt.sh"
 else
-    fail "#37 PR-4: stale stage_pid1_helper_handoff_and_kexec / pending-pid1.env references remain in mzd-oem-prompt.sh"
+    fail "Wave 9B-1: stale Split-TOOB/Linux-7-confirm/pending-pid1 references remain in mzd-oem-prompt.sh"
 fi
-
-P4_REUSE_FFX="$TMP_ROOT/p4-reuse-ffx00.img"
-dd if=/dev/zero of="$P4_REUSE_FFX" bs=512 count=7784 2>/dev/null
-printf 'TOOB' | dd of="$P4_REUSE_FFX" bs=4 count=1 conv=notrunc 2>/dev/null
 rm -rf "$P4_USB/MZD_RECOVERY"
-cp -f "$P4_USB/mzd-carrier" "$TMP_ROOT/p4-carrier-reuse.bak"
-cat > "$P4_USB/mzd-carrier" << 'EOF'
-#!/bin/sh
-if [ "$1" = "verify" ] || [ "$1" = "boot" ]; then
-    exit 0
-fi
-exit 1
-EOF
-chmod +x "$P4_USB/mzd-carrier"
-
-OUT_P4_STAGE1=$(
-    MZD_OEM_MOCK_CHOICE=install \
-    MZD_OEM_MOCK_MOVING=0 \
-    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
-    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_REUSE_FFX" \
-    sh "$OEM_SH" \
-        --usb-dir "$P4_USB" \
-        --root "$P4_ROOT_E2E" \
-        --prompt-js "$OEM_JS" 2>&1
-)
-if command -v sha256sum >/dev/null 2>&1; then
-    P4_STOCK_SHA=$(sha256sum "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
-else
-    P4_STOCK_SHA=$(shasum -a 256 "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
-fi
-P4_STOCK_INO_PRE=$(ls -i "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
-
-OUT_P4_REUSE=$(
-    MZD_OEM_MOCK_CHOICE=install \
-    MZD_OEM_MOCK_MOVING=0 \
-    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
-    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_REUSE_FFX" \
-    sh "$OEM_SH" \
-        --usb-dir "$P4_USB" \
-        --root "$P4_ROOT_E2E" \
-        --prompt-js "$OEM_JS" 2>&1
-)
-P4_STOCK_INO_POST=$(ls -i "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
-if printf '%s\n' "$OUT_P4_REUSE" | grep -Fq "OEM_STAGE_REUSED: file=stock-ffx00.bin" \
-    && [ "$P4_STOCK_INO_PRE" = "$P4_STOCK_INO_POST" ]; then
-    pass "Wave 5 P1-1: stage_file_reuse_if_matching reuses matching stock-ffx00.bin in place (same inode, 0 cluster frees)"
-else
-    fail "Wave 5 P1-1: failed to reuse matching stock-ffx00.bin (ino=${P4_STOCK_INO_PRE}/${P4_STOCK_INO_POST})"
-fi
-
-# Corrupt 1 byte in staged stock-ffx00.bin (preserving exact byte size) -> MUST detect SHA-256 mismatch and re-stage!
-python3 -B - "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" << 'PY'
-import sys
-p = sys.argv[1]
-data = bytearray(open(p, "rb").read())
-data[-1] ^= 0xFF
-open(p, "wb").write(data)
-PY
-OUT_P4_CORRUPT=$(
-    MZD_OEM_MOCK_CHOICE=install \
-    MZD_OEM_MOCK_MOVING=0 \
-    MZD_OEM_REVERSE_GPIO="$P4_REV_FILE" \
-    MZD_OEM_VOLTAGE_FILE="$P4_VOLT_FILE" \
-    MZD_OEM_FFX00_TARGET="$P4_REUSE_FFX" \
-    sh "$OEM_SH" \
-        --usb-dir "$P4_USB" \
-        --root "$P4_ROOT_E2E" \
-        --prompt-js "$OEM_JS" 2>&1
-)
-mv -f "$TMP_ROOT/p4-carrier-reuse.bak" "$P4_USB/mzd-carrier"
-if command -v sha256sum >/dev/null 2>&1; then
-    P4_STOCK_SHA_FIXED=$(sha256sum "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
-else
-    P4_STOCK_SHA_FIXED=$(shasum -a 256 "$P4_USB/MZD_RECOVERY/stock-ffx00.bin" | awk '{print $1}')
-fi
-if ! printf '%s\n' "$OUT_P4_CORRUPT" | grep -Fq "OEM_STAGE_REUSED: file=stock-ffx00.bin" \
-    && [ "$P4_STOCK_SHA_FIXED" = "$P4_STOCK_SHA" ]; then
-    pass "Wave 5 P1-1: stage_file_reuse_if_matching detects 1-byte SHA-256 mismatch (same size) and atomically re-stages"
-else
-    fail "Wave 5 P1-1: did not re-stage corrupted stock-ffx00.bin (got=${P4_STOCK_SHA_FIXED} want=${P4_STOCK_SHA})"
-fi
-rm -rf "$P4_USB/MZD_RECOVERY" "$P4_USB/rootfs"
 
 # Live `/ping` streams `progress.json` cleanly when present
 printf '{"phase":"Backing up Mazda system","pct":42,"eta":"About 2 min remaining","multiMinute":true}\n' > "$P4_HTTP_WORK/progress.json"

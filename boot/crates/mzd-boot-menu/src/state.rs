@@ -290,17 +290,13 @@ pub struct UsbBundleInfo {
     pub dtb_sha256: String,
     pub initramfs_path: Option<PathBuf>,
     pub initramfs_sha256: Option<String>,
-    /// Optional slim standalone `mzd-boot` initramfs (`zImage + dtb + mzd_boot_initramfs <= 17.808 MiB`)
-    /// flashed into `/dev/ffx00` during Path A installs when `initramfs` is a larger Live-USB `Try` payload.
-    pub mzd_boot_initramfs_path: Option<PathBuf>,
-    pub mzd_boot_initramfs_sha256: Option<String>,
     /// Optional verified `#37 + #38` Two-Stage bootloader payloads (`stage1_bin` + `stage2_overlay`).
     pub two_stage: Option<TwoStageBundleInfo>,
     /// Optional precomputed SHA-256 of `rootfs.tar` from `cmu-boot.toml` / `SHA256SUMS`.
     pub rootfs_tar_sha256: Option<String>,
     pub cmdline: Option<String>,
     /// Deterministic SHA-256 of the standalone `mzd-boot` payload bundled on this USB stick
-    /// (Stage 1 `MZD1` SHA-256 for Two-Stage bundles, or `MZD_BOOT_SPLIT_V1` for legacy bundles).
+    /// (Stage 1 `MZD1` SHA-256 for Two-Stage bundles).
     pub bundled_mzd_boot_sha256: Option<String>,
     /// Optional short ASCII version of the bundled `mzd-boot` (e.g. `"1.0.0"`).
     pub bundled_mzd_boot_version: Option<String>,
@@ -772,19 +768,18 @@ pub struct MenuState {
     pub version: String,
     pub installed_name: String,
     pub installed_version: Option<String>,
-    /// Recorded SHA-256 (`MZD_BOOT_SPLIT_V1`) of currently installed `/dev/ffx00` `mzd-boot`
-    /// from `boot-state.toml` (`None` on first-time install or legacy non-`p3` setups).
+    /// Recorded SHA-256 (Stage 1 `MZD1`) of currently installed `/dev/ffx00` `mzd-boot`
+    /// (`None` on first-time install).
     pub installed_mzd_boot_sha256: Option<String>,
-    /// True when no custom OS is installed yet (first-time install shows `Install <Name>?` +
-    /// `Cancel` / `Install <Name> <Ver>`, writing both `mzd-boot` and `mmcblk0p3`).
+    /// True when no custom OS is installed yet (first-time install shows `<Name> <Ver>` +
+    /// `Exit`/`Cancel` / `Install`, writing Stage 1, Stage 2 `p3`, and OS data `p4`).
     pub is_first_time_install: bool,
     /// True when a direct-entry confirm screen (`ReturnScreen::ExitToCaller`) was launched from
-    /// Stock Mazda Connect (`mzd_boot.confirm_install=1`) so `Cancel`/`Back` returns straight to
-    /// Stock Mazda Connect even when Path A `mmcblk0p3` is already installed.
+    /// Stock Mazda Connect (`mzd_boot.confirm_install=1`) so `Exit`/`Back` returns straight to
+    /// Stock Mazda Connect even when Two-Stage `p3`/`p4` is already installed.
     pub cancel_exits_to_stock: bool,
     pub default_os: DefaultOsChoice,
-    /// Require a writable `>= 3 GiB` USB/SD scratch drive on `ConfirmUninstall` (true for Path A
-    /// `mmcblk0p3` installs; false for legacy Split-TOOB installs without `mmcblk0p3`).
+    /// Require a writable `>= 3 GiB` USB/SD scratch drive on `ConfirmUninstall`.
     pub require_scratch_for_uninstall: bool,
     pub scratch_media: Option<ScratchMedia>,
     /// Specific amber guidance when an inserted SD card is unsuitable (exFAT / NTFS / <3 GB / RO).
@@ -1590,8 +1585,6 @@ mod tests {
             dtb_sha256: "22".repeat(32),
             initramfs_path: Some(PathBuf::from("/mnt/usb/boot/initramfs.cpio.zst")),
             initramfs_sha256: Some("11".repeat(32)),
-            mzd_boot_initramfs_path: None,
-            mzd_boot_initramfs_sha256: None,
             two_stage: None,
             rootfs_tar_sha256: None,
             cmdline: None,

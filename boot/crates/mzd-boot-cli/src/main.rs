@@ -7,17 +7,13 @@
 #![forbid(unsafe_code)]
 
 use mzd_boot_kexec::kexec::{
-    compute_mzd_boot_payload_sha256_bytes, ensure_internal_fastboot_cmdline, execute_kexec_plan,
-    native_kexec_transport, plan_stock_kexec_from_toob_file, run_live_usb_override,
-    verify_os_bundle, KexecPlan, LiveUsbOptions, LiveUsbOutcome, VerifiedBundleReport,
-    DEFAULT_STOCK_TOOB_PATH,
+    execute_kexec_plan, native_kexec_transport, plan_stock_kexec_from_toob_file,
+    run_live_usb_override, verify_os_bundle, KexecPlan, LiveUsbOptions, LiveUsbOutcome,
+    VerifiedBundleReport, DEFAULT_STOCK_TOOB_PATH,
 };
-use mzd_boot_kexec::sha256::Sha256;
 use mzd_boot_kexec::toob::{
-    parse_mbr_sector0, read_regular_bounded, read_ro_prefix_exact, verify_bootloader_preflight_ro,
-    TOOB_SECTOR_SIZE,
+    parse_mbr_sector0, read_ro_prefix_exact, verify_bootloader_preflight_ro, TOOB_SECTOR_SIZE,
 };
-use mzd_boot_kexec::zimage::splice_zimage_with_dtb;
 use mzd_boot_layout::boot_state::{
     load_boot_state, save_boot_state_atomic, BootSelection, DefaultOs, SlotBootMode,
 };
@@ -25,9 +21,11 @@ use mzd_boot_layout::mzb1::{Mzb1Arbitration, Mzb1NextAction};
 use mzd_boot_layout::mzb1_io::{
     read_mzb1_from_boot1, update_mzb1_atomic_on_boot1, DEFAULT_BOOT1_DEV,
 };
+use mzd_boot_layout::two_stage_mbr::{
+    plan_two_stage_factory_revert, plan_two_stage_install, TwoStageInstallPlan, TwoStageRevertPlan,
+};
 use mzd_boot_layout::{
-    plan_factory_revert, plan_install, FactoryMbrLayout, InstallPlan, RegionProfile, RevertPlan,
-    ShrinkPolicy, HARDWARE_EMMC_TOTAL_SECTORS, MIB, SECTOR_SIZE,
+    FactoryMbrLayout, RegionProfile, ShrinkPolicy, HARDWARE_EMMC_TOTAL_SECTORS, MIB, SECTOR_SIZE,
 };
 use mzd_boot_menu::hw_linux::{
     check_early_boot_trigger, remount_p3_mountpoint, run_hosted_usb_prompt, run_standalone_menu,
@@ -120,21 +118,24 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn format_plan_json(label: &str, plan: &InstallPlan) -> String {
+fn format_plan_json(label: &str, plan: &TwoStageInstallPlan) -> String {
     let orig_p1_mib = plan.factory.p1.size_mib(SECTOR_SIZE).unwrap_or(0);
     let new_p1_mib = plan.installed.p1.size_mib(SECTOR_SIZE).unwrap_or(0);
     let p2_mib = plan.installed.p2.size_mib(SECTOR_SIZE).unwrap_or(0);
     let p3_mib = plan.installed.p3.size_mib(SECTOR_SIZE).unwrap_or(0);
+    let p4_mib = plan.installed.p4.size_mib(SECTOR_SIZE).unwrap_or(0);
     format!(
         "{{\n\
          \x20 \"mode\": \"dry_run\",\n\
+         \x20 \"layout\": \"two_stage_4part\",\n\
          \x20 \"profile\": \"{label}\",\n\
          \x20 \"used_p1_bytes\": {},\n\
          \x20 \"required_p1_bytes\": {},\n\
          \x20 \"factory_p1\": {{\"start_sector\": {}, \"sectors\": {}, \"mib\": {}}},\n\
          \x20 \"shrunk_p1\": {{\"start_sector\": {}, \"sectors\": {}, \"mib\": {}, \"headroom_mib\": {}}},\n\
          \x20 \"preserved_p2\": {{\"start_sector\": {}, \"sectors\": {}, \"mib\": {}, \"untouched\": true}},\n\
-         \x20 \"carved_p3\": {{\"start_sector\": {}, \"sectors\": {}, \"mib\": {}, \"type\": \"0x83\"}},\n\
+         \x20 \"carved_p3\": {{\"start_sector\": {}, \"sectors\": {}, \"mib\": {}, \"type\": \"0x83\", \"role\": \"stage2_ro\"}},\n\
+         \x20 \"carved_p4\": {{\"start_sector\": {}, \"sectors\": {}, \"mib\": {}, \"type\": \"0x83\", \"role\": \"os_sandbox\"}},\n\
          \x20 \"slots\": {{\"usable_mib\": {}, \"slot_a_mib\": {}, \"slot_b_mib\": {}, \"persist_mib\": {}, \"ext4_overhead_mib\": {}, \"slack_mib\": {}}}\n\
          }}",
         plan.used_p1_bytes,
@@ -152,6 +153,9 @@ fn format_plan_json(label: &str, plan: &InstallPlan) -> String {
         plan.installed.p3.start_sector,
         plan.installed.p3.sector_count,
         p3_mib,
+        plan.installed.p4.start_sector,
+        plan.installed.p4.sector_count,
+        p4_mib,
         plan.slot_budget.usable_mib,
         plan.slot_budget.slot_a_mib,
         plan.slot_budget.slot_b_mib,
@@ -161,20 +165,22 @@ fn format_plan_json(label: &str, plan: &InstallPlan) -> String {
     )
 }
 
-fn format_plan_human(label: &str, plan: &InstallPlan) -> String {
+fn format_plan_human(label: &str, plan: &TwoStageInstallPlan) -> String {
     let orig_p1_mib = plan.factory.p1.size_mib(SECTOR_SIZE).unwrap_or(0);
     let new_p1_mib = plan.installed.p1.size_mib(SECTOR_SIZE).unwrap_or(0);
     let p2_mib = plan.installed.p2.size_mib(SECTOR_SIZE).unwrap_or(0);
     let p3_mib = plan.installed.p3.size_mib(SECTOR_SIZE).unwrap_or(0);
+    let p4_mib = plan.installed.p4.size_mib(SECTOR_SIZE).unwrap_or(0);
     format!(
-        "mzd-boot DRY-RUN PLAN (profile={label}, ZERO writes performed)\n\
-         -------------------------------------------------------------\n\
+        "mzd-boot DRY-RUN PLAN (4-part Two-Stage, profile={label}, ZERO writes performed)\n\
+         --------------------------------------------------------------------------------\n\
          Factory mmcblk0p1 : start={:<9} sectors={:<9} ({orig_p1_mib} MiB)\n\
          Live p1 used      : {:.2} MiB ({} B)\n\
          Shrunk  mmcblk0p1 : start={:<9} sectors={:<9} ({new_p1_mib} MiB, +{} MiB RelFS headroom)\n\
          Untouched mmcblk0p2: start={:<9} sectors={:<9} ({p2_mib} MiB, BIT-IDENTICAL)\n\
-         Carved  mmcblk0p3 : start={:<9} sectors={:<9} ({p3_mib} MiB, ext4 0x83)\n\
-         A/B Slot Budget   : Slot A={} MiB | Slot B={} MiB | Persist={} MiB | ext4 overhead={} MiB",
+         Carved  mmcblk0p3 : start={:<9} sectors={:<9} ({p3_mib} MiB, Stage 2 RO ext4 0x83)\n\
+         Carved  mmcblk0p4 : start={:<9} sectors={:<9} ({p4_mib} MiB, OS sandbox ext4 0x83)\n\
+         p4 Slot Budget    : Slot A={} MiB | Slot B={} MiB | Persist={} MiB | ext4 overhead={} MiB",
         plan.factory.p1.start_sector,
         plan.factory.p1.sector_count,
         (plan.used_p1_bytes as f64) / (MIB as f64),
@@ -186,6 +192,8 @@ fn format_plan_human(label: &str, plan: &InstallPlan) -> String {
         plan.installed.p2.sector_count,
         plan.installed.p3.start_sector,
         plan.installed.p3.sector_count,
+        plan.installed.p4.start_sector,
+        plan.installed.p4.sector_count,
         plan.slot_budget.slot_a_mib,
         plan.slot_budget.slot_b_mib,
         plan.slot_budget.persist_mib,
@@ -193,25 +201,28 @@ fn format_plan_human(label: &str, plan: &InstallPlan) -> String {
     )
 }
 
-fn format_revert_output(label: &str, revert: &RevertPlan, json: bool) -> String {
+fn format_revert_output(label: &str, revert: &TwoStageRevertPlan, json: bool) -> String {
     let p1_mib = revert.restored.p1.size_mib(SECTOR_SIZE).unwrap_or(0);
     let p2_mib = revert.restored.p2.size_mib(SECTOR_SIZE).unwrap_or(0);
     if json {
         format!(
             "{{\n\
              \x20 \"mode\": \"dry_run_verify_revert\",\n\
+             \x20 \"layout\": \"two_stage_4part\",\n\
              \x20 \"profile\": \"{label}\",\n\
              \x20 \"factory_mbr_bit_exact\": true,\n\
              \x20 \"restored_p1_mib\": {p1_mib},\n\
              \x20 \"preserved_p2_mib\": {p2_mib},\n\
-             \x20 \"reclaimed_p3_sectors\": {}\n\
+             \x20 \"reclaimed_p3_sectors\": {},\n\
+             \x20 \"reclaimed_p4_sectors\": {}\n\
              }}",
-            revert.reclaimed_p3_sectors
+            revert.reclaimed_p3_sectors, revert.reclaimed_p4_sectors,
         )
     } else {
         format!(
-            "REVERT_VERIFY_OK (profile={label}): factory MBR restored bit-for-bit (p1={p1_mib} MiB, p2={p2_mib} MiB untouched, removed p3={} sectors)",
-            revert.reclaimed_p3_sectors
+            "REVERT_VERIFY_OK (profile={label}): factory MBR restored bit-for-bit (p1={p1_mib} MiB, p2={p2_mib} MiB untouched, removed p3={} + p4={} sectors)",
+            revert.reclaimed_p3_sectors,
+            revert.reclaimed_p4_sectors,
         )
     }
 }
@@ -314,8 +325,8 @@ fn run_plan_or_revert(subcmd: &str, args: &[String]) -> Result<CmdResult, String
                 p1_mib_override = Some(parse_u64_flag("--p1-mib", args.get(i + 1))?);
                 i += 2;
             }
-            "--min-p3-mib" => {
-                min_p3_mib_override = Some(parse_u64_flag("--min-p3-mib", args.get(i + 1))?);
+            "--min-p3-mib" | "--min-p4-mib" => {
+                min_p3_mib_override = Some(parse_u64_flag(&args[i], args.get(i + 1))?);
                 i += 2;
             }
             "--json" => {
@@ -348,9 +359,10 @@ fn run_plan_or_revert(subcmd: &str, args: &[String]) -> Result<CmdResult, String
         ),
     };
 
-    let plan = plan_install(&factory, used_bytes, &policy).map_err(|e| e.to_string())?;
+    let plan = plan_two_stage_install(&factory, used_bytes, &policy).map_err(|e| e.to_string())?;
     let out = if subcmd == "verify-revert" {
-        let revert = plan_factory_revert(&factory, &plan.installed).map_err(|e| e.to_string())?;
+        let revert =
+            plan_two_stage_factory_revert(&factory, &plan.installed).map_err(|e| e.to_string())?;
         format_revert_output(&label, &revert, json)
     } else if json {
         format_plan_json(&label, &plan)
@@ -650,17 +662,6 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
             ),
             _ => "null".to_string(),
         };
-        let mzd_boot_initramfs_json = match (
-            &report.mzd_boot_initramfs_path,
-            report.mzd_boot_initramfs_bytes,
-            &report.mzd_boot_initramfs_sha256,
-        ) {
-            (Some(p), Some(bytes), Some(sha)) => format!(
-                "{{\"path\": \"{}\", \"bytes\": {bytes}, \"sha256\": \"{sha}\"}}",
-                json_escape(&p.display().to_string())
-            ),
-            _ => "null".to_string(),
-        };
         let dtb_bootargs_json = match &report.dtb_bootargs {
             Some(s) => format!("\"{}\"", json_escape(s)),
             None => "null".to_string(),
@@ -733,7 +734,6 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
              \x20 \"kernel\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}},\n\
              \x20 \"dtb\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\", \"bootargs\": {dtb_bootargs_json}}},\n\
              \x20 \"initramfs\": {initramfs_json},\n\
-             \x20 \"mzd_boot_initramfs\": {mzd_boot_initramfs_json},\n\
              \x20 \"stage1_bin\": {stage1_bin_json},\n\
              \x20 \"stage2_overlay\": {stage2_overlay_json},\n\
              \x20 \"slot_initramfs\": {slot_initramfs_json},\n\
@@ -796,16 +796,6 @@ fn format_bundle_report(report: &VerifiedBundleReport, json: bool) -> String {
             ));
         } else {
             lines.push("  initramfs : none (kernel-embedded or omitted)".to_string());
-        }
-        if let (Some(p), Some(bytes), Some(sha)) = (
-            &report.mzd_boot_initramfs_path,
-            report.mzd_boot_initramfs_bytes,
-            &report.mzd_boot_initramfs_sha256,
-        ) {
-            lines.push(format!(
-                "  mzd_boot  : {} ({bytes} B, sha256={sha})",
-                p.display()
-            ));
         }
         if let (Some(p), Some(bytes), Some(sha)) = (
             &report.stage1_bin_path,
@@ -1420,11 +1410,10 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             .unwrap_or(DefaultOsChoice::Custom)
     });
     let initial_scratch = scratch_ready_override.unwrap_or(None);
-    // Option 2A 3 GB USB/SD scratch gate applies strictly to Path A `mmcblk0p3` installs;
-    // legacy non-`p3` Split-TOOB installs keep Zero-USB uninstall unlocked seamlessly!
+    // Option 2A 3 GB USB/SD scratch gate applies to Two-Stage 4-partition installs (`mmcblk0p4`).
     let require_scratch_for_uninstall = !no_scratch_gate
         && (boot_state_path.is_some()
-            || Path::new("/dev/mmcblk0p3").exists()
+            || Path::new("/dev/mmcblk0p4").exists()
             || scratch_ready_override.is_some()
             || dump_png.is_some());
     let stock_toob = resolve_stock_toob_default(&stock_toob);
@@ -1446,8 +1435,6 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             dtb_sha256: "22".repeat(32),
             initramfs_path: None,
             initramfs_sha256: None,
-            mzd_boot_initramfs_path: None,
-            mzd_boot_initramfs_sha256: None,
             two_stage: None,
             rootfs_tar_sha256: None,
             cmdline: None,
@@ -1583,7 +1570,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         )));
     }
 
-    let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
+    let path_a_p4_present = Path::new("/dev/mmcblk0p4").exists();
     let cmdline_raw = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let is_live_usb = cmdline_raw
         .split_whitespace()
@@ -1592,7 +1579,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         .split_whitespace()
         .any(|t| t == "mzd_boot.confirm_install=1");
     let is_first_time_install = first_install_override
-        || (!path_a_p3_present
+        || (!path_a_p4_present
             && loaded_boot_state.is_none()
             && (is_live_usb
                 || is_confirm_install_cmdline
@@ -1662,7 +1649,6 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             }
         })?;
         let action = outcome.action.clone();
-        let outcome_usb_dev = outcome.usb_dev.clone();
         let effective_stock_toob = outcome
             .recovered_stock_toob
             .as_deref()
@@ -1672,61 +1658,12 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
         let res = execute_standalone_menu_action(
             action.clone(),
             &installed_base_name,
-            boot_state_path.as_deref(),
             &effective_stock_toob,
             &carrier_bin,
             &option_a2_bin,
             outcome.scratch_dev.as_deref(),
-            outcome_usb_dev.as_deref(),
         );
         match res {
-            Ok(cmd_res) if cmd_res.output == "MENU_ACTION: install_usb_path_a_swap" => {
-                // Drop `outcome` FIRST so USB is cleanly unmounted & DRM master is released before
-                // presenting `"Install Complete — Remove the USB drive, then press OK to restart."`!
-                drop(outcome);
-                let mut done_state =
-                    MenuState::new_complete(version_badge(), CompleteKind::Install, false);
-                let done_cfg = StandaloneMenuConfig {
-                    drm_device: drm_device.clone(),
-                    probe_ms: 0,
-                    skip_hw_probe: true,
-                    initial_screen: InitialScreen::Menu,
-                    usb_settle_ms: 0,
-                    stock_toob_fallback_dst: None,
-                    bench_stdin,
-                    watch_removed_dev: outcome_usb_dev,
-                    skip_initial_screen_override: true,
-                    ..StandaloneMenuConfig::default()
-                };
-                match run_standalone_menu(&mut done_state, &done_cfg, |_| Ok(())) {
-                    Ok(done_outcome) => match resolve_post_swap_complete_step(&done_outcome.action)
-                    {
-                        PostSwapCompleteStep::Restart => {
-                            return execute_standalone_menu_action(
-                                MenuAction::Restart,
-                                &installed_base_name,
-                                boot_state_path.as_deref(),
-                                &effective_stock_toob,
-                                &carrier_bin,
-                                &option_a2_bin,
-                                None,
-                                None,
-                            );
-                        }
-                        PostSwapCompleteStep::Preempted => {
-                            return Ok(CmdResult {
-                                code: ExitCode::from(12),
-                                output: "MENU_ACTION: preempted".to_string(),
-                            });
-                        }
-                        PostSwapCompleteStep::ReturnSwapOk => return Ok(cmd_res),
-                    },
-                    Err(done_err) => {
-                        eprintln!("MZD_BOOT_COMPLETE_SCREEN_WARN: {done_err}");
-                        return Ok(cmd_res);
-                    }
-                }
-            }
             Ok(cmd_res) => return Ok(cmd_res),
             Err(err_msg) => {
                 eprintln!("MZD_BOOT_ACTION_ERROR: {err_msg}");
@@ -1748,453 +1685,37 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PostSwapCompleteStep {
-    Restart,
-    Preempted,
-    ReturnSwapOk,
-}
-
-fn resolve_post_swap_complete_step(done_action: &MenuAction) -> PostSwapCompleteStep {
-    match done_action {
-        MenuAction::Restart => PostSwapCompleteStep::Restart,
-        MenuAction::Preempted => PostSwapCompleteStep::Preempted,
-        _ => PostSwapCompleteStep::ReturnSwapOk,
-    }
-}
-
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-struct StagedInstallBundle {
-    kernel_guard: TempFileGuard,
-    kernel_sha256: String,
-    initramfs: Option<(PathBuf, String)>,
-    mzd_boot_payload_sha256: Option<String>,
-    os_id: Option<String>,
-    os_name: String,
-    os_version: Option<String>,
-    rootfs_tar_sha256: Option<String>,
-    cmdline: String,
-}
-
-/// Bounded read caps matching `mzd-boot-kexec` & `mzd-carrier` flash-helper limits.
-const MAX_INSTALL_KERNEL_BYTES: u64 = 18 * 1024 * 1024;
-const MAX_INSTALL_DTB_BYTES: u64 = 1024 * 1024;
-const MAX_INSTALL_INITRAMFS_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Re-verify a USB OS bundle right before flashing (eliminating TOCTOU swap/tamper), splice
-/// `zImage + DTB` cleanly for Mazda IBC Split-TOOB `type=0`, and stage the spliced kernel into
-/// `stage_dir` with its exact SHA-256 digest.
-fn stage_spliced_install_kernel(
-    usb: &UsbBundleInfo,
-    stage_dir: &Path,
-) -> Result<StagedInstallBundle, String> {
-    let rep = verify_os_bundle(&usb.bundle_dir)
-        .map_err(|e| format!("re-verify USB bundle before install: {e}"))?;
-    if rep.kernel_sha256 != usb.kernel_sha256 {
-        return Err(
-            "USB bundle kernel SHA-256 changed since menu opened (refusing install)".to_string(),
-        );
-    }
-    if rep.dtb_sha256 != usb.dtb_sha256 {
-        return Err(
-            "USB bundle DTB SHA-256 changed since menu opened (refusing install)".to_string(),
-        );
-    }
-    let rep_ir_sha = rep.initramfs_sha256.clone();
-    if rep_ir_sha != usb.initramfs_sha256 {
-        return Err(
-            "USB bundle initramfs SHA-256 changed since menu opened (refusing install)".to_string(),
-        );
-    }
-    let rep_mb_ir_sha = rep.mzd_boot_initramfs_sha256.clone();
-    if rep_mb_ir_sha != usb.mzd_boot_initramfs_sha256 {
-        return Err(
-            "USB bundle mzd_boot_initramfs SHA-256 changed since menu opened (refusing install)"
-                .to_string(),
-        );
-    }
-
-    let kernel_path = usb.bundle_dir.join(&rep.kernel_path);
-    let dtb_path = usb.bundle_dir.join(&rep.dtb_path);
-    let kernel_bytes = read_regular_bounded(&kernel_path, MAX_INSTALL_KERNEL_BYTES)
-        .map_err(|e| format!("read verified USB kernel {}: {e}", kernel_path.display()))?;
-    let dtb_bytes = read_regular_bounded(&dtb_path, MAX_INSTALL_DTB_BYTES)
-        .map_err(|e| format!("read verified USB DTB {}: {e}", dtb_path.display()))?;
-    // Re-check exact hashes on the bytes we just read before splicing.
-    if Sha256::hash_bytes(&kernel_bytes).to_string() != usb.kernel_sha256 {
-        return Err("USB kernel bytes changed during read (refusing install)".to_string());
-    }
-    if Sha256::hash_bytes(&dtb_bytes).to_string() != usb.dtb_sha256 {
-        return Err("USB DTB bytes changed during read (refusing install)".to_string());
-    }
-
-    let prepared = splice_zimage_with_dtb(&kernel_bytes, &dtb_bytes)
-        .map_err(|e| format!("splice USB zImage+DTB for Split-TOOB install: {e}"))?;
-    let spliced_sha = Sha256::hash_bytes(&prepared.bytes).to_string();
-
-    fs::create_dir_all(stage_dir)
-        .map_err(|e| format!("create install stage dir {}: {e}", stage_dir.display()))?;
-    let staged_path = stage_dir.join(format!(
-        "mzd-boot-install-kernel-{}.dtb",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&staged_path);
-    {
-        use std::io::Write;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged_path)
-            .map_err(|e| {
-                format!(
-                    "create spliced install kernel {}: {e}",
-                    staged_path.display()
-                )
-            })?;
-        f.write_all(&prepared.bytes).map_err(|e| {
-            format!(
-                "write spliced install kernel {}: {e}",
-                staged_path.display()
-            )
-        })?;
-    }
-
-    let effective_cmdline = ensure_internal_fastboot_cmdline(rep.cmdline.as_deref());
-
-    // Prefer dedicated slim `mzd_boot_initramfs` (`<= 17.808 MiB` combined with zImage+DTB)
-    // for `/dev/ffx00` Path A installs & bootloader updates; fall back to `initramfs` when omitted.
-    let chosen_ir = match (rep.mzd_boot_initramfs_path, rep_mb_ir_sha) {
-        (Some(p), Some(sha)) => Some((p, sha)),
-        _ => match (rep.initramfs_path, rep_ir_sha) {
-            (Some(p), Some(sha)) => Some((p, sha)),
-            _ => None,
-        },
-    };
-    let (initramfs, mzd_boot_payload_sha256) = match chosen_ir {
-        Some((p, sha)) => {
-            let ir_path = usb.bundle_dir.join(p);
-            let ir_bytes =
-                read_regular_bounded(&ir_path, MAX_INSTALL_INITRAMFS_BYTES).map_err(|e| {
-                    format!(
-                        "read verified USB install initramfs {}: {e}",
-                        ir_path.display()
-                    )
-                })?;
-            if Sha256::hash_bytes(&ir_bytes).to_string() != sha {
-                return Err(
-                    "USB install initramfs bytes changed during read (refusing install)"
-                        .to_string(),
-                );
-            }
-            let mb_sha = compute_mzd_boot_payload_sha256_bytes(
-                &prepared.bytes,
-                &ir_bytes,
-                &effective_cmdline,
-            )
-            .to_hex();
-            (Some((ir_path, sha)), Some(mb_sha))
-        }
-        None => (None, None),
-    };
-
-    // P2-3: Preserve raw unformatted OS name and version separately for `boot-state.toml` parity.
-    let trimmed_name = rep.name.trim();
-    let raw_os_name = if trimmed_name.is_empty() {
-        "<unnamed>".to_string()
-    } else {
-        trimmed_name.to_string()
-    };
-    let raw_os_version = rep
-        .version
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-
-    Ok(StagedInstallBundle {
-        kernel_guard: TempFileGuard(staged_path),
-        kernel_sha256: spliced_sha,
-        initramfs,
-        mzd_boot_payload_sha256,
-        os_id: rep.id,
-        os_name: raw_os_name,
-        os_version: raw_os_version,
-        rootfs_tar_sha256: rep.rootfs_tar_sha256,
-        cmdline: effective_cmdline,
-    })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InstallUsbDispatch {
-    /// Existing Path A `mmcblk0p3` + USB `rootfs/`: thrash-free A/B slot swap on `p3`,
-    /// skipping `/dev/ffx00` completely when `update_mzd_boot == false` (P1-4).
-    PathASwap { update_mzd_boot: bool },
-    /// First-time Path A install (`mmcblk0p3` absent + USB `rootfs/` + initramfs):
-    /// Stock 3.0.35 PID-1 Flash-Helper `path-a-install`.
-    PathAFirstInstallPid1,
-    /// Legacy Split-TOOB single-image install (`rootfs/` absent).
-    LegacySplitToobUpdate,
-}
-
-fn plan_install_usb_dispatch(
-    path_a_p3_present: bool,
-    has_rootfs: bool,
-    has_initramfs: bool,
-    installed_mzd_boot_sha256: Option<&str>,
-    target_mzd_boot_sha256: Option<&str>,
-) -> InstallUsbDispatch {
-    if path_a_p3_present && has_rootfs {
-        let same_mzd_boot = match (installed_mzd_boot_sha256, target_mzd_boot_sha256) {
-            (Some(inst), Some(tgt)) => inst.eq_ignore_ascii_case(tgt),
-            _ => false,
-        };
-        InstallUsbDispatch::PathASwap {
-            update_mzd_boot: !same_mzd_boot && has_initramfs,
-        }
-    } else if !path_a_p3_present && has_rootfs && has_initramfs {
-        InstallUsbDispatch::PathAFirstInstallPid1
-    } else {
-        InstallUsbDispatch::LegacySplitToobUpdate
-    }
-}
-
-/// Ext4 mount/remount options for thrash-free `path-a-swap`: explicitly clear `MS_SYNCHRONOUS`
-/// (`async`) during extraction so A/B rootfs swap finishes in `< 10 s`, while `Drop` calls `sync`
-/// before restoring `ro,sync`.
-const P3_SWAP_REMOUNT_RW_OPTS: &str = "remount,rw,async,noatime,nodiratime";
-const P3_SWAP_MOUNT_RW_OPTS: &str = "rw,async,noatime,nodiratime,nosuid,nodev";
-const P3_SWAP_REMOUNT_RO_OPTS: &str = "remount,ro,sync,noatime,nodiratime";
-
-/// RAII guard mounting or remounting `/dev/mmcblk0p3` read-write strictly for thrash-free
-/// `option-a2-ffx00 path-a-swap`, unconditionally syncing and restoring strictly read-only state
-/// on drop.
-struct P3RwMountGuard {
-    dir: PathBuf,
-    unmount_on_drop: bool,
-}
-
-impl P3RwMountGuard {
-    fn acquire(boot_state_path: Option<&Path>) -> Result<Self, String> {
-        if let Some(bs_path) = boot_state_path {
-            if let Some(mnt) = bs_path.parent().and_then(|d| d.parent()) {
-                if bs_path.is_file() {
-                    if remount_p3_mountpoint(mnt, true, false).is_ok() {
-                        return Ok(Self {
-                            dir: mnt.to_path_buf(),
-                            unmount_on_drop: false,
-                        });
-                    }
-                    let st = Command::new("mount")
-                        .args(["-o", P3_SWAP_REMOUNT_RW_OPTS])
-                        .arg(mnt)
-                        .status()
-                        .map_err(|e| format!("remount {} rw: {e}", mnt.display()))?;
-                    if st.success() {
-                        return Ok(Self {
-                            dir: mnt.to_path_buf(),
-                            unmount_on_drop: false,
-                        });
-                    }
-                }
-            }
-        }
-        let mnt = PathBuf::from("/run/mzd-boot/p3-swap");
-        fs::create_dir_all(&mnt).map_err(|e| format!("create {}: {e}", mnt.display()))?;
-        let direct_ok = Command::new("mount")
-            .args(["-t", "ext4", "-o", P3_SWAP_MOUNT_RW_OPTS, "/dev/mmcblk0p3"])
-            .arg(&mnt)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !direct_ok {
-            let ro_ok = Command::new("mount")
-                .args([
-                    "-t",
-                    "ext4",
-                    "-o",
-                    "ro,noatime,nodiratime,nosuid,nodev",
-                    "/dev/mmcblk0p3",
-                ])
-                .arg(&mnt)
-                .status()
-                .is_ok_and(|s| s.success());
-            if !ro_ok {
-                return Err(format!(
-                    "mount /dev/mmcblk0p3 onto {} failed",
-                    mnt.display()
-                ));
-            }
-            let rw_ok = Command::new("mount")
-                .args(["-o", P3_SWAP_REMOUNT_RW_OPTS])
-                .arg(&mnt)
-                .status()
-                .is_ok_and(|s| s.success());
-            if !rw_ok {
-                let _ = Command::new("umount").arg(&mnt).status();
-                return Err(format!(
-                    "remount {} rw,async failed for path-a-swap",
-                    mnt.display()
-                ));
-            }
-        }
-        Ok(Self {
-            dir: mnt,
-            unmount_on_drop: true,
-        })
-    }
-}
-
-impl Drop for P3RwMountGuard {
-    fn drop(&mut self) {
-        sync_filesystems();
-        let _ = Command::new("sync").status();
-        if remount_p3_mountpoint(&self.dir, false, true).is_err() {
-            let _ = Command::new("mount")
-                .args(["-o", P3_SWAP_REMOUNT_RO_OPTS])
-                .arg(&self.dir)
-                .status();
-        }
-        if self.unmount_on_drop {
-            let _ = Command::new("umount").arg(&self.dir).status();
-        }
-    }
-}
-
 fn build_uninstall_carrier_args(
-    path_a_p3_present: bool,
     stock_toob: &Path,
     option_a2_bin: &Path,
     installed_name: &str,
     scratch_dev: Option<&Path>,
 ) -> Vec<String> {
-    if path_a_p3_present {
-        let mut args = vec![
-            "kexec-stock".to_string(),
-            "--ffx00-image".to_string(),
-            stock_toob.to_string_lossy().into_owned(),
-            "--flash-helper-action".to_string(),
-            "path-a-uninstall".to_string(),
-            "--option-a2-bin".to_string(),
-            option_a2_bin.to_string_lossy().into_owned(),
-            "--os-name".to_string(),
-            installed_name.to_string(),
-        ];
-        if let Some(dev) = scratch_dev {
-            args.push("--scratch-dev".to_string());
-            args.push(dev.to_string_lossy().into_owned());
-        }
-        args
-    } else {
-        vec![
-            "kexec-stock".to_string(),
-            "--ffx00-image".to_string(),
-            stock_toob.to_string_lossy().into_owned(),
-            "--flash-helper-action".to_string(),
-            "uninstall".to_string(),
-            "--restore-erased-fill".to_string(),
-            "--scrub-boot1".to_string(),
-            "--option-a2-bin".to_string(),
-            option_a2_bin.to_string_lossy().into_owned(),
-            "--os-name".to_string(),
-            installed_name.to_string(),
-        ]
+    let mut args = vec![
+        "kexec-stock".to_string(),
+        "--ffx00-image".to_string(),
+        stock_toob.to_string_lossy().into_owned(),
+        "--flash-helper-action".to_string(),
+        "path-a-uninstall".to_string(),
+        "--option-a2-bin".to_string(),
+        option_a2_bin.to_string_lossy().into_owned(),
+        "--os-name".to_string(),
+        installed_name.to_string(),
+    ];
+    if let Some(dev) = scratch_dev {
+        args.push("--scratch-dev".to_string());
+        args.push(dev.to_string_lossy().into_owned());
     }
+    args
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DetectedUsbRootfs {
-    rel: &'static str,
-    is_tar: bool,
-    expected_sha256: Option<String>,
-}
-
-fn lookup_sha256sums_entry(bundle_dir: &Path, target_rel: &str) -> Option<String> {
-    let sums_path = bundle_dir.join("SHA256SUMS");
-    let meta = fs::symlink_metadata(&sums_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 64 * 1024 {
-        return None;
-    }
-    let raw = fs::read_to_string(&sums_path).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let (Some(hex), Some(name)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let norm_name = name.trim_start_matches('*').trim_start_matches("./");
-        if norm_name == target_rel && hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Some(hex.to_ascii_lowercase());
-        }
-    }
-    None
-}
-
-fn resolve_option_a2_for_usb(default_bin: &Path, bundle_dir: &Path) -> PathBuf {
-    if matches!(fs::symlink_metadata(default_bin), Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file())
-    {
-        return default_bin.to_path_buf();
-    }
-    for rel in ["option-a2-ffx00", "boot/option-a2-ffx00"] {
-        let cand = bundle_dir.join(rel);
-        if matches!(fs::symlink_metadata(&cand), Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file())
-        {
-            return cand;
-        }
-    }
-    default_bin.to_path_buf()
-}
-
-fn detect_usb_rootfs(
-    bundle_dir: &Path,
-    manifest_rootfs_tar_sha256: Option<&str>,
-) -> Option<DetectedUsbRootfs> {
-    for rel in ["rootfs.tar", "boot/rootfs.tar"] {
-        let p = bundle_dir.join(rel);
-        if matches!(fs::symlink_metadata(&p), Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file())
-        {
-            return Some(DetectedUsbRootfs {
-                rel,
-                is_tar: true,
-                expected_sha256: manifest_rootfs_tar_sha256
-                    .map(ToString::to_string)
-                    .or_else(|| lookup_sha256sums_entry(bundle_dir, rel)),
-            });
-        }
-    }
-    for rel in ["rootfs", "boot/rootfs"] {
-        let p = bundle_dir.join(rel);
-        if matches!(fs::symlink_metadata(&p), Ok(m) if !m.file_type().is_symlink() && m.file_type().is_dir())
-        {
-            return Some(DetectedUsbRootfs {
-                rel,
-                is_tar: false,
-                expected_sha256: None,
-            });
-        }
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
 fn execute_standalone_menu_action(
     action: MenuAction,
     installed_name: &str,
-    boot_state_path: Option<&Path>,
     stock_toob: &Path,
     carrier_bin: &Path,
     option_a2_bin: &Path,
     scratch_dev: Option<&Path>,
-    usb_dev: Option<&Path>,
 ) -> Result<CmdResult, String> {
     match action {
         MenuAction::None
@@ -2226,7 +1747,7 @@ fn execute_standalone_menu_action(
         }
         MenuAction::BootStock => {
             if !stock_toob.is_file() {
-                if !Path::new("/dev/mmcblk0p3").exists() {
+                if !Path::new("/dev/mmcblk0p4").exists() {
                     // Bone-Stock USB handoff canceled without a cached Stock TOOB snapshot: a clean
                     // hardware reboot boots Bone-Stock Mazda Connect directly from `/dev/ffx00`.
                     let _ = Command::new("sync").status();
@@ -2242,7 +1763,7 @@ fn execute_standalone_menu_action(
                         return Ok(CmdResult::ok("MENU_ACTION: boot_stock_reboot".to_string()));
                     }
                 } else {
-                    // Path A car missing stock TOOB snapshot: return cleanly rather than trapping.
+                    // Two-Stage car missing stock TOOB snapshot: return cleanly rather than trapping.
                     return Ok(CmdResult::ok("MENU_ACTION: boot_installed".to_string()));
                 }
             }
@@ -2270,190 +1791,18 @@ fn execute_standalone_menu_action(
             }
             Ok(CmdResult::ok("MENU_ACTION: try_usb".to_string()))
         }
-        MenuAction::InstallUsb(usb) => {
-            let staged = stage_spliced_install_kernel(&usb, Path::new("/tmp"))?;
-            let effective_option_a2 = resolve_option_a2_for_usb(option_a2_bin, &usb.bundle_dir);
-            let option_a2_bin = effective_option_a2.as_path();
-            let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
-            let rootfs_found =
-                detect_usb_rootfs(&usb.bundle_dir, staged.rootfs_tar_sha256.as_deref());
-            let pre_installed_mb_sha = boot_state_path
-                .and_then(|p| load_boot_state(p).ok())
-                .and_then(|bs| bs.mzd_boot_sha256);
-            let dispatch = plan_install_usb_dispatch(
-                path_a_p3_present,
-                rootfs_found.is_some(),
-                staged.initramfs.is_some(),
-                pre_installed_mb_sha.as_deref(),
-                staged.mzd_boot_payload_sha256.as_deref(),
-            );
-
-            match dispatch {
-                InstallUsbDispatch::PathASwap { .. } => {
-                    // P1-4 + P2: Existing Path A `mmcblk0p3` + USB `rootfs.tar` / `rootfs/` -> thrash-free A/B swap!
-                    let rf = rootfs_found.ok_or_else(|| "missing rootfs source".to_string())?;
-                    let p3_guard = P3RwMountGuard::acquire(boot_state_path)?;
-                    let installed_mb_sha =
-                        load_boot_state(&p3_guard.dir.join("mzd-boot/boot-state.toml"))
-                            .ok()
-                            .and_then(|bs| bs.mzd_boot_sha256);
-                    let need_mb_update = matches!(
-                        plan_install_usb_dispatch(
-                            true,
-                            true,
-                            staged.initramfs.is_some(),
-                            installed_mb_sha.as_deref(),
-                            staged.mzd_boot_payload_sha256.as_deref(),
-                        ),
-                        InstallUsbDispatch::PathASwap {
-                            update_mzd_boot: true
-                        }
-                    );
-
-                    let mut swap_cmd = Command::new(option_a2_bin);
-                    swap_cmd.args([
-                        "path-a-swap",
-                        "--p3-dir",
-                        &p3_guard.dir.to_string_lossy(),
-                        if rf.is_tar {
-                            "--rootfs-tar"
-                        } else {
-                            "--rootfs-dir"
-                        },
-                        &usb.bundle_dir.join(rf.rel).to_string_lossy(),
-                        "--os-name",
-                        &staged.os_name,
-                        "--cmdline",
-                        &staged.cmdline,
-                    ]);
-                    if let (true, Some(ref rf_sha)) = (rf.is_tar, &rf.expected_sha256) {
-                        swap_cmd.args(["--rootfs-tar-sha256", rf_sha]);
-                    }
-                    if let Some(ref os_id) = staged.os_id {
-                        swap_cmd.args(["--os-id", os_id]);
-                    }
-                    if let Some(ref ver) = staged.os_version {
-                        swap_cmd.args(["--os-version", ver]);
-                    }
-                    let swap_status = swap_cmd.status().map_err(|e| {
-                        format!("spawn {} path-a-swap: {e}", option_a2_bin.display())
-                    })?;
-                    drop(p3_guard);
-                    if !swap_status.success() {
-                        return Err(format!(
-                            "option-a2-ffx00 path-a-swap failed with status {swap_status}"
-                        ));
-                    }
-                    if !need_mb_update {
-                        return Ok(CmdResult::ok(
-                            "MENU_ACTION: install_usb_path_a_swap".to_string(),
-                        ));
-                    }
-
-                    // Standalone `mzd-boot` payload changed -> atomically update `/dev/ffx00`
-                    // via Stock 3.0.35 PID-1 Flash-Helper and reboot cleanly into the new slot.
-                    let mut cmd = Command::new(carrier_bin);
-                    cmd.args([
-                        "kexec-stock",
-                        "--ffx00-image",
-                        &stock_toob.to_string_lossy(),
-                        "--flash-helper-action",
-                        "update",
-                        "--option-a2-bin",
-                        &option_a2_bin.to_string_lossy(),
-                        "--os-name",
-                        &staged.os_name,
-                        "--kernel",
-                        &staged.kernel_guard.0.to_string_lossy(),
-                        "--expected-kernel-sha256",
-                        &staged.kernel_sha256,
-                        "--cmdline",
-                        &staged.cmdline,
-                    ]);
-                    if let Some((ref ir, ref ir_sha)) = staged.initramfs {
-                        cmd.args([
-                            "--initramfs",
-                            &ir.to_string_lossy(),
-                            "--expected-initramfs-sha256",
-                            ir_sha,
-                        ]);
-                    }
-                    let status = cmd
-                        .status()
-                        .map_err(|e| format!("spawn {}: {e}", carrier_bin.display()))?;
-                    if !status.success() {
-                        return Err(format!("carrier update kexec failed with status {status}"));
-                    }
-                    Ok(CmdResult::ok("MENU_ACTION: install_usb".to_string()))
-                }
-                InstallUsbDispatch::PathAFirstInstallPid1
-                | InstallUsbDispatch::LegacySplitToobUpdate => {
-                    let use_path_a_pid1 =
-                        matches!(dispatch, InstallUsbDispatch::PathAFirstInstallPid1);
-                    let mut cmd = Command::new(carrier_bin);
-                    cmd.args([
-                        "kexec-stock",
-                        "--ffx00-image",
-                        &stock_toob.to_string_lossy(),
-                        "--flash-helper-action",
-                        if use_path_a_pid1 {
-                            "path-a-install"
-                        } else {
-                            "update"
-                        },
-                        "--option-a2-bin",
-                        &option_a2_bin.to_string_lossy(),
-                        "--os-name",
-                        &staged.os_name,
-                        "--kernel",
-                        &staged.kernel_guard.0.to_string_lossy(),
-                        "--expected-kernel-sha256",
-                        &staged.kernel_sha256,
-                        "--cmdline",
-                        &staged.cmdline,
-                    ]);
-                    if use_path_a_pid1 {
-                        if let Some(ref os_id) = staged.os_id {
-                            cmd.args(["--os-id", os_id]);
-                        }
-                        if let Some(ref ver) = staged.os_version {
-                            cmd.args(["--os-version", ver]);
-                        }
-                        if let Some(ref rf) = rootfs_found {
-                            cmd.args(["--rootfs-rel", rf.rel]);
-                            if let (true, Some(ref rf_sha)) = (rf.is_tar, &rf.expected_sha256) {
-                                cmd.args(["--rootfs-sha256", rf_sha]);
-                            }
-                        }
-                        if let Some(dev) = usb_dev.or(scratch_dev) {
-                            cmd.args(["--scratch-dev", &dev.to_string_lossy()]);
-                        }
-                    }
-                    if let Some((ref ir, ref ir_sha)) = staged.initramfs {
-                        cmd.args([
-                            "--initramfs",
-                            &ir.to_string_lossy(),
-                            "--expected-initramfs-sha256",
-                            ir_sha,
-                        ]);
-                    }
-                    let status = cmd
-                        .status()
-                        .map_err(|e| format!("spawn {}: {e}", carrier_bin.display()))?;
-                    if !status.success() {
-                        return Err(format!("carrier update kexec failed with status {status}"));
-                    }
-                    Ok(CmdResult::ok("MENU_ACTION: install_usb".to_string()))
-                }
-            }
-        }
+        MenuAction::InstallUsb(_) => Err(
+            "Install and update run exclusively from Stage 2 mzd-boot (Boot Options -> Install)"
+                .to_string(),
+        ),
         MenuAction::UninstallStock => {
-            // P1-5: When Path A `mmcblk0p3` is present, route Option 2A Uninstall through Stock
-            // 3.0.35 PID-1 `path-a-uninstall` (passing verified `>= 3 GiB` USB/SD scratch dev)
-            // instead of legacy Split-TOOB-only `uninstall`!
-            let path_a_p3_present = Path::new("/dev/mmcblk0p3").exists();
+            if !Path::new("/dev/mmcblk0p4").exists() {
+                return Err(
+                    "Refusing restore: Two-Stage /dev/mmcblk0p4 not present (legacy Split-TOOB retired)"
+                        .to_string(),
+                );
+            }
             let args = build_uninstall_carrier_args(
-                path_a_p3_present,
                 stock_toob,
                 option_a2_bin,
                 installed_name,
@@ -2577,8 +1926,6 @@ fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
         dtb_sha256: report.dtb_sha256.to_string(),
         initramfs_path: report.initramfs_path.map(|p| dir.join(p)),
         initramfs_sha256: report.initramfs_sha256.map(|d| d.to_string()),
-        mzd_boot_initramfs_path: report.mzd_boot_initramfs_path.map(|p| dir.join(p)),
-        mzd_boot_initramfs_sha256: report.mzd_boot_initramfs_sha256,
         two_stage: match (
             report.stage1_bin_path,
             report.stage1_bin_sha256,
@@ -3724,48 +3071,6 @@ mod tests {
         ]))
         .is_err());
 
-        // stage_spliced_install_kernel splices plain zImage + DTB cleanly with exact SHA-256
-        // and rejects TOCTOU hash changes fail-closed!
-        let usb_info = UsbBundleInfo {
-            bundle_dir: dir.clone(),
-            id: None,
-            name: "Greenlight".to_string(),
-            version: Some("0.5.0".to_string()),
-            kernel_path: dir.join("boot/zImage"),
-            kernel_sha256: k_sha.to_string(),
-            dtb_path: dir.join("boot/cmu.dtb"),
-            dtb_sha256: d_sha.to_string(),
-            initramfs_path: None,
-            initramfs_sha256: None,
-            mzd_boot_initramfs_path: None,
-            mzd_boot_initramfs_sha256: None,
-            two_stage: None,
-            rootfs_tar_sha256: None,
-            cmdline: None,
-            bundled_mzd_boot_sha256: None,
-            bundled_mzd_boot_version: None,
-            install_tips: Vec::new(),
-        };
-        let stage_dir = dir.join("stage");
-        let staged =
-            stage_spliced_install_kernel(&usb_info, &stage_dir).expect("splice zImage+DTB");
-        let spliced_bytes = fs::read(&staged.kernel_guard.0).unwrap();
-        assert_eq!(spliced_bytes.len(), z.len() + dtb.len());
-        assert_eq!(&spliced_bytes[..z.len()], z.as_slice());
-        assert_eq!(&spliced_bytes[z.len()..], dtb.as_slice());
-        assert_eq!(
-            staged.kernel_sha256,
-            Sha256::hash_bytes(&spliced_bytes).to_string()
-        );
-        let staged_path_copy = staged.kernel_guard.0.clone();
-        drop(staged);
-        assert!(!staged_path_copy.exists());
-
-        // TOCTOU mismatch: expected kernel hash differs from on-disk bundle -> fail closed!
-        let mut stale_usb = usb_info;
-        stale_usb.kernel_sha256 = "00".repeat(32);
-        assert!(stage_spliced_install_kernel(&stale_usb, &stage_dir).is_err());
-
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3906,20 +3211,6 @@ mod tests {
             .output
             .contains(&format!("ROOTFS_TAR_SHA256={}", "c".repeat(64))));
 
-        // P1-1: Post-A/B-swap Complete screen action resolution dispatches Restart & Preempted!
-        assert_eq!(
-            resolve_post_swap_complete_step(&MenuAction::Restart),
-            PostSwapCompleteStep::Restart
-        );
-        assert_eq!(
-            resolve_post_swap_complete_step(&MenuAction::Preempted),
-            PostSwapCompleteStep::Preempted
-        );
-        assert_eq!(
-            resolve_post_swap_complete_step(&MenuAction::Dismiss),
-            PostSwapCompleteStep::ReturnSwapOk
-        );
-
         // 4. `settle` resets boot_attempts to 0 cleanly
         let settled = run(&s(&[
             "mzd-boot",
@@ -4005,121 +3296,22 @@ mod tests {
     }
 
     #[test]
-    fn p1_5_uninstall_carrier_args_route_path_a_vs_legacy_split_toob() {
+    fn uninstall_carrier_args_always_route_two_stage_path_a_uninstall() {
         let stock = Path::new("/run/mzd-boot/ffx00-stock.bin");
         let a2 = Path::new("/bin/option-a2-ffx00");
         let scratch = Path::new("/dev/sda1");
 
-        // Path A (`mmcblk0p3` present) -> `path-a-uninstall` + `--scratch-dev`
-        let pa = build_uninstall_carrier_args(true, stock, a2, "Greenlight 0.5.0", Some(scratch));
+        let pa = build_uninstall_carrier_args(stock, a2, "Greenlight 0.5.0", Some(scratch));
         assert!(pa
             .windows(2)
             .any(|w| w == ["--flash-helper-action", "path-a-uninstall"]));
         assert!(pa.windows(2).any(|w| w == ["--scratch-dev", "/dev/sda1"]));
         assert!(!pa.iter().any(|a| a == "--restore-erased-fill"));
-
-        // Legacy Split-TOOB (`mmcblk0p3` absent) -> `uninstall --restore-erased-fill --scrub-boot1`
-        let leg = build_uninstall_carrier_args(false, stock, a2, "Greenlight 0.4.0", None);
-        assert!(leg
-            .windows(2)
-            .any(|w| w == ["--flash-helper-action", "uninstall"]));
-        assert!(leg.iter().any(|a| a == "--restore-erased-fill"));
-        assert!(leg.iter().any(|a| a == "--scrub-boot1"));
     }
 
     #[test]
-    fn p1_2_and_p1_4_install_usb_dispatch_and_direct_ibc_cmdline() {
-        // P1-2 Trap B: internal /dev/ffx00 cmdline ALWAYS carries direct_ibc=1 and strips live flags
-        assert_eq!(ensure_internal_fastboot_cmdline(None), "mzd.direct_ibc=1");
-        assert_eq!(
-            ensure_internal_fastboot_cmdline(Some(
-                "console=ttymxc1,115200 mzd_boot.live_usb=1 mzd_boot.stock_pid1=1"
-            )),
-            "console=ttymxc1,115200 mzd.direct_ibc=1"
-        );
-        assert_eq!(
-            ensure_internal_fastboot_cmdline(Some("greenlight.direct_ibc=1 mzd.bench=1")),
-            "greenlight.direct_ibc=1 mzd.bench=1"
-        );
-
-        // P1-4: Existing Path A mmcblk0p3 + USB rootfs -> PathASwap (auto-skip /dev/ffx00 when identical,
-        // update via 3-step Stock-first ONLY when bundled mzd-boot SHA-256 differs!)
-        let sha_a = compute_mzd_boot_payload_sha256_bytes(b"k", b"ir", "mzd.direct_ibc=1").to_hex();
-        let sha_b =
-            compute_mzd_boot_payload_sha256_bytes(b"k2", b"ir", "mzd.direct_ibc=1").to_hex();
-        assert_eq!(
-            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_a)),
-            InstallUsbDispatch::PathASwap {
-                update_mzd_boot: false
-            }
-        );
-        // Different bundled mzd-boot SHA-256 triggers 3-step Stock-first overwrite automatically.
-        assert_eq!(
-            plan_install_usb_dispatch(true, true, true, Some(&sha_a), Some(&sha_b)),
-            InstallUsbDispatch::PathASwap {
-                update_mzd_boot: true
-            }
-        );
-        // First-time Path A install (p3 absent + rootfs + initramfs) -> PathAFirstInstallPid1
-        assert_eq!(
-            plan_install_usb_dispatch(false, true, true, None, Some(&sha_a)),
-            InstallUsbDispatch::PathAFirstInstallPid1
-        );
-        // Legacy Split-TOOB without rootfs -> LegacySplitToobUpdate
-        assert_eq!(
-            plan_install_usb_dispatch(false, false, true, None, Some(&sha_a)),
-            InstallUsbDispatch::LegacySplitToobUpdate
-        );
-    }
-
-    #[test]
-    fn detect_usb_rootfs_prefers_tar_and_reads_sha256sums_while_rejecting_symlinks() {
-        let dir = std::env::temp_dir().join(format!("mzd-cli-rftar-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("rootfs")).unwrap();
-        let d_only = detect_usb_rootfs(&dir, None).expect("dir rootfs");
-        assert_eq!(d_only.rel, "rootfs");
-        assert!(!d_only.is_tar);
-        assert!(d_only.expected_sha256.is_none());
-
-        // Adding rootfs.tar + SHA256SUMS prefers FAT32-safe rootfs.tar and picks up its digest!
-        let fake_sha = "a".repeat(64);
-        let manifest_sha = "b".repeat(64);
-        fs::write(dir.join("rootfs.tar"), b"USTAR-DATA").unwrap();
-        fs::write(dir.join("SHA256SUMS"), format!("{fake_sha}  rootfs.tar\n")).unwrap();
-        let t_pref = detect_usb_rootfs(&dir, None).expect("tar rootfs");
-        assert_eq!(t_pref.rel, "rootfs.tar");
-        assert!(t_pref.is_tar);
-        assert_eq!(t_pref.expected_sha256.as_deref(), Some(fake_sha.as_str()));
-        let t_manifest = detect_usb_rootfs(&dir, Some(&manifest_sha)).expect("tar manifest sha");
-        assert_eq!(
-            t_manifest.expected_sha256.as_deref(),
-            Some(manifest_sha.as_str())
-        );
-
-        // Symlinked rootfs.tar MUST be ignored (falls back to real directory).
-        fs::remove_file(dir.join("rootfs.tar")).unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("/etc/passwd", dir.join("rootfs.tar")).unwrap();
-            let fb = detect_usb_rootfs(&dir, None).expect("dir fallback");
-            assert_eq!(fb.rel, "rootfs");
-            assert!(!fb.is_tar);
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn stage_spliced_install_kernel_prefers_mzd_boot_initramfs_and_p3_swap_opts_are_async() {
-        // P2 swap speed invariant: RW mount/remount MUST use async (never `,sync`) while RO restore syncs.
-        assert!(P3_SWAP_REMOUNT_RW_OPTS.contains("async"));
-        assert!(!P3_SWAP_REMOUNT_RW_OPTS.contains(",sync"));
-        assert!(P3_SWAP_MOUNT_RW_OPTS.contains("async"));
-        assert!(!P3_SWAP_MOUNT_RW_OPTS.contains(",sync"));
-        assert!(P3_SWAP_REMOUNT_RO_OPTS.contains("ro"));
-
-        let dir = std::env::temp_dir().join(format!("mzd-cli-mb-ir-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+    fn cli_verify_bundle_rejects_retired_mzd_boot_initramfs_and_checks_menu_guards() {
+        let dir = mktemp("retired-mb-ir");
         fs::create_dir_all(dir.join("boot")).unwrap();
 
         let mut z = vec![0x5au8; 4096];
@@ -4127,24 +3319,9 @@ mod tests {
         z[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
         z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
         z[0x2c..0x30].copy_from_slice(&z_len.to_le_bytes());
-        let dtb = {
-            let mut b = vec![0u8; 64];
-            b[0..4].copy_from_slice(&0xd00d_feedu32.to_be_bytes());
-            b[4..8].copy_from_slice(&64u32.to_be_bytes());
-            b[8..12].copy_from_slice(&48u32.to_be_bytes());
-            b[12..16].copy_from_slice(&60u32.to_be_bytes());
-            b[16..20].copy_from_slice(&40u32.to_be_bytes());
-            b[20..24].copy_from_slice(&17u32.to_be_bytes());
-            b[24..28].copy_from_slice(&16u32.to_be_bytes());
-            b[32..36].copy_from_slice(&4u32.to_be_bytes());
-            b[36..40].copy_from_slice(&12u32.to_be_bytes());
-            b[48..52].copy_from_slice(&1u32.to_be_bytes());
-            b[52..56].copy_from_slice(&2u32.to_be_bytes());
-            b[56..60].copy_from_slice(&9u32.to_be_bytes());
-            b
-        };
-        let guest_ir = b"guest-live-usb-try-initramfs-large";
-        let mb_ir = b"slim-mzd-boot-initramfs";
+        let dtb = minimal_dtb();
+        let guest_ir = b"guest-live-usb-try-initramfs";
+        let mb_ir = b"retired-mzd-boot-initramfs";
 
         fs::write(dir.join("boot/zImage"), &z).unwrap();
         fs::write(dir.join("boot/cmu.dtb"), &dtb).unwrap();
@@ -4155,6 +3332,8 @@ mod tests {
         let d_sha = Sha256::hash_bytes(&dtb).to_hex();
         let g_sha = Sha256::hash_bytes(guest_ir).to_hex();
         let mb_sha = Sha256::hash_bytes(mb_ir).to_hex();
+
+        // Retired `mzd_boot_initramfs` manifest key MUST fail closed in verify-bundle!
         fs::write(
             dir.join("cmu-boot.toml"),
             format!(
@@ -4162,67 +3341,35 @@ mod tests {
             ),
         )
         .unwrap();
-
-        let usb_info = UsbBundleInfo {
-            bundle_dir: dir.clone(),
-            id: None,
-            name: "Greenlight".to_string(),
-            version: Some("0.5.0".to_string()),
-            kernel_path: dir.join("boot/zImage"),
-            kernel_sha256: k_sha,
-            dtb_path: dir.join("boot/cmu.dtb"),
-            dtb_sha256: d_sha,
-            initramfs_path: Some(dir.join("boot/guest-initramfs.cpio.zst")),
-            initramfs_sha256: Some(g_sha),
-            mzd_boot_initramfs_path: Some(dir.join("boot/mzd-boot-initramfs.cpio.zst")),
-            mzd_boot_initramfs_sha256: Some(mb_sha.clone()),
-            two_stage: None,
-            rootfs_tar_sha256: None,
-            cmdline: None,
-            bundled_mzd_boot_sha256: None,
-            bundled_mzd_boot_version: None,
-            install_tips: Vec::new(),
-        };
-        let stage_dir = dir.join("stage");
-        let staged =
-            stage_spliced_install_kernel(&usb_info, &stage_dir).expect("stage separate mb_ir");
-        let (ir_path, ir_sha) = staged.initramfs.as_ref().expect("install initramfs");
-        assert_eq!(ir_path, &dir.join("boot/mzd-boot-initramfs.cpio.zst"));
-        assert_eq!(ir_sha, &mb_sha);
-
-        // verify-bundle --json includes mzd_boot_initramfs object cleanly
-        let verify_res = run_verify_bundle(&[
+        let retired_err = run_verify_bundle(&[
             "--boot-dir".to_string(),
             dir.to_string_lossy().into_owned(),
             "--json".to_string(),
         ])
-        .expect("verify-bundle --json");
-        assert!(verify_res.output.contains("\"mzd_boot_initramfs\""));
-        assert!(verify_res
+        .err()
+        .expect("retired mzd_boot_initramfs must fail closed");
+        assert!(retired_err.contains("mzd_boot_initramfs"));
+
+        // Clean manifest without `mzd_boot_initramfs` passes and includes `"id"` + `"rootfs_tar_sha256"`.
+        let rf_sha = "5".repeat(64);
+        fs::write(
+            dir.join("cmu-boot.toml"),
+            format!(
+                "schema = 1\nid = \"greenlight\"\nname = \"Greenlight\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1-imx6q\"\nkernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\ninitramfs = \"boot/guest-initramfs.cpio.zst\"\n\n[sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\ninitramfs = \"{g_sha}\"\nrootfs_tar = \"{rf_sha}\"\n"
+            ),
+        )
+        .unwrap();
+        let verify_id = run_verify_bundle(&[
+            "--boot-dir".to_string(),
+            dir.to_string_lossy().into_owned(),
+            "--json".to_string(),
+        ])
+        .expect("verify-bundle --json with id + rootfs_tar_sha256");
+        assert!(verify_id.output.contains("\"id\": \"greenlight\""));
+        assert!(verify_id
             .output
-            .contains("boot/mzd-boot-initramfs.cpio.zst"));
-
-        // TOCTOU mismatch on mzd_boot_initramfs MUST fail closed!
-        let mut stale = usb_info;
-        stale.mzd_boot_initramfs_sha256 = Some("ff".repeat(32));
-        assert!(stage_spliced_install_kernel(&stale, &stage_dir).is_err());
-
-        // `mzd_boot.confirm_install=1` is stripped from internal Fast-Boot cmdlines
-        assert_eq!(
-            ensure_internal_fastboot_cmdline(Some(
-                "console=ttymxc1,115200 mzd_boot.confirm_install=1 mzd_boot.live_usb=1"
-            )),
-            "console=ttymxc1,115200 mzd.direct_ibc=1"
-        );
-
-        // `resolve_option_a2_for_usb` prefers on-board binary, falls back to USB non-symlink file
-        let usb_a2 = dir.join("option-a2-ffx00");
-        fs::write(&usb_a2, b"ELF").unwrap();
-        let missing_default = dir.join("nonexistent-a2");
-        assert_eq!(resolve_option_a2_for_usb(&missing_default, &dir), usb_a2);
-        let onboard_a2 = dir.join("onboard-a2");
-        fs::write(&onboard_a2, b"ELF").unwrap();
-        assert_eq!(resolve_option_a2_for_usb(&onboard_a2, &dir), onboard_a2);
+            .contains(&format!("\"rootfs_tar_sha256\": \"{rf_sha}\"")));
+        assert!(!verify_id.output.contains("\"mzd_boot_initramfs\""));
 
         // `--initial-screen` rejects invalid values fail-closed
         let bad_init = run(&s(&[
@@ -4264,24 +3411,6 @@ mod tests {
         assert_eq!(bench_menu.initial_screen, InitialScreen::ConfirmInstall);
 
         assert!(parse_menu_args(&s(&["--bench-stdin=1"])).is_err());
-
-        // `verify-bundle --json` includes top-level `"id"` and `"rootfs_tar_sha256"` (zero unpack!)
-        let rf_sha = "5".repeat(64);
-        let with_id_toml = fs::read_to_string(dir.join("cmu-boot.toml"))
-            .unwrap()
-            .replace("schema = 1\n", "schema = 1\nid = \"greenlight\"\n")
-            + &format!("rootfs_tar = \"{rf_sha}\"\n");
-        fs::write(dir.join("cmu-boot.toml"), &with_id_toml).unwrap();
-        let verify_id = run_verify_bundle(&[
-            "--boot-dir".to_string(),
-            dir.to_string_lossy().into_owned(),
-            "--json".to_string(),
-        ])
-        .expect("verify-bundle --json with id + rootfs_tar_sha256");
-        assert!(verify_id.output.contains("\"id\": \"greenlight\""));
-        assert!(verify_id
-            .output
-            .contains(&format!("\"rootfs_tar_sha256\": \"{rf_sha}\"")));
 
         // `persist_default_os_to_boot_state` persists atomically and fails loudly on bad path
         let bs_dir = dir.join("p3/mzd-boot");

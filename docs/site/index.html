@@ -3034,7 +3034,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §4 &amp; §6.1 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="car" data-search="power &amp; storage crash-safe user settings verified on car verified on car save small preferences like themes and radio presets into a dedicated folder that survives sudden key-offs cleanly. keep bulky logs, maps, and caches on a removable sd card or usb drive to protect internal flash. `mzd-persist` syncs `$mzd_guest_dir` atomically to live-usb or double-buffered crc32 `mmcblk0boot1` (`cmdsyncgueststorage` `0x0164`); see `docs/hardware_guidance.md`. car ↔ os">
+            <article class="cap-card" data-status="car" data-search="power &amp; storage crash-safe user settings verified on car verified on car save small preferences like themes and radio presets into a dedicated folder that survives sudden key-offs cleanly. keep bulky logs, maps, and caches on a removable sd card or usb drive to protect internal flash. `mzd-persist` syncs `$mzd_guest_dir` atomically on live-usb, while installed two-stage cars persist directly to `mmcblk0p4` ext4 (`cmdsyncgueststorage` `0x0164`); see `docs/hardware_guidance.md`. car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
@@ -3044,7 +3044,7 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>mzd-persist</code> syncs <code>$MZD_GUEST_DIR</code> atomically to Live-USB or double-buffered CRC32 <code>mmcblk0boot1</code> (<code>CmdSyncGuestStorage</code> <code>0x0164</code>); see <code>docs/HARDWARE_GUIDANCE.md</code>.</p>
+                  <p class="cap-tech-body"><code>mzd-persist</code> syncs <code>$MZD_GUEST_DIR</code> atomically on Live-USB, while installed Two-Stage cars persist directly to <code>mmcblk0p4</code> ext4 (<code>CmdSyncGuestStorage</code> <code>0x0164</code>); see <code>docs/HARDWARE_GUIDANCE.md</code>.</p>
                 </details>
                 <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §9 in API Reference">Wire spec &rarr;</a>
               </div>

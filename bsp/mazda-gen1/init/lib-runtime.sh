@@ -288,16 +288,13 @@ is_path_a_p3_booted() {
     [ -f "${ip3_dir}/p3-booted" ] && [ ! -L "${ip3_dir}/p3-booted" ]
 }
 
-# Resolve the active Path A writable OS/persist ext4 block device:
-# - Two-stage 4-partition MBR (p3=16 MiB kernel-RO Stage 2, p4=~1.97 GiB OS/persist):
-#   prefers `/dev/mmcblk0p4` whenever it exists as a non-symlink block device.
-# - Legacy 3-partition Path A MBR (p1+p2+p3, no p4): falls back seamlessly to `/dev/mmcblk0p3`.
-# - Honors explicit `MZD_P3_DEV` override when set (offline unit tests / custom paths).
-# Usage: resolve_path_a_data_dev [p4_dev] [p3_dev] [test_allow_nonblock]
+# Resolve the active Two-Stage writable OS/persist ext4 block device (`/dev/mmcblk0p4`).
+# Legacy 3-partition (`p3` data) fallback is retired — `p3` is strictly the 16 MiB kernel-RO Stage 2
+# partition. Honors explicit `MZD_P3_DEV` override when set (offline unit tests / custom paths).
+# Usage: resolve_path_a_data_dev [p4_dev] [test_allow_nonblock]
 resolve_path_a_data_dev() {
     rpd_p4="${1:-/dev/mmcblk0p4}"
-    rpd_p3="${2:-/dev/mmcblk0p3}"
-    rpd_allow_nb="${3:-0}"
+    rpd_allow_nb="${2:-0}"
     if [ -n "${MZD_P3_DEV:-}" ]; then
         printf '%s\n' "$MZD_P3_DEV"
         return 0
@@ -308,32 +305,21 @@ resolve_path_a_data_dev() {
             return 0
         fi
     fi
-    if [ -n "$rpd_p3" ] && [ ! -L "$rpd_p3" ]; then
-        if [ -b "$rpd_p3" ] || { [ "$rpd_allow_nb" = "1" ] && [ -e "$rpd_p3" ]; }; then
-            printf '%s\n' "$rpd_p3"
-            return 0
-        fi
-    fi
     return 1
 }
 
-# Bounded wait for the active Path A eMMC data partition on Stage 1 (`#38`) cold boots.
+# Bounded wait for the Two-Stage `/dev/mmcblk0p4` eMMC data partition on Stage 1 (`#38`) cold boots.
 # Stage 1 quiesces uSDHC3 (`CMD0 + RSTA`), so Linux 7's `sdhci-esdhc-imx` probes eMMC
 # asynchronously while a compact `slot_initramfs` runs `/init` immediately:
 # - Strictly 0 ms fast-path when `MZD_P3_DEV` is set or `/dev/mmcblk0p4` is already present.
-# - If `/dev/mmcblk0p3` appears before `/dev/mmcblk0p4`, waits a short grace window (and keeps
-#   waiting whenever `/sys/block/mmcblk0/mmcblk0p4` is present) so `p3` (16 MiB factory Stage 2)
-#   can NEVER hijack a 4-partition Two-Stage boot!
+# - Never falls back to `/dev/mmcblk0p3` (16 MiB kernel-RO Stage 2 partition).
 # - Emits an explicit `PATH_A_DISPATCH_FAIL` log and returns 1 on timeout (fail loud!).
-# Usage: wait_for_stage1_data_dev [p4_dev] [p3_dev] [max_ticks] [tick_us] [p3_grace_ticks] [sys_mmc0_dir] [test_allow_nonblock]
+# Usage: wait_for_stage1_data_dev [p4_dev] [max_ticks] [tick_us] [test_allow_nonblock]
 wait_for_stage1_data_dev() {
     w_p4="${1:-/dev/mmcblk0p4}"
-    w_p3="${2:-/dev/mmcblk0p3}"
-    w_max_ticks="${3:-${MZD_STAGE1_DEV_WAIT_TICKS:-150}}"
-    w_tick_us="${4:-${MZD_STAGE1_DEV_WAIT_US:-20000}}"
-    w_p3_grace="${5:-${MZD_STAGE1_P3_GRACE_TICKS:-10}}"
-    w_sys_mmc0="${6:-${MZD_SYS_MMC0_DIR:-/sys/block/mmcblk0}}"
-    w_allow_nb="${7:-0}"
+    w_max_ticks="${2:-${MZD_STAGE1_DEV_WAIT_TICKS:-150}}"
+    w_tick_us="${3:-${MZD_STAGE1_DEV_WAIT_US:-20000}}"
+    w_allow_nb="${4:-0}"
 
     if [ -n "${MZD_P3_DEV:-}" ]; then
         printf '%s\n' "$MZD_P3_DEV"
@@ -348,26 +334,10 @@ wait_for_stage1_data_dev() {
     fi
 
     w_tick=0
-    w_p3_seen=0
     while [ "$w_tick" -lt "$w_max_ticks" ]; do
         if [ -n "$w_p4" ] && [ ! -L "$w_p4" ]; then
             if [ -b "$w_p4" ] || { [ "$w_allow_nb" = "1" ] && [ -e "$w_p4" ]; }; then
                 printf '%s\n' "$w_p4"
-                return 0
-            fi
-        fi
-        w_p3_ready=0
-        if [ -n "$w_p3" ] && [ ! -L "$w_p3" ]; then
-            if [ -b "$w_p3" ] || { [ "$w_allow_nb" = "1" ] && [ -e "$w_p3" ]; }; then
-                w_p3_ready=1
-            fi
-        fi
-        if [ "$w_p3_ready" -eq 1 ]; then
-            if [ -e "${w_sys_mmc0}/mmcblk0p4" ]; then
-                # Partition 4 is already registered in sysfs; keep waiting for its device node.
-                w_p3_seen=0
-            elif [ "$w_p3_seen" -ge "$w_p3_grace" ]; then
-                printf '%s\n' "$w_p3"
                 return 0
             fi
         fi
@@ -382,9 +352,6 @@ wait_for_stage1_data_dev() {
             w_step=50
         fi
         w_tick=$((w_tick + w_step))
-        if [ "$w_p3_ready" -eq 1 ] && [ ! -e "${w_sys_mmc0}/mmcblk0p4" ]; then
-            w_p3_seen=$((w_p3_seen + w_step))
-        fi
     done
 
     if [ -n "$w_p4" ] && [ ! -L "$w_p4" ]; then
@@ -393,14 +360,8 @@ wait_for_stage1_data_dev() {
             return 0
         fi
     fi
-    if [ -n "$w_p3" ] && [ ! -L "$w_p3" ] && [ ! -e "${w_sys_mmc0}/mmcblk0p4" ]; then
-        if [ -b "$w_p3" ] || { [ "$w_allow_nb" = "1" ] && [ -e "$w_p3" ]; }; then
-            printf '%s\n' "$w_p3"
-            return 0
-        fi
-    fi
 
-    echo "PATH_A_DISPATCH_FAIL: stage1 timed out waiting for eMMC data partition (${w_p4} / ${w_p3})" >&2
+    echo "PATH_A_DISPATCH_FAIL: stage1 timed out waiting for eMMC data partition (${w_p4})" >&2
     return 1
 }
 
@@ -517,7 +478,7 @@ maybe_run_early_boot_menu() {
     mb_run_dir="${4:-/run/mzd-boot}"
     mb_p3_dev="${5:-}"
     if [ -z "$mb_p3_dev" ]; then
-        mb_p3_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+        mb_p3_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 2>/dev/null || printf '/dev/mmcblk0p4')
     fi
     mb_p3_mnt_cfg="${6:-/mnt/p3}"
     mb_cmdline="${7:-/proc/cmdline}"
@@ -661,7 +622,7 @@ maybe_run_early_boot_menu() {
 try_path_a_mmcblk0p3_boot() {
     p3_dev="${1:-}"
     if [ -z "$p3_dev" ]; then
-        p3_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+        p3_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 2>/dev/null || printf '/dev/mmcblk0p4')
     fi
     p3_mnt="${2:-/mnt/p3}"
     p3_bin="${3:-/bin/mzd-boot}"
@@ -687,7 +648,7 @@ try_path_a_mmcblk0p3_boot() {
         if [ "$p3_dir_mode" != "1" ]; then
             if { [ -z "$p3_dev" ] || [ ! -b "$p3_dev" ] || [ -L "$p3_dev" ]; } \
                 && [ "${MZD_STAGE1_DEV_WAITED:-0}" != "1" ] && [ -z "${MZD_P3_DEV:-}" ]; then
-                s1_waited=$(wait_for_stage1_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 || true)
+                s1_waited=$(wait_for_stage1_data_dev /dev/mmcblk0p4 || true)
                 [ -n "$s1_waited" ] && p3_dev="$s1_waited"
             fi
             if [ -z "$p3_dev" ] || [ ! -b "$p3_dev" ] || [ -L "$p3_dev" ]; then
@@ -972,7 +933,7 @@ is_p3_persist_mounted() {
     pm_proc="${2:-${MZD_PROC_MOUNTS:-/proc/mounts}}"
     pm_dev="${3:-}"
     if [ -z "$pm_dev" ]; then
-        pm_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+        pm_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 2>/dev/null || printf '/dev/mmcblk0p4')
     fi
     while [ "$pm_mnt" != "/" ]; do
         case "$pm_mnt" in
@@ -999,7 +960,7 @@ is_p3_persist_mounted_rw() {
     pm_proc="${2:-${MZD_PROC_MOUNTS:-/proc/mounts}}"
     pm_dev="${3:-}"
     if [ -z "$pm_dev" ]; then
-        pm_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+        pm_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 2>/dev/null || printf '/dev/mmcblk0p4')
     fi
     while [ "$pm_mnt" != "/" ]; do
         case "$pm_mnt" in
@@ -1665,22 +1626,21 @@ _p3_persist_unwind() {
     return 0
 }
 
-# Initialize Path A direct `mmcblk0p3:/mzd-boot/persist/` ext4 bind-mount persistence.
-# Strictly activates ONLY on internal Path A boots (`MZD_LIVE_USB_BOOT != 1`, valid non-symlink
-# `/run/mzd-boot/p3-booted`, and valid non-symlink `/dev/mmcblk0p3` block device — or
+# Initialize Two-Stage direct `mmcblk0p4:/mzd-boot/persist/` ext4 bind-mount persistence.
+# Strictly activates ONLY on internal Two-Stage boots (`MZD_LIVE_USB_BOOT != 1`, valid non-symlink
+# `/run/mzd-boot/p3-booted`, and valid non-symlink `/dev/mmcblk0p4` block device — or
 # `MZD_P3_DIR_MODE=1` for unprivileged offline host tests).
 # Preserves `/` strictly `MNT_READONLY` while bind-mounting:
-#   - `p3:/mzd-boot/persist/bluetooth` -> `/var/lib/bluetooth`
-#   - `p3:/mzd-boot/persist/carplay`   -> `/var/lib/greenlight/carplay`
-#   - `p3:/mzd-boot/persist/mzd`       -> `/var/lib/mzd` (covers `system/hw-prefs.cfg` & `guest/`)
-#   - `p3:/mzd-boot/persist/shaders`   -> `/var/cache/mesa-shader-cache`
-# Also performs one-time upgrade migration from legacy `/dev/mmcblk0boot1` when `p3` persist is
-# empty, and pins a stable per-car CSPRNG Wi-Fi PSK + timezone under `p3:/mzd-boot/persist/init/`.
-# Usage: init_path_a_p3_persistence [p3_dev] [p3_mnt] [run_boot_dir] [run_init_dir] [bt_dir] [cp_dir] [mzd_dir] [shader_dir] [boot1_dev] [persist_bin]
+#   - `p4:/mzd-boot/persist/bluetooth` -> `/var/lib/bluetooth`
+#   - `p4:/mzd-boot/persist/carplay`   -> `/var/lib/greenlight/carplay`
+#   - `p4:/mzd-boot/persist/mzd`       -> `/var/lib/mzd` (covers `system/hw-prefs.cfg` & `guest/`)
+#   - `p4:/mzd-boot/persist/shaders`   -> `/var/cache/mesa-shader-cache`
+# Pins a stable per-car CSPRNG Wi-Fi PSK + timezone under `p4:/mzd-boot/persist/init/`.
+# Usage: init_path_a_p3_persistence [p4_dev] [p3_mnt] [run_boot_dir] [run_init_dir] [bt_dir] [cp_dir] [mzd_dir] [shader_dir]
 init_path_a_p3_persistence() {
     p3p_dev="${1:-}"
     if [ -z "$p3p_dev" ]; then
-        p3p_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+        p3p_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 2>/dev/null || printf '/dev/mmcblk0p4')
     fi
     p3p_mnt="${2:-/mnt/p3-persist}"
     p3p_run_boot="${3:-/run/mzd-boot}"
@@ -1689,8 +1649,6 @@ init_path_a_p3_persistence() {
     p3p_cp_dst="${6:-/var/lib/greenlight/carplay}"
     p3p_mzd_dst="${7:-/var/lib/mzd}"
     p3p_sh_dst="${8:-/var/cache/mesa-shader-cache}"
-    p3p_boot1_dev="${9:-/dev/mmcblk0boot1}"
-    p3p_persist_bin="${10:-}"
     p3p_dir_mode="${MZD_P3_DIR_MODE:-0}"
     p3p_proc_mounts="${MZD_PROC_MOUNTS:-/proc/mounts}"
 
@@ -1814,10 +1772,9 @@ init_path_a_p3_persistence() {
     p3p_init_src="${p3p_root}/init"
     p3p_psk_persist="${p3p_init_src}/wifi-psk"
     p3p_tz_persist="${p3p_init_src}/timezone"
-    p3p_migrated_stamp="${p3p_root}/.boot1-migrated"
 
     # Pre-check symlink/type safety and determine whether early RW writes are required (e.g.
-    # Boot #1 creating persist dirs, migrating boot1, or generating permanent Wi-Fi PSK).
+    # Boot #1 creating persist dirs or generating permanent Wi-Fi PSK).
     # Steady-state Boot #2+ needs ZERO writes on `p4` before `mzdd` + `mzd-guest` spawn!
     p3p_need_early_rw=0
     for _p3p_d in "$p3p_root" "$p3p_bt_src" "$p3p_cp_src" "$p3p_mzd_src" "$p3p_mzd_sys" "$p3p_mzd_guest" "$p3p_sh_src" "$p3p_init_src"; do
@@ -1831,14 +1788,10 @@ init_path_a_p3_persistence() {
         fi
     done
     if [ -L "$p3p_psk_persist" ] || [ -d "$p3p_psk_persist" ] \
-        || [ -L "$p3p_tz_persist" ] || [ -d "$p3p_tz_persist" ] \
-        || [ -L "$p3p_migrated_stamp" ] || [ -d "$p3p_migrated_stamp" ]; then
+        || [ -L "$p3p_tz_persist" ] || [ -d "$p3p_tz_persist" ]; then
         echo "MZD_P3_PERSIST_FAIL: refusing symlink or directory metadata under $p3p_root" >&2
         _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
         return 1
-    fi
-    if [ ! -f "$p3p_migrated_stamp" ]; then
-        p3p_need_early_rw=1
     fi
     p3p_psk_val=""
     if [ -f "$p3p_psk_persist" ] && [ -r "$p3p_psk_persist" ]; then
@@ -1919,52 +1872,7 @@ init_path_a_p3_persistence() {
         fi
     fi
 
-    # One-time seamless upgrade migration from legacy mmcblk0boot1 -> p3:/mzd-boot/persist/.
-    p3p_migrated=0
-    if [ ! -f "$p3p_migrated_stamp" ]; then
-        p3p_has_data=0
-        if [ -s "$p3p_psk_persist" ]; then
-            p3p_has_data=1
-        fi
-        if [ -s "${p3p_cp_src}/homekit.bin" ] && [ ! -L "${p3p_cp_src}/homekit.bin" ]; then
-            p3p_has_data=1
-        fi
-        if [ "$p3p_has_data" -eq 0 ]; then
-            for p3p_info in "${p3p_bt_src}"/*/*/info; do
-                if [ -f "$p3p_info" ] && [ ! -L "$p3p_info" ]; then
-                    p3p_has_data=1
-                    break
-                fi
-            done
-        fi
-
-        if [ "$p3p_has_data" -eq 0 ] && [ -n "$p3p_boot1_dev" ]; then
-            p3p_tmp_psk="${p3p_run_init}/.boot1-migrate-psk.$$"
-            p3p_tmp_tz="${p3p_run_init}/.boot1-migrate-tz.$$"
-            rm -f "$p3p_tmp_psk" "$p3p_tmp_tz" 2>/dev/null || true
-            if restore_boot1_persistence "$p3p_boot1_dev" "$p3p_sh_src" "$p3p_tmp_psk" "$p3p_tmp_tz" "$p3p_persist_bin" "$p3p_bt_src" "$p3p_cp_src" >/dev/null 2>&1; then
-                p3p_migrated=1
-                if [ -f "$p3p_tmp_psk" ] && [ ! -L "$p3p_tmp_psk" ] && [ -r "$p3p_tmp_psk" ]; then
-                    p3p_m_psk=$(head -n 1 "$p3p_tmp_psk" 2>/dev/null | tr -d '\r\n')
-                    if validate_wifi_psk "$p3p_m_psk"; then
-                        _p3_write_file_atomic "$p3p_psk_persist" "$p3p_m_psk" 077 || true
-                    fi
-                fi
-                if [ -f "$p3p_tmp_tz" ] && [ ! -L "$p3p_tmp_tz" ] && [ -r "$p3p_tmp_tz" ]; then
-                    p3p_m_tz=$(head -n 1 "$p3p_tmp_tz" 2>/dev/null | tr -d '\r\n ')
-                    if validate_posix_tz "$p3p_m_tz"; then
-                        _p3_write_file_atomic "$p3p_tz_persist" "$p3p_m_tz" 022 || true
-                    fi
-                fi
-                echo "MZD_P3_BOOT1_MIGRATED_OK: dev=${p3p_boot1_dev}"
-            fi
-            rm -f "$p3p_tmp_psk" "$p3p_tmp_tz" 2>/dev/null || true
-        fi
-        _p3_write_file_atomic "$p3p_migrated_stamp" "migrated=${p3p_migrated}" 077 || true
-        p3p_dirty=1
-    fi
-
-    # Restore or permanently pin per-car CSPRNG Wi-Fi WPA2-PSK on p3 (never log the PSK value!).
+    # Restore or permanently pin per-car CSPRNG Wi-Fi WPA2-PSK on p4 (never log the PSK value!).
     p3p_psk_mode="generated"
     if [ -z "$p3p_psk_val" ] && [ -f "$p3p_psk_persist" ] && [ ! -L "$p3p_psk_persist" ] && [ -r "$p3p_psk_persist" ]; then
         p3p_cand_psk=$(head -n 1 "$p3p_psk_persist" 2>/dev/null | tr -d '\r\n')
@@ -1973,11 +1881,7 @@ init_path_a_p3_persistence() {
         fi
     fi
     if [ -n "$p3p_psk_val" ]; then
-        if [ "$p3p_migrated" -eq 1 ]; then
-            p3p_psk_mode="migrated"
-        else
-            p3p_psk_mode="restored"
-        fi
+        p3p_psk_mode="restored"
         if ! _p3_write_file_atomic "${p3p_run_init}/wifi-psk" "$p3p_psk_val" 077; then
             _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" "$p3p_bm_bt" "$p3p_cp_dst" "$p3p_bm_cp" "$p3p_mzd_dst" "$p3p_bm_mzd" "$p3p_sh_dst" "$p3p_bm_sh"
             return 1
@@ -2039,7 +1943,7 @@ init_path_a_p3_persistence() {
         p3p_mode_lbl="ro_deferred_rw"
     fi
 
-    echo "MZD_P3_PERSIST_OK: dev=${p3p_dev} mnt=${p3p_mnt} mode=${p3p_mode_lbl} wifi_psk=${p3p_psk_mode} migrated=${p3p_migrated}"
+    echo "MZD_P3_PERSIST_OK: dev=${p3p_dev} mnt=${p3p_mnt} mode=${p3p_mode_lbl} wifi_psk=${p3p_psk_mode}"
     return 0
 }
 
@@ -2072,7 +1976,7 @@ mount_ext4_p3_rw_for_settle() {
 settle_path_a_boot_state() {
     sp3_dev="${1:-}"
     if [ -z "$sp3_dev" ]; then
-        sp3_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3 2>/dev/null || printf '/dev/mmcblk0p3')
+        sp3_dev=$(resolve_path_a_data_dev /dev/mmcblk0p4 2>/dev/null || printf '/dev/mmcblk0p4')
     fi
     sp3_mnt="${2:-/mnt/p3-settle}"
     sp3_bin="${3:-/bin/mzd-boot}"
@@ -3159,68 +3063,6 @@ unpack_cmuboot_vault_file() {
             return 0
             ;;
     esac
-    return 1
-}
-
-# Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore:
-# Invokes mzd-persist in strict read-only restore mode against /dev/mmcblk0boot1
-# (GLC1/GLB1/GLM1 layout) at T~0.15 s so Frame 1 gets warm Mesa shaders and T=0 wireless
-# bring-up gets PSK/BlueZ/CarPlay/TZ with zero SD card wait.
-# Fail-closed: rejects any non-boot1 block device path (mmcblk0, mmcblk0p*, mmcblk0boot0,
-# mmcblk0rpmb, mtd*, ffx*) and is a 0-ns no-op on SD-only builds where boot1 does not exist.
-# Usage: restore_boot1_persistence [boot1_dev] [shader_dir] [wifi_psk_out] [timezone_out] [persist_bin] [bluez_dir] [carplay_dir]
-restore_boot1_persistence() {
-    b1_dev="${1:-/dev/mmcblk0boot1}"
-    b1_shader_dir="${2:-/var/cache/mesa-shader-cache}"
-    b1_psk_out="${3:-/run/mzd-init/wifi-psk}"
-    b1_tz_out="${4:-/run/mzd-init/timezone}"
-    b1_bin="${5:-}"
-    b1_bluez_dir="${6:-}"
-    b1_carplay_dir="${7:-}"
-    b1_flag="--boot1"
-
-    case "$b1_dev" in
-        /dev/mmcblk0boot1)
-            [ -b "$b1_dev" ] && [ ! -L "$b1_dev" ] || return 1
-            ;;
-        *)
-            # Allow regular test image files strictly when basename matches mmcblk0boot1*
-            # and NEVER permit mmcblk0, mmcblk0p*, mmcblk0boot0, mmcblk0rpmb, mtd*, or ffx*.
-            b1_base=$(basename "$b1_dev")
-            case "$b1_base" in
-                mmcblk0boot1|mmcblk0boot1.*)
-                    [ -f "$b1_dev" ] && [ ! -L "$b1_dev" ] || return 1
-                    b1_flag="--boot1-image"
-                    ;;
-                *)
-                    return 1
-                    ;;
-            esac
-            ;;
-    esac
-
-    if [ -z "$b1_bin" ]; then
-        b1_bin=$(resolve_persist_bin 2>/dev/null || true)
-    fi
-    [ -n "$b1_bin" ] && [ -x "$b1_bin" ] || return 1
-
-    set -- "$b1_bin" restore "$b1_flag" "$b1_dev" --shader-dir "$b1_shader_dir" --wifi-psk-out "$b1_psk_out" --timezone-out "$b1_tz_out"
-    if [ -n "$b1_bluez_dir" ]; then
-        set -- "$@" --bluez-dir "$b1_bluez_dir"
-    fi
-    if [ -n "$b1_carplay_dir" ]; then
-        set -- "$@" --carplay-dir "$b1_carplay_dir"
-    fi
-    b1_out=$("$@" 2>"${TMPDIR:-/tmp}/boot1-restore.log" || true)
-    case "$b1_out" in
-        *BOOT1_RESTORE_OK*|*RESTORE_OK*|*BOOT1_RESTORED*)
-            printf '%s\n' "$b1_out"
-            return 0
-            ;;
-    esac
-    if [ -s "$b1_psk_out" ] && [ ! -L "$b1_psk_out" ]; then
-        return 0
-    fi
     return 1
 }
 

@@ -1302,9 +1302,6 @@ pub struct VerifiedBundleReport {
     pub initramfs_path: Option<PathBuf>,
     pub initramfs_bytes: Option<usize>,
     pub initramfs_sha256: Option<String>,
-    pub mzd_boot_initramfs_path: Option<PathBuf>,
-    pub mzd_boot_initramfs_bytes: Option<usize>,
-    pub mzd_boot_initramfs_sha256: Option<String>,
     pub stage1_bin_path: Option<PathBuf>,
     pub stage1_bin_bytes: Option<usize>,
     pub stage1_bin_sha256: Option<String>,
@@ -1372,23 +1369,6 @@ pub fn ensure_internal_fastboot_cmdline(raw: Option<&str>) -> String {
         tokens.push("mzd.direct_ibc=1");
     }
     tokens.join(" ")
-}
-
-/// Deterministic standalone `mzd-boot` Split-TOOB payload fingerprint matching
-/// `option-a2-ffx00::path_a::compute_mzd_boot_payload_sha256` byte-for-byte.
-pub fn compute_mzd_boot_payload_sha256_bytes(
-    spliced_kernel: &[u8],
-    initramfs: &[u8],
-    cmdline: &str,
-) -> Digest {
-    let mut h = Sha256::new();
-    h.update(b"MZD_BOOT_SPLIT_V1\0");
-    h.update(&(spliced_kernel.len() as u64).to_le_bytes());
-    h.update(spliced_kernel);
-    h.update(&(initramfs.len() as u64).to_le_bytes());
-    h.update(initramfs);
-    h.update(cmdline.as_bytes());
-    h.finalize()
 }
 
 /// Strictly read-only, fail-closed verifier for any OS-agnostic `cmu-boot.toml` bundle
@@ -1460,7 +1440,7 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
     let dtb_bootargs =
         read_chosen_bootargs(&dtb).map_err(|e| KexecError::InvalidInput(e.to_string()))?;
 
-    let (initramfs_bytes, initramfs_sha256, initramfs_buf) =
+    let (initramfs_bytes, initramfs_sha256) =
         match (&manifest.initramfs, &manifest.initramfs_sha256) {
             (Some(rel), Some(expected)) => {
                 let buf = read_artifact_under_root(boot_dir, rel, MAX_LINUX_INITRD_BYTES as u64)?;
@@ -1470,27 +1450,10 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
                         "initramfs SHA-256 mismatch: got {actual_i}, expected {expected}"
                     )));
                 }
-                (Some(buf.len()), Some(actual_i.to_hex()), Some(buf))
+                (Some(buf.len()), Some(actual_i.to_hex()))
             }
-            _ => (None, None, None),
+            _ => (None, None),
         };
-
-    let (mzd_boot_initramfs_bytes, mzd_boot_initramfs_sha256, mb_initramfs_buf) = match (
-        &manifest.mzd_boot_initramfs,
-        &manifest.mzd_boot_initramfs_sha256,
-    ) {
-        (Some(rel), Some(expected)) => {
-            let buf = read_artifact_under_root(boot_dir, rel, MAX_LINUX_INITRD_BYTES as u64)?;
-            let actual_mb = Sha256::hash_bytes(&buf);
-            if actual_mb != *expected {
-                return Err(KexecError::IntegrityMismatch(format!(
-                    "mzd_boot_initramfs SHA-256 mismatch: got {actual_mb}, expected {expected}"
-                )));
-            }
-            (Some(buf.len()), Some(actual_mb.to_hex()), Some(buf))
-        }
-        _ => (None, None, None),
-    };
 
     let (stage1_bin_bytes, stage1_bin_sha256, stage1_version) =
         match (&manifest.stage1_bin, &manifest.stage1_bin_sha256) {
@@ -1563,22 +1526,8 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
         };
 
     // Fingerprint the standalone `mzd-boot` payload destined for `/dev/ffx00`:
-    // For Two-Stage bundles (`stage1_bin` present), use the verified Stage 1 `MZD1` SHA-256;
-    // for legacy Split-TOOB bundles, hash `zImage+DTB || initramfs || cmdline`.
-    let mzd_boot_payload_sha256 = if stage1_bin_sha256.is_some() {
-        stage1_bin_sha256.clone()
-    } else {
-        mb_initramfs_buf
-            .as_deref()
-            .or(initramfs_buf.as_deref())
-            .and_then(|ir_bytes| {
-                let eff_cmdline = ensure_internal_fastboot_cmdline(manifest.cmdline.as_deref());
-                splice_zimage_with_dtb(&kernel, &dtb).ok().map(|spliced| {
-                    compute_mzd_boot_payload_sha256_bytes(&spliced.bytes, ir_bytes, &eff_cmdline)
-                        .to_hex()
-                })
-            })
-    };
+    // strictly the verified Two-Stage `MZD1` Stage 1 binary SHA-256.
+    let mzd_boot_payload_sha256 = stage1_bin_sha256.clone();
 
     let display_name = manifest.display_name();
     let mzd_boot_version = stage1_version
@@ -1623,9 +1572,6 @@ pub fn verify_os_bundle(boot_dir: &Path) -> Result<VerifiedBundleReport, KexecEr
         initramfs_path: manifest.initramfs,
         initramfs_bytes,
         initramfs_sha256,
-        mzd_boot_initramfs_path: manifest.mzd_boot_initramfs,
-        mzd_boot_initramfs_bytes,
-        mzd_boot_initramfs_sha256,
         stage1_bin_path: manifest.stage1_bin,
         stage1_bin_bytes,
         stage1_bin_sha256,
@@ -2714,18 +2660,22 @@ mod tests {
         let dir = temp_dir("verify-mb-sha");
         write_sample_usb(&dir);
 
-        // Sample USB has no initramfs -> mzd_boot_payload_sha256 is None.
-        let rep0 = verify_os_bundle(&dir).expect("verify sample without initramfs");
+        // Sample USB has no stage1_bin -> mzd_boot_payload_sha256 is None.
+        let rep0 = verify_os_bundle(&dir).expect("verify sample without stage1_bin");
         assert!(rep0.mzd_boot_payload_sha256.is_none());
         assert!(rep0.mzd_boot_version.is_none());
 
-        // Add initramfs + mzd_boot_version to cmu-boot.toml -> exact MZD_BOOT_SPLIT_V1 SHA-256!
-        let ir = b"fake-initramfs-cpio-zst-payload";
-        fs::write(dir.join("boot/initramfs.cpio.zst"), ir).unwrap();
-        let ir_sha = Sha256::hash_bytes(ir);
-        let k_bytes = fs::read(dir.join(&rep0.kernel_path)).unwrap();
-        let d_bytes = fs::read(dir.join(&rep0.dtb_path)).unwrap();
-        let spliced = splice_zimage_with_dtb(&k_bytes, &d_bytes).unwrap();
+        // Add valid MZD1 stage1_bin + stage2_overlay -> exact Stage 1 SHA-256 + MZD1 semver!
+        let stage1_payload = vec![0xA5u8; 4096];
+        let stage1_bin =
+            mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 2, 3, 1, &stage1_payload);
+        let mut stage2_ov = vec![0x1f, 0x8b, 0x08, 0x00];
+        stage2_ov.extend_from_slice(b"synthetic-stage2-overlay-gz");
+        fs::write(dir.join("boot/mzd-stage1.bin"), &stage1_bin).unwrap();
+        fs::write(dir.join("boot/stage2-overlay.cpio.gz"), &stage2_ov).unwrap();
+        let s1_sha = Sha256::hash_bytes(&stage1_bin);
+        let s2_sha = Sha256::hash_bytes(&stage2_ov);
+
         let updated = format!(
             "schema = 1\n\
              name = \"MyOS\"\n\
@@ -2734,12 +2684,14 @@ mod tests {
              board = \"mazda-gen1-cmu\"\n\
              kernel = \"{}\"\n\
              dtb = \"{}\"\n\
-             initramfs = \"boot/initramfs.cpio.zst\"\n\
+             stage1_bin = \"boot/mzd-stage1.bin\"\n\
+             stage2_overlay = \"boot/stage2-overlay.cpio.gz\"\n\
              \n\
              [sha256]\n\
              kernel = \"{}\"\n\
              dtb = \"{}\"\n\
-             initramfs = \"{ir_sha}\"\n",
+             stage1_bin = \"{s1_sha}\"\n\
+             stage2_overlay = \"{s2_sha}\"\n",
             rep0.kernel_path.display(),
             rep0.dtb_path.display(),
             rep0.kernel_sha256,
@@ -2747,21 +2699,35 @@ mod tests {
         );
         fs::write(dir.join("cmu-boot.toml"), &updated).unwrap();
 
-        let rep1 = verify_os_bundle(&dir).expect("verify sample with initramfs");
-        let eff_cmd = ensure_internal_fastboot_cmdline(rep1.cmdline.as_deref());
-        let expected_sha =
-            compute_mzd_boot_payload_sha256_bytes(&spliced.bytes, ir, &eff_cmd).to_hex();
+        let rep1 = verify_os_bundle(&dir).expect("verify sample with two-stage artifacts");
         assert_eq!(
             rep1.mzd_boot_payload_sha256.as_deref(),
-            Some(expected_sha.as_str())
+            Some(s1_sha.to_hex().as_str())
         );
-        assert_eq!(rep1.mzd_boot_version.as_deref(), Some("0.5.0"));
+        // MZD1 semver takes precedence over manifest mzd_boot_version.
+        assert_eq!(rep1.mzd_boot_version.as_deref(), Some("1.2.3"));
 
-        // Sidecar fallback `mzd-boot-version` file works when TOML omits `mzd_boot_version` (and rejects symlinks).
-        let no_toml_ver = updated.replace("mzd_boot_version = \"0.5.0\"\n", "");
-        fs::write(dir.join("cmu-boot.toml"), &no_toml_ver).unwrap();
+        // Sidecar fallback `mzd-boot-version` file works when stage1_bin & TOML omit version (and rejects symlinks).
+        let no_stage1 = format!(
+            "schema = 1\n\
+             name = \"MyOS\"\n\
+             version = \"1.0\"\n\
+             board = \"mazda-gen1-cmu\"\n\
+             kernel = \"{}\"\n\
+             dtb = \"{}\"\n\
+             \n\
+             [sha256]\n\
+             kernel = \"{}\"\n\
+             dtb = \"{}\"\n",
+            rep0.kernel_path.display(),
+            rep0.dtb_path.display(),
+            rep0.kernel_sha256,
+            rep0.dtb_sha256,
+        );
+        fs::write(dir.join("cmu-boot.toml"), &no_stage1).unwrap();
         fs::write(dir.join("mzd-boot-version"), "0.6.0\n").unwrap();
         let rep2 = verify_os_bundle(&dir).expect("verify with sidecar mzd-boot-version");
+        assert!(rep2.mzd_boot_payload_sha256.is_none());
         assert_eq!(rep2.mzd_boot_version.as_deref(), Some("0.6.0"));
 
         #[cfg(unix)]
@@ -2771,58 +2737,6 @@ mod tests {
             let rep3 = verify_os_bundle(&dir).expect("symlink sidecar ignored safely");
             assert!(rep3.mzd_boot_version.is_none());
         }
-
-        // Adding dedicated `mzd_boot_initramfs` verifies it independently AND derives
-        // `mzd_boot_payload_sha256` from `mzd_boot_initramfs` (not Live-USB `initramfs`)!
-        let mb_ir = b"slim-standalone-mzd-boot-initramfs";
-        fs::write(dir.join("boot/mzd-boot-initramfs.cpio.zst"), mb_ir).unwrap();
-        let mb_ir_sha = Sha256::hash_bytes(mb_ir);
-        let with_mb_ir = format!(
-            "schema = 1\n\
-             name = \"MyOS\"\n\
-             version = \"1.0\"\n\
-             mzd_boot_version = \"0.5.0\"\n\
-             board = \"mazda-gen1-cmu\"\n\
-             kernel = \"{}\"\n\
-             dtb = \"{}\"\n\
-             initramfs = \"boot/initramfs.cpio.zst\"\n\
-             mzd_boot_initramfs = \"boot/mzd-boot-initramfs.cpio.zst\"\n\
-             \n\
-             [sha256]\n\
-             kernel = \"{}\"\n\
-             dtb = \"{}\"\n\
-             initramfs = \"{ir_sha}\"\n\
-             mzd_boot_initramfs = \"{mb_ir_sha}\"\n",
-            rep0.kernel_path.display(),
-            rep0.dtb_path.display(),
-            rep0.kernel_sha256,
-            rep0.dtb_sha256,
-        );
-        fs::write(dir.join("cmu-boot.toml"), &with_mb_ir).unwrap();
-        let rep4 = verify_os_bundle(&dir).expect("verify bundle with separate mzd_boot_initramfs");
-        assert_eq!(
-            rep4.mzd_boot_initramfs_path.as_deref(),
-            Some(Path::new("boot/mzd-boot-initramfs.cpio.zst"))
-        );
-        assert_eq!(rep4.mzd_boot_initramfs_bytes, Some(mb_ir.len()));
-        assert_eq!(
-            rep4.mzd_boot_initramfs_sha256.as_deref(),
-            Some(mb_ir_sha.to_hex().as_str())
-        );
-        let expected_mb_sha =
-            compute_mzd_boot_payload_sha256_bytes(&spliced.bytes, mb_ir, &eff_cmd).to_hex();
-        assert_eq!(
-            rep4.mzd_boot_payload_sha256.as_deref(),
-            Some(expected_mb_sha.as_str())
-        );
-        assert_ne!(rep4.mzd_boot_payload_sha256, rep1.mzd_boot_payload_sha256);
-
-        // Tampering `mzd_boot_initramfs` MUST fail closed!
-        fs::write(dir.join("boot/mzd-boot-initramfs.cpio.zst"), b"tampered").unwrap();
-        assert!(matches!(
-            verify_os_bundle(&dir),
-            Err(KexecError::IntegrityMismatch(_))
-        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,32 +1,29 @@
 From: mzd-kit Contributors
-Subject: [PATCH 0010] mmc: block/mmc: enforce mazda,boot1-only-rw hard-RO guard with immutable p4/legacy-p3 LBA fence & warm-kexec CMD0 idle
+Subject: [PATCH 0010] mmc: block/mmc: enforce mazda,boot1-only-rw hard-RO guard with immutable p4 LBA fence & warm-kexec CMD0 idle
 
 When the opt-in Fast-Boot DTS enables internal MMC04G eMMC (&usdhc3) on
 mazda,cmu-gen1 with the `mazda,boot1-only-rw` DT property, keep all factory
 and Stage 2 regions kernel-enforced read-only forever while permitting ONLY:
 1. `mmcblk0boot1` (dynamic >= 512 KiB persistence & MZF1/MZB1 partition), and
-2. The single validated custom-OS sandbox partition:
-   - Two-stage 4-partition MBR (`p1`+`p2`+`p3`+`p4`): ONLY `mmcblk0p4` (~1.97 GiB)
-     is writable; `p1` (Stock RelFS), `p2` (`data_persist`), AND `p3` (16 MiB
-     Stage 2 + factory backups) are ALL unconditionally kernel-locked READ-ONLY
-     (`-EROFS`). If `p4` exists and fails validation, fail closed RO (never fall
-     back to unlocking `p3`).
-   - Legacy 3-partition MBR (`p1`+`p2`+`p3`, no `p4`): 100% backwards-compatible
-     Path A `mmcblk0p3` RW while MBR/`p1`/`p2`/`p4+` stay kernel-locked RO.
+2. The single validated two-stage custom-OS sandbox partition `mmcblk0p4`
+   (~1.97 GiB in a 4-partition MBR `p1`+`p2`+`p3`+`p4`). `p1` (Stock RelFS),
+   `p2` (`data_persist`), AND `p3` (16 MiB Stage 2 + factory backups) are ALL
+   unconditionally kernel-locked READ-ONLY (`-EROFS`) forever. If `p4` is
+   absent or fails validation, fail closed RO (never unlock `p3`).
    Validated at probe as non-overlapping with MBR sector 0 and every other
    partition, >= 256 MiB, and enforced by an immutable boot-time
-   [mazda_rw_start, mazda_rw_end) + partno hardware LBA fence in both
+   [mazda_rw_start, mazda_rw_end) + partno == 4 hardware LBA fence in both
    mmc_blk_mq_issue_rq and mmc_blk_rw_rq_prep.
 
 Factory & Stage 2 regions kept un-bypassably read-only forever:
 - mmcblk0 whole-disk MBR (part 0, LBA 0)
 - mmcblk0p1 (Stock RelFS /tmp/mnt/resources) & mmcblk0p2 (/tmp/mnt/data_persist)
-- mmcblk0p3 (16 MiB Stage 2 + factory backups whenever p4 exists)
-- mmcblk0p5+ (and p4+ on legacy 3-partition installs)
+- mmcblk0p3 (16 MiB Stage 2 + factory backups — ALWAYS kernel-enforced RO)
+- mmcblk0p5+
 - mmcblk0boot0 (factory boot area)
 - mmcblk0rpmb (skipped during allocation)
 - MMC_IOC_CMD / MMC_IOC_MULTI_CMD / power_ro_lock (-EPERM)
-- BLKROSET(0) on whole-disk/p1/p2/p3(4-part)/p5+/boot0 (-EROFS)
+- BLKROSET(0) on whole-disk/p1/p2/p3/p5+/boot0 (-EROFS)
 
 Also preserves PARTITION_ACCESS=0 restore in mmc_blk_shutdown and warm-kexec
 CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
@@ -42,18 +39,17 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  
  #include <linux/mmc/ioctl.h>
  #include <linux/mmc/card.h>
-@@ -124,6 +125,10 @@
+@@ -124,6 +125,9 @@
  
  	struct kref	kref;
  	unsigned int	read_only;
 +	bool		mazda_rw_part_valid;
-+	u8		mazda_rw_partno;
 +	sector_t	mazda_rw_start;
 +	sector_t	mazda_rw_end;
  	unsigned int	part_type;
  	unsigned int	reset_done;
  #define MMC_BLK_READ		BIT(0)
-@@ -182,14 +187,178 @@
+@@ -182,14 +186,153 @@
  
  static inline int mmc_blk_part_switch(struct mmc_card *card,
  				      unsigned int part_type);
@@ -70,7 +66,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  static int mmc_blk_busy_cb(void *cb_data, bool *busy);
  
 +#define MAZDA_BOOT1_MIN_SECTORS	(512 * 1024 / 512)
-+#define MAZDA_P3_MIN_SECTORS	(256 * 1024 * 1024 / 512)
++#define MAZDA_P4_PARTNO		4
 +#define MAZDA_P4_MIN_SECTORS	(256 * 1024 * 1024 / 512)
 +
 +static bool mmc_blk_mazda_boot1_only_rw(struct mmc_card *card)
@@ -96,16 +92,16 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
 +	       size >= MAZDA_BOOT1_MIN_SECTORS;
 +}
 +
-+static void mmc_blk_mazda_lock_ro_parts(struct gendisk *disk, u8 rw_partno)
++static void mmc_blk_mazda_lock_ro_parts(struct gendisk *disk)
 +{
 +	struct block_device *part;
 +	unsigned long idx;
 +
-+	/* Never set BD_READ_ONLY on part0 (get_disk_ro checks part0 & poisons rw_partno). */
-+	/* Whole-disk MBR/part0 writes stay blocked by partno==rw_partno + LBA fence. */
++	/* Never set BD_READ_ONLY on part0 (get_disk_ro checks part0 & poisons p4). */
++	/* Whole-disk MBR/part0 writes stay blocked by partno==4 + LBA fence. */
 +	rcu_read_lock();
 +	xa_for_each_start(&disk->part_tbl, idx, part, 1) {
-+		if (idx != rw_partno)
++		if (idx != MAZDA_P4_PARTNO)
 +			bdev_set_flag(part, BD_READ_ONLY);
 +	}
 +	rcu_read_unlock();
@@ -114,53 +110,36 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
 +static void mmc_blk_mazda_init_p3_guard(struct mmc_blk_data *md)
 +{
 +	struct gendisk *disk = md->disk;
-+	struct block_device *p1, *p2, *p3, *p4, *target = NULL, *part;
++	struct block_device *p1, *p2, *p3, *p4, *part;
 +	sector_t cap = get_capacity(disk);
 +	sector_t rw_start = 0, rw_len = 0, rw_end = 0;
-+	sector_t min_sectors = MAZDA_P3_MIN_SECTORS;
 +	unsigned long idx;
-+	u8 target_partno = 0;
-+	bool has_p4 = false;
 +	bool valid = false;
 +
 +	rcu_read_lock();
 +	p1 = xa_load(&disk->part_tbl, 1);
 +	p2 = xa_load(&disk->part_tbl, 2);
 +	p3 = xa_load(&disk->part_tbl, 3);
-+	p4 = xa_load(&disk->part_tbl, 4);
-+	has_p4 = p4 && bdev_nr_sectors(p4) > 0;
-+	if (p1 && p2 && p3 &&
++	p4 = xa_load(&disk->part_tbl, MAZDA_P4_PARTNO);
++	/*
++	 * Two-stage 4-partition MBR (p1=Stock relfs, p2=Stock data_persist,
++	 * p3=16 MiB Stage 2 + factory backups, p4=Custom OS sandbox):
++	 * p1, p2, AND p3 are ALL unconditionally kernel-locked RO forever; ONLY p4 is RW.
++	 * If p4 is missing or fails validation, fail closed RO (never unlock p3).
++	 */
++	if (p1 && p2 && p3 && p4 &&
 +	    bdev_nr_sectors(p1) > 0 && bdev_nr_sectors(p2) > 0 &&
-+	    bdev_nr_sectors(p3) > 0) {
-+		if (has_p4) {
-+			/*
-+			 * Two-stage 4-partition MBR (p1=Stock relfs, p2=Stock data_persist,
-+			 * p3=16 MiB Stage 2 + factory backups, p4=Custom OS sandbox):
-+			 * p1, p2, AND p3 are ALL unconditionally kernel-locked RO; ONLY p4 is RW.
-+			 * If p4 fails validation, fail closed RO (never fall back to unlocking p3).
-+			 */
-+			target = p4;
-+			target_partno = 4;
-+			min_sectors = MAZDA_P4_MIN_SECTORS;
-+		} else {
-+			/*
-+			 * Legacy 3-partition Path A MBR (p1+p2+p3, no p4):
-+			 * preserve backwards compatibility with p3 RW and p1/p2/p4+ RO.
-+			 */
-+			target = p3;
-+			target_partno = 3;
-+			min_sectors = MAZDA_P3_MIN_SECTORS;
-+		}
-+		rw_start = get_start_sect(target);
-+		rw_len = bdev_nr_sectors(target);
-+		if (rw_start > 0 && rw_len >= min_sectors &&
++	    bdev_nr_sectors(p3) > 0 && bdev_nr_sectors(p4) > 0) {
++		rw_start = get_start_sect(p4);
++		rw_len = bdev_nr_sectors(p4);
++		if (rw_start > 0 && rw_len >= MAZDA_P4_MIN_SECTORS &&
 +		    rw_start < cap && rw_len <= (cap - rw_start)) {
 +			rw_end = rw_start + rw_len;
 +			valid = true;
 +			xa_for_each_start(&disk->part_tbl, idx, part, 1) {
 +				sector_t ps, pl, pe;
 +
-+				if (idx == target_partno)
++				if (idx == MAZDA_P4_PARTNO)
 +					continue;
 +				pl = bdev_nr_sectors(part);
 +				if (!pl)
@@ -182,27 +161,20 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
 +		return;
 +
 +	/*
-+	 * Validated against on-disk MBR: lock all non-target partitions BD_READ_ONLY
-+	 * (including Stage 2 p3 whenever p4 exists) and snapshot the immutable
-+	 * boot-time [rw_start, rw_end) + partno hardware LBA fence enforced in
++	 * Validated against on-disk MBR: lock all non-p4 partitions BD_READ_ONLY
++	 * (including Stage 2 p3) and snapshot the immutable boot-time
++	 * [rw_start, rw_end) + partno==4 hardware LBA fence enforced in
 +	 * mmc_blk_mq_issue_rq and mmc_blk_rw_rq_prep.
 +	 */
-+	mmc_blk_mazda_lock_ro_parts(disk, target_partno);
++	mmc_blk_mazda_lock_ro_parts(disk);
 +	md->mazda_rw_start = rw_start;
 +	md->mazda_rw_end = rw_end;
-+	md->mazda_rw_partno = target_partno;
 +	md->mazda_rw_part_valid = true;
 +	md->read_only = 0;
 +	set_disk_ro(disk, 0);
-+	if (target_partno == 4) {
-+		pr_info("%s: mazda,boot1-only-rw: enabling RW strictly for p4 [%llu..%llu); MBR/p1/p2/p3/p5+ kernel-enforced RO\n",
-+			disk->disk_name, (unsigned long long)rw_start,
-+			(unsigned long long)rw_end);
-+	} else {
-+		pr_info("%s: mazda,boot1-only-rw: enabling RW strictly for legacy p3 [%llu..%llu); MBR/p1/p2/p4+ kernel-enforced RO\n",
-+			disk->disk_name, (unsigned long long)rw_start,
-+			(unsigned long long)rw_end);
-+	}
++	pr_info("%s: mazda,boot1-only-rw: enabling RW strictly for p4 [%llu..%llu); MBR/p1/p2/p3/p5+ kernel-enforced RO\n",
++		disk->disk_name, (unsigned long long)rw_start,
++		(unsigned long long)rw_end);
 +}
 +
 +static bool mmc_blk_mazda_req_write_allowed(struct mmc_blk_data *md,
@@ -216,12 +188,11 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
 +	if (md->area_type == MMC_BLK_DATA_AREA_BOOT && !md->read_only)
 +		return true;
 +	if (md->area_type != MMC_BLK_DATA_AREA_MAIN ||
-+	    !md->mazda_rw_part_valid ||
-+	    (md->mazda_rw_partno != 3 && md->mazda_rw_partno != 4))
++	    !md->mazda_rw_part_valid)
 +		return false;
 +
 +	part = req->part ? req->part : (req->bio ? req->bio->bi_bdev : NULL);
-+	if (!part || bdev_partno(part) != md->mazda_rw_partno)
++	if (!part || bdev_partno(part) != MAZDA_P4_PARTNO)
 +		return false;
 +
 +	pos = blk_rq_pos(req);
@@ -236,7 +207,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  static struct mmc_blk_data *mmc_blk_get(struct gendisk *disk)
  {
  	struct mmc_blk_data *md;
-@@ -267,6 +436,10 @@
+@@ -267,6 +410,10 @@
  
  	md = mmc_blk_get(dev_to_disk(dev));
  	mq = &md->queue;
@@ -247,7 +218,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  
  	/* Dispatch locking to the block layer */
  	req = blk_mq_alloc_request(mq->queue, REQ_OP_DRV_OUT, 0);
-@@ -324,6 +497,11 @@
+@@ -324,6 +471,11 @@
  		goto out;
  	}
  
@@ -259,7 +230,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	set_disk_ro(dev_to_disk(dev), set || md->read_only);
  	ret = count;
  out:
-@@ -351,7 +529,8 @@
+@@ -351,7 +503,8 @@
  	    md->queue.card->ext_csd.boot_ro_lockable) {
  		mode = 0444;
  		if (!(md->queue.card->ext_csd.boot_ro_lock &
@@ -269,16 +240,16 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  			mode |= 0200;
  	}
  
-@@ -376,6 +555,8 @@
+@@ -376,6 +529,8 @@
  
  	mutex_lock(&block_mutex);
  	if (md) {
 +		if (md->mazda_rw_part_valid)
-+			mmc_blk_mazda_lock_ro_parts(disk, md->mazda_rw_partno);
++			mmc_blk_mazda_lock_ro_parts(disk);
  		ret = 0;
  		if ((mode & BLK_OPEN_WRITE) && md->read_only) {
  			mmc_blk_put(md);
-@@ -405,6 +586,34 @@
+@@ -405,6 +560,33 @@
  	return 0;
  }
  
@@ -296,8 +267,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
 +			allow_rw = true;
 +		} else if (md->area_type == MMC_BLK_DATA_AREA_MAIN &&
 +			   md->mazda_rw_part_valid &&
-+			   (md->mazda_rw_partno == 3 || md->mazda_rw_partno == 4) &&
-+			   bdev_partno(bdev) == md->mazda_rw_partno &&
++			   bdev_partno(bdev) == MAZDA_P4_PARTNO &&
 +			   get_start_sect(bdev) == md->mazda_rw_start &&
 +			   bdev_nr_sectors(bdev) ==
 +				   (md->mazda_rw_end - md->mazda_rw_start)) {
@@ -313,7 +283,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  struct mmc_blk_ioc_data {
  	struct mmc_ioc_cmd ic;
  	unsigned char *buf;
-@@ -818,6 +1027,10 @@
+@@ -818,6 +1000,10 @@
  		md = mmc_blk_get(bdev->bd_disk);
  		if (!md)
  			return -EINVAL;
@@ -324,7 +294,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  		ret = mmc_blk_ioctl_cmd(md,
  					(struct mmc_ioc_cmd __user *)arg,
  					NULL);
-@@ -830,6 +1043,10 @@
+@@ -830,6 +1016,10 @@
  		md = mmc_blk_get(bdev->bd_disk);
  		if (!md)
  			return -EINVAL;
@@ -335,7 +305,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  		ret = mmc_blk_ioctl_multi_cmd(md,
  					(struct mmc_ioc_multi_cmd __user *)arg,
  					NULL);
-@@ -872,6 +1089,7 @@
+@@ -872,6 +1062,7 @@
  	.open			= mmc_blk_open,
  	.release		= mmc_blk_release,
  	.getgeo			= mmc_blk_getgeo,
@@ -343,7 +313,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	.owner			= THIS_MODULE,
  	.ioctl			= mmc_blk_ioctl,
  #ifdef CONFIG_COMPAT
-@@ -1653,7 +1871,9 @@
+@@ -1653,7 +1844,9 @@
  	struct mmc_host *host = mq->card->host;
  	int err;
  
@@ -354,7 +324,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	mqrq->brq.mrq.done = mmc_blk_hsq_req_done;
  	mmc_pre_req(host, &mqrq->brq.mrq);
  
-@@ -1677,10 +1897,10 @@
+@@ -1677,10 +1870,10 @@
  	return mmc_blk_cqe_start_req(mq->card->host, &mqrq->brq.mrq);
  }
  
@@ -369,7 +339,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  {
  	u32 readcmd, writecmd;
  	struct mmc_blk_request *brq = &mqrq->brq;
-@@ -1688,6 +1908,13 @@
+@@ -1688,6 +1881,13 @@
  	struct mmc_blk_data *md = mq->blkdata;
  	bool do_rel_wr, do_data_tag;
  
@@ -383,7 +353,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	mmc_blk_data_prep(mq, mqrq, recovery_mode, &do_rel_wr, &do_data_tag);
  
  	brq->mrq.cmd = &brq->cmd;
-@@ -1745,6 +1972,7 @@
+@@ -1745,6 +1945,7 @@
  		brq->cmd.ext_addr = blk_rq_pos(req) >> 32;
  		brq->cmd.has_ext_addr = true;
  	}
@@ -391,7 +361,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  }
  
  #define MMC_MAX_RETRIES		5
-@@ -2309,7 +2537,9 @@
+@@ -2309,7 +2510,9 @@
  	struct request *prev_req = NULL;
  	int err = 0;
  
@@ -402,7 +372,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  
  	mqrq->brq.mrq.done = mmc_blk_mq_req_done;
  
-@@ -2355,6 +2585,21 @@
+@@ -2355,6 +2558,21 @@
  	struct mmc_host *host = card->host;
  	int ret;
  
@@ -424,7 +394,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	ret = mmc_blk_part_switch(card, md->part_type);
  	if (ret)
  		return MMC_REQ_FAILED_TO_START;
-@@ -2518,6 +2763,15 @@
+@@ -2518,6 +2736,15 @@
  	 */
  	md->read_only = mmc_blk_readonly(card);
  
@@ -440,7 +410,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	if (mmc_host_can_cmd23(card->host) && mmc_card_can_cmd23(card))
  		md->flags |= MMC_BLK_CMD23;
  
-@@ -2584,6 +2838,9 @@
+@@ -2584,6 +2811,9 @@
  			      disk_fwnode);
  	if (ret)
  		goto err_put_disk;
@@ -450,7 +420,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  	return md;
  
   err_put_disk:
-@@ -2950,6 +3207,11 @@
+@@ -2950,6 +3180,11 @@
  
  	for (idx = 0; idx < card->nr_parts; idx++) {
  		if (card->part[idx].area_type & MMC_BLK_DATA_AREA_RPMB) {
@@ -462,7 +432,7 @@ CMD0 GO_IDLE_STATE reset in drivers/mmc/core/mmc.c so warm kexec into Stock
  			/*
  			 * RPMB partitions does not provide block access, they
  			 * are only accessed using ioctl():s. Thus create
-@@ -3292,7 +3554,17 @@
+@@ -3292,7 +3527,17 @@
  
  static void mmc_blk_shutdown(struct mmc_card *card)
  {

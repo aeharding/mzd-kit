@@ -825,47 +825,17 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 10. Phase 2B Split-TOOB boot1 Restore, Crash-Loop Rescue & USB Escape Hatch (#52)
+# 10. Retired boot1 GLC1 Restore Guard, Crash-Loop Rescue & USB Escape Hatch (#52)
 # ---------------------------------------------------------------------------
-echo "[10/18] Phase 2B boot1 persistence restore, crash-loop auto-rescue & headless USB escape hatch (#52)"
+echo "[10/18] Retired boot1 GLC1 persistence guard, crash-loop auto-rescue & headless USB escape hatch (#52)"
 
-# 12a: restore_boot1_persistence rejects non-boot1 & symlinked devices fail-closed, accepts valid boot1 image
-B1_MOCK_P="${TMP_ROOT}/mock-boot1-persist"
-B1_MOCK_LOG="${TMP_ROOT}/mock-boot1-persist.args"
-cat > "$B1_MOCK_P" << EOF
-#!/bin/sh
-printf '%s\n' "\$*" > "$B1_MOCK_LOG"
-echo "BOOT1_RESTORE_OK: bytes=524288"
-exit 0
-EOF
-chmod 755 "$B1_MOCK_P"
-
-for bad_b1 in mmcblk0 mmcblk0p1 mmcblk0p2 mmcblk0boot0 mmcblk0rpmb mtd0 ffx00; do
-    : > "${TMP_ROOT}/${bad_b1}"
-    rm -f "$B1_MOCK_LOG"
-    if sh -c ". '${INIT_DIR}/lib-runtime.sh'; restore_boot1_persistence '${TMP_ROOT}/${bad_b1}' '${TMP_ROOT}/b1-shaders' '${TMP_ROOT}/b1-psk' '${TMP_ROOT}/b1-tz' '${B1_MOCK_P}'" >/dev/null 2>&1; then
-        fail "#52: restore_boot1_persistence must reject ${bad_b1}"
-    elif [ ! -e "$B1_MOCK_LOG" ]; then
-        pass "#52: restore_boot1_persistence rejects ${bad_b1} fail-closed"
-    else
-        fail "#52: restore_boot1_persistence invoked persist on forbidden ${bad_b1}"
-    fi
-done
-
-: > "${TMP_ROOT}/mmcblk0boot1.img"
-ln -s "${TMP_ROOT}/mmcblk0boot1.img" "${TMP_ROOT}/mmcblk0boot1.sym"
-if sh -c ". '${INIT_DIR}/lib-runtime.sh'; restore_boot1_persistence '${TMP_ROOT}/mmcblk0boot1.sym' '${TMP_ROOT}/b1-shaders' '${TMP_ROOT}/b1-psk' '${TMP_ROOT}/b1-tz' '${B1_MOCK_P}'" >/dev/null 2>&1; then
-    fail "#52: restore_boot1_persistence must reject symlinked boot1 target"
+# 12a: Legacy GLC1/GLB1 boot1 persistence restore & .boot1-migrated migration are permanently retired
+if ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; type restore_boot1_persistence >/dev/null 2>&1" \
+    && ! grep -Fq 'restore_boot1_persistence' "${INIT_DIR}/init" \
+    && ! grep -Fq '.boot1-migrated' "${INIT_DIR}/lib-runtime.sh"; then
+    pass "#52 / Wave 9B-1: legacy restore_boot1_persistence and .boot1-migrated migration permanently retired"
 else
-    pass "#52: restore_boot1_persistence rejects symlinked boot1 target fail-closed"
-fi
-
-rm -f "$B1_MOCK_LOG"
-if sh -c ". '${INIT_DIR}/lib-runtime.sh'; restore_boot1_persistence '${TMP_ROOT}/mmcblk0boot1.img' '${TMP_ROOT}/b1-shaders' '${TMP_ROOT}/b1-psk' '${TMP_ROOT}/b1-tz' '${B1_MOCK_P}'" >/dev/null 2>&1; then
-    assert_eq "$(cat "$B1_MOCK_LOG")" "restore --boot1-image ${TMP_ROOT}/mmcblk0boot1.img --shader-dir ${TMP_ROOT}/b1-shaders --wifi-psk-out ${TMP_ROOT}/b1-psk --timezone-out ${TMP_ROOT}/b1-tz" \
-        "#52: restore_boot1_persistence passes exact locked #54 CLI flags"
-else
-    fail "#52: restore_boot1_persistence failed on valid mmcblk0boot1.img"
+    fail "#52 / Wave 9B-1: stale restore_boot1_persistence or .boot1-migrated references remain"
 fi
 
 # 12b: supervise.sh --crash-rescue-stock validates numeric window, ignores 2 crashes, triggers on 3rd within 30s, rejects symlinks
@@ -3953,32 +3923,35 @@ fi
 P3P_DIR="${TMP_ROOT}/p3-persist-tests"
 mkdir -p "$P3P_DIR"
 
-# 19a. `is_p3_persist_mounted_rw` strict mountpoint/fstype/rw/symlink validation
+# 19a. `is_p3_persist_mounted_rw` strict mountpoint/fstype/rw/symlink validation (p4-only, rejects p3!)
 P3P_MNT_OK="${P3P_DIR}/mnt-rw"
+P3P_MNT_P3="${P3P_DIR}/mnt-p3-rejected"
 P3P_MNT_WRONGDEV="${P3P_DIR}/mnt-wrongdev"
 P3P_MNT_RO="${P3P_DIR}/mnt-ro"
 P3P_MNT_FAT="${P3P_DIR}/mnt-vfat"
 P3P_MNT_SYM="${P3P_DIR}/mnt-sym"
-mkdir -p "$P3P_MNT_OK" "$P3P_MNT_WRONGDEV" "$P3P_MNT_RO" "$P3P_MNT_FAT"
+mkdir -p "$P3P_MNT_OK" "$P3P_MNT_P3" "$P3P_MNT_WRONGDEV" "$P3P_MNT_RO" "$P3P_MNT_FAT"
 ln -s "$P3P_MNT_OK" "$P3P_MNT_SYM"
 P3P_MOUNTS="${P3P_DIR}/proc-mounts"
 cat > "$P3P_MOUNTS" << EOF
-/dev/mmcblk0p3 / ext4 ro,noatime,nodiratime 0 0
-/dev/mmcblk0p3 ${P3P_MNT_OK} ext4 rw,nosuid,nodev,noexec,noatime,nodiratime,commit=1 0 0
+/dev/mmcblk0p4 / ext4 ro,noatime,nodiratime 0 0
+/dev/mmcblk0p4 ${P3P_MNT_OK} ext4 rw,nosuid,nodev,noexec,noatime,nodiratime,commit=1 0 0
+/dev/mmcblk0p3 ${P3P_MNT_P3} ext4 rw,nosuid,nodev,noexec,noatime,nodiratime,commit=1 0 0
 /dev/sda1 ${P3P_MNT_WRONGDEV} ext4 rw,nosuid,nodev,noexec,noatime 0 0
-/dev/mmcblk0p3 ${P3P_MNT_RO} ext4 ro,norw,noatime 0 0
+/dev/mmcblk0p4 ${P3P_MNT_RO} ext4 ro,norw,noatime 0 0
 /dev/sda1 ${P3P_MNT_FAT} vfat rw,noatime 0 0
 EOF
 if sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_OK}' '${P3P_MOUNTS}'" \
     && sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_OK}/' '${P3P_MOUNTS}'" \
+    && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_P3}' '${P3P_MOUNTS}'" \
     && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_WRONGDEV}' '${P3P_MOUNTS}'" \
     && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_RO}' '${P3P_MOUNTS}'" \
     && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_FAT}' '${P3P_MOUNTS}'" \
     && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_MNT_SYM}' '${P3P_MOUNTS}'" \
     && ! sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_p3_persist_mounted_rw '${P3P_DIR}/missing' '${P3P_MOUNTS}'"; then
-    pass "Path A p3-persist (19a): is_p3_persist_mounted_rw enforces exact mmcblk0p3 ext4 rw & rejects wrong-dev/ro/vfat/norw/symlink"
+    pass "Path A p4-persist (19a): is_p3_persist_mounted_rw enforces exact mmcblk0p4 ext4 rw & rejects p3/wrong-dev/ro/vfat/norw/symlink"
 else
-    fail "Path A p3-persist (19a): is_p3_persist_mounted_rw validation matrix failed"
+    fail "Path A p4-persist (19a): is_p3_persist_mounted_rw validation matrix failed"
 fi
 
 # 19b. `mount_ext4_p3_rw_persist` falls back cleanly from -EBUSY rw to ro -> remount,rw,commit=1 & unwinds on remount error
@@ -4028,7 +4001,7 @@ mkdir -p "${P3P_FRESH}/p3/mzd-boot" "${P3P_FRESH}/run-boot" "${P3P_FRESH}/run-in
 printf 'schema = 1\nactive_slot = "a"\n' > "${P3P_FRESH}/p3/mzd-boot/boot-state.toml"
 printf 'slot=a\nOS_ID=greenlight\n' > "${P3P_FRESH}/run-boot/p3-booted"
 
-P3P_OUT1=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_FRESH}/p3' '${P3P_FRESH}/run-boot' '${P3P_FRESH}/run-init' '${P3P_FRESH}/bt' '${P3P_FRESH}/cp' '${P3P_FRESH}/mzd' '${P3P_FRESH}/sh' ''" 2>&1)
+P3P_OUT1=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_FRESH}/p3' '${P3P_FRESH}/run-boot' '${P3P_FRESH}/run-init' '${P3P_FRESH}/bt' '${P3P_FRESH}/cp' '${P3P_FRESH}/mzd' '${P3P_FRESH}/sh'" 2>&1)
 P3P_RC1=$?
 P3P_PSK1=$(cat "${P3P_FRESH}/p3/mzd-boot/persist/init/wifi-psk" 2>/dev/null || true)
 P3P_RUN_PSK1=$(cat "${P3P_FRESH}/run-init/wifi-psk" 2>/dev/null || true)
@@ -4037,7 +4010,7 @@ P3P_RUN_PSK1=$(cat "${P3P_FRESH}/run-init/wifi-psk" 2>/dev/null || true)
 printf 'CST6CDT,M3.2.0,M11.1.0\n' > "${P3P_FRESH}/p3/mzd-boot/persist/init/timezone"
 rm -rf "${P3P_FRESH}/run-init"
 mkdir -p "${P3P_FRESH}/run-init"
-P3P_OUT2=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_FRESH}/p3' '${P3P_FRESH}/run-boot' '${P3P_FRESH}/run-init' '${P3P_FRESH}/bt' '${P3P_FRESH}/cp' '${P3P_FRESH}/mzd' '${P3P_FRESH}/sh' ''" 2>&1)
+P3P_OUT2=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_FRESH}/p3' '${P3P_FRESH}/run-boot' '${P3P_FRESH}/run-init' '${P3P_FRESH}/bt' '${P3P_FRESH}/cp' '${P3P_FRESH}/mzd' '${P3P_FRESH}/sh'" 2>&1)
 P3P_RC2=$?
 P3P_RUN_PSK2=$(cat "${P3P_FRESH}/run-init/wifi-psk" 2>/dev/null || true)
 P3P_RUN_TZ2=$(cat "${P3P_FRESH}/run-init/timezone" 2>/dev/null || true)
@@ -4048,7 +4021,7 @@ if [ "$P3P_RC1" -eq 0 ] && [ "$P3P_RC2" -eq 0 ] \
     && [ -d "${P3P_FRESH}/p3/mzd-boot/persist/mzd/system" ] \
     && [ -d "${P3P_FRESH}/p3/mzd-boot/persist/mzd/guest" ] \
     && [ -d "${P3P_FRESH}/p3/mzd-boot/persist/shaders" ] \
-    && [ -f "${P3P_FRESH}/p3/mzd-boot/persist/.boot1-migrated" ] \
+    && [ ! -e "${P3P_FRESH}/p3/mzd-boot/persist/.boot1-migrated" ] \
     && [ -f "${P3P_FRESH}/run-init/p3-persist-active" ] \
     && [ -n "$P3P_PSK1" ] && [ "$P3P_PSK1" = "$P3P_RUN_PSK1" ] && [ "$P3P_PSK1" = "$P3P_RUN_PSK2" ] \
     && [ "$P3P_RUN_TZ2" = "CST6CDT,M3.2.0,M11.1.0" ] \
@@ -4056,62 +4029,27 @@ if [ "$P3P_RC1" -eq 0 ] && [ "$P3P_RC2" -eq 0 ] \
     && printf '%s\n' "$P3P_OUT1" | grep -Fq 'wifi_psk=generated' \
     && printf '%s\n' "$P3P_OUT2" | grep -Fq 'wifi_psk=restored' \
     && ! printf '%s\n%s\n' "$P3P_OUT1" "$P3P_OUT2" | grep -Fq "$P3P_PSK1"; then
-    pass "Path A p3-persist (19c): fresh init creates subdirs, pins CSPRNG PSK (never logged), & Boot #2 reloads identical PSK + TZ"
+    pass "Path A p4-persist (19c): fresh init creates subdirs (zero .boot1-migrated), pins CSPRNG PSK (never logged), & Boot #2 reloads identical PSK + TZ"
 else
-    fail "Path A p3-persist (19c): fresh/reload init mismatch (rc1=${P3P_RC1} rc2=${P3P_RC2} psk1=${#P3P_PSK1} tz2=${P3P_RUN_TZ2} out1=${P3P_OUT1} out2=${P3P_OUT2})"
+    fail "Path A p4-persist (19c): fresh/reload init mismatch (rc1=${P3P_RC1} rc2=${P3P_RC2} psk1=${#P3P_PSK1} tz2=${P3P_RUN_TZ2} out1=${P3P_OUT1} out2=${P3P_OUT2})"
 fi
 
-# 19d. One-time legacy boot1 upgrade migration + idempotency + zero UTC0 poison when boot1 lacks TZ
-P3P_MIG="${P3P_DIR}/migrate"
+# 19d. Pre-seeded UTC0 in /run/mzd-init/timezone is NEVER copied into persistent storage (zero UTC0 poison)
+P3P_MIG="${P3P_DIR}/no-utc0-poison"
 mkdir -p "${P3P_MIG}/p3/mzd-boot" "${P3P_MIG}/run-boot" "${P3P_MIG}/run-init" \
     "${P3P_MIG}/bt" "${P3P_MIG}/cp" "${P3P_MIG}/mzd" "${P3P_MIG}/sh"
 printf 'schema = 1\nactive_slot = "a"\n' > "${P3P_MIG}/p3/mzd-boot/boot-state.toml"
 printf 'slot=a\n' > "${P3P_MIG}/run-boot/p3-booted"
-# Simulate init:220 pre-seeding UTC0 in /run/mzd-init/timezone before Step 0e!
 printf 'UTC0\n' > "${P3P_MIG}/run-init/timezone"
-: > "${P3P_MIG}/mmcblk0boot1.img"
-P3P_MIG_CALLS="${P3P_MIG}/boot1-calls.log"
-P3P_MIG_BIN="${P3P_MIG}/mock-mzd-persist"
-cat > "$P3P_MIG_BIN" << EOF
-#!/bin/sh
-printf '%s\n' "\$*" >> "${P3P_MIG_CALLS}"
-psk_out=""
-bz_dir=""
-cp_dir=""
-while [ "\$#" -gt 0 ]; do
-    case "\$1" in
-        --wifi-psk-out) psk_out="\$2"; shift 2 ;;
-        --bluez-dir) bz_dir="\$2"; shift 2 ;;
-        --carplay-dir) cp_dir="\$2"; shift 2 ;;
-        *) shift ;;
-    esac
-done
-[ -n "\$psk_out" ] && printf 'MigratedLegacyPsk9901\n' > "\$psk_out"
-[ -n "\$bz_dir" ] && mkdir -p "\$bz_dir/0E:11:22:33:44:55/AA:BB:CC:DD:EE:FF" && printf '[LinkKey]\n' > "\$bz_dir/0E:11:22:33:44:55/AA:BB:CC:DD:EE:FF/info"
-[ -n "\$cp_dir" ] && mkdir -p "\$cp_dir" && printf 'HAPDATA' > "\$cp_dir/homekit.bin"
-echo "BOOT1_RESTORE_OK: bytes=4194304"
-exit 0
-EOF
-chmod 755 "$P3P_MIG_BIN"
-
-P3P_MIG_OUT1=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_MIG}/p3' '${P3P_MIG}/run-boot' '${P3P_MIG}/run-init' '${P3P_MIG}/bt' '${P3P_MIG}/cp' '${P3P_MIG}/mzd' '${P3P_MIG}/sh' '${P3P_MIG}/mmcblk0boot1.img' '${P3P_MIG_BIN}'" 2>&1)
+P3P_MIG_OUT1=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_MIG}/p3' '${P3P_MIG}/run-boot' '${P3P_MIG}/run-init' '${P3P_MIG}/bt' '${P3P_MIG}/cp' '${P3P_MIG}/mzd' '${P3P_MIG}/sh'" 2>&1)
 P3P_MIG_RC1=$?
-P3P_MIG_OUT2=$(MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_MIG}/p3' '${P3P_MIG}/run-boot' '${P3P_MIG}/run-init' '${P3P_MIG}/bt' '${P3P_MIG}/cp' '${P3P_MIG}/mzd' '${P3P_MIG}/sh' '${P3P_MIG}/mmcblk0boot1.img' '${P3P_MIG_BIN}'" 2>&1)
-P3P_MIG_RC2=$?
-P3P_MIG_CNT=$(wc -l < "$P3P_MIG_CALLS" 2>/dev/null | tr -d ' \t\r\n')
-
-if [ "$P3P_MIG_RC1" -eq 0 ] && [ "$P3P_MIG_RC2" -eq 0 ] \
-    && [ "$P3P_MIG_CNT" = "1" ] \
-    && [ "$(cat "${P3P_MIG}/p3/mzd-boot/persist/init/wifi-psk" 2>/dev/null)" = "MigratedLegacyPsk9901" ] \
-    && [ -f "${P3P_MIG}/p3/mzd-boot/persist/bluetooth/0E:11:22:33:44:55/AA:BB:CC:DD:EE:FF/info" ] \
-    && [ -f "${P3P_MIG}/p3/mzd-boot/persist/carplay/homekit.bin" ] \
+if [ "$P3P_MIG_RC1" -eq 0 ] \
     && [ ! -e "${P3P_MIG}/p3/mzd-boot/persist/init/timezone" ] \
-    && printf '%s\n' "$P3P_MIG_OUT1" | grep -Fq 'MZD_P3_BOOT1_MIGRATED_OK:' \
-    && printf '%s\n' "$P3P_MIG_OUT1" | grep -Fq 'wifi_psk=migrated migrated=1' \
-    && printf '%s\n' "$P3P_MIG_OUT2" | grep -Fq 'wifi_psk=restored migrated=0'; then
-    pass "Path A p3-persist (19d): one-time boot1 migration transfers PSK/BlueZ/CarPlay, skips UTC0 poison, & never re-runs"
+    && [ ! -e "${P3P_MIG}/p3/mzd-boot/persist/.boot1-migrated" ] \
+    && printf '%s\n' "$P3P_MIG_OUT1" | grep -Fq 'wifi_psk=generated'; then
+    pass "Path A p4-persist (19d): fresh persist never copies volatile UTC0 poison and never writes retired .boot1-migrated"
 else
-    fail "Path A p3-persist (19d): boot1 migration mismatch (rc1=${P3P_MIG_RC1} rc2=${P3P_MIG_RC2} calls=${P3P_MIG_CNT} out1=${P3P_MIG_OUT1} out2=${P3P_MIG_OUT2})"
+    fail "Path A p4-persist (19d): UTC0/boot1 guard mismatch (rc1=${P3P_MIG_RC1} out1=${P3P_MIG_OUT1})"
 fi
 
 # 19e. Fail-closed guards: Live-USB Try zero-write, missing p3-booted, missing boot-state.toml, symlinked persist/dest
@@ -4121,20 +4059,20 @@ P3P_TRY="${P3P_DIR}/try-zero-write"
 mkdir -p "${P3P_TRY}/p3/mzd-boot" "${P3P_TRY}/run-boot" "${P3P_TRY}/run-init" "${P3P_TRY}/bt" "${P3P_TRY}/cp" "${P3P_TRY}/mzd" "${P3P_TRY}/sh"
 printf 'schema = 1\n' > "${P3P_TRY}/p3/mzd-boot/boot-state.toml"
 printf 'slot=a\n' > "${P3P_TRY}/run-boot/p3-booted"
-if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; MZD_LIVE_USB_BOOT=1; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh' ''" >/dev/null 2>&1 \
+if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; MZD_LIVE_USB_BOOT=1; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh'" >/dev/null 2>&1 \
     || [ -e "${P3P_TRY}/p3/mzd-boot/persist" ] || [ -e "${P3P_TRY}/run-init/p3-persist-active" ]; then
     P3P_GUARD_OK=0
 fi
 # (ii) Missing p3-booted guard MUST refuse!
 rm -f "${P3P_TRY}/run-boot/p3-booted"
-if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh' ''" >/dev/null 2>&1 \
+if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh'" >/dev/null 2>&1 \
     || [ -e "${P3P_TRY}/p3/mzd-boot/persist" ]; then
     P3P_GUARD_OK=0
 fi
 # (iii) Missing boot-state.toml MUST refuse loudly!
 printf 'slot=a\n' > "${P3P_TRY}/run-boot/p3-booted"
 rm -f "${P3P_TRY}/p3/mzd-boot/boot-state.toml"
-if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p3 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh' ''" >/dev/null 2>&1; then
+if MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${P3P_TRY}/p3' '${P3P_TRY}/run-boot' '${P3P_TRY}/run-init' '${P3P_TRY}/bt' '${P3P_TRY}/cp' '${P3P_TRY}/mzd' '${P3P_TRY}/sh'" >/dev/null 2>&1; then
     P3P_GUARD_OK=0
 fi
 # (iv) Symlinked persist dir OR symlinked runtime destination MUST refuse loudly!
@@ -4224,49 +4162,51 @@ if [ "$P3P_TRY_SETTLE_RC" -eq 0 ] \
     && printf '%s\n' "$P3P_TRY_SETTLE_OUT" | grep -Fq 'BOOT_SETTLE_SKIPPED: live_usb_zero_write' \
     && grep -Fq 'export MESA_SHADER_CACHE_DIR=/tmp/mesa-shader-cache' "${INIT_DIR}/init" \
     && grep -Fq 'export XDG_CACHE_HOME=/var/cache' "${INIT_DIR}/init" \
-    && grep -Fq 'MZD_PATH_A_DEV=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3' "${INIT_DIR}/init" \
+    && grep -Fq 'MZD_PATH_A_DEV=$(resolve_path_a_data_dev /dev/mmcblk0p4' "${INIT_DIR}/init" \
     && grep -Fq 'init_path_a_p3_persistence "$MZD_PATH_A_DEV" /mnt/p3-persist' "${INIT_DIR}/init" \
     && grep -Fq 'MZD_LIVE_USB_ZERO_WRITE:' "${INIT_DIR}/init" \
     && grep -Fq 'if [ "$MZD_P3_PERSIST_ACTIVE" -eq 0 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]' "${INIT_DIR}/init" \
     && grep -Fq 'if [ "$path_a_settle_spawned" -eq 0 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]' "${INIT_DIR}/init"; then
-    pass "Path A p3-persist (19g): settle-boot.sh skips Live-USB Try (0 writes) and /init wires p4/p3 persist + zero-write Try cleanly"
+    pass "Path A p4-persist (19g): settle-boot.sh skips Live-USB Try (0 writes) and /init wires p4-only persist + zero-write Try cleanly"
 else
-    fail "Path A p3-persist (19g): Live-USB zero-write or /init p3-persist wiring failed (rc=${P3P_TRY_SETTLE_RC} out=${P3P_TRY_SETTLE_OUT})"
+    fail "Path A p4-persist (19g): Live-USB zero-write or /init p4-persist wiring failed (rc=${P3P_TRY_SETTLE_RC} out=${P3P_TRY_SETTLE_OUT})"
 fi
 
 echo ""
-echo "[20/20] Two-Stage 4-Partition p4 awareness (p4 preference, symlink rejection, legacy p3 fallback)"
+echo "[20/20] Two-Stage 4-Partition strict p4-only enforcement (zero legacy p3 fallback, symlink rejection)"
 
 P4_DIR="${TMP_ROOT}/p4-awareness-test"
 mkdir -p "${P4_DIR}/dev" "${P4_DIR}/live-p4/mzd-boot"
 : > "${P4_DIR}/dev/mmcblk0p3"
 : > "${P4_DIR}/dev/mmcblk0p4"
 
-# 20a. Prefers p4 when both p4 and p3 exist
-P4_GOT=$(MZD_P3_DEV="" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' '${P4_DIR}/dev/mmcblk0p3' 1")
+# 20a. Resolves p4 cleanly when p4 exists
+P4_GOT=$(MZD_P3_DEV="" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' 1")
 if [ "$P4_GOT" = "${P4_DIR}/dev/mmcblk0p4" ]; then
-    pass "Two-Stage p4 (20a): resolve_path_a_data_dev prefers mmcblk0p4 over mmcblk0p3 when p4 exists"
+    pass "Two-Stage p4 (20a): resolve_path_a_data_dev resolves mmcblk0p4 cleanly"
 else
     fail "Two-Stage p4 (20a): expected p4, got '${P4_GOT}'"
 fi
 
-# 20b. Falls back cleanly to legacy p3 when p4 is absent
+# 20b. Fails closed when p4 is absent (NEVER falls back to 16 MiB Stage 2 p3!)
 rm -f "${P4_DIR}/dev/mmcblk0p4"
-P4_FB=$(MZD_P3_DEV="" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' '${P4_DIR}/dev/mmcblk0p3' 1")
-if [ "$P4_FB" = "${P4_DIR}/dev/mmcblk0p3" ]; then
-    pass "Two-Stage p4 (20b): resolve_path_a_data_dev falls back to legacy mmcblk0p3 when p4 is absent"
+P4_FB_RC=0
+P4_FB=$(MZD_P3_DEV="" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' 1") || P4_FB_RC=$?
+if [ "$P4_FB_RC" -ne 0 ] && [ -z "$P4_FB" ]; then
+    pass "Two-Stage p4 (20b): resolve_path_a_data_dev fails closed when mmcblk0p4 is absent (zero p3 fallback)"
 else
-    fail "Two-Stage p4 (20b): expected legacy p3 fallback, got '${P4_FB}'"
+    fail "Two-Stage p4 (20b): expected fail-closed rc!=0 & empty output, got rc=${P4_FB_RC} out='${P4_FB}'"
 fi
 
-# 20c. Rejects symlinked p4 (falls back to non-symlink p3) & honors explicit MZD_P3_DEV
+# 20c. Rejects symlinked p4 fail-closed & honors explicit MZD_P3_DEV override
 ln -s "${P4_DIR}/dev/mmcblk0p3" "${P4_DIR}/dev/mmcblk0p4"
-P4_SYM=$(MZD_P3_DEV="" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' '${P4_DIR}/dev/mmcblk0p3' 1")
-P4_OVR=$(MZD_P3_DEV="/dev/custom-p4" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' '${P4_DIR}/dev/mmcblk0p3' 1")
-if [ "$P4_SYM" = "${P4_DIR}/dev/mmcblk0p3" ] && [ "$P4_OVR" = "/dev/custom-p4" ]; then
-    pass "Two-Stage p4 (20c): symlinked p4 rejected & explicit MZD_P3_DEV override honored"
+P4_SYM_RC=0
+P4_SYM=$(MZD_P3_DEV="" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' 1") || P4_SYM_RC=$?
+P4_OVR=$(MZD_P3_DEV="/dev/custom-p4" sh -c ". '${INIT_DIR}/lib-runtime.sh'; resolve_path_a_data_dev '${P4_DIR}/dev/mmcblk0p4' 1")
+if [ "$P4_SYM_RC" -ne 0 ] && [ -z "$P4_SYM" ] && [ "$P4_OVR" = "/dev/custom-p4" ]; then
+    pass "Two-Stage p4 (20c): symlinked p4 rejected fail-closed & explicit MZD_P3_DEV override honored"
 else
-    fail "Two-Stage p4 (20c): symlink/override check failed (sym='${P4_SYM}' ovr='${P4_OVR}')"
+    fail "Two-Stage p4 (20c): symlink/override check failed (sym_rc=${P4_SYM_RC} sym='${P4_SYM}' ovr='${P4_OVR}')"
 fi
 
 # 20d. Live RW /dev/mmcblk0p4 persistence mount & settle_path_a_boot_state
@@ -4452,54 +4392,45 @@ else
     fail "Stage 1 runtime (21d): MZB1 settle check failed (rc=${S1_SETTLE_RC} fail_rc=${S1_FAIL_RC} try_rc=${S1_TRY_RC} log='$(cat "$S1_MZB1_LOG" 2>/dev/null)' out='${S1_SETTLE_OUT}')"
 fi
 
-# 21e (P1-4): wait_for_stage1_data_dev handles async eMMC probe, p3-before-p4 grace preference,
-#             legacy 3-partition fallback, and loud PATH_A_DISPATCH_FAIL timeout!
+# 21e (P1-4): wait_for_stage1_data_dev handles async eMMC probe, strict p4-only resolution
+#             (zero fallback to 16 MiB Stage 2 p3!), and loud PATH_A_DISPATCH_FAIL timeout!
 S1_WAIT_DIR="${S1_DIR}/wait-dev"
-mkdir -p "${S1_WAIT_DIR}/sys-empty" "${S1_WAIT_DIR}/sys-has-p4/mmcblk0p4"
+mkdir -p "${S1_WAIT_DIR}"
 
 # Case 1: 0 ms fast-path when p4 already exists
 : > "${S1_WAIT_DIR}/p4-fast"
 S1_W_FAST=$(sh -c "
     . '${INIT_DIR}/lib-runtime.sh'
-    wait_for_stage1_data_dev '${S1_WAIT_DIR}/p4-fast' '${S1_WAIT_DIR}/p3-fast' 10 10000 3 '${S1_WAIT_DIR}/sys-empty' 1
+    wait_for_stage1_data_dev '${S1_WAIT_DIR}/p4-fast' 10 10000 1
 ")
 
-# Case 2: p3 appears FIRST, then p4 arrives 40 ms later -> MUST prefer p4 (never hijacked by p3!)
-: > "${S1_WAIT_DIR}/p3-race"
+# Case 2: async eMMC probe where p4 arrives 40 ms later -> resolves p4 cleanly
 ( sleep 0.04; : > "${S1_WAIT_DIR}/p4-race" ) &
 S1_W_RACE=$(sh -c "
     . '${INIT_DIR}/lib-runtime.sh'
-    wait_for_stage1_data_dev '${S1_WAIT_DIR}/p4-race' '${S1_WAIT_DIR}/p3-race' 50 10000 8 '${S1_WAIT_DIR}/sys-empty' 1
+    wait_for_stage1_data_dev '${S1_WAIT_DIR}/p4-race' 50 10000 1
 ")
 wait
 
-# Case 3: legacy 3-partition (only p3 exists, no sysfs mmcblk0p4) -> falls back to p3 after grace window
-: > "${S1_WAIT_DIR}/p3-legacy"
-S1_W_LEG=$(sh -c "
-    . '${INIT_DIR}/lib-runtime.sh'
-    wait_for_stage1_data_dev '${S1_WAIT_DIR}/p4-missing' '${S1_WAIT_DIR}/p3-legacy' 20 10000 2 '${S1_WAIT_DIR}/sys-empty' 1
-")
-
-# Case 4: p3 present while sysfs reports mmcblk0p4 exists, but p4 dev node never arrives -> MUST fail loudly (never mount 16 MiB p3!)
+# Case 3: p4 dev node never arrives -> MUST fail loudly (never fall back to 16 MiB Stage 2 p3!)
 S1_W_TO_RC=0
 S1_W_TO_OUT=$(sh -c "
     . '${INIT_DIR}/lib-runtime.sh'
-    wait_for_stage1_data_dev '${S1_WAIT_DIR}/p4-never' '${S1_WAIT_DIR}/p3-legacy' 3 10000 1 '${S1_WAIT_DIR}/sys-has-p4' 1
+    wait_for_stage1_data_dev '${S1_WAIT_DIR}/p4-never' 3 10000 1
 " 2>&1) || S1_W_TO_RC=$?
 
 if [ "$S1_W_FAST" = "${S1_WAIT_DIR}/p4-fast" ] \
     && [ "$S1_W_RACE" = "${S1_WAIT_DIR}/p4-race" ] \
-    && [ "$S1_W_LEG" = "${S1_WAIT_DIR}/p3-legacy" ] \
     && [ "$S1_W_TO_RC" -ne 0 ] \
     && printf '%s\n' "$S1_W_TO_OUT" | grep -Fq "PATH_A_DISPATCH_FAIL: stage1 timed out"; then
-    pass "Stage 1 runtime (21e): wait_for_stage1_data_dev handles 0ms fast-path, p3-before-p4 race, legacy p3 fallback, and loud timeout failure"
+    pass "Stage 1 runtime (21e): wait_for_stage1_data_dev handles 0ms fast-path, async p4 arrival, and loud p4-only timeout failure"
 else
-    fail "Stage 1 runtime (21e): wait_for_stage1_data_dev failed (fast='${S1_W_FAST}' race='${S1_W_RACE}' leg='${S1_W_LEG}' to_rc=${S1_W_TO_RC} to_out='${S1_W_TO_OUT}')"
+    fail "Stage 1 runtime (21e): wait_for_stage1_data_dev failed (fast='${S1_W_FAST}' race='${S1_W_RACE}' to_rc=${S1_W_TO_RC} to_out='${S1_W_TO_OUT}')"
 fi
 
 # 21f: Minimal Stage 1 `slot-init` fast handoff + `--emit-slot-initramfs` fail-closed firmware check + init fast-boot invariants
 SI_MOCK="${TMP_ROOT}/slot-init-mock"
-mkdir -p "${SI_MOCK}/run" "${SI_MOCK}/p4/mzd-boot/slots/a/rootfs" "${SI_MOCK}/sys-empty"
+mkdir -p "${SI_MOCK}/run" "${SI_MOCK}/p4/mzd-boot/slots/a/rootfs"
 printf '#!/bin/sh\nexit 0\n' > "${SI_MOCK}/p4/mzd-boot/slots/a/rootfs/init"
 chmod +x "${SI_MOCK}/p4/mzd-boot/slots/a/rootfs/init"
 cat > "${SI_MOCK}/p4/mzd-boot/boot-state.toml" << 'EOF'
@@ -4517,8 +4448,6 @@ printf 'console=ttymxc1,115200 rdinit=/init mzd_boot.stage1_ver=1.0.0 mzd_boot.s
 SI_OUT=$(MZD_SLOT_INIT_TEST_MODE=1 \
     MZD_SLOT_PROC_CMDLINE="${SI_MOCK}/cmdline" \
     MZD_SLOT_P4_DEV="${SI_MOCK}/dev-p4" \
-    MZD_SLOT_P3_DEV="${SI_MOCK}/dev-p3-absent" \
-    MZD_SLOT_SYS_MMC0="${SI_MOCK}/sys-empty" \
     MZD_SLOT_RUN_BOOT="${SI_MOCK}/run" \
     MZD_SLOT_P4_MNT="${SI_MOCK}/p4" \
     sh "${INIT_DIR}/slot-init" 2>&1)
@@ -4539,13 +4468,11 @@ SI_MISS_OUT=$(MZD_SLOT_INIT_TEST_MODE=1 \
     MZD_SLOT_WAIT_TICKS=3 \
     MZD_SLOT_PROC_CMDLINE="${SI_MOCK}/cmdline" \
     MZD_SLOT_P4_DEV="${SI_MOCK}/dev-p4-missing" \
-    MZD_SLOT_P3_DEV="${SI_MOCK}/dev-p3-missing" \
-    MZD_SLOT_SYS_MMC0="${SI_MOCK}/sys-empty" \
     MZD_SLOT_RUN_BOOT="${SI_MOCK}/run2" \
     MZD_SLOT_P4_MNT="${SI_MOCK}/p4" \
     sh "${INIT_DIR}/slot-init" 2>&1) || SI_MISS_RC=$?
 if [ "$SI_MISS_RC" -ne 0 ] && printf '%s\n' "$SI_MISS_OUT" | grep -Fq "PATH_A_DISPATCH_FAIL:"; then
-    pass "Stage 1 slot-init (21f-2): fails loudly when eMMC data device is unavailable"
+    pass "Stage 1 slot-init (21f-2): fails loudly when mmcblk0p4 data device is unavailable"
 else
     fail "Stage 1 slot-init (21f-2): did not fail closed (rc=${SI_MISS_RC} out='${SI_MISS_OUT}')"
 fi
@@ -4776,7 +4703,6 @@ mkdir -p "${W7B_BB}/run-boot/p4-root" "${W7B_BB}/run-init" \
     "${W7B_BB}/bt" "${W7B_BB}/cp" "${W7B_BB}/mzd" "${W7B_BB}/sh"
 printf 'schema = 1\nactive_slot = "a"\n' > "${W7B_BB}/p3-mnt/mzd-boot/boot-state.toml"
 printf 'slot=a\n' > "${W7B_BB}/run-boot/p3-booted"
-printf 'migrated=0\n' > "${W7B_BB}/p3-mnt/mzd-boot/persist/.boot1-migrated"
 printf 'StableCarPsk12345678\n' > "${W7B_BB}/p3-mnt/mzd-boot/persist/init/wifi-psk"
 W7B_BB_PM="${W7B_BB}/proc-mounts"
 W7B_BB_LOG="${W7B_BB}/mount-calls.log"

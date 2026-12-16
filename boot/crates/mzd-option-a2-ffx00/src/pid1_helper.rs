@@ -16,8 +16,9 @@
 //!    - `/lib/modules/<release>/kernel/datalight/ffxblk/ffxblk.ko`
 //! 3. Waits up to 5 s for `/dev/ffx00` (with `SYS_mknodat` fallback from `/sys/block/ffx00/dev`).
 //! 4. Parses strictly validated `/gl-fh/action.env` (`KEY=VALUE`, `<= 8 KiB`, `O_NOFOLLOW`, zero
-//!    shell evaluation!) and executes in-process `revert_to_factory`, `install_split_toob`, or
-//!    `install_option_a2` with full Stage-0 safety and SHA-256 readback verification.
+//!    shell evaluation!) and executes in-process `revert_to_factory`, `path-a-uninstall`,
+//!    `backup-stock`, or the interactive Stage 2 `/dev/fb0` menu with full safety and SHA-256
+//!    readback verification.
 //! 5. Emits `GL_FLASH_HELPER_OK` / `GL_FLASH_HELPER_FAIL`, calls `sync(); sync();`, and invokes
 //!    `reboot(LINUX_REBOOT_CMD_RESTART)` (`~3–4 s` round-trip, skipping Stock JCI/Opera!).
 
@@ -30,20 +31,15 @@ use crate::mzf1::{
 };
 #[cfg(target_os = "linux")]
 use crate::path_a::{
-    MzdBootPayloadSpec, PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions,
-    ProgressEmitKind, ProgressEmitThrottle, RootfsSource, SlotOsInstallSpec,
-    execute_path_a_install_or_resume, execute_path_a_uninstall_or_resume,
+    PathAOps, PathAProgressPhase, PathAUninstallOptions, ProgressEmitKind, ProgressEmitThrottle,
+    execute_path_a_uninstall_or_resume,
 };
 #[cfg(target_os = "linux")]
 use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind, probe_scratch_directory};
 use crate::sha256::Digest;
 use crate::{
-    DEFAULT_LINUX7_CMDLINE, InstallOptions, OptionA2Error, RevertOptions, SplitInstallOptions,
-    WriteSafetyAuth, install_option_a2, install_split_toob, revert_to_factory,
-    revert_to_factory_from_bytes,
+    OptionA2Error, RevertOptions, WriteSafetyAuth, revert_to_factory, revert_to_factory_from_bytes,
 };
-#[cfg(target_os = "linux")]
-use mzd_boot_layout::boot_state::SlotBootMode;
 #[cfg(target_os = "linux")]
 use mzd_boot_layout::recovery::{
     RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation, RecoveryStage,
@@ -51,8 +47,8 @@ use mzd_boot_layout::recovery::{
 };
 #[cfg(target_os = "linux")]
 use mzd_boot_layout::{
-    DiskGeometry, RELFS_BULK_RESTORE_MOUNT_OPTS, ShrinkPolicy, build_fsck_relfs_args,
-    build_mkfs_relfs_args, validate_relfs_mount_opts,
+    DiskGeometry, RELFS_BULK_RESTORE_MOUNT_OPTS, build_fsck_relfs_args, build_mkfs_relfs_args,
+    validate_relfs_mount_opts,
 };
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -93,36 +89,6 @@ pub enum FlashHelperConfig {
         scrub_boot1: bool,
         boot1_path: Option<PathBuf>,
         os_name: String,
-        expected_stock_sha256: Option<Digest>,
-    },
-    Update {
-        factory_sector0_path: PathBuf,
-        kernel_path: PathBuf,
-        expected_kernel_sha256: Digest,
-        initramfs_path: Option<PathBuf>,
-        expected_initramfs_sha256: Option<Digest>,
-        cmdline: String,
-        embed_stock_cpio: bool,
-        boot1_path: Option<PathBuf>,
-        os_name: String,
-        expected_stock_sha256: Option<Digest>,
-    },
-    /// Path A first-time `mmcblk0p1` shrink + `mmcblk0p3` creation + Slot A install + standalone
-    /// `mzd-boot` flash (or automatic `MZD_RECOVERY/` resume), strictly inside Stock 3.0.35 PID 1.
-    PathAInstall {
-        factory_sector0_path: PathBuf,
-        kernel_path: PathBuf,
-        expected_kernel_sha256: Digest,
-        initramfs_path: PathBuf,
-        expected_initramfs_sha256: Digest,
-        cmdline: String,
-        rootfs_rel: String,
-        expected_rootfs_sha256: Option<Digest>,
-        os_id: Option<String>,
-        os_name: String,
-        os_version: Option<String>,
-        scratch_dev: Option<String>,
-        boot1_path: Option<PathBuf>,
         expected_stock_sha256: Option<Digest>,
     },
     /// Option 2A full Uninstall (or `MZD_RECOVERY/` resume) back to 0-byte-diff factory Stock
@@ -173,24 +139,6 @@ fn parse_bool01(val: &str, key: &str) -> Result<bool, OptionA2Error> {
     }
 }
 
-fn validate_action_rel_dir(raw: &str, key: &str) -> Result<String, OptionA2Error> {
-    if raw.is_empty()
-        || raw.len() > 128
-        || raw.starts_with('/')
-        || raw.ends_with('/')
-        || raw.contains('\\')
-        || raw.bytes().any(|b| !(0x20..=0x7e).contains(&b))
-        || raw
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(OptionA2Error::InvalidInput(format!(
-            "invalid {key} `{raw}` (must be a clean relative path)"
-        )));
-    }
-    Ok(raw.to_string())
-}
-
 fn validate_action_scratch_dev(raw: &str) -> Result<String, OptionA2Error> {
     let valid = raw.starts_with("/dev/sd")
         && raw.len() >= 8
@@ -213,19 +161,9 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
     let mut scrub_boot1 = false;
     let mut scrub_boot1_explicit = false;
     let mut boot1_path: Option<PathBuf> = None;
-    let mut os_id: Option<String> = None;
     let mut os_name = DEFAULT_OS_DISPLAY_NAME.to_string();
-    let mut os_version: Option<String> = None;
-    let mut rootfs_rel: Option<String> = None;
-    let mut expected_rootfs_sha256: Option<Digest> = None;
     let mut scratch_dev: Option<String> = None;
     let mut expected_stock_sha256: Option<Digest> = None;
-    let mut kernel_path: Option<PathBuf> = None;
-    let mut expected_kernel_sha256: Option<Digest> = None;
-    let mut initramfs_path: Option<PathBuf> = None;
-    let mut expected_initramfs_sha256: Option<Digest> = None;
-    let mut cmdline = DEFAULT_LINUX7_CMDLINE.to_string();
-    let mut embed_stock_cpio = true;
     let mut initial_screen = crate::stage2_menu::Stage2InitialScreen::Menu;
     let mut carrier_bin_path: Option<PathBuf> = None;
     let mut kexec_module_path: Option<PathBuf> = None;
@@ -269,41 +207,8 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
                     boot1_path = Some(PathBuf::from(val));
                 }
             }
-            "GL_FH_OS_ID" => {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    if !mzd_boot_layout::boot_state::is_valid_os_id(trimmed) {
-                        return Err(OptionA2Error::InvalidInput(format!(
-                            "invalid GL_FH_OS_ID `{trimmed}`"
-                        )));
-                    }
-                    os_id = Some(trimmed.to_string());
-                }
-            }
             "GL_FH_OS_NAME" => {
                 os_name = sanitize_os_display_name(val);
-            }
-            "GL_FH_OS_VERSION" => {
-                let cleaned: String = val
-                    .trim()
-                    .chars()
-                    .filter(|c| c.is_ascii() && (0x20..=0x7e).contains(&(*c as u32)))
-                    .take(24)
-                    .collect();
-                if !cleaned.is_empty() {
-                    os_version = Some(cleaned);
-                }
-            }
-            "GL_FH_ROOTFS_REL" => {
-                if !val.is_empty() {
-                    rootfs_rel = Some(validate_action_rel_dir(val, key)?);
-                }
-            }
-            "GL_FH_ROOTFS_SHA256" => {
-                if !val.is_empty() {
-                    expected_rootfs_sha256 =
-                        Some(Digest::from_hex(val).map_err(OptionA2Error::InvalidInput)?);
-                }
             }
             "GL_FH_SCRATCH_DEV" => {
                 if !val.is_empty() {
@@ -314,44 +219,6 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
                 if !val.is_empty() {
                     expected_stock_sha256 =
                         Some(Digest::from_hex(val).map_err(OptionA2Error::InvalidInput)?);
-                }
-            }
-            "GL_FH_KERNEL_PATH" => {
-                if !val.is_empty() {
-                    kernel_path = Some(PathBuf::from(val));
-                }
-            }
-            "GL_FH_KERNEL_SHA256" => {
-                if !val.is_empty() {
-                    expected_kernel_sha256 =
-                        Some(Digest::from_hex(val).map_err(OptionA2Error::InvalidInput)?);
-                }
-            }
-            "GL_FH_INITRAMFS_PATH" => {
-                if !val.is_empty() {
-                    initramfs_path = Some(PathBuf::from(val));
-                }
-            }
-            "GL_FH_INITRAMFS_SHA256" => {
-                if !val.is_empty() {
-                    expected_initramfs_sha256 =
-                        Some(Digest::from_hex(val).map_err(OptionA2Error::InvalidInput)?);
-                }
-            }
-            "GL_FH_CMDLINE" => {
-                if val.is_empty() {
-                    return Err(OptionA2Error::InvalidInput(
-                        "GL_FH_CMDLINE must not be empty".to_string(),
-                    ));
-                }
-                cmdline = val.to_string();
-            }
-            "GL_FH_EMBED_STOCK" => {
-                embed_stock_cpio = parse_bool01(val, key)?;
-                if !embed_stock_cpio {
-                    return Err(OptionA2Error::SafetyInterlock(
-                        "GL_FH_EMBED_STOCK=0 is forbidden: Split-TOOB updates MUST preserve embedded Stock 3.0.35".to_string(),
-                    ));
                 }
             }
             "GL_FH_INITIAL_SCREEN" => {
@@ -400,80 +267,6 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
             os_name,
             expected_stock_sha256,
         }),
-        Some("update") => {
-            let kpath = kernel_path.ok_or_else(|| {
-                OptionA2Error::InvalidInput("update action missing GL_FH_KERNEL_PATH".to_string())
-            })?;
-            let ksha = expected_kernel_sha256.ok_or_else(|| {
-                OptionA2Error::InvalidInput("update action missing GL_FH_KERNEL_SHA256".to_string())
-            })?;
-            if initramfs_path.is_some() && expected_initramfs_sha256.is_none() {
-                return Err(OptionA2Error::InvalidInput(
-                    "update action with GL_FH_INITRAMFS_PATH requires GL_FH_INITRAMFS_SHA256"
-                        .to_string(),
-                ));
-            }
-            if initramfs_path.is_none() && expected_initramfs_sha256.is_some() {
-                return Err(OptionA2Error::InvalidInput(
-                    "GL_FH_INITRAMFS_SHA256 supplied without GL_FH_INITRAMFS_PATH".to_string(),
-                ));
-            }
-            Ok(FlashHelperConfig::Update {
-                factory_sector0_path: factory_sector0,
-                kernel_path: kpath,
-                expected_kernel_sha256: ksha,
-                initramfs_path,
-                expected_initramfs_sha256,
-                cmdline,
-                embed_stock_cpio,
-                boot1_path,
-                os_name,
-                expected_stock_sha256,
-            })
-        }
-        Some("path-a-install") => {
-            let kpath = kernel_path.ok_or_else(|| {
-                OptionA2Error::InvalidInput(
-                    "path-a-install action missing GL_FH_KERNEL_PATH".to_string(),
-                )
-            })?;
-            let ksha = expected_kernel_sha256.ok_or_else(|| {
-                OptionA2Error::InvalidInput(
-                    "path-a-install action missing GL_FH_KERNEL_SHA256".to_string(),
-                )
-            })?;
-            let irpath = initramfs_path.ok_or_else(|| {
-                OptionA2Error::InvalidInput(
-                    "path-a-install action missing GL_FH_INITRAMFS_PATH".to_string(),
-                )
-            })?;
-            let irsha = expected_initramfs_sha256.ok_or_else(|| {
-                OptionA2Error::InvalidInput(
-                    "path-a-install action missing GL_FH_INITRAMFS_SHA256".to_string(),
-                )
-            })?;
-            let rf_rel = rootfs_rel.ok_or_else(|| {
-                OptionA2Error::InvalidInput(
-                    "path-a-install action missing GL_FH_ROOTFS_REL".to_string(),
-                )
-            })?;
-            Ok(FlashHelperConfig::PathAInstall {
-                factory_sector0_path: factory_sector0,
-                kernel_path: kpath,
-                expected_kernel_sha256: ksha,
-                initramfs_path: irpath,
-                expected_initramfs_sha256: irsha,
-                cmdline,
-                rootfs_rel: rf_rel,
-                expected_rootfs_sha256,
-                os_id,
-                os_name,
-                os_version,
-                scratch_dev,
-                boot1_path,
-                expected_stock_sha256,
-            })
-        }
         Some("path-a-uninstall") => Ok(FlashHelperConfig::PathAUninstall {
             factory_sector0_path: factory_sector0,
             os_name,
@@ -497,7 +290,7 @@ pub fn parse_action_env(raw: &str) -> Result<FlashHelperConfig, OptionA2Error> {
             ),
         }),
         Some(other) => Err(OptionA2Error::InvalidInput(format!(
-            "unsupported GL_FH_ACTION `{other}` (expected uninstall, update, path-a-install, path-a-uninstall, or stage2-menu)"
+            "unsupported GL_FH_ACTION `{other}` (expected uninstall, path-a-uninstall, or stage2-menu)"
         ))),
         None => Err(OptionA2Error::InvalidInput(
             "action.env missing GL_FH_ACTION".to_string(),
@@ -594,87 +387,9 @@ pub fn execute_flash_helper_action(
                 ),
             })
         }
-        FlashHelperConfig::Update {
-            factory_sector0_path,
-            kernel_path,
-            expected_kernel_sha256,
-            initramfs_path,
-            expected_initramfs_sha256,
-            cmdline,
-            embed_stock_cpio,
-            boot1_path,
-            os_name: _,
-            expected_stock_sha256,
-        } => {
-            let effective_boot1 = boot1_path.clone().or_else(|| {
-                if !auth.allow_regular_file && Path::new(DEFAULT_BOOT1_DEVICE).exists() {
-                    Some(PathBuf::from(DEFAULT_BOOT1_DEVICE))
-                } else {
-                    None
-                }
-            });
-            if let Some(ir_path) = initramfs_path {
-                let rep = install_split_toob(
-                    target,
-                    kernel_path,
-                    ir_path,
-                    factory_sector0_path,
-                    &SplitInstallOptions {
-                        cmdline: cmdline.clone(),
-                        expected_stock_sha256: *expected_stock_sha256,
-                        expected_kernel_sha256: Some(*expected_kernel_sha256),
-                        expected_initramfs_sha256: *expected_initramfs_sha256,
-                        embed_stock_cpio: *embed_stock_cpio,
-                        backup_stock_out: None,
-                        boot1_path: effective_boot1,
-                        allow_upgrade_from_option_a2: true,
-                        require_clean_canvas: true,
-                        stage_a_only: false,
-                        dry_run: false,
-                        auth,
-                    },
-                )?;
-                Ok(FlashHelperExecReport {
-                    action: "update",
-                    detail: format!(
-                        "layout=split-toob kernel_sha256={} initrd_sha256={} new_sector0_sha256={} stock_1_7788_sha256={} embedded_stock={} mzf1={}",
-                        rep.kernel_sha256,
-                        rep.initrd_total_sha256,
-                        rep.new_sector0_sha256,
-                        rep.stock_protected_sha256,
-                        usize::from(rep.embedded_stock_cpio),
-                        usize::from(rep.mzf1_outcome.is_some()),
-                    ),
-                })
-            } else {
-                let rep = install_option_a2(
-                    target,
-                    kernel_path,
-                    factory_sector0_path,
-                    &InstallOptions {
-                        cmdline: cmdline.clone(),
-                        expected_stock_sha256: *expected_stock_sha256,
-                        expected_zimage_sha256: Some(*expected_kernel_sha256),
-                        allow_upgrade_from_option_a2: true,
-                        stage_a_only: false,
-                        dry_run: false,
-                        auth,
-                    },
-                )?;
-                Ok(FlashHelperExecReport {
-                    action: "update",
-                    detail: format!(
-                        "layout=single-toob zimage_sha256={} new_sector0_sha256={} stock_1_7788_sha256={}",
-                        rep.zimage_sha256, rep.new_sector0_sha256, rep.stock_protected_sha256,
-                    ),
-                })
-            }
-        }
-        FlashHelperConfig::PathAInstall { .. }
-        | FlashHelperConfig::PathAUninstall { .. }
-        | FlashHelperConfig::Stage2Menu { .. } => {
+        FlashHelperConfig::PathAUninstall { .. } | FlashHelperConfig::Stage2Menu { .. } => {
             Err(OptionA2Error::SafetyInterlock(
-                "Path A and Stage 2 menu actions must execute via PID-1 flash-helper or `option-a2-ffx00 {path-a-install,path-a-uninstall,stage2-menu}`".to_string(),
+                "Path A uninstall and Stage 2 menu actions must execute via PID-1 flash-helper or `option-a2-ffx00 {path-a-uninstall,stage2-menu}`".to_string(),
             ))
         }
     }
@@ -1010,14 +725,11 @@ where
     true
 }
 
-/// Return `true` when `cfg` needs `/dev/mmcblk0*` eMMC block devices in PID-1 (`PathAInstall`,
-/// `PathAUninstall`, `Update` for `MZF1` `boot1` anchor, or `Uninstall` with `scrub_boot1=true`).
+/// Return `true` when `cfg` needs `/dev/mmcblk0*` eMMC block devices in PID-1 (`PathAUninstall`,
+/// `Stage2Menu`, or `Uninstall` with `scrub_boot1=true`).
 pub fn needs_mmc_modules(cfg: &FlashHelperConfig) -> bool {
     match cfg {
-        FlashHelperConfig::PathAInstall { .. }
-        | FlashHelperConfig::PathAUninstall { .. }
-        | FlashHelperConfig::Update { .. }
-        | FlashHelperConfig::Stage2Menu { .. } => true,
+        FlashHelperConfig::PathAUninstall { .. } | FlashHelperConfig::Stage2Menu { .. } => true,
         FlashHelperConfig::Uninstall { scrub_boot1, .. } => *scrub_boot1,
     }
 }
@@ -1071,10 +783,7 @@ pub fn validate_vip_spi_dev(path: &str) -> Result<(), OptionA2Error> {
 /// (`~3.3 s`) can still succeed as an emergency undo if `spidev.ko` is absent.
 pub fn requires_vip_keepalive(cfg: &FlashHelperConfig) -> bool {
     match cfg {
-        FlashHelperConfig::Update { .. }
-        | FlashHelperConfig::PathAInstall { .. }
-        | FlashHelperConfig::PathAUninstall { .. }
-        | FlashHelperConfig::Stage2Menu { .. } => true,
+        FlashHelperConfig::PathAUninstall { .. } | FlashHelperConfig::Stage2Menu { .. } => true,
         FlashHelperConfig::Uninstall {
             restore_erased_fill,
             ..
@@ -1615,16 +1324,9 @@ pub fn run_as_pid1() -> ! {
         | FlashHelperConfig::PathAUninstall { os_name, .. } => {
             (FbProgressKind::Uninstalling, os_name.as_str())
         }
-        FlashHelperConfig::Update { os_name, .. }
-        | FlashHelperConfig::PathAInstall { os_name, .. } => {
-            (FbProgressKind::Installing, os_name.as_str())
-        }
         FlashHelperConfig::Stage2Menu { .. } => (FbProgressKind::Installing, "mzd-boot"),
     };
-    let is_path_a = matches!(
-        &cfg,
-        FlashHelperConfig::PathAInstall { .. } | FlashHelperConfig::PathAUninstall { .. }
-    );
+    let is_path_a = matches!(&cfg, FlashHelperConfig::PathAUninstall { .. });
     let need_storage_mods = is_path_a || is_stage2_menu;
     let need_mmc = needs_mmc_modules(&cfg);
 
@@ -1827,21 +1529,20 @@ pub(crate) mod linux_sys {
         DEFAULT_BOOT1_DEVICE, DiskGeometry, Fb0ProgressPresenter, FbProgressKind,
         FlashHelperConfig, FlashHelperExecReport, HW_WDI_ALIASES, HW_WDI_DISABLE_ALIASES,
         HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_PWRDWN_RESET_PULSE_MS,
-        LVDS_WAKE_PASSES, MIN_SCRATCH_FREE_BYTES, MzdBootPayloadSpec, OptionA2Error,
-        PathAInstallOptions, PathAOps, PathAProgressPhase, PathAUninstallOptions, ProgressEmitKind,
-        ProgressEmitThrottle, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
-        RELFS_BULK_RESTORE_MOUNT_OPTS, RecoveryOperation, RecoveryStage, RootfsSource,
-        ScratchMediaKind, ShrinkPolicy, SlotBootMode, SlotOsInstallSpec, USB_HOST1_PWR_ALIASES,
-        USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIASES, USB_OTG_PWR_GPIO,
-        USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS, VIP_FRAME_LEN,
-        VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ, VipKeepaliveStats, VipLinkMini,
-        WriteSafetyAuth, blkpg, build_fsck_relfs_args, build_mkfs_ext4_args, build_mkfs_relfs_args,
-        cpufreq_governor_supported, encode_lvds_brightness_cmd, execute_path_a_install_or_resume,
-        execute_path_a_uninstall_or_resume, find_exported_sysfs_gpio_dir, load_recovery_journal,
-        parse_elf_pt_interp, probe_scratch_directory, resolve_ext4_module_paths,
-        resolve_mmc_module_paths, resolve_modules_dep_chain, resolve_relfs_module_paths,
-        resolve_spidev_module_path, resolve_under_root, run_lvds_wake_passes, set_lvds_pwrdwn_gpio,
-        set_sysfs_gpio_output, validate_relfs_mount_opts, validate_vip_spi_dev,
+        LVDS_WAKE_PASSES, MIN_SCRATCH_FREE_BYTES, OptionA2Error, PathAOps, PathAProgressPhase,
+        PathAUninstallOptions, ProgressEmitKind, ProgressEmitThrottle, RECOVERY_DIR_NAME,
+        RECOVERY_JOURNAL_FILE, RELFS_BULK_RESTORE_MOUNT_OPTS, RecoveryOperation, RecoveryStage,
+        ScratchMediaKind, USB_HOST1_PWR_ALIASES, USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIASES,
+        USB_OTG_PWR_GPIO, USB_STORAGE_OPTIONAL_MODULE_REL_PATHS, VFAT_OPTIONAL_MODULE_REL_PATHS,
+        VIP_FRAME_LEN, VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
+        VipKeepaliveStats, VipLinkMini, WriteSafetyAuth, blkpg, build_fsck_relfs_args,
+        build_mkfs_ext4_args, build_mkfs_relfs_args, cpufreq_governor_supported,
+        encode_lvds_brightness_cmd, execute_path_a_uninstall_or_resume,
+        find_exported_sysfs_gpio_dir, load_recovery_journal, parse_elf_pt_interp,
+        probe_scratch_directory, resolve_ext4_module_paths, resolve_mmc_module_paths,
+        resolve_modules_dep_chain, resolve_relfs_module_paths, resolve_spidev_module_path,
+        resolve_under_root, run_lvds_wake_passes, set_lvds_pwrdwn_gpio, set_sysfs_gpio_output,
+        validate_relfs_mount_opts, validate_vip_spi_dev,
     };
     use mzd_boot_menu::hw_linux::{
         SysfsDevKind, ensure_dev_node_major_minor, wait_dev_node_from_sysfs,
@@ -3365,223 +3066,6 @@ pub(crate) mod linux_sys {
         let p3_str = p3_dir.to_string_lossy().to_string();
 
         match cfg {
-            FlashHelperConfig::PathAInstall {
-                kernel_path,
-                expected_kernel_sha256,
-                initramfs_path,
-                expected_initramfs_sha256,
-                cmdline,
-                rootfs_rel,
-                expected_rootfs_sha256,
-                os_id,
-                os_name,
-                os_version,
-                scratch_dev,
-                boot1_path,
-                expected_stock_sha256,
-                ..
-            } => {
-                // Defense-in-depth: verify RAM-staged mzd-boot kernel + initramfs SHA-256 before
-                // touching storage.
-                let k_bytes = match std::fs::read(kernel_path) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return (
-                            Err(OptionA2Error::Io(format!(
-                                "read {}: {e}",
-                                kernel_path.display()
-                            ))),
-                            None,
-                            false,
-                        );
-                    }
-                };
-                let got_k = crate::sha256::Sha256::hash_bytes(&k_bytes);
-                if got_k != *expected_kernel_sha256 {
-                    return (
-                        Err(OptionA2Error::IntegrityMismatch(format!(
-                            "PID-1 path-a-install kernel SHA-256 mismatch (got {got_k}, expected {expected_kernel_sha256})"
-                        ))),
-                        None,
-                        false,
-                    );
-                }
-                drop(k_bytes);
-                let ir_bytes = match std::fs::read(initramfs_path) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return (
-                            Err(OptionA2Error::Io(format!(
-                                "read {}: {e}",
-                                initramfs_path.display()
-                            ))),
-                            None,
-                            false,
-                        );
-                    }
-                };
-                let got_ir = crate::sha256::Sha256::hash_bytes(&ir_bytes);
-                if got_ir != *expected_initramfs_sha256 {
-                    return (
-                        Err(OptionA2Error::IntegrityMismatch(format!(
-                            "PID-1 path-a-install initramfs SHA-256 mismatch (got {got_ir}, expected {expected_initramfs_sha256})"
-                        ))),
-                        None,
-                        false,
-                    );
-                }
-                drop(ir_bytes);
-                let scratch_guard =
-                    match mount_pid1_scratch_media(scratch_dev.as_deref(), Some(rootfs_rel), false)
-                    {
-                        Ok(g) => g,
-                        Err(e) => return (Err(e), None, false),
-                    };
-                let scratch_dev_used = scratch_guard.dev_path.clone();
-                let jpath = scratch_guard
-                    .mount_dir
-                    .join(RECOVERY_DIR_NAME)
-                    .join(RECOVERY_JOURNAL_FILE);
-                let journal_opt = if jpath.is_file() {
-                    load_recovery_journal(&jpath).ok()
-                } else {
-                    None
-                };
-
-                // Mount p1 RO when Stage 0 (`InstallBackupP1Started` or fresh install) needs to read it.
-                let need_p1_ro = journal_opt
-                    .as_ref()
-                    .map(|j| j.stage == RecoveryStage::InstallBackupP1Started)
-                    .unwrap_or(true);
-                if need_p1_ro
-                    && !is_mountpoint_active(&p1_str)
-                    && let Err(e) = mount_fs(
-                        "/dev/mmcblk0p1",
-                        &p1_str,
-                        "relfs",
-                        MS_RDONLY | MS_NOATIME,
-                        "",
-                    )
-                {
-                    let rec = journal_indicates_car_writes_started(&jpath);
-                    drop(scratch_guard);
-                    return (Err(OptionA2Error::Io(e)), Some(scratch_dev_used), rec);
-                }
-
-                // Mount p3 RW when resuming after p3 was already formatted/populated.
-                let need_p3_rw = journal_opt.as_ref().is_some_and(|j| {
-                    matches!(
-                        j.stage,
-                        RecoveryStage::InstallP3Populated | RecoveryStage::InstallMzdBootFlashed
-                    )
-                });
-                if need_p3_rw && !is_mountpoint_active(&p3_str) {
-                    let _ = wait_block_dev(
-                        Path::new("/dev/mmcblk0p3"),
-                        "/sys/block/mmcblk0/mmcblk0p3/dev",
-                        30,
-                        Duration::from_millis(100),
-                    );
-                    if let Err(e) = mount_fs("/dev/mmcblk0p3", &p3_str, "ext4", MS_NOATIME, "") {
-                        let rec = journal_indicates_car_writes_started(&jpath);
-                        umount_path(&p1_str);
-                        drop(scratch_guard);
-                        return (Err(OptionA2Error::Io(e)), Some(scratch_dev_used), rec);
-                    }
-                }
-
-                let effective_boot1 = boot1_path.clone().or_else(|| {
-                    if has_boot1 {
-                        Some(PathBuf::from(DEFAULT_BOOT1_DEVICE))
-                    } else {
-                        None
-                    }
-                });
-
-                let mut ops = Pid1PathAOps::new(
-                    PathBuf::from(&scratch_dev_used),
-                    p1_dir.clone(),
-                    p3_dir.clone(),
-                    None,
-                    ffx_path.to_path_buf(),
-                    effective_boot1,
-                    auth,
-                    fb_prog,
-                    fb_kind,
-                    mzd_boot_menu::state::format_os_label(
-                        Some(os_name.as_str()),
-                        os_version.as_deref(),
-                    ),
-                    Vec::new(),
-                );
-                let rf_abs = scratch_guard.mount_dir.join(rootfs_rel);
-                let rootfs_source = if rootfs_rel.ends_with(".tar") {
-                    RootfsSource::TarFile {
-                        path: rf_abs,
-                        expected_sha256: *expected_rootfs_sha256,
-                    }
-                } else {
-                    RootfsSource::Directory(rf_abs)
-                };
-                let opts = PathAInstallOptions {
-                    scratch_dir: scratch_guard.mount_dir.clone(),
-                    scratch_kind: ScratchMediaKind::UsbDrive,
-                    min_scratch_free_bytes: MIN_SCRATCH_FREE_BYTES,
-                    policy: ShrinkPolicy::default(),
-                    os_spec: SlotOsInstallSpec {
-                        os_id: os_id.clone(),
-                        os_name: os_name.clone(),
-                        os_version: os_version.clone(),
-                        boot_mode: SlotBootMode::SwitchRoot,
-                        rootfs_source,
-                        kexec_kernel: None,
-                        kexec_dtb: None,
-                        kexec_initramfs: None,
-                        cmdline: Some(cmdline.clone()),
-                    },
-                    mzd_boot_payload: MzdBootPayloadSpec {
-                        kernel_zimage_dtb: kernel_path.clone(),
-                        initramfs_cpio: initramfs_path.clone(),
-                        cmdline: cmdline.clone(),
-                        expected_stock_sha256: *expected_stock_sha256,
-                    },
-                    two_stage: None,
-                    stop_after_stage_for_test: None,
-                };
-
-                let res = execute_path_a_install_or_resume(&mut ops, &opts);
-                let rec_in_prog = journal_indicates_car_writes_started(&jpath);
-                if let Err(sync_err) =
-                    super::sync_scratch_media_device(Some(Path::new(&scratch_dev_used)))
-                {
-                    eprintln!("GL_FLASH_HELPER_FINAL_SYNC_WARN: {sync_err}");
-                }
-                umount_path(&p3_str);
-                umount_path(&p1_str);
-                drop(scratch_guard);
-
-                match res {
-                    Ok(rep) => (
-                        Ok(FlashHelperExecReport {
-                            action: "path-a-install",
-                            detail: format!(
-                                "scratch={} resumed={} slot={} p3_start={} p3_sectors={} p1_tree_sha256={} mzd_boot_sha256={} recovery_cleaned={}",
-                                scratch_dev_used,
-                                rep.resumed_from.map(|s| s.as_str()).unwrap_or("none"),
-                                rep.slot_installed.as_str(),
-                                rep.p3_start_sector,
-                                rep.p3_sectors,
-                                rep.p1_tree_sha256,
-                                rep.mzd_boot_flash.mzd_boot_sha256,
-                                usize::from(rep.recovery_cleaned),
-                            ),
-                        }),
-                        Some(scratch_dev_used),
-                        false,
-                    ),
-                    Err(e) => (Err(e), Some(scratch_dev_used), rec_in_prog),
-                }
-            }
             FlashHelperConfig::PathAUninstall {
                 factory_sector0_path,
                 os_name,
@@ -4171,14 +3655,15 @@ pub(crate) mod linux_sys {
         let storage_unsupported = matches!(
             initial_storage_state,
             mzd_boot_layout::classifier::CmuStorageState::UnsupportedStorage(_)
+                | mzd_boot_layout::classifier::CmuStorageState::LegacyThreePartInstalled
         );
 
-        if !storage_unsupported && let Some(data_dev) = select_stage2_os_data_dev(has_p4, has_p3) {
+        if !storage_unsupported && let Some(data_dev) = select_stage2_os_data_dev(has_p4) {
             let data_str = data_dir.to_string_lossy().to_string();
             if let Err(e) = mount_fs(data_dev, &data_str, "ext4", MS_NOATIME, "") {
                 eprintln!("STAGE2_MOUNT_DATA_WARN: mount {data_dev} -> {data_str}: {e}");
             }
-            if has_p4 && has_p3 {
+            if has_p3 {
                 let p3_str = p3_dir.to_string_lossy().to_string();
                 if let Err(e) = mount_fs(
                     "/dev/mmcblk0p3",
@@ -4197,11 +3682,7 @@ pub(crate) mod linux_sys {
         stop_vip_and_log(vip_guard);
 
         let mut paths = LinuxStage2Paths {
-            p3_dir: if has_p3 && !has_p4 {
-                data_dir.clone()
-            } else {
-                p3_dir
-            },
+            p3_dir,
             data_dir: data_dir.clone(),
             boot1_path: effective_boot1.clone(),
             factory_sector0_fallback: factory_sector0_path,
