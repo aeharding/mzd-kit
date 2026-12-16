@@ -1858,7 +1858,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    setpriority(PRIO_PROCESS, 0, -15);
+    // Keep inherited scheduling priority (nice +10 via /init run_low_prio) throughout cold
+    // CODA960 init & boot prewarm so CMA buffer allocation never preempts mzd-guest's 60 fps
+    // render thread; elevate to nice -15 strictly while a live CarPlay stream client is attached.
 
     if (!ensure_parent_dir_no_symlink(shm_path, 0750)) {
         return 1;
@@ -1973,6 +1975,7 @@ int main(int argc, char** argv) {
         }
         hdr[1] = 0;
         __sync_synchronize();
+        (void)setpriority(PRIO_PROCESS, 0, 0);
         vpu_log("MZD_VPU_CLIENT_DISCONNECTED\n");
     };
 
@@ -2110,6 +2113,7 @@ int main(int argc, char** argv) {
                 }
                 int rcvbuf = 1024 * 1024;
                 setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+                (void)setpriority(PRIO_PROCESS, 0, -15);
                 stream_fd = cfd;
                 reader.reset();
                 vpu.session_first_presented = false;

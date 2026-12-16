@@ -5052,6 +5052,50 @@ else
     fail "Wave 8 /init wiring (21h-4): failed (prio='${W8_PRIO_OK}' nonice='${W8_PRIO_NONICE}')"
 fi
 
+# 21h-5: Wave 8B cold-boot perfection regressions:
+#   (a) Batched 40-file stage_mesa_shader_cache_tmpfs (incl. space in filename & exact cap boundary)
+#       with zero per-file `_file_size_bytes` / `basename` forks inside `stage_mesa_shader_cache_tmpfs`
+#   (b) `build-base-image.sh` links `renice` and parses BusyBox `applet_names` table (no raw `\x00nice\x00`)
+#   (c) `mzd_vpu.cpp` does NOT call `setpriority(..., -15)` before `vpu.prewarm()` (elevates on stream attach, restores 0 on disconnect)
+#   (d) `launch_vpu()` defers CODA960 prewarm by 650 ms post-reveal (skipped on `reverse-early`)
+W8B_DIR="${TMP_ROOT}/w8b-perf"
+mkdir -p "${W8B_DIR}/src/mesa_shader_cache/ab" "${W8B_DIR}/dst" "${W8B_DIR}/dst-cap"
+w8b_i=0
+while [ "$w8b_i" -lt 40 ]; do
+    printf '0123456789' > "${W8B_DIR}/src/mesa_shader_cache/ab/blob_${w8b_i}"
+    w8b_i=$((w8b_i + 1))
+done
+printf '12345' > "${W8B_DIR}/src/mesa_shader_cache/ab/with space"
+# Exact byte total: 40*10 + 5 = 405 B -> cap=405 PASS, cap=404 FAIL
+W8B_STG_OK_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8B_DIR}/src' '${W8B_DIR}/dst' 405" 2>&1)
+W8B_STG_OK_RC=$?
+W8B_STG_CAP_RC=0
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8B_DIR}/src' '${W8B_DIR}/dst-cap' 404" >/dev/null 2>&1 || W8B_STG_CAP_RC=$?
+W8B_STAGE_BODY=$(awk '/^stage_mesa_shader_cache_tmpfs\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/lib-runtime.sh")
+W8B_VPU_CPP="${REPO_DIR}/bsp/daemons/mzd-vpu/mzd_vpu.cpp"
+W8B_PREWARM_LN=$(grep -n 'vpu\.prewarm(' "$W8B_VPU_CPP" | head -n 1 | cut -d: -f1)
+W8B_PRIO_M15_LN=$(grep -n 'setpriority(PRIO_PROCESS, 0, -15)' "$W8B_VPU_CPP" | head -n 1 | cut -d: -f1)
+W8B_PRIO_0_LN=$(grep -n 'setpriority(PRIO_PROCESS, 0, 0)' "$W8B_VPU_CPP" | head -n 1 | cut -d: -f1)
+if [ "$W8B_STG_OK_RC" -eq 0 ] \
+    && printf '%s\n' "$W8B_STG_OK_OUT" | grep -Fq 'MZD_MESA_CACHE_STAGED:' \
+    && printf '%s\n' "$W8B_STG_OK_OUT" | grep -Fq 'files=41 bytes=405' \
+    && [ "$(cat "${W8B_DIR}/dst/mesa_shader_cache/ab/with space" 2>/dev/null)" = "12345" ] \
+    && [ "$W8B_STG_CAP_RC" -ne 0 ] \
+    && printf '%s\n' "$W8B_STAGE_BODY" | grep -Fq '_mesa_cache_stat_files' \
+    && ! printf '%s\n' "$W8B_STAGE_BODY" | grep -Fq '_file_size_bytes' \
+    && ! printf '%s\n' "$W8B_STAGE_BODY" | grep -Fq 'basename' \
+    && grep -Fq 'renice switch_root sha256sum' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq 'b"\x00[\x00[[\x00"' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && ! grep -Fq 'b"\x00nice\x00" in data' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq '/bin/renice' "${INIT_DIR}/lib-runtime.sh" \
+    && grep -Fq 'usleep 650000' "${INIT_DIR}/init" \
+    && [ -n "$W8B_PREWARM_LN" ] && [ -n "$W8B_PRIO_M15_LN" ] && [ -n "$W8B_PRIO_0_LN" ] \
+    && [ "$W8B_PRIO_M15_LN" -gt "$W8B_PREWARM_LN" ]; then
+    pass "Wave 8B cold-boot perf (21h-5): batched zero-fork Mesa staging (41 files / exact 405 B cap), BusyBox renice applet_names gate, deferred VPU prewarm & post-prewarm nice -15 verified"
+else
+    fail "Wave 8B cold-boot perf (21h-5): failed (ok_rc=${W8B_STG_OK_RC} cap_rc=${W8B_STG_CAP_RC} prewarm_ln=${W8B_PREWARM_LN} prio_m15_ln=${W8B_PRIO_M15_LN} prio_0_ln=${W8B_PRIO_0_LN} out='${W8B_STG_OK_OUT}')"
+fi
+
 echo ""
 echo "=== Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then

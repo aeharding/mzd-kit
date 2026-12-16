@@ -2316,7 +2316,7 @@ for app in sh ash ls cat echo printf date mount umount mkdir rm cp mv chmod chow
            timeout touch stat readlink basename dirname env mktemp test \
            ip ifconfig route ping udhcpd telnetd wget gunzip gzip zcat cpio httpd \
            uname devmem i2cdetect i2cget i2cset i2cdump poweroff reboot mknod df free top seq find strings xargs od \
-           switch_root sha256sum; do
+           renice switch_root sha256sum; do
   ln -sf busybox "$STAGE/bin/$app"
 done
 ln -sf busybox "$STAGE/bin/["
@@ -2340,15 +2340,34 @@ elif [ "${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}" = "1" ] && [ ! -x "$OVL/usr/sbin/u
   echo "ERROR: --with-postdrive-sta requires udhcpc (absent from initramfs busybox and ARMv7 sysroot)" >&2
   exit 1
 fi
-# Link BusyBox nice applet when present so `run_low_prio` lowers background bring-up priority.
-if python3 - "$STAGE/bin/busybox" << "NICE_PYEOF"
-import sys
+# Link BusyBox nice/renice strictly from the real BusyBox applet_names table (never raw
+# \x00nice\x00 substring matching, which falsely matches ps nice column header in
+# Debian Bookworm busybox-static where nice is omitted and renice is compiled in!).
+python3 - "$STAGE/bin/busybox" "$STAGE/bin" << "NICE_PYEOF"
+import os, sys
 data = open(sys.argv[1], "rb").read()
-sys.exit(0 if b"\x00nice\x00" in data else 1)
+bin_dir = sys.argv[2]
+start = data.find(b"\x00[\x00[[\x00")
+if start == -1:
+    raise SystemExit("ERROR: unable to locate BusyBox applet_names table in " + sys.argv[1])
+end = data.find(b"\x00\x00", start + 1)
+if end == -1:
+    raise SystemExit("ERROR: unterminated BusyBox applet_names table in " + sys.argv[1])
+applets = set(data[start + 1:end].decode("ascii", "replace").split("\x00"))
+has_nice = "nice" in applets
+has_renice = "renice" in applets
+if not has_nice and not has_renice:
+    raise SystemExit("ERROR: initramfs busybox compiles neither nice nor renice applet for run_low_prio")
+if has_nice:
+    dst = os.path.join(bin_dir, "nice")
+    if os.path.lexists(dst):
+        os.unlink(dst)
+    os.symlink("busybox", dst)
+if not has_renice:
+    dst = os.path.join(bin_dir, "renice")
+    if os.path.lexists(dst):
+        os.unlink(dst)
 NICE_PYEOF
-then
-  ln -sf busybox "$STAGE/bin/nice"
-fi
 
 # Minimal glibc runtime for single-stage /bin/mzdd, /bin/mzd-guest, & /bin/mzd-carrier (UsrMerge-safe!)
 cp -L "$LD_LINUX" "$STAGE/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"

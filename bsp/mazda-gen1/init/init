@@ -98,13 +98,19 @@ apply_irq_affinity() {
     fi
 }
 
-# Idempotent RAM-first VPU daemon launch (reduced scheduling priority so background prewarm never
-# preempts `mzdd` or `mzd-guest`'s 60 fps render thread on the 2-core i.MX6Q).
+# Idempotent RAM-first VPU daemon launch: defers CODA960 prewarm by 650 ms post-reveal (unless
+# early Reverse is active) so mzd-guest finishes deferred FBO/shader CMA allocations without
+# `cma_mutex` contention, and runs at reduced scheduling priority (+10 nice) during prewarm.
 launch_vpu() {
     if [ -x /usr/bin/mzd-vpu ] && [ ! -L /usr/bin/mzd-vpu ] && mkdir /run/mzd-init/vpu.lock 2>/dev/null; then
-        run_low_prio "$INIT_DIR/supervise.sh" mzd-vpu /tmp/vpu-daemon.log 1048576 -- \
-            /usr/bin/mzd-vpu --video-sock /run/mzd/video.sock --stream-sock /run/mzd/vpu-stream.sock &
-        boot_stage "vpu_daemon_spawned"
+        (
+            if [ ! -e /run/mzd/reverse-early ]; then
+                usleep 650000 2>/dev/null || true
+            fi
+            boot_stage "vpu_daemon_spawned"
+            run_low_prio "$INIT_DIR/supervise.sh" mzd-vpu /tmp/vpu-daemon.log 1048576 -- \
+                /usr/bin/mzd-vpu --video-sock /run/mzd/video.sock --stream-sock /run/mzd/vpu-stream.sock
+        ) &
     fi
 }
 
