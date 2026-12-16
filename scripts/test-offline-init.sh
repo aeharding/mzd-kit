@@ -4428,21 +4428,21 @@ else
     fail "Stage 1 slot-initramfs (21f-4): --emit-slot-initramfs unexpectedly succeeded without BT firmware!"
 fi
 
-# Verify main /init has zero early awk /proc/mounts forks and defers hwclock + debugfs strictly after mzd_guest_spawned
+# Verify main /init has zero early awk /proc/mounts forks, defers hwclock & unpaired debugfs strictly after mzd_guest_spawned
 INIT_GUEST_LN=$(grep -n 'boot_stage "mzd_guest_spawned"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_HWCLK_LN=$(grep -n 'hwclock -s -u' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-INIT_DBGFS_LN=$(grep -n 'mount -t debugfs' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+INIT_DBGFS_LN=$(grep -n 'mount -t debugfs' "${INIT_DIR}/init" | tail -n 1 | cut -d: -f1)
 if ! grep -Fq "awk '\$2 ==" "${INIT_DIR}/init" \
     && [ -n "$INIT_GUEST_LN" ] && [ -n "$INIT_HWCLK_LN" ] && [ -n "$INIT_DBGFS_LN" ] \
     && [ "$INIT_HWCLK_LN" -gt "$INIT_GUEST_LN" ] && [ "$INIT_DBGFS_LN" -gt "$INIT_GUEST_LN" ]; then
-    pass "Stage 1 fast init (21f-5): main /init uses zero-fork mount checks and defers hwclock & debugfs strictly after mzd_guest_spawned"
+    pass "Stage 1 fast init (21f-5): main /init uses zero-fork mount checks and defers hwclock & unpaired debugfs strictly after mzd_guest_spawned"
 else
     fail "Stage 1 fast init (21f-5): init fast-boot check failed (guest=${INIT_GUEST_LN} hwclock=${INIT_HWCLK_LN} debugfs=${INIT_DBGFS_LN})"
 fi
 
-# Verify /run/mzd-init/wifi-channel is written atomically before /tmp/hostapd.conf and hostapd.conf uses .tmp -> mv -f
-INIT_WCH_LN=$(grep -n 'mv -f /run/mzd-init/wifi-channel.tmp /run/mzd-init/wifi-channel' "${INIT_DIR}/init" | tail -n 1 | cut -d: -f1)
-INIT_HAP_LN=$(grep -n 'mv -f /tmp/hostapd.conf.tmp /tmp/hostapd.conf' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+# Verify /run/mzd-init/wifi-channel is written atomically before /tmp/hostapd.conf inside start_wifi_ap_stack and hostapd.conf uses .tmp -> mv -f
+INIT_WCH_LN=$(awk '/^start_wifi_ap_stack\(\)/{p=1} p && /mv -f \/run\/mzd-init\/wifi-channel\.tmp \/run\/mzd-init\/wifi-channel/{print NR; exit}' "${INIT_DIR}/init")
+INIT_HAP_LN=$(awk '/^start_wifi_ap_stack\(\)/{p=1} p && /mv -f \/tmp\/hostapd\.conf\.tmp \/tmp\/hostapd\.conf/{print NR; exit}' "${INIT_DIR}/init")
 if [ -n "$INIT_WCH_LN" ] && [ -n "$INIT_HAP_LN" ] && [ "$INIT_WCH_LN" -lt "$INIT_HAP_LN" ] \
     && ! grep -Eq 'cat > /tmp/hostapd\.conf([[:space:]]|$)' "${INIT_DIR}/init"; then
     pass "Stage 1 fast init (21f-6): /run/mzd-init/wifi-channel & /tmp/hostapd.conf are written atomically in strict order"
@@ -4514,23 +4514,28 @@ else
     fail "Wave 7B persist (21f-10): wait_for_p4_rw_ready check failed (sym_rc=${W7B_SYM_RC} miss_rc=${W7B_MISS_RC})"
 fi
 
-# 21f-11 (W7B): main /init gates promote_p3_persist_rw_async + vpu/dbus/camera/wireless behind wait_for_guest_first_frame after mzd_guest_spawned, and gates bluetoothd + launch_mzd_services on wait_for_p4_rw_ready
+# 21f-11 (W7B/W14A): main /init runs `launch_vpu` pre-reveal right after `mzdd_spawned` + `disable_reorder=1`
+#        (finishing CODA960 CMA prewarm before DRM/reveal), gates `promote_p3_persist_rw_async` + `dbus`/camera
+#        behind `wait_for_guest_first_frame` after `mzd_guest_spawned`, and gates `bluetoothd` + unpaired `cprxd`
+#        strictly behind `wait_for_p4_rw_ready`!
+INIT_MZDD_SPAWN_LN=$(grep -n 'boot_stage "mzdd_spawned"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_FRAME1_GATE_LN=$(grep -n 'wait_for_guest_first_frame' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_PROMOTE_LN=$(grep -n 'promote_p3_persist_rw_async' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_VPU_LN=$(grep -n '^launch_vpu$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_WAIT_RW_LN=$(grep -n 'wait_for_p4_rw_ready' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_BTD_LN=$(grep -n '/usr/libexec/bluetooth/bluetoothd -n' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 INIT_SVC_LN=$(grep -n 'launch_mzd_services$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-if [ -n "$INIT_FRAME1_GATE_LN" ] && [ -n "$INIT_PROMOTE_LN" ] && [ -n "$INIT_VPU_LN" ] \
+if [ -n "$INIT_MZDD_SPAWN_LN" ] && [ -n "$INIT_FRAME1_GATE_LN" ] && [ -n "$INIT_PROMOTE_LN" ] && [ -n "$INIT_VPU_LN" ] \
     && [ -n "$INIT_WAIT_RW_LN" ] && [ -n "$INIT_BTD_LN" ] && [ -n "$INIT_SVC_LN" ] \
+    && [ "$INIT_VPU_LN" -gt "$INIT_MZDD_SPAWN_LN" ] \
+    && [ "$INIT_VPU_LN" -lt "$INIT_GUEST_LN" ] \
     && [ "$INIT_FRAME1_GATE_LN" -gt "$INIT_GUEST_LN" ] \
     && [ "$INIT_PROMOTE_LN" -gt "$INIT_FRAME1_GATE_LN" ] \
-    && [ "$INIT_VPU_LN" -gt "$INIT_FRAME1_GATE_LN" ] \
     && [ "$INIT_WAIT_RW_LN" -lt "$INIT_BTD_LN" ] \
     && [ "$INIT_WAIT_RW_LN" -lt "$INIT_SVC_LN" ]; then
-    pass "Wave 7B fast init (21f-11): Guest Frame-1 gate runs after mzd_guest_spawned before async p4 RW promote/VPU, and wait_for_p4_rw_ready gates bluetoothd + cprxd"
+    pass "Wave 7B/14A fast init (21f-11): launch_vpu prewarms pre-reveal after mzdd_spawned, Guest Frame-1 gate runs after mzd_guest_spawned before async p4 RW promote, and wait_for_p4_rw_ready gates bluetoothd + unpaired cprxd"
 else
-    fail "Wave 7B fast init (21f-11): ordering check failed (guest=${INIT_GUEST_LN} gate=${INIT_FRAME1_GATE_LN} promote=${INIT_PROMOTE_LN} vpu=${INIT_VPU_LN} wait_rw=${INIT_WAIT_RW_LN} btd=${INIT_BTD_LN} svc=${INIT_SVC_LN})"
+    fail "Wave 7B/14A fast init (21f-11): ordering check failed (mzdd=${INIT_MZDD_SPAWN_LN} vpu=${INIT_VPU_LN} guest=${INIT_GUEST_LN} gate=${INIT_FRAME1_GATE_LN} promote=${INIT_PROMOTE_LN} wait_rw=${INIT_WAIT_RW_LN} btd=${INIT_BTD_LN} svc=${INIT_SVC_LN})"
 fi
 
 # 21f-12 (W7B P0 live-silicon Live-USB Try regression): init MUST mount devtmpfs/sysfs via pure-shell
@@ -5615,8 +5620,10 @@ if [ "$W13_PAIRED_OK" -eq 1 ] && [ "$W13_TRY_REJECT" -eq 1 ] \
     && [ -n "$W13_WARM_DONE_LN" ] && [ -n "$W13_PROMOTE_N0_LN" ] && [ -n "$W13_LEASE_TRIG_LN" ] \
     && [ -n "$W13_FRAME1_CALL_LN" ] && [ -n "$W13_WAIT_RW_CALL_LN" ] \
     && [ -n "$W13_BT_ADDR_STAMP_LN" ] && [ -n "$W13_BT_ADDR_WAIT_LN" ] && [ -n "$W13_BTD_LAUNCH_LN" ] \
-    && [ "$W13_EARLY_WAP_LN" -gt "$INIT_GUEST_LN" ] && [ "$W13_EARLY_WAP_LN" -lt "$W13_FRAME1_CALL_LN" ] \
-    && [ "$W13_EARLY_SVC_LN" -gt "$INIT_GUEST_LN" ] && [ "$W13_EARLY_SVC_LN" -lt "$W13_FRAME1_CALL_LN" ] \
+    && [ "$W13_EARLY_WAP_LN" -gt "$W12_MZDD_LN" ] && [ "$W13_EARLY_WAP_LN" -lt "$W12_MESA_LN" ] \
+    && [ "$W13_EARLY_SVC_LN" -gt "$W12_MZDD_LN" ] && [ "$W13_EARLY_SVC_LN" -lt "$W12_MESA_LN" ] \
+    && [ "$W13_EARLY_WAP_LN" -lt "$W13_FRAME1_CALL_LN" ] \
+    && [ "$W13_EARLY_SVC_LN" -lt "$W13_FRAME1_CALL_LN" ] \
     && [ "$W13_WARM_DONE_LN" -gt "$W13_FRAME1_CALL_LN" ] && [ "$W13_WARM_DONE_LN" -lt "$W13_PROMOTE_N0_LN" ] \
     && [ "$W13_LEASE_TRIG_LN" -gt "$W13_WAIT_RW_CALL_LN" ] \
     && [ "$W13_BT_ADDR_STAMP_LN" -lt "$W13_EARLY_SVC_LN" ] \
@@ -5645,6 +5652,183 @@ if [ "$(wc -l < "$W13_TRIG_LOG" | tr -d ' \t\r\n')" -eq 2 ] \
     pass "Wave 13A lease flush trigger (21l-5): trigger_udhcpd_lease_sync safely skips PID 1/symlink pidfiles and executes sync hook"
 else
     fail "Wave 13A lease flush trigger (21l-5): failed (log='$(cat "$W13_TRIG_LOG" 2>/dev/null || true)')"
+fi
+
+# 21m-1 (Wave 14A): Pre-reveal `launch_vpu` + `-450 ms` `early_radio_spawned` ordering,
+#        `hostapd.conf` `ap_max_inactivity=30` + `disassoc_low_ack=1` + `max_num_sta=7`,
+#        and BlueZ `main.conf` `Class = 0x200408` + `FastConnectable = true`!
+W14_LO_LN=$(grep -n '^ip link set lo up' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W14_REORDER_LN=$(grep -n '^write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W14_EARLY_RAD_LN=$(grep -n 'boot_stage "early_radio_spawned"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W14_DBGFS_EARLY_LN=$(awk -v s="${W14_LO_LN:-0}" -v e="${W14_EARLY_RAD_LN:-0}" 'NR > s && NR < e && /mount -t debugfs/ { print NR; exit }' "${INIT_DIR}/init")
+if [ -n "$W14_LO_LN" ] && [ -n "$W14_REORDER_LN" ] && [ -n "$INIT_VPU_LN" ] \
+    && [ -n "$W14_DBGFS_EARLY_LN" ] && [ -n "$W14_EARLY_RAD_LN" ] \
+    && [ "$W14_LO_LN" -gt "$W12_MZDD_LN" ] \
+    && [ "$W14_REORDER_LN" -lt "$INIT_VPU_LN" ] \
+    && [ "$INIT_VPU_LN" -lt "$W14_EARLY_RAD_LN" ] \
+    && [ "$W14_EARLY_RAD_LN" -lt "$W12_MESA_LN" ] \
+    && [ "$W12_MESA_LN" -lt "$W12_GUEST_LN" ] \
+    && grep -Fq 'max_num_sta=7' "${INIT_DIR}/init" \
+    && grep -Fq 'ap_max_inactivity=30' "${INIT_DIR}/init" \
+    && grep -Fq 'disassoc_low_ack=1' "${INIT_DIR}/init" \
+    && grep -Fq 'ctrl_interface=/var/run/hostapd' "${INIT_DIR}/init" \
+    && grep -Fq 'Class = 0x200408' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq 'FastConnectable = true' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
+    pass "Wave 14A boot & radio ordering (21m-1): disable_reorder -> pre-reveal launch_vpu -> early_radio_spawned before stage_mesa, hostapd ap_max_inactivity=30 + disassoc_low_ack=1, and BlueZ Class=0x200408 verified"
+else
+    fail "Wave 14A boot & radio ordering (21m-1): failed (mzdd=${W12_MZDD_LN} lo=${W14_LO_LN} reorder=${W14_REORDER_LN} vpu=${INIT_VPU_LN} dbgfs=${W14_DBGFS_EARLY_LN} er=${W14_EARLY_RAD_LN} mesa=${W12_MESA_LN} guest=${W12_GUEST_LN})"
+fi
+
+# 21m-2 (Wave 14A): `cprxd.sh` bounded <= 200 ms poll for `/run/mzd-init/bt-name` catches
+#        delayed `mzdd` export cleanly and still rejects symlinked `bt-name` without waiting!
+W14_DIR="${TMP_ROOT}/w14a"
+W14_CP="${W14_DIR}/cprxd-poll"
+W14_CP_INIT="${W14_DIR}/cprxd-poll-init"
+mkdir -p "${W14_CP}/usr/bin" "${W14_CP}/tmp" "${W14_CP}/etc/mzd" \
+    "${W14_CP}/run/mzd-init" "${W14_CP}/sys/class/net/wlan0" \
+    "${W14_CP}/var/lib/bluetooth/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05" \
+    "${W14_CP}/var/lib/greenlight/carplay" "$W14_CP_INIT"
+cat > "${W14_CP_INIT}/supervise.sh" << 'W14_SUP'
+#!/bin/sh
+printf 'CPRX_NAME=%s\n' "${CPRX_NAME:-}" > "${CPRX_ROOT}/captured.env"
+exit 0
+W14_SUP
+chmod +x "${W14_CP_INIT}/supervise.sh"
+printf '#!/bin/sh\nexit 0\n' > "${W14_CP}/usr/bin/cprxd"
+chmod +x "${W14_CP}/usr/bin/cprxd"
+printf '0c:d9:c1:8d:89:38\n' > "${W14_CP}/sys/class/net/wlan0/address"
+printf '[LinkKey]\nKey=00112233445566778899AABBCCDDEEFF\n' > "${W14_CP}/var/lib/bluetooth/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05/info"
+printf 'HOMEKIT_PAIRED_BLOB_151B' > "${W14_CP}/var/lib/greenlight/carplay/homekit.bin"
+printf 'E4:53:41:B8:C2:05\n' > "${W14_CP}/var/lib/greenlight/carplay/bt-last.txt"
+printf '11\n' > "${W14_CP}/run/mzd-init/wifi-channel"
+printf 'StableCarPsk12345678\n' > "${W14_CP}/run/mzd-init/wifi-psk"
+chmod 700 "${W14_CP}/var/lib/greenlight/carplay"
+# Simulate `mzdd` writing `/run/mzd-init/bt-name` ~60 ms after `cprxd.sh` starts!
+(
+    usleep 60000 2>/dev/null || sleep 0.06 2>/dev/null || true
+    printf 'Mazda Greenlight\n' > "${W14_CP}/run/mzd-init/bt-name.tmp"
+    mv -f "${W14_CP}/run/mzd-init/bt-name.tmp" "${W14_CP}/run/mzd-init/bt-name"
+) &
+W14_DELAY_PID=$!
+W14_CP_RC=0
+MZD_INIT_DIR="$W14_CP_INIT" \
+CPRX_ROOT="$W14_CP" \
+CPRX_WLAN_WAIT_TICKS=1 \
+CPRX_BT_NAME_WAIT_TICKS=40 \
+MZD_BT_NAME="" \
+sh "$CPRXD_HOOK" >/dev/null 2>&1 || W14_CP_RC=$?
+wait "$W14_DELAY_PID" 2>/dev/null || true
+W14_CP_NAME=$(awk -F= '$1 == "CPRX_NAME" { print $2; exit }' "${W14_CP}/captured.env" 2>/dev/null || true)
+
+# Symlinked `/run/mzd-init/bt-name` MUST break poll immediately and fall back to `"Mazda Connect"`!
+rm -f "${W14_CP}/run/mzd-init/bt-name" "${W14_CP}/captured.env"
+printf 'Evil Alias\n' > "${W14_DIR}/evil-bt-name"
+ln -s "${W14_DIR}/evil-bt-name" "${W14_CP}/run/mzd-init/bt-name"
+W14_CP_SYM_RC=0
+MZD_INIT_DIR="$W14_CP_INIT" \
+CPRX_ROOT="$W14_CP" \
+CPRX_WLAN_WAIT_TICKS=1 \
+CPRX_BT_NAME_WAIT_TICKS=20 \
+MZD_BT_NAME="" \
+sh "$CPRXD_HOOK" >/dev/null 2>&1 || W14_CP_SYM_RC=$?
+W14_CP_SYM_NAME=$(awk -F= '$1 == "CPRX_NAME" { print $2; exit }' "${W14_CP}/captured.env" 2>/dev/null || true)
+
+if [ "$W14_CP_RC" -eq 0 ] && [ "$W14_CP_NAME" = "Mazda Greenlight" ] \
+    && [ "$W14_CP_SYM_RC" -eq 0 ] && [ "$W14_CP_SYM_NAME" = "Mazda Connect" ]; then
+    pass "Wave 14A cprxd.sh bt-name poll (21m-2): catches delayed mzdd /run/mzd-init/bt-name within bounded poll and rejects symlinks immediately"
+else
+    fail "Wave 14A cprxd.sh bt-name poll (21m-2): failed (rc=${W14_CP_RC} name='${W14_CP_NAME}' sym_rc=${W14_CP_SYM_RC} sym_name='${W14_CP_SYM_NAME}')"
+fi
+
+# 21m-3 (Wave 14A): `drive-diag.sh` defers `heavy_probe reason=startup` until `uptime >= 15 s`
+#        (preventing `t=5.83 s` boot/CarPlay contention!), then fires ONCE when uptime reaches >= 15 s,
+#        while `--once` mode still executes immediately!
+W14_DIAG="${W14_DIR}/diag-defer"
+mkdir -p "${W14_DIAG}/usb" "${W14_DIAG}/usb-once" "${W14_DIAG}/logs" "${W14_DIAG}/run" "${W14_DIAG}/stage" "${W14_DIAG}/stage-once"
+: > "${W14_DIAG}/usb/MZD_DRIVE_DIAG"
+: > "${W14_DIAG}/usb-once/MZD_DRIVE_DIAG"
+printf '5.83 12.00\n' > "${W14_DIAG}/proc-uptime"
+printf '0\n' > "${W14_DIAG}/gpio43"
+printf '0\n' > "${W14_DIAG}/rev"
+
+# (a) `--once` at uptime=5.83s still runs heavy_probe reason=startup immediately.
+MZD_CMUBOOT_LOCK_DIR="${W14_DIAG}/lock-once" \
+MZD_USB_FAT32_LOCK="${W14_DIAG}/usb-once.lock" \
+MZD_DIAG_STAGE_DIR="${W14_DIAG}/stage-once" \
+MZD_DIAG_RUN_DIR="${W14_DIAG}/run-once" \
+MZD_DIAG_LOG_SRC_DIR="${W14_DIAG}/logs" \
+MZD_DIAG_ADV_LOG="${W14_DIAG}/adv-once.log" \
+MZD_DIAG_HEAVY_CAM="${W14_DIAG}/hcam-once.txt" \
+MZD_DIAG_HEAVY_HW="${W14_DIAG}/hhw-once.txt" \
+MZD_DIAG_TELEM_LOG="${W14_DIAG}/telem-once.jsonl" \
+MZD_DIAG_REVERSE_FILE="${W14_DIAG}/rev" \
+MZD_DIAG_GPIO43_FILE="${W14_DIAG}/gpio43" \
+MZD_DIAG_SHM_CAM="${W14_DIAG}/no-shm" \
+MZD_DIAG_PROC_UPTIME="${W14_DIAG}/proc-uptime" \
+MZD_DIAG_STARTUP_HEAVY_MIN_UPTIME_S=15 \
+sh "${INIT_DIR}/drive-diag.sh" --dir "${W14_DIAG}/usb-once" --once >/dev/null 2>&1
+W14_ONCE_HAS_HEAVY=0
+grep -Fq 'heavy_probe reason=startup' "${W14_DIAG}/usb-once/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null && W14_ONCE_HAS_HEAVY=1
+
+# (b) Long-running daemon at uptime=5.83s MUST defer heavy_probe reason=startup until uptime >= 15s!
+MZD_CMUBOOT_LOCK_DIR="${W14_DIAG}/lock" \
+MZD_USB_FAT32_LOCK="${W14_DIAG}/usb.lock" \
+MZD_DIAG_STAGE_DIR="${W14_DIAG}/stage" \
+MZD_DIAG_RUN_DIR="${W14_DIAG}/run" \
+MZD_DIAG_LOG_SRC_DIR="${W14_DIAG}/logs" \
+MZD_DIAG_ADV_LOG="${W14_DIAG}/adv.log" \
+MZD_DIAG_HEAVY_CAM="${W14_DIAG}/hcam.txt" \
+MZD_DIAG_HEAVY_HW="${W14_DIAG}/hhw.txt" \
+MZD_DIAG_TELEM_LOG="${W14_DIAG}/telem.jsonl" \
+MZD_DIAG_REVERSE_FILE="${W14_DIAG}/rev" \
+MZD_DIAG_GPIO43_FILE="${W14_DIAG}/gpio43" \
+MZD_DIAG_SHM_CAM="${W14_DIAG}/no-shm" \
+MZD_DIAG_PROC_UPTIME="${W14_DIAG}/proc-uptime" \
+MZD_DIAG_STARTUP_HEAVY_MIN_UPTIME_S=15 \
+MZD_DIAG_POLL_US=50000 \
+sh "${INIT_DIR}/drive-diag.sh" --dir "${W14_DIAG}/usb" >/dev/null 2>&1 &
+W14_DIAG_PID=$!
+# Wait up to 2 s for initial flush (ADV7180 startup) while uptime is still 5.83 s
+w14_w=0
+while [ "$w14_w" -lt 40 ] && [ ! -f "${W14_DIAG}/usb/mzd-drive-logs/latest/adv7180-regs.txt" ]; do
+    usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
+    w14_w=$((w14_w + 1))
+done
+# Give 2 extra poll ticks at uptime=5.83 s to prove heavy_probe stays deferred!
+usleep 150000 2>/dev/null || sleep 0.15 2>/dev/null || true
+W14_EARLY_HAS_ADV=0
+grep -Fq 'ADV7180 [startup]' "${W14_DIAG}/usb/mzd-drive-logs/latest/adv7180-regs.txt" 2>/dev/null && W14_EARLY_HAS_ADV=1
+W14_EARLY_HAS_HEAVY=0
+grep -Fq 'heavy_probe reason=startup' "${W14_DIAG}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null && W14_EARLY_HAS_HEAVY=1
+
+# Now advance mocked kernel uptime to 15.20 s -> heavy_probe reason=startup MUST fire & flush!
+printf '15.20 30.00\n' > "${W14_DIAG}/proc-uptime"
+w14_w=0
+while [ "$w14_w" -lt 40 ] && ! grep -Fq 'heavy_probe reason=startup uptime=15.20s' "${W14_DIAG}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null; do
+    usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
+    w14_w=$((w14_w + 1))
+done
+W14_LATE_HAS_HEAVY=0
+grep -Fq 'heavy_probe reason=startup uptime=15.20s' "${W14_DIAG}/usb/mzd-drive-logs/latest/bt-wifi-alsa.txt" 2>/dev/null && W14_LATE_HAS_HEAVY=1
+kill -TERM "$W14_DIAG_PID" 2>/dev/null || true
+wait "$W14_DIAG_PID" 2>/dev/null || true
+
+if [ "$W14_ONCE_HAS_HEAVY" -eq 1 ] && [ "$W14_EARLY_HAS_ADV" -eq 1 ] \
+    && [ "$W14_EARLY_HAS_HEAVY" -eq 0 ] && [ "$W14_LATE_HAS_HEAVY" -eq 1 ]; then
+    pass "Wave 14A drive-diag.sh defer (21m-3): defers heavy_probe reason=startup at uptime=5.83s, fires cleanly at uptime=15.20s, and keeps --once immediate"
+else
+    fail "Wave 14A drive-diag.sh defer (21m-3): failed (once=${W14_ONCE_HAS_HEAVY} early_adv=${W14_EARLY_HAS_ADV} early_heavy=${W14_EARLY_HAS_HEAVY} late_heavy=${W14_LATE_HAS_HEAVY})"
+fi
+
+# 21m-4 (Wave 14A): `mzd_vpu.cpp` preserves `CMD_STOP` on presented sessions (`had_display_bufs ||
+#        session_presented_any`) while skipping redundant `CMD_STOP` on 0-frame disconnects!
+W14_DISCONN_BODY=$(awk '/void on_stream_disconnect\(/{p=1} p{print} p && /^    \}$/{exit}' "$W8B_VPU_CPP")
+if printf '%s\n' "$W14_DISCONN_BODY" | grep -Fq 'bool session_presented_any = session_first_presented;' \
+    && printf '%s\n' "$W14_DISCONN_BODY" | grep -Fq 'if (had_display_bufs || session_presented_any)' \
+    && printf '%s\n' "$W14_DISCONN_BODY" | grep -Fq '(void)ipc.send_stop();'; then
+    pass "Wave 14A mzd_vpu.cpp disconnect guard (21m-4): preserves CMD_STOP blur/release contract on presented sessions and keeps prewarmed pool on 0-frame disconnect"
+else
+    fail "Wave 14A mzd_vpu.cpp disconnect guard (21m-4): on_stream_disconnect guard check failed"
 fi
 
 echo ""

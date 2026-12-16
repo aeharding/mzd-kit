@@ -1298,12 +1298,17 @@ struct Coda960AsyncDecoder {
     }
 
     // Called in `--daemon` mode when a stream client disconnects:
-    // 1. Sends CMD_STOP over the L1 video.sock server (keeping the persistent Guest connection open
-    //    unless send fails, so Session 2 re-registers DMABUFs in <1 ms with zero reconnect stall!).
+    // 1. When frames were presented to the Guest (`had_display_bufs || session_presented_any`),
+    //    sends CMD_STOP over the L1 video.sock server (keeping the persistent Guest connection open
+    //    so Guest snapshots its blur FBO, detaches external texture / `has_bound_frame`, and sends
+    //    CMD_RELEASE before Session 2 re-registers in <1 ms). When an idle/0-frame probe client
+    //    disconnects (`!had_display_bufs && !session_presented_any`), keeps the prewarmed DMABUF
+    //    pool registered without sending a redundant CMD_STOP.
     // 2. Waits up to 40 ms (~2 VSYNCs) while draining late CODA960 frames AND Guest CMD_RELEASE
     //    packets so `cap_in_display` buffers are NEVER `QBUF`'d over live scanout memory.
     // 3. Keeps CODA960, CMA capture buffers, and exported DMABUF fds 100% warm for Session 2!
     void on_stream_disconnect(VideoIpcServer& ipc) {
+        bool session_presented_any = session_first_presented;
         pending_hdr.clear();
         last_sps_pps.clear();
         session_first_presented = false;
@@ -1315,10 +1320,12 @@ struct Coda960AsyncDecoder {
         for (int i = 0; i < cap_count; ++i) {
             if (cap_in_display[i]) { had_display_bufs = true; break; }
         }
-        if (ipc.fd >= 0) {
-            (void)ipc.send_stop();
+        if (had_display_bufs || session_presented_any) {
+            if (ipc.fd >= 0) {
+                (void)ipc.send_stop();
+            }
+            dmabuf_registered = false;
         }
-        dmabuf_registered = false;
 
         // Wait up to 40 ms (~2 VSYNCs at 60 Hz) for Guest to flip off overlay + return CMD_RELEASE
         // and for in-flight CODA960 decodes to finish before re-queuing capture buffers!

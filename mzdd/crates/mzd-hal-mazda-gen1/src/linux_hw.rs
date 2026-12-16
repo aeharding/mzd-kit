@@ -20,11 +20,15 @@ use mzdd_core::reverse::GpioFaultFilter;
 use mzdd_core::time::civil_to_utc_ms;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 pub const ALSA_CONTROL_DEV: &str = "/dev/snd/controlC0";
 pub const ALSA_CTL_LINE_PLAYBACK_SWITCH: &str = "Line Playback Switch";
@@ -34,6 +38,37 @@ pub const UART5_RDS_DEV: &str = "/dev/ttymxc4";
 /// Primary Mazda Connect Gen-1 TI WL1285Q SoftGemini BT/Wi-Fi coex sysfs control node.
 pub const WL12XX_BT_COEX_DEFAULT_PATH: &str =
     "/sys/bus/platform/devices/wl12xx.0.auto/bt_coex_state";
+/// Isolated CarPlay AP interface & `hostapd` UNIX `SOCK_DGRAM` control socket.
+pub const WIFI_AP_IFACE: &str = "wlan0";
+pub const HOSTAPD_WLAN0_CTRL_SOCK: &str = "/var/run/hostapd/wlan0";
+/// Idle STA eviction policy: when >= 2 STAs are associated on `wlan0` while an active phone is
+/// streaming (`inactive_ms <= ACTIVE_STA_CEILING_MS`), evict any displaced peer that has been
+/// silent for >= `IDLE_STA_EVICT_THRESHOLD_MS` so `wl1285q` exits dual-STA PS arbitration (`0x0c`).
+pub const IDLE_STA_EVICT_THRESHOLD_MS: u64 = 5_000;
+pub const ACTIVE_STA_CEILING_MS: u64 = 2_000;
+
+/// Linux Bluetooth Management (MGMT) UAPI constants (`include/net/bluetooth/{mgmt.h,hci_sock.h}`).
+pub const BT_AF_BLUETOOTH: libc::c_int = 31;
+pub const BT_PROTO_HCI: libc::c_int = 1;
+pub const BT_HCI_DEV_NONE: u16 = 0xffff;
+pub const BT_HCI_CHANNEL_CONTROL: u16 = 3;
+pub const BT_MGMT_HDR_SIZE: usize = 6;
+pub const BT_MGMT_OP_ADD_UUID: u16 = 0x0010;
+pub const BT_MGMT_OP_REMOVE_UUID: u16 = 0x0011;
+pub const BT_MGMT_EV_CMD_COMPLETE: u16 = 0x0001;
+pub const BT_MGMT_EV_CMD_STATUS: u16 = 0x0002;
+pub const BT_MGMT_STATUS_SUCCESS: u8 = 0x00;
+pub const BT_MGMT_STATUS_INVALID_PARAMS: u8 = 0x0d;
+/// Bluetooth SIG PnP Information UUID (`00001200-0000-1000-8000-00805f9b34fb`) in 16-byte
+/// little-endian MGMT wire order (matching BlueZ `htob128` & Linux `net/bluetooth/mgmt.c`).
+pub const BT_UUID_PNP_INFO_LE: [u8; 16] = [
+    0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00, 0x00, 0x12, 0x00, 0x00,
+];
+/// Service Class hint bit for Audio (`0x20` -> bit 21 / `0x200000` in 24-bit Class of Device).
+pub const BT_COD_SVC_HINT_AUDIO: u8 = 0x20;
+
+static WL12XX_BT_COEX_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
+static HOSTAPD_CTRL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Write WL1285Q `bt_coex_state` to a specific sysfs/debugfs path (`O_NOFOLLOW | O_CLOEXEC`):
 /// - `wifi_priority == true`  -> `"0\n"` (silence BT coex arbitration for uncontested 2.4 GHz Wi-Fi)
@@ -47,33 +82,643 @@ pub fn write_bt_coex_to_path(path: &Path, wifi_priority: bool) -> io::Result<()>
     f.write_all(val)
 }
 
-/// Single-writer Layer-1 `wl12xx/bt_coex_state` updater (Fork B).
-/// Probes the canonical Mazda platform node first, then falls back to wl12xx platform / wlcore debugfs.
-pub fn write_wl12xx_bt_coex(wifi_priority: bool) -> bool {
-    let default = Path::new(WL12XX_BT_COEX_DEFAULT_PATH);
-    if write_bt_coex_to_path(default, wifi_priority).is_ok() {
-        return true;
+/// Cached `wl12xx/bt_coex_state` writer with automatic stale-path invalidation & re-discovery.
+pub fn write_wl12xx_bt_coex_cached(
+    cache: &Mutex<Option<PathBuf>>,
+    default_path: &Path,
+    platform_dir: &Path,
+    debugfs_dir: &Path,
+    wifi_priority: bool,
+) -> bool {
+    let cached = cache.lock().ok().and_then(|g| g.clone());
+    if let Some(path) = cached {
+        if write_bt_coex_to_path(&path, wifi_priority).is_ok() {
+            return true;
+        }
+        if let Ok(mut g) = cache.lock() {
+            if g.as_ref() == Some(&path) {
+                *g = None;
+            }
+        }
     }
-    if let Ok(entries) = fs::read_dir("/sys/bus/platform/devices") {
+
+    let store_hit = |found: PathBuf| -> bool {
+        if let Ok(mut g) = cache.lock() {
+            *g = Some(found);
+        }
+        true
+    };
+
+    if write_bt_coex_to_path(default_path, wifi_priority).is_ok() {
+        return store_hit(default_path.to_path_buf());
+    }
+    if let Ok(entries) = fs::read_dir(platform_dir) {
         for ent in entries.flatten() {
             let name = ent.file_name();
             if name.to_string_lossy().starts_with("wl12xx") {
                 let candidate = ent.path().join("bt_coex_state");
                 if write_bt_coex_to_path(&candidate, wifi_priority).is_ok() {
-                    return true;
+                    return store_hit(candidate);
                 }
             }
         }
     }
-    if let Ok(entries) = fs::read_dir("/sys/kernel/debug/ieee80211") {
+    if let Ok(entries) = fs::read_dir(debugfs_dir) {
         for ent in entries.flatten() {
             let candidate = ent.path().join("wlcore/bt_coex_state");
             if write_bt_coex_to_path(&candidate, wifi_priority).is_ok() {
-                return true;
+                return store_hit(candidate);
             }
         }
     }
     false
+}
+
+/// Single-writer Layer-1 `wl12xx/bt_coex_state` updater (Fork B).
+/// Caches the discovered `/sys/bus/platform/devices/wl12xx*.auto/bt_coex_state` node across
+/// toggles (zero repeated `read_dir` scans!) and re-probes transparently if the node rebinds.
+pub fn write_wl12xx_bt_coex(wifi_priority: bool) -> bool {
+    write_wl12xx_bt_coex_cached(
+        &WL12XX_BT_COEX_CACHE,
+        Path::new(WL12XX_BT_COEX_DEFAULT_PATH),
+        Path::new("/sys/bus/platform/devices"),
+        Path::new("/sys/kernel/debug/ieee80211"),
+        wifi_priority,
+    )
+}
+
+/// Strict lowercase/uppercase unicast Wi-Fi MAC validator (`xx:xx:xx:xx:xx:xx`).
+pub fn is_valid_wifi_sta_mac(mac: &str) -> bool {
+    let b = mac.as_bytes();
+    if b.len() != 17 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if idx % 3 == 2 {
+            if ch != b':' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    !mac.eq_ignore_ascii_case("00:00:00:00:00:00") && !mac.eq_ignore_ascii_case("ff:ff:ff:ff:ff:ff")
+}
+
+/// Parsed per-station snapshot from `/usr/bin/iw dev <iface> station dump`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiStationInfo {
+    pub mac: String,
+    pub inactive_ms: Option<u64>,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+}
+
+/// Pure parser for `/usr/bin/iw dev <iface> station dump` output.
+pub fn parse_iw_station_dump(output: &str) -> Vec<WifiStationInfo> {
+    let mut stations = Vec::new();
+    let mut current: Option<WifiStationInfo> = None;
+
+    for raw_line in output.lines() {
+        if let Some(rest) = raw_line.strip_prefix("Station ") {
+            if let Some(prev) = current.take() {
+                stations.push(prev);
+            }
+            if let Some(mac_tok) = rest.split_whitespace().next() {
+                if is_valid_wifi_sta_mac(mac_tok) {
+                    current = Some(WifiStationInfo {
+                        mac: mac_tok.to_ascii_lowercase(),
+                        inactive_ms: None,
+                        rx_packets: 0,
+                        tx_packets: 0,
+                    });
+                }
+            }
+            continue;
+        }
+        let Some(sta) = current.as_mut() else {
+            continue;
+        };
+        let trimmed = raw_line.trim();
+        if let Some(val) = trimmed.strip_prefix("inactive time:") {
+            if let Some(num) = val.split_whitespace().next() {
+                if let Ok(ms) = num.parse::<u64>() {
+                    sta.inactive_ms = Some(ms);
+                }
+            }
+        } else if let Some(val) = trimmed.strip_prefix("rx packets:") {
+            if let Some(num) = val.split_whitespace().next() {
+                if let Ok(pkts) = num.parse::<u64>() {
+                    sta.rx_packets = pkts;
+                }
+            }
+        } else if let Some(val) = trimmed.strip_prefix("tx packets:") {
+            if let Some(num) = val.split_whitespace().next() {
+                if let Ok(pkts) = num.parse::<u64>() {
+                    sta.tx_packets = pkts;
+                }
+            }
+        }
+    }
+    if let Some(prev) = current.take() {
+        stations.push(prev);
+    }
+    stations
+}
+
+/// Select displaced idle Wi-Fi STAs to evict from an isolated local AP (`wlan0`).
+///
+/// Safety invariants:
+/// - Never evicts when `< 2` STAs are associated (solo phone is strictly untouched).
+/// - Never evicts unless at least one STA is actively streaming (`inactive_ms <= active_ceiling_ms`).
+/// - Evicts only OTHER STAs whose explicitly reported `inactive_ms >= idle_threshold_ms`.
+pub fn select_idle_wifi_stas_to_evict(
+    stations: &[WifiStationInfo],
+    idle_threshold_ms: u64,
+    active_ceiling_ms: u64,
+) -> Vec<String> {
+    if stations.len() < 2 {
+        return Vec::new();
+    }
+    let Some((active_idx, active_sta)) = stations
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.inactive_ms.map(|ms| (i, s, ms)))
+        .min_by(|(_, a, ams), (_, b, bms)| {
+            ams.cmp(bms).then_with(|| {
+                b.tx_packets
+                    .saturating_add(b.rx_packets)
+                    .cmp(&a.tx_packets.saturating_add(a.rx_packets))
+            })
+        })
+        .map(|(i, s, _)| (i, s))
+    else {
+        return Vec::new();
+    };
+    if active_sta.inactive_ms.unwrap_or(u64::MAX) > active_ceiling_ms {
+        return Vec::new();
+    }
+    stations
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| {
+            *i != active_idx && s.inactive_ms.is_some_and(|ms| ms >= idle_threshold_ms)
+        })
+        .map(|(_, s)| s.mac.clone())
+        .collect()
+}
+
+struct EphemeralSockCleanup(PathBuf);
+impl Drop for EphemeralSockCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Evict a single MAC via `hostapd`'s UNIX `SOCK_DGRAM` control socket (`DEAUTHENTICATE <mac> reason=4`).
+/// Sends an IEEE 802.11 Deauthentication frame (reason 4: inactivity) and clears both `hostapd`
+/// and kernel `nl80211` STA state without spawning any external CLI.
+pub fn hostapd_deauth_sta(ctrl_sock: &Path, mac: &str) -> io::Result<()> {
+    if !is_valid_wifi_sta_mac(mac) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Wi-Fi STA MAC address",
+        ));
+    }
+    let meta = fs::symlink_metadata(ctrl_sock)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "hostapd control path is not a regular UNIX socket",
+        ));
+    }
+    let seq = HOSTAPD_CTRL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let client_dir = if fs::symlink_metadata("/run/mzd")
+        .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+    {
+        PathBuf::from("/run/mzd")
+    } else {
+        std::env::temp_dir()
+    };
+    let client_path = client_dir.join(format!(
+        "mzd-hostapd-ctrl-{}-{seq}.sock",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&client_path);
+    let sock = UnixDatagram::bind(&client_path)?;
+    let _cleanup = EphemeralSockCleanup(client_path);
+    sock.set_read_timeout(Some(Duration::from_millis(500)))?;
+    sock.set_write_timeout(Some(Duration::from_millis(500)))?;
+    sock.connect(ctrl_sock)?;
+    let cmd = format!("DEAUTHENTICATE {} reason=4", mac.to_ascii_lowercase());
+    sock.send(cmd.as_bytes())?;
+    let mut reply = [0u8; 64];
+    let n = sock.recv(&mut reply)?;
+    if reply[..n].starts_with(b"OK") {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "hostapd ctrl reply: {}",
+            String::from_utf8_lossy(&reply[..n]).trim()
+        )))
+    }
+}
+
+fn iw_del_wifi_sta(iface: &str, mac: &str) -> bool {
+    if !is_valid_wifi_sta_mac(mac) {
+        return false;
+    }
+    Command::new("/usr/bin/iw")
+        .args(["dev", iface, "station", "del", &mac.to_ascii_lowercase()])
+        .status()
+        .is_ok_and(|st| st.success())
+}
+
+/// Inspect `wlan0` STAs and evict any displaced idle peer(s) while an active peer is streaming.
+/// Uses `hostapd` `DEAUTHENTICATE <mac> reason=4` first, falling back to `iw dev <iface> station del`.
+pub fn evict_idle_wifi_stas(iface: &str, ctrl_sock: &Path) -> Vec<String> {
+    let Ok(out) = Command::new("/usr/bin/iw")
+        .args(["dev", iface, "station", "dump"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let dump = String::from_utf8_lossy(&out.stdout);
+    let stations = parse_iw_station_dump(&dump);
+    let targets = select_idle_wifi_stas_to_evict(
+        &stations,
+        IDLE_STA_EVICT_THRESHOLD_MS,
+        ACTIVE_STA_CEILING_MS,
+    );
+    let mut evicted = Vec::new();
+    for mac in targets {
+        if hostapd_deauth_sta(ctrl_sock, &mac).is_ok() || iw_del_wifi_sta(iface, &mac) {
+            evicted.push(mac);
+        }
+    }
+    evicted
+}
+
+#[derive(Default)]
+struct WifiStaCleanerState {
+    sweep_requested: bool,
+    stop: bool,
+    evicted: Vec<String>,
+}
+
+/// Non-blocking single-thread background sweeper that evicts displaced idle STAs on `wlan0`
+/// without ever stalling `mzdd`'s 200 Hz VIP/GPIO/input reactor.
+pub struct AsyncWifiStaCleaner {
+    shared: Arc<(Mutex<WifiStaCleanerState>, Condvar)>,
+}
+
+impl AsyncWifiStaCleaner {
+    pub fn spawn_default() -> Self {
+        Self::spawn(
+            WIFI_AP_IFACE.to_string(),
+            PathBuf::from(HOSTAPD_WLAN0_CTRL_SOCK),
+        )
+    }
+
+    pub fn spawn(iface: String, ctrl_sock: PathBuf) -> Self {
+        let shared = Arc::new((Mutex::new(WifiStaCleanerState::default()), Condvar::new()));
+        let bg = Arc::clone(&shared);
+        if let Err(e) = thread::Builder::new()
+            .name("mzd-wifi-sta".into())
+            .spawn(move || {
+                let (lock, cvar) = &*bg;
+                loop {
+                    {
+                        let Ok(mut g) = lock.lock() else { return };
+                        while !g.sweep_requested && !g.stop {
+                            let Ok(next) = cvar.wait(g) else { return };
+                            g = next;
+                        }
+                        if g.stop {
+                            return;
+                        }
+                        g.sweep_requested = false;
+                    }
+                    let evicted = evict_idle_wifi_stas(&iface, &ctrl_sock);
+                    if !evicted.is_empty() {
+                        for mac in &evicted {
+                            eprintln!(
+                                "mzdd: evicted displaced idle Wi-Fi STA {mac} on {iface} (dual-STA PS guard)"
+                            );
+                        }
+                        if let Ok(mut g) = lock.lock() {
+                            const MAX_QUEUED: usize = 16;
+                            for mac in evicted {
+                                if g.evicted.len() < MAX_QUEUED {
+                                    g.evicted.push(mac);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        {
+            eprintln!("mzd-wifi-sta: failed to spawn Wi-Fi STA cleaner thread: {e}");
+        }
+        Self { shared }
+    }
+
+    /// Wake the background cleaner thread (O(1), non-blocking; coalesces back-to-back requests).
+    pub fn request_sweep(&self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut g) = lock.lock() {
+            g.sweep_requested = true;
+            cvar.notify_one();
+        }
+    }
+
+    /// Drain recently evicted MACs for `mzdd` flight-recorder logging (O(1) when empty).
+    pub fn drain_evicted(&self) -> Vec<String> {
+        let (lock, _) = &*self.shared;
+        match lock.try_lock() {
+            Ok(mut g) if !g.evicted.is_empty() => std::mem::take(&mut g.evicted),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl Drop for AsyncWifiStaCleaner {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut g) = lock.lock() {
+            g.stop = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+/// Encode a Linux Bluetooth MGMT command frame (`opcode: u16 LE, index: u16 LE, len: u16 LE, params`).
+pub fn encode_bt_mgmt_cmd(opcode: u16, hci_index: u16, params: &[u8]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(BT_MGMT_HDR_SIZE + params.len());
+    pkt.extend_from_slice(&opcode.to_le_bytes());
+    pkt.extend_from_slice(&hci_index.to_le_bytes());
+    pkt.extend_from_slice(&(params.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(params);
+    pkt
+}
+
+/// Encode `struct mgmt_cp_remove_uuid` (16-byte LE UUID) for `MGMT_OP_REMOVE_UUID (0x0011)`.
+pub fn encode_mgmt_remove_uuid_params(uuid_le: &[u8; 16]) -> [u8; 16] {
+    *uuid_le
+}
+
+/// Encode `struct mgmt_cp_add_uuid` (16-byte LE UUID + `svc_hint: u8`) for `MGMT_OP_ADD_UUID (0x0010)`.
+pub fn encode_mgmt_add_uuid_params(uuid_le: &[u8; 16], svc_hint: u8) -> [u8; 17] {
+    let mut out = [0u8; 17];
+    out[..16].copy_from_slice(uuid_le);
+    out[16] = svc_hint;
+    out
+}
+
+/// Decoded Linux Bluetooth MGMT event frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtMgmtEventFrame {
+    pub event: u16,
+    pub index: u16,
+    pub params: Vec<u8>,
+}
+
+/// Decode a raw Linux Bluetooth MGMT event frame.
+pub fn decode_bt_mgmt_event(raw: &[u8]) -> Result<BtMgmtEventFrame, String> {
+    if raw.len() < BT_MGMT_HDR_SIZE {
+        return Err(format!("short MGMT frame ({} bytes)", raw.len()));
+    }
+    let event = u16::from_le_bytes([raw[0], raw[1]]);
+    let index = u16::from_le_bytes([raw[2], raw[3]]);
+    let len = u16::from_le_bytes([raw[4], raw[5]]) as usize;
+    if raw.len() < BT_MGMT_HDR_SIZE + len {
+        return Err(format!(
+            "truncated MGMT event 0x{event:04x}: expected {len} param bytes, got {}",
+            raw.len() - BT_MGMT_HDR_SIZE
+        ));
+    }
+    Ok(BtMgmtEventFrame {
+        event,
+        index,
+        params: raw[BT_MGMT_HDR_SIZE..BT_MGMT_HDR_SIZE + len].to_vec(),
+    })
+}
+
+/// Testable transport boundary for Linux Bluetooth MGMT UUID / CoD updates.
+pub trait BtMgmtTransport {
+    fn send_cmd(&mut self, opcode: u16, hci_index: u16, params: &[u8]) -> Result<(), String>;
+    fn recv_event(&mut self, timeout: Duration) -> Result<Option<BtMgmtEventFrame>, String>;
+}
+
+#[repr(C)]
+struct SockAddrHci {
+    hci_family: u16,
+    hci_dev: u16,
+    hci_channel: u16,
+}
+
+struct LinuxBtMgmtSocket {
+    fd: libc::c_int,
+}
+
+impl LinuxBtMgmtSocket {
+    fn open() -> Result<Self, String> {
+        let fd = unsafe {
+            libc::socket(
+                BT_AF_BLUETOOTH,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                BT_PROTO_HCI,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "socket(AF_BLUETOOTH) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let addr = SockAddrHci {
+            hci_family: BT_AF_BLUETOOTH as u16,
+            hci_dev: BT_HCI_DEV_NONE,
+            hci_channel: BT_HCI_CHANNEL_CONTROL,
+        };
+        let rc = unsafe {
+            libc::bind(
+                fd,
+                (&addr as *const SockAddrHci).cast::<libc::sockaddr>(),
+                std::mem::size_of::<SockAddrHci>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(format!("bind(HCI_CHANNEL_CONTROL) failed: {err}"));
+        }
+        Ok(Self { fd })
+    }
+}
+
+impl Drop for LinuxBtMgmtSocket {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe { libc::close(self.fd) };
+        }
+    }
+}
+
+impl BtMgmtTransport for LinuxBtMgmtSocket {
+    fn send_cmd(&mut self, opcode: u16, hci_index: u16, params: &[u8]) -> Result<(), String> {
+        let pkt = encode_bt_mgmt_cmd(opcode, hci_index, params);
+        let written =
+            unsafe { libc::write(self.fd, pkt.as_ptr().cast::<libc::c_void>(), pkt.len()) };
+        if written < 0 {
+            return Err(format!(
+                "MGMT write(0x{opcode:04x}) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // Linux `hci_mgmt_cmd()` returns either `pkt.len()` OR `0` when early-queueing CMD_STATUS.
+        if written == 0 || (written as usize) == pkt.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "short MGMT write ({written} != {} bytes)",
+                pkt.len()
+            ))
+        }
+    }
+
+    fn recv_event(&mut self, timeout: Duration) -> Result<Option<BtMgmtEventFrame>, String> {
+        let mut pfd = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        let pr = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if pr < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                return Ok(None);
+            }
+            return Err(format!("MGMT poll failed: {err}"));
+        }
+        if pr == 0 {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 512];
+        let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EAGAIN) || err.raw_os_error() == Some(libc::EINTR) {
+                return Ok(None);
+            }
+            return Err(format!("MGMT read failed: {err}"));
+        }
+        decode_bt_mgmt_event(&buf[..n as usize]).map(Some)
+    }
+}
+
+fn wait_mgmt_cmd_reply<T: BtMgmtTransport>(
+    transport: &mut T,
+    expected_index: u16,
+    expected_opcode: u16,
+    timeout: Duration,
+) -> Result<(u8, Vec<u8>), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "timeout waiting for MGMT opcode 0x{expected_opcode:04x} reply on hci{expected_index}"
+            ));
+        }
+        let remain = deadline.saturating_duration_since(now);
+        let Some(frame) = transport.recv_event(remain)? else {
+            continue;
+        };
+        if frame.index != expected_index {
+            continue;
+        }
+        if frame.event == BT_MGMT_EV_CMD_COMPLETE && frame.params.len() >= 3 {
+            let op = u16::from_le_bytes([frame.params[0], frame.params[1]]);
+            if op == expected_opcode {
+                return Ok((frame.params[2], frame.params[3..].to_vec()));
+            }
+        } else if frame.event == BT_MGMT_EV_CMD_STATUS && frame.params.len() >= 3 {
+            let op = u16::from_le_bytes([frame.params[0], frame.params[1]]);
+            if op == expected_opcode {
+                return Ok((frame.params[2], Vec::new()));
+            }
+        }
+    }
+}
+
+/// Apply the Bluetooth Audio Service Class bit (`0x20` -> `0x00200408` Hands-Free Audio CoD)
+/// via Linux MGMT `MGMT_OP_REMOVE_UUID (0x0011)` + `MGMT_OP_ADD_UUID (0x0010)` on the standard
+/// BlueZ PnP Information UUID (`0x1200`), zero fake A2DP/HFP profiles and zero OS-specific UUIDs.
+///
+/// Linux `net/bluetooth/mgmt.c:update_class()` computes `dev_class[2]` solely by OR'ing
+/// `uuid->svc_hint` across registered UUIDs (ignoring the top byte of `Class = 0x200408` in
+/// `/etc/bluetooth/main.conf`). Re-registering `0x1200` with `svc_hint = 0x20` after `bluetoothd`
+/// finishes adapter startup permanently sets bit 21 (Audio) -> `0x200408` for instant iOS BT
+/// Settings discovery!
+pub fn ensure_bt_audio_service_class_with<T: BtMgmtTransport>(
+    transport: &mut T,
+    hci_index: u16,
+) -> Result<u32, String> {
+    let timeout = Duration::from_millis(500);
+    let rm_params = encode_mgmt_remove_uuid_params(&BT_UUID_PNP_INFO_LE);
+    transport.send_cmd(BT_MGMT_OP_REMOVE_UUID, hci_index, &rm_params)?;
+    let (rm_status, _) =
+        wait_mgmt_cmd_reply(transport, hci_index, BT_MGMT_OP_REMOVE_UUID, timeout)?;
+    if rm_status != BT_MGMT_STATUS_SUCCESS && rm_status != BT_MGMT_STATUS_INVALID_PARAMS {
+        return Err(format!(
+            "MGMT_OP_REMOVE_UUID(0x1200) unexpected status=0x{rm_status:02x}"
+        ));
+    }
+
+    let add_params = encode_mgmt_add_uuid_params(&BT_UUID_PNP_INFO_LE, BT_COD_SVC_HINT_AUDIO);
+    transport.send_cmd(BT_MGMT_OP_ADD_UUID, hci_index, &add_params)?;
+    let (add_status, payload) =
+        wait_mgmt_cmd_reply(transport, hci_index, BT_MGMT_OP_ADD_UUID, timeout)?;
+    if add_status != BT_MGMT_STATUS_SUCCESS {
+        return Err(format!(
+            "MGMT_OP_ADD_UUID(0x1200, svc_hint=0x20) failed status=0x{add_status:02x}"
+        ));
+    }
+    if payload.len() < 3 {
+        return Err(format!(
+            "MGMT_OP_ADD_UUID(0x1200) short dev_class payload ({} bytes)",
+            payload.len()
+        ));
+    }
+    let cod = ((payload[2] as u32) << 16) | ((payload[1] as u32) << 8) | (payload[0] as u32);
+    if (payload[2] & BT_COD_SVC_HINT_AUDIO) == 0 {
+        return Err(format!(
+            "MGMT_OP_ADD_UUID(0x1200) returned CoD 0x{cod:06x} missing Audio service bit 0x200000"
+        ));
+    }
+    Ok(cod)
+}
+
+/// Apply the Bluetooth Audio Service Class bit (`0x200408`) on `hci<hci_index>` using a real
+/// Linux `AF_BLUETOOTH` `HCI_CHANNEL_CONTROL` socket.
+pub fn ensure_bt_audio_service_class(hci_index: u16) -> Result<u32, String> {
+    let mut sock = LinuxBtMgmtSocket::open()?;
+    ensure_bt_audio_service_class_with(&mut sock, hci_index)
+}
+
+/// Extract numeric HCI adapter index from a BlueZ object path (e.g. `"/org/bluez/hci0"` -> `0`).
+pub fn hci_index_from_adapter_path(adapter_path: &str) -> u16 {
+    adapter_path
+        .rsplit('/')
+        .next()
+        .and_then(|seg| seg.strip_prefix("hci"))
+        .and_then(|num| num.parse::<u16>().ok())
+        .unwrap_or(0)
 }
 
 /// Best-effort read of Mazda Gen-1 eMMC `boot1` capacity (`/sys/block/mmcblk0boot1/size` in 512 B sectors).
@@ -1112,5 +1757,304 @@ mod tests {
         assert_eq!(tobs.utc_ms, civil_to_utc_ms(2026, 4, 10, 15, 30, 45, 250));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wl12xx_bt_coex_cache_hits_and_reprobes_on_stale_path() {
+        let dir = std::env::temp_dir().join(format!("mzd-coex-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let plat = dir.join("platform");
+        let empty_dir = dir.join("empty");
+        let dbg = dir.join("debugfs");
+        fs::create_dir_all(plat.join("wl12xx.1.auto")).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::create_dir_all(&dbg).unwrap();
+        let node1 = plat.join("wl12xx.1.auto/bt_coex_state");
+        fs::write(&node1, b"1\n").unwrap();
+        let missing_default = dir.join("missing/bt_coex_state");
+        let cache: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+        // First call discovers wl12xx.1.auto and populates cache.
+        assert!(write_wl12xx_bt_coex_cached(
+            &cache,
+            &missing_default,
+            &plat,
+            &dbg,
+            true
+        ));
+        assert_eq!(fs::read_to_string(&node1).unwrap(), "0\n");
+        assert_eq!(cache.lock().unwrap().as_ref(), Some(&node1));
+
+        // Second call uses cached path directly even when platform_dir is empty!
+        assert!(write_wl12xx_bt_coex_cached(
+            &cache,
+            &missing_default,
+            &empty_dir,
+            &dbg,
+            false
+        ));
+        assert_eq!(fs::read_to_string(&node1).unwrap(), "1\n");
+
+        // Stale cache (node1 removed, wl12xx.2.auto bound) invalidates and re-discovers seamlessly.
+        fs::remove_file(&node1).unwrap();
+        fs::create_dir_all(plat.join("wl12xx.2.auto")).unwrap();
+        let node2 = plat.join("wl12xx.2.auto/bt_coex_state");
+        fs::write(&node2, b"1\n").unwrap();
+        assert!(write_wl12xx_bt_coex_cached(
+            &cache,
+            &missing_default,
+            &plat,
+            &dbg,
+            true
+        ));
+        assert_eq!(fs::read_to_string(&node2).unwrap(), "0\n");
+        assert_eq!(cache.lock().unwrap().as_ref(), Some(&node2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wifi_sta_dump_parser_and_idle_eviction_policy() {
+        let sample = "\
+Station de:a0:20:bc:52:4f (on wlan0)
+\tinactive time:\t120 ms
+\trx bytes:\t123456
+\trx packets:\t1200
+\ttx packets:\t4500
+Station 58:E2:8F:45:90:A8 (on wlan0)
+\tinactive time:\t718720 ms
+\trx packets:\t410
+\ttx packets:\t980
+Station 00:00:00:00:00:00 (on wlan0)
+\tinactive time:\t999999 ms
+";
+        let stas = parse_iw_station_dump(sample);
+        assert_eq!(stas.len(), 2);
+        assert_eq!(stas[0].mac, "de:a0:20:bc:52:4f");
+        assert_eq!(stas[0].inactive_ms, Some(120));
+        assert_eq!(stas[0].rx_packets, 1200);
+        assert_eq!(stas[0].tx_packets, 4500);
+        assert_eq!(stas[1].mac, "58:e2:8f:45:90:a8");
+        assert_eq!(stas[1].inactive_ms, Some(718_720));
+
+        // Dual STA with active iPhone 17 (120 ms) + idle Bench SE (718 s) -> evicts ONLY Bench SE!
+        assert_eq!(
+            select_idle_wifi_stas_to_evict(
+                &stas,
+                IDLE_STA_EVICT_THRESHOLD_MS,
+                ACTIVE_STA_CEILING_MS
+            ),
+            vec!["58:e2:8f:45:90:a8".to_string()]
+        );
+
+        // Solo STA is NEVER evicted even if idle for minutes.
+        assert!(select_idle_wifi_stas_to_evict(
+            &stas[1..2],
+            IDLE_STA_EVICT_THRESHOLD_MS,
+            ACTIVE_STA_CEILING_MS
+        )
+        .is_empty());
+
+        // If BOTH STAs are idle (> active_ceiling_ms), neither is evicted.
+        let both_idle = vec![
+            WifiStationInfo {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                inactive_ms: Some(9_000),
+                rx_packets: 10,
+                tx_packets: 10,
+            },
+            WifiStationInfo {
+                mac: "aa:bb:cc:dd:ee:02".into(),
+                inactive_ms: Some(25_000),
+                rx_packets: 10,
+                tx_packets: 10,
+            },
+        ];
+        assert!(select_idle_wifi_stas_to_evict(
+            &both_idle,
+            IDLE_STA_EVICT_THRESHOLD_MS,
+            ACTIVE_STA_CEILING_MS
+        )
+        .is_empty());
+
+        // Missing inactive_ms fails safe (never evicted).
+        let missing_inactive = vec![
+            stas[0].clone(),
+            WifiStationInfo {
+                mac: "aa:bb:cc:dd:ee:03".into(),
+                inactive_ms: None,
+                rx_packets: 0,
+                tx_packets: 0,
+            },
+        ];
+        assert!(select_idle_wifi_stas_to_evict(
+            &missing_inactive,
+            IDLE_STA_EVICT_THRESHOLD_MS,
+            ACTIVE_STA_CEILING_MS
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn hostapd_deauth_sta_sends_reason4_over_unix_dgram_and_rejects_symlinks() {
+        let dir =
+            std::env::temp_dir().join(format!("mzd-hostapd-ctrl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let srv_path = dir.join("wlan0");
+        let srv = UnixDatagram::bind(&srv_path).unwrap();
+        srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        let srv_thread = thread::spawn(move || {
+            let mut buf = [0u8; 128];
+            let (n, peer) = srv.recv_from(&mut buf).expect("recv cmd");
+            let cmd = String::from_utf8_lossy(&buf[..n]).to_string();
+            let peer_path = peer.as_pathname().expect("peer bound path");
+            srv.send_to(b"OK\n", peer_path).expect("send OK");
+            cmd
+        });
+
+        hostapd_deauth_sta(&srv_path, "58:E2:8F:45:90:A8").expect("deauth OK");
+        assert_eq!(
+            srv_thread.join().unwrap(),
+            "DEAUTHENTICATE 58:e2:8f:45:90:a8 reason=4"
+        );
+
+        // Symlinked control socket and invalid MACs MUST fail closed.
+        let sym = dir.join("wlan0-sym");
+        std::os::unix::fs::symlink(&srv_path, &sym).unwrap();
+        assert!(hostapd_deauth_sta(&sym, "58:e2:8f:45:90:a8").is_err());
+        assert!(hostapd_deauth_sta(&srv_path, "bad-mac").is_err());
+        assert!(hostapd_deauth_sta(&srv_path, "ff:ff:ff:ff:ff:ff").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bt_mgmt_audio_service_class_wire_layout_and_state_machine() {
+        use std::collections::VecDeque;
+
+        // Verify exact 16-byte LE wire layout for PnP UUID 00001200-0000-1000-8000-00805f9b34fb.
+        assert_eq!(BT_UUID_PNP_INFO_LE[0], 0xfb);
+        assert_eq!(BT_UUID_PNP_INFO_LE[12], 0x00);
+        assert_eq!(BT_UUID_PNP_INFO_LE[13], 0x12);
+        assert_eq!(BT_UUID_PNP_INFO_LE[15], 0x00);
+        assert_eq!(hci_index_from_adapter_path("/org/bluez/hci0"), 0);
+        assert_eq!(hci_index_from_adapter_path("/org/bluez/hci2"), 2);
+        assert_eq!(hci_index_from_adapter_path("/org/bluez/invalid"), 0);
+
+        let cmd = encode_bt_mgmt_cmd(
+            BT_MGMT_OP_ADD_UUID,
+            0,
+            &encode_mgmt_add_uuid_params(&BT_UUID_PNP_INFO_LE, BT_COD_SVC_HINT_AUDIO),
+        );
+        assert_eq!(cmd.len(), BT_MGMT_HDR_SIZE + 17);
+        assert_eq!(&cmd[0..2], &0x0010u16.to_le_bytes());
+        assert_eq!(&cmd[2..4], &0x0000u16.to_le_bytes());
+        assert_eq!(&cmd[4..6], &17u16.to_le_bytes());
+        assert_eq!(&cmd[6..22], &BT_UUID_PNP_INFO_LE);
+        assert_eq!(cmd[22], 0x20);
+
+        struct MockMgmt {
+            sent: Vec<(u16, u16, Vec<u8>)>,
+            replies: VecDeque<BtMgmtEventFrame>,
+        }
+        impl BtMgmtTransport for MockMgmt {
+            fn send_cmd(
+                &mut self,
+                opcode: u16,
+                hci_index: u16,
+                params: &[u8],
+            ) -> Result<(), String> {
+                self.sent.push((opcode, hci_index, params.to_vec()));
+                Ok(())
+            }
+            fn recv_event(
+                &mut self,
+                _timeout: Duration,
+            ) -> Result<Option<BtMgmtEventFrame>, String> {
+                Ok(self.replies.pop_front())
+            }
+        }
+
+        // Case 1: Normal BlueZ boot (0x1200 already present) -> REMOVE returns 0x00, unrelated
+        // async event skipped cleanly, ADD returns dev_class [0x08, 0x04, 0x20] => 0x200408!
+        let mut mock = MockMgmt {
+            sent: Vec::new(),
+            replies: VecDeque::from([
+                BtMgmtEventFrame {
+                    event: 0x0007, // unrelated MGMT_EV_CLASS_OF_DEV_CHANGED
+                    index: 0,
+                    params: vec![0x08, 0x04, 0x00],
+                },
+                BtMgmtEventFrame {
+                    event: BT_MGMT_EV_CMD_COMPLETE,
+                    index: 0,
+                    params: vec![0x11, 0x00, BT_MGMT_STATUS_SUCCESS, 0x08, 0x04, 0x00],
+                },
+                BtMgmtEventFrame {
+                    event: BT_MGMT_EV_CMD_COMPLETE,
+                    index: 0,
+                    params: vec![0x10, 0x00, BT_MGMT_STATUS_SUCCESS, 0x08, 0x04, 0x20],
+                },
+            ]),
+        };
+        let cod = ensure_bt_audio_service_class_with(&mut mock, 0).expect("CoD 0x200408");
+        assert_eq!(cod, 0x0020_0408);
+        assert_eq!(mock.sent.len(), 2);
+        assert_eq!(mock.sent[0].0, BT_MGMT_OP_REMOVE_UUID);
+        assert_eq!(mock.sent[0].2.as_slice(), &BT_UUID_PNP_INFO_LE);
+        assert_eq!(mock.sent[1].0, BT_MGMT_OP_ADD_UUID);
+        assert_eq!(mock.sent[1].2.len(), 17);
+        assert_eq!(mock.sent[1].2[16], BT_COD_SVC_HINT_AUDIO);
+
+        // Case 2: 0x1200 absent -> REMOVE returns INVALID_PARAMS (0x0d, tolerated), ADD succeeds!
+        let mut mock2 = MockMgmt {
+            sent: Vec::new(),
+            replies: VecDeque::from([
+                BtMgmtEventFrame {
+                    event: BT_MGMT_EV_CMD_STATUS,
+                    index: 1,
+                    params: vec![0x11, 0x00, BT_MGMT_STATUS_INVALID_PARAMS],
+                },
+                BtMgmtEventFrame {
+                    event: BT_MGMT_EV_CMD_COMPLETE,
+                    index: 1,
+                    params: vec![0x10, 0x00, BT_MGMT_STATUS_SUCCESS, 0x08, 0x04, 0x20],
+                },
+            ]),
+        };
+        assert_eq!(
+            ensure_bt_audio_service_class_with(&mut mock2, 1).expect("CoD after absent remove"),
+            0x0020_0408
+        );
+
+        // Case 3: Unexpected REMOVE failure or ADD failure MUST return loud Err!
+        let mut mock_err = MockMgmt {
+            sent: Vec::new(),
+            replies: VecDeque::from([BtMgmtEventFrame {
+                event: BT_MGMT_EV_CMD_STATUS,
+                index: 0,
+                params: vec![0x11, 0x00, 0x14], // Permission Denied
+            }]),
+        };
+        assert!(ensure_bt_audio_service_class_with(&mut mock_err, 0).is_err());
+
+        let mut mock_no_audio = MockMgmt {
+            sent: Vec::new(),
+            replies: VecDeque::from([
+                BtMgmtEventFrame {
+                    event: BT_MGMT_EV_CMD_COMPLETE,
+                    index: 0,
+                    params: vec![0x11, 0x00, BT_MGMT_STATUS_SUCCESS, 0x08, 0x04, 0x00],
+                },
+                BtMgmtEventFrame {
+                    event: BT_MGMT_EV_CMD_COMPLETE,
+                    index: 0,
+                    params: vec![0x10, 0x00, BT_MGMT_STATUS_SUCCESS, 0x08, 0x04, 0x00],
+                },
+            ]),
+        };
+        assert!(ensure_bt_audio_service_class_with(&mut mock_no_audio, 0).is_err());
     }
 }

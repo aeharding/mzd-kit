@@ -523,6 +523,35 @@ for ssid_file in "${CPRX_ROOT}/tmp/mzd-wifi-ssid" "${CPRX_ROOT}/etc/mzd/wifi-ssi
 done
 [ -n "$cp_ssid" ] || cp_ssid="MZD-AP"
 
+# Wave 14A: When `early_radio_spawned` launches alongside `mzdd` (~0.60 s), `mzdd` writes
+# `/run/mzd-init/bt-name` within ~50-120 ms. Wait up to <= 200 ms (20 x 10 ms; 0 ms fast path
+# when already present or when `MZD_BT_NAME` env is explicitly set!) so `cprxd` picks up
+# `mzdd`'s canonical alias instead of falling back to `"Mazda Connect"`.
+if [ -n "${CPRX_BT_NAME_WAIT_TICKS:-}" ]; then
+    BT_NAME_WAIT_TICKS="$CPRX_BT_NAME_WAIT_TICKS"
+elif [ -n "${CPRX_WLAN_WAIT_TICKS:-}" ]; then
+    BT_NAME_WAIT_TICKS="$CPRX_WLAN_WAIT_TICKS"
+else
+    BT_NAME_WAIT_TICKS="20"
+fi
+case "$BT_NAME_WAIT_TICKS" in
+    ''|*[!0-9]*) BT_NAME_WAIT_TICKS=20 ;;
+esac
+BT_NAME_PATH="${CPRX_ROOT}/run/mzd-init/bt-name"
+if [ -z "${MZD_BT_NAME:-}" ]; then
+    bt_n_i=0
+    while [ "$bt_n_i" -lt "$BT_NAME_WAIT_TICKS" ]; do
+        if [ -L "$BT_NAME_PATH" ]; then
+            break
+        fi
+        if [ -f "$BT_NAME_PATH" ] && [ -r "$BT_NAME_PATH" ]; then
+            break
+        fi
+        usleep 10000 2>/dev/null || sleep 0.01 2>/dev/null || sleep 1
+        bt_n_i=$((bt_n_i + 1))
+    done
+fi
+
 cp_bt_alias=$(resolve_cprx_bt_alias "${CPRX_ROOT}/run/mzd-init" "${CPRX_ROOT}/etc/mzd")
 [ -n "$cp_bt_alias" ] || cp_bt_alias="Mazda Connect"
 

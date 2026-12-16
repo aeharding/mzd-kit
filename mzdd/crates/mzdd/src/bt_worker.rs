@@ -611,6 +611,22 @@ pub mod linux {
                             "mzdd: bluez ready adapter={adapter_path} alias=\"{}\" paired={paired_len}",
                             self.adapter_name
                         );
+                        // Linux `net/bluetooth/mgmt.c` drops the service-class byte of `Class = 0x200408`
+                        // unless a registered UUID carries `svc_hint = 0x20`. Re-register BlueZ's
+                        // own PnP UUID (`0x1200`) with `svc_hint = 0x20` right after adapter bootstrap
+                        // so iOS BT Settings discovers `Class: 0x00200408` immediately (0 fake audio UUIDs!).
+                        let hci_index = mzd_hal_mazda_gen1::linux_hw::hci_index_from_adapter_path(
+                            &adapter_path,
+                        );
+                        match mzd_hal_mazda_gen1::linux_hw::ensure_bt_audio_service_class(hci_index)
+                        {
+                            Ok(cod) => eprintln!(
+                                "mzdd: bluez MGMT Audio service class applied hci{hci_index} cod=0x{cod:06x}"
+                            ),
+                            Err(err) => eprintln!(
+                                "mzdd: bluez MGMT Audio service class WARN hci{hci_index}: {err}"
+                            ),
+                        }
                         if self.desired_discoverable {
                             let timeout_s = self.desired_timeout_s;
                             self.call_client("bootstrap_start_pairing", |c| {

@@ -114,6 +114,11 @@ WIFI_CH_FILE="${MZD_DIAG_WIFI_CH_FILE:-/run/mzd-init/wifi-channel}"
 SSI1_REGMAP_FILE="${MZD_DIAG_SSI1_REGMAP:-/sys/kernel/debug/regmap/2028000.ssi/registers}"
 THERMAL_FILE="${MZD_DIAG_THERMAL_FILE:-/sys/class/thermal/thermal_zone0/temp}"
 PCM_STATUS_FILE="${MZD_DIAG_PCM_STATUS_FILE:-/proc/asound/card0/pcm0p/sub0/status}"
+PROC_UPTIME_FILE="${MZD_DIAG_PROC_UPTIME:-/proc/uptime}"
+STARTUP_HEAVY_MIN_UPTIME_S="${MZD_DIAG_STARTUP_HEAVY_MIN_UPTIME_S:-15}"
+case "$STARTUP_HEAVY_MIN_UPTIME_S" in
+    ''|*[!0-9]*) STARTUP_HEAVY_MIN_UPTIME_S=15 ;;
+esac
 LOCK_DIR="${MZD_CMUBOOT_LOCK_DIR:-/run/mzd-init/cmuboot-rw.lock}"
 USB_FAT32_LOCK="${MZD_USB_FAT32_LOCK:-/run/mzd-init/usb-fat32.lock}"
 LOCK_TIMEOUT_S="${MZD_DIAG_LOCK_TIMEOUT_S:-8}"
@@ -265,15 +270,40 @@ dormant_sleep() {
 }
 
 read_uptime() {
-    if [ -r /proc/uptime ]; then
+    if [ -r "$PROC_UPTIME_FILE" ] && [ ! -L "$PROC_UPTIME_FILE" ]; then
         _up_sec=""
-        if read -r _up_sec _ < /proc/uptime 2>/dev/null && [ -n "$_up_sec" ]; then
+        if read -r _up_sec _ < "$PROC_UPTIME_FILE" 2>/dev/null && [ -n "$_up_sec" ]; then
             _up_sec="${_up_sec%"$CR"}"
             printf '%s\n' "$_up_sec"
             return 0
         fi
     fi
     echo "0"
+}
+
+# Defer startup/early-attach heavy hardware probes (`bluetoothctl`, `i2cdump`, `media-ctl`,
+# `amixer`, `clk_summary`) until kernel uptime >= STARTUP_HEAVY_MIN_UPTIME_S (default 15 s)
+# so `drive-diag.sh` never contends with cold Home reveal or initial CarPlay connect!
+# Immediate in `--once` mode, when min_uptime == 0, or on non-Linux dev hosts lacking `/proc/uptime`.
+startup_heavy_ready() {
+    [ "$RUN_ONCE" = "1" ] && return 0
+    [ "$STARTUP_HEAVY_MIN_UPTIME_S" -le 0 ] && return 0
+    [ -r "$PROC_UPTIME_FILE" ] && [ ! -L "$PROC_UPTIME_FILE" ] || return 0
+    _shr_raw=""
+    read -r _shr_raw _ < "$PROC_UPTIME_FILE" 2>/dev/null || return 0
+    _shr_raw="${_shr_raw%"$CR"}"
+    _shr_int="${_shr_raw%%.*}"
+    # Strip leading zeros safely (avoid octal interpretation in POSIX sh arithmetic).
+    while [ "${#_shr_int}" -gt 1 ]; do
+        case "$_shr_int" in
+            0*) _shr_int="${_shr_int#0}" ;;
+            *) break ;;
+        esac
+    done
+    case "$_shr_int" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$_shr_int" -ge "$STARTUP_HEAVY_MIN_UPTIME_S" ]
 }
 
 # Pure-shell zero-fork Reverse check (flag file + GPIO43 only; NEVER runs `dd|od|awk`)
@@ -1373,14 +1403,23 @@ else
 fi
 
 # 2. Startup ADV7180 + heavy hardware snapshot + initial RAM telemetry row + flush
-#    (STRICTLY ONLY when DIAG_ATTACHED=1 — zero probes & zero forks when dormant!).
+#    (STRICTLY ONLY when DIAG_ATTACHED=1 — zero probes & zero forks when dormant!
+#    Heavy hardware probe is deferred until uptime >= STARTUP_HEAVY_MIN_UPTIME_S so
+#    it never collides with cold Home boot or initial CarPlay connect!).
+startup_heavy_pending=0
+startup_heavy_reason="startup"
 if [ "$DIAG_ATTACHED" -eq 1 ]; then
     prev_rev=$(read_reverse_state)
     audio_heavy_done=0
     _count_crash_files
     last_crash_cnt="$CUR_CRASH_CNT"
     capture_adv7180 "startup"
-    capture_heavy_snapshot "startup"
+    if startup_heavy_ready; then
+        capture_heavy_snapshot "startup"
+    else
+        startup_heavy_pending=1
+        startup_heavy_reason="startup"
+    fi
     append_telemetry_sample
     flush_if_attached || true
 fi
@@ -1411,7 +1450,13 @@ while [ "$STOP_REQ" -eq 0 ]; do
             _count_crash_files
             last_crash_cnt="$CUR_CRASH_CNT"
             capture_adv7180 "attach"
-            capture_heavy_snapshot "attach"
+            if startup_heavy_ready; then
+                capture_heavy_snapshot "attach"
+                startup_heavy_pending=0
+            else
+                startup_heavy_pending=1
+                startup_heavy_reason="attach"
+            fi
             append_telemetry_sample
             flush_if_attached || true
             telem_ticks=0
@@ -1426,6 +1471,7 @@ while [ "$STOP_REQ" -eq 0 ]; do
     # Mid-drive unplug handling (AUTO_SCAN=1): detach & drop straight back to dormant mode!
     if [ "$AUTO_SCAN" -eq 1 ] && ! is_diag_target_present; then
         detach_diag_target "unplugged"
+        startup_heavy_pending=0
         telem_ticks=0
         flush_ticks=0
         continue
@@ -1434,6 +1480,11 @@ while [ "$STOP_REQ" -eq 0 ]; do
     force_flush=0
 
     cur_rev=$(read_reverse_state)
+    if [ "$startup_heavy_pending" -eq 1 ] && [ "$cur_rev" -eq 0 ] && startup_heavy_ready; then
+        startup_heavy_pending=0
+        capture_heavy_snapshot "$startup_heavy_reason"
+        force_flush=1
+    fi
     if [ "$cur_rev" != "$prev_rev" ]; then
         if [ "$cur_rev" = "1" ]; then
             capture_adv7180 "reverse_enter"

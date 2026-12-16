@@ -512,6 +512,10 @@ fn main() {
     let mut bt_coex_last_retry_ms: u64 = 0;
     #[cfg(target_os = "linux")]
     let mut bt_coex_missing_logged = false;
+    #[cfg(target_os = "linux")]
+    let wifi_sta_cleaner = mzd_hal_mazda_gen1::linux_hw::AsyncWifiStaCleaner::spawn_default();
+    #[cfg(target_os = "linux")]
+    let mut wifi_sta_next_sweep_ms: Option<u64> = None;
 
     let dual_rev = Arc::new(DualSourceReverse::new());
     if init_rev {
@@ -971,6 +975,14 @@ fn main() {
         }
         #[cfg(target_os = "linux")]
         if let Some(wifi_priority) = agg.radio_coex_wifi_priority.take() {
+            if wifi_priority {
+                // Schedule displaced/idle dual-STA cleanup on `wlan0` (+5 s after Wi-Fi priority
+                // asserts, then every 10 s while active) so switching phones never leaves a
+                // sleeping second STA holding `wl1285q` in dual-STA PS arbitration (`0x0c`).
+                wifi_sta_next_sweep_ms = Some(now_ms.saturating_add(5_000));
+            } else {
+                wifi_sta_next_sweep_ms = None;
+            }
             if mzd_hal_mazda_gen1::linux_hw::write_wl12xx_bt_coex(wifi_priority) {
                 bt_coex_synced = true;
                 bt_coex_missing_logged = false;
@@ -1014,6 +1026,24 @@ fn main() {
                     now_ms,
                     "coex",
                     "wl12xx bt_coex_state node unavailable after 15s",
+                );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if server.engine.effective_wifi_priority() {
+                if wifi_sta_next_sweep_ms.is_some_and(|due| now_ms >= due) {
+                    wifi_sta_cleaner.request_sweep();
+                    wifi_sta_next_sweep_ms = Some(now_ms.saturating_add(10_000));
+                }
+            } else {
+                wifi_sta_next_sweep_ms = None;
+            }
+            for mac in wifi_sta_cleaner.drain_evicted() {
+                server.engine.flight.record(
+                    now_ms,
+                    "coex",
+                    &format!("evicted idle wlan0 STA {mac}"),
                 );
             }
         }
