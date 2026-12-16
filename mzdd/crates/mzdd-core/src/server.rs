@@ -338,6 +338,8 @@ pub struct MzdRuntimeServer {
     run_dir: PathBuf,
     guest_dir: PathBuf,
     prefs_writer: AsyncHwPrefsWriter,
+    defer_hw_prefs: bool,
+    pending_deferred_hw_prefs: bool,
     started: Instant,
     clock_offset_ms: Arc<AtomicU64>,
 }
@@ -408,6 +410,8 @@ impl MzdRuntimeServer {
             run_dir: run_dir.to_path_buf(),
             guest_dir,
             prefs_writer: AsyncHwPrefsWriter::new(),
+            defer_hw_prefs: false,
+            pending_deferred_hw_prefs: false,
             started: Instant::now(),
             clock_offset_ms: Arc::new(AtomicU64::new(0)),
         })
@@ -490,14 +494,41 @@ impl MzdRuntimeServer {
         self.input_server.broadcast(ev);
     }
 
+    /// Defer async `hw-prefs.cfg` disk writes in RAM while Path A `/mnt/p3-persist` is still
+    /// mounted RO during early cold boot (covering BOTH HAL-socket commands dispatched inside
+    /// `poll_sockets_with()` and hardware-bus updates!). Turning deferral off immediately enqueues
+    /// one coalesced snapshot if any update arrived while deferred.
+    pub fn set_defer_hw_prefs(&mut self, defer: bool) {
+        self.defer_hw_prefs = defer;
+        if !defer && self.pending_deferred_hw_prefs {
+            self.pending_deferred_hw_prefs = false;
+            self.submit_hw_prefs_now();
+        }
+    }
+
+    /// True when at least one `hw-prefs.cfg` update was coalesced in RAM while deferral is active.
+    pub fn has_deferred_hw_prefs(&self) -> bool {
+        self.pending_deferred_hw_prefs
+    }
+
+    fn submit_hw_prefs_now(&mut self) {
+        if let Some(path) = self.engine.hw_prefs_path().map(Path::to_path_buf) {
+            let prefs = self.engine.export_hw_prefs();
+            self.prefs_writer.submit(path, prefs);
+        }
+    }
+
     /// Submit any pending `hw-prefs.cfg` update to the non-blocking coalescing background writer
-    /// (`mzd-prefs`), clearing `out.persist_hw_prefs` with zero reactor stall.
+    /// (`mzd-prefs`), clearing `out.persist_hw_prefs` with zero reactor stall. When `defer_hw_prefs`
+    /// is enabled (Path A RO early boot), latches `pending_deferred_hw_prefs` in RAM instead of
+    /// issuing an `EROFS` write.
     pub fn submit_hw_prefs_async(&mut self, out: &mut EngineStepOutput) {
         if out.persist_hw_prefs {
             out.persist_hw_prefs = false;
-            if let Some(path) = self.engine.hw_prefs_path().map(Path::to_path_buf) {
-                let prefs = self.engine.export_hw_prefs();
-                self.prefs_writer.submit(path, prefs);
+            if self.defer_hw_prefs {
+                self.pending_deferred_hw_prefs = true;
+            } else {
+                self.submit_hw_prefs_now();
             }
         }
     }
@@ -508,10 +539,16 @@ impl MzdRuntimeServer {
     }
 
     /// Synchronous durability barrier for ACC-OFF / powerdown / reboot / explicit storage sync:
-    /// submits any pending `hw-prefs.cfg`, waits for the background `mzd-prefs` writer to finish,
-    /// and runs `sync_guest_directory` (`fsync` + Linux `syncfs(2)`), logging any I/O error loudly.
+    /// submits any pending (or deferred) `hw-prefs.cfg`, waits for the background `mzd-prefs`
+    /// writer to finish, and runs `sync_guest_directory` (`fsync` + Linux `syncfs(2)`), logging any
+    /// I/O error loudly.
     pub fn flush_persistence(&mut self, out: &mut EngineStepOutput) {
-        self.submit_hw_prefs_async(out);
+        let had_pending = out.persist_hw_prefs || self.pending_deferred_hw_prefs;
+        out.persist_hw_prefs = false;
+        self.pending_deferred_hw_prefs = false;
+        if had_pending {
+            self.submit_hw_prefs_now();
+        }
         self.prefs_writer.flush_blocking();
         if out.sync_guest_storage {
             out.sync_guest_storage = false;
@@ -659,7 +696,13 @@ impl MzdRuntimeServer {
                         // confirms `AckStatus::Ok, persisted: true` before flush or on I/O error!
                         if step.sync_guest_storage {
                             step.sync_guest_storage = false;
-                            self.submit_hw_prefs_async(&mut step);
+                            let had_pending =
+                                step.persist_hw_prefs || self.pending_deferred_hw_prefs;
+                            step.persist_hw_prefs = false;
+                            self.pending_deferred_hw_prefs = false;
+                            if had_pending {
+                                self.submit_hw_prefs_now();
+                            }
                             self.prefs_writer.flush_blocking();
                             if let Err(e) = sync_guest_directory(&self.guest_dir) {
                                 let detail = format!("guest storage sync failed: {e}");
@@ -1459,6 +1502,95 @@ mod tests {
             }
             other => panic!("expected ack 103, got {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn defer_hw_prefs_suppresses_socket_and_bus_writes_until_p4_rw_ready_then_flushes_coalesced() {
+        use mzd_protocol::{AudioStream, NightModePolicy};
+
+        let base = unique_tmp_dir("defer-prefs");
+        let run = base.join("run");
+        let guest = base.join("guest");
+        let prefs_path = base.join("system").join("hw-prefs.cfg");
+        fs::create_dir_all(prefs_path.parent().unwrap()).unwrap();
+
+        let cfg = EngineConfig {
+            hw_prefs_path: Some(prefs_path.clone()),
+            ..Default::default()
+        };
+        let mut srv = MzdRuntimeServer::bind(
+            &run,
+            guest,
+            MzdCoreEngine::new(cfg, Arc::new(DualSourceReverse::new())),
+        )
+        .unwrap();
+        // Simulate steady-state Path A RO boot before `/run/mzd-init/p4-rw-ready`.
+        srv.set_defer_hw_prefs(true);
+
+        let mut cli = HalClient::connect(&run.join(HAL_SOCK_FILE)).unwrap();
+        let _ = srv.poll_sockets();
+        assert!(matches!(cli.recv().expect("hello"), HalFrame::Hello(_)));
+        for _ in 0..9 {
+            assert!(matches!(cli.recv().expect("init evt"), HalFrame::Event(_)));
+        }
+
+        // Send startup HAL commands that mutate persisted hw-prefs (`SetNightMode` + `SetVolume`).
+        cli.send_cmd(
+            201,
+            true,
+            HalCommand::SetNightMode {
+                mode: NightModePolicy::Night,
+            },
+        )
+        .unwrap();
+        cli.send_cmd(
+            202,
+            true,
+            HalCommand::SetVolume {
+                stream: Some(AudioStream::Media),
+                level: 28,
+            },
+        )
+        .unwrap();
+        let _ = srv.poll_sockets();
+        let mut saw_201 = false;
+        let mut saw_202 = false;
+        while !(saw_201 && saw_202) {
+            match cli.recv().expect("frame") {
+                HalFrame::Ack { id: 201, ack } => {
+                    assert_eq!(ack.status, AckStatus::Ok);
+                    saw_201 = true;
+                }
+                HalFrame::Ack { id: 202, ack } => {
+                    assert_eq!(ack.status, AckStatus::Ok);
+                    saw_202 = true;
+                }
+                HalFrame::Event(_) => {}
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+
+        // Flush background writer: MUST NOT have written to disk while deferred (zero EROFS!).
+        srv.flush_hw_prefs_blocking();
+        assert!(
+            srv.has_deferred_hw_prefs(),
+            "socket commands must latch pending_deferred_hw_prefs in RAM while RO"
+        );
+        assert!(
+            !prefs_path.exists(),
+            "hw-prefs.cfg must NOT be written while defer_hw_prefs=true"
+        );
+
+        // Once `/run/mzd-init/p4-rw-ready` lands, clearing deferral enqueues ONE coalesced write.
+        srv.set_defer_hw_prefs(false);
+        assert!(!srv.has_deferred_hw_prefs());
+        srv.flush_hw_prefs_blocking();
+        let loaded = crate::prefs::HwPrefs::load_file(&prefs_path, 63)
+            .expect("coalesced hw-prefs.cfg must exist after clearing deferral");
+        assert_eq!(loaded.night_mode, NightModePolicy::Night);
+        assert_eq!(loaded.media_vol, 28);
 
         let _ = fs::remove_dir_all(&base);
     }

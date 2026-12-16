@@ -51,6 +51,12 @@ pub const SPLIT_TOOB_SAFE_IBC_CAP_BYTES: usize = 36_472 * 512;
 pub const SPLIT_TOOB_TYPE0_MAX_BYTES: usize = 8_355_840;
 /// Maximum total guest overlay raw payload cap (32 MiB).
 pub const MAX_GUEST_OVERLAY_BYTES: usize = 32 * 1024 * 1024;
+/// Relative path of optional OS-sourced first-time install tips inside a Live-USB bundle.
+pub const INSTALL_TIPS_REL_PATH: &str = "boot/install-tips.txt";
+/// Maximum byte length of `boot/install-tips.txt` (8 lines × 72 bytes + newlines fits in <= 1 KiB;
+/// capped strictly at 4 KiB to bound Stage 2 memory usage).
+pub const MAX_INSTALL_TIPS_FILE_BYTES: usize = 4096;
+
 /// Maximum number of asset files inside a single guest overlay.
 pub const MAX_GUEST_ASSET_FILES: usize = 1024;
 /// Maximum size of a Pure-Stock-`3.0.35` Stage 2 overlay CPIO archive (`12 MiB`).
@@ -1530,6 +1536,28 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         if let Some(rf_sha) = rootfs_tar_sha256 {
             sum_entries.push(("rootfs.tar", rf_sha));
         }
+        if !guest.install_tips.is_empty() {
+            let boot_sub = usb_dir.join("boot");
+            if let Ok(m) = fs::symlink_metadata(&boot_sub) {
+                if m.file_type().is_symlink() || !m.file_type().is_dir() {
+                    return Err(PackError::Safety(format!(
+                        "{} must be a real non-symlink directory",
+                        boot_sub.display()
+                    )));
+                }
+            } else {
+                fs::create_dir_all(&boot_sub)
+                    .map_err(|e| PackError::Io(format!("mkdir {}: {e}", boot_sub.display())))?;
+            }
+            let mut tips_body = String::new();
+            for tip in &guest.install_tips {
+                tips_body.push_str(tip);
+                tips_body.push('\n');
+            }
+            let tips_sha = sha256_bytes(tips_body.as_bytes());
+            write_file_strict(&usb_dir.join(INSTALL_TIPS_REL_PATH), tips_body.as_bytes())?;
+            sum_entries.push((INSTALL_TIPS_REL_PATH, tips_sha));
+        }
         write_sha256sums(&usb_dir, &sum_entries)?;
         live_usb_dir = Some(usb_dir);
         verified_manifest = Some(parsed);
@@ -1805,6 +1833,41 @@ pub fn verify_live_usb_dir(dir: &Path) -> Result<LiveUsbManifest, PackError> {
                 if actual != expected {
                     return Err(PackError::Integrity(format!("{rel} SHA-256 mismatch")));
                 }
+            }
+        }
+    }
+    for rel in [INSTALL_TIPS_REL_PATH, "install-tips.txt"] {
+        let tips_path = dir.join(rel);
+        if fs::symlink_metadata(&tips_path).is_ok() {
+            let bytes = read_regular_no_symlink(&tips_path, MAX_INSTALL_TIPS_FILE_BYTES)?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| PackError::Integrity(format!("{rel} is not valid UTF-8")))?;
+            let mut count = 0usize;
+            for (idx, line) in text.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                count += 1;
+                if count > manifest::MAX_INSTALL_TIPS {
+                    return Err(PackError::Integrity(format!(
+                        "{rel} exceeds max {} tips",
+                        manifest::MAX_INSTALL_TIPS
+                    )));
+                }
+                if t.len() > manifest::MAX_INSTALL_TIP_BYTES
+                    || !t.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                {
+                    return Err(PackError::Integrity(format!(
+                        "{rel}:{} invalid printable ASCII tip",
+                        idx + 1
+                    )));
+                }
+            }
+            if let Some(expected) = lookup_sha256sums_digest(dir, rel)?
+                && sha256_bytes(&bytes) != expected
+            {
+                return Err(PackError::Integrity(format!("{rel} SHA-256 mismatch")));
             }
         }
     }

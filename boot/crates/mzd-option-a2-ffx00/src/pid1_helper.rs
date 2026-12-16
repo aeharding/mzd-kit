@@ -1671,11 +1671,7 @@ pub fn run_as_pid1() -> ! {
             eta_label: None,
             multi_minute_p1_copy: is_path_a,
             done: false,
-            tip: if fb_kind == FbProgressKind::Installing && is_path_a {
-                Some(mzd_boot_menu::render::INSTALL_PROGRESS_TIPS[0])
-            } else {
-                None
-            },
+            tip: None,
         });
         if fb_prog.is_active() {
             std::thread::sleep(Duration::from_millis(120));
@@ -2770,7 +2766,8 @@ pub(crate) mod linux_sys {
         let disk_sys = scratch_dev
             .and_then(scratch_disk_sysfs_path)
             .or_else(find_present_removable_usb_sysfs_path);
-        let mut media_removed = disk_sys.as_ref().is_some_and(|p| !p.exists());
+        // No-deadlock fallback: if no removable sysfs disk handle exists, unlock Restart immediately.
+        let mut media_removed = disk_sys.as_ref().is_none_or(|p| !p.exists());
         fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
             kind,
             media_removed,
@@ -2779,20 +2776,25 @@ pub(crate) mod linux_sys {
 
         let bench_stdin = enable_bench_stdin_nonblock();
         if let Some(ref guard) = vip_guard {
-            let baseline = guard.ok_press_count();
+            let mut baseline = guard.ok_press_count();
             loop {
-                if guard.ok_press_count() > baseline || (bench_stdin && poll_bench_stdin_enter()) {
-                    break;
-                }
-                if !media_removed
-                    && let Some(ref p) = disk_sys
-                    && !p.exists()
+                if !media_removed {
+                    // Hard USB-removal gate: ignore OK presses while the USB drive is still
+                    // plugged in and advance baseline so buffered clicks never auto-fire on pull.
+                    baseline = guard.ok_press_count();
+                    if let Some(ref p) = disk_sys
+                        && !p.exists()
+                    {
+                        media_removed = true;
+                        fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
+                            kind,
+                            media_removed: true,
+                        });
+                    }
+                } else if guard.ok_press_count() > baseline
+                    || (bench_stdin && poll_bench_stdin_enter())
                 {
-                    media_removed = true;
-                    fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
-                        kind,
-                        media_removed: true,
-                    });
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -2973,6 +2975,7 @@ pub(crate) mod linux_sys {
         fb_prog: &'a mut Fb0ProgressPresenter,
         fb_kind: FbProgressKind,
         os_name: String,
+        install_tips: Vec<String>,
         progress_throttle: ProgressEmitThrottle,
         started_at: Instant,
         last_tip_idx: Option<usize>,
@@ -2991,6 +2994,7 @@ pub(crate) mod linux_sys {
             fb_prog: &'a mut Fb0ProgressPresenter,
             fb_kind: FbProgressKind,
             os_name: String,
+            install_tips: Vec<String>,
         ) -> Self {
             Self {
                 scratch_dev,
@@ -3003,6 +3007,7 @@ pub(crate) mod linux_sys {
                 fb_prog,
                 fb_kind,
                 os_name,
+                install_tips,
                 progress_throttle: ProgressEmitThrottle::new(),
                 started_at: Instant::now(),
                 last_tip_idx: None,
@@ -3243,11 +3248,13 @@ pub(crate) mod linux_sys {
             let (tip_idx, tip_str) =
                 if self.fb_kind == FbProgressKind::Installing && multi_minute_p1_copy && !done {
                     let elapsed_s = now.saturating_duration_since(self.started_at).as_secs();
-                    let idx = mzd_boot_menu::render::install_progress_tip_index(elapsed_s);
-                    (
-                        Some(idx),
-                        Some(mzd_boot_menu::render::INSTALL_PROGRESS_TIPS[idx]),
-                    )
+                    match mzd_boot_menu::render::select_install_progress_tip(
+                        &self.install_tips,
+                        elapsed_s,
+                    ) {
+                        Some((idx, tip)) => (Some(idx), Some(tip)),
+                        None => (None, None),
+                    }
                 } else {
                     (None, None)
                 };
@@ -3495,6 +3502,7 @@ pub(crate) mod linux_sys {
                         Some(os_name.as_str()),
                         os_version.as_deref(),
                     ),
+                    Vec::new(),
                 );
                 let rf_abs = scratch_guard.mount_dir.join(rootfs_rel);
                 let rootfs_source = if rootfs_rel.ends_with(".tar") {
@@ -3643,6 +3651,7 @@ pub(crate) mod linux_sys {
                     fb_prog,
                     fb_kind,
                     os_name.clone(),
+                    Vec::new(),
                 );
                 let opts = PathAUninstallOptions {
                     scratch_dir: scratch_guard.mount_dir.clone(),

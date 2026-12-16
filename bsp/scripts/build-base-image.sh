@@ -2340,6 +2340,15 @@ elif [ "${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}" = "1" ] && [ ! -x "$OVL/usr/sbin/u
   echo "ERROR: --with-postdrive-sta requires udhcpc (absent from initramfs busybox and ARMv7 sysroot)" >&2
   exit 1
 fi
+# Link BusyBox nice applet when present so `run_low_prio` lowers background bring-up priority.
+if python3 - "$STAGE/bin/busybox" << "NICE_PYEOF"
+import sys
+data = open(sys.argv[1], "rb").read()
+sys.exit(0 if b"\x00nice\x00" in data else 1)
+NICE_PYEOF
+then
+  ln -sf busybox "$STAGE/bin/nice"
+fi
 
 # Minimal glibc runtime for single-stage /bin/mzdd, /bin/mzd-guest, & /bin/mzd-carrier (UsrMerge-safe!)
 cp -L "$LD_LINUX" "$STAGE/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"

@@ -107,6 +107,151 @@ pub fn run_with_rcu_kicker<T, F: FnOnce() -> T>(f: F) -> T {
     run_with_rcu_kicker_with_interval(Duration::from_millis(UMOUNT_RCU_KICK_INTERVAL_MS), None, f)
 }
 
+/// Maximum OS-sourced first-time install tips loaded from `boot/install-tips.txt`.
+pub const MAX_INSTALL_TIPS: usize = 8;
+/// Maximum byte length of each printable-ASCII OS-sourced install tip (`INTER_REG_22` 736 px cap).
+pub const MAX_INSTALL_TIP_BYTES: usize = 72;
+/// Maximum byte length of `install-tips.txt` (bounded read cap).
+pub const MAX_INSTALL_TIPS_FILE_BYTES: u64 = 4096;
+
+/// Load optional OS-sourced first-time install tips from `<bundle_dir>/boot/install-tips.txt` (or
+/// fallback `<bundle_dir>/install-tips.txt`). Strictly rejects symlinks / non-regular files,
+/// enforces a 4 KiB bounded read, trims each line, skips blank lines, rejects non-printable-ASCII
+/// lines loudly, and caps at 8 lines × 72 bytes. Returns an empty `Vec` when omitted.
+pub fn load_optional_install_tips(bundle_dir: &Path) -> Vec<String> {
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    for rel in ["boot/install-tips.txt", "install-tips.txt"] {
+        // Also reject symlinked intermediate `boot` directory!
+        if rel.contains('/') {
+            let boot_dir = bundle_dir.join("boot");
+            match std::fs::symlink_metadata(&boot_dir) {
+                Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
+                    eprintln!(
+                        "MZD_BOOT_INSTALL_TIPS_WARN: refusing symlink/non-dir {}",
+                        boot_dir.display()
+                    );
+                    return Vec::new();
+                }
+                Err(_) => continue,
+                Ok(_) => {}
+            }
+        }
+        let path = bundle_dir.join(rel);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!("MZD_BOOT_INSTALL_TIPS_WARN: lstat {}: {e}", path.display());
+                return Vec::new();
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            eprintln!(
+                "MZD_BOOT_INSTALL_TIPS_WARN: refusing symlink/non-regular {}",
+                path.display()
+            );
+            return Vec::new();
+        }
+        if meta.len() > MAX_INSTALL_TIPS_FILE_BYTES {
+            eprintln!(
+                "MZD_BOOT_INSTALL_TIPS_WARN: {} exceeds {} bytes ({} bytes); ignoring",
+                path.display(),
+                MAX_INSTALL_TIPS_FILE_BYTES,
+                meta.len()
+            );
+            return Vec::new();
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            const OPEN_NOFOLLOW: i32 = 0o100000;
+            #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+            const OPEN_NOFOLLOW: i32 = 0o400000;
+            const OPEN_CLOEXEC: i32 = 0o2000000;
+            opts.custom_flags(OPEN_NOFOLLOW | OPEN_CLOEXEC);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            const OPEN_NOFOLLOW: i32 = 0x0100;
+            const OPEN_CLOEXEC: i32 = 0x0100_0000;
+            opts.custom_flags(OPEN_NOFOLLOW | OPEN_CLOEXEC);
+        }
+        let file = match opts.open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("MZD_BOOT_INSTALL_TIPS_WARN: open {}: {e}", path.display());
+                return Vec::new();
+            }
+        };
+        if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
+            eprintln!(
+                "MZD_BOOT_INSTALL_TIPS_WARN: {} is not a regular file after open; ignoring",
+                path.display()
+            );
+            return Vec::new();
+        }
+        let mut raw = Vec::new();
+        if let Err(e) = file
+            .take(MAX_INSTALL_TIPS_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+        {
+            eprintln!("MZD_BOOT_INSTALL_TIPS_WARN: read {}: {e}", path.display());
+            return Vec::new();
+        }
+        if (raw.len() as u64) > MAX_INSTALL_TIPS_FILE_BYTES {
+            eprintln!(
+                "MZD_BOOT_INSTALL_TIPS_WARN: {} grew past {} bytes during read; ignoring",
+                path.display(),
+                MAX_INSTALL_TIPS_FILE_BYTES
+            );
+            return Vec::new();
+        }
+        let text = match std::str::from_utf8(&raw) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "MZD_BOOT_INSTALL_TIPS_WARN: {} invalid UTF-8: {e}",
+                    path.display()
+                );
+                return Vec::new();
+            }
+        };
+        let mut tips = Vec::new();
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if tips.len() >= MAX_INSTALL_TIPS {
+                eprintln!(
+                    "MZD_BOOT_INSTALL_TIPS_WARN: {} has > {} tips; truncating",
+                    path.display(),
+                    MAX_INSTALL_TIPS
+                );
+                break;
+            }
+            if trimmed.len() > MAX_INSTALL_TIP_BYTES
+                || !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            {
+                eprintln!(
+                    "MZD_BOOT_INSTALL_TIPS_WARN: {}:{} invalid printable-ASCII/length tip; skipping",
+                    path.display(),
+                    idx + 1
+                );
+                continue;
+            }
+            tips.push(trimmed.to_string());
+        }
+        return tips;
+    }
+    Vec::new()
+}
+
 /// Stock `3.0.35`-safe `umount2(2)` wrapper — the **ONLY** permitted `umount2` call site across
 /// `mzd-boot-menu` and `mzd-option-a2-ffx00` (compile-time enforced by keeping `extern "C" fn
 /// umount2` strictly function-local here!).
@@ -2810,6 +2955,7 @@ mod linux_hw {
                         cmdline: rep.cmdline,
                         bundled_mzd_boot_sha256: rep.mzd_boot_payload_sha256,
                         bundled_mzd_boot_version: rep.mzd_boot_version,
+                        install_tips: load_optional_install_tips(&dir),
                     })
                 }
                 Err(err) => {
@@ -3962,7 +4108,8 @@ mod linux_hw {
                     let keep_progress_display =
                         matches!(act, MenuAction::InstallUsb(_) | MenuAction::UninstallStock);
                     let transition_title: Option<String> = match &act {
-                        MenuAction::BootStock => Some("Returning to Mazda Connect...".to_string()),
+                        // Instant blank + WDOG1 on Exit / BootStock (no "Returning to Mazda Connect..." flash!).
+                        MenuAction::BootStock => None,
                         MenuAction::BootInstalled => {
                             Some(format!("Starting {}...", state.installed_base_name()))
                         }
@@ -3999,7 +4146,9 @@ mod linux_hw {
                                         | MenuAction::TryUsb(_)
                                         | MenuAction::Restart
                                 ) {
-                                    thread::sleep(Duration::from_millis(150));
+                                    if transition_title.is_some() {
+                                        thread::sleep(Duration::from_millis(150));
+                                    }
                                     blank_lvds_backlight_write_only_linux();
                                 }
                                 drop(drm);
@@ -4154,6 +4303,7 @@ mod tests {
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
+            install_tips: Vec::new(),
         };
 
         // 1. Default Cancel -> 'p' exits 0 (EXIT_DISMISS)
@@ -5247,6 +5397,7 @@ mod tests {
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
+            install_tips: Vec::new(),
         });
         st.apply_initial_screen(InitialScreen::ConfirmInstall);
 
@@ -5422,5 +5573,81 @@ mod tests {
             "missing single-source syscall inside umount2_rcu_safe:\n{}",
             raw_calls.join("\n")
         );
+    }
+
+    #[test]
+    fn load_optional_install_tips_validates_bounds_ascii_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "mzd-boot-install-tips-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Missing file -> empty Vec cleanly (OS-agnostic default)
+        assert!(load_optional_install_tips(&base).is_empty());
+
+        // 2. Valid boot/install-tips.txt with blank lines, non-ASCII line skipped, and >8 cap
+        let boot_dir = base.join("boot");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        let tips_content = "\
+Dual-boot anytime: hold Back at boot, or switch in Settings.
+
+Restore to stock removes everything like it was never there.
+Non-ASCII café line must be skipped
+Touchscreen unlocked, right alongside the Commander knob.
+Wireless CarPlay on stock hardware. No dongles or hub swap.
+";
+        std::fs::write(boot_dir.join("install-tips.txt"), tips_content).unwrap();
+        let loaded = load_optional_install_tips(&base);
+        assert_eq!(
+            loaded,
+            vec![
+                "Dual-boot anytime: hold Back at boot, or switch in Settings.".to_string(),
+                "Restore to stock removes everything like it was never there.".to_string(),
+                "Touchscreen unlocked, right alongside the Commander knob.".to_string(),
+                "Wireless CarPlay on stock hardware. No dongles or hub swap.".to_string(),
+            ]
+        );
+
+        // 3. Flat install-tips.txt fallback when boot/ subdir absent
+        let flat_dir = base.join("flat");
+        std::fs::create_dir_all(&flat_dir).unwrap();
+        std::fs::write(flat_dir.join("install-tips.txt"), "Tip one.\nTip two.\n").unwrap();
+        assert_eq!(
+            load_optional_install_tips(&flat_dir),
+            vec!["Tip one.".to_string(), "Tip two.".to_string()]
+        );
+
+        // 4. Oversized (> 4096 B) rejected cleanly
+        let big_dir = base.join("big");
+        std::fs::create_dir_all(big_dir.join("boot")).unwrap();
+        std::fs::write(big_dir.join("boot/install-tips.txt"), vec![b'a'; 4097]).unwrap();
+        assert!(load_optional_install_tips(&big_dir).is_empty());
+
+        // 5. Symlinked install-tips.txt and symlinked boot/ dir rejected cleanly
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_file_dir = base.join("sym-file");
+            std::fs::create_dir_all(sym_file_dir.join("boot")).unwrap();
+            symlink(
+                flat_dir.join("install-tips.txt"),
+                sym_file_dir.join("boot/install-tips.txt"),
+            )
+            .unwrap();
+            assert!(load_optional_install_tips(&sym_file_dir).is_empty());
+
+            let sym_boot_dir = base.join("sym-boot");
+            std::fs::create_dir_all(&sym_boot_dir).unwrap();
+            symlink(&boot_dir, sym_boot_dir.join("boot")).unwrap();
+            assert!(load_optional_install_tips(&sym_boot_dir).is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

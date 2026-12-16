@@ -47,9 +47,9 @@ if [ ! -w /tmp ] || [ ! -w /var ] || [ -f /run/mzd-boot/p3-booted ]; then
     _is_mounted /var || mount -t tmpfs -o size=64M,mode=0755 tmpfs /var 2>/dev/null || true
     _is_mounted /mnt || mount -t tmpfs -o size=4M,mode=0755 tmpfs /mnt 2>/dev/null || true
 fi
-mkdir -p /dev/pts /dev/shm /run/mzd /run/mzd-init /run/mzd-boot /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/mzd/guest /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/liveusb /mnt/usb /mnt/p3-persist
+mkdir -p /dev/pts /dev/shm /run/mzd /run/mzd-init /run/mzd-boot /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/mzd/guest /var/lib/misc /var/cache/mesa-shader-cache /tmp/mesa-shader-cache /mnt/cmuboot /mnt/liveusb /mnt/usb /mnt/p3-persist
 chmod 750 /run/mzd 2>/dev/null || true
-chmod 700 /run/mzd-init /var/lib/bluetooth /var/lib/greenlight /var/lib/greenlight/carplay /var/lib/mzd /var/lib/mzd/guest /var/cache/mesa-shader-cache /mnt/p3-persist 2>/dev/null || true
+chmod 700 /run/mzd-init /var/lib/bluetooth /var/lib/greenlight /var/lib/greenlight/carplay /var/lib/mzd /var/lib/mzd/guest /var/cache/mesa-shader-cache /tmp/mesa-shader-cache /mnt/p3-persist 2>/dev/null || true
 chmod 755 /mnt/cmuboot /mnt/liveusb /mnt/usb 2>/dev/null || true
 if [ ! -L /tmp/mzd-guest-logs ]; then
     mkdir -p /tmp/mzd-guest-logs 2>/dev/null || true
@@ -62,7 +62,11 @@ _is_mounted /dev/shm || mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
 
 export LD_LIBRARY_PATH=/lib/arm-linux-gnueabihf:/usr/lib/arm-linux-gnueabihf
 export LIBGL_DRIVERS_PATH=/usr/lib/arm-linux-gnueabihf/dri
-export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache
+# Mesa 24.0.9 opens `<dir>/mesa_shader_cache/index` with `O_RDWR|O_CREAT` + `MAP_SHARED` inside
+# `eglInitialize()`; pointing Mesa at RW tmpfs `/tmp/mesa-shader-cache` (seeded RO from `p4`
+# before `mzd-guest` launches, then synced back only on new shader blobs after `p4-rw-ready`)
+# gives 100% warm cache hits from Frame 1 while keeping `p4` RO during reveal and `-EBUSY`-free!
+export MESA_SHADER_CACHE_DIR=/tmp/mesa-shader-cache
 export MESA_SHADER_CACHE_MAX_SIZE=32M
 export XDG_CACHE_HOME=/var/cache
 export MZD_GUEST_LOG_DIR=/tmp/mzd-guest-logs
@@ -94,10 +98,11 @@ apply_irq_affinity() {
     fi
 }
 
-# Idempotent RAM-first VPU daemon launch.
+# Idempotent RAM-first VPU daemon launch (reduced scheduling priority so background prewarm never
+# preempts `mzdd` or `mzd-guest`'s 60 fps render thread on the 2-core i.MX6Q).
 launch_vpu() {
     if [ -x /usr/bin/mzd-vpu ] && [ ! -L /usr/bin/mzd-vpu ] && mkdir /run/mzd-init/vpu.lock 2>/dev/null; then
-        "$INIT_DIR/supervise.sh" mzd-vpu /tmp/vpu-daemon.log 1048576 -- \
+        run_low_prio "$INIT_DIR/supervise.sh" mzd-vpu /tmp/vpu-daemon.log 1048576 -- \
             /usr/bin/mzd-vpu --video-sock /run/mzd/video.sock --stream-sock /run/mzd/vpu-stream.sock &
         boot_stage "vpu_daemon_spawned"
     fi
@@ -106,7 +111,7 @@ launch_vpu() {
 # Idempotent system D-Bus launch (RAM-resident at T=0; serdev ti,wl1285-st owns uart4 BT).
 launch_dbus() {
     if [ -x /usr/bin/dbus-daemon ] && mkdir /run/mzd-init/dbus.lock 2>/dev/null; then
-        /usr/bin/dbus-daemon --system --nofork >/tmp/dbus.log 2>&1 &
+        run_low_prio /usr/bin/dbus-daemon --system --nofork >/tmp/dbus.log 2>&1 &
     fi
 }
 
@@ -147,7 +152,7 @@ launch_alsa_and_camera() {
             echo "=== CAMERA_INIT_PRE: i2cdump -y -f 1 0x20 b ==="
             i2cdump -y -f 1 0x20 b 2>&1 || true
         } >> /tmp/v4l2_cam.log 2>&1
-        MZD_CAM_MODE_FILE="$cam_mode_out" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
+        MZD_CAM_MODE_FILE="$cam_mode_out" run_low_prio "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
             /usr/bin/mzd-cam --camera-sock /run/mzd/camera.sock /dev/video6 &
         usleep 1000000
         {
@@ -171,7 +176,7 @@ launch_mzd_services() {
         [ -f "$svc_hook" ] && [ ! -L "$svc_hook" ] && [ -x "$svc_hook" ] || continue
         svc_name=$(basename "$svc_hook" .sh)
         if mkdir "/run/mzd-init/svc-${svc_name}.lock" 2>/dev/null; then
-            MZD_INIT_DIR="$INIT_DIR" MZD_RUN_DIR=/run/mzd "$svc_hook" &
+            MZD_INIT_DIR="$INIT_DIR" MZD_RUN_DIR=/run/mzd run_low_prio "$svc_hook" &
             boot_stage "svc_${svc_name}_spawned"
         fi
     done
@@ -302,6 +307,15 @@ if [ "$MZD_P3_PERSIST_ACTIVE" -eq 0 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ] \
     fi
 fi
 
+# 0f. Stage warm Mesa 24.0.9 shader cache RO -> RW tmpfs `/tmp/mesa-shader-cache` strictly BEFORE
+#     `mzd-guest` launches (~35 ms RO read, ZERO eMMC writes!) so `eglInitialize()` hits warm cache
+#     entries on Frame 1 even while `p4` stays `SB_RDONLY=1` (`ro_deferred_rw`).
+if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ -d /mnt/p3-persist/mzd-boot/persist/shaders ] && [ ! -L /mnt/p3-persist/mzd-boot/persist/shaders ]; then
+    stage_mesa_shader_cache_tmpfs /mnt/p3-persist/mzd-boot/persist/shaders /tmp/mesa-shader-cache || true
+elif [ -d /var/cache/mesa-shader-cache ] && [ ! -L /var/cache/mesa-shader-cache ]; then
+    stage_mesa_shader_cache_tmpfs /var/cache/mesa-shader-cache /tmp/mesa-shader-cache || true
+fi
+
 # 1. Start optional Layer-1 `mzdd` (enabled by default; opt out via `[runtime] mzdd = false`
 #    or `mzd.mzdd=0`) + Guest entrypoint IMMEDIATELY at T=0 (<20 ms, zero storage delay!).
 #    When enabled, `mzdd` is armed with the real-car crash-loop auto-rescue lifeline: 3 exits in
@@ -344,21 +358,20 @@ elif [ -x /bin/mzd-guest ] && [ ! -L /bin/mzd-guest ]; then
     boot_stage "mzd_guest_spawned"
 fi
 
-# 1a. Zero-I/O kernel tuning + uncontested Guest Frame-1 gate (<= 1.2 s max!):
-#     Gives `mzdd` + `mzd-guest` 100% uncontested single-eMMC + 2-core CPU bandwidth while
-#     demand-paging `etnaviv_dri.so` + compiling the 2 Frame-1 shaders (~500-800 ms vs 2,596 ms
-#     under contention!). Releases immediately on `CmdGuestReady` (`/run/mzd/guest-ready` or
-#     `/run/mzd/healthy`), immediately on cold-boot Reverse (`/run/mzd/reverse-early`, FMVSS 111!),
-#     or cleanly at the 1.2 s ceiling if the Guest is slow/crashed.
+# 1a. Zero-I/O kernel tuning + uncontested Guest Frame-1 & First-Breath reveal gate:
+#     Gives `mzdd` + `mzd-guest` 100% uncontested single-eMMC + 2-core CPU bandwidth through
+#     Frame 1 (`<= 1.2 s` max) PLUS a `350 ms` reveal quiet window strictly on `guest_ready` /
+#     `healthy` (aborting within `<= 25 ms` on `/run/mzd/reverse-early` for FMVSS 111, and
+#     0 ms hold on cold-boot Reverse or timeout!).
 ip link set lo up 2>/dev/null || true
 write_sysctl /proc/sys/kernel/printk "2 4 1 3"
 write_sysctl /sys/module/coda_vpu/parameters/disable_reorder 1
 if [ "$MZD_GUEST_LAUNCHED" -eq 1 ]; then
-    wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 || true
+    wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 350000 || true
 fi
 
-# 1b. Parallel background `p4` RO -> RW promotion on steady-state Path A boots: starts with
-#     0 ms delay immediately after Frame-1 release, absorbing Toshiba MMC04G's cold-12V first-write
+# 1b. Parallel background `p4` RO -> RW promotion on steady-state Path A boots: starts strictly
+#     after the Frame-1 + reveal quiet window, absorbing Toshiba MMC04G's cold-12V first-write
 #     FTL stall off the UI critical path and stamping `/run/mzd-init/p4-rw-ready` for `bluetoothd`,
 #     `cprxd`, and `mzdd` while `/` stays kernel-locked `MNT_READONLY`!
 if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "${MZD_P3_PERSIST_DEFERRED_RW:-0}" -eq 1 ]; then
@@ -367,11 +380,30 @@ if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "${MZD_P3_PERSIST_DEFERRED_RW:-0}" -e
         /proc/mounts 0 &
 fi
 
-# 1c. Deferred non-critical bring-up (debugfs, I2C RTC hwclock) strictly AFTER Frame-1 release!
+# 1b-2. Zero-write steady-state Mesa shader cache sync-back (strictly internal Path A, NEVER Live-USB!).
+#       Waits for `p4-rw-ready` + post-warm settle, then atomically copies ONLY newly compiled
+#       shader blobs + `index` from RW tmpfs `/tmp/mesa-shader-cache` -> `p4:/mzd-boot/persist/shaders`.
+#       Steady-state warm boots where all shaders hit perform LITERALLY 0 eMMC writes!
+if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]; then
+    (
+        if wait_for_p4_rw_ready /run/mzd-init/p4-rw-ready 800; then
+            sleep 8
+            if is_p3_persist_mounted_rw /mnt/p3-persist /proc/mounts "$MZD_PATH_A_DEV"; then
+                sync_mesa_shader_cache_to_persist /tmp/mesa-shader-cache /mnt/p3-persist/mzd-boot/persist/shaders || true
+            fi
+            sleep 30
+            if is_p3_persist_mounted_rw /mnt/p3-persist /proc/mounts "$MZD_PATH_A_DEV"; then
+                sync_mesa_shader_cache_to_persist /tmp/mesa-shader-cache /mnt/p3-persist/mzd-boot/persist/shaders || true
+            fi
+        fi
+    ) &
+fi
+
+# 1c. Deferred non-critical bring-up (debugfs, I2C RTC hwclock) strictly AFTER reveal release!
 (
     mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
     if [ -c /dev/rtc0 ] && command -v hwclock >/dev/null 2>&1; then
-        hwclock -s -u 2>/dev/null || hwclock -s 2>/dev/null || true
+        run_low_prio hwclock -s -u 2>/dev/null || run_low_prio hwclock -s 2>/dev/null || true
         now_epoch=$(date +%s 2>/dev/null || echo 0)
         case "$now_epoch" in
             [0-9]*)
@@ -389,7 +421,7 @@ fi
 path_a_settle_spawned=0
 if [ "$MZD_LIVE_USB_BOOT" != "1" ] && { is_path_a_p3_booted /run/mzd-boot || [ -n "$MZD_PATH_A_DEV" ]; }; then
     if [ -x "$INIT_DIR/settle-boot.sh" ] && [ ! -L "$INIT_DIR/settle-boot.sh" ]; then
-        "$INIT_DIR/settle-boot.sh" "" >/tmp/boot-settle.log 2>&1 &
+        run_low_prio "$INIT_DIR/settle-boot.sh" "" >/tmp/boot-settle.log 2>&1 &
         path_a_settle_spawned=1
     fi
 fi
@@ -459,16 +491,16 @@ launch_alsa_and_camera &
                 rm -f "$scan_out" 2>/dev/null || true
                 scan_rc=1
                 if command -v timeout >/dev/null 2>&1; then
-                    timeout 3 /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                    run_low_prio timeout 3 /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
                 else
-                    /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                    run_low_prio /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
                 fi
                 if [ "$scan_rc" -ne 0 ]; then
                     usleep 100000 2>/dev/null || true
                     if command -v timeout >/dev/null 2>&1; then
-                        timeout 3 /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                        run_low_prio timeout 3 /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
                     else
-                        /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
+                        run_low_prio /usr/bin/iw dev wlan0 scan > "$scan_out" 2>/dev/null && scan_rc=0 || scan_rc=$?
                     fi
                 fi
                 ip link set wlan0 down 2>/dev/null || true
@@ -633,9 +665,9 @@ HEOF
                 # Re-assert wlan0 IPv6 nodad strictly before hostapd raises wlan0 IFF_UP!
                 configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
                 if [ "$MZD_VERBOSE" = "1" ]; then
-                    /usr/sbin/hostapd -B -t /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+                    run_low_prio /usr/sbin/hostapd -B -t /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
                 else
-                    /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+                    run_low_prio /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
                 fi
             fi
             ip addr replace 192.168.100.1/24 dev wlan0 2>/dev/null || ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
@@ -700,7 +732,7 @@ HEOF
                 i=$((i + 1))
             done
         fi
-        /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
+        run_low_prio /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
         boot_stage "bt_ready"
     fi
 

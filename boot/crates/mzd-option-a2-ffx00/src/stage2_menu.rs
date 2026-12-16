@@ -851,9 +851,11 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                 match outcome {
                     Stage2ActionOutcome::Succeeded { watched_dev } => {
                         refresh_menu_state_from_store(&mut state, store);
+                        // No-deadlock fallback: if no removable device handle is available to watch,
+                        // initialize media_removed = true so Restart is immediately active.
                         let removed = watched_dev
                             .as_deref()
-                            .is_some_and(|d| hw.is_media_removed(d));
+                            .is_none_or(|d| hw.is_media_removed(d));
                         watch_removed_dev = watched_dev;
                         state.screen = Screen::ActionComplete {
                             kind: CompleteKind::Install,
@@ -887,9 +889,11 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
                         state.allow_uninstall = false;
                         state.installed_version = None;
                         state.installed_mzd_boot_sha256 = None;
+                        // No-deadlock fallback: if no removable device handle is available to watch,
+                        // initialize media_removed = true so Restart is immediately active.
                         let removed = watched_dev
                             .as_deref()
-                            .is_some_and(|d| hw.is_media_removed(d));
+                            .is_none_or(|d| hw.is_media_removed(d));
                         watch_removed_dev = watched_dev;
                         state.screen = Screen::ActionComplete {
                             kind: CompleteKind::Restore,
@@ -1700,6 +1704,7 @@ pub mod linux_stage2 {
                     Some(&bundle.name),
                     bundle.version.as_deref(),
                 ),
+                bundle.install_tips.clone(),
             );
             let opts = PathAInstallOptions {
                 scratch_dir: scratch_mnt.clone(),
@@ -2140,6 +2145,7 @@ pub mod linux_stage2 {
                 &mut fb_prog,
                 FbProgressKind::Uninstalling,
                 os_name.to_string(),
+                Vec::new(),
             );
             let opts = PathAUninstallOptions {
                 scratch_dir: scratch_mnt.clone(),
@@ -2300,9 +2306,6 @@ pub mod linux_stage2 {
         }
 
         fn reboot_system(&mut self) -> Result<(), String> {
-            // Keep the painted transition screen ("Returning to Mazda Connect..." / "Starting..." /
-            // "Restarting...") visible briefly (~150 ms) before blanking `/dev/fb0` + LVDS cleanly.
-            std::thread::sleep(Duration::from_millis(150));
             self.active_usb_guard = None;
             umount_path(&self.paths.data_dir.to_string_lossy());
             if self.paths.p3_dir != self.paths.data_dir {
@@ -2396,6 +2399,7 @@ mod tests {
             cmdline: Some("console=ttymxc1,115200".to_string()),
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
+            install_tips: Vec::new(),
         }
     }
 
@@ -2646,8 +2650,17 @@ mod tests {
             Some("/dev/sda1"),
             Some("/dev/sda1"),
         );
-        // Step 2: ActionComplete(Install) -> press OK -> Restart!
-        hw.push_inputs(vec![MenuInput::OkPress], None, None);
+        // Step 2: ActionComplete(Install) enforces hard USB-removal gate: OK while plugged is
+        // ignored, then WatchedMediaRemoved unlocks Restart -> OK -> Restart!
+        hw.push_inputs(
+            vec![
+                MenuInput::OkPress, // ignored while USB still plugged!
+                MenuInput::WatchedMediaRemoved,
+                MenuInput::OkPress, // unlocked after pull!
+            ],
+            None,
+            None,
+        );
 
         let cfg = Stage2SessionConfig::default();
         let exit = run_stage2_session(&cfg, &mut store, &mut hw).expect("session ok");
@@ -2686,7 +2699,15 @@ mod tests {
             Some("/dev/sda1"),
             None,
         );
-        hw.push_inputs(vec![MenuInput::OkPress], None, None);
+        hw.push_inputs(
+            vec![
+                MenuInput::OkPress, // ignored while USB still plugged!
+                MenuInput::WatchedMediaRemoved,
+                MenuInput::OkPress, // unlocked after pull!
+            ],
+            None,
+            None,
+        );
 
         let exit =
             run_stage2_session(&Stage2SessionConfig::default(), &mut store, &mut hw).unwrap();
@@ -2742,7 +2763,15 @@ mod tests {
             None,
             Some("/dev/sda1"),
         );
-        hw_rst.push_inputs(vec![MenuInput::OkPress], None, None);
+        hw_rst.push_inputs(
+            vec![
+                MenuInput::OkPress, // ignored while USB still plugged!
+                MenuInput::WatchedMediaRemoved,
+                MenuInput::OkPress, // unlocked after pull!
+            ],
+            None,
+            None,
+        );
         let exit_rst =
             run_stage2_session(&Stage2SessionConfig::default(), &mut store_rst, &mut hw_rst)
                 .unwrap();

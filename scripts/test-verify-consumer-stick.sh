@@ -1158,6 +1158,23 @@ write_stick(
         ("usr/share/mzd/mesa-profile.txt", "../../etc/fake-mesa.txt"),
     ],
 )
+
+# 34: Optional OS-sourced boot/install-tips.txt listed in root SHA256SUMS
+valid_tips = os.path.join(root, "valid-install-tips")
+shutil.copytree(os.path.join(root, "valid-consumer"), valid_tips)
+tips_bytes = (
+    b"Dual-boot anytime: hold Back at boot, or switch in Settings.\n"
+    b"Restore to stock removes everything like it was never there.\n"
+)
+with open(os.path.join(valid_tips, "boot", "install-tips.txt"), "wb") as fh:
+    fh.write(tips_bytes)
+with open(os.path.join(valid_tips, "SHA256SUMS"), "ab") as fh:
+    fh.write(f"{sha256_bytes(tips_bytes)}  boot/install-tips.txt\n".encode("ascii"))
+
+bad_tips = os.path.join(root, "bad-tampered-install-tips")
+shutil.copytree(valid_tips, bad_tips)
+with open(os.path.join(bad_tips, "boot", "install-tips.txt"), "wb") as fh:
+    fh.write(b"Tampered tip content.\n")
 PYEOF
 
 echo "=== Running consumer stick verifier test cases ==="
@@ -1421,6 +1438,12 @@ expect_fail "33f. Stale Mesa 22.3.6 (even with shader_cache=enabled) FAILS CLOSE
   "stale mesa_ver=22.3.6" "${TMP_ROOT}/bad-mesa-stale-22-3-6"
 expect_fail "33g. Symlinked mesa-profile.txt FAILS CLOSED" \
   "must be a regular file, not a symlink" "${TMP_ROOT}/bad-mesa-symlink-profile"
+
+# 34: Optional OS-sourced boot/install-tips.txt in SHA256SUMS
+expect_pass "34a. Valid stick with optional boot/install-tips.txt in SHA256SUMS PASSES" \
+  "${TMP_ROOT}/valid-install-tips"
+expect_fail "34b. Tampered boot/install-tips.txt FAILS CLOSED via SHA256SUMS" \
+  "SHA256SUMS mismatch for \`boot/install-tips.txt\`" "${TMP_ROOT}/bad-tampered-install-tips"
 
 # 26. Symlinked <USB_DIR> itself must fail closed
 ln -s "${TMP_ROOT}/valid-consumer" "${TMP_ROOT}/symlink-root"

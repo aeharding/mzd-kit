@@ -484,7 +484,7 @@ fn main() {
     let mut vip_tx_drops: u64 = 0;
     let mut p3_quiesced_ro = false;
     let mut p3_rw_ready = !p3_persist_active || is_p3_persist_rw_ready();
-    let mut deferred_hw_prefs = false;
+    server.set_defer_hw_prefs(!p3_rw_ready);
     let mut last_rw_ready_check_ms: u64 = 0;
     clear_runtime_marker_if_regular(&cli.run_dir, GUEST_READY_MARKER_NAME);
     clear_runtime_marker_if_regular(&cli.run_dir, REVERSE_EARLY_MARKER_NAME);
@@ -562,8 +562,12 @@ fn main() {
     while !SHUTDOWN_FLAG.load(Ordering::Relaxed) {
         let rev_now = server.engine.dual_rev.is_effective_reverse();
         let mut timeout_ms = server.engine.next_poll_timeout_ms(server.monotonic_ms());
-        if (rev_now && !cam_demand.is_synced(true)) || boot_prompt.is_running() {
-            // Wake promptly for late-boot `camera.shm` or hosted `mzd-boot usb-prompt` exit codes.
+        if (rev_now && !cam_demand.is_synced(true))
+            || boot_prompt.is_running()
+            || (!p3_rw_ready && server.has_deferred_hw_prefs())
+        {
+            // Wake promptly for late-boot `camera.shm`, hosted `mzd-boot usb-prompt` exit codes,
+            // or flushing deferred `hw-prefs.cfg` as soon as `/run/mzd-init/p4-rw-ready` lands.
             timeout_ms = timeout_ms.min(25);
         }
         server.wait_readable(timeout_ms);
@@ -701,18 +705,19 @@ fn main() {
         {
             p3_quiesced_ro = false;
         }
-        // On steady-state Path A RO-boot, defer early `hw-prefs.cfg` writes in RAM while `/init`
-        // finishes background `p4` RO -> RW promotion (typically ~0.5 s after Frame-1) so startup
-        // `SetBrightness`/`SetNightMode` commands never hit spurious `EROFS`, then flush the
-        // coalesced snapshot immediately once `/run/mzd-init/p4-rw-ready` appears (bounded to
-        // 10 s fail-loud ceiling so errors are never swallowed silently).
+        // On steady-state Path A RO-boot, `MzdRuntimeServer` defers early `hw-prefs.cfg` writes in
+        // RAM (covering BOTH HAL-socket commands and VIP/SWC bus updates) while `/init` finishes
+        // background `p4` RO -> RW promotion so startup `SetBrightness`/`SetNightMode` commands
+        // never emit spurious `EROFS`, then flushes the single coalesced snapshot immediately once
+        // `/run/mzd-init/p4-rw-ready` appears (bounded to 10 s fail-loud ceiling).
         if !p3_rw_ready {
-            let check_due =
-                deferred_hw_prefs && now_ms.saturating_sub(last_rw_ready_check_ms) >= 50;
+            let check_due = server.has_deferred_hw_prefs()
+                && now_ms.saturating_sub(last_rw_ready_check_ms) >= 50;
             if agg.persist_hw_prefs || check_due || agg.sync_guest_storage || powerdown_pending {
                 last_rw_ready_check_ms = now_ms;
                 if is_p3_persist_rw_ready() {
                     p3_rw_ready = true;
+                    server.set_defer_hw_prefs(false);
                 } else if now_ms >= P3_DEFERRED_HW_PREFS_TIMEOUT_MS
                     || agg.sync_guest_storage
                     || powerdown_pending
@@ -721,14 +726,8 @@ fn main() {
                     eprintln!(
                         "mzdd: WARNING: {PATH_A_P4_RW_READY_MARKER} not present at {now_ms}ms; attempting hw-prefs write without deferral"
                     );
+                    server.set_defer_hw_prefs(false);
                 }
-            }
-            if p3_rw_ready && deferred_hw_prefs {
-                deferred_hw_prefs = false;
-                agg.persist_hw_prefs = true;
-            } else if !p3_rw_ready && agg.persist_hw_prefs {
-                deferred_hw_prefs = true;
-                agg.persist_hw_prefs = false;
             }
         }
         if agg.sync_guest_storage || powerdown_pending {
@@ -927,17 +926,15 @@ fn main() {
             drm_failover.set_mode(final_mode);
         }
 
-        if deferred_hw_prefs
+        if server.has_deferred_hw_prefs()
             && (agg.request_boot_menu
                 || agg.request_reboot_stock
                 || agg.request_uninstall
                 || agg.request_usb_update.is_some())
             && is_p3_persist_rw_ready()
         {
-            deferred_hw_prefs = false;
             p3_rw_ready = true;
-            agg.persist_hw_prefs = true;
-            server.submit_hw_prefs_async(&mut agg);
+            server.set_defer_hw_prefs(false);
         }
 
         if agg.request_boot_menu {
@@ -997,12 +994,8 @@ fn main() {
         }
     }
 
-    if deferred_hw_prefs && is_p3_persist_rw_ready() {
-        let mut final_out = mzdd_core::engine::EngineStepOutput {
-            persist_hw_prefs: true,
-            ..Default::default()
-        };
-        server.submit_hw_prefs_async(&mut final_out);
+    if server.has_deferred_hw_prefs() && is_p3_persist_rw_ready() {
+        server.set_defer_hw_prefs(false);
     }
     server.flush_hw_prefs_blocking();
     stop_workers.store(true, Ordering::Release);

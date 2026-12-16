@@ -196,8 +196,8 @@ impl CompleteKind {
 
     pub const fn prompt_text(self, media_removed: bool) -> &'static str {
         match (self, media_removed) {
-            (Self::Install, false) => "Unplug the USB drive before restarting.",
-            (Self::Restore, false) => "Unplug the USB/SD drive before restarting.",
+            (Self::Install, false) => "Unplug USB drive to restart.",
+            (Self::Restore, false) => "Unplug USB/SD drive to restart.",
             (Self::Install, true) => "USB drive removed.",
             (Self::Restore, true) => "Drive removed.",
         }
@@ -277,6 +277,10 @@ pub struct UsbBundleInfo {
     pub bundled_mzd_boot_sha256: Option<String>,
     /// Optional short ASCII version of the bundled `mzd-boot` (e.g. `"1.0.0"`).
     pub bundled_mzd_boot_version: Option<String>,
+    /// Optional OS-sourced first-time install tips loaded from `boot/install-tips.txt` (or
+    /// `install-tips.txt` beside `cmu-boot.toml`). Displayed strictly on full multi-minute
+    /// first-time installs, never on fast upgrades or Restore Factory.
+    pub install_tips: Vec<String>,
 }
 
 impl UsbBundleInfo {
@@ -1478,7 +1482,13 @@ impl MenuState {
                 _ => MenuAction::Dismiss,
             },
             Screen::Progress { .. } => MenuAction::None,
-            Screen::ActionComplete { .. } => MenuAction::Restart,
+            Screen::ActionComplete { media_removed, .. } => {
+                if media_removed {
+                    MenuAction::Restart
+                } else {
+                    MenuAction::None
+                }
+            }
             Screen::Error {
                 can_return_to_menu, ..
             } => {
@@ -1556,6 +1566,7 @@ mod tests {
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
+            install_tips: Vec::new(),
         }
     }
 
@@ -2319,9 +2330,15 @@ mod tests {
         st.handle_input(MenuInput::RotateCw);
         assert!(st.status_notice.is_none());
 
-        // ActionComplete updates live on WatchedMediaRemoved & returns Restart (blocked in Reverse!)
+        // ActionComplete enforces hard USB-removal gate (OK ignored while media_removed=false),
+        // unlocks live on WatchedMediaRemoved, and still honors FMVSS 111 Reverse interlock!
         let mut done = MenuState::new_complete("v0.4.0", CompleteKind::Install, false);
         assert_eq!(done.handle_input(MenuInput::Back), MenuAction::None);
+        assert_eq!(
+            done.handle_input(MenuInput::OkPress),
+            MenuAction::None,
+            "Restart MUST stay gated while USB drive is still plugged in"
+        );
         done.handle_input(MenuInput::WatchedMediaRemoved);
         assert_eq!(
             done.screen,

@@ -37,6 +37,11 @@ pub struct GuestLayerSpec {
     pub optional: bool,
 }
 
+/// Maximum number of OS-sourced first-time install tips in `mzd-guest.toml` (`install_tips`).
+pub const MAX_INSTALL_TIPS: usize = 8;
+/// Maximum byte length of each printable-ASCII install tip (fits `INTER_REG_22` 736 px footer).
+pub const MAX_INSTALL_TIP_BYTES: usize = 72;
+
 /// Declarative `mzd-guest.toml` guest application manifest (supports both canonical sectioned
 /// `[guest]`/`[runtime]`/`[display]`/`[storage]`/`[[layers]]` v1 manifests and flat v1 manifests).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +57,7 @@ pub struct GuestManifest {
     pub rootfs: Option<PathBuf>,
     pub args: Vec<String>,
     pub assets: Vec<PathBuf>,
+    pub install_tips: Vec<String>,
     pub layers: Vec<GuestLayerSpec>,
     pub cmdline_extra: Option<String>,
     pub healthy_timeout_ms: Option<u32>,
@@ -541,6 +547,94 @@ fn parse_string_array(
     Ok(items)
 }
 
+fn validate_install_tip(raw: &str, line_no: usize) -> Result<String, PackManifestError> {
+    let tip = raw.trim();
+    if tip.is_empty() {
+        return Err(PackManifestError(format!(
+            "line {line_no}: `install_tips` entries must be non-empty"
+        )));
+    }
+    if tip.len() > MAX_INSTALL_TIP_BYTES {
+        return Err(PackManifestError(format!(
+            "line {line_no}: `install_tips` entry exceeds {MAX_INSTALL_TIP_BYTES} bytes ({} bytes): `{tip}`",
+            tip.len()
+        )));
+    }
+    if !tip.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(PackManifestError(format!(
+            "line {line_no}: `install_tips` entry must be printable ASCII (0x20..=0x7E): `{tip}`"
+        )));
+    }
+    Ok(tip.to_string())
+}
+
+/// Join multi-line TOML array assignments (`key = [\n  "a",\n  "b",\n]`) into logical lines while
+/// preserving exact starting line numbers and failing loudly on unterminated `[` brackets.
+fn collect_toml_logical_lines(text: &str) -> Result<Vec<(usize, String)>, PackManifestError> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut pending_start: Option<usize> = None;
+    let mut pending_buf = String::new();
+    let mut bracket_depth: i32 = 0;
+
+    let update_bracket_depth = |s: &str, depth: &mut i32| {
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for ch in s.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' if in_quotes => escaped = true,
+                '"' => in_quotes = !in_quotes,
+                '[' if !in_quotes => *depth += 1,
+                ']' if !in_quotes => *depth -= 1,
+                _ => {}
+            }
+        }
+    };
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if pending_start.is_some() {
+            pending_buf.push(' ');
+            pending_buf.push_str(line);
+            update_bracket_depth(line, &mut bracket_depth);
+            if bracket_depth <= 0 {
+                let start = pending_start.take().unwrap_or(line_no);
+                out.push((start, std::mem::take(&mut pending_buf)));
+                bracket_depth = 0;
+            }
+            continue;
+        }
+        if !line.starts_with('[')
+            && let Some((_, val)) = line.split_once('=')
+            && val.trim_start().starts_with('[')
+        {
+            let mut depth = 0i32;
+            update_bracket_depth(val, &mut depth);
+            if depth > 0 {
+                pending_start = Some(line_no);
+                pending_buf.push_str(line);
+                bracket_depth = depth;
+                continue;
+            }
+        }
+        out.push((line_no, line.to_string()));
+    }
+
+    if let Some(start) = pending_start {
+        return Err(PackManifestError(format!(
+            "line {start}: unterminated multi-line array `[...]` in mzd-guest.toml"
+        )));
+    }
+    Ok(out)
+}
+
 fn validate_arg_token(arg: &str) -> Result<(), PackManifestError> {
     if arg.is_empty() || arg.len() > 256 {
         return Err(PackManifestError(
@@ -671,6 +765,7 @@ pub fn parse_guest_manifest_with_options(
     let mut rootfs: Option<PathBuf> = None;
     let mut args: Vec<String> = Vec::new();
     let mut assets: Vec<PathBuf> = Vec::new();
+    let mut install_tips: Vec<String> = Vec::new();
     let mut layers: Vec<GuestLayerSpec> = Vec::new();
     let mut cur_layer: Option<PendingGuestLayer> = None;
     let mut seen_layer_ids: HashSet<String> = HashSet::new();
@@ -706,12 +801,8 @@ pub fn parse_guest_manifest_with_options(
         Ok(())
     };
 
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = strip_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
+    for (line_no, raw_logical) in collect_toml_logical_lines(text)? {
+        let line = raw_logical.as_str();
         if line.starts_with("[[") && line.ends_with("]]") {
             let sec = line[2..line.len() - 2].trim();
             if sec != "layers" {
@@ -860,6 +951,20 @@ pub fn parse_guest_manifest_with_options(
                 }
                 assets = parsed;
             }
+            ("guest", "install_tips") => {
+                let arr = parse_string_array(v, line_no, key)?;
+                if arr.len() > MAX_INSTALL_TIPS {
+                    return Err(PackManifestError(format!(
+                        "line {line_no}: `install_tips` has {} entries (max {MAX_INSTALL_TIPS})",
+                        arr.len()
+                    )));
+                }
+                let mut parsed = Vec::with_capacity(arr.len());
+                for item in arr {
+                    parsed.push(validate_install_tip(&item, line_no)?);
+                }
+                install_tips = parsed;
+            }
             ("guest", "cmdline_extra") => {
                 let s = parse_quoted(v, line_no, key)?;
                 if !s.is_empty() {
@@ -986,6 +1091,7 @@ pub fn parse_guest_manifest_with_options(
         rootfs,
         args,
         assets,
+        install_tips,
         layers,
         cmdline_extra,
         healthy_timeout_ms,
@@ -1049,12 +1155,8 @@ pub fn parse_kit_lock(text: &str) -> Result<KitLock, PackManifestError> {
         Ok(())
     };
 
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = strip_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
+    for (line_no, raw_logical) in collect_toml_logical_lines(text)? {
+        let line = raw_logical.as_str();
         if line.starts_with("[[") && line.ends_with("]]") {
             let sec = line[2..line.len() - 2].trim();
             if sec != "layers" {

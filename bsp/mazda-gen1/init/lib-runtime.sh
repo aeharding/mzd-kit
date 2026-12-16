@@ -1183,39 +1183,348 @@ promote_p3_persist_rw_async() {
     return 0
 }
 
+# Run a background bring-up command at reduced CPU scheduling priority (+10 nice) whenever a
+# working `nice` binary is available, falling back cleanly to direct execution if absent so
+# minimal initramfs builds without BusyBox `nice` never crash-loop.
+run_low_prio() {
+    if [ -x /usr/bin/nice ] && [ ! -L /usr/bin/nice ]; then
+        /usr/bin/nice -n 10 "$@"
+    elif [ -x /bin/nice ] && /bin/nice -n 10 true 2>/dev/null; then
+        /bin/nice -n 10 "$@"
+    elif command -v nice >/dev/null 2>&1 && nice -n 10 true 2>/dev/null; then
+        nice -n 10 "$@"
+    else
+        "$@"
+    fi
+}
+
+# Portable regular-file byte size (GNU/BusyBox stat -> BSD/macOS stat -> POSIX wc -c).
+_file_size_bytes() {
+    _fs_sz=$(stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null || echo "")
+    printf '%s' "$_fs_sz" | tr -d ' \t\r\n'
+}
+
+# Ensure a relative directory chain under a trusted root contains zero symlinks or non-dirs.
+_mesa_cache_ensure_subpath() {
+    _mc_root="$1"
+    _mc_rel="$2"
+    [ -n "$_mc_rel" ] && [ "$_mc_rel" != "." ] || return 0
+    _mc_cur="$_mc_root"
+    _mc_rest="$_mc_rel"
+    while [ -n "$_mc_rest" ]; do
+        _mc_part="${_mc_rest%%/*}"
+        if [ "$_mc_part" = "$_mc_rest" ]; then
+            _mc_rest=""
+        else
+            _mc_rest="${_mc_rest#*/}"
+        fi
+        case "$_mc_part" in
+            ""|"."|"..")
+                echo "MZD_MESA_CACHE_SYNC_FAIL: refusing unsafe relative path component '$_mc_part' in '$_mc_rel'" >&2
+                return 1
+                ;;
+        esac
+        _mc_cur="${_mc_cur}/${_mc_part}"
+        if ! _p3_ensure_dir "$_mc_cur" 0700; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# Stage persisted Mesa 24.0.9 shader cache from RO `p4:/mzd-boot/persist/shaders` (or fallback
+# `/var/cache/mesa-shader-cache`) into writable tmpfs `/tmp/mesa-shader-cache` BEFORE `mzd-guest`
+# spawns (~35 ms RO read, ZERO eMMC writes!).
+# Mesa 24.0.9's `disk_cache_mmap_cache_index` opens `<dir>/mesa_shader_cache/index` with
+# `O_RDWR|O_CREAT` + `mmap(PROT_READ|PROT_WRITE, MAP_SHARED)` during `eglInitialize()`, so pointing
+# Mesa at RO `p4` hits `-EROFS` and silently disables the disk cache for the entire boot. Staging
+# into RW tmpfs gives instant warm cache hits from Frame 1 AND ensures `greenlightd` never holds an
+# `O_RDWR` fd on `p4` (keeping ACC-OFF `MS_REMOUNT|MS_RDONLY` 100% `-EBUSY`-free!).
+# Usage: stage_mesa_shader_cache_tmpfs <src_dir> <dst_tmpfs_dir> [max_bytes]
+stage_mesa_shader_cache_tmpfs() {
+    ms_src="$1"
+    ms_dst="$2"
+    ms_max="${3:-33554432}"
+
+    if [ -L "$ms_dst" ] || { [ -e "$ms_dst" ] && [ ! -d "$ms_dst" ]; }; then
+        echo "MZD_MESA_CACHE_STAGE_FAIL: refusing symlink or non-directory destination $ms_dst" >&2
+        return 1
+    fi
+    if ! mkdir -p "$ms_dst" 2>/dev/null; then
+        echo "MZD_MESA_CACHE_STAGE_FAIL: mkdir failed for $ms_dst" >&2
+        return 1
+    fi
+    chmod 700 "$ms_dst" 2>/dev/null || true
+
+    if [ -L "$ms_src" ]; then
+        echo "MZD_MESA_CACHE_STAGE_FAIL: refusing symlink source $ms_src" >&2
+        return 1
+    fi
+    if [ ! -e "$ms_src" ]; then
+        return 0
+    fi
+    if [ ! -d "$ms_src" ]; then
+        echo "MZD_MESA_CACHE_STAGE_FAIL: refusing non-directory source $ms_src" >&2
+        return 1
+    fi
+
+    _ms_bad=$(find "$ms_src" ! -type d ! -type f 2>/dev/null | head -n 1)
+    if [ -n "$_ms_bad" ]; then
+        echo "MZD_MESA_CACHE_STAGE_FAIL: refusing symlink or special entry $_ms_bad" >&2
+        return 1
+    fi
+
+    _ms_list="${ms_dst}/.stage-list.$$"
+    rm -f "$_ms_list" 2>/dev/null || true
+    if ! find "$ms_src" -type f > "$_ms_list" 2>/dev/null; then
+        rm -f "$_ms_list" 2>/dev/null || true
+        echo "MZD_MESA_CACHE_STAGE_FAIL: failed enumerating $ms_src" >&2
+        return 1
+    fi
+
+    _ms_files=0
+    _ms_total=0
+    while IFS= read -r _ms_f; do
+        [ -n "$_ms_f" ] || continue
+        case "$(basename "$_ms_f")" in
+            *.tmp|*.tmp.*) continue ;;
+        esac
+        _ms_sz=$(_file_size_bytes "$_ms_f")
+        case "$_ms_sz" in
+            ''|*[!0-9]*)
+                rm -f "$_ms_list" 2>/dev/null || true
+                echo "MZD_MESA_CACHE_STAGE_FAIL: could not stat size of $_ms_f" >&2
+                return 1
+                ;;
+        esac
+        _ms_total=$((_ms_total + _ms_sz))
+        if [ "$_ms_total" -gt "$ms_max" ]; then
+            rm -f "$_ms_list" 2>/dev/null || true
+            echo "MZD_MESA_CACHE_STAGE_FAIL: source $ms_src exceeds cap ${ms_max} bytes (seen ${_ms_total})" >&2
+            return 1
+        fi
+        _ms_files=$((_ms_files + 1))
+    done < "$_ms_list"
+    rm -f "$_ms_list" 2>/dev/null || true
+
+    if [ "$_ms_files" -eq 0 ]; then
+        return 0
+    fi
+
+    if ! cp -a "${ms_src}/." "${ms_dst}/" 2>/dev/null; then
+        echo "MZD_MESA_CACHE_STAGE_FAIL: cp -a ${ms_src} -> ${ms_dst} failed" >&2
+        return 1
+    fi
+    # Clean any stale temp files copied from an interrupted prior sync and enforce 0700 root mode.
+    find "$ms_dst" -type f \( -name '*.tmp' -o -name '*.tmp.*' \) -exec rm -f {} + 2>/dev/null || true
+    chmod 700 "$ms_dst" 2>/dev/null || true
+    echo "MZD_MESA_CACHE_STAGED: src=${ms_src} dst=${ms_dst} files=${_ms_files} bytes=${_ms_total}"
+    return 0
+}
+
+# Zero-write steady-state sync-back of RW tmpfs Mesa shader cache -> persisted `p4` shaders dir.
+# Copies ONLY new/changed shader blobs (skipping already-persisted content-addressed blobs) and
+# atomically updates `index` strictly when at least 1 new blob was written or `index` is missing /
+# resized on `p4`. Steady-state Boot #2+ warm boots perform LITERALLY 0 eMMC writes!
+# Usage: sync_mesa_shader_cache_to_persist <tmpfs_dir> <persist_dir> [max_bytes]
+sync_mesa_shader_cache_to_persist() {
+    ms_src="$1"
+    ms_dst="$2"
+    ms_max="${3:-33554432}"
+
+    if [ -L "$ms_src" ] || [ ! -d "$ms_src" ]; then
+        echo "MZD_MESA_CACHE_SYNC_FAIL: invalid tmpfs source dir $ms_src" >&2
+        return 1
+    fi
+    if [ -L "$ms_dst" ] || [ ! -d "$ms_dst" ]; then
+        echo "MZD_MESA_CACHE_SYNC_FAIL: invalid persist destination dir $ms_dst" >&2
+        return 1
+    fi
+
+    _ms_bad=$(find "$ms_src" ! -type d ! -type f 2>/dev/null | head -n 1)
+    if [ -n "$_ms_bad" ]; then
+        echo "MZD_MESA_CACHE_SYNC_FAIL: refusing symlink or special entry in source $_ms_bad" >&2
+        return 1
+    fi
+    _ms_bad_dst=$(find "$ms_dst" ! -type d ! -type f 2>/dev/null | head -n 1)
+    if [ -n "$_ms_bad_dst" ]; then
+        echo "MZD_MESA_CACHE_SYNC_FAIL: refusing symlink or special entry in persist $_ms_bad_dst" >&2
+        return 1
+    fi
+
+    _ms_list="${ms_src}/.sync-list.$$"
+    _ms_idx_list="${ms_src}/.sync-idx.$$"
+    rm -f "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+    if ! find "$ms_src" -type f > "$_ms_list" 2>/dev/null; then
+        rm -f "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+        echo "MZD_MESA_CACHE_SYNC_FAIL: failed enumerating $ms_src" >&2
+        return 1
+    fi
+
+    _ms_total=0
+    _ms_copied=0
+    _ms_idx_updated=0
+
+    while IFS= read -r _ms_f; do
+        [ -n "$_ms_f" ] || continue
+        _ms_base=$(basename "$_ms_f")
+        case "$_ms_base" in
+            .stage-list.*|.sync-list.*|.sync-idx.*|*.tmp|*.tmp.*) continue ;;
+        esac
+        _ms_sz=$(_file_size_bytes "$_ms_f")
+        case "$_ms_sz" in
+            ''|*[!0-9]*)
+                rm -f "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+                echo "MZD_MESA_CACHE_SYNC_FAIL: failed reading size of $_ms_f" >&2
+                return 1
+                ;;
+        esac
+        _ms_total=$((_ms_total + _ms_sz))
+        if [ "$_ms_total" -gt "$ms_max" ]; then
+            rm -f "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+            echo "MZD_MESA_CACHE_SYNC_FAIL: cache size ${_ms_total} exceeds cap ${ms_max} bytes" >&2
+            return 1
+        fi
+        if [ "$_ms_base" = "index" ]; then
+            printf '%s\n' "$_ms_f" >> "$_ms_idx_list"
+            continue
+        fi
+        _ms_rel="${_ms_f#"$ms_src"/}"
+        _ms_dst_f="${ms_dst}/${_ms_rel}"
+        if [ -L "$_ms_dst_f" ] || [ -d "$_ms_dst_f" ]; then
+            rm -f "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+            echo "MZD_MESA_CACHE_SYNC_FAIL: refusing non-regular destination $_ms_dst_f" >&2
+            return 1
+        fi
+        if [ -f "$_ms_dst_f" ]; then
+            _ms_dst_sz=$(_file_size_bytes "$_ms_dst_f")
+            if [ "$_ms_dst_sz" = "$_ms_sz" ]; then
+                continue
+            fi
+        fi
+        _ms_rel_dir=$(dirname "$_ms_rel")
+        if ! _mesa_cache_ensure_subpath "$ms_dst" "$_ms_rel_dir"; then
+            rm -f "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+            return 1
+        fi
+        _ms_tmp="${_ms_dst_f}.tmp.$$"
+        rm -f "$_ms_tmp" 2>/dev/null || true
+        if ! cp -f "$_ms_f" "$_ms_tmp" 2>/dev/null \
+            || ! chmod 600 "$_ms_tmp" 2>/dev/null \
+            || ! mv -f "$_ms_tmp" "$_ms_dst_f" 2>/dev/null; then
+            rm -f "$_ms_tmp" "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+            echo "MZD_MESA_CACHE_SYNC_FAIL: atomic copy failed for $_ms_rel" >&2
+            return 1
+        fi
+        _ms_copied=$((_ms_copied + 1))
+    done < "$_ms_list"
+
+    if [ -f "$_ms_idx_list" ]; then
+        while IFS= read -r _ms_idx; do
+            [ -n "$_ms_idx" ] || continue
+            _ms_rel="${_ms_idx#"$ms_src"/}"
+            _ms_dst_idx="${ms_dst}/${_ms_rel}"
+            if [ -L "$_ms_dst_idx" ] || [ -d "$_ms_dst_idx" ]; then
+                rm -f "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+                echo "MZD_MESA_CACHE_SYNC_FAIL: refusing non-regular index destination $_ms_dst_idx" >&2
+                return 1
+            fi
+            _ms_need_idx=0
+            if [ "$_ms_copied" -gt 0 ] || [ ! -f "$_ms_dst_idx" ]; then
+                _ms_need_idx=1
+            else
+                _ms_src_isz=$(_file_size_bytes "$_ms_idx")
+                _ms_dst_isz=$(_file_size_bytes "$_ms_dst_idx")
+                if [ "$_ms_src_isz" != "$_ms_dst_isz" ]; then
+                    _ms_need_idx=1
+                fi
+            fi
+            if [ "$_ms_need_idx" -eq 1 ]; then
+                _ms_rel_dir=$(dirname "$_ms_rel")
+                if ! _mesa_cache_ensure_subpath "$ms_dst" "$_ms_rel_dir"; then
+                    rm -f "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+                    return 1
+                fi
+                _ms_tmp="${_ms_dst_idx}.tmp.$$"
+                rm -f "$_ms_tmp" 2>/dev/null || true
+                if ! cp -f "$_ms_idx" "$_ms_tmp" 2>/dev/null \
+                    || ! chmod 600 "$_ms_tmp" 2>/dev/null \
+                    || ! mv -f "$_ms_tmp" "$_ms_dst_idx" 2>/dev/null; then
+                    rm -f "$_ms_tmp" "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+                    echo "MZD_MESA_CACHE_SYNC_FAIL: atomic index copy failed for $_ms_rel" >&2
+                    return 1
+                fi
+                _ms_idx_updated=$((_ms_idx_updated + 1))
+            fi
+        done < "$_ms_idx_list"
+    fi
+    rm -f "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+
+    if [ "$_ms_copied" -eq 0 ] && [ "$_ms_idx_updated" -eq 0 ]; then
+        echo "MZD_MESA_CACHE_SYNC_CLEAN: unchanged=1 dst=${ms_dst}"
+        return 0
+    fi
+    sync
+    echo "MZD_MESA_CACHE_SYNCED: copied=${_ms_copied} index_updated=${_ms_idx_updated} dst=${ms_dst}"
+    return 0
+}
+
 # Bounded wait for Guest Frame-1 (`/run/mzd/guest-ready` or `/run/mzd/healthy`) or cold-boot
 # Reverse (`/run/mzd/reverse-early`, preserving FMVSS 111 zero-delay camera bring-up) so
 # `mzdd` + `mzd-guest` own 100% of single-eMMC + 2-core CPU bandwidth until Frame 1 paints.
-# Rejects symlinks and caps strictly at `max_ticks * 25 ms` (default 48 = 1,200 ms) so a slow or
-# crashed Guest can NEVER stall wireless / background service bring-up!
-# Usage: wait_for_guest_first_frame [guest_ready_path] [healthy_path] [reverse_early_path] [max_ticks_25ms]
+# Strictly when released via `guest_ready`/`healthy` (NEVER on `reverse_early` or `timeout`!),
+# holds an additional quiet window (`reveal_hold_us`, default `350000` = 350 ms) in 25 ms slices
+# polling `reverse_early` on every slice so the ~280 ms First Breath reveal animation runs
+# uncontested at 60 fps while preserving `< 25 ms` FMVSS 111 Reverse preemption!
+# Rejects symlinks and caps initial wait strictly at `max_ticks * 25 ms` (default 48 = 1,200 ms).
+# Usage: wait_for_guest_first_frame [guest_ready_path] [healthy_path] [reverse_early_path] [max_ticks_25ms] [reveal_hold_us]
 wait_for_guest_first_frame() {
     wg_ready="${1:-/run/mzd/guest-ready}"
     wg_healthy="${2:-/run/mzd/healthy}"
     wg_rev="${3:-/run/mzd/reverse-early}"
     wg_max="${4:-48}"
+    wg_hold_us="${5:-350000}"
     wg_i=0
+    wg_reason=""
     while [ "$wg_i" -lt "$wg_max" ]; do
-        if [ -f "$wg_ready" ] && [ ! -L "$wg_ready" ]; then
-            boot_stage "guest_first_frame_gate_ready"
-            echo "MZD_GUEST_FIRST_FRAME_GATE: reason=guest_ready wait_ms=$((wg_i * 25))"
-            return 0
-        fi
-        if [ -f "$wg_healthy" ] && [ ! -L "$wg_healthy" ]; then
-            boot_stage "guest_first_frame_gate_ready"
-            echo "MZD_GUEST_FIRST_FRAME_GATE: reason=healthy wait_ms=$((wg_i * 25))"
-            return 0
-        fi
         if [ -f "$wg_rev" ] && [ ! -L "$wg_rev" ]; then
             boot_stage "guest_first_frame_gate_reverse"
-            echo "MZD_GUEST_FIRST_FRAME_GATE: reason=reverse_early wait_ms=$((wg_i * 25))"
+            echo "MZD_GUEST_FIRST_FRAME_GATE: reason=reverse_early wait_ms=$((wg_i * 25)) reveal_hold_ms=0"
             return 0
         fi
-        usleep 25000 2>/dev/null || sleep 1
+        if [ -f "$wg_ready" ] && [ ! -L "$wg_ready" ]; then
+            wg_reason="guest_ready"
+            break
+        fi
+        if [ -f "$wg_healthy" ] && [ ! -L "$wg_healthy" ]; then
+            wg_reason="healthy"
+            break
+        fi
+        usleep 25000 2>/dev/null || sleep 0.025 2>/dev/null || sleep 1
         wg_i=$((wg_i + 1))
     done
+    if [ -n "$wg_reason" ]; then
+        wg_hold_ticks=0
+        if [ -n "$wg_hold_us" ] && [ "$wg_hold_us" -gt 0 ] 2>/dev/null; then
+            wg_hold_ticks=$((wg_hold_us / 25000))
+            [ "$wg_hold_ticks" -eq 0 ] && wg_hold_ticks=1
+        fi
+        wg_h=0
+        while [ "$wg_h" -lt "$wg_hold_ticks" ]; do
+            if [ -f "$wg_rev" ] && [ ! -L "$wg_rev" ]; then
+                boot_stage "guest_first_frame_gate_reverse"
+                echo "MZD_GUEST_FIRST_FRAME_GATE: reason=reverse_during_reveal wait_ms=$((wg_i * 25)) reveal_hold_ms=$((wg_h * 25))"
+                return 0
+            fi
+            usleep 25000 2>/dev/null || sleep 0.025 2>/dev/null || sleep 1
+            wg_h=$((wg_h + 1))
+        done
+        boot_stage "guest_first_frame_gate_ready"
+        echo "MZD_GUEST_FIRST_FRAME_GATE: reason=${wg_reason} wait_ms=$((wg_i * 25)) reveal_hold_ms=$((wg_h * 25))"
+        return 0
+    fi
     boot_stage "guest_first_frame_gate_timeout"
-    echo "MZD_GUEST_FIRST_FRAME_GATE: reason=timeout wait_ms=$((wg_max * 25)) (continuing background bring-up)" >&2
+    echo "MZD_GUEST_FIRST_FRAME_GATE: reason=timeout wait_ms=$((wg_max * 25)) reveal_hold_ms=0 (continuing background bring-up)" >&2
     return 1
 }
 

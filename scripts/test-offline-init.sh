@@ -748,7 +748,7 @@ else
     fail "#46: kernel.fragment missing CONFIG_KEXEC=y or CRASH_DUMP lock-off"
 fi
 
-if grep -Fq 'export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache' "${INIT_DIR}/init" \
+if grep -Fq 'export MESA_SHADER_CACHE_DIR=/tmp/mesa-shader-cache' "${INIT_DIR}/init" \
     && grep -Fq 'export MESA_SHADER_CACHE_MAX_SIZE=32M' "${INIT_DIR}/init" \
     && grep -Fq 'init_cold_gpio_safety /sys/class/gpio' "${INIT_DIR}/init" \
     && grep -Fq 'run_early_wdi_kicker /sys/class/gpio /run/mzd/healthy' "${INIT_DIR}/init" \
@@ -4222,7 +4222,7 @@ P3P_TRY_SETTLE_OUT=$(MZD_PROC_CMDLINE="$P3P_CMD_TRY" MZD_HEALTH_FILE="${DP_DIR}/
 P3P_TRY_SETTLE_RC=$?
 if [ "$P3P_TRY_SETTLE_RC" -eq 0 ] \
     && printf '%s\n' "$P3P_TRY_SETTLE_OUT" | grep -Fq 'BOOT_SETTLE_SKIPPED: live_usb_zero_write' \
-    && grep -Fq 'export MESA_SHADER_CACHE_DIR=/var/cache/mesa-shader-cache' "${INIT_DIR}/init" \
+    && grep -Fq 'export MESA_SHADER_CACHE_DIR=/tmp/mesa-shader-cache' "${INIT_DIR}/init" \
     && grep -Fq 'export XDG_CACHE_HOME=/var/cache' "${INIT_DIR}/init" \
     && grep -Fq 'MZD_PATH_A_DEV=$(resolve_path_a_data_dev /dev/mmcblk0p4 /dev/mmcblk0p3' "${INIT_DIR}/init" \
     && grep -Fq 'init_path_a_p3_persistence "$MZD_PATH_A_DEV" /mnt/p3-persist' "${INIT_DIR}/init" \
@@ -4741,14 +4741,14 @@ mkdir -p "$W7B_G1"
 : > "${W7B_G1}/healthy"
 : > "${W7B_G1}/reverse-early"
 ln -s "${W7B_G1}/guest-ready" "${W7B_G1}/sym-ready"
-WG_O1=$(wait_for_guest_first_frame "${W7B_G1}/guest-ready" "${W7B_G1}/none1" "${W7B_G1}/none2" 2 2>&1)
+WG_O1=$(wait_for_guest_first_frame "${W7B_G1}/guest-ready" "${W7B_G1}/none1" "${W7B_G1}/none2" 2 0 2>&1)
 WG_R1=$?
-WG_O2=$(wait_for_guest_first_frame "${W7B_G1}/none1" "${W7B_G1}/healthy" "${W7B_G1}/none2" 2 2>&1)
+WG_O2=$(wait_for_guest_first_frame "${W7B_G1}/none1" "${W7B_G1}/healthy" "${W7B_G1}/none2" 2 0 2>&1)
 WG_R2=$?
-WG_O3=$(wait_for_guest_first_frame "${W7B_G1}/none1" "${W7B_G1}/none2" "${W7B_G1}/reverse-early" 2 2>&1)
+WG_O3=$(wait_for_guest_first_frame "${W7B_G1}/none1" "${W7B_G1}/none2" "${W7B_G1}/reverse-early" 2 350000 2>&1)
 WG_R3=$?
 WG_R4=0
-WG_O4=$(wait_for_guest_first_frame "${W7B_G1}/sym-ready" "${W7B_G1}/none1" "${W7B_G1}/none2" 1 2>&1) || WG_R4=$?
+WG_O4=$(wait_for_guest_first_frame "${W7B_G1}/sym-ready" "${W7B_G1}/none1" "${W7B_G1}/none2" 1 350000 2>&1) || WG_R4=$?
 if [ "$WG_R1" -eq 0 ] && printf '%s\n' "$WG_O1" | grep -Fq 'reason=guest_ready' \
     && [ "$WG_R2" -eq 0 ] && printf '%s\n' "$WG_O2" | grep -Fq 'reason=healthy' \
     && [ "$WG_R3" -eq 0 ] && printf '%s\n' "$WG_O3" | grep -Fq 'reason=reverse_early' \
@@ -4921,6 +4921,126 @@ if [ "$MESA_DUP_RC" -ne 0 ] && printf '%s\n' "$MESA_DUP_OUT" | grep -Fq "stale m
     pass "Mesa overlay gate (21g-4 P0-1 + P2-1): rejects spoofed duplicate mesa_ver=22.3.6 and Docker inner bash -c passes bash -n via single-source --check-mesa-overlay"
 else
     fail "Mesa overlay gate (21g-4 P0-1 + P2-1): failed (dup_rc=${MESA_DUP_RC} inner_rc=${DOCKER_INNER_RC} dup_out='${MESA_DUP_OUT}')"
+fi
+
+# 21h. Wave 8: Mesa 24.0.9 RW tmpfs shader-cache staging & zero-write steady-state sync-back,
+#      uncontested reveal quiet window (with mid-reveal FMVSS 111 Reverse preemption), and run_low_prio!
+W8_TMP="${TMP_ROOT}/w8-mesa-reveal"
+mkdir -p "${W8_TMP}/persist/mesa_shader_cache/ab" "${W8_TMP}/tmpfs-cache" "${W8_TMP}/persist-boot1"
+printf 'SHADER_BLOB_1_DATA' > "${W8_TMP}/persist/mesa_shader_cache/ab/blob1"
+printf 'INDEX_HEADER_V1_0000' > "${W8_TMP}/persist/mesa_shader_cache/index"
+printf 'STALE_TEMP_FILE' > "${W8_TMP}/persist/mesa_shader_cache/ab/stale.tmp"
+printf 'STALE_TEMP2' > "${W8_TMP}/persist/mesa_shader_cache/ab/stale2.tmp.99"
+
+# 21h-1: stage_mesa_shader_cache_tmpfs copies regular warm cache, strips *.tmp*, handles missing src,
+#        and fails closed on symlinks & over-cap sources!
+W8_STG_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8_TMP}/persist' '${W8_TMP}/tmpfs-cache'" 2>&1)
+W8_STG_RC=$?
+W8_EMPTY_RC=0
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8_TMP}/no-such-dir' '${W8_TMP}/tmpfs-empty'" >/dev/null 2>&1 || W8_EMPTY_RC=$?
+mkdir -p "${W8_TMP}/bad-sym/mesa_shader_cache"
+ln -s /etc/hosts "${W8_TMP}/bad-sym/mesa_shader_cache/evil"
+W8_SYM_RC=0
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8_TMP}/bad-sym' '${W8_TMP}/tmpfs-sym'" >/dev/null 2>&1 || W8_SYM_RC=$?
+W8_CAP_RC=0
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W8_TMP}/persist' '${W8_TMP}/tmpfs-cap' 10" >/dev/null 2>&1 || W8_CAP_RC=$?
+
+if [ "$W8_STG_RC" -eq 0 ] \
+    && printf '%s\n' "$W8_STG_OUT" | grep -Fq 'MZD_MESA_CACHE_STAGED:' \
+    && [ "$(cat "${W8_TMP}/tmpfs-cache/mesa_shader_cache/ab/blob1" 2>/dev/null)" = "SHADER_BLOB_1_DATA" ] \
+    && [ "$(cat "${W8_TMP}/tmpfs-cache/mesa_shader_cache/index" 2>/dev/null)" = "INDEX_HEADER_V1_0000" ] \
+    && [ ! -e "${W8_TMP}/tmpfs-cache/mesa_shader_cache/ab/stale.tmp" ] \
+    && [ ! -e "${W8_TMP}/tmpfs-cache/mesa_shader_cache/ab/stale2.tmp.99" ] \
+    && [ "$W8_EMPTY_RC" -eq 0 ] && [ -d "${W8_TMP}/tmpfs-empty" ] \
+    && [ "$W8_SYM_RC" -ne 0 ] && [ "$W8_CAP_RC" -ne 0 ]; then
+    pass "Wave 8 Mesa tmpfs cache (21h-1): stage_mesa_shader_cache_tmpfs stages warm cache RO->tmpfs, strips *.tmp*, handles absent src, and rejects symlinks & cap overflow"
+else
+    fail "Wave 8 Mesa tmpfs cache (21h-1): staging failed (rc=${W8_STG_RC} empty=${W8_EMPTY_RC} sym=${W8_SYM_RC} cap=${W8_CAP_RC} out='${W8_STG_OUT}')"
+fi
+
+# 21h-2: sync_mesa_shader_cache_to_persist:
+#   (a) Boot #1 syncs all new blobs + atomic index (skipping in-flight *.tmp)
+#   (b) Boot #2+ unchanged warm cache performs 0 eMMC writes (MZD_MESA_CACHE_SYNC_CLEAN, inode unchanged!)
+#   (c) New shader compiled -> copies ONLY new blob + updates index atomically
+#   (d) Rejects symlinks fail-closed
+printf 'INFLIGHT_MESA_TMP' > "${W8_TMP}/tmpfs-cache/mesa_shader_cache/ab/inflight.tmp"
+W8_SYNC1_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync() { :; }; sync_mesa_shader_cache_to_persist '${W8_TMP}/tmpfs-cache' '${W8_TMP}/persist-boot1'" 2>&1)
+W8_SYNC1_RC=$?
+W8_IDX_INO1=$(stat -c %i "${W8_TMP}/persist-boot1/mesa_shader_cache/index" 2>/dev/null || stat -f %i "${W8_TMP}/persist-boot1/mesa_shader_cache/index" 2>/dev/null)
+W8_BLOB_INO1=$(stat -c %i "${W8_TMP}/persist-boot1/mesa_shader_cache/ab/blob1" 2>/dev/null || stat -f %i "${W8_TMP}/persist-boot1/mesa_shader_cache/ab/blob1" 2>/dev/null)
+# Modify index bytes WITHOUT changing size and with 0 new blobs (simulates Mesa mmap MAP_SHARED warm lookup)
+printf 'INDEX_HEADER_V2_XXXX' > "${W8_TMP}/tmpfs-cache/mesa_shader_cache/index"
+W8_SYNC2_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync() { echo UNEXPECTED_SYNC; }; sync_mesa_shader_cache_to_persist '${W8_TMP}/tmpfs-cache' '${W8_TMP}/persist-boot1'" 2>&1)
+W8_SYNC2_RC=$?
+W8_IDX_INO2=$(stat -c %i "${W8_TMP}/persist-boot1/mesa_shader_cache/index" 2>/dev/null || stat -f %i "${W8_TMP}/persist-boot1/mesa_shader_cache/index" 2>/dev/null)
+# Add 1 brand-new shader blob -> copies ONLY the new blob (blob1 inode stays unchanged!) + updates index!
+mkdir -p "${W8_TMP}/tmpfs-cache/mesa_shader_cache/cd"
+printf 'SHADER_BLOB_2_NEW' > "${W8_TMP}/tmpfs-cache/mesa_shader_cache/cd/blob2"
+W8_SYNC3_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync() { :; }; sync_mesa_shader_cache_to_persist '${W8_TMP}/tmpfs-cache' '${W8_TMP}/persist-boot1'" 2>&1)
+W8_SYNC3_RC=$?
+W8_BLOB_INO3=$(stat -c %i "${W8_TMP}/persist-boot1/mesa_shader_cache/ab/blob1" 2>/dev/null || stat -f %i "${W8_TMP}/persist-boot1/mesa_shader_cache/ab/blob1" 2>/dev/null)
+# Symlink inside persist dir MUST fail closed
+ln -s /etc/hosts "${W8_TMP}/persist-boot1/mesa_shader_cache/evil-link"
+W8_SYNC_SYM_RC=0
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; sync() { :; }; sync_mesa_shader_cache_to_persist '${W8_TMP}/tmpfs-cache' '${W8_TMP}/persist-boot1'" >/dev/null 2>&1 || W8_SYNC_SYM_RC=$?
+
+if [ "$W8_SYNC1_RC" -eq 0 ] \
+    && printf '%s\n' "$W8_SYNC1_OUT" | grep -Fq 'MZD_MESA_CACHE_SYNCED: copied=1 index_updated=1' \
+    && [ ! -e "${W8_TMP}/persist-boot1/mesa_shader_cache/ab/inflight.tmp" ] \
+    && [ "$W8_SYNC2_RC" -eq 0 ] \
+    && printf '%s\n' "$W8_SYNC2_OUT" | grep -Fq 'MZD_MESA_CACHE_SYNC_CLEAN: unchanged=1' \
+    && ! printf '%s\n' "$W8_SYNC2_OUT" | grep -Fq 'UNEXPECTED_SYNC' \
+    && [ "$W8_IDX_INO1" = "$W8_IDX_INO2" ] \
+    && [ "$W8_SYNC3_RC" -eq 0 ] \
+    && printf '%s\n' "$W8_SYNC3_OUT" | grep -Fq 'MZD_MESA_CACHE_SYNCED: copied=1 index_updated=1' \
+    && [ "$(cat "${W8_TMP}/persist-boot1/mesa_shader_cache/cd/blob2" 2>/dev/null)" = "SHADER_BLOB_2_NEW" ] \
+    && [ "$(cat "${W8_TMP}/persist-boot1/mesa_shader_cache/index" 2>/dev/null)" = "INDEX_HEADER_V2_XXXX" ] \
+    && [ "$W8_BLOB_INO1" = "$W8_BLOB_INO3" ] \
+    && [ "$W8_SYNC_SYM_RC" -ne 0 ]; then
+    pass "Wave 8 Mesa tmpfs cache (21h-2): sync-back writes new blobs+index atomically, performs 0 eMMC writes on Boot #2+ unchanged warm boots, and rejects symlinks"
+else
+    fail "Wave 8 Mesa tmpfs cache (21h-2): sync-back failed (r1=${W8_SYNC1_RC} r2=${W8_SYNC2_RC} r3=${W8_SYNC3_RC} sym=${W8_SYNC_SYM_RC} out1='${W8_SYNC1_OUT}' out2='${W8_SYNC2_OUT}' out3='${W8_SYNC3_OUT}')"
+fi
+
+# 21h-3: wait_for_guest_first_frame reveal quiet window (holds on guest_ready, 0 ms on reverse_early
+#        and timeout, and aborts mid-reveal within <= 25 ms when reverse-early engages mid-hold!)
+W8_GATE="${W8_TMP}/reveal-gate"
+mkdir -p "$W8_GATE"
+: > "${W8_GATE}/guest-ready"
+W8_HOLD_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W8_GATE}/guest-ready' '${W8_GATE}/none' '${W8_GATE}/rev' 2 75000" 2>&1)
+W8_HOLD_RC=$?
+# Preempt mid-reveal by creating rev marker after 50 ms during a 400 ms reveal hold
+( sleep 0.05; : > "${W8_GATE}/rev-mid" ) &
+W8_MID_PID=$!
+W8_MID_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W8_GATE}/guest-ready' '${W8_GATE}/none' '${W8_GATE}/rev-mid' 2 400000" 2>&1)
+W8_MID_RC=$?
+wait "$W8_MID_PID" 2>/dev/null || true
+: > "${W8_GATE}/rev-now"
+W8_REV0_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W8_GATE}/guest-ready' '${W8_GATE}/none' '${W8_GATE}/rev-now' 2 350000" 2>&1)
+W8_REV0_RC=$?
+if [ "$W8_HOLD_RC" -eq 0 ] && printf '%s\n' "$W8_HOLD_OUT" | grep -Fq 'reason=guest_ready wait_ms=0 reveal_hold_ms=75' \
+    && [ "$W8_MID_RC" -eq 0 ] && printf '%s\n' "$W8_MID_OUT" | grep -Fq 'reason=reverse_during_reveal' \
+    && [ "$W8_REV0_RC" -eq 0 ] && printf '%s\n' "$W8_REV0_OUT" | grep -Fq 'reason=reverse_early wait_ms=0 reveal_hold_ms=0'; then
+    pass "Wave 8 reveal quiet window (21h-3): holds reveal window on guest_ready, 0 ms on cold Reverse, and preempts mid-reveal on Reverse for FMVSS 111"
+else
+    fail "Wave 8 reveal quiet window (21h-3): failed (hold='${W8_HOLD_OUT}' mid='${W8_MID_OUT}' rev0='${W8_REV0_OUT}')"
+fi
+
+# 21h-4: run_low_prio works with & without nice, and /init wires tmpfs cache staging/sync-back,
+#        350 ms reveal hold, and run_low_prio without bare 'nice -n'
+W8_PRIO_OK=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_low_prio echo low-prio-ok" 2>&1)
+W8_PRIO_NONICE=$(/bin/sh -c "PATH=/nonexistent; . '${INIT_DIR}/lib-runtime.sh'; run_low_prio /bin/echo fallback-ok" 2>&1)
+if [ "$W8_PRIO_OK" = "low-prio-ok" ] \
+    && [ "$W8_PRIO_NONICE" = "fallback-ok" ] \
+    && grep -Fq 'stage_mesa_shader_cache_tmpfs /mnt/p3-persist/mzd-boot/persist/shaders /tmp/mesa-shader-cache' "${INIT_DIR}/init" \
+    && grep -Fq 'sync_mesa_shader_cache_to_persist /tmp/mesa-shader-cache /mnt/p3-persist/mzd-boot/persist/shaders' "${INIT_DIR}/init" \
+    && grep -Fq 'wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 350000' "${INIT_DIR}/init" \
+    && grep -Fq 'run_low_prio "$INIT_DIR/supervise.sh" mzd-vpu' "${INIT_DIR}/init" \
+    && grep -Fq 'run_low_prio /usr/sbin/hostapd' "${INIT_DIR}/init" \
+    && grep -Fq 'run_low_prio /usr/libexec/bluetooth/bluetoothd' "${INIT_DIR}/init"; then
+    pass "Wave 8 /init wiring (21h-4): tmpfs Mesa staging/sync-back, 350 ms reveal hold, and safe run_low_prio background bring-up verified"
+else
+    fail "Wave 8 /init wiring (21h-4): failed (prio='${W8_PRIO_OK}' nonice='${W8_PRIO_NONICE}')"
 fi
 
 echo ""

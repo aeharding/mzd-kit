@@ -1909,3 +1909,115 @@ fn two_stage_pack_verifies_mzd1_stage2_overlay_slot_initramfs_and_fails_closed()
     .expect_err("xz-compressed slot_initramfs must fail closed");
     assert!(xz_err.to_string().contains("xz is unsupported"), "{xz_err}");
 }
+
+#[test]
+fn pack_emits_optional_install_tips_in_sha256sums_and_validates_strictly() {
+    let tmp = TempDir::new("install-tips");
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(&guest_dir).unwrap();
+    let guest_bin = guest_dir.join("hello-guest");
+    fs::write(&guest_bin, make_arm32_elf(256)).unwrap();
+
+    // Multi-line TOML array with all 4 Greenlight tips + trailing comma
+    let guest_toml = guest_dir.join("mzd-guest.toml");
+    fs::write(
+        &guest_toml,
+        r#"
+[guest]
+id = "hello"
+name = "HelloOS"
+version = "2.0.0"
+board = "mazda-gen1"
+entrypoint = "hello-guest"
+install_tips = [
+  "Dual-boot anytime: hold Back at boot, or switch in Settings.",
+  "Restore to stock removes everything like it was never there.",
+  "Touchscreen unlocked, right alongside the Commander knob.",
+  "Wireless CarPlay on stock hardware. No dongles or hub swap.",
+]
+
+[runtime]
+protocol_version = 1
+"#,
+    )
+    .unwrap();
+
+    let base_tar = make_mock_base_tar(tmp.path(), 1024);
+    let lock = guest_dir.join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.4.0", "fastboot-emmc-boot1", &lock).unwrap();
+
+    let out_dir = tmp.path().join("out-tips");
+    let rep = pack_guest(&PackOptions {
+        guest_dir: guest_dir.clone(),
+        guest_manifest_path: guest_toml.clone(),
+        lock_path: lock.clone(),
+        binary_override: None,
+        base_bundle_override: Some(base_tar.clone()),
+        layer_overrides: BTreeMap::new(),
+        out_dir: out_dir.clone(),
+        format: OutputFormat::LiveUsb,
+        rootfs_dir: None,
+        rootfs_tar: None,
+        mzd_boot_initramfs: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
+        allow_host_binary: false,
+        allow_bench_cmdline: false,
+    })
+    .expect("pack_guest with multi-line install_tips");
+
+    let live_dir = rep.live_usb_dir.expect("live_usb_dir");
+    let tips_path = live_dir.join(mzd_pack::INSTALL_TIPS_REL_PATH);
+    let tips_txt = fs::read_to_string(&tips_path).expect("boot/install-tips.txt emitted");
+    assert_eq!(tips_txt.lines().count(), 4);
+    assert!(
+        fs::read_to_string(live_dir.join("SHA256SUMS"))
+            .unwrap()
+            .contains("boot/install-tips.txt"),
+        "SHA256SUMS must record boot/install-tips.txt"
+    );
+    verify_live_usb_dir(&live_dir).expect("verify_live_usb_dir accepts boot/install-tips.txt");
+
+    // Tampering boot/install-tips.txt MUST fail verify_live_usb_dir closed!
+    fs::write(&tips_path, "Tampered tip\n").unwrap();
+    let tamper_err = verify_live_usb_dir(&live_dir).expect_err("tampered tips must fail closed");
+    assert!(
+        tamper_err.to_string().contains("SHA-256 mismatch"),
+        "{tamper_err}"
+    );
+
+    // Fail-loud validation on > 72-byte tip, non-ASCII tip, and > 8 tips
+    let bad_len_toml = r#"
+[guest]
+id = "hello"
+name = "HelloOS"
+entrypoint = "/usr/bin/hello-guest"
+install_tips = ["01234567890123456789012345678901234567890123456789012345678901234567890123"]
+[runtime]
+protocol_version = 1
+"#;
+    assert!(mzd_pack::manifest::parse_guest_manifest(bad_len_toml).is_err());
+
+    let bad_ascii_toml = r#"
+[guest]
+id = "hello"
+name = "HelloOS"
+entrypoint = "/usr/bin/hello-guest"
+install_tips = ["Non-ASCII café tip"]
+[runtime]
+protocol_version = 1
+"#;
+    assert!(mzd_pack::manifest::parse_guest_manifest(bad_ascii_toml).is_err());
+
+    let bad_count_toml = r#"
+[guest]
+id = "hello"
+name = "HelloOS"
+entrypoint = "/usr/bin/hello-guest"
+install_tips = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+[runtime]
+protocol_version = 1
+"#;
+    assert!(mzd_pack::manifest::parse_guest_manifest(bad_count_toml).is_err());
+}

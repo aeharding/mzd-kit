@@ -1453,6 +1453,7 @@ fn run_menu(args: &[String]) -> Result<CmdResult, String> {
             cmdline: None,
             bundled_mzd_boot_sha256: usb_boot_sha_override,
             bundled_mzd_boot_version: sanitize_os_version(usb_boot_ver_override.as_deref()),
+            install_tips: Vec::new(),
         };
         let (screen, usb) = match dump_screen.as_str() {
             "main" => (Screen::Main { focus: dump_focus }, None),
@@ -2602,6 +2603,7 @@ fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
         cmdline: report.cmdline,
         bundled_mzd_boot_sha256: report.mzd_boot_payload_sha256,
         bundled_mzd_boot_version: report.mzd_boot_version,
+        install_tips: mzd_boot_menu::hw_linux::load_optional_install_tips(&dir),
     };
 
     let mut state =
@@ -3742,6 +3744,7 @@ mod tests {
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
+            install_tips: Vec::new(),
         };
         let stage_dir = dir.join("stage");
         let staged =
@@ -4178,6 +4181,7 @@ mod tests {
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
+            install_tips: Vec::new(),
         };
         let stage_dir = dir.join("stage");
         let staged =

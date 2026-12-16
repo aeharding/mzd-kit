@@ -286,7 +286,7 @@ mod tests {
             eta_label: None,
             multi_minute_p1_copy: true,
             done: false,
-            tip: Some(mzd_boot_menu::render::INSTALL_PROGRESS_TIPS[0]),
+            tip: Some("Dual-boot anytime: hold Back at boot, or switch in Settings."),
         });
         let f50 = render_progress_frame_detailed(&FbProgressSpec {
             kind: FbProgressKind::Installing,
@@ -296,7 +296,7 @@ mod tests {
             eta_label: Some("About 3 min remaining"),
             multi_minute_p1_copy: true,
             done: false,
-            tip: Some(mzd_boot_menu::render::INSTALL_PROGRESS_TIPS[1]),
+            tip: Some("Restore to stock removes everything like it was never there."),
         });
         assert_ne!(f0, f50);
 

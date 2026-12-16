@@ -49,8 +49,6 @@ const PAD_X: i32 = 32;
 const ROW_W: i32 = SCREEN_W as i32 - 2 * PAD_X; // 736
 const ROW_TEXT_PAD: i32 = 22;
 const INLINE_VER_GAP: i32 = 10;
-const CMP_KEY_W: i32 = 128;
-const CMP_KEY_GAP: i32 = 14;
 /// Amber scratch-drive guidance line shown on `ConfirmUninstall` when no 3 GB USB drive is plugged.
 pub const UNINSTALL_NEED_USB_TEXT: &str = "Plug in a USB drive (3 GB free) for temporary backup.";
 
@@ -58,30 +56,17 @@ const FOOTER_TEXT: &str = "Rotate  \u{00b7}  OK  \u{00b7}  Back";
 const FOOTER_FAV_LEFT: &str = "Rotate  \u{00b7}  OK  \u{00b7}  ";
 const FOOTER_FAV_RIGHT: &str = " Default  \u{00b7}  Back";
 
-/// Rotation interval for captive-attention install tips during multi-minute installs (seconds).
+/// Rotation interval for optional OS-sourced install tips during multi-minute installs (seconds).
 pub const INSTALL_TIP_ROTATE_SECS: u64 = 15;
 
-/// Six captive-attention install tips displayed in the footer band (`FOOTER_Y = 424`) strictly
-/// during multi-minute Installing flows (never during Restore Factory).
-/// Verified 100% printable ASCII (`0x20..=0x7e`), single-line fit at 22 px Inter (`<= 736 px`),
-/// with zero hardware button shortcuts or mid-flash reboot mentions.
-pub const INSTALL_PROGRESS_TIPS: [&str; 6] = [
-    "Wireless CarPlay on stock hardware. No dongles, no hub swap.",
-    "Pair once in iPhone Bluetooth. CarPlay handles the rest.",
-    "Built for the Commander knob. Your smudged screen can rest.",
-    "Zero webviews, zero lag. Your stock dashboard finally woke up.",
-    "Miss Mazda Connect? Open Settings > System > Boot Options.",
-    "Factory Mazda Connect stays intact. Restore anytime, no laptop.",
-];
-
-/// Return the active [`INSTALL_PROGRESS_TIPS`] index for `elapsed_secs` (rotates every 15 s).
-pub const fn install_progress_tip_index(elapsed_secs: u64) -> usize {
-    ((elapsed_secs / INSTALL_TIP_ROTATE_SECS) % (INSTALL_PROGRESS_TIPS.len() as u64)) as usize
-}
-
-/// Return the active captive-attention install tip string for `elapsed_secs`.
-pub const fn install_progress_tip_for_elapsed(elapsed_secs: u64) -> &'static str {
-    INSTALL_PROGRESS_TIPS[install_progress_tip_index(elapsed_secs)]
+/// Select the active OS-sourced install tip index and text for `elapsed_secs` (rotates every 15 s).
+/// Returns `None` whenever the OS bundle supplied no tips (keeping Layer-1 `mzd-boot` OS-agnostic).
+pub fn select_install_progress_tip(tips: &[String], elapsed_secs: u64) -> Option<(usize, &str)> {
+    if tips.is_empty() {
+        return None;
+    }
+    let idx = ((elapsed_secs / INSTALL_TIP_ROTATE_SECS) % (tips.len() as u64)) as usize;
+    Some((idx, tips[idx].as_str()))
 }
 
 /// Exact 10-vertex vector 5-point star polygon matching `mzd-boot-ui/index.html` `viewBox="0 0 24 24"`.
@@ -1154,7 +1139,16 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             };
             let st = steps[step_idx.min(steps.len() - 1)];
             if matches!(kind, ProgressKind::FirstTimeInstall) && multi_minute && !st.done {
-                draw_footer_custom(c, INSTALL_PROGRESS_TIPS[0]);
+                if let Some(tip) = state
+                    .usb
+                    .as_ref()
+                    .and_then(|u| u.install_tips.first())
+                    .map(String::as_str)
+                {
+                    draw_footer_custom(c, tip);
+                } else {
+                    draw_footer(c, false, false);
+                }
             } else {
                 draw_footer(c, false, false);
             }
@@ -1177,7 +1171,9 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             media_removed,
         } => {
             draw_header(c, &state.version);
-            draw_footer_custom(c, "OK  \u{00b7}  Select");
+            if media_removed {
+                draw_footer_custom(c, "OK  \u{00b7}  Select");
+            }
             render_action_complete(c, kind, media_removed);
         }
 
@@ -1347,148 +1343,114 @@ fn render_confirm_install(
     } else {
         "Cancel"
     };
+    let density = RowDensity::Regular;
+    let row_h = density.height();
+    let row_gap = 4;
+    let title_h = 34;
+    let text_x = PAD_X + ROW_TEXT_PAD;
+    let text_max_w = ROW_W - 2 * ROW_TEXT_PAD;
+    let list_h = 2 * row_h + row_gap;
+    let safe_focus = focus.min(1);
+
+    let draw_title = |c: &mut Canvas, y: i32| {
+        if usb_base.is_empty() {
+            c.draw_text_vcenter(&INTER_BOLD_28, text_x, y, title_h, COL_FG, "Install");
+        } else {
+            draw_os_inline_vcenter(
+                c,
+                &INTER_BOLD_28,
+                text_x,
+                y,
+                title_h,
+                text_max_w,
+                COL_FG,
+                COL_MUTED,
+                usb_base,
+                usb_ver,
+                None,
+            );
+        }
+    };
+
     if state.is_first_time_install {
-        // First-time install (no custom OS installed yet): `Ready to Install` + calm reassurance
-        // subtitle + `Exit`/`Cancel` (safe default focus 0) / `Install <Name> <Ver>`.
-        let h = RowDensity::Regular.height();
-        let title_h = 34;
-        let sub_h = 26;
-        let total_h = title_h + 6 + sub_h + 24 + h + 4 + h;
+        // Minimalist first-time confirm: OS Title (`Greenlight  2.0.0`, fallback `Install`) +
+        // `Exit`/`Cancel` (safe default focus 0) / `Install`.
+        let title_gap = 24;
+        let total_h = title_h + title_gap + list_h;
         let mut y = BODY_Y + (BODY_H - total_h) / 2;
 
-        c.draw_text_vcenter(
-            &INTER_BOLD_28,
-            PAD_X + ROW_TEXT_PAD,
-            y,
-            title_h,
-            COL_FG,
-            "Ready to Install",
-        );
-        y += title_h + 6;
-        c.draw_text_vcenter(
-            &INTER_REG_22,
-            PAD_X + ROW_TEXT_PAD,
-            y,
-            sub_h,
-            COL_MUTED,
-            "Installs alongside Mazda Connect.",
-        );
-        y += sub_h + 24;
+        draw_title(c, y);
+        y += title_h + title_gap;
 
-        let safe_focus = focus.min(1);
         draw_row(
             c,
             PAD_X,
             y,
             ROW_W,
-            RowDensity::Regular,
+            density,
             RowKind::Normal,
             safe_focus == 0,
             false,
             cancel_label,
         );
-        y += h + 4;
-        draw_row_os_inline(
+        y += row_h + row_gap;
+        draw_row(
             c,
             PAD_X,
             y,
             ROW_W,
-            RowDensity::Regular,
+            density,
             RowKind::Normal,
             safe_focus == 1,
             false,
-            &format!("Install {usb_base}"),
-            usb_ver,
+            "Install",
         );
         return;
     }
 
-    let mb_transition = state.mzd_boot_transition_labels();
-    let has_diff_boot = mb_transition.is_some();
-    let density = RowDensity::Regular;
-    let row_h = density.height();
-    let row_gap = 4;
-
-    let title_h = 34;
-    let title_gap = 10;
-    let cmp_row_h = 28;
-    let cmp_row_gap = 5;
-    let cmp_rows = if has_diff_boot { 3i32 } else { 2i32 };
-    let cmp_h = cmp_rows * cmp_row_h + (cmp_rows - 1) * cmp_row_gap;
-    let cmp_bottom_gap = 18;
-    let list_h = 2 * row_h + row_gap;
-    let total_h = title_h + title_gap + cmp_h + cmp_bottom_gap + list_h;
+    // Upgrade / OS swap: OS Title (`Greenlight  2.0.0`) + single quiet muted transition line
+    // (`Greenlight 0.4.0 -> 2.0.0`, appending `  ·  mzd-boot X.Y.Z` inline if bundled differs)
+    // + `Exit`/`Cancel` / `Install`.
+    let sub_h = 28;
+    let title_gap = 8;
+    let sub_bottom_gap = 24;
+    let total_h = title_h + title_gap + sub_h + sub_bottom_gap + list_h;
     let mut y = BODY_Y + (BODY_H - total_h) / 2;
 
-    let key_x = PAD_X + ROW_TEXT_PAD;
-    let val_x = key_x + CMP_KEY_W + CMP_KEY_GAP;
-    let val_max_w = (PAD_X + ROW_W - ROW_TEXT_PAD) - val_x;
-
-    c.draw_text_vcenter(
-        &INTER_BOLD_28,
-        key_x,
-        y,
-        title_h,
-        COL_FG,
-        "Ready to Install",
-    );
+    draw_title(c, y);
     y += title_h + title_gap;
 
-    // Row 1: Current
-    c.draw_text_vcenter(&INTER_REG_22, key_x, y, cmp_row_h, COL_MUTED, "Current");
     let (inst_base, inst_ver) = state.installed_name_and_version();
-    draw_os_inline_vcenter(
-        c,
-        &INTER_REG_22,
-        val_x,
-        y,
-        cmp_row_h,
-        val_max_w,
-        COL_FG,
-        COL_MUTED,
-        inst_base,
-        inst_ver,
-        None,
-    );
-    y += cmp_row_h + cmp_row_gap;
+    let left_txt = match inst_ver {
+        Some(v) => format!("{inst_base} {v}"),
+        None => inst_base.to_string(),
+    };
+    let right_core = if !inst_base.is_empty() && inst_base.eq_ignore_ascii_case(usb_base) {
+        usb_ver
+            .map(str::to_string)
+            .unwrap_or_else(|| usb_base.to_string())
+    } else if let Some(v) = usb_ver {
+        format!("{usb_base} {v}")
+    } else {
+        usb_base.to_string()
+    };
+    let right_txt = match state.mzd_boot_transition_labels() {
+        Some((_, new_mb)) => format!("{right_core}  \u{00b7}  mzd-boot {new_mb}"),
+        None => right_core,
+    };
 
-    // Row 2: New
-    c.draw_text_vcenter(&INTER_REG_22, key_x, y, cmp_row_h, COL_MUTED, "New");
-    draw_os_inline_vcenter(
-        c,
-        &INTER_REG_22,
-        val_x,
-        y,
-        cmp_row_h,
-        val_max_w,
-        COL_FG,
-        COL_MUTED,
-        usb_base,
-        usb_ver,
-        None,
-    );
-    y += cmp_row_h;
+    let cap_h = ((i32::from(INTER_REG_22.px) * 73) + 50) / 100;
+    let baseline = y + (sub_h + cap_h) / 2;
+    let mut pen_x = text_x;
+    let left_fit = Canvas::fit_text(&INTER_REG_22, &left_txt, (text_max_w / 2 - 20).max(80));
+    c.draw_text_baseline(&INTER_REG_22, pen_x, baseline, COL_MUTED, &left_fit);
+    pen_x += Canvas::measure_text(&INTER_REG_22, &left_fit) + 10;
+    pen_x += c.draw_right_arrow(pen_x, baseline, COL_MUTED) + 10;
+    let rem_w = (text_x + text_max_w - pen_x).max(80);
+    let right_fit = Canvas::fit_text(&INTER_REG_22, &right_txt, rem_w);
+    c.draw_text_baseline(&INTER_REG_22, pen_x, baseline, COL_MUTED, &right_fit);
+    y += sub_h + sub_bottom_gap;
 
-    // Optional Row 3: quiet grey informational mzd-boot transition when bundled SHA-256 differs
-    if let Some((cur_mb, new_mb)) = mb_transition {
-        y += cmp_row_gap;
-        c.draw_text_vcenter(&INTER_REG_22, key_x, y, cmp_row_h, COL_MUTED, "mzd-boot");
-        let cap_h = ((i32::from(INTER_REG_22.px) * 73) + 50) / 100;
-        let baseline = y + (cmp_row_h + cap_h) / 2;
-        let mut pen_x = val_x;
-        let cur_fit = Canvas::fit_text(&INTER_REG_22, &cur_mb, (val_max_w / 2 - 20).max(60));
-        c.draw_text_baseline(&INTER_REG_22, pen_x, baseline, COL_MUTED, &cur_fit);
-        pen_x += Canvas::measure_text(&INTER_REG_22, &cur_fit) + 8;
-        pen_x += c.draw_right_arrow(pen_x, baseline, COL_MUTED) + 8;
-        let rem_w = (val_x + val_max_w - pen_x).max(60);
-        let new_fit = Canvas::fit_text(&INTER_REG_22, &new_mb, rem_w);
-        c.draw_text_baseline(&INTER_REG_22, pen_x, baseline, COL_MUTED, &new_fit);
-        y += cmp_row_h;
-    }
-
-    y += cmp_bottom_gap;
-
-    let safe_focus = focus.min(1);
     draw_row(
         c,
         PAD_X,
@@ -1650,7 +1612,7 @@ fn render_action_complete(c: &mut Canvas, kind: CompleteKind, media_removed: boo
         PAD_X + ROW_TEXT_PAD,
         y,
         sub_h,
-        if media_removed { COL_FG } else { COL_MUTED },
+        if media_removed { COL_FG } else { COL_AMBER },
         &fitted,
     );
     y += sub_h + 28;
@@ -1661,8 +1623,12 @@ fn render_action_complete(c: &mut Canvas, kind: CompleteKind, media_removed: boo
         y,
         ROW_W,
         RowDensity::Regular,
-        RowKind::Normal,
-        true,
+        if media_removed {
+            RowKind::Normal
+        } else {
+            RowKind::Disabled
+        },
+        media_removed,
         false,
         "Restart",
     );
@@ -1802,7 +1768,8 @@ pub fn render_standalone_status(title: &str, subtitle: Option<&str>, version: &s
     c
 }
 
-/// Render a standalone 800×480 `XRGB8888` Install/Restore Complete screen (`OK  ·  Select` footer).
+/// Render a standalone 800×480 `XRGB8888` Install/Restore Complete screen (blank footer while
+/// waiting for USB removal; `OK  ·  Select` once `media_removed == true`).
 pub fn render_standalone_complete(
     kind: CompleteKind,
     media_removed: bool,
@@ -1810,7 +1777,9 @@ pub fn render_standalone_complete(
 ) -> Canvas {
     let mut c = Canvas::new();
     draw_header(&mut c, version);
-    draw_footer_custom(&mut c, "OK  \u{00b7}  Select");
+    if media_removed {
+        draw_footer_custom(&mut c, "OK  \u{00b7}  Select");
+    }
     render_action_complete(&mut c, kind, media_removed);
     c
 }
@@ -1908,6 +1877,7 @@ mod tests {
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
+            install_tips: Vec::new(),
         };
         let screens = [
             (
@@ -2112,6 +2082,7 @@ mod tests {
             cmdline: None,
             bundled_mzd_boot_sha256: Some(sha_a.clone()),
             bundled_mzd_boot_version: Some("0.4.0".to_string()),
+            install_tips: Vec::new(),
         };
 
         let st_same = MenuState {
@@ -2237,6 +2208,7 @@ mod tests {
                 cmdline: None,
                 bundled_mzd_boot_sha256: None,
                 bundled_mzd_boot_version: None,
+                install_tips: Vec::new(),
             }),
             true,
             true,
@@ -2305,6 +2277,7 @@ mod tests {
             cmdline: None,
             bundled_mzd_boot_sha256: None,
             bundled_mzd_boot_version: None,
+            install_tips: Vec::new(),
         };
         let mut st_f_ver = MenuState::new_main("v0.4.0", None, Some(usb_ver.clone()), true, true);
         st_f_ver.is_first_time_install = true;
@@ -2342,7 +2315,6 @@ mod tests {
             CompleteKind::Install.prompt_text(true),
             CompleteKind::Restore.prompt_text(false),
             CompleteKind::Restore.prompt_text(true),
-            "Installs alongside Mazda Connect.",
             "Could not save default.",
         ];
         for msg in single_line_notices {
@@ -2381,8 +2353,8 @@ mod tests {
             }
         }
 
-        // Render ActionComplete (USB present vs removed), Error (Back to Menu vs Restart),
-        // ConfirmUninstall with ScratchIssue::UnformattedSd, and Progress 0% vs 50%!
+        // Render ActionComplete (USB present = amber prompt + disabled Restart vs removed = white
+        // prompt + focused Restart + footer), Error, and Progress 0% vs 50%!
         let mut c1 = Canvas::new();
         let mut c2 = Canvas::new();
         render_menu(
@@ -2394,6 +2366,14 @@ mod tests {
             &mut c2,
         );
         assert_ne!(c1.pixels, c2.pixels);
+        assert!(
+            c1.pixels.contains(&COL_AMBER),
+            "ActionComplete while USB still plugged MUST highlight prompt in COL_AMBER"
+        );
+        assert!(
+            !c2.pixels.contains(&COL_AMBER),
+            "ActionComplete after USB removal MUST snap prompt to calm white (no amber)"
+        );
         assert!(c1.pixels.contains(&COL_FG));
 
         let mut ce1 = Canvas::new();
@@ -2432,6 +2412,12 @@ mod tests {
 
     #[test]
     fn standalone_fb0_helpers_render_distinct_progress_complete_and_error_frames() {
+        let sample_tips: Vec<String> = vec![
+            "Dual-boot anytime: hold Back at boot, or switch in Settings.".to_string(),
+            "Restore to stock removes everything like it was never there.".to_string(),
+            "Touchscreen unlocked, right alongside the Commander knob.".to_string(),
+            "Wireless CarPlay on stock hardware. No dongles or hub swap.".to_string(),
+        ];
         let p0 = render_standalone_progress(&StandaloneProgressFrame {
             kind: ProgressKind::Installing,
             os_name: "Greenlight 2.0.0",
@@ -2440,7 +2426,7 @@ mod tests {
             eta_label: None,
             multi_minute_p1_copy: true,
             done: false,
-            tip: Some(INSTALL_PROGRESS_TIPS[0]),
+            tip: Some(sample_tips[0].as_str()),
             version: "v0.4.0",
         });
         let p50 = render_standalone_progress(&StandaloneProgressFrame {
@@ -2451,7 +2437,7 @@ mod tests {
             eta_label: Some("About 3 min remaining"),
             multi_minute_p1_copy: true,
             done: false,
-            tip: Some(INSTALL_PROGRESS_TIPS[1]),
+            tip: Some(sample_tips[1].as_str()),
             version: "v0.4.0",
         });
         let p_fast = render_standalone_progress(&StandaloneProgressFrame {
@@ -2471,9 +2457,9 @@ mod tests {
         assert_ne!(p0.pixels, p50.pixels);
         assert_ne!(p50.pixels, p_fast.pixels);
 
-        // Rotating install tips: all 6 are printable ASCII, single-line <= 736 px, contain zero
-        // reboot/Back shortcuts, rotate every 15 s, and are strictly OMITTED on Uninstalling!
-        for tip in INSTALL_PROGRESS_TIPS {
+        // OS-sourced install tips rotate every 15 s, fit cleanly in 736 px Inter 22 px, return
+        // None when the OS bundle supplies no tips, and are strictly OMITTED on Uninstalling!
+        for tip in &sample_tips {
             for ch in tip.chars() {
                 let cp = ch as u32;
                 assert!(
@@ -2486,21 +2472,27 @@ mod tests {
                 w <= ROW_W,
                 "install tip exceeds {ROW_W} px ({w} px): {tip:?}"
             );
-            let low = tip.to_ascii_lowercase();
-            for forbidden in ["back+", "mute", "nav", "reboot", "hold back"] {
-                assert!(
-                    !low.contains(forbidden),
-                    "install tip must not mention `{forbidden}`: {tip:?}"
-                );
-            }
         }
-        assert_eq!(install_progress_tip_index(0), 0);
-        assert_eq!(install_progress_tip_index(14), 0);
-        assert_eq!(install_progress_tip_index(15), 1);
-        assert_eq!(install_progress_tip_index(90), 0);
+        assert_eq!(select_install_progress_tip(&[], 0), None);
         assert_eq!(
-            install_progress_tip_for_elapsed(75),
-            INSTALL_PROGRESS_TIPS[5]
+            select_install_progress_tip(&sample_tips, 0),
+            Some((0, sample_tips[0].as_str()))
+        );
+        assert_eq!(
+            select_install_progress_tip(&sample_tips, 14),
+            Some((0, sample_tips[0].as_str()))
+        );
+        assert_eq!(
+            select_install_progress_tip(&sample_tips, 15),
+            Some((1, sample_tips[1].as_str()))
+        );
+        assert_eq!(
+            select_install_progress_tip(&sample_tips, 45),
+            Some((3, sample_tips[3].as_str()))
+        );
+        assert_eq!(
+            select_install_progress_tip(&sample_tips, 60),
+            Some((0, sample_tips[0].as_str()))
         );
 
         let p_inst_notip = render_standalone_progress(&StandaloneProgressFrame {
@@ -2522,7 +2514,7 @@ mod tests {
             eta_label: None,
             multi_minute_p1_copy: true,
             done: false,
-            tip: Some(INSTALL_PROGRESS_TIPS[2]),
+            tip: Some(sample_tips[2].as_str()),
             version: "v0.4.0",
         });
         assert_ne!(p_inst_notip.pixels, p_inst_tip.pixels);
@@ -2546,7 +2538,7 @@ mod tests {
             eta_label: None,
             multi_minute_p1_copy: true,
             done: false,
-            tip: Some(INSTALL_PROGRESS_TIPS[0]),
+            tip: Some(sample_tips[0].as_str()),
             version: "v0.4.0",
         });
         assert_eq!(
@@ -2554,13 +2546,15 @@ mod tests {
             "tips MUST be suppressed during Restore Factory"
         );
 
-        let status = render_standalone_status("Returning to Mazda Connect...", None, "v0.4.0");
+        let status = render_standalone_status("Starting Greenlight...", None, "v0.4.0");
         assert_eq!(status.pixels.len(), SCREEN_PIXELS);
         assert!(status.pixels.contains(&COL_FG));
 
         let c_inst = render_standalone_complete(CompleteKind::Install, false, "v0.4.0");
         let c_rest = render_standalone_complete(CompleteKind::Restore, false, "v0.4.0");
         let c_rem = render_standalone_complete(CompleteKind::Restore, true, "v0.4.0");
+        assert!(c_inst.pixels.contains(&COL_AMBER));
+        assert!(!c_rem.pixels.contains(&COL_AMBER));
         assert_ne!(c_inst.pixels, c_rest.pixels);
         assert_ne!(c_rest.pixels, c_rem.pixels);
 
