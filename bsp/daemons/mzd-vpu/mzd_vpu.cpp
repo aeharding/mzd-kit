@@ -2128,6 +2128,14 @@ int main(int argc, char** argv) {
                 flight_rec.emit_boot_stage(
                     "vpu_client_attach", t_attach, -1.0,
                     vpu.prewarmed ? "daemon_prewarmed" : "daemon_cold");
+                // Eagerly register already-exported prewarmed DMABUFs right on stream client attach
+                // (e.g. Session 2+ after CMD_STOP cleared `dmabuf_registered`) so the Guest binds
+                // EGLImageKHRs BEFORE SCREEN_FIRST_IDR arrives; cold Session 1 is already registered
+                // on video.sock accept() and stays 100% unchanged.
+                if (use_vpu && vpu.prewarmed && vpu.cap_streaming && vpu.cap_expbuf_ok &&
+                    !vpu.dmabuf_registered && ipc.fd >= 0) {
+                    (void)vpu.register_dmabufs_with_ipc(ipc);
+                }
             }
         }
         if (stream_idx >= 0 && (pfds[stream_idx].revents & (POLLIN | POLLHUP | POLLERR))) {

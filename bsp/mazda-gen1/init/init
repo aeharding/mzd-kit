@@ -109,10 +109,11 @@ launch_vpu() {
     fi
 }
 
-# Idempotent system D-Bus launch (RAM-resident at T=0; serdev ti,wl1285-st owns uart4 BT).
+# Idempotent system D-Bus launch (RAM-resident at normal nice 0 so BlueZ/cprxd IPC never
+# starves behind batch nice +10 jobs while mzd-guest stays strictly higher priority at nice -5).
 launch_dbus() {
     if [ -x /usr/bin/dbus-daemon ] && mkdir /run/mzd-init/dbus.lock 2>/dev/null; then
-        run_low_prio /usr/bin/dbus-daemon --system --nofork >/tmp/dbus.log 2>&1 &
+        /usr/bin/dbus-daemon --system --nofork >/tmp/dbus.log 2>&1 &
     fi
 }
 
@@ -189,15 +190,17 @@ launch_mzd_services() {
 boot_stage "init_start"
 parse_cmdline /proc/cmdline
 
-# Default quiet-channel auto-scan (MZD_WIFI_AUTO_CHANNEL=1) runs in Step 4a (overlapped with
-# persist-ready wait, avoiding Apple 2.4 GHz AWDL social Ch 6 and preferring Ch 11 -> Ch 1 -> Ch 6).
-# When explicitly disabled (`mzd.wifi_auto_channel=0` / `MZD_WIFI_AUTO_CHANNEL=0`), publish the
-# fixed channel (default Ch 11) immediately at T=0.
+# Default fast-connect Wi-Fi channel (`MZD_WIFI_AUTO_CHANNEL=0`): publish fixed/persisted
+# channel immediately at T=0 (default Ch 11 off Apple 2.4 GHz AWDL social Ch 6, updated from
+# RO `p4:/mzd-boot/persist/init/wifi-channel` once persistence adopts) so cold boot performs ONE
+# single WL1285Q firmware upload (~750 ms vs ~3.2 s double-boot scan). Opt-in quiet-channel scan
+# remains available via `mzd.wifi_auto_channel=1`.
+MZD_WIFI_CHANNEL_MODE="fixed_default"
 if [ "$MZD_WIFI_AUTO_CHANNEL" != "1" ]; then
     WIFI_INIT_CH="${MZD_WIFI_CHANNEL:-11}"
     printf '%s\n' "$WIFI_INIT_CH" > /run/mzd-init/wifi-channel.tmp 2>/dev/null \
         && mv -f /run/mzd-init/wifi-channel.tmp /run/mzd-init/wifi-channel 2>/dev/null || true
-    printf 'WIFI_AUTO_CHANNEL: selected=%s mode=fixed_default elapsed_ms=0\n' "$WIFI_INIT_CH" \
+    printf 'WIFI_AUTO_CHANNEL: selected=%s mode=%s elapsed_ms=0\n' "$WIFI_INIT_CH" "$MZD_WIFI_CHANNEL_MODE" \
         > /run/mzd-init/wifi-auto-channel.tmp 2>/dev/null \
         && mv -f /run/mzd-init/wifi-auto-channel.tmp /run/mzd-init/wifi-auto-channel 2>/dev/null || true
 fi
@@ -282,25 +285,33 @@ elif is_path_a_p3_booted /run/mzd-boot && [ -n "$MZD_PATH_A_DEV" ] && [ -b "$MZD
                 echo "TZ_UPDATED_FROM_P3_PERSIST: tz=$TZ"
             fi
         fi
+        if [ "$MZD_WIFI_AUTO_CHANNEL" != "1" ] && [ "${MZD_WIFI_CHANNEL_EXPLICIT:-0}" != "1" ] \
+            && [ -f /mnt/p3-persist/mzd-boot/persist/init/wifi-channel ] \
+            && [ ! -L /mnt/p3-persist/mzd-boot/persist/init/wifi-channel ] \
+            && [ -f /run/mzd-init/wifi-channel ] && [ ! -L /run/mzd-init/wifi-channel ] && [ -r /run/mzd-init/wifi-channel ]; then
+            p3_wch=$(head -n 1 /run/mzd-init/wifi-channel 2>/dev/null | tr -d '\r\n ')
+            case "$p3_wch" in
+                1|6|11)
+                    MZD_WIFI_CHANNEL="$p3_wch"
+                    MZD_WIFI_CHANNEL_MODE="persisted"
+                    printf 'WIFI_AUTO_CHANNEL: selected=%s mode=persisted elapsed_ms=0\n' "$MZD_WIFI_CHANNEL" \
+                        > /run/mzd-init/wifi-auto-channel.tmp 2>/dev/null \
+                        && mv -f /run/mzd-init/wifi-auto-channel.tmp /run/mzd-init/wifi-auto-channel 2>/dev/null || true
+                    ;;
+            esac
+        fi
         : > /run/mzd-init/persist-ready 2>/dev/null || true
     else
         echo "MZD_P3_PERSIST_FALLBACK: Path A ext4 persistence failed; falling back to volatile RAM" >&2
     fi
 fi
 
-# 0f. Stage warm Mesa 24.0.9 shader cache RO -> RW tmpfs `/tmp/mesa-shader-cache` strictly BEFORE
-#     `mzd-guest` launches (~35 ms RO read, ZERO eMMC writes!) so `eglInitialize()` hits warm cache
-#     entries on Frame 1 even while `p4` stays `SB_RDONLY=1` (`ro_deferred_rw`).
-if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ -d /mnt/p3-persist/mzd-boot/persist/shaders ] && [ ! -L /mnt/p3-persist/mzd-boot/persist/shaders ]; then
-    stage_mesa_shader_cache_tmpfs /mnt/p3-persist/mzd-boot/persist/shaders /tmp/mesa-shader-cache || true
-elif [ -d /var/cache/mesa-shader-cache ] && [ ! -L /var/cache/mesa-shader-cache ]; then
-    stage_mesa_shader_cache_tmpfs /var/cache/mesa-shader-cache /tmp/mesa-shader-cache || true
-fi
-
-# 1. Start optional Layer-1 `mzdd` (enabled by default; opt out via `[runtime] mzdd = false`
-#    or `mzd.mzdd=0`) + Guest entrypoint IMMEDIATELY at T=0 (<20 ms, zero storage delay!).
-#    When enabled, `mzdd` is armed with the real-car crash-loop auto-rescue lifeline: 3 exits in
-#    30 s -> kexec-stock into factory Mazda Connect whenever Stock backup image is present.
+# 1. Start optional Layer-1 `mzdd` FIRST (enabled by default; opt out via `[runtime] mzdd = false`
+#    or `mzd.mzdd=0`) so `mzdd` initializes VIP/GPIO/sockets IN PARALLEL with RO Mesa 24.0.9 shader
+#    cache staging (`-170 to -240 ms`!). `mzdd` never reads `/tmp/mesa-shader-cache`, while
+#    `stage_mesa_shader_cache_tmpfs` completes strictly BEFORE `mzd-guest` spawns so Mesa hits
+#    100% warm cache entries on Frame 0!
+MZD_MZDD_STARTED=0
 if should_launch_mzdd /etc/mzd/mzdd-disabled; then
     if [ -n "$MZD_STOCK_TOOB" ]; then
         "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 4194304 --crash-rescue-stock "$MZD_STOCK_TOOB" -- /bin/mzdd --cmu --stock-backup "$MZD_STOCK_TOOB" &
@@ -308,14 +319,7 @@ if should_launch_mzdd /etc/mzd/mzdd-disabled; then
         "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 4194304 -- /bin/mzdd --cmu &
     fi
     boot_stage "mzdd_spawned"
-    # Bounded <= 200 ms wait (5 ms poll; < 5 ms typical) for mzdd to publish state.shm + hal/input
-    # sockets so Guest binaries connect on Attempt #1 with zero restart jitter.
-    mzd_w=0
-    while [ "$mzd_w" -lt 40 ]; do
-        [ -f /run/mzd/state.shm ] && [ -S /run/mzd/hal.sock ] && [ -S /run/mzd/input.sock ] && break
-        usleep 5000
-        mzd_w=$((mzd_w + 1))
-    done
+    MZD_MZDD_STARTED=1
     MZD_GUEST_RESCUE_ARGS=""
 else
     echo "MZD_MZDD_DISABLED: skipping /bin/mzdd (user OS owns DO_WDI 400ms + VIP 0x0030, Reverse camera, LVDS backlight & ACC-OFF; boot/USB recovery remains intact)"
@@ -325,6 +329,25 @@ else
     else
         MZD_GUEST_RESCUE_ARGS=""
     fi
+fi
+
+# 1-pre. Stage warm Mesa 24.0.9 shader cache RO -> RW tmpfs `/tmp/mesa-shader-cache` in parallel
+#        with `mzdd` startup, finishing strictly BEFORE `mzd-guest` launches (ZERO eMMC writes!).
+if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ -d /mnt/p3-persist/mzd-boot/persist/shaders ] && [ ! -L /mnt/p3-persist/mzd-boot/persist/shaders ]; then
+    stage_mesa_shader_cache_tmpfs /mnt/p3-persist/mzd-boot/persist/shaders /tmp/mesa-shader-cache || true
+elif [ -d /var/cache/mesa-shader-cache ] && [ ! -L /var/cache/mesa-shader-cache ]; then
+    stage_mesa_shader_cache_tmpfs /var/cache/mesa-shader-cache /tmp/mesa-shader-cache || true
+fi
+
+# Bounded <= 200 ms wait (5 ms poll; typically 0 ms now that `mzdd` bound while Mesa staged!)
+# so Guest binaries connect on Attempt #1 with zero restart jitter.
+if [ "$MZD_MZDD_STARTED" -eq 1 ]; then
+    mzd_w=0
+    while [ "$mzd_w" -lt 40 ]; do
+        [ -f /run/mzd/state.shm ] && [ -S /run/mzd/hal.sock ] && [ -S /run/mzd/input.sock ] && break
+        usleep 5000
+        mzd_w=$((mzd_w + 1))
+    done
 fi
 MZD_GUEST_LAUNCHED=0
 if [ -x /etc/mzd/guest-start.sh ] && [ ! -L /etc/mzd/guest-start.sh ]; then
@@ -352,63 +375,7 @@ if [ "$MZD_GUEST_LAUNCHED" -eq 1 ]; then
     wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 1100000 /run/mzd/guest-warmed || true
 fi
 
-# 1b. Parallel background `p4` RO -> RW promotion on steady-state Path A boots: starts strictly
-#     after the Frame-1 + reveal quiet window, absorbing Toshiba MMC04G's cold-12V first-write
-#     FTL stall off the UI critical path and stamping `/run/mzd-init/p4-rw-ready` for `bluetoothd`,
-#     `cprxd`, and `mzdd` while `/` stays kernel-locked `MNT_READONLY`!
-if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "${MZD_P3_PERSIST_DEFERRED_RW:-0}" -eq 1 ]; then
-    promote_p3_persist_rw_async "$MZD_PATH_A_DEV" /mnt/p3-persist /run/mzd-init \
-        /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/mzd /var/cache/mesa-shader-cache \
-        /proc/mounts 0 &
-fi
-
-# 1b-2. Zero-write steady-state Mesa shader cache sync-back (strictly internal Path A, NEVER Live-USB!).
-#       Waits for `p4-rw-ready` + post-warm settle, then atomically copies ONLY newly compiled
-#       shader blobs + `index` from RW tmpfs `/tmp/mesa-shader-cache` -> `p4:/mzd-boot/persist/shaders`.
-#       Steady-state warm boots where all shaders hit perform LITERALLY 0 eMMC writes!
-if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]; then
-    (
-        if wait_for_p4_rw_ready /run/mzd-init/p4-rw-ready 800; then
-            sleep 8
-            if is_p3_persist_mounted_rw /mnt/p3-persist /proc/mounts "$MZD_PATH_A_DEV"; then
-                sync_mesa_shader_cache_to_persist /tmp/mesa-shader-cache /mnt/p3-persist/mzd-boot/persist/shaders || true
-            fi
-            sleep 30
-            if is_p3_persist_mounted_rw /mnt/p3-persist /proc/mounts "$MZD_PATH_A_DEV"; then
-                sync_mesa_shader_cache_to_persist /tmp/mesa-shader-cache /mnt/p3-persist/mzd-boot/persist/shaders || true
-            fi
-        fi
-    ) &
-fi
-
-# 1c. Deferred non-critical bring-up (debugfs, I2C RTC hwclock) strictly AFTER reveal release!
-(
-    mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
-    if [ -c /dev/rtc0 ] && command -v hwclock >/dev/null 2>&1; then
-        run_low_prio hwclock -s -u 2>/dev/null || run_low_prio hwclock -s 2>/dev/null || true
-        now_epoch=$(date +%s 2>/dev/null || echo 0)
-        case "$now_epoch" in
-            [0-9]*)
-                if [ "$now_epoch" -ge 1577836800 ]; then
-                    echo "RTC_SYNC_OK: epoch=$now_epoch"
-                fi
-                ;;
-        esac
-    fi
-) &
-
-# 1d. Immediate async Path A (`mmcblk0p4` or legacy `mmcblk0p3`) healthy-boot settle (~20 ms once
-#     `/run/mzd/healthy` is up, independent of USB discovery and wireless bring-up so short
-#     USB-less drives always settle `boot_attempts = 0`!).
-path_a_settle_spawned=0
-if [ "$MZD_LIVE_USB_BOOT" != "1" ] && { is_path_a_p3_booted /run/mzd-boot || [ -n "$MZD_PATH_A_DEV" ]; }; then
-    if [ -x "$INIT_DIR/settle-boot.sh" ] && [ ! -L "$INIT_DIR/settle-boot.sh" ]; then
-        run_low_prio "$INIT_DIR/settle-boot.sh" "" >/tmp/boot-settle.log 2>&1 &
-        path_a_settle_spawned=1
-    fi
-fi
-
-# 2. Unpack & scrub pre-staged Stage-1 RAM vault (0x37ff2000) if handed off by carrier
+# 2. Unpack & scrub pre-staged Stage-1 RAM vault (0x37ff2000) if handed off by carrier (0 ms no-op on Path A).
 if [ "$MZD_VAULT_PRESTAGED" -eq 0 ] && [ -x /bin/mzd-carrier ] && [ -c /dev/mem ]; then
     vault_out=$(/bin/mzd-carrier vault-unpack --phys 0x37ff2000 --scrub --run-dir /run/mzd-init 2>/tmp/vault-unpack.log || true)
     case "$vault_out" in
@@ -432,19 +399,24 @@ if [ "$MZD_VAULT_PRESTAGED" -eq 0 ] && [ -x /bin/mzd-carrier ] && [ -c /dev/mem 
     fi
 fi
 
-# 3. Parallel IRQ affinity, VPU daemon, D-Bus, ALSA & backup camera (strictly post Frame-1 gate!)
-apply_irq_affinity &
-
-launch_vpu
+# 3. Mount debugfs (in-RAM pseudo-FS, <0.5 ms, strictly after `guest_warmed` so `wlcore/sleep_auth`
+#    is always writable before `hostapd` starts!) and launch RO radio/D-Bus bring-up IMMEDIATELY
+#    BEFORE staggered `p4 remount,rw`!
+#    `dbus-daemon`, `hostapd` + `udhcpd` (single WL1285Q firmware boot on saved/default Ch 11), and
+#    `mzd-carrier bt-addr` (TI UART4 `.bts` firmware) are 100% READ-ONLY (~1.5 MiB total); starting
+#    them first lets them fault into RAM in <100 ms and run their ~300-750 ms UART4 + SDIO hardware
+#    firmware uploads IN PARALLEL with Toshiba MMC04G's ~1.06 s cold-write FTL stall during `p4`
+#    `remount,rw` (staggered 150 ms below), saving ~1.4 s while keeping `wait_for_p4_rw_ready`
+#    strictly before `bluetoothd` and `cprxd` (zero `-EROFS` risk)!
+mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
 launch_dbus
-launch_alsa_and_camera &
 
 # 4. Parallel Wireless AP + BlueZ + CarPlay Bring-Up (ZERO /dev/sda2 wait!)
-#    Default path runs a fast 2.4 GHz quiet-channel scan BEFORE persist-ready wait (overlapped
-#    with USB/vault bring-up) preferring Ch 11 -> Ch 1 -> Ch 6 so iPhones never land on Apple's
-#    mandatory 2.4 GHz AWDL social channel (Ch 6). Fixed-channel opt-out (`mzd.wifi_auto_channel=0`)
-#    defaults to Ch 11 (or explicit `mzd.wifi_channel=1|6|11`).
-# 4a. Wi-Fi AP bring-up (default Ch 11 -> 1 -> 6 quiet-channel scan, fallback Ch 11) + udhcpd
+#    Default path (`MZD_WIFI_AUTO_CHANNEL=0`) launches `hostapd` directly on the persisted/default
+#    channel (Ch 11 off Apple 2.4 GHz AWDL social Ch 6) with ONE single WL1285Q firmware upload
+#    (~750 ms vs ~3.2 s double-boot scan). Explicit opt-in quiet-channel scan (`mzd.wifi_auto_channel=1`)
+#    scans 2.4 GHz before persist-ready wait preferring Ch 11 -> Ch 1 -> Ch 6.
+# 4a. Wi-Fi AP bring-up (persisted/default Ch 11, opt-in quiet-channel scan) + udhcpd
 (
     i=0
     while [ "$i" -lt 500 ]; do
@@ -453,17 +425,18 @@ launch_alsa_and_camera &
         i=$((i + 1))
     done
     if [ -d /sys/class/net/wlan0 ]; then
-        # Warm Fast-Connect (#3 / #26 AC #4): disable IPv6 DAD strictly on isolated local CarPlay AP
-        # wlan0 BEFORE bringing the link UP so fe80:: is non-tentative in <1 ms (saves 1.0-1.5 s!).
+        # Warm Fast-Connect (#3 / #26 AC #4): disable IPv6 DAD (`dad_transmits=0` et al.) strictly
+        # on isolated local CarPlay AP wlan0 BEFORE bringing the link UP so fe80:: transitions
+        # non-tentative in <1 ms (instant IPv6 mDNS at t+0 ms!).
         configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
 
         WIFI_CH="11"
         case "${MZD_WIFI_CHANNEL:-11}" in
             1|6|11) WIFI_CH="$MZD_WIFI_CHANNEL" ;;
         esac
-        WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=${WIFI_CH} mode=fixed_default elapsed_ms=0"
+        WIFI_AUTO_LINE="WIFI_AUTO_CHANNEL: selected=${WIFI_CH} mode=${MZD_WIFI_CHANNEL_MODE:-fixed_default} elapsed_ms=0"
         if [ "$MZD_WIFI_AUTO_CHANNEL" = "1" ]; then
-            # Default 2.4 GHz pre-hostapd quiet-channel scan (overlaps persist-ready wait, prefers 11 -> 1 -> 6).
+            # Opt-in 2.4 GHz pre-hostapd quiet-channel scan (overlaps persist-ready wait, prefers 11 -> 1 -> 6).
             scan_t0=$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0)
             if [ -x /usr/bin/iw ]; then
                 /usr/bin/iw dev wlan0 set type managed 2>/dev/null || true
@@ -644,12 +617,14 @@ HEOF
                 for p in /sys/kernel/debug/ieee80211/phy*/wlcore/sleep_auth; do
                     [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true
                 done
-                # Re-assert wlan0 IPv6 nodad strictly before hostapd raises wlan0 IFF_UP!
+                # Re-assert wlan0 IPv6 nodad (`dad_transmits=0`) strictly before hostapd raises wlan0 IFF_UP!
                 configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0
+                # Run hostapd at normal nice 0 (matching cprxd; mzd-guest stays nice -5) so WPA2 4-way
+                # handshakes never starve behind nice +10 batch jobs.
                 if [ "$MZD_VERBOSE" = "1" ]; then
-                    run_low_prio /usr/sbin/hostapd -B -t /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+                    /usr/sbin/hostapd -B -t /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
                 else
-                    run_low_prio /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
+                    /usr/sbin/hostapd -B /tmp/hostapd.conf >/tmp/hostapd.log 2>&1 || true
                 fi
             fi
             ip addr replace 192.168.100.1/24 dev wlan0 2>/dev/null || ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
@@ -697,6 +672,7 @@ HEOF
     # Cold-boot / Option A2 deterministic BD_ADDR (#41 / #42 P0 / #47 / #50):
     # Native mzd-carrier bt-addr handles absent hci0, HCI_UNCONFIGURED serdev,
     # and HCI_AUTO_OFF so WL1285Q adopts Mazda's paired BD_ADDR BEFORE bluetoothd starts.
+    # Runs RO before staggered `p4 remount,rw` so TI UART4 `.bts` firmware upload overlaps with eMMC FTL!
     sync_bt_public_addr /var/lib/bluetooth /sys/class/net/wlan0/address
 
     # Ensure Path A ext4 persistence (`/var/lib/bluetooth` + `/var/lib/greenlight/carplay`) is
@@ -714,13 +690,75 @@ HEOF
                 i=$((i + 1))
             done
         fi
-        run_low_prio /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
+        # Run bluetoothd at normal nice 0 (matching cprxd; mzd-guest stays nice -5) so BT iAP2
+        # auth and post-creds ACL detach never starve behind nice +10 batch jobs.
+        /usr/libexec/bluetooth/bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
         boot_stage "bt_ready"
     fi
 
     # Launch declarative opt-in sidecar services staged by composable `mzd-pack` layers
     launch_mzd_services
 ) &
+
+# 4c. Staggered background `p4` RO -> RW promotion (`150 ms` delay after RO radio bring-up above!):
+#     Lets `dbus-daemon`, `hostapd` + `wl128x-fw-5-sr.bin`, and `mzd-carrier bt-addr` + TI `.bts`
+#     fault their ~1.5 MiB RO binaries/firmware into RAM and start UART4/SDIO firmware uploads
+#     BEFORE Toshiba MMC04G's ~1.06 s cold first-write FTL stall locks `mmcblk0p4`, overlapping
+#     both hardware radio boots 100% inside the `remount,rw` window while `/` stays `MNT_READONLY`!
+if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "${MZD_P3_PERSIST_DEFERRED_RW:-0}" -eq 1 ]; then
+    promote_p3_persist_rw_async "$MZD_PATH_A_DEV" /mnt/p3-persist /run/mzd-init \
+        /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/mzd /var/cache/mesa-shader-cache \
+        /proc/mounts 150000 &
+fi
+
+# 4d. Zero-write steady-state Mesa shader cache sync-back (strictly internal Path A, NEVER Live-USB!).
+#     Waits for `p4-rw-ready` + post-warm settle, then atomically copies ONLY newly compiled
+#     shader blobs + `index` from RW tmpfs `/tmp/mesa-shader-cache` -> `p4:/mzd-boot/persist/shaders`.
+#     Steady-state warm boots where all shaders hit perform LITERALLY 0 eMMC writes!
+if [ "$MZD_P3_PERSIST_ACTIVE" -eq 1 ] && [ "$MZD_LIVE_USB_BOOT" != "1" ]; then
+    (
+        if wait_for_p4_rw_ready /run/mzd-init/p4-rw-ready 800; then
+            sleep 8
+            if is_p3_persist_mounted_rw /mnt/p3-persist /proc/mounts "$MZD_PATH_A_DEV"; then
+                sync_mesa_shader_cache_to_persist /tmp/mesa-shader-cache /mnt/p3-persist/mzd-boot/persist/shaders || true
+            fi
+            sleep 30
+            if is_p3_persist_mounted_rw /mnt/p3-persist /proc/mounts "$MZD_PATH_A_DEV"; then
+                sync_mesa_shader_cache_to_persist /tmp/mesa-shader-cache /mnt/p3-persist/mzd-boot/persist/shaders || true
+            fi
+        fi
+    ) &
+fi
+
+# 4e. Deferred non-critical bring-up (I2C RTC hwclock) strictly AFTER reveal release!
+(
+    if [ -c /dev/rtc0 ] && command -v hwclock >/dev/null 2>&1; then
+        run_low_prio hwclock -s -u 2>/dev/null || run_low_prio hwclock -s 2>/dev/null || true
+        now_epoch=$(date +%s 2>/dev/null || echo 0)
+        case "$now_epoch" in
+            [0-9]*)
+                if [ "$now_epoch" -ge 1577836800 ]; then
+                    echo "RTC_SYNC_OK: epoch=$now_epoch"
+                fi
+                ;;
+        esac
+    fi
+) &
+
+# 4f. Immediate async Path A (`mmcblk0p4`) healthy-boot settle (~20 ms once `/run/mzd/healthy` is up,
+#     independent of USB discovery and wireless bring-up so short USB-less drives always settle!).
+path_a_settle_spawned=0
+if [ "$MZD_LIVE_USB_BOOT" != "1" ] && { is_path_a_p3_booted /run/mzd-boot || [ -n "$MZD_PATH_A_DEV" ]; }; then
+    if [ -x "$INIT_DIR/settle-boot.sh" ] && [ ! -L "$INIT_DIR/settle-boot.sh" ]; then
+        run_low_prio "$INIT_DIR/settle-boot.sh" "" >/tmp/boot-settle.log 2>&1 &
+        path_a_settle_spawned=1
+    fi
+fi
+
+# 4g. Parallel IRQ affinity, VPU daemon (`nice +10` prewarm), ALSA & backup camera (post-warmed!)
+apply_irq_affinity &
+launch_vpu
+launch_alsa_and_camera &
 
 # 5. Background Live-USB Storage, Persistent Data, Settle, Auto-Diag & Opt-In Bench
 (

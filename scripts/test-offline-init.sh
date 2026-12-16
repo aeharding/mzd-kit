@@ -1681,30 +1681,34 @@ else
     fail "Walk-Up #3 Wi-Fi Fix: /init missing Ch 11 default, scan guard, LAA BMAC, nodad ordering, or static_lease udhcpd wiring (scan=${SCAN_LINE}, persist=${PERSIST_WAIT_LINE}, nodad=${NODAD_LINE}, up=${WLAN_UP_LINE}, hostapd=${HOSTAPD_LINE})"
 fi
 
-# 18c-2: parse_cmdline defaults quiet-channel auto-scan ON + Ch 11 fallback, and validates overrides fail-closed
+# 18c-2: parse_cmdline defaults fast single-fw boot (MZD_WIFI_AUTO_CHANNEL=0) + Ch 11 off AWDL Ch 6,
+#        supports opt-in mzd.wifi_auto_channel=1, tracks explicit channel override, and fails closed
 W2_CMD_DEF="${TMP_ROOT}/w2-cmdline-default"
 printf 'console=ttymxc1,115200 root=/dev/ram0\n' > "$W2_CMD_DEF"
 parse_cmdline "$W2_CMD_DEF"
-assert_eq "$MZD_WIFI_CHANNEL" "11" "Walk-Up #3 Wi-Fi Fix: default MZD_WIFI_CHANNEL is 11 (off AWDL Ch 6)"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Walk-Up #3 Wi-Fi Fix: default MZD_WIFI_AUTO_CHANNEL is 1 (quiet-channel scan ON)"
+assert_eq "$MZD_WIFI_CHANNEL" "11" "Wave 12 Wi-Fi Fix: default MZD_WIFI_CHANNEL is 11 (off AWDL Ch 6)"
+assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "0" "Wave 12 Wi-Fi Fix: default MZD_WIFI_CHANNEL_EXPLICIT is 0"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Wave 12 Wi-Fi Fix: default MZD_WIFI_AUTO_CHANNEL is 0 (no cold-boot double fw scan)"
 
 W2_CMD_OPT="${TMP_ROOT}/w2-cmdline-opt"
-printf 'console=ttymxc1 greenlight.wifi_channel=6 greenlight.wifi_auto_channel=0\n' > "$W2_CMD_OPT"
+printf 'console=ttymxc1 greenlight.wifi_channel=6 greenlight.wifi_auto_channel=1\n' > "$W2_CMD_OPT"
 parse_cmdline "$W2_CMD_OPT"
-assert_eq "$MZD_WIFI_CHANNEL" "6" "Walk-Up #3 Wi-Fi Fix: greenlight.wifi_channel=6 compat override accepted"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Walk-Up #3 Wi-Fi Fix: greenlight.wifi_auto_channel=0 compat opt-out accepted"
+assert_eq "$MZD_WIFI_CHANNEL" "6" "Wave 12 Wi-Fi Fix: greenlight.wifi_channel=6 compat override accepted"
+assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "1" "Wave 12 Wi-Fi Fix: explicit wifi_channel marks MZD_WIFI_CHANNEL_EXPLICIT=1"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Wave 12 Wi-Fi Fix: greenlight.wifi_auto_channel=1 opt-in scan accepted"
 
 W2_CMD_ENV="${TMP_ROOT}/w2-cmdline-env"
-printf 'MZD_WIFI_CHANNEL=1 MZD_WIFI_AUTO_CHANNEL=0\n' > "$W2_CMD_ENV"
+printf 'MZD_WIFI_CHANNEL=1 MZD_WIFI_AUTO_CHANNEL=1\n' > "$W2_CMD_ENV"
 parse_cmdline "$W2_CMD_ENV"
-assert_eq "$MZD_WIFI_CHANNEL" "1" "Walk-Up #3 Wi-Fi Fix: MZD_WIFI_CHANNEL=1 token accepted"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Walk-Up #3 Wi-Fi Fix: MZD_WIFI_AUTO_CHANNEL=0 opt-out accepted"
+assert_eq "$MZD_WIFI_CHANNEL" "1" "Wave 12 Wi-Fi Fix: MZD_WIFI_CHANNEL=1 token accepted"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Wave 12 Wi-Fi Fix: MZD_WIFI_AUTO_CHANNEL=1 opt-in accepted"
 
 W2_CMD_BAD="${TMP_ROOT}/w2-cmdline-bad"
 printf 'mzd.wifi_channel=3 mzd.wifi_auto_channel=yes\n' > "$W2_CMD_BAD"
 parse_cmdline "$W2_CMD_BAD"
-assert_eq "$MZD_WIFI_CHANNEL" "11" "Walk-Up #3 Wi-Fi Fix: invalid non-1/6/11 channel fails closed to Ch 11"
-assert_eq "$MZD_WIFI_AUTO_CHANNEL" "1" "Walk-Up #3 Wi-Fi Fix: non-0/1 wifi_auto_channel fails closed to default 1"
+assert_eq "$MZD_WIFI_CHANNEL" "11" "Wave 12 Wi-Fi Fix: invalid non-1/6/11 channel fails closed to Ch 11"
+assert_eq "$MZD_WIFI_CHANNEL_EXPLICIT" "0" "Wave 12 Wi-Fi Fix: invalid wifi_channel leaves MZD_WIFI_CHANNEL_EXPLICIT=0"
+assert_eq "$MZD_WIFI_AUTO_CHANNEL" "0" "Wave 12 Wi-Fi Fix: non-0/1 wifi_auto_channel fails closed to default 0"
 
 # 18c-3: configure_wlan0_ipv6_nodad writes 0 strictly to all 5 wlan0 IPv6 DAD knobs
 W2_IPV6_DIR="${TMP_ROOT}/w2-ipv6-wlan0"
@@ -4861,7 +4865,8 @@ else
 fi
 
 # 21h-4: run_low_prio works with & without nice, /init wires tmpfs cache staging/sync-back,
-#        1,100 ms /run/mzd/guest-warmed gate, and run_low_prio strictly on background daemons (NEVER mzd-cam or launch_mzd_services!)
+#        1,100 ms /run/mzd/guest-warmed gate, and run_low_prio strictly on batch jobs
+#        (keeping dbus-daemon, hostapd, bluetoothd, mzd-cam & sidecars at normal nice 0!)
 W8_PRIO_OK=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_low_prio echo low-prio-ok" 2>&1)
 W8_PRIO_NONICE=$(/bin/sh -c "PATH=/nonexistent; . '${INIT_DIR}/lib-runtime.sh'; run_low_prio /bin/echo fallback-ok" 2>&1)
 if [ "$W8_PRIO_OK" = "low-prio-ok" ] \
@@ -4870,14 +4875,15 @@ if [ "$W8_PRIO_OK" = "low-prio-ok" ] \
     && grep -Fq 'sync_mesa_shader_cache_to_persist /tmp/mesa-shader-cache /mnt/p3-persist/mzd-boot/persist/shaders' "${INIT_DIR}/init" \
     && grep -Fq 'wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 1100000 /run/mzd/guest-warmed' "${INIT_DIR}/init" \
     && grep -Fq 'run_low_prio "$INIT_DIR/supervise.sh" mzd-vpu' "${INIT_DIR}/init" \
-    && grep -Fq 'run_low_prio /usr/sbin/hostapd' "${INIT_DIR}/init" \
-    && grep -Fq 'run_low_prio /usr/libexec/bluetooth/bluetoothd' "${INIT_DIR}/init" \
     && grep -Fq 'run_low_prio "$INIT_DIR/drive-diag.sh" --auto-scan' "${INIT_DIR}/init" \
+    && ! grep -Fq 'run_low_prio /usr/bin/dbus-daemon' "${INIT_DIR}/init" \
+    && ! grep -Fq 'run_low_prio /usr/sbin/hostapd' "${INIT_DIR}/init" \
+    && ! grep -Fq 'run_low_prio /usr/libexec/bluetooth/bluetoothd' "${INIT_DIR}/init" \
     && ! grep -Fq 'run_low_prio "$INIT_DIR/supervise.sh" mzd-cam' "${INIT_DIR}/init" \
     && ! grep -Fq 'run_low_prio "$svc_hook"' "${INIT_DIR}/init"; then
-    pass "Wave 8/10 /init wiring (21h-4): tmpfs Mesa staging/sync-back, /run/mzd/guest-warmed gate, and safe run_low_prio (incl. drive-diag, keeping mzd-cam & sidecars at normal priority) verified"
+    pass "Wave 8/10/12 /init wiring (21h-4): tmpfs Mesa staging/sync-back, /run/mzd/guest-warmed gate, and safe run_low_prio (batch jobs only; dbus/hostapd/bluetoothd/mzd-cam/sidecars at nice 0) verified"
 else
-    fail "Wave 8/10 /init wiring (21h-4): failed (prio='${W8_PRIO_OK}' nonice='${W8_PRIO_NONICE}')"
+    fail "Wave 8/10/12 /init wiring (21h-4): failed (prio='${W8_PRIO_OK}' nonice='${W8_PRIO_NONICE}')"
 fi
 
 # 21h-5: Wave 8B cold-boot perfection regressions:
@@ -5153,6 +5159,113 @@ if grep -Fq 'pub const MIN_SAFE_BATTERY_MV: u16 = 11_000;' "${REPO_DIR}/sdk/crat
     pass "Wave 9A battery floor SSOT (21i): MIN_SAFE_BATTERY_MV = 11_000 mV locked across protocol, mzd.h, mzdd-core, mzd-vm, mzd-boot-layout, and mzd-oem-prompt.sh"
 else
     fail "Wave 9A battery floor SSOT (21i): MIN_SAFE_BATTERY_MV drift detected!"
+fi
+
+# 21k-1 (Wave 12 Fix 1): Parallel `mzdd` + single-pass `stage_mesa_shader_cache_tmpfs`:
+#   - `/init` spawns `mzdd` BEFORE `stage_mesa_shader_cache_tmpfs`, which finishes strictly BEFORE `mzd-guest`!
+#   - `stage_mesa_shader_cache_tmpfs` uses a single `find -exec stat` pass (zero redundant `find ! -type d ! -type f`),
+#     and STILL rejects BOTH symlinks and FIFOs (special files) fail-closed!
+W12_DIR="${TMP_ROOT}/w12-speedup"
+mkdir -p "${W12_DIR}/fifo-src/mesa_shader_cache" "${W12_DIR}/fifo-dst"
+mkfifo "${W12_DIR}/fifo-src/mesa_shader_cache/evil-pipe"
+W12_FIFO_RC=0
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; stage_mesa_shader_cache_tmpfs '${W12_DIR}/fifo-src' '${W12_DIR}/fifo-dst'" >/dev/null 2>&1 || W12_FIFO_RC=$?
+W12_MZDD_LN=$(grep -n 'boot_stage "mzdd_spawned"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W12_MESA_LN=$(grep -n 'stage_mesa_shader_cache_tmpfs /mnt/p3-persist/mzd-boot/persist/shaders /tmp/mesa-shader-cache' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W12_WAIT_MZDD_LN=$(grep -n '\[ -f /run/mzd/state.shm \] && \[ -S /run/mzd/hal.sock \]' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W12_GUEST_LN=$(grep -n 'boot_stage "mzd_guest_spawned"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+if [ -n "$W12_MZDD_LN" ] && [ -n "$W12_MESA_LN" ] && [ -n "$W12_WAIT_MZDD_LN" ] && [ -n "$W12_GUEST_LN" ] \
+    && [ "$W12_MZDD_LN" -lt "$W12_MESA_LN" ] \
+    && [ "$W12_MESA_LN" -lt "$W12_WAIT_MZDD_LN" ] \
+    && [ "$W12_WAIT_MZDD_LN" -lt "$W12_GUEST_LN" ] \
+    && ! printf '%s\n' "$W8B_STAGE_BODY" | grep -Fq '! -type d ! -type f' \
+    && [ "$W12_FIFO_RC" -ne 0 ] && [ ! -e "${W12_DIR}/fifo-dst/mesa_shader_cache/evil-pipe" ]; then
+    pass "Wave 12 Fix 1 (21k-1): mzdd launches in parallel with single-pass stage_mesa_shader_cache_tmpfs before mzd-guest, rejecting FIFOs/symlinks fail-closed"
+else
+    fail "Wave 12 Fix 1 (21k-1): failed (mzdd=${W12_MZDD_LN} mesa=${W12_MESA_LN} wait=${W12_WAIT_MZDD_LN} guest=${W12_GUEST_LN} fifo_rc=${W12_FIFO_RC})"
+fi
+
+# 21k-2 (Wave 12 Fix 2): RO restore of `p4:/mzd-boot/persist/init/wifi-channel` + cmdline/auto-scan precedence + symlink rejection
+W12_P4="${W12_DIR}/p4-wch"
+mkdir -p "${W12_P4}/mnt/mzd-boot/os" \
+    "${W12_P4}/mnt/mzd-boot/persist/bluetooth" \
+    "${W12_P4}/mnt/mzd-boot/persist/carplay" \
+    "${W12_P4}/mnt/mzd-boot/persist/mzd/system" \
+    "${W12_P4}/mnt/mzd-boot/persist/mzd/guest" \
+    "${W12_P4}/mnt/mzd-boot/persist/shaders" \
+    "${W12_P4}/mnt/mzd-boot/persist/init" \
+    "${W12_P4}/run-boot" "${W12_P4}/run-a" "${W12_P4}/run-b" "${W12_P4}/run-c" "${W12_P4}/run-d" \
+    "${W12_P4}/bt" "${W12_P4}/cp" "${W12_P4}/mzd" "${W12_P4}/sh"
+printf 'schema = 1\nname = "Greenlight"\n' > "${W12_P4}/mnt/mzd-boot/os/meta.toml"
+printf 'target=os\n' > "${W12_P4}/run-boot/p3-booted"
+printf 'StableCarPsk12345678\n' > "${W12_P4}/mnt/mzd-boot/persist/init/wifi-psk"
+printf '1\n' > "${W12_P4}/mnt/mzd-boot/persist/init/wifi-channel"
+
+# (a) Default boot restores persisted Ch 1 into run-init/wifi-channel
+W12_WCH_A_RC=0
+MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/null '${W12_P4}/mnt' '${W12_P4}/run-boot' '${W12_P4}/run-a' '${W12_P4}/bt' '${W12_P4}/cp' '${W12_P4}/mzd' '${W12_P4}/sh'" >/dev/null 2>&1 || W12_WCH_A_RC=$?
+W12_WCH_A=$(cat "${W12_P4}/run-a/wifi-channel" 2>/dev/null || echo "")
+
+# (b) Explicit cmdline override (MZD_WIFI_CHANNEL_EXPLICIT=1) must NOT be clobbered by persisted Ch 1
+printf '6\n' > "${W12_P4}/run-b/wifi-channel"
+MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; MZD_WIFI_CHANNEL=6; MZD_WIFI_CHANNEL_EXPLICIT=1; init_path_a_p3_persistence /dev/null '${W12_P4}/mnt' '${W12_P4}/run-boot' '${W12_P4}/run-b' '${W12_P4}/bt' '${W12_P4}/cp' '${W12_P4}/mzd' '${W12_P4}/sh'" >/dev/null 2>&1
+W12_WCH_B=$(cat "${W12_P4}/run-b/wifi-channel" 2>/dev/null || echo "")
+
+# (c) Opt-in MZD_WIFI_AUTO_CHANNEL=1 must NOT pre-publish persisted Ch 1 before scan completes
+MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; MZD_WIFI_AUTO_CHANNEL=1; init_path_a_p3_persistence /dev/null '${W12_P4}/mnt' '${W12_P4}/run-boot' '${W12_P4}/run-c' '${W12_P4}/bt' '${W12_P4}/cp' '${W12_P4}/mzd' '${W12_P4}/sh'" >/dev/null 2>&1
+W12_WCH_C_EXISTS=0
+[ -e "${W12_P4}/run-c/wifi-channel" ] && W12_WCH_C_EXISTS=1
+
+# (d) Invalid persisted channel '9' ignored; symlinked wifi-channel fails closed!
+printf '9\n' > "${W12_P4}/mnt/mzd-boot/persist/init/wifi-channel"
+MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/null '${W12_P4}/mnt' '${W12_P4}/run-boot' '${W12_P4}/run-d' '${W12_P4}/bt' '${W12_P4}/cp' '${W12_P4}/mzd' '${W12_P4}/sh'" >/dev/null 2>&1
+W12_WCH_D_EXISTS=0
+[ -e "${W12_P4}/run-d/wifi-channel" ] && W12_WCH_D_EXISTS=1
+rm -f "${W12_P4}/mnt/mzd-boot/persist/init/wifi-channel"
+ln -s /etc/hosts "${W12_P4}/mnt/mzd-boot/persist/init/wifi-channel"
+W12_WCH_SYM_RC=0
+MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-runtime.sh'; init_path_a_p3_persistence /dev/null '${W12_P4}/mnt' '${W12_P4}/run-boot' '${W12_P4}/run-d' '${W12_P4}/bt' '${W12_P4}/cp' '${W12_P4}/mzd' '${W12_P4}/sh'" >/dev/null 2>&1 || W12_WCH_SYM_RC=$?
+
+if [ "$W12_WCH_A_RC" -eq 0 ] && [ "$W12_WCH_A" = "1" ] \
+    && [ "$W12_WCH_B" = "6" ] \
+    && [ "$W12_WCH_C_EXISTS" -eq 0 ] \
+    && [ "$W12_WCH_D_EXISTS" -eq 0 ] \
+    && [ "$W12_WCH_SYM_RC" -ne 0 ]; then
+    pass "Wave 12 Fix 2 (21k-2): persisted p4:/mzd-boot/persist/init/wifi-channel restores RO, honors cmdline & auto-scan precedence, ignores invalid channels, and rejects symlinks"
+else
+    fail "Wave 12 Fix 2 (21k-2): failed (a_rc=${W12_WCH_A_RC} a='${W12_WCH_A}' b='${W12_WCH_B}' c_ex=${W12_WCH_C_EXISTS} d_ex=${W12_WCH_D_EXISTS} sym_rc=${W12_WCH_SYM_RC})"
+fi
+
+# 21k-3 (Wave 12 Fixes 3 & 4): RO radio bring-up (`launch_dbus`, `hostapd`, `sync_bt_public_addr`) launches
+#        strictly AFTER `wait_for_guest_first_frame` and BEFORE 150 ms-staggered `promote_p3_persist_rw_async`,
+#        while `wait_for_p4_rw_ready` stays strictly before `bluetoothd` & `launch_mzd_services`!
+W12_DBUS_LN=$(grep -n '^launch_dbus$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W12_HOSTAPD_LN=$(grep -n '/usr/sbin/hostapd -B /tmp/hostapd.conf' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W12_BTADDR_LN=$(grep -n 'sync_bt_public_addr /var/lib/bluetooth' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W12_PROMOTE_LN=$(grep -n 'promote_p3_persist_rw_async' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+if [ -n "$INIT_FRAME1_GATE_LN" ] && [ -n "$W12_DBUS_LN" ] && [ -n "$W12_HOSTAPD_LN" ] \
+    && [ -n "$W12_BTADDR_LN" ] && [ -n "$W12_PROMOTE_LN" ] \
+    && [ "$W12_DBUS_LN" -gt "$INIT_FRAME1_GATE_LN" ] \
+    && [ "$W12_HOSTAPD_LN" -gt "$W12_DBUS_LN" ] \
+    && [ "$W12_BTADDR_LN" -gt "$W12_HOSTAPD_LN" ] \
+    && [ "$W12_PROMOTE_LN" -gt "$W12_BTADDR_LN" ] \
+    && grep -Fq '/proc/mounts 150000 &' "${INIT_DIR}/init" \
+    && grep -Fq 'configure_wlan0_ipv6_nodad /proc/sys/net/ipv6/conf/wlan0' "${INIT_DIR}/init"; then
+    pass "Wave 12 Fixes 3 & 4 (21k-3): RO radio bring-up (dbus/hostapd/bt-addr @ nice 0) spawns before 150 ms-staggered p4 remount,rw while bluetoothd + cprxd stay gated on p4-rw-ready"
+else
+    fail "Wave 12 Fixes 3 & 4 (21k-3): ordering failed (gate=${INIT_FRAME1_GATE_LN} dbus=${W12_DBUS_LN} hostapd=${W12_HOSTAPD_LN} btaddr=${W12_BTADDR_LN} promote=${W12_PROMOTE_LN})"
+fi
+
+# 21k-4 (Wave 12 Fix 5): `mzd_vpu.cpp` eagerly sends CMD_REGISTER_BUFFERS on `MZD_VPU_CLIENT_CONNECTED`
+#        when prewarmed buffers are already exported (`!dmabuf_registered`, Session 2+ fast reconnect!).
+W12_ATTACH_LN=$(grep -n 'MZD_VPU_CLIENT_CONNECTED:' "$W8B_VPU_CPP" | head -n 1 | cut -d: -f1)
+W12_EAGER_REG_LN=$(awk -v s="${W12_ATTACH_LN:-0}" 'NR > s && NR <= s + 20 && /vpu\.register_dmabufs_with_ipc\(ipc\)/ { print NR; exit }' "$W8B_VPU_CPP")
+if [ -n "$W12_ATTACH_LN" ] && [ -n "$W12_EAGER_REG_LN" ] \
+    && grep -Fq 'if (use_vpu && vpu.prewarmed && vpu.cap_streaming && vpu.cap_expbuf_ok &&' "$W8B_VPU_CPP" \
+    && grep -Fq '!vpu.dmabuf_registered && ipc.fd >= 0)' "$W8B_VPU_CPP"; then
+    pass "Wave 12 Fix 5 (21k-4): mzd_vpu.cpp eagerly pushes CMD_REGISTER_BUFFERS on prewarmed Session 2+ client attach before SCREEN_FIRST_IDR"
+else
+    fail "Wave 12 Fix 5 (21k-4): eager register check failed (attach=${W12_ATTACH_LN} eager_reg=${W12_EAGER_REG_LN})"
 fi
 
 echo ""

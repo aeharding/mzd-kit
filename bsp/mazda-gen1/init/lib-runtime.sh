@@ -15,7 +15,8 @@ MZD_TZ_CMDLINE=""
 MZD_BENCH_IP=""
 MZD_BENCH_GW=""
 MZD_WIFI_CHANNEL="11"
-MZD_WIFI_AUTO_CHANNEL=1
+MZD_WIFI_CHANNEL_EXPLICIT=0
+MZD_WIFI_AUTO_CHANNEL=0
 MZD_CAM_VDIC=1
 MZD_ENABLE_MZDD=1
 MZD_CMDLINE_MZDD=""
@@ -128,7 +129,8 @@ parse_cmdline() {
     MZD_BENCH_IP=""
     MZD_BENCH_GW=""
     MZD_WIFI_CHANNEL="11"
-    MZD_WIFI_AUTO_CHANNEL=1
+    MZD_WIFI_CHANNEL_EXPLICIT=0
+    MZD_WIFI_AUTO_CHANNEL=0
     MZD_CAM_VDIC=1
     MZD_ENABLE_MZDD=1
     MZD_CMDLINE_MZDD=""
@@ -163,7 +165,10 @@ parse_cmdline() {
             mzd.wifi_channel=*|greenlight.wifi_channel=*|MZD_WIFI_CHANNEL=*)
                 val="${tok#*=}"
                 case "$val" in
-                    1|6|11) MZD_WIFI_CHANNEL="$val" ;;
+                    1|6|11)
+                        MZD_WIFI_CHANNEL="$val"
+                        MZD_WIFI_CHANNEL_EXPLICIT=1
+                        ;;
                 esac
                 ;;
             mzd.cam_vdic=0|greenlight.cam_vdic=0|MZD_CAM_VDIC=0)
@@ -1025,17 +1030,18 @@ _file_size_bytes() {
     printf '%s' "$_fs_sz" | tr -d ' \t\r\n'
 }
 
-# Enumerate all regular files under <dir> with exact byte sizes (`<bytes> <path>`) using ONE
-# batched `find -exec stat ... {} +` invocation (zero per-file forks; cuts 36-file cold-boot Mesa
-# cache staging on i.MX6Q from ~640 ms to <50 ms). Portable across BusyBox/GNU (`stat -c`) and
-# BSD/macOS (`stat -f`).
+# Enumerate ALL entries under <dir> in ONE single batched `find -exec stat ... {} +` pass
+# (`<mode_str> <bytes> <path>`, e.g. `-rw-r--r-- 1234 /path/file` or `drwxr-xr-x 4096 /path/dir`,
+# zero per-file forks and zero separate symlink-validation `find` walk!).
+# Portable across BusyBox/GNU (`stat -c '%A %s %n'`) and BSD/macOS (`stat -f '%Sp %z %N'`).
+# Callers skip `d*`, account `-*` regular files, and fail closed on any other type (`l*`/`p*`/`s*`/`c*`/`b*`).
 _mesa_cache_stat_files() {
     _mcs_dir="$1"
     _mcs_out="$2"
-    if stat -c '%s' "$_mcs_dir" >/dev/null 2>&1; then
-        find "$_mcs_dir" -type f -exec stat -c '%s %n' {} + > "$_mcs_out" 2>/dev/null
-    elif stat -f '%z' "$_mcs_dir" >/dev/null 2>&1; then
-        find "$_mcs_dir" -type f -exec stat -f '%z %N' {} + > "$_mcs_out" 2>/dev/null
+    if stat -c '%A %s' "$_mcs_dir" >/dev/null 2>&1; then
+        find "$_mcs_dir" -exec stat -c '%A %s %n' {} + > "$_mcs_out" 2>/dev/null
+    elif stat -f '%Sp %z' "$_mcs_dir" >/dev/null 2>&1; then
+        find "$_mcs_dir" -exec stat -f '%Sp %z %N' {} + > "$_mcs_out" 2>/dev/null
     else
         return 1
     fi
@@ -1107,12 +1113,6 @@ stage_mesa_shader_cache_tmpfs() {
         return 1
     fi
 
-    _ms_bad=$(find "$ms_src" ! -type d ! -type f 2>/dev/null | head -n 1)
-    if [ -n "$_ms_bad" ]; then
-        echo "MZD_MESA_CACHE_STAGE_FAIL: refusing symlink or special entry $_ms_bad" >&2
-        return 1
-    fi
-
     _ms_list="${ms_dst}/.stage-list.$$"
     rm -f "$_ms_list" 2>/dev/null || true
     if ! _mesa_cache_stat_files "$ms_src" "$_ms_list"; then
@@ -1127,13 +1127,26 @@ stage_mesa_shader_cache_tmpfs() {
     while IFS= read -r _ms_line; do
         [ -n "$_ms_line" ] || continue
         case "$_ms_line" in
-            *' '*)
-                _ms_sz="${_ms_line%% *}"
-                _ms_f="${_ms_line#* }"
+            d*' '*)
+                continue
+                ;;
+            -*' '*)
+                _ms_rest="${_ms_line#* }"
+                case "$_ms_rest" in
+                    *' '*)
+                        _ms_sz="${_ms_rest%% *}"
+                        _ms_f="${_ms_rest#* }"
+                        ;;
+                    *)
+                        rm -f "$_ms_list" 2>/dev/null || true
+                        echo "MZD_MESA_CACHE_STAGE_FAIL: malformed stat line in $ms_src" >&2
+                        return 1
+                        ;;
+                esac
                 ;;
             *)
                 rm -f "$_ms_list" 2>/dev/null || true
-                echo "MZD_MESA_CACHE_STAGE_FAIL: malformed stat line in $ms_src" >&2
+                echo "MZD_MESA_CACHE_STAGE_FAIL: refusing symlink or special entry ${_ms_line}" >&2
                 return 1
                 ;;
         esac
@@ -1200,11 +1213,6 @@ sync_mesa_shader_cache_to_persist() {
         return 1
     fi
 
-    _ms_bad=$(find "$ms_src" ! -type d ! -type f 2>/dev/null | head -n 1)
-    if [ -n "$_ms_bad" ]; then
-        echo "MZD_MESA_CACHE_SYNC_FAIL: refusing symlink or special entry in source $_ms_bad" >&2
-        return 1
-    fi
     _ms_bad_dst=$(find "$ms_dst" ! -type d ! -type f 2>/dev/null | head -n 1)
     if [ -n "$_ms_bad_dst" ]; then
         echo "MZD_MESA_CACHE_SYNC_FAIL: refusing symlink or special entry in persist $_ms_bad_dst" >&2
@@ -1227,13 +1235,26 @@ sync_mesa_shader_cache_to_persist() {
     while IFS= read -r _ms_line; do
         [ -n "$_ms_line" ] || continue
         case "$_ms_line" in
-            *' '*)
-                _ms_sz="${_ms_line%% *}"
-                _ms_f="${_ms_line#* }"
+            d*' '*)
+                continue
+                ;;
+            -*' '*)
+                _ms_rest="${_ms_line#* }"
+                case "$_ms_rest" in
+                    *' '*)
+                        _ms_sz="${_ms_rest%% *}"
+                        _ms_f="${_ms_rest#* }"
+                        ;;
+                    *)
+                        rm -f "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
+                        echo "MZD_MESA_CACHE_SYNC_FAIL: malformed stat line in $ms_src" >&2
+                        return 1
+                        ;;
+                esac
                 ;;
             *)
                 rm -f "$_ms_list" "$_ms_idx_list" 2>/dev/null || true
-                echo "MZD_MESA_CACHE_SYNC_FAIL: malformed stat line in $ms_src" >&2
+                echo "MZD_MESA_CACHE_SYNC_FAIL: refusing symlink or special entry in source ${_ms_line}" >&2
                 return 1
                 ;;
         esac
@@ -1651,6 +1672,7 @@ init_path_a_p3_persistence() {
     p3p_init_src="${p3p_root}/init"
     p3p_psk_persist="${p3p_init_src}/wifi-psk"
     p3p_tz_persist="${p3p_init_src}/timezone"
+    p3p_wch_persist="${p3p_init_src}/wifi-channel"
 
     # Pre-check symlink/type safety and determine whether early RW writes are required (e.g.
     # Boot #1 creating persist dirs or generating permanent Wi-Fi PSK).
@@ -1667,7 +1689,8 @@ init_path_a_p3_persistence() {
         fi
     done
     if [ -L "$p3p_psk_persist" ] || [ -d "$p3p_psk_persist" ] \
-        || [ -L "$p3p_tz_persist" ] || [ -d "$p3p_tz_persist" ]; then
+        || [ -L "$p3p_tz_persist" ] || [ -d "$p3p_tz_persist" ] \
+        || [ -L "$p3p_wch_persist" ] || [ -d "$p3p_wch_persist" ]; then
         echo "MZD_P3_PERSIST_FAIL: refusing symlink or directory metadata under $p3p_root" >&2
         _p3_persist_unwind "$p3p_mnt" "$p3p_mounted" "$p3p_bt_dst" 0 "$p3p_cp_dst" 0 "$p3p_mzd_dst" 0 "$p3p_sh_dst" 0
         return 1
@@ -1786,6 +1809,20 @@ init_path_a_p3_persistence() {
         if validate_posix_tz "$p3p_tz_val"; then
             _p3_write_file_atomic "${p3p_run_init}/timezone" "$p3p_tz_val" 022 || true
         fi
+    fi
+
+    # Restore persisted 2.4 GHz Wi-Fi AP channel (`1`/`6`/`11`, RO read, 0 eMMC writes) if present,
+    # unless an explicit cmdline channel override or opt-in auto-scan (`mzd.wifi_auto_channel=1`)
+    # is active. Avoids cold-boot `iw dev wlan0 scan` double-firmware-boot (~2.3 s) while preserving
+    # explicit per-car channel preference (default Ch 11 off Apple AWDL Ch 6).
+    if [ "${MZD_WIFI_AUTO_CHANNEL:-0}" != "1" ] && [ "${MZD_WIFI_CHANNEL_EXPLICIT:-0}" != "1" ] \
+        && [ -f "$p3p_wch_persist" ] && [ ! -L "$p3p_wch_persist" ] && [ -r "$p3p_wch_persist" ]; then
+        p3p_wch_val=$(head -n 1 "$p3p_wch_persist" 2>/dev/null | tr -d '\r\n ')
+        case "$p3p_wch_val" in
+            1|6|11)
+                _p3_write_file_atomic "${p3p_run_init}/wifi-channel" "$p3p_wch_val" 022 || true
+                ;;
+        esac
     fi
 
     # Skip blocking whole-FS `sync` on clean steady-state boots (`migrated=0`, `wifi_psk=restored`,
