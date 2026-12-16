@@ -2358,8 +2358,11 @@ if end == -1:
 applets = set(data[start + 1:end].decode("ascii", "replace").split("\x00"))
 has_nice = "nice" in applets
 has_renice = "renice" in applets
+has_dumpleases = "dumpleases" in applets
 if not has_nice and not has_renice:
     raise SystemExit("ERROR: initramfs busybox compiles neither nice nor renice applet for run_low_prio")
+if not has_dumpleases:
+    raise SystemExit("ERROR: initramfs busybox omits dumpleases applet required by udhcpd-lease-sync.sh")
 if has_nice:
     dst = os.path.join(bin_dir, "nice")
     if os.path.lexists(dst):

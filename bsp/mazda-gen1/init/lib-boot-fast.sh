@@ -1277,6 +1277,142 @@ discover_imx_drm_node() {
     return 1
 }
 
+# Atomically acquire a directory-based lock with PID tracking & stale-lock recovery.
+# Used to serialize all brief RW mounts of MZD_BOOT_DEV (settle-boot.sh <-> drive-diag.sh)
+# and concurrent PSK initialization across init subshells.
+# Usage: acquire_cmuboot_rw_lock <lock_dir> [max_wait_ds]
+acquire_cmuboot_rw_lock() {
+    lk_dir="${1:-${MZD_CMUBOOT_LOCK_DIR:-/run/mzd-init/cmuboot-rw.lock}}"
+    lk_wait="${2:-50}"
+    case "$lk_wait" in
+        ''|*[!0-9]*) lk_wait=50 ;;
+    esac
+    mkdir -p "$(dirname "$lk_dir")" 2>/dev/null || true
+    lk_reclaim="${lk_dir}.reclaim"
+    lk_i=0
+    lk_dead_pid=""
+    lk_dead_ticks=0
+    lk_nopid_ticks=0
+    while [ "$lk_i" -lt "$lk_wait" ]; do
+        if mkdir "$lk_dir" 2>/dev/null; then
+            # Double-guard with POSIX shell noclobber (kernel O_CREAT|O_EXCL in builtin) so
+            # non-atomic external `mkdir` implementations (e.g. uutils-coreutils 0.10.0 on
+            # Ubuntu 26.04, which can return 0 to multiple racing callers) can NEVER grant
+            # the lock to two concurrent processes!
+            if ( set -C; umask 077; printf '%s\n' "$$" > "$lk_dir/.owner" ) 2>/dev/null; then
+                # Publish PID atomically via temp file + rename so contenders never see a 0-byte pid file.
+                ( umask 077 && printf '%s\n' "$$" > "$lk_dir/.pid.$$" && mv -f "$lk_dir/.pid.$$" "$lk_dir/pid" ) 2>/dev/null || true
+                return 0
+            fi
+        fi
+        # Stale lock check: require consecutive observations of the SAME dead PID (or prolonged missing
+        # pid) AND serialize reclamation via an atomic O_CREAT|O_EXCL reclaim token so a contender can
+        # never destroy a freshly-acquired live holder's lock under multi-contender scheduling races.
+        lk_pid=""
+        if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
+            lk_pid=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
+        fi
+        case "$lk_pid" in
+            ''|*[!0-9]*)
+                lk_dead_pid=""
+                lk_dead_ticks=0
+                if [ -d "$lk_dir" ]; then
+                    lk_nopid_ticks=$((lk_nopid_ticks + 1))
+                    if [ "$lk_nopid_ticks" -ge 15 ]; then
+                        # Orphaned empty/corrupt lock dir left by hard kill before pid file write
+                        if ( set -C; umask 077; printf '%s\n' "$$" > "$lk_reclaim" ) 2>/dev/null; then
+                            lk_pid_now=""
+                            if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
+                                lk_pid_now=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
+                            fi
+                            case "$lk_pid_now" in
+                                ''|*[!0-9]*)
+                                    lk_stale="${lk_dir}.stale.$$"
+                                    rm -rf "$lk_stale" 2>/dev/null || true
+                                    if mv "$lk_dir" "$lk_stale" 2>/dev/null; then
+                                        rm -rf "$lk_stale" 2>/dev/null || true
+                                    fi
+                                    ;;
+                            esac
+                            rm -f "$lk_reclaim" 2>/dev/null || true
+                        fi
+                        lk_nopid_ticks=0
+                        lk_i=$((lk_i + 1))
+                        continue
+                    fi
+                else
+                    lk_nopid_ticks=0
+                    lk_i=$((lk_i + 1))
+                    continue
+                fi
+                ;;
+            *)
+                lk_nopid_ticks=0
+                if ! kill -0 "$lk_pid" 2>/dev/null; then
+                    if [ "$lk_pid" = "$lk_dead_pid" ]; then
+                        lk_dead_ticks=$((lk_dead_ticks + 1))
+                    else
+                        lk_dead_pid="$lk_pid"
+                        lk_dead_ticks=1
+                    fi
+                    if [ "$lk_dead_ticks" -ge 2 ]; then
+                        if ( set -C; umask 077; printf '%s\n' "$$" > "$lk_reclaim" ) 2>/dev/null; then
+                            lk_pid_now=""
+                            if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
+                                lk_pid_now=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
+                            fi
+                            if [ "$lk_pid_now" = "$lk_pid" ] && ! kill -0 "$lk_pid" 2>/dev/null; then
+                                lk_stale="${lk_dir}.stale.$$"
+                                rm -rf "$lk_stale" 2>/dev/null || true
+                                if mv "$lk_dir" "$lk_stale" 2>/dev/null; then
+                                    rm -rf "$lk_stale" 2>/dev/null || true
+                                fi
+                            fi
+                            rm -f "$lk_reclaim" 2>/dev/null || true
+                        fi
+                        lk_dead_pid=""
+                        lk_dead_ticks=0
+                        lk_i=$((lk_i + 1))
+                        continue
+                    fi
+                else
+                    lk_dead_pid=""
+                    lk_dead_ticks=0
+                fi
+                ;;
+        esac
+        usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1
+        lk_i=$((lk_i + 1))
+    done
+    return 1
+}
+
+# Release an acquired cmuboot RW lock directory (only if proven owned by current PID).
+release_cmuboot_rw_lock() {
+    lk_dir="${1:-${MZD_CMUBOOT_LOCK_DIR:-/run/mzd-init/cmuboot-rw.lock}}"
+    [ -d "$lk_dir" ] || return 0
+    lk_owned=0
+    if [ -f "$lk_dir/.owner" ] && [ ! -L "$lk_dir/.owner" ]; then
+        lk_owner=$(head -n 1 "$lk_dir/.owner" 2>/dev/null | tr -d '\r\n ')
+        [ "$lk_owner" = "$$" ] || return 0
+        lk_owned=1
+    fi
+    if [ -f "$lk_dir/pid" ] && [ ! -L "$lk_dir/pid" ]; then
+        lk_pid=$(head -n 1 "$lk_dir/pid" 2>/dev/null | tr -d '\r\n ')
+        [ "$lk_pid" = "$$" ] || return 0
+        lk_owned=1
+    fi
+    [ "$lk_owned" -eq 1 ] || return 0
+    # Atomically move lock dir aside before recursive delete so contenders never observe a half-deleted dir.
+    # Never fall back to a blind `rm -rf "$lk_dir"` if `mv` loses a race against another remover/acquirer!
+    lk_rel="${lk_dir}.rel.$$"
+    rm -rf "$lk_rel" 2>/dev/null || true
+    if mv "$lk_dir" "$lk_rel" 2>/dev/null; then
+        rm -rf "$lk_rel" 2>/dev/null || true
+    fi
+    return 0
+}
+
 # Race-free single-writer WPA2-PSK initializer:
 # Serializes concurrent hostapd / sidecar / persist callers via atomic lock + .tmp -> mv,
 # guaranteeing every consumer observes the exact same per-boot/per-car CSPRNG PSK!

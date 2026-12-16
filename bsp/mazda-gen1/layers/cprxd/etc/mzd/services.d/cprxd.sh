@@ -112,21 +112,19 @@ _cprx_clean_line() {
 cprxd_read_regular_single_line() {
     _f="$1"
     [ -f "$_f" ] && [ ! -L "$_f" ] && [ -r "$_f" ] || return 1
-    _line=""
     _n=0
     while [ "$_n" -lt 8 ] && { IFS= read -r _cand_ln || [ -n "$_cand_ln" ]; }; do
         _n=$((_n + 1))
         case "$_cand_ln" in
             *[!0-9A-Za-z' ':._,@/+-]*) _cand_ln=$(_cprx_clean_line "$_cand_ln") ;;
         esac
-        [ -n "$_cand_ln" ] || continue
-        _line="$_cand_ln"
-        break
+        _raw=$(cprxd_sanitize_single_line "$_cand_ln")
+        if [ -n "$_raw" ]; then
+            printf '%s\n' "$_raw"
+            return 0
+        fi
     done < "$_f" 2>/dev/null || true
-    [ -n "$_line" ] || return 1
-    _raw=$(cprxd_sanitize_single_line "$_line")
-    [ -n "$_raw" ] || return 1
-    printf '%s\n' "$_raw"
+    return 1
 }
 
 # Resolve canonical BT / AirPlay friendly alias using `mzdd`'s single source of truth:
@@ -170,40 +168,119 @@ _cprx_dir_is_0700() {
     return 1
 }
 
-# Pure-shell lookup of bonded adapter MAC in `/var/lib/bluetooth/<ADAPTER>` (0 forks on steady state!).
+# Normalize a validated MAC address to uppercase (0 forks when already uppercase!).
+_cprx_upper_mac() {
+    case "$1" in
+        *[a-f]*) printf '%s\n' "$1" | tr 'a-f' 'A-F' ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# Exact 1:1 pure-shell parity with `compute_bt_mac_from_wlan_mac()` in `lib-boot-fast.sh`:
+# sets IEEE LAA bit on octet 0 and subtracts 1 across the lower 32 bits with full borrow!
+_cprx_compute_bt_mac_from_wlan_mac() {
+    _cw="$1"
+    _cprx_validate_mac "$_cw" || return 1
+    _cw_ifs="$IFS"
+    IFS=":"
+    # shellcheck disable=SC2086
+    set -- $_cw
+    IFS="$_cw_ifs"
+    [ "$#" -eq 6 ] || return 1
+    _cb0=$(( (0x$1 | 0x02) & 0xfe ))
+    _cb1=$((0x$2))
+    _cb2=$((0x$3))
+    _cb3=$((0x$4))
+    _cb4=$((0x$5))
+    _cb5=$((0x$6))
+    if [ "$_cb5" -gt 0 ]; then
+        _cb5=$((_cb5 - 1))
+    else
+        _cb5=255
+        if [ "$_cb4" -gt 0 ]; then
+            _cb4=$((_cb4 - 1))
+        else
+            _cb4=255
+            if [ "$_cb3" -gt 0 ]; then
+                _cb3=$((_cb3 - 1))
+            else
+                _cb3=255
+                if [ "$_cb2" -gt 0 ]; then
+                    _cb2=$((_cb2 - 1))
+                else
+                    _cb2=255
+                fi
+            fi
+        fi
+    fi
+    _cres=$(printf '%02X:%02X:%02X:%02X:%02X:%02X' "$_cb0" "$_cb1" "$_cb2" "$_cb3" "$_cb4" "$_cb5")
+    _cprx_validate_mac "$_cres" || return 1
+    printf '%s\n' "$_cres"
+}
+
+# Exact 1:1 pure-shell parity with `find_expected_bt_adapter_mac()` (0 forks on steady state!):
+#   1. Bonded adapter directory under `<bluez_dir>/<ADAPTER>/<PEER>/info` (`[LinkKey]` / `Paired=true`)
+#   2. Sole valid-MAC adapter directory under `<bluez_dir>/<ADAPTER>` (only when `adapter_count == 1`)
+#   3. Factory `wlan0` MAC - 1 (with LAA bit + full borrow) from `<wlan_addr_file>`
 _cprx_find_bt_adapter_mac() {
     _fb_dir="$1"
     _fb_wpath="$2"
+    _fb_fallback=""
+    _fb_count=0
     if [ -d "$_fb_dir" ] && [ ! -L "$_fb_dir" ]; then
         for _fb_ad in "$_fb_dir"/*; do
             [ -d "$_fb_ad" ] && [ ! -L "$_fb_ad" ] || continue
             _fb_bn="${_fb_ad##*/}"
-            if _cprx_validate_mac "$_fb_bn"; then
-                printf '%s\n' "$_fb_bn"
-                return 0
-            fi
+            _cprx_validate_mac "$_fb_bn" || continue
+            _fb_upper=$(_cprx_upper_mac "$_fb_bn")
+            _fb_count=$((_fb_count + 1))
+            _fb_fallback="$_fb_upper"
+            for _fb_peer in "$_fb_ad"/*; do
+                [ -d "$_fb_peer" ] && [ ! -L "$_fb_peer" ] || continue
+                _fb_info="${_fb_peer}/info"
+                [ -f "$_fb_info" ] && [ ! -L "$_fb_info" ] && [ -r "$_fb_info" ] || continue
+                while IFS= read -r _fb_ln || [ -n "$_fb_ln" ]; do
+                    case "$_fb_ln" in
+                        "[LinkKey]"|"Paired=true")
+                            printf '%s\n' "$_fb_upper"
+                            return 0
+                            ;;
+                    esac
+                done < "$_fb_info"
+            done
         done
+        if [ "$_fb_count" -eq 1 ] && [ -n "$_fb_fallback" ]; then
+            printf '%s\n' "$_fb_fallback"
+            return 0
+        fi
     fi
-    if [ -r "$_fb_wpath" ] && [ ! -L "$_fb_wpath" ]; then
+    if [ -f "$_fb_wpath" ] && [ ! -L "$_fb_wpath" ] && [ -r "$_fb_wpath" ]; then
         IFS= read -r _fb_w < "$_fb_wpath" 2>/dev/null || _fb_w=""
         case "$_fb_w" in *[!0-9A-Za-z:]*) _fb_w=$(_cprx_clean_line "$_fb_w") ;; esac
-        if _cprx_validate_mac "$_fb_w"; then
-            _o1="${_fb_w%%:*}"
-            _rest="${_fb_w#*:}"
-            _o6="${_fb_w##*:}"
-            _mid="${_rest%:*}"
-            _b1=$(( (0x$_o1 | 0x02) & 0xfe ))
-            _b6=$(( (0x$_o6 - 1) & 0xff ))
-            printf '%02X:%s:%02X\n' "$_b1" "$(printf '%s' "$_mid" | tr 'a-f' 'A-F')" "$_b6"
+        _fb_w="${_fb_w#"${_fb_w%%[! ]*}"}"
+        _fb_w="${_fb_w%"${_fb_w##*[! ]}"}"
+        if _fb_bmac=$(_cprx_compute_bt_mac_from_wlan_mac "$_fb_w"); then
+            printf '%s\n' "$_fb_bmac"
             return 0
         fi
     fi
     return 1
 }
 
-# Pure-shell lookup of first bonded peer MAC in `/var/lib/bluetooth/<ADAPTER>/<PEER>/info` (0 forks!).
+# Pure-shell lookup of last-paired peer MAC: vault `last-bt-mac` first, then bonded BlueZ `info` (0 forks!).
 _cprx_find_last_paired_bt_mac() {
     _lp_dir="$1"
+    _lp_vault="${2:-${CPRX_ROOT}/run/mzd-init/last-bt-mac}"
+    if [ -f "$_lp_vault" ] && [ ! -L "$_lp_vault" ] && [ -r "$_lp_vault" ]; then
+        IFS= read -r _lp_vmac < "$_lp_vault" 2>/dev/null || _lp_vmac=""
+        case "$_lp_vmac" in *[!0-9A-Za-z:]*) _lp_vmac=$(_cprx_clean_line "$_lp_vmac") ;; esac
+        _lp_vmac="${_lp_vmac#"${_lp_vmac%%[! ]*}"}"
+        _lp_vmac="${_lp_vmac%"${_lp_vmac##*[! ]}"}"
+        if _cprx_validate_mac "$_lp_vmac"; then
+            _cprx_upper_mac "$_lp_vmac"
+            return 0
+        fi
+    fi
     [ -d "$_lp_dir" ] && [ ! -L "$_lp_dir" ] || return 1
     for _lp_ad in "$_lp_dir"/*; do
         [ -d "$_lp_ad" ] && [ ! -L "$_lp_ad" ] || continue
@@ -215,8 +292,8 @@ _cprx_find_last_paired_bt_mac() {
             [ -f "$_lp_info" ] && [ ! -L "$_lp_info" ] && [ -r "$_lp_info" ] || continue
             while IFS= read -r _lp_ln || [ -n "$_lp_ln" ]; do
                 case "$_lp_ln" in
-                    "[LinkKey]"*)
-                        printf '%s\n' "$_lp_bn"
+                    "[LinkKey]"|"Paired=true")
+                        _cprx_upper_mac "$_lp_bn"
                         return 0
                         ;;
                 esac
@@ -330,7 +407,7 @@ fi
 # Seed BT fast-reconnect cache in the vaulted CarPlay dir only if absent (0 writes on steady state!).
 BLUEZ_DIR="${CPRX_ROOT}/var/lib/bluetooth"
 if [ ! -s "$STATE_DIR/bt-last.txt" ]; then
-    last_bt=$(_cprx_find_last_paired_bt_mac "$BLUEZ_DIR" 2>/dev/null || true)
+    last_bt=$(_cprx_find_last_paired_bt_mac "$BLUEZ_DIR" "${CPRX_ROOT}/run/mzd-init/last-bt-mac" 2>/dev/null || true)
     if [ -n "$last_bt" ] && _cprx_validate_mac "$last_bt"; then
         _seed_tmp="$STATE_DIR/bt-last.txt.seed.$$"
         if ! ( umask 077 && printf '%s\n' "$last_bt" > "$_seed_tmp" && chmod 600 "$_seed_tmp" && mv -f "$_seed_tmp" "$STATE_DIR/bt-last.txt" ); then

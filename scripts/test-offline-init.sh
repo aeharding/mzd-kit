@@ -5369,28 +5369,77 @@ else
     fail "Wave 13A DHCP persistence (21l-1): failed (ro=${W13_RO_SYNC_CNT} try=${W13_TRY_SYNC_CNT} rw1=${W13_RW1_SYNC_CNT} rw2=${W13_RW2_SYNC_CNT} mode=${W13_RW1_MODE} syml=${W13_SYML_RC} symd=${W13_SYMD_RC} body='${W13_RW1_BODY}')"
 fi
 
-# 21l-2 (Wave 13A): Hot-boot `lib-boot-fast.sh` split, lazy `lib-runtime.sh`, & `build-base-image.sh` packaging!
+# 21l-2 (Wave 13A): Hot-boot `lib-boot-fast.sh` split, zero `lib-runtime.sh`-only symbol calls
+#        (static call-graph gate + standalone Boot #1 `ensure_atomic_wifi_psk` / `init_path_a_p3_persistence`
+#        tests WITHOUT sourcing `lib-runtime.sh`!), lazy `lib-runtime.sh`, & `build-base-image.sh` packaging!
 W13_FAST_SZ=$(wc -c < "${INIT_DIR}/lib-boot-fast.sh" | tr -d ' \t\r\n')
 W13_FULL_SZ=$(wc -c < "${INIT_DIR}/lib-runtime.sh" | tr -d ' \t\r\n')
 W13_INIT_SRC_FAST_LN=$(grep -n '\. "$INIT_DIR/lib-boot-fast.sh"' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W13_INIT_LAZY_LN=$(grep -n '^ensure_full_runtime_lib$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+# Static self-containment & zero-duplicate gate between `lib-boot-fast.sh` and `lib-runtime.sh`:
+W13_SELF_CONTAINED_ERR=$(python3 - "${INIT_DIR}/lib-boot-fast.sh" "${INIT_DIR}/lib-runtime.sh" << 'W13_SC_PY'
+import re, sys
+fast_src = open(sys.argv[1], "r", encoding="utf-8").read()
+full_src = open(sys.argv[2], "r", encoding="utf-8").read()
+fn_re = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{', re.M)
+fast_fns = set(fn_re.findall(fast_src))
+full_fns = set(fn_re.findall(full_src))
+dups = sorted(fast_fns & full_fns)
+if dups:
+    print("DUPLICATE_FNS:" + ",".join(dups))
+    sys.exit(0)
+runtime_only = full_fns - fast_fns
+code_lines = []
+for ln in fast_src.splitlines():
+    stripped = ln.lstrip()
+    if stripped.startswith("#"):
+        continue
+    code_lines.append(ln)
+fast_code = "\n".join(code_lines)
+leaks = []
+for fn in sorted(runtime_only):
+    if re.search(r'(?<![A-Za-z0-9_])' + re.escape(fn) + r'(?![A-Za-z0-9_])', fast_code):
+        leaks.append(fn)
+if leaks:
+    print("LEAKED_RUNTIME_FNS:" + ",".join(leaks))
+else:
+    print("OK")
+W13_SC_PY
+)
+# Standalone `lib-boot-fast.sh`-only Boot #1 `ensure_atomic_wifi_psk` (NEVER sourcing `lib-runtime.sh`!):
+W13_FAST_PSK_OUT=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; ensure_atomic_wifi_psk '${W13_DIR}/fast-only-psk' '' '${W13_DIR}/fast-only-psk.lock'" 2>&1)
+W13_FAST_PSK_RC=$?
+# Standalone `lib-boot-fast.sh`-only Boot #1 `init_path_a_p3_persistence` with absent `wifi-psk`!
+W13_B1_DIR="${W13_DIR}/boot1-fast-only"
+mkdir -p "${W13_B1_DIR}/p3-persist/mzd-boot/os" \
+    "${W13_B1_DIR}/run-boot" "${W13_B1_DIR}/run-init" \
+    "${W13_B1_DIR}/bt" "${W13_B1_DIR}/cp" "${W13_B1_DIR}/mzd" "${W13_B1_DIR}/shaders"
+printf 'schema = 1\nname = "Greenlight"\n' > "${W13_B1_DIR}/p3-persist/mzd-boot/os/meta.toml"
+printf 'target=os\nOS_ID=greenlight\n' > "${W13_B1_DIR}/run-boot/p3-booted"
+W13_B1_RC=0
+MZD_P3_DIR_MODE=1 sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; init_path_a_p3_persistence /dev/mmcblk0p4 '${W13_B1_DIR}/p3-persist' '${W13_B1_DIR}/run-boot' '${W13_B1_DIR}/run-init' '${W13_B1_DIR}/bt' '${W13_B1_DIR}/cp' '${W13_B1_DIR}/mzd' '${W13_B1_DIR}/shaders'" >/dev/null 2>&1 || W13_B1_RC=$?
 if [ "$W13_FAST_SZ" -gt 10000 ] && [ "$W13_FAST_SZ" -lt "$W13_FULL_SZ" ] \
+    && [ "$W13_SELF_CONTAINED_ERR" = "OK" ] \
+    && [ "$W13_FAST_PSK_RC" -eq 0 ] && [ "${#W13_FAST_PSK_OUT}" -ge 16 ] && [ -s "${W13_DIR}/fast-only-psk" ] \
+    && [ "$W13_B1_RC" -eq 0 ] && [ -s "${W13_B1_DIR}/run-init/wifi-psk" ] \
     && [ -n "$W13_INIT_SRC_FAST_LN" ] && [ -n "$W13_INIT_LAZY_LN" ] \
     && [ "$W13_INIT_SRC_FAST_LN" -lt "$INIT_GUEST_LN" ] \
     && [ "$W13_INIT_LAZY_LN" -gt "$INIT_FRAME1_GATE_LN" ] \
-    && sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; command -v init_path_a_p3_persistence >/dev/null && command -v is_steady_state_paired_boot >/dev/null" \
+    && sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; command -v init_path_a_p3_persistence >/dev/null && command -v is_steady_state_paired_boot >/dev/null && command -v acquire_cmuboot_rw_lock >/dev/null" \
     && sh -c ". '${INIT_DIR}/lib-runtime.sh'; command -v init_path_a_p3_persistence >/dev/null && command -v discover_storage_partitions >/dev/null" \
     && grep -Fq '"bsp/mazda-gen1/init/lib-boot-fast.sh"' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
     && grep -Fq '"bsp/mazda-gen1/init/udhcpd-lease-sync.sh"' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
     && grep -Fq 'for helper in lib-boot-fast.sh lib-runtime.sh udhcpd-lease-sync.sh ' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
-    && grep -Fq 'udhcpd dumpleases ' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
-    pass "Wave 13A lib-boot-fast split (21l-2): /init sources lean lib-boot-fast.sh (${W13_FAST_SZ} B) at T=0, lazy-loads lib-runtime.sh (${W13_FULL_SZ} B) post-guest-warmed, and build-base-image.sh packages both + dumpleases"
+    && grep -Fq 'udhcpd dumpleases ' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
+    && grep -Fq 'has_dumpleases = "dumpleases" in applets' "${REPO_DIR}/bsp/scripts/build-base-image.sh"; then
+    pass "Wave 13A lib-boot-fast split (21l-2): self-contained (${W13_FAST_SZ} B, 0 runtime-only leaks, Boot #1 PSK+persist PASS standalone), lazy lib-runtime.sh (${W13_FULL_SZ} B), and build-base-image.sh dumpleases gate verified"
 else
-    fail "Wave 13A lib-boot-fast split (21l-2): failed (fast=${W13_FAST_SZ} full=${W13_FULL_SZ} src=${W13_INIT_SRC_FAST_LN} lazy=${W13_INIT_LAZY_LN})"
+    fail "Wave 13A lib-boot-fast split (21l-2): failed (fast=${W13_FAST_SZ} full=${W13_FULL_SZ} sc=${W13_SELF_CONTAINED_ERR} psk_rc=${W13_FAST_PSK_RC} b1_rc=${W13_B1_RC} src=${W13_INIT_SRC_FAST_LN} lazy=${W13_INIT_LAZY_LN})"
 fi
 
 # 21l-3 (Wave 13A): Ultra-lean self-contained `cprxd.sh` — ZERO `lib-runtime.sh` sourcing on steady-state
-#        paired RO `p4` boot AND skips `mkdir`/`chmod 700` when `STATE_DIR` is already `0700`!
+#        paired RO `p4` boot, skips `mkdir`/`chmod 700` on existing `0700` `STATE_DIR`, missing-PSK
+#        `lib-boot-fast.sh`-only fallback, AND exact 1:1 BT/MAC parity matrix vs `lib-boot-fast.sh`!
 W13_CP="${W13_DIR}/cprxd-ro"
 W13_CP_INIT="${W13_DIR}/cprxd-ro-init"
 mkdir -p "${W13_CP}/usr/bin" "${W13_CP}/tmp" "${W13_CP}/etc/mzd" \
@@ -5431,13 +5480,77 @@ CPRX_ROOT="$W13_CP" \
 CPRX_WLAN_WAIT_TICKS=1 \
 MZD_BT_NAME="" \
 sh "$CPRXD_HOOK" >/dev/null 2>&1 || W13_CP_RC=$?
+
+# Missing `/run/mzd-init/wifi-psk` fallback with ONLY `lib-boot-fast.sh` (NO `lib-runtime.sh`!) in MZD_INIT_DIR:
+W13_CP_NOPSK="${W13_DIR}/cprxd-nopsk"
+W13_CP_NOPSK_INIT="${W13_DIR}/cprxd-nopsk-init"
+mkdir -p "${W13_CP_NOPSK}/usr/bin" "${W13_CP_NOPSK}/tmp" "${W13_CP_NOPSK}/etc/mzd" \
+    "${W13_CP_NOPSK}/run/mzd-init" "${W13_CP_NOPSK}/sys/class/net/wlan0" \
+    "${W13_CP_NOPSK}/var/lib/bluetooth/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05" \
+    "${W13_CP_NOPSK}/var/lib/greenlight/carplay" "$W13_CP_NOPSK_INIT"
+cat > "${W13_CP_NOPSK_INIT}/supervise.sh" << 'NOPSK_SUP'
+#!/bin/sh
+printf 'CPRX_PASS=%s\n' "${CPRX_PASS:-}" > "${CPRX_ROOT}/captured.env"
+exit 0
+NOPSK_SUP
+chmod +x "${W13_CP_NOPSK_INIT}/supervise.sh"
+cp -f "${INIT_DIR}/lib-boot-fast.sh" "${W13_CP_NOPSK_INIT}/lib-boot-fast.sh"
+printf '#!/bin/sh\nexit 0\n' > "${W13_CP_NOPSK}/usr/bin/cprxd"
+chmod +x "${W13_CP_NOPSK}/usr/bin/cprxd"
+printf '0c:d9:c1:8d:89:38\n' > "${W13_CP_NOPSK}/sys/class/net/wlan0/address"
+printf '[LinkKey]\nKey=00112233445566778899AABBCCDDEEFF\n' > "${W13_CP_NOPSK}/var/lib/bluetooth/0E:D9:C1:8D:89:37/E4:53:41:B8:C2:05/info"
+printf 'HOMEKIT_PAIRED_BLOB_151B' > "${W13_CP_NOPSK}/var/lib/greenlight/carplay/homekit.bin"
+printf 'E4:53:41:B8:C2:05\n' > "${W13_CP_NOPSK}/var/lib/greenlight/carplay/bt-last.txt"
+printf '11\n' > "${W13_CP_NOPSK}/run/mzd-init/wifi-channel"
+chmod 700 "${W13_CP_NOPSK}/var/lib/greenlight/carplay"
+W13_NOPSK_RC=0
+MZD_INIT_DIR="$W13_CP_NOPSK_INIT" \
+MZD_INIT_RUN_DIR="${W13_CP_NOPSK}/run/mzd-init" \
+CPRX_ROOT="$W13_CP_NOPSK" \
+CPRX_WLAN_WAIT_TICKS=1 \
+sh "$CPRXD_HOOK" >/dev/null 2>&1 || W13_NOPSK_RC=$?
+W13_NOPSK_VAL=$(awk -F= '$1 == "CPRX_PASS" { print $2; exit }' "${W13_CP_NOPSK}/captured.env" 2>/dev/null || true)
+
+# Parity matrix (`cprxd.sh` vs `lib-boot-fast.sh`): `:00` & `:00:00` borrow, multi-adapter `[LinkKey]`
+# preference + uppercase normalization, multi-unbonded fallback, whitespace-only line 1, vault `last-bt-mac`!
+W13_PAR="${W13_DIR}/cprx-parity"
+mkdir -p "${W13_PAR}/bt-multi/02:11:22:33:44:55/AA:BB:CC:DD:EE:01" \
+    "${W13_PAR}/bt-multi/0e:d9:c1:8d:89:37/e4:53:41:b8:c2:05" \
+    "${W13_PAR}/bt-unbonded/02:11:22:33:44:55" \
+    "${W13_PAR}/bt-unbonded/02:11:22:33:44:66" \
+    "${W13_PAR}/bt-empty"
+printf '[General]\nName=Unbonded\n' > "${W13_PAR}/bt-multi/02:11:22:33:44:55/AA:BB:CC:DD:EE:01/info"
+printf '[LinkKey]\nKey=00112233445566778899AABBCCDDEEFF\n' > "${W13_PAR}/bt-multi/0e:d9:c1:8d:89:37/e4:53:41:b8:c2:05/info"
+printf '0c:d9:c1:8d:89:00\n' > "${W13_PAR}/wlan-00"
+printf '0c:d9:c1:8d:00:00\n' > "${W13_PAR}/wlan-0000"
+printf '   \t  \nMazda Line2\n' > "${W13_PAR}/ws-line1.txt"
+printf 'aa:bb:cc:dd:ee:11\n' > "${W13_PAR}/vault-last-bt-mac"
+
+W13_CP_B00=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_find_bt_adapter_mac '${W13_PAR}/bt-empty' '${W13_PAR}/wlan-00'")
+W13_LB_B00=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; find_expected_bt_adapter_mac '${W13_PAR}/bt-empty' '${W13_PAR}/wlan-00'")
+W13_CP_B0000=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_find_bt_adapter_mac '${W13_PAR}/bt-empty' '${W13_PAR}/wlan-0000'")
+W13_LB_B0000=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; find_expected_bt_adapter_mac '${W13_PAR}/bt-empty' '${W13_PAR}/wlan-0000'")
+W13_CP_MULTI=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_find_bt_adapter_mac '${W13_PAR}/bt-multi' '${W13_PAR}/wlan-00'")
+W13_LB_MULTI=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; find_expected_bt_adapter_mac '${W13_PAR}/bt-multi' '${W13_PAR}/wlan-00'")
+W13_CP_UNB=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_find_bt_adapter_mac '${W13_PAR}/bt-unbonded' '${W13_PAR}/wlan-00'")
+W13_LB_UNB=$(sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; find_expected_bt_adapter_mac '${W13_PAR}/bt-unbonded' '${W13_PAR}/wlan-00'")
+W13_CP_WS1=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; cprxd_read_regular_single_line '${W13_PAR}/ws-line1.txt'")
+W13_CP_VAULT_BT=$(CPRXD_SOURCE_ONLY=1 sh -c ". '$CPRXD_HOOK'; _cprx_find_last_paired_bt_mac '${W13_PAR}/bt-multi' '${W13_PAR}/vault-last-bt-mac'")
+
 if [ "$W13_CP_RC" -eq 0 ] \
     && grep -Fxq "CPRX_HOMEKIT=${W13_CP}/var/lib/greenlight/carplay/homekit.bin" "${W13_CP}/captured.env" \
     && grep -Fxq "CPRX_NAME=Mazda Greenlight" "${W13_CP}/captured.env" \
-    && grep -Fq 'CPRXD_LAUNCH: ssid=MZD-AP channel=11 source=wifi-channel bssid=0c:d9:c1:8d:89:38 bt_mac=0E:D9:C1:8D:89:37 alias=Mazda Greenlight' "${W13_CP}/tmp/cprxd.log"; then
-    pass "Wave 13A lean cprxd.sh (21l-3): self-contained (zero lib-runtime.sh parse) and skips chmod/mkdir on existing 0700 RO STATE_DIR"
+    && grep -Fq 'CPRXD_LAUNCH: ssid=MZD-AP channel=11 source=wifi-channel bssid=0c:d9:c1:8d:89:38 bt_mac=0E:D9:C1:8D:89:37 alias=Mazda Greenlight' "${W13_CP}/tmp/cprxd.log" \
+    && [ "$W13_NOPSK_RC" -eq 0 ] && [ "${#W13_NOPSK_VAL}" -ge 16 ] \
+    && [ "$W13_CP_B00" = "0E:D9:C1:8D:88:FF" ] && [ "$W13_CP_B00" = "$W13_LB_B00" ] \
+    && [ "$W13_CP_B0000" = "0E:D9:C1:8C:FF:FF" ] && [ "$W13_CP_B0000" = "$W13_LB_B0000" ] \
+    && [ "$W13_CP_MULTI" = "0E:D9:C1:8D:89:37" ] && [ "$W13_CP_MULTI" = "$W13_LB_MULTI" ] \
+    && [ "$W13_CP_UNB" = "0E:D9:C1:8D:88:FF" ] && [ "$W13_CP_UNB" = "$W13_LB_UNB" ] \
+    && [ "$W13_CP_WS1" = "Mazda Line2" ] \
+    && [ "$W13_CP_VAULT_BT" = "AA:BB:CC:DD:EE:11" ]; then
+    pass "Wave 13A lean cprxd.sh (21l-3): self-contained (0 lib-runtime.sh), RO 0700 zero-chmod, lib-boot-fast-only PSK fallback, & exact BT/MAC borrow/multi-adapter/vault parity verified"
 else
-    fail "Wave 13A lean cprxd.sh (21l-3): failed (rc=${W13_CP_RC} log='$(cat "${W13_CP}/tmp/cprxd.log" 2>/dev/null || true)')"
+    fail "Wave 13A lean cprxd.sh (21l-3): failed (rc=${W13_CP_RC} nopsk_rc=${W13_NOPSK_RC} nopsk='${W13_NOPSK_VAL}' b00='${W13_CP_B00}/${W13_LB_B00}' b0000='${W13_CP_B0000}/${W13_LB_B0000}' multi='${W13_CP_MULTI}/${W13_LB_MULTI}' unb='${W13_CP_UNB}/${W13_LB_UNB}' ws1='${W13_CP_WS1}' vbt='${W13_CP_VAULT_BT}')"
 fi
 
 # 21l-4 (Wave 13A): `is_steady_state_paired_boot` + `run_at_nice 5` + `promote_pids_nice0` + early-radio /init wiring!
@@ -5479,15 +5592,19 @@ ln -s "${W13_DIR}/valid.pid" "${W13_DIR}/sym.pid"
 : > "$W13_RENICE_LOG"
 MZD_RENICE_BIN="${W13_DIR}/renice-bin/renice" sh -c ". '${INIT_DIR}/lib-boot-fast.sh'; promote_pids_nice0 '${W13_DIR}/pid1.pid' '${W13_DIR}/sym.pid' '${W13_DIR}/valid.pid' 1 9876"
 
-# Early-radio /init ordering: `start_wifi_ap_stack 5` & `launch_mzd_services 5` strictly BEFORE
-# `wait_for_guest_first_frame`, `promote_early_radio_nice0` strictly AFTER `wait_for_guest_first_frame`,
-# and `trigger_udhcpd_lease_sync` strictly AFTER `wait_for_p4_rw_ready`!
+# Early-radio /init ordering + zero-race `/run/mzd-init/guest-warmed-done` & `bt-addr-ready` gates!
 W13_EARLY_WAP_LN=$(grep -n 'start_wifi_ap_stack 5 &' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W13_EARLY_SVC_LN=$(grep -n 'launch_mzd_services 5$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
-W13_PROMOTE_N0_LN=$(grep -n '^[[:space:]]*promote_early_radio_nice0$' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W13_WARM_DONE_LN=$(grep -n '^: > /run/mzd-init/guest-warmed-done' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W13_PROMOTE_N0_LN=$(awk -v min="${W13_WARM_DONE_LN:-0}" 'NR > min && /^[[:space:]]*promote_early_radio_nice0$/ { print NR; exit }' "${INIT_DIR}/init")
 W13_LEASE_TRIG_LN=$(grep -n 'trigger_udhcpd_lease_sync /run/mzd-init/udhcpd.pid' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W13_FRAME1_CALL_LN=$(grep -n '^[[:space:]]*wait_for_guest_first_frame ' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
 W13_WAIT_RW_CALL_LN=$(grep -n '^[[:space:]]*wait_for_p4_rw_ready ' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W13_BT_ADDR_STAMP_LN=$(grep -n ': > /run/mzd-init/bt-addr-ready' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W13_BT_ADDR_WAIT_LN=$(grep -n '\[ -f /run/mzd-init/bt-addr-ready \]' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W13_BTD_LAUNCH_LN=$(grep -n '/usr/libexec/bluetooth/bluetoothd -n' "${INIT_DIR}/init" | head -n 1 | cut -d: -f1)
+W13_LMS_BODY=$(awk '/^launch_mzd_services\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init")
+W13_WAP_BODY=$(awk '/^start_wifi_ap_stack\(\)/{p=1} p{print} p && /^\}$/{exit}' "${INIT_DIR}/init")
 if [ "$W13_PAIRED_OK" -eq 1 ] && [ "$W13_TRY_REJECT" -eq 1 ] \
     && [ "$W13_UNPAIRED_REJECT" -eq 1 ] && [ "$W13_NOLK_REJECT" -eq 1 ] && [ "$W13_SYMCP_REJECT" -eq 1 ] \
     && [ "$W13_NICE5_OUT" = "nice5-ok" ] \
@@ -5495,15 +5612,22 @@ if [ "$W13_PAIRED_OK" -eq 1 ] && [ "$W13_TRY_REJECT" -eq 1 ] \
     && grep -Fq '4321' "$W13_RENICE_LOG" && grep -Fq '9876' "$W13_RENICE_LOG" \
     && ! grep -Eq '(^|[[:space:]])1($|[[:space:]])' "$W13_RENICE_LOG" \
     && [ -n "$W13_EARLY_WAP_LN" ] && [ -n "$W13_EARLY_SVC_LN" ] \
-    && [ -n "$W13_PROMOTE_N0_LN" ] && [ -n "$W13_LEASE_TRIG_LN" ] \
+    && [ -n "$W13_WARM_DONE_LN" ] && [ -n "$W13_PROMOTE_N0_LN" ] && [ -n "$W13_LEASE_TRIG_LN" ] \
     && [ -n "$W13_FRAME1_CALL_LN" ] && [ -n "$W13_WAIT_RW_CALL_LN" ] \
+    && [ -n "$W13_BT_ADDR_STAMP_LN" ] && [ -n "$W13_BT_ADDR_WAIT_LN" ] && [ -n "$W13_BTD_LAUNCH_LN" ] \
     && [ "$W13_EARLY_WAP_LN" -gt "$INIT_GUEST_LN" ] && [ "$W13_EARLY_WAP_LN" -lt "$W13_FRAME1_CALL_LN" ] \
     && [ "$W13_EARLY_SVC_LN" -gt "$INIT_GUEST_LN" ] && [ "$W13_EARLY_SVC_LN" -lt "$W13_FRAME1_CALL_LN" ] \
-    && [ "$W13_PROMOTE_N0_LN" -gt "$W13_FRAME1_CALL_LN" ] \
-    && [ "$W13_LEASE_TRIG_LN" -gt "$W13_WAIT_RW_CALL_LN" ]; then
-    pass "Wave 13A early steady-state RO radio (21l-4): paired detection, nice +5 -> nice 0 promotion (PID 1/symlink-safe), early launch pre-guest-warmed, and unpaired/BlueZ post-p4-rw-ready verified"
+    && [ "$W13_WARM_DONE_LN" -gt "$W13_FRAME1_CALL_LN" ] && [ "$W13_WARM_DONE_LN" -lt "$W13_PROMOTE_N0_LN" ] \
+    && [ "$W13_LEASE_TRIG_LN" -gt "$W13_WAIT_RW_CALL_LN" ] \
+    && [ "$W13_BT_ADDR_STAMP_LN" -lt "$W13_EARLY_SVC_LN" ] \
+    && [ "$W13_BT_ADDR_WAIT_LN" -gt "$W13_WAIT_RW_CALL_LN" ] && [ "$W13_BT_ADDR_WAIT_LN" -lt "$W13_BTD_LAUNCH_LN" ] \
+    && printf '%s\n' "$W13_LMS_BODY" | grep -Fq '/run/mzd-init/guest-warmed-done' \
+    && printf '%s\n' "$W13_LMS_BODY" | grep -Fq 'promote_early_radio_nice0' \
+    && printf '%s\n' "$W13_WAP_BODY" | grep -Fq '/run/mzd-init/guest-warmed-done' \
+    && printf '%s\n' "$W13_WAP_BODY" | grep -Fq 'promote_early_radio_nice0'; then
+    pass "Wave 13A early steady-state RO radio (21l-4): paired detection, race-free guest-warmed-done + nice 0 promotion, bt-addr-ready handoff, and unpaired/BlueZ post-p4-rw-ready verified"
 else
-    fail "Wave 13A early steady-state RO radio (21l-4): failed (ok=${W13_PAIRED_OK} try=${W13_TRY_REJECT} unp=${W13_UNPAIRED_REJECT} nolk=${W13_NOLK_REJECT} sym=${W13_SYMCP_REJECT} n5='${W13_NICE5_OUT}' renice='$(cat "$W13_RENICE_LOG" 2>/dev/null)' ew=${W13_EARLY_WAP_LN} es=${W13_EARLY_SVC_LN} p0=${W13_PROMOTE_N0_LN} lt=${W13_LEASE_TRIG_LN})"
+    fail "Wave 13A early steady-state RO radio (21l-4): failed (ok=${W13_PAIRED_OK} try=${W13_TRY_REJECT} unp=${W13_UNPAIRED_REJECT} nolk=${W13_NOLK_REJECT} sym=${W13_SYMCP_REJECT} n5='${W13_NICE5_OUT}' renice='$(cat "$W13_RENICE_LOG" 2>/dev/null)' ew=${W13_EARLY_WAP_LN} es=${W13_EARLY_SVC_LN} wd=${W13_WARM_DONE_LN} p0=${W13_PROMOTE_N0_LN} lt=${W13_LEASE_TRIG_LN} bts=${W13_BT_ADDR_STAMP_LN} btw=${W13_BT_ADDR_WAIT_LN} btd=${W13_BTD_LAUNCH_LN})"
 fi
 
 # 21l-5 (Wave 13A): `trigger_udhcpd_lease_sync` invokes sync hook cleanly while refusing PID 1 & symlink pidfiles!
