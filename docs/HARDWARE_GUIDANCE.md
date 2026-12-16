@@ -14,23 +14,23 @@ Keep writes strictly in the right tier:
 
 | Storage Tier | Use It For | Do NOT Put Here |
 | --- | --- | --- |
-| **`mmcblk0p3` active A/B OS slot** *(mounted **`ro` during driving**)* | Your immutable installed OS rootfs (binaries, fonts, shaders, static assets). Stays `<= 192 MiB` per slot for worldwide compatibility (see Regional Budget below). | Runtime writes — `mmcblk0p3` mounts **`ro`** during driving so sudden key-offs never corrupt an ext4 journal. |
-| **`$MZD_GUEST_DIR`** *(backed by `mmcblk0boot1` A/B vault / `p3/persist`, or Live-USB)* | Tiny, infrequent user preferences and settings (theme, radio presets, audio/UI preferences) written **only when the user changes them** via atomic `.tmp → fsync → rename`. | Continuous logs, flight recorders, SQLite WAL churn, caches, media, offline map tiles, or timer-driven periodic writes. |
-| **`tmpfs` (RAM — `/tmp`, `/dev/shm`)** | Ephemeral caches, scratch files, short bounded ring buffers, and transient session state (strictly capped inside the 1 GiB RAM budget). | Data that must survive ACC-OFF without an explicit flush. |
+| **`mmcblk0p4` installed single OS slot** (`p4:/mzd-boot/os/`, mounted **`ro` during driving**) | Your immutable installed OS rootfs (`boot/`, `rootfs/`, `meta.toml`). Stay **`<= 192 MiB`** for worldwide compatibility so live `os/` and atomic-update staging `os.next/` fit simultaneously on EU cars (see Regional Budget below). | Runtime writes — `p4:/mzd-boot/os/rootfs` mounts **`ro`** during driving so sudden key-offs never corrupt your OS, while `p1`, `p2`, and `16 MiB` Stage 2 `p3` stay permanently kernel-locked RO (Patch `0010`). |
+| **`$MZD_GUEST_DIR`** *(backed by `p4:/mzd-boot/persist/` or Live-USB)* | Tiny, infrequent user preferences and settings (theme, radio presets, audio/UI preferences) written **only when the user changes them** via atomic `.tmp → fsync → rename`. *(Note: Mesa `24.0.9` shader caches are automatically staged RO from `p4` into RW `/tmp/mesa-shader-cache` tmpfs at boot, yielding **`3.15 s`** cold boot, `mzb_w = 0`, and **0 eMMC shader writes on Boot #2+**.)* | Continuous logs, flight recorders, SQLite WAL churn, media caches, offline map tiles, or timer-driven periodic writes. |
+| **`tmpfs` (RAM — `/tmp`, `/dev/shm`)** | Ephemeral caches, Mesa `24.0.9` runtime shader cache (`/tmp/mesa-shader-cache`, `32 MiB` bounded), scratch files, short bounded ring buffers, and transient session state (strictly capped inside the 1 GiB RAM budget). | Data that must survive ACC-OFF without an explicit flush. |
 | **Removable SD Card or USB Drive** | Any frequent writes or bulk storage: flight recorders, diagnostic logs, SQLite/databases, offline vector map tiles, album art/media caches, and downloaded updates. | Demand-paged binaries or un-flushed write bursts expected to stay powered after ACC-OFF. |
 
-### Regional `mmcblk0p3` Space Budget (Path A Internal OS Partition)
+### Regional `mmcblk0p4` Space Budget (Two-Stage 4-Partition Internal Layout)
 
-Under Path A, standalone `mzd-boot` lives alone in `/dev/ffx00` while installed OSes live in dedicated symmetric A/B slots on `mmcblk0p3` (`ext4`), carved cleanly out of unused slack inside Mazda Connect's regional `mmcblk0p1` voice/media partition:
+Under Two-Stage `mzd-boot`, tiny bare-metal Stage 1 (`~77 KiB`, `MZB1 v2`) lives alone in unused `/dev/ffx00` tail flash, kernel-RO Stage 2 + your car's Stock backups live in fixed `16 MiB` `mmcblk0p3`, and your single installed OS (`p4:/mzd-boot/os/`) + atomic-update staging headroom (`os.next/`) + `persist/` live in `mmcblk0p4` (`ext4`), carved dynamically from unused slack inside Mazda Connect's regional `mmcblk0p1` voice/media partition:
 
-| Region | `mmcblk0p3` Total | A/B OS Slots (Each) | `persist/` Quota | Stock `p1` Free Kept |
-| --- | ---: | ---: | ---: | ---: |
-| **NA** *(North America)* | **`1,985 MiB`** | `800 MiB` (`800 / 800`) | `256 MiB` | `+316 MiB` |
-| **4A ADR** *(Australia / RoW)* | **`830 MiB`** | `309 MiB` (`309 / 309`) | `154 MiB` | `+371 MiB` |
-| **EU** *(Europe)* | **`512 MiB`** | **`192 MiB`** (`192 / 192`) | `89 MiB` | `+230 MiB` |
+| Region | `mmcblk0p3` (Stage 2 RO) | `mmcblk0p4` Total | Max OS Size *(keeps `os/` + `os.next/` atomic swap headroom)* | `persist/` Quota | Stock `p1` Free Kept |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **NA** *(North America)* | `16 MiB` | **`1,968 MiB`** | `792 MiB` | `256 MiB` | `+317 MiB` |
+| **4A ADR** *(Australia / RoW)* | `16 MiB` | **`812 MiB`** | `302 MiB` | `151 MiB` | `+373 MiB` |
+| **EU** *(Europe)* | `16 MiB` | **`512 MiB`** | **`192 MiB`** | `89 MiB` | `+214 MiB` |
 
-- **Target `<= 192 MiB` per OS slot for worldwide compatibility:** European Gen-1 Mazdas ship much larger multi-language voice packs on `p1`, capping each EU A/B slot at **`192 MiB`**. Keeping your installed OS rootfs `<= 192 MiB` guarantees it installs cleanly on NA, 4A ADR, and EU cars alike.
-- **`mmcblk0p3` mounts `ro` during driving:** Treat your slot as immutable read-only OS storage; keep logs, offline maps, media caches, and SQLite databases on a removable **SD card or USB drive** (and ephemeral scratch in `tmpfs`).
+- **Target `<= 192 MiB` for your installed OS for worldwide compatibility:** European Gen-1 Mazdas ship much larger multi-language voice packs on `p1`, leaving `512 MiB` for `p4` — which reserves **`192 MiB`** for `os/` + `192 MiB` staging headroom for `os.next/` during power-cut-safe atomic updates (`os → os.prev`, `os.next → os`) + `89 MiB` `persist/`. Keeping your OS `<= 192 MiB` guarantees clean installs and atomic updates on NA, 4A ADR, and EU cars alike.
+- **Zero-write steady-state boots (`mzb_w = 0`) & tmpfs shader cache:** Once settled in `MZB1 v2`, daily boots perform **0 `mmcblk0boot1` writes** and stage persisted Mesa `24.0.9` shaders RO → RW `/tmp/mesa-shader-cache` tmpfs (`~35 ms`, `0` eMMC shader writes on Boot #2+, keeping `p4` `-EBUSY`-free for ACC-OFF RO quiesce). Keep logs, offline maps, media caches, and SQLite databases on a removable **SD card or USB drive**.
 
 ### Practical Storage Rules
 - **Debounce user settings:** When the driver spins the Commander knob across a brightness or EQ slider, coalesce writes—persist once after the value settles, never on every detent.
@@ -81,7 +81,7 @@ Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Rev
   - **You own every baseline hardware loop:** feeding `DO_WDI` (`400 ms`) + VIP `0x0030` watchdog keepalive (otherwise the Renesas VIP MCU resets the CPU), Reverse camera presentation, LVDS brightness control, and clean ACC-OFF shutdown inside the `410 ms` USB rail drop.
 - **Brightness & screen-off overrides:**
   - Never blank the 7″ TN-LVDS backlight to `0` while Reverse is active, and respect off-axis daytime glare / night contrast floors (see [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md)).
-- **Universal bootloader recovery stays unbreakable:** **Hold `Back` while booting** (from key-on, or right after Mazda's 10-second `Back + Nav + Mute` hard reset) opens standalone Commander-only `mzd-boot` (`0 ms` overhead on normal boot, 100% ghost-touch immune, physical `★` Favorites default toggle, 3× A/B auto-rollback & Recovery, live USB hotplug, and 0-byte-diff **Restore Factory** with any ordinary `>= 3 GB` USB/SD — even if `mzdd` is disabled or your OS crashed / ran `rm -rf /`). See [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md). Unplugging a Try USB stick or dropping a 0-byte `boot-stock` file on any FAT32 USB stick also boots **Mazda Connect** directly.
+- **Universal bootloader recovery stays unbreakable:** **Hold `Back` while booting** (from key-on, or right after Mazda's 10-second `Back + Nav + Mute` hard reset) opens standalone Commander-only Stage 2 `mzd-boot` directly off kernel-RO `mmcblk0p3` (`0 ms` overhead on normal boot, 100% ghost-touch immune, physical `★` Favorites default toggle, 3-strike trial fallback to Stage 2 / Stock, live USB hotplug, instant `WDOG1` `Exit`, and 0-byte-diff **Restore Factory** with any ordinary `>= 3 GB` USB/SD — even if `mzdd` is disabled or your OS crashed / ran `rm -rf /`). See [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md). Unplugging a Try USB stick or dropping a 0-byte `boot-stock` file on any FAT32 USB stick also boots **Mazda Connect** directly.
 
 ---
 

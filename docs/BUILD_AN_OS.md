@@ -6,7 +6,7 @@ Single entry point for humans and AI coding agents building a personalized, grou
 
 ## 1. Read These Core References First
 
-1. **Onboarding, Zero-Brick Safety & `mzd-boot` Guide:** [`docs/ONBOARDING.md`](ONBOARDING.md) and [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md) — plain-English explanation of zero-brick safety, the 4 real-world stories (**Try** from USB → **Install** `~2.0–3.0 s` Path A `mmcblk0p3` A/B slots → **Hold `Back`** / 3× A/B auto-rollback → `~10–25 s` A/B swap or 0-byte-diff **Restore Factory**), and exact car storage footprint.
+1. **Onboarding, Zero-Brick Safety & `mzd-boot` Guide:** [`docs/ONBOARDING.md`](ONBOARDING.md), [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md), and [`docs/SAFETY_AND_RELIABILITY.md`](SAFETY_AND_RELIABILITY.md) — plain-English explanation of zero-brick safety, the 4 real-world stories (**Try** from USB → **Install** `~3.15 s` Two-Stage `p3` RO + `p4` single OS slot → **Hold `Back`** / 3-strike trial → `~10–25 s` atomic OS swap or 0-byte-diff **Restore Factory**), and exact car storage footprint.
 2. **Plain-English Capability Catalog:** [`docs/CAPABILITIES.md`](CAPABILITIES.md) — what your OS and your Mazda can actually exchange (display, knobs, Bose EQ, radio, camera, telemetry, power, CarPlay), with honest verification tiers and known Gen-1 gaps.
 3. **Exact Wire Contract:** [`docs/PROTOCOL_V1.md`](PROTOCOL_V1.md) and [`sdk/include/mzd.h`](../sdk/include/mzd.h) — zero-JSON binary `/run/mzd/*` C-ABI served by the default optional `mzdd` daemon (no Guest sandbox — full Linux root freedom above the unbrickable boot/USB boundary; power users can also disable `mzdd` and drive hardware directly via the `libmzd` boundary over `mzd-hal-mazda-gen1` / `mzdd-core`).
 4. **Hardware Stewardship & Footguns:** [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md) — protecting the soldered internal eMMC (use `tmpfs` + removable SD/USB!), the `410 ms` ACC-OFF rail drop, `1970-01-01` cold-boot clock / TLS traps, thermal / `1 GiB` RAM discipline, and owning explicit safety opt-outs.
@@ -130,13 +130,15 @@ Zero Linux kernel compiles required — download the latest prebuilt `mzd-kit-ba
 
 ```bash
 # 1. (First time or when updating base/sidecars) Pin mzd-kit-base & optional layers in mzd-kit.lock
-#    Use --profile fastboot-emmc-boot1 (default, matches GitHub Release tarballs for both Live-USB & Split-TOOB)
+#    Use --profile fastboot-emmc-boot1 (default, matches GitHub Release tarballs for Live-USB & Two-Stage Install)
 #    or --profile sd-only (for custom SD-only base builds).
 cargo run --release --bin mzd-pack -- lock \
   --base mzd-kit-base-0.2.0.tar.zst --kit-version 0.2.0 --profile fastboot-emmc-boot1 --out mzd-kit.lock
 
-# 2. Pack your ARMv7 Guest binary onto a FAT32 Live-USB folder (< 1 s) — or --format split-toob|both for mzd-boot
+# 2. Pack your ARMv7 Guest binary onto a FAT32 Live-USB / Two-Stage Install folder (< 1 s)
 #    Omit --binary if `[guest] binary = "..."` is already set in mzd-guest.toml.
+#    Optional: add `install_tips = [...]` (<= 8 lines x 72 ASCII chars) under [guest] in mzd-guest.toml
+#    to emit `boot/install-tips.txt` shown strictly during full first-time installs.
 cargo run --release --bin mzd-pack -- pack \
   --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.2.0.tar.zst \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
@@ -147,20 +149,20 @@ cargo run --release --bin mzd-pack -- verify --dir dist/live-usb
 ```
 
 - **Try from USB:** Copy `dist/live-usb/` onto a FAT32 thumb drive and plug into your Mazda — 0 bytes changed on Mazda's permanent factory bootloader chip, factory **Mazda Connect**, or internal eMMC; unplug anytime to return to **Mazda Connect** (see [`docs/ONBOARDING.md`](ONBOARDING.md) for the one-time reversible bootstrap hook and `--uninstall-mode` 0-byte-diff removal).
-- **Install (`~2.0–3.0 s` Path A `mmcblk0p3` daily driver):** Tiny standalone `mzd-boot` lives alone in `/dev/ffx00` (never running inside an active OS) while installed builds live in dedicated read-only **A/B slots on `mmcblk0p3`** (`~2.0–3.0 s` cold boot via `switch_root`, or `+1–1.5 s` warm-`kexec` for custom kernels). First-time install creates `mmcblk0p3` once (measured `~6–7 min` / `6m 56s` on NA `877 MiB` `p1`; EU `~15–18 min`); subsequent A/B swaps take **`~10–25 s`** with `0` Mazda `p1` / NAND writes, automatic 3× A/B rollback, **Hold `Back`** Commander-only recovery, physical `★` default toggle, and 0-byte-diff **Restore Factory** (`~5–6 min` / `5m 48s` NA, 14/14 verified) using any ordinary `>= 3 GB` USB/SD ([`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md), [`docs/ONBOARDING.md`](ONBOARDING.md#story-4-switch-or-sell-the-car-0-byte-diff-restore-factory)).
+- **Install (`~3.15 s` Two-Stage daily driver):** Tiny bare-metal Stage 1 `mzd-boot` (`~77 KiB`, `MZB1 v2`, `mzb_w = 0` steady-state) lives alone in unused `/dev/ffx00` tail flash, kernel-RO Stage 2 + your car's Stock backups live in `16 MiB` `mmcblk0p3`, and your single installed OS lives in `p4:/mzd-boot/os/` (mounted `ro` at runtime with Mesa `24.0.9` tmpfs shader cache — **`0` eMMC shader writes on Boot #2+**). First-time install passes all 4 upfront read-only Storage Guards (`>= 11.0 V`) and creates `p3`/`p4` once (measured **`5m 44s`** / `343.70 s` on NA `877 MiB` `p1`; EU `~15–18 min`); subsequent updates take **`~10–25 s`** via atomic `os.next → os` swap with `0` Mazda `p1` / NAND writes, 3-strike trial fallback to Stage 2 / Stock, **Hold `Back`** Commander-only recovery, physical `★` default toggle, hard USB-removal gate on `ActionComplete`, and 0-byte-diff **Restore Factory** (`5m 39s` NA, `BONE_STOCK_FLASH_EXACT_MATCH=3/3`) using any ordinary `>= 3 GB` USB/SD ([`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md), [`docs/ONBOARDING.md`](ONBOARDING.md#story-4-switch-or-sell-the-car-0-byte-diff-restore-factory)).
 
-### Regional `mmcblk0p3` Space Budget (Design for `<= 192 MiB` / Slot)
+### Regional `mmcblk0p4` Space Budget (Design for `<= 192 MiB`)
 
-Installed OS slots share the internal `3.75 GiB` eMMC with regional Mazda Connect voice packs (`p1`) and untouched factory car settings (`p2`). Size your OS rootfs for worldwide compatibility:
+Installed OSes share the internal `3.75 GiB` eMMC with regional Mazda Connect voice packs (`p1`), untouched factory car settings (`p2`), and `16 MiB` kernel-RO Stage 2 (`p3`). Size your OS rootfs for worldwide compatibility so both live `os/` and atomic-update staging `os.next/` fit cleanly on EU units:
 
-| Region | `mmcblk0p3` Total | A/B OS Slots (Each) | `persist/` Quota | Stock `p1` Free Kept |
-| --- | ---: | ---: | ---: | ---: |
-| **NA** *(North America)* | `1,985 MiB` | `800 MiB` (`800 / 800`) | `256 MiB` | `+316 MiB` |
-| **4A ADR** *(Australia / RoW)* | `830 MiB` | `309 MiB` (`309 / 309`) | `154 MiB` | `+371 MiB` |
-| **EU** *(Europe)* | `512 MiB` | **`192 MiB`** (`192 / 192`) | `89 MiB` | `+230 MiB` |
+| Region | `mmcblk0p3` (Stage 2 RO) | `mmcblk0p4` Total | Max OS Size *(keeps `os/` + `os.next/` headroom)* | `persist/` Quota | Stock `p1` Free Kept |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **NA** *(North America)* | `16 MiB` | `1,968 MiB` | `792 MiB` | `256 MiB` | `+317 MiB` |
+| **4A ADR** *(Australia / RoW)* | `16 MiB` | `812 MiB` | `302 MiB` | `151 MiB` | `+373 MiB` |
+| **EU** *(Europe)* | `16 MiB` | `512 MiB` | **`192 MiB`** | `89 MiB` | `+214 MiB` |
 
-- **Stay `<= 192 MiB` per slot** so your OS installs cleanly on EU, 4A ADR, and NA cars alike.
-- **Keep logs, offline maps, media caches, and databases on a removable SD card or USB drive** — `mmcblk0p3` mounts **`ro` during driving** (see [`docs/HARDWARE_GUIDANCE.md §1`](HARDWARE_GUIDANCE.md#1-protect-the-soldered-internal-emmc-use-ram--removable-sdusb)).
+- **Stay `<= 192 MiB`** so your OS installs and atomically updates cleanly on EU, 4A ADR, and NA cars alike.
+- **Keep logs, offline maps, media caches, and databases on a removable SD card or USB drive** — `p4:/mzd-boot/os/rootfs` mounts **`ro` during driving** and `p1`/`p2`/`p3` are kernel-locked RO forever (see [`docs/HARDWARE_GUIDANCE.md §1`](HARDWARE_GUIDANCE.md#1-protect-the-soldered-internal-emmc-use-ram--removable-sdusb)).
 
 ---
 

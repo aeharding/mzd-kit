@@ -14,24 +14,24 @@ Every invariant below is **fail-closed**: if any precondition cannot be verified
   - `planned.p2.sector_count == factory.p2.sector_count`
   - `planned.p2.partition_type == factory.p2.partition_type`
   - `planned.p2.bootable == factory.p2.bootable`
-- `mmcblk0p3` sectors must be strictly disjoint from `mmcblk0p2` and strictly bounded within the original `mmcblk0p1` extent.
+- `mmcblk0p3` (`16 MiB` Stage 2 + factory backups) and `mmcblk0p4` (custom OS sandbox) sectors must be strictly disjoint from `mmcblk0p2` and strictly bounded within the original `mmcblk0p1` extent.
 
 ## INV-03: Conservative RelFS Headroom & Fail-Closed Overflow Rejection
 - Shrinking `mmcblk0p1` must satisfy:
   - `new_p1_bytes >= ceil(used_bytes * overhead_num / overhead_den) + fixed_metadata_bytes + safety_margin_bytes`
   - `new_p1_sectors <= factory.p1.sector_count`
-  - `p3_sectors >= min_p3_sectors` (default `512 MiB` minimum so A/B slots + persistent state always fit safely)
-- If live `mmcblk0p1` usage leaves less than `min_p3_mib` after conservative RelFS overhead + safety margin, planning **fails closed** with a clear diagnostic and refuses installation.
+  - `p3_sectors == 32_768` (`16 MiB` fixed Stage 2 RO) and `p4_sectors >= min_p4_sectors` (default `512 MiB` minimum so live `os/` + atomic `os.next/` staging + persistent state always fit safely)
+- If live `mmcblk0p1` usage leaves less than `512 MiB` for `p4` after conservative RelFS overhead + safety margin + `16 MiB` `p3`, planning **fails closed** with a clear diagnostic and refuses installation.
 - Formatting and integrity checks must always invoke Stock binaries with `DevName` strictly before options (`/sbin/mkfs.relfs /dev/mmcblk0p1 -B:4096 -V:3 -NoConfirm` and `/sbin/fsck.relfs /dev/mmcblk0p1 -V:3`) and reject any device path outside `/dev/mmcblk0p1` (or loopback test devices). Bulk-restore RelFS mounts must use `MS_NOATIME` + `trans=5020` (`VOLFULL | UMOUNT | SYNC`) and strictly forbid `ignoresync` or `trans=0`.
 
 ## INV-04: Sector Alignment & Bounds Checking
-- Every modified/created partition (`new_p1`, `p3`) is aligned to `align_sectors` (default `2048` sectors = `1 MiB` boundaries) while preserving `factory.p1.start_sector` intact.
+- Every modified/created partition (`new_p1`, `p3`, `p4`) is aligned to `4 MiB` (`8,192`-sector) boundaries while preserving `factory.p1.start_sector` intact.
 - Checked integer arithmetic (`checked_add`, `checked_mul`, `checked_sub`) is enforced across all sector and byte calculations; zero silent truncation or overflow is permitted.
 - No partition may overlap sector `0` (MBR), overlap any other partition, or exceed `disk.total_sectors`.
 
 ## INV-05: Stage-0 Atomic Commit Ordering
-- All payload writes (relocated `resources`, `mmcblk0p3` Slot A, `/dev/ffx00` tail chainloader) must complete and pass full read-back SHA-256 verification **before** flipping `/dev/ffx00` Sector 0.
-- On uninstall, factory `/dev/ffx00` Sector 0 is restored **first** so a power cut at any later step still leaves a bootable Stock Mazda Connect head unit.
+- All payload writes (relocated `resources`, `mmcblk0p3` Stage 2/factory store, `mmcblk0p4:/mzd-boot/os/`, `/dev/ffx00` tail Stage 1 SPL) must complete and pass full physical read-back SHA-256 verification (`fsync` + `ioctl(BLKFLSBUF)`) **before** flipping `/dev/ffx00` Sector 0.
+- On uninstall (`Restore Factory`), factory `/dev/ffx00` Sector 0 is restored **first** so a power cut at any later step still leaves a bootable Stock Mazda Connect head unit.
 
 ## INV-06: Renesas VIP MCU Watchdog Keepalive
 - Stock Mazda's Renesas VIP MCU resets the i.MX6Q CPU after `~20 s` without valid SPI `0x0030` heartbeat traffic.

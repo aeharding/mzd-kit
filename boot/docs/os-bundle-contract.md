@@ -8,27 +8,28 @@
 
 `boot/` has **zero** compile-time, runtime, or operational dependency on `mzdd`, `libmzd`, `mzd-protocol`, `mzd-pack`, Wayland, or any specific guest OS:
 
-- `mzd-boot-layout`, `mzd-boot-kexec`, `mzd-boot-menu`, and `mzd-boot-cli` (`mzd-boot`) carry **zero external crate dependencies** and enforce `#![forbid(unsafe_code)]` across all planning, SHA-256, manifest, FDT, TOOB, zImage, proportional Inter UI renderer, and PNG validation modules.
-- `mzd-carrier` (Stock Linux 3.0.35 static musl carrier) and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Split-TOOB tool) depend only on `libc` and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
+- `mzd-boot-layout`, `mzd-boot-kexec`, `mzd-boot-menu`, and `mzd-boot-cli` (`mzd-boot`) carry **zero external crate dependencies** and enforce `#![forbid(unsafe_code)]` across all planning, `MZB1 v2`, `os/meta.toml`, storage classification (`classify_cmu_storage`), SHA-256, manifest, FDT, TOOB, zImage, proportional Inter UI renderer, and PNG validation modules.
+- `mzd-carrier` (Stock Linux 3.0.35 static musl carrier) and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Stage 1 + Pure-Stock-`3.0.35` Stage 2 orchestrator) depend only on `libc` and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
 - `boot/usb-bootstrapper/` (`mzd-bootstrap.sh`, `mzd-bootstrap-hook.sh`, `build-usb-bootstrapper.sh`, `serial-install.sh`) is pure POSIX `/bin/sh` (BusyBox 1.20 safe) and knows only the `cmu-boot.toml` + `mzd-carrier` bundle boundary.
 
 This boundary is mechanically enforced by `scripts/check-safety-invariants.sh` (`[12/20]`).
 
 ---
 
-## 2. Live-USB / SD Bundle Contract (`cmu-boot.toml`, Schema v1)
+## 2. USB Bundle Contract (`cmu-boot.toml`, Schema v1)
 
-Any OS image can boot in **Mode A (Live USB / SD, zero internal flash writes)** by placing a standard FAT32 root containing `cmu-boot.toml`, `mzd-carrier`, the verified kernel/DTB/optional initramfs, and (for Stock 3.0.35 chainloading) `oc_kexec_jump.ko`:
+Any OS image can boot in **Mode A (Live-USB Try, zero internal flash writes)** or install into **Mode B (Two-Stage Single-Slot `p4:/mzd-boot/os/`)** by placing a standard FAT32 root containing `cmu-boot.toml`, `mzd-carrier`, the verified kernel/DTB/optional initramfs, Two-Stage Stage 1 (`MZD1 abi_ver >= 2`) + Stage 2 overlay + `rootfs.tar`, and (for Stock 3.0.35 chainloading) `oc_kexec_jump.ko`:
 
 ```toml
 schema = 1
+id = "my-custom-os"                      # optional stable machine id ([a-z0-9][a-z0-9_-]{0,47})
 name = "My Custom CMU Linux"             # optional (falls back to "<unnamed>" when omitted/blank)
 version = "0.5.0"                        # optional short ASCII <= 24 chars (formats as "<Name> <Version>")
 board = "mazda-gen1-imx6q"
 kexec_module = "boot/oc_kexec_jump.ko"   # required for Stock 3.0.35 carrier; optional for Linux-to-Linux kexec
 kernel = "boot/zImage"
 dtb = "boot/imx6q-mazda-cmu.dtb"
-initramfs = "boot/initramfs.cpio.zst"    # optional (omit when embedded in zImage or rootfs on USB)
+initramfs = "boot/initramfs.cpio.zst"    # optional (retired `mzd_boot_initramfs` key fails closed!)
 # cmdline = "console=ttymxc1,115200 ..." # optional extra kernel bootargs
 
 [sha256]
@@ -43,21 +44,28 @@ defer_on_reverse = true                  # FMVSS 111: exit 13 without kexec whil
 escape_hatch = "hold-back"               # "hold-back" (Commander Back key / escape flag) or "none"
 ```
 
+### Optional OS-Sourced First-Time Install Tips (`boot/install-tips.txt`)
+
+To keep `mzd-boot` strictly OS-agnostic, an OS packager (`mzd-pack` via `install_tips = [...]` in `mzd-guest.toml`) may optionally include a plain-text `boot/install-tips.txt` (covered by `SHA256SUMS`, `<= 4,096 B`, non-symlink, up to `8` lines of `<= 72`-byte printable ASCII):
+
+- Displayed **strictly during full first-time installs** (omitted on quick updates and Restore Factory).
+- Missing or empty `boot/install-tips.txt` cleanly displays zero tips (OS-agnostic default).
+
 ### Offline & On-Device Validation
 
-Any bundle directory can be validated read-only (zero flash writes, rejects symlinks, verifies SHA-256, ARMv7 `zImage` header, and FDT v17 structure) with:
+Any bundle directory can be validated read-only (zero flash writes, rejects symlinks and retired `mzd_boot_initramfs` keys, verifies SHA-256, `MZD1 abi_ver >= 2`, ARMv7 `zImage` header, and FDT v17 structure) with:
 
 ```bash
 mzd-boot verify-bundle --boot-dir /path/to/cmuboot [--json]
 ```
 
-And packed deterministically for a FAT32 Live USB stick with:
+And checked against all release-readiness gates (including static musl ELF ABI and zero bench/telnet tokens in both TOML and raw DTB) via:
 
 ```bash
-mzd-carrier pack --artifact-dir <ARTIFACTS> --out-dir /Volumes/CMUBOOT
+./scripts/verify-consumer-stick.sh /path/to/cmuboot --mzd-pack <BIN> --mzd-boot <BIN>
 ```
 
-### Runtime Boot, Settle & Escape Semantics
+### Runtime Live-USB Boot, Settle & Escape Semantics
 
 1. **Pre-Boot Anti-Bootloop Decrement:** Before `kexec`, `mzd-carrier` atomically decrements `remaining_attempts` in `cmu-boot.state` (`status=unsettled`) and `fsync`s the file and directory.
 2. **OS-Agnostic Healthy Settle:** Once the booted OS confirms its own critical health criteria (display scanout, Renesas VIP heartbeat, hardware `DO_WDI` watchdog), it invokes:
@@ -74,42 +82,26 @@ mzd-carrier pack --artifact-dir <ARTIFACTS> --out-dir /Volumes/CMUBOOT
 
 ---
 
-## 3. Installed A/B Slot Bundle Contract (`os-bundle.toml`, Schema v1)
+## 3. Installed Single-Slot Contract (`p4:/mzd-boot/os/` + `MZB1 v2`)
 
-For **Mode B (Internal Dual-Boot on `mmcblk0p3`)**, an OS installer or OTA updater provides a signed `os-bundle.toml` manifest (with detached `os-bundle.toml.sig` verified against the distributor's pinned Ed25519 key):
+For **Mode B (Two-Stage Daily-Driver Install)**, the installed OS lives in a single canonical directory on `mmcblk0p4` while all mutable boot-control state lives exclusively in `MZB1 v2` on `mmcblk0boot1` (`boot-state.toml` and dual A/B `slots/{a,b}` directories are retired):
 
-```toml
-schema = 1
-os_id = "example-os"
-os_version = "2.1.0"
-min_mzd_boot_version = "0.4.0"
-min_slot_mib = 192
-min_persist_mib = 64
-
-[kernel]
-path = "boot/zImage-dtb"
-sha256 = "<64-hex>"
-
-[initramfs]
-path = "boot/initramfs.cpio.zst"
-sha256 = "<64-hex>"
-
-[rootfs]
-# Optional read-only squashfs/ext4 rootfs image stored inside the active A/B slot on mmcblk0p3
-path = "slot/rootfs.img"
-sha256 = "<64-hex>"
-
-[safety]
-max_unsettled_boots = 2
-defer_on_reverse = true
-escape_hatch = "hold-back"
+```text
+mmcblk0p4:/mzd-boot/
+├── os/
+│   ├── boot/            # zImage, board.dtb, initramfs.cpio.{zst,gz}, optional cmdline
+│   ├── rootfs/          # Installed OS rootfs (mounted RO + switch_root by slot-init)
+│   └── meta.toml        # Immutable OS identity (schema = 1, id, name, version, rootfs_tar_sha256)
+└── persist/             # Persistent OS data (settings, pairings, shader cache)
 ```
 
-### A/B Slot State Machine (`mmcblk0p3:/mzd-boot/boot-state.toml`)
+### Atomic Single-Slot Updates & `MZB1 v2` State Machine
 
-1. **Pre-Boot Decrement (Atomic):** Decrements `remaining_attempts`, writes `status = "unsettled"`, and `fsync`s before kexec.
-2. **Healthy Settle:** Guest OS settles the active slot once healthy, restoring `status = "settled"` and `remaining_attempts = max_unsettled_boots`.
-3. **Automatic Rollback:** Exhausting `remaining_attempts == 0` on a newly updated **Slot B** automatically rolls `active_slot` back to the last known-good **Slot A**; if both slots fail (or an escape hatch / Reverse / `boot-stock` triggers), `mzd-boot` falls through cleanly to **Stock Mazda Connect**.
+1. **Power-Cut-Safe Atomic Swap (`os.next → os`):** Updates stage completely into `p4:/mzd-boot/os.next/` (requiring `<= 192 MiB` OS size for EU worldwide compatibility so `os/` and `os.next/` coexist during staging), verify SHA-256, and commit via `rename(os → os.prev)` + `rename(os.next → os)` + `fsync(mzd-boot)` + delete `os.prev`. On any interrupted cut, `recover_interrupted_os_swap()` finishes promotion or restores intact `os.prev`.
+2. **Dual-Sector `MZB1 v2` (`mmcblk0boot1` sectors `1` & `5`, `schema_ver = 2`, `STAGE1_ABI_VERSION = 2`):**
+   - **Zero-write steady-state boots (`mzb_w = 0`):** Once settled (`trial_pending == 0`, `boot_attempts == 0`, `next_action == NONE`), Stage 1 boots `p4:/mzd-boot/os/boot/` (`mzd_boot.target=os`) with **zero `boot1` writes**.
+   - **3-strike trial & fallback:** Fresh installs/updates arm `trial_pending = 1` (up to `max_attempts = 3`). Healthy OS startup settles `MZB1 v2` via `mzd-boot mzb1 settle` (sole settle authority). Exhausting 3 strikes routes automatically to Stage 2 Recovery on kernel-RO `p3` (`MZB1_RC_STRIKE_EXHAUSTED`, 12 s auto-boot to preserved Stock Mazda Connect).
+   - **Legacy `MZB1 v1` fail-closed route:** Stage 1 v2 recognizes CRC-valid `schema_ver == 1` blocks with zero `boot1` writes and routes straight to Stage 2 on `p3` for seamless in-place `v1 → v2` migration.
 
 ---
 
@@ -120,8 +112,7 @@ Reverting a Mazda Connect Gen-1 head unit to **100% bit-exact factory stock (0 b
 | Mode | Footprint Touched | Trigger (Zero Guest-OS Dependence) | Atomic 0-Byte-Diff Restoration |
 | --- | --- | --- | --- |
 | **Mode A (Live USB + `mzd-bootstrap`)** | `/jci/scripts/stage_1.sh` isolated marker block + `/jci/scripts/mzd-bootstrap-hook.sh` + `.mzd-boot-orig` backup (zero raw flash / eMMC partition writes) | Pull USB/SD (immediate Stock boot), then insert FAT32 Uninstall USB (`build-usb-bootstrapper.sh --uninstall-mode` -> 0-byte `UNINSTALL_MZD_BOOTSTRAP`; legacy `UNINSTALL_GREENLIGHT_BOOTSTRAP` also honored) or run `mzd-bootstrap.sh uninstall` | Strips `# BEGIN MZD-BOOT BOOTSTRAP` (and any legacy `# BEGIN GREENLIGHT BOOTSTRAP` / `# BEGIN GREENLIGHT CARRIER HOOK` blocks), removes hook + backup files, and restores `/jci/scripts/stage_1.sh` **0 bytes different** from factory backup (preserving co-resident Open Connect / AIO edits if present). |
-| **Mode B — Silicon-Proven Fast-Boot (Split-TOOB)** | `/dev/ffx00` Sector 0 + unused tail sectors `8,192..44,680` + `mmcblk0boot1` (incl. mirrored write-once `MZF1` factory Sector-0 anchor at `0x00400`/`0x00C00`, with read-only fallback to embedded `/lib/stock/ffx00-stock.bin[0..512]`; `mmcblk0p1` & `mmcblk0p2` **100% untouched**; SPI-NOR read-only) | Zero-USB Uninstall directly from Commander-only `mzd-boot menu` (hold Back on power-on or 3× crash recovery), working OS Settings (`CmdUninstall`), OR drop 0-byte `boot-stock` on FAT32 USB -> `~4 s` Stock `3.0.35` PID-1 flash helper (`option-a2-ffx00 revert --restore-erased-fill --scrub-boot1`) | Restores factory `/dev/ffx00` Sector 0 **first** (power-cut safe: unit boots bone-stock immediately), refills tail sectors `8,192..44,680` back to factory `0xFE` erased fill, and scrubs `mmcblk0boot1` back to its recorded `MZF1` factory fill byte (`PARTITION_ACCESS=0`) -> **0 bytes different** across every flash chip. |
-| **Mode B — Planned Internal A/B Slots (`mmcblk0p3`)** | Adds `mmcblk0p1` tail shrink + `mmcblk0p3` ext4 A/B slots (`mmcblk0p2` remains bit-identical; dry-run verifiable via `mzd-boot plan` / `mzd-boot verify-revert`) | Same Stock `3.0.35` escape path (`boot-stock` / `mzd-boot reboot-stock`) completely outside the guest OS | Restores factory `/dev/ffx00` Sector 0 first, restores bit-exact 512 B factory MBR (`p1` expanded & verified with Stock `mkfs.relfs`/`fsck.relfs`, `p3` removed, `p2` untouched), and wipes `/dev/ffx00` tail to `0xFE`. |
+| **Mode B (Two-Stage `mzd-boot` + 4-Part `p3`/`p4`)** | `/dev/ffx00` Sector 0 + dynamic unused tail (`~77 KiB` Stage 1), `mmcblk0boot1` (`MZB1 v2` + `MZF1`), `mmcblk0p1` shrunk slack + `p3` (`16 MiB` RO Stage 2) + `p4` (`512–1,968 MiB` OS sandbox); `p2`, SPI-NOR, `OCOTP`, `/dev/ffx01`, and Stock `/dev/ffx00` kernel window **0 bytes changed** | **Hold `Back` while booting** (or Settings `Boot Options…` / `Restore Factory` → instant Stage 2 on kernel-RO `p3`) + plug in any ordinary `>= 3 GB` FAT32 USB drive or writable SD card (calibrated VIP `>= 11.0 V`) | Backs up shrunk `p1` to `MZD_RECOVERY/` + `sync(2)+fsync(blkdev)`, restores factory `/dev/ffx00` Sector 0 **first** (car boots bone-stock immediately), refills `/dev/ffx00` tail to `0xFE`, restores exact `512 B` factory MBR (`p1` expanded & verified via Stock `mkfs.relfs`/`fsck.relfs`, `p3`/`p4` removed, `p2` untouched), scrubs `mmcblk0boot1` to recorded factory fill (`PARTITION_ACCESS=0`), and enforces USB removal before `Restart` → **`BONE_STOCK_FLASH_EXACT_MATCH=3/3`** (**0 bytes different** across every chip). |
 
 ---
 
@@ -130,6 +121,6 @@ Reverting a Mazda Connect Gen-1 head unit to **100% bit-exact factory stock (0 b
 Regardless of userspace stack, every guest OS booted by `mzd-boot` MUST preserve the Mazda Gen-1 zero-brick contract:
 
 - Keep SPI-NOR (`ecspi1` / `mtd0..mtd8`), raw NAND (`gpmi` / `ffx*`), and OCOTP eFuses permanently disabled / read-only in kernel config and DTS (`13` mandatory Kconfig lock-offs).
-- Leave `mmcblk0p2` (`/tmp/mnt/data_persist`), `mmcblk0boot0`, and `mmcblk0rpmb` untouched during normal runtime.
+- Leave `mmcblk0` MBR, `mmcblk0p1`, `mmcblk0p2` (`/tmp/mnt/data_persist`), `mmcblk0p3` (16 MiB Stage 2), `mmcblk0boot0`, and `mmcblk0rpmb` unconditionally kernel-locked read-only (`0010` Patch `MAZDA_P4_PARTNO = 4`).
 - Service the Renesas VIP MCU SPI heartbeat (`/dev/spidev1.0`, `0x0030`) and hardware watchdog `DO_WDI` (`gpio-84`) before their hardware reset ceilings (`~20 s` / `~4.7 s`).
-- Scope persistent writes exclusively to removable Live-USB media (Mode A) or `mmcblk0p3` / opt-in `mmcblk0boot1` with `PARTITION_ACCESS = 0` restore before any Stock kexec handoff (Mode B).
+- Scope persistent writes exclusively to removable Live-USB media (Mode A) or `mmcblk0p4:/mzd-boot/persist/` / `mmcblk0boot1` (`MZB1 v2` settle only, `mzb_w = 0` steady-state) with `PARTITION_ACCESS = 0` restore before any Stock kexec handoff (Mode B).

@@ -2180,7 +2180,7 @@ cargo run --release --bin mzd-pack -- pack \
 
     <section class="ov-section" id="run-modes">
       <h2>Try from USB, or Install for Daily Driving</h2>
-      <p class="ov-lead">Kick the tires straight from a USB stick, then install alongside Mazda Connect into dedicated read-only A/B slots for a ~2.0&ndash;3.0&nbsp;s cold boot with no USB stick required.</p>
+      <p class="ov-lead">Kick the tires straight from a USB stick, then install alongside Mazda Connect into Two-Stage <code>p3</code>/<code>p4</code> for a live-proven <code>~3.15&nbsp;s</code> cold boot with zero <code>boot1</code> writes and no USB stick required.</p>
       <div class="benefit-grid">
         <div class="benefit-card">
           <div class="run-icon usb" aria-hidden="true">
@@ -2206,8 +2206,8 @@ cargo run --release --bin mzd-pack -- pack \
               <circle cx="18.2" cy="16" r="1.05" fill="currentColor" stroke="none"/>
             </svg>
           </div>
-          <h3>Install (~2.0&ndash;3.0&nbsp;s cold boot) &mdash; your real daily driver</h3>
-          <p>Installs tiny <code>77.1 KiB</code> standalone Stage&nbsp;1 <code>mzd-boot</code> in unused boot flash (<code>1.85 s</code> flash), a <code>16 MiB</code> kernel-RO Stage&nbsp;2 rescue partition (<code>p3</code>), and your system in dedicated A/B slots on <code>mmcblk0p4</code> (<code>~2.0&ndash;3.0 s</code> cold boot). Mazda&rsquo;s permanent factory bootloader chip, factory Mazda Connect kernel, and car settings (<code>p2</code>) stay <strong>0 bytes changed</strong>.</p>
+          <h3>Install (~3.15&nbsp;s live-proven cold boot) &mdash; your real daily driver</h3>
+          <p>Installs tiny <code>~77 KiB</code> bare-metal Stage&nbsp;1 <code>mzd-boot</code> (<code>MZB1 v2</code>, <code>1.85 s</code> flash, <code>mzb_w = 0</code> steady-state), a <code>16 MiB</code> kernel-RO Stage&nbsp;2 rescue partition (<code>p3</code>), and your single installed OS on <code>p4:/mzd-boot/os/</code> with Mesa <code>24.0.9</code> tmpfs shader caching (<code>3.15 s</code> cold boot, <strong>0</strong> eMMC shader writes on Boot #2+). Mazda&rsquo;s permanent factory bootloader chip, factory Mazda Connect kernel, and car settings (<code>p2</code>) stay <strong>0 bytes changed</strong>.</p>
         </div>
       </div>
     </section>
@@ -2224,18 +2224,18 @@ cargo run --release --bin mzd-pack -- pack \
         </div>
         <div class="journey-step">
           <span class="journey-pct">02 &middot; INSTALL</span>
-          <h4>Install (~2.0&ndash;3.0&nbsp;s boot)</h4>
-          <p>First install carves RO Stage&nbsp;2 (<code>p3</code>) + A/B slots (<code>p4</code>) once (~6&ndash;7&nbsp;min NA); later A/B swaps take ~10&ndash;25&nbsp;s with 0 Mazda <code>p1</code>/NAND writes.</p>
+          <h4>Install (~3.15&nbsp;s cold boot)</h4>
+          <p>First install passes 4 Storage Guards (<code>&ge; 11.0 V</code>) and carves RO Stage&nbsp;2 (<code>p3</code>) + <code>p4:/mzd-boot/os/</code> once (<code>5m 44s</code> NA); later atomic updates take ~10&ndash;25&nbsp;s with 0 Mazda <code>p1</code>/NAND writes.</p>
         </div>
         <div class="journey-step">
           <span class="journey-pct">03 &middot; RECOVER</span>
           <h4>Something broke?</h4>
-          <p><strong>Hold Back while booting</strong> (or let 3&times; A/B rollback &amp; Recovery kick in). Standalone Commander-only, ghost-touch immune, <code>ro</code> slots.</p>
+          <p><strong>Hold Back while booting</strong> (or let 3-strike <code>MZB1 v2</code> trial fall back to Stage&nbsp;2 / Stock). Standalone Commander-only off RO <code>p3</code>, ghost-touch immune.</p>
         </div>
         <div class="journey-step finish">
           <span class="journey-pct">04 &middot; SWITCH / RESTORE</span>
           <h4>Switch or Restore Factory</h4>
-          <p>Swap in ~10&ndash;25&nbsp;s, or plug in any ordinary 3&nbsp;GB USB (~5&ndash;6&nbsp;min NA, zero laptop) to restore 0-byte-diff bone-stock Mazda Connect.</p>
+          <p>Atomic <code>os.next &rarr; os</code> swap in ~10&ndash;25&nbsp;s, or plug in any ordinary 3&nbsp;GB USB (<code>5m 39s</code> NA, zero laptop) to restore 0-byte-diff bone-stock Mazda Connect.</p>
         </div>
       </div>
 
@@ -2275,27 +2275,27 @@ cargo run --release --bin mzd-pack -- pack \
               <td>Exact 512 B factory MBR &amp; full <code>p1</code> restored</td>
             </tr>
             <tr>
-              <td><strong>Stage&nbsp;2 rescue &amp; Custom OS slots (<code>p3</code> RO + <code>p4</code>)</strong><br><span style="color:#93a3b8;font-size:12px;"><code>p3</code> 16 MiB kernel-RO Stage&nbsp;2 + <code>p4</code> 512&ndash;1,968 MiB by region</span></td>
+              <td><strong>Stage&nbsp;2 rescue &amp; Custom OS partition (<code>p3</code> RO + <code>p4</code>)</strong><br><span style="color:#93a3b8;font-size:12px;"><code>p3</code> 16 MiB kernel-RO Stage&nbsp;2 + <code>p4</code> 512&ndash;1,968 MiB by region</span></td>
               <td><span class="fp-zero">Not created</span></td>
-              <td><span class="fp-rev">RO Stage&nbsp;2 (<code>p3</code>) + symmetric A/B OS &amp; <code>persist/</code> (<code>p4</code>)</span> <span style="color:#93a3b8;font-size:12px;">(Patch <code>0010</code> LBA fence)</span></td>
+              <td><span class="fp-rev">RO Stage&nbsp;2 (<code>p3</code>) + single <code>p4:/mzd-boot/os/</code>, atomic <code>os.next/</code> headroom &amp; <code>persist/</code></span> <span style="color:#93a3b8;font-size:12px;">(Patch <code>0010</code> LBA fence)</span></td>
               <td>Removed completely</td>
             </tr>
             <tr>
               <td><strong>Unused eMMC auxiliary slot (<code>boot1</code>)</strong><br><span style="color:#93a3b8;font-size:12px;">1&ndash;4 MiB hardware slot untouched by Mazda Connect</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
-              <td><span class="fp-rev"><code>MZB1</code> A/B control + <code>MZF1</code> factory anchor + settings</span></td>
+              <td><span class="fp-rev">Atomic <code>MZB1 v2</code> (<code>mzb_w = 0</code> steady-state) + write-once <code>MZF1</code> factory anchor</span></td>
               <td>Scrubbed to factory fill (<code>0x00</code>/<code>0xFF</code>), <code>PART=0</code></td>
             </tr>
             <tr>
-              <td><strong>Factory Mazda Connect kernel &amp; initrd</strong><br><span style="color:#93a3b8;font-size:12px;">NAND <code>/dev/ffx00</code> sectors <code>1..=7,788</code> (3.99 MiB)</span></td>
+              <td><strong>Factory Mazda Connect kernel &amp; initrd</strong><br><span style="color:#93a3b8;font-size:12px;">NAND <code>/dev/ffx00</code> dynamic Stock <code>TOOB</code> window (3.99 MiB on 74.00.324A)</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
               <td><span class="fp-zero">0 bytes changed</span> <span style="color:#93a3b8;font-size:12px;">(SHA-256 verified)</span></td>
               <td>Never touched</td>
             </tr>
             <tr>
-              <td><strong>Boot pointer &amp; unused flash tail</strong><br><span style="color:#93a3b8;font-size:12px;">512 B Sector 0 + 17.8 MiB empty <code>0xFE</code> space</span></td>
+              <td><strong>Boot pointer &amp; unused flash tail</strong><br><span style="color:#93a3b8;font-size:12px;">512 B Sector 0 + dynamic empty <code>0xFE</code> tail</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
-              <td><span class="fp-rev">Tiny <code>77.1 KiB</code> Stage&nbsp;1 <code>mzd-boot</code> ONLY (<code>1.85 s</code> flash)</span></td>
+              <td><span class="fp-rev">Tiny <code>~77 KiB</code> Stage&nbsp;1 <code>mzd-boot</code> ONLY (<code>1.85&ndash;2.06 s</code> flash)</span></td>
               <td>Sector 0 restored <strong>first</strong>; tail back to <code>0xFE</code></td>
             </tr>
             <tr>
@@ -2319,20 +2319,20 @@ cargo run --release --bin mzd-pack -- pack \
 
       <div class="benefit-grid">
         <div class="benefit-card">
-          <h3>Hold Back while booting &middot; Clean standalone boundary</h3>
-          <p>Pressing <strong>Install</strong> on the 1-screen USB popup (in Mazda Connect or a custom system) or <strong>Restore Factory</strong> in Settings reboots cleanly (~2&nbsp;s) straight into <code>mzd-boot</code>&rsquo;s confirm screen; pressing <strong>Cancel</strong> returns straight back to your default system. At any startup (or right after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> reset), <strong>Hold Back</strong> opens Commander-only <code>mzd-boot</code> (<code>0 ms</code> normal boot overhead, 100% ghost-touch immune, day/night brightness, 3&times; crash auto-recovery).</p>
+          <h3>Hold Back while booting &middot; Instant <code>WDOG1</code> Exit</h3>
+          <p>Pressing <strong>Install</strong> on the 1-screen USB popup or <strong>Boot Options&hellip;</strong> / <strong>Restore Factory</strong> in Settings reboots cleanly (~2&nbsp;s) straight into Stage&nbsp;2 <code>mzd-boot</code>; pressing <strong>Exit</strong> / <strong>Cancel</strong> triggers an instant hardware <code>WDOG1</code> reset straight back to your default system. At any startup (or after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> reset), <strong>Hold Back</strong> opens Commander-only Stage&nbsp;2 off RO <code>p3</code> (<code>0 ms</code> normal overhead, ghost-touch immune, 3-strike trial recovery).</p>
         </div>
         <div class="benefit-card">
           <h3>Set default with physical &#9733; Favorites</h3>
           <p>Highlight <strong>Boot &lt;Name&gt;</strong> or <strong>Boot Mazda Connect</strong> and press the console <strong>&#9733; Favorites</strong> button (<code>Rotate &middot; OK &middot; &#9733; Default &middot; Back</code>) to choose which system boots automatically at power-on. Installing or updating always moves <strong>&#9733;</strong> default to the newly installed build.</p>
         </div>
         <div class="benefit-card">
-          <h3>Live USB hotplug: First Install (~6&ndash;7&nbsp;min NA) &amp; ~10&ndash;25&nbsp;s Swaps</h3>
-          <p>Selecting <strong>Install</strong> shows <strong>Install &lt;Name&gt;?</strong> (<code>Current</code> / <code>New</code>, quiet <code>mzd-boot</code> version line only when changed, 2-row <code>Cancel</code> &middot; <code>Install</code>). First-time install creates <code>mmcblk0p3</code> once (measured <strong>~6&ndash;7&nbsp;min</strong> / <code>6m 56s</code> on NA 877&nbsp;MiB <code>p1</code>; EU ~15&ndash;18&nbsp;min, comfortably inside Mazda&rsquo;s 25-min ACC shutoff &mdash; still keep the friendly 5-min brake/door reminder). Later A/B swaps take <strong>~10&ndash;25&nbsp;s</strong> with <strong>0 Mazda <code>p1</code> / NAND writes</strong>.</p>
+          <h3>Live USB hotplug: First Install (<code>5m 44s</code> NA) &amp; ~10&ndash;25&nbsp;s Atomic Swaps</h3>
+          <p>First-time install passes all 4 read-only Storage Guards (<code>&ge; 11.0 V</code>), shows optional OS-sourced <code>boot/install-tips.txt</code> on full installs, and creates <code>p3</code>/<code>p4</code> once (measured <strong><code>5m 44s</code></strong> / <code>343.70 s</code> NA; EU ~15&ndash;18&nbsp;min). Later single-slot updates stage into <code>os.next/</code> and perform a power-cut-safe atomic swap in <strong>~10&ndash;25&nbsp;s</strong> with <strong>0 Mazda <code>p1</code> / NAND writes</strong>, unlocking <strong>Restart</strong> only after USB unplug.</p>
         </div>
         <div class="benefit-card">
-          <h3>Restore Factory (~5&ndash;6&nbsp;min NA, 14/14 0-byte-diff verified)</h3>
-          <p><strong>Never use Restore Factory just to update or switch &mdash; just plug in the new USB drive. It swaps cleanly in seconds without touching Mazda&rsquo;s storage.</strong> When selling the car, select <strong>Restore Factory</strong> &rarr; <strong>Restore Factory?</strong> (<code>Removes &lt;Name&gt; &lt;Ver&gt; and mzd-boot.</code>). Plug in any ordinary 3&nbsp;GB FAT32 USB drive (or writable dash SD card &mdash; <code>USB drive ready for temporary backup.</code>, your files untouched, zero laptop) to run <strong>Restoring Factory</strong> (measured <strong>~5&ndash;6&nbsp;min</strong> / <code>5m 48s</code> NA, 14/14 cryptographic 0-byte-diff bone-stock verified).</p>
+          <h3>Restore Factory (<code>5m 39s</code> NA, <code>3/3</code> bone-stock verified)</h3>
+          <p><strong>Never use Restore Factory just to update or switch &mdash; just plug in the new USB drive. It swaps cleanly in seconds without touching Mazda&rsquo;s storage.</strong> When selling the car, select <strong>Restore Factory</strong>, plug in any ordinary 3&nbsp;GB FAT32 USB drive (or writable dash SD card, your files untouched, zero laptop, <code>&ge; 11.0 V</code>) to run <strong>Restoring Factory</strong> (measured <strong><code>5m 39s</code></strong> / <code>338.71 s</code> NA, <code>BONE_STOCK_FLASH_EXACT_MATCH=3/3</code>), then unplug USB to unlock <strong>Restart</strong>.</p>
         </div>
       </div>
 
@@ -3311,9 +3311,9 @@ cargo run --release --bin mzd-pack -- pack \
       </nav>
 
       <div class="sidebar-foot">
-        Two-Stage <code>#37</code> + <code>#38</code><br>
-        20/20 CI safety gates<br>
-        Zero OEM blobs in git
+        Two-Stage <code>MZB1 v2</code><br>
+        4 Storage Guards &middot; <code>&ge;11.0V</code><br>
+        20/20 CI safety gates
       </div>
     </aside>
 
@@ -3336,11 +3336,11 @@ cargo run --release --bin mzd-pack -- pack \
           </div>
           <div class="metric">
             <div class="metric-val cyan">1.85 s</div>
-            <div class="metric-lbl"><code>77.1 KiB</code> Stage&nbsp;1 flash (<code>19.2&times;</code> faster)</div>
+            <div class="metric-lbl"><code>~77 KiB</code> Stage&nbsp;1 flash (<code>19.2&times;</code> faster)</div>
           </div>
           <div class="metric">
-            <div class="metric-val green">4 / 4</div>
-            <div class="metric-lbl">Kernel <code>0010</code> RO writes blocked live</div>
+            <div class="metric-val green">3.15 s</div>
+            <div class="metric-lbl">Live cold boot (<code>mzb_w = 0</code>, tmpfs shaders)</div>
           </div>
           <div class="metric">
             <div class="metric-val cyan">0-byte</div>
@@ -3360,10 +3360,10 @@ cargo run --release --bin mzd-pack -- pack \
           A true brick happens when early boot firmware, hardware fuses, or factory recovery media are corrupted. <code>mzd-boot</code> <strong>never writes a single byte</strong> to Mazda&rsquo;s SPI-NOR factory bootloader chip (<code>IBS 1.68.10</code> / <code>IBC 1.68.21</code>, <code>mtd0..mtd8</code>), i.MX6Q <code>OCOTP</code> eFuses / HAB, Stock rootfs (<code>/dev/ffx01</code>), Stock kernel/initrd sectors (<code>/dev/ffx00</code> <code>1..=7,788</code>), or factory car settings (<code>mmcblk0p2</code>).
         </p>
 
-        <div class="flash-map" aria-label="NAND /dev/ffx00 sector layout showing protected Stock kernel and tiny 77.1 KiB Stage 1 in unused tail">
+        <div class="flash-map" aria-label="NAND /dev/ffx00 sector layout showing dynamic protected Stock window and tiny Stage 1 in unused tail">
           <div class="flash-map-title">
-            <strong>NAND <code>/dev/ffx00</code> Layout (<code>22.91 MB</code> = <code>44,744</code> sectors)</strong>
-            <span><code>77.1 KiB</code> Stage&nbsp;1 flashes in <strong><code>1.85&ndash;2.06 s</code></strong> &mdash; <code>19.2&times;</code> faster than old <code>35.55 s</code> Split-TOOB</span>
+            <strong>NAND <code>/dev/ffx00</code> Layout (dynamically probed via <code>BLKGETSIZE64</code>; <code>44,744</code> sectors on <code>74.00.324A</code>)</strong>
+            <span><code>~77 KiB</code> Stage&nbsp;1 (<code>abi_ver=2</code>) flashes in <strong><code>1.85&ndash;2.06 s</code></strong> &mdash; <code>19.2&times;</code> faster than retired <code>35.55 s</code> full-Linux flashes</span>
           </div>
           <div class="flash-bar">
             <div class="flash-seg rw">
@@ -3371,16 +3371,16 @@ cargo run --release --bin mzd-pack -- pack \
               <span>Atomic FlashFX CoW <code>TOOB</code> flip (last!)</span>
             </div>
             <div class="flash-seg ro">
-              <b>1 .. 7,788 (3.99 MiB)</b>
-              <span>Stock <code>3.0.35</code> kernel + initrd &mdash; 0 B written, SHA-256 verified</span>
+              <b>Dynamic Stock Window</b>
+              <span><code>1..=7,788</code> on <code>74.00.324A</code> &mdash; 0 B written, SHA-256 verified</span>
             </div>
             <div class="flash-seg dim">
-              <b>8,192</b>
-              <span>1-sec cmdline</span>
+              <b><code>cmdline</code></b>
+              <span>512-sec aligned (<code>8,192</code>)</span>
             </div>
             <div class="flash-seg s1">
-              <b>8,208 .. N (77.1 KiB)</b>
-              <span>Stage&nbsp;1 U-Boot SPL (<code>MZD1</code> CRC-32)</span>
+              <b><code>+16</code> (~77 KiB)</b>
+              <span>Stage&nbsp;1 U-Boot SPL (<code>MZD1 v2</code>)</span>
             </div>
             <div class="flash-seg dim">
               <b>Remaining Tail (0xFE)</b>
@@ -3388,7 +3388,7 @@ cargo run --release --bin mzd-pack -- pack \
             </div>
           </div>
           <p style="margin:0;font-size:12px;color:var(--dim);">
-            Every flash passes an instruction-exact simulator of <code>IBC 1.68.21</code>&rsquo;s FlashFX reader (including the <code>0x00912af8</code> bulk-loop off-by-one bug across <code>spp &isin; {1, 2, 4, 8, 16}</code>) and stores a write-once mirrored <code>MZF1</code> factory Sector-0 anchor in <code>mmcblk0boot1</code> before touching <code>/dev/ffx00</code>.
+            Guard&nbsp;#2 derives Stock&rsquo;s ceiling and tail alignment dynamically from each car&rsquo;s live <code>TOOB</code> + <code>BLKGETSIZE64</code>, simulates <code>IBC 1.68.21</code>&rsquo;s <code>0x00912af8</code> read bug across <code>spp &isin; {1, 2, 4, 8, 16}</code>, and pins a write-once mirrored <code>MZF1</code> factory Sector-0 anchor in <code>mmcblk0boot1</code> before touching <code>/dev/ffx00</code>.
           </p>
         </div>
 
@@ -3402,19 +3402,19 @@ cargo run --release --bin mzd-pack -- pack \
           <div class="cutover-step">
             <span class="cutover-tag">Step 1 &middot; Stage A</span>
             <h4>Write Unused Tail</h4>
-            <p>Writes cmdline sector <code>8,192</code> and <code>77.1 KiB</code> Stage&nbsp;1 <code>MZD1</code> at <code>8,208..N</code> (<code>1.85&ndash;2.06 s</code>) while Sector&nbsp;0 still points to unmodified Stock <code>zImage</code>.</p>
+            <p>Writes cmdline sector (<code>8,192</code>) and <code>~77 KiB</code> Stage&nbsp;1 <code>MZD1 v2</code> at <code>+16</code> (<code>1.85&ndash;2.06 s</code>) while Sector&nbsp;0 still points to unmodified Stock <code>zImage</code>.</p>
             <span class="cutover-foot">Power cut &rarr; Stock Mazda Connect</span>
           </div>
           <div class="cutover-step">
             <span class="cutover-tag">Step 2 &middot; Physical Verify</span>
             <h4><code>BLKFLSBUF</code> SHA-256</h4>
-            <p>Calls <code>fsync</code> + Linux <code>ioctl(BLKFLSBUF)</code> to bypass page cache and re-hashes tail AND Stock <code>1..=7,788</code> straight off physical NAND. Any mismatch aborts.</p>
+            <p>Calls <code>fsync</code> + Linux <code>ioctl(BLKFLSBUF)</code> to bypass page cache and re-hashes tail AND the entire protected Stock window straight off physical NAND. Any mismatch aborts.</p>
             <span class="cutover-foot">Power cut &rarr; Stock Mazda Connect</span>
           </div>
           <div class="cutover-step atomic">
             <span class="cutover-tag">Step 3 &middot; Stage B</span>
             <h4>Atomic 512 B Flip</h4>
-            <p>Commits the 512&nbsp;B <code>TOOB</code> table via FlashFX Pro&rsquo;s single-sector copy-on-write FTL, then verifies Sector&nbsp;0 + Stock <code>1..=7,788</code> readback.</p>
+            <p>Commits the 512&nbsp;B <code>TOOB</code> table via FlashFX Pro&rsquo;s single-sector copy-on-write FTL, then verifies Sector&nbsp;0 + protected Stock readback.</p>
             <span class="cutover-foot">Pre: Stock &middot; Post: Verified Stage&nbsp;1</span>
           </div>
         </div>
@@ -3431,29 +3431,29 @@ cargo run --release --bin mzd-pack -- pack \
             </thead>
             <tbody>
               <tr>
-                <td><strong>Install &mdash; Pre-Write Backup</strong><br><span style="color:var(--dim);font-size:12px;"><code>0%..~30%</code> (<code>p1</code> &rarr; USB + <code>sync(2)+fsync(blkdev)</code>)</span></td>
+                <td><strong>Install &mdash; Pre-Write Guards &amp; Backup</strong><br><span style="color:var(--dim);font-size:12px;">4 Storage Guards (<code>&ge; 11.0 V</code>) + <code>p1</code> &rarr; USB + <code>sync(2)+fsync(blkdev)</code></span></td>
                 <td><span class="fp-zero">0 bytes written to car</span></td>
-                <td>Boots 100% bone-stock <strong>Mazda Connect</strong>. Re-plug USB to <strong>Resume</strong> or delete <code>MZD_RECOVERY/</code> to cancel cleanly.</td>
+                <td>Boots 100% bone-stock <strong>Mazda Connect</strong>. Unsupported layouts show calm <code>Code: CMU-*</code> refusal + instant <code>WDOG1</code> <strong>Exit</strong>.</td>
               </tr>
               <tr>
-                <td><strong>Install &mdash; eMMC Split &amp; Verify</strong><br><span style="color:var(--dim);font-size:12px;"><code>~30%..~95%</code> (<code>p1</code> shrink, <code>p3</code> RO, <code>p4</code> OS, <code>fsck.relfs</code>)</span></td>
+                <td><strong>Install &mdash; eMMC Split &amp; Verify</strong><br><span style="color:var(--dim);font-size:12px;"><code>~30%..~95%</code> (<code>p1</code> shrink, <code>p3</code> RO, <code>p4:/mzd-boot/os/</code>, <code>fsck.relfs</code>)</span></td>
                 <td>Sector&nbsp;0 still points to Stock; <code>p2</code> untouched; verified <code>MZD_RECOVERY/</code> synced on USB</td>
                 <td>Boots factory <strong>Mazda Connect</strong>. Plug the same USB in &rarr; auto-detects <code>journal.toml</code> &rarr; <strong>Resume</strong> finishes cleanly.</td>
               </tr>
               <tr>
-                <td><strong>Install / Update &mdash; Stage&nbsp;A &amp; B</strong><br><span style="color:var(--dim);font-size:12px;"><code>77.1 KiB</code> tail write (<code>1.85&ndash;2.06 s</code>) &rarr; atomic <code>512 B</code> flip</span></td>
+                <td><strong>Install / Update &mdash; Stage&nbsp;A &amp; B</strong><br><span style="color:var(--dim);font-size:12px;"><code>~77 KiB</code> tail write (<code>1.85&ndash;2.06 s</code>) &rarr; atomic <code>512 B</code> flip</span></td>
                 <td>Tail verified off NAND before Sector&nbsp;0 ever changes; FlashFX CoW commits Sector&nbsp;0 atomically</td>
-                <td>Before flip: boots Stock (<strong>Resume</strong> finishes). After flip: boots verified Stage&nbsp;1 straight into <code>p4</code> Slot&nbsp;A.</td>
+                <td>Before flip: boots Stock (<strong>Resume</strong> finishes). After flip: Stage&nbsp;1 boots <code>p4:/mzd-boot/os/</code> under 3-strike <code>MZB1 v2</code> trial.</td>
               </tr>
               <tr>
-                <td><strong>A/B OS Swap or Update</strong><br><span style="color:var(--dim);font-size:12px;"><code>~10&ndash;25 s</code> (0 writes to <code>p1</code>, <code>p2</code>, <code>p3</code>, or <code>ffx00</code>)</span></td>
-                <td>Only inactive <code>p4</code> slot written; active slot &amp; previous <code>MZB1</code> sector intact</td>
-                <td>Boots previous working slot normally; new slot has 3-strike automatic rollback if it fails to start.</td>
+                <td><strong>Single-Slot Atomic Update / Switch</strong><br><span style="color:var(--dim);font-size:12px;"><code>~10&ndash;25 s</code> (<code>os.next &rarr; os</code>; 0 writes to <code>p1</code>, <code>p2</code>, <code>p3</code>, or <code>ffx00</code>)</span></td>
+                <td>Staged in <code>os.next/</code> while live <code>os/</code> stays untouched; 2-rename commit via <code>os.prev/</code></td>
+                <td><code>recover_interrupted_os_swap()</code> promotes complete <code>os.next</code> or restores intact <code>os.prev</code>; 3 failed trial boots fall back to Stage&nbsp;2 / Stock.</td>
               </tr>
               <tr>
                 <td><strong>Restore Factory</strong><br><span style="color:var(--dim);font-size:12px;">Restores Stock Sector&nbsp;0 <strong>first</strong>, then MBR/<code>p1</code>/<code>boot1</code></span></td>
                 <td>Car is already bootable into bone-stock Mazda Connect from Phase&nbsp;2 onward</td>
-                <td>Boots factory <strong>Mazda Connect</strong>; re-plugging USB runs <strong>Resume</strong> to finish full 0-byte-diff <code>p1</code> &amp; <code>boot1</code> restore.</td>
+                <td>Boots factory <strong>Mazda Connect</strong>; re-plugging USB runs <strong>Resume</strong> to finish full 0-byte-diff <code>p1</code> &amp; <code>boot1</code> restore (USB unplug unlocks <strong>Restart</strong>).</td>
               </tr>
             </tbody>
           </table>
@@ -3491,11 +3491,11 @@ cargo run --release --bin mzd-pack -- pack \
             </div>
             <div class="flash-seg rw">
               <b><code>p4</code> (OS Sandbox)</b>
-              <span>ONLY writable user partition (A/B + <code>persist/</code>)</span>
+              <span>ONLY writable user partition (<code>os/</code> + <code>persist/</code>)</span>
             </div>
             <div class="flash-seg s1">
               <b><code>boot1</code></b>
-              <span><code>MZB1</code>/<code>MZF1</code>/<code>GLC1</code> (<code>PART=0</code> on exit)</span>
+              <span><code>MZB1 v2</code> / <code>MZF1</code> (<code>mzb_w = 0</code> steady-state)</span>
             </div>
           </div>
           <p style="margin:0;font-size:12px;color:var(--dim);">
@@ -3505,15 +3505,15 @@ cargo run --release --bin mzd-pack -- pack \
 
         <div class="grid-2">
           <div class="card">
-            <h4><span class="badge b-green">KERNEL PATCH 0010</span> Immutable Hardware LBA Fence</h4>
+            <h4><span class="badge b-green">KERNEL PATCH 0010</span> Hard-Locked <code>MAZDA_P4_PARTNO = 4</code> Fence</h4>
             <p>
-              <code>0010-mmc-block-mazda-boot1-only-rw.patch</code> validates the 4-partition MBR at probe time and snapshots an immutable <code>[mazda_rw_start, mazda_rw_end)</code> + <code>partno == 4</code> hardware fence checked inside both <code>mmc_blk_mq_issue_rq</code> and <code>mmc_blk_rw_rq_prep</code>. Whenever <code>p4</code> exists, <code>p1</code>, <code>p2</code>, <strong>and <code>p3</code></strong> are unconditionally locked <code>-EROFS</code> (failing closed RO if <code>p4</code> fails validation &mdash; never unlocking <code>p3</code>). Raw <code>MMC_IOC_CMD</code> / <code>power_ro_lock</code> return <code>-EPERM</code>; <code>BLKROSET(0)</code> returns <code>-EROFS</code>.
+              <code>0010-mmc-block-mazda-boot1-only-rw.patch</code> compiles in <code>MAZDA_P4_PARTNO = 4</code> (legacy 3-partition <code>p3</code> RW fallback retired in <code>0826c53</code>) and enforces an immutable <code>[mazda_rw_start, mazda_rw_end)</code> + <code>partno == 4</code> hardware fence inside both <code>mmc_blk_mq_issue_rq</code> and <code>mmc_blk_rw_rq_prep</code>. <code>MBR</code>, <code>p1</code>, <code>p2</code>, <strong>and <code>p3</code></strong> stay unconditionally locked <code>-EROFS</code> forever. Raw <code>MMC_IOC_CMD</code> / <code>power_ro_lock</code> return <code>-EPERM</code>; <code>BLKROSET(0)</code> returns <code>-EROFS</code>.
             </p>
           </div>
           <div class="card">
-            <h4><span class="badge b-cyan">STAGE 1 U-BOOT</span> Compile-Time, <code>nm</code> &amp; Runtime Locks</h4>
+            <h4><span class="badge b-cyan">STAGE 1 U-BOOT v2</span> Compile-Time, <code>nm</code> &amp; Runtime Locks</h4>
             <p>
-              Mainline U-Boot <code>v2025.01</code> (<code>77.1 KiB</code> PIC, <code>ARCH_DMA_MINALIGN</code> guarded) enforces a 4-gate build audit (<code>.config</code> audit, ELF <code>nm</code> forbidden-symbol regex, <code>R_ARM_RELATIVE</code>-only PIC check, <code>&le; 96 KiB</code> cap + dual-address QEMU smoke) plus a <strong>double-fenced runtime write barrier</strong>: <code>mzb1_write_sector()</code> AND <code>drivers/mmc/mmc_write.c</code> patch <code>0003</code> compile out <code>mmc_berase</code> and reject every <code>mmc_bwrite</code> unless <code>hwpart == 2 &amp;&amp; blkcnt == 1 &amp;&amp; lba &isin; {1, 5}</code>.
+              Mainline U-Boot <code>v2025.01</code> (<code>STAGE1_SEMVER=2.0.0</code>, <code>ABI=2</code>, <code>ARCH_DMA_MINALIGN</code> guarded) enforces a 4-gate build audit (<code>.config</code> locks, ELF <code>nm</code> forbidden-symbol regex, C11 <code>mzb1_v2_test.c</code> 12-case truth table &amp; CRC <code>0xDCDC286A</code>, <code>R_ARM_RELATIVE</code>-only PIC, <code>&le; 96 KiB</code> cap + dual-address QEMU smoke) plus a <strong>double-fenced runtime write barrier</strong>: <code>mzb1_write_sector()</code> AND patch <code>0003</code> disable <code>mmc_berase</code> and reject every <code>mmc_bwrite</code> unless <code>hwpart == 2 &amp;&amp; blkcnt == 1 &amp;&amp; lba &isin; {1, 5}</code>.
             </p>
             <div class="lock-chips" aria-label="Disabled Stage 1 Kconfig hardware locks">
               <span class="lock-chip off">CONFIG_NAND=n</span>
@@ -3522,19 +3522,19 @@ cargo run --release --bin mzd-pack -- pack \
               <span class="lock-chip off">CONFIG_MXC_OCOTP=n</span>
               <span class="lock-chip off">CONFIG_EXT4_WRITE=n</span>
               <span class="lock-chip off">CONFIG_MMC_HW_PARTITIONING=n</span>
-              <span class="lock-chip ok">nm symbol gate: CLEAN</span>
+              <span class="lock-chip ok">nm + MZB1 v2 gate: PASS</span>
             </div>
           </div>
           <div class="card">
-            <h4><span class="badge b-purple">MZB1 CONTROL BLOCK</span> Dual-Sector CRC-32 &amp; 3-Strike Rollback</h4>
+            <h4><span class="badge b-purple">MZB1 v2 SINGLE-SLOT</span> Zero-Write Steady State &amp; 3-Strike Trial</h4>
             <p>
-              512&nbsp;B packed LE struct (21 C11 <code>_Static_assert</code>s, IEEE 802.3 CRC-32, strictly monotonic <code>seq</code>) ping-ponged across <code>boot1</code> sectors <code>1</code> (<code>0x0200</code>) and <code>5</code> (<code>0x0A00</code>) &mdash; disjoint from <code>GLC1</code> (<code>0/4</code>) and <code>MZF1</code> (<code>2..3/6..7</code>). If a newly flashed <code>pending_slot</code> fails to confirm healthy <strong>3 times</strong>, Stage&nbsp;1 rolls back automatically to the previous <code>active_slot</code>; if <code>active_slot</code> also hits 3 strikes, Stage&nbsp;1 boots Stage&nbsp;2 Recovery (12&nbsp;s auto-boot to Stock Mazda Connect).
+              512&nbsp;B packed LE struct (<code>schema_ver=2</code>, 21 <code>_Static_assert</code>s, CRC <code>0xDCDC286A</code>, monotonic <code>seq</code>) ping-ponged across <code>boot1</code> sectors <code>1</code> (<code>0x0200</code>) and <code>5</code> (<code>0x0A00</code>) &mdash; disjoint from <code>MZF1</code> (<code>2..3/6..7</code>); <code>boot-state.toml</code> and <code>GLC1</code> are retired. Once settled (<code>trial_pending=0</code>), daily boots run with <strong><code>mzb_w = 0</code></strong> (zero <code>boot1</code> writes, saving ~644&nbsp;ms cold). Unsettled installs/updates run 3-strike trial fallback to Stage&nbsp;2 / Stock; legacy <code>v1</code> blocks route fail-closed to Stage&nbsp;2 with 0 writes.
             </p>
           </div>
           <div class="card">
-            <h4><span class="badge b-green">ESCAPE HATCHES</span> Hold Back, Boot Options &amp; Unbrickable <code>p3</code></h4>
+            <h4><span class="badge b-green">ESCAPE HATCHES</span> Hold Back, Boot Options &amp; Instant <code>WDOG1</code> Exit</h4>
             <p>
-              Holding <strong>Back</strong> at power-on (or right after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> hard reset) is polled directly over VIP SPI (<code>0x00B3</code>/<code>0x009B</code>) with <strong>0 eMMC writes</strong> and launches Commander-only Stage&nbsp;2 straight from kernel-RO <code>p3</code>. In-OS <strong>Boot Options&hellip;</strong> (<code>CmdEnterBootMenu</code> <code>0x0169</code>) sets a one-shot <code>MZB1</code> boot-menu intent atomically. Even wiping <code>p4</code> leaves <code>p3</code> Stage&nbsp;2 and Stock Mazda Connect 100% intact.
+              Holding <strong>Back</strong> at power-on (or after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> hard reset) is polled directly over VIP SPI (<code>0x00B3</code>/<code>0x009B</code>) with <strong>0 eMMC writes</strong> and launches Commander-only Stage&nbsp;2 off kernel-RO <code>p3</code>. In-OS <strong>Boot Options&hellip;</strong> (<code>CmdEnterBootMenu</code> <code>0x0169</code>) sets a one-shot <code>MZB1 v2</code> intent; pressing <strong>Exit</strong> blanks LVDS and fires an instant hardware <code>WDOG1</code> reset. Even wiping <code>p4</code> leaves <code>p3</code> Stage&nbsp;2 and Stock 100% intact.
             </p>
           </div>
         </div>
@@ -3586,31 +3586,31 @@ cargo run --release --bin mzd-pack -- pack \
           </table>
         </div>
 
-        <h3>Six Concrete Mitigations Engineered for Unseen Cars</h3>
+        <h3>The 4 Storage-Gracefulness Guards (<code>0b8e0fc</code>) &amp; Unseen-Car Mitigations</h3>
         <div class="grid-3">
           <div class="card">
-            <h4><span class="badge b-green">01</span> Zero-Write Live-USB Try Mode</h4>
-            <p>Test display, Commander knob, audio, and backup camera straight from a FAT32 USB stick (<strong>0 bytes</strong> written internally) before ever installing.</p>
+            <h4><span class="badge b-green">GUARD #1</span> Upfront <code>boot1</code> Clean-Canvas Check</h4>
+            <p><code>verify_boot1_clean_canvas()</code> runs read-only before mounting USB RW or writing <code>journal.toml</code>, refusing unknown non-blank (<code>CMU-B1-01</code>) or undersized <code>boot1</code> (<code>CMU-B1-02</code>).</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-green">02</span> <code>O_RDONLY</code> Bootloader Allowlist</h4>
-            <p>Reads <code>mtd0</code>/<code>mtd2</code>/<code>mtd3</code> strictly read-only and aborts fail-closed if an unknown bootloader digest is encountered.</p>
+            <h4><span class="badge b-green">GUARD #2</span> Dynamic <code>/dev/ffx00</code> Stock Ceiling</h4>
+            <p><code>Ffx00Layout::from_factory_toob()</code> + <code>BLKGETSIZE64</code> derive Stock&rsquo;s ceiling, 512-sector-aligned cmdline, and 64-sector IBC headroom dynamically per car &mdash; never hardcoded.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-cyan">03</span> Dynamic <code>p1</code> RelFS Shrink Sizing</h4>
-            <p>Measures live <code>/tmp/mnt/resources</code> usage per car &mdash; never hardcodes NA sizes &mdash; keeping <code>+5%</code> + <code>16 MiB</code> metadata + up to <code>256 MiB</code> update cushion.</p>
+            <h4><span class="badge b-cyan">GUARD #3</span> Read-Only <code>classify_cmu_storage()</code></h4>
+            <p>Pure safe-Rust classifier runs on Stage&nbsp;2 entry before any mount or write, showing a calm <code>UnsupportedStorage</code> refusal screen (<code>Code: CMU-*</code>) + instant <code>WDOG1</code> <strong>Exit</strong>.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-cyan">04</span> Car-Specific Stock Backups First</h4>
-            <p>Extracts that car&rsquo;s <em>own</em> Stock <code>zImage</code>, <code>initrd</code>, <code>cmdline</code>, MBR &amp; Sector&nbsp;0 into synced USB <code>MZD_RECOVERY/</code> and kernel-RO <code>p3:/mzd-boot/factory/</code> before any mutation.</p>
+            <h4><span class="badge b-cyan">GUARD #4</span> Upfront RO <code>p1</code> + <code>11.0 V</code> SSOT</h4>
+            <p>Validates RO <code>p1</code> health &amp; shrink plan upfront and enforces single-sourced calibrated VIP <code>&ge; 11.0 V</code> (<code>MIN_SAFE_BATTERY_MV</code>) before Stage&nbsp;2 Install, Update, or Restore.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-purple">05</span> Pure-Stock-<code>3.0.35</code> Stage&nbsp;2</h4>
-            <p>Runs install, rescue, and Restore Factory on the car&rsquo;s <em>own native</em> Stock <code>3.0.35</code> kernel &amp; OEM eMMC/FlashFX/RelFS drivers &mdash; zero Linux-7 driver mismatch risk.</p>
+            <h4><span class="badge b-purple">MITIGATION</span> Zero-Write Try &amp; Pure-Stock-<code>3.0.35</code> Stage&nbsp;2</h4>
+            <p>Live-USB Try writes 0 internal bytes; Stage&nbsp;2 runs install/rescue/Restore on the car&rsquo;s <em>own native</em> Stock <code>3.0.35</code> kernel + car-specific backups in RO <code>p3:/mzd-boot/factory/</code>.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-purple">06</span> 7-Stage Cryptographic USB Gate</h4>
-            <p><code>verify-consumer-stick.sh</code> audits <code>SHA256SUMS</code>, zero bench flags in TOML &amp; raw DTB, static ARMv7 ELF ABI, <code>cprxd</code> BlueZ-DBus, and IBC size caps read-only.</p>
+            <h4><span class="badge b-purple">MITIGATION</span> 7-Stage Cryptographic USB Gate</h4>
+            <p><code>verify-consumer-stick.sh</code> audits <code>SHA256SUMS</code>, <code>MZD1 abi_ver &ge; 2</code>, zero bench flags in TOML &amp; raw DTB, static ARMv7 ELF ABI, <code>cprxd</code> BlueZ-DBus, and retired-key bans.</p>
           </div>
         </div>
 
@@ -3624,7 +3624,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <th>Shrunk <code>p1</code> (Free Kept)</th>
                 <th><code>p2</code> (<code>data_persist</code>)</th>
                 <th><code>p3</code> (Stage&nbsp;2 RO)</th>
-                <th><code>p4</code> (A/B OS + <code>persist/</code>)</th>
+                <th><code>p4</code> (Single OS + <code>os.next/</code> Headroom + <code>persist/</code>)</th>
               </tr>
             </thead>
             <tbody>
@@ -3634,7 +3634,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <td class="num">1,195 MiB <span style="color:var(--green);">(+317)</span></td>
                 <td class="num">572 MiB <em>(0 B)</em></td>
                 <td class="num">16 MiB <em>(RO)</em></td>
-                <td class="num">1,968 MiB <span style="color:var(--dim);">(792/792 + 256)</span></td>
+                <td class="num">1,968 MiB <span style="color:var(--dim);">(&le;792 OS + 256 persist)</span></td>
               </tr>
               <tr>
                 <td><strong>4A ADR</strong> <code>74.00.333A</code></td>
@@ -3642,7 +3642,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <td class="num">2,351 MiB <span style="color:var(--green);">(+373)</span></td>
                 <td class="num">572 MiB <em>(0 B)</em></td>
                 <td class="num">16 MiB <em>(RO)</em></td>
-                <td class="num">812 MiB <span style="color:var(--dim);">(302/302 + 151)</span></td>
+                <td class="num">812 MiB <span style="color:var(--dim);">(&le;302 OS + 151 persist)</span></td>
               </tr>
               <tr>
                 <td><strong>EU</strong> <code>74.00.324A</code></td>
@@ -3650,7 +3650,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <td class="num">2,651 MiB <span style="color:var(--green);">(+214)</span></td>
                 <td class="num">572 MiB <em>(0 B)</em></td>
                 <td class="num">16 MiB <em>(RO)</em></td>
-                <td class="num">512 MiB <span style="color:var(--dim);">(192/192 + 89)</span></td>
+                <td class="num">512 MiB <span style="color:var(--dim);">(&le;192 OS + 89 persist)</span></td>
               </tr>
             </tbody>
           </table>
@@ -3680,7 +3680,7 @@ cargo run --release --bin mzd-pack -- pack \
           </div>
         </div>
 
-        <h3>Controlled DPS-150 Hard <code>0.000 W</code> Bench Campaigns (<code>17c31ca</code> + <code>beab5e6</code>)</h3>
+        <h3>Controlled DPS-150 Hard <code>0.000 W</code> Bench Campaigns</h3>
         <div class="table-wrap">
           <table>
             <thead>
@@ -3692,9 +3692,14 @@ cargo run --release --bin mzd-pack -- pack \
             </thead>
             <tbody>
               <tr>
+                <td><strong>Wave&nbsp;8B &mdash; Zero-Write Boot &amp; Mesa <code>24.0.9</code> Tmpfs Shaders (<code>f379433</code>&ndash;<code>c6e9484</code>)</strong></td>
+                <td>Cold 12&nbsp;V IBC &rarr; Stage&nbsp;1 (<code>mzb_w = 0</code>) &rarr; RO <code>p4</code> &rarr; zero-fork <code>/tmp/mesa-shader-cache</code> staging &rarr; first painted Guest frame</td>
+                <td><span class="badge b-green">PASS</span> <strong><code>3.15 s</code></strong> live cold boot &middot; <strong><code>mzb_w = 0</code></strong> (0 <code>boot1</code> writes) &middot; <strong>0 eMMC shader writes on Boot #2+</strong></td>
+              </tr>
+              <tr>
                 <td><strong>Wave&nbsp;6 Phase&nbsp;1 &mdash; Direct Stage&nbsp;2 Install (<code>17c31ca</code>)</strong></td>
                 <td>Zero-manual cold-boot Stock popup (<code>T+48.72 s</code>) &rarr; direct 1-hop Pure-Stock-<code>3.0.35</code> Stage&nbsp;2 installing NA <code>877 MiB</code> <code>p1</code> + <code>p3</code> + <code>p4</code> + <code>77.11 KiB</code> Stage&nbsp;1</td>
-                <td><span class="badge b-green">PASS</span> <strong><code>5m 43.7s</code></strong> (<code>343.70 s</code>) total &middot; <strong><code>1.85 s</code></strong> Stage&nbsp;1 flash (<strong><code>19.2&times;</code></strong> faster than legacy <code>35.55 s</code>) &middot; <strong>0&nbsp;ms snow</strong> &middot; <code>verify-consumer-stick.sh</code> <strong>29/29 + 2/2 PASS</strong></td>
+                <td><span class="badge b-green">PASS</span> <strong><code>5m 43.7s</code></strong> (<code>343.70 s</code>) total &middot; <strong><code>1.85 s</code></strong> Stage&nbsp;1 flash (<strong><code>19.2&times;</code></strong> faster than retired <code>35.55 s</code>) &middot; <strong>0&nbsp;ms snow</strong> &middot; <code>verify-consumer-stick.sh</code> <strong>29/29 + 2/2 PASS</strong></td>
               </tr>
               <tr>
                 <td><strong>Wave&nbsp;6 Phase&nbsp;2 &mdash; Cold Boot, <code>0010</code> RO &amp; Dual-Boot Stock</strong></td>
@@ -3868,12 +3873,12 @@ cargo run --release --bin mzd-pack -- pack \
 
         <div class="grid-2" id="pillars">
           <div class="card">
-            <h4><span class="badge b-green">LIVE</span> <code>boot/</code> — Standalone Bootloader &amp; A/B Slots</h4>
-            <p>Standalone <code>mzd-boot</code> in <code>/dev/ffx00</code> (never inside a running OS) + <code>mmcblk0p3</code> <code>ro</code> A/B slots (<code>~2.0&ndash;3.0 s</code> <code>switch_root</code> or warm <code>kexec</code>), Commander-only menu with &#9733; default toggle, <code>MZD_RECOVERY/</code> power-cut resume, 0-byte-diff Restore Factory, and zero-serial <code>usb-bootstrapper/</code>.</p>
+            <h4><span class="badge b-green">LIVE</span> <code>boot/</code> — Two-Stage <code>MZB1 v2</code> Bootloader</h4>
+            <p>Bare-metal <code>~77 KiB</code> Stage&nbsp;1 in <code>/dev/ffx00</code> (<code>mzb_w = 0</code> steady-state) + kernel-RO <code>16 MiB</code> <code>p3</code> Stage&nbsp;2 + single-slot <code>p4:/mzd-boot/os/</code> with atomic <code>os.next &rarr; os</code> updates (<code>~3.15 s</code> cold boot), 4 upfront Storage Guards (<code>&ge; 11.0 V</code>), Commander-only menu with &#9733; default toggle, <code>MZD_RECOVERY/</code> power-cut resume, and 0-byte-diff Restore Factory.</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">LIVE</span> <code>bsp/</code> — Mainline 7.3.7 Base OS</h4>
-            <p>Hard-RO eMMC DTS &amp; patches, <code>mzd-vpu</code> (CODA960 H.264), <code>mzd-cam</code> (ADV7182 60p VDIC), <code>mzd-persist</code> (CRC32 <code>boot1</code>/<code>GL_DATA</code>), and reproducible <code>mzd-kit-base</code> builder.</p>
+            <p>Hard-RO eMMC Patch <code>0010</code> (<code>MAZDA_P4_PARTNO = 4</code>), Mesa <code>24.0.9</code> tmpfs shader cache, <code>mzd-vpu</code> (CODA960 H.264), <code>mzd-cam</code> (ADV7182 60p VDIC), <code>mzd-persist</code> (<code>p4:/mzd-boot/persist/</code>), and reproducible <code>mzd-kit-base</code> builder.</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">LIVE</span> <code>mzdd/</code> — Optional HAL Daemon &amp; <code>libmzd</code></h4>
@@ -3963,7 +3968,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <td><code>mzdd</code></td>
                 <td>Sentinel file (written on <code>CmdGuestReady</code>)</td>
                 <td class="num">Once at boot</td>
-                <td>Settles A/B boot slot &amp; hands off early <code>DO_WDI</code> kicker</td>
+                <td>Settles <code>MZB1 v2</code> trial &amp; hands off early <code>DO_WDI</code> kicker</td>
               </tr>
               <tr>
                 <td class="mono">/var/lib/mzd/guest/&lt;id&gt;/</td>
@@ -4438,16 +4443,16 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
 
         <div class="grid-2">
           <div class="card">
-            <h4><span class="badge b-cyan">TRY OR INSTALL</span> USB Try &amp; ~2.0&ndash;3.0&nbsp;s Two-Stage <code>p3</code>/<code>p4</code> Install</h4>
-            <p>Try from a FAT32 USB stick (zero internal writes), or install <code>77.1 KiB</code> Stage&nbsp;1 <code>mzd-boot</code> (<code>1.85 s</code> flash) + <code>16 MiB</code> kernel-RO Stage&nbsp;2 (<code>p3</code>) + dedicated A/B slots on <code>mmcblk0p4</code> (<code>~2.0&ndash;3.0 s</code> cold boot; measured <code>~10&ndash;25 s</code> A/B swaps with 0 Mazda <code>p1</code>/NAND writes, <code>5m 44s</code> NA first install).</p>
+            <h4><span class="badge b-cyan">TRY OR INSTALL</span> USB Try &amp; ~3.15&nbsp;s Two-Stage <code>p3</code>/<code>p4</code> Install</h4>
+            <p>Try from a FAT32 USB stick (zero internal writes), or install <code>~77 KiB</code> Stage&nbsp;1 <code>mzd-boot</code> (<code>MZB1 v2</code>, <code>1.85 s</code> flash, <code>mzb_w = 0</code> steady-state) + <code>16 MiB</code> kernel-RO Stage&nbsp;2 (<code>p3</code>) + single-slot <code>p4:/mzd-boot/os/</code> with atomic <code>os.next &rarr; os</code> updates (<code>3.15 s</code> cold boot with Mesa <code>24.0.9</code> tmpfs shader cache; <code>~10&ndash;25 s</code> updates, <code>5m 44s</code> NA first install).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">PERMANENT</span> Factory Boot Chip, Fuses, <code>p1</code>/<code>p2</code> &amp; <code>p3</code> Locked RO</h4>
-            <p>Mazda&rsquo;s permanent factory bootloader chip (SPI-NOR <code>mtd0..mtd8</code> / <code>ecspi1</code>), raw <code>gpmi</code> NAND, processor <code>ocotp</code> eFuses, factory settings (<code>p2</code>), Stock <code>p1</code>, and <code>16 MiB</code> Stage&nbsp;2 (<code>p3</code>) stay strictly read-only forever under Patch <code>0010</code>&rsquo;s immutable LBA fence around <code>mmcblk0p4</code> (<a href="#safety"><code>#safety</code></a>).</p>
+            <p>Mazda&rsquo;s permanent factory bootloader chip (SPI-NOR <code>mtd0..mtd8</code> / <code>ecspi1</code>), raw <code>gpmi</code> NAND, processor <code>ocotp</code> eFuses, factory settings (<code>p2</code>), Stock <code>p1</code>, and <code>16 MiB</code> Stage&nbsp;2 (<code>p3</code>) stay strictly read-only forever under Patch <code>0010</code>&rsquo;s <code>MAZDA_P4_PARTNO = 4</code> fence + 4 upfront read-only Storage Guards (<a href="#safety"><code>#safety</code></a>).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">RECOVERY</span> Hold Back Menu, &#9733; Default &amp; Restore Factory</h4>
-            <p>Hold <strong>Back</strong> while booting (or after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> reset) to open standalone Commander-only <code>mzd-boot</code> with &#9733; default toggle, 3&times; A/B auto-rollback, <code>MZD_RECOVERY/</code> power-cut resume, and 0-byte-diff <strong>Restore Factory</strong> (~5&ndash;6&nbsp;min NA, 14/14 verified) using any ordinary 3&nbsp;GB USB/SD (<a href="#mzd-boot"><code>#mzd-boot</code></a> &middot; <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/MZD_BOOT_GUIDE.md" target="_blank" rel="noopener"><code>docs/MZD_BOOT_GUIDE.md</code></a>).</p>
+            <p>Hold <strong>Back</strong> while booting (or after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> reset) to open standalone Commander-only Stage&nbsp;2 off RO <code>p3</code> with &#9733; default toggle, 3-strike trial recovery, instant <code>WDOG1</code> <strong>Exit</strong>, <code>MZD_RECOVERY/</code> power-cut resume, and 0-byte-diff <strong>Restore Factory</strong> (<code>5m 39s</code> NA, <code>3/3</code> bone-stock verified) using any ordinary 3&nbsp;GB USB/SD (<a href="#mzd-boot"><code>#mzd-boot</code></a> &middot; <a href="https://github.com/aeharding/mzd-kit/blob/main/docs/MZD_BOOT_GUIDE.md" target="_blank" rel="noopener"><code>docs/MZD_BOOT_GUIDE.md</code></a>).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-red">FMVSS 111</span> Safe Reverse by Default, Zero-Interference Opt-Out</h4>
