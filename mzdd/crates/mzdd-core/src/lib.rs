@@ -12,6 +12,7 @@ pub mod backlight;
 pub mod bus;
 pub mod engine;
 pub mod flight;
+pub mod gnss;
 pub mod power;
 pub mod prefs;
 pub mod rds;

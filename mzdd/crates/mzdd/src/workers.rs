@@ -107,6 +107,7 @@ pub(crate) struct LinuxWorkerArgs {
     pub(crate) vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
     pub(crate) vip_capture: Option<VipCaptureConfig>,
     pub(crate) stock_backup: PathBuf,
+    pub(crate) gnss_dev: Option<PathBuf>,
     pub(crate) path_a_installed: bool,
     pub(crate) live_usb: bool,
     pub(crate) stop: Arc<AtomicBool>,
@@ -125,13 +126,14 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
         vip_tx_queue,
         vip_capture,
         stock_backup,
+        gnss_dev,
         path_a_installed,
         live_usb,
         stop,
         wake,
     } = args;
     use mzd_hal_mazda_gen1::linux_hw::{
-        LinuxAccGpio, LinuxReverseGpio, Rs485RdsPort, UART5_RDS_DEV,
+        GnssUartPort, LinuxAccGpio, LinuxReverseGpio, Rs485RdsPort, UART5_RDS_DEV,
     };
     use mzd_hal_mazda_gen1::lvds_uart::{linux::LvdsUart, LvdsTouchTracker, LVDS_UART_DEV};
     use mzd_hal_mazda_gen1::vip::{
@@ -493,6 +495,53 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
             Err(e) => {
                 eprintln!("mzdd: failed to spawn mzd-rds worker: {e}");
                 push_hw_fault(&inbox, &wake, "rds", format!("spawn mzd-rds failed: {e}"));
+            }
+        }
+    }
+
+    // 4b. UART3 ST Teseo II STA8088 onboard GNSS read-only reader (optional when /dev/ttymxc2 exists)
+    if let Some(gnss_path) = gnss_dev {
+        let stop_bg = Arc::clone(&stop);
+        let inbox_bg = Arc::clone(&inbox);
+        let wake_bg = wake.clone();
+        match thread::Builder::new()
+            .name("mzd-gnss".into())
+            .spawn(move || {
+                let mut port = match GnssUartPort::open(&gnss_path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!(
+                            "mzdd: UART3 GNSS port {} unavailable: {e}",
+                            gnss_path.display()
+                        );
+                        push_hw_fault(
+                            &inbox_bg,
+                            &wake_bg,
+                            "gnss",
+                            format!("GnssUartPort::open({}) failed: {e}", gnss_path.display()),
+                        );
+                        return;
+                    }
+                };
+                let started = Instant::now();
+                let mut epochs = Vec::with_capacity(4);
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    let read_bytes = port.poll_epochs_into(now_ms, &mut epochs);
+                    if !epochs.is_empty() {
+                        for ep in epochs.drain(..) {
+                            push_hw_event(&inbox_bg, &wake_bg, HwEvent::GnssEpoch(Box::new(ep)));
+                        }
+                    } else if read_bytes == 0 {
+                        // Guard against tight busy-spin if the TTY returns immediate EOF/error.
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                eprintln!("mzdd: failed to spawn mzd-gnss worker: {e}");
+                push_hw_fault(&inbox, &wake, "gnss", format!("spawn mzd-gnss failed: {e}"));
             }
         }
     }

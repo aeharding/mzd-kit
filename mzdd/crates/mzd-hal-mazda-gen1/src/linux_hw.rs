@@ -4,6 +4,7 @@
 //! - [`LinuxAccGpio`]: pre-opened `GPIO106` (`DI_ACC_SENSE`, active-low) `pread` edge poller
 //! - [`AsyncAlsaWorker`]: non-blocking coalescing TI TLV320AIC310x card 0 ALSA worker
 //! - [`Rs485RdsPort`]: receive-only UART5 (`/dev/ttymxc4`, 500 kbps 8N1) + `GPIO102` RS-485 RDS port
+//! - [`GnssUartPort`]: receive-only UART3 (`/dev/ttymxc2`, 115200 8N1) ST Teseo II `STA8088` GNSS port
 
 use crate::sdlp::{decode_sdlp_payload, SdlpDecoder, SdlpMessage, SdlpStats};
 use crate::vip::{
@@ -12,6 +13,7 @@ use crate::vip::{
 };
 use mzd_protocol::{TimeObservation, TimeSource};
 use mzdd_core::audio::{volume_to_tlv320_pcm, AudioHwTarget};
+use mzdd_core::gnss::{GnssEpoch, GnssNmeaParser};
 use mzdd_core::power::AccGpioDebouncer;
 use mzdd_core::rds::RdsRawGroup;
 use mzdd_core::reverse::GpioFaultFilter;
@@ -27,6 +29,7 @@ use std::thread;
 pub const ALSA_CONTROL_DEV: &str = "/dev/snd/controlC0";
 pub const ALSA_CTL_LINE_PLAYBACK_SWITCH: &str = "Line Playback Switch";
 pub const ALSA_CTL_PCM_PLAYBACK_VOLUME: &str = "PCM Playback Volume";
+pub const UART3_GNSS_DEV: &str = "/dev/ttymxc2";
 pub const UART5_RDS_DEV: &str = "/dev/ttymxc4";
 /// Primary Mazda Connect Gen-1 TI WL1285Q SoftGemini BT/Wi-Fi coex sysfs control node.
 pub const WL12XX_BT_COEX_DEFAULT_PATH: &str =
@@ -717,6 +720,84 @@ impl Rs485RdsPort {
     }
 }
 
+/// Strictly receive-only UART3 (`/dev/ttymxc2`, 115200 8N1 raw) ST Teseo II `STA8088` GNSS reader.
+///
+/// Opens the serial port strictly with `O_RDONLY | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC` (zero writes
+/// possible to receiver flash/config) and feeds checksum-verified 1 Hz NMEA-0183 epochs through
+/// [`GnssNmeaParser`] (producing both `EvtTimeObservation` and `EvtGnssFix`).
+pub struct GnssUartPort {
+    file: File,
+    parser: GnssNmeaParser,
+    rx_buf: [u8; 512],
+}
+
+impl GnssUartPort {
+    pub fn open_default() -> io::Result<Self> {
+        Self::open(Path::new(UART3_GNSS_DEV))
+    }
+
+    pub fn open(path: &Path) -> io::Result<Self> {
+        // Strictly receive-only (`O_RDONLY | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC`) — kernel rejects
+        // any write syscall with EBADF so receiver flash/NVRAM can never be mutated.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let fd = file.as_raw_fd();
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut tio) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::cfmakeraw(&mut tio);
+            tio.c_cflag |= libc::CS8 | libc::CLOCAL | libc::CREAD;
+            tio.c_cflag &= !(libc::PARENB | libc::CSTOPB | libc::CRTSCTS);
+            if libc::cfsetispeed(&mut tio, libc::B115200) != 0
+                || libc::cfsetospeed(&mut tio, libc::B115200) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            tio.c_cc[libc::VMIN] = 0;
+            tio.c_cc[libc::VTIME] = 1; // 100 ms idle timeout for clean epoch flush & shutdown
+            if libc::tcsetattr(fd, libc::TCSAFLUSH, &tio) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self::from_file(file))
+    }
+
+    /// Wrap an already-opened readable file/pipe/PTY for deterministic GNSS decode testing.
+    pub fn from_file(file: File) -> Self {
+        Self {
+            file,
+            parser: GnssNmeaParser::default(),
+            rx_buf: [0u8; 512],
+        }
+    }
+
+    #[cfg(test)]
+    fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.file.as_raw_fd()
+    }
+
+    /// Read available UART3 bytes, run [`GnssNmeaParser`], and append completed epochs into `out`.
+    /// On a 100 ms idle timeout (`read == 0`), flushes any pending epoch that has been quiet for
+    /// `>= 150 ms` (handling receivers that omit `$xxVTG`).
+    pub fn poll_epochs_into(&mut self, now_mono_ms: u64, out: &mut Vec<GnssEpoch>) -> usize {
+        out.clear();
+        let n = match self.file.read(&mut self.rx_buf) {
+            Ok(n) if n > 0 => n,
+            _ => {
+                self.parser.flush_if_idle(now_mono_ms, 150, out);
+                return 0;
+            }
+        };
+        self.parser
+            .push_bytes_into(&self.rx_buf[..n], now_mono_ms, out);
+        n
+    }
+}
+
 /// Linux UAPI `struct rtc_time` (`<linux/rtc.h>`, 36 bytes on ARMv7/ARM64/x86_64).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -924,6 +1005,111 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(acc.poll_edge(), None);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gnss_uart_port_real_pty_115200_readonly_sta8088_decode_and_checksum_gate() {
+        use mzd_protocol::{is_valid_gnss_nmea_sentence, GnssFixQuality};
+        use std::ffi::CStr;
+        use std::os::unix::io::FromRawFd;
+
+        // Allocate a real POSIX PTY pair (`posix_openpt` + `grantpt` + `unlockpt` + `ptsname`).
+        let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(master_fd >= 0, "posix_openpt failed");
+        let mut master = unsafe { File::from_raw_fd(master_fd) };
+        assert_eq!(unsafe { libc::grantpt(master_fd) }, 0, "grantpt failed");
+        assert_eq!(unsafe { libc::unlockpt(master_fd) }, 0, "unlockpt failed");
+        let slave_ptr = unsafe { libc::ptsname(master_fd) };
+        assert!(!slave_ptr.is_null(), "ptsname returned null");
+        let slave_path = PathBuf::from(
+            unsafe { CStr::from_ptr(slave_ptr) }
+                .to_str()
+                .expect("utf8 ptsname"),
+        );
+
+        // Symlink to the PTY slave MUST be rejected fail-closed (`O_NOFOLLOW`).
+        let dir = std::env::temp_dir().join(format!("mzd-gnss-pty-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sym = dir.join("ttymxc2-link");
+        std::os::unix::fs::symlink(&slave_path, &sym).unwrap();
+        assert!(
+            GnssUartPort::open(&sym).is_err(),
+            "O_NOFOLLOW must reject symlinked GNSS TTY"
+        );
+
+        // Open real PTY slave via GnssUartPort (strictly O_RDONLY @ 115200 8N1 raw).
+        let mut port = GnssUartPort::open(&slave_path).expect("open PTY slave");
+
+        // Verify kernel termios is 115200 8N1 with zero hardware flow control.
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(port.raw_fd(), &mut tio), 0);
+            assert_eq!(libc::cfgetispeed(&tio), libc::B115200);
+            assert_eq!(tio.c_cflag & libc::CSIZE, libc::CS8);
+            assert_eq!(tio.c_cflag & libc::PARENB, 0);
+            assert_eq!(tio.c_cflag & libc::CSTOPB, 0);
+            assert_eq!(tio.c_cflag & libc::CRTSCTS, 0);
+        }
+
+        // Verify strictly read-only FD: any write MUST fail with EBADF (0 writes to STA8088!).
+        let wr = unsafe { libc::write(port.raw_fd(), b"$PSTM\r\n".as_ptr().cast(), 7) };
+        assert_eq!(wr, -1, "write to O_RDONLY GNSS serial FD must fail");
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+
+        // Feed realistic STA8088 burst: proprietary $PSTM*, bad-checksum $GPRMC, then valid
+        // 1024-week rolled-over $GPRMC (2006-08-25 -> 2026-04-10) + $GPGGA + $GPVTG.
+        fn nmea(body: &str) -> String {
+            let c = body.bytes().fold(0u8, |acc, b| acc ^ b);
+            format!("${body}*{c:02X}\r\n")
+        }
+        let mut wire = String::new();
+        wire.push_str("$PSTMCPU,100,-1,98*4E\r\n");
+        wire.push_str(
+            "$GPRMC,153045.250,A,3414.41764,N,07752.90102,W,12.50,180.25,250806,,,A*00\r\n",
+        );
+        wire.push_str(&nmea(
+            "GPRMC,153045.250,A,3414.41764,N,07752.90102,W,12.50,180.25,250806,,,A",
+        ));
+        wire.push_str(&nmea(
+            "GPGGA,153045.250,3414.41764,N,07752.90102,W,1,09,1.25,12.34,M,-33.80,M,,",
+        ));
+        wire.push_str(&nmea("GPVTG,180.25,T,,M,12.50,N,23.15,K,A"));
+        master.write_all(wire.as_bytes()).unwrap();
+        master.flush().unwrap();
+
+        let mut epochs = Vec::new();
+        for _ in 0..10 {
+            let mut batch = Vec::new();
+            port.poll_epochs_into(15_000, &mut batch);
+            epochs.extend(batch);
+            if !epochs.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(epochs.len(), 1, "expected 1 completed STA8088 epoch");
+        let ep = &epochs[0];
+        assert!(ep.fix.has_valid_fix());
+        assert_eq!(ep.fix.fix_quality, GnssFixQuality::Gps);
+        assert_eq!(ep.fix.satellites, 9);
+        assert_eq!(ep.fix.lat_e7, Some(342_402_940));
+        assert_eq!(ep.fix.lon_e7, Some(-778_816_837));
+        assert_eq!(ep.fix.alt_mm, Some(12_340));
+        assert_eq!(ep.fix.speed_cm_s, Some(643));
+        assert_eq!(ep.fix.heading_mdeg, Some(180_250));
+        assert_eq!(ep.fix.hdop_e2, Some(125));
+        assert_eq!(ep.fix.nmea_sentences.len(), 3);
+        assert!(ep
+            .fix
+            .nmea_sentences
+            .iter()
+            .all(|s| is_valid_gnss_nmea_sentence(s)));
+        let tobs = ep.time_obs.expect("EvtTimeObservation(Gnss) emitted");
+        assert_eq!(tobs.source, TimeSource::Gnss);
+        assert!(tobs.valid);
+        assert_eq!(tobs.utc_ms, civil_to_utc_ms(2026, 4, 10, 15, 30, 45, 250));
 
         let _ = fs::remove_dir_all(&dir);
     }

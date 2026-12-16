@@ -884,13 +884,13 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
         CapabilityId::TelemetryWallClockAndGpsUtc => CapabilityEntry {
             id,
             domain: CapabilityDomain::CarDataAndSettings,
-            title: "Clock & GPS time",
+            title: "Clock, GPS time & GNSS fix",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::SimulatorOnly,
-            notes: "Receive separate, normalized time readings from GPS, the hardware clock, and the car—and set the Linux system clock directly as root with no extra permission hurdles. Works in the simulator while live RTC retention and GPS wiring await bench verification.",
-            tech_note: "Normalized `EvtTimeObservation` (`0x0014`: `Gnss`, `Rtc`, `VehicleBus`, `Sim`, signed `utc_ms` with zero year bounds, freshness & uncertainty) + `CONFIG_RTC_DRV_SNVS=y`; standard Linux `clock_settime()` / `/dev/rtc0` directly as root (no `[permissions]` sandbox wall).",
+            notes: "Receive normalized GPS fixes, bounded NMEA sentences, and separate time readings from GPS, the hardware clock, and the car—and set the Linux system clock directly as root. UART3 (ST Teseo II STA8088 @ 115200 8N1) and cold-boot wake/reset hogs are wired; live sky-antenna fix and RTC retention await car confirmation.",
+            tech_note: "Normalized `EvtTimeObservation` (`0x0014`) + `EvtGnssFix` (`0x0017`, 48 B + opt `TLV_NMEA_SENTENCE` `0x0019`) from read-only `/dev/ttymxc2` (`&uart3`, ST Teseo II `STA8088` @ 115200 8N1, `DO_GPS_WAKEUP`/`DO_GPS_RESET` DTS hogs) + `CONFIG_RTC_DRV_SNVS=y`; direct root `clock_settime()` / `/dev/rtc0`.",
             wire_ref: WireRef::Protocol {
-                label: "PROTOCOL_V1 §6.2 & §6.8 (0x0014)",
+                label: "PROTOCOL_V1 §6.2 & §6.8 (0x0014/0x0017)",
                 protocol_anchor: "68-time-sources--plain-linux-system-clock",
                 site_anchor: "hal-sock",
             },
@@ -1796,6 +1796,7 @@ pub const fn hal_event_opcode(ev: &HalEvent) -> HalOpcode {
         HalEvent::TimeObservation(_) => HalOpcode::EvtTimeObservation,
         HalEvent::UsbBundleReady(_) => HalOpcode::EvtUsbBundleReady,
         HalEvent::Powertrain(_) => HalOpcode::EvtPowertrain,
+        HalEvent::GnssFix(_) => HalOpcode::EvtGnssFix,
     }
 }
 
@@ -1885,6 +1886,7 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::EvtTimeObservation,
     HalOpcode::EvtUsbBundleReady,
     HalOpcode::EvtPowertrain,
+    HalOpcode::EvtGnssFix,
     HalOpcode::Ack,
     // Commands (Guest -> `mzdd`)
     HalOpcode::CmdSetVolume,
@@ -2130,6 +2132,15 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_details: "`valid_mask:u32` (`MZD_PT_VALID_*`), `odometer_km:u32`, `engine_rpm:u16`, `pcm_speed_kph_x100:u16`, `accel_pedal_raw:u16`, `baro_kpa:u16`, `can_battery_mv:u16`, `coolant_temp_c:i16`, `ambient_temp_c:i16`, `fuel_level_raw:u8`, `steering_torque:i8`, `epas_assist_power:u8`",
             site_brief: "merged powertrain, coolant, ambient, fuel, odometer & EPAS telemetry",
             capability: CapabilityId::TelemetryPowertrainAndOdometer,
+        },
+        HalOpcode::EvtGnssFix => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtGnssFix",
+            is_command: false,
+            payload_spec: "`48 B` + TLVs",
+            wire_details: "`observed_mono_ms:u64`, `utc_ms:i64` (rollover-normalized), `valid_mask:u32` (`MZD_GNSS_VALID_*`), `lat_e7:i32`, `lon_e7:i32`, `alt_mm:i32`, `geoid_sep_mm:i32`, `speed_cm_s:u32`, `heading_mdeg:u32`, `hdop_e2:u16`, `fix_quality:u8` (`0..=3`), `satellites:u8` + `0..=4` `NMEA_SENTENCE` (`0x0019`, `<= 120 B` checksum-verified ASCII)",
+            site_brief: "normalized onboard GNSS fix + bounded verified NMEA TLVs",
+            capability: CapabilityId::TelemetryWallClockAndGpsUtc,
         },
         HalOpcode::Ack => HalOpcodeMeta {
             opcode: op,

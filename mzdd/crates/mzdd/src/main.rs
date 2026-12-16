@@ -59,6 +59,7 @@ use workers::{spawn_linux_workers, LinuxWorkerArgs};
 const RUNTIME_STOCK_BACKUP_FALLBACK: &str = "/run/mzd-boot/ffx00-stock.bin";
 const P3_GUEST_QUOTA_CAP_BYTES: u64 = 256 * 1024 * 1024;
 const P3_GUEST_QUOTA_FALLBACK_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(test)]
 const GUEST_READY_MARKER_NAME: &str = "guest-ready";
 const REVERSE_EARLY_MARKER_NAME: &str = "reverse-early";
 const P3_DEFERRED_HW_PREFS_TIMEOUT_MS: u64 = 10_000;
@@ -175,6 +176,8 @@ struct CliArgs {
     prewake_timeout_ms: u64,
     region: VehicleRegion,
     stock_backup: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    gnss_dev: Option<PathBuf>,
     vip_capture: Option<VipCaptureConfig>,
     bt_adapter_name: String,
 }
@@ -290,6 +293,31 @@ fn resolve_stock_backup_path(
     default_path.to_path_buf()
 }
 
+/// Resolve the read-only GNSS UART device path (`--gnss-dev` / `MZD_GNSS_DEV`).
+///
+/// - Explicit `"none"` / `"off"` / `"disabled"` (case-insensitive) disables the `mzd-gnss` worker.
+/// - Any other non-empty explicit value overrides the default path (e.g. PTY or USB GNSS).
+/// - When omitted, defaults to Mazda Gen-1 `UART3_GNSS_DEV` on Linux and `None` on non-Linux hosts.
+fn resolve_gnss_dev_path(raw: Option<&str>) -> Option<PathBuf> {
+    if let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if matches!(
+            v.to_ascii_lowercase().as_str(),
+            "none" | "off" | "disabled" | "false" | "0"
+        ) {
+            return None;
+        }
+        return Some(PathBuf::from(v));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some(PathBuf::from(mzd_hal_mazda_gen1::linux_hw::UART3_GNSS_DEV))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 fn parse_args() -> CliArgs {
     let mut run_dir = runtime_dir();
     let mut guest_dir = std::env::var_os(ENV_GUEST_DIR)
@@ -315,6 +343,9 @@ fn parse_args() -> CliArgs {
         .map(|v| parse_region_str(&v))
         .unwrap_or(VehicleRegion::Unknown);
     let mut stock_backup_explicit: Option<PathBuf> = None;
+    let mut gnss_dev_raw = std::env::var("MZD_GNSS_DEV")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
     let mut vip_capture_path = std::env::var_os("MZD_VIP_CAPTURE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -368,6 +399,13 @@ fn parse_args() -> CliArgs {
                     }
                 }
             }
+            "--gnss-dev" => {
+                if let Some(v) = it.next() {
+                    if !v.trim().is_empty() {
+                        gnss_dev_raw = Some(v);
+                    }
+                }
+            }
             "--vip-capture" => {
                 if let Some(v) = it.next() {
                     if !v.is_empty() {
@@ -410,6 +448,7 @@ fn parse_args() -> CliArgs {
         Path::new(DEFAULT_STOCK_BACKUP_PATH),
         Path::new(RUNTIME_STOCK_BACKUP_FALLBACK),
     );
+    let gnss_dev = resolve_gnss_dev_path(gnss_dev_raw.as_deref());
     let vip_capture = build_vip_capture_config(
         vip_capture_path,
         vip_capture_unthrottled.as_deref(),
@@ -433,6 +472,7 @@ fn parse_args() -> CliArgs {
         prewake_timeout_ms,
         region,
         stock_backup,
+        gnss_dev,
         vip_capture,
         bt_adapter_name,
     }
@@ -578,9 +618,9 @@ fn main() {
     let mut p3_rw_ready = !p3_persist_active || is_p3_persist_rw_ready();
     server.set_defer_hw_prefs(!p3_rw_ready);
     let mut last_rw_ready_check_ms: u64 = 0;
-    clear_runtime_marker_if_regular(&cli.run_dir, GUEST_READY_MARKER_NAME);
+    // Note: `/run/mzd/guest-ready` is cleared in `MzdRuntimeServer::bind()` and stamped strictly
+    // BEFORE `/run/mzd/healthy` inside `MzdRuntimeServer` on `CmdGuestReady`.
     clear_runtime_marker_if_regular(&cli.run_dir, REVERSE_EARLY_MARKER_NAME);
-    let mut guest_ready_marker_written = false;
     let mut reverse_early_marker_written = false;
     if server.engine.dual_rev.is_effective_reverse() {
         reverse_early_marker_written = true;
@@ -633,6 +673,7 @@ fn main() {
         vip_tx_queue: Arc::clone(&vip_tx_queue),
         vip_capture: cli.vip_capture.clone(),
         stock_backup: cli.stock_backup.clone(),
+        gnss_dev: cli.gnss_dev.clone(),
         path_a_installed,
         live_usb,
         stop: Arc::clone(&stop_workers),
@@ -717,6 +758,14 @@ fn main() {
                         agg.hal_events.push(evt);
                     }
                 }
+                HwEvent::GnssEpoch(mut ep) => {
+                    // Stamp monotonic RX using the reactor's unified clock base.
+                    ep.fix.observed_mono_ms = now_ms;
+                    if let Some(ref mut obs) = ep.time_obs {
+                        obs.observed_mono_ms = now_ms;
+                    }
+                    merge_step(&mut agg, server.engine.on_gnss_epoch(ep.fix, ep.time_obs));
+                }
                 HwEvent::UsbBundleChanged(verified) => {
                     if !live_usb {
                         merge_step(
@@ -750,18 +799,8 @@ fn main() {
         let eff_reverse = server.engine.dual_rev.is_effective_reverse();
         let _ = cam_demand.sync(eff_reverse);
 
-        // One-shot `/init` uncontested Frame-1 gate release markers:
-        // - `guest-ready` the microsecond `CmdGuestReady` arrives (after Guest Frame-1 swap)
-        // - `reverse-early` immediately if shifted into Reverse during cold boot (FMVSS 111!)
-        if !guest_ready_marker_written && server.engine.is_guest_ready() {
-            guest_ready_marker_written = true;
-            if let Err(e) = write_runtime_marker_atomic(&cli.run_dir, GUEST_READY_MARKER_NAME) {
-                eprintln!(
-                    "mzdd: failed to stamp {}/{GUEST_READY_MARKER_NAME}: {e}",
-                    cli.run_dir.display()
-                );
-            }
-        }
+        // One-shot `/init` cold-boot Reverse early gate release marker (`FMVSS 111`);
+        // `guest-ready` is stamped synchronously inside `MzdRuntimeServer` strictly before `healthy`.
         if !reverse_early_marker_written && eff_reverse {
             reverse_early_marker_written = true;
             if let Err(e) = write_runtime_marker_atomic(&cli.run_dir, REVERSE_EARLY_MARKER_NAME) {
@@ -1066,6 +1105,7 @@ fn main() {
                     vip_tx_queue: Arc::clone(&vip_tx_queue),
                     vip_capture: cli.vip_capture.clone(),
                     stock_backup: cli.stock_backup.clone(),
+                    gnss_dev: cli.gnss_dev.clone(),
                     path_a_installed,
                     live_usb,
                     stop: Arc::clone(&stop_workers),
@@ -1426,5 +1466,24 @@ mod tests {
             resolve_prewake_config(None, Some("0"), None, Some("not-a-number")),
             (true, 45_000)
         );
+    }
+
+    #[test]
+    fn resolve_gnss_dev_path_supports_default_explicit_and_disabled() {
+        assert_eq!(resolve_gnss_dev_path(Some("none")), None);
+        assert_eq!(resolve_gnss_dev_path(Some(" OFF ")), None);
+        assert_eq!(resolve_gnss_dev_path(Some("disabled")), None);
+        assert_eq!(resolve_gnss_dev_path(Some("0")), None);
+        assert_eq!(
+            resolve_gnss_dev_path(Some("/dev/pts/42")),
+            Some(PathBuf::from("/dev/pts/42"))
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            resolve_gnss_dev_path(None),
+            Some(PathBuf::from(mzd_hal_mazda_gen1::linux_hw::UART3_GNSS_DEV))
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(resolve_gnss_dev_path(None), None);
     }
 }

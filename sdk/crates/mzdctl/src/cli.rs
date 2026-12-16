@@ -2,10 +2,11 @@
 //! Zero-dependency command-line parser for `mzdctl`.
 
 use mzd_protocol::{
-    AudioEqParam, AudioStream, CameraSignalState, CarKey, HalCommand, IgnitionState, InputPhase,
-    MzdInputEvent, NightModePolicy, RadioBand, ReverseSource, RotaryId, SimInject, TimeObservation,
-    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VideoStandard, INPUT_FLAG_SIM,
-    MAX_PLAUSIBLE_BATTERY_MV,
+    is_valid_gnss_nmea_sentence, AudioEqParam, AudioStream, CameraSignalState, CarKey,
+    GnssFixObservation, GnssFixQuality, HalCommand, IgnitionState, InputPhase, MzdInputEvent,
+    NightModePolicy, RadioBand, ReverseSource, RotaryId, SimInject, TimeObservation, TimeSource,
+    UsbBundleInfo, UsbUpdateMode, VehicleGear, VideoStandard, INPUT_FLAG_SIM,
+    MAX_GNSS_NMEA_SENTENCES, MAX_PLAUSIBLE_BATTERY_MV,
 };
 use std::path::PathBuf;
 
@@ -101,6 +102,7 @@ COMMANDS:
     inject night <on|off> [dimmer_level]
     inject camera <unknown|no-signal|locked> [ntsc|pal] [on|off]
     inject time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [--offset-min N] [--dst-min N] [--uncertainty-ms N]
+    inject gnss <invalid|gps|dgps|dr> [--lat DEG --lon DEG] [--sats N] [--alt-m M] [--speed-kph K] [--hdg DEG] [--hdop H] [--utc-ms MS] [--nmea SENTENCE]
     inject usb-bundle <insert [name] [--dir PATH] [--sha256 HEX] [--no-install]|remove>
 "
 }
@@ -547,7 +549,7 @@ fn parse_usb_update(args: &[&str]) -> Result<HalCommand, ParseError> {
 fn parse_inject(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
     if args.is_empty() {
         return Err(err(
-            "usage: mzdctl inject <reverse|acc|speed|battery|bose|dial|key|touch|wake|night|camera|time|usb-bundle> ...",
+            "usage: mzdctl inject <reverse|acc|speed|battery|bose|dial|key|touch|wake|night|camera|time|gnss|usb-bundle> ...",
         ));
     }
     let sub = &args[1..];
@@ -569,6 +571,7 @@ fn parse_inject(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
         "night" => parse_inject_night(sub),
         "camera" => parse_inject_camera(sub),
         "time" => parse_inject_time(sub),
+        "gnss" | "gps" => parse_inject_gnss(sub),
         "usb-bundle" | "usb_bundle" => parse_inject_usb_bundle(sub),
         other => Err(err(format!("unknown inject target '{other}'"))),
     }
@@ -986,6 +989,143 @@ fn parse_inject_time(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
         TimeObservation::invalid(source, 0)
     };
     Ok(vec![HalCommand::SimInject(SimInject::TimeObservation(obs))])
+}
+
+fn parse_inject_gnss(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    if args.is_empty() {
+        return Err(err(
+            "usage: mzdctl inject gnss <invalid|gps|dgps|dr> [--lat DEG --lon DEG] [--sats N] [--alt-m M] [--speed-kph K] [--hdg DEG] [--hdop H] [--utc-ms MS] [--nmea SENTENCE]",
+        ));
+    }
+    let fix_quality = match args[0].to_ascii_lowercase().as_str() {
+        "invalid" | "none" => GnssFixQuality::Invalid,
+        "gps" => GnssFixQuality::Gps,
+        "dgps" => GnssFixQuality::Dgps,
+        "dr" | "dead-reckoning" | "dead_reckoning" => GnssFixQuality::DeadReckoning,
+        other => {
+            return Err(err(format!(
+                "invalid gnss quality '{other}' (expected invalid|gps|dgps|dr)"
+            )));
+        }
+    };
+    let mut fix = GnssFixObservation {
+        fix_quality,
+        ..GnssFixObservation::default()
+    };
+    let mut i = 1;
+    while i < args.len() {
+        match args[i] {
+            "--lat" => {
+                let val = args.get(i + 1).ok_or_else(|| err("missing --lat value"))?;
+                let deg: f64 = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --lat '{val}'")))?;
+                if !deg.is_finite() || !(-90.0..=90.0).contains(&deg) {
+                    return Err(err(format!("--lat '{val}' out of range -90..=90")));
+                }
+                fix.lat_e7 = Some((deg * 1e7).round() as i32);
+                i += 2;
+            }
+            "--lon" => {
+                let val = args.get(i + 1).ok_or_else(|| err("missing --lon value"))?;
+                let deg: f64 = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --lon '{val}'")))?;
+                if !deg.is_finite() || !(-180.0..=180.0).contains(&deg) {
+                    return Err(err(format!("--lon '{val}' out of range -180..=180")));
+                }
+                fix.lon_e7 = Some((deg * 1e7).round() as i32);
+                i += 2;
+            }
+            "--sats" => {
+                let val = args.get(i + 1).ok_or_else(|| err("missing --sats value"))?;
+                fix.satellites = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --sats '{val}'")))?;
+                i += 2;
+            }
+            "--alt-m" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing --alt-m value"))?;
+                let m: f64 = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --alt-m '{val}'")))?;
+                if !m.is_finite() {
+                    return Err(err(format!("invalid --alt-m '{val}'")));
+                }
+                fix.alt_mm = Some((m * 1000.0).round() as i32);
+                i += 2;
+            }
+            "--speed-kph" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing --speed-kph value"))?;
+                let kph: f64 = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --speed-kph '{val}'")))?;
+                if !kph.is_finite() || kph < 0.0 {
+                    return Err(err(format!("invalid --speed-kph '{val}'")));
+                }
+                fix.speed_cm_s = Some((kph * (100_000.0 / 3_600.0)).round() as u32);
+                i += 2;
+            }
+            "--hdg" => {
+                let val = args.get(i + 1).ok_or_else(|| err("missing --hdg value"))?;
+                let deg: f64 = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --hdg '{val}'")))?;
+                if !deg.is_finite() || !(0.0..=360.0).contains(&deg) {
+                    return Err(err(format!("--hdg '{val}' out of range 0..=360")));
+                }
+                fix.heading_mdeg = Some((deg * 1000.0).round() as u32);
+                i += 2;
+            }
+            "--hdop" => {
+                let val = args.get(i + 1).ok_or_else(|| err("missing --hdop value"))?;
+                let h: f64 = val
+                    .parse()
+                    .map_err(|_| err(format!("invalid --hdop '{val}'")))?;
+                if !h.is_finite() || h < 0.0 {
+                    return Err(err(format!("invalid --hdop '{val}'")));
+                }
+                fix.hdop_e2 = Some((h * 100.0).round().min(f64::from(u16::MAX)) as u16);
+                i += 2;
+            }
+            "--utc-ms" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| err("missing --utc-ms value"))?;
+                fix.utc_ms = Some(
+                    val.parse()
+                        .map_err(|_| err(format!("invalid --utc-ms '{val}'")))?,
+                );
+                i += 2;
+            }
+            "--nmea" => {
+                let val = args.get(i + 1).ok_or_else(|| err("missing --nmea value"))?;
+                if fix.nmea_sentences.len() >= MAX_GNSS_NMEA_SENTENCES {
+                    return Err(err(format!(
+                        "too many --nmea sentences (max {MAX_GNSS_NMEA_SENTENCES})"
+                    )));
+                }
+                if !is_valid_gnss_nmea_sentence(val) {
+                    return Err(err(format!(
+                        "invalid or bad-checksum NMEA sentence '{val}'"
+                    )));
+                }
+                fix.nmea_sentences.push((*val).to_owned());
+                i += 2;
+            }
+            other => {
+                return Err(err(format!("unknown inject gnss option: {other}")));
+            }
+        }
+    }
+    if fix.lat_e7.is_some() != fix.lon_e7.is_some() {
+        return Err(err("--lat and --lon must be specified together"));
+    }
+    Ok(vec![HalCommand::SimInject(SimInject::GnssFix(fix))])
 }
 
 fn parse_inject_usb_bundle(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {

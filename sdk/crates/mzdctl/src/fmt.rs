@@ -5,12 +5,12 @@
 //! `/run/mzd/*` wire sockets remain 100% pure binary C-ABI + TLV.
 
 use mzd_protocol::{
-    AckStatus, AudioEqParam, AudioStream, CarKey, DrmYieldReason, GuestStorageBacking, HalAck,
-    HalEvent, HalFrame, HalHello, IgnitionState, InputKind, InputPhase, InterlockBlock, MzdFlags,
-    MzdInputEvent, PowerPhase, RadioBand, ReverseSource, RotaryId, ShutdownReason, StateSnapshot,
-    TimeSource, VehicleGear, VehicleRegion, VehicleSettingValue, VideoStandard, VolumeEventOrigin,
-    INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
-    INPUT_FLAG_WAKE_CONSUMED,
+    AckStatus, AudioEqParam, AudioStream, CarKey, DrmYieldReason, GnssFixQuality,
+    GuestStorageBacking, HalAck, HalEvent, HalFrame, HalHello, IgnitionState, InputKind,
+    InputPhase, InterlockBlock, MzdFlags, MzdInputEvent, PowerPhase, RadioBand, ReverseSource,
+    RotaryId, ShutdownReason, StateSnapshot, TimeSource, VehicleGear, VehicleRegion,
+    VehicleSettingValue, VideoStandard, VolumeEventOrigin, INPUT_FLAG_REPEAT,
+    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
 };
 use std::fmt::Write as _;
 
@@ -868,6 +868,41 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
                 format!("[hal]   powertrain {}", parts.join(" "))
             }
         }
+        HalEvent::GnssFix(fix) => {
+            let q = match fix.fix_quality {
+                GnssFixQuality::Invalid => "invalid",
+                GnssFixQuality::Gps => "gps",
+                GnssFixQuality::Dgps => "dgps",
+                GnssFixQuality::DeadReckoning => "dr",
+            };
+            let mut parts = vec![format!("quality={q}"), format!("sats={}", fix.satellites)];
+            if let (Some(lat), Some(lon)) = (fix.lat_e7, fix.lon_e7) {
+                parts.push(format!(
+                    "pos={:.6},{:.6}",
+                    f64::from(lat) / 1e7,
+                    f64::from(lon) / 1e7
+                ));
+            }
+            if let Some(alt) = fix.alt_mm {
+                parts.push(format!("alt={:.2}m", f64::from(alt) / 1000.0));
+            }
+            if let Some(spd) = fix.speed_cm_s {
+                parts.push(format!("spd={:.2}m/s", f64::from(spd) / 100.0));
+            }
+            if let Some(hdg) = fix.heading_mdeg {
+                parts.push(format!("hdg={:.1}deg", f64::from(hdg) / 1000.0));
+            }
+            if let Some(hdop) = fix.hdop_e2 {
+                parts.push(format!("hdop={:.2}", f64::from(hdop) / 100.0));
+            }
+            if let Some(utc) = fix.utc_ms {
+                parts.push(format!("utc_ms={utc}"));
+            }
+            if !fix.nmea_sentences.is_empty() {
+                parts.push(format!("nmea={}", fix.nmea_sentences.len()));
+            }
+            format!("[hal]   gnss_fix {}", parts.join(" "))
+        }
     }
 }
 
@@ -1174,6 +1209,38 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
                 opt_num(pt.fuel_level_raw),
                 opt_num(pt.steering_torque),
                 opt_num(pt.epas_assist_power),
+            )
+        }
+        HalEvent::GnssFix(fix) => {
+            fn opt_num<T: ToString>(v: Option<T>) -> String {
+                v.map(|x| x.to_string()).unwrap_or_else(|| "null".into())
+            }
+            let q = match fix.fix_quality {
+                GnssFixQuality::Invalid => "invalid",
+                GnssFixQuality::Gps => "gps",
+                GnssFixQuality::Dgps => "dgps",
+                GnssFixQuality::DeadReckoning => "dead_reckoning",
+            };
+            let nmea_json: Vec<String> = fix
+                .nmea_sentences
+                .iter()
+                .map(|s| json_escape(s))
+                .collect();
+            format!(
+                "{{\"source\":\"hal\",\"type\":\"gnss_fix\",\"observed_mono_ms\":{},\"utc_ms\":{},\"valid_mask\":{},\"fix_quality\":{},\"satellites\":{},\"lat_e7\":{},\"lon_e7\":{},\"alt_mm\":{},\"geoid_sep_mm\":{},\"speed_cm_s\":{},\"heading_mdeg\":{},\"hdop_e2\":{},\"nmea_sentences\":[{}]}}",
+                fix.observed_mono_ms,
+                opt_num(fix.utc_ms),
+                fix.valid_mask(),
+                json_escape(q),
+                fix.satellites,
+                opt_num(fix.lat_e7),
+                opt_num(fix.lon_e7),
+                opt_num(fix.alt_mm),
+                opt_num(fix.geoid_sep_mm),
+                opt_num(fix.speed_cm_s),
+                opt_num(fix.heading_mdeg),
+                opt_num(fix.hdop_e2),
+                nmea_json.join(","),
             )
         }
     }

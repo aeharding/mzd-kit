@@ -81,6 +81,7 @@ pub mod tlv_tags {
     pub const BUNDLE_SHA256: u16 = 0x0016;
     pub const BUNDLE_PATH: u16 = 0x0017;
     pub const BUNDLE_VERSION: u16 = 0x0018;
+    pub const NMEA_SENTENCE: u16 = 0x0019;
 }
 
 /// Exact 16-byte binary frame header (`struct mzd_hal_hdr` in `sdk/include/mzd.h`).
@@ -170,6 +171,7 @@ pub enum HalOpcode {
     EvtTimeObservation = 0x0014,
     EvtUsbBundleReady = 0x0015,
     EvtPowertrain = 0x0016,
+    EvtGnssFix = 0x0017,
     Ack = 0x00FF,
 
     // Commands (Guest -> `mzdd`)
@@ -244,6 +246,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0014 => Ok(Self::EvtTimeObservation),
             0x0015 => Ok(Self::EvtUsbBundleReady),
             0x0016 => Ok(Self::EvtPowertrain),
+            0x0017 => Ok(Self::EvtGnssFix),
             0x00FF => Ok(Self::Ack),
             0x0100 => Ok(Self::CmdSetVolume),
             0x0101 => Ok(Self::CmdAdjustVolume),
@@ -1379,6 +1382,152 @@ impl PowertrainTelemetry {
     }
 }
 
+/// Presence bitmask bits for [`GnssFixObservation`] (`MZD_GNSS_VALID_*` in `sdk/include/mzd.h`).
+pub const GNSS_VALID_POS: u32 = 1 << 0;
+pub const GNSS_VALID_ALT: u32 = 1 << 1;
+pub const GNSS_VALID_GEOID: u32 = 1 << 2;
+pub const GNSS_VALID_SPEED: u32 = 1 << 3;
+pub const GNSS_VALID_HEADING: u32 = 1 << 4;
+pub const GNSS_VALID_HDOP: u32 = 1 << 5;
+pub const GNSS_VALID_UTC: u32 = 1 << 6;
+
+/// Maximum number of `MZD_TLV_NMEA_SENTENCE` (`0x0019`) TLVs attached to one `EvtGnssFix`.
+pub const MAX_GNSS_NMEA_SENTENCES: usize = 4;
+/// Maximum ASCII byte length of a single validated `MZD_TLV_NMEA_SENTENCE` (`0x0019`).
+pub const MAX_GNSS_NMEA_SENTENCE_BYTES: usize = 120;
+
+/// Normalized GNSS fix quality (`MZD_GNSS_FIX_*` in `sdk/include/mzd.h`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GnssFixQuality {
+    #[default]
+    Invalid = 0,
+    Gps = 1,
+    Dgps = 2,
+    DeadReckoning = 3,
+}
+
+impl TryFrom<u8> for GnssFixQuality {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Invalid),
+            1 => Ok(Self::Gps),
+            2 => Ok(Self::Dgps),
+            3 => Ok(Self::DeadReckoning),
+            other => Err(other),
+        }
+    }
+}
+
+/// Validate a single bounded, checksum-verified NMEA-0183 sentence (`$xxGGA`/`$xxRMC`/`$xxVTG`/`$xxHDT`).
+///
+/// Rejects control characters (including `\r`, `\n`, `\0`), oversized lines (`> 120 B`),
+/// non-ASCII bytes, unsupported proprietary formatters (e.g. `$PSTM*`), and bad `*XX` XOR checksums.
+pub fn is_valid_gnss_nmea_sentence(s: &str) -> bool {
+    if s.len() < 10 || s.len() > MAX_GNSS_NMEA_SENTENCE_BYTES {
+        return false;
+    }
+    if !s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return false;
+    }
+    let Some(rest) = s.strip_prefix('$') else {
+        return false;
+    };
+    let Some((body, hex)) = rest.split_once('*') else {
+        return false;
+    };
+    if hex.len() != 2 || body.contains('$') || body.contains('*') {
+        return false;
+    }
+    let Some((tag, _)) = body.split_once(',') else {
+        return false;
+    };
+    if tag.len() != 5 || !tag.bytes().all(|b| b.is_ascii_uppercase()) {
+        return false;
+    }
+    if !matches!(&tag[2..5], "GGA" | "RMC" | "VTG" | "HDT") {
+        return false;
+    }
+    let Ok(expected) = u8::from_str_radix(hex, 16) else {
+        return false;
+    };
+    let actual = body.bytes().fold(0u8, |acc, b| acc ^ b);
+    actual == expected
+}
+
+/// Normalized onboard vehicle GNSS fix observation (`EvtGnssFix`, `0x0017`,
+/// fixed 48 B C-ABI `struct mzd_evt_gnss_fix` + optional `0..=4` `TLV_NMEA_SENTENCE` TLVs).
+///
+/// Layer 1 absorbs hardware UART framing, `*XX` checksum validation, and 1024-week GPS rollover
+/// unfolding below the API while staying 100% OS- and CarPlay-agnostic.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GnssFixObservation {
+    /// `CLOCK_MONOTONIC` milliseconds when this epoch completed on the host.
+    pub observed_mono_ms: u64,
+    /// Signed Unix epoch milliseconds (`1970-01-01T00:00:00Z`, 1024-week GPS rollover normalized).
+    pub utc_ms: Option<i64>,
+    /// Fix quality (`Invalid`, `Gps`, `Dgps`, `DeadReckoning`).
+    pub fix_quality: GnssFixQuality,
+    /// Number of satellites used in the fix (`0..=255`).
+    pub satellites: u8,
+    /// Latitude in `1e-7` degrees (`-900_000_000..=900_000_000`; North positive, South negative).
+    pub lat_e7: Option<i32>,
+    /// Longitude in `1e-7` degrees (`-1_800_000_000..=1_800_000_000`; East positive, West negative).
+    pub lon_e7: Option<i32>,
+    /// Altitude above mean sea level in millimeters.
+    pub alt_mm: Option<i32>,
+    /// Geoid separation in millimeters.
+    pub geoid_sep_mm: Option<i32>,
+    /// Ground speed in centimeters per second (`0.01 m/s`).
+    pub speed_cm_s: Option<u32>,
+    /// True course / heading over ground in millidegrees (`0..=360_000`).
+    pub heading_mdeg: Option<u32>,
+    /// Horizontal dilution of precision × 100 (e.g. `125` = `1.25`).
+    pub hdop_e2: Option<u16>,
+    /// Optional bounded (`<= 4`), checksum-verified ASCII NMEA-0183 sentences for this epoch
+    /// (`$GPGGA`, `$GPRMC`, `$GPVTG`, `$GPHDT` without trailing `\r\n`).
+    pub nmea_sentences: Vec<String>,
+}
+
+impl GnssFixObservation {
+    /// Compute the wire `valid_mask` (`MZD_GNSS_VALID_*`) for all present fields.
+    #[inline]
+    pub const fn valid_mask(&self) -> u32 {
+        let mut m = 0u32;
+        if self.lat_e7.is_some() && self.lon_e7.is_some() {
+            m |= GNSS_VALID_POS;
+        }
+        if self.alt_mm.is_some() {
+            m |= GNSS_VALID_ALT;
+        }
+        if self.geoid_sep_mm.is_some() {
+            m |= GNSS_VALID_GEOID;
+        }
+        if self.speed_cm_s.is_some() {
+            m |= GNSS_VALID_SPEED;
+        }
+        if self.heading_mdeg.is_some() {
+            m |= GNSS_VALID_HEADING;
+        }
+        if self.hdop_e2.is_some() {
+            m |= GNSS_VALID_HDOP;
+        }
+        if self.utc_ms.is_some() {
+            m |= GNSS_VALID_UTC;
+        }
+        m
+    }
+
+    /// Returns `true` when this observation represents a usable position fix.
+    #[inline]
+    pub const fn has_valid_fix(&self) -> bool {
+        !matches!(self.fix_quality, GnssFixQuality::Invalid)
+            && self.lat_e7.is_some()
+            && self.lon_e7.is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothDevice {
     pub address: String,
@@ -1502,6 +1651,7 @@ pub enum HalEvent {
     TimeObservation(TimeObservation),
     UsbBundleReady(UsbBundleInfo),
     Powertrain(PowertrainTelemetry),
+    GnssFix(GnssFixObservation),
 }
 
 /// Simulator-only hardware injection event (`0x0F00`, honored ONLY by `mzdd-sim`;
@@ -1550,6 +1700,7 @@ pub enum SimInject {
     TimeObservation(TimeObservation),
     UsbBundle(UsbBundleInfo),
     Powertrain(PowertrainTelemetry),
+    GnssFix(GnssFixObservation),
 }
 
 /// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
@@ -1941,6 +2092,140 @@ fn decode_powertrain_telemetry(payload: &[u8]) -> Result<PowertrainTelemetry, Pr
     })
 }
 
+fn encode_gnss_fix(fix: &GnssFixObservation) -> Result<Vec<u8>, ProtocolError> {
+    if fix.nmea_sentences.len() > MAX_GNSS_NMEA_SENTENCES {
+        return Err(ProtocolError::InvalidField("gnss.nmea_sentences"));
+    }
+    if let (Some(lat), Some(lon)) = (fix.lat_e7, fix.lon_e7) {
+        if !(-900_000_000..=900_000_000).contains(&lat) {
+            return Err(ProtocolError::InvalidField("gnss.lat_e7"));
+        }
+        if !(-1_800_000_000..=1_800_000_000).contains(&lon) {
+            return Err(ProtocolError::InvalidField("gnss.lon_e7"));
+        }
+    }
+    if let Some(hdg) = fix.heading_mdeg {
+        if hdg > 360_000 {
+            return Err(ProtocolError::InvalidField("gnss.heading_mdeg"));
+        }
+    }
+    let mut p = Vec::with_capacity(48 + fix.nmea_sentences.len() * 88);
+    let mut fixed = [0u8; 48];
+    fixed[0..8].copy_from_slice(&fix.observed_mono_ms.to_le_bytes());
+    if let Some(utc) = fix.utc_ms {
+        fixed[8..16].copy_from_slice(&utc.to_le_bytes());
+    }
+    fixed[16..20].copy_from_slice(&fix.valid_mask().to_le_bytes());
+    if let (Some(lat), Some(lon)) = (fix.lat_e7, fix.lon_e7) {
+        fixed[20..24].copy_from_slice(&lat.to_le_bytes());
+        fixed[24..28].copy_from_slice(&lon.to_le_bytes());
+    }
+    if let Some(alt) = fix.alt_mm {
+        fixed[28..32].copy_from_slice(&alt.to_le_bytes());
+    }
+    if let Some(geoid) = fix.geoid_sep_mm {
+        fixed[32..36].copy_from_slice(&geoid.to_le_bytes());
+    }
+    if let Some(spd) = fix.speed_cm_s {
+        fixed[36..40].copy_from_slice(&spd.to_le_bytes());
+    }
+    if let Some(hdg) = fix.heading_mdeg {
+        fixed[40..44].copy_from_slice(&hdg.to_le_bytes());
+    }
+    if let Some(hdop) = fix.hdop_e2 {
+        fixed[44..46].copy_from_slice(&hdop.to_le_bytes());
+    }
+    fixed[46] = fix.fix_quality as u8;
+    fixed[47] = fix.satellites;
+    p.extend_from_slice(&fixed);
+
+    for sentence in &fix.nmea_sentences {
+        if !is_valid_gnss_nmea_sentence(sentence) {
+            return Err(ProtocolError::InvalidField("gnss.nmea_sentence"));
+        }
+        push_tlv_str(&mut p, tlv_tags::NMEA_SENTENCE, sentence)?;
+    }
+    Ok(p)
+}
+
+fn decode_gnss_fix(payload: &[u8]) -> Result<GnssFixObservation, ProtocolError> {
+    if payload.len() < 48 {
+        return Err(ProtocolError::Truncated);
+    }
+    let observed_mono_ms = read_u64_le(payload, 0)?;
+    let mask = read_u32_le(payload, 16)?;
+    let utc_ms = ((mask & GNSS_VALID_UTC) != 0)
+        .then(|| read_i64_le(payload, 8))
+        .transpose()?;
+    let (lat_e7, lon_e7) = if (mask & GNSS_VALID_POS) != 0 {
+        let lat = read_i32_le(payload, 20)?;
+        let lon = read_i32_le(payload, 24)?;
+        if !(-900_000_000..=900_000_000).contains(&lat) {
+            return Err(ProtocolError::InvalidField("gnss.lat_e7"));
+        }
+        if !(-1_800_000_000..=1_800_000_000).contains(&lon) {
+            return Err(ProtocolError::InvalidField("gnss.lon_e7"));
+        }
+        (Some(lat), Some(lon))
+    } else {
+        (None, None)
+    };
+    let alt_mm = ((mask & GNSS_VALID_ALT) != 0)
+        .then(|| read_i32_le(payload, 28))
+        .transpose()?;
+    let geoid_sep_mm = ((mask & GNSS_VALID_GEOID) != 0)
+        .then(|| read_i32_le(payload, 32))
+        .transpose()?;
+    let speed_cm_s = ((mask & GNSS_VALID_SPEED) != 0)
+        .then(|| read_u32_le(payload, 36))
+        .transpose()?;
+    let heading_mdeg = if (mask & GNSS_VALID_HEADING) != 0 {
+        let hdg = read_u32_le(payload, 40)?;
+        if hdg > 360_000 {
+            return Err(ProtocolError::InvalidField("gnss.heading_mdeg"));
+        }
+        Some(hdg)
+    } else {
+        None
+    };
+    let hdop_e2 = ((mask & GNSS_VALID_HDOP) != 0)
+        .then(|| read_u16_le(payload, 44))
+        .transpose()?;
+    let fix_quality = GnssFixQuality::try_from(payload[46])
+        .map_err(|_| ProtocolError::InvalidField("gnss.fix_quality"))?;
+    let satellites = payload[47];
+
+    let mut nmea_sentences = Vec::new();
+    for item in TlvIter::new(&payload[48..]) {
+        let (tag, val) = item?;
+        if tag == tlv_tags::NMEA_SENTENCE {
+            if nmea_sentences.len() >= MAX_GNSS_NMEA_SENTENCES {
+                return Err(ProtocolError::InvalidField("gnss.nmea_sentences"));
+            }
+            let s = tlv_as_str(val)?;
+            if !is_valid_gnss_nmea_sentence(s) {
+                return Err(ProtocolError::InvalidField("gnss.nmea_sentence"));
+            }
+            nmea_sentences.push(s.to_owned());
+        }
+    }
+
+    Ok(GnssFixObservation {
+        observed_mono_ms,
+        utc_ms,
+        fix_quality,
+        satellites,
+        lat_e7,
+        lon_e7,
+        alt_mm,
+        geoid_sep_mm,
+        speed_cm_s,
+        heading_mdeg,
+        hdop_e2,
+        nmea_sentences,
+    })
+}
+
 fn finish_frame(
     op: HalOpcode,
     flags: u16,
@@ -2109,7 +2394,8 @@ impl HalFrame {
             | HalOpcode::EvtFlightRecorder
             | HalOpcode::EvtTimeObservation
             | HalOpcode::EvtUsbBundleReady
-            | HalOpcode::EvtPowertrain => Ok(Self::Event(decode_event(op, payload)?)),
+            | HalOpcode::EvtPowertrain
+            | HalOpcode::EvtGnssFix => Ok(Self::Event(decode_event(op, payload)?)),
             _ => Ok(Self::Command {
                 id: hdr.id,
                 want_ack: (hdr.flags & HalFlags::WANT_ACK) != 0,
@@ -2662,6 +2948,10 @@ fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             let p = encode_powertrain_telemetry(pt);
             finish_frame(HalOpcode::EvtPowertrain, HalFlags::EVENT, 0, 0, &p)
         }
+        HalEvent::GnssFix(fix) => {
+            let p = encode_gnss_fix(fix)?;
+            finish_frame(HalOpcode::EvtGnssFix, HalFlags::EVENT, 0, 0, &p)
+        }
     }
 }
 
@@ -2985,6 +3275,7 @@ fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, ProtocolError
             Ok(HalEvent::UsbBundleReady(decode_usb_bundle_info(payload)?))
         }
         HalOpcode::EvtPowertrain => Ok(HalEvent::Powertrain(decode_powertrain_telemetry(payload)?)),
+        HalOpcode::EvtGnssFix => Ok(HalEvent::GnssFix(decode_gnss_fix(payload)?)),
         other => Err(ProtocolError::UnknownOpcode(other as u16)),
     }
 }
@@ -3298,6 +3589,10 @@ fn encode_sim_inject(sim: &SimInject) -> Result<Vec<u8>, ProtocolError> {
             p.extend_from_slice(&[13, 0, 0, 0]);
             p.extend_from_slice(&encode_powertrain_telemetry(pt));
         }
+        SimInject::GnssFix(fix) => {
+            p.extend_from_slice(&[14, 0, 0, 0]);
+            p.extend_from_slice(&encode_gnss_fix(fix)?);
+        }
     }
     Ok(p)
 }
@@ -3422,6 +3717,7 @@ fn decode_sim_inject(payload: &[u8]) -> Result<SimInject, ProtocolError> {
         11 => Ok(SimInject::TimeObservation(decode_time_observation(body)?)),
         12 => Ok(SimInject::UsbBundle(decode_usb_bundle_info(body)?)),
         13 => Ok(SimInject::Powertrain(decode_powertrain_telemetry(body)?)),
+        14 => Ok(SimInject::GnssFix(decode_gnss_fix(body)?)),
         _ => Err(ProtocolError::InvalidField("sim.kind")),
     }
 }
@@ -4890,11 +5186,99 @@ mod tests {
                     ..PowertrainTelemetry::default()
                 })),
             },
+            HalFrame::Event(HalEvent::GnssFix(GnssFixObservation {
+                observed_mono_ms: 42_500,
+                utc_ms: Some(1_775_845_797_000),
+                fix_quality: GnssFixQuality::Gps,
+                satellites: 9,
+                lat_e7: Some(342_402_940),
+                lon_e7: Some(-778_816_837),
+                alt_mm: Some(12_340),
+                geoid_sep_mm: Some(-33_800),
+                speed_cm_s: Some(643),
+                heading_mdeg: Some(180_250),
+                hdop_e2: Some(125),
+                nmea_sentences: vec![
+                    "$GPGGA,182957.000,3414.41764,N,07752.90102,W,1,09,1.25,12.34,M,-33.80,M,,*6F"
+                        .to_owned(),
+                    "$GPRMC,182957.000,A,3414.41764,N,07752.90102,W,12.50,180.25,100426,,,A*4A"
+                        .to_owned(),
+                    "$GPVTG,180.25,T,,M,12.50,N,23.15,K,A*30".to_owned(),
+                ],
+            })),
+            HalFrame::Event(HalEvent::GnssFix(GnssFixObservation::default())),
+            HalFrame::Command {
+                id: 49,
+                want_ack: true,
+                cmd: HalCommand::SimInject(SimInject::GnssFix(GnssFixObservation {
+                    observed_mono_ms: 43_500,
+                    utc_ms: Some(1_775_845_798_000),
+                    fix_quality: GnssFixQuality::Dgps,
+                    satellites: 11,
+                    lat_e7: Some(342_402_940),
+                    lon_e7: Some(-778_816_837),
+                    alt_mm: Some(12_340),
+                    geoid_sep_mm: None,
+                    speed_cm_s: Some(0),
+                    heading_mdeg: None,
+                    hdop_e2: Some(90),
+                    nmea_sentences: vec!["$GPHDT,180.2,T*3E".to_owned()],
+                })),
+            },
         ];
 
         for frame in frames {
             roundtrip(frame);
         }
+    }
+
+    #[test]
+    fn gnss_fix_codec_fails_closed_on_bad_checksum_overflow_and_bounds() {
+        let mut bad_csum = GnssFixObservation::default();
+        bad_csum.nmea_sentences.push(
+            "$GPRMC,182957.000,A,3414.41764,N,07752.90102,W,12.50,180.25,100426,,,A*00".to_owned(),
+        );
+        assert!(matches!(
+            HalFrame::Event(HalEvent::GnssFix(bad_csum)).encode(),
+            Err(ProtocolError::InvalidField("gnss.nmea_sentence"))
+        ));
+
+        let mut proprietary = GnssFixObservation::default();
+        proprietary
+            .nmea_sentences
+            .push("$PSTMCPU,100,-1,98*4E".to_owned());
+        assert!(matches!(
+            HalFrame::Event(HalEvent::GnssFix(proprietary)).encode(),
+            Err(ProtocolError::InvalidField("gnss.nmea_sentence"))
+        ));
+
+        let mut too_many = GnssFixObservation::default();
+        for _ in 0..5 {
+            too_many.nmea_sentences.push("$GPHDT,180.2,T*3E".to_owned());
+        }
+        assert!(matches!(
+            HalFrame::Event(HalEvent::GnssFix(too_many)).encode(),
+            Err(ProtocolError::InvalidField("gnss.nmea_sentences"))
+        ));
+
+        let bad_lat = GnssFixObservation {
+            lat_e7: Some(900_000_001),
+            lon_e7: Some(0),
+            ..GnssFixObservation::default()
+        };
+        assert!(matches!(
+            HalFrame::Event(HalEvent::GnssFix(bad_lat)).encode(),
+            Err(ProtocolError::InvalidField("gnss.lat_e7"))
+        ));
+
+        let bad_hdg = GnssFixObservation {
+            heading_mdeg: Some(360_001),
+            ..GnssFixObservation::default()
+        };
+        assert!(matches!(
+            HalFrame::Event(HalEvent::GnssFix(bad_hdg)).encode(),
+            Err(ProtocolError::InvalidField("gnss.heading_mdeg"))
+        ));
     }
 
     #[test]

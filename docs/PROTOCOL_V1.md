@@ -203,6 +203,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0014` | `EvtTimeObservation` | `32 B` | `utc_ms:i64`, `observed_mono_ms:u64`, `uncertainty_ms:u32`, `utc_offset_min:i16`, `dst_offset_min:i16`, `source:u8` (`0..=4`), `flags:u8` (`valid/has_offset/has_dst/has_uncertainty`) |
 | `0x0015` | `EvtUsbBundleReady` | `16 B` + TLVs | `flags` (`present/can_install/has_initramfs`), `schema:u8`, `kernel_bytes:u32`, `initramfs_bytes:u32`, `total_bytes:u32` + opt `BUNDLE_NAME`, `BUNDLE_VERSION`, `BUNDLE_BOARD`, `BUNDLE_SHA256`, `BUNDLE_PATH` |
 | `0x0016` | `EvtPowertrain` | `32 B` | `valid_mask:u32` (`MZD_PT_VALID_*`), `odometer_km:u32`, `engine_rpm:u16`, `pcm_speed_kph_x100:u16`, `accel_pedal_raw:u16`, `baro_kpa:u16`, `can_battery_mv:u16`, `coolant_temp_c:i16`, `ambient_temp_c:i16`, `fuel_level_raw:u8`, `steering_torque:i8`, `epas_assist_power:u8` |
+| `0x0017` | `EvtGnssFix` | `48 B` + TLVs | `observed_mono_ms:u64`, `utc_ms:i64` (rollover-normalized), `valid_mask:u32` (`MZD_GNSS_VALID_*`), `lat_e7:i32`, `lon_e7:i32`, `alt_mm:i32`, `geoid_sep_mm:i32`, `speed_cm_s:u32`, `heading_mdeg:u32`, `hdop_e2:u16`, `fix_quality:u8` (`0..=3`), `satellites:u8` + `0..=4` `NMEA_SENTENCE` (`0x0019`, `<= 120 B` checksum-verified ASCII) |
 | `0x00FF` | `Ack` | `0 B` | Header carries `status`, `id`, and `PERSISTED` flag + opt `DETAIL_TEXT` TLV |
 <!-- generated:protocol-hal-events:end -->
 
@@ -255,7 +256,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 
 ### 6.4 TLV Tag Registry (`u16`)
 
-`0x0001` `DETAIL_TEXT` · `0x0002` `BOARD_ID` · `0x0003` `GUEST_STORAGE_PATH` · `0x0004` `AUDIO_EQ_DESC` (`8 B`) · `0x0005` `VEH_SETTING_DESC` (`8 B` hdr + opt key) · `0x0006` `LAST_WAKE` · `0x0007` `STATION_NAME` · `0x0008` `RADIO_TEXT` · `0x0009` `PTY_TEXT` · `0x000A` `BT_ADAPTER_NAME` · `0x000B` `BT_DEVICE` (`4 B + addr + name`) · `0x000C` `BT_FAULT` · `0x000D` `BT_ADDRESS` · `0x000E` `BT_NAME` · `0x000F` `SETTING_KEY` · `0x0010` `HUD_MANEUVER` · `0x0011` `HUD_ROAD` · `0x0012` `EQ_ENTRY` (`4 B`) · `0x0013` `FLIGHT_LOG` · `0x0014` `BUNDLE_NAME` · `0x0015` `BUNDLE_BOARD` · `0x0016` `BUNDLE_SHA256` · `0x0017` `BUNDLE_PATH` · `0x0018` `BUNDLE_VERSION`.
+`0x0001` `DETAIL_TEXT` · `0x0002` `BOARD_ID` · `0x0003` `GUEST_STORAGE_PATH` · `0x0004` `AUDIO_EQ_DESC` (`8 B`) · `0x0005` `VEH_SETTING_DESC` (`8 B` hdr + opt key) · `0x0006` `LAST_WAKE` · `0x0007` `STATION_NAME` · `0x0008` `RADIO_TEXT` · `0x0009` `PTY_TEXT` · `0x000A` `BT_ADAPTER_NAME` · `0x000B` `BT_DEVICE` (`4 B + addr + name`) · `0x000C` `BT_FAULT` · `0x000D` `BT_ADDRESS` · `0x000E` `BT_NAME` · `0x000F` `SETTING_KEY` · `0x0010` `HUD_MANEUVER` · `0x0011` `HUD_ROAD` · `0x0012` `EQ_ENTRY` (`4 B`) · `0x0013` `FLIGHT_LOG` · `0x0014` `BUNDLE_NAME` · `0x0015` `BUNDLE_BOARD` · `0x0016` `BUNDLE_SHA256` · `0x0017` `BUNDLE_PATH` · `0x0018` `BUNDLE_VERSION` · `0x0019` `NMEA_SENTENCE`.
 
 ### 6.5 FM/AM Radio Units, Band Bounds, and Commands
 
@@ -321,7 +322,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 
 - **No custom set-clock HAL opcode and no `[permissions]` sandbox wall:** Guests run with full Linux root freedom above the unbrickable boot/USB boundary (zero capability stripping) and call standard Linux `clock_settime(CLOCK_REALTIME, ...)` / `settimeofday()` / `/dev/rtc0` ioctls directly whenever they want to update the wall clock (any representable date is allowed — including `1975` — while all Layer-1 safety timers remain strictly on `CLOCK_MONOTONIC`).
 - **Independent observations (`EvtTimeObservation`, `0x0014`, 32 B):** Layer 1 reports each source independently without choosing a winner, replaying the latest observation per active source on `hal.sock` connect:
-  - `source` (`TimeSource` / `MZD_TIME_SRC_*`): `0`=`Unknown`, `1`=`Gnss` (NMEA-0183 UTC with 1024-week GPS rollover normalized below the API; live Mazda Gen-1 UART remains unverified until hardware confirmation), `2`=`Rtc` (read-only `/dev/rtc0` i.MX6Q SNVS RTC probe), `3`=`VehicleBus`, `4`=`Sim`. Phone/CarPlay time originates independently from `cprxd` (`/run/cprxd/control.sock` `time_observation` with identical field semantics).
+  - `source` (`TimeSource` / `MZD_TIME_SRC_*`): `0`=`Unknown`, `1`=`Gnss` (NMEA-0183 UTC with 1024-week GPS rollover normalized below the API; Mazda Gen-1 UART3 `STA8088` @ `115200 8N1` read-only driver wired, live sky-antenna confirmation pending), `2`=`Rtc` (read-only `/dev/rtc0` i.MX6Q SNVS RTC probe), `3`=`VehicleBus`, `4`=`Sim`. Phone/CarPlay time originates independently from `cprxd` (`/run/cprxd/control.sock` `time_observation` with identical field semantics).
   - `utc_ms: i64`: signed Unix epoch ms (`1970-01-01T00:00:00Z`, negative pre-1970 and 1975 allowed; zero opinionated year bounds).
   - `observed_mono_ms: u64`: `CLOCK_MONOTONIC` ms at RX (immune to `CLOCK_REALTIME` steps; compute age & forward projection via `now_mono_ms - observed_mono_ms`).
   - `flags`: `bit 0`=`VALID` (`0` = source lost / unavailable), `bit 1`=`HAS_UTC_OFFSET` (total local-minus-UTC minutes including DST), `bit 2`=`HAS_DST_OFFSET` (DST component minutes), `bit 3`=`HAS_UNCERTAINTY` (`±uncertainty_ms`).
@@ -351,6 +352,14 @@ Additive fixed `32 B` C-ABI event (`struct mzd_evt_powertrain` in `sdk/include/m
   - `0x011B` (`MSG_HEC_MULTI_SWITCH_FUEL`, strictly `mask == 0x04`): `fuel_level_raw` (`b1`, bit 8).
   - `0x0119` (`MSG_EPAS_CONTROL`): `steering_torque` (`b2 - 128`, signed, bit 9) and `epas_assist_power` (`b1`, bit 10). When `bit 0` (PID `0xD904` `SteWhlComp_An_Est`, `(raw - 16000) * 0.1°`, fault `>= 0x7FFE`) is present, it updates `state.shm.steering_deg_x10` and `EvtVehicle`; trailing `payload[7..10]` stale `0x0116` buffer bleed on `mask=0x7E` frames is ignored.
 - **Incremental merge & connect replay:** Layer 1 merges partial deltas from each CAN frame into a single coherent `PowertrainTelemetry` snapshot, suppresses duplicate unchanged broadcasts, and replays the latest non-empty `EvtPowertrain` to newly connecting clients (omitted before any field is observed). Simulator injection uses `CmdSimInject` kind `13` (`MZD_SIM_INJECT_POWERTRAIN`; passing `valid_mask == 0` clears the snapshot).
+
+### 6.11 On-Board GNSS Fix & Verified NMEA Stream (`EvtGnssFix`, `0x0017`)
+
+Additive fixed `48 B` C-ABI event (`struct mzd_evt_gnss_fix` in `sdk/include/mzd.h`) plus `0..=4` optional `MZD_TLV_NMEA_SENTENCE` (`0x0019`) TLVs streaming normalized on-board GNSS fixes to any Guest OS without coupling Layer 1 to any companion daemon:
+
+- **Explicit presence bitmask (`valid_mask: u32`, `MZD_GNSS_VALID_*`):** Bits `0..=6` mark presence of `lat_e7`/`lon_e7` (`1e-7°` WGS84, bit 0), `alt_mm` (bit 1), `geoid_sep_mm` (bit 2), `speed_cm_s` (bit 3), `heading_mdeg` (`0..360_000`, bit 4), `hdop_e2` (`×0.01`, bit 5), and rollover-normalized `utc_ms` (bit 6). `fix_quality` (`MZD_GNSS_FIX_*`): `0`=`Invalid`, `1`=`Gps`, `2`=`Dgps`, `3`=`DeadReckoning`.
+- **Bounded verified NMEA-0183 TLVs (`0x0019`):** Up to `4` checksum-verified ASCII sentences (`<= 120 B` each, `$xxGGA`/`$xxRMC`/`$xxVTG`/`$xxHDT`, no CR/LF; proprietary `$PSTM*` frames filtered out). Decoders reject malformed/bad-checksum/oversized NMEA TLVs fail-closed. When the Mazda Gen-1 ST Teseo II `STA8088` exhibits a 1024-week GPS date rollover, Layer 1 unfolds both `utc_ms` and the forwarded `$xxRMC` date field (with recomputed checksum) below the API.
+- **Strictly read-only hardware transport:** On Mazda Gen-1 (`&uart3`, `115200 8N1` raw, DTS cold-boot `DO_GPS_WAKEUP`=`1` / `DO_GPS_RESET`=`0` hogs), `mzdd` opens the serial port `O_RDONLY | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC` (zero writes to the receiver), feeds both `EvtTimeObservation` (`0x0014`, `TimeSource::Gnss`) and `EvtGnssFix` (`0x0017`), and replays the latest `EvtGnssFix` to newly connecting clients. Simulator injection uses `CmdSimInject` kind `14` (`MZD_SIM_INJECT_GNSS_FIX`).
 
 ---
 

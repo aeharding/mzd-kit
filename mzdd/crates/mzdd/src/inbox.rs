@@ -7,6 +7,7 @@ use crate::usb_probe::VerifiedUsbBundle;
 use mzd_hal_mazda_gen1::vip::VipMessage;
 use mzd_protocol::{InputPhase, MzdInputEvent};
 use mzdd_core::engine::BtBackendUpdate;
+use mzdd_core::gnss::GnssEpoch;
 use mzdd_core::rds::RdsRawGroup;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -19,6 +20,7 @@ pub(crate) const HW_FAULT_QUEUE_CAP: usize = 32;
 pub(crate) const VIP_RX_QUEUE_CAP: usize = 256;
 pub(crate) const LVDS_TOUCH_QUEUE_CAP: usize = 128;
 pub(crate) const RDS_GROUP_QUEUE_CAP: usize = 64;
+pub(crate) const GNSS_EPOCH_QUEUE_CAP: usize = 8;
 pub(crate) const VIP_TX_QUEUE_CAP: usize = 64;
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -32,6 +34,7 @@ pub(crate) enum HwEvent {
     WdiTick(u32),
     LvdsTouch(MzdInputEvent),
     RdsGroups(Vec<RdsRawGroup>),
+    GnssEpoch(Box<GnssEpoch>),
     UsbBundleChanged(Option<Box<VerifiedUsbBundle>>),
     BtUpdate(BtBackendUpdate),
     HwFault(&'static str, String),
@@ -54,12 +57,14 @@ struct PriorityHwInboxState {
     // Lane 2 (Input / Best-Effort — touch prefers dropping Move while preserving Down/Up/Cancel)
     lvds_touch: VecDeque<MzdInputEvent>,
     rds_groups: VecDeque<RdsRawGroup>,
+    gnss_epochs: VecDeque<Box<GnssEpoch>>,
     // Overflow telemetry counters (rate-limited loud logging)
     bt_drops: u64,
     vip_rx_drops: u64,
     touch_move_drops: u64,
     touch_critical_drops: u64,
     rds_drops: u64,
+    gnss_drops: u64,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -182,6 +187,19 @@ impl PriorityHwInbox {
                     g.rds_groups.push_back(grp);
                 }
             }
+            HwEvent::GnssEpoch(ep) => {
+                if g.gnss_epochs.len() >= GNSS_EPOCH_QUEUE_CAP {
+                    g.gnss_epochs.pop_front();
+                    g.gnss_drops = g.gnss_drops.saturating_add(1);
+                    if should_log_drop(g.gnss_drops) {
+                        eprintln!(
+                            "mzdd: Lane-2 GnssEpoch queue overflow (cap={GNSS_EPOCH_QUEUE_CAP}, drops={})",
+                            g.gnss_drops
+                        );
+                    }
+                }
+                g.gnss_epochs.push_back(ep);
+            }
         }
     }
 
@@ -228,6 +246,9 @@ impl PriorityHwInbox {
         if !g.rds_groups.is_empty() {
             let groups: Vec<RdsRawGroup> = g.rds_groups.drain(..).collect();
             out.push(HwEvent::RdsGroups(groups));
+        }
+        while let Some(ep) = g.gnss_epochs.pop_front() {
+            out.push(HwEvent::GnssEpoch(ep));
         }
     }
 }

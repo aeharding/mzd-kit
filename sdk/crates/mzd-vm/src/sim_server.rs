@@ -15,9 +15,9 @@ use mzd_protocol::{
     BATTERY_FRESH_TTL_MS, BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
     BluetoothDevice, CAM_SHM_FILE, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
     CameraSignalState, CapabilitySupport, DRM_YIELD_TIMEOUT_MS, DrmYieldReason, GUEST_CAP_BOOT_UI,
-    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GuestStorageBacking, GuestStorageInfo,
-    HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame, HalHello,
-    HalServer, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
+    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, GnssFixObservation, GuestStorageBacking,
+    GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalConn, HalEvent, HalFrame,
+    HalHello, HalServer, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
     INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, IgnitionState, InputKind, InputPhase, InputServer,
     InterlockBlock, MAX_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV, MzdFlags, MzdInputEvent,
     NightModePolicy, PROMPT_MIN_VOLUME, PowerPhase, PowertrainTelemetry, ProtocolError, RadioBand,
@@ -242,6 +242,7 @@ struct ApiMockState {
     flight_entries: Vec<String>,
     time_observations: BTreeMap<TimeSource, TimeObservation>,
     powertrain: PowertrainTelemetry,
+    gnss_fix: Option<GnssFixObservation>,
     input_seq: u32,
 }
 
@@ -327,6 +328,7 @@ impl ApiMockState {
             flight_entries: vec!["[       0ms] [boot] mzd-vm API mock ready".to_string()],
             time_observations: BTreeMap::new(),
             powertrain: PowertrainTelemetry::default(),
+            gnss_fix: None,
             input_seq: 0,
         }
     }
@@ -647,6 +649,9 @@ impl ApiMockState {
         }
         if !self.powertrain.is_empty() {
             events.push(HalEvent::Powertrain(self.powertrain));
+        }
+        if let Some(ref fix) = self.gnss_fix {
+            events.push(HalEvent::GnssFix(fix.clone()));
         }
         events
     }
@@ -1778,6 +1783,14 @@ impl ApiMockState {
                     self.powertrain.merge_from(&delta);
                 }
                 out.broadcast.push(HalEvent::Powertrain(self.powertrain));
+                ok_ack("sim injected", false)
+            }
+            SimInject::GnssFix(mut fix) => {
+                if fix.observed_mono_ms == 0 {
+                    fix.observed_mono_ms = now_ms;
+                }
+                self.gnss_fix = Some(fix.clone());
+                out.broadcast.push(HalEvent::GnssFix(fix));
                 ok_ack("sim injected", false)
             }
         }

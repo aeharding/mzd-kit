@@ -16,11 +16,12 @@ use crate::time::TimeSourceRegistry;
 use crate::tuner::{OemBusTxPolicy, OemControls, TunerController};
 use mzd_protocol::{
     AckStatus, AudioStream, BluetoothDevice, CameraSignalState, CarKey, DrmYieldReason,
-    GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand, HalEvent, HalHello, InputKind,
-    InputPhase, InterlockBlock, MzdFlags, MzdInputEvent, PowertrainTelemetry, ReverseSource,
-    RotaryId, SimInject, StateSnapshot, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion,
-    VideoStandard, VolumeEventOrigin, BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS,
-    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
+    GnssFixObservation, GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand, HalEvent,
+    HalHello, InputKind, InputPhase, InterlockBlock, MzdFlags, MzdInputEvent, PowertrainTelemetry,
+    ReverseSource, RotaryId, SimInject, StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo,
+    UsbUpdateMode, VehicleGear, VehicleRegion, VideoStandard, VolumeEventOrigin,
+    BOOT_PROMPT_YIELD_TIMEOUT_MS as PROTO_BOOT_PROMPT_YIELD_MS, BRIGHTNESS_STEP_MAX,
+    BRIGHTNESS_STEP_MIN, CRASH_LOOP_BANNER_THRESHOLD as PROTO_CRASH_THRESH,
     DRM_YIELD_TIMEOUT_MS as PROTO_DRM_YIELD_MS, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER,
     INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
 };
@@ -220,6 +221,7 @@ pub struct MzdCoreEngine {
     gear: VehicleGear,
     parking_brake: bool,
     powertrain: PowertrainTelemetry,
+    last_gnss_fix: Option<GnssFixObservation>,
     cam_signal: CameraSignalState,
     cam_standard: VideoStandard,
     cam_power_good: bool,
@@ -328,6 +330,7 @@ impl MzdCoreEngine {
             gear: VehicleGear::Park,
             parking_brake: true,
             powertrain: PowertrainTelemetry::default(),
+            last_gnss_fix: None,
             cam_signal: CameraSignalState::Unknown,
             cam_standard: VideoStandard::Ntsc,
             cam_power_good: true,
@@ -684,6 +687,9 @@ impl MzdCoreEngine {
         }
         if !self.powertrain.is_empty() {
             events.push(HalEvent::Powertrain(self.powertrain));
+        }
+        if let Some(ref fix) = self.last_gnss_fix {
+            events.push(HalEvent::GnssFix(fix.clone()));
         }
         events
     }
@@ -1761,6 +1767,32 @@ impl MzdCoreEngine {
         out
     }
 
+    /// Record a completed onboard GNSS epoch (`EvtGnssFix` `0x0017` + optional `EvtTimeObservation`
+    /// `0x0014` for `TimeSource::Gnss`) while keeping Layer 1 completely CarPlay- and OS-agnostic.
+    ///
+    /// Valid time observations are always emitted; repeated consecutive invalid time observations
+    /// are suppressed once `TimeSource::Gnss` is already marked invalid so indoor void epochs do
+    /// not spam redundant invalidations while still publishing 1 Hz `EvtGnssFix` diagnostics.
+    pub fn on_gnss_epoch(
+        &mut self,
+        fix: GnssFixObservation,
+        time_obs: Option<TimeObservation>,
+    ) -> EngineStepOutput {
+        let mut out = EngineStepOutput::default();
+        self.last_gnss_fix = Some(fix.clone());
+        out.hal_events.push(HalEvent::GnssFix(fix));
+        if let Some(obs) = time_obs {
+            let prev_valid = self
+                .time_sources
+                .get(TimeSource::Gnss)
+                .map(|prev| prev.valid);
+            if obs.valid || prev_valid != Some(false) {
+                out.hal_events.push(self.time_sources.record(obs));
+            }
+        }
+        out
+    }
+
     fn apply_acc_changed(
         &mut self,
         on: bool,
@@ -2824,6 +2856,13 @@ impl MzdCoreEngine {
                     self.powertrain.merge_from(&delta);
                 }
                 out.hal_events.push(HalEvent::Powertrain(self.powertrain));
+            }
+            SimInject::GnssFix(mut fix) => {
+                if fix.observed_mono_ms == 0 {
+                    fix.observed_mono_ms = now_ms;
+                }
+                self.last_gnss_fix = Some(fix.clone());
+                out.hal_events.push(HalEvent::GnssFix(fix));
             }
         }
     }

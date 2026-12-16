@@ -20,19 +20,20 @@ use mzd_hal_mazda_gen1::vip::{
     MSG_VOLUME_ROTARY_CW, STEERING_ANGLE_OFFSET_RAW, VIP_FRAME_LEN,
 };
 use mzd_protocol::{
-    endpoint_path, AckStatus, AudioEqParam, AudioStream, CarKey, DrmYieldReason, HalAck, HalClient,
-    HalCommand, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, IgnitionState, InputClient,
-    InputKind, InputPhase, MzdFlags, MzdHalHdr, MzdInputEvent, NightModePolicy, PowerPhase,
-    PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, ShutdownReason, SimInject,
-    StateShmReader, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear,
-    VehicleRegion, VolumeEventOrigin, VolumeUiEvent, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD,
-    BOOT_PROMPT_YIELD_TIMEOUT_MS, DRM_YIELD_TIMEOUT_MS, GUEST_CAP_BOOT_UI,
-    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, HAL_SOCK_FILE, HEALTHY_FILE,
-    INPUT_SOCK_FILE, STATE_SHM_FILE,
+    endpoint_path, AckStatus, AudioEqParam, AudioStream, CarKey, DrmYieldReason,
+    GnssFixObservation, GnssFixQuality, HalAck, HalClient, HalCommand, HalEvent, HalFlags,
+    HalFrame, HalHello, HalOpcode, IgnitionState, InputClient, InputKind, InputPhase, MzdFlags,
+    MzdHalHdr, MzdInputEvent, NightModePolicy, PowerPhase, PowertrainTelemetry, RadioBand,
+    ReverseSource, RotaryId, ShutdownReason, SimInject, StateShmReader, TimeObservation,
+    TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear, VehicleRegion, VolumeEventOrigin,
+    VolumeUiEvent, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, BOOT_PROMPT_YIELD_TIMEOUT_MS,
+    DRM_YIELD_TIMEOUT_MS, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS,
+    HAL_SOCK_FILE, HEALTHY_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
 };
 use mzd_vm::sim_server::SimServerHandle;
 use mzdd_core::bus::HwBusEvent;
 use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
+use mzdd_core::gnss::GnssNmeaParser;
 use mzdd_core::power::{PowerConfig, ACC_OFF_DEBOUNCE_MS};
 use mzdd_core::reverse::DualSourceReverse;
 use mzdd_core::server::{merge_step, MzdRuntimeServer};
@@ -78,6 +79,7 @@ enum CarStimulus {
     },
     WheelSpeed(u16),
     TimeObservation(TimeObservation),
+    GnssFix(GnssFixObservation),
     UsbBundle(UsbBundleInfo),
     PowertrainThrottle {
         pcm_speed_kph_x100: u16,
@@ -115,6 +117,7 @@ enum TraceHwStim {
     GpioReverse(bool),
     WheelSpeed(u16),
     TimeObs(TimeObservation),
+    GnssEpoch(GnssFixObservation, Option<TimeObservation>),
     UsbBundle(UsbBundleInfo),
     AdvanceAndTick(u64),
 }
@@ -233,6 +236,14 @@ impl RealMzddBackend {
                                         .engine
                                         .on_bus_events(&[HwBusEvent::TimeObservation(obs)], now_ms),
                                 );
+                            }
+                            TraceHwStim::GnssEpoch(mut fix, mut time_obs) => {
+                                let now_ms = server.monotonic_ms();
+                                fix.observed_mono_ms = now_ms;
+                                if let Some(ref mut obs) = time_obs {
+                                    obs.observed_mono_ms = now_ms;
+                                }
+                                merge_step(&mut agg, server.engine.on_gnss_epoch(fix, time_obs));
                             }
                             TraceHwStim::UsbBundle(info) => {
                                 let now_ms = server.monotonic_ms();
@@ -418,6 +429,9 @@ impl ConformanceBackend for RealMzddBackend {
             }
             CarStimulus::TimeObservation(obs) => {
                 self.push_stim(TraceHwStim::TimeObs(obs));
+            }
+            CarStimulus::GnssFix(fix) => {
+                self.push_stim(TraceHwStim::GnssEpoch(fix, None));
             }
             CarStimulus::UsbBundle(info) => {
                 self.push_stim(TraceHwStim::UsbBundle(info));
@@ -679,6 +693,9 @@ impl ConformanceBackend for MzdVmBackend {
             }
             CarStimulus::TimeObservation(obs) => {
                 self.send_inject(SimInject::TimeObservation(obs));
+            }
+            CarStimulus::GnssFix(fix) => {
+                self.send_inject(SimInject::GnssFix(fix));
             }
             CarStimulus::UsbBundle(info) => {
                 self.send_inject(SimInject::UsbBundle(info));
@@ -2418,6 +2435,90 @@ conformance_test!(
     scenario_enter_boot_menu_interlock_and_parked_handover
 );
 
+/// Scenario 13: Additive `EvtGnssFix` (`0x0017`) + verified `TLV_NMEA_SENTENCE` (`0x0019`)
+/// delivery and late-connecting client snapshot replay across both `mzdd` and `mzd-vm`.
+fn scenario_gnss_fix_event_nmea_tlvs_and_connect_replay<B: ConformanceBackend>(b: &mut B) {
+    let ctx = b.name();
+    let (mut hal, _, init) = connect_hal(b.run_dir());
+
+    // Fresh backend without any GNSS epoch omits EvtGnssFix from connect burst.
+    assert!(
+        !init.iter().any(|e| matches!(e, HalEvent::GnssFix(_))),
+        "[{ctx}] fresh backend should not replay empty EvtGnssFix"
+    );
+
+    let gga_body = "GPGGA,123519.000,4304.3800,N,08924.0700,W,1,08,0.9,265.4,M,-34.2,M,,";
+    let gga_csum = gga_body.bytes().fold(0u8, |acc, c| acc ^ c);
+    let gga = format!("${gga_body}*{gga_csum:02X}");
+
+    let rmc_body = "GPRMC,123519.000,A,4304.3800,N,08924.0700,W,12.5,180.5,100426,,,A";
+    let rmc_csum = rmc_body.bytes().fold(0u8, |acc, c| acc ^ c);
+    let rmc = format!("${rmc_body}*{rmc_csum:02X}");
+
+    let sample = GnssFixObservation {
+        fix_quality: GnssFixQuality::Gps,
+        satellites: 8,
+        hdop_e2: Some(90),
+        lat_e7: Some(430_730_000),
+        lon_e7: Some(-894_011_667),
+        alt_mm: Some(265_400),
+        geoid_sep_mm: Some(-34_200),
+        speed_cm_s: Some(643),
+        heading_mdeg: Some(180_500),
+        utc_ms: civil_to_utc_ms(2026, 4, 10, 12, 35, 19, 0),
+        observed_mono_ms: 1_234,
+        nmea_sentences: vec![gga.clone(), rmc.clone()],
+    };
+
+    b.stimulate(CarStimulus::GnssFix(sample.clone()));
+    let got = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::GnssFix(fix) if fix.fix_quality == GnssFixQuality::Gps => Some(fix.clone()),
+        _ => None,
+    });
+    assert_eq!(got.satellites, 8, "[{ctx}]");
+    assert_eq!(got.lat_e7, sample.lat_e7, "[{ctx}]");
+    assert_eq!(got.lon_e7, sample.lon_e7, "[{ctx}]");
+    assert_eq!(got.alt_mm, sample.alt_mm, "[{ctx}]");
+    assert_eq!(got.geoid_sep_mm, sample.geoid_sep_mm, "[{ctx}]");
+    assert_eq!(got.speed_cm_s, sample.speed_cm_s, "[{ctx}]");
+    assert_eq!(got.heading_mdeg, sample.heading_mdeg, "[{ctx}]");
+    assert_eq!(got.hdop_e2, sample.hdop_e2, "[{ctx}]");
+    assert_eq!(got.utc_ms, sample.utc_ms, "[{ctx}]");
+    assert_eq!(
+        got.nmea_sentences,
+        vec![gga.clone(), rmc.clone()],
+        "[{ctx}]"
+    );
+
+    // Newly connecting client receives the cached EvtGnssFix snapshot in its connect burst.
+    let (mut cli2, _, init2) = connect_hal(b.run_dir());
+    let replayed = init2
+        .iter()
+        .find_map(|ev| match ev {
+            HalEvent::GnssFix(fix) => Some(fix.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if let Ok(Some(HalFrame::Event(HalEvent::GnssFix(fix)))) = cli2.try_recv() {
+                    return Some(fix);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            None
+        })
+        .unwrap_or_else(|| panic!("[{ctx}] late-connecting client missed EvtGnssFix replay"));
+    assert_eq!(replayed.fix_quality, GnssFixQuality::Gps, "[{ctx}]");
+    assert_eq!(replayed.lat_e7, sample.lat_e7, "[{ctx}]");
+    assert_eq!(replayed.nmea_sentences, vec![gga, rmc], "[{ctx}]");
+}
+
+conformance_test!(
+    gnss_fix_event_nmea_tlvs_and_connect_replay,
+    scenario_gnss_fix_event_nmea_tlvs_and_connect_replay
+);
+
 // ── Hardware-Specific Trace Proof: Mazda Quirks Are Absorbed Below `/run/mzd/*` ──────────────
 
 #[test]
@@ -2482,7 +2583,8 @@ fn mzdd_absorbs_mazda_hardware_quirks_below_api() {
         );
     }
 
-    // 5. GNSS NMEA-0183 1024-week GPS rollover (2006 -> unfolded to 2026) absorbed below API!
+    // 5. GNSS NMEA-0183 1024-week GPS rollover (2006 -> unfolded to 2026) absorbed below API
+    //    for BOTH EvtTimeObservation(Gnss) AND EvtGnssFix (0x0017) with unfolded $GPRMC TLV!
     let mut nmea = NmeaTimeParser::default();
     let body = "GPRMC,153045.250,A,4304.38,N,08924.07,W,0.0,0.0,250806,,,A";
     let csum = body.bytes().fold(0u8, |acc, c| acc ^ c);
@@ -2498,5 +2600,47 @@ fn mzdd_absorbs_mazda_hardware_quirks_below_api() {
     assert_eq!(
         got_gnss.utc_ms,
         civil_to_utc_ms(2026, 4, 10, 15, 30, 45, 250)
+    );
+
+    // 6. Full STA8088 NMEA epoch ($GPRMC+$GPGGA+$GPVTG+$PSTM*) emits both unfolded EvtGnssFix
+    //    and EvtTimeObservation(Gnss) while silently ignoring proprietary $PSTM* frames.
+    let mut gnss_parser = GnssNmeaParser::default();
+    let frame = |body: &str| {
+        let c = body.bytes().fold(0u8, |acc, b| acc ^ b);
+        format!("${body}*{c:02X}\r\n")
+    };
+    let stream = format!(
+        "{}{}{}{}",
+        frame("GPRMC,153046.000,A,4304.3800,N,08924.0700,W,12.5,180.5,250806,,,A"),
+        frame("GPGGA,153046.000,4304.3800,N,08924.0700,W,1,08,0.9,265.4,M,-34.2,M,,"),
+        frame("GPVTG,180.5,T,,M,12.5,N,23.15,K,A"),
+        frame("PSTMCPU,12.3,-1,98"),
+    );
+    let mut epochs = gnss_parser.push_bytes(stream.as_bytes(), 10_000);
+    gnss_parser.flush_pending(&mut epochs);
+    assert_eq!(epochs.len(), 1);
+    let ep = epochs.pop().unwrap();
+    b.push_stim(TraceHwStim::GnssEpoch(ep.fix, ep.time_obs));
+    let got_fix = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::GnssFix(fix) if fix.fix_quality == GnssFixQuality::Gps => Some(fix.clone()),
+        _ => None,
+    });
+    assert_eq!(got_fix.satellites, 8);
+    assert_eq!(got_fix.utc_ms, civil_to_utc_ms(2026, 4, 10, 15, 30, 46, 0));
+    assert_eq!(got_fix.nmea_sentences.len(), 3);
+    assert!(
+        got_fix
+            .nmea_sentences
+            .iter()
+            .any(|s| s.starts_with("$GPRMC,") && s.contains(",100426,")),
+        "rolled-over $GPRMC date must be unfolded in TLV: {:?}",
+        got_fix.nmea_sentences
+    );
+    assert!(
+        !got_fix
+            .nmea_sentences
+            .iter()
+            .any(|s| s.starts_with("$PSTM")),
+        "proprietary $PSTM* must never leak into TLV_NMEA_SENTENCE"
     );
 }

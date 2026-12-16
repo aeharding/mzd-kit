@@ -15,10 +15,10 @@ use mzd_protocol::{
     tlv_tags, AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, BluetoothDevice,
     CamShmHeader, CameraSignalState, CapabilitySupport, DisplayShmHeader, DisplayShmHost,
     DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease, DmabufStop, DrmYieldReason,
-    GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand, HalEvent, HalFlags, HalFrame,
-    HalHello, HalOpcode, HudGuidanceSource, IgnitionState, InputKind, InputPhase, InterlockBlock,
-    MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy, PowerPhase,
-    PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, ShutdownReason, SimInject,
+    GnssFixObservation, GnssFixQuality, GuestStorageBacking, GuestStorageInfo, HalAck, HalCommand,
+    HalEvent, HalFlags, HalFrame, HalHello, HalOpcode, HudGuidanceSource, IgnitionState, InputKind,
+    InputPhase, InterlockBlock, MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm, NightModePolicy,
+    PowerPhase, PowertrainTelemetry, RadioBand, ReverseSource, RotaryId, ShutdownReason, SimInject,
     StateShmWriter, TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleGear,
     VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
     VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, AMP_MAX_VOLUME_BOSE,
@@ -34,19 +34,22 @@ use mzd_protocol::{
     DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH, DRM_YIELD_TIMEOUT_MS, ESCAPE_HATCH_HOLD_MS,
     FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ, FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ,
     FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12,
-    GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT,
-    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
-    LOW_BATTERY_CUTOFF_MV, LOW_BATTERY_HYSTERESIS_MV, MAX_DMABUF_FDS, MAX_HAL_PAYLOAD_BYTES,
-    MAX_PLAUSIBLE_BATTERY_MV, MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV,
-    MIN_SAFE_BATTERY_MV, MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE,
-    MZD_STATE_VERSION, NAV_SILENCE_HOLD_MS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA,
-    PROMPT_MIN_VOLUME, PROTOCOL_VERSION, PT_VALID_ACCEL_PEDAL, PT_VALID_AMBIENT_TEMP,
-    PT_VALID_BARO_KPA, PT_VALID_CAN_BATTERY_MV, PT_VALID_COOLANT_TEMP, PT_VALID_EPAS_POWER,
-    PT_VALID_FUEL_LEVEL, PT_VALID_ODOMETER_KM, PT_VALID_PCM_SPEED, PT_VALID_RPM,
-    PT_VALID_STEERING_TORQUE, STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY,
-    TIME_FLAG_HAS_UTC_OFFSET, TIME_FLAG_VALID, TLV_HDR_LEN, UNCALIBRATED_POWER_HOLD_MS,
-    USB_BUNDLE_FLAG_CAN_INSTALL, USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT,
-    VIP_POWER_CUT_CEILING_MS, WDI_PERIOD_MS,
+    GNSS_VALID_ALT, GNSS_VALID_GEOID, GNSS_VALID_HDOP, GNSS_VALID_HEADING, GNSS_VALID_POS,
+    GNSS_VALID_SPEED, GNSS_VALID_UTC, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER,
+    GUEST_QUIESCE_BUDGET_MS, INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM,
+    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, LOW_BATTERY_CUTOFF_MV,
+    LOW_BATTERY_HYSTERESIS_MV, MAX_DMABUF_FDS, MAX_GNSS_NMEA_SENTENCES,
+    MAX_GNSS_NMEA_SENTENCE_BYTES, MAX_HAL_PAYLOAD_BYTES, MAX_PLAUSIBLE_BATTERY_MV,
+    MAX_POWER_HOLD_MS, MAX_VPU_FRAME_BYTES, MIN_PLAUSIBLE_BATTERY_MV, MIN_SAFE_BATTERY_MV,
+    MZD_HAL_HDR_SIZE, MZD_HAL_MAGIC_VER, MZD_STATE_MAGIC, MZD_STATE_SIZE, MZD_STATE_VERSION,
+    NAV_SILENCE_HOLD_MS, PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME,
+    PROTOCOL_VERSION, PT_VALID_ACCEL_PEDAL, PT_VALID_AMBIENT_TEMP, PT_VALID_BARO_KPA,
+    PT_VALID_CAN_BATTERY_MV, PT_VALID_COOLANT_TEMP, PT_VALID_EPAS_POWER, PT_VALID_FUEL_LEVEL,
+    PT_VALID_ODOMETER_KM, PT_VALID_PCM_SPEED, PT_VALID_RPM, PT_VALID_STEERING_TORQUE,
+    STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY, TIME_FLAG_HAS_UTC_OFFSET,
+    TIME_FLAG_VALID, TLV_HDR_LEN, UNCALIBRATED_POWER_HOLD_MS, USB_BUNDLE_FLAG_CAN_INSTALL,
+    USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT, VIP_POWER_CUT_CEILING_MS,
+    WDI_PERIOD_MS,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -459,6 +462,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_TIME_OBSERVATION", MZD_OP_EVT_TIME_OBSERVATION);
     ADD_U64("MZD_OP_EVT_USB_BUNDLE_READY", MZD_OP_EVT_USB_BUNDLE_READY);
     ADD_U64("MZD_OP_EVT_POWERTRAIN", MZD_OP_EVT_POWERTRAIN);
+    ADD_U64("MZD_OP_EVT_GNSS_FIX", MZD_OP_EVT_GNSS_FIX);
     ADD_U64("MZD_OP_ACK", MZD_OP_ACK);
 
     /* All 39 Command opcodes */
@@ -528,6 +532,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_TLV_BUNDLE_SHA256", MZD_TLV_BUNDLE_SHA256);
     ADD_U64("MZD_TLV_BUNDLE_PATH", MZD_TLV_BUNDLE_PATH);
     ADD_U64("MZD_TLV_BUNDLE_VERSION", MZD_TLV_BUNDLE_VERSION);
+    ADD_U64("MZD_TLV_NMEA_SENTENCE", MZD_TLV_NMEA_SENTENCE);
 
     /* Enums, vehicle setting keys, regions, caps, origins, DRM yield reasons */
     ADD_U64("MZD_VEH_SETTING_CUSTOM", MZD_VEH_SETTING_CUSTOM);
@@ -584,6 +589,20 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_PT_VALID_FUEL_LEVEL", MZD_PT_VALID_FUEL_LEVEL);
     ADD_U64("MZD_PT_VALID_STEERING_TORQUE", MZD_PT_VALID_STEERING_TORQUE);
     ADD_U64("MZD_PT_VALID_EPAS_POWER", MZD_PT_VALID_EPAS_POWER);
+    ADD_U64("MZD_SIM_INJECT_GNSS_FIX", MZD_SIM_INJECT_GNSS_FIX);
+    ADD_U64("MZD_GNSS_FIX_INVALID", MZD_GNSS_FIX_INVALID);
+    ADD_U64("MZD_GNSS_FIX_GPS", MZD_GNSS_FIX_GPS);
+    ADD_U64("MZD_GNSS_FIX_DGPS", MZD_GNSS_FIX_DGPS);
+    ADD_U64("MZD_GNSS_FIX_DEAD_RECKONING", MZD_GNSS_FIX_DEAD_RECKONING);
+    ADD_U64("MZD_GNSS_VALID_POS", MZD_GNSS_VALID_POS);
+    ADD_U64("MZD_GNSS_VALID_ALT", MZD_GNSS_VALID_ALT);
+    ADD_U64("MZD_GNSS_VALID_GEOID", MZD_GNSS_VALID_GEOID);
+    ADD_U64("MZD_GNSS_VALID_SPEED", MZD_GNSS_VALID_SPEED);
+    ADD_U64("MZD_GNSS_VALID_HEADING", MZD_GNSS_VALID_HEADING);
+    ADD_U64("MZD_GNSS_VALID_HDOP", MZD_GNSS_VALID_HDOP);
+    ADD_U64("MZD_GNSS_VALID_UTC", MZD_GNSS_VALID_UTC);
+    ADD_U64("MZD_GNSS_MAX_NMEA_SENTENCES", MZD_GNSS_MAX_NMEA_SENTENCES);
+    ADD_U64("MZD_GNSS_MAX_NMEA_BYTES", MZD_GNSS_MAX_NMEA_BYTES);
 
     ADD_U64("MZD_HELLO_CAP_BACKUP_CAMERA", MZD_HELLO_CAP_BACKUP_CAMERA);
     ADD_U64("MZD_HELLO_CAP_CARPLAY", MZD_HELLO_CAP_CARPLAY);
@@ -663,6 +682,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("sizeof_evt_time_observation", sizeof(struct mzd_evt_time_observation));
     ADD_U64("sizeof_evt_usb_bundle_ready", sizeof(struct mzd_evt_usb_bundle_ready));
     ADD_U64("sizeof_evt_powertrain", sizeof(struct mzd_evt_powertrain));
+    ADD_U64("sizeof_evt_gnss_fix", sizeof(struct mzd_evt_gnss_fix));
     ADD_U64("sizeof_cmd_usb_update", sizeof(struct mzd_cmd_usb_update));
     ADD_U64("sizeof_cmd_night_trim", sizeof(struct mzd_cmd_night_trim));
     ADD_U64("sizeof_cmd_radio_coex", sizeof(struct mzd_cmd_radio_coex));
@@ -1151,6 +1171,33 @@ static void emit_hal_events(void) {
     emit_hal_frame("evt_powertrain", MZD_OP_EVT_POWERTRAIN, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&pt, sizeof(pt));
 
+    /* 0x0017 EvtGnssFix (48 B fixed C-ABI + verified NMEA_SENTENCE TLVs) */
+    pos = 0u;
+    struct mzd_evt_gnss_fix gf;
+    memset(&gf, 0, sizeof(gf));
+    gf.observed_mono_ms = 42500ull;
+    gf.utc_ms = 1775845797000ll;
+    gf.valid_mask = MZD_GNSS_VALID_POS | MZD_GNSS_VALID_ALT | MZD_GNSS_VALID_GEOID
+                  | MZD_GNSS_VALID_SPEED | MZD_GNSS_VALID_HEADING | MZD_GNSS_VALID_HDOP
+                  | MZD_GNSS_VALID_UTC;
+    gf.lat_e7 = 342402940;
+    gf.lon_e7 = -778816837;
+    gf.alt_mm = 12340;
+    gf.geoid_sep_mm = -33800;
+    gf.speed_cm_s = 643u;
+    gf.heading_mdeg = 180250u;
+    gf.hdop_e2 = 125u;
+    gf.fix_quality = MZD_GNSS_FIX_GPS;
+    gf.satellites = 9u;
+    buf_append(p, sizeof(p), &pos, &gf, sizeof(gf));
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_NMEA_SENTENCE,
+                     "$GPGGA,182957.000,3414.41764,N,07752.90102,W,1,09,1.25,12.34,M,-33.80,M,,*6F");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_NMEA_SENTENCE,
+                     "$GPRMC,182957.000,A,3414.41764,N,07752.90102,W,12.50,180.25,100426,,,A*4A");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_NMEA_SENTENCE,
+                     "$GPVTG,180.25,T,,M,12.50,N,23.15,K,A*30");
+    emit_hal_frame("evt_gnss_fix", MZD_OP_EVT_GNSS_FIX, MZD_HAL_FLAG_EVENT, 0u, 0u, p, pos);
+
     /* 0x00FF Ack (PERSISTED + DETAIL_TEXT TLV) */
     pos = 0u;
     buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_DETAIL_TEXT, "reverse active");
@@ -1359,6 +1406,24 @@ static void emit_hal_commands(void) {
     buf_append(p, sizeof(p), &pos, &shp, sizeof(shp));
     buf_append(p, sizeof(p), &pos, &spt, sizeof(spt));
     emit_hal_frame("cmd_sim_inject_powertrain", MZD_OP_CMD_SIM_INJECT, cack, 0u, 47u, p, pos);
+
+    /* 0x0F00 CmdSimInject (GnssFix variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shg = { MZD_SIM_INJECT_GNSS_FIX, { 0u, 0u, 0u } };
+    struct mzd_evt_gnss_fix sgf;
+    memset(&sgf, 0, sizeof(sgf));
+    sgf.observed_mono_ms = 55000ull;
+    sgf.utc_ms = 1775845798000ll;
+    sgf.valid_mask = MZD_GNSS_VALID_POS | MZD_GNSS_VALID_UTC | MZD_GNSS_VALID_HDOP;
+    sgf.lat_e7 = 342402940;
+    sgf.lon_e7 = -778816837;
+    sgf.hdop_e2 = 95u;
+    sgf.fix_quality = MZD_GNSS_FIX_DGPS;
+    sgf.satellites = 11u;
+    buf_append(p, sizeof(p), &pos, &shg, sizeof(shg));
+    buf_append(p, sizeof(p), &pos, &sgf, sizeof(sgf));
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_NMEA_SENTENCE, "$GPHDT,180.2,T*3E");
+    emit_hal_frame("cmd_sim_inject_gnss_fix", MZD_OP_CMD_SIM_INJECT, cack, 0u, 48u, p, pos);
 }
 
 int main(int argc, char **argv) {
@@ -1386,12 +1451,13 @@ int main() {
     mzd_evt_time_observation t{};
     mzd_evt_usb_bundle_ready u{};
     mzd_evt_powertrain pt{};
+    mzd_evt_gnss_fix gf{};
     mzd_cmd_usb_update cu{MZD_USB_UPDATE_TRY};
     mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI};
     return (sizeof(s) == 64 && sizeof(c) == 64 && sizeof(d) == 64 &&
             sizeof(h) == 40 && sizeof(v) == 8 && sizeof(y) == 4 &&
             sizeof(f) == 12 && sizeof(t) == 32 && sizeof(u) == 16 &&
-            sizeof(pt) == 32 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 3u) ? 0 : 1;
+            sizeof(pt) == 32 && sizeof(gf) == 48 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 3u) ? 0 : 1;
 }
 "#;
 
@@ -1869,6 +1935,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             HalOpcode::EvtUsbBundleReady as u64,
         ),
         ("MZD_OP_EVT_POWERTRAIN", HalOpcode::EvtPowertrain as u64),
+        ("MZD_OP_EVT_GNSS_FIX", HalOpcode::EvtGnssFix as u64),
         ("MZD_OP_ACK", HalOpcode::Ack as u64),
         ("MZD_OP_CMD_SET_VOLUME", HalOpcode::CmdSetVolume as u64),
         (
@@ -2015,6 +2082,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "MZD_TLV_BUNDLE_VERSION",
             u64::from(tlv_tags::BUNDLE_VERSION),
         ),
+        ("MZD_TLV_NMEA_SENTENCE", u64::from(tlv_tags::NMEA_SENTENCE)),
         ("MZD_VEH_SETTING_CUSTOM", VehicleSettingKey::Custom as u64),
         (
             "MZD_VEH_SETTING_WALK_AWAY_LOCK",
@@ -2145,6 +2213,29 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             u64::from(PT_VALID_STEERING_TORQUE),
         ),
         ("MZD_PT_VALID_EPAS_POWER", u64::from(PT_VALID_EPAS_POWER)),
+        ("MZD_SIM_INJECT_GNSS_FIX", 14),
+        ("MZD_GNSS_FIX_INVALID", GnssFixQuality::Invalid as u64),
+        ("MZD_GNSS_FIX_GPS", GnssFixQuality::Gps as u64),
+        ("MZD_GNSS_FIX_DGPS", GnssFixQuality::Dgps as u64),
+        (
+            "MZD_GNSS_FIX_DEAD_RECKONING",
+            GnssFixQuality::DeadReckoning as u64,
+        ),
+        ("MZD_GNSS_VALID_POS", u64::from(GNSS_VALID_POS)),
+        ("MZD_GNSS_VALID_ALT", u64::from(GNSS_VALID_ALT)),
+        ("MZD_GNSS_VALID_GEOID", u64::from(GNSS_VALID_GEOID)),
+        ("MZD_GNSS_VALID_SPEED", u64::from(GNSS_VALID_SPEED)),
+        ("MZD_GNSS_VALID_HEADING", u64::from(GNSS_VALID_HEADING)),
+        ("MZD_GNSS_VALID_HDOP", u64::from(GNSS_VALID_HDOP)),
+        ("MZD_GNSS_VALID_UTC", u64::from(GNSS_VALID_UTC)),
+        (
+            "MZD_GNSS_MAX_NMEA_SENTENCES",
+            MAX_GNSS_NMEA_SENTENCES as u64,
+        ),
+        (
+            "MZD_GNSS_MAX_NMEA_BYTES",
+            MAX_GNSS_NMEA_SENTENCE_BYTES as u64,
+        ),
         ("MZD_HELLO_CAP_BACKUP_CAMERA", 1 << 0),
         ("MZD_HELLO_CAP_CARPLAY", 1 << 1),
         ("MZD_HELLO_CAP_TUNER", 1 << 2),
@@ -2282,6 +2373,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         ("sizeof_evt_time_observation", 32),
         ("sizeof_evt_usb_bundle_ready", 16),
         ("sizeof_evt_powertrain", 32),
+        ("sizeof_evt_gnss_fix", 48),
         ("sizeof_cmd_usb_update", 1),
         ("sizeof_cmd_night_trim", 4),
         ("sizeof_cmd_radio_coex", 4),
@@ -2834,6 +2926,30 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     );
     assert_frame_parity(
         &mut records,
+        "evt_gnss_fix",
+        HalFrame::Event(HalEvent::GnssFix(GnssFixObservation {
+            observed_mono_ms: 42_500,
+            utc_ms: Some(1_775_845_797_000),
+            fix_quality: GnssFixQuality::Gps,
+            satellites: 9,
+            lat_e7: Some(342_402_940),
+            lon_e7: Some(-778_816_837),
+            alt_mm: Some(12_340),
+            geoid_sep_mm: Some(-33_800),
+            speed_cm_s: Some(643),
+            heading_mdeg: Some(180_250),
+            hdop_e2: Some(125),
+            nmea_sentences: vec![
+                "$GPGGA,182957.000,3414.41764,N,07752.90102,W,1,09,1.25,12.34,M,-33.80,M,,*6F"
+                    .to_owned(),
+                "$GPRMC,182957.000,A,3414.41764,N,07752.90102,W,12.50,180.25,100426,,,A*4A"
+                    .to_owned(),
+                "$GPVTG,180.25,T,,M,12.50,N,23.15,K,A*30".to_owned(),
+            ],
+        })),
+    );
+    assert_frame_parity(
+        &mut records,
         "evt_flight_recorder",
         HalFrame::Event(HalEvent::FlightRecorder {
             chunk_index: 0,
@@ -3173,6 +3289,25 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 coolant_temp_c: Some(33),
                 fuel_level_raw: Some(59),
                 ..PowertrainTelemetry::default()
+            })),
+        ),
+        (
+            "cmd_sim_inject_gnss_fix",
+            48,
+            true,
+            HalCommand::SimInject(SimInject::GnssFix(GnssFixObservation {
+                observed_mono_ms: 55_000,
+                utc_ms: Some(1_775_845_798_000),
+                fix_quality: GnssFixQuality::Dgps,
+                satellites: 11,
+                lat_e7: Some(342_402_940),
+                lon_e7: Some(-778_816_837),
+                alt_mm: None,
+                geoid_sep_mm: None,
+                speed_cm_s: None,
+                heading_mdeg: None,
+                hdop_e2: Some(95),
+                nmea_sentences: vec!["$GPHDT,180.2,T*3E".to_owned()],
             })),
         ),
     ];

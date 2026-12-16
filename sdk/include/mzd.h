@@ -297,6 +297,7 @@ struct mzd_input_event {
 #define MZD_OP_EVT_TIME_OBSERVATION   0x0014u
 #define MZD_OP_EVT_USB_BUNDLE_READY   0x0015u
 #define MZD_OP_EVT_POWERTRAIN         0x0016u
+#define MZD_OP_EVT_GNSS_FIX           0x0017u
 #define MZD_OP_ACK                    0x00FFu
 
 /* Commands (Guest -> mzdd) */
@@ -356,6 +357,7 @@ struct mzd_input_event {
 #define MZD_SIM_INJECT_TIME_OBSERVATION 11u
 #define MZD_SIM_INJECT_USB_BUNDLE     12u
 #define MZD_SIM_INJECT_POWERTRAIN     13u
+#define MZD_SIM_INJECT_GNSS_FIX       14u
 
 /* 4-byte-aligned Netlink-style TLV tags */
 #define MZD_TLV_DETAIL_TEXT        0x0001u
@@ -382,6 +384,7 @@ struct mzd_input_event {
 #define MZD_TLV_BUNDLE_SHA256      0x0016u
 #define MZD_TLV_BUNDLE_PATH        0x0017u
 #define MZD_TLV_BUNDLE_VERSION     0x0018u
+#define MZD_TLV_NMEA_SENTENCE      0x0019u
 
 /* HAL Enumeration Constants */
 #define MZD_CAP_UNSUPPORTED         0u
@@ -517,6 +520,23 @@ struct mzd_input_event {
 #define MZD_PT_VALID_FUEL_LEVEL      (1u << 8)
 #define MZD_PT_VALID_STEERING_TORQUE (1u << 9)
 #define MZD_PT_VALID_EPAS_POWER      (1u << 10)
+
+/* EvtGnssFix (0x0017) fix quality (`fix_quality`) & presence bitmask (`valid_mask`) */
+#define MZD_GNSS_FIX_INVALID         0u
+#define MZD_GNSS_FIX_GPS             1u
+#define MZD_GNSS_FIX_DGPS            2u
+#define MZD_GNSS_FIX_DEAD_RECKONING  3u
+
+#define MZD_GNSS_VALID_POS           (1u << 0)
+#define MZD_GNSS_VALID_ALT           (1u << 1)
+#define MZD_GNSS_VALID_GEOID         (1u << 2)
+#define MZD_GNSS_VALID_SPEED         (1u << 3)
+#define MZD_GNSS_VALID_HEADING       (1u << 4)
+#define MZD_GNSS_VALID_HDOP          (1u << 5)
+#define MZD_GNSS_VALID_UTC           (1u << 6)
+
+#define MZD_GNSS_MAX_NMEA_SENTENCES  4u
+#define MZD_GNSS_MAX_NMEA_BYTES      120u
 
 #define MZD_HELLO_CAP_BACKUP_CAMERA (1u << 0)
 #define MZD_HELLO_CAP_CARPLAY       (1u << 1)
@@ -733,6 +753,22 @@ struct mzd_evt_powertrain {
     uint8_t  epas_assist_power;  /* 24     EPAS assist power */
     uint8_t  _reserved[7];       /* 25..32 zero-filled */
 };
+
+struct mzd_evt_gnss_fix {
+    uint64_t observed_mono_ms;   /*  0..8  CLOCK_MONOTONIC ms at epoch RX */
+    int64_t  utc_ms;             /*  8..16 signed Unix epoch ms (1024-week rollover normalized) */
+    uint32_t valid_mask;         /* 16..20 MZD_GNSS_VALID_* presence bitmask */
+    int32_t  lat_e7;             /* 20..24 latitude in 1e-7 degrees (-900000000..=900000000) */
+    int32_t  lon_e7;             /* 24..28 longitude in 1e-7 degrees (-1800000000..=1800000000) */
+    int32_t  alt_mm;             /* 28..32 altitude MSL in millimeters */
+    int32_t  geoid_sep_mm;       /* 32..36 geoid separation in millimeters */
+    uint32_t speed_cm_s;         /* 36..40 ground speed in cm/s */
+    uint32_t heading_mdeg;       /* 40..44 true heading/course in millidegrees (0..=360000) */
+    uint16_t hdop_e2;            /* 44..46 HDOP * 100 (e.g. 125 = 1.25) */
+    uint8_t  fix_quality;        /* 46     MZD_GNSS_FIX_* (0..=3) */
+    uint8_t  satellites;         /* 47     satellites in use (0..=255) */
+};
+/* Optional trailing TLVs (0..=4): MZD_TLV_NMEA_SENTENCE (<= 120 B verified ASCII NMEA each) */
 
 struct mzd_cmd_usb_update {
     uint8_t mode; /* 0 = MZD_USB_UPDATE_INSTALL, 1 = MZD_USB_UPDATE_TRY (0 B payload -> Install) */
@@ -975,6 +1011,19 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, ambient_temp_c) == 20, "po
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, fuel_level_raw) == 22, "powertrain fuel_level_raw offset must be 22");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, steering_torque) == 23, "powertrain steering_torque offset must be 23");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_powertrain, epas_assist_power) == 24, "powertrain epas_assist_power offset must be 24");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_gnss_fix) == 48, "mzd_evt_gnss_fix must be 48 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, observed_mono_ms) == 0, "gnss observed_mono_ms offset must be 0");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, utc_ms) == 8, "gnss utc_ms offset must be 8");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, valid_mask) == 16, "gnss valid_mask offset must be 16");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, lat_e7) == 20, "gnss lat_e7 offset must be 20");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, lon_e7) == 24, "gnss lon_e7 offset must be 24");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, alt_mm) == 28, "gnss alt_mm offset must be 28");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, geoid_sep_mm) == 32, "gnss geoid_sep_mm offset must be 32");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, speed_cm_s) == 36, "gnss speed_cm_s offset must be 36");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, heading_mdeg) == 40, "gnss heading_mdeg offset must be 40");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, hdop_e2) == 44, "gnss hdop_e2 offset must be 44");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, fix_quality) == 46, "gnss fix_quality offset must be 46");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_gnss_fix, satellites) == 47, "gnss satellites offset must be 47");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_usb_update) == 1, "mzd_cmd_usb_update must be 1 byte");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_set_volume) == 4, "mzd_cmd_set_volume must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_screen_off_timeout) == 4, "mzd_cmd_screen_off_timeout must be 4 bytes");

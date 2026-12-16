@@ -231,6 +231,72 @@ pub fn sync_guest_directory(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// One-shot `/init` uncontested Frame-1 gate release sentinel (`$MZD_RUN_DIR/guest-ready`).
+/// Stamped strictly BEFORE `$MZD_RUN_DIR/healthy` on `CmdGuestReady` so `/init`'s
+/// `wait_for_guest_first_frame` never races into `reason=healthy` (`reveal_hold_ms=0`).
+pub const GUEST_READY_FILE: &str = "guest-ready";
+
+/// Atomically create or unlink `$MZD_RUN_DIR/guest-ready` (symlink-safe `O_CREAT | O_EXCL | O_NOFOLLOW`
+/// `0644` + `fsync` + `rename` + dir `fsync`).
+pub fn sync_guest_ready_marker(run_dir: &Path, ready: bool) -> io::Result<()> {
+    let target = run_dir.join(GUEST_READY_FILE);
+    if ready {
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite non-regular guest-ready path {}",
+                        target.display()
+                    ),
+                ));
+            }
+        }
+        let tmp = run_dir.join(format!(".{GUEST_READY_FILE}.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o644)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&tmp)?;
+            f.write_all(b"1\n")?;
+            f.sync_all()?;
+        }
+        if let Err(e) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    } else {
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to unlink non-regular guest-ready path {}",
+                            target.display()
+                        ),
+                    ));
+                }
+                if let Err(e) = fs::remove_file(&target) {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    if let Ok(d) = File::open(run_dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
 /// Atomically create or unlink `$MZD_RUN_DIR/healthy` (Fork A: Layer-1-only writer;
 /// uses `O_CREAT | O_EXCL | O_NOFOLLOW` `0644` + `fsync` + `rename` + dir `fsync`).
 pub fn sync_healthy_sentinel(run_dir: &Path, healthy: bool) -> io::Result<()> {
@@ -340,6 +406,7 @@ pub struct MzdRuntimeServer {
     prefs_writer: AsyncHwPrefsWriter,
     defer_hw_prefs: bool,
     pending_deferred_hw_prefs: bool,
+    guest_ready_marker_written: bool,
     started: Instant,
     clock_offset_ms: Arc<AtomicU64>,
 }
@@ -376,7 +443,9 @@ impl MzdRuntimeServer {
             Err(e) => return Err(e),
         }
         let _ = fs::create_dir_all(&guest_dir);
-        // Clear any stale `/run/mzd/healthy` from a previous boot/crash before a Guest is ready.
+        // Clear any stale `/run/mzd/guest-ready` & `/run/mzd/healthy` from a previous boot/crash
+        // before a Guest is ready.
+        let _ = sync_guest_ready_marker(run_dir, false);
         let _ = sync_healthy_sentinel(run_dir, false);
 
         let shm_path = run_dir.join(STATE_SHM_FILE);
@@ -412,6 +481,7 @@ impl MzdRuntimeServer {
             prefs_writer: AsyncHwPrefsWriter::new(),
             defer_hw_prefs: false,
             pending_deferred_hw_prefs: false,
+            guest_ready_marker_written: false,
             started: Instant::now(),
             clock_offset_ms: Arc::new(AtomicU64::new(0)),
         })
@@ -570,8 +640,23 @@ impl MzdRuntimeServer {
         self.dispatch_outputs_at(out, now_ms);
     }
 
+    fn ensure_guest_ready_marker_before_healthy(&mut self) {
+        if !self.guest_ready_marker_written && self.engine.is_guest_ready() {
+            self.guest_ready_marker_written = true;
+            if let Err(e) = sync_guest_ready_marker(&self.run_dir, true) {
+                eprintln!(
+                    "mzdd: failed to stamp {}/{GUEST_READY_FILE}: {e}",
+                    self.run_dir.display()
+                );
+            }
+        }
+    }
+
     pub fn dispatch_outputs_at(&mut self, out: &mut EngineStepOutput, now_ms: u64) {
         if let Some(healthy) = out.healthy_file_state.take() {
+            if healthy {
+                self.ensure_guest_ready_marker_before_healthy();
+            }
             if let Err(e) = sync_healthy_sentinel(&self.run_dir, healthy) {
                 eprintln!(
                     "mzdd: failed to update healthy sentinel in {}: {e}",
@@ -682,7 +767,11 @@ impl MzdRuntimeServer {
                         if step.drm_failover_changed == Some(false) {
                             on_yield_drm();
                         }
-                        // Sync `/run/mzd/healthy` & `state.shm` strictly BEFORE sending `Ack::Ok`!
+                        // Stamp `/run/mzd/guest-ready` STRICTLY BEFORE `/run/mzd/healthy` & `Ack::Ok`
+                        // so `/init`'s `wait_for_guest_first_frame` never observes `healthy` first!
+                        if self.engine.is_guest_ready() {
+                            self.ensure_guest_ready_marker_before_healthy();
+                        }
                         if let Some(healthy) = step.healthy_file_state.take() {
                             if let Err(e) = sync_healthy_sentinel(&self.run_dir, healthy) {
                                 eprintln!(
@@ -1592,6 +1681,96 @@ mod tests {
         assert_eq!(loaded.night_mode, NightModePolicy::Night);
         assert_eq!(loaded.media_vol, 28);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn guest_ready_marker_is_stamped_strictly_before_healthy_sentinel_on_cmd_guest_ready() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "mzdd-guest-ready-before-healthy-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let run_dir = base.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        // Seed stale markers to prove bind() clears both cleanly.
+        fs::write(run_dir.join(GUEST_READY_FILE), b"stale\n").unwrap();
+        fs::write(run_dir.join(HEALTHY_FILE), b"stale\n").unwrap();
+
+        let rev = Arc::new(DualSourceReverse::new());
+        let eng = MzdCoreEngine::new(EngineConfig::default(), rev);
+        let mut srv = MzdRuntimeServer::bind(&run_dir, base.join("guest"), eng).unwrap();
+        assert!(!run_dir.join(GUEST_READY_FILE).exists());
+        assert!(!run_dir.join(HEALTHY_FILE).exists());
+
+        // Ordering proof: block `healthy` with a non-empty directory so `rename(tmp, healthy)`
+        // fails, proving `guest-ready` is STILL created strictly BEFORE `sync_healthy_sentinel`.
+        let healthy_blocker = run_dir.join(HEALTHY_FILE);
+        fs::create_dir_all(healthy_blocker.join("keep")).unwrap();
+
+        let mut cli = HalClient::connect(&run_dir.join(HAL_SOCK_FILE)).unwrap();
+        let _ = srv.poll_sockets();
+        while matches!(cli.try_recv(), Ok(Some(_))) {}
+
+        cli.send_cmd(301, true, HalCommand::GuestReady { caps: 0 })
+            .unwrap();
+        let _ = srv.poll_sockets();
+        assert!(
+            run_dir.join(GUEST_READY_FILE).is_file(),
+            "guest-ready must be stamped strictly before sync_healthy_sentinel runs"
+        );
+        assert!(
+            healthy_blocker.is_dir(),
+            "healthy rename must not have overwritten directory blocker"
+        );
+        fs::remove_dir_all(&healthy_blocker).unwrap();
+
+        // Normal clean boot proof: fresh server creates BOTH `guest-ready` & `healthy` before Ack::Ok.
+        drop(cli);
+        drop(srv);
+        let rev2 = Arc::new(DualSourceReverse::new());
+        let eng2 = MzdCoreEngine::new(EngineConfig::default(), rev2);
+        let mut srv2 = MzdRuntimeServer::bind(&run_dir, base.join("guest2"), eng2).unwrap();
+        assert!(!run_dir.join(GUEST_READY_FILE).exists());
+        assert!(!run_dir.join(HEALTHY_FILE).exists());
+
+        let mut cli2 = HalClient::connect(&run_dir.join(HAL_SOCK_FILE)).unwrap();
+        let _ = srv2.poll_sockets();
+        while matches!(cli2.try_recv(), Ok(Some(_))) {}
+
+        cli2.send_cmd(302, true, HalCommand::GuestReady { caps: 0 })
+            .unwrap();
+        let _ = srv2.poll_sockets();
+
+        let mut saw_ack = false;
+        while let Ok(Some(frame)) = cli2.try_recv() {
+            if let HalFrame::Ack { id: 302, ack } = frame {
+                assert_eq!(ack.status, AckStatus::Ok);
+                assert!(
+                    run_dir.join(GUEST_READY_FILE).is_file(),
+                    "guest-ready must exist before Ack::Ok"
+                );
+                assert!(
+                    run_dir.join(HEALTHY_FILE).is_file(),
+                    "healthy must exist before Ack::Ok"
+                );
+                saw_ack = true;
+            }
+        }
+        assert!(saw_ack);
+
+        // Symlink safety: sync_guest_ready_marker refuses symlinks fail-closed.
+        let decoy = base.join("decoy.txt");
+        fs::write(&decoy, b"keep").unwrap();
+        fs::remove_file(run_dir.join(GUEST_READY_FILE)).unwrap();
+        symlink(&decoy, run_dir.join(GUEST_READY_FILE)).unwrap();
+        assert!(sync_guest_ready_marker(&run_dir, true).is_err());
+        assert!(sync_guest_ready_marker(&run_dir, false).is_err());
+        assert_eq!(fs::read_to_string(&decoy).unwrap(), "keep");
+
+        drop(cli2);
+        drop(srv2);
         let _ = fs::remove_dir_all(&base);
     }
 }
