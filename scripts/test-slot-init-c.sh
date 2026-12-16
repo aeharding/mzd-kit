@@ -218,12 +218,12 @@ for k, needle in [
     ("close", close_call),
     ("exec", exec_call),
 ]:
-    idx = src.find(needle)
+    idx = src.rfind(needle) if k == "close" else src.find(needle)
     if idx < 0:
         raise SystemExit(f"missing anchor: {k} ({needle!r})")
     pos[k] = idx
 # Require strict order: open("/") -> MS_MOVE -> chroot(".") -> clean_initramfs_dir(old_root_fd) -> close -> execve
-if not (pos["open_old"] < pos["pivot"] < pos["chroot"] < pos["clean"] < pos["exec"]):
+if not (pos["open_old"] < pos["pivot"] < pos["chroot"] < pos["clean"] < pos["close"] < pos["exec"]):
     raise SystemExit(f"invalid pivot/cleanup order: {pos}")
 # Ensure clean_initramfs_dir is not also called before pivot
 if src[:pos["pivot"]].find("clean_initramfs_dir(") != -1:
@@ -247,7 +247,7 @@ if command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1; then
   ARM_ELF="${TMP_ROOT}/slot-init.elf"
   if arm-linux-gnueabihf-gcc -DMZD_SLOT_INIT_FREESTANDING -static -no-pie -nostdlib -ffreestanding -fno-builtin -Os \
     -Wall -Wextra -Werror -fno-stack-protector -fno-asynchronous-unwind-tables \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections,-z,noexecstack,--build-id=none \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections,-z,noexecstack,-z,max-page-size=4096,--build-id=none \
     -s -o "${ARM_ELF}" "${SLOT_INIT_C}" \
     && python3 -B - "${ARM_ELF}" <<'PY'
 import struct, sys

@@ -32,7 +32,7 @@
  *         -nostdlib -ffreestanding -fno-builtin -Os -Wall -Wextra -Werror \
  *         -fno-stack-protector -fno-asynchronous-unwind-tables \
  *         -ffunction-sections -fdata-sections \
- *         -Wl,--gc-sections,-z,noexecstack,--build-id=none -s \
+ *         -Wl,--gc-sections,-z,noexecstack,-z,max-page-size=4096,--build-id=none -s \
  *         -o slot-init.elf slot-init.c
  *   - Host unit-test binary (macOS/Linux, supports MZD_SLOT_INIT_TEST_MODE=1):
  *       cc -O2 -Wall -Wextra -Werror -o slot-init-host slot-init.c
@@ -898,8 +898,9 @@ static void parse_meta_toml(const char *meta_path, struct os_meta *out)
 
 #ifdef MZD_SLOT_INIT_FREESTANDING
 /*
- * Recursively remove old initramfs entries strictly on `root_dev` so initramfs
- * tmpfs RAM is reclaimed before `MS_MOVE` + `chroot`. Never crosses into mounted
+ * Recursively remove old initramfs entries strictly on `root_dev` via
+ * `old_root_fd` AFTER `MS_MOVE` + `chroot` so initramfs tmpfs RAM is reclaimed
+ * with zero `/lib/firmware` `-ENOENT` window. Never crosses into mounted
  * filesystems (`st_dev != root_dev`) and explicitly skips `/newroot`.
  */
 static void clean_initramfs_dir(int dirfd, uint64_t root_dev, int depth)
