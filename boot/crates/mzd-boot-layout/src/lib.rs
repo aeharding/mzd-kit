@@ -46,6 +46,78 @@ pub const MBR_TYPE_LINUX: u8 = 0x83;
 /// `mzd-oem-prompt.sh` `11000000 uV` while keeping Layer-0 `boot/` strictly zero-dep).
 pub const MIN_SAFE_BATTERY_MV: u16 = 11_000;
 
+/// Supported Stage 1 `slot_initramfs` archive formats (single-source across `mzd-pack`,
+/// `mzd-boot-kexec`, and `mzd-option-a2-ffx00` so magic bytes and canonical filenames
+/// never drift across pack, verify, and install).
+///
+/// Note: Linux `CONFIG_RD_LZ4` strictly requires legacy LZ4 framing (`lz4 -l`, magic
+/// `02 21 4c 18`), never standard LZ4 frames (`04 22 4d 18`), and Stage 1 does not
+/// support `.cpio.xz`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotInitramfsFormat {
+    /// Linux legacy LZ4 framing (`lz4 -l`, magic `02 21 4c 18`).
+    Lz4Legacy,
+    /// Zstandard frame (magic `28 b5 2f fd`).
+    Zstd,
+    /// Gzip stream (magic `1f 8b`).
+    Gzip,
+    /// Uncompressed SVR4 newc / crc CPIO (`070701` / `070702`).
+    NewcCpio,
+}
+
+impl SlotInitramfsFormat {
+    /// All canonical `p4:/mzd-boot/os/boot/` initrd filenames (including legacy `initrd.cpio.gz`)
+    /// so Stage 2 removes any stale older-format file before writing the active format.
+    pub const ALL_OS_BOOT_FILENAMES: &'static [&'static str] = &[
+        "initramfs.cpio.lz4",
+        "initramfs.cpio.zst",
+        "initramfs.cpio.gz",
+        "initrd.cpio.gz",
+        "initrd.cpio",
+    ];
+
+    /// Classify a `slot_initramfs` (or `stage2-overlay`) payload strictly by magic bytes.
+    pub fn classify_magic(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() >= 4 && bytes[..4] == [0x02, 0x21, 0x4c, 0x18] {
+            Some(Self::Lz4Legacy)
+        } else if bytes.len() >= 4 && bytes[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+            Some(Self::Zstd)
+        } else if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+            Some(Self::Gzip)
+        } else if bytes.len() >= 6 && (&bytes[..6] == b"070701" || &bytes[..6] == b"070702") {
+            Some(Self::NewcCpio)
+        } else {
+            None
+        }
+    }
+
+    /// Whether Stock Linux `3.0.35` (`stage2-overlay`) can unpack this format natively
+    /// (gzip or uncompressed SVR4 newc CPIO only; Stock `3.0.35` lacks `CONFIG_RD_ZSTD`/`LZ4`).
+    pub const fn is_stock_3_0_35_compatible(self) -> bool {
+        matches!(self, Self::Gzip | Self::NewcCpio)
+    }
+
+    /// Canonical filename emitted on a consumer USB installer stick by `mzd-pack`.
+    pub const fn usb_stick_filename(self) -> &'static str {
+        match self {
+            Self::Lz4Legacy => "slot-initramfs.cpio.lz4",
+            Self::Zstd => "slot-initramfs.cpio.zst",
+            Self::Gzip => "slot-initramfs.cpio.gz",
+            Self::NewcCpio => "slot-initramfs.cpio",
+        }
+    }
+
+    /// Canonical filename inside `p4:/mzd-boot/os/boot/` probed by Stage 1 (`cmu_gen1.c`).
+    pub const fn os_boot_filename(self) -> &'static str {
+        match self {
+            Self::Lz4Legacy => "initramfs.cpio.lz4",
+            Self::Zstd => "initramfs.cpio.zst",
+            Self::Gzip => "initramfs.cpio.gz",
+            Self::NewcCpio => "initrd.cpio",
+        }
+    }
+}
+
 /// Verified live-hardware `MMC04G` eMMC total capacity (`7,684,096` sectors = `3,934,257,152 B` = `3,752 MiB`).
 pub const HARDWARE_EMMC_TOTAL_SECTORS: u64 = 7_684_096;
 
@@ -872,6 +944,57 @@ mod tests {
             assert!(
                 matches!(bad_p2.validate(), Err(LayoutError::InvalidFactoryLayout(_))),
                 "p2 type 0x{bad_type:02x} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn slot_initramfs_format_single_source_magic_and_filenames() {
+        let lz4 = SlotInitramfsFormat::classify_magic(&[0x02, 0x21, 0x4c, 0x18, 0x00])
+            .expect("lz4-legacy");
+        assert_eq!(lz4, SlotInitramfsFormat::Lz4Legacy);
+        assert_eq!(lz4.usb_stick_filename(), "slot-initramfs.cpio.lz4");
+        assert_eq!(lz4.os_boot_filename(), "initramfs.cpio.lz4");
+        assert!(!lz4.is_stock_3_0_35_compatible());
+
+        let zst =
+            SlotInitramfsFormat::classify_magic(&[0x28, 0xb5, 0x2f, 0xfd, 0x20]).expect("zstd");
+        assert_eq!(zst, SlotInitramfsFormat::Zstd);
+        assert_eq!(zst.usb_stick_filename(), "slot-initramfs.cpio.zst");
+        assert_eq!(zst.os_boot_filename(), "initramfs.cpio.zst");
+        assert!(!zst.is_stock_3_0_35_compatible());
+
+        let gz = SlotInitramfsFormat::classify_magic(&[0x1f, 0x8b, 0x08]).expect("gzip");
+        assert_eq!(gz, SlotInitramfsFormat::Gzip);
+        assert_eq!(gz.usb_stick_filename(), "slot-initramfs.cpio.gz");
+        assert_eq!(gz.os_boot_filename(), "initramfs.cpio.gz");
+        assert!(gz.is_stock_3_0_35_compatible());
+
+        let cpio1 = SlotInitramfsFormat::classify_magic(b"070701000000").expect("newc");
+        let cpio2 = SlotInitramfsFormat::classify_magic(b"070702000000").expect("crc");
+        assert_eq!(cpio1, SlotInitramfsFormat::NewcCpio);
+        assert_eq!(cpio2, SlotInitramfsFormat::NewcCpio);
+        assert_eq!(cpio1.usb_stick_filename(), "slot-initramfs.cpio");
+        assert_eq!(cpio1.os_boot_filename(), "initrd.cpio");
+        assert!(cpio1.is_stock_3_0_35_compatible());
+
+        // Reject standard LZ4 frame, xz, empty/short, and arbitrary garbage fail-closed.
+        assert_eq!(
+            SlotInitramfsFormat::classify_magic(&[0x04, 0x22, 0x4d, 0x18]),
+            None
+        );
+        assert_eq!(
+            SlotInitramfsFormat::classify_magic(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]),
+            None
+        );
+        assert_eq!(SlotInitramfsFormat::classify_magic(b""), None);
+        assert_eq!(SlotInitramfsFormat::classify_magic(b"07070"), None);
+
+        for fmt in [lz4, zst, gz, cpio1] {
+            assert!(
+                SlotInitramfsFormat::ALL_OS_BOOT_FILENAMES.contains(&fmt.os_boot_filename()),
+                "ALL_OS_BOOT_FILENAMES missing {}",
+                fmt.os_boot_filename()
             );
         }
     }

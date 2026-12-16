@@ -20,9 +20,11 @@
  *      `/run/mzd-boot/p3-booted`.
  *   6. Bind-mounts `os/rootfs` strictly RO (`MS_BIND` + `MS_REMOUNT|MS_BIND|MS_RDONLY|...`)
  *      onto `/newroot`, moves `/proc`, `/sys`, `/run`, `/dev` into `/newroot` (keeping
- *      `/run/mzd-boot/p4-root` mounted for main `/init` RO adoption!), recursively
- *      unlinks old initramfs files on root `st_dev`, `MS_MOVE`s `/newroot` to `/`,
- *      `chroot(".")`, and `execve()`s directly into the OS `/init`.
+ *      `/run/mzd-boot/p4-root` mounted for main `/init` RO adoption!), opens `old_root_fd`
+ *      on `/` BEFORE pivoting, `MS_MOVE`s `/newroot` to `/` + `chroot(".")` + `chdir("/")`
+ *      FIRST so kernel `request_firmware()` sees zero `-ENOENT` gap on `/lib/firmware`,
+ *      then recursively unlinks old initramfs entries via `old_root_fd`, closes it,
+ *      and `execve()`s directly into the OS `/init`.
  *
  * Build modes:
  *   - Target ARMv7 freestanding (~5-6 KiB static ELF, zero glibc/musl needed):
@@ -1150,7 +1152,8 @@ static int slot_init_run(void)
 		unsigned long bind_ro_flags = MS_REMOUNT | MS_BIND | MS_RDONLY |
 					      MS_NOATIME | MS_NODIRATIME |
 					      MS_NOSUID | MS_NODEV;
-		int root_fd;
+		int old_root_fd = -1;
+		int have_old_root = 0;
 		char *argv_exec[2];
 		char *envp_exec[4];
 
@@ -1168,19 +1171,32 @@ static int slot_init_run(void)
 		if (sys_mount("/dev", "/newroot/dev", NULL, MS_MOVE, NULL) != 0)
 			(void)sys_umount2("/dev", 0);
 
+		/*
+		 * Capture an open directory FD + st_dev of the old initramfs root
+		 * BEFORE pivoting, then perform `MS_MOVE /newroot -> /` + `chroot(".")`
+		 * FIRST so kernel `request_firmware()` (e.g. `hci-ti` loading
+		 * `TIInit_10.6.15.bts` at ~0.275 s) transitions atomically from initramfs
+		 * `/lib/firmware` to `/newroot/lib/firmware` with zero `-ENOENT` window.
+		 */
 		if (sys_lstat64("/", &root_st) == 0) {
-			root_fd = (int)sys_open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-			if (root_fd >= 0) {
-				clean_initramfs_dir(root_fd, root_st.st_dev, 0);
-				sys_close(root_fd);
-			}
+			old_root_fd = (int)sys_open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+			if (old_root_fd >= 0)
+				have_old_root = 1;
 		}
 
 		if (sys_chdir("/newroot") != 0 ||
 		    sys_mount(".", "/", NULL, MS_MOVE, NULL) != 0 ||
 		    sys_chroot(".") != 0 ||
-		    sys_chdir("/") != 0)
+		    sys_chdir("/") != 0) {
+			if (old_root_fd >= 0)
+				sys_close(old_root_fd);
 			slot_fail("switch_root pivot to /newroot failed");
+		}
+
+		if (have_old_root) {
+			clean_initramfs_dir(old_root_fd, root_st.st_dev, 0);
+			sys_close(old_root_fd);
+		}
 
 		argv_exec[0] = (char *)init_rel;
 		argv_exec[1] = NULL;

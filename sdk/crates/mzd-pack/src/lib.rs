@@ -58,16 +58,6 @@ pub const MAX_STAGE2_OVERLAY_BYTES: usize = 12 * 1024 * 1024;
 /// Maximum size of an optional minimal Stage 1 `slot-initramfs` (`64 MiB`).
 pub const MAX_SLOT_INITRAMFS_BYTES: usize = 64 * 1024 * 1024;
 
-/// Validate supported Stage 1 `slot_initramfs` magic bytes: Linux LZ4-legacy
-/// (`02 21 4c 18`), zstd (`28 b5 2f fd`), gzip (`1f 8b`), or SVR4 newc/crc CPIO.
-fn is_valid_slot_initramfs_magic(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0x02, 0x21, 0x4c, 0x18])
-        || bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
-        || bytes.starts_with(&[0x1f, 0x8b])
-        || bytes.starts_with(b"070701")
-        || bytes.starts_with(b"070702")
-}
-
 /// Output artifact format emitted by `mzd-pack`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -1248,15 +1238,10 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
 
     let slot_ir_raw: Option<(String, Vec<u8>)> = if let Some(ref si_path) = opts.slot_initramfs {
         let bytes = read_regular_no_symlink(si_path, MAX_SLOT_INITRAMFS_BYTES)?;
-        let out_name = if bytes.starts_with(&[0x02, 0x21, 0x4c, 0x18]) {
-            "slot-initramfs.cpio.lz4".to_string()
-        } else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-            "slot-initramfs.cpio.zst".to_string()
-        } else if bytes.starts_with(&[0x1f, 0x8b]) {
-            "slot-initramfs.cpio.gz".to_string()
-        } else {
-            "slot-initramfs.cpio".to_string()
-        };
+        let out_name = mzd_boot_layout::SlotInitramfsFormat::classify_magic(&bytes)
+            .map(mzd_boot_layout::SlotInitramfsFormat::usb_stick_filename)
+            .unwrap_or("slot-initramfs.cpio")
+            .to_string();
         Some((out_name, bytes))
     } else {
         base.slot_initramfs.clone()
@@ -1268,7 +1253,7 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
                 bytes.len()
             )));
         }
-        if !is_valid_slot_initramfs_magic(&bytes) {
+        if mzd_boot_layout::SlotInitramfsFormat::classify_magic(&bytes).is_none() {
             return Err(PackError::Safety(
                 "slot_initramfs must be an lz4-legacy/zstd/gzip compressed or uncompressed SVR4 newc CPIO archive (xz is unsupported by Stage 1)"
                     .to_string(),
@@ -1612,7 +1597,7 @@ pub fn verify_live_usb_dir(dir: &Path) -> Result<LiveUsbManifest, PackError> {
                 "slot_initramfs SHA-256 mismatch".to_string(),
             ));
         }
-        if !is_valid_slot_initramfs_magic(&si_bytes) {
+        if mzd_boot_layout::SlotInitramfsFormat::classify_magic(&si_bytes).is_none() {
             return Err(PackError::Integrity(
                 "slot_initramfs must be an lz4-legacy/zstd/gzip compressed or uncompressed SVR4 newc CPIO archive (xz is unsupported by Stage 1)"
                     .to_string(),

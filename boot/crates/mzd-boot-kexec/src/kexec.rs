@@ -1270,18 +1270,12 @@ const MAX_KEXEC_MODULE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STAGE2_OVERLAY_BYTES: u64 = 12 * 1024 * 1024;
 
 /// Validate gzip (`1f 8b`), zstd (`28 b5 2f fd`), Linux LZ4-legacy (`02 21 4c 18`),
-/// or SVR4 newc/crc CPIO (`070701`/`070702`) magic.
+/// or SVR4 newc/crc CPIO (`070701`/`070702`) magic via single-source `SlotInitramfsFormat`.
 fn has_valid_initramfs_magic(buf: &[u8], allow_modern_compression: bool) -> bool {
-    if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b {
-        return true;
+    match mzd_boot_layout::SlotInitramfsFormat::classify_magic(buf) {
+        Some(fmt) => allow_modern_compression || fmt.is_stock_3_0_35_compatible(),
+        None => false,
     }
-    if allow_modern_compression
-        && buf.len() >= 4
-        && (buf[..4] == [0x28, 0xb5, 0x2f, 0xfd] || buf[..4] == [0x02, 0x21, 0x4c, 0x18])
-    {
-        return true;
-    }
-    buf.len() >= 6 && (&buf[..6] == b"070701" || &buf[..6] == b"070702")
 }
 
 /// Verified read-only summary of an OS-agnostic `cmu-boot.toml` bundle directory.

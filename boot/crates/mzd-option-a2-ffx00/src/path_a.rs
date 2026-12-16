@@ -1295,33 +1295,25 @@ pub fn recover_interrupted_os_swap(p4_dir: &Path) -> Result<OsSwapRecovery, Opti
 }
 
 fn classify_stage2_overlay_filename(bytes: &[u8]) -> Result<&'static str, OptionA2Error> {
-    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        Ok("stage2-overlay.cpio.gz")
-    } else if bytes.len() >= 6 && (&bytes[..6] == b"070701" || &bytes[..6] == b"070702") {
-        Ok("stage2-overlay.cpio")
-    } else {
-        Err(OptionA2Error::InvalidInput(
+    match mzd_boot_layout::SlotInitramfsFormat::classify_magic(bytes) {
+        Some(mzd_boot_layout::SlotInitramfsFormat::Gzip) => Ok("stage2-overlay.cpio.gz"),
+        Some(mzd_boot_layout::SlotInitramfsFormat::NewcCpio) => Ok("stage2-overlay.cpio"),
+        _ => Err(OptionA2Error::InvalidInput(
             "stage2-overlay must be gzip (1f 8b) or uncompressed newc CPIO (070701/070702)"
                 .to_string(),
-        ))
+        )),
     }
 }
 
 fn classify_slot_initramfs_filename(bytes: &[u8]) -> Result<&'static str, OptionA2Error> {
-    if bytes.len() >= 4 && bytes[..4] == [0x02, 0x21, 0x4c, 0x18] {
-        Ok("initramfs.cpio.lz4")
-    } else if bytes.len() >= 4 && bytes[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
-        Ok("initramfs.cpio.zst")
-    } else if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        Ok("initramfs.cpio.gz")
-    } else if bytes.len() >= 6 && (&bytes[..6] == b"070701" || &bytes[..6] == b"070702") {
-        Ok("initrd.cpio")
-    } else {
-        Err(OptionA2Error::InvalidInput(
-            "slot initramfs missing lz4-legacy (02 21 4c 18), zstd (28 b5 2f fd), gzip (1f 8b), or newc CPIO magic"
-                .to_string(),
-        ))
-    }
+    mzd_boot_layout::SlotInitramfsFormat::classify_magic(bytes)
+        .map(mzd_boot_layout::SlotInitramfsFormat::os_boot_filename)
+        .ok_or_else(|| {
+            OptionA2Error::InvalidInput(
+                "slot initramfs missing lz4-legacy (02 21 4c 18), zstd (28 b5 2f fd), gzip (1f 8b), or newc CPIO magic"
+                    .to_string(),
+            )
+        })
 }
 
 fn validate_zimage_bytes(bytes: &[u8], label: &str) -> Result<(), OptionA2Error> {
@@ -1502,13 +1494,7 @@ fn stage_os_boot_files(
     let _ = write_atomic_regular_backup(&boot_dir.join("board.dtb"), &d_bytes)?;
 
     // Remove all known initrd filenames first so Stage 1 can never pick a stale older format.
-    for old_name in [
-        "initramfs.cpio.lz4",
-        "initramfs.cpio.zst",
-        "initramfs.cpio.gz",
-        "initrd.cpio.gz",
-        "initrd.cpio",
-    ] {
+    for old_name in mzd_boot_layout::SlotInitramfsFormat::ALL_OS_BOOT_FILENAMES {
         let _ = fs::remove_file(boot_dir.join(old_name));
     }
     if let Some(ir_path) = initramfs_path {

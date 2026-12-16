@@ -85,6 +85,9 @@ jobs:
       - name: Run Offline OS-Independent 0-Byte-Diff Stock Revert Proof
         run: ./scripts/test-stock-revert-0byte.sh
 
+      - name: Run Static C slot-init & Stage 1 MZB1 v2 Host/ASan/ARMv7 Gate
+        run: ./scripts/test-slot-init-c.sh
+
       - name: Run Host C/C++ Daemon Unit Tests (mzd-cam & mzd-vpu)
         run: |
           TMP_BIN="$(mktemp -d /tmp/mzd-daemon-tests.XXXXXX)"
@@ -152,6 +155,9 @@ jobs:
         run: |
           cargo test --locked -p mzd-display -p mzd-vm -p hello-cmu -p mzd-conformance
 
+      - name: Run Static C slot-init & Stage 1 MZB1 v2 macOS Host/ASan Gate
+        run: ./scripts/test-slot-init-c.sh
+
       - name: Smoke Test Scripted mzd-vm + hello-cmu Screenshot on macOS
         run: |
           cargo build --locked --bin mzd-vm --bin hello-cmu
@@ -178,7 +184,7 @@ jobs:
     name: ARMv7 Release ELF Link & ABI Gate (glibc <= 2.34)
     runs-on: ubuntu-latest
     container:
-      image: rust:1-bullseye
+      image: mirror.gcr.io/library/rust:1-bullseye
     timeout-minutes: 20
     steps:
       - name: Checkout
