@@ -1124,7 +1124,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnBench,
             notes: "Reboot back to Stock Mazda Connect, try or install a verified OS bundle from a USB drive, or uninstall back to factory—automatically gated so it only runs when parked, powered, and backed up.",
-            tech_note: "`EvtLifecycle` (`0x0010`), `EvtUsbBundleReady` (`0x0015`), and `CmdRebootStock`/`CmdUninstall`/`CmdUsbUpdate`/`CmdEnterBootMenu` (`0x0165..0x0167`, `0x0169`; `CmdUsbUpdate` `0`=Install / `1`=Try) enforce parked, `ACC_ON`, `>= 11.8 V` (flash), non-Reverse, and backup interlocks; default Guests (`GUEST_CAP_BOOT_UI=0`) yield non-lethally (`500 ms`) for hosted `mzd-boot usb-prompt`, while `GUEST_CAP_BOOT_UI=1` opts out with zero DRM interference.",
+            tech_note: "`EvtLifecycle` (`0x0010`), `EvtUsbBundleReady` (`0x0015`), and `CmdRebootStock`/`CmdUninstall`/`CmdUsbUpdate`/`CmdEnterBootMenu` (`0x0165..0x0167`, `0x0169`; `CmdUsbUpdate` `0`=Install / `1`=Try) enforce parked, `ACC_ON`, `>= 11.0 V` (flash), non-Reverse, and backup interlocks; default Guests (`GUEST_CAP_BOOT_UI=0`) yield non-lethally (`500 ms`) for hosted `mzd-boot usb-prompt`, while `GUEST_CAP_BOOT_UI=1` opts out with zero DRM interference.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.9 & §6.3 (0x0165..69)",
                 protocol_anchor: "69-usb-os-bundle-prompt--boot-ui",
@@ -2444,7 +2444,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "CmdRebootStock",
             is_command: true,
             payload_spec: "`0 B`",
-            wire_details: "Interlock-guarded reboot to Stock OS (stationary `0 km/h`, `ACC ON`, `>= 11.8 V`, not Reverse)",
+            wire_details: "Interlock-guarded reboot to Stock OS (stationary `0 km/h`, `ACC ON`, `>= 11.0 V`, not Reverse)",
             site_brief: "interlock-guarded reboot to Stock OS",
             capability: CapabilityId::LifecycleStockRevertAndUpdate,
         },

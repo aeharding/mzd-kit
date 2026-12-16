@@ -244,7 +244,7 @@ Strictly low-rate (`~0–5 msgs/s`) — **never carries 100 Hz input or pixel da
 | `0x0162` | `CmdPowerdownReady` | `0 B` | Guest finished flushing `$MZD_GUEST_DIR` after `EvtShutdownRequested`; returns `InhibitedByReverse` in Reverse |
 | `0x0163` | `CmdGuestHeartbeat` | `4 B`: `[seq:u32]` | Optional 1 Hz Guest liveness signal |
 | `0x0164` | `CmdSyncGuestStorage` | `0 B` | Requests immediate crash-safe flush of `$MZD_GUEST_DIR` |
-| `0x0165` | `CmdRebootStock` | `0 B` | Interlock-guarded reboot to Stock OS (stationary `0 km/h`, `ACC ON`, `>= 11.8 V`, not Reverse) |
+| `0x0165` | `CmdRebootStock` | `0 B` | Interlock-guarded reboot to Stock OS (stationary `0 km/h`, `ACC ON`, `>= 11.0 V`, not Reverse) |
 | `0x0166` | `CmdUninstall` | `0 B` | Interlock-guarded bit-exact uninstall back to Stock (requires verified backup) |
 | `0x0167` | `CmdUsbUpdate` | `0..=1 B`: `[mode:u8]` | `0`=Install Fast-Boot (default on empty `0 B` payload; requires full flash interlock), `1`=Try Live (stationary, `ACC ON`, non-Reverse) |
 | `0x0168` | `CmdDumpFlightRecorder` | `0 B` | Streams bounded `64 KiB` flight-recorder ring via `EvtFlightRecorder` (`0x0013`) |

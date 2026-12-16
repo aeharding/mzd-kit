@@ -789,6 +789,42 @@ const OS_O_CLOEXEC: i32 = 1 << 19;
 #[cfg(target_os = "macos")]
 const OS_O_CLOEXEC: i32 = 0x0100_0000;
 
+// Verified against Linux UAPI headers & macOS <sys/fcntl.h>:
+// - arch/arm/include/uapi/asm/fcntl.h & arm64 -> O_DIRECTORY = 040000 (1 << 14)
+// - include/uapi/asm-generic/fcntl.h (x86/x86_64/riscv64) -> O_DIRECTORY = 0200000 (1 << 16)
+// - macOS <sys/fcntl.h> -> O_DIRECTORY = 0x0010_0000
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const OS_O_DIRECTORY: i32 = 1 << 14;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+))]
+const OS_O_DIRECTORY: i32 = 1 << 16;
+#[cfg(target_os = "macos")]
+const OS_O_DIRECTORY: i32 = 0x0010_0000;
+
+/// Durably `fsync(2)` the parent directory of `path` (strictly `O_RDONLY | O_DIRECTORY | O_CLOEXEC`)
+/// so a preceding `rename()` or `unlink()` is committed to the ext4/vfat journal immediately
+/// (critical under Stock Linux 3.0.35 ext4 `commit=5` on abrupt power cuts).
+pub(crate) fn sync_parent_dir_durable(path: &Path) -> Result<(), OptionA2Error> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(OS_O_DIRECTORY | OS_O_CLOEXEC)
+        .open(parent)
+        .map_err(|e| {
+            OptionA2Error::Io(format!(
+                "open parent dir {} for fsync: {e}",
+                parent.display()
+            ))
+        })?;
+    dir.sync_all()
+        .map_err(|e| OptionA2Error::Io(format!("fsync parent dir {}: {e}", parent.display())))
+}
+
 #[cfg(target_os = "linux")]
 const BLKFLSBUF: usize = 0x1261; // _IO(0x12, 97) verified linux-7.3.7 include/uapi/linux/fs.h
 /// Linux `BLKGETSIZE64`: `_IOR(0x12, 114, size_t)` — note kernel UAPI encodes `sizeof(size_t)`
@@ -1197,8 +1233,9 @@ pub fn extract_stock_toob_image(
     Ok((out, stock_protected_sha))
 }
 
-/// Atomically write a regular backup file (`O_NOFOLLOW | O_CLOEXEC`, `fsync`, rename, and full
-/// SHA-256 readback verification), refusing symlinks and directories at destination or temp path.
+/// Atomically write a regular backup file (`O_NOFOLLOW | O_CLOEXEC`, `fsync(file)`, `rename`,
+/// `fsync(parent_dir)`, and full SHA-256 readback verification), refusing symlinks and directories
+/// at destination or temp path.
 pub fn write_atomic_regular_backup(path: &Path, bytes: &[u8]) -> Result<Digest, OptionA2Error> {
     use std::io::Write;
 
@@ -1232,13 +1269,17 @@ pub fn write_atomic_regular_backup(path: &Path, bytes: &[u8]) -> Result<Digest, 
     f.sync_all()
         .map_err(|e| OptionA2Error::Io(format!("fsync backup {}: {e}", tmp_path.display())))?;
     drop(f);
-    std::fs::rename(&tmp_path, path).map_err(|e| {
-        OptionA2Error::Io(format!(
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(OptionA2Error::Io(format!(
             "rename backup {} -> {}: {e}",
             tmp_path.display(),
             path.display()
-        ))
-    })?;
+        )));
+    }
+    // Commit the renamed directory entry to the backing ext4/vfat journal immediately so an abrupt
+    // power cut before umount cannot revert the rename and leave an orphaned `.tmp-a2` file.
+    sync_parent_dir_durable(path)?;
     let verify_bytes = read_bounded_regular(path, (bytes.len() as u64) + 1)?;
     let actual = Sha256::hash_bytes(&verify_bytes);
     if actual != expected {
@@ -2246,5 +2287,65 @@ mod stage1_tests {
         assert!(Ffx00Layout::from_factory_toob(&shifted_s0, FFX00_TOTAL_SECTORS).is_err());
         assert!(validate_factory_sector0_for_total(&shifted_s0, FFX00_TOTAL_SECTORS).is_err());
         assert!(validate_factory_sector0(&shifted_s0).is_err());
+    }
+
+    #[test]
+    fn write_atomic_regular_backup_syncs_parent_dir_overwrites_cleanly_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "mzd-atomic-bak-durability-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Fresh atomic write commits via rename + fsync(parent_dir) with zero leftover `.tmp-a2`.
+        let dst = dir.join("stage2-overlay.cpio.gz");
+        let tmp = dst.with_extension("tmp-a2");
+        let v1 = b"stage2-overlay-v1-payload".to_vec();
+        let d1 = write_atomic_regular_backup(&dst, &v1).expect("fresh atomic write");
+        assert_eq!(d1, Sha256::hash_bytes(&v1));
+        assert_eq!(fs::read(&dst).unwrap(), v1);
+        assert!(!tmp.exists(), "no orphaned .tmp-a2 after fresh write");
+
+        // 2. Clean atomic overwrite replaces bytes durably and leaves zero `.tmp-a2`.
+        let v2 = b"stage2-overlay-v2-updated-payload-bytes".to_vec();
+        let d2 = write_atomic_regular_backup(&dst, &v2).expect("atomic overwrite");
+        assert_eq!(d2, Sha256::hash_bytes(&v2));
+        assert_eq!(fs::read(&dst).unwrap(), v2);
+        assert!(!tmp.exists(), "no orphaned .tmp-a2 after overwrite");
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["stage2-overlay.cpio.gz"]);
+
+        // 3. `sync_parent_dir_durable` enforces O_DIRECTORY (passes on dir, fails on non-dir/missing).
+        assert!(sync_parent_dir_durable(&dst).is_ok());
+        assert!(sync_parent_dir_durable(&dst.join("child")).is_err());
+        assert!(sync_parent_dir_durable(&dir.join("missing-parent/file.bin")).is_err());
+
+        // 4. Symlink destination and symlink `.tmp-a2` are rejected fail-closed.
+        let decoy = dir.join("decoy.bin");
+        fs::write(&decoy, b"untouched").unwrap();
+        let sym_dst = dir.join("sym-out.bin");
+        std::os::unix::fs::symlink(&decoy, &sym_dst).unwrap();
+        assert!(matches!(
+            write_atomic_regular_backup(&sym_dst, b"overwrite"),
+            Err(OptionA2Error::ForbiddenTarget(_))
+        ));
+        assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
+
+        let dst_with_sym_tmp = dir.join("sym-tmp-target.bin");
+        std::os::unix::fs::symlink(&decoy, dst_with_sym_tmp.with_extension("tmp-a2")).unwrap();
+        assert!(matches!(
+            write_atomic_regular_backup(&dst_with_sym_tmp, b"overwrite"),
+            Err(OptionA2Error::ForbiddenTarget(_))
+        ));
+        assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

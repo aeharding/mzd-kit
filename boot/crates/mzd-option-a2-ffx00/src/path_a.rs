@@ -1471,6 +1471,7 @@ pub fn stage_two_stage_p3_factory_files(
             "stage2_overlay write SHA-256 mismatch".to_string(),
         ));
     }
+    sync_os_partition_durable(&factory_dir);
     Ok(())
 }
 
@@ -1608,6 +1609,8 @@ pub fn update_stage1_bootloader(
             };
             let _ = fs::remove_file(factory_dir.join(sibling));
             write_atomic_regular_backup(&factory_dir.join(target_name), &ov_bytes)?;
+            // Flush p3 ext4 journal + block cache durably BEFORE touching `/dev/ffx00` NAND!
+            sync_os_partition_durable(&factory_dir);
             stage2_overlay_updated = true;
         }
     }
@@ -1828,7 +1831,7 @@ pub fn execute_single_slot_update(
     let mut cleaned_legacy_slots = false;
     cleaned_legacy_slots |= remove_dir_or_file_nofollow(&mzd_boot_dir.join("slots"))?;
     cleaned_legacy_slots |= remove_dir_or_file_nofollow(&mzd_boot_dir.join("boot-state.toml"))?;
-    sync_dir_durable(&mzd_boot_dir);
+    sync_os_partition_durable(&mzd_boot_dir);
 
     Ok(SingleSlotUpdateReport {
         os_meta,
