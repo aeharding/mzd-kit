@@ -996,6 +996,29 @@ run_low_prio() {
     fi
 }
 
+# Lower scheduling priority of the CURRENT shell/subshell process (+10 nice) without ever
+# touching PID 1 (`$$` inside a POSIX subshell expands to the parent shell's PID!).
+# On Linux, pure-shell `read -r _pid _ < /proc/self/stat` obtains the subshell's own kernel PID
+# with ZERO forks; falls back cleanly to `sh -c 'echo "$PPID"'` when `/proc/self/stat` is absent.
+renice_self_low_prio() {
+    _r_pid=""
+    if [ -r /proc/self/stat ]; then
+        read -r _r_pid _ < /proc/self/stat 2>/dev/null || _r_pid=""
+    fi
+    if [ -z "$_r_pid" ]; then
+        _r_pid=$(sh -c 'echo "$PPID"' 2>/dev/null || echo "")
+    fi
+    case "$_r_pid" in
+        ''|1|*[!0-9]*) return 0 ;;
+    esac
+    if [ -x /bin/renice ]; then
+        /bin/renice -n 10 "$_r_pid" >/dev/null 2>&1 || /bin/renice 10 "$_r_pid" >/dev/null 2>&1 || true
+    elif command -v renice >/dev/null 2>&1; then
+        renice -n 10 "$_r_pid" >/dev/null 2>&1 || renice 10 "$_r_pid" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 # Portable regular-file byte size (GNU/BusyBox stat -> BSD/macOS stat -> POSIX wc -c).
 _file_size_bytes() {
     _fs_sz=$(stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null || echo "")
@@ -1324,18 +1347,22 @@ sync_mesa_shader_cache_to_persist() {
 # Bounded wait for Guest Frame-1 (`/run/mzd/guest-ready` or `/run/mzd/healthy`) or cold-boot
 # Reverse (`/run/mzd/reverse-early`, preserving FMVSS 111 zero-delay camera bring-up) so
 # `mzdd` + `mzd-guest` own 100% of single-eMMC + 2-core CPU bandwidth until Frame 1 paints.
-# Strictly when released via `guest_ready`/`healthy` (NEVER on `reverse_early` or `timeout`!),
-# holds an additional quiet window (`reveal_hold_us`, default `350000` = 350 ms) in 25 ms slices
-# polling `reverse_early` on every slice so the ~280 ms First Breath reveal animation runs
-# uncontested at 60 fps while preserving `< 25 ms` FMVSS 111 Reverse preemption!
+# - When `guest_warmed_path` (arg 6, e.g. `/run/mzd/guest-warmed`) is supplied and `guest_ready`
+#   triggered (NEVER on `reverse_early`, `healthy`, or `timeout`!), waits up to `reveal_hold_us`
+#   (`600000` us = `600 ms` cap) in 25 ms slices for the Guest to finish deferred shader/FBO/VBO
+#   warming and stamp `guest_warmed_path`, releasing immediately on stamp and strictly BEFORE
+#   `mmcblk0p4` `remount,rw` and `mzd-vpu` CMA prewarm start.
+# - When `guest_warmed_path` is omitted, preserves the fixed `reveal_hold_us` reveal quiet window.
+# - Preempts mid-wait within `<= 25 ms` on `/run/mzd/reverse-early` for FMVSS 111 compliance!
 # Rejects symlinks and caps initial wait strictly at `max_ticks * 25 ms` (default 48 = 1,200 ms).
-# Usage: wait_for_guest_first_frame [guest_ready_path] [healthy_path] [reverse_early_path] [max_ticks_25ms] [reveal_hold_us]
+# Usage: wait_for_guest_first_frame [guest_ready_path] [healthy_path] [reverse_early_path] [max_ticks_25ms] [reveal_hold_us] [guest_warmed_path]
 wait_for_guest_first_frame() {
     wg_ready="${1:-/run/mzd/guest-ready}"
     wg_healthy="${2:-/run/mzd/healthy}"
     wg_rev="${3:-/run/mzd/reverse-early}"
     wg_max="${4:-48}"
     wg_hold_us="${5:-350000}"
+    wg_warmed="${6:-}"
     wg_i=0
     wg_reason=""
     while [ "$wg_i" -lt "$wg_max" ]; do
@@ -1358,19 +1385,38 @@ wait_for_guest_first_frame() {
     if [ -n "$wg_reason" ]; then
         wg_hold_ticks=0
         if [ -n "$wg_hold_us" ] && [ "$wg_hold_us" -gt 0 ] 2>/dev/null; then
-            wg_hold_ticks=$((wg_hold_us / 25000))
-            [ "$wg_hold_ticks" -eq 0 ] && wg_hold_ticks=1
+            # When guest-warmed handoff is configured, only wait for guest-warmed on
+            # `reason=guest_ready` (third-party `healthy`-only guests skip the warm wait).
+            if [ -z "$wg_warmed" ] || [ "$wg_reason" = "guest_ready" ]; then
+                wg_hold_ticks=$((wg_hold_us / 25000))
+                [ "$wg_hold_ticks" -eq 0 ] && wg_hold_ticks=1
+            fi
         fi
         wg_h=0
+        wg_warmed_hit=0
         while [ "$wg_h" -lt "$wg_hold_ticks" ]; do
             if [ -f "$wg_rev" ] && [ ! -L "$wg_rev" ]; then
                 boot_stage "guest_first_frame_gate_reverse"
                 echo "MZD_GUEST_FIRST_FRAME_GATE: reason=reverse_during_reveal wait_ms=$((wg_i * 25)) reveal_hold_ms=$((wg_h * 25))"
                 return 0
             fi
+            if [ -n "$wg_warmed" ] && [ -f "$wg_warmed" ] && [ ! -L "$wg_warmed" ]; then
+                wg_warmed_hit=1
+                break
+            fi
             usleep 25000 2>/dev/null || sleep 0.025 2>/dev/null || sleep 1
             wg_h=$((wg_h + 1))
         done
+        if [ -n "$wg_warmed" ] && [ "$wg_reason" = "guest_ready" ] && [ "$wg_hold_ticks" -gt 0 ]; then
+            if [ "$wg_warmed_hit" -eq 1 ]; then
+                boot_stage "guest_first_frame_gate_warmed"
+                echo "MZD_GUEST_FIRST_FRAME_GATE: reason=guest_warmed wait_ms=$((wg_i * 25)) reveal_hold_ms=$((wg_h * 25))"
+            else
+                boot_stage "guest_first_frame_gate_warm_timeout"
+                echo "MZD_GUEST_FIRST_FRAME_GATE: reason=guest_warm_timeout wait_ms=$((wg_i * 25)) reveal_hold_ms=$((wg_h * 25))"
+            fi
+            return 0
+        fi
         boot_stage "guest_first_frame_gate_ready"
         echo "MZD_GUEST_FIRST_FRAME_GATE: reason=${wg_reason} wait_ms=$((wg_i * 25)) reveal_hold_ms=$((wg_h * 25))"
         return 0
@@ -2467,14 +2513,15 @@ sync_bt_public_addr() {
 # Examples: /dev/sda1 -> sda, /dev/sdb12 -> sdb
 # Rejects:  mmcblk*, mtd*, ubi*, loop*, ram*, zram*
 disk_name_of_part() {
-    base=$(basename "$1")
+    base="${1##*/}"
     case "$base" in
         mmcblk*|mtd*|ubi*|loop*|ram*|zram*)
             return 1
             ;;
         sd[a-z][0-9]*)
-            # Strip trailing digits (sd[a-z] is 3 chars)
-            printf '%s\n' "$(printf '%s' "$base" | cut -c1-3)"
+            # Strip trailing digits (sd[a-z] is 3 chars) using pure POSIX parameter expansion
+            _dnp_suf="${base#???}"
+            printf '%s\n' "${base%"$_dnp_suf"}"
             return 0
             ;;
         sd[a-z])
@@ -2487,9 +2534,125 @@ disk_name_of_part() {
     esac
 }
 
+# Pure-shell disk-name extraction into _DISK_NAME_OUT (ZERO subshell or external forks).
+_sd_disk_name_into() {
+    _sdi_base="${1##*/}"
+    _DISK_NAME_OUT=""
+    case "$_sdi_base" in
+        sd[a-z][0-9]*)
+            _sdi_suf="${_sdi_base#???}"
+            _DISK_NAME_OUT="${_sdi_base%"$_sdi_suf"}"
+            return 0
+            ;;
+        sd[a-z])
+            _DISK_NAME_OUT="$_sdi_base"
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Pure-shell sysfs sector-count lookup into _DEV_SYSFS_SIZE ("0", "499744768", or "" if absent).
+# Only reads default `/sys/block` for real block devices (`-b`) so offline unit tests on Linux CI
+# hosts (which have a real `/sys/block/sda`) never mix host sysfs with mock files!
+_dev_sysfs_size() {
+    _dss_dev="$1"
+    _dss_disk="$2"
+    _dss_base="$3"
+    _dss_sys="${4:-}"
+    _DEV_SYSFS_SIZE=""
+    if [ -z "$_dss_sys" ]; then
+        [ -b "$_dss_dev" ] || return 0
+        _dss_sys="/sys/block"
+    fi
+    if [ "$_dss_base" != "$_dss_disk" ] && [ -r "${_dss_sys}/${_dss_disk}/${_dss_base}/size" ]; then
+        read -r _DEV_SYSFS_SIZE < "${_dss_sys}/${_dss_disk}/${_dss_base}/size" 2>/dev/null || _DEV_SYSFS_SIZE=""
+    elif [ -r "${_dss_sys}/${_dss_disk}/size" ]; then
+        read -r _DEV_SYSFS_SIZE < "${_dss_sys}/${_dss_disk}/size" 2>/dev/null || _DEV_SYSFS_SIZE=""
+    fi
+    case "$_DEV_SYSFS_SIZE" in
+        *[!0-9]*) _DEV_SYSFS_SIZE="" ;;
+    esac
+    return 0
+}
+
+# Pure-shell lookup in a `|`-delimited `(dev, size[, kind])` probe cache file (ZERO forks).
+_probe_cache_lookup() {
+    _pcl_file="$1"
+    _pcl_dev="$2"
+    _pcl_sz="$3"
+    _SEEN_CACHE_KIND=""
+    [ -n "$_pcl_file" ] && [ -f "$_pcl_file" ] && [ ! -L "$_pcl_file" ] || return 1
+    while IFS='|' read -r _pcl_d _pcl_s _pcl_k; do
+        if [ "$_pcl_d" = "$_pcl_dev" ] && [ "$_pcl_s" = "$_pcl_sz" ]; then
+            _SEEN_CACHE_KIND="${_pcl_k:-seen}"
+            return 0
+        fi
+    done < "$_pcl_file"
+    return 1
+}
+
+# Pure-shell prune of stale entries from a `|`-delimited `(dev, size[, extra])` probe cache.
+# Evicts entries whose device disappeared, dropped to `size == 0`, or changed `size` (hot-swap!).
+# Preserves surviving lines verbatim; steady-state polls perform ZERO writes and ZERO forks.
+_probe_cache_prune() {
+    _pcp_file="$1"
+    _pcp_sys="${2:-}"
+    [ -n "$_pcp_file" ] && [ -f "$_pcp_file" ] && [ ! -L "$_pcp_file" ] || return 0
+    _pcp_dirty=0
+    while IFS= read -r _pcp_line; do
+        case "$_pcp_line" in
+            *'|'*) ;;
+            *) _pcp_dirty=1; break ;;
+        esac
+        _pcp_d="${_pcp_line%%|*}"
+        _pcp_tail="${_pcp_line#*|}"
+        _pcp_s="${_pcp_tail%%|*}"
+        if [ -z "$_pcp_d" ] || [ -z "$_pcp_s" ] || [ ! -e "$_pcp_d" ] || [ -L "$_pcp_d" ]; then
+            _pcp_dirty=1
+            break
+        fi
+        if ! _sd_disk_name_into "$_pcp_d"; then
+            _pcp_dirty=1
+            break
+        fi
+        _dev_sysfs_size "$_pcp_d" "$_DISK_NAME_OUT" "${_pcp_d##*/}" "$_pcp_sys"
+        _pcp_cur="${_DEV_SYSFS_SIZE:-unknown}"
+        if [ "$_pcp_cur" = "0" ] || [ "$_pcp_cur" != "$_pcp_s" ]; then
+            _pcp_dirty=1
+            break
+        fi
+    done < "$_pcp_file"
+    [ "$_pcp_dirty" -eq 0 ] && return 0
+
+    _pcp_tmp="${_pcp_file}.tmp.$$"
+    : > "$_pcp_tmp" 2>/dev/null || return 0
+    while IFS= read -r _pcp_line; do
+        case "$_pcp_line" in
+            *'|'*) ;;
+            *) continue ;;
+        esac
+        _pcp_d="${_pcp_line%%|*}"
+        _pcp_tail="${_pcp_line#*|}"
+        _pcp_s="${_pcp_tail%%|*}"
+        [ -n "$_pcp_d" ] && [ -n "$_pcp_s" ] && [ -e "$_pcp_d" ] && [ ! -L "$_pcp_d" ] || continue
+        _sd_disk_name_into "$_pcp_d" || continue
+        _dev_sysfs_size "$_pcp_d" "$_DISK_NAME_OUT" "${_pcp_d##*/}" "$_pcp_sys"
+        _pcp_cur="${_DEV_SYSFS_SIZE:-unknown}"
+        [ "$_pcp_cur" = "0" ] && continue
+        [ "$_pcp_cur" = "$_pcp_s" ] || continue
+        printf '%s\n' "$_pcp_line" >> "$_pcp_tmp" 2>/dev/null || true
+    done < "$_pcp_file"
+    mv -f "$_pcp_tmp" "$_pcp_file" 2>/dev/null || rm -f "$_pcp_tmp" 2>/dev/null || true
+    return 0
+}
+
 # Fail-closed check whether a disk basename is a removable, writable USB/SD mass-storage disk
 # (`sd[a-z]` ONLY — strictly rejects internal `mmcblk*`/`ffx*`/`mtd*`, non-removable disks,
 # and read-only Mazda OEM Nav SD cards via `/sys/block/<disk>/{removable,ro}`).
+# Pure-shell `read -r` (ZERO external `head`/`tr` forks!).
 # Usage: is_removable_writable_sd_disk <disk_name> [part_name] [sys_block_dir]
 is_removable_writable_sd_disk() {
     rw_disk="$1"
@@ -2501,17 +2664,20 @@ is_removable_writable_sd_disk() {
     esac
     [ -d "${rw_sys}/${rw_disk}" ] || return 1
     if [ -r "${rw_sys}/${rw_disk}/removable" ]; then
-        rw_rem=$(head -n 1 "${rw_sys}/${rw_disk}/removable" 2>/dev/null | tr -d '\r\n ')
+        rw_rem=""
+        read -r rw_rem < "${rw_sys}/${rw_disk}/removable" 2>/dev/null || rw_rem=""
         [ "$rw_rem" = "1" ] || return 1
     else
         return 1
     fi
     if [ -r "${rw_sys}/${rw_disk}/ro" ]; then
-        rw_ro=$(head -n 1 "${rw_sys}/${rw_disk}/ro" 2>/dev/null | tr -d '\r\n ')
+        rw_ro=""
+        read -r rw_ro < "${rw_sys}/${rw_disk}/ro" 2>/dev/null || rw_ro=""
         [ "$rw_ro" = "1" ] && return 1
     fi
     if [ -n "$rw_part" ] && [ -r "${rw_sys}/${rw_disk}/${rw_part}/ro" ]; then
-        rw_pro=$(head -n 1 "${rw_sys}/${rw_disk}/${rw_part}/ro" 2>/dev/null | tr -d '\r\n ')
+        rw_pro=""
+        read -r rw_pro < "${rw_sys}/${rw_disk}/${rw_part}/ro" 2>/dev/null || rw_pro=""
         [ "$rw_pro" = "1" ] && return 1
     fi
     return 0
@@ -2584,33 +2750,64 @@ probe_fat_has_cmuboot() {
 # containing regular non-symlink `cmu-boot.toml` + `mzd-carrier`) AND any separate removable
 # USB media partition (strictly excluding MZD_BOOT_DISK so Live USB never collides with /mnt/usb,
 # and strictly scanning USB /dev/sd* so internal eMMC /dev/mmcblk* is NEVER touched).
-# Usage: discover_storage_partitions [/dev] [probe_seen_file]
+# Skips `size == 0` empty readers and caches `(dev, size, kind)` results (including unformatted /
+# non-FAT / ext4 / non-boot FAT32 sticks) so repeated polls incur ZERO `dd` or `mount` calls
+# until a device is unplugged or its `size` changes!
+# Usage: discover_storage_partitions [/dev] [probe_seen_file] [sys_block_dir]
 discover_storage_partitions() {
     dev_dir="${1:-/dev}"
     probe_seen="${2:-}"
+    dsp_sys="${3:-${MZD_SYS_BLOCK_DIR:-}}"
     MZD_BOOT_DEV=""
     MZD_BOOT_DISK=""
     MZD_USB_MEDIA_DEV=""
     MZD_USB_MEDIA_FSTYPE=""
 
+    _probe_cache_prune "$probe_seen" "$dsp_sys"
+
+    # Per-call in-memory sets avoid re-running `dd` across Pass 1a -> 1b -> 2 even when
+    # `probe_seen` is omitted.
+    _dsp_fat_parts="|"
+    _dsp_ext4_parts="|"
+    _dsp_nonfs_parts="|"
+
     # Pass 1a: Lock onto a labeled FAT32 CMUBOOT Live USB partition first.
     for dev in "$dev_dir"/sd[a-z][0-9]*; do
-        [ -e "$dev" ] || continue
-        disk=$(disk_name_of_part "$dev") || continue
-        if lbl=$(read_fat_label "$dev") && [ "$lbl" = "CMUBOOT" ]; then
-            MZD_BOOT_DEV="$dev"
-            MZD_BOOT_DISK="$disk"
-            break
+        [ -e "$dev" ] && [ ! -L "$dev" ] || continue
+        _sd_disk_name_into "$dev" || continue
+        disk="$_DISK_NAME_OUT"
+        base="${dev##*/}"
+        _dev_sysfs_size "$dev" "$disk" "$base" "$dsp_sys"
+        [ "$_DEV_SYSFS_SIZE" = "0" ] && continue
+        d_sz="${_DEV_SYSFS_SIZE:-unknown}"
+        if _probe_cache_lookup "$probe_seen" "$dev" "$d_sz"; then
+            continue
+        fi
+        if lbl=$(read_fat_label "$dev"); then
+            if [ "$lbl" = "CMUBOOT" ]; then
+                MZD_BOOT_DEV="$dev"
+                MZD_BOOT_DISK="$disk"
+                break
+            fi
+            _dsp_fat_parts="${_dsp_fat_parts}${dev}|"
+        else
+            if read_ext4_label "$dev" >/dev/null 2>&1; then
+                _dsp_ext4_parts="${_dsp_ext4_parts}${dev}|"
+                [ -n "$probe_seen" ] && printf '%s|%s|ext4\n' "$dev" "$d_sz" >> "$probe_seen" 2>/dev/null || true
+            else
+                _dsp_nonfs_parts="${_dsp_nonfs_parts}${dev}|"
+                [ -n "$probe_seen" ] && printf '%s|%s|non_fs\n' "$dev" "$d_sz" >> "$probe_seen" 2>/dev/null || true
+            fi
         fi
     done
 
     # Pass 1b (unlabeled Live-USB stick, e.g. "NO NAME"): probe removable /dev/sd* FAT partitions
-    # strictly RO once (with optional negative-cache seen file so music sticks are never re-mounted)
-    # looking for regular non-symlink cmu-boot.toml + mzd-carrier at root.
+    # strictly RO once (with `(dev, size)` negative cache so music sticks & unformatted SD cards
+    # are never re-read or re-mounted) looking for regular non-symlink cmu-boot.toml + mzd-carrier.
     if [ -z "$MZD_BOOT_DEV" ]; then
         for dev in "$dev_dir"/sd[a-z][0-9]* "$dev_dir"/sd[a-z]; do
-            [ -e "$dev" ] || continue
-            base=$(basename "$dev")
+            [ -e "$dev" ] && [ ! -L "$dev" ] || continue
+            base="${dev##*/}"
             case "$base" in
                 sd[a-z])
                     [ -e "${dev}1" ] && continue
@@ -2621,25 +2818,55 @@ discover_storage_partitions() {
                     continue
                     ;;
             esac
-            disk=$(disk_name_of_part "$dev") || continue
-            read_fat_label "$dev" >/dev/null 2>&1 || continue
-            if [ -n "$probe_seen" ] && [ -f "$probe_seen" ] && grep -Fxq "$dev" "$probe_seen" 2>/dev/null; then
+            _sd_disk_name_into "$dev" || continue
+            disk="$_DISK_NAME_OUT"
+            _dev_sysfs_size "$dev" "$disk" "$base" "$dsp_sys"
+            [ "$_DEV_SYSFS_SIZE" = "0" ] && continue
+            d_sz="${_DEV_SYSFS_SIZE:-unknown}"
+            if _probe_cache_lookup "$probe_seen" "$dev" "$d_sz"; then
                 continue
             fi
+            case "$_dsp_nonfs_parts" in *"|${dev}|"*) continue ;; esac
+            case "$_dsp_ext4_parts" in *"|${dev}|"*) continue ;; esac
+            p1b_lbl=""
+            case "$_dsp_fat_parts" in
+                *"|${dev}|"*) ;;
+                *)
+                    if p1b_lbl=$(read_fat_label "$dev"); then
+                        if [ "$p1b_lbl" != "CMUBOOT" ]; then
+                            _dsp_fat_parts="${_dsp_fat_parts}${dev}|"
+                        fi
+                    else
+                        if read_ext4_label "$dev" >/dev/null 2>&1; then
+                            _dsp_ext4_parts="${_dsp_ext4_parts}${dev}|"
+                            [ -n "$probe_seen" ] && printf '%s|%s|ext4\n' "$dev" "$d_sz" >> "$probe_seen" 2>/dev/null || true
+                        else
+                            _dsp_nonfs_parts="${_dsp_nonfs_parts}${dev}|"
+                            [ -n "$probe_seen" ] && printf '%s|%s|non_fs\n' "$dev" "$d_sz" >> "$probe_seen" 2>/dev/null || true
+                        fi
+                        continue
+                    fi
+                    ;;
+            esac
             if probe_fat_has_cmuboot "$dev" "${MZD_CMUBOOT_PROBE_MNT:-/tmp/cmuboot-probe}"; then
                 MZD_BOOT_DEV="$dev"
                 MZD_BOOT_DISK="$disk"
                 break
             elif [ -n "$probe_seen" ]; then
-                printf '%s\n' "$dev" >> "$probe_seen" 2>/dev/null || true
+                if [ "$p1b_lbl" = "CMUBOOT" ]; then
+                    printf '%s|%s|cmuboot_nonboot\n' "$dev" "$d_sz" >> "$probe_seen" 2>/dev/null || true
+                else
+                    printf '%s|%s|vfat_nonboot\n' "$dev" "$d_sz" >> "$probe_seen" 2>/dev/null || true
+                fi
             fi
         done
     fi
 
     # Pass 2: Pick first non-boot removable USB media partition (NEVER on MZD_BOOT_DISK!).
     for dev in "$dev_dir"/sd[a-z][0-9]* "$dev_dir"/sd[a-z]; do
-        [ -e "$dev" ] || continue
-        disk=$(disk_name_of_part "$dev") || continue
+        [ -e "$dev" ] && [ ! -L "$dev" ] || continue
+        _sd_disk_name_into "$dev" || continue
+        disk="$_DISK_NAME_OUT"
 
         # Skip the entire Live USB disk
         if [ -n "$MZD_BOOT_DISK" ] && [ "$disk" = "$MZD_BOOT_DISK" ]; then
@@ -2647,10 +2874,44 @@ discover_storage_partitions() {
         fi
 
         # If scanning a whole disk (/dev/sdb), skip it if partitioned (/dev/sdb1 exists)
-        base=$(basename "$dev")
+        base="${dev##*/}"
         case "$base" in
             sd[a-z])
                 [ -e "${dev}1" ] && continue
+                ;;
+        esac
+        _dev_sysfs_size "$dev" "$disk" "$base" "$dsp_sys"
+        [ "$_DEV_SYSFS_SIZE" = "0" ] && continue
+        d_sz="${_DEV_SYSFS_SIZE:-unknown}"
+
+        if _probe_cache_lookup "$probe_seen" "$dev" "$d_sz"; then
+            case "$_SEEN_CACHE_KIND" in
+                non_fs|cmuboot_nonboot) continue ;;
+                vfat_nonboot)
+                    MZD_USB_MEDIA_DEV="$dev"
+                    MZD_USB_MEDIA_FSTYPE="vfat"
+                    break
+                    ;;
+                ext4)
+                    MZD_USB_MEDIA_DEV="$dev"
+                    MZD_USB_MEDIA_FSTYPE="ext4"
+                    break
+                    ;;
+            esac
+        fi
+        case "$_dsp_nonfs_parts" in *"|${dev}|"*) continue ;; esac
+        case "$_dsp_fat_parts" in
+            *"|${dev}|"*)
+                MZD_USB_MEDIA_DEV="$dev"
+                MZD_USB_MEDIA_FSTYPE="vfat"
+                break
+                ;;
+        esac
+        case "$_dsp_ext4_parts" in
+            *"|${dev}|"*)
+                MZD_USB_MEDIA_DEV="$dev"
+                MZD_USB_MEDIA_FSTYPE="ext4"
+                break
                 ;;
         esac
 
@@ -2663,10 +2924,12 @@ discover_storage_partitions() {
             break
         fi
         if read_ext4_label "$dev" >/dev/null 2>&1; then
+            [ -n "$probe_seen" ] && printf '%s|%s|ext4\n' "$dev" "$d_sz" >> "$probe_seen" 2>/dev/null || true
             MZD_USB_MEDIA_DEV="$dev"
             MZD_USB_MEDIA_FSTYPE="ext4"
             break
         fi
+        [ -n "$probe_seen" ] && printf '%s|%s|non_fs\n' "$dev" "$d_sz" >> "$probe_seen" 2>/dev/null || true
     done
 }
 
@@ -2829,34 +3092,50 @@ check_usb_dir_boot_stock() {
 
 # Scan removable FAT32 /dev/sd* partitions strictly RO (nosuid,nodev,noexec) for headless
 # `boot-stock` / `greenlight-boot-stock` escape hatch and invoke `kexec-stock` if triggered.
-# Uses a dedicated mountpoint (default /tmp/usb-escape, never colliding with /mnt/usb) and
-# optional seen-device cache file so newly-enumerated USB Port 2/3 drives are always checked
-# across the boot window without re-mounting already-checked drives.
-# Usage: scan_usb_boot_stock_escape [dev_dir] [mount_dir] [stock_img] [boot_bin] [seen_file]
+# Uses a dedicated mountpoint (default /tmp/usb-escape, never colliding with /mnt/usb), skips
+# `size == 0` empty readers, and caches `(dev, size)` on first probe (including non-FAT /
+# unformatted SD cards and mount failures) so repeated polls incur ZERO `dd` or `mount` calls
+# until unplugged or `size` changes!
+# Usage: scan_usb_boot_stock_escape [dev_dir] [mount_dir] [stock_img] [boot_bin] [seen_file] [sys_block_dir]
 scan_usb_boot_stock_escape() {
     e_dev_dir="${1:-/dev}"
     e_mnt="${2:-/tmp/usb-escape}"
     e_stock="${3:-/lib/stock/ffx00-stock.bin}"
     e_boot="${4:-${MZD_BOOT_BIN:-/bin/mzd-carrier}}"
     e_seen="${5:-}"
+    e_sys="${6:-${MZD_SYS_BLOCK_DIR:-}}"
 
     [ -f "$e_stock" ] && [ ! -L "$e_stock" ] || return 1
     [ -x "$e_boot" ] || return 1
     mkdir -p "$e_mnt" 2>/dev/null || return 1
 
+    _probe_cache_prune "$e_seen" "$e_sys"
+
     for e_dev in "$e_dev_dir"/sd[a-z][0-9]* "$e_dev_dir"/sd[a-z]; do
-        [ -b "$e_dev" ] || continue
-        disk_name_of_part "$e_dev" >/dev/null 2>&1 || continue
-        case "$(basename "$e_dev")" in
+        if [ "${MZD_USB_ESCAPE_ALLOW_REGULAR:-0}" = "1" ]; then
+            { [ -b "$e_dev" ] || [ -f "$e_dev" ]; } && [ ! -L "$e_dev" ] || continue
+        else
+            [ -b "$e_dev" ] && [ ! -L "$e_dev" ] || continue
+        fi
+        _sd_disk_name_into "$e_dev" || continue
+        e_disk="$_DISK_NAME_OUT"
+        e_base="${e_dev##*/}"
+        case "$e_base" in
             sd[a-z]) [ -e "${e_dev}1" ] && continue ;;
         esac
-        if [ -n "$e_seen" ] && [ -f "$e_seen" ] && grep -Fxq "$e_dev" "$e_seen" 2>/dev/null; then
+        _dev_sysfs_size "$e_dev" "$e_disk" "$e_base" "$e_sys"
+        [ "$_DEV_SYSFS_SIZE" = "0" ] && continue
+        e_sz="${_DEV_SYSFS_SIZE:-unknown}"
+        if _probe_cache_lookup "$e_seen" "$e_dev" "$e_sz"; then
             continue
         fi
-        read_fat_label "$e_dev" >/dev/null 2>&1 || continue
+        if ! read_fat_label "$e_dev" >/dev/null 2>&1; then
+            [ -n "$e_seen" ] && printf '%s|%s\n' "$e_dev" "$e_sz" >> "$e_seen" 2>/dev/null || true
+            continue
+        fi
         if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$e_dev" "$e_mnt" 2>/dev/null; then
             if [ -n "$e_seen" ]; then
-                printf '%s\n' "$e_dev" >> "$e_seen" 2>/dev/null || true
+                printf '%s|%s\n' "$e_dev" "$e_sz" >> "$e_seen" 2>/dev/null || true
             fi
             e_hit=0
             if check_usb_dir_boot_stock "$e_mnt" "$e_stock" "$e_boot" "$e_dev"; then
@@ -2867,6 +3146,8 @@ scan_usb_boot_stock_escape() {
                 "$e_boot" kexec-stock --ffx00-image "$e_stock" 2>/tmp/usb-escape-kexec.log || true
                 return 0
             fi
+        else
+            [ -n "$e_seen" ] && printf '%s|%s\n' "$e_dev" "$e_sz" >> "$e_seen" 2>/dev/null || true
         fi
     done
     return 1

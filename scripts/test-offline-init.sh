@@ -3473,19 +3473,24 @@ else
     fail "Drive polish (Item 3): is_removable_writable_sd_disk filter matrix failed"
 fi
 
-# 17e. Item 3 hotplug flight-recorder behavioral proof:
-#      (a) Starts unarmed with NO MZD_DRIVE_DIAG -> accumulates RAM telemetry with ZERO USB writes
-#      (b) Mid-drive hotplug of regular MZD_DRIVE_DIAG -> detects & immediately flushes full RAM
-#          snapshot (telemetry + 4 MiB logs + .prev rotated logs, ZERO secrets) to boot-001/ & latest/
-#      (c) Mid-drive unplug -> detaches gracefully while RAM telemetry keeps running (ZERO writes)
+# 17e. Item 3 + Wave 10 dormant hotplug flight-recorder behavioral proof:
+#      (a) Starts DORMANT with NO MZD_DRIVE_DIAG -> ZERO RAM telemetry rows, ZERO iw/bluetoothctl/
+#          i2cdump probes, and ZERO USB writes while unarmed!
+#      (b) Mid-drive hotplug of regular MZD_DRIVE_DIAG -> arms immediately (attach snapshot +
+#          full 4 MiB logs + .prev rotated logs, ZERO secrets) to boot-001/ & latest/
+#      (c) Mid-drive unplug -> detaches gracefully & returns to dormant (ZERO new telemetry rows,
+#          ZERO new iw/bluetoothctl/i2cdump probes, ZERO USB writes)
 #      (d) Mid-drive replug -> re-arms cleanly and flushes updated logs to boot-002/ & latest/
 #      (e) Symlinked MZD_DRIVE_DIAG on hotplug -> rejected fail-closed (no boot-003/)
+#      (f) SIGTERM while dormant -> exits cleanly with ZERO shutdown probes!
 HP_USB="${DP_DIR}/hp-usb"
 HP_LOGS="${DP_DIR}/hp-logs"
 HP_RUN="${DP_DIR}/hp-run"
 HP_TELEM="${DP_DIR}/hp-telem.jsonl"
 HP_OUT_LOG="${DP_DIR}/hp-diag.log"
-mkdir -p "$HP_USB" "$HP_LOGS" "$HP_RUN"
+HP_PROBE_LOG="${DP_DIR}/hp-probe-calls.log"
+HP_BIN="${DP_DIR}/hp-spy-bin"
+mkdir -p "$HP_USB" "$HP_LOGS" "$HP_RUN" "$HP_BIN"
 printf 'MZDD_CURRENT_LINE\n' > "${HP_LOGS}/mzdd.log"
 printf 'MZDD_PREV_ROTATED_HOUR_1\n' > "${HP_LOGS}/mzdd.log.prev"
 printf 'GUEST_PREV_ROTATED_HOUR_1\n' > "${HP_LOGS}/mzd-guest.log.prev"
@@ -3494,6 +3499,23 @@ printf 'VPU_PREV_ROTATED_HOUR_1\n' > "${HP_LOGS}/vpu-daemon.log.prev"
 printf 'wpa_passphrase=HOTPLUG_SECRET_NEVER_COPY\n' > "${HP_LOGS}/hostapd.conf"
 printf 'HOTPLUG_SECRET_PSK\n' > "${HP_LOGS}/wifi-psk"
 printf 'HOTPLUG_SECRET_HOMEKIT\n' > "${HP_LOGS}/homekit.bin"
+: > "$HP_PROBE_LOG"
+cat > "${HP_BIN}/iw" << EOF
+#!/bin/sh
+echo "iw \$*" >> "$HP_PROBE_LOG"
+exit 0
+EOF
+cat > "${HP_BIN}/bluetoothctl" << EOF
+#!/bin/sh
+echo "bluetoothctl \$*" >> "$HP_PROBE_LOG"
+exit 0
+EOF
+cat > "${HP_BIN}/i2cdump-spy" << EOF
+#!/bin/sh
+echo "i2cdump \$*" >> "$HP_PROBE_LOG"
+exit 0
+EOF
+chmod +x "${HP_BIN}/iw" "${HP_BIN}/bluetoothctl" "${HP_BIN}/i2cdump-spy"
 
 PATH="${TMP_ROOT}/d7-bin:${PATH}" \
 MZD_CMUBOOT_LOCK_DIR="${DP_DIR}/hp.lock" \
@@ -3508,27 +3530,27 @@ MZD_DIAG_GPIO43_FILE="${DP_DIR}/hp-no-g43" \
 MZD_DIAG_SHM_CAM="${DP_DIR}/hp-no-shm" \
 MZD_DIAG_LOG_SRC_DIR="$HP_LOGS" \
 MZD_DIAG_RUN_DIR="$HP_RUN" \
-MZD_DIAG_I2CDUMP_CMD="${TMP_ROOT}/mock-i2cdump.sh" \
+MZD_DIAG_IW_CMD="${HP_BIN}/iw" \
+MZD_DIAG_BTCTL_CMD="${HP_BIN}/bluetoothctl" \
+MZD_DIAG_I2CDUMP_CMD="${HP_BIN}/i2cdump-spy" \
+MZD_DIAG_CODEC_I2CDUMP_CMD="${HP_BIN}/i2cdump-spy" \
+MZD_DIAG_DORMANT_POLL_US=50000 \
 MZD_DIAG_POLL_US=50000 \
-MZD_DIAG_SCAN_TICKS=2 \
 MZD_DIAG_TELEM_TICKS=2 \
 MZD_DIAG_FLUSH_TICKS=200 \
     sh "${INIT_DIR}/drive-diag.sh" --dir "$HP_USB" --auto-scan >"$HP_OUT_LOG" 2>&1 &
 HP_PID=$!
 
-# (a) Wait for >= 3 RAM telemetry rows with NO MZD_DRIVE_DIAG -> verify ZERO writes to HP_USB!
-HP_ROWS_PRE=0
-for _w in $(seq 1 40); do
-    if [ -f "$HP_TELEM" ]; then
-        HP_ROWS_PRE=$(wc -l < "$HP_TELEM" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
-        [ "${HP_ROWS_PRE:-0}" -ge 3 ] && break
-    fi
-    sleep 0.05
-done
-HP_ZERO_WRITE_PRE=0
-[ "${HP_ROWS_PRE:-0}" -ge 3 ] && [ ! -e "${HP_USB}/mzd-drive-logs" ] && HP_ZERO_WRITE_PRE=1
+# (a) Wait ~250 ms (~5 dormant cycles) with NO MZD_DRIVE_DIAG -> verify 0 probes, 0 telem, 0 writes!
+sleep 0.25
+HP_PROBES_PRE=$(wc -l < "$HP_PROBE_LOG" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+HP_DORMANT_ZERO_PRE=0
+if [ "${HP_PROBES_PRE:-0}" -eq 0 ] && [ ! -e "$HP_TELEM" ] && [ ! -e "${HP_USB}/mzd-drive-logs" ] \
+    && grep -Fq 'DRIVE_DIAG_AUTOSCAN_START: mode=dormant' "$HP_OUT_LOG" 2>/dev/null; then
+    HP_DORMANT_ZERO_PRE=1
+fi
 
-# (b) Mid-drive hotplug: create regular MZD_DRIVE_DIAG -> expect immediate flush of boot-001/ & latest/!
+# (b) Mid-drive hotplug: create regular MZD_DRIVE_DIAG -> expect immediate arm + attach snapshot + flush!
 : > "${HP_USB}/MZD_DRIVE_DIAG"
 for _w in $(seq 1 40); do
     [ -f "${HP_USB}/mzd-drive-logs/boot-001/telemetry.jsonl" ] \
@@ -3536,24 +3558,29 @@ for _w in $(seq 1 40); do
     sleep 0.05
 done
 HP_B1_ROWS=$(wc -l < "${HP_USB}/mzd-drive-logs/boot-001/telemetry.jsonl" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+HP_B1_HAS_ATTACH=0
+grep -Fq 'heavy_probe reason=attach' "${HP_USB}/mzd-drive-logs/boot-001/bt-wifi-alsa.txt" 2>/dev/null \
+    && grep -Fq 'ADV7180 [attach]' "${HP_USB}/mzd-drive-logs/boot-001/adv7180-regs.txt" 2>/dev/null \
+    && HP_B1_HAS_ATTACH=1
 
-# (c) Mid-drive unplug: remove MZD_DRIVE_DIAG -> expect graceful detach & continued RAM telemetry!
+# (c) Mid-drive unplug: remove MZD_DRIVE_DIAG -> expect graceful detach & return to zero-probe dormant!
 rm -f "${HP_USB}/MZD_DRIVE_DIAG"
 for _w in $(seq 1 40); do
     grep -Fq 'DRIVE_DIAG_DETACHED:' "$HP_OUT_LOG" 2>/dev/null && break
     sleep 0.05
 done
 HP_ROWS_DETACHED_START=$(wc -l < "$HP_TELEM" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+HP_PROBES_DETACHED_START=$(wc -l < "$HP_PROBE_LOG" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
 printf 'MZDD_AFTER_UNPLUG_MARKER\n' >> "${HP_LOGS}/mzdd.log"
-for _w in $(seq 1 40); do
-    HP_ROWS_DETACHED_NOW=$(wc -l < "$HP_TELEM" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
-    [ "${HP_ROWS_DETACHED_NOW:-0}" -gt "${HP_ROWS_DETACHED_START:-0}" ] && break
-    sleep 0.05
-done
-HP_NO_WRITE_WHILE_DETACHED=0
-[ "${HP_ROWS_DETACHED_NOW:-0}" -gt "${HP_ROWS_DETACHED_START:-0}" ] \
-    && ! grep -Fq 'MZDD_AFTER_UNPLUG_MARKER' "${HP_USB}/mzd-drive-logs/latest/logs/mzdd.log" 2>/dev/null \
-    && HP_NO_WRITE_WHILE_DETACHED=1
+sleep 0.25
+HP_ROWS_DETACHED_NOW=$(wc -l < "$HP_TELEM" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+HP_PROBES_DETACHED_NOW=$(wc -l < "$HP_PROBE_LOG" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+HP_DORMANT_AFTER_UNPLUG=0
+if [ "${HP_ROWS_DETACHED_NOW:-0}" -eq "${HP_ROWS_DETACHED_START:-0}" ] \
+    && [ "${HP_PROBES_DETACHED_NOW:-0}" -eq "${HP_PROBES_DETACHED_START:-0}" ] \
+    && ! grep -Fq 'MZDD_AFTER_UNPLUG_MARKER' "${HP_USB}/mzd-drive-logs/latest/logs/mzdd.log" 2>/dev/null; then
+    HP_DORMANT_AFTER_UNPLUG=1
+fi
 
 # (d) Mid-drive replug: re-create regular MZD_DRIVE_DIAG -> expect clean re-arm & boot-002/ flush!
 : > "${HP_USB}/MZD_DRIVE_DIAG"
@@ -3562,18 +3589,21 @@ for _w in $(seq 1 40); do
     sleep 0.05
 done
 
-# (e) Unplug again & place a SYMLINK MZD_DRIVE_DIAG -> must stay detached (no boot-003/)!
+# (e) Unplug again & place a SYMLINK MZD_DRIVE_DIAG -> must stay dormant (no boot-003/)!
 rm -f "${HP_USB}/MZD_DRIVE_DIAG"
 sleep 0.25
 printf 'decoy\n' > "${DP_DIR}/hp-sym-target"
 ln -s "${DP_DIR}/hp-sym-target" "${HP_USB}/MZD_DRIVE_DIAG"
-sleep 0.35
+sleep 0.25
+HP_PROBES_BEFORE_TERM=$(wc -l < "$HP_PROBE_LOG" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
 
 kill -TERM "$HP_PID" 2>/dev/null || true
 wait "$HP_PID" 2>/dev/null || true
+HP_PROBES_AFTER_TERM=$(wc -l < "$HP_PROBE_LOG" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
 
-if [ "$HP_ZERO_WRITE_PRE" -eq 1 ] \
-    && [ "${HP_B1_ROWS:-0}" -ge 3 ] \
+if [ "$HP_DORMANT_ZERO_PRE" -eq 1 ] \
+    && [ "${HP_B1_ROWS:-0}" -ge 1 ] \
+    && [ "$HP_B1_HAS_ATTACH" -eq 1 ] \
     && grep -Fq 'DRIVE_DIAG_HOTPLUG_ARMED:' "$HP_OUT_LOG" \
     && grep -Fq 'MZDD_PREV_ROTATED_HOUR_1' "${HP_USB}/mzd-drive-logs/boot-001/logs/mzdd.log.prev" 2>/dev/null \
     && grep -Fq 'GUEST_PREV_ROTATED_HOUR_1' "${HP_USB}/mzd-drive-logs/boot-001/logs/mzd-guest.log.prev" 2>/dev/null \
@@ -3582,14 +3612,15 @@ if [ "$HP_ZERO_WRITE_PRE" -eq 1 ] \
     && [ ! -e "${HP_USB}/mzd-drive-logs/boot-001/logs/hostapd.conf" ] \
     && [ ! -e "${HP_USB}/mzd-drive-logs/boot-001/logs/wifi-psk" ] \
     && [ ! -e "${HP_USB}/mzd-drive-logs/boot-001/logs/homekit.bin" ] \
-    && [ "$HP_NO_WRITE_WHILE_DETACHED" -eq 1 ] \
+    && [ "$HP_DORMANT_AFTER_UNPLUG" -eq 1 ] \
     && grep -Fq 'MZDD_AFTER_UNPLUG_MARKER' "${HP_USB}/mzd-drive-logs/boot-002/logs/mzdd.log" 2>/dev/null \
     && grep -Fq 'MZDD_AFTER_UNPLUG_MARKER' "${HP_USB}/mzd-drive-logs/latest/logs/mzdd.log" 2>/dev/null \
     && [ ! -e "${HP_USB}/mzd-drive-logs/boot-003" ] \
+    && [ "${HP_PROBES_AFTER_TERM:-0}" -eq "${HP_PROBES_BEFORE_TERM:-0}" ] \
     && [ ! -e "${DP_DIR}/hp-stage" ]; then
-    pass "Drive polish (Item 3): hotplug auto-scan keeps zero writes unarmed, flushes full 2h RAM+.prev snapshot on hotplug, survives unplug/replug, rejects symlinks & excludes secrets"
+    pass "Drive polish + Wave 10 (Item 3): dormant auto-scan emits 0 iw/bt/i2c/writes unarmed, arms on hotplug with attach snapshot+.prev logs, drops back to dormant on unplug/SIGTERM & rejects symlinks"
 else
-    fail "Drive polish (Item 3): hotplug flight-recorder test failed (zero_pre=${HP_ZERO_WRITE_PRE} b1_rows=${HP_B1_ROWS} no_wr_det=${HP_NO_WRITE_WHILE_DETACHED} log=$(cat "$HP_OUT_LOG" 2>/dev/null))"
+    fail "Drive polish + Wave 10 (Item 3): dormant hotplug test failed (zero_pre=${HP_DORMANT_ZERO_PRE} probes_pre=${HP_PROBES_PRE} b1_rows=${HP_B1_ROWS} attach=${HP_B1_HAS_ATTACH} dorm_unplug=${HP_DORMANT_AFTER_UNPLUG} term_probes=${HP_PROBES_BEFORE_TERM}->${HP_PROBES_AFTER_TERM} log=$(cat "$HP_OUT_LOG" 2>/dev/null))"
 fi
 
 echo ""
@@ -4830,22 +4861,23 @@ else
 fi
 
 # 21h-4: run_low_prio works with & without nice, /init wires tmpfs cache staging/sync-back,
-#        350 ms reveal hold, and run_low_prio strictly on background daemons (NEVER mzd-cam or launch_mzd_services!)
+#        600 ms /run/mzd/guest-warmed gate, and run_low_prio strictly on background daemons (NEVER mzd-cam or launch_mzd_services!)
 W8_PRIO_OK=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; run_low_prio echo low-prio-ok" 2>&1)
 W8_PRIO_NONICE=$(/bin/sh -c "PATH=/nonexistent; . '${INIT_DIR}/lib-runtime.sh'; run_low_prio /bin/echo fallback-ok" 2>&1)
 if [ "$W8_PRIO_OK" = "low-prio-ok" ] \
     && [ "$W8_PRIO_NONICE" = "fallback-ok" ] \
     && grep -Fq 'stage_mesa_shader_cache_tmpfs /mnt/p3-persist/mzd-boot/persist/shaders /tmp/mesa-shader-cache' "${INIT_DIR}/init" \
     && grep -Fq 'sync_mesa_shader_cache_to_persist /tmp/mesa-shader-cache /mnt/p3-persist/mzd-boot/persist/shaders' "${INIT_DIR}/init" \
-    && grep -Fq 'wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 350000' "${INIT_DIR}/init" \
+    && grep -Fq 'wait_for_guest_first_frame /run/mzd/guest-ready /run/mzd/healthy /run/mzd/reverse-early 48 600000 /run/mzd/guest-warmed' "${INIT_DIR}/init" \
     && grep -Fq 'run_low_prio "$INIT_DIR/supervise.sh" mzd-vpu' "${INIT_DIR}/init" \
     && grep -Fq 'run_low_prio /usr/sbin/hostapd' "${INIT_DIR}/init" \
     && grep -Fq 'run_low_prio /usr/libexec/bluetooth/bluetoothd' "${INIT_DIR}/init" \
+    && grep -Fq 'run_low_prio "$INIT_DIR/drive-diag.sh" --auto-scan' "${INIT_DIR}/init" \
     && ! grep -Fq 'run_low_prio "$INIT_DIR/supervise.sh" mzd-cam' "${INIT_DIR}/init" \
     && ! grep -Fq 'run_low_prio "$svc_hook"' "${INIT_DIR}/init"; then
-    pass "Wave 8 /init wiring (21h-4): tmpfs Mesa staging/sync-back, 350 ms reveal hold, and safe run_low_prio (keeping mzd-cam & sidecars at normal priority) verified"
+    pass "Wave 8/10 /init wiring (21h-4): tmpfs Mesa staging/sync-back, /run/mzd/guest-warmed gate, and safe run_low_prio (incl. drive-diag, keeping mzd-cam & sidecars at normal priority) verified"
 else
-    fail "Wave 8 /init wiring (21h-4): failed (prio='${W8_PRIO_OK}' nonice='${W8_PRIO_NONICE}')"
+    fail "Wave 8/10 /init wiring (21h-4): failed (prio='${W8_PRIO_OK}' nonice='${W8_PRIO_NONICE}')"
 fi
 
 # 21h-5: Wave 8B cold-boot perfection regressions:
@@ -4884,12 +4916,225 @@ if [ "$W8B_STG_OK_RC" -eq 0 ] \
     && grep -Fq 'b"\x00[\x00[[\x00"' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
     && ! grep -Fq 'b"\x00nice\x00" in data' "${REPO_DIR}/bsp/scripts/build-base-image.sh" \
     && grep -Fq '/bin/renice' "${INIT_DIR}/lib-runtime.sh" \
-    && grep -Fq 'usleep 650000' "${INIT_DIR}/init" \
+    && ! grep -Fq 'usleep 650000' "${INIT_DIR}/init" \
     && [ -n "$W8B_PREWARM_LN" ] && [ -n "$W8B_PRIO_M15_LN" ] && [ -n "$W8B_PRIO_0_LN" ] \
     && [ "$W8B_PRIO_M15_LN" -gt "$W8B_PREWARM_LN" ]; then
-    pass "Wave 8B cold-boot perf (21h-5): batched zero-fork Mesa staging (41 files / exact 405 B cap), BusyBox renice applet_names gate, deferred VPU prewarm & post-prewarm nice -15 verified"
+    pass "Wave 8B/10 cold-boot perf (21h-5): batched zero-fork Mesa staging (41 files / exact 405 B cap), BusyBox renice applet_names gate, guest-warmed VPU handoff (no redundant 650 ms sleep) & post-prewarm nice -15 verified"
 else
-    fail "Wave 8B cold-boot perf (21h-5): failed (ok_rc=${W8B_STG_OK_RC} cap_rc=${W8B_STG_CAP_RC} prewarm_ln=${W8B_PREWARM_LN} prio_m15_ln=${W8B_PRIO_M15_LN} prio_0_ln=${W8B_PRIO_0_LN} out='${W8B_STG_OK_OUT}')"
+    fail "Wave 8B/10 cold-boot perf (21h-5): failed (ok_rc=${W8B_STG_OK_RC} cap_rc=${W8B_STG_CAP_RC} prewarm_ln=${W8B_PREWARM_LN} prio_m15_ln=${W8B_PRIO_M15_LN} prio_0_ln=${W8B_PRIO_0_LN} out='${W8B_STG_OK_OUT}')"
+fi
+
+# 21j-1 (Wave 10): `(dev, size)` probe caching + `size == 0` empty-reader skip across
+# `discover_storage_partitions`, `scan_usb_boot_stock_escape`, and dormant `drive-diag.sh --auto-scan`!
+# Proves an inserted 256 GB unformatted SD card (`/dev/sda`, size=499744768) is `dd`-probed
+# strictly ONCE (0 on empty `/dev/sdb` size=0, 0 on polls #2..#5), and automatically re-probed
+# when `size` changes on hot-swap!
+W10_DIR="${TMP_ROOT}/w10-fork-storm"
+W10_DEV="${W10_DIR}/dev"
+W10_SYS="${W10_DIR}/sys-block"
+W10_BIN="${W10_DIR}/spy-bin"
+W10_DD_LOG="${W10_DIR}/dd-calls.log"
+W10_SEEN_DISC="${W10_DIR}/disc.seen"
+W10_SEEN_ESC="${W10_DIR}/esc.seen"
+W10_STOCK="${W10_DIR}/stock.bin"
+W10_BOOT="${W10_DIR}/mock-carrier"
+mkdir -p "$W10_DEV" "${W10_SYS}/sda/device" "${W10_SYS}/sdb/device" "$W10_BIN"
+printf '499744768\n' > "${W10_SYS}/sda/size"
+printf '1\n' > "${W10_SYS}/sda/removable"
+printf '0\n' > "${W10_SYS}/sda/ro"
+printf 'Ultra HS-COMBO\n' > "${W10_SYS}/sda/device/model"
+printf '0\n' > "${W10_SYS}/sdb/size"
+printf '1\n' > "${W10_SYS}/sdb/removable"
+printf '0\n' > "${W10_SYS}/sdb/ro"
+printf 'Empty Reader\n' > "${W10_SYS}/sdb/device/model"
+# Unformatted 256 GB SD card image (raw non-FAT/non-ext4 bytes) + empty reader node
+python3 - "$W10_DEV" << 'PYEOF'
+import os, sys
+d = sys.argv[1]
+with open(os.path.join(d, "sda"), "wb") as f:
+    f.write(b"\x00" * 2048)
+with open(os.path.join(d, "sdb"), "wb") as f:
+    f.write(b"\x00" * 2048)
+PYEOF
+printf 'stock' > "$W10_STOCK"
+printf '#!/bin/sh\nexit 0\n' > "$W10_BOOT"
+chmod +x "$W10_BOOT"
+REAL_DD=$(command -v dd)
+cat > "${W10_BIN}/dd" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$W10_DD_LOG"
+exec "$REAL_DD" "\$@"
+EOF
+chmod +x "${W10_BIN}/dd"
+: > "$W10_DD_LOG"
+: > "$W10_SEEN_DISC"
+: > "$W10_SEEN_ESC"
+
+# Poll #1 on discover_storage_partitions + scan_usb_boot_stock_escape
+PATH="${W10_BIN}:${PATH}" MZD_USB_ESCAPE_ALLOW_REGULAR=1 sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    discover_storage_partitions '${W10_DEV}' '${W10_SEEN_DISC}' '${W10_SYS}'
+    scan_usb_boot_stock_escape '${W10_DEV}' '${W10_DIR}/esc-mnt' '${W10_STOCK}' '${W10_BOOT}' '${W10_SEEN_ESC}' '${W10_SYS}' || true
+"
+W10_DD_P1=$(wc -l < "$W10_DD_LOG" | tr -d ' \t\r\n')
+W10_DD_SDB=$(grep -c 'sdb' "$W10_DD_LOG" || true)
+
+# Polls #2..#5 -> MUST emit ZERO additional dd invocations on sda or sdb!
+PATH="${W10_BIN}:${PATH}" MZD_USB_ESCAPE_ALLOW_REGULAR=1 sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    for _p in 2 3 4 5; do
+        discover_storage_partitions '${W10_DEV}' '${W10_SEEN_DISC}' '${W10_SYS}'
+        scan_usb_boot_stock_escape '${W10_DEV}' '${W10_DIR}/esc-mnt' '${W10_STOCK}' '${W10_BOOT}' '${W10_SEEN_ESC}' '${W10_SYS}' || true
+    done
+"
+W10_DD_P5=$(wc -l < "$W10_DD_LOG" | tr -d ' \t\r\n')
+
+# Hot-swap sda: change size 499744768 -> 62521344 and write FAT32 MUSIC header -> Poll #6 MUST detect it!
+printf '62521344\n' > "${W10_SYS}/sda/size"
+python3 - "${W10_DEV}/sda" << 'PYEOF'
+import sys
+b = bytearray(1024)
+b[82:87] = b"FAT32"
+b[71:82] = b"MUSIC      "
+b[510:512] = b"\x55\xaa"
+with open(sys.argv[1], "wb") as f:
+    f.write(b)
+PYEOF
+W10_SWAP_OUT=$(PATH="${W10_BIN}:${PATH}" MZD_CMUBOOT_PROBE_CMD="${TMP_ROOT}/mock-cmuboot-probe-neg.sh" sh -c "
+    . '${INIT_DIR}/lib-runtime.sh'
+    discover_storage_partitions '${W10_DEV}' '${W10_SEEN_DISC}' '${W10_SYS}'
+    printf '%s|%s\n' \"\${MZD_USB_MEDIA_DEV:-none}\" \"\${MZD_USB_MEDIA_FSTYPE:-none}\"
+")
+
+# Dormant drive-diag.sh --auto-scan with mock unformatted 256 GB sda + empty sdb (0 dd after Poll #1!)
+W10_DIAG_DEV="${W10_DIR}/diag-dev"
+W10_DIAG_SYS="${W10_DIR}/diag-sys"
+W10_DIAG_DD_LOG="${W10_DIR}/diag-dd.log"
+W10_DIAG_SPY_LOG="${W10_DIR}/diag-spy.log"
+mkdir -p "$W10_DIAG_DEV" "${W10_DIAG_SYS}/sda/device" "${W10_DIAG_SYS}/sdb/device" "${W10_DIR}/diag-logs" "${W10_DIR}/diag-run" "${W10_DIR}/diag-bin"
+printf '499744768\n' > "${W10_DIAG_SYS}/sda/size"
+printf '1\n' > "${W10_DIAG_SYS}/sda/removable"
+printf '0\n' > "${W10_DIAG_SYS}/sda/ro"
+printf 'Ultra HS-COMBO\n' > "${W10_DIAG_SYS}/sda/device/model"
+printf '0\n' > "${W10_DIAG_SYS}/sdb/size"
+printf '1\n' > "${W10_DIAG_SYS}/sdb/removable"
+printf '0\n' > "${W10_DIAG_SYS}/sdb/ro"
+python3 - "$W10_DIAG_DEV" << 'PYEOF'
+import os, sys
+for n in ("sda", "sdb"):
+    with open(os.path.join(sys.argv[1], n), "wb") as f:
+        f.write(b"\x00" * 2048)
+PYEOF
+: > "$W10_DIAG_DD_LOG"
+: > "$W10_DIAG_SPY_LOG"
+cat > "${W10_DIR}/diag-bin/dd" << EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$W10_DIAG_DD_LOG"
+exec "$REAL_DD" "\$@"
+EOF
+cat > "${W10_DIR}/diag-bin/spy" << EOF
+#!/bin/sh
+printf '%s\n' "\$0 \$*" >> "$W10_DIAG_SPY_LOG"
+exit 0
+EOF
+chmod +x "${W10_DIR}/diag-bin/dd" "${W10_DIR}/diag-bin/spy"
+PATH="${W10_DIR}/diag-bin:${PATH}" \
+MZD_DIAG_TEST_ALLOW_REGULAR_DEV=1 \
+MZD_DIAG_DEV_DIR="$W10_DIAG_DEV" \
+MZD_DIAG_SYS_BLOCK_DIR="$W10_DIAG_SYS" \
+MZD_DIAG_STAGE_DIR="${W10_DIR}/diag-stage" \
+MZD_DIAG_ADV_LOG="${W10_DIR}/diag-adv.log" \
+MZD_DIAG_HEAVY_CAM="${W10_DIR}/diag-hcam.txt" \
+MZD_DIAG_HEAVY_HW="${W10_DIR}/diag-hhw.txt" \
+MZD_DIAG_TELEM_LOG="${W10_DIR}/diag-telem.jsonl" \
+MZD_DIAG_LOG_SRC_DIR="${W10_DIR}/diag-logs" \
+MZD_DIAG_RUN_DIR="${W10_DIR}/diag-run" \
+MZD_DIAG_IW_CMD="${W10_DIR}/diag-bin/spy" \
+MZD_DIAG_BTCTL_CMD="${W10_DIR}/diag-bin/spy" \
+MZD_DIAG_I2CDUMP_CMD="${W10_DIR}/diag-bin/spy" \
+MZD_DIAG_CODEC_I2CDUMP_CMD="${W10_DIR}/diag-bin/spy" \
+MZD_DIAG_DORMANT_POLL_US=50000 \
+    sh "${INIT_DIR}/drive-diag.sh" --auto-scan >"${W10_DIR}/diag-auto.log" 2>&1 &
+W10_DIAG_PID=$!
+sleep 0.12
+W10_DIAG_DD_T1=$(wc -l < "$W10_DIAG_DD_LOG" | tr -d ' \t\r\n')
+sleep 0.25
+W10_DIAG_DD_T2=$(wc -l < "$W10_DIAG_DD_LOG" | tr -d ' \t\r\n')
+W10_DIAG_DD_SDB=$(grep -c 'sdb' "$W10_DIAG_DD_LOG" || true)
+kill -TERM "$W10_DIAG_PID" 2>/dev/null || true
+wait "$W10_DIAG_PID" 2>/dev/null || true
+W10_DIAG_SPY_CNT=$(wc -l < "$W10_DIAG_SPY_LOG" | tr -d ' \t\r\n')
+
+if [ "${W10_DD_P1:-0}" -gt 0 ] \
+    && [ "${W10_DD_SDB:-1}" -eq 0 ] \
+    && [ "${W10_DD_P5:-1}" -eq "${W10_DD_P1:-0}" ] \
+    && [ "$W10_SWAP_OUT" = "${W10_DEV}/sda|vfat" ] \
+    && [ "${W10_DIAG_DD_T1:-0}" -gt 0 ] \
+    && [ "${W10_DIAG_DD_T2:-1}" -eq "${W10_DIAG_DD_T1:-0}" ] \
+    && [ "${W10_DIAG_DD_SDB:-1}" -eq 0 ] \
+    && [ "${W10_DIAG_SPY_CNT:-1}" -eq 0 ]; then
+    pass "Wave 10 fork-storm killer (21j-1): (dev,size) caching + size==0 skip stop repeated dd on unformatted 256 GB sda across discover/escape/drive-diag and re-probe immediately on size hot-swap"
+else
+    fail "Wave 10 fork-storm killer (21j-1): failed (p1=${W10_DD_P1} p5=${W10_DD_P5} sdb=${W10_DD_SDB} swap='${W10_SWAP_OUT}' diag_t1=${W10_DIAG_DD_T1} diag_t2=${W10_DIAG_DD_T2} diag_sdb=${W10_DIAG_DD_SDB} spy=${W10_DIAG_SPY_CNT})"
+fi
+
+# 21j-2 (Wave 10): `/run/mzd/guest-warmed` startup butter gate:
+#   - releases immediately on regular `guest-warmed` stamp (well below 600 ms cap)
+#   - rejects symlinked `guest-warmed` and hits cap loudly (`reason=guest_warm_timeout`)
+#   - preempts within <= 25 ms on `reverse-early` mid-warm (`reason=reverse_during_reveal`)
+#   - 0 ms warm wait on `healthy`-only guests & cold `reverse-early`
+W10_GATE="${W10_DIR}/warm-gate"
+mkdir -p "$W10_GATE"
+: > "${W10_GATE}/guest-ready"
+: > "${W10_GATE}/healthy"
+printf 'ok\n' > "${W10_GATE}/sym-target"
+ln -s "${W10_GATE}/sym-target" "${W10_GATE}/sym-warmed"
+# (a) Immediate stamp after 50 ms during a 600 ms cap -> reason=guest_warmed with hold < 400 ms!
+( sleep 0.05; : > "${W10_GATE}/guest-warmed" ) &
+W10_W_PID=$!
+W10_W_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W10_GATE}/guest-ready' '${W10_GATE}/none' '${W10_GATE}/rev' 2 600000 '${W10_GATE}/guest-warmed'" 2>&1)
+W10_W_RC=$?
+wait "$W10_W_PID" 2>/dev/null || true
+W10_W_MS=$(printf '%s\n' "$W10_W_OUT" | sed -n 's/.*reveal_hold_ms=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+# (b) Symlinked guest-warmed rejected -> hits bounded cap loudly (`reason=guest_warm_timeout`)
+W10_CAP_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W10_GATE}/guest-ready' '${W10_GATE}/none' '${W10_GATE}/rev' 2 100000 '${W10_GATE}/sym-warmed'" 2>&1)
+W10_CAP_RC=$?
+# (c) Reverse preemption mid-warm (50 ms during 600 ms cap) -> reason=reverse_during_reveal
+( sleep 0.05; : > "${W10_GATE}/rev-warm" ) &
+W10_RW_PID=$!
+W10_RW_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W10_GATE}/guest-ready' '${W10_GATE}/none' '${W10_GATE}/rev-warm' 2 600000 '${W10_GATE}/never-warmed'" 2>&1)
+W10_RW_RC=$?
+wait "$W10_RW_PID" 2>/dev/null || true
+# (d) healthy-only guest (no guest-ready) -> 0 ms warm wait!
+W10_H_OUT=$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; wait_for_guest_first_frame '${W10_GATE}/no-ready' '${W10_GATE}/healthy' '${W10_GATE}/rev' 2 600000 '${W10_GATE}/never-warmed'" 2>&1)
+W10_H_RC=$?
+
+if [ "$W10_W_RC" -eq 0 ] \
+    && printf '%s\n' "$W10_W_OUT" | grep -Fq 'reason=guest_warmed ' \
+    && [ -n "$W10_W_MS" ] && [ "$W10_W_MS" -lt 400 ] \
+    && [ "$W10_CAP_RC" -eq 0 ] \
+    && printf '%s\n' "$W10_CAP_OUT" | grep -Fq 'reason=guest_warm_timeout wait_ms=0 reveal_hold_ms=100' \
+    && [ "$W10_RW_RC" -eq 0 ] \
+    && printf '%s\n' "$W10_RW_OUT" | grep -Fq 'reason=reverse_during_reveal' \
+    && [ "$W10_H_RC" -eq 0 ] \
+    && printf '%s\n' "$W10_H_OUT" | grep -Fq 'reason=healthy wait_ms=0 reveal_hold_ms=0'; then
+    pass "Wave 10 guest-warmed gate (21j-2): releases immediately on regular guest-warmed (hold=${W10_W_MS} ms), rejects symlinks & bounds cap loudly, preempts on Reverse <= 25 ms, and skips wait for healthy-only guests"
+else
+    fail "Wave 10 guest-warmed gate (21j-2): failed (w='${W10_W_OUT}' ms='${W10_W_MS}' cap='${W10_CAP_OUT}' rw='${W10_RW_OUT}' h='${W10_H_OUT}')"
+fi
+
+# 21j-3 (Wave 10): Step 5a relaxed 500 ms Path A cadence, `renice_self_low_prio` subshell safety
+# (refuses PID 1), and Step 5g normal-priority isolation!
+W10_RENICE_RC=0
+sh -c ". '${INIT_DIR}/lib-runtime.sh'; ( renice_self_low_prio; exit 0 )" >/dev/null 2>&1 || W10_RENICE_RC=$?
+if [ "$W10_RENICE_RC" -eq 0 ] \
+    && grep -Fq 'renice_self_low_prio' "${INIT_DIR}/init" \
+    && grep -Fq 's5a_max=10' "${INIT_DIR}/init" \
+    && grep -Fq 's5a_sleep_us=500000' "${INIT_DIR}/init" \
+    && grep -Fq "''|1|*[!0-9]*) return 0 ;;" "${INIT_DIR}/lib-runtime.sh"; then
+    pass "Wave 10 Step 5a low-prio & cadence (21j-3): Path A uses 10x500ms relaxed poll, renice_self_low_prio isolates Step 5a..5f-2 without touching PID 1 or Step 5g"
+else
+    fail "Wave 10 Step 5a low-prio & cadence (21j-3): failed (rc=${W10_RENICE_RC})"
 fi
 
 # 21i: Wave 9A single-source MIN_SAFE_BATTERY_MV = 11_000 parity across protocol, C ABI header,
