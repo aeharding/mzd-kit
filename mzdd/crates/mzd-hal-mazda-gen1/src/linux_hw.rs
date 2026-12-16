@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Zero-allocation Linux hardware workers for Mazda Connect Gen-1:
 //! - [`LinuxReverseGpio`]: pre-opened `GPIO43` (`DI_VIP_SHIFTR`) `pread` poller (0 heap allocs/tick)
+//! - [`LinuxAccGpio`]: pre-opened `GPIO106` (`DI_ACC_SENSE`, active-low) `pread` edge poller
 //! - [`AsyncAlsaWorker`]: non-blocking coalescing TI TLV320AIC310x card 0 ALSA worker
 //! - [`Rs485RdsPort`]: receive-only UART5 (`/dev/ttymxc4`, 500 kbps 8N1) + `GPIO102` RS-485 RDS port
 
 use crate::sdlp::{decode_sdlp_payload, SdlpDecoder, SdlpMessage, SdlpStats};
 use crate::vip::{
     linux::{open_gpio_input_file, pread_gpio_bool},
-    HW_REVERSE_GPIO, HW_RS485_BUF_EN_GPIO,
+    HW_ACC_SENSE_GPIO, HW_REVERSE_GPIO, HW_RS485_BUF_EN_GPIO,
 };
 use mzd_protocol::{TimeObservation, TimeSource};
 use mzdd_core::audio::{volume_to_tlv320_pcm, AudioHwTarget};
+use mzdd_core::power::AccGpioDebouncer;
 use mzdd_core::rds::RdsRawGroup;
 use mzdd_core::reverse::GpioFaultFilter;
 use mzdd_core::time::civil_to_utc_ms;
@@ -136,6 +138,96 @@ impl LinuxReverseGpio {
             self.file = None;
         }
         self.filter.sample(reading)
+    }
+}
+
+/// Retry reopening an unavailable `GPIO106` sysfs node every `100` `5 ms` ticks (`500 ms`) so
+/// non-Mazda / faulted hosts incur zero per-tick path allocations while still recovering loudly.
+const ACC_GPIO_REOPEN_TICKS: u8 = 100;
+
+/// Pre-opened FD `GPIO106` (`DI_ACC_SENSE`, active-low) edge poller using 1-syscall `pread`
+/// (`0` heap allocs/tick in steady state; 3-sample / `15 ms` glitch debounce).
+pub struct LinuxAccGpio {
+    gpio: u32,
+    file: Option<File>,
+    reopen_countdown: u8,
+    debouncer: AccGpioDebouncer,
+}
+
+impl LinuxAccGpio {
+    /// Open Mazda Gen-1 `GPIO106` (`DI_ACC_SENSE`), seeding the debouncer with the synchronous
+    /// boot-time `init_acc_on` reading so any `OFF -> ON` flip during worker startup is caught
+    /// cleanly as an edge on the first `15 ms` of polling.
+    pub fn open_default(init_acc_on: bool) -> Self {
+        Self::open(HW_ACC_SENSE_GPIO, init_acc_on)
+    }
+
+    pub fn open(gpio: u32, init_acc_on: bool) -> Self {
+        let file = open_gpio_input_file(gpio);
+        if file.is_none() {
+            eprintln!("mzd-rev-gpio: failed to open /sys/class/gpio/gpio{gpio}/value (will retry)");
+        }
+        Self {
+            gpio,
+            reopen_countdown: if file.is_some() {
+                0
+            } else {
+                ACC_GPIO_REOPEN_TICKS
+            },
+            file,
+            debouncer: AccGpioDebouncer::new(init_acc_on),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_file(gpio: u32, file: File, init_acc_on: bool) -> Self {
+        Self {
+            gpio,
+            file: Some(file),
+            reopen_countdown: 0,
+            debouncer: AccGpioDebouncer::new(init_acc_on),
+        }
+    }
+
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
+    #[inline]
+    pub fn confirmed_acc_on(&self) -> bool {
+        self.debouncer.confirmed_acc_on()
+    }
+
+    /// Poll `GPIO106` via `pread` and return `Some(acc_on)` strictly on a debounced edge.
+    #[inline]
+    pub fn poll_edge(&mut self) -> Option<bool> {
+        if self.file.is_none() {
+            if self.reopen_countdown > 0 {
+                self.reopen_countdown -= 1;
+                return self.debouncer.sample_raw_high(Err(()));
+            }
+            self.file = open_gpio_input_file(self.gpio);
+            if self.file.is_some() {
+                eprintln!(
+                    "mzd-rev-gpio: recovered /sys/class/gpio/gpio{}/value",
+                    self.gpio
+                );
+            } else {
+                self.reopen_countdown = ACC_GPIO_REOPEN_TICKS;
+            }
+        }
+        let reading = self
+            .file
+            .as_ref()
+            .and_then(|f| pread_gpio_bool(f.as_raw_fd()))
+            .ok_or(());
+        if reading.is_err() && self.file.is_some() {
+            eprintln!("mzd-rev-gpio: pread failed on gpio{}; reopening", self.gpio);
+            self.file = None;
+            self.reopen_countdown = ACC_GPIO_REOPEN_TICKS;
+        }
+        self.debouncer.sample_raw_high(reading)
     }
 }
 
@@ -801,6 +893,38 @@ mod tests {
         let mut dev = AlsaControlDevice::open(&regular).expect("open regular");
         assert!(dev.set_line_mute(true).is_err());
         assert!(dev.set_pcm_volume(100).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_acc_gpio_pread_inverts_active_low_and_debounces_edges() {
+        let dir = std::env::temp_dir().join(format!("mzd-acc-gpio-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let val_path = dir.join("value");
+        // Start in Door-Open Pre-Wake: raw sysfs "1\n" => ACC OFF (false).
+        fs::write(&val_path, b"1\n").unwrap();
+        let f = File::open(&val_path).unwrap();
+        let mut acc = LinuxAccGpio::from_file(HW_ACC_SENSE_GPIO, f, false);
+        assert!(acc.is_open());
+        assert!(!acc.confirmed_acc_on());
+
+        // Steady raw "1\n" emits no edges.
+        for _ in 0..5 {
+            assert_eq!(acc.poll_edge(), None);
+        }
+
+        // Flip raw "0\n" (ACC ON): first 2 polls debounce, 3rd emits Some(true).
+        fs::write(&val_path, b"0\n").unwrap();
+        assert_eq!(acc.poll_edge(), None);
+        assert_eq!(acc.poll_edge(), None);
+        assert_eq!(acc.poll_edge(), Some(true));
+        assert!(acc.confirmed_acc_on());
+        // Steady raw "0\n" emits zero further edges (bench CMU / driving).
+        for _ in 0..5 {
+            assert_eq!(acc.poll_edge(), None);
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

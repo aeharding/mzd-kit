@@ -34,6 +34,7 @@ pub(crate) struct LvdsSyncState {
     has_modeset: bool,
     pending_wake: bool,
     last_pwm: Option<u16>,
+    in_sleep_mode: bool,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -42,21 +43,36 @@ pub(crate) enum LvdsSyncAction {
     None,
     ColdWakeAndSetBrightness(u16),
     SetBrightness(u16),
+    SleepDark,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl LvdsSyncState {
-    pub(crate) fn next_action(&mut self, target_pwm: u16, wake_gen: u32) -> LvdsSyncAction {
+    pub(crate) fn next_action(
+        &mut self,
+        target_pwm: u16,
+        wake_gen: u32,
+        stealth_dark: bool,
+    ) -> LvdsSyncAction {
         if wake_gen != self.seen_wake_gen {
             self.seen_wake_gen = wake_gen;
             self.has_modeset = true;
             self.pending_wake = true;
+            self.in_sleep_mode = false;
         }
         if !self.has_modeset {
             return LvdsSyncAction::None;
         }
-        if target_pwm > 0 && (self.pending_wake || self.last_pwm.unwrap_or(0) == 0) {
+        if target_pwm > 0
+            && (self.pending_wake || self.in_sleep_mode || self.last_pwm.unwrap_or(0) == 0)
+        {
             return LvdsSyncAction::ColdWakeAndSetBrightness(target_pwm);
+        }
+        if target_pwm == 0 && stealth_dark {
+            if !self.in_sleep_mode {
+                return LvdsSyncAction::SleepDark;
+            }
+            return LvdsSyncAction::None;
         }
         if self.last_pwm != Some(target_pwm) && (target_pwm > 0 || self.last_pwm.is_some()) {
             return LvdsSyncAction::SetBrightness(target_pwm);
@@ -66,16 +82,26 @@ impl LvdsSyncState {
 
     pub(crate) fn record_brightness_applied(&mut self, pwm: u16) {
         self.last_pwm = Some(pwm);
+        self.in_sleep_mode = false;
         if pwm > 0 {
             self.pending_wake = false;
         }
+    }
+
+    pub(crate) fn record_sleep_applied(&mut self) {
+        self.last_pwm = Some(0);
+        self.in_sleep_mode = true;
+        // Keep `pending_wake = true` so exiting SleepDark MUST run `ColdWakeAndSetBrightness`.
+        self.pending_wake = true;
     }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) struct LinuxWorkerArgs {
     pub(crate) dual_rev: Arc<DualSourceReverse>,
+    pub(crate) init_acc: bool,
     pub(crate) desired_pwm: Arc<AtomicU16>,
+    pub(crate) stealth_dark: Arc<AtomicBool>,
     pub(crate) lvds_wake_gen: Arc<AtomicU32>,
     pub(crate) inbox: Arc<PriorityHwInbox>,
     pub(crate) vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>>,
@@ -91,7 +117,9 @@ pub(crate) struct LinuxWorkerArgs {
 pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::JoinHandle<()>> {
     let LinuxWorkerArgs {
         dual_rev,
+        init_acc,
         desired_pwm,
+        stealth_dark,
         lvds_wake_gen,
         inbox,
         vip_tx_queue,
@@ -102,7 +130,9 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
         stop,
         wake,
     } = args;
-    use mzd_hal_mazda_gen1::linux_hw::{LinuxReverseGpio, Rs485RdsPort, UART5_RDS_DEV};
+    use mzd_hal_mazda_gen1::linux_hw::{
+        LinuxAccGpio, LinuxReverseGpio, Rs485RdsPort, UART5_RDS_DEV,
+    };
     use mzd_hal_mazda_gen1::lvds_uart::{linux::LvdsUart, LvdsTouchTracker, LVDS_UART_DEV};
     use mzd_hal_mazda_gen1::vip::{
         linux::{VipSpiBus, WdiKicker},
@@ -116,7 +146,7 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
 
     let mut handles = Vec::with_capacity(5);
 
-    // 1. GPIO43 Reverse 5 ms pre-opened FD `pread` poller (0 heap allocs/tick!)
+    // 1. GPIO43 Reverse + GPIO106 ACC_Sense 5 ms pre-opened FD `pread` poller (0 heap allocs/tick!)
     {
         let stop_bg = Arc::clone(&stop);
         let inbox_bg = Arc::clone(&inbox);
@@ -133,6 +163,15 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
                         "GPIO43 open failed at startup (retrying)".to_owned(),
                     );
                 }
+                let mut acc_gpio = LinuxAccGpio::open_default(init_acc);
+                if !acc_gpio.is_open() {
+                    push_hw_fault(
+                        &inbox_bg,
+                        &wake_bg,
+                        "power",
+                        "GPIO106 open failed at startup (retrying)".to_owned(),
+                    );
+                }
                 let mut last = dual_rev.is_gpio_reverse();
                 while !stop_bg.load(Ordering::Relaxed) {
                     let cur = gpio.poll();
@@ -140,6 +179,9 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
                         last = cur;
                         let _ = dual_rev.set_gpio(cur);
                         push_hw_event(&inbox_bg, &wake_bg, HwEvent::Gpio43Reverse(cur));
+                    }
+                    if let Some(acc_on) = acc_gpio.poll_edge() {
+                        push_hw_event(&inbox_bg, &wake_bg, HwEvent::Gpio106Acc(acc_on));
                     }
                     thread::sleep(Duration::from_millis(GPIO43_POLL_INTERVAL_MS));
                 }
@@ -341,11 +383,13 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
                 let started = Instant::now();
                 while !stop_bg.load(Ordering::Relaxed) {
                     lvds.wait_next_poll_slot();
-                    // Load `lvds_wake_gen` FIRST (Acquire) then `desired_pwm` (Acquire) to pair
-                    // with reactor `desired_pwm.store(Release)` -> `lvds_wake_gen.fetch_add(Release)`.
+                    // Load `lvds_wake_gen` FIRST (Acquire), then `desired_pwm` and `stealth_dark`
+                    // (Acquire) to pair with reactor `stealth_dark.store(Release)` +
+                    // `desired_pwm.store(Release)` -> `lvds_wake_gen.fetch_add(Release)`.
                     let gen = lvds_wake_gen.load(Ordering::Acquire);
                     let cur = desired_pwm.load(Ordering::Acquire);
-                    match sync.next_action(cur, gen) {
+                    let is_stealth = stealth_dark.load(Ordering::Acquire);
+                    match sync.next_action(cur, gen, is_stealth) {
                         LvdsSyncAction::None => {}
                         LvdsSyncAction::ColdWakeAndSetBrightness(pwm) => {
                             lvds.send_cold_wake();
@@ -372,11 +416,29 @@ pub(crate) fn spawn_linux_workers(args: LinuxWorkerArgs) -> Vec<std::thread::Joi
                                 }
                             }
                         },
+                        LvdsSyncAction::SleepDark => match lvds.send_sleep_mode() {
+                            Ok(()) => sync.record_sleep_applied(),
+                            Err(e) => {
+                                pwm_err_count = pwm_err_count.saturating_add(1);
+                                if should_log_drop(pwm_err_count) {
+                                    eprintln!(
+                                        "mzdd: LVDS send_sleep_mode() failed (count={pwm_err_count}): {e}"
+                                    );
+                                }
+                            }
+                        },
                     }
                     let ts_ms = started.elapsed().as_millis() as u32;
-                    let transitions = match lvds.poll_touch_frame(ts_ms, &mut raw_seq) {
-                        Some(batch) => touch_tracker.process_frame(&batch, ts_ms, &mut seq),
-                        None => touch_tracker.poll_timeout_release(ts_ms, &mut seq),
+                    // Skip 100 Hz touch polling strictly while stealth-dark with backlight OFF
+                    // (manual Screen Off while driving keeps `is_stealth == false` so touch-to-wake
+                    // continues working at 100 Hz!).
+                    let transitions = if is_stealth && cur == 0 {
+                        touch_tracker.poll_timeout_release(ts_ms, &mut seq)
+                    } else {
+                        match lvds.poll_touch_frame(ts_ms, &mut raw_seq) {
+                            Some(batch) => touch_tracker.process_frame(&batch, ts_ms, &mut seq),
+                            None => touch_tracker.poll_timeout_release(ts_ms, &mut seq),
+                        }
                     };
                     for &ev in transitions.as_slice() {
                         push_hw_event(&inbox_bg, &wake_bg, HwEvent::LvdsTouch(ev));
@@ -490,30 +552,34 @@ mod tests {
         let mut sync = LvdsSyncState::default();
 
         // Pre-modeset (wake_gen == 0): stay silent even if target_pwm is non-zero.
-        assert_eq!(sync.next_action(0, 0), LvdsSyncAction::None);
-        assert_eq!(sync.next_action(5_000, 0), LvdsSyncAction::None);
+        assert_eq!(sync.next_action(0, 0, false), LvdsSyncAction::None);
+        assert_eq!(sync.next_action(5_000, 0, false), LvdsSyncAction::None);
 
         // Post-DRM modeset (CmdGuestReady or DRM_FAILOVER SETCRTC bumps wake_gen 0 -> 1):
         // must trigger ColdWakeAndSetBrightness(5000)!
         assert_eq!(
-            sync.next_action(5_000, 1),
+            sync.next_action(5_000, 1, false),
             LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
         );
         sync.record_brightness_applied(5_000);
 
         // Steady state sends nothing; subsequent brightness change sends SetBrightness only.
-        assert_eq!(sync.next_action(5_000, 1), LvdsSyncAction::None);
+        assert_eq!(sync.next_action(5_000, 1, false), LvdsSyncAction::None);
         assert_eq!(
-            sync.next_action(7_500, 1),
+            sync.next_action(7_500, 1, false),
             LvdsSyncAction::SetBrightness(7_500)
         );
         sync.record_brightness_applied(7_500);
 
-        // Screen off -> back on forces ColdWakeAndSetBrightness again.
-        assert_eq!(sync.next_action(0, 1), LvdsSyncAction::SetBrightness(0));
+        // Manual Screen Off (stealth_dark=false) MUST use SetBrightness(0) (NOT SleepDark) so
+        // touch-to-wake stays active, then back on forces ColdWakeAndSetBrightness again.
+        assert_eq!(
+            sync.next_action(0, 1, false),
+            LvdsSyncAction::SetBrightness(0)
+        );
         sync.record_brightness_applied(0);
         assert_eq!(
-            sync.next_action(5_000, 1),
+            sync.next_action(5_000, 1, false),
             LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
         );
         sync.record_brightness_applied(5_000);
@@ -521,19 +587,36 @@ mod tests {
         // Guest restart / DRM failover bumping wake_gen 1 -> 2 forces ColdWakeAndSetBrightness
         // even when target_pwm is unchanged (5000 == last_pwm)!
         assert_eq!(
-            sync.next_action(5_000, 2),
+            sync.next_action(5_000, 2, false),
             LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
         );
         sync.record_brightness_applied(5_000);
-        assert_eq!(sync.next_action(5_000, 2), LvdsSyncAction::None);
+        assert_eq!(sync.next_action(5_000, 2, false), LvdsSyncAction::None);
 
-        // Stealth pre-wake: wake_gen bumps while target_pwm == 0 -> stays dark, then wakes
-        // with ColdWakeAndSetBrightness the moment ACC turns ON (target_pwm > 0)!
+        // Door-Open Stealth Pre-Wake lifecycle:
+        // 1. Pre-modeset (wake_gen == 0): stays silent (no UART1 traffic before pixel-clock lock).
         let mut stealth = LvdsSyncState::default();
-        assert_eq!(stealth.next_action(0, 1), LvdsSyncAction::None);
+        assert_eq!(stealth.next_action(0, 0, true), LvdsSyncAction::None);
+        // 2. Post-modeset with stealth_dark=true, target_pwm=0 -> SleepDark (mode 6) once!
+        assert_eq!(stealth.next_action(0, 1, true), LvdsSyncAction::SleepDark);
+        stealth.record_sleep_applied();
+        assert_eq!(stealth.next_action(0, 1, true), LvdsSyncAction::None);
+        // 3. FMVSS 111 Reverse mid-Pre-Wake (stealth_dark=true, target_pwm>=2500) snaps bright!
         assert_eq!(
-            stealth.next_action(5_000, 1),
+            stealth.next_action(5_000, 1, true),
             LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
         );
+        stealth.record_brightness_applied(5_000);
+        // 4. Reverse exit while still stealth-dark returns cleanly to SleepDark (mode 6).
+        assert_eq!(stealth.next_action(0, 1, true), LvdsSyncAction::SleepDark);
+        stealth.record_sleep_applied();
+        assert_eq!(stealth.next_action(0, 1, true), LvdsSyncAction::None);
+        // 5. ACC OFF -> ON wakes with ColdWakeAndSetBrightness (mode 18) immediately!
+        assert_eq!(
+            stealth.next_action(5_000, 2, false),
+            LvdsSyncAction::ColdWakeAndSetBrightness(5_000)
+        );
+        stealth.record_brightness_applied(5_000);
+        assert_eq!(stealth.next_action(5_000, 2, false), LvdsSyncAction::None);
     }
 }

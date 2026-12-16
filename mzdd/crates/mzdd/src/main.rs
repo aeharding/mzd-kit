@@ -32,7 +32,9 @@ use mzd_hal_mazda_gen1::vip_capture::{
     VipCaptureConfig, VipUnthrottledFilter, DEFAULT_VIP_CAPTURE_MAX_BYTES,
     DEFAULT_VIP_CAPTURE_THROTTLE_MS,
 };
-use mzd_protocol::{runtime_dir, GuestStorageBacking, VehicleRegion, CAM_SHM_FILE, ENV_GUEST_DIR};
+use mzd_protocol::{
+    runtime_dir, GuestStorageBacking, VehicleRegion, CAM_SHM_FILE, ENV_GUEST_DIR, MAX_POWER_HOLD_MS,
+};
 use mzdd_core::engine::{BootPromptOutcome, DrmFailoverMode, EngineConfig, MzdCoreEngine};
 use mzdd_core::power::{
     verify_stock_backup, PowerConfig, DEFAULT_STOCK_BACKUP_PATH, PREWAKE_DEFAULT_HOLD_MS,
@@ -170,10 +172,62 @@ struct CliArgs {
     prefs_file: PathBuf,
     bose_amp: bool,
     prewake: bool,
+    prewake_timeout_ms: u64,
     region: VehicleRegion,
     stock_backup: PathBuf,
     vip_capture: Option<VipCaptureConfig>,
     bt_adapter_name: String,
+}
+
+fn parse_clamped_prewake_timeout_ms(source: &str, raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<u64>() {
+        Ok(ms) if ms > 0 => {
+            let max_ms = u64::from(MAX_POWER_HOLD_MS);
+            if ms > max_ms {
+                eprintln!("mzdd: clamping {source}={ms} ms to MAX_POWER_HOLD_MS={max_ms} ms");
+                Some(max_ms)
+            } else {
+                Some(ms)
+            }
+        }
+        _ => {
+            eprintln!(
+                "mzdd: ignoring invalid {source}='{raw}' (expected positive ms; keeping {PREWAKE_DEFAULT_HOLD_MS} ms)"
+            );
+            None
+        }
+    }
+}
+
+/// Resolve `(prewake_enabled, prewake_timeout_ms)` from env vars and CLI overrides.
+///
+/// Door-Open Stealth Pre-Wake defaults ON (`45_000 ms`, strictly inside `50_000 ms` `MAX_POWER_HOLD_MS`
+/// & Mazda Gen-1's `53 s` VIP power-cut ceiling) so cars with `GPIO106 == 1` (`ACC OFF`) warm up
+/// silently in the dark, while `init_acc_on == true` boots (normal key-on & bench CMUs) stay
+/// completely unaffected (`prewake_boot == false`).
+fn resolve_prewake_config(
+    env_enable: Option<&str>,
+    env_timeout: Option<&str>,
+    cli_enable_override: Option<bool>,
+    cli_timeout_override: Option<&str>,
+) -> (bool, u64) {
+    let mut enabled = env_enable.map(|v| v.trim() != "0").unwrap_or(true);
+    if let Some(ov) = cli_enable_override {
+        enabled = ov;
+    }
+    let mut timeout_ms = PREWAKE_DEFAULT_HOLD_MS;
+    if let Some(raw) = env_timeout.filter(|v| !v.trim().is_empty()) {
+        if let Some(ms) = parse_clamped_prewake_timeout_ms("MZD_PREWAKE_TIMEOUT_MS", raw) {
+            timeout_ms = ms;
+        }
+    }
+    if let Some(raw) = cli_timeout_override.filter(|v| !v.trim().is_empty()) {
+        if let Some(ms) = parse_clamped_prewake_timeout_ms("--prewake-timeout-ms", raw) {
+            timeout_ms = ms;
+        }
+    }
+    (enabled, timeout_ms)
 }
 
 fn build_vip_capture_config(
@@ -249,9 +303,14 @@ fn parse_args() -> CliArgs {
     let mut bose_amp = std::env::var("MZD_BOSE_AMP")
         .map(|v| v != "0")
         .unwrap_or(true);
-    let mut prewake = std::env::var("MZD_ENABLE_PREWAKE")
-        .map(|v| v == "1")
-        .unwrap_or(false);
+    let env_prewake = std::env::var("MZD_ENABLE_PREWAKE")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let env_prewake_timeout = std::env::var("MZD_PREWAKE_TIMEOUT_MS")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let mut cli_prewake_override: Option<bool> = None;
+    let mut cli_prewake_timeout: Option<String> = None;
     let mut region = std::env::var("MZD_REGION")
         .map(|v| parse_region_str(&v))
         .unwrap_or(VehicleRegion::Unknown);
@@ -290,7 +349,13 @@ fn parse_args() -> CliArgs {
             }
             "--bose" => bose_amp = true,
             "--standard" => bose_amp = false,
-            "--enable-prewake" => prewake = true,
+            "--enable-prewake" => cli_prewake_override = Some(true),
+            "--disable-prewake" => cli_prewake_override = Some(false),
+            "--prewake-timeout-ms" => {
+                if let Some(v) = it.next() {
+                    cli_prewake_timeout = Some(v);
+                }
+            }
             "--region" => {
                 if let Some(v) = it.next() {
                     region = parse_region_str(&v);
@@ -352,6 +417,12 @@ fn parse_args() -> CliArgs {
         vip_capture_throttle_ms,
     );
     let bt_adapter_name = resolve_bt_adapter_name(bt_name_cli.as_deref());
+    let (prewake, prewake_timeout_ms) = resolve_prewake_config(
+        env_prewake.as_deref(),
+        env_prewake_timeout.as_deref(),
+        cli_prewake_override,
+        cli_prewake_timeout.as_deref(),
+    );
 
     CliArgs {
         run_dir,
@@ -359,6 +430,7 @@ fn parse_args() -> CliArgs {
         prefs_file,
         bose_amp,
         prewake,
+        prewake_timeout_ms,
         region,
         stock_backup,
         vip_capture,
@@ -449,7 +521,7 @@ fn main() {
         hw_prefs_path: Some(cli.prefs_file.clone()),
         power: PowerConfig {
             prewake_enabled: cli.prewake,
-            prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
+            prewake_timeout_ms: cli.prewake_timeout_ms,
             init_acc_on: init_acc,
         },
         oem_policy: OemBusTxPolicy::default(),
@@ -481,7 +553,14 @@ fn main() {
         let _ = engine.time_sources.record(rtc_obs);
     }
     // Keep LVDS dark (0) at boot until DRM modeset completes (`CmdGuestReady` or `DRM_FAILOVER`).
+    if engine.power.prewake_active {
+        eprintln!(
+            "mzdd: Door-Open Stealth Pre-Wake active (GPIO106 ACC=OFF, timeout={}ms, LVDS sleep mode 6)",
+            cli.prewake_timeout_ms
+        );
+    }
     let desired_pwm = Arc::new(AtomicU16::new(engine.effective_lvds_pwm()));
+    let stealth_dark = Arc::new(AtomicBool::new(engine.power.stealth_dark));
     let lvds_wake_gen = Arc::new(AtomicU32::new(0));
     let mut server = match MzdRuntimeServer::bind(&cli.run_dir, cli.guest_dir.clone(), engine) {
         Ok(s) => s,
@@ -546,7 +625,9 @@ fn main() {
     #[cfg(target_os = "linux")]
     let mut worker_handles = spawn_linux_workers(LinuxWorkerArgs {
         dual_rev: Arc::clone(&dual_rev),
+        init_acc,
         desired_pwm: Arc::clone(&desired_pwm),
+        stealth_dark: Arc::clone(&stealth_dark),
         lvds_wake_gen: Arc::clone(&lvds_wake_gen),
         inbox: Arc::clone(&hw_inbox),
         vip_tx_queue: Arc::clone(&vip_tx_queue),
@@ -607,6 +688,9 @@ fn main() {
             match ev {
                 HwEvent::Gpio43Reverse(engaged) => {
                     merge_step(&mut agg, server.engine.on_gpio43_edge(engaged, now_ms));
+                }
+                HwEvent::Gpio106Acc(acc_on) => {
+                    merge_step(&mut agg, server.engine.on_gpio106_acc(acc_on, now_ms));
                 }
                 HwEvent::VipRx(msg) => {
                     let bus_events = vip_link.handle_rx(msg, now_ms);
@@ -688,8 +772,9 @@ fn main() {
             }
         }
 
-        // Store post-DRM-gated PWM BEFORE bumping `lvds_wake_gen` so `mzd-lvds` observes the
-        // target PWM via Release-Acquire ordering on the very same wake transition.
+        // Store `stealth_dark` and post-DRM-gated PWM BEFORE bumping `lvds_wake_gen` so `mzd-lvds`
+        // observes both via Release-Acquire ordering on the very same wake/sleep transition.
+        stealth_dark.store(server.engine.power.stealth_dark, Ordering::Release);
         desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
         if agg.lvds_wake_requested {
             lvds_wake_gen.fetch_add(1, Ordering::Release);
@@ -909,8 +994,9 @@ fn main() {
         // Dispatch HW/tick outputs once (dead clients evicted here also update DRM failover state).
         server.dispatch_outputs(&mut agg);
 
-        // Re-sync post-DRM-gated PWM before spawning failover in case dead-client eviction above
-        // just armed `DRM_FAILOVER` on a cold-boot Reverse transition or crash-loop banner.
+        // Re-sync post-DRM-gated PWM & stealth state before spawning failover in case dead-client
+        // eviction above just armed `DRM_FAILOVER` on a cold-boot Reverse transition or crash-loop.
+        stealth_dark.store(server.engine.power.stealth_dark, Ordering::Release);
         desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
 
         // Level-triggered sync guarantees zero DRM master contention between `DrmFailoverController`
@@ -965,13 +1051,16 @@ fn main() {
                 .engine
                 .finish_boot_menu_handover(server.monotonic_ms());
             server.dispatch_outputs(&mut done_out);
+            stealth_dark.store(server.engine.power.stealth_dark, Ordering::Release);
             desired_pwm.store(server.engine.effective_lvds_pwm(), Ordering::Release);
             #[cfg(target_os = "linux")]
             if !SHUTDOWN_FLAG.load(Ordering::Relaxed) && worker_handles.is_empty() {
                 stop_workers.store(false, Ordering::Release);
                 worker_handles = spawn_linux_workers(LinuxWorkerArgs {
                     dual_rev: Arc::clone(&dual_rev),
+                    init_acc: server.engine.power.acc_on,
                     desired_pwm: Arc::clone(&desired_pwm),
+                    stealth_dark: Arc::clone(&stealth_dark),
                     lvds_wake_gen: Arc::clone(&lvds_wake_gen),
                     inbox: Arc::clone(&hw_inbox),
                     vip_tx_queue: Arc::clone(&vip_tx_queue),
@@ -1284,5 +1373,58 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prewake_config_defaults_on_45s_and_honors_env_cli_overrides_and_clamps() {
+        // Default: Door-Open Stealth Pre-Wake enabled with 45 s timeout.
+        assert_eq!(
+            resolve_prewake_config(None, None, None, None),
+            (true, PREWAKE_DEFAULT_HOLD_MS)
+        );
+        assert_eq!(PREWAKE_DEFAULT_HOLD_MS, 45_000);
+
+        // MZD_ENABLE_PREWAKE=0 disables; any other value keeps enabled.
+        assert_eq!(
+            resolve_prewake_config(Some("0"), None, None, None),
+            (false, 45_000)
+        );
+        assert_eq!(
+            resolve_prewake_config(Some(" 0 "), None, None, None),
+            (false, 45_000)
+        );
+        assert_eq!(
+            resolve_prewake_config(Some("1"), None, None, None),
+            (true, 45_000)
+        );
+
+        // CLI --disable-prewake / --enable-prewake overrides env var.
+        assert_eq!(
+            resolve_prewake_config(Some("1"), None, Some(false), None),
+            (false, 45_000)
+        );
+        assert_eq!(
+            resolve_prewake_config(Some("0"), None, Some(true), None),
+            (true, 45_000)
+        );
+
+        // MZD_PREWAKE_TIMEOUT_MS & --prewake-timeout-ms parse positive ms, clamp > MAX_POWER_HOLD_MS,
+        // and ignore invalid/zero values cleanly.
+        assert_eq!(
+            resolve_prewake_config(None, Some("35000"), None, None),
+            (true, 35_000)
+        );
+        assert_eq!(
+            resolve_prewake_config(None, Some("35000"), None, Some("20000")),
+            (true, 20_000)
+        );
+        assert_eq!(
+            resolve_prewake_config(None, Some("90000"), None, None),
+            (true, u64::from(MAX_POWER_HOLD_MS))
+        );
+        assert_eq!(
+            resolve_prewake_config(None, Some("0"), None, Some("not-a-number")),
+            (true, 45_000)
+        );
     }
 }

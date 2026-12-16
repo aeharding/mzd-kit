@@ -16,7 +16,13 @@ use std::fs;
 use std::path::Path;
 
 pub const ACC_OFF_DEBOUNCE_MS: u64 = 6_000;
-pub const PREWAKE_DEFAULT_HOLD_MS: u64 = 30_000;
+/// Default Door-Open Stealth Pre-Wake hold (`45 s`): comfortably covers slow entry/loading while
+/// staying strictly inside `MAX_POWER_HOLD_MS` (`50 s`) and Mazda Gen-1's `53 s` VIP hardware
+/// power-cut ceiling so the `<= 250 ms` clean RO `p4` quiesce + `PowerdownReady` always completes.
+pub const PREWAKE_DEFAULT_HOLD_MS: u64 = 45_000;
+/// Consecutive identical `5 ms` `GPIO106` (`DI_ACC_SENSE`) samples (`15 ms`) required before
+/// emitting an ACC edge to the core engine (rejects contact bounce / EMI glitches).
+pub const GPIO106_DEBOUNCE_SAMPLES: u8 = 3;
 /// Consecutive samples `< LOW_BATTERY_CUTOFF_MV` required before ending ACC-OFF power hold.
 pub const LOW_BATTERY_DEBOUNCE_SAMPLES: u8 = 2;
 /// Conservative ACC-OFF power-hold ceiling (`45 s`) when calibrated ATOD telemetry has not been
@@ -41,6 +47,60 @@ pub enum PowerAction {
         stealth_dark: bool,
         stealth_muted: bool,
     },
+}
+
+/// Portable edge-triggered `GPIO106` (`DI_ACC_SENSE`, `GPIO4_IO10`, active-low) glitch debouncer.
+///
+/// Mazda Connect Gen-1 hardware polarity:
+/// - Raw sysfs `0` (`lo`) -> `ACC ON` (`true`)
+/// - Raw sysfs `1` (`hi`) -> `ACC OFF` (`false`)
+///
+/// Requires [`GPIO106_DEBOUNCE_SAMPLES`] (`3` consecutive `5 ms` samples = `15 ms`) of a changed
+/// state before emitting `Some(acc_on)`. Emits strictly on confirmed edges so steady bench CMUs
+/// (`raw == 0` continuously) emit zero events and never fight VIP `0x0041 [0x02]` ACC-OFF frames.
+/// Transient sysfs read errors (`Err(())`) hold the last confirmed state and reset any pending
+/// transition streak (fail-safe: never triggers a false ACC-OFF shutdown on a sysfs glitch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccGpioDebouncer {
+    confirmed_acc_on: bool,
+    pending_streak: u8,
+}
+
+impl AccGpioDebouncer {
+    pub const fn new(init_acc_on: bool) -> Self {
+        Self {
+            confirmed_acc_on: init_acc_on,
+            pending_streak: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn confirmed_acc_on(&self) -> bool {
+        self.confirmed_acc_on
+    }
+
+    /// Feed one raw active-low `GPIO106` reading (`Ok(true)` = raw high = ACC OFF;
+    /// `Ok(false)` = raw low = ACC ON; `Err(())` = sysfs fault).
+    /// Returns `Some(new_acc_on)` strictly on a confirmed edge.
+    #[inline]
+    pub fn sample_raw_high(&mut self, reading: Result<bool, ()>) -> Option<bool> {
+        let Ok(raw_high) = reading else {
+            self.pending_streak = 0;
+            return None;
+        };
+        let acc_on = !raw_high;
+        if acc_on == self.confirmed_acc_on {
+            self.pending_streak = 0;
+            return None;
+        }
+        self.pending_streak = self.pending_streak.saturating_add(1);
+        if self.pending_streak >= GPIO106_DEBOUNCE_SAMPLES {
+            self.confirmed_acc_on = acc_on;
+            self.pending_streak = 0;
+            return Some(acc_on);
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -888,7 +948,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stealth_prewake_honors_30s_ceiling_and_quiesce_deadline() {
+    fn stealth_prewake_honors_45s_ceiling_and_quiesce_deadline() {
+        assert_eq!(PREWAKE_DEFAULT_HOLD_MS, 45_000);
+        assert!(
+            PREWAKE_DEFAULT_HOLD_MS + u64::from(GUEST_QUIESCE_BUDGET_MS)
+                <= u64::from(MAX_POWER_HOLD_MS)
+        );
         let mut p = PowerSupervisor::new(PowerConfig {
             prewake_enabled: true,
             prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
@@ -896,21 +961,69 @@ mod tests {
         });
         assert!(p.prewake_active);
         assert!(p.stealth_dark);
-        assert!(p.tick(29_900, false).is_empty());
+        assert!(p.tick(44_900, false).is_empty());
         assert_eq!(
-            p.tick(30_000, false),
+            p.tick(45_000, false),
             vec![PowerAction::EmitShutdown {
                 reason: ShutdownReason::AccOff,
                 deadline_ms: GUEST_QUIESCE_BUDGET_MS,
             }]
         );
         assert_eq!(
-            p.tick(30_250, false),
+            p.tick(45_250, false),
             vec![
                 PowerAction::SignalPowerdownReady,
                 PowerAction::SetPowerHold(false),
             ]
         );
+    }
+
+    #[test]
+    fn gpio106_debouncer_active_low_polarity_glitch_filter_and_edge_only() {
+        // Boot in Door-Open Pre-Wake: raw GPIO106 = 1 (hi) => ACC OFF (false).
+        let mut deb = AccGpioDebouncer::new(false);
+        assert!(!deb.confirmed_acc_on());
+
+        // Steady raw=1 (ACC OFF) emits zero edges.
+        for _ in 0..10 {
+            assert_eq!(deb.sample_raw_high(Ok(true)), None);
+        }
+
+        // 1-sample and 2-sample active-low glitches (raw=0) must NOT flip ACC ON.
+        assert_eq!(deb.sample_raw_high(Ok(false)), None);
+        assert_eq!(deb.sample_raw_high(Ok(false)), None);
+        assert_eq!(deb.sample_raw_high(Ok(true)), None); // glitch ended -> streak reset
+        assert!(!deb.confirmed_acc_on());
+
+        // Sysfs read error resets pending streak and holds confirmed state.
+        assert_eq!(deb.sample_raw_high(Ok(false)), None);
+        assert_eq!(deb.sample_raw_high(Ok(false)), None);
+        assert_eq!(deb.sample_raw_high(Err(())), None);
+        assert!(!deb.confirmed_acc_on());
+
+        // 3 consecutive raw=0 (lo) samples = 15 ms -> emits single edge Some(true).
+        assert_eq!(deb.sample_raw_high(Ok(false)), None);
+        assert_eq!(deb.sample_raw_high(Ok(false)), None);
+        assert_eq!(deb.sample_raw_high(Ok(false)), Some(true));
+        assert!(deb.confirmed_acc_on());
+
+        // Steady raw=0 (bench CMU / driving) emits zero subsequent edges (never fights VIP 0x0041).
+        for _ in 0..20 {
+            assert_eq!(deb.sample_raw_high(Ok(false)), None);
+        }
+
+        // Sysfs faults while ACC ON never trigger false ACC OFF.
+        for _ in 0..10 {
+            assert_eq!(deb.sample_raw_high(Err(())), None);
+        }
+        assert!(deb.confirmed_acc_on());
+
+        // 3 consecutive raw=1 (hi) samples -> emits single edge Some(false).
+        assert_eq!(deb.sample_raw_high(Ok(true)), None);
+        assert_eq!(deb.sample_raw_high(Ok(true)), None);
+        assert_eq!(deb.sample_raw_high(Ok(true)), Some(false));
+        assert!(!deb.confirmed_acc_on());
+        assert_eq!(deb.sample_raw_high(Ok(true)), None);
     }
 
     #[test]

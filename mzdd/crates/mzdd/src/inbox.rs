@@ -25,6 +25,7 @@ pub(crate) const VIP_TX_QUEUE_CAP: usize = 64;
 #[derive(Debug)]
 pub(crate) enum HwEvent {
     Gpio43Reverse(bool),
+    Gpio106Acc(bool),
     VipRx(VipMessage),
     VipAlive,
     VipBusReady,
@@ -41,6 +42,7 @@ pub(crate) enum HwEvent {
 struct PriorityHwInboxState {
     // Lane 0 (Safety / Lifecycle — NEVER dropped; coalesced latest-wins slots + bounded critical queues)
     gpio43_reverse: Option<bool>,
+    gpio106_acc: Option<bool>,
     wdi_tick: Option<u32>,
     vip_bus_ready: bool,
     usb_bundle: Option<Option<Box<VerifiedUsbBundle>>>,
@@ -89,6 +91,9 @@ impl PriorityHwInbox {
         match ev {
             HwEvent::Gpio43Reverse(engaged) => {
                 g.gpio43_reverse = Some(engaged);
+            }
+            HwEvent::Gpio106Acc(acc_on) => {
+                g.gpio106_acc = Some(acc_on);
             }
             HwEvent::WdiTick(seq) => {
                 g.wdi_tick = Some(seq);
@@ -189,6 +194,9 @@ impl PriorityHwInbox {
         if let Some(engaged) = g.gpio43_reverse.take() {
             out.push(HwEvent::Gpio43Reverse(engaged));
         }
+        if let Some(acc_on) = g.gpio106_acc.take() {
+            out.push(HwEvent::Gpio106Acc(acc_on));
+        }
         if let Some(seq) = g.wdi_tick.take() {
             out.push(HwEvent::WdiTick(seq));
         }
@@ -279,6 +287,8 @@ mod tests {
         inbox.push(HwEvent::Gpio43Reverse(true));
         inbox.push(HwEvent::Gpio43Reverse(false));
         inbox.push(HwEvent::Gpio43Reverse(true));
+        inbox.push(HwEvent::Gpio106Acc(false));
+        inbox.push(HwEvent::Gpio106Acc(true));
         inbox.push(HwEvent::WdiTick(1));
         inbox.push(HwEvent::WdiTick(42));
         inbox.push(HwEvent::VipBusReady);
@@ -293,16 +303,17 @@ mod tests {
 
         // Verify Lane 0 drained FIRST with coalesced latest state.
         assert!(matches!(drained[0], HwEvent::Gpio43Reverse(true)));
-        assert!(matches!(drained[1], HwEvent::WdiTick(42)));
-        assert!(matches!(drained[2], HwEvent::VipBusReady));
+        assert!(matches!(drained[1], HwEvent::Gpio106Acc(true)));
+        assert!(matches!(drained[2], HwEvent::WdiTick(42)));
+        assert!(matches!(drained[3], HwEvent::VipBusReady));
         assert!(matches!(
-            drained[3],
+            drained[4],
             HwEvent::BtUpdate(BtBackendUpdate::AdapterState {
                 discoverable: false,
                 pairable: false
             })
         ));
-        assert!(matches!(drained[4], HwEvent::HwFault("vip", _)));
+        assert!(matches!(drained[5], HwEvent::HwFault("vip", _)));
 
         // Lane 1 bounded at VIP_RX_QUEUE_CAP (256), strictly before Lane 2!
         let vip_count = drained

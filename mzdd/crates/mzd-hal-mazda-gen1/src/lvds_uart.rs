@@ -33,6 +33,11 @@ pub const LVDS_TOUCH_FAILSAFE_RELEASE_MS: u32 = 250;
 pub const LVDS_SER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x80, 0x95, 0x01, 0x00];
 pub const LVDS_DESER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x90, 0x95, 0x01, 0x00];
 pub const LVDS_DESER_AUTO_RESET_CMD: [u8; 5] = [0x79, 0x90, 0x06, 0x01, 0x4f];
+/// Stock-matched 7" Display MCU sleep mode frame (`LVDS_SendSleepMode`, mode 6, backlight OFF).
+/// Checksum: `sum(0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00) == 0x87`.
+pub const LVDS_SLEEP_MODE_CMD: [u8; 11] = [
+    0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x87,
+];
 pub const LVDS_NORMAL_MODE_CMD: [u8; 11] = [
     0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, 0x88,
 ];
@@ -838,6 +843,15 @@ pub mod linux {
             self.write_guarded_frame(&cmd)
         }
 
+        /// Put the Mazda 7" Display MCU into Stock-matched sleep mode (backlight `0` + `8 ms`
+        /// settle + [`LVDS_SLEEP_MODE_CMD`] mode 6) with `CREAD=0` (`UCR2_RXEN=0`) during
+        /// stealth-dark Door-Open Pre-Wake.
+        pub fn send_sleep_mode(&mut self) -> Result<(), HalError> {
+            self.set_brightness(0)?;
+            thread::sleep(Duration::from_millis(8));
+            self.write_guarded_frame(&LVDS_SLEEP_MODE_CMD)
+        }
+
         /// Poll multi-touch coordinates with half-duplex `CREAD` RX gating:
         /// - Keeps `CREAD=0` (`UCR2_RXEN=0`) during TX shift (`525 us` @ 230400 8E1)
         /// - Enables `CREAD=1` + `tcflush(TCIFLUSH)` strictly for the bounded `4.5 ms` reply window
@@ -1154,6 +1168,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lvds_sleep_and_normal_mode_frames_match_stock_wire_checksum() {
+        let sleep_sum = LVDS_SLEEP_MODE_CMD[..10]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        assert_eq!(sleep_sum, 0x87);
+        assert_eq!(LVDS_SLEEP_MODE_CMD[10], sleep_sum);
+        assert_eq!(
+            LVDS_SLEEP_MODE_CMD,
+            [0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x87]
+        );
+
+        let normal_sum = LVDS_NORMAL_MODE_CMD[..10]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        assert_eq!(normal_sum, 0x88);
+        assert_eq!(LVDS_NORMAL_MODE_CMD[10], normal_sum);
+        // Mode byte 7 flips 0x01 (sleep) <-> 0x02 (normal); all header/tail bytes match 1:1.
+        assert_eq!(&LVDS_SLEEP_MODE_CMD[..7], &LVDS_NORMAL_MODE_CMD[..7]);
+        assert_eq!(LVDS_SLEEP_MODE_CMD[7], 0x01);
+        assert_eq!(LVDS_NORMAL_MODE_CMD[7], 0x02);
+        assert_eq!(&LVDS_SLEEP_MODE_CMD[8..10], &LVDS_NORMAL_MODE_CMD[8..10]);
+    }
+
     #[cfg(target_os = "linux")]
     fn build_touch_pkt(x: u16, y_inv: u16, state: u8) -> [u8; 13] {
         let mut pkt = [0u8; 13];
@@ -1363,19 +1401,47 @@ mod tests {
             "CREAD must be cleared immediately after poll_touch_frame returns"
         );
 
-        // 3. set_brightness() & send_cold_wake() must keep RX disabled throughout.
+        // 3. set_brightness(), send_sleep_mode(), & send_cold_wake() must keep RX disabled throughout.
         lvds.set_brightness(5_000).expect("set brightness on PTY");
         assert!(
             !lvds.debug_termios_and_state().2,
             "CREAD must remain cleared after set_brightness"
         );
+        // Drain brightness bytes before verifying exact send_sleep_mode() wire output.
+        let mut drain = [0u8; 64];
+        let _ = unsafe { libc::read(master, drain.as_mut_ptr() as *mut libc::c_void, drain.len()) };
+
+        lvds.send_sleep_mode().expect("send sleep mode on PTY");
+        assert!(
+            !lvds.debug_termios_and_state().2,
+            "CREAD must remain cleared after send_sleep_mode"
+        );
+        let mut sleep_wire = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while sleep_wire.len() < 22 && Instant::now() < deadline {
+            let mut chunk = [0u8; 32];
+            let n =
+                unsafe { libc::read(master, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+            if n > 0 {
+                sleep_wire.extend_from_slice(&chunk[..n as usize]);
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let mut expected_sleep_wire = Vec::with_capacity(22);
+        expected_sleep_wire.extend_from_slice(&encode_brightness_cmd(0));
+        expected_sleep_wire.extend_from_slice(&LVDS_SLEEP_MODE_CMD);
+        assert_eq!(
+            sleep_wire, expected_sleep_wire,
+            "send_sleep_mode must transmit brightness(0) followed by Stock LVDS_SLEEP_MODE_CMD"
+        );
+
         lvds.send_cold_wake();
         assert!(
             !lvds.debug_termios_and_state().2,
             "CREAD must remain cleared after send_cold_wake"
         );
-        // Drain brightness & cold-wake bytes from master so PTY buffer stays clean.
-        let mut drain = [0u8; 64];
+        // Drain cold-wake bytes from master so PTY buffer stays clean.
         let _ = unsafe { libc::read(master, drain.as_mut_ptr() as *mut libc::c_void, drain.len()) };
 
         // 4. Empty PTY with VMIN=1 waits the full deadline cleanly (<= 2 poll calls,

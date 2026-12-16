@@ -891,6 +891,9 @@ impl MzdCoreEngine {
                     self.backlight.set_stealth_dark(stealth_dark);
                     self.audio.set_stealth_muted(stealth_muted);
                     out.desired_pwm = Some(self.effective_lvds_pwm());
+                    if !stealth_dark && self.is_display_modeset_ready() {
+                        out.lvds_wake_requested = true;
+                    }
                     out.audio_hw = Some(self.audio.hw_target());
                     out.hal_events
                         .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
@@ -1064,6 +1067,9 @@ impl MzdCoreEngine {
             );
             if self.backlight.set_reverse(rev_now, now_ms) {
                 out.desired_pwm = Some(self.effective_lvds_pwm());
+                if rev_now && self.power.stealth_dark && self.is_display_modeset_ready() {
+                    out.lvds_wake_requested = true;
+                }
                 out.hal_events
                     .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
             }
@@ -1083,7 +1089,7 @@ impl MzdCoreEngine {
             if let Some(en) = self.cam_pwr.evaluate(
                 now_ms,
                 rev_now,
-                self.power.quiescing || self.power.safe_shutdown_seen,
+                self.power.quiescing || self.power.safe_shutdown_seen || self.power.stealth_dark,
                 self.cam_signal == CameraSignalState::Locked,
                 self.speed_kph_x10,
             ) {
@@ -1406,6 +1412,11 @@ impl MzdCoreEngine {
                         return;
                     }
                     if ev.is_l1_volume_control() {
+                        if self.power.stealth_dark && !rev {
+                            // Suppress SWC mute/volume adjustments and hw-prefs writes during
+                            // stealth-dark Door-Open Pre-Wake (audio is stealth-muted).
+                            return;
+                        }
                         if pressed {
                             if key == CarKey::SwcMute {
                                 self.audio.touch_sticky_latch(now_ms);
@@ -1484,6 +1495,11 @@ impl MzdCoreEngine {
             }
             Ok(InputKind::Rotary) => {
                 if ev.is_l1_volume_control() {
+                    if self.power.stealth_dark && !rev {
+                        // Suppress volume-knob detents and hw-prefs writes during stealth-dark
+                        // Door-Open Pre-Wake (audio is stealth-muted).
+                        return;
+                    }
                     let target = self.audio.latched_stream(now_ms);
                     out.bus_tx
                         .extend(self.audio.adjust_volume(i32::from(ev.x), now_ms));
@@ -1577,20 +1593,8 @@ impl MzdCoreEngine {
                     }
                 }
                 HwBusEvent::AccChanged(on) => {
-                    self.flight
-                        .record(now_ms, "power", &format!("acc_changed={on}"));
-                    let was_acc = self.power.acc_on;
-                    let rev = self.dual_rev.is_effective_reverse();
-                    let acts = self.power.on_acc_changed_with_reverse(*on, now_ms, rev);
-                    self.apply_power_actions(acts, &mut out);
-                    if !was_acc && *on && self.backlight.on_acc_on(now_ms) {
-                        out.desired_pwm = Some(self.effective_lvds_pwm());
-                        out.hal_events
-                            .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
-                    }
-                    out.hal_events.push(self.power.to_hal_event(now_ms));
+                    self.apply_acc_changed(*on, "vip", now_ms, &mut out);
                     need_lifecycle = true;
-                    self.evaluate_drm_failover(now_ms, &mut out);
                 }
                 HwBusEvent::IgnitionChanged(ign) => {
                     let prev_acc = self.power.acc_on;
@@ -1603,6 +1607,18 @@ impl MzdCoreEngine {
                     }
                     out.hal_events.push(self.power.to_hal_event(now_ms));
                     if self.power.acc_on != prev_acc {
+                        let rev = self.dual_rev.is_effective_reverse();
+                        if let Some(en) = self.cam_pwr.evaluate(
+                            now_ms,
+                            rev,
+                            self.power.quiescing
+                                || self.power.safe_shutdown_seen
+                                || self.power.stealth_dark,
+                            self.cam_signal == CameraSignalState::Locked,
+                            self.speed_kph_x10,
+                        ) {
+                            out.bus_tx.push(HwBusCommand::CameraPower(en));
+                        }
                         need_lifecycle = true;
                         self.evaluate_drm_failover(now_ms, &mut out);
                     }
@@ -1745,6 +1761,45 @@ impl MzdCoreEngine {
         out
     }
 
+    fn apply_acc_changed(
+        &mut self,
+        on: bool,
+        source: &str,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
+        self.flight
+            .record(now_ms, "power", &format!("acc_changed={on} src={source}"));
+        let was_acc = self.power.acc_on;
+        let rev = self.dual_rev.is_effective_reverse();
+        let acts = self.power.on_acc_changed_with_reverse(on, now_ms, rev);
+        self.apply_power_actions(acts, out);
+        if !was_acc && on && self.backlight.on_acc_on(now_ms) {
+            out.desired_pwm = Some(self.effective_lvds_pwm());
+            out.hal_events
+                .push(self.backlight.to_hal_event(self.is_drm_failover_active()));
+        }
+        if let Some(en) = self.cam_pwr.evaluate(
+            now_ms,
+            rev,
+            self.power.quiescing || self.power.safe_shutdown_seen || self.power.stealth_dark,
+            self.cam_signal == CameraSignalState::Locked,
+            self.speed_kph_x10,
+        ) {
+            out.bus_tx.push(HwBusCommand::CameraPower(en));
+        }
+        out.hal_events.push(self.power.to_hal_event(now_ms));
+        self.evaluate_drm_failover(now_ms, out);
+    }
+
+    /// Apply a debounced edge from Mazda Gen-1 `GPIO106` (`DI_ACC_SENSE`, active-low).
+    pub fn on_gpio106_acc(&mut self, acc_on: bool, now_ms: u64) -> EngineStepOutput {
+        let mut out = EngineStepOutput::default();
+        self.apply_acc_changed(acc_on, "gpio106", now_ms, &mut out);
+        out.hal_events.push(self.lifecycle_event(now_ms));
+        out
+    }
+
     pub fn on_gpio43_edge(&mut self, engaged: bool, now_ms: u64) -> EngineStepOutput {
         let mut out = EngineStepOutput::default();
         self.dual_rev.set_gpio(engaged);
@@ -1833,7 +1888,7 @@ impl MzdCoreEngine {
         if let Some(en) = self.cam_pwr.evaluate(
             now_ms,
             rev,
-            self.power.quiescing || self.power.safe_shutdown_seen,
+            self.power.quiescing || self.power.safe_shutdown_seen || self.power.stealth_dark,
             self.cam_signal == CameraSignalState::Locked,
             self.speed_kph_x10,
         ) {
@@ -4250,5 +4305,125 @@ mod tests {
             eng.handle_command_from_peer(HalCommand::DrmYielded, Some(4242), 1, 520);
         assert_eq!(ack_yield.status, AckStatus::Ok);
         assert!(out_yield.request_boot_menu);
+    }
+
+    #[test]
+    fn door_open_prewake_gpio106_wake_reverse_override_swc_and_cam_gating() {
+        // 1. Door-open Pre-Wake boot (prewake_enabled=true, init_acc_on=false):
+        //    starts stealth-dark, muted, 6 V camera rail OFF, LVDS PWM = 0.
+        let cfg = EngineConfig {
+            power: crate::power::PowerConfig {
+                prewake_enabled: true,
+                prewake_timeout_ms: crate::power::PREWAKE_DEFAULT_HOLD_MS,
+                init_acc_on: false,
+            },
+            ..EngineConfig::default()
+        };
+        let mut eng = MzdCoreEngine::new(cfg, Arc::new(DualSourceReverse::new()));
+        assert!(eng.power.prewake_active);
+        assert!(eng.power.stealth_dark);
+        assert!(eng.audio.is_muted_for_state());
+        assert_eq!(eng.effective_lvds_pwm(), 0);
+        assert_ne!(eng.snapshot(0).flags & MzdFlags::STEALTH_DARK, 0);
+        assert_ne!(eng.snapshot(0).flags & MzdFlags::PREWAKE_ACTIVE, 0);
+
+        // Guest finishes warming in the dark and sends CmdGuestReady:
+        // modeset becomes ready, lvds_wake_requested bumps so mzd-lvds sends SleepDark (mode 6),
+        // while PWM stays 0 and 6 V camera power stays OFF.
+        eng.guest_connected_count = 1;
+        let (ack, ready_out) =
+            eng.handle_command_from_peer(HalCommand::GuestReady { caps: 1 }, Some(9001), 1, 1_500);
+        assert_eq!(ack.status, AckStatus::Ok);
+        assert!(ready_out.lvds_wake_requested);
+        assert_eq!(eng.effective_lvds_pwm(), 0);
+        let tick_dark = eng.tick(1_600);
+        assert_eq!(tick_dark.bus_tx, vec![HwBusCommand::CameraPower(false)]);
+
+        // SWC Mute / VolUp / VolDown and volume knob are suppressed during stealth-dark (no bus_tx,
+        // no persist_hw_prefs, audio state unchanged).
+        let init_vol = eng.audio.media_volume();
+        let init_mute = eng.audio.is_music_muted();
+        for ev in [
+            MzdInputEvent::button(1_700, CarKey::SwcMute, true, 1),
+            MzdInputEvent::button(1_710, CarKey::SwcVolUp, true, 2),
+            MzdInputEvent::button(1_720, CarKey::SwcVolDown, true, 3),
+            MzdInputEvent::rotary(1_730, RotaryId::Volume, 2, 4),
+        ] {
+            let mut inp_out = EngineStepOutput::default();
+            eng.process_input(ev, 1_750, &mut inp_out);
+            assert!(inp_out.bus_tx.is_empty());
+            assert!(!inp_out.persist_hw_prefs);
+            assert!(inp_out.input_events.is_empty());
+        }
+        assert_eq!(eng.audio.media_volume(), init_vol);
+        assert_eq!(eng.audio.is_music_muted(), init_mute);
+
+        // FMVSS 111: Reverse mid-Pre-Wake snaps LVDS >= 2500 PWM + lvds_wake_requested + 6 V camera ON!
+        let rev_on = eng.on_gpio43_edge(true, 2_000);
+        assert!(rev_on.lvds_wake_requested);
+        assert!(eng.effective_lvds_pwm() >= 2_500);
+        assert!(rev_on.bus_tx.contains(&HwBusCommand::CameraPower(true)));
+
+        // Exiting Reverse while ACC is still OFF returns cleanly to dark (PWM=0, camera OFF).
+        let rev_off = eng.on_gpio43_edge(false, 3_000);
+        assert_eq!(eng.effective_lvds_pwm(), 0);
+        assert!(eng.power.stealth_dark);
+        assert!(rev_off.bus_tx.contains(&HwBusCommand::CameraPower(false)));
+
+        // Driver turns ACC ON (GPIO106 1 -> 0 debounced edge): exits stealth_dark + unmutes +
+        // requests immediate LVDS cold-wake (mode 18) + restores bright PWM + powers 6 V camera!
+        let wake_out = eng.on_gpio106_acc(true, 4_000);
+        assert!(!eng.power.prewake_active);
+        assert!(!eng.power.stealth_dark);
+        assert!(eng.power.acc_on);
+        assert!(wake_out.lvds_wake_requested);
+        assert!(eng.effective_lvds_pwm() > 0);
+        assert_eq!(wake_out.desired_pwm, Some(eng.effective_lvds_pwm()));
+        assert!(wake_out.bus_tx.contains(&HwBusCommand::CameraPower(true)));
+        assert_eq!(eng.snapshot(4_000).flags & MzdFlags::STEALTH_DARK, 0);
+        assert_eq!(eng.snapshot(4_000).flags & MzdFlags::PREWAKE_ACTIVE, 0);
+
+        // Duplicate GPIO106 / VIP ACC ON confirmation is a clean idempotent no-op (no duplicate cold-wake).
+        let dup_out = eng.on_bus_events(&[HwBusEvent::AccChanged(true)], 4_100);
+        assert!(!dup_out.lvds_wake_requested);
+
+        // 2. Normal ACC-ON boot (prewake_enabled=true, init_acc_on=true): zero regression!
+        let normal_cfg = EngineConfig {
+            power: crate::power::PowerConfig {
+                prewake_enabled: true,
+                prewake_timeout_ms: crate::power::PREWAKE_DEFAULT_HOLD_MS,
+                init_acc_on: true,
+            },
+            ..EngineConfig::default()
+        };
+        let mut normal = MzdCoreEngine::new(normal_cfg, Arc::new(DualSourceReverse::new()));
+        assert!(!normal.power.prewake_active);
+        assert!(!normal.power.stealth_dark);
+        assert!(normal.power.acc_on);
+        assert_eq!(normal.snapshot(0).flags & MzdFlags::STEALTH_DARK, 0);
+        let normal_tick = normal.tick(100);
+        assert_eq!(normal_tick.bus_tx, vec![HwBusCommand::CameraPower(true)]);
+    }
+
+    #[test]
+    fn door_open_prewake_reverse_at_t0_overrides_stealth_dark_immediately() {
+        let rev = Arc::new(DualSourceReverse::new());
+        rev.set_gpio(true);
+        let cfg = EngineConfig {
+            power: crate::power::PowerConfig {
+                prewake_enabled: true,
+                prewake_timeout_ms: crate::power::PREWAKE_DEFAULT_HOLD_MS,
+                init_acc_on: false,
+            },
+            ..EngineConfig::default()
+        };
+        let mut eng = MzdCoreEngine::new(cfg, rev);
+        assert!(eng.power.prewake_active);
+        assert!(eng.power.stealth_dark);
+        // First tick activates DRM_FAILOVER ReverseCamera + powers 6 V camera rail ON.
+        let t0 = eng.tick(10);
+        assert!(eng.is_drm_failover_active());
+        assert!(eng.effective_lvds_pwm() >= 2_500);
+        assert!(t0.bus_tx.contains(&HwBusCommand::CameraPower(true)));
     }
 }
